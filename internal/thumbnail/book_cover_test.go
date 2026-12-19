@@ -473,3 +473,70 @@ INSERT INTO series_metadata(series_id,bgm_subject_id,updated_at) VALUES(?,12,'ti
 		t.Fatalf("source lookup modified the binding: found=%v, err=%v", found, err)
 	}
 }
+
+func TestHasBookMetadataCoverRespectsCoverSourceBookAndTier1UnionCustomCover(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	store, err := database.Open(filepath.Join(tmp, "union-cover-source.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "phys", Name: "Physical", ProviderType: database.ProviderLocal, RootPath: tmp, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := "2026-01-01T00:00:00Z"
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('ps','phys','ps','Work','Work',1,?,?,'scan')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('pb','ps','phys','Work/01.cbz','ps','','01.cbz',100,1,?,?,'scan')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "Union", true, []string{"phys"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unionBookID string
+	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE library_id=? LIMIT 1`, unionLib.ID).Scan(&unionBookID); err != nil {
+		t.Fatal(err)
+	}
+	unionBook, err := store.BookByID(ctx, unionBookID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := New(store, filepath.Join(tmp, "series"), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Member has Tier 2 Bangumi + external metadata cover, union book has cover_source='book' (no custom cover):
+	//    HasBookMetadataCover must skip Tier 2 and return false!
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO book_metadata(book_id,bgm_subject_id,ext_cover_url) VALUES('pb',99,'https://covers.example.test/ext.jpg')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO book_metadata(book_id,cover_source) VALUES(?,'book')`, unionBook.ID); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := s.HasBookMetadataCover(ctx, unionBook); err != nil || has {
+		t.Fatalf("union book with cover_source='book' and member Tier 2 only: HasBookMetadataCover=(%v,%v), want (false,nil)", has, err)
+	}
+
+	// 2. Member gains a Tier 1 custom cover while union book still has cover_source='book':
+	//    Tier 1 custom cover across the full candidate chain MUST still return true!
+	if _, err := store.DB().ExecContext(ctx, `UPDATE book_metadata SET custom_cover_url='https://covers.example.test/custom.jpg' WHERE book_id='pb'`); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := s.HasBookMetadataCover(ctx, unionBook); err != nil || !has {
+		t.Fatalf("union book with cover_source='book' and member Tier 1 custom cover: HasBookMetadataCover=(%v,%v), want (true,nil)", has, err)
+	}
+}

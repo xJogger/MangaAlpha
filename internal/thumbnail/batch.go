@@ -141,6 +141,9 @@ func NewBatchManager(
 		if err := service.Generate(ctx, book, coverData); err != nil {
 			return false, err
 		}
+		if err := service.GenerateBookThumbnailWithOptions(ctx, book, coverData, false); err != nil && !errors.Is(err, context.Canceled) && logger != nil {
+			logger.Warn("generate first-volume book thumbnail during series cover batch", "book_id", book.ID, "series_id", seriesID, "error", err)
+		}
 		if err := service.SetGenerationDuration(ctx, seriesID, time.Since(started)); err != nil {
 			return false, err
 		}

@@ -609,3 +609,102 @@ VALUES(?,?,?,?,?,?,?,'','',?,?,1,?,?,'scan')`,
 		t.Fatal("expected RemoteOnly run to hit WebDAV server")
 	}
 }
+
+func TestBatchManagerDualWritesFirstVolumeBookThumbnailOnly(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	store, err := database.Open(filepath.Join(tmp, "batch-q2a.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	libRoot := filepath.Join(tmp, "lib")
+	seriesDir := filepath.Join(libRoot, "DualWriteSeries")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	makeCBZ := func(name string) int {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create("001.png")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(testPNG(t, 48, 64)); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(seriesDir, name), buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Len()
+	}
+	sz1 := makeCBZ("Vol01.cbz")
+	sz2 := makeCBZ("Vol02.cbz")
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-q2a", Name: "Local Q2A", ProviderType: database.ProviderLocal, RootPath: libRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('ser-q2a','lib-q2a','ser-q2a','DualWriteSeries','DualWriteSeries',2,?,?,'scan')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('vol-1','ser-q2a','lib-q2a','DualWriteSeries/Vol01.cbz','ser-q2a','','Vol01.cbz',?,1,?,?,'scan'),
+      ('vol-2','ser-q2a','lib-q2a','DualWriteSeries/Vol02.cbz','ser-q2a','','Vol02.cbz',?,2,?,?,'scan')`,
+		sz1, now, now, sz2, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := batchTestLogger()
+	cacheMgr, err := cache.New(store, filepath.Join(tmp, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archSvc := archive.NewServiceWithWebDAV(store, oneonefive.New(store, logger), webdav.NewManager(), cacheMgr, logger)
+	t.Cleanup(archSvc.Close)
+	thumbSvc, err := New(store, filepath.Join(tmp, "thumbs"), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := NewBatchManager(store, archSvc, thumbSvc, logger)
+	t.Cleanup(manager.Close)
+
+	started, err := manager.Start(ctx, "lib-q2a", true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := waitBatchRun(t, manager, started.ID)
+	if run.Status != "success" || run.GeneratedCount != 1 {
+		t.Fatalf("Q2A batch run = %+v, want status=success generated=1", run)
+	}
+	if ok, err := thumbSvc.HasValid(ctx, "ser-q2a"); err != nil || !ok {
+		t.Fatalf("expected series thumbnail valid, got (%v, %v)", ok, err)
+	}
+	vol1, err := store.BookByID(ctx, "vol-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vol2, err := store.BookByID(ctx, "vol-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if has1, err := thumbSvc.HasBookThumbnail(ctx, vol1); err != nil || !has1 {
+		t.Fatalf("expected vol-1 book_thumbnail dual-written by Q2A batch, got (%v, %v)", has1, err)
+	}
+	if has2, err := thumbSvc.HasBookThumbnail(ctx, vol2); err != nil || has2 {
+		t.Fatalf("expected vol-2 to remain without book_thumbnail, got (%v, %v)", has2, err)
+	}
+	var indexed int
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM zip_indexes`).Scan(&indexed); err != nil || indexed != 1 {
+		t.Fatalf("expected exactly 1 archive unpacked (vol-1), got %d (err=%v)", indexed, err)
+	}
+}

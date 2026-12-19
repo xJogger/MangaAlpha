@@ -1,15 +1,24 @@
 package app
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/buildinfo"
+	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/feedback"
 )
 
@@ -109,5 +118,93 @@ func TestAppCloseWithoutShutdownStopsActiveListener(t *testing.T) {
 	}
 	if _, err := http.Get("http://" + addr + "/health"); err == nil {
 		t.Fatal("expected listener to be closed after App.Close()")
+	}
+}
+
+func TestAppWiresKoboFirstPageThumbnailHook(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	libRoot := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	a, err := New(ctx, Options{
+		Host:                 "127.0.0.1",
+		Port:                 0,
+		DataDir:              dataDir,
+		Logger:               logger,
+		InitialAdminUsername: "kobowire",
+		InitialAdminPassword: "KoboWirePassword123!",
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := a.Close(); err != nil {
+			t.Errorf("app.Close: %v", err)
+		}
+	})
+
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 32, 48))
+	for y := range 48 {
+		for x := range 32 {
+			img.SetRGBA(x, y, color.RGBA{R: 40, G: 180, B: 90, A: 255})
+		}
+	}
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	var cbzBuf bytes.Buffer
+	zw := zip.NewWriter(&cbzBuf)
+	w, err := zw.Create("001.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(pngBuf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(libRoot, "vol1.cbz"), cbzBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.store.UpsertLibrary(ctx, database.Library{
+		ID: "app-klib", Name: "App Kobo Lib", ProviderType: database.ProviderLocal, RootPath: libRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := a.store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('app-ks','app-klib','app-ks','App Kobo Series','',1,?,?,'scan')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('app-kb','app-ks','app-klib','vol1.cbz','app-ks','','Vol01.cbz',?,1,?,?,'scan')`,
+		cbzBuf.Len(), now, now); err != nil {
+		t.Fatal(err)
+	}
+	adminCtx := database.WithUserScope(ctx, database.UserScope{
+		UserID: database.PrimaryAdminUserID, IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true,
+	})
+	dev, err := a.store.CreateKoboDevice(adminCtx, "App Kobo Device", "test-token-hash-wire", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	book, err := a.store.BookByID(adminCtx, "app-kb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if has, err := a.thumbs.HasBookThumbnail(adminCtx, book); err != nil || has {
+		t.Fatalf("expected no book_thumbnail before EnsureComic, got (%v, %v)", has, err)
+	}
+	if _, err := a.Kobo.EnsureComic(adminCtx, dev.ID, book.ID); err != nil {
+		t.Fatalf("EnsureComic: %v", err)
+	}
+	if has, err := a.thumbs.HasBookThumbnail(adminCtx, book); err != nil || !has {
+		t.Fatalf("expected app-wired Kobo first-page hook to write book_thumbnails, got (%v, %v)", has, err)
 	}
 }

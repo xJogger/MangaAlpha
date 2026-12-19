@@ -321,6 +321,11 @@ func New(ctx context.Context, options Options) (*App, error) {
 		return nil, fmt.Errorf("init Kobo service: %w", err)
 	}
 	options.Logger.Info("startup stage complete", "stage", "kobo", "duration_ms", time.Since(stageStart).Milliseconds())
+	koboService.SetFirstPageThumbnailHook(func(ctx context.Context, book database.Book, page1 []byte) {
+		if err := thumbnailService.GenerateBookThumbnail(ctx, book, page1); err != nil && !errors.Is(err, context.Canceled) {
+			options.Logger.Warn("generate kobo first-page book thumbnail", "book_id", book.ID, "error", err)
+		}
+	})
 	store.SetBookVersionMigrationHook(koboService.MigrateLegacyBookVersions)
 	store.SetImportedCoverCleanup(metadataManager.RemoveUnusedImportedCovers)
 	thumbnailService.SetExternalCoverFetcher(metadataManager.FetchCover)

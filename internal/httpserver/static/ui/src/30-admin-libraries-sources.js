@@ -682,8 +682,8 @@
               ${scheduleButton}
               ${renderActionMenu('更多 ▾', `
                 <div class="action-menu-group-label">批处理</div>
-                ${actionMenuItem('提取首卷作为系列封面…', `data-lib-cover="${id}" data-provider="${esc(l.providerType)}"`)}
-                ${actionMenuItem('提取归档卷封面', `data-lib-batch-covers="${id}" data-lib-name="${name}"`)}
+                ${actionMenuItem('提取首卷作为系列封面…', `data-lib-cover="${id}" data-provider="${esc(l.providerType)}" title="提取首卷作为系列封面（供书架与第 1 卷展示）"`)}
+                ${actionMenuItem('提取归档卷封面', `data-lib-batch-covers="${id}" data-lib-name="${name}" title="提取归档卷封面（逐卷补提未匹配分卷）"`)}
                 ${actionMenuItem('批量读取 ComicInfo', `data-lib-batch-comicinfo="${id}" data-lib-name="${name}"`)}
                 <div class="action-menu-divider"></div>
                 <div class="action-menu-group-label">书库管理</div>
@@ -2095,7 +2095,7 @@
       openModal({
         title: '提取首卷作为系列封面',
         maxWidth: '520px',
-        bodyHTML: `<p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);line-height:1.6">显式读取系列首卷归档第 1 页生成系列缩略图，默认跳过已有数据库封面或缓存的系列；不改变元数据绑定或封面显示偏好。</p>
+        bodyHTML: `<p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);line-height:1.6">显式读取系列首卷归档第 1 页生成系列缩略图，默认跳过已有数据库封面或缓存的系列（供书架与第 1 卷展示，并同步缓存第 1 卷单卷封面；如需逐卷补提未匹配分卷，请使用「提取归档卷封面」）；不改变元数据绑定或封面显示偏好。</p>
           <label class="check-row"><input id="cover-unbound" type="checkbox" checked><span>仅提取未匹配元数据且缺有效封面的系列（跳过已有数据库封面或缓存）</span></label>
           <label class="check-row"><input id="cover-all" type="checkbox" ${local ? 'checked' : ''}><span>全库处理</span></label>
           <div class="field"><label for="cover-limit">最多处理最近更新的系列数</label>

@@ -1729,9 +1729,14 @@ func TestInvariantV451Gates(t *testing.T) {
 		t.Fatal("internal/database/watch_settings.go: type CD2WatchConfig struct not found")
 	}
 
-	// 4. §5.14 komgaBookThumbnail must only call GetBookCoverForThumbnail + GetForThumbnail (NEVER thumbs.Get),
-	//    and komgaBookPageThumbnail / komgaPageImageHead must stay zero-implicit-unpack.
+	// 4. All four book-thumbnail handlers (komgaBookThumbnail, opdsKomgaBookThumbnail,
+	//    opdsSuwayomiChapterThumbnail, koboThumbnail) must NEVER borrow series covers
+	//    (forbid GetForThumbnail, thumbs.Get, serveSeriesThumb*) and must NEVER unpack
+	//    source archives (forbid EnsureComic, ListPages, GetPage, VisitConversionPages,
+	//    OpenBook, ReadPage). komgaBookPageThumbnail / komgaPageImageHead stay zero-unpack.
 	_, thumbsAST, _ := parseRelAST("internal/httpserver/komga_thumbnails.go")
+	_, opdsAST, opdsRaw := parseRelAST("internal/httpserver/opds.go")
+	_, koboAST, _ := parseRelAST("internal/httpserver/kobo.go")
 	findFunc := func(fileAST *ast.File, name string) *ast.FuncDecl {
 		for _, decl := range fileAST.Decls {
 			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name != nil && fn.Name.Name == name && fn.Body != nil {
@@ -1740,41 +1745,48 @@ func TestInvariantV451Gates(t *testing.T) {
 		}
 		return nil
 	}
-	bookThumbFn := findFunc(thumbsAST, "komgaBookThumbnail")
-	if bookThumbFn == nil {
-		t.Fatal("internal/httpserver/komga_thumbnails.go: komgaBookThumbnail not found")
+	checkNoSeriesBorrowOrUnpack := func(fileLabel, fnName string, fn *ast.FuncDecl, requiredBookCall string) {
+		t.Helper()
+		if fn == nil {
+			t.Fatalf("%s: %s not found", fileLabel, fnName)
+		}
+		calledRequired := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			name := sel.Sel.Name
+			if name == requiredBookCall {
+				calledRequired = true
+			}
+			switch {
+			case name == "GetForThumbnail" || name == "serveSeriesThumbOrPlaceholder" ||
+				name == "serveKomgaSeriesThumb" || strings.HasPrefix(name, "serveSeriesThumb"):
+				t.Fatalf("%s (%s) must not borrow series cover via %s()", fileLabel, fnName, name)
+			case name == "Get":
+				if recvSel, ok := sel.X.(*ast.SelectorExpr); ok && recvSel.Sel.Name == "thumbs" {
+					t.Fatalf("%s (%s) must not invoke thumbs.Get() to borrow series cover", fileLabel, fnName)
+				}
+				if recvIdent, ok := sel.X.(*ast.Ident); ok && strings.Contains(strings.ToLower(recvIdent.Name), "thumb") {
+					t.Fatalf("%s (%s) must not invoke %s.Get() to borrow series cover", fileLabel, fnName, recvIdent.Name)
+				}
+			case name == "EnsureComic" || name == "ListPages" || name == "GetPage" ||
+				name == "VisitConversionPages" || name == "OpenBook" || name == "ReadPage":
+				t.Fatalf("%s (%s) must not invoke archive-unpacking method %s()", fileLabel, fnName, name)
+			}
+			return true
+		})
+		if requiredBookCall != "" && !calledRequired {
+			t.Fatalf("%s (%s) must call %s()", fileLabel, fnName, requiredBookCall)
+		}
 	}
-	calledBookForThumb := false
-	calledSeriesForThumb := false
-	ast.Inspect(bookThumbFn.Body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		switch sel.Sel.Name {
-		case "GetBookCoverForThumbnail":
-			calledBookForThumb = true
-		case "GetForThumbnail":
-			calledSeriesForThumb = true
-		case "Get":
-			if recvSel, ok := sel.X.(*ast.SelectorExpr); ok && recvSel.Sel.Name == "thumbs" {
-				t.Fatalf("komgaBookThumbnail must not invoke thumbs.Get() — use GetForThumbnail() (§5.14)")
-			}
-			if recvIdent, ok := sel.X.(*ast.Ident); ok && strings.Contains(strings.ToLower(recvIdent.Name), "thumb") {
-				t.Fatalf("komgaBookThumbnail must not invoke %s.Get() — use GetForThumbnail() (§5.14)", recvIdent.Name)
-			}
-		case "ListPages", "GetPage", "EnsureComic", "OpenBook":
-			t.Fatalf("komgaBookThumbnail must not invoke archive-unpacking method %s() (§5.14)", sel.Sel.Name)
-		}
-		return true
-	})
-	if !calledBookForThumb || !calledSeriesForThumb {
-		t.Fatalf("komgaBookThumbnail must call both GetBookCoverForThumbnail (%v) and GetForThumbnail (%v) (§5.14)",
-			calledBookForThumb, calledSeriesForThumb)
+	checkNoSeriesBorrowOrUnpack("internal/httpserver/komga_thumbnails.go", "komgaBookThumbnail", findFunc(thumbsAST, "komgaBookThumbnail"), "GetBookCoverForThumbnail")
+	checkNoSeriesBorrowOrUnpack("internal/httpserver/opds.go", "opdsKomgaBookThumbnail", findFunc(opdsAST, "opdsKomgaBookThumbnail"), "GetBookCover")
+	checkNoSeriesBorrowOrUnpack("internal/httpserver/opds.go", "opdsSuwayomiChapterThumbnail", findFunc(opdsAST, "opdsSuwayomiChapterThumbnail"), "GetBookCover")
+	checkNoSeriesBorrowOrUnpack("internal/httpserver/kobo.go", "koboThumbnail", findFunc(koboAST, "koboThumbnail"), "GetBookCover")
+	if !strings.Contains(string(opdsRaw), `r.Get("/series/{seriesID}/chapter/{chapterID}/thumbnail", s.opdsSuwayomiChapterThumbnail)`) {
+		t.Fatal("internal/httpserver/opds.go: suwayomiOPDSRoutes must register /series/{seriesID}/chapter/{chapterID}/thumbnail")
 	}
 	for _, fnName := range []string{"komgaBookPageThumbnail", "komgaPageImageHead"} {
 		fn := findFunc(thumbsAST, fnName)

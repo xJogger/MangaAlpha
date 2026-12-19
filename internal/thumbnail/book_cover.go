@@ -573,18 +573,36 @@ func (s *Service) HasSourceBookBangumiCover(ctx context.Context, book database.B
 }
 
 func (s *Service) HasBookUserCover(ctx context.Context, book database.Book) (bool, error) {
-	return s.hasBookMetadataCover(ctx, book, false)
+	return s.hasBookMetadataCover(ctx, book, false, false)
 }
 
 // HasBookMetadataCover checks configured covers without fetching an image.
 func (s *Service) HasBookMetadataCover(ctx context.Context, book database.Book) (bool, error) {
-	return s.hasBookMetadataCover(ctx, book, true)
+	return s.hasBookMetadataCover(ctx, book, true, true)
 }
 
-func (s *Service) hasBookMetadataCover(ctx context.Context, book database.Book, includeBangumi bool) (bool, error) {
+func (s *Service) hasBookMetadataCover(ctx context.Context, book database.Book, includeBangumi, respectBookSource bool) (bool, error) {
 	candidates, err := s.bookCoverCandidates(ctx, book)
 	if err != nil {
 		return false, err
+	}
+	if len(candidates) == 0 {
+		return false, nil
+	}
+	// Tier 1: custom covers always take precedence across the full candidate chain.
+	for _, candidate := range candidates {
+		if !candidate.allowed {
+			continue
+		}
+		if candidate.meta.CustomCoverPath != "" || candidate.meta.CustomCoverURL != "" {
+			return true, nil
+		}
+	}
+	if respectBookSource {
+		src := strings.ToLower(strings.TrimSpace(candidates[0].meta.CoverSource))
+		if src == database.CoverSourceBook || src == "archive" {
+			return false, nil
+		}
 	}
 	showNSFW := s.store.ShowNSFW(ctx)
 	memberBangumi := !database.ProtectedBookMatch(candidates[0].meta.MatchOrigin)
@@ -594,7 +612,7 @@ func (s *Service) hasBookMetadataCover(ctx context.Context, book database.Book, 
 		}
 		m := candidate.meta
 		allowBangumi := includeBangumi && (i == 0 || memberBangumi)
-		if m.CustomCoverPath != "" || m.CustomCoverURL != "" || m.ExtCoverPath != "" || m.ExtCoverURL != "" ||
+		if m.ExtCoverPath != "" || m.ExtCoverURL != "" ||
 			(allowBangumi && m.BgmSubjectID > 0 && (showNSFW || !m.BgmIsNSFW)) {
 			return true, nil
 		}
@@ -677,11 +695,16 @@ func (s *Service) NeedsEPUBCover(ctx context.Context, book database.Book) bool {
 		return false
 	}
 	meta, ok, err := s.store.BookMetadataByID(ctx, book.ID)
-	if err == nil && ok && meta.CoverSource != database.CoverSourceBook {
-		if meta.CustomCoverPath != "" || meta.CustomCoverURL != "" ||
-			meta.ExtCoverPath != "" || meta.ExtCoverURL != "" ||
-			meta.BgmCoverPath != "" || meta.BgmCoverURL != "" {
+	if err == nil && ok {
+		if meta.CustomCoverPath != "" || meta.CustomCoverURL != "" {
 			return false
+		}
+		src := strings.ToLower(strings.TrimSpace(meta.CoverSource))
+		if src != database.CoverSourceBook && src != "archive" {
+			if meta.ExtCoverPath != "" || meta.ExtCoverURL != "" ||
+				meta.BgmCoverPath != "" || meta.BgmCoverURL != "" {
+				return false
+			}
 		}
 	}
 	return true

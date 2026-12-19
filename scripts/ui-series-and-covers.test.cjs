@@ -1406,6 +1406,8 @@ test('series detail exposes One-shot toggle when canToggleOneShot=true, read-onl
   assert.equal(batchCoverBtn.textContent, '提取归档卷封面');
   batchCoverBtn.onclick();
   assert.match(h.modalRoot.innerHTML, /提取归档卷封面 · 多卷连载/);
+  assert.match(h.modalRoot.innerHTML, /默认补提缺失单卷封面的分卷；始终保留自定义封面与已匹配的 Bangumi\/外部单卷封面/);
+  assert.match(h.modalRoot.innerHTML, /重新提取已缓存的本地卷封面（仍自动保留自定义及已匹配的单卷元数据封面）/);
   assert.match(h.modalRoot.innerHTML, /离线数据库单卷封面请前往「元数据与刮削」按顺延链匹配/);
   assert.equal(h.doc.getElementById('bm-job-extra'), null, 'archive cover extraction modal must not render fallback toggle');
   assert.deepEqual(

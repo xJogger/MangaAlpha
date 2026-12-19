@@ -372,6 +372,15 @@ VALUES('b1',778,'bangumi',CURRENT_TIMESTAMP);`); err != nil {
 		return nil, context.Canceled
 	})
 
+	sRows, err := store.SeriesRowIDs(ctx, []string{"s1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bRows, err := store.BookRowIDs(ctx, []string{"b1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	// Test mid-flight cancellation on series, book, collection, readlist, OPDS, Kobo, and admin Bangumi subject cover.
 	endpoints := []struct {
 		name string
@@ -384,6 +393,7 @@ VALUES('b1',778,'bangumi',CURRENT_TIMESTAMP);`); err != nil {
 		{"komgaReadListThumbnail", "/api/v1/readlists/" + rl.ID + "/thumbnail", true},
 		{"opdsKomgaSeriesThumbnail", "/opds/v1.2/series/s1/thumbnail", true},
 		{"opdsKomgaBookThumbnail", "/opds/v1.2/books/b1/thumbnail", true},
+		{"opdsSuwayomiChapterThumbnail", fmt.Sprintf("/api/opds/v1.2/series/%d/chapter/%d/thumbnail", sRows["s1"], bRows["b1"]), true},
 		{"koboThumbnail", koboURL.Path + "/v1/books/comic:b1/thumbnail", false},
 		{"bangumiSubjectCover", "/admin/api/bangumi/subjects/999/cover", true},
 	}
@@ -435,10 +445,9 @@ VALUES('b1',778,'bangumi',CURRENT_TIMESTAMP);`); err != nil {
 			if errCnt := logCap.errorCount(); errCnt != 0 {
 				t.Fatalf("%s canceled logged %d ERROR records, want 0", tc.name, errCnt)
 			}
-			// For book thumbnails with series fallback (opdsKomgaBookThumbnail / koboThumbnail),
-			// canceling during GetBookCover must NOT proceed to secondary series cover fetch!
-			if (tc.name == "opdsKomgaBookThumbnail" || tc.name == "koboThumbnail") && fetchCalls.Load() > 1 {
-				t.Fatalf("%s invoked secondary fallback fetch after cancel (calls=%d)", tc.name, fetchCalls.Load())
+			// Book thumbnail endpoints must never trigger any secondary series cover fetch after cancel!
+			if (tc.name == "opdsKomgaBookThumbnail" || tc.name == "opdsSuwayomiChapterThumbnail" || tc.name == "koboThumbnail") && fetchCalls.Load() > 1 {
+				t.Fatalf("%s invoked secondary fetch after cancel (calls=%d)", tc.name, fetchCalls.Load())
 			}
 		})
 	}

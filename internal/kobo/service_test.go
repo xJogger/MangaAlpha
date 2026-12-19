@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"log/slog"
@@ -551,6 +553,90 @@ VALUES(?,?,?,?,?,?,?,'',?,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan')`
 	}
 	if service.isInFailedCooldown(altProfileKey) || service.isInFailedCooldown(curProfileKey) {
 		t.Fatal("explicit EnqueueComics must clear book cooldown across all device profiles via ClearBookCooldown")
+	}
+}
+
+func TestKoboConvertCapturesFirstPageForImageAndPDFAndReadCachedCover(t *testing.T) {
+	ctx := t.Context()
+	device := database.KoboDevice{ID: "dev-cover", ModelID: "custom", CustomWidth: 200, CustomHeight: 300, IsColor: true, SpreadMode: "keep", Gamma: 1}
+
+	// 1. Image page (len(page.Data) > 0): copies original page 1 bytes.
+	var imgBuf bytes.Buffer
+	srcImg := image.NewRGBA(image.Rect(0, 0, 24, 36))
+	for y := range 36 {
+		for x := range 24 {
+			srcImg.SetRGBA(x, y, color.RGBA{R: 30, G: 190, B: 60, A: 255})
+		}
+	}
+	if err := png.Encode(&imgBuf, srcImg); err != nil {
+		t.Fatal(err)
+	}
+	origPage1 := imgBuf.Bytes()
+	var capturedImg []byte
+	var epubOut bytes.Buffer
+	if err := convertComicToKepubWithFirstPage(ctx, &epubOut, ComicMeta{ID: "img-1", Title: "Img"}, device,
+		func(ctx context.Context, beforePage func(context.Context) error, visit func(archive.ConversionPage) error) error {
+			if err := beforePage(ctx); err != nil {
+				return err
+			}
+			return visit(archive.ConversionPage{Data: origPage1})
+		}, nil, nil, func(b []byte) { capturedImg = b },
+	); err != nil {
+		t.Fatalf("convertComicToKepubWithFirstPage(image): %v", err)
+	}
+	if !bytes.Equal(capturedImg, origPage1) {
+		t.Fatalf("captured image page 1 len=%d, want exact copy len=%d", len(capturedImg), len(origPage1))
+	}
+
+	// 2. Rendered PDF page (len(page.Data) == 0, page.Rendered != nil): captures first encoded JPEG bytes.
+	var capturedPDF []byte
+	var pdfOut bytes.Buffer
+	if err := convertComicToKepubWithFirstPage(ctx, &pdfOut, ComicMeta{ID: "pdf-1", Title: "PDF"}, device,
+		func(ctx context.Context, beforePage func(context.Context) error, visit func(archive.ConversionPage) error) error {
+			if err := beforePage(ctx); err != nil {
+				return err
+			}
+			return visit(archive.ConversionPage{Rendered: srcImg})
+		}, nil, nil, func(b []byte) { capturedPDF = b },
+	); err != nil {
+		t.Fatalf("convertComicToKepubWithFirstPage(pdf): %v", err)
+	}
+	if len(capturedPDF) == 0 {
+		t.Fatal("expected captured JPEG bytes for rendered PDF page 1")
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(capturedPDF)); err != nil {
+		t.Fatalf("captured PDF page 1 is not valid JPEG: %v", err)
+	}
+
+	// 3. ReadCachedComicCover reads OEBPS/images/1.jpg from kobo-cache without source archive,
+	//    skips EPUB books, and returns false on cache miss.
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "kobo-cache")
+	c, err := NewCache(cacheDir, 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{Cache: c}
+	comicBook := database.Book{ID: "comic-cached", Name: "Vol01.cbz", Size: 123}
+	if data, ok := svc.ReadCachedComicCover(comicBook, device); ok || len(data) != 0 {
+		t.Fatalf("expected cache miss before writing KePub, got ok=%v len=%d", ok, len(data))
+	}
+	if _, err := c.Write(ctx, ComicCacheKey(comicBook, device), func(w io.Writer) error {
+		_, err := w.Write(epubOut.Bytes())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cover, ok := svc.ReadCachedComicCover(comicBook, device)
+	if !ok || len(cover) == 0 {
+		t.Fatalf("ReadCachedComicCover hit=(%v, %d), want (true, >0)", ok, len(cover))
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(cover)); err != nil {
+		t.Fatalf("ReadCachedComicCover returned invalid JPEG: %v", err)
+	}
+	epubBook := database.Book{ID: "epub-book", Name: "Novel.epub", Size: 123}
+	if data, ok := svc.ReadCachedComicCover(epubBook, device); ok || len(data) != 0 {
+		t.Fatalf("ReadCachedComicCover must skip EPUB books, got ok=%v len=%d", ok, len(data))
 	}
 }
 

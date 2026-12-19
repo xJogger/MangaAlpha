@@ -218,11 +218,11 @@
     const isCovers = operation === 'batch_book_covers';
     const title = isCovers ? `提取归档卷封面 · ${targetName}` : `批量读取 ComicInfo · ${targetName}`;
     const desc = isCovers
-      ? '显式从漫画归档第 1 页提取并缓存单卷封面（默认跳过已有有效封面与自定义封面，自动跳过固实 RAR 与未解锁加密包）。离线数据库单卷封面请前往「元数据与刮削」按顺延链匹配。'
+      ? '显式从漫画归档第 1 页提取并缓存单卷封面（默认补提缺失单卷封面的分卷；始终保留自定义封面与已匹配的 Bangumi/外部单卷封面，自动跳过固实 RAR 与未解锁加密包）。离线数据库单卷封面请前往「元数据与刮削」按顺延链匹配。'
       : '显式按需流式读取漫画归档内的 ComicInfo.xml 并缓存卷元数据（自动跳过固实 RAR、加密包及手工锁定字段）。';
     const extraLabel = '顺带补全第 1 页卷封面';
     const forceLabel = isCovers
-      ? '覆盖已缓存卷封面（保留自定义封面；默认跳过已有封面）'
+      ? '重新提取已缓存的本地卷封面（仍自动保留自定义及已匹配的单卷元数据封面）'
       : '强制重读（重新解析已读过 ComicInfo 的卷）';
     openModal({
       title,
@@ -689,7 +689,7 @@
           ${retryTrackerAction}
           <div class="action-menu-divider"></div>
           <div class="action-menu-group-label">归档与封面</div>
-          ${actionMenuItem('提取归档卷封面', `id="btn-series-batch-covers" ${books.length ? '' : 'disabled'}`)}
+          ${actionMenuItem('提取归档卷封面', `id="btn-series-batch-covers" title="逐卷补提未匹配分卷的单卷封面" ${books.length ? '' : 'disabled'}`)}
           ${actionMenuItem('批量读取 ComicInfo', `id="btn-series-batch-comicinfo" ${books.length ? '' : 'disabled'}`)}
           ${resetAction ? `<div class="action-menu-divider"></div>${resetAction}` : ''}
         `, '管理', '') : resetAction || retryTrackerAction ? renderActionMenu('⋯', resetAction + retryTrackerAction, '作品操作', '') : ''}`;
@@ -892,8 +892,8 @@
           <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">
             <button type="button" class="btn btn-sm" data-maint="series_index" data-force="false">${isOneShotView ? '生成归档索引' : '生成全部缺失索引'}</button>
             <button type="button" class="btn btn-sm" data-maint="series_index" data-force="true">${isOneShotView ? '强制重建归档索引' : '强制重建全部索引'}</button>
-            <button type="button" class="btn btn-sm" data-maint="series_thumbnail" data-force="false">生成本地首卷封面</button>
-            <button type="button" class="btn btn-sm" data-maint="series_thumbnail" data-force="true">强制重建本地封面</button>
+            <button type="button" class="btn btn-sm" data-maint="series_thumbnail" data-force="false" title="提取首卷作为系列封面（供书架与第 1 卷展示）">提取首卷作为系列封面</button>
+            <button type="button" class="btn btn-sm" data-maint="series_thumbnail" data-force="true" title="重新提取首卷作为系列封面（供书架与第 1 卷展示）">强制重建系列与首卷封面</button>
           </div>
           <div id="series-maint-jobs">${renderMaintJobRows(maintJobs)}</div>
         </div>

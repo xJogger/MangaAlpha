@@ -546,6 +546,7 @@ func (s *Server) suwayomiOPDSRoutes(r chi.Router) {
 	r.Get("/series/{seriesID}/chapters", s.opdsSuwayomiSeriesChapters)
 	r.Get("/series/{seriesID}/chapter/{chapterID}/metadata", s.opdsSuwayomiChapterMetadata)
 	r.Get("/series/{seriesID}/chapter/{chapterID}/page/{pageNumber}", s.opdsSuwayomiChapterPage)
+	r.Get("/series/{seriesID}/chapter/{chapterID}/thumbnail", s.opdsSuwayomiChapterThumbnail)
 	r.Get("/series/{seriesID}/thumbnail", s.opdsSuwayomiSeriesThumbnail)
 }
 
@@ -1155,7 +1156,7 @@ func (s *Server) renderSuwayomiChapterList(
 		// Suwayomi direct-stream fast path (/api/opds/v1.2/series/{sNum}/chapter/{bNum}/metadata)
 		// with lazy single-book indexing and full prev/next chapter navigation!
 		metaHref := fmt.Sprintf("%s/series/%d/chapter/%d/metadata", opdsSuwayomiBase, sRow, bRow)
-		thumbHref := fmt.Sprintf("%s/series/%d/thumbnail", opdsSuwayomiBase, sRow)
+		thumbHref := fmt.Sprintf("%s/series/%d/chapter/%d/thumbnail", opdsSuwayomiBase, sRow, bRow)
 
 		// Do NOT emit "Progress: N of M" in chapter list summaries: when /metadata omits
 		// pse:lastRead on a completed chapter (to reopen from page 1), opdsforcomic's
@@ -1420,7 +1421,7 @@ func (s *Server) opdsSuwayomiChapterMetadata(w http.ResponseWriter, r *http.Requ
 	if archive.IsPDF(book.Name) {
 		pageStreamHref += "&convert=jpeg"
 	}
-	thumbHref := fmt.Sprintf("%s/series/%d/thumbnail", opdsSuwayomiBase, sRow)
+	thumbHref := fmt.Sprintf("%s/series/%d/chapter/%d/thumbnail", opdsSuwayomiBase, sRow, bRow)
 	selfHref := fmt.Sprintf("%s/series/%d/chapter/%d/metadata", opdsSuwayomiBase, sRow, bRow)
 
 	streamTitle := "开始在线阅读"
@@ -1496,6 +1497,54 @@ func (s *Server) opdsSuwayomiSeriesThumbnail(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.serveSeriesThumbOrPlaceholder(w, r, series.ID)
+}
+
+func (s *Server) opdsSuwayomiChapterThumbnail(w http.ResponseWriter, r *http.Request) {
+	sRow, okS := parsePositiveInt64(chi.URLParam(r, "seriesID"))
+	bRow, okB := parsePositiveInt64(chi.URLParam(r, "chapterID"))
+	if !okS || !okB {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Chapter not found.")
+		return
+	}
+	series, err := s.store.SeriesByRowID(r.Context(), sRow)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Series not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	book, err := s.store.BookByRowID(r.Context(), bRow)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	if book.SeriesID != series.ID {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Chapter does not belong to series.")
+		return
+	}
+	var thumbErr error
+	if s.thumbs != nil {
+		data, found, tErr := s.thumbs.GetBookCover(r.Context(), book.ID)
+		if writeThumbnailCanceled(w, r, tErr) {
+			return
+		}
+		if errors.Is(tErr, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
+			return
+		}
+		if tErr == nil && found {
+			s.writeKomgaCover(w, r, data)
+			return
+		}
+		thumbErr = tErr
+	}
+	s.writeOPDSThumbnailFallback(w, r, thumbErr)
 }
 
 // ============================================================================
@@ -2363,19 +2412,21 @@ func (s *Server) opdsKomgaBookThumbnail(w http.ResponseWriter, r *http.Request) 
 		s.writeDBError(w, r, err)
 		return
 	}
+	var thumbErr error
 	if s.thumbs != nil {
-		data, found, err := s.thumbs.GetBookCover(r.Context(), book.ID)
-		if writeThumbnailCanceled(w, r, err) {
+		data, found, tErr := s.thumbs.GetBookCover(r.Context(), book.ID)
+		if writeThumbnailCanceled(w, r, tErr) {
 			return
 		}
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(tErr, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 			return
 		}
-		if err == nil && found {
+		if tErr == nil && found {
 			s.writeKomgaCover(w, r, data)
 			return
 		}
+		thumbErr = tErr
 	}
-	s.serveSeriesThumbOrPlaceholder(w, r, book.SeriesID)
+	s.writeOPDSThumbnailFallback(w, r, thumbErr)
 }

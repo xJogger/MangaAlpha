@@ -218,31 +218,6 @@ func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 		writeKomgaThumbnailErrorOrHead(w, r, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 		return
 	}
-	// Zero-unpack fallback to the owning series' cached/metadata cover sharing the same thumbCtx budget.
-	if !ok && err == nil {
-		book, bErr := s.store.BookByID(r.Context(), internalID)
-		if writeThumbnailCanceled(w, r, bErr) {
-			return
-		}
-		if errors.Is(bErr, sql.ErrNoRows) {
-			writeKomgaThumbnailErrorOrHead(w, r, http.StatusNotFound, "NOT_FOUND", "Book not found.")
-			return
-		}
-		if bErr != nil {
-			s.writeDBError(w, r, bErr)
-			return
-		}
-		if book.SeriesID != "" {
-			data, ok, err = s.thumbs.GetForThumbnail(thumbCtx, book.SeriesID)
-			if writeThumbnailCanceled(w, r, err) {
-				return
-			}
-			if errors.Is(err, sql.ErrNoRows) {
-				err = nil
-				ok = false
-			}
-		}
-	}
 	if err != nil && !errors.Is(err, thumbnail.ErrCoverWarming) {
 		if s.logger != nil {
 			s.logger.Error("book thumbnail", "error", err)

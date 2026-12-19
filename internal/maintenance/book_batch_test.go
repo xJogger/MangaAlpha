@@ -109,12 +109,138 @@ func TestBatchPageOneSkipsExistingBookCoversUnlessForced(t *testing.T) {
 			}
 			assertBatchTableCount(t, store, "zip_indexes", 1)
 			run = startBookBatch(t, manager, OperationBatchBookCovers, TargetSeries, "series", JobOptions{FallbackPage1: true, Force: true})
-			if run.GeneratedCount != 2 || run.SkippedCount != 0 {
-				t.Fatalf("forced page-one batch: %+v", run)
+			// Force=true re-extracts cached local page-1 thumbnails (book-2) while STILL skipping
+			// volumes that already have custom / Bangumi / external / imported covers (book-1) with zero unpack!
+			if run.GeneratedCount != 1 || run.SkippedCount != 1 {
+				t.Fatalf("forced page-one batch must still preserve book-1 metadata/custom cover: %+v", run)
 			}
-			assertBatchTableCount(t, store, "zip_indexes", 2)
+			assertBatchTableCount(t, store, "zip_indexes", 1)
+			assertBatchTableCount(t, store, "book_thumbnails", 1)
+			var book1Indexed int
+			if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM zip_indexes WHERE book_id='book-1'`).Scan(&book1Indexed); err != nil || book1Indexed != 0 {
+				t.Fatalf("forced page-one batch unexpectedly unpacked book-1: count=%d err=%v", book1Indexed, err)
+			}
 		})
 	}
+}
+
+func TestBatchBookCoversCoverSourceBookAndSeriesThumbnailDualWrite(t *testing.T) {
+	t.Run("cover_source_book_extracts_page1_without_force_and_skips_bangumi_batch", func(t *testing.T) {
+		store, thumbs, manager, page := bookBatchFixture(t)
+		ctx := t.Context()
+		if _, err := store.DB().ExecContext(ctx, `INSERT INTO series_metadata(series_id,bgm_subject_id,updated_at) VALUES('series',40,'')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO book_metadata(book_id,bgm_subject_id,ext_cover_url,cover_source) VALUES('book-1',41,'https://covers.example.test/ext.jpg','book')`,
+		); err != nil {
+			t.Fatal(err)
+		}
+		book1, err := store.BookByID(ctx, "book-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// No Tier 1 custom cover + explicit cover_source='book' => HasBookMetadataCover returns false.
+		if has, err := thumbs.HasBookMetadataCover(ctx, book1); err != nil || has {
+			t.Fatalf("HasBookMetadataCover(cover_source='book') = (%v, %v), want (false, nil)", has, err)
+		}
+
+		// 1. Bangumi batch (!force) must respect cover_source='book' (and legacy alias 'archive') and skip book-1!
+		var bgmFetchCalls atomic.Int32
+		thumbs.SetTankobonMatcher(func(_ context.Context, _ database.Series, _ database.SeriesMetadata, _ []thumbnail.VolumeMatchBook, _ bool) ([]thumbnail.VolumeMatchResult, error) {
+			return []thumbnail.VolumeMatchResult{
+				{BookID: "book-1", SubjectID: 41, NSFWKnown: true},
+				{BookID: "book-2", SubjectID: 42, NSFWKnown: true},
+			}, nil
+		})
+		thumbs.SetBangumiCoverFetcher(func(context.Context, string, int64) ([]byte, error) {
+			bgmFetchCalls.Add(1)
+			return page, nil
+		})
+		bgmRun := startBookBatch(t, manager, OperationBatchBookCovers, TargetSeries, "series", JobOptions{FallbackPage1: false, Force: false})
+		if bgmRun.GeneratedCount != 1 || bgmRun.SkippedCount != 1 || bgmFetchCalls.Load() != 1 {
+			t.Fatalf("Bangumi batch with book-1 cover_source='book': run=%+v fetchCalls=%d, want generated=1 skipped=1 fetchCalls=1",
+				bgmRun, bgmFetchCalls.Load())
+		}
+		// Also verify batchBookCover directly skips in-memory legacy alias cover_source='archive'.
+		genArchive, errArchive := manager.batchBookCover(ctx, book1, database.BookMetadata{CoverSource: "archive"}, &thumbnail.VolumeMatchResult{BookID: "book-1", SubjectID: 41, NSFWKnown: true}, nil, JobOptions{Force: false})
+		if genArchive || errArchive != nil || bgmFetchCalls.Load() != 1 {
+			t.Fatalf("batchBookCover(cover_source='archive', !force) = (%v, %v) fetchCalls=%d, want (false, nil, 1)", genArchive, errArchive, bgmFetchCalls.Load())
+		}
+
+		// 2. Local page-1 extraction (!force) must extract book-1 (since cover_source='book' bypasses Tier 2)
+		//    while skipping book-2 (which now has Bangumi binding with cover_source='auto')!
+		pageRun := startBookBatch(t, manager, OperationBatchBookCovers, TargetSeries, "series", JobOptions{FallbackPage1: true, Force: false})
+		if pageRun.GeneratedCount != 1 || pageRun.SkippedCount != 1 {
+			t.Fatalf("FallbackPage1 batch with book-1 cover_source='book': run=%+v, want generated=1 skipped=1", pageRun)
+		}
+		if hasThumb1, err := thumbs.HasBookThumbnail(ctx, book1); err != nil || !hasThumb1 {
+			t.Fatalf("expected book-1 thumbnail generated, got (%v, %v)", hasThumb1, err)
+		}
+		book2, err := store.BookByID(ctx, "book-2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasThumb2, err := thumbs.HasBookThumbnail(ctx, book2); err != nil || hasThumb2 {
+			t.Fatalf("expected book-2 (with Bangumi cover) to stay without local thumbnail, got (%v, %v)", hasThumb2, err)
+		}
+	})
+
+	t.Run("cover_source_book_with_custom_cover_still_protects_from_unpack", func(t *testing.T) {
+		store, thumbs, manager, _ := bookBatchFixture(t)
+		ctx := t.Context()
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO book_metadata(book_id,custom_cover_url,cover_source) VALUES('book-1','https://covers.example.test/custom.jpg','book')`,
+		); err != nil {
+			t.Fatal(err)
+		}
+		book1, err := store.BookByID(ctx, "book-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if has, err := thumbs.HasBookMetadataCover(ctx, book1); err != nil || !has {
+			t.Fatalf("HasBookMetadataCover with Tier 1 custom cover + cover_source='book' = (%v, %v), want (true, nil)", has, err)
+		}
+		run := startBookBatch(t, manager, OperationBatchBookCovers, TargetSeries, "series", JobOptions{FallbackPage1: true, Force: true})
+		if run.GeneratedCount != 1 || run.SkippedCount != 1 {
+			t.Fatalf("forced batch with book-1 custom cover: %+v, want generated=1 skipped=1", run)
+		}
+		var book1Indexed int
+		if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM zip_indexes WHERE book_id='book-1'`).Scan(&book1Indexed); err != nil || book1Indexed != 0 {
+			t.Fatalf("book-1 with custom cover must not be unpacked even with cover_source='book' + Force=true: count=%d err=%v", book1Indexed, err)
+		}
+	})
+
+	t.Run("series_thumbnail_maintenance_dual_writes_first_volume_book_thumbnail", func(t *testing.T) {
+		store, thumbs, manager, _ := bookBatchFixture(t)
+		ctx := t.Context()
+		run, err := manager.StartSeriesThumbnail(ctx, "series", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run = waitRun(t, manager, run.ID)
+		if run.Status != "success" || run.GeneratedCount != 1 {
+			t.Fatalf("StartSeriesThumbnail(force=false): %+v", run)
+		}
+		if valid, err := thumbs.HasValid(ctx, "series"); err != nil || !valid {
+			t.Fatalf("expected series thumbnail valid, got (%v, %v)", valid, err)
+		}
+		book1, err := store.BookByID(ctx, "book-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		book2, err := store.BookByID(ctx, "book-2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if has1, err := thumbs.HasBookThumbnail(ctx, book1); err != nil || !has1 {
+			t.Fatalf("expected volume 1 book_thumbnail dual-written, got (%v, %v)", has1, err)
+		}
+		if has2, err := thumbs.HasBookThumbnail(ctx, book2); err != nil || has2 {
+			t.Fatalf("expected volume 2 book_thumbnail untouched, got (%v, %v)", has2, err)
+		}
+		assertBatchTableCount(t, store, "zip_indexes", 1)
+	})
 }
 
 func TestBatchComicInfoSeriesAndLibraryResume(t *testing.T) {

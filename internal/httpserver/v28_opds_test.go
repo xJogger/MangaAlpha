@@ -406,6 +406,14 @@ func TestV28OPDSDualEntrypointsForKOReaderAndKomga(t *testing.T) {
 	}
 	ch1Num := metaMatches[0][2]
 	ch2Num := metaMatches[1][2]
+	wantCh1Thumb := fmt.Sprintf(`href="/api/opds/v1.2/series/%s/chapter/%s/thumbnail"`, seriesNum, ch1Num)
+	wantCh2Thumb := fmt.Sprintf(`href="/api/opds/v1.2/series/%s/chapter/%s/thumbnail"`, seriesNum, ch2Num)
+	if !strings.Contains(chapListXML, wantCh1Thumb) || !strings.Contains(chapListXML, wantCh2Thumb) {
+		t.Fatalf("Suwayomi chapters list must link per-chapter thumbnail URLs (%s, %s):\n%s", wantCh1Thumb, wantCh2Thumb, chapListXML)
+	}
+	if strings.Contains(chapListXML, fmt.Sprintf(`href="/api/opds/v1.2/series/%s/thumbnail"`, seriesNum)) {
+		t.Fatalf("Suwayomi chapters list must NOT reuse series thumbnail URL:\n%s", chapListXML)
+	}
 
 	// Tap chapter 1 metadata: lazy-indexes ONLY book 1!
 	ch1MetaPath := fmt.Sprintf("/api/opds/v1.2/series/%s/chapter/%s/metadata", seriesNum, ch1Num)
@@ -425,6 +433,9 @@ func TestV28OPDSDualEntrypointsForKOReaderAndKomga(t *testing.T) {
 	}
 	if strings.Contains(metaXML, "http://opds-spec.org/acquisition") {
 		t.Fatalf("chapter metadata must NOT expose whole-book acquisition download link")
+	}
+	if !strings.Contains(metaXML, wantCh1Thumb) || strings.Contains(metaXML, fmt.Sprintf(`href="/api/opds/v1.2/series/%s/thumbnail"`, seriesNum)) {
+		t.Fatalf("chapter 1 metadata must link chapter thumbnail %s instead of series thumbnail:\n%s", wantCh1Thumb, metaXML)
 	}
 	_ = store.DB().QueryRowContext(ctx, `SELECT count(*) FROM zip_indexes`).Scan(&indexedCount)
 	if indexedCount != 1 {
@@ -609,9 +620,10 @@ func TestV28OPDSDualEntrypointsForKOReaderAndKomga(t *testing.T) {
 		t.Fatalf("in-progress series should leave on-deck:\n%s", onDeckRec2.Body.String())
 	}
 
-	// Thumbnails (series & book reuse series cover cleanly)
+	// Thumbnails (series & per-chapter/book endpoints serve valid images without borrowing series covers)
 	for _, thumbPath := range []string{
 		fmt.Sprintf("/api/opds/v1.2/series/%s/thumbnail", seriesNum),
+		fmt.Sprintf("/api/opds/v1.2/series/%s/chapter/%s/thumbnail", seriesNum, ch1Num),
 		"/opds/v1.2/series/" + alphaSeries.ID + "/thumbnail",
 		"/opds/v1.2/books/" + alphaBooks[0].ID + "/thumbnail",
 		"/opds/v1.2/books/" + alphaBooks[0].ID + "/thumbnail/small",

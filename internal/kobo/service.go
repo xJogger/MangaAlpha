@@ -1,6 +1,7 @@
 package kobo
 
 import (
+	"archive/zip"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -63,6 +64,9 @@ type Service struct {
 	failedCooldown     map[CacheKey]time.Time
 	failedPasswordKeys map[CacheKey]struct{}
 	nowFunc            func() time.Time
+
+	hookMu                 sync.RWMutex
+	firstPageThumbnailHook func(ctx context.Context, book database.Book, page1 []byte)
 }
 
 func NewService(ctx context.Context, dataDir string, store *database.Store, archives *archive.Service) (*Service, error) {
@@ -93,6 +97,59 @@ func (s *Service) now() time.Time {
 		return s.nowFunc().UTC()
 	}
 	return time.Now().UTC()
+}
+
+// SetFirstPageThumbnailHook registers an optional best-effort callback invoked
+// after a comic KePub conversion commits successfully with the captured first
+// page image bytes, avoiding any extra unpack of the source archive.
+func (s *Service) SetFirstPageThumbnailHook(fn func(ctx context.Context, book database.Book, page1 []byte)) {
+	if s == nil {
+		return
+	}
+	s.hookMu.Lock()
+	s.firstPageThumbnailHook = fn
+	s.hookMu.Unlock()
+}
+
+func (s *Service) firstPageHook() func(ctx context.Context, book database.Book, page1 []byte) {
+	if s == nil {
+		return nil
+	}
+	s.hookMu.RLock()
+	fn := s.firstPageThumbnailHook
+	s.hookMu.RUnlock()
+	return fn
+}
+
+const maxCachedComicCoverBytes = 16 << 20
+
+// ReadCachedComicCover reads OEBPS/images/1.jpg from an already-cached
+// .kepub.epub artifact in kobo-cache without opening the source archive or
+// triggering conversion.
+func (s *Service) ReadCachedComicCover(book database.Book, device database.KoboDevice) ([]byte, bool) {
+	if s == nil || s.Cache == nil || book.ID == "" || archive.IsEPUB(book.Name) {
+		return nil, false
+	}
+	file, ok := s.Cache.Get(ComicCacheKey(book, device))
+	if !ok || file == "" {
+		return nil, false
+	}
+	zr, err := zip.OpenReader(file)
+	if err != nil {
+		return nil, false
+	}
+	defer zr.Close()
+	for _, entry := range zr.File {
+		if entry.Name != "OEBPS/images/1.jpg" {
+			continue
+		}
+		data, err := readEPUBEntry(entry, maxCachedComicCoverBytes)
+		if err != nil || len(data) == 0 {
+			return nil, false
+		}
+		return data, true
+	}
+	return nil, false
 }
 
 func classifyPreconvertHardError(err error) (hard bool, passwordErr bool) {
@@ -756,12 +813,30 @@ func (s *Service) EnsureComic(ctx context.Context, deviceID, bookID string) (str
 func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book database.Book, explicit bool) Job {
 	key := ComicCacheKey(book, device)
 	scope, _ := database.UserScopeFromContext(ctx)
+	var capturedBook database.Book
+	var capturedFirstPage []byte
 	return Job{
 		Key:      key,
 		Explicit: explicit,
 		OnResult: func(err error, taskExplicit bool) {
+			page1 := capturedFirstPage
+			convBook := capturedBook
+			capturedFirstPage = nil
 			if err == nil {
 				s.ClearCooldown(key)
+				if len(page1) > 0 {
+					if hook := s.firstPageHook(); hook != nil {
+						s.bgMu.Lock()
+						baseCtx := s.bgCtx
+						s.bgMu.Unlock()
+						if baseCtx == nil {
+							baseCtx = context.Background()
+						}
+						hookCtx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+						hook(hookCtx, convBook, page1)
+						cancel()
+					}
+				}
 				return
 			}
 			if !taskExplicit {
@@ -771,6 +846,8 @@ func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book
 			}
 		},
 		Convert: func(ctx context.Context, out io.Writer, wait func(context.Context) error) error {
+			capturedBook = database.Book{}
+			capturedFirstPage = nil
 			ctx = database.WithUserScope(ctx, scope)
 			ctx, currentDevice, err := s.deviceContext(ctx, device.ID)
 			if err != nil {
@@ -813,7 +890,14 @@ func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book
 					return ctx.Err()
 				}
 			}
-			return convertComicToKepub(ctx, out, ComicMeta{
+			var onFirstPage func([]byte)
+			if s.firstPageHook() != nil {
+				onFirstPage = func(page1 []byte) {
+					capturedBook = currentBook
+					capturedFirstPage = page1
+				}
+			}
+			return convertComicToKepubWithFirstPage(ctx, out, ComicMeta{
 				ID:       currentBook.ID,
 				Title:    comicTitle(currentBook),
 				Author:   author,
@@ -822,7 +906,7 @@ func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book
 			}, currentDevice, source, wait,
 				func(pages []int) error {
 					return s.store.SaveKoboComicPageMap(ctx, key.filename(), currentBook.ID, pages)
-				})
+				}, onFirstPage)
 		}}
 }
 

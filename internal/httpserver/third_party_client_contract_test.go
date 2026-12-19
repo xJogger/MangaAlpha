@@ -613,7 +613,8 @@ VALUES('ser-warm','ext-src-1','ext-entry-1','https://covers.example.test/paper-l
 		t.Fatalf("cold thumbnail/HEAD endpoints unexpectedly populated zip_indexes: %d", n)
 	}
 
-	// 5. Book without own cover automatically reuses owning series' cached cover with zero unpack!
+	// 5. Book without own cover MUST NOT borrow owning series' cached cover (zero unpack!):
+	//    bare /books/{id}/thumbnail returns 404 missing, ?placeholder=1 returns 1x1 transparent PNG.
 	coldBook, err := f.store.BookByID(ctx, "book-cold")
 	if err != nil {
 		t.Fatal(err)
@@ -626,32 +627,53 @@ VALUES('ser-warm','ext-src-1','ext-entry-1','https://covers.example.test/paper-l
 		t.Fatalf("thumbs.Generate: %v", err)
 	}
 	if n := f.countTableWhere("book_thumbnails", ""); n != 0 {
-		t.Fatalf("expected 0 book_thumbnails to prove series cover reuse, got %d", n)
+		t.Fatalf("expected 0 book_thumbnails to prove strict isolation, got %d", n)
 	}
-	wReuse := reqOwner(http.MethodGet, "/api/v1/books/book-cold/thumbnail")
-	if wReuse.Code != http.StatusOK || wReuse.Header().Get("Content-Type") != "image/jpeg" || wReuse.Body.Len() == 0 {
-		t.Fatalf("book thumbnail series-cover reuse failed: status=%d headers=%v len=%d", wReuse.Code, wReuse.Header(), wReuse.Body.Len())
+	wMissing := reqOwner(http.MethodGet, "/api/v1/books/book-cold/thumbnail")
+	if wMissing.Code != http.StatusNotFound || wMissing.Header().Get("X-FK115-Cover-Status") != "missing" {
+		t.Fatalf("book without own cover must return 404 missing (never borrow series cover): status=%d headers=%v", wMissing.Code, wMissing.Header())
 	}
-	// Repeat all 6 HEAD endpoints now that series cover exists (page 1 & page 1 thumb still cold!).
+	wPh := reqOwner(http.MethodGet, "/api/v1/books/book-cold/thumbnail?placeholder=1")
+	if wPh.Code != http.StatusOK || wPh.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("book without own cover ?placeholder=1: status=%d headers=%v", wPh.Code, wPh.Header())
+	}
+	// Repeat HEAD endpoints while only series cover exists: book thumbnail & page thumbnail stay 404.
+	for _, p := range allSixHeadPaths {
+		w := reqOwner(http.MethodHead, p)
+		if w.Body.Len() != 0 {
+			t.Fatalf("series-only-cover HEAD %s wrote %d body bytes, want 0", p, w.Body.Len())
+		}
+		if strings.HasSuffix(p, "/pages/1/thumbnail") || strings.HasSuffix(p, "/books/book-cold/thumbnail") {
+			if w.Code != http.StatusNotFound {
+				t.Fatalf("series-only-cover HEAD %s status=%d, want 404", p, w.Code)
+			}
+		} else if w.Code != http.StatusOK {
+			t.Fatalf("series-only-cover HEAD %s status=%d, want 200", p, w.Code)
+		}
+	}
+	// Once book's own cached cover exists, GET & HEAD return 200 JPEG with zero unpack!
+	if err := f.thumbs.GenerateBookThumbnail(ctx, coldBook, seriesCoverBuf.Bytes()); err != nil {
+		t.Fatalf("thumbs.GenerateBookThumbnail: %v", err)
+	}
+	wOwn := reqOwner(http.MethodGet, "/api/v1/books/book-cold/thumbnail")
+	if wOwn.Code != http.StatusOK || wOwn.Header().Get("Content-Type") != "image/jpeg" || wOwn.Body.Len() == 0 {
+		t.Fatalf("book thumbnail with own cached cover failed: status=%d headers=%v len=%d", wOwn.Code, wOwn.Header(), wOwn.Body.Len())
+	}
 	for _, p := range allSixHeadPaths {
 		w := reqOwner(http.MethodHead, p)
 		if w.Body.Len() != 0 {
 			t.Fatalf("warm-cover HEAD %s wrote %d body bytes, want 0", p, w.Body.Len())
 		}
-		if strings.HasSuffix(p, "/pages/1/thumbnail") {
-			if w.Code != http.StatusNotFound {
-				t.Fatalf("warm-cover HEAD %s status=%d, want 404 (no page cache)", p, w.Code)
-			}
-		} else if w.Code != http.StatusOK {
+		if w.Code != http.StatusOK {
 			t.Fatalf("warm-cover HEAD %s status=%d, want 200", p, w.Code)
 		}
 	}
-	f.trap.assertZeroReads(t, "book series-cover reuse + warm HEAD on all 6 endpoints")
+	f.trap.assertZeroReads(t, "book cover isolation + own cached cover + warm HEAD on all 6 endpoints")
 	if n := f.countTableWhere("book_read_progress", ""); n != 0 {
 		t.Fatalf("HEAD endpoints wrote book_read_progress: %d", n)
 	}
 	if n := f.countTableWhere("zip_indexes", ""); n != 0 {
-		t.Fatalf("series-cover reuse + HEAD populated zip_indexes: %d", n)
+		t.Fatalf("book cover isolation + HEAD populated zip_indexes: %d", n)
 	}
 
 	// 6. Trap Self-Test: disarm fail-fast and perform an explicit reader page read;

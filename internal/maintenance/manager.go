@@ -153,6 +153,9 @@ func New(
 			if err := thumbnailService.GenerateWithOptions(ctx, book, coverData, force); err != nil {
 				return false, err
 			}
+			if err := thumbnailService.GenerateBookThumbnailWithOptions(ctx, book, coverData, force); err != nil && !errors.Is(err, context.Canceled) && logger != nil {
+				logger.Warn("generate first-volume book thumbnail during series thumbnail maintenance", "book_id", book.ID, "series_id", seriesID, "error", err)
+			}
 			if err := thumbnailService.SetGenerationDuration(ctx, seriesID, time.Since(started)); err != nil {
 				return false, err
 			}

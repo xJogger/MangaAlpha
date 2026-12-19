@@ -28,9 +28,10 @@ import (
 var ErrComicHasNoPages = errors.New("comic has no pages")
 
 const (
-	comicPageMapEntry = "META-INF/mangaalpha-pages.json"
-	epubMimetype      = "application/epub+zip"
-	epubContainer     = `<?xml version="1.0" encoding="UTF-8"?>
+	comicPageMapEntry         = "META-INF/mangaalpha-pages.json"
+	epubMimetype              = "application/epub+zip"
+	maxCapturedFirstPageBytes = 16 << 20
+	epubContainer             = `<?xml version="1.0" encoding="UTF-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`
 )
 
@@ -78,6 +79,12 @@ func ConvertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, dev
 func convertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, device database.KoboDevice,
 	source PageSource, wait func(context.Context) error, savePageMap func([]int) error,
 ) error {
+	return convertComicToKepubWithFirstPage(ctx, dst, meta, device, source, wait, savePageMap, nil)
+}
+
+func convertComicToKepubWithFirstPage(ctx context.Context, dst io.Writer, meta ComicMeta, device database.KoboDevice,
+	source PageSource, wait func(context.Context) error, savePageMap func([]int) error, onFirstPage func([]byte),
+) error {
 	model, err := ResolveModel(device)
 	if err != nil {
 		return err
@@ -98,6 +105,8 @@ func convertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, dev
 	}
 	sourcePage := 0
 	var pageMap []int
+	var firstPageBytes []byte
+	captureFirstPage := onFirstPage != nil
 	err = source(ctx, func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -108,6 +117,9 @@ func convertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, dev
 		return nil
 	}, func(page archive.ConversionPage) error {
 		sourcePage++
+		if captureFirstPage && sourcePage == 1 && len(page.Data) > 0 && len(page.Data) <= maxCapturedFirstPageBytes {
+			firstPageBytes = append([]byte(nil), page.Data...)
+		}
 		src, err := decodeComicPage(page)
 		if err != nil {
 			return err
@@ -126,8 +138,13 @@ func convertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, dev
 			}
 			img := processComicImage(src, part, model, device)
 			pageMap = append(pageMap, sourcePage)
-			if err := writeComicPage(zw, len(pageMap), img, direction); err != nil {
+			wantJPEG := captureFirstPage && len(pageMap) == 1 && len(firstPageBytes) == 0
+			encoded, err := writeComicPage(zw, len(pageMap), img, direction, wantJPEG)
+			if err != nil {
 				return err
+			}
+			if wantJPEG && len(encoded) > 0 && len(encoded) <= maxCapturedFirstPageBytes {
+				firstPageBytes = encoded
 			}
 		}
 		return nil
@@ -157,7 +174,12 @@ func convertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, dev
 		return err
 	}
 	if len(pageMap) != sourcePage && savePageMap != nil {
-		return savePageMap(pageMap)
+		if err := savePageMap(pageMap); err != nil {
+			return err
+		}
+	}
+	if onFirstPage != nil && len(firstPageBytes) > 0 {
+		onFirstPage(firstPageBytes)
 	}
 	return nil
 }
@@ -182,19 +204,31 @@ func decodeComicPage(page archive.ConversionPage) (image.Image, error) {
 	return img, nil
 }
 
-func writeComicPage(zw *zip.Writer, number int, img image.Image, direction string) error {
+func writeComicPage(zw *zip.Writer, number int, img image.Image, direction string, captureJPEG bool) ([]byte, error) {
 	w, err := zw.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("OEBPS/images/%d.jpg", number), Method: zip.Store})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := jpeg.Encode(w, img, &jpeg.Options{Quality: 82}); err != nil {
-		return err
+	var captured []byte
+	if captureJPEG {
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 82}); err != nil {
+			return nil, err
+		}
+		captured = buf.Bytes()
+		if _, err := w.Write(captured); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := jpeg.Encode(w, img, &jpeg.Options{Quality: 82}); err != nil {
+			return nil, err
+		}
 	}
 	width, height := img.Bounds().Dx(), img.Bounds().Dy()
 	xhtml := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml" dir="%s"><head><title>%d</title><meta name="viewport" content="width=%d, height=%d"/><style>@page{margin:0}html,body{margin:0;padding:0;width:100%%;height:100%%;text-align:center}img{display:block;margin:0 auto}</style></head><body><div id="book-columns"><div id="book-inner"><span class="koboSpan" id="kobo.1.1"><img src="images/%d.jpg" width="%d" height="%d" alt="Page %d"/></span></div></div></body></html>`,
 		direction, number, width, height, number, width, height, number)
-	return writeEPUBEntry(zw, fmt.Sprintf("OEBPS/page-%d.xhtml", number), xhtml)
+	return captured, writeEPUBEntry(zw, fmt.Sprintf("OEBPS/page-%d.xhtml", number), xhtml)
 }
 
 func writeComicPackage(zw *zip.Writer, meta ComicMeta, count int, direction string) error {

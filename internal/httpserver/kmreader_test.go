@@ -1427,7 +1427,7 @@ func TestV451Thumbnails1AContractPageThumbAndHead(t *testing.T) {
 	}
 	f.request(t, "owner", http.MethodGet, "/api/v1/books/volume/pages/3/thumbnail", "", http.StatusNotFound)
 
-	// 4. Book thumbnail zero-unpack fallback to owning series' cached cover (Generate writes ONLY series_thumbnails, leaving book_thumbnails empty).
+	// 4. Book thumbnail MUST NOT borrow owning series' cached cover (Generate writes ONLY series_thumbnails, leaving book_thumbnails empty).
 	var seriesJPG bytes.Buffer
 	sImg := image.NewRGBA(image.Rect(0, 0, 64, 96))
 	if err := jpeg.Encode(&seriesJPG, sImg, nil); err != nil {
@@ -1438,11 +1438,23 @@ func TestV451Thumbnails1AContractPageThumbAndHead(t *testing.T) {
 	}
 	var bookThumbCnt int
 	if err := f.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_thumbnails`).Scan(&bookThumbCnt); err != nil || bookThumbCnt != 0 {
-		t.Fatalf("expected 0 book_thumbnails to verify series fallback, got %d (err=%v)", bookThumbCnt, err)
+		t.Fatalf("expected 0 book_thumbnails to verify strict isolation, got %d (err=%v)", bookThumbCnt, err)
 	}
-	wBookFallback := f.request(t, "owner", http.MethodGet, "/api/v1/books/volume/thumbnail", "", http.StatusOK)
-	if wBookFallback.Header().Get("Content-Type") != "image/jpeg" || wBookFallback.Body.Len() == 0 {
-		t.Fatalf("book thumbnail fallback to series cover failed: status=%d headers=%v", wBookFallback.Code, wBookFallback.Header())
+	wBookMissing := f.request(t, "owner", http.MethodGet, "/api/v1/books/volume/thumbnail", "", http.StatusNotFound)
+	if wBookMissing.Header().Get("X-FK115-Cover-Status") != "missing" {
+		t.Fatalf("book without own cover must return 404 missing (never borrow series cover): headers=%v", wBookMissing.Header())
+	}
+	wBookPlaceholder := f.request(t, "owner", http.MethodGet, "/api/v1/books/volume/thumbnail?placeholder=1", "", http.StatusOK)
+	if wBookPlaceholder.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("book without own cover ?placeholder=1 must return 1x1 transparent PNG: headers=%v", wBookPlaceholder.Header())
+	}
+	// Populate the book's own cached thumbnail and confirm GET & HEAD serve 200 JPEG with zero unpack.
+	if err := f.thumbs.GenerateBookThumbnail(ctx, book, seriesJPG.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	wBookOwn := f.request(t, "owner", http.MethodGet, "/api/v1/books/volume/thumbnail", "", http.StatusOK)
+	if wBookOwn.Header().Get("Content-Type") != "image/jpeg" || wBookOwn.Body.Len() == 0 {
+		t.Fatalf("book thumbnail with own cached cover failed: status=%d headers=%v", wBookOwn.Code, wBookOwn.Header())
 	}
 	// HEAD on populated thumbnails returns 200 with Content-Length > 0 and empty body.
 	for _, p := range []string{
@@ -1456,7 +1468,7 @@ func TestV451Thumbnails1AContractPageThumbAndHead(t *testing.T) {
 			t.Fatalf("HEAD %s populated: bodyLen=%d headers=%v", p, wH.Body.Len(), wH.Header())
 		}
 	}
-	assertZeroUnpack("book fallback to series cover + cached page thumb + HEAD")
+	assertZeroUnpack("book cover isolation + own cached book cover + cached page thumb + HEAD")
 }
 
 func TestV451Basic2AMultiDeviceAndExpiredTokenSelfHeal(t *testing.T) {

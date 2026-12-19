@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
@@ -132,9 +133,7 @@ func (m *Manager) batchSeries(ctx context.Context, run *Run, seriesID string, op
 			case OperationBatchBookCovers:
 				if options.FallbackPage1 {
 					var hasCover bool
-					if !options.Force {
-						hasCover, err = m.thumbs.HasBookMetadataCover(ctx, book)
-					}
+					hasCover, err = m.thumbs.HasBookMetadataCover(ctx, book)
 					if err == nil && !hasCover {
 						generated, err = m.batchPageOne(ctx, book, options.Force)
 					}
@@ -193,6 +192,12 @@ func (m *Manager) matchSeriesVolumes(ctx context.Context, series database.Series
 }
 
 func (m *Manager) batchBookCover(ctx context.Context, book database.Book, meta database.BookMetadata, match *thumbnail.VolumeMatchResult, matchErr error, options JobOptions) (bool, error) {
+	if !options.Force {
+		src := strings.ToLower(strings.TrimSpace(meta.CoverSource))
+		if src == database.CoverSourceBook || src == "archive" {
+			return false, nil
+		}
+	}
 	hasUserCover, err := m.thumbs.HasBookUserCover(ctx, book)
 	if err != nil || (hasUserCover && !options.Force) {
 		return false, err

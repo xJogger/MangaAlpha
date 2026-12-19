@@ -1052,22 +1052,25 @@ func (s *Server) koboThumbnail(w http.ResponseWriter, r *http.Request) {
 		s.writeKoboPlaceholderJPEG(w)
 		return
 	}
-	if i.book.ID != "" && s.thumbs != nil {
-		cover, ok, err := s.thumbs.GetBookCover(r.Context(), i.book.ID)
-		if writeThumbnailCanceled(w, r, err) {
+	if i.book.ID != "" {
+		if s.thumbs != nil {
+			cover, ok, err := s.thumbs.GetBookCover(r.Context(), i.book.ID)
+			if writeThumbnailCanceled(w, r, err) {
+				return
+			}
+			if err == nil && ok {
+				s.writeKoboJPEG(w, r, cover.Bytes)
+				return
+			}
+		}
+		if writeThumbnailCanceled(w, r, nil) {
 			return
 		}
-		if err == nil && ok {
-			s.writeKoboJPEG(w, r, cover.Bytes)
-			return
-		}
-		cover, ok, err = s.thumbs.Get(r.Context(), i.book.SeriesID)
-		if writeThumbnailCanceled(w, r, err) {
-			return
-		}
-		if err == nil && ok {
-			s.writeKoboJPEG(w, r, cover.Bytes)
-			return
+		if s.kobo != nil {
+			if raw, ok := s.kobo.ReadCachedComicCover(i.book, koboDevice(r)); ok {
+				s.writeKoboJPEG(w, r, raw)
+				return
+			}
 		}
 	}
 	if writeThumbnailCanceled(w, r, nil) {
