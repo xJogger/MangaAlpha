@@ -403,6 +403,33 @@ func TestBuildSidecarSearchPlanWithMicroEngineEnrichment(t *testing.T) {
 		if !ok || !slices.Contains(mpFate.titles, "Fate/stay night [Heaven's Feel]") {
 			t.Fatalf("valid embedded-bracket title lost in enrichGalleryPartsWithMicro: ok=%v mp=%+v", ok, mpFate)
 		}
+
+		// 3. Paren-space/paren-paren crossing spans and unbalanced comma/ideographic-comma
+		//    author/circle spans are 100% blocked and never leak into extmeta mp.authors.
+		for _, tc := range []struct {
+			name      string
+			dirtySpan string
+			rawInput  string
+		}{
+			{"paren-space-square", "(虚构白石) [角川]", "「标题甲」 (虚构白石) [角川]"},
+			{"paren-paren", "(C103)(同人志)", "「标题甲」 (C103)(同人志)"},
+			{"unbalanced-comma-open", "虚构风铃, [虚构青木", "「标题甲」 虚构风铃, [虚构青木"},
+			{"unbalanced-ideographic-comma", "虚构星海]、[虚构青木", "「标题甲」 虚构星海]、[虚构青木"},
+		} {
+			for _, tagKind := range []int{bangumi.MicroTagBAuthor, bangumi.MicroTagPubCircle} {
+				tags := map[rune]int{}
+				for _, r := range tc.dirtySpan {
+					tags[r] = tagKind
+				}
+				eng := buildExtMetaTestMicroEngine(t, tags)
+				restore := bangumi.SetDefaultMicroEngineForTest(eng)
+				mpDirty, _ := enrichGalleryPartsWithMicro(tc.rawInput)
+				restore()
+				if len(mpDirty.authors) != 0 {
+					t.Fatalf("[%s tag=%d] enrichGalleryPartsWithMicro(%q) leaked dirty authors: %+v", tc.name, tagKind, tc.rawInput, mpDirty)
+				}
+			}
+		}
 	})
 
 	t.Run("real DefaultMicroEngine sidecar plan for catalog prefixes and anti-examples", func(t *testing.T) {

@@ -305,6 +305,13 @@ func TestHeadACrossBracketGuardsAndNoiseSingleRuneFragments(t *testing.T) {
 			"[虚构风铃](虚构白石)",
 			"【虚构风铃】（虚构白石）",
 			"(虚构白石)[Vol.01]",
+			"(虚构白石) [角川]",
+			"（虚构白石） 【角川】",
+			"(C103)(同人志)",
+			"(C103) (同人志)",
+			"（C103）（同人志）",
+			"虚构风铃, [虚构青木",
+			"虚构星海]、[虚构青木",
 			"虚构星海]中间[虚构青木",
 			"TCA0255[虚构星海",
 			"虚构星海]",
@@ -382,6 +389,54 @@ func TestHeadACrossBracketGuardsAndNoiseSingleRuneFragments(t *testing.T) {
 		gotBalancedCross := ParseSeriesHybridWithEngine(engBalancedCrossAuthor, rawParen, "")
 		if !slices.Equal(gotBalancedCross.Authors, []string{"虚构白石"}) {
 			t.Fatalf("crossing author span [虚构风铃](虚构白石) leaked into Authors: %v", gotBalancedCross.Authors)
+		}
+
+		// 2c. Force Head A to emit paren-space/paren-paren crossing spans and unbalanced
+		//     comma/ideographic-comma author spans, plus closed bracketed publishers "[角川]" / "［角川］":
+		//     all must be 100% blocked before/during Author merging without leaking into Authors.
+		for _, tc := range []struct {
+			name      string
+			dirtySpan string
+			rawInput  string
+		}{
+			{"paren-space-square", "(虚构白石) [角川]", "「标题甲」 (虚构白石) [角川]"},
+			{"paren-paren", "(C103)(同人志)", "「标题甲」 (C103)(同人志)"},
+			{"unbalanced-comma-open", "虚构风铃, [虚构青木", "「标题甲」 虚构风铃, [虚构青木"},
+			{"unbalanced-ideographic-comma", "虚构星海]、[虚构青木", "「标题甲」 虚构星海]、[虚构青木"},
+		} {
+			tags := map[rune]int{}
+			for _, r := range tc.dirtySpan {
+				tags[r] = MicroTagBAuthor
+			}
+			eng := buildDeterministicTaggingMASM(t, 64, tags)
+
+			// Direct ParseFilename check: verify Head A actually tagged the dirty span as Author,
+			// and ParseFilename dropped it BEFORE splitMicroAuthorSpan could peel off clean tokens.
+			pf := eng.ParseFilename(tc.dirtySpan)
+			if len(pf.Tags) == 0 || (pf.Tags[0] != MicroTagBAuthor && pf.Tags[0] != MicroTagIAuthor) {
+				t.Fatalf("[%s] synthetic engine did not emit Author tag for %q: tags=%v", tc.name, tc.dirtySpan, pf.Tags)
+			}
+			if len(pf.Authors) != 0 {
+				t.Fatalf("[%s] ParseFilename(%q) leaked dirty authors: %v", tc.name, tc.dirtySpan, pf.Authors)
+			}
+
+			gotDirty := ParseSeriesHybridWithEngine(eng, tc.rawInput, "")
+			if len(gotDirty.Authors) != 0 {
+				t.Fatalf("[%s] ParseSeriesHybridWithEngine(%q) leaked dirty authors: %v", tc.name, tc.rawInput, gotDirty.Authors)
+			}
+		}
+
+		for _, pubSpan := range []string{"[角川]", "［角川］", "【东立】"} {
+			pubTags := map[rune]int{}
+			for _, r := range pubSpan {
+				pubTags[r] = MicroTagBAuthor
+			}
+			engPub := buildDeterministicTaggingMASM(t, 64, pubTags)
+			rawPub := "「标题甲」 " + pubSpan
+			gotPub := ParseSeriesHybridWithEngine(engPub, rawPub, "")
+			if len(gotPub.Authors) != 0 {
+				t.Fatalf("closed bracket publisher %q leaked into Authors: %v", pubSpan, gotPub.Authors)
+			}
 		}
 
 		// 3. Single-rune noise fragments from [Vol.01末] ("末") and [Vol.01-Vol.02鴿] ("鴿") are blocked
@@ -462,13 +517,20 @@ func TestHeadACrossBracketGuardsAndNoiseSingleRuneFragments(t *testing.T) {
 			{"86[虚构安里]", "86", "虚构安里"},
 			{"3x3 EYES[虚构高田]", "3x3 EYES", "虚构高田"},
 			{"X[CLAMP]", "X", "CLAMP"},
+			{"X[虚构五十岚大介]", "X", "虚构五十岚大介"},
+			{"X[あずまきよひこ]", "X", "あずまきよひこ"},
+			{"AKB0048[虚构美树子][角川]", "AKB0048", "虚构美树子"},
 			{"07-GHOST[虚构雨宫]", "07-GHOST", "虚构雨宫"},
+			{"009-1[虚构石森][角川]", "009-1", "虚构石森"},
+			{"[009-1][虚构石森]", "009-1", "虚构石森"},
+			{"009-1 Vol.01", "009-1", ""},
+			{"01.5[虚构作者]", "01.5", "虚构作者"},
 		} {
 			got := ParseSeriesHybridWithEngine(eng, tc.raw, "")
 			if !slices.Contains(got.Candidates, tc.wantTitle) {
 				t.Errorf("real hybrid(%q) lost title %q: candidates=%v", tc.raw, tc.wantTitle, got.Candidates)
 			}
-			if !slices.Contains(got.Authors, tc.wantAuthor) {
+			if tc.wantAuthor != "" && !slices.Contains(got.Authors, tc.wantAuthor) {
 				t.Errorf("real hybrid(%q) lost author %q: authors=%v", tc.raw, tc.wantAuthor, got.Authors)
 			}
 			for _, c := range got.Candidates {

@@ -93,7 +93,7 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 			if cleaned == "" {
 				continue
 			}
-			if !bareNumericTitleRe.MatchString(cleaned) && !microNumericSymbolTitleRe.MatchString(cleaned) &&
+			if !bareNumericTitleRe.MatchString(cleaned) && !microNumericSymbolTitleRe.MatchString(cleaned) && !isDescendingHyphenCodeTitle(cleaned) &&
 				isFragmentOfNoiseBracket(cleaned, noiseBracketKeys, nonNoiseSurfaceKey) {
 				continue
 			}
@@ -160,7 +160,7 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 			if cleaned == "" {
 				continue
 			}
-			if !bareNumericTitleRe.MatchString(cleaned) && !microNumericSymbolTitleRe.MatchString(cleaned) &&
+			if !bareNumericTitleRe.MatchString(cleaned) && !microNumericSymbolTitleRe.MatchString(cleaned) && !isDescendingHyphenCodeTitle(cleaned) &&
 				isFragmentOfNoiseBracket(cleaned, noiseBracketKeys, nonNoiseSurfaceKey) {
 				continue
 			}
@@ -189,8 +189,8 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 			continue
 		}
 		for _, a := range splitMicroAuthorSpan(ToSimplified(rawAuthor)) {
-			trimmedA := strings.TrimSpace(a)
-			if trimmedA == "" || microPureDateOrNumericAuthorRe.MatchString(trimmedA) || isNoiseBracket(trimmedA) {
+			trimmedA := trimStrayEdgeSquareBrackets(a)
+			if trimmedA == "" || len([]rune(trimmedA)) < 2 || microPureDateOrNumericAuthorRe.MatchString(trimmedA) || isNoiseBracket(trimmedA) || matchPublisher(trimmedA) != "" {
 				continue
 			}
 			if isFragmentOfNoiseBracket(trimmedA, noiseBracketKeys, nonNoiseSurfaceKey) {
@@ -297,7 +297,7 @@ func HasUnbalancedOrCrossingBrackets(span string) bool {
 }
 
 // hasCrossingBrackets reports whether a single Head A span crosses from one
-// bracket group into another (e.g. "][", "】【", "】 [", "](", "】（", ")[").
+// bracket group into another (e.g. "][", "】【", "】 [", "](", "】（", ")[", ") [", ")(").
 func hasCrossingBrackets(span string) bool {
 	if !strings.ContainsAny(span, "]】］)）") {
 		return false
@@ -305,7 +305,7 @@ func hasCrossingBrackets(span string) bool {
 	runes := []rune(span)
 	for i := 0; i < len(runes); i++ {
 		switch runes[i] {
-		case ']', '】', '］':
+		case ']', '】', '］', ')', '）':
 			j := i + 1
 			for j < len(runes) && unicode.IsSpace(runes[j]) {
 				j++
@@ -313,13 +313,6 @@ func hasCrossingBrackets(span string) bool {
 			if j < len(runes) {
 				switch runes[j] {
 				case '[', '【', '［', '(', '（':
-					return true
-				}
-			}
-		case ')', '）':
-			if i+1 < len(runes) {
-				switch runes[i+1] {
-				case '[', '【', '［':
 					return true
 				}
 			}
@@ -423,10 +416,10 @@ func cleanMicroTitleCandidate(raw string) string {
 	if bareVolLabelNoiseRe.MatchString(cleaned) || bareVolLabelNoiseRe.MatchString(strings.TrimSuffix(cleaned, ".")) {
 		return ""
 	}
-	if isNoiseBracket(cleaned) && !bareNumericTitleRe.MatchString(cleaned) && !microNumericSymbolTitleRe.MatchString(cleaned) {
+	if isNoiseBracket(cleaned) && !bareNumericTitleRe.MatchString(cleaned) && !microNumericSymbolTitleRe.MatchString(cleaned) && !isDescendingHyphenCodeTitle(cleaned) {
 		return ""
 	}
-	if !bareNumericTitleRe.MatchString(cleaned) && !microNumericSymbolTitleRe.MatchString(cleaned) && cleanTitleSurface(editionRe.ReplaceAllString(cleaned, " ")) == "" {
+	if !bareNumericTitleRe.MatchString(cleaned) && !microNumericSymbolTitleRe.MatchString(cleaned) && !isDescendingHyphenCodeTitle(cleaned) && cleanTitleSurface(editionRe.ReplaceAllString(cleaned, " ")) == "" {
 		return ""
 	}
 	return cleaned

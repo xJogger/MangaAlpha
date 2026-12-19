@@ -293,6 +293,50 @@ func TestStructuredCatalogPrefixDualValveAndAdjacentParenAuthor(t *testing.T) {
 		if slices.Contains(pMixed.Authors, "Area123") {
 			t.Fatalf("Area123 leaked into Authors: %v", pMixed.Authors)
 		}
+
+		// 4-digit year prefix with >=2 clean brackets preserves year at Candidates tail (never Authors)
+		// without displacing the first candidate on 2024[Title][Author].
+		pYear2024 := ParseSeriesName("2024[虚构星海][虚构青木][东立]")
+		if len(pYear2024.Candidates) == 0 || pYear2024.Candidates[0] != "虚构星海" || pYear2024.Candidates[len(pYear2024.Candidates)-1] != "2024" {
+			t.Fatalf("2024 double-bracket candidates = %v, want first '虚构星海' and tail '2024'", pYear2024.Candidates)
+		}
+		if slices.Contains(pYear2024.Authors, "2024") {
+			t.Fatalf("2024 leaked into Authors: %v", pYear2024.Authors)
+		}
+		pYear1984Double := ParseSeriesName("1984[虚构乔治][虚构译者][角川]")
+		if len(pYear1984Double.Candidates) == 0 || pYear1984Double.Candidates[len(pYear1984Double.Candidates)-1] != "1984" {
+			t.Fatalf("1984 double-bracket missing tail fallback candidate: %v", pYear1984Double.Candidates)
+		}
+		if slices.Contains(pYear1984Double.Authors, "1984") || !slices.Contains(pYear1984Double.Authors, "虚构乔治") {
+			t.Fatalf("1984 double-bracket authors = %v, want '虚构乔治' without '1984'", pYear1984Double.Authors)
+		}
+		if pYear1984Double.Publisher != "角川" {
+			t.Fatalf("1984 double-bracket publisher = %q, want 角川", pYear1984Double.Publisher)
+		}
+
+		// Single >=6-Han bracket without volume tag still strips catalog prefix with fallback.
+		pLongNoVol := ParseSeriesName("TCA0238[虚构星海物语][东立]")
+		if len(pLongNoVol.Candidates) == 0 || pLongNoVol.Candidates[0] != "虚构星海物语" || pLongNoVol.Candidates[len(pLongNoVol.Candidates)-1] != "TCA0238" {
+			t.Fatalf("6-Han single bracket without vol candidates = %v", pLongNoVol.Candidates)
+		}
+		if slices.Contains(pLongNoVol.Authors, "TCA0238") {
+			t.Fatalf("6-Han single bracket prefix leaked into Authors: %v", pLongNoVol.Authors)
+		}
+
+		// Single-letter catalog prefix WITH adjacent volume tag and long non-name bracket strips cleanly.
+		pSingleAlphaVol := ParseSeriesName("A[虚构星海边境物语][Vol.01]")
+		if len(pSingleAlphaVol.Candidates) == 0 || pSingleAlphaVol.Candidates[0] != "虚构星海边境物语" {
+			t.Fatalf("single-alpha with volume tag candidates = %v, want first '虚构星海边境物语'", pSingleAlphaVol.Candidates)
+		}
+
+		// Catalog prefix before bracketed descending hyphen code title [009-1] strips cleanly.
+		pCat009 := ParseSeriesName("TCA0255[009-1][虚构石森][角川]")
+		if len(pCat009.Candidates) == 0 || pCat009.Candidates[0] != "009-1" {
+			t.Fatalf("TCA0255[009-1] candidates = %v, want first '009-1'", pCat009.Candidates)
+		}
+		if !slices.Contains(pCat009.Authors, "虚构石森") || slices.Contains(pCat009.Authors, "009-1") {
+			t.Fatalf("TCA0255[009-1] authors = %v, want '虚构石森' without '009-1'", pCat009.Authors)
+		}
 	})
 
 	t.Run("anti-examples zero false stripping and immune real titles", func(t *testing.T) {
@@ -305,6 +349,12 @@ func TestStructuredCatalogPrefixDualValveAndAdjacentParenAuthor(t *testing.T) {
 			{"AKB0048[虚构森田][角川]", "AKB0048", "虚构森田", "角川"},
 			{"AKB0048[虚构森田][Vol.01][角川]", "AKB0048", "虚构森田", "角川"},
 			{"AKB0048[01][虚构森田]", "AKB0048", "虚构森田", ""},
+			{"AKB0048[虚构美树子][角川]", "AKB0048", "虚构美树子", "角川"},
+			{"AKB0048[青木留美子][东立]", "AKB0048", "青木留美子", "东立"},
+			{"AKB0048[虚构乔治·奥威尔][角川]", "AKB0048", "虚构乔治·奥威尔", "角川"},
+			{"AKB0048[虚构・晴彦][东立]", "AKB0048", "虚构・晴彦", "东立"},
+			{"AKB0048[あずまきよひこ][角川]", "AKB0048", "あずまきよひこ", "角川"},
+			{"AKB0048[あずまきよひこ][Vol.01][角川]", "AKB0048", "あずまきよひこ", "角川"},
 			{"GTO[虚构藤田]", "GTO", "虚构藤田", ""},
 			{"AKIRA[虚构大友]", "AKIRA", "虚构大友", ""},
 			{"ONE PIECE[虚构尾田]", "ONE PIECE", "虚构尾田", ""},
@@ -326,18 +376,62 @@ func TestStructuredCatalogPrefixDualValveAndAdjacentParenAuthor(t *testing.T) {
 			{"3x3 EYES[虚构高田]", "3x3 EYES", "虚构高田", ""},
 			{"X[CLAMP]", "X", "CLAMP", ""},
 			{"X[CLAMP][角川][18未]", "X", "CLAMP", "角川"},
+			{"X[虚构五十岚大介]", "X", "虚构五十岚大介", ""},
+			{"X[虚构五十岚大介][角川]", "X", "虚构五十岚大介", "角川"},
+			{"X[あずまきよひこ]", "X", "あずまきよひこ", ""},
 			{"07-GHOST[虚构雨宫]", "07-GHOST", "虚构雨宫", ""},
+			{"009-1[虚构石森][角川]", "009-1", "虚构石森", "角川"},
+			{"[009-1][虚构石森]", "009-1", "虚构石森", ""},
+			{"009-1 Vol.01", "009-1", "", ""},
+			{"01.5[虚构作者]", "01.5", "虚构作者", ""},
 			{"1984[虚构乔治][角川]", "1984", "虚构乔治", "角川"},
 		} {
 			got := ParseSeriesName(tc.raw)
 			if len(got.Candidates) == 0 || got.Candidates[0] != tc.wantTitle {
 				t.Errorf("ParseSeriesName(%q).Candidates = %v, want first %q", tc.raw, got.Candidates, tc.wantTitle)
 			}
-			if !slices.Contains(got.Authors, tc.wantAuthor) {
+			if tc.wantAuthor != "" && !slices.Contains(got.Authors, tc.wantAuthor) {
 				t.Errorf("ParseSeriesName(%q).Authors = %v, want %q", tc.raw, got.Authors, tc.wantAuthor)
 			}
 			if tc.wantPub != "" && got.Publisher != tc.wantPub {
 				t.Errorf("ParseSeriesName(%q).Publisher = %q, want %q", tc.raw, got.Publisher, tc.wantPub)
+			}
+		}
+
+		// Ascending volume range [01-05] must remain noise and never be mistaken for a descending code title.
+		for _, tok := range []string{"009-1", "009-01", "09-1"} {
+			if !isDescendingHyphenCodeTitle(tok) {
+				t.Errorf("isDescendingHyphenCodeTitle(%q) = false, want true", tok)
+			}
+		}
+		for _, tok := range []string{"01-05", "01-01", "009-1完", "009 - 1", "09-01", "9-1", "Vol.09-1"} {
+			if isDescendingHyphenCodeTitle(tok) {
+				t.Errorf("isDescendingHyphenCodeTitle(%q) = true, want false", tok)
+			}
+		}
+		volRange := ParseSeriesName("[01-05][虚构星海]")
+		if len(volRange.Candidates) == 0 || volRange.Candidates[0] != "虚构星海" || slices.Contains(volRange.Candidates, "01-05") {
+			t.Errorf("ascending volume range [01-05] leaked into Candidates: %+v", volRange)
+		}
+	})
+
+	t.Run("trimStrayEdgeSquareBrackets covers fullwidth square brackets", func(t *testing.T) {
+		for _, tc := range []struct {
+			in   string
+			want string
+		}{
+			{"［角川］", "角川"},
+			{"［虚构星海", "虚构星海"},
+			{"虚构星海］", "虚构星海"},
+			{"］虚构星海［", "虚构星海"},
+			{"［虚构星海]", "虚构星海"},
+			{"[虚构星海］", "虚构星海"},
+			{"Fate/stay night ［Heaven's Feel］", "Fate/stay night ［Heaven's Feel］"},
+			{"［Fate/stay night ［Heaven's Feel］］", "Fate/stay night ［Heaven's Feel］"},
+			{"［］", ""},
+		} {
+			if got := trimStrayEdgeSquareBrackets(tc.in); got != tc.want {
+				t.Errorf("trimStrayEdgeSquareBrackets(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		}
 	})
