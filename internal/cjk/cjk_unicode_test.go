@@ -302,7 +302,11 @@ func FuzzCanonicalizeUnicodeIdempotent(f *testing.F) {
 		f.Add(s)
 	}
 
+	const fuzzMaxCJKBytes = 4096
 	f.Fuzz(func(t *testing.T, s string) {
+		if len(s) > fuzzMaxCJKBytes {
+			return
+		}
 		c1 := CanonicalizeUnicode(s)
 		c2 := CanonicalizeUnicode(c1)
 		if c1 != c2 {

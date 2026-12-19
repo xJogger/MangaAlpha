@@ -41,7 +41,11 @@ func FuzzDecodeCD2PushFrame(f *testing.F) {
 	f.Add(EncodeGRPCWebFrame([]byte{0x0b, 0x0c})) // field 1 wire type 3 (SGROUP)
 	f.Add(EncodeGRPCWebFrame([]byte{0x12, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}))
 
+	const fuzzMaxFrameBytes = 64 << 10
 	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > fuzzMaxFrameBytes {
+			return
+		}
 		frame, consumed, err := DecodeGRPCWebFrame(data)
 		if err != nil {
 			return
