@@ -1904,7 +1904,11 @@ test('invariant: §6.13/§6.14 WP4 dual-layer pre-push/receipts & WP5 5A zero-to
     'tree_oid',
     '--record-receipt',
     'skipped_stages',
-    'vX.Y.0',
+    'GCP_STAGE_PATH_RULES',
+    'sandbox_aux_core_migration_ms',
+    'buildinfo.go',
+    'resolve_prev_published_release_tag',
+    'NON_INHERITABLE_GATES',
     'sdk_int',
     'LOCK 2.1',
     'LOCK 2.2',
@@ -1947,6 +1951,10 @@ test('invariant: §6.13/§6.14 WP4 dual-layer pre-push/receipts & WP5 5A zero-to
     'ANDROID_KVM_SLOT_EXPECTATIONS',
     '"./docker-compose*.yml"',
     'GCP_HEAVY_ALL_STAGES',
+    'GCP_STAGE_PATH_RULES',
+    'def compute_required_gcp_stages(',
+    'NON_INHERITABLE_GATES',
+    'sandbox_aux_core_migration_ms',
     'commit_sha != head_sha',
     'def compute_gate_hmac(',
     'def validate_gate_metrics(',
@@ -1954,6 +1962,22 @@ test('invariant: §6.13/§6.14 WP4 dual-layer pre-push/receipts & WP5 5A zero-to
     assert.ok(
       attestPy.includes(token),
       `scripts/lib/gate_attestation.py must enforce ${token}`
+    );
+  }
+
+  for (const forbiddenLegacyConst of [
+    ['RE_RELEASE', 'MINOR', 'TAG'].join('_'),
+    ['RE_RELEASE', 'PATCH', 'TAG'].join('_'),
+  ]) {
+    assert.equal(
+      attestPy.includes(forbiddenLegacyConst),
+      false,
+      `scripts/lib/gate_attestation.py must not retain legacy ${forbiddenLegacyConst}`
+    );
+    assert.equal(
+      gatesPy.includes(forbiddenLegacyConst),
+      false,
+      `scripts/compute-required-gates.py must not retain legacy ${forbiddenLegacyConst}`
     );
   }
 
