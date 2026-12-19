@@ -8,15 +8,22 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
+LIB_DIR = SCRIPTS_DIR / "lib"
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+import gate_attestation  # noqa: E402
+
 PRIVACY_SCANNER = SCRIPTS_DIR / "privacy-history-scan.py"
 GATES_TOOL = SCRIPTS_DIR / "compute-required-gates.py"
-GATE_ATTESTATION_LIB = SCRIPTS_DIR / "lib" / "gate_attestation.py"
+GATE_ATTESTATION_LIB = LIB_DIR / "gate_attestation.py"
 PRE_PUSH_HOOK = SCRIPTS_DIR / "git-hooks" / "pre-push"
 
 
@@ -525,6 +532,255 @@ class PrePushLayer2HardLocksTests(unittest.TestCase):
             # 3. Deleting a tag does NOT trigger Locks 2.1-2.4.
             res_delete = _run(["git", "push", "origin", ":refs/tags/v4.5.9"], cwd=clone, env=base_env, check=False)
             self.assertEqual(res_delete.returncode, 0, res_delete.stderr)
+
+    def test_lock_2_3_blocks_invalid_android_versioncode_tags_non_waivable(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-prepush-vercode-") as td:
+            root = Path(td)
+            _, clone, receipts, base_env = self._setup_repo(root)
+            head_sha = _run(["git", "rev-parse", "HEAD"], cwd=clone).stdout.strip()
+            env = _with_waiver(
+                dict(base_env, MA_PREPUSH_GITHUB_RUNS_JSON=json.dumps(_passing_runs_payload(head_sha)))
+            )
+
+            # Non-prerelease tags overflowing Android versionCode or with leading zeros MUST be blocked by Lock 2.3!
+            for bad_tag in ("v4.7.100", "v4.100.0", "v1000.0.0", "v04.7.1", "v4.07.1", "v4.7", "v4.7.1.2"):
+                with self.subTest(bad_tag=bad_tag):
+                    _run(["git", "tag", bad_tag], cwd=clone)
+                    res = _run(["git", "push", "origin", bad_tag], cwd=clone, env=env, check=False)
+                    self.assertNotEqual(res.returncode, 0, f"Lock 2.3 must block invalid tag {bad_tag}")
+                    self.assertIn("LOCK 2.3", res.stderr)
+                    self.assertFalse((receipts / "waiver-audit.jsonl").exists())
+
+            # Prerelease tag containing '-' is NOT blocked by formal Android versionCode check.
+            _run(["git", "tag", "v4.7.100-rc.1"], cwd=clone)
+            res_rc = _run(["git", "push", "origin", "v4.7.100-rc.1"], cwd=clone, env=env, check=False)
+            self.assertEqual(res_rc.returncode, 0, res_rc.stderr)
+
+            # Valid max boundary tag v999.99.99 passes Lock 2.3 (reaches Layer 2 receipt gate / waiver).
+            _run(["git", "tag", "v999.99.99"], cwd=clone)
+            res_max = _run(
+                ["git", "push", "origin", "v999.99.99"],
+                cwd=clone,
+                env=dict(base_env, MA_PREPUSH_GITHUB_RUNS_JSON=json.dumps(_passing_runs_payload(head_sha))),
+                check=False,
+            )
+            self.assertNotEqual(res_max.returncode, 0)
+            self.assertNotIn("LOCK 2.3", res_max.stderr)
+            self.assertIn("[LAYER 2]", res_max.stderr)
+
+    def test_lock_2_3_blocks_buildinfo_version_mismatch_non_waivable(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-prepush-buildinfo-") as td:
+            root = Path(td)
+            _, clone, receipts, base_env = self._setup_repo(root)
+
+            bi_path = clone / "internal" / "buildinfo" / "buildinfo.go"
+            bi_path.parent.mkdir(parents=True, exist_ok=True)
+            bi_path.write_text('package buildinfo\n\nvar Version = "v4.7.0"\n', encoding="utf-8")
+            _run(["git", "add", "internal/buildinfo/buildinfo.go"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "chore: set buildinfo v4.7.0"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            sha1 = _run(["git", "rev-parse", "HEAD"], cwd=clone).stdout.strip()
+
+            env1 = _with_waiver(
+                dict(base_env, MA_PREPUSH_GITHUB_RUNS_JSON=json.dumps(_passing_runs_payload(sha1)))
+            )
+
+            # 1. Formal tag v4.7.1 with buildinfo.Version == "v4.7.0" -> NON-WAIVABLE Lock 2.3 block!
+            _run(["git", "tag", "v4.7.1"], cwd=clone)
+            r_mismatch = _run(["git", "push", "origin", "v4.7.1"], cwd=clone, env=env1, check=False)
+            self.assertNotEqual(r_mismatch.returncode, 0, "Lock 2.3 must block buildinfo.Version mismatch")
+            self.assertIn("LOCK 2.3", r_mismatch.stderr)
+            self.assertIn("buildinfo.go", r_mismatch.stderr)
+            self.assertIn("v4.7.0", r_mismatch.stderr)
+            self.assertFalse((receipts / "waiver-audit.jsonl").exists())
+
+            # 2. Prerelease tag v4.7.1-rc.1 is NOT blocked by formal buildinfo.Version check.
+            _run(["git", "tag", "v4.7.1-rc.1"], cwd=clone)
+            r_rc = _run(["git", "push", "origin", "v4.7.1-rc.1"], cwd=clone, env=env1, check=False)
+            self.assertEqual(r_rc.returncode, 0, r_rc.stderr)
+
+            # 3. Missing / commented-out var Version -> NON-WAIVABLE Lock 2.3 block!
+            bi_path.write_text('package buildinfo\n\n// var Version = "v4.7.1"\n', encoding="utf-8")
+            _run(["git", "add", "internal/buildinfo/buildinfo.go"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "chore: comment out Version"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            sha2 = _run(["git", "rev-parse", "HEAD"], cwd=clone).stdout.strip()
+            _run(["git", "tag", "-f", "v4.7.1"], cwd=clone)
+            env2 = _with_waiver(
+                dict(base_env, MA_PREPUSH_GITHUB_RUNS_JSON=json.dumps(_passing_runs_payload(sha2)))
+            )
+            r_missing_var = _run(["git", "push", "origin", "v4.7.1"], cwd=clone, env=env2, check=False)
+            self.assertNotEqual(r_missing_var.returncode, 0, "Lock 2.3 must block missing var Version")
+            self.assertIn("LOCK 2.3", r_missing_var.stderr)
+            self.assertFalse((receipts / "waiver-audit.jsonl").exists())
+
+            # 4. Matching var Version = "v4.7.1" -> passes Lock 2.3 cleanly!
+            bi_path.write_text('package buildinfo\n\nvar Version = "v4.7.1"\n', encoding="utf-8")
+            _run(["git", "add", "internal/buildinfo/buildinfo.go"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "chore: bump buildinfo v4.7.1"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            sha3 = _run(["git", "rev-parse", "HEAD"], cwd=clone).stdout.strip()
+            _run(["git", "tag", "-f", "v4.7.1"], cwd=clone)
+            r_ok = _run(
+                ["git", "push", "origin", "v4.7.1"],
+                cwd=clone,
+                env=_with_waiver(dict(base_env, MA_PREPUSH_GITHUB_RUNS_JSON=json.dumps(_passing_runs_payload(sha3)))),
+                check=False,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
+    def test_pre_push_auto_base_skips_abandoned_tag_and_inherits_ancestor_receipts_e2e(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-prepush-v32-e2e-") as td:
+            root = Path(td)
+            bare, clone, receipts, base_env = self._setup_repo(root)
+
+            def valid_fast_ci() -> dict[str, object]:
+                return {
+                    "privacy_rc": 0,
+                    "privacy_violations": 0,
+                    "ui_bundle_rc": 0,
+                    "node_tests_rc": 0,
+                    "py_tests_rc": 0,
+                    "go_vet_rc": 0,
+                    "go_vet_windows_rc": 0,
+                    "docs_drift_checked": False,
+                    "docs_drift_rc": 0,
+                }
+
+            def valid_canary() -> dict[str, object]:
+                return {
+                    "sandbox_passed": True,
+                    "live_25600_passed": True,
+                    "sandbox_health_ms": 220,
+                    "live_health_ms": 180,
+                    "sandbox_core_migration_ms": 3800,
+                    "sandbox_aux_core_migration_ms": 1500,
+                    "sandbox_full_fts_ms": 95000,
+                    "sandbox_warm_restart_ms": 190,
+                    "error_count": 0,
+                    "sqlite_busy_count": 0,
+                }
+
+            # 1. Seed published v4.6.0 baseline tag
+            bi_path = clone / "internal" / "buildinfo" / "buildinfo.go"
+            bi_path.parent.mkdir(parents=True, exist_ok=True)
+            bi_path.write_text('package buildinfo\n\nvar Version = "v4.6.0"\n', encoding="utf-8")
+            _run(["git", "add", "."], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "release: v4.6.0"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            _run(["git", "tag", "v4.6.0"], cwd=clone)
+
+            # 2. Abandoned draft tag v4.7.0 touches internal/database + android + buildinfo=v4.7.1,
+            #    and attests heavy gates (go_race, android_kvm_smoke, gcp_arm64_heavy[soak,docker,apk]).
+            (clone / "internal" / "database").mkdir(parents=True, exist_ok=True)
+            (clone / "internal" / "database" / "store.go").write_text("package database\n", encoding="utf-8")
+            (clone / "android" / "app" / "src" / "main").mkdir(parents=True, exist_ok=True)
+            (clone / "android" / "app" / "src" / "main" / "App.kt").write_text("class App\n", encoding="utf-8")
+            bi_path.write_text('package buildinfo\n\nvar Version = "v4.7.1"\n', encoding="utf-8")
+            _run(["git", "add", "."], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "feat: abandoned v4.7.0 code"], cwd=clone)
+            sha_470 = _run(["git", "rev-parse", "HEAD"], cwd=clone).stdout.strip()
+            _run(["git", "tag", "v4.7.0"], cwd=clone)
+
+            gate_attestation.record_attested_receipt(
+                clone,
+                "go_race",
+                "PASS",
+                {"full_suite": True, "packages_passed": 2, "packages_failed": 0},
+                commit=sha_470,
+                runner="scripts/go-test-race.sh",
+                receipts_dir=receipts,
+            )
+            for slot, api, flav in (("api23:eink", 23, "eink"), ("api34:eink", 34, "eink"), ("api34:standard", 34, "standard")):
+                gate_attestation.merge_android_kvm_slot(
+                    clone, slot, passed=True, slot_metrics={"sdk_int": api, "flavor": flav}, commit=sha_470, receipts_dir=receipts
+                )
+            gate_attestation.record_attested_receipt(
+                clone,
+                "gcp_arm64_heavy",
+                "PASS",
+                {
+                    "remote_exit_code": 0,
+                    "cleanup_verified": True,
+                    "summary_sha256": "c" * 64,
+                    "skipped_stages": ["go-fuzz", "cpp-fuzz"],
+                },
+                commit=sha_470,
+                runner="run-release-heavy-verify.sh",
+                receipts_dir=receipts,
+            )
+
+            # 3. Final release commit v4.7.1 ONLY adds docs/release-notes/v4.7.1.md (untouched Go/Android subtrees!)
+            rn_dir = clone / "docs" / "release-notes"
+            rn_dir.mkdir(parents=True, exist_ok=True)
+            (rn_dir / "v4.7.1.md").write_text("# MangaAlpha v4.7.1\n\n- Ready.\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "docs: release notes v4.7.1"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            sha_471 = _run(["git", "rev-parse", "HEAD"], cwd=clone).stdout.strip()
+            _run(["git", "tag", "v4.7.1"], cwd=clone)
+
+            # On sha_471 attest ONLY fast_ci + local_real_upgrade_canary (NOT go_race / android_kvm_smoke / gcp_arm64_heavy)
+            gate_attestation.record_attested_receipt(
+                clone, "fast_ci", "PASS", valid_fast_ci(), commit=sha_471, runner="scripts/verify-fast-ci.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone,
+                "local_real_upgrade_canary",
+                "PASS",
+                valid_canary(),
+                commit=sha_471,
+                runner="verify-local-upgrade-canary",
+                receipts_dir=receipts,
+            )
+
+            # Releases JSON marks v4.7.0 as draft (abandoned) and v4.6.0 as published.
+            releases_json = json.dumps([
+                {"tag_name": "v4.7.0", "draft": True, "prerelease": False},
+                {"tag_name": "v4.6.0", "draft": False, "prerelease": False},
+            ])
+            env_471 = dict(
+                base_env,
+                MA_PREPUSH_GITHUB_RUNS_JSON=json.dumps(_passing_runs_payload(sha_471)),
+                MA_PREPUSH_GITHUB_RELEASES_JSON=releases_json,
+            )
+
+            # A. Bad Releases JSON -> compute-required-gates exits 2 -> NON-WAIVABLE hard block even with 2A waiver!
+            r_bad_rel = _run(
+                ["git", "push", "origin", "v4.7.1"],
+                cwd=clone,
+                env=_with_waiver(dict(env_471, MA_PREPUSH_GITHUB_RELEASES_JSON="{broken")),
+                check=False,
+            )
+            self.assertNotEqual(r_bad_rel.returncode, 0, "rc=2 baseline error must be NON-WAIVABLE")
+            self.assertIn("rc=2", r_bad_rel.stderr)
+            self.assertFalse((receipts / "waiver-audit.jsonl").exists())
+
+            # B. Published release missing locally -> exits 2 -> NON-WAIVABLE hard block even with 2A waiver!
+            r_missing_local = _run(
+                ["git", "push", "origin", "v4.7.1"],
+                cwd=clone,
+                env=_with_waiver(
+                    dict(
+                        env_471,
+                        MA_PREPUSH_GITHUB_RELEASES_JSON=json.dumps([
+                            {"tag_name": "v4.5.0", "draft": False, "prerelease": False}
+                        ]),
+                    )
+                ),
+                check=False,
+            )
+            self.assertNotEqual(r_missing_local.returncode, 0, "missing local published tag must be NON-WAIVABLE")
+            self.assertIn("git fetch --tags origin", r_missing_local.stderr)
+            self.assertFalse((receipts / "waiver-audit.jsonl").exists())
+
+            # C. Valid Releases JSON skipping abandoned v4.7.0 -> diffs v4.6.0..v4.7.1, inherits go_race +
+            #    android_kvm_smoke + gcp_arm64_heavy[soak,docker,apk] from v4.7.0 ancestor -> PASSES without waiver!
+            r_pass = _run(["git", "push", "origin", "v4.7.1"], cwd=clone, env=env_471, check=False)
+            self.assertEqual(r_pass.returncode, 0, r_pass.stdout + r_pass.stderr)
+            self.assertIn("[PRE-PUSH PASS][LAYER 2]", r_pass.stderr)
+            remote_tags = _run(["git", "tag", "-l"], cwd=bare).stdout.splitlines()
+            self.assertIn("v4.7.1", remote_tags)
 
 
 if __name__ == "__main__":

@@ -114,6 +114,7 @@ def _valid_canary_metrics(**overrides: object) -> dict[str, object]:
         "sandbox_health_ms": 240,
         "live_health_ms": 190,
         "sandbox_core_migration_ms": 4200,
+        "sandbox_aux_core_migration_ms": 1800,
         "sandbox_full_fts_ms": 111340,
         "sandbox_warm_restart_ms": 210,
         "error_count": 0,
@@ -695,28 +696,45 @@ class ComputeRequiredGatesTests(unittest.TestCase):
                 self._run_gates(repo, receipts, ["--base", base, "--head", c_docs, "--tag", "v4.5.2", "--json"]).stdout
             )
             self.assertEqual(r_docs_patch["required_gates"], ["fast_ci", "local_real_upgrade_canary"])
+            self.assertEqual(r_docs_patch["required_gcp_stages"], [])
+            self.assertEqual(r_docs_patch["recommended_gcp_skip_flags"], [])
             self.assertEqual(
                 r_docs_patch["gate_commands"]["local_real_upgrade_canary"],
                 "verify-local-upgrade-canary --with-live-25600 --tag v4.5.2",
             )
 
-            # Same docs-only change on v4.6.0 MUST require gcp_arm64_heavy + local_real_upgrade_canary!
-            r_docs_minor = json.loads(
+            # Same docs-only change on v4.6.0 has NO .0 tail special-case: gcp_arm64_heavy is NOT required!
+            r_docs_zero = json.loads(
                 self._run_gates(repo, receipts, ["--base", base, "--head", c_docs, "--tag", "v4.6.0", "--json"]).stdout
             )
             self.assertEqual(
-                r_docs_minor["required_gates"],
-                ["fast_ci", "gcp_arm64_heavy", "local_real_upgrade_canary"],
+                r_docs_zero["required_gates"],
+                ["fast_ci", "local_real_upgrade_canary"],
             )
+            self.assertEqual(r_docs_zero["required_gcp_stages"], [])
+            self.assertEqual(r_docs_zero["recommended_gcp_skip_flags"], [])
 
-            # 2. Pure Go non-high-risk package (internal/natsort)
+            # 1b. buildinfo-only change on v4.6.0 -> go_race + canary, NO gcp_arm64_heavy (excluded from soak/docker)
+            c_bi = commit_files(["internal/buildinfo/buildinfo.go"], "chore: bump version")
+            r_bi = json.loads(
+                self._run_gates(repo, receipts, ["--base", c_docs, "--head", c_bi, "--tag", "v4.6.0", "--json"]).stdout
+            )
+            self.assertEqual(r_bi["required_gates"], ["fast_ci", "go_race", "local_real_upgrade_canary"])
+            self.assertEqual(r_bi["required_gcp_stages"], [])
+
+            # 2. Fuzz-covered Go package (internal/natsort) -> go_race + gcp_arm64_heavy (go-fuzz, soak, docker)
             c_go = commit_files(["internal/natsort/sort.go"], "fix: natsort")
             r_go = json.loads(
-                self._run_gates(repo, receipts, ["--base", c_docs, "--head", c_go, "--tag", "v4.5.2", "--json"]).stdout
+                self._run_gates(repo, receipts, ["--base", c_bi, "--head", c_go, "--tag", "v4.5.2", "--json"]).stdout
             )
-            self.assertEqual(r_go["required_gates"], ["fast_ci", "go_race", "local_real_upgrade_canary"])
+            self.assertEqual(
+                r_go["required_gates"],
+                ["fast_ci", "go_race", "gcp_arm64_heavy", "local_real_upgrade_canary"],
+            )
+            self.assertEqual(r_go["required_gcp_stages"], ["go-fuzz", "soak", "docker"])
+            self.assertEqual(r_go["recommended_gcp_skip_flags"], ["--skip-cpp-fuzz", "--skip-apk"])
 
-            # 3. High-risk patch directory (internal/database) -> triggers gcp_arm64_heavy on v4.5.2!
+            # 3. internal/database production code -> soak + docker (NOT go-fuzz)
             c_db = commit_files(["internal/database/store.go"], "fix: db tx")
             r_db = json.loads(
                 self._run_gates(repo, receipts, ["--base", c_go, "--head", c_db, "--tag", "v4.5.2", "--json"]).stdout
@@ -725,8 +743,17 @@ class ComputeRequiredGatesTests(unittest.TestCase):
                 r_db["required_gates"],
                 ["fast_ci", "go_race", "gcp_arm64_heavy", "local_real_upgrade_canary"],
             )
+            self.assertEqual(r_db["required_gcp_stages"], ["soak", "docker"])
+            self.assertEqual(
+                r_db["recommended_gcp_skip_flags"],
+                ["--skip-go-fuzz", "--skip-cpp-fuzz", "--skip-apk"],
+            )
+            self.assertEqual(
+                r_db["gate_commands"]["gcp_arm64_heavy"],
+                "run-release-heavy-verify.sh --skip-go-fuzz --skip-cpp-fuzz --skip-apk",
+            )
 
-            # 3b. internal/bangumi/** MUST also trigger gcp_arm64_heavy on patch release tags!
+            # 3b. internal/bangumi/** -> soak + docker on formal tags
             c_bgm = commit_files(["internal/bangumi/archive_index.go"], "fix: bangumi archive index")
             r_bgm = json.loads(
                 self._run_gates(repo, receipts, ["--base", c_db, "--head", c_bgm, "--tag", "v4.5.2", "--json"]).stdout
@@ -735,8 +762,9 @@ class ComputeRequiredGatesTests(unittest.TestCase):
                 r_bgm["required_gates"],
                 ["fast_ci", "go_race", "gcp_arm64_heavy", "local_real_upgrade_canary"],
             )
+            self.assertEqual(r_bgm["required_gcp_stages"], ["soak", "docker"])
 
-            # 4. Bubble JNI + WASM + host changes -> cpp_fuzz_60s, web_e2e_dual, real_bubble_5a, android_kvm_smoke, gcp_arm64_heavy, local_real_upgrade_canary
+            # 4. Bubble JNI + WASM + host changes -> cpp_fuzz_60s, web_e2e_dual, real_bubble_5a, android_kvm_smoke, gcp_arm64_heavy (cpp-fuzz, apk), canary
             c_bubble = commit_files(
                 [
                     "android/app/src/main/jni/bubble_detector_core.cpp",
@@ -760,8 +788,9 @@ class ComputeRequiredGatesTests(unittest.TestCase):
                     "local_real_upgrade_canary",
                 ],
             )
+            self.assertEqual(r_bubble["required_gcp_stages"], ["cpp-fuzz", "apk"])
 
-            # 5. Android reader overlay / NativeReaderActivity touches real_bubble_5a + android_kvm_smoke
+            # 5. Android reader overlay / NativeReaderActivity touches real_bubble_5a + android_kvm_smoke + gcp(apk)
             c_android_overlay = commit_files(
                 ["android/app/src/main/java/io/github/xjogger/fakekomga115/NativeReaderActivity.kt"],
                 "fix: reader overlay gesture",
@@ -771,8 +800,9 @@ class ComputeRequiredGatesTests(unittest.TestCase):
             )
             self.assertEqual(
                 r_overlay["required_gates"],
-                ["fast_ci", "real_bubble_5a", "android_kvm_smoke", "local_real_upgrade_canary"],
+                ["fast_ci", "real_bubble_5a", "android_kvm_smoke", "gcp_arm64_heavy", "local_real_upgrade_canary"],
             )
+            self.assertEqual(r_overlay["required_gcp_stages"], ["apk"])
 
             # 6. Rename/move controlled file OUT of bubble directory -> MUST still trigger real_bubble_5a!
             _run(["git", "mv", "web/reader/host/NaturalBubbleStickerEngine.ts", "docs/archived_engine.md"], cwd=repo)
@@ -1467,12 +1497,11 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
             ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["android_kvm_smoke"], repo=repo)
             self.assertTrue(ok, reasons)
 
-    def test_gcp_arm64_heavy_skipped_stages_blast_radius_and_minor_tag_forbids_all_skips(self) -> None:
+    def test_gcp_arm64_heavy_skipped_stages_blast_radius_no_dot_zero_assumption(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-gates-gcp-") as td:
             root = Path(td)
             repo = _init_temp_repo(root)
             receipts = root / "receipts"
-            base = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
 
             seq = [0]
 
@@ -1497,48 +1526,54 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                     repo, "gcp_arm64_heavy", "PASS", m, commit=sha, runner="run-release-heavy-verify.sh", receipts_dir=receipts
                 )
 
-            # 1. v4.6.0 (minor tag) forbids ANY skipped_stages even on docs-only diff!
+            # 1. v4.6.0 (.0 tag) uses identical blast-radius rules (no .0 tail assumption):
+            #    docs-only change allows skipping unrelated stages (just not all 5).
             c_docs = commit_rel("docs/NOTES.md")
-            attest_heavy(c_docs, ["apk"])
+            attest_heavy(c_docs, ["apk", "cpp-fuzz", "go-fuzz", "docker"])
             ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(
                 receipts, c_docs, ["gcp_arm64_heavy"], repo=repo, changed_files=["docs/NOTES.md"], tag="v4.6.0"
             )
-            self.assertFalse(ok)
-            self.assertEqual(failed, ["gcp_arm64_heavy"])
-            self.assertIn("v4.6.0", reasons["gcp_arm64_heavy"])
+            self.assertTrue(ok, f"v4.6.0 must allow skipping unrelated stages on docs-only change: {reasons}")
 
-            attest_heavy(c_docs, [])
-            ok, _, _, _, _, _ = gate_attestation.verify_receipts(
-                receipts, c_docs, ["gcp_arm64_heavy"], repo=repo, changed_files=["docs/NOTES.md"], tag="v4.6.0"
-            )
-            self.assertTrue(ok)
-
-            # 2. Patch tag v4.5.3 conflict checks across all 4 blast-radius domains:
+            # 2. Blast-radius conflict checks across all 5 sub-stages (identical on v4.6.0 and v4.5.3):
             conflict_cases = [
-                ("android/app/src/main/App.kt", ["apk"], "apk"),
-                ("mobile/bridge.go", ["apk"], "apk"),
-                ("android/app/src/standard/assets/model.mabm", ["apk"], "apk"),
-                ("android/app/src/main/jni/bubble_detector_core.cpp", ["cpp-fuzz"], "cpp-fuzz"),
-                ("android/app/src/main/jni/bubble_detector_core.cpp", ["apk"], "apk"),
-                ("internal/database/store.go", ["go-fuzz"], "go-fuzz"),
-                ("internal/bangumi/archive_index.go", ["soak"], "soak"),
-                ("go.mod", ["go-fuzz"], "go-fuzz"),
-                ("Dockerfile", ["docker"], "docker"),
-                ("docker-compose.yml", ["docker"], "docker"),
-                ("docker-compose.prod.yml", ["docker"], "docker"),
-                ("docker/entrypoint.sh", ["docker"], "docker"),
-                ("cmd/server/main.go", ["docker"], "docker"),
+                ("internal/archive/zip.go", ["go-fuzz"], "go-fuzz", "v4.5.3"),
+                ("internal/archive/fuzz_test.go", ["go-fuzz"], "go-fuzz", "v4.6.0"),
+                ("internal/extmeta/match.go", ["fuzz"], "go-fuzz", "v4.5.3"),
+                ("internal/localfs/scan.go", ["go-fuzz"], "go-fuzz", "v4.5.3"),
+                ("go.mod", ["go-fuzz"], "go-fuzz", "v4.5.3"),
+                ("android/app/src/main/jni/bubble_detector_core.cpp", ["cpp-fuzz"], "cpp-fuzz", "v4.5.3"),
+                ("android/app/src/main/jni/bubble_detector_core.cpp", ["fuzz"], "cpp-fuzz", "v4.6.0"),
+                ("android/app/src/main/jni/bubble_detector_core.cpp", ["apk"], "apk", "v4.5.3"),
+                ("internal/database/store.go", ["soak"], "soak", "v4.6.0"),
+                ("internal/database/store.go", ["docker"], "docker", "v4.5.3"),
+                ("internal/bangumi/archive_index.go", ["soak"], "soak", "v4.5.3"),
+                ("cmd/perfseed/main.go", ["soak"], "soak", "v4.5.3"),
+                ("scripts/heavy-verify/soak_and_chaos.py", ["soak"], "soak", "v4.5.3"),
+                ("Dockerfile", ["docker"], "docker", "v4.5.3"),
+                (".dockerignore", ["docker"], "docker", "v4.5.3"),
+                ("docker-compose.yml", ["docker"], "docker", "v4.5.3"),
+                ("docker-compose.prod.yml", ["docker"], "docker", "v4.5.3"),
+                ("docker/entrypoint.sh", ["docker"], "docker", "v4.5.3"),
+                ("cmd/server/main.go", ["docker"], "docker", "v4.5.3"),
+                ("scripts/heavy-verify/arm64_prod_and_apk.sh", ["docker"], "docker", "v4.5.3"),
+                ("scripts/heavy-verify/arm64_prod_and_apk.sh", ["apk"], "apk", "v4.5.3"),
+                ("android/app/src/main/App.kt", ["apk"], "apk", "v4.5.3"),
+                ("mobile/bridge.go", ["apk"], "apk", "v4.5.3"),
+                ("android/app/src/standard/assets/model.mabm", ["apk"], "apk", "v4.5.3"),
+                ("web/reader/host/Foo.ts", ["apk"], "apk", "v4.5.3"),
+                ("scripts/heavy-verify/run-all.sh", ["go-fuzz"], "go-fuzz", "v4.5.3"),
             ]
-            for rel, skipped, expect_token in conflict_cases:
+            for rel, skipped, expect_token, tag_val in conflict_cases:
                 sha = commit_rel(rel)
                 attest_heavy(sha, skipped)
                 ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(
-                    receipts, sha, ["gcp_arm64_heavy"], repo=repo, changed_files=[rel], tag="v4.5.3"
+                    receipts, sha, ["gcp_arm64_heavy"], repo=repo, changed_files=[rel], tag=tag_val
                 )
-                self.assertFalse(ok, f"expected conflict for {rel} with skipped={skipped}")
+                self.assertFalse(ok, f"expected conflict for {rel} ({tag_val}) with skipped={skipped}")
                 self.assertIn(expect_token, reasons["gcp_arm64_heavy"])
 
-            # 2b. Skipping all 5 stages is ALWAYS rejected even on docs-only patch release!
+            # 2b. Skipping all 5 stages is ALWAYS rejected even on docs-only change!
             c_all_skip = commit_rel("docs/ALL_SKIP.md")
             for full_skip in (
                 ["go-fuzz", "cpp-fuzz", "soak", "docker", "apk"],
@@ -1552,21 +1587,23 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                 self.assertEqual(failed, ["gcp_arm64_heavy"])
                 self.assertIn("all 5", reasons["gcp_arm64_heavy"])
 
-            # 2c. Nested non-root docker-compose.yml does NOT trigger root-anchored ./docker-compose*.yml conflict
-            c_nested_dc = commit_rel("docs/examples/docker-compose.yml")
-            attest_heavy(c_nested_dc, ["docker", "apk", "cpp-fuzz", "go-fuzz"])
-            ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(
-                receipts, c_nested_dc, ["gcp_arm64_heavy"], repo=repo, changed_files=["docs/examples/docker-compose.yml"], tag="v4.5.3"
-            )
-            self.assertTrue(ok, f"unexpected rejection for nested example compose: {reasons}")
+            # 2c. Nested non-root docker-compose.yml and docker/*.md do NOT trigger docker stage conflict
+            for safe_rel in ("docs/examples/docker-compose.yml", "docker/DOCKERHUB_README.md"):
+                c_safe = commit_rel(safe_rel)
+                attest_heavy(c_safe, ["docker", "apk", "cpp-fuzz", "go-fuzz"])
+                ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(
+                    receipts, c_safe, ["gcp_arm64_heavy"], repo=repo, changed_files=[safe_rel], tag="v4.5.3"
+                )
+                self.assertTrue(ok, f"unexpected rejection for {safe_rel}: {reasons}")
 
-            # 3. Allowed skips on patch tag: internal/bangumi change may skip apk/cpp-fuzz/docker when go-fuzz+soak ran
+            # 3. Allowed skips: internal/bangumi change requires soak+docker, may skip go-fuzz/cpp-fuzz/apk (even on v4.6.0!)
             c_bgm = commit_rel("internal/bangumi/parser.go")
-            attest_heavy(c_bgm, ["apk", "cpp-fuzz", "docker"])
-            ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(
-                receipts, c_bgm, ["gcp_arm64_heavy"], repo=repo, changed_files=["internal/bangumi/parser.go"], tag="v4.5.3"
-            )
-            self.assertTrue(ok, f"unexpected rejection: {reasons}")
+            attest_heavy(c_bgm, ["go-fuzz", "cpp-fuzz", "apk"])
+            for tag_val in ("v4.5.3", "v4.6.0"):
+                ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(
+                    receipts, c_bgm, ["gcp_arm64_heavy"], repo=repo, changed_files=["internal/bangumi/parser.go"], tag=tag_val
+                )
+                self.assertTrue(ok, f"unexpected rejection on {tag_val}: {reasons}")
 
             # 4. Bad remote_exit_code / cleanup_verified / summary_sha256 -> REJECTED
             for bad_extra in (
@@ -1606,6 +1643,13 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                 {"live_health_ms": 3001},
                 {"sandbox_core_migration_ms": 0},
                 {"sandbox_core_migration_ms": 300001},
+                {"sandbox_aux_core_migration_ms": 0},
+                {"sandbox_aux_core_migration_ms": -1},
+                {"sandbox_aux_core_migration_ms": 20001},
+                {"sandbox_aux_core_migration_ms": 20000.5},
+                {"sandbox_aux_core_migration_ms": None},
+                {"sandbox_aux_core_migration_ms": "1800"},
+                {"sandbox_aux_core_migration_ms": True},
                 {"sandbox_upgrade_gate_ms": 0},
                 {"sandbox_upgrade_gate_ms": -1},
                 {"sandbox_upgrade_gate_ms": 300001},
@@ -1627,23 +1671,32 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                 self.assertEqual(res_bad.returncode, 1, f"expected threshold reject for {bad_override}")
                 self.assertEqual(json.loads(res_bad.stdout)["failed_gates"], ["local_real_upgrade_canary"])
 
-            # Omitting mandatory sandbox_warm_restart_ms MUST also be rejected
-            missing_warm = _valid_canary_metrics()
-            del missing_warm["sandbox_warm_restart_ms"]
-            gate_attestation.record_attested_receipt(
-                repo, "local_real_upgrade_canary", "PASS", missing_warm,
-                commit=sha, runner="verify-local-upgrade-canary", receipts_dir=receipts,
-            )
-            res_no_warm = self._run_gates(repo, receipts, ["--head", sha, "--tag", "v4.5.3", "--verify-receipts", "--json"])
-            self.assertEqual(res_no_warm.returncode, 1, "missing sandbox_warm_restart_ms must be rejected")
-            self.assertEqual(json.loads(res_no_warm.stdout)["failed_gates"], ["local_real_upgrade_canary"])
-
-            # NaN must also be rejected directly by metric validator
-            for nan_field in ("sandbox_health_ms", "sandbox_warm_restart_ms", "sandbox_upgrade_gate_ms"):
-                errs_nan = gate_attestation.validate_gate_metrics(
-                    "local_real_upgrade_canary", _valid_canary_metrics(**{nan_field: float("nan")})
+            # Omitting mandatory sandbox_warm_restart_ms or sandbox_aux_core_migration_ms MUST also be rejected
+            for mandatory_field in ("sandbox_warm_restart_ms", "sandbox_aux_core_migration_ms"):
+                missing_m = _valid_canary_metrics()
+                del missing_m[mandatory_field]
+                gate_attestation.record_attested_receipt(
+                    repo, "local_real_upgrade_canary", "PASS", missing_m,
+                    commit=sha, runner="verify-local-upgrade-canary", receipts_dir=receipts,
                 )
-                self.assertTrue(errs_nan, f"expected NaN rejection for {nan_field}")
+                res_missing = self._run_gates(repo, receipts, ["--head", sha, "--tag", "v4.5.3", "--verify-receipts", "--json"])
+                self.assertEqual(res_missing.returncode, 1, f"missing {mandatory_field} must be rejected")
+                payload_missing = json.loads(res_missing.stdout)
+                self.assertEqual(payload_missing["failed_gates"], ["local_real_upgrade_canary"])
+                self.assertIn(mandatory_field, payload_missing["invalid_reasons"]["local_real_upgrade_canary"])
+
+            # NaN / Inf must also be rejected directly by metric validator
+            for nan_field in (
+                "sandbox_health_ms",
+                "sandbox_warm_restart_ms",
+                "sandbox_upgrade_gate_ms",
+                "sandbox_aux_core_migration_ms",
+            ):
+                for bad_float in (float("nan"), float("inf")):
+                    errs_nan = gate_attestation.validate_gate_metrics(
+                        "local_real_upgrade_canary", _valid_canary_metrics(**{nan_field: bad_float})
+                    )
+                    self.assertTrue(errs_nan, f"expected {bad_float} rejection for {nan_field}")
 
             # Valid canary thresholds at exact upper bounds (without optional sandbox_upgrade_gate_ms) -> PASS!
             gate_attestation.record_attested_receipt(
@@ -1654,6 +1707,7 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                     sandbox_health_ms=3000,
                     live_health_ms=3000,
                     sandbox_core_migration_ms=300000,
+                    sandbox_aux_core_migration_ms=20000,
                     sandbox_full_fts_ms=300000,
                     sandbox_warm_restart_ms=3000,
                 ),
@@ -2906,12 +2960,26 @@ class PrePushHookE2ETests(unittest.TestCase):
                 blocked_short = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=short_waiver_env, check=False)
                 self.assertNotEqual(blocked_short.returncode, 0, f"waiver reason {bad_reason!r} must be blocked")
 
-            # 4. Attest required Schema v2 receipts (fast_ci + go_race + local_real_upgrade_canary) -> v9.9.9 PASSES!
+            # 4. Attest required Schema v2 receipts (fast_ci + go_race + gcp_arm64_heavy[go-fuzz,soak,docker] + canary) -> v9.9.9 PASSES!
             gate_attestation.record_attested_receipt(
                 clone, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=tag_sha, runner="scripts/verify-fast-ci.sh", receipts_dir=receipts
             )
             gate_attestation.record_attested_receipt(
                 clone, "go_race", "PASS", _valid_go_race_metrics(packages_passed=1), commit=tag_sha, runner="scripts/go-test-race.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone,
+                "gcp_arm64_heavy",
+                "PASS",
+                {
+                    "remote_exit_code": 0,
+                    "cleanup_verified": True,
+                    "summary_sha256": "a" * 64,
+                    "skipped_stages": ["cpp-fuzz", "apk"],
+                },
+                commit=tag_sha,
+                runner="run-release-heavy-verify.sh",
+                receipts_dir=receipts,
             )
             gate_attestation.record_attested_receipt(
                 clone, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=tag_sha, runner="verify-local-upgrade-canary", receipts_dir=receipts
@@ -2997,6 +3065,20 @@ class PrePushHookE2ETests(unittest.TestCase):
                 gate_attestation.merge_android_kvm_slot(
                     clone, slot, passed=True, slot_metrics={"sdk_int": api, "flavor": flav}, commit=tag_sha, receipts_dir=receipts
                 )
+            gate_attestation.record_attested_receipt(
+                clone,
+                "gcp_arm64_heavy",
+                "PASS",
+                {
+                    "remote_exit_code": 0,
+                    "cleanup_verified": True,
+                    "summary_sha256": "b" * 64,
+                    "skipped_stages": ["go-fuzz", "cpp-fuzz", "soak", "docker"],
+                },
+                commit=tag_sha,
+                runner="run-release-heavy-verify.sh",
+                receipts_dir=receipts,
+            )
             gate_attestation.record_attested_receipt(
                 clone, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=tag_sha, runner="verify-local-upgrade-canary", receipts_dir=receipts
             )
@@ -3143,6 +3225,657 @@ class PrePushHookE2ETests(unittest.TestCase):
             )
             self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
             self.assertIn("[PRE-PUSH PASS][LAYER 2]", r_ok.stderr)
+
+
+class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
+    def _run_gates(
+        self,
+        repo: Path,
+        receipts_dir: Path,
+        extra_args: list[str],
+        *,
+        env_extra: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        return _run(
+            [
+                sys.executable,
+                str(GATES_TOOL),
+                "--repo",
+                str(repo),
+                "--receipts-dir",
+                str(receipts_dir),
+                *extra_args,
+            ],
+            cwd=repo,
+            env=_git_env(env_extra),
+            check=False,
+        )
+
+    def test_five_stage_gcp_routing_include_exclude_and_include_release_gates_flag(self) -> None:
+        # 1. Exact include/exclude matrix for compute_required_gcp_stages
+        cases: list[tuple[list[str], list[str]]] = [
+            # Excluded markdown, tests, buildinfo, static UI, perfbench, nested compose
+            (["README.md", "docs/GUIDE.md", "docker/DOCKERHUB_README.md", "internal/extmeta/AGENTS.md"], []),
+            (["internal/buildinfo/buildinfo.go", "internal/httpserver/static/ui/src/app.js"], []),
+            (["internal/testutil/helper.go", "internal/testsqlplan/analyzer.go", "internal/perfbench/bench.go"], []),
+            (["internal/database/store_test.go", "internal/bangumi/index_test.go"], []),
+            (["internal/localfs/scan_test.go", "internal/localfs/sub/deep_test.go"], []),
+            (["internal/importedcover/cover_test.go", "internal/netguard/ssrf_test.go"], []),
+            (["android/src/test/RootTest.kt", "android/app/src/test/UnitTest.kt", "android/app/src/androidTest/InstrTest.kt"], []),
+            (["web/reader/root.test.ts", "web/reader/host/bubble.test.cjs", "web/reader/tests/a.ts", "web/reader/host/tests/b.ts"], []),
+            (["docs/examples/docker-compose.yml"], []),
+            # 6 Go fuzz packages' *_test.go trigger go-fuzz ONLY (excluded from soak/docker)
+            (["internal/archive/fuzz_test.go"], ["go-fuzz"]),
+            (["internal/cjk/cjk_unicode_test.go"], ["go-fuzz"]),
+            (["internal/extmeta/fuzz_test.go"], ["go-fuzz"]),
+            (["internal/kobo/fuzz_test.go"], ["go-fuzz"]),
+            (["internal/natsort/fuzz_test.go"], ["go-fuzz"]),
+            (["internal/cd2watch/proto_fuzz_test.go"], ["go-fuzz"]),
+            # 3 non-fuzz dep packages' prod .go trigger go-fuzz + soak + docker
+            (["internal/localfs/scan.go"], ["go-fuzz", "soak", "docker"]),
+            (["internal/importedcover/cover.go"], ["go-fuzz", "soak", "docker"]),
+            (["internal/netguard/ssrf.go"], ["go-fuzz", "soak", "docker"]),
+            # cpp-fuzz vs jni/tests exclusion
+            (["android/app/src/main/jni/bubble_detector_core.cpp"], ["cpp-fuzz", "apk"]),
+            (["android/app/src/main/jni/tests/host_bubble_test.cpp"], ["apk"]),
+            (["custom/jni/tests/unit.cpp"], ["apk"]),
+            # soak-only
+            (["cmd/perfseed/main.go"], ["soak"]),
+            (["scripts/heavy-verify/soak_and_chaos.py"], ["soak"]),
+            # soak + docker
+            (["internal/database/store.go"], ["soak", "docker"]),
+            (["cmd/server/main.go"], ["soak", "docker"]),
+            # docker-only
+            (["Dockerfile"], ["docker"]),
+            (["Dockerfile.arm64"], ["docker"]),
+            ([".dockerignore"], ["docker"]),
+            (["./.dockerignore"], ["docker"]),
+            (["docker-compose.yml"], ["docker"]),
+            (["./docker-compose.prod.yml"], ["docker"]),
+            (["docker/entrypoint.sh"], ["docker"]),
+            # docker + apk
+            (["scripts/heavy-verify/arm64_prod_and_apk.sh"], ["docker", "apk"]),
+            # apk-only
+            (["android/app/src/main/Main.kt"], ["apk"]),
+            (["mobile/bridge.go"], ["apk"]),
+            (["mobile/bridge_test.go"], []),
+            (["web/reader/host/App.ts"], ["apk"]),
+            (["models/micro.mabm"], ["apk"]),
+            # go.mod / go.sum -> go-fuzz + soak + docker + apk (not cpp-fuzz)
+            (["go.mod"], ["go-fuzz", "soak", "docker", "apk"]),
+            (["go.sum"], ["go-fuzz", "soak", "docker", "apk"]),
+            # run-all.sh -> all 5 stages
+            (["scripts/heavy-verify/run-all.sh"], ["go-fuzz", "cpp-fuzz", "soak", "docker", "apk"]),
+        ]
+        for files, expected_stages in cases:
+            with self.subTest(files=files):
+                got_stages, reasons = gate_attestation.compute_required_gcp_stages(files)
+                self.assertEqual(got_stages, expected_stages, f"files={files} reasons={reasons}")
+
+        # 2. --include-release-gates (pre-tag) and prerelease tag behavior via CLI
+        with tempfile.TemporaryDirectory(prefix="ma-v32-stages-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            base = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            (repo / "cmd" / "perfseed").mkdir(parents=True)
+            (repo / "cmd" / "perfseed" / "main.go").write_text("package main\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "feat: perfseed"], cwd=repo)
+            c1 = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # Without --tag and without --include-release-gates -> no gcp_arm64_heavy, no canary
+            r_dev = json.loads(self._run_gates(repo, receipts, ["--base", base, "--head", c1, "--json"]).stdout)
+            self.assertEqual(r_dev["required_gates"], ["fast_ci", "go_race"])
+            self.assertEqual(r_dev["required_gcp_stages"], [])
+            self.assertEqual(r_dev["recommended_gcp_skip_flags"], [])
+
+            # Prerelease tag without --include-release-gates -> no gcp_arm64_heavy
+            r_rc = json.loads(
+                self._run_gates(repo, receipts, ["--base", base, "--head", c1, "--tag", "v4.7.0-rc.1", "--json"]).stdout
+            )
+            self.assertNotIn("gcp_arm64_heavy", r_rc["required_gates"])
+            self.assertEqual(r_rc["required_gcp_stages"], [])
+
+            # --include-release-gates without --tag -> enables gcp_arm64_heavy + canary with exact soak stage!
+            r_pre = json.loads(
+                self._run_gates(
+                    repo, receipts, ["--base", base, "--head", c1, "--include-release-gates", "--json"]
+                ).stdout
+            )
+            self.assertEqual(
+                r_pre["required_gates"],
+                ["fast_ci", "go_race", "gcp_arm64_heavy", "local_real_upgrade_canary"],
+            )
+            self.assertEqual(r_pre["required_gcp_stages"], ["soak"])
+            self.assertEqual(
+                r_pre["recommended_gcp_skip_flags"],
+                ["--skip-go-fuzz", "--skip-cpp-fuzz", "--skip-docker", "--skip-apk"],
+            )
+            self.assertEqual(
+                r_pre["gate_commands"]["gcp_arm64_heavy"],
+                "run-release-heavy-verify.sh --skip-go-fuzz --skip-cpp-fuzz --skip-docker --skip-apk",
+            )
+
+            # Touch run-all.sh -> all 5 stages required -> recommended_gcp_skip_flags=[], cmd uses --auto
+            (repo / "scripts" / "heavy-verify").mkdir(parents=True)
+            (repo / "scripts" / "heavy-verify" / "run-all.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: heavy verify runner"], cwd=repo)
+            c2 = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            r_all5 = json.loads(
+                self._run_gates(repo, receipts, ["--base", c1, "--head", c2, "--tag", "v4.8.0", "--json"]).stdout
+            )
+            self.assertEqual(r_all5["required_gcp_stages"], ["go-fuzz", "cpp-fuzz", "soak", "docker", "apk"])
+            self.assertEqual(r_all5["recommended_gcp_skip_flags"], [])
+            self.assertEqual(r_all5["gate_commands"]["gcp_arm64_heavy"], "run-release-heavy-verify.sh --auto")
+
+    def test_resolve_prev_published_release_tag_four_priority_levels_and_cli_auto_base(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-v32-autobase-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+
+            # Priority 2: 0 historical formal tags -> fast-returns "" without gh or env vars!
+            no_gh_bin = root / "no-gh-bin"
+            no_gh_bin.mkdir()
+            for tool in ("git", "python3"):
+                found = shutil.which(tool)
+                if found:
+                    os.symlink(found, no_gh_bin / tool)
+            r_zero = self._run_gates(
+                repo,
+                receipts,
+                ["--auto-base", "--tag", "v4.6.0", "--json"],
+                env_extra={"PATH": str(no_gh_bin)},
+            )
+            self.assertEqual(r_zero.returncode, 0, r_zero.stderr)
+            self.assertEqual(json.loads(r_zero.stdout)["resolved_base"], "")
+
+            # Create v4.5.9, v4.6.0, and abandoned v4.7.0 locally
+            _run(["git", "tag", "v4.5.9"], cwd=repo)
+            (repo / "a.txt").write_text("4.6.0\n", encoding="utf-8")
+            _run(["git", "add", "a.txt"], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "release v4.6.0"], cwd=repo)
+            _run(["git", "tag", "v4.6.0"], cwd=repo)
+
+            (repo / "internal" / "database").mkdir(parents=True)
+            (repo / "internal" / "database" / "x.go").write_text("package database\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "abandoned v4.7.0"], cwd=repo)
+            _run(["git", "tag", "v4.7.0"], cwd=repo)
+
+            (repo / "docs").mkdir(parents=True)
+            (repo / "docs" / "notes.md").write_text("# v4.7.1\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "docs v4.7.1"], cwd=repo)
+            head_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # CLI mutual exclusion: --auto-base + --base -> exit 2
+            r_mutex = self._run_gates(repo, receipts, ["--auto-base", "--base", "v4.6.0", "--json"])
+            self.assertEqual(r_mutex.returncode, 2)
+            self.assertIn("mutually exclusive", r_mutex.stderr)
+
+            # Priority 1 (JSON env): skips draft v4.7.0, prerelease v4.6.1, non-formal v04.6.9; selects v4.6.0 even out-of-order!
+            releases_payload = [
+                {"tag_name": "v4.7.0", "draft": True, "prerelease": False},
+                {"tag_name": "v4.6.9", "draft": False, "prerelease": True},
+                {"tag_name": "v4.7.0-rc.1", "draft": False, "prerelease": False},
+                {"tag_name": "v04.6.5", "draft": False, "prerelease": False},
+                {"tag_name": "v4.5.9", "draft": False, "prerelease": False},
+                {"tag_name": "v4.6.0", "draft": False, "prerelease": False},
+                {"tag_name": "v4.7.1", "draft": False, "prerelease": False},
+            ]
+            # With --tag v4.7.1 -> picks v4.6.0 (and sees internal/database/x.go changed since v4.6.0!)
+            r_p1 = self._run_gates(
+                repo,
+                receipts,
+                ["--auto-base", "--head", head_sha, "--tag", "v4.7.1", "--json"],
+                env_extra={"MA_PREPUSH_GITHUB_RELEASES_JSON": json.dumps(releases_payload)},
+            )
+            self.assertEqual(r_p1.returncode, 0, r_p1.stderr)
+            d_p1 = json.loads(r_p1.stdout)
+            self.assertEqual(d_p1["resolved_base"], "v4.6.0")
+            self.assertIn("internal/database/x.go", d_p1["changed_files"])
+            self.assertEqual(d_p1["required_gcp_stages"], ["soak", "docker"])
+
+            # Without --tag (pre-tag check via MA_GITHUB_RELEASES_FILE) -> picks highest published (v4.6.0 if v4.7.1 not published)
+            rel_file = root / "releases.json"
+            rel_file.write_text(
+                json.dumps([
+                    {"tag_name": "v4.7.0", "draft": True, "prerelease": False},
+                    {"tag_name": "v4.6.0", "draft": False, "prerelease": False},
+                ]),
+                encoding="utf-8",
+            )
+            r_p1_file = self._run_gates(
+                repo,
+                receipts,
+                ["--auto-base", "--head", head_sha, "--include-release-gates", "--json"],
+                env_extra={"MA_GITHUB_RELEASES_FILE": str(rel_file)},
+            )
+            self.assertEqual(r_p1_file.returncode, 0, r_p1_file.stderr)
+            self.assertEqual(json.loads(r_p1_file.stdout)["resolved_base"], "v4.6.0")
+
+            # Priority 1 empty [] -> resolved_base == ""
+            r_empty = self._run_gates(
+                repo,
+                receipts,
+                ["--auto-base", "--tag", "v4.7.1", "--json"],
+                env_extra={"MA_GITHUB_RELEASES_JSON": "[]"},
+            )
+            self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+            self.assertEqual(json.loads(r_empty.stdout)["resolved_base"], "")
+
+            # Priority 1 fail-closed: invalid JSON, non-list JSON, missing file, and missing local tag -> exit 2!
+            for label, bad_env, expect_err in (
+                ("bad_json", {"MA_PREPUSH_GITHUB_RELEASES_JSON": "{broken"}, "Invalid JSON"),
+                ("non_list", {"MA_GITHUB_RELEASES_JSON": '{"message":"bad creds"}'}, "JSON array"),
+                ("missing_file", {"MA_PREPUSH_GITHUB_RELEASES_FILE": str(root / "nope.json")}, "does not exist"),
+                (
+                    "missing_local_tag",
+                    {"MA_PREPUSH_GITHUB_RELEASES_JSON": json.dumps([{"tag_name": "v4.6.5", "draft": False, "prerelease": False}])},
+                    "git fetch --tags origin",
+                ),
+            ):
+                with self.subTest(case=label):
+                    r_bad = self._run_gates(repo, receipts, ["--auto-base", "--tag", "v4.7.1", "--json"], env_extra=bad_env)
+                    self.assertEqual(r_bad.returncode, 2, f"expected exit 2 for {label}, got {r_bad.returncode}")
+                    self.assertIn(expect_err, r_bad.stderr)
+
+            # Priority 3: MA_PREPUSH_GITHUB_RUNS_JSON -> falls back to local semver tag v4.7.0
+            r_p3 = self._run_gates(
+                repo,
+                receipts,
+                ["--auto-base", "--tag", "v4.7.1", "--json"],
+                env_extra={"MA_PREPUSH_GITHUB_RUNS_JSON": _mock_github_runs_json(head_sha)},
+            )
+            self.assertEqual(r_p3.returncode, 0, r_p3.stderr)
+            self.assertEqual(json.loads(r_p3.stdout)["resolved_base"], "v4.7.0")
+
+            # Priority 3 via allow_git_tag_fallback=True
+            self.assertEqual(
+                gate_attestation.resolve_prev_published_release_tag(repo, "v4.7.1", allow_git_tag_fallback=True),
+                "v4.7.0",
+            )
+
+            # Priority 4: No env vars + historical local tags exist -> calls `gh api` fail-closed!
+            r_p4_nogh = self._run_gates(
+                repo,
+                receipts,
+                ["--auto-base", "--tag", "v4.7.1", "--json"],
+                env_extra={"PATH": str(no_gh_bin)},
+            )
+            self.assertEqual(r_p4_nogh.returncode, 2)
+            self.assertIn("gh", r_p4_nogh.stderr.lower())
+
+            # Fake `gh` returning published v4.6.0 & draft v4.7.0 -> selects v4.6.0!
+            gh_bin = root / "fake-gh-bin"
+            gh_bin.mkdir()
+            for tool in ("git", "python3"):
+                found = shutil.which(tool)
+                if found:
+                    os.symlink(found, gh_bin / tool)
+            fake_gh = gh_bin / "gh"
+            fake_gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "assert sys.argv[1] == 'api' and 'releases?per_page=100' in sys.argv[2], sys.argv\n"
+                "print(json.dumps([\n"
+                "  {'tag_name': 'v4.7.0', 'draft': True, 'prerelease': False},\n"
+                "  {'tag_name': 'v4.6.0', 'draft': False, 'prerelease': False},\n"
+                "]))\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_gh, 0o755)
+            r_p4_ok = self._run_gates(
+                repo,
+                receipts,
+                ["--auto-base", "--tag", "v4.7.1", "--json"],
+                env_extra={"PATH": str(gh_bin)},
+            )
+            self.assertEqual(r_p4_ok.returncode, 0, r_p4_ok.stderr)
+            self.assertEqual(json.loads(r_p4_ok.stdout)["resolved_base"], "v4.6.0")
+
+    def test_ancestor_receipt_inheritance_eight_positive_and_negative_cases(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-v32-inherit-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            base_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            def commit_files(files: dict[str, str], msg: str) -> str:
+                for rel, body in files.items():
+                    p = repo / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(body, encoding="utf-8")
+                    _run(["git", "add", rel], cwd=repo)
+                _run(["git", "commit", "-q", "-m", msg], cwd=repo)
+                return _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            def attest_all_heavy_on_head(sha: str, *, gcp_skipped: list[str] | None = None) -> None:
+                gate_attestation.record_attested_receipt(
+                    repo, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha, receipts_dir=receipts
+                )
+                gate_attestation.record_attested_receipt(
+                    repo, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=sha, receipts_dir=receipts
+                )
+                gate_attestation.record_attested_receipt(
+                    repo, "go_race", "PASS", _valid_go_race_metrics(packages_passed=1), commit=sha, receipts_dir=receipts
+                )
+                gate_attestation.record_attested_receipt(
+                    repo,
+                    "cpp_fuzz_60s",
+                    "PASS",
+                    {"fuzz_targets_passed": 2, "min_fuzz_seconds": 60, "crashes": 0},
+                    commit=sha,
+                    receipts_dir=receipts,
+                )
+                gate_attestation.record_attested_receipt(
+                    repo,
+                    "web_e2e_dual",
+                    "PASS",
+                    {"browsers": ["chromium", "webkit"], "suites_passed": 12, "suites_failed": 0},
+                    commit=sha,
+                    receipts_dir=receipts,
+                )
+                gate_attestation.record_attested_receipt(
+                    repo,
+                    "real_bubble_5a",
+                    "PASS",
+                    _valid_real_bubble_pass_metrics(),
+                    commit=sha,
+                    receipts_dir=receipts,
+                )
+                for slot, api, flav in (("api23:eink", 23, "eink"), ("api34:eink", 34, "eink"), ("api34:standard", 34, "standard")):
+                    gate_attestation.merge_android_kvm_slot(
+                        repo, slot, passed=True, slot_metrics={"sdk_int": api, "flavor": flav}, commit=sha, receipts_dir=receipts
+                    )
+                gate_attestation.record_attested_receipt(
+                    repo,
+                    "gcp_arm64_heavy",
+                    "PASS",
+                    {
+                        "remote_exit_code": 0,
+                        "cleanup_verified": True,
+                        "summary_sha256": "a" * 64,
+                        "skipped_stages": list(gcp_skipped or []),
+                    },
+                    commit=sha,
+                    receipts_dir=receipts,
+                )
+
+            # Seed commit anc0 touching all domains and attesting all 8 gates
+            anc0 = commit_files(
+                {
+                    "internal/database/store.go": "package database\n",
+                    "android/app/src/main/jni/bubble_detector_core.cpp": "// v1\n",
+                    "web/reader/host/BubbleHost.ts": "export const a = 1;\n",
+                    "android/app/src/main/App.kt": "class App\n",
+                },
+                "feat: touch all domains",
+            )
+            attest_all_heavy_on_head(anc0, gcp_skipped=[])
+
+            # Case 1 (Positive) + Case 2 (Negative NON_INHERITABLE_GATES):
+            # Docs-only commit on top of anc0 inherits all 6 heavy gates, NEVER fast_ci / local_real_upgrade_canary!
+            c_docs = commit_files({"docs/release-notes/v4.7.1.md": "# v4.7.1\n"}, "docs: release notes")
+            res_c1 = self._run_gates(
+                repo, receipts, ["--base", base_sha, "--head", c_docs, "--tag", "v4.7.1", "--verify-receipts", "--json"]
+            )
+            self.assertEqual(res_c1.returncode, 1)
+            d_c1 = json.loads(res_c1.stdout)
+            self.assertEqual(d_c1["missing_gates"], ["fast_ci", "local_real_upgrade_canary"])
+            self.assertEqual(d_c1["failed_gates"], [])
+            self.assertEqual(d_c1["missing_gcp_stages"], [])
+            for g in ("go_race", "cpp_fuzz_60s", "web_e2e_dual", "real_bubble_5a", "android_kvm_smoke"):
+                self.assertEqual(d_c1["inherited_gates"][g], anc0)
+            self.assertEqual(
+                d_c1["inherited_gates"]["gcp_arm64_heavy"],
+                {"cpp-fuzz": anc0, "soak": anc0, "docker": anc0, "apk": anc0},
+            )
+
+            # Attest ONLY fast_ci + canary on c_docs -> full PASS!
+            gate_attestation.record_attested_receipt(
+                repo, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=c_docs, receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                repo, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=c_docs, receipts_dir=receipts
+            )
+            res_c1_ok = self._run_gates(
+                repo, receipts, ["--base", base_sha, "--head", c_docs, "--tag", "v4.7.1", "--verify-receipts", "--json"]
+            )
+            self.assertEqual(res_c1_ok.returncode, 0, res_c1_ok.stdout + res_c1_ok.stderr)
+            self.assertTrue(json.loads(res_c1_ok.stdout)["verified"])
+
+            # Case 3 (Negative): Touching Go code invalidates go_race + soak/docker, while untouched android/bubble/cpp inherit!
+            c_go_edit = commit_files({"internal/database/store.go": "package database // edit\n"}, "fix: db")
+            vr_c3 = gate_attestation.verify_receipts_with_details(
+                receipts,
+                c_go_edit,
+                ["go_race", "cpp_fuzz_60s", "web_e2e_dual", "real_bubble_5a", "android_kvm_smoke", "gcp_arm64_heavy"],
+                repo=repo,
+                changed_files=[
+                    "internal/database/store.go",
+                    "android/app/src/main/jni/bubble_detector_core.cpp",
+                    "web/reader/host/BubbleHost.ts",
+                    "android/app/src/main/App.kt",
+                ],
+                base_ref=base_sha,
+            )
+            self.assertFalse(vr_c3["verified"])
+            self.assertEqual(vr_c3["missing_gates"], ["go_race", "gcp_arm64_heavy"])
+            self.assertEqual(vr_c3["missing_gcp_stages"], ["soak", "docker"])
+            self.assertEqual(vr_c3["inherited_gates"]["android_kvm_smoke"], anc0)
+            self.assertEqual(vr_c3["inherited_gates"]["real_bubble_5a"], anc0)
+            self.assertEqual(vr_c3["inherited_gates"]["gcp_arm64_heavy"], {"cpp-fuzz": anc0, "apk": anc0})
+
+            # Case 4 (Negative): Runner script changes invalidate inheritance via GATE_RUNNER_EXTRA_RULES!
+            runner_cases = [
+                ("scripts/go-test-race.sh", "go_race"),
+                ("scripts/heavy-verify/run-all.sh", "cpp_fuzz_60s"),
+                ("scripts/verify-web-e2e-dual.sh", "web_e2e_dual"),
+                ("scripts/lib/real_bubble_ratchet.py", "real_bubble_5a"),
+                ("scripts/verify-android-kvm-matrix.sh", "android_kvm_smoke"),
+                ("scripts/verify-android-emu-smoke.sh", "android_kvm_smoke"),
+            ]
+            for runner_rel, invalidated_gate in runner_cases:
+                with self.subTest(runner=runner_rel, gate=invalidated_gate):
+                    _run(["git", "checkout", "-q", anc0], cwd=repo)
+                    c_run = commit_files({runner_rel: "# edited runner\n"}, f"chore: edit {runner_rel}")
+                    vr = gate_attestation.verify_receipts_with_details(
+                        receipts, c_run, [invalidated_gate], repo=repo, base_ref=base_sha
+                    )
+                    self.assertFalse(vr["verified"], f"editing {runner_rel} must invalidate {invalidated_gate}")
+                    self.assertEqual(vr["missing_gates"], [invalidated_gate])
+
+            # Case 5 (Negative — Anti-Masking Guard on <head_sha>):
+            # Head has FAIL / PARTIAL / tampered HMAC / bad base metrics -> MUST FAIL and never inherit anc0!
+            _run(["git", "checkout", "-q", anc0], cwd=repo)
+            c_mask = commit_files({"docs/mask.md": "mask test\n"}, "docs: mask check")
+            gate_attestation.record_attested_receipt(
+                repo, "go_race", "FAIL", _valid_go_race_metrics(packages_passed=1, packages_failed=1), commit=c_mask, receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                repo, "real_bubble_5a", "PARTIAL", _valid_real_bubble_partial_metrics(), commit=c_mask, receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                repo,
+                "gcp_arm64_heavy",
+                "PASS",
+                {"remote_exit_code": 1, "cleanup_verified": True, "summary_sha256": "a" * 64, "skipped_stages": []},
+                commit=c_mask,
+                receipts_dir=receipts,
+            )
+            vr_mask = gate_attestation.verify_receipts_with_details(
+                receipts,
+                c_mask,
+                ["go_race", "real_bubble_5a", "gcp_arm64_heavy"],
+                repo=repo,
+                changed_files=["internal/database/store.go"],
+                base_ref=base_sha,
+            )
+            self.assertFalse(vr_mask["verified"])
+            self.assertEqual(vr_mask["failed_gates"], ["go_race", "real_bubble_5a", "gcp_arm64_heavy"])
+            self.assertEqual(vr_mask["inherited_gates"], {})
+            self.assertEqual(vr_mask["missing_gcp_stages"], ["soak", "docker"])
+
+            # Tampered HMAC on head go_race also triggers Anti-Masking Guard
+            mask_rfile = receipts / f"{c_mask}.json"
+            raw_mask = json.loads(mask_rfile.read_text(encoding="utf-8"))
+            raw_mask["gates"]["go_race"]["status"] = "PASS"  # breaks HMAC
+            mask_rfile.write_text(json.dumps(raw_mask), encoding="utf-8")
+            vr_tamper_head = gate_attestation.verify_receipts_with_details(
+                receipts, c_mask, ["go_race"], repo=repo, base_ref=base_sha
+            )
+            self.assertFalse(vr_tamper_head["verified"])
+            self.assertEqual(vr_tamper_head["failed_gates"], ["go_race"])
+            self.assertIn("hmac_sha256", vr_tamper_head["invalid_reasons"]["go_race"])
+
+            # Case 6 (Negative — Invalid Ancestor): PARTIAL / tampered / legacy v1 ancestor is never inherited!
+            _run(["git", "checkout", "-q", base_sha], cwd=repo)
+            bad_anc = commit_files({"web/reader/host/BubbleTwo.ts": "export const b = 2;\n"}, "feat: bubble two")
+            gate_attestation.record_attested_receipt(
+                repo, "real_bubble_5a", "PARTIAL", _valid_real_bubble_partial_metrics(), commit=bad_anc, receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                repo, "web_e2e_dual", "PASS", {"browsers": ["chromium", "webkit"], "suites_passed": 12, "suites_failed": 0},
+                commit=bad_anc, receipts_dir=receipts,
+            )
+            # Tamper web_e2e_dual HMAC on ancestor
+            bad_anc_file = receipts / f"{bad_anc}.json"
+            bad_anc_data = json.loads(bad_anc_file.read_text(encoding="utf-8"))
+            sig = bad_anc_data["gates"]["web_e2e_dual"]["hmac_sha256"]
+            bad_anc_data["gates"]["web_e2e_dual"]["hmac_sha256"] = ("0" if sig[0] != "0" else "1") + sig[1:]
+            bad_anc_file.write_text(json.dumps(bad_anc_data), encoding="utf-8")
+
+            c_after_bad = commit_files({"docs/after_bad.md": "ok\n"}, "docs: after bad anc")
+            vr_bad_anc = gate_attestation.verify_receipts_with_details(
+                receipts, c_after_bad, ["real_bubble_5a", "web_e2e_dual"], repo=repo, base_ref=base_sha
+            )
+            self.assertFalse(vr_bad_anc["verified"])
+            self.assertEqual(vr_bad_anc["missing_gates"], ["real_bubble_5a", "web_e2e_dual"])
+            self.assertEqual(vr_bad_anc["inherited_gates"], {})
+
+            # Case 7 (Positive & Negative — gcp_arm64_heavy per-stage compositional inheritance):
+            _run(["git", "checkout", "-q", base_sha], cwd=repo)
+            c_apk_anc = commit_files({"android/app/src/main/Comp.kt": "class Comp\n"}, "feat: android comp")
+            gate_attestation.record_attested_receipt(
+                repo,
+                "gcp_arm64_heavy",
+                "PASS",
+                {
+                    "remote_exit_code": 0,
+                    "cleanup_verified": True,
+                    "summary_sha256": "1" * 64,
+                    "skipped_stages": ["go-fuzz", "cpp-fuzz", "soak", "docker"],
+                },
+                commit=c_apk_anc,
+                receipts_dir=receipts,
+            )
+            c_db_anc = commit_files({"internal/database/comp.go": "package database\n"}, "feat: db comp")
+            gate_attestation.record_attested_receipt(
+                repo,
+                "gcp_arm64_heavy",
+                "PASS",
+                {
+                    "remote_exit_code": 0,
+                    "cleanup_verified": True,
+                    "summary_sha256": "2" * 64,
+                    "skipped_stages": ["go-fuzz", "cpp-fuzz", "apk"],
+                },
+                commit=c_db_anc,
+                receipts_dir=receipts,
+            )
+            c_comp_docs = commit_files({"docs/comp.md": "ok\n"}, "docs: comp")
+            vr_comp = gate_attestation.verify_receipts_with_details(
+                receipts,
+                c_comp_docs,
+                ["gcp_arm64_heavy"],
+                repo=repo,
+                changed_files=["android/app/src/main/Comp.kt", "internal/database/comp.go", "docs/comp.md"],
+                base_ref=base_sha,
+            )
+            self.assertTrue(vr_comp["verified"], vr_comp)
+            self.assertEqual(vr_comp["missing_gcp_stages"], [])
+            self.assertEqual(
+                vr_comp["inherited_gates"]["gcp_arm64_heavy"],
+                {"soak": c_db_anc, "docker": c_db_anc, "apk": c_apk_anc},
+            )
+
+            # Now edit Android again -> apk invalidated while soak+docker remain inherited from c_db_anc!
+            c_comp_apk2 = commit_files({"android/app/src/main/Comp.kt": "class Comp2\n"}, "fix: android comp2")
+            r_partial_gcp = self._run_gates(
+                repo,
+                receipts,
+                ["--base", base_sha, "--head", c_comp_apk2, "--tag", "v4.7.1", "--verify-receipts", "--json"],
+            )
+            self.assertEqual(r_partial_gcp.returncode, 1)
+            d_partial = json.loads(r_partial_gcp.stdout)
+            self.assertEqual(d_partial["missing_gcp_stages"], ["apk"])
+            self.assertEqual(d_partial["inherited_gates"]["gcp_arm64_heavy"], {"soak": c_db_anc, "docker": c_db_anc})
+            self.assertEqual(
+                d_partial["gate_commands"]["gcp_arm64_heavy"],
+                "run-release-heavy-verify.sh --skip-go-fuzz --skip-cpp-fuzz --skip-soak --skip-docker",
+            )
+            # Run ONLY apk on c_comp_apk2 -> combines head(apk) + c_db_anc(soak, docker) -> PASS!
+            gate_attestation.record_attested_receipt(
+                repo,
+                "gcp_arm64_heavy",
+                "PASS",
+                {
+                    "remote_exit_code": 0,
+                    "cleanup_verified": True,
+                    "summary_sha256": "3" * 64,
+                    "skipped_stages": ["go-fuzz", "cpp-fuzz", "soak", "docker"],
+                },
+                commit=c_comp_apk2,
+                receipts_dir=receipts,
+            )
+            vr_combined = gate_attestation.verify_receipts_with_details(
+                receipts,
+                c_comp_apk2,
+                ["gcp_arm64_heavy"],
+                repo=repo,
+                changed_files=["android/app/src/main/Comp.kt", "internal/database/comp.go"],
+                base_ref=base_sha,
+            )
+            self.assertTrue(vr_combined["verified"], vr_combined)
+            self.assertEqual(vr_combined["missing_gcp_stages"], [])
+            self.assertEqual(
+                vr_combined["inherited_gates"]["gcp_arm64_heavy"],
+                {"soak": c_db_anc, "docker": c_db_anc},
+            )
+
+            # Case 8 (Boundary — 20-commit cap without base_ref vs 50-commit cap with base_ref, including base itself):
+            _run(["git", "checkout", "-q", base_sha], cwd=repo)
+            b_chain = commit_files({"internal/natsort/chain.go": "package natsort\n"}, "feat: chain base")
+            gate_attestation.record_attested_receipt(
+                repo, "go_race", "PASS", _valid_go_race_metrics(packages_passed=1), commit=b_chain, receipts_dir=receipts
+            )
+            cur = b_chain
+            for idx in range(25):
+                cur = commit_files({"docs/chain.md": f"step {idx}\n"}, f"docs: step {idx}")
+            # Depth 25: NOT inherited without base_ref (cap 20), INHERITED with base_ref=b_chain (cap 50, base included)!
+            vr_no_base = gate_attestation.verify_receipts_with_details(
+                receipts, cur, ["go_race"], repo=repo, base_ref=""
+            )
+            self.assertFalse(vr_no_base["verified"], "depth 25 must exceed 20-commit cap when base_ref is empty")
+            vr_with_base = gate_attestation.verify_receipts_with_details(
+                receipts, cur, ["go_race"], repo=repo, base_ref=b_chain
+            )
+            self.assertTrue(vr_with_base["verified"], vr_with_base)
+            self.assertEqual(vr_with_base["inherited_gates"]["go_race"], b_chain)
+
+            # Push 27 more docs commits -> depth 52 > 50 cap -> NOT inherited even with base_ref=b_chain!
+            for idx in range(25, 52):
+                cur = commit_files({"docs/chain.md": f"step {idx}\n"}, f"docs: step {idx}")
+            vr_over_50 = gate_attestation.verify_receipts_with_details(
+                receipts, cur, ["go_race"], repo=repo, base_ref=b_chain
+            )
+            self.assertFalse(vr_over_50["verified"], "depth 52 must exceed 50-commit cap even with base_ref")
+            self.assertEqual(vr_over_50["missing_gates"], ["go_race"])
 
 
 if __name__ == "__main__":

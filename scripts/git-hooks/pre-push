@@ -53,44 +53,9 @@ is_zero_oid() {
   [[ "$1" =~ ^0+$ ]]
 }
 
-resolve_prev_formal_tag() {
-  local target_tag="$1"
-  python3 - "${REPO_ROOT}" "${target_tag}" <<'PY'
-import re
-import subprocess
-import sys
-
-repo_root, target_tag = sys.argv[1], sys.argv[2]
-tag_re = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
-m_target = tag_re.match(target_tag)
-if not m_target:
-    sys.exit(0)
-target_ver = tuple(int(x) for x in m_target.groups())
-
-proc = subprocess.run(
-    ["git", "-C", repo_root, "tag", "-l", "v[0-9]*.[0-9]*.[0-9]*"],
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    text=True,
-)
-if proc.returncode != 0:
-    sys.exit(0)
-
-candidates = []
-for raw in proc.stdout.splitlines():
-    name = raw.strip()
-    m = tag_re.match(name)
-    if not m:
-        continue
-    ver = tuple(int(x) for x in m.groups())
-    if ver < target_ver:
-        candidates.append((ver, name))
-
-if candidates:
-    candidates.sort()
-    print(candidates[-1][1])
-PY
-}
+ANDROID_VERSIONCODE_TAG_RE='^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$'
+FORMAL_SEMVER_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+BUILDINFO_VERSION_LINE_RE='^[[:space:]]*var[[:space:]]+Version([[:space:]]+string)?[[:space:]]*=[[:space:]]*"([^"]*)"([[:space:]]*(//.*)?)?$'
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ma-pre-push.XXXXXX")"
 cleanup() {
@@ -382,7 +347,51 @@ for entry in "${PUSH_LINES[@]}"; do
     exit 1
   fi
 
-  # Lock 2.3 (NON-WAIVABLE): local docs drift guard + formal vX.Y.Z changelog draft check.
+  # Lock 2.3 (NON-WAIVABLE): tag versionCode upper bound, buildinfo.Version consistency,
+  # local docs drift guard, repo release notes, and sibling changelog draft check.
+  if [[ "${vtag_name}" != *-* ]]; then
+    if [[ ! "${vtag_name}" =~ ${ANDROID_VERSIONCODE_TAG_RE} ]]; then
+      {
+        echo "========================================================================"
+        echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.3] Invalid release tag or Android versionCode overflow!"
+        echo "  Tag      : ${vtag_name} (${tagged_sha:0:12})"
+        echo "  Expected : ^v(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]?)\\.(0|[1-9][0-9]?)$"
+        echo "             (MAJOR<=999, MINOR<=99, PATCH<=99, no leading zeros)"
+        echo "  Policy   : Lock 2.3 is NON-WAIVABLE."
+        echo "========================================================================"
+      } >&2
+      exit 1
+    fi
+  fi
+
+  if [[ "${vtag_name}" =~ ${FORMAL_SEMVER_TAG_RE} ]] && git -C "${REPO_ROOT}" cat-file -e "${tagged_sha}:internal/buildinfo/buildinfo.go" 2>/dev/null; then
+    bi_content="$(git -C "${REPO_ROOT}" cat-file -p "${tagged_sha}:internal/buildinfo/buildinfo.go" 2>/dev/null || true)"
+    buildinfo_ver=""
+    buildinfo_found=0
+    while IFS= read -r bi_line || [[ -n "${bi_line}" ]]; do
+      bi_line="${bi_line%$'\r'}"
+      if [[ "${bi_line}" =~ ${BUILDINFO_VERSION_LINE_RE} ]]; then
+        buildinfo_ver="${BASH_REMATCH[2]}"
+        buildinfo_found=1
+        break
+      fi
+    done <<< "${bi_content}"
+    if [[ "${buildinfo_found}" -ne 1 || "${buildinfo_ver}" != "${vtag_name}" ]]; then
+      {
+        echo "========================================================================"
+        echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.3] internal/buildinfo/buildinfo.go Version mismatch!"
+        echo "  Tag      : ${vtag_name} (${tagged_sha:0:12})"
+        echo "  File     : internal/buildinfo/buildinfo.go (in commit ${tagged_sha:0:12})"
+        echo "  Found    : ${buildinfo_ver:-<missing var Version = \"...\">}"
+        echo "  Expected : ${vtag_name}"
+        echo "  Action   : Update var Version = \"${vtag_name}\" in internal/buildinfo/buildinfo.go, push main, and re-tag."
+        echo "  Policy   : Lock 2.3 is NON-WAIVABLE."
+        echo "========================================================================"
+      } >&2
+      exit 1
+    fi
+  fi
+
   RESOLVED_DOCS_REPO_DIR="${DOCS_REPO_DIR:-${MA_DOCS_REPO:-${REPO_ROOT}/../MangaAlpha-docs}}"
   if [[ "${DOCS_DRIFT_CHECKED}" -eq 0 ]]; then
     DOCS_DRIFT_SCRIPT="${MA_PREPUSH_DOCS_DRIFT_SCRIPT:-${RESOLVED_DOCS_REPO_DIR}/tools/docs-capture/check_drift.py}"
@@ -404,7 +413,7 @@ for entry in "${PUSH_LINES[@]}"; do
 
   # INVARIANT(§6.13): Lock 2.3 requires a non-empty docs/release-notes/vX.Y.Z.md in the tagged commit
   # (when docs/release-notes exists in the repo) AND a non-empty changelog/vX.Y.Z.md draft when sibling docs repo exists.
-  if [[ "${vtag_name}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && git -C "${REPO_ROOT}" ls-tree -d --name-only "${tagged_sha}" -- docs/release-notes 2>/dev/null | grep -qx "docs/release-notes"; then
+  if [[ "${vtag_name}" =~ ${FORMAL_SEMVER_TAG_RE} ]] && git -C "${REPO_ROOT}" ls-tree -d --name-only "${tagged_sha}" -- docs/release-notes 2>/dev/null | grep -qx "docs/release-notes"; then
     relnotes_rel="docs/release-notes/${vtag_name}.md"
     relnotes_ready=0
     if git -C "${REPO_ROOT}" cat-file -e "${tagged_sha}:${relnotes_rel}" 2>/dev/null; then
@@ -426,7 +435,7 @@ for entry in "${PUSH_LINES[@]}"; do
     fi
   fi
 
-  if [[ "${vtag_name}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -d "${RESOLVED_DOCS_REPO_DIR}" ]]; then
+  if [[ "${vtag_name}" =~ ${FORMAL_SEMVER_TAG_RE} && -d "${RESOLVED_DOCS_REPO_DIR}" ]]; then
     changelog_draft="${RESOLVED_DOCS_REPO_DIR}/docs/changelog/${vtag_name}.md"
     changelog_ready=0
     if [[ -f "${changelog_draft}" ]]; then
@@ -463,27 +472,25 @@ PY
   fi
 
   # Formal semver release tags (vX.Y.Z) additionally require blast-radius local gate receipts.
-  if [[ ! "${vtag_name}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  if [[ ! "${vtag_name}" =~ ${FORMAL_SEMVER_TAG_RE} ]]; then
     continue
   fi
   tag_name="${vtag_name}"
-  prev_tag="$(resolve_prev_formal_tag "${tag_name}")"
 
   gate_json="${TMP_DIR}/gate-${tag_name}.json"
+  gate_err="${TMP_DIR}/gate-${tag_name}.err"
   gate_cmd=(
     python3 "${GATES_TOOL}"
+    --auto-base
     --repo "${REPO_ROOT}"
     --head "${tagged_sha}"
     --tag "${tag_name}"
     --verify-receipts
     --json
   )
-  if [[ -n "${prev_tag}" ]]; then
-    gate_cmd+=(--base "${prev_tag}")
-  fi
 
   set +e
-  "${gate_cmd[@]}" > "${gate_json}" </dev/null
+  "${gate_cmd[@]}" > "${gate_json}" 2> "${gate_err}" </dev/null
   gate_rc=$?
   set -e
 
@@ -493,7 +500,16 @@ PY
   fi
 
   if [[ "${gate_rc}" -ne 1 ]]; then
-    echo "[PRE-PUSH ERROR][LAYER 2] compute-required-gates.py failed unexpectedly (rc=${gate_rc})." >&2
+    {
+      echo "========================================================================"
+      echo "[PRE-PUSH BLOCKED][LAYER 2] compute-required-gates.py failed (rc=${gate_rc})!"
+      echo "  Tag    : ${tag_name} (${tagged_sha:0:12})"
+      if [[ -s "${gate_err}" ]]; then
+        echo "  Error  : $(head -n 5 "${gate_err}" | tr '\n' ' ')"
+      fi
+      echo "  Policy : Release baseline resolution / gate calculation errors (rc=${gate_rc}) are NON-WAIVABLE."
+      echo "========================================================================"
+    } >&2
     exit 1
   fi
 
@@ -558,28 +574,31 @@ PY
   fi
 
   # Hard block Layer 2 release tag push with actionable authoritative runner commands.
-  python3 - "${gate_json}" "${tag_name}" "${prev_tag}" "${tagged_sha}" <<'PY'
+  python3 - "${gate_json}" "${tag_name}" "${tagged_sha}" <<'PY'
 import json
 from pathlib import Path
 import sys
 
-gate_json_path, tag_name, prev_tag, commit_sha = sys.argv[1:5]
+gate_json_path, tag_name, commit_sha = sys.argv[1:4]
 data = json.loads(Path(gate_json_path).read_text(encoding="utf-8"))
+resolved_base = data.get("resolved_base") or data.get("base") or ""
 missing = list(data.get("missing_gates") or [])
 failed = list(data.get("failed_gates") or [])
 invalid_reasons = data.get("invalid_reasons") or {}
 commands = data.get("gate_commands") or {}
+missing_gcp_stages = list(data.get("missing_gcp_stages") or [])
 receipt_file = data.get("receipt_file") or ""
 
 print("========================================================================", file=sys.stderr)
 print(f"[PRE-PUSH BLOCKED][LAYER 2] Release tag {tag_name} is missing required gate receipts!", file=sys.stderr)
 print(f"  Commit SHA   : {commit_sha}", file=sys.stderr)
-print(f"  Diff Base    : {prev_tag or '<empty-tree>'}", file=sys.stderr)
+print(f"  Diff Base    : {resolved_base or '<empty-tree>'}", file=sys.stderr)
 print(f"  Receipt File : {receipt_file}", file=sys.stderr)
 if missing:
     print("  Missing Gates (run each authoritative runner below; receipts are issued automatically):", file=sys.stderr)
     for g in missing:
-        print(f"    - {g}", file=sys.stderr)
+        suffix = f" (missing stages: {', '.join(missing_gcp_stages)})" if g == "gcp_arm64_heavy" and missing_gcp_stages else ""
+        print(f"    - {g}{suffix}", file=sys.stderr)
         print(f"        run : {commands.get(g, '')}", file=sys.stderr)
 if failed:
     print("  Failed Gates:", file=sys.stderr)
