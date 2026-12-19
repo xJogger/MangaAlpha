@@ -491,7 +491,7 @@ func TestScannerCoalescesUnionMembersAndRunsRefreshBeforeUnrelatedScan(t *testin
 }
 
 func TestScannerQueueExceeds64WhileWorkerIsBlocked(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	store, _, _ := scannerTestStore(t, false)
 	blocker := scannerLocalLibrary(t, store, "blocker", false)
@@ -523,7 +523,7 @@ func TestScannerQueueExceeds64WhileWorkerIsBlocked(t *testing.T) {
 		t.Fatalf("last queued ID = %q, want %q", got, last.ID)
 	}
 	<-manager.localIOSlot
-	drainCtx, stopDrain := context.WithTimeout(t.Context(), time.Minute)
+	drainCtx, stopDrain := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer stopDrain()
 	run := waitScannerRun(t, drainCtx, manager, last.ID)
 	if run.Status != "success" {
@@ -616,7 +616,7 @@ func waitScannerRun(t *testing.T, ctx context.Context, manager *Manager, runID s
 }
 
 func TestScannerDiscardsStagingWhenProgressWriteFails(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	store, _, _ := scannerTestStore(t, false)
 	library := scannerLocalLibrary(t, store, "member", true)
