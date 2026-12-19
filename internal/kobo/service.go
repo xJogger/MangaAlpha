@@ -125,7 +125,7 @@ const maxCachedComicCoverBytes = 16 << 20
 
 // ReadCachedComicCover reads OEBPS/images/1.jpg from an already-cached
 // .kepub.epub artifact in kobo-cache without opening the source archive or
-// triggering conversion.
+// triggering conversion. INVARIANT(§5.4)
 func (s *Service) ReadCachedComicCover(book database.Book, device database.KoboDevice) ([]byte, bool) {
 	if s == nil || s.Cache == nil || book.ID == "" || archive.IsEPUB(book.Name) {
 		return nil, false
@@ -1049,7 +1049,7 @@ func diffEntitlements(previous, desired []database.KoboEntitlement) []database.K
 // MigrateLegacyBookVersions aligns on-disk Kobo KePub cache files, comic page
 // maps, and committed entitlement revisions after startup book-version
 // canonicalization. It is idempotent and returns immediately when oldVersions is
-// empty or no Kobo devices exist.
+// empty or no Kobo devices exist. INVARIANT(§5.4)
 func (s *Service) MigrateLegacyBookVersions(ctx context.Context, oldVersions map[string]string) error {
 	if s == nil || s.store == nil || len(oldVersions) == 0 {
 		return nil

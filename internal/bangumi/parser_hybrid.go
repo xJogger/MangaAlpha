@@ -332,7 +332,7 @@ func hasCrossingBrackets(span string) bool {
 // cross-bracket sequences or unbalanced/misnested square or round brackets
 // (including negative depth such as "]...["), independent of the outer filename.
 // Valid balanced embedded-bracket titles such as "Fate/stay night [Heaven's Feel]"
-// return false.
+// return false. INVARIANT(§5.10)
 func hasUnbalancedOrCrossingBrackets(span string) bool {
 	if span == "" {
 		return false

@@ -720,7 +720,7 @@ func StripStructuredCatalogPrefix(raw string) (stripped string, preservedPrefix 
 // stripStructuredCatalogPrefix strips structured leading catalog/index codes (e.g.
 // TCA0255, CNA0137, B0012, M01, TC-008, ABC123, 001, A) immediately preceding '[' or '【'
 // only when the downstream bracket structure satisfies the dual-valve safety contract,
-// protecting legitimate titles such as AKB0048[Author][Publisher], X[CLAMP], and 07-GHOST[Author].
+// protecting legitimate titles such as AKB0048[Author][Publisher], X[CLAMP], and 07-GHOST[Author]. INVARIANT(§5.10)
 func stripStructuredCatalogPrefix(simp string) (stripped string, preservedPrefix string, strippedClean bool) {
 	trimmed := strings.TrimSpace(simp)
 	if trimmed == "" || strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "【") {

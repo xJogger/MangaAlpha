@@ -1592,7 +1592,7 @@ func recordPreUpgradeBookVersion(dst map[string]string, b upgradeBookRow, newFil
 // abnormal timestamp sanitization to NULL, or union virtual book timestamp
 // backfill from its winning physical source. Uses exact prefix matching rather
 // than colon splitting so Windows drive letters and HH:MM:SS timestamps are
-// preserved verbatim.
+// preserved verbatim. INVARIANT(§2.9)
 func canonicalizeDerivedBookVersion(oldVer string, b upgradeBookVerRow, isUnion bool, now time.Time) (newVer string, changed bool) {
 	if oldVer == "" {
 		return "", false

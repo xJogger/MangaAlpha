@@ -1035,6 +1035,7 @@ func (s *Server) readKoboUploadCover(userID, stored string) ([]byte, bool) {
 	return raw, true
 }
 
+// koboThumbnail serves strictly book-own covers (upload, book cover, or cached KePub cover) without series fallback. INVARIANT(§5.4, §5.14)
 func (s *Server) koboThumbnail(w http.ResponseWriter, r *http.Request) {
 	i, err := s.koboLookup(r)
 	if err != nil {

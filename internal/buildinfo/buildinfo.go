@@ -6,7 +6,7 @@ import (
 )
 
 // Version is overridden by release builds with -ldflags -X.
-var Version = "v4.7.1"
+var Version = "v4.7.2"
 
 // Major-version codename metadata (displayed on 4.x footer & v4.0.0 release).
 const (

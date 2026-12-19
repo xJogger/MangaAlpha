@@ -1499,6 +1499,7 @@ func (s *Server) opdsSuwayomiSeriesThumbnail(w http.ResponseWriter, r *http.Requ
 	s.serveSeriesThumbOrPlaceholder(w, r, series.ID)
 }
 
+// opdsSuwayomiChapterThumbnail serves strictly book-own covers without series fallback. INVARIANT(§5.14)
 func (s *Server) opdsSuwayomiChapterThumbnail(w http.ResponseWriter, r *http.Request) {
 	sRow, okS := parsePositiveInt64(chi.URLParam(r, "seriesID"))
 	bRow, okB := parsePositiveInt64(chi.URLParam(r, "chapterID"))
@@ -2402,6 +2403,7 @@ func (s *Server) opdsKomgaSeriesThumbnail(w http.ResponseWriter, r *http.Request
 	s.serveSeriesThumbOrPlaceholder(w, r, series.ID)
 }
 
+// opdsKomgaBookThumbnail serves strictly book-own covers without series fallback. INVARIANT(§5.14)
 func (s *Server) opdsKomgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
 	if err != nil {

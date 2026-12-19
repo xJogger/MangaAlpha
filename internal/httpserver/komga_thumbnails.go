@@ -174,6 +174,7 @@ func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
 	s.writeKomgaCover(w, r, data)
 }
 
+// komgaBookThumbnail serves strictly book-own covers without borrowing the owning series cover. INVARIANT(§5.14)
 func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	rawID := chi.URLParam(r, "bookID")
