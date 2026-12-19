@@ -462,6 +462,9 @@ func (z *ZIPService) readComicInfo(ctx context.Context, book database.Book, hint
 		UncompressedSize: entry.UncompressedSize64, Method: method, CRC32: entry.CRC32,
 		Encrypted: encrypted, EncScheme: scheme, EncCheckByte: check, EncAEVersion: ae,
 	}
+	if offset < 0 {
+		return nil, ErrInvalidZIP
+	}
 	compressed := make([]byte, int(entry.CompressedSize64))
 	if _, err := readerAt.ReadAt(compressed, offset); err != nil {
 		return nil, err

@@ -125,8 +125,9 @@ func loadZIPDirectory(key comicInfoKey, source io.ReaderAt, size int64) (zipDire
 			cdSize := uint64(binary.LittleEndian.Uint32(eocd[12:16]))
 			cdOffset := uint64(binary.LittleEndian.Uint32(eocd[16:20]))
 			if eocdRel >= 20 && binary.LittleEndian.Uint32(tailBuf[eocdRel-20:eocdRel-16]) == 0x07064b50 {
-				z64Off := int64(binary.LittleEndian.Uint64(tailBuf[eocdRel-12 : eocdRel-4]))
-				if z64Off >= 0 && z64Off+56 <= size {
+				z64OffU := binary.LittleEndian.Uint64(tailBuf[eocdRel-12 : eocdRel-4])
+				if z64OffU <= uint64(size) && size-int64(z64OffU) >= 56 {
+					z64Off := int64(z64OffU)
 					var z64 [56]byte
 					if err := readFullAt(bufReader, z64[:], z64Off); err == nil &&
 						binary.LittleEndian.Uint32(z64[0:4]) == 0x06064b50 {
@@ -137,13 +138,14 @@ func loadZIPDirectory(key comicInfoKey, source io.ReaderAt, size int64) (zipDire
 					}
 				}
 			}
-			if cdSize <= uint64(epubMaxCDBytes) && int64(cdSize) <= size {
+			if cdSize <= uint64(epubMaxCDBytes) && int64(cdSize) <= size && cdOffset <= uint64(size) {
+				cdSizeI := int64(cdSize)
 				actualCDStart := int64(cdOffset)
-				if eocdAbs >= int64(cdSize) && eocdAbs-int64(cdSize) > actualCDStart {
-					baseOffset = (eocdAbs - int64(cdSize)) - actualCDStart
-					actualCDStart = eocdAbs - int64(cdSize)
+				if eocdAbs >= cdSizeI && eocdAbs-cdSizeI > actualCDStart {
+					baseOffset = (eocdAbs - cdSizeI) - actualCDStart
+					actualCDStart = eocdAbs - cdSizeI
 				}
-				if actualCDStart >= 0 && actualCDStart+int64(cdSize) <= size {
+				if actualCDStart >= 0 && actualCDStart <= size-cdSizeI {
 					cdBuffered := true
 					if actualCDStart < bufReader.bufStart {
 						missing := bufReader.bufStart - actualCDStart
@@ -166,8 +168,11 @@ func loadZIPDirectory(key comicInfoKey, source io.ReaderAt, size int64) (zipDire
 						}
 					}
 					if cdBuffered {
-						readerSrc = bufReader
-						cdBytes = bufReader.buf[actualCDStart-bufReader.bufStart : actualCDStart-bufReader.bufStart+int64(cdSize)]
+						cdRel := actualCDStart - bufReader.bufStart
+						if cdRel >= 0 && cdSizeI <= int64(len(bufReader.buf))-cdRel {
+							readerSrc = bufReader
+							cdBytes = bufReader.buf[cdRel : cdRel+cdSizeI]
+						}
 					}
 				}
 			}

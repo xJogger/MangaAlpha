@@ -144,6 +144,8 @@ func FuzzZIPListAndRead(f *testing.F) {
 	f.Add([]byte{})
 	f.Add([]byte("PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))
 	f.Add([]byte("PK\x06\x07\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x01\x00\x00\x00PK\x05\x06\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00"))
+	// Reproducer: ZIP64 EOCD locator with math.MaxInt64 offset (must not overflow int64 bounds checks)
+	f.Add([]byte("PK\x06\x070000\xff\xff\xff\xff\xff\xff\xff\x7f0000PK\x05\x060000000000000000\x00\x00"))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > fuzzMaxArchiveBytes {
@@ -518,6 +520,7 @@ func FuzzEPUBParseAndDRMProbe(f *testing.F) {
 	f.Add(comicOPF)
 	f.Add(xhtmlSVG)
 	f.Add([]byte("../../../etc/passwd?a=1#frag"))
+	f.Add([]byte("PK\x06\x070000\xff\xff\xff\xff\xff\xff\xff\x7f0000PK\x05\x060000000000000000\x00\x00"))
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -591,4 +594,57 @@ func FuzzEPUBParseAndDRMProbe(f *testing.F) {
 			_, _ = extractEPUBWrapperMedia(rawDoc, wrapperPaths[idx], dir, pkg.manifestByPath)
 		}
 	})
+}
+
+func TestArchiveSignedOffsetOverflowGuards(t *testing.T) {
+	// 1. tailBufferedReaderAt.ReadAt must never wrap off+len(p) into negative int64.
+	payload := []byte("PK\x06\x070000\xff\xff\xff\xff\xff\xff\xff\x7f0000PK\x05\x060000000000000000\x00\x00")
+	r := &tailBufferedReaderAt{
+		base:     bytes.NewReader(payload),
+		bufStart: 0,
+		buf:      payload,
+	}
+	var out [56]byte
+	if n, err := r.ReadAt(out[:], int64(^uint64(0)>>1)); err == nil || n != 0 {
+		t.Fatalf("tailBufferedReaderAt.ReadAt(MaxInt64) = (%d, %v), want (0, error)", n, err)
+	}
+	if n, err := r.ReadAt(out[:], int64(^uint64(0)>>1)-10); err == nil || n != 0 {
+		t.Fatalf("tailBufferedReaderAt.ReadAt(MaxInt64-10) = (%d, %v), want (0, error)", n, err)
+	}
+
+	// 2. Both loadZIPDirectory and loadEPUBDirectory must reject crafted ZIP64 MaxInt64 offsets cleanly without panicking.
+	key := comicInfoKey{bookID: "overflow-guard", version: "v1"}
+	if _, err := loadZIPDirectory(key, bytes.NewReader(payload), int64(len(payload))); err == nil {
+		t.Fatalf("loadZIPDirectory unexpectedly accepted crafted MaxInt64 ZIP64 locator")
+	}
+	if _, err := loadEPUBDirectory(key, bytes.NewReader(payload), int64(len(payload))); err == nil {
+		t.Fatalf("loadEPUBDirectory unexpectedly accepted crafted MaxInt64 ZIP64 locator")
+	}
+
+	// 3. Crafted ZIP64 EOCD record declaring cdOffset = MaxInt64 must not overflow actualCDStart+cdSize.
+	var crafted bytes.Buffer
+	var z64Rec [56]byte
+	binary.LittleEndian.PutUint32(z64Rec[0:4], 0x06064b50)
+	binary.LittleEndian.PutUint64(z64Rec[4:12], 44)
+	binary.LittleEndian.PutUint64(z64Rec[32:40], 1)
+	binary.LittleEndian.PutUint64(z64Rec[40:48], 32)
+	binary.LittleEndian.PutUint64(z64Rec[48:56], uint64(^uint64(0)>>1))
+	crafted.Write(z64Rec[:])
+	var z64Loc [20]byte
+	binary.LittleEndian.PutUint32(z64Loc[0:4], 0x07064b50)
+	binary.LittleEndian.PutUint64(z64Loc[8:16], 0)
+	binary.LittleEndian.PutUint32(z64Loc[16:20], 1)
+	crafted.Write(z64Loc[:])
+	var eocd [22]byte
+	binary.LittleEndian.PutUint32(eocd[0:4], 0x06054b50)
+	binary.LittleEndian.PutUint32(eocd[12:16], 0xffffffff)
+	binary.LittleEndian.PutUint32(eocd[16:20], 0xffffffff)
+	crafted.Write(eocd[:])
+	raw := crafted.Bytes()
+	if _, err := loadZIPDirectory(key, bytes.NewReader(raw), int64(len(raw))); err == nil {
+		t.Fatalf("loadZIPDirectory unexpectedly accepted crafted MaxInt64 cdOffset")
+	}
+	if _, err := loadEPUBDirectory(key, bytes.NewReader(raw), int64(len(raw))); err == nil {
+		t.Fatalf("loadEPUBDirectory unexpectedly accepted crafted MaxInt64 cdOffset")
+	}
 }

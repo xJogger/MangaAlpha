@@ -955,7 +955,7 @@ type tailBufferedReaderAt struct {
 
 func (r *tailBufferedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	bufEnd := r.bufStart + int64(len(r.buf))
-	if off >= r.bufStart && off+int64(len(p)) <= bufEnd {
+	if off >= r.bufStart && off <= bufEnd && int64(len(p)) <= bufEnd-off {
 		n := copy(p, r.buf[off-r.bufStart:])
 		return n, nil
 	}
@@ -1009,8 +1009,9 @@ func loadEPUBDirectory(key comicInfoKey, source io.ReaderAt, size int64) (epubDi
 
 	// Check ZIP64 EOCD Locator immediately preceding EOCD.
 	if eocdRel >= 20 && binary.LittleEndian.Uint32(tailBuf[eocdRel-20:eocdRel-16]) == 0x07064b50 {
-		z64Off := int64(binary.LittleEndian.Uint64(tailBuf[eocdRel-12 : eocdRel-4]))
-		if z64Off >= 0 && z64Off+56 <= size {
+		z64OffU := binary.LittleEndian.Uint64(tailBuf[eocdRel-12 : eocdRel-4])
+		if z64OffU <= uint64(size) && size-int64(z64OffU) >= 56 {
+			z64Off := int64(z64OffU)
 			var z64 [56]byte
 			if err := readFullAt(bufReader, z64[:], z64Off); err == nil &&
 				binary.LittleEndian.Uint32(z64[0:4]) == 0x06064b50 {
@@ -1025,15 +1026,19 @@ func loadEPUBDirectory(key comicInfoKey, source io.ReaderAt, size int64) (epubDi
 	if cdSize > uint64(epubMaxCDBytes) || int64(cdSize) > size {
 		return epubDirectory{}, fmt.Errorf("%w: central directory too large", ErrInvalidEPUB)
 	}
+	if cdOffset > uint64(size) {
+		return epubDirectory{}, fmt.Errorf("%w: central directory out of bounds", ErrInvalidEPUB)
+	}
 
 	// Account for prepended data (matching archive/zip baseOffset calculation).
+	cdSizeI := int64(cdSize)
 	actualCDStart := int64(cdOffset)
 	var baseOffset int64
-	if eocdAbs >= int64(cdSize) && eocdAbs-int64(cdSize) > actualCDStart {
-		baseOffset = (eocdAbs - int64(cdSize)) - actualCDStart
-		actualCDStart = eocdAbs - int64(cdSize)
+	if eocdAbs >= cdSizeI && eocdAbs-cdSizeI > actualCDStart {
+		baseOffset = (eocdAbs - cdSizeI) - actualCDStart
+		actualCDStart = eocdAbs - cdSizeI
 	}
-	if actualCDStart < 0 || actualCDStart+int64(cdSize) > size {
+	if actualCDStart < 0 || actualCDStart > size-cdSizeI {
 		return epubDirectory{}, fmt.Errorf("%w: central directory out of bounds", ErrInvalidEPUB)
 	}
 
@@ -1071,7 +1076,11 @@ func loadEPUBDirectory(key comicInfoKey, source io.ReaderAt, size int64) (epubDi
 		return epubDirectory{}, fmt.Errorf("%w: %v", ErrInvalidEPUB, err)
 	}
 
-	cdBytes := bufReader.buf[actualCDStart-bufReader.bufStart : actualCDStart-bufReader.bufStart+int64(cdSize)]
+	cdRel := actualCDStart - bufReader.bufStart
+	if cdRel < 0 || cdSizeI > int64(len(bufReader.buf))-cdRel {
+		return epubDirectory{}, fmt.Errorf("%w: central directory out of bounds", ErrInvalidEPUB)
+	}
+	cdBytes := bufReader.buf[cdRel : cdRel+cdSizeI]
 	offsets, extraLens := parseCDLocalOffsets(cdBytes, len(reader.File), cdRecords, baseOffset)
 	if len(offsets) == len(reader.File) {
 		localOffsets := make(map[*zip.File]int64, len(reader.File))
@@ -1154,8 +1163,10 @@ func parseCDLocalOffsets(cd []byte, expected int, _ uint64, baseOffset int64) ([
 				localOff = -1
 			}
 		}
-		if localOff >= 0 {
+		if localOff >= 0 && baseOffset >= 0 && localOff <= math.MaxInt64-baseOffset {
 			localOff += baseOffset
+		} else {
+			localOff = -1
 		}
 		offsets = append(offsets, localOff)
 		extraLens = append(extraLens, extraLen)
@@ -1264,16 +1275,18 @@ func readEntriesCoalescedOptional(
 			estEnd := int64(0)
 			if canCoalesce {
 				lhOff = dir.localHeaderOffsets[idx]
-				if lhOff < 0 || lhOff+30 > archiveSize {
+				if lhOff < 0 || lhOff > archiveSize || archiveSize-lhOff < 30 {
 					if isOptional {
 						continue
 					}
 					canCoalesce = false
 				} else {
 					extraPad := max(int64(dir.cdExtraLens[idx]), 64)
-					estEnd = lhOff + 30 + int64(len(f.Name)) + extraPad + int64(f.CompressedSize64)
-					if estEnd > archiveSize {
+					estSpan := 30 + int64(len(f.Name)) + extraPad + int64(f.CompressedSize64)
+					if estSpan < 0 || estSpan > archiveSize-lhOff {
 						estEnd = archiveSize
+					} else {
+						estEnd = lhOff + estSpan
 					}
 				}
 			}
@@ -1307,7 +1320,7 @@ func readEntriesCoalescedOptional(
 				}
 				return nil, nil, dErr
 			}
-			if off < 0 || off+int64(r.file.CompressedSize64) > archiveSize {
+			if off < 0 || off > archiveSize || r.file.CompressedSize64 > uint64(archiveSize-off) {
 				if r.optional {
 					optErrs[r.idx] = ErrInvalidEPUB
 					continue
@@ -1400,15 +1413,23 @@ func readEntriesCoalescedOptional(
 			}
 			fnameLen := int64(binary.LittleEndian.Uint16(buf[rel+26 : rel+28]))
 			extraLen := int64(binary.LittleEndian.Uint16(buf[rel+28 : rel+30]))
-			dataStart := r.lhOff + 30 + fnameLen + extraLen
-			dataEnd := dataStart + int64(r.file.CompressedSize64)
-			if dataStart < 0 || dataEnd > archiveSize {
+			hdrLen := 30 + fnameLen + extraLen
+			if r.lhOff < 0 || r.lhOff > archiveSize || hdrLen > archiveSize-r.lhOff {
 				if r.optional {
 					optErrs[r.idx] = ErrInvalidEPUB
 					continue
 				}
 				return nil, nil, ErrInvalidEPUB
 			}
+			dataStart := r.lhOff + hdrLen
+			if r.file.CompressedSize64 > uint64(archiveSize-dataStart) {
+				if r.optional {
+					optErrs[r.idx] = ErrInvalidEPUB
+					continue
+				}
+				return nil, nil, ErrInvalidEPUB
+			}
+			dataEnd := dataStart + int64(r.file.CompressedSize64)
 			var compressed []byte
 			if dataStart >= b.start && dataEnd <= b.end {
 				compressed = buf[dataStart-b.start : dataEnd-b.start]
