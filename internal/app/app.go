@@ -321,6 +321,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		return nil, fmt.Errorf("init Kobo service: %w", err)
 	}
 	options.Logger.Info("startup stage complete", "stage", "kobo", "duration_ms", time.Since(stageStart).Milliseconds())
+	store.SetBookVersionMigrationHook(koboService.MigrateLegacyBookVersions)
 	store.SetImportedCoverCleanup(metadataManager.RemoveUnusedImportedCovers)
 	thumbnailService.SetExternalCoverFetcher(metadataManager.FetchCover)
 	publicCovers := rate.NewLimiter(12, 8)

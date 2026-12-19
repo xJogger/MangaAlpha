@@ -182,6 +182,56 @@ func (c *Cache) Write(ctx context.Context, key CacheKey, write func(io.Writer) e
 	return location, nil
 }
 
+// RenameKey moves a cached KePub artifact from oldKey to newKey in place.
+// If newKey already exists on disk (for example, already re-converted under the
+// canonical version), newKey is preserved and the stale oldKey artifact is removed.
+func (c *Cache) RenameKey(oldKey, newKey CacheKey) (renamed bool, err error) {
+	if c == nil {
+		return false, nil
+	}
+	oldName := oldKey.filename()
+	newName := newKey.filename()
+	if oldName == newName {
+		return false, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	oldEntry, ok := c.files[oldName]
+	if !ok {
+		return false, nil
+	}
+	oldPath := filepath.Join(c.dir, oldName)
+	newPath := filepath.Join(c.dir, newName)
+
+	if _, exists := c.files[newName]; exists {
+		if err := os.Remove(oldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		delete(c.files, oldName)
+		c.total -= oldEntry.size
+		if c.total < 0 {
+			c.total = 0
+		}
+		return false, nil
+	}
+
+	if err := os.Rename(oldPath, newPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			delete(c.files, oldName)
+			c.total -= oldEntry.size
+			if c.total < 0 {
+				c.total = 0
+			}
+			return false, nil
+		}
+		return false, err
+	}
+	c.files[newName] = oldEntry
+	delete(c.files, oldName)
+	return true, nil
+}
+
 func (c *Cache) Stats() CacheStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()

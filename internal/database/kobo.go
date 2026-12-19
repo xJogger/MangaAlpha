@@ -87,6 +87,25 @@ func (s *Store) ListKoboDevices(ctx context.Context) ([]KoboDevice, error) {
 	return devices, rows.Err()
 }
 
+// ListAllKoboDevices returns all Kobo devices across all users via primary-key
+// order for internal startup migration hooks.
+func (s *Store) ListAllKoboDevices(ctx context.Context) ([]KoboDevice, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+koboDeviceColumns+` FROM kobo_devices ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var devices []KoboDevice
+	for rows.Next() {
+		device, err := scanKoboDevice(rows)
+		if err != nil {
+			return nil, err
+		}
+		devices = append(devices, device)
+	}
+	return devices, rows.Err()
+}
+
 func (s *Store) KoboDeviceByID(ctx context.Context, id string) (KoboDevice, error) {
 	return scanKoboDevice(s.db.QueryRowContext(ctx, `SELECT `+koboDeviceColumns+` FROM kobo_devices WHERE user_id=? AND id=?`, UserIDFromContext(ctx), id))
 }
@@ -448,6 +467,66 @@ WHERE d.user_id=? AND d.id=? ORDER BY e.item_type,e.item_id`, UserIDFromContext(
 		entries = append(entries, e)
 	}
 	return entries, rows.Err()
+}
+
+// ListKoboComicEntitlementsForDevice returns all comic entitlements for deviceID
+// via the composite primary-key prefix (device_id, item_type) for internal startup
+// migration hooks.
+func (s *Store) ListKoboComicEntitlementsForDevice(ctx context.Context, deviceID string) ([]KoboEntitlement, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT device_id,item_type,item_id,revision,is_removed,updated_at
+FROM kobo_device_entitlements
+WHERE device_id=? AND item_type='comic'
+ORDER BY item_id ASC`, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var entries []KoboEntitlement
+	for rows.Next() {
+		var e KoboEntitlement
+		if err := rows.Scan(&e.DeviceID, &e.ItemType, &e.ItemID, &e.Revision, &e.IsRemoved, &e.UpdatedAt); err != nil {
+			return nil, err
+		}
+		entries = append(entries, e)
+	}
+	return entries, rows.Err()
+}
+
+// BooksByIDsRaw batch-loads raw Book records by primary key without UserScope,
+// NSFW, or library-enabled filtering for internal startup migration hooks.
+func (s *Store) BooksByIDsRaw(ctx context.Context, ids []string) (map[string]Book, error) {
+	out := make(map[string]Book, len(ids))
+	unique := cleanStringSliceCaseSensitive(ids)
+	if len(unique) == 0 {
+		return out, nil
+	}
+	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
+		args := make([]any, 0, len(chunk))
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		query := `
+SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
+ b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
+ coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
+FROM books b
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
+WHERE b.id IN ` + Placeholders(len(args))
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		items, err := scanBookRows(rows)
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			out[item.ID] = item
+		}
+	}
+	return out, nil
 }
 
 // CommitKoboSync atomically records the delivered delta and advances its sync

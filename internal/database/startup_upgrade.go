@@ -18,6 +18,7 @@ import (
 const (
 	shortIDReadySettingKey     = "short_id_v1_ready"
 	seriesSortKeysV2SettingKey = "series_sort_keys_v2"
+	bookVersionV2SettingKey    = "book_version_v2_ready"
 
 	startupUpgradeTaskName  = "main_db_upgrade"
 	startupUpgradeTaskLabel = "升级主数据库索引与短 ID"
@@ -25,6 +26,7 @@ const (
 	startupUpgradeBookChunkSize   = 10000
 	startupUpgradeSeriesChunkSize = 5000
 	startupUpgradeUnionChunkSize  = 10000
+	bookVersionMigrationChunkSize = 5000
 	historicalClusterGap          = 15 * time.Minute
 )
 
@@ -129,7 +131,7 @@ func ensureShortIDAndBookSortIndexes(db *sql.DB) error {
 		}
 	}
 	now := nowText()
-	for _, key := range []string{shortIDReadySettingKey, seriesSortKeysV2SettingKey, "series_rollups_v1"} {
+	for _, key := range []string{shortIDReadySettingKey, seriesSortKeysV2SettingKey, bookVersionV2SettingKey, "series_rollups_v1"} {
 		if _, err := db.Exec(`
 INSERT INTO settings(key,value,updated_at) VALUES(?,'1',?)
 ON CONFLICT(key) DO UPDATE SET value='1',updated_at=excluded.updated_at`, key, now); err != nil {
@@ -139,36 +141,42 @@ ON CONFLICT(key) DO UPDATE SET value='1',updated_at=excluded.updated_at`, key, n
 	return nil
 }
 
-func (s *Store) startupUpgradeNeeds(ctx context.Context) (needsFused, needSeriesFTS, needBooksFTS bool, err error) {
+func (s *Store) startupUpgradeNeeds(ctx context.Context) (needsFused, needsBookVerV2, needSeriesFTS, needBooksFTS bool, err error) {
 	if s == nil || s.db == nil {
-		return false, false, false, nil
+		return false, false, false, false, nil
 	}
-	var shortVal, sortVal string
+	var shortVal, sortVal, bookVerVal string
 	err = s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, shortIDReadySettingKey).Scan(&shortVal)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, false, false, err
+		return false, false, false, false, err
 	}
 	err = s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, seriesSortKeysV2SettingKey).Scan(&sortVal)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, false, false, err
+		return false, false, false, false, err
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, bookVersionV2SettingKey).Scan(&bookVerVal)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, false, false, false, err
 	}
 	needsFused = shortVal != "1" || sortVal != "1"
+	needsBookVerV2 = !needsFused && bookVerVal != "1"
 	needSeriesFTS, needBooksFTS, err = s.searchFTSUpgradeState(ctx)
 	if err != nil {
-		return false, false, false, err
+		return false, false, false, false, err
 	}
-	return needsFused, needSeriesFTS, needBooksFTS, nil
+	return needsFused, needsBookVerV2, needSeriesFTS, needBooksFTS, nil
 }
 
 // NeedsStartupUpgrade reports whether this main database still requires the
-// one-time fused TSID + two-level sort-key upgrade or a main-DB FTS5 rebuild
-// (lagging FTS version, shifted rowid anchors, or missing/empty FTS index). INVARIANT(§2.9)
+// one-time fused TSID + two-level sort-key upgrade, derived book-version
+// alignment, or a main-DB FTS5 rebuild (lagging FTS version, shifted rowid
+// anchors, or missing/empty FTS index). INVARIANT(§2.9)
 func (s *Store) NeedsStartupUpgrade(ctx context.Context) (bool, error) {
-	needsFused, needSeriesFTS, needBooksFTS, err := s.startupUpgradeNeeds(ctx)
+	needsFused, needsBookVerV2, needSeriesFTS, needBooksFTS, err := s.startupUpgradeNeeds(ctx)
 	if err != nil {
 		return false, err
 	}
-	return needsFused || needSeriesFTS || needBooksFTS, nil
+	return needsFused || needsBookVerV2 || needSeriesFTS || needBooksFTS, nil
 }
 
 // StartStartupUpgradeIfNeeded launches RunStartupUpgrade on a background
@@ -212,11 +220,11 @@ func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error
 		defer stop()
 	}
 
-	needsFused, needSeriesFTS, needBooksFTS, err := s.startupUpgradeNeeds(runCtx)
+	needsFused, needsBookVerV2, needSeriesFTS, needBooksFTS, err := s.startupUpgradeNeeds(runCtx)
 	if err != nil {
 		return err
 	}
-	if !needsFused && !needSeriesFTS && !needBooksFTS {
+	if !needsFused && !needsBookVerV2 && !needSeriesFTS && !needBooksFTS {
 		s.ftsSeriesReady.Store(true)
 		s.ftsBooksReady.Store(true)
 		if err := s.DrainSearchFTSDirty(runCtx); err != nil {
@@ -244,6 +252,9 @@ func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error
 	if needsFused {
 		rowsTotal += maxBookRowID + maxSeriesRowID
 	}
+	if needsFused || needsBookVerV2 {
+		rowsTotal += 1
+	}
 	if needSeriesFTS {
 		rowsTotal += maxSeriesRowID
 	}
@@ -255,14 +266,30 @@ func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error
 	}
 
 	var doneBase int64
+	var preRecordedOldVers map[string]string
 	if needsFused {
-		if err := s.runFusedStartupUpgrade(runCtx, gate, doneBase, rowsTotal, maxBookRowID, maxSeriesRowID); err != nil {
+		preRecordedOldVers, err = s.runFusedStartupUpgrade(runCtx, gate, doneBase, rowsTotal, maxBookRowID, maxSeriesRowID)
+		if err != nil {
 			if gate != nil {
 				gate.FinishTask(startupUpgradeTaskName, err)
 			}
 			return err
 		}
 		doneBase += maxBookRowID + maxSeriesRowID
+	}
+
+	if needsFused || needsBookVerV2 {
+		if gate != nil {
+			gate.UpdateProgress(startupUpgradeTaskName, doneBase, rowsTotal, "aligning derived book versions")
+		}
+		if err := s.runBookVersionV2Upgrade(runCtx, preRecordedOldVers); err != nil {
+			if gate != nil {
+				gate.FinishTask(startupUpgradeTaskName, err)
+			}
+			return err
+		}
+		preRecordedOldVers = nil
+		doneBase += 1
 	}
 
 	if needSeriesFTS {
@@ -388,6 +415,10 @@ type upgradeBookRow struct {
 	shortID          string
 	seriesID         string
 	libraryID        string
+	fileID           string
+	name             string
+	size             int64
+	sha1             string
 	createdAt        string
 	contentUpdatedAt string
 	fileCreatedAt    string
@@ -420,13 +451,14 @@ type upgradeSeriesRow struct {
 	fileModifiedAt string
 }
 
-func (s *Store) runFusedStartupUpgrade(ctx context.Context, gate *upgrade.Gate, progressBase, rowsTotal, maxBookRowID, maxSeriesRowID int64) (retErr error) {
+func (s *Store) runFusedStartupUpgrade(ctx context.Context, gate *upgrade.Gate, progressBase, rowsTotal, maxBookRowID, maxSeriesRowID int64) (preRecordedOldVers map[string]string, retErr error) {
 	now := time.Now().UTC()
+	preRecordedOldVers = make(map[string]string)
 
 	// Dedicated connection with enlarged 64 MiB cache_size strictly restored on exit. INVARIANT(§2.5)
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -437,13 +469,13 @@ func (s *Store) runFusedStartupUpgrade(ctx context.Context, gate *upgrade.Gate, 
 		_ = conn.Close()
 	}()
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA cache_size=%d", migrationSQLiteCacheSizeKB)); err != nil {
-		return fmt.Errorf("set upgrade cache_size: %w", err)
+		return nil, fmt.Errorf("set upgrade cache_size: %w", err)
 	}
 
 	// Step 1: Enter bulk_mode=1 with guaranteed rollback reset if aborted early.
 	bulkCleared := false
 	if _, err := conn.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
-		return fmt.Errorf("enter bulk_mode: %w", err)
+		return nil, fmt.Errorf("enter bulk_mode: %w", err)
 	}
 	defer func() {
 		if !bulkCleared {
@@ -469,13 +501,13 @@ func (s *Store) runFusedStartupUpgrade(ctx context.Context, gate *upgrade.Gate, 
 	{
 		rows, err := conn.QueryContext(ctx, `SELECT id, provider_type FROM libraries`)
 		if err != nil {
-			return fmt.Errorf("load libraries: %w", err)
+			return nil, fmt.Errorf("load libraries: %w", err)
 		}
 		for rows.Next() {
 			var libID, prov string
 			if err := rows.Scan(&libID, &prov); err != nil {
 				rows.Close()
-				return err
+				return nil, err
 			}
 			if prov == ProviderUnion {
 				isUnionLib[libID] = true
@@ -483,7 +515,7 @@ func (s *Store) runFusedStartupUpgrade(ctx context.Context, gate *upgrade.Gate, 
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		rows.Close()
 	}
@@ -496,13 +528,13 @@ FROM scan_runs
 WHERE status IN ('success','completed') AND COALESCE(started_at,'')<>'' AND COALESCE(completed_at,'')<>''
 ORDER BY started_at ASC`)
 		if err != nil {
-			return fmt.Errorf("load scan_runs windows: %w", err)
+			return nil, fmt.Errorf("load scan_runs windows: %w", err)
 		}
 		for rows.Next() {
 			var libID, startRaw, endRaw string
 			if err := rows.Scan(&libID, &startRaw, &endRaw); err != nil {
 				rows.Close()
-				return err
+				return nil, err
 			}
 			st, ok1 := parseFlexibleTimestamp(startRaw)
 			en, ok2 := parseFlexibleTimestamp(endRaw)
@@ -517,7 +549,7 @@ ORDER BY started_at ASC`)
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		rows.Close()
 	}
@@ -525,19 +557,19 @@ ORDER BY started_at ASC`)
 
 	// Step 3: Backfill short_id on small tables (libraries, collections, readlists).
 	if err := backfillSmallTableShortIDs(ctx, conn, "libraries"); err != nil {
-		return fmt.Errorf("backfill libraries short_id: %w", err)
+		return nil, fmt.Errorf("backfill libraries short_id: %w", err)
 	}
 	if err := backfillSmallTableShortIDs(ctx, conn, "collections"); err != nil {
-		return fmt.Errorf("backfill collections short_id: %w", err)
+		return nil, fmt.Errorf("backfill collections short_id: %w", err)
 	}
 	if err := backfillSmallTableShortIDs(ctx, conn, "readlists"); err != nil {
-		return fmt.Errorf("backfill readlists short_id: %w", err)
+		return nil, fmt.Errorf("backfill readlists short_id: %w", err)
 	}
 
 	// Preload union source mappings only when union libraries exist.
 	var hasUnionLayers int
 	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM union_layers LIMIT 1)`).Scan(&hasUnionLayers); err != nil {
-		return err
+		return nil, err
 	}
 	unionBookWinner := make(map[string]string)
 	neededSourceBooks := make(map[string]struct{})
@@ -545,10 +577,10 @@ ORDER BY started_at ASC`)
 	neededSourceSeries := make(map[string]struct{})
 	if hasUnionLayers != 0 {
 		if err := preloadUnionBookWinners(ctx, conn, unionBookWinner, neededSourceBooks); err != nil {
-			return fmt.Errorf("preload union_book_sources: %w", err)
+			return nil, fmt.Errorf("preload union_book_sources: %w", err)
 		}
 		if err := preloadUnionSeriesSources(ctx, conn, unionSeriesSources, neededSourceSeries); err != nil {
-			return fmt.Errorf("preload union_series_sources: %w", err)
+			return nil, fmt.Errorf("preload union_series_sources: %w", err)
 		}
 	}
 
@@ -563,7 +595,7 @@ ORDER BY started_at ASC`)
 		`DROP INDEX IF EXISTS idx_books_short_id`,
 	} {
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("drop legacy book index: %w", err)
+			return nil, fmt.Errorf("drop legacy book index: %w", err)
 		}
 	}
 
@@ -596,11 +628,11 @@ ORDER BY started_at ASC`)
 	var lastBookRowID int64
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		chunk, err := loadBookUpgradeChunk(ctx, conn, lastBookRowID, startupUpgradeBookChunkSize)
 		if err != nil {
-			return fmt.Errorf("scan books chunk after rowid %d: %w", lastBookRowID, err)
+			return nil, fmt.Errorf("scan books chunk after rowid %d: %w", lastBookRowID, err)
 		}
 		if len(chunk) == 0 {
 			break
@@ -689,6 +721,7 @@ ORDER BY started_at ASC`)
 					}
 					effCre := firstNonEmpty(cleanFileCre, srcMeta.fileCreatedAt)
 					effMod := firstNonEmpty(cleanFileMod, srcMeta.fileModifiedAt)
+					recordPreUpgradeBookVersion(preRecordedOldVers, *b, effMod)
 					sortCre := BuildBookSortCreatedAt(srcMeta.createdAt, effCre, effMod, now)
 					sortMod := BuildBookSortModifiedAt(srcMeta.contentUpdatedAt, effMod, now)
 					updates = append(updates, bookUpdate{
@@ -711,6 +744,7 @@ ORDER BY started_at ASC`)
 				if strings.TrimSpace(b.contentUpdatedAt) != "" {
 					contentUpd = NormalizeStoredBatchMillis(b.contentUpdatedAt, now)
 				}
+				recordPreUpgradeBookVersion(preRecordedOldVers, *b, cleanFileMod)
 				sortCre := BuildBookSortCreatedAt(batchCreated, cleanFileCre, cleanFileMod, now)
 				sortMod := BuildBookSortModifiedAt(contentUpd, cleanFileMod, now)
 				updates = append(updates, bookUpdate{
@@ -731,6 +765,7 @@ ORDER BY started_at ASC`)
 			if strings.TrimSpace(b.contentUpdatedAt) != "" {
 				contentUpd = NormalizeStoredBatchMillis(b.contentUpdatedAt, now)
 			}
+			recordPreUpgradeBookVersion(preRecordedOldVers, *b, cleanFileMod)
 			sortCre := BuildBookSortCreatedAt(batchCreated, cleanFileCre, cleanFileMod, now)
 			sortMod := BuildBookSortModifiedAt(contentUpd, cleanFileMod, now)
 			if _, needed := neededSourceBooks[b.id]; needed {
@@ -756,7 +791,7 @@ ORDER BY started_at ASC`)
 		if len(updates) > 0 {
 			mtx, err := beginConnTx(ctx, conn)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			stmtPhys, err := mtx.tx.PrepareContext(ctx, `
 UPDATE books
@@ -764,7 +799,7 @@ SET short_id=?, file_created_at=?, file_modified_at=?, content_updated_at=?, sor
 WHERE rowid=?`)
 			if err != nil {
 				mtx.Rollback()
-				return err
+				return nil, err
 			}
 			stmtUnion, err := mtx.tx.PrepareContext(ctx, `
 UPDATE books
@@ -773,7 +808,7 @@ WHERE rowid=?`)
 			if err != nil {
 				_ = stmtPhys.Close()
 				mtx.Rollback()
-				return err
+				return nil, err
 			}
 			for _, u := range updates {
 				if u.updateCreatedAt {
@@ -785,13 +820,13 @@ WHERE rowid=?`)
 					_ = stmtPhys.Close()
 					_ = stmtUnion.Close()
 					mtx.Rollback()
-					return fmt.Errorf("update book rowid %d: %w", u.rowID, err)
+					return nil, fmt.Errorf("update book rowid %d: %w", u.rowID, err)
 				}
 			}
 			_ = stmtPhys.Close()
 			_ = stmtUnion.Close()
 			if err := mtx.Commit(); err != nil {
-				return err
+				return nil, err
 			}
 		}
 
@@ -804,13 +839,13 @@ WHERE rowid=?`)
 	// Flush any deferred union books whose winning physical source had a higher rowid.
 	for start := 0; start < len(deferredUnionBooks); start += startupUpgradeBookChunkSize {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		end := min(start+startupUpgradeBookChunkSize, len(deferredUnionBooks))
 		batch := deferredUnionBooks[start:end]
 		mtx, err := beginConnTx(ctx, conn)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		stmt, err := mtx.tx.PrepareContext(ctx, `
 UPDATE books
@@ -818,7 +853,7 @@ SET short_id=?, created_at=?, file_created_at=?, file_modified_at=?, content_upd
 WHERE rowid=?`)
 		if err != nil {
 			mtx.Rollback()
-			return err
+			return nil, err
 		}
 		for _, b := range batch {
 			cleanFileCre := SanitizeFileTimeString(b.fileCreatedAt, now)
@@ -836,6 +871,7 @@ WHERE rowid=?`)
 					contentUpd = NormalizeStoredBatchMillis(b.contentUpdatedAt, now)
 				}
 			}
+			recordPreUpgradeBookVersion(preRecordedOldVers, b, cleanFileMod)
 			sortCre := BuildBookSortCreatedAt(batchCreated, cleanFileCre, cleanFileMod, now)
 			sortMod := BuildBookSortModifiedAt(contentUpd, cleanFileMod, now)
 			if _, err := stmt.ExecContext(ctx,
@@ -844,13 +880,13 @@ WHERE rowid=?`)
 			); err != nil {
 				_ = stmt.Close()
 				mtx.Rollback()
-				return fmt.Errorf("update deferred union book rowid %d: %w", b.rowID, err)
+				return nil, fmt.Errorf("update deferred union book rowid %d: %w", b.rowID, err)
 			}
 			accumulateSeriesAgg(b.seriesID, cleanFileMod, cleanFileCre, batchCreated, contentUpd)
 		}
 		_ = stmt.Close()
 		if err := mtx.Commit(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	// Release book winner maps before rebuilding indexes & scanning series.
@@ -869,16 +905,16 @@ WHERE rowid=?`)
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_books_short_id ON books(short_id) WHERE short_id <> ''`,
 	} {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("create book index: %w", err)
+			return nil, fmt.Errorf("create book index: %w", err)
 		}
 	}
 
 	// Step 7: Single-pass PK cursor scan of series (WHERE rowid > ? ORDER BY rowid ASC LIMIT 5000).
 	if _, err := conn.ExecContext(ctx, `DROP INDEX IF EXISTS idx_series_short_id`); err != nil {
-		return err
+		return nil, err
 	}
 	physSeriesIngest := make(map[string]string, len(neededSourceSeries))
 	physSeriesContent := make(map[string]string, len(neededSourceSeries))
@@ -930,11 +966,11 @@ WHERE rowid=?`)
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		chunk, err := loadSeriesUpgradeChunk(ctx, conn, lastSeriesRowID, startupUpgradeSeriesChunkSize)
 		if err != nil {
-			return fmt.Errorf("scan series chunk after rowid %d: %w", lastSeriesRowID, err)
+			return nil, fmt.Errorf("scan series chunk after rowid %d: %w", lastSeriesRowID, err)
 		}
 		if len(chunk) == 0 {
 			break
@@ -1048,7 +1084,7 @@ WHERE rowid=?`)
 		}
 
 		if err := execSeriesUpdates(updates); err != nil {
-			return err
+			return nil, err
 		}
 		reportProgress(maxBookRowID+min(lastSeriesRowID, maxSeriesRowID), "upgrading series short_id and sort keys")
 		if len(chunk) < startupUpgradeSeriesChunkSize {
@@ -1059,7 +1095,7 @@ WHERE rowid=?`)
 	// Flush any deferred union series whose member physical series had a higher rowid.
 	for start := 0; start < len(deferredUnionSeries); start += startupUpgradeSeriesChunkSize {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		end := min(start+startupUpgradeSeriesChunkSize, len(deferredUnionSeries))
 		batch := deferredUnionSeries[start:end]
@@ -1099,7 +1135,7 @@ WHERE rowid=?`)
 			})
 		}
 		if err := execSeriesUpdates(updates); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
@@ -1112,10 +1148,10 @@ WHERE rowid=?`)
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_readlists_short_id ON readlists(short_id) WHERE short_id <> ''`,
 	} {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("create short_id index: %w", err)
+			return nil, fmt.Errorf("create short_id index: %w", err)
 		}
 	}
 
@@ -1125,29 +1161,29 @@ WHERE rowid=?`)
 	reportProgress(fusedPhaseTotal, "finalizing client settings and upgrade flags")
 	mtx, err := beginConnTx(ctx, conn)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer mtx.Rollback()
 
 	if err := migrateClientSettingsSeriesKeysTx(ctx, mtx.tx); err != nil {
-		return fmt.Errorf("migrate client_settings series keys: %w", err)
+		return nil, fmt.Errorf("migrate client_settings series keys: %w", err)
 	}
 	if _, err := mtx.tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+1 WHERE id=1`); err != nil {
-		return fmt.Errorf("exit bulk_mode: %w", err)
+		return nil, fmt.Errorf("exit bulk_mode: %w", err)
 	}
 	doneAt := nowText()
 	for _, key := range []string{shortIDReadySettingKey, seriesSortKeysV2SettingKey, "series_rollups_v1"} {
 		if _, err := mtx.tx.ExecContext(ctx, `
 INSERT INTO settings(key,value,updated_at) VALUES(?,'1',?)
 ON CONFLICT(key) DO UPDATE SET value='1',updated_at=excluded.updated_at`, key, doneAt); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := mtx.Commit(); err != nil {
-		return err
+		return nil, err
 	}
 	bulkCleared = true
-	return nil
+	return preRecordedOldVers, nil
 }
 
 func nullableString(v string) sql.NullString {
@@ -1340,7 +1376,8 @@ LIMIT ?`, lastUnionID, lastPrio, startupUpgradeUnionChunkSize)
 
 func loadBookUpgradeChunk(ctx context.Context, conn *sql.Conn, afterRowID int64, limit int) ([]upgradeBookRow, error) {
 	rows, err := conn.QueryContext(ctx, `
-SELECT rowid, id, short_id, series_id, library_id, created_at, content_updated_at,
+SELECT rowid, id, short_id, series_id, library_id, file_id, name, size, sha1,
+       created_at, content_updated_at,
        COALESCE(file_created_at,''), COALESCE(file_modified_at,'')
 FROM books
 WHERE rowid > ?
@@ -1355,6 +1392,7 @@ LIMIT ?`, afterRowID, limit)
 		var r upgradeBookRow
 		if err := rows.Scan(
 			&r.rowID, &r.id, &r.shortID, &r.seriesID, &r.libraryID,
+			&r.fileID, &r.name, &r.size, &r.sha1,
 			&r.createdAt, &r.contentUpdatedAt, &r.fileCreatedAt, &r.fileModifiedAt,
 		); err != nil {
 			return nil, err
@@ -1503,4 +1541,688 @@ func mergeClientSettingValues(oldVal, newVal string) string {
 		}
 	}
 	return newVal
+}
+
+// SetBookVersionMigrationHook installs an optional post-migration callback run
+// after derived book-version alignment commits and before book_version_v2_ready
+// is persisted. The callback runs outside any Store write transaction so it may
+// safely invoke Store.WithTx without SQLITE_BUSY self-locking.
+func (s *Store) SetBookVersionMigrationHook(fn func(ctx context.Context, oldVersions map[string]string) error) {
+	if s == nil {
+		return
+	}
+	s.bookVerHookMu.Lock()
+	s.bookVerHook = fn
+	s.bookVerHookMu.Unlock()
+}
+
+func (s *Store) bookVersionMigrationHook() func(context.Context, map[string]string) error {
+	if s == nil {
+		return nil
+	}
+	s.bookVerHookMu.RLock()
+	fn := s.bookVerHook
+	s.bookVerHookMu.RUnlock()
+	return fn
+}
+
+type upgradeBookVerRow struct {
+	id             string
+	libraryID      string
+	fileID         string
+	name           string
+	size           int64
+	sha1           string
+	fileModifiedAt sql.NullString
+}
+
+func recordPreUpgradeBookVersion(dst map[string]string, b upgradeBookRow, newFileMod string) {
+	if b.fileModifiedAt == newFileMod {
+		return
+	}
+	oldVer := unionBookArchiveVersion(b.fileID, b.name, b.size, b.sha1, nullableString(b.fileModifiedAt))
+	newVer := unionBookArchiveVersion(b.fileID, b.name, b.size, b.sha1, nullableString(newFileMod))
+	if oldVer != newVer {
+		dst[b.id] = oldVer
+	}
+}
+
+// canonicalizeDerivedBookVersion checks whether oldVer differs from the current
+// book's canonical BookVersion solely because of sub-millisecond truncation,
+// abnormal timestamp sanitization to NULL, or union virtual book timestamp
+// backfill from its winning physical source. Uses exact prefix matching rather
+// than colon splitting so Windows drive letters and HH:MM:SS timestamps are
+// preserved verbatim.
+func canonicalizeDerivedBookVersion(oldVer string, b upgradeBookVerRow, isUnion bool, now time.Time) (newVer string, changed bool) {
+	if oldVer == "" {
+		return "", false
+	}
+	prefix := fmt.Sprintf("%s:%s:%d:%s:", b.fileID, archiveBookFormat(b.name), b.size, b.sha1)
+	targetVer := unionBookArchiveVersion(b.fileID, b.name, b.size, b.sha1, b.fileModifiedAt)
+	if oldVer == targetVer || !strings.HasPrefix(oldVer, prefix) {
+		return "", false
+	}
+	targetMod := targetVer[len(prefix):]
+	oldMod := oldVer[len(prefix):]
+
+	// Condition A: sub-millisecond truncation or invalid/epoch/future time sanitized to NULL.
+	clean := SanitizeFileTimeString(oldMod, now)
+	if clean != "" {
+		if parsed := parseNullableTime(nullableString(clean)); parsed != nil && parsed.UTC().Format(time.RFC3339Nano) == targetMod {
+			return targetVer, true
+		}
+	} else if targetMod == "" {
+		return targetVer, true
+	}
+
+	// Condition B: union virtual book backfilled from winning physical source's file_modified_at.
+	if isUnion && (oldMod == "" || clean == "") && targetMod != "" {
+		return targetVer, true
+	}
+
+	return "", false
+}
+
+func loadUpgradeBookVerRowsByIDs(ctx context.Context, conn *sql.Conn, bookIDs []string) (map[string]upgradeBookVerRow, error) {
+	out := make(map[string]upgradeBookVerRow, len(bookIDs))
+	unique := cleanStringSliceCaseSensitive(bookIDs)
+	if len(unique) == 0 {
+		return out, nil
+	}
+	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
+		args := make([]any, len(chunk))
+		for i, bid := range chunk {
+			args[i] = bid
+		}
+		rows, err := conn.QueryContext(ctx, `
+SELECT id, library_id, file_id, name, size, sha1, file_modified_at
+FROM books
+WHERE id IN `+Placeholders(len(chunk)), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var r upgradeBookVerRow
+			if err := rows.Scan(&r.id, &r.libraryID, &r.fileID, &r.name, &r.size, &r.sha1, &r.fileModifiedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[r.id] = r
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+func migrateBookDerivedVersions(ctx context.Context, conn *sql.Conn, now time.Time, preRecordedOldVers map[string]string) (map[string]string, error) {
+	changedOldVers := make(map[string]string, len(preRecordedOldVers))
+	for bookID, oldVer := range preRecordedOldVers {
+		if bookID != "" && oldVer != "" {
+			changedOldVers[bookID] = oldVer
+		}
+	}
+
+	isUnionLib := make(map[string]bool)
+	var unionLibIDs []string
+	{
+		rows, err := conn.QueryContext(ctx, `SELECT id FROM libraries WHERE provider_type=? ORDER BY id ASC`, ProviderUnion)
+		if err != nil {
+			return nil, fmt.Errorf("load union libraries: %w", err)
+		}
+		for rows.Next() {
+			var libID string
+			if err := rows.Scan(&libID); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			isUnionLib[libID] = true
+			unionLibIDs = append(unionLibIDs, libID)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+
+	recordChanged := func(bookID, oldVer string) {
+		if _, exists := changedOldVers[bookID]; !exists {
+			changedOldVers[bookID] = oldVer
+		}
+	}
+
+	// 1. series_thumbnails (rowid cursor).
+	{
+		type rowItem struct {
+			rowID         int64
+			sourceBookID  string
+			sourceVersion string
+		}
+		type rowUpdate struct {
+			rowID  int64
+			newVer string
+		}
+		var lastRowID int64
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			rows, err := conn.QueryContext(ctx, `
+SELECT rowid, source_book_id, source_version
+FROM series_thumbnails
+WHERE rowid > ?
+ORDER BY rowid ASC
+LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
+			if err != nil {
+				return nil, fmt.Errorf("scan series_thumbnails: %w", err)
+			}
+			var chunk []rowItem
+			var bookIDs []string
+			for rows.Next() {
+				var r rowItem
+				if err := rows.Scan(&r.rowID, &r.sourceBookID, &r.sourceVersion); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				chunk = append(chunk, r)
+				if r.sourceBookID != "" && r.sourceVersion != "" {
+					bookIDs = append(bookIDs, r.sourceBookID)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+			if len(chunk) == 0 {
+				break
+			}
+			lastRowID = chunk[len(chunk)-1].rowID
+
+			booksByID, err := loadUpgradeBookVerRowsByIDs(ctx, conn, bookIDs)
+			if err != nil {
+				return nil, fmt.Errorf("load books for series_thumbnails: %w", err)
+			}
+			var updates []rowUpdate
+			for _, r := range chunk {
+				b, ok := booksByID[r.sourceBookID]
+				if !ok {
+					continue
+				}
+				newVer, changed := canonicalizeDerivedBookVersion(r.sourceVersion, b, isUnionLib[b.libraryID], now)
+				if !changed {
+					continue
+				}
+				updates = append(updates, rowUpdate{rowID: r.rowID, newVer: newVer})
+				recordChanged(b.id, r.sourceVersion)
+			}
+			if len(updates) > 0 {
+				mtx, err := beginConnTx(ctx, conn)
+				if err != nil {
+					return nil, err
+				}
+				stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE series_thumbnails SET source_version=? WHERE rowid=?`)
+				if err != nil {
+					mtx.Rollback()
+					return nil, err
+				}
+				for _, u := range updates {
+					if _, err := stmt.ExecContext(ctx, u.newVer, u.rowID); err != nil {
+						_ = stmt.Close()
+						mtx.Rollback()
+						return nil, fmt.Errorf("update series_thumbnails rowid %d: %w", u.rowID, err)
+					}
+				}
+				_ = stmt.Close()
+				if err := mtx.Commit(); err != nil {
+					return nil, err
+				}
+			}
+			if len(chunk) < bookVersionMigrationChunkSize {
+				break
+			}
+		}
+	}
+
+	// 2. book_thumbnails (rowid cursor).
+	{
+		type rowItem struct {
+			rowID         int64
+			bookID        string
+			sourceVersion string
+		}
+		type rowUpdate struct {
+			rowID  int64
+			newVer string
+		}
+		var lastRowID int64
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			rows, err := conn.QueryContext(ctx, `
+SELECT rowid, book_id, source_version
+FROM book_thumbnails
+WHERE rowid > ?
+ORDER BY rowid ASC
+LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
+			if err != nil {
+				return nil, fmt.Errorf("scan book_thumbnails: %w", err)
+			}
+			var chunk []rowItem
+			var bookIDs []string
+			for rows.Next() {
+				var r rowItem
+				if err := rows.Scan(&r.rowID, &r.bookID, &r.sourceVersion); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				chunk = append(chunk, r)
+				if r.bookID != "" && r.sourceVersion != "" {
+					bookIDs = append(bookIDs, r.bookID)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+			if len(chunk) == 0 {
+				break
+			}
+			lastRowID = chunk[len(chunk)-1].rowID
+
+			booksByID, err := loadUpgradeBookVerRowsByIDs(ctx, conn, bookIDs)
+			if err != nil {
+				return nil, fmt.Errorf("load books for book_thumbnails: %w", err)
+			}
+			var updates []rowUpdate
+			for _, r := range chunk {
+				b, ok := booksByID[r.bookID]
+				if !ok {
+					continue
+				}
+				newVer, changed := canonicalizeDerivedBookVersion(r.sourceVersion, b, isUnionLib[b.libraryID], now)
+				if !changed {
+					continue
+				}
+				updates = append(updates, rowUpdate{rowID: r.rowID, newVer: newVer})
+				recordChanged(b.id, r.sourceVersion)
+			}
+			if len(updates) > 0 {
+				mtx, err := beginConnTx(ctx, conn)
+				if err != nil {
+					return nil, err
+				}
+				stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE book_thumbnails SET source_version=? WHERE rowid=?`)
+				if err != nil {
+					mtx.Rollback()
+					return nil, err
+				}
+				for _, u := range updates {
+					if _, err := stmt.ExecContext(ctx, u.newVer, u.rowID); err != nil {
+						_ = stmt.Close()
+						mtx.Rollback()
+						return nil, fmt.Errorf("update book_thumbnails rowid %d: %w", u.rowID, err)
+					}
+				}
+				_ = stmt.Close()
+				if err := mtx.Commit(); err != nil {
+					return nil, err
+				}
+			}
+			if len(chunk) < bookVersionMigrationChunkSize {
+				break
+			}
+		}
+	}
+
+	// 3. zip_indexes (covering summary index cursor to avoid overflow payload reads).
+	{
+		type rowItem struct {
+			bookID  string
+			version string
+		}
+		type rowUpdate struct {
+			bookID string
+			newVer string
+		}
+		var lastBookID string
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			rows, err := conn.QueryContext(ctx, `
+SELECT book_id, version
+FROM zip_indexes INDEXED BY idx_zip_indexes_summary
+WHERE book_id > ?
+ORDER BY book_id ASC
+LIMIT ?`, lastBookID, bookVersionMigrationChunkSize)
+			if err != nil {
+				return nil, fmt.Errorf("scan zip_indexes: %w", err)
+			}
+			var chunk []rowItem
+			var bookIDs []string
+			for rows.Next() {
+				var r rowItem
+				if err := rows.Scan(&r.bookID, &r.version); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				chunk = append(chunk, r)
+				if r.bookID != "" && r.version != "" {
+					bookIDs = append(bookIDs, r.bookID)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+			if len(chunk) == 0 {
+				break
+			}
+			lastBookID = chunk[len(chunk)-1].bookID
+
+			booksByID, err := loadUpgradeBookVerRowsByIDs(ctx, conn, bookIDs)
+			if err != nil {
+				return nil, fmt.Errorf("load books for zip_indexes: %w", err)
+			}
+			var updates []rowUpdate
+			for _, r := range chunk {
+				b, ok := booksByID[r.bookID]
+				if !ok {
+					continue
+				}
+				newVer, changed := canonicalizeDerivedBookVersion(r.version, b, isUnionLib[b.libraryID], now)
+				if !changed {
+					continue
+				}
+				updates = append(updates, rowUpdate{bookID: r.bookID, newVer: newVer})
+				recordChanged(b.id, r.version)
+			}
+			if len(updates) > 0 {
+				mtx, err := beginConnTx(ctx, conn)
+				if err != nil {
+					return nil, err
+				}
+				stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE zip_indexes SET version=? WHERE book_id=?`)
+				if err != nil {
+					mtx.Rollback()
+					return nil, err
+				}
+				for _, u := range updates {
+					if _, err := stmt.ExecContext(ctx, u.newVer, u.bookID); err != nil {
+						_ = stmt.Close()
+						mtx.Rollback()
+						return nil, fmt.Errorf("update zip_indexes book %s: %w", u.bookID, err)
+					}
+				}
+				_ = stmt.Close()
+				if err := mtx.Commit(); err != nil {
+					return nil, err
+				}
+			}
+			if len(chunk) < bookVersionMigrationChunkSize {
+				break
+			}
+		}
+	}
+
+	// 4. book_metadata.comicinfo_version (rowid cursor; skip empty strings in Go).
+	{
+		type rowItem struct {
+			rowID            int64
+			bookID           string
+			comicinfoVersion string
+		}
+		type rowUpdate struct {
+			rowID  int64
+			newVer string
+		}
+		var lastRowID int64
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			rows, err := conn.QueryContext(ctx, `
+SELECT rowid, book_id, comicinfo_version
+FROM book_metadata
+WHERE rowid > ?
+ORDER BY rowid ASC
+LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
+			if err != nil {
+				return nil, fmt.Errorf("scan book_metadata: %w", err)
+			}
+			var chunk []rowItem
+			var bookIDs []string
+			for rows.Next() {
+				var r rowItem
+				if err := rows.Scan(&r.rowID, &r.bookID, &r.comicinfoVersion); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				chunk = append(chunk, r)
+				if r.bookID != "" && r.comicinfoVersion != "" {
+					bookIDs = append(bookIDs, r.bookID)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+			if len(chunk) == 0 {
+				break
+			}
+			lastRowID = chunk[len(chunk)-1].rowID
+
+			if len(bookIDs) > 0 {
+				booksByID, err := loadUpgradeBookVerRowsByIDs(ctx, conn, bookIDs)
+				if err != nil {
+					return nil, fmt.Errorf("load books for book_metadata: %w", err)
+				}
+				var updates []rowUpdate
+				for _, r := range chunk {
+					if r.comicinfoVersion == "" {
+						continue
+					}
+					b, ok := booksByID[r.bookID]
+					if !ok {
+						continue
+					}
+					newVer, changed := canonicalizeDerivedBookVersion(r.comicinfoVersion, b, isUnionLib[b.libraryID], now)
+					if !changed {
+						continue
+					}
+					updates = append(updates, rowUpdate{rowID: r.rowID, newVer: newVer})
+					recordChanged(b.id, r.comicinfoVersion)
+				}
+				if len(updates) > 0 {
+					mtx, err := beginConnTx(ctx, conn)
+					if err != nil {
+						return nil, err
+					}
+					stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE book_metadata SET comicinfo_version=? WHERE rowid=?`)
+					if err != nil {
+						mtx.Rollback()
+						return nil, err
+					}
+					for _, u := range updates {
+						if _, err := stmt.ExecContext(ctx, u.newVer, u.rowID); err != nil {
+							_ = stmt.Close()
+							mtx.Rollback()
+							return nil, fmt.Errorf("update book_metadata rowid %d: %w", u.rowID, err)
+						}
+					}
+					_ = stmt.Close()
+					if err := mtx.Commit(); err != nil {
+						return nil, err
+					}
+				}
+			}
+			if len(chunk) < bookVersionMigrationChunkSize {
+				break
+			}
+		}
+	}
+
+	// 5. books.epub_layout_version (partial index idx_books_epub_state_nonempty).
+	{
+		type rowItem struct {
+			book              upgradeBookVerRow
+			epubLayoutVersion string
+		}
+		type rowUpdate struct {
+			bookID string
+			newVer string
+		}
+		var lastBookID string
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			rows, err := conn.QueryContext(ctx, `
+SELECT id, library_id, file_id, name, size, sha1, file_modified_at, epub_layout_version
+FROM books INDEXED BY idx_books_epub_state_nonempty
+WHERE (epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>'') AND id > ?
+ORDER BY id ASC
+LIMIT ?`, lastBookID, bookVersionMigrationChunkSize)
+			if err != nil {
+				return nil, fmt.Errorf("scan books epub_layout_version: %w", err)
+			}
+			var chunk []rowItem
+			for rows.Next() {
+				var r rowItem
+				if err := rows.Scan(
+					&r.book.id, &r.book.libraryID, &r.book.fileID, &r.book.name,
+					&r.book.size, &r.book.sha1, &r.book.fileModifiedAt, &r.epubLayoutVersion,
+				); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				chunk = append(chunk, r)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+			if len(chunk) == 0 {
+				break
+			}
+			lastBookID = chunk[len(chunk)-1].book.id
+
+			var updates []rowUpdate
+			for _, r := range chunk {
+				if r.epubLayoutVersion == "" {
+					continue
+				}
+				newVer, changed := canonicalizeDerivedBookVersion(r.epubLayoutVersion, r.book, isUnionLib[r.book.libraryID], now)
+				if !changed {
+					continue
+				}
+				updates = append(updates, rowUpdate{bookID: r.book.id, newVer: newVer})
+				recordChanged(r.book.id, r.epubLayoutVersion)
+			}
+			if len(updates) > 0 {
+				mtx, err := beginConnTx(ctx, conn)
+				if err != nil {
+					return nil, err
+				}
+				stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE books SET epub_layout_version=? WHERE id=?`)
+				if err != nil {
+					mtx.Rollback()
+					return nil, err
+				}
+				for _, u := range updates {
+					if _, err := stmt.ExecContext(ctx, u.newVer, u.bookID); err != nil {
+						_ = stmt.Close()
+						mtx.Rollback()
+						return nil, fmt.Errorf("update books epub_layout_version %s: %w", u.bookID, err)
+					}
+				}
+				_ = stmt.Close()
+				if err := mtx.Commit(); err != nil {
+					return nil, err
+				}
+			}
+			if len(chunk) < bookVersionMigrationChunkSize {
+				break
+			}
+		}
+	}
+
+	// 6. Resurrect missing union virtual book zip_indexes from physical sources.
+	for _, unionLibID := range unionLibIDs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		mtx, err := beginConnTx(ctx, conn)
+		if err != nil {
+			return nil, err
+		}
+		bulkOn := false
+		_, err = syncUnionZipIndexesTx(ctx, mtx.tx, unionLibID, func() error {
+			if bulkOn {
+				return nil
+			}
+			if _, e := mtx.tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); e != nil {
+				return e
+			}
+			bulkOn = true
+			return nil
+		})
+		if err != nil {
+			mtx.Rollback()
+			return nil, fmt.Errorf("sync union zip_indexes for %s: %w", unionLibID, err)
+		}
+		if bulkOn {
+			if _, err := mtx.tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0, progress=progress+1 WHERE id=1`); err != nil {
+				mtx.Rollback()
+				return nil, err
+			}
+		}
+		if err := mtx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+
+	return changedOldVers, nil
+}
+
+func (s *Store) runBookVersionV2Upgrade(ctx context.Context, preRecordedOldVers map[string]string) error {
+	now := time.Now().UTC()
+
+	var changedOldVers map[string]string
+	{
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		changedOldVers, err = migrateBookDerivedVersions(ctx, conn, now, preRecordedOldVers)
+		closeErr := conn.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+
+	// Invoke registered post-migration hook only after conn and all SQLite write
+	// transactions are closed so the hook may open its own Store.WithTx safely.
+	if hook := s.bookVersionMigrationHook(); hook != nil {
+		if err := hook(ctx, changedOldVers); err != nil {
+			return fmt.Errorf("book version migration hook: %w", err)
+		}
+	}
+
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		return upsertSetting(ctx, tx, bookVersionV2SettingKey, "1", nowText())
+	})
 }

@@ -56,6 +56,8 @@ type Store struct {
 	upgradeWG             sync.WaitGroup
 	upgradeGate           *upgrade.Gate
 	startupUpgradePending atomic.Bool
+	bookVerHookMu         sync.RWMutex
+	bookVerHook           func(context.Context, map[string]string) error
 
 	downloadMu            sync.Mutex
 	downloadPending       map[string]pendingDownloadStat
@@ -199,7 +201,7 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("init empty FTS versions: %w", err)
 	}
-	needsFused, needSeriesFTS, needBooksFTS, err := s.startupUpgradeNeeds(context.Background())
+	needsFused, needsBookVerV2, needSeriesFTS, needBooksFTS, err := s.startupUpgradeNeeds(context.Background())
 	if err != nil {
 		ftsCancel()
 		db.Close()
@@ -211,7 +213,7 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 	if !needBooksFTS {
 		s.ftsBooksReady.Store(true)
 	}
-	if needsFused || needSeriesFTS || needBooksFTS {
+	if needsFused || needsBookVerV2 || needSeriesFTS || needBooksFTS {
 		s.startupUpgradePending.Store(true)
 		if !opts.DeferUpgradeToGate {
 			if err := s.RunStartupUpgrade(context.Background(), opts.UpgradeGate); err != nil {

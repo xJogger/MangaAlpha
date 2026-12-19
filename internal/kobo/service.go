@@ -347,16 +347,20 @@ func comicTitle(book database.Book) string {
 	return database.StripArchiveExt(book.Name)
 }
 
+func comicCacheKeyWithVersion(book database.Book, bookVer string, device database.KoboDevice) CacheKey {
+	revision := hashRevision(bookVer, comicTitle(book), "comic-kepub-v2")
+	if ComicSplitsSpreads(device) {
+		revision = hashRevision(revision, "comic-page-map-v2")
+	}
+	return CacheKey{BookID: book.ID, ProfileHash: ProfileHash(device), Revision: revision}
+}
+
 // ComicCacheKey returns the unified conversion cache key for a comic book and
 // device profile. Series display metadata (title, authors, summary, language,
 // sort number) is intentionally excluded so metadata edits never invalidate
 // cached .kepub.epub artifacts on disk. INVARIANT(§5.4)
 func ComicCacheKey(book database.Book, device database.KoboDevice) CacheKey {
-	revision := hashRevision(archive.BookVersion(book), comicTitle(book), "comic-kepub-v2")
-	if ComicSplitsSpreads(device) {
-		revision = hashRevision(revision, "comic-page-map-v2")
-	}
-	return CacheKey{BookID: book.ID, ProfileHash: ProfileHash(device), Revision: revision}
+	return comicCacheKeyWithVersion(book, archive.BookVersion(book), device)
 }
 
 // ComicDownloadFormat returns the Kobo DownloadUrls.Format value for a catalog book.
@@ -956,4 +960,168 @@ func diffEntitlements(previous, desired []database.KoboEntitlement) []database.K
 		return strings.Compare(a.ItemID, b.ItemID)
 	})
 	return changes
+}
+
+// MigrateLegacyBookVersions aligns on-disk Kobo KePub cache files, comic page
+// maps, and committed entitlement revisions after startup book-version
+// canonicalization. It is idempotent and returns immediately when oldVersions is
+// empty or no Kobo devices exist.
+func (s *Service) MigrateLegacyBookVersions(ctx context.Context, oldVersions map[string]string) error {
+	if s == nil || s.store == nil || len(oldVersions) == 0 {
+		return nil
+	}
+	devices, err := s.store.ListAllKoboDevices(ctx)
+	if err != nil {
+		return err
+	}
+	if len(devices) == 0 {
+		return nil
+	}
+
+	type pageMapRename struct {
+		oldCacheKey string
+		newCacheKey string
+	}
+	type entitlementUpdate struct {
+		deviceID    string
+		itemID      string
+		oldRevision string
+		newRevision string
+	}
+
+	for _, device := range devices {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entitlements, err := s.store.ListKoboComicEntitlementsForDevice(ctx, device.ID)
+		if err != nil {
+			return err
+		}
+		if len(entitlements) == 0 {
+			continue
+		}
+
+		var matched []database.KoboEntitlement
+		var bookIDs []string
+		for _, e := range entitlements {
+			if oldVer, ok := oldVersions[e.ItemID]; ok && oldVer != "" {
+				matched = append(matched, e)
+				bookIDs = append(bookIDs, e.ItemID)
+			}
+		}
+		if len(matched) == 0 {
+			continue
+		}
+
+		booksByID, err := s.store.BooksByIDsRaw(ctx, bookIDs)
+		if err != nil {
+			return err
+		}
+		seriesIDs := make([]string, 0, len(booksByID))
+		for _, b := range booksByID {
+			if b.SeriesID != "" {
+				seriesIDs = append(seriesIDs, b.SeriesID)
+			}
+		}
+		seriesMeta, err := s.store.KoboSeriesMetaByIDs(ctx, seriesIDs)
+		if err != nil {
+			return err
+		}
+
+		var pageMapRenames []pageMapRename
+		var entitlementUpdates []entitlementUpdate
+
+		for _, e := range matched {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			book, ok := booksByID[e.ItemID]
+			if !ok {
+				continue
+			}
+			oldVer := oldVersions[e.ItemID]
+			oldKey := comicCacheKeyWithVersion(book, oldVer, device)
+			newKey := ComicCacheKey(book, device)
+			if oldKey == newKey {
+				continue
+			}
+
+			if s.Cache != nil {
+				if _, err := s.Cache.RenameKey(oldKey, newKey); err != nil {
+					return err
+				}
+			}
+
+			oldName := oldKey.filename()
+			newName := newKey.filename()
+			if oldName != newName {
+				pageMapRenames = append(pageMapRenames, pageMapRename{
+					oldCacheKey: oldName,
+					newCacheKey: newName,
+				})
+			}
+
+			if !e.IsRemoved {
+				prevContent, prevState, cutOK := strings.Cut(e.Revision, ":")
+				if cutOK {
+					metaFP := comicMetadataFingerprint(book, seriesMeta[book.SeriesID])
+					expectedOldContent := hashRevision(oldKey.Revision, newKey.ProfileHash, metaFP)
+					if prevContent == expectedOldContent {
+						newContent := hashRevision(newKey.Revision, newKey.ProfileHash, metaFP)
+						entitlementUpdates = append(entitlementUpdates, entitlementUpdate{
+							deviceID:    device.ID,
+							itemID:      e.ItemID,
+							oldRevision: e.Revision,
+							newRevision: newContent + ":" + prevState,
+						})
+					}
+				}
+			}
+		}
+
+		if len(pageMapRenames) == 0 && len(entitlementUpdates) == 0 {
+			continue
+		}
+		if err := s.store.WithTx(ctx, func(tx *sql.Tx) error {
+			if len(pageMapRenames) > 0 {
+				updStmt, err := tx.PrepareContext(ctx, `UPDATE OR IGNORE kobo_comic_page_maps SET cache_key=? WHERE cache_key=?`)
+				if err != nil {
+					return err
+				}
+				defer updStmt.Close()
+				delStmt, err := tx.PrepareContext(ctx, `DELETE FROM kobo_comic_page_maps WHERE cache_key=?`)
+				if err != nil {
+					return err
+				}
+				defer delStmt.Close()
+				for _, r := range pageMapRenames {
+					if _, err := updStmt.ExecContext(ctx, r.newCacheKey, r.oldCacheKey); err != nil {
+						return err
+					}
+					if _, err := delStmt.ExecContext(ctx, r.oldCacheKey); err != nil {
+						return err
+					}
+				}
+			}
+			if len(entitlementUpdates) > 0 {
+				entStmt, err := tx.PrepareContext(ctx, `
+UPDATE kobo_device_entitlements
+SET revision=?
+WHERE device_id=? AND item_type='comic' AND item_id=? AND is_removed=0 AND revision=?`)
+				if err != nil {
+					return err
+				}
+				defer entStmt.Close()
+				for _, u := range entitlementUpdates {
+					if _, err := entStmt.ExecContext(ctx, u.newRevision, u.deviceID, u.itemID, u.oldRevision); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -287,7 +287,8 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 		t.Fatalf("expected synthetic extmeta with 200 rows, got %+v", prepRep)
 	}
 	if !prepRep.Rollbacks.BangumiRelIdxDropped || prepRep.Rollbacks.BangumiTermsVersion != "5" ||
-		!prepRep.Rollbacks.ShortIDReadyReset || !prepRep.Rollbacks.SeriesSortKeysV2Reset {
+		!prepRep.Rollbacks.ShortIDReadyReset || !prepRep.Rollbacks.SeriesSortKeysV2Reset ||
+		!prepRep.Rollbacks.BookVersionV2Reset {
 		t.Fatalf("unexpected rollback summary: %+v", prepRep.Rollbacks)
 	}
 
@@ -393,7 +394,7 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 		"listen_port", "kobo_base_url", "kobo_compat_host",
 		"bangumi_archive_schedule_json", "bangumi_proxy_url",
 		"cd2_watch_config", "cd2_watch_token_secret", "feedback_code_secret",
-		shortIDReadySettingKey, seriesSortKeysV2SettingKey,
+		shortIDReadySettingKey, seriesSortKeysV2SettingKey, bookVersionV2SettingKey,
 	} {
 		v, _ := queryKV(ctx, checkDB, "settings", "key", "value", deletedKey)
 		if v != "" {
@@ -591,6 +592,7 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 		afterRep.MainFTSBooksVer != "v4" ||
 		afterRep.ShortIDReady != "1" ||
 		afterRep.SeriesSortKeysV2 != "1" ||
+		afterRep.BookVersionV2Ready != "1" ||
 		afterRep.BangumiTermsVersion != "6" ||
 		!afterRep.BangumiRelRevIndex ||
 		!afterRep.BangumiFTSDB.Present ||
@@ -1447,8 +1449,9 @@ INSERT INTO settings(key, value, updated_at) VALUES
   ('search_fts_series_version', 'v4', ?),
   ('search_fts_books_version', 'v4', ?),
   ('short_id_v1_ready', '1', ?),
-  ('series_sort_keys_v2', '1', ?)
-ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`, now, now, now, now); err != nil {
+  ('series_sort_keys_v2', '1', ?),
+  ('book_version_v2_ready', '1', ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`, now, now, now, now, now); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1532,14 +1535,21 @@ INSERT INTO fts_meta(key, value) VALUES
 	}
 
 	// Missing upgrade settings flags must fail.
-	execMain(t, `DELETE FROM settings WHERE key IN ('short_id_v1_ready', 'series_sort_keys_v2')`)
+	execMain(t, `DELETE FROM settings WHERE key IN ('short_id_v1_ready', 'series_sort_keys_v2', 'book_version_v2_ready')`)
 	rep, err := runVerifyJSON(t)
 	if err == nil || rep.Passed ||
 		!hasFailurePrefix(rep.Failures, "main_short_id_v1_ready_mismatch:") ||
-		!hasFailurePrefix(rep.Failures, "main_series_sort_keys_v2_mismatch:") {
+		!hasFailurePrefix(rep.Failures, "main_series_sort_keys_v2_mismatch:") ||
+		!hasFailurePrefix(rep.Failures, "main_book_version_v2_ready_mismatch:") {
 		t.Fatalf("expected missing upgrade flags to fail verify, err=%v rep=%+v", err, rep)
 	}
 	execMain(t, `INSERT INTO settings(key, value, updated_at) VALUES ('short_id_v1_ready', '1', ?), ('series_sort_keys_v2', '1', ?)`, now, now)
+	// Missing ONLY book_version_v2_ready (v4.7.1 -> v4.7.2 un-migrated state) must also fail.
+	rep, err = runVerifyJSON(t)
+	if err == nil || rep.Passed || !hasFailurePrefix(rep.Failures, "main_book_version_v2_ready_mismatch:") {
+		t.Fatalf("expected missing book_version_v2_ready alone to fail verify, err=%v rep=%+v", err, rep)
+	}
+	execMain(t, `INSERT INTO settings(key, value, updated_at) VALUES ('book_version_v2_ready', '1', ?)`, now)
 
 	// Empty short_id in any of the 5 tables must fail.
 	execMain(t, `INSERT INTO libraries(id, short_id, name, provider_type, root_cid, root_path, enabled, created_at, updated_at)

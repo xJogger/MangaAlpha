@@ -16,6 +16,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/kobo"
 	"github.com/xJogger/fake-komga-115/internal/pipeline"
 	"github.com/xJogger/fake-komga-115/internal/upgrade"
 )
@@ -549,4 +550,198 @@ func TestAppUpgradeGateDefersBangumiAndPipelineSchedulers(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 	})
+}
+
+// TestAppBookVersionV2UpgradeHookEndToEnd verifies Path 3 (v4.7.1 -> v4.7.2)
+// through real app.New wiring: UpgradeMaintenanceGate launches RunStartupUpgrade,
+// aligns derived book versions + resurrects union zip_indexes, invokes the
+// registered Kobo MigrateLegacyBookVersions hook outside any write tx, yields
+// 0 PlanSync changes, persists book_version_v2_ready='1', and hits 0ms Ready()
+// on subsequent restart (Path 4).
+func TestAppBookVersionV2UpgradeHookEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "fake-komga-115.db")
+
+	// Seed a v4.7.1-like database with an admin, a Kobo device, a synced book with
+	// nanosecond baseline entitlement + cached .kepub.epub + page map, then truncate
+	// books.file_modified_at to ms and remove book_version_v2_ready.
+	seed, err := database.OpenWithOptions(dbPath, database.OpenOptions{FTSStartDelay: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seed.ClaimAdmin(ctx, "appkobo", "AppKoboPass123!"); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	adminUser, err := seed.UserByID(ctx, database.PrimaryAdminUserID)
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	userCtx := database.WithUserScope(ctx, adminUser.Scope())
+	if err := seed.UpsertLibrary(userCtx, database.Library{
+		ID: "l_app_kobo", Name: "AppKoboLib", ProviderType: database.ProviderLocal,
+		RootCID: `local:C:\AppKobo`, RootPath: dataDir, Enabled: true,
+	}); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	const (
+		nanoTS = "2024-05-01T12:34:56.789123456Z"
+		msTS   = "2024-05-01T12:34:56.789Z"
+		creTS  = "2025-05-01T00:00:00.000Z"
+	)
+	if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s_ak','0123456789AK1','l_app_kobo','c_ak','App Kobo Work','app-kobo',1,?,?,'s1')`, creTS, creTS); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b_ak','0123456789AK2','s_ak','l_app_kobo','local:C:\AppKobo\v1.cbz','c_ak','v1.cbz',4096,'','shaak',?,1,?,?,'s1')`, nanoTS, creTS, creTS); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	dev, err := seed.CreateKoboDevice(userCtx, "Sage", "app-kobo-hash", "tok")
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	col, err := seed.CreateCollection(userCtx, "AppKoboSync", false, []string{"s_ak"})
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	on := true
+	if _, err := seed.UpdateCollection(userCtx, col.ID, nil, nil, nil, &on); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+
+	seedKobo, err := kobo.NewService(ctx, dataDir, seed, nil)
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	planOld, err := seedKobo.PlanSync(userCtx, dev.ID)
+	if err != nil || len(planOld.Changes) != 1 {
+		seedKobo.Close()
+		_ = seed.Close()
+		t.Fatalf("seed PlanSync = (%d, %v), want 1", len(planOld.Changes), err)
+	}
+	if err := seed.CommitKoboSync(userCtx, dev.ID, planOld.PreviousPoint, `{"app":1}`, 10, planOld.Changes, false); err != nil {
+		seedKobo.Close()
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	oldKey := kobo.ComicCacheKey(planOld.Books[0], dev)
+	oldCachePath, err := seedKobo.Cache.Write(ctx, oldKey, func(w io.Writer) error {
+		_, err := io.WriteString(w, "app-kobo-kepub-bytes")
+		return err
+	})
+	if err != nil {
+		seedKobo.Close()
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	oldCacheFilename := filepath.Base(oldCachePath)
+	if err := seed.SaveKoboComicPageMap(ctx, oldCacheFilename, "b_ak", []int{1, 2}); err != nil {
+		seedKobo.Close()
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	seedKobo.Close()
+
+	// Simulate v4.7.1: truncated books.file_modified_at, nanosecond zip_indexes, missing book_version_v2_ready.
+	if _, err := seed.DB().ExecContext(ctx, `UPDATE books SET file_modified_at=? WHERE id='b_ak'`, msTS); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at)
+VALUES('b_ak','local:C:\AppKobo\v1.cbz:zip:4096:shaak:2024-05-01T12:34:56.789123456Z',12,'[]',?,?)`, creTS, creTS); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if _, err := seed.DB().ExecContext(ctx, `DELETE FROM settings WHERE key='book_version_v2_ready'`); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.DrainSearchFTSDirty(ctx); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Boot real App: app.New wires Kobo hook before NeedsStartupUpgrade and launches RunStartupUpgrade.
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a, err := New(ctx, Options{
+		Host:    "127.0.0.1",
+		Port:    0,
+		DataDir: dataDir,
+		Logger:  logger,
+		StartupStagger: &StartupStagger{
+			WarmShelfDelay:          time.Hour,
+			FTSStartDelay:           time.Hour,
+			GalleryMaintenanceDelay: time.Hour,
+			BangumiAutoUpgradeDelay: time.Hour,
+		},
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := a.UpgradeGate().WaitReady(waitCtx); err != nil {
+		_ = a.Close()
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	planAfter, err := a.Kobo.PlanSync(userCtx, dev.ID)
+	if err != nil {
+		_ = a.Close()
+		t.Fatalf("post-upgrade PlanSync: %v", err)
+	}
+	if len(planAfter.Changes) != 0 {
+		_ = a.Close()
+		t.Fatalf("expected 0 PlanSync changes after app upgrade hook, got %+v", planAfter.Changes)
+	}
+	newKey := kobo.ComicCacheKey(planAfter.Books[0], dev)
+	if _, ok := a.Kobo.Cache.Get(oldKey); ok {
+		_ = a.Close()
+		t.Fatal("old Kobo cache key should have been renamed")
+	}
+	newCachePath, ok := a.Kobo.Cache.Get(newKey)
+	if !ok {
+		_ = a.Close()
+		t.Fatal("new Kobo cache key missing after app upgrade hook")
+	}
+	newCacheFilename := filepath.Base(newCachePath)
+	pageMaps, err := a.store.KoboComicPageMaps(ctx, []string{oldCacheFilename, newCacheFilename})
+	if err != nil || len(pageMaps[oldCacheFilename]) != 0 || len(pageMaps[newCacheFilename]) != 2 {
+		_ = a.Close()
+		t.Fatalf("kobo_comic_page_maps after app upgrade = %+v (err=%v)", pageMaps, err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatalf("app.Close: %v", err)
+	}
+
+	// Subsequent restart hits Path 4 (0ms Ready() == true).
+	a2, err := New(ctx, Options{
+		Host:    "127.0.0.1",
+		Port:    0,
+		DataDir: dataDir,
+		Logger:  logger,
+	})
+	if err != nil {
+		t.Fatalf("app.New restart: %v", err)
+	}
+	defer a2.Close()
+	if !a2.UpgradeGate().Ready() {
+		t.Fatal("restart after book_version_v2_ready='1' must immediately report UpgradeGate().Ready() == true")
+	}
 }

@@ -45,6 +45,7 @@ const (
 	legacyMainFTSVersion         = "v3"
 	shortIDReadySettingKey       = "short_id_v1_ready"
 	seriesSortKeysV2SettingKey   = "series_sort_keys_v2"
+	bookVersionV2SettingKey      = "book_version_v2_ready"
 	bangumiRelReverseIndex       = "idx_bgm_subject_relations_rel"
 	// Strictly exceeds extmeta surgicalPatchThreshold() = 100_000 so default
 	// sandboxes exercise in-place surgical patching instead of full rebuild.
@@ -134,6 +135,7 @@ type rollbackSummary struct {
 	MainFTSBooksVersion   string `json:"mainFtsBooksVersion"`
 	ShortIDReadyReset     bool   `json:"shortIdV1ReadyReset"`
 	SeriesSortKeysV2Reset bool   `json:"seriesSortKeysV2Reset"`
+	BookVersionV2Reset    bool   `json:"bookVersionV2ReadyReset"`
 	BangumiTermsVersion   string `json:"bangumiTermsVersion,omitempty"`
 	BangumiRelIdxDropped  bool   `json:"bangumiRelIdxDropped"`
 	BangumiFTSVersion     string `json:"bangumiFtsVersion,omitempty"`
@@ -180,6 +182,7 @@ type verifyReport struct {
 	MainFTSBooksVer     string                `json:"mainFtsBooksVersion,omitempty"`
 	ShortIDReady        string                `json:"shortIdV1Ready,omitempty"`
 	SeriesSortKeysV2    string                `json:"seriesSortKeysV2,omitempty"`
+	BookVersionV2Ready  string                `json:"bookVersionV2Ready,omitempty"`
 	EmptyShortIDCounts  map[string]int64      `json:"emptyShortIdCounts,omitempty"`
 	BangumiArchiveDB    dbCheckResult         `json:"bangumiArchiveDb"`
 	BangumiTermsVersion string                `json:"bangumiTermsVersion,omitempty"`
@@ -388,6 +391,7 @@ func runPrepare(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	report.Rollbacks.MainFTSBooksVersion = legacyMainFTSVersion
 	report.Rollbacks.ShortIDReadyReset = true
 	report.Rollbacks.SeriesSortKeysV2Reset = true
+	report.Rollbacks.BookVersionV2Reset = true
 	report.Rollbacks.ExtmetaCJKVersionsSet = cjkRollbacks
 	report.DurationMs = time.Since(started).Milliseconds()
 
@@ -447,6 +451,7 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) err
 				report.MainFTSBooksVer, _ = queryKV(ctx, mainDB, "settings", "key", "value", "search_fts_books_version")
 				report.ShortIDReady, _ = queryKV(ctx, mainDB, "settings", "key", "value", shortIDReadySettingKey)
 				report.SeriesSortKeysV2, _ = queryKV(ctx, mainDB, "settings", "key", "value", seriesSortKeysV2SettingKey)
+				report.BookVersionV2Ready, _ = queryKV(ctx, mainDB, "settings", "key", "value", bookVersionV2SettingKey)
 			}
 			shortIDTables := []string{"libraries", "series", "books", "collections", "readlists"}
 			emptyShortIDCounts := make(map[string]int64, len(shortIDTables))
@@ -502,6 +507,10 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) err
 				if report.SeriesSortKeysV2 != "1" {
 					report.Failures = append(report.Failures,
 						fmt.Sprintf("main_series_sort_keys_v2_mismatch:got=%q,want=%q", report.SeriesSortKeysV2, "1"))
+				}
+				if report.BookVersionV2Ready != "1" {
+					report.Failures = append(report.Failures,
+						fmt.Sprintf("main_book_version_v2_ready_mismatch:got=%q,want=%q", report.BookVersionV2Ready, "1"))
 				}
 			}
 
@@ -1162,6 +1171,7 @@ func sanitizeSettingsTx(ctx context.Context, tx *sql.Tx, now, legacyBgmUpgradeSi
 		"feedback_code_secret",
 		shortIDReadySettingKey,
 		seriesSortKeysV2SettingKey,
+		bookVersionV2SettingKey,
 	}
 	placeholders := make([]string, len(keysToDelete))
 	args := make([]any, len(keysToDelete))
