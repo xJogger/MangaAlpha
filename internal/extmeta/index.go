@@ -1343,7 +1343,29 @@ func parseGalleryTitleParts(raw string) galleryTitleParts {
 	if trimmed := gallerySuffix.ReplaceAllString(authorRaw, ""); trimmed != authorRaw {
 		if prefix := bangumi.ParseSeriesName(trimmed); len(prefix.Candidates) > 0 &&
 			cjk.ExactTitleKey(prefix.Candidates[0]) == cjk.ExactTitleKey(core) {
-			authorRaw, parsed = trimmed, prefix
+			suffix := authorRaw[len(trimmed):]
+			coreKey := cjk.ExactTitleKey(core)
+			losesNonSuffixAuthor := false
+			for _, a := range parsed.Authors {
+				ak := cjk.ExactTitleKey(a)
+				if ak == "" || ak == coreKey || strings.Contains(suffix, a) {
+					continue
+				}
+				found := false
+				for _, pa := range prefix.Authors {
+					if cjk.ExactTitleKey(pa) == ak {
+						found = true
+						break
+					}
+				}
+				if !found {
+					losesNonSuffixAuthor = true
+					break
+				}
+			}
+			if !losesNonSuffixAuthor {
+				authorRaw, parsed = trimmed, prefix
+			}
 		}
 	}
 	filterAuthors := func(vals []string) []string {
@@ -1393,7 +1415,11 @@ func parseGalleryTitleParts(raw string) galleryTitleParts {
 	}
 
 	var parenContexts []string
-	outsideSquare := gallerySquareBracketRe.ReplaceAllString(raw, " ")
+	outsideSquareRaw := raw
+	if strippedCatalog, _, ok := bangumi.StripStructuredCatalogPrefix(raw); ok {
+		outsideSquareRaw = strippedCatalog
+	}
+	outsideSquare := gallerySquareBracketRe.ReplaceAllString(outsideSquareRaw, " ")
 	outsideNoParens := strings.TrimSpace(galleryParenGroupRe.ReplaceAllString(outsideSquare, " "))
 	if cjk.ExactTitleKey(outsideNoParens) != "" {
 		for _, m := range galleryParenGroupRe.FindAllStringSubmatch(outsideSquare, -1) {

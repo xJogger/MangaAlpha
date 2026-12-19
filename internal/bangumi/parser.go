@@ -23,16 +23,26 @@ type compoundTitle struct {
 }
 
 var (
-	squareBracketRe           = regexp.MustCompile(`\[([^\[\]]+)\]|【([^【】]+)】`)
-	parenGroupRe              = regexp.MustCompile(`\(([^()]+)\)|（([^（）]+)）`)
-	trailingParenRe           = regexp.MustCompile(`\s*(?:\([^()]*\)|（[^（）]*）)\s*$`)
-	leadingDateRe             = regexp.MustCompile(`^\s*\d{4}[.\-/年]\d{1,2}(?:[.\-/月]\d{1,2}日?)?[.\-_\s]*`)
-	leadingOKRe               = regexp.MustCompile(`(?i)^\s*ok\s*[-_]+\s*`)
-	leadingTagBeforeBr        = regexp.MustCompile(`(?i)^\s*(?:[a-z]|0\d{1,3})\s*([\[【])`)
-	leadingSortLetterPrefixRe = regexp.MustCompile(`^\s*[A-Za-z]_(.+)$`)
-	bareVolLabelNoiseRe       = regexp.MustCompile(`(?i)^(?:vol(?:ume)?|ch(?:ap(?:ter)?)?|ep(?:isode)?)\.?$`)
-	pureVolSubfolderRe        = regexp.MustCompile(`(?i)^(?:vol(?:ume)?\.?[\s_\-]*0*\d{1,3}(?:\s*[-~～]\s*0*\d{1,3})?|v\.?[\s_\-]*0*\d{1,3}(?:\s*[-~～]\s*0*\d{1,3})?|第?\s*0*\d{1,3}(?:\s*[-~～]\s*0*\d{1,3})?\s*[卷册冊集巻]|(?:ch|chap|chapter)\.?[\s_\-]*0*\d{1,4}(?:\s*[-~～]\s*0*\d{1,4})?|第?\s*0*\d{1,4}(?:\s*[-~～]\s*0*\d{1,4})?\s*[话話回])$`)
-	genericCollectionSuffixRe = regexp.MustCompile(`^(?:恶搞|同人|个人|精选|短篇|搞笑|杂项|资料|衍生|周边)?(?:系列|合集|全集|总集|作品集|同人志|个人志|短篇集|画集|插画集|精选集)$`)
+	squareBracketRe                = regexp.MustCompile(`\[([^\[\]]+)\]|【([^【】]+)】`)
+	parenGroupRe                   = regexp.MustCompile(`\(([^()]+)\)|（([^（）]+)）`)
+	trailingParenRe                = regexp.MustCompile(`\s*(?:\([^()]*\)|（[^（）]*）)\s*$`)
+	leadingDateRe                  = regexp.MustCompile(`^\s*\d{4}[.\-/年]\d{1,2}(?:[.\-/月]\d{1,2}日?)?[.\-_\s]*`)
+	leadingOKRe                    = regexp.MustCompile(`(?i)^\s*ok\s*[-_]+\s*`)
+	leadingTagBeforeBr             = regexp.MustCompile(`(?i)^\s*([a-z]|0\d{1,3})\s*([\[【].*)$`)
+	structuredCatalogLeadingRe     = regexp.MustCompile(`^([A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)?)(?:[ \t\-_])?([\[【].*)$`)
+	structuredCatalogStrongCodeRe  = regexp.MustCompile(`^(?:[A-Za-z]{1,6}[-_]?0\d{1,5}|[A-Za-z]{1,6}[-_]?\d{3,6})$`)
+	structuredCatalogDigitsOnlyRe  = regexp.MustCompile(`^\d{3,6}$`)
+	structuredCatalogZeroTagRe     = regexp.MustCompile(`^0\d{1,3}$`)
+	structuredCatalogSingleAlphaRe = regexp.MustCompile(`^[A-Za-z]$`)
+	structuredCatalogYearRe        = regexp.MustCompile(`^(?:19|20)\d{2}$`)
+	structuredCatalogTypicalCodeRe = regexp.MustCompile(`^(?:[A-Za-z]{1,6}0\d{1,5}|[A-Z]{1,4}\d{3,6}|\d{3,6}|0\d{1,3})$`)
+	adjacentParenAuthorRe          = regexp.MustCompile(`^\s*[\(（]([^()（）]{2,12})[\)）]`)
+	adjacentParenNonAuthorRe       = regexp.MustCompile(`(?i)^(?:第[0-9一二三四五六七八九十]+(?:部|季|期|篇|章|回|卷|册|冊|话|話|集|版)|(?:外传|外傳|番外|番外篇|前传|前傳|后传|後傳|续篇|續篇|续集|續集|前篇|中篇|后篇|後篇|上篇|下篇|本篇|正篇|特别篇|特別篇|完结篇|完結篇|总集篇|總集篇|短篇|短篇集|特典|小册子|小冊子|序章|终章|終章|初版|二版|再版|新版|旧版|舊版|修正版|重制版|重製版|轻?小说|輕?小說|漫画版?|漫畫版?|同人志?|同人誌?|原创|原創|original|various|anthology|よろず|オリジナル|part\s*[0-9ivx]+|season\s*\d+|vol\.?\s*\d+.*|ch\.?\s*\d+.*|c\s*\d{2,3}|comiket.*|comic\s*1.*|comitia.*|例大祭.*|红楼梦.*|紅樓夢.*))$`)
+	adjacentVolTagRe               = regexp.MustCompile(`(?i)^(?:(?:vol|chap|ch)\.?[\s_\-]*\d+.*|v\d+.*|\d+\s*[-~～]\s*\d+.*|全\s*\d+\s*[卷册冊话話集巻]?|全[一1][卷册冊]|第?\s*\d+\s*[卷册冊话話集巻].*|\d+\s*[卷册冊]?(?:完|未|全|未完))$`)
+	leadingSortLetterPrefixRe      = regexp.MustCompile(`^\s*[A-Za-z]_(.+)$`)
+	bareVolLabelNoiseRe            = regexp.MustCompile(`(?i)^(?:vol(?:ume)?|ch(?:ap(?:ter)?)?|ep(?:isode)?)\.?$`)
+	pureVolSubfolderRe             = regexp.MustCompile(`(?i)^(?:vol(?:ume)?\.?[\s_\-]*0*\d{1,3}(?:\s*[-~～]\s*0*\d{1,3})?|v\.?[\s_\-]*0*\d{1,3}(?:\s*[-~～]\s*0*\d{1,3})?|第?\s*0*\d{1,3}(?:\s*[-~～]\s*0*\d{1,3})?\s*[卷册冊集巻]|(?:ch|chap|chapter)\.?[\s_\-]*0*\d{1,4}(?:\s*[-~～]\s*0*\d{1,4})?|第?\s*0*\d{1,4}(?:\s*[-~～]\s*0*\d{1,4})?\s*[话話回])$`)
+	genericCollectionSuffixRe      = regexp.MustCompile(`^(?:恶搞|同人|个人|精选|短篇|搞笑|杂项|资料|衍生|周边)?(?:系列|合集|全集|总集|作品集|同人志|个人志|短篇集|画集|插画集|精选集)$`)
 	// Strip index prefixes like "005. 孤独摇滚", "12_海贼王", "01.Title" while preserving decimal titles like "2.5次元男友"
 	leadingZeroNumRe       = regexp.MustCompile(`^\s*0\d{1,3}\s*[._\-、]\s*`)
 	leadingSpacedNumRe     = regexp.MustCompile(`^\s*\d{1,4}(?:\s*[._\-、]\s+|\s*[、_]\s*)`)
@@ -168,6 +178,15 @@ func parseCoreName(rawName string) ParsedQuery {
 	simp := preprocessSurface(ToSimplified(stripped))
 	simp = stripUnclosedTail(simp)
 	simp = revisionAfterBracketRe.ReplaceAllString(simp, "$1")
+	var (
+		preservedCatalogPrefix string
+		strippedCatalogPrefix  bool
+	)
+	if nextSimp, preserved, ok := stripStructuredCatalogPrefix(simp); ok {
+		simp = nextSimp
+		preservedCatalogPrefix = preserved
+		strippedCatalogPrefix = true
+	}
 
 	var (
 		brackets     []string
@@ -212,9 +231,10 @@ func parseCoreName(rawName string) ParsedQuery {
 	}
 
 	var (
-		cleanBrackets   []string
-		coAuthorAtZero  string
-		ambiguousAtZero string
+		cleanBrackets     []string
+		cleanBracketSpans [][]int
+		coAuthorAtZero    string
+		ambiguousAtZero   string
 	)
 	// A trailing run of three unknown labels is probably release credits.
 	// Bracket-only layouts reserve their first two groups for title and author.
@@ -288,6 +308,7 @@ func parseCoreName(rawName string) ParsedQuery {
 		}
 		if outside == "" {
 			cleanBrackets = append(cleanBrackets, token)
+			cleanBracketSpans = append(cleanBracketSpans, bracketSpans[idx])
 		} else {
 			for _, a := range splitAuthorsToken(token) {
 				authors = appendUniqueText(authors, a)
@@ -297,10 +318,29 @@ func parseCoreName(rawName string) ParsedQuery {
 
 	var titleTokens []string
 	if outside == "" {
+		// Position-constrained adjacent parenthesized author extraction:
+		// fires only when outside == "" && len(cleanBrackets) == 1, anchored strictly
+		// after the closing offset of the sole title bracket (never scanning global parenGroupRe).
+		var adjacentParenAuthors []string
+		if len(cleanBrackets) == 1 && len(cleanBracketSpans) == 1 {
+			adjacentParenAuthors = extractAdjacentParenAuthors(
+				simp,
+				cleanBracketSpans[0][1],
+				strippedCatalogPrefix && preservedCatalogPrefix != "",
+			)
+			for _, a := range adjacentParenAuthors {
+				authors = appendUniqueText(authors, a)
+			}
+		}
 		// Support both [Title][Author] and [Author][Title] (and up to 3 leading clean brackets).
 		for i, tok := range cleanBrackets {
 			if i < 3 {
 				titleTokens = append(titleTokens, tok)
+			}
+			// When an explicit adjacent (Author) follows the sole title bracket,
+			// cleanBrackets[0] is unambiguously the title rather than an author.
+			if len(adjacentParenAuthors) > 0 {
+				continue
 			}
 			// Cross titles that failed the co-author check are title hints only.
 			if strings.ContainsAny(tok, "×✕") {
@@ -421,6 +461,9 @@ func parseCoreName(rawName string) ParsedQuery {
 	}
 	for i, tok := range titleTokens {
 		addCandidate(tok, 0, i == 0 && outside == "")
+	}
+	if preservedCatalogPrefix != "" {
+		candidates = appendUniqueText(candidates, preservedCatalogPrefix)
 	}
 	if len(candidates) == 0 {
 		fallback := cleanTitleSurface(simp)
@@ -664,9 +707,369 @@ func preprocessSurface(s string) string {
 	s = strings.TrimSpace(foldUnicodeConfusables(s))
 	s = leadingDateRe.ReplaceAllString(s, "")
 	s = leadingOKRe.ReplaceAllString(s, "")
-	s = leadingTagBeforeBr.ReplaceAllString(s, "$1")
 	s = stripLeadingSortLetterPrefix(s)
 	return strings.TrimSpace(s)
+}
+
+// StripStructuredCatalogPrefix exposes stripStructuredCatalogPrefix for downstream
+// sidecar parsers (such as internal/extmeta) to share the exact dual-valve prefix guard.
+func StripStructuredCatalogPrefix(raw string) (stripped string, preservedPrefix string, strippedClean bool) {
+	return stripStructuredCatalogPrefix(raw)
+}
+
+// stripStructuredCatalogPrefix strips structured leading catalog/index codes (e.g.
+// TCA0255, CNA0137, B0012, M01, TC-008, ABC123, 001, A) immediately preceding '[' or '【'
+// only when the downstream bracket structure satisfies the dual-valve safety contract,
+// protecting legitimate titles such as AKB0048[Author][Publisher], X[CLAMP], and 07-GHOST[Author].
+func stripStructuredCatalogPrefix(simp string) (stripped string, preservedPrefix string, strippedClean bool) {
+	trimmed := strings.TrimSpace(simp)
+	if trimmed == "" || strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "【") {
+		return simp, "", false
+	}
+
+	var prefix, rest string
+	if m := structuredCatalogLeadingRe.FindStringSubmatch(trimmed); len(m) == 3 {
+		prefix, rest = m[1], m[2]
+	} else if m := leadingTagBeforeBr.FindStringSubmatch(trimmed); len(m) == 3 {
+		prefix, rest = m[1], m[2]
+	} else {
+		return simp, "", false
+	}
+
+	isStrongCode := structuredCatalogStrongCodeRe.MatchString(prefix)
+	isDigitsOnly := structuredCatalogDigitsOnlyRe.MatchString(prefix)
+	isZeroTag := structuredCatalogZeroTagRe.MatchString(prefix)
+	isSingleAlpha := structuredCatalogSingleAlphaRe.MatchString(prefix)
+	if !isStrongCode && !isDigitsOnly && !isZeroTag && !isSingleAlpha {
+		return simp, "", false
+	}
+
+	restSimp := ToSimplified(foldUnicodeConfusables(rest))
+	restSimp = stripUnclosedTail(restSimp)
+	restSimp = revisionAfterBracketRe.ReplaceAllString(restSimp, "$1")
+
+	outsideWithParens := squareBracketRe.ReplaceAllString(restSimp, " ")
+	outsideStripped := parenGroupRe.ReplaceAllString(outsideWithParens, " ")
+	if cleanTitleSurface(outsideStripped) != "" {
+		return simp, "", false
+	}
+
+	var (
+		cleanBrackets     []string
+		cleanBracketSpans [][]int
+		coAuthorCount     int
+	)
+	for idx, m := range squareBracketRe.FindAllStringSubmatchIndex(restSimp, -1) {
+		start, end := m[2], m[3]
+		if start < 0 {
+			start, end = m[4], m[5]
+		}
+		tok := strings.TrimSpace(restSimp[start:end])
+		if tok == "" {
+			continue
+		}
+		if matchPublisher(tok) != "" {
+			continue
+		}
+		numericTitle := idx == 0 && bareNumericTitleRe.MatchString(tok) && !strings.HasPrefix(tok, "0")
+		if !numericTitle && isNoiseBracket(tok) {
+			continue
+		}
+		lowerTok := strings.ToLower(tok)
+		if lowerTok == "小说" || lowerTok == "轻小说" {
+			continue
+		}
+		if ambiguousScanlators[lowerTok] {
+			continue
+		}
+		if isCoAuthorBracket(tok) {
+			coAuthorCount++
+			continue
+		}
+		cleanBrackets = append(cleanBrackets, tok)
+		cleanBracketSpans = append(cleanBracketSpans, m)
+	}
+
+	// At least one non-coauthor clean bracket is needed to carry the title.
+	if len(cleanBrackets) == 0 {
+		return simp, "", false
+	}
+
+	cleanBracketCount := len(cleanBrackets) + coAuthorCount
+	if cleanBracketCount >= 2 {
+		preserved := ""
+		if shouldPreservePotentialTitlePrefix(prefix) {
+			preserved = prefix
+		}
+		return rest, preserved, true
+	}
+
+	// Single clean bracket branch (cleanBracketCount == 1):
+	// Exclude 19xx/20xx year prefixes unless >=2 clean brackets were present above.
+	if isDigitsOnly && structuredCatalogYearRe.MatchString(prefix) {
+		return simp, "", false
+	}
+
+	hasCatalogCode := isStrongCode || isDigitsOnly || isZeroTag
+	if adj := extractAdjacentParenAuthors(restSimp, cleanBracketSpans[0][1], hasCatalogCode); len(adj) > 0 {
+		preserved := ""
+		if len(prefix) >= 2 {
+			preserved = prefix
+		}
+		return rest, preserved, true
+	}
+
+	// Without an adjacent valid (Author), refuse to strip when the sole bracket looks
+	// like a short person/studio name (e.g. AKB0048[虚构森田][角川], X[CLAMP]).
+	onlyTok := cleanBrackets[0]
+	if isShortPersonNameLike(onlyTok) {
+		return simp, "", false
+	}
+
+	if countCJKIdeographs(onlyTok) >= 4 || hasAdjacentVolumeTag(restSimp, cleanBracketSpans[0][1]) {
+		preserved := ""
+		if len(prefix) >= 2 {
+			preserved = prefix
+		}
+		return rest, preserved, true
+	}
+
+	return simp, "", false
+}
+
+func shouldPreservePotentialTitlePrefix(prefix string) bool {
+	if len(prefix) < 4 || len(prefix) > 8 {
+		return false
+	}
+	if strings.ContainsAny(prefix, "-_") {
+		return false
+	}
+	if structuredCatalogTypicalCodeRe.MatchString(prefix) {
+		return false
+	}
+	return true
+}
+
+func isShortPersonNameLike(tok string) bool {
+	s := strings.TrimSpace(tok)
+	if s == "" || editionRe.MatchString(s) || isNoiseBracket(s) || matchPublisher(s) != "" {
+		return false
+	}
+	if len(s) <= 12 && !strings.ContainsAny(s, ":：!！?？/／~～()（）") && isLikelyLatinPersonName(s) {
+		return true
+	}
+	runes := []rune(s)
+	if len(runes) < 2 || len(runes) > 4 {
+		return false
+	}
+	cjkCount := 0
+	for _, r := range runes {
+		switch {
+		case r == '的':
+			return false
+		case unicode.Is(unicode.Han, r), unicode.Is(unicode.Hiragana, r), unicode.Is(unicode.Katakana, r):
+			cjkCount++
+		case r == '・' || r == '·' || r == ' ':
+			continue
+		default:
+			return false
+		}
+	}
+	return cjkCount >= 2
+}
+
+func hasAdjacentVolumeTag(restSimp string, titleEnd int) bool {
+	if titleEnd < 0 || titleEnd >= len(restSimp) {
+		return false
+	}
+	tail := strings.TrimSpace(restSimp[titleEnd:])
+	if tail == "" {
+		return false
+	}
+	var inner string
+	if m := parenGroupRe.FindStringSubmatchIndex(tail); m != nil && m[0] == 0 {
+		s, e := m[2], m[3]
+		if s < 0 {
+			s, e = m[4], m[5]
+		}
+		inner = strings.TrimSpace(tail[s:e])
+	} else if m := squareBracketRe.FindStringSubmatchIndex(tail); m != nil && m[0] == 0 {
+		s, e := m[2], m[3]
+		if s < 0 {
+			s, e = m[4], m[5]
+		}
+		inner = strings.TrimSpace(tail[s:e])
+	}
+	if inner == "" {
+		return false
+	}
+	return pureVolSubfolderRe.MatchString(inner) || adjacentVolTagRe.MatchString(inner)
+}
+
+func extractAdjacentParenAuthors(simp string, titleEnd int, hasStructuredCatalogPrefix bool) []string {
+	if titleEnd < 0 || titleEnd >= len(simp) {
+		return nil
+	}
+	tail := simp[titleEnd:]
+	m := adjacentParenAuthorRe.FindStringSubmatchIndex(tail)
+	if m == nil {
+		return nil
+	}
+	afterParen := tail[m[1]:]
+	if !hasStructuredCatalogPrefix && !squareBracketRe.MatchString(afterParen) {
+		return nil
+	}
+	inner := strings.TrimSpace(tail[m[2]:m[3]])
+	runes := []rune(inner)
+	if len(runes) < 2 || len(runes) > 12 || strings.ContainsAny(inner, "[]【】［］") {
+		return nil
+	}
+	innerSimp := strings.TrimSpace(ToSimplified(inner))
+	if !isValidAdjacentParenAuthorToken(innerSimp) {
+		return nil
+	}
+	var out []string
+	for _, a := range splitAuthorsToken(innerSimp) {
+		if isValidAdjacentParenAuthorToken(a) {
+			out = appendUniqueText(out, a)
+		}
+	}
+	return out
+}
+
+func isValidAdjacentParenAuthorToken(tok string) bool {
+	s := strings.TrimSpace(tok)
+	if len([]rune(s)) < 2 {
+		return false
+	}
+	lower := strings.ToLower(s)
+	if isNoiseBracket(s) || matchPublisher(s) != "" || editionRe.MatchString(s) || ambiguousScanlators[lower] {
+		return false
+	}
+	if microPureDateOrNumericAuthorRe.MatchString(s) || adjacentParenNonAuthorRe.MatchString(s) {
+		return false
+	}
+	if subtitleNoiseTokenRe.MatchString(s) || spinoffMarkerRe.MatchString(s) || numberedSubfolder.MatchString(s) {
+		return false
+	}
+	if classifyGenericSubfolderSuffix(s) != "" {
+		return false
+	}
+	if _, ok := ExtractMagazineIssue(s); ok {
+		return false
+	}
+	if _, ok := ExtractMagazineIssue("M " + s); ok {
+		return false
+	}
+	letterCount := 0
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			letterCount++
+		}
+	}
+	return letterCount >= 2
+}
+
+func stripLeadingZeroNumPrefix(s string) string {
+	loc := leadingZeroNumRe.FindStringIndex(s)
+	if loc == nil {
+		return s
+	}
+	match := s[loc[0]:loc[1]]
+	rest := s[loc[1]:]
+	trimmedRest := strings.TrimSpace(rest)
+	if trimmedRest == "" {
+		return s
+	}
+	if strings.Contains(match, "-") {
+		trimmedMatch := strings.TrimSpace(match)
+		// Preserve tight-hyphen alphanumeric titles such as "07-GHOST" and "009-1"
+		// unless the hyphen is spaced or immediately precedes a CJK/bracketed title.
+		hasHyphenSpace := strings.Contains(trimmedMatch, " -") || strings.Contains(trimmedMatch, "- ") ||
+			strings.HasSuffix(match, " ") || strings.HasSuffix(match, "\t")
+		if !hasHyphenSpace {
+			firstRune := []rune(trimmedRest)[0]
+			isBracket := firstRune == '[' || firstRune == '【'
+			isCJKStart := unicode.Is(unicode.Han, firstRune) || unicode.Is(unicode.Hiragana, firstRune) || unicode.Is(unicode.Katakana, firstRune)
+			if !isBracket && !(isCJKStart && countCJKIdeographs(trimmedRest) >= 2) {
+				return s
+			}
+		}
+	} else if strings.Contains(match, ".") {
+		// Preserve decimal-like tokens such as "01.5" when no space follows the dot.
+		if !strings.HasSuffix(match, " ") && !strings.HasSuffix(match, "\t") {
+			firstRune := []rune(trimmedRest)[0]
+			if firstRune >= '0' && firstRune <= '9' {
+				return s
+			}
+		}
+	}
+	return rest
+}
+
+// trimStrayEdgeSquareBrackets removes unpaired leading/trailing square brackets
+// (or a single outer pair wrapping the entire string) while keeping valid embedded
+// bracket pairs such as "Fate/stay night [Heaven's Feel]" intact.
+func trimStrayEdgeSquareBrackets(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		if s == "" || !strings.ContainsAny(s, "[]【】") {
+			return s
+		}
+		runes := []rune(s)
+		n := len(runes)
+		pair := make([]int, n)
+		for i := range pair {
+			pair[i] = -1
+		}
+		type item struct {
+			idx   int
+			close rune
+		}
+		var stack []item
+		for i, r := range runes {
+			switch r {
+			case '[':
+				stack = append(stack, item{idx: i, close: ']'})
+			case '【':
+				stack = append(stack, item{idx: i, close: '】'})
+			case ']', '】':
+				for j := len(stack) - 1; j >= 0; j-- {
+					if stack[j].close == r {
+						pair[stack[j].idx] = i
+						pair[i] = stack[j].idx
+						stack = stack[:j]
+						break
+					}
+				}
+			}
+		}
+		if pair[0] == n-1 {
+			s = string(runes[1 : n-1])
+			continue
+		}
+		start, end := 0, n
+		for start < end {
+			r := runes[start]
+			if pair[start] == -1 && (r == '[' || r == ']' || r == '【' || r == '】') {
+				start++
+				continue
+			}
+			break
+		}
+		for end > start {
+			r := runes[end-1]
+			if pair[end-1] == -1 && (r == '[' || r == ']' || r == '【' || r == '】') {
+				end--
+				continue
+			}
+			break
+		}
+		if start == 0 && end == n {
+			return s
+		}
+		s = string(runes[start:end])
+	}
 }
 
 func stripUnclosedTail(s string) string {
@@ -720,7 +1123,7 @@ func cleanTitleSurface(s string) string {
 	s = strings.TrimSpace(s)
 	s = leadingDateRe.ReplaceAllString(s, "")
 	s = leadingOKRe.ReplaceAllString(s, "")
-	s = leadingZeroNumRe.ReplaceAllString(s, "")
+	s = stripLeadingZeroNumPrefix(s)
 	s = leadingSpacedNumRe.ReplaceAllString(s, "")
 	for {
 		loc := trailingVolRe.FindStringIndex(s)
@@ -736,7 +1139,9 @@ func cleanTitleSurface(s string) string {
 		}
 		s = next
 	}
-	s = strings.Trim(s, " \t\r\n-–—─+_·•・:：/\\|[]【】")
+	s = strings.Trim(s, " \t\r\n-–—─+_·•・:：/\\|")
+	s = trimStrayEdgeSquareBrackets(s)
+	s = strings.Trim(s, " \t\r\n-–—─+_·•・:：/\\|")
 	if strings.HasPrefix(s, "《") && strings.HasSuffix(s, "》") {
 		s = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "《"), "》"))
 	}

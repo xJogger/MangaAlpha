@@ -191,3 +191,185 @@ func TestStripUnclosedTailFaultTolerantBrackets(t *testing.T) {
 		t.Fatalf("ParseSeriesName truncated title after leading mismatched (C99]: %+v", p2)
 	}
 }
+
+func TestStructuredCatalogPrefixDualValveAndAdjacentParenAuthor(t *testing.T) {
+	t.Parallel()
+
+	t.Run("positive catalog prefix and adjacent paren author extraction", func(t *testing.T) {
+		p1 := ParseSeriesName("TCA0255[虚构星海][虚构青木][Vol.01末][东立]")
+		if len(p1.Candidates) == 0 || p1.Candidates[0] != "虚构星海" {
+			t.Fatalf("TCA0255 candidates = %v, want first '虚构星海'", p1.Candidates)
+		}
+		if !slices.Contains(p1.Authors, "虚构青木") {
+			t.Fatalf("TCA0255 authors = %v, want '虚构青木'", p1.Authors)
+		}
+		if slices.Contains(p1.Candidates, "TCA0255") || slices.Contains(p1.Authors, "TCA0255") {
+			t.Fatalf("typical catalog prefix TCA0255 leaked: candidates=%v authors=%v", p1.Candidates, p1.Authors)
+		}
+		if p1.Publisher != "东立" {
+			t.Fatalf("TCA0255 publisher = %q, want 东立", p1.Publisher)
+		}
+
+		// All strong catalog prefix morphologies with >=2 clean brackets strip cleanly.
+		for _, raw := range []string{
+			"TCA0246[虚构星海][虚构青木][东立]",
+			"B0012[虚构星海][虚构青木][角川]",
+			"M01[虚构星海][虚构青木][东立]",
+			"TC-008[虚构星海][虚构青木][东立]",
+			"TC-008-[虚构星海][虚构青木][东立]",
+			"ABC123[虚构星海][虚构青木][东立]",
+			"ABC-1234 [虚构星海][虚构青木][东立]",
+			"001[虚构星海][虚构青木][东立]",
+			"A[虚构星海][虚构青木][东立]",
+			"0123[虚构星海][虚构青木][东立]",
+			"2024[虚构星海][虚构青木][东立]",
+		} {
+			got := ParseSeriesName(raw)
+			if len(got.Candidates) == 0 || got.Candidates[0] != "虚构星海" {
+				t.Errorf("ParseSeriesName(%q).Candidates = %v, want first '虚构星海'", raw, got.Candidates)
+			}
+			if !slices.Contains(got.Authors, "虚构青木") {
+				t.Errorf("ParseSeriesName(%q).Authors = %v, want '虚构青木'", raw, got.Authors)
+			}
+		}
+
+		// Single bracket + adjacent valid (Author) + trailing bracket + catalog prefix:
+		// prefix stripped to Candidates tail (never Authors), adjacent (Author) extracted.
+		p2 := ParseSeriesName("CNA0137[虚构风铃](虚构白石)[Vol.01][角川]")
+		if len(p2.Candidates) == 0 || p2.Candidates[0] != "虚构风铃" {
+			t.Fatalf("CNA0137 candidates = %v, want first '虚构风铃'", p2.Candidates)
+		}
+		if p2.Candidates[len(p2.Candidates)-1] != "CNA0137" {
+			t.Fatalf("CNA0137 fallback prefix not preserved at Candidates tail: %v", p2.Candidates)
+		}
+		if !slices.Equal(p2.Authors, []string{"虚构白石"}) {
+			t.Fatalf("CNA0137 authors = %v, want [虚构白石]", p2.Authors)
+		}
+		if slices.Contains(p2.Candidates, "虚构白石") {
+			t.Fatalf("adjacent paren author leaked into Candidates: %v", p2.Candidates)
+		}
+		if p2.Publisher != "角川" {
+			t.Fatalf("CNA0137 publisher = %q, want 角川", p2.Publisher)
+		}
+
+		// Catalog prefix + single bracket + adjacent (Author) WITHOUT trailing bracket.
+		p2NoTail := ParseSeriesName("TCA0238[虚构风铃](虚构白石)")
+		if len(p2NoTail.Candidates) == 0 || p2NoTail.Candidates[0] != "虚构风铃" || p2NoTail.Candidates[len(p2NoTail.Candidates)-1] != "TCA0238" {
+			t.Fatalf("TCA0238 without trailing bracket candidates = %v", p2NoTail.Candidates)
+		}
+		if !slices.Equal(p2NoTail.Authors, []string{"虚构白石"}) {
+			t.Fatalf("TCA0238 without trailing bracket authors = %v, want [虚构白石]", p2NoTail.Authors)
+		}
+
+		// Single long >=4 CJK title bracket without adjacent paren author -> strip with fallback.
+		pLong := ParseSeriesName("TCA0238[虚构星海边境物语][Vol.01][东立]")
+		if len(pLong.Candidates) == 0 || pLong.Candidates[0] != "虚构星海边境物语" || pLong.Candidates[len(pLong.Candidates)-1] != "TCA0238" {
+			t.Fatalf("single long CJK bracket candidates = %v", pLong.Candidates)
+		}
+		if slices.Contains(pLong.Authors, "TCA0238") {
+			t.Fatalf("preserved prefix leaked into Authors: %v", pLong.Authors)
+		}
+
+		// No catalog prefix, single bracket + adjacent (Author) + trailing [Vol.01].
+		p3 := ParseSeriesName("[虚构物语](虚构作者)[Vol.01]")
+		if !slices.Equal(p3.Candidates, []string{"虚构物语"}) {
+			t.Fatalf("[虚构物语](虚构作者)[Vol.01] candidates = %v, want [虚构物语]", p3.Candidates)
+		}
+		if !slices.Equal(p3.Authors, []string{"虚构作者"}) {
+			t.Fatalf("[虚构物语](虚构作者)[Vol.01] authors = %v, want [虚构作者]", p3.Authors)
+		}
+
+		// Fullwidth parens adjacent author also works.
+		p3FW := ParseSeriesName("[虚构物语]（虚构作者）[Vol.01]")
+		if !slices.Equal(p3FW.Candidates, []string{"虚构物语"}) || !slices.Equal(p3FW.Authors, []string{"虚构作者"}) {
+			t.Fatalf("fullwidth adjacent author failed: %+v", p3FW)
+		}
+
+		// Mixed-case potential title prefix with >=2 brackets keeps prefix at Candidates tail, never Authors.
+		pMixed := ParseSeriesName("Area123[虚构星海][虚构青木][东立]")
+		if len(pMixed.Candidates) == 0 || pMixed.Candidates[0] != "虚构星海" || pMixed.Candidates[len(pMixed.Candidates)-1] != "Area123" {
+			t.Fatalf("Area123 candidates = %v, want first '虚构星海' and tail 'Area123'", pMixed.Candidates)
+		}
+		if slices.Contains(pMixed.Authors, "Area123") {
+			t.Fatalf("Area123 leaked into Authors: %v", pMixed.Authors)
+		}
+	})
+
+	t.Run("anti-examples zero false stripping and immune real titles", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw        string
+			wantTitle  string
+			wantAuthor string
+			wantPub    string
+		}{
+			{"AKB0048[虚构森田][角川]", "AKB0048", "虚构森田", "角川"},
+			{"AKB0048[虚构森田][Vol.01][角川]", "AKB0048", "虚构森田", "角川"},
+			{"AKB0048[01][虚构森田]", "AKB0048", "虚构森田", ""},
+			{"GTO[虚构藤田]", "GTO", "虚构藤田", ""},
+			{"AKIRA[虚构大友]", "AKIRA", "虚构大友", ""},
+			{"ONE PIECE[虚构尾田]", "ONE PIECE", "虚构尾田", ""},
+			{"SPY×FAMILY[虚构远藤]", "SPY×FAMILY", "虚构远藤", ""},
+			{"Dr.STONE[虚构稻垣]", "Dr.STONE", "虚构稻垣", ""},
+			{"20世纪少年[虚构浦泽]", "20世纪少年", "虚构浦泽", ""},
+			{"3月のライオン[虚构羽海野]", "3月のライオン", "虚构羽海野", ""},
+			{"86[虚构安里]", "86", "虚构安里", ""},
+			{"H2[虚构安达]", "H2", "虚构安达", ""},
+			{"K2[虚构真船]", "K2", "虚构真船", ""},
+			{"C3[虚构水濑]", "C3", "虚构水濑", ""},
+			{"W3[虚构手冢]", "W3", "虚构手冢", ""},
+			{"U19[虚构木村]", "U19", "虚构木村", ""},
+			{"G13[虚构斋藤]", "G13", "虚构斋藤", ""},
+			{"R-15[虚构伏见]", "R-15", "虚构伏见", ""},
+			{"AKB49[虚构宫岛]", "AKB49", "虚构宫岛", ""},
+			{"Area88[虚构新谷]", "Area88", "虚构新谷", ""},
+			{"91Days[虚构作者]", "91Days", "虚构作者", ""},
+			{"3x3 EYES[虚构高田]", "3x3 EYES", "虚构高田", ""},
+			{"X[CLAMP]", "X", "CLAMP", ""},
+			{"X[CLAMP][角川][18未]", "X", "CLAMP", "角川"},
+			{"07-GHOST[虚构雨宫]", "07-GHOST", "虚构雨宫", ""},
+			{"1984[虚构乔治][角川]", "1984", "虚构乔治", "角川"},
+		} {
+			got := ParseSeriesName(tc.raw)
+			if len(got.Candidates) == 0 || got.Candidates[0] != tc.wantTitle {
+				t.Errorf("ParseSeriesName(%q).Candidates = %v, want first %q", tc.raw, got.Candidates, tc.wantTitle)
+			}
+			if !slices.Contains(got.Authors, tc.wantAuthor) {
+				t.Errorf("ParseSeriesName(%q).Authors = %v, want %q", tc.raw, got.Authors, tc.wantAuthor)
+			}
+			if tc.wantPub != "" && got.Publisher != tc.wantPub {
+				t.Errorf("ParseSeriesName(%q).Publisher = %q, want %q", tc.raw, got.Publisher, tc.wantPub)
+			}
+		}
+	})
+
+	t.Run("P1-4a rejects in-bracket alias, trailing standalone IP paren, and non-author parens", func(t *testing.T) {
+		// Parenthesized alias INSIDE square brackets must stay in Candidates and NEVER enter Authors.
+		pAlias := ParseSeriesName("[虚构海贼 (虚构航海)][东立]")
+		if !slices.Contains(pAlias.Candidates, "虚构海贼") || !slices.Contains(pAlias.Candidates, "虚构航海") {
+			t.Fatalf("in-bracket alias candidates = %v", pAlias.Candidates)
+		}
+		if slices.Contains(pAlias.Authors, "虚构航海") {
+			t.Fatalf("in-bracket alias 虚构航海 leaked into Authors: %v", pAlias.Authors)
+		}
+
+		// Trailing standalone paren without following square bracket or catalog prefix must NEVER enter Authors.
+		pParody := ParseSeriesName("[虚构短篇] (虚构原作IP)")
+		if slices.Contains(pParody.Authors, "虚构原作IP") {
+			t.Fatalf("trailing standalone parody paren leaked into Authors: %v", pParody.Authors)
+		}
+		if slices.Contains(pParody.Candidates, "虚构原作IP") {
+			t.Fatalf("trailing standalone parody paren leaked into Candidates: %v", pParody.Candidates)
+		}
+
+		// Non-author parens (noise, publisher, edition, part/spinoff, numeric/year, event) must NEVER enter Authors.
+		for _, nonAuthor := range []string{
+			"第一部", "外传", "番外", "前传", "续篇", "完全版", "东立", "DL版", "2024", "C103", "轻小说", "原创",
+		} {
+			raw := "[虚构物语](" + nonAuthor + ")[Vol.01]"
+			got := ParseSeriesName(raw)
+			if slices.Contains(got.Authors, nonAuthor) {
+				t.Errorf("non-author paren %q in %q leaked into Authors: %v", nonAuthor, raw, got.Authors)
+			}
+		}
+	})
+}

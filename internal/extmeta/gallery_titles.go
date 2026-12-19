@@ -307,11 +307,17 @@ func enrichGalleryPartsWithMicro(raw string) (microGalleryParts, bool) {
 	if cleaned == "" {
 		return microGalleryParts{}, false
 	}
+	if strippedCatalog, _, ok := bangumi.StripStructuredCatalogPrefix(cleaned); ok {
+		cleaned = strippedCatalog
+	}
 	res := eng.ParseFilename(cleaned)
 	var out microGalleryParts
 	cleanMicroTitle := func(rawTitle string) (string, bool) {
+		if bangumi.HasCrossingBrackets(rawTitle) {
+			return "", false
+		}
 		t := stripUnpairedEdgeBrackets(rawTitle)
-		if t == "" || bangumi.IsNoiseBracket(t) || bangumi.IsNoiseBracketFragment(cleaned, t) || isGalleryTwoDigitDate(t) {
+		if t == "" || bangumi.HasUnbalancedOrCrossingBrackets(t) || bangumi.IsNoiseBracket(t) || bangumi.IsNoiseBracketFragment(cleaned, t) || isGalleryTwoDigitDate(t) {
 			return "", false
 		}
 		if _, pure := classifyReleaseModifier(t); pure {
@@ -320,8 +326,11 @@ func enrichGalleryPartsWithMicro(raw string) (microGalleryParts, bool) {
 		return t, true
 	}
 	cleanMicroCreator := func(rawCreator string) (string, bool) {
+		if bangumi.HasCrossingBrackets(rawCreator) {
+			return "", false
+		}
 		a := stripUnpairedEdgeBrackets(rawCreator)
-		if a == "" || bangumi.IsNoiseBracketFragment(cleaned, a) || isGalleryTwoDigitDate(a) {
+		if a == "" || bangumi.HasUnbalancedOrCrossingBrackets(a) || bangumi.IsNoiseBracketFragment(cleaned, a) || isGalleryTwoDigitDate(a) {
 			return "", false
 		}
 		if _, pure := classifyReleaseModifier(a); pure {
@@ -351,14 +360,20 @@ func enrichGalleryPartsWithMicro(raw string) (microGalleryParts, bool) {
 	}
 	if len(res.Parodies) > 0 {
 		outsideSquare := gallerySquareBracketRe.ReplaceAllString(cleaned, " ")
+		outsideNoParens := strings.TrimSpace(galleryParenGroupRe.ReplaceAllString(outsideSquare, " "))
 		var parenInners []string
-		for _, m := range galleryParenGroupRe.FindAllStringSubmatch(outsideSquare, -1) {
-			if inner := firstNonEmpty(m[1], m[2]); inner != "" && !slices.Contains(parenInners, inner) {
-				parenInners = append(parenInners, inner)
+		if cjk.ExactTitleKey(outsideNoParens) != "" {
+			for _, m := range galleryParenGroupRe.FindAllStringSubmatch(outsideSquare, -1) {
+				if inner := firstNonEmpty(m[1], m[2]); inner != "" && !slices.Contains(parenInners, inner) {
+					parenInners = append(parenInners, inner)
+				}
 			}
 		}
 		if len(parenInners) > 0 {
 			for _, p := range res.Parodies {
+				if bangumi.HasUnbalancedOrCrossingBrackets(p) {
+					continue
+				}
 				p = strings.TrimSpace(p)
 				if p == "" || isGalleryNoiseParen(p) || isMicroMagazineIssueToken(p) || galleryTitleEvent.MatchString("("+p+")") {
 					continue

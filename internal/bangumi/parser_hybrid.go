@@ -3,6 +3,7 @@ package bangumi
 import (
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 var (
@@ -70,6 +71,9 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 	if hadLeadingSortLetter {
 		cleanRaw = strippedSortRaw
 	}
+	if strippedCatalog, _, ok := stripStructuredCatalogPrefix(cleanRaw); ok {
+		cleanRaw = strippedCatalog
+	}
 	fullIssue, hasFullIssue := ExtractMagazineIssue(cleanRaw)
 
 	micro := engine.ParseFilename(cleanRaw)
@@ -82,6 +86,9 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 		var frontTitles []string
 		var deferredTitles []string
 		for _, rawTitle := range micro.Titles {
+			if hasUnbalancedOrCrossingBrackets(rawTitle) {
+				continue
+			}
 			cleaned := cleanMicroTitleCandidate(rawTitle)
 			if cleaned == "" {
 				continue
@@ -146,6 +153,9 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 			merged = appendUniqueText(merged, t)
 		}
 		for _, rawAlt := range micro.AltTitles {
+			if hasUnbalancedOrCrossingBrackets(rawAlt) {
+				continue
+			}
 			cleaned := cleanMicroTitleCandidate(rawAlt)
 			if cleaned == "" {
 				continue
@@ -175,6 +185,9 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 	// and fragments sliced out of noise brackets (e.g. "[無修正]" -> "修正")
 	// so non-creator credits never cause false authorConflict in Bangumi/extmeta matching.
 	for _, rawAuthor := range micro.Authors {
+		if hasUnbalancedOrCrossingBrackets(rawAuthor) {
+			continue
+		}
 		for _, a := range splitMicroAuthorSpan(ToSimplified(rawAuthor)) {
 			trimmedA := strings.TrimSpace(a)
 			if trimmedA == "" || microPureDateOrNumericAuthorRe.MatchString(trimmedA) || isNoiseBracket(trimmedA) {
@@ -265,11 +278,92 @@ func isFragmentOfNoiseBracket(author string, noiseKeys []string, nonNoiseSurface
 		return false
 	}
 	for _, nk := range noiseKeys {
-		if ak == nk || (len([]rune(ak)) >= 2 && strings.Contains(nk, ak)) {
+		if ak == nk || strings.Contains(nk, ak) {
 			return true
 		}
 	}
 	return false
+}
+
+// HasCrossingBrackets exports hasCrossingBrackets for sidecar micro-span sanitizers.
+func HasCrossingBrackets(span string) bool {
+	return hasCrossingBrackets(span)
+}
+
+// HasUnbalancedOrCrossingBrackets exports hasUnbalancedOrCrossingBrackets for
+// sidecar micro-span sanitizers.
+func HasUnbalancedOrCrossingBrackets(span string) bool {
+	return hasUnbalancedOrCrossingBrackets(span)
+}
+
+// hasCrossingBrackets reports whether a single Head A span crosses from one
+// bracket group into another (e.g. "][", "】【", "】 [", "](", "】（", ")[").
+func hasCrossingBrackets(span string) bool {
+	if !strings.ContainsAny(span, "]】］)）") {
+		return false
+	}
+	runes := []rune(span)
+	for i := 0; i < len(runes); i++ {
+		switch runes[i] {
+		case ']', '】', '］':
+			j := i + 1
+			for j < len(runes) && unicode.IsSpace(runes[j]) {
+				j++
+			}
+			if j < len(runes) {
+				switch runes[j] {
+				case '[', '【', '［', '(', '（':
+					return true
+				}
+			}
+		case ')', '）':
+			if i+1 < len(runes) {
+				switch runes[i+1] {
+				case '[', '【', '［':
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// hasUnbalancedOrCrossingBrackets checks whether a single span contains
+// cross-bracket sequences or unbalanced/misnested square or round brackets
+// (including negative depth such as "]...["), independent of the outer filename.
+// Valid balanced embedded-bracket titles such as "Fate/stay night [Heaven's Feel]"
+// return false.
+func hasUnbalancedOrCrossingBrackets(span string) bool {
+	if span == "" {
+		return false
+	}
+	if hasCrossingBrackets(span) {
+		return true
+	}
+	if !strings.ContainsAny(span, "[【［]】］(（)）") {
+		return false
+	}
+	var stack []rune
+	for _, r := range span {
+		switch r {
+		case '[':
+			stack = append(stack, ']')
+		case '【':
+			stack = append(stack, '】')
+		case '［':
+			stack = append(stack, '］')
+		case '(':
+			stack = append(stack, ')')
+		case '（':
+			stack = append(stack, '）')
+		case ']', '】', '］', ')', '）':
+			if len(stack) == 0 || stack[len(stack)-1] != r {
+				return true
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	return len(stack) != 0
 }
 
 // collectPostPublisherBracketKeys returns normalized keys of bracket tokens

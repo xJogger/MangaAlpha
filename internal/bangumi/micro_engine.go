@@ -1083,6 +1083,9 @@ func (e *MicroEngine) ParseFilename(text string) MicroParseResult {
 		case spanKindAlt:
 			res.AltTitles = appendUniqueText(res.AltTitles, seg)
 		case spanKindAuthor:
+			if hasCrossingBrackets(seg) {
+				return
+			}
 			for _, a := range splitMicroAuthorSpan(seg) {
 				res.Authors = appendUniqueText(res.Authors, a)
 			}

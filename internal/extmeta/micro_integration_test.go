@@ -367,4 +367,89 @@ func TestBuildSidecarSearchPlanWithMicroEngineEnrichment(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("structured catalog prefix stripping and cross-bracket guard in enrichGalleryPartsWithMicro", func(t *testing.T) {
+		// 1. Synthetic Head A emitting dirty cross-bracket title/author + single-rune noise "鴿"
+		//    must be 100% dropped while clean title/author and Fate/stay night [Heaven's Feel] survive.
+		dirtyTags := map[rune]int{}
+		for _, r := range "虚构星海][虚构青木" {
+			dirtyTags[r] = bangumi.MicroTagBTitle
+		}
+		for _, r := range "鴿" {
+			dirtyTags[r] = bangumi.MicroTagBAlt
+		}
+		for _, r := range "东立][虚构组" {
+			dirtyTags[r] = bangumi.MicroTagPubCircle
+		}
+		engDirty := buildExtMetaTestMicroEngine(t, dirtyTags)
+		defer bangumi.SetDefaultMicroEngineForTest(engDirty)()
+
+		rawDirty := "TCA0255[虚构星海][虚构青木][Vol.01-Vol.02鴿][东立][虚构组]"
+		mp, _ := enrichGalleryPartsWithMicro(rawDirty)
+		for _, v := range append(append(append([]string{}, mp.titles...), mp.altTitles...), mp.authors...) {
+			if bangumi.HasUnbalancedOrCrossingBrackets(v) || v == "鴿" || v == "鸽" {
+				t.Fatalf("dirty cross-bracket or noise fragment %q leaked in extmeta micro: %+v", v, mp)
+			}
+		}
+
+		// 2. Valid balanced embedded-bracket title "Fate/stay night [Heaven's Feel]" survives intact.
+		fateTags := map[rune]int{}
+		for _, r := range "Fate/stay night [Heaven's Feel]" {
+			fateTags[r] = bangumi.MicroTagBTitle
+		}
+		engFate := buildExtMetaTestMicroEngine(t, fateTags)
+		defer bangumi.SetDefaultMicroEngineForTest(engFate)()
+		mpFate, ok := enrichGalleryPartsWithMicro("Fate/stay night [Heaven's Feel] (角川)")
+		if !ok || !slices.Contains(mpFate.titles, "Fate/stay night [Heaven's Feel]") {
+			t.Fatalf("valid embedded-bracket title lost in enrichGalleryPartsWithMicro: ok=%v mp=%+v", ok, mpFate)
+		}
+	})
+
+	t.Run("real DefaultMicroEngine sidecar plan for catalog prefixes and anti-examples", func(t *testing.T) {
+		// Positive cases through buildSidecarSearchPlan with real embedded MicroEngine
+		plan1 := buildSidecarSearchPlan([]string{"TCA0255[虚构星海][虚构青木][Vol.01末][东立]"}, nil, true, nil)
+		if !slices.Contains(plan1.primaryCoreKeys, cjk.ExactTitleKey("虚构星海")) {
+			t.Fatalf("TCA0255 sidecar primaryCoreKeys missing 虚构星海: %v", plan1.primaryCoreKeys)
+		}
+		if !slices.Contains(plan1.authorKeys, cjk.ExactTitleKey("虚构青木")) {
+			t.Fatalf("TCA0255 sidecar authorKeys missing 虚构青木: %v", plan1.authorKeys)
+		}
+		if slices.Contains(plan1.primaryCoreKeys, cjk.ExactTitleKey("末")) {
+			t.Fatalf("single-rune noise 末 leaked into primaryCoreKeys: %v", plan1.primaryCoreKeys)
+		}
+
+		plan2 := buildSidecarSearchPlan([]string{"CNA0137[虚构风铃](虚构白石)[Vol.01][角川]"}, nil, true, nil)
+		if !slices.Contains(plan2.primaryCoreKeys, cjk.ExactTitleKey("虚构风铃")) {
+			t.Fatalf("CNA0137 sidecar primaryCoreKeys missing 虚构风铃: %v", plan2.primaryCoreKeys)
+		}
+		if !slices.Contains(plan2.authorKeys, cjk.ExactTitleKey("虚构白石")) {
+			t.Fatalf("CNA0137 sidecar authorKeys missing 虚构白石: %v", plan2.authorKeys)
+		}
+		if slices.Contains(plan2.parenContextKeys, cjk.ExactTitleKey("虚构白石")) {
+			t.Fatalf("CNA0137 adjacent author falsely entered parenContextKeys: %v", plan2.parenContextKeys)
+		}
+
+		plan3 := buildSidecarSearchPlan([]string{"[虚构物语](虚构作者)[Vol.01]"}, nil, true, nil)
+		if !slices.Contains(plan3.primaryCoreKeys, cjk.ExactTitleKey("虚构物语")) {
+			t.Fatalf("[虚构物语](虚构作者)[Vol.01] sidecar primaryCoreKeys missing 虚构物语: %v", plan3.primaryCoreKeys)
+		}
+		if !slices.Contains(plan3.authorKeys, cjk.ExactTitleKey("虚构作者")) {
+			t.Fatalf("[虚构物语](虚构作者)[Vol.01] sidecar authorKeys missing 虚构作者: %v", plan3.authorKeys)
+		}
+
+		// Anti-examples preserve intact titles in sidecar plan
+		for _, tc := range []struct {
+			raw       string
+			wantTitle string
+		}{
+			{"AKB0048[虚构森田][角川]", "AKB0048"},
+			{"X[CLAMP]", "X"},
+			{"07-GHOST[虚构雨宫]", "07-GHOST"},
+		} {
+			plan := buildSidecarSearchPlan([]string{tc.raw}, nil, true, nil)
+			if !slices.Contains(plan.primaryCoreKeys, cjk.ExactTitleKey(tc.wantTitle)) {
+				t.Errorf("buildSidecarSearchPlan(%q) lost primaryCoreKey %q: %v", tc.raw, tc.wantTitle, plan.primaryCoreKeys)
+			}
+		}
+	})
 }

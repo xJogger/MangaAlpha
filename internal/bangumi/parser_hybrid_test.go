@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
 func TestParseSeriesHybridNilEngineIdenticalToBaseline(t *testing.T) {
@@ -286,6 +288,297 @@ func TestParseSeriesHybridRealWorldBoundaryGuards(t *testing.T) {
 		}
 		if !slices.Contains(got.Candidates[:len(base.Candidates)], longTitle) {
 			t.Fatalf("expected full untruncated title in leading baseline candidates: %v", got.Candidates)
+		}
+	})
+}
+
+func TestHeadACrossBracketGuardsAndNoiseSingleRuneFragments(t *testing.T) {
+	t.Run("hasUnbalancedOrCrossingBrackets unit matrix", func(t *testing.T) {
+		blocked := []string{
+			"虚构星海][虚构青木",
+			"[虚构星海][虚构青木]",
+			"[虚构星海] [虚构青木]",
+			"【虚构星海】[虚构青木]",
+			"[虚构星海]【虚构青木】",
+			"【虚构星海】【虚构青木】",
+			"虚构风铃](虚构白石",
+			"[虚构风铃](虚构白石)",
+			"【虚构风铃】（虚构白石）",
+			"(虚构白石)[Vol.01]",
+			"虚构星海]中间[虚构青木",
+			"TCA0255[虚构星海",
+			"虚构星海]",
+			"[虚构星海】",
+			"虚构风铃 (虚构白石",
+			"虚构白石)",
+		}
+		for _, s := range blocked {
+			if !hasUnbalancedOrCrossingBrackets(s) {
+				t.Errorf("hasUnbalancedOrCrossingBrackets(%q) = false, want true", s)
+			}
+		}
+
+		allowed := []string{
+			"Fate/stay night [Heaven's Feel]",
+			"[前篇] 苍穹物语",
+			"苍穹物语 (前篇)",
+			"虚构星海",
+			"[星光社 (青空)]",
+		}
+		for _, s := range allowed {
+			if hasUnbalancedOrCrossingBrackets(s) {
+				t.Errorf("hasUnbalancedOrCrossingBrackets(%q) = true, want false", s)
+			}
+		}
+	})
+
+	t.Run("synthetic Head A dirty cross-bracket Titles, AltTitles, and Authors are 100% blocked while Fate/stay night [Heaven's Feel] survives", func(t *testing.T) {
+		// 1. Force Head A to tag crossing title "虚构星海][虚构青木" and crossing author "虚构青木][东立"
+		//    plus single-rune noise fragment "末" from [Vol.01末].
+		runeTags := map[rune]int{}
+		for _, r := range "虚构星海][虚构青木" {
+			runeTags[r] = MicroTagBTitle
+		}
+		for _, r := range "末" {
+			runeTags[r] = MicroTagBAlt
+		}
+		engDirtyTitle := buildDeterministicTaggingMASM(t, 64, runeTags)
+
+		raw := "TCA0255[虚构星海][虚构青木][Vol.01末][东立]"
+		got := ParseSeriesHybridWithEngine(engDirtyTitle, raw, "")
+		for _, c := range got.Candidates {
+			if strings.ContainsAny(c, "[]【】") || c == "末" {
+				t.Fatalf("dirty cross-bracket or single-rune noise title leaked into Candidates: %v", got.Candidates)
+			}
+		}
+		if len(got.Candidates) == 0 || got.Candidates[0] != "虚构星海" {
+			t.Fatalf("expected clean primary candidate 虚构星海, got %v", got.Candidates)
+		}
+
+		// 2. Force Head A to emit dirty cross-bracket Author span "虚构白石)[Vol.01]" and "虚构风铃](虚构白石".
+		authorTags := map[rune]int{}
+		for _, r := range "虚构风铃](虚构白石" {
+			authorTags[r] = MicroTagBAuthor
+		}
+		engDirtyAuthor := buildDeterministicTaggingMASM(t, 64, authorTags)
+		rawParen := "CNA0137[虚构风铃](虚构白石)[Vol.01][角川]"
+		gotParen := ParseSeriesHybridWithEngine(engDirtyAuthor, rawParen, "")
+		for _, a := range gotParen.Authors {
+			if strings.ContainsAny(a, "[]【】()") {
+				t.Fatalf("dirty cross-bracket author leaked into Authors: %v", gotParen.Authors)
+			}
+		}
+		if !slices.Equal(gotParen.Authors, []string{"虚构白石"}) {
+			t.Fatalf("expected clean P1-4a author [虚构白石], got %v", gotParen.Authors)
+		}
+
+		// 2b. Force Head A to emit balanced-looking crossing Author span "[虚构风铃](虚构白石)"
+		//     which would otherwise lose "(虚构白石)" inside splitMicroAuthorSpan and leak "[虚构风铃]".
+		balancedCrossAuthorTags := map[rune]int{}
+		for _, r := range "[虚构风铃](虚构白石)" {
+			balancedCrossAuthorTags[r] = MicroTagBAuthor
+		}
+		engBalancedCrossAuthor := buildDeterministicTaggingMASM(t, 64, balancedCrossAuthorTags)
+		gotBalancedCross := ParseSeriesHybridWithEngine(engBalancedCrossAuthor, rawParen, "")
+		if !slices.Equal(gotBalancedCross.Authors, []string{"虚构白石"}) {
+			t.Fatalf("crossing author span [虚构风铃](虚构白石) leaked into Authors: %v", gotBalancedCross.Authors)
+		}
+
+		// 3. Single-rune noise fragments from [Vol.01末] ("末") and [Vol.01-Vol.02鴿] ("鴿") are blocked
+		//    unless they also appear on the non-noise surface.
+		if !IsNoiseBracketFragment("[虚构星海][虚构青木][Vol.01末][东立]", "末") {
+			t.Fatal("expected single-rune noise fragment 末 from [Vol.01末] to be blocked")
+		}
+		if !IsNoiseBracketFragment("[虚构星海][虚构青木][Vol.01-Vol.02鴿][东立]", "鴿") {
+			t.Fatal("expected single-rune noise fragment 鴿 from [Vol.01-Vol.02鴿] to be blocked")
+		}
+		if IsNoiseBracketFragment("[末][Vol.01末]", "末") {
+			t.Fatal("expected real single-rune title 末 appearing outside noise brackets to be preserved")
+		}
+
+		// 4. Valid balanced embedded-bracket title "Fate/stay night [Heaven's Feel]" survives intact!
+		fateTags := map[rune]int{}
+		for _, r := range "Fate/stay night [Heaven's Feel]" {
+			fateTags[r] = MicroTagBTitle
+		}
+		engFate := buildDeterministicTaggingMASM(t, 64, fateTags)
+		gotFate := ParseSeriesHybridWithEngine(engFate, "Fate/stay night [Heaven's Feel] (虚构作者) [角川]", "")
+		if !slices.Contains(gotFate.Candidates, "Fate/stay night [Heaven's Feel]") {
+			t.Fatalf("valid embedded-bracket title Fate/stay night [Heaven's Feel] lost: %v", gotFate.Candidates)
+		}
+	})
+
+	t.Run("real embedded DefaultMicroEngine end-to-end CP-3 matrix", func(t *testing.T) {
+		eng := DefaultMicroEngine()
+		if eng == nil {
+			t.Fatal("expected embedded DefaultMicroEngine to be non-nil")
+		}
+
+		// Positive cases with real Head A
+		p1 := ParseSeriesHybridWithEngine(eng, "TCA0255[虚构星海][虚构青木][Vol.01末][东立]", "")
+		if !slices.Contains(p1.Candidates, "虚构星海") || !slices.Contains(p1.Authors, "虚构青木") {
+			t.Fatalf("real hybrid TCA0255 failed: %+v", p1)
+		}
+		for _, c := range p1.Candidates {
+			if hasUnbalancedOrCrossingBrackets(c) || c == "末" || c == "TCA0255" {
+				t.Fatalf("real hybrid TCA0255 dirty candidate %q in %v", c, p1.Candidates)
+			}
+		}
+		for _, a := range p1.Authors {
+			if hasUnbalancedOrCrossingBrackets(a) || a == "末" || a == "TCA0255" {
+				t.Fatalf("real hybrid TCA0255 dirty author %q in %v", a, p1.Authors)
+			}
+		}
+
+		p2 := ParseSeriesHybridWithEngine(eng, "CNA0137[虚构风铃](虚构白石)[Vol.01][角川]", "")
+		if len(p2.Candidates) == 0 || p2.Candidates[0] != "虚构风铃" || !slices.Contains(p2.Authors, "虚构白石") {
+			t.Fatalf("real hybrid CNA0137 failed: %+v", p2)
+		}
+		for _, c := range p2.Candidates {
+			if hasUnbalancedOrCrossingBrackets(c) {
+				t.Fatalf("real hybrid CNA0137 dirty candidate %q in %v", c, p2.Candidates)
+			}
+		}
+		for _, a := range p2.Authors {
+			if hasUnbalancedOrCrossingBrackets(a) || a == "CNA0137" {
+				t.Fatalf("real hybrid CNA0137 dirty author %q in %v", a, p2.Authors)
+			}
+		}
+
+		p3 := ParseSeriesHybridWithEngine(eng, "[虚构物语](虚构作者)[Vol.01]", "")
+		if len(p3.Candidates) == 0 || p3.Candidates[0] != "虚构物语" || !slices.Contains(p3.Authors, "虚构作者") {
+			t.Fatalf("real hybrid [虚构物语](虚构作者)[Vol.01] failed: %+v", p3)
+		}
+
+		// Anti-examples with real Head A
+		for _, tc := range []struct {
+			raw        string
+			wantTitle  string
+			wantAuthor string
+		}{
+			{"AKB0048[虚构森田][角川]", "AKB0048", "虚构森田"},
+			{"GTO[虚构藤田]", "GTO", "虚构藤田"},
+			{"20世纪少年[虚构浦泽]", "20世纪少年", "虚构浦泽"},
+			{"86[虚构安里]", "86", "虚构安里"},
+			{"3x3 EYES[虚构高田]", "3x3 EYES", "虚构高田"},
+			{"X[CLAMP]", "X", "CLAMP"},
+			{"07-GHOST[虚构雨宫]", "07-GHOST", "虚构雨宫"},
+		} {
+			got := ParseSeriesHybridWithEngine(eng, tc.raw, "")
+			if !slices.Contains(got.Candidates, tc.wantTitle) {
+				t.Errorf("real hybrid(%q) lost title %q: candidates=%v", tc.raw, tc.wantTitle, got.Candidates)
+			}
+			if !slices.Contains(got.Authors, tc.wantAuthor) {
+				t.Errorf("real hybrid(%q) lost author %q: authors=%v", tc.raw, tc.wantAuthor, got.Authors)
+			}
+			for _, c := range got.Candidates {
+				if hasUnbalancedOrCrossingBrackets(c) {
+					t.Errorf("real hybrid(%q) dirty candidate %q in %v", tc.raw, c, got.Candidates)
+				}
+			}
+			for _, a := range got.Authors {
+				if hasUnbalancedOrCrossingBrackets(a) {
+					t.Errorf("real hybrid(%q) dirty author %q in %v", tc.raw, a, got.Authors)
+				}
+			}
+		}
+
+		pAlias := ParseSeriesHybridWithEngine(eng, "[虚构海贼 (虚构航海)][东立]", "")
+		if slices.Contains(pAlias.Authors, "虚构航海") {
+			t.Fatalf("real hybrid in-bracket alias leaked into Authors: %+v", pAlias)
+		}
+		pParody := ParseSeriesHybridWithEngine(eng, "[虚构短篇] (虚构原作IP)", "")
+		if slices.Contains(pParody.Authors, "虚构原作IP") {
+			t.Fatalf("real hybrid trailing standalone paren leaked into Authors: %+v", pParody)
+		}
+
+		// End-to-end EvaluateOfflineMatch with real embedded DefaultMicroEngine:
+		// verifies high-confidence matching for catalog prefixes, adjacent paren authors,
+		// anti-examples, and zero false authorConflict from in-bracket aliases / trailing IP parens.
+		for _, tc := range []struct {
+			raw    string
+			cand   SubjectCandidate
+			minCnf float64
+		}{
+			{
+				raw: "TCA0255[虚构星海][虚构青木][Vol.01末][东立]",
+				cand: SubjectCandidate{
+					ID: 95001, Platform: PlatformComic, IsSeries: true,
+					Name: "虚构星海", NameCN: "虚构星海", Publisher: "东立",
+					Authors: []database.Author{{Name: "虚构青木"}},
+				},
+				minCnf: 0.90,
+			},
+			{
+				raw: "CNA0137[虚构风铃](虚构白石)[Vol.01][角川]",
+				cand: SubjectCandidate{
+					ID: 95002, Platform: PlatformComic, IsSeries: true,
+					Name: "虚构风铃", NameCN: "虚构风铃", Publisher: "角川",
+					Authors: []database.Author{{Name: "虚构白石"}},
+				},
+				minCnf: 0.90,
+			},
+			{
+				raw: "[虚构物语](虚构作者)[Vol.01]",
+				cand: SubjectCandidate{
+					ID: 95003, Platform: PlatformComic, IsSeries: true,
+					Name: "虚构物语", NameCN: "虚构物语",
+					Authors: []database.Author{{Name: "虚构作者"}},
+				},
+				minCnf: 0.90,
+			},
+			{
+				raw: "AKB0048[虚构森田][角川]",
+				cand: SubjectCandidate{
+					ID: 95004, Platform: PlatformComic, IsSeries: true,
+					Name: "AKB0048", NameCN: "AKB0048", Publisher: "角川",
+					Authors: []database.Author{{Name: "虚构森田"}},
+				},
+				minCnf: 0.90,
+			},
+			{
+				raw: "X[CLAMP]",
+				cand: SubjectCandidate{
+					ID: 95005, Platform: PlatformComic, IsSeries: true,
+					Name: "X", NameCN: "X",
+					Authors: []database.Author{{Name: "CLAMP"}},
+				},
+				minCnf: 0.90,
+			},
+			{
+				raw: "07-GHOST[虚构雨宫]",
+				cand: SubjectCandidate{
+					ID: 95006, Platform: PlatformComic, IsSeries: true,
+					Name: "07-GHOST", NameCN: "07-GHOST",
+					Authors: []database.Author{{Name: "虚构雨宫"}},
+				},
+				minCnf: 0.90,
+			},
+			{
+				raw: "[虚构海贼 (虚构航海)][东立]",
+				cand: SubjectCandidate{
+					ID: 95007, Platform: PlatformComic, IsSeries: true,
+					Name: "虚构海贼", NameCN: "虚构海贼", Publisher: "东立",
+					Authors: []database.Author{{Name: "虚构原作者"}},
+				},
+				minCnf: AutoMatchMinConfidence,
+			},
+			{
+				raw: "[虚构短篇] (虚构原作IP)",
+				cand: SubjectCandidate{
+					ID: 95008, Platform: PlatformComic, IsSeries: true,
+					Name: "虚构短篇", NameCN: "虚构短篇",
+					Authors: []database.Author{{Name: "虚构原作者"}},
+				},
+				minCnf: AutoMatchMinConfidence,
+			},
+		} {
+			q := ParseSeriesHybridWithEngine(eng, tc.raw, "")
+			out := EvaluateOfflineMatch(tc.raw, q, []SearchHit{{Candidate: tc.cand, RecallTier: RecallTierExact}}, false, SeriesVolumeProbe{}, nil, eng)
+			if out.Decision != MatchDecisionMatched || out.Metadata.SubjectID != tc.cand.ID || out.BestConfidence < tc.minCnf {
+				t.Errorf("EvaluateOfflineMatch(%q) = decision=%s id=%d conf=%.3f, want matched id=%d conf>=%.2f (q=%+v)",
+					tc.raw, out.Decision, out.Metadata.SubjectID, out.BestConfidence, tc.cand.ID, tc.minCnf, q)
+			}
 		}
 	})
 }
