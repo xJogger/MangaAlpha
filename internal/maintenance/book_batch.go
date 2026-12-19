@@ -226,12 +226,21 @@ func (m *Manager) batchBookComicInfo(ctx context.Context, book database.Book, op
 		status == archive.ComicInfoSkippedEncrypted {
 		return parsed, nil
 	}
-	if status == archive.ComicInfoSkippedUnsupported {
-		if archive.IsPDF(book.Name) {
-			// The cover is optional even when ComicInfo is unsupported. Keep
-			// the ComicInfo result counted as skipped after a successful cover.
-			_, err = m.batchPageOne(ctx, book, false)
-		}
+	isUnsupported := status == archive.ComicInfoSkippedUnsupported
+	if isUnsupported && !archive.IsPDF(book.Name) {
+		return parsed, nil
+	}
+	hasCover, cErr := m.thumbs.HasBookMetadataCover(ctx, book)
+	if cErr != nil {
+		return parsed, cErr
+	}
+	if hasCover {
+		return parsed, nil
+	}
+	if isUnsupported {
+		// The cover is optional even when ComicInfo is unsupported. Keep
+		// the ComicInfo result counted as skipped after a successful cover.
+		_, err = m.batchPageOne(ctx, book, false)
 		return parsed, err
 	}
 	generated, pageErr := m.batchPageOne(ctx, book, false)

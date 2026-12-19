@@ -540,3 +540,107 @@ INSERT INTO book_metadata(book_id,cover_source) VALUES(?,'book')`, unionBook.ID)
 		t.Fatalf("union book with cover_source='book' and member Tier 1 custom cover: HasBookMetadataCover=(%v,%v), want (true,nil)", has, err)
 	}
 }
+
+func TestNeedsEPUBCoverReusesHasBookMetadataCoverForUnionAndCandidates(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	store, err := database.Open(filepath.Join(tmp, "needs-epub-cover.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "phys", Name: "Physical", ProviderType: database.ProviderLocal, RootPath: tmp, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := "2026-01-01T00:00:00Z"
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('ps','phys','ps','EPUB Work','EPUB Work',2,?,?,'scan')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id) VALUES
+  ('pb1','ps','phys','EPUB Work/01.epub','ps','','01.epub',100,1,?,?,'scan'),
+  ('pb2','ps','phys','EPUB Work/02.epub','ps','','02.epub',200,2,?,?,'scan')`, now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionEPUB", true, []string{"phys"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ub1ID, ub2ID string
+	if err := store.DB().QueryRowContext(ctx, `SELECT union_book_id FROM union_book_sources WHERE source_book_id='pb1'`).Scan(&ub1ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT union_book_id FROM union_book_sources WHERE source_book_id='pb2'`).Scan(&ub2ID); err != nil {
+		t.Fatal(err)
+	}
+	_ = unionLib
+	pb1, err := store.BookByID(ctx, "pb1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ub1, err := store.BookByID(ctx, ub1ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ub2, err := store.BookByID(ctx, ub2ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := New(store, filepath.Join(tmp, "series"), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Initially no thumbnails or metadata covers -> NeedsEPUBCover must be true.
+	if !s.NeedsEPUBCover(ctx, pb1) || !s.NeedsEPUBCover(ctx, ub1) || !s.NeedsEPUBCover(ctx, ub2) {
+		t.Fatal("expected NeedsEPUBCover == true before any covers exist")
+	}
+
+	// 1. book_cover_candidates on physical member suppresses EPUB cover extraction on BOTH member and union book.
+	if err := store.UpsertBookCoverCandidates(ctx, []database.BookCoverCandidate{{
+		BookID:    "pb1",
+		SourceID:  "ext-src",
+		EntryID:   "e1",
+		CoverKind: database.CoverKindHTTPURL,
+		CoverRef:  "https://covers.example.test/e1.jpg",
+		NSFWKnown: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if s.NeedsEPUBCover(ctx, pb1) {
+		t.Fatal("NeedsEPUBCover(pb1) with book_cover_candidates must return false")
+	}
+	if s.NeedsEPUBCover(ctx, ub1) {
+		t.Fatal("NeedsEPUBCover(ub1) inheriting member book_cover_candidates must return false")
+	}
+
+	// 2. Union book with cover_source='book' ignores member Tier 2 candidate -> needs EPUB cover again.
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO book_metadata(book_id,cover_source) VALUES(?,'book')`, ub1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !s.NeedsEPUBCover(ctx, ub1) {
+		t.Fatal("NeedsEPUBCover(ub1) with cover_source='book' and no Tier 1 custom cover must return true")
+	}
+
+	// 3. Member Tier 1 custom cover overrides cover_source='book' -> false.
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO book_metadata(book_id,custom_cover_url) VALUES('pb1','https://covers.example.test/c1.jpg')`); err != nil {
+		t.Fatal(err)
+	}
+	if s.NeedsEPUBCover(ctx, ub1) {
+		t.Fatal("NeedsEPUBCover(ub1) with member Tier 1 custom cover must return false")
+	}
+
+	// 4. Member Bangumi binding (bgm_subject_id > 0, no bgm_cover_url) suppresses union book EPUB extraction.
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO book_metadata(book_id,bgm_subject_id) VALUES('pb2',12345)`); err != nil {
+		t.Fatal(err)
+	}
+	if s.NeedsEPUBCover(ctx, ub2) {
+		t.Fatal("NeedsEPUBCover(ub2) inheriting member bgm_subject_id must return false")
+	}
+}

@@ -267,6 +267,87 @@ func TestBatchComicInfoSeriesAndLibraryResume(t *testing.T) {
 	assertBatchTableCount(t, store, "book_thumbnails", 2)
 }
 
+func TestBatchComicInfoExtractPage1SkipsExistingMetadataAndCustomCovers(t *testing.T) {
+	const coverURL = "https://covers.example.test/volume.jpg"
+	for _, tc := range []struct {
+		name, metadata, kind, ref, source string
+	}{
+		{name: "custom cover", metadata: "custom_cover_url", ref: coverURL},
+		{name: "Bangumi binding", metadata: "bgm_subject_id", ref: "41"},
+		{name: "external candidate", kind: database.CoverKindHTTPURL, ref: coverURL, source: "external"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _, manager, _ := bookBatchFixture(t)
+			ctx := t.Context()
+			// Populate ComicInfo first without page extraction so the second pass isolates ExtractPage1.
+			preRun := startBookBatch(t, manager, OperationBatchComicInfo, TargetSeries, "series", JobOptions{})
+			if preRun.GeneratedCount != 2 {
+				t.Fatalf("pre-pass ComicInfo: %+v", preRun)
+			}
+			assertBatchTableCount(t, store, "zip_indexes", 0)
+			assertBatchTableCount(t, store, "book_thumbnails", 0)
+
+			if tc.metadata != "" {
+				if _, err := store.DB().ExecContext(ctx,
+					"INSERT INTO book_metadata(book_id,"+tc.metadata+") VALUES('book-1',?) ON CONFLICT(book_id) DO UPDATE SET "+tc.metadata+"=excluded."+tc.metadata,
+					tc.ref,
+				); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := store.UpsertBookCoverCandidates(ctx, []database.BookCoverCandidate{{
+					BookID: "book-1", SourceID: tc.source, EntryID: "41", CoverKind: tc.kind, CoverRef: tc.ref, NSFWKnown: true,
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			run := startBookBatch(t, manager, OperationBatchComicInfo, TargetSeries, "series", JobOptions{ExtractPage1: true})
+			if run.GeneratedCount != 1 || run.SkippedCount != 1 {
+				t.Fatalf("ComicInfo ExtractPage1 with existing book-1 cover: %+v, want generated=1 skipped=1", run)
+			}
+			assertBatchTableCount(t, store, "zip_indexes", 1)
+			assertBatchTableCount(t, store, "book_thumbnails", 1)
+			var book1Indexed, book1Thumb int
+			if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM zip_indexes WHERE book_id='book-1'`).Scan(&book1Indexed); err != nil || book1Indexed != 0 {
+				t.Fatalf("book-1 with %s must not be unpacked: zip_indexes=%d err=%v", tc.name, book1Indexed, err)
+			}
+			if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_thumbnails WHERE book_id='book-1'`).Scan(&book1Thumb); err != nil || book1Thumb != 0 {
+				t.Fatalf("book-1 with %s must not create book_thumbnail: count=%d err=%v", tc.name, book1Thumb, err)
+			}
+		})
+	}
+
+	t.Run("pdf_with_custom_cover_skips_page1_unpack", func(t *testing.T) {
+		store, _, manager, _ := bookBatchFixture(t)
+		ctx := t.Context()
+		lib, err := store.LibraryBasic(ctx, "library")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Write invalid PDF bytes for book-1: if batchPageOne attempted to open it, batch would fail!
+		invalidPDF := []byte("not-a-real-pdf-must-not-be-opened")
+		if err := os.WriteFile(filepath.Join(lib.RootPath, "file-1"), invalidPDF, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `UPDATE books SET name='custom.pdf', size=? WHERE id='book-1'`, len(invalidPDF)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `INSERT INTO book_metadata(book_id,custom_cover_url) VALUES('book-1',?)`, coverURL); err != nil {
+			t.Fatal(err)
+		}
+		run := startBookBatch(t, manager, OperationBatchComicInfo, TargetSeries, "series", JobOptions{ExtractPage1: true})
+		if run.Status != "success" || run.FailedCount != 0 || run.GeneratedCount != 1 || run.SkippedCount != 1 {
+			t.Fatalf("PDF with custom cover + CBZ ExtractPage1: %+v", run)
+		}
+		assertBatchTableCount(t, store, "book_thumbnails", 1)
+		var book1Thumb int
+		if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_thumbnails WHERE book_id='book-1'`).Scan(&book1Thumb); err != nil || book1Thumb != 0 {
+			t.Fatalf("PDF with custom cover unexpectedly generated thumbnail: count=%d err=%v", book1Thumb, err)
+		}
+	})
+}
+
 func TestCancelLibraryStopsActiveAndQueuedLibraryBatches(t *testing.T) {
 	store, thumbs, manager, _ := bookBatchFixture(t)
 	ctx := t.Context()

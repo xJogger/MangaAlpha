@@ -332,6 +332,12 @@
         cover.image.src = cover.deferredURL;
         return;
       }
+      if (status === 404) {
+        cover.defer = false;
+        cover.applied = false;
+        cover.image.onload = cover.image.onerror = null;
+        return;
+      }
       if (status === 503) {
         if (cover.retry >= coverRetryDelays.length) {
           cover.finish();

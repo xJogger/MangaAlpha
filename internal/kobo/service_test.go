@@ -608,6 +608,93 @@ func TestKoboConvertCapturesFirstPageForImageAndPDFAndReadCachedCover(t *testing
 		t.Fatalf("captured PDF page 1 is not valid JPEG: %v", err)
 	}
 
+	// 2b. Grayscale Kobo (IsColor=false) with rendered color PDF: captured onFirstPage MUST preserve
+	//     original full color src instead of polluting global book_thumbnails with grayscale output.
+	bwDevice := database.KoboDevice{ID: "dev-bw", ModelID: "kobo_clara_bw", IsColor: false, SpreadMode: "keep", Gamma: 1}
+	var capturedBWPDF []byte
+	var bwOut bytes.Buffer
+	if err := convertComicToKepubWithFirstPage(ctx, &bwOut, ComicMeta{ID: "pdf-bw", Title: "PDF BW"}, bwDevice,
+		func(ctx context.Context, beforePage func(context.Context) error, visit func(archive.ConversionPage) error) error {
+			if err := beforePage(ctx); err != nil {
+				return err
+			}
+			return visit(archive.ConversionPage{Rendered: srcImg})
+		}, nil, nil, func(b []byte) { capturedBWPDF = b },
+	); err != nil {
+		t.Fatalf("convertComicToKepubWithFirstPage(pdf-bw): %v", err)
+	}
+	bwDec, err := jpeg.Decode(bytes.NewReader(capturedBWPDF))
+	if err != nil {
+		t.Fatalf("decode capturedBWPDF: %v", err)
+	}
+	r, g, b, _ := bwDec.At(12, 18).RGBA()
+	if g <= r+0x4000 || g <= b+0x4000 {
+		t.Fatalf("grayscale Kobo rendered PDF must capture original full-color src, got pixel RGBA=(%#x,%#x,%#x)", r, g, b)
+	}
+
+	// 2c. Color Kobo with SpreadMode="split" on wide rendered spread (240x120, left red / right blue):
+	//     captured onFirstPage MUST preserve full unsplit 240x120 color src, not a half-spread page.
+	spreadDevice := database.KoboDevice{ID: "dev-split", ModelID: "custom", CustomWidth: 200, CustomHeight: 300, IsColor: true, SpreadMode: "split", ReadingDirection: "LTR", Gamma: 1}
+	wideImg := image.NewRGBA(image.Rect(0, 0, 240, 120))
+	for y := range 120 {
+		for x := range 240 {
+			if x < 120 {
+				wideImg.SetRGBA(x, y, color.RGBA{R: 220, G: 30, B: 30, A: 255})
+			} else {
+				wideImg.SetRGBA(x, y, color.RGBA{R: 30, G: 30, B: 220, A: 255})
+			}
+		}
+	}
+	var capturedSpread []byte
+	var spreadOut bytes.Buffer
+	if err := convertComicToKepubWithFirstPage(ctx, &spreadOut, ComicMeta{ID: "pdf-split", Title: "Spread"}, spreadDevice,
+		func(ctx context.Context, beforePage func(context.Context) error, visit func(archive.ConversionPage) error) error {
+			if err := beforePage(ctx); err != nil {
+				return err
+			}
+			return visit(archive.ConversionPage{Rendered: wideImg})
+		}, nil, nil, func(b []byte) { capturedSpread = b },
+	); err != nil {
+		t.Fatalf("convertComicToKepubWithFirstPage(spread): %v", err)
+	}
+	spreadDec, err := jpeg.Decode(bytes.NewReader(capturedSpread))
+	if err != nil {
+		t.Fatalf("decode capturedSpread: %v", err)
+	}
+	if spreadDec.Bounds().Dx() != 240 || spreadDec.Bounds().Dy() != 120 {
+		t.Fatalf("captured spread bounds = %v, want full unsplit 240x120", spreadDec.Bounds())
+	}
+	lr, lg, lb, _ := spreadDec.At(40, 60).RGBA()
+	rr, rg, rb, _ := spreadDec.At(200, 60).RGBA()
+	if lr <= lb+0x4000 || rb <= rr+0x4000 {
+		t.Fatalf("captured spread lost original colors: left=(%#x,%#x,%#x) right=(%#x,%#x,%#x)", lr, lg, lb, rr, rg, rb)
+	}
+
+	// 2d. Oversized raw image (len(page.Data) > maxCapturedFirstPageBytes) on grayscale Kobo:
+	//     falls back to encoding original full-color src instead of grayscale KePub output.
+	oversized := make([]byte, len(origPage1)+maxCapturedFirstPageBytes+1)
+	copy(oversized, origPage1)
+	var capturedOversized []byte
+	var oversizedOut bytes.Buffer
+	if err := convertComicToKepubWithFirstPage(ctx, &oversizedOut, ComicMeta{ID: "img-big", Title: "Big"}, bwDevice,
+		func(ctx context.Context, beforePage func(context.Context) error, visit func(archive.ConversionPage) error) error {
+			if err := beforePage(ctx); err != nil {
+				return err
+			}
+			return visit(archive.ConversionPage{Data: oversized})
+		}, nil, nil, func(b []byte) { capturedOversized = b },
+	); err != nil {
+		t.Fatalf("convertComicToKepubWithFirstPage(oversized): %v", err)
+	}
+	bigDec, err := jpeg.Decode(bytes.NewReader(capturedOversized))
+	if err != nil {
+		t.Fatalf("decode capturedOversized: %v", err)
+	}
+	br, bg, bb, _ := bigDec.At(12, 18).RGBA()
+	if bg <= br+0x4000 || bg <= bb+0x4000 {
+		t.Fatalf("oversized raw image on grayscale Kobo must capture original full-color src, got (%#x,%#x,%#x)", br, bg, bb)
+	}
+
 	// 3. ReadCachedComicCover reads OEBPS/images/1.jpg from kobo-cache without source archive,
 	//    skips EPUB books, and returns false on cache miss.
 	dir := t.TempDir()

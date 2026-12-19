@@ -360,6 +360,11 @@ UPDATE series SET short_id='', ingest_batch_at='', latest_book_content_updated_a
 		}); err != nil {
 			t.Fatal(err)
 		}
+		if err := seedStore.UpsertLibrary(userCtx, database.Library{
+			ID: "l_u_phys", Name: "UPhys471", ProviderType: database.ProviderLocal, RootCID: `local:C:\UPhys471`, RootPath: dir, Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
 		const (
 			oldNanoTS = "2024-05-01T12:34:56.789123456Z"
 			newMS     = "2024-05-01T12:34:56.789Z"
@@ -367,26 +372,52 @@ UPDATE series SET short_id='', ingest_batch_at='', latest_book_content_updated_a
 		)
 		if _, err := seedStore.DB().ExecContext(ctx, `
 INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
-  ('s_norm',  '0123456789S01', 'l_v471', 'c1', 'Normal Series',  'norm',  2, ?, ?, 's1'),
-  ('s_meta',  '0123456789S02', 'l_v471', 'c2', 'Original Title', 'meta',  1, ?, ?, 's1')`,
-			creTS, creTS, creTS, creTS); err != nil {
+  ('s_norm',   '0123456789S01', 'l_v471',   'c1', 'Normal Series',  'norm',       2, ?, ?, 's1'),
+  ('s_meta',   '0123456789S02', 'l_v471',   'c2', 'Original Title', 'meta',       1, ?, ?, 's1'),
+  ('s_u_phys', '0123456789S03', 'l_u_phys', 'cu', 'Union V471',     'union-v471', 1, ?, ?, 's1')`,
+			creTS, creTS, creTS, creTS, creTS, creTS); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := seedStore.DB().ExecContext(ctx, `
 INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_modified_at,number_sort,created_at,updated_at,seen_scan_id) VALUES
-  ('b_norm',  '0123456789B01', 's_norm', 'l_v471', 'local:C:\V471\norm.cbz',  'c1', 'norm.cbz',  4096, '', 'sh1', ?, 1, ?, ?, 's1'),
-  ('b_dedup', '0123456789B02', 's_norm', 'l_v471', 'local:C:\V471\dedup.cbz', 'c1', 'dedup.cbz', 4096, '', 'sh2', ?, 2, ?, ?, 's1'),
-  ('b_meta',  '0123456789B03', 's_meta', 'l_v471', 'local:C:\V471\meta.cbz',  'c2', 'meta.cbz',  4096, '', 'sh3', ?, 1, ?, ?, 's1')`,
-			oldNanoTS, creTS, creTS, oldNanoTS, creTS, creTS, oldNanoTS, creTS, creTS); err != nil {
+  ('b_norm',   '0123456789B01', 's_norm',   'l_v471',   'local:C:\V471\norm.cbz',    'c1', 'norm.cbz',  4096, '', 'sh1', ?, 1, ?, ?, 's1'),
+  ('b_dedup',  '0123456789B02', 's_norm',   'l_v471',   'local:C:\V471\dedup.cbz',   'c1', 'dedup.cbz', 4096, '', 'sh2', ?, 2, ?, ?, 's1'),
+  ('b_meta',   '0123456789B03', 's_meta',   'l_v471',   'local:C:\V471\meta.cbz',    'c2', 'meta.cbz',  4096, '', 'sh3', ?, 1, ?, ?, 's1'),
+  ('b_u_phys', '0123456789B04', 's_u_phys', 'l_u_phys', 'local:C:\UPhys471\u01.cbz', 'cu', 'u01.cbz',   2048, '', 'shu', ?, 1, ?, ?, 's1')`,
+			oldNanoTS, creTS, creTS, oldNanoTS, creTS, creTS, oldNanoTS, creTS, creTS, oldNanoTS, creTS, creTS); err != nil {
+			t.Fatal(err)
+		}
+		unionLib, _, err := seedStore.CreateUnionLibrary(userCtx, "UnionV471", true, []string{"l_u_phys"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var unionSeriesID, unionBookID string
+		if err := seedStore.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=?`, unionLib.ID).Scan(&unionSeriesID); err != nil {
+			t.Fatal(err)
+		}
+		if err := seedStore.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE library_id=?`, unionLib.ID).Scan(&unionBookID); err != nil {
 			t.Fatal(err)
 		}
 
-		// Create Kobo device & commit pre-v4.7.1 baseline sync (with nanosecond timestamps).
+		// Create Kobo devices:
+		//  - device: synced pre-v4.7.1 baseline (Libra)
+		//  - prewarmDevice: NEVER synced yet (0 entitlements), distinct profile (Clara BW) with pre-warmed cache + page map
 		device, err := seedStore.CreateKoboDevice(userCtx, "Libra", "v471-token-hash", "tok")
 		if err != nil {
 			t.Fatal(err)
 		}
-		col, err := seedStore.CreateCollection(userCtx, "V471 Sync", false, []string{"s_norm", "s_meta"})
+		prewarmDevice, err := seedStore.CreateKoboDevice(userCtx, "ClaraPrewarm", "v471-prewarm-hash", "pwk")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := seedStore.DB().ExecContext(ctx, `UPDATE kobo_devices SET model_id='kobo_clara_bw' WHERE id=?`, prewarmDevice.ID); err != nil {
+			t.Fatal(err)
+		}
+		prewarmDevice, err = seedStore.KoboDeviceByID(userCtx, prewarmDevice.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		col, err := seedStore.CreateCollection(userCtx, "V471 Sync", false, []string{"s_norm", "s_meta", unionSeriesID})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -406,14 +437,15 @@ INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,
 		}
 
 		planOld, err := seedKobo.PlanSync(userCtx, device.ID)
-		if err != nil || len(planOld.Changes) != 3 {
-			t.Fatalf("baseline PlanSync = (%d, %v), want 3", len(planOld.Changes), err)
+		if err != nil || len(planOld.Changes) != 4 {
+			t.Fatalf("baseline PlanSync = (%d, %v), want 4", len(planOld.Changes), err)
 		}
 		if err := seedStore.CommitKoboSync(userCtx, device.ID, planOld.PreviousPoint, `{"v47":1}`, 100, planOld.Changes, false); err != nil {
 			t.Fatal(err)
 		}
 
-		oldKeys := make(map[string]CacheKey, 3)
+		oldKeys := make(map[string]CacheKey, 4)
+		var prewarmOldKey CacheKey
 		for _, b := range planOld.Books {
 			k := ComicCacheKey(b, device)
 			oldKeys[b.ID] = k
@@ -426,23 +458,49 @@ INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,
 			if err := seedStore.SaveKoboComicPageMap(ctx, k.filename(), b.ID, []int{1, 2}); err != nil {
 				t.Fatal(err)
 			}
+			if b.ID == unionBookID {
+				prewarmOldKey = ComicCacheKey(b, prewarmDevice)
+				if _, err := seedKobo.Cache.Write(ctx, prewarmOldKey, func(w io.Writer) error {
+					_, err := io.WriteString(w, "prewarm-unsynced-union-kepub")
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := seedStore.SaveKoboComicPageMap(ctx, prewarmOldKey.filename(), b.ID, []int{1, 2, 3, 4, 5}); err != nil {
+					t.Fatal(err)
+				}
+			}
 		}
 
 		// Now simulate what v4.7.1 did:
-		//  - books.file_modified_at was truncated to millisecond precision
-		//  - zip_indexes still holds the old nanosecond versions
+		//  - books.file_modified_at was truncated to millisecond precision (including b_u_phys and unionBookID)
+		//  - zip_indexes still holds the old nanosecond versions ONLY for physical books (b_norm, b_dedup, b_meta, b_u_phys);
+		//    unionBookID intentionally has ZERO rows in all 5 derived tables!
 		//  - b_dedup was already re-converted in v4.7.1 under the new CacheKey (so BOTH old & new cache files & page maps exist!)
 		//  - s_meta had its title genuinely edited after the last Kobo sync!
-		if _, err := seedStore.DB().ExecContext(ctx, `UPDATE books SET file_modified_at=? WHERE id IN ('b_norm','b_dedup','b_meta')`, newMS); err != nil {
+		if _, err := seedStore.DB().ExecContext(ctx, `UPDATE books SET file_modified_at=? WHERE id IN ('b_norm','b_dedup','b_meta','b_u_phys',?)`, newMS, unionBookID); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := seedStore.DB().ExecContext(ctx, `
 INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at) VALUES
-  ('b_norm',  'local:C:\V471\norm.cbz:zip:4096:sh1:2024-05-01T12:34:56.789123456Z',  10, '[]', ?, ?),
-  ('b_dedup', 'local:C:\V471\dedup.cbz:zip:4096:sh2:2024-05-01T12:34:56.789123456Z', 12, '[]', ?, ?),
-  ('b_meta',  'local:C:\V471\meta.cbz:zip:4096:sh3:2024-05-01T12:34:56.789123456Z',  14, '[]', ?, ?)`,
-			creTS, creTS, creTS, creTS, creTS, creTS); err != nil {
+  ('b_norm',   'local:C:\V471\norm.cbz:zip:4096:sh1:2024-05-01T12:34:56.789123456Z',    10, '[]', ?, ?),
+  ('b_dedup',  'local:C:\V471\dedup.cbz:zip:4096:sh2:2024-05-01T12:34:56.789123456Z',   12, '[]', ?, ?),
+  ('b_meta',   'local:C:\V471\meta.cbz:zip:4096:sh3:2024-05-01T12:34:56.789123456Z',    14, '[]', ?, ?),
+  ('b_u_phys', 'local:C:\UPhys471\u01.cbz:zip:2048:shu:2024-05-01T12:34:56.789123456Z',  18, '[]', ?, ?)`,
+			creTS, creTS, creTS, creTS, creTS, creTS, creTS, creTS); err != nil {
 			t.Fatal(err)
+		}
+		// Explicitly verify unionBookID has zero rows in all 5 derived tables before upgrade.
+		for _, q := range []string{
+			`DELETE FROM series_thumbnails WHERE source_book_id=?`,
+			`DELETE FROM book_thumbnails WHERE book_id=?`,
+			`DELETE FROM zip_indexes WHERE book_id=?`,
+			`DELETE FROM book_metadata WHERE book_id=?`,
+			`UPDATE books SET epub_layout='', epub_layout_version='', reading_dir_hint='' WHERE id=?`,
+		} {
+			if _, err := seedStore.DB().ExecContext(ctx, q, unionBookID); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if _, err := seedStore.DB().ExecContext(ctx, `INSERT INTO series_metadata(series_id,title,updated_at) VALUES('s_meta','Edited Series Title',?)`, creTS); err != nil {
 			t.Fatal(err)
@@ -505,13 +563,73 @@ INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated
 			t.Fatalf("v4.7.1 -> v4.7.2 RunStartupUpgrade: %v", err)
 		}
 
-		// Verify PlanSync: b_norm and b_dedup MUST produce 0 changes; ONLY b_meta (genuine title edit) appears!
+		// Verify PlanSync: b_norm, b_dedup, AND unionBookID (zero derived rows of its own!)
+		// MUST produce 0 ChangedEntitlement and 0 IsRemoved; ONLY b_meta (genuine title edit) appears!
 		planAfter, err := koboSvc.PlanSync(userCtx, device.ID)
 		if err != nil {
 			t.Fatalf("post-v471 PlanSync: %v", err)
 		}
 		if len(planAfter.Changes) != 1 || planAfter.Changes[0].ItemID != "b_meta" || planAfter.Changes[0].IsRemoved {
 			t.Fatalf("expected ONLY genuine metadata-edited b_meta in PlanSync changes, got %+v", planAfter.Changes)
+		}
+		if len(planAfter.Books) != 4 {
+			t.Fatalf("expected 4 active synced books (including unionBookID), got %d", len(planAfter.Books))
+		}
+
+		// Verify unionBookID cache, page map, and zip_indexes were migrated & resurrected on Path 3!
+		unionBookNew, err := store.BookByID(userCtx, unionBookID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unionNewKey := ComicCacheKey(unionBookNew, device)
+		if unionNewKey == oldKeys[unionBookID] {
+			t.Fatal("test fixture bug: unionBookID CacheKey did not change")
+		}
+		if _, ok := koboSvc.Cache.Get(oldKeys[unionBookID]); ok {
+			t.Fatal("old unionBookID cache key should be renamed away")
+		}
+		unionLoc, ok := koboSvc.Cache.Get(unionNewKey)
+		if !ok {
+			t.Fatal("new unionBookID cache key missing after Path 3 union propagation")
+		}
+		unionBytes, err := os.ReadFile(unionLoc)
+		if err != nil || string(unionBytes) != "old-kepub-"+unionBookID {
+			t.Fatalf("union cache bytes = (%q, %v)", string(unionBytes), err)
+		}
+		unionPM, err := store.KoboComicPageMaps(ctx, []string{oldKeys[unionBookID].filename(), unionNewKey.filename()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(unionPM[oldKeys[unionBookID].filename()]) != 0 || len(unionPM[unionNewKey.filename()]) != 2 {
+			t.Fatalf("union page map alignment = %+v", unionPM)
+		}
+		var unionZipPages int
+		if err := store.DB().QueryRowContext(ctx, `SELECT page_count FROM zip_indexes WHERE book_id=?`, unionBookID).Scan(&unionZipPages); err != nil || unionZipPages != 18 {
+			t.Fatalf("resurrected union zip_indexes page_count = (%d, %v), want (18, nil)", unionZipPages, err)
+		}
+
+		// Verify unsynced pre-warmed device (0 entitlements) had its .kepub.epub & page map migrated!
+		prewarmNewKey := ComicCacheKey(unionBookNew, prewarmDevice)
+		if prewarmNewKey == prewarmOldKey {
+			t.Fatal("test fixture bug: prewarmDevice CacheKey did not change")
+		}
+		if _, ok := koboSvc.Cache.Get(prewarmOldKey); ok {
+			t.Fatal("stale unsynced prewarm cache key must be renamed away")
+		}
+		prewarmLoc, ok := koboSvc.Cache.Get(prewarmNewKey)
+		if !ok {
+			t.Fatal("unsynced prewarm cache key missing after MigrateLegacyBookVersions")
+		}
+		prewarmBytes, err := os.ReadFile(prewarmLoc)
+		if err != nil || string(prewarmBytes) != "prewarm-unsynced-union-kepub" {
+			t.Fatalf("prewarm cache bytes = (%q, %v)", string(prewarmBytes), err)
+		}
+		prewarmPM, err := store.KoboComicPageMaps(ctx, []string{prewarmOldKey.filename(), prewarmNewKey.filename()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(prewarmPM[prewarmOldKey.filename()]) != 0 || len(prewarmPM[prewarmNewKey.filename()]) != 5 {
+			t.Fatalf("unsynced prewarm page map alignment = %+v", prewarmPM)
 		}
 
 		// Verify b_dedup kept its fresh v4.7.1 file and fresh [1,2,3,4] page map, while removing old file & old page map.

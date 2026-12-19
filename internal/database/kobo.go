@@ -450,6 +450,51 @@ VALUES(?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET page_map_json=excluded.page
 	return err
 }
 
+// ListKoboComicPageMapCacheKeysByBookIDs batch-loads (book_id -> []cache_key)
+// rows from kobo_comic_page_maps via idx_kobo_comic_page_maps_book (zero table scan)
+// for startup book-version cache migration on devices without committed entitlements yet.
+func (s *Store) ListKoboComicPageMapCacheKeysByBookIDs(ctx context.Context, bookIDs []string) (map[string][]string, error) {
+	unique := cleanStringSliceCaseSensitive(bookIDs)
+	if s == nil || s.db == nil || len(unique) == 0 {
+		return nil, nil
+	}
+	var hasAny int
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kobo_comic_page_maps LIMIT 1)`).Scan(&hasAny); err != nil {
+		return nil, err
+	}
+	if hasAny == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]string)
+	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
+		args := make([]any, len(chunk))
+		for i, bid := range chunk {
+			args[i] = bid
+		}
+		rows, err := s.db.QueryContext(ctx, `
+SELECT book_id, cache_key
+FROM kobo_comic_page_maps
+WHERE book_id IN `+Placeholders(len(chunk)), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var bid, cacheKey string
+			if err := rows.Scan(&bid, &cacheKey); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[bid] = append(out[bid], cacheKey)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
 func (s *Store) ListKoboEntitlements(ctx context.Context, deviceID string) ([]KoboEntitlement, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT e.device_id,e.item_type,e.item_id,e.revision,e.is_removed,e.updated_at
 FROM kobo_device_entitlements e JOIN kobo_devices d ON d.id=e.device_id

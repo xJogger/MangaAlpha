@@ -694,18 +694,8 @@ func (s *Service) NeedsEPUBCover(ctx context.Context, book database.Book) bool {
 	if ok, err := s.HasBookThumbnail(ctx, book); err == nil && ok {
 		return false
 	}
-	meta, ok, err := s.store.BookMetadataByID(ctx, book.ID)
-	if err == nil && ok {
-		if meta.CustomCoverPath != "" || meta.CustomCoverURL != "" {
-			return false
-		}
-		src := strings.ToLower(strings.TrimSpace(meta.CoverSource))
-		if src != database.CoverSourceBook && src != "archive" {
-			if meta.ExtCoverPath != "" || meta.ExtCoverURL != "" ||
-				meta.BgmCoverPath != "" || meta.BgmCoverURL != "" {
-				return false
-			}
-		}
+	if ok, err := s.HasBookMetadataCover(ctx, book); err == nil && ok {
+		return false
 	}
 	return true
 }

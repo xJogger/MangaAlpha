@@ -129,6 +129,14 @@ func convertComicToKepubWithFirstPage(ctx context.Context, dst io.Writer, meta C
 			bounds = cropComicMargins(src)
 		}
 		parts := comicParts(bounds, device.SpreadMode, direction)
+		if captureFirstPage && sourcePage == 1 && len(firstPageBytes) == 0 &&
+			(!device.IsColor || (!model.IsColor && !model.PreserveOriginal) || len(parts) > 1 || (len(parts) == 1 && parts[0].rotation != 0)) {
+			var buf bytes.Buffer
+			if encErr := jpeg.Encode(&buf, src, &jpeg.Options{Quality: 82}); encErr == nil &&
+				buf.Len() > 0 && buf.Len() <= maxCapturedFirstPageBytes {
+				firstPageBytes = buf.Bytes()
+			}
+		}
 		for _, part := range parts {
 			if err := ctx.Err(); err != nil {
 				return err

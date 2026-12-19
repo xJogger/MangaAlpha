@@ -387,6 +387,24 @@ DELETE FROM settings WHERE key = ?`, bookVersionV2SettingKey); err != nil {
 			args:        []any{"b_a1", "b_a2"},
 			mustContain: []string{"SEARCH b USING INDEX sqlite_autoindex_books_1", "idx_zip_indexes_summary"},
 		},
+		{
+			name: "union_book_sources_winning_reverse_lookup",
+			query: `SELECT ubs.source_book_id, ubs.union_book_id
+FROM union_book_sources ubs INDEXED BY idx_union_book_sources_src
+WHERE ubs.source_book_id IN (?,?)
+  AND NOT EXISTS (
+    SELECT 1 FROM union_book_sources w
+    WHERE w.union_book_id = ubs.union_book_id AND w.priority < ubs.priority
+  )`,
+			args:        []any{"b_a1", "b_b1"},
+			mustContain: []string{"idx_union_book_sources_src", "SEARCH w USING PRIMARY KEY"},
+		},
+		{
+			name:        "kobo_comic_page_maps_by_book_id",
+			query:       `SELECT book_id, cache_key FROM kobo_comic_page_maps WHERE book_id IN (?,?)`,
+			args:        []any{"b_a1", "b_a2"},
+			mustContain: []string{"idx_kobo_comic_page_maps_book"},
+		},
 	}
 	for _, tc := range checks {
 		t.Run(tc.name, func(t *testing.T) {
@@ -507,12 +525,19 @@ VALUES('b_phys_a_v1', 'a:v1:zip:1000::2024-02-12T08:09:10.123456789Z', 32, '[{"n
 		// Attempt 1: Hook inspects preRecordedOldVers, verifies it can execute Store.WithTx
 		// without SQLITE_BUSY self-lock, then returns a simulated transient error.
 		var hookCalls int
-		var sawPDFOldVer, sawUnionOldVer string
+		var attempt1OldVers, attempt2OldVers map[string]string
 		simulatedErr := errors.New("simulated hook failure")
 		store.SetBookVersionMigrationHook(func(hCtx context.Context, oldVers map[string]string) error {
 			hookCalls++
-			sawPDFOldVer = oldVers["b_pdf_only"]
-			sawUnionOldVer = oldVers["b_union_v1"]
+			snapshot := make(map[string]string, len(oldVers))
+			for k, v := range oldVers {
+				snapshot[k] = v
+			}
+			if hookCalls == 1 {
+				attempt1OldVers = snapshot
+			} else if hookCalls == 2 {
+				attempt2OldVers = snapshot
+			}
 			if err := store.WithTx(hCtx, func(tx *sql.Tx) error {
 				_, err := tx.ExecContext(hCtx, `INSERT INTO settings(key,value,updated_at) VALUES('hook_tx_probe','ok','2026-01-01T00:00:00Z') ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
 				return err
@@ -525,14 +550,28 @@ VALUES('b_phys_a_v1', 'a:v1:zip:1000::2024-02-12T08:09:10.123456789Z', 32, '[{"n
 			return nil
 		})
 
+		const (
+			wantPDFOldVer   = `local:C:\Docs\guide.pdf:pdf:12345:pdfsha:2024-03-04T05:06:07.654321987Z`
+			wantUnionOldVer = "u:v1:zip:1000::"
+			wantPhysOldVer  = "a:v1:zip:1000::2024-02-12T08:09:10.123456789Z"
+		)
+
 		if err := store.RunStartupUpgrade(ctx, gate); !errors.Is(err, simulatedErr) {
 			t.Fatalf("attempt 1 RunStartupUpgrade = %v, want simulatedErr", err)
 		}
-		if sawPDFOldVer != `local:C:\Docs\guide.pdf:pdf:12345:pdfsha:2024-03-04T05:06:07.654321987Z` {
-			t.Fatalf("PDF with zero derived rows missing from preRecordedOldVers: got %q", sawPDFOldVer)
+		if attempt1OldVers["b_pdf_only"] != wantPDFOldVer {
+			t.Fatalf("attempt 1 PDF with zero derived rows missing from oldVers: got %q, want %q", attempt1OldVers["b_pdf_only"], wantPDFOldVer)
 		}
-		if sawUnionOldVer != "u:v1:zip:1000::" {
-			t.Fatalf("union book missing from preRecordedOldVers: got %q", sawUnionOldVer)
+		if attempt1OldVers["b_union_v1"] != wantUnionOldVer {
+			t.Fatalf("attempt 1 union book missing from oldVers: got %q, want %q", attempt1OldVers["b_union_v1"], wantUnionOldVer)
+		}
+		if attempt1OldVers["b_phys_a_v1"] != wantPhysOldVer {
+			t.Fatalf("attempt 1 phys book missing from oldVers: got %q, want %q", attempt1OldVers["b_phys_a_v1"], wantPhysOldVer)
+		}
+		// book_version_v2_pending must remain persisted until hook succeeds.
+		pendingExists, err := tableExists(store.DB(), "book_version_v2_pending")
+		if err != nil || !pendingExists {
+			t.Fatalf("book_version_v2_pending must exist after failed hook attempt: exists=%v err=%v", pendingExists, err)
 		}
 		// book_version_v2_ready must NOT be set after hook failure, so Path 3 retries cleanly.
 		if val, _ := store.GetSetting(ctx, bookVersionV2SettingKey); val == "1" {
@@ -543,14 +582,28 @@ VALUES('b_phys_a_v1', 'a:v1:zip:1000::2024-02-12T08:09:10.123456789Z', 32, '[{"n
 		}
 
 		// Attempt 2: Retries via Path 3 (short_id_v1_ready & series_sort_keys_v2 already '1') and succeeds!
+		// Must STILL deliver complete oldVers for b_pdf_only, b_union_v1, and b_phys_a_v1 from book_version_v2_pending.
 		if err := store.RunStartupUpgrade(ctx, gate); err != nil {
 			t.Fatalf("attempt 2 RunStartupUpgrade: %v", err)
 		}
 		if hookCalls != 2 {
 			t.Fatalf("hookCalls = %d, want 2", hookCalls)
 		}
+		if attempt2OldVers["b_pdf_only"] != wantPDFOldVer {
+			t.Fatalf("attempt 2 oldVers[b_pdf_only] = %q, want %q", attempt2OldVers["b_pdf_only"], wantPDFOldVer)
+		}
+		if attempt2OldVers["b_union_v1"] != wantUnionOldVer {
+			t.Fatalf("attempt 2 oldVers[b_union_v1] = %q, want %q", attempt2OldVers["b_union_v1"], wantUnionOldVer)
+		}
+		if attempt2OldVers["b_phys_a_v1"] != wantPhysOldVer {
+			t.Fatalf("attempt 2 oldVers[b_phys_a_v1] = %q, want %q", attempt2OldVers["b_phys_a_v1"], wantPhysOldVer)
+		}
 		if val, err := store.GetSetting(ctx, bookVersionV2SettingKey); err != nil || val != "1" {
 			t.Fatalf("%s = (%q, %v), want ('1', nil)", bookVersionV2SettingKey, val, err)
+		}
+		pendingExistsAfter, err := tableExists(store.DB(), "book_version_v2_pending")
+		if err != nil || pendingExistsAfter {
+			t.Fatalf("book_version_v2_pending must be dropped after hook success: exists=%v err=%v", pendingExistsAfter, err)
 		}
 
 		// Verify physical zip_indexes aligned AND union virtual book zip_indexes resurrected (P1-3)!
@@ -635,9 +688,12 @@ VALUES('b_p','local:C:\V471\1.cbz:zip:4096:sh1:2024-05-01T12:34:56.789555555Z',1
 				needsFused, needsBookVerV2, needSeriesFTS, needBooksFTS)
 		}
 
-		var hookOldVer string
+		var hookOldVers map[string]string
 		store.SetBookVersionMigrationHook(func(_ context.Context, oldVers map[string]string) error {
-			hookOldVer = oldVers["b_p"]
+			hookOldVers = make(map[string]string, len(oldVers))
+			for k, v := range oldVers {
+				hookOldVers[k] = v
+			}
 			return nil
 		})
 		if err := store.RunStartupUpgrade(ctx, gate); err != nil {
@@ -645,8 +701,19 @@ VALUES('b_p','local:C:\V471\1.cbz:zip:4096:sh1:2024-05-01T12:34:56.789555555Z',1
 		}
 		gate.MarkReady()
 
-		if hookOldVer != `local:C:\V471\1.cbz:zip:4096:sh1:2024-05-01T12:34:56.789555555Z` {
-			t.Fatalf("Path 3 hookOldVer = %q", hookOldVer)
+		if hookOldVers["b_p"] != `local:C:\V471\1.cbz:zip:4096:sh1:2024-05-01T12:34:56.789555555Z` {
+			t.Fatalf("Path 3 hookOldVers[b_p] = %q", hookOldVers["b_p"])
+		}
+		var unionFileID string
+		if err := store.DB().QueryRowContext(ctx, `SELECT file_id FROM books WHERE id=?`, unionBookID).Scan(&unionFileID); err != nil {
+			t.Fatal(err)
+		}
+		wantUnionOldVer := unionFileID + `:zip:4096:sh1:2024-05-01T12:34:56.789555555Z`
+		if hookOldVers[unionBookID] != wantUnionOldVer {
+			t.Fatalf("Path 3 hookOldVers[unionBookID=%s] = %q, want %q", unionBookID, hookOldVers[unionBookID], wantUnionOldVer)
+		}
+		if pendingExists, err := tableExists(store.DB(), "book_version_v2_pending"); err != nil || pendingExists {
+			t.Fatalf("Path 3 book_version_v2_pending must be dropped on completion: exists=%v err=%v", pendingExists, err)
 		}
 		var shortAfter, zipVerAfter string
 		var unionZipPages int
@@ -678,6 +745,77 @@ VALUES('b_p','local:C:\V471\1.cbz:zip:4096:sh1:2024-05-01T12:34:56.789555555Z',1
 		defer restarted.Close()
 		if needs, err := restarted.NeedsStartupUpgrade(ctx); err != nil || needs {
 			t.Fatalf("Path 4 NeedsStartupUpgrade = (%v, %v), want (false, nil)", needs, err)
+		}
+	})
+
+	// Path 3 multi-layer union check: ONLY the MIN(priority) winning physical source propagates
+	// its old timestamp to the union virtual book; a lower-priority non-winning layer must NOT.
+	t.Run("path3_union_propagation_only_winning_priority", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "v471-prio.db")
+		seed, err := OpenWithOptions(dbPath, OpenOptions{FTSStartDelay: time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, lib := range []Library{
+			{ID: "l_hi", Name: "Hi", ProviderType: ProviderLocal, RootCID: `local:C:\Hi`, RootPath: "/hi", Enabled: true},
+			{ID: "l_lo", Name: "Lo", ProviderType: ProviderLocal, RootCID: `local:C:\Lo`, RootPath: "/lo", Enabled: true},
+		} {
+			if err := seed.UpsertLibrary(ctx, lib); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const ts = "2025-05-01T00:00:00.000Z"
+		if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+  ('s_hi','0123456789SH1','l_hi','chi','Shared','shared',1,?,?,'s'),
+  ('s_lo','0123456789SL1','l_lo','clo','Shared','shared',1,?,?,'s');
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_modified_at,number_sort,created_at,updated_at,seen_scan_id) VALUES
+  ('b_hi','0123456789BH1','s_hi','l_hi','local:C:\Hi\1.cbz','chi','1.cbz',4096,'','shhi','2024-06-01T10:00:00.000Z',1,?,?,'s'),
+  ('b_lo','0123456789BL1','s_lo','l_lo','local:C:\Lo\1.cbz','clo','1.cbz',4096,'','shlo','2024-05-01T12:34:56.789Z',1,?,?,'s');
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at)
+VALUES('b_lo','local:C:\Lo\1.cbz:zip:4096:shlo:2024-05-01T12:34:56.789999999Z',10,'[]',?,?);
+`, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		unionLib, _, err := seed.CreateUnionLibrary(ctx, "UPrio", true, []string{"l_hi", "l_lo"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var unionBookID string
+		if err := seed.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE library_id=?`, unionLib.ID).Scan(&unionBookID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := seed.DB().ExecContext(ctx, `DELETE FROM zip_indexes WHERE book_id=?`, unionBookID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := seed.DB().ExecContext(ctx, `DELETE FROM settings WHERE key=?`, bookVersionV2SettingKey); err != nil {
+			t.Fatal(err)
+		}
+		if err := seed.DrainSearchFTSDirty(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := seed.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		store, err := OpenWithOptions(dbPath, OpenOptions{FTSStartDelay: time.Hour, DeferUpgradeToGate: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		var gotOldVers map[string]string
+		store.SetBookVersionMigrationHook(func(_ context.Context, oldVers map[string]string) error {
+			gotOldVers = oldVers
+			return nil
+		})
+		if err := store.RunStartupUpgrade(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if gotOldVers["b_lo"] == "" {
+			t.Fatal("expected non-winning physical book b_lo itself in oldVers")
+		}
+		if leaked, ok := gotOldVers[unionBookID]; ok {
+			t.Fatalf("non-winning layer b_lo must NOT propagate oldVersion to unionBookID %s, got %q", unionBookID, leaked)
 		}
 	})
 }

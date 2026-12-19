@@ -1207,5 +1207,105 @@ WHERE device_id=? AND item_type='comic' AND item_id=? AND is_removed=0 AND revis
 			return err
 		}
 	}
+
+	// Also migrate pre-warmed .kepub.epub artifacts and kobo_comic_page_maps rows
+	// for books in oldVersions that belong to devices without committed entitlements yet
+	// (uses idx_kobo_comic_page_maps_book via chunked WHERE book_id IN (...), zero table scan).
+	oldBookIDs := make([]string, 0, len(oldVersions))
+	for bookID, oldVer := range oldVersions {
+		if bookID != "" && oldVer != "" {
+			oldBookIDs = append(oldBookIDs, bookID)
+		}
+	}
+	slices.Sort(oldBookIDs)
+	pageMapsByBook, err := s.store.ListKoboComicPageMapCacheKeysByBookIDs(ctx, oldBookIDs)
+	if err != nil {
+		return err
+	}
+	if len(pageMapsByBook) == 0 {
+		return nil
+	}
+
+	prewarmBookIDs := make([]string, 0, len(pageMapsByBook))
+	for bookID := range pageMapsByBook {
+		prewarmBookIDs = append(prewarmBookIDs, bookID)
+	}
+	slices.Sort(prewarmBookIDs)
+	prewarmBooksByID, err := s.store.BooksByIDsRaw(ctx, prewarmBookIDs)
+	if err != nil {
+		return err
+	}
+
+	var prewarmRenames []pageMapRename
+	seenOldKeys := make(map[string]struct{})
+	for _, bookID := range prewarmBookIDs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		book, ok := prewarmBooksByID[bookID]
+		if !ok {
+			continue
+		}
+		oldVer := oldVersions[bookID]
+		if oldVer == "" {
+			continue
+		}
+		keySet := make(map[string]struct{}, len(pageMapsByBook[bookID]))
+		for _, ck := range pageMapsByBook[bookID] {
+			keySet[ck] = struct{}{}
+		}
+		for _, device := range devices {
+			oldKey := comicCacheKeyWithVersion(book, oldVer, device)
+			oldName := oldKey.filename()
+			if _, exists := keySet[oldName]; !exists {
+				continue
+			}
+			if _, dup := seenOldKeys[oldName]; dup {
+				continue
+			}
+			newKey := ComicCacheKey(book, device)
+			if oldKey == newKey {
+				continue
+			}
+			seenOldKeys[oldName] = struct{}{}
+			if s.Cache != nil {
+				if _, err := s.Cache.RenameKey(oldKey, newKey); err != nil {
+					return err
+				}
+			}
+			newName := newKey.filename()
+			if oldName != newName {
+				prewarmRenames = append(prewarmRenames, pageMapRename{
+					oldCacheKey: oldName,
+					newCacheKey: newName,
+				})
+			}
+		}
+	}
+	if len(prewarmRenames) > 0 {
+		if err := s.store.WithTx(ctx, func(tx *sql.Tx) error {
+			updStmt, err := tx.PrepareContext(ctx, `UPDATE OR IGNORE kobo_comic_page_maps SET cache_key=? WHERE cache_key=?`)
+			if err != nil {
+				return err
+			}
+			defer updStmt.Close()
+			delStmt, err := tx.PrepareContext(ctx, `DELETE FROM kobo_comic_page_maps WHERE cache_key=?`)
+			if err != nil {
+				return err
+			}
+			defer delStmt.Close()
+			for _, r := range prewarmRenames {
+				if _, err := updStmt.ExecContext(ctx, r.newCacheKey, r.oldCacheKey); err != nil {
+					return err
+				}
+				if _, err := delStmt.ExecContext(ctx, r.oldCacheKey); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
 	return nil
 }

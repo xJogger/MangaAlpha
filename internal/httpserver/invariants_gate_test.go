@@ -1730,78 +1730,45 @@ func TestInvariantV451Gates(t *testing.T) {
 	}
 
 	// 4. All four book-thumbnail handlers (komgaBookThumbnail, opdsKomgaBookThumbnail,
-	//    opdsSuwayomiChapterThumbnail, koboThumbnail) must NEVER borrow series covers
-	//    (forbid GetForThumbnail, thumbs.Get, serveSeriesThumb*) and must NEVER unpack
-	//    source archives (forbid EnsureComic, ListPages, GetPage, VisitConversionPages,
-	//    OpenBook, ReadPage). komgaBookPageThumbnail / komgaPageImageHead stay zero-unpack.
-	_, thumbsAST, _ := parseRelAST("internal/httpserver/komga_thumbnails.go")
-	_, opdsAST, opdsRaw := parseRelAST("internal/httpserver/opds.go")
-	_, koboAST, _ := parseRelAST("internal/httpserver/kobo.go")
-	findFunc := func(fileAST *ast.File, name string) *ast.FuncDecl {
-		for _, decl := range fileAST.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name != nil && fn.Name.Name == name && fn.Body != nil {
-				return fn
-			}
+	//    opdsSuwayomiChapterThumbnail, koboThumbnail) and two page-thumbnail / HEAD
+	//    handlers (komgaBookPageThumbnail, komgaPageImageHead) are checked over the
+	//    full-package transitive call graph of internal/httpserver/*.go so no same-package
+	//    helper (package function or method) can bypass series-cover or zero-unpack bans.
+	_, _, opdsRaw := parseRelAST("internal/httpserver/opds.go")
+	var httpserverProdFiles []string
+	if err := filepath.WalkDir(filepath.Join(repoRoot, "internal", "httpserver"), func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		httpserverProdFiles = append(httpserverProdFiles, path)
 		return nil
+	}); err != nil {
+		t.Fatalf("walk internal/httpserver: %v", err)
 	}
-	checkNoSeriesBorrowOrUnpack := func(fileLabel, fnName string, fn *ast.FuncDecl, requiredBookCall string) {
-		t.Helper()
-		if fn == nil {
-			t.Fatalf("%s: %s not found", fileLabel, fnName)
-		}
-		calledRequired := false
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			sel, ok := n.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			name := sel.Sel.Name
-			if name == requiredBookCall {
-				calledRequired = true
-			}
-			switch {
-			case name == "GetForThumbnail" || name == "serveSeriesThumbOrPlaceholder" ||
-				name == "serveKomgaSeriesThumb" || strings.HasPrefix(name, "serveSeriesThumb"):
-				t.Fatalf("%s (%s) must not borrow series cover via %s()", fileLabel, fnName, name)
-			case name == "Get":
-				if recvSel, ok := sel.X.(*ast.SelectorExpr); ok && recvSel.Sel.Name == "thumbs" {
-					t.Fatalf("%s (%s) must not invoke thumbs.Get() to borrow series cover", fileLabel, fnName)
-				}
-				if recvIdent, ok := sel.X.(*ast.Ident); ok && strings.Contains(strings.ToLower(recvIdent.Name), "thumb") {
-					t.Fatalf("%s (%s) must not invoke %s.Get() to borrow series cover", fileLabel, fnName, recvIdent.Name)
-				}
-			case name == "EnsureComic" || name == "ListPages" || name == "GetPage" ||
-				name == "VisitConversionPages" || name == "OpenBook" || name == "ReadPage":
-				t.Fatalf("%s (%s) must not invoke archive-unpacking method %s()", fileLabel, fnName, name)
-			}
-			return true
-		})
-		if requiredBookCall != "" && !calledRequired {
-			t.Fatalf("%s (%s) must call %s()", fileLabel, fnName, requiredBookCall)
+	if len(httpserverProdFiles) == 0 {
+		t.Fatal("expected non-empty production Go files in internal/httpserver")
+	}
+	httpserverGraph := buildPackageCallGraphFromFiles(t, httpserverProdFiles)
+	for _, tc := range []struct {
+		handler          string
+		requiredBookCall string
+	}{
+		{handler: "komgaBookThumbnail", requiredBookCall: "GetBookCoverForThumbnail"},
+		{handler: "opdsKomgaBookThumbnail", requiredBookCall: "GetBookCover"},
+		{handler: "opdsSuwayomiChapterThumbnail", requiredBookCall: "GetBookCover"},
+		{handler: "koboThumbnail", requiredBookCall: "GetBookCover"},
+		{handler: "komgaBookPageThumbnail", requiredBookCall: ""},
+		{handler: "komgaPageImageHead", requiredBookCall: ""},
+	} {
+		if err := httpserverGraph.verifyBookThumbOrPageHeadHandler("Server."+tc.handler, tc.requiredBookCall); err != nil {
+			t.Fatalf("%v (§5.14)", err)
 		}
 	}
-	checkNoSeriesBorrowOrUnpack("internal/httpserver/komga_thumbnails.go", "komgaBookThumbnail", findFunc(thumbsAST, "komgaBookThumbnail"), "GetBookCoverForThumbnail")
-	checkNoSeriesBorrowOrUnpack("internal/httpserver/opds.go", "opdsKomgaBookThumbnail", findFunc(opdsAST, "opdsKomgaBookThumbnail"), "GetBookCover")
-	checkNoSeriesBorrowOrUnpack("internal/httpserver/opds.go", "opdsSuwayomiChapterThumbnail", findFunc(opdsAST, "opdsSuwayomiChapterThumbnail"), "GetBookCover")
-	checkNoSeriesBorrowOrUnpack("internal/httpserver/kobo.go", "koboThumbnail", findFunc(koboAST, "koboThumbnail"), "GetBookCover")
 	if !strings.Contains(string(opdsRaw), `r.Get("/series/{seriesID}/chapter/{chapterID}/thumbnail", s.opdsSuwayomiChapterThumbnail)`) {
 		t.Fatal("internal/httpserver/opds.go: suwayomiOPDSRoutes must register /series/{seriesID}/chapter/{chapterID}/thumbnail")
-	}
-	for _, fnName := range []string{"komgaBookPageThumbnail", "komgaPageImageHead"} {
-		fn := findFunc(thumbsAST, fnName)
-		if fn == nil {
-			t.Fatalf("internal/httpserver/komga_thumbnails.go: %s not found", fnName)
-		}
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if sel, ok := n.(*ast.SelectorExpr); ok {
-				switch sel.Sel.Name {
-				case "ListPages", "GetPage", "EnsureComic", "OpenBook":
-					t.Fatalf("%s must stay strictly zero-implicit-unpack; found %s (§5.14)", fnName, sel.Sel.Name)
-				}
-			}
-			return true
-		})
 	}
 
 	// 5. §2.6 Unified EventCoalescer funnel & bounded readLocalIngestFS timeout slot.
@@ -4603,4 +4570,503 @@ func TestInvariantDiffNewAnchorsSyncManualGate(t *testing.T) {
 	}
 	t.Logf("TestInvariantDiffNewAnchorsSyncManualGate: base=%s changed_prod_files=%d net_added_anchor_sections=%d (%v) violations=%d",
 		baseSHA[:min(12, len(baseSHA))], len(changes), len(netAddedIDs), netAddedIDs, len(violations))
+}
+
+type pkgCallSelectorRef struct {
+	selName      string
+	isThumbsRecv bool
+	recvHint     string
+}
+
+type pkgCallNode struct {
+	key       string
+	file      string
+	decl      *ast.FuncDecl
+	edges     map[string]struct{}
+	selectors []pkgCallSelectorRef
+	idents    []string
+}
+
+type pkgCallGraph struct {
+	nodes      map[string]*pkgCallNode
+	pkgFuncs   map[string]string
+	localTypes map[string]bool
+	retTypes   map[string]string
+}
+
+func unwrapASTTypeName(expr ast.Expr) string {
+	for expr != nil {
+		switch e := expr.(type) {
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		case *ast.Ident:
+			return e.Name
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+func buildPackageCallGraphFromFiles(t *testing.T, paths []string) *pkgCallGraph {
+	t.Helper()
+	type parsedFile struct {
+		name string
+		ast  *ast.File
+	}
+	files := make([]parsedFile, 0, len(paths))
+	for _, path := range paths {
+		fset := token.NewFileSet()
+		fileAST, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		files = append(files, parsedFile{name: filepath.ToSlash(path), ast: fileAST})
+	}
+	parsedMap := make(map[string]*ast.File, len(files))
+	for _, pf := range files {
+		parsedMap[pf.name] = pf.ast
+	}
+	return buildPackageCallGraphFromASTs(parsedMap)
+}
+
+func buildPackageCallGraphFromASTs(files map[string]*ast.File) *pkgCallGraph {
+	g := &pkgCallGraph{
+		nodes:      make(map[string]*pkgCallNode),
+		pkgFuncs:   make(map[string]string),
+		localTypes: make(map[string]bool),
+		retTypes:   make(map[string]string),
+	}
+
+	// Pass 1: collect all local type names and function/method declarations.
+	for _, fileAST := range files {
+		for _, decl := range fileAST.Decls {
+			if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.TYPE {
+				for _, spec := range gd.Specs {
+					if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name != nil {
+						g.localTypes[ts.Name.Name] = true
+					}
+				}
+			}
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv != nil && len(fn.Recv.List) > 0 {
+				if rt := unwrapASTTypeName(fn.Recv.List[0].Type); rt != "" {
+					g.localTypes[rt] = true
+				}
+			}
+		}
+	}
+	for fileName, fileAST := range files {
+		for _, decl := range fileAST.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name == nil || fn.Body == nil {
+				continue
+			}
+			var key string
+			if fn.Recv == nil || len(fn.Recv.List) == 0 {
+				key = "func:" + fn.Name.Name
+				g.pkgFuncs[fn.Name.Name] = key
+			} else {
+				rt := unwrapASTTypeName(fn.Recv.List[0].Type)
+				if rt == "" {
+					continue
+				}
+				key = "method:" + rt + "." + fn.Name.Name
+			}
+			g.nodes[key] = &pkgCallNode{
+				key:   key,
+				file:  fileName,
+				decl:  fn,
+				edges: make(map[string]struct{}),
+			}
+			if fn.Type != nil && fn.Type.Results != nil {
+				for _, res := range fn.Type.Results.List {
+					if rt := unwrapASTTypeName(res.Type); rt != "" && g.localTypes[rt] {
+						g.retTypes[key] = rt
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// Pass 2: analyze each function/method body to extract typed identifiers,
+	// direct same-package call edges, and all selector/identifier references.
+	for _, node := range g.nodes {
+		fn := node.decl
+		typedVars := make(map[string]string)
+		localVars := make(map[string]bool)
+
+		registerFields := func(fl *ast.FieldList) {
+			if fl == nil {
+				return
+			}
+			for _, field := range fl.List {
+				ft := unwrapASTTypeName(field.Type)
+				for _, name := range field.Names {
+					localVars[name.Name] = true
+					if ft != "" && g.localTypes[ft] {
+						typedVars[name.Name] = ft
+					}
+				}
+			}
+		}
+		registerFields(fn.Recv)
+		if fn.Type != nil {
+			registerFields(fn.Type.Params)
+			registerFields(fn.Type.Results)
+		}
+
+		resolveExprType := func(expr ast.Expr) string {
+			switch e := expr.(type) {
+			case *ast.Ident:
+				return typedVars[e.Name]
+			case *ast.UnaryExpr:
+				if cl, ok := e.X.(*ast.CompositeLit); ok {
+					if t := unwrapASTTypeName(cl.Type); g.localTypes[t] {
+						return t
+					}
+				}
+			case *ast.CompositeLit:
+				if t := unwrapASTTypeName(e.Type); g.localTypes[t] {
+					return t
+				}
+			case *ast.CallExpr:
+				switch fun := e.Fun.(type) {
+				case *ast.Ident:
+					if target, ok := g.pkgFuncs[fun.Name]; ok {
+						return g.retTypes[target]
+					}
+				case *ast.SelectorExpr:
+					if xi, ok := fun.X.(*ast.Ident); ok {
+						if t := typedVars[xi.Name]; t != "" {
+							return g.retTypes["method:"+t+"."+fun.Sel.Name]
+						}
+					}
+				}
+			}
+			return ""
+		}
+
+		// Pre-scan local variable declarations / short assignments for local types and shadowing.
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch stmt := n.(type) {
+			case *ast.AssignStmt:
+				for i, lhs := range stmt.Lhs {
+					id, ok := lhs.(*ast.Ident)
+					if !ok || id.Name == "_" {
+						continue
+					}
+					if stmt.Tok == token.DEFINE {
+						localVars[id.Name] = true
+					}
+					var rhs ast.Expr
+					if len(stmt.Rhs) == len(stmt.Lhs) {
+						rhs = stmt.Rhs[i]
+					} else if len(stmt.Rhs) == 1 && i == 0 {
+						rhs = stmt.Rhs[0]
+					}
+					if rhs != nil {
+						if t := resolveExprType(rhs); t != "" {
+							typedVars[id.Name] = t
+						}
+					}
+				}
+			case *ast.ValueSpec:
+				specType := unwrapASTTypeName(stmt.Type)
+				for i, name := range stmt.Names {
+					if name.Name == "_" {
+						continue
+					}
+					localVars[name.Name] = true
+					if specType != "" && g.localTypes[specType] {
+						typedVars[name.Name] = specType
+					} else if i < len(stmt.Values) {
+						if t := resolveExprType(stmt.Values[i]); t != "" {
+							typedVars[name.Name] = t
+						}
+					}
+				}
+			case *ast.FuncLit:
+				if stmt.Type != nil {
+					registerFields(stmt.Type.Params)
+					registerFields(stmt.Type.Results)
+				}
+			}
+			return true
+		})
+
+		// Walk body with parent stack so selector field names, struct literal keys, and LHS
+		// definitions are not misclassified as package-level identifier references.
+		var stack []ast.Node
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if n == nil {
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+				return false
+			}
+			var parent ast.Node
+			if len(stack) > 0 {
+				parent = stack[len(stack)-1]
+			}
+			stack = append(stack, n)
+
+			switch cur := n.(type) {
+			case *ast.SelectorExpr:
+				ref := pkgCallSelectorRef{selName: cur.Sel.Name}
+				switch x := cur.X.(type) {
+				case *ast.SelectorExpr:
+					ref.recvHint = x.Sel.Name
+					if x.Sel.Name == "thumbs" {
+						ref.isThumbsRecv = true
+					}
+				case *ast.Ident:
+					ref.recvHint = x.Name
+					if strings.Contains(strings.ToLower(x.Name), "thumb") {
+						ref.isThumbsRecv = true
+					}
+					if t := typedVars[x.Name]; t != "" {
+						target := "method:" + t + "." + cur.Sel.Name
+						if _, exists := g.nodes[target]; exists {
+							node.edges[target] = struct{}{}
+						}
+					}
+				default:
+					if t := resolveExprType(cur.X); t != "" {
+						target := "method:" + t + "." + cur.Sel.Name
+						if _, exists := g.nodes[target]; exists {
+							node.edges[target] = struct{}{}
+						}
+					}
+				}
+				node.selectors = append(node.selectors, ref)
+			case *ast.Ident:
+				if sel, ok := parent.(*ast.SelectorExpr); ok && sel.Sel == cur {
+					return true
+				}
+				if kv, ok := parent.(*ast.KeyValueExpr); ok && kv.Key == cur {
+					return true
+				}
+				if _, ok := parent.(*ast.Field); ok {
+					return true
+				}
+				if assign, ok := parent.(*ast.AssignStmt); ok && assign.Tok == token.DEFINE {
+					for _, lhs := range assign.Lhs {
+						if lhs == cur {
+							return true
+						}
+					}
+				}
+				if vs, ok := parent.(*ast.ValueSpec); ok {
+					for _, name := range vs.Names {
+						if name == cur {
+							return true
+						}
+					}
+				}
+				if !localVars[cur.Name] {
+					node.idents = append(node.idents, cur.Name)
+					if target, ok := g.pkgFuncs[cur.Name]; ok {
+						node.edges[target] = struct{}{}
+					}
+				}
+			}
+			return true
+		})
+	}
+
+	return g
+}
+
+func isForbiddenSeriesBorrowName(name string) bool {
+	switch name {
+	case "GetForThumbnail",
+		"serveSeriesThumbOrPlaceholder",
+		"serveKomgaSeriesThumb",
+		"komgaSeriesThumbnail",
+		"opdsKomgaSeriesThumbnail",
+		"opdsSuwayomiSeriesThumbnail":
+		return true
+	}
+	return strings.HasPrefix(name, "serveSeriesThumb")
+}
+
+func isForbiddenArchiveUnpackName(name string) bool {
+	switch name {
+	case "EnsureComic",
+		"ListPages",
+		"listPagesDetached",
+		"GetPage",
+		"ReadPage",
+		"VisitConversionPages",
+		"OpenBook",
+		"OpenBookStream",
+		"ReadEPUBCover":
+		return true
+	}
+	return false
+}
+
+func (g *pkgCallGraph) verifyBookThumbOrPageHeadHandler(methodName, requiredBookCall string) error {
+	startKey := "method:" + methodName
+	if _, ok := g.nodes[startKey]; !ok {
+		return fmt.Errorf("%s not found in package call graph", methodName)
+	}
+
+	type queueItem struct {
+		key  string
+		path []string
+	}
+	visited := map[string]bool{startKey: true}
+	queue := []queueItem{{key: startKey, path: []string{methodName}}}
+	calledRequired := false
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		node := g.nodes[cur.key]
+		if node == nil {
+			continue
+		}
+		chain := strings.Join(cur.path, " -> ")
+
+		for _, sel := range node.selectors {
+			if requiredBookCall != "" && sel.selName == requiredBookCall {
+				calledRequired = true
+			}
+			if isForbiddenSeriesBorrowName(sel.selName) {
+				return fmt.Errorf("%s must not reach series-cover symbol %s() (call path: %s)", methodName, sel.selName, chain)
+			}
+			if sel.selName == "Get" && sel.isThumbsRecv {
+				return fmt.Errorf("%s must not reach %s.Get() to borrow series cover (call path: %s)", methodName, sel.recvHint, chain)
+			}
+			if isForbiddenArchiveUnpackName(sel.selName) {
+				return fmt.Errorf("%s must not reach archive-unpacking symbol %s() (call path: %s)", methodName, sel.selName, chain)
+			}
+		}
+		for _, idName := range node.idents {
+			if requiredBookCall != "" && idName == requiredBookCall {
+				calledRequired = true
+			}
+			if isForbiddenSeriesBorrowName(idName) {
+				return fmt.Errorf("%s must not reach series-cover function %s() (call path: %s)", methodName, idName, chain)
+			}
+			if isForbiddenArchiveUnpackName(idName) {
+				return fmt.Errorf("%s must not reach archive-unpacking function %s() (call path: %s)", methodName, idName, chain)
+			}
+		}
+
+		nextKeys := make([]string, 0, len(node.edges))
+		for k := range node.edges {
+			nextKeys = append(nextKeys, k)
+		}
+		sort.Strings(nextKeys)
+		for _, nk := range nextKeys {
+			if visited[nk] {
+				continue
+			}
+			visited[nk] = true
+			display := strings.TrimPrefix(strings.TrimPrefix(nk, "method:"), "func:")
+			nextPath := append(append([]string(nil), cur.path...), display)
+			queue = append(queue, queueItem{key: nk, path: nextPath})
+		}
+	}
+
+	if requiredBookCall != "" && !calledRequired {
+		return fmt.Errorf("%s must reach %s() in its transitive call graph", methodName, requiredBookCall)
+	}
+	return nil
+}
+
+func TestBookThumbnailCallGraphTransitiveGateDetectsIndirectBypass(t *testing.T) {
+	parseSnippet := func(name, src string) *ast.File {
+		t.Helper()
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, name, src, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		return f
+	}
+
+	cases := []struct {
+		name      string
+		src       string
+		wantError string
+	}{
+		{
+			name: "indirect_method_helper_calling_OpenBookStream",
+			src: `package httpserver
+type Server struct{ archive any; thumbs any }
+func (s *Server) komgaBookThumbnail() { s.thumbs.GetBookCoverForThumbnail(); s.helperA() }
+func (s *Server) helperA() { s.helperB() }
+func (s *Server) helperB() { s.archive.OpenBookStream() }`,
+			wantError: "OpenBookStream",
+		},
+		{
+			name: "indirect_pkg_func_helper_calling_listPagesDetached",
+			src: `package httpserver
+type Server struct{ thumbs any }
+func (s *Server) komgaBookThumbnail() { s.thumbs.GetBookCoverForThumbnail(); hop(s) }
+func hop(srv *Server) { srv.listPagesDetached() }
+func (s *Server) listPagesDetached() {}`,
+			wantError: "listPagesDetached",
+		},
+		{
+			name: "indirect_helper_calling_ReadEPUBCover",
+			src: `package httpserver
+type Server struct{ archive any; thumbs any }
+func (s *Server) komgaBookThumbnail() { s.thumbs.GetBookCoverForThumbnail(); readWrap(s) }
+func readWrap(s *Server) { s.archive.ReadEPUBCover() }`,
+			wantError: "ReadEPUBCover",
+		},
+		{
+			name: "indirect_helper_calling_komgaSeriesThumbnail",
+			src: `package httpserver
+type Server struct{ thumbs any }
+func (s *Server) komgaBookThumbnail() { s.thumbs.GetBookCoverForThumbnail(); fallbackCover(s) }
+func fallbackCover(s *Server) { s.komgaSeriesThumbnail() }
+func (s *Server) komgaSeriesThumbnail() {}`,
+			wantError: "komgaSeriesThumbnail",
+		},
+		{
+			name: "indirect_helper_calling_opdsSuwayomiSeriesThumbnail",
+			src: `package httpserver
+type Server struct{ thumbs any }
+func (s *Server) komgaBookThumbnail() { s.thumbs.GetBookCoverForThumbnail(); s.wrap() }
+func (s *Server) wrap() { s.opdsSuwayomiSeriesThumbnail() }
+func (s *Server) opdsSuwayomiSeriesThumbnail() {}`,
+			wantError: "opdsSuwayomiSeriesThumbnail",
+		},
+		{
+			name: "indirect_helper_calling_ReadPage_from_page_head",
+			src: `package httpserver
+type Server struct{ archive any }
+func (s *Server) komgaPageImageHead() { s.sneaky() }
+func (s *Server) sneaky() { s.archive.ReadPage() }`,
+			wantError: "ReadPage",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := buildPackageCallGraphFromASTs(map[string]*ast.File{
+				"synthetic.go": parseSnippet("synthetic.go", tc.src),
+			})
+			handler := "Server.komgaBookThumbnail"
+			req := "GetBookCoverForThumbnail"
+			if strings.Contains(tc.name, "page_head") {
+				handler = "Server.komgaPageImageHead"
+				req = ""
+			}
+			err := g.verifyBookThumbOrPageHeadHandler(handler, req)
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("expected error mentioning %q, got %v", tc.wantError, err)
+			}
+		})
+	}
 }
