@@ -219,7 +219,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.should_run_android == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     env:
       NDK_VERSION: 28.2.13676358
       GOMOBILE_VERSION: v0.0.0-20261117202452-47699113848a

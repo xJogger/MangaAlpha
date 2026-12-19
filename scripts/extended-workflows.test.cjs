@@ -502,7 +502,7 @@ test('extended-verify.yml uses concurrency, smart path filtering, 3-browser Play
   assert.match(readerJob, /\/tmp\/reader-e2e\.log/);
 
   // G2: android-unit requirements aligned with android-package.yml
-  assert.match(androidJob, /timeout-minutes:\s*35/);
+  assert.match(androidJob, /timeout-minutes:\s*45/);
   const ndkVersion = androidPkgYml.match(/NDK_VERSION:\s*(\S+)/)[1];
   const gomobileVersion = androidPkgYml.match(/GOMOBILE_VERSION:\s*(\S+)/)[1];
   const setupAndroidAction = androidPkgYml.match(/(android-actions\/setup-android@[0-9a-f]{40})/)[1];
