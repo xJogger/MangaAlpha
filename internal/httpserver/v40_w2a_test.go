@@ -291,6 +291,7 @@ func TestW2AThumbnailCanceledContextNoPlaceholderNoErrorLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { thumbSvc.Close() })
 	koboSvc, err := kobo.NewService(ctx, dir, store, archSvc)
 	if err != nil {
 		t.Fatal(err)
@@ -1049,6 +1050,7 @@ func TestW2ADeleteAndHideLibraryCancelJobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { thumbSvc.Close() })
 	coverMgr := thumbnail.NewBatchManager(store, archSvc, thumbSvc, logger)
 	t.Cleanup(coverMgr.Close)
 	maintMgr := maintenance.New(store, archSvc, thumbSvc, logger)

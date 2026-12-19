@@ -222,15 +222,23 @@ jobs:
               )
               if not included:
                   return False
-              if p.startswith('internal/buildinfo/'):
+              if p.startswith(('internal/buildinfo/', 'internal/testutil/', 'internal/testsqlplan/')):
                   return False
               if p.endswith('_test.go') or p.endswith('.md'):
                   return False
+              if p.startswith('scripts/perf/'):
+                  if fnmatch.fnmatchcase(posixpath.basename(p), 'test_*.py'):
+                      return False
               if p.startswith('web/reader/'):
                   parts = p.split('/')
                   if 'tests' in parts[2:-1]:
                       return False
-                  if fnmatch.fnmatchcase(posixpath.basename(p), '*.test.*'):
+                  base = posixpath.basename(p)
+                  if (
+                      fnmatch.fnmatchcase(base, '*.test.*')
+                      or fnmatch.fnmatchcase(base, '*.e2e.py')
+                      or base == 'e2e_harness.py'
+                  ):
                       return False
               return True
 

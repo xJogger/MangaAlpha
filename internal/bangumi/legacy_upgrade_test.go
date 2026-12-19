@@ -248,9 +248,13 @@ func TestLocalArchiveUpgradeLogsDurationMS(t *testing.T) {
 			continue
 		}
 		found = true
+		scanMS, ok := rec["scan_ms"].(float64)
+		if !ok || scanMS < 0 {
+			t.Fatalf("expected scan_ms >= 0, got %v in %s", rec["scan_ms"], line)
+		}
 		dur, ok := rec["duration_ms"].(float64)
-		if !ok || dur < 1 {
-			t.Fatalf("expected duration_ms >= 1, got %v in %s", rec["duration_ms"], line)
+		if !ok || dur < max(1.0, scanMS) {
+			t.Fatalf("expected duration_ms >= max(1, scan_ms=%.0f), got %v in %s", scanMS, rec["duration_ms"], line)
 		}
 	}
 	if !found {

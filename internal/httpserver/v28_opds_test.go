@@ -103,6 +103,7 @@ func TestV28OPDSDualEntrypointsForKOReaderAndKomga(t *testing.T) {
 	archSvc := archive.NewServiceWithWebDAV(store, client, wdMgr, cacheMgr, logger)
 	defer archSvc.Close()
 	thumbSvc, _ := thumbnail.New(store, filepath.Join(dir, "thumbs"), logger)
+	defer thumbSvc.Close()
 	coverMgr := thumbnail.NewBatchManager(store, archSvc, thumbSvc, logger)
 	defer coverMgr.Close()
 	maintMgr := maintenance.New(store, archSvc, thumbSvc, logger)

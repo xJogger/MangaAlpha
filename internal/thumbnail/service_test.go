@@ -185,6 +185,7 @@ func TestMaybeGenerateAfterReadingFirstPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(service.Close)
 	page := testPNG(t, 400, 600)
 	service.MaybeGenerate(first, 2, page)
 	if _, ok, err := service.Get(context.Background(), first.SeriesID); err != nil || ok {

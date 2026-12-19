@@ -82,6 +82,7 @@ func TestV30MultiUserRBACIsolationAndCodename(t *testing.T) {
 	if err != nil {
 		t.Fatalf("thumbnail.New: %v", err)
 	}
+	defer thumbSvc.Close()
 	coverMgr := thumbnail.NewBatchManager(store, archSvc, thumbSvc, logger)
 	defer coverMgr.Close()
 	maintMgr := maintenance.New(store, archSvc, thumbSvc, logger)

@@ -213,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
         head_sha = resolve_full_commit_sha(repo, args.head)
         head_tree_oid = resolve_commit_tree_oid(repo, head_sha)
         if args.auto_base:
-            resolved_base = resolve_prev_published_release_tag(repo, args.tag)
+            resolved_base = resolve_prev_published_release_tag(repo, args.tag, head=head_sha)
         else:
             resolved_base = args.base.strip()
         changed_files = get_changed_files(repo, resolved_base, head_sha)

@@ -55,7 +55,6 @@ is_zero_oid() {
 
 ANDROID_VERSIONCODE_TAG_RE='^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$'
 FORMAL_SEMVER_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-BUILDINFO_VERSION_LINE_RE='^[[:space:]]*var[[:space:]]+Version([[:space:]]+string)?[[:space:]]*=[[:space:]]*"([^"]*)"([[:space:]]*(//.*)?)?$'
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ma-pre-push.XXXXXX")"
 cleanup() {
@@ -365,17 +364,230 @@ for entry in "${PUSH_LINES[@]}"; do
   fi
 
   if [[ "${vtag_name}" =~ ${FORMAL_SEMVER_TAG_RE} ]] && git -C "${REPO_ROOT}" cat-file -e "${tagged_sha}:internal/buildinfo/buildinfo.go" 2>/dev/null; then
-    bi_content="$(git -C "${REPO_ROOT}" cat-file -p "${tagged_sha}:internal/buildinfo/buildinfo.go" 2>/dev/null || true)"
     buildinfo_ver=""
     buildinfo_found=0
-    while IFS= read -r bi_line || [[ -n "${bi_line}" ]]; do
-      bi_line="${bi_line%$'\r'}"
-      if [[ "${bi_line}" =~ ${BUILDINFO_VERSION_LINE_RE} ]]; then
-        buildinfo_ver="${BASH_REMATCH[2]}"
-        buildinfo_found=1
-        break
-      fi
-    done <<< "${bi_content}"
+    bi_tmp="${TMP_DIR}/buildinfo-${tagged_sha}.go"
+    git -C "${REPO_ROOT}" cat-file -p "${tagged_sha}:internal/buildinfo/buildinfo.go" > "${bi_tmp}" 2>/dev/null || : > "${bi_tmp}"
+    set +e
+    buildinfo_raw="$(python3 - "${bi_tmp}" <<'PY'
+from pathlib import Path
+import sys
+
+src = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+
+tokens: list[tuple[str, str]] = []
+i = 0
+n = len(src)
+while i < n:
+    ch = src[i]
+    if ch in (" ", "\t", "\r"):
+        i += 1
+        continue
+    if ch == "\n":
+        tokens.append(("NL", "\n"))
+        i += 1
+        continue
+    if ch == "/" and i + 1 < n and src[i + 1] == "/":
+        i += 2
+        while i < n and src[i] != "\n":
+            i += 1
+        continue
+    if ch == "/" and i + 1 < n and src[i + 1] == "*":
+        i += 2
+        has_nl = False
+        while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+            if src[i] == "\n":
+                has_nl = True
+            i += 1
+        if i + 1 >= n:
+            sys.exit(1)
+        i += 2
+        if has_nl:
+            tokens.append(("NL", "\n"))
+        continue
+    if ch == '"':
+        i += 1
+        buf: list[str] = []
+        closed = False
+        while i < n:
+            c = src[i]
+            if c == "\n":
+                sys.exit(1)
+            if c == "\\":
+                if i + 1 >= n:
+                    sys.exit(1)
+                esc = src[i + 1]
+                esc_map = {
+                    "a": "\a", "b": "\b", "f": "\f", "n": "\n",
+                    "r": "\r", "t": "\t", "v": "\v", "\\": "\\", '"': '"',
+                }
+                buf.append(esc_map.get(esc, "\\" + esc))
+                i += 2
+                continue
+            if c == '"':
+                i += 1
+                closed = True
+                break
+            buf.append(c)
+            i += 1
+        if not closed:
+            sys.exit(1)
+        tokens.append(("STR", "".join(buf)))
+        continue
+    if ch == "`":
+        i += 1
+        end = src.find("`", i)
+        if end < 0:
+            sys.exit(1)
+        tokens.append(("STR", src[i:end].replace("\r", "")))
+        i = end + 1
+        continue
+    if ch == "'":
+        i += 1
+        closed = False
+        while i < n:
+            c = src[i]
+            if c == "\n":
+                sys.exit(1)
+            if c == "\\":
+                i += 2
+                continue
+            if c == "'":
+                i += 1
+                closed = True
+                break
+            i += 1
+        if not closed:
+            sys.exit(1)
+        tokens.append(("RUNE", "'"))
+        continue
+    if ch.isalpha() or ch == "_":
+        j = i + 1
+        while j < n and (src[j].isalnum() or src[j] == "_"):
+            j += 1
+        tokens.append(("IDENT", src[i:j]))
+        i = j
+        continue
+    if ch in ("(", ")", "{", "}", "=", ";", ","):
+        tokens.append(("PUNCT", ch))
+        i += 1
+        continue
+    tokens.append(("OTHER", ch))
+    i += 1
+
+def match_version_spec(spec: list[tuple[str, str]]) -> str | None:
+    if (
+        len(spec) == 3
+        and spec[0] == ("IDENT", "Version")
+        and spec[1] == ("PUNCT", "=")
+        and spec[2][0] == "STR"
+    ):
+        return spec[2][1]
+    if (
+        len(spec) == 4
+        and spec[0] == ("IDENT", "Version")
+        and spec[1] == ("IDENT", "string")
+        and spec[2] == ("PUNCT", "=")
+        and spec[3][0] == "STR"
+    ):
+        return spec[3][1]
+    return None
+
+found: list[str] = []
+brace_depth = 0
+idx = 0
+tlen = len(tokens)
+while idx < tlen:
+    kind, val = tokens[idx]
+    if kind == "PUNCT" and val == "{":
+        brace_depth += 1
+        idx += 1
+        continue
+    if kind == "PUNCT" and val == "}":
+        brace_depth = max(0, brace_depth - 1)
+        idx += 1
+        continue
+    if brace_depth == 0 and kind == "IDENT" and val == "var":
+        idx += 1
+        if idx < tlen and tokens[idx] == ("PUNCT", "("):
+            idx += 1
+            p_depth = 1
+            b_depth = 0
+            cur_spec: list[tuple[str, str]] = []
+            while idx < tlen and p_depth > 0:
+                tk, tv = tokens[idx]
+                if tk == "PUNCT" and tv == "(":
+                    p_depth += 1
+                    cur_spec.append((tk, tv))
+                elif tk == "PUNCT" and tv == ")":
+                    p_depth -= 1
+                    if p_depth == 0:
+                        if cur_spec:
+                            v = match_version_spec(cur_spec)
+                            if v is not None:
+                                found.append(v)
+                            cur_spec = []
+                        idx += 1
+                        break
+                    cur_spec.append((tk, tv))
+                elif tk == "PUNCT" and tv == "{":
+                    b_depth += 1
+                    cur_spec.append((tk, tv))
+                elif tk == "PUNCT" and tv == "}":
+                    b_depth = max(0, b_depth - 1)
+                    cur_spec.append((tk, tv))
+                elif p_depth == 1 and b_depth == 0 and (tk == "NL" or (tk == "PUNCT" and tv == ";")):
+                    if cur_spec:
+                        v = match_version_spec(cur_spec)
+                        if v is not None:
+                            found.append(v)
+                        cur_spec = []
+                else:
+                    if tk != "NL":
+                        cur_spec.append((tk, tv))
+                idx += 1
+            continue
+        p_depth = 0
+        b_depth = 0
+        cur_spec = []
+        while idx < tlen:
+            tk, tv = tokens[idx]
+            if tk == "PUNCT" and tv == "(":
+                p_depth += 1
+                cur_spec.append((tk, tv))
+            elif tk == "PUNCT" and tv == ")":
+                p_depth = max(0, p_depth - 1)
+                cur_spec.append((tk, tv))
+            elif tk == "PUNCT" and tv == "{":
+                b_depth += 1
+                cur_spec.append((tk, tv))
+            elif tk == "PUNCT" and tv == "}":
+                b_depth = max(0, b_depth - 1)
+                cur_spec.append((tk, tv))
+            elif p_depth == 0 and b_depth == 0 and (tk == "NL" or (tk == "PUNCT" and tv == ";")):
+                idx += 1
+                break
+            else:
+                if tk != "NL":
+                    cur_spec.append((tk, tv))
+            idx += 1
+        v = match_version_spec(cur_spec)
+        if v is not None:
+            found.append(v)
+        continue
+    idx += 1
+
+if len(found) != 1:
+    sys.exit(1)
+sys.stdout.write(found[0] + "!")
+PY
+    )"
+    bi_rc=$?
+    set -e
+    if [[ "${bi_rc}" -eq 0 && "${buildinfo_raw}" == *"!" ]]; then
+      buildinfo_ver="${buildinfo_raw%!}"
+      buildinfo_found=1
+    fi
     if [[ "${buildinfo_found}" -ne 1 || "${buildinfo_ver}" != "${vtag_name}" ]]; then
       {
         echo "========================================================================"

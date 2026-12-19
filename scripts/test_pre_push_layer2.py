@@ -614,7 +614,66 @@ class PrePushLayer2HardLocksTests(unittest.TestCase):
             self.assertIn("LOCK 2.3", r_missing_var.stderr)
             self.assertFalse((receipts / "waiver-audit.jsonl").exists())
 
-            # 4. Matching var Version = "v4.7.1" -> passes Lock 2.3 cleanly!
+            # 4. Block comment spoof /* var Version = "v4.7.1" */ above real v4.7.0 -> STILL BLOCKED by Lock 2.3!
+            bi_path.write_text(
+                'package buildinfo\n\n/* var Version = "v4.7.1" */\nvar Version = "v4.7.0"\n',
+                encoding="utf-8",
+            )
+            _run(["git", "add", "internal/buildinfo/buildinfo.go"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "chore: spoofed block comment Version"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            sha_spoof = _run(["git", "rev-parse", "HEAD"], cwd=clone).stdout.strip()
+            _run(["git", "tag", "-f", "v4.7.1"], cwd=clone)
+            r_spoof = _run(
+                ["git", "push", "origin", "v4.7.1"],
+                cwd=clone,
+                env=_with_waiver(dict(base_env, MA_PREPUSH_GITHUB_RUNS_JSON=json.dumps(_passing_runs_payload(sha_spoof)))),
+                check=False,
+            )
+            self.assertNotEqual(r_spoof.returncode, 0, "Lock 2.3 must ignore /* var Version = ... */ block comments")
+            self.assertIn("LOCK 2.3", r_spoof.stderr)
+            self.assertIn("v4.7.0", r_spoof.stderr)
+            self.assertFalse((receipts / "waiver-audit.jsonl").exists())
+
+            # 5. Grouped var ( ... Version = "v4.7.1" ... ) declaration block -> passes Lock 2.3 cleanly!
+            bi_path.write_text(
+                'package buildinfo\n\nvar (\n\tOther = "ignored"\n\tVersion = "v4.7.1"\n)\n',
+                encoding="utf-8",
+            )
+            _run(["git", "add", "internal/buildinfo/buildinfo.go"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "chore: grouped var Version v4.7.1"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            sha_grouped = _run(["git", "rev-parse", "HEAD"], cwd=clone).stdout.strip()
+            _run(["git", "tag", "-f", "v4.7.1"], cwd=clone)
+            r_grouped = _run(
+                ["git", "push", "origin", "v4.7.1"],
+                cwd=clone,
+                env=_with_waiver(dict(base_env, MA_PREPUSH_GITHUB_RUNS_JSON=json.dumps(_passing_runs_payload(sha_grouped)))),
+                check=False,
+            )
+            self.assertEqual(r_grouped.returncode, 0, r_grouped.stderr)
+            _run(["git", "push", "-q", "origin", ":refs/tags/v4.7.1"], cwd=clone, env=base_env)
+
+            # 6. Typed raw-string literal in var block -> passes Lock 2.3 cleanly!
+            bi_path.write_text(
+                'package buildinfo\n\nvar (\n\tVersion string = `v4.7.1`\n)\n',
+                encoding="utf-8",
+            )
+            _run(["git", "add", "internal/buildinfo/buildinfo.go"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "chore: raw string Version v4.7.1"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            sha_raw = _run(["git", "rev-parse", "HEAD"], cwd=clone).stdout.strip()
+            _run(["git", "tag", "-f", "v4.7.1"], cwd=clone)
+            r_raw = _run(
+                ["git", "push", "origin", "v4.7.1"],
+                cwd=clone,
+                env=_with_waiver(dict(base_env, MA_PREPUSH_GITHUB_RUNS_JSON=json.dumps(_passing_runs_payload(sha_raw)))),
+                check=False,
+            )
+            self.assertEqual(r_raw.returncode, 0, r_raw.stderr)
+            _run(["git", "push", "-q", "origin", ":refs/tags/v4.7.1"], cwd=clone, env=base_env)
+
+            # 7. Matching single-line var Version = "v4.7.1" -> passes Lock 2.3 cleanly!
             bi_path.write_text('package buildinfo\n\nvar Version = "v4.7.1"\n', encoding="utf-8")
             _run(["git", "add", "internal/buildinfo/buildinfo.go"], cwd=clone)
             _run(["git", "commit", "-q", "-m", "chore: bump buildinfo v4.7.1"], cwd=clone)

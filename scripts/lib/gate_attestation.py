@@ -296,16 +296,22 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
 GATE_RUNNER_EXTRA_RULES: dict[str, tuple[str, ...]] = {
     "go_race": ("scripts/go-test-race.sh",),
     "cpp_fuzz_60s": ("scripts/heavy-verify/run-all.sh",),
-    "web_e2e_dual": ("scripts/verify-web-e2e-dual.sh",),
+    "web_e2e_dual": (
+        "scripts/verify-web-e2e-dual.sh",
+        "scripts/build-reader.sh",
+    ),
     "real_bubble_5a": (
         "scripts/verify-real-bubble-suite.sh",
         "scripts/lib/real_bubble_ratchet.py",
         "scripts/verify-android-real-bubble.sh",
+        "scripts/lib/android_harness/**",
+        "scripts/build-reader.sh",
     ),
     "android_kvm_smoke": (
         "scripts/verify-android-kvm-matrix.sh",
         "scripts/android*smoke*",
         "scripts/verify-android-emu-smoke.sh",
+        "scripts/lib/android_harness/**",
     ),
 }
 
@@ -344,7 +350,9 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "exclude": (
             "**/*.md",
-            "**/jni/**/tests/**",
+            "**/jni/**/tests/host_*",
+            "**/jni/**/tests/*_test.cpp",
+            "**/jni/**/tests/test_*",
         ),
     },
     "soak": {
@@ -379,6 +387,8 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
             "go.sum",
             "scripts/heavy-verify/run-all.sh",
             "scripts/heavy-verify/arm64_prod_and_apk.sh",
+            "scripts/build-reader.sh",
+            "scripts/build-bubble-wasm.sh",
         ),
         "exclude": (
             "**/*.md",
@@ -401,14 +411,20 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
             "go.sum",
             "scripts/heavy-verify/run-all.sh",
             "scripts/heavy-verify/arm64_prod_and_apk.sh",
+            "scripts/lib/android_harness/**",
+            "scripts/verify-android-emu-smoke.sh",
+            "scripts/build-reader.sh",
         ),
         "exclude": (
             "**/*.md",
             "**/*_test.go",
-            "android/**/src/test/**",
-            "android/**/src/androidTest/**",
+            "**/jni/**/tests/**",
+            "android/**/src/test*/**",
+            "android/**/src/androidTest*/**",
             "web/reader/**/*.test.*",
             "web/reader/**/tests/**",
+            "web/reader/**/*.e2e.py",
+            "web/reader/**/e2e_harness.py",
         ),
     },
 }
@@ -1373,25 +1389,33 @@ def _list_local_formal_tags(repo: Path) -> list[tuple[tuple[int, int, int], str]
     return tags
 
 
-def _verify_local_tag_exists(repo: Path, tag_name: str) -> str:
+def _resolve_verified_local_tag_sha(repo: Path, tag_name: str) -> str:
     proc = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--verify", f"refs/tags/{tag_name}^{{commit}}"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
-    if proc.returncode != 0 or not RE_FULL_SHA.match(proc.stdout.strip()):
+    sha = proc.stdout.strip().lower()
+    if proc.returncode != 0 or not RE_FULL_SHA.match(sha):
         raise AttestationError(
             f"Published GitHub Release tag {tag_name!r} is missing locally in {repo}; "
             "run `git fetch --tags origin` and retry"
         )
+    return sha
+
+
+def _verify_local_tag_exists(repo: Path, tag_name: str) -> str:
+    _resolve_verified_local_tag_sha(repo, tag_name)
     return tag_name
 
 
 def _select_published_release_tag(
+    repo: Path,
     payload: Any,
     target_ver: tuple[int, int, int] | None,
     *,
+    target_head_sha: str | None = None,
     source_label: str,
 ) -> str:
     if not isinstance(payload, list):
@@ -1399,6 +1423,7 @@ def _select_published_release_tag(
             f"GitHub Releases response from {source_label} must be a JSON array (got {type(payload).__name__})"
         )
     candidates: list[tuple[tuple[int, int, int], str]] = []
+    seen_tags: set[str] = set()
     for item in payload:
         if not isinstance(item, dict):
             continue
@@ -1406,21 +1431,29 @@ def _select_published_release_tag(
             continue
         tag_name = str(item.get("tag_name") or "").strip()
         ver = _parse_formal_semver_tag(tag_name)
-        if ver is None:
+        if ver is None or tag_name in seen_tags:
             continue
         if target_ver is not None and not (ver < target_ver):
             continue
+        seen_tags.add(tag_name)
         candidates.append((ver, tag_name))
-    if not candidates:
-        return ""
-    candidates.sort()
-    return candidates[-1][1]
+    candidates.sort(reverse=True)
+    for _ver, tag_name in candidates:
+        _verify_local_tag_exists(repo, tag_name)
+        if target_ver is None:
+            assert target_head_sha is not None
+            tag_commit_sha = _resolve_verified_local_tag_sha(repo, tag_name)
+            if _is_git_ancestor(repo, target_head_sha, tag_commit_sha):
+                continue
+        return tag_name
+    return ""
 
 
 def resolve_prev_published_release_tag(
     repo: Path,
     target_tag: str = "",
     *,
+    head: str = "HEAD",
     gh_repo: str = "",
     allow_git_tag_fallback: bool = False,
 ) -> str:
@@ -1436,6 +1469,9 @@ def resolve_prev_published_release_tag(
       4. Fail-closed `gh api repos/<gh_repo>/releases?per_page=100`.
     """
     target_ver = _extract_target_semver(target_tag)
+    target_head_sha: str | None = None
+    if target_ver is None:
+        target_head_sha = resolve_full_commit_sha(repo, head, require_in_repo=True)
 
     # Priority 1: Explicit Releases JSON / File injection (fail-closed)
     for env_key in ("MA_PREPUSH_GITHUB_RELEASES_JSON", "MA_GITHUB_RELEASES_JSON"):
@@ -1445,8 +1481,13 @@ def resolve_prev_published_release_tag(
                 payload = json.loads(raw_json)
             except json.JSONDecodeError as exc:
                 raise AttestationError(f"Invalid JSON in {env_key}: {exc}") from exc
-            selected = _select_published_release_tag(payload, target_ver, source_label=env_key)
-            return _verify_local_tag_exists(repo, selected) if selected else ""
+            return _select_published_release_tag(
+                repo,
+                payload,
+                target_ver,
+                target_head_sha=target_head_sha,
+                source_label=env_key,
+            )
 
     for env_key in ("MA_PREPUSH_GITHUB_RELEASES_FILE", "MA_GITHUB_RELEASES_FILE"):
         raw_path = (os.environ.get(env_key) or "").strip()
@@ -1458,16 +1499,25 @@ def resolve_prev_published_release_tag(
                 payload = json.loads(file_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
                 raise AttestationError(f"Failed to read/parse GitHub Releases file {file_path} ({env_key}): {exc}") from exc
-            selected = _select_published_release_tag(payload, target_ver, source_label=f"{env_key}={file_path}")
-            return _verify_local_tag_exists(repo, selected) if selected else ""
+            return _select_published_release_tag(
+                repo,
+                payload,
+                target_ver,
+                target_head_sha=target_head_sha,
+                source_label=f"{env_key}={file_path}",
+            )
 
     # Priority 2: Fast-return "" when repo has zero historical local formal tags
     local_tags = _list_local_formal_tags(repo)
-    prior_local = (
-        [(v, n) for v, n in local_tags if v < target_ver]
-        if target_ver is not None
-        else list(local_tags)
-    )
+    if target_ver is not None:
+        prior_local = [(v, n) for v, n in local_tags if v < target_ver]
+    else:
+        assert target_head_sha is not None
+        prior_local = [
+            (v, n)
+            for v, n in local_tags
+            if not _is_git_ancestor(repo, target_head_sha, _resolve_verified_local_tag_sha(repo, n))
+        ]
     if not prior_local:
         return ""
 
@@ -1508,8 +1558,13 @@ def resolve_prev_published_release_tag(
     except json.JSONDecodeError as exc:
         raise AttestationError(f"Invalid JSON from `gh api {endpoint}`: {exc}") from exc
 
-    selected = _select_published_release_tag(payload, target_ver, source_label=f"gh api {endpoint}")
-    return _verify_local_tag_exists(repo, selected) if selected else ""
+    return _select_published_release_tag(
+        repo,
+        payload,
+        target_ver,
+        target_head_sha=target_head_sha,
+        source_label=f"gh api {endpoint}",
+    )
 
 
 def validate_gate_metrics(
@@ -1820,20 +1875,23 @@ def _is_git_ancestor(repo: Path, ancestor_sha: str, descendant_sha: str) -> bool
 
 def _enumerate_candidate_ancestors(repo: Path, head_sha: str, base_ref: str = "") -> list[str]:
     """Enumerate bounded candidate ancestor commits (excluding head_sha) from nearest to farthest."""
+    head_norm = head_sha.strip().lower()
     base_clean = (base_ref or "").strip()
     if base_clean:
         try:
             base_sha = resolve_full_commit_sha(repo, base_clean, require_in_repo=True)
         except (AttestationError, ValueError, RuntimeError):
             base_sha = ""
-        if base_sha and base_sha != head_sha and _is_git_ancestor(repo, base_sha, head_sha):
+        if base_sha == head_norm:
+            return []
+        if base_sha and _is_git_ancestor(repo, base_sha, head_norm):
             try:
                 out = run_git(
                     repo,
                     [
                         "rev-list",
                         f"--max-count={MAX_ANCESTOR_SEARCH_WITH_BASE + 1}",
-                        f"{base_sha}..{head_sha}",
+                        f"{base_sha}..{head_norm}",
                     ],
                 )
             except RuntimeError:
@@ -1841,7 +1899,7 @@ def _enumerate_candidate_ancestors(repo: Path, head_sha: str, base_ref: str = ""
             between = [
                 ln.strip().lower()
                 for ln in out.splitlines()
-                if ln.strip() and ln.strip().lower() != head_sha
+                if ln.strip() and ln.strip().lower() != head_norm
             ]
             if len(between) < MAX_ANCESTOR_SEARCH_WITH_BASE:
                 between.append(base_sha)
@@ -1850,14 +1908,14 @@ def _enumerate_candidate_ancestors(repo: Path, head_sha: str, base_ref: str = ""
     try:
         out = run_git(
             repo,
-            ["rev-list", f"--max-count={MAX_ANCESTOR_SEARCH_NO_BASE + 1}", head_sha],
+            ["rev-list", f"--max-count={MAX_ANCESTOR_SEARCH_NO_BASE + 1}", head_norm],
         )
     except RuntimeError:
         return []
     ancestors = [
         ln.strip().lower()
         for ln in out.splitlines()
-        if ln.strip() and ln.strip().lower() != head_sha
+        if ln.strip() and ln.strip().lower() != head_norm
     ]
     return ancestors[:MAX_ANCESTOR_SEARCH_NO_BASE]
 
@@ -2029,16 +2087,49 @@ def verify_receipts(
 
     schema_ver = receipt.get("schema_version") if receipt is not None else None
     receipt_tree_oid = str(receipt.get("tree_oid") or "").strip().lower() if receipt is not None else ""
+
+    # Anti-Masking Guard (head envelope): if <head_sha>.json exists with invalid schema_version
+    # or mismatched tree_oid, reject all required gates immediately without ancestor inheritance.
+    if receipt is not None:
+        head_envelope_err: str | None = None
+        if schema_ver != SCHEMA_VERSION:
+            head_envelope_err = (
+                f"unsupported schema_version={schema_ver!r} (expected {SCHEMA_VERSION}; "
+                "legacy schema v1 receipts are rejected)"
+            )
+        elif tree_err is not None:
+            head_envelope_err = tree_err
+        elif not RE_FULL_SHA.match(receipt_tree_oid) or receipt_tree_oid != resolved_tree_oid:
+            head_envelope_err = (
+                f"tree_oid mismatch: receipt={receipt_tree_oid!r} != commit^{{tree}}={resolved_tree_oid!r}"
+            )
+        if head_envelope_err is not None:
+            for gate in required_gates:
+                failed.append(gate)
+                invalid_reasons[gate] = head_envelope_err
+            if "gcp_arm64_heavy" in required_gates:
+                missing_gcp_stages = list(req_gcp_stages)
+            return ReceiptVerificationResult(
+                False,
+                passed,
+                missing,
+                failed,
+                invalid_reasons,
+                receipt,
+                inherited_gates=inherited_gates,
+                missing_gcp_stages=missing_gcp_stages,
+            )
+
     key = load_attest_key(receipts_dir)
 
     # Lazy caches for bounded ancestor inheritance checks
     ancestors_loaded = False
     candidate_ancestors: list[str] = []
-    anc_receipt_cache: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
+    anc_receipt_state_cache: dict[str, tuple[str, dict[str, Any] | None]] = {}
     anc_tree_cache: dict[str, str | None] = {}
     anc_delta_files_cache: dict[str, list[str] | None] = {}
     anc_delta_gcp_stages_cache: dict[str, set[str] | None] = {}
-    anc_gcp_skipped_cache: dict[str, set[str] | None] = {}
+    anc_gcp_state_cache: dict[str, tuple[str, set[str] | None]] = {}
 
     def _get_candidate_ancestors() -> list[str]:
         nonlocal ancestors_loaded, candidate_ancestors
@@ -2047,19 +2138,6 @@ def verify_receipts(
             if allow_inheritance and repo is not None and key is not None:
                 candidate_ancestors = _enumerate_candidate_ancestors(repo, sha, base_ref=base_ref)
         return candidate_ancestors
-
-    def _get_anc_receipt(anc_sha: str) -> dict[str, Any] | None:
-        if anc_sha not in anc_receipt_cache:
-            if not receipt_path_for_commit(receipts_dir, anc_sha).is_file():
-                anc_receipt_cache[anc_sha] = (None, None)
-            else:
-                anc_receipt_cache[anc_sha] = read_raw_receipt(receipts_dir, anc_sha)
-        data, err = anc_receipt_cache[anc_sha]
-        if err is not None or data is None or data.get("schema_version") != SCHEMA_VERSION:
-            return None
-        if not isinstance(data.get("gates"), dict):
-            return None
-        return data
 
     def _get_anc_tree(anc_sha: str) -> str | None:
         if anc_sha not in anc_tree_cache:
@@ -2071,6 +2149,29 @@ def verify_receipts(
                 except RuntimeError:
                     anc_tree_cache[anc_sha] = None
         return anc_tree_cache[anc_sha]
+
+    def _inspect_anc_receipt(anc_sha: str) -> tuple[str, dict[str, Any] | None]:
+        """Classify ancestor receipt top-level as ('absent', None), ('invalid', None), or ('valid', data)."""
+        if anc_sha not in anc_receipt_state_cache:
+            if not receipt_path_for_commit(receipts_dir, anc_sha).is_file():
+                anc_receipt_state_cache[anc_sha] = ("absent", None)
+            else:
+                data, err = read_raw_receipt(receipts_dir, anc_sha)
+                if (
+                    err is not None
+                    or data is None
+                    or data.get("schema_version") != SCHEMA_VERSION
+                    or not isinstance(data.get("gates"), dict)
+                ):
+                    anc_receipt_state_cache[anc_sha] = ("invalid", None)
+                else:
+                    anc_tree = str(data.get("tree_oid") or "").strip().lower()
+                    expected_anc_tree = _get_anc_tree(anc_sha)
+                    if not expected_anc_tree or not RE_FULL_SHA.match(anc_tree) or anc_tree != expected_anc_tree:
+                        anc_receipt_state_cache[anc_sha] = ("invalid", None)
+                    else:
+                        anc_receipt_state_cache[anc_sha] = ("valid", data)
+        return anc_receipt_state_cache[anc_sha]
 
     def _get_anc_delta_files(anc_sha: str) -> list[str] | None:
         if anc_sha not in anc_delta_files_cache:
@@ -2093,32 +2194,32 @@ def verify_receipts(
                 anc_delta_gcp_stages_cache[anc_sha] = set(dstages)
         return anc_delta_gcp_stages_cache[anc_sha]
 
-    def _validate_anc_entry_envelope(anc_sha: str, gate_id: str) -> dict[str, Any] | None:
+    def _inspect_anc_entry(anc_sha: str, gate_id: str) -> tuple[str, dict[str, Any] | None]:
+        """Classify ancestor gate entry as ('absent', None), ('invalid', None), or ('pass', metrics)."""
         if key is None:
-            return None
-        anc_data = _get_anc_receipt(anc_sha)
-        if anc_data is None:
-            return None
+            return "invalid", None
+        rec_state, anc_data = _inspect_anc_receipt(anc_sha)
+        if rec_state == "absent":
+            return "absent", None
+        if rec_state != "valid" or anc_data is None:
+            return "invalid", None
         anc_gates = anc_data["gates"]
         if gate_id not in anc_gates:
-            return None
+            return "absent", None
         anc_entry = anc_gates.get(gate_id)
         if not isinstance(anc_entry, dict):
-            return None
+            return "invalid", None
         if anc_entry.get("dirty_worktree") is not False:
-            return None
+            return "invalid", None
         if str(anc_entry.get("status") or "").strip().upper() != "PASS":
-            return None
+            return "invalid", None
         anc_metrics = anc_entry.get("metrics")
         if not isinstance(anc_metrics, dict):
-            return None
+            return "invalid", None
         anc_tree = str(anc_data.get("tree_oid") or "").strip().lower()
-        expected_anc_tree = _get_anc_tree(anc_sha)
-        if not expected_anc_tree or not RE_FULL_SHA.match(anc_tree) or anc_tree != expected_anc_tree:
-            return None
         sig = anc_entry.get("hmac_sha256")
         if not isinstance(sig, str) or not sig.strip():
-            return None
+            return "invalid", None
         sig_norm = sig.strip().lower()
         expected_sig = compute_gate_hmac(
             key,
@@ -2130,18 +2231,22 @@ def verify_receipts(
             metrics=anc_metrics,
         )
         if not RE_HEX_64.match(sig_norm) or not hmac.compare_digest(expected_sig, sig_norm):
-            return None
-        return anc_metrics
+            return "invalid", None
+        return "pass", anc_metrics
 
-    def _get_anc_gcp_skipped(anc_sha: str) -> set[str] | None:
-        if anc_sha not in anc_gcp_skipped_cache:
-            anc_metrics = _validate_anc_entry_envelope(anc_sha, "gcp_arm64_heavy")
-            if anc_metrics is None:
-                anc_gcp_skipped_cache[anc_sha] = None
+    def _get_anc_gcp_state(anc_sha: str) -> tuple[str, set[str] | None]:
+        """Classify ancestor gcp_arm64_heavy as ('absent', None), ('invalid', None), or ('pass', skipped_set)."""
+        if anc_sha not in anc_gcp_state_cache:
+            entry_state, anc_metrics = _inspect_anc_entry(anc_sha, "gcp_arm64_heavy")
+            if entry_state != "pass" or anc_metrics is None:
+                anc_gcp_state_cache[anc_sha] = (entry_state, None)
             else:
                 anc_skipped, base_errs = _validate_gcp_heavy_base_metrics(anc_metrics)
-                anc_gcp_skipped_cache[anc_sha] = None if (base_errs or anc_skipped is None) else anc_skipped
-        return anc_gcp_skipped_cache[anc_sha]
+                if base_errs or anc_skipped is None:
+                    anc_gcp_state_cache[anc_sha] = ("invalid", None)
+                else:
+                    anc_gcp_state_cache[anc_sha] = ("pass", anc_skipped)
+        return anc_gcp_state_cache[anc_sha]
 
     for gate in required_gates:
         if gate == "gcp_arm64_heavy":
@@ -2189,8 +2294,13 @@ def verify_receipts(
                 for stage in remaining_stages:
                     found_anc = ""
                     for anc_sha in ancs:
-                        anc_skipped = _get_anc_gcp_skipped(anc_sha)
-                        if anc_skipped is None or stage in anc_skipped:
+                        gcp_state, anc_skipped = _get_anc_gcp_state(anc_sha)
+                        if gcp_state == "invalid":
+                            # Anti-Masking Guard: never cross a corrupted/FAIL/tampered ancestor to an older PASS.
+                            break
+                        if gcp_state == "absent" or anc_skipped is None:
+                            continue
+                        if stage in anc_skipped:
                             continue
                         delta_stages = _get_anc_delta_gcp_stages(anc_sha)
                         if delta_stages is None or stage in delta_stages:
@@ -2261,8 +2371,11 @@ def verify_receipts(
         watched_patterns = COMPILED_GATE_RULES.get(gate, ()) + COMPILED_GATE_RUNNER_EXTRA_RULES.get(gate, ())
         inherited_sha = ""
         for anc_sha in _get_candidate_ancestors():
-            anc_metrics = _validate_anc_entry_envelope(anc_sha, gate)
-            if anc_metrics is None:
+            entry_state, anc_metrics = _inspect_anc_entry(anc_sha, gate)
+            if entry_state == "invalid":
+                # Anti-Masking Guard: never cross a corrupted/FAIL/PARTIAL/tampered ancestor to an older PASS.
+                break
+            if entry_state == "absent" or anc_metrics is None:
                 continue
             anc_metric_errors = validate_gate_metrics(
                 gate,
@@ -2274,7 +2387,8 @@ def verify_receipts(
                 repo_go_package_count=repo_go_package_count,
             )
             if anc_metric_errors:
-                continue
+                # Anti-Masking Guard: explicit gate entry with invalid metrics blocks older fallback.
+                break
             delta_files = _get_anc_delta_files(anc_sha)
             if delta_files is None:
                 continue

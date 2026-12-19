@@ -61,6 +61,7 @@ func TestV2AuthAndMihonKomgaContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer thumbnailService.Close()
 	thumbnailService.SetBangumiCoverFetcher(bangumiSvc.FetchCoverBytes)
 	archiveService := archive.NewServiceWithWebDAV(store, client, webdavMgr, cacheManager, logger)
 	defer archiveService.Close()

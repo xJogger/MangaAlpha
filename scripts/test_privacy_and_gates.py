@@ -3262,7 +3262,9 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             (["internal/localfs/scan_test.go", "internal/localfs/sub/deep_test.go"], []),
             (["internal/importedcover/cover_test.go", "internal/netguard/ssrf_test.go"], []),
             (["android/src/test/RootTest.kt", "android/app/src/test/UnitTest.kt", "android/app/src/androidTest/InstrTest.kt"], []),
+            (["android/app/src/testStandard/java/FooTest.kt", "android/app/src/testEink/java/BarTest.kt"], []),
             (["web/reader/root.test.ts", "web/reader/host/bubble.test.cjs", "web/reader/tests/a.ts", "web/reader/host/tests/b.ts"], []),
+            (["web/reader/bubble.e2e.py", "web/reader/sub/swipe.e2e.py", "web/reader/e2e_harness.py"], []),
             (["docs/examples/docker-compose.yml"], []),
             # 6 Go fuzz packages' *_test.go trigger go-fuzz ONLY (excluded from soak/docker)
             (["internal/archive/fuzz_test.go"], ["go-fuzz"]),
@@ -3275,10 +3277,14 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             (["internal/localfs/scan.go"], ["go-fuzz", "soak", "docker"]),
             (["internal/importedcover/cover.go"], ["go-fuzz", "soak", "docker"]),
             (["internal/netguard/ssrf.go"], ["go-fuzz", "soak", "docker"]),
-            # cpp-fuzz vs jni/tests exclusion
+            # cpp-fuzz vs jni/tests calibration: fuzz_*.cpp -> cpp-fuzz only; host_*/test_*/*_test.cpp -> []
             (["android/app/src/main/jni/bubble_detector_core.cpp"], ["cpp-fuzz", "apk"]),
-            (["android/app/src/main/jni/tests/host_bubble_test.cpp"], ["apk"]),
-            (["custom/jni/tests/unit.cpp"], ["apk"]),
+            (["android/app/src/main/jni/bubble_core.cpp"], ["cpp-fuzz", "apk"]),
+            (["android/app/src/main/jni/tests/fuzz_bubble_detector.cpp"], ["cpp-fuzz"]),
+            (["android/app/src/main/jni/tests/fuzz_spatial_color_filter.cpp"], ["cpp-fuzz"]),
+            (["android/app/src/main/jni/tests/host_bubble_detector_test.cpp"], []),
+            (["android/app/src/main/jni/tests/host_filter_golden_test.cpp"], []),
+            (["custom/jni/tests/test_unit.cpp"], []),
             # soak-only
             (["cmd/perfseed/main.go"], ["soak"]),
             (["scripts/heavy-verify/soak_and_chaos.py"], ["soak"]),
@@ -3293,14 +3299,18 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             (["docker-compose.yml"], ["docker"]),
             (["./docker-compose.prod.yml"], ["docker"]),
             (["docker/entrypoint.sh"], ["docker"]),
+            (["scripts/build-bubble-wasm.sh"], ["docker"]),
             # docker + apk
             (["scripts/heavy-verify/arm64_prod_and_apk.sh"], ["docker", "apk"]),
+            (["scripts/build-reader.sh"], ["docker", "apk"]),
             # apk-only
             (["android/app/src/main/Main.kt"], ["apk"]),
             (["mobile/bridge.go"], ["apk"]),
             (["mobile/bridge_test.go"], []),
             (["web/reader/host/App.ts"], ["apk"]),
             (["models/micro.mabm"], ["apk"]),
+            (["scripts/lib/android_harness/smoke_runner.py"], ["apk"]),
+            (["scripts/verify-android-emu-smoke.sh"], ["apk"]),
             # go.mod / go.sum -> go-fuzz + soak + docker + apk (not cpp-fuzz)
             (["go.mod"], ["go-fuzz", "soak", "docker", "apk"]),
             (["go.sum"], ["go-fuzz", "soak", "docker", "apk"]),
@@ -3538,6 +3548,83 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             self.assertEqual(r_p4_ok.returncode, 0, r_p4_ok.stderr)
             self.assertEqual(json.loads(r_p4_ok.stdout)["resolved_base"], "v4.6.0")
 
+            # P1-1: Without --tag, exclude published tags coinciding with --head or descendants of --head.
+            _run(["git", "tag", "v4.7.1", head_sha], cwd=repo)
+            sha_460 = _run(["git", "rev-parse", "v4.6.0^{commit}"], cwd=repo).stdout.strip()
+            sha_459 = _run(["git", "rev-parse", "v4.5.9^{commit}"], cwd=repo).stdout.strip()
+            published_all = json.dumps([
+                {"tag_name": "v4.7.1", "draft": False, "prerelease": False},
+                {"tag_name": "v4.7.0", "draft": True, "prerelease": False},
+                {"tag_name": "v4.6.0", "draft": False, "prerelease": False},
+                {"tag_name": "v4.5.9", "draft": False, "prerelease": False},
+            ])
+            # HEAD == v4.7.1 (published) with no --tag -> skips v4.7.1 and backtracks to v4.6.0!
+            r_head_eq = self._run_gates(
+                repo,
+                receipts,
+                ["--auto-base", "--head", "HEAD", "--include-release-gates", "--json"],
+                env_extra={"MA_PREPUSH_GITHUB_RELEASES_JSON": published_all},
+            )
+            self.assertEqual(r_head_eq.returncode, 0, r_head_eq.stderr)
+            d_head_eq = json.loads(r_head_eq.stdout)
+            self.assertEqual(d_head_eq["resolved_base"], "v4.6.0")
+            self.assertIn("internal/database/x.go", d_head_eq["changed_files"])
+
+            # --head <v4.6.0 SHA> with no --tag -> skips descendant v4.7.1 and coinciding v4.6.0 -> selects v4.5.9!
+            r_old_head = self._run_gates(
+                repo,
+                receipts,
+                ["--auto-base", "--head", sha_460, "--include-release-gates", "--json"],
+                env_extra={"MA_PREPUSH_GITHUB_RELEASES_JSON": published_all},
+            )
+            self.assertEqual(r_old_head.returncode, 0, r_old_head.stderr)
+            self.assertEqual(json.loads(r_old_head.stdout)["resolved_base"], "v4.5.9")
+
+            # --head <v4.5.9 SHA> with no --tag -> all published tags are >= head -> returns ""!
+            r_oldest = self._run_gates(
+                repo,
+                receipts,
+                ["--auto-base", "--head", sha_459, "--json"],
+                env_extra={"MA_PREPUSH_GITHUB_RELEASES_JSON": published_all},
+            )
+            self.assertEqual(r_oldest.returncode, 0, r_oldest.stderr)
+            self.assertEqual(json.loads(r_oldest.stdout)["resolved_base"], "")
+
+            # Fail-closed preserved when a higher published tag is missing locally even with target_tag == ""!
+            r_missing_higher = self._run_gates(
+                repo,
+                receipts,
+                ["--auto-base", "--head", head_sha, "--json"],
+                env_extra={
+                    "MA_PREPUSH_GITHUB_RELEASES_JSON": json.dumps([
+                        {"tag_name": "v4.7.2", "draft": False, "prerelease": False},
+                        {"tag_name": "v4.6.0", "draft": False, "prerelease": False},
+                    ])
+                },
+            )
+            self.assertEqual(r_missing_higher.returncode, 2)
+            self.assertIn("git fetch --tags origin", r_missing_higher.stderr)
+
+            # Priority 2/3 local fallback also excludes head & descendants of head when target_tag == ""
+            self.assertEqual(
+                gate_attestation.resolve_prev_published_release_tag(
+                    repo, "", head=head_sha, allow_git_tag_fallback=True
+                ),
+                "v4.7.0",
+            )
+            self.assertEqual(
+                gate_attestation.resolve_prev_published_release_tag(
+                    repo, "", head=sha_460, allow_git_tag_fallback=True
+                ),
+                "v4.5.9",
+            )
+            self.assertEqual(
+                gate_attestation.resolve_prev_published_release_tag(
+                    repo, "", head=sha_459, allow_git_tag_fallback=True
+                ),
+                "",
+            )
+
     def test_ancestor_receipt_inheritance_eight_positive_and_negative_cases(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-v32-inherit-") as td:
             root = Path(td)
@@ -3676,9 +3763,13 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
                 ("scripts/go-test-race.sh", "go_race"),
                 ("scripts/heavy-verify/run-all.sh", "cpp_fuzz_60s"),
                 ("scripts/verify-web-e2e-dual.sh", "web_e2e_dual"),
+                ("scripts/build-reader.sh", "web_e2e_dual"),
                 ("scripts/lib/real_bubble_ratchet.py", "real_bubble_5a"),
+                ("scripts/lib/android_harness/real_bubble_runner.py", "real_bubble_5a"),
+                ("scripts/build-reader.sh", "real_bubble_5a"),
                 ("scripts/verify-android-kvm-matrix.sh", "android_kvm_smoke"),
                 ("scripts/verify-android-emu-smoke.sh", "android_kvm_smoke"),
+                ("scripts/lib/android_harness/smoke_runner.py", "android_kvm_smoke"),
             ]
             for runner_rel, invalidated_gate in runner_cases:
                 with self.subTest(runner=runner_rel, gate=invalidated_gate):
@@ -3876,6 +3967,188 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             )
             self.assertFalse(vr_over_50["verified"], "depth 52 must exceed 50-commit cap even with base_ref")
             self.assertEqual(vr_over_50["missing_gates"], ["go_race"])
+
+            # Case 9 (Nit-1): base_ref resolving to head_sha must return [] ancestors (never cross base_ref!)
+            self.assertEqual(gate_attestation._enumerate_candidate_ancestors(repo, c_docs, base_ref=c_docs), [])
+            vr_same_base = gate_attestation.verify_receipts_with_details(
+                receipts, c_docs, ["go_race"], repo=repo, base_ref=c_docs
+            )
+            self.assertFalse(vr_same_base["verified"])
+            self.assertEqual(vr_same_base["missing_gates"], ["go_race"])
+            self.assertEqual(vr_same_base["inherited_gates"], {})
+
+            # Case 10 (P1-4 — Head top-level envelope guard):
+            # <head> has schema_version=1 or tampered tree_oid and does NOT contain go_race/gcp_arm64_heavy ->
+            # MUST mark all required gates as failed and refuse ancestor inheritance!
+            _run(["git", "checkout", "-q", anc0], cwd=repo)
+            c_v1_head = commit_files({"docs/v1_head.md": "v1\n"}, "docs: v1 head receipt")
+            (receipts / f"{c_v1_head}.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "commit_sha": c_v1_head,
+                    "tree_oid": gate_attestation.resolve_commit_tree_oid(repo, c_v1_head),
+                    "gates": {},
+                }),
+                encoding="utf-8",
+            )
+            vr_v1_head = gate_attestation.verify_receipts_with_details(
+                receipts,
+                c_v1_head,
+                ["go_race", "gcp_arm64_heavy"],
+                repo=repo,
+                changed_files=["internal/database/store.go"],
+                base_ref=base_sha,
+            )
+            self.assertFalse(vr_v1_head["verified"])
+            self.assertEqual(vr_v1_head["failed_gates"], ["go_race", "gcp_arm64_heavy"])
+            self.assertEqual(vr_v1_head["missing_gates"], [])
+            self.assertEqual(vr_v1_head["inherited_gates"], {})
+            self.assertIn("schema_version", vr_v1_head["invalid_reasons"]["go_race"])
+            self.assertEqual(vr_v1_head["missing_gcp_stages"], ["soak", "docker"])
+
+            _run(["git", "checkout", "-q", anc0], cwd=repo)
+            c_bad_tree_head = commit_files({"docs/bad_tree.md": "bad tree\n"}, "docs: bad tree head receipt")
+            real_tree = gate_attestation.resolve_commit_tree_oid(repo, c_bad_tree_head)
+            wrong_tree = ("0" if real_tree[0] != "0" else "1") + real_tree[1:]
+            (receipts / f"{c_bad_tree_head}.json").write_text(
+                json.dumps({
+                    "schema_version": 2,
+                    "commit_sha": c_bad_tree_head,
+                    "tree_oid": wrong_tree,
+                    "gates": {},
+                }),
+                encoding="utf-8",
+            )
+            vr_bad_tree = gate_attestation.verify_receipts_with_details(
+                receipts,
+                c_bad_tree_head,
+                ["go_race"],
+                repo=repo,
+                base_ref=base_sha,
+            )
+            self.assertFalse(vr_bad_tree["verified"])
+            self.assertEqual(vr_bad_tree["failed_gates"], ["go_race"])
+            self.assertEqual(vr_bad_tree["inherited_gates"], {})
+            self.assertIn("tree_oid", vr_bad_tree["invalid_reasons"]["go_race"])
+
+            # Case 11 (P1-3 — Ancestor Anti-Masking Guard):
+            # A1(PASS) -> A2(FAIL / PARTIAL / tampered / corrupted / schema_v1 / bad tree_oid / bad metrics) -> A3(docs)
+            # MUST break at A2 and refuse falling back to A1!
+            def _make_chain_a1_a2_a3(label: str) -> tuple[str, str, str]:
+                _run(["git", "checkout", "-q", anc0], cwd=repo)
+                a2 = commit_files({"docs/chain_mask.md": f"{label}-a2\n"}, f"docs: {label} a2")
+                a3 = commit_files({"docs/chain_mask.md": f"{label}-a3\n"}, f"docs: {label} a3")
+                return anc0, a2, a3
+
+            # 11a: A2 has explicit FAIL for go_race & gcp_arm64_heavy -> A3 must NOT inherit from A1 (anc0)
+            _, a2_fail, a3_fail = _make_chain_a1_a2_a3("fail")
+            _run(["git", "checkout", "-q", a2_fail], cwd=repo)
+            gate_attestation.record_attested_receipt(
+                repo, "go_race", "FAIL", _valid_go_race_metrics(packages_passed=1, packages_failed=1),
+                commit=a2_fail, receipts_dir=receipts,
+            )
+            gate_attestation.record_attested_receipt(
+                repo, "gcp_arm64_heavy", "FAIL",
+                {"remote_exit_code": 1, "cleanup_verified": True, "summary_sha256": "b" * 64, "skipped_stages": []},
+                commit=a2_fail, receipts_dir=receipts,
+            )
+            vr_11a = gate_attestation.verify_receipts_with_details(
+                receipts,
+                a3_fail,
+                ["go_race", "gcp_arm64_heavy"],
+                repo=repo,
+                changed_files=["internal/database/store.go"],
+                base_ref=base_sha,
+            )
+            self.assertFalse(vr_11a["verified"])
+            self.assertEqual(vr_11a["missing_gates"], ["go_race", "gcp_arm64_heavy"])
+            self.assertEqual(vr_11a["inherited_gates"], {})
+            self.assertEqual(vr_11a["missing_gcp_stages"], ["soak", "docker"])
+
+            # 11b: A2 has PARTIAL real_bubble_5a -> A3 must NOT inherit real_bubble_5a from A1 (anc0),
+            # while unrelated absent gate go_race on valid A2 receipt MAY still inherit from A1!
+            _, a2_partial, a3_partial = _make_chain_a1_a2_a3("partial")
+            _run(["git", "checkout", "-q", a2_partial], cwd=repo)
+            gate_attestation.record_attested_receipt(
+                repo, "real_bubble_5a", "PARTIAL", _valid_real_bubble_partial_metrics(),
+                commit=a2_partial, receipts_dir=receipts,
+            )
+            vr_11b = gate_attestation.verify_receipts_with_details(
+                receipts,
+                a3_partial,
+                ["real_bubble_5a", "go_race"],
+                repo=repo,
+                base_ref=base_sha,
+            )
+            self.assertFalse(vr_11b["verified"])
+            self.assertEqual(vr_11b["missing_gates"], ["real_bubble_5a"])
+            self.assertEqual(vr_11b["passed_gates"], ["go_race"])
+            self.assertEqual(vr_11b["inherited_gates"], {"go_race": anc0})
+
+            # 11c: A2 has tampered HMAC on go_race -> A3 must NOT inherit from A1 (anc0)
+            _, a2_tamper, a3_tamper = _make_chain_a1_a2_a3("tamper")
+            _run(["git", "checkout", "-q", a2_tamper], cwd=repo)
+            gate_attestation.record_attested_receipt(
+                repo, "go_race", "PASS", _valid_go_race_metrics(packages_passed=1),
+                commit=a2_tamper, receipts_dir=receipts,
+            )
+            t_path = receipts / f"{a2_tamper}.json"
+            t_data = json.loads(t_path.read_text(encoding="utf-8"))
+            t_sig = t_data["gates"]["go_race"]["hmac_sha256"]
+            t_data["gates"]["go_race"]["hmac_sha256"] = ("0" if t_sig[0] != "0" else "1") + t_sig[1:]
+            t_path.write_text(json.dumps(t_data), encoding="utf-8")
+            vr_11c = gate_attestation.verify_receipts_with_details(
+                receipts, a3_tamper, ["go_race"], repo=repo, base_ref=base_sha
+            )
+            self.assertFalse(vr_11c["verified"])
+            self.assertEqual(vr_11c["missing_gates"], ["go_race"])
+            self.assertEqual(vr_11c["inherited_gates"], {})
+
+            # 11d: A2 has corrupted receipt JSON -> blocks ALL gates (go_race & gcp_arm64_heavy) from falling back to A1
+            _, a2_corrupt, a3_corrupt = _make_chain_a1_a2_a3("corrupt")
+            (receipts / f"{a2_corrupt}.json").write_text("{not-valid-json", encoding="utf-8")
+            vr_11d = gate_attestation.verify_receipts_with_details(
+                receipts,
+                a3_corrupt,
+                ["go_race", "gcp_arm64_heavy"],
+                repo=repo,
+                changed_files=["internal/database/store.go"],
+                base_ref=base_sha,
+            )
+            self.assertFalse(vr_11d["verified"])
+            self.assertEqual(vr_11d["missing_gates"], ["go_race", "gcp_arm64_heavy"])
+            self.assertEqual(vr_11d["inherited_gates"], {})
+
+            # 11e: A2 has schema_version=1 or mismatched tree_oid -> blocks fallback to A1
+            _, a2_v1, a3_v1 = _make_chain_a1_a2_a3("anc_v1")
+            (receipts / f"{a2_v1}.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "commit_sha": a2_v1,
+                    "tree_oid": gate_attestation.resolve_commit_tree_oid(repo, a2_v1),
+                    "gates": {},
+                }),
+                encoding="utf-8",
+            )
+            vr_11e = gate_attestation.verify_receipts_with_details(
+                receipts, a3_v1, ["go_race"], repo=repo, base_ref=base_sha
+            )
+            self.assertFalse(vr_11e["verified"])
+            self.assertEqual(vr_11e["missing_gates"], ["go_race"])
+
+            # 11f: A2 has valid PASS HMAC for go_race but invalid metrics (packages_passed=0) -> blocks fallback to A1
+            _, a2_badm, a3_badm = _make_chain_a1_a2_a3("anc_badm")
+            _run(["git", "checkout", "-q", a2_badm], cwd=repo)
+            gate_attestation.record_attested_receipt(
+                repo, "go_race", "PASS", _valid_go_race_metrics(packages_passed=0),
+                commit=a2_badm, receipts_dir=receipts,
+            )
+            vr_11f = gate_attestation.verify_receipts_with_details(
+                receipts, a3_badm, ["go_race"], repo=repo, base_ref=base_sha
+            )
+            self.assertFalse(vr_11f["verified"])
+            self.assertEqual(vr_11f["missing_gates"], ["go_race"])
+            self.assertEqual(vr_11f["inherited_gates"], {})
 
 
 if __name__ == "__main__":

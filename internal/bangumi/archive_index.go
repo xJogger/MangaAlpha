@@ -2064,11 +2064,13 @@ func (a *ArchiveIndex) executeLocalUpgradeTwoPhase(
 	var (
 		precomputedDirty []archiveTermSource
 		hasPrecomputed   bool
+		scanDuration     time.Duration
 	)
 	if initialSchemaVer == "5" && initialCaps.hasNSFWCol && initialCaps.hasISBNCol && initialCaps.hasRelTable {
 		if ctx.Err() != nil {
 			return "", "", false
 		}
+		scanStart := time.Now()
 		roDB, err := openArchiveSQLite(database.SQLiteFileURI(a.dbPath, "mode=ro&_pragma=query_only(1)"))
 		if err != nil {
 			if a.logger != nil {
@@ -2088,6 +2090,7 @@ func (a *ArchiveIndex) executeLocalUpgradeTwoPhase(
 			}
 			return currentStatus()
 		}
+		scanDuration = time.Since(scanStart)
 		precomputedDirty = dirty
 		hasPrecomputed = true
 	}
@@ -2175,7 +2178,7 @@ func (a *ArchiveIndex) executeLocalUpgradeTwoPhase(
 	if ctx.Err() != nil {
 		return "", "", false
 	}
-	a.runLocalArchiveUpgradeWrite(ctx, precomputedDirty, hasPrecomputed, initialBackfill)
+	a.runLocalArchiveUpgradeWrite(ctx, precomputedDirty, hasPrecomputed, initialBackfill, scanDuration)
 	return "", "", false
 }
 
@@ -2184,6 +2187,7 @@ func (a *ArchiveIndex) runLocalArchiveUpgradeWrite(
 	precomputedDirty []archiveTermSource,
 	hasPrecomputed bool,
 	backfill map[string]int64,
+	scanDuration time.Duration,
 ) {
 	rwDB, err := openArchiveSQLite(database.SQLiteFileURI(a.dbPath, "_pragma=busy_timeout(5000)"))
 	if err != nil {
@@ -2207,7 +2211,7 @@ func (a *ArchiveIndex) runLocalArchiveUpgradeWrite(
 		return
 	}
 
-	upgradeStart := time.Now()
+	writeStart := time.Now()
 	tx, err := rwDB.BeginTx(ctx, nil)
 	if err != nil {
 		if ctx.Err() == nil && a.logger != nil {
@@ -2273,7 +2277,8 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, strconv.FormatInt(val
 		a.logger.Info("Bangumi offline index upgraded locally",
 			"subjects", upgradedCount, "schema", currentTermsSchemaVersion,
 			"rel_schema", needRelSchema, "terms", needTerms, "rev_idx", needRevIdx,
-			"duration_ms", max(int64(1), time.Since(upgradeStart).Milliseconds()))
+			"scan_ms", scanDuration.Milliseconds(),
+			"duration_ms", max(int64(1), (scanDuration+time.Since(writeStart)).Milliseconds()))
 	}
 }
 

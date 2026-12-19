@@ -237,17 +237,23 @@ test('perf-bench.yml Resolve benchmark parameters script gates .0/.Z tags by cha
       baseline_ref: 'v3.8.0',
     });
 
-    // Group 2a: .Z patch tag touching only docs/, android/, buildinfo, tests, and markdown -> should_run=false
+    // Group 2a: .Z patch tag touching only docs/, android/, buildinfo, test helpers, e2e scripts, and markdown -> should_run=false
     commitFiles(
       [
         'docs/guide.md',
         'android/app/src/main/java/Main.java',
         'internal/buildinfo/buildinfo.go',
+        'internal/testutil/helper.go',
+        'internal/testsqlplan/analyzer.go',
         'internal/httpserver/komga_test.go',
         'internal/httpserver/AGENTS.md',
         'web/reader/host/Bridge.test.ts',
         'web/reader/tests/fixture.ts',
+        'web/reader/bubble.e2e.py',
+        'web/reader/nested/swipe.e2e.py',
+        'web/reader/e2e_harness.py',
         'scripts/perf/README.md',
+        'scripts/perf/test_perf_bench.py',
       ],
       'v3.8.2 non-perf only',
       'v3.8.2'
@@ -357,6 +363,13 @@ test('perf-bench.yml Resolve benchmark parameters script gates .0/.Z tags by cha
     assert.equal(resolveTag('v3.10.0'), 'v3.9.0');
     assert.equal(resolveTag('v3.8.0'), 'v3.7.0');
     assert.equal(resolveTag('v3.7.0'), '');
+
+    // Group 4b: non-test scripts/perf/perf_bench.py change MUST still trigger should_run=true
+    commitFiles(['scripts/perf/perf_bench.py'], 'v3.11.1 perf bench runner change', 'v3.11.1');
+    const perfRunnerChanged = runParams({ EVENT_NAME: 'push', REF_NAME: 'v3.11.1' });
+    assert.equal(perfRunnerChanged.status, 0, perfRunnerChanged.stderr);
+    assert.equal(perfRunnerChanged.outputs.should_run, 'true');
+    assert.equal(perfRunnerChanged.outputs.baseline_ref, 'v3.11.0');
 
     // 5. workflow_dispatch preserves explicit inputs and rejects invalid values
     const dispatchOk = runParams({

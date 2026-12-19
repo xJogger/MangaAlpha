@@ -77,6 +77,7 @@ func newEPUBTestFixture(t *testing.T) *epubTestFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { thumbs.Close() })
 	koboSvc, err := kobo.NewService(ctx, dir, store, archives)
 	if err != nil {
 		t.Fatal(err)
