@@ -29,6 +29,7 @@ const v33TestPassword = "test-password"
 type v33HTTPFixture struct {
 	store   *database.Store
 	handler http.Handler
+	thumbs  *thumbnail.Service
 	dir     string
 }
 
@@ -59,6 +60,7 @@ func newV33HTTPFixture(t *testing.T, withArchives, withBangumi bool) v33HTTPFixt
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { thumbs.Close() })
 	}
 	srv := New(store, client, nil, nil, archives, thumbs, nil, nil, RuntimeInfo{}, logger)
 	if withBangumi {
@@ -69,7 +71,7 @@ func newV33HTTPFixture(t *testing.T, withArchives, withBangumi bool) v33HTTPFixt
 		t.Cleanup(func() { bgm.Close() })
 		srv.WithServices(nil, bgm)
 	}
-	return v33HTTPFixture{store: store, handler: srv.Handler(), dir: dir}
+	return v33HTTPFixture{store: store, handler: srv.Handler(), thumbs: thumbs, dir: dir}
 }
 
 func (f v33HTTPFixture) request(t *testing.T, user, method, path, body string, status int) *httptest.ResponseRecorder {
@@ -404,8 +406,14 @@ func TestV33PersonalHiddenLibrariesAcrossClients(t *testing.T) {
 	} {
 		get(path)
 	}
+	if cacheControl := get("/api/v1/books/read-hidden/pages/1/raw").Header().Get("Cache-Control"); cacheControl != "private, no-store" {
+		t.Fatalf("/api/v1/books/read-hidden/pages/1/raw unexpected Cache-Control=%q", cacheControl)
+	}
+	if err := f.thumbs.WaitInflight(ctx); err != nil {
+		t.Fatal(err)
+	}
 	for _, path := range []string{
-		"/api/v1/books/read-hidden/pages/1/raw", "/api/v1/books/read-hidden/thumbnail", "/api/v1/series/series-hidden/thumbnail",
+		"/api/v1/books/read-hidden/thumbnail", "/api/v1/series/series-hidden/thumbnail",
 		"/opds/v1.2/books/read-hidden/thumbnail", "/opds/v1.2/books/read-hidden/pages/1", suwayomiBook + "/page/1", suwayomiSeries + "/thumbnail",
 	} {
 		wantCache := "private, no-store"

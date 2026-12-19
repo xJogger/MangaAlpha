@@ -2207,6 +2207,7 @@ func (a *ArchiveIndex) runLocalArchiveUpgradeWrite(
 		return
 	}
 
+	upgradeStart := time.Now()
 	tx, err := rwDB.BeginTx(ctx, nil)
 	if err != nil {
 		if ctx.Err() == nil && a.logger != nil {
@@ -2271,7 +2272,8 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, strconv.FormatInt(val
 	if a.logger != nil && (needRelSchema || needTerms || needRevIdx) {
 		a.logger.Info("Bangumi offline index upgraded locally",
 			"subjects", upgradedCount, "schema", currentTermsSchemaVersion,
-			"rel_schema", needRelSchema, "terms", needTerms, "rev_idx", needRevIdx)
+			"rel_schema", needRelSchema, "terms", needTerms, "rev_idx", needRevIdx,
+			"duration_ms", max(int64(1), time.Since(upgradeStart).Milliseconds()))
 	}
 }
 

@@ -212,6 +212,7 @@ func (m *Manager) patchGalleryV1SidecarUnicode(ctx context.Context, src database
 			"patched_entries", patchedEntries,
 			"scan_ms", scanDuration.Milliseconds(),
 			"patch_ms", patchDuration.Milliseconds(),
+			"duration_ms", max(int64(1), (scanDuration+patchDuration).Milliseconds()),
 		)
 	}
 	return nil

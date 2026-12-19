@@ -144,10 +144,13 @@ type Service struct {
 	migrateDone   chan struct{}
 	closeOnce     sync.Once
 
-	operationMu  sync.RWMutex
-	statsCleanup atomic.Uint64
-	inflightMu   sync.Mutex
-	inflight     map[string]struct{}
+	operationMu    sync.RWMutex
+	statsCleanup   atomic.Uint64
+	inflightMu     sync.Mutex
+	inflight       map[string]struct{}
+	inflightDone   chan struct{}
+	inflightClosed bool
+	inflightWG     sync.WaitGroup
 }
 
 func New(store *database.Store, root string, logger *slog.Logger) (*Service, error) {
@@ -190,12 +193,15 @@ func NewWithDataDir(store *database.Store, root, dataDir string, logger *slog.Lo
 	return service, nil
 }
 
-// Close stops background cover maintenance such as orphan cleanup and legacy Bangumi cover migration.
+// Close stops background cover maintenance and drains in-flight thumbnail generation.
 func (s *Service) Close() {
 	if s == nil {
 		return
 	}
 	s.closeOnce.Do(func() {
+		s.inflightMu.Lock()
+		s.inflightClosed = true
+		s.inflightMu.Unlock()
 		if s.cleanupCancel != nil {
 			s.cleanupCancel()
 		}
@@ -208,6 +214,7 @@ func (s *Service) Close() {
 		if s.migrateDone != nil {
 			<-s.migrateDone
 		}
+		s.inflightWG.Wait()
 	})
 }
 
@@ -234,6 +241,29 @@ func (s *Service) WaitLegacyMigration(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// WaitInflight blocks until all active asynchronous thumbnail generation tasks finish or ctx ends.
+func (s *Service) WaitInflight(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		s.inflightMu.Lock()
+		done := s.inflightDone
+		s.inflightMu.Unlock()
+		if done == nil {
+			return nil
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 
@@ -271,7 +301,7 @@ func (s *Service) SetNSFWFallbackCoverFetcher(fetcher NSFWFallbackCoverFetcher, 
 func (s *Service) SetLocalFirstPageFetcher(func(context.Context, database.Book) ([]byte, error)) {}
 
 func (s *Service) MaybeGenerate(book database.Book, pageNumber int, page []byte) {
-	if pageNumber != 1 || len(page) == 0 {
+	if s == nil || pageNumber != 1 || len(page) == 0 {
 		return
 	}
 	key := book.ID + "\x00" + archive.BookVersion(book)
@@ -279,6 +309,7 @@ func (s *Service) MaybeGenerate(book database.Book, pageNumber int, page []byte)
 		return
 	}
 	go func() {
+		defer s.inflightWG.Done()
 		defer s.release(key)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
@@ -1557,16 +1588,30 @@ func (s *Service) path(name string) string {
 func (s *Service) claim(seriesID string) bool {
 	s.inflightMu.Lock()
 	defer s.inflightMu.Unlock()
+	if s.inflightClosed {
+		return false
+	}
+	if s.inflight == nil {
+		s.inflight = make(map[string]struct{})
+	}
 	if _, exists := s.inflight[seriesID]; exists {
 		return false
 	}
+	if len(s.inflight) == 0 {
+		s.inflightDone = make(chan struct{})
+	}
 	s.inflight[seriesID] = struct{}{}
+	s.inflightWG.Add(1)
 	return true
 }
 
 func (s *Service) release(seriesID string) {
 	s.inflightMu.Lock()
 	delete(s.inflight, seriesID)
+	if len(s.inflight) == 0 && s.inflightDone != nil {
+		close(s.inflightDone)
+		s.inflightDone = nil
+	}
 	s.inflightMu.Unlock()
 }
 

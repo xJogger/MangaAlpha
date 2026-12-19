@@ -1000,3 +1000,81 @@ func TestV451WaitForThumbnailRecordsCoverTimeoutDiagnostic(t *testing.T) {
 		t.Fatalf("unexpected cover_timeout event: %+v", events[0])
 	}
 }
+
+func TestWaitInflightAndCloseDrainMaybeGenerate(t *testing.T) {
+	ctx := t.Context()
+	store, first, second := thumbnailTestStore(t)
+	service, err := New(
+		store, filepath.Join(t.TempDir(), "thumbnails"),
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(service.Close)
+
+	if err := service.WaitInflight(ctx); err != nil {
+		t.Fatalf("WaitInflight idle = %v, want nil", err)
+	}
+
+	page := testPNG(t, 400, 600)
+
+	// Hold bookThumbnailMu so MaybeGenerate's goroutine deterministically blocks before completion.
+	service.bookThumbnailMu.Lock()
+	service.MaybeGenerate(first, 1, page)
+
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := service.WaitInflight(cancelCtx); !errors.Is(err, context.Canceled) {
+		service.bookThumbnailMu.Unlock()
+		t.Fatalf("WaitInflight with canceled ctx = %v, want context.Canceled", err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- service.WaitInflight(ctx)
+	}()
+	service.bookThumbnailMu.Unlock()
+
+	select {
+	case err := <-waitDone:
+		if err != nil {
+			t.Fatalf("WaitInflight after unlock = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitInflight did not unblock after MaybeGenerate finished")
+	}
+
+	if _, ok, err := service.GetCachedBookThumbnail(ctx, first); err != nil || !ok {
+		t.Fatalf("book thumbnail missing after WaitInflight: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := service.Get(ctx, first.SeriesID); err != nil || !ok {
+		t.Fatalf("series thumbnail missing after WaitInflight: ok=%v err=%v", ok, err)
+	}
+
+	// Verify Close() drains active MaybeGenerate tasks without racing and ignores subsequent calls.
+	service.bookThumbnailMu.Lock()
+	service.MaybeGenerate(second, 1, page)
+
+	closed := make(chan struct{})
+	go func() {
+		service.Close()
+		close(closed)
+	}()
+	service.bookThumbnailMu.Unlock()
+
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not drain in-flight MaybeGenerate")
+	}
+
+	if _, ok, err := service.GetCachedBookThumbnail(ctx, second); err != nil || !ok {
+		t.Fatalf("second book thumbnail missing after Close drain: ok=%v err=%v", ok, err)
+	}
+	// Subsequent MaybeGenerate after Close must be a safe no-op.
+	service.MaybeGenerate(second, 1, page)
+	if err := service.WaitInflight(ctx); err != nil {
+		t.Fatalf("WaitInflight after Close = %v, want nil", err)
+	}
+}

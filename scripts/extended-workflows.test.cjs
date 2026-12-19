@@ -82,20 +82,18 @@ function assertReleaseTagAndDispatchTriggers(relPath, yaml, tagPattern) {
   );
 }
 
-function assertReleaseMinorTagAndDispatchTriggers(relPath, yaml) {
-  assertReleaseTagAndDispatchTriggers(relPath, yaml, 'v*.*.0');
-}
-
-test('perf-bench.yml triggers on v*.*.0 tags and workflow_dispatch, uses resolved params, and auto-derives baseline_ref', () => {
+test('perf-bench.yml triggers on v*.*.* tags and workflow_dispatch, uses content-driven params, and auto-derives published baseline_ref', () => {
   const perfYml = readRepoFile('.github/workflows/perf-bench.yml');
   assertBasicYamlStructure('.github/workflows/perf-bench.yml', perfYml);
-  assertReleaseMinorTagAndDispatchTriggers('.github/workflows/perf-bench.yml', perfYml);
+  assertReleaseTagAndDispatchTriggers('.github/workflows/perf-bench.yml', perfYml, 'v*.*.*');
 
   assert.equal(/secrets\./.test(perfYml), false, 'perf-bench.yml must remain zero-secrets');
+  assert.equal(/^\s+schedule:|^\s+-\s+cron:/m.test(perfYml), false, 'perf-bench.yml must not define schedule/cron triggers');
   assert.match(perfYml, /timeout-minutes:\s*90/);
   assert.match(perfYml, /fetch-depth:\s*0/);
   assert.match(perfYml, /git fetch --tags --force origin \|\| true/);
   assert.match(perfYml, /id:\s*params/);
+  assert.match(perfYml, /GITHUB_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}/);
 
   const onSection = extractTopLevelSection(perfYml, 'on');
   for (const inputName of ['scale', 'http_rounds', 'run_e2e', 'profiles', 'e2e_rounds', 'baseline_ref']) {
@@ -106,8 +104,12 @@ test('perf-bench.yml triggers on v*.*.0 tags and workflow_dispatch, uses resolve
     );
   }
 
-  // Push defaults & tag regex
-  assert.match(perfYml, /\^v\(0\|\[1-9\]\[0-9\]\*\)\\\.\(0\|\[1-9\]\[0-9\]\*\)\\\.0\$/);
+  // Push defaults, stable semver regex, published release resolver, and NUL-delimited content diff
+  assert.match(perfYml, /\^v\(0\|\[1-9\]\[0-9\]\*\)\\\.\(0\|\[1-9\]\[0-9\]\*\)\\\.\(0\|\[1-9\]\[0-9\]\*\)\$/);
+  assert.match(perfYml, /resolve_prev_published_tag\(\)/);
+  assert.match(perfYml, /has_perf_relevant_changes\(\)/);
+  assert.match(perfYml, /core\.quotePath=false/);
+  assert.match(perfYml, /--no-renames/);
   assert.match(perfYml, /scale="c1"/);
   assert.match(perfYml, /http_rounds="3"/);
   assert.match(perfYml, /run_e2e="true"/);
@@ -133,7 +135,7 @@ test('perf-bench.yml triggers on v*.*.0 tags and workflow_dispatch, uses resolve
   assert.match(afterParamsSection, /name:\s*perf-report-\$\{\{\s*steps\.params\.outputs\.scale\s*\}\}/);
 });
 
-test('perf-bench.yml Resolve benchmark parameters script resolves push tags, skips pre-releases/patches, and validates dispatch inputs', () => {
+test('perf-bench.yml Resolve benchmark parameters script gates .0/.Z tags by changed files, backtracks draft releases, skips prereleases, and validates dispatch inputs', () => {
   const perfYml = readRepoFile('.github/workflows/perf-bench.yml');
   const script = extractStepRunBlock(perfYml, 'Resolve benchmark parameters');
 
@@ -152,13 +154,19 @@ test('perf-bench.yml Resolve benchmark parameters script resolves push tags, ski
         stdio: 'pipe',
       });
     git(['init', '-q']);
-    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'test\n', 'utf8');
-    git(['add', 'README.md']);
-    git(['commit', '-q', '-m', 'init']);
 
-    for (const tag of ['v3.7.0', 'v3.8.0', 'v3.8.3', 'v3.8.4', 'v3.9.0-rc.1', 'v3.10.0', 'v3.10.0-beta.0']) {
-      git(['tag', tag]);
-    }
+    const commitFiles = (relPaths, msg, tag) => {
+      for (const rel of relPaths) {
+        const full = path.join(tmpDir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, `${msg}\n${Math.random()}\n`, 'utf8');
+        git(['add', rel]);
+      }
+      git(['commit', '-q', '-m', msg]);
+      if (tag) {
+        git(['tag', tag]);
+      }
+    };
 
     const runParams = extraEnv => {
       const outputFile = path.join(tmpDir, `github-output-${Math.random().toString(36).slice(2)}`);
@@ -170,6 +178,9 @@ test('perf-bench.yml Resolve benchmark parameters script resolves push tags, ski
           GITHUB_OUTPUT: outputFile,
           EVENT_NAME: '',
           REF_NAME: '',
+          GITHUB_TOKEN: '',
+          GITHUB_REPOSITORY: '',
+          GITHUB_API_URL: '',
           INPUT_SCALE: '',
           INPUT_HTTP_ROUNDS: '',
           INPUT_RUN_E2E: '',
@@ -184,40 +195,157 @@ test('perf-bench.yml Resolve benchmark parameters script resolves push tags, ski
       return { ...res, outputs };
     };
 
-    // 1. Push stable v3.9.0 -> full c1 + lan,wan + 3 rounds + baseline v3.8.4 (ignoring v3.10.0 and v3.9.0-rc.1)
-    const v390 = runParams({ EVENT_NAME: 'push', REF_NAME: 'v3.9.0' });
-    assert.equal(v390.status, 0, v390.stderr);
-    assert.deepEqual(v390.outputs, {
+    // Base tag v3.7.0 (first release: no older stable tag -> should_run=true, baseline_ref='')
+    commitFiles(['README.md'], 'init v3.7.0', 'v3.7.0');
+    const firstTag = runParams({ EVENT_NAME: 'push', REF_NAME: 'v3.7.0' });
+    assert.equal(firstTag.status, 0, firstTag.stderr);
+    assert.deepEqual(firstTag.outputs, {
       should_run: 'true',
       scale: 'c1',
       http_rounds: '3',
       run_e2e: 'true',
       profiles: 'lan,wan',
       e2e_rounds: '3',
-      baseline_ref: 'v3.8.4',
+      baseline_ref: '',
     });
 
-    // 2. Push stable v3.10.0 (already present in tags) -> baseline v3.8.4 (not itself, not v3.10.0-beta.0)
-    const v3100 = runParams({ EVENT_NAME: 'push', REF_NAME: 'v3.10.0' });
-    assert.equal(v3100.status, 0, v3100.stderr);
-    assert.equal(v3100.outputs.should_run, 'true');
-    assert.equal(v3100.outputs.baseline_ref, 'v3.8.4');
+    // Group 1a: .0 minor tag touching internal/ -> should_run=true (scale=c1, baseline=v3.7.0)
+    commitFiles(['internal/database/catalog.go'], 'v3.8.0 backend change', 'v3.8.0');
+    const minorBackend = runParams({ EVENT_NAME: 'push', REF_NAME: 'v3.8.0' });
+    assert.equal(minorBackend.status, 0, minorBackend.stderr);
+    assert.deepEqual(minorBackend.outputs, {
+      should_run: 'true',
+      scale: 'c1',
+      http_rounds: '3',
+      run_e2e: 'true',
+      profiles: 'lan,wan',
+      e2e_rounds: '3',
+      baseline_ref: 'v3.7.0',
+    });
 
-    // 3. Push v1.0.0 with no older stable tag -> empty baseline_ref
-    const v100 = runParams({ EVENT_NAME: 'push', REF_NAME: 'v1.0.0' });
-    assert.equal(v100.status, 0, v100.stderr);
-    assert.equal(v100.outputs.should_run, 'true');
-    assert.equal(v100.outputs.baseline_ref, '');
+    // Group 1b: .Z patch tag touching web/reader/ -> should_run=true (scale=c1, baseline=v3.8.0)
+    commitFiles(['web/reader/host/KomgaHostBridge.ts'], 'v3.8.1 reader change', 'v3.8.1');
+    const patchReader = runParams({ EVENT_NAME: 'push', REF_NAME: 'v3.8.1' });
+    assert.equal(patchReader.status, 0, patchReader.stderr);
+    assert.deepEqual(patchReader.outputs, {
+      should_run: 'true',
+      scale: 'c1',
+      http_rounds: '3',
+      run_e2e: 'true',
+      profiles: 'lan,wan',
+      e2e_rounds: '3',
+      baseline_ref: 'v3.8.0',
+    });
 
-    // 4. Push pre-release or non-.0 patch tags -> cleanly skipped with exit 0
-    for (const skippedTag of ['v3.9.0-rc.1', 'v3.9-rc.0', 'v3.8.4', 'v03.9.0']) {
+    // Group 2a: .Z patch tag touching only docs/, android/, buildinfo, tests, and markdown -> should_run=false
+    commitFiles(
+      [
+        'docs/guide.md',
+        'android/app/src/main/java/Main.java',
+        'internal/buildinfo/buildinfo.go',
+        'internal/httpserver/komga_test.go',
+        'internal/httpserver/AGENTS.md',
+        'web/reader/host/Bridge.test.ts',
+        'web/reader/tests/fixture.ts',
+        'scripts/perf/README.md',
+      ],
+      'v3.8.2 non-perf only',
+      'v3.8.2'
+    );
+    const patchSkip = runParams({ EVENT_NAME: 'push', REF_NAME: 'v3.8.2' });
+    assert.equal(patchSkip.status, 0, patchSkip.stderr);
+    assert.equal(patchSkip.outputs.should_run, 'false');
+    assert.equal(patchSkip.outputs.run_e2e, 'false');
+    assert.equal(patchSkip.outputs.baseline_ref, 'v3.8.1');
+
+    // Group 2b: .0 minor tag touching only docs/, android/, and internal/buildinfo/buildinfo.go -> should_run=false
+    commitFiles(
+      ['docs/changelog.md', 'android/app/build.gradle.kts', 'internal/buildinfo/buildinfo.go'],
+      'v3.9.0 docs-android-buildinfo only',
+      'v3.9.0'
+    );
+    const minorSkip = runParams({ EVENT_NAME: 'push', REF_NAME: 'v3.9.0' });
+    assert.equal(minorSkip.status, 0, minorSkip.stderr);
+    assert.equal(minorSkip.outputs.should_run, 'false');
+    assert.equal(minorSkip.outputs.run_e2e, 'false');
+    assert.equal(minorSkip.outputs.baseline_ref, 'v3.8.2');
+
+    // Group 1c: .0 minor tag touching web/reader/ (non-test) -> should_run=true
+    commitFiles(['web/reader/apply-host.py'], 'v3.10.0 reader host change', 'v3.10.0');
+    const minorReader = runParams({ EVENT_NAME: 'push', REF_NAME: 'v3.10.0' });
+    assert.equal(minorReader.status, 0, minorReader.stderr);
+    assert.equal(minorReader.outputs.should_run, 'true');
+    assert.equal(minorReader.outputs.scale, 'c1');
+    assert.equal(minorReader.outputs.baseline_ref, 'v3.9.0');
+
+    // Group 3: Draft / unpublished previous tag backtracking via MA_GITHUB_RELEASES_JSON & MA_GITHUB_RELEASES_FILE.
+    // v3.10.1 modifies internal/httpserver/komga.go (but stays draft/unpublished);
+    // v3.10.2 modifies only docs/ + internal/buildinfo/buildinfo.go.
+    // Without release API, git tag diff v3.10.1..HEAD would skip; with published releases JSON,
+    // baseline backtracks to v3.10.0 and detects internal/httpserver/komga.go -> should_run=true!
+    commitFiles(['internal/httpserver/komga.go'], 'v3.10.1 backend change in draft', 'v3.10.1');
+    commitFiles(['docs/notes.md', 'internal/buildinfo/buildinfo.go'], 'v3.10.2 docs and version bump', 'v3.10.2');
+    git(['tag', 'v3.10.2-rc.1']);
+    git(['tag', 'v3.11.0']);
+
+    const withoutMock = runParams({ EVENT_NAME: 'push', REF_NAME: 'v3.10.2' });
+    assert.equal(withoutMock.status, 0, withoutMock.stderr);
+    assert.equal(withoutMock.outputs.baseline_ref, 'v3.10.1');
+    assert.equal(withoutMock.outputs.should_run, 'false');
+
+    const releasesJson = JSON.stringify([
+      { tag_name: 'v3.11.0', draft: false, prerelease: false },
+      { tag_name: 'v3.10.2-rc.1', draft: false, prerelease: true },
+      { tag_name: 'v3.10.1', draft: true, prerelease: false },
+      { tag_name: 'v3.10.0', draft: false, prerelease: false },
+      { tag_name: 'v3.9.0', draft: false, prerelease: false },
+    ]);
+    const withMockJson = runParams({
+      EVENT_NAME: 'push',
+      REF_NAME: 'v3.10.2',
+      MA_GITHUB_RELEASES_JSON: releasesJson,
+    });
+    assert.equal(withMockJson.status, 0, withMockJson.stderr);
+    assert.deepEqual(withMockJson.outputs, {
+      should_run: 'true',
+      scale: 'c1',
+      http_rounds: '3',
+      run_e2e: 'true',
+      profiles: 'lan,wan',
+      e2e_rounds: '3',
+      baseline_ref: 'v3.10.0',
+    });
+
+    const releasesFile = path.join(tmpDir, 'releases.json');
+    fs.writeFileSync(releasesFile, releasesJson, 'utf8');
+    const withMockFile = runParams({
+      EVENT_NAME: 'push',
+      REF_NAME: 'v3.10.2',
+      MA_GITHUB_RELEASES_FILE: releasesFile,
+    });
+    assert.equal(withMockFile.status, 0, withMockFile.stderr);
+    assert.equal(withMockFile.outputs.should_run, 'true');
+    assert.equal(withMockFile.outputs.baseline_ref, 'v3.10.0');
+
+    // Invalid JSON payload gracefully falls back to resolve_prev_stable_tag
+    const withCorruptJson = runParams({
+      EVENT_NAME: 'push',
+      REF_NAME: 'v3.10.2',
+      MA_GITHUB_RELEASES_JSON: '{not-a-list}',
+    });
+    assert.equal(withCorruptJson.status, 0, withCorruptJson.stderr);
+    assert.equal(withCorruptJson.outputs.baseline_ref, 'v3.10.1');
+    assert.equal(withCorruptJson.outputs.should_run, 'false');
+
+    // Group 4: Pre-release and illegal leading-zero tags -> cleanly skipped with exit 0
+    for (const skippedTag of ['v3.9.0-rc.1', 'v3.9-rc.0', 'v3.10.2-rc.1', 'v03.9.0', 'v3.09.0', 'v3.9.00']) {
       const skipped = runParams({ EVENT_NAME: 'push', REF_NAME: skippedTag });
       assert.equal(skipped.status, 0, `${skippedTag} should skip cleanly: ${skipped.stderr}`);
       assert.equal(skipped.outputs.should_run, 'false', `${skippedTag} should set should_run=false`);
       assert.equal(skipped.outputs.run_e2e, 'false');
     }
 
-    // 4b. Direct check of resolve_prev_stable_tag on patch and minor tags
+    // Direct check of resolve_prev_stable_tag on minor and patch tags
     const helperMatch = script.match(/resolve_prev_stable_tag\(\) \{[\s\S]*?\n\}/);
     assert.ok(helperMatch, 'resolve_prev_stable_tag function must exist in params step');
     const resolveTag = target =>
@@ -225,8 +353,8 @@ test('perf-bench.yml Resolve benchmark parameters script resolves push tags, ski
         cwd: tmpDir,
         encoding: 'utf8',
       }).trim();
-    assert.equal(resolveTag('v3.9.0'), 'v3.8.4');
-    assert.equal(resolveTag('v3.8.4'), 'v3.8.3');
+    assert.equal(resolveTag('v3.10.2'), 'v3.10.1');
+    assert.equal(resolveTag('v3.10.0'), 'v3.9.0');
     assert.equal(resolveTag('v3.8.0'), 'v3.7.0');
     assert.equal(resolveTag('v3.7.0'), '');
 
@@ -239,7 +367,7 @@ test('perf-bench.yml Resolve benchmark parameters script resolves push tags, ski
       INPUT_RUN_E2E: 'false',
       INPUT_PROFILES: 'lan',
       INPUT_E2E_ROUNDS: '1',
-      INPUT_BASELINE_REF: 'v3.8.4',
+      INPUT_BASELINE_REF: 'v3.8.1',
     });
     assert.equal(dispatchOk.status, 0, dispatchOk.stderr);
     assert.deepEqual(dispatchOk.outputs, {
@@ -249,7 +377,7 @@ test('perf-bench.yml Resolve benchmark parameters script resolves push tags, ski
       run_e2e: 'false',
       profiles: 'lan',
       e2e_rounds: '1',
-      baseline_ref: 'v3.8.4',
+      baseline_ref: 'v3.8.1',
     });
 
     const dispatchBadRounds = runParams({
@@ -272,7 +400,7 @@ test('perf-bench.yml Resolve benchmark parameters script resolves push tags, ski
       INPUT_RUN_E2E: 'true',
       INPUT_PROFILES: 'lan',
       INPUT_E2E_ROUNDS: '1',
-      INPUT_BASELINE_REF: 'v3.8.4; rm -rf /',
+      INPUT_BASELINE_REF: 'v3.8.1; rm -rf /',
     });
     assert.notEqual(dispatchBadRef.status, 0);
   } finally {

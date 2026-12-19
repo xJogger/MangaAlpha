@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -1603,4 +1604,133 @@ func TestPatchGalleryV1SidecarUnicodeReentrantGuard(t *testing.T) {
 		t.Fatal("non-matching sentinel channel was unexpectedly closed")
 	default:
 	}
+}
+
+type syncedPatchLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncedPatchLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncedPatchLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func findJSONLogRecord(t *testing.T, raw, msg string) map[string]any {
+	t.Helper()
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		if rec["msg"] == msg {
+			return rec
+		}
+	}
+	return nil
+}
+
+func TestSidecarMigrationLogsDurationMS(t *testing.T) {
+	t.Run("surgical_patch", func(t *testing.T) {
+		oldThreshold := atomic.SwapInt64(&sidecarSurgicalPatchThreshold, 1)
+		t.Cleanup(func() { atomic.StoreInt64(&sidecarSurgicalPatchThreshold, oldThreshold) })
+
+		store, m, root := newTestManager(t, ManagerOptions{})
+		upstream := filepath.Join(root, "gallery_duration.sqlite")
+		createPatchGalleryUpstream(t, upstream, false, []patchFixtureGalleryRow{
+			{gid: 80001, title: "[星光社] 晨曦物语", category: "Non-H"},
+			{gid: 80002, title: "[星光社] ホ\u309Aケット星図", category: "Non-H"},
+			{gid: 80003, title: "[星光社] 晴空铁道", category: "Non-H"},
+		})
+		src := addManagerSource(t, m, database.MetadataSource{
+			Kind:      KindOfflineSQLite,
+			Name:      "Surgical Patch Duration Gallery",
+			LocalPath: upstream,
+		})
+		syncManagerFixture(t, m, src, false, "success")
+		indexPath := m.indexPath(src.ID)
+		m.Close()
+
+		degradeSidecarToLegacyV1(t, indexPath, map[string]struct{ normTitle, normAlt, ftsText string }{
+			"80002": {normTitle: "legacy", normAlt: "", ftsText: "legacy"},
+		}, nil)
+
+		var logs syncedPatchLogBuffer
+		restarted, err := NewManager(store, nil, nil, root, slog.New(slog.NewJSONHandler(&logs, nil)), ManagerOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(restarted.Close)
+		waitManagerWG(t, restarted)
+
+		rec := findJSONLogRecord(t, logs.String(), "gallery sidecar unicode surgical patch completed")
+		if rec == nil {
+			t.Fatalf("missing surgical patch completion log:\n%s", logs.String())
+		}
+		if rec["sourceId"] != src.ID {
+			t.Fatalf("sourceId = %v, want %q", rec["sourceId"], src.ID)
+		}
+		if _, ok := rec["scan_ms"].(float64); !ok {
+			t.Fatalf("expected scan_ms field in %+v", rec)
+		}
+		if _, ok := rec["patch_ms"].(float64); !ok {
+			t.Fatalf("expected patch_ms field in %+v", rec)
+		}
+		if dur, ok := rec["duration_ms"].(float64); !ok || dur < 1 {
+			t.Fatalf("expected duration_ms >= 1, got %v in %+v", rec["duration_ms"], rec)
+		}
+	})
+
+	t.Run("full_rebuild", func(t *testing.T) {
+		oldThreshold := atomic.SwapInt64(&sidecarSurgicalPatchThreshold, 100_000)
+		t.Cleanup(func() { atomic.StoreInt64(&sidecarSurgicalPatchThreshold, oldThreshold) })
+
+		store, m, root := newTestManager(t, ManagerOptions{})
+		upstream := filepath.Join(root, "gallery_rebuild_duration.sqlite")
+		createPatchGalleryUpstream(t, upstream, false, []patchFixtureGalleryRow{
+			{gid: 81001, title: "[青空社] 晨曦星图", category: "Non-H"},
+			{gid: 81002, title: "[青空社] ホ\u309Aケット冒険記", category: "Non-H"},
+		})
+		src := addManagerSource(t, m, database.MetadataSource{
+			Kind:      KindOfflineSQLite,
+			Name:      "Full Rebuild Duration Gallery",
+			LocalPath: upstream,
+		})
+		syncManagerFixture(t, m, src, false, "success")
+		indexPath := m.indexPath(src.ID)
+		m.Close()
+
+		degradeSidecarToLegacyV1(t, indexPath, map[string]struct{ normTitle, normAlt, ftsText string }{
+			"81002": {normTitle: "legacy", normAlt: "", ftsText: "legacy"},
+		}, nil)
+
+		var logs syncedPatchLogBuffer
+		restarted, err := NewManager(store, nil, nil, root, slog.New(slog.NewJSONHandler(&logs, nil)), ManagerOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(restarted.Close)
+		waitManagerWG(t, restarted)
+
+		rec := findJSONLogRecord(t, logs.String(), "metadata sidecar index rebuilt")
+		if rec == nil {
+			t.Fatalf("missing full rebuild completion log:\n%s", logs.String())
+		}
+		if rec["sourceId"] != src.ID {
+			t.Fatalf("sourceId = %v, want %q", rec["sourceId"], src.ID)
+		}
+		if dur, ok := rec["duration_ms"].(float64); !ok || dur < 1 {
+			t.Fatalf("expected duration_ms >= 1, got %v in %+v", rec["duration_ms"], rec)
+		}
+	})
 }

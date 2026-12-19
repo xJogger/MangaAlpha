@@ -9,9 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -178,5 +181,79 @@ func editLocalArchive(t *testing.T, dir, statement string) {
 	defer db.Close()
 	if _, err := db.ExecContext(t.Context(), statement); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type syncedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestLocalArchiveUpgradeLogsDurationMS(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dumpPath := filepath.Join(dir, "fixture.zip")
+	writeSyntheticBangumiZip(t, dumpPath)
+
+	initial, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initial.ImportFromZipFileWithDigest(ctx, dumpPath, "fixture.zip", "2025-01-01T00:00:00Z", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := initial.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Degrade terms_schema_version to trigger local upgrade transaction on reopen.
+	editLocalArchive(t, dir, `UPDATE meta SET value='5' WHERE key='terms_schema_version'`)
+
+	var logs syncedLogBuffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	reopened, err := NewArchiveIndex(dir, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := reopened.WaitForBackgroundTasks(waitCtx); err != nil {
+		t.Fatalf("WaitForBackgroundTasks: %v", err)
+	}
+
+	var found bool
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		if rec["msg"] != "Bangumi offline index upgraded locally" {
+			continue
+		}
+		found = true
+		dur, ok := rec["duration_ms"].(float64)
+		if !ok || dur < 1 {
+			t.Fatalf("expected duration_ms >= 1, got %v in %s", rec["duration_ms"], line)
+		}
+	}
+	if !found {
+		t.Fatalf("expected structured log %q, got:\n%s", "Bangumi offline index upgraded locally", logs.String())
 	}
 }

@@ -521,6 +521,7 @@ func (m *Manager) rebuildSourceIndex(ctx context.Context, id string) error {
 		m.mu.Unlock()
 	}()
 
+	rebuildStart := time.Now()
 	if trySurgicalPatch {
 		patchErr := m.patchGalleryV1SidecarUnicode(ctx, src)
 		if patchErr == nil {
@@ -560,12 +561,21 @@ func (m *Manager) rebuildSourceIndex(ctx context.Context, id string) error {
 		return err
 	}
 	dest := m.indexPath(id)
-	return m.publishSource(ctx, src, src, staging, map[string]string{dest: index}, func() error {
+	if err := m.publishSource(ctx, src, src, staging, map[string]string{dest: index}, func() error {
 		_, err := m.store.UpdateMetadataSourceSyncState(ctx, id, database.MetadataSourceSyncState{
 			SidecarPath: &dest, EntryCount: &count,
 		})
 		return err
-	})
+	}); err != nil {
+		return err
+	}
+	if m.logger != nil {
+		m.logger.Info("metadata sidecar index rebuilt",
+			"sourceId", id,
+			"duration_ms", max(int64(1), time.Since(rebuildStart).Milliseconds()),
+		)
+	}
+	return nil
 }
 
 func (m *Manager) loadSource(src database.MetadataSource) error {
