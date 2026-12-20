@@ -548,6 +548,8 @@ void main() {
     fragColor = vec4(rgb, color.a);
 }`;
 
+// Single offscreen WebGL2 context serial queue with overlap tiling, Canvas2D fallback,
+// and bit-exact NeeView/anti-moire filter parity. INVARIANT(§6.7, §6.10)
 class WebGLFilterRendererImpl {
     private gl: WebGL2RenderingContext | null = null;
     private glCanvas: AnyCanvas | null = null;
@@ -751,6 +753,8 @@ class WebGLFilterRendererImpl {
             this.quadBuffer = null;
             this.contextLost = false;
             this.contextLostRecoveries += 1;
+            // Cap WebGL2 context-lost recoveries at 6 before permanently falling back to Canvas2D.
+            // INVARIANT(§6.7)
             if (this.contextLostRecoveries > MAX_CONTEXT_LOST_RECOVERIES) {
                 this.glUnavailable = true;
                 return null;

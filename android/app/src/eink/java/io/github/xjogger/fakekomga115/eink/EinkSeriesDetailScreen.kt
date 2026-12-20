@@ -330,7 +330,7 @@ internal fun EinkSeriesDetailScreen(
 
             // Key on measureKey (route entry ID + layoutEpoch) and display prefs so every newly
             // mounted or epoch-invalidated detail layer reports its own measured pageSize without
-            // crosstalk from any departing shelf route. INVARIANT(§6.12)
+            // crosstalk from any departing shelf route.
             LaunchedEffect(
                 measureKey,
                 prefs.gridDensity,

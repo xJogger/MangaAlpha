@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "seals": {
+    "scripts/perf": {
+      "file_count": 3,
+      "kind": "dir",
+      "prod_sha256": "1153b6e463109a99df5ebfb6886c3aa4352aa4ccb1ffda30ac72bb4f36493a84",
+      "reason": "纯离线性能基准与 Mock WebDAV 压测脚本目录，零生产运行时状态耦合"
+    }
+  }
+}

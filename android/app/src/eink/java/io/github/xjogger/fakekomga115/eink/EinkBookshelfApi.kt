@@ -286,6 +286,9 @@ internal class EinkBookshelfApi(
         return builder
     }
 
+    // Enforce origin containment, per-user X-FK115-User-Id header, same-origin CSRF Origin header
+    // on write methods, 409 USER_CONTEXT_MISMATCH logout handling, and TOFU cause-chain propagation.
+    // INVARIANT(§3.1, §6.12)
     private suspend fun executeJson(
         method: String,
         url: HttpUrl,

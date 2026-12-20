@@ -64,6 +64,9 @@ func openBookReaderAtWithSize(
 		return nil, 0, ErrLocalReplicaUnavailable
 	}
 	actualSize := book.Size
+	// Local/SMB archives read directly via *os.File skipping Range disk cache, while
+	// localReplicaOnly contexts strictly reject non-local failover to prevent implicit cloud unpacking.
+	// INVARIANT(§5.1, §5.13)
 	switch library.EffectiveProvider() {
 	case database.ProviderLocal:
 		reportLoadProvider(ctx, database.ProviderLocal)

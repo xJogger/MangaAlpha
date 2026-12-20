@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "seals": {
+    "android/app/src/eink/java/io/github/xjogger/fakekomga115/eink/EinkSeriesDetailScreen.kt": {
+      "file_count": 1,
+      "kind": "file",
+      "prod_sha256": "2c205b17178fb3ea91cbc6ba6f1343f8114abbe1458807575e3313109c0659a4",
+      "reason": "纯声明式墨水屏系列详情展示界面 UI，零跨层锁序、SQL 或缓存暗坑"
+    },
+    "android/app/src/eink/java/io/github/xjogger/fakekomga115/eink/EinkSettingsScreen.kt": {
+      "file_count": 1,
+      "kind": "file",
+      "prod_sha256": "27948109973a58e68c8f8427a4adf6abb62db1ed939d4a0271aef73a4405be9e",
+      "reason": "纯声明式墨水屏设置表单 UI，仅透传已封装的配置与证书解绑回调，零跨层暗坑"
+    },
+    "android/app/src/eink/java/io/github/xjogger/fakekomga115/eink/EinkSetupAndLoginScreen.kt": {
+      "file_count": 1,
+      "kind": "file",
+      "prod_sha256": "608c817643c97c8a5d0d8bdd88e9dde754e72ab43dbd5d2448d88d045b48d53e",
+      "reason": "纯声明式墨水屏首次配置与登录表单 UI，认证请求均由外层调用方处理"
+    },
+    "android/app/src/eink/java/io/github/xjogger/fakekomga115/eink/EinkShelfGridScreen.kt": {
+      "file_count": 1,
+      "kind": "file",
+      "prod_sha256": "a4bd8d413f66f0138a7fc201cacb675c7dae2079cef1099fa29dc79ac0c93106",
+      "reason": "纯声明式墨水屏书架网格视图 UI 组件，零跨层锁序、SQL 或鉴权耦合"
+    }
+  }
+}

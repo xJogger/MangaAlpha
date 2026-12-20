@@ -218,6 +218,9 @@ func (m *Manager) StatFileSize(
 	return 0, errors.New("WebDAV server did not report file size")
 }
 
+// FetchRange performs rate-limited HTTP Range reads and rejects HTTP 200 full-body
+// fallbacks with ErrRangeNotSupported while suppressing ERROR logs on context.Canceled.
+// INVARIANT(§3.4, §5.1, §5.3)
 func (m *Manager) FetchRange(
 	ctx context.Context,
 	account database.WebDAVAccountSecret,
@@ -532,6 +535,8 @@ func (m *Manager) propfind(
 	return entries, nil
 }
 
+// doWithRetry applies unified per-account rate limiting across PROPFIND, STAT, and Range
+// requests using pooled transports and bounded retry backoffs. INVARIANT(§3.4, §5.1)
 func (m *Manager) doWithRetry(
 	ctx context.Context,
 	rt *accountRuntime,

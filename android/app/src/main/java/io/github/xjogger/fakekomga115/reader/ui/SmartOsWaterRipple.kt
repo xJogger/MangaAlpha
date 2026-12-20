@@ -50,7 +50,7 @@ internal class SmartOsWaterRipple(private val postCommand: ((String) -> Unit)?) 
             if (mainResult.isFailure) return false
             // Reinforce post-mode on SmartOS (Ocean 4 Turbo / Ocean 6 Pro) so water ripple
             // does not silently degrade after ~15 consecutive pages without global full refresh.
-            // Ignore errors independently so older firmware remains unaffected.
+            // Ignore errors independently so older firmware remains unaffected. INVARIANT(§6.8)
             runCatching { postCommand.invoke(FORCE_POST_MODE_COMMAND) }
             return true
         }

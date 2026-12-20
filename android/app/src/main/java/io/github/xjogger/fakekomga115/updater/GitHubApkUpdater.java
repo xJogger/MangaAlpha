@@ -239,7 +239,7 @@ public final class GitHubApkUpdater {
      *   enriches via GitHub /releases/tags/{tag} and falls back to github.com download URLs).
      * - Tier 2: GitHub API /repos/xJogger/MangaAlpha/releases/latest.
      * - Tier 3: GitHub web 302 redirect /xJogger/MangaAlpha/releases/latest.
-     * APK & SHA256SUMS downloads remain strictly locked to github.com hosts. INVARIANT(§6.12)
+     * APK & SHA256SUMS downloads remain strictly locked to github.com hosts.
      */
     public static Release latest(String assetName, String installedVersion) throws Exception {
         String targetAsset = (assetName == null || assetName.trim().isEmpty()) ? APK : assetName.trim();
@@ -263,7 +263,7 @@ public final class GitHubApkUpdater {
                     return fallbackReleaseForTag(tag, targetAsset);
                 }
                 // Authoritative tag API rejection (HTTP 404 / draft / prerelease / tag mismatch / bad JSON):
-                // never synthesize direct github.com links for an unverified tag; fall back to Tier 2. INVARIANT(§6.12)
+                // never synthesize direct github.com links for an unverified tag; fall back to Tier 2.
                 throw tagErr;
             }
         } catch (UntrustedUpdateUrlException e) {
@@ -339,9 +339,8 @@ public final class GitHubApkUpdater {
         }
         String cleanTag = tag.trim();
         String targetAsset = (assetName == null || assetName.trim().isEmpty()) ? APK : assetName.trim();
-        // INVARIANT(§6.12)
         // APK and SHA256SUMS URLs are strictly pinned to github.com via releaseAsset();
-        // malpha.cc is strictly read-only version discovery and must NEVER host APK or checksums.
+        // malpha.cc is strictly read-only version discovery and does not host APK or checksums.
         URI apk = releaseAsset(RELEASE_DOWNLOAD_BASE_URL + cleanTag + "/" + targetAsset, cleanTag, targetAsset);
         URI checksums = releaseAsset(RELEASE_DOWNLOAD_BASE_URL + cleanTag + "/" + SUMS, cleanTag, SUMS);
         return new Release(cleanTag, notes == null ? "" : notes, Math.max(0L, apkSize), apk, checksums);
@@ -559,9 +558,8 @@ public final class GitHubApkUpdater {
         if (release == null || release.apk == null || release.checksums == null) {
             throw new IOException("版本缺少安装包（" + assetName + "）或 SHA256SUMS");
         }
-        // INVARIANT(§6.12)
         // Re-validate APK and SHA256SUMS URIs right before download so malpha.cc or any non-GitHub
-        // host can NEVER serve APK binaries or checksums even via externally constructed Releases.
+        // host cannot serve APK binaries or checksums even via externally constructed Releases.
         URI verifiedChecksums = releaseAsset(release.checksums.toString(), release.version, SUMS);
         URI verifiedApk = releaseAsset(release.apk.toString(), release.version, assetName);
         String ua = userAgent(currentVersion(context));
@@ -700,7 +698,6 @@ public final class GitHubApkUpdater {
         URI current = first;
         for (int hop = 0; hop <= 5; hop++) {
             String host = current.getHost();
-            // INVARIANT(§6.12)
             // Every redirect hop for APK and SHA256SUMS downloads must stay on official GitHub hosts;
             // malpha.cc or third-party hosts are unconditionally rejected.
             if (!trustedHttps(current) || (!"github.com".equalsIgnoreCase(host)

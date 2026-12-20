@@ -520,7 +520,7 @@
             .catch(() => ({}))
             .then((ov) => {
               if (!box.isConnected || openRouteSeq !== routeSeq) return;
-              // Preserve in-progress search box edits when async overview metadata resolves. INVARIANT(§6.1)
+              // Preserve in-progress search box edits when async overview metadata resolves.
               populateExternalSources(ov, !userPickedSource && !userTriggeredSearch && !userEditedSearch && !hasSavedAmbiguous);
               if (!hasSavedAmbiguous && !userTriggeredSearch && !userEditedSearch && !mutating) {
                 runInitialSearch();
@@ -1025,6 +1025,8 @@
     return /^https?:\/\/\S+$/i.test(val) ? val : '';
   }
 
+  // Scope book cover writes with X-FK115-User-Id so mutations stay bound to the active account.
+  // INVARIANT(§3.1, §6.1)
   function openBookCoverModal(bookID, bookTitle, rawBookMeta, coverImage, manageButton, opts = {}) {
     const coverURL = `/admin/api/books/${encodeURIComponent(bookID)}/cover`;
     const userId = currentUserId();
@@ -1892,6 +1894,8 @@
     }
   }
 
+  // Guard book maintenance polling with routeSeq + X-FK115-User-Id so route or user switches
+  // cannot overwrite a newer view or bump cover versions across accounts. INVARIANT(§3.1, §6.1)
   async function pollBookMaint(bookID) {
     const pathname = location.pathname;
     const routeBookID = pathname.match(/^\/books?\/([^/]+)$/)?.[1];

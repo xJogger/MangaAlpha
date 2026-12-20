@@ -45,7 +45,7 @@ func resolveBaseSQLiteDriver() driver.Driver {
 
 // Register lazily registers the "sqlite-testplan" wrapper driver with database/sql
 // (using sync.Once rather than package init() to comply with zero-heavy-init gates).
-// INVARIANT(§5.8, §5.10)
+// INVARIANT(§2.9)
 func Register() string {
 	registerOnce.Do(func() {
 		sql.Register(DriverName, &planDriver{base: resolveBaseSQLiteDriver()})

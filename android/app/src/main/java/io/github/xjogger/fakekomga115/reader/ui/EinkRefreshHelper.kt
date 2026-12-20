@@ -62,6 +62,9 @@ internal class EinkRefreshHelper(
         private val software = Probe(Strategy.SOFTWARE_DOUBLE_FLASH) { null }
         val process by lazy { EinkRefreshHelper() }
 
+        // Reflection-based hardware refresh probes: keep VeraDroid EpdHint.refresh(0x12) strictly
+        // ordered after onyxFrameworkRefresh() and before onyxRegionRefresh() with isolated fallback.
+        // INVARIANT(§6.8, §6.12)
         internal fun vendorProbes(
             classLoader: (String) -> Class<*> = { Class.forName(it) },
         ): List<Probe> = buildList {

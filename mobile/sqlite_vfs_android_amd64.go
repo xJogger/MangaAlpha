@@ -10,6 +10,9 @@ import (
 	sqlite "modernc.org/sqlite/lib"
 )
 
+// Whitelisted init() hook + unsafe.Pointer SQLite Unix VFS FxSetSystemCall override:
+// Android's x86_64 seccomp sandbox rejects legacy path syscalls with SIGSYS, so we
+// redirect them to *at variants before any SQLite DB opens. INVARIANT(§6.12)
 func init() {
 	configureSQLiteVFS = configureAndroidAMD64SQLiteVFS
 }

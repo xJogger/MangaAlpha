@@ -219,6 +219,7 @@ func passesCanonicalFastPath(s string) bool {
 // CJK, Japanese kana, Latin accents, Hangul Jamo, and Kangxi/supplement radicals
 // without applying destructive global NFKC (preserving ①, ½, Ⅱ, ², ℃, etc.)
 // and without converting Traditional to Simplified or folding Hiragana/Katakana.
+// Never apply to NormalizeUnionSeriesPath keys. INVARIANT(§5.15)
 //
 // The transformation is deterministic, strictly idempotent, and zero-allocation
 // for inputs already in canonical form.

@@ -92,7 +92,7 @@ var allowedUpdateHosts = map[string]bool{
 }
 
 // allowedMirrorHosts is strictly limited to Tier 1 read-only version discovery JSON.
-// Executables and SHA256SUMS are ALWAYS physically isolated to allowedUpdateHosts (GitHub). INVARIANT(§5.12)
+// Executables and SHA256SUMS are physically isolated to allowedUpdateHosts (GitHub).
 var allowedMirrorHosts = map[string]bool{
 	"malpha.cc": true,
 }
@@ -393,7 +393,7 @@ func isStaleCachedRelease(c cachedRelease, currentVersion string) bool {
 
 // isUnhydratedPointerCache detects a Tier 1 up-to-date pointer-only cache that became newer
 // than currentVersion (e.g. after rolling back to an older binary sharing the same dataDir).
-// Such entries lack platform assets/checksums and must be ignored/cleared so a full check runs. INVARIANT(§5.12)
+// Such entries lack platform assets/checksums and must be ignored/cleared so a full check runs.
 func isUnhydratedPointerCache(c cachedRelease, currentVersion string) bool {
 	return c.PointerOnly && c.LatestVersion != "" && CompareVersions(c.LatestVersion, currentVersion) > 0
 }
@@ -454,7 +454,7 @@ func (s *Service) saveCached(_ context.Context, c cachedRelease) {
 		return
 	}
 	// Derive an independent bounded SQLite write timeout from service lifetime s.ctx (not caller
-	// probe ctx) so partial discoveries persist cleanly even if the probe deadline just elapsed. INVARIANT(§5.12)
+	// probe ctx) so partial discoveries persist cleanly even if the probe deadline just elapsed.
 	baseCtx := s.ctx
 	if baseCtx == nil {
 		baseCtx = context.Background()
@@ -707,7 +707,7 @@ func (s *Service) UpdateConfig(ctx context.Context, autoEnabled *bool, dismissVe
 }
 
 // isAllowedUpdateURL enforces the GitHub-only download & API host boundary, physically
-// isolated from isAllowedMirrorURL so mirror hosts can never serve binaries or SHA256SUMS. INVARIANT(§5.12)
+// isolated from isAllowedMirrorURL so mirror hosts can never serve binaries or SHA256SUMS.
 func isAllowedUpdateURL(rawURL string, allowLoopbackTest bool) error {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
@@ -824,7 +824,7 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 }
 
 // httpClient constructs an isolated client using only the explicit in-app proxy setting
-// (never reading OS/Windows/env proxy settings). INVARIANT(§5.12)
+// (never reading OS/Windows/env proxy settings).
 func (s *Service) httpClient(ctx context.Context, timeout time.Duration) (*http.Client, string) {
 	proxyRaw := ""
 	if s.store != nil {
@@ -1366,7 +1366,7 @@ func (s *Service) fetchGitHubReleaseAPI(
 	dto.TagName = tag
 
 	assetName, assetURL, assetSize, checksumsURL := matchPlatformAsset(dto, goos, goarch)
-	// Enforce GitHub-only download host boundary for API-supplied asset and checksum URLs. INVARIANT(§5.12)
+	// Enforce GitHub-only download host boundary for API-supplied asset and checksum URLs.
 	if assetURL != "" {
 		if err := isAllowedUpdateURL(assetURL, allowLoopback); err != nil {
 			return cachedRelease{}, err
@@ -1411,14 +1411,14 @@ func (s *Service) runCheckNow(
 	proxied := proxyRaw != ""
 
 	// Tier 1: Official website read-only latest.json (4A smart bandwidth-saving discovery).
-	// Strictly read-only version pointer; all downloads & SHA256SUMS stay locked to GitHub. INVARIANT(§5.12)
+	// Strictly read-only version pointer; all downloads & SHA256SUMS stay locked to GitHub.
 	var mirrorErr error
 	if hasMirror {
 		mTag, mReleaseURL, mPublishedAt, mErr := s.resolveTagViaMirrorJSON(ctx, client, mirrorURL, allowLoopback)
 		if mErr == nil {
 			if parseSemver(cur).valid && CompareVersions(mTag, cur) <= 0 {
 				// Already up-to-date: persist pointer-only cache with zero GitHub requests.
-				// Non-SemVer/dev versions skip this short-circuit so assets can still hydrate. INVARIANT(§5.12)
+				// Non-SemVer/dev versions skip this short-circuit so assets can still hydrate.
 				s.commitCachedRelease(ctx, cachedRelease{
 					LatestVersion:        mTag,
 					ReleaseURL:           mReleaseURL,
@@ -1451,7 +1451,7 @@ func (s *Service) runCheckNow(
 				)
 			}
 			// Authoritative tag API rejection (HTTP 404 / draft / prerelease / tag_name mismatch / invalid payload):
-			// never synthesize HasUpdate=true via SHA256SUMS; safely fall back to Tier 2 GET /releases/latest. INVARIANT(§5.12)
+			// never synthesize HasUpdate=true via SHA256SUMS; safely fall back to Tier 2 GET /releases/latest.
 			mirrorErr = tagAPIErr
 		} else {
 			mirrorErr = mErr
@@ -1515,7 +1515,7 @@ func (s *Service) finishDiscoveredTagViaChecksums(
 	allowLoopback, proxied bool,
 	causeErr error,
 ) error {
-	// Verify platform asset & SHA256SUMS strictly from GitHub Release download host. INVARIANT(§5.12)
+	// Verify platform asset & SHA256SUMS strictly from GitHub Release download host.
 	fallbackCache, sumErr := s.fetchChecksumsForTag(ctx, client, tag, releaseURL, publishedAt, notes, goos, goarch, fallbackDLBase, allowLoopback)
 	if sumErr == nil {
 		s.commitCachedRelease(ctx, fallbackCache, "")

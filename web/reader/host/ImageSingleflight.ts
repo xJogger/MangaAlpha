@@ -54,6 +54,9 @@ function canonicalizeFlightUrl(url: string): string {
     }
 }
 
+// Deduplicates concurrent per-page image loads and prefetches into a single HTTP stream;
+// aborting one consumer (e.g. prefetch cancel) never aborts the active displayed page.
+// INVARIANT(§6.3)
 export class ImageSingleflight {
     private readonly inFlight = new Map<string, InFlightImageEntry>();
 

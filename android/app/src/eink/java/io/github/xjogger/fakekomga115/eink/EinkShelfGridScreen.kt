@@ -971,7 +971,6 @@ internal fun EinkShelfGridScreen(
             // Key on measureKey (route entry ID + layoutEpoch) and display prefs so every newly
             // mounted or epoch-invalidated shelf layer reports its own measured pageSize even when
             // container bounds match the previous layer, keeping the callback bound to that entry.
-            // INVARIANT(§6.12)
             LaunchedEffect(
                 measureKey,
                 prefs.gridDensity,

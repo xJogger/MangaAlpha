@@ -5,6 +5,8 @@
     return document.getElementById(id);
   }
 
+  // Legacy e-ink browser ES5 syntax compatibility (var/XHR, no unpolyfilled modern APIs)
+  // and per-user X-FK115-User-Id request scoping on all shell requests. INVARIANT(§6.1, §3.1)
   function request(method, url, body, callback) {
     var xhr = new XMLHttpRequest();
     xhr.open(method, url, true);
@@ -516,6 +518,8 @@
     tiles = [];
   }
 
+  // Single e-ink cover URL entry point (?defer=1&placeholder=0&u=...&v=..., never appending _r=).
+  // INVARIANT(§3.1)
   function coverFrame(itemID) {
     var resource = { series: 'series', book: 'books', collection: 'collections', readlist: 'readlists' }[kind];
     var url = '/api/v1/' + resource + '/' + itemID + '/thumbnail';

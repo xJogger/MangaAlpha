@@ -68,6 +68,8 @@ type Client struct {
 	streamClient *http.Client
 }
 
+// noHTTPRedirect blocks 3xx auto-redirects so CloudDrive2 Bearer tokens are never leaked.
+// INVARIANT(§2.6, §5.15)
 func noHTTPRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
@@ -251,6 +253,7 @@ func (c *Client) GetMountPoints(ctx context.Context) ([]MountPoint, error) {
 // SubscribePushMessages opens the server-streaming /clouddrive.CloudDriveFileSrv/PushMessage
 // endpoint and invokes onMessage for each decoded CloudDrivePushMessage until stream end or ctx cancel.
 // onConnected (if non-nil) is invoked immediately after HTTP 200 headers are verified.
+// Rejects 3xx redirects and empty 200 streams without grpc-status: 0. INVARIANT(§2.6, §5.15)
 func (c *Client) SubscribePushMessages(
 	ctx context.Context,
 	onConnected func(),

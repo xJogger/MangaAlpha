@@ -467,7 +467,7 @@ func buildSeriesExcludeGenresClause(seriesIDCol string, rawValues []string) (str
 }
 
 // buildSeriesExcludeTagsClause compiles tag exclusions into correlated NOT EXISTS probes
-// over both series_tags and series_book_tags covering indexes without temp B-trees. INVARIANT(§2.8, §2.9)
+// over both series_tags and series_book_tags covering indexes without temp B-trees.
 func buildSeriesExcludeTagsClause(seriesIDCol string, rawValues []string) (string, []any) {
 	stPred, stArgs := buildExcludeTaxonomyPredicate("st.tag", rawValues)
 	if stPred == "" {
@@ -561,7 +561,7 @@ func renderSeriesSearchExpr(expr searchExpr, args *[]any) string {
 		phrase := cjk.FTSQueryPhrase(val)
 		if folded == "" || phrase == "" {
 			// Stripped punctuation/symbols with no FTS5 tokens must return constant false
-			// rather than expanding into unindexed full-table LIKE scans. INVARIANT(§2.8)
+			// rather than expanding into unindexed full-table LIKE scans.
 			return "0"
 		}
 		switch node.field {
@@ -589,7 +589,7 @@ func renderSeriesSearchExpr(expr searchExpr, args *[]any) string {
 }
 
 // buildBookSearchSQL builds an FTS5-backed parameterized SQL condition for books table alias "b".
-// Free-text terms must never fall back to unindexed full-table LIKE/cjk_contains/json_each scans. INVARIANT(§2.8)
+// Free-text terms must never fall back to unindexed full-table LIKE/cjk_contains/json_each scans.
 func buildBookSearchSQL(raw string) (string, []any) {
 	expr := parseSearchQuery(raw)
 	if expr == nil {
@@ -633,7 +633,7 @@ func renderBookSearchExpr(expr searchExpr, args *[]any) string {
 			return ""
 		}
 		if sub == "0" {
-			// Negating an empty/stripped operand must never expand to TRUE. INVARIANT(§2.8)
+			// Negating an empty/stripped operand must never expand to TRUE.
 			return "0"
 		}
 		return "(NOT " + sub + ")"
@@ -654,7 +654,7 @@ func renderBookSearchExpr(expr searchExpr, args *[]any) string {
 		phrase := cjk.FTSQueryPhrase(val)
 		if folded == "" || phrase == "" {
 			// Stripped punctuation/symbols with no FTS5 tokens must return constant false
-			// rather than expanding into unindexed full-table scans. INVARIANT(§2.8)
+			// rather than expanding into unindexed full-table scans.
 			return "0"
 		}
 		switch node.field {
@@ -683,7 +683,7 @@ func renderBookSearchExpr(expr searchExpr, args *[]any) string {
 
 // buildSeriesSearchCandidateSQL builds an FTS5-backed set query returning
 // matching `series_id` values so SeriesPage drives from the matched candidate
-// set in a single pass. INVARIANT(§2.8)
+// set in a single pass.
 func buildSeriesSearchCandidateSQL(raw string, libs []string) (string, []any, bool) {
 	expr := parseSearchQuery(raw)
 	if expr == nil {

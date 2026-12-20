@@ -2407,6 +2407,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         return super.dispatchKeyEvent(event)
     }
 
+    // NativeReaderActivity keeps uiMode|smallestScreenSize in AndroidManifest configChanges so
+    // theme/split-screen changes re-layout in place without tearing down the page stream.
+    // INVARIANT(§6.5, §6.11)
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         val nextGeometry = ReaderGeometryConfigSnapshot.from(newConfig)
@@ -2565,6 +2568,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
     }
 
+    // Release retained fallback bubble bitmaps and the MicroUNet native arena on teardown.
+    // INVARIANT(§6.5, §6.11)
     override fun onDestroy() {
         pendingGallerySave = null
         pendingEpubDownloadsSave = null

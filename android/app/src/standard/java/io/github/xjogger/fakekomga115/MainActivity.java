@@ -228,6 +228,8 @@ public final class MainActivity extends Activity {
         handleSettingsShortcut(getIntent());
     }
 
+    // Persist legacyWebViewBypassed across config/process recreation in the standard WebView shell.
+    // INVARIANT(§6.1, §6.12)
     @Override protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putBoolean(STATE_LEGACY_WEBVIEW_BYPASSED, legacyWebViewBypassed);
@@ -798,6 +800,9 @@ public final class MainActivity extends Activity {
                 return false;
             }
 
+            // Route same-origin WebView traffic through OriginWebRequests so 3xx/304 status codes
+            // and origin/session boundaries stay strictly isolated in the standard flavor shell.
+            // INVARIANT(§6.4, §6.12)
             @Override public WebResourceResponse shouldInterceptRequest(WebView current, WebResourceRequest request) {
                 return requests.intercept(request);
             }

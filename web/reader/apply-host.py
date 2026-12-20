@@ -138,6 +138,9 @@ export default defineConfig(() => ({
     )
     if upstream_tab_icons not in html_text:
         raise RuntimeError(f"Expected tab icons not found in {idx_html}")
+    # INVARIANT(§6.1, §6.7, §6.9)
+    # Inline reader-compat-polyfill.js (< 1.8 KB) directly in <head> before ES modules so
+    # older Chromium WebViews execute cleanly and all 11 host bubble modules stay woven in sync.
     compat_polyfill = (host_dir / "host" / "reader-compat-polyfill.js").read_text(encoding="utf-8").strip()
     theme_script = (host_dir / "host" / "reader-theme.js").read_text(encoding="utf-8")
     html_text = html_text.replace(

@@ -212,6 +212,8 @@ func isWatchAgentWatcherUnhealthy(st fswatch.WatcherStats) bool {
 	return st.Degraded || (!st.Active && !st.Initializing)
 }
 
+// watchAgentNoRedirect disables automatic 3xx redirects so watch-agent never leaks
+// Authorization credentials across redirect hops. INVARIANT(§5.8, §5.15)
 func watchAgentNoRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }

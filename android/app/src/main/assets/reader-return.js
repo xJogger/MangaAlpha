@@ -1,4 +1,7 @@
 (function () {
+    // Strictly ES5 syntax for Android 6 WebView; yields immediately when the SPA
+    // registers window.__mangaalphaOnReaderReturn so reader-return never double-runs.
+    // INVARIANT(§6.6)
     function hasNativeReaderReturnHandler() {
         if (typeof window.__mangaalphaOnReaderReturn === 'function') return true;
         var root = typeof document !== 'undefined' ? document.documentElement : null;

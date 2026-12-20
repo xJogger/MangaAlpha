@@ -276,7 +276,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
     }
 
     private fun refreshAutoUpdateCheck() {
-        // 24h non-metered silent check; indicator sits in existing Settings button so grid height never shifts. INVARIANT(§6.12)
+        // 24h non-metered silent check; indicator sits in existing Settings button so grid height never shifts.
         availableUpdateVersion = AutoUpdateChecker.getCachedAvailableVersion(this)
         AutoUpdateChecker.maybeCheckInBackground(this) { release ->
             if (!isFinishing && !isDestroyed && release != null && !release.version.isNullOrBlank()) {
@@ -946,7 +946,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         EinkShelfPrefs.save(this, shelfPrefs, originUrl)
         if (prevDensity != shelfPrefs.gridDensity || prevScale != shelfPrefs.textScale) {
             // Only real gridDensity/textScale or screen-config changes increment layoutEpoch;
-            // pure route push/pop never invalidates lower stack layers. INVARIANT(§6.12)
+            // pure route push/pop never invalidates lower stack layers.
             layoutEpoch++
             if (loadJob?.isActive == true) {
                 loadJob?.cancel()
@@ -1022,7 +1022,6 @@ class EinkBookshelfActivity : AppCompatActivity() {
         } else {
             // Never reuse another route layer's measured pageSize on push/reset or after a
             // layoutEpoch change; cancel in-flight work and wait for this layer's own measure.
-            // INVARIANT(§6.12)
             loadJob?.cancel()
             pendingMeasureLoadEntryId = top.id
             pageLoading = true
@@ -1182,7 +1181,6 @@ class EinkBookshelfActivity : AppCompatActivity() {
 
         // Defer network loads until the active route layer has measured its own pageSize for the
         // current layoutEpoch; never fall back to another layer's size or a synthetic constant.
-        // INVARIANT(§6.12)
         if (entry.pageSize <= 0 || entry.layoutEpoch != layoutEpoch) {
             loadJob?.cancel()
             pendingMeasureLoadEntryId = entry.id

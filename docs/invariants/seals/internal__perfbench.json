@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "seals": {
+    "internal/perfbench": {
+      "file_count": 7,
+      "kind": "dir",
+      "prod_sha256": "d96cc167c1607aaa3df9d3843b2fd5bccdffc6db2a8b6582faeb159fbc4d8da6",
+      "reason": "纯离线 HTTP 与目录压测基准辅助包，不进入生产服务运行路径"
+    }
+  }
+}

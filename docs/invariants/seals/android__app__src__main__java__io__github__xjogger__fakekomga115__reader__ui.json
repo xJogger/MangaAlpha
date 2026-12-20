@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "seals": {
+    "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderAppBars.kt": {
+      "file_count": 1,
+      "kind": "file",
+      "prod_sha256": "aa78ec641632da136549a5df7025cc0791e6eaa1697cd791b3357822449c915e",
+      "reason": "纯声明式阅读器顶底栏 UI 组件，零跨层锁序、SQL 或鉴权耦合"
+    },
+    "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderOverlays.kt": {
+      "file_count": 1,
+      "kind": "file",
+      "prod_sha256": "f4de0074367ffba7ee674483cee7627dec6b060ed094fd9ba0dcdb3eda610580",
+      "reason": "纯声明式阅读器浮层与进度条 UI 组件，零跨层存储或并发状态耦合"
+    },
+    "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderSettingsSheet.kt": {
+      "file_count": 1,
+      "kind": "file",
+      "prod_sha256": "1a1c9156f450a6202a4cde62af6cc9b645f8f40d1132c3050afc27d2064b8234",
+      "reason": "纯声明式阅读器设置面板 UI 组件，零跨层锁序、SQL 或鉴权状态耦合"
+    }
+  }
+}

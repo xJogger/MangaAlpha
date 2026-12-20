@@ -22,6 +22,8 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
+// maxResamplePixels caps decoded+resized pixels at 40M to guard against pixel-bomb OOMs,
+// and low_bw=1 query separation isolates compressed vs original page caches. INVARIANT(§3.2, §5.2)
 const (
 	lowBandwidthWidth    = 1280
 	maxResamplePixels    = 40_000_000
@@ -81,6 +83,8 @@ func (s *Server) lowBandwidthPage(r *http.Request, bookID string, pageNumber int
 	return data
 }
 
+// resamplePage checks image.DecodeConfig pixel bounds (40M total, 16-bit PNG doubled,
+// height <= 65535) under lowBandwidthWorkers before allocating full pixel buffers. INVARIANT(§5.2)
 func resamplePage(original []byte) []byte {
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(original))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxResamplePixels/cfg.Height {

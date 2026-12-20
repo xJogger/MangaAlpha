@@ -28,7 +28,9 @@ import java.util.zip.ZipFile
 
 /**
  * Pure read-only, no-ADB / no-Root e-ink hardware probe with strict privacy double-filtering,
- * baseline A->B diffing, bounded streaming symbol scanning, and a hard <= 56 KiB UTF-8 report cap.
+ * baseline A->B diffing, bounded ZipFile random-access symbol scanning (<= 16 MiB/file, 8s budget,
+ * 1500ms getprop watchdog), and a hard <= 56 KiB UTF-8 report cap aligned with server/HTTP limits.
+ * INVARIANT(§6.8)
  */
 object EinkDeviceProbe {
     const val MAX_REPORT_BYTES = 56 * 1024

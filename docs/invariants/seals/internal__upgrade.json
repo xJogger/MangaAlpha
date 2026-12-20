@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "seals": {
+    "internal/upgrade": {
+      "file_count": 1,
+      "kind": "dir",
+      "prod_sha256": "aeb496694164f2ff7a44758201a011502a0523512bb9b9e8c52248e4fe098bac",
+      "reason": "零外部依赖的纯内存升级闸门状态机，逻辑自解释且由单测全覆盖"
+    }
+  }
+}

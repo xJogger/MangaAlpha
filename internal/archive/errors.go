@@ -23,6 +23,7 @@ func (e archiveDiagnosticError) DiagnosticCode() string { return e.code }
 // remoteIOError wraps an underlying remote/HTTP/Range I/O error so archive
 // parsers preserve transport error semantics instead of misclassifying network
 // failures as ErrInvalidZIP/ErrInvalidRAR/ErrInvalidEPUB or ErrArchivePasswordInvalid.
+// INVARIANT(§5.3)
 type remoteIOError struct {
 	err error
 }

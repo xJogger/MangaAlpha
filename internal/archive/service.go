@@ -125,7 +125,7 @@ type localReplicaOnlyKey struct{}
 
 // WithLocalReplicaOnly restricts archive replica resolution and opening to
 // enabled local/SMB physical replicas only, preventing silent failover to
-// remote (115/WebDAV) replicas.
+// remote (115/WebDAV) replicas. INVARIANT(§5.1, §5.13)
 func WithLocalReplicaOnly(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()

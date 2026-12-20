@@ -227,8 +227,8 @@ func seedLegacyAuxDBs(ctx context.Context, dataDir string, seed int64, opts lega
 }
 
 // buildLegacyBangumiArchive generates a synthetic v5 bangumi-archive.db without
-// idx_bgm_subject_relations_rel so startup must exercise preloadChildTankobonIDs
-// and async two-phase upgrade without blocking the main thread. INVARIANT(§2.8, §2.9)
+// idx_bgm_subject_relations_rel so startup exercises preloadChildTankobonIDs
+// and async two-phase upgrade without blocking the main thread.
 func buildLegacyBangumiArchive(ctx context.Context, bgmPath string, subjects, relations int, seed int64) (int, error) {
 	if err := os.MkdirAll(filepath.Dir(bgmPath), 0o700); err != nil {
 		return 0, err
@@ -419,7 +419,7 @@ INSERT INTO meta(key, value) VALUES
 
 // buildLegacyGalleryV1AndSidecar generates a SchemaGalleryV1 upstream database
 // and matching cjk_index_version='1' sidecar in DELETE journal mode so runtime
-// immutable=1 mounts and v1 -> v2 background upgrades work seamlessly. INVARIANT(§2.8, §2.9)
+// immutable=1 mounts and v1 -> v2 background upgrades work seamlessly.
 func buildLegacyGalleryV1AndSidecar(ctx context.Context, upstreamPath, sidecarPath string, rowCount int) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(upstreamPath), 0o700); err != nil {
 		return 0, err
@@ -814,7 +814,7 @@ ON CONFLICT(id) DO UPDATE SET
 	// Seed 1 synthetic legacy collection & readlist with empty short_id so
 	// UpgradeMaintenanceGate backfills all 5 short_id tables (libraries, series,
 	// books, collections, readlists) and canaryprep verify --expect-upgraded
-	// exercises the full 5-table contract. INVARIANT(§2.9)
+	// exercises the full 5-table contract.
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO collections(id, short_id, user_id, name, ordered, created_at, updated_at)
 VALUES('perf-legacy-collection', '', ?, 'Perf Legacy Collection', 0, ?, ?)

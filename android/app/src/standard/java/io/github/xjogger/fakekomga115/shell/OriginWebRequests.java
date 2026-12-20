@@ -89,6 +89,7 @@ public final class OriginWebRequests {
      * WebResourceResponse rejects status codes in [300, 399], so this store lets the server
      * respond with 304 Not Modified (zero body transfer) while returning a valid 200 response
      * to WebView. Every entry is keyed by (url, cookies) and cleared on owner switch or close.
+     * INVARIANT(§6.4)
      */
     private static final class RevalidationCache {
         private final LinkedHashMap<String, RevalidatedEntry> entries = new LinkedHashMap<>(32, 0.75f, true);
@@ -208,7 +209,10 @@ public final class OriginWebRequests {
         }
     }
 
-    /** Synchronize persisted cache owner and evict cached remote data on logout/account/server changes. */
+    /**
+     * Synchronize persisted cache owner and evict cached remote data on logout/account/server changes.
+     * INVARIANT(§6.4)
+     */
     public static void syncRemoteCacheOwner(Context context, ServerOrigin origin, boolean local) {
         if (context == null) return;
         Context appContext = appContext(context);

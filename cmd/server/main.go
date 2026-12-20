@@ -24,6 +24,7 @@ import (
 )
 
 func main() {
+	// Line-1 watch-agent early dispatch before server flags, DB open, or heavy init. INVARIANT(§5.8)
 	if isWatchAgentInvocation(os.Args, os.Getenv) {
 		os.Exit(runWatchAgent(watchAgentArgs(os.Args), os.Getenv))
 	}
