@@ -101,7 +101,7 @@
   }
 
   // Scope per-user cover version and fk115_cover_nsfw_<uid> state so account or NSFW
-  // visibility switches invalidate cached thumbnails via coverThumbURL(). INVARIANT(§1.3, §3.1)
+  // visibility switches invalidate cached thumbnails via coverThumbURL(). INVARIANT(§1.2, §1.3, §3.1)
   function loadCoverVersion(bump = false) {
     const uid = currentUserId();
     if (!uid) return;
@@ -1111,7 +1111,7 @@
       }
 
       // Pin X-FK115-User-Id on batch progress writes and abort immediately on 409 USER_CONTEXT_MISMATCH.
-      // INVARIANT(§1.3, §3.1)
+      // INVARIANT(§3.7, §5.14)
       const runBatchProgress = async (completed) => {
         const initiatorUserId = currentUserId();
         if (!initiatorUserId || !onCurrentSeries() || seriesBooks.batchBusy || selectedBookIds.size === 0) return;

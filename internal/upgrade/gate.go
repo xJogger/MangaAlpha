@@ -33,7 +33,9 @@ type taskState struct {
 	err     string
 }
 
-// Gate coordinates one-time startup migration progress and readiness signaling.
+// Gate coordinates one-time heavy major-version startup migrations across the
+// main, Bangumi, and external-metadata SQLite databases. Routine upstream
+// metadata updates must never engage Gate. INVARIANT(§2.9)
 type Gate struct {
 	mu         sync.Mutex
 	logger     *slog.Logger

@@ -3609,7 +3609,7 @@ func validateSourceCommentAnchors(relPath string, src []byte, validSections map[
 	return validateSourceCommentAnchorsWithOptions(relPath, src, validSections, false)
 }
 
-func validateSourceCommentAnchorsWithOptions(relPath string, src []byte, validSections map[string]bool, exemptHighRiskByPassSeal bool) (int, []string) {
+func validateSourceCommentAnchorsWithOptions(relPath string, src []byte, validSections map[string]bool, isPassSealed bool) (int, []string) {
 	blocks := extractSourceCommentBlocks(relPath, src)
 
 	anchoredBlocks := 0
@@ -3644,7 +3644,7 @@ func validateSourceCommentAnchorsWithOptions(relPath string, src []byte, validSe
 				searchFrom = pos + len("INVARIANT(")
 				continue
 			}
-			if exemptHighRiskByPassSeal {
+			if isPassSealed {
 				blockHasAnchorError = true
 				errs = append(errs, fmt.Sprintf("%s:%d file is covered by a pass seal and must not contain %s (mutual exclusion)",
 					relPath, blk.startLine, match))
@@ -3671,7 +3671,7 @@ func validateSourceCommentAnchorsWithOptions(relPath string, src []byte, validSe
 			anchoredBlocks++
 			continue
 		}
-		if blockHasAnchorError || exemptHighRiskByPassSeal {
+		if blockHasAnchorError {
 			continue
 		}
 
@@ -3956,9 +3956,8 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 	}
 
 	// 3. Scan production source tree across Go, TS/TSX/JS, Kotlin/Java, and C/C++.
-	//    Files covered by a valid verified pass seal under docs/invariants/seals/ are exempt
-	//    from high-risk comment regex forcing (while broken seals fail TestInvariantPassSealsGate
-	//    and mutual exclusion guarantees zero INVARIANT(§X.Y) anchors inside sealed targets).
+	//    Pass seals NEVER exempt files from high-risk comment detection (preventing re-seal
+	//    laundering); they only enforce mutual exclusion against INVARIANT(§X.Y) anchors.
 	passSealResult := verifyPassSeals(repoRoot)
 	totalAnchored := 0
 	scannedFiles := 0
@@ -3998,11 +3997,11 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 				return err
 			}
 			scannedFiles++
-			exemptByPassSeal := isCoveredByVerifiedPassSeal(relSlash, passSealResult.ValidSeals)
-			if exemptByPassSeal {
+			isPassSealed := isCoveredByVerifiedPassSeal(relSlash, passSealResult.ValidSeals)
+			if isPassSealed {
 				passSealedFiles++
 			}
-			anchored, errs := validateSourceCommentAnchorsWithOptions(relSlash, raw, validSections, exemptByPassSeal)
+			anchored, errs := validateSourceCommentAnchorsWithOptions(relSlash, raw, validSections, isPassSealed)
 			totalAnchored += anchored
 			for _, msg := range errs {
 				t.Error(msg)
@@ -5111,37 +5110,46 @@ const (
 
 var (
 	passSealExcludedDirNames = map[string]bool{
-		".git":         true,
-		"testdata":     true,
-		"build":        true,
 		"node_modules": true,
 		"__pycache__":  true,
+		"testdata":     true,
+		"tests":        true,
+		"test":         true,
+		"__tests__":    true,
+		"androidTest":  true,
+		"updatertest":  true,
+		"reader_dist":  true,
 		"dist":         true,
-		"out":          true,
+		"build":        true,
 	}
-	passSealExcludedTwoSegDirs = []string{
-		"/static/reader/",
-		"/static/reader_dist/",
-		"/src/test/",
-		"/src/androidTest/",
-		"/src/testDebug/",
-		"/src/testRelease/",
-	}
-	passSealExcludedTestSuffixes = []string{
+	passSealExcludedTestSuffixesLower = []string{
 		"_test.go",
 		".test.js",
+		".test.jsx",
 		".test.cjs",
 		".test.mjs",
 		".test.ts",
 		".test.tsx",
 		".spec.js",
+		".spec.jsx",
+		".spec.cjs",
+		".spec.mjs",
 		".spec.ts",
+		".spec.tsx",
 		".e2e.py",
+		".e2e.js",
+		".e2e.ts",
+		"test.kt",
+		"tests.kt",
+		"test.java",
+		"tests.java",
+		"_test.cpp",
+		"_test.cc",
+		"_test.c",
 		"_test.py",
-		"Test.kt",
-		"Test.java",
-		"Tests.kt",
-		"Tests.java",
+		"_test.sh",
+		".pyc",
+		".pyo",
 	}
 	perfunctoryReasonWords = map[string]bool{
 		"ok":          true,
@@ -5198,8 +5206,24 @@ type passSealVerifyResult struct {
 	Errors     []passSealVerifyError
 }
 
+type passSealPathError struct {
+	Code    string
+	Message string
+}
+
+func (e *passSealPathError) Error() string {
+	return e.Message
+}
+
 func normalizePassSealRelPath(raw string) (string, error) {
-	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("target path must be a non-empty repo-relative path")
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "\\") || reWindowsDrivePrefix.MatchString(trimmed) {
+		return "", fmt.Errorf("target path must be repo-relative, got %q", raw)
+	}
+	s := strings.ReplaceAll(trimmed, "\\", "/")
 	for strings.HasPrefix(s, "./") {
 		s = strings.TrimPrefix(s, "./")
 	}
@@ -5228,14 +5252,18 @@ func normalizePassSealRelPath(raw string) (string, error) {
 }
 
 func passSealHasExcludedDirSegment(relPosix string) bool {
-	for _, seg := range strings.Split(relPosix, "/") {
+	if relPosix == "" {
+		return false
+	}
+	parts := strings.Split(relPosix, "/")
+	for i, seg := range parts {
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
 		if passSealExcludedDirNames[seg] {
 			return true
 		}
-	}
-	wrapped := "/" + relPosix + "/"
-	for _, pat := range passSealExcludedTwoSegDirs {
-		if strings.Contains(wrapped, pat) {
+		if i > 0 && parts[i-1] == "src" && (strings.HasPrefix(seg, "test") || strings.HasPrefix(seg, "androidTest")) {
 			return true
 		}
 	}
@@ -5246,12 +5274,19 @@ func passSealIsExcludedTestFilename(base string) bool {
 	if strings.HasPrefix(base, ".") {
 		return true
 	}
-	for _, suf := range passSealExcludedTestSuffixes {
-		if strings.HasSuffix(base, suf) {
+	lower := strings.ToLower(base)
+	if lower == "conftest.py" {
+		return true
+	}
+	if strings.HasPrefix(lower, "test_") && strings.HasSuffix(lower, ".py") {
+		return true
+	}
+	for _, suf := range passSealExcludedTestSuffixesLower {
+		if strings.HasSuffix(lower, suf) {
 			return true
 		}
 	}
-	return strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")
+	return false
 }
 
 func passSealIsProdFileRel(relPosix string) bool {
@@ -5329,42 +5364,119 @@ func passSealTargetsOverlap(a, b string) bool {
 	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
+func resolveRealRepoRoot(repoRoot string) (string, error) {
+	absRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return "", err
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(realRoot), nil
+}
+
+func pathWithinRealRoot(realRoot, targetPath string) error {
+	absPath, err := filepath.Abs(targetPath)
+	if err != nil {
+		return &passSealPathError{Code: "INVALID_TARGET", Message: fmt.Sprintf("resolve abs path %q: %v", targetPath, err)}
+	}
+	realPath, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return &passSealPathError{Code: "INVALID_TARGET", Message: fmt.Sprintf("resolve realpath %q: %v", targetPath, err)}
+	}
+	rel, err := filepath.Rel(realRoot, filepath.Clean(realPath))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return &passSealPathError{Code: "INVALID_TARGET", Message: fmt.Sprintf("path %q resolves outside repository root", targetPath)}
+	}
+	return nil
+}
+
+func validatePassSealTargetOnDisk(repoRoot, targetRel string) (string, fs.FileInfo, string, error) {
+	realRoot, err := resolveRealRepoRoot(repoRoot)
+	if err != nil {
+		return "", nil, "", &passSealPathError{Code: "IO_ERROR", Message: fmt.Sprintf("resolve repo root: %v", err)}
+	}
+	cur := repoRoot
+	parts := strings.Split(targetRel, "/")
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		lfi, lerr := os.Lstat(cur)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				return "", nil, "", &passSealPathError{Code: "MISSING_TARGET", Message: fmt.Sprintf("sealed target %q does not exist", targetRel)}
+			}
+			return "", nil, "", &passSealPathError{Code: "IO_ERROR", Message: lerr.Error()}
+		}
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			relLink := strings.Join(parts[:i+1], "/")
+			return "", nil, "", &passSealPathError{
+				Code:    "SYMLINK_FORBIDDEN",
+				Message: fmt.Sprintf("symlink is forbidden in sealed target path: %q", relLink),
+			}
+		}
+		if i == len(parts)-1 {
+			if err := pathWithinRealRoot(realRoot, cur); err != nil {
+				return "", nil, "", err
+			}
+			return cur, lfi, realRoot, nil
+		}
+	}
+	return "", nil, "", &passSealPathError{Code: "INVALID_TARGET", Message: fmt.Sprintf("empty target %q", targetRel)}
+}
+
 func collectPassSealProdFilesInDir(repoRoot, dirRel string) ([]string, error) {
 	if passSealHasExcludedDirSegment(dirRel) {
 		return nil, nil
 	}
-	absDir := filepath.Join(repoRoot, filepath.FromSlash(dirRel))
-	fi, err := os.Stat(absDir)
-	if err != nil || !fi.IsDir() {
+	absDir, fi, realRoot, err := validatePassSealTargetOnDisk(repoRoot, dirRel)
+	if err != nil {
 		return nil, err
 	}
+	if !fi.IsDir() {
+		return nil, nil
+	}
 	var out []string
-	err = filepath.WalkDir(absDir, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		rel, err := filepath.Rel(repoRoot, path)
+	var walk func(curAbs, curRel string) error
+	walk = func(curAbs, curRel string) error {
+		entries, err := os.ReadDir(curAbs)
 		if err != nil {
 			return err
 		}
-		relPosix := filepath.ToSlash(rel)
-		if d.IsDir() {
-			if relPosix != dirRel && (passSealExcludedDirNames[d.Name()] || passSealHasExcludedDirSegment(relPosix)) {
-				return filepath.SkipDir
+		for _, entry := range entries {
+			childAbs := filepath.Join(curAbs, entry.Name())
+			childRel := curRel + "/" + entry.Name()
+			lfi, lerr := os.Lstat(childAbs)
+			if lerr != nil {
+				return lerr
 			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			if info, statErr := os.Stat(path); statErr != nil || !info.Mode().IsRegular() {
-				return nil
+			if lfi.Mode()&os.ModeSymlink != 0 {
+				return &passSealPathError{
+					Code:    "SYMLINK_FORBIDDEN",
+					Message: fmt.Sprintf("symlink is forbidden inside sealed directory %q: %q", dirRel, childRel),
+				}
 			}
-		}
-		if passSealIsProdFileRel(relPosix) {
-			out = append(out, relPosix)
+			if lfi.IsDir() {
+				if passSealHasExcludedDirSegment(childRel) {
+					continue
+				}
+				if err := walk(childAbs, childRel); err != nil {
+					return err
+				}
+				continue
+			}
+			if lfi.Mode().IsRegular() {
+				if err := pathWithinRealRoot(realRoot, childAbs); err != nil {
+					return err
+				}
+				if passSealIsProdFileRel(childRel) {
+					out = append(out, childRel)
+				}
+			}
 		}
 		return nil
-	})
-	if err != nil {
+	}
+	if err := walk(absDir, dirRel); err != nil {
 		return nil, err
 	}
 	sort.Strings(out)
@@ -5372,9 +5484,15 @@ func collectPassSealProdFilesInDir(repoRoot, dirRel string) ([]string, error) {
 }
 
 func computePassSealTargetFingerprint(repoRoot, targetRel, kind string) (string, int, []string, error) {
-	absTarget := filepath.Join(repoRoot, filepath.FromSlash(targetRel))
+	absTarget, fi, _, err := validatePassSealTargetOnDisk(repoRoot, targetRel)
+	if err != nil {
+		return "", 0, nil, err
+	}
 	switch kind {
 	case "file":
+		if !fi.Mode().IsRegular() {
+			return "", 0, nil, fmt.Errorf("target %q is not a regular file", targetRel)
+		}
 		if !passSealIsProdFileRel(targetRel) {
 			return "", 0, nil, fmt.Errorf("target %q is not a non-test production file", targetRel)
 		}
@@ -5386,6 +5504,9 @@ func computePassSealTargetFingerprint(repoRoot, targetRel, kind string) (string,
 		sum := sha256.Sum256(norm)
 		return hex.EncodeToString(sum[:]), 1, []string{targetRel}, nil
 	case "dir":
+		if !fi.IsDir() {
+			return "", 0, nil, fmt.Errorf("target %q is not a directory", targetRel)
+		}
 		if passSealHasExcludedDirSegment(targetRel) {
 			return "", 0, nil, fmt.Errorf("target directory %q is excluded", targetRel)
 		}
@@ -5396,20 +5517,35 @@ func computePassSealTargetFingerprint(repoRoot, targetRel, kind string) (string,
 		if len(files) == 0 {
 			return "", 0, nil, fmt.Errorf("target directory %q contains zero non-test production files", targetRel)
 		}
+		prefix := targetRel + "/"
+		type relPair struct {
+			inDir  string
+			inRepo string
+		}
+		pairs := make([]relPair, 0, len(files))
+		for _, relPosix := range files {
+			pairs = append(pairs, relPair{
+				inDir:  strings.TrimPrefix(relPosix, prefix),
+				inRepo: relPosix,
+			})
+		}
+		sort.Slice(pairs, func(i, j int) bool { return pairs[i].inDir < pairs[j].inDir })
 		h := sha256.New()
 		nul := []byte{0}
-		for _, relPosix := range files {
-			raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(relPosix)))
+		sortedRepoFiles := make([]string, 0, len(pairs))
+		for _, pair := range pairs {
+			raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(pair.inRepo)))
 			if err != nil {
 				return "", 0, nil, err
 			}
 			norm := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
-			h.Write([]byte(relPosix))
+			h.Write([]byte(pair.inDir))
 			h.Write(nul)
 			h.Write(norm)
 			h.Write(nul)
+			sortedRepoFiles = append(sortedRepoFiles, pair.inRepo)
 		}
-		return hex.EncodeToString(h.Sum(nil)), len(files), files, nil
+		return hex.EncodeToString(h.Sum(nil)), len(pairs), sortedRepoFiles, nil
 	default:
 		return "", 0, nil, fmt.Errorf("unsupported seal kind %q", kind)
 	}
@@ -5550,10 +5686,13 @@ func verifyPassSeals(repoRoot string) passSealVerifyResult {
 			continue
 		}
 
-		absTarget := filepath.Join(repoRoot, filepath.FromSlash(item.target))
-		fi, err := os.Stat(absTarget)
-		if err != nil {
-			addErr("MISSING_TARGET", item.target, item.shard, fmt.Sprintf("sealed target %q does not exist", item.target))
+		_, fi, _, pathErr := validatePassSealTargetOnDisk(repoRoot, item.target)
+		if pathErr != nil {
+			if pe, ok := pathErr.(*passSealPathError); ok {
+				addErr(pe.Code, item.target, item.shard, pe.Message)
+			} else {
+				addErr("INVALID_TARGET", item.target, item.shard, pathErr.Error())
+			}
 			continue
 		}
 		if e.Kind == "dir" && !fi.IsDir() {
@@ -5567,7 +5706,11 @@ func verifyPassSeals(repoRoot string) passSealVerifyResult {
 
 		actualSHA, actualCount, prodFiles, err := computePassSealTargetFingerprint(repoRoot, item.target, e.Kind)
 		if err != nil {
-			addErr("NON_PROD_TARGET", item.target, item.shard, err.Error())
+			if pe, ok := err.(*passSealPathError); ok {
+				addErr(pe.Code, item.target, item.shard, pe.Message)
+			} else {
+				addErr("NON_PROD_TARGET", item.target, item.shard, err.Error())
+			}
 			continue
 		}
 
@@ -5633,6 +5776,9 @@ func TestInvariantPassSealsGate(t *testing.T) {
 	for _, e := range res.Errors {
 		t.Errorf("pass seal violation [%s] %s (%s): %s", e.Code, e.Shard, e.Target, e.Message)
 	}
+	if relRoot := filepath.Join("..", ".."); len(verifyPassSeals(relRoot).Errors) != 0 {
+		t.Errorf("pass seal verification via relative repoRoot %q failed unexpectedly", relRoot)
+	}
 	t.Logf("TestInvariantPassSealsGate: verified %d pass seal(s) across %d shard(s) (%d errors)",
 		res.SealCount, res.ShardCount, len(res.Errors))
 }
@@ -5684,15 +5830,16 @@ func TestInvariantPassSealsGateSelfTest(t *testing.T) {
 			res.SealCount, len(res.ValidSeals), res.Errors)
 	}
 
-	// Verify linkage with validateSourceCommentAnchorsWithOptions: high-risk comment is exempted when pass-sealed,
+	// Verify pass seals NEVER exempt unanchored high-risk comments (closing the re-seal laundering loophole),
 	// while an injected INVARIANT(§2.8) is still rejected under mutual exclusion.
 	validSecs := map[string]bool{"2.8": true}
 	if !isCoveredByVerifiedPassSeal("cmd/sample/util.go", res.ValidSeals) {
 		t.Fatal("expected cmd/sample/util.go to be covered by verified dir seal cmd/sample")
 	}
 	utilRaw, _ := os.ReadFile(filepath.Join(tmp, "cmd/sample/util.go"))
-	if _, errs := validateSourceCommentAnchorsWithOptions("cmd/sample/util.go", utilRaw, validSecs, true); len(errs) != 0 {
-		t.Fatalf("expected pass-sealed file high-risk comment to be exempted, got %v", errs)
+	if _, errs := validateSourceCommentAnchorsWithOptions("cmd/sample/util.go", utilRaw, validSecs, true); len(errs) == 0 ||
+		!strings.Contains(errs[0], "high-risk cross-module comment") {
+		t.Fatalf("expected pass-sealed file with unanchored high-risk comment to STILL be caught (never exempted), got %v", errs)
 	}
 	if _, errs := validateSourceCommentAnchorsWithOptions("cmd/sample/util.go",
 		[]byte("package main\n// INVARIANT(§2.8)\nfunc util() {}\n"), validSecs, true); len(errs) == 0 {
@@ -5704,6 +5851,9 @@ func TestInvariantPassSealsGateSelfTest(t *testing.T) {
 	writeTmp(tmp, "cmd/sample/extra_test.go", []byte("package main\n"))
 	writeTmp(tmp, "cmd/sample/unit.test.cjs", []byte("// test\n"))
 	writeTmp(tmp, "cmd/sample/test_helper.py", []byte("# test\n"))
+	writeTmp(tmp, "cmd/sample/conftest.py", []byte("# test\n"))
+	writeTmp(tmp, "cmd/sample/helper_test.cpp", []byte("// test\n"))
+	writeTmp(tmp, "cmd/sample/src/testEink/Bar.kt", []byte("// test\n"))
 	if resAfterTests := verifyPassSeals(tmp); len(resAfterTests.Errors) != 0 {
 		t.Fatalf("adding tests or normalizing CRLF/LF must not break seal, got %+v", resAfterTests.Errors)
 	}
@@ -5730,6 +5880,128 @@ func TestInvariantPassSealsGateSelfTest(t *testing.T) {
 	}
 	if !foundMutual {
 		t.Fatalf("expected MUTUAL_EXCLUSION for cmd/sample, got %+v", resMutual.Errors)
+	}
+
+	// 5. Canonical Golden SHA-256 Vectors (identical across Python, Go, and Node).
+	goldenTmp := t.TempDir()
+	writeTmp(goldenTmp, "docs/invariants/seals/.gitkeep", nil)
+	writeTmp(goldenTmp, "a.go", []byte("package p\r\nfunc F() {}\r\n"))
+	writeTmp(goldenTmp, "pkg/a.go", []byte("package p\r\n"))
+	writeTmp(goldenTmp, "pkg/a_test.go", []byte("ignored"))
+	writeTmp(goldenTmp, "pkg/sub/b.ts", []byte("export const x = 1\n"))
+	writeTmp(goldenTmp, "pkg/sub/b.spec.tsx", []byte("ignored"))
+	writeTmp(goldenTmp, "pkg/src/testEink/Foo.kt", []byte("ignored"))
+
+	gotFileSHA, gotFileCnt, _, err := computePassSealTargetFingerprint(goldenTmp, "a.go", "file")
+	if err != nil {
+		t.Fatalf("golden file vector failed: %v", err)
+	}
+	const wantFileSHA = "703d4913bc436d0cee32b02bf5ab6490f92095f2e6218fa462c4827b7e1452e1"
+	if gotFileSHA != wantFileSHA || gotFileCnt != 1 {
+		t.Fatalf("golden file vector mismatch: got %s[%d], want %s[1]", gotFileSHA, gotFileCnt, wantFileSHA)
+	}
+
+	gotDirSHA, gotDirCnt, _, err := computePassSealTargetFingerprint(goldenTmp, "pkg", "dir")
+	if err != nil {
+		t.Fatalf("golden dir vector failed: %v", err)
+	}
+	const wantDirSHA = "9b37783cdcd15fd2302bc89dd9c96db2a8e8b5b7ae981d5a2653250b080ae886"
+	if gotDirSHA != wantDirSHA || gotDirCnt != 2 {
+		t.Fatalf("golden dir vector mismatch: got %s[%d], want %s[2]", gotDirSHA, gotDirCnt, wantDirSHA)
+	}
+
+	// 6. Path traversal, absolute path, symlink target, and symlink inside sealed directory MUST fail closed.
+	for _, badPath := range []string{"../escape.go", "pkg/../pkg/a.go", "/etc/passwd", `\windows\path.go`} {
+		if _, err := normalizePassSealRelPath(badPath); err == nil {
+			t.Fatalf("expected normalizePassSealRelPath(%q) to fail", badPath)
+		}
+	}
+
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "outside.go")
+	if err := os.WriteFile(outsideFile, []byte("package outside\n"), 0o644); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+
+	symTmp := t.TempDir()
+	writeTmp(symTmp, "docs/invariants/seals/.gitkeep", nil)
+	writeTmp(symTmp, "pkg/real.go", []byte("package pkg\n"))
+
+	targetSym := filepath.Join(symTmp, "pkg", "link.go")
+	if err := os.Symlink(outsideFile, targetSym); err != nil {
+		t.Fatalf("symlink target: %v", err)
+	}
+	writeTmp(symTmp, "docs/invariants/seals/pkg.json", []byte(fmt.Sprintf(`{
+  "schema_version": 1,
+  "seals": {
+    "pkg/link.go": {
+      "file_count": 1,
+      "kind": "file",
+      "prod_sha256": "%s",
+      "reason": "符号链接目标越界伪造测试样本"
+    }
+  }
+}
+`, wantFileSHA)))
+	resSymTarget := verifyPassSeals(symTmp)
+	if len(resSymTarget.Errors) == 0 || resSymTarget.Errors[0].Code != "SYMLINK_FORBIDDEN" {
+		t.Fatalf("expected SYMLINK_FORBIDDEN for symlink target, got %+v", resSymTarget.Errors)
+	}
+	_ = os.Remove(targetSym)
+	_ = os.Remove(filepath.Join(symTmp, "docs", "invariants", "seals", "pkg.json"))
+
+	// Symlink inside sealed directory (file symlink + dir symlink).
+	if out, err := runCLI(symTmp, "seal", "pkg", "--reason", "目录内符号链接拦截测试样本"); err != nil {
+		t.Fatalf("seal pkg: %v\n%s", err, string(out))
+	}
+	innerFileSym := filepath.Join(symTmp, "pkg", "inner_link.go")
+	if err := os.Symlink(filepath.Join(symTmp, "pkg", "real.go"), innerFileSym); err != nil {
+		t.Fatalf("symlink inner file: %v", err)
+	}
+	resInnerFile := verifyPassSeals(symTmp)
+	if len(resInnerFile.Errors) == 0 || resInnerFile.Errors[0].Code != "SYMLINK_FORBIDDEN" {
+		t.Fatalf("expected SYMLINK_FORBIDDEN for symlink file inside dir, got %+v", resInnerFile.Errors)
+	}
+	_ = os.Remove(innerFileSym)
+
+	innerDirSym := filepath.Join(symTmp, "pkg", "sub_link")
+	if err := os.Symlink(outsideDir, innerDirSym); err != nil {
+		t.Fatalf("symlink inner dir: %v", err)
+	}
+	resInnerDir := verifyPassSeals(symTmp)
+	if len(resInnerDir.Errors) == 0 || resInnerDir.Errors[0].Code != "SYMLINK_FORBIDDEN" {
+		t.Fatalf("expected SYMLINK_FORBIDDEN for symlink dir inside dir, got %+v", resInnerDir.Errors)
+	}
+	_ = os.Remove(innerDirSym)
+
+	// Forged shard with ../ and absolute path must be rejected in verifyPassSeals.
+	writeTmp(symTmp, "docs/invariants/seals/forged.json", []byte(fmt.Sprintf(`{
+  "schema_version": 1,
+  "seals": {
+    "../outside.go": {
+      "file_count": 1,
+      "kind": "file",
+      "prod_sha256": "%s",
+      "reason": "路径穿越伪造铅封测试样本"
+    },
+    "/etc/passwd": {
+      "file_count": 1,
+      "kind": "file",
+      "prod_sha256": "%s",
+      "reason": "绝对路径伪造铅封测试样本"
+    }
+  }
+}
+`, wantFileSHA, wantFileSHA)))
+	resForged := verifyPassSeals(symTmp)
+	schemaErrs := 0
+	for _, e := range resForged.Errors {
+		if e.Code == "INVALID_SCHEMA" {
+			schemaErrs++
+		}
+	}
+	if schemaErrs < 2 {
+		t.Fatalf("expected >= 2 INVALID_SCHEMA errors for traversal/abs forged targets, got %+v", resForged.Errors)
 	}
 }
 

@@ -159,6 +159,8 @@ internal fun EinkSettingsScreen(
         }
     }
 
+    // Protect the downloaded APK from cleanupStaleApks while the external/system installer reads it.
+    // INVARIANT(§6.8)
     fun installWithSystemSession(apkFile: File) {
         UpdateInstaller.markProtectedApk(appContext, apkFile)
         if (!UpdateInstaller.canInstallPackages(context)) {
@@ -195,6 +197,8 @@ internal fun EinkSettingsScreen(
         }
     }
 
+    // Mark APK protected against cleanupStaleApks and defer install until ON_RESUME if backgrounded.
+    // INVARIANT(§6.8)
     fun deferInstallUntilForeground(apkFile: File) {
         UpdateInstaller.markProtectedApk(appContext, apkFile)
         pendingInstallApk = apkFile
@@ -236,6 +240,8 @@ internal fun EinkSettingsScreen(
         }
     }
 
+    // Resume deferred pendingInstallApk flow on ON_RESUME once the activity returns to foreground.
+    // INVARIANT(§6.8)
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {

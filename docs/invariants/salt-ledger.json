@@ -455,6 +455,24 @@
       "mutation_rule": "libraries 主键与全局权限白名单/隐藏库/联合层/扫描目录外键锚点；创建后严禁原地改写，对外通过 short_id 映射并在鉴权前解析回内部主键。"
     },
     {
+      "field": "Library.Name",
+      "db_column": "libraries.name",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": [
+        "internal/scanner.scan115",
+        "internal/scanner.scanLocal",
+        "internal/scanner.scanWebDAV",
+        "internal/ingest.cached115RootPath",
+        "internal/ingest.collectLocalDirs",
+        "internal/ingest.collectWebDAVDirs",
+        "internal/ingest.collect115Dirs",
+        "internal/oneonefive.FolderDetail.RelativePathInLibrary",
+        "internal/database.regroupLibraryOneShotTx"
+      ],
+      "derived_stores": ["series.relative_path"],
+      "mutation_rule": "115 根库（RootCID==\"0\"）、WebDAV 根目录（\"/\"）及 Android SAF 文档根会将 libraries.name 持久化为 series.relative_path 的首段根路径并参与扫库/增量入库/重组路径拼接；重命名书库须配套重扫或迁移存量相对路径，严禁视为纯展示字段。"
+    },
+    {
       "field": "Library.RootCID",
       "db_column": "libraries.root_cid",
       "indicators": ["sql_unique_anchor"],
@@ -737,10 +755,6 @@
     {
       "field": "ExternalIngestLog.Seq",
       "exempt_reason": "external_ingest_logs 200 条环形脱敏日志表的自增序号主键，仅用于环形淘汰与分页，无跨层缓存或外键依赖。"
-    },
-    {
-      "field": "Library.Name",
-      "exempt_reason": "仅在 Android SAF 文档根等无基名路径场景用作扫描队列展示根名，未实际参与任何磁盘缓存路径、哈希计算或数据库唯一约束，可随时重命名。"
     },
     {
       "field": "LibrarySchedule.LibraryID",

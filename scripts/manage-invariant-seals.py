@@ -28,41 +28,57 @@ SEALS_REL_DIR = Path("docs") / "invariants" / "seals"
 
 EXCLUDED_DIR_NAMES = frozenset(
     {
-        ".git",
-        "testdata",
-        "build",
         "node_modules",
         "__pycache__",
+        "testdata",
+        "tests",
+        "test",
+        "__tests__",
+        "androidTest",
+        "updatertest",
+        "reader_dist",
         "dist",
-        "out",
+        "build",
     }
 )
 
-EXCLUDED_TWO_SEGMENT_DIRS = (
-    "/static/reader/",
-    "/static/reader_dist/",
-    "/src/test/",
-    "/src/androidTest/",
-    "/src/testDebug/",
-    "/src/testRelease/",
-)
-
-EXCLUDED_TEST_SUFFIXES = (
+EXCLUDED_TEST_SUFFIXES_LOWER = (
     "_test.go",
     ".test.js",
+    ".test.jsx",
     ".test.cjs",
     ".test.mjs",
     ".test.ts",
     ".test.tsx",
     ".spec.js",
+    ".spec.jsx",
+    ".spec.cjs",
+    ".spec.mjs",
     ".spec.ts",
+    ".spec.tsx",
     ".e2e.py",
+    ".e2e.js",
+    ".e2e.ts",
+    "test.kt",
+    "tests.kt",
+    "test.java",
+    "tests.java",
+    "_test.cpp",
+    "_test.cc",
+    "_test.c",
     "_test.py",
-    "Test.kt",
-    "Test.java",
-    "Tests.kt",
-    "Tests.java",
+    "_test.sh",
+    ".pyc",
+    ".pyo",
 )
+
+
+class SymlinkForbiddenError(ValueError):
+    """Raised when a sealed target or walked entry is a symbolic link."""
+
+
+class BoundaryEscapeError(ValueError):
+    """Raised when a sealed target resolves outside the repository root."""
 
 PERFUNCTORY_WORDS = frozenset(
     {
@@ -104,7 +120,14 @@ def default_repo_root() -> Path:
 
 
 def normalize_rel_path(raw: str) -> str:
-    s = raw.strip().replace("\\", "/")
+    if not isinstance(raw, str):
+        raise ValueError("target path must be a string")
+    trimmed = raw.strip()
+    if not trimmed:
+        raise ValueError("target path must be a non-empty repo-relative path")
+    if trimmed.startswith("/") or trimmed.startswith("\\") or re.match(r"^[A-Za-z]:", trimmed):
+        raise ValueError(f"target path must be repo-relative, got {raw!r}")
+    s = trimmed.replace("\\", "/")
     while s.startswith("./"):
         s = s[2:]
     s = s.rstrip("/")
@@ -119,13 +142,17 @@ def normalize_rel_path(raw: str) -> str:
 
 
 def has_excluded_dir_segment(rel_posix: str) -> bool:
+    if not rel_posix:
+        return False
     parts = rel_posix.split("/")
-    for seg in parts:
+    for i, seg in enumerate(parts):
+        if seg.startswith("."):
+            return True
         if seg in EXCLUDED_DIR_NAMES:
             return True
-    wrapped = "/" + rel_posix + "/"
-    for pat in EXCLUDED_TWO_SEGMENT_DIRS:
-        if pat in wrapped:
+        if i > 0 and parts[i - 1] == "src" and (
+            seg.startswith("test") or seg.startswith("androidTest")
+        ):
             return True
     return False
 
@@ -133,12 +160,12 @@ def has_excluded_dir_segment(rel_posix: str) -> bool:
 def is_excluded_test_filename(basename: str) -> bool:
     if basename.startswith("."):
         return True
-    for suffix in EXCLUDED_TEST_SUFFIXES:
-        if basename.endswith(suffix):
-            return True
-    if basename.startswith("test_") and basename.endswith(".py"):
+    lower = basename.lower()
+    if lower == "conftest.py":
         return True
-    return False
+    if lower.startswith("test_") and lower.endswith(".py"):
+        return True
+    return lower.endswith(EXCLUDED_TEST_SUFFIXES_LOWER)
 
 
 def is_prod_file_rel(rel_posix: str) -> bool:
@@ -187,31 +214,64 @@ def normalize_lf_bytes(raw: bytes) -> bytes:
     return raw.replace(b"\r\n", b"\n")
 
 
+def validate_target_path_on_disk(repo_root: Path, target_rel: str) -> Path:
+    real_root = Path(os.path.realpath(repo_root))
+    cur = repo_root
+    for part in target_rel.split("/"):
+        cur = cur / part
+        if os.path.islink(cur):
+            rel_link = cur.relative_to(repo_root).as_posix()
+            raise SymlinkForbiddenError(
+                f"symlink is forbidden in sealed target path: {rel_link!r}"
+            )
+    abs_target = repo_root / Path(*target_rel.split("/"))
+    if not abs_target.exists():
+        raise FileNotFoundError(target_rel)
+    real_target = Path(os.path.realpath(abs_target))
+    try:
+        real_target.relative_to(real_root)
+    except ValueError as exc:
+        raise BoundaryEscapeError(
+            f"target {target_rel!r} resolves outside repository root"
+        ) from exc
+    return abs_target
+
+
 def collect_prod_files_in_dir(repo_root: Path, dir_rel: str) -> list[str]:
     if has_excluded_dir_segment(dir_rel):
         return []
-    abs_dir = repo_root / Path(*dir_rel.split("/"))
+    real_root = Path(os.path.realpath(repo_root))
+    abs_dir = validate_target_path_on_disk(repo_root, dir_rel)
     if not abs_dir.is_dir():
         return []
     out: list[str] = []
-    for cur_root, dirnames, filenames in os.walk(abs_dir):
-        cur_rel = Path(cur_root).relative_to(repo_root).as_posix()
-        kept_dirs: list[str] = []
-        for d in sorted(dirnames):
-            child_rel = f"{cur_rel}/{d}" if cur_rel != "." else d
-            if d in EXCLUDED_DIR_NAMES or has_excluded_dir_segment(child_rel):
-                continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
-        for fname in filenames:
-            if is_excluded_test_filename(fname):
-                continue
-            full_path = Path(cur_root) / fname
-            if not full_path.is_file():
-                continue
-            rel_posix = full_path.relative_to(repo_root).as_posix()
-            if is_prod_file_rel(rel_posix):
-                out.append(rel_posix)
+
+    def walk(cur_abs: Path, cur_rel: str) -> None:
+        with os.scandir(cur_abs) as it:
+            entries = sorted(it, key=lambda e: e.name.encode("utf-8"))
+        for entry in entries:
+            child_rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
+            child_abs = Path(entry.path)
+            if entry.is_symlink() or os.path.islink(entry.path):
+                raise SymlinkForbiddenError(
+                    f"symlink is forbidden inside sealed directory {dir_rel!r}: {child_rel!r}"
+                )
+            if entry.is_dir(follow_symlinks=False):
+                if has_excluded_dir_segment(child_rel):
+                    continue
+                walk(child_abs, child_rel)
+            elif entry.is_file(follow_symlinks=False):
+                real_child = Path(os.path.realpath(child_abs))
+                try:
+                    real_child.relative_to(real_root)
+                except ValueError as exc:
+                    raise BoundaryEscapeError(
+                        f"file {child_rel!r} resolves outside repository root"
+                    ) from exc
+                if is_prod_file_rel(child_rel):
+                    out.append(child_rel)
+
+    walk(abs_dir, dir_rel)
     out.sort(key=lambda s: s.encode("utf-8"))
     return out
 
@@ -219,7 +279,7 @@ def collect_prod_files_in_dir(repo_root: Path, dir_rel: str) -> list[str]:
 def compute_target_fingerprint(
     repo_root: Path, target_rel: str, kind: str
 ) -> tuple[str, int, list[str]]:
-    abs_target = repo_root / Path(*target_rel.split("/"))
+    abs_target = validate_target_path_on_disk(repo_root, target_rel)
     if kind == "file":
         if not abs_target.is_file():
             raise FileNotFoundError(target_rel)
@@ -238,15 +298,20 @@ def compute_target_fingerprint(
             raise ValueError(
                 f"target directory {target_rel!r} contains zero non-test production files"
             )
+        prefix = target_rel + "/"
+        rel_pairs = sorted(
+            ((rel_posix[len(prefix) :], rel_posix) for rel_posix in files),
+            key=lambda pair: pair[0].encode("utf-8"),
+        )
         h = hashlib.sha256()
-        for rel_posix in files:
+        for rel_in_dir, rel_posix in rel_pairs:
             raw = (repo_root / Path(*rel_posix.split("/"))).read_bytes()
             norm = normalize_lf_bytes(raw)
-            h.update(rel_posix.encode("utf-8"))
+            h.update(rel_in_dir.encode("utf-8"))
             h.update(b"\x00")
             h.update(norm)
             h.update(b"\x00")
-        return h.hexdigest(), len(files), files
+        return h.hexdigest(), len(files), [pair[1] for pair in rel_pairs]
     raise ValueError(f"unsupported kind {kind!r}")
 
 
@@ -419,8 +484,15 @@ def verify_seals(repo_root: Path) -> dict[str, Any]:
             )
             continue
 
-        abs_target = repo_root / Path(*target.split("/"))
-        if not abs_target.exists():
+        try:
+            abs_target = validate_target_path_on_disk(repo_root, target)
+        except SymlinkForbiddenError as exc:
+            add_err("SYMLINK_FORBIDDEN", target, shard_name, str(exc))
+            continue
+        except BoundaryEscapeError as exc:
+            add_err("INVALID_TARGET", target, shard_name, str(exc))
+            continue
+        except FileNotFoundError:
             add_err("MISSING_TARGET", target, shard_name, f"sealed target {target!r} does not exist")
             continue
         if kind == "dir" and not abs_target.is_dir():
@@ -432,6 +504,12 @@ def verify_seals(repo_root: Path) -> dict[str, Any]:
 
         try:
             actual_sha, actual_count, prod_files = compute_target_fingerprint(repo_root, target, kind)
+        except SymlinkForbiddenError as exc:
+            add_err("SYMLINK_FORBIDDEN", target, shard_name, str(exc))
+            continue
+        except BoundaryEscapeError as exc:
+            add_err("INVALID_TARGET", target, shard_name, str(exc))
+            continue
         except ValueError as exc:
             add_err("NON_PROD_TARGET", target, shard_name, str(exc))
             continue
@@ -489,14 +567,16 @@ def cmd_seal(args: argparse.Namespace) -> int:
         return 1
     clean_reason = args.reason.strip()
 
-    abs_target = repo_root / Path(*target.split("/"))
-    if not abs_target.exists():
-        print(f"ERROR[MISSING_TARGET]: target {target!r} does not exist", file=sys.stderr)
-        return 1
     try:
-        abs_target.resolve().relative_to(repo_root)
-    except ValueError:
-        print(f"ERROR[INVALID_TARGET]: target {target!r} escapes repository root", file=sys.stderr)
+        abs_target = validate_target_path_on_disk(repo_root, target)
+    except SymlinkForbiddenError as exc:
+        print(f"ERROR[SYMLINK_FORBIDDEN]: {exc}", file=sys.stderr)
+        return 1
+    except BoundaryEscapeError as exc:
+        print(f"ERROR[INVALID_TARGET]: {exc}", file=sys.stderr)
+        return 1
+    except FileNotFoundError:
+        print(f"ERROR[MISSING_TARGET]: target {target!r} does not exist", file=sys.stderr)
         return 1
 
     if abs_target.is_dir():
@@ -509,6 +589,12 @@ def cmd_seal(args: argparse.Namespace) -> int:
 
     try:
         digest, file_count, prod_files = compute_target_fingerprint(repo_root, target, kind)
+    except SymlinkForbiddenError as exc:
+        print(f"ERROR[SYMLINK_FORBIDDEN]: {exc}", file=sys.stderr)
+        return 1
+    except BoundaryEscapeError as exc:
+        print(f"ERROR[INVALID_TARGET]: {exc}", file=sys.stderr)
+        return 1
     except ValueError as exc:
         print(f"ERROR[NON_PROD_TARGET]: {exc}", file=sys.stderr)
         return 1

@@ -467,7 +467,7 @@ func buildSeriesExcludeGenresClause(seriesIDCol string, rawValues []string) (str
 }
 
 // buildSeriesExcludeTagsClause compiles tag exclusions into correlated NOT EXISTS probes
-// over both series_tags and series_book_tags covering indexes without temp B-trees.
+// over both series_tags and series_book_tags covering indexes without temp B-trees. INVARIANT(§2.8)
 func buildSeriesExcludeTagsClause(seriesIDCol string, rawValues []string) (string, []any) {
 	stPred, stArgs := buildExcludeTaxonomyPredicate("st.tag", rawValues)
 	if stPred == "" {
@@ -561,7 +561,7 @@ func renderSeriesSearchExpr(expr searchExpr, args *[]any) string {
 		phrase := cjk.FTSQueryPhrase(val)
 		if folded == "" || phrase == "" {
 			// Stripped punctuation/symbols with no FTS5 tokens must return constant false
-			// rather than expanding into unindexed full-table LIKE scans.
+			// rather than expanding into unindexed full-table LIKE scans. INVARIANT(§2.8)
 			return "0"
 		}
 		switch node.field {
@@ -589,7 +589,7 @@ func renderSeriesSearchExpr(expr searchExpr, args *[]any) string {
 }
 
 // buildBookSearchSQL builds an FTS5-backed parameterized SQL condition for books table alias "b".
-// Free-text terms must never fall back to unindexed full-table LIKE/cjk_contains/json_each scans.
+// Free-text terms must never fall back to unindexed full-table LIKE/cjk_contains/json_each scans. INVARIANT(§2.8)
 func buildBookSearchSQL(raw string) (string, []any) {
 	expr := parseSearchQuery(raw)
 	if expr == nil {
@@ -654,7 +654,7 @@ func renderBookSearchExpr(expr searchExpr, args *[]any) string {
 		phrase := cjk.FTSQueryPhrase(val)
 		if folded == "" || phrase == "" {
 			// Stripped punctuation/symbols with no FTS5 tokens must return constant false
-			// rather than expanding into unindexed full-table scans.
+			// rather than expanding into unindexed full-table scans. INVARIANT(§2.8)
 			return "0"
 		}
 		switch node.field {

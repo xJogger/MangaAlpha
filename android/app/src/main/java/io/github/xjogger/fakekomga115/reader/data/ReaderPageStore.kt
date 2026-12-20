@@ -417,7 +417,7 @@ internal class ReaderPageStore(
                             val created = InFlightDownload(key, page, page.cacheRevision, background)
                             // Singleflight per-page HTTP deduplication: LAZY start + invokeOnCompletion
                             // guarantees cancelling a prefetch waiter never hangs or aborts an active display page.
-                            // INVARIANT(§6.3, §6.5)
+                            // INVARIANT(§6.3, §6.12)
                             created.job = storeScope.launch(start = CoroutineStart.LAZY) {
                                 runDownload(created)
                             }

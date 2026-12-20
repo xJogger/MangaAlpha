@@ -6,7 +6,7 @@
   }
 
   // Legacy e-ink browser ES5 syntax compatibility (var/XHR, no unpolyfilled modern APIs)
-  // and per-user X-FK115-User-Id request scoping on all shell requests. INVARIANT(§6.1, §3.1)
+  // and per-user X-FK115-User-Id request scoping on all shell requests. INVARIANT(§3.7, §5.14, §6.1)
   function request(method, url, body, callback) {
     var xhr = new XMLHttpRequest();
     xhr.open(method, url, true);

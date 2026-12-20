@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -172,7 +174,6 @@ class TestManageInvariantSeals(unittest.TestCase):
         # Inject anchor into clean.go and update shard hash to isolate MUTUAL_EXCLUSION check.
         new_src = b"package anchored\n// INVARIANT(\xc2\xa72.9)\nfunc g() {}\n"
         write_bytes(self.root, "internal/anchored/clean.go", new_src)
-        import hashlib
 
         shard_path = self.root / "docs/invariants/seals/internal__anchored.json"
         shard = json.loads(shard_path.read_text(encoding="utf-8"))
@@ -219,9 +220,7 @@ class TestManageInvariantSeals(unittest.TestCase):
         dup_shard.unlink()
 
         # Manually plant overlapping nested dir shard.
-        import hashlib
-
-        sub_sha = hashlib.sha256(b"internal/pkg/sub/a.go\x00package sub\n\x00").hexdigest()
+        sub_sha = hashlib.sha256(b"a.go\x00package sub\n\x00").hexdigest()
         overlap_shard = self.root / "docs/invariants/seals/internal__pkg__sub.json"
         overlap_shard.write_text(
             json.dumps(
@@ -252,6 +251,146 @@ class TestManageInvariantSeals(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue((self.root / "docs/invariants/seals/_root.json").is_file())
         self.assertEqual(run_cli(self.root, "verify").returncode, 0)
+
+    def test_canonical_golden_sha256_vectors(self) -> None:
+        # Vector 1: single file a.go with CRLF bytes.
+        write_bytes(self.root, "a.go", b"package p\r\nfunc F() {}\r\n")
+        r1 = run_cli(self.root, "seal", "a.go", "--reason", "标准单文件黄金向量校验样本")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        v1 = json.loads(run_cli(self.root, "verify", "--json").stdout)
+        self.assertTrue(v1["ok"], v1)
+        self.assertEqual(
+            v1["seals"]["a.go"]["prod_sha256"],
+            "703d4913bc436d0cee32b02bf5ab6490f92095f2e6218fa462c4827b7e1452e1",
+        )
+
+        # Vector 2: directory pkg with canonical exclusions (test files + src/testEink).
+        write_bytes(self.root, "pkg/a.go", b"package p\r\n")
+        write_bytes(self.root, "pkg/a_test.go", b"ignored")
+        write_bytes(self.root, "pkg/sub/b.ts", b"export const x = 1\n")
+        write_bytes(self.root, "pkg/sub/b.spec.tsx", b"ignored")
+        write_bytes(self.root, "pkg/src/testEink/Foo.kt", b"ignored")
+        r2 = run_cli(self.root, "seal", "pkg", "--reason", "标准目录黄金向量与排测规则校验样本")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        v2 = json.loads(run_cli(self.root, "verify", "--json").stdout)
+        self.assertTrue(v2["ok"], v2)
+        self.assertEqual(v2["seals"]["pkg"]["file_count"], 2)
+        self.assertEqual(
+            v2["seals"]["pkg"]["prod_sha256"],
+            "9b37783cdcd15fd2302bc89dd9c96db2a8e8b5b7ae981d5a2653250b080ae886",
+        )
+
+        # Additional canonical excluded files & dirs MUST NOT change directory hash.
+        write_bytes(self.root, "pkg/conftest.py", b"ignored")
+        write_bytes(self.root, "pkg/helper_test.cpp", b"ignored")
+        write_bytes(self.root, "pkg/run_test.sh", b"ignored")
+        write_bytes(self.root, "pkg/case.e2e.ts", b"ignored")
+        write_bytes(self.root, "pkg/mod.pyc", b"ignored")
+        write_bytes(self.root, "pkg/tests/extra.go", b"ignored")
+        write_bytes(self.root, "pkg/updatertest/extra.go", b"ignored")
+        write_bytes(self.root, "pkg/reader_dist/index.js", b"ignored")
+        write_bytes(self.root, "pkg/src/testStandard/Bar.kt", b"ignored")
+        write_bytes(self.root, "pkg/.hidden/secret.go", b"ignored")
+        v3 = json.loads(run_cli(self.root, "verify", "--json").stdout)
+        self.assertTrue(v3["ok"], v3)
+        self.assertEqual(
+            v3["seals"]["pkg"]["prod_sha256"],
+            "9b37783cdcd15fd2302bc89dd9c96db2a8e8b5b7ae981d5a2653250b080ae886",
+        )
+
+    def test_rejects_traversal_absolute_paths_and_symlinks(self) -> None:
+        outside_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(outside_tmp.cleanup)
+        outside_file = Path(outside_tmp.name) / "outside.go"
+        outside_file.write_bytes(b"package outside\n")
+
+        write_bytes(self.root, "pkg/real.go", b"package pkg\n")
+
+        # 1. Path traversal & absolute paths rejected on seal.
+        for bad in ["../outside.go", "pkg/../pkg/real.go", "/etc/passwd", "\\windows\\path"]:
+            res = run_cli(self.root, "seal", bad, "--reason", "路径越界与绝对路径拦截测试样本")
+            self.assertEqual(res.returncode, 1, f"expected rejection for {bad!r}")
+            self.assertIn("INVALID_TARGET", res.stderr)
+
+        # 2. Path traversal & absolute paths rejected on verify via forged shard.
+        for bad in ["../outside.go", "/etc/passwd", "\\foo\\bar.go"]:
+            forged = self.root / "docs/invariants/seals/forged_bad_path.json"
+            forged.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "seals": {
+                            bad: {
+                                "file_count": 1,
+                                "kind": "file",
+                                "prod_sha256": "0" * 64,
+                                "reason": "恶意伪造越界路径铅封校验测试",
+                            }
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            v = run_cli(self.root, "verify", "--json")
+            self.assertEqual(v.returncode, 1, f"expected verify failure for {bad!r}")
+            codes = {e["code"] for e in json.loads(v.stdout)["errors"]}
+            self.assertIn("INVALID_SCHEMA", codes)
+            forged.unlink()
+
+        # 3. Symlink target rejected on BOTH seal and verify.
+        target_link = self.root / "pkg" / "link.go"
+        os.symlink(outside_file, target_link)
+        r_link = run_cli(self.root, "seal", "pkg/link.go", "--reason", "符号链接目标封禁校验测试样本")
+        self.assertEqual(r_link.returncode, 1)
+        self.assertIn("SYMLINK_FORBIDDEN", r_link.stderr)
+
+        link_shard = self.root / "docs/invariants/seals/pkg.json"
+        link_shard.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "seals": {
+                        "pkg/link.go": {
+                            "file_count": 1,
+                            "kind": "file",
+                            "prod_sha256": hashlib.sha256(b"package outside\n").hexdigest(),
+                            "reason": "符号链接伪造铅封拦截校验测试",
+                        }
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        v_link = run_cli(self.root, "verify", "--json")
+        self.assertEqual(v_link.returncode, 1)
+        self.assertIn("SYMLINK_FORBIDDEN", {e["code"] for e in json.loads(v_link.stdout)["errors"]})
+        link_shard.unlink()
+        target_link.unlink()
+
+        # 4. Symlink inside sealed directory rejected on BOTH seal and verify.
+        # First seal clean dir, then plant a symlink inside -> verify MUST reject with SYMLINK_FORBIDDEN.
+        r_dir = run_cli(self.root, "seal", "pkg", "--reason", "目录内符号链接拦截校验测试样本")
+        self.assertEqual(r_dir.returncode, 0, r_dir.stderr)
+
+        inner_link = self.root / "pkg" / "evil_link.go"
+        os.symlink(self.root / "pkg" / "real.go", inner_link)
+        v_inner = run_cli(self.root, "verify", "--json")
+        self.assertEqual(v_inner.returncode, 1)
+        self.assertIn("SYMLINK_FORBIDDEN", {e["code"] for e in json.loads(v_inner.stdout)["errors"]})
+
+        r_dir_with_link = run_cli(self.root, "seal", "pkg", "--reason", "含符号链接目录禁止签发测试样本")
+        self.assertEqual(r_dir_with_link.returncode, 1)
+        self.assertIn("SYMLINK_FORBIDDEN", r_dir_with_link.stderr)
+        inner_link.unlink()
+
+        # Also test symlinked subdirectory inside sealed directory.
+        os.symlink(outside_tmp.name, self.root / "pkg" / "sub_link")
+        v_sublink = run_cli(self.root, "verify", "--json")
+        self.assertEqual(v_sublink.returncode, 1)
+        self.assertIn("SYMLINK_FORBIDDEN", {e["code"] for e in json.loads(v_sublink.stdout)["errors"]})
+        (self.root / "pkg" / "sub_link").unlink()
 
 
 if __name__ == "__main__":

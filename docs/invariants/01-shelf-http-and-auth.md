@@ -72,7 +72,7 @@
 
 ### 3.7 `POST /api/v1/books/{bookID}/read-progress/beacon?u=<uid>` 三重锁与跨设备防回滚对账契约
 - **契约红线**：
-  - **三重安全锁**：`postKomgaBookReadProgressBeacon`（`text/plain` `navigator.sendBeacon`）强制执行：① 同源 CSRF 校验；② `?u` 非空且严格等于 `principal.UserID`；③ 限体 + `DisallowUnknownFields()` + **必填 32 位小写十六进制 `writerId` 与正整数 `sequence > 0`**（严禁缺省回退），经 `database.WithBookProgressOrder` 单调去重（旧序号静默 `204`）并守 `UserScope`。
+  - **三重安全锁与写上下文防串号**：`postKomgaBookReadProgressBeacon`（`text/plain` `navigator.sendBeacon`）强制执行：① 同源 CSRF 校验（跨站返 `403 CSRF_REJECTED`）；② `?u` 非空且严格等于 `principal.UserID`（不匹配返 `409 USER_CONTEXT_MISMATCH`，与全站 SPA/阅读器/墨水屏写请求校验 `X-FK115-User-Id` 一致）；③ `16 KiB` 限体（超限返 `413 PAYLOAD_TOO_LARGE`）+ `DisallowUnknownFields()` + **必填 32 位小写十六进制 `writerId` 与正整数 `sequence > 0`**（严禁缺省回退），经 `database.WithBookProgressOrder` 单调去重（旧序号静默 `204`）并守 `UserScope`。
   - **前端基线对账与草稿留存**：`KomgaHostBridge.ts` 维护每书 `serverBaselineUpdatedAt`（含未读卷以响应 `Date`/时钟偏移初始化）与 `serverClockOffsetMs`；**收到 `X-FK115-Progress-Stale: 1` 严禁推进基线**；发送 Beacon 后不立即删本地草稿，收到服务端进度时执行三态对账（页码/完读一致即销账，跨设备纯服务端基线更新即静默让位，其余写/重试/离线重放统一携带基线与校准客户端时间头）。
   - **后端纳秒 CAS、同设备直通与单次联查**：进度写入与删除统一用 `RFC3339Nano` 并在事务内核验 `book_progress_write_order`——**同设备（`last_writer_id` 匹配且无后续无序写）走 `sequence` 单调锁直通防 NAS 时钟偏差误杀**，跨设备优先纯服务端基线 CAS（兜底客户端校准时间），过时返 `ErrStaleBookProgressWrite` 并由 `PATCH`/`DELETE`/`POST /beacon` 统一回幂等 `204` + `X-FK115-Progress-Stale: 1`（不发 `X-FK115-Progress-Updated-At`）；写后以单次主键 `LEFT JOIN` 返回完读态，消除额外点查。
 - **易踩坑与破坏面**：放开 CSRF/`?u`/必填 `writerId`+`sequence` 会致跨站伪造、切号串写或乱序覆写；在 `Progress-Stale: 1` 推进基线、移除同设备直通或秒级截断会绕过 CAS 或在时钟偏移时丢草稿；发 Beacon 即刻删草稿会在失败时丢末页。

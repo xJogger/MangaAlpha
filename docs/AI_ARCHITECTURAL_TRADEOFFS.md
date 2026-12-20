@@ -7,7 +7,7 @@
 > - 调整以下任意阈值前，须同步复核关联的不变量红线与性能回归基线。
 
 ## 1. SQLite 主库常驻页缓存 `16 MiB` vs 独占重任务临时扩容
-- **当前数值与代码位置**：常驻 `defaultSQLiteCacheSizeKB = -16384`（`internal/database/store.go`）；启动迁移与融合升级临时扩容至 `migrationSQLiteCacheSizeKB = -65536`（`64 MiB`，`internal/database/store.go`、`internal/database/startup_upgrade.go`）；大联合库写刷新与重任务临时扩容至 `unionBulkCacheSizePragmas = -131072`（`128 MiB`，`internal/database/union.go`、`internal/database/store.go`），退出强制归还 `16 MiB`。
+- **当前数值与代码位置**：常驻 `defaultSQLiteCacheSizeKB = -16384`（`internal/database/store.go`）；启动迁移与融合升级临时扩容至 `migrationSQLiteCacheSizeKB = -65536`（`64 MiB`，`internal/database/store.go`、`internal/database/startup_upgrade.go`）；大联合库写刷新使用 `unionBulkCacheSizePragmas = -131072`（`128 MiB`，`internal/database/union.go`），`DeleteLibrary`（`internal/database/store.go`）直接设置字面量 `PRAGMA cache_size = -131072`（`128 MiB`），退出强制归还 `16 MiB`。
 - **当初适用前提与防爆意图**：照顾 `1~2 GiB` 小内存 NAS 与容器默认配额，避免多连接常驻占满页缓存引发 OOM，同时为一次性大表重建提速。
 - **何时允许调整/松绑**：可按宿主机可用空闲内存动态调优独占重任务缓存上限，但必须保持结束时强制归还（失败丢弃连接，遵守 `02 §2.5`）。
 
@@ -36,22 +36,22 @@
 - **当初适用前提与防爆意图**：拦截像素炸弹或畸形大对象流 PDF，防止单次解码把 NAS 容器或 Android 本机进程打至 OOM。
 - **何时允许调整/松绑**：确需支持超高分辨率画集或超大 PDF 结构流时可上调或改为可配置项，但须同步核算并发工作槽数（`lowBandwidthWorkers`）与峰值内存。
 
-## 7. 首屏冷封面 `60ms` 快退与前台兜底超时预算
-- **当前数值与代码位置**：`queuedForegroundBudget = 60ms`、`defaultForegroundBudget = 1500ms`（`internal/thumbnail/service.go`），由 `internal/httpserver/komga_thumbnails.go` 透传 `defer=1` 区分前端与第三方客户端。
-- **当初适用前提与防爆意图**：浏览器带 `defer=1` 时超 `60ms` 立刻返 `503 warming`，避免冷封面占满 HTTP/1.1 同源 6 连接引发队头阻塞；无 `defer=1` 的 Mihon/OPDS 不会退避重试，故禁用 `60ms` 快退而走 `1.5s` 前台等待预算防裂图。
-- **何时允许调整/松绑**：若全链路升级至 HTTP/2+ 或针对慢源调优，可微调 `60ms`/`1.5s` 档位，但须保持 `defer=1` 与非 `defer` 的分流保护（`01 §3.3`）。
+## 7. 首屏冷封面 `60ms` 快退与非 `defer` 客户端 `4s` 前台兜底预算
+- **当前数值与代码位置**：浏览器 `defer=1` 客户端走 `queuedForegroundBudget = 60ms`（排队快退）与 `defaultForegroundBudget = 1500ms`；非 `defer` 客户端（Mihon/OPDS/裸 `<img>`）走 **`nonDeferForegroundBudget = 4s`**（`internal/thumbnail/service.go`），由 `internal/httpserver/komga_thumbnails.go` 透传 `defer=1` 分流。
+- **当初适用前提与防爆意图**：浏览器带 `defer=1` 时排队超 `60ms`（总前台上限 `1.5s`）立刻返 `503 warming`，避免冷封面占满 HTTP/1.1 同源 6 连接引发队头阻塞；无 `defer=1` 的 Mihon/OPDS 不会退避重试，故禁用 `60ms` 快退而走 `4s` 前台等待预算防裂图。
+- **何时允许调整/松绑**：若全链路升级至 HTTP/2+ 或针对慢源调优，可微调 `60ms`/`1.5s`/`4s` 档位，但须保持 `defer=1` 与非 `defer` 的分流保护（`01 §3.3`）。
 
 ## 8. 115 网盘出站限速与突发桶 `burst=1`
 - **当前数值与代码位置**：共享令牌桶固定 `burst=1`（`internal/oneonefive/client.go`）。
 - **当初适用前提与防爆意图**：严格平滑 115 出站请求间隔，避免短时并发突发触发上游网盘风控封禁或频繁验证码。
 - **何时允许调整/松绑**：后续开放用户自定义限速与安全突发配置时可允许小幅放宽，但仍须保留温和上限与风控退避保护（`01 §3.4`）。
 
-## 9. Kobo 滑窗自动预转码上限（`10` 册 / `50%` 缓存容量）
-- **当前数值与代码位置**：`AutoPreconvertWindowSize = 10` 且预转字节预算 `<= s.Cache.MaxBytes() / 2`（`internal/kobo/service.go`）。
-- **当初适用前提与防爆意图**：限制后台自动预转码规模，避免挤占用户主动点击下载的磁盘缓存配额，并仅推送真实完转条目。
-- **何时允许调整/松绑**：大容量磁盘或专职 Kobo 场景可评估改为可配置窗口大小与缓存占比，同时保留首册保底与失败冷却隔离（`04 §5.4`）。
+## 9. Kobo 滑窗自动预转码上限、失败冷却与转码 QPS
+- **当前数值与代码位置**：`AutoPreconvertWindowSize = 10` 且预转字节预算 `<= s.Cache.MaxBytes() / 2`、失败冷却 `failedCooldownDuration = time.Hour` 与冷却表上限 `maxFailedCooldownEntries = 2048`（`internal/kobo/service.go`），转码队列默认限速 `DefaultConversionQPS = 1.0`（`internal/kobo/queue.go`）。
+- **当初适用前提与防爆意图**：限制后台自动预转码规模与并发速率，避免挤占用户主动点击下载的磁盘缓存配额、打爆上游源或对损坏归档反复死循环重试，并仅推送真实完转条目。
+- **何时允许调整/松绑**：大容量磁盘或专职 Kobo 场景可评估改为可配置窗口大小、缓存占比、冷却时长与 QPS，同时保留首册保底与显式请求免冷却隔离（`04 §5.4`）。
 
 ## 10. 扫库进行中 FTS `500` 条内联刷新阈值与扫库收尾全量排空
 - **当前数值与代码位置**：`searchFTSSyncInlineLimit = 500`、`searchFTSDrainBatchSize = 2000`（`internal/database/search_fts.go`），扫库完成回调前统一调用 `DrainSearchFTSDirty`（`internal/scanner/manager.go`）。
-- **当初适用前提与防爆意图**：小批量增删即时内联刷新保证秒搜，大批量扫库期跳过查询热路径长同步避免阻塞前台，并在扫库收尾前分微批排空保证零残留。
-- **何时允许调整/松绑**：可根据 SSD/HDD IOPS 表现微调内联阈值与微批大小，但严禁去掉收尾同步排空或破坏 `ftsMu -> beginTx` 锁序（`02 §2.8`）。
+- **当初适用前提与防爆意图**：小批量增删即时内联刷新保证秒搜；当脏队积压 `> 500` 时查询热路径拒绝内联阻塞并直接返回 `ErrSearchIndexUnavailable`（HTTP `503`）同时唤醒后台同步，扫库收尾前分微批全量排空保证零残留。
+- **何时允许调整/松绑**：可根据 SSD/HDD IOPS 表现微调内联阈值与微批大小，但严禁去掉收尾同步排空、退回无索引慢扫或破坏 `ftsMu -> beginTx` 锁序（`02 §2.8`）。
