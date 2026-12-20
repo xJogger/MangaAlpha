@@ -2321,7 +2321,7 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 	t.Logf("docs/INVARIANTS.md=%dB; shards(%d): %s; total sections=%d; largest=§%s (%s, %dB)",
 		len(overviewRaw), len(gotShards), strings.Join(shardSummary, ", "), len(sectionOwner), maxSecID, maxSecShard, maxSecBytes)
 
-	// 6. Root AGENTS.md (<= 150 lines), all 7 subdirectory AGENTS.md files (<= 55 lines),
+	// 6. Root AGENTS.md (<= 150 lines), all 8 subdirectory AGENTS.md files (<= 55 lines),
 	//    and zero broken invariants shard references across all AGENTS.md files.
 	countLines := func(rel string, maxLines int) {
 		t.Helper()
@@ -2349,6 +2349,7 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 		"web/reader/AGENTS.md",
 		"android/AGENTS.md",
 		"android/app/src/main/jni/AGENTS.md",
+		"scripts/AGENTS.md",
 	}
 	for _, rel := range subdirAgents {
 		countLines(rel, 55)

@@ -1418,6 +1418,7 @@ test('invariant: §6.9 real-manga bubble visual & conflict test scripts keep pub
     'web/reader/AGENTS.md',
     'android/AGENTS.md',
     'android/app/src/main/jni/AGENTS.md',
+    'scripts/AGENTS.md',
   ];
   // Construct patterns dynamically so the gate file itself stays free of private literals.
   const privateChecks = [
@@ -2308,7 +2309,7 @@ test('invariant: B-tree invariants ledger size, section density, bidirectional a
     }
   };
   walkAgents(REPO_ROOT);
-  assert.ok(agentsFiles.length >= 8, `expected at least 8 AGENTS.md files checked for shard links, got ${agentsFiles.length}`);
+  assert.ok(agentsFiles.length >= 9, `expected at least 9 AGENTS.md files checked for shard links, got ${agentsFiles.length}`);
   for (const rel of agentsFiles.sort()) {
     const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8').replace(/\r\n/g, '\n');
     for (const re of [/invariants\/([A-Za-z0-9._-]+\.md)/g, shardBareNameRe]) {

@@ -1,0 +1,57 @@
+# AI 工程权衡台账（Architectural Tradeoffs Ledger）
+
+> 本文档与 [docs/INVARIANTS.md](INVARIANTS.md) 严格区分：
+> - **`docs/INVARIANTS.md` 是维护者主权红线**：涉及数据安全、RBAC/CSRF、零隐式拆包、事务锁序与跨端契约，AI 严禁擅自削弱、绕过或篡改。
+> - **本文档记录 10 项历史 AI 工程与资源权衡**：系实现过程中为避免 OOM、磁盘写放大或上游风控所设的经验阈值与取舍。
+> - 每项透明列出 **当前数值与代码位置**、**当初适用前提与防爆意图**、**何时允许调整/松绑**，供维护者按目标硬件或产品定位重新评估。
+> - 调整以下任意阈值前，须同步复核关联的不变量红线与性能回归基线。
+
+## 1. SQLite 主库常驻页缓存 `16 MiB` vs 独占重任务临时扩容
+- **当前数值与代码位置**：常驻 `defaultSQLiteCacheSizeKB = -16384`（`internal/database/store.go`）；启动迁移与融合升级临时扩容至 `migrationSQLiteCacheSizeKB = -65536`（`64 MiB`，`internal/database/store.go`、`internal/database/startup_upgrade.go`）；大联合库写刷新与重任务临时扩容至 `unionBulkCacheSizePragmas = -131072`（`128 MiB`，`internal/database/union.go`、`internal/database/store.go`），退出强制归还 `16 MiB`。
+- **当初适用前提与防爆意图**：照顾 `1~2 GiB` 小内存 NAS 与容器默认配额，避免多连接常驻占满页缓存引发 OOM，同时为一次性大表重建提速。
+- **何时允许调整/松绑**：可按宿主机可用空闲内存动态调优独占重任务缓存上限，但必须保持结束时强制归还（失败丢弃连接，遵守 `02 §2.5`）。
+
+## 2. 书架分组内存缓存 `32 MiB` 上限
+- **当前数值与代码位置**：`groupedShelfMaxBytes = 32 << 20`、`groupedShelfMaxItems = 32`、常规缓存 `shelfCacheMaxItems = 256`（`internal/database/shelf_cache.go`）。
+- **当初适用前提与防爆意图**：防止多用户、多书库与多筛选组合持续堆高进程内书架切片缓存，撑爆常驻内存。
+- **何时允许调整/松绑**：面向高内存主机或大并发多用户部署时可评估放宽字节与条目上限，但仍须保留硬上限与核心汇总 `pinned` 保护（`02 §2.7`）。
+
+## 3. `zip_indexes` 大字段宽表溢出页写放大与冷热分离原则
+- **当前数值与代码位置**：`zip_indexes.index_json` 落大字段溢出页，非读正文查询强制走覆盖索引 `idx_zip_indexes_summary`（`internal/database/schema.go` 及全仓 `INDEXED BY idx_zip_indexes_summary` 门禁）。
+- **当初适用前提与防爆意图**：单册页表 JSON 可达数万字节，避免列表/统计回表扫溢出页，并禁止无内存前置过滤的原地盲目 `UPDATE` 引发整行溢出页重写与机械盘写放大。
+- **何时允许调整/松绑**：若未来将页表正文拆至独立冷表或外部块存储并验证全套查询计划，可重新评估索引与存储布局；在此之前严禁移除覆盖索引门禁（`02 §2.3`）。
+
+## 4. 主库 `8` 连接池上限与读页 `250ms` 可选缓存写降级
+- **当前数值与代码位置**：主库连接池 `db.SetMaxOpenConns(8)`（`internal/database/store.go`）；读页热路径包裹 `WithOptionalCacheWrites`（`internal/database/busy_retry.go`）；缓存访问时间与下载统计写库宽限 `accessTouchBusyGrace = 250ms`（`internal/cache/cache.go`）、`downloadStatsBusyGrace = 250ms`（`internal/database/performance.go`）。
+- **当初适用前提与防爆意图**：SQLite WAL 仅允许单写者，收紧连接池可降低锁竞争与内存开销；遇扫库/刮削持写锁时优先保障翻页流畅，可降级跳过辅助统计写盘。
+- **何时允许调整/松绑**：多核高并发纯读场景可实测微调读连接池规模或后台刷盘窗口，但不可取消热路径可选写降级语义（`02 §2.2`）。
+
+## 5. 不分页接口 `2000` 条防爆阈值
+- **当前数值与代码位置**：`defaultLargeUnpagedBooksThreshold = 2000`（`internal/database/catalog.go`）与 `taxonomyAuthorsUnpagedLimit = 2000`（`internal/database/metadata.go`）。
+- **当初适用前提与防爆意图**：防止 50 万卷大库收到不分页全量请求时一次性加载并序列化巨型 JSON，造成峰值内存与 GC 雪崩。
+- **何时允许调整/松绑**：面向显式分页、游标流式导出或受控运维接口不受此限；若需提高不分页上限，须同步验证超大书库峰值内存与响应耗时。
+
+## 6. 图片重采样 `4000` 万像素与 PDF 解析 `96 MiB` 内存防爆上限
+- **当前数值与代码位置**：`maxResamplePixels = 40_000_000`（`internal/httpserver/low_bandwidth.go`，覆盖省流、封面与 OPDS 转码）及 `pdfParseBudget = 96 << 20`（`internal/archive/pdf_syntax.go`）。
+- **当初适用前提与防爆意图**：拦截像素炸弹或畸形大对象流 PDF，防止单次解码把 NAS 容器或 Android 本机进程打至 OOM。
+- **何时允许调整/松绑**：确需支持超高分辨率画集或超大 PDF 结构流时可上调或改为可配置项，但须同步核算并发工作槽数（`lowBandwidthWorkers`）与峰值内存。
+
+## 7. 首屏冷封面 `60ms` 快退与前台兜底超时预算
+- **当前数值与代码位置**：`queuedForegroundBudget = 60ms`、`defaultForegroundBudget = 1500ms`（`internal/thumbnail/service.go`），由 `internal/httpserver/komga_thumbnails.go` 透传 `defer=1` 区分前端与第三方客户端。
+- **当初适用前提与防爆意图**：浏览器带 `defer=1` 时超 `60ms` 立刻返 `503 warming`，避免冷封面占满 HTTP/1.1 同源 6 连接引发队头阻塞；无 `defer=1` 的 Mihon/OPDS 不会退避重试，故禁用 `60ms` 快退而走 `1.5s` 前台等待预算防裂图。
+- **何时允许调整/松绑**：若全链路升级至 HTTP/2+ 或针对慢源调优，可微调 `60ms`/`1.5s` 档位，但须保持 `defer=1` 与非 `defer` 的分流保护（`01 §3.3`）。
+
+## 8. 115 网盘出站限速与突发桶 `burst=1`
+- **当前数值与代码位置**：共享令牌桶固定 `burst=1`（`internal/oneonefive/client.go`）。
+- **当初适用前提与防爆意图**：严格平滑 115 出站请求间隔，避免短时并发突发触发上游网盘风控封禁或频繁验证码。
+- **何时允许调整/松绑**：后续开放用户自定义限速与安全突发配置时可允许小幅放宽，但仍须保留温和上限与风控退避保护（`01 §3.4`）。
+
+## 9. Kobo 滑窗自动预转码上限（`10` 册 / `50%` 缓存容量）
+- **当前数值与代码位置**：`AutoPreconvertWindowSize = 10` 且预转字节预算 `<= s.Cache.MaxBytes() / 2`（`internal/kobo/service.go`）。
+- **当初适用前提与防爆意图**：限制后台自动预转码规模，避免挤占用户主动点击下载的磁盘缓存配额，并仅推送真实完转条目。
+- **何时允许调整/松绑**：大容量磁盘或专职 Kobo 场景可评估改为可配置窗口大小与缓存占比，同时保留首册保底与失败冷却隔离（`04 §5.4`）。
+
+## 10. 扫库进行中 FTS `500` 条内联刷新阈值与扫库收尾全量排空
+- **当前数值与代码位置**：`searchFTSSyncInlineLimit = 500`、`searchFTSDrainBatchSize = 2000`（`internal/database/search_fts.go`），扫库完成回调前统一调用 `DrainSearchFTSDirty`（`internal/scanner/manager.go`）。
+- **当初适用前提与防爆意图**：小批量增删即时内联刷新保证秒搜，大批量扫库期跳过查询热路径长同步避免阻塞前台，并在扫库收尾前分微批排空保证零残留。
+- **何时允许调整/松绑**：可根据 SSD/HDD IOPS 表现微调内联阈值与微批大小，但严禁去掉收尾同步排空或破坏 `ftsMu -> beginTx` 锁序（`02 §2.8`）。

@@ -3,7 +3,8 @@
 本文档是 MangaAlpha 跨层架构不变量与隐藏假设的总纲导航。为保证任意 AI 助手与开发者都能在单次文件读取窗口内完整掌握目标故障域契约，全量台账采用 **「B 树活页分册（五道防线 2.1）」** 体系，并受 Go / Node 自动化门禁严格限制体积、节号密度、注册一致性与标题规范：
 - **体积与单节密度硬上限**：本总纲硬上限 **`<= 24,000 B`**（目标 `<= 15,000 B`）；`docs/invariants/` 下各活页分册文件名严格匹配 `^\d{2}[a-z]?-[a-z0-9-]+\.md$`，单册硬上限 **`<= 40,000 B`**（触达阈值自动裂变为 `05a`/`05b` 形态，远低于单次 `read_file` 46,080 B 上限）；任意单个 `### X.Y` 小节硬上限 **`<= 8,500 B`**；
 - **双向防孤儿注册与双向精确卡齿**：本总纲路由表相对链接、`docs/invariants/*.md` 磁盘文件与 `worker_dispatch` 路由表三方严格双向一致（禁止无链接孤儿分册或悬空断链）；全量 **`55` 节 `### X.Y`** 在 Go/Node 双端门禁实行全局唯一、双向精确相等卡齿（缺失老节或漏登记新节均立即阻断）；
-- **子目录指南上限**：全部 7 份子目录 `AGENTS.md` 每份严格 **`<= 55` 行**；
+- **子目录指南上限**：全部 8 份子目录 `AGENTS.md` 每份严格 **`<= 55` 行**；
+- **主权红线与可调工程权衡分治**：本总纲与分册仅登记**维护者主权红线**（AI 严禁削弱、绕过或篡改）；历史上 AI 为防 OOM、磁盘写放大或上游风控设定的 10 项工程/资源权衡阈值透明登记于 [docs/AI_ARCHITECTURAL_TRADEOFFS.md](AI_ARCHITECTURAL_TRADEOFFS.md)，供维护者按硬件环境评估调整；
 - **零版本号与零临时波次标题**：严禁在任意分册的 `##` / `###` 标题中写入发行版本号（如 `v4.x` / `v4.5.2`）或临时波次/评审代号（如 `Rev*`、`Pro-*`、`Wave-*`、`WP*`），所有条目按稳定故障域与 `### X.Y` 节号长期原地演进。
 
 ---
@@ -47,7 +48,7 @@
 
 ---
 
-## 七份子目录 `AGENTS.md` 路由导航表
+## 八份子目录 `AGENTS.md` 路由导航表
 
 进入以下任意高危子目录修改代码前，**必须**同步阅读该目录就近 `AGENTS.md` 与对应活页分册：
 
@@ -60,6 +61,7 @@
 | [web/reader/AGENTS.md](../web/reader/AGENTS.md) | `01`、`06`、`07` | `apply-host.py` 宿主补丁、`useReaderPageURL`、`ImageSingleflight`、`bubble_core.wasm` 单一真相源与硬件门禁、5 套 Playwright E2E |
 | [android/AGENTS.md](../android/AGENTS.md) | `06`、`07` | `WebResourceResponse` 禁 `3xx`、`ReaderPageStore` 单飞、`NativeReaderActivity` 配置变更、双风味物理隔离与 `minSdk 23` |
 | [android/app/src/main/jni/AGENTS.md](../android/app/src/main/jni/AGENTS.md) | `07`（兼 `06` §6.12） | 零 STL 单 `.so`、`-ffp-contract=off` 0 LSB 确定性、线程池 `gPoolDispatchMu -> gPoolMu` 锁序、`qNaN`/`BUBBLE_STATUS_OOM`、WASM 重编与 60s Fuzz |
+| [scripts/AGENTS.md](../scripts/AGENTS.md) | `04`（`§6.13`） | 真库升级沙箱磁盘红线、远端 ARM64 重型验证自毁清场、Schema v2 HMAC 回执与双层 `pre-push`、防 TOCTOU 漂移与零定时工作流 |
 
 ---
 
