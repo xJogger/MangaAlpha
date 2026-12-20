@@ -518,7 +518,7 @@
     tiles = [];
   }
 
-  // Single e-ink cover URL entry point (?defer=1&placeholder=0&u=...&v=..., never appending _r=).
+  // Single e-ink cover URL entry point (?defer=1&placeholder=0&u=<uid>&v=<ver>, never appending _r=).
   // INVARIANT(§3.1)
   function coverFrame(itemID) {
     var resource = { series: 'series', book: 'books', collection: 'collections', readlist: 'readlists' }[kind];
