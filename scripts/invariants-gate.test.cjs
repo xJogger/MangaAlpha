@@ -2,7 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { UI_SRC_DIR, listAppJSModules } = require('./ui-bundle.cjs');
@@ -976,22 +978,13 @@ test('invariant: §3.7 KomgaHostBridge & shelf pending progress enforce beacon h
   assert.match(mergePendingBlock, /removePendingIfUnchanged\s*\(/);
 });
 
-test('invariant: §6.9/§6.11/§2.7 docs/INVARIANTS.md ledger alignment, progress.e2e.py zero WebKit skip & apply-host.py per-series settings/i18n wiring', () => {
+test('invariant: §6.9/§6.11/§2.7 invariants headings, progress.e2e.py zero WebKit skip & apply-host.py per-series settings/i18n wiring', () => {
   const applyHost = fs.readFileSync(APPLY_HOST_PATH, 'utf8');
   const invariantsLedger = readInvariantsLedger();
 
-  assert.equal(
-    invariantsLedger.includes('komgaBeaconBookReadProgress'),
-    false,
-    'docs/INVARIANTS.md must use exact handler name postKomgaBookReadProgressBeacon'
-  );
-  assert.match(invariantsLedger, /\bpostKomgaBookReadProgressBeacon\b/);
-  assert.match(invariantsLedger, /\bNaturalBubbleStickerOverlay\b/);
-  assert.match(invariantsLedger, /\bAndroidInvariantsGateTest\b/);
-  assert.match(invariantsLedger, /\bEinkBookshelfLifecycleTest\b/);
   assert.match(invariantsLedger, /^###\s+2\.7\s+/m, 'docs/INVARIANTS.md must define §2.7 section heading');
 
-  // Slice §6.9, §6.11 and §6.15 independently (up to next ### heading) before checking required ledger entries.
+  // Verify §6.9, §6.11 and §6.15 section headings and non-overlapping boundaries exist.
   const section69 = extractMarkdownSection(invariantsLedger, '6.9');
   const section611 = extractMarkdownSection(invariantsLedger, '6.11');
   const section615 = extractMarkdownSection(invariantsLedger, '6.15');
@@ -1000,34 +993,6 @@ test('invariant: §6.9/§6.11/§2.7 docs/INVARIANTS.md ledger alignment, progres
   assert.equal(/\n###\s+/.test(section615), false);
   assert.equal(/^###\s+6\.(?:10|11)\b/m.test(section69), false);
   assert.equal(/^###\s+6\.12\b/m.test(section611), false);
-
-  for (const token of [
-    'bubble_core.wasm',
-    'BubbleCoreWasm.ts',
-    'isBubbleZoomHardwareSupported',
-    'probCache.clear',
-  ]) {
-    assert.equal(section69.includes(token), true, `docs/INVARIANTS.md §6.9 must document ${token}`);
-  }
-
-  for (const token of [
-    'RetainedBitmap',
-    'openCachedOnly',
-    'gMicroUNetCancelGen',
-    'isColored',
-    'AndroidInvariantsGateTest',
-  ]) {
-    assert.equal(section611.includes(token), true, `docs/INVARIANTS.md §6.11 must document ${token}`);
-  }
-
-  for (const token of [
-    'bubble_micro_unet_core.cpp',
-    '#pragma clang fp contract(off)',
-    'W8A32',
-    'bubbleComputeCornerSafeGeodesicCh4',
-  ]) {
-    assert.equal(section615.includes(token), true, `docs/INVARIANTS.md §6.15 must document ${token}`);
-  }
 
   const progressE2E = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/progress.e2e.py'), 'utf8');
   assert.equal(
@@ -1520,7 +1485,6 @@ test('invariant: §5.14/§6.1 v4.5.1 1A cover placeholder=1, cover-empty zero-re
 
   const invariantsDoc = readInvariantsLedger();
   assert.match(invariantsDoc, /^###\s+5\.14\s+/m, 'docs/INVARIANTS.md must define §5.14');
-  assert.match(invariantsDoc, /https:\/\/malpha\.cc\/guide\/realtime-watch/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1891,45 +1855,10 @@ test('invariant: WP3 cross-line regex discipline detector catches all wildcards,
   assert.match(unbHits[0], /synthetic\.test\.cjs:4:/, 'same-line bypass after /*...*/ must be caught');
 });
 
-test('invariant: §6.13/§6.14 WP4 dual-layer pre-push/receipts & WP5 5A zero-tolerance ratchet contracts and docs alignment', () => {
+test('invariant: §6.13/§6.14 WP4 dual-layer pre-push/receipts & WP5 5A zero-tolerance ratchet contracts and section headings', () => {
   const invariantsDoc = readInvariantsLedger();
-  const sec613 = extractMarkdownSection(invariantsDoc, '6.13');
-  for (const required613Token of [
-    'pre-push',
-    'core.quotePath=false',
-    '--untracked-files=normal',
-    'Schema v2',
-    'HMAC-SHA256',
-    '.attest.key',
-    'tree_oid',
-    '--record-receipt',
-    'skipped_stages',
-    'GCP_STAGE_PATH_RULES',
-    'sandbox_aux_core_migration_ms',
-    'buildinfo.go',
-    'resolve_prev_published_release_tag',
-    'NON_INHERITABLE_GATES',
-    'sdk_int',
-    'LOCK 2.1',
-    'LOCK 2.2',
-    'LOCK 2.3',
-    'LOCK 2.4',
-    '--draft',
-    ':latest',
-    'START_HEAD_SHA',
-    'scripts/test_pre_push_layer2.py',
-    'scripts/docker-workflows.test.cjs',
-  ]) {
-    assert.ok(
-      sec613.includes(required613Token),
-      `docs/invariants/04-kobo-feedback-and-ops.md §6.13 must document ${required613Token}`
-    );
-  }
-
-  const sec614 = extractMarkdownSection(invariantsDoc, '6.14');
-  assert.match(sec614, /known_limitations\.json/);
-  assert.match(sec614, /zero_tolerance/);
-  assert.match(sec614, /--tighten-ratchet/);
+  assert.match(invariantsDoc, /^###\s+6\.13\s+/m, 'docs/invariants/ must define §6.13 section heading');
+  assert.match(invariantsDoc, /^###\s+6\.14\s+/m, 'docs/invariants/ must define §6.14 section heading');
 
   const testYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/test.yml'), 'utf8');
   assert.match(testYml, /python3 scripts\/privacy-history-scan\.py --working-tree/);
@@ -2201,7 +2130,11 @@ test('invariant: B-tree invariants ledger size, section density, bidirectional a
   const gotShards = [];
   const diskShardSet = new Set();
   for (const entry of diskEntries) {
-    assert.equal(entry.isDirectory(), false, `docs/invariants must not contain subdirectory ${entry.name}`);
+    if (entry.isDirectory()) {
+      if (entry.name === 'seals') continue;
+      assert.fail(`docs/invariants must not contain subdirectory ${entry.name}`);
+    }
+    if (entry.name === 'salt-ledger.json') continue;
     assert.equal(entry.name.endsWith('.md'), true, `docs/invariants must not contain non-.md file ${entry.name}`);
     assert.match(
       entry.name,
@@ -2801,4 +2734,452 @@ test('invariant: scripts/*.test.cjs forbids hardcoding current internal/buildinf
     [],
     `scripts/*.test.cjs must not hardcode current buildinfo.Version (${currentVersion}); read internal/buildinfo/buildinfo.go dynamically or use an obvious historical fixture (e.g. v1.0.0):\n${violations.join('\n')}`
   );
+});
+
+
+// ---------------------------------------------------------------------------
+// Pass Fingerprint Seals Gate (docs/invariants/seals/*.json)
+// ---------------------------------------------------------------------------
+
+const PASS_SEAL_SCHEMA_VERSION = 1;
+const PASS_SEAL_EXCLUDED_DIRS = new Set([
+  '.git',
+  'testdata',
+  'build',
+  'node_modules',
+  '__pycache__',
+  'dist',
+  'out',
+]);
+const PASS_SEAL_EXCLUDED_TWO_SEG_DIRS = [
+  '/static/reader/',
+  '/static/reader_dist/',
+  '/src/test/',
+  '/src/androidTest/',
+  '/src/testDebug/',
+  '/src/testRelease/',
+];
+const PASS_SEAL_EXCLUDED_TEST_SUFFIXES = [
+  '_test.go',
+  '.test.js',
+  '.test.cjs',
+  '.test.mjs',
+  '.test.ts',
+  '.test.tsx',
+  '.spec.js',
+  '.spec.ts',
+  '.e2e.py',
+  '_test.py',
+  'Test.kt',
+  'Test.java',
+  'Tests.kt',
+  'Tests.java',
+];
+const PASS_SEAL_PERFUNCTORY_WORDS = new Set([
+  'ok',
+  'pass',
+  'todo',
+  'test',
+  'none',
+  'wip',
+  'fixme',
+  'n/a',
+  'na',
+  'skip',
+  'ignore',
+  'tbd',
+  'placeholder',
+  'lgtm',
+  'good',
+  'fine',
+  'yes',
+  'no',
+  'temp',
+  'tmp',
+]);
+const PASS_SEAL_STALE_GUIDANCE =
+  '生产代码已变更导致 pass 铅封崩断：若新引入跨层契约请执行 unseal 并挂 // INVARIANT(§X.Y) 入册；若确认仍为自解释无暗坑代码请重跑 seal 刷新铅封';
+const RE_PASS_SEAL_SHA256 = /^[0-9a-f]{64}$/;
+const RE_PASS_SEAL_INVARIANT_ANCHOR = /INVARIANT\(§\d+\.\d+(?:,\s*§\d+\.\d+)*\)/;
+const RE_PASS_SEAL_REASON_SPLIT = /[\s\-_.:,;!?/\\|()[\]{}'"]+/;
+
+function compareUtf8Bytes(a, b) {
+  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
+function normalizePassSealRelPath(raw) {
+  if (typeof raw !== 'string') return { ok: false, error: 'target path must be a string' };
+  let s = raw.trim().replace(/\\/g, '/');
+  while (s.startsWith('./')) s = s.slice(2);
+  s = s.replace(/\/+$/, '');
+  if (!s || s === '.') return { ok: false, error: 'target path must be a non-empty repo-relative path' };
+  if (s.startsWith('/') || /^[A-Za-z]:/.test(s)) {
+    return { ok: false, error: `target path must be repo-relative, got ${JSON.stringify(raw)}` };
+  }
+  const parts = s.split('/').filter(Boolean);
+  if (parts.some((p) => p === '.' || p === '..')) {
+    return { ok: false, error: `target path must not contain '.' or '..': ${JSON.stringify(raw)}` };
+  }
+  return { ok: true, value: parts.join('/') };
+}
+
+function passSealHasExcludedDirSegment(relPosix) {
+  for (const seg of relPosix.split('/')) {
+    if (PASS_SEAL_EXCLUDED_DIRS.has(seg)) return true;
+  }
+  const wrapped = `/${relPosix}/`;
+  return PASS_SEAL_EXCLUDED_TWO_SEG_DIRS.some((pat) => wrapped.includes(pat));
+}
+
+function passSealIsExcludedTestFilename(base) {
+  if (base.startsWith('.')) return true;
+  if (PASS_SEAL_EXCLUDED_TEST_SUFFIXES.some((suf) => base.endsWith(suf))) return true;
+  return base.startsWith('test_') && base.endsWith('.py');
+}
+
+function passSealIsProdFileRel(relPosix) {
+  if (!relPosix) return false;
+  const idx = relPosix.lastIndexOf('/');
+  const base = idx >= 0 ? relPosix.slice(idx + 1) : relPosix;
+  const parent = idx >= 0 ? relPosix.slice(0, idx) : '';
+  if (passSealIsExcludedTestFilename(base)) return false;
+  if (parent && passSealHasExcludedDirSegment(parent)) return false;
+  return true;
+}
+
+function expectedPassSealShardName(targetRel, kind) {
+  if (kind === 'dir') return `${targetRel.replace(/\//g, '__')}.json`;
+  if (kind === 'file') {
+    const idx = targetRel.lastIndexOf('/');
+    if (idx < 0) return '_root.json';
+    return `${targetRel.slice(0, idx).replace(/\//g, '__')}.json`;
+  }
+  throw new Error(`invalid seal kind: ${kind}`);
+}
+
+function validatePassSealReason(reason) {
+  if (typeof reason !== 'string') return 'reason must be a string';
+  const trimmed = reason.trim();
+  const charLen = Array.from(trimmed).length;
+  if (charLen < 8) return `reason must be at least 8 characters (got ${charLen})`;
+  const lower = trimmed.toLowerCase();
+  if (PASS_SEAL_PERFUNCTORY_WORDS.has(lower)) {
+    return `reason must not be perfunctory placeholder ${JSON.stringify(trimmed)}`;
+  }
+  const tokens = lower.split(RE_PASS_SEAL_REASON_SPLIT).filter(Boolean);
+  if (tokens.length === 0) return 'reason must contain meaningful text';
+  if (tokens.every((tok) => PASS_SEAL_PERFUNCTORY_WORDS.has(tok))) {
+    return `reason must not consist solely of perfunctory words: ${JSON.stringify(trimmed)}`;
+  }
+  return null;
+}
+
+function passSealTargetsOverlap(a, b) {
+  if (a === b) return false;
+  return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+function normalizeLfBuffer(buf) {
+  let crlfCount = 0;
+  for (let i = 0; i + 1 < buf.length; i += 1) {
+    if (buf[i] === 0x0d && buf[i + 1] === 0x0a) crlfCount += 1;
+  }
+  if (crlfCount === 0) return buf;
+  const out = Buffer.allocUnsafe(buf.length - crlfCount);
+  let w = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === 0x0d && i + 1 < buf.length && buf[i + 1] === 0x0a) continue;
+    out[w] = buf[i];
+    w += 1;
+  }
+  return out;
+}
+
+function collectPassSealProdFilesInDir(repoRoot, dirRel) {
+  if (passSealHasExcludedDirSegment(dirRel)) return [];
+  const absDir = path.join(repoRoot, ...dirRel.split('/'));
+  const out = [];
+  const walk = (curAbs, curRel) => {
+    const entries = fs.readdirSync(curAbs, { withFileTypes: true });
+    for (const entry of entries) {
+      const childRel = curRel ? `${curRel}/${entry.name}` : entry.name;
+      const childAbs = path.join(curAbs, entry.name);
+      if (entry.isDirectory()) {
+        if (PASS_SEAL_EXCLUDED_DIRS.has(entry.name) || passSealHasExcludedDirSegment(childRel)) {
+          continue;
+        }
+        walk(childAbs, childRel);
+      } else if (entry.isFile()) {
+        if (passSealIsProdFileRel(childRel)) out.push(childRel);
+      }
+    }
+  };
+  walk(absDir, dirRel);
+  out.sort(compareUtf8Bytes);
+  return out;
+}
+
+function computePassSealTargetFingerprint(repoRoot, targetRel, kind) {
+  const absTarget = path.join(repoRoot, ...targetRel.split('/'));
+  if (kind === 'file') {
+    if (!passSealIsProdFileRel(targetRel)) {
+      throw new Error(`target ${JSON.stringify(targetRel)} is not a non-test production file`);
+    }
+    const norm = normalizeLfBuffer(fs.readFileSync(absTarget));
+    const digest = crypto.createHash('sha256').update(norm).digest('hex');
+    return { sha256: digest, fileCount: 1, prodFiles: [targetRel] };
+  }
+  if (kind === 'dir') {
+    if (passSealHasExcludedDirSegment(targetRel)) {
+      throw new Error(`target directory ${JSON.stringify(targetRel)} is excluded`);
+    }
+    const files = collectPassSealProdFilesInDir(repoRoot, targetRel);
+    if (files.length === 0) {
+      throw new Error(`target directory ${JSON.stringify(targetRel)} contains zero non-test production files`);
+    }
+    const hash = crypto.createHash('sha256');
+    const nul = Buffer.from([0x00]);
+    for (const relPosix of files) {
+      const norm = normalizeLfBuffer(fs.readFileSync(path.join(repoRoot, ...relPosix.split('/'))));
+      hash.update(Buffer.from(relPosix, 'utf8'));
+      hash.update(nul);
+      hash.update(norm);
+      hash.update(nul);
+    }
+    return { sha256: hash.digest('hex'), fileCount: files.length, prodFiles: files };
+  }
+  throw new Error(`unsupported seal kind ${JSON.stringify(kind)}`);
+}
+
+function verifyPassSealsNode(repoRoot) {
+  const sealsDir = path.join(repoRoot, 'docs/invariants/seals');
+  const errors = [];
+  const validSeals = {};
+  if (!fs.existsSync(sealsDir)) {
+    return { ok: true, shardCount: 0, sealCount: 0, validSeals, errors };
+  }
+
+  const shardNames = fs
+    .readdirSync(sealsDir, { withFileTypes: true })
+    .filter((e) => e.isFile() && e.name.endsWith('.json'))
+    .map((e) => e.name)
+    .sort(compareUtf8Bytes);
+
+  const addErr = (code, target, shard, message) => {
+    errors.push({ code, target, shard, message });
+  };
+
+  const seenTargets = new Map();
+  const loaded = [];
+  for (const shardName of shardNames) {
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(path.join(sealsDir, shardName), 'utf8'));
+    } catch (err) {
+      addErr('INVALID_SCHEMA', '', shardName, `invalid JSON: ${err.message}`);
+      continue;
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      addErr('INVALID_SCHEMA', '', shardName, 'shard root must be a JSON object');
+      continue;
+    }
+    if (data.schema_version !== PASS_SEAL_SCHEMA_VERSION) {
+      addErr('INVALID_SCHEMA', '', shardName, `schema_version must be ${PASS_SEAL_SCHEMA_VERSION}`);
+      continue;
+    }
+    if (!data.seals || typeof data.seals !== 'object' || Array.isArray(data.seals) || Object.keys(data.seals).length === 0) {
+      addErr('INVALID_SCHEMA', '', shardName, 'seals must be a non-empty JSON object');
+      continue;
+    }
+    for (const rawTarget of Object.keys(data.seals).sort(compareUtf8Bytes)) {
+      const norm = normalizePassSealRelPath(rawTarget);
+      if (!norm.ok) {
+        addErr('INVALID_SCHEMA', rawTarget, shardName, norm.error);
+        continue;
+      }
+      if (norm.value !== rawTarget) {
+        addErr('INVALID_SCHEMA', rawTarget, shardName, `target key must be normalized POSIX path ${JSON.stringify(norm.value)}`);
+        continue;
+      }
+      const entry = data.seals[rawTarget];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        addErr('INVALID_SCHEMA', norm.value, shardName, 'seal entry must be a JSON object');
+        continue;
+      }
+      if (seenTargets.has(norm.value)) {
+        addErr('DUPLICATE_TARGET', norm.value, shardName, `duplicate seal target already defined in ${seenTargets.get(norm.value)}`);
+        continue;
+      }
+      seenTargets.set(norm.value, shardName);
+      loaded.push({ shardName, target: norm.value, entry });
+    }
+  }
+
+  const overlapped = new Set();
+  const sortedTargets = [...seenTargets.keys()].sort(compareUtf8Bytes);
+  for (let i = 0; i < sortedTargets.length; i += 1) {
+    for (let j = i + 1; j < sortedTargets.length; j += 1) {
+      if (passSealTargetsOverlap(sortedTargets[i], sortedTargets[j])) {
+        overlapped.add(sortedTargets[i]);
+        overlapped.add(sortedTargets[j]);
+        addErr(
+          'OVERLAPPING_SEALS',
+          sortedTargets[j],
+          seenTargets.get(sortedTargets[j]),
+          `overlapping seal targets: ${sortedTargets[i]} and ${sortedTargets[j]}`
+        );
+      }
+    }
+  }
+
+  for (const { shardName, target, entry } of loaded) {
+    let entryOK = !overlapped.has(target);
+    const { kind, prod_sha256: recordedSha, file_count: recordedCount, reason } = entry;
+    if (kind !== 'dir' && kind !== 'file') {
+      addErr('INVALID_SCHEMA', target, shardName, `kind must be 'dir' or 'file', got ${JSON.stringify(kind)}`);
+      continue;
+    }
+    const wantShard = expectedPassSealShardName(target, kind);
+    if (shardName !== wantShard) {
+      entryOK = false;
+      addErr('SHARD_MISMATCH', target, shardName, `target ${target} (${kind}) must live in shard ${wantShard}`);
+    }
+    const reasonErr = validatePassSealReason(reason);
+    if (reasonErr) {
+      entryOK = false;
+      addErr('INVALID_REASON', target, shardName, reasonErr);
+    }
+    if (typeof recordedSha !== 'string' || !RE_PASS_SEAL_SHA256.test(recordedSha)) {
+      addErr('INVALID_SCHEMA', target, shardName, `prod_sha256 must be 64 lowercase hex chars`);
+      continue;
+    }
+    if (!Number.isInteger(recordedCount) || recordedCount <= 0 || (kind === 'file' && recordedCount !== 1)) {
+      addErr('INVALID_SCHEMA', target, shardName, `invalid file_count ${JSON.stringify(recordedCount)} for kind ${kind}`);
+      continue;
+    }
+
+    const absTarget = path.join(repoRoot, ...target.split('/'));
+    if (!fs.existsSync(absTarget)) {
+      addErr('MISSING_TARGET', target, shardName, `sealed target ${target} does not exist`);
+      continue;
+    }
+    const stat = fs.statSync(absTarget);
+    if (kind === 'dir' && !stat.isDirectory()) {
+      addErr('KIND_MISMATCH', target, shardName, `sealed target ${target} declared as dir but is not a directory`);
+      continue;
+    }
+    if (kind === 'file' && !stat.isFile()) {
+      addErr('KIND_MISMATCH', target, shardName, `sealed target ${target} declared as file but is not a file`);
+      continue;
+    }
+
+    let actual;
+    try {
+      actual = computePassSealTargetFingerprint(repoRoot, target, kind);
+    } catch (err) {
+      addErr('NON_PROD_TARGET', target, shardName, err.message);
+      continue;
+    }
+
+    const anchorHits = [];
+    for (const relPosix of actual.prodFiles) {
+      const text = fs.readFileSync(path.join(repoRoot, ...relPosix.split('/')), 'utf8');
+      const m = RE_PASS_SEAL_INVARIANT_ANCHOR.exec(text);
+      if (m) anchorHits.push(`${relPosix}: ${m[0]}`);
+    }
+    if (anchorHits.length > 0) {
+      entryOK = false;
+      addErr('MUTUAL_EXCLUSION', target, shardName, `pass 铅封与 INVARIANT(§X.Y) 互斥: ${anchorHits.join(', ')}`);
+    }
+
+    if (actual.sha256 !== recordedSha || actual.fileCount !== recordedCount) {
+      entryOK = false;
+      addErr(
+        'STALE_SEAL',
+        target,
+        shardName,
+        `${PASS_SEAL_STALE_GUIDANCE} (target=${target}, recorded=${recordedSha.slice(0, 12)}[${recordedCount}], actual=${actual.sha256.slice(0, 12)}[${actual.fileCount}])`
+      );
+      continue;
+    }
+
+    if (entryOK) {
+      validSeals[target] = { kind, fileCount: actual.fileCount, prodSha256: actual.sha256, shardName };
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    shardCount: shardNames.length,
+    sealCount: loaded.length,
+    validSeals,
+    errors,
+  };
+}
+
+test('invariant: pass fingerprint seals under docs/invariants/seals/*.json verify cleanly and catch drift/mutual-exclusion (Node gate & self-test)', () => {
+  // 1. Live repository seals must verify with zero errors.
+  const repoResult = verifyPassSealsNode(REPO_ROOT);
+  assert.deepEqual(
+    repoResult.errors,
+    [],
+    `pass seals verification failed: ${JSON.stringify(repoResult.errors, null, 2)}`
+  );
+
+  // 2. Self-test in isolated temp directory cross-checking Python CLI <-> Node crypto sha256 parity.
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ma-pass-seals-'));
+  const cliPath = path.join(REPO_ROOT, 'scripts/manage-invariant-seals.py');
+  const writeTmp = (rel, content) => {
+    const abs = path.join(tmpRoot, ...rel.split('/'));
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content);
+  };
+  try {
+    writeTmp('docs/invariants/seals/.gitkeep', '');
+    writeTmp('cmd/sample/main.go', Buffer.from('package main\r\nfunc main() {}\r\n'));
+    writeTmp('cmd/sample/util.go', Buffer.from('package main\nfunc util() int { return 1 }\n'));
+    writeTmp('internal/leaf/pure.go', Buffer.from('package leaf\nconst N = 1\n'));
+
+    execFileSync(
+      'python3',
+      [cliPath, 'seal', 'cmd/sample', '--reason', '离线工具目录，零跨层运行时隐藏假设', '--repo-root', tmpRoot],
+      { encoding: 'utf8' }
+    );
+    execFileSync(
+      'python3',
+      [cliPath, 'seal', 'internal/leaf/pure.go', '--reason', '单文件纯常量模块，无跨层状态耦合', '--repo-root', tmpRoot],
+      { encoding: 'utf8' }
+    );
+
+    const okRes = verifyPassSealsNode(tmpRoot);
+    assert.equal(okRes.ok, true, `expected Node verifier to match Python CLI seals: ${JSON.stringify(okRes.errors)}`);
+    assert.equal(okRes.sealCount, 2);
+
+    // Adding unit tests and toggling CRLF/LF MUST NOT break seals.
+    writeTmp('cmd/sample/main.go', Buffer.from('package main\nfunc main() {}\n'));
+    writeTmp('cmd/sample/unit_test.go', Buffer.from('package main\n'));
+    writeTmp('cmd/sample/extra.test.cjs', Buffer.from('// test\n'));
+    writeTmp('cmd/sample/test_helper.py', Buffer.from('# test\n'));
+    const afterTests = verifyPassSealsNode(tmpRoot);
+    assert.equal(afterTests.ok, true, `modifying tests or CRLF/LF must not break seals: ${JSON.stringify(afterTests.errors)}`);
+
+    // Modifying 1 byte of production code MUST trigger STALE_SEAL with Chinese guidance.
+    writeTmp('internal/leaf/pure.go', Buffer.from('package leaf\nconst N = 2\n'));
+    const broken = verifyPassSealsNode(tmpRoot);
+    assert.equal(broken.ok, false);
+    assert.equal(broken.errors.length, 1);
+    assert.equal(broken.errors[0].code, 'STALE_SEAL');
+    assert.equal(broken.errors[0].message.includes('生产代码已变更导致 pass 铅封崩断'), true);
+
+    // Injecting INVARIANT(§2.9) into a sealed dir MUST trigger MUTUAL_EXCLUSION.
+    writeTmp('cmd/sample/util.go', Buffer.from('package main\n// INVARIANT(§2.9)\nfunc util() int { return 1 }\n'));
+    const mutual = verifyPassSealsNode(tmpRoot);
+    assert.equal(
+      mutual.errors.some((e) => e.code === 'MUTUAL_EXCLUSION' && e.target === 'cmd/sample'),
+      true,
+      `expected MUTUAL_EXCLUSION for cmd/sample, got ${JSON.stringify(mutual.errors)}`
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

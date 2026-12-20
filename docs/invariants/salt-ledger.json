@@ -1,0 +1,778 @@
+{
+  "schema_version": 1,
+  "red_salts": [
+    {
+      "field": "APIKey.ID",
+      "db_column": "auth_api_keys.id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["auth_client_connections.api_key_id"],
+      "mutation_rule": "auth_api_keys 主键，供管理端吊销与客户端连接审计关联；创建后严禁原地改写，仅允许新增或删除吊销。"
+    },
+    {
+      "field": "ArchiveIndexStats.BookID",
+      "db_column": "zip_indexes.book_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["zip_indexes", "global_stats_rollup"],
+      "mutation_rule": "zip_indexes 主键与 idx_zip_indexes_summary 前导覆盖列；必须经 ON CONFLICT(book_id) DO UPDATE 写入，严禁使用 REPLACE INTO 破坏预聚合触发器。"
+    },
+    {
+      "field": "AuthSession.ID",
+      "db_column": "auth_sessions.token_hash",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["auth_sessions"],
+      "mutation_rule": "auth_sessions 主键为原始会话令牌的 SHA-256 十六进制摘要；严禁落盘明文令牌或更改摘要算法而不失效旧会话。"
+    },
+    {
+      "field": "Book.FileID",
+      "db_column": "books.file_id",
+      "indicators": ["hash_or_version_sink", "sql_unique_anchor"],
+      "sinks": ["internal/archive.BookVersion", "internal/kobo.ComicCacheKey", "internal/thumbnail.GenerateBookThumbnailWithOptions"],
+      "derived_stores": ["zip_indexes.version", "book_thumbnails.source_version", "series_thumbnails.source_version", "book_metadata.comicinfo_version", "books.epub_layout_version", "kobo_comic_page_maps", "disk:kobo_kepub_cache"],
+      "mutation_rule": "与 library_id 构成 books 业务唯一键且为 BookVersion 首段盐值；严禁原地改写 115 文件 ID 或本地/WebDAV 相对路径编码，否则将触发全量缓存击穿与重复入库。"
+    },
+    {
+      "field": "Book.FileModifiedAt",
+      "db_column": "books.file_modified_at",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/archive.BookVersion", "internal/kobo.ComicCacheKey", "internal/thumbnail.GenerateBookThumbnailWithOptions"],
+      "derived_stores": ["zip_indexes.version", "book_thumbnails.source_version", "series_thumbnails.source_version", "book_metadata.comicinfo_version", "books.epub_layout_version", "kobo_comic_page_maps", "disk:kobo_kepub_cache"],
+      "mutation_rule": "严禁原地截断时间精度或改写字符串格式（local_fs 为纳秒，cloud_115 为整秒）；如需变更展示/排序格式必须新增独立列或经启动维护期同步迁移全部下游派生表。"
+    },
+    {
+      "field": "Book.ID",
+      "db_column": "books.id",
+      "indicators": ["hash_or_version_sink", "sql_unique_anchor"],
+      "sinks": ["internal/kobo.ComicCacheKey", "internal/kobo.comicCacheKeyWithVersion", "internal/thumbnail.GenerateBookThumbnailWithOptions[filepath.Join]", "internal/thumbnail.SaveBookCustomCover[filepath.Join]"],
+      "derived_stores": ["zip_indexes.book_id", "book_thumbnails.book_id", "book_metadata.book_id", "book_read_progress.book_id", "book_page_progress.book_id", "kobo_comic_page_maps", "disk:thumbnails/books", "disk:kobo_kepub_cache"],
+      "mutation_rule": "books 主键、全部子表外键及单册封面/Kobo KePub 磁盘命名锚点；严禁改动 115 既有 ID 公式或原地改写存量主键，对外短 ID 必须通过 short_id 映射。"
+    },
+    {
+      "field": "Book.LibraryID",
+      "db_column": "books.library_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["books", "union_book_sources", "search_fts_dirty"],
+      "mutation_rule": "与 file_id 共同构成 books 业务唯一键并参与用户权限过滤；严禁绕过扫库/联合刷新直接原地篡改所属 library_id。"
+    },
+    {
+      "field": "Book.Name",
+      "db_column": "books.name",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/archive.BookVersion", "internal/kobo.ComicCacheKey", "internal/kobo.comicCacheKeyWithVersion", "internal/kobo.hashRevision"],
+      "derived_stores": ["zip_indexes.version", "book_thumbnails.source_version", "series_thumbnails.source_version", "book_metadata.comicinfo_version", "books.epub_layout_version", "kobo_comic_page_maps", "disk:kobo_kepub_cache"],
+      "mutation_rule": "扩展名经 archiveFormat 进入 BookVersion，去扩展名标题参与 Kobo ComicCacheKey 修订哈希；严禁原地归一化或截断原始文件名，展示标题覆写必须走 book_metadata.title。"
+    },
+    {
+      "field": "Book.NumberSort",
+      "db_column": "books.number_sort",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.comicMetadataFingerprint", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision"],
+      "mutation_rule": "经 strconv.FormatFloat 参与 Kobo 元数据指纹计算；无自然排序实质变更时严禁抖动浮点值，人工调整顺序必须走 book_metadata.number_sort 与 effective_number_sort。"
+    },
+    {
+      "field": "Book.PickCode",
+      "db_column": "books.pick_code",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/archive.downloadCacheKey"],
+      "derived_stores": ["downurl_cache.cache_key"],
+      "mutation_rule": "115 网盘直链缓存 downurl_cache 主键前段（与 User-Agent SHA-256 组合）；严禁清洗或改写原始 pick_code 字符。"
+    },
+    {
+      "field": "Book.SHA1",
+      "db_column": "books.sha1",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/archive.BookVersion", "internal/kobo.ComicCacheKey", "internal/thumbnail.GenerateBookThumbnailWithOptions"],
+      "derived_stores": ["zip_indexes.version", "book_thumbnails.source_version", "series_thumbnails.source_version", "book_metadata.comicinfo_version", "books.epub_layout_version", "kobo_comic_page_maps", "disk:kobo_kepub_cache"],
+      "mutation_rule": "作为 BookVersion 摘要段（115 存 SHA1，WebDAV 存去引号 ETag）；严禁无迁移地改变大小写或清洗格式，否则大面积失效归档索引与缩略图缓存。"
+    },
+    {
+      "field": "Book.ShortID",
+      "db_column": "books.short_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["idx_books_short_id", "kobo_item_aliases"],
+      "mutation_rule": "13 位大写 TSID 部分唯一索引键（WHERE short_id <> ''），对外 API/OPDS/Kobo 短 ID 稳定标识；生成后严禁原地重写，反查必须携带 short_id <> '' 与 INDEXED BY idx_books_short_id。"
+    },
+    {
+      "field": "Book.Size",
+      "db_column": "books.size",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/archive.BookVersion", "internal/kobo.ComicCacheKey", "internal/thumbnail.GenerateBookThumbnailWithOptions"],
+      "derived_stores": ["zip_indexes.version", "book_thumbnails.source_version", "series_thumbnails.source_version", "book_metadata.comicinfo_version", "books.epub_layout_version", "kobo_comic_page_maps", "disk:kobo_kepub_cache"],
+      "mutation_rule": "直接参与 BookVersion 字节数段并校验归档变更；严禁改单位、近似取整或丢失 0 字节完整文件记录。"
+    },
+    {
+      "field": "BookCoverCandidate.BookID",
+      "db_column": "book_cover_candidates.book_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["book_cover_candidates"],
+      "mutation_rule": "book_cover_candidates WITHOUT ROWID 复合主键前导列（联结 books.id 级联删除）；联合库刷新必须同步维护物理源与联合单册候选映射。"
+    },
+    {
+      "field": "BookCoverCandidate.SourceID",
+      "db_column": "book_cover_candidates.source_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["book_cover_candidates"],
+      "mutation_rule": "book_cover_candidates 复合主键第二列，对应 metadata_sources.id 或保留字 bangumi/manual；变更源 ID 须同步更新候选行与封面读取路由。"
+    },
+    {
+      "field": "BookMetadata.BookID",
+      "db_column": "book_metadata.book_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["book_metadata", "union_book_metadata_dirty"],
+      "mutation_rule": "book_metadata 主键并绑定 number_sort 覆写与联合脏队列触发器；严禁写入孤儿 book_id 或绕过外键级联。"
+    },
+    {
+      "field": "BookMetadata.CustomCoverPath",
+      "db_column": "book_metadata.custom_cover_path",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/thumbnail.fetchBookUserCover[filepath.Join]", "internal/thumbnail.DeleteBookCustomCover[filepath.Join]"],
+      "derived_stores": ["disk:imported-covers", "disk:thumbnails/books"],
+      "mutation_rule": "存储单册用户自定义封面相对路径并经 filepath.Join 访问磁盘；必须保持防目录穿越校验与既有相对路径格式，调整存储布局须同步迁移文件。"
+    },
+    {
+      "field": "BookPageProgress.BookID",
+      "db_column": "book_page_progress.book_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["book_page_progress"],
+      "mutation_rule": "book_page_progress 按 (user_id, book_id) 唯一约束存储加载页位；联合库同步与跨目录移动必须保留该映射避免丢页进度。"
+    },
+    {
+      "field": "BookReadProgress.BookID",
+      "db_column": "book_read_progress.book_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["book_read_progress", "book_read_progress_tombstones"],
+      "mutation_rule": "book_read_progress 按 (user_id, book_id) 唯一约束并与重置墓碑表及联合库进度合并协同；严禁破坏主键语义或绕过墓碑重置。"
+    },
+    {
+      "field": "BookReadProgress.UpdatedAt",
+      "db_column": "book_read_progress.updated_at",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.PlanSync", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision"],
+      "mutation_rule": "以 UTC RFC3339Nano 参与 Kobo 状态修订哈希并作为联合库进度合并胜出判据；严禁无实质进度变更时刷写 updated_at 或截断纳秒精度。"
+    },
+    {
+      "field": "BookSourceBinding.BookID",
+      "db_column": "book_source_bindings.book_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["book_source_bindings"],
+      "mutation_rule": "book_source_bindings WITHOUT ROWID 复合主键前导列；联合库刷新与跨目录移动必须完整继承稀疏绑定。"
+    },
+    {
+      "field": "BookSourceBinding.SourceID",
+      "db_column": "book_source_bindings.source_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["book_source_bindings"],
+      "mutation_rule": "book_source_bindings 复合主键第二列，对应扩展源 ID；删除源时须级联清理绑定与封面候选。"
+    },
+    {
+      "field": "ClientSetting.Key",
+      "db_column": "client_settings.key",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["client_settings"],
+      "mutation_rule": "client_settings 复合主键 (user_id, key)；单系列阅读器偏好键必须经 CanonicalPublicSeriesID 归一化为 <prefix><13位TSID> 且兼容老长键双删。"
+    },
+    {
+      "field": "Collection.ID",
+      "db_column": "collections.id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["collection_series.collection_id"],
+      "mutation_rule": "collections 主键，且迁移必须保留 collections.rowid 稳定以兼容 KOReader OPDS v1.2；严禁原地改写存量主键。"
+    },
+    {
+      "field": "Collection.Name",
+      "db_column": "collections.name",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["collections"],
+      "mutation_rule": "受 UNIQUE(user_id, name COLLATE NOCASE) 约束，构成同用户收藏夹名称唯一锚点；改名须处理大小写冲突。"
+    },
+    {
+      "field": "Collection.ShortID",
+      "db_column": "collections.short_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["idx_collections_short_id"],
+      "mutation_rule": "13 位大写 TSID 部分唯一索引键，对外 API/OPDS 公开收藏夹标识；生成后严禁改写，反查必须携带 short_id <> ''。"
+    },
+    {
+      "field": "KoboDevice.AntiRainbow",
+      "db_column": "kobo_devices.anti_rainbow",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.ProfileHash", "crypto/sha256.Sum256", "internal/kobo.ComicCacheKey"],
+      "derived_stores": ["kobo_comic_page_maps.cache_key", "kobo_device_entitlements.revision", "disk:kobo_kepub_cache"],
+      "mutation_rule": "参与 kobo.ProfileHash SHA-256 渲染配置摘要；变更彩色防彩虹纹渲染算法或默认值必须同步递增 ProfileHash Version。"
+    },
+    {
+      "field": "KoboDevice.CropMargins",
+      "db_column": "kobo_devices.crop_margins",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.ProfileHash", "crypto/sha256.Sum256", "internal/kobo.ComicCacheKey"],
+      "derived_stores": ["kobo_comic_page_maps.cache_key", "kobo_device_entitlements.revision", "disk:kobo_kepub_cache"],
+      "mutation_rule": "参与 kobo.ProfileHash SHA-256 渲染配置摘要；变更切白边算法或默认值必须同步递增 ProfileHash Version 以避免复用旧 KePub。"
+    },
+    {
+      "field": "KoboDevice.CustomHeight",
+      "db_column": "kobo_devices.custom_height",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.ProfileHash", "crypto/sha256.Sum256", "internal/kobo.ComicCacheKey"],
+      "derived_stores": ["kobo_comic_page_maps.cache_key", "kobo_device_entitlements.revision", "disk:kobo_kepub_cache"],
+      "mutation_rule": "参与 kobo.ProfileHash SHA-256 摘要决定转码分辨率；严禁隐式改写存储值或混用逻辑像素与物理像素。"
+    },
+    {
+      "field": "KoboDevice.CustomWidth",
+      "db_column": "kobo_devices.custom_width",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.ProfileHash", "crypto/sha256.Sum256", "internal/kobo.ComicCacheKey"],
+      "derived_stores": ["kobo_comic_page_maps.cache_key", "kobo_device_entitlements.revision", "disk:kobo_kepub_cache"],
+      "mutation_rule": "参与 kobo.ProfileHash SHA-256 摘要决定转码分辨率；严禁隐式改写存储值或混用逻辑像素与物理像素。"
+    },
+    {
+      "field": "KoboDevice.Gamma",
+      "db_column": "kobo_devices.gamma",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.ProfileHash", "crypto/sha256.Sum256", "internal/kobo.ComicCacheKey"],
+      "derived_stores": ["kobo_comic_page_maps.cache_key", "kobo_device_entitlements.revision", "disk:kobo_kepub_cache"],
+      "mutation_rule": "经 math.Float64bits 参与 kobo.ProfileHash 位级哈希；严禁无意引入浮点精度抖动（如 -0.0/舍入漂移）导致 KePub 缓存雪崩失效。"
+    },
+    {
+      "field": "KoboDevice.ID",
+      "db_column": "kobo_devices.id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["kobo_device_entitlements.device_id", "kobo_device_dismissed_items.device_id", "kobo_uploads.target_device_id"],
+      "mutation_rule": "kobo_devices 主键与设备授权/移除表外键锚点；创建后严禁原地改写，删除须经外键级联清理状态。"
+    },
+    {
+      "field": "KoboDevice.IsColor",
+      "db_column": "kobo_devices.is_color",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.ProfileHash", "crypto/sha256.Sum256", "internal/kobo.ComicCacheKey"],
+      "derived_stores": ["kobo_comic_page_maps.cache_key", "kobo_device_entitlements.revision", "disk:kobo_kepub_cache"],
+      "mutation_rule": "参与 kobo.ProfileHash 区分彩色与黑白灰度转码产物；变更色彩管线行为须同步递增 ProfileHash Version。"
+    },
+    {
+      "field": "KoboDevice.ModelID",
+      "db_column": "kobo_devices.model_id",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.ProfileHash", "crypto/sha256.Sum256", "internal/kobo.ComicCacheKey"],
+      "derived_stores": ["kobo_comic_page_maps.cache_key", "kobo_device_entitlements.revision", "disk:kobo_kepub_cache"],
+      "mutation_rule": "参与 kobo.ProfileHash 标识设备预设分辨率与色深；严禁修改既有型号预设 ID 字符串，新增型号只能追加预设。"
+    },
+    {
+      "field": "KoboDevice.ReadingDirection",
+      "db_column": "kobo_devices.reading_direction",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.ProfileHash", "crypto/sha256.Sum256", "internal/kobo.ComicCacheKey"],
+      "derived_stores": ["kobo_comic_page_maps.cache_key", "kobo_device_entitlements.revision", "disk:kobo_kepub_cache"],
+      "mutation_rule": "参与 kobo.ProfileHash 决定 KePub 翻页方向与跨页拆分顺序；仅允许合法枚举 RTL/LTR，严禁变更序列化大小写。"
+    },
+    {
+      "field": "KoboDevice.SpreadMode",
+      "db_column": "kobo_devices.spread_mode",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.ProfileHash", "crypto/sha256.Sum256", "internal/kobo.ComicCacheKey"],
+      "derived_stores": ["kobo_comic_page_maps.cache_key", "kobo_device_entitlements.revision", "disk:kobo_kepub_cache"],
+      "mutation_rule": "参与 kobo.ProfileHash 且控制 comic-page-map-v2 修订分支；仅允许 split/rotate/keep，严禁改动枚举值。"
+    },
+    {
+      "field": "KoboDevice.TokenHash",
+      "db_column": "kobo_devices.token_hash",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["kobo_devices"],
+      "mutation_rule": "kobo_devices 唯一索引键，存储 /kobo/{token} 同步令牌的 SHA-256 摘要；严禁落盘明文令牌或更改摘要公式。"
+    },
+    {
+      "field": "KoboDismissedItem.ItemID",
+      "db_column": "kobo_device_dismissed_items.item_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["kobo_device_dismissed_items"],
+      "mutation_rule": "kobo_device_dismissed_items 复合主键成员，防止 Kobo 设备端移除条目僵尸重同步；联合重组必须同步迁移。"
+    },
+    {
+      "field": "KoboDismissedItem.ItemType",
+      "db_column": "kobo_device_dismissed_items.item_type",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["kobo_device_dismissed_items"],
+      "mutation_rule": "kobo_device_dismissed_items 复合主键成员，严格约束为 comic 或 upload，严禁更改枚举名。"
+    },
+    {
+      "field": "KoboEntitlement.DeviceID",
+      "db_column": "kobo_device_entitlements.device_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["kobo_device_entitlements"],
+      "mutation_rule": "kobo_device_entitlements 复合主键前导列，按设备隔离同步清单与增量游标；删除设备须外键级联清理。"
+    },
+    {
+      "field": "KoboEntitlement.ItemID",
+      "db_column": "kobo_device_entitlements.item_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["kobo_device_entitlements"],
+      "mutation_rule": "kobo_device_entitlements 复合主键成员，指向 books.id 或 kobo_uploads.id；联合重组或书籍迁移须同步对齐。"
+    },
+    {
+      "field": "KoboEntitlement.ItemType",
+      "db_column": "kobo_device_entitlements.item_type",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["kobo_device_entitlements"],
+      "mutation_rule": "kobo_device_entitlements 复合主键成员，严格限定为 comic/upload，严禁更改枚举值。"
+    },
+    {
+      "field": "KoboEntitlement.Revision",
+      "db_column": "kobo_device_entitlements.revision",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.PlanSync->uploadContentRevision", "internal/kobo.MigrateLegacyBookVersions"],
+      "derived_stores": ["kobo_device_entitlements.revision"],
+      "mutation_rule": "按 <contentHash>:<stateHash> 双段格式存储并驱动仅状态变更与内容变更分流；严禁破坏冒号分段语义，升级版本格式须经 MigrateLegacyBookVersions 协同迁移。"
+    },
+    {
+      "field": "KoboItemAlias.AliasID",
+      "db_column": "kobo_item_aliases.alias_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["kobo_item_aliases"],
+      "mutation_rule": "kobo_item_aliases 主键，向 Kobo 设备提供无冒号 FAT32 安全短 ID；严禁改动 KoboAliasID 哈希前缀 kobo-v2: 导致已同步设备条目失配。"
+    },
+    {
+      "field": "KoboItemAlias.ItemID",
+      "db_column": "kobo_item_aliases.item_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["kobo_item_aliases"],
+      "mutation_rule": "与 item_type 组成 UNIQUE(item_type, item_id)，保证每个历史内部 ID 仅对应唯一确定性 Kobo 别名。"
+    },
+    {
+      "field": "KoboItemAlias.ItemType",
+      "db_column": "kobo_item_aliases.item_type",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["kobo_item_aliases"],
+      "mutation_rule": "与 item_id 组成 UNIQUE(item_type, item_id)，严格约束为 comic/upload。"
+    },
+    {
+      "field": "KoboSeriesMeta.Authors",
+      "db_column": "series_metadata.authors_json",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.comicMetadataFingerprint", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision"],
+      "mutation_rule": "经去重保序 JSON 序列化参与 Kobo 元数据指纹计算；严禁引入非确定性遍历顺序导致设备每次同步误判元数据变更。"
+    },
+    {
+      "field": "KoboSeriesMeta.Language",
+      "db_column": "series_metadata.language",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.comicMetadataFingerprint", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision"],
+      "mutation_rule": "参与 Kobo 元数据指纹计算（与磁盘 KePub 缓存键隔离）；读取路径须保持 TrimSpace 口径一致。"
+    },
+    {
+      "field": "KoboSeriesMeta.Summary",
+      "db_column": "series_metadata.summary",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.comicMetadataFingerprint", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision"],
+      "mutation_rule": "参与 Kobo 元数据指纹计算（与磁盘 KePub 缓存键隔离）；读取路径须保持 TrimSpace 口径一致防误触发同步。"
+    },
+    {
+      "field": "KoboSeriesMeta.Title",
+      "db_column": "series_metadata.title",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.comicMetadataFingerprint", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision"],
+      "mutation_rule": "参与 Kobo 元数据指纹计算（已刻意排除于磁盘 KePub 缓存键外）；读取路径须保持一致的展示标题回退顺序。"
+    },
+    {
+      "field": "KoboUpload.Authors",
+      "db_column": "kobo_uploads.authors",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.uploadContentRevision", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision"],
+      "mutation_rule": "参与 Kobo 上传书籍内容修订哈希；变更持久化格式会触发 Kobo 设备重新同步上传条目。"
+    },
+    {
+      "field": "KoboUpload.CoverPath",
+      "db_column": "kobo_uploads.cover_path",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.uploadContentRevision", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision", "disk:kobo_uploads"],
+      "mutation_rule": "参与 uploadContentRevision 哈希且保留历史绝对路径兼容分支；严禁破坏相对路径回退逻辑以免旧设备反复重下。"
+    },
+    {
+      "field": "KoboUpload.FilePath",
+      "db_column": "kobo_uploads.file_path",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.uploadContentRevision", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision", "disk:kobo_uploads"],
+      "mutation_rule": "参与 uploadContentRevision 哈希并指向托管上传原文件；严禁破坏历史绝对路径兼容逻辑或绕过根目录穿越校验。"
+    },
+    {
+      "field": "KoboUpload.ID",
+      "db_column": "kobo_uploads.id",
+      "indicators": ["hash_or_version_sink", "sql_unique_anchor"],
+      "sinks": ["internal/httpserver.koboSendUpload[filepath.Join]", "internal/httpserver.koboSendUploadComplete[filepath.Join]"],
+      "derived_stores": ["kobo_device_entitlements", "kobo_item_aliases", "kobo_device_dismissed_items", "disk:kobo_uploads"],
+      "mutation_rule": "kobo_uploads 主键并用于构造上传文件磁盘路径及 Kobo 条目 ID；创建后严禁原地改写，路径拼接须严格校验目录边界。"
+    },
+    {
+      "field": "KoboUpload.KepubPath",
+      "db_column": "kobo_uploads.kepub_path",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.uploadContentRevision", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision", "disk:kobo_uploads"],
+      "mutation_rule": "参与 uploadContentRevision 哈希并指向转换后 KePub 磁盘路径；严禁破坏历史绝对路径兼容分支。"
+    },
+    {
+      "field": "KoboUpload.Language",
+      "db_column": "kobo_uploads.language",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.uploadContentRevision", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision"],
+      "mutation_rule": "参与 Kobo 上传书籍内容修订哈希；无用户修改时严禁隐式改写语言代码规范。"
+    },
+    {
+      "field": "KoboUpload.ReadingStateJSON",
+      "db_column": "kobo_uploads.reading_state_json",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.PlanSync", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision"],
+      "mutation_rule": "直接送入 hashRevision 作为上传书籍的 Kobo 阅读状态修订段；严禁在无进度变更时重新格式化 JSON 键序导致无谓重推。"
+    },
+    {
+      "field": "KoboUpload.Summary",
+      "db_column": "kobo_uploads.summary",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.uploadContentRevision", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision"],
+      "mutation_rule": "参与 Kobo 上传书籍内容修订哈希；无编辑时严禁更改空白或换行归一化策略。"
+    },
+    {
+      "field": "KoboUpload.Title",
+      "db_column": "kobo_uploads.title",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.uploadContentRevision", "internal/kobo.hashRevision"],
+      "derived_stores": ["kobo_device_entitlements.revision"],
+      "mutation_rule": "参与 Kobo 上传书籍内容修订哈希；无用户修改时严禁原地清洗标题字符串。"
+    },
+    {
+      "field": "Library.ID",
+      "db_column": "libraries.id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["series.library_id", "books.library_id", "user_library_access", "user_hidden_libraries", "union_layers", "library_metadata_sources"],
+      "mutation_rule": "libraries 主键与全局权限白名单/隐藏库/联合层/扫描目录外键锚点；创建后严禁原地改写，对外通过 short_id 映射并在鉴权前解析回内部主键。"
+    },
+    {
+      "field": "Library.RootCID",
+      "db_column": "libraries.root_cid",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["libraries"],
+      "mutation_rule": "libraries.root_cid 唯一键，区分不同物理/联合库挂载根；跨源自动匹配必须跳过 115 根库（空或 0），严禁破坏既有前缀格式。"
+    },
+    {
+      "field": "Library.RootPath",
+      "db_column": "libraries.root_path",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/ingest.collectLocalDirs[filepath.Join]"],
+      "derived_stores": ["series.relative_path", "books.file_id", "books.parent_cid"],
+      "mutation_rule": "本地/SMB/WebDAV 书库根路径并在增量入库与扫库中经 filepath.Join 定位物理归档；已有书籍时严禁隐式改动路径规范化规则。"
+    },
+    {
+      "field": "Library.ShortID",
+      "db_column": "libraries.short_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["idx_libraries_short_id"],
+      "mutation_rule": "13 位大写 TSID 部分唯一索引键；对外统一输出 PublicID，鉴权与缓存键读取前必须解析为内部 libraries.id。"
+    },
+    {
+      "field": "LibraryMetadataChainState.LibraryID",
+      "db_column": "library_metadata_chain_state.library_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["library_metadata_chain_state"],
+      "mutation_rule": "library_metadata_chain_state 主键（级联 libraries.id），记录每库元数据顺延链配置世代以触发重刮削提示。"
+    },
+    {
+      "field": "LibraryMetadataSource.LibraryID",
+      "db_column": "library_metadata_sources.library_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["library_metadata_sources"],
+      "mutation_rule": "library_metadata_sources 复合主键前导列，定义每库元数据回退链配置；变更须同步推进 library_metadata_chain_state。"
+    },
+    {
+      "field": "LibraryMetadataSource.SourceID",
+      "db_column": "library_metadata_sources.source_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["library_metadata_sources"],
+      "mutation_rule": "library_metadata_sources 复合主键第二列，对应 metadata_sources.id 或 bangumi；删源时须清理链引用。"
+    },
+    {
+      "field": "MetadataRepo.ID",
+      "db_column": "metadata_repos.id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["metadata_sources.repo_id"],
+      "mutation_rule": "metadata_repos 主键，被 metadata_sources.repo_id 引用关联社区源归属；创建后严禁原地改写。"
+    },
+    {
+      "field": "MetadataRepo.URL",
+      "db_column": "metadata_repos.url",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["metadata_repos"],
+      "mutation_rule": "metadata_repos 唯一索引键，防止同一远端元数据仓库重复添加；规范化变更须避免造成存量唯一冲突。"
+    },
+    {
+      "field": "MetadataSource.ID",
+      "db_column": "metadata_sources.id",
+      "indicators": ["hash_or_version_sink", "sql_unique_anchor"],
+      "sinks": ["internal/extmeta.canRecoverMissingIndex[filepath.Join]", "internal/extmeta.prepareSourcePublication[filepath.Join]"],
+      "derived_stores": ["series_source_bindings.source_id", "book_source_bindings.source_id", "series_cover_candidates.source_id", "book_cover_candidates.source_id", "library_metadata_sources.source_id", "disk:extmeta"],
+      "mutation_rule": "扩展源主键并直接拼接为磁盘上游库、侧车 index.db 与词典路径；严禁原地改写或引入路径分隔符，原位写侧车前必须先 unloadSource 释放只读句柄。"
+    },
+    {
+      "field": "MetadataSource.LastUpdatedAt",
+      "db_column": "metadata_sources.last_updated_at",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/httpserver.agentSourceVersionSummary", "internal/httpserver.toAgentMetadataSourceDTO"],
+      "derived_stores": ["series_source_bindings.source_generation", "book_source_bindings.source_generation", "series_cover_candidates.source_generation", "book_cover_candidates.source_generation"],
+      "mutation_rule": "参与扩展源版本摘要与 sourceGeneration 世代回退标识；严禁在未实际更新索引内容时无故刷新该时间戳。"
+    },
+    {
+      "field": "MetadataSource.LocalPath",
+      "db_column": "metadata_sources.local_path",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/extmeta.canRecoverMissingIndex[filepath.Join]"],
+      "derived_stores": ["disk:extmeta"],
+      "mutation_rule": "管理员配置的本地上游只读 SQLite 路径并在缺失侧车恢复时经 filepath.Join 解析；严禁写入或破坏外部用户源文件。"
+    },
+    {
+      "field": "MetadataSource.LocalSHA256",
+      "db_column": "metadata_sources.local_sha256",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/httpserver.agentSourceVersionSummary", "internal/httpserver.toAgentMetadataSourceDTO"],
+      "derived_stores": ["series_source_bindings.source_generation", "book_source_bindings.source_generation", "series_cover_candidates.source_generation", "book_cover_candidates.source_generation"],
+      "mutation_rule": "扩展源本地文件 SHA-256 摘要，作为 sourceGeneration 与 Agent 版本摘要的首选锚点；严禁修改十六进制大小写或摘要口径。"
+    },
+    {
+      "field": "MetadataSource.RemoteUpdatedAt",
+      "db_column": "metadata_sources.remote_updated_at",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/httpserver.agentSourceVersionSummary", "internal/httpserver.toAgentMetadataSourceDTO"],
+      "derived_stores": ["metadata_sources"],
+      "mutation_rule": "远端发布时间戳，作为 Agent 扩展源版本摘要首选展示与远端增量更新比对依据；严禁破坏上游时间戳格式。"
+    },
+    {
+      "field": "ReadList.ID",
+      "db_column": "readlists.id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["readlist_books.readlist_id"],
+      "mutation_rule": "readlists 主键与 readlist_books 外键锚点；创建后严禁原地改写，对外输出统一经 short_id 映射。"
+    },
+    {
+      "field": "ReadList.Name",
+      "db_column": "readlists.name",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["readlists"],
+      "mutation_rule": "受 UNIQUE(user_id, name COLLATE NOCASE) 约束，构成同用户阅读列表名称唯一锚点；改名须处理大小写冲突。"
+    },
+    {
+      "field": "ReadList.ShortID",
+      "db_column": "readlists.short_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["idx_readlists_short_id"],
+      "mutation_rule": "13 位大写 TSID 部分唯一索引键，对外 API/OPDS 公开阅读列表标识；生成后严禁改写，反查必须携带 short_id <> ''。"
+    },
+    {
+      "field": "Series.CID",
+      "db_column": "series.cid",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["series", "books.parent_cid"],
+      "mutation_rule": "与 library_id 组成 series 业务唯一键（115 目录 CID 或本地/WebDAV 相对目录路径）；严禁更改编码或规范化格式导致整库重建丢元数据与进度。"
+    },
+    {
+      "field": "Series.ID",
+      "db_column": "series.id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["books.series_id", "series_metadata.series_id", "series_thumbnails.series_id", "collection_series.series_id", "series_source_bindings.series_id", "disk:thumbnails/series"],
+      "mutation_rule": "series 主键与全系列元数据、缩略图、收藏夹、进度和联合映射外键锚点；严禁修改既有 ID 生成公式或原地改写存量主键。"
+    },
+    {
+      "field": "Series.LibraryID",
+      "db_column": "series.library_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["series", "union_series_sources"],
+      "mutation_rule": "与 cid 组成 series 业务唯一键并受 UserScope 权限与隐藏库隔离约束；严禁直接跨库改写。"
+    },
+    {
+      "field": "Series.ShortID",
+      "db_column": "series.short_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["idx_series_short_id", "client_settings.key"],
+      "mutation_rule": "13 位大写 TSID 部分唯一索引键，对外公开路由及单系列阅读器偏好 client_settings 规范键后缀；生成后严禁改写。"
+    },
+    {
+      "field": "SeriesCoverCandidate.SeriesID",
+      "db_column": "series_cover_candidates.series_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["series_cover_candidates"],
+      "mutation_rule": "series_cover_candidates WITHOUT ROWID 复合主键前导列；联合库刷新与跨目录移动必须同步继承。"
+    },
+    {
+      "field": "SeriesCoverCandidate.SourceID",
+      "db_column": "series_cover_candidates.source_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["series_cover_candidates"],
+      "mutation_rule": "series_cover_candidates 复合主键第二列，对应扩展源 ID 或 bangumi/manual；删源时须级联清理。"
+    },
+    {
+      "field": "SeriesMetadata.SeriesID",
+      "db_column": "series_metadata.series_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["series_metadata", "series_search_fts"],
+      "mutation_rule": "series_metadata 主键并与 shelf_revision 及 FTS 脏队列触发器绑定；只读热路径严禁写回该表受监控列。"
+    },
+    {
+      "field": "SeriesSourceBinding.SeriesID",
+      "db_column": "series_source_bindings.series_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["series_source_bindings"],
+      "mutation_rule": "series_source_bindings WITHOUT ROWID 复合主键前导列；联合库刷新与解绑写回必须保持物理/联合双向一致。"
+    },
+    {
+      "field": "SeriesSourceBinding.SourceID",
+      "db_column": "series_source_bindings.source_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["series_source_bindings"],
+      "mutation_rule": "series_source_bindings 复合主键第二列，对应扩展源 ID；删源时须清理残留绑定。"
+    },
+    {
+      "field": "UnionBookSource.Priority",
+      "db_column": "union_book_sources.priority",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["union_book_sources", "union_book_metadata_dirty"],
+      "mutation_rule": "union_book_sources WITHOUT ROWID 复合主键第二列，决定联合单册物理副本胜出层与封面提取过滤优先级；严禁破坏升序优先语义。"
+    },
+    {
+      "field": "UnionBookSource.UnionBookID",
+      "db_column": "union_book_sources.union_book_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["union_book_sources", "union_book_metadata_dirty"],
+      "mutation_rule": "union_book_sources WITHOUT ROWID 复合主键前导列，关联联合单册与其全部物理副本；删除物理层时触发器依赖该键标脏元数据。"
+    },
+    {
+      "field": "UnionLayer.MemberLibraryID",
+      "db_column": "union_layers.member_library_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["union_layers"],
+      "mutation_rule": "union_layers 唯一索引键，强制每个物理库至多隶属一个联合库且对前台隐藏隔离；变更必须先短事务提交再分块增量刷新。"
+    },
+    {
+      "field": "UnionLayer.UnionLibraryID",
+      "db_column": "union_layers.union_library_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["union_layers"],
+      "mutation_rule": "union_layers 复合主键前导列，标识联合库覆盖层归属；删除或停用联合库须按契约写回物理源状态。"
+    },
+    {
+      "field": "UnionSeriesSource.Priority",
+      "db_column": "union_series_sources.priority",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["union_series_sources"],
+      "mutation_rule": "union_series_sources WITHOUT ROWID 复合主键第二列，决定联合系列元数据、封面候选与 NSFW 传播的层级优先级。"
+    },
+    {
+      "field": "UnionSeriesSource.UnionSeriesID",
+      "db_column": "union_series_sources.union_series_id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["union_series_sources"],
+      "mutation_rule": "union_series_sources WITHOUT ROWID 复合主键前导列，关联联合系列与其物理来源系列，支撑局部增量刷新与解绑写回。"
+    },
+    {
+      "field": "User.ID",
+      "db_column": "users.id",
+      "indicators": ["hash_or_version_sink", "sql_unique_anchor"],
+      "sinks": ["internal/database.basicCacheKey", "internal/database.VerifyUserPasswordWithHash"],
+      "derived_stores": ["user_library_access", "user_hidden_libraries", "auth_sessions", "auth_api_keys", "book_read_progress", "client_settings", "collections", "readlists", "kobo_devices", "mem:basicAuthCache"],
+      "mutation_rule": "多用户主键、全部用户隔离表外键、Basic 鉴权缓存键与 HTTP 私有缓存 ?u=<uid> 作用域锚点；主管理员固定为 admin，严禁改写存量用户 ID。"
+    },
+    {
+      "field": "User.Username",
+      "db_column": "users.username",
+      "indicators": ["hash_or_version_sink", "sql_unique_anchor"],
+      "sinks": ["internal/database.basicCacheKey", "internal/database.VerifyUserPasswordWithHash"],
+      "derived_stores": ["auth_sessions.username", "mem:basicAuthCache"],
+      "mutation_rule": "users 大小写不敏感唯一键且参与 Basic 鉴权内存缓存键；禁止普通用户自助改名，管理员改名须同步失效 Basic 缓存与会话。"
+    },
+    {
+      "field": "WebDAVAccount.ID",
+      "db_column": "webdav_accounts.id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["libraries.webdav_account_id"],
+      "mutation_rule": "webdav_accounts 主键，被 WebDAV 书库引用以加载限速与凭据；存在关联书库时禁止删除，严禁原地改写主键。"
+    }
+  ],
+  "exemptions": [
+    {
+      "field": "BangumiScrapeRun.ID",
+      "exempt_reason": "Bangumi 刮削任务历史记录表 bangumi_scrape_runs 的瞬态运行主键，仅用于任务进度查询与清理，不参与任何哈希、缓存键或磁盘路径。"
+    },
+    {
+      "field": "BangumiTrackerRecord.BgmSubjectID",
+      "exempt_reason": "bangumi_tracker_records 每用户追番同步状态表的组合主键成员，仅记录远端同步游标，可清空重拉且不影响书库目录或任何缓存键。"
+    },
+    {
+      "field": "ClientConnection.APIKeyID",
+      "exempt_reason": "auth_client_connections 活跃客户端审计表的组合去重键成员，仅用于后台展示最近活跃来源，不参与鉴权校验或派生缓存键。"
+    },
+    {
+      "field": "ClientConnection.AuthKind",
+      "exempt_reason": "auth_client_connections 活跃客户端审计表的组合去重键成员，仅区分 session/basic/api_key 展示标签，不参与派生缓存键。"
+    },
+    {
+      "field": "ClientConnection.ID",
+      "exempt_reason": "auth_client_connections 审计记录表的瞬态主键，可随时清理重建，无下游外键或磁盘缓存路径依赖。"
+    },
+    {
+      "field": "ClientConnection.UserID",
+      "exempt_reason": "auth_client_connections 活跃客户端审计表的组合去重键成员，仅作按用户归类展示维度，不影响核心业务数据或缓存一致性。"
+    },
+    {
+      "field": "DownloadStats.BookID",
+      "exempt_reason": "book_download_stats 下载吞吐遥测表主键（外键级联 books.id），纯统计数据可随时清空重算，不构成任何上游派生缓存盐值。"
+    },
+    {
+      "field": "ExternalIngestLog.IngestID",
+      "exempt_reason": "external_ingest_logs 200 条环形脱敏日志表的请求追踪唯一标识，仅用于后台入库日志展示，无下游派生存储依赖。"
+    },
+    {
+      "field": "ExternalIngestLog.Seq",
+      "exempt_reason": "external_ingest_logs 200 条环形脱敏日志表的自增序号主键，仅用于环形淘汰与分页，无跨层缓存或外键依赖。"
+    },
+    {
+      "field": "Library.Name",
+      "exempt_reason": "仅在 Android SAF 文档根等无基名路径场景用作扫描队列展示根名，未实际参与任何磁盘缓存路径、哈希计算或数据库唯一约束，可随时重命名。"
+    },
+    {
+      "field": "LibrarySchedule.LibraryID",
+      "exempt_reason": "library_schedules 定时任务配置表主键（外键级联 libraries.id），与手动扫库偏好物理隔离且不参与任何哈希或缓存键。"
+    },
+    {
+      "field": "LibrarySweepPref.LibraryID",
+      "exempt_reason": "library_sweep_prefs 手动扫库记住选项表主键（外键级联 libraries.id），仅存界面勾选偏好且可随时重置，不参与任何缓存键。"
+    },
+    {
+      "field": "PipelineRun.ID",
+      "exempt_reason": "pipeline_runs 一键入库流水线历史记录表的瞬态运行主键，仅用于前端状态展示与取消，无派生缓存或磁盘路径依赖。"
+    },
+    {
+      "field": "ScanRun.ID",
+      "exempt_reason": "scan_runs 扫库历史记录表的瞬态运行主键，仅用于扫描进度跟踪与历史清理，不参与任何派生缓存键或外部协议标识。"
+    },
+    {
+      "field": "SeriesMetadata.AlternateTitles",
+      "exempt_reason": "仅因 idx_series_metadata_search 以主键 series_id 作前导列附带 UNIQUE 覆盖索引而触发；alternate_titles_json 本身非业务唯一键且不参与磁盘缓存键。"
+    },
+    {
+      "field": "SeriesMetadata.Title",
+      "exempt_reason": "仅因 idx_series_metadata_search 以主键 series_id 作前导列附带 UNIQUE 覆盖索引而触发；title 本身非业务唯一键，Kobo 同步指纹已由 KoboSeriesMeta.Title 单独入账。"
+    },
+    {
+      "field": "SeriesMetadata.TitleSort",
+      "exempt_reason": "仅因 idx_series_metadata_search 以主键 series_id 作前导列附带 UNIQUE 覆盖索引而触发；title_sort 本身非业务唯一键，不参与任何哈希或磁盘缓存键。"
+    },
+    {
+      "field": "UserBangumiTracker.UserID",
+      "exempt_reason": "user_bangumi_trackers 每用户 Bangumi 追番配置表主键，仅定位单用户追番凭据与开关配置，不参与书架、归档、封面或 Kobo 缓存键。"
+    }
+  ]
+}

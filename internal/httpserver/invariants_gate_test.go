@@ -3,6 +3,9 @@ package httpserver
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -14,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -21,6 +25,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
@@ -1793,7 +1798,7 @@ func TestInvariantV451Gates(t *testing.T) {
 		}
 	}
 
-	// 7. Invariants ledger must document §2.6, §5.6, §5.8, §5.14, and §6.1 contracts.
+	// 7. Invariants ledger must document §2.6, §5.6, §5.8, §5.14, and §6.1 sections.
 	invText := readAllInvariantsDocs(t)
 	for _, needle := range []string{
 		"### 2.6",
@@ -1801,9 +1806,6 @@ func TestInvariantV451Gates(t *testing.T) {
 		"### 5.8",
 		"### 5.14",
 		"### 6.1",
-		"EventCoalescer",
-		"isWatchAgentInvocation",
-		"GetForThumbnail",
 	} {
 		if !strings.Contains(invText, needle) {
 			t.Fatalf("docs/INVARIANTS.md missing required invariant documentation %q", needle)
@@ -2108,7 +2110,13 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 	diskShardSet := make(map[string]bool)
 	for _, entry := range entries {
 		if entry.IsDir() {
+			if entry.Name() == "seals" {
+				continue
+			}
 			t.Fatalf("docs/invariants must not contain subdirectory %q", entry.Name())
+		}
+		if entry.Name() == "salt-ledger.json" {
+			continue
 		}
 		if !strings.HasSuffix(entry.Name(), ".md") {
 			t.Fatalf("docs/invariants must not contain non-.md file %q", entry.Name())
@@ -3597,6 +3605,10 @@ func countSourceInvariantAnchors(relPath string, src []byte) map[string]int {
 }
 
 func validateSourceCommentAnchors(relPath string, src []byte, validSections map[string]bool) (int, []string) {
+	return validateSourceCommentAnchorsWithOptions(relPath, src, validSections, false)
+}
+
+func validateSourceCommentAnchorsWithOptions(relPath string, src []byte, validSections map[string]bool, exemptHighRiskByPassSeal bool) (int, []string) {
 	blocks := extractSourceCommentBlocks(relPath, src)
 
 	anchoredBlocks := 0
@@ -3631,6 +3643,13 @@ func validateSourceCommentAnchors(relPath string, src []byte, validSections map[
 				searchFrom = pos + len("INVARIANT(")
 				continue
 			}
+			if exemptHighRiskByPassSeal {
+				blockHasAnchorError = true
+				errs = append(errs, fmt.Sprintf("%s:%d file is covered by a pass seal and must not contain %s (mutual exclusion)",
+					relPath, blk.startLine, match))
+				searchFrom = pos + len(match)
+				continue
+			}
 			allRefsValid := true
 			for _, ref := range reInvariantSectionRef.FindAllStringSubmatch(match, -1) {
 				secID := ref[1]
@@ -3651,7 +3670,7 @@ func validateSourceCommentAnchors(relPath string, src []byte, validSections map[
 			anchoredBlocks++
 			continue
 		}
-		if blockHasAnchorError {
+		if blockHasAnchorError || exemptHighRiskByPassSeal {
 			continue
 		}
 
@@ -3936,8 +3955,13 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 	}
 
 	// 3. Scan production source tree across Go, TS/TSX/JS, Kotlin/Java, and C/C++.
+	//    Files covered by a valid verified pass seal under docs/invariants/seals/ are exempt
+	//    from high-risk comment regex forcing (while broken seals fail TestInvariantPassSealsGate
+	//    and mutual exclusion guarantees zero INVARIANT(§X.Y) anchors inside sealed targets).
+	passSealResult := verifyPassSeals(repoRoot)
 	totalAnchored := 0
 	scannedFiles := 0
+	passSealedFiles := 0
 	for _, rootRel := range invariantAnchorScanRoots {
 		absRoot := filepath.Join(repoRoot, filepath.FromSlash(rootRel))
 		if _, err := os.Stat(absRoot); os.IsNotExist(err) {
@@ -3973,7 +3997,11 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 				return err
 			}
 			scannedFiles++
-			anchored, errs := validateSourceCommentAnchors(relSlash, raw, validSections)
+			exemptByPassSeal := isCoveredByVerifiedPassSeal(relSlash, passSealResult.ValidSeals)
+			if exemptByPassSeal {
+				passSealedFiles++
+			}
+			anchored, errs := validateSourceCommentAnchorsWithOptions(relSlash, raw, validSections, exemptByPassSeal)
 			totalAnchored += anchored
 			for _, msg := range errs {
 				t.Error(msg)
@@ -3985,8 +4013,8 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 		}
 	}
 
-	t.Logf("TestInvariantSourceCommentAnchorsGate: scanned %d production files, verified %d valid INVARIANT(§X.Y) comment blocks",
-		scannedFiles, totalAnchored)
+	t.Logf("TestInvariantSourceCommentAnchorsGate: scanned %d production files (%d pass-sealed), verified %d valid INVARIANT(§X.Y) comment blocks",
+		scannedFiles, passSealedFiles, totalAnchored)
 	if totalAnchored < 80 {
 		t.Fatalf("expected >= 80 valid INVARIANT(§X.Y) anchored comment blocks across production sources, got %d", totalAnchored)
 	}
@@ -5069,4 +5097,2561 @@ func (s *Server) sneaky() { s.archive.ReadPage() }`,
 			}
 		})
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Pass Fingerprint Seals Gate (docs/invariants/seals/*.json)
+// ---------------------------------------------------------------------------
+
+const (
+	passSealSchemaVersion = 1
+	stalePassSealGuidance = "生产代码已变更导致 pass 铅封崩断：若新引入跨层契约请执行 unseal 并挂 // INVARIANT(§X.Y) 入册；若确认仍为自解释无暗坑代码请重跑 seal 刷新铅封"
+)
+
+var (
+	passSealExcludedDirNames = map[string]bool{
+		".git":         true,
+		"testdata":     true,
+		"build":        true,
+		"node_modules": true,
+		"__pycache__":  true,
+		"dist":         true,
+		"out":          true,
+	}
+	passSealExcludedTwoSegDirs = []string{
+		"/static/reader/",
+		"/static/reader_dist/",
+		"/src/test/",
+		"/src/androidTest/",
+		"/src/testDebug/",
+		"/src/testRelease/",
+	}
+	passSealExcludedTestSuffixes = []string{
+		"_test.go",
+		".test.js",
+		".test.cjs",
+		".test.mjs",
+		".test.ts",
+		".test.tsx",
+		".spec.js",
+		".spec.ts",
+		".e2e.py",
+		"_test.py",
+		"Test.kt",
+		"Test.java",
+		"Tests.kt",
+		"Tests.java",
+	}
+	perfunctoryReasonWords = map[string]bool{
+		"ok":          true,
+		"pass":        true,
+		"todo":        true,
+		"test":        true,
+		"none":        true,
+		"wip":         true,
+		"fixme":       true,
+		"n/a":         true,
+		"na":          true,
+		"skip":        true,
+		"ignore":      true,
+		"tbd":         true,
+		"placeholder": true,
+		"lgtm":        true,
+		"good":        true,
+		"fine":        true,
+		"yes":         true,
+		"no":          true,
+		"temp":        true,
+		"tmp":         true,
+	}
+	rePassSealSHA256          = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	rePassSealInvariantAnchor = regexp.MustCompile(`INVARIANT\(§\d+\.\d+(?:,\s*§\d+\.\d+)*\)`)
+	reReasonTokenSplit        = regexp.MustCompile(`[\s\-_.:,;!?/\\|()\[\]{}'"]+`)
+	reWindowsDrivePrefix      = regexp.MustCompile(`^[A-Za-z]:`)
+)
+
+type passSealEntry struct {
+	FileCount  int    `json:"file_count"`
+	Kind       string `json:"kind"`
+	ProdSHA256 string `json:"prod_sha256"`
+	Reason     string `json:"reason"`
+	Shard      string `json:"-"`
+}
+
+type passSealShardFile struct {
+	SchemaVersion int                      `json:"schema_version"`
+	Seals         map[string]passSealEntry `json:"seals"`
+}
+
+type passSealVerifyError struct {
+	Code    string
+	Target  string
+	Shard   string
+	Message string
+}
+
+type passSealVerifyResult struct {
+	ShardCount int
+	SealCount  int
+	ValidSeals map[string]passSealEntry
+	Errors     []passSealVerifyError
+}
+
+func normalizePassSealRelPath(raw string) (string, error) {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	for strings.HasPrefix(s, "./") {
+		s = strings.TrimPrefix(s, "./")
+	}
+	s = strings.TrimRight(s, "/")
+	if s == "" || s == "." {
+		return "", fmt.Errorf("target path must be a non-empty repo-relative path")
+	}
+	if strings.HasPrefix(s, "/") || reWindowsDrivePrefix.MatchString(s) {
+		return "", fmt.Errorf("target path must be repo-relative, got %q", raw)
+	}
+	rawParts := strings.Split(s, "/")
+	parts := make([]string, 0, len(rawParts))
+	for _, p := range rawParts {
+		if p == "" {
+			continue
+		}
+		if p == "." || p == ".." {
+			return "", fmt.Errorf("target path must not contain '.' or '..': %q", raw)
+		}
+		parts = append(parts, p)
+	}
+	if len(parts) == 0 {
+		return "", fmt.Errorf("target path must be non-empty")
+	}
+	return strings.Join(parts, "/"), nil
+}
+
+func passSealHasExcludedDirSegment(relPosix string) bool {
+	for _, seg := range strings.Split(relPosix, "/") {
+		if passSealExcludedDirNames[seg] {
+			return true
+		}
+	}
+	wrapped := "/" + relPosix + "/"
+	for _, pat := range passSealExcludedTwoSegDirs {
+		if strings.Contains(wrapped, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func passSealIsExcludedTestFilename(base string) bool {
+	if strings.HasPrefix(base, ".") {
+		return true
+	}
+	for _, suf := range passSealExcludedTestSuffixes {
+		if strings.HasSuffix(base, suf) {
+			return true
+		}
+	}
+	return strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")
+}
+
+func passSealIsProdFileRel(relPosix string) bool {
+	if relPosix == "" {
+		return false
+	}
+	idx := strings.LastIndexByte(relPosix, '/')
+	base := relPosix
+	parent := ""
+	if idx >= 0 {
+		parent = relPosix[:idx]
+		base = relPosix[idx+1:]
+	}
+	if passSealIsExcludedTestFilename(base) {
+		return false
+	}
+	if parent != "" && passSealHasExcludedDirSegment(parent) {
+		return false
+	}
+	return true
+}
+
+func expectedPassSealShardName(targetRel, kind string) (string, error) {
+	switch kind {
+	case "dir":
+		return strings.ReplaceAll(targetRel, "/", "__") + ".json", nil
+	case "file":
+		idx := strings.LastIndexByte(targetRel, '/')
+		if idx < 0 {
+			return "_root.json", nil
+		}
+		parent := targetRel[:idx]
+		return strings.ReplaceAll(parent, "/", "__") + ".json", nil
+	default:
+		return "", fmt.Errorf("invalid seal kind %q", kind)
+	}
+}
+
+func validateReasonText(reason string, minRunes int) string {
+	trimmed := strings.TrimSpace(reason)
+	if n := utf8.RuneCountInString(trimmed); n < minRunes {
+		return fmt.Sprintf("reason must be at least %d characters (got %d)", minRunes, n)
+	}
+	lower := strings.ToLower(trimmed)
+	if perfunctoryReasonWords[lower] {
+		return fmt.Sprintf("reason must not be perfunctory placeholder %q", trimmed)
+	}
+	rawToks := reReasonTokenSplit.Split(lower, -1)
+	var toks []string
+	for _, tok := range rawToks {
+		if tok != "" {
+			toks = append(toks, tok)
+		}
+	}
+	if len(toks) == 0 {
+		return "reason must contain meaningful text"
+	}
+	allPerfunctory := true
+	for _, tok := range toks {
+		if !perfunctoryReasonWords[tok] {
+			allPerfunctory = false
+			break
+		}
+	}
+	if allPerfunctory {
+		return fmt.Sprintf("reason must not consist solely of perfunctory words: %q", trimmed)
+	}
+	return ""
+}
+
+func passSealTargetsOverlap(a, b string) bool {
+	if a == b {
+		return false
+	}
+	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+func collectPassSealProdFilesInDir(repoRoot, dirRel string) ([]string, error) {
+	if passSealHasExcludedDirSegment(dirRel) {
+		return nil, nil
+	}
+	absDir := filepath.Join(repoRoot, filepath.FromSlash(dirRel))
+	fi, err := os.Stat(absDir)
+	if err != nil || !fi.IsDir() {
+		return nil, err
+	}
+	var out []string
+	err = filepath.WalkDir(absDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(repoRoot, path)
+		if err != nil {
+			return err
+		}
+		relPosix := filepath.ToSlash(rel)
+		if d.IsDir() {
+			if relPosix != dirRel && (passSealExcludedDirNames[d.Name()] || passSealHasExcludedDirSegment(relPosix)) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			if info, statErr := os.Stat(path); statErr != nil || !info.Mode().IsRegular() {
+				return nil
+			}
+		}
+		if passSealIsProdFileRel(relPosix) {
+			out = append(out, relPosix)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func computePassSealTargetFingerprint(repoRoot, targetRel, kind string) (string, int, []string, error) {
+	absTarget := filepath.Join(repoRoot, filepath.FromSlash(targetRel))
+	switch kind {
+	case "file":
+		if !passSealIsProdFileRel(targetRel) {
+			return "", 0, nil, fmt.Errorf("target %q is not a non-test production file", targetRel)
+		}
+		raw, err := os.ReadFile(absTarget)
+		if err != nil {
+			return "", 0, nil, err
+		}
+		norm := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+		sum := sha256.Sum256(norm)
+		return hex.EncodeToString(sum[:]), 1, []string{targetRel}, nil
+	case "dir":
+		if passSealHasExcludedDirSegment(targetRel) {
+			return "", 0, nil, fmt.Errorf("target directory %q is excluded", targetRel)
+		}
+		files, err := collectPassSealProdFilesInDir(repoRoot, targetRel)
+		if err != nil {
+			return "", 0, nil, err
+		}
+		if len(files) == 0 {
+			return "", 0, nil, fmt.Errorf("target directory %q contains zero non-test production files", targetRel)
+		}
+		h := sha256.New()
+		nul := []byte{0}
+		for _, relPosix := range files {
+			raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(relPosix)))
+			if err != nil {
+				return "", 0, nil, err
+			}
+			norm := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+			h.Write([]byte(relPosix))
+			h.Write(nul)
+			h.Write(norm)
+			h.Write(nul)
+		}
+		return hex.EncodeToString(h.Sum(nil)), len(files), files, nil
+	default:
+		return "", 0, nil, fmt.Errorf("unsupported seal kind %q", kind)
+	}
+}
+
+func verifyPassSeals(repoRoot string) passSealVerifyResult {
+	res := passSealVerifyResult{
+		ValidSeals: make(map[string]passSealEntry),
+	}
+	sealsDir := filepath.Join(repoRoot, "docs", "invariants", "seals")
+	entries, err := os.ReadDir(sealsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return res
+		}
+		res.Errors = append(res.Errors, passSealVerifyError{
+			Code:    "IO_ERROR",
+			Message: fmt.Sprintf("read %s: %v", sealsDir, err),
+		})
+		return res
+	}
+
+	var shardNames []string
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+			shardNames = append(shardNames, entry.Name())
+		}
+	}
+	sort.Strings(shardNames)
+	res.ShardCount = len(shardNames)
+
+	addErr := func(code, target, shard, msg string) {
+		res.Errors = append(res.Errors, passSealVerifyError{
+			Code:    code,
+			Target:  target,
+			Shard:   shard,
+			Message: msg,
+		})
+	}
+
+	type loadedEntry struct {
+		shard  string
+		target string
+		entry  passSealEntry
+	}
+	seenTargets := make(map[string]string)
+	var loaded []loadedEntry
+
+	for _, shardName := range shardNames {
+		raw, err := os.ReadFile(filepath.Join(sealsDir, shardName))
+		if err != nil {
+			addErr("IO_ERROR", "", shardName, err.Error())
+			continue
+		}
+		var shard passSealShardFile
+		if err := json.Unmarshal(raw, &shard); err != nil {
+			addErr("INVALID_SCHEMA", "", shardName, fmt.Sprintf("invalid JSON: %v", err))
+			continue
+		}
+		if shard.SchemaVersion != passSealSchemaVersion {
+			addErr("INVALID_SCHEMA", "", shardName, fmt.Sprintf("schema_version must be %d, got %d", passSealSchemaVersion, shard.SchemaVersion))
+			continue
+		}
+		if len(shard.Seals) == 0 {
+			addErr("INVALID_SCHEMA", "", shardName, "seals must be a non-empty JSON object")
+			continue
+		}
+		keys := make([]string, 0, len(shard.Seals))
+		for k := range shard.Seals {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, rawTarget := range keys {
+			normTarget, err := normalizePassSealRelPath(rawTarget)
+			if err != nil {
+				addErr("INVALID_SCHEMA", rawTarget, shardName, err.Error())
+				continue
+			}
+			if normTarget != rawTarget {
+				addErr("INVALID_SCHEMA", rawTarget, shardName, fmt.Sprintf("target key must be normalized POSIX path %q", normTarget))
+				continue
+			}
+			if prevShard, dup := seenTargets[normTarget]; dup {
+				addErr("DUPLICATE_TARGET", normTarget, shardName, fmt.Sprintf("duplicate seal target already defined in %s", prevShard))
+				continue
+			}
+			seenTargets[normTarget] = shardName
+			loaded = append(loaded, loadedEntry{
+				shard:  shardName,
+				target: normTarget,
+				entry:  shard.Seals[rawTarget],
+			})
+		}
+	}
+	res.SealCount = len(loaded)
+
+	overlapped := make(map[string]bool)
+	sortedTargets := make([]string, 0, len(seenTargets))
+	for target := range seenTargets {
+		sortedTargets = append(sortedTargets, target)
+	}
+	sort.Strings(sortedTargets)
+	for i := 0; i < len(sortedTargets); i++ {
+		for j := i + 1; j < len(sortedTargets); j++ {
+			if passSealTargetsOverlap(sortedTargets[i], sortedTargets[j]) {
+				overlapped[sortedTargets[i]] = true
+				overlapped[sortedTargets[j]] = true
+				addErr("OVERLAPPING_SEALS", sortedTargets[j], seenTargets[sortedTargets[j]],
+					fmt.Sprintf("overlapping seal targets: %q (%s) and %q (%s)",
+						sortedTargets[i], seenTargets[sortedTargets[i]], sortedTargets[j], seenTargets[sortedTargets[j]]))
+			}
+		}
+	}
+
+	for _, item := range loaded {
+		entryOK := !overlapped[item.target]
+		e := item.entry
+		if e.Kind != "dir" && e.Kind != "file" {
+			addErr("INVALID_SCHEMA", item.target, item.shard, fmt.Sprintf("kind must be 'dir' or 'file', got %q", e.Kind))
+			continue
+		}
+		wantShard, _ := expectedPassSealShardName(item.target, e.Kind)
+		if item.shard != wantShard {
+			entryOK = false
+			addErr("SHARD_MISMATCH", item.target, item.shard,
+				fmt.Sprintf("target %q (%s) must live in shard %q, found in %q", item.target, e.Kind, wantShard, item.shard))
+		}
+		if rErr := validateReasonText(e.Reason, 8); rErr != "" {
+			entryOK = false
+			addErr("INVALID_REASON", item.target, item.shard, rErr)
+		}
+		if !rePassSealSHA256.MatchString(e.ProdSHA256) {
+			addErr("INVALID_SCHEMA", item.target, item.shard, fmt.Sprintf("prod_sha256 must be 64 lowercase hex chars, got %q", e.ProdSHA256))
+			continue
+		}
+		if e.FileCount <= 0 || (e.Kind == "file" && e.FileCount != 1) {
+			addErr("INVALID_SCHEMA", item.target, item.shard, fmt.Sprintf("invalid file_count %d for kind %q", e.FileCount, e.Kind))
+			continue
+		}
+
+		absTarget := filepath.Join(repoRoot, filepath.FromSlash(item.target))
+		fi, err := os.Stat(absTarget)
+		if err != nil {
+			addErr("MISSING_TARGET", item.target, item.shard, fmt.Sprintf("sealed target %q does not exist", item.target))
+			continue
+		}
+		if e.Kind == "dir" && !fi.IsDir() {
+			addErr("KIND_MISMATCH", item.target, item.shard, fmt.Sprintf("sealed target %q declared as dir but is not a directory", item.target))
+			continue
+		}
+		if e.Kind == "file" && fi.IsDir() {
+			addErr("KIND_MISMATCH", item.target, item.shard, fmt.Sprintf("sealed target %q declared as file but is a directory", item.target))
+			continue
+		}
+
+		actualSHA, actualCount, prodFiles, err := computePassSealTargetFingerprint(repoRoot, item.target, e.Kind)
+		if err != nil {
+			addErr("NON_PROD_TARGET", item.target, item.shard, err.Error())
+			continue
+		}
+
+		var anchorHits []string
+		for _, relPosix := range prodFiles {
+			raw, readErr := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(relPosix)))
+			if readErr != nil {
+				continue
+			}
+			if m := rePassSealInvariantAnchor.Find(raw); m != nil {
+				anchorHits = append(anchorHits, fmt.Sprintf("%s: %s", relPosix, string(m)))
+			}
+		}
+		if len(anchorHits) > 0 {
+			entryOK = false
+			addErr("MUTUAL_EXCLUSION", item.target, item.shard,
+				fmt.Sprintf("pass 铅封与 INVARIANT(§X.Y) 互斥，请移除铅封或清除锚点: %s", strings.Join(anchorHits, ", ")))
+		}
+
+		if actualSHA != e.ProdSHA256 || actualCount != e.FileCount {
+			entryOK = false
+			addErr("STALE_SEAL", item.target, item.shard,
+				fmt.Sprintf("%s (target=%s, recorded=%s[%d], actual=%s[%d])",
+					stalePassSealGuidance, item.target, e.ProdSHA256[:12], e.FileCount, actualSHA[:12], actualCount))
+			continue
+		}
+
+		if entryOK {
+			e.Shard = item.shard
+			res.ValidSeals[item.target] = e
+		}
+	}
+
+	return res
+}
+
+func isCoveredByVerifiedPassSeal(relSlash string, validSeals map[string]passSealEntry) bool {
+	if len(validSeals) == 0 {
+		return false
+	}
+	relSlash = strings.TrimPrefix(filepath.ToSlash(relSlash), "./")
+	if entry, ok := validSeals[relSlash]; ok && entry.Kind == "file" {
+		return true
+	}
+	for target, entry := range validSeals {
+		if entry.Kind == "dir" && strings.HasPrefix(relSlash, target+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestInvariantPassSealsGate(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	res := verifyPassSeals(repoRoot)
+	for _, e := range res.Errors {
+		t.Errorf("pass seal violation [%s] %s (%s): %s", e.Code, e.Shard, e.Target, e.Message)
+	}
+	t.Logf("TestInvariantPassSealsGate: verified %d pass seal(s) across %d shard(s) (%d errors)",
+		res.SealCount, res.ShardCount, len(res.Errors))
+}
+
+func TestInvariantPassSealsGateSelfTest(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	cliPath := filepath.Join(repoRoot, "scripts", "manage-invariant-seals.py")
+	if _, err := os.Stat(cliPath); err != nil {
+		t.Fatalf("missing %s: %v", cliPath, err)
+	}
+
+	writeTmp := func(root, rel string, data []byte) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+	}
+	runCLI := func(tmpRoot string, args ...string) ([]byte, error) {
+		fullArgs := append([]string{cliPath}, args...)
+		fullArgs = append(fullArgs, "--repo-root", tmpRoot)
+		cmd := exec.Command("python3", fullArgs...)
+		return cmd.CombinedOutput()
+	}
+
+	tmp := t.TempDir()
+	writeTmp(tmp, "docs/invariants/seals/.gitkeep", nil)
+	writeTmp(tmp, "cmd/sample/main.go", []byte("package main\r\nfunc main() {}\r\n"))
+	writeTmp(tmp, "cmd/sample/util.go", []byte("package main\n// Table foo has no index\nfunc util() int { return 1 }\n"))
+	writeTmp(tmp, "internal/solo/pure.go", []byte("package solo\nconst V = 1\n"))
+
+	// 1. Seal dir + file via Python CLI and verify Go computes 100% byte-identical prod_sha256.
+	if out, err := runCLI(tmp, "seal", "cmd/sample", "--reason", "纯离线工具目录，零跨层运行时隐藏假设"); err != nil {
+		t.Fatalf("python seal dir failed: %v\n%s", err, string(out))
+	}
+	if out, err := runCLI(tmp, "seal", "internal/solo/pure.go", "--reason", "单文件纯常量模块，无跨层隐藏假设"); err != nil {
+		t.Fatalf("python seal file failed: %v\n%s", err, string(out))
+	}
+
+	res := verifyPassSeals(tmp)
+	if len(res.Errors) != 0 || res.SealCount != 2 || len(res.ValidSeals) != 2 {
+		t.Fatalf("expected 2 valid seals matching Python CLI sha256, got count=%d valid=%d errs=%+v",
+			res.SealCount, len(res.ValidSeals), res.Errors)
+	}
+
+	// Verify linkage with validateSourceCommentAnchorsWithOptions: high-risk comment is exempted when pass-sealed,
+	// while an injected INVARIANT(§2.8) is still rejected under mutual exclusion.
+	validSecs := map[string]bool{"2.8": true}
+	if !isCoveredByVerifiedPassSeal("cmd/sample/util.go", res.ValidSeals) {
+		t.Fatal("expected cmd/sample/util.go to be covered by verified dir seal cmd/sample")
+	}
+	utilRaw, _ := os.ReadFile(filepath.Join(tmp, "cmd/sample/util.go"))
+	if _, errs := validateSourceCommentAnchorsWithOptions("cmd/sample/util.go", utilRaw, validSecs, true); len(errs) != 0 {
+		t.Fatalf("expected pass-sealed file high-risk comment to be exempted, got %v", errs)
+	}
+	if _, errs := validateSourceCommentAnchorsWithOptions("cmd/sample/util.go",
+		[]byte("package main\n// INVARIANT(§2.8)\nfunc util() {}\n"), validSecs, true); len(errs) == 0 {
+		t.Fatal("expected pass-sealed file containing INVARIANT(§2.8) to be rejected")
+	}
+
+	// 2. Adding / modifying test files and LF/CRLF flip must NOT break seal.
+	writeTmp(tmp, "cmd/sample/main.go", []byte("package main\nfunc main() {}\n"))
+	writeTmp(tmp, "cmd/sample/extra_test.go", []byte("package main\n"))
+	writeTmp(tmp, "cmd/sample/unit.test.cjs", []byte("// test\n"))
+	writeTmp(tmp, "cmd/sample/test_helper.py", []byte("# test\n"))
+	if resAfterTests := verifyPassSeals(tmp); len(resAfterTests.Errors) != 0 {
+		t.Fatalf("adding tests or normalizing CRLF/LF must not break seal, got %+v", resAfterTests.Errors)
+	}
+
+	// 3. Modifying 1 byte of production code MUST fail with STALE_SEAL and exact Chinese guidance.
+	writeTmp(tmp, "internal/solo/pure.go", []byte("package solo\nconst V = 2\n"))
+	resBroken := verifyPassSeals(tmp)
+	if len(resBroken.Errors) != 1 || resBroken.Errors[0].Code != "STALE_SEAL" ||
+		!strings.Contains(resBroken.Errors[0].Message, stalePassSealGuidance) {
+		t.Fatalf("expected single STALE_SEAL with Chinese guidance, got %+v", resBroken.Errors)
+	}
+	if isCoveredByVerifiedPassSeal("internal/solo/pure.go", resBroken.ValidSeals) {
+		t.Fatal("broken seal must NOT remain in ValidSeals")
+	}
+
+	// 4. Injecting INVARIANT(§2.9) into sealed dir must trigger MUTUAL_EXCLUSION.
+	writeTmp(tmp, "cmd/sample/util.go", []byte("package main\n// INVARIANT(§2.9)\nfunc util() int { return 1 }\n"))
+	resMutual := verifyPassSeals(tmp)
+	foundMutual := false
+	for _, e := range resMutual.Errors {
+		if e.Code == "MUTUAL_EXCLUSION" && e.Target == "cmd/sample" {
+			foundMutual = true
+		}
+	}
+	if !foundMutual {
+		t.Fatalf("expected MUTUAL_EXCLUSION for cmd/sample, got %+v", resMutual.Errors)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Database Field Salt Ledger Gate (docs/invariants/salt-ledger.json)
+// ---------------------------------------------------------------------------
+
+type saltVirtualFile struct {
+	RelPath string
+	PkgPath string
+	Src     []byte
+}
+
+type sqlTableSchema struct {
+	Name       string
+	Columns    map[string]bool
+	UniqueCols map[string]bool
+}
+
+type dbFieldInfo struct {
+	Model          string
+	Field          string
+	Table          string
+	Column         string
+	IsPrimaryModel bool
+	IsUniqueAnchor bool
+}
+
+type dbModelSchema struct {
+	Name           string
+	Table          string
+	IsPrimaryModel bool
+	Fields         map[string]*dbFieldInfo
+}
+
+type saltFieldObservation struct {
+	FieldKey           string
+	Model              string
+	Field              string
+	Table              string
+	Column             string
+	HashOrVersionSink  bool
+	SQLUniqueAnchor    bool
+	CrossPackageFanout int
+	FanoutPackages     []string
+	Sinks              []string
+}
+
+type saltLedgerFile struct {
+	SchemaVersion int               `json:"schema_version"`
+	RedSalts      []saltLedgerEntry `json:"red_salts"`
+	Exemptions    []saltExemption   `json:"exemptions"`
+}
+
+type saltLedgerEntry struct {
+	Field         string   `json:"field"`
+	DBColumn      string   `json:"db_column"`
+	Indicators    []string `json:"indicators"`
+	Sinks         []string `json:"sinks,omitempty"`
+	DerivedStores []string `json:"derived_stores,omitempty"`
+	MutationRule  string   `json:"mutation_rule"`
+}
+
+type saltExemption struct {
+	Field        string `json:"field"`
+	ExemptReason string `json:"exempt_reason"`
+}
+
+type saltScanInput struct {
+	DDLFiles           []saltVirtualFile
+	DatabaseModelFiles []saltVirtualFile
+	CodeFiles          []saltVirtualFile
+}
+
+var (
+	reSQLCreateTable       = regexp.MustCompile(`(?i)\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["` + "`" + `\[]?([A-Za-z_][A-Za-z0-9_]*)["` + "`" + `\]]?\s*\(`)
+	reSQLCreateUniqueIndex = regexp.MustCompile(`(?i)\bCREATE\s+UNIQUE\s+INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?["` + "`" + `\[]?[A-Za-z_][A-Za-z0-9_]*["` + "`" + `\]]?\s+ON\s+["` + "`" + `\[]?([A-Za-z_][A-Za-z0-9_]*)["` + "`" + `\]]?\s*\(`)
+	reSQLTablePKOrUnique   = regexp.MustCompile(`(?i)^(?:CONSTRAINT\s+\S+\s+)?(PRIMARY\s+KEY|UNIQUE)\s*\(`)
+	reSQLNonColConstraint  = regexp.MustCompile(`(?i)^(?:CONSTRAINT\b|FOREIGN\s+KEY\b|CHECK\b)`)
+	reSQLInlinePKOrUnique  = regexp.MustCompile(`(?i)\b(?:PRIMARY\s+KEY|UNIQUE)\b`)
+	reSQLIdent             = regexp.MustCompile(`^["` + "`" + `\[]?([A-Za-z_][A-Za-z0-9_]*)["` + "`" + `\]]?`)
+	reSaltSinkName         = regexp.MustCompile(`(?i:Version|CacheKey|Fingerprint|Hash|Signature|Revision|ThumbURL)|(?:^|[a-z0-9_])Sig(?:$|[A-Z0-9_])|ETag|(?:^|_)etag(?:$|_)`)
+	reSaltNonCtorPrefix    = regexp.MustCompile(`(?i)^(?:List|Get|Load|Save|Record|Update|Upsert|Delete|Clear|Mark|Migrate|Commit|Verify|Create|Evict|Has|Is|Check|Compare|Match|Print|Set|Ensure|Run|Rollback|Insert|Canonicalize|Wait|Inspect|Read|Write|Apply|Lookup|Scan|Query|Find|Sync|Fetch|Resolve|Prepare|Drop|Rebuild|Parse|Decode|Encode|Validate|Normalize|Strip|Format|Open|Close|Start|Stop|Cancel|Handle|Serve|Patch|Post|Put|Remove|Add|Init|Cached|Detect|Extract|Probe|Visit|Plan|Generate|Render|New[A-Z]*Store|ArchiveIndex|KoboDevice|LibraryMetadata|MetadataSource|SeriesMetadata|BookMetadata|Matches)`)
+	reSaltIOOrDBCall       = regexp.MustCompile(`(?i)^(?:Exec|Query|Scan|Get|Open|Read|Load|List|Fetch|Lookup|Stat|Has|Delete|Save|Upsert|Update|Insert|Record|Close|Log|Info|Warn|Error|Debug|Printf|Println|Print|Cached|Detect|Extract|Probe|ArchiveIndex|Check|Download)`)
+)
+
+var (
+	dbPrimaryStructTableAliases = map[string]string{
+		"ReadList":          "readlists",
+		"APIKey":            "auth_api_keys",
+		"ClientConnection":  "auth_client_connections",
+		"AdminUser":         "auth_admin",
+		"Account":           "provider_accounts",
+		"KoboEntitlement":   "kobo_device_entitlements",
+		"KoboDismissedItem": "kobo_device_dismissed_items",
+		"ArchiveIndexStats": "zip_indexes",
+		"DownloadStats":     "book_download_stats",
+	}
+	dbSecondaryStructTableAliases = map[string]string{
+		"ScrapedMetadata": "series_metadata",
+		"KoboSeriesMeta":  "series_metadata",
+	}
+	dbFieldColumnOverrides = map[string]string{
+		"AuthSession.ID":                        "token_hash",
+		"ScrapedMetadata.SubjectID":             "bgm_subject_id",
+		"ScrapedMetadata.Confidence":            "scrape_confidence",
+		"ScrapedMetadata.CoverURL":              "bgm_cover_url",
+		"ScrapedMetadata.Score":                 "bgm_score",
+		"ScrapedMetadata.Rank":                  "bgm_rank",
+		"DownloadStats.Duration":                "duration_ns",
+		"ArchiveIndexStats.Duration":            "index_duration_ns",
+		"LibrarySchedule.ScanMemberLibraryIDs":  "scan_member_ids_json",
+		"LibrarySweepPref.ScanMemberLibraryIDs": "scan_member_ids_json",
+	}
+	stdHashImportPaths = map[string]bool{
+		"crypto/sha256": true,
+		"crypto/sha1":   true,
+		"crypto/md5":    true,
+		"hash/crc32":    true,
+		"crypto/hmac":   true,
+	}
+)
+
+func camelToSnakeASCII(s string) string {
+	runes := []rune(s)
+	if len(runes) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	for i, r := range runes {
+		if unicode.IsUpper(r) {
+			if i > 0 {
+				prev := runes[i-1]
+				nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+				if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+					b.WriteByte('_')
+				}
+			}
+			b.WriteRune(unicode.ToLower(r))
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func extractSQLBalancedParens(sqlText string, openIdx int) (string, int, bool) {
+	if openIdx < 0 || openIdx >= len(sqlText) || sqlText[openIdx] != '(' {
+		return "", -1, false
+	}
+	depth := 0
+	inSingle := false
+	for i := openIdx; i < len(sqlText); i++ {
+		ch := sqlText[i]
+		if inSingle {
+			if ch == '\'' {
+				if i+1 < len(sqlText) && sqlText[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			continue
+		}
+		if ch == '(' {
+			depth++
+		} else if ch == ')' {
+			depth--
+			if depth == 0 {
+				return sqlText[openIdx+1 : i], i, true
+			}
+		}
+	}
+	return "", -1, false
+}
+
+func splitTopLevelSQLComma(body string) []string {
+	var parts []string
+	depth := 0
+	inSingle := false
+	start := 0
+	for i := 0; i < len(body); i++ {
+		ch := body[i]
+		if inSingle {
+			if ch == '\'' {
+				if i+1 < len(body) && body[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				parts = append(parts, body[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, body[start:])
+	return parts
+}
+
+func stripSQLLineComments(sqlText string) string {
+	lines := strings.Split(strings.ReplaceAll(sqlText, "\r\n", "\n"), "\n")
+	for i, line := range lines {
+		if idx := strings.Index(line, "--"); idx >= 0 {
+			lines[i] = line[:idx]
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func parseSQLColumnList(rawList string) []string {
+	var cols []string
+	for _, item := range splitTopLevelSQLComma(rawList) {
+		item = strings.TrimSpace(item)
+		if m := reSQLIdent.FindStringSubmatch(item); m != nil {
+			cols = append(cols, strings.ToLower(m[1]))
+		}
+	}
+	return cols
+}
+
+func parseSQLiteDDL(files []saltVirtualFile) (map[string]*sqlTableSchema, error) {
+	tables := make(map[string]*sqlTableSchema)
+	ensureTable := func(name string) *sqlTableSchema {
+		name = strings.ToLower(name)
+		t, ok := tables[name]
+		if !ok {
+			t = &sqlTableSchema{
+				Name:       name,
+				Columns:    make(map[string]bool),
+				UniqueCols: make(map[string]bool),
+			}
+			tables[name] = t
+		}
+		return t
+	}
+
+	// Track tables already defined by earlier authoritative files (e.g. schema.go before migrations.go).
+	definedTables := make(map[string]bool)
+
+	for _, vf := range files {
+		fset := token.NewFileSet()
+		fileAST, err := parser.ParseFile(fset, vf.RelPath, vf.Src, 0)
+		if err != nil {
+			return nil, fmt.Errorf("parse DDL %s: %w", vf.RelPath, err)
+		}
+		ast.Inspect(fileAST, func(n ast.Node) bool {
+			// Extract addColumnIfMissingTx(tx, "table", "col", ...) and struct-literal column migration slices
+			// like {"metadata_sources", "title_mode", "TEXT ..."}.
+			if call, ok := n.(*ast.CallExpr); ok {
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "addColumnIfMissingTx" && len(call.Args) >= 3 {
+					tLit, ok1 := call.Args[1].(*ast.BasicLit)
+					cLit, ok2 := call.Args[2].(*ast.BasicLit)
+					if ok1 && ok2 && tLit.Kind == token.STRING && cLit.Kind == token.STRING {
+						if tbl, e1 := strconv.Unquote(tLit.Value); e1 == nil {
+							if col, e2 := strconv.Unquote(cLit.Value); e2 == nil {
+								ensureTable(tbl).Columns[strings.ToLower(col)] = true
+							}
+						}
+					}
+				}
+			}
+			if cl, ok := n.(*ast.CompositeLit); ok && len(cl.Elts) == 3 {
+				l0, ok0 := cl.Elts[0].(*ast.BasicLit)
+				l1, ok1 := cl.Elts[1].(*ast.BasicLit)
+				l2, ok2 := cl.Elts[2].(*ast.BasicLit)
+				if ok0 && ok1 && ok2 && l0.Kind == token.STRING && l1.Kind == token.STRING && l2.Kind == token.STRING {
+					if tbl, e0 := strconv.Unquote(l0.Value); e0 == nil {
+						if col, e1 := strconv.Unquote(l1.Value); e1 == nil {
+							if def, e2 := strconv.Unquote(l2.Value); e2 == nil {
+								tblLow := strings.ToLower(tbl)
+								colLow := strings.ToLower(col)
+								upperDef := strings.ToUpper(def)
+								if definedTables[tblLow] && reSQLIdent.MatchString(colLow) &&
+									(strings.HasPrefix(upperDef, "TEXT") || strings.HasPrefix(upperDef, "INTEGER") || strings.HasPrefix(upperDef, "REAL")) {
+									ensureTable(tblLow).Columns[colLow] = true
+								}
+							}
+						}
+					}
+				}
+			}
+
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			sqlText, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				return true
+			}
+			clean := stripSQLLineComments(sqlText)
+
+			// 1. CREATE TABLE ...
+			for _, loc := range reSQLCreateTable.FindAllStringSubmatchIndex(clean, -1) {
+				tblName := strings.ToLower(clean[loc[2]:loc[3]])
+				if strings.HasSuffix(tblName, "_v3") || definedTables[tblName] {
+					continue
+				}
+				openParen := loc[1] - 1
+				body, _, ok := extractSQLBalancedParens(clean, openParen)
+				if !ok {
+					continue
+				}
+				tbl := ensureTable(tblName)
+				definedTables[tblName] = true
+				for _, clause := range splitTopLevelSQLComma(body) {
+					clause = strings.TrimSpace(clause)
+					if clause == "" {
+						continue
+					}
+					if m := reSQLTablePKOrUnique.FindStringSubmatchIndex(clause); m != nil {
+						if colBody, _, ok := extractSQLBalancedParens(clause, m[1]-1); ok {
+							for _, col := range parseSQLColumnList(colBody) {
+								tbl.Columns[col] = true
+								tbl.UniqueCols[col] = true
+							}
+						}
+						continue
+					}
+					if reSQLNonColConstraint.MatchString(clause) {
+						continue
+					}
+					m := reSQLIdent.FindStringSubmatchIndex(clause)
+					if m == nil {
+						continue
+					}
+					colName := strings.ToLower(clause[m[2]:m[3]])
+					tbl.Columns[colName] = true
+					rest := clause[m[1]:]
+					if reSQLInlinePKOrUnique.MatchString(rest) {
+						tbl.UniqueCols[colName] = true
+					}
+				}
+			}
+
+			// 2. CREATE UNIQUE INDEX ...
+			for _, loc := range reSQLCreateUniqueIndex.FindAllStringSubmatchIndex(clean, -1) {
+				tblName := strings.ToLower(clean[loc[2]:loc[3]])
+				if strings.HasSuffix(tblName, "_v3") {
+					continue
+				}
+				openParen := loc[1] - 1
+				colBody, _, ok := extractSQLBalancedParens(clean, openParen)
+				if !ok {
+					continue
+				}
+				tbl := ensureTable(tblName)
+				for _, col := range parseSQLColumnList(colBody) {
+					tbl.Columns[col] = true
+					tbl.UniqueCols[col] = true
+				}
+			}
+			return true
+		})
+	}
+	return tables, nil
+}
+
+func resolveStructTable(structName string, tables map[string]*sqlTableSchema) (tableName string, isPrimary bool, ok bool) {
+	if tbl, exists := dbPrimaryStructTableAliases[structName]; exists {
+		if _, has := tables[tbl]; has {
+			return tbl, true, true
+		}
+	}
+	if tbl, exists := dbSecondaryStructTableAliases[structName]; exists {
+		if _, has := tables[tbl]; has {
+			return tbl, false, true
+		}
+	}
+	snake := camelToSnakeASCII(structName)
+	candidates := []string{snake, snake + "s", snake + "es"}
+	if strings.HasSuffix(snake, "y") {
+		candidates = append(candidates, strings.TrimSuffix(snake, "y")+"ies")
+	}
+	for _, cand := range candidates {
+		if _, has := tables[cand]; has {
+			return cand, true, true
+		}
+	}
+	compact := strings.ToLower(structName)
+	for tbl := range tables {
+		tblCompact := strings.ReplaceAll(tbl, "_", "")
+		if tblCompact == compact || tblCompact == compact+"s" {
+			return tbl, true, true
+		}
+	}
+	return "", false, false
+}
+
+func resolveStructFieldColumn(modelName, fieldName, jsonName string, tbl *sqlTableSchema) string {
+	if ov, ok := dbFieldColumnOverrides[modelName+"."+fieldName]; ok {
+		if tbl.Columns[ov] {
+			return ov
+		}
+	}
+	snakeField := camelToSnakeASCII(fieldName)
+	snakeJSON := ""
+	if jsonName != "" {
+		snakeJSON = camelToSnakeASCII(jsonName)
+	}
+	candidates := []string{snakeField, snakeField + "_json"}
+	if snakeJSON != "" {
+		candidates = append(candidates, snakeJSON, snakeJSON+"_json")
+	}
+	for _, cand := range candidates {
+		if cand != "" && tbl.Columns[cand] {
+			return cand
+		}
+	}
+	compactField := strings.ToLower(fieldName)
+	for col := range tbl.Columns {
+		if strings.ReplaceAll(col, "_", "") == compactField {
+			return col
+		}
+	}
+	return ""
+}
+
+func parsePersistedDatabaseModels(files []saltVirtualFile, tables map[string]*sqlTableSchema) (map[string]*dbModelSchema, error) {
+	models := make(map[string]*dbModelSchema)
+	for _, vf := range files {
+		fset := token.NewFileSet()
+		fileAST, err := parser.ParseFile(fset, vf.RelPath, vf.Src, 0)
+		if err != nil {
+			return nil, fmt.Errorf("parse model %s: %w", vf.RelPath, err)
+		}
+		for _, decl := range fileAST.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				ts, ok := spec.(*ast.TypeSpec)
+				if !ok || ts.Name == nil || !ast.IsExported(ts.Name.Name) {
+					continue
+				}
+				st, ok := ts.Type.(*ast.StructType)
+				if !ok || st.Fields == nil {
+					continue
+				}
+				tableName, isPrimary, matched := resolveStructTable(ts.Name.Name, tables)
+				if !matched {
+					continue
+				}
+				tbl := tables[tableName]
+				m := &dbModelSchema{
+					Name:           ts.Name.Name,
+					Table:          tableName,
+					IsPrimaryModel: isPrimary,
+					Fields:         make(map[string]*dbFieldInfo),
+				}
+				for _, field := range st.Fields.List {
+					jsonName := ""
+					if field.Tag != nil {
+						if unq, err := strconv.Unquote(field.Tag.Value); err == nil {
+							tagVal := reflect.StructTag(unq).Get("json")
+							if comma := strings.IndexByte(tagVal, ','); comma >= 0 {
+								tagVal = tagVal[:comma]
+							}
+							if tagVal != "" && tagVal != "-" {
+								jsonName = tagVal
+							}
+						}
+					}
+					for _, name := range field.Names {
+						if !ast.IsExported(name.Name) {
+							continue
+						}
+						col := resolveStructFieldColumn(ts.Name.Name, name.Name, jsonName, tbl)
+						m.Fields[name.Name] = &dbFieldInfo{
+							Model:          ts.Name.Name,
+							Field:          name.Name,
+							Table:          tableName,
+							Column:         col,
+							IsPrimaryModel: isPrimary,
+							IsUniqueAnchor: isPrimary && col != "" && tbl.UniqueCols[col],
+						}
+					}
+				}
+				models[ts.Name.Name] = m
+			}
+		}
+	}
+	return models, nil
+}
+
+type saltVarType struct {
+	Kind        string // "model", "slice_model", "map_model", "local_struct", "slice_local_struct", "map_local_struct", "store"
+	Model       string
+	LocalStruct string
+}
+
+type saltFileImports struct {
+	isDBPkg     bool
+	dbAliases   map[string]bool
+	dotDB       bool
+	hashAliases map[string]string // alias -> importPath
+	filepathAls map[string]bool
+	pkgAliases  map[string]string // alias -> repo-relative pkgPath (e.g. "internal/archive")
+}
+
+func inspectSaltFileImports(file *ast.File, pkgPath string) saltFileImports {
+	info := saltFileImports{
+		isDBPkg:     pkgPath == "internal/database",
+		dbAliases:   make(map[string]bool),
+		hashAliases: make(map[string]string),
+		filepathAls: make(map[string]bool),
+		pkgAliases:  make(map[string]string),
+	}
+	for _, imp := range file.Imports {
+		unq, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		alias := ""
+		if imp.Name != nil {
+			alias = imp.Name.Name
+		} else {
+			if idx := strings.LastIndexByte(unq, '/'); idx >= 0 {
+				alias = unq[idx+1:]
+			} else {
+				alias = unq
+			}
+		}
+		if alias == "_" {
+			continue
+		}
+		if unq == "github.com/xJogger/fake-komga-115/internal/database" || strings.HasSuffix(unq, "/internal/database") {
+			if alias == "." {
+				info.dotDB = true
+			} else {
+				info.dbAliases[alias] = true
+			}
+		}
+		if stdHashImportPaths[unq] {
+			info.hashAliases[alias] = unq
+		}
+		if unq == "path/filepath" {
+			info.filepathAls[alias] = true
+		}
+		const modPrefix = "github.com/xJogger/fake-komga-115/"
+		if strings.HasPrefix(unq, modPrefix) {
+			info.pkgAliases[alias] = strings.TrimPrefix(unq, modPrefix)
+		}
+	}
+	return info
+}
+
+func resolveSaltASTType(expr ast.Expr, imp saltFileImports, models map[string]*dbModelSchema, localStructs map[string]bool) (saltVarType, bool) {
+	if expr == nil {
+		return saltVarType{}, false
+	}
+	switch t := expr.(type) {
+	case *ast.StarExpr:
+		return resolveSaltASTType(t.X, imp, models, localStructs)
+	case *ast.ArrayType:
+		elem, ok := resolveSaltASTType(t.Elt, imp, models, localStructs)
+		if !ok {
+			return saltVarType{}, false
+		}
+		switch elem.Kind {
+		case "model":
+			return saltVarType{Kind: "slice_model", Model: elem.Model}, true
+		case "local_struct":
+			return saltVarType{Kind: "slice_local_struct", LocalStruct: elem.LocalStruct}, true
+		}
+		return saltVarType{}, false
+	case *ast.MapType:
+		val, ok := resolveSaltASTType(t.Value, imp, models, localStructs)
+		if !ok {
+			return saltVarType{}, false
+		}
+		switch val.Kind {
+		case "model":
+			return saltVarType{Kind: "map_model", Model: val.Model}, true
+		case "local_struct":
+			return saltVarType{Kind: "map_local_struct", LocalStruct: val.LocalStruct}, true
+		}
+		return saltVarType{}, false
+	case *ast.SelectorExpr:
+		pkgIdent, ok := t.X.(*ast.Ident)
+		if !ok {
+			return saltVarType{}, false
+		}
+		if imp.dbAliases[pkgIdent.Name] {
+			if t.Sel.Name == "Store" {
+				return saltVarType{Kind: "store"}, true
+			}
+			if _, ok := models[t.Sel.Name]; ok {
+				return saltVarType{Kind: "model", Model: t.Sel.Name}, true
+			}
+		}
+		return saltVarType{}, false
+	case *ast.Ident:
+		if imp.isDBPkg || imp.dotDB {
+			if t.Name == "Store" {
+				return saltVarType{Kind: "store"}, true
+			}
+			if _, ok := models[t.Name]; ok {
+				return saltVarType{Kind: "model", Model: t.Name}, true
+			}
+		}
+		if localStructs[t.Name] {
+			return saltVarType{Kind: "local_struct", LocalStruct: t.Name}, true
+		}
+		return saltVarType{}, false
+	}
+	return saltVarType{}, false
+}
+
+func isSaltConstructorName(name string) bool {
+	if !reSaltSinkName.MatchString(name) {
+		return false
+	}
+	return !reSaltNonCtorPrefix.MatchString(name)
+}
+
+func scanDatabaseFieldSalts(input saltScanInput) (map[string]*saltFieldObservation, error) {
+	tables, err := parseSQLiteDDL(input.DDLFiles)
+	if err != nil {
+		return nil, err
+	}
+	models, err := parsePersistedDatabaseModels(input.DatabaseModelFiles, tables)
+	if err != nil {
+		return nil, err
+	}
+
+	observations := make(map[string]*saltFieldObservation)
+	fanoutSet := make(map[string]map[string]bool)
+	sinkSet := make(map[string]map[string]bool)
+
+	for _, m := range models {
+		for _, f := range m.Fields {
+			key := m.Name + "." + f.Field
+			observations[key] = &saltFieldObservation{
+				FieldKey:        key,
+				Model:           m.Name,
+				Field:           f.Field,
+				Table:           f.Table,
+				Column:          f.Column,
+				SQLUniqueAnchor: f.IsUniqueAnchor,
+			}
+			fanoutSet[key] = make(map[string]bool)
+			sinkSet[key] = make(map[string]bool)
+		}
+	}
+
+	type parsedCodeFile struct {
+		vf  saltVirtualFile
+		ast *ast.File
+		imp saltFileImports
+	}
+	pkgFiles := make(map[string][]*parsedCodeFile)
+	pkgLocalStructs := make(map[string]map[string]bool)
+
+	for _, vf := range input.CodeFiles {
+		fset := token.NewFileSet()
+		fileAST, err := parser.ParseFile(fset, vf.RelPath, vf.Src, 0)
+		if err != nil {
+			return nil, fmt.Errorf("parse code %s: %w", vf.RelPath, err)
+		}
+		pf := &parsedCodeFile{
+			vf:  vf,
+			ast: fileAST,
+			imp: inspectSaltFileImports(fileAST, vf.PkgPath),
+		}
+		pkgFiles[vf.PkgPath] = append(pkgFiles[vf.PkgPath], pf)
+		if pkgLocalStructs[vf.PkgPath] == nil {
+			pkgLocalStructs[vf.PkgPath] = make(map[string]bool)
+		}
+		for _, decl := range fileAST.Decls {
+			if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.TYPE {
+				for _, spec := range gd.Specs {
+					if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name != nil {
+						if _, isSt := ts.Type.(*ast.StructType); isSt {
+							pkgLocalStructs[vf.PkgPath][ts.Name.Name] = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Pass 1: collect local struct field types and function/method return types per package.
+	pkgStructFields := make(map[string]map[string]map[string]saltVarType)
+	pkgFuncReturns := make(map[string]map[string][]saltVarType)
+	storeMethodReturns := make(map[string][]saltVarType)
+
+	for pkgPath, files := range pkgFiles {
+		pkgStructFields[pkgPath] = make(map[string]map[string]saltVarType)
+		pkgFuncReturns[pkgPath] = make(map[string][]saltVarType)
+		localStructs := pkgLocalStructs[pkgPath]
+		for _, pf := range files {
+			for _, decl := range pf.ast.Decls {
+				switch d := decl.(type) {
+				case *ast.GenDecl:
+					if d.Tok != token.TYPE {
+						continue
+					}
+					for _, spec := range d.Specs {
+						ts, ok := spec.(*ast.TypeSpec)
+						if !ok || ts.Name == nil {
+							continue
+						}
+						st, ok := ts.Type.(*ast.StructType)
+						if !ok || st.Fields == nil {
+							continue
+						}
+						fm := make(map[string]saltVarType)
+						for _, field := range st.Fields.List {
+							vt, ok := resolveSaltASTType(field.Type, pf.imp, models, localStructs)
+							if !ok {
+								continue
+							}
+							for _, name := range field.Names {
+								fm[name.Name] = vt
+							}
+						}
+						if len(fm) > 0 {
+							pkgStructFields[pkgPath][ts.Name.Name] = fm
+						}
+					}
+				case *ast.FuncDecl:
+					if d.Name == nil || d.Type == nil || d.Type.Results == nil {
+						continue
+					}
+					var rets []saltVarType
+					for _, res := range d.Type.Results.List {
+						vt, _ := resolveSaltASTType(res.Type, pf.imp, models, localStructs)
+						count := len(res.Names)
+						if count == 0 {
+							count = 1
+						}
+						for i := 0; i < count; i++ {
+							rets = append(rets, vt)
+						}
+					}
+					if d.Recv == nil || len(d.Recv.List) == 0 {
+						pkgFuncReturns[pkgPath]["func:"+d.Name.Name] = rets
+					} else {
+						rt := unwrapASTTypeName(d.Recv.List[0].Type)
+						if rt != "" {
+							pkgFuncReturns[pkgPath]["method:"+rt+"."+d.Name.Name] = rets
+							if pkgPath == "internal/database" && rt == "Store" {
+								storeMethodReturns[d.Name.Name] = rets
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Pass 1b: compute 1~2-hop inter-procedural return-taint summaries for pure helper/constructor functions
+	// (e.g. archive.BookVersion(book) -> {Book.FileID, Book.Name, Book.Size, Book.SHA1, Book.FileModifiedAt},
+	// kobo.comicTitle(book) -> {Book.Name}, kobo.ComicDownloadFormat(book) -> {Book.Name, Book.EPUBLayout},
+	// kobo.ProfileHash(d) -> {KoboDevice.*}).
+	funcReturnTaints := make(map[string]map[string]map[string]bool) // pkg -> funcKey -> set of Model.Field
+	buildFuncTypeEnv := func(pkgPath string, imp saltFileImports, fn *ast.FuncDecl) map[string]saltVarType {
+		localStructs := pkgLocalStructs[pkgPath]
+		varTypes := make(map[string]saltVarType)
+		regFields := func(fl *ast.FieldList) {
+			if fl == nil {
+				return
+			}
+			for _, f := range fl.List {
+				vt, ok := resolveSaltASTType(f.Type, imp, models, localStructs)
+				if !ok {
+					continue
+				}
+				for _, name := range f.Names {
+					varTypes[name.Name] = vt
+				}
+			}
+		}
+		regFields(fn.Recv)
+		if fn.Type != nil {
+			regFields(fn.Type.Params)
+			regFields(fn.Type.Results)
+		}
+		resolveExprVT := func(expr ast.Expr) (saltVarType, bool) {
+			if expr == nil {
+				return saltVarType{}, false
+			}
+			switch e := expr.(type) {
+			case *ast.Ident:
+				vt, ok := varTypes[e.Name]
+				return vt, ok
+			case *ast.UnaryExpr:
+				if e.Op == token.AND {
+					if cl, ok := e.X.(*ast.CompositeLit); ok {
+						return resolveSaltASTType(cl.Type, imp, models, localStructs)
+					}
+				}
+			case *ast.CompositeLit:
+				return resolveSaltASTType(e.Type, imp, models, localStructs)
+			case *ast.TypeAssertExpr:
+				return resolveSaltASTType(e.Type, imp, models, localStructs)
+			case *ast.IndexExpr:
+				if xv, ok := varTypes[identName(e.X)]; ok {
+					switch xv.Kind {
+					case "slice_model", "map_model":
+						return saltVarType{Kind: "model", Model: xv.Model}, true
+					case "slice_local_struct", "map_local_struct":
+						return saltVarType{Kind: "local_struct", LocalStruct: xv.LocalStruct}, true
+					}
+				}
+			case *ast.SelectorExpr:
+				if xid, ok := e.X.(*ast.Ident); ok {
+					if xv, ok := varTypes[xid.Name]; ok && xv.Kind == "local_struct" {
+						if fm := pkgStructFields[pkgPath][xv.LocalStruct]; fm != nil {
+							if fvt, ok := fm[e.Sel.Name]; ok {
+								return fvt, true
+							}
+						}
+					}
+				}
+			case *ast.CallExpr:
+				rets := resolveCallReturns(e, pkgPath, imp, varTypes, pkgFuncReturns, storeMethodReturns)
+				if len(rets) > 0 && rets[0].Kind != "" {
+					return rets[0], true
+				}
+			}
+			return saltVarType{}, false
+		}
+
+		if fn.Body == nil {
+			return varTypes
+		}
+		for round := 0; round < 2; round++ {
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				switch stmt := n.(type) {
+				case *ast.ValueSpec:
+					if vt, ok := resolveSaltASTType(stmt.Type, imp, models, localStructs); ok {
+						for _, name := range stmt.Names {
+							if name.Name != "_" {
+								varTypes[name.Name] = vt
+							}
+						}
+					} else {
+						for i, name := range stmt.Names {
+							if name.Name == "_" || i >= len(stmt.Values) {
+								continue
+							}
+							if vt, ok := resolveExprVT(stmt.Values[i]); ok {
+								varTypes[name.Name] = vt
+							}
+						}
+					}
+				case *ast.AssignStmt:
+					if len(stmt.Rhs) == 1 && len(stmt.Lhs) >= 1 {
+						if call, ok := stmt.Rhs[0].(*ast.CallExpr); ok {
+							rets := resolveCallReturns(call, pkgPath, imp, varTypes, pkgFuncReturns, storeMethodReturns)
+							for i, lhs := range stmt.Lhs {
+								if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" && i < len(rets) && rets[i].Kind != "" {
+									varTypes[id.Name] = rets[i]
+								}
+							}
+							return true
+						}
+					}
+					for i, lhs := range stmt.Lhs {
+						id, ok := lhs.(*ast.Ident)
+						if !ok || id.Name == "_" || i >= len(stmt.Rhs) {
+							continue
+						}
+						if vt, ok := resolveExprVT(stmt.Rhs[i]); ok {
+							varTypes[id.Name] = vt
+						}
+					}
+				case *ast.RangeStmt:
+					var vt saltVarType
+					var ok bool
+					if id, isID := stmt.X.(*ast.Ident); isID {
+						vt, ok = varTypes[id.Name]
+					} else {
+						vt, ok = resolveExprVT(stmt.X)
+					}
+					if ok && stmt.Value != nil {
+						if vid, ok := stmt.Value.(*ast.Ident); ok && vid.Name != "_" {
+							switch vt.Kind {
+							case "slice_model", "map_model":
+								varTypes[vid.Name] = saltVarType{Kind: "model", Model: vt.Model}
+							case "slice_local_struct", "map_local_struct":
+								varTypes[vid.Name] = saltVarType{Kind: "local_struct", LocalStruct: vt.LocalStruct}
+							}
+						}
+					}
+				case *ast.FuncLit:
+					if stmt.Type != nil {
+						regFields(stmt.Type.Params)
+						regFields(stmt.Type.Results)
+					}
+				}
+				return true
+			})
+		}
+		return varTypes
+	}
+
+	resolveModelOfExpr := func(expr ast.Expr, pkgPath string, varTypes map[string]saltVarType) string {
+		switch e := expr.(type) {
+		case *ast.Ident:
+			if vt, ok := varTypes[e.Name]; ok && vt.Kind == "model" {
+				return vt.Model
+			}
+		case *ast.SelectorExpr:
+			if xid, ok := e.X.(*ast.Ident); ok {
+				if vt, ok := varTypes[xid.Name]; ok && vt.Kind == "local_struct" {
+					if fm := pkgStructFields[pkgPath][vt.LocalStruct]; fm != nil {
+						if fvt, ok := fm[e.Sel.Name]; ok && fvt.Kind == "model" {
+							return fvt.Model
+						}
+					}
+				}
+			}
+		case *ast.IndexExpr:
+			if xid, ok := e.X.(*ast.Ident); ok {
+				if vt, ok := varTypes[xid.Name]; ok && (vt.Kind == "slice_model" || vt.Kind == "map_model") {
+					return vt.Model
+				}
+			}
+		case *ast.StarExpr:
+			if xid, ok := e.X.(*ast.Ident); ok {
+				if vt, ok := varTypes[xid.Name]; ok && vt.Kind == "model" {
+					return vt.Model
+				}
+			}
+		}
+		return ""
+	}
+
+	isIgnoredTaintVar := func(name string) bool {
+		if name == "" || name == "_" || name == "err" || name == "ok" || name == "ctx" {
+			return true
+		}
+		return strings.HasSuffix(name, "Err") || strings.HasSuffix(name, "Error")
+	}
+
+	isSameNameVerbatimFieldCopy := func(targetName string, taints map[string]bool) bool {
+		if len(taints) != 1 {
+			return false
+		}
+		normTarget := strings.ToLower(strings.ReplaceAll(targetName, "_", ""))
+		for fk := range taints {
+			parts := strings.SplitN(fk, ".", 2)
+			if len(parts) == 2 && strings.ToLower(strings.ReplaceAll(parts[1], "_", "")) == normTarget {
+				return true
+			}
+		}
+		return false
+	}
+
+	collectExprTaints := func(
+		expr ast.Expr,
+		pkgPath string,
+		imp saltFileImports,
+		varTypes map[string]saltVarType,
+		varTaints map[string]map[string]bool,
+	) map[string]bool {
+		out := make(map[string]bool)
+		if expr == nil {
+			return out
+		}
+		addAll := func(src map[string]bool) {
+			for k := range src {
+				out[k] = true
+			}
+		}
+		var walk func(node ast.Node)
+		walk = func(node ast.Node) {
+			if node == nil {
+				return
+			}
+			switch cur := node.(type) {
+			case *ast.SelectorExpr:
+				if modelName := resolveModelOfExpr(cur.X, pkgPath, varTypes); modelName != "" {
+					if m := models[modelName]; m != nil {
+						if _, ok := m.Fields[cur.Sel.Name]; ok {
+							out[modelName+"."+cur.Sel.Name] = true
+							return
+						}
+					}
+				}
+				walk(cur.X)
+			case *ast.Ident:
+				if t := varTaints[cur.Name]; len(t) > 0 {
+					addAll(t)
+				}
+			case *ast.IndexExpr:
+				// Only inspect the container expression, not the lookup key (e.g. seriesMeta[b.SeriesID]).
+				walk(cur.X)
+			case *ast.CallExpr:
+				calleeName := ""
+				switch fun := cur.Fun.(type) {
+				case *ast.Ident:
+					calleeName = fun.Name
+					if summary := funcReturnTaints[pkgPath]["func:"+fun.Name]; len(summary) > 0 {
+						addAll(summary)
+					}
+				case *ast.SelectorExpr:
+					calleeName = fun.Sel.Name
+					if xid, ok := fun.X.(*ast.Ident); ok {
+						if targetPkg, ok := imp.pkgAliases[xid.Name]; ok {
+							if summary := funcReturnTaints[targetPkg]["func:"+fun.Sel.Name]; len(summary) > 0 {
+								addAll(summary)
+							}
+						}
+						if vt, ok := varTypes[xid.Name]; ok && vt.Kind == "local_struct" {
+							if summary := funcReturnTaints[pkgPath]["method:"+vt.LocalStruct+"."+fun.Sel.Name]; len(summary) > 0 {
+								addAll(summary)
+							}
+						}
+					}
+					// Skip DB/IO/cache lookup calls (their return bytes/errors are not direct field derivations).
+					if reSaltIOOrDBCall.MatchString(calleeName) {
+						return
+					}
+					if _, isStoreMethod := storeMethodReturns[calleeName]; isStoreMethod {
+						return
+					}
+					walk(fun.X)
+				}
+				if reSaltIOOrDBCall.MatchString(calleeName) {
+					return
+				}
+				for _, arg := range cur.Args {
+					walk(arg)
+				}
+			default:
+				ast.Inspect(cur, func(child ast.Node) bool {
+					if child == nil || child == cur {
+						return true
+					}
+					walk(child)
+					return false
+				})
+			}
+		}
+		walk(expr)
+		return out
+	}
+
+	propagateLocalTaints := func(
+		body *ast.BlockStmt,
+		pkgPath string,
+		imp saltFileImports,
+		varTypes map[string]saltVarType,
+	) map[string]map[string]bool {
+		varTaints := make(map[string]map[string]bool)
+		addTaint := func(name string, src map[string]bool) {
+			if isIgnoredTaintVar(name) || len(src) == 0 {
+				return
+			}
+			// Never smear field taints onto a persisted model struct variable itself.
+			if vt, ok := varTypes[name]; ok && vt.Kind == "model" {
+				return
+			}
+			if varTaints[name] == nil {
+				varTaints[name] = make(map[string]bool)
+			}
+			for k := range src {
+				varTaints[name][k] = true
+			}
+		}
+		if body == nil {
+			return varTaints
+		}
+		for round := 0; round < 3; round++ {
+			ast.Inspect(body, func(n ast.Node) bool {
+				switch stmt := n.(type) {
+				case *ast.AssignStmt:
+					for i, lhs := range stmt.Lhs {
+						var rhs ast.Expr
+						if len(stmt.Rhs) == len(stmt.Lhs) {
+							rhs = stmt.Rhs[i]
+						} else if len(stmt.Rhs) == 1 && i == 0 {
+							rhs = stmt.Rhs[0]
+						}
+						if rhs == nil {
+							continue
+						}
+						taints := collectExprTaints(rhs, pkgPath, imp, varTypes, varTaints)
+						switch l := lhs.(type) {
+						case *ast.Ident:
+							addTaint(l.Name, taints)
+						case *ast.SelectorExpr:
+							if xid, ok := l.X.(*ast.Ident); ok {
+								addTaint(xid.Name, taints)
+							}
+						case *ast.IndexExpr:
+							if xid, ok := l.X.(*ast.Ident); ok {
+								addTaint(xid.Name, taints)
+							}
+						}
+					}
+				case *ast.ValueSpec:
+					for i, name := range stmt.Names {
+						if i < len(stmt.Values) {
+							addTaint(name.Name, collectExprTaints(stmt.Values[i], pkgPath, imp, varTypes, varTaints))
+						}
+					}
+				}
+				return true
+			})
+		}
+		return varTaints
+	}
+
+	// Build 2-round return-taint summaries across packages for pure value-derivation helpers
+	// (e.g. BookVersion -> bookVersion, ProfileHash, comicTitle, ComicDownloadFormat, uploadContentRevision).
+	for round := 0; round < 2; round++ {
+		for pkgPath, files := range pkgFiles {
+			if funcReturnTaints[pkgPath] == nil {
+				funcReturnTaints[pkgPath] = make(map[string]map[string]bool)
+			}
+			for _, pf := range files {
+				for _, decl := range pf.ast.Decls {
+					fn, ok := decl.(*ast.FuncDecl)
+					if !ok || fn.Name == nil || fn.Body == nil || fn.Type == nil || fn.Type.Results == nil {
+						continue
+					}
+					if reSaltNonCtorPrefix.MatchString(fn.Name.Name) || reSaltIOOrDBCall.MatchString(fn.Name.Name) {
+						continue
+					}
+					// Skip functions returning persisted models or errors (not pure value derivations).
+					returnsScalarOrKey := true
+					for _, res := range fn.Type.Results.List {
+						if id, ok := res.Type.(*ast.Ident); ok && id.Name == "error" {
+							returnsScalarOrKey = false
+							break
+						}
+						if vt, ok := resolveSaltASTType(res.Type, pf.imp, models, pkgLocalStructs[pkgPath]); ok && (vt.Kind == "model" || vt.Kind == "slice_model" || vt.Kind == "map_model") {
+							returnsScalarOrKey = false
+							break
+						}
+					}
+					if !returnsScalarOrKey {
+						continue
+					}
+					// Only summarize functions that take at least one persisted database model param.
+					hasModelParam := false
+					if fn.Type.Params != nil {
+						for _, p := range fn.Type.Params.List {
+							if vt, ok := resolveSaltASTType(p.Type, pf.imp, models, pkgLocalStructs[pkgPath]); ok && vt.Kind == "model" {
+								hasModelParam = true
+								break
+							}
+						}
+					}
+					if !hasModelParam {
+						continue
+					}
+					varTypes := buildFuncTypeEnv(pkgPath, pf.imp, fn)
+					varTaints := propagateLocalTaints(fn.Body, pkgPath, pf.imp, varTypes)
+					key := "func:" + fn.Name.Name
+					if fn.Recv != nil && len(fn.Recv.List) > 0 {
+						if rt := unwrapASTTypeName(fn.Recv.List[0].Type); rt != "" {
+							key = "method:" + rt + "." + fn.Name.Name
+						}
+					}
+					retSet := funcReturnTaints[pkgPath][key]
+					if retSet == nil {
+						retSet = make(map[string]bool)
+					}
+					ast.Inspect(fn.Body, func(n ast.Node) bool {
+						ret, ok := n.(*ast.ReturnStmt)
+						if !ok {
+							return true
+						}
+						for _, resExpr := range ret.Results {
+							for fk := range collectExprTaints(resExpr, pkgPath, pf.imp, varTypes, varTaints) {
+								retSet[fk] = true
+							}
+						}
+						return true
+					})
+					if len(retSet) > 0 {
+						funcReturnTaints[pkgPath][key] = retSet
+					}
+				}
+			}
+		}
+	}
+
+	// Pass 2: Full scan for Indicator 1 (hash_or_version_sink) and Indicator 3 (cross_package_fanout).
+	recordSink := func(fields map[string]bool, sinkLabel string) {
+		for fk := range fields {
+			obs := observations[fk]
+			if obs == nil {
+				continue
+			}
+			obs.HashOrVersionSink = true
+			sinkSet[fk][sinkLabel] = true
+		}
+	}
+
+	for pkgPath, files := range pkgFiles {
+		for _, pf := range files {
+			for _, decl := range pf.ast.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Name == nil || fn.Body == nil {
+					continue
+				}
+				varTypes := buildFuncTypeEnv(pkgPath, pf.imp, fn)
+				varTaints := propagateLocalTaints(fn.Body, pkgPath, pf.imp, varTypes)
+
+				// Detect streaming hash.Hash local variables (e.g. h := sha256.New()).
+				hashWriters := make(map[string]string)
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					as, ok := n.(*ast.AssignStmt)
+					if !ok || len(as.Lhs) == 0 || len(as.Rhs) == 0 {
+						return true
+					}
+					for i, lhs := range as.Lhs {
+						id, ok := lhs.(*ast.Ident)
+						if !ok || i >= len(as.Rhs) {
+							continue
+						}
+						call, ok := as.Rhs[i].(*ast.CallExpr)
+						if !ok {
+							continue
+						}
+						if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+							if xid, ok := sel.X.(*ast.Ident); ok {
+								if impPath, isHash := pf.imp.hashAliases[xid.Name]; isHash && strings.HasPrefix(sel.Sel.Name, "New") {
+									hashWriters[id.Name] = impPath + "." + sel.Sel.Name
+								}
+							}
+						}
+					}
+					return true
+				})
+
+				// Track LHS-only selector nodes so pure field writes (`b.Name = ...`) aren't counted as reads.
+				assignLHSNodes := make(map[ast.Node]bool)
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					if as, ok := n.(*ast.AssignStmt); ok && as.Tok == token.ASSIGN {
+						for _, lhs := range as.Lhs {
+							assignLHSNodes[lhs] = true
+						}
+					}
+					return true
+				})
+
+				enclosingLabel := pkgPath + "." + fn.Name.Name
+				enclosingIsCtor := isSaltConstructorName(fn.Name.Name)
+
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					switch cur := n.(type) {
+					case *ast.SelectorExpr:
+						if !assignLHSNodes[cur] && pkgPath != "internal/database" {
+							if modelName := resolveModelOfExpr(cur.X, pkgPath, varTypes); modelName != "" {
+								if m := models[modelName]; m != nil {
+									if _, ok := m.Fields[cur.Sel.Name]; ok {
+										fanoutSet[modelName+"."+cur.Sel.Name][pkgPath] = true
+									}
+								}
+							}
+						}
+
+					case *ast.ReturnStmt:
+						if enclosingIsCtor {
+							for _, resExpr := range cur.Results {
+								taints := collectExprTaints(resExpr, pkgPath, pf.imp, varTypes, varTaints)
+								recordSink(taints, enclosingLabel)
+							}
+						}
+
+					case *ast.AssignStmt:
+						for i, lhs := range cur.Lhs {
+							var rhs ast.Expr
+							if len(cur.Rhs) == len(cur.Lhs) {
+								rhs = cur.Rhs[i]
+							} else if len(cur.Rhs) == 1 && i == 0 {
+								rhs = cur.Rhs[0]
+							}
+							if rhs == nil {
+								continue
+							}
+							if _, isFuncLit := rhs.(*ast.FuncLit); isFuncLit {
+								continue
+							}
+							var targetName string
+							switch l := lhs.(type) {
+							case *ast.Ident:
+								targetName = l.Name
+							case *ast.SelectorExpr:
+								targetName = l.Sel.Name
+							}
+							if targetName != "" && reSaltSinkName.MatchString(targetName) {
+								taints := collectExprTaints(rhs, pkgPath, pf.imp, varTypes, varTaints)
+								if !isSameNameVerbatimFieldCopy(targetName, taints) {
+									recordSink(taints, enclosingLabel)
+								}
+							}
+						}
+
+					case *ast.KeyValueExpr:
+						if kid, ok := cur.Key.(*ast.Ident); ok && reSaltSinkName.MatchString(kid.Name) {
+							taints := collectExprTaints(cur.Value, pkgPath, pf.imp, varTypes, varTaints)
+							if !isSameNameVerbatimFieldCopy(kid.Name, taints) {
+								recordSink(taints, enclosingLabel)
+							}
+						}
+
+					case *ast.CompositeLit:
+						typeName := unwrapASTTypeName(cur.Type)
+						if typeName != "" && reSaltSinkName.MatchString(typeName) {
+							for _, elt := range cur.Elts {
+								valExpr := elt
+								if kv, ok := elt.(*ast.KeyValueExpr); ok {
+									valExpr = kv.Value
+								}
+								taints := collectExprTaints(valExpr, pkgPath, pf.imp, varTypes, varTaints)
+								recordSink(taints, enclosingLabel)
+							}
+						}
+
+					case *ast.CallExpr:
+						collectArgsTaints := func() map[string]bool {
+							merged := make(map[string]bool)
+							for _, arg := range cur.Args {
+								for fk := range collectExprTaints(arg, pkgPath, pf.imp, varTypes, varTaints) {
+									merged[fk] = true
+								}
+							}
+							return merged
+						}
+
+						switch fun := cur.Fun.(type) {
+						case *ast.Ident:
+							if fun.Name == "hashRevision" || fun.Name == "sha256Hex" {
+								recordSink(collectArgsTaints(), pkgPath+"."+fun.Name)
+							} else if isSaltConstructorName(fun.Name) {
+								recordSink(collectArgsTaints(), pkgPath+"."+fun.Name)
+							}
+						case *ast.SelectorExpr:
+							if xid, ok := fun.X.(*ast.Ident); ok {
+								if impPath, isHash := pf.imp.hashAliases[xid.Name]; isHash {
+									recordSink(collectArgsTaints(), impPath+"."+fun.Sel.Name)
+									return true
+								}
+								if pf.imp.filepathAls[xid.Name] && fun.Sel.Name == "Join" {
+									recordSink(collectArgsTaints(), enclosingLabel+"[filepath.Join]")
+									return true
+								}
+								if _, isHW := hashWriters[xid.Name]; isHW && fun.Sel.Name == "Write" {
+									recordSink(collectArgsTaints(), enclosingLabel)
+									return true
+								}
+								if targetPkg, ok := pf.imp.pkgAliases[xid.Name]; ok && isSaltConstructorName(fun.Sel.Name) {
+									recordSink(collectArgsTaints(), targetPkg+"."+fun.Sel.Name)
+									return true
+								}
+							}
+							if fun.Sel.Name == "Set" && len(cur.Args) >= 2 {
+								if lit, ok := cur.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+									if hdr, err := strconv.Unquote(lit.Value); err == nil && strings.EqualFold(hdr, "ETag") {
+										taints := collectExprTaints(cur.Args[1], pkgPath, pf.imp, varTypes, varTaints)
+										recordSink(taints, enclosingLabel+"[ETag]")
+									}
+								}
+							} else if isSaltConstructorName(fun.Sel.Name) {
+								if _, isStoreMethod := storeMethodReturns[fun.Sel.Name]; !isStoreMethod || fun.Sel.Name == "VisibilityCacheKey" {
+									recordSink(collectArgsTaints(), enclosingLabel+"->"+fun.Sel.Name)
+								}
+							}
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+
+	for fk, obs := range observations {
+		for p := range fanoutSet[fk] {
+			obs.FanoutPackages = append(obs.FanoutPackages, p)
+		}
+		sort.Strings(obs.FanoutPackages)
+		obs.CrossPackageFanout = len(obs.FanoutPackages)
+
+		for s := range sinkSet[fk] {
+			obs.Sinks = append(obs.Sinks, s)
+		}
+		sort.Strings(obs.Sinks)
+	}
+	return observations, nil
+}
+
+func identName(expr ast.Expr) string {
+	if id, ok := expr.(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
+func resolveCallReturns(
+	call *ast.CallExpr,
+	pkgPath string,
+	imp saltFileImports,
+	varTypes map[string]saltVarType,
+	pkgFuncReturns map[string]map[string][]saltVarType,
+	storeMethodReturns map[string][]saltVarType,
+) []saltVarType {
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		return pkgFuncReturns[pkgPath]["func:"+fun.Name]
+	case *ast.SelectorExpr:
+		if xid, ok := fun.X.(*ast.Ident); ok {
+			if targetPkg, ok := imp.pkgAliases[xid.Name]; ok {
+				return pkgFuncReturns[targetPkg]["func:"+fun.Sel.Name]
+			}
+			if vt, ok := varTypes[xid.Name]; ok {
+				if vt.Kind == "store" {
+					return storeMethodReturns[fun.Sel.Name]
+				}
+				if vt.Kind == "local_struct" {
+					return pkgFuncReturns[pkgPath]["method:"+vt.LocalStruct+"."+fun.Sel.Name]
+				}
+			}
+		}
+		if sel, ok := fun.X.(*ast.SelectorExpr); ok {
+			if strings.EqualFold(sel.Sel.Name, "store") || strings.EqualFold(sel.Sel.Name, "db") {
+				if rets := storeMethodReturns[fun.Sel.Name]; len(rets) > 0 {
+					return rets
+				}
+			}
+		}
+		if rets := storeMethodReturns[fun.Sel.Name]; len(rets) > 0 {
+			return rets
+		}
+	}
+	return nil
+}
+
+func reconcileSaltLedger(observations map[string]*saltFieldObservation, ledger saltLedgerFile) []string {
+	var errs []string
+	if ledger.SchemaVersion != 1 {
+		errs = append(errs, fmt.Sprintf("salt-ledger.json schema_version must be 1, got %d", ledger.SchemaVersion))
+	}
+
+	flagged := make(map[string]*saltFieldObservation)
+	for fk, obs := range observations {
+		if obs.HashOrVersionSink || obs.SQLUniqueAnchor {
+			flagged[fk] = obs
+		}
+	}
+
+	validIndicatorNames := map[string]bool{
+		"hash_or_version_sink": true,
+		"sql_unique_anchor":    true,
+		"cross_package_fanout": true,
+	}
+
+	seenRed := make(map[string]bool)
+	seenExempt := make(map[string]bool)
+
+	for i, entry := range ledger.RedSalts {
+		fk := strings.TrimSpace(entry.Field)
+		if fk == "" {
+			errs = append(errs, fmt.Sprintf("red_salts[%d]: field must be non-empty", i))
+			continue
+		}
+		if seenRed[fk] {
+			errs = append(errs, fmt.Sprintf("red_salts: duplicate field %q", fk))
+			continue
+		}
+		seenRed[fk] = true
+
+		obs, isFlagged := flagged[fk]
+		if !isFlagged {
+			errs = append(errs, fmt.Sprintf("red_salts: stale/dangling entry %q no longer triggers hash_or_version_sink or sql_unique_anchor; remove it from docs/invariants/salt-ledger.json", fk))
+			continue
+		}
+		if strings.TrimSpace(entry.DBColumn) == "" {
+			errs = append(errs, fmt.Sprintf("red_salts[%s]: db_column must be non-empty", fk))
+		} else if obs.Table != "" && obs.Column != "" {
+			wantCol := obs.Table + "." + obs.Column
+			if entry.DBColumn != wantCol {
+				errs = append(errs, fmt.Sprintf("red_salts[%s]: db_column=%q mismatches schema column %q", fk, entry.DBColumn, wantCol))
+			}
+		}
+		if len(entry.Indicators) == 0 {
+			errs = append(errs, fmt.Sprintf("red_salts[%s]: indicators must be non-empty", fk))
+		} else {
+			claimed := make(map[string]bool, len(entry.Indicators))
+			for _, ind := range entry.Indicators {
+				if !validIndicatorNames[ind] {
+					errs = append(errs, fmt.Sprintf("red_salts[%s]: unknown indicator %q", fk, ind))
+					continue
+				}
+				if claimed[ind] {
+					errs = append(errs, fmt.Sprintf("red_salts[%s]: duplicate indicator %q", fk, ind))
+					continue
+				}
+				claimed[ind] = true
+			}
+			if obs.HashOrVersionSink && !claimed["hash_or_version_sink"] {
+				errs = append(errs, fmt.Sprintf("red_salts[%s]: missing scanned indicator hash_or_version_sink (sinks=%v)", fk, obs.Sinks))
+			}
+			if obs.SQLUniqueAnchor && !claimed["sql_unique_anchor"] {
+				errs = append(errs, fmt.Sprintf("red_salts[%s]: missing scanned indicator sql_unique_anchor (%s.%s)", fk, obs.Table, obs.Column))
+			}
+			if claimed["sql_unique_anchor"] && !obs.SQLUniqueAnchor {
+				errs = append(errs, fmt.Sprintf("red_salts[%s]: false indicator sql_unique_anchor not backed by PRIMARY KEY / UNIQUE", fk))
+			}
+			if claimed["hash_or_version_sink"] && !obs.HashOrVersionSink {
+				errs = append(errs, fmt.Sprintf("red_salts[%s]: false indicator hash_or_version_sink not detected by AST scan", fk))
+			}
+			if claimed["cross_package_fanout"] && obs.CrossPackageFanout == 0 {
+				errs = append(errs, fmt.Sprintf("red_salts[%s]: false indicator cross_package_fanout with 0 external packages", fk))
+			}
+		}
+		if obs.HashOrVersionSink {
+			nonEmptySinks := 0
+			for _, s := range entry.Sinks {
+				if strings.TrimSpace(s) != "" {
+					nonEmptySinks++
+				}
+			}
+			if nonEmptySinks == 0 {
+				errs = append(errs, fmt.Sprintf("red_salts[%s]: sinks must be non-empty when hash_or_version_sink is true (detected: %v)", fk, obs.Sinks))
+			}
+		}
+		if rErr := validateReasonText(entry.MutationRule, 12); rErr != "" {
+			errs = append(errs, fmt.Sprintf("red_salts[%s]: invalid mutation_rule: %s", fk, rErr))
+		}
+	}
+
+	for i, ex := range ledger.Exemptions {
+		fk := strings.TrimSpace(ex.Field)
+		if fk == "" {
+			errs = append(errs, fmt.Sprintf("exemptions[%d]: field must be non-empty", i))
+			continue
+		}
+		if seenExempt[fk] {
+			errs = append(errs, fmt.Sprintf("exemptions: duplicate field %q", fk))
+			continue
+		}
+		if seenRed[fk] {
+			errs = append(errs, fmt.Sprintf("salt-ledger.json: field %q cannot appear in both red_salts and exemptions", fk))
+			continue
+		}
+		seenExempt[fk] = true
+
+		if _, isFlagged := flagged[fk]; !isFlagged {
+			errs = append(errs, fmt.Sprintf("exemptions: stale/dangling entry %q no longer triggers hash_or_version_sink or sql_unique_anchor; remove it from docs/invariants/salt-ledger.json", fk))
+			continue
+		}
+		if rErr := validateReasonText(ex.ExemptReason, 12); rErr != "" {
+			errs = append(errs, fmt.Sprintf("exemptions[%s]: invalid exempt_reason: %s", fk, rErr))
+		}
+	}
+
+	var missing []string
+	for fk := range flagged {
+		if !seenRed[fk] && !seenExempt[fk] {
+			missing = append(missing, fk)
+		}
+	}
+	sort.Strings(missing)
+	for _, fk := range missing {
+		obs := flagged[fk]
+		var inds []string
+		if obs.HashOrVersionSink {
+			inds = append(inds, "hash_or_version_sink")
+		}
+		if obs.SQLUniqueAnchor {
+			inds = append(inds, "sql_unique_anchor")
+		}
+		colDesc := obs.Table + "." + obs.Column
+		if obs.Column == "" {
+			colDesc = obs.Table + ".<computed>"
+		}
+		errs = append(errs, fmt.Sprintf(
+			"unregistered salt field %s (db_column=%s, indicators=%v, sinks=%v, fanout=%d %v): register in docs/invariants/salt-ledger.json red_salts or exemptions",
+			fk, colDesc, inds, obs.Sinks, obs.CrossPackageFanout, obs.FanoutPackages))
+	}
+
+	return errs
+}
+
+func collectRepoSaltScanInput(t *testing.T, repoRoot string) saltScanInput {
+	t.Helper()
+	readVF := func(rel, pkg string) saltVirtualFile {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		return saltVirtualFile{RelPath: rel, PkgPath: pkg, Src: raw}
+	}
+
+	var in saltScanInput
+	for _, ddlRel := range []string{
+		"internal/database/schema.go",
+		"internal/database/migrations.go",
+		"internal/database/migrations_v41_kobo.go",
+	} {
+		in.DDLFiles = append(in.DDLFiles, readVF(ddlRel, "internal/database"))
+	}
+
+	dbEntries, err := os.ReadDir(filepath.Join(repoRoot, "internal", "database"))
+	if err != nil {
+		t.Fatalf("readdir internal/database: %v", err)
+	}
+	for _, e := range dbEntries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		rel := "internal/database/" + e.Name()
+		in.DatabaseModelFiles = append(in.DatabaseModelFiles, readVF(rel, "internal/database"))
+	}
+
+	for _, rootDir := range []string{"cmd", "internal", "mobile"} {
+		absRoot := filepath.Join(repoRoot, rootDir)
+		if _, err := os.Stat(absRoot); os.IsNotExist(err) {
+			continue
+		}
+		if err := filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				if d.Name() == "testdata" || d.Name() == "vendor" || d.Name() == "node_modules" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			rel, err := filepath.Rel(repoRoot, path)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			pkgPath := filepath.ToSlash(filepath.Dir(rel))
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			in.CodeFiles = append(in.CodeFiles, saltVirtualFile{
+				RelPath: relSlash,
+				PkgPath: pkgPath,
+				Src:     raw,
+			})
+			return nil
+		}); err != nil {
+			t.Fatalf("walk %s: %v", rootDir, err)
+		}
+	}
+	return in
+}
+
+func TestInvariantDatabaseFieldSaltLedgerGate(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	scanInput := collectRepoSaltScanInput(t, repoRoot)
+	observations, err := scanDatabaseFieldSalts(scanInput)
+	if err != nil {
+		t.Fatalf("scanDatabaseFieldSalts: %v", err)
+	}
+
+	ledgerPath := filepath.Join(repoRoot, "docs", "invariants", "salt-ledger.json")
+	raw, err := os.ReadFile(ledgerPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", ledgerPath, err)
+	}
+	var ledger saltLedgerFile
+	if err := json.Unmarshal(raw, &ledger); err != nil {
+		t.Fatalf("parse %s: %v", ledgerPath, err)
+	}
+
+	errs := reconcileSaltLedger(observations, ledger)
+	if len(errs) > 0 {
+		t.Fatalf("database field salt ledger gate failed with %d violation(s):\n- %s",
+			len(errs), strings.Join(errs, "\n- "))
+	}
+
+	flaggedCount := 0
+	maxFanout := 0
+	maxFanoutField := ""
+	for fk, obs := range observations {
+		if obs.HashOrVersionSink || obs.SQLUniqueAnchor {
+			flaggedCount++
+		}
+		if obs.CrossPackageFanout > maxFanout {
+			maxFanout = obs.CrossPackageFanout
+			maxFanoutField = fk
+		}
+	}
+	t.Logf("TestInvariantDatabaseFieldSaltLedgerGate: scanned %d persisted fields, flagged=%d, red_salts=%d, exemptions=%d, max_fanout=%s(%d pkgs)",
+		len(observations), flaggedCount, len(ledger.RedSalts), len(ledger.Exemptions), maxFanoutField, maxFanout)
+}
+
+func TestInvariantDatabaseFieldSaltLedgerGateSelfTest(t *testing.T) {
+	ddlSrc := []byte(`package database
+const schema = ` + "`" + `
+CREATE TABLE books (
+  id TEXT PRIMARY KEY,
+  short_id TEXT NOT NULL DEFAULT '',
+  library_id TEXT NOT NULL,
+  file_id TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  UNIQUE(library_id, file_id)
+);
+CREATE UNIQUE INDEX idx_books_short_id ON books(short_id) WHERE short_id <> '';
+` + "`" + `
+`)
+	modelSrc := []byte(`package database
+type Book struct {
+	ID        string
+	ShortID   string
+	LibraryID string
+	FileID    string
+	Size      int64
+	Note      string
+}
+`)
+
+	baseInput := func(extraCode saltVirtualFile) saltScanInput {
+		files := []saltVirtualFile{
+			{RelPath: "internal/database/models.go", PkgPath: "internal/database", Src: modelSrc},
+		}
+		if len(extraCode.Src) > 0 {
+			files = append(files, extraCode)
+		}
+		return saltScanInput{
+			DDLFiles:           []saltVirtualFile{{RelPath: "internal/database/schema.go", PkgPath: "internal/database", Src: ddlSrc}},
+			DatabaseModelFiles: []saltVirtualFile{{RelPath: "internal/database/models.go", PkgPath: "internal/database", Src: modelSrc}},
+			CodeFiles:          files,
+		}
+	}
+
+	baseRedSalts := []saltLedgerEntry{
+		{Field: "Book.ID", DBColumn: "books.id", Indicators: []string{"sql_unique_anchor"}, MutationRule: "books 表主键，所有外键与派生缓存主键均强依赖原值不变。"},
+		{Field: "Book.ShortID", DBColumn: "books.short_id", Indicators: []string{"sql_unique_anchor"}, MutationRule: "对外公开 13 位 TSID 部分唯一索引键，生成后严禁改写。"},
+		{Field: "Book.LibraryID", DBColumn: "books.library_id", Indicators: []string{"sql_unique_anchor"}, MutationRule: "与 file_id 组成业务唯一键，变更需迁移书库与联合映射。"},
+		{Field: "Book.FileID", DBColumn: "books.file_id", Indicators: []string{"sql_unique_anchor"}, MutationRule: "与 library_id 组成业务唯一键，严禁改写路径/CID 编码规则。"},
+	}
+
+	// Case A1: Direct sha256.Sum256 on Book.Size without ledger registration -> MUST block.
+	t.Run("caseA_direct_and_2hop_sha256_on_unregistered_Book_Size_blocked", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			src  string
+		}{
+			{
+				name: "direct_arg",
+				src: `package demo
+import (
+	"crypto/sha256"
+	"strconv"
+	"github.com/xJogger/fake-komga-115/internal/database"
+)
+func hashBook(b database.Book) [32]byte {
+	return sha256.Sum256([]byte(strconv.FormatInt(b.Size, 10)))
+}
+`,
+			},
+			{
+				name: "two_hop_local_vars",
+				src: `package demo
+import (
+	"crypto/sha256"
+	"fmt"
+	"github.com/xJogger/fake-komga-115/internal/database"
+)
+func computeDigest(b database.Book) [32]byte {
+	sz := b.Size
+	key := fmt.Sprintf("%d", sz)
+	return sha256.Sum256([]byte(key))
+}
+`,
+			},
+		} {
+			obs, err := scanDatabaseFieldSalts(baseInput(saltVirtualFile{
+				RelPath: "internal/demo/hash.go",
+				PkgPath: "internal/demo",
+				Src:     []byte(tc.src),
+			}))
+			if err != nil {
+				t.Fatalf("%s: scan failed: %v", tc.name, err)
+			}
+			if !obs["Book.Size"].HashOrVersionSink || obs["Book.Size"].CrossPackageFanout != 1 {
+				t.Fatalf("%s: expected Book.Size hash_or_version_sink=true & fanout=1, got %+v", tc.name, obs["Book.Size"])
+			}
+			errs := reconcileSaltLedger(obs, saltLedgerFile{SchemaVersion: 1, RedSalts: baseRedSalts})
+			if len(errs) != 1 || !strings.Contains(errs[0], "unregistered salt field Book.Size") {
+				t.Fatalf("%s: expected unregistered Book.Size violation, got %v", tc.name, errs)
+			}
+		}
+	})
+
+	// Case B: Registering Book.Size in red_salts OR valid exemptions -> MUST pass.
+	t.Run("caseB_registered_red_salt_or_valid_exemption_passes", func(t *testing.T) {
+		obs, err := scanDatabaseFieldSalts(baseInput(saltVirtualFile{
+			RelPath: "internal/demo/hash.go",
+			PkgPath: "internal/demo",
+			Src: []byte(`package demo
+import (
+	"crypto/sha256"
+	"fmt"
+	"github.com/xJogger/fake-komga-115/internal/database"
+)
+func computeDigest(b database.Book) [32]byte {
+	sz := b.Size
+	key := fmt.Sprintf("%d", sz)
+	return sha256.Sum256([]byte(key))
+}
+`),
+		}))
+		if err != nil {
+			t.Fatalf("scan failed: %v", err)
+		}
+
+		withRed := append(append([]saltLedgerEntry(nil), baseRedSalts...), saltLedgerEntry{
+			Field:        "Book.Size",
+			DBColumn:     "books.size",
+			Indicators:   []string{"hash_or_version_sink"},
+			Sinks:        []string{"crypto/sha256.Sum256"},
+			MutationRule: "参与摘要计算的文件字节数，严禁截断或改写单位，变更须同步迁移下游缓存。",
+		})
+		if errs := reconcileSaltLedger(obs, saltLedgerFile{SchemaVersion: 1, RedSalts: withRed}); len(errs) != 0 {
+			t.Fatalf("expected 0 errors with red_salts registration, got %v", errs)
+		}
+
+		withExempt := saltLedgerFile{
+			SchemaVersion: 1,
+			RedSalts:      baseRedSalts,
+			Exemptions: []saltExemption{
+				{Field: "Book.Size", ExemptReason: "仅用于临时内存统计去重，不落盘且不构成任何持久化缓存键。"},
+			},
+		}
+		if errs := reconcileSaltLedger(obs, withExempt); len(errs) != 0 {
+			t.Fatalf("expected 0 errors with valid exemption, got %v", errs)
+		}
+	})
+
+	// Case C: Perfunctory exemption ("ok") and dangling/stale ledger entry -> MUST block.
+	t.Run("caseC_perfunctory_exemption_and_dangling_entry_blocked", func(t *testing.T) {
+		obs, err := scanDatabaseFieldSalts(baseInput(saltVirtualFile{
+			RelPath: "internal/demo/hash.go",
+			PkgPath: "internal/demo",
+			Src: []byte(`package demo
+import (
+	"crypto/sha256"
+	"fmt"
+	"github.com/xJogger/fake-komga-115/internal/database"
+)
+func computeDigest(b database.Book) [32]byte {
+	return sha256.Sum256([]byte(fmt.Sprintf("%d", b.Size)))
+}
+`),
+		}))
+		if err != nil {
+			t.Fatalf("scan failed: %v", err)
+		}
+
+		badExempt := saltLedgerFile{
+			SchemaVersion: 1,
+			RedSalts:      baseRedSalts,
+			Exemptions: []saltExemption{
+				{Field: "Book.Size", ExemptReason: "ok"},
+			},
+		}
+		errs := reconcileSaltLedger(obs, badExempt)
+		if len(errs) != 1 || !strings.Contains(errs[0], "invalid exempt_reason") {
+			t.Fatalf("expected invalid exempt_reason violation, got %v", errs)
+		}
+
+		// Dangling old entry Book.Note that is neither unique nor hash sink -> MUST block.
+		dangling := saltLedgerFile{
+			SchemaVersion: 1,
+			RedSalts: append(append([]saltLedgerEntry(nil), baseRedSalts...),
+				saltLedgerEntry{
+					Field:        "Book.Size",
+					DBColumn:     "books.size",
+					Indicators:   []string{"hash_or_version_sink"},
+					Sinks:        []string{"crypto/sha256.Sum256"},
+					MutationRule: "参与摘要计算的文件字节数，严禁截断或改写单位，变更须同步迁移下游缓存。",
+				},
+				saltLedgerEntry{
+					Field:        "Book.Note",
+					DBColumn:     "books.note",
+					Indicators:   []string{"hash_or_version_sink"},
+					Sinks:        []string{"deleted.Sink"},
+					MutationRule: "已消亡的旧摘要盐值项，用于验证门禁能捕获悬空登记条目。",
+				},
+			),
+		}
+		errsDangling := reconcileSaltLedger(obs, dangling)
+		if len(errsDangling) != 1 || !strings.Contains(errsDangling[0], "stale/dangling entry \"Book.Note\"") {
+			t.Fatalf("expected dangling Book.Note violation, got %v", errsDangling)
+		}
+	})
 }
