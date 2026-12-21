@@ -18,7 +18,23 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
-const UserAgent = "fake-komga-115/0.1"
+const (
+	UserAgent        = "fake-komga-115/0.1"
+	DefaultRateBurst = 1
+	MinRateBurst     = 1
+	MaxRateBurst     = 20
+)
+
+// ClampRateBurst clamps the 115 token-bucket burst size into the safe [1, 20] window.
+func ClampRateBurst(v int) int {
+	if v < MinRateBurst {
+		return MinRateBurst
+	}
+	if v > MaxRateBurst {
+		return MaxRateBurst
+	}
+	return v
+}
 
 type File struct {
 	ID         string    `json:"id"`
@@ -278,6 +294,7 @@ func (c *Client) Reload(ctx context.Context) {
 	if requestRate <= 0 {
 		requestRate = 1
 	}
+	burst := ClampRateBurst(int(c.store.Int64Setting(ctx, "api_rate_burst", DefaultRateBurst)))
 	client := sdk.New(
 		sdk.WithAccessToken(account.AccessToken),
 		sdk.WithRefreshToken(account.RefreshToken),
@@ -288,11 +305,23 @@ func (c *Client) Reload(ctx context.Context) {
 		}),
 	)
 	client.SetHttpClient(c.http).SetUserAgent(UserAgent)
-	// Keep burst=1 on the shared rate.Limiter to prevent upstream 115 risk-control throttling. INVARIANT(§3.4)
+	// Default burst=1 on the shared rate.Limiter (configurable via api_rate_burst, clamped to [1, 20])
+	// to prevent unbounded bursts triggering upstream 115 risk-control throttling. INVARIANT(§3.4)
 	c.mu.Lock()
 	c.sdk = client
-	c.limiter = rate.NewLimiter(rate.Limit(requestRate), 1)
+	c.limiter = rate.NewLimiter(rate.Limit(requestRate), burst)
 	c.mu.Unlock()
+}
+
+// LimiterBurst reports the active token-bucket burst size of the shared 115 rate limiter.
+func (c *Client) LimiterBurst() int {
+	c.mu.RLock()
+	limiter := c.limiter
+	c.mu.RUnlock()
+	if limiter == nil {
+		return DefaultRateBurst
+	}
+	return limiter.Burst()
 }
 
 // SaveAndTest verifies candidate tokens via an ephemeral SDK client before saving and

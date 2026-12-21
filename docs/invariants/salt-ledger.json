@@ -591,6 +591,27 @@
       "mutation_rule": "13 位大写 TSID 部分唯一索引键，对外 API/OPDS 公开阅读列表标识；生成后严禁改写，反查必须携带 short_id <> ''。"
     },
     {
+      "field": "RetainedCoverRef.CoverKind",
+      "db_column": "retained_cover_refs.cover_kind",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["retained_cover_refs", "disk:imported-covers", "disk:book-covers"],
+      "mutation_rule": "retained_cover_refs WITHOUT ROWID 复合主键前导列，区分 imported_file 与 book_custom 封面保护命名空间；IsImportedCoverRefReferenced 与 IsBookCustomCoverRefRetained 依赖该前导列做 O(log N) 主键前缀点查防误删在保封面。"
+    },
+    {
+      "field": "RetainedCoverRef.CoverRef",
+      "db_column": "retained_cover_refs.cover_ref",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["retained_cover_refs", "disk:imported-covers", "disk:book-covers"],
+      "mutation_rule": "retained_cover_refs 复合主键第二列，对应 imported-covers/ 内容寻址文件名或 book-covers/ 自定义封面文件名；暂存记录核销或彻底删除前严禁释放该引用，避免孤儿清扫误删磁盘封面。"
+    },
+    {
+      "field": "RetainedUserRecord.ID",
+      "db_column": "retained_user_records.id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["retained_user_records", "retained_cover_refs.retained_id"],
+      "mutation_rule": "retained_user_records 主键与 retained_cover_refs 外键级联锚点，用于三删路径暂存与管理端/详情页精准核销；合并更新须保留原主键稳定。"
+    },
+    {
       "field": "Series.CID",
       "db_column": "series.cid",
       "indicators": ["sql_unique_anchor"],

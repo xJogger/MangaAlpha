@@ -764,6 +764,8 @@
         <span>${esc(title)}</span>
       </div>
 
+      <div id="series-retained-banner"></div>
+
       <section class="detail-hero"${isOneShotView ? ` data-oneshot-detail="1" data-oneshot-book-id="${esc(oneShotBook.id)}"` : ''}>
         <div class="detail-cover-col">
           <div class="detail-cover-frame">
@@ -1670,6 +1672,13 @@
     loadSeriesCollectionsBar(seriesID);
     if (isOneShotView && oneShotBook && typeof loadBookReadListsBar === 'function') {
       loadBookReadListsBar(oneShotBook.id);
+    }
+    if (typeof loadDetailRetainedBanner === 'function') {
+      loadDetailRetainedBanner('series', seriesID, {
+        containerId: 'series-retained-banner',
+        isCurrent: onCurrentSeries,
+        onRestored: () => renderSeriesDetail(seriesID, { silent: true }),
+      });
     }
 
     content.querySelectorAll('button[data-maint]').forEach((btn) => {

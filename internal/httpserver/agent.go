@@ -3,6 +3,7 @@ package httpserver
 import (
 	"database/sql"
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
+	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 )
 
 func (s *Server) agentRoutes(r chi.Router) {
@@ -779,6 +781,10 @@ func (s *Server) agentPatchSettings(w http.ResponseWriter, r *http.Request) {
 		case bool:
 			converted[k] = strconv.FormatBool(typed)
 		case float64:
+			if k == "api_rate_burst" && (math.IsNaN(typed) || math.IsInf(typed, 0) || math.Trunc(typed) != typed) {
+				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "api_rate_burst must be an integer between 1 and 20")
+				return
+			}
 			converted[k] = strconv.FormatInt(int64(typed), 10)
 		default:
 			writeError(w, http.StatusBadRequest, "INVALID_SETTING", "Unsupported value type for "+k)
@@ -817,6 +823,13 @@ func (s *Server) agentPatchSettings(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "api_rate_per_second must be positive")
 				return
 			}
+		case k == "api_rate_burst":
+			num, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil || num < oneonefive.MinRateBurst || num > oneonefive.MaxRateBurst {
+				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "api_rate_burst must be an integer between 1 and 20")
+				return
+			}
+			converted[k] = strconv.FormatInt(num, 10)
 		default:
 			writeError(w, http.StatusBadRequest, "INVALID_SETTING", "Unknown setting: "+k)
 			return
@@ -828,6 +841,8 @@ func (s *Server) agentPatchSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.client.Reload(r.Context())
+	if s.client != nil {
+		s.client.Reload(r.Context())
+	}
 	s.getSettings(w, r)
 }

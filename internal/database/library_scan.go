@@ -152,11 +152,11 @@ func (s *Store) CommitLibraryScan(ctx context.Context, libraryID, runID string) 
 	tx := mtx.tx
 
 	var launched, oneShot bool
-	var startedAtRaw, oneshotsDirectory string
+	var startedAtRaw, oneshotsDirectory, libName, libProvider string
 	if err := tx.QueryRowContext(ctx, `
-SELECT r.started_at IS NOT NULL,COALESCE(r.started_at,''),l.one_shot,l.oneshots_directory FROM scan_runs r JOIN libraries l ON l.id=r.library_id
+SELECT r.started_at IS NOT NULL,COALESCE(r.started_at,''),l.one_shot,l.oneshots_directory,l.name,l.provider_type FROM scan_runs r JOIN libraries l ON l.id=r.library_id
 WHERE r.id=? AND l.id=? AND r.status='running' AND r.cancel_requested=0 AND l.enabled=1`,
-		runID, libraryID).Scan(&launched, &startedAtRaw, &oneShot, &oneshotsDirectory); err != nil {
+		runID, libraryID).Scan(&launched, &startedAtRaw, &oneShot, &oneshotsDirectory, &libName, &libProvider); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return context.Canceled
 		}
@@ -284,11 +284,44 @@ WHERE c.cover_kind='imported_file' AND s.library_id=?
 			return err
 		}
 	}
+	if libProvider != ProviderUnion {
+		deleteBookIDs, err := queryStringColumnTx(ctx, tx, `
+SELECT b.id FROM books b WHERE b.library_id=?
+ AND NOT EXISTS (SELECT 1 FROM scan_books_staging t WHERE t.run_id=? AND t.library_id=b.library_id AND t.file_id=b.file_id)`,
+			libraryID, runID)
+		if err != nil {
+			return err
+		}
+		if len(deleteBookIDs) > 0 {
+			retainedRefs, err := retainDeletedBooksTx(ctx, tx, libraryID, libName, deleteBookIDs)
+			if err != nil {
+				return err
+			}
+			coverRefs = filterExcludedCoverRefs(coverRefs, retainedRefs)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `
 DELETE FROM books WHERE library_id=?
  AND NOT EXISTS (SELECT 1 FROM scan_books_staging t WHERE t.run_id=? AND t.library_id=books.library_id AND t.file_id=books.file_id)`,
 		libraryID, runID); err != nil {
 		return err
+	}
+	if libProvider != ProviderUnion {
+		deleteSeriesIDs, err := queryStringColumnTx(ctx, tx, `
+SELECT s.id FROM series s WHERE s.library_id=?
+ AND NOT EXISTS (SELECT 1 FROM scan_series_staging t WHERE t.run_id=? AND t.id=s.id)
+ AND NOT EXISTS (SELECT 1 FROM books b WHERE b.series_id=s.id)`,
+			libraryID, runID)
+		if err != nil {
+			return err
+		}
+		if len(deleteSeriesIDs) > 0 {
+			retainedRefs, err := retainDeletedSeriesTx(ctx, tx, libraryID, libName, deleteSeriesIDs)
+			if err != nil {
+				return err
+			}
+			coverRefs = filterExcludedCoverRefs(coverRefs, retainedRefs)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 DELETE FROM series WHERE library_id=?

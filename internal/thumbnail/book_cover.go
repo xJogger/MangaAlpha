@@ -818,9 +818,39 @@ func (s *Service) DeleteBookCustomCover(ctx context.Context, bookID string) erro
 	if meta.CustomCoverPath == "" || !filepath.IsLocal(meta.CustomCoverPath) || filepath.Base(meta.CustomCoverPath) != meta.CustomCoverPath {
 		return nil
 	}
+	if retained, rErr := s.store.IsBookCustomCoverRefRetained(ctx, meta.CustomCoverPath); rErr == nil && retained {
+		return nil
+	}
 	// The binding has been removed. A stale disk entry cannot affect resolution.
 	_ = os.Remove(filepath.Join(s.bookCoverDir, meta.CustomCoverPath))
 	return nil
+}
+
+// RemoveUnusedBookCustomCovers removes orphaned book-covers/ files freed when
+// retained user records are permanently deleted from the vault.
+func (s *Service) RemoveUnusedBookCustomCovers(ctx context.Context, names []string) {
+	if s == nil || s.store == nil || s.bookCoverDir == "" || len(names) == 0 {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	s.bookCoverMu.Lock()
+	defer s.bookCoverMu.Unlock()
+	seen := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		base := filepath.Base(strings.TrimSpace(name))
+		if base == "" || base == "." || base == ".." || base != strings.TrimSpace(name) || !filepath.IsLocal(base) || strings.ContainsAny(base, `/\:`) {
+			continue
+		}
+		if _, dup := seen[base]; dup {
+			continue
+		}
+		seen[base] = struct{}{}
+		retained, err := s.store.IsBookCustomCoverRefRetained(ctx, base)
+		if err != nil || retained {
+			continue
+		}
+		_ = os.Remove(filepath.Join(s.bookCoverDir, base))
+	}
 }
 
 func bookCustomCoverName(id string) string {

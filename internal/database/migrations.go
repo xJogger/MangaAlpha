@@ -195,6 +195,9 @@ func applyMigrations(db *sql.DB) error {
 	if err := ensureBookProgressWriteOrder(db); err != nil {
 		return err
 	}
+	if err := ensureRetainedUserRecordsSchema(db); err != nil {
+		return err
+	}
 	migrations := []struct {
 		table      string
 		column     string
@@ -2180,6 +2183,19 @@ func ensureExternalIngestLogsTable(db *sql.DB) error {
 	}
 	defer mtx.Rollback()
 	if _, err := mtx.tx.ExecContext(ctx, externalIngestLogsSchema); err != nil {
+		return err
+	}
+	return mtx.Commit()
+}
+
+func ensureRetainedUserRecordsSchema(db *sql.DB) error {
+	ctx := context.Background()
+	mtx, err := beginDBTx(ctx, db)
+	if err != nil {
+		return err
+	}
+	defer mtx.Rollback()
+	if _, err := mtx.tx.ExecContext(ctx, retainedUserRecordsSchema); err != nil {
 		return err
 	}
 	return mtx.Commit()

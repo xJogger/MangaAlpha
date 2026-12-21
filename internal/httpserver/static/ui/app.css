@@ -1728,6 +1728,53 @@ img.cover-empty {
   overflow-wrap: anywhere;
 }
 
+.retained-restore-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--accent-40-border);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.retained-restore-text {
+  flex: 1 1 220px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.retained-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.retained-toolbar input[type="search"] {
+  flex: 1 1 200px;
+  min-width: 0;
+  max-width: 360px;
+}
+
+.retained-match-link {
+  color: var(--success);
+  font-weight: 600;
+  font-size: 12.5px;
+  text-decoration: none;
+}
+
+.retained-match-link:hover {
+  text-decoration: underline;
+}
+
 .epub-notice {
   display: flex;
   flex-wrap: wrap;

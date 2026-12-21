@@ -2171,4 +2171,225 @@ test('§5.6 behavioral contract: renderAdminSettings renders interactive setting
   assert.ok(offlineCard.querySelector('#fb-submit-form'), 'successful ?refresh=1 retry must transition feedback card to online form');
 });
 
+test('admin settings renders 115 api_rate_burst input and retained records vault card right below archive passwords card', async () => {
+  const settingsSlice = extractSlice('  async function renderAdminSettings(body) {', '  // --- Admin Security & API Keys Tab ---');
+  const retainedSlice = extractSlice('  // --- Retained User Records Vault Card & Detail Restore Banner ---', '  // --- Admin Console (/admin) ---');
+  const fmtMiBSlice = extractSlice('  function fmtMiB(n) {', '  function bytesToMiBInput(');
+  const mibHelperSlice = extractSlice('  function bytesToMiBInput(', '  function fmtTime(');
+
+  const apiCalls = [];
+  const toasts = [];
+  const byId = new Map();
+
+  function makeEl(tag, attrs = {}) {
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: attrs.id || '',
+      value: attrs.value || '',
+      checked: Boolean(attrs.checked),
+      disabled: false,
+      isConnected: true,
+      textContent: '',
+      _html: '',
+      _attrs: { ...attrs },
+      _children: [],
+      elements: {},
+      getAttribute(k) { return this._attrs[k] ?? null; },
+      setAttribute(k, v) { this._attrs[k] = String(v); },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const res = [];
+        const walk = (node) => {
+          for (const ch of node._children || []) {
+            if (sel.startsWith('#') && ch.id === sel.slice(1)) res.push(ch);
+            else if (sel === 'button[data-retained-restore]' && ch.getAttribute('data-retained-restore') !== null) res.push(ch);
+            else if (sel === 'button[data-retained-del]' && ch.getAttribute('data-retained-del') !== null) res.push(ch);
+            else if (sel === 'button[data-apw-toggle]' && ch.getAttribute('data-apw-toggle') !== null) res.push(ch);
+            else if (sel === 'button[data-apw-del-group]' && ch.getAttribute('data-apw-del-group') !== null) res.push(ch);
+            else if (sel === 'button[data-apw-del-binding]' && ch.getAttribute('data-apw-del-binding') !== null) res.push(ch);
+            else if (sel === 'button[data-clear-cache]' && ch.getAttribute('data-clear-cache') !== null) res.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return res;
+      },
+      get innerHTML() { return this._html; },
+      set innerHTML(html) {
+        this._html = String(html);
+        this._children = [];
+        const tagRe = /<(form|div|button|input)\b([^>]*)>/gi;
+        let m;
+        while ((m = tagRe.exec(this._html)) !== null) {
+          const t = m[1].toLowerCase();
+          const attrText = m[2];
+          const a = {};
+          const attrRe = /([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g;
+          let am;
+          while ((am = attrRe.exec(attrText)) !== null) {
+            a[am[1]] = am[2] !== undefined ? am[2] : '';
+          }
+          const child = makeEl(t, a);
+          this._children.push(child);
+          if (child.id) byId.set(child.id, child);
+        }
+      },
+    };
+    return el;
+  }
+
+  const root = makeEl('div', { id: 'admin-settings-body' });
+  const retainedPayload = {
+    items: [
+      {
+        id: 'ret_1',
+        recordKind: 'series',
+        origName: '银河英雄传说',
+        origLibraryName: '旧本地库',
+        hasProgress: false,
+        hasManualMeta: true,
+        hasCustomCover: true,
+        hasCollections: true,
+        progressUserCount: 0,
+        collectionCount: 1,
+        readListCount: 0,
+        matchedSeriesId: '0000000000S99',
+        matchedLibraryName: '新主库',
+        deletedAt: '2026-04-02T10:00:00Z',
+      },
+      {
+        id: 'ret_2',
+        recordKind: 'book',
+        origName: '第一卷',
+        origFileName: 'Vol01.cbz',
+        origLibraryName: '旧本地库',
+        hasProgress: true,
+        hasManualMeta: false,
+        hasCustomCover: false,
+        hasCollections: false,
+        progressUserCount: 2,
+        collectionCount: 0,
+        readListCount: 0,
+        matchedSeriesId: '0000000000S99',
+        matchedBookId: '0000000000B99',
+        matchedLibraryName: '新主库',
+        deletedAt: '2026-04-02T10:01:00Z',
+      },
+    ],
+    total: 2,
+    page: 0,
+    size: 20,
+    matchedCount: 2,
+  };
+
+  const ctx = vm.createContext({
+    URLSearchParams,
+    Map,
+    Set,
+    FormData: class {
+      constructor() {
+        this._vals = {
+          api_rate_per_second: '2',
+          api_rate_burst: '3',
+          downurl_ttl_seconds: '1200',
+          page_prefetch_count: '2',
+          volume_index_prefetch_remaining_pages: '10',
+          range_block_size_mib: '1',
+          range_cache_max_mib: '10240',
+          page_cache_max_mib: '5120',
+          max_page_size_mib: '100',
+        };
+      }
+      get(k) { return this._vals[k] ?? ''; }
+    },
+    document: {
+      getElementById: (id) => byId.get(id) || null,
+    },
+    navigator: { userAgent: 'Mozilla/5.0' },
+    location: { pathname: '/admin', search: '?tab=settings', hash: '' },
+    CSS: { escape: (v) => String(v) },
+    routeSeq: 1,
+    state: {
+      routeSeq: 1,
+      auth: { userId: 'u-admin', isAdmin: true },
+      taxonomies: { loaded: true },
+    },
+    esc: (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    fmtBytes: (n) => `${n} B`,
+    fmtTime: (t) => String(t || '-'),
+    selfUpdateLayoutLabel: (v) => String(v || ''),
+    selfUpdateProgressHTML: () => '',
+    isSelfUpdateBusyState: () => false,
+    paintAdminUpdateBanner: () => {},
+    jumpToSection: () => {},
+    bumpCoverVersion: () => {},
+    confirmModal: async () => true,
+    toast: (msg, type) => toasts.push({ msg, type }),
+    renderAdminFeedbackCardHTML: () => '<div class="card" id="admin-feedback-card">fb</div>',
+    bindAdminFeedbackCard: () => {},
+    api: async (url, opts = {}) => {
+      const method = (opts.method || 'GET').toUpperCase();
+      apiCalls.push({ url, method, body: opts.body });
+      if (url === '/admin/api/cache') return { entries: {}, seriesThumbnails: {}, bangumiCovers: {} };
+      if (url === '/admin/api/settings' && method === 'GET') {
+        return { api_rate_per_second: '2', api_rate_burst: '3', listenPort: '25600' };
+      }
+      if (url.startsWith('/admin/api/diagnostics')) return { status: {}, events: [] };
+      if (url === '/admin/api/update/status') return { currentVersion: 'v0.0.0-test' };
+      if (url === '/admin/api/archive-passwords') return { groups: [], totalPasswords: 0, totalBindings: 0 };
+      if (url.startsWith('/admin/api/retained-records') && method === 'GET') return retainedPayload;
+      if (url === '/admin/api/retained-records/restore-matched' && method === 'POST') return { restoredCount: 2 };
+      return {};
+    },
+  });
+
+  vm.runInNewContext(`${fmtMiBSlice}\n${mibHelperSlice}\n${retainedSlice}\n${settingsSlice}\nthis.renderAdminSettings = renderAdminSettings;`, ctx);
+  await ctx.renderAdminSettings(root);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 1. 115 api_rate_burst input rendered alongside api_rate_per_second and submitted on save
+  assert.ok(root.innerHTML.includes('name="api_rate_burst"'), 'settings form must include api_rate_burst input');
+  assert.ok(root.innerHTML.includes('115 突发请求上限 (Burst)'), 'settings form must display 115 burst label');
+  const sysForm = byId.get('sys-settings-form');
+  assert.ok(sysForm && typeof sysForm.onsubmit === 'function');
+  await sysForm.onsubmit({ preventDefault() {}, target: { elements: { volume_index_prefetch_enabled: { checked: false } } } });
+  await new Promise((r) => setTimeout(r, 20));
+  const putSettings = apiCalls.find((c) => c.url === '/admin/api/settings' && c.method === 'PUT');
+  assert.ok(putSettings && putSettings.body.api_rate_burst === '3', 'PUT /admin/api/settings must submit api_rate_burst');
+
+  // 2. Vault card sits directly below archive passwords card and above feedback card
+  const apwIdx = root.innerHTML.indexOf('已记住的压缩包密码');
+  const retIdx = root.innerHTML.indexOf('id="admin-retained-records-card"');
+  const fbIdx = root.innerHTML.indexOf('id="admin-feedback-card"');
+  assert.ok(apwIdx > 0 && retIdx > apwIdx && fbIdx > retIdx, 'retained vault card must mount strictly below archive passwords card and above feedback card');
+
+  // 3. Vault card renders badges, green matched links, and wires batch restore / single restore / delete / clear
+  const card = byId.get('admin-retained-records-card');
+  assert.ok(card.innerHTML.includes('已移除作品与单卷的用户历史记录'));
+  assert.ok(card.innerHTML.includes('阅读进度 2 账号'));
+  assert.ok(card.innerHTML.includes('手工元数据'));
+  assert.ok(card.innerHTML.includes('自定义封面'));
+  assert.ok(card.innerHTML.includes('收藏夹 1'));
+  assert.ok(card.innerHTML.includes('class="retained-match-link"'));
+  assert.ok(card.innerHTML.includes('/series/0000000000S99'));
+  assert.ok(card.innerHTML.includes('/book/0000000000B99'));
+
+  const restoreAllBtn = byId.get('retained-restore-all-matched');
+  assert.ok(restoreAllBtn && typeof restoreAllBtn.onclick === 'function');
+  await restoreAllBtn.onclick();
+  assert.ok(apiCalls.some((c) => c.url === '/admin/api/retained-records/restore-matched' && c.method === 'POST'));
+
+  const singleRestoreBtn = card.querySelectorAll('button[data-retained-restore]')[0];
+  await singleRestoreBtn.onclick();
+  assert.ok(apiCalls.some((c) => c.url === '/admin/api/retained-records/ret_1/restore' && c.method === 'POST'));
+
+  const singleDelBtn = card.querySelectorAll('button[data-retained-del]')[0];
+  await singleDelBtn.onclick();
+  assert.ok(apiCalls.some((c) => c.url === '/admin/api/retained-records/ret_1' && c.method === 'DELETE'));
+
+  const clearBtn = byId.get('retained-clear-all');
+  await clearBtn.onclick();
+  assert.ok(apiCalls.some((c) => c.url === '/admin/api/retained-records' && c.method === 'DELETE'));
+});
+
 

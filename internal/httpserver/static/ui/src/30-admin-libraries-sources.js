@@ -1242,24 +1242,64 @@
     body.querySelectorAll('button[data-lib-del]').forEach((btn) => {
       btn.onclick = async () => {
         if (btn.disabled) return;
-        const confirmed = await confirmModal('确认删除该书库及其索引记录？（不会删除网盘或磁盘上的原始文件；若删除联合库，其物理子库会自动恢复独立显示）', {
-          title: '删除书库',
-          confirmText: '确认删除',
-        });
-        if (!confirmed || !btn.isConnected || btn.disabled) return;
-        const origText = btn.textContent;
-        btn.disabled = true;
-        btn.textContent = '删除中…';
-        try {
-          await api(`/admin/api/libraries/${encodeURIComponent(btn.getAttribute('data-lib-del'))}`, { method: 'DELETE' });
-          state.libraries = [];
-          toast('书库已删除');
-          void refreshLibraries();
-        } catch (err) {
-          btn.disabled = false;
-          btn.textContent = origText;
-          toast(err.message, 'error');
+        const libId = btn.getAttribute('data-lib-del');
+        const libObj = libByID.get(libId);
+        const isUnion = Boolean(libObj && libObj.providerType === 'union');
+        const execDelete = async (retainUserRecords) => {
+          if (!btn.isConnected || btn.disabled) return;
+          const origText = btn.textContent;
+          btn.disabled = true;
+          btn.textContent = '删除中…';
+          try {
+            const qs = (!isUnion && retainUserRecords === false) ? '?retain_user_records=0' : '';
+            await api(`/admin/api/libraries/${encodeURIComponent(libId)}${qs}`, { method: 'DELETE' });
+            state.libraries = [];
+            toast('书库已删除');
+            void refreshLibraries();
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = origText;
+            toast(err.message, 'error');
+          }
+        };
+        if (isUnion || typeof openModal !== 'function') {
+          const confirmed = await confirmModal('确认删除该书库及其索引记录？（不会删除网盘或磁盘上的原始文件；若删除联合库，其物理子库会自动恢复独立显示）', {
+            title: '删除书库',
+            confirmText: '确认删除',
+          });
+          if (!confirmed) return;
+          await execDelete(true);
+          return;
         }
+        const libName = (libObj && libObj.name) || libId;
+        openModal({
+          title: '删除书库',
+          maxWidth: '500px',
+          bodyHTML: `
+            <p style="margin:0 0 12px;line-height:1.6">确认删除书库「<strong>${esc(libName)}</strong>」及其索引记录？（不会删除网盘或磁盘上的原始文件）</p>
+            <label class="check-row" style="margin-top:8px">
+              <input type="checkbox" id="lib-del-retain-records" checked>
+              <span>保留该书库内的阅读记录与人工修改过的元数据（以便后续恢复）</span>
+            </label>
+          `,
+          footHTML: `
+            <button type="button" class="btn" id="lib-del-cancel">取消</button>
+            <button type="button" class="btn btn-primary" id="lib-del-confirm">确认删除</button>
+          `,
+          onMount: () => {
+            const cancelBtn = document.getElementById('lib-del-cancel');
+            const confirmBtn = document.getElementById('lib-del-confirm');
+            if (cancelBtn) cancelBtn.onclick = closeModal;
+            if (confirmBtn) {
+              confirmBtn.onclick = () => {
+                const retainEl = document.getElementById('lib-del-retain-records');
+                const retain = retainEl ? Boolean(retainEl.checked) : true;
+                closeModal();
+                void execDelete(retain);
+              };
+            }
+          },
+        });
       };
     });
   }

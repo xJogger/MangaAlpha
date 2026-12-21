@@ -239,12 +239,17 @@ INSERT INTO series_metadata(series_id,is_nsfw,nsfw_lock,updated_at) VALUES ('wor
 		t.Fatalf("matching or thumbnail browsing opened an archive: count=%d err=%v", indexes, err)
 	}
 	request(adminKey, http.MethodDelete, "/admin/api/libraries/lib", "", http.StatusNoContent)
+	// Series had nsfw_lock=1 so default library deletion retains it in the data vault and protects its imported cover.
+	if _, _, err := importedcover.Read(filepath.Join(srv.runtime.DataDir, "imported-covers"), ref); err != nil {
+		t.Fatalf("retained series lost its imported cover before vault purge: %v", err)
+	}
+	request(adminKey, http.MethodDelete, "/admin/api/retained-records", "", http.StatusOK)
 	if _, _, err := importedcover.Read(filepath.Join(srv.runtime.DataDir, "imported-covers"), ref); !os.IsNotExist(err) {
-		t.Fatalf("catalog deletion left an orphaned import: %v", err)
+		t.Fatalf("catalog deletion + vault purge left an orphaned import: %v", err)
 	}
 	thumb, _ := importedcover.ThumbnailPath(filepath.Join(srv.runtime.DataDir, "imported-covers"), ref)
 	if _, err := os.Stat(thumb); !os.IsNotExist(err) {
-		t.Fatalf("catalog deletion left an orphaned derivative: %v", err)
+		t.Fatalf("catalog deletion + vault purge left an orphaned derivative: %v", err)
 	}
 }
 

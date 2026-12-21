@@ -3564,4 +3564,92 @@ test('v4.5.2 2-P2-1 & 2-P2-3: library cards render 3-state watchStatus and edit 
   assert.equal(putUnsup[2].watchEnabled, false, 'explicit watchSupported=false must send watchEnabled=false');
 });
 
+test('delete library modal defaults retain_user_records checked and passes ?retain_user_records=0 when unchecked', async () => {
+  const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
+  const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
+  const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
+
+  const libraries = [
+    { id: 'lib-phys', name: '本地主库', providerType: 'local', rootPath: '/comics', enabled: true, seriesCount: 3, bookCount: 10, comicBytes: 512 },
+  ];
+  const requests = [];
+  const { doc, makeContainer } = createFakeDOM();
+  const body = makeContainer('admin-body');
+  const modalBody = makeContainer('modal-body');
+  const modalFoot = makeContainer('modal-foot');
+
+  const ctx = vm.createContext({
+    document: doc,
+    window: { addEventListener() {}, removeEventListener() {} },
+    navigator: { userAgent: 'Mozilla/5.0' },
+    location: { pathname: '/admin', search: '?tab=libraries' },
+    CSS: { escape: (v) => String(v) },
+    routeSeq: 1,
+    state: { routeSeq: 1, auth: { userId: 'u-admin', isAdmin: true }, libraries: [], extMetaBatchSubmitting: false, adminTab: 'libraries' },
+    currentUserId: () => 'u-admin',
+    esc: (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'),
+    fmtBytes: () => '0 B',
+    fmtTime: () => '-',
+    providerLabel: (p) => p,
+    formatScheduleSummary: () => '',
+    extNormalizeChain: () => [],
+    openLibraryChainModal: () => {},
+    openBatchMaintModal: () => {},
+    confirmModal: async () => true,
+    toast: () => {},
+    navigate: () => {},
+    closeModal: () => {},
+    setTimeout: (fn) => { fn(); return 1; },
+    clearTimeout: () => {},
+    openModal: (cfg) => {
+      modalBody.innerHTML = cfg.bodyHTML || '';
+      modalFoot.innerHTML = cfg.footHTML || '';
+      if (cfg.onMount) cfg.onMount(modalBody);
+    },
+    api: async (url, opts = {}) => {
+      const method = (opts.method || 'GET').toUpperCase();
+      requests.push([url, method]);
+      if (url === '/admin/api/libraries' && method === 'GET') return libraries;
+      if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
+      if (url === '/admin/api/sweep-prefs') return { prefs: {} };
+      if (url === '/admin/api/metadata/overview') return { sources: [], libraryChains: {} };
+      return {};
+    },
+  });
+
+  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
+  await ctx.renderAdminLibraries(body);
+
+  // 1. Clicking delete opens modal with default-checked retention checkbox and sends DELETE without ?retain_user_records=0
+  let delBtn = body.querySelectorAll('button[data-lib-del]').find((b) => b.getAttribute('data-lib-del') === 'lib-phys');
+  assert.ok(delBtn);
+  delBtn.onclick();
+  const retainBox = doc.getElementById('lib-del-retain-records');
+  assert.ok(retainBox, 'delete library modal must render #lib-del-retain-records checkbox');
+  assert.equal(retainBox.checked, true, 'retention checkbox must be checked by default');
+  assert.match(modalBody.innerHTML, /保留该书库内的阅读记录与人工修改过的元数据/);
+  requests.length = 0;
+  doc.getElementById('lib-del-confirm').onclick();
+  await flushMicrotasks();
+  assert.ok(
+    requests.some(([u, m]) => u === '/admin/api/libraries/lib-phys' && m === 'DELETE'),
+    'default checked confirmation must call DELETE /admin/api/libraries/lib-phys',
+  );
+
+  // 2. Unchecking the retention checkbox sends ?retain_user_records=0
+  await ctx.renderAdminLibraries(body);
+  delBtn = body.querySelectorAll('button[data-lib-del]').find((b) => b.getAttribute('data-lib-del') === 'lib-phys');
+  delBtn.onclick();
+  const retainBox2 = doc.getElementById('lib-del-retain-records');
+  retainBox2.checked = false;
+  requests.length = 0;
+  doc.getElementById('lib-del-confirm').onclick();
+  await flushMicrotasks();
+  assert.ok(
+    requests.some(([u, m]) => u === '/admin/api/libraries/lib-phys?retain_user_records=0' && m === 'DELETE'),
+    'unchecked confirmation must call DELETE /admin/api/libraries/lib-phys?retain_user_records=0',
+  );
+});
+
 

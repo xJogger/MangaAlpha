@@ -20,6 +20,34 @@ func (s *Store) importedCoverCleanup() func(context.Context, []string) {
 	return s.coverCleanup
 }
 
+// SetBookCustomCoverCleanup installs the callback for book-covers/ files orphaned
+// when retained user records are permanently deleted without restoration.
+func (s *Store) SetBookCustomCoverCleanup(cleanup func(context.Context, []string)) {
+	s.coverCleanupMu.Lock()
+	defer s.coverCleanupMu.Unlock()
+	s.bookCoverCleanup = cleanup
+}
+
+func (s *Store) bookCustomCoverCleanup() func(context.Context, []string) {
+	s.coverCleanupMu.RLock()
+	defer s.coverCleanupMu.RUnlock()
+	return s.bookCoverCleanup
+}
+
+func filterExcludedCoverRefs(refs []string, protected map[string]struct{}) []string {
+	if len(refs) == 0 || len(protected) == 0 {
+		return refs
+	}
+	out := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if _, keep := protected[ref]; keep {
+			continue
+		}
+		out = append(out, ref)
+	}
+	return out
+}
+
 func queryImportedCoverRefs(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]string, error) {
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {

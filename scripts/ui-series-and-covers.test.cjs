@@ -3444,3 +3444,101 @@ test('v4.5.1 1A: coverThumbURL includes placeholder=1 and 404/exhausted cover ad
   assert.equal(img404.classes.has('cover-empty'), false);
 });
 
+test('detail retained restore banner differentiates admin full restore vs non-admin self-progress restore', async () => {
+  const retainedSlice = extractSlice('  // --- Retained User Records Vault Card & Detail Restore Banner ---', '  // --- Admin Console (/admin) ---');
+
+  async function runCase({ uid, kind, entityID, matchResponse }) {
+    const apiCalls = [];
+    const toasts = [];
+    let restoredCalled = 0;
+    let coverBumped = 0;
+    const bannerBox = {
+      _html: '',
+      _btn: null,
+      get innerHTML() { return this._html; },
+      set innerHTML(v) {
+        this._html = String(v);
+        this._btn = this._html.includes('id="detail-retained-restore-btn"')
+          ? { id: 'detail-retained-restore-btn', disabled: false, isConnected: true, textContent: '', onclick: null }
+          : null;
+      },
+      querySelector(sel) { return sel === '#detail-retained-restore-btn' ? this._btn : null; },
+    };
+    const ctx = vm.createContext({
+      document: {
+        getElementById: (id) => (id === 'series-retained-banner' || id === 'book-retained-banner' ? bannerBox : bannerBox._btn),
+      },
+      currentUserId: () => uid,
+      esc: (v) => String(v == null ? '' : v),
+      bumpCoverVersion: () => { coverBumped += 1; },
+      toast: (msg, type) => toasts.push({ msg, type }),
+      api: async (url, opts = {}) => {
+        apiCalls.push({ url, method: (opts.method || 'GET').toUpperCase(), headers: opts.headers || {} });
+        if (url.endsWith('/retained-matches')) return matchResponse;
+        if (url.endsWith('/retained-restore')) return { restoredCount: 1, progressRestored: 1 };
+        return {};
+      },
+    });
+    vm.runInNewContext(`${retainedSlice}\nthis.loadDetailRetainedBanner = loadDetailRetainedBanner;`, ctx);
+    ctx.loadDetailRetainedBanner(kind, entityID, {
+      isCurrent: () => true,
+      onRestored: () => { restoredCalled += 1; },
+    });
+    await flushMicrotasks();
+    return { bannerBox, apiCalls, toasts, getRestoredCalled: () => restoredCalled, getCoverBumped: () => coverBumped };
+  }
+
+  // 1. Admin on series detail sees "恢复数据记录" and POSTs /api/v1/series/{id}/retained-restore with X-FK115-User-Id
+  const adm = await runCase({
+    uid: 'admin',
+    kind: 'series',
+    entityID: '0000000000SN1',
+    matchResponse: {
+      isAdmin: true,
+      canRestore: true,
+      hasManualMeta: true,
+      hasCustomCover: true,
+      progressUserCount: 2,
+      collectionCount: 1,
+      records: [{ id: 'ret_1' }],
+    },
+  });
+  assert.ok(adm.bannerBox.innerHTML.includes('恢复数据记录'));
+  assert.ok(adm.bannerBox.innerHTML.includes('手工元数据'));
+  assert.ok(adm.bannerBox._btn && typeof adm.bannerBox._btn.onclick === 'function');
+  await adm.bannerBox._btn.onclick();
+  const admPost = adm.apiCalls.find((c) => c.url === '/api/v1/series/0000000000SN1/retained-restore' && c.method === 'POST');
+  assert.ok(admPost && admPost.headers['X-FK115-User-Id'] === 'admin');
+  assert.equal(adm.getRestoredCalled(), 1);
+  assert.equal(adm.getCoverBumped(), 1);
+
+  // 2. Non-admin with own progress on book detail sees ONLY "恢复我的阅读进度"
+  const bob = await runCase({
+    uid: 'u-bob',
+    kind: 'book',
+    entityID: '0000000000BN1',
+    matchResponse: {
+      isAdmin: false,
+      canRestore: false,
+      canRestoreOwnProgress: true,
+      records: [{ id: 'ret_2', targetBookName: 'Vol01.cbz', page: 33, completed: false }],
+    },
+  });
+  assert.ok(bob.bannerBox.innerHTML.includes('恢复我的阅读进度'));
+  assert.equal(bob.bannerBox.innerHTML.includes('恢复数据记录'), false);
+  await bob.bannerBox._btn.onclick();
+  const bobPost = bob.apiCalls.find((c) => c.url === '/api/v1/books/0000000000BN1/retained-restore' && c.method === 'POST');
+  assert.ok(bobPost && bobPost.headers['X-FK115-User-Id'] === 'u-bob');
+  assert.equal(bob.getRestoredCalled(), 1);
+  assert.equal(bob.getCoverBumped(), 0, 'non-admin self-progress restore must not bump cover version');
+
+  // 3. Non-admin without own progress sees ZERO banner
+  const carol = await runCase({
+    uid: 'u-carol',
+    kind: 'series',
+    entityID: '0000000000SN1',
+    matchResponse: { isAdmin: false, canRestore: false, canRestoreOwnProgress: false, records: [] },
+  });
+  assert.equal(carol.bannerBox.innerHTML, '');
+});
+

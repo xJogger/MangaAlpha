@@ -41,10 +41,10 @@
 - **当初适用前提与防爆意图**：浏览器带 `defer=1` 时排队超 `60ms`（总前台上限 `1.5s`）立刻返 `503 warming`，避免冷封面占满 HTTP/1.1 同源 6 连接引发队头阻塞；无 `defer=1` 的 Mihon/OPDS 不会退避重试，故禁用 `60ms` 快退而走 `4s` 前台等待预算防裂图。
 - **何时允许调整/松绑**：若全链路升级至 HTTP/2+ 或针对慢源调优，可微调 `60ms`/`1.5s`/`4s` 档位，但须保持 `defer=1` 与非 `defer` 的分流保护（`01 §3.3`）。
 
-## 8. 115 网盘出站限速与突发桶 `burst=1`
-- **当前数值与代码位置**：共享令牌桶固定 `burst=1`（`internal/oneonefive/client.go`）。
-- **当初适用前提与防爆意图**：严格平滑 115 出站请求间隔，避免短时并发突发触发上游网盘风控封禁或频繁验证码。
-- **何时允许调整/松绑**：后续开放用户自定义限速与安全突发配置时可允许小幅放宽，但仍须保留温和上限与风控退避保护（`01 §3.4`）。
+## 8. 115 网盘出站限速与突发桶 `api_rate_burst`（默认 `1`，安全钳位 `[1, 20]`）
+- **当前数值与代码位置**：共享令牌桶默认 `DefaultRateBurst = 1`、后台设置项 `api_rate_burst` 支持整数范围 `[MinRateBurst=1, MaxRateBurst=20]` 并实时热重载（`internal/oneonefive/client.go`、`internal/database/store.go`、`internal/httpserver/admin.go`、`internal/httpserver/agent.go`）。
+- **当初适用前提与防爆意图**：默认 `burst=1` 严格平滑 115 出站请求间隔，避免短时并发突发触发上游网盘风控封禁或频繁验证码；同时允许在风控稳定环境下适度调高至 `2~3`（硬上限 `20`）以加快点开漫画时的首图并发响应。
+- **何时允许调整/松绑**：管理员可直接在后台系统设置或 Agent 接口调整 `api_rate_burst`（`1..20`），若未来调整上限须同步评估 115 上游风控与并发退避保护（`01 §3.4`）。
 
 ## 9. Kobo 滑窗自动预转码上限、失败冷却与转码 QPS
 - **当前数值与代码位置**：`AutoPreconvertWindowSize = 10` 且预转字节预算 `<= s.Cache.MaxBytes() / 2`、失败冷却 `failedCooldownDuration = time.Hour` 与冷却表上限 `maxFailedCooldownEntries = 2048`（`internal/kobo/service.go`），转码队列默认限速 `DefaultConversionQPS = 1.0`（`internal/kobo/queue.go`）。

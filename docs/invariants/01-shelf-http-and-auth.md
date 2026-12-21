@@ -51,10 +51,10 @@
 
 ### 3.4 出站高频 Transport 复用、Happy Eyeballs、父子超时预算防倒挂、单飞冷却与 Bangumi 追番锁外验权/单向晋升
 - **契约红线**：
-  - 115（`internal/oneonefive/client.go` 独立池化 `Transport`、`burst=1` 限速，且 `SaveAndTest` 验通前严禁污染在线 `c.sdk`）、WebDAV、Bangumi、外部封面与 `extmeta` 高频出站 `http.Transport` 按配置池化复用且 `MaxIdleConnsPerHost >= 16`；直连拨号（`internal/extmeta/ssrf.go`）启用 Happy Eyeballs 应对 IPv6 黑洞并排空关闭落败连接；Bangumi OAuth 刷新与 115 `downurl` 走 `singleflight` + 失败冷却期。
+  - 115（`internal/oneonefive/client.go` 独立池化 `Transport`、默认 `burst=1` 且 `api_rate_burst` 钳位 `[1, 20]` 限速，且 `SaveAndTest` 验通前严禁污染在线 `c.sdk`）、WebDAV、Bangumi、外部封面与 `extmeta` 高频出站 `http.Transport` 按配置池化复用且 `MaxIdleConnsPerHost >= 16`；直连拨号（`internal/extmeta/ssrf.go`）启用 Happy Eyeballs 应对 IPv6 黑洞并排空关闭落败连接；Bangumi OAuth 刷新与 115 `downurl` 走 `singleflight` + 失败冷却期。
   - **父子超时预算防倒挂**：多级串行回退/探测链路各级子超时之和必须严格 `<` 外层父 `Context` 总预算，严禁前序阶段耗尽父 `ctx` 饿死末级兜底。
   - Bangumi 追番 `UpdateConfig` 外部 Token 网络验权**必在全局互斥锁外执行**，经每用户 `userRefreshLock` 串行化防 `refresh_token` 双花；收藏状态同步仅单向晋升，**严禁将远端 `读过`/`搁置`/`抛弃` 降级回 `在读`**。
-- **易踩坑与破坏面**：临时新建 `http.Client`、放开 115 `burst=1` 或验通前改写 `c.sdk` 会引发握手风暴、IPv6 黑洞卡死 20s、连接泄漏或风控；子超时倒挂会饿死兜底分支；锁内网络验权拖垮多用户并发，反向降级覆写站内终态。
+- **易踩坑与破坏面**：临时新建 `http.Client`、放开 115 无界突发上限或验通前改写 `c.sdk` 会引发握手风暴、IPv6 黑洞卡死 20s、连接泄漏或风控；子超时倒挂会饿死兜底分支；锁内网络验权拖垮多用户并发，反向降级覆写站内终态。
 - **守卫单测**：`internal/extmeta/pillar2_test.go`、`internal/archive/pillar3_test.go`、`internal/bangumi/tracker_oauth_test.go`、`internal/bangumi/tracker_test.go`、`internal/webdav/client_test.go`、`internal/app/public_cover_test.go`。
 
 ### 3.5 端口热切换、三步停机序、`sseHub` 锁外鉴权与独立停机超时预算

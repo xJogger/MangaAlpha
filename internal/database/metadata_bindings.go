@@ -321,8 +321,9 @@ func (s *Store) IsImportedCoverRefReferenced(ctx context.Context, coverRef strin
 	var found bool
 	err := s.db.QueryRowContext(ctx, `
 SELECT EXISTS (SELECT 1 FROM series_cover_candidates WHERE cover_kind='imported_file' AND cover_ref=?)
-    OR EXISTS (SELECT 1 FROM book_cover_candidates WHERE cover_kind='imported_file' AND cover_ref=?)`,
-		coverRef, coverRef).Scan(&found)
+    OR EXISTS (SELECT 1 FROM book_cover_candidates WHERE cover_kind='imported_file' AND cover_ref=?)
+    OR EXISTS (SELECT 1 FROM retained_cover_refs WHERE cover_kind='imported_file' AND cover_ref=?)`,
+		coverRef, coverRef, coverRef).Scan(&found)
 	return found, err
 }
 

@@ -755,7 +755,7 @@ CREATE TABLE IF NOT EXISTS library_metadata_sources (
 );
 CREATE INDEX IF NOT EXISTS idx_lib_meta_sources_prio ON library_metadata_sources(library_id, priority);
 CREATE INDEX IF NOT EXISTS idx_lib_meta_sources_source ON library_metadata_sources(source_id);
-` + metadataUnionSchema + externalIngestLogsSchema + statsRollupSchema + koboDeviceDismissedSchema
+` + metadataUnionSchema + externalIngestLogsSchema + statsRollupSchema + koboDeviceDismissedSchema + retainedUserRecordsSchema
 
 const effectiveBookNumberIndexes = `
 CREATE INDEX IF NOT EXISTS idx_books_series_eff_number ON books(series_id, effective_number_sort, name COLLATE NOCASE, id);
@@ -1000,6 +1000,46 @@ CREATE TABLE IF NOT EXISTS kobo_device_dismissed_items (
 );
 CREATE INDEX IF NOT EXISTS idx_kobo_dismissed_lookup
   ON kobo_device_dismissed_items(item_type, item_id, device_id);
+`
+
+const retainedUserRecordsSchema = `
+CREATE TABLE IF NOT EXISTS retained_user_records (
+  id TEXT PRIMARY KEY,
+  record_kind TEXT NOT NULL CHECK (record_kind IN ('series', 'book')),
+  orig_library_id TEXT NOT NULL DEFAULT '',
+  orig_library_name TEXT NOT NULL DEFAULT '',
+  orig_series_id TEXT NOT NULL DEFAULT '',
+  orig_book_id TEXT NOT NULL DEFAULT '',
+  norm_title TEXT NOT NULL DEFAULT '',
+  orig_name TEXT NOT NULL DEFAULT '',
+  orig_file_name TEXT NOT NULL DEFAULT '',
+  file_size INTEGER NOT NULL DEFAULT 0,
+  file_sha1 TEXT NOT NULL DEFAULT '',
+  bgm_subject_id INTEGER NOT NULL DEFAULT 0,
+  ext_source_id TEXT NOT NULL DEFAULT '',
+  ext_entry_id TEXT NOT NULL DEFAULT '',
+  has_progress INTEGER NOT NULL DEFAULT 0,
+  has_manual_meta INTEGER NOT NULL DEFAULT 0,
+  has_collections INTEGER NOT NULL DEFAULT 0,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  deleted_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_retained_bgm ON retained_user_records(bgm_subject_id) WHERE bgm_subject_id > 0;
+CREATE INDEX IF NOT EXISTS idx_retained_ext ON retained_user_records(ext_source_id, ext_entry_id) WHERE ext_entry_id <> '';
+CREATE INDEX IF NOT EXISTS idx_retained_file ON retained_user_records(orig_file_name, file_size) WHERE orig_file_name <> '';
+CREATE INDEX IF NOT EXISTS idx_retained_norm_title ON retained_user_records(norm_title) WHERE norm_title <> '';
+CREATE INDEX IF NOT EXISTS idx_retained_deleted_at ON retained_user_records(deleted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_retained_orig_series ON retained_user_records(orig_library_id, orig_series_id) WHERE record_kind = 'series' AND orig_series_id <> '';
+CREATE INDEX IF NOT EXISTS idx_retained_orig_book ON retained_user_records(orig_library_id, orig_book_id) WHERE record_kind = 'book' AND orig_book_id <> '';
+
+CREATE TABLE IF NOT EXISTS retained_cover_refs (
+  cover_kind TEXT NOT NULL DEFAULT 'imported_file',
+  cover_ref TEXT NOT NULL,
+  retained_id TEXT NOT NULL REFERENCES retained_user_records(id) ON DELETE CASCADE,
+  PRIMARY KEY(cover_kind, cover_ref, retained_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_retained_cover_refs_retained ON retained_cover_refs(retained_id);
 `
 
 const unionBookMetadataDirtySchema = `

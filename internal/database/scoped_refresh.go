@@ -185,12 +185,13 @@ func (s *Store) CommitScopedRefresh(ctx context.Context, req ScopedRefreshReques
 			var (
 				enabled      bool
 				providerType string
+				libName      string
 				libOneShot   bool
 				libOneshots  string
 			)
 			if err := tx.QueryRowContext(ctx, `
-SELECT enabled,provider_type,one_shot,oneshots_directory
-FROM libraries WHERE id=?`, libraryID).Scan(&enabled, &providerType, &libOneShot, &libOneshots); err != nil {
+SELECT enabled,provider_type,name,one_shot,oneshots_directory
+FROM libraries WHERE id=?`, libraryID).Scan(&enabled, &providerType, &libName, &libOneShot, &libOneshots); err != nil {
 				return err
 			}
 			if !enabled {
@@ -720,6 +721,11 @@ WHERE cover_kind='imported_file' AND book_id IN `+Placeholders(len(chunk)), args
 						coverRefs = append(coverRefs, refs...)
 					}
 				}
+				retainedBookRefs, err := retainDeletedBooksTx(ctx, tx, libraryID, libName, deleteBookIDs)
+				if err != nil {
+					return err
+				}
+				coverRefs = filterExcludedCoverRefs(coverRefs, retainedBookRefs)
 				if err := execChunkedDelete(ctx, tx, `DELETE FROM books WHERE id IN `, deleteBookIDs); err != nil {
 					return err
 				}
@@ -773,6 +779,11 @@ WHERE cover_kind='imported_file' AND series_id IN `+Placeholders(len(chunk)), ar
 						coverRefs = append(coverRefs, refs...)
 					}
 				}
+				retainedSeriesRefs, err := retainDeletedSeriesTx(ctx, tx, libraryID, libName, seriesToDelete)
+				if err != nil {
+					return err
+				}
+				coverRefs = filterExcludedCoverRefs(coverRefs, retainedSeriesRefs)
 				if err := execChunkedDelete(ctx, tx, `DELETE FROM series WHERE id IN `, seriesToDelete); err != nil {
 					return err
 				}

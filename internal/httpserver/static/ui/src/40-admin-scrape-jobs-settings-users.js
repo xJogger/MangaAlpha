@@ -2458,6 +2458,7 @@
         <h3>运行参数与缓存策略</h3>
         <div class="grid-2">
           <div class="field"><label>115 API 限速 (req/s)</label><input type="text" name="api_rate_per_second" value="${esc(settings.api_rate_per_second || '1')}"></div>
+          <div class="field"><label>115 突发请求上限 (Burst)</label><input type="number" min="1" max="20" step="1" name="api_rate_burst" value="${esc(settings.api_rate_burst || '1')}"><div class="field-hint">默认 1 最稳妥；风控稳定时设 2~3 可加快点开漫画时的首图响应</div></div>
           <div class="field"><label>下载直链缓存秒数 (downurl_ttl_seconds)</label><input type="number" name="downurl_ttl_seconds" value="${esc(settings.downurl_ttl_seconds || '1200')}"></div>
           <div class="field"><label>Range 分块大小 (MiB)</label><input type="number" step="0.25" min="0.25" name="range_block_size_mib" value="${esc(bytesToMiBInput(settings.range_block_size, 1))}"></div>
           <div class="field"><label>Range 缓存上限 (MiB)</label><input type="number" step="1" min="0" name="range_cache_max_mib" value="${esc(bytesToMiBInput(settings.range_cache_max_bytes, 10240))}"></div>
@@ -2510,6 +2511,8 @@
               </div>`).join('')}
           </div>`}
       </div>
+
+      ${typeof renderAdminRetainedRecordsCardHTML === 'function' ? renderAdminRetainedRecordsCardHTML() : ''}
 
       ${typeof renderAdminFeedbackCardHTML === 'function' ? renderAdminFeedbackCardHTML({ loading: true }) : ''}
 
@@ -2809,7 +2812,7 @@
       e.preventDefault();
       const fd = new FormData(e.target);
       const payload = {};
-      ['api_rate_per_second', 'downurl_ttl_seconds', 'page_prefetch_count', 'volume_index_prefetch_remaining_pages']
+      ['api_rate_per_second', 'api_rate_burst', 'downurl_ttl_seconds', 'page_prefetch_count', 'volume_index_prefetch_remaining_pages']
         .forEach((k) => { payload[k] = String(fd.get(k) || '').trim(); });
       const mibPairs = [
         ['range_block_size', 'range_block_size_mib', 'Range 分块大小'],
@@ -2915,6 +2918,10 @@
           void refreshSettings();
         } catch (err) { toast(err.message, 'error'); }
       };
+    }
+
+    if (typeof bindAdminRetainedRecordsCard === 'function') {
+      bindAdminRetainedRecordsCard(body, isCurrent);
     }
 
     if (typeof bindAdminFeedbackCard === 'function') {

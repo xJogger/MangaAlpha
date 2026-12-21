@@ -1623,6 +1623,8 @@
         <a href="/series/${encodeURIComponent(detail.seriesId)}" data-nav data-nav-back style="color:var(--accent)">← ${b.oneshot ? '返回作品' : '返回系列'}：${esc(detail.seriesTitle || detail.originalSeries)}</a>
       </div>
 
+      <div id="book-retained-banner"></div>
+
       <section class="detail-hero">
         <div class="detail-cover-col">
           <div class="detail-cover-frame">
@@ -1761,6 +1763,17 @@
       openAddBookToReadListModal(bookID, bookTitle, () => loadBookReadListsBar(bookID));
     };
     loadBookReadListsBar(bookID);
+    if (typeof loadDetailRetainedBanner === 'function') {
+      const bookSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+      const bookUid = currentUserId();
+      const bookPath = location.pathname;
+      loadDetailRetainedBanner('book', bookID, {
+        containerId: 'book-retained-banner',
+        isCurrent: () => (typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0)) === bookSeq &&
+          currentUserId() === bookUid && location.pathname === bookPath,
+        onRestored: () => renderBookDetail(bookID, { silent: true }),
+      });
+    }
     const unlockBookBtn = document.getElementById('bk-unlock-archive');
     if (unlockBookBtn) {
       unlockBookBtn.onclick = () => {
@@ -1923,4 +1936,337 @@
         paintBookDetail(bookID, detail, jobs || []);
       }
     } catch (_) { if (isCurrent()) stopPolling(seq); }
+  }
+
+  // --- Retained User Records Vault Card & Detail Restore Banner ---
+  // Kept in 25-detail-modals-book.js to keep 40-admin-scrape-jobs-settings-users.js within the
+  // 3000-line modular budget while sharing helpers across settings & detail views. INVARIANT(§6.1)
+  function renderRetainedItemBadgesHTML(item) {
+    const badges = [];
+    const progUsers = Number(item.progressUserCount || 0);
+    if (item.hasProgress || progUsers > 0) {
+      badges.push(`<span class="badge badge-accent">阅读进度 ${progUsers > 0 ? `${progUsers} 账号` : ''}</span>`);
+    }
+    if (item.hasManualMeta) {
+      badges.push('<span class="badge badge-bgm">手工元数据</span>');
+    }
+    if (item.hasCustomCover) {
+      badges.push('<span class="badge badge-warn">自定义封面</span>');
+    }
+    const colCount = Number(item.collectionCount || 0);
+    const rlCount = Number(item.readListCount || 0);
+    if (colCount > 0) {
+      badges.push(`<span class="badge">收藏夹 ${colCount}</span>`);
+    }
+    if (rlCount > 0) {
+      badges.push(`<span class="badge">阅读列表 ${rlCount}</span>`);
+    }
+    if (badges.length === 0 && item.hasCollections) {
+      badges.push('<span class="badge">收藏·书单</span>');
+    }
+    return badges.join(' ');
+  }
+
+  function renderRetainedMatchCellHTML(item) {
+    const mt = item.matchedTarget;
+    const isBook = item.recordKind === 'book';
+    const targetSeriesId = (mt && mt.seriesId) || item.matchedSeriesId || '';
+    const targetBookId = (mt && mt.bookId) || item.matchedBookId || '';
+    const targetLib = (mt && mt.libraryName) || item.matchedLibraryName || '';
+    if (isBook && targetBookId) {
+      const href = `/book/${encodeURIComponent(targetBookId)}`;
+      const label = (mt && mt.name) || item.origFileName || item.origName || targetBookId;
+      return `<div class="retained-match-hit"><a href="${href}" data-nav class="retained-match-link">已匹配：${esc(label)}</a>${targetLib ? `<div style="font-size:11.5px;color:var(--text-muted)">${esc(targetLib)}</div>` : ''}</div>`;
+    }
+    if (!isBook && targetSeriesId) {
+      const href = `/series/${encodeURIComponent(targetSeriesId)}`;
+      const label = (mt && mt.name) || item.origName || targetSeriesId;
+      return `<div class="retained-match-hit"><a href="${href}" data-nav class="retained-match-link">已匹配：${esc(label)}</a>${targetLib ? `<div style="font-size:11.5px;color:var(--text-muted)">${esc(targetLib)}</div>` : ''}</div>`;
+    }
+    return '<span style="font-size:12px;color:var(--text-muted)">暂未匹配</span>';
+  }
+
+  function renderAdminRetainedRecordsInnerHTML(data, query, loading, errMsg) {
+    const items = (data && Array.isArray(data.items)) ? data.items : [];
+    const total = Number((data && data.total) || 0);
+    const matchedCount = Number((data && data.matchedCount) || 0);
+    const page = Number((data && data.page) || 0);
+    const size = Number((data && data.size) || 20);
+    const totalPages = Math.max(1, Math.ceil(total / size));
+    return `
+      <div class="section-head" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <h3 style="margin:0">已移除作品与单卷的用户历史记录</h3>
+          ${!loading ? `<span class="badge">共 ${total} 条</span>` : ''}
+          ${!loading && matchedCount > 0 ? `<span class="badge badge-success">可恢复 ${matchedCount} 条</span>` : ''}
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${matchedCount > 0 ? `<button type="button" class="btn btn-sm btn-primary" id="retained-restore-all-matched">一键恢复全部已匹配项 (${matchedCount})</button>` : ''}
+          ${total > 0 ? '<button type="button" class="btn btn-sm" id="retained-clear-all">全部清空</button>' : ''}
+        </div>
+      </div>
+      <p style="font-size:12.5px;color:var(--text-secondary);margin-top:0">当文件被移出目录、重命名或删除书库时，含阅读进度、人工编辑/锁定元数据、自定义封面或收藏/书单归属的记录会自动暂存于此，避免误删丢失；纯未读白板文件不入库。重新扫入后可一键还原。</p>
+      <form class="retained-toolbar" id="retained-search-form">
+        <input type="search" id="retained-search-input" placeholder="搜索原作品名、文件名或原书库…" value="${esc(query || '')}">
+        <button type="submit" class="btn btn-sm" id="retained-search-btn">搜索</button>
+        ${query ? '<button type="button" class="btn btn-sm" id="retained-search-clear">重置</button>' : ''}
+      </form>
+      ${loading ? '<div class="empty-box" style="padding:18px">正在加载历史记录…</div>'
+        : errMsg ? `<div class="empty-box" style="padding:18px">加载失败：${esc(errMsg)}</div>`
+          : items.length === 0 ? `<div class="empty-box" style="padding:18px">${query ? '未找到匹配的历史记录。' : '暂无已移除的用户历史记录。'}</div>`
+            : `
+        <div class="table-wrap"><table class="data-table">
+          <thead><tr><th>原作品 / 卷名</th><th>原书库</th><th>保留项</th><th>匹配状态</th><th>移除时间</th><th>操作</th></tr></thead>
+          <tbody>
+            ${items.map((item) => {
+              const isBook = item.recordKind === 'book';
+              const hasMatch = Boolean((isBook ? item.matchedBookId : item.matchedSeriesId) || item.matchedTarget);
+              return `
+              <tr>
+                <td style="min-width:160px;overflow-wrap:anywhere">
+                  <span class="badge" style="margin-right:4px">${isBook ? '单卷' : '作品'}</span>
+                  <strong>${esc(item.origName || item.origFileName || item.id)}</strong>
+                  ${isBook && item.origFileName && item.origFileName !== item.origName ? `<div style="font-size:11.5px;color:var(--text-muted)">${esc(item.origFileName)}</div>` : ''}
+                </td>
+                <td style="font-size:12px;color:var(--text-secondary)">${esc(item.origLibraryName || '—')}</td>
+                <td><div style="display:flex;flex-wrap:wrap;gap:4px">${renderRetainedItemBadgesHTML(item)}</div></td>
+                <td>${renderRetainedMatchCellHTML(item)}</td>
+                <td style="font-size:12px;color:var(--text-muted);white-space:nowrap">${fmtTime(item.deletedAt)}</td>
+                <td style="white-space:nowrap">
+                  <button type="button" class="btn btn-sm ${hasMatch ? 'btn-primary' : ''}" data-retained-restore="${esc(item.id)}" ${hasMatch ? '' : 'disabled title="当前书库中未检测到可匹配作品"'}>恢复</button>
+                  <button type="button" class="btn btn-sm" data-retained-del="${esc(item.id)}">彻底删除</button>
+                </td>
+              </tr>`;
+            }).join('')}
+          </tbody>
+        </table></div>
+        ${totalPages > 1 ? `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;font-size:12.5px;color:var(--text-secondary)">
+            <span>第 ${page + 1} / ${totalPages} 页（共 ${total} 条）</span>
+            <div style="display:flex;gap:6px">
+              <button type="button" class="btn btn-sm" id="retained-page-prev" ${page <= 0 ? 'disabled' : ''}>上一页</button>
+              <button type="button" class="btn btn-sm" id="retained-page-next" ${page + 1 >= totalPages ? 'disabled' : ''}>下一页</button>
+            </div>
+          </div>` : ''}
+      `}
+    `;
+  }
+
+  function renderAdminRetainedRecordsCardHTML() {
+    return `<div class="card" id="admin-retained-records-card">${renderAdminRetainedRecordsInnerHTML(null, '', true, '')}</div>`;
+  }
+
+  function bindAdminRetainedRecordsCard(body, isStillCurrent) {
+    const card = (body && typeof body.querySelector === 'function' ? body.querySelector('#admin-retained-records-card') : null)
+      || document.getElementById('admin-retained-records-card');
+    if (!card) return;
+    let currentQuery = '';
+    let currentPage = 0;
+    let fetchSeq = 0;
+    const pageSize = 20;
+    const active = () => card.isConnected !== false && (typeof isStillCurrent !== 'function' || isStillCurrent());
+
+    const load = async (q, page) => {
+      const mySeq = ++fetchSeq;
+      currentQuery = q;
+      currentPage = page;
+      const params = new URLSearchParams();
+      if (q) params.set('q', q);
+      params.set('page', String(page));
+      params.set('size', String(pageSize));
+      try {
+        const data = await api(`/admin/api/retained-records?${params.toString()}`);
+        if (mySeq !== fetchSeq || !active()) return;
+        card.innerHTML = renderAdminRetainedRecordsInnerHTML(data, currentQuery, false, '');
+        attach();
+      } catch (err) {
+        if (mySeq !== fetchSeq || !active()) return;
+        card.innerHTML = renderAdminRetainedRecordsInnerHTML(null, currentQuery, false, (err && err.message) || '请求失败');
+        attach();
+      }
+    };
+
+    const attach = () => {
+      const searchForm = card.querySelector('#retained-search-form');
+      if (searchForm) {
+        searchForm.onsubmit = (e) => {
+          e.preventDefault();
+          const input = card.querySelector('#retained-search-input');
+          void load(String((input && input.value) || '').trim(), 0);
+        };
+      }
+      const searchClear = card.querySelector('#retained-search-clear');
+      if (searchClear) {
+        searchClear.onclick = () => void load('', 0);
+      }
+      const prevBtn = card.querySelector('#retained-page-prev');
+      if (prevBtn) prevBtn.onclick = () => void load(currentQuery, Math.max(0, currentPage - 1));
+      const nextBtn = card.querySelector('#retained-page-next');
+      if (nextBtn) nextBtn.onclick = () => void load(currentQuery, currentPage + 1);
+
+      const restoreAllBtn = card.querySelector('#retained-restore-all-matched');
+      if (restoreAllBtn) {
+        restoreAllBtn.onclick = async () => {
+          if (restoreAllBtn.disabled) return;
+          if (!(await confirmModal('确认一键恢复全部已匹配的历史记录？（保留目标上更新的阅读进度，恢复后对应暂存记录将自动核销）', { title: '一键恢复历史记录', confirmText: '确认恢复', danger: false }))) return;
+          if (!active()) return;
+          restoreAllBtn.disabled = true;
+          restoreAllBtn.textContent = '恢复中…';
+          try {
+            const res = await api('/admin/api/retained-records/restore-matched', { method: 'POST' });
+            if (!active()) return;
+            if (typeof bumpCoverVersion === 'function') bumpCoverVersion();
+            toast(`已恢复 ${Number((res && res.restoredCount) || 0)} 条历史记录`);
+            void load(currentQuery, 0);
+          } catch (err) {
+            if (active()) {
+              restoreAllBtn.disabled = false;
+              toast((err && err.message) || '批量恢复失败', 'error');
+            }
+          }
+        };
+      }
+
+      const clearAllBtn = card.querySelector('#retained-clear-all');
+      if (clearAllBtn) {
+        clearAllBtn.onclick = async () => {
+          if (clearAllBtn.disabled) return;
+          if (!(await confirmModal('确认彻底清空全部暂存的历史记录？此操作不可撤销，关联的孤儿自定义封面文件也将一并清理。', { title: '清空历史记录', confirmText: '确认清空' }))) return;
+          if (!active()) return;
+          clearAllBtn.disabled = true;
+          try {
+            await api('/admin/api/retained-records', { method: 'DELETE' });
+            if (!active()) return;
+            toast('已清空全部历史记录');
+            void load('', 0);
+          } catch (err) {
+            if (active()) {
+              clearAllBtn.disabled = false;
+              toast((err && err.message) || '清空失败', 'error');
+            }
+          }
+        };
+      }
+
+      card.querySelectorAll('button[data-retained-restore]').forEach((btn) => {
+        btn.onclick = async () => {
+          if (btn.disabled) return;
+          const rid = btn.getAttribute('data-retained-restore');
+          btn.disabled = true;
+          btn.textContent = '恢复中…';
+          try {
+            await api(`/admin/api/retained-records/${encodeURIComponent(rid)}/restore`, { method: 'POST', body: {} });
+            if (!active()) return;
+            if (typeof bumpCoverVersion === 'function') bumpCoverVersion();
+            toast('历史记录已恢复');
+            void load(currentQuery, currentPage);
+          } catch (err) {
+            if (active()) {
+              btn.disabled = false;
+              btn.textContent = '恢复';
+              toast((err && err.message) || '恢复失败', 'error');
+            }
+          }
+        };
+      });
+
+      card.querySelectorAll('button[data-retained-del]').forEach((btn) => {
+        btn.onclick = async () => {
+          if (btn.disabled) return;
+          const rid = btn.getAttribute('data-retained-del');
+          if (!(await confirmModal('确认彻底删除该条历史记录？删除后不可恢复。', { title: '彻底删除历史记录', confirmText: '彻底删除' }))) return;
+          if (!active()) return;
+          btn.disabled = true;
+          try {
+            await api(`/admin/api/retained-records/${encodeURIComponent(rid)}`, { method: 'DELETE' });
+            if (!active()) return;
+            toast('已彻底删除该条历史记录');
+            void load(currentQuery, currentPage);
+          } catch (err) {
+            if (active()) {
+              btn.disabled = false;
+              toast((err && err.message) || '删除失败', 'error');
+            }
+          }
+        };
+      });
+    };
+
+    void load('', 0);
+  }
+
+  function loadDetailRetainedBanner(kind, entityID, { containerId, isCurrent, onRestored } = {}) {
+    const uid = typeof currentUserId === 'function' ? currentUserId() : '';
+    const prefix = kind === 'series' ? 'series' : 'books';
+    const matchURL = `/api/v1/${prefix}/${encodeURIComponent(entityID)}/retained-matches`;
+    const restoreURL = `/api/v1/${prefix}/${encodeURIComponent(entityID)}/retained-restore`;
+    const reqHeaders = uid ? { 'X-FK115-User-Id': uid } : {};
+    const stillCurrent = () => (typeof isCurrent !== 'function' || isCurrent());
+
+    void api(matchURL, { headers: reqHeaders, isCurrent: stillCurrent })
+      .then((data) => {
+        if (!stillCurrent() || !data) return;
+        const box = document.getElementById(containerId || (kind === 'series' ? 'series-retained-banner' : 'book-retained-banner'));
+        if (!box) return;
+        const isAdmin = Boolean(data.isAdmin);
+        const showAdmin = isAdmin && Boolean(data.canRestore);
+        const showSelf = !isAdmin && Boolean(data.canRestoreOwnProgress);
+        if (!showAdmin && !showSelf) {
+          box.innerHTML = '';
+          return;
+        }
+        const recs = Array.isArray(data.records) ? data.records : [];
+        let summaryText = '';
+        let btnLabel = '';
+        if (showAdmin) {
+          const parts = [];
+          if (data.hasManualMeta) parts.push('手工元数据');
+          if (data.hasCustomCover) parts.push('自定义封面');
+          if (Number(data.progressUserCount || 0) > 0) parts.push(`${Number(data.progressUserCount)} 个账号阅读进度`);
+          if (Number(data.collectionCount || 0) > 0) parts.push(`${Number(data.collectionCount)} 个收藏夹`);
+          if (Number(data.readListCount || 0) > 0) parts.push(`${Number(data.readListCount)} 个阅读列表`);
+          summaryText = `检测到 ${recs.length} 条可恢复的历史数据记录${parts.length > 0 ? `（含 ${parts.join('、')}）` : ''}。`;
+          btnLabel = '恢复数据记录';
+        } else {
+          const preview = recs.slice(0, 2).map((r) => (r.completed ? `${r.targetBookName || r.origName || '单卷'}（已读完）` : `${r.targetBookName || r.origName || '单卷'}（第 ${Number(r.page || 0)} 页）`)).join('、');
+          summaryText = `检测到您在此处有 ${recs.length} 条历史阅读进度${preview ? `：${preview}${recs.length > 2 ? ' 等' : ''}` : ''}。`;
+          btnLabel = '恢复我的阅读进度';
+        }
+        box.innerHTML = `
+          <div class="retained-restore-banner" role="status">
+            <div class="retained-restore-text">${esc(summaryText)}</div>
+            <button type="button" class="btn btn-sm btn-primary" id="detail-retained-restore-btn">${esc(btnLabel)}</button>
+          </div>
+        `;
+        const restoreBtn = box.querySelector('#detail-retained-restore-btn') || document.getElementById('detail-retained-restore-btn');
+        if (restoreBtn) {
+          restoreBtn.onclick = async () => {
+            if (restoreBtn.disabled) return;
+            restoreBtn.disabled = true;
+            restoreBtn.textContent = '恢复中…';
+            try {
+              const res = await api(restoreURL, {
+                method: 'POST',
+                headers: uid ? { 'X-FK115-User-Id': uid } : {},
+                body: {},
+                isCurrent: stillCurrent,
+              });
+              if (!stillCurrent()) return;
+              box.innerHTML = '';
+              if (showAdmin && typeof bumpCoverVersion === 'function') bumpCoverVersion();
+              toast(showAdmin
+                ? `已恢复 ${Number((res && res.restoredCount) || recs.length)} 条历史数据记录`
+                : '已恢复您的历史阅读进度');
+              if (typeof onRestored === 'function') void onRestored();
+            } catch (err) {
+              if (stillCurrent() && restoreBtn.isConnected) {
+                restoreBtn.disabled = false;
+                restoreBtn.textContent = btnLabel;
+                toast((err && err.message) || '恢复失败', 'error');
+              }
+            }
+          };
+        }
+      })
+      .catch(() => {});
   }

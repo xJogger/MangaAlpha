@@ -2,11 +2,15 @@ package oneonefive
 
 import (
 	"context"
+	"io"
+	"log/slog"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	sdk "github.com/OpenListTeam/115-sdk-go"
+	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
 func makeFilesResp(count int64, items ...sdk.GetFilesResp_File) *sdk.GetFilesResp {
@@ -199,5 +203,61 @@ func TestFolderInfoRootShortcutsAndNotFound(t *testing.T) {
 	}
 	if IsNotFoundError(context.Canceled) {
 		t.Fatal("context.Canceled must not be classified as not found")
+	}
+}
+
+func TestClampRateBurstAndClientReload(t *testing.T) {
+	cases := []struct {
+		in, want int
+	}{
+		{-10, 1},
+		{0, 1},
+		{1, 1},
+		{3, 3},
+		{20, 20},
+		{21, 20},
+		{500, 20},
+	}
+	for _, tc := range cases {
+		if got := ClampRateBurst(tc.in); got != tc.want {
+			t.Fatalf("ClampRateBurst(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	store, err := database.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	client := New(store, logger)
+	if got := client.LimiterBurst(); got != DefaultRateBurst {
+		t.Fatalf("initial LimiterBurst() = %d, want %d", got, DefaultRateBurst)
+	}
+
+	if err := store.SetSetting(ctx, "api_rate_burst", "5"); err != nil {
+		t.Fatalf("SetSetting(5): %v", err)
+	}
+	client.Reload(ctx)
+	if got := client.LimiterBurst(); got != 5 {
+		t.Fatalf("after Reload(5) LimiterBurst() = %d, want 5", got)
+	}
+
+	if err := store.SetSetting(ctx, "api_rate_burst", "99"); err != nil {
+		t.Fatalf("SetSetting(99): %v", err)
+	}
+	client.Reload(ctx)
+	if got := client.LimiterBurst(); got != MaxRateBurst {
+		t.Fatalf("after Reload(99) LimiterBurst() = %d, want clamped %d", got, MaxRateBurst)
+	}
+
+	if err := store.SetSetting(ctx, "api_rate_burst", "0"); err != nil {
+		t.Fatalf("SetSetting(0): %v", err)
+	}
+	client.Reload(ctx)
+	if got := client.LimiterBurst(); got != MinRateBurst {
+		t.Fatalf("after Reload(0) LimiterBurst() = %d, want clamped %d", got, MinRateBurst)
 	}
 }

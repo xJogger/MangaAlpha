@@ -328,6 +328,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	})
 	store.SetBookVersionMigrationHook(koboService.MigrateLegacyBookVersions)
 	store.SetImportedCoverCleanup(metadataManager.RemoveUnusedImportedCovers)
+	store.SetBookCustomCoverCleanup(thumbnailService.RemoveUnusedBookCustomCovers)
 	thumbnailService.SetExternalCoverFetcher(metadataManager.FetchCover)
 	publicCovers := rate.NewLimiter(12, 8)
 	publicCoverFetcher := newPublicBangumiCoverFetcherWithTransport(bangumiService.SharedTransport)

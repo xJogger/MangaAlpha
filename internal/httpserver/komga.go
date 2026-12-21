@@ -54,6 +54,8 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/series/{seriesID}/thumbnail", s.komgaSeriesThumbnail)
 	r.Head("/series/{seriesID}/thumbnail", s.komgaSeriesThumbnail)
 	r.Get("/series/{seriesID}/thumbnails", s.komgaSeriesThumbnails)
+	r.Get("/series/{seriesID}/retained-matches", s.getSeriesRetainedMatchesHandler)
+	r.Post("/series/{seriesID}/retained-restore", s.postSeriesRetainedRestoreHandler)
 
 	r.Get("/books", s.komgaBooks)
 	r.Get("/books/latest", s.komgaBooksLatest)
@@ -79,6 +81,8 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/books/{bookID}/thumbnail", s.komgaBookThumbnail)
 	r.Head("/books/{bookID}/thumbnail", s.komgaBookThumbnail)
 	r.Get("/books/{bookID}/thumbnails", s.komgaBookThumbnails)
+	r.Get("/books/{bookID}/retained-matches", s.getBookRetainedMatchesHandler)
+	r.Post("/books/{bookID}/retained-restore", s.postBookRetainedRestoreHandler)
 	r.With(s.requireAdmin).Patch("/books/{bookID}/metadata", s.patchKomgaBookMetadata)
 
 	r.Get("/collections", s.komgaCollections)

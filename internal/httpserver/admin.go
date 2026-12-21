@@ -109,6 +109,13 @@ func (s *Server) adminRoutes(r chi.Router) {
 		ar.Delete("/archive-passwords/{passwordID}", s.deleteArchivePasswordHandler)
 		ar.Delete("/archive-passwords/bindings/{bookID}", s.deleteArchivePasswordBindingHandler)
 
+		// Retained user data vault (admin-only full history management & restore)
+		ar.Get("/retained-records", s.listRetainedRecordsHandler)
+		ar.Post("/retained-records/restore-matched", s.restoreMatchedRetainedRecordsHandler)
+		ar.Post("/retained-records/{recordID}/restore", s.restoreRetainedRecordHandler)
+		ar.Delete("/retained-records/{recordID}", s.deleteRetainedRecordHandler)
+		ar.Delete("/retained-records", s.clearRetainedRecordsHandler)
+
 		// Agent Device Auth approval
 		ar.Get("/agent/auth-requests/{requestID}", s.getAdminAgentAuthRequest)
 		ar.Post("/agent/auth-requests/{requestID}/approve", s.approveAdminAgentAuthRequest)
@@ -1030,11 +1037,18 @@ SELECT count(*) FROM union_layers WHERE member_library_id=?`,
 	if lib, err := s.store.LibraryBasic(ctx, libraryID); err == nil && lib.EffectiveProvider() == database.ProviderUnion {
 		unionLayers = lib.UnionLayers
 	}
+	retainUserRecords, err := parseDeleteLibraryRetainOption(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
 	s.cancelLibraryJobs(ctx, libraryID)
 	if len(unionLayers) > 0 {
 		s.cancelUnionMemberPipelines(ctx, unionLayers)
 	}
-	if err := s.store.DeleteLibrary(ctx, libraryID); err != nil {
+	if err := s.store.DeleteLibraryWithOptions(ctx, libraryID, database.DeleteLibraryOptions{
+		RetainUserRecords: retainUserRecords,
+	}); err != nil {
 		if errors.Is(err, database.ErrLibraryInUnion) {
 			writeError(w, 409, "LIBRARY_IN_UNION", err.Error())
 			return
@@ -1298,6 +1312,15 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 				request[key] = text
 				continue
 			}
+			if key == "api_rate_burst" {
+				var burstNum int64
+				if json.Unmarshal(value, &burstNum) == nil {
+					request[key] = strconv.FormatInt(burstNum, 10)
+					continue
+				}
+				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "api_rate_burst must be an integer between 1 and 20")
+				return
+			}
 			if key != "show_nsfw" || json.Unmarshal(value, &flag) != nil {
 				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "Invalid value for "+key)
 				return
@@ -1308,6 +1331,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	allowed := map[string]bool{
 		"api_rate_per_second":                   true,
+		"api_rate_burst":                        true,
 		"range_block_size":                      true,
 		"range_cache_max_bytes":                 true,
 		"page_cache_max_bytes":                  true,
@@ -1356,6 +1380,15 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			request[key] = strconv.FormatBool(parsed)
+			continue
+		}
+		if key == "api_rate_burst" {
+			number, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+			if err != nil || number < oneonefive.MinRateBurst || number > oneonefive.MaxRateBurst {
+				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "api_rate_burst must be an integer between 1 and 20")
+				return
+			}
+			request[key] = strconv.FormatInt(number, 10)
 			continue
 		}
 		if key == "volume_index_prefetch_remaining_pages" {

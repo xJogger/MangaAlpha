@@ -34,6 +34,7 @@ type Store struct {
 	unionMu             sync.Mutex
 	coverCleanupMu      sync.RWMutex
 	coverCleanup        func(context.Context, []string)
+	bookCoverCleanup    func(context.Context, []string)
 	basicAuthMu         sync.RWMutex
 	basicAuthCache      map[string]time.Time
 	basicAuthEpoch      uint64
@@ -549,6 +550,7 @@ func (s *Store) BackupTo(ctx context.Context, destPath string) error {
 func (s *Store) ensureDefaults(ctx context.Context) error {
 	defaults := map[string]string{
 		"api_rate_per_second":                   "1",
+		"api_rate_burst":                        "1",
 		"range_block_size":                      "1048576",
 		"rar_index_block_size":                  "65536",
 		"rar_max_dictionary_size":               "104857600",
@@ -1086,7 +1088,19 @@ ON CONFLICT(id) DO UPDATE SET
 	return err
 }
 
+// DeleteLibraryOptions configures optional behavior when deleting a library.
+type DeleteLibraryOptions struct {
+	// RetainUserRecords snapshots reading progress, manual/locked metadata, custom covers,
+	// and collection/readlist memberships into retained_user_records before cascading deletion.
+	// Ignored for virtual union libraries whose physical members remain intact.
+	RetainUserRecords bool
+}
+
 func (s *Store) DeleteLibrary(ctx context.Context, id string) error {
+	return s.DeleteLibraryWithOptions(ctx, id, DeleteLibraryOptions{RetainUserRecords: true})
+}
+
+func (s *Store) DeleteLibraryWithOptions(ctx context.Context, id string, opts DeleteLibraryOptions) error {
 	var inUnion int
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT count(*) FROM union_layers WHERE member_library_id=?`, id,
@@ -1106,8 +1120,8 @@ func (s *Store) DeleteLibrary(ctx context.Context, id string) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
 			return err
 		}
-		var providerType string
-		_ = tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, id).Scan(&providerType)
+		var providerType, libName string
+		_ = tx.QueryRowContext(ctx, `SELECT provider_type, name FROM libraries WHERE id=?`, id).Scan(&providerType, &libName)
 		isUnionWriteback := providerType == ProviderUnion
 		if !isUnionWriteback {
 			var hasUnionSources int
@@ -1145,6 +1159,13 @@ WHERE b.library_id=? AND c.cover_kind='imported_file'`, id, id)
 			if err != nil {
 				return err
 			}
+		}
+		if opts.RetainUserRecords && !isUnionWriteback && providerType != ProviderUnion {
+			retainedCoverRefs, err := retainLibraryRecordsTx(ctx, tx, id, libName)
+			if err != nil {
+				return err
+			}
+			coverRefs = filterExcludedCoverRefs(coverRefs, retainedCoverRefs)
 		}
 		// Delete bottom-up so large libraries bypass per-row rollup/shelf trigger storms.
 		if _, err := tx.ExecContext(ctx, `
