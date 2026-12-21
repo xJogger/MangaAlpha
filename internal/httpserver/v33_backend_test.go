@@ -15,12 +15,14 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
+	"github.com/xJogger/fake-komga-115/internal/testutil/fixturetime"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 )
 
@@ -31,6 +33,7 @@ type v33HTTPFixture struct {
 	handler http.Handler
 	thumbs  *thumbnail.Service
 	dir     string
+	bookSeq *int
 }
 
 func newV33HTTPFixture(t *testing.T, withArchives, withBangumi bool) v33HTTPFixture {
@@ -71,7 +74,8 @@ func newV33HTTPFixture(t *testing.T, withArchives, withBangumi bool) v33HTTPFixt
 		t.Cleanup(func() { bgm.Close() })
 		srv.WithServices(nil, bgm)
 	}
-	return v33HTTPFixture{store: store, handler: srv.Handler(), thumbs: thumbs, dir: dir}
+	seq := 0
+	return v33HTTPFixture{store: store, handler: srv.Handler(), thumbs: thumbs, dir: dir, bookSeq: &seq}
 }
 
 func (f v33HTTPFixture) request(t *testing.T, user, method, path, body string, status int) *httptest.ResponseRecorder {
@@ -146,17 +150,25 @@ VALUES(?,?,?,?,?,?,?,'scan')`, series, lib, series, series, series, now, now)
 	name := book + ".cbz"
 	fileID := series + "/" + name
 	size := int64(100)
+	idx := 0
+	if f.bookSeq != nil {
+		idx = *f.bookSeq
+		*f.bookSeq++
+	}
+	fileModAt := fixturetime.NanosecondTimestamp(idx)
 	if writeArchive {
 		target := filepath.Join(f.dir, lib, series, name)
 		writeTestCBZ(t, target, 3)
+		modTime := fixturetime.ApplyRealisticFileMtime(t, target, idx)
 		stat, err := os.Stat(target)
 		if err != nil {
 			t.Fatal(err)
 		}
 		size = stat.Size()
+		fileModAt = modTime.Format(time.RFC3339Nano)
 	}
-	f.exec(t, `INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id)
-VALUES(?,?,?,?,?,'',?,?,1,?,?,'scan')`, book, series, lib, fileID, series, name, size, now, now)
+	f.exec(t, `INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,'',?,?,?,1,?,?,'scan')`, book, series, lib, fileID, series, name, size, fileModAt, now, now)
 }
 
 func (f v33HTTPFixture) user(t *testing.T, name string, allowNSFW bool, libs ...string) database.User {

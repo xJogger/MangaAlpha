@@ -14,6 +14,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
+	"github.com/xJogger/fake-komga-115/internal/testutil/fixturetime"
 )
 
 func TestIsComicArchive(t *testing.T) {
@@ -583,9 +584,11 @@ func scannerLocalLibrary(t *testing.T, store *database.Store, libraryID string, 
 		if err := os.Mkdir(work, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(work, libraryID+".cbz"), []byte("directory scan only"), 0o600); err != nil {
+		bookPath := filepath.Join(work, libraryID+".cbz")
+		if err := os.WriteFile(bookPath, []byte("directory scan only"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		fixturetime.ApplyRealisticFileMtime(t, bookPath, 0)
 	}
 	library := database.Library{ID: libraryID, Name: "Fixture library", ProviderType: database.ProviderLocal,
 		RootCID: libraryID, RootPath: root, Enabled: true}

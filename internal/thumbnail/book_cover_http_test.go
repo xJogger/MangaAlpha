@@ -13,6 +13,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/httpserver"
+	"github.com/xJogger/fake-komga-115/internal/testutil/fixturetime"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 )
 
@@ -33,8 +34,8 @@ func TestBookThumbnailAndMetadataHTTPPermissions(t *testing.T) {
 	if _, err := store.DB().Exec(`
 INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
 VALUES('series','library','series','Series','',1,'','','scan');
-INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
-VALUES('book','series','library','book.cbz','','Book.cbz',1,'',1,'','','scan')`); err != nil {
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('book','series','library','book.cbz','','Book.cbz',1,'',?,1,'','','scan')`, fixturetime.NanosecondTimestamp(0)); err != nil {
 		t.Fatal(err)
 	}
 	reader, err := store.CreateUser(ctx, database.CreateUserInput{

@@ -23,6 +23,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/testutil/fixturetime"
 )
 
 func TestBangumiCoverFailureExpiryAndDiskReuse(t *testing.T) {
@@ -225,19 +226,20 @@ INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,se
 VALUES('series','lib','cid','Series','Series',?,?,'scan')`, now, now); err != nil {
 		t.Fatal(err)
 	}
-	for _, book := range []struct {
+	for i, book := range []struct {
 		id, fileID, name string
 		number           int
 	}{
 		{"first", "file-1", "001.cbz", 1},
 		{"second", "file-2", "002.cbz", 2},
 	} {
+		modTS := fixturetime.NanosecondTimestamp(i)
 		if _, err := store.DB().Exec(`
 INSERT INTO books(
  id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
  file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id
 ) VALUES(?,'series','lib',?,'cid',?,123,'pick','sha',?,?,?, ?,?,'scan')`,
-			book.id, book.fileID, book.name, now, now, book.number, now, now); err != nil {
+			book.id, book.fileID, book.name, modTS, modTS, book.number, now, now); err != nil {
 			t.Fatal(err)
 		}
 	}

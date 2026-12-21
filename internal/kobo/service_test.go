@@ -23,6 +23,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	readercache "github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/testutil/fixturetime"
 )
 
 func TestKoboServiceSyncRemovalsAndExplicitConversion(t *testing.T) {
@@ -56,8 +57,8 @@ func TestKoboServiceSyncRemovalsAndExplicitConversion(t *testing.T) {
 	if _, err := store.DB().Exec(`
 INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
 VALUES('series','library','series','Fixture','','','','scan');
-INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
-VALUES('book','series','library','book.cbz','','book.cbz',?,'',1,'','','scan');`, raw.Len()); err != nil {
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('book','series','library','book.cbz','','book.cbz',?,'',?,1,'','','scan');`, raw.Len(), fixturetime.NanosecondTimestamp(0)); err != nil {
 		t.Fatal(err)
 	}
 	pages, err := readercache.New(store, filepath.Join(dir, "cache"))
@@ -125,6 +126,7 @@ VALUES('book','series','library','book.cbz','','book.cbz',?,'',1,'','','scan');`
 	if err := os.WriteFile(filepath.Join(dir, "book.cbz"), raw.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	fixturetime.ApplyRealisticFileMtime(t, filepath.Join(dir, "book.cbz"), 0)
 	off := false
 	if _, err := store.UpdateCollection(ctx, collection.ID, nil, nil, nil, &off); err != nil {
 		t.Fatal(err)
@@ -175,14 +177,16 @@ func TestKoboSeriesMetadataSyncRefreshPreservesCacheKeyAndEmbedsOPF(t *testing.T
 	if err := input.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "vol1.cbz"), raw.Bytes(), 0o600); err != nil {
+	vol1Path := filepath.Join(dir, "vol1.cbz")
+	if err := os.WriteFile(vol1Path, raw.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	vol1Mod := fixturetime.ApplyRealisticFileMtime(t, vol1Path, 0)
 	if _, err := store.DB().Exec(`
 INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
 VALUES('s1','library','s1','Folder Title','','','','scan');
-INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
-VALUES('b1','s1','library','vol1.cbz','','Vol 1.cbz',?,'',1,'','','scan');`, raw.Len()); err != nil {
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b1','s1','library','vol1.cbz','','Vol 1.cbz',?,'',?,1,'','','scan');`, raw.Len(), vol1Mod.Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -339,15 +343,19 @@ INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,u
 		t.Fatal(err)
 	}
 
+	bookSeq := 0
 	insertBook := func(id, seriesID, fileName string, raw []byte, sortNum float64) database.Book {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, fileName), raw, 0o600); err != nil {
+		target := filepath.Join(dir, fileName)
+		if err := os.WriteFile(target, raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
+		mod := fixturetime.ApplyRealisticFileMtime(t, target, bookSeq)
+		bookSeq++
 		if _, err := store.DB().ExecContext(ctx, `
-INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
-VALUES(?,?,?,?,?,?,?,'',?,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan')`,
-			id, seriesID, "lib1", fileName, seriesID, fileName, len(raw), sortNum); err != nil {
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,?,?,'',?,?,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan')`,
+			id, seriesID, "lib1", fileName, seriesID, fileName, len(raw), mod.Format(time.RFC3339Nano), sortNum); err != nil {
 			t.Fatal(err)
 		}
 		b, err := store.BookByID(ctx, id)
@@ -768,16 +776,19 @@ VALUES('s-p2','lib-kobo-p2','s-p2','P2 Series','P2 Series',15,?,?,'s1')`, now, n
 		t.Fatal(err)
 	}
 	validCBZ := cbzBuf.Bytes()
+	bookSeq := 0
 	addBook := func(id, filename string, num float64, payload []byte) database.Book {
 		t.Helper()
 		full := filepath.Join(dir, filename)
 		if err := os.WriteFile(full, payload, 0o600); err != nil {
 			t.Fatal(err)
 		}
+		mod := fixturetime.ApplyRealisticFileMtime(t, full, bookSeq)
+		bookSeq++
 		if _, err := store.DB().ExecContext(ctx, `
-INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
-VALUES(?,'s-p2','lib-kobo-p2',?,'s-p2',?,?,'',?,?,?,'s1')`,
-			id, filename, filename, len(payload), num, now, now); err != nil {
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,'s-p2','lib-kobo-p2',?,'s-p2',?,?,'',?,?,?,?,'s1')`,
+			id, filename, filename, len(payload), mod.Format(time.RFC3339Nano), num, now, now); err != nil {
 			t.Fatal(err)
 		}
 		b, err := store.BookByID(ctx, id)

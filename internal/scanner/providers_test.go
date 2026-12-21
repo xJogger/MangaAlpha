@@ -21,6 +21,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/id"
+	"github.com/xJogger/fake-komga-115/internal/testutil/fixturetime"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
@@ -46,9 +47,11 @@ func TestScanAndReadLocalAndWebDAVLibraries(t *testing.T) {
 		t.Fatal(err)
 	}
 	cbzBytes := buildSampleCBZ(t, "page1-local-bytes")
-	if err := os.WriteFile(filepath.Join(seriesDir, "Vol.01.cbz"), cbzBytes, 0o644); err != nil {
+	localCBZPath := filepath.Join(seriesDir, "Vol.01.cbz")
+	if err := os.WriteFile(localCBZPath, cbzBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	fixturetime.ApplyRealisticFileMtime(t, localCBZPath, 0)
 	if err := os.WriteFile(filepath.Join(seriesDir, "Scanned.PDF"), []byte("opaque scan fixture"), 0o000); err != nil {
 		t.Fatal(err)
 	}

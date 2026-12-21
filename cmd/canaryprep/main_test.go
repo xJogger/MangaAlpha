@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/png"
 	"io"
 	"log/slog"
 	"net/http"
@@ -22,6 +24,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
+	"github.com/xJogger/fake-komga-115/internal/id"
 )
 
 type fileFingerprint struct {
@@ -337,9 +340,36 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 	assertCountZero("downurl_cache")
 	assertCountZero("archive_passwords")
 	assertCountZero("archive_password_bindings")
-	assertCountZero("kobo_devices")
-	assertCountZero("kobo_device_entitlements")
 	assertCountZero("kobo_device_dismissed_items")
+
+	// All real source Kobo rows must be wiped, leaving only sentinel S5.
+	for _, tc := range []struct {
+		query string
+		want  int
+	}{
+		{`SELECT COUNT(*) FROM kobo_devices WHERE id NOT LIKE 'canary_fossil_%'`, 0},
+		{`SELECT COUNT(*) FROM kobo_device_entitlements WHERE device_id NOT LIKE 'canary_fossil_%'`, 0},
+		{`SELECT COUNT(*) FROM kobo_devices WHERE id = '` + canaryFossilKoboDevID + `'`, 1},
+		{`SELECT COUNT(*) FROM kobo_device_entitlements WHERE device_id = '` + canaryFossilKoboDevID + `' AND is_removed = 0`, 1},
+	} {
+		var n int
+		if err := checkDB.QueryRow(tc.query).Scan(&n); err != nil || n != tc.want {
+			t.Fatalf("query %q = %d (err=%v), want %d", tc.query, n, err, tc.want)
+		}
+	}
+
+	// Sandbox admin must have full visibility (allow_nsfw=1, show_nsfw=1, all_libraries=1, 0 hidden libraries).
+	var allowNSFW, showNSFW, allLibs, hiddenCnt int
+	if err := checkDB.QueryRow(`SELECT allow_nsfw, show_nsfw, all_libraries FROM users WHERE id = 'admin'`).Scan(&allowNSFW, &showNSFW, &allLibs); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDB.QueryRow(`SELECT COUNT(*) FROM user_hidden_libraries WHERE user_id = 'admin'`).Scan(&hiddenCnt); err != nil {
+		t.Fatal(err)
+	}
+	if allowNSFW != 1 || showNSFW != 1 || allLibs != 1 || hiddenCnt != 0 {
+		t.Fatalf("sandbox admin visibility = (allow=%d, show=%d, all=%d, hidden=%d), want (1, 1, 1, 0)",
+			allowNSFW, showNSFW, allLibs, hiddenCnt)
+	}
 
 	// Foreign key check must remain completely clean after deleting sanitized tables.
 	fkRows, err := checkDB.QueryContext(ctx, `PRAGMA foreign_key_check`)
@@ -437,10 +467,21 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 	if beforeRep.Passed || len(beforeRep.Failures) < 7 {
 		t.Fatalf("expected multiple version/index/short_id failures before upgrade, got %+v", beforeRep)
 	}
-	for _, wantTable := range []string{"libraries", "series", "books", "collections", "readlists"} {
-		if beforeRep.EmptyShortIDCounts[wantTable] != 1 {
-			t.Fatalf("pre-upgrade emptyShortIdCounts[%s] = %d, want 1 (report=%+v)", wantTable, beforeRep.EmptyShortIDCounts[wantTable], beforeRep)
+	for tbl, wantMin := range map[string]int64{
+		"libraries":   3, // lib-1 + canary_fossil local + union
+		"series":      3, // ser-1 + canary_fossil local + union
+		"books":       7, // book-1 + S1/S2/S3 + S4 union mappings
+		"collections": 2, // col-1 + S5 collection
+		"readlists":   2, // rl-1 + S5 readlist
+	} {
+		if beforeRep.EmptyShortIDCounts[tbl] != wantMin {
+			t.Fatalf("pre-upgrade emptyShortIdCounts[%s] = %d, want %d (report=%+v)", tbl, beforeRep.EmptyShortIDCounts[tbl], wantMin, beforeRep)
 		}
+	}
+
+	prepReportPath := filepath.Join(root, "prepare-report.json")
+	if err := os.WriteFile(prepReportPath, prepOut.Bytes(), 0o600); err != nil {
+		t.Fatalf("write prepare-report.json: %v", err)
 	}
 
 	// 6. Boot real MangaAlpha app against sandbox, verify `.canary_api_key` authenticates
@@ -503,9 +544,14 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 
 	// Wait for all multi-DB background upgrades (including Bangumi companion FTS) to converge.
 	deadline := time.Now().Add(30 * time.Second)
+	var liveVerifyRep verifyReport
 	for {
 		var pollOut, pollErr bytes.Buffer
-		if run(ctx, []string{"verify", "--data-dir", dstDir, "--expect-upgraded"}, &pollOut, &pollErr) == nil {
+		if run(ctx, []string{"verify", "--data-dir", dstDir, "--expect-upgraded", "--prepare-report", prepReportPath}, &pollOut, &pollErr) == nil {
+			if err := json.Unmarshal(pollOut.Bytes(), &liveVerifyRep); err != nil {
+				_ = a.Close()
+				t.Fatalf("decode live verify JSON: %v", err)
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -513,6 +559,54 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 			t.Fatalf("timed out waiting for sandbox background upgrades to converge; last verify output:\n%s", pollOut.String())
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+
+	// Probe EVERY resolved sentinel/sampled thumbnail via real HTTP (WITHOUT placeholder=1)
+	// and verify 200 OK with valid non-placeholder image bytes.
+	if liveVerifyRep.ConservationAudit == nil || len(liveVerifyRep.ConservationAudit.ResolvedSampledThumbnails) == 0 {
+		_ = a.Close()
+		t.Fatalf("expected non-empty resolvedSampledThumbnails, got %+v", liveVerifyRep.ConservationAudit)
+	}
+	for _, thumb := range liveVerifyRep.ConservationAudit.ResolvedSampledThumbnails {
+		var ep string
+		switch thumb.Kind {
+		case "series":
+			ep = origin + "/api/v1/series/" + thumb.PublicID + "/thumbnail"
+		case "book":
+			ep = origin + "/api/v1/books/" + thumb.PublicID + "/thumbnail"
+		default:
+			_ = a.Close()
+			t.Fatalf("unexpected thumbnail kind %q", thumb.Kind)
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ep, nil)
+		req.Header.Set("X-API-Key", rawCanaryKey)
+		res, reqErr := httpClient.Do(req)
+		if reqErr != nil {
+			_ = a.Close()
+			t.Fatalf("GET %s failed: %v", ep, reqErr)
+		}
+		body, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			_ = a.Close()
+			t.Fatalf("GET %s (%s %s) = %d, want 200 (body=%q)", ep, thumb.Kind, thumb.InternalID, res.StatusCode, string(body))
+		}
+		if int64(len(body)) < thumb.ExpectedMinBytes {
+			_ = a.Close()
+			t.Fatalf("GET %s returned %d bytes, want >= %d", ep, len(body), thumb.ExpectedMinBytes)
+		}
+		img, _, decErr := image.Decode(bytes.NewReader(body))
+		if decErr != nil {
+			_ = a.Close()
+			t.Fatalf("GET %s returned invalid image: %v", ep, decErr)
+		}
+		if thumb.IsSentinel {
+			_, _, _, alpha := img.At(0, 0).RGBA()
+			if alpha != 0xffff {
+				_ = a.Close()
+				t.Fatalf("sentinel thumbnail %s returned transparent pixel alpha=%x, want opaque 0xffff", ep, alpha)
+			}
+		}
 	}
 
 	// Verify `.canary_api_key` works via BOTH X-API-Key and Authorization: Bearer on admin API.
@@ -577,10 +671,10 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 		t.Fatal("timed out waiting for server exit channel")
 	}
 
-	// 7. Authoritative post-shutdown `canaryprep verify --expect-upgraded` MUST PASS!
+	// 7. Authoritative post-shutdown `canaryprep verify --expect-upgraded --prepare-report` MUST PASS!
 	var verifyAfterOut, verifyAfterErr bytes.Buffer
-	if err := run(ctx, []string{"verify", "--data-dir", dstDir, "--expect-upgraded"}, &verifyAfterOut, &verifyAfterErr); err != nil {
-		t.Fatalf("verify --expect-upgraded failed after upgrade: %v\nstdout=%s\nstderr=%s",
+	if err := run(ctx, []string{"verify", "--data-dir", dstDir, "--expect-upgraded", "--prepare-report", prepReportPath}, &verifyAfterOut, &verifyAfterErr); err != nil {
+		t.Fatalf("verify --expect-upgraded --prepare-report failed after upgrade: %v\nstdout=%s\nstderr=%s",
 			err, verifyAfterOut.String(), verifyAfterErr.String())
 	}
 	var afterRep verifyReport
@@ -588,6 +682,9 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 		t.Fatalf("decode post-upgrade verify JSON: %v", err)
 	}
 	if !afterRep.Passed ||
+		afterRep.ConservationAudit == nil ||
+		!afterRep.ConservationAudit.Passed ||
+		!afterRep.ConservationAudit.SentinelsVerified ||
 		afterRep.MainFTSSeriesVer != "v4" ||
 		afterRep.MainFTSBooksVer != "v4" ||
 		afterRep.ShortIDReady != "1" ||
@@ -1585,5 +1682,312 @@ VALUES('rl1', '', 'admin', 'RL1', '', 1, ?, ?)`, now, now)
 	}
 	if rep, err := runVerifyJSON(t); err != nil || !rep.Passed {
 		t.Fatalf("expected verify to pass after populating all 5 short_ids, err=%v rep=%+v", err, rep)
+	}
+}
+
+func TestCanaryPrepConservationAuditAndNegativeTampering(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "src")
+	dstDir := filepath.Join(root, "dst")
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed source DB with:
+	// - admin user having show_nsfw=0 and a personally hidden library
+	// - 1 enabled local library with 2 real series + 2 real books (one nanosecond legacy,
+	//   one already ms-aligned) + real on-disk series & book thumbnails
+	// - 1 disabled local library (must stay enabled=0 and NEVER be sampled)
+	store, err := database.OpenWithOptions(filepath.Join(srcDir, mainDBFilename), database.OpenOptions{
+		FTSStartDelay: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ClaimAdmin(ctx, "realadmin", "RealAdminPass123!"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	pngBytes, err := makeSentinelSolidPNG()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pngBytes) < 68 {
+		t.Fatalf("sentinel PNG len = %d, want >= 68", len(pngBytes))
+	}
+
+	// Write real on-disk thumbnails in srcDir.
+	srcSeriesThumbDir := filepath.Join(srcDir, filepath.FromSlash(seriesThumbsRelDir))
+	srcBookThumbDir := filepath.Join(srcDir, filepath.FromSlash(bookThumbsRelDir))
+	if err := os.MkdirAll(srcSeriesThumbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(srcBookThumbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{
+		filepath.Join(srcSeriesThumbDir, "real_s1.png"),
+		filepath.Join(srcSeriesThumbDir, "real_s2.png"),
+		filepath.Join(srcSeriesThumbDir, "disabled_s.png"),
+		filepath.Join(srcBookThumbDir, "real_b1.png"),
+		filepath.Join(srcBookThumbDir, "real_b2.png"),
+		filepath.Join(srcBookThumbDir, "disabled_b.png"),
+	} {
+		if err := os.WriteFile(p, pngBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	realNanoVer := "local:real/S1/Vol01.cbz:zip:4096:aaaa1111:2025-07-01T09:10:11.654321987Z"
+	realMSVer := "local:real/S2/Vol01.cbz:zip:8192:bbbb2222:2025-07-02T10:11:12.345Z"
+	disabledVer := "local:dis/S3/Vol01.cbz:zip:2048:cccc3333:2025-07-03T11:12:13.123Z"
+
+	db := store.DB()
+	for _, stmt := range []string{
+		`UPDATE users SET show_nsfw = 0 WHERE id = 'admin'`,
+		`INSERT INTO libraries(id, name, provider_type, root_cid, root_path, enabled, created_at, updated_at) VALUES
+		 ('lib-enabled', 'Enabled Local', 'local', 'local:enabled', '/tmp/nonexistent-enabled', 1, '` + now + `', '` + now + `'),
+		 ('lib-disabled', 'Disabled Local', 'local', 'local:disabled', '/tmp/nonexistent-disabled', 0, '` + now + `', '` + now + `')`,
+		`INSERT INTO user_hidden_libraries(user_id, library_id, created_at) VALUES('admin', 'lib-enabled', '` + now + `')`,
+		`INSERT INTO series(id, library_id, cid, name, relative_path, books_count, created_at, updated_at, seen_scan_id) VALUES
+		 ('real-s1', 'lib-enabled', 'cid-rs1', 'Starlight Atlas', 'Starlight Atlas', 1, '` + now + `', '` + now + `', 'scan-1'),
+		 ('real-s2', 'lib-enabled', 'cid-rs2', 'Windmill Journal', 'Windmill Journal', 1, '` + now + `', '` + now + `', 'scan-1'),
+		 ('dis-s1', 'lib-disabled', 'cid-ds1', 'Disabled Work', 'Disabled Work', 1, '` + now + `', '` + now + `', 'scan-1')`,
+		`INSERT INTO books(id, series_id, library_id, file_id, parent_cid, name, size, pick_code, sha1, file_modified_at, number_sort, created_at, updated_at, seen_scan_id, epub_layout_version) VALUES
+		 ('real-b1', 'real-s1', 'lib-enabled', 'local:real/S1/Vol01.cbz', 'cid-rs1', 'Vol01.cbz', 4096, '', 'aaaa1111', '2025-07-01T09:10:11.654321987Z', 1, '` + now + `', '` + now + `', 'scan-1', '` + realNanoVer + `'),
+		 ('real-b2', 'real-s2', 'lib-enabled', 'local:real/S2/Vol01.cbz', 'cid-rs2', 'Vol01.cbz', 8192, '', 'bbbb2222', '2025-07-02T10:11:12.345Z', 1, '` + now + `', '` + now + `', 'scan-1', ''),
+		 ('dis-b1', 'dis-s1', 'lib-disabled', 'local:dis/S3/Vol01.cbz', 'cid-ds1', 'Vol01.cbz', 2048, '', 'cccc3333', '2025-07-03T11:12:13.123Z', 1, '` + now + `', '` + now + `', 'scan-1', '')`,
+		`INSERT INTO series_thumbnails(series_id, source_book_id, source_version, path, media_type, width, height, size, generation_duration_ns, created_at, updated_at) VALUES
+		 ('real-s1', 'real-b1', '` + realNanoVer + `', 'real_s1.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('real-s2', 'real-b2', '` + realMSVer + `', 'real_s2.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('dis-s1', 'dis-b1', '` + disabledVer + `', 'disabled_s.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `')`,
+		`INSERT INTO book_thumbnails(book_id, source_version, path, media_type, width, height, size, generation_duration_ns, created_at, updated_at) VALUES
+		 ('real-b1', '` + realNanoVer + `', 'real_b1.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('real-b2', '` + realMSVer + `', 'real_b2.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('dis-b1', '` + disabledVer + `', 'disabled_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `')`,
+		`INSERT INTO zip_indexes(book_id, version, page_count, index_json, index_duration_ns, created_at, updated_at) VALUES
+		 ('real-b1', '` + realNanoVer + `', 5, '[]', 1, '` + now + `', '` + now + `'),
+		 ('real-b2', '` + realMSVer + `', 8, '[]', 1, '` + now + `', '` + now + `')`,
+		`INSERT INTO book_metadata(book_id, title, cover_source, comicinfo_version, comicinfo_status, updated_at) VALUES
+		 ('real-b1', 'Starlight Vol 1', 'book', '` + realNanoVer + `', 'parsed', '` + now + `')`,
+		`INSERT INTO book_read_progress(user_id, book_id, series_id, completed, page, read_date, completed_at, updated_at) VALUES
+		 ('admin', 'real-b1', 'real-s1', 1, 5, '` + now + `', '` + now + `', '` + now + `')`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed stmt (%s): %v", stmt, err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Run `canaryprep prepare`.
+	var prepOut, prepErr bytes.Buffer
+	if err := run(ctx, []string{
+		"prepare", "--src-data-dir", srcDir, "--dst-data-dir", dstDir, "--synth-extmeta-rows", "10",
+	}, &prepOut, &prepErr); err != nil {
+		t.Fatalf("prepare failed: %v\nstderr=%s", err, prepErr.String())
+	}
+	var prepRep prepareReport
+	if err := json.Unmarshal(prepOut.Bytes(), &prepRep); err != nil {
+		t.Fatalf("parse prepare JSON: %v", err)
+	}
+	if !prepRep.SentinelsInjected {
+		t.Fatal("expected SentinelsInjected == true")
+	}
+
+	// Verify sampled thumbnails include sentinels + enabled real covers, and ZERO disabled covers.
+	sampledByKey := make(map[string]sampledThumbnailInfo, len(prepRep.SampledThumbnails))
+	for _, st := range prepRep.SampledThumbnails {
+		sampledByKey[st.Kind+":"+st.InternalID] = st
+		if st.InternalID == "dis-s1" || st.InternalID == "dis-b1" {
+			t.Fatalf("disabled library thumbnail leaked into sampledThumbnails: %+v", st)
+		}
+	}
+	for _, wantKey := range []string{
+		"series:" + canaryFossilSeriesS1ID,
+		"book:" + canaryFossilBookS1ID,
+		"book:" + canaryFossilBookS2ID,
+		"series:real-s1",
+		"series:real-s2",
+		"book:real-b1",
+		"book:real-b2",
+	} {
+		if _, ok := sampledByKey[wantKey]; !ok {
+			t.Fatalf("sampledThumbnails missing %s (got=%+v)", wantKey, prepRep.SampledThumbnails)
+		}
+	}
+
+	// Verify disabled library remained enabled=0 while admin visibility was opened.
+	dstMainPath := filepath.Join(dstDir, mainDBFilename)
+	chkDB, err := openReadOnlySQLite(dstMainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disEnabled int
+	if err := chkDB.QueryRow(`SELECT enabled FROM libraries WHERE id = 'lib-disabled'`).Scan(&disEnabled); err != nil || disEnabled != 0 {
+		_ = chkDB.Close()
+		t.Fatalf("lib-disabled enabled = %d (err=%v), want 0", disEnabled, err)
+	}
+	_ = chkDB.Close()
+
+	prepReportPath := filepath.Join(root, "prepare-report.json")
+	if err := os.WriteFile(prepReportPath, prepOut.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Run real database.OpenWithOptions + RunStartupUpgrade (plus upgrade sidecar & Bangumi?
+	// No Bangumi DB in this unit fixture, only main DB + synth sidecar).
+	upStore, err := database.OpenWithOptions(dstMainPath, database.OpenOptions{
+		FTSStartDelay:      time.Hour,
+		DeferUpgradeToGate: true,
+	})
+	if err != nil {
+		t.Fatalf("database.OpenWithOptions: %v", err)
+	}
+	if err := upStore.RunStartupUpgrade(ctx, nil); err != nil {
+		_ = upStore.Close()
+		t.Fatalf("RunStartupUpgrade: %v", err)
+	}
+	if err := upStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Mark synthetic sidecar upgraded to v2 so verify focuses purely on main DB & conservation audit.
+	scRW, err := openReadWriteSQLite(filepath.Join(dstDir, extmetaDirName, synthSourceID+".index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scRW.ExecContext(ctx, `UPDATE ext_meta SET value = '2' WHERE key = 'cjk_index_version'`); err != nil {
+		_ = scRW.Close()
+		t.Fatal(err)
+	}
+	_ = scRW.Close()
+	// Seed minimal upgraded Bangumi DBs so --expect-upgraded passes completely.
+	bgmDir := filepath.Join(dstDir, bangumiDirName)
+	if err := os.MkdirAll(bgmDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seedUpgradedBangumiDB(t, filepath.Join(bgmDir, bangumiDBFilename))
+	ftsDB, err := sql.Open("sqlite", database.SQLiteFileURI(filepath.Join(bgmDir, bangumiFTSFilename), "mode=rwc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ftsDB.ExecContext(ctx, `
+CREATE TABLE fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO fts_meta(key, value) VALUES('fts_schema_version', '4'), ('source_sig', 'test-v6|2025-01-01T00:00:00Z|3|t6|d1');`); err != nil {
+		_ = ftsDB.Close()
+		t.Fatal(err)
+	}
+	_ = ftsDB.Close()
+
+	runVerifyWithReport := func(t *testing.T) (verifyReport, error) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		vErr := run(ctx, []string{
+			"verify", "--data-dir", dstDir, "--expect-upgraded", "--prepare-report", prepReportPath,
+		}, &out, &errBuf)
+		var rep verifyReport
+		if decErr := json.Unmarshal(out.Bytes(), &rep); decErr != nil {
+			t.Fatalf("decode verify JSON: %v\nraw=%s", decErr, out.String())
+		}
+		return rep, vErr
+	}
+
+	// Positive assertion: all 9 dims conserved, 5 sentinels verified, sampled thumbnails resolved to canonical TSIDs.
+	passRep, passErr := runVerifyWithReport(t)
+	if passErr != nil || !passRep.Passed || passRep.ConservationAudit == nil ||
+		!passRep.ConservationAudit.Passed || !passRep.ConservationAudit.SentinelsVerified {
+		t.Fatalf("expected conservation audit PASS, err=%v rep=%+v", passErr, passRep)
+	}
+	if passRep.ConservationAudit.Post.ValidZipIndexes <= passRep.ConservationAudit.Pre.ValidZipIndexes {
+		t.Fatalf("expected union S4 zip_indexes resurrection to increase validZipIndexes: pre=%d post=%d",
+			passRep.ConservationAudit.Pre.ValidZipIndexes, passRep.ConservationAudit.Post.ValidZipIndexes)
+	}
+	if len(passRep.ConservationAudit.ResolvedSampledThumbnails) != len(prepRep.SampledThumbnails) {
+		t.Fatalf("resolvedSampledThumbnails count = %d, want %d",
+			len(passRep.ConservationAudit.ResolvedSampledThumbnails), len(prepRep.SampledThumbnails))
+	}
+	for _, r := range passRep.ConservationAudit.ResolvedSampledThumbnails {
+		if !id.IsCanonicalTSID(r.PublicID) {
+			t.Fatalf("resolved thumbnail %+v has non-TSID publicId", r)
+		}
+	}
+
+	execMain := func(t *testing.T, stmt string, args ...any) {
+		t.Helper()
+		rw, err := openReadWriteSQLite(dstMainPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rw.Close()
+		if _, err := rw.ExecContext(ctx, stmt, args...); err != nil {
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+	hasFailureContaining := func(failures []string, substr string) bool {
+		for _, f := range failures {
+			if strings.Contains(f, substr) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Negative test 1: tamper 1 series_thumbnails.source_version after upgrade -> FAILS naming validSeriesThumbnails.
+	var origSeriesThumbVer string
+	chkRW, err := openReadOnlySQLite(dstMainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := chkRW.QueryRow(`SELECT source_version FROM series_thumbnails WHERE series_id = 'real-s1'`).Scan(&origSeriesThumbVer); err != nil {
+		_ = chkRW.Close()
+		t.Fatal(err)
+	}
+	_ = chkRW.Close()
+	execMain(t, `UPDATE series_thumbnails SET source_version = 'tampered:bad:version' WHERE series_id = 'real-s1'`)
+	neg1Rep, neg1Err := runVerifyWithReport(t)
+	if neg1Err == nil || neg1Rep.Passed || !hasFailureContaining(neg1Rep.Failures, "validSeriesThumbnails:") {
+		t.Fatalf("negative test 1: expected validSeriesThumbnails failure, err=%v failures=%+v", neg1Err, neg1Rep.Failures)
+	}
+	execMain(t, `UPDATE series_thumbnails SET source_version = ? WHERE series_id = 'real-s1'`, origSeriesThumbVer)
+
+	// Negative test 2: delete 1 book_read_progress row after upgrade -> FAILS naming readProgressTotal.
+	execMain(t, `DELETE FROM book_read_progress WHERE user_id = 'admin' AND book_id = 'real-b1'`)
+	neg2Rep, neg2Err := runVerifyWithReport(t)
+	if neg2Err == nil || neg2Rep.Passed || !hasFailureContaining(neg2Rep.Failures, "readProgressTotal:") {
+		t.Fatalf("negative test 2: expected readProgressTotal failure, err=%v failures=%+v", neg2Err, neg2Rep.Failures)
+	}
+	execMain(t, `INSERT INTO book_read_progress(user_id, book_id, series_id, completed, page, read_date, completed_at, updated_at)
+VALUES('admin', 'real-b1', 'real-s1', 1, 5, ?, ?, ?)`, now, now, now)
+
+	// Negative test 3: delete 1 sampled thumbnail file from disk -> FAILS naming sampled_thumbnail_missing_on_disk.
+	victimPath := filepath.Join(dstDir, filepath.FromSlash(bookThumbsRelDir), "real_b1.png")
+	if err := os.Remove(victimPath); err != nil {
+		t.Fatal(err)
+	}
+	neg3Rep, neg3Err := runVerifyWithReport(t)
+	if neg3Err == nil || neg3Rep.Passed || !hasFailureContaining(neg3Rep.Failures, "sampled_thumbnail_missing_on_disk:") {
+		t.Fatalf("negative test 3: expected sampled_thumbnail_missing_on_disk failure, err=%v failures=%+v", neg3Err, neg3Rep.Failures)
+	}
+	if err := os.WriteFile(victimPath, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Idempotency check: preparing again from an already-upgraded sandbox containing
+	// canary_fossil_* rows must cleanly reset sentinels and succeed.
+	dstDir2 := filepath.Join(root, "dst2")
+	var prep2Out, prep2Err bytes.Buffer
+	if err := run(ctx, []string{
+		"prepare", "--src-data-dir", dstDir, "--dst-data-dir", dstDir2, "--synth-extmeta-rows", "10",
+	}, &prep2Out, &prep2Err); err != nil {
+		t.Fatalf("idempotent second prepare failed: %v\nstderr=%s", err, prep2Err.String())
+	}
+	var prep2Rep prepareReport
+	if err := json.Unmarshal(prep2Out.Bytes(), &prep2Rep); err != nil {
+		t.Fatal(err)
+	}
+	if !prep2Rep.SentinelsInjected || prep2Rep.ConservationBaseline.BooksTotal != prepRep.ConservationBaseline.BooksTotal {
+		t.Fatalf("idempotent second prepare drifted: first=%+v second=%+v", prepRep.ConservationBaseline, prep2Rep.ConservationBaseline)
 	}
 }

@@ -1,23 +1,36 @@
 package app
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	_ "image/jpeg"
+	"image/png"
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
+	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
+	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/pipeline"
+	"github.com/xJogger/fake-komga-115/internal/scanner"
+	"github.com/xJogger/fake-komga-115/internal/testutil/fixturetime"
+	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 	"github.com/xJogger/fake-komga-115/internal/upgrade"
 )
 
@@ -743,5 +756,445 @@ VALUES('b_ak','local:C:\AppKobo\v1.cbz:zip:4096:shaak:2024-05-01T12:34:56.789123
 	defer a2.Close()
 	if !a2.UpgradeGate().Ready() {
 		t.Fatal("restart after book_version_v2_ready='1' must immediately report UpgradeGate().Ready() == true")
+	}
+}
+
+// TestRealisticNanosecondAndWindowsPathBookLifecycleAcrossScanCacheAndUpgrade
+// exercises the full anti-greenhouse lifecycle: real .cbz with nanosecond mtime
+// (.184920311Z) + Windows drive-letter colon path -> real scan -> series/book
+// thumbnail, zip_indexes, comicinfo/epub versions & Kobo .kepub.epub cache ->
+// legacy pre-v4.7.2 unaligned nanosecond simulation -> UpgradeMaintenanceGate
+// startup upgrade -> HTTP /api/v1/{series,books}/{id}/thumbnail (WITHOUT
+// placeholder=1) & /pages return 200 OK with valid image bytes and 0 archive
+// re-opens (proven by deleting the .cbz before booting the upgraded server).
+func TestRealisticNanosecondAndWindowsPathBookLifecycleAcrossScanCacheAndUpgrade(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	libRoot := filepath.Join(root, "library")
+	seriesDir := filepath.Join(libRoot, "AntiGreenhouseSeries")
+	if err := os.MkdirAll(seriesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a valid real .cbz archive with a 48x64 solid-color RGB PNG page
+	// and apply a realistic non-zero sub-millisecond mtime (.184920311Z).
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 48, 64))
+	for y := range 64 {
+		for x := range 48 {
+			img.SetRGBA(x, y, color.RGBA{R: 40, G: 110, B: 185, A: 255})
+		}
+	}
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	pagePNG := pngBuf.Bytes()
+
+	var cbzBuf bytes.Buffer
+	zw := zip.NewWriter(&cbzBuf)
+	zf, err := zw.Create("001.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zf.Write(pagePNG); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cbzPath := filepath.Join(seriesDir, "Vol01.cbz")
+	if err := os.WriteFile(cbzPath, cbzBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = fixturetime.ApplyRealisticFileMtime(t, cbzPath, 0)
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	dbPath := filepath.Join(dataDir, "fake-komga-115.db")
+	seed, err := database.OpenWithOptions(dbPath, database.OpenOptions{FTSStartDelay: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seed.ClaimAdmin(ctx, "agadmin", "AntiGreenhousePass123!"); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	apiKey, _, err := seed.CreateAPIKeyForUser(ctx, database.PrimaryAdminUserID, "ag-test-key")
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	adminUser, err := seed.UserByID(ctx, database.PrimaryAdminUserID)
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	userCtx := database.WithUserScope(ctx, adminUser.Scope())
+
+	if err := seed.UpsertLibrary(userCtx, database.Library{
+		ID: "lib-ag", Name: "AntiGreenhouse Local", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + libRoot, RootPath: libRoot, Enabled: true,
+	}); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+
+	// Scan the real local library.
+	scanMgr := scanner.New(seed, oneonefive.New(seed, logger), logger)
+	scanRun, err := scanMgr.StartLibrary(userCtx, "lib-ag", "manual")
+	if err != nil {
+		scanMgr.Close()
+		_ = seed.Close()
+		t.Fatalf("StartLibrary: %v", err)
+	}
+	scanDeadline := time.Now().Add(15 * time.Second)
+	for {
+		cur, rErr := scanMgr.Run(userCtx, scanRun.ID)
+		if rErr != nil {
+			scanMgr.Close()
+			_ = seed.Close()
+			t.Fatalf("scan Run: %v", rErr)
+		}
+		if cur.Status == "success" {
+			break
+		}
+		if cur.Status == "failed" || cur.Status == "canceled" || time.Now().After(scanDeadline) {
+			scanMgr.Close()
+			_ = seed.Close()
+			t.Fatalf("scan did not succeed: %+v", cur)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	scanMgr.Close()
+
+	var scannedBookID string
+	if err := seed.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE library_id='lib-ag' LIMIT 1`).Scan(&scannedBookID); err != nil {
+		_ = seed.Close()
+		t.Fatalf("load scanned book id: %v", err)
+	}
+	scannedBook, err := seed.BookByID(userCtx, scannedBookID)
+	if err != nil {
+		_ = seed.Close()
+		t.Fatalf("BookByID(scanned): %v", err)
+	}
+
+	// Populate ZIP index + series thumbnail + book thumbnail via real production services.
+	cacheMgr, err := cache.New(seed, filepath.Join(dataDir, "cache"))
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	archSvc := archive.NewService(seed, oneonefive.New(seed, logger), cacheMgr, logger)
+	pages, err := archSvc.ListPages(userCtx, scannedBook)
+	if err != nil || len(pages) != 1 {
+		archSvc.Close()
+		_ = cacheMgr.Close()
+		_ = seed.Close()
+		t.Fatalf("ListPages = (%d, %v), want 1", len(pages), err)
+	}
+	page1, err := archSvc.ReadPage(userCtx, scannedBook, 1)
+	if err != nil || len(page1.Data) == 0 {
+		archSvc.Close()
+		_ = cacheMgr.Close()
+		_ = seed.Close()
+		t.Fatalf("ReadPage(1) = (len=%d, %v)", len(page1.Data), err)
+	}
+	thumbSvc, err := thumbnail.NewWithDataDir(seed, filepath.Join(dataDir, "thumbnails", "series"), dataDir, logger)
+	if err != nil {
+		archSvc.Close()
+		_ = cacheMgr.Close()
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := thumbSvc.Generate(userCtx, scannedBook, page1.Data); err != nil {
+		thumbSvc.Close()
+		archSvc.Close()
+		_ = cacheMgr.Close()
+		_ = seed.Close()
+		t.Fatalf("Generate series thumbnail: %v", err)
+	}
+	if err := thumbSvc.GenerateBookThumbnail(userCtx, scannedBook, page1.Data); err != nil {
+		thumbSvc.Close()
+		archSvc.Close()
+		_ = cacheMgr.Close()
+		_ = seed.Close()
+		t.Fatalf("GenerateBookThumbnail: %v", err)
+	}
+	thumbSvc.Close()
+	archSvc.Close()
+	_ = cacheMgr.Close()
+
+	// Ensure exact legacy pre-v4.7.2 nanosecond mtime (.184920311Z) across books
+	// and all 5 derived tables for scannedBook, plus a Windows drive-letter colon
+	// path sentinel book (b_ag_win) with .703419827Z nanosecond mtime.
+	nanoTS1 := fixturetime.NanosecondTimestamp(0)
+	nanoTSWin := fixturetime.NanosecondTimestamp(1)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+	if _, err := seed.DB().ExecContext(ctx, `UPDATE books SET file_modified_at=? WHERE id=?`, nanoTS1, scannedBook.ID); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	scannedBook, err = seed.BookByID(userCtx, scannedBook.ID)
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	legacyVer1 := archive.BookVersion(scannedBook)
+	if !strings.HasSuffix(legacyVer1, nanoTS1) {
+		_ = seed.Close()
+		t.Fatalf("expected legacyVer1 %q to end with %q", legacyVer1, nanoTS1)
+	}
+	for _, stmt := range []struct {
+		sql  string
+		args []any
+	}{
+		{`UPDATE series_thumbnails SET source_version=? WHERE series_id=?`, []any{legacyVer1, scannedBook.SeriesID}},
+		{`UPDATE book_thumbnails SET source_version=? WHERE book_id=?`, []any{legacyVer1, scannedBook.ID}},
+		{`UPDATE zip_indexes SET version=? WHERE book_id=?`, []any{legacyVer1, scannedBook.ID}},
+		{`INSERT INTO book_metadata(book_id,title,cover_source,comicinfo_version,comicinfo_status,updated_at) VALUES(?,'Vol 01','book',?,'parsed',?) ON CONFLICT(book_id) DO UPDATE SET comicinfo_version=excluded.comicinfo_version`, []any{scannedBook.ID, legacyVer1, now}},
+		{`UPDATE books SET epub_layout_version=? WHERE id=?`, []any{legacyVer1, scannedBook.ID}},
+	} {
+		if _, err := seed.DB().ExecContext(ctx, stmt.sql, stmt.args...); err != nil {
+			_ = seed.Close()
+			t.Fatalf("align legacy scanned derived state (%s): %v", stmt.sql, err)
+		}
+	}
+
+	// Insert Windows drive-letter colon-path series + book with all 5 derived tables.
+	const winFileID = `local:C:\MangaVault\AntiGreenhouse\Vol02.cbz`
+	if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s_ag_win','lib-ag','cid_ag_win','Windows Drive Series','Windows Drive Series',1,?,?,'s1')`, now, now); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b_ag_win','s_ag_win','lib-ag',?,'cid_ag_win','Vol02.cbz',2048,'','winsha',?,1,?,?,'s1')`,
+		winFileID, nanoTSWin, now, now); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	winBook, err := seed.BookByID(userCtx, "b_ag_win")
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	legacyVerWin := archive.BookVersion(winBook)
+	if err := os.WriteFile(filepath.Join(dataDir, "thumbnails", "series", "ag_win_series.png"), pagePNG, 0o600); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "book-thumbnails", "ag_win_book.png"), pagePNG, 0o600); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	for _, stmt := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO series_thumbnails(series_id,source_book_id,source_version,path,media_type,width,height,size,generation_duration_ns,created_at,updated_at) VALUES('s_ag_win','b_ag_win',?,'ag_win_series.png','image/png',48,64,?,1,?,?)`, []any{legacyVerWin, len(pagePNG), now, now}},
+		{`INSERT INTO book_thumbnails(book_id,source_version,path,media_type,width,height,size,generation_duration_ns,created_at,updated_at) VALUES('b_ag_win',?,'ag_win_book.png','image/png',48,64,?,1,?,?)`, []any{legacyVerWin, len(pagePNG), now, now}},
+		{`INSERT INTO zip_indexes(book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at) VALUES('b_ag_win',?,1,'[{"number":1,"name":"001.png","mediaType":"image/png"}]',1,?,?)`, []any{legacyVerWin, now, now}},
+		{`INSERT INTO book_metadata(book_id,title,cover_source,comicinfo_version,comicinfo_status,updated_at) VALUES('b_ag_win','Win Vol 02','book',?,'parsed',?)`, []any{legacyVerWin, now}},
+		{`UPDATE books SET epub_layout_version=? WHERE id='b_ag_win'`, []any{legacyVerWin}},
+	} {
+		if _, err := seed.DB().ExecContext(ctx, stmt.sql, stmt.args...); err != nil {
+			_ = seed.Close()
+			t.Fatalf("seed windows derived state (%s): %v", stmt.sql, err)
+		}
+	}
+
+	// Populate Kobo synced collection + .kepub.epub cache + page map under legacy nanosecond key.
+	dev, err := seed.CreateKoboDevice(userCtx, "Sage AG", "ag-kobo-hash", "ag...")
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	col, err := seed.CreateCollection(userCtx, "AG Sync", false, []string{scannedBook.SeriesID, "s_ag_win"})
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	on := true
+	if _, err := seed.UpdateCollection(userCtx, col.ID, nil, nil, nil, &on); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	seedKobo, err := kobo.NewService(ctx, dataDir, seed, nil)
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	planOld, err := seedKobo.PlanSync(userCtx, dev.ID)
+	if err != nil || len(planOld.Changes) != 2 {
+		seedKobo.Close()
+		_ = seed.Close()
+		t.Fatalf("seed PlanSync = (%d, %v), want 2", len(planOld.Changes), err)
+	}
+	if err := seed.CommitKoboSync(userCtx, dev.ID, planOld.PreviousPoint, `{"ag":1}`, 10, planOld.Changes, false); err != nil {
+		seedKobo.Close()
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	oldKoboKey := kobo.ComicCacheKey(scannedBook, dev)
+	oldKoboPath, err := seedKobo.Cache.Write(ctx, oldKoboKey, func(w io.Writer) error {
+		_, err := io.WriteString(w, "ag-kepub-bytes")
+		return err
+	})
+	if err != nil {
+		seedKobo.Close()
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.SaveKoboComicPageMap(ctx, filepath.Base(oldKoboPath), scannedBook.ID, []int{1}); err != nil {
+		seedKobo.Close()
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	seedKobo.Close()
+
+	// Reset short_id and upgrade flags to force full fused UpgradeMaintenanceGate run.
+	for _, stmt := range []string{
+		`UPDATE libraries SET short_id = ''`,
+		`UPDATE series SET short_id = ''`,
+		`UPDATE books SET short_id = ''`,
+		`UPDATE collections SET short_id = ''`,
+		`DELETE FROM settings WHERE key IN ('short_id_v1_ready', 'series_sort_keys_v2', 'book_version_v2_ready')`,
+	} {
+		if _, err := seed.DB().ExecContext(ctx, stmt); err != nil {
+			_ = seed.Close()
+			t.Fatalf("reset upgrade state (%s): %v", stmt, err)
+		}
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Physically delete the .cbz from disk BEFORE booting the upgraded server so
+	// any attempted archive re-open is physically impossible (re-open count == 0).
+	if err := os.Remove(cbzPath); err != nil {
+		t.Fatalf("remove archive before upgraded boot: %v", err)
+	}
+
+	a, err := New(ctx, Options{
+		Host:    "127.0.0.1",
+		Port:    0,
+		DataDir: dataDir,
+		Logger:  logger,
+		StartupStagger: &StartupStagger{
+			WarmShelfDelay:          time.Hour,
+			FTSStartDelay:           time.Hour,
+			GalleryMaintenanceDelay: time.Hour,
+			BangumiAutoUpgradeDelay: time.Hour,
+		},
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	errCh, err := a.Start()
+	if err != nil {
+		_ = a.Close()
+		t.Fatalf("app.Start: %v", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = a.Shutdown(shutCtx)
+		cancel()
+		_ = a.Close()
+		<-errCh
+	}()
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 20*time.Second)
+	defer cancelWait()
+	if err := a.UpgradeGate().WaitReady(waitCtx); err != nil {
+		t.Fatalf("UpgradeGate.WaitReady: %v", err)
+	}
+
+	// Resolve upgraded canonical 13-char TSIDs.
+	scannedSeriesPub, err := a.store.PublicSeriesID(ctx, scannedBook.SeriesID)
+	if err != nil || !id.IsCanonicalTSID(scannedSeriesPub) {
+		t.Fatalf("scanned series publicId = %q (err=%v), want canonical TSID", scannedSeriesPub, err)
+	}
+	scannedBookPub, err := a.store.PublicBookID(ctx, scannedBook.ID)
+	if err != nil || !id.IsCanonicalTSID(scannedBookPub) {
+		t.Fatalf("scanned book publicId = %q (err=%v), want canonical TSID", scannedBookPub, err)
+	}
+	winSeriesPub, err := a.store.PublicSeriesID(ctx, "s_ag_win")
+	if err != nil || !id.IsCanonicalTSID(winSeriesPub) {
+		t.Fatalf("win series publicId = %q (err=%v), want canonical TSID", winSeriesPub, err)
+	}
+	winBookPub, err := a.store.PublicBookID(ctx, "b_ag_win")
+	if err != nil || !id.IsCanonicalTSID(winBookPub) {
+		t.Fatalf("win book publicId = %q (err=%v), want canonical TSID", winBookPub, err)
+	}
+
+	origin := "http://" + a.ListenAddr()
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+
+	// Assert HTTP GET /api/v1/{series,books}/{id}/thumbnail (WITHOUT placeholder=1)
+	// returns 200 OK with valid decoded image bytes for both scanned & Windows books.
+	for _, ep := range []string{
+		"/api/v1/series/" + scannedSeriesPub + "/thumbnail",
+		"/api/v1/books/" + scannedBookPub + "/thumbnail",
+		"/api/v1/series/" + winSeriesPub + "/thumbnail",
+		"/api/v1/books/" + winBookPub + "/thumbnail",
+	} {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, origin+ep, nil)
+		req.Header.Set("X-API-Key", apiKey)
+		res, reqErr := httpClient.Do(req)
+		if reqErr != nil {
+			t.Fatalf("GET %s: %v", ep, reqErr)
+		}
+		body, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200 (body=%q)", ep, res.StatusCode, string(body))
+		}
+		cfg, _, decErr := image.DecodeConfig(bytes.NewReader(body))
+		if decErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+			t.Fatalf("GET %s returned invalid image (%dx%d, err=%v)", ep, cfg.Width, cfg.Height, decErr)
+		}
+	}
+
+	// Assert GET /api/v1/books/{scannedBookPub}/pages succeeds with 0 archive re-opens
+	// (the .cbz was deleted before boot, so only an aligned zip_indexes cache hit can return 200).
+	{
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/api/v1/books/"+scannedBookPub+"/pages", nil)
+		req.Header.Set("X-API-Key", apiKey)
+		res, reqErr := httpClient.Do(req)
+		if reqErr != nil {
+			t.Fatalf("GET pages: %v", reqErr)
+		}
+		body, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET pages = %d, want 200 (archive re-open occurred or zip_indexes misaligned! body=%s)", res.StatusCode, string(body))
+		}
+		var pageDTOs []map[string]any
+		if err := json.Unmarshal(body, &pageDTOs); err != nil || len(pageDTOs) != 1 {
+			t.Fatalf("pages DTOs = (%d, %v), want 1 (body=%s)", len(pageDTOs), err, string(body))
+		}
+	}
+
+	// Assert Kobo PlanSync produces 0 changes and the .kepub.epub cache key migrated cleanly.
+	planAfter, err := a.Kobo.PlanSync(userCtx, dev.ID)
+	if err != nil {
+		t.Fatalf("post-upgrade PlanSync: %v", err)
+	}
+	if len(planAfter.Changes) != 0 {
+		t.Fatalf("expected 0 PlanSync changes after upgrade, got %+v", planAfter.Changes)
+	}
+	upgradedScannedBook, err := a.store.BookByID(userCtx, scannedBook.ID)
+	if err != nil {
+		t.Fatalf("upgraded BookByID: %v", err)
+	}
+	newKoboKey := kobo.ComicCacheKey(upgradedScannedBook, dev)
+	if _, ok := a.Kobo.Cache.Get(newKoboKey); !ok {
+		t.Fatalf("upgraded Kobo cache key %+v missing after upgrade", newKoboKey)
 	}
 }

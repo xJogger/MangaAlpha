@@ -21,6 +21,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
+	"github.com/xJogger/fake-komga-115/internal/testutil/fixturetime"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
@@ -624,7 +625,7 @@ func TestBatchManagerDualWritesFirstVolumeBookThumbnailOnly(t *testing.T) {
 	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	makeCBZ := func(name string) int {
+	makeCBZ := func(name string, idx int) (int, string) {
 		var buf bytes.Buffer
 		zw := zip.NewWriter(&buf)
 		w, err := zw.Create("001.png")
@@ -637,13 +638,15 @@ func TestBatchManagerDualWritesFirstVolumeBookThumbnailOnly(t *testing.T) {
 		if err := zw.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(seriesDir, name), buf.Bytes(), 0o600); err != nil {
+		target := filepath.Join(seriesDir, name)
+		if err := os.WriteFile(target, buf.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		return buf.Len()
+		mod := fixturetime.ApplyRealisticFileMtime(t, target, idx)
+		return buf.Len(), mod.Format(time.RFC3339Nano)
 	}
-	sz1 := makeCBZ("Vol01.cbz")
-	sz2 := makeCBZ("Vol02.cbz")
+	sz1, mod1 := makeCBZ("Vol01.cbz", 0)
+	sz2, mod2 := makeCBZ("Vol02.cbz", 1)
 
 	if err := store.UpsertLibrary(ctx, database.Library{
 		ID: "lib-q2a", Name: "Local Q2A", ProviderType: database.ProviderLocal, RootPath: libRoot, Enabled: true,
@@ -657,10 +660,10 @@ VALUES('ser-q2a','lib-q2a','ser-q2a','DualWriteSeries','DualWriteSeries',2,?,?,'
 		t.Fatal(err)
 	}
 	if _, err := store.DB().ExecContext(ctx, `
-INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id)
-VALUES('vol-1','ser-q2a','lib-q2a','DualWriteSeries/Vol01.cbz','ser-q2a','','Vol01.cbz',?,1,?,?,'scan'),
-      ('vol-2','ser-q2a','lib-q2a','DualWriteSeries/Vol02.cbz','ser-q2a','','Vol02.cbz',?,2,?,?,'scan')`,
-		sz1, now, now, sz2, now, now); err != nil {
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('vol-1','ser-q2a','lib-q2a','DualWriteSeries/Vol01.cbz','ser-q2a','','Vol01.cbz',?,?,1,?,?,'scan'),
+      ('vol-2','ser-q2a','lib-q2a','DualWriteSeries/Vol02.cbz','ser-q2a','','Vol02.cbz',?,?,2,?,?,'scan')`,
+		sz1, mod1, now, now, sz2, mod2, now, now); err != nil {
 		t.Fatal(err)
 	}
 

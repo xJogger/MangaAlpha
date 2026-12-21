@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -11,6 +12,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"os"
 	"os/signal"
@@ -21,6 +25,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/id"
 	_ "modernc.org/sqlite"
 )
 
@@ -55,6 +60,48 @@ const (
 
 	// Valid Argon2id placeholder hash (matches internal/database/auth.go dummyArgonHash).
 	placeholderAdminHash = "$argon2id$v=19$m=32768,t=2,p=2$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+	// Living-fossil sentinel IDs and realistic pre-v4.7.2 fixture constants.
+	canaryFossilPrefix        = "canary_fossil_"
+	canaryFossilLocalLibID    = "canary_fossil_lib_local"
+	canaryFossilUnionLibID    = "canary_fossil_lib_union"
+	canaryFossilSeriesS1ID    = "canary_fossil_series_s1"
+	canaryFossilSeriesUnionID = "canary_fossil_series_union"
+	canaryFossilBookS1ID      = "canary_fossil_book_s1"
+	canaryFossilBookS2ID      = "canary_fossil_book_s2"
+	canaryFossilBookS3ID      = "canary_fossil_book_s3"
+	canaryFossilBookS4ID      = "canary_fossil_book_s4"
+	canaryFossilBookS4S2ID    = "canary_fossil_book_s4_s2"
+	canaryFossilBookS4S3ID    = "canary_fossil_book_s4_s3"
+	canaryFossilColS5ID       = "canary_fossil_col_s5"
+	canaryFossilRLS5ID        = "canary_fossil_rl_s5"
+	canaryFossilKoboDevID     = "canary_fossil_kobo_dev"
+
+	canaryFossilS1FileID       = "local:canary_fossil/FossilSeries/Vol01.cbz"
+	canaryFossilS1LegacyMtime  = "2025-08-12T14:03:22.184920311Z"
+	canaryFossilS1AlignedMtime = "2025-08-12T14:03:22.184Z"
+	canaryFossilS1SHA1         = "f055110000000000000000000000000000000001"
+	canaryFossilS1Size         = int64(1048576)
+
+	canaryFossilS2FileID       = `local:C:\MangaVault\FossilSeries\Vol02.cbz`
+	canaryFossilS2LegacyMtime  = "2025-09-01T08:15:09.907654321Z"
+	canaryFossilS2AlignedMtime = "2025-09-01T08:15:09.907Z"
+	canaryFossilS2SHA1         = "f055110000000000000000000000000000000002"
+	canaryFossilS2Size         = int64(2097152)
+
+	canaryFossilS3FileID      = "local:canary_fossil/FossilSeries/Vol03.cbz"
+	canaryFossilS3LegacyMtime = "1970-01-01T00:00:00Z"
+	canaryFossilS3SHA1        = "f055110000000000000000000000000000000003"
+	canaryFossilS3Size        = int64(3145728)
+
+	canaryFossilS4FileID   = "union:canary_fossil/FossilSeries/Vol01.cbz"
+	canaryFossilS4S2FileID = "union:canary_fossil/FossilSeries/Vol02.cbz"
+	canaryFossilS4S3FileID = "union:canary_fossil/FossilSeries/Vol03.cbz"
+
+	seriesThumbsRelDir      = "thumbnails/series"
+	bookThumbsRelDir        = "book-thumbnails"
+	maxSampledThumbCount    = 15
+	maxSampledThumbFileSize = int64(2 * 1024 * 1024) // 2 MiB
 )
 
 var (
@@ -142,20 +189,64 @@ type rollbackSummary struct {
 	ExtmetaCJKVersionsSet int    `json:"extmetaCjkVersionsSet"`
 }
 
+type sampledThumbnailInfo struct {
+	Kind       string `json:"kind"` // "series" | "book"
+	InternalID string `json:"internalId"`
+	RelPath    string `json:"relPath"`
+	Bytes      int64  `json:"bytes"`
+	IsSentinel bool   `json:"isSentinel"`
+}
+
+type conservationBaseline struct {
+	BooksTotal                  int64 `json:"booksTotal"`
+	SeriesTotal                 int64 `json:"seriesTotal"`
+	ValidSeriesThumbnails       int64 `json:"validSeriesThumbnails"`
+	ValidBookThumbnails         int64 `json:"validBookThumbnails"`
+	ValidZipIndexes             int64 `json:"validZipIndexes"`
+	ValidComicInfoVersions      int64 `json:"validComicInfoVersions"`
+	ValidEPUBLayoutVersions     int64 `json:"validEPUBLayoutVersions"`
+	ReadProgressTotal           int64 `json:"readProgressTotal"`
+	ReadProgressCompleted       int64 `json:"readProgressCompleted"`
+	CollectionSeriesTotal       int64 `json:"collectionSeriesTotal"`
+	ReadlistBooksTotal          int64 `json:"readlistBooksTotal"`
+	KoboActiveEntitlementsTotal int64 `json:"koboActiveEntitlementsTotal"`
+}
+
+type resolvedSampledThumbnail struct {
+	Kind             string `json:"kind"` // "series" | "book"
+	InternalID       string `json:"internalId"`
+	PublicID         string `json:"publicId"`
+	RelPath          string `json:"relPath"`
+	ExpectedMinBytes int64  `json:"expectedMinBytes"`
+	IsSentinel       bool   `json:"isSentinel"`
+}
+
+type conservationAuditReport struct {
+	Passed                    bool                       `json:"passed"`
+	Pre                       conservationBaseline       `json:"pre"`
+	Post                      conservationBaseline       `json:"post"`
+	SentinelsVerified         bool                       `json:"sentinelsVerified"`
+	ResolvedSampledThumbnails []resolvedSampledThumbnail `json:"resolvedSampledThumbnails"`
+	Failures                  []string                   `json:"failures"`
+}
+
 type prepareReport struct {
-	SrcDataDir       string            `json:"srcDataDir"`
-	DstDataDir       string            `json:"dstDataDir"`
-	APIKeyPath       string            `json:"apiKeyPath"`
-	AdminUserID      string            `json:"adminUserId"`
-	MainDB           clonedDBInfo      `json:"mainDb"`
-	BangumiArchiveDB *clonedDBInfo     `json:"bangumiArchiveDb,omitempty"`
-	BangumiFTSDB     *clonedDBInfo     `json:"bangumiFtsDb,omitempty"`
-	SynthExtmeta     bool              `json:"synthExtmeta"`
-	SynthExtmetaRows int               `json:"synthExtmetaRows,omitempty"`
-	ExtmetaSources   []extmetaPrepInfo `json:"extmetaSources"`
-	SanitizedTables  []string          `json:"sanitizedTables"`
-	Rollbacks        rollbackSummary   `json:"rollbacks"`
-	DurationMs       int64             `json:"durationMs"`
+	SrcDataDir           string                 `json:"srcDataDir"`
+	DstDataDir           string                 `json:"dstDataDir"`
+	APIKeyPath           string                 `json:"apiKeyPath"`
+	AdminUserID          string                 `json:"adminUserId"`
+	MainDB               clonedDBInfo           `json:"mainDb"`
+	BangumiArchiveDB     *clonedDBInfo          `json:"bangumiArchiveDb,omitempty"`
+	BangumiFTSDB         *clonedDBInfo          `json:"bangumiFtsDb,omitempty"`
+	SynthExtmeta         bool                   `json:"synthExtmeta"`
+	SynthExtmetaRows     int                    `json:"synthExtmetaRows,omitempty"`
+	ExtmetaSources       []extmetaPrepInfo      `json:"extmetaSources"`
+	SanitizedTables      []string               `json:"sanitizedTables"`
+	SentinelsInjected    bool                   `json:"sentinelsInjected"`
+	SampledThumbnails    []sampledThumbnailInfo `json:"sampledThumbnails"`
+	ConservationBaseline conservationBaseline   `json:"conservationBaseline"`
+	Rollbacks            rollbackSummary        `json:"rollbacks"`
+	DurationMs           int64                  `json:"durationMs"`
 }
 
 type dbCheckResult struct {
@@ -174,25 +265,26 @@ type sidecarVerifyResult struct {
 }
 
 type verifyReport struct {
-	DataDir             string                `json:"dataDir"`
-	ExpectUpgraded      bool                  `json:"expectUpgraded"`
-	Passed              bool                  `json:"passed"`
-	MainDB              dbCheckResult         `json:"mainDb"`
-	MainFTSSeriesVer    string                `json:"mainFtsSeriesVersion,omitempty"`
-	MainFTSBooksVer     string                `json:"mainFtsBooksVersion,omitempty"`
-	ShortIDReady        string                `json:"shortIdV1Ready,omitempty"`
-	SeriesSortKeysV2    string                `json:"seriesSortKeysV2,omitempty"`
-	BookVersionV2Ready  string                `json:"bookVersionV2Ready,omitempty"`
-	EmptyShortIDCounts  map[string]int64      `json:"emptyShortIdCounts,omitempty"`
-	BangumiArchiveDB    dbCheckResult         `json:"bangumiArchiveDb"`
-	BangumiTermsVersion string                `json:"bangumiTermsVersion,omitempty"`
-	BangumiRelRevIndex  bool                  `json:"bangumiRelReverseIndexPresent"`
-	BangumiFTSDB        dbCheckResult         `json:"bangumiFtsDb"`
-	BangumiFTSVersion   string                `json:"bangumiFtsVersion,omitempty"`
-	BangumiFTSSourceSig string                `json:"bangumiFtsSourceSig,omitempty"`
-	Sidecars            []sidecarVerifyResult `json:"sidecars"`
-	Failures            []string              `json:"failures"`
-	DurationMs          int64                 `json:"durationMs"`
+	DataDir             string                   `json:"dataDir"`
+	ExpectUpgraded      bool                     `json:"expectUpgraded"`
+	Passed              bool                     `json:"passed"`
+	MainDB              dbCheckResult            `json:"mainDb"`
+	MainFTSSeriesVer    string                   `json:"mainFtsSeriesVersion,omitempty"`
+	MainFTSBooksVer     string                   `json:"mainFtsBooksVersion,omitempty"`
+	ShortIDReady        string                   `json:"shortIdV1Ready,omitempty"`
+	SeriesSortKeysV2    string                   `json:"seriesSortKeysV2,omitempty"`
+	BookVersionV2Ready  string                   `json:"bookVersionV2Ready,omitempty"`
+	EmptyShortIDCounts  map[string]int64         `json:"emptyShortIdCounts,omitempty"`
+	BangumiArchiveDB    dbCheckResult            `json:"bangumiArchiveDb"`
+	BangumiTermsVersion string                   `json:"bangumiTermsVersion,omitempty"`
+	BangumiRelRevIndex  bool                     `json:"bangumiRelReverseIndexPresent"`
+	BangumiFTSDB        dbCheckResult            `json:"bangumiFtsDb"`
+	BangumiFTSVersion   string                   `json:"bangumiFtsVersion,omitempty"`
+	BangumiFTSSourceSig string                   `json:"bangumiFtsSourceSig,omitempty"`
+	Sidecars            []sidecarVerifyResult    `json:"sidecars"`
+	ConservationAudit   *conservationAuditReport `json:"conservationAudit,omitempty"`
+	Failures            []string                 `json:"failures"`
+	DurationMs          int64                    `json:"durationMs"`
 }
 
 type backupReport struct {
@@ -238,7 +330,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintf(w, "  canaryprep prepare --src-data-dir <dir> --dst-data-dir <sandbox_dir> [--synth-extmeta-rows %d]\n", defaultSynthExtmetaRows)
-	fmt.Fprintln(w, "  canaryprep verify  --data-dir <sandbox_dir> [--expect-upgraded]")
+	fmt.Fprintln(w, "  canaryprep verify  --data-dir <sandbox_dir> [--expect-upgraded] [--prepare-report <prepare-report.json>]")
 	fmt.Fprintln(w, "  canaryprep backup  --src-db <db_path> --dst-db <backup_path>")
 }
 
@@ -363,8 +455,9 @@ func runPrepare(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 
 	// Sanitize sandbox main database, clone or synthesize extmeta sidecars,
+	// inject living-fossil sentinels, clone sampled covers, snapshot baseline,
 	// dial back main FTS versions, and mint a one-time admin API key.
-	rawAPIKey, adminUserID, sanitized, extInfos, synthUsed, cjkRollbacks, err := sanitizeAndPrepareSandboxMain(
+	prepResult, err := sanitizeAndPrepareSandboxMain(
 		ctx, srcResolved, dstResolved, dstMain, synthRows, legacyBgmUpgradeSig,
 	)
 	if err != nil {
@@ -372,7 +465,7 @@ func runPrepare(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 
 	keyPath := filepath.Join(dstResolved, canaryAPIKeyFile)
-	if err := os.WriteFile(keyPath, []byte(rawAPIKey), 0o600); err != nil {
+	if err := os.WriteFile(keyPath, []byte(prepResult.rawAPIKey), 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", keyPath, err)
 	}
 	if err := os.Chmod(keyPath, 0o600); err != nil {
@@ -380,19 +473,22 @@ func runPrepare(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 
 	report.APIKeyPath = keyPath
-	report.AdminUserID = adminUserID
-	report.SanitizedTables = sanitized
-	report.ExtmetaSources = extInfos
-	report.SynthExtmeta = synthUsed
-	if synthUsed {
+	report.AdminUserID = prepResult.adminUserID
+	report.SanitizedTables = prepResult.sanitizedTables
+	report.ExtmetaSources = prepResult.extInfos
+	report.SynthExtmeta = prepResult.synthUsed
+	if prepResult.synthUsed {
 		report.SynthExtmetaRows = synthRows
 	}
+	report.SentinelsInjected = prepResult.sentinelsInjected
+	report.SampledThumbnails = prepResult.sampledThumbnails
+	report.ConservationBaseline = prepResult.baseline
 	report.Rollbacks.MainFTSSeriesVersion = legacyMainFTSVersion
 	report.Rollbacks.MainFTSBooksVersion = legacyMainFTSVersion
 	report.Rollbacks.ShortIDReadyReset = true
 	report.Rollbacks.SeriesSortKeysV2Reset = true
 	report.Rollbacks.BookVersionV2Reset = true
-	report.Rollbacks.ExtmetaCJKVersionsSet = cjkRollbacks
+	report.Rollbacks.ExtmetaCJKVersionsSet = prepResult.cjkRollbacks
 	report.DurationMs = time.Since(started).Milliseconds()
 
 	return writeJSON(stdout, report)
@@ -404,8 +500,10 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	fs.SetOutput(stderr)
 	var dataDir string
 	var expectUpgraded bool
+	var prepareReportPath string
 	fs.StringVar(&dataDir, "data-dir", "", "sandbox data directory to verify")
 	fs.BoolVar(&expectUpgraded, "expect-upgraded", false, "require all databases to have completed version/index upgrades")
+	fs.StringVar(&prepareReportPath, "prepare-report", "", "optional path to prepare report JSON for conservation & living-fossil verification")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -575,6 +673,16 @@ ORDER BY id ASC`)
 			}
 			if expectUpgraded && len(report.Sidecars) == 0 {
 				report.Failures = append(report.Failures, "no_enabled_extmeta_sidecars_found")
+			}
+
+			if strings.TrimSpace(prepareReportPath) != "" {
+				audit, auditErr := runConservationAudit(ctx, dirResolved, mainDB, prepareReportPath, expectUpgraded)
+				if auditErr != nil {
+					report.Failures = append(report.Failures, fmt.Sprintf("conservation_audit_error:%v", auditErr))
+				} else {
+					report.ConservationAudit = audit
+					report.Failures = append(report.Failures, audit.Failures...)
+				}
 			}
 		}
 	}
@@ -832,23 +940,31 @@ type extmetaUpdatePlan struct {
 	sidecarPath string
 }
 
+type sandboxMainPrepResult struct {
+	rawAPIKey         string
+	adminUserID       string
+	sanitizedTables   []string
+	extInfos          []extmetaPrepInfo
+	synthUsed         bool
+	cjkRollbacks      int
+	sentinelsInjected bool
+	sampledThumbnails []sampledThumbnailInfo
+	baseline          conservationBaseline
+}
+
 func sanitizeAndPrepareSandboxMain(
 	ctx context.Context,
 	srcDataDir, dstDataDir, dstMainDB string,
 	synthRows int,
 	legacyBgmUpgradeSig string,
-) (
-	rawAPIKey string,
-	adminUserID string,
-	sanitizedTables []string,
-	extInfos []extmetaPrepInfo,
-	synthUsed bool,
-	cjkRollbacks int,
-	retErr error,
-) {
+) (res sandboxMainPrepResult, retErr error) {
+	res.extInfos = make([]extmetaPrepInfo, 0)
+	res.sanitizedTables = make([]string, 0)
+	res.sampledThumbnails = make([]sampledThumbnailInfo, 0)
+
 	db, err := openReadWriteSQLite(dstMainDB)
 	if err != nil {
-		return "", "", nil, nil, false, 0, fmt.Errorf("open sandbox main DB: %w", err)
+		return res, fmt.Errorf("open sandbox main DB: %w", err)
 	}
 	defer db.Close()
 
@@ -857,13 +973,13 @@ func sanitizeAndPrepareSandboxMain(
 	var updatePlans []extmetaUpdatePlan
 	hasMetadataSources, err := tableExists(ctx, db, "metadata_sources")
 	if err != nil {
-		return "", "", nil, nil, false, 0, err
+		return res, err
 	}
 	clonedCount := 0
 	if hasMetadataSources {
 		sources, err := readMetadataSources(ctx, db)
 		if err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("read metadata_sources: %w", err)
+			return res, fmt.Errorf("read metadata_sources: %w", err)
 		}
 		for _, src := range sources {
 			if src.kind != "offline_sqlite" {
@@ -892,7 +1008,7 @@ func sanitizeAndPrepareSandboxMain(
 			scInfo, scErr := statRegularFile(srcSidecar)
 			if upErr != nil || scErr != nil {
 				updatePlans = append(updatePlans, extmetaUpdatePlan{id: src.id})
-				extInfos = append(extInfos, extmetaPrepInfo{
+				res.extInfos = append(res.extInfos, extmetaPrepInfo{
 					ID:         src.id,
 					Action:     "disabled_missing",
 					SchemaType: src.schemaType,
@@ -902,7 +1018,7 @@ func sanitizeAndPrepareSandboxMain(
 			}
 			if upInfo.Size() > maxCloneExtmetaSize || scInfo.Size() > maxCloneExtmetaSize {
 				updatePlans = append(updatePlans, extmetaUpdatePlan{id: src.id})
-				extInfos = append(extInfos, extmetaPrepInfo{
+				res.extInfos = append(res.extInfos, extmetaPrepInfo{
 					ID:         src.id,
 					Action:     "disabled_oversize",
 					SchemaType: src.schemaType,
@@ -914,16 +1030,16 @@ func sanitizeAndPrepareSandboxMain(
 			dstUpstream := filepath.Join(dstDataDir, extmetaDirName, src.id+".sqlite")
 			dstSidecar := filepath.Join(dstDataDir, extmetaDirName, src.id+".index.db")
 			if _, err := vacuumIntoReadOnly(ctx, srcUpstream, dstUpstream); err != nil {
-				return "", "", nil, nil, false, 0, fmt.Errorf("clone extmeta upstream %s: %w", src.id, err)
+				return res, fmt.Errorf("clone extmeta upstream %s: %w", src.id, err)
 			}
 			if _, err := vacuumIntoReadOnly(ctx, srcSidecar, dstSidecar); err != nil {
-				return "", "", nil, nil, false, 0, fmt.Errorf("clone extmeta sidecar %s: %w", src.id, err)
+				return res, fmt.Errorf("clone extmeta sidecar %s: %w", src.id, err)
 			}
 			if err := rollbackSidecarCJKVersion(ctx, dstSidecar); err != nil {
-				return "", "", nil, nil, false, 0, fmt.Errorf("rollback extmeta sidecar %s: %w", src.id, err)
+				return res, fmt.Errorf("rollback extmeta sidecar %s: %w", src.id, err)
 			}
 			clonedCount++
-			cjkRollbacks++
+			res.cjkRollbacks++
 			updatePlans = append(updatePlans, extmetaUpdatePlan{
 				id:          src.id,
 				enable:      true,
@@ -931,7 +1047,7 @@ func sanitizeAndPrepareSandboxMain(
 				localPath:   dstUpstream,
 				sidecarPath: dstSidecar,
 			})
-			extInfos = append(extInfos, extmetaPrepInfo{
+			res.extInfos = append(res.extInfos, extmetaPrepInfo{
 				ID:           src.id,
 				Action:       "cloned",
 				SchemaType:   src.schemaType,
@@ -951,11 +1067,11 @@ func sanitizeAndPrepareSandboxMain(
 		var err error
 		synthUpstreamSize, err = generateSynthGalleryV1AndLegacySidecar(ctx, synthUpstreamPath, synthSidecarPath, synthRows)
 		if err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("synthesize gallery_v1 sidecar: %w", err)
+			return res, fmt.Errorf("synthesize gallery_v1 sidecar: %w", err)
 		}
-		synthUsed = true
-		cjkRollbacks++
-		extInfos = append(extInfos, extmetaPrepInfo{
+		res.synthUsed = true
+		res.cjkRollbacks++
+		res.extInfos = append(res.extInfos, extmetaPrepInfo{
 			ID:           synthSourceID,
 			Action:       "synthesized",
 			SchemaType:   "gallery_v1",
@@ -965,127 +1081,134 @@ func sanitizeAndPrepareSandboxMain(
 		})
 	}
 
+	sentinelPNG, err := makeSentinelSolidPNG()
+	if err != nil {
+		return res, fmt.Errorf("encode sentinel cover PNG: %w", err)
+	}
+
 	// Step 3: Single transaction to neutralize all network/credential/scheduler tables,
-	// apply metadata_sources updates, dial back main FTS versions, and create admin API key.
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	// apply metadata_sources updates, dial back main FTS versions, create admin API key
+	// with full visibility, and inject living-fossil sentinels (S1-S5).
+	nowTime := time.Now().UTC()
+	now := nowTime.Format(time.RFC3339Nano)
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", "", nil, nil, false, 0, fmt.Errorf("begin sanitize tx: %w", err)
+		return res, fmt.Errorf("begin sanitize tx: %w", err)
 	}
 	defer tx.Rollback()
 
 	if ok, _ := tableExists(ctx, tx, "provider_accounts"); ok {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM provider_accounts`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize provider_accounts: %w", err)
+			return res, fmt.Errorf("sanitize provider_accounts: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "provider_accounts")
+		res.sanitizedTables = append(res.sanitizedTables, "provider_accounts")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "webdav_accounts"); ok {
 		if _, err := tx.ExecContext(ctx, `UPDATE webdav_accounts SET base_url = 'http://127.0.0.1:1/disabled', username = '', password = ''`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize webdav_accounts: %w", err)
+			return res, fmt.Errorf("sanitize webdav_accounts: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "webdav_accounts")
+		res.sanitizedTables = append(res.sanitizedTables, "webdav_accounts")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "user_bangumi_trackers"); ok {
 		if _, err := tx.ExecContext(ctx, `UPDATE user_bangumi_trackers SET enabled = 0, access_token = '', refresh_token = ''`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize user_bangumi_trackers: %w", err)
+			return res, fmt.Errorf("sanitize user_bangumi_trackers: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "user_bangumi_trackers")
+		res.sanitizedTables = append(res.sanitizedTables, "user_bangumi_trackers")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "library_schedules"); ok {
 		if _, err := tx.ExecContext(ctx, `UPDATE library_schedules SET enabled = 0`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize library_schedules: %w", err)
+			return res, fmt.Errorf("sanitize library_schedules: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "library_schedules")
+		res.sanitizedTables = append(res.sanitizedTables, "library_schedules")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "library_sweep_prefs"); ok {
 		if _, err := tx.ExecContext(ctx, `UPDATE library_sweep_prefs SET remembered = 0, extract_local_cover = 0, extract_remote_cover = 0`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize library_sweep_prefs: %w", err)
+			return res, fmt.Errorf("sanitize library_sweep_prefs: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "library_sweep_prefs")
+		res.sanitizedTables = append(res.sanitizedTables, "library_sweep_prefs")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "auth_sessions"); ok {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize auth_sessions: %w", err)
+			return res, fmt.Errorf("sanitize auth_sessions: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "auth_sessions")
+		res.sanitizedTables = append(res.sanitizedTables, "auth_sessions")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "auth_client_connections"); ok {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_client_connections`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize auth_client_connections: %w", err)
+			return res, fmt.Errorf("sanitize auth_client_connections: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "auth_client_connections")
+		res.sanitizedTables = append(res.sanitizedTables, "auth_client_connections")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "downurl_cache"); ok {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM downurl_cache`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize downurl_cache: %w", err)
+			return res, fmt.Errorf("sanitize downurl_cache: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "downurl_cache")
+		res.sanitizedTables = append(res.sanitizedTables, "downurl_cache")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "archive_password_bindings"); ok {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM archive_password_bindings`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize archive_password_bindings: %w", err)
+			return res, fmt.Errorf("sanitize archive_password_bindings: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "archive_password_bindings")
+		res.sanitizedTables = append(res.sanitizedTables, "archive_password_bindings")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "archive_passwords"); ok {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM archive_passwords`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize archive_passwords: %w", err)
+			return res, fmt.Errorf("sanitize archive_passwords: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "archive_passwords")
+		res.sanitizedTables = append(res.sanitizedTables, "archive_passwords")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "kobo_device_entitlements"); ok {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM kobo_device_entitlements`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize kobo_device_entitlements: %w", err)
+			return res, fmt.Errorf("sanitize kobo_device_entitlements: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "kobo_device_entitlements")
+		res.sanitizedTables = append(res.sanitizedTables, "kobo_device_entitlements")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "kobo_device_dismissed_items"); ok {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM kobo_device_dismissed_items`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize kobo_device_dismissed_items: %w", err)
+			return res, fmt.Errorf("sanitize kobo_device_dismissed_items: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "kobo_device_dismissed_items")
+		res.sanitizedTables = append(res.sanitizedTables, "kobo_device_dismissed_items")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "kobo_devices"); ok {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM kobo_devices`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize kobo_devices: %w", err)
+			return res, fmt.Errorf("sanitize kobo_devices: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "kobo_devices")
+		res.sanitizedTables = append(res.sanitizedTables, "kobo_devices")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "metadata_repos"); ok {
 		if _, err := tx.ExecContext(ctx, `UPDATE metadata_repos SET enabled = 0`); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize metadata_repos: %w", err)
+			return res, fmt.Errorf("sanitize metadata_repos: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "metadata_repos")
+		res.sanitizedTables = append(res.sanitizedTables, "metadata_repos")
 	}
 
 	if ok, _ := tableExists(ctx, tx, "libraries"); ok {
 		if hasWatchCol, _ := columnExists(ctx, tx, "libraries", "watch_enabled"); hasWatchCol {
 			if _, err := tx.ExecContext(ctx, `UPDATE libraries SET watch_enabled = 0`); err != nil {
-				return "", "", nil, nil, false, 0, fmt.Errorf("sanitize libraries.watch_enabled: %w", err)
+				return res, fmt.Errorf("sanitize libraries.watch_enabled: %w", err)
 			}
-			sanitizedTables = append(sanitizedTables, "libraries.watch_enabled")
+			res.sanitizedTables = append(res.sanitizedTables, "libraries.watch_enabled")
 		}
 	}
 
 	if ok, _ := tableExists(ctx, tx, "settings"); ok {
 		if err := sanitizeSettingsTx(ctx, tx, now, legacyBgmUpgradeSig); err != nil {
-			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize settings: %w", err)
+			return res, fmt.Errorf("sanitize settings: %w", err)
 		}
-		sanitizedTables = append(sanitizedTables, "settings")
+		res.sanitizedTables = append(res.sanitizedTables, "settings")
 	}
 
 	if hasMetadataSources {
@@ -1114,29 +1237,59 @@ SET enabled = ?,
 WHERE id = ?`,
 				enableInt, readyInt, plan.localPath, plan.sidecarPath, now, plan.id,
 			); err != nil {
-				return "", "", nil, nil, false, 0, fmt.Errorf("update metadata_sources %s: %w", plan.id, err)
+				return res, fmt.Errorf("update metadata_sources %s: %w", plan.id, err)
 			}
 		}
-		if synthUsed {
+		if res.synthUsed {
 			if err := upsertSynthMetadataSourceTx(ctx, tx, synthSourceID, synthSourceName, synthUpstreamPath, synthSidecarPath, int64(synthRows), synthUpstreamSize, now); err != nil {
-				return "", "", nil, nil, false, 0, fmt.Errorf("register synthetic metadata_sources: %w", err)
+				return res, fmt.Errorf("register synthetic metadata_sources: %w", err)
 			}
 		}
-		sanitizedTables = append(sanitizedTables, "metadata_sources")
+		res.sanitizedTables = append(res.sanitizedTables, "metadata_sources")
 	}
 
-	adminUserID, rawAPIKey, err = ensureAdminAndMintAPIKeyTx(ctx, tx, now)
+	adminUserID, rawAPIKey, err := ensureAdminAndMintAPIKeyTx(ctx, tx, now)
 	if err != nil {
-		return "", "", nil, nil, false, 0, fmt.Errorf("mint canary admin API key: %w", err)
+		return res, fmt.Errorf("mint canary admin API key: %w", err)
 	}
-	sanitizedTables = append(sanitizedTables, "auth_api_keys")
+	res.adminUserID = adminUserID
+	res.rawAPIKey = rawAPIKey
+	res.sanitizedTables = append(res.sanitizedTables, "auth_api_keys")
+
+	injected, err := injectLivingFossilSentinelsTx(ctx, tx, adminUserID, int64(len(sentinelPNG)), now)
+	if err != nil {
+		return res, fmt.Errorf("inject living-fossil sentinels: %w", err)
+	}
+	res.sentinelsInjected = injected
 
 	if err := tx.Commit(); err != nil {
-		return "", "", nil, nil, false, 0, fmt.Errorf("commit sanitize tx: %w", err)
+		return res, fmt.Errorf("commit sanitize tx: %w", err)
 	}
 	_, _ = db.ExecContext(ctx, `PRAGMA journal_mode = DELETE`)
 
-	return rawAPIKey, adminUserID, sanitizedTables, extInfos, synthUsed, cjkRollbacks, nil
+	// Step 4: Write sentinel cover files, clone sampled real covers read-only from
+	// --src-data-dir, and snapshot the 9-dim pre-upgrade conservation baseline.
+	if res.sentinelsInjected {
+		sentinelThumbs, err := writeSentinelThumbnails(dstDataDir, sentinelPNG)
+		if err != nil {
+			return res, fmt.Errorf("write sentinel thumbnails: %w", err)
+		}
+		res.sampledThumbnails = append(res.sampledThumbnails, sentinelThumbs...)
+	}
+
+	realThumbs, err := sampleRealThumbnails(ctx, db, srcDataDir, dstDataDir, nowTime)
+	if err != nil {
+		return res, fmt.Errorf("sample real thumbnails: %w", err)
+	}
+	res.sampledThumbnails = append(res.sampledThumbnails, realThumbs...)
+
+	baseline, err := computeConservationBaseline(ctx, db, nowTime, false)
+	if err != nil {
+		return res, fmt.Errorf("compute conservation baseline: %w", err)
+	}
+	res.baseline = baseline
+
+	return res, nil
 }
 
 func sanitizeSettingsTx(ctx context.Context, tx *sql.Tx, now, legacyBgmUpgradeSig string) error {
@@ -1186,11 +1339,13 @@ func sanitizeSettingsTx(ctx context.Context, tx *sql.Tx, now, legacyBgmUpgradeSi
 		return err
 	}
 
-	// Disable automatic update checks & Kobo preconversion explicitly, and dial back
-	// main FTS versions so startup exercises background upgrade convergence.
+	// Disable automatic update checks & Kobo preconversion explicitly, ensure
+	// full sandbox admin NSFW visibility, and dial back main FTS versions so
+	// startup exercises background upgrade convergence.
 	upserts := [][2]string{
 		{"update_check_enabled", "false"},
 		{"kobo_auto_preconvert_enabled", "false"},
+		{"show_nsfw", "true"},
 		{"search_fts_series_version", legacyMainFTSVersion},
 		{"search_fts_books_version", legacyMainFTSVersion},
 	}
@@ -1245,7 +1400,7 @@ SELECT role, enabled FROM users WHERE id = ?`, database.PrimaryAdminUserID).Scan
 			}
 			if _, iErr := tx.ExecContext(ctx, `
 INSERT INTO users(id, username, password_hash, role, enabled, all_libraries, allow_nsfw, show_nsfw, created_at, updated_at)
-VALUES(?, ?, ?, 'admin', 1, 1, 1, 0, ?, ?)`,
+VALUES(?, ?, ?, 'admin', 1, 1, 1, 1, ?, ?)`,
 				database.PrimaryAdminUserID, username, placeholderAdminHash, now, now,
 			); iErr != nil {
 				return "", "", iErr
@@ -1260,11 +1415,20 @@ ON CONFLICT(id) DO NOTHING`, username, placeholderAdminHash, now, now); aErr != 
 			}
 		} else if err != nil {
 			return "", "", err
-		} else if primaryRole != "admin" || primaryEnabled != 1 {
+		} else {
+			_ = primaryRole
+			_ = primaryEnabled
+			// Guarantee full sandbox admin visibility (allow_nsfw=1, show_nsfw=1,
+			// all_libraries=1) while keeping libraries.enabled untouched.
 			if _, uErr := tx.ExecContext(ctx, `
-UPDATE users SET role = 'admin', enabled = 1, all_libraries = 1, updated_at = ?
+UPDATE users SET role = 'admin', enabled = 1, all_libraries = 1, allow_nsfw = 1, show_nsfw = 1, updated_at = ?
 WHERE id = ?`, now, database.PrimaryAdminUserID); uErr != nil {
 				return "", "", uErr
+			}
+		}
+		if hasHiddenLibs, _ := tableExists(ctx, tx, "user_hidden_libraries"); hasHiddenLibs {
+			if _, dErr := tx.ExecContext(ctx, `DELETE FROM user_hidden_libraries WHERE user_id = ?`, database.PrimaryAdminUserID); dErr != nil {
+				return "", "", dErr
 			}
 		}
 		adminID = database.PrimaryAdminUserID
@@ -2060,4 +2224,1354 @@ func writeJSON(w io.Writer, v any) error {
 	}
 	_, err = w.Write(append(raw, '\n'))
 	return err
+}
+
+func indexExists(ctx context.Context, q sqlQueryer, name string) (bool, error) {
+	var found int
+	err := q.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`,
+		name,
+	).Scan(&found)
+	return found > 0, err
+}
+
+// Package-private row structs mirror SQLite columns without referencing
+// internal/database exported model structs so salt-ledger analysis remains clean.
+type canaryBookRow struct {
+	id             string
+	shortID        string
+	libraryID      string
+	fileID         string
+	name           string
+	size           int64
+	sha1           string
+	fileModifiedAt sql.NullString
+}
+
+func canaryArchiveFormat(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if strings.HasSuffix(lower, ".epub") {
+		return "epub"
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".zip", ".cbz":
+		return "zip"
+	case ".rar", ".cbr":
+		return "rar"
+	case ".pdf":
+		return "pdf"
+	default:
+		return ""
+	}
+}
+
+func formatCanaryBookModified(raw sql.NullString) string {
+	if !raw.Valid || raw.String == "" {
+		return ""
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, raw.String)
+	if err != nil {
+		parsed = time.Unix(0, 0).UTC()
+	}
+	return parsed.UTC().Format(time.RFC3339Nano)
+}
+
+func canaryBookVersionPrefix(b canaryBookRow) string {
+	return fmt.Sprintf("%s:%s:%d:%s:", b.fileID, canaryArchiveFormat(b.name), b.size, b.sha1)
+}
+
+func canaryBookVersion(b canaryBookRow) string {
+	return canaryBookVersionPrefix(b) + formatCanaryBookModified(b.fileModifiedAt)
+}
+
+// isDerivedVersionValid validates a stored derived BookVersion string against a
+// book row. When strictExact is true (post-upgrade verification), only exact
+// string equality with canaryBookVersion(b) is accepted. When strictExact is
+// false (pre-upgrade baseline), legacy nanosecond-truncation, epoch-cleaning,
+// and union NULL-timestamp equivalents matching canonicalizeDerivedBookVersion
+// are also counted as valid so conservation audits detect any drop.
+func isDerivedVersionValid(storedVer string, b canaryBookRow, isUnion bool, now time.Time, strictExact bool) bool {
+	if storedVer == "" {
+		return false
+	}
+	exactVer := canaryBookVersion(b)
+	if storedVer == exactVer {
+		return true
+	}
+	if strictExact {
+		return false
+	}
+	prefix := canaryBookVersionPrefix(b)
+	if !strings.HasPrefix(storedVer, prefix) {
+		return false
+	}
+	storedMod := storedVer[len(prefix):]
+	bookMod := exactVer[len(prefix):]
+
+	cleanStored := database.SanitizeFileTimeString(storedMod, now)
+	cleanBook := database.SanitizeFileTimeString(b.fileModifiedAt.String, now)
+	if cleanStored != "" && cleanStored == cleanBook {
+		return true
+	}
+	if cleanStored != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, cleanStored); err == nil && parsed.UTC().Format(time.RFC3339Nano) == bookMod {
+			return true
+		}
+	} else if bookMod == "" || cleanBook == "" {
+		return true
+	}
+	if isUnion && (storedMod == "" || cleanStored == "") && bookMod != "" {
+		return true
+	}
+	return false
+}
+
+// makeSentinelSolidPNG generates a valid 1x1 non-transparent solid-color RGB PNG
+// (distinct from the server's 1x1 transparent placeholder PNG).
+func makeSentinelSolidPNG() ([]byte, error) {
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.SetRGBA(0, 0, color.RGBA{R: 0x33, G: 0x66, B: 0x99, A: 0xFF})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// injectLivingFossilSentinelsTx idempotently seeds an enabled local library +
+// union library with 5 living-fossil sentinels (S1-S5) covering nanosecond
+// timestamps across all 5 derived tables, Windows drive-letter colon paths,
+// epoch cleanup, union zip_indexes propagation, and admin user assets.
+func injectLivingFossilSentinelsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	adminUserID string,
+	pngBytes int64,
+	now string,
+) (bool, error) {
+	for _, reqTbl := range []string{"libraries", "series", "books"} {
+		ok, err := tableExists(ctx, tx, reqTbl)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
+		}
+	}
+
+	// Clean any pre-existing canary_fossil_* rows in child-to-parent FK order
+	// (avoiding REPLACE INTO on stats_rollup-tracked tables).
+	cleanupSteps := []struct {
+		table string
+		col   string
+	}{
+		{"kobo_device_entitlements", "device_id"},
+		{"kobo_device_dismissed_items", "device_id"},
+		{"kobo_devices", "id"},
+		{"readlist_books", "readlist_id"},
+		{"readlists", "id"},
+		{"collection_series", "collection_id"},
+		{"collections", "id"},
+		{"book_read_progress", "book_id"},
+		{"union_book_sources", "union_book_id"},
+		{"union_series_sources", "union_series_id"},
+		{"union_layers", "union_library_id"},
+		{"book_metadata", "book_id"},
+		{"zip_indexes", "book_id"},
+		{"book_thumbnails", "book_id"},
+		{"series_thumbnails", "series_id"},
+		{"books", "id"},
+		{"series", "id"},
+		{"libraries", "id"},
+	}
+	for _, step := range cleanupSteps {
+		if ok, _ := tableExists(ctx, tx, step.table); !ok {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM `+step.table+` WHERE `+step.col+` LIKE ?`,
+			canaryFossilPrefix+"%",
+		); err != nil {
+			return false, fmt.Errorf("clean sentinel %s: %w", step.table, err)
+		}
+	}
+
+	// Insert enabled local + union sentinel libraries with empty short_id.
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO libraries(id, name, provider_type, root_cid, root_path, enabled, created_at, updated_at)
+VALUES
+  (?, 'Canary Fossil Local', 'local', 'local:canary_fossil_root', '/canary-fossil/local', 1, ?, ?),
+  (?, 'Canary Fossil Union', 'union', 'union:canary_fossil_union', '', 1, ?, ?)`,
+		canaryFossilLocalLibID, now, now,
+		canaryFossilUnionLibID, now, now,
+	); err != nil {
+		return false, fmt.Errorf("insert sentinel libraries: %w", err)
+	}
+
+	// Insert local + union sentinel series with empty short_id.
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO series(id, library_id, cid, name, relative_path, books_count, created_at, updated_at, seen_scan_id)
+VALUES
+  (?, ?, 'canary_fossil_cid_s1', 'Canary Fossil Chronicles', 'Canary Fossil Chronicles', 3, ?, ?, 'canary_fossil_scan'),
+  (?, ?, 'canary_fossil_cid_union', 'Canary Fossil Chronicles', 'Canary Fossil Chronicles', 3, ?, ?, 'canary_fossil_scan')`,
+		canaryFossilSeriesS1ID, canaryFossilLocalLibID, now, now,
+		canaryFossilSeriesUnionID, canaryFossilUnionLibID, now, now,
+	); err != nil {
+		return false, fmt.Errorf("insert sentinel series: %w", err)
+	}
+
+	s1LegacyVer := canaryBookVersion(canaryBookRow{
+		fileID:         canaryFossilS1FileID,
+		name:           "Vol01.cbz",
+		size:           canaryFossilS1Size,
+		sha1:           canaryFossilS1SHA1,
+		fileModifiedAt: sql.NullString{String: canaryFossilS1LegacyMtime, Valid: true},
+	})
+	s2LegacyVer := canaryBookVersion(canaryBookRow{
+		fileID:         canaryFossilS2FileID,
+		name:           "Vol02.cbz",
+		size:           canaryFossilS2Size,
+		sha1:           canaryFossilS2SHA1,
+		fileModifiedAt: sql.NullString{String: canaryFossilS2LegacyMtime, Valid: true},
+	})
+	s3LegacyVer := canaryBookVersion(canaryBookRow{
+		fileID:         canaryFossilS3FileID,
+		name:           "Vol03.cbz",
+		size:           canaryFossilS3Size,
+		sha1:           canaryFossilS3SHA1,
+		fileModifiedAt: sql.NullString{String: canaryFossilS3LegacyMtime, Valid: true},
+	})
+
+	// Insert S1, S2, S3 (physical local books) + S4 (union virtual books linked to S1/S2/S3).
+	hasEPUBLayoutVer, _ := columnExists(ctx, tx, "books", "epub_layout_version")
+	if hasEPUBLayoutVer {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO books(
+  id, series_id, library_id, file_id, parent_cid, name, size, pick_code, sha1,
+  file_modified_at, number_sort, created_at, updated_at, seen_scan_id, epub_layout_version
+) VALUES
+  (?, ?, ?, ?, 'canary_fossil_cid_s1', 'Vol01.cbz', ?, '', ?, ?, 1, ?, ?, 'canary_fossil_scan', ?),
+  (?, ?, ?, ?, 'canary_fossil_cid_s1', 'Vol02.cbz', ?, '', ?, ?, 2, ?, ?, 'canary_fossil_scan', ''),
+  (?, ?, ?, ?, 'canary_fossil_cid_s1', 'Vol03.cbz', ?, '', ?, ?, 3, ?, ?, 'canary_fossil_scan', ''),
+  (?, ?, ?, ?, 'canary_fossil_cid_union', 'Vol01.cbz', ?, '', ?, NULL, 1, ?, ?, 'canary_fossil_scan', ''),
+  (?, ?, ?, ?, 'canary_fossil_cid_union', 'Vol02.cbz', ?, '', ?, NULL, 2, ?, ?, 'canary_fossil_scan', ''),
+  (?, ?, ?, ?, 'canary_fossil_cid_union', 'Vol03.cbz', ?, '', ?, NULL, 3, ?, ?, 'canary_fossil_scan', '')`,
+			canaryFossilBookS1ID, canaryFossilSeriesS1ID, canaryFossilLocalLibID, canaryFossilS1FileID, canaryFossilS1Size, canaryFossilS1SHA1, canaryFossilS1LegacyMtime, now, now, s1LegacyVer,
+			canaryFossilBookS2ID, canaryFossilSeriesS1ID, canaryFossilLocalLibID, canaryFossilS2FileID, canaryFossilS2Size, canaryFossilS2SHA1, canaryFossilS2LegacyMtime, now, now,
+			canaryFossilBookS3ID, canaryFossilSeriesS1ID, canaryFossilLocalLibID, canaryFossilS3FileID, canaryFossilS3Size, canaryFossilS3SHA1, canaryFossilS3LegacyMtime, now, now,
+			canaryFossilBookS4ID, canaryFossilSeriesUnionID, canaryFossilUnionLibID, canaryFossilS4FileID, canaryFossilS1Size, canaryFossilS1SHA1, now, now,
+			canaryFossilBookS4S2ID, canaryFossilSeriesUnionID, canaryFossilUnionLibID, canaryFossilS4S2FileID, canaryFossilS2Size, canaryFossilS2SHA1, now, now,
+			canaryFossilBookS4S3ID, canaryFossilSeriesUnionID, canaryFossilUnionLibID, canaryFossilS4S3FileID, canaryFossilS3Size, canaryFossilS3SHA1, now, now,
+		); err != nil {
+			return false, fmt.Errorf("insert sentinel books: %w", err)
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO books(
+  id, series_id, library_id, file_id, parent_cid, name, size, pick_code, sha1,
+  file_modified_at, number_sort, created_at, updated_at, seen_scan_id
+) VALUES
+  (?, ?, ?, ?, 'canary_fossil_cid_s1', 'Vol01.cbz', ?, '', ?, ?, 1, ?, ?, 'canary_fossil_scan'),
+  (?, ?, ?, ?, 'canary_fossil_cid_s1', 'Vol02.cbz', ?, '', ?, ?, 2, ?, ?, 'canary_fossil_scan'),
+  (?, ?, ?, ?, 'canary_fossil_cid_s1', 'Vol03.cbz', ?, '', ?, ?, 3, ?, ?, 'canary_fossil_scan'),
+  (?, ?, ?, ?, 'canary_fossil_cid_union', 'Vol01.cbz', ?, '', ?, NULL, 1, ?, ?, 'canary_fossil_scan'),
+  (?, ?, ?, ?, 'canary_fossil_cid_union', 'Vol02.cbz', ?, '', ?, NULL, 2, ?, ?, 'canary_fossil_scan'),
+  (?, ?, ?, ?, 'canary_fossil_cid_union', 'Vol03.cbz', ?, '', ?, NULL, 3, ?, ?, 'canary_fossil_scan')`,
+			canaryFossilBookS1ID, canaryFossilSeriesS1ID, canaryFossilLocalLibID, canaryFossilS1FileID, canaryFossilS1Size, canaryFossilS1SHA1, canaryFossilS1LegacyMtime, now, now,
+			canaryFossilBookS2ID, canaryFossilSeriesS1ID, canaryFossilLocalLibID, canaryFossilS2FileID, canaryFossilS2Size, canaryFossilS2SHA1, canaryFossilS2LegacyMtime, now, now,
+			canaryFossilBookS3ID, canaryFossilSeriesS1ID, canaryFossilLocalLibID, canaryFossilS3FileID, canaryFossilS3Size, canaryFossilS3SHA1, canaryFossilS3LegacyMtime, now, now,
+			canaryFossilBookS4ID, canaryFossilSeriesUnionID, canaryFossilUnionLibID, canaryFossilS4FileID, canaryFossilS1Size, canaryFossilS1SHA1, now, now,
+			canaryFossilBookS4S2ID, canaryFossilSeriesUnionID, canaryFossilUnionLibID, canaryFossilS4S2FileID, canaryFossilS2Size, canaryFossilS2SHA1, now, now,
+			canaryFossilBookS4S3ID, canaryFossilSeriesUnionID, canaryFossilUnionLibID, canaryFossilS4S3FileID, canaryFossilS3Size, canaryFossilS3SHA1, now, now,
+		); err != nil {
+			return false, fmt.Errorf("insert sentinel books: %w", err)
+		}
+	}
+
+	// Populate S1 series_thumbnails.
+	if ok, _ := tableExists(ctx, tx, "series_thumbnails"); ok {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO series_thumbnails(
+  series_id, source_book_id, source_version, path, media_type, width, height, size,
+  generation_duration_ns, created_at, updated_at
+) VALUES(?, ?, ?, 'canary_fossil_series_s1.png', 'image/png', 1, 1, ?, 1, ?, ?)`,
+			canaryFossilSeriesS1ID, canaryFossilBookS1ID, s1LegacyVer, pngBytes, now, now,
+		); err != nil {
+			return false, fmt.Errorf("insert sentinel series_thumbnails: %w", err)
+		}
+	}
+
+	// Populate S1, S2, S3 book_thumbnails.
+	if ok, _ := tableExists(ctx, tx, "book_thumbnails"); ok {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO book_thumbnails(
+  book_id, source_version, path, media_type, width, height, size,
+  generation_duration_ns, created_at, updated_at
+) VALUES
+  (?, ?, 'canary_fossil_book_s1.png', 'image/png', 1, 1, ?, 1, ?, ?),
+  (?, ?, 'canary_fossil_book_s2.png', 'image/png', 1, 1, ?, 1, ?, ?),
+  (?, ?, 'canary_fossil_book_s3.png', 'image/png', 1, 1, ?, 1, ?, ?)`,
+			canaryFossilBookS1ID, s1LegacyVer, pngBytes, now, now,
+			canaryFossilBookS2ID, s2LegacyVer, pngBytes, now, now,
+			canaryFossilBookS3ID, s3LegacyVer, pngBytes, now, now,
+		); err != nil {
+			return false, fmt.Errorf("insert sentinel book_thumbnails: %w", err)
+		}
+	}
+
+	// Populate S1, S2, S3 zip_indexes (leave S4 empty so startup upgrade resurrects S4 from S1).
+	if ok, _ := tableExists(ctx, tx, "zip_indexes"); ok {
+		minimalIndexJSON := fmt.Sprintf(`[{"number":1,"name":"001.png","mediaType":"image/png","size":%d}]`, pngBytes)
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO zip_indexes(book_id, version, page_count, index_json, index_duration_ns, created_at, updated_at)
+VALUES
+  (?, ?, 1, ?, 1, ?, ?),
+  (?, ?, 1, ?, 1, ?, ?),
+  (?, ?, 1, ?, 1, ?, ?)`,
+			canaryFossilBookS1ID, s1LegacyVer, minimalIndexJSON, now, now,
+			canaryFossilBookS2ID, s2LegacyVer, minimalIndexJSON, now, now,
+			canaryFossilBookS3ID, s3LegacyVer, minimalIndexJSON, now, now,
+		); err != nil {
+			return false, fmt.Errorf("insert sentinel zip_indexes: %w", err)
+		}
+	}
+
+	// Populate S1 book_metadata.comicinfo_version.
+	if ok, _ := tableExists(ctx, tx, "book_metadata"); ok {
+		if hasCI, _ := columnExists(ctx, tx, "book_metadata", "comicinfo_version"); hasCI {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO book_metadata(
+  book_id, title, cover_source, comicinfo_version, comicinfo_status, updated_at
+) VALUES(?, 'Canary Fossil Vol 01', 'book', ?, 'parsed', ?)`,
+				canaryFossilBookS1ID, s1LegacyVer, now,
+			); err != nil {
+				return false, fmt.Errorf("insert sentinel book_metadata: %w", err)
+			}
+		}
+	}
+
+	// Link S4 union library, series, and books to S1/S2/S3 physical sources.
+	if ok, _ := tableExists(ctx, tx, "union_layers"); ok {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO union_layers(union_library_id, member_library_id, priority, created_at)
+VALUES(?, ?, 1, ?)`, canaryFossilUnionLibID, canaryFossilLocalLibID, now); err != nil {
+			return false, fmt.Errorf("insert sentinel union_layers: %w", err)
+		}
+	}
+	if ok, _ := tableExists(ctx, tx, "union_series_sources"); ok {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO union_series_sources(union_series_id, priority, source_series_id, source_library_id)
+VALUES(?, 1, ?, ?)`, canaryFossilSeriesUnionID, canaryFossilSeriesS1ID, canaryFossilLocalLibID); err != nil {
+			return false, fmt.Errorf("insert sentinel union_series_sources: %w", err)
+		}
+	}
+	if ok, _ := tableExists(ctx, tx, "union_book_sources"); ok {
+		hasSrcSize, _ := columnExists(ctx, tx, "union_book_sources", "source_size")
+		if hasSrcSize {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO union_book_sources(union_book_id, priority, source_book_id, source_library_id, source_size)
+VALUES
+  (?, 1, ?, ?, ?),
+  (?, 1, ?, ?, ?),
+  (?, 1, ?, ?, ?)`,
+				canaryFossilBookS4ID, canaryFossilBookS1ID, canaryFossilLocalLibID, canaryFossilS1Size,
+				canaryFossilBookS4S2ID, canaryFossilBookS2ID, canaryFossilLocalLibID, canaryFossilS2Size,
+				canaryFossilBookS4S3ID, canaryFossilBookS3ID, canaryFossilLocalLibID, canaryFossilS3Size,
+			); err != nil {
+				return false, fmt.Errorf("insert sentinel union_book_sources: %w", err)
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO union_book_sources(union_book_id, priority, source_book_id, source_library_id)
+VALUES
+  (?, 1, ?, ?),
+  (?, 1, ?, ?),
+  (?, 1, ?, ?)`,
+				canaryFossilBookS4ID, canaryFossilBookS1ID, canaryFossilLocalLibID,
+				canaryFossilBookS4S2ID, canaryFossilBookS2ID, canaryFossilLocalLibID,
+				canaryFossilBookS4S3ID, canaryFossilBookS3ID, canaryFossilLocalLibID,
+			); err != nil {
+				return false, fmt.Errorf("insert sentinel union_book_sources: %w", err)
+			}
+		}
+	}
+
+	// S5: User assets bound to sandbox admin.
+	if ok, _ := tableExists(ctx, tx, "book_read_progress"); ok {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO book_read_progress(user_id, book_id, series_id, completed, page, read_date, completed_at, updated_at)
+VALUES
+  (?, ?, ?, 0, 12, ?, NULL, ?),
+  (?, ?, ?, 1, 1, ?, ?, ?)`,
+			adminUserID, canaryFossilBookS1ID, canaryFossilSeriesS1ID, now, now,
+			adminUserID, canaryFossilBookS2ID, canaryFossilSeriesS1ID, now, now, now,
+		); err != nil {
+			return false, fmt.Errorf("insert sentinel book_read_progress: %w", err)
+		}
+	}
+	if ok, _ := tableExists(ctx, tx, "collections"); ok {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO collections(id, user_id, name, ordered, created_at, updated_at)
+VALUES(?, ?, 'Canary Fossil Collection', 0, ?, ?)`,
+			canaryFossilColS5ID, adminUserID, now, now,
+		); err != nil {
+			return false, fmt.Errorf("insert sentinel collections: %w", err)
+		}
+		if csOK, _ := tableExists(ctx, tx, "collection_series"); csOK {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO collection_series(collection_id, series_id, position)
+VALUES(?, ?, 0)`, canaryFossilColS5ID, canaryFossilSeriesUnionID); err != nil {
+				return false, fmt.Errorf("insert sentinel collection_series: %w", err)
+			}
+		}
+	}
+	if ok, _ := tableExists(ctx, tx, "readlists"); ok {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO readlists(id, user_id, name, summary, ordered, created_at, updated_at)
+VALUES(?, ?, 'Canary Fossil ReadList', 'Living fossil sentinel readlist', 1, ?, ?)`,
+			canaryFossilRLS5ID, adminUserID, now, now,
+		); err != nil {
+			return false, fmt.Errorf("insert sentinel readlists: %w", err)
+		}
+		if rbOK, _ := tableExists(ctx, tx, "readlist_books"); rbOK {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO readlist_books(readlist_id, book_id, position)
+VALUES(?, ?, 0)`, canaryFossilRLS5ID, canaryFossilBookS4ID); err != nil {
+				return false, fmt.Errorf("insert sentinel readlist_books: %w", err)
+			}
+		}
+	}
+	if ok, _ := tableExists(ctx, tx, "kobo_devices"); ok {
+		sentinelTokenHash := sha256Hex("canary_fossil_kobo_token_placeholder")
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO kobo_devices(id, user_id, name, token_hash, token_preview, created_at, updated_at)
+VALUES(?, ?, 'Canary Fossil Kobo', ?, 'foss...', 1700000000, 1700000000)`,
+			canaryFossilKoboDevID, adminUserID, sentinelTokenHash,
+		); err != nil {
+			return false, fmt.Errorf("insert sentinel kobo_devices: %w", err)
+		}
+		if entOK, _ := tableExists(ctx, tx, "kobo_device_entitlements"); entOK {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO kobo_device_entitlements(device_id, item_type, item_id, revision, is_removed, updated_at)
+VALUES(?, 'comic', ?, 'canary_fossil_rev_1', 0, 1700000000)`,
+				canaryFossilKoboDevID, canaryFossilBookS1ID,
+			); err != nil {
+				return false, fmt.Errorf("insert sentinel kobo_device_entitlements: %w", err)
+			}
+		}
+	}
+
+	return true, nil
+}
+
+func writeSentinelThumbnails(dstDataDir string, pngBytes []byte) ([]sampledThumbnailInfo, error) {
+	specs := []struct {
+		kind       string
+		internalID string
+		relPath    string
+	}{
+		{"series", canaryFossilSeriesS1ID, seriesThumbsRelDir + "/canary_fossil_series_s1.png"},
+		{"book", canaryFossilBookS1ID, bookThumbsRelDir + "/canary_fossil_book_s1.png"},
+		{"book", canaryFossilBookS2ID, bookThumbsRelDir + "/canary_fossil_book_s2.png"},
+		{"book", canaryFossilBookS3ID, bookThumbsRelDir + "/canary_fossil_book_s3.png"},
+	}
+	out := make([]sampledThumbnailInfo, 0, len(specs))
+	for _, spec := range specs {
+		dstPath := filepath.Join(dstDataDir, filepath.FromSlash(spec.relPath))
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(dstPath, pngBytes, 0o600); err != nil {
+			return nil, err
+		}
+		out = append(out, sampledThumbnailInfo{
+			Kind:       spec.kind,
+			InternalID: spec.internalID,
+			RelPath:    spec.relPath,
+			Bytes:      int64(len(pngBytes)),
+			IsSentinel: true,
+		})
+	}
+	return out, nil
+}
+
+func loadUnionLibSet(ctx context.Context, q sqlQueryer) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if ok, _ := tableExists(ctx, q, "libraries"); !ok {
+		return out, nil
+	}
+	rows, err := q.QueryContext(ctx, `SELECT id FROM libraries WHERE provider_type = 'union'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var libID string
+		if err := rows.Scan(&libID); err != nil {
+			return nil, err
+		}
+		out[libID] = true
+	}
+	return out, rows.Err()
+}
+
+func sampleRealThumbnails(
+	ctx context.Context,
+	db *sql.DB,
+	srcDataDir, dstDataDir string,
+	now time.Time,
+) ([]sampledThumbnailInfo, error) {
+	unionLibs, err := loadUnionLibSet(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	seriesSampled, err := sampleRealSeriesThumbnails(ctx, db, srcDataDir, dstDataDir, unionLibs, now)
+	if err != nil {
+		return nil, err
+	}
+	bookSampled, err := sampleRealBookThumbnails(ctx, db, srcDataDir, dstDataDir, unionLibs, now)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]sampledThumbnailInfo, 0, len(seriesSampled)+len(bookSampled))
+	out = append(out, seriesSampled...)
+	out = append(out, bookSampled...)
+	return out, nil
+}
+
+func sampleRealSeriesThumbnails(
+	ctx context.Context,
+	db *sql.DB,
+	srcDataDir, dstDataDir string,
+	unionLibs map[string]bool,
+	now time.Time,
+) ([]sampledThumbnailInfo, error) {
+	for _, tbl := range []string{"series_thumbnails", "series", "books", "libraries"} {
+		if ok, _ := tableExists(ctx, db, tbl); !ok {
+			return nil, nil
+		}
+	}
+	hasUnionLayers, _ := tableExists(ctx, db, "union_layers")
+	hasUnionSeriesSources, _ := tableExists(ctx, db, "union_series_sources")
+	hasSeriesMeta, _ := tableExists(ctx, db, "series_metadata")
+	hasSeriesCandidates, _ := tableExists(ctx, db, "series_cover_candidates")
+	hasBookMeta, _ := tableExists(ctx, db, "book_metadata")
+	hasNumOverride, _ := columnExists(ctx, db, "books", "number_sort_override")
+
+	firstBookQuery := `SELECT id FROM books WHERE series_id = ? ORDER BY number_sort ASC, name COLLATE NOCASE ASC, id ASC LIMIT 1`
+	if hasNumOverride {
+		firstBookQuery = `SELECT id FROM books WHERE series_id = ? ORDER BY COALESCE(number_sort_override, number_sort) ASC, name COLLATE NOCASE ASC, id ASC LIMIT 1`
+	}
+
+	type seriesThumbCandidate struct {
+		seriesID      string
+		sourceBookID  string
+		sourceVersion string
+		thumbPath     string
+		book          canaryBookRow
+	}
+
+	buildQuery := func(directOnly bool) string {
+		var sb strings.Builder
+		sb.WriteString(`
+SELECT st.series_id, st.source_book_id, st.source_version, st.path,
+       b.library_id, b.file_id, b.name, b.size, b.sha1, b.file_modified_at
+FROM series_thumbnails st
+JOIN series s ON s.id = st.series_id
+JOIN libraries l ON l.id = s.library_id AND l.enabled = 1
+JOIN books b ON b.id = st.source_book_id AND b.series_id = st.series_id`)
+		if hasSeriesMeta {
+			sb.WriteString(`
+LEFT JOIN series_metadata sm ON sm.series_id = st.series_id`)
+		}
+		sb.WriteString(`
+WHERE st.series_id NOT LIKE 'canary_fossil_%'`)
+		if hasUnionLayers {
+			if directOnly {
+				sb.WriteString(`
+  AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id = l.id)`)
+			} else if hasUnionSeriesSources {
+				sb.WriteString(`
+  AND (
+    NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id = l.id)
+    OR EXISTS (
+      SELECT 1 FROM union_series_sources uss
+      JOIN series us ON us.id = uss.union_series_id
+      JOIN libraries ul2 ON ul2.id = us.library_id AND ul2.enabled = 1
+      WHERE uss.source_series_id = st.series_id
+    )
+  )`)
+			} else {
+				sb.WriteString(`
+  AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id = l.id)`)
+			}
+		}
+		if directOnly {
+			if hasSeriesCandidates {
+				sb.WriteString(`
+  AND NOT EXISTS (SELECT 1 FROM series_cover_candidates scc WHERE scc.series_id = st.series_id)`)
+			}
+			if hasSeriesMeta {
+				sb.WriteString(`
+  AND (
+    sm.series_id IS NULL
+    OR sm.cover_source = 'book'
+    OR (
+      COALESCE(sm.bgm_subject_id, 0) = 0
+      AND COALESCE(sm.ext_cover_url, '') = ''
+      AND COALESCE(sm.ext_cover_path, '') = ''
+      AND COALESCE(sm.bgm_cover_path, '') = ''
+    )
+  )`)
+			}
+			if hasBookMeta {
+				sb.WriteString(`
+  AND NOT EXISTS (
+    SELECT 1 FROM book_metadata bm
+    WHERE bm.book_id = b.id AND (COALESCE(bm.custom_cover_path, '') <> '' OR COALESCE(bm.custom_cover_url, '') <> '')
+  )`)
+			}
+		} else if hasSeriesMeta {
+			// Fallback tier still avoids online Bangumi lookups that would time out offline.
+			sb.WriteString(`
+  AND (sm.series_id IS NULL OR sm.cover_source = 'book' OR COALESCE(sm.bgm_subject_id, 0) = 0)`)
+		}
+		sb.WriteString(`
+ORDER BY st.rowid ASC
+LIMIT 200`)
+		return sb.String()
+	}
+
+	picked := make([]sampledThumbnailInfo, 0, maxSampledThumbCount)
+	seenSeries := make(map[string]struct{}, maxSampledThumbCount)
+	seenFiles := make(map[string]struct{}, maxSampledThumbCount)
+
+	for _, directOnly := range []bool{true, false} {
+		if len(picked) >= maxSampledThumbCount {
+			break
+		}
+		rows, err := db.QueryContext(ctx, buildQuery(directOnly))
+		if err != nil {
+			return nil, err
+		}
+		var cands []seriesThumbCandidate
+		for rows.Next() {
+			var c seriesThumbCandidate
+			if err := rows.Scan(
+				&c.seriesID, &c.sourceBookID, &c.sourceVersion, &c.thumbPath,
+				&c.book.libraryID, &c.book.fileID, &c.book.name, &c.book.size, &c.book.sha1, &c.book.fileModifiedAt,
+			); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			cands = append(cands, c)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+
+		for _, c := range cands {
+			if len(picked) >= maxSampledThumbCount {
+				break
+			}
+			if _, dup := seenSeries[c.seriesID]; dup {
+				continue
+			}
+			if !isDerivedVersionValid(c.sourceVersion, c.book, unionLibs[c.book.libraryID], now, false) {
+				continue
+			}
+			var firstBookID string
+			if err := db.QueryRowContext(ctx, firstBookQuery, c.seriesID).Scan(&firstBookID); err != nil || firstBookID != c.sourceBookID {
+				continue
+			}
+			base := filepath.Base(strings.TrimSpace(c.thumbPath))
+			if !isSafeSingleFilename(base) {
+				continue
+			}
+			if _, dup := seenFiles[base]; dup {
+				continue
+			}
+			srcPath := filepath.Join(srcDataDir, filepath.FromSlash(seriesThumbsRelDir), base)
+			dstPath := filepath.Join(dstDataDir, filepath.FromSlash(seriesThumbsRelDir), base)
+			copiedBytes, err := copyRegularFileBounded(srcPath, dstPath, maxSampledThumbFileSize)
+			if err != nil {
+				continue
+			}
+			seenSeries[c.seriesID] = struct{}{}
+			seenFiles[base] = struct{}{}
+			picked = append(picked, sampledThumbnailInfo{
+				Kind:       "series",
+				InternalID: c.seriesID,
+				RelPath:    seriesThumbsRelDir + "/" + base,
+				Bytes:      copiedBytes,
+				IsSentinel: false,
+			})
+		}
+	}
+	return picked, nil
+}
+
+func sampleRealBookThumbnails(
+	ctx context.Context,
+	db *sql.DB,
+	srcDataDir, dstDataDir string,
+	unionLibs map[string]bool,
+	now time.Time,
+) ([]sampledThumbnailInfo, error) {
+	for _, tbl := range []string{"book_thumbnails", "books", "libraries"} {
+		if ok, _ := tableExists(ctx, db, tbl); !ok {
+			return nil, nil
+		}
+	}
+	hasUnionLayers, _ := tableExists(ctx, db, "union_layers")
+	hasUnionBookSources, _ := tableExists(ctx, db, "union_book_sources")
+	hasBookMeta, _ := tableExists(ctx, db, "book_metadata")
+	hasBookCandidates, _ := tableExists(ctx, db, "book_cover_candidates")
+
+	type bookThumbCandidate struct {
+		bookID        string
+		sourceVersion string
+		thumbPath     string
+		book          canaryBookRow
+	}
+
+	buildQuery := func(directOnly bool) string {
+		var sb strings.Builder
+		sb.WriteString(`
+SELECT bt.book_id, bt.source_version, bt.path,
+       b.library_id, b.file_id, b.name, b.size, b.sha1, b.file_modified_at
+FROM book_thumbnails bt
+JOIN books b ON b.id = bt.book_id
+JOIN libraries l ON l.id = b.library_id AND l.enabled = 1`)
+		if hasBookMeta {
+			sb.WriteString(`
+LEFT JOIN book_metadata bm ON bm.book_id = bt.book_id`)
+		}
+		sb.WriteString(`
+WHERE bt.book_id NOT LIKE 'canary_fossil_%'`)
+		if hasUnionLayers {
+			if directOnly {
+				sb.WriteString(`
+  AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id = l.id)`)
+			} else if hasUnionBookSources {
+				sb.WriteString(`
+  AND (
+    NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id = l.id)
+    OR EXISTS (
+      SELECT 1 FROM union_book_sources ubs
+      JOIN books ub ON ub.id = ubs.union_book_id
+      JOIN libraries ul2 ON ul2.id = ub.library_id AND ul2.enabled = 1
+      WHERE ubs.source_book_id = bt.book_id
+    )
+  )`)
+			} else {
+				sb.WriteString(`
+  AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id = l.id)`)
+			}
+		}
+		if directOnly {
+			if hasBookCandidates {
+				sb.WriteString(`
+  AND NOT EXISTS (SELECT 1 FROM book_cover_candidates bcc WHERE bcc.book_id = bt.book_id)`)
+			}
+			if hasBookMeta {
+				sb.WriteString(`
+  AND (
+    bm.book_id IS NULL
+    OR bm.cover_source IN ('book', 'archive')
+    OR (
+      COALESCE(bm.custom_cover_path, '') = ''
+      AND COALESCE(bm.custom_cover_url, '') = ''
+      AND COALESCE(bm.ext_cover_url, '') = ''
+      AND COALESCE(bm.ext_cover_path, '') = ''
+      AND COALESCE(bm.bgm_subject_id, 0) = 0
+      AND COALESCE(bm.bgm_cover_path, '') = ''
+    )
+  )`)
+			}
+		} else if hasBookMeta {
+			sb.WriteString(`
+  AND (
+    bm.book_id IS NULL
+    OR bm.cover_source IN ('book', 'archive')
+    OR (COALESCE(bm.custom_cover_path, '') = '' AND COALESCE(bm.custom_cover_url, '') = '' AND COALESCE(bm.bgm_subject_id, 0) = 0)
+  )`)
+		}
+		sb.WriteString(`
+ORDER BY bt.rowid ASC
+LIMIT 200`)
+		return sb.String()
+	}
+
+	picked := make([]sampledThumbnailInfo, 0, maxSampledThumbCount)
+	seenBooks := make(map[string]struct{}, maxSampledThumbCount)
+	seenFiles := make(map[string]struct{}, maxSampledThumbCount)
+
+	for _, directOnly := range []bool{true, false} {
+		if len(picked) >= maxSampledThumbCount {
+			break
+		}
+		rows, err := db.QueryContext(ctx, buildQuery(directOnly))
+		if err != nil {
+			return nil, err
+		}
+		var cands []bookThumbCandidate
+		for rows.Next() {
+			var c bookThumbCandidate
+			if err := rows.Scan(
+				&c.bookID, &c.sourceVersion, &c.thumbPath,
+				&c.book.libraryID, &c.book.fileID, &c.book.name, &c.book.size, &c.book.sha1, &c.book.fileModifiedAt,
+			); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			cands = append(cands, c)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+
+		for _, c := range cands {
+			if len(picked) >= maxSampledThumbCount {
+				break
+			}
+			if _, dup := seenBooks[c.bookID]; dup {
+				continue
+			}
+			if !isDerivedVersionValid(c.sourceVersion, c.book, unionLibs[c.book.libraryID], now, false) {
+				continue
+			}
+			base := filepath.Base(strings.TrimSpace(c.thumbPath))
+			if !isSafeSingleFilename(base) {
+				continue
+			}
+			if _, dup := seenFiles[base]; dup {
+				continue
+			}
+			srcPath := filepath.Join(srcDataDir, filepath.FromSlash(bookThumbsRelDir), base)
+			dstPath := filepath.Join(dstDataDir, filepath.FromSlash(bookThumbsRelDir), base)
+			copiedBytes, err := copyRegularFileBounded(srcPath, dstPath, maxSampledThumbFileSize)
+			if err != nil {
+				continue
+			}
+			seenBooks[c.bookID] = struct{}{}
+			seenFiles[base] = struct{}{}
+			picked = append(picked, sampledThumbnailInfo{
+				Kind:       "book",
+				InternalID: c.bookID,
+				RelPath:    bookThumbsRelDir + "/" + base,
+				Bytes:      copiedBytes,
+				IsSentinel: false,
+			})
+		}
+	}
+	return picked, nil
+}
+
+func isSafeSingleFilename(base string) bool {
+	if base == "" || base == "." || base == ".." {
+		return false
+	}
+	return !strings.ContainsAny(base, `/\`) && filepath.Base(base) == base
+}
+
+func copyRegularFileBounded(srcPath, dstPath string, maxBytes int64) (int64, error) {
+	linfo, err := os.Lstat(srcPath)
+	if err != nil {
+		return 0, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return 0, fmt.Errorf("not a regular file: %s", srcPath)
+	}
+	if linfo.Size() <= 0 || linfo.Size() > maxBytes {
+		return 0, fmt.Errorf("file size %d out of bounds (1..%d): %s", linfo.Size(), maxBytes, srcPath)
+	}
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+		return 0, err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".canary-thumb-*")
+	if err != nil {
+		return 0, err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return 0, err
+	}
+	n, err := io.Copy(tmp, io.LimitReader(in, maxBytes+1))
+	if err != nil {
+		_ = tmp.Close()
+		return 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		return 0, err
+	}
+	if n <= 0 || n > maxBytes {
+		return 0, fmt.Errorf("copied %d bytes out of bounds: %s", n, srcPath)
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// computeConservationBaseline snapshots all 9 conservation dimensions using
+// idx_zip_indexes_summary for zip_indexes (skipping index_json overflow pages)
+// and idx_books_epub_state_nonempty when present.
+func computeConservationBaseline(
+	ctx context.Context,
+	db *sql.DB,
+	now time.Time,
+	strictExact bool,
+) (conservationBaseline, error) {
+	var b conservationBaseline
+	hasBooks, err := tableExists(ctx, db, "books")
+	if err != nil {
+		return b, err
+	}
+	if !hasBooks {
+		return b, nil
+	}
+	unionLibs, err := loadUnionLibSet(ctx, db)
+	if err != nil {
+		return b, err
+	}
+
+	// 1. booksTotal
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM books`).Scan(&b.BooksTotal); err != nil {
+		return b, fmt.Errorf("count books: %w", err)
+	}
+
+	// 2. seriesTotal
+	if ok, _ := tableExists(ctx, db, "series"); ok {
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM series`).Scan(&b.SeriesTotal); err != nil {
+			return b, fmt.Errorf("count series: %w", err)
+		}
+	}
+
+	countValidDerived := func(query string) (int64, error) {
+		rows, err := db.QueryContext(ctx, query)
+		if err != nil {
+			return 0, err
+		}
+		defer rows.Close()
+		var count int64
+		for rows.Next() {
+			var storedVer string
+			var book canaryBookRow
+			if err := rows.Scan(
+				&storedVer,
+				&book.libraryID, &book.fileID, &book.name, &book.size, &book.sha1, &book.fileModifiedAt,
+			); err != nil {
+				return 0, err
+			}
+			if isDerivedVersionValid(storedVer, book, unionLibs[book.libraryID], now, strictExact) {
+				count++
+			}
+		}
+		return count, rows.Err()
+	}
+
+	// 3. validSeriesThumbnails
+	if ok, _ := tableExists(ctx, db, "series_thumbnails"); ok {
+		n, err := countValidDerived(`
+SELECT st.source_version, b.library_id, b.file_id, b.name, b.size, b.sha1, b.file_modified_at
+FROM series_thumbnails st
+JOIN books b ON b.id = st.source_book_id`)
+		if err != nil {
+			return b, fmt.Errorf("count valid series_thumbnails: %w", err)
+		}
+		b.ValidSeriesThumbnails = n
+	}
+
+	// 4. validBookThumbnails
+	if ok, _ := tableExists(ctx, db, "book_thumbnails"); ok {
+		n, err := countValidDerived(`
+SELECT bt.source_version, b.library_id, b.file_id, b.name, b.size, b.sha1, b.file_modified_at
+FROM book_thumbnails bt
+JOIN books b ON b.id = bt.book_id`)
+		if err != nil {
+			return b, fmt.Errorf("count valid book_thumbnails: %w", err)
+		}
+		b.ValidBookThumbnails = n
+	}
+
+	// 5. validZipIndexes (uses idx_zip_indexes_summary covering index).
+	if ok, _ := tableExists(ctx, db, "zip_indexes"); ok {
+		zipQuery := `
+SELECT z.version, b.library_id, b.file_id, b.name, b.size, b.sha1, b.file_modified_at
+FROM zip_indexes z
+JOIN books b ON b.id = z.book_id`
+		if hasIdx, _ := indexExists(ctx, db, "idx_zip_indexes_summary"); hasIdx {
+			zipQuery = `
+SELECT z.version, b.library_id, b.file_id, b.name, b.size, b.sha1, b.file_modified_at
+FROM zip_indexes z INDEXED BY idx_zip_indexes_summary
+JOIN books b ON b.id = z.book_id`
+		}
+		n, err := countValidDerived(zipQuery)
+		if err != nil {
+			return b, fmt.Errorf("count valid zip_indexes: %w", err)
+		}
+		b.ValidZipIndexes = n
+	}
+
+	// 6. validComicInfoVersions
+	if ok, _ := tableExists(ctx, db, "book_metadata"); ok {
+		if hasCI, _ := columnExists(ctx, db, "book_metadata", "comicinfo_version"); hasCI {
+			n, err := countValidDerived(`
+SELECT bm.comicinfo_version, b.library_id, b.file_id, b.name, b.size, b.sha1, b.file_modified_at
+FROM book_metadata bm
+JOIN books b ON b.id = bm.book_id
+WHERE bm.comicinfo_version <> ''`)
+			if err != nil {
+				return b, fmt.Errorf("count valid comicinfo_version: %w", err)
+			}
+			b.ValidComicInfoVersions = n
+		}
+	}
+
+	// 7. validEPUBLayoutVersions
+	if hasEPUBVer, _ := columnExists(ctx, db, "books", "epub_layout_version"); hasEPUBVer {
+		epubQuery := `
+SELECT epub_layout_version, library_id, file_id, name, size, sha1, file_modified_at
+FROM books
+WHERE epub_layout_version <> ''`
+		if hasIdx, _ := indexExists(ctx, db, "idx_books_epub_state_nonempty"); hasIdx {
+			epubQuery = `
+SELECT epub_layout_version, library_id, file_id, name, size, sha1, file_modified_at
+FROM books INDEXED BY idx_books_epub_state_nonempty
+WHERE (epub_layout <> '' OR epub_layout_version <> '' OR reading_dir_hint <> '')
+  AND epub_layout_version <> ''`
+		}
+		n, err := countValidDerived(epubQuery)
+		if err != nil {
+			return b, fmt.Errorf("count valid epub_layout_version: %w", err)
+		}
+		b.ValidEPUBLayoutVersions = n
+	}
+
+	// 8. readProgressTotal & readProgressCompleted
+	if ok, _ := tableExists(ctx, db, "book_read_progress"); ok {
+		if err := db.QueryRowContext(ctx, `
+SELECT COUNT(*), COALESCE(SUM(CASE WHEN completed <> 0 THEN 1 ELSE 0 END), 0)
+FROM book_read_progress`).Scan(&b.ReadProgressTotal, &b.ReadProgressCompleted); err != nil {
+			return b, fmt.Errorf("count book_read_progress: %w", err)
+		}
+	}
+
+	// 9. collectionSeriesTotal, readlistBooksTotal, koboActiveEntitlementsTotal
+	if ok, _ := tableExists(ctx, db, "collection_series"); ok {
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM collection_series`).Scan(&b.CollectionSeriesTotal); err != nil {
+			return b, fmt.Errorf("count collection_series: %w", err)
+		}
+	}
+	if ok, _ := tableExists(ctx, db, "readlist_books"); ok {
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM readlist_books`).Scan(&b.ReadlistBooksTotal); err != nil {
+			return b, fmt.Errorf("count readlist_books: %w", err)
+		}
+	}
+	if ok, _ := tableExists(ctx, db, "kobo_device_entitlements"); ok {
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM kobo_device_entitlements WHERE is_removed = 0`).Scan(&b.KoboActiveEntitlementsTotal); err != nil {
+			return b, fmt.Errorf("count kobo_device_entitlements: %w", err)
+		}
+	}
+
+	return b, nil
+}
+
+func runConservationAudit(
+	ctx context.Context,
+	dataDir string,
+	mainDB *sql.DB,
+	prepareReportPath string,
+	expectUpgraded bool,
+) (*conservationAuditReport, error) {
+	raw, err := os.ReadFile(prepareReportPath)
+	if err != nil {
+		return nil, fmt.Errorf("read --prepare-report %s: %w", prepareReportPath, err)
+	}
+	var prepRep prepareReport
+	if err := json.Unmarshal(raw, &prepRep); err != nil {
+		return nil, fmt.Errorf("parse --prepare-report %s: %w", prepareReportPath, err)
+	}
+
+	now := time.Now().UTC()
+	post, err := computeConservationBaseline(ctx, mainDB, now, expectUpgraded)
+	if err != nil {
+		return nil, err
+	}
+
+	audit := &conservationAuditReport{
+		Pre:                       prepRep.ConservationBaseline,
+		Post:                      post,
+		ResolvedSampledThumbnails: make([]resolvedSampledThumbnail, 0, len(prepRep.SampledThumbnails)),
+		Failures:                  make([]string, 0),
+	}
+
+	checkExact := func(metric string, preVal, postVal int64) {
+		if postVal < preVal {
+			audit.Failures = append(audit.Failures, fmt.Sprintf("%s: post=%d < pre=%d", metric, postVal, preVal))
+		} else if postVal != preVal {
+			audit.Failures = append(audit.Failures, fmt.Sprintf("%s: post=%d != pre=%d", metric, postVal, preVal))
+		}
+	}
+	checkAtLeast := func(metric string, preVal, postVal int64) {
+		if postVal < preVal {
+			audit.Failures = append(audit.Failures, fmt.Sprintf("%s: post=%d < pre=%d", metric, postVal, preVal))
+		}
+	}
+
+	checkExact("booksTotal", audit.Pre.BooksTotal, audit.Post.BooksTotal)
+	checkExact("seriesTotal", audit.Pre.SeriesTotal, audit.Post.SeriesTotal)
+	checkAtLeast("validSeriesThumbnails", audit.Pre.ValidSeriesThumbnails, audit.Post.ValidSeriesThumbnails)
+	checkAtLeast("validBookThumbnails", audit.Pre.ValidBookThumbnails, audit.Post.ValidBookThumbnails)
+	checkAtLeast("validZipIndexes", audit.Pre.ValidZipIndexes, audit.Post.ValidZipIndexes)
+	checkAtLeast("validComicInfoVersions", audit.Pre.ValidComicInfoVersions, audit.Post.ValidComicInfoVersions)
+	checkAtLeast("validEPUBLayoutVersions", audit.Pre.ValidEPUBLayoutVersions, audit.Post.ValidEPUBLayoutVersions)
+	checkExact("readProgressTotal", audit.Pre.ReadProgressTotal, audit.Post.ReadProgressTotal)
+	checkExact("readProgressCompleted", audit.Pre.ReadProgressCompleted, audit.Post.ReadProgressCompleted)
+	checkExact("collectionSeriesTotal", audit.Pre.CollectionSeriesTotal, audit.Post.CollectionSeriesTotal)
+	checkExact("readlistBooksTotal", audit.Pre.ReadlistBooksTotal, audit.Post.ReadlistBooksTotal)
+	checkExact("koboActiveEntitlementsTotal", audit.Pre.KoboActiveEntitlementsTotal, audit.Post.KoboActiveEntitlementsTotal)
+
+	if prepRep.SentinelsInjected && expectUpgraded {
+		adminID := prepRep.AdminUserID
+		if adminID == "" {
+			adminID = database.PrimaryAdminUserID
+		}
+		sentinelFailures := verifyLivingFossilSentinels(ctx, mainDB, adminID)
+		if len(sentinelFailures) == 0 {
+			audit.SentinelsVerified = true
+		} else {
+			audit.Failures = append(audit.Failures, sentinelFailures...)
+		}
+	}
+
+	// Verify all sentinel & sampled thumbnail files still exist on disk and resolve publicId.
+	for _, item := range prepRep.SampledThumbnails {
+		diskPath := filepath.Join(dataDir, filepath.FromSlash(item.RelPath))
+		info, statErr := statRegularFile(diskPath)
+		if statErr != nil || info.Size() <= 0 {
+			audit.Failures = append(audit.Failures,
+				fmt.Sprintf("sampled_thumbnail_missing_on_disk:%s:%s:%s", item.Kind, item.InternalID, item.RelPath))
+			continue
+		}
+		var table string
+		switch item.Kind {
+		case "series":
+			table = "series"
+		case "book":
+			table = "books"
+		default:
+			audit.Failures = append(audit.Failures, fmt.Sprintf("sampled_thumbnail_unknown_kind:%q:%s", item.Kind, item.InternalID))
+			continue
+		}
+		var publicID string
+		qErr := mainDB.QueryRowContext(ctx,
+			`SELECT COALESCE(NULLIF(short_id, ''), id) FROM `+table+` WHERE id = ?`,
+			item.InternalID,
+		).Scan(&publicID)
+		if qErr != nil {
+			audit.Failures = append(audit.Failures, fmt.Sprintf("sampled_thumbnail_entity_missing:%s:%s:%v", item.Kind, item.InternalID, qErr))
+			continue
+		}
+		if expectUpgraded && !id.IsCanonicalTSID(publicID) {
+			audit.Failures = append(audit.Failures, fmt.Sprintf("sampled_thumbnail_short_id_invalid:%s:%s:got=%q", item.Kind, item.InternalID, publicID))
+		}
+		audit.ResolvedSampledThumbnails = append(audit.ResolvedSampledThumbnails, resolvedSampledThumbnail{
+			Kind:             item.Kind,
+			InternalID:       item.InternalID,
+			PublicID:         publicID,
+			RelPath:          item.RelPath,
+			ExpectedMinBytes: item.Bytes,
+			IsSentinel:       item.IsSentinel,
+		})
+	}
+
+	audit.Passed = len(audit.Failures) == 0
+	return audit, nil
+}
+
+func verifyLivingFossilSentinels(ctx context.Context, db *sql.DB, adminUserID string) []string {
+	var failures []string
+	fail := func(format string, args ...any) {
+		failures = append(failures, fmt.Sprintf(format, args...))
+	}
+
+	// 1. All sentinel entities must have canonical 13-char uppercase TSID short_ids.
+	shortIDChecks := []struct {
+		table string
+		id    string
+	}{
+		{"libraries", canaryFossilLocalLibID},
+		{"libraries", canaryFossilUnionLibID},
+		{"series", canaryFossilSeriesS1ID},
+		{"series", canaryFossilSeriesUnionID},
+		{"books", canaryFossilBookS1ID},
+		{"books", canaryFossilBookS2ID},
+		{"books", canaryFossilBookS3ID},
+		{"books", canaryFossilBookS4ID},
+		{"books", canaryFossilBookS4S2ID},
+		{"books", canaryFossilBookS4S3ID},
+		{"collections", canaryFossilColS5ID},
+		{"readlists", canaryFossilRLS5ID},
+	}
+	for _, chk := range shortIDChecks {
+		var shortID string
+		if err := db.QueryRowContext(ctx, `SELECT COALESCE(short_id, '') FROM `+chk.table+` WHERE id = ?`, chk.id).Scan(&shortID); err != nil {
+			fail("sentinel_missing:%s:%s:%v", chk.table, chk.id, err)
+			continue
+		}
+		if !id.IsCanonicalTSID(shortID) {
+			fail("sentinel_short_id_invalid:%s:%s:got=%q", chk.table, chk.id, shortID)
+		}
+	}
+
+	loadBook := func(bookID string) (canaryBookRow, bool) {
+		var b canaryBookRow
+		err := db.QueryRowContext(ctx, `
+SELECT id, COALESCE(short_id, ''), library_id, file_id, name, size, sha1, file_modified_at
+FROM books WHERE id = ?`, bookID).Scan(
+			&b.id, &b.shortID, &b.libraryID, &b.fileID, &b.name, &b.size, &b.sha1, &b.fileModifiedAt,
+		)
+		if err != nil {
+			fail("sentinel_book_missing:%s:%v", bookID, err)
+			return b, false
+		}
+		return b, true
+	}
+
+	hasZipIdxSummary, _ := indexExists(ctx, db, "idx_zip_indexes_summary")
+	queryZipVer := func(bookID string) (string, error) {
+		q := `SELECT version FROM zip_indexes WHERE book_id = ?`
+		if hasZipIdxSummary {
+			q = `SELECT version FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id = ?`
+		}
+		var ver string
+		err := db.QueryRowContext(ctx, q, bookID).Scan(&ver)
+		return ver, err
+	}
+
+	// 2. S1: nanosecond truncation + all 5 derived tables strictly aligned.
+	if s1, ok := loadBook(canaryFossilBookS1ID); ok {
+		if !s1.fileModifiedAt.Valid || s1.fileModifiedAt.String != canaryFossilS1AlignedMtime {
+			fail("sentinel_s1_mtime_mismatch:got=%q,want=%q", s1.fileModifiedAt.String, canaryFossilS1AlignedMtime)
+		}
+		wantVer := canaryBookVersion(s1)
+
+		var stVer string
+		if err := db.QueryRowContext(ctx, `SELECT source_version FROM series_thumbnails WHERE series_id = ?`, canaryFossilSeriesS1ID).Scan(&stVer); err != nil || stVer != wantVer {
+			fail("sentinel_s1_series_thumbnail_mismatch:got=%q,want=%q,err=%v", stVer, wantVer, err)
+		}
+		var btVer string
+		if err := db.QueryRowContext(ctx, `SELECT source_version FROM book_thumbnails WHERE book_id = ?`, canaryFossilBookS1ID).Scan(&btVer); err != nil || btVer != wantVer {
+			fail("sentinel_s1_book_thumbnail_mismatch:got=%q,want=%q,err=%v", btVer, wantVer, err)
+		}
+		if zVer, err := queryZipVer(canaryFossilBookS1ID); err != nil || zVer != wantVer {
+			fail("sentinel_s1_zip_index_mismatch:got=%q,want=%q,err=%v", zVer, wantVer, err)
+		}
+		var ciVer string
+		if err := db.QueryRowContext(ctx, `SELECT comicinfo_version FROM book_metadata WHERE book_id = ?`, canaryFossilBookS1ID).Scan(&ciVer); err != nil || ciVer != wantVer {
+			fail("sentinel_s1_comicinfo_version_mismatch:got=%q,want=%q,err=%v", ciVer, wantVer, err)
+		}
+		var epubVer string
+		if err := db.QueryRowContext(ctx, `SELECT epub_layout_version FROM books WHERE id = ?`, canaryFossilBookS1ID).Scan(&epubVer); err != nil || epubVer != wantVer {
+			fail("sentinel_s1_epub_layout_version_mismatch:got=%q,want=%q,err=%v", epubVer, wantVer, err)
+		}
+	}
+
+	// 3. S2: Windows drive-letter colon path preserved + nanosecond derived tables aligned.
+	if s2, ok := loadBook(canaryFossilBookS2ID); ok {
+		if s2.fileID != canaryFossilS2FileID {
+			fail("sentinel_s2_file_id_corrupted:got=%q,want=%q", s2.fileID, canaryFossilS2FileID)
+		}
+		if !s2.fileModifiedAt.Valid || s2.fileModifiedAt.String != canaryFossilS2AlignedMtime {
+			fail("sentinel_s2_mtime_mismatch:got=%q,want=%q", s2.fileModifiedAt.String, canaryFossilS2AlignedMtime)
+		}
+		wantVer := canaryBookVersion(s2)
+		var btVer string
+		if err := db.QueryRowContext(ctx, `SELECT source_version FROM book_thumbnails WHERE book_id = ?`, canaryFossilBookS2ID).Scan(&btVer); err != nil || btVer != wantVer {
+			fail("sentinel_s2_book_thumbnail_mismatch:got=%q,want=%q,err=%v", btVer, wantVer, err)
+		}
+		if zVer, err := queryZipVer(canaryFossilBookS2ID); err != nil || zVer != wantVer {
+			fail("sentinel_s2_zip_index_mismatch:got=%q,want=%q,err=%v", zVer, wantVer, err)
+		}
+	}
+
+	// 4. S3: Epoch 1970-01-01T00:00:00Z cleaned to NULL/empty + derived tables aligned.
+	if s3, ok := loadBook(canaryFossilBookS3ID); ok {
+		if s3.fileModifiedAt.Valid && s3.fileModifiedAt.String != "" {
+			fail("sentinel_s3_epoch_not_cleaned:got=%q", s3.fileModifiedAt.String)
+		}
+		wantVer := canaryBookVersion(s3)
+		var btVer string
+		if err := db.QueryRowContext(ctx, `SELECT source_version FROM book_thumbnails WHERE book_id = ?`, canaryFossilBookS3ID).Scan(&btVer); err != nil || btVer != wantVer {
+			fail("sentinel_s3_book_thumbnail_mismatch:got=%q,want=%q,err=%v", btVer, wantVer, err)
+		}
+		if zVer, err := queryZipVer(canaryFossilBookS3ID); err != nil || zVer != wantVer {
+			fail("sentinel_s3_zip_index_mismatch:got=%q,want=%q,err=%v", zVer, wantVer, err)
+		}
+	}
+
+	// 5. S4: Union virtual book inherited S1 mtime & resurrected aligned zip_indexes.
+	if s4, ok := loadBook(canaryFossilBookS4ID); ok {
+		if !s4.fileModifiedAt.Valid || s4.fileModifiedAt.String != canaryFossilS1AlignedMtime {
+			fail("sentinel_s4_union_mtime_mismatch:got=%q,want=%q", s4.fileModifiedAt.String, canaryFossilS1AlignedMtime)
+		}
+		wantVer := canaryBookVersion(s4)
+		if zVer, err := queryZipVer(canaryFossilBookS4ID); err != nil || zVer != wantVer {
+			fail("sentinel_s4_union_zip_index_mismatch:got=%q,want=%q,err=%v", zVer, wantVer, err)
+		}
+	}
+
+	// 6. S5: User assets bound to sandbox admin intact.
+	{
+		var page sql.NullInt64
+		var completed int
+		if err := db.QueryRowContext(ctx, `
+SELECT page, completed FROM book_read_progress WHERE user_id = ? AND book_id = ?`,
+			adminUserID, canaryFossilBookS1ID,
+		).Scan(&page, &completed); err != nil || !page.Valid || page.Int64 != 12 || completed != 0 {
+			fail("sentinel_s5_s1_progress_mismatch:page=%v,completed=%d,err=%v", page, completed, err)
+		}
+		if err := db.QueryRowContext(ctx, `
+SELECT completed FROM book_read_progress WHERE user_id = ? AND book_id = ?`,
+			adminUserID, canaryFossilBookS2ID,
+		).Scan(&completed); err != nil || completed != 1 {
+			fail("sentinel_s5_s2_progress_mismatch:completed=%d,err=%v", completed, err)
+		}
+		var cnt int
+		if err := db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM collection_series WHERE collection_id = ? AND series_id = ?`,
+			canaryFossilColS5ID, canaryFossilSeriesUnionID,
+		).Scan(&cnt); err != nil || cnt != 1 {
+			fail("sentinel_s5_collection_series_missing:count=%d,err=%v", cnt, err)
+		}
+		if err := db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM readlist_books WHERE readlist_id = ? AND book_id = ?`,
+			canaryFossilRLS5ID, canaryFossilBookS4ID,
+		).Scan(&cnt); err != nil || cnt != 1 {
+			fail("sentinel_s5_readlist_books_missing:count=%d,err=%v", cnt, err)
+		}
+		if err := db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM kobo_device_entitlements
+WHERE device_id = ? AND item_type = 'comic' AND item_id = ? AND is_removed = 0`,
+			canaryFossilKoboDevID, canaryFossilBookS1ID,
+		).Scan(&cnt); err != nil || cnt != 1 {
+			fail("sentinel_s5_kobo_entitlement_missing:count=%d,err=%v", cnt, err)
+		}
+	}
+
+	return failures
 }
