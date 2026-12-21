@@ -207,3 +207,72 @@ func TestGateUpdateProgressNoOpWhenNotUpgrading(t *testing.T) {
 		t.Fatalf("Snapshot mutated by late UpdateProgress:\nbefore=%+v\nafter =%+v", before, after)
 	}
 }
+
+func TestGateSubStageProgressAndMarkFailed(t *testing.T) {
+	t.Parallel()
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	g := NewGate(logger)
+	g.BeginUpgrade()
+	g.RegisterTask("main_db_upgrade", "升级主数据库索引与短 ID")
+	g.UpdateSubStageProgress("main_db_upgrade", "对齐归档索引版本 (3/5)", 400, 1000, "aligning derived book versions")
+
+	mid := g.Snapshot()
+	if !mid.Upgrading || mid.Failed || mid.ErrorCode != "" || mid.SubStage != "对齐归档索引版本 (3/5)" || mid.RowsDone != 400 || mid.RowsTotal != 1000 || mid.UpgradePercent != 40 {
+		t.Fatalf("mid sub-stage snapshot = %+v", mid)
+	}
+
+	// Start concurrent WaitReady callers before failure occurs.
+	var waitWG sync.WaitGroup
+	waitErrs := make(chan error, 4)
+	for range 4 {
+		waitWG.Add(1)
+		go func() {
+			defer waitWG.Done()
+			waitErrs <- g.WaitReady(t.Context())
+		}()
+	}
+
+	rawErr := errors.New("sqlite IO error on /var/lib/private/manga.db: UPDATE zip_indexes failed")
+	g.FinishTask("main_db_upgrade", rawErr)
+	g.MarkFailed(rawErr)
+	// Repeated MarkFailed and subsequent MarkReady / UpdateSubStageProgress must be no-ops.
+	g.MarkFailed(errors.New("secondary error should be ignored"))
+	g.MarkReady()
+	g.UpdateSubStageProgress("main_db_upgrade", "should-not-overwrite", 999, 1000, "ignored")
+
+	waitWG.Wait()
+	close(waitErrs)
+	for err := range waitErrs {
+		if !errors.Is(err, ErrUpgradeFailed) {
+			t.Fatalf("WaitReady after MarkFailed = %v, want ErrUpgradeFailed", err)
+		}
+	}
+
+	// Subsequent WaitReady callers must also immediately see ErrUpgradeFailed.
+	if err := g.WaitReady(t.Context()); !errors.Is(err, ErrUpgradeFailed) {
+		t.Fatalf("post-failure WaitReady = %v, want ErrUpgradeFailed", err)
+	}
+	if g.Ready() {
+		t.Fatal("Gate.Ready() must remain false after MarkFailed")
+	}
+
+	snap := g.Snapshot()
+	if snap.Upgrading || !snap.Failed || snap.ErrorCode != ErrorCodeUpgradeFailed || snap.Phase != "failed" {
+		t.Fatalf("failed snapshot = %+v", snap)
+	}
+	if snap.SubStage != "对齐归档索引版本 (3/5)" {
+		t.Fatalf("failed snapshot lost subStage: got %q", snap.SubStage)
+	}
+	if strings.Contains(snap.Message, "/var/lib/private") || strings.Contains(snap.Message, "UPDATE zip_indexes") {
+		t.Fatalf("public snapshot message leaked internal error: %q", snap.Message)
+	}
+	detail := g.FailureDetail()
+	if !strings.Contains(detail, "[redacted-path]") || strings.Contains(detail, "/var/lib/private/manga.db") {
+		t.Fatalf("FailureDetail must be sanitized: %q", detail)
+	}
+	if !strings.Contains(logBuf.String(), "startup upgrade gate failed") || strings.Contains(logBuf.String(), "/var/lib/private/manga.db") {
+		t.Fatalf("expected sanitized error log, got:\n%s", logBuf.String())
+	}
+}

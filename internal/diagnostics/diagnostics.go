@@ -763,6 +763,7 @@ var allowedMetaEnums = map[string][]string{
 		"downloading", "indexing", "syncing",
 		"release_api", "release_api_fallback", "download",
 		"api", "web_redirect", "mirror_json", "checksums",
+		"main_db_upgrade", "bangumi_db_upgrade", "extmeta_db_upgrade",
 	},
 	"mode": {"incremental", "retry_unmatched", "force"},
 }

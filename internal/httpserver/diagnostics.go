@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
@@ -69,15 +70,53 @@ func (s *Server) putDiagnosticsConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, diagnostics.Status{Verbose: *req.Verbose})
 }
 
-func (s *Server) exportDiagnostics(w http.ResponseWriter, r *http.Request) {
+// buildDiagnosticsExportText builds a strictly sanitized diagnostic bundle
+// without touching the main SQLite write pool so exports succeed even while a
+// startup upgrade holds an exclusive write lock. INVARIANT(§2.9)
+func (s *Server) buildDiagnosticsExportText(limit int) string {
 	rec := s.diagnosticsRecorder()
-	text := rec.ExportText(intQuery(r, "limit", 500))
+	base := rec.ExportText(limit)
+	if s.upgradeGate == nil {
+		return base
+	}
+	snap := s.upgradeGate.Snapshot()
+	if !snap.Upgrading && !snap.Failed && snap.StepTotal == 0 && snap.Err == "" {
+		return base
+	}
+	var b strings.Builder
+	b.WriteString(base)
+	b.WriteString("\n## Startup Upgrade Gate\n")
+	fmt.Fprintf(&b, "upgrading=%v failed=%v phase=%s step=%d/%d percent=%d rows=%d/%d elapsedMs=%d\n",
+		snap.Upgrading, snap.Failed, diagnostics.SanitizeToken(snap.Phase),
+		snap.StepIndex, snap.StepTotal, snap.UpgradePercent,
+		snap.RowsDone, snap.RowsTotal, snap.ElapsedMs)
+	if snap.UpgradeTask != "" {
+		fmt.Fprintf(&b, "task=%s\n", diagnostics.SanitizeText(snap.UpgradeTask))
+	}
+	if snap.SubStage != "" {
+		fmt.Fprintf(&b, "subStage=%s\n", diagnostics.SanitizeText(snap.SubStage))
+	}
+	if snap.ErrorCode != "" {
+		fmt.Fprintf(&b, "errorCode=%s\n", diagnostics.SanitizeToken(snap.ErrorCode))
+	}
+	if detail := s.upgradeGate.FailureDetail(); detail != "" {
+		fmt.Fprintf(&b, "failureDetail=%s\n", diagnostics.SanitizeText(detail))
+	}
+	return b.String()
+}
+
+func (s *Server) writeDiagnosticsExportResponse(w http.ResponseWriter, r *http.Request) {
+	text := s.buildDiagnosticsExportText(intQuery(r, "limit", 500))
 	filename := fmt.Sprintf("mangaalpha-diagnostics-%s.txt", time.Now().UTC().Format("20060102-150405"))
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write([]byte(text))
+}
+
+func (s *Server) exportDiagnostics(w http.ResponseWriter, r *http.Request) {
+	s.writeDiagnosticsExportResponse(w, r)
 }
 
 func (s *Server) clearDiagnostics(w http.ResponseWriter, r *http.Request) {

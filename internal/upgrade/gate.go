@@ -2,16 +2,35 @@ package upgrade
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 )
+
+const (
+	// ErrorCodeUpgradeFailed is the static public error code emitted by /health
+	// and /api/maintenance/status when a one-time startup migration fails.
+	// Raw error text, paths, and SQL strings must never be exposed publicly. INVARIANT(§2.9)
+	ErrorCodeUpgradeFailed = "UPGRADE_FAILED"
+
+	publicUpgradeFailedMessage = "数据库升级失败，请导出诊断日志排查原因"
+)
+
+// ErrUpgradeFailed is returned by WaitReady when the startup upgrade fails so
+// deferred background workers abort cleanly instead of running against a failed DB.
+var ErrUpgradeFailed = errors.New("startup upgrade failed")
 
 // Status is an immutable snapshot of the startup UpgradeMaintenanceGate state.
 type Status struct {
 	Upgrading      bool   `json:"upgrading"`
+	Failed         bool   `json:"failed"`
+	ErrorCode      string `json:"errorCode,omitempty"`
 	Phase          string `json:"phase"`
 	UpgradeTask    string `json:"upgradeTask"`
+	SubStage       string `json:"subStage,omitempty"`
 	StepIndex      int    `json:"stepIndex"`
 	StepTotal      int    `json:"stepTotal"`
 	RowsDone       int64  `json:"rowsDone"`
@@ -23,14 +42,15 @@ type Status struct {
 }
 
 type taskState struct {
-	name    string
-	label   string
-	done    int64
-	total   int64
-	message string
-	started bool
-	finish  bool
-	err     string
+	name     string
+	label    string
+	subStage string
+	done     int64
+	total    int64
+	message  string
+	started  bool
+	finish   bool
+	err      string
 }
 
 // Gate coordinates one-time heavy major-version startup migrations across the
@@ -41,6 +61,8 @@ type Gate struct {
 	logger     *slog.Logger
 	nowFn      func() time.Time
 	upgrading  bool
+	failed     bool
+	errorCode  string
 	readyCh    chan struct{}
 	startedAt  time.Time
 	finishedAt time.Time
@@ -62,24 +84,30 @@ func NewGate(logger *slog.Logger) *Gate {
 	}
 }
 
-// Ready reports whether the gate is open (no startup upgrade currently running).
+// Ready reports whether the gate is open (no startup upgrade currently running
+// and no terminal startup upgrade failure). INVARIANT(§2.9)
 func (g *Gate) Ready() bool {
 	if g == nil {
 		return true
 	}
 	g.mu.Lock()
-	ready := !g.upgrading
+	ready := !g.upgrading && !g.failed
 	g.mu.Unlock()
 	return ready
 }
 
-// WaitReady blocks until the gate becomes ready or ctx is canceled.
-// When Ready() is true it returns nil immediately.
+// WaitReady blocks until the gate becomes ready, fails, or ctx is canceled.
+// When Ready() is true it returns nil immediately. When the upgrade fails it
+// returns ErrUpgradeFailed so deferred workers never run on a broken database.
 func (g *Gate) WaitReady(ctx context.Context) error {
 	if g == nil {
 		return nil
 	}
 	g.mu.Lock()
+	if g.failed {
+		g.mu.Unlock()
+		return ErrUpgradeFailed
+	}
 	if !g.upgrading || g.readyCh == nil {
 		g.mu.Unlock()
 		return nil
@@ -89,10 +117,28 @@ func (g *Gate) WaitReady(ctx context.Context) error {
 
 	select {
 	case <-ch:
+		g.mu.Lock()
+		failed := g.failed
+		g.mu.Unlock()
+		if failed {
+			return ErrUpgradeFailed
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// FailureDetail returns the sanitized internal failure detail recorded for
+// administrator-only diagnostic reports. Never expose this on public endpoints.
+func (g *Gate) FailureDetail() string {
+	if g == nil {
+		return ""
+	}
+	g.mu.Lock()
+	detail := g.errMsg
+	g.mu.Unlock()
+	return detail
 }
 
 // BeginUpgrade places the gate into the upgrading state. It is idempotent while
@@ -111,6 +157,8 @@ func (g *Gate) beginUpgradeLocked() {
 		return
 	}
 	g.upgrading = true
+	g.failed = false
+	g.errorCode = ""
 	g.readyCh = make(chan struct{})
 	g.startedAt = g.nowFn()
 	g.finishedAt = time.Time{}
@@ -151,6 +199,12 @@ func (g *Gate) RegisterTask(name, label string) {
 // UpdateProgress records row-level progress for task name and emits at most one
 // structured INFO progress log per second. Normal progress is never logged as WARN/ERROR.
 func (g *Gate) UpdateProgress(name string, done, total int64, message string) {
+	g.UpdateSubStageProgress(name, "", done, total, message)
+}
+
+// UpdateSubStageProgress records row-level progress and a human-readable
+// sub-stage label for task name while preserving the 1/s INFO log throttle.
+func (g *Gate) UpdateSubStageProgress(name, subStage string, done, total int64, message string) {
 	if g == nil || name == "" {
 		return
 	}
@@ -181,6 +235,7 @@ func (g *Gate) UpdateProgress(name string, done, total int64, message string) {
 		g.taskByName[name] = ts
 	}
 	ts.started = true
+	ts.subStage = subStage
 	ts.done = done
 	if total > 0 || ts.total == 0 {
 		ts.total = total
@@ -204,6 +259,7 @@ func (g *Gate) UpdateProgress(name string, done, total int64, message string) {
 			"startup upgrade progress",
 			"phase", snap.Phase,
 			"task", snap.UpgradeTask,
+			"sub_stage", snap.SubStage,
 			"step", snap.StepIndex,
 			"step_total", snap.StepTotal,
 			"rows_done", snap.RowsDone,
@@ -216,7 +272,8 @@ func (g *Gate) UpdateProgress(name string, done, total int64, message string) {
 }
 
 // FinishTask marks task name complete and records any terminal error.
-// The coordinator must call MarkReady after all registered tasks complete.
+// The coordinator must call MarkReady after all registered tasks complete,
+// or MarkFailed on a fatal upgrade error.
 func (g *Gate) FinishTask(name string, err error) {
 	if g == nil || name == "" {
 		return
@@ -238,13 +295,14 @@ func (g *Gate) FinishTask(name string, err error) {
 		ts.done = ts.total
 	}
 	if err != nil {
-		ts.err = err.Error()
+		sanitized := diagnostics.SanitizeText(err.Error())
+		ts.err = sanitized
 		if g.errMsg == "" {
-			g.errMsg = err.Error()
+			g.errMsg = sanitized
 		}
 	}
-	// Advance activeName to the next unfinished task if available.
-	if g.activeName == name {
+	// Advance activeName to the next unfinished task only when this task succeeded.
+	if err == nil && g.activeName == name {
 		for _, cand := range g.tasks {
 			if !cand.finish {
 				g.activeName = cand.name
@@ -264,10 +322,11 @@ func (g *Gate) FinishTask(name string, err error) {
 				"startup upgrade task failed",
 				"task_name", name,
 				"task", ts.label,
+				"sub_stage", ts.subStage,
 				"step", snap.StepIndex,
 				"step_total", snap.StepTotal,
 				"elapsed_ms", snap.ElapsedMs,
-				"error", err,
+				"error", diagnostics.SanitizeText(err.Error()),
 			)
 		} else {
 			logger.Info(
@@ -285,8 +344,67 @@ func (g *Gate) FinishTask(name string, err error) {
 	}
 }
 
+// MarkFailed transitions the gate into a terminal failed state:
+//   - upgrading becomes false, failed becomes true, errorCode becomes UPGRADE_FAILED;
+//   - Ready() remains false so maintenance middleware keeps blocking business traffic;
+//   - readyCh is closed so WaitReady callers wake up immediately with ErrUpgradeFailed.
+//
+// Calling MarkFailed repeatedly is safe and idempotent. INVARIANT(§2.9)
+func (g *Gate) MarkFailed(err error) {
+	if g == nil {
+		return
+	}
+	var (
+		transitioned bool
+		snap         Status
+		logger       *slog.Logger
+		detail       string
+	)
+	g.mu.Lock()
+	if !g.failed {
+		g.upgrading = false
+		g.failed = true
+		g.errorCode = ErrorCodeUpgradeFailed
+		g.finishedAt = g.nowFn()
+		if err != nil {
+			if sanitized := diagnostics.SanitizeText(err.Error()); sanitized != "" {
+				g.errMsg = sanitized
+			}
+		}
+		if g.errMsg == "" {
+			g.errMsg = ErrUpgradeFailed.Error()
+		}
+		detail = g.errMsg
+		if g.readyCh != nil {
+			close(g.readyCh)
+			g.readyCh = nil
+		}
+		transitioned = true
+		logger = g.logger
+		if logger != nil {
+			snap = g.snapshotLocked(g.finishedAt)
+		}
+	}
+	g.mu.Unlock()
+
+	if transitioned && logger != nil {
+		logger.Error(
+			"startup upgrade gate failed",
+			"error_code", snap.ErrorCode,
+			"task", snap.UpgradeTask,
+			"sub_stage", snap.SubStage,
+			"step", snap.StepIndex,
+			"step_total", snap.StepTotal,
+			"rows_done", snap.RowsDone,
+			"rows_total", snap.RowsTotal,
+			"elapsed_ms", snap.ElapsedMs,
+			"detail", detail,
+		)
+	}
+}
+
 // MarkReady opens the gate and broadcasts wakeup to all WaitReady callers.
-// Calling MarkReady repeatedly is safe and idempotent.
+// Calling MarkReady repeatedly or after MarkFailed is safe and idempotent.
 func (g *Gate) MarkReady() {
 	if g == nil {
 		return
@@ -297,7 +415,7 @@ func (g *Gate) MarkReady() {
 		logger *slog.Logger
 	)
 	g.mu.Lock()
-	if g.upgrading {
+	if g.upgrading && !g.failed {
 		g.upgrading = false
 		g.finishedAt = g.nowFn()
 		if g.readyCh != nil {
@@ -371,10 +489,12 @@ func (g *Gate) snapshotLocked(now time.Time) Status {
 
 	phase := ""
 	upgradeTask := ""
+	subStage := ""
 	msg := g.lastMsg
 	if activeTask != nil {
 		phase = activeTask.name
 		upgradeTask = activeTask.label
+		subStage = activeTask.subStage
 		if activeTask.message != "" {
 			msg = activeTask.message
 		}
@@ -383,13 +503,17 @@ func (g *Gate) snapshotLocked(now time.Time) Status {
 	}
 
 	stepIndex := activeIdx
-	if !g.upgrading && stepTotal > 0 {
+	if g.failed {
+		phase = "failed"
+		msg = publicUpgradeFailedMessage
+	} else if !g.upgrading && stepTotal > 0 {
 		stepIndex = stepTotal
 		phase = "ready"
+		subStage = ""
 	}
 
 	percent := 0
-	if !g.upgrading {
+	if !g.upgrading && !g.failed {
 		if stepTotal > 0 {
 			percent = 100
 		}
@@ -401,11 +525,11 @@ func (g *Gate) snapshotLocked(now time.Time) Status {
 		if pct > 100 {
 			pct = 100
 		}
-		if pct == 100 && finishedCnt < stepTotal {
+		if pct == 100 && (g.failed || finishedCnt < stepTotal) {
 			pct = 99
 		}
 		percent = pct
-	} else if stepTotal > 0 {
+	} else if stepTotal > 0 && !g.failed {
 		percent = (finishedCnt * 100) / stepTotal
 	}
 
@@ -422,8 +546,11 @@ func (g *Gate) snapshotLocked(now time.Time) Status {
 
 	return Status{
 		Upgrading:      g.upgrading,
+		Failed:         g.failed,
+		ErrorCode:      g.errorCode,
 		Phase:          phase,
 		UpgradeTask:    upgradeTask,
+		SubStage:       subStage,
 		StepIndex:      stepIndex,
 		StepTotal:      stepTotal,
 		RowsDone:       rowsDone,

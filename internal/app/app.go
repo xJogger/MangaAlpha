@@ -448,14 +448,34 @@ func New(ctx context.Context, options Options) (*App, error) {
 			upgradeGate.RegisterTask("extmeta_db_upgrade", "升级外部元数据侧车索引")
 		}
 		// Coordinate one-time startup migrations off the main startup thread while binding
-		// lifecycle strictly to App.Shutdown/App.Close before store.Close(). INVARIANT(§2.9)
+		// lifecycle strictly to App.Shutdown/App.Close before store.Close(). On terminal
+		// failure, explicitly MarkFailed + record a sanitized diagnostics event rather than
+		// leaving the gate stuck in upgrading=true forever. INVARIANT(§2.9)
 		a.upgradeWG.Add(1)
 		go func() {
 			defer a.upgradeWG.Done()
-			var mainErr error
+			recordFailure := func(phase string, err error) {
+				if err == nil {
+					return
+				}
+				diagRecorder.Record(diagnostics.Event{
+					Level:     diagnostics.LevelError,
+					Component: "app",
+					Stage:     "startup",
+					Action:    "upgrade_failed",
+					Code:      diagnostics.ClassifyError(err),
+					Detail:    diagnostics.SanitizeText(err.Error()),
+					Meta:      map[string]any{"phase": phase},
+				})
+				upgradeGate.MarkFailed(err)
+			}
 			if needMainUpgrade {
-				mainErr = store.RunStartupUpgrade(upgradeCtx, upgradeGate)
+				mainErr := store.RunStartupUpgrade(upgradeCtx, upgradeGate)
 				if upgradeCtx.Err() != nil {
+					return
+				}
+				if mainErr != nil {
+					recordFailure("main_db_upgrade", mainErr)
 					return
 				}
 			}
@@ -466,6 +486,10 @@ func New(ctx context.Context, options Options) (*App, error) {
 				if upgradeCtx.Err() != nil {
 					return
 				}
+				if bErr != nil {
+					recordFailure("bangumi_db_upgrade", bErr)
+					return
+				}
 			}
 			if needExtmetaUpgrade {
 				upgradeGate.UpdateProgress("extmeta_db_upgrade", 0, 1, "upgrading local external metadata sidecars")
@@ -474,9 +498,10 @@ func New(ctx context.Context, options Options) (*App, error) {
 				if upgradeCtx.Err() != nil {
 					return
 				}
-			}
-			if mainErr != nil {
-				return
+				if eErr != nil {
+					recordFailure("extmeta_db_upgrade", eErr)
+					return
+				}
 			}
 			upgradeGate.MarkReady()
 		}()

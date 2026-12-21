@@ -31,9 +31,16 @@ CREATE TABLE IF NOT EXISTS book_version_v2_pending (
 	startupUpgradeBookChunkSize   = 10000
 	startupUpgradeSeriesChunkSize = 5000
 	startupUpgradeUnionChunkSize  = 10000
-	bookVersionMigrationChunkSize = 5000
 	historicalClusterGap          = 15 * time.Minute
+
+	subStageAlignSeriesThumbnails = "对齐系列缩略图版本 (1/5)"
+	subStageAlignBookThumbnails   = "对齐单卷缩略图版本 (2/5)"
+	subStageAlignZipIndexes       = "对齐归档索引版本 (3/5)"
+	subStageAlignBookMetadata     = "对齐单卷元数据版本 (4/5)"
+	subStageAlignEPUBLayout       = "对齐 EPUB 排版版本 (5/5)"
 )
+
+var bookVersionMigrationChunkSize = 5000
 
 var clientSettingsSeriesPrefixes = []string{
 	"webui.reader.series.",
@@ -197,9 +204,34 @@ func (s *Store) StartStartupUpgradeIfNeeded(gate *upgrade.Gate) bool {
 	s.upgradeWG.Add(1)
 	go func() {
 		defer s.upgradeWG.Done()
-		_ = s.RunStartupUpgrade(s.ftsStopCtx, gate)
+		if err := s.RunStartupUpgrade(s.ftsStopCtx, gate); err != nil && s.ftsStopCtx.Err() == nil && gate != nil {
+			gate.MarkFailed(err)
+		}
 	}()
 	return true
+}
+
+// countBookDerivedVersionRows counts the rows scanned by the 5-table derived
+// book-version alignment pass using covering indexes only (zip_indexes strictly
+// via idx_zip_indexes_summary; books EPUB state strictly via partial index
+// idx_books_epub_state_nonempty). INVARIANT(§2.9)
+func (s *Store) countBookDerivedVersionRows(ctx context.Context) (int64, error) {
+	queries := []string{
+		`SELECT COUNT(*) FROM series_thumbnails`,
+		`SELECT COUNT(*) FROM book_thumbnails`,
+		`SELECT COUNT(*) FROM zip_indexes INDEXED BY idx_zip_indexes_summary`,
+		`SELECT COUNT(*) FROM book_metadata`,
+		`SELECT COUNT(*) FROM books INDEXED BY idx_books_epub_state_nonempty WHERE epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>''`,
+	}
+	var total int64
+	for _, q := range queries {
+		var n int64
+		if err := s.db.QueryRowContext(ctx, q).Scan(&n); err != nil {
+			return 0, fmt.Errorf("count derived book version rows: %w", err)
+		}
+		total += n
+	}
+	return total, nil
 }
 
 // RunStartupUpgrade executes the one-time fused single-pass migration and any
@@ -249,16 +281,27 @@ func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error
 		gate.RegisterTask(startupUpgradeTaskName, startupUpgradeTaskLabel)
 	}
 
-	// Estimate O(1) progress denominator via rightmost PK B-tree seek (no COUNT(*)).
+	// Estimate progress denominator via rightmost PK seeks + covering-index counts
+	// for the 5-table derived book-version alignment pass (zero full-table overflow scans).
 	var maxBookRowID, maxSeriesRowID int64
 	_ = s.db.QueryRowContext(runCtx, `SELECT COALESCE(MAX(rowid), 0) FROM books`).Scan(&maxBookRowID)
 	_ = s.db.QueryRowContext(runCtx, `SELECT COALESCE(MAX(rowid), 0) FROM series`).Scan(&maxSeriesRowID)
+	var derivedTotal int64
+	if needsFused || needsBookVerV2 {
+		derivedTotal, err = s.countBookDerivedVersionRows(runCtx)
+		if err != nil {
+			if gate != nil {
+				gate.FinishTask(startupUpgradeTaskName, err)
+			}
+			return err
+		}
+	}
 	var rowsTotal int64
 	if needsFused {
 		rowsTotal += maxBookRowID + maxSeriesRowID
 	}
 	if needsFused || needsBookVerV2 {
-		rowsTotal += 1
+		rowsTotal += derivedTotal
 	}
 	if needSeriesFTS {
 		rowsTotal += maxSeriesRowID
@@ -285,25 +328,33 @@ func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error
 
 	if needsFused || needsBookVerV2 {
 		if gate != nil {
-			gate.UpdateProgress(startupUpgradeTaskName, doneBase, rowsTotal, "aligning derived book versions")
+			gate.UpdateSubStageProgress(startupUpgradeTaskName, subStageAlignSeriesThumbnails, doneBase, rowsTotal, "aligning derived book versions")
 		}
-		if err := s.runBookVersionV2Upgrade(runCtx, preRecordedOldVers); err != nil {
+		if err := s.runBookVersionV2UpgradeWithProgress(runCtx, preRecordedOldVers, func(subStage string, processed int64) {
+			if gate != nil {
+				clamped := processed
+				if derivedTotal > 0 && clamped > derivedTotal {
+					clamped = derivedTotal
+				}
+				gate.UpdateSubStageProgress(startupUpgradeTaskName, subStage, doneBase+clamped, rowsTotal, "aligning derived book versions")
+			}
+		}); err != nil {
 			if gate != nil {
 				gate.FinishTask(startupUpgradeTaskName, err)
 			}
 			return err
 		}
 		preRecordedOldVers = nil
-		doneBase += 1
+		doneBase += derivedTotal
 	}
 
 	if needSeriesFTS {
 		if gate != nil {
-			gate.UpdateProgress(startupUpgradeTaskName, doneBase, rowsTotal, "rebuilding series full-text search index")
+			gate.UpdateSubStageProgress(startupUpgradeTaskName, "重建系列全文检索索引", doneBase, rowsTotal, "rebuilding series full-text search index")
 		}
 		if err := s.rebuildSeriesFTSWithProgress(runCtx, func(lastRowID int64) {
 			if gate != nil {
-				gate.UpdateProgress(startupUpgradeTaskName, doneBase+min(lastRowID, maxSeriesRowID), rowsTotal, "rebuilding series full-text search index")
+				gate.UpdateSubStageProgress(startupUpgradeTaskName, "重建系列全文检索索引", doneBase+min(lastRowID, maxSeriesRowID), rowsTotal, "rebuilding series full-text search index")
 			}
 		}); err != nil {
 			if gate != nil {
@@ -319,11 +370,11 @@ func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error
 
 	if needBooksFTS {
 		if gate != nil {
-			gate.UpdateProgress(startupUpgradeTaskName, doneBase, rowsTotal, "rebuilding books full-text search index")
+			gate.UpdateSubStageProgress(startupUpgradeTaskName, "重建单卷全文检索索引", doneBase, rowsTotal, "rebuilding books full-text search index")
 		}
 		if err := s.rebuildBooksFTSWithProgress(runCtx, func(lastRowID int64) {
 			if gate != nil {
-				gate.UpdateProgress(startupUpgradeTaskName, doneBase+min(lastRowID, maxBookRowID), rowsTotal, "rebuilding books full-text search index")
+				gate.UpdateSubStageProgress(startupUpgradeTaskName, "重建单卷全文检索索引", doneBase+min(lastRowID, maxBookRowID), rowsTotal, "rebuilding books full-text search index")
 			}
 		}); err != nil {
 			if gate != nil {
@@ -338,7 +389,7 @@ func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error
 	}
 
 	if gate != nil {
-		gate.UpdateProgress(startupUpgradeTaskName, rowsTotal, rowsTotal, "draining pending search index queue")
+		gate.UpdateSubStageProgress(startupUpgradeTaskName, "清空待同步检索队列", rowsTotal, rowsTotal, "draining pending search index queue")
 	}
 	if err := s.DrainSearchFTSDirty(runCtx); err != nil {
 		if gate != nil {
@@ -489,12 +540,12 @@ func runFusedStartupUpgradeOnConn(ctx context.Context, conn *sql.Conn, now time.
 	if rowsTotal <= 0 {
 		rowsTotal = max(fusedPhaseTotal, 1)
 	}
-	reportProgress := func(done int64, msg string) {
+	reportProgress := func(subStage string, done int64, msg string) {
 		if gate != nil {
-			gate.UpdateProgress(startupUpgradeTaskName, progressBase+done, rowsTotal, msg)
+			gate.UpdateSubStageProgress(startupUpgradeTaskName, subStage, progressBase+done, rowsTotal, msg)
 		}
 	}
-	reportProgress(0, "loading scan history and libraries")
+	reportProgress("加载书库与扫描历史", 0, "loading scan history and libraries")
 
 	// Step 2: Load libraries (identify union libraries) + completed scan_runs windows.
 	isUnionLib := make(map[string]bool)
@@ -591,7 +642,7 @@ ORDER BY started_at ASC`)
 	if _, err := conn.ExecContext(ctx, bookVersionV2PendingTableDDL); err != nil {
 		return fmt.Errorf("create book_version_v2_pending: %w", err)
 	}
-	reportProgress(0, "dropping legacy book indexes")
+	reportProgress("清理旧版单卷索引", 0, "dropping legacy book indexes")
 	for _, stmt := range []string{
 		`DROP INDEX IF EXISTS idx_books_sort_mod`,
 		`DROP INDEX IF EXISTS idx_books_sort_cre`,
@@ -848,7 +899,7 @@ WHERE rowid=?`)
 			}
 		}
 
-		reportProgress(min(lastBookRowID, maxBookRowID), "upgrading books short_id and sort keys")
+		reportProgress("升级单卷短 ID 与排序键", min(lastBookRowID, maxBookRowID), "upgrading books short_id and sort keys")
 		if len(chunk) < startupUpgradeBookChunkSize {
 			break
 		}
@@ -923,7 +974,7 @@ WHERE rowid=?`)
 	deferredUnionBooks = nil
 
 	// Step 6: Build the 4 physical-column book sort indexes + idx_books_short_id sequentially.
-	reportProgress(maxBookRowID, "rebuilding book sort and short_id indexes")
+	reportProgress("重建单卷排序与短 ID 索引", maxBookRowID, "rebuilding book sort and short_id indexes")
 	for _, stmt := range []string{
 		`CREATE INDEX IF NOT EXISTS idx_books_sort_mod ON books(sort_modified_at DESC, name COLLATE NOCASE ASC, id ASC, library_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_books_sort_cre ON books(sort_created_at DESC, name COLLATE NOCASE ASC, id ASC, library_id)`,
@@ -1113,7 +1164,7 @@ WHERE rowid=?`)
 		if err := execSeriesUpdates(updates); err != nil {
 			return err
 		}
-		reportProgress(maxBookRowID+min(lastSeriesRowID, maxSeriesRowID), "upgrading series short_id and sort keys")
+		reportProgress("升级系列短 ID 与排序键", maxBookRowID+min(lastSeriesRowID, maxSeriesRowID), "upgrading series short_id and sort keys")
 		if len(chunk) < startupUpgradeSeriesChunkSize {
 			break
 		}
@@ -1167,7 +1218,7 @@ WHERE rowid=?`)
 	}
 
 	// Build the remaining 4 partial unique short_id indexes.
-	reportProgress(fusedPhaseTotal, "rebuilding remaining short_id indexes")
+	reportProgress("重建剩余短 ID 索引", fusedPhaseTotal, "rebuilding remaining short_id indexes")
 	for _, stmt := range []string{
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_libraries_short_id ON libraries(short_id) WHERE short_id <> ''`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_series_short_id ON series(short_id) WHERE short_id <> ''`,
@@ -1185,7 +1236,7 @@ WHERE rowid=?`)
 	// Step 8: Final short transaction — rewrite 3 single-series client_settings prefixes
 	// (strictly leaving *.global untouched), exit bulk_mode, bump catalog revision once,
 	// and persist completion flags.
-	reportProgress(fusedPhaseTotal, "finalizing client settings and upgrade flags")
+	reportProgress("收尾客户端设置与升级标记", fusedPhaseTotal, "finalizing client settings and upgrade flags")
 	mtx, err := beginConnTx(ctx, conn)
 	if err != nil {
 		return err
@@ -1823,11 +1874,18 @@ func isCanonicalDerivedTimestamp(s string) bool {
 }
 
 func migrateBookDerivedVersions(ctx context.Context, conn *sql.Conn, now time.Time, preRecordedOldVers map[string]string) (map[string]string, error) {
-	changedOldVers, _, err := migrateBookDerivedVersionsWithStats(ctx, conn, now, preRecordedOldVers)
+	changedOldVers, _, err := migrateBookDerivedVersionsWithStats(ctx, conn, now, preRecordedOldVers, nil)
 	return changedOldVers, err
 }
 
-func migrateBookDerivedVersionsWithStats(ctx context.Context, conn *sql.Conn, now time.Time, preRecordedOldVers map[string]string) (map[string]string, int, error) {
+func migrateBookDerivedVersionsWithStats(ctx context.Context, conn *sql.Conn, now time.Time, preRecordedOldVers map[string]string, onProgress func(subStage string, processed int64)) (map[string]string, int, error) {
+	var processed int64
+	reportProgress := func(subStage string) {
+		if onProgress != nil {
+			onProgress(subStage, processed)
+		}
+	}
+
 	bulkCleared := false
 	if _, err := conn.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
 		return nil, 0, fmt.Errorf("enter bulk_mode for derived versions: %w", err)
@@ -1887,6 +1945,7 @@ func migrateBookDerivedVersionsWithStats(ctx context.Context, conn *sql.Conn, no
 
 	// 1. series_thumbnails (rowid cursor + Go in-memory pre-filter).
 	{
+		reportProgress(subStageAlignSeriesThumbnails)
 		type rowItem struct {
 			rowID         int64
 			sourceBookID  string
@@ -1982,6 +2041,8 @@ LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
 					}
 				}
 			}
+			processed += int64(scannedCount)
+			reportProgress(subStageAlignSeriesThumbnails)
 			if scannedCount < bookVersionMigrationChunkSize {
 				break
 			}
@@ -1990,6 +2051,7 @@ LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
 
 	// 2. book_thumbnails (rowid cursor + Go in-memory pre-filter).
 	{
+		reportProgress(subStageAlignBookThumbnails)
 		type rowItem struct {
 			rowID         int64
 			bookID        string
@@ -2085,6 +2147,8 @@ LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
 					}
 				}
 			}
+			processed += int64(scannedCount)
+			reportProgress(subStageAlignBookThumbnails)
 			if scannedCount < bookVersionMigrationChunkSize {
 				break
 			}
@@ -2094,6 +2158,7 @@ LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
 	// 3. zip_indexes (covering summary index cursor + Go in-memory pre-filter so
 	// unchanged rows never touch books or rewrite index_json overflow pages). INVARIANT(§2.3)
 	{
+		reportProgress(subStageAlignZipIndexes)
 		type rowItem struct {
 			bookID  string
 			version string
@@ -2188,6 +2253,8 @@ LIMIT ?`, lastBookID, bookVersionMigrationChunkSize)
 					}
 				}
 			}
+			processed += int64(scannedCount)
+			reportProgress(subStageAlignZipIndexes)
 			if scannedCount < bookVersionMigrationChunkSize {
 				break
 			}
@@ -2196,6 +2263,7 @@ LIMIT ?`, lastBookID, bookVersionMigrationChunkSize)
 
 	// 4. book_metadata.comicinfo_version (rowid cursor + Go in-memory pre-filter).
 	{
+		reportProgress(subStageAlignBookMetadata)
 		type rowItem struct {
 			rowID            int64
 			bookID           string
@@ -2291,6 +2359,8 @@ LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
 					}
 				}
 			}
+			processed += int64(scannedCount)
+			reportProgress(subStageAlignBookMetadata)
 			if scannedCount < bookVersionMigrationChunkSize {
 				break
 			}
@@ -2299,6 +2369,7 @@ LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
 
 	// 5. books.epub_layout_version (partial index idx_books_epub_state_nonempty + Go pre-filter).
 	{
+		reportProgress(subStageAlignEPUBLayout)
 		type rowItem struct {
 			book              upgradeBookVerRow
 			epubLayoutVersion string
@@ -2384,6 +2455,8 @@ LIMIT ?`, lastBookID, bookVersionMigrationChunkSize)
 					return nil, 0, err
 				}
 			}
+			processed += int64(scannedCount)
+			reportProgress(subStageAlignEPUBLayout)
 			if scannedCount < bookVersionMigrationChunkSize {
 				break
 			}
@@ -2530,6 +2603,10 @@ WHERE ubs.source_book_id IN `+Placeholders(len(chunk))+`
 }
 
 func (s *Store) runBookVersionV2Upgrade(ctx context.Context, preRecordedOldVers map[string]string) error {
+	return s.runBookVersionV2UpgradeWithProgress(ctx, preRecordedOldVers, nil)
+}
+
+func (s *Store) runBookVersionV2UpgradeWithProgress(ctx context.Context, preRecordedOldVers map[string]string, onProgress func(subStage string, processed int64)) error {
 	now := time.Now().UTC()
 
 	var changedOldVers map[string]string
@@ -2538,7 +2615,7 @@ func (s *Store) runBookVersionV2Upgrade(ctx context.Context, preRecordedOldVers 
 	// connection with dynamic cache_size on large DBs (>= 4 MiB) and bulk_mode=1. INVARIANT(§2.5)
 	if err := s.withHeavyTaskConnIfLarge(ctx, heavyTaskConnOptions{}, func(conn *sql.Conn) error {
 		var err error
-		changedOldVers, unionZipCopied, err = migrateBookDerivedVersionsWithStats(ctx, conn, now, preRecordedOldVers)
+		changedOldVers, unionZipCopied, err = migrateBookDerivedVersionsWithStats(ctx, conn, now, preRecordedOldVers, onProgress)
 		if err != nil {
 			return err
 		}

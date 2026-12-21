@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -1297,5 +1298,177 @@ VALUES('b_ag_win','s_ag_win','lib-ag',?,'cid_ag_win','Vol02.cbz',2048,'','winsha
 	newKoboKey := kobo.ComicCacheKey(upgradedScannedBook, dev)
 	if _, ok := a.Kobo.Cache.Get(newKoboKey); !ok {
 		t.Fatalf("upgraded Kobo cache key %+v missing after upgrade", newKoboKey)
+	}
+}
+
+// TestAppStartupUpgradeFailureRedCardAndDiagnostics injects a real SQLite
+// failure during RunStartupUpgrade and verifies the full end-to-end red-card
+// lifecycle:
+//   - UpgradeGate().WaitReady returns upgrade.ErrUpgradeFailed (never hangs);
+//   - UpgradeGate().Ready() remains false and Snapshot reports upgrading=false,
+//     failed=true, errorCode="UPGRADE_FAILED";
+//   - Deferred background schedulers never start on the failed DB;
+//   - /health and /api/maintenance/status expose zero raw path/SQL details;
+//   - Browser HTML shows the red failure card without <meta refresh>;
+//   - POST /admin/api/diagnostics/export exports the sanitized upgrade failure.
+func TestAppStartupUpgradeFailureRedCardAndDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "fake-komga-115.db")
+
+	seed, err := database.OpenWithOptions(dbPath, database.OpenOptions{FTSStartDelay: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seed.ClaimAdmin(ctx, "failadmin", "FailAdminPass123!"); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.UpsertLibrary(ctx, database.Library{
+		ID: "l_fail", Name: "FailLib", ProviderType: database.ProviderLocal,
+		RootCID: "local:/fail", RootPath: "/fail", Enabled: true,
+	}); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	const ts = "2025-05-01T00:00:00.000Z"
+	if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s_fail','0123456789FS1','l_fail','c_fail','Fail Series','fail',1,?,?,'s1');
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b_fail','0123456789FB1','s_fail','l_fail','local:/fail/1.cbz','c_fail','1.cbz',4096,'','shf','2024-05-01T12:34:56.789Z',1,?,?,'s1');
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at)
+VALUES('b_fail','local:/fail/1.cbz:zip:4096:shf:2024-05-01T12:34:56.789123456Z',10,'[]',?,?);
+DELETE FROM settings WHERE key='book_version_v2_ready';
+CREATE TRIGGER trg_test_fail_book_ver_upgrade BEFORE UPDATE ON zip_indexes BEGIN
+  SELECT RAISE(ABORT, 'synthetic fatal upgrade failure at /var/private/secret/fake-komga-115.db SQL: UPDATE zip_indexes');
+END;
+`, ts, ts, ts, ts, ts, ts); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.DrainSearchFTSDirty(ctx); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a, err := New(ctx, Options{
+		Host:    "127.0.0.1",
+		Port:    0,
+		DataDir: dataDir,
+		Logger:  logger,
+		StartupStagger: &StartupStagger{
+			WarmShelfDelay:          time.Hour,
+			FTSStartDelay:           time.Hour,
+			GalleryMaintenanceDelay: time.Hour,
+			BangumiAutoUpgradeDelay: time.Hour,
+		},
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = a.Shutdown(shutCtx)
+		_ = a.Close()
+	}()
+	if _, err := a.Start(); err != nil {
+		t.Fatalf("app.Start: %v", err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := a.UpgradeGate().WaitReady(waitCtx); !errors.Is(err, upgrade.ErrUpgradeFailed) {
+		t.Fatalf("WaitReady = %v, want upgrade.ErrUpgradeFailed", err)
+	}
+	if a.UpgradeGate().Ready() {
+		t.Fatal("UpgradeGate().Ready() must remain false after fatal upgrade failure")
+	}
+	snap := a.UpgradeGate().Snapshot()
+	if snap.Upgrading || !snap.Failed || snap.ErrorCode != upgrade.ErrorCodeUpgradeFailed {
+		t.Fatalf("unexpected failed gate snapshot: %+v", snap)
+	}
+	if snap.SubStage != "对齐归档索引版本 (3/5)" {
+		t.Fatalf("expected failed subStage '对齐归档索引版本 (3/5)', got %q", snap.SubStage)
+	}
+
+	// Deferred schedulers must NOT start on a failed upgrade.
+	time.Sleep(50 * time.Millisecond)
+	if a.bangumi.BackgroundLoopsStarted() || a.pipelines.SchedulerStarted() {
+		t.Fatalf("deferred schedulers started despite upgrade failure: bangumi=%v pipeline=%v",
+			a.bangumi.BackgroundLoopsStarted(), a.pipelines.SchedulerStarted())
+	}
+
+	origin := "http://" + a.ListenAddr()
+	// /health & /api/maintenance/status must report failed=true, errorCode=UPGRADE_FAILED, zero path/SQL leak.
+	for _, ep := range []string{"/health", "/api/maintenance/status"} {
+		resp, err := http.Get(origin + ep)
+		if err != nil {
+			t.Fatalf("GET %s: %v", ep, err)
+		}
+		rawBytes, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		raw := string(rawBytes)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", ep, resp.StatusCode, raw)
+		}
+		if strings.Contains(raw, "/var/private") || strings.Contains(raw, "UPDATE zip_indexes") {
+			t.Fatalf("GET %s leaked internal failure detail: %s", ep, raw)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rawBytes, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload["upgrading"] != false || payload["failed"] != true || payload["errorCode"] != "UPGRADE_FAILED" {
+			t.Fatalf("GET %s unexpected payload: %+v", ep, payload)
+		}
+	}
+
+	// Browser HTML returns 503 red failure card with NO <meta http-equiv="refresh">.
+	htmlReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/", nil)
+	htmlReq.Header.Set("Accept", "text/html")
+	htmlResp, err := http.DefaultClient.Do(htmlReq)
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	htmlBytes, _ := io.ReadAll(htmlResp.Body)
+	htmlResp.Body.Close()
+	htmlBody := string(htmlBytes)
+	if htmlResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET / status=%d, want 503", htmlResp.StatusCode)
+	}
+	if strings.Contains(strings.ToLower(htmlBody), `http-equiv="refresh"`) {
+		t.Fatal("failed maintenance page must not include <meta http-equiv=\"refresh\">")
+	}
+	if !strings.Contains(htmlBody, `card is-failed`) || !strings.Contains(htmlBody, `UPGRADE_FAILED`) || !strings.Contains(htmlBody, `ma-auth-form`) {
+		t.Fatalf("failed maintenance HTML missing red-card / diagnostics form elements")
+	}
+
+	// Admin POST /admin/api/diagnostics/export succeeds and contains sanitized failure details.
+	postReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, origin+"/admin/api/diagnostics/export",
+		bytes.NewBufferString(`{"username":"failadmin","password":"FailAdminPass123!"}`))
+	postReq.Header.Set("Content-Type", "application/json")
+	postResp, err := http.DefaultClient.Do(postReq)
+	if err != nil {
+		t.Fatalf("POST /admin/api/diagnostics/export: %v", err)
+	}
+	diagBytes, _ := io.ReadAll(postResp.Body)
+	postResp.Body.Close()
+	diagBody := string(diagBytes)
+	if postResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /admin/api/diagnostics/export status=%d body=%s", postResp.StatusCode, diagBody)
+	}
+	for _, want := range []string{"## Startup Upgrade Gate", "failed=true", "errorCode=UPGRADE_FAILED", "upgrade_failed", "[redacted-path]"} {
+		if !strings.Contains(diagBody, want) {
+			t.Fatalf("exported diagnostics missing %q:\n%s", want, diagBody)
+		}
+	}
+	if strings.Contains(diagBody, "/var/private/secret/fake-komga-115.db") {
+		t.Fatalf("exported diagnostics leaked raw path:\n%s", diagBody)
 	}
 }

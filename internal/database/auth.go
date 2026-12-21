@@ -68,6 +68,223 @@ func (s *Store) HasAdmin(ctx context.Context) (bool, error) {
 	return err == nil, err
 }
 
+// HasAdminReadOnly checks whether an administrator account exists using the
+// isolated read-only auth handle so maintenance-gate requests never contend
+// with an active write transaction. INVARIANT(§2.9)
+func (s *Store) HasAdminReadOnly(ctx context.Context) (bool, error) {
+	roDB, err := s.ReadOnlyAuthDB()
+	if err != nil {
+		return false, err
+	}
+	var exists int
+	err = roDB.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id=? AND role='admin'`, PrimaryAdminUserID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = roDB.QueryRowContext(ctx, `SELECT 1 FROM auth_admin WHERE id=1`).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+	}
+	return err == nil, err
+}
+
+// LookupSessionUserReadOnly validates an auth_sessions tokenHash against users
+// via the isolated read-only SQLite pool without executing any UPDATE/DELETE
+// (never bumps last_seen_at or prunes expired rows). INVARIANT(§2.9)
+func (s *Store) LookupSessionUserReadOnly(ctx context.Context, tokenHash string) (User, bool, error) {
+	tokenHash = strings.TrimSpace(tokenHash)
+	if tokenHash == "" {
+		return User{}, false, nil
+	}
+	roDB, err := s.ReadOnlyAuthDB()
+	if err != nil {
+		return User{}, false, err
+	}
+	var (
+		expiresAt    string
+		u            User
+		enabledInt   int
+		allLibsInt   int
+		allowNSFWInt int
+		showNSFWInt  int
+	)
+	err = roDB.QueryRowContext(ctx, `
+SELECT s.expires_at,
+       u.id, u.username, u.role, u.enabled, u.all_libraries, u.allow_nsfw, u.show_nsfw, u.created_at, u.updated_at
+FROM auth_sessions s
+INNER JOIN users u ON u.id = s.user_id
+WHERE s.token_hash = ?`, tokenHash).Scan(
+		&expiresAt,
+		&u.ID, &u.Username, &u.Role, &enabledInt, &allLibsInt, &allowNSFWInt, &showNSFWInt,
+		&u.CreatedAt, &u.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return User{}, false, nil
+	}
+	if err != nil {
+		return User{}, false, err
+	}
+	u.Enabled = enabledInt != 0
+	if !u.Enabled {
+		return User{}, false, nil
+	}
+	if expiresAt != PermanentSessionExpiresAt {
+		parsed, parseErr := time.Parse(time.RFC3339Nano, expiresAt)
+		if parseErr != nil || !parsed.After(time.Now().UTC()) {
+			return User{}, false, nil
+		}
+	}
+	u.AllLibraries = allLibsInt != 0 || u.IsAdmin()
+	u.AllowNSFW = allowNSFWInt != 0 || u.IsAdmin()
+	u.ShowNSFW = showNSFWInt != 0 && u.AllowNSFW
+	u.AllowedLibraryIDs = []string{}
+	u.HiddenLibraryIDs = []string{}
+	return u, true, nil
+}
+
+// ValidateSessionUserReadOnly hashes rawToken and verifies it via LookupSessionUserReadOnly
+// with strictly zero SQLite write operations. INVARIANT(§2.9)
+func (s *Store) ValidateSessionUserReadOnly(ctx context.Context, rawToken string) (User, bool, error) {
+	rawToken = strings.TrimSpace(rawToken)
+	if rawToken == "" {
+		return User{}, false, nil
+	}
+	return s.LookupSessionUserReadOnly(ctx, sha256Hex(rawToken))
+}
+
+// LookupAPIKeyUserReadOnly validates an API key against users via the isolated
+// read-only SQLite pool without updating last_used_at. INVARIANT(§2.9)
+func (s *Store) LookupAPIKeyUserReadOnly(ctx context.Context, rawKey string) (User, bool, error) {
+	rawKey = strings.TrimSpace(rawKey)
+	if rawKey == "" {
+		return User{}, false, nil
+	}
+	roDB, err := s.ReadOnlyAuthDB()
+	if err != nil {
+		return User{}, false, err
+	}
+	var (
+		u            User
+		enabledInt   int
+		allLibsInt   int
+		allowNSFWInt int
+		showNSFWInt  int
+	)
+	err = roDB.QueryRowContext(ctx, `
+SELECT u.id, u.username, u.role, u.enabled, u.all_libraries, u.allow_nsfw, u.show_nsfw, u.created_at, u.updated_at
+FROM auth_api_keys k
+INNER JOIN users u ON u.id = k.user_id
+WHERE k.key_hash = ?`, sha256Hex(rawKey)).Scan(
+		&u.ID, &u.Username, &u.Role, &enabledInt, &allLibsInt, &allowNSFWInt, &showNSFWInt,
+		&u.CreatedAt, &u.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return User{}, false, nil
+	}
+	if err != nil {
+		return User{}, false, err
+	}
+	u.Enabled = enabledInt != 0
+	if !u.Enabled {
+		return User{}, false, nil
+	}
+	u.AllLibraries = allLibsInt != 0 || u.IsAdmin()
+	u.AllowNSFW = allowNSFWInt != 0 || u.IsAdmin()
+	u.ShowNSFW = showNSFWInt != 0 && u.AllowNSFW
+	u.AllowedLibraryIDs = []string{}
+	u.HiddenLibraryIDs = []string{}
+	return u, true, nil
+}
+
+// LookupUserByUsernameReadOnly queries users by username via the isolated
+// read-only SQLite pool with zero write-lock contention. INVARIANT(§2.9)
+func (s *Store) LookupUserByUsernameReadOnly(ctx context.Context, username string) (User, string, error) {
+	roDB, err := s.ReadOnlyAuthDB()
+	if err != nil {
+		return User{}, "", err
+	}
+	var (
+		u            User
+		passwordHash string
+		enabledInt   int
+		allLibsInt   int
+		allowNSFWInt int
+		showNSFWInt  int
+	)
+	err = roDB.QueryRowContext(ctx, `
+SELECT id, username, password_hash, role, enabled, all_libraries, allow_nsfw, show_nsfw, created_at, updated_at
+FROM users
+WHERE username = ? COLLATE NOCASE`, strings.TrimSpace(username)).Scan(
+		&u.ID, &u.Username, &passwordHash, &u.Role, &enabledInt, &allLibsInt, &allowNSFWInt, &showNSFWInt,
+		&u.CreatedAt, &u.UpdatedAt,
+	)
+	if err != nil {
+		return User{}, "", err
+	}
+	u.Enabled = enabledInt != 0
+	u.AllLibraries = allLibsInt != 0 || u.IsAdmin()
+	u.AllowNSFW = allowNSFWInt != 0 || u.IsAdmin()
+	u.ShowNSFW = showNSFWInt != 0 && u.AllowNSFW
+	u.AllowedLibraryIDs = []string{}
+	u.HiddenLibraryIDs = []string{}
+	return u, passwordHash, nil
+}
+
+// VerifyUserPasswordReadOnly authenticates username+password via the isolated
+// read-only SQLite pool and the bounded argonSem concurrency cap without
+// executing any SQLite write transactions. INVARIANT(§2.9)
+func (s *Store) VerifyUserPasswordReadOnly(ctx context.Context, username, password string) (User, bool, error) {
+	username = strings.TrimSpace(username)
+	if username == "" || password == "" {
+		return User{}, false, nil
+	}
+	user, storedHash, err := s.LookupUserByUsernameReadOnly(ctx, username)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, _ = verifyPasswordCtx(ctx, password, dummyArgonHash)
+		return User{}, false, nil
+	}
+	if err != nil {
+		return User{}, false, err
+	}
+	if !user.Enabled {
+		_, _ = verifyPasswordCtx(ctx, password, dummyArgonHash)
+		return User{}, false, nil
+	}
+	cacheKey := basicCacheKey(user.ID+":"+user.Username, password, storedHash)
+	if s.checkBasicAuthCache(cacheKey) {
+		return user, true, nil
+	}
+	epoch := s.currentBasicAuthEpoch()
+	flightKey := fmt.Sprintf("%d:%s", epoch, cacheKey)
+	ch := s.basicAuthFlight.DoChan(flightKey, func() (any, error) {
+		if s.checkBasicAuthCache(cacheKey) {
+			return true, nil
+		}
+		flightCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		ok, vErr := verifyPasswordCtx(flightCtx, password, storedHash)
+		if vErr != nil {
+			return false, vErr
+		}
+		if ok {
+			s.putBasicAuthCacheIfEpoch(cacheKey, epoch)
+		}
+		return ok, nil
+	})
+	select {
+	case <-ctx.Done():
+		return User{}, false, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return User{}, false, res.Err
+		}
+		ok, _ := res.Val.(bool)
+		if !ok {
+			return User{}, false, nil
+		}
+		return user, true, nil
+	}
+}
+
 func (s *Store) Admin(ctx context.Context) (AdminUser, bool, error) {
 	var user AdminUser
 	err := s.db.QueryRowContext(ctx,

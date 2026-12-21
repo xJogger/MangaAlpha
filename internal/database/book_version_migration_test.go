@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -420,6 +422,51 @@ WHERE ubs.source_book_id IN (?,?)
 				if !strings.Contains(plan, want) {
 					t.Fatalf("%s plan missing %q:\n%s", tc.name, want, plan)
 				}
+			}
+		})
+	}
+	// Verify all 5 countBookDerivedVersionRows queries use covering indexes only
+	// (zip_indexes strictly via idx_zip_indexes_summary, books EPUB via partial index).
+	countChecks := []planCheck{
+		{
+			name:        "count_series_thumbnails_covering",
+			query:       `SELECT COUNT(*) FROM series_thumbnails`,
+			mustContain: []string{"USING COVERING INDEX"},
+		},
+		{
+			name:        "count_book_thumbnails_covering",
+			query:       `SELECT COUNT(*) FROM book_thumbnails`,
+			mustContain: []string{"USING COVERING INDEX"},
+		},
+		{
+			name:        "count_zip_indexes_summary_covering",
+			query:       `SELECT COUNT(*) FROM zip_indexes INDEXED BY idx_zip_indexes_summary`,
+			mustContain: []string{"USING COVERING INDEX"},
+		},
+		{
+			name:        "count_book_metadata_covering",
+			query:       `SELECT COUNT(*) FROM book_metadata`,
+			mustContain: []string{"USING COVERING INDEX"},
+		},
+		{
+			name:        "count_books_epub_partial_covering",
+			query:       `SELECT COUNT(*) FROM books INDEXED BY idx_books_epub_state_nonempty WHERE epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>''`,
+			mustContain: []string{"USING INDEX idx_books_epub_state_nonempty"},
+		},
+	}
+	for _, tc := range countChecks {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, planRows := explainRowsR1A(t, store, tc.query, tc.args...)
+			if strings.Contains(strings.ToUpper(plan), "TEMP B-TREE") {
+				t.Fatalf("%s used TEMP B-TREE:\n%s", tc.name, plan)
+			}
+			for _, want := range tc.mustContain {
+				if !strings.Contains(plan, want) {
+					t.Fatalf("%s plan missing %q:\n%s", tc.name, want, plan)
+				}
+			}
+			if violations := testsqlplan.Analyze(tc.query, planRows, mainDBPlanGateConfig()); len(violations) > 0 {
+				t.Fatalf("%s violated testsqlplan: %v", tc.name, violations)
 			}
 		})
 	}
@@ -1061,4 +1108,169 @@ WHERE b.library_id=? AND b.name='2.epub'`, unionLib.ID).Scan(&epubZipCount); err
 	if epubZipCount != 0 {
 		t.Fatalf("EPUB zip_indexes must not be copied across replicas, got %d", epubZipCount)
 	}
+}
+
+func TestRunBookVersionV2UpgradeRealRowProgressAndSubStages(t *testing.T) {
+	ctx := t.Context()
+	prevChunk := bookVersionMigrationChunkSize
+	bookVersionMigrationChunkSize = 2
+	t.Cleanup(func() { bookVersionMigrationChunkSize = prevChunk })
+
+	dbPath := filepath.Join(t.TempDir(), "real-progress.db")
+	seed, err := OpenWithOptions(dbPath, OpenOptions{FTSStartDelay: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.UpsertLibrary(ctx, Library{
+		ID: "l_prog", Name: "ProgLib", ProviderType: ProviderLocal, RootCID: "local:/prog", RootPath: "/prog", Enabled: true,
+	}); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	const ts = "2025-05-01T00:00:00.000Z"
+	// Seed 3 series_thumbnails + 4 book_thumbnails + 5 zip_indexes + 3 book_metadata + 3 epub books = 18 rows.
+	for i := 1; i <= 5; i++ {
+		sid := fmt.Sprintf("s_p%d", i)
+		bid := fmt.Sprintf("b_p%d", i)
+		if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,?,1,?,?,'s')`,
+			sid, fmt.Sprintf("0123456789PS%d", i), "l_prog", fmt.Sprintf("c%d", i), fmt.Sprintf("Prog %d", i), fmt.Sprintf("prog-%d", i), ts, ts); err != nil {
+			_ = seed.Close()
+			t.Fatal(err)
+		}
+		epubLayout, epubVer, dirHint := "", "", ""
+		name := fmt.Sprintf("%d.cbz", i)
+		if i <= 3 {
+			name = fmt.Sprintf("%d.epub", i)
+			epubLayout = "comic"
+			epubVer = fmt.Sprintf("local:/prog/%d.epub:epub:4096:s%d:2024-05-01T12:34:56.789123456Z", i, i)
+			dirHint = "rtl"
+		}
+		if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_modified_at,number_sort,created_at,updated_at,seen_scan_id,epub_layout,epub_layout_version,reading_dir_hint)
+VALUES(?,?,?,?,?,?,?,4096,'',?,'2024-05-01T12:34:56.789Z',1,?,?,'s',?,?,?)`,
+			bid, fmt.Sprintf("0123456789PB%d", i), sid, "l_prog",
+			fmt.Sprintf("local:/prog/%s", name), fmt.Sprintf("c%d", i), name, fmt.Sprintf("s%d", i),
+			ts, ts, epubLayout, epubVer, dirHint); err != nil {
+			_ = seed.Close()
+			t.Fatal(err)
+		}
+		if i <= 3 {
+			if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO series_thumbnails(series_id,source_book_id,source_version,path,media_type,width,height,size,created_at,updated_at)
+VALUES(?,?,?,'st.jpg','image/jpeg',100,150,512,?,?)`,
+				sid, bid, fmt.Sprintf("local:/prog/%s:zip:4096:s%d:2024-05-01T12:34:56.789123456Z", name, i), ts, ts); err != nil {
+				_ = seed.Close()
+				t.Fatal(err)
+			}
+		}
+		if i <= 4 {
+			if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO book_thumbnails(book_id,source_version,path,media_type,width,height,size,created_at,updated_at)
+VALUES(?,?,'bt.jpg','image/jpeg',100,150,512,?,?)`,
+				bid, fmt.Sprintf("local:/prog/%s:zip:4096:s%d:2024-05-01T12:34:56.789123456Z", name, i), ts, ts); err != nil {
+				_ = seed.Close()
+				t.Fatal(err)
+			}
+		}
+		if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at)
+VALUES(?,?,10,'[]',?,?)`,
+			bid, fmt.Sprintf("local:/prog/%s:zip:4096:s%d:2024-05-01T12:34:56.789123456Z", name, i), ts, ts); err != nil {
+			_ = seed.Close()
+			t.Fatal(err)
+		}
+		if i <= 3 {
+			if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO book_metadata(book_id,title,comicinfo_version,comicinfo_status,updated_at)
+VALUES(?,?,?,'parsed',?)`,
+				bid, fmt.Sprintf("Vol %d", i), fmt.Sprintf("local:/prog/%s:zip:4096:s%d:2024-05-01T12:34:56.789123456Z", name, i), ts); err != nil {
+				_ = seed.Close()
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := seed.DrainSearchFTSDirty(ctx); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if _, err := seed.DB().ExecContext(ctx, `DELETE FROM settings WHERE key=?`, bookVersionV2SettingKey); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct progress callback verification: multi-chunk monotonic progress across all 5 Chinese sub-stages.
+	store, err := OpenWithOptions(dbPath, OpenOptions{
+		FTSStartDelay:      time.Hour,
+		DeferUpgradeToGate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	expectedTotal := int64(3 + 4 + 5 + 3 + 3) // 18 rows
+	gotCount, err := store.countBookDerivedVersionRows(ctx)
+	if err != nil || gotCount != expectedTotal {
+		t.Fatalf("countBookDerivedVersionRows = (%d, %v), want (%d, nil)", gotCount, err, expectedTotal)
+	}
+
+	type progressEvent struct {
+		subStage  string
+		processed int64
+	}
+	var events []progressEvent
+	if err := store.runBookVersionV2UpgradeWithProgress(ctx, nil, func(subStage string, processed int64) {
+		events = append(events, progressEvent{subStage: subStage, processed: processed})
+	}); err != nil {
+		t.Fatalf("runBookVersionV2UpgradeWithProgress: %v", err)
+	}
+
+	if len(events) < 10 {
+		t.Fatalf("expected multi-chunk progress callbacks (>=10 with chunkSize=2 over 18 rows), got %d: %+v", len(events), events)
+	}
+	var seenStages []string
+	var prev int64 = -1
+	for _, ev := range events {
+		if ev.processed < prev {
+			t.Fatalf("progress regressed from %d to %d at %q", prev, ev.processed, ev.subStage)
+		}
+		prev = ev.processed
+		if len(seenStages) == 0 || seenStages[len(seenStages)-1] != ev.subStage {
+			seenStages = append(seenStages, ev.subStage)
+		}
+	}
+	if prev != expectedTotal {
+		t.Fatalf("final processed rows = %d, want %d", prev, expectedTotal)
+	}
+	wantStages := []string{
+		subStageAlignSeriesThumbnails,
+		subStageAlignBookThumbnails,
+		subStageAlignZipIndexes,
+		subStageAlignBookMetadata,
+		subStageAlignEPUBLayout,
+	}
+	if !slices.Equal(seenStages, wantStages) {
+		t.Fatalf("seen sub-stages = %v, want %v", seenStages, wantStages)
+	}
+
+	// 2. Full RunStartupUpgrade(ctx, gate) reports real rowsTotal == 18 (NOT 1).
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM settings WHERE key=?`, bookVersionV2SettingKey); err != nil {
+		t.Fatal(err)
+	}
+	gate := upgrade.NewGate(nil)
+	gate.BeginUpgrade()
+	if err := store.RunStartupUpgrade(ctx, gate); err != nil {
+		t.Fatalf("RunStartupUpgrade: %v", err)
+	}
+	snap := gate.Snapshot()
+	if snap.RowsTotal != expectedTotal || snap.RowsDone != expectedTotal {
+		t.Fatalf("gate snapshot after Path 3 RunStartupUpgrade = rows %d/%d, want %d/%d",
+			snap.RowsDone, snap.RowsTotal, expectedTotal, expectedTotal)
+	}
+	gate.MarkReady()
 }

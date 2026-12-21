@@ -65,6 +65,10 @@ type Store struct {
 	downloadClosed        bool
 	downloadWorkerRunning bool
 	downloadWG            sync.WaitGroup
+
+	roAuthMu     sync.Mutex
+	roAuthDB     *sql.DB
+	roAuthClosed bool
 }
 
 const (
@@ -406,6 +410,37 @@ func (s *Store) StartSearchFTSWorker(delay time.Duration) {
 	}()
 }
 
+// ReadOnlyAuthDB returns a dedicated read-only SQLite connection pool
+// (mode=ro, query_only=1, busy_timeout=1500) isolated from Store.db so
+// maintenance/failure-state administrator authentication and diagnostics export
+// never block on an active BEGIN IMMEDIATE upgrade write transaction in WAL
+// mode. In-memory test databases safely fall back to s.db. INVARIANT(§2.9)
+func (s *Store) ReadOnlyAuthDB() (*sql.DB, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("database store is not open")
+	}
+	if isInMemorySQLitePath(s.path) {
+		return s.db, nil
+	}
+	s.roAuthMu.Lock()
+	defer s.roAuthMu.Unlock()
+	if s.roAuthClosed {
+		return nil, errors.New("database store is closed")
+	}
+	if s.roAuthDB != nil {
+		return s.roAuthDB, nil
+	}
+	dsn := SQLiteFileURI(s.path, "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(1500)")
+	roDB, err := openDatabaseSQLite(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open read-only auth sqlite: %w", err)
+	}
+	roDB.SetMaxOpenConns(2)
+	roDB.SetMaxIdleConns(1)
+	s.roAuthDB = roDB
+	return roDB, nil
+}
+
 func (s *Store) Close() error {
 	s.stopDownloadStatsWorker()
 	if s.ftsStopCancel != nil {
@@ -413,7 +448,15 @@ func (s *Store) Close() error {
 	}
 	s.upgradeWG.Wait()
 	s.ftsWG.Wait()
-	return s.db.Close()
+	var roErr error
+	s.roAuthMu.Lock()
+	s.roAuthClosed = true
+	if s.roAuthDB != nil {
+		roErr = s.roAuthDB.Close()
+		s.roAuthDB = nil
+	}
+	s.roAuthMu.Unlock()
+	return errors.Join(roErr, s.db.Close())
 }
 func (s *Store) DB() *sql.DB { return s.db }
 
