@@ -796,13 +796,12 @@ ON CONFLICT(book_id) DO UPDATE SET
 		},
 		{
 			"union-sync-covering",
-			`SELECT ub.id, ub.file_id, ub.name, ub.size, ub.sha1, ub.file_modified_at, ubs.source_book_id, z.page_count, z.index_duration_ns, z.created_at, z.updated_at
-FROM books ub INDEXED BY idx_books_library_size
+			`SELECT ub.id, ub.file_id, ub.name, ub.size, ub.sha1, ub.file_modified_at, ubs.source_book_id, ubs.priority, z.page_count, z.index_duration_ns, z.created_at, z.updated_at
+FROM zip_indexes z INDEXED BY idx_zip_indexes_summary
+CROSS JOIN union_book_sources ubs INDEXED BY idx_union_book_sources_src ON ubs.source_book_id=z.book_id
+CROSS JOIN books ub ON ub.id=ubs.union_book_id
 LEFT JOIN zip_indexes uz INDEXED BY idx_zip_indexes_summary ON uz.book_id=ub.id
-CROSS JOIN union_book_sources ubs ON ubs.union_book_id=ub.id AND ubs.source_size=ub.size
-CROSS JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=ubs.source_book_id
-WHERE ub.library_id=? AND uz.book_id IS NULL
-ORDER BY ub.id ASC, ubs.priority ASC`,
+WHERE ub.library_id=? AND ubs.source_size=ub.size AND uz.book_id IS NULL`,
 			[]any{union},
 		},
 	} {
@@ -970,10 +969,11 @@ func perfPlanChecks(name string) []perfPlanCheck {
 		}
 	case "union-refresh-zip-indexes":
 		return []perfPlanCheck{
-			{"CROSS JOIN zip_indexes z", []string{"SEARCH ub USING INDEX idx_books_library_size (library_id=?)",
-				"SEARCH uz USING COVERING INDEX idx_zip_indexes_summary (book_id=?)",
-				"SEARCH ubs USING PRIMARY KEY (union_book_id=?)",
-				"SEARCH z USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
+			{"FROM zip_indexes z INDEXED BY idx_zip_indexes_summary", []string{
+				"SCAN z USING COVERING INDEX idx_zip_indexes_summary",
+				"SEARCH ubs USING INDEX idx_union_book_sources_src (source_book_id=?)",
+				"SEARCH ub USING INDEX sqlite_autoindex_books_1 (id=?)",
+				"SEARCH uz USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
 		}
 	case "continue-reading":
 		return []perfPlanCheck{
@@ -1241,10 +1241,15 @@ func perfCheckPlanShape(t *testing.T, name string, stmt perfPlanStatement, query
 				// The date index scan stops after satisfying the page limit.
 			case alias == "b" && (name == "books-all-updated" || name == "books-all-added") && strings.HasPrefix(step, "SCAN b USING INDEX idx_books_sort_"):
 				// Global book date-index scan stops after satisfying LIMIT/OFFSET.
+			case name == "union-refresh-zip-indexes" && alias == "z" && strings.Contains(step, " USING COVERING INDEX idx_zip_indexes_summary"):
+				// Union archive index sync drives from the compact covering summary index instead of scanning all union books.
 			default:
 				fail("unexpected base-table scan of " + alias)
 			}
 		}
+	}
+	if name == "union-refresh-zip-indexes" && strings.Contains(plan, "TEMP B-TREE") {
+		fail("union archive index reverse lookup must avoid TEMP B-TREE")
 	}
 	if (name == "books-single-updated" || name == "books-all-updated" || name == "books-all-added") &&
 		strings.Contains(query, "LIMIT ? OFFSET ?") && strings.Contains(plan, "TEMP B-TREE FOR ORDER BY") {
@@ -1264,11 +1269,7 @@ func perfCheckPlanShape(t *testing.T, name string, stmt perfPlanStatement, query
 
 	if strings.Contains(query, "CROSS JOIN zip_indexes z") {
 		remaining := plan
-		aliases := []string{"b", "z"}
-		if name == "union-refresh-zip-indexes" {
-			aliases = []string{"ub", "uz", "ubs", "z"}
-		}
-		for _, alias := range aliases {
+		for _, alias := range []string{"b", "z"} {
 			var found bool
 			_, remaining, found = strings.Cut(remaining, "SEARCH "+alias+" ")
 			if !found {
@@ -2032,18 +2033,20 @@ func explainRowsR1A(t *testing.T, store *Store, query string, args ...any) (stri
 }
 
 func TestMigrationAndSearchFTSUpgradeQueryPlans(t *testing.T) {
-	t.Parallel()
 	ctx := t.Context()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fts-upgrade-plan.db")
 
-	store := openR1AStore(t)
-	store.ftsStopCancel()
-	store.ftsWG.Wait()
+	seed, err := OpenWithOptions(dbPath, OpenOptions{FTSStartDelay: time.Hour, DeferFTSStart: true})
+	if err != nil {
+		t.Fatalf("Open seed store: %v", err)
+	}
 
 	// Seed a realistic catalog with series, books, metadata, taxonomies, and
 	// Unicode repair edge cases (Kangxi radical, halfwidth katakana, NFD kana)
 	// strictly WITHOUT running ANALYZE (zero sqlite_stat1).
 	for _, lib := range []string{"lib-a", "lib-b"} {
-		r1aLibrary(t, store, lib, true)
+		r1aLibrary(t, seed, lib, true)
 	}
 	for i := 1; i <= 24; i++ {
 		lib := "lib-a"
@@ -2060,46 +2063,54 @@ func TestMigrationAndSearchFTSUpgradeQueryPlans(t *testing.T) {
 		case 3:
 			name = "ホ\u3099シノカ\u3099クエン" // NFD voiced kana
 		}
-		insertCatalogSeries(t, store, lib, sid, name, make([]catalogBookTime, 3))
-		r1aExec(t, store, `
+		insertCatalogSeries(t, seed, lib, sid, name, make([]catalogBookTime, 3))
+		r1aExec(t, seed, `
 INSERT INTO series_metadata(series_id, title, publisher, alternate_titles_json, tags_json, genres_json, updated_at)
 VALUES(?, ?, '角川', '[{"label":"别名","title":"星际旅记"}]', '["科幻","冒险"]', '["奇幻"]', '2026-01-01T00:00:00Z')
 ON CONFLICT(series_id) DO UPDATE SET title=excluded.title, publisher=excluded.publisher`,
 			sid, name)
-		r1aExec(t, store, `INSERT OR IGNORE INTO series_tags(series_id, tag) VALUES(?, '科幻'), (?, '冒险')`, sid, sid)
-		r1aExec(t, store, `INSERT OR IGNORE INTO series_genres(series_id, genre) VALUES(?, '奇幻')`, sid)
-		r1aExec(t, store, `INSERT OR IGNORE INTO series_authors(series_id, name, role) VALUES(?, '白羽千秋', 'writer')`, sid)
-		r1aExec(t, store, `
+		r1aExec(t, seed, `INSERT OR IGNORE INTO series_tags(series_id, tag) VALUES(?, '科幻'), (?, '冒险')`, sid, sid)
+		r1aExec(t, seed, `INSERT OR IGNORE INTO series_genres(series_id, genre) VALUES(?, '奇幻')`, sid)
+		r1aExec(t, seed, `INSERT OR IGNORE INTO series_authors(series_id, name, role) VALUES(?, '白羽千秋', 'writer')`, sid)
+		r1aExec(t, seed, `
 INSERT INTO book_metadata(book_id, title, summary, tags_json, authors_json)
 SELECT id, name || ' 特装版', '合成卷目简介', '["单行本"]', '[{"name":"白羽千秋","role":"writer"}]'
 FROM books WHERE series_id=?`, sid)
 	}
-	requireNoPlannerStats(t, store)
+	requireNoPlannerStats(t, seed)
 
 	// Roll back FTS version markers in settings to "v3" so both full rebuild paths execute.
-	if err := store.SetSetting(ctx, searchFTSSeriesVersionKey, "v3"); err != nil {
+	if err := seed.SetSetting(ctx, searchFTSSeriesVersionKey, "v3"); err != nil {
+		_ = seed.Close()
 		t.Fatalf("set search_fts_series_version=v3: %v", err)
 	}
-	if err := store.SetSetting(ctx, searchFTSBooksVersionKey, "v3"); err != nil {
+	if err := seed.SetSetting(ctx, searchFTSBooksVersionKey, "v3"); err != nil {
+		_ = seed.Close()
 		t.Fatalf("set search_fts_books_version=v3: %v", err)
 	}
+	if err := seed.Close(); err != nil {
+		t.Fatalf("close seed store: %v", err)
+	}
 
-	// Instrument store.db via testsqlplan.WrapConnector (covers QueryContext, ExecContext,
-	// and PrepareContext -> StmtQueryContext / StmtExecContext).
-	tracker := testsqlplan.NewTracker(mainDBPlanGateConfig())
-	original := store.db
-	dsn := SQLiteFileURI(store.Path(), "_txlock=immediate&_pragma=busy_timeout(30000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16384)&_pragma=temp_store(MEMORY)")
-	traced := sql.OpenDB(testsqlplan.WrapConnector(original.Driver(), dsn, tracker))
-	traced.SetMaxOpenConns(4)
-	traced.SetMaxIdleConns(2)
-	t.Cleanup(func() {
-		store.db = original
-		_ = traced.Close()
-		tracker.Close()
+	// Instrument both resident Store.db connections AND ephemeral withHeavyTaskConn
+	// handles via SetTestSQLiteDriver(testsqlplan.Register()).
+	restoreDriver := SetTestSQLiteDriver(testsqlplan.Register())
+	t.Cleanup(restoreDriver)
+	cfg := mainDBPlanGateConfig()
+	cfg.DSNContains = dir
+	tracker := testsqlplan.NewSession(t, cfg)
+
+	store, err := OpenWithOptions(dbPath, OpenOptions{
+		FTSStartDelay:      time.Hour,
+		DeferUpgradeToGate: true,
+		DeferFTSStart:      true,
 	})
-	store.db = traced
+	if err != nil {
+		t.Fatalf("reopen traced store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
 
-	// 1. Trace rebuildSeriesFTS ("v3" -> currentSearchFTSVersion).
+	// 1. Trace rebuildSeriesFTS ("v3" -> currentSearchFTSVersion) via withHeavyTaskConn.
 	if err := store.rebuildSeriesFTS(ctx); err != nil {
 		t.Fatalf("rebuildSeriesFTS: %v", err)
 	}
@@ -2109,7 +2120,7 @@ FROM books WHERE series_id=?`, sid)
 		t.Fatalf("search_fts_series_version = %q (err=%v), want %q", gotSeriesVer, err, currentSearchFTSVersion)
 	}
 
-	// 2. Trace rebuildBooksFTS ("v3" -> currentSearchFTSVersion).
+	// 2. Trace rebuildBooksFTS ("v3" -> currentSearchFTSVersion) via withHeavyTaskConn.
 	if err := store.rebuildBooksFTS(ctx); err != nil {
 		t.Fatalf("rebuildBooksFTS: %v", err)
 	}
@@ -2119,20 +2130,26 @@ FROM books WHERE series_id=?`, sid)
 		t.Fatalf("search_fts_books_version = %q (err=%v), want %q", gotBooksVer, err, currentSearchFTSVersion)
 	}
 
-	// 3. Generate dirty updates and deletions via triggers on the untraced fixture handle,
+	// 3. Generate dirty updates and deletions via triggers on an untraced raw handle,
 	//    then trace syncDirtySearchFTSKind for both "s" (series) and "b" (books) including
 	//    prepared DELETE FROM *_search_fts / search_fts_dirty statements.
-	if _, err := original.ExecContext(ctx, `UPDATE series SET name = '一番星物语 修订版' WHERE id = 'fts-series-001'`); err != nil {
-		t.Fatalf("update series to dirty FTS: %v", err)
+	rawDB, err := sql.Open("sqlite", SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(30000)&_pragma=foreign_keys(1)"))
+	if err != nil {
+		t.Fatalf("open untraced raw sqlite: %v", err)
 	}
-	if _, err := original.ExecContext(ctx, `DELETE FROM series WHERE id = 'fts-series-024'`); err != nil {
-		t.Fatalf("delete series to dirty FTS: %v", err)
+	for _, stmt := range []string{
+		`UPDATE series SET name = '一番星物语 修订版' WHERE id = 'fts-series-001'`,
+		`DELETE FROM series WHERE id = 'fts-series-024'`,
+		`UPDATE books SET name = 'Vol 01 修订版.cbz' WHERE id = 'fts-series-002-book-a'`,
+		`DELETE FROM books WHERE id = 'fts-series-023-book-c'`,
+	} {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("dirty FTS setup %q: %v", stmt, err)
+		}
 	}
-	if _, err := original.ExecContext(ctx, `UPDATE books SET name = 'Vol 01 修订版.cbz' WHERE id = 'fts-series-002-book-a'`); err != nil {
-		t.Fatalf("update book to dirty FTS: %v", err)
-	}
-	if _, err := original.ExecContext(ctx, `DELETE FROM books WHERE id = 'fts-series-023-book-c'`); err != nil {
-		t.Fatalf("delete book to dirty FTS: %v", err)
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close untraced raw sqlite: %v", err)
 	}
 
 	ns, err := store.syncDirtySearchFTSKind(ctx, "s", searchFTSSeriesBatchSize)

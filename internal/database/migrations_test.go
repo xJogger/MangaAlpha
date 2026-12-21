@@ -2,7 +2,6 @@ package database
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -914,19 +913,7 @@ END;`); err != nil {
 		t.Fatalf("backfillLegacyMatchOrigin attempted a write on read-only DB after marker was set: %v", err)
 	}
 
-	// Verify helper handles restore failure gracefully by reopening cleanly.
-	closedDB, err := sql.Open("sqlite", SQLiteFileURI(path, "_pragma=cache_size(-16384)"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = closedDB.Close()
-	recovered, err := restoreMigrationCacheSize(closedDB, SQLiteFileURI(path, "_pragma=cache_size(-16384)"))
-	if err != nil {
-		t.Fatalf("restoreMigrationCacheSize fallback reopen failed: %v", err)
-	}
-	defer recovered.Close()
-	var recoveredCache int
-	if err := recovered.QueryRowContext(context.Background(), "PRAGMA cache_size").Scan(&recoveredCache); err != nil || recoveredCache != defaultSQLiteCacheSizeKB {
-		t.Fatalf("recovered PRAGMA cache_size = %d, err = %v", recoveredCache, err)
-	}
+	// Verify resident Store.db pooled connections stay locked at defaultSQLiteCacheSizeKB
+	// because Open runs schema/migrations on an isolated ephemeral heavy-task DB.
+	assertAllPooledConnectionsDefaultCacheSize(t, ctx, reopened)
 }

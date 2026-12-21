@@ -819,3 +819,246 @@ VALUES('b_lo','local:C:\Lo\1.cbz:zip:4096:shlo:2024-05-01T12:34:56.789999999Z',1
 		}
 	})
 }
+
+func TestRunBookVersionV2UpgradeZeroUpdatesForAlignedAndWholeSecondZipIndexes(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("all_aligned_and_whole_second_triggers_zero_zip_updates", func(t *testing.T) {
+		store, err := Open(filepath.Join(t.TempDir(), "zero-updates.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		if err := store.UpsertLibrary(ctx, Library{
+			ID: "l_115", Name: "Cloud115", ProviderType: Provider115, RootCID: "115:root", Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		const ts = "2025-05-01T00:00:00.000Z"
+		bigPayload := `["` + strings.Repeat("p", 32<<10) + `"]`
+		if _, err := store.DB().ExecContext(ctx, `
+CREATE TABLE _zip_update_log (book_id TEXT NOT NULL);
+CREATE TRIGGER trg_test_zip_update_log AFTER UPDATE ON zip_indexes BEGIN
+  INSERT INTO _zip_update_log(book_id) VALUES(NEW.book_id);
+END;
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s1','0123456789ZS1','l_115','c1','WholeSec','wholesec',3,?,?,'s');
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_modified_at,number_sort,created_at,updated_at,seen_scan_id) VALUES
+  ('b_sec', '0123456789ZB1','s1','l_115','115:f1','c1','01.cbz',4096,'','sha1a','2024-05-01T12:34:56.000Z',1,?,?,'s'),
+  ('b_ms',  '0123456789ZB2','s1','l_115','115:f2','c1','02.cbz',4096,'','sha1b','2024-05-01T12:34:56.789Z',2,?,?,'s'),
+  ('b_rep', '0123456789ZB3','s1','l_115','115:f3','c1','03.cbz',4096,'','sha1c','2024-06-01T00:00:00.000Z',3,?,?,'s');
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at) VALUES
+  ('b_sec', '115:f1:zip:4096:sha1a:2024-05-01T12:34:56Z',     10, ?, ?, ?),
+  ('b_ms',  '115:f2:zip:4096:sha1b:2024-05-01T12:34:56.789Z', 12, ?, ?, ?),
+  ('b_rep', '115:f3:zip:4096:sha1c:2024-04-01T00:00:00Z',     14, ?, ?, ?);
+DELETE FROM settings WHERE key = ?;
+`, ts, ts, ts, ts, ts, ts, ts, ts, bigPayload, ts, ts, bigPayload, ts, ts, bigPayload, ts, ts, bookVersionV2SettingKey); err != nil {
+			t.Fatalf("seed zero-update fixture: %v", err)
+		}
+
+		if err := store.runBookVersionV2Upgrade(ctx, nil); err != nil {
+			t.Fatalf("runBookVersionV2Upgrade: %v", err)
+		}
+
+		var updatedCount int
+		if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM _zip_update_log`).Scan(&updatedCount); err != nil {
+			t.Fatal(err)
+		}
+		if updatedCount != 0 {
+			t.Fatalf("expected 0 zip_indexes UPDATEs for whole-second and already-aligned rows, got %d", updatedCount)
+		}
+		var bulkMode int
+		if err := store.DB().QueryRowContext(ctx, `SELECT bulk_mode FROM shelf_revision WHERE id=1`).Scan(&bulkMode); err != nil || bulkMode != 0 {
+			t.Fatalf("shelf_revision.bulk_mode = %d (err=%v), want 0", bulkMode, err)
+		}
+		assertAllPooledConnectionsDefaultCacheSize(t, ctx, store)
+	})
+
+	t.Run("mixed_updates_only_subms_and_abnormal_rows", func(t *testing.T) {
+		store, err := Open(filepath.Join(t.TempDir(), "mixed-updates.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		if err := store.UpsertLibrary(ctx, Library{
+			ID: "l_loc", Name: "LocalLib", ProviderType: ProviderLocal, RootCID: "local:/manga", RootPath: "/manga", Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		const ts = "2025-05-01T00:00:00.000Z"
+		if _, err := store.DB().ExecContext(ctx, `
+CREATE TABLE _zip_update_log (book_id TEXT NOT NULL);
+CREATE TRIGGER trg_test_zip_update_log AFTER UPDATE ON zip_indexes BEGIN
+  INSERT INTO _zip_update_log(book_id) VALUES(NEW.book_id);
+END;
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s1','0123456789MS1','l_loc','c1','Mixed','mixed',4,?,?,'s');
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_modified_at,number_sort,created_at,updated_at,seen_scan_id) VALUES
+  ('b_sec',   '0123456789MB1','s1','l_loc','local:/manga/1.cbz','c1','1.cbz',4096,'','s1','2024-05-01T12:34:56.000Z',1,?,?,'s'),
+  ('b_align', '0123456789MB2','s1','l_loc','local:/manga/2.cbz','c1','2.cbz',4096,'','s2','2024-05-01T12:34:56.789Z',2,?,?,'s'),
+  ('b_nano',  '0123456789MB3','s1','l_loc','local:/manga/3.cbz','c1','3.cbz',4096,'','s3','2024-05-01T12:34:56.789Z',3,?,?,'s'),
+  ('b_epoch', '0123456789MB4','s1','l_loc','local:/manga/4.cbz','c1','4.cbz',4096,'','s4',NULL,                      4,?,?,'s');
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at) VALUES
+  ('b_sec',   'local:/manga/1.cbz:zip:4096:s1:2024-05-01T12:34:56Z',          10,'[]',?,?),
+  ('b_align', 'local:/manga/2.cbz:zip:4096:s2:2024-05-01T12:34:56.789Z',      10,'[]',?,?),
+  ('b_nano',  'local:/manga/3.cbz:zip:4096:s3:2024-05-01T12:34:56.789123456Z',10,'[]',?,?),
+  ('b_epoch', 'local:/manga/4.cbz:zip:4096:s4:1970-01-01T00:00:00Z',          10,'[]',?,?);
+DELETE FROM settings WHERE key = ?;
+`, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, bookVersionV2SettingKey); err != nil {
+			t.Fatalf("seed mixed fixture: %v", err)
+		}
+
+		if err := store.runBookVersionV2Upgrade(ctx, nil); err != nil {
+			t.Fatalf("runBookVersionV2Upgrade: %v", err)
+		}
+
+		rows, err := store.DB().QueryContext(ctx, `SELECT book_id FROM _zip_update_log ORDER BY book_id ASC`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var updated []string
+		for rows.Next() {
+			var bid string
+			if err := rows.Scan(&bid); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			updated = append(updated, bid)
+		}
+		rows.Close()
+
+		wantUpdated := []string{"b_epoch", "b_nano"}
+		if strings.Join(updated, ",") != strings.Join(wantUpdated, ",") {
+			t.Fatalf("updated zip_indexes book_ids = %v, want %v (whole-second/aligned rows must trigger 0 UPDATEs)", updated, wantUpdated)
+		}
+
+		var gotNano, gotEpoch string
+		if err := store.DB().QueryRowContext(ctx, `SELECT version FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id='b_nano'`).Scan(&gotNano); err != nil {
+			t.Fatal(err)
+		}
+		if gotNano != "local:/manga/3.cbz:zip:4096:s3:2024-05-01T12:34:56.789Z" {
+			t.Fatalf("migrated b_nano version = %q", gotNano)
+		}
+		if err := store.DB().QueryRowContext(ctx, `SELECT version FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id='b_epoch'`).Scan(&gotEpoch); err != nil {
+			t.Fatal(err)
+		}
+		if gotEpoch != "local:/manga/4.cbz:zip:4096:s4:" {
+			t.Fatalf("migrated b_epoch version = %q", gotEpoch)
+		}
+		assertAllPooledConnectionsDefaultCacheSize(t, ctx, store)
+	})
+}
+
+func TestSyncUnionZipIndexesReverseLookupQueryPlanAndPriority(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "union-zip-rev.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, lib := range []Library{
+		{ID: "l_top", Name: "Top", ProviderType: ProviderLocal, RootCID: "local:/top", RootPath: "/top", Enabled: true},
+		{ID: "l_bot", Name: "Bot", ProviderType: ProviderLocal, RootCID: "local:/bot", RootPath: "/bot", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const ts = "2025-05-01T00:00:00.000Z"
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+  ('s_top','0123456789UT1','l_top','ct','Shared','shared',2,?,?,'s'),
+  ('s_bot','0123456789UB1','l_bot','cb','Shared','shared',2,?,?,'s');
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_modified_at,number_sort,created_at,updated_at,seen_scan_id) VALUES
+  ('b_top_cbz', '0123456789T01','s_top','l_top','local:/top/1.cbz', 'ct','1.cbz', 4096,'','sh1','2024-05-01T00:00:00.000Z',1,?,?,'s'),
+  ('b_top_epub','0123456789T02','s_top','l_top','local:/top/2.epub','ct','2.epub',4096,'','sh2','2024-05-01T00:00:00.000Z',2,?,?,'s'),
+  ('b_bot_cbz', '0123456789B01','s_bot','l_bot','local:/bot/1.cbz', 'cb','1.cbz', 4096,'','sh1','2024-05-01T00:00:00.000Z',1,?,?,'s'),
+  ('b_bot_epub','0123456789B02','s_bot','l_bot','local:/bot/2.epub','cb','2.epub',4096,'','sh2','2024-05-01T00:00:00.000Z',2,?,?,'s');
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at) VALUES
+  ('b_top_cbz', 'local:/top/1.cbz:zip:4096:sh1:2024-05-01T00:00:00Z',  11,'["top"]',?,?),
+  ('b_bot_cbz', 'local:/bot/1.cbz:zip:4096:sh1:2024-05-01T00:00:00Z',  99,'["bot"]',?,?),
+  ('b_top_epub','local:/top/2.epub:epub:4096:sh2:2024-05-01T00:00:00Z',22,'["epub"]',?,?);
+`, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts); err != nil {
+		t.Fatal(err)
+	}
+
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionRev", true, []string{"l_top", "l_bot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM zip_indexes WHERE book_id IN (SELECT id FROM books WHERE library_id=?)`, unionLib.ID); err != nil {
+		t.Fatal(err)
+	}
+	requireNoPlannerStats(t, store)
+
+	// 1. Assert EXPLAIN QUERY PLAN drives from zip_indexes covering index -> idx_union_book_sources_src
+	//    with zero books full-table scan and zero TEMP B-TREE.
+	const revSQL = `
+SELECT ub.id, ub.file_id, ub.name, ub.size, ub.sha1, ub.file_modified_at,
+       ubs.source_book_id, ubs.priority,
+       z.page_count, z.index_duration_ns, z.created_at, z.updated_at
+FROM zip_indexes z INDEXED BY idx_zip_indexes_summary
+CROSS JOIN union_book_sources ubs INDEXED BY idx_union_book_sources_src ON ubs.source_book_id=z.book_id
+CROSS JOIN books ub ON ub.id=ubs.union_book_id
+LEFT JOIN zip_indexes uz INDEXED BY idx_zip_indexes_summary ON uz.book_id=ub.id
+WHERE ub.library_id=? AND ubs.source_size=ub.size AND uz.book_id IS NULL`
+	plan, planRows := explainRowsR1A(t, store, revSQL, unionLib.ID)
+	for _, want := range []string{
+		"SCAN z USING COVERING INDEX idx_zip_indexes_summary",
+		"SEARCH ubs USING INDEX idx_union_book_sources_src (source_book_id=?)",
+		"SEARCH ub USING INDEX sqlite_autoindex_books_1 (id=?)",
+		"SEARCH uz USING COVERING INDEX idx_zip_indexes_summary (book_id=?)",
+	} {
+		if !strings.Contains(plan, want) {
+			t.Fatalf("reverse lookup query plan missing %q:\n%s", want, plan)
+		}
+	}
+	if strings.Contains(strings.ToUpper(plan), "TEMP B-TREE") {
+		t.Fatalf("reverse lookup query plan must not use TEMP B-TREE:\n%s", plan)
+	}
+	if violations := testsqlplan.Analyze(revSQL, planRows, mainDBPlanGateConfig()); len(violations) > 0 {
+		t.Fatalf("reverse lookup query plan violated testsqlplan: %v", violations)
+	}
+
+	// 2. Execute syncUnionZipIndexesTx: Layer 0 (b_top_cbz, page_count=11) must beat
+	//    Layer 1 (b_bot_cbz, page_count=99), and EPUB must NOT be copied across replicas.
+	var copied int
+	if err := store.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		copied, err = syncUnionZipIndexesTx(ctx, tx, unionLib.ID, func() error { return nil })
+		return err
+	}); err != nil {
+		t.Fatalf("syncUnionZipIndexesTx: %v", err)
+	}
+	if copied != 1 {
+		t.Fatalf("syncUnionZipIndexesTx copied = %d, want 1 (only non-EPUB CBZ)", copied)
+	}
+	var unionPageCount int
+	var unionIndexJSON string
+	if err := store.DB().QueryRowContext(ctx, `
+SELECT z.page_count, z.index_json
+FROM books b
+JOIN zip_indexes z ON z.book_id=b.id
+WHERE b.library_id=? AND b.name='1.cbz'`, unionLib.ID).Scan(&unionPageCount, &unionIndexJSON); err != nil {
+		t.Fatalf("query inherited union cbz zip_indexes: %v", err)
+	}
+	if unionPageCount != 11 || unionIndexJSON != `["top"]` {
+		t.Fatalf("inherited union zip_indexes = (%d, %q), want (11, [\"top\"]) from winning layer", unionPageCount, unionIndexJSON)
+	}
+	var epubZipCount int
+	if err := store.DB().QueryRowContext(ctx, `
+SELECT count(*) FROM books b
+JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
+WHERE b.library_id=? AND b.name='2.epub'`, unionLib.ID).Scan(&epubZipCount); err != nil {
+		t.Fatal(err)
+	}
+	if epubZipCount != 0 {
+		t.Fatalf("EPUB zip_indexes must not be copied across replicas, got %d", epubZipCount)
+	}
+}

@@ -7928,3 +7928,277 @@ func computeDigest(b database.Book) [32]byte {
 		}
 	})
 }
+
+var (
+	rePragmaCacheSizeSet = regexp.MustCompile(`(?i)\bPRAGMA\s+(?:[a-z_]+\.)?cache_size\s*=\s*([^\s;,'")]+)`)
+	reURICacheSizeSet    = regexp.MustCompile(`(?i)_pragma=cache_size\(([^)]+)\)`)
+)
+
+func scanPooledCacheSizeViolations(
+	fset *token.FileSet,
+	relPath string,
+	fileAST *ast.File,
+	allowFuncs map[string]bool,
+) []string {
+	var violations []string
+	const maxDefaultCacheKB = 16384
+
+	checkStringLiteral := func(funcName string, pos token.Pos, text string) {
+		if allowFuncs[funcName] {
+			return
+		}
+		lower := strings.ToLower(text)
+		if !strings.Contains(lower, "cache_size") {
+			return
+		}
+		line := fset.Position(pos).Line
+		checkArg := func(rawArg string, kind string) {
+			arg := strings.TrimSpace(rawArg)
+			if arg == "" {
+				return
+			}
+			// Dynamic format verb (e.g. %d/%v) or non-numeric expression outside allowlist.
+			if strings.Contains(arg, "%") {
+				violations = append(violations, fmt.Sprintf(
+					"%s:%d (%s): dynamic %s outside allowlisted ephemeral heavy-task paths: %q",
+					relPath, line, funcName, kind, arg,
+				))
+				return
+			}
+			val, err := strconv.Atoi(arg)
+			if err != nil {
+				violations = append(violations, fmt.Sprintf(
+					"%s:%d (%s): non-literal %s outside allowlisted ephemeral heavy-task paths: %q",
+					relPath, line, funcName, kind, arg,
+				))
+				return
+			}
+			absVal := val
+			if absVal < 0 {
+				absVal = -absVal
+			}
+			if absVal > maxDefaultCacheKB {
+				violations = append(violations, fmt.Sprintf(
+					"%s:%d (%s): %s=%d exceeds resident pool ceiling %d KiB outside allowlisted ephemeral heavy-task paths (§2.5)",
+					relPath, line, funcName, kind, val, maxDefaultCacheKB,
+				))
+			}
+		}
+
+		for _, m := range rePragmaCacheSizeSet.FindAllStringSubmatch(text, -1) {
+			checkArg(m[1], "PRAGMA cache_size")
+		}
+		for _, m := range reURICacheSizeSet.FindAllStringSubmatch(text, -1) {
+			checkArg(m[1], "_pragma=cache_size")
+		}
+		// Catch string concatenation like "PRAGMA cache_size = " + var where no value follows '=' inside the literal.
+		trimmed := strings.TrimSpace(lower)
+		if strings.HasSuffix(trimmed, "cache_size =") || strings.HasSuffix(trimmed, "cache_size=") ||
+			strings.HasSuffix(trimmed, "_pragma=cache_size(") {
+			violations = append(violations, fmt.Sprintf(
+				"%s:%d (%s): concatenated dynamic PRAGMA cache_size outside allowlisted ephemeral heavy-task paths (§2.5)",
+				relPath, line, funcName,
+			))
+		}
+	}
+
+	inspectNode := func(funcName string, node ast.Node) {
+		ast.Inspect(node, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				if val, err := strconv.Unquote(lit.Value); err == nil {
+					checkStringLiteral(funcName, lit.Pos(), val)
+				}
+			}
+			return true
+		})
+	}
+
+	for _, decl := range fileAST.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Body != nil {
+				inspectNode(d.Name.Name, d.Body)
+			}
+		case *ast.GenDecl:
+			inspectNode("<package>", d)
+		}
+	}
+	return violations
+}
+
+func TestInvariantNoLargePooledSQLiteCacheSizeGate(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	// Only isolated ephemeral heavy-task connections (physically destroyed via
+	// PRAGMA shrink_memory + Close + debug.FreeOSMemory on exit) may set
+	// PRAGMA cache_size above the resident 16 MiB pool ceiling.
+	allowedHeavyCacheFuncs := map[string]map[string]bool{
+		"internal/database/heavy_conn.go": {
+			"withHeavyTaskConn": true,
+			"withHeavyTaskDB":   true,
+		},
+		"internal/bangumi/archive_index.go": {
+			"ImportFromZipFileWithDigest": true,
+		},
+		"internal/bangumi/archive_fts.go": {
+			"buildFTSCompanionFile": true,
+		},
+		"internal/extmeta/index.go": {
+			"BuildSidecarIndex": true,
+		},
+	}
+
+	// 1. Positive & negative AST scanner self-tests.
+	t.Run("self_test", func(t *testing.T) {
+		parseSample := func(src string) (*token.FileSet, *ast.File) {
+			fset := token.NewFileSet()
+			fileAST, err := parser.ParseFile(fset, "sample.go", src, 0)
+			if err != nil {
+				t.Fatalf("parse sample: %v", err)
+			}
+			return fset, fileAST
+		}
+
+		badSamples := []struct {
+			name string
+			src  string
+		}{
+			{"literal_128m", `package p; func f() { _ = "PRAGMA cache_size = -131072" }`},
+			{"literal_64m_uri", `package p; func f() { _ = "_pragma=cache_size(-65536)" }`},
+			{"positive_large", `package p; func f() { _ = "PRAGMA cache_size = 32768" }`},
+			{"formatted_dynamic", `package p; func f() { _ = "PRAGMA cache_size = %d" }`},
+			{"concat_dynamic", `package p; func f(x string) { _ = "PRAGMA cache_size = " + x }`},
+		}
+		for _, tc := range badSamples {
+			fset, astFile := parseSample(tc.src)
+			if v := scanPooledCacheSizeViolations(fset, "internal/database/bad.go", astFile, nil); len(v) == 0 {
+				t.Fatalf("expected scanner to reject %s, got 0 violations", tc.name)
+			}
+		}
+
+		goodSamples := []struct {
+			name  string
+			src   string
+			allow map[string]bool
+		}{
+			{"default_16m_pragma", `package p; func f() { _ = "PRAGMA cache_size = -16384" }`, nil},
+			{"default_16m_uri", `package p; func f() { _ = "_pragma=cache_size(-16384)" }`, nil},
+			{"readonly_query", `package p; func f() { _ = "PRAGMA cache_size" }`, nil},
+			{"allowlisted_heavy", `package p; func withHeavyTaskConn() { _ = "PRAGMA cache_size = %d" }`, map[string]bool{"withHeavyTaskConn": true}},
+		}
+		for _, tc := range goodSamples {
+			fset, astFile := parseSample(tc.src)
+			if v := scanPooledCacheSizeViolations(fset, "internal/database/good.go", astFile, tc.allow); len(v) != 0 {
+				t.Fatalf("expected scanner to allow %s, got %v", tc.name, v)
+			}
+		}
+	})
+
+	// 2. Scan all production Go source files across internal/, cmd/server/, and mobile/.
+	var violations []string
+	for _, rootDir := range []string{"internal", filepath.Join("cmd", "server"), "mobile"} {
+		absDir := filepath.Join(repoRoot, rootDir)
+		if _, err := os.Stat(absDir); os.IsNotExist(err) {
+			continue
+		}
+		if err := filepath.WalkDir(absDir, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				if d.Name() == "testdata" || d.Name() == ".git" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			rel, err := filepath.Rel(repoRoot, p)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			fset := token.NewFileSet()
+			fileAST, err := parser.ParseFile(fset, p, nil, 0)
+			if err != nil {
+				return fmt.Errorf("parse %s: %w", relSlash, err)
+			}
+			violations = append(violations, scanPooledCacheSizeViolations(
+				fset, relSlash, fileAST, allowedHeavyCacheFuncs[relSlash],
+			)...)
+			return nil
+		}); err != nil {
+			t.Fatalf("walk %s: %v", rootDir, err)
+		}
+	}
+	if len(violations) > 0 {
+		t.Fatalf("pooled SQLite cache_size violations (§2.5):\n%s", strings.Join(violations, "\n"))
+	}
+
+	// 3. Verify every allowlisted heavy-task builder physically releases memory via
+	//    both PRAGMA shrink_memory and debug.FreeOSMemory().
+	for relSlash, funcs := range allowedHeavyCacheFuncs {
+		full := filepath.Join(repoRoot, filepath.FromSlash(relSlash))
+		fset := token.NewFileSet()
+		fileAST, err := parser.ParseFile(fset, full, nil, 0)
+		if err != nil {
+			t.Fatalf("parse allowlisted file %s: %v", relSlash, err)
+		}
+		foundFuncs := make(map[string][]*ast.FuncDecl)
+		for _, decl := range fileAST.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil && funcs[fn.Name.Name] {
+				foundFuncs[fn.Name.Name] = append(foundFuncs[fn.Name.Name], fn)
+			}
+		}
+		for fnName := range funcs {
+			decls := foundFuncs[fnName]
+			if len(decls) == 0 {
+				t.Fatalf("allowlisted heavy-task function %s:%s no longer exists", relSlash, fnName)
+			}
+			// Check the declaration(s) that actually configure PRAGMA cache_size
+			// (avoids shadowing package-level withHeavyTaskConn by method (s *Store).withHeavyTaskConn).
+			matchedCacheSetter := 0
+			for _, fn := range decls {
+				setsCache := false
+				hasShrink := false
+				hasFreeOS := false
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					switch x := n.(type) {
+					case *ast.BasicLit:
+						if x.Kind == token.STRING {
+							if val, err := strconv.Unquote(x.Value); err == nil {
+								low := strings.ToLower(val)
+								if strings.Contains(low, "cache_size") {
+									setsCache = true
+								}
+								if strings.Contains(low, "shrink_memory") {
+									hasShrink = true
+								}
+							}
+						}
+					case *ast.SelectorExpr:
+						if x.Sel.Name == "FreeOSMemory" {
+							hasFreeOS = true
+						}
+					}
+					return true
+				})
+				if !setsCache {
+					continue
+				}
+				matchedCacheSetter++
+				if !hasShrink || !hasFreeOS {
+					t.Fatalf("%s:%s must call both PRAGMA shrink_memory (has=%v) and debug.FreeOSMemory() (has=%v) (§2.5)",
+						relSlash, fnName, hasShrink, hasFreeOS)
+				}
+			}
+			if matchedCacheSetter == 0 {
+				t.Fatalf("allowlisted heavy-task function %s:%s no longer sets PRAGMA cache_size", relSlash, fnName)
+			}
+		}
+	}
+}

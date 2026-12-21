@@ -1,0 +1,262 @@
+package database
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	heavySQLiteCacheMinKB        = 32 * 1024   // 32 MiB floor
+	heavySQLiteCacheMaxKB        = 2048 * 1024 // 2048 MiB ceiling
+	heavySQLiteCacheAndroidMaxKB = 48 * 1024   // 48 MiB Android embedded ceiling
+	heavySQLiteCacheBudgetPct    = 30          // 30% of real available free memory
+	heavySQLiteWALAutocheckpoint = 16384       // ~64 MiB at 4 KiB page size
+	heavySQLiteBusyTimeoutMS     = 30000
+	heavySQLiteShrinkTimeout     = 2 * time.Second
+)
+
+var (
+	heavyTaskAndroidMode   atomic.Bool
+	heavyTaskConnExecCount atomic.Int64 // observability counter for tests
+)
+
+// SetAndroidEmbeddedMode marks the process as running in Android embedded mode
+// so ComputeHeavySQLiteCacheKB enforces the 48 MiB ceiling.
+func SetAndroidEmbeddedMode(enabled bool) {
+	heavyTaskAndroidMode.Store(enabled)
+}
+
+func isAndroidEmbeddedRuntime() bool {
+	return runtime.GOOS == "android" || heavyTaskAndroidMode.Load()
+}
+
+// ComputeHeavySQLiteCacheKB calculates the dynamic SQLite PRAGMA cache_size
+// (negative KiB) for isolated ephemeral heavy-task connections. It allocates
+// 30% of real available host/cgroup memory clamped to [32 MiB, 2048 MiB] on
+// standard servers and capped at 48 MiB in Android embedded mode. INVARIANT(§2.5)
+func ComputeHeavySQLiteCacheKB() int {
+	return computeHeavySQLiteCacheKBFromBudget(availableSystemMemoryBytes(), isAndroidEmbeddedRuntime())
+}
+
+func computeHeavySQLiteCacheKBFromBudget(availBytes int64, isAndroid bool) int {
+	var budgetKB int64
+	if availBytes > 0 {
+		// Divide before multiplying to avoid int64 overflow on large-RAM hosts.
+		availKB := availBytes / 1024
+		budgetKB = (availKB * heavySQLiteCacheBudgetPct) / 100
+	}
+	maxKB := int64(heavySQLiteCacheMaxKB)
+	if isAndroid {
+		maxKB = heavySQLiteCacheAndroidMaxKB
+	}
+	if budgetKB < heavySQLiteCacheMinKB {
+		budgetKB = heavySQLiteCacheMinKB
+	}
+	if budgetKB > maxKB {
+		budgetKB = maxKB
+	}
+	return -int(budgetKB)
+}
+
+type heavyTaskConnOptions struct {
+	// ForeignKeys overrides PRAGMA foreign_keys (default ON when nil).
+	ForeignKeys *bool
+	// Synchronous overrides PRAGMA synchronous (default NORMAL when empty).
+	Synchronous string
+	// CacheSizeKB overrides ComputeHeavySQLiteCacheKB() when negative (test hook).
+	CacheSizeKB int
+	// onTempDB is an internal test observer invoked with the ephemeral *sql.DB.
+	onTempDB func(*sql.DB)
+}
+
+func isInMemorySQLitePath(dbPath string) bool {
+	trimmed := strings.TrimSpace(dbPath)
+	if trimmed == "" || trimmed == ":memory:" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.HasPrefix(lower, "file::memory:") || strings.Contains(lower, "mode=memory")
+}
+
+func resolveHeavyTaskParams(opts heavyTaskConnOptions) (fkVal int, syncMode string, cacheKB int) {
+	fkVal = 1
+	if opts.ForeignKeys != nil && !*opts.ForeignKeys {
+		fkVal = 0
+	}
+	switch strings.ToUpper(strings.TrimSpace(opts.Synchronous)) {
+	case "OFF", "NORMAL", "FULL", "EXTRA":
+		syncMode = strings.ToUpper(strings.TrimSpace(opts.Synchronous))
+	default:
+		syncMode = "NORMAL"
+	}
+	cacheKB = opts.CacheSizeKB
+	if cacheKB >= 0 {
+		cacheKB = ComputeHeavySQLiteCacheKB()
+	}
+	return fkVal, syncMode, cacheKB
+}
+
+// withHeavyTaskConn opens a dedicated ephemeral single-connection SQLite handle
+// (MaxOpenConns=1, MaxIdleConns=0) with dynamically sized PRAGMA cache_size so
+// resident pooled connections remain permanently locked at -16384 KiB and
+// modernc.org/sqlite virtual C-heap pages are physically released to the OS on
+// exit (PRAGMA shrink_memory + Close + debug.FreeOSMemory). INVARIANT(§2.5)
+func withHeavyTaskConn(ctx context.Context, dbPath string, opts heavyTaskConnOptions, fn func(conn *sql.Conn) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if isInMemorySQLitePath(dbPath) {
+		return errors.New("withHeavyTaskConn requires a file-backed sqlite path")
+	}
+
+	fkVal, syncMode, cacheKB := resolveHeavyTaskParams(opts)
+	dsn := SQLiteFileURI(dbPath, fmt.Sprintf(
+		"_txlock=immediate&_pragma=busy_timeout(%d)&_pragma=foreign_keys(%d)&_pragma=journal_mode(WAL)&_pragma=synchronous(%s)&_pragma=temp_store(MEMORY)",
+		heavySQLiteBusyTimeoutMS, fkVal, syncMode,
+	))
+
+	tempDB, err := openDatabaseSQLite(dsn)
+	if err != nil {
+		return fmt.Errorf("open heavy task sqlite: %w", err)
+	}
+	tempDB.SetMaxOpenConns(1)
+	tempDB.SetMaxIdleConns(0)
+	if opts.onTempDB != nil {
+		opts.onTempDB(tempDB)
+	}
+
+	var conn *sql.Conn
+	defer func() {
+		if conn != nil {
+			shrinkCtx, shrinkCancel := context.WithTimeout(context.Background(), heavySQLiteShrinkTimeout)
+			_, _ = conn.ExecContext(shrinkCtx, `PRAGMA shrink_memory`)
+			shrinkCancel()
+			_ = conn.Close()
+		}
+		_ = tempDB.Close()
+		debug.FreeOSMemory()
+	}()
+
+	conn, err = tempDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire heavy task sqlite conn: %w", err)
+	}
+
+	fkClause := "ON"
+	if fkVal == 0 {
+		fkClause = "OFF"
+	}
+	pragmas := []string{
+		fmt.Sprintf("PRAGMA cache_size = %d", cacheKB),
+		"PRAGMA temp_store = MEMORY",
+		fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", heavySQLiteWALAutocheckpoint),
+		fmt.Sprintf("PRAGMA busy_timeout = %d", heavySQLiteBusyTimeoutMS),
+		"PRAGMA foreign_keys = " + fkClause,
+	}
+	for _, stmt := range pragmas {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("configure heavy task sqlite (%s): %w", stmt, err)
+		}
+	}
+
+	return fn(conn)
+}
+
+// withHeavyTaskDB runs startup schema + migration passes on an isolated
+// single-connection *sql.DB (closed and physically purged via PRAGMA shrink_memory
+// + debug.FreeOSMemory before the resident 8-connection Store.db pool is opened)
+// so pooled connections never elevate PRAGMA cache_size. INVARIANT(§2.5)
+func withHeavyTaskDB(ctx context.Context, dbPath string, opts heavyTaskConnOptions, fn func(db *sql.DB) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fkVal, syncMode, cacheKB := resolveHeavyTaskParams(opts)
+	dsn := SQLiteFileURI(dbPath, fmt.Sprintf(
+		"_txlock=immediate&_pragma=busy_timeout(%d)&_pragma=foreign_keys(%d)&_pragma=journal_mode(WAL)&_pragma=synchronous(%s)&_pragma=cache_size(%d)&_pragma=temp_store(MEMORY)&_pragma=wal_autocheckpoint(%d)",
+		heavySQLiteBusyTimeoutMS, fkVal, syncMode, cacheKB, heavySQLiteWALAutocheckpoint,
+	))
+
+	tempDB, err := openDatabaseSQLite(dsn)
+	if err != nil {
+		return fmt.Errorf("open heavy task sqlite db: %w", err)
+	}
+	tempDB.SetMaxOpenConns(1)
+	tempDB.SetMaxIdleConns(1)
+	if opts.onTempDB != nil {
+		opts.onTempDB(tempDB)
+	}
+	defer func() {
+		shrinkCtx, shrinkCancel := context.WithTimeout(context.Background(), heavySQLiteShrinkTimeout)
+		_, _ = tempDB.ExecContext(shrinkCtx, `PRAGMA shrink_memory`)
+		shrinkCancel()
+		_ = tempDB.Close()
+		debug.FreeOSMemory()
+	}()
+
+	return fn(tempDB)
+}
+
+// withHeavyTaskConn runs fn on an isolated ephemeral single connection with
+// dynamically computed large cache_size for file-backed stores. For in-memory
+// or synthetic test stores without a file path, it safely degrades to a pooled
+// Store.db connection without mutating PRAGMA cache_size (keeps -16384). INVARIANT(§2.5)
+func (s *Store) withHeavyTaskConn(ctx context.Context, opts heavyTaskConnOptions, fn func(conn *sql.Conn) error) error {
+	if s == nil || s.db == nil {
+		return errors.New("database store is not open")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if isInMemorySQLitePath(s.path) {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		return fn(conn)
+	}
+	heavyTaskConnExecCount.Add(1)
+	return withHeavyTaskConn(ctx, s.path, opts, fn)
+}
+
+func isLargeSQLiteFile(dbPath string) bool {
+	if isInMemorySQLitePath(dbPath) {
+		return false
+	}
+	info, err := os.Stat(dbPath)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	return info.Size() >= effectiveHeavySchemaMigrationThresholdBytes()
+}
+
+// withHeavyTaskConnIfLarge routes large file-backed databases (>= 4 MiB) through
+// an isolated ephemeral heavy-task connection (dynamic cache_size + shrink_memory
+// + Close + debug.FreeOSMemory), while letting tiny/empty DBs (< 4 MiB) run on a
+// standard -16384 KiB pooled connection without elevating cache_size or triggering
+// unnecessary STW debug.FreeOSMemory pauses. INVARIANT(§2.5)
+func (s *Store) withHeavyTaskConnIfLarge(ctx context.Context, opts heavyTaskConnOptions, fn func(conn *sql.Conn) error) error {
+	if s == nil || s.db == nil {
+		return errors.New("database store is not open")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !isLargeSQLiteFile(s.path) {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		return fn(conn)
+	}
+	return s.withHeavyTaskConn(ctx, opts, fn)
+}

@@ -6,10 +6,10 @@
 > - 每项透明列出 **当前数值与代码位置**、**当初适用前提与防爆意图**、**何时允许调整/松绑**，供维护者按目标硬件或产品定位重新评估。
 > - 调整以下任意阈值前，须同步复核关联的不变量红线与性能回归基线。
 
-## 1. SQLite 主库常驻页缓存 `16 MiB` vs 独占重任务临时扩容
-- **当前数值与代码位置**：常驻 `defaultSQLiteCacheSizeKB = -16384`（`internal/database/store.go`）；启动迁移与融合升级临时扩容至 `migrationSQLiteCacheSizeKB = -65536`（`64 MiB`，`internal/database/store.go`、`internal/database/startup_upgrade.go`）；大联合库写刷新使用 `unionBulkCacheSizePragmas = -131072`（`128 MiB`，`internal/database/union.go`），`DeleteLibrary`（`internal/database/store.go`）直接设置字面量 `PRAGMA cache_size = -131072`（`128 MiB`），退出强制归还 `16 MiB`。
-- **当初适用前提与防爆意图**：照顾 `1~2 GiB` 小内存 NAS 与容器默认配额，避免多连接常驻占满页缓存引发 OOM，同时为一次性大表重建提速。
-- **何时允许调整/松绑**：可按宿主机可用空闲内存动态调优独占重任务缓存上限，但必须保持结束时强制归还（失败丢弃连接，遵守 `02 §2.5`）。
+## 1. SQLite 主库常驻页缓存 `16 MiB` vs 重任务独立连接动态内存预算
+- **当前数值与代码位置**：常驻 8 连接池全程锁死 `defaultSQLiteCacheSizeKB = -16384`（`internal/database/store.go`）；重任务独立临时单连接（`withHeavyTaskConn`/`withHeavyTaskDB`，`internal/database/heavy_conn.go`，以及 Bangumi/Extmeta 侧车全量构建）通过 `ComputeHeavySQLiteCacheKB()` 按宿主机可用空闲内存与容器 cgroup 剩余上限最小值的 `30%` 动态分配页缓存（服务端硬下限 `32 MiB` / 硬上限 `2048 MiB`，Android 内嵌封顶 `48 MiB`），退出 `defer` 强制执行 `PRAGMA shrink_memory` + 物理销毁临时连接 + `debug.FreeOSMemory()`。
+- **当初适用前提与防爆意图**：避免多连接常驻池拔高 `cache_size` 导致 `modernc.org/sqlite` 虚拟 C 堆长期滞留内存引发小内存 NAS/容器 OOM，同时为大库升级、FTS 重建、删库、大联合刷新与侧车构建释放充裕临时内存。
+- **何时允许调整/松绑**：可按目标硬件调整 `30%` 比例或 `[32 MiB, 2048 MiB]`/`48 MiB` 上下限，但必须保持常驻连接池零触碰与重任务用完物理销毁归还 OS（遵守 `02 §2.5`）。
 
 ## 2. 书架分组内存缓存 `32 MiB` 上限
 - **当前数值与代码位置**：`groupedShelfMaxBytes = 32 << 20`、`groupedShelfMaxItems = 32`、常规缓存 `shelfCacheMaxItems = 256`（`internal/database/shelf_cache.go`）。

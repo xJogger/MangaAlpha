@@ -912,68 +912,78 @@ func (s *Store) rebuildSeriesFTS(ctx context.Context) error {
 }
 
 func (s *Store) rebuildSeriesFTSWithProgress(ctx context.Context, onBatch func(lastRowID int64)) error {
-	s.ftsMu.Lock()
-	err := s.WithTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO series_search_fts(series_search_fts) VALUES('delete-all')`); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM search_fts_dirty WHERE kind='s'`); err != nil {
-			return err
-		}
-		return nil
-	})
-	s.ftsMu.Unlock()
-	if err != nil {
-		return err
-	}
-
-	var lastRowID int64
-	for ctx.Err() == nil {
-		batch, err := s.loadSeriesFTSBatchAfter(ctx, lastRowID, searchFTSSeriesBatchSize)
-		if err != nil {
-			return err
-		}
-		if len(batch) == 0 {
-			break
-		}
-		lastRowID = batch[len(batch)-1].rowID
+	// Full FTS5 rebuild runs on an isolated ephemeral heavy-task connection with
+	// dynamic cache_size on large DBs (>= 4 MiB) and physically releases memory on exit. INVARIANT(§2.5)
+	if err := s.withHeavyTaskConnIfLarge(ctx, heavyTaskConnOptions{}, func(conn *sql.Conn) error {
 		s.ftsMu.Lock()
-		err = s.upsertSeriesFTSRowsLocked(ctx, batch, nil, nil, false)
+		err := withConnTx(ctx, conn, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO series_search_fts(series_search_fts) VALUES('delete-all')`); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM search_fts_dirty WHERE kind='s'`); err != nil {
+				return err
+			}
+			return nil
+		})
 		s.ftsMu.Unlock()
 		if err != nil {
 			return err
 		}
-		if onBatch != nil {
-			onBatch(lastRowID)
+
+		beginOnConn := func(txCtx context.Context) (*managedTx, error) {
+			return beginConnTx(txCtx, conn)
 		}
-		if len(batch) < searchFTSSeriesBatchSize {
-			break
+		var lastRowID int64
+		for ctx.Err() == nil {
+			batch, err := loadSeriesFTSBatchAfterOn(ctx, conn, lastRowID, searchFTSSeriesBatchSize)
+			if err != nil {
+				return err
+			}
+			if len(batch) == 0 {
+				break
+			}
+			lastRowID = batch[len(batch)-1].rowID
+			s.ftsMu.Lock()
+			err = upsertSeriesFTSRowsOn(ctx, beginOnConn, batch, nil, nil, false)
+			s.ftsMu.Unlock()
+			if err != nil {
+				return err
+			}
+			if onBatch != nil {
+				onBatch(lastRowID)
+			}
+			if len(batch) < searchFTSSeriesBatchSize {
+				break
+			}
 		}
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	for ctx.Err() == nil {
-		n, err := s.syncDirtySearchFTSKind(ctx, "s", searchFTSSeriesBatchSize)
-		if err != nil {
-			return err
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if n == 0 {
-			break
+		for ctx.Err() == nil {
+			n, err := s.syncDirtySearchFTSKindOn(ctx, conn, beginOnConn, "s", searchFTSSeriesBatchSize)
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				break
+			}
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		s.ftsMu.Lock()
+		_, _ = conn.ExecContext(ctx, `INSERT INTO series_search_fts(series_search_fts) VALUES('optimize')`)
+		s.ftsMu.Unlock()
+		return nil
+	}); err != nil {
+		return err
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	s.ftsMu.Lock()
-	_, _ = s.db.ExecContext(ctx, `INSERT INTO series_search_fts(series_search_fts) VALUES('optimize')`)
-	s.ftsMu.Unlock()
 	s.saveRowAnchors(ctx, "series", searchFTSSeriesAnchorKey)
 	return s.SetSetting(ctx, searchFTSSeriesVersionKey, currentSearchFTSVersion)
 }
 
-func (s *Store) loadSeriesFTSBatchAfter(ctx context.Context, lastRowID int64, limit int) ([]seriesFTSRow, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func loadSeriesFTSBatchAfterOn(ctx context.Context, q catalogQuerier, lastRowID int64, limit int) ([]seriesFTSRow, error) {
+	rows, err := q.QueryContext(ctx, `
 SELECT s.rowid, s.id, s.name,
        COALESCE(sm.title,''), COALESCE(sm.publisher,''), COALESCE(sm.alternate_titles_json,'')
 FROM series s
@@ -999,13 +1009,13 @@ LIMIT ?`, lastRowID, limit)
 	if len(out) == 0 {
 		return nil, nil
 	}
-	if err := s.attachSeriesFTSTaxonomies(ctx, out); err != nil {
+	if err := attachSeriesFTSTaxonomiesOn(ctx, q, out); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func (s *Store) loadSeriesFTSByRowIDs(ctx context.Context, rowIDs []int64) ([]seriesFTSRow, map[int64]bool, error) {
+func loadSeriesFTSByRowIDsOn(ctx context.Context, q catalogQuerier, rowIDs []int64) ([]seriesFTSRow, map[int64]bool, error) {
 	if len(rowIDs) == 0 {
 		return nil, nil, nil
 	}
@@ -1018,7 +1028,7 @@ func (s *Store) loadSeriesFTSByRowIDs(ctx context.Context, rowIDs []int64) ([]se
 		for i, id := range chunk {
 			args[i] = id
 		}
-		rows, err := s.db.QueryContext(ctx, `
+		rows, err := q.QueryContext(ctx, `
 SELECT s.rowid, s.id, s.name,
        COALESCE(sm.title,''), COALESCE(sm.publisher,''), COALESCE(sm.alternate_titles_json,'')
 FROM series s
@@ -1043,14 +1053,14 @@ WHERE s.rowid IN `+Placeholders(len(chunk)), args...)
 		rows.Close()
 	}
 	if len(out) > 0 {
-		if err := s.attachSeriesFTSTaxonomies(ctx, out); err != nil {
+		if err := attachSeriesFTSTaxonomiesOn(ctx, q, out); err != nil {
 			return nil, nil, err
 		}
 	}
 	return out, present, nil
 }
 
-func (s *Store) attachSeriesFTSTaxonomies(ctx context.Context, batch []seriesFTSRow) error {
+func attachSeriesFTSTaxonomiesOn(ctx context.Context, q catalogQuerier, batch []seriesFTSRow) error {
 	idxByID := make(map[string]int, len(batch))
 	ids := make([]string, len(batch))
 	for i := range batch {
@@ -1064,7 +1074,7 @@ func (s *Store) attachSeriesFTSTaxonomies(ctx context.Context, batch []seriesFTS
 		}
 		ph := Placeholders(len(chunk))
 
-		tRows, err := s.db.QueryContext(ctx, `SELECT series_id, tag FROM series_tags WHERE series_id IN `+ph, args...)
+		tRows, err := q.QueryContext(ctx, `SELECT series_id, tag FROM series_tags WHERE series_id IN `+ph, args...)
 		if err != nil {
 			return err
 		}
@@ -1084,7 +1094,7 @@ func (s *Store) attachSeriesFTSTaxonomies(ctx context.Context, batch []seriesFTS
 		}
 		tRows.Close()
 
-		btRows, err := s.db.QueryContext(ctx, `SELECT series_id, tag FROM series_book_tags WHERE series_id IN `+ph, args...)
+		btRows, err := q.QueryContext(ctx, `SELECT series_id, tag FROM series_book_tags WHERE series_id IN `+ph, args...)
 		if err != nil {
 			return err
 		}
@@ -1104,7 +1114,7 @@ func (s *Store) attachSeriesFTSTaxonomies(ctx context.Context, batch []seriesFTS
 		}
 		btRows.Close()
 
-		gRows, err := s.db.QueryContext(ctx, `SELECT series_id, genre FROM series_genres WHERE series_id IN `+ph, args...)
+		gRows, err := q.QueryContext(ctx, `SELECT series_id, genre FROM series_genres WHERE series_id IN `+ph, args...)
 		if err != nil {
 			return err
 		}
@@ -1124,7 +1134,7 @@ func (s *Store) attachSeriesFTSTaxonomies(ctx context.Context, batch []seriesFTS
 		}
 		gRows.Close()
 
-		aRows, err := s.db.QueryContext(ctx, `SELECT series_id, name FROM series_authors WHERE series_id IN `+ph, args...)
+		aRows, err := q.QueryContext(ctx, `SELECT series_id, name FROM series_authors WHERE series_id IN `+ph, args...)
 		if err != nil {
 			return err
 		}
@@ -1171,86 +1181,96 @@ func (s *Store) rebuildBooksFTS(ctx context.Context) error {
 }
 
 func (s *Store) rebuildBooksFTSWithProgress(ctx context.Context, onBatch func(lastRowID int64)) error {
-	s.ftsMu.Lock()
-	err := s.WithTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO books_search_fts(books_search_fts) VALUES('delete-all')`); err != nil {
+	// Full FTS5 rebuild runs on an isolated ephemeral heavy-task connection with
+	// dynamic cache_size on large DBs (>= 4 MiB) and physically releases memory on exit. INVARIANT(§2.5)
+	if err := s.withHeavyTaskConnIfLarge(ctx, heavyTaskConnOptions{}, func(conn *sql.Conn) error {
+		s.ftsMu.Lock()
+		err := withConnTx(ctx, conn, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO books_search_fts(books_search_fts) VALUES('delete-all')`); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM search_fts_dirty WHERE kind='b'`); err != nil {
+				return err
+			}
+			return nil
+		})
+		s.ftsMu.Unlock()
+		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM search_fts_dirty WHERE kind='b'`); err != nil {
-			return err
-		}
-		return nil
-	})
-	s.ftsMu.Unlock()
-	if err != nil {
-		return err
-	}
 
-	var lastRowID int64
-	for ctx.Err() == nil {
-		rows, err := s.db.QueryContext(ctx, `
+		beginOnConn := func(txCtx context.Context) (*managedTx, error) {
+			return beginConnTx(txCtx, conn)
+		}
+		var lastRowID int64
+		for ctx.Err() == nil {
+			rows, err := conn.QueryContext(ctx, `
 SELECT `+bookFTSColumns+`
 FROM books b LEFT JOIN book_metadata bm ON bm.book_id=b.id
 WHERE b.rowid > ?
 ORDER BY b.rowid ASC
 LIMIT ?`, lastRowID, searchFTSBooksBatchSize)
-		if err != nil {
-			return err
-		}
-		batch := make([]bookFTSRow, 0, min(searchFTSBooksBatchSize, 512))
-		for rows.Next() {
-			var r bookFTSRow
-			if err := rows.Scan(&r.rowID, &r.name, &r.title, &r.summary, &r.tagsJSON, &r.authorsJSON); err != nil {
+			if err != nil {
+				return err
+			}
+			batch := make([]bookFTSRow, 0, min(searchFTSBooksBatchSize, 512))
+			for rows.Next() {
+				var r bookFTSRow
+				if err := rows.Scan(&r.rowID, &r.name, &r.title, &r.summary, &r.tagsJSON, &r.authorsJSON); err != nil {
+					rows.Close()
+					return err
+				}
+				batch = append(batch, r)
+			}
+			if err := rows.Err(); err != nil {
 				rows.Close()
 				return err
 			}
-			batch = append(batch, r)
-		}
-		if err := rows.Err(); err != nil {
 			rows.Close()
-			return err
+			if len(batch) == 0 {
+				break
+			}
+			lastRowID = batch[len(batch)-1].rowID
+			s.ftsMu.Lock()
+			err = upsertBookFTSRowsOn(ctx, beginOnConn, batch, nil, nil, false)
+			s.ftsMu.Unlock()
+			if err != nil {
+				return err
+			}
+			if onBatch != nil {
+				onBatch(lastRowID)
+			}
+			if len(batch) < searchFTSBooksBatchSize {
+				break
+			}
 		}
-		rows.Close()
-		if len(batch) == 0 {
-			break
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		lastRowID = batch[len(batch)-1].rowID
+		for ctx.Err() == nil {
+			n, err := s.syncDirtySearchFTSKindOn(ctx, conn, beginOnConn, "b", searchFTSBooksBatchSize)
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				break
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		s.ftsMu.Lock()
-		err = s.upsertBookFTSRowsLocked(ctx, batch, nil, nil, false)
+		_, _ = conn.ExecContext(ctx, `INSERT INTO books_search_fts(books_search_fts) VALUES('optimize')`)
 		s.ftsMu.Unlock()
-		if err != nil {
-			return err
-		}
-		if onBatch != nil {
-			onBatch(lastRowID)
-		}
-		if len(batch) < searchFTSBooksBatchSize {
-			break
-		}
+		return nil
+	}); err != nil {
+		return err
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	for ctx.Err() == nil {
-		n, err := s.syncDirtySearchFTSKind(ctx, "b", searchFTSBooksBatchSize)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			break
-		}
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	s.ftsMu.Lock()
-	_, _ = s.db.ExecContext(ctx, `INSERT INTO books_search_fts(books_search_fts) VALUES('optimize')`)
-	s.ftsMu.Unlock()
 	s.saveRowAnchors(ctx, "books", searchFTSBooksAnchorKey)
 	return s.SetSetting(ctx, searchFTSBooksVersionKey, currentSearchFTSVersion)
 }
 
-func (s *Store) loadBooksFTSByRowIDs(ctx context.Context, rowIDs []int64) ([]bookFTSRow, map[int64]bool, error) {
+func loadBooksFTSByRowIDsOn(ctx context.Context, q catalogQuerier, rowIDs []int64) ([]bookFTSRow, map[int64]bool, error) {
 	if len(rowIDs) == 0 {
 		return nil, nil, nil
 	}
@@ -1263,7 +1283,7 @@ func (s *Store) loadBooksFTSByRowIDs(ctx context.Context, rowIDs []int64) ([]boo
 		for i, id := range chunk {
 			args[i] = id
 		}
-		rows, err := s.db.QueryContext(ctx, `
+		rows, err := q.QueryContext(ctx, `
 SELECT `+bookFTSColumns+` FROM books b LEFT JOIN book_metadata bm ON bm.book_id=b.id WHERE b.rowid IN `+Placeholders(len(chunk)), args...)
 		if err != nil {
 			return nil, nil, err
@@ -1291,10 +1311,20 @@ SELECT `+bookFTSColumns+` FROM books b LEFT JOIN book_metadata bm ON bm.book_id=
 // (row_id, gen) rows in the same transaction so concurrent writes (which bump
 // gen) or transaction rollbacks never lose updates. INVARIANT(§2.8)
 func (s *Store) syncDirtySearchFTSKind(ctx context.Context, kind string, limit int) (int, error) {
+	return s.syncDirtySearchFTSKindOn(ctx, s.db, s.beginTx, kind, limit)
+}
+
+func (s *Store) syncDirtySearchFTSKindOn(
+	ctx context.Context,
+	q catalogQuerier,
+	beginFn func(context.Context) (*managedTx, error),
+	kind string,
+	limit int,
+) (int, error) {
 	s.ftsMu.Lock()
 	defer s.ftsMu.Unlock()
 
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := q.QueryContext(ctx,
 		`SELECT row_id, gen FROM search_fts_dirty WHERE kind=? ORDER BY row_id ASC LIMIT ?`, kind, limit)
 	if err != nil {
 		return 0, err
@@ -1320,7 +1350,7 @@ func (s *Store) syncDirtySearchFTSKind(ctx context.Context, kind string, limit i
 	}
 
 	if kind == "s" {
-		loaded, present, err := s.loadSeriesFTSByRowIDs(ctx, rowIDs)
+		loaded, present, err := loadSeriesFTSByRowIDsOn(ctx, q, rowIDs)
 		if err != nil {
 			return 0, err
 		}
@@ -1330,13 +1360,13 @@ func (s *Store) syncDirtySearchFTSKind(ctx context.Context, kind string, limit i
 				deleted = append(deleted, rid)
 			}
 		}
-		if err := s.upsertSeriesFTSRowsLocked(ctx, loaded, deleted, items, true); err != nil {
+		if err := upsertSeriesFTSRowsOn(ctx, beginFn, loaded, deleted, items, true); err != nil {
 			return 0, err
 		}
 		return len(items), nil
 	}
 
-	loaded, present, err := s.loadBooksFTSByRowIDs(ctx, rowIDs)
+	loaded, present, err := loadBooksFTSByRowIDsOn(ctx, q, rowIDs)
 	if err != nil {
 		return 0, err
 	}
@@ -1346,14 +1376,21 @@ func (s *Store) syncDirtySearchFTSKind(ctx context.Context, kind string, limit i
 			deleted = append(deleted, rid)
 		}
 	}
-	if err := s.upsertBookFTSRowsLocked(ctx, loaded, deleted, items, true); err != nil {
+	if err := upsertBookFTSRowsOn(ctx, beginFn, loaded, deleted, items, true); err != nil {
 		return 0, err
 	}
 	return len(items), nil
 }
 
-func (s *Store) upsertSeriesFTSRowsLocked(ctx context.Context, rows []seriesFTSRow, deletedRowIDs []int64, clearDirty []dirtyRowItem, deleteBeforeInsert bool) error {
-	mtx, err := s.beginTx(ctx)
+func upsertSeriesFTSRowsOn(
+	ctx context.Context,
+	beginFn func(context.Context) (*managedTx, error),
+	rows []seriesFTSRow,
+	deletedRowIDs []int64,
+	clearDirty []dirtyRowItem,
+	deleteBeforeInsert bool,
+) error {
+	mtx, err := beginFn(ctx)
 	if err != nil {
 		return err
 	}
@@ -1419,8 +1456,15 @@ INSERT INTO series_search_fts(
 	return mtx.Commit()
 }
 
-func (s *Store) upsertBookFTSRowsLocked(ctx context.Context, rows []bookFTSRow, deletedRowIDs []int64, clearDirty []dirtyRowItem, deleteBeforeInsert bool) error {
-	mtx, err := s.beginTx(ctx)
+func upsertBookFTSRowsOn(
+	ctx context.Context,
+	beginFn func(context.Context) (*managedTx, error),
+	rows []bookFTSRow,
+	deletedRowIDs []int64,
+	clearDirty []dirtyRowItem,
+	deleteBeforeInsert bool,
+) error {
+	mtx, err := beginFn(ctx)
 	if err != nil {
 		return err
 	}

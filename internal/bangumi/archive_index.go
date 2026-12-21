@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -1069,12 +1070,44 @@ func (a *ArchiveIndex) ImportFromZipFileWithDigest(
 	_ = os.Remove(stagingPath)
 	defer os.Remove(stagingPath)
 
+	const (
+		archiveHeavyBuildMinBytes = 4 << 20 // 4 MiB
+		archiveHeavyBuildMinRows  = 1000
+	)
+	useHeavyCache := len(bookIDs) >= archiveHeavyBuildMinRows
+	if !useHeavyCache {
+		if fi, statErr := os.Stat(zipPath); statErr == nil && fi.Size() >= archiveHeavyBuildMinBytes {
+			useHeavyCache = true
+		}
+	}
+
 	buildDB, err := openArchiveSQLite(database.SQLiteFileURI(stagingPath, ""))
 	if err != nil {
 		return err
 	}
-	defer buildDB.Close()
+	buildDB.SetMaxOpenConns(1)
+	buildDB.SetMaxIdleConns(1)
+	buildClosed := false
+	// Staging archive build uses an isolated ephemeral single connection; when source
+	// volume reaches the heavy threshold (>=4 MiB or >=1000 rows), elevate cache_size
+	// dynamically and physically release SQLite C-heap pages via FreeOSMemory on exit. INVARIANT(§2.5)
+	defer func() {
+		if !buildClosed {
+			shrinkCtx, shrinkCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = buildDB.ExecContext(shrinkCtx, `PRAGMA shrink_memory`)
+			shrinkCancel()
+			_ = buildDB.Close()
+		}
+		if useHeavyCache {
+			debug.FreeOSMemory()
+		}
+	}()
 
+	if useHeavyCache {
+		if _, err := buildDB.ExecContext(ctx, fmt.Sprintf("PRAGMA cache_size = %d", database.ComputeHeavySQLiteCacheKB())); err != nil {
+			return err
+		}
+	}
 	if _, err := buildDB.ExecContext(ctx, `
 PRAGMA journal_mode = MEMORY;
 PRAGMA synchronous = OFF;
@@ -1315,6 +1348,10 @@ PRAGMA journal_mode = DELETE;
 `); err != nil {
 		return err
 	}
+	shrinkCtx, shrinkCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, _ = buildDB.ExecContext(shrinkCtx, `PRAGMA shrink_memory`)
+	shrinkCancel()
+	buildClosed = true
 	if err := buildDB.Close(); err != nil {
 		return err
 	}

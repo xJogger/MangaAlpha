@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -410,18 +411,50 @@ func buildFTSCompanionFile(ctx context.Context, srcDBPath, dstFTSPath, sourceSig
 		}
 	}()
 
+	const (
+		ftsHeavyBuildMinBytes = 4 << 20 // 4 MiB
+		ftsHeavyBuildMinRows  = 1000
+	)
+	useHeavyCache := false
+	if fi, statErr := os.Stat(srcDBPath); statErr == nil && fi.Size() >= ftsHeavyBuildMinBytes {
+		useHeavyCache = true
+	} else {
+		var cntStr string
+		if qErr := srcDB.QueryRowContext(ctx, `SELECT value FROM meta WHERE key=?`, archiveSubjectCountKey).Scan(&cntStr); qErr == nil {
+			if cnt, pErr := strconv.ParseInt(strings.TrimSpace(cntStr), 10, 64); pErr == nil && cnt >= ftsHeavyBuildMinRows {
+				useHeavyCache = true
+			}
+		}
+	}
+
 	buildDB, err := openArchiveSQLite(database.SQLiteFileURI(tmpPath, ""))
 	if err != nil {
 		return fmt.Errorf("create companion fts tmp db: %w", err)
 	}
 	buildDB.SetMaxOpenConns(1)
+	buildDB.SetMaxIdleConns(1)
 	closed := false
+	var subjectCount int64
+	// Companion FTS build uses an isolated ephemeral single connection; when source
+	// volume reaches the heavy threshold (>=4 MiB or >=1000 rows), elevate cache_size
+	// dynamically and physically release SQLite C-heap pages via FreeOSMemory on exit. INVARIANT(§2.5)
 	defer func() {
 		if !closed {
+			shrinkCtx, shrinkCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = buildDB.ExecContext(shrinkCtx, `PRAGMA shrink_memory`)
+			shrinkCancel()
 			_ = buildDB.Close()
+		}
+		if useHeavyCache || subjectCount >= ftsHeavyBuildMinRows {
+			debug.FreeOSMemory()
 		}
 	}()
 
+	if useHeavyCache {
+		if _, err := buildDB.ExecContext(ctx, fmt.Sprintf("PRAGMA cache_size = %d", database.ComputeHeavySQLiteCacheKB())); err != nil {
+			return fmt.Errorf("configure companion fts cache_size: %w", err)
+		}
+	}
 	if _, err := buildDB.ExecContext(ctx, `
 PRAGMA journal_mode = MEMORY;
 PRAGMA synchronous = OFF;
@@ -514,11 +547,10 @@ INSERT INTO bgm_phonetic_fts(subject_id, skeletons) VALUES(?, ?)`)
 		aliasStr    string
 	}
 	var (
-		subjectCount int64
-		lastID       int64
-		batch        = make([]rawSubj, 0, 4000)
-		authorsList  []database.Author
-		aliasesList  []database.AlternateTitle
+		lastID      int64
+		batch       = make([]rawSubj, 0, 4000)
+		authorsList []database.Author
+		aliasesList []database.AlternateTitle
 	)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -779,10 +811,13 @@ PRAGMA journal_mode = DELETE;
 `); err != nil {
 		return fmt.Errorf("finalize companion fts db: %w", err)
 	}
+	shrinkCtx, shrinkCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, _ = buildDB.ExecContext(shrinkCtx, `PRAGMA shrink_memory`)
+	shrinkCancel()
+	closed = true
 	if err := buildDB.Close(); err != nil {
 		return err
 	}
-	closed = true
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		return err
 	}

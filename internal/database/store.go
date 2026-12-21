@@ -68,9 +68,121 @@ type Store struct {
 }
 
 const (
-	defaultSQLiteCacheSizeKB   = -16384
-	migrationSQLiteCacheSizeKB = -65536
+	defaultSQLiteCacheSizeKB                  = -16384
+	defaultHeavySchemaMigrationThresholdBytes = 4 << 20 // 4 MiB
 )
+
+var (
+	heavySchemaMigrationThresholdBytes atomic.Int64 // 0 uses defaultHeavySchemaMigrationThresholdBytes
+	heavySchemaMigrationExecCount      atomic.Int64 // observability counter for tests
+)
+
+func effectiveHeavySchemaMigrationThresholdBytes() int64 {
+	if v := heavySchemaMigrationThresholdBytes.Load(); v > 0 {
+		return v
+	}
+	return defaultHeavySchemaMigrationThresholdBytes
+}
+
+// needsHeavySchemaMigration runs a lightweight (<1ms) read-only pre-check on an
+// existing large database file (>= 4 MiB) to determine whether any schema/index/
+// rollup migration in applyMigrations is still pending. Brand-new, small (<4 MiB),
+// and already up-to-date hot-restart databases skip withHeavyTaskDB to avoid
+// redundant double-open and STW debug.FreeOSMemory(). INVARIANT(§2.5)
+func needsHeavySchemaMigration(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() < effectiveHeavySchemaMigrationThresholdBytes() {
+		return false
+	}
+	roDB, err := openDatabaseSQLite(SQLiteFileURI(path, "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"))
+	if err != nil {
+		return true
+	}
+	roDB.SetMaxOpenConns(1)
+	roDB.SetMaxIdleConns(1)
+	defer roDB.Close()
+
+	markerVals := make(map[string]string, 6)
+	rows, err := roDB.Query(`
+SELECT key, value FROM settings WHERE key IN (?, ?, ?, ?, ?, ?)`,
+		readingDirectionMigrationKey,
+		clearBangumiBookTitlesMigrationKey,
+		legacyMatchOriginMigrationKey,
+		seriesBooksMetadataMigrationKey,
+		seriesBookTagsFTSMigrationKey,
+		clearStaleChainRemindersMigrationKey,
+	)
+	if err != nil {
+		return true
+	}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			rows.Close()
+			return true
+		}
+		markerVals[k] = v
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return true
+	}
+	rows.Close()
+
+	for _, reqKey := range []string{
+		readingDirectionMigrationKey,
+		legacyMatchOriginMigrationKey,
+		seriesBooksMetadataMigrationKey,
+		seriesBookTagsFTSMigrationKey,
+		clearStaleChainRemindersMigrationKey,
+	} {
+		if _, ok := markerVals[reqKey]; !ok {
+			return true
+		}
+	}
+	if markerVals[clearBangumiBookTitlesMigrationKey] != "2" {
+		return true
+	}
+
+	var rollupInit int
+	if err := roDB.QueryRow(`SELECT initialized FROM global_stats_rollup WHERE id=1`).Scan(&rollupInit); err != nil || rollupInit != 1 {
+		return true
+	}
+
+	requiredIndexes := []string{
+		"idx_zip_indexes_summary",
+		"idx_books_epub_state_nonempty",
+		"idx_series_metadata_pub_nsfw_series",
+		"idx_book_metadata_nsfw",
+		"idx_books_series_eff_number",
+		"idx_series_lib_sort_mod",
+		"idx_kobo_dismissed_lookup",
+	}
+	idxArgs := make([]any, len(requiredIndexes))
+	for i, name := range requiredIndexes {
+		idxArgs[i] = name
+	}
+	var foundIdxCount int
+	if err := roDB.QueryRow(
+		`SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN `+Placeholders(len(requiredIndexes)),
+		idxArgs...,
+	).Scan(&foundIdxCount); err != nil || foundIdxCount != len(requiredIndexes) {
+		return true
+	}
+
+	for _, colCheck := range []struct{ table, col string }{
+		{"libraries", "short_id"},
+		{"series", "sort_modified_at"},
+		{"books", "epub_layout_version"},
+		{"books", "sort_modified_at"},
+	} {
+		ok, err := columnExists(roDB, colCheck.table, colCheck.col)
+		if err != nil || !ok {
+			return true
+		}
+	}
+	return false
+}
 
 var (
 	databaseSQLiteDriverMu   sync.RWMutex
@@ -130,6 +242,32 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 	}
 	dsn := SQLiteFileURI(path, "_txlock=immediate&_pragma=busy_timeout(30000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16384)&_pragma=temp_store(MEMORY)")
 
+	useHeavyMigration := needsHeavySchemaMigration(path)
+	if useHeavyMigration {
+		if logger != nil {
+			logger.Info("database stage start", "stage", "schema_and_migrations")
+		}
+		stageStart := time.Now()
+		heavySchemaMigrationExecCount.Add(1)
+		// Existing large DB with pending schema migrations runs on an isolated ephemeral
+		// single-connection *sql.DB (physically purged via PRAGMA shrink_memory + Close +
+		// debug.FreeOSMemory) before opening the resident 8-connection Store.db pool. INVARIANT(§2.5)
+		if err := withHeavyTaskDB(context.Background(), path, heavyTaskConnOptions{}, func(migDB *sql.DB) error {
+			if _, err := migDB.Exec(schema); err != nil {
+				return fmt.Errorf("apply schema: %w", err)
+			}
+			if err := applyMigrationsLogged(migDB, logger); err != nil {
+				return fmt.Errorf("apply migrations: %w", err)
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if logger != nil {
+			logger.Info("database stage complete", "stage", "schema_and_migrations", "duration_ms", time.Since(stageStart).Milliseconds())
+		}
+	}
+
 	if logger != nil {
 		logger.Info("database stage start", "stage", "open_sqlite")
 	}
@@ -138,40 +276,34 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Pin to a single connection while running schema + migrations so PRAGMA cache_size=-65536
-	// accelerates index creation on that sole connection and is deterministically restored before
-	// expanding the connection pool. INVARIANT(§2.5)
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	if _, err := db.Exec(fmt.Sprintf("PRAGMA cache_size=%d", migrationSQLiteCacheSizeKB)); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("configure migration cache_size: %w", err)
-	}
 	if logger != nil {
 		logger.Info("database stage complete", "stage", "open_sqlite", "duration_ms", time.Since(stageStart).Milliseconds())
 	}
 
-	if logger != nil {
-		logger.Info("database stage start", "stage", "schema_and_migrations")
-	}
-	stageStart = time.Now()
-	if _, err := db.Exec(schema); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("apply schema: %w", err)
-	}
-	if err := applyMigrationsLogged(db, logger); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("apply migrations: %w", err)
-	}
-	db, err = restoreMigrationCacheSize(db, dsn)
-	if err != nil {
-		return nil, err
+	if !useHeavyMigration {
+		if logger != nil {
+			logger.Info("database stage start", "stage", "schema_and_migrations")
+		}
+		stageStart = time.Now()
+		// New, small (<4 MiB), or already up-to-date databases run lightweight schema +
+		// idempotent migration checks strictly at defaultSQLiteCacheSizeKB (-16384 KiB)
+		// with zero cache_size elevation and zero STW FreeOSMemory(). INVARIANT(§2.5)
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		if _, err := db.Exec(schema); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("apply schema: %w", err)
+		}
+		if err := applyMigrationsLogged(db, logger); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("apply migrations: %w", err)
+		}
+		if logger != nil {
+			logger.Info("database stage complete", "stage", "schema_and_migrations", "duration_ms", time.Since(stageStart).Milliseconds())
+		}
 	}
 	db.SetMaxOpenConns(8)
 	db.SetMaxIdleConns(4)
-	if logger != nil {
-		logger.Info("database stage complete", "stage", "schema_and_migrations", "duration_ms", time.Since(stageStart).Milliseconds())
-	}
 
 	if err := os.Chmod(path, 0o600); err != nil {
 		db.Close()
@@ -272,32 +404,6 @@ func (s *Store) StartSearchFTSWorker(delay time.Duration) {
 		}
 		s.startSearchFTSWorker()
 	}()
-}
-
-func restoreMigrationCacheSize(db *sql.DB, dsn string) (*sql.DB, error) {
-	ctx := context.Background()
-	restored := false
-	if conn, err := db.Conn(ctx); err == nil {
-		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA cache_size=%d", defaultSQLiteCacheSizeKB)); err == nil {
-			var got int
-			if qErr := conn.QueryRowContext(ctx, "PRAGMA cache_size").Scan(&got); qErr == nil && got == defaultSQLiteCacheSizeKB {
-				restored = true
-			}
-		}
-		if !restored {
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		}
-		_ = conn.Close()
-	}
-	if !restored {
-		_ = db.Close()
-		reopened, err := openDatabaseSQLite(dsn)
-		if err != nil {
-			return nil, fmt.Errorf("reopen sqlite after cache_size restore failure: %w", err)
-		}
-		db = reopened
-	}
-	return db, nil
 }
 
 func (s *Store) Close() error {
@@ -953,25 +1059,7 @@ func (s *Store) DeleteLibrary(ctx context.Context, id string) error {
 
 	var coverRefs []string
 	cleanup := s.importedCoverCleanup()
-	if err := func() error {
-		conn, err := s.db.Conn(ctx)
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
-
-		if bookCount > 5000 {
-			_, _ = conn.ExecContext(ctx, `PRAGMA cache_size = -131072`)
-			defer conn.ExecContext(context.Background(), `PRAGMA cache_size = -16384`)
-		}
-
-		mtx, err := beginConnTx(ctx, conn)
-		if err != nil {
-			return err
-		}
-		defer mtx.Rollback()
-		tx := mtx.tx
-
+	runDeleteTx := func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
 			return err
 		}
@@ -1004,6 +1092,7 @@ SELECT EXISTS(
 			}
 		}
 		if cleanup != nil {
+			var err error
 			coverRefs, err = queryImportedCoverRefs(ctx, tx, `
 SELECT c.cover_ref FROM series s JOIN series_cover_candidates c ON c.series_id=s.id
 WHERE s.library_id=? AND c.cover_kind='imported_file'
@@ -1040,9 +1129,20 @@ WHERE union_series_id IN (SELECT id FROM series WHERE library_id=?)`, id); err !
 		if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+1, progress=progress+1 WHERE id=1`); err != nil {
 			return err
 		}
-		return mtx.Commit()
-	}(); err != nil {
-		return err
+		return nil
+	}
+	var deleteErr error
+	if bookCount > 5000 {
+		// Large library deletion uses an isolated ephemeral heavy-task connection so
+		// resident Store.db pooled connections stay locked at -16384 KiB. INVARIANT(§2.5)
+		deleteErr = s.withHeavyTaskConn(ctx, heavyTaskConnOptions{}, func(conn *sql.Conn) error {
+			return withConnTx(ctx, conn, runDeleteTx)
+		})
+	} else {
+		deleteErr = s.WithTx(ctx, runDeleteTx)
+	}
+	if deleteErr != nil {
+		return deleteErr
 	}
 	s.invalidateArchiveIndexStats()
 	if drainErr := s.DrainSearchFTSDirty(ctx); drainErr != nil {

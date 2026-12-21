@@ -14,25 +14,27 @@
 - **易踩坑与破坏面**：在 `GetFresh` 同步 `UPDATE cache_entries` 或无超时直调 `cache.Put`，会在扫库/刮削/联合刷新持写锁期间令前台翻页卡死超时。
 - **守卫单测**：`internal/cache/cache_test.go`、`internal/database/busy_retry_test.go`、`internal/httpserver/v40_w2a_test.go`。
 
-### 2.3 `zip_indexes` 列表查询必走 `idx_zip_indexes_summary` 覆盖索引与 `ClearArchiveIndexes` 批模式契约
+### 2.3 `zip_indexes` 列表查询必走 `idx_zip_indexes_summary` 覆盖索引、反查与 `ClearArchiveIndexes` 批模式契约
 - **契约红线**：
   - `zip_indexes.index_json` 单行落溢出页；除显式读正文（`ArchiveIndexRaw`/`ArchiveIndexRawForVersion`/`insertUnionZipIndexesTx`）与首次回填（`ensureStatsRollupTables`）外，全仓 `internal/` 生产代码所有 `FROM`/`JOIN zip_indexes` 必显式携带 `INDEXED BY idx_zip_indexes_summary`（AST 静态门禁强校验）。
+  - 5 表派生版本迁移（`migrateBookDerivedVersions`）须经 `derivedBookVersionNeedsCheck` 在 Go 内存前置过滤整秒及已规范毫秒行，未变行直接跳过（不回表查 `books` 且对 `zip_indexes` 触发 `0` 行 `UPDATE` 杜绝溢出页写放大）；联合库全量归档索引补齐（`queryUnionZipIndexesToSync`/`syncUnionZipIndexesTx`）必从 `zip_indexes z INDEXED BY idx_zip_indexes_summary` 反向关联 `union_book_sources ubs INDEXED BY idx_union_book_sources_src` 并由 Go 按最小 `priority` 去重排序，消除大库 `books` 全扫与 `TEMP B-TREE`。
   - `books` 维护部分索引 `idx_books_epub_state_nonempty`；`Store.ClearArchiveIndexes` 单事务内先置 `bulk_mode = 1`、清表、归零 `global_stats_rollup.zip_index_count` 并经该部分索引清非空 EPUB 状态列，事务末复原 `bulk_mode = 0` 且仅受影响行数 `> 0` 时单次递增 `shelf_revision.progress + 1`（绝不递增 `catalog`）。
-- **易踩坑与破坏面**：去 `INDEXED BY`、多选索引外列、删部分索引或漏开 `bulk_mode`，会在低 IOPS NAS 回表扫数百 MB 溢出页或全表 `books`，拖垮延迟并放大写锁。
-- **守卫单测**：`internal/database/perf_query_plan_gate_test.go`、`internal/database/union_writeback_test.go`。
+- **易踩坑与破坏面**：去 `INDEXED BY`、多选索引外列、无前置过滤盲目原地 `UPDATE zip_indexes`、从 `books` 正向扫 50 万行补索引、删部分索引或漏开 `bulk_mode`，会在低 IOPS NAS 回表或重写数百 MB 溢出页，拖垮延迟并放大写锁。
+- **守卫单测**：`internal/database/perf_query_plan_gate_test.go`、`internal/database/book_version_migration_test.go`、`internal/database/union_writeback_test.go`。
 
 ### 2.4 联合库配置变更须短事务先提交再走 `tx == nil` 分块增量刷新
 - **契约红线**：联合库编辑与层配置更新必先短事务提交元数据，再在 `tx == nil` 下分块增量物化刷新；纯改名跳过全量重算。
 - **易踩坑与破坏面**：将数十万册联合库物化塞入单长事务会独占 SQLite 写锁，拖垮进度保存、登录与扫库。
 - **守卫单测**：`internal/database/union_test.go`。
 
-### 2.5 启动迁移单连接纪律、Android 临时目录固定、事务外关外键与缩略图 `cleanupOrphans` TOCTOU 防护
+### 2.5 常驻池防页滞留、重任务独立连接销毁、Android 临时目录固定、事务外关外键与缩略图 `cleanupOrphans` TOCTOU 防护
 - **契约红线**：
   - **Android `PRAGMA temp_store_directory` 单次固定**：`mobile/bridge.go` 在打开任意 SQLite 库前必单次调 `prepareSQLiteTemp` 固定临时目录至应用缓存，运行期严禁再变更。
-  - **单连接迁移 `cache_size` 恢复与事务外关外键**：启动迁移（`SetMaxOpenConns(1)`）及 `RunStartupUpgrade` 独立连接临时调大 `PRAGMA cache_size` 后，放开连接池或归还前必恢复 `defaultSQLiteCacheSizeKB`（失败标 `driver.ErrBadConn` 丢弃）；单连接阶段持 `db.Conn` 或未关闭 `*sql.Rows` 时严禁嵌套调用 `db.*`/`beginDBTx`。因事务内 `PRAGMA foreign_keys = OFF` 无效，**任何含 `DROP TABLE` 重建父表的迁移必在独立 `*sql.Conn` 事务外关外键、退出前恢复（失败标 `driver.ErrBadConn`）并先 `conn.Close()` 再继续单连接查询**。
+  - **常驻池零拔高 `cache_size` 与重任务用完即焚**：`Store.db` 常驻 8 连接池全程锁死 `defaultSQLiteCacheSizeKB = -16384`（`16 MiB`），严禁在常驻池借出连接上拔高 `PRAGMA cache_size`（由 AST 静态门禁强校验）。新建/小库（`< 4 MiB`）与已最新大库热重启经只读预检跳过重型建表迁移路径（直接以 `-16384` 启动零 STW GC）；仅已存在大库（`>= 4 MiB`）检出待执行 Schema 迁移时经 `withHeavyTaskDB` 独立连接执行。所有大内存重任务——大库 Schema 迁移（`withHeavyTaskDB`）、`runFusedStartupUpgrade`、`runBookVersionV2Upgrade`、主库 FTS5 全量重建、大库 `DeleteLibrary`、大联合库写刷新（`withHeavyTaskConn`，`MaxOpenConns(1)`、`MaxIdleConns(0)`，内存测试库安全退化不放大缓存）及达到规模阈值（`>= 4 MiB` 或 `>= 1000` 行）的 Bangumi/Extmeta 侧车全量构建——必经独立临时单连接按 `ComputeHeavySQLiteCacheKB()` 动态配置（取宿主机可用内存与容器 cgroup 剩余上限最小值的 `30%`，服务端 `[32 MiB, 2048 MiB]`、Android 封顶 `48 MiB`），且在 `defer` 强制执行 `PRAGMA shrink_memory` + 物理关闭临时连接/句柄 + `debug.FreeOSMemory()` 退还 OS 物理页；执行期间严禁嵌套回 `s.db` 开启第二个写事务。
+  - **单连接迁移纪律与事务外关外键**：单连接迁移阶段持 `db.Conn` 或未关闭 `*sql.Rows` 时严禁嵌套调用 `db.*`/`beginDBTx`。因事务内 `PRAGMA foreign_keys = OFF` 无效，**任何含 `DROP TABLE` 重建父表的迁移必在独立 `*sql.Conn` 事务外关外键、退出前恢复（失败标 `driver.ErrBadConn`）并先 `conn.Close()` 再继续单连接查询**。
   - **缩略图 `cleanupOrphans` TOCTOU 防护**：后台清扫跳过 `.` 前缀临时文件与未满 `orphanMinAge` 的新文件，并与原子写回互斥。
-- **易踩坑与破坏面**：Android 未定临时目录令大排序报 `SQLITE_FULL/CANTOPEN`；事务内关外键失效借 `ON DELETE CASCADE` 清空子表；单连接嵌套借连接直接死锁；未恢复 `cache_size` 在低内存设备 OOM；无年龄豁免清扫误删在途封面。
-- **守卫单测**：`internal/database/migrations_test.go`、`internal/database/v30_multiuser_test.go`、`mobile/sqlite_temp_test.go`、`internal/thumbnail/pillar1_test.go`、`internal/httpserver/invariants_gate_test.go`。
+- **易踩坑与破坏面**：在常驻池拔高 `cache_size` 会因 `modernc.org/sqlite` 虚拟 C 堆滞留导致高水位内存长期不回落；重任务连接内嵌套 `s.db` 写事务会触发 WAL 单写者自锁；Android 未定临时目录令大排序报 `SQLITE_FULL/CANTOPEN`；事务内关外键失效借 `ON DELETE CASCADE` 清空子表；单连接嵌套借连接直接死锁；无年龄豁免清扫误删在途封面。
+- **守卫单测**：`internal/database/heavy_conn_test.go`、`internal/database/heavy_conn_mem_linux_test.go`、`internal/database/migrations_test.go`、`internal/database/v30_multiuser_test.go`、`mobile/sqlite_temp_test.go`、`internal/thumbnail/pillar1_test.go`、`internal/httpserver/invariants_gate_test.go`。
 
 ### 2.6 外部增量入库（`CommitScopedRefresh`）、三套全局锁序、平台监听语义与跨源匹配红线
 - **契约红线**：

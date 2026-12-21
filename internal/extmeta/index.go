@@ -10,10 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -110,12 +112,43 @@ func BuildSidecarIndex(
 	_ = os.Remove(stagingPath)
 	defer os.Remove(stagingPath)
 
+	const (
+		sidecarHeavyBuildMinBytes = 4 << 20 // 4 MiB
+		sidecarHeavyBuildMinRows  = 1000
+	)
+	useHeavyCache := false
+	if fi, statErr := os.Stat(upstreamDBPath); statErr == nil && fi.Size() >= sidecarHeavyBuildMinBytes {
+		useHeavyCache = true
+	}
+
 	sideDB, err := openExtmetaSQLite(database.SQLiteFileURI(stagingPath, ""))
 	if err != nil {
 		return fmt.Errorf("create sidecar sqlite: %w", err)
 	}
-	defer sideDB.Close()
+	sideDB.SetMaxOpenConns(1)
+	sideDB.SetMaxIdleConns(1)
+	sideClosed := false
+	var indexedCount int64
+	// Sidecar staging build uses an isolated ephemeral single connection; when source
+	// volume reaches the heavy threshold (>=4 MiB or >=1000 rows), elevate cache_size
+	// dynamically and physically release SQLite C-heap pages via FreeOSMemory on exit. INVARIANT(§2.5)
+	defer func() {
+		if !sideClosed {
+			shrinkCtx, shrinkCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = sideDB.ExecContext(shrinkCtx, `PRAGMA shrink_memory`)
+			shrinkCancel()
+			_ = sideDB.Close()
+		}
+		if useHeavyCache || indexedCount >= sidecarHeavyBuildMinRows {
+			debug.FreeOSMemory()
+		}
+	}()
 
+	if useHeavyCache {
+		if _, err := sideDB.ExecContext(ctx, fmt.Sprintf("PRAGMA cache_size = %d", database.ComputeHeavySQLiteCacheKB())); err != nil {
+			return fmt.Errorf("configure sidecar cache_size: %w", err)
+		}
+	}
 	if _, err := sideDB.ExecContext(ctx, `
 PRAGMA journal_mode = MEMORY;
 PRAGMA synchronous = OFF;
@@ -147,7 +180,6 @@ CREATE VIRTUAL TABLE ext_fts USING fts5(
 		return fmt.Errorf("init sidecar schema: %w", err)
 	}
 
-	var indexedCount int64
 	switch resolvedSchema {
 	case SchemaMangaAlphaMetaV1, SchemaMangaAlphaMetaV2:
 		indexedCount, err = buildSidecarFromMangaAlphaMetaV1(ctx, upDB, sideDB, onProgress)
@@ -174,6 +206,10 @@ PRAGMA journal_mode = DELETE;
 		return fmt.Errorf("finalize sidecar indexes: %w", err)
 	}
 
+	shrinkCtx, shrinkCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, _ = sideDB.ExecContext(shrinkCtx, `PRAGMA shrink_memory`)
+	shrinkCancel()
+	sideClosed = true
 	if err := sideDB.Close(); err != nil {
 		return err
 	}
