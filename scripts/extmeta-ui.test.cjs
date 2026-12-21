@@ -2507,8 +2507,10 @@ test('library source export card excludes union libraries, defaults to all_cover
   assert.equal(h.createdAnchors.at(-1).download, 'mangaalpha-library-meta-test.sqlite');
 });
 
-test('metadata data tools cards exclude union libraries, default ComicInfo to edited_only, and download txt/zip with exact payloads', async () => {
+test('metadata data tools cards exclude union libraries, default ComicInfo to edited_only, and trigger native GET streaming downloads without resp.blob()', async () => {
   const fetchCalls = [];
+  let blobCalled = false;
+  let busyMode = false;
   const libsWithUnion = [
     { id: 'lib-local-1', name: '本地主库', providerType: 'local', enabled: true },
     { id: 'lib-115-2', name: '网盘归档库', providerType: '115', enabled: true, unionParentId: 'lib-union-9' },
@@ -2519,20 +2521,23 @@ test('metadata data tools cards exclude union libraries, default ComicInfo to ed
     apiImpl: async () => ({}),
     fetchImpl: async (url, opts) => {
       fetchCalls.push({ url, opts });
-      if (url === '/admin/api/metadata/export-duplicates-log') {
+      if (busyMode) {
+        return { ok: false, status: 429, headers: { get: () => '' } };
+      }
+      if (url.startsWith('/admin/api/metadata/export-duplicates-log')) {
         return {
           ok: true,
           status: 200,
           headers: { get: (k) => (String(k).toLowerCase() === 'content-disposition' ? 'attachment; filename="mangaalpha-duplicates-20250115.txt"' : '') },
-          blob: async () => new h.ctx.Blob(['duplicates report'], { type: 'text/plain; charset=utf-8' }),
+          blob: async () => { blobCalled = true; throw new Error('must not buffer large download into JS Blob'); },
         };
       }
-      if (url === '/admin/api/metadata/export-comicinfo-zip') {
+      if (url.startsWith('/admin/api/metadata/export-comicinfo-zip')) {
         return {
           ok: true,
           status: 200,
           headers: { get: (k) => (String(k).toLowerCase() === 'content-disposition' ? 'attachment; filename="mangaalpha-comicinfo-20250115.zip"' : '') },
-          blob: async () => new h.ctx.Blob(['PK\x03\x04'], { type: 'application/zip' }),
+          blob: async () => { blobCalled = true; throw new Error('must not buffer large download into JS Blob'); },
         };
       }
       throw new Error(`unexpected fetch url: ${url}`);
@@ -2559,23 +2564,24 @@ test('metadata data tools cards exclude union libraries, default ComicInfo to ed
   assert.equal(ciEdited.checked, true);
   assert.equal(ciAllScraped.checked, false);
 
-  // 1. Export duplicates log with default all physical libraries.
+  // 1. Export duplicates log with default all physical libraries: HEAD preflight + native <a href download>.
   await h.doc.getElementById('extmeta-dup-export-btn').onclick();
   await flushMicrotasks();
   assert.equal(fetchCalls.length, 1);
   assert.equal(fetchCalls[0].url, '/admin/api/metadata/export-duplicates-log');
-  assert.equal(fetchCalls[0].opts.method, 'POST');
+  assert.equal(fetchCalls[0].opts.method, 'HEAD');
   assert.equal(fetchCalls[0].opts.headers['X-FK115-UI'], '1');
   assert.equal(fetchCalls[0].opts.headers['X-FK115-User-Id'], 'admin');
-  assert.deepEqual(JSON.parse(fetchCalls[0].opts.body), { libraryIds: [] });
+  assert.equal(h.createdAnchors.at(-1).href, '/admin/api/metadata/export-duplicates-log');
   assert.equal(h.createdAnchors.at(-1).download, 'mangaalpha-duplicates-20250115.txt');
 
   // 2. Export ComicInfo.xml with default edited_only scope and all physical libraries.
   await h.doc.getElementById('extmeta-ci-export-btn').onclick();
   await flushMicrotasks();
   assert.equal(fetchCalls.length, 2);
-  assert.equal(fetchCalls[1].url, '/admin/api/metadata/export-comicinfo-zip');
-  assert.deepEqual(JSON.parse(fetchCalls[1].opts.body), { scope: 'edited_only', libraryIds: [] });
+  assert.equal(fetchCalls[1].url, '/admin/api/metadata/export-comicinfo-zip?scope=edited_only');
+  assert.equal(fetchCalls[1].opts.method, 'HEAD');
+  assert.equal(h.createdAnchors.at(-1).href, '/admin/api/metadata/export-comicinfo-zip?scope=edited_only');
   assert.equal(h.createdAnchors.at(-1).download, 'mangaalpha-comicinfo-20250115.zip');
 
   // 3. Switch ComicInfo scope to all_scraped and select a specific physical library; verify draft survives repaint.
@@ -2593,5 +2599,19 @@ test('metadata data tools cards exclude union libraries, default ComicInfo to ed
   await h.doc.getElementById('extmeta-ci-export-btn').onclick();
   await flushMicrotasks();
   assert.equal(fetchCalls.length, 3);
-  assert.deepEqual(JSON.parse(fetchCalls[2].opts.body), { scope: 'all_scraped', libraryIds: ['lib-local-1'] });
+  assert.equal(fetchCalls[2].url, '/admin/api/metadata/export-comicinfo-zip?scope=all_scraped&libraryIds=lib-local-1');
+  assert.equal(fetchCalls[2].opts.method, 'HEAD');
+  assert.equal(h.createdAnchors.at(-1).href, '/admin/api/metadata/export-comicinfo-zip?scope=all_scraped&libraryIds=lib-local-1');
+
+  // 4. Busy server (429 EXPORT_IN_PROGRESS) shows error toast and does NOT trigger anchor navigation.
+  const anchorsBefore429 = h.createdAnchors.length;
+  busyMode = true;
+  await h.doc.getElementById('extmeta-ci-export-btn').onclick();
+  await flushMicrotasks();
+  assert.equal(h.createdAnchors.length, anchorsBefore429);
+  assert.ok(h.toasts.some((t) => t.kind === 'error' && /正在进行/.test(t.msg)));
+
+  // Confirm zero JS Blob buffering occurred across all streaming exports.
+  assert.equal(blobCalled, false);
+  assert.equal(h.blobDownloads.length, 0);
 });

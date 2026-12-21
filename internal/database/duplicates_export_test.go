@@ -2,6 +2,7 @@ package database
 
 import (
 	"bytes"
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -265,5 +266,82 @@ INSERT INTO books(id, series_id, library_id, file_id, parent_cid, name, size, pi
 	}
 	if len(scopedReport.BookGroups) != 1 || scopedReport.BookGroups[0].FileName != "Vol.02.cbz" {
 		t.Fatalf("scoped BookGroups = %+v, want only intra-series Vol.02.cbz", scopedReport.BookGroups)
+	}
+}
+
+func TestBuildDuplicateAuditReportUsesIsolatedReadOnlyTempFileConn(t *testing.T) {
+	ctx := t.Context()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "dup-temp-file.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if err := store.UpsertLibrary(ctx, Library{
+		ID: "lib_ro_1", Name: "物理库", ProviderType: ProviderLocal, RootCID: "local:/ro1", RootPath: "/nonexistent/ro1", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := "2026-07-06T12:00:00Z"
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id, library_id, cid, name, relative_path, books_count, created_at, updated_at, seen_scan_id) VALUES
+  ('s_ro_1', 'lib_ro_1', 'c1', 'SeriesA', 'SeriesA', 2, ?, ?, 'scan1');
+INSERT INTO books(id, series_id, library_id, file_id, parent_cid, name, size, pick_code, number_sort, created_at, updated_at, seen_scan_id) VALUES
+  ('b_ro_1', 's_ro_1', 'lib_ro_1', 'f1', 'c1', 'Same.cbz', 1024, '', 1, ?, ?, 'scan1'),
+  ('b_ro_2', 's_ro_1', 'lib_ro_1', 'f2', 'c1', 'Same.cbz', 1024, '', 2, ?, ?, 'scan1')`,
+		now, now, now, now, now, now,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify isolated read-only temp-file connection PRAGMAs and write rejection.
+	if err := store.withReadOnlyTempFileConn(ctx, func(conn *sql.Conn) error {
+		var tempStore, queryOnly, cacheSize int
+		if err := conn.QueryRowContext(ctx, `
+SELECT (SELECT temp_store FROM pragma_temp_store),
+       (SELECT query_only FROM pragma_query_only),
+       (SELECT cache_size FROM pragma_cache_size)`).Scan(&tempStore, &queryOnly, &cacheSize); err != nil {
+			return err
+		}
+		if tempStore != 1 {
+			t.Fatalf("isolated temp_store = %d, want 1 (FILE)", tempStore)
+		}
+		if queryOnly != 1 {
+			t.Fatalf("isolated query_only = %d, want 1", queryOnly)
+		}
+		if cacheSize != -16384 {
+			t.Fatalf("isolated cache_size = %d, want -16384", cacheSize)
+		}
+		if _, wErr := conn.ExecContext(ctx, `UPDATE libraries SET name = 'mutated' WHERE id = 'lib_ro_1'`); wErr == nil {
+			t.Fatal("expected read-only temp-file connection to reject writes")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("withReadOnlyTempFileConn: %v", err)
+	}
+
+	// 2. Verify BuildDuplicateAuditReport routes Category 2 through the isolated temp-file connection.
+	before := duplicateAuditTempFileConnCount.Load()
+	report, err := store.BuildDuplicateAuditReport(ctx, DuplicateExportOptions{})
+	if err != nil {
+		t.Fatalf("BuildDuplicateAuditReport: %v", err)
+	}
+	after := duplicateAuditTempFileConnCount.Load()
+	if after <= before {
+		t.Fatalf("expected BuildDuplicateAuditReport to execute on isolated temp-file conn (before=%d after=%d)", before, after)
+	}
+	if len(report.BookGroups) != 1 || report.BookGroups[0].FileName != "Same.cbz" {
+		t.Fatalf("unexpected Category 2 duplicate groups: %+v", report.BookGroups)
+	}
+
+	// 3. Verify resident Store.db pool still keeps default temp_store=2 (MEMORY) and cache_size=-16384.
+	var poolTempStore, poolCacheSize int
+	if err := store.DB().QueryRowContext(ctx, `
+SELECT (SELECT temp_store FROM pragma_temp_store),
+       (SELECT cache_size FROM pragma_cache_size)`).Scan(&poolTempStore, &poolCacheSize); err != nil {
+		t.Fatal(err)
+	}
+	if poolTempStore != 2 || poolCacheSize != -16384 {
+		t.Fatalf("resident pool mutated: temp_store=%d cache_size=%d, want 2 and -16384", poolTempStore, poolCacheSize)
 	}
 }

@@ -1,14 +1,17 @@
 package extmeta
 
 import (
-	"archive/zip"
 	"bufio"
+	"bytes"
+	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path"
@@ -344,7 +347,8 @@ func formatComicInfoAgeRating(ageRating *int, isNSFW bool) string {
 type ComicInfoExportOptions struct {
 	Scope      string   // "edited_only" (default) or "all_scraped"
 	LibraryIDs []string // Optional physical library internal IDs; union libraries are always excluded
-	TempDir    string   // Optional temp dir for spilling manifest.json entries (keeps RAM < 16 MiB)
+	TempDir    string   // Optional temp dir for spilling manifest & ZIP central directory (keeps RAM < 16 MiB)
+	OnReady    func()   // Optional hook invoked after DB & temp-file preflight succeed, immediately before streaming ZIP bytes
 }
 
 // ComicInfoManifest describes the root manifest.json included in the exported ZIP.
@@ -612,13 +616,15 @@ func ExportComicInfoZip(
 	spillBuf := bufio.NewWriterSize(manifestSpill, 32<<10)
 
 	exportedAt := time.Now().UTC()
-	zw := zip.NewWriter(w)
-	closed := false
-	defer func() {
-		if !closed {
-			_ = zw.Close()
-		}
-	}()
+	zw, err := newStreamingZipWriter(w, tempDir)
+	if err != nil {
+		return ComicInfoExportStats{}, err
+	}
+	defer zw.Abort()
+
+	if opts.OnReady != nil {
+		opts.OnReady()
+	}
 
 	// Disambiguate sanitized top-level library directories (case-insensitive for Windows/macOS).
 	usedLibDirs := make(map[string]int, len(libs))
@@ -780,16 +786,7 @@ func ExportComicInfoZip(
 						return stats, err
 					}
 
-					hdr := &zip.FileHeader{
-						Name:     zipPath,
-						Method:   zip.Deflate,
-						Modified: exportedAt,
-					}
-					entryWriter, err := zw.CreateHeader(hdr)
-					if err != nil {
-						return stats, err
-					}
-					if _, err := entryWriter.Write(xmlBytes); err != nil {
+					if err := zw.WriteBytes(zipPath, exportedAt, xmlBytes); err != nil {
 						return stats, err
 					}
 
@@ -828,46 +825,553 @@ func ExportComicInfoZip(
 	if err := spillBuf.Flush(); err != nil {
 		return stats, err
 	}
+	spillInfo, err := manifestSpill.Stat()
+	if err != nil {
+		return stats, err
+	}
 	if _, err := manifestSpill.Seek(0, io.SeekStart); err != nil {
 		return stats, err
 	}
 
-	manifestHdr := &zip.FileHeader{
-		Name:     "manifest.json",
-		Method:   zip.Deflate,
-		Modified: exportedAt,
-	}
-	mw, err := zw.CreateHeader(manifestHdr)
-	if err != nil {
-		return stats, err
-	}
 	exportedAtJSON, _ := json.Marshal(exportedAt.Format(time.RFC3339))
 	scopeJSON, _ := json.Marshal(scope)
 	prefix := fmt.Sprintf("{\n  \"exportedAt\": %s,\n  \"scope\": %s,\n  \"totalXmlFiles\": %d,\n  \"entries\": [",
 		exportedAtJSON, scopeJSON, stats.TotalXMLFiles)
+	suffix := "]\n}\n"
 	if stats.TotalXMLFiles > 0 {
 		prefix += "\n"
+		suffix = "\n  ]\n}\n"
 	}
-	if _, err := io.WriteString(mw, prefix); err != nil {
-		return stats, err
+	expectedManifestBytes := uint64(len(prefix)) + uint64(len(suffix))
+	if stats.TotalXMLFiles > 0 && spillInfo.Size() > 0 {
+		expectedManifestBytes += uint64(spillInfo.Size())
 	}
-	if stats.TotalXMLFiles > 0 {
-		if _, err := io.Copy(mw, manifestSpill); err != nil {
-			return stats, err
+
+	if err := zw.WriteStream("manifest.json", exportedAt, expectedManifestBytes, func(mw io.Writer) error {
+		if _, err := io.WriteString(mw, prefix); err != nil {
+			return err
 		}
-		if _, err := io.WriteString(mw, "\n  "); err != nil {
-			return stats, err
+		if stats.TotalXMLFiles > 0 {
+			if _, err := io.Copy(mw, manifestSpill); err != nil {
+				return err
+			}
 		}
-	}
-	if _, err := io.WriteString(mw, "]\n}\n"); err != nil {
+		_, err := io.WriteString(mw, suffix)
+		return err
+	}); err != nil {
 		return stats, err
 	}
 
-	closed = true
 	if err := zw.Close(); err != nil {
 		return stats, err
 	}
 	return stats, nil
+}
+
+const (
+	zipLocalFileHeaderSig      uint32 = 0x04034b50
+	zipDataDescriptorSig       uint32 = 0x08074b50
+	zipCentralDirHeaderSig     uint32 = 0x02014b50
+	zip64EndOfCentralDirSig    uint32 = 0x06064b50
+	zip64EndOfCentralDirLocSig uint32 = 0x07064b50
+	zipEndOfCentralDirSig      uint32 = 0x06054b50
+
+	zipMethodDeflate      uint16 = 8
+	zipFlagDataDescriptor uint16 = 1 << 3
+	zipFlagUTF8           uint16 = 1 << 11
+
+	zipVersion20          uint16 = 20
+	zipVersion45          uint16 = 45
+	zipCreatorUnix        uint16 = 3 << 8
+	zipUnixRegularFileExt uint32 = 0o100644 << 16
+
+	zip64ExtraID uint16 = 0x0001
+	zipMaxUint16 uint64 = 0xFFFF
+	zipMaxUint32 uint64 = 0xFFFFFFFF
+)
+
+// streamingZipWriter streams standard ZIP/ZIP64 entries directly to an io.Writer
+// while spilling Central Directory records to a temporary disk file so exporting
+// 500,000+ ComicInfo.xml entries stays in O(1) constant heap memory (< 16 MiB).
+// On any write error or Abort(), it cleans up the temp file WITHOUT writing EOCD
+// so partial responses can never masquerade as valid archives.
+type streamingZipWriter struct {
+	bw          *bufio.Writer
+	offset      uint64
+	cdFile      *os.File
+	cdBuf       *bufio.Writer
+	cdPath      string
+	cdBytes     uint64
+	records     uint64
+	deflateBuf  bytes.Buffer
+	flateWriter *flate.Writer
+	failed      bool
+	closed      bool
+}
+
+func newStreamingZipWriter(w io.Writer, tempDir string) (*streamingZipWriter, error) {
+	cdFile, err := os.CreateTemp(tempDir, ".fk115-upload-part-comicinfo-cd-*.tmp")
+	if err != nil {
+		return nil, err
+	}
+	fw, err := flate.NewWriter(io.Discard, flate.DefaultCompression)
+	if err != nil {
+		cdPath := cdFile.Name()
+		_ = cdFile.Close()
+		_ = os.Remove(cdPath)
+		return nil, err
+	}
+	return &streamingZipWriter{
+		bw:          bufio.NewWriterSize(w, 64<<10),
+		cdFile:      cdFile,
+		cdBuf:       bufio.NewWriterSize(cdFile, 32<<10),
+		cdPath:      cdFile.Name(),
+		flateWriter: fw,
+	}, nil
+}
+
+func (z *streamingZipWriter) cleanupTemp() {
+	if z.cdFile != nil {
+		_ = z.cdFile.Close()
+		z.cdFile = nil
+	}
+	if z.cdPath != "" {
+		_ = os.Remove(z.cdPath)
+		z.cdPath = ""
+	}
+}
+
+// Abort releases the spilled central directory temp file without writing any ZIP
+// central directory or EOCD trailer to the output stream.
+func (z *streamingZipWriter) Abort() {
+	if z == nil || z.closed {
+		return
+	}
+	z.failed = true
+	z.closed = true
+	z.cleanupTemp()
+}
+
+func (z *streamingZipWriter) writeOut(p []byte) error {
+	n, err := z.bw.Write(p)
+	z.offset += uint64(n)
+	if err != nil {
+		z.failed = true
+		return err
+	}
+	return nil
+}
+
+func (z *streamingZipWriter) writeCD(p []byte) error {
+	n, err := z.cdBuf.Write(p)
+	z.cdBytes += uint64(n)
+	if err != nil {
+		z.failed = true
+		return err
+	}
+	return nil
+}
+
+func zipTimeToDOS(t time.Time) (dosTime, dosDate uint16) {
+	if t.IsZero() {
+		return 0, 0
+	}
+	u := t.UTC()
+	year := u.Year()
+	if year < 1980 {
+		year = 1980
+	} else if year > 2107 {
+		year = 2107
+	}
+	dosTime = uint16(u.Second()/2 + u.Minute()<<5 + u.Hour()<<11)
+	dosDate = uint16(u.Day() + int(u.Month())<<5 + (year-1980)<<9)
+	return dosTime, dosDate
+}
+
+func (z *streamingZipWriter) writeCDRecord(
+	name string,
+	modTime time.Time,
+	flags uint16,
+	crcVal uint32,
+	compSize, uncompSize, localOffset uint64,
+) error {
+	if len(name) > int(zipMaxUint16) {
+		z.failed = true
+		return fmt.Errorf("zip entry name too long: %d bytes", len(name))
+	}
+
+	var extra [4 + 24]byte
+	extraLen := 0
+	verNeeded := zipVersion20
+	verMade := zipCreatorUnix | zipVersion20
+	cdComp := uint32(compSize)
+	cdUncomp := uint32(uncompSize)
+	cdOff := uint32(localOffset)
+
+	if uncompSize >= zipMaxUint32 || compSize >= zipMaxUint32 || localOffset >= zipMaxUint32 {
+		verNeeded = zipVersion45
+		verMade = zipCreatorUnix | zipVersion45
+		pos := 4
+		if uncompSize >= zipMaxUint32 {
+			cdUncomp = uint32(zipMaxUint32)
+			binary.LittleEndian.PutUint64(extra[pos:pos+8], uncompSize)
+			pos += 8
+		}
+		if compSize >= zipMaxUint32 {
+			cdComp = uint32(zipMaxUint32)
+			binary.LittleEndian.PutUint64(extra[pos:pos+8], compSize)
+			pos += 8
+		}
+		if localOffset >= zipMaxUint32 {
+			cdOff = uint32(zipMaxUint32)
+			binary.LittleEndian.PutUint64(extra[pos:pos+8], localOffset)
+			pos += 8
+		}
+		binary.LittleEndian.PutUint16(extra[0:2], zip64ExtraID)
+		binary.LittleEndian.PutUint16(extra[2:4], uint16(pos-4))
+		extraLen = pos
+	}
+
+	dosTime, dosDate := zipTimeToDOS(modTime)
+	var hdr [46]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], zipCentralDirHeaderSig)
+	binary.LittleEndian.PutUint16(hdr[4:6], verMade)
+	binary.LittleEndian.PutUint16(hdr[6:8], verNeeded)
+	binary.LittleEndian.PutUint16(hdr[8:10], flags)
+	binary.LittleEndian.PutUint16(hdr[10:12], zipMethodDeflate)
+	binary.LittleEndian.PutUint16(hdr[12:14], dosTime)
+	binary.LittleEndian.PutUint16(hdr[14:16], dosDate)
+	binary.LittleEndian.PutUint32(hdr[16:20], crcVal)
+	binary.LittleEndian.PutUint32(hdr[20:24], cdComp)
+	binary.LittleEndian.PutUint32(hdr[24:28], cdUncomp)
+	binary.LittleEndian.PutUint16(hdr[28:30], uint16(len(name)))
+	binary.LittleEndian.PutUint16(hdr[30:32], uint16(extraLen))
+	binary.LittleEndian.PutUint16(hdr[32:34], 0)
+	binary.LittleEndian.PutUint16(hdr[34:36], 0)
+	binary.LittleEndian.PutUint16(hdr[36:38], 0)
+	binary.LittleEndian.PutUint32(hdr[38:42], zipUnixRegularFileExt)
+	binary.LittleEndian.PutUint32(hdr[42:46], cdOff)
+
+	if err := z.writeCD(hdr[:]); err != nil {
+		return err
+	}
+	if err := z.writeCD([]byte(name)); err != nil {
+		return err
+	}
+	if extraLen > 0 {
+		if err := z.writeCD(extra[:extraLen]); err != nil {
+			return err
+		}
+	}
+	z.records++
+	return nil
+}
+
+// WriteBytes compresses data into a reusable buffer, writes a Local File Header + payload
+// directly to the output stream, and appends the entry's Central Directory record to disk.
+func (z *streamingZipWriter) WriteBytes(name string, modTime time.Time, data []byte) error {
+	if z.closed || z.failed {
+		return fmt.Errorf("streaming zip writer is closed")
+	}
+	if len(name) > int(zipMaxUint16) {
+		z.failed = true
+		return fmt.Errorf("zip entry name too long: %d bytes", len(name))
+	}
+
+	localOffset := z.offset
+	crcVal := crc32.ChecksumIEEE(data)
+
+	z.deflateBuf.Reset()
+	z.flateWriter.Reset(&z.deflateBuf)
+	if _, err := z.flateWriter.Write(data); err != nil {
+		z.failed = true
+		return err
+	}
+	if err := z.flateWriter.Close(); err != nil {
+		z.failed = true
+		return err
+	}
+	comp := z.deflateBuf.Bytes()
+
+	compSize := uint64(len(comp))
+	uncompSize := uint64(len(data))
+	flags := zipFlagUTF8
+
+	var extra [20]byte
+	extraLen := 0
+	verNeeded := zipVersion20
+	lfhComp := uint32(compSize)
+	lfhUncomp := uint32(uncompSize)
+	if compSize >= zipMaxUint32 || uncompSize >= zipMaxUint32 {
+		verNeeded = zipVersion45
+		lfhComp = uint32(zipMaxUint32)
+		lfhUncomp = uint32(zipMaxUint32)
+		binary.LittleEndian.PutUint16(extra[0:2], zip64ExtraID)
+		binary.LittleEndian.PutUint16(extra[2:4], 16)
+		binary.LittleEndian.PutUint64(extra[4:12], uncompSize)
+		binary.LittleEndian.PutUint64(extra[12:20], compSize)
+		extraLen = 20
+	}
+
+	dosTime, dosDate := zipTimeToDOS(modTime)
+	var lfh [30]byte
+	binary.LittleEndian.PutUint32(lfh[0:4], zipLocalFileHeaderSig)
+	binary.LittleEndian.PutUint16(lfh[4:6], verNeeded)
+	binary.LittleEndian.PutUint16(lfh[6:8], flags)
+	binary.LittleEndian.PutUint16(lfh[8:10], zipMethodDeflate)
+	binary.LittleEndian.PutUint16(lfh[10:12], dosTime)
+	binary.LittleEndian.PutUint16(lfh[12:14], dosDate)
+	binary.LittleEndian.PutUint32(lfh[14:18], crcVal)
+	binary.LittleEndian.PutUint32(lfh[18:22], lfhComp)
+	binary.LittleEndian.PutUint32(lfh[22:26], lfhUncomp)
+	binary.LittleEndian.PutUint16(lfh[26:28], uint16(len(name)))
+	binary.LittleEndian.PutUint16(lfh[28:30], uint16(extraLen))
+
+	if err := z.writeOut(lfh[:]); err != nil {
+		return err
+	}
+	if err := z.writeOut([]byte(name)); err != nil {
+		return err
+	}
+	if extraLen > 0 {
+		if err := z.writeOut(extra[:extraLen]); err != nil {
+			return err
+		}
+	}
+	if len(comp) > 0 {
+		if err := z.writeOut(comp); err != nil {
+			return err
+		}
+	}
+	if z.deflateBuf.Cap() > 256<<10 {
+		z.deflateBuf = bytes.Buffer{}
+	}
+	return z.writeCDRecord(name, modTime, flags, crcVal, compSize, uncompSize, localOffset)
+}
+
+type zipCountingSink struct {
+	writeFn func([]byte) error
+	count   uint64
+}
+
+func (c *zipCountingSink) Write(p []byte) (int, error) {
+	if err := c.writeFn(p); err != nil {
+		return 0, err
+	}
+	c.count += uint64(len(p))
+	return len(p), nil
+}
+
+type zipEntryHashWriter struct {
+	dst   io.Writer
+	crc   io.Writer
+	count uint64
+}
+
+func (w *zipEntryHashWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if n > 0 {
+		_, _ = w.crc.Write(p[:n])
+		w.count += uint64(n)
+	}
+	return n, err
+}
+
+// WriteStream streams an arbitrarily large entry (such as manifest.json) directly
+// through Deflate to the output stream using a ZIP Data Descriptor (O(1) memory).
+func (z *streamingZipWriter) WriteStream(
+	name string,
+	modTime time.Time,
+	expectedUncompSize uint64,
+	writeFn func(w io.Writer) error,
+) error {
+	if z.closed || z.failed {
+		return fmt.Errorf("streaming zip writer is closed")
+	}
+	if len(name) > int(zipMaxUint16) {
+		z.failed = true
+		return fmt.Errorf("zip entry name too long: %d bytes", len(name))
+	}
+
+	localOffset := z.offset
+	flags := zipFlagUTF8 | zipFlagDataDescriptor
+	useZip64DD := expectedUncompSize >= zipMaxUint32-4096
+
+	var extra [20]byte
+	extraLen := 0
+	verNeeded := zipVersion20
+	if useZip64DD {
+		verNeeded = zipVersion45
+		binary.LittleEndian.PutUint16(extra[0:2], zip64ExtraID)
+		binary.LittleEndian.PutUint16(extra[2:4], 16)
+		// With data descriptor set, ZIP64 LFH sizes are zero; true sizes follow in the 64-bit Data Descriptor.
+		extraLen = 20
+	}
+
+	dosTime, dosDate := zipTimeToDOS(modTime)
+	var lfh [30]byte
+	binary.LittleEndian.PutUint32(lfh[0:4], zipLocalFileHeaderSig)
+	binary.LittleEndian.PutUint16(lfh[4:6], verNeeded)
+	binary.LittleEndian.PutUint16(lfh[6:8], flags)
+	binary.LittleEndian.PutUint16(lfh[8:10], zipMethodDeflate)
+	binary.LittleEndian.PutUint16(lfh[10:12], dosTime)
+	binary.LittleEndian.PutUint16(lfh[12:14], dosDate)
+	binary.LittleEndian.PutUint16(lfh[26:28], uint16(len(name)))
+	binary.LittleEndian.PutUint16(lfh[28:30], uint16(extraLen))
+
+	if err := z.writeOut(lfh[:]); err != nil {
+		return err
+	}
+	if err := z.writeOut([]byte(name)); err != nil {
+		return err
+	}
+	if extraLen > 0 {
+		if err := z.writeOut(extra[:extraLen]); err != nil {
+			return err
+		}
+	}
+
+	compSink := &zipCountingSink{writeFn: z.writeOut}
+	z.flateWriter.Reset(compSink)
+	crcHash := crc32.NewIEEE()
+	entryW := &zipEntryHashWriter{dst: z.flateWriter, crc: crcHash}
+
+	if err := writeFn(entryW); err != nil {
+		z.failed = true
+		return err
+	}
+	if err := z.flateWriter.Close(); err != nil {
+		z.failed = true
+		return err
+	}
+
+	compSize := compSink.count
+	uncompSize := entryW.count
+	crcVal := crcHash.Sum32()
+
+	if !useZip64DD && (compSize >= zipMaxUint32 || uncompSize >= zipMaxUint32) {
+		z.failed = true
+		return fmt.Errorf("streamed zip entry exceeded 32-bit data descriptor limit")
+	}
+
+	if useZip64DD {
+		var dd [24]byte
+		binary.LittleEndian.PutUint32(dd[0:4], zipDataDescriptorSig)
+		binary.LittleEndian.PutUint32(dd[4:8], crcVal)
+		binary.LittleEndian.PutUint64(dd[8:16], compSize)
+		binary.LittleEndian.PutUint64(dd[16:24], uncompSize)
+		if err := z.writeOut(dd[:]); err != nil {
+			return err
+		}
+	} else {
+		var dd [16]byte
+		binary.LittleEndian.PutUint32(dd[0:4], zipDataDescriptorSig)
+		binary.LittleEndian.PutUint32(dd[4:8], crcVal)
+		binary.LittleEndian.PutUint32(dd[8:12], uint32(compSize))
+		binary.LittleEndian.PutUint32(dd[12:16], uint32(uncompSize))
+		if err := z.writeOut(dd[:]); err != nil {
+			return err
+		}
+	}
+
+	return z.writeCDRecord(name, modTime, flags, crcVal, compSize, uncompSize, localOffset)
+}
+
+// Close streams the disk-spilled Central Directory into the output writer, emits
+// ZIP64 EOCD/Locator when required (records >= 65535 or offsets/sizes >= 4 GiB),
+// writes the EOCD trailer, flushes the output stream, and deletes the temp file.
+func (z *streamingZipWriter) Close() error {
+	if z.closed {
+		return nil
+	}
+	defer func() {
+		z.closed = true
+		z.cleanupTemp()
+	}()
+	if z.failed {
+		return fmt.Errorf("cannot finalize failed streaming zip")
+	}
+
+	if err := z.cdBuf.Flush(); err != nil {
+		z.failed = true
+		return err
+	}
+	if _, err := z.cdFile.Seek(0, io.SeekStart); err != nil {
+		z.failed = true
+		return err
+	}
+
+	cdOffset := z.offset
+	copyBuf := make([]byte, 32<<10)
+	copied, err := io.CopyBuffer(&zipCountingSink{writeFn: z.writeOut}, z.cdFile, copyBuf)
+	if err != nil {
+		z.failed = true
+		return err
+	}
+	if uint64(copied) != z.cdBytes {
+		z.failed = true
+		return fmt.Errorf("central directory spill truncated: copied %d want %d", copied, z.cdBytes)
+	}
+
+	needZip64 := z.records >= zipMaxUint16 || z.cdBytes >= zipMaxUint32 || cdOffset >= zipMaxUint32
+	if needZip64 {
+		zip64EOCDOffset := z.offset
+		var z64 [56]byte
+		binary.LittleEndian.PutUint32(z64[0:4], zip64EndOfCentralDirSig)
+		binary.LittleEndian.PutUint64(z64[4:12], 44)
+		binary.LittleEndian.PutUint16(z64[12:14], zipCreatorUnix|zipVersion45)
+		binary.LittleEndian.PutUint16(z64[14:16], zipVersion45)
+		binary.LittleEndian.PutUint32(z64[16:20], 0)
+		binary.LittleEndian.PutUint32(z64[20:24], 0)
+		binary.LittleEndian.PutUint64(z64[24:32], z.records)
+		binary.LittleEndian.PutUint64(z64[32:40], z.records)
+		binary.LittleEndian.PutUint64(z64[40:48], z.cdBytes)
+		binary.LittleEndian.PutUint64(z64[48:56], cdOffset)
+		if err := z.writeOut(z64[:]); err != nil {
+			return err
+		}
+
+		var loc [20]byte
+		binary.LittleEndian.PutUint32(loc[0:4], zip64EndOfCentralDirLocSig)
+		binary.LittleEndian.PutUint32(loc[4:8], 0)
+		binary.LittleEndian.PutUint64(loc[8:16], zip64EOCDOffset)
+		binary.LittleEndian.PutUint32(loc[16:20], 1)
+		if err := z.writeOut(loc[:]); err != nil {
+			return err
+		}
+	}
+
+	eocdRecords := uint16(z.records)
+	if z.records >= zipMaxUint16 {
+		eocdRecords = uint16(zipMaxUint16)
+	}
+	eocdCDSize := uint32(z.cdBytes)
+	if z.cdBytes >= zipMaxUint32 {
+		eocdCDSize = uint32(zipMaxUint32)
+	}
+	eocdCDOffset := uint32(cdOffset)
+	if cdOffset >= zipMaxUint32 {
+		eocdCDOffset = uint32(zipMaxUint32)
+	}
+
+	var eocd [22]byte
+	binary.LittleEndian.PutUint32(eocd[0:4], zipEndOfCentralDirSig)
+	binary.LittleEndian.PutUint16(eocd[4:6], 0)
+	binary.LittleEndian.PutUint16(eocd[6:8], 0)
+	binary.LittleEndian.PutUint16(eocd[8:10], eocdRecords)
+	binary.LittleEndian.PutUint16(eocd[10:12], eocdRecords)
+	binary.LittleEndian.PutUint32(eocd[12:16], eocdCDSize)
+	binary.LittleEndian.PutUint32(eocd[16:20], eocdCDOffset)
+	binary.LittleEndian.PutUint16(eocd[20:22], 0)
+	if err := z.writeOut(eocd[:]); err != nil {
+		return err
+	}
+
+	if err := z.bw.Flush(); err != nil {
+		z.failed = true
+		return err
+	}
+	return nil
 }
 
 func mergeComicInfoInput(s comicInfoSeriesRow, sm comicInfoSeriesMeta, b comicInfoBookRow) ComicInfoBuildInput {

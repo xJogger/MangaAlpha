@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -498,4 +499,613 @@ func TestTelemetryDailyIdempotencyUpgradeSlowHeartbeatAndPrivacyRedaction(t *tes
 
 	cancelLoop()
 	svcRestarted.StopTelemetryLoop()
+}
+
+func TestTelemetryPolicyCacheExpiresAtAnd24hBackoff(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	code, err := GenerateCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		policyMu          sync.Mutex
+		serverAllowed     = false
+		autoUploadDefault = false
+		expiresAt         = ""
+		verifyCalls       atomic.Int32
+		uploadCalls       atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/feedback/v1/verify":
+			verifyCalls.Add(1)
+			policyMu.Lock()
+			sa, ad, exp := serverAllowed, autoUploadDefault, expiresAt
+			policyMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":   true,
+				"tier": "regular",
+				"telemetry": map[string]any{
+					"serverAllowed":     sa,
+					"autoUploadDefault": ad,
+					"expiresAt":         exp,
+				},
+			})
+		case "/api/feedback/v1/telemetry":
+			uploadCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "id": "tel_1"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var clockMu sync.Mutex
+	curNow := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		curNow = curNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	kv := &fakeSettingKV{data: map[string]string{}}
+	svc := NewService(Options{
+		Endpoint:           srv.URL + "/api/feedback/v1",
+		HTTPClient:         srv.Client(),
+		Store:              NewSettingStore(kv),
+		AppVersion:         "v4.8.0-test",
+		StatusCacheTTL:     1 * time.Second,
+		DailyCheckInterval: 1 * time.Hour,
+		Now:                nowFn,
+	})
+	defer svc.Close()
+
+	// 1. serverAllowed=false: Bind populates policy cache (1 verify); subsequent hourly checks over 23h make ZERO /verify calls.
+	if _, err := svc.Bind(ctx, code); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	if verifyCalls.Load() != 1 {
+		t.Fatalf("verifyCalls after Bind = %d, want 1", verifyCalls.Load())
+	}
+	for i := 0; i < 23; i++ {
+		advanceClock(1 * time.Hour)
+		uploaded, err := svc.MaybeUploadDailyTelemetry(ctx)
+		if err != nil || uploaded {
+			t.Fatalf("hour %d: MaybeUploadDailyTelemetry = (%v, %v), want (false, nil)", i+1, uploaded, err)
+		}
+	}
+	if verifyCalls.Load() != 1 {
+		t.Fatalf("serverAllowed=false must not hit /verify hourly within 24h: got %d calls, want 1", verifyCalls.Load())
+	}
+	if d := svc.nextDailyTelemetryDelay(ctx, 1*time.Hour); d < 30*time.Minute {
+		t.Fatalf("expected backoff delay remaining ~1h at hour 23, got %v", d)
+	}
+
+	// Advancing past 24h allows 1 fresh re-probe.
+	advanceClock(2 * time.Hour)
+	if uploaded, err := svc.MaybeUploadDailyTelemetry(ctx); err != nil || uploaded {
+		t.Fatalf("after 24h probe = (%v, %v), want (false, nil)", uploaded, err)
+	}
+	if verifyCalls.Load() != 2 {
+		t.Fatalf("expected 1 re-probe after 24h, got %d calls", verifyCalls.Load())
+	}
+	if d := svc.nextDailyTelemetryDelay(ctx, 1*time.Hour); d < 23*time.Hour {
+		t.Fatalf("expected fresh 24h sleep after inactive re-probe, got %v", d)
+	}
+
+	// 2. Expired grant (expiresAt < now): EffectiveEnabled=false, 0 uploads, 0 hourly re-probes; manual forceRefresh invalidates cache.
+	policyMu.Lock()
+	serverAllowed = true
+	autoUploadDefault = true
+	expiresAt = nowFn().Add(-1 * time.Hour).Format(time.RFC3339)
+	policyMu.Unlock()
+
+	stRefreshed, err := svc.StatusWithRefresh(ctx, true)
+	if err != nil {
+		t.Fatalf("StatusWithRefresh(true): %v", err)
+	}
+	if verifyCalls.Load() != 3 {
+		t.Fatalf("manual refresh should immediately re-probe /verify: got %d want 3", verifyCalls.Load())
+	}
+	if stRefreshed.Telemetry == nil || stRefreshed.Telemetry.EffectiveEnabled {
+		t.Fatalf("expired telemetry grant must set EffectiveEnabled=false: %+v", stRefreshed.Telemetry)
+	}
+	for i := 0; i < 10; i++ {
+		advanceClock(1 * time.Hour)
+		if uploaded, err := svc.MaybeUploadDailyTelemetry(ctx); err != nil || uploaded {
+			t.Fatalf("expired hour %d: (%v, %v), want (false, nil)", i+1, uploaded, err)
+		}
+	}
+	if verifyCalls.Load() != 3 || uploadCalls.Load() != 0 {
+		t.Fatalf("expired grant must not re-probe or upload within 24h: verify=%d upload=%d", verifyCalls.Load(), uploadCalls.Load())
+	}
+
+	// 3. Ordinary code (pref == "" && autoUploadDefault == false): cached 24h backoff, then manual toggle ON invalidates & uploads immediately!
+	policyMu.Lock()
+	serverAllowed = true
+	autoUploadDefault = false
+	expiresAt = nowFn().Add(48 * time.Hour).Format(time.RFC3339)
+	policyMu.Unlock()
+
+	if _, err := svc.StatusWithRefresh(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	callsBeforeOrd := verifyCalls.Load()
+	for i := 0; i < 12; i++ {
+		advanceClock(1 * time.Hour)
+		if uploaded, err := svc.MaybeUploadDailyTelemetry(ctx); err != nil || uploaded {
+			t.Fatalf("ordinary default-off hour %d: (%v, %v), want (false, nil)", i+1, uploaded, err)
+		}
+	}
+	if verifyCalls.Load() != callsBeforeOrd {
+		t.Fatalf("pref='' && autoUploadDefault=false must not re-probe hourly: got %d want %d", verifyCalls.Load(), callsBeforeOrd)
+	}
+
+	// Toggling switch ON immediately invalidates cache, re-verifies, and enables upload.
+	stOn, err := svc.SetAutoTelemetryPreference(ctx, true)
+	if err != nil {
+		t.Fatalf("SetAutoTelemetryPreference(true): %v", err)
+	}
+	if verifyCalls.Load() != callsBeforeOrd+1 {
+		t.Fatalf("toggling switch must immediately invalidate cache and re-probe /verify: got %d want %d", verifyCalls.Load(), callsBeforeOrd+1)
+	}
+	if stOn.Telemetry == nil || !stOn.Telemetry.EffectiveEnabled {
+		t.Fatalf("expected EffectiveEnabled=true after opt-in: %+v", stOn.Telemetry)
+	}
+	uploaded, err := svc.MaybeUploadDailyTelemetry(ctx)
+	if err != nil || !uploaded || uploadCalls.Load() != 1 {
+		t.Fatalf("expected upload after opt-in: uploaded=%v err=%v calls=%d", uploaded, err, uploadCalls.Load())
+	}
+
+	// 4. Local preference "0": zero /verify hits and >= 24h sleep delay.
+	if _, err := svc.SetAutoTelemetryPreference(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	callsAfterOff := verifyCalls.Load()
+	advanceClock(30 * time.Hour)
+	if uploaded, err := svc.MaybeUploadDailyTelemetry(ctx); err != nil || uploaded {
+		t.Fatalf("pref=0 check = (%v, %v), want (false, nil)", uploaded, err)
+	}
+	if verifyCalls.Load() != callsAfterOff {
+		t.Fatalf("pref=0 must make 0 /verify calls: got %d want %d", verifyCalls.Load(), callsAfterOff)
+	}
+	if d := svc.nextDailyTelemetryDelay(ctx, 1*time.Hour); d < 24*time.Hour {
+		t.Fatalf("pref=0 nextDailyTelemetryDelay = %v, want >= 24h", d)
+	}
+}
+
+func TestTelemetryWorkerCrossRepoContractGate(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	code, err := GenerateCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type partRecord struct {
+		name        string
+		filename    string
+		contentType string
+		data        []byte
+	}
+	var (
+		mu    sync.Mutex
+		parts []partRecord
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/feedback/v1/verify":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"telemetry": map[string]any{
+					"autoUploadDefault": true,
+					"serverAllowed":     true,
+				},
+			})
+		case "/api/feedback/v1/telemetry":
+			mr, err := r.MultipartReader()
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var captured []partRecord
+			for {
+				p, err := mr.NextPart()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				b, _ := io.ReadAll(p)
+				captured = append(captured, partRecord{
+					name:        p.FormName(),
+					filename:    p.FileName(),
+					contentType: p.Header.Get("Content-Type"),
+					data:        b,
+				})
+				_ = p.Close()
+			}
+			mu.Lock()
+			parts = captured
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "id": "tel_contract"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Use UTC+8 local clock at 01:30 on Dec 22 so UTC periodDay MUST be "2026-12-21" (not local date!).
+	utcPlus8 := time.FixedZone("UTC+8", 8*3600)
+	localTime := time.Date(2026, 12, 22, 1, 30, 0, 0, utcPlus8)
+
+	gate := upgrade.NewGate(nil)
+	rec, err := diagnostics.New(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Metrics().RecordDurationMs(diagnostics.TelemetryBucketShelf, 15)
+
+	svc := NewService(Options{
+		Endpoint:         srv.URL + "/api/feedback/v1",
+		HTTPClient:       srv.Client(),
+		Store:            NewMemoryStore(),
+		AppVersion:       "v4.8.0-contract",
+		TelemetryMetrics: rec.Metrics(),
+		UpgradeGate:      gate,
+		Now:              func() time.Time { return localTime },
+		DiagnosticsExport: func(context.Context) string {
+			return rec.ExportSanitized(50)
+		},
+	})
+	defer svc.Close()
+
+	if _, err := svc.Bind(ctx, code); err != nil {
+		t.Fatal(err)
+	}
+
+	workerSummaryAllowlist := map[string]bool{
+		"schemaVersion":    true,
+		"appVersion":       true,
+		"os":               true,
+		"arch":             true,
+		"runtime":          true,
+		"libraryScale":     true,
+		"routeLatencyMs":   true,
+		"sqliteBusyCount":  true,
+		"errorCount":       true,
+		"upgradeWaterfall": true,
+	}
+	assertSummaryKeysValid := func(raw []byte, wantUpgrade bool) {
+		t.Helper()
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("unmarshal summaryJson: %v", err)
+		}
+		for k := range obj {
+			if !workerSummaryAllowlist[k] {
+				t.Fatalf("summaryJson contains illegal key %q outside Worker 10-key allowlist", k)
+			}
+		}
+		for k := range workerSummaryAllowlist {
+			if k == "upgradeWaterfall" {
+				_, exists := obj[k]
+				if exists != wantUpgrade {
+					t.Fatalf("upgradeWaterfall presence=%v, want %v", exists, wantUpgrade)
+				}
+				continue
+			}
+			if _, exists := obj[k]; !exists {
+				t.Fatalf("summaryJson missing required Worker key %q", k)
+			}
+		}
+	}
+
+	// Case A: Without upgrade waterfall (9 keys) + with diagnostics attachment.
+	_, rawWithoutUpgrade, err := svc.BuildTelemetrySummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSummaryKeysValid(rawWithoutUpgrade, false)
+
+	// Case B: With upgrade waterfall (all 10 keys) via actual UploadTelemetry.
+	gate.BeginUpgrade()
+	gate.RegisterTask("main_db_upgrade", "升级主库")
+	gate.FinishTask("main_db_upgrade", nil)
+	gate.MarkReady()
+
+	_, rawWithUpgrade, err := svc.BuildTelemetrySummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSummaryKeysValid(rawWithUpgrade, true)
+
+	if _, err := svc.UploadTelemetry(ctx, TelemetryUploadInput{
+		ReportKind:     TelemetryKindDaily,
+		SummaryJSON:    rawWithUpgrade,
+		DiagnosticsRaw: "# MangaAlpha Diagnostic Report\nstatus=ok\n",
+	}); err != nil {
+		t.Fatalf("UploadTelemetry: %v", err)
+	}
+
+	mu.Lock()
+	gotParts := append([]partRecord(nil), parts...)
+	mu.Unlock()
+
+	byName := make(map[string]partRecord, len(gotParts))
+	for _, p := range gotParts {
+		if _, dup := byName[p.name]; dup {
+			t.Fatalf("duplicate multipart field %q", p.name)
+		}
+		byName[p.name] = p
+	}
+
+	requiredCanonicalFields := []string{
+		"reportKind", "periodDay", "appVersion", "os", "arch", "summaryJson", "diagnostics",
+	}
+	allowedMultipartFields := map[string]bool{
+		"reportKind":        true,
+		"periodDay":         true,
+		"appVersion":        true,
+		"os":                true,
+		"arch":              true,
+		"summaryJson":       true,
+		"diagnostics":       true,
+		"diagnosticsRawLen": true,
+		"diagnosticsSha256": true,
+	}
+	for _, req := range requiredCanonicalFields {
+		if _, ok := byName[req]; !ok {
+			t.Fatalf("multipart payload missing canonical Worker field %q", req)
+		}
+	}
+	for name := range byName {
+		if !allowedMultipartFields[name] {
+			t.Fatalf("multipart payload contains unexpected field %q", name)
+		}
+	}
+
+	periodDay := string(byName["periodDay"].data)
+	if !regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`).MatchString(periodDay) || periodDay != "2026-12-21" {
+		t.Fatalf("periodDay = %q, want UTC YYYY-MM-DD 2026-12-21", periodDay)
+	}
+	assertSummaryKeysValid(byName["summaryJson"].data, true)
+
+	diagPart := byName["diagnostics"]
+	if diagPart.filename != "diagnostics.txt.gz" {
+		t.Fatalf("diagnostics filename = %q, want diagnostics.txt.gz", diagPart.filename)
+	}
+	if diagPart.contentType != "application/gzip" {
+		t.Fatalf("diagnostics content-type = %q, want application/gzip", diagPart.contentType)
+	}
+}
+
+func TestTelemetryUploadedDiagnosticsRedactsNASAndUNCPaths(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	code, err := GenerateCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var uploadedDiagText string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/feedback/v1/verify":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"telemetry": map[string]any{
+					"autoUploadDefault": true,
+					"serverAllowed":     true,
+				},
+			})
+		case "/api/feedback/v1/telemetry":
+			mr, err := r.MultipartReader()
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			for {
+				p, err := mr.NextPart()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				b, _ := io.ReadAll(p)
+				if p.FormName() == "diagnostics" {
+					if zr, gErr := gzip.NewReader(bytes.NewReader(b)); gErr == nil {
+						raw, _ := io.ReadAll(zr)
+						_ = zr.Close()
+						uploadedDiagText = string(raw)
+					}
+				}
+				_ = p.Close()
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "id": "tel_paths"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	injectedPaths := []string{
+		`/volume1/漫画/海贼王/Vol.01.cbz`,
+		`/media/usb/绝密书名/01.zip`,
+		`/manga/私密作品/02.rar`,
+		`/data/library/中文漫画/第1卷.cbz`,
+		`\\NAS\share\秘密书库\1.cbz`,
+	}
+	rec, err := diagnostics.New(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range injectedPaths {
+		rec.Record(diagnostics.Event{
+			Level:     diagnostics.LevelError,
+			Component: "archive",
+			Stage:     "page_read",
+			Code:      "IO_ERROR",
+			Detail:    "open " + p + ": permission denied",
+			Meta:      map[string]any{"attempt": i + 1},
+		})
+	}
+
+	svc := NewService(Options{
+		Endpoint:   srv.URL + "/api/feedback/v1",
+		HTTPClient: srv.Client(),
+		Store:      NewMemoryStore(),
+		AppVersion: "v4.8.0-test",
+		DiagnosticsExport: func(context.Context) string {
+			// Also inject raw un-sanitized lines to verify telemetry's secondary sanitization pass.
+			return rec.ExportSanitized(100) + "\n" + strings.Join(injectedPaths, "\n") + "\n"
+		},
+	})
+	defer svc.Close()
+
+	if _, err := svc.Bind(ctx, code); err != nil {
+		t.Fatal(err)
+	}
+	uploaded, err := svc.MaybeUploadDailyTelemetry(ctx)
+	if err != nil || !uploaded {
+		t.Fatalf("MaybeUploadDailyTelemetry = (%v, %v), want (true, nil)", uploaded, err)
+	}
+	if uploadedDiagText == "" {
+		t.Fatal("expected uploaded diagnostics.txt.gz payload")
+	}
+	for _, forbidden := range []string{
+		"/volume1", "海贼王", "Vol.01.cbz",
+		"/media/usb", "绝密书名", "01.zip",
+		"/manga/", "私密作品", "02.rar",
+		"/data/library", "中文漫画", "第1卷.cbz",
+		`\\NAS`, "秘密书库", "1.cbz",
+	} {
+		if strings.Contains(uploadedDiagText, forbidden) {
+			t.Fatalf("uploaded diagnostics.txt.gz leaked %q:\n%s", forbidden, uploadedDiagText)
+		}
+	}
+}
+
+func TestUploadTelemetryBindGenPreventsStaleTimestampPollutionAfterRebind(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	codeA, err := GenerateCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	codeACanon, _ := NormalizeCode(codeA)
+
+	codeB, err := GenerateCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	codeBCanon, _ := NormalizeCode(codeB)
+
+	codeAEntered := make(chan struct{})
+	releaseCodeA := make(chan struct{})
+	var codeBUploads atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		code := r.Header.Get(HeaderFeedbackCode)
+		switch r.URL.Path {
+		case "/api/feedback/v1/verify":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"telemetry": map[string]any{
+					"autoUploadDefault": true,
+					"serverAllowed":     true,
+				},
+			})
+		case "/api/feedback/v1/telemetry":
+			if code == codeACanon {
+				close(codeAEntered)
+				<-releaseCodeA
+			} else if code == codeBCanon {
+				codeBUploads.Add(1)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "id": "tel_rebind"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	kv := &fakeSettingKV{data: map[string]string{}}
+	svc := NewService(Options{
+		Endpoint:   srv.URL + "/api/feedback/v1",
+		HTTPClient: srv.Client(),
+		Store:      NewSettingStore(kv),
+		AppVersion: "v4.8.0-test",
+	})
+	defer svc.Close()
+
+	if _, err := svc.Bind(ctx, codeA); err != nil {
+		t.Fatalf("Bind(codeA): %v", err)
+	}
+	_, summaryA, err := svc.BuildTelemetrySummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start an in-flight daily telemetry upload for codeA that pauses at the mock server.
+	uploadDone := make(chan error, 1)
+	go func() {
+		_, err := svc.UploadTelemetry(ctx, TelemetryUploadInput{
+			ReportKind:  TelemetryKindDaily,
+			SummaryJSON: summaryA,
+		})
+		uploadDone <- err
+	}()
+
+	select {
+	case <-codeAEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for codeA upload to reach server")
+	}
+
+	// While codeA's upload is in flight, unbind codeA and bind codeB!
+	if err := svc.Unbind(ctx); err != nil {
+		t.Fatalf("Unbind: %v", err)
+	}
+	if _, err := svc.Bind(ctx, codeB); err != nil {
+		t.Fatalf("Bind(codeB): %v", err)
+	}
+
+	// Let codeA's stale upload finish.
+	close(releaseCodeA)
+	if err := <-uploadDone; err != nil {
+		t.Fatalf("codeA UploadTelemetry returned error: %v", err)
+	}
+
+	// bindGen changed -> codeA's late completion MUST NOT pollute codeB's 24h cooldown timestamp!
+	if got := kv.data[SettingKeyLastDailyTelemetryAt]; got != "" {
+		t.Fatalf("stale codeA upload polluted SettingKeyLastDailyTelemetryAt = %q, want empty", got)
+	}
+
+	// codeB must immediately be eligible for its own daily upload.
+	uploadedB, err := svc.MaybeUploadDailyTelemetry(ctx)
+	if err != nil || !uploadedB || codeBUploads.Load() != 1 {
+		t.Fatalf("codeB MaybeUploadDailyTelemetry = (%v, %v) uploads=%d, want (true, nil, 1)", uploadedB, err, codeBUploads.Load())
+	}
 }

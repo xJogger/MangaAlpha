@@ -84,8 +84,10 @@ func (s *Server) CleanupMetadataUploads() error {
 
 func (s *Server) metadataRoutes(r chi.Router) {
 	r.Post("/metadata/chain-reminder/dismiss", s.dismissMetadataChainReminder)
+	r.Head("/metadata/export-duplicates-log", s.exportDuplicatesAuditLog)
 	r.Get("/metadata/export-duplicates-log", s.exportDuplicatesAuditLog)
 	r.Post("/metadata/export-duplicates-log", s.exportDuplicatesAuditLog)
+	r.Head("/metadata/export-comicinfo-zip", s.exportComicInfoZip)
 	r.Get("/metadata/export-comicinfo-zip", s.exportComicInfoZip)
 	r.Post("/metadata/export-comicinfo-zip", s.exportComicInfoZip)
 	r.Group(func(r chi.Router) {
@@ -955,6 +957,28 @@ func (s *Server) exportCommunityMappings(w http.ResponseWriter, r *http.Request)
 	_, _ = w.Write(export.NDJSON)
 }
 
+func (s *Server) metadataExportSemaphore() chan struct{} {
+	s.metadataExportSemOnce.Do(func() {
+		if s.metadataExportSem == nil {
+			s.metadataExportSem = make(chan struct{}, 1)
+		}
+	})
+	return s.metadataExportSem
+}
+
+func (s *Server) acquireMetadataExportSlot(w http.ResponseWriter) (func(), bool) {
+	sem := s.metadataExportSemaphore()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
+	default:
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Retry-After", "10")
+		writeError(w, http.StatusTooManyRequests, "EXPORT_IN_PROGRESS", "已有元数据导出任务正在进行，请稍后重试。")
+		return nil, false
+	}
+}
+
 func (s *Server) exportLibraryMetadataSource(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		LibraryIDs             []string `json:"libraryIds"`
@@ -971,6 +995,11 @@ func (s *Server) exportLibraryMetadataSource(w http.ResponseWriter, r *http.Requ
 		s.metadataError(w, err)
 		return
 	}
+	releaseExportSlot, ok := s.acquireMetadataExportSlot(w)
+	if !ok {
+		return
+	}
+	defer releaseExportSlot()
 	if len(req.LibraryIDs) > 0 {
 		resolved, err := s.store.ResolveLibraryIDs(ctx, req.LibraryIDs)
 		if err != nil {
@@ -1045,6 +1074,11 @@ func (s *Server) convertLibraryMetadataSource(w http.ResponseWriter, r *http.Req
 		s.metadataError(w, err)
 		return
 	}
+	releaseExportSlot, ok := s.acquireMetadataExportSlot(w)
+	if !ok {
+		return
+	}
+	defer releaseExportSlot()
 	if len(req.LibraryIDs) > 0 {
 		resolved, err := s.store.ResolveLibraryIDs(ctx, req.LibraryIDs)
 		if err != nil {
@@ -1099,6 +1133,7 @@ func parseExportLibraryIDsQuery(r *http.Request) []string {
 
 // exportDuplicatesAuditLog streams a UTF-8 duplicate manga audit log across physical
 // libraries (strictly excluding virtual union libraries, zero archive unpacking, zero catalog writes).
+// All preflight validation, concurrency gating, and report computation finish before writing 200 headers.
 // INVARIANT(§1.1, §5.1)
 func (s *Server) exportDuplicatesAuditLog(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -1123,6 +1158,12 @@ func (s *Server) exportDuplicatesAuditLog(w http.ResponseWriter, r *http.Request
 		libraryIDs = parseExportLibraryIDsQuery(r)
 	}
 
+	releaseExportSlot, ok := s.acquireMetadataExportSlot(w)
+	if !ok {
+		return
+	}
+	defer releaseExportSlot()
+
 	if len(libraryIDs) > 0 {
 		resolved, err := s.store.ResolveLibraryIDs(ctx, libraryIDs)
 		if err != nil {
@@ -1130,6 +1171,22 @@ func (s *Server) exportDuplicatesAuditLog(w http.ResponseWriter, r *http.Request
 			return
 		}
 		libraryIDs = resolved
+	}
+
+	libs, err := s.store.ListPhysicalLibraries(ctx, libraryIDs)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+
+	filename := "mangaalpha-duplicates-" + time.Now().UTC().Format("20060102-150405") + ".txt"
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-MangaAlpha-Scanned-Libraries", strconv.Itoa(len(libs)))
+		w.WriteHeader(http.StatusOK)
+		return
 	}
 
 	report, err := s.store.BuildDuplicateAuditReport(ctx, database.DuplicateExportOptions{
@@ -1140,7 +1197,6 @@ func (s *Server) exportDuplicatesAuditLog(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	filename := "mangaalpha-duplicates-" + time.Now().UTC().Format("20060102-150405") + ".txt"
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 	w.Header().Set("Cache-Control", "no-store")
@@ -1148,12 +1204,14 @@ func (s *Server) exportDuplicatesAuditLog(w http.ResponseWriter, r *http.Request
 	w.Header().Set("X-MangaAlpha-Series-Duplicate-Groups", strconv.Itoa(len(report.SeriesGroups)))
 	w.Header().Set("X-MangaAlpha-Book-Duplicate-Groups", strconv.Itoa(len(report.BookGroups)))
 	w.Header().Set("X-MangaAlpha-Reclaimable-Bytes", strconv.FormatInt(report.TotalReclaimableBytes, 10))
+	w.WriteHeader(http.StatusOK)
 	_ = database.FormatDuplicateAuditReport(w, report)
 }
 
 // exportComicInfoZip streams a ZIP archive of standard ComicInfo.xml files and root manifest.json
 // purely from SQLite metadata tables (strictly excluding virtual union libraries, zero archive
 // unpacking, zero catalog writes, peak memory < 16 MiB).
+// All parameter, library, concurrency, and temp-file preflight checks finish before writing 200 headers.
 // INVARIANT(§1.1, §5.1)
 func (s *Server) exportComicInfoZip(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -1189,6 +1247,13 @@ func (s *Server) exportComicInfoZip(w http.ResponseWriter, r *http.Request) {
 		s.metadataError(w, err)
 		return
 	}
+
+	releaseExportSlot, ok := s.acquireMetadataExportSlot(w)
+	if !ok {
+		return
+	}
+	defer releaseExportSlot()
+
 	if len(libraryIDs) > 0 {
 		resolved, err := s.store.ResolveLibraryIDs(ctx, libraryIDs)
 		if err != nil {
@@ -1198,13 +1263,56 @@ func (s *Server) exportComicInfoZip(w http.ResponseWriter, r *http.Request) {
 		libraryIDs = resolved
 	}
 
+	tmpDir := s.metadataUploadTempDir()
 	filename := "mangaalpha-comicinfo-" + time.Now().UTC().Format("20060102-150405") + ".zip"
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = extmeta.ExportComicInfoZip(ctx, s.store, w, extmeta.ComicInfoExportOptions{
+	if r.Method == http.MethodHead {
+		libs, err := s.store.ListPhysicalLibraries(ctx, libraryIDs)
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		if tmpDir != "" {
+			if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+				s.metadataError(w, err)
+				return
+			}
+			probe, err := os.CreateTemp(tmpDir, metadataUploadTempPrefix+"comicinfo-probe-*.tmp")
+			if err != nil {
+				s.metadataError(w, err)
+				return
+			}
+			probePath := probe.Name()
+			_ = probe.Close()
+			_ = os.Remove(probePath)
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-MangaAlpha-Scanned-Libraries", strconv.Itoa(len(libs)))
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	headersWritten := false
+	_, err = extmeta.ExportComicInfoZip(ctx, s.store, w, extmeta.ComicInfoExportOptions{
 		Scope:      scope,
 		LibraryIDs: libraryIDs,
-		TempDir:    s.metadataUploadTempDir(),
+		TempDir:    tmpDir,
+		OnReady: func() {
+			headersWritten = true
+			w.Header().Set("Content-Type", "application/zip")
+			w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+		},
 	})
+	if err != nil && !headersWritten {
+		var pathErr *os.PathError
+		if errors.Is(err, extmeta.ErrInvalidConfig) || errors.Is(err, extmeta.ErrUnavailable) || errors.As(err, &pathErr) {
+			s.metadataError(w, err)
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
 }

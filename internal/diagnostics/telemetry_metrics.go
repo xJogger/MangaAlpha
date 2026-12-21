@@ -74,8 +74,9 @@ type TelemetryMetricsSnapshot struct {
 }
 
 // TelemetryMetrics collects bounded per-bucket latency ring samples and error/busy counters
-// using per-bucket sharded mutexes and lock-free atomics so shelf/page hot paths experience
-// zero global lock contention or heap allocations.
+// using per-bucket sharded mutexes and lock-free atomics to avoid global lock contention
+// on shelf/page hot paths (RecordDuration/RecordDurationMs write into fixed ring buffers
+// without heap allocations; Snapshot allocates a small map when summarizing percentiles).
 type TelemetryMetrics struct {
 	buckets         [telemetryBucketCount]latencyRingBucket
 	sqliteBusyCount atomic.Int64

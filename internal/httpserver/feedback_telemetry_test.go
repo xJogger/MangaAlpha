@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/feedback"
@@ -350,4 +352,53 @@ VALUES('book-secret-1','ser-secret-1','lib-secret-1','vol1.cbz','cid-1','',?,102
 	srv.StartTelemetryLoop(loopCtx)
 	srv.Close()
 	srv.Close()
+}
+
+func TestClassifyTelemetryRouteExcludesPollingFromScanAndScrapeBuckets(t *testing.T) {
+	t.Parallel()
+
+	makeReq := func(method, pattern, rawURL string) *http.Request {
+		req := httptest.NewRequest(method, rawURL, nil)
+		rctx := chi.NewRouteContext()
+		rctx.RoutePatterns = []string{pattern}
+		return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+	}
+
+	cases := []struct {
+		method  string
+		pattern string
+		url     string
+		want    string
+	}{
+		// High-frequency read-only polling / cancel endpoints MUST NOT pollute scan/scrape buckets.
+		{http.MethodGet, "/admin/api/scans", "http://localhost/admin/api/scans", ""},
+		{http.MethodGet, "/admin/api/bangumi/runs", "http://localhost/admin/api/bangumi/runs", ""},
+		{http.MethodGet, "/admin/api/metadata/scrape-runs", "http://localhost/admin/api/metadata/scrape-runs", ""},
+		{http.MethodPost, "/admin/api/metadata/scrape-runs/{runID}/cancel", "http://localhost/admin/api/metadata/scrape-runs/1/cancel", ""},
+		{http.MethodGet, "/admin/api/jobs", "http://localhost/admin/api/jobs", ""},
+		{http.MethodGet, "/api/agent/v1/jobs", "http://localhost/api/agent/v1/jobs", ""},
+		{http.MethodGet, "/api/agent/v1/metadata/scrape-runs", "http://localhost/api/agent/v1/metadata/scrape-runs", ""},
+
+		// Real scan/scrape triggers ARE classified accurately.
+		{http.MethodPost, "/admin/api/scans", "http://localhost/admin/api/scans", diagnostics.TelemetryBucketScan},
+		{http.MethodPost, "/admin/api/libraries/sweep", "http://localhost/admin/api/libraries/sweep", diagnostics.TelemetryBucketScan},
+		{http.MethodPost, "/api/agent/v1/scans", "http://localhost/api/agent/v1/scans", diagnostics.TelemetryBucketScan},
+		{http.MethodPost, "/api/agent/v1/ingest/notify", "http://localhost/api/agent/v1/ingest/notify", diagnostics.TelemetryBucketScan},
+		{http.MethodPost, "/admin/api/bangumi/runs", "http://localhost/admin/api/bangumi/runs", diagnostics.TelemetryBucketScrape},
+		{http.MethodPost, "/admin/api/metadata/scrape", "http://localhost/admin/api/metadata/scrape", diagnostics.TelemetryBucketScrape},
+		{http.MethodPost, "/api/agent/v1/bangumi/scrape", "http://localhost/api/agent/v1/bangumi/scrape", diagnostics.TelemetryBucketScrape},
+		{http.MethodPost, "/api/agent/v1/metadata/scrape", "http://localhost/api/agent/v1/metadata/scrape", diagnostics.TelemetryBucketScrape},
+
+		// Shelf & FTS search remain classified properly.
+		{http.MethodGet, "/admin/api/bookshelf/series", "http://localhost/admin/api/bookshelf/series", diagnostics.TelemetryBucketShelf},
+		{http.MethodGet, "/api/v1/series", "http://localhost/api/v1/series?search=test", diagnostics.TelemetryBucketFTSSearch},
+		{http.MethodGet, "/admin/api/series/{seriesID}/metadata/candidates", "http://localhost/admin/api/series/s1/metadata/candidates", diagnostics.TelemetryBucketFTSSearch},
+	}
+
+	for _, tc := range cases {
+		got := classifyTelemetryRoute(makeReq(tc.method, tc.pattern, tc.url))
+		if got != tc.want {
+			t.Errorf("classifyTelemetryRoute(%s %s) = %q, want %q", tc.method, tc.pattern, got, tc.want)
+		}
+	}
 }

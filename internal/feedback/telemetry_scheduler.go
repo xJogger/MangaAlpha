@@ -29,8 +29,9 @@ const (
 	// MaxTelemetrySummaryBytes caps the serialized JSON telemetry summary at 16 KiB.
 	MaxTelemetrySummaryBytes = 16 << 10
 
-	telemetryDailyMinInterval = 24 * time.Hour
-	telemetryInitialDelayCap  = 1 * time.Minute
+	telemetryDailyMinInterval        = 24 * time.Hour
+	telemetryInactiveRecheckInterval = 24 * time.Hour
+	telemetryInitialDelayCap         = 1 * time.Minute
 )
 
 // TelemetryScaleRaw carries raw numeric library scale metrics from the host app.
@@ -224,9 +225,14 @@ func (s *Service) PreviewTelemetry(ctx context.Context) (TelemetryPreview, error
 
 // UploadTelemetry posts a sanitized telemetry summary (<= 16 KiB) and optional gzipped
 // diagnostic log (<= 128 KiB) via multipart/form-data to POST ${endpoint}/telemetry.
-// On successful "daily" upload, it persists feedback_last_daily_telemetry_at in UTC RFC3339.
+// On successful "daily" upload, it persists feedback_last_daily_telemetry_at in UTC RFC3339
+// only if bindGen has not changed since the upload began (preventing stale uploads after
+// Unbind/re-Bind from polluting a newly bound code's 24h cooldown timestamp).
 func (s *Service) UploadTelemetry(ctx context.Context, input TelemetryUploadInput) (TelemetryUploadResult, error) {
+	s.bindMu.Lock()
+	startGen := s.bindGen
 	canonical, err := s.loadBoundCode(ctx)
+	s.bindMu.Unlock()
 	if err != nil {
 		return TelemetryUploadResult{}, err
 	}
@@ -336,7 +342,11 @@ func (s *Service) UploadTelemetry(ctx context.Context, input TelemetryUploadInpu
 
 	nowISO := s.now().UTC().Format(time.RFC3339)
 	if kind == TelemetryKindDaily {
-		_ = s.telemetryStore().SaveLastDailyTelemetryAt(ctx, nowISO)
+		s.bindMu.Lock()
+		if s.bindGen == startGen {
+			_ = s.telemetryStore().SaveLastDailyTelemetryAt(ctx, nowISO)
+		}
+		s.bindMu.Unlock()
 	}
 	okVal := true
 	if rawRes.OK != nil {
@@ -352,9 +362,73 @@ func (s *Service) UploadTelemetry(ctx context.Context, input TelemetryUploadInpu
 	}, nil
 }
 
+func isTelemetryExpired(expiresAt string, now time.Time) bool {
+	if strings.TrimSpace(expiresAt) == "" || now.IsZero() {
+		return false
+	}
+	exp, err := parseISO8601UTC(expiresAt)
+	if err != nil {
+		return false
+	}
+	return !now.UTC().Before(exp)
+}
+
+func (s *Service) wakeTelemetryLoop() {
+	if s == nil || s.telemetryWakeCh == nil {
+		return
+	}
+	select {
+	case s.telemetryWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) telemetryPolicyBlocksVerify(canonical, localPref string, now time.Time) (bool, time.Duration) {
+	normPref := normalizeTelemetryPref(localPref)
+	if normPref == "0" {
+		return true, telemetryInactiveRecheckInterval
+	}
+	s.cacheMu.RLock()
+	entry := s.telemetryPolicyCache
+	s.cacheMu.RUnlock()
+	if entry == nil || entry.code != canonical {
+		return false, 0
+	}
+	expired := isTelemetryExpired(entry.expiresAt, now)
+	inactive := !entry.serverAllowed || expired || (normPref == "" && !entry.autoUploadDefault)
+	if !inactive {
+		return false, 0
+	}
+	age := now.Sub(entry.checkedAt)
+	if age < 0 {
+		age = 0
+	}
+	if age >= telemetryInactiveRecheckInterval {
+		return false, 0
+	}
+	return true, telemetryInactiveRecheckInterval - age
+}
+
+func (s *Service) nextDailyTelemetryDelay(ctx context.Context, baseInterval time.Duration) time.Duration {
+	if baseInterval <= 0 {
+		baseInterval = defaultDailyCheckInterval
+	}
+	canonical, err := s.loadBoundCode(ctx)
+	if err != nil || canonical == "" {
+		return max(baseInterval, telemetryInactiveRecheckInterval)
+	}
+	pref, _ := s.telemetryStore().LoadAutoTelemetryPreference(ctx)
+	if blocked, remain := s.telemetryPolicyBlocksVerify(canonical, pref, s.now().UTC()); blocked {
+		return max(baseInterval, remain)
+	}
+	return baseInterval
+}
+
 // MaybeUploadDailyTelemetry performs a single idempotent daily telemetry eligibility check
 // and uploads once when bound, EffectiveEnabled == true, >= 24h elapsed since the last daily
 // upload, and today's UTC periodDay has not yet been uploaded.
+// When telemetry is locally disabled, disallowed by server, expired (past ExpiresAt), or
+// inactive under default policy, cached policy state avoids re-probing /verify for 24h.
 func (s *Service) MaybeUploadDailyTelemetry(ctx context.Context) (bool, error) {
 	if s == nil {
 		return false, nil
@@ -364,7 +438,8 @@ func (s *Service) MaybeUploadDailyTelemetry(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	ts := s.telemetryStore()
-	if pref, _ := ts.LoadAutoTelemetryPreference(ctx); normalizeTelemetryPref(pref) == "0" {
+	pref, _ := ts.LoadAutoTelemetryPreference(ctx)
+	if normalizeTelemetryPref(pref) == "0" {
 		return false, nil
 	}
 
@@ -378,11 +453,15 @@ func (s *Service) MaybeUploadDailyTelemetry(ctx context.Context) (bool, error) {
 		}
 	}
 
+	if blocked, _ := s.telemetryPolicyBlocksVerify(canonical, pref, nowUTC); blocked {
+		return false, nil
+	}
+
 	checkCtx, cancel := context.WithTimeout(ctx, s.telemetryUploadTimeout)
 	defer cancel()
 
 	st, err := s.StatusWithRefresh(checkCtx, false)
-	if err != nil || !st.Bound || !st.IsOnline() || st.Telemetry == nil || !st.Telemetry.EffectiveEnabled {
+	if err != nil || !st.Bound || !st.IsOnline() || st.Telemetry == nil || !st.Telemetry.EffectiveEnabled || isTelemetryExpired(st.Telemetry.ExpiresAt, nowUTC) {
 		return false, err
 	}
 
@@ -475,9 +554,18 @@ func (s *Service) runDailyTelemetryLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.telemetryWakeCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			_, _ = s.MaybeUploadDailyTelemetry(ctx)
+			timer.Reset(s.nextDailyTelemetryDelay(ctx, interval))
 		case <-timer.C:
 			_, _ = s.MaybeUploadDailyTelemetry(ctx)
-			timer.Reset(interval)
+			timer.Reset(s.nextDailyTelemetryDelay(ctx, interval))
 		}
 	}
 }
@@ -571,11 +659,16 @@ func (s *Service) uploadUpgradeTelemetryIfEnabled(ctx context.Context, kind stri
 	if err != nil || canonical == "" {
 		return
 	}
-	if pref, _ := s.telemetryStore().LoadAutoTelemetryPreference(uploadCtx); normalizeTelemetryPref(pref) == "0" {
+	pref, _ := s.telemetryStore().LoadAutoTelemetryPreference(uploadCtx)
+	if normalizeTelemetryPref(pref) == "0" {
+		return
+	}
+	nowUTC := s.now().UTC()
+	if blocked, _ := s.telemetryPolicyBlocksVerify(canonical, pref, nowUTC); blocked {
 		return
 	}
 	st, err := s.StatusWithRefresh(uploadCtx, false)
-	if err != nil || !st.Bound || !st.IsOnline() || st.Telemetry == nil || !st.Telemetry.EffectiveEnabled {
+	if err != nil || !st.Bound || !st.IsOnline() || st.Telemetry == nil || !st.Telemetry.EffectiveEnabled || isTelemetryExpired(st.Telemetry.ExpiresAt, nowUTC) {
 		return
 	}
 

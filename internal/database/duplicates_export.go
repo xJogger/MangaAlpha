@@ -4,12 +4,79 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
+	"runtime/debug"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+var duplicateAuditTempFileConnCount atomic.Int64 // observability counter for tests
+
+// withReadOnlyTempFileConn opens an isolated ephemeral single-connection read-only SQLite
+// handle configured with PRAGMA temp_store = FILE and bounded -16384 KiB cache_size so heavy
+// sorts (such as 500k-book Category 2 duplicate grouping) spill to temp files instead of
+// bloating the resident connection pool's MEMORY temp store, and physically releases memory
+// on exit (PRAGMA shrink_memory + Close + debug.FreeOSMemory). INVARIANT(§2.5)
+func (s *Store) withReadOnlyTempFileConn(ctx context.Context, fn func(conn *sql.Conn) error) error {
+	if s == nil || s.db == nil {
+		return errors.New("database store is not open")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if isInMemorySQLitePath(s.path) {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		return fn(conn)
+	}
+
+	duplicateAuditTempFileConnCount.Add(1)
+	dsn := SQLiteFileURI(s.path, fmt.Sprintf(
+		"mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(%d)&_pragma=temp_store(FILE)&_pragma=cache_size(-16384)",
+		heavySQLiteBusyTimeoutMS,
+	))
+	tempDB, err := openDatabaseSQLite(dsn)
+	if err != nil {
+		return fmt.Errorf("open read-only temp-file sqlite: %w", err)
+	}
+	tempDB.SetMaxOpenConns(1)
+	tempDB.SetMaxIdleConns(0)
+
+	var conn *sql.Conn
+	defer func() {
+		if conn != nil {
+			shrinkCtx, shrinkCancel := context.WithTimeout(context.Background(), heavySQLiteShrinkTimeout)
+			_, _ = conn.ExecContext(shrinkCtx, `PRAGMA shrink_memory`)
+			shrinkCancel()
+			_ = conn.Close()
+		}
+		_ = tempDB.Close()
+		debug.FreeOSMemory()
+	}()
+
+	conn, err = tempDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire read-only temp-file sqlite conn: %w", err)
+	}
+	for _, stmt := range []string{
+		"PRAGMA query_only = ON",
+		"PRAGMA temp_store = FILE",
+		"PRAGMA cache_size = -16384",
+		fmt.Sprintf("PRAGMA busy_timeout = %d", heavySQLiteBusyTimeoutMS),
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("configure read-only temp-file sqlite (%s): %w", stmt, err)
+		}
+	}
+	return fn(conn)
+}
 
 // DuplicateExportOptions configures cross-physical-library duplicate detection.
 // Virtual union libraries (provider_type = 'union') are always excluded.
@@ -591,49 +658,49 @@ WHERE b.size > 0
   AND COALESCE(l.provider_type, '') <> ?` + bookLibClause + `
 ORDER BY b.size DESC, b.name ASC, l.name COLLATE NOCASE ASC, s.relative_path ASC, b.id ASC`
 
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
+		if err := s.withReadOnlyTempFileConn(ctx, func(conn *sql.Conn) error {
+			rows, err := conn.QueryContext(ctx, query, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+
+			var curName string
+			var curSize int64
+			var bucket []DuplicateBookCopy
+			emitBucket := func() {
+				if len(bucket) < 2 || curSize <= 0 {
+					return
+				}
+				emitted := filterBookDuplicateBucket(curName, curSize, bucket, cat1GroupOfSeries, cat1PrimarySeries)
+				report.BookGroups = append(report.BookGroups, emitted...)
+			}
+
+			for rows.Next() {
+				var c DuplicateBookCopy
+				var seriesName string
+				if err := rows.Scan(&c.BookID, &c.SeriesID, &c.LibraryID, &c.LibraryName, &c.RelativePath, &seriesName, &c.FileName, &c.Size, &c.SHA1); err != nil {
+					return err
+				}
+				if _, ok := allowedLibs[c.LibraryID]; !ok {
+					continue
+				}
+				if strings.TrimSpace(c.RelativePath) == "" {
+					c.RelativePath = seriesName
+				}
+				if c.Size != curSize || c.FileName != curName {
+					emitBucket()
+					curName = c.FileName
+					curSize = c.Size
+					bucket = nil
+				}
+				bucket = append(bucket, c)
+			}
+			emitBucket()
+			return rows.Err()
+		}); err != nil {
 			return DuplicateAuditReport{}, err
 		}
-
-		var curName string
-		var curSize int64
-		var bucket []DuplicateBookCopy
-		emitBucket := func() {
-			if len(bucket) < 2 || curSize <= 0 {
-				return
-			}
-			emitted := filterBookDuplicateBucket(curName, curSize, bucket, cat1GroupOfSeries, cat1PrimarySeries)
-			report.BookGroups = append(report.BookGroups, emitted...)
-		}
-
-		for rows.Next() {
-			var c DuplicateBookCopy
-			var seriesName string
-			if err := rows.Scan(&c.BookID, &c.SeriesID, &c.LibraryID, &c.LibraryName, &c.RelativePath, &seriesName, &c.FileName, &c.Size, &c.SHA1); err != nil {
-				_ = rows.Close()
-				return DuplicateAuditReport{}, err
-			}
-			if _, ok := allowedLibs[c.LibraryID]; !ok {
-				continue
-			}
-			if strings.TrimSpace(c.RelativePath) == "" {
-				c.RelativePath = seriesName
-			}
-			if c.Size != curSize || c.FileName != curName {
-				emitBucket()
-				curName = c.FileName
-				curSize = c.Size
-				bucket = nil
-			}
-			bucket = append(bucket, c)
-		}
-		emitBucket()
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return DuplicateAuditReport{}, err
-		}
-		_ = rows.Close()
 
 		sort.Slice(report.BookGroups, func(i, j int) bool {
 			if report.BookGroups[i].ReclaimableBytes != report.BookGroups[j].ReclaimableBytes {

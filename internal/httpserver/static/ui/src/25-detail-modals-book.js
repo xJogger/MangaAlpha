@@ -2303,11 +2303,59 @@
     </div>`;
   }
 
+  function extBuildNativeExportURL(baseUrl, params) {
+    const qs = new URLSearchParams();
+    if (params && typeof params === 'object') {
+      if (params.scope) qs.set('scope', String(params.scope));
+      if (Array.isArray(params.libraryIds)) {
+        params.libraryIds.forEach((id) => {
+          const v = String(id || '').trim();
+          if (v) qs.append('libraryIds', v);
+        });
+      }
+    }
+    const query = qs.toString();
+    return query ? `${baseUrl}?${query}` : baseUrl;
+  }
+
+  async function extNativeStreamDownload(baseUrl, params, fallback, okMsg, setBusy) {
+    if (setBusy) setBusy(true);
+    try {
+      const downloadUrl = extBuildNativeExportURL(baseUrl, params);
+      const uid = (typeof currentUserId === 'function' ? currentUserId() : '') || (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
+      const headers = Object.assign({ 'X-FK115-UI': '1' }, uid ? { 'X-FK115-User-Id': uid } : {});
+      const resp = await fetch(downloadUrl, { method: 'HEAD', credentials: 'same-origin', headers });
+      if (!resp.ok) {
+        let msg = `导出失败 (${resp.status})`;
+        if (resp.status === 429) msg = '已有元数据导出任务正在进行，请稍后重试';
+        else if (resp.status === 401) msg = '登录已失效，请重新登录后重试';
+        else if (resp.status === 403) msg = '需要管理员权限才能执行导出';
+        else if (resp.status === 400) msg = '导出参数无效，请检查筛选范围后重试';
+        throw new Error(msg);
+      }
+      const cd = resp.headers && typeof resp.headers.get === 'function' ? (resp.headers.get('Content-Disposition') || '') : '';
+      const m = cd.match(/filename="([^"]+)"/i);
+      const a = document.createElement('a');
+      a.href = downloadUrl;
+      a.download = m ? m[1] : fallback;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast(okMsg);
+    } catch (err) {
+      toast((err && err.message) || '导出失败', 'error');
+    } finally {
+      if (setBusy) setBusy(false);
+    }
+  }
+
   function bindMetadataDataToolsCards(body) {
     const dupBtn = document.getElementById('extmeta-dup-export-btn');
     if (dupBtn) {
       const readDup = extBindPhysLibChecks(body, 'dup', 'extMetaDupExportDraft');
-      dupBtn.onclick = () => extPostBlobDownload('/admin/api/metadata/export-duplicates-log', { libraryIds: readDup().libraryIds }, 'mangaalpha-duplicates.txt', '重复漫画排查日志 (.txt) 已开始下载', (b) => { if (dupBtn.isConnected !== false) dupBtn.disabled = b; });
+      dupBtn.onclick = () => extNativeStreamDownload('/admin/api/metadata/export-duplicates-log', { libraryIds: readDup().libraryIds }, 'mangaalpha-duplicates.txt', '重复漫画排查日志 (.txt) 已开始下载', (b) => { if (dupBtn.isConnected !== false) dupBtn.disabled = b; });
     }
     const ciBtn = document.getElementById('extmeta-ci-export-btn');
     if (ciBtn) {
@@ -2318,7 +2366,7 @@
       if (sAll) sAll.onchange = () => { if (sAll.checked && sEd) sEd.checked = false; readCi(); };
       ciBtn.onclick = () => {
         const d = readCi();
-        return extPostBlobDownload('/admin/api/metadata/export-comicinfo-zip', { scope: d.scope, libraryIds: d.libraryIds }, 'mangaalpha-comicinfo.zip', 'ComicInfo.xml 压缩包 (.zip) 已开始下载', (b) => { if (ciBtn.isConnected !== false) ciBtn.disabled = b; });
+        return extNativeStreamDownload('/admin/api/metadata/export-comicinfo-zip', { scope: d.scope, libraryIds: d.libraryIds }, 'mangaalpha-comicinfo.zip', 'ComicInfo.xml 压缩包 (.zip) 已开始下载', (b) => { if (ciBtn.isConnected !== false) ciBtn.disabled = b; });
       };
     }
   }

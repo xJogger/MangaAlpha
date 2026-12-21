@@ -54,37 +54,39 @@ import (
 var staticFiles embed.FS
 
 type Server struct {
-	store             *database.Store
-	client            *oneonefive.Client
-	webdav            *webdav.Manager
-	bangumi           *bangumi.Service
-	metadata          *extmeta.Manager
-	scanner           *scanner.Manager
-	ingest            *ingest.Coordinator
-	pipelines         *pipeline.Manager
-	cache             *cache.Manager
-	cacheUsage        adminCacheUsage
-	archive           *archive.Service
-	thumbs            *thumbnail.Service
-	covers            *thumbnail.BatchManager
-	tasks             *maintenance.Manager
-	diag              *diagnostics.Recorder
-	telemetryMetrics  *diagnostics.TelemetryMetrics
-	updater           *updater.Service
-	feedback          *feedback.Service
-	feedbackSubmitSem chan struct{}
-	logger            *slog.Logger
-	router            chi.Router
-	web               *template.Template
-	runtime           RuntimeInfo
-	runtimeMu         sync.RWMutex
-	runtimePort       int
-	onPortChange      func(ctx context.Context, newPort int) error
-	sse               *sseHub
-	trustedProxies    *trustedProxyChecker
-	authLimiter       *authRateLimiter
-	bgmOAuthStates    *bangumiOAuthStateStore
-	agentAuth         *agentAuthStore
+	store                 *database.Store
+	client                *oneonefive.Client
+	webdav                *webdav.Manager
+	bangumi               *bangumi.Service
+	metadata              *extmeta.Manager
+	scanner               *scanner.Manager
+	ingest                *ingest.Coordinator
+	pipelines             *pipeline.Manager
+	cache                 *cache.Manager
+	cacheUsage            adminCacheUsage
+	archive               *archive.Service
+	thumbs                *thumbnail.Service
+	covers                *thumbnail.BatchManager
+	tasks                 *maintenance.Manager
+	diag                  *diagnostics.Recorder
+	telemetryMetrics      *diagnostics.TelemetryMetrics
+	updater               *updater.Service
+	feedback              *feedback.Service
+	feedbackSubmitSem     chan struct{}
+	metadataExportSem     chan struct{}
+	metadataExportSemOnce sync.Once
+	logger                *slog.Logger
+	router                chi.Router
+	web                   *template.Template
+	runtime               RuntimeInfo
+	runtimeMu             sync.RWMutex
+	runtimePort           int
+	onPortChange          func(ctx context.Context, newPort int) error
+	sse                   *sseHub
+	trustedProxies        *trustedProxyChecker
+	authLimiter           *authRateLimiter
+	bgmOAuthStates        *bangumiOAuthStateStore
+	agentAuth             *agentAuthStore
 
 	placeholder          []byte
 	opdsIndexSem         chan struct{}
@@ -148,6 +150,7 @@ func New(
 		placeholder:       makePlaceholder(),
 		opdsIndexSem:      make(chan struct{}, opdsDetachedIndexMaxConcurrent),
 		feedbackSubmitSem: make(chan struct{}, 1),
+		metadataExportSem: make(chan struct{}, 1),
 		koboHints:         make(chan struct{}, 4),
 		chunkUploads:      newChunkUploadStore(),
 		clientConnSeen:    make(map[string]time.Time),
@@ -1379,19 +1382,30 @@ func classifyTelemetryRoute(r *http.Request) string {
 	if strings.Contains(pat, "/pages/{pageNumber}") || strings.HasSuffix(pat, "/pages") || pat == "/kobo/{token}/v1/books/{id}/download" {
 		return diagnostics.TelemetryBucketPageRead
 	}
+	// Only record actual scan/scrape trigger or execution POST endpoints so frequent
+	// read-only status polls (GET /admin/api/scans, GET /admin/api/bangumi/runs,
+	// GET /admin/api/metadata/scrape-runs, GET /admin/api/jobs, etc.) never pollute
+	// scan/scrape latency percentiles.
+	if r.Method == http.MethodPost {
+		switch pat {
+		case "/admin/api/scans",
+			"/admin/api/libraries/sweep",
+			"/admin/api/libraries/{libraryID}/union-refresh",
+			"/api/agent/v1/scans",
+			"/api/agent/v1/ingest/notify":
+			return diagnostics.TelemetryBucketScan
+		case "/admin/api/bangumi/runs",
+			"/admin/api/series/{seriesID}/bangumi/auto",
+			"/admin/api/series/{seriesID}/bangumi/bind",
+			"/admin/api/metadata/scrape",
+			"/api/agent/v1/bangumi/scrape",
+			"/api/agent/v1/metadata/scrape":
+			return diagnostics.TelemetryBucketScrape
+		}
+	}
 	switch pat {
-	case "/admin/api/scans",
-		"/admin/api/libraries/sweep",
-		"/admin/api/libraries/{libraryID}/union-refresh",
-		"/api/agent/v1/scans",
-		"/api/agent/v1/ingest/notify":
-		return diagnostics.TelemetryBucketScan
-	case "/admin/api/bangumi/runs",
-		"/admin/api/series/{seriesID}/bangumi/auto",
-		"/admin/api/series/{seriesID}/bangumi/bind",
-		"/api/agent/v1/bangumi/scrape":
-		return diagnostics.TelemetryBucketScrape
-	case "/admin/api/series/{seriesID}/bangumi/candidates":
+	case "/admin/api/series/{seriesID}/bangumi/candidates",
+		"/admin/api/series/{seriesID}/metadata/candidates":
 		return diagnostics.TelemetryBucketFTSSearch
 	case "/admin/api/bookshelf/series",
 		"/api/v1/series",
@@ -1418,9 +1432,6 @@ func classifyTelemetryRoute(r *http.Request) string {
 		"/api/v1/collections",
 		"/api/v1/readlists":
 		return diagnostics.TelemetryBucketShelf
-	}
-	if strings.HasPrefix(pat, "/admin/api/metadata/scrape") {
-		return diagnostics.TelemetryBucketScrape
 	}
 	if strings.HasPrefix(pat, "/admin/api/metadata/search") {
 		return diagnostics.TelemetryBucketFTSSearch

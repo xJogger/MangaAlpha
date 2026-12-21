@@ -1075,3 +1075,135 @@ func TestConciseSelfUpdateAndUpdateDownloadMetaAndKeep(t *testing.T) {
 		t.Fatalf("expected second event stage=update_download, got %+v", events[1])
 	}
 }
+
+func TestSanitizeTextRedactsAbsoluteUnixWindowsAndUNCPathsWhilePreservingSafeRoutes(t *testing.T) {
+	sensitiveCases := []struct {
+		name      string
+		in        string
+		forbidden []string
+	}{
+		{
+			name:      "synology volume1 CJK path",
+			in:        `open /volume1/漫画/海贼王/Vol.01.cbz: no such file or directory`,
+			forbidden: []string{"/volume1", "漫画", "海贼王", "Vol.01.cbz"},
+		},
+		{
+			name:      "media usb CJK path",
+			in:        `stat /media/usb/绝密书名/01.zip: permission denied`,
+			forbidden: []string{"/media", "usb", "绝密书名", "01.zip"},
+		},
+		{
+			name:      "manga custom root path",
+			in:        `read /manga/私密作品/02.rar failed`,
+			forbidden: []string{"/manga", "私密作品", "02.rar"},
+		},
+		{
+			name:      "docker data library path",
+			in:        `path=/data/library/中文漫画/第1卷.cbz size=12345`,
+			forbidden: []string{"/data/library", "中文漫画", "第1卷.cbz"},
+		},
+		{
+			name:      "UNC backslash share path",
+			in:        `open \\NAS\share\秘密书库\1.cbz: network name cannot be found`,
+			forbidden: []string{"NAS", "share", "秘密书库", "1.cbz"},
+		},
+		{
+			name:      "JSON escaped UNC share path",
+			in:        `{"detail":"open \\\\NAS\\share\\秘密书库\\1.cbz: i/o error"}`,
+			forbidden: []string{"NAS", "share", "秘密书库", "1.cbz"},
+		},
+		{
+			name:      "UNC forward slash share path",
+			in:        `open //NAS/share/秘密书库/1.cbz failed`,
+			forbidden: []string{"NAS", "share", "秘密书库", "1.cbz"},
+		},
+		{
+			name:      "Windows forward slash drive path with spaces",
+			in:        `open D:/My Manga/秘密作品/Vol 01.cbz: access denied`,
+			forbidden: []string{"D:/", "My Manga", "秘密作品", "Vol 01.cbz"},
+		},
+		{
+			name:      "Unix path with spaces and brackets",
+			in:        `open /volume2/My Comics/[汉化组] 海贼王 (完全版)/Vol 01.cbz: unexpected EOF`,
+			forbidden: []string{"/volume2", "My Comics", "汉化组", "海贼王", "完全版", "Vol 01.cbz"},
+		},
+		{
+			name:      "QNAP share and arbitrary custom mount",
+			in:        `a=/share/CACHEDEV1_DATA/秘藏/01.cbz b=/comics/secret_title/ch1.pdf c=/srv/vault/book.epub`,
+			forbidden: []string{"/share", "CACHEDEV1_DATA", "秘藏", "/comics", "secret_title", "/srv", "book.epub"},
+		},
+		{
+			name:      "traversal disguised under safe route prefix",
+			in:        `GET /api/v1/../../etc/passwd failed`,
+			forbidden: []string{"/etc/passwd", "passwd"},
+		},
+	}
+
+	for _, tc := range sensitiveCases {
+		t.Run("redact/"+tc.name, func(t *testing.T) {
+			got := SanitizeText(tc.in)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(got, bad) {
+					t.Fatalf("SanitizeText(%q) leaked %q -> %q", tc.in, bad, got)
+				}
+			}
+			if !strings.Contains(got, "[redacted-path]") {
+				t.Fatalf("SanitizeText(%q) missing [redacted-path] -> %q", tc.in, got)
+			}
+		})
+	}
+
+	// Verify ExportSanitized scrubs raw injected paths across core events and Android logs.
+	rec, err := New(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawInjected := []string{
+		`/volume1/漫画/海贼王/Vol.01.cbz`,
+		`/media/usb/绝密书名/01.zip`,
+		`/manga/私密作品/02.rar`,
+		`/data/library/中文漫画/第1卷.cbz`,
+		`\\NAS\share\秘密书库\1.cbz`,
+	}
+	for i, p := range rawInjected {
+		rec.Record(Event{
+			Level:     LevelError,
+			Component: "archive",
+			Stage:     "page_read",
+			Code:      "IO_ERROR",
+			Detail:    "failed open " + p + ": permission denied",
+			Meta:      map[string]any{"attempt": i + 1},
+		})
+	}
+	exported := rec.ExportSanitized(200)
+	for _, forbidden := range []string{
+		"/volume1", "海贼王", "Vol.01.cbz",
+		"/media/usb", "绝密书名", "01.zip",
+		"/manga/", "私密作品", "02.rar",
+		"/data/library", "中文漫画", "第1卷.cbz",
+		`\\NAS`, "秘密书库", "1.cbz",
+	} {
+		if strings.Contains(exported, forbidden) {
+			t.Fatalf("ExportSanitized leaked %q:\n%s", forbidden, exported)
+		}
+	}
+
+	// Verify allowlisted routes, MIME types, os/arch, dates, and versions remain intact.
+	preserved := []string{
+		"GET /api/v1/series/{seriesID} 200",
+		"GET /admin/api/status 200",
+		"GET /opds/v1.2/catalog 200",
+		"GET /kobo/[redacted]/v1/library/sync 200",
+		"GET /reader/series/01ABC/book/02DEF 200",
+		"GET /ui/app.js 200",
+		"GET /eink/shelf 200",
+		"GET /health 200",
+		"GET /bgm/userscript/latest.user.js 200",
+		"mime=image/jpeg gzip=application/gzip platform=linux/amd64 date=2026/12/21 ver=v4.8.0/rc1",
+	}
+	for _, line := range preserved {
+		if got := SanitizeText(line); got != line {
+			t.Errorf("SanitizeText altered safe diagnostic text:\n got: %q\nwant: %q", got, line)
+		}
+	}
+}

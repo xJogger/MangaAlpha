@@ -3,12 +3,16 @@ package extmeta
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
@@ -396,5 +400,208 @@ INSERT INTO book_metadata(book_id, title, summary, number, number_sort, title_lo
 	}
 	if catalogAfter != catalogBefore {
 		t.Fatalf("shelf_revision.catalog bumped from %d to %d, want +0", catalogBefore, catalogAfter)
+	}
+}
+
+type failingAfterNWriter struct {
+	buf       bytes.Buffer
+	failAfter int
+	err       error
+}
+
+func (f *failingAfterNWriter) Write(p []byte) (int, error) {
+	if f.buf.Len() >= f.failAfter {
+		return 0, f.err
+	}
+	remain := f.failAfter - f.buf.Len()
+	if len(p) > remain {
+		_, _ = f.buf.Write(p[:remain])
+		return remain, f.err
+	}
+	return f.buf.Write(p)
+}
+
+func TestStreamingZipWriterZIP64Over65535EntriesAndCleanTemp(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	outPath := filepath.Join(t.TempDir(), "zip64-entries.zip")
+	outFile, err := os.Create(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	zw, err := newStreamingZipWriter(outFile, tmpDir)
+	if err != nil {
+		_ = outFile.Close()
+		t.Fatal(err)
+	}
+	defer zw.Abort()
+
+	const totalEntries = 65540
+	modTime := time.Date(2026, 12, 21, 12, 30, 0, 0, time.UTC)
+	payload := []byte("<ComicInfo><Title>测试</Title></ComicInfo>")
+	for i := 0; i < totalEntries; i++ {
+		name := fmt.Sprintf("物理库/系列_%05d/ComicInfo.xml", i)
+		if err := zw.WriteBytes(name, modTime, payload); err != nil {
+			_ = outFile.Close()
+			t.Fatalf("WriteBytes(%d): %v", i, err)
+		}
+	}
+	manifestBody := []byte(`{"scope":"all_scraped","totalXmlFiles":65540,"entries":[]}`)
+	if err := zw.WriteStream("manifest.json", modTime, uint64(len(manifestBody)), func(w io.Writer) error {
+		_, err := w.Write(manifestBody)
+		return err
+	}); err != nil {
+		_ = outFile.Close()
+		t.Fatalf("WriteStream(manifest.json): %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		_ = outFile.Close()
+		t.Fatalf("Close: %v", err)
+	}
+	if err := outFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify stdlib archive/zip reads all 65,541 ZIP64 entries losslessly.
+	zr, err := zip.OpenReader(outPath)
+	if err != nil {
+		t.Fatalf("zip.OpenReader(ZIP64): %v", err)
+	}
+	defer zr.Close()
+	if len(zr.File) != totalEntries+1 {
+		t.Fatalf("zip64 entry count = %d, want %d", len(zr.File), totalEntries+1)
+	}
+	for _, idx := range []int{0, 32768, totalEntries - 1, totalEntries} {
+		f := zr.File[idx]
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatalf("open entry %d (%q): %v", idx, f.Name, err)
+		}
+		got, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("read entry %d: %v", idx, err)
+		}
+		if idx == totalEntries {
+			if f.Name != "manifest.json" || !bytes.Equal(got, manifestBody) {
+				t.Fatalf("manifest entry mismatch: name=%q body=%q", f.Name, string(got))
+			}
+		} else {
+			wantName := fmt.Sprintf("物理库/系列_%05d/ComicInfo.xml", idx)
+			if f.Name != wantName || !bytes.Equal(got, payload) {
+				t.Fatalf("entry %d mismatch: name=%q want=%q", idx, f.Name, wantName)
+			}
+		}
+	}
+
+	// Zero leftover CD spill temp files.
+	if leftovers, _ := os.ReadDir(tmpDir); len(leftovers) != 0 {
+		t.Fatalf("leftover temp files after ZIP64 Close: %v", leftovers)
+	}
+}
+
+func TestExportComicInfoZipMidStreamErrorNoFakeValidEOCDAndPreflight(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, _, _ := newTestManager(t, ManagerOptions{})
+
+	now := "2026-07-06T09:00:00Z"
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO libraries(id, name, root_cid, provider_type, root_path, enabled, created_at, updated_at) VALUES
+  ('lib_err', '故障测试库', 'root_err', 'local', '/nonexistent/err', 1, ?, ?);
+INSERT INTO series(id, library_id, cid, name, relative_path, books_count, created_at, updated_at, seen_scan_id) VALUES
+  ('s_err', 'lib_err', 'c_err', 'SeriesErr', 'SeriesErr', 400, ?, ?, 'scan1');
+INSERT INTO series_metadata(series_id, bgm_subject_id, scrape_status, match_origin, title, summary, title_lock, updated_at) VALUES
+  ('s_err', 99001, 'matched', 'manual', '大批量测试作品', ?, 1, ?)`,
+		now, now, now, now, strings.Repeat("简介内容ABCDEFG", 40), now,
+	); err != nil {
+		t.Fatalf("seed series: %v", err)
+	}
+	tx, err := store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 400; i++ {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO books(id, series_id, library_id, file_id, parent_cid, name, size, pick_code, number_sort, created_at, updated_at, seen_scan_id)
+VALUES(?, 's_err', 'lib_err', ?, 'c_err', ?, 1024, '', ?, ?, ?, 'scan1')`,
+			fmt.Sprintf("b_err_%03d", i), fmt.Sprintf("f_err_%03d", i), fmt.Sprintf("Vol %03d.cbz", i+1), i+1, now, now,
+		); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("seed book %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Mid-stream downstream write failure must return error, omit EOCD, and clean temp files.
+	tmpDir := t.TempDir()
+	failErr := errors.New("simulated broken pipe")
+	fw := &failingAfterNWriter{failAfter: 70 << 10, err: failErr}
+	onReadyCalled := false
+	_, err = ExportComicInfoZip(ctx, store, fw, ComicInfoExportOptions{
+		Scope:   ComicInfoScopeEditedOnly,
+		TempDir: tmpDir,
+		OnReady: func() { onReadyCalled = true },
+	})
+	if !errors.Is(err, failErr) {
+		t.Fatalf("expected failErr, got %v", err)
+	}
+	if !onReadyCalled {
+		t.Fatal("expected OnReady to fire before streaming")
+	}
+	if fw.buf.Len() == 0 {
+		t.Fatal("expected partial bytes written before failure")
+	}
+	if _, zErr := zip.NewReader(bytes.NewReader(fw.buf.Bytes()), int64(fw.buf.Len())); zErr == nil {
+		t.Fatal("truncated mid-stream failure output must NOT parse as a valid ZIP archive")
+	}
+	if bytes.Contains(fw.buf.Bytes()[max(0, fw.buf.Len()-128):], []byte{0x50, 0x4b, 0x05, 0x06}) {
+		t.Fatal("truncated mid-stream failure must NOT emit EOCD signature")
+	}
+	if leftovers, _ := os.ReadDir(tmpDir); len(leftovers) != 0 {
+		t.Fatalf("leftover temp files after mid-stream error: %v", leftovers)
+	}
+
+	// 2. Context cancellation mid-stream also omits EOCD and cleans temp files.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	var cancelBuf bytes.Buffer
+	_, cErr := ExportComicInfoZip(cancelCtx, store, &cancelBuf, ComicInfoExportOptions{
+		Scope:   ComicInfoScopeEditedOnly,
+		TempDir: tmpDir,
+	})
+	if !errors.Is(cErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", cErr)
+	}
+	if _, zErr := zip.NewReader(bytes.NewReader(cancelBuf.Bytes()), int64(cancelBuf.Len())); zErr == nil {
+		t.Fatal("canceled export must NOT produce a valid ZIP archive")
+	}
+	if leftovers, _ := os.ReadDir(tmpDir); len(leftovers) != 0 {
+		t.Fatalf("leftover temp files after cancel: %v", leftovers)
+	}
+
+	// 3. Preflight failure (unwritable TempDir path blocked by regular file) must fail BEFORE OnReady.
+	blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blockerFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var preflightBuf bytes.Buffer
+	preflightReady := false
+	_, preErr := ExportComicInfoZip(ctx, store, &preflightBuf, ComicInfoExportOptions{
+		Scope:   ComicInfoScopeEditedOnly,
+		TempDir: blockerFile,
+		OnReady: func() { preflightReady = true },
+	})
+	if preErr == nil {
+		t.Fatal("expected preflight error when TempDir is blocked by regular file")
+	}
+	if preflightReady {
+		t.Fatal("OnReady must NOT be called when TempDir preflight fails")
+	}
+	if preflightBuf.Len() != 0 {
+		t.Fatalf("expected 0 bytes written on preflight failure, got %d", preflightBuf.Len())
 	}
 }

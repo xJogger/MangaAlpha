@@ -846,16 +846,348 @@ func normalizeEvent(ev Event) Event {
 }
 
 var (
-	reURL                 = regexp.MustCompile(`(?i)\b(?:https?|socks5h?|content|file)://[^\s"'<>]+`)
+	reURL                 = regexp.MustCompile(`(?i)\b(?:https?|socks5h?|content|file|smb|ftps?|sftp|webdavs?|davs?)://[^\s"'<>]+`)
 	reBearer              = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9+/=._~-]{6,}`)
 	reSecretParam         = regexp.MustCompile(`(?i)\b(token|password|passwd|secret|apikey|api_key|cookie|authorization|session|uid|cid|seid|kid|feedback_code|feedbackcode)\s*[:=]\s*[^\s,;'"&]+`)
 	reFeedbackCode        = regexp.MustCompile(`(?i)MAFB(?:-[A-Z0-9-]{12,48}|[ \t._-]*[0-9A-HJKMNP-TV-Z]{24}|(?:[ \t._-]+[0-9A-HJKMNP-TV-Z]{6}){4})`)
 	reFeedbackCodeCompact = regexp.MustCompile(`(?i)MAFB(?:[ \t._-]*[0-9A-HJKMNP-TV-Z]{6}){4}`)
-	reUnixPath            = regexp.MustCompile(`/(?:home|Users|storage|sdcard|mnt|Volumes|data/user|data/data|var|etc|root|srv|opt|tmp)/[^\s"'<>:,;)]+`)
-	reWinPath             = regexp.MustCompile(`(?i)\b[a-z]:\\[^\s"'<>:,;)]+`)
 	reIPv6                = regexp.MustCompile(`\[[0-9a-fA-F:.]+(?:%[A-Za-z0-9_.-]+)?\](?::\d{1,5})?|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F:.]*(?:%[A-Za-z0-9_.-]+)?`)
 	reIPv4                = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
 )
+
+func isPathBoundaryBefore(b byte) bool {
+	switch b {
+	case ' ', '\t', '=', ':', '"', '\'', '(', '[', '{', ',', ';', '<', '>':
+		return true
+	default:
+		return false
+	}
+}
+
+func isPathHardStop(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', '"', '\'', '<', '>', ',', ';', '=', ':':
+		return true
+	default:
+		return false
+	}
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func hasLeadingDrivePrefix(s string) bool {
+	return len(s) >= 3 && isASCIIAlpha(s[0]) && s[1] == ':' && (s[2] == '\\' || s[2] == '/')
+}
+
+func hasLeadingUNCPrefix(s string) bool {
+	if len(s) >= 4 && s[0] == '\\' && s[1] == '\\' {
+		rest := strings.TrimLeft(s, `\`)
+		if rest != "" && !isPathHardStop(rest[0]) && strings.ContainsRune(rest, '\\') {
+			return true
+		}
+	}
+	if len(s) >= 4 && s[0] == '/' && s[1] == '/' && !isPathHardStop(s[2]) && s[2] != '/' {
+		if idx := strings.IndexByte(s[2:], '/'); idx > 0 && idx+3 < len(s) && !isPathHardStop(s[2+idx+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasFileLikeExtension(tok string) bool {
+	trimmed := strings.TrimRight(tok, ")]}.")
+	dot := strings.LastIndexByte(trimmed, '.')
+	if dot <= 0 || dot >= len(trimmed)-1 {
+		return false
+	}
+	ext := trimmed[dot+1:]
+	if len(ext) < 2 || len(ext) > 7 || !isASCIIAlpha(ext[0]) {
+		return false
+	}
+	for i := 1; i < len(ext); i++ {
+		if !isASCIIAlpha(ext[i]) && !isASCIIDigit(ext[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasSensitiveSingleSegExtension(p string) bool {
+	lower := strings.ToLower(p)
+	for _, ext := range []string{
+		".cbz", ".cbr", ".cb7", ".zip", ".rar", ".7z", ".pdf", ".epub",
+		".sqlite", ".sqlite3", ".db", ".key", ".pem", ".crt",
+	} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+// isSafeDiagnosticRoute allowlists known internal HTTP routes and non-private
+// single-segment tokens while fail-closing on any multi-segment filesystem path
+// (Synology /volume1/, Docker /data/, /media/, /manga/, /share/, custom mounts, etc.).
+// INVARIANT(§5.6)
+func isSafeDiagnosticRoute(candidate string) bool {
+	if candidate == "" || strings.Contains(candidate, "..") || strings.ContainsAny(candidate, " \t\\") {
+		return false
+	}
+	if containsNonASCII(candidate) || hasSensitiveSingleSegExtension(candidate) {
+		return false
+	}
+	// Strip known redacted placeholders before validating pure ASCII route chars.
+	cleaned := strings.ReplaceAll(candidate, "[redacted-ip]", "x")
+	cleaned = strings.ReplaceAll(cleaned, "[redacted-url]", "x")
+	cleaned = strings.ReplaceAll(cleaned, "[redacted-path]", "x")
+	cleaned = strings.ReplaceAll(cleaned, "[redacted-feedback-code]", "x")
+	cleaned = strings.ReplaceAll(cleaned, "[redacted]", "x")
+	for i := 0; i < len(cleaned); i++ {
+		b := cleaned[i]
+		if !(isASCIIAlpha(b) || isASCIIDigit(b) || b == '/' || b == '_' || b == '-' || b == '.' || b == '{' || b == '}') {
+			return false
+		}
+	}
+
+	// Single-segment pure ASCII routes like /health, /login, /setup, /verify, /favicon.ico.
+	if strings.Count(candidate, "/") == 1 {
+		return true
+	}
+
+	safePrefixes := []string{
+		"/api/v1/",
+		"/api/v2/",
+		"/api/agent/",
+		"/api/maintenance/",
+		"/api/feedback/",
+		"/admin/api/",
+		"/opds/",
+		"/kobo/",
+		"/reader/",
+		"/ui/",
+		"/eink/",
+		"/bgm/",
+		"/__android/",
+	}
+	for _, pfx := range safePrefixes {
+		if strings.HasPrefix(candidate, pfx) {
+			return true
+		}
+	}
+	switch candidate {
+	case "/api/v1", "/api/v2", "/admin", "/admin/", "/opds", "/kobo", "/reader", "/ui", "/eink":
+		return true
+	}
+	return false
+}
+
+func isKnownExactSingleSegRoute(candidate string) bool {
+	switch candidate {
+	case "/health", "/setup", "/login", "/logout", "/verify", "/submit", "/telemetry",
+		"/favicon.ico", "/manifest.json", "/admin", "/ui", "/eink", "/reader", "/opds", "/kobo":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMIMEOrPlatformSlashToken(tok string) bool {
+	slash := strings.IndexByte(tok, '/')
+	if slash <= 0 || slash >= len(tok)-1 {
+		return false
+	}
+	switch strings.ToLower(tok[:slash]) {
+	case "image", "application", "text", "multipart", "audio", "video", "font",
+		"linux", "darwin", "windows", "android", "freebsd", "openbsd", "netbsd":
+		return true
+	default:
+		return false
+	}
+}
+
+func scanPathToken(s string, start int, allowDriveColon bool) int {
+	i := start
+	for i < len(s) {
+		b := s[i]
+		if allowDriveColon && i == start+1 && b == ':' {
+			i++
+			continue
+		}
+		if isPathHardStop(b) {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+func trimUnmatchedPathClosers(s string, start, end int) int {
+	for end > start {
+		last := s[end-1]
+		switch last {
+		case ')':
+			if strings.Count(s[start:end], ")") > strings.Count(s[start:end], "(") {
+				end--
+				continue
+			}
+		case ']':
+			if strings.Count(s[start:end], "]") > strings.Count(s[start:end], "[") {
+				end--
+				continue
+			}
+		case '}':
+			if strings.Count(s[start:end], "}") > strings.Count(s[start:end], "{") {
+				end--
+				continue
+			}
+		case '.':
+			// Strip trailing sentence period when not followed by another non-space char.
+			if end == len(s) || s[end] == ' ' || s[end] == '\t' {
+				if end-start > 1 && s[end-2] != '.' && s[end-2] != '/' && s[end-2] != '\\' {
+					end--
+					continue
+				}
+			}
+		}
+		break
+	}
+	return end
+}
+
+func extendPathEnd(s string, start, end int, sep byte) int {
+	// Extend across spaces only when subsequent tokens clearly continue the same filesystem path
+	// (contain the path separator, end with a file extension, or carry non-ASCII title segments
+	// before a delimiter), while never absorbing a new path root or key=value parameter.
+	for end < len(s) && s[end] == ' ' {
+		probe := end
+		extended := -1
+		for step := 0; step < 4 && probe < len(s) && s[probe] == ' '; step++ {
+			tokStart := probe + 1
+			if tokStart >= len(s) {
+				break
+			}
+			// Never absorb the start of a distinct path, URL, or redaction token.
+			rem := s[tokStart:]
+			if strings.HasPrefix(rem, "/") || strings.HasPrefix(rem, `[redacted`) ||
+				hasLeadingDrivePrefix(rem) || hasLeadingUNCPrefix(rem) {
+				break
+			}
+			tokEnd := scanPathToken(s, tokStart, false)
+			if tokEnd == tokStart {
+				break
+			}
+			// If token stopped on '=' it is a key=value field, not part of this path.
+			if tokEnd < len(s) && s[tokEnd] == '=' {
+				break
+			}
+			tok := s[tokStart:tokEnd]
+			if sep == '/' && isMIMEOrPlatformSlashToken(tok) {
+				break
+			}
+			if strings.IndexByte(tok, sep) >= 0 || hasFileLikeExtension(tok) || (step == 0 && containsNonASCII(tok)) {
+				extended = tokEnd
+				break
+			}
+			if tokEnd < len(s) && s[tokEnd] != ' ' {
+				break
+			}
+			probe = tokEnd
+		}
+		if extended < 0 {
+			break
+		}
+		end = extended
+	}
+	return trimUnmatchedPathClosers(s, start, end)
+}
+
+func redactPaths(s string) string {
+	if !strings.ContainsAny(s, `/\`) {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	last := 0
+	i := 0
+	for i < len(s) {
+		if i > 0 && !isPathBoundaryBefore(s[i-1]) {
+			i++
+			continue
+		}
+		rem := s[i:]
+
+		// 1. Windows drive paths: C:\..., C:\\..., D:/...
+		if hasLeadingDrivePrefix(rem) {
+			sep := rem[2]
+			tokEnd := scanPathToken(s, i, true)
+			if tokEnd > i+3 {
+				end := extendPathEnd(s, i, tokEnd, sep)
+				out.WriteString(s[last:i])
+				out.WriteString("[redacted-path]")
+				last = end
+				i = end
+				continue
+			}
+		}
+
+		// 2. UNC share paths: \\NAS\share\..., \\\\NAS\\share\\..., //NAS/share/...
+		if hasLeadingUNCPrefix(rem) {
+			sep := rem[0]
+			tokEnd := scanPathToken(s, i, false)
+			if tokEnd > i+3 {
+				end := extendPathEnd(s, i, tokEnd, sep)
+				out.WriteString(s[last:i])
+				out.WriteString("[redacted-path]")
+				last = end
+				i = end
+				continue
+			}
+		}
+
+		// 3. Unix absolute paths: /volume1/..., /data/..., /media/..., /manga/..., etc.
+		if s[i] == '/' && i+1 < len(s) && !isPathHardStop(s[i+1]) && s[i+1] != '/' {
+			tokEnd := scanPathToken(s, i, false)
+			if tokEnd > i+1 {
+				rawTok := s[i:trimUnmatchedPathClosers(s, i, tokEnd)]
+				// Preserve known exact/prefixed internal routes immediately without scanning across spaces.
+				if isKnownExactSingleSegRoute(rawTok) || (strings.Count(rawTok, "/") >= 2 && isSafeDiagnosticRoute(rawTok)) {
+					i = tokEnd
+					continue
+				}
+				end := extendPathEnd(s, i, tokEnd, '/')
+				if end > i+1 && !isSafeDiagnosticRoute(s[i:end]) {
+					out.WriteString(s[last:i])
+					out.WriteString("[redacted-path]")
+					last = end
+					i = end
+					continue
+				}
+			}
+		}
+
+		i++
+	}
+	if last == 0 {
+		return s
+	}
+	out.WriteString(s[last:])
+	return out.String()
+}
 
 func isASCIIWordByte(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
@@ -937,8 +1269,7 @@ func SanitizeText(raw string) string {
 	s = reSecretParam.ReplaceAllString(s, "$1=[redacted]")
 	s = reFeedbackCode.ReplaceAllString(s, "[redacted-feedback-code]")
 	s = reFeedbackCodeCompact.ReplaceAllString(s, "[redacted-feedback-code]")
-	s = reUnixPath.ReplaceAllString(s, "[redacted-path]")
-	s = reWinPath.ReplaceAllString(s, "[redacted-path]")
+	s = redactPaths(s)
 	s = redactIPv6(s)
 	s = reIPv4.ReplaceAllStringFunc(s, func(m string) string {
 		if strings.HasPrefix(m, "127.0.0.1") || strings.HasPrefix(m, "0.0.0.0") {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -219,7 +220,42 @@ INSERT INTO series_metadata(series_id, bgm_subject_id, scrape_status, match_orig
 		t.Fatalf("all_scraped GET manifest = %+v, want 3 physical XMLs", allManifest)
 	}
 
-	// 6. Verify shelf_revision.catalog +0 and zero leftover manifest temp files.
+	// 6. Verify HEAD preflights return 200 OK with download headers and empty body, and 403/400 on bad auth/scope.
+	req(readerKey, http.MethodHead, "/admin/api/metadata/export-duplicates-log", "", http.StatusForbidden)
+	req(readerKey, http.MethodHead, "/admin/api/metadata/export-comicinfo-zip", "", http.StatusForbidden)
+	req(adminKey, http.MethodHead, "/admin/api/metadata/export-comicinfo-zip?scope=bogus", "", http.StatusBadRequest)
+	dupHead := req(adminKey, http.MethodHead, "/admin/api/metadata/export-duplicates-log", "", http.StatusOK)
+	if dupHead.Body.Len() != 0 || !strings.Contains(dupHead.Header().Get("Content-Disposition"), "mangaalpha-duplicates-") {
+		t.Fatalf("HEAD duplicates unexpected: len=%d cd=%q", dupHead.Body.Len(), dupHead.Header().Get("Content-Disposition"))
+	}
+	ciHead := req(adminKey, http.MethodHead, "/admin/api/metadata/export-comicinfo-zip?scope=edited_only", "", http.StatusOK)
+	if ciHead.Body.Len() != 0 || !strings.Contains(ciHead.Header().Get("Content-Disposition"), "mangaalpha-comicinfo-") {
+		t.Fatalf("HEAD comicinfo unexpected: len=%d cd=%q", ciHead.Body.Len(), ciHead.Header().Get("Content-Disposition"))
+	}
+
+	// 7. Verify concurrency gate returns 429 EXPORT_IN_PROGRESS when another heavy export holds the slot.
+	sem := srv.metadataExportSemaphore()
+	sem <- struct{}{}
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/admin/api/metadata/export-duplicates-log", ""},
+		{http.MethodHead, "/admin/api/metadata/export-duplicates-log", ""},
+		{http.MethodPost, "/admin/api/metadata/export-duplicates-log", `{}`},
+		{http.MethodGet, "/admin/api/metadata/export-comicinfo-zip", ""},
+		{http.MethodHead, "/admin/api/metadata/export-comicinfo-zip", ""},
+		{http.MethodPost, "/admin/api/metadata/export-comicinfo-zip", `{}`},
+	} {
+		busyRes := req(adminKey, tc.method, tc.path, tc.body, http.StatusTooManyRequests)
+		if tc.method != http.MethodHead && !strings.Contains(busyRes.Body.String(), "EXPORT_IN_PROGRESS") {
+			t.Fatalf("%s %s 429 body missing EXPORT_IN_PROGRESS: %s", tc.method, tc.path, busyRes.Body.String())
+		}
+	}
+	<-sem
+
+	// 8. Verify shelf_revision.catalog +0 and zero leftover manifest/CD temp files.
 	var catalogAfter int64
 	if err := store.DB().QueryRowContext(ctx, `SELECT catalog FROM shelf_revision WHERE id=1`).Scan(&catalogAfter); err != nil {
 		t.Fatal(err)
@@ -229,5 +265,63 @@ INSERT INTO series_metadata(series_id, bgm_subject_id, scrape_status, match_orig
 	}
 	if matches, _ := filepath.Glob(filepath.Join(srv.runtime.DataDir, "extmeta", "tmp", ".fk115-upload-part-comicinfo-*")); len(matches) != 0 {
 		t.Fatalf("leftover manifest spill files: %v", matches)
+	}
+
+	// 9. Preflight error (unwritable temp dir) must return 500 JSON error, NEVER 200 OK + empty zip!
+	tmpParent := filepath.Join(srv.runtime.DataDir, "extmeta")
+	if err := os.RemoveAll(tmpParent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmpParent, []byte("file-blocking-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	failZip := req(adminKey, http.MethodGet, "/admin/api/metadata/export-comicinfo-zip", "", http.StatusInternalServerError)
+	if ct := failZip.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("preflight failure Content-Type = %q, want application/json (never application/zip)", ct)
+	}
+	if cd := failZip.Header().Get("Content-Disposition"); cd != "" {
+		t.Fatalf("preflight failure must not set Content-Disposition, got %q", cd)
+	}
+	req(adminKey, http.MethodHead, "/admin/api/metadata/export-comicinfo-zip", "", http.StatusInternalServerError)
+}
+
+func TestMetadataExportLibrarySourceConcurrencyGate429(t *testing.T) {
+	t.Parallel()
+	srv, store, bgm := newV27TestServer(t, "")
+	ctx := t.Context()
+
+	manager, err := extmeta.NewManager(store, bgm, nil, srv.runtime.DataDir, nil, extmeta.ManagerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	srv.WithMetadata(manager)
+
+	if _, err := store.ClaimAdmin(ctx, "export-owner", "FixturePassword123!"); err != nil {
+		t.Fatal(err)
+	}
+	adminKey, _, err := store.CreateAPIKey(ctx, "export admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := srv.Handler()
+
+	// Occupy the unified heavy export slot and assert both library-source export endpoints fail fast with 429 EXPORT_IN_PROGRESS.
+	sem := srv.metadataExportSemaphore()
+	sem <- struct{}{}
+	defer func() { <-sem }()
+
+	for _, ep := range []string{
+		"/admin/api/metadata/export-library-source",
+		"/admin/api/metadata/convert-library-source",
+	} {
+		r := httptest.NewRequest(http.MethodPost, ep, strings.NewReader(`{"coverMode":"none"}`))
+		r.Header.Set("X-API-Key", adminKey)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "EXPORT_IN_PROGRESS") {
+			t.Fatalf("POST %s when busy: status=%d body=%s, want 429 EXPORT_IN_PROGRESS", ep, w.Code, w.Body.String())
+		}
 	}
 }

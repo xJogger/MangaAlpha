@@ -245,7 +245,11 @@ func normalizeTelemetryPref(raw string) string {
 }
 
 func computeEffectiveTelemetryEnabled(serverAllowed, autoUploadDefault bool, localPref string) bool {
-	if !serverAllowed {
+	return computeEffectiveTelemetryEnabledAt(serverAllowed, autoUploadDefault, localPref, "", time.Time{})
+}
+
+func computeEffectiveTelemetryEnabledAt(serverAllowed, autoUploadDefault bool, localPref, expiresAt string, now time.Time) bool {
+	if !serverAllowed || isTelemetryExpired(expiresAt, now) {
 		return false
 	}
 	switch normalizeTelemetryPref(localPref) {
@@ -414,6 +418,14 @@ type statusCacheEntry struct {
 	expiresAt time.Time
 }
 
+type telemetryPolicyCacheEntry struct {
+	code              string
+	serverAllowed     bool
+	autoUploadDefault bool
+	expiresAt         string
+	checkedAt         time.Time
+}
+
 // Service orchestrates official feedback verification, binding, submission, and sanitized telemetry.
 type Service struct {
 	endpoint               string
@@ -443,12 +455,17 @@ type Service struct {
 	cachedProxy  string
 	cachedClient *http.Client
 
-	cacheMu     sync.RWMutex
-	cacheGen    uint64
-	statusCache *statusCacheEntry
+	bindMu  sync.Mutex
+	bindGen uint64
+
+	cacheMu              sync.RWMutex
+	cacheGen             uint64
+	statusCache          *statusCacheEntry
+	telemetryPolicyCache *telemetryPolicyCacheEntry
 
 	telemetryLoopMu sync.Mutex
 	telemetryLoop   *telemetryLoopHandle
+	telemetryWakeCh chan struct{}
 
 	verifyGroup singleflight.Group
 }
@@ -524,6 +541,7 @@ func NewService(opts Options) *Service {
 		now:                    nowFn,
 		baseCtx:                baseCtx,
 		baseCancel:             baseCancel,
+		telemetryWakeCh:        make(chan struct{}, 1),
 	}
 }
 
@@ -571,10 +589,12 @@ func (s *Service) applyLocalTelemetryState(ctx context.Context, st *Status) {
 	lastDaily, _ := ts.LoadLastDailyTelemetryAt(ctx)
 	st.Telemetry.LocalPreference = normalizeTelemetryPref(pref)
 	st.Telemetry.LocalLastDailyAt = strings.TrimSpace(lastDaily)
-	st.Telemetry.EffectiveEnabled = computeEffectiveTelemetryEnabled(
+	st.Telemetry.EffectiveEnabled = computeEffectiveTelemetryEnabledAt(
 		st.Telemetry.ServerAllowed,
 		st.Telemetry.AutoUploadDefault,
 		st.Telemetry.LocalPreference,
+		st.Telemetry.ExpiresAt,
+		s.now(),
 	)
 }
 
@@ -598,7 +618,9 @@ func (s *Service) StatusWithRefresh(ctx context.Context, forceRefresh bool) (Sta
 		return Status{Bound: false, PortalURL: DefaultPortalURL}, nil
 	}
 
-	if !forceRefresh {
+	if forceRefresh {
+		s.invalidateStatusCache()
+	} else {
 		if cached, ok := s.getCachedStatus(canonical); ok {
 			cached.Cached = true
 			s.applyLocalTelemetryState(ctx, &cached)
@@ -611,6 +633,9 @@ func (s *Service) StatusWithRefresh(ctx context.Context, forceRefresh bool) (Sta
 		return Status{}, err
 	}
 	s.applyLocalTelemetryState(ctx, &st)
+	if forceRefresh {
+		s.wakeTelemetryLoop()
+	}
 	return st, nil
 }
 
@@ -672,30 +697,41 @@ func (s *Service) Bind(ctx context.Context, rawCode string) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	prevCode, _ := s.loadBoundCode(ctx)
 	s.invalidateStatusCache()
 	st, err := s.verifyRemote(ctx, canonical)
 	if err != nil {
 		return Status{}, err
 	}
+	s.bindMu.Lock()
+	prevCode, _ := s.loadBoundCode(ctx)
+	s.bindGen++
 	if prevCode != "" && prevCode != canonical {
 		// Replacing a bound code resets local telemetry preference and daily cursor so
 		// a new code never inherits a previous maintainer/ordinary code's state.
 		_ = s.telemetryStore().SaveAutoTelemetryPreference(ctx, "")
 		_ = s.telemetryStore().SaveLastDailyTelemetryAt(ctx, "")
 	}
-	if err := s.store.SaveFeedbackCode(ctx, canonical); err != nil {
-		return Status{}, fmt.Errorf("保存反馈码失败：%w", err)
+	saveErr := s.store.SaveFeedbackCode(ctx, canonical)
+	s.bindMu.Unlock()
+	if saveErr != nil {
+		return Status{}, fmt.Errorf("保存反馈码失败：%w", saveErr)
 	}
 	s.applyLocalTelemetryState(ctx, &st)
 	s.setCachedStatus(canonical, st, s.statusCacheTTL)
+	s.wakeTelemetryLoop()
 	return st, nil
 }
 
 // Unbind removes the locally persisted feedback code, clears local telemetry preferences
 // and daily upload cursor so future bindings start cleanly, and clears the status cache.
 func (s *Service) Unbind(ctx context.Context) error {
-	defer s.invalidateStatusCache()
+	defer func() {
+		s.invalidateStatusCache()
+		s.wakeTelemetryLoop()
+	}()
+	s.bindMu.Lock()
+	defer s.bindMu.Unlock()
+	s.bindGen++
 	if err := s.store.DeleteFeedbackCode(ctx); err != nil {
 		return err
 	}
@@ -706,7 +742,7 @@ func (s *Service) Unbind(ctx context.Context) error {
 }
 
 // SetAutoTelemetryPreference saves the administrator's explicit telemetry toggle ("1" or "0"),
-// updates cached state, and returns the refreshed Status reflecting EffectiveEnabled.
+// invalidates cached policy state, immediately re-verifies remote policy, and returns refreshed Status.
 func (s *Service) SetAutoTelemetryPreference(ctx context.Context, enabled bool) (Status, error) {
 	canonical, err := s.loadBoundCode(ctx)
 	if err != nil {
@@ -722,12 +758,7 @@ func (s *Service) SetAutoTelemetryPreference(ctx context.Context, enabled bool) 
 	if err := s.telemetryStore().SaveAutoTelemetryPreference(ctx, pref); err != nil {
 		return Status{}, fmt.Errorf("保存自动遥测偏好失败：%w", err)
 	}
-	if cached, ok := s.getCachedStatus(canonical); ok && cached.IsOnline() {
-		s.applyLocalTelemetryState(ctx, &cached)
-		s.setCachedStatus(canonical, cached, s.statusCacheTTL)
-		return cached, nil
-	}
-	return s.StatusWithRefresh(ctx, false)
+	return s.StatusWithRefresh(ctx, true)
 }
 
 // Submit validates inputs, strips image EXIF/XMP/IPTC metadata, optionally compresses
@@ -1137,12 +1168,13 @@ func parseVerifyStatus(payload json.RawMessage, now time.Time) (Status, error) {
 
 	var telemetry *TelemetryStatus
 	if raw.Telemetry != nil {
+		expiresAt := diagnostics.SanitizeText(raw.Telemetry.ExpiresAt)
 		telemetry = &TelemetryStatus{
 			AutoUploadDefault: raw.Telemetry.AutoUploadDefault,
 			ServerAllowed:     raw.Telemetry.ServerAllowed,
-			ExpiresAt:         diagnostics.SanitizeText(raw.Telemetry.ExpiresAt),
+			ExpiresAt:         expiresAt,
 			LastUploadedAt:    diagnostics.SanitizeText(raw.Telemetry.LastUploadedAt),
-			EffectiveEnabled:  computeEffectiveTelemetryEnabled(raw.Telemetry.ServerAllowed, raw.Telemetry.AutoUploadDefault, ""),
+			EffectiveEnabled:  computeEffectiveTelemetryEnabledAt(raw.Telemetry.ServerAllowed, raw.Telemetry.AutoUploadDefault, "", expiresAt, now),
 		}
 	}
 
@@ -1250,6 +1282,22 @@ func (s *Service) getCachedStatus(canonical string) (Status, bool) {
 	return cloneStatus(entry.status), true
 }
 
+func (s *Service) updateTelemetryPolicyLocked(canonical string, st Status) {
+	if !st.IsOnline() {
+		return
+	}
+	entry := &telemetryPolicyCacheEntry{
+		code:      canonical,
+		checkedAt: s.now(),
+	}
+	if st.Telemetry != nil {
+		entry.serverAllowed = st.Telemetry.ServerAllowed
+		entry.autoUploadDefault = st.Telemetry.AutoUploadDefault
+		entry.expiresAt = st.Telemetry.ExpiresAt
+	}
+	s.telemetryPolicyCache = entry
+}
+
 func (s *Service) setCachedStatus(canonical string, st Status, ttl time.Duration) {
 	cp := cloneStatus(st)
 	cp.Cached = false
@@ -1260,6 +1308,7 @@ func (s *Service) setCachedStatus(canonical string, st Status, ttl time.Duration
 		status:    cp,
 		expiresAt: s.now().Add(ttl),
 	}
+	s.updateTelemetryPolicyLocked(canonical, cp)
 	s.cacheMu.Unlock()
 }
 
@@ -1273,6 +1322,7 @@ func (s *Service) setCachedStatusIfGen(canonical string, st Status, ttl time.Dur
 			status:    cp,
 			expiresAt: s.now().Add(ttl),
 		}
+		s.updateTelemetryPolicyLocked(canonical, cp)
 	}
 	s.cacheMu.Unlock()
 }
@@ -1281,6 +1331,7 @@ func (s *Service) invalidateStatusCache() {
 	s.cacheMu.Lock()
 	s.cacheGen++
 	s.statusCache = nil
+	s.telemetryPolicyCache = nil
 	s.cacheMu.Unlock()
 }
 
