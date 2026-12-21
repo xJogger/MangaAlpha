@@ -159,8 +159,6 @@
     adminTab: 'overview',
     bgmProxyProbeHTML: '',
     updateStatus: null,
-    feedbackStatus: null,
-    feedbackStatusUserId: '',
     selfUpdateTracker: null,
     extSourceNames: {},
     extMetaGuideOpen: false,
@@ -1705,7 +1703,6 @@
           </form>
           <div class="topbar-actions">
             <button type="button" class="btn btn-sm" id="theme-toggle-btn" data-theme-btn title="${esc(themeButtonTitle(state.themeMode))}">${esc(themeButtonLabel(state.themeMode))}</button>
-            ${admin && activeNav === 'admin' && typeof renderAdminFeedbackTopbarBadgeHTML === 'function' ? renderAdminFeedbackTopbarBadgeHTML(state.feedbackStatus) : ''}
             ${state.auth.username ? `<a href="${accountLink}" data-nav class="user-pill${activeNav === 'account' ? ' active' : ''}" title="个人账号设置、显示偏好与 API Key">${esc(state.auth.username)}</a>` : ''}
             ${isAndroidClient() && (activeNav === 'admin' || activeNav === 'account') ? androidSettingsLink() : ''}
             ${admin && activeNav === 'admin' && isAndroidLocalClient() ? '<a class="btn btn-sm" href="/__android/stop">停止服务</a>' : ''}
@@ -1726,8 +1723,6 @@
       state.libraries = [];
       state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
       state.updateStatus = null;
-      state.feedbackStatus = null;
-      state.feedbackStatusUserId = '';
       resetDisplayPrefs();
       navigate('/login', true);
     };

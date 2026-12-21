@@ -635,20 +635,9 @@
     let fetchSeq = 0;
     const active = () => card.isConnected !== false && (typeof isStillCurrent !== 'function' || isStillCurrent());
 
-    const syncIdentityState = (nextStatus) => {
-      if (typeof state === 'object' && state && nextStatus && !nextStatus.loading && !nextStatus.loadError) {
-        state.feedbackStatus = nextStatus;
-        state.feedbackStatusUserId = (state.auth && state.auth.userId) || '';
-      }
-      if (typeof paintAdminFeedbackTopbarBadge === 'function') {
-        paintAdminFeedbackTopbarBadge(nextStatus);
-      }
-    };
-
     const repaint = (nextStatus, receipt) => {
       currentStatus = nextStatus;
       if (receipt !== undefined) lastReceipt = receipt;
-      syncIdentityState(currentStatus);
       if (!active()) return;
       card.innerHTML = renderAdminFeedbackCardInnerHTML(currentStatus, lastReceipt);
       attach();

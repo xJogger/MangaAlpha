@@ -2392,9 +2392,8 @@ test('admin settings renders 115 api_rate_burst input and retained records vault
   assert.ok(apiCalls.some((c) => c.url === '/admin/api/retained-records' && c.method === 'DELETE'));
 });
 
-test('3A feedback identity displays custom displayName without forced @ and ★ core_user badge across settings, overview, and admin topbar while staying invisible to non-admins', async () => {
+test('feedback identity displays custom displayName without forced @ and ★ core_user badge ONLY in settings feedback card (omitted from overview card and topbar)', async () => {
   const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  const coverRetryDelays');
-  const helperSlice = extractSlice('  // --- Feedback Identity Badges & Telemetry Helpers ---', '  // --- Bangumi Match Modal ---');
   const shellSlice = extractSlice('  function renderShell(activeNav, innerHTML, searchVal = \'\') {', '  const mergedWorks =');
   const overviewSlice = extractSlice('  async function renderAdminOverview(body) {', '  let sourcesRenderSeq = 0;');
 
@@ -2420,135 +2419,99 @@ test('3A feedback identity displays custom displayName without forced @ and ★ 
     },
   };
 
-  function make3AHarness({ isAdmin = true, pathname = '/admin', statusResp = maintainerStatus } = {}) {
-    const dom = createInteractiveContainer();
-    const overviewBody = createInteractiveContainer();
-    const apiCalls = [];
+  const dom = createInteractiveContainer();
+  const overviewBody = createInteractiveContainer();
+  const apiCalls = [];
 
-    const ctx = vm.createContext({
-      Object,
-      Array,
-      Map,
-      Set,
-      Number,
-      String,
-      Boolean,
-      Math,
-      Promise,
-      URLSearchParams,
-      FormData: MockFormData,
-      location: { pathname, search: '?tab=overview', hash: '', origin: 'http://localhost' },
-      document: {
-        getElementById: (id) => (id === 'app' ? dom.root : (dom.byId.get(id) || overviewBody.byId.get(id) || null)),
-      },
+  const ctx = vm.createContext({
+    Object,
+    Array,
+    Map,
+    Set,
+    Number,
+    String,
+    Boolean,
+    Math,
+    Promise,
+    URLSearchParams,
+    FormData: MockFormData,
+    location: { pathname: '/admin', search: '?tab=overview', hash: '', origin: 'http://localhost' },
+    document: {
+      getElementById: (id) => (id === 'app' ? dom.root : (dom.byId.get(id) || overviewBody.byId.get(id) || null)),
+    },
+    routeSeq: 1,
+    state: {
       routeSeq: 1,
-      state: {
-        routeSeq: 1,
-        theme: 'dark',
-        themeMode: 'dark',
-        auth: {
-          claimed: true,
-          authenticated: true,
-          userId: isAdmin ? 'u-admin' : 'u-user',
-          username: isAdmin ? 'owner' : 'reader',
-          role: isAdmin ? 'admin' : 'user',
-          isAdmin,
-        },
-        feedbackStatus: null,
-        feedbackStatusUserId: '',
+      theme: 'dark',
+      themeMode: 'dark',
+      auth: {
+        claimed: true,
+        authenticated: true,
+        userId: 'u-admin',
+        username: 'owner',
+        role: 'admin',
+        isAdmin: true,
       },
-      isAdminUser: () => Boolean(ctx.state.auth && ctx.state.auth.isAdmin),
-      isAndroidClient: () => false,
-      isAndroidLocalClient: () => false,
-      brandIconURL: () => '/ui/mangaalpha-icon.png',
-      themeButtonTitle: () => '切换主题',
-      themeButtonLabel: () => '深色',
-      nextThemeMode: () => 'light',
-      setThemeMode() {},
-      bumpCoverVersion() {},
-      resetDisplayPrefs() {},
-      navigate() {},
-      toast() {},
-      esc: (v) => String(v == null ? '' : v)
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
-      fmtBytes: (n) => `${Number(n || 0)} B`,
-      fmtTime: (t) => String(t || '-'),
-      api: async (url, opts = {}) => {
-        apiCalls.push({ url, method: (opts.method || 'GET').toUpperCase(), body: opts.body });
-        if (url === '/admin/api/status') {
-          return {
-            libraries: 2,
-            series: 10,
-            books: 50,
-            comicBytes: 1024,
-            bgmMatched: 8,
-            configured115: false,
-            webdavAccounts: 0,
-            version: 'v0.0.0-test',
-            dataDir: '/data',
-          };
-        }
-        if (url === '/admin/api/feedback/status') return statusResp;
-        return {};
-      },
-    });
-    vm.runInContext([feedbackSlice, helperSlice, shellSlice, overviewSlice].join('\n'), ctx);
-    return { ctx, dom, overviewBody, apiCalls };
-  }
+    },
+    isAdminUser: () => true,
+    isAndroidClient: () => false,
+    isAndroidLocalClient: () => false,
+    brandIconURL: () => '/ui/mangaalpha-icon.png',
+    themeButtonTitle: () => '切换主题',
+    themeButtonLabel: () => '深色',
+    nextThemeMode: () => 'light',
+    setThemeMode() {},
+    bumpCoverVersion() {},
+    resetDisplayPrefs() {},
+    navigate() {},
+    toast() {},
+    esc: (v) => String(v == null ? '' : v)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    fmtBytes: (n) => `${Number(n || 0)} B`,
+    fmtTime: (t) => String(t || '-'),
+    api: async (url, opts = {}) => {
+      apiCalls.push({ url, method: (opts.method || 'GET').toUpperCase(), body: opts.body });
+      if (url === '/admin/api/status') {
+        return {
+          libraries: 2,
+          series: 10,
+          books: 50,
+          comicBytes: 1024,
+          bgmMatched: 8,
+          configured115: false,
+          webdavAccounts: 0,
+          version: 'v0.0.0-test',
+          dataDir: '/data',
+        };
+      }
+      return {};
+    },
+  });
+  vm.runInContext([feedbackSlice, shellSlice, overviewSlice].join('\n'), ctx);
 
-  // 1. Admin settings card + admin topbar + admin overview card all show displayName (no @) & ★ 核心用户
-  const hAdmin = make3AHarness({ isAdmin: true, pathname: '/admin' });
-
-  // Place 1: Settings feedback card
-  const settingsHTML = hAdmin.ctx.renderAdminFeedbackCardHTML(maintainerStatus);
+  // 1. Settings Official Feedback Center card shows displayName (without forced @) & ★ 核心用户
+  const settingsHTML = ctx.renderAdminFeedbackCardHTML(maintainerStatus);
   assert.match(settingsHTML, /<span class="fb-handle">核心测试官<\/span>/);
   assert.equal(settingsHTML.includes('@核心测试官'), false, 'displayName must not get a forced @ prefix');
   assert.match(settingsHTML, /class="fb-badge fb-badge-core-user"/);
   assert.match(settingsHTML, /<span class="fb-badge-mark">★<\/span><span>核心用户<\/span>/);
 
-  // Place 3: Admin Console topbar (rendered in renderShell('admin', ...)) + Place 2: Admin Overview card
-  hAdmin.ctx.renderShell('admin', '<div id="admin-tab-body"></div>');
-  assert.ok(hAdmin.dom.byId.get('admin-feedback-topbar-slot'), 'admin shell must mount topbar feedback identity slot');
-  await hAdmin.ctx.renderAdminOverview(hAdmin.overviewBody.root);
-  await new Promise((r) => setTimeout(r, 15));
-
-  const overviewIdentity = hAdmin.overviewBody.byId.get('admin-overview-feedback-identity');
-  assert.ok(overviewIdentity, 'overview card must render #admin-overview-feedback-identity');
-  assert.equal(overviewIdentity.hidden, false);
-  assert.match(overviewIdentity.innerHTML, /核心测试官/);
-  assert.equal(overviewIdentity.innerHTML.includes('@核心测试官'), false);
-  assert.match(overviewIdentity.innerHTML, /fb-badge-core-user/);
-  assert.match(overviewIdentity.innerHTML, /每日自动回传已开启/);
-
-  const topbarSlot = hAdmin.dom.byId.get('admin-feedback-topbar-slot');
-  assert.match(topbarSlot.innerHTML, /id="admin-feedback-topbar-badge"/);
-  assert.match(topbarSlot.innerHTML, /href="\/admin\?tab=settings#diagnostics"/);
-  assert.match(topbarSlot.innerHTML, /核心测试官/);
-  assert.match(topbarSlot.innerHTML, /fb-badge-core-user/);
-
-  // 2. Non-admin route (home / account) must NOT render topbar badge slot even for admin
-  hAdmin.ctx.renderShell('home', '<div>shelf</div>');
-  assert.equal(hAdmin.ctx.document.getElementById('admin-feedback-topbar-slot'), null, 'non-admin bookshelf topbar must not render feedback identity slot');
-  assert.equal(hAdmin.ctx.document.getElementById('admin-feedback-topbar-badge'), null, 'non-admin bookshelf topbar must not render feedback identity badge');
-
-  // 3. Non-admin user must NEVER render topbar badge or fetch /admin/api/feedback/status
-  const hUser = make3AHarness({ isAdmin: false, pathname: '/account' });
-  hUser.ctx.state.feedbackStatus = maintainerStatus;
-  hUser.ctx.renderShell('admin', '<div>blocked</div>');
-  assert.equal(hUser.ctx.document.getElementById('admin-feedback-topbar-slot'), null, 'non-admin must never render feedback topbar slot');
-  assert.equal(hUser.ctx.document.getElementById('admin-feedback-topbar-badge'), null, 'non-admin must never render feedback topbar badge');
-  await hUser.ctx.refreshAdminFeedbackIdentity();
-  await hUser.ctx.hydrateAdminOverviewFeedbackCard(hUser.overviewBody.root, 1, 'u-user');
+  // 2. Admin topbar & overview card must NOT render feedback identity badges or trigger /admin/api/feedback/status
+  ctx.renderShell('admin', '<div id="admin-tab-body"></div>');
+  assert.equal(dom.byId.get('admin-feedback-topbar-slot') || null, null, 'admin topbar must not render feedback identity slot');
+  assert.equal(dom.byId.get('admin-feedback-topbar-badge') || null, null, 'admin topbar must not render feedback identity badge');
+  await ctx.renderAdminOverview(overviewBody.root);
+  assert.equal(overviewBody.byId.get('admin-overview-feedback-identity') || null, null, 'overview card must not render feedback identity row');
   assert.equal(
-    hUser.apiCalls.some((c) => c.url.includes('/admin/api/feedback/')),
+    apiCalls.some((c) => c.url.includes('/admin/api/feedback/')),
     false,
-    'non-admin must never request /admin/api/feedback/status'
+    'overview tab must not call /admin/api/feedback/status'
   );
 });
 
 test('1A feedback telemetry toggle defaults by code type, calls PUT /admin/api/feedback/telemetry, preserves badge, and opens plaintext preview modal', async () => {
   const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  const coverRetryDelays');
-  const helperSlice = extractSlice('  // --- Feedback Identity Badges & Telemetry Helpers ---', '  // --- Bangumi Match Modal ---');
+  const helperSlice = extractSlice('  // --- Feedback Telemetry Helpers ---', '  // --- Bangumi Match Modal ---');
 
   const maintainerStatus = {
     bound: true,
@@ -2700,7 +2663,7 @@ test('1A feedback telemetry toggle defaults by code type, calls PUT /admin/api/f
   assert.match(cssSource, /--fb-core-user-bg:/);
   assert.match(cssSource, /\.fb-badge-core-user\s*\{/);
   assert.match(cssSource, /\.fb-telemetry-box\s*\{/);
-  assert.match(cssSource, /\.fb-topbar-identity\s*\{/);
+  assert.doesNotMatch(cssSource, /\.fb-topbar-identity\s*\{/);
 });
 
 
