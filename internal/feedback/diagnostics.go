@@ -21,6 +21,9 @@ const (
 	// MaxDiagnosticsGzipBytes bounds the gzip-compressed diagnostic attachment (256 KiB).
 	MaxDiagnosticsGzipBytes = 256 << 10
 
+	// MaxTelemetryDiagnosticsGzipBytes bounds automated telemetry diagnostic attachments (128 KiB).
+	MaxTelemetryDiagnosticsGzipBytes = 128 << 10
+
 	diagnosticsHeadKeepBytes = 4 << 10
 )
 
@@ -34,28 +37,45 @@ type DiagnosticsBundle struct {
 	SHA256 string
 }
 
+// PrepareTelemetryDiagnosticsText normalizes, bounds (head + newest tail within 512 KiB),
+// and runs a defensive secondary sanitization pass through diagnostics.SanitizeMultilineText
+// so preview modals and automated telemetry uploads share the exact same sanitized plaintext.
+func PrepareTelemetryDiagnosticsText(raw string) string {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	if strings.TrimSpace(normalized) == "" {
+		return ""
+	}
+	bounded := boundDiagnosticsHeadTail(normalized, MaxDiagnosticsRawBytes)
+	sanitizeLimit := max(len(bounded)*2, MaxDiagnosticsRawBytes)
+	sanitized := diagnostics.SanitizeMultilineText(bounded, sanitizeLimit)
+	if sanitized == "" {
+		return ""
+	}
+	if len(sanitized) > MaxDiagnosticsRawBytes {
+		sanitized = boundDiagnosticsHeadTail(sanitized, MaxDiagnosticsRawBytes)
+	}
+	return sanitized
+}
+
 // CompressDiagnosticsBundle bounds raw diagnostic text to at most 512 KiB (preserving the
 // 4 KiB header, a truncation notice, and the newest tail lines when oversized), runs a
 // defensive secondary sanitization pass through diagnostics.SanitizeMultilineText, and
 // compresses it with gzip.BestCompression while guaranteeing the compressed output is <= 256 KiB.
 func CompressDiagnosticsBundle(raw string) (DiagnosticsBundle, error) {
-	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\r", "\n")
-	if strings.TrimSpace(normalized) == "" {
-		return DiagnosticsBundle{}, ErrEmptyDiagnostics
-	}
+	return compressDiagnosticsBundleWithCap(raw, MaxDiagnosticsGzipBytes)
+}
 
-	bounded := boundDiagnosticsHeadTail(normalized, MaxDiagnosticsRawBytes)
+// CompressTelemetryDiagnosticsBundle compresses secondary-sanitized diagnostics for automated
+// telemetry uploads while guaranteeing the gzip payload is <= 128 KiB.
+func CompressTelemetryDiagnosticsBundle(raw string) (DiagnosticsBundle, error) {
+	return compressDiagnosticsBundleWithCap(raw, MaxTelemetryDiagnosticsGzipBytes)
+}
 
-	// Allow headroom during secondary sanitization so redaction markers do not silently chop the
-	// tail before head+tail bounding runs again.
-	sanitizeLimit := max(len(bounded)*2, MaxDiagnosticsRawBytes)
-	sanitized := diagnostics.SanitizeMultilineText(bounded, sanitizeLimit)
+func compressDiagnosticsBundleWithCap(raw string, maxGzipBytes int) (DiagnosticsBundle, error) {
+	sanitized := PrepareTelemetryDiagnosticsText(raw)
 	if sanitized == "" {
 		return DiagnosticsBundle{}, ErrEmptyDiagnostics
-	}
-	if len(sanitized) > MaxDiagnosticsRawBytes {
-		sanitized = boundDiagnosticsHeadTail(sanitized, MaxDiagnosticsRawBytes)
 	}
 
 	candidate := sanitized
@@ -64,9 +84,9 @@ func CompressDiagnosticsBundle(raw string) (DiagnosticsBundle, error) {
 		return DiagnosticsBundle{}, err
 	}
 
-	// Ensure even high-entropy incompressible inputs never exceed the 256 KiB compressed cap.
-	for len(gz) > MaxDiagnosticsGzipBytes && len(candidate) > 512 {
-		target := int(int64(len(candidate)) * int64(MaxDiagnosticsGzipBytes-2048) / int64(len(gz)))
+	// Ensure even high-entropy incompressible inputs never exceed the compressed cap.
+	for len(gz) > maxGzipBytes && len(candidate) > 512 {
+		target := int(int64(len(candidate)) * int64(maxGzipBytes-2048) / int64(len(gz)))
 		if target >= len(candidate) {
 			target = (len(candidate) * 3) / 4
 		}
@@ -79,8 +99,8 @@ func CompressDiagnosticsBundle(raw string) (DiagnosticsBundle, error) {
 			return DiagnosticsBundle{}, err
 		}
 	}
-	if len(gz) > MaxDiagnosticsGzipBytes {
-		return DiagnosticsBundle{}, fmt.Errorf("诊断报告压缩后仍超出 %d KiB 上限", MaxDiagnosticsGzipBytes>>10)
+	if len(gz) > maxGzipBytes {
+		return DiagnosticsBundle{}, fmt.Errorf("诊断报告压缩后仍超出 %d KiB 上限", maxGzipBytes>>10)
 	}
 
 	sum := sha256.Sum256(gz)

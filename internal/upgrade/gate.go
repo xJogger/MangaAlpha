@@ -42,15 +42,39 @@ type Status struct {
 }
 
 type taskState struct {
-	name     string
-	label    string
-	subStage string
-	done     int64
-	total    int64
-	message  string
-	started  bool
-	finish   bool
-	err      string
+	name       string
+	label      string
+	subStage   string
+	done       int64
+	total      int64
+	message    string
+	started    bool
+	finish     bool
+	err        string
+	startedAt  time.Time
+	finishedAt time.Time
+}
+
+// TaskWaterfall is a sanitized per-task timing summary exported to upgrade telemetry.
+type TaskWaterfall struct {
+	Name       string `json:"name"`
+	SubStage   string `json:"subStage,omitempty"`
+	DurationMs int64  `json:"durationMs"`
+	RowsDone   int64  `json:"rowsDone,omitempty"`
+	RowsTotal  int64  `json:"rowsTotal,omitempty"`
+	Finished   bool   `json:"finished"`
+	Failed     bool   `json:"failed,omitempty"`
+}
+
+// WaterfallSnapshot summarizes the latest startup upgrade run without exposing file paths or raw SQL.
+type WaterfallSnapshot struct {
+	RunID     uint64          `json:"runId,omitempty"`
+	HasRun    bool            `json:"hasRun"`
+	Upgrading bool            `json:"upgrading"`
+	Failed    bool            `json:"failed"`
+	ErrorCode string          `json:"errorCode,omitempty"`
+	ElapsedMs int64           `json:"elapsedMs"`
+	Tasks     []TaskWaterfall `json:"tasks,omitempty"`
 }
 
 // Gate coordinates one-time heavy major-version startup migrations across the
@@ -64,6 +88,8 @@ type Gate struct {
 	failed     bool
 	errorCode  string
 	readyCh    chan struct{}
+	stateCh    chan struct{}
+	runSeq     uint64
 	startedAt  time.Time
 	finishedAt time.Time
 	lastLogAt  time.Time
@@ -80,8 +106,32 @@ func NewGate(logger *slog.Logger) *Gate {
 	return &Gate{
 		logger:     logger,
 		nowFn:      time.Now,
+		stateCh:    make(chan struct{}),
 		taskByName: make(map[string]*taskState),
 	}
+}
+
+// StateChanged returns a channel that is closed on the next upgrade lifecycle transition
+// (BeginUpgrade, MarkReady, or MarkFailed). Callers should obtain StateChanged before
+// reading Snapshot/WaterfallSnapshot to avoid missed wakeups.
+func (g *Gate) StateChanged() <-chan struct{} {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	if g.stateCh == nil {
+		g.stateCh = make(chan struct{})
+	}
+	ch := g.stateCh
+	g.mu.Unlock()
+	return ch
+}
+
+func (g *Gate) notifyStateChangedLocked() {
+	if g.stateCh != nil {
+		close(g.stateCh)
+	}
+	g.stateCh = make(chan struct{})
 }
 
 // Ready reports whether the gate is open (no startup upgrade currently running
@@ -160,6 +210,7 @@ func (g *Gate) beginUpgradeLocked() {
 	g.failed = false
 	g.errorCode = ""
 	g.readyCh = make(chan struct{})
+	g.runSeq++
 	g.startedAt = g.nowFn()
 	g.finishedAt = time.Time{}
 	g.lastLogAt = time.Time{}
@@ -168,6 +219,7 @@ func (g *Gate) beginUpgradeLocked() {
 	g.activeName = ""
 	g.lastMsg = ""
 	g.errMsg = ""
+	g.notifyStateChangedLocked()
 }
 
 // RegisterTask registers an ordered upgrade task. Calling RegisterTask enters
@@ -238,6 +290,10 @@ func (g *Gate) UpdateSubStageProgress(name, subStage string, done, total int64, 
 		g.tasks = append(g.tasks, ts)
 		g.taskByName[name] = ts
 	}
+	now := g.nowFn()
+	if !ts.started || ts.startedAt.IsZero() {
+		ts.startedAt = now
+	}
 	ts.started = true
 	ts.subStage = subStage
 	ts.done = done
@@ -249,7 +305,6 @@ func (g *Gate) UpdateSubStageProgress(name, subStage string, done, total int64, 
 		g.lastMsg = message
 	}
 	g.activeName = name
-	now := g.nowFn()
 	if g.logger != nil && (g.lastLogAt.IsZero() || now.Sub(g.lastLogAt) >= time.Second) {
 		g.lastLogAt = now
 		shouldLog = true
@@ -293,6 +348,15 @@ func (g *Gate) FinishTask(name string, err error) {
 		g.tasks = append(g.tasks, ts)
 		g.taskByName[name] = ts
 	}
+	now := g.nowFn()
+	if ts.startedAt.IsZero() {
+		if !g.startedAt.IsZero() {
+			ts.startedAt = g.startedAt
+		} else {
+			ts.startedAt = now
+		}
+	}
+	ts.finishedAt = now
 	ts.started = true
 	ts.finish = true
 	if err == nil && ts.total > 0 && ts.done < ts.total {
@@ -383,6 +447,7 @@ func (g *Gate) MarkFailed(err error) {
 			close(g.readyCh)
 			g.readyCh = nil
 		}
+		g.notifyStateChangedLocked()
 		transitioned = true
 		logger = g.logger
 		if logger != nil {
@@ -426,6 +491,7 @@ func (g *Gate) MarkReady() {
 			close(g.readyCh)
 			g.readyCh = nil
 		}
+		g.notifyStateChangedLocked()
 		opened = true
 		logger = g.logger
 		if logger != nil {
@@ -455,6 +521,63 @@ func (g *Gate) Snapshot() Status {
 	snap := g.snapshotLocked(g.nowFn())
 	g.mu.Unlock()
 	return snap
+}
+
+// WaterfallSnapshot returns a sanitized, path-free timing breakdown of the latest
+// startup upgrade run for telemetry summaries and slow-upgrade heartbeats.
+func (g *Gate) WaterfallSnapshot() WaterfallSnapshot {
+	if g == nil {
+		return WaterfallSnapshot{}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	now := g.nowFn()
+	hasRun := g.runSeq > 0 || !g.startedAt.IsZero()
+	if !hasRun {
+		return WaterfallSnapshot{}
+	}
+	end := now
+	if !g.upgrading && !g.finishedAt.IsZero() {
+		end = g.finishedAt
+	}
+	var elapsedMs int64
+	if !g.startedAt.IsZero() {
+		if d := end.Sub(g.startedAt); d > 0 {
+			elapsedMs = d.Milliseconds()
+		}
+	}
+	tasks := make([]TaskWaterfall, 0, len(g.tasks))
+	for _, ts := range g.tasks {
+		var durMs int64
+		if !ts.startedAt.IsZero() {
+			tEnd := end
+			if ts.finish && !ts.finishedAt.IsZero() {
+				tEnd = ts.finishedAt
+			}
+			if d := tEnd.Sub(ts.startedAt); d > 0 {
+				durMs = d.Milliseconds()
+			}
+		}
+		tasks = append(tasks, TaskWaterfall{
+			Name:       diagnostics.SanitizeToken(ts.name),
+			SubStage:   diagnostics.SanitizeText(ts.subStage),
+			DurationMs: durMs,
+			RowsDone:   ts.done,
+			RowsTotal:  ts.total,
+			Finished:   ts.finish,
+			Failed:     ts.err != "",
+		})
+	}
+	return WaterfallSnapshot{
+		RunID:     g.runSeq,
+		HasRun:    true,
+		Upgrading: g.upgrading,
+		Failed:    g.failed,
+		ErrorCode: diagnostics.SanitizeToken(g.errorCode),
+		ElapsedMs: elapsedMs,
+		Tasks:     tasks,
+	}
 }
 
 func (g *Gate) snapshotLocked(now time.Time) Status {

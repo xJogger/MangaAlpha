@@ -97,6 +97,7 @@ type Recorder struct {
 
 	verbose atomic.Bool
 	mu      sync.Mutex
+	metrics *TelemetryMetrics
 
 	nowFn                      func() time.Time
 	archiveThrottleWindow      time.Duration
@@ -153,6 +154,7 @@ func New(dataDir string, verbose bool) (*Recorder, error) {
 		httpStatusMaxKeys:          maxHTTPStatusThrottleEntries,
 		coverTimeoutThrottleWindow: defaultCoverTimeoutThrottleWindow,
 		coverTimeoutMaxKeys:        maxCoverTimeoutThrottleEntries,
+		metrics:                    NewTelemetryMetrics(),
 	}
 	r.verbose.Store(verbose)
 	return r, nil
@@ -181,6 +183,24 @@ func (r *Recorder) Dir() string        { return r.dir }
 func (r *Recorder) EventsPath() string { return r.eventsPath }
 func (r *Recorder) Verbose() bool      { return r != nil && r.verbose.Load() }
 
+// Metrics returns the process-local lightweight telemetry metrics collector attached to this recorder.
+func (r *Recorder) Metrics() *TelemetryMetrics {
+	if r == nil {
+		return nil
+	}
+	return r.metrics
+}
+
+// ExportSanitized exports the diagnostic report and runs a defensive secondary
+// multi-line sanitization pass so callers can safely preview or attach the output.
+func (r *Recorder) ExportSanitized(limit int) string {
+	raw := r.ExportText(limit)
+	if raw == "" {
+		return ""
+	}
+	return SanitizeMultilineText(raw, MaxFileBytes*2)
+}
+
 func (r *Recorder) SetVerbose(v bool) {
 	if r == nil {
 		return
@@ -205,6 +225,9 @@ func (r *Recorder) Record(ev Event) {
 		return
 	}
 	ev = normalizeEvent(ev)
+	if r.metrics != nil {
+		r.metrics.ObserveEvent(ev)
+	}
 	if !r.shouldKeep(ev) {
 		return
 	}

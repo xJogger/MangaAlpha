@@ -1883,3 +1883,205 @@
       };
     });
   }
+
+  // --- Feedback Identity Badges & Telemetry Helpers ---
+
+  function feedbackTopbarIdentityInnerHTML(fb) {
+    if (typeof isAdminUser === 'function' && !isAdminUser()) return '';
+    if (!fb || !fb.bound || fb.online === false) return '';
+    const handle = typeof feedbackDisplayHandle === 'function'
+      ? feedbackDisplayHandle(fb)
+      : (String(fb.displayName || '').trim() || (fb.githubLogin ? `@${fb.githubLogin}` : (fb.nickname || '已绑定用户')));
+    const badgeHTML = typeof renderFeedbackPrimaryBadgeHTML === 'function'
+      ? renderFeedbackPrimaryBadgeHTML(fb)
+      : '';
+    return `<a href="/admin?tab=settings#diagnostics" data-nav class="fb-topbar-identity" id="admin-feedback-topbar-badge" title="官方反馈身份与设置"><span class="fb-topbar-name">${esc(handle)}</span>${badgeHTML}</a>`;
+  }
+
+  function renderAdminFeedbackTopbarBadgeHTML(fb) {
+    if (typeof isAdminUser === 'function' && !isAdminUser()) return '';
+    const curUID = (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
+    const validFB = (typeof state === 'object' && state && state.feedbackStatusUserId && curUID && state.feedbackStatusUserId !== curUID)
+      ? null
+      : fb;
+    return `<span class="fb-topbar-slot" id="admin-feedback-topbar-slot">${feedbackTopbarIdentityInnerHTML(validFB)}</span>`;
+  }
+
+  function paintAdminFeedbackTopbarBadge(fb) {
+    const slot = document.getElementById('admin-feedback-topbar-slot');
+    if (!slot) return;
+    if (typeof isAdminUser === 'function' && !isAdminUser()) {
+      slot.innerHTML = '';
+      return;
+    }
+    const target = fb !== undefined ? fb : (typeof state === 'object' && state ? state.feedbackStatus : null);
+    slot.innerHTML = feedbackTopbarIdentityInnerHTML(target);
+  }
+
+  function paintAdminOverviewFeedbackCard(fb, body) {
+    const card = (body && typeof body.querySelector === 'function' ? body.querySelector('#admin-overview-feedback-card') : null)
+      || document.getElementById('admin-overview-feedback-card');
+    if (!card) return;
+    const identityEl = (typeof card.querySelector === 'function' ? card.querySelector('#admin-overview-feedback-identity') : null)
+      || document.getElementById('admin-overview-feedback-identity');
+    if (!identityEl) return;
+    if ((typeof isAdminUser === 'function' && !isAdminUser()) || !fb || !fb.bound || fb.online === false) {
+      identityEl.innerHTML = '';
+      identityEl.hidden = true;
+      return;
+    }
+    const handle = typeof feedbackDisplayHandle === 'function'
+      ? feedbackDisplayHandle(fb)
+      : (String(fb.displayName || '').trim() || (fb.githubLogin ? `@${fb.githubLogin}` : (fb.nickname || '已绑定用户')));
+    const badgeHTML = typeof renderFeedbackPrimaryBadgeHTML === 'function'
+      ? renderFeedbackPrimaryBadgeHTML(fb)
+      : '';
+    const tel = fb.telemetry;
+    const telBadge = tel && tel.serverAllowed
+      ? `<span class="badge ${tel.effectiveEnabled ? 'badge-success' : ''}">${tel.effectiveEnabled ? '每日自动回传已开启' : '每日自动回传已关闭'}</span>`
+      : '';
+    identityEl.innerHTML = `<span class="fb-handle">${esc(handle)}</span>${badgeHTML}${telBadge}`;
+    identityEl.hidden = false;
+  }
+
+  async function refreshAdminFeedbackIdentity() {
+    if (typeof isAdminUser === 'function' && !isAdminUser()) return;
+    if (typeof location !== 'undefined' && location && location.pathname && !String(location.pathname).startsWith('/admin')) return;
+    const seq = typeof routeSeq === 'number' ? routeSeq : ((typeof state === 'object' && state && state.routeSeq) || 0);
+    const uid = (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
+    if (typeof state === 'object' && state && state.feedbackStatus && state.feedbackStatusUserId === uid) {
+      paintAdminFeedbackTopbarBadge(state.feedbackStatus);
+    }
+    const reqSeq = (typeof state === 'object' && state)
+      ? (state.adminFeedbackIdentityReqSeq = (state.adminFeedbackIdentityReqSeq || 0) + 1)
+      : 1;
+    try {
+      const st = await api('/admin/api/feedback/status');
+      const curSeq = typeof routeSeq === 'number' ? routeSeq : ((typeof state === 'object' && state && state.routeSeq) || 0);
+      const curUID = (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
+      if (curSeq !== seq || curUID !== uid) return;
+      if (typeof state === 'object' && state && reqSeq !== state.adminFeedbackIdentityReqSeq) return;
+      if (typeof isAdminUser === 'function' && !isAdminUser()) return;
+      if (typeof state === 'object' && state) {
+        state.feedbackStatus = st;
+        state.feedbackStatusUserId = uid;
+      }
+      paintAdminFeedbackTopbarBadge(st);
+      paintAdminOverviewFeedbackCard(st, null);
+    } catch (_) {}
+  }
+
+  async function hydrateAdminOverviewFeedbackCard(body, seq, uid) {
+    if (typeof isAdminUser === 'function' && !isAdminUser()) return;
+    if (typeof state === 'object' && state && state.feedbackStatus && state.feedbackStatusUserId === uid) {
+      paintAdminOverviewFeedbackCard(state.feedbackStatus, body);
+      paintAdminFeedbackTopbarBadge(state.feedbackStatus);
+    }
+    const reqSeq = (typeof state === 'object' && state)
+      ? (state.adminOverviewFeedbackReqSeq = (state.adminOverviewFeedbackReqSeq || 0) + 1)
+      : 1;
+    try {
+      const st = await api('/admin/api/feedback/status');
+      const curSeq = typeof routeSeq === 'number' ? routeSeq : ((typeof state === 'object' && state && state.routeSeq) || 0);
+      const curUID = (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
+      if (curSeq !== seq || curUID !== uid || (body && body.isConnected === false)) return;
+      if (typeof state === 'object' && state && reqSeq !== state.adminOverviewFeedbackReqSeq) return;
+      if (typeof isAdminUser === 'function' && !isAdminUser()) return;
+      if (typeof state === 'object' && state) {
+        state.feedbackStatus = st;
+        state.feedbackStatusUserId = uid;
+      }
+      paintAdminOverviewFeedbackCard(st, body);
+      paintAdminFeedbackTopbarBadge(st);
+    } catch (_) {}
+  }
+
+  function openFeedbackTelemetryPreviewModal(data) {
+    if (typeof openModal !== 'function') return;
+    const summaryObj = (data && data.summary) || {};
+    let summaryText = '{}';
+    try {
+      summaryText = JSON.stringify(summaryObj, null, 2);
+    } catch (_) {}
+    const diagText = String((data && data.diagnosticsText) || '').trim() || '(当前暂无脱敏诊断日志)';
+    const summaryBytesText = typeof fmtBytes === 'function' ? fmtBytes((data && data.summaryBytes) || 0) : `${Number((data && data.summaryBytes) || 0)} B`;
+    const diagBytesText = typeof fmtBytes === 'function' ? fmtBytes((data && data.diagnosticsBytes) || 0) : `${Number((data && data.diagnosticsBytes) || 0)} B`;
+    openModal({
+      title: '待上传脱敏遥测内容预览',
+      bodyHTML: `
+        <div class="fb-telemetry-preview-grid">
+          <div class="fb-success-box" style="margin-top:0">
+            以下内容为即将自动上报的完整明文预览：100% 零书名、零文件名、零本机/网盘路径、零原始 IP、零 Token/密码/MAFB 反馈码。
+          </div>
+          <div class="fb-telemetry-preview-section">
+            <div class="fb-telemetry-preview-head">
+              <span>结构化性能摘要 JSON</span>
+              <span class="badge">${esc(summaryBytesText)}</span>
+            </div>
+            <pre class="fb-telemetry-preview-pre" id="fb-telemetry-preview-summary">${esc(summaryText)}</pre>
+          </div>
+          <div class="fb-telemetry-preview-section">
+            <div class="fb-telemetry-preview-head">
+              <span>脱敏诊断日志原文</span>
+              <span class="badge">${esc(diagBytesText)}</span>
+            </div>
+            <pre class="fb-telemetry-preview-pre" id="fb-telemetry-preview-diag">${esc(diagText)}</pre>
+          </div>
+        </div>
+      `,
+      footHTML: '<button type="button" class="btn btn-primary" id="fb-telemetry-preview-close">关闭</button>',
+      onMount: (root) => {
+        const closeBtn = (root && typeof root.querySelector === 'function' ? root.querySelector('#fb-telemetry-preview-close') : null)
+          || document.getElementById('fb-telemetry-preview-close');
+        if (closeBtn && typeof closeModal === 'function') {
+          closeBtn.onclick = () => closeModal();
+        }
+      },
+    });
+  }
+
+  function bindFeedbackTelemetryControls(card, currentStatus, isActive, onStatusUpdated) {
+    if (!card) return;
+    const toggle = typeof card.querySelector === 'function' ? card.querySelector('#fb-telemetry-toggle') : null;
+    if (toggle) {
+      toggle.onchange = async () => {
+        const enabled = Boolean(toggle.checked);
+        toggle.disabled = true;
+        try {
+          const next = await api('/admin/api/feedback/telemetry', { method: 'PUT', body: { enabled } });
+          if (typeof isActive === 'function' && !isActive()) return;
+          toast(enabled ? '已开启每日自动上传脱敏诊断与性能摘要' : '已关闭每日自动上传，您的徽章与手动反馈不受影响');
+          if (typeof onStatusUpdated === 'function') onStatusUpdated(next || currentStatus);
+        } catch (err) {
+          if (typeof isActive !== 'function' || isActive()) {
+            toggle.checked = !enabled;
+            toggle.disabled = false;
+            toast((err && err.message) || '更新自动上传设置失败', 'error');
+          }
+        }
+      };
+    }
+
+    const previewBtn = typeof card.querySelector === 'function' ? card.querySelector('#fb-telemetry-preview-btn') : null;
+    if (previewBtn) {
+      previewBtn.onclick = async () => {
+        previewBtn.disabled = true;
+        const origText = previewBtn.textContent || '预览待上传内容';
+        previewBtn.textContent = '加载中…';
+        try {
+          const data = await api('/admin/api/feedback/telemetry/preview');
+          if (typeof isActive === 'function' && !isActive()) return;
+          openFeedbackTelemetryPreviewModal(data);
+        } catch (err) {
+          if (typeof isActive !== 'function' || isActive()) {
+            toast((err && err.message) || '加载遥测预览失败', 'error');
+          }
+        } finally {
+          if (previewBtn.isConnected !== false) {
+            previewBtn.disabled = false;
+            previewBtn.textContent = origText;
+          }
+        }
+      };
+    }
+  }

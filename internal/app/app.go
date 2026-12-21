@@ -373,11 +373,47 @@ func New(ctx context.Context, options Options) (*App, error) {
 		Store:            feedback.NewSettingStore(store),
 		ProxyURLProvider: proxyURLProvider,
 		AppVersion:       buildinfo.Version,
+		TelemetryMetrics: diagRecorder.Metrics(),
+		UpgradeGate:      upgradeGate,
+		RuntimeHintProvider: func() string {
+			if portManagedBy == "docker" {
+				return "docker"
+			}
+			if portManagedBy == "android" {
+				return "android"
+			}
+			return ""
+		},
+		LibraryScaleProvider: func(ctx context.Context) feedback.TelemetryScaleRaw {
+			raw := feedback.TelemetryScaleRaw{
+				MainDBBytes: store.DatabaseSizeBytes(),
+				AuxDBBytes:  sumAuxSQLiteBytes(dataDir),
+			}
+			if upgradeGate != nil && !upgradeGate.Ready() {
+				return raw
+			}
+			qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			adminCtx := database.WithUserScope(qCtx, database.UserScope{
+				UserID:       database.PrimaryAdminUserID,
+				IsAdmin:      true,
+				AllLibraries: true,
+				AllowNSFW:    true,
+				ShowNSFW:     true,
+			})
+			libs, series, books, _, err := store.Counts(adminCtx)
+			if err == nil {
+				raw.LibrariesCount = int(libs)
+				raw.SeriesCount = series
+				raw.BooksCount = books
+			}
+			return raw
+		},
 		DiagnosticsExport: func(ctx context.Context) string {
 			if diagRecorder == nil {
 				return ""
 			}
-			return diagRecorder.ExportText(500)
+			return diagRecorder.ExportSanitized(500)
 		},
 	})
 	handler := httpserver.New(
@@ -389,7 +425,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 			PortManagedBy:  portManagedBy,
 			TrustedProxies: options.TrustedProxies,
 		}, options.Logger,
-	).WithServices(webdavManager, bangumiService).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithFSWatch(fsWatchManager).WithCD2Watch(cd2WatchSubscriber).WithDiagnostics(diagRecorder).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService).WithUpgradeGate(upgradeGate)
+	).WithServices(webdavManager, bangumiService).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithFSWatch(fsWatchManager).WithCD2Watch(cd2WatchSubscriber).WithDiagnostics(diagRecorder).WithTelemetryMetrics(diagRecorder.Metrics()).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService).WithUpgradeGate(upgradeGate)
 	if err := handler.CleanupMetadataUploads(); err != nil {
 		options.Logger.Warn("clean up stale metadata uploads", "code", diagnostics.ClassifyError(err))
 	}
@@ -509,6 +545,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	}
 
 	// Gate routine background tasks behind UpgradeMaintenanceGate without blocking startup. INVARIANT(§2.9)
+	handler.StartTelemetryLoop(bgGateCtx)
 	store.StartSearchFTSWorker(stagger.FTSStartDelay)
 	a.runAfterUpgrade(metadataManager.StartScheduler)
 	a.runAfterUpgrade(bangumiService.StartBackgroundLoops)
@@ -1037,6 +1074,9 @@ func (a *App) closeResources() error {
 	if a.updater != nil {
 		a.updater.Close()
 	}
+	if a.httpSrv != nil {
+		a.httpSrv.Close()
+	}
 	if a.feedback != nil {
 		a.feedback.Close()
 	}
@@ -1279,6 +1319,32 @@ func seedInitialAdminFromOptions(ctx context.Context, store *database.Store, opt
 	}
 	options.Logger.Info("initial administrator configured from environment", "username", admin.Username)
 	return nil
+}
+
+// sumAuxSQLiteBytes returns the combined byte size of local Bangumi and external
+// metadata SQLite databases (and WAL/SHM sidecars) via shallow directory stats only.
+func sumAuxSQLiteBytes(dataDir string) int64 {
+	var total int64
+	for _, sub := range []string{"bangumi", "extmeta"} {
+		dir := filepath.Join(dataDir, sub)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := strings.ToLower(entry.Name())
+			if !strings.HasSuffix(name, ".db") && !strings.HasSuffix(name, ".db-wal") && !strings.HasSuffix(name, ".db-shm") && !strings.HasSuffix(name, ".sqlite") {
+				continue
+			}
+			if info, err := entry.Info(); err == nil && info.Size() > 0 {
+				total += info.Size()
+			}
+		}
+	}
+	return total
 }
 
 // The Android WebView uses a per-process cookie in addition to normal app

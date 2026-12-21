@@ -69,6 +69,7 @@ type Server struct {
 	covers            *thumbnail.BatchManager
 	tasks             *maintenance.Manager
 	diag              *diagnostics.Recorder
+	telemetryMetrics  *diagnostics.TelemetryMetrics
 	updater           *updater.Service
 	feedback          *feedback.Service
 	feedbackSubmitSem chan struct{}
@@ -195,8 +196,37 @@ func (s *Server) WithIngest(coordinator *ingest.Coordinator) *Server {
 func (s *Server) WithDiagnostics(rec *diagnostics.Recorder) *Server {
 	if rec != nil {
 		s.diag = rec
+		if s.telemetryMetrics == nil && rec.Metrics() != nil {
+			s.telemetryMetrics = rec.Metrics()
+		}
 	}
 	return s
+}
+
+func (s *Server) WithTelemetryMetrics(metrics *diagnostics.TelemetryMetrics) *Server {
+	if metrics != nil {
+		s.telemetryMetrics = metrics
+	}
+	return s
+}
+
+func (s *Server) TelemetryMetrics() *diagnostics.TelemetryMetrics {
+	if s == nil {
+		return nil
+	}
+	if s.telemetryMetrics != nil {
+		return s.telemetryMetrics
+	}
+	if rec := s.diagnosticsRecorder(); rec != nil {
+		return rec.Metrics()
+	}
+	return nil
+}
+
+func (s *Server) StartTelemetryLoop(ctx context.Context) {
+	if s != nil && s.feedback != nil {
+		s.feedback.StartTelemetryLoop(ctx)
+	}
 }
 
 func (s *Server) WithUpdater(u *updater.Service) *Server {
@@ -260,6 +290,18 @@ func (s *Server) Handler() http.Handler { return s.router }
 func (s *Server) CloseSSE() {
 	if s != nil && s.sse != nil {
 		s.sse.DisconnectAll()
+	}
+}
+
+// Close stops server-owned background loops (including automated feedback telemetry)
+// and closes active SSE connections. Safe to call multiple times.
+func (s *Server) Close() {
+	if s == nil {
+		return
+	}
+	s.CloseSSE()
+	if s.feedback != nil {
+		s.feedback.StopTelemetryLoop()
 	}
 }
 
@@ -1319,6 +1361,83 @@ func (s *Server) recordHTTPStatusDiagnostic(r *http.Request, w http.ResponseWrit
 	})
 }
 
+func classifyTelemetryRoute(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	rctx := chi.RouteContext(r.Context())
+	if rctx == nil {
+		return ""
+	}
+	pat := strings.TrimSpace(rctx.RoutePattern())
+	if pat == "" || strings.HasSuffix(pat, "/*") {
+		return ""
+	}
+	if strings.HasSuffix(pat, "/thumbnail") || strings.HasSuffix(pat, "/thumbnails") || strings.HasSuffix(pat, "/cover") {
+		return diagnostics.TelemetryBucketCover
+	}
+	if strings.Contains(pat, "/pages/{pageNumber}") || strings.HasSuffix(pat, "/pages") || pat == "/kobo/{token}/v1/books/{id}/download" {
+		return diagnostics.TelemetryBucketPageRead
+	}
+	switch pat {
+	case "/admin/api/scans",
+		"/admin/api/libraries/sweep",
+		"/admin/api/libraries/{libraryID}/union-refresh",
+		"/api/agent/v1/scans",
+		"/api/agent/v1/ingest/notify":
+		return diagnostics.TelemetryBucketScan
+	case "/admin/api/bangumi/runs",
+		"/admin/api/series/{seriesID}/bangumi/auto",
+		"/admin/api/series/{seriesID}/bangumi/bind",
+		"/api/agent/v1/bangumi/scrape":
+		return diagnostics.TelemetryBucketScrape
+	case "/admin/api/series/{seriesID}/bangumi/candidates":
+		return diagnostics.TelemetryBucketFTSSearch
+	case "/admin/api/bookshelf/series",
+		"/api/v1/series",
+		"/api/v1/books",
+		"/api/v1/series/list",
+		"/api/v1/books/list":
+		if r.URL != nil && r.URL.RawQuery != "" &&
+			(strings.Contains(r.URL.RawQuery, "search=") || strings.Contains(r.URL.RawQuery, "q=")) {
+			q := r.URL.Query()
+			if strings.TrimSpace(q.Get("search")) != "" || strings.TrimSpace(q.Get("q")) != "" {
+				return diagnostics.TelemetryBucketFTSSearch
+			}
+		}
+		return diagnostics.TelemetryBucketShelf
+	case "/admin/api/bookshelf/continue-reading",
+		"/admin/api/bookshelf/history",
+		"/admin/api/bookshelf/tags",
+		"/admin/api/bookshelf/genres",
+		"/api/v1/series/new",
+		"/api/v1/series/updated",
+		"/api/v1/books/latest",
+		"/api/v1/books/ondeck",
+		"/api/v1/libraries",
+		"/api/v1/collections",
+		"/api/v1/readlists":
+		return diagnostics.TelemetryBucketShelf
+	}
+	if strings.HasPrefix(pat, "/admin/api/metadata/scrape") {
+		return diagnostics.TelemetryBucketScrape
+	}
+	if strings.HasPrefix(pat, "/admin/api/metadata/search") {
+		return diagnostics.TelemetryBucketFTSSearch
+	}
+	return ""
+}
+
+func (s *Server) recordTelemetryRoute(r *http.Request, dur time.Duration) {
+	metrics := s.TelemetryMetrics()
+	if metrics == nil {
+		return
+	}
+	if bucket := classifyTelemetryRoute(r); bucket != "" {
+		metrics.RecordDuration(bucket, dur)
+	}
+}
+
 func (s *Server) requestLogger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -1332,6 +1451,7 @@ func (s *Server) requestLogger(next http.Handler) http.Handler {
 		s.logger.Info("request", "method", r.Method, "path", redactedPath,
 			"status", status, "duration", dur)
 		s.recordHTTPStatusDiagnostic(r, wrapped, redactedPath, status, dur, diagRecorded.Load())
+		s.recordTelemetryRoute(r, dur)
 	})
 }
 

@@ -98,6 +98,58 @@ func (s *Server) unbindFeedbackCode(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) putFeedbackTelemetry(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	if s.feedback == nil {
+		writeError(w, http.StatusServiceUnavailable, "FEEDBACK_UNAVAILABLE", "官方反馈服务尚未初始化")
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxFeedbackBindJSONBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "请求体过大")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "请求体 JSON 格式无效")
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "请求体 JSON 格式无效")
+		return
+	}
+	if req.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "enabled 布尔参数不能为空")
+		return
+	}
+
+	st, err := s.feedback.SetAutoTelemetryPreference(r.Context(), *req.Enabled)
+	if err != nil {
+		writeFeedbackError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) getFeedbackTelemetryPreview(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	if s.feedback == nil {
+		writeError(w, http.StatusServiceUnavailable, "FEEDBACK_UNAVAILABLE", "官方反馈服务尚未初始化")
+		return
+	}
+	preview, err := s.feedback.PreviewTelemetry(r.Context())
+	if err != nil {
+		writeFeedbackError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, preview)
+}
+
 func (s *Server) submitFeedback(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	if s.feedback == nil {

@@ -183,11 +183,13 @@ func (s *Server) adminRoutes(r chi.Router) {
 		ar.Get("/diagnostics/export", s.exportDiagnostics)
 		ar.Delete("/diagnostics", s.clearDiagnostics)
 
-		// Official feedback center status, code binding & submission
+		// Official feedback center status, code binding, submission & telemetry
 		ar.Get("/feedback/status", s.getFeedbackStatus)
 		ar.Post("/feedback/bind", s.bindFeedbackCode)
 		ar.Delete("/feedback/bind", s.unbindFeedbackCode)
 		ar.Post("/feedback/submit", s.submitFeedback)
+		ar.Put("/feedback/telemetry", s.putFeedbackTelemetry)
+		ar.Get("/feedback/telemetry/preview", s.getFeedbackTelemetryPreview)
 
 		// Cross-platform release update detection & self-update
 		ar.Get("/update", s.getUpdateStatus)

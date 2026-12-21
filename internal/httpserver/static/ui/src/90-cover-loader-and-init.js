@@ -389,6 +389,16 @@
     return { imagesDisabled, maxImages, maxImageBytes, minDescChars, maxDescChars };
   }
 
+  function feedbackDisplayHandle(fb) {
+    if (!fb || typeof fb !== 'object') return '已绑定用户';
+    const dn = String(fb.displayName || '').trim();
+    if (dn) return dn;
+    const gh = String(fb.githubLogin || '').trim();
+    if (gh) return `@${gh}`;
+    const nick = String(fb.nickname || '').trim();
+    return nick || '已绑定用户';
+  }
+
   function renderFeedbackPrimaryBadgeHTML(fb) {
     const badges = Array.isArray(fb && fb.badges) ? fb.badges.filter(Boolean) : [];
     const primary = badges.find((b) => b.isFeatured) || badges[0] || null;
@@ -401,11 +411,38 @@
       if (code === 'code_contributor') {
         return `<span class="fb-badge fb-badge-contributor"${titleAttr}><span class="fb-badge-mark">C</span><span>${esc(primary.label || primary.name || 'Contributor')}</span></span>`;
       }
-      const mark = primary.icon ? String(primary.icon).slice(0, 2).toUpperCase() : '★';
+      if (code === 'core_user') {
+        return `<span class="fb-badge fb-badge-core-user"${titleAttr}><span class="fb-badge-mark">★</span><span>${esc(primary.label || primary.name || '核心用户')}</span></span>`;
+      }
+      const mark = String(primary.icon || '').trim().toLowerCase() === 'star'
+        ? '★'
+        : (primary.icon ? String(primary.icon).slice(0, 2).toUpperCase() : '★');
       return `<span class="fb-badge"${titleAttr}><span class="fb-badge-mark">${esc(mark)}</span><span>${esc(primary.label || primary.name || primary.code || '徽章')}</span></span>`;
     }
     const tierText = String((fb && (fb.tierLabel || fb.tier)) || '已绑定').trim();
     return `<span class="badge badge-accent">${esc(tierText)}</span>`;
+  }
+
+  function renderFeedbackTelemetryBoxHTML(fb) {
+    const tel = fb && fb.telemetry;
+    if (!tel || !tel.serverAllowed) return '';
+    const enabled = Boolean(tel.effectiveEnabled);
+    const lastAt = tel.localLastDailyAt || tel.lastUploadedAt || '';
+    const statusLine = enabled
+      ? `已开启：每 24 小时静默上传一次脱敏诊断与性能摘要${lastAt ? ` · 最近上报 ${fmtTime(lastAt)}` : ''}。`
+      : '已关闭自动上传：关闭后完全保留自定义显示名、身份徽章与手动提交反馈能力。';
+    return `
+      <div class="fb-telemetry-box" id="fb-telemetry-box">
+        <div class="fb-telemetry-row">
+          <label class="check-row" style="font-weight:600;color:var(--text)">
+            <input type="checkbox" id="fb-telemetry-toggle" ${enabled ? 'checked' : ''}>
+            <span>每日自动上传脱敏日志与性能监测</span>
+          </label>
+          <button type="button" class="btn btn-sm" id="fb-telemetry-preview-btn">预览待上传内容</button>
+        </div>
+        <div class="fb-telemetry-meta">${esc(statusLine)}</div>
+      </div>
+    `;
   }
 
   function renderAdminFeedbackCardInnerHTML(fbStatus, lastReceipt) {
@@ -486,7 +523,7 @@
     const totalSubmitted = Number(stats.totalSubmitted || 0);
     const acceptedCount = Number(stats.acceptedCount || 0);
     const openCount = Number(stats.openCount || 0);
-    const handle = fb.githubLogin ? `@${fb.githubLogin}` : (fb.nickname || '已绑定用户');
+    const handle = feedbackDisplayHandle(fb);
     const canSubmit = fb.canSubmitNow !== false;
     const maxImageMiB = Math.max(0.5, Math.round((lim.maxImageBytes / (1024 * 1024)) * 10) / 10);
     const recent = Array.isArray(fb.recent) ? fb.recent.slice(0, 5) : [];
@@ -511,6 +548,7 @@
         <span>已采纳 <strong>${acceptedCount}</strong></span>
         <span>排队中 <strong>${openCount}</strong></span>
       </div>
+      ${renderFeedbackTelemetryBoxHTML(fb)}
       ${!canSubmit ? `<div class="fb-warn-box" id="fb-block-reason" style="margin-bottom:12px">${esc(fb.blockReason || '当前暂时无法提交新反馈，请稍后再试。')}</div>` : ''}
       <form id="fb-submit-form" class="fb-form-grid" novalidate>
         <div class="grid-2">
@@ -597,9 +635,20 @@
     let fetchSeq = 0;
     const active = () => card.isConnected !== false && (typeof isStillCurrent !== 'function' || isStillCurrent());
 
+    const syncIdentityState = (nextStatus) => {
+      if (typeof state === 'object' && state && nextStatus && !nextStatus.loading && !nextStatus.loadError) {
+        state.feedbackStatus = nextStatus;
+        state.feedbackStatusUserId = (state.auth && state.auth.userId) || '';
+      }
+      if (typeof paintAdminFeedbackTopbarBadge === 'function') {
+        paintAdminFeedbackTopbarBadge(nextStatus);
+      }
+    };
+
     const repaint = (nextStatus, receipt) => {
       currentStatus = nextStatus;
       if (receipt !== undefined) lastReceipt = receipt;
+      syncIdentityState(currentStatus);
       if (!active()) return;
       card.innerHTML = renderAdminFeedbackCardInnerHTML(currentStatus, lastReceipt);
       attach();
@@ -676,6 +725,10 @@
             }
           }
         };
+      }
+
+      if (typeof bindFeedbackTelemetryControls === 'function') {
+        bindFeedbackTelemetryControls(card, currentStatus, active, (next) => repaint(next, lastReceipt));
       }
 
       const submitForm = card.querySelector('#fb-submit-form');

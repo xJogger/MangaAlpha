@@ -20,6 +20,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/buildinfo"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/upgrade"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -28,16 +29,27 @@ const (
 	// automatically excludes it from generic admin settings exports.
 	SettingKeyFeedbackCode = "feedback_code_secret"
 
+	// SettingKeyAutoTelemetry persists the admin's tri-state preference for automated
+	// sanitized telemetry uploads: "" (follow server default), "1" (enabled), or "0" (disabled).
+	SettingKeyAutoTelemetry = "feedback_auto_telemetry"
+
+	// SettingKeyLastDailyTelemetryAt stores the UTC RFC3339 timestamp of the last
+	// successful daily telemetry upload to prevent duplicate uploads across restarts.
+	SettingKeyLastDailyTelemetryAt = "feedback_last_daily_telemetry_at"
+
 	// DefaultPortalURL is the official web portal for claiming feedback codes and viewing history.
 	DefaultPortalURL = "https://malpha.cc/feedback"
 
-	defaultStatusCacheTTL   = 15 * time.Second
-	defaultNegativeCacheTTL = 60 * time.Second
-	defaultStatusTimeout    = 5 * time.Second
-	maxRecentSummaries      = 5
-	minDescriptionRunes     = 10
-	maxDescriptionRunes     = 4000
-	maxTitleRunes           = 200
+	defaultStatusCacheTTL        = 15 * time.Second
+	defaultNegativeCacheTTL      = 60 * time.Second
+	defaultStatusTimeout         = 5 * time.Second
+	defaultDailyCheckInterval    = 1 * time.Hour
+	defaultSlowUpgradeThreshold  = 60 * time.Second
+	defaultTelemetryUploadWindow = 20 * time.Second
+	maxRecentSummaries           = 5
+	minDescriptionRunes          = 10
+	maxDescriptionRunes          = 4000
+	maxTitleRunes                = 200
 )
 
 var (
@@ -64,6 +76,15 @@ type Store interface {
 	LoadFeedbackCode(ctx context.Context) (string, error)
 	SaveFeedbackCode(ctx context.Context, canonicalCode string) error
 	DeleteFeedbackCode(ctx context.Context) error
+}
+
+// TelemetryStore persists the local tri-state automated telemetry preference and
+// last daily upload timestamp alongside the feedback code.
+type TelemetryStore interface {
+	LoadAutoTelemetryPreference(ctx context.Context) (string, error)
+	SaveAutoTelemetryPreference(ctx context.Context, pref string) error
+	LoadLastDailyTelemetryAt(ctx context.Context) (string, error)
+	SaveLastDailyTelemetryAt(ctx context.Context, isoTime string) error
 }
 
 // SettingReaderWriter is implemented by *database.Store for wiring SettingStore.
@@ -108,10 +129,58 @@ func (s *settingStore) DeleteFeedbackCode(ctx context.Context) error {
 	return s.rw.SetSetting(ctx, SettingKeyFeedbackCode, "")
 }
 
+func (s *settingStore) LoadAutoTelemetryPreference(ctx context.Context) (string, error) {
+	val, err := s.rw.GetSetting(ctx, SettingKeyAutoTelemetry)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return normalizeTelemetryPref(val), nil
+}
+
+func (s *settingStore) SaveAutoTelemetryPreference(ctx context.Context, pref string) error {
+	norm := normalizeTelemetryPref(pref)
+	if norm == "" {
+		if deleter, ok := s.rw.(interface {
+			DeleteSetting(ctx context.Context, key string) error
+		}); ok {
+			return deleter.DeleteSetting(ctx, SettingKeyAutoTelemetry)
+		}
+	}
+	return s.rw.SetSetting(ctx, SettingKeyAutoTelemetry, norm)
+}
+
+func (s *settingStore) LoadLastDailyTelemetryAt(ctx context.Context) (string, error) {
+	val, err := s.rw.GetSetting(ctx, SettingKeyLastDailyTelemetryAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(val), nil
+}
+
+func (s *settingStore) SaveLastDailyTelemetryAt(ctx context.Context, isoTime string) error {
+	trimmed := strings.TrimSpace(isoTime)
+	if trimmed == "" {
+		if deleter, ok := s.rw.(interface {
+			DeleteSetting(ctx context.Context, key string) error
+		}); ok {
+			return deleter.DeleteSetting(ctx, SettingKeyLastDailyTelemetryAt)
+		}
+	}
+	return s.rw.SetSetting(ctx, SettingKeyLastDailyTelemetryAt, trimmed)
+}
+
 // MemoryStore is a thread-safe in-memory Store intended for unit tests.
 type MemoryStore struct {
-	mu   sync.RWMutex
-	code string
+	mu                   sync.RWMutex
+	code                 string
+	autoTelemetryPref    string
+	lastDailyTelemetryAt string
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -138,21 +207,90 @@ func (m *MemoryStore) DeleteFeedbackCode(_ context.Context) error {
 	return nil
 }
 
+func (m *MemoryStore) LoadAutoTelemetryPreference(_ context.Context) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.autoTelemetryPref, nil
+}
+
+func (m *MemoryStore) SaveAutoTelemetryPreference(_ context.Context, pref string) error {
+	m.mu.Lock()
+	m.autoTelemetryPref = normalizeTelemetryPref(pref)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *MemoryStore) LoadLastDailyTelemetryAt(_ context.Context) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.lastDailyTelemetryAt, nil
+}
+
+func (m *MemoryStore) SaveLastDailyTelemetryAt(_ context.Context, isoTime string) error {
+	m.mu.Lock()
+	m.lastDailyTelemetryAt = strings.TrimSpace(isoTime)
+	m.mu.Unlock()
+	return nil
+}
+
+func normalizeTelemetryPref(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "1":
+		return "1"
+	case "0":
+		return "0"
+	default:
+		return ""
+	}
+}
+
+func computeEffectiveTelemetryEnabled(serverAllowed, autoUploadDefault bool, localPref string) bool {
+	if !serverAllowed {
+		return false
+	}
+	switch normalizeTelemetryPref(localPref) {
+	case "1":
+		return true
+	case "0":
+		return false
+	default:
+		return autoUploadDefault
+	}
+}
+
 // Options configures a feedback Service.
 // Production callers should leave Endpoint and HTTPClient empty so the service stays
 // locked to DefaultEndpoint and uses cached SSRF-hardened extmeta.NewSafeHTTPClient.
 type Options struct {
-	Endpoint          string
-	HTTPClient        *http.Client
-	ProxyURLProvider  func(ctx context.Context) string
-	AppVersion        string
-	DiagnosticsExport func(ctx context.Context) string
-	Store             Store
-	StatusCacheTTL    time.Duration
-	NegativeCacheTTL  time.Duration
-	StatusTimeout     time.Duration
-	Timeout           time.Duration
-	Now               func() time.Time
+	Endpoint               string
+	HTTPClient             *http.Client
+	ProxyURLProvider       func(ctx context.Context) string
+	AppVersion             string
+	DiagnosticsExport      func(ctx context.Context) string
+	Store                  Store
+	TelemetryMetrics       *diagnostics.TelemetryMetrics
+	UpgradeGate            *upgrade.Gate
+	LibraryScaleProvider   func(ctx context.Context) TelemetryScaleRaw
+	RuntimeHintProvider    func() string
+	StatusCacheTTL         time.Duration
+	NegativeCacheTTL       time.Duration
+	StatusTimeout          time.Duration
+	Timeout                time.Duration
+	DailyCheckInterval     time.Duration
+	SlowUpgradeThreshold   time.Duration
+	TelemetryUploadTimeout time.Duration
+	Now                    func() time.Time
+}
+
+// TelemetryStatus combines remote server telemetry policy with the local tri-state preference.
+type TelemetryStatus struct {
+	AutoUploadDefault bool   `json:"autoUploadDefault"`
+	ServerAllowed     bool   `json:"serverAllowed"`
+	ExpiresAt         string `json:"expiresAt,omitempty"`
+	LastUploadedAt    string `json:"lastUploadedAt,omitempty"`
+	LocalPreference   string `json:"localPreference"`
+	EffectiveEnabled  bool   `json:"effectiveEnabled"`
+	LocalLastDailyAt  string `json:"localLastDailyAt,omitempty"`
 }
 
 // Quota describes the current submission quota returned by GET /verify.
@@ -216,28 +354,30 @@ type RecentItem struct {
 // Status is the safe JSON DTO returned by Status/Bind.
 // It intentionally contains NO feedback code field.
 type Status struct {
-	Bound          bool         `json:"bound"`
-	Online         *bool        `json:"online,omitempty"`
-	Error          string       `json:"error,omitempty"`
-	ErrorCode      string       `json:"errorCode,omitempty"`
-	RetryAfterSec  int          `json:"retryAfterSec,omitempty"`
-	Tier           string       `json:"tier,omitempty"`
-	TierLabel      string       `json:"tierLabel,omitempty"`
-	Level          int          `json:"level,omitempty"`
-	Nickname       string       `json:"nickname,omitempty"`
-	GitHubLogin    string       `json:"githubLogin,omitempty"`
-	CodeTail       string       `json:"codeTail,omitempty"`
-	CanSubmitNow   *bool        `json:"canSubmitNow,omitempty"`
-	BlockReason    string       `json:"blockReason,omitempty"`
-	ImagesDisabled bool         `json:"imagesDisabled,omitempty"`
-	PortalURL      string       `json:"portalUrl,omitempty"`
-	Quota          *Quota       `json:"quota,omitempty"`
-	Limits         *Limits      `json:"limits,omitempty"`
-	Stats          *Stats       `json:"stats,omitempty"`
-	Badges         []Badge      `json:"badges,omitempty"`
-	Recent         []RecentItem `json:"recent,omitempty"`
-	VerifiedAt     string       `json:"verifiedAt,omitempty"`
-	Cached         bool         `json:"cached,omitempty"`
+	Bound          bool             `json:"bound"`
+	Online         *bool            `json:"online,omitempty"`
+	Error          string           `json:"error,omitempty"`
+	ErrorCode      string           `json:"errorCode,omitempty"`
+	RetryAfterSec  int              `json:"retryAfterSec,omitempty"`
+	Tier           string           `json:"tier,omitempty"`
+	TierLabel      string           `json:"tierLabel,omitempty"`
+	Level          int              `json:"level,omitempty"`
+	DisplayName    string           `json:"displayName,omitempty"`
+	Nickname       string           `json:"nickname,omitempty"`
+	GitHubLogin    string           `json:"githubLogin,omitempty"`
+	CodeTail       string           `json:"codeTail,omitempty"`
+	CanSubmitNow   *bool            `json:"canSubmitNow,omitempty"`
+	BlockReason    string           `json:"blockReason,omitempty"`
+	ImagesDisabled bool             `json:"imagesDisabled,omitempty"`
+	PortalURL      string           `json:"portalUrl,omitempty"`
+	Quota          *Quota           `json:"quota,omitempty"`
+	Limits         *Limits          `json:"limits,omitempty"`
+	Stats          *Stats           `json:"stats,omitempty"`
+	Badges         []Badge          `json:"badges,omitempty"`
+	Recent         []RecentItem     `json:"recent,omitempty"`
+	Telemetry      *TelemetryStatus `json:"telemetry,omitempty"`
+	VerifiedAt     string           `json:"verifiedAt,omitempty"`
+	Cached         bool             `json:"cached,omitempty"`
 }
 
 // IsOnline reports whether Status reflects a successful live verification.
@@ -274,19 +414,27 @@ type statusCacheEntry struct {
 	expiresAt time.Time
 }
 
-// Service orchestrates official feedback verification, binding, and submission.
+// Service orchestrates official feedback verification, binding, submission, and sanitized telemetry.
 type Service struct {
-	endpoint          string
-	customHTTPClient  *http.Client
-	proxyURLProvider  func(ctx context.Context) string
-	appVersion        string
-	diagnosticsExport func(ctx context.Context) string
-	store             Store
-	statusCacheTTL    time.Duration
-	negativeCacheTTL  time.Duration
-	statusTimeout     time.Duration
-	timeout           time.Duration
-	now               func() time.Time
+	endpoint               string
+	customHTTPClient       *http.Client
+	proxyURLProvider       func(ctx context.Context) string
+	appVersion             string
+	diagnosticsExport      func(ctx context.Context) string
+	store                  Store
+	fallbackTelemetryStore *MemoryStore
+	telemetryMetrics       *diagnostics.TelemetryMetrics
+	upgradeGate            *upgrade.Gate
+	libraryScaleProvider   func(ctx context.Context) TelemetryScaleRaw
+	runtimeHintProvider    func() string
+	statusCacheTTL         time.Duration
+	negativeCacheTTL       time.Duration
+	statusTimeout          time.Duration
+	timeout                time.Duration
+	dailyCheckInterval     time.Duration
+	slowUpgradeThreshold   time.Duration
+	telemetryUploadTimeout time.Duration
+	now                    func() time.Time
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -298,6 +446,9 @@ type Service struct {
 	cacheMu     sync.RWMutex
 	cacheGen    uint64
 	statusCache *statusCacheEntry
+
+	telemetryLoopMu sync.Mutex
+	telemetryLoop   *telemetryLoopHandle
 
 	verifyGroup singleflight.Group
 }
@@ -330,6 +481,18 @@ func NewService(opts Options) *Service {
 			statusTimeout = opts.Timeout
 		}
 	}
+	dailyInterval := opts.DailyCheckInterval
+	if dailyInterval <= 0 {
+		dailyInterval = defaultDailyCheckInterval
+	}
+	slowThreshold := opts.SlowUpgradeThreshold
+	if slowThreshold <= 0 {
+		slowThreshold = defaultSlowUpgradeThreshold
+	}
+	uploadTimeout := opts.TelemetryUploadTimeout
+	if uploadTimeout <= 0 {
+		uploadTimeout = defaultTelemetryUploadWindow
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -340,19 +503,27 @@ func NewService(opts Options) *Service {
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Service{
-		endpoint:          sanitizeEndpoint(opts.Endpoint),
-		customHTTPClient:  opts.HTTPClient,
-		proxyURLProvider:  opts.ProxyURLProvider,
-		appVersion:        appVer,
-		diagnosticsExport: opts.DiagnosticsExport,
-		store:             store,
-		statusCacheTTL:    cacheTTL,
-		negativeCacheTTL:  negCacheTTL,
-		statusTimeout:     statusTimeout,
-		timeout:           timeout,
-		now:               nowFn,
-		baseCtx:           baseCtx,
-		baseCancel:        baseCancel,
+		endpoint:               sanitizeEndpoint(opts.Endpoint),
+		customHTTPClient:       opts.HTTPClient,
+		proxyURLProvider:       opts.ProxyURLProvider,
+		appVersion:             appVer,
+		diagnosticsExport:      opts.DiagnosticsExport,
+		store:                  store,
+		fallbackTelemetryStore: NewMemoryStore(),
+		telemetryMetrics:       opts.TelemetryMetrics,
+		upgradeGate:            opts.UpgradeGate,
+		libraryScaleProvider:   opts.LibraryScaleProvider,
+		runtimeHintProvider:    opts.RuntimeHintProvider,
+		statusCacheTTL:         cacheTTL,
+		negativeCacheTTL:       negCacheTTL,
+		statusTimeout:          statusTimeout,
+		timeout:                timeout,
+		dailyCheckInterval:     dailyInterval,
+		slowUpgradeThreshold:   slowThreshold,
+		telemetryUploadTimeout: uploadTimeout,
+		now:                    nowFn,
+		baseCtx:                baseCtx,
+		baseCancel:             baseCancel,
 	}
 }
 
@@ -364,7 +535,8 @@ func (s *Service) Endpoint() string {
 	return s.endpoint
 }
 
-// Close releases idle HTTP connections held by the cached safe client and cancels in-flight verifies.
+// Close releases idle HTTP connections held by the cached safe client, stops the
+// background telemetry scheduler, and cancels in-flight verifies.
 func (s *Service) Close() {
 	if s == nil {
 		return
@@ -372,6 +544,7 @@ func (s *Service) Close() {
 	if s.baseCancel != nil {
 		s.baseCancel()
 	}
+	s.StopTelemetryLoop()
 	s.clientMu.Lock()
 	client := s.cachedClient
 	s.cachedClient = nil
@@ -380,6 +553,29 @@ func (s *Service) Close() {
 	if client != nil {
 		client.CloseIdleConnections()
 	}
+}
+
+func (s *Service) telemetryStore() TelemetryStore {
+	if ts, ok := s.store.(TelemetryStore); ok && ts != nil {
+		return ts
+	}
+	return s.fallbackTelemetryStore
+}
+
+func (s *Service) applyLocalTelemetryState(ctx context.Context, st *Status) {
+	if s == nil || st == nil || st.Telemetry == nil {
+		return
+	}
+	ts := s.telemetryStore()
+	pref, _ := ts.LoadAutoTelemetryPreference(ctx)
+	lastDaily, _ := ts.LoadLastDailyTelemetryAt(ctx)
+	st.Telemetry.LocalPreference = normalizeTelemetryPref(pref)
+	st.Telemetry.LocalLastDailyAt = strings.TrimSpace(lastDaily)
+	st.Telemetry.EffectiveEnabled = computeEffectiveTelemetryEnabled(
+		st.Telemetry.ServerAllowed,
+		st.Telemetry.AutoUploadDefault,
+		st.Telemetry.LocalPreference,
+	)
 }
 
 // Status returns the current binding and remote verification status.
@@ -405,11 +601,17 @@ func (s *Service) StatusWithRefresh(ctx context.Context, forceRefresh bool) (Sta
 	if !forceRefresh {
 		if cached, ok := s.getCachedStatus(canonical); ok {
 			cached.Cached = true
+			s.applyLocalTelemetryState(ctx, &cached)
 			return cached, nil
 		}
 	}
 
-	return s.verifyStatusSingleflight(ctx, canonical)
+	st, err := s.verifyStatusSingleflight(ctx, canonical)
+	if err != nil {
+		return Status{}, err
+	}
+	s.applyLocalTelemetryState(ctx, &st)
+	return st, nil
 }
 
 func (s *Service) verifyStatusSingleflight(ctx context.Context, canonical string) (Status, error) {
@@ -470,22 +672,62 @@ func (s *Service) Bind(ctx context.Context, rawCode string) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
+	prevCode, _ := s.loadBoundCode(ctx)
 	s.invalidateStatusCache()
 	st, err := s.verifyRemote(ctx, canonical)
 	if err != nil {
 		return Status{}, err
 	}
+	if prevCode != "" && prevCode != canonical {
+		// Replacing a bound code resets local telemetry preference and daily cursor so
+		// a new code never inherits a previous maintainer/ordinary code's state.
+		_ = s.telemetryStore().SaveAutoTelemetryPreference(ctx, "")
+		_ = s.telemetryStore().SaveLastDailyTelemetryAt(ctx, "")
+	}
 	if err := s.store.SaveFeedbackCode(ctx, canonical); err != nil {
 		return Status{}, fmt.Errorf("保存反馈码失败：%w", err)
 	}
+	s.applyLocalTelemetryState(ctx, &st)
 	s.setCachedStatus(canonical, st, s.statusCacheTTL)
 	return st, nil
 }
 
-// Unbind removes the locally persisted feedback code and clears the status cache.
+// Unbind removes the locally persisted feedback code, clears local telemetry preferences
+// and daily upload cursor so future bindings start cleanly, and clears the status cache.
 func (s *Service) Unbind(ctx context.Context) error {
 	defer s.invalidateStatusCache()
-	return s.store.DeleteFeedbackCode(ctx)
+	if err := s.store.DeleteFeedbackCode(ctx); err != nil {
+		return err
+	}
+	if err := s.telemetryStore().SaveAutoTelemetryPreference(ctx, ""); err != nil {
+		return err
+	}
+	return s.telemetryStore().SaveLastDailyTelemetryAt(ctx, "")
+}
+
+// SetAutoTelemetryPreference saves the administrator's explicit telemetry toggle ("1" or "0"),
+// updates cached state, and returns the refreshed Status reflecting EffectiveEnabled.
+func (s *Service) SetAutoTelemetryPreference(ctx context.Context, enabled bool) (Status, error) {
+	canonical, err := s.loadBoundCode(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	if canonical == "" {
+		return Status{}, ErrNotBound
+	}
+	pref := "0"
+	if enabled {
+		pref = "1"
+	}
+	if err := s.telemetryStore().SaveAutoTelemetryPreference(ctx, pref); err != nil {
+		return Status{}, fmt.Errorf("保存自动遥测偏好失败：%w", err)
+	}
+	if cached, ok := s.getCachedStatus(canonical); ok && cached.IsOnline() {
+		s.applyLocalTelemetryState(ctx, &cached)
+		s.setCachedStatus(canonical, cached, s.statusCacheTTL)
+		return cached, nil
+	}
+	return s.StatusWithRefresh(ctx, false)
 }
 
 // Submit validates inputs, strips image EXIF/XMP/IPTC metadata, optionally compresses
@@ -715,29 +957,38 @@ type rawRecentItem struct {
 	WebDetailURL    string `json:"webDetailUrl"`
 }
 
+type rawTelemetryPolicy struct {
+	AutoUploadDefault bool   `json:"autoUploadDefault"`
+	ServerAllowed     bool   `json:"serverAllowed"`
+	ExpiresAt         string `json:"expiresAt"`
+	LastUploadedAt    string `json:"lastUploadedAt"`
+}
+
 func parseVerifyStatus(payload json.RawMessage, now time.Time) (Status, error) {
 	var raw struct {
-		Tier              json.RawMessage `json:"tier"`
-		TierLabel         string          `json:"tierLabel"`
-		Level             int             `json:"level"`
-		Nickname          string          `json:"nickname"`
-		GitHubLogin       string          `json:"githubLogin"`
-		CodeTail          string          `json:"codeTail"`
-		SubmittedCount    *int            `json:"submittedCount"`
-		AdoptedCount      *int            `json:"adoptedCount"`
-		ActivePending     *int            `json:"activePending"`
-		CanSubmitNow      *bool           `json:"canSubmitNow"`
-		BlockReason       string          `json:"blockReason"`
-		ImagesDisabled    bool            `json:"imagesDisabled"`
-		PortalURL         string          `json:"portalUrl"`
-		Quota             *Quota          `json:"quota"`
-		Limits            *Limits         `json:"limits"`
-		Stats             *Stats          `json:"stats"`
-		Badges            []rawBadge      `json:"badges"`
-		FeaturedBadges    []rawBadge      `json:"featuredBadges"`
-		Recent            []rawRecentItem `json:"recent"`
-		RecentSubmissions []rawRecentItem `json:"recentSubmissions"`
-		Submissions       []rawRecentItem `json:"submissions"`
+		Tier              json.RawMessage     `json:"tier"`
+		TierLabel         string              `json:"tierLabel"`
+		Level             int                 `json:"level"`
+		DisplayName       string              `json:"displayName"`
+		Nickname          string              `json:"nickname"`
+		GitHubLogin       string              `json:"githubLogin"`
+		CodeTail          string              `json:"codeTail"`
+		SubmittedCount    *int                `json:"submittedCount"`
+		AdoptedCount      *int                `json:"adoptedCount"`
+		ActivePending     *int                `json:"activePending"`
+		CanSubmitNow      *bool               `json:"canSubmitNow"`
+		BlockReason       string              `json:"blockReason"`
+		ImagesDisabled    bool                `json:"imagesDisabled"`
+		PortalURL         string              `json:"portalUrl"`
+		Quota             *Quota              `json:"quota"`
+		Limits            *Limits             `json:"limits"`
+		Stats             *Stats              `json:"stats"`
+		Badges            []rawBadge          `json:"badges"`
+		FeaturedBadges    []rawBadge          `json:"featuredBadges"`
+		Recent            []rawRecentItem     `json:"recent"`
+		RecentSubmissions []rawRecentItem     `json:"recentSubmissions"`
+		Submissions       []rawRecentItem     `json:"submissions"`
+		Telemetry         *rawTelemetryPolicy `json:"telemetry"`
 	}
 	if err := json.Unmarshal(payload, &raw); err != nil {
 		return Status{}, &APIError{
@@ -752,9 +1003,12 @@ func parseVerifyStatus(payload json.RawMessage, now time.Time) (Status, error) {
 		tierLabel = defaultTierLabel(tier)
 	}
 
+	displayName := diagnostics.SanitizeText(raw.DisplayName)
 	ghLogin := diagnostics.SanitizeText(raw.GitHubLogin)
 	nickname := diagnostics.SanitizeText(raw.Nickname)
-	if nickname == "" && ghLogin != "" {
+	if displayName != "" {
+		nickname = displayName
+	} else if nickname == "" && ghLogin != "" {
 		nickname = ghLogin
 	}
 
@@ -817,13 +1071,10 @@ func parseVerifyStatus(payload json.RawMessage, now time.Time) (Status, error) {
 		})
 	}
 
-	badgesSrc := raw.Badges
-	if len(badgesSrc) == 0 {
-		badgesSrc = raw.FeaturedBadges
-	}
-	badges := make([]Badge, 0, len(badgesSrc))
-	for _, rb := range badgesSrc {
-		badges = append(badges, Badge{
+	badges := make([]Badge, 0, len(raw.Badges)+len(raw.FeaturedBadges))
+	badgeIdxByCode := make(map[string]int, len(raw.Badges)+len(raw.FeaturedBadges))
+	normalizeRawBadge := func(rb rawBadge, forceFeatured bool) Badge {
+		b := Badge{
 			ID:          strings.TrimSpace(rb.ID),
 			Code:        diagnostics.SanitizeText(firstNonEmpty(rb.Code, rb.Slug)),
 			Name:        diagnostics.SanitizeText(firstNonEmpty(rb.Name, rb.NameZh, rb.NameEn)),
@@ -832,8 +1083,67 @@ func parseVerifyStatus(payload json.RawMessage, now time.Time) (Status, error) {
 			Icon:        diagnostics.SanitizeText(firstNonEmpty(rb.Icon, rb.IconKey)),
 			EarnedAt:    strings.TrimSpace(firstNonEmpty(rb.EarnedAt, rb.AwardedAt)),
 			Tier:        rb.Tier,
-			IsFeatured:  rb.IsFeatured,
-		})
+			IsFeatured:  rb.IsFeatured || forceFeatured,
+		}
+		if strings.EqualFold(b.Code, "core_user") {
+			b.Code = "core_user"
+			if b.Label == "" {
+				b.Label = "核心用户"
+			}
+			if b.Name == "" {
+				b.Name = b.Label
+			}
+			if b.Icon == "" {
+				b.Icon = "star"
+			}
+			if b.Tier == 0 {
+				b.Tier = 3
+			}
+		}
+		return b
+	}
+	appendBadge := func(rb rawBadge, forceFeatured bool) {
+		b := normalizeRawBadge(rb, forceFeatured)
+		key := strings.ToLower(strings.TrimSpace(b.Code))
+		if key != "" {
+			if idx, exists := badgeIdxByCode[key]; exists {
+				if b.IsFeatured {
+					badges[idx].IsFeatured = true
+				}
+				if badges[idx].Label == "" {
+					badges[idx].Label = b.Label
+				}
+				if badges[idx].Name == "" {
+					badges[idx].Name = b.Name
+				}
+				if badges[idx].Icon == "" {
+					badges[idx].Icon = b.Icon
+				}
+				if badges[idx].Tier == 0 {
+					badges[idx].Tier = b.Tier
+				}
+				return
+			}
+			badgeIdxByCode[key] = len(badges)
+		}
+		badges = append(badges, b)
+	}
+	for _, rb := range raw.Badges {
+		appendBadge(rb, false)
+	}
+	for _, rb := range raw.FeaturedBadges {
+		appendBadge(rb, true)
+	}
+
+	var telemetry *TelemetryStatus
+	if raw.Telemetry != nil {
+		telemetry = &TelemetryStatus{
+			AutoUploadDefault: raw.Telemetry.AutoUploadDefault,
+			ServerAllowed:     raw.Telemetry.ServerAllowed,
+			ExpiresAt:         diagnostics.SanitizeText(raw.Telemetry.ExpiresAt),
+			LastUploadedAt:    diagnostics.SanitizeText(raw.Telemetry.LastUploadedAt),
+			EffectiveEnabled:  computeEffectiveTelemetryEnabled(raw.Telemetry.ServerAllowed, raw.Telemetry.AutoUploadDefault, ""),
+		}
 	}
 
 	online := true
@@ -843,6 +1153,7 @@ func parseVerifyStatus(payload json.RawMessage, now time.Time) (Status, error) {
 		Tier:           tier,
 		TierLabel:      tierLabel,
 		Level:          level,
+		DisplayName:    displayName,
 		Nickname:       nickname,
 		GitHubLogin:    ghLogin,
 		CodeTail:       diagnostics.SanitizeText(raw.CodeTail),
@@ -855,6 +1166,7 @@ func parseVerifyStatus(payload json.RawMessage, now time.Time) (Status, error) {
 		Stats:          stats,
 		Badges:         badges,
 		Recent:         recent,
+		Telemetry:      telemetry,
 		VerifiedAt:     now.UTC().Format(time.RFC3339),
 	}, nil
 }
@@ -999,6 +1311,10 @@ func cloneStatus(st Status) Status {
 	}
 	if len(st.Recent) > 0 {
 		out.Recent = append([]RecentItem(nil), st.Recent...)
+	}
+	if st.Telemetry != nil {
+		tel := *st.Telemetry
+		out.Telemetry = &tel
 	}
 	return out
 }

@@ -35,6 +35,7 @@
     `);
 
     refreshAdminUpdateBanner();
+    if (tab !== 'overview' && tab !== 'settings' && typeof refreshAdminFeedbackIdentity === 'function') refreshAdminFeedbackIdentity();
 
     document.querySelectorAll('button[data-admin-tab]').forEach((btn) => {
       if (btn.classList.contains('active') && btn.scrollIntoView) {
@@ -267,6 +268,7 @@
 
           <div class="card" id="admin-overview-feedback-card">
             <h3>问题反馈与需求建议</h3>
+            <div class="fb-overview-identity" id="admin-overview-feedback-identity" hidden></div>
             <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px;line-height:1.6">
               遇到异常推荐在后台直接一键反馈（自动附带<strong>脱敏诊断日志</strong>并支持隐私剥离后的截图上传），或前往官方反馈中心追踪进度；功能建议欢迎提交 GitHub Issue。疑似安全漏洞请走私下安全通道报告，切勿公开粘贴真实凭据或反馈码。
             </p>
@@ -279,6 +281,7 @@
         </div>
       </div>
     `;
+    if (typeof hydrateAdminOverviewFeedbackCard === 'function') hydrateAdminOverviewFeedbackCard(body, seq, uid);
   }
 
   let sourcesRenderSeq = 0;
