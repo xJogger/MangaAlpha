@@ -149,10 +149,24 @@ func (m *Manager) findFallbackCover(ctx context.Context, series database.Series)
 		return fallbackCoverHint{}, err
 	}
 	slices.SortFunc(sources, func(a, b database.MetadataSource) int { return cmp.Compare(a.ID, b.ID) })
+	srcByID := make(map[string]database.MetadataSource, len(sources))
+	for _, src := range sources {
+		srcByID[src.ID] = src
+	}
 	ids := make([]string, 0, len(sources))
-	for _, link := range chain {
-		if link.Enabled && link.SourceEnabled && link.SourceReady && link.SourceKind == KindOfflineSQLite {
-			ids = append(ids, link.SourceID)
+	if len(chain) == 0 {
+		if defIDs, dErr := m.store.GetDefaultMetadataChain(ctx); dErr == nil {
+			for _, cid := range defIDs {
+				if src, ok := srcByID[cid]; ok && src.Enabled && src.Ready {
+					ids = append(ids, cid)
+				}
+			}
+		}
+	} else {
+		for _, link := range chain {
+			if link.Enabled && link.SourceEnabled && link.SourceReady && link.SourceKind == KindOfflineSQLite {
+				ids = append(ids, link.SourceID)
+			}
 		}
 	}
 	for _, src := range sources {

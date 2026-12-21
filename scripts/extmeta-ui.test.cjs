@@ -402,7 +402,7 @@ function flushMicrotasks() {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-function loadAdminScraperContext({ apiImpl, confirmResult = true, stateInit = {}, search = '?tab=bangumi' } = {}) {
+function loadAdminScraperContext({ apiImpl, fetchImpl, confirmResult = true, stateInit = {}, search = '?tab=bangumi' } = {}) {
   const start = appSource.indexOf('  // --- Admin Bangumi Scraper Center ---');
   const end = appSource.indexOf('  // --- Admin Cache & Settings Tab ---', start);
   assert.ok(start >= 0 && end > start, 'expected Admin Bangumi Scraper Center + Jobs boundaries');
@@ -482,6 +482,7 @@ function loadAdminScraperContext({ apiImpl, confirmResult = true, stateInit = {}
     schedulePoll: (fn, ms) => pollCalls.push({ fn, ms }),
     stopPolling: () => { stopPollCalls += 1; },
     api: apiImpl,
+    fetch: fetchImpl,
     Blob: FakeBlob,
     URL: {
       createObjectURL: (b) => {
@@ -1453,7 +1454,7 @@ test('copy unification removes engine-one and Mihon-style phrasing and orders sc
   const orderedMarkers = [
     'class="stat-grid stat-grid-4"', 'id="extmeta-guide-details"', 'id="extmeta-agent-card"',
     'id="bgm-nsfw-info-card"', '网络代理设置', '<h3>Bangumi 离线索引库</h3>',
-    'id="extmeta-market-card"', 'id="extmeta-export-card"', 'id="bgm-oauth-app-box"',
+    'id="extmeta-market-card"', 'id="extmeta-lib-export-card"', 'id="extmeta-export-card"', 'id="bgm-oauth-app-box"',
   ];
   const positions = orderedMarkers.map((marker) => html.indexOf(marker));
   assert.ok(positions.every((pos, index) => pos >= 0 && (!index || pos > positions[index - 1])));
@@ -1473,6 +1474,7 @@ test('copy unification removes engine-one and Mihon-style phrasing and orders sc
     '网络代理设置（Bangumi 与扩展元数据通用）',
     'Bangumi 离线索引库',
     '元数据市场与源管理',
+    '书库刮削成果导出 / 转为离线源',
     'Bangumi 进度追踪器（全局 OAuth 应用配置）',
   ]);
   assert.equal(
@@ -2391,4 +2393,109 @@ test('job navigation scrolls and highlights the chosen card once on entry, with 
   }
   assert.match(cssSource, /\[data-job-section\][^{]*\{\s*scroll-margin-top: 84px/);
   assert.match(cssSource, /\.section-jump-flash\s*\{[^}]*1\.8s/);
+});
+
+test('library source export card excludes union libraries, defaults to all_covers + no progress + pinToTop, and submits exact payloads', async () => {
+  const apiCalls = [];
+  const fetchCalls = [];
+  const libsWithUnion = [
+    { id: 'lib-local-1', name: '本地主库', providerType: 'local', enabled: true },
+    { id: 'lib-115-2', name: '网盘归档库', providerType: '115', enabled: true, unionParentId: 'lib-union-9' },
+    { id: 'lib-union-9', name: '联合汇总库', providerType: 'union', enabled: true },
+  ];
+
+  const h = loadAdminScraperContext({
+    apiImpl: async (url, opts = {}) => {
+      apiCalls.push({ url, opts });
+      if (url === '/admin/api/metadata/convert-library-source') {
+        return {
+          sourceId: 'msrc_test1',
+          sourceName: opts.body.sourceName || '默认离线源',
+          seriesCount: 42,
+          bookCount: 180,
+          coverCount: 150,
+          progressCount: opts.body.includeReadingProgress ? 12 : 0,
+          pinnedToTop: Boolean(opts.body.pinToTop),
+        };
+      }
+      if (url === '/admin/api/libraries') return libsWithUnion;
+      if (url === '/admin/api/bangumi/status') return sampleBangumiStatus();
+      if (url === '/admin/api/metadata/overview') return sampleOverview();
+      return {};
+    },
+    fetchImpl: async (url, opts) => {
+      fetchCalls.push({ url, opts });
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (String(k).toLowerCase() === 'content-disposition' ? 'attachment; filename="mangaalpha-library-meta-test.sqlite"' : '') },
+        blob: async () => new h.ctx.Blob(['SQLite format 3\0'], { type: 'application/vnd.sqlite3' }),
+      };
+    },
+  });
+
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), libsWithUnion, {}, sampleOverview());
+
+  // Verify physical library checkboxes exclude virtual union library.
+  const libCbs = h.body.querySelectorAll('input[data-extmeta-libexp-lib]');
+  assert.deepEqual(libCbs.map((cb) => cb.value), ['lib-local-1', 'lib-115-2']);
+
+  // Verify default control states (allLibs=true, coverMode=all_covers, includeReadingProgress=false, pinToTop=true).
+  const allCb = h.doc.getElementById('extmeta-libexp-all-libs');
+  const coverSel = h.doc.getElementById('extmeta-libexp-cover-mode');
+  const progCb = h.doc.getElementById('extmeta-libexp-progress');
+  const pinCb = h.doc.getElementById('extmeta-libexp-pin');
+  const nameInput = h.doc.getElementById('extmeta-libexp-name');
+  assert.equal(allCb.checked, true);
+  assert.equal(coverSel.value, 'all_covers');
+  assert.equal(progCb.checked, false);
+  assert.equal(pinCb.checked, true);
+
+  // Select a single physical library, opt into progress, set custom name, and trigger one-click convert.
+  libCbs[0].checked = true;
+  libCbs[0].onchange();
+  assert.equal(allCb.checked, false);
+  progCb.checked = true;
+  progCb.onchange();
+  nameInput.value = '迁移备份源';
+  nameInput.oninput();
+
+  await h.doc.getElementById('extmeta-libexp-convert-btn').onclick();
+  await flushMicrotasks();
+
+  const convertCall = apiCalls.find((c) => c.url === '/admin/api/metadata/convert-library-source');
+  assert.ok(convertCall, 'convert-library-source should be called');
+  assert.equal(convertCall.opts.method, 'POST');
+  assert.deepEqual(JSON.parse(JSON.stringify(convertCall.opts.body)), {
+    libraryIds: ['lib-local-1'],
+    coverMode: 'all_covers',
+    includeReadingProgress: true,
+    pinToTop: true,
+    sourceName: '迁移备份源',
+  });
+  assert.ok(h.toasts.some((t) => /迁移备份源/.test(t.msg) && /已置顶第 1 优先级/.test(t.msg)));
+
+  // Switch back to share mode (no progress, series_only covers) and test .sqlite Blob download.
+  const progCb2 = h.doc.getElementById('extmeta-libexp-progress');
+  const coverSel2 = h.doc.getElementById('extmeta-libexp-cover-mode');
+  progCb2.checked = false;
+  progCb2.onchange();
+  coverSel2.value = 'series_only';
+  coverSel2.onchange();
+
+  await h.doc.getElementById('extmeta-libexp-download-btn').onclick();
+  await flushMicrotasks();
+
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].url, '/admin/api/metadata/export-library-source');
+  assert.equal(fetchCalls[0].opts.method, 'POST');
+  assert.equal(fetchCalls[0].opts.headers['X-FK115-UI'], '1');
+  assert.equal(fetchCalls[0].opts.headers['X-FK115-User-Id'], 'admin');
+  assert.deepEqual(JSON.parse(fetchCalls[0].opts.body), {
+    libraryIds: ['lib-local-1'],
+    coverMode: 'series_only',
+    includeReadingProgress: false,
+    sourceName: '迁移备份源',
+  });
+  assert.equal(h.createdAnchors.at(-1).download, 'mangaalpha-library-meta-test.sqlite');
 });

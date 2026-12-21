@@ -301,10 +301,23 @@ func (s *Server) agentGetLibraryMetadataSources(w http.ResponseWriter, r *http.R
 	}
 
 	isDefault := len(configured) == 0
+	if isDefault {
+		if defIDs, dErr := s.store.GetDefaultMetadataChain(ctx); dErr == nil && len(defIDs) > 0 {
+			configured = make([]database.LibraryMetadataSource, 0, len(defIDs))
+			for idx, cid := range defIDs {
+				configured = append(configured, database.LibraryMetadataSource{
+					LibraryID: lib.ID,
+					SourceID:  cid,
+					Priority:  idx + 1,
+					Enabled:   true,
+				})
+			}
+		}
+	}
 	chain := make([]agentLibraryMetadataSourceDTO, 0, max(1, len(configured)))
 	hasReadySource := false
 
-	if isDefault {
+	if len(configured) == 0 {
 		ready := builtinBgm.Enabled && builtinBgm.Ready
 		if ready {
 			hasReadySource = true

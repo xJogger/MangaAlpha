@@ -31,8 +31,13 @@ var (
 )
 
 type ManagerOptions struct {
-	ProxyURLProvider  func(context.Context) string
-	ImportedCoversDir string
+	ProxyURLProvider   func(context.Context) string
+	ImportedCoversDir  string
+	SeriesThumbsDir    string
+	BookThumbsDir      string
+	BookCoversDir      string
+	BangumiCoversDir   string
+	LegacyBgmCoversDir string
 	// HTTPClient, when supplied, replaces the default SSRF-protected client.
 	HTTPClient *http.Client
 }
@@ -41,6 +46,7 @@ type Manager struct {
 	store          *database.Store
 	bangumi        *bangumi.Service
 	covers         *CoverService
+	dataDir        string
 	root           string
 	importedCovers string
 	importedMu     sync.Mutex
@@ -95,9 +101,24 @@ func NewManager(store *database.Store, bgm *bangumi.Service, covers *CoverServic
 	if opts.ImportedCoversDir == "" {
 		opts.ImportedCoversDir = filepath.Join(dataDir, "imported-covers")
 	}
+	if opts.SeriesThumbsDir == "" {
+		opts.SeriesThumbsDir = filepath.Join(dataDir, "thumbnails", "series")
+	}
+	if opts.BookThumbsDir == "" {
+		opts.BookThumbsDir = filepath.Join(dataDir, "book-thumbnails")
+	}
+	if opts.BookCoversDir == "" {
+		opts.BookCoversDir = filepath.Join(dataDir, "book-covers")
+	}
+	if opts.BangumiCoversDir == "" {
+		opts.BangumiCoversDir = filepath.Join(filepath.Dir(opts.SeriesThumbsDir), "bangumi")
+	}
+	if opts.LegacyBgmCoversDir == "" {
+		opts.LegacyBgmCoversDir = filepath.Join(dataDir, "bangumi")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
-		store: store, bangumi: bgm, covers: covers, root: root, importedCovers: opts.ImportedCoversDir, logger: logger, opts: opts,
+		store: store, bangumi: bgm, covers: covers, dataDir: dataDir, root: root, importedCovers: opts.ImportedCoversDir, logger: logger, opts: opts,
 		ctx: ctx, cancel: cancel, activeSync: make(map[string]bool), sourceSyncWork: make(map[string]sourceSyncWork),
 		sidecars: make(map[string]*SidecarStore), patching: make(map[string]chan struct{}), dictionaries: make(map[string]*TagDictionary),
 		mappings:            make(map[string][]MappingRecord),

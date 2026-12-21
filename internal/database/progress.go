@@ -1231,3 +1231,198 @@ ORDER BY _page.last_read_at DESC, _page.series_id ASC`
 	}
 	return out, total, rows.Err()
 }
+
+// BookReadProgressExportRow holds normalized reading progress for one book.
+type BookReadProgressExportRow struct {
+	BookID    string
+	Page      int
+	Completed bool
+	UpdatedAt string
+}
+
+// BookReadProgressesForUser loads reading progress rows for a specific user and
+// book ID slice using direct (user_id, book_id) primary-key lookups.
+func (s *Store) BookReadProgressesForUser(ctx context.Context, userID string, bookIDs []string) (map[string]BookReadProgressExportRow, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		userID = PrimaryAdminUserID
+	}
+	out := make(map[string]BookReadProgressExportRow)
+	if len(bookIDs) == 0 {
+		return out, nil
+	}
+	unique := cleanStringSliceCaseSensitive(bookIDs)
+	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, userID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := s.db.QueryContext(ctx, `
+SELECT book_id, COALESCE(page, 0), COALESCE(completed, 0), COALESCE(updated_at, '')
+FROM book_read_progress
+WHERE user_id=? AND book_id IN `+Placeholders(len(chunk)), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var row BookReadProgressExportRow
+			var completedInt int
+			if err := rows.Scan(&row.BookID, &row.Page, &completedInt, &row.UpdatedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			row.Completed = completedInt != 0
+			out[row.BookID] = row
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// BackfillBookReadProgressIfNewer restores reading progress from an offline metadata
+// source onto (userID, bookID) ONLY when the target has no existing progress/tombstone
+// or its updated_at timestamp is strictly older than exportedUpdatedAt.
+func (s *Store) BackfillBookReadProgressIfNewer(
+	ctx context.Context,
+	userID, bookID string,
+	page int,
+	completed bool,
+	exportedUpdatedAt string,
+) (bool, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		userID = PrimaryAdminUserID
+	}
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" {
+		return false, nil
+	}
+	if !completed && page <= 0 {
+		return false, nil
+	}
+
+	exportedTime := parseTime(strings.TrimSpace(exportedUpdatedAt))
+	hasExportedTime := !exportedTime.IsZero()
+	writeTime := exportedTime
+	if !hasExportedTime {
+		writeTime = time.Now().UTC()
+	}
+	writeTS := writeTime.UTC().Format(time.RFC3339Nano)
+
+	applied := false
+	err := s.writeBookProgress(ctx, "backfill book read progress", func(tx *sql.Tx) error {
+		var seriesID string
+		var pageCount int
+		if err := tx.QueryRowContext(ctx, `
+SELECT b.series_id, COALESCE(z.page_count, 0)
+FROM books b
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
+WHERE b.id=?`, bookID).Scan(&seriesID, &pageCount); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+
+		var existingUpdatedAt string
+		err := tx.QueryRowContext(ctx, `
+SELECT COALESCE(updated_at, '') FROM book_read_progress WHERE user_id=? AND book_id=?`,
+			userID, bookID).Scan(&existingUpdatedAt)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			if !hasExportedTime {
+				return nil
+			}
+			existingTime := parseTime(existingUpdatedAt)
+			if !existingTime.IsZero() && !existingTime.Before(exportedTime) {
+				return nil
+			}
+		}
+
+		var tombstoneAt string
+		err = tx.QueryRowContext(ctx, `
+SELECT COALESCE(deleted_at, '') FROM book_read_progress_tombstones WHERE user_id=? AND book_id=?`,
+			userID, bookID).Scan(&tombstoneAt)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			if !hasExportedTime {
+				return nil
+			}
+			deletedTime := parseTime(tombstoneAt)
+			if !deletedTime.IsZero() && !deletedTime.Before(exportedTime) {
+				return nil
+			}
+		}
+
+		var pageValue any
+		completedValue := completed
+		if page > 0 {
+			currentPage := page
+			if pageCount > 0 {
+				currentPage = min(currentPage, pageCount)
+				if currentPage == pageCount {
+					completedValue = true
+				}
+			}
+			pageValue = currentPage
+		} else if completedValue && pageCount > 0 {
+			pageValue = pageCount
+		}
+		completedInt := boolInt(completedValue)
+		var completedAt any
+		if completedValue {
+			completedAt = writeTS
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO book_read_progress(
+ user_id,book_id,series_id,completed,page,read_date,completed_at,updated_at
+) VALUES(?,?,?,?,?,?,?,?)
+ON CONFLICT(user_id,book_id) DO UPDATE SET
+ series_id=excluded.series_id,
+ completed=excluded.completed,
+ page=coalesce(excluded.page, book_read_progress.page),
+ read_date=excluded.read_date,
+ completed_at=excluded.completed_at,
+ updated_at=excluded.updated_at`,
+			userID, bookID, seriesID, completedInt, pageValue, writeTS, completedAt, writeTS); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO book_read_progress(
+ user_id,book_id,series_id,completed,page,read_date,completed_at,updated_at
+)
+SELECT ?,sb.id,sb.series_id,?,?,?,?,?
+FROM union_book_sources ubs
+JOIN books sb ON sb.id=ubs.source_book_id
+WHERE ubs.union_book_id=?
+ON CONFLICT(user_id,book_id) DO UPDATE SET
+ series_id=excluded.series_id,
+ completed=excluded.completed,
+ page=coalesce(excluded.page, book_read_progress.page),
+ read_date=excluded.read_date,
+ completed_at=excluded.completed_at,
+ updated_at=excluded.updated_at`,
+			userID, completedInt, pageValue, writeTS, completedAt, writeTS, bookID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+DELETE FROM book_read_progress_tombstones
+WHERE user_id=? AND (book_id=? OR book_id IN (SELECT source_book_id FROM union_book_sources WHERE union_book_id=?))`,
+			userID, bookID, bookID); err != nil {
+			return err
+		}
+		applied = true
+		return nil
+	})
+	return applied, err
+}

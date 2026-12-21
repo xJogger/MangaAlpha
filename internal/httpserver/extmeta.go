@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -113,6 +114,8 @@ func (s *Server) metadataRoutes(r chi.Router) {
 		r.Delete("/series/{seriesID}/metadata/bind", s.clearMetadataBinding)
 		r.Get("/metadata/sources/{sourceID}/entries/{entryID}/cover", s.metadataEntryCover)
 		r.Post("/metadata/mappings/export", s.exportCommunityMappings)
+		r.Post("/metadata/export-library-source", s.exportLibraryMetadataSource)
+		r.Post("/metadata/convert-library-source", s.convertLibraryMetadataSource)
 	})
 }
 
@@ -219,6 +222,14 @@ func (s *Server) metadataOverview(w http.ResponseWriter, r *http.Request) {
 		st.LibraryID = publicIDOr(libMap, st.LibraryID)
 		publicStates[pubLibID] = st
 	}
+	defaultChain, err := s.store.GetDefaultMetadataChain(ctx)
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	if defaultChain == nil {
+		defaultChain = []string{}
+	}
 	var archive bangumi.ArchiveStatus
 	if s.bangumi != nil {
 		archive = s.bangumi.ArchiveStatus()
@@ -228,7 +239,8 @@ func (s *Server) metadataOverview(w http.ResponseWriter, r *http.Request) {
 		"recommendedRepoUrl": extmeta.RecommendedRepoURL,
 		"libraryChainStates": publicStates, "archive": archive,
 		"repos": repos, "sources": s.metadata.SourceViews(ctx, sources), "libraryChains": publicChains,
-		"syncs": syncs, "activeSyncs": syncs, "scrapeRuns": s.publicExtMetaScrapeRuns(ctx, s.metadata.ScrapeRuns()),
+		"defaultChain": defaultChain,
+		"syncs":        syncs, "activeSyncs": syncs, "scrapeRuns": s.publicExtMetaScrapeRuns(ctx, s.metadata.ScrapeRuns()),
 		"onlineEnrich": online, "onlineEnrichStatus": online,
 	})
 }
@@ -937,4 +949,128 @@ func (s *Server) exportCommunityMappings(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Disposition", `attachment; filename="metadata-mappings.ndjson"`)
 	w.Header().Set("Content-Length", strconv.Itoa(len(export.NDJSON)))
 	_, _ = w.Write(export.NDJSON)
+}
+
+func (s *Server) exportLibraryMetadataSource(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		LibraryIDs             []string `json:"libraryIds"`
+		CoverMode              string   `json:"coverMode"`
+		IncludeReadingProgress bool     `json:"includeReadingProgress"`
+		SourceName             string   `json:"sourceName"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	ctx := r.Context()
+	coverMode, err := extmeta.NormalizeExportCoverMode(req.CoverMode)
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	if len(req.LibraryIDs) > 0 {
+		resolved, err := s.store.ResolveLibraryIDs(ctx, req.LibraryIDs)
+		if err != nil {
+			s.metadataError(w, err)
+			return
+		}
+		req.LibraryIDs = resolved
+	}
+
+	tmpDir := s.metadataUploadTempDir()
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	tmpFile, err := os.CreateTemp(tmpDir, metadataUploadTempPrefix+"export-*.sqlite")
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer func() {
+		_ = os.Remove(tmpPath)
+		_ = os.Remove(tmpPath + "-wal")
+		_ = os.Remove(tmpPath + "-shm")
+	}()
+
+	stats, err := s.metadata.ExportLibraryToSQLite(ctx, tmpPath, extmeta.LibraryExportOptions{
+		LibraryIDs:             req.LibraryIDs,
+		CoverMode:              coverMode,
+		IncludeReadingProgress: req.IncludeReadingProgress,
+		ProgressUserID:         database.UserIDFromContext(ctx),
+	})
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	defer f.Close()
+
+	filename := "mangaalpha-library-meta-" + time.Now().UTC().Format("20060102-150405") + ".sqlite"
+	w.Header().Set("Content-Type", "application/vnd.sqlite3")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("Content-Length", strconv.FormatInt(stats.FileSize, 10))
+	w.Header().Set("X-MangaAlpha-Series-Count", strconv.FormatInt(stats.SeriesCount, 10))
+	w.Header().Set("X-MangaAlpha-Book-Count", strconv.FormatInt(stats.BookCount, 10))
+	w.Header().Set("X-MangaAlpha-Cover-Count", strconv.FormatInt(stats.CoverCount, 10))
+	w.Header().Set("X-MangaAlpha-Progress-Count", strconv.FormatInt(stats.ProgressCount, 10))
+	_, _ = io.Copy(w, f)
+}
+
+func (s *Server) convertLibraryMetadataSource(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		LibraryIDs             []string `json:"libraryIds"`
+		CoverMode              string   `json:"coverMode"`
+		IncludeReadingProgress bool     `json:"includeReadingProgress"`
+		SourceName             string   `json:"sourceName"`
+		PinToTop               *bool    `json:"pinToTop"`
+		TargetLibraryIDs       []string `json:"targetLibraryIds"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	ctx := r.Context()
+	coverMode, err := extmeta.NormalizeExportCoverMode(req.CoverMode)
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	if len(req.LibraryIDs) > 0 {
+		resolved, err := s.store.ResolveLibraryIDs(ctx, req.LibraryIDs)
+		if err != nil {
+			s.metadataError(w, err)
+			return
+		}
+		req.LibraryIDs = resolved
+	}
+	if len(req.TargetLibraryIDs) > 0 {
+		resolved, err := s.store.ResolveLibraryIDs(ctx, req.TargetLibraryIDs)
+		if err != nil {
+			s.metadataError(w, err)
+			return
+		}
+		req.TargetLibraryIDs = resolved
+	}
+	pinToTop := true
+	if req.PinToTop != nil {
+		pinToTop = *req.PinToTop
+	}
+	res, err := s.metadata.ConvertLibraryToSource(ctx, extmeta.ConvertLibrarySourceOptions{
+		LibraryExportOptions: extmeta.LibraryExportOptions{
+			LibraryIDs:             req.LibraryIDs,
+			CoverMode:              coverMode,
+			IncludeReadingProgress: req.IncludeReadingProgress,
+			ProgressUserID:         database.UserIDFromContext(ctx),
+		},
+		SourceName:       req.SourceName,
+		PinToTop:         pinToTop,
+		TargetLibraryIDs: req.TargetLibraryIDs,
+	})
+	s.metadataResult(w, http.StatusCreated, res, err)
 }

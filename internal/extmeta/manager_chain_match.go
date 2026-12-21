@@ -32,6 +32,8 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 	var bangumiAmbiguous *bangumi.OfflineMatchOutcome
 	var embedded *EmbeddedMeta
 	readCached := false
+	var openMetaFileKeys []string
+	loadedOpenMetaFiles := false
 	anchorInChain := false
 	for rank, link := range chain {
 		if !link.Enabled {
@@ -87,8 +89,19 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 				matchTitles = append(slices.Clone(titles), name)
 				authors = append(slices.Clone(authors), komgaParsedAuthors(bookParsed)...)
 			}
+		} else if schema == SchemaMangaAlphaMetaV1 || schema == SchemaMangaAlphaMetaV2 {
+			if !loadedOpenMetaFiles {
+				loadedOpenMetaFiles = true
+				if bookNames, bErr := m.localSeriesBookNames(ctx, series.ID, 64); bErr == nil && len(bookNames) > 0 {
+					openMetaFileKeys = komgaFilenameKeys(bookNames...)
+				}
+			}
 		}
-		detail, err := m.matchSidecarWithRawDetailed(ctx, src.ID, matchTitles, authors, rawInputs, target.coverSHA1, embedded, komga)
+		var fileKeysForSource []string
+		if schema == SchemaMangaAlphaMetaV1 || schema == SchemaMangaAlphaMetaV2 {
+			fileKeysForSource = openMetaFileKeys
+		}
+		detail, err := m.matchSidecarWithHintsDetailed(ctx, src.ID, matchTitles, authors, rawInputs, fileKeysForSource, target.coverSHA1, embedded, komga)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -223,44 +236,100 @@ func (m *Manager) mappedOfflineEntry(ctx context.Context, series database.Series
 	return nil, nil
 }
 
+func (m *Manager) localSeriesBookNames(ctx context.Context, seriesID string, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 64
+	}
+	rows, err := m.store.DB().QueryContext(ctx, `
+SELECT name FROM books
+WHERE series_id=?
+ORDER BY effective_number_sort ASC, name COLLATE NOCASE ASC, id ASC
+LIMIT ?`, seriesID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0, min(limit, 16))
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(name) != "" {
+			out = append(out, name)
+		}
+	}
+	return out, rows.Err()
+}
+
+type matchedBookProgress struct {
+	BookID    string
+	Page      int
+	Completed bool
+	UpdatedAt string
+}
+
 func (m *Manager) applyOfflineHits(ctx context.Context, series database.Series, hits []offlineHit, replace bool, expectedSubjectID *int64) (database.ScrapedMetadata, database.SeriesMetadata, error) {
 	locals, err := m.localSeriesBooks(ctx, series.ID)
 	if err != nil {
 		return database.ScrapedMetadata{}, database.SeriesMetadata{}, err
 	}
-	m.importedMu.Lock()
-	defer m.importedMu.Unlock()
-	offlineIDs := make([]string, 0, len(hits))
-	for _, hit := range hits {
-		if hit.entry != nil && hit.sourceID != "" {
-			offlineIDs = append(offlineIDs, hit.sourceID)
+	var (
+		matchMeta database.ScrapedMetadata
+		saved     database.SeriesMetadata
+		progress  []matchedBookProgress
+	)
+	err = func() error {
+		m.importedMu.Lock()
+		defer m.importedMu.Unlock()
+		offlineIDs := make([]string, 0, len(hits))
+		for _, hit := range hits {
+			if hit.entry != nil && hit.sourceID != "" {
+				offlineIDs = append(offlineIDs, hit.sourceID)
+			}
+		}
+		if err := m.rlockWaitPatching(ctx, offlineIDs...); err != nil {
+			return err
+		}
+		defer m.mu.RUnlock()
+		match, created, prog, err := m.buildChainMatch(ctx, series, locals, hits, replace)
+		matchMeta = match.Metadata
+		progress = prog
+		if err != nil {
+			m.removeUnusedImportedCovers(ctx, created)
+			return err
+		}
+		match.ExpectedSubjectID = expectedSubjectID
+		var old []string
+		saved, old, err = m.store.ApplyMetadataChain(ctx, series, match)
+		if err == nil {
+			m.removeUnusedImportedCovers(ctx, old)
+		} else {
+			m.removeUnusedImportedCovers(ctx, created)
+		}
+		if err == nil {
+			saved, err = m.store.SeriesMetadataByID(ctx, series)
+		}
+		return err
+	}()
+	if err != nil {
+		return matchMeta, saved, err
+	}
+	if len(progress) > 0 {
+		userID := database.UserIDFromContext(ctx)
+		for _, item := range progress {
+			if _, pErr := m.store.BackfillBookReadProgressIfNewer(ctx, userID, item.BookID, item.Page, item.Completed, item.UpdatedAt); pErr != nil && m.logger != nil {
+				m.logger.Warn("backfill offline book reading progress failed", "bookId", item.BookID, "error", pErr)
+			}
 		}
 	}
-	if err := m.rlockWaitPatching(ctx, offlineIDs...); err != nil {
-		return database.ScrapedMetadata{}, database.SeriesMetadata{}, err
-	}
-	defer m.mu.RUnlock()
-	match, created, err := m.buildChainMatch(ctx, series, locals, hits, replace)
-	if err != nil {
-		m.removeUnusedImportedCovers(ctx, created)
-		return match.Metadata, database.SeriesMetadata{}, err
-	}
-	match.ExpectedSubjectID = expectedSubjectID
-	saved, old, err := m.store.ApplyMetadataChain(ctx, series, match)
-	if err == nil {
-		m.removeUnusedImportedCovers(ctx, old)
-	} else {
-		m.removeUnusedImportedCovers(ctx, created)
-	}
-	if err == nil {
-		saved, err = m.store.SeriesMetadataByID(ctx, series)
-	}
-	return match.Metadata, saved, err
+	return matchMeta, saved, nil
 }
 
-func (m *Manager) buildChainMatch(ctx context.Context, series database.Series, locals []localBookCandidate, hits []offlineHit, replace bool) (database.ChainSeriesMatch, []string, error) {
+func (m *Manager) buildChainMatch(ctx context.Context, series database.Series, locals []localBookCandidate, hits []offlineHit, replace bool) (database.ChainSeriesMatch, []string, []matchedBookProgress, error) {
 	match := database.ChainSeriesMatch{Replace: replace}
 	books := make(map[string]*database.ChainBookMatch, len(locals))
+	progressByBook := make(map[string]matchedBookProgress)
 	var created []string
 	var defaultTitle, defaultSort, defaultStatus, defaultTitleSource string
 	for _, hit := range hits {
@@ -281,13 +350,13 @@ func (m *Manager) buildChainMatch(ctx context.Context, series database.Series, l
 				match.Covers = append(match.Covers, seriesCandidate(series.ID, hit, entryID, database.CoverKindBangumi, meta.CoverURL))
 			}
 			if err := m.mergeBangumiBooks(ctx, series, locals, books, hit); err != nil {
-				return match, created, err
+				return match, created, nil, err
 			}
 		} else {
 			cover, aligned, refs, err := m.loadOfflineSourceMatch(ctx, hit, locals)
 			created = append(created, refs...)
 			if err != nil {
-				return match, created, err
+				return match, created, nil, err
 			}
 			if aligned.komga != nil {
 				ks := aligned.komga
@@ -320,6 +389,11 @@ func (m *Manager) buildChainMatch(ctx context.Context, series database.Series, l
 			for _, item := range aligned.books {
 				mergeChainBook(books, item)
 			}
+			for _, item := range aligned.progress {
+				if _, exists := progressByBook[item.BookID]; !exists {
+					progressByBook[item.BookID] = item
+				}
+			}
 		}
 		if meta.TitleFromGallery && match.Metadata.Title != "" && meta.Title != "" && meta.Title != match.Metadata.Title {
 			meta.AlternateTitles = mergeGalleryAliases(meta.AlternateTitles, []database.AlternateTitle{{Title: meta.Title}})
@@ -336,12 +410,16 @@ func (m *Manager) buildChainMatch(ctx context.Context, series database.Series, l
 		match.Metadata.TitleSort = defaultSort
 	}
 	match.Metadata.Status = firstNonEmpty(match.Metadata.Status, defaultStatus)
+	var progress []matchedBookProgress
 	for _, local := range locals {
 		if book := books[local.ID]; book != nil {
 			match.Books = append(match.Books, *book)
 		}
+		if prog, ok := progressByBook[local.ID]; ok {
+			progress = append(progress, prog)
+		}
 	}
-	return match, created, nil
+	return match, created, progress, nil
 }
 
 func sourceGeneration(src database.MetadataSource) string {
@@ -395,8 +473,9 @@ func mergeSeriesFields(dst *database.ScrapedMetadata, src database.ScrapedMetada
 }
 
 type alignedOfflineSource struct {
-	komga *KomgaSeriesEntry
-	books []database.ChainBookMatch
+	komga    *KomgaSeriesEntry
+	books    []database.ChainBookMatch
+	progress []matchedBookProgress
 }
 
 func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, locals []localBookCandidate) (database.SeriesCoverCandidate, alignedOfflineSource, []string, error) {
@@ -420,6 +499,7 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 	entry := hit.entry
 	seriesID := entry.EntryID
 	var remotes []remoteBookEntry
+	var openProgress []OpenBookProgress
 	saveCover := func(raw []byte) (string, error) {
 		ref, err := writeImportedCover(m.importedCovers, raw)
 		if err == nil {
@@ -507,6 +587,11 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 				Authors: authors, Tags: b.Tags, Links: copyLinks(b.Links, func(l OpenLink) database.Link { return database.Link(l) }),
 				CoverURL: b.CoverURL, HasCoverBlob: b.HasCoverBlob})
 		}
+		if progRows, pErr := ReadOpenBookProgress(ctx, tx, seriesID); pErr == nil {
+			openProgress = progRows
+		} else {
+			return cover, aligned, created, pErr
+		}
 	}
 	cover.CoverKind, cover.CoverRef = offlineCoverRef(cover.CoverRef, entry.CoverURL)
 	cover.NSFWKnown = !sidecar.checkpointedOnly
@@ -553,6 +638,27 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 			book.Covers = []database.BookCoverCandidate{{BookID: local.ID, SourceID: src.ID, SeriesEntryID: seriesID, EntryID: remote.EntryID, CoverKind: kind, CoverRef: ref, IsNSFW: entry.IsNSFW, NSFWKnown: !sidecar.checkpointedOnly, RankOrder: hit.rank, SourceGeneration: gen}}
 		}
 		aligned.books = append(aligned.books, book)
+	}
+	if len(openProgress) > 0 && len(locals) > 0 {
+		progRemotes := make([]remoteBookEntry, 0, len(openProgress))
+		for i, p := range openProgress {
+			key := firstNonEmpty(p.BookKey, p.BookName, strconv.Itoa(i))
+			progRemotes = append(progRemotes, remoteBookEntry{
+				EntryID:   key,
+				FileNames: []string{p.BookName, p.BookKey},
+				Number:    p.BookNumber,
+			})
+		}
+		for _, pair := range alignSeriesBooks(locals, progRemotes) {
+			local := locals[pair.localIdx]
+			p := openProgress[pair.remoteIdx]
+			aligned.progress = append(aligned.progress, matchedBookProgress{
+				BookID:    local.ID,
+				Page:      p.Page,
+				Completed: p.Completed,
+				UpdatedAt: p.UpdatedAt,
+			})
+		}
 	}
 	return cover, aligned, created, nil
 }

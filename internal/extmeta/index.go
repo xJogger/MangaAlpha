@@ -27,6 +27,8 @@ import (
 
 const sidecarBatchSize = 5000
 const komgaIndexVersion = "3"
+const openMetaIndexVersion = "2"
+const openMetaFileKey = 2
 const sidecarCJKIndexVersion = "2"
 
 var thumbSHA1Re = regexp.MustCompile(`(?:^|[/=_-])([0-9a-fA-F]{40})(?:$|[._/?&=-])`)
@@ -43,13 +45,14 @@ type SearchMatch struct {
 	Score     float64 `json:"score"`
 	MatchType string  `json:"matchType"`
 
-	tier          int
-	issueConflict bool
-	exactKey      bool
-	normTitle     string
-	normAlt       string
-	gallery       *galleryMatch
-	openMeta      *openMetaMatch
+	tier              int
+	issueConflict     bool
+	exactKey          bool
+	fileKeyMatchCount int
+	normTitle         string
+	normAlt           string
+	gallery           *galleryMatch
+	openMeta          *openMetaMatch
 }
 
 // ExtractThumbSHA1 extracts a 40-character lowercase SHA-1 hex digest from a cover URL
@@ -266,6 +269,9 @@ func buildSidecarFromMangaAlphaMetaV1(
 	upDB, sideDB *sql.DB,
 	onProgress func(int64),
 ) (int64, error) {
+	if _, err := sideDB.ExecContext(ctx, `INSERT INTO ext_meta(key, value) VALUES('open_meta_index_version', ?)`, openMetaIndexVersion); err != nil {
+		return 0, err
+	}
 	cols, err := tableColumns(ctx, upDB, "entries")
 	if err != nil {
 		return 0, err
@@ -276,6 +282,8 @@ func buildSidecarFromMangaAlphaMetaV1(
 	hasAuthors := cols["authors"]
 	hasAgeRating := cols["age_rating"]
 	hasSharingLabels := cols["sharing_labels_json"]
+	hasOrigName := cols["orig_name"]
+	hasAltTitles := cols["alt_titles_json"]
 
 	selTitleSort := "''"
 	if hasTitleSort {
@@ -293,12 +301,20 @@ func buildSidecarFromMangaAlphaMetaV1(
 	if hasSharingLabels {
 		selSharing = "COALESCE(sharing_labels_json,'')"
 	}
+	selOrigName := "''"
+	if hasOrigName {
+		selOrigName = "COALESCE(orig_name,'')"
+	}
+	selAltTitles := "''"
+	if hasAltTitles {
+		selAltTitles = "COALESCE(alt_titles_json,'')"
+	}
 	query := fmt.Sprintf(`
-SELECT rowid, COALESCE(id,''), COALESCE(title,''), COALESCE(title_alt,''), COALESCE(cover_url,''), COALESCE(category,''), COALESCE(is_nsfw,0), %s, %s, %s, %s
+SELECT rowid, COALESCE(id,''), COALESCE(title,''), COALESCE(title_alt,''), COALESCE(cover_url,''), COALESCE(category,''), COALESCE(is_nsfw,0), %s, %s, %s, %s, %s, %s
 FROM entries
 WHERE rowid > ?
 ORDER BY rowid ASC
-LIMIT ?`, selTitleSort, selAuthors, selAgeRating, selSharing)
+LIMIT ?`, selTitleSort, selAuthors, selAgeRating, selSharing, selOrigName, selAltTitles)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -312,9 +328,9 @@ LIMIT ?`, selTitleSort, selAuthors, selAgeRating, selSharing)
 		for rows.Next() {
 			var rid int64
 			var r sidecarRow
-			var titleSort, authorsRaw, sharingRaw string
+			var titleSort, authorsRaw, sharingRaw, origName, altTitlesRaw string
 			var ageRating sql.NullInt64
-			if err := rows.Scan(&rid, &r.entryID, &r.title, &r.titleAlt, &r.coverURL, &r.category, &r.isNSFW, &titleSort, &authorsRaw, &ageRating, &sharingRaw); err != nil {
+			if err := rows.Scan(&rid, &r.entryID, &r.title, &r.titleAlt, &r.coverURL, &r.category, &r.isNSFW, &titleSort, &authorsRaw, &ageRating, &sharingRaw, &origName, &altTitlesRaw); err != nil {
 				rows.Close()
 				return total, err
 			}
@@ -341,6 +357,16 @@ LIMIT ?`, selTitleSort, selAuthors, selAgeRating, selSharing)
 				r.extraKeys = append(r.extraKeys, ts)
 				r.ftsExtra = append(r.ftsExtra, ts)
 			}
+			if on := strings.TrimSpace(origName); on != "" {
+				r.extraKeys = append(r.extraKeys, on)
+				r.ftsExtra = append(r.ftsExtra, on)
+			}
+			for _, at := range parseOpenAlternateTitlesJSON(altTitlesRaw) {
+				if t := strings.TrimSpace(at.Title); t != "" {
+					r.extraKeys = append(r.extraKeys, t)
+					r.ftsExtra = append(r.ftsExtra, t)
+				}
+			}
 			if authors := parseFlexibleAuthorNames(authorsRaw); len(authors) > 0 {
 				r.ftsExtra = append(r.ftsExtra, authors...)
 			}
@@ -365,7 +391,119 @@ LIMIT ?`, selTitleSort, selAuthors, selAgeRating, selSharing)
 			break
 		}
 	}
+
+	// Stream optional upstream `books` table via rowid cursor pagination (zero OFFSET,
+	// no reliance on extra upstream indexes) and index non-generic distinctive volume
+	// filenames into ext_entry_keys with match_kind=openMetaFileKey so relocated series
+	// with renamed folders still match 100%.
+	tables, err := listSQLiteTables(ctx, upDB)
+	if err != nil {
+		return total, err
+	}
+	if tables["books"] {
+		if err := indexOpenMetaBookFileKeys(ctx, upDB, sideDB); err != nil {
+			return total, err
+		}
+	}
 	return total, nil
+}
+
+func indexOpenMetaBookFileKeys(ctx context.Context, upDB, sideDB *sql.DB) error {
+	bookCols, err := tableColumns(ctx, upDB, "books")
+	if err != nil {
+		return err
+	}
+	if !bookCols["series_entry_id"] || (!bookCols["file_name"] && !bookCols["book_key"]) {
+		return nil
+	}
+	selFileName := "''"
+	if bookCols["file_name"] {
+		selFileName = "COALESCE(file_name,'')"
+	}
+	selBookKey := "''"
+	if bookCols["book_key"] {
+		selBookKey = "COALESCE(book_key,'')"
+	}
+	bookQuery := fmt.Sprintf(`
+SELECT rowid, COALESCE(series_entry_id,''), %s, %s
+FROM books
+WHERE rowid > ?
+ORDER BY rowid ASC
+LIMIT ?`, selFileName, selBookKey)
+
+	type fileKeyRow struct {
+		entryID string
+		normKey string
+	}
+	var lastBookRowID int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rows, err := upDB.QueryContext(ctx, bookQuery, lastBookRowID, sidecarBatchSize)
+		if err != nil {
+			return err
+		}
+		seen := make(map[string]struct{})
+		batch := make([]fileKeyRow, 0, sidecarBatchSize)
+		rowCount := 0
+		for rows.Next() {
+			var rid int64
+			var entryID, fileName, bookKey string
+			if err := rows.Scan(&rid, &entryID, &fileName, &bookKey); err != nil {
+				rows.Close()
+				return err
+			}
+			lastBookRowID = rid
+			rowCount++
+			entryID = strings.TrimSpace(entryID)
+			if entryID == "" {
+				continue
+			}
+			for _, key := range komgaFilenameKeys(fileName, bookKey) {
+				dedupeKey := entryID + "\x00" + key
+				if _, dup := seen[dedupeKey]; dup {
+					continue
+				}
+				seen[dedupeKey] = struct{}{}
+				batch = append(batch, fileKeyRow{entryID: entryID, normKey: key})
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if len(batch) > 0 {
+			tx, err := sideDB.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			stmt, err := tx.PrepareContext(ctx, `INSERT INTO ext_entry_keys(entry_id, norm_key, match_kind) VALUES(?,?,?)`)
+			if err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			for _, item := range batch {
+				if _, err := stmt.ExecContext(ctx, item.entryID, item.normKey, openMetaFileKey); err != nil {
+					_ = stmt.Close()
+					_ = tx.Rollback()
+					return err
+				}
+			}
+			if err := stmt.Close(); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+		}
+		if rowCount < sidecarBatchSize {
+			break
+		}
+	}
+	return nil
 }
 
 func komgaPathTail(rawURL string) string {
@@ -706,9 +844,11 @@ type SidecarStore struct {
 	sidecarDB           *sql.DB
 	upstreamDB          *sql.DB
 	hasKeysTable        bool
+	hasKeysMatchKind    bool
 	hasGalleryTagTables bool
 	checkpointedOnly    bool
 	komgaVersion        string
+	openMetaVersion     string
 	cjkVersion          string
 	entryCount          int64
 	ftsQueryCount       atomic.Int64
@@ -755,15 +895,22 @@ func OpenSidecarStore(sourceID, upstreamDBPath, sidecarPath, schema string) (*Si
 
 	tables, _ := listSQLiteTables(context.Background(), sideDB)
 	hasKeysTable := tables["ext_entry_keys"]
+	hasKeysMatchKind := false
 	if hasKeysTable {
 		var hasKeyRow int
 		if err := sideDB.QueryRow(`SELECT 1 FROM ext_entry_keys LIMIT 1`).Scan(&hasKeyRow); err != nil {
 			hasKeysTable = false
+		} else if keyCols, colErr := tableColumns(context.Background(), sideDB, "ext_entry_keys"); colErr == nil {
+			hasKeysMatchKind = keyCols["match_kind"]
 		}
 	}
 	komgaVersion := "1"
 	if storedSchema == SchemaKomgaSQLiteV1 {
 		_ = sideDB.QueryRow(`SELECT value FROM ext_meta WHERE key='komga_index_version'`).Scan(&komgaVersion)
+	}
+	openMetaVersion := "1"
+	if storedSchema == SchemaMangaAlphaMetaV1 || storedSchema == SchemaMangaAlphaMetaV2 {
+		_ = sideDB.QueryRow(`SELECT value FROM ext_meta WHERE key='open_meta_index_version'`).Scan(&openMetaVersion)
 	}
 	var cjkVersion string
 	_ = sideDB.QueryRow(`SELECT value FROM ext_meta WHERE key='cjk_index_version'`).Scan(&cjkVersion)
@@ -781,9 +928,11 @@ func OpenSidecarStore(sourceID, upstreamDBPath, sidecarPath, schema string) (*Si
 		sidecarDB:           sideDB,
 		upstreamDB:          upDB,
 		hasKeysTable:        hasKeysTable,
+		hasKeysMatchKind:    hasKeysMatchKind,
 		hasGalleryTagTables: hasGalleryTagTables,
 		checkpointedOnly:    checkpointedOnly,
 		komgaVersion:        komgaVersion,
+		openMetaVersion:     openMetaVersion,
 		cjkVersion:          cjkVersion,
 		entryCount:          entryCount,
 	}, nil
@@ -797,6 +946,14 @@ func (s *SidecarStore) Schema() string {
 // KomgaIndexVersion returns the stored index version. Unversioned Komga indexes are v1.
 func (s *SidecarStore) KomgaIndexVersion() string {
 	return s.komgaVersion
+}
+
+// OpenMetaIndexVersion returns the stored open-meta sidecar index version.
+func (s *SidecarStore) OpenMetaIndexVersion() string {
+	if s == nil {
+		return ""
+	}
+	return s.openMetaVersion
 }
 
 // CJKIndexVersion returns the stored CJK/Unicode normalization index version.
@@ -891,6 +1048,7 @@ func (s *SidecarStore) searchWithHints(ctx context.Context, titles, authors []st
 type sidecarSearchOptions struct {
 	autoMatch    bool
 	requireCover bool
+	fileNameKeys []string
 }
 
 func (s *SidecarStore) searchWithPlan(ctx context.Context, titles, authors, explicitRawInputs []string, limit int) ([]SearchMatch, error) {
@@ -926,6 +1084,14 @@ func (s *SidecarStore) searchWithPlanOpts(ctx context.Context, titles, authors, 
 			if nk := cjk.ExactTitleKey(query); nk != "" && plan.exactRawKeys[nk] {
 				exactRawTruncated = true
 			}
+		}
+	}
+
+	// Phase 1b: For open-meta sidecars (mangaalpha_meta_v1/v2), recall entries via
+	// indexed distinctive single-volume filename keys (match_kind=openMetaFileKey).
+	if openMeta && len(opts.fileNameKeys) > 0 && s.hasKeysTable && s.hasKeysMatchKind {
+		if err := s.recallOpenMetaFileKeys(ctx, opts.fileNameKeys, limit, plan, candidates); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1081,17 +1247,112 @@ func (s *SidecarStore) addRecallCandidate(
 	}
 	if prev, ok := candidates[entryID]; ok {
 		mergedExactKey := prev.exactKey || exactKey
+		mergedFileCount := max(prev.fileKeyMatchCount, cand.fileKeyMatchCount)
 		if tier < prev.tier || (tier == prev.tier && (score < prev.Score || (score == prev.Score && matchType >= prev.MatchType))) {
-			if mergedExactKey != prev.exactKey {
+			if mergedExactKey != prev.exactKey || mergedFileCount != prev.fileKeyMatchCount {
 				prev.exactKey = mergedExactKey
+				prev.fileKeyMatchCount = mergedFileCount
 				candidates[entryID] = prev
 			}
 			return cand
 		}
 		cand.exactKey = mergedExactKey
+		cand.fileKeyMatchCount = mergedFileCount
 	}
 	candidates[entryID] = cand
 	return cand
+}
+
+func (s *SidecarStore) recallOpenMetaFileKeys(
+	ctx context.Context,
+	fileNameKeys []string,
+	limit int,
+	plan sidecarSearchPlan,
+	candidates map[string]SearchMatch,
+) error {
+	if len(fileNameKeys) == 0 || !s.hasKeysTable || !s.hasKeysMatchKind {
+		return nil
+	}
+	if len(fileNameKeys) > 64 {
+		fileNameKeys = fileNameKeys[:64]
+	}
+	keysJSON, err := json.Marshal(fileNameKeys)
+	if err != nil {
+		return err
+	}
+	rowLimit := max(limit*8, 120)
+	rows, err := s.sidecarDB.QueryContext(ctx, `
+SELECT k.entry_id, k.norm_key, e.raw_title, e.thumb_sha1, e.category, e.is_nsfw, e.norm_title, e.norm_alt
+FROM ext_entry_keys k
+JOIN ext_entries e ON e.entry_id = k.entry_id
+WHERE k.norm_key IN (SELECT value FROM json_each(?)) AND k.match_kind = ?
+LIMIT ?`, string(keysJSON), openMetaFileKey, rowLimit)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	type hitMeta struct {
+		rawTitle, sha1, cat, nt, na string
+		nsfw                        int
+		keys                        map[string]struct{}
+	}
+	byEntry := make(map[string]*hitMeta)
+	for rows.Next() {
+		var eid, normKey, rawTitle, sha1, cat, nt, na string
+		var nsfw int
+		if err := rows.Scan(&eid, &normKey, &rawTitle, &sha1, &cat, &nsfw, &nt, &na); err != nil {
+			return err
+		}
+		item := byEntry[eid]
+		if item == nil {
+			item = &hitMeta{
+				rawTitle: rawTitle, sha1: sha1, cat: cat, nt: nt, na: na, nsfw: nsfw,
+				keys: make(map[string]struct{}, 4),
+			}
+			byEntry[eid] = item
+		}
+		item.keys[normKey] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for eid, item := range byEntry {
+		count := len(item.keys)
+		score := 0.98
+		if count >= 2 {
+			score = 0.99
+		}
+		cand := SearchMatch{
+			SourceID:          s.sourceID,
+			EntryID:           eid,
+			Title:             item.rawTitle,
+			Category:          item.cat,
+			ThumbSHA1:         item.sha1,
+			IsNSFW:            item.nsfw != 0,
+			Score:             score,
+			MatchType:         "file_key",
+			tier:              matchTierCoreExact,
+			exactKey:          true,
+			fileKeyMatchCount: count,
+			normTitle:         item.nt,
+			normAlt:           item.na,
+		}
+		if prev, ok := candidates[eid]; ok {
+			prev.fileKeyMatchCount = max(prev.fileKeyMatchCount, count)
+			prev.exactKey = true
+			if prev.tier < cand.tier {
+				prev.tier = cand.tier
+			}
+			if prev.Score < cand.Score {
+				prev.Score = cand.Score
+			}
+			candidates[eid] = prev
+		} else {
+			candidates[eid] = cand
+		}
+	}
+	return nil
 }
 
 func (s *SidecarStore) recallTitleExact(
@@ -1143,14 +1404,27 @@ LIMIT ?`, normQ, normQ, exactLimit)
 	}
 
 	if s.hasKeysTable {
-		keyRows, err := s.sidecarDB.QueryContext(ctx, `
+		var (
+			keyRows *sql.Rows
+			keyErr  error
+		)
+		if s.hasKeysMatchKind {
+			keyRows, keyErr = s.sidecarDB.QueryContext(ctx, `
+SELECT DISTINCT e.entry_id, e.raw_title, e.thumb_sha1, e.category, e.is_nsfw, e.norm_title, e.norm_alt
+FROM ext_entry_keys k
+JOIN ext_entries e ON e.entry_id = k.entry_id
+WHERE k.norm_key = ? AND k.match_kind <> ?
+LIMIT ?`, normQ, openMetaFileKey, exactLimit)
+		} else {
+			keyRows, keyErr = s.sidecarDB.QueryContext(ctx, `
 SELECT DISTINCT e.entry_id, e.raw_title, e.thumb_sha1, e.category, e.is_nsfw, e.norm_title, e.norm_alt
 FROM ext_entry_keys k
 JOIN ext_entries e ON e.entry_id = k.entry_id
 WHERE k.norm_key = ?
 LIMIT ?`, normQ, exactLimit)
-		if err != nil {
-			return nil, false, err
+		}
+		if keyErr != nil {
+			return nil, false, keyErr
 		}
 		keyCount := 0
 		for keyRows.Next() {

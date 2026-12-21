@@ -461,12 +461,12 @@ func getMangaAlphaMetaV1Entry(ctx context.Context, db sqliteQueryer, sourceID, e
 		isNSFW, updatedAt                                                                sql.NullInt64
 		status, titleSort, publisher, language, releaseDate, readingDir                  sql.NullString
 		totalBookCount, ageRating                                                        sql.NullInt64
-		linksJSON, sharingJSON                                                           sql.NullString
+		linksJSON, sharingJSON, origName, altTitlesJSON, genresJSON                      sql.NullString
 		hasCoverBlobInt                                                                  int
 	)
 
-	selectExprs := make([]string, 0, 24)
-	scanDests := make([]any, 0, 24)
+	selectExprs := make([]string, 0, 28)
+	scanDests := make([]any, 0, 28)
 	addCol := func(col string, expr string, dest any) {
 		if cols[col] {
 			selectExprs = append(selectExprs, expr)
@@ -498,6 +498,9 @@ func getMangaAlphaMetaV1Entry(ctx context.Context, db sqliteQueryer, sourceID, e
 	addCol("reading_direction", "reading_direction", &readingDir)
 	addCol("links_json", "links_json", &linksJSON)
 	addCol("sharing_labels_json", "sharing_labels_json", &sharingJSON)
+	addCol("orig_name", "orig_name", &origName)
+	addCol("alt_titles_json", "alt_titles_json", &altTitlesJSON)
+	addCol("genres_json", "genres_json", &genresJSON)
 	if cols["cover_blob"] {
 		selectExprs = append(selectExprs, "(cover_blob IS NOT NULL AND length(cover_blob) > 0)")
 		scanDests = append(scanDests, &hasCoverBlobInt)
@@ -516,12 +519,22 @@ func getMangaAlphaMetaV1Entry(ctx context.Context, db sqliteQueryer, sourceID, e
 		return nil, err
 	}
 
+	parsedAuthors := parseOpenAuthorsJSON(authorsRaw.String)
+	authorNames := make([]string, 0, len(parsedAuthors))
+	for _, a := range parsedAuthors {
+		authorNames = append(authorNames, a.Name)
+	}
+	authorNames = dedupeStrings(authorNames)
+	if len(authorNames) == 0 {
+		authorNames = parseStringListField(authorsRaw.String)
+	}
+
 	entry := &Entry{
 		SourceID:         sourceID,
 		EntryID:          strings.TrimSpace(id.String),
 		Title:            strings.TrimSpace(title.String),
 		TitleAlt:         strings.TrimSpace(titleAlt.String),
-		Authors:          parseStringListField(authorsRaw.String),
+		Authors:          authorNames,
 		Category:         strings.TrimSpace(category.String),
 		Tags:             parseStringListField(tagsRaw.String),
 		Summary:          strings.TrimSpace(summary.String),
@@ -574,6 +587,28 @@ func getMangaAlphaMetaV1Entry(ctx context.Context, db sqliteQueryer, sourceID, e
 				}
 			}
 		}
+	}
+	ensureRawFields := func() map[string]any {
+		if entry.RawFields == nil {
+			entry.RawFields = make(map[string]any)
+		}
+		return entry.RawFields
+	}
+	if len(parsedAuthors) > 0 {
+		detailed := make([]KomgaAuthor, 0, len(parsedAuthors))
+		for _, a := range parsedAuthors {
+			detailed = append(detailed, KomgaAuthor{Name: a.Name, Role: a.Role})
+		}
+		ensureRawFields()["detailedAuthors"] = detailed
+	}
+	if orig := strings.TrimSpace(origName.String); orig != "" {
+		ensureRawFields()["origName"] = orig
+	}
+	if alts := parseOpenAlternateTitlesJSON(altTitlesJSON.String); len(alts) > 0 {
+		ensureRawFields()["alternateTitles"] = alts
+	}
+	if genres := parseStringListField(genresJSON.String); len(genres) > 0 {
+		ensureRawFields()["genres"] = genres
 	}
 	return entry, nil
 }
@@ -941,4 +976,134 @@ func dedupeStrings(items []string) []string {
 		out = append(out, trimmed)
 	}
 	return out
+}
+
+// OpenBookProgress represents a single reading-progress row stored in the optional
+// `book_progress` table of a mangaalpha_meta_v2 export database (self-migration mode).
+type OpenBookProgress struct {
+	EntryID    string
+	BookKey    string
+	BookName   string
+	BookNumber string
+	Page       int
+	Completed  bool
+	UpdatedAt  string
+}
+
+// ReadOpenBookProgress reads exported reading progress records for seriesEntryID
+// from an optional `book_progress` table in a mangaalpha_meta_v1 / mangaalpha_meta_v2 DB.
+// Returns (nil, nil) when the table does not exist (e.g. share-mode exports).
+func ReadOpenBookProgress(ctx context.Context, db sqliteQueryer, seriesEntryID string) ([]OpenBookProgress, error) {
+	if db == nil {
+		return nil, nil
+	}
+	seriesEntryID = strings.TrimSpace(seriesEntryID)
+	if seriesEntryID == "" {
+		return nil, nil
+	}
+	tables, err := listSQLiteTables(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if !tables["book_progress"] {
+		return nil, nil
+	}
+	cols, err := tableColumns(ctx, db, "book_progress")
+	if err != nil {
+		return nil, err
+	}
+	if !cols["entry_id"] {
+		return nil, nil
+	}
+	colStr := func(name string) string {
+		if cols[name] {
+			return "COALESCE(" + name + ", '')"
+		}
+		return "''"
+	}
+	colInt := func(name string) string {
+		if cols[name] {
+			return "COALESCE(" + name + ", 0)"
+		}
+		return "0"
+	}
+	query := fmt.Sprintf(`
+SELECT %s, %s, %s, %s, %s, %s, %s
+FROM book_progress
+WHERE entry_id = ?
+ORDER BY rowid ASC`,
+		colStr("entry_id"),
+		colStr("book_key"),
+		colStr("book_name"),
+		colStr("book_number"),
+		colInt("page"),
+		colInt("completed"),
+		colStr("updated_at"),
+	)
+	rows, err := db.QueryContext(ctx, query, seriesEntryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []OpenBookProgress
+	for rows.Next() {
+		var item OpenBookProgress
+		var completedInt int
+		if err := rows.Scan(
+			&item.EntryID, &item.BookKey, &item.BookName, &item.BookNumber,
+			&item.Page, &completedInt, &item.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		item.EntryID = strings.TrimSpace(item.EntryID)
+		item.BookKey = strings.TrimSpace(item.BookKey)
+		item.BookName = strings.TrimSpace(item.BookName)
+		item.BookNumber = strings.TrimSpace(item.BookNumber)
+		item.UpdatedAt = strings.TrimSpace(item.UpdatedAt)
+		item.Completed = completedInt != 0
+		if item.Completed || item.Page > 0 {
+			out = append(out, item)
+		}
+	}
+	return out, rows.Err()
+}
+
+func parseOpenAlternateTitlesJSON(raw string) []KomgaAlternateTitle {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if strings.HasPrefix(raw, "[") {
+		var objs []KomgaAlternateTitle
+		if json.Unmarshal([]byte(raw), &objs) == nil {
+			out := make([]KomgaAlternateTitle, 0, len(objs))
+			seen := make(map[string]struct{}, len(objs))
+			for _, o := range objs {
+				t := strings.TrimSpace(o.Title)
+				if t == "" {
+					continue
+				}
+				lbl := strings.TrimSpace(o.Label)
+				k := strings.ToLower(lbl) + "\x00" + strings.ToLower(t)
+				if _, dup := seen[k]; dup {
+					continue
+				}
+				seen[k] = struct{}{}
+				out = append(out, KomgaAlternateTitle{Label: lbl, Title: t})
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+		var strs []string
+		if json.Unmarshal([]byte(raw), &strs) == nil {
+			out := make([]KomgaAlternateTitle, 0, len(strs))
+			for _, s := range dedupeStrings(strs) {
+				out = append(out, KomgaAlternateTitle{Title: s})
+			}
+			return out
+		}
+	}
+	return nil
 }

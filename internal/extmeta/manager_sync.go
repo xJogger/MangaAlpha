@@ -434,8 +434,14 @@ func needsKomgaIndexUpgrade(sidecar *SidecarStore) bool {
 	return sidecar != nil && sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != komgaIndexVersion
 }
 
+func needsOpenMetaIndexUpgrade(sidecar *SidecarStore) bool {
+	return sidecar != nil &&
+		(sidecar.Schema() == SchemaMangaAlphaMetaV1 || sidecar.Schema() == SchemaMangaAlphaMetaV2) &&
+		sidecar.OpenMetaIndexVersion() != openMetaIndexVersion
+}
+
 func needsSidecarIndexUpgrade(sidecar *SidecarStore) bool {
-	return needsKomgaIndexUpgrade(sidecar) || (sidecar != nil && sidecar.CJKIndexVersion() != sidecarCJKIndexVersion)
+	return needsKomgaIndexUpgrade(sidecar) || needsOpenMetaIndexUpgrade(sidecar) || (sidecar != nil && sidecar.CJKIndexVersion() != sidecarCJKIndexVersion)
 }
 
 // Startup can rebuild an index from the last published upstream without network

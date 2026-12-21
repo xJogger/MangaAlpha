@@ -49,19 +49,20 @@ func (p sidecarSearchPlan) isChapterInMagazine() bool {
 }
 
 type openMetaMatch struct {
-	cores           []string
-	authors         []string
-	issues          []bangumi.MagazineIssue
-	tier            int
-	exactRaw        bool
-	issueMatched    bool
-	issueConflict   bool
-	authorMatched   bool
-	authorConflict  bool
-	modifierMatched int
-	modifierExtra   int
-	rating          float64
-	hasCover        bool
+	cores             []string
+	authors           []string
+	issues            []bangumi.MagazineIssue
+	tier              int
+	exactRaw          bool
+	issueMatched      bool
+	issueConflict     bool
+	authorMatched     bool
+	authorConflict    bool
+	fileKeyMatchCount int
+	modifierMatched   int
+	modifierExtra     int
+	rating            float64
+	hasCover          bool
 }
 
 var (
@@ -662,11 +663,13 @@ func compareModifiers(queryMods, candMods map[string]struct{}) (matched, extra i
 
 func (s *SidecarStore) scoreOpenMetaMatches(ctx context.Context, hits map[string]SearchMatch, plan sidecarSearchPlan) error {
 	type openRow struct {
-		title    string
-		titleAlt string
-		authors  []string
-		rating   float64
-		hasCover bool
+		title     string
+		titleAlt  string
+		origName  string
+		altTitles []string
+		authors   []string
+		rating    float64
+		hasCover  bool
 	}
 	loaded := make(map[string]openRow, len(hits))
 	if s.upstreamDB != nil && len(hits) > 0 {
@@ -690,6 +693,14 @@ func (s *SidecarStore) scoreOpenMetaMatches(ctx context.Context, hits map[string
 		if cols["title_alt"] {
 			selAlt = "COALESCE(title_alt,'')"
 		}
+		selOrig := "''"
+		if cols["orig_name"] {
+			selOrig = "COALESCE(orig_name,'')"
+		}
+		selAltJSON := "''"
+		if cols["alt_titles_json"] {
+			selAltJSON = "COALESCE(alt_titles_json,'')"
+		}
 		selAuthors := "''"
 		if cols["authors"] {
 			selAuthors = "COALESCE(authors,'')"
@@ -707,7 +718,7 @@ func (s *SidecarStore) scoreOpenMetaMatches(ctx context.Context, hits map[string
 		case cols["cover_blob"]:
 			selCover = "(cover_blob IS NOT NULL AND length(cover_blob) > 0)"
 		}
-		query := "SELECT COALESCE(id,''), " + selTitle + ", " + selAlt + ", " + selAuthors + ", " + selRating + ", " + selCover +
+		query := "SELECT COALESCE(id,''), " + selTitle + ", " + selAlt + ", " + selOrig + ", " + selAltJSON + ", " + selAuthors + ", " + selRating + ", " + selCover +
 			" FROM entries WHERE id IN (SELECT value FROM json_each(?))"
 		rows, err := s.upstreamDB.QueryContext(ctx, query, string(batch))
 		if err != nil {
@@ -715,18 +726,26 @@ func (s *SidecarStore) scoreOpenMetaMatches(ctx context.Context, hits map[string
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var id, title, titleAlt, authorsRaw string
+			var id, title, titleAlt, origName, altTitlesRaw, authorsRaw string
 			var rating float64
 			var hasCover bool
-			if err := rows.Scan(&id, &title, &titleAlt, &authorsRaw, &rating, &hasCover); err != nil {
+			if err := rows.Scan(&id, &title, &titleAlt, &origName, &altTitlesRaw, &authorsRaw, &rating, &hasCover); err != nil {
 				return err
 			}
+			var altList []string
+			for _, at := range parseOpenAlternateTitlesJSON(altTitlesRaw) {
+				if t := strings.TrimSpace(at.Title); t != "" {
+					altList = append(altList, t)
+				}
+			}
 			loaded[id] = openRow{
-				title:    title,
-				titleAlt: titleAlt,
-				authors:  parseFlexibleAuthorNames(authorsRaw),
-				rating:   rating,
-				hasCover: hasCover,
+				title:     title,
+				titleAlt:  titleAlt,
+				origName:  origName,
+				altTitles: altList,
+				authors:   parseFlexibleAuthorNames(authorsRaw),
+				rating:    rating,
+				hasCover:  hasCover,
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -742,10 +761,20 @@ func (s *SidecarStore) scoreOpenMetaMatches(ctx context.Context, hits map[string
 		var om openMetaMatch
 		om.rating = row.rating
 		om.hasCover = row.hasCover || hit.CoverURL != ""
+		om.fileKeyMatchCount = hit.fileKeyMatchCount
 
 		core, titleAuthors := parseGalleryTitle(row.title)
 		altCore, altAuthors := parseGalleryTitle(row.titleAlt)
-		om.cores = collectCoreKeys(firstNonEmpty(core, row.title), firstNonEmpty(altCore, row.titleAlt))
+		coreInputs := []string{firstNonEmpty(core, row.title), firstNonEmpty(altCore, row.titleAlt)}
+		if row.origName != "" {
+			origCore, _ := parseGalleryTitle(row.origName)
+			coreInputs = append(coreInputs, firstNonEmpty(origCore, row.origName))
+		}
+		for _, alt := range row.altTitles {
+			ac, _ := parseGalleryTitle(alt)
+			coreInputs = append(coreInputs, firstNonEmpty(ac, alt))
+		}
+		om.cores = collectCoreKeys(coreInputs...)
 		om.issues = collectMagazineIssues(row.title, row.titleAlt)
 		om.issueMatched, om.issueConflict = evaluateIssueRelation(plan.queryIssue, plan.hasQueryIssue, om.issues)
 
@@ -760,7 +789,27 @@ func (s *SidecarStore) scoreOpenMetaMatches(ctx context.Context, hits map[string
 
 		rawTitleKey := firstNonEmpty(cjk.ExactTitleKey(row.title), hit.normTitle)
 		rawAltKey := firstNonEmpty(cjk.ExactTitleKey(row.titleAlt), hit.normAlt)
-		om.exactRaw = !om.issueConflict && ((rawTitleKey != "" && plan.exactRawKeys[rawTitleKey]) || (rawAltKey != "" && plan.exactRawKeys[rawAltKey]))
+		rawOrigKey := cjk.ExactTitleKey(row.origName)
+		exactRawHit := (rawTitleKey != "" && plan.exactRawKeys[rawTitleKey]) ||
+			(rawAltKey != "" && plan.exactRawKeys[rawAltKey]) ||
+			(rawOrigKey != "" && plan.exactRawKeys[rawOrigKey])
+		if !exactRawHit {
+			for _, alt := range row.altTitles {
+				if ak := cjk.ExactTitleKey(alt); ak != "" && plan.exactRawKeys[ak] {
+					exactRawHit = true
+					break
+				}
+			}
+		}
+		om.exactRaw = !om.issueConflict && exactRawHit
+
+		sharesCore := sharesKey(plan.queryCoreKeys, om.cores)
+		// When a series folder was renamed after relocation, its distinctive volume
+		// filenames still identify the exact entry; do not let renamed folder tokens
+		// trigger a false author conflict against the volume filename match.
+		if om.fileKeyMatchCount > 0 && !sharesCore {
+			om.authorConflict = false
+		}
 
 		switch {
 		case om.issueConflict:
@@ -775,7 +824,14 @@ func (s *SidecarStore) scoreOpenMetaMatches(ctx context.Context, hits map[string
 			om.tier = matchTierExactRaw
 			hit.Score = 1.0
 			hit.MatchType = "exact"
-		case sharesKey(plan.queryCoreKeys, om.cores):
+		case om.fileKeyMatchCount > 0:
+			om.tier = matchTierCoreExact
+			hit.Score = 0.98
+			if om.fileKeyMatchCount >= 2 || om.authorMatched || sharesCore {
+				hit.Score = 0.99
+			}
+			hit.MatchType = "file_key"
+		case sharesCore:
 			switch {
 			case om.authorMatched:
 				hit.Score = 0.99
@@ -848,6 +904,11 @@ func bestFuzzyScore(plan sidecarSearchPlan, rawTitleKey, rawAltKey string, candC
 
 func compareOpenMetaVersions(a, b *openMetaMatch) int {
 	switch {
+	case a.fileKeyMatchCount != b.fileKeyMatchCount:
+		if a.fileKeyMatchCount > b.fileKeyMatchCount {
+			return -1
+		}
+		return 1
 	case a.authorConflict != b.authorConflict:
 		if !a.authorConflict {
 			return -1

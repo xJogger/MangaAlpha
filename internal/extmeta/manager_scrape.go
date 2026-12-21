@@ -66,6 +66,7 @@ type scrapePlan struct {
 	bangumiDisabled bool
 	sources         map[string]database.MetadataSource
 	chains          map[string][]database.LibraryMetadataSource
+	defaultChain    []database.LibraryMetadataSource
 	mappings        *MappingIndex
 	readySidecars   map[string]string
 	dictionaries    map[string]*TagDictionary
@@ -76,6 +77,9 @@ type scrapePlan struct {
 func (p scrapePlan) chain(libraryID string) []database.LibraryMetadataSource {
 	if chain := p.chains[libraryID]; len(chain) > 0 {
 		return chain
+	}
+	if len(p.defaultChain) > 0 {
+		return p.defaultChain
 	}
 	return []database.LibraryMetadataSource{{SourceID: TargetSourceBangumi, Enabled: true}}
 }
@@ -301,7 +305,8 @@ VALUES(?,nullif(?,''),?,?,?,'running',?,?)`, run.ID, libraryID, idsJSON, storedM
 		run.StartedAt, run.StartedAt); err != nil {
 		return ScrapeRun{}, err
 	}
-	jobCtx, cancel := context.WithCancel(m.ctx)
+	callerUserID := database.UserIDFromContext(ctx)
+	jobCtx, cancel := context.WithCancel(database.WithUserID(m.ctx, callerUserID))
 	waitIngest := m.preemptIngestScrapeLocked()
 	m.scrapeCancel = cancel
 	m.scrapeFlush = make(chan struct{}, 1)
@@ -581,9 +586,22 @@ func (m *Manager) scrapePlan(ctx context.Context) (scrapePlan, error) {
 			m.mu.RUnlock()
 			return scrapePlan{}, err
 		}
+		defaultChainIDs, err := m.store.GetDefaultMetadataChain(ctx)
+		if err != nil {
+			m.mu.RUnlock()
+			return scrapePlan{}, err
+		}
+		var defaultChain []database.LibraryMetadataSource
+		for idx, id := range defaultChainIDs {
+			defaultChain = append(defaultChain, database.LibraryMetadataSource{
+				SourceID: id,
+				Priority: idx + 1,
+				Enabled:  true,
+			})
+		}
 		plan := scrapePlan{
 			sources: make(map[string]database.MetadataSource, len(sources)),
-			chains:  chains, mappings: m.mappingIndex, readySidecars: make(map[string]string),
+			chains:  chains, defaultChain: defaultChain, mappings: m.mappingIndex, readySidecars: make(map[string]string),
 			bySchema: make(map[string][]string), dictionaries: make(map[string]*TagDictionary),
 		}
 		for _, src := range sources {
@@ -810,6 +828,10 @@ func (m *Manager) matchSidecarWithRaw(ctx context.Context, id string, titles, au
 }
 
 func (m *Manager) matchSidecarWithRawDetailed(ctx context.Context, id string, titles, authors, rawInputs []string, sha1 string, embedded *EmbeddedMeta, komga *komgaMatchHints) (sidecarMatchDetail, error) {
+	return m.matchSidecarWithHintsDetailed(ctx, id, titles, authors, rawInputs, nil, sha1, embedded, komga)
+}
+
+func (m *Manager) matchSidecarWithHintsDetailed(ctx context.Context, id string, titles, authors, rawInputs, openMetaFileKeys []string, sha1 string, embedded *EmbeddedMeta, komga *komgaMatchHints) (sidecarMatchDetail, error) {
 	sidecar, err := m.rlockSidecar(ctx, id)
 	if err != nil {
 		return sidecarMatchDetail{}, err
@@ -854,7 +876,7 @@ func (m *Manager) matchSidecarWithRawDetailed(ctx context.Context, id string, ti
 	if sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != "1" {
 		return sidecar.matchKomgaTitleDetailed(ctx, titles, authors, komga)
 	}
-	return matchSidecarTitleWithRawDetailed(ctx, sidecar, titles, authors, rawInputs, false)
+	return matchSidecarTitleWithHintsDetailed(ctx, sidecar, titles, authors, rawInputs, openMetaFileKeys, false)
 }
 
 func matchSidecarTitle(ctx context.Context, sidecar *SidecarStore, titles, authors []string, requireCover bool) (*Entry, float64, error) {
@@ -867,6 +889,10 @@ func matchSidecarTitleWithRaw(ctx context.Context, sidecar *SidecarStore, titles
 }
 
 func matchSidecarTitleWithRawDetailed(ctx context.Context, sidecar *SidecarStore, titles, authors, rawInputs []string, requireCover bool) (sidecarMatchDetail, error) {
+	return matchSidecarTitleWithHintsDetailed(ctx, sidecar, titles, authors, rawInputs, nil, requireCover)
+}
+
+func matchSidecarTitleWithHintsDetailed(ctx context.Context, sidecar *SidecarStore, titles, authors, rawInputs, openMetaFileKeys []string, requireCover bool) (sidecarMatchDetail, error) {
 	if sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != "1" {
 		detail, err := sidecar.matchKomgaTitleDetailed(ctx, titles, authors, nil)
 		if requireCover && detail.entry != nil && detail.entry.CoverURL == "" {
@@ -898,7 +924,11 @@ func matchSidecarTitleWithRawDetailed(ctx context.Context, sidecar *SidecarStore
 		return sidecarMatchDetail{entry: entry, confidence: hit.Score, tier: tier, authorMatched: authorMatched}, err
 	}
 	if sidecar.Schema() == SchemaMangaAlphaMetaV1 || sidecar.Schema() == SchemaMangaAlphaMetaV2 {
-		hits, err := sidecar.searchWithPlan(ctx, titles, authors, rawInputs, 10)
+		hits, err := sidecar.searchWithPlanOpts(ctx, titles, authors, rawInputs, 10, sidecarSearchOptions{
+			autoMatch:    true,
+			requireCover: requireCover,
+			fileNameKeys: openMetaFileKeys,
+		})
 		if err != nil {
 			return sidecarMatchDetail{}, err
 		}
@@ -1114,7 +1144,11 @@ func selectOpenMetaMatch(hits []SearchMatch, requireCover bool) (best SearchMatc
 		return SearchMatch{}, false
 	}
 	topScore := valid[0].Score
+	topFileCount := valid[0].openMeta.fileKeyMatchCount
 	for i, hit := range valid {
+		if topFileCount > 0 && hit.openMeta.fileKeyMatchCount < topFileCount {
+			break
+		}
 		if topScore-hit.Score >= 0.05 {
 			break
 		}
@@ -1318,6 +1352,13 @@ func (m *Manager) BindSeriesExternal(ctx context.Context, seriesID, sourceID, en
 	chain, err := m.store.ListLibraryMetadataSources(ctx, series.LibraryID)
 	if err != nil {
 		return database.SeriesMetadata{}, err
+	}
+	if len(chain) == 0 {
+		if defIDs, dErr := m.store.GetDefaultMetadataChain(ctx); dErr == nil {
+			for idx, cid := range defIDs {
+				chain = append(chain, database.LibraryMetadataSource{SourceID: cid, Priority: idx + 1, Enabled: true})
+			}
+		}
 	}
 	for rank, link := range chain {
 		if link.SourceID == src.ID {

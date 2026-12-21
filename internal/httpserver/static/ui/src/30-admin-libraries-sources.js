@@ -566,7 +566,7 @@
       `<button type="button" class="action-menu-item" ${attrFn(mode)} ${disabledAttr}><span>${esc(label)}</span>${hint ? ` <span class="action-menu-item-hint">${esc(hint)}</span>` : ''}</button>`
     )).join('');
     const chainBadgesHTML = (lib) => {
-      const chain = extNormalizeChain(libraryChains[lib.id]);
+      const chain = extNormalizeChain(libraryChains[lib.id]?.length ? libraryChains[lib.id] : extOverview?.defaultChain);
       if (!chain.length) return '<span class="badge badge-bgm">顺延链：默认（内置 Bangumi）</span>';
       return chain.map((id, index) => {
         const source = sourcesByID.get(id);
@@ -2183,7 +2183,7 @@
     const openChainModal = (libOrID) => {
       const lib = resolveLib(libOrID);
       if (!lib || typeof openLibraryChainModal !== 'function') return;
-      openLibraryChainModal(lib, chainCandidates, libraryChains[lib.id], () => onMutated({ kind: 'chain', libraryId: lib.id }));
+      openLibraryChainModal(lib, chainCandidates, libraryChains[lib.id]?.length ? libraryChains[lib.id] : extOverview?.defaultChain, () => onMutated({ kind: 'chain', libraryId: lib.id }));
     };
     return {
       libByID, subsByUnion, topLibs, enabledLibs, eligibleForNewUnion,
@@ -2905,5 +2905,49 @@
         };
       },
     });
+  }
+
+  function renderLibrarySourceExportCardHTML(libs) {
+    const physicalLibs = (Array.isArray(libs) ? libs : []).filter((l) => l && l.providerType !== 'union');
+    const prevAll = document.getElementById('extmeta-libexp-all-libs');
+    const prevLibs = Array.from(document.querySelectorAll('input[data-extmeta-libexp-lib]'));
+    const prevCover = document.getElementById('extmeta-libexp-cover-mode');
+    const prevProg = document.getElementById('extmeta-libexp-progress');
+    const prevPin = document.getElementById('extmeta-libexp-pin');
+    const prevName = document.getElementById('extmeta-libexp-name');
+    const saved = (typeof state === 'object' && state && state.extMetaLibExportDraft) || {};
+    const draft = {
+      allLibs: prevAll ? Boolean(prevAll.checked) : (saved.allLibs !== undefined ? Boolean(saved.allLibs) : true),
+      libraryIds: prevLibs.length > 0 ? prevLibs.filter((c) => c.checked).map((c) => c.value) : (Array.isArray(saved.libraryIds) ? saved.libraryIds : []),
+      coverMode: prevCover ? prevCover.value : (saved.coverMode || 'all_covers'),
+      includeReadingProgress: prevProg ? Boolean(prevProg.checked) : Boolean(saved.includeReadingProgress),
+      pinToTop: prevPin ? Boolean(prevPin.checked) : (saved.pinToTop !== undefined ? Boolean(saved.pinToTop) : true),
+      sourceName: prevName ? prevName.value : (typeof saved.sourceName === 'string' ? saved.sourceName : ''),
+    };
+    const dis = physicalLibs.length === 0 ? 'disabled' : '';
+    return `<div class="card" id="extmeta-lib-export-card">
+      <div class="section-head" style="margin-bottom:8px"><h3>书库刮削成果导出 / 转为离线源</h3><span class="badge">mangaalpha_meta_v2 · 零拆包</span></div>
+      <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px">将物理书库的刮削结果与磁盘已缓存封面打包为独立 <code>.sqlite</code> 离线源（自动排除虚拟联合库与空白未刮削作品，全程零拆包、零外网请求；对外分享不勾选阅读进度时零隐私信息）。</p>
+      <div class="field"><label>导出物理书库范围</label><div class="extmeta-export-checks">
+        <label class="check-row"><input type="checkbox" id="extmeta-libexp-all-libs" ${draft.allLibs ? 'checked' : ''}><span><strong>全部物理书库</strong></span></label>
+        ${physicalLibs.map((l) => `<label class="check-row"><input type="checkbox" data-extmeta-libexp-lib="${esc(l.id)}" value="${esc(l.id)}" ${!draft.allLibs && draft.libraryIds.includes(l.id) ? 'checked' : ''}><span>${esc(l.name)}${l.enabled === false ? ' <span class="badge badge-warn">已隐藏</span>' : ''}</span></label>`).join('')}
+      </div></div>
+      <div class="grid-2" style="gap:10px;margin-bottom:10px">
+        <div class="field" style="margin:0"><label for="extmeta-libexp-cover-mode">封面打包策略（仅读磁盘缓存）</label>
+          <select id="extmeta-libexp-cover-mode">
+            <option value="all_covers" ${draft.coverMode === 'all_covers' ? 'selected' : ''}>全部已缓存封面（系列+单卷）</option>
+            <option value="series_only" ${draft.coverMode === 'series_only' ? 'selected' : ''}>仅系列封面</option>
+            <option value="none" ${draft.coverMode === 'none' ? 'selected' : ''}>不含封面</option>
+          </select>
+        </div>
+        <div class="field" style="margin:0"><label for="extmeta-libexp-name">离线源名称（可选）</label><input type="text" id="extmeta-libexp-name" value="${esc(draft.sourceName)}" placeholder="留空自动按日期命名"></div>
+      </div>
+      <div class="field" style="margin-bottom:6px"><label class="check-row"><input type="checkbox" id="extmeta-libexp-progress" ${draft.includeReadingProgress ? 'checked' : ''}><span>包含阅读进度记忆（自用迁移勾选；对外分享请保持不勾选）</span></label></div>
+      <div class="field" style="margin-bottom:12px"><label class="check-row"><input type="checkbox" id="extmeta-libexp-pin" ${draft.pinToTop ? 'checked' : ''}><span>转为本机源后自动置顶为刮削顺延链第 1 优先级</span></label></div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+        <button type="button" class="btn btn-primary" id="extmeta-libexp-convert-btn" ${dis}>一键转为本机刮削源</button>
+        <button type="button" class="btn" id="extmeta-libexp-download-btn" ${dis}>导出下载 .sqlite 文件</button>
+      </div>
+    </div>`;
   }
 

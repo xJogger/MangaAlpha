@@ -11,10 +11,12 @@ import (
 )
 
 const (
-	defaultRepoSchemaVersion = "mangaalpha-repo-v1"
-	defaultTagDisplayMode    = "zh"
-	defaultNSFWRule          = "non_h_safe"
-	defaultAutoUpdate        = "manual"
+	defaultRepoSchemaVersion    = "mangaalpha-repo-v1"
+	defaultTagDisplayMode       = "zh"
+	defaultNSFWRule             = "non_h_safe"
+	defaultAutoUpdate           = "manual"
+	SettingDefaultMetadataChain = "metadata_default_chain"
+	builtinBangumiSourceID      = "bangumi"
 )
 
 // MetadataRepo describes a declarative external metadata repository persisted in metadata_repos.
@@ -428,6 +430,9 @@ WHERE source_id IN (SELECT id FROM metadata_sources WHERE repo_id=?)`, id); err 
 	}
 	removed, err := queryMetadataSourceIDs(ctx, tx, `DELETE FROM metadata_sources WHERE repo_id=? RETURNING id`, id)
 	if err != nil {
+		return nil, err
+	}
+	if err := pruneDefaultMetadataChainTx(ctx, tx, removed...); err != nil {
 		return nil, err
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM metadata_repos WHERE id=?`, id)
@@ -873,6 +878,9 @@ func (s *Store) DeleteMetadataSourceWithDictionary(ctx context.Context, id, dict
 	if _, err := tx.ExecContext(ctx, `DELETE FROM library_metadata_sources WHERE source_id=?`, id); err != nil {
 		return false, err
 	}
+	if err := pruneDefaultMetadataChainTx(ctx, tx, id); err != nil {
+		return false, err
+	}
 	var removedDictionary bool
 	if dictionaryID != "" {
 		res, err := tx.ExecContext(ctx, `
@@ -1131,4 +1139,217 @@ func normalizeTagDisplayMode(raw string) (string, error) {
 	default:
 		return "", errors.New("tagDisplayMode must be 'zh', 'bilingual', or 'raw'")
 	}
+}
+
+// GetDefaultMetadataChain returns the global default metadata fallback chain persisted
+// in settings (empty when unset, meaning callers fall back to built-in bangumi).
+func (s *Store) GetDefaultMetadataChain(ctx context.Context) ([]string, error) {
+	return getDefaultMetadataChainQuery(ctx, s.db)
+}
+
+func getDefaultMetadataChainQuery(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) ([]string, error) {
+	var raw string
+	err := q.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, SettingDefaultMetadataChain).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+		return nil, nil
+	}
+	return cleanStringSliceCaseSensitive(ids), nil
+}
+
+// SetDefaultMetadataChain persists the global default metadata fallback chain.
+func (s *Store) SetDefaultMetadataChain(ctx context.Context, sourceIDs []string) error {
+	cleanIDs := cleanStringSliceCaseSensitive(sourceIDs)
+	return RetryOnBusyDefault(ctx, func() error {
+		return s.WithTx(ctx, func(tx *sql.Tx) error {
+			return writeDefaultMetadataChainTx(ctx, tx, cleanIDs)
+		})
+	})
+}
+
+func writeDefaultMetadataChainTx(ctx context.Context, tx *sql.Tx, cleanIDs []string) error {
+	if len(cleanIDs) == 0 {
+		_, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key=?`, SettingDefaultMetadataChain)
+		return err
+	}
+	encoded, err := json.Marshal(cleanIDs)
+	if err != nil {
+		return err
+	}
+	now := nowText()
+	return upsertSetting(ctx, tx, SettingDefaultMetadataChain, string(encoded), now)
+}
+
+func pruneDefaultMetadataChainTx(ctx context.Context, tx *sql.Tx, removedIDs ...string) error {
+	if len(removedIDs) == 0 {
+		return nil
+	}
+	cur, err := getDefaultMetadataChainQuery(ctx, tx)
+	if err != nil || len(cur) == 0 {
+		return err
+	}
+	drop := make(map[string]struct{}, len(removedIDs))
+	for _, id := range removedIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			drop[trimmed] = struct{}{}
+		}
+	}
+	next := make([]string, 0, len(cur))
+	changed := false
+	for _, id := range cur {
+		if _, ok := drop[id]; ok {
+			changed = true
+			continue
+		}
+		next = append(next, id)
+	}
+	if !changed {
+		return nil
+	}
+	return writeDefaultMetadataChainTx(ctx, tx, next)
+}
+
+func prependMetadataSourceToChain(existing []string, pinID string) []string {
+	pinID = strings.TrimSpace(pinID)
+	if pinID == "" {
+		return cleanStringSliceCaseSensitive(existing)
+	}
+	base := cleanStringSliceCaseSensitive(existing)
+	if len(base) == 0 && pinID != builtinBangumiSourceID {
+		base = []string{builtinBangumiSourceID}
+	}
+	out := make([]string, 0, len(base)+1)
+	out = append(out, pinID)
+	for _, id := range base {
+		if id == pinID {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+// PinMetadataSourceToTop prepends sourceID to priority #1 without dropping existing sources.
+// When targetLibraryIDs is empty (global mode), it pins sourceID to both the global default
+// fallback chain (so newly created libraries inherit it) and every top-level library's chain.
+// When targetLibraryIDs is non-empty, only the specified libraries are updated.
+func (s *Store) PinMetadataSourceToTop(ctx context.Context, sourceID string, targetLibraryIDs []string) error {
+	sourceID = strings.TrimSpace(sourceID)
+	if sourceID == "" {
+		return errors.New("sourceId is required")
+	}
+	cleanTargets := cleanStringSliceCaseSensitive(targetLibraryIDs)
+
+	return RetryOnBusyDefault(ctx, func() error {
+		return s.WithTx(ctx, func(tx *sql.Tx) error {
+			curDefault, err := getDefaultMetadataChainQuery(ctx, tx)
+			if err != nil {
+				return err
+			}
+			var libs []string
+			if len(cleanTargets) == 0 {
+				nextDefault := prependMetadataSourceToChain(curDefault, sourceID)
+				if err := writeDefaultMetadataChainTx(ctx, tx, nextDefault); err != nil {
+					return err
+				}
+				rows, err := tx.QueryContext(ctx, `
+SELECT l.id FROM libraries l
+WHERE NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
+ORDER BY l.id ASC`)
+				if err != nil {
+					return err
+				}
+				for rows.Next() {
+					var libID string
+					if err := rows.Scan(&libID); err != nil {
+						rows.Close()
+						return err
+					}
+					libs = append(libs, libID)
+				}
+				if err := rows.Err(); err != nil {
+					rows.Close()
+					return err
+				}
+				rows.Close()
+			} else {
+				for _, libID := range cleanTargets {
+					var exists int
+					if err := tx.QueryRowContext(ctx, `SELECT 1 FROM libraries WHERE id=?`, libID).Scan(&exists); err != nil {
+						return err
+					}
+					libs = append(libs, libID)
+				}
+			}
+
+			for _, libID := range libs {
+				existing, err := queryMetadataSourceIDs(ctx, tx, `
+SELECT source_id FROM library_metadata_sources
+WHERE library_id=? ORDER BY priority ASC, source_id ASC`, libID)
+				if err != nil {
+					return err
+				}
+				if len(existing) == 0 && len(curDefault) > 0 {
+					existing = curDefault
+				}
+				nextChain := prependMetadataSourceToChain(existing, sourceID)
+				if err := replaceLibraryMetadataChainTx(ctx, tx, libID, nextChain); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
+}
+
+func replaceLibraryMetadataChainTx(ctx context.Context, tx *sql.Tx, libraryID string, cleanIDs []string) error {
+	cleanIDsJSON, _ := json.Marshal(cleanIDs)
+	var unchanged bool
+	if err := tx.QueryRowContext(ctx, `
+SELECT NOT EXISTS (
+ SELECT source_id,priority,enabled FROM library_metadata_sources WHERE library_id=?
+ EXCEPT SELECT value,key+1,1 FROM json_each(?)
+) AND NOT EXISTS (
+ SELECT value,key+1,1 FROM json_each(?)
+ EXCEPT SELECT source_id,priority,enabled FROM library_metadata_sources WHERE library_id=?
+)`, libraryID, cleanIDsJSON, cleanIDsJSON, libraryID).Scan(&unchanged); err != nil {
+		return err
+	}
+	if unchanged {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM library_metadata_sources WHERE library_id=?`, libraryID); err != nil {
+		return err
+	}
+	if len(cleanIDs) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO library_metadata_sources(library_id,source_id,priority,enabled)
+VALUES(?,?,?,1)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for idx, sourceID := range cleanIDs {
+			if _, err := stmt.ExecContext(ctx, libraryID, sourceID, idx+1); err != nil {
+				return err
+			}
+		}
+	}
+	version, err := randomHexID(16)
+	if err != nil {
+		return err
+	}
+	return markLibraryMetadataChainChanged(ctx, tx, libraryID, version)
 }

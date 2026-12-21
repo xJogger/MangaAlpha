@@ -462,6 +462,41 @@ func DetectImageFormat(data []byte) (ext string, mimeType string, ok bool) {
 	return "", "", false
 }
 
+// ReadCachedFromDisk returns an already-cached external cover from disk without
+// issuing any network requests. Returns (CoverData{}, false) when absent.
+func (c *CoverService) ReadCachedFromDisk(sourceID, entryID, coverURL string) (CoverData, bool) {
+	if c == nil || strings.TrimSpace(sourceID) == "" || strings.TrimSpace(entryID) == "" {
+		return CoverData{}, false
+	}
+	if strings.TrimSpace(coverURL) != "" {
+		if data, ok := c.readCachedFromDisk(sourceID, entryID, coverURL); ok {
+			return data, true
+		}
+	}
+	for _, ext := range []string{"jpg", "webp", "png", "gif"} {
+		path, err := c.CoverCachePath(sourceID, entryID, ext)
+		if err != nil {
+			continue
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil || len(raw) == 0 || int64(len(raw)) > c.maxImageBytes {
+			continue
+		}
+		detExt, mimeType, ok := DetectImageFormat(raw)
+		if !ok {
+			continue
+		}
+		return CoverData{
+			Bytes:     raw,
+			MediaType: mimeType,
+			Extension: detExt,
+			CachePath: path,
+			FromCache: true,
+		}, true
+	}
+	return CoverData{}, false
+}
+
 func (c *CoverService) readCachedFromDisk(sourceID, entryID, coverURL string) (CoverData, bool) {
 	for _, ext := range []string{"jpg", "webp", "png", "gif"} {
 		path, err := c.versionedCoverCachePath(sourceID, entryID, coverURL, ext)

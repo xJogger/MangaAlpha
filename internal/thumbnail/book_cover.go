@@ -238,6 +238,18 @@ func (s bookCoverResolver) resolveBookMetadataCover(ctx context.Context, item bo
 	higherChain := func(rank int) []database.LibraryMetadataSource {
 		if !chainLoaded {
 			chain, _ = s.store.ListLibraryMetadataSources(ctx, item.book.LibraryID)
+			if len(chain) == 0 {
+				if defIDs, dErr := s.store.GetDefaultMetadataChain(ctx); dErr == nil {
+					for idx, cid := range defIDs {
+						chain = append(chain, database.LibraryMetadataSource{
+							LibraryID: item.book.LibraryID,
+							SourceID:  cid,
+							Priority:  idx + 1,
+							Enabled:   true,
+						})
+					}
+				}
+			}
 			chainLoaded = true
 		}
 		return chain[:min(len(chain), rank)]

@@ -17,6 +17,9 @@ func extmetaPlanGateConfig(dir string) testsqlplan.Config {
 			"ext_entries",
 			"ext_entry_keys",
 			"ext_komga_entries",
+			"entries",
+			"books",
+			"book_progress",
 			"gallery",
 			"torrents",
 		},
@@ -309,5 +312,121 @@ func TestExtmetaGalleryV1SidecarSurgicalPatchQueryPlans(t *testing.T) {
 	t.Logf("gallery_v1 surgical patch (v1 -> v2) captured %d explainable SQL statements, violations=0", captured)
 	if captured == 0 {
 		t.Fatal("expected > 0 captured SQL statements during patchGallerySidecarFile")
+	}
+}
+
+func TestExtmetaOpenMetaV2BuildAndFileKeyRecallQueryPlans(t *testing.T) {
+	restoreDriver := SetTestSQLiteDriver(testsqlplan.Register())
+	t.Cleanup(restoreDriver)
+
+	ctx := t.Context()
+	dir := t.TempDir()
+	upstreamPath := filepath.Join(dir, "library-meta-v2.sqlite")
+	sidecarPath := filepath.Join(dir, "index.db")
+
+	// Seed a realistic mangaalpha_meta_v2 export database with entries, books, and book_progress.
+	{
+		rawDB, err := sql.Open("sqlite", database.SQLiteFileURI(upstreamPath, ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := initExportMetaV2Schema(ctx, rawDB, ExportCoverModeAll, true); err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+		for i := 1; i <= 25; i++ {
+			eid := fmt.Sprintf("s_%06d", i)
+			orig := fmt.Sprintf("OrigFolder_Synth_%02d", i)
+			title := fmt.Sprintf("合成异世界物语 %02d", i)
+			if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO entries(id, orig_name, title, title_alt, alt_titles_json, authors, summary, tags, genres_json, updated_at)
+VALUES(?, ?, ?, ?, '[]', '[{"name":"测试作者","role":"writer"}]', '合成简介', '["奇幻"]', '["少年"]', 1700000000)`,
+				eid, orig, title, orig); err != nil {
+				rawDB.Close()
+				t.Fatal(err)
+			}
+			for v := 1; v <= 2; v++ {
+				fn := fmt.Sprintf("[星风汉化] 合成异世界物语%02d_特别版_Vol%02d.cbz", i, v)
+				if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO books(series_entry_id, book_key, file_name, number, number_sort, title, page_count)
+VALUES(?, ?, ?, ?, ?, ?, 180)`,
+					eid, fn, fn, fmt.Sprintf("%d", v), float64(v), fmt.Sprintf("第%d卷", v)); err != nil {
+					rawDB.Close()
+					t.Fatal(err)
+				}
+			}
+			if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO book_progress(entry_id, book_key, book_name, book_number, page, completed, updated_at)
+VALUES(?, ?, ?, '1', 30, 0, '2026-07-01T00:00:00Z')`,
+				eid,
+				fmt.Sprintf("[星风汉化] 合成异世界物语%02d_特别版_Vol01.cbz", i),
+				fmt.Sprintf("[星风汉化] 合成异世界物语%02d_特别版_Vol01.cbz", i),
+			); err != nil {
+				rawDB.Close()
+				t.Fatal(err)
+			}
+		}
+		if _, err := rawDB.ExecContext(ctx, `
+CREATE INDEX IF NOT EXISTS idx_books_series_entry_id ON books(series_entry_id);
+CREATE INDEX IF NOT EXISTS idx_book_progress_entry ON book_progress(entry_id);
+PRAGMA journal_mode = DELETE;`); err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertExtmetaNoSQLiteStat1(t, upstreamPath)
+
+	tr := testsqlplan.NewSession(t, extmetaPlanGateConfig(dir))
+
+	// 1. Build sidecar index (streams entries + books via rowid pagination).
+	if err := BuildSidecarIndex(ctx, upstreamPath, sidecarPath, SchemaMangaAlphaMetaV2, nil); err != nil {
+		t.Fatalf("BuildSidecarIndex(mangaalpha_meta_v2): %v", err)
+	}
+	assertExtmetaNoSQLiteStat1(t, sidecarPath)
+
+	// 2. Open SidecarStore and run:
+	//    (a) Distinctive single-volume filename key recall (Phase 1b recallOpenMetaFileKeys)
+	//    (b) Exact title & FTS5 recall
+	//    (c) Upstream PK GetEntry + indexed ReadOpenBookProgress
+	store, err := OpenSidecarStore("openmeta-v2-plan-gate", upstreamPath, sidecarPath, SchemaMangaAlphaMetaV2)
+	if err != nil {
+		t.Fatalf("OpenSidecarStore(mangaalpha_meta_v2): %v", err)
+	}
+	defer store.Close()
+
+	fileKeys := komgaFilenameKeys("[星风汉化] 合成异世界物语07_特别版_Vol01.cbz", "[星风汉化] 合成异世界物语07_特别版_Vol02.cbz")
+	if len(fileKeys) == 0 {
+		t.Fatal("expected non-empty komgaFilenameKeys")
+	}
+	hits, err := store.searchWithPlanOpts(ctx, []string{"CompletelyRenamedDir_999"}, nil, nil, 10, sidecarSearchOptions{
+		fileNameKeys: fileKeys,
+	})
+	if err != nil || len(hits) == 0 || hits[0].EntryID != "s_000007" || hits[0].fileKeyMatchCount < 2 {
+		t.Fatalf("open-meta fileKey recall = %+v (err=%v), want s_000007 with fileKeyMatchCount>=2", hits, err)
+	}
+
+	ftsHits, err := store.SearchByTitle(ctx, "异世界物语 12", 10)
+	if err != nil || len(ftsHits) == 0 || ftsHits[0].EntryID != "s_000012" {
+		t.Fatalf("open-meta FTS recall = %+v (err=%v), want s_000012", ftsHits, err)
+	}
+
+	entry, err := store.GetEntry(ctx, "s_000007")
+	if err != nil || entry == nil || entry.EntryID != "s_000007" {
+		t.Fatalf("GetEntry(s_000007) = %+v (err=%v)", entry, err)
+	}
+	progs, err := ReadOpenBookProgress(ctx, store.upstreamDB, "s_000007")
+	if err != nil || len(progs) != 1 || progs[0].Page != 30 {
+		t.Fatalf("ReadOpenBookProgress(s_000007) = %+v (err=%v)", progs, err)
+	}
+
+	tr.AssertNoViolations(t)
+
+	captured := tr.Count()
+	t.Logf("mangaalpha_meta_v2 build + fileKey recall + FTS5 + progress captured %d explainable SQL statements, violations=0", captured)
+	if captured == 0 {
+		t.Fatal("expected > 0 captured mangaalpha_meta_v2 SQL statements")
 	}
 }

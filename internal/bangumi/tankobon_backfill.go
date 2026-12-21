@@ -62,8 +62,25 @@ func (s *Service) tankobonBackfillPlan(ctx context.Context) (tankobonBackfillPla
 		defaultChain: tankobonChain{sourceID: "bangumi"},
 	}
 	builtin, configured := byID["bangumi"]
-	if configured && !builtin.Enabled {
+	builtinEnabled := !configured || builtin.Enabled
+	if !builtinEnabled {
 		plan.defaultChain.rank = -1
+	}
+	if defIDs, dErr := s.store.GetDefaultMetadataChain(ctx); dErr == nil && len(defIDs) > 0 {
+		def := tankobonChain{rank: -1, higherSources: make(map[string]bool)}
+		for rank, sourceID := range defIDs {
+			src := byID[sourceID]
+			if (sourceID == "bangumi" && builtinEnabled) ||
+				(src.Kind == "bangumi_archive" && src.Enabled && src.Ready) {
+				def.sourceID = sourceID
+				def.rank = rank
+				break
+			}
+			if src.Enabled && src.Kind != "bangumi_archive" {
+				def.higherSources[sourceID] = true
+			}
+		}
+		plan.defaultChain = def
 	}
 	for libID, links := range chains {
 		chain := tankobonChain{rank: -1, higherSources: make(map[string]bool)}
@@ -72,7 +89,7 @@ func (s *Service) tankobonBackfillPlan(ctx context.Context) (tankobonBackfillPla
 				continue
 			}
 			src := byID[link.SourceID]
-			if (link.SourceID == "bangumi" && plan.defaultChain.rank == 0) ||
+			if (link.SourceID == "bangumi" && builtinEnabled) ||
 				(src.Kind == "bangumi_archive" && src.Enabled && src.Ready) {
 				chain.sourceID = link.SourceID
 				chain.rank = rank
