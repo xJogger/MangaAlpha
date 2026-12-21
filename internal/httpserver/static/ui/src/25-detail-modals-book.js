@@ -2270,3 +2270,55 @@
       })
       .catch(() => {});
   }
+
+  // --- Admin Metadata Data Tools Cards (Duplicates Audit Log + ComicInfo.xml Batch Export) ---
+  // Kept in 25-detail-modals-book.js to keep 40-admin-scrape-jobs-settings-users.js within the
+  // 3000-line modular budget. INVARIANT(§6.1)
+  function renderMetadataDataToolsCardsHTML(libs) {
+    const pLibs = (Array.isArray(libs) ? libs : []).filter((l) => l && l.providerType !== 'union');
+    const dis = pLibs.length === 0 ? 'disabled' : '';
+    const dupD = extReadPhysLibDraft('dup', 'extMetaDupExportDraft');
+    const ciD = extReadPhysLibDraft('ci', 'extMetaComicInfoDraft');
+    const sAll = document.getElementById('extmeta-ci-scope-all');
+    const sEd = document.getElementById('extmeta-ci-scope-edited');
+    const savedCi = (typeof state === 'object' && state && state.extMetaComicInfoDraft) || {};
+    const ciScope = sAll && sAll.checked ? 'all_scraped' : (sEd && sEd.checked ? 'edited_only' : (savedCi.scope === 'all_scraped' ? 'all_scraped' : 'edited_only'));
+    return `<div class="grid-2" id="extmeta-data-tools-grid" style="align-items:start">
+      <div class="card" id="extmeta-duplicates-card">
+        <div class="section-head" style="margin-bottom:8px"><h3>导出重复漫画排查日志 (.txt)</h3><span class="badge">纯库核算 · 零拆包</span></div>
+        <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px">跨物理书库排查同外部 ID 整套重复与「同名 + 同字节大小」单卷重复，按可释放冗余空间降序导出（自动排除虚拟联合库）。</p>
+        <div class="field"><label>扫描物理书库范围（自动排除虚拟联合库）</label>${extRenderPhysLibChecks('dup', pLibs, dupD)}</div>
+        <button type="button" class="btn btn-primary" id="extmeta-dup-export-btn" ${dis}>导出重复排查日志 (.txt)</button>
+      </div>
+      <div class="card" id="extmeta-comicinfo-card">
+        <div class="section-head" style="margin-bottom:8px"><h3>批量打包导出 ComicInfo.xml (.zip)</h3><span class="badge">标准 ComicInfo · 零拆包</span></div>
+        <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px">纯数据库流式导出标准 <code>ComicInfo.xml</code> 与根目录 <code>manifest.json</code>（自动排除虚拟联合库，全程零拆包）。</p>
+        <div class="field" style="margin-bottom:10px"><label>导出筛选范围</label><div class="extmeta-export-checks">
+          <label class="check-row"><input type="radio" name="extmeta-ci-scope" id="extmeta-ci-scope-edited" value="edited_only" ${ciScope !== 'all_scraped' ? 'checked' : ''}><span><strong>仅人工修改 / 锁定过元信息的漫画</strong>（默认）</span></label>
+          <label class="check-row"><input type="radio" name="extmeta-ci-scope" id="extmeta-ci-scope-all" value="all_scraped" ${ciScope === 'all_scraped' ? 'checked' : ''}><span>全部已刮削元信息的漫画</span></label>
+        </div></div>
+        <div class="field"><label>导出物理书库范围（自动排除虚拟联合库）</label>${extRenderPhysLibChecks('ci', pLibs, ciD)}</div>
+        <button type="button" class="btn btn-primary" id="extmeta-ci-export-btn" ${dis}>批量打包下载 (.zip)</button>
+      </div>
+    </div>`;
+  }
+
+  function bindMetadataDataToolsCards(body) {
+    const dupBtn = document.getElementById('extmeta-dup-export-btn');
+    if (dupBtn) {
+      const readDup = extBindPhysLibChecks(body, 'dup', 'extMetaDupExportDraft');
+      dupBtn.onclick = () => extPostBlobDownload('/admin/api/metadata/export-duplicates-log', { libraryIds: readDup().libraryIds }, 'mangaalpha-duplicates.txt', '重复漫画排查日志 (.txt) 已开始下载', (b) => { if (dupBtn.isConnected !== false) dupBtn.disabled = b; });
+    }
+    const ciBtn = document.getElementById('extmeta-ci-export-btn');
+    if (ciBtn) {
+      const sEd = document.getElementById('extmeta-ci-scope-edited');
+      const sAll = document.getElementById('extmeta-ci-scope-all');
+      const readCi = extBindPhysLibChecks(body, 'ci', 'extMetaComicInfoDraft', () => ({ scope: sAll && sAll.checked ? 'all_scraped' : 'edited_only' }));
+      if (sEd) sEd.onchange = () => { if (sEd.checked && sAll) sAll.checked = false; readCi(); };
+      if (sAll) sAll.onchange = () => { if (sAll.checked && sEd) sEd.checked = false; readCi(); };
+      ciBtn.onclick = () => {
+        const d = readCi();
+        return extPostBlobDownload('/admin/api/metadata/export-comicinfo-zip', { scope: d.scope, libraryIds: d.libraryIds }, 'mangaalpha-comicinfo.zip', 'ComicInfo.xml 压缩包 (.zip) 已开始下载', (b) => { if (ciBtn.isConnected !== false) ciBtn.disabled = b; });
+      };
+    }
+  }

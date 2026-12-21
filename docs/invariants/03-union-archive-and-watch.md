@@ -39,10 +39,10 @@
 ### 5.1 扫库、刮削、浏览、Kobo `library/sync`、`HEAD /download`、冷 EPUB 预取与 OPDS 零隐式拆包
 - **契约红线**：
   - **空挂载点保护与零隐式拆包**：`internal/scanner/manager.go` 对已有书籍的 115、本地/SMB 与 WebDAV 根目录返 `0` 项一律拒提交防断连清空；本地目录读经 `readLocalScanFS` 有界槽且零持锁并过滤系统垃圾目录；`internal/maintenance/manager.go` 显式索引/封面维护统一传 `WithoutComicInfoCaching` 禁顺带改写元数据。
-  - **Kobo 只读零拆包/转码**：`kobo_sync.go` 与 `HEAD /kobo/{token}/v1/books/{id}/download` 仅读已缓存元数据或 `os.Stat` 已落盘 KePub 大小，严禁调用任何转码/自动预转码入口（详见 04 §5.4）。
+  - **Kobo 只读零拆包/转码与元数据导出零拆包**：`kobo_sync.go` 与 `HEAD /kobo/{token}/v1/books/{id}/download` 仅读已缓存元数据或 `os.Stat` 已落盘 KePub 大小，严禁调用任何转码/自动预转码入口（详见 04 §5.4）；重复漫画排查日志导出（`BuildDuplicateAuditReport`）与 `ComicInfo.xml` 流式打包导出（`ExportComicInfoZip`）仅读主库 SQLite 元数据并硬滤 `libraries.provider_type <> 'union'`，严禁读取归档内部字节或误报虚拟联合库副本。
   - **EPUB 与 OPDS 边界**：后台下一卷预取遇未索引冷 EPUB **必须跳过严禁拆包**；`epub.readMetadata` 仅读 `container.xml`/`encryption.xml`/OPF 禁扫 spine。OPDS 冷书详情禁同步拆包（未索引仅给 subsection 链接），按需索引 `listPagesDetached` 走有界槽 `opdsIndexSem`；摘要**严禁输出 `"Progress: N of M"`**（防 `opdsforcomic` 误跳末页）；预取或重读前页不得降级已完成态。冷书（`PageCount == 0`）仅在显式请求 `/api/v1/books/{bookID}/pages` 完成索引构建后才经 `sse.PublishMatching` 按 `UserScope`/NSFW 补发 `BookChanged` SSE，书架/详情禁触发。
-- **易踩坑与破坏面**：Kobo 同步/HEAD 或后台预取隐式拆包会打爆 115/WebDAV 限速与磁盘；OPDS 输出 `"Progress: N of M"`、暴露冷书直链或无界建索引会致客户端误跳末页、打爆存储或将已读降回未读。
-- **守卫单测**：`internal/httpserver/invariants_gate_test.go`、`internal/httpserver/v40_w2a_test.go`、`internal/httpserver/v28_opds_test.go`、`internal/httpserver/kobo_test.go`、`internal/archive/epub_test.go`。
+- **易踩坑与破坏面**：Kobo 同步/HEAD 或后台预取隐式拆包会打爆 115/WebDAV 限速与磁盘；元数据导出若混入 `provider_type='union'` 或拆包读取归档会误报联合库孤本诱导误删并触发风控；OPDS 输出 `"Progress: N of M"`、暴露冷书直链或无界建索引会致客户端误跳末页、打爆存储或将已读降回未读。
+- **守卫单测**：`internal/httpserver/invariants_gate_test.go`、`internal/httpserver/v40_w2a_test.go`、`internal/httpserver/v28_opds_test.go`、`internal/httpserver/kobo_test.go`、`internal/archive/epub_test.go`、`internal/database/duplicates_export_test.go`、`internal/extmeta/comicinfo_export_test.go`、`internal/httpserver/metadata_tools_export_test.go`。
 
 ### 5.2 OPDS `?convert=jpeg` 必须校验 40M 像素上限与并发信号量
 - **契约红线**：`convertImageToJPEG`（`internal/httpserver/opds.go`）解码整图前必先 `image.DecodeConfig` 拦截超 `maxResamplePixels`（`40,000,000`，16-bit PNG 减半）或宽高 `> 65535` 像素炸弹，复用 `lowBandwidthWorkers` 限并发并将透明 PNG 合成至白底。

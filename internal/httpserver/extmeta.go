@@ -84,6 +84,10 @@ func (s *Server) CleanupMetadataUploads() error {
 
 func (s *Server) metadataRoutes(r chi.Router) {
 	r.Post("/metadata/chain-reminder/dismiss", s.dismissMetadataChainReminder)
+	r.Get("/metadata/export-duplicates-log", s.exportDuplicatesAuditLog)
+	r.Post("/metadata/export-duplicates-log", s.exportDuplicatesAuditLog)
+	r.Get("/metadata/export-comicinfo-zip", s.exportComicInfoZip)
+	r.Post("/metadata/export-comicinfo-zip", s.exportComicInfoZip)
 	r.Group(func(r chi.Router) {
 		r.Use(s.requireMetadata)
 		r.Get("/metadata/overview", s.metadataOverview)
@@ -1073,4 +1077,134 @@ func (s *Server) convertLibraryMetadataSource(w http.ResponseWriter, r *http.Req
 		TargetLibraryIDs: req.TargetLibraryIDs,
 	})
 	s.metadataResult(w, http.StatusCreated, res, err)
+}
+
+func parseExportLibraryIDsQuery(r *http.Request) []string {
+	q := r.URL.Query()
+	var out []string
+	for _, raw := range q["libraryIds"] {
+		for _, part := range strings.Split(raw, ",") {
+			if id := strings.TrimSpace(part); id != "" {
+				out = append(out, id)
+			}
+		}
+	}
+	for _, raw := range q["libraryId"] {
+		if id := strings.TrimSpace(raw); id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// exportDuplicatesAuditLog streams a UTF-8 duplicate manga audit log across physical
+// libraries (strictly excluding virtual union libraries, zero archive unpacking, zero catalog writes).
+// INVARIANT(§1.1, §5.1)
+func (s *Server) exportDuplicatesAuditLog(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ctx := r.Context()
+
+	var libraryIDs []string
+	if r.Method == http.MethodPost {
+		var req struct {
+			LibraryIDs []string `json:"libraryIds"`
+		}
+		if err := decodeOptionalJSON(w, r, &req); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				s.metadataError(w, err)
+				return
+			}
+			writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+			return
+		}
+		libraryIDs = req.LibraryIDs
+	} else {
+		libraryIDs = parseExportLibraryIDsQuery(r)
+	}
+
+	if len(libraryIDs) > 0 {
+		resolved, err := s.store.ResolveLibraryIDs(ctx, libraryIDs)
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		libraryIDs = resolved
+	}
+
+	report, err := s.store.BuildDuplicateAuditReport(ctx, database.DuplicateExportOptions{
+		LibraryIDs: libraryIDs,
+	})
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+
+	filename := "mangaalpha-duplicates-" + time.Now().UTC().Format("20060102-150405") + ".txt"
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-MangaAlpha-Scanned-Libraries", strconv.Itoa(len(report.ScannedLibraries)))
+	w.Header().Set("X-MangaAlpha-Series-Duplicate-Groups", strconv.Itoa(len(report.SeriesGroups)))
+	w.Header().Set("X-MangaAlpha-Book-Duplicate-Groups", strconv.Itoa(len(report.BookGroups)))
+	w.Header().Set("X-MangaAlpha-Reclaimable-Bytes", strconv.FormatInt(report.TotalReclaimableBytes, 10))
+	_ = database.FormatDuplicateAuditReport(w, report)
+}
+
+// exportComicInfoZip streams a ZIP archive of standard ComicInfo.xml files and root manifest.json
+// purely from SQLite metadata tables (strictly excluding virtual union libraries, zero archive
+// unpacking, zero catalog writes, peak memory < 16 MiB).
+// INVARIANT(§1.1, §5.1)
+func (s *Server) exportComicInfoZip(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ctx := r.Context()
+
+	var (
+		rawScope   string
+		libraryIDs []string
+	)
+	if r.Method == http.MethodPost {
+		var req struct {
+			Scope      string   `json:"scope"`
+			LibraryIDs []string `json:"libraryIds"`
+		}
+		if err := decodeOptionalJSON(w, r, &req); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				s.metadataError(w, err)
+				return
+			}
+			writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+			return
+		}
+		rawScope = req.Scope
+		libraryIDs = req.LibraryIDs
+	} else {
+		rawScope = r.URL.Query().Get("scope")
+		libraryIDs = parseExportLibraryIDsQuery(r)
+	}
+
+	scope, err := extmeta.NormalizeComicInfoExportScope(rawScope)
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	if len(libraryIDs) > 0 {
+		resolved, err := s.store.ResolveLibraryIDs(ctx, libraryIDs)
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		libraryIDs = resolved
+	}
+
+	filename := "mangaalpha-comicinfo-" + time.Now().UTC().Format("20060102-150405") + ".zip"
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = extmeta.ExportComicInfoZip(ctx, s.store, w, extmeta.ComicInfoExportOptions{
+		Scope:      scope,
+		LibraryIDs: libraryIDs,
+		TempDir:    s.metadataUploadTempDir(),
+	})
 }

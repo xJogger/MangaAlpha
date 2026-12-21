@@ -5,9 +5,9 @@
 ## 1. 书架缓存与 `shelf_revision` 边界
 
 ### 1.1 只读 GET 端点严禁递增 `shelf_revision.catalog`
-- **契约红线**：书架、详情、缩略图、页图及 Kobo 同步清单均属只读热路径；任何内部懒写回（公开 Bangumi 封面落盘、缓存访问时间记录、Kobo 同步点提交）严禁修改受触发器监控的 `series_metadata`/`book_metadata` 列或递增 `shelf_revision.catalog`。
-- **易踩坑与破坏面**：冷封面拉取顺带 `UPDATE series_metadata` 会反复清空 `groupedShelfCache` 与 `shelf_cache` 并诱发后台 `WarmShelf` 雪崩，拖垮大库列表延迟。
-- **守卫单测**：`internal/httpserver/invariants_gate_test.go`、`internal/thumbnail/pillar1_test.go`。
+- **契约红线**：书架、详情、缩略图、页图、Kobo 同步清单与管理员元数据导出端点（`/admin/api/metadata/export-duplicates-log`、`/admin/api/metadata/export-comicinfo-zip`）均属只读路径；任何内部懒写回（公开 Bangumi 封面落盘、缓存访问时间记录、Kobo 同步点提交）或只读统计/流式导出严禁修改受触发器监控的 `series_metadata`/`book_metadata` 列或递增 `shelf_revision.catalog`。
+- **易踩坑与破坏面**：冷封面拉取顺带 `UPDATE series_metadata` 或只读导出夹带写表会反复清空 `groupedShelfCache` 与 `shelf_cache` 并诱发后台 `WarmShelf` 雪崩，拖垮大库列表延迟。
+- **守卫单测**：`internal/httpserver/invariants_gate_test.go`、`internal/thumbnail/pillar1_test.go`、`internal/database/duplicates_export_test.go`、`internal/httpserver/metadata_tools_export_test.go`。
 
 ### 1.2 元数据触发器列白名单严禁混入内部缓存路径或纯详情字段
 - **契约红线**：`shelfSeriesMetadataColumns` 与 `shelfBookMetadataColumns`（`internal/database/shelf_cache.go`）仅保留直接影响书架卡片排序、筛选、分组或 NSFW 可见性的列，排除 `bgm_cover_path`、`ext_cover_path` 与纯详情列；`fk115_shelf_series_update` 与 `fk115_shelf_books_update` 必用显式 `AFTER UPDATE OF ...`（`books` 追踪 `content_updated_at`/`sort_created_at`/`sort_modified_at`/`number_sort`/`number_sort_override`，排除 `short_id`/`seen_scan_id`/`size`/`updated_at`/`epub_*`；`series` 排除 `short_id`/`seen_scan_id`），保证回填 `short_id` 产生 `+0` `catalog` 与 `+0` `search_fts_dirty`。

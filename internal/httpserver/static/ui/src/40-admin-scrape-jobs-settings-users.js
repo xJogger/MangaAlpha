@@ -424,8 +424,6 @@
   }
 
   function bindLibrarySourceExportCard(body, onConverted) {
-    const allEl = document.getElementById('extmeta-libexp-all-libs');
-    const libCbs = Array.from(body.querySelectorAll('input[data-extmeta-libexp-lib]'));
     const coverEl = document.getElementById('extmeta-libexp-cover-mode');
     const progEl = document.getElementById('extmeta-libexp-progress');
     const pinEl = document.getElementById('extmeta-libexp-pin');
@@ -433,15 +431,13 @@
     const convertBtn = document.getElementById('extmeta-libexp-convert-btn');
     const downloadBtn = document.getElementById('extmeta-libexp-download-btn');
     if (!convertBtn && !downloadBtn) return;
-    const readDraft = () => {
-      const allLibs = allEl ? Boolean(allEl.checked) : true;
-      const d = { allLibs, libraryIds: allLibs ? [] : libCbs.filter((c) => c.checked).map((c) => c.value), coverMode: coverEl ? coverEl.value : 'all_covers', includeReadingProgress: progEl ? Boolean(progEl.checked) : false, pinToTop: pinEl ? Boolean(pinEl.checked) : true, sourceName: nameEl ? nameEl.value.trim() : '' };
-      if (typeof state === 'object' && state) state.extMetaLibExportDraft = d;
-      return d;
-    };
+    const readDraft = extBindPhysLibChecks(body, 'libexp', 'extMetaLibExportDraft', () => ({
+      coverMode: coverEl ? coverEl.value : 'all_covers',
+      includeReadingProgress: progEl ? Boolean(progEl.checked) : false,
+      pinToTop: pinEl ? Boolean(pinEl.checked) : true,
+      sourceName: nameEl ? nameEl.value.trim() : '',
+    }));
     const setBusy = (busy) => { if (convertBtn && convertBtn.isConnected) convertBtn.disabled = busy; if (downloadBtn && downloadBtn.isConnected) downloadBtn.disabled = busy; };
-    if (allEl) allEl.onchange = () => { if (allEl.checked) libCbs.forEach((c) => { c.checked = false; }); readDraft(); };
-    libCbs.forEach((cb) => { cb.onchange = () => { if (cb.checked && allEl) allEl.checked = false; if (!libCbs.some((c) => c.checked) && allEl) allEl.checked = true; readDraft(); }; });
     [coverEl, progEl, pinEl, nameEl].forEach((el) => { if (el) el.onchange = readDraft; });
     if (nameEl) nameEl.oninput = readDraft;
     if (convertBtn) convertBtn.onclick = async () => {
@@ -454,19 +450,9 @@
         if (onConverted) onConverted();
       } catch (err) { toast(err.message, 'error'); } finally { setBusy(false); }
     };
-    if (downloadBtn) downloadBtn.onclick = async () => {
+    if (downloadBtn) downloadBtn.onclick = () => {
       const d = readDraft();
-      setBusy(true);
-      try {
-        const uid = (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
-        const headers = { 'Content-Type': 'application/json', 'X-FK115-UI': '1', ...(uid ? { 'X-FK115-User-Id': uid } : {}) };
-        const resp = await fetch('/admin/api/metadata/export-library-source', { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify({ libraryIds: d.libraryIds, coverMode: d.coverMode, includeReadingProgress: d.includeReadingProgress, sourceName: d.sourceName }) });
-        if (!resp.ok) { let msg = `导出失败 (${resp.status})`; try { const j = await resp.json(); if (j && j.message) msg = j.message; } catch (_) {} throw new Error(msg); }
-        const cd = resp.headers && typeof resp.headers.get === 'function' ? (resp.headers.get('Content-Disposition') || '') : '';
-        const m = cd.match(/filename="([^"]+)"/i);
-        if (!extTriggerBlobDownload(m ? m[1] : 'mangaalpha-library-meta.sqlite', await resp.blob())) throw new Error('当前环境不支持浏览器 Blob 下载');
-        toast('离线元数据 .sqlite 文件已开始下载');
-      } catch (err) { toast(err.message, 'error'); } finally { setBusy(false); }
+      return extPostBlobDownload('/admin/api/metadata/export-library-source', { libraryIds: d.libraryIds, coverMode: d.coverMode, includeReadingProgress: d.includeReadingProgress, sourceName: d.sourceName }, 'mangaalpha-library-meta.sqlite', '离线元数据 .sqlite 文件已开始下载', setBusy);
     };
   }
 
@@ -938,7 +924,8 @@
         </div>
       </div>
 
-      ${renderLibrarySourceExportCardHTML(libs)}
+      ${typeof renderLibrarySourceExportCardHTML === 'function' ? renderLibrarySourceExportCardHTML(libs) : ''}
+      ${typeof renderMetadataDataToolsCardsHTML === 'function' ? renderMetadataDataToolsCardsHTML(libs) : ''}
 
       <details class="card" id="extmeta-export-card">
         <summary>
@@ -1183,7 +1170,8 @@
       };
     });
 
-    bindLibrarySourceExportCard(body, () => void refreshBangumi());
+    if (typeof bindLibrarySourceExportCard === 'function') bindLibrarySourceExportCard(body, () => void refreshBangumi());
+    if (typeof bindMetadataDataToolsCards === 'function') bindMetadataDataToolsCards(body);
 
     if (exportOpen) document.getElementById('extmeta-export-card').open = true;
     const expAllLibsEl = document.getElementById('extmeta-export-all-libs');

@@ -497,8 +497,13 @@ function loadAdminScraperContext({ apiImpl, fetchImpl, confirmResult = true, sta
 
   const downloadStart = appSource.indexOf('  async function startOfflineDownload(');
   const downloadEnd = appSource.indexOf('  function recoverUserContext(', downloadStart);
+  const dataToolsStart = appSource.indexOf('  // --- Admin Metadata Data Tools Cards');
+  const dataToolsEnd = appSource.indexOf('  // --- Admin Libraries Tab', dataToolsStart);
+  const dataToolsSource = dataToolsStart >= 0 && dataToolsEnd > dataToolsStart
+    ? appSource.slice(dataToolsStart, dataToolsEnd)
+    : '';
   const exports = vm.runInContext(
-    actionMenuSource + librariesSource + appSource.slice(downloadStart, downloadEnd) + appSource.slice(start, end) + '\n({ renderAdminLibraries, renderAdminBangumi, paintAdminBangumi, renderAdminJobs, paintAdminJobs, openExtMetaSourceModal, openExtMetaAddSourceModal, openLibraryChainModal, openMappingExportPreviewModal });',
+    actionMenuSource + librariesSource + dataToolsSource + appSource.slice(downloadStart, downloadEnd) + appSource.slice(start, end) + '\n({ renderAdminLibraries, renderAdminBangumi, paintAdminBangumi, renderAdminJobs, paintAdminJobs, openExtMetaSourceModal, openExtMetaAddSourceModal, openLibraryChainModal, openMappingExportPreviewModal });',
     ctx,
   );
   return {
@@ -1454,7 +1459,7 @@ test('copy unification removes engine-one and Mihon-style phrasing and orders sc
   const orderedMarkers = [
     'class="stat-grid stat-grid-4"', 'id="extmeta-guide-details"', 'id="extmeta-agent-card"',
     'id="bgm-nsfw-info-card"', '网络代理设置', '<h3>Bangumi 离线索引库</h3>',
-    'id="extmeta-market-card"', 'id="extmeta-lib-export-card"', 'id="extmeta-export-card"', 'id="bgm-oauth-app-box"',
+    'id="extmeta-market-card"', 'id="extmeta-lib-export-card"', 'id="extmeta-duplicates-card"', 'id="extmeta-comicinfo-card"', 'id="extmeta-export-card"', 'id="bgm-oauth-app-box"',
   ];
   const positions = orderedMarkers.map((marker) => html.indexOf(marker));
   assert.ok(positions.every((pos, index) => pos >= 0 && (!index || pos > positions[index - 1])));
@@ -1475,6 +1480,8 @@ test('copy unification removes engine-one and Mihon-style phrasing and orders sc
     'Bangumi 离线索引库',
     '元数据市场与源管理',
     '书库刮削成果导出 / 转为离线源',
+    '导出重复漫画排查日志 (.txt)',
+    '批量打包导出 ComicInfo.xml (.zip)',
     'Bangumi 进度追踪器（全局 OAuth 应用配置）',
   ]);
   assert.equal(
@@ -2498,4 +2505,93 @@ test('library source export card excludes union libraries, defaults to all_cover
     sourceName: '迁移备份源',
   });
   assert.equal(h.createdAnchors.at(-1).download, 'mangaalpha-library-meta-test.sqlite');
+});
+
+test('metadata data tools cards exclude union libraries, default ComicInfo to edited_only, and download txt/zip with exact payloads', async () => {
+  const fetchCalls = [];
+  const libsWithUnion = [
+    { id: 'lib-local-1', name: '本地主库', providerType: 'local', enabled: true },
+    { id: 'lib-115-2', name: '网盘归档库', providerType: '115', enabled: true, unionParentId: 'lib-union-9' },
+    { id: 'lib-union-9', name: '联合汇总库', providerType: 'union', enabled: true },
+  ];
+
+  const h = loadAdminScraperContext({
+    apiImpl: async () => ({}),
+    fetchImpl: async (url, opts) => {
+      fetchCalls.push({ url, opts });
+      if (url === '/admin/api/metadata/export-duplicates-log') {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (String(k).toLowerCase() === 'content-disposition' ? 'attachment; filename="mangaalpha-duplicates-20250115.txt"' : '') },
+          blob: async () => new h.ctx.Blob(['duplicates report'], { type: 'text/plain; charset=utf-8' }),
+        };
+      }
+      if (url === '/admin/api/metadata/export-comicinfo-zip') {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (String(k).toLowerCase() === 'content-disposition' ? 'attachment; filename="mangaalpha-comicinfo-20250115.zip"' : '') },
+          blob: async () => new h.ctx.Blob(['PK\x03\x04'], { type: 'application/zip' }),
+        };
+      }
+      throw new Error(`unexpected fetch url: ${url}`);
+    },
+  });
+
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), libsWithUnion, {}, sampleOverview());
+
+  // Both cards must exist and strictly exclude virtual union library from physical checkboxes.
+  assert.ok(h.doc.getElementById('extmeta-duplicates-card'), 'expected duplicates audit log card');
+  assert.ok(h.doc.getElementById('extmeta-comicinfo-card'), 'expected ComicInfo.xml batch export card');
+  const dupLibCbs = h.body.querySelectorAll('input[data-extmeta-dup-lib]');
+  const ciLibCbs = h.body.querySelectorAll('input[data-extmeta-ci-lib]');
+  assert.deepEqual(dupLibCbs.map((cb) => cb.value), ['lib-local-1', 'lib-115-2']);
+  assert.deepEqual(ciLibCbs.map((cb) => cb.value), ['lib-local-1', 'lib-115-2']);
+
+  // Verify default options: all physical libraries checked; ComicInfo defaults to edited_only.
+  const dupAll = h.doc.getElementById('extmeta-dup-all-libs');
+  const ciAll = h.doc.getElementById('extmeta-ci-all-libs');
+  const ciEdited = h.doc.getElementById('extmeta-ci-scope-edited');
+  const ciAllScraped = h.doc.getElementById('extmeta-ci-scope-all');
+  assert.equal(dupAll.checked, true);
+  assert.equal(ciAll.checked, true);
+  assert.equal(ciEdited.checked, true);
+  assert.equal(ciAllScraped.checked, false);
+
+  // 1. Export duplicates log with default all physical libraries.
+  await h.doc.getElementById('extmeta-dup-export-btn').onclick();
+  await flushMicrotasks();
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].url, '/admin/api/metadata/export-duplicates-log');
+  assert.equal(fetchCalls[0].opts.method, 'POST');
+  assert.equal(fetchCalls[0].opts.headers['X-FK115-UI'], '1');
+  assert.equal(fetchCalls[0].opts.headers['X-FK115-User-Id'], 'admin');
+  assert.deepEqual(JSON.parse(fetchCalls[0].opts.body), { libraryIds: [] });
+  assert.equal(h.createdAnchors.at(-1).download, 'mangaalpha-duplicates-20250115.txt');
+
+  // 2. Export ComicInfo.xml with default edited_only scope and all physical libraries.
+  await h.doc.getElementById('extmeta-ci-export-btn').onclick();
+  await flushMicrotasks();
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(fetchCalls[1].url, '/admin/api/metadata/export-comicinfo-zip');
+  assert.deepEqual(JSON.parse(fetchCalls[1].opts.body), { scope: 'edited_only', libraryIds: [] });
+  assert.equal(h.createdAnchors.at(-1).download, 'mangaalpha-comicinfo-20250115.zip');
+
+  // 3. Switch ComicInfo scope to all_scraped and select a specific physical library; verify draft survives repaint.
+  ciAllScraped.checked = true;
+  ciAllScraped.onchange();
+  assert.equal(ciEdited.checked, false);
+  ciLibCbs[0].checked = true;
+  ciLibCbs[0].onchange();
+  assert.equal(ciAll.checked, false);
+
+  h.paintAdminBangumi(h.body, sampleBangumiStatus(), libsWithUnion, {}, sampleOverview());
+  assert.equal(h.doc.getElementById('extmeta-ci-scope-all').checked, true);
+  assert.equal(h.doc.getElementById('extmeta-ci-all-libs').checked, false);
+
+  await h.doc.getElementById('extmeta-ci-export-btn').onclick();
+  await flushMicrotasks();
+  assert.equal(fetchCalls.length, 3);
+  assert.deepEqual(JSON.parse(fetchCalls[2].opts.body), { scope: 'all_scraped', libraryIds: ['lib-local-1'] });
 });

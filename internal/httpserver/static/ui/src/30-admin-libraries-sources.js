@@ -2907,31 +2907,67 @@
     });
   }
 
+  function extReadPhysLibDraft(pfx, key) {
+    const a = document.getElementById(`extmeta-${pfx}-all-libs`);
+    const cbs = Array.from(document.querySelectorAll(`input[data-extmeta-${pfx}-lib]`));
+    const s = (typeof state === 'object' && state && state[key]) || {};
+    return {
+      allLibs: a ? Boolean(a.checked) : (s.allLibs !== undefined ? Boolean(s.allLibs) : true),
+      libraryIds: cbs.length > 0 ? cbs.filter((c) => c.checked).map((c) => c.value) : (Array.isArray(s.libraryIds) ? s.libraryIds : []),
+    };
+  }
+
+  function extRenderPhysLibChecks(pfx, pLibs, d) {
+    return `<div class="extmeta-export-checks"><label class="check-row"><input type="checkbox" id="extmeta-${pfx}-all-libs" ${d.allLibs ? 'checked' : ''}><span><strong>全部物理书库</strong></span></label>${pLibs.map((l) => `<label class="check-row"><input type="checkbox" data-extmeta-${pfx}-lib="${esc(l.id)}" value="${esc(l.id)}" ${!d.allLibs && d.libraryIds.includes(l.id) ? 'checked' : ''}><span>${esc(l.name)}${l.enabled === false ? ' <span class="badge badge-warn">已隐藏</span>' : ''}</span></label>`).join('')}</div>`;
+  }
+
+  function extBindPhysLibChecks(body, pfx, key, extraFn) {
+    const allEl = document.getElementById(`extmeta-${pfx}-all-libs`);
+    const cbs = Array.from(body.querySelectorAll(`input[data-extmeta-${pfx}-lib]`));
+    const read = () => {
+      const allLibs = allEl ? Boolean(allEl.checked) : true;
+      const d = Object.assign({ allLibs, libraryIds: allLibs ? [] : cbs.filter((c) => c.checked).map((c) => c.value) }, extraFn ? extraFn() : {});
+      if (typeof state === 'object' && state) state[key] = d;
+      return d;
+    };
+    if (allEl) allEl.onchange = () => { if (allEl.checked) cbs.forEach((c) => { c.checked = false; }); read(); };
+    cbs.forEach((cb) => { cb.onchange = () => { if (cb.checked && allEl) allEl.checked = false; if (!cbs.some((c) => c.checked) && allEl) allEl.checked = true; read(); }; });
+    return read;
+  }
+
+  async function extPostBlobDownload(url, payload, fallback, okMsg, setBusy) {
+    if (setBusy) setBusy(true);
+    try {
+      const uid = (typeof currentUserId === 'function' ? currentUserId() : '') || (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
+      const headers = { 'Content-Type': 'application/json', 'X-FK115-UI': '1', ...(uid ? { 'X-FK115-User-Id': uid } : {}) };
+      const resp = await fetch(url, { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify(payload) });
+      if (!resp.ok) { let msg = `导出失败 (${resp.status})`; try { const j = await resp.json(); if (j && j.message) msg = j.message; } catch (_) {} throw new Error(msg); }
+      const cd = resp.headers && typeof resp.headers.get === 'function' ? (resp.headers.get('Content-Disposition') || '') : '';
+      const m = cd.match(/filename="([^"]+)"/i);
+      if (!extTriggerBlobDownload(m ? m[1] : fallback, await resp.blob())) throw new Error('当前环境不支持浏览器 Blob 下载');
+      toast(okMsg);
+    } catch (err) { toast((err && err.message) || '导出失败', 'error'); } finally { if (setBusy) setBusy(false); }
+  }
+
   function renderLibrarySourceExportCardHTML(libs) {
-    const physicalLibs = (Array.isArray(libs) ? libs : []).filter((l) => l && l.providerType !== 'union');
-    const prevAll = document.getElementById('extmeta-libexp-all-libs');
-    const prevLibs = Array.from(document.querySelectorAll('input[data-extmeta-libexp-lib]'));
+    const pLibs = (Array.isArray(libs) ? libs : []).filter((l) => l && l.providerType !== 'union');
     const prevCover = document.getElementById('extmeta-libexp-cover-mode');
     const prevProg = document.getElementById('extmeta-libexp-progress');
     const prevPin = document.getElementById('extmeta-libexp-pin');
     const prevName = document.getElementById('extmeta-libexp-name');
     const saved = (typeof state === 'object' && state && state.extMetaLibExportDraft) || {};
+    const libD = extReadPhysLibDraft('libexp', 'extMetaLibExportDraft');
     const draft = {
-      allLibs: prevAll ? Boolean(prevAll.checked) : (saved.allLibs !== undefined ? Boolean(saved.allLibs) : true),
-      libraryIds: prevLibs.length > 0 ? prevLibs.filter((c) => c.checked).map((c) => c.value) : (Array.isArray(saved.libraryIds) ? saved.libraryIds : []),
       coverMode: prevCover ? prevCover.value : (saved.coverMode || 'all_covers'),
       includeReadingProgress: prevProg ? Boolean(prevProg.checked) : Boolean(saved.includeReadingProgress),
       pinToTop: prevPin ? Boolean(prevPin.checked) : (saved.pinToTop !== undefined ? Boolean(saved.pinToTop) : true),
       sourceName: prevName ? prevName.value : (typeof saved.sourceName === 'string' ? saved.sourceName : ''),
     };
-    const dis = physicalLibs.length === 0 ? 'disabled' : '';
+    const dis = pLibs.length === 0 ? 'disabled' : '';
     return `<div class="card" id="extmeta-lib-export-card">
       <div class="section-head" style="margin-bottom:8px"><h3>书库刮削成果导出 / 转为离线源</h3><span class="badge">mangaalpha_meta_v2 · 零拆包</span></div>
       <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px">将物理书库的刮削结果与磁盘已缓存封面打包为独立 <code>.sqlite</code> 离线源（自动排除虚拟联合库与空白未刮削作品，全程零拆包、零外网请求；对外分享不勾选阅读进度时零隐私信息）。</p>
-      <div class="field"><label>导出物理书库范围</label><div class="extmeta-export-checks">
-        <label class="check-row"><input type="checkbox" id="extmeta-libexp-all-libs" ${draft.allLibs ? 'checked' : ''}><span><strong>全部物理书库</strong></span></label>
-        ${physicalLibs.map((l) => `<label class="check-row"><input type="checkbox" data-extmeta-libexp-lib="${esc(l.id)}" value="${esc(l.id)}" ${!draft.allLibs && draft.libraryIds.includes(l.id) ? 'checked' : ''}><span>${esc(l.name)}${l.enabled === false ? ' <span class="badge badge-warn">已隐藏</span>' : ''}</span></label>`).join('')}
-      </div></div>
+      <div class="field"><label>导出物理书库范围</label>${extRenderPhysLibChecks('libexp', pLibs, libD)}</div>
       <div class="grid-2" style="gap:10px;margin-bottom:10px">
         <div class="field" style="margin:0"><label for="extmeta-libexp-cover-mode">封面打包策略（仅读磁盘缓存）</label>
           <select id="extmeta-libexp-cover-mode">
