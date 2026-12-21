@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Unified Heavy Verification Entrypoint (Wave 3: 4A Fuzz + 4B dm-delay Soak/Chaos + 4C ARM64 Docker/Redroid APK).
+# Unified Heavy Verification Entrypoint (4A Go/C++17 Fuzz + 4B dm-delay Soak/Chaos + 4C ARM64 Docker/Redroid APK).
 # Produces:
 #   - <out-dir>/HEAVY_VERIFY_REPORT.md
 #   - <out-dir>/heavy-verify.json
@@ -25,13 +25,19 @@ SKIP_GO_FUZZ=0
 SKIP_CPP_FUZZ=0
 ONLY_CPP_FUZZ=0
 SAW_SKIP_FUZZ=0
+SAW_SKIP_GO_FUZZ=0
 SAW_SKIP_CPP_FUZZ=0
+GO_FUZZ_PACKAGES=""
+SAW_GO_FUZZ_PACKAGES=0
+FAIL_FAST=0
 SKIP_SOAK=0
 SKIP_DOCKER=0
 SKIP_APK=0
 RECORD_RECEIPT=0
 NO_RECEIPT=0
 RECEIPTS_DIR_ARG=""
+
+GO_FUZZ_CANONICAL_PACKAGES=(archive extmeta natsort kobo cd2watch cjk)
 
 if [[ "${MA_RECORD_GATE_RECEIPT:-}" == "1" ]]; then
   RECORD_RECEIPT=1
@@ -57,11 +63,15 @@ Options:
   --apk-dir <dir>              Directory containing mangaalpha-arm64.apk and/or mangaalpha-eink.apk
   --skip-fuzz                  Skip Stage 1 (both Go + C++17 fuzzing)
   --skip-go-fuzz               Skip Stage 1 Go native fuzzing only (still runs C++17 libFuzzer)
+  --go-fuzz-packages <csv>     Run only a subset of Go fuzz packages:
+                               archive,extmeta,natsort,kobo,cd2watch,cjk
   --skip-cpp-fuzz              Skip Stage 1 C++17 libFuzzer only (still runs Go native fuzzing)
   --only-cpp-fuzz              Run only Stage 1 C++17 libFuzzer (shorthand for --skip-go-fuzz --skip-soak --skip-docker --skip-apk)
   --skip-soak                  Skip Stage 2 (dm-delay soak + SIGKILL chaos audit)
   --skip-docker                Skip Stage 3 Part 1 (Docker production image E2E)
   --skip-apk                   Skip Stage 3 Part 2 (Redroid ARM64 Release APK smoke)
+  --fail-fast                  Abort remaining stages on first failure (still writes heavy-verify.json)
+  --no-fail-fast               Run all selected stages even after an earlier failure (default)
   --record-receipt             Require clean worktree and attest Schema v2 cpp_fuzz_60s receipt when C++ fuzz passes
   --no-receipt                 Skip recording gate receipt
   --receipts-dir <dir>         Override gate receipts directory (default: $MA_GATE_RECEIPTS_DIR)
@@ -69,21 +79,33 @@ Options:
 EOF
 }
 
+require_opt_arg() {
+  local flag="$1"
+  local count="$2"
+  if [[ "${count}" -lt 2 ]]; then
+    echo "ERROR: ${flag} requires a value" >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --out-dir) OUT_DIR="$2"; shift 2 ;;
-    --fuzz-seconds) FUZZ_SECONDS="$2"; shift 2 ;;
-    --scale) SCALE="$2"; shift 2 ;;
-    --soak-seconds) SOAK_SECONDS="$2"; shift 2 ;;
-    --chaos-storm-seconds) CHAOS_STORM_SECONDS="$2"; shift 2 ;;
+    --out-dir) require_opt_arg "$1" "$#"; OUT_DIR="$2"; shift 2 ;;
+    --fuzz-seconds) require_opt_arg "$1" "$#"; FUZZ_SECONDS="$2"; shift 2 ;;
+    --scale) require_opt_arg "$1" "$#"; SCALE="$2"; shift 2 ;;
+    --soak-seconds) require_opt_arg "$1" "$#"; SOAK_SECONDS="$2"; shift 2 ;;
+    --chaos-storm-seconds) require_opt_arg "$1" "$#"; CHAOS_STORM_SECONDS="$2"; shift 2 ;;
     --use-dm-delay) USE_DM_DELAY=1; shift ;;
     --no-dm-delay) USE_DM_DELAY=0; shift ;;
-    --dm-read-delay-ms) DM_READ_DELAY_MS="$2"; shift 2 ;;
-    --dm-write-delay-ms) DM_WRITE_DELAY_MS="$2"; shift 2 ;;
-    --image-size-gb) IMAGE_SIZE_GB="$2"; shift 2 ;;
-    --apk-dir) APK_DIR="$2"; shift 2 ;;
+    --dm-read-delay-ms) require_opt_arg "$1" "$#"; DM_READ_DELAY_MS="$2"; shift 2 ;;
+    --dm-write-delay-ms) require_opt_arg "$1" "$#"; DM_WRITE_DELAY_MS="$2"; shift 2 ;;
+    --image-size-gb) require_opt_arg "$1" "$#"; IMAGE_SIZE_GB="$2"; shift 2 ;;
+    --apk-dir) require_opt_arg "$1" "$#"; APK_DIR="$2"; shift 2 ;;
     --skip-fuzz) SAW_SKIP_FUZZ=1; SKIP_FUZZ=1; SKIP_GO_FUZZ=1; SKIP_CPP_FUZZ=1; shift ;;
-    --skip-go-fuzz) SKIP_GO_FUZZ=1; shift ;;
+    --skip-go-fuzz) SAW_SKIP_GO_FUZZ=1; SKIP_GO_FUZZ=1; shift ;;
+    --go-fuzz-packages) require_opt_arg "$1" "$#"; SAW_GO_FUZZ_PACKAGES=1; GO_FUZZ_PACKAGES="$2"; shift 2 ;;
+    --go-fuzz-packages=*) SAW_GO_FUZZ_PACKAGES=1; GO_FUZZ_PACKAGES="${1#*=}"; shift ;;
     --skip-cpp-fuzz) SAW_SKIP_CPP_FUZZ=1; SKIP_CPP_FUZZ=1; shift ;;
     --only-cpp-fuzz)
       ONLY_CPP_FUZZ=1
@@ -98,6 +120,8 @@ while [[ $# -gt 0 ]]; do
     --skip-soak) SKIP_SOAK=1; shift ;;
     --skip-docker) SKIP_DOCKER=1; shift ;;
     --skip-apk) SKIP_APK=1; shift ;;
+    --fail-fast) FAIL_FAST=1; shift ;;
+    --no-fail-fast) FAIL_FAST=0; shift ;;
     --record-receipt) RECORD_RECEIPT=1; NO_RECEIPT=0; shift ;;
     --no-receipt) NO_RECEIPT=1; RECORD_RECEIPT=0; shift ;;
     --receipts-dir)
@@ -115,6 +139,34 @@ if [[ "${ONLY_CPP_FUZZ}" -eq 1 && ( "${SAW_SKIP_FUZZ}" -eq 1 || "${SAW_SKIP_CPP_
   echo "ERROR: --only-cpp-fuzz cannot be combined with --skip-fuzz or --skip-cpp-fuzz" >&2
   usage >&2
   exit 2
+fi
+
+if [[ "${SAW_GO_FUZZ_PACKAGES}" -eq 1 ]]; then
+  if [[ -z "${GO_FUZZ_PACKAGES}" || "${GO_FUZZ_PACKAGES}" == *, ]]; then
+    echo "ERROR: --go-fuzz-packages must be a non-empty comma-separated list without trailing comma" >&2
+    usage >&2
+    exit 2
+  fi
+  if [[ "${SAW_SKIP_FUZZ}" -eq 1 || "${SAW_SKIP_GO_FUZZ}" -eq 1 || "${ONLY_CPP_FUZZ}" -eq 1 ]]; then
+    echo "ERROR: --go-fuzz-packages cannot be combined with --skip-fuzz, --skip-go-fuzz, or --only-cpp-fuzz" >&2
+    usage >&2
+    exit 2
+  fi
+  IFS=',' read -r -a _validate_pkgs <<< "${GO_FUZZ_PACKAGES}"
+  for _p in "${_validate_pkgs[@]}"; do
+    _trimmed="${_p//[[:space:]]/}"
+    if [[ -z "${_trimmed}" ]]; then
+      echo "ERROR: --go-fuzz-packages contains an empty entry in '${GO_FUZZ_PACKAGES}'" >&2
+      exit 2
+    fi
+    case "${_trimmed}" in
+      archive|extmeta|natsort|kobo|cd2watch|cjk) ;;
+      *)
+        echo "ERROR: unknown package '${_trimmed}' in --go-fuzz-packages (valid: archive,extmeta,natsort,kobo,cd2watch,cjk)" >&2
+        exit 2
+        ;;
+    esac
+  done
 fi
 
 # INVARIANT(§6.13): sample HEAD before heavy stages start to prevent TOCTOU commit drift.
@@ -148,8 +200,7 @@ OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ma-heavy-all.XXXXXX")"
 TMP_BINS="${TMP_ROOT}/bin"
-TMP_FUZZ="${TMP_ROOT}/fuzz"
-mkdir -p "${TMP_BINS}" "${TMP_FUZZ}"
+mkdir -p "${TMP_BINS}"
 
 cleanup() {
   local rc=$?
@@ -163,6 +214,7 @@ trap 'exit 143' TERM
 RESULTS_TSV="${TMP_ROOT}/stage-results.tsv"
 : > "${RESULTS_TSV}"
 OVERALL_FAILED=0
+ABORTED_BY_FAIL_FAST=0
 CPP_FUZZ_TARGETS_PASSED=0
 CPP_FUZZ_CRASHES=0
 CPP_FUZZ_TARGET_NAMES=()
@@ -175,244 +227,109 @@ record_stage() {
   printf '%s\t%s\t%s\t%s\n' "${name}" "${status}" "${duration_s}" "${detail}" >> "${RESULTS_TSV}"
   if [[ "${status}" == "FAIL" ]]; then
     OVERALL_FAILED=1
-  fi
-}
-
-# ---------------------------------------------------------------------------
-# Stage 1: 4A Go Native Fuzz + C++17 libFuzzer + ASan + UBSan
-# ---------------------------------------------------------------------------
-run_go_fuzz() {
-  local t0 t1 dur
-  t0="$(date +%s)"
-  local go_targets=(
-    "./internal/archive:FuzzZIPListAndRead"
-    "./internal/archive:FuzzRAROpenAndList"
-    "./internal/archive:FuzzPDFSyntaxAndXref"
-    "./internal/archive:FuzzEPUBParseAndDRMProbe"
-    "./internal/extmeta:FuzzTitleCleanAndMagazineIssue"
-    "./internal/extmeta:FuzzFuzzyMatchScore"
-    "./internal/natsort:FuzzLessProperties"
-    "./internal/natsort:FuzzLessStrictWeakOrderASCII"
-    "./internal/kobo:FuzzKoboSyncTokenAndRoutes"
-    "./internal/kobo:FuzzKoboShortAliasAndDeviceProfile"
-    "./internal/kobo:FuzzKoboUploadPathGuard"
-    "./internal/cd2watch:FuzzDecodeCD2PushFrame"
-    "./internal/cjk:FuzzCanonicalizeUnicodeIdempotent"
-  )
-
-  local fail_count=0
-  local log_file="${OUT_DIR}/logs/go-fuzz.log"
-  : > "${log_file}"
-
-  for spec in "${go_targets[@]}"; do
-    local pkg="${spec%%:*}"
-    local fn="${spec##*:}"
-    local target_log="${TMP_ROOT}/go-fuzz-${fn}.log"
-    : > "${target_log}"
-    echo "=== [4A Go Fuzz] ${pkg} ${fn} (${FUZZ_SECONDS}s) ===" | tee -a "${log_file}"
-    if ! (cd "${REPO_ROOT}" && go test -p 4 "${pkg}" -run='^$' -fuzz="^${fn}$" -fuzztime="${FUZZ_SECONDS}s") > "${target_log}" 2>&1; then
-      cat "${target_log}" >> "${log_file}"
-      # Preserve any failing seed corpus generated by `go test -fuzz` and keep repo clean.
-      local pkg_rel="${pkg#./}"
-      local crash_rel="${pkg_rel}/testdata/fuzz"
-      local crash_src="${REPO_ROOT}/${crash_rel}/${fn}"
-      local has_crash=0
-      if [[ -d "${crash_src}" ]] && [[ -n "$(ls -A "${crash_src}" 2>/dev/null || true)" ]]; then
-        has_crash=1
-        mkdir -p "${OUT_DIR}/crashes/go/${fn}"
-        cp -a "${crash_src}/." "${OUT_DIR}/crashes/go/${fn}/" || true
-      fi
-      if git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        if [[ -n "$(git -C "${REPO_ROOT}" status --porcelain -uall -- "${crash_rel}" 2>/dev/null || true)" ]]; then
-          git -C "${REPO_ROOT}" clean -fd -- "${crash_rel}" >/dev/null 2>&1 || true
-          rmdir "${REPO_ROOT}/${pkg_rel}/testdata" 2>/dev/null || true
-        fi
-      fi
-      # Guard against Go stdlib CoordinateFuzzing shutdown race (context.cancelCtx.cancel
-      # closes parent doneC before propagating err to child fuzzCtx, causing fuzz.go:129
-      # `err == fuzzCtx.Err()` to observe nil and return bare `context deadline exceeded`
-      # after full -fuzztime with 0 crashes). Only tolerate when zero crash artifacts exist
-      # and the failure output is strictly and exclusively that bare shutdown race.
-      if [[ "${has_crash}" -eq 0 ]] && python3 - "${target_log}" "${fn}" "${FUZZ_SECONDS}" <<'PY_SHUTDOWN_RACE'
-import re
-import sys
-
-log_path, fn_name, min_sec_s = sys.argv[1], sys.argv[2], sys.argv[3]
-min_sec = float(min_sec_s)
-with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-    text = f.read()
-
-forbidden = (
-    "Failing input written to",
-    "panic:",
-    "fuzzing process hung",
-    "terminated unexpectedly",
-    "build failed",
-)
-if any(tok in text for tok in forbidden):
-    sys.exit(1)
-
-lines = text.splitlines()
-if not any(line.startswith("fuzz: elapsed:") for line in lines):
-    sys.exit(1)
-
-fail_pat = re.compile(rf"^--- FAIL: {re.escape(fn_name)} \(([0-9]+(?:\.[0-9]+)?)s\)$")
-fail_idxs = [i for i, line in enumerate(lines) if line.startswith("--- FAIL:")]
-if len(fail_idxs) != 1:
-    sys.exit(1)
-
-idx = fail_idxs[0]
-m = fail_pat.match(lines[idx])
-if not m or float(m.group(1)) < min_sec:
-    sys.exit(1)
-
-between = []
-saw_fail_footer = False
-for line in lines[idx + 1 :]:
-    if line.strip() == "FAIL":
-        saw_fail_footer = True
-        break
-    between.append(line.strip())
-
-if not saw_fail_footer or between != ["context deadline exceeded"]:
-    sys.exit(1)
-sys.exit(0)
-PY_SHUTDOWN_RACE
-      then
-        echo "[WARN] [4A Go Fuzz] ${fn} completed full ${FUZZ_SECONDS}s with 0 crash artifacts and hit only Go stdlib CoordinateFuzzing shutdown race (context deadline exceeded); treating as PASS" | tee -a "${log_file}"
-      else
-        fail_count=$((fail_count + 1))
-      fi
-    else
-      cat "${target_log}" >> "${log_file}"
+    if [[ "${FAIL_FAST}" -eq 1 ]]; then
+      ABORTED_BY_FAIL_FAST=1
     fi
-  done
-
-  t1="$(date +%s)"
-  dur=$((t1 - t0))
-  if [[ "${fail_count}" -gt 0 ]]; then
-    record_stage "4A_go_fuzz" "FAIL" "${dur}" "${fail_count}/${#go_targets[@]} Go fuzz targets failed (see logs/go-fuzz.log)"
-  else
-    record_stage "4A_go_fuzz" "PASS" "${dur}" "${#go_targets[@]} Go fuzz targets passed (${FUZZ_SECONDS}s each)"
   fi
 }
 
-run_cpp_fuzz() {
-  local t0 t1 dur
-  t0="$(date +%s)"
-  local log_file="${OUT_DIR}/logs/cpp-fuzz.log"
-  : > "${log_file}"
-
-  # Auto-mount optional local LLVM/libtinfo.so.5 compat libraries (idempotent prepend; silent no-op if absent).
-  if [[ -n "${HOME:-}" ]]; then
-    local compat_dir
-    for compat_dir in \
-      "${HOME}/.local/opt/llvm-18.1.8/compat-libs/usr/lib/x86_64-linux-gnu" \
-      "${HOME}/.local/opt/llvm-18.1.8/compat-libs/lib/x86_64-linux-gnu" \
-      "${HOME}/.local/opt/llvm-18.1.8/compat-libs/usr/lib/aarch64-linux-gnu" \
-      "${HOME}/.local/opt/llvm-18.1.8/compat-libs/lib/aarch64-linux-gnu"; do
-      if [[ -d "${compat_dir}" ]]; then
-        case ":${LD_LIBRARY_PATH:-}:" in
-          *":${compat_dir}:"*) ;;
-          *)
-            export LD_LIBRARY_PATH="${compat_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-            ;;
-        esac
-      fi
+# ---------------------------------------------------------------------------
+# Stage 1a: 4A Go Native Fuzz (6 independent package sub-stages)
+# ---------------------------------------------------------------------------
+if [[ "${SKIP_FUZZ}" -eq 1 || "${SKIP_GO_FUZZ}" -eq 1 ]]; then
+  go_skip_reason="skipped by --skip-go-fuzz"
+  if [[ "${SKIP_FUZZ}" -eq 1 ]]; then
+    go_skip_reason="skipped by --skip-fuzz"
+  elif [[ "${ONLY_CPP_FUZZ}" -eq 1 ]]; then
+    go_skip_reason="skipped by --only-cpp-fuzz"
+  fi
+  for pkg_key in "${GO_FUZZ_CANONICAL_PACKAGES[@]}"; do
+    record_stage "go-fuzz:${pkg_key}" "SKIPPED" "0" "${go_skip_reason}"
+  done
+else
+  go_fuzz_args=(
+    --repo-root "${REPO_ROOT}"
+    --out-dir "${OUT_DIR}"
+    --results-tsv "${RESULTS_TSV}"
+    --fuzz-seconds "${FUZZ_SECONDS}"
+  )
+  if [[ -n "${GO_FUZZ_PACKAGES}" ]]; then
+    go_fuzz_args+=(--packages "${GO_FUZZ_PACKAGES}")
+  fi
+  if [[ "${FAIL_FAST}" -eq 1 ]]; then
+    go_fuzz_args+=(--fail-fast)
+  else
+    go_fuzz_args+=(--no-fail-fast)
+  fi
+  go_fuzz_rc=0
+  if [[ -f "${SCRIPT_DIR}/go_fuzz_runner.sh" ]]; then
+    bash "${SCRIPT_DIR}/go_fuzz_runner.sh" "${go_fuzz_args[@]}" || go_fuzz_rc=$?
+  else
+    echo "ERROR: missing decoupled runner ${SCRIPT_DIR}/go_fuzz_runner.sh" >&2
+    go_fuzz_rc=127
+    for pkg_key in "${GO_FUZZ_CANONICAL_PACKAGES[@]}"; do
+      record_stage "go-fuzz:${pkg_key}" "FAIL" "0" "missing go_fuzz_runner.sh"
     done
   fi
-
-  if ! command -v clang++ >/dev/null 2>&1; then
-    t1="$(date +%s)"
-    dur=$((t1 - t0))
-    record_stage "4A_cpp_libfuzzer" "FAIL" "${dur}" "clang++ with libFuzzer not found in PATH"
-    return
+  if [[ "${go_fuzz_rc}" -ne 0 ]]; then
+    OVERALL_FAILED=1
+    if [[ "${FAIL_FAST}" -eq 1 ]]; then
+      ABORTED_BY_FAIL_FAST=1
+    fi
   fi
+fi
 
-  local jni_dir="${REPO_ROOT}/android/app/src/main/jni"
-  local fail_count=0
-  local asan_opts="detect_leaks=0:halt_on_error=1"
-  local ubsan_opts="print_stacktrace=1:halt_on_error=1"
-
-  run_one_cpp_fuzzer() {
-    local name="$1"
-    shift
-    local bin="${TMP_FUZZ}/${name}"
-    local corpus="${TMP_FUZZ}/corpus-${name}"
-    local crash_dir="${TMP_FUZZ}/crash-${name}"
-    mkdir -p "${corpus}" "${crash_dir}"
-    local target_failed=0
-    echo "=== [4A C++17 libFuzzer] Building ${name} ===" | tee -a "${log_file}"
-    if ! clang++ -std=c++17 -O1 -g -fsanitize=fuzzer,address,undefined \
-      -I"${jni_dir}" "$@" -o "${bin}" -lm >> "${log_file}" 2>&1; then
-      fail_count=$((fail_count + 1))
-      return
-    fi
-    echo "=== [4A C++17 libFuzzer] Running ${name} (${FUZZ_SECONDS}s) ===" | tee -a "${log_file}"
-    if ! ASAN_OPTIONS="${asan_opts}" UBSAN_OPTIONS="${ubsan_opts}" \
-      "${bin}" "${corpus}" \
-      -max_total_time="${FUZZ_SECONDS}" \
-      -artifact_prefix="${crash_dir}/" >> "${log_file}" 2>&1; then
-      fail_count=$((fail_count + 1))
-      target_failed=1
-    fi
-    if [[ -n "$(ls -A "${crash_dir}" 2>/dev/null || true)" ]]; then
-      mkdir -p "${OUT_DIR}/crashes/cpp/${name}"
-      cp -a "${crash_dir}/." "${OUT_DIR}/crashes/cpp/${name}/" || true
-      fail_count=$((fail_count + 1))
-      target_failed=1
-      CPP_FUZZ_CRASHES=$((CPP_FUZZ_CRASHES + $(find "${crash_dir}" -maxdepth 1 -type f | wc -l)))
-    fi
-    if [[ "${target_failed}" -eq 0 ]]; then
-      CPP_FUZZ_TARGETS_PASSED=$((CPP_FUZZ_TARGETS_PASSED + 1))
-      CPP_FUZZ_TARGET_NAMES+=("${name}")
-    fi
-  }
-
-  run_one_cpp_fuzzer "fuzz_bubble_detector" \
-    "${jni_dir}/bubble_micro_unet_core.cpp" \
-    "${jni_dir}/bubble_detector_core.cpp" \
-    "${jni_dir}/tests/fuzz_bubble_detector.cpp"
-
-  run_one_cpp_fuzzer "fuzz_spatial_color_filter" \
-    "${jni_dir}/spatial_filter_core.cpp" \
-    "${jni_dir}/color_lut_core.cpp" \
-    "${jni_dir}/tests/fuzz_spatial_color_filter.cpp"
-
-  t1="$(date +%s)"
-  dur=$((t1 - t0))
-  if [[ "${fail_count}" -gt 0 ]]; then
-    record_stage "4A_cpp_libfuzzer" "FAIL" "${dur}" "C++17 libFuzzer reported ${fail_count} failure(s) (see logs/cpp-fuzz.log)"
-  else
-    record_stage "4A_cpp_libfuzzer" "PASS" "${dur}" "2 C++17 ASan+UBSan libFuzzer targets passed (${FUZZ_SECONDS}s each)"
+# ---------------------------------------------------------------------------
+# Stage 1b: 4A C++17 libFuzzer + ASan + UBSan
+# ---------------------------------------------------------------------------
+if [[ "${ABORTED_BY_FAIL_FAST}" -eq 1 ]]; then
+  record_stage "cpp-fuzz" "SKIPPED" "0" "skipped due to --fail-fast"
+elif [[ "${SKIP_FUZZ}" -eq 1 || "${SKIP_CPP_FUZZ}" -eq 1 ]]; then
+  cpp_skip_reason="skipped by --skip-cpp-fuzz"
+  if [[ "${SKIP_FUZZ}" -eq 1 ]]; then
+    cpp_skip_reason="skipped by --skip-fuzz"
   fi
-}
-
-if [[ "${SKIP_FUZZ}" -eq 1 ]]; then
-  record_stage "4A_go_fuzz" "SKIPPED" "0" "skipped by --skip-fuzz"
-  record_stage "4A_cpp_libfuzzer" "SKIPPED" "0" "skipped by --skip-fuzz"
+  record_stage "cpp-fuzz" "SKIPPED" "0" "${cpp_skip_reason}"
 else
-  if [[ "${SKIP_GO_FUZZ}" -eq 0 ]]; then
-    run_go_fuzz
+  cpp_meta="${TMP_ROOT}/cpp-fuzz.meta"
+  cpp_fuzz_args=(
+    --repo-root "${REPO_ROOT}"
+    --out-dir "${OUT_DIR}"
+    --results-tsv "${RESULTS_TSV}"
+    --fuzz-seconds "${FUZZ_SECONDS}"
+    --meta-out "${cpp_meta}"
+  )
+  if [[ "${FAIL_FAST}" -eq 1 ]]; then
+    cpp_fuzz_args+=(--fail-fast)
   else
-    go_skip_reason="skipped by --skip-go-fuzz"
-    if [[ "${ONLY_CPP_FUZZ}" -eq 1 ]]; then
-      go_skip_reason="skipped by --only-cpp-fuzz"
-    fi
-    record_stage "4A_go_fuzz" "SKIPPED" "0" "${go_skip_reason}"
+    cpp_fuzz_args+=(--no-fail-fast)
   fi
-
-  if [[ "${SKIP_CPP_FUZZ}" -eq 0 ]]; then
-    run_cpp_fuzz
+  cpp_fuzz_rc=0
+  if [[ -f "${SCRIPT_DIR}/cpp_fuzz_runner.sh" ]]; then
+    bash "${SCRIPT_DIR}/cpp_fuzz_runner.sh" "${cpp_fuzz_args[@]}" || cpp_fuzz_rc=$?
   else
-    record_stage "4A_cpp_libfuzzer" "SKIPPED" "0" "skipped by --skip-cpp-fuzz"
+    echo "ERROR: missing decoupled runner ${SCRIPT_DIR}/cpp_fuzz_runner.sh" >&2
+    cpp_fuzz_rc=127
+    record_stage "cpp-fuzz" "FAIL" "0" "missing cpp_fuzz_runner.sh"
+  fi
+  if [[ -f "${cpp_meta}" ]]; then
+    # shellcheck disable=SC1090
+    source "${cpp_meta}"
+  fi
+  if [[ "${cpp_fuzz_rc}" -ne 0 ]]; then
+    OVERALL_FAILED=1
+    if [[ "${FAIL_FAST}" -eq 1 ]]; then
+      ABORTED_BY_FAIL_FAST=1
+    fi
   fi
 fi
 
 # ---------------------------------------------------------------------------
 # Stage 2: 4B dm-delay Soak & SIGKILL Crash-Recovery Audit
 # ---------------------------------------------------------------------------
-if [[ "${SKIP_SOAK}" -eq 0 ]]; then
+if [[ "${ABORTED_BY_FAIL_FAST}" -eq 1 ]]; then
+  record_stage "soak" "SKIPPED" "0" "skipped due to --fail-fast"
+elif [[ "${SKIP_SOAK}" -eq 0 ]]; then
   t0="$(date +%s)"
   soak_out="${OUT_DIR}/soak"
   mkdir -p "${soak_out}"
@@ -453,92 +370,151 @@ if [[ "${SKIP_SOAK}" -eq 0 ]]; then
     fi
     t1="$(date +%s)"
     if [[ "${soak_rc}" -eq 0 ]]; then
-      record_stage "4B_soak_and_chaos" "PASS" "$((t1 - t0))" "scale=${SCALE}, soak=${SOAK_SECONDS}s, zero rollup drift & clean SIGKILL recovery"
+      record_stage "soak" "PASS" "$((t1 - t0))" "scale=${SCALE}, soak=${SOAK_SECONDS}s, zero rollup drift & clean SIGKILL recovery"
     else
-      record_stage "4B_soak_and_chaos" "FAIL" "$((t1 - t0))" "soak_and_chaos.py failed (see logs/soak-chaos.log & soak/soak-chaos-report.md)"
+      record_stage "soak" "FAIL" "$((t1 - t0))" "soak_and_chaos.py failed (see logs/soak-chaos.log & soak/soak-chaos-report.md)"
     fi
   else
     t1="$(date +%s)"
-    record_stage "4B_soak_and_chaos" "FAIL" "$((t1 - t0))" "failed to build mangaalpha/perfseed binaries (see logs/soak-build.log)"
+    record_stage "soak" "FAIL" "$((t1 - t0))" "failed to build mangaalpha/perfseed binaries (see logs/soak-build.log)"
   fi
 else
   soak_skip_reason="skipped by --skip-soak"
   if [[ "${ONLY_CPP_FUZZ}" -eq 1 ]]; then
     soak_skip_reason="skipped by --only-cpp-fuzz"
   fi
-  record_stage "4B_soak_and_chaos" "SKIPPED" "0" "${soak_skip_reason}"
+  record_stage "soak" "SKIPPED" "0" "${soak_skip_reason}"
 fi
 
 # ---------------------------------------------------------------------------
-# Stage 3: 4C Native ARM64 Docker Prod + Redroid Release APK Smoke
+# Stage 3a: 4C Native ARM64 Docker Prod Verification
 # ---------------------------------------------------------------------------
-if [[ "${SKIP_DOCKER}" -eq 1 && "${SKIP_APK}" -eq 1 ]]; then
-  arm64_skip_reason="skipped by --skip-docker and --skip-apk"
+ARM64_OUT="${OUT_DIR}/arm64"
+ARM64_COMBINED_LOG="${OUT_DIR}/logs/arm64-prod-apk.log"
+DOCKER_SUBREPORT="${TMP_ROOT}/arm64-docker-report.json"
+APK_SUBREPORT="${TMP_ROOT}/arm64-apk-report.json"
+if [[ "${ABORTED_BY_FAIL_FAST}" -eq 0 && ( "${SKIP_DOCKER}" -eq 0 || "${SKIP_APK}" -eq 0 ) ]]; then
+  : > "${ARM64_COMBINED_LOG}"
+fi
+
+if [[ "${ABORTED_BY_FAIL_FAST}" -eq 1 ]]; then
+  record_stage "docker" "SKIPPED" "0" "skipped due to --fail-fast"
+elif [[ "${SKIP_DOCKER}" -eq 1 ]]; then
+  docker_skip_reason="skipped by --skip-docker"
   if [[ "${ONLY_CPP_FUZZ}" -eq 1 ]]; then
-    arm64_skip_reason="skipped by --only-cpp-fuzz"
+    docker_skip_reason="skipped by --only-cpp-fuzz"
   fi
-  record_stage "4C_arm64_prod_and_apk" "SKIPPED" "0" "${arm64_skip_reason}"
+  record_stage "docker" "SKIPPED" "0" "${docker_skip_reason}"
 else
   t0="$(date +%s)"
-  arm64_out="${OUT_DIR}/arm64"
-  mkdir -p "${arm64_out}"
-  arm64_args=(--repo-root "${REPO_ROOT}" --out-dir "${arm64_out}")
-  if [[ -n "${APK_DIR}" ]]; then
-    arm64_args+=(--apk-dir "${APK_DIR}")
+  mkdir -p "${ARM64_OUT}"
+  echo "=== [4C ARM64 Docker Prod] Running arm64_prod_and_apk.sh (--skip-apk) ==="
+  docker_rc=0
+  bash "${SCRIPT_DIR}/arm64_prod_and_apk.sh" \
+    --repo-root "${REPO_ROOT}" \
+    --out-dir "${ARM64_OUT}" \
+    --skip-apk > "${OUT_DIR}/logs/arm64-docker.log" 2>&1 || docker_rc=$?
+  cat "${OUT_DIR}/logs/arm64-docker.log" >> "${ARM64_COMBINED_LOG}" || true
+  if [[ -f "${ARM64_OUT}/arm64-prod-apk-report.json" ]]; then
+    cp -f "${ARM64_OUT}/arm64-prod-apk-report.json" "${DOCKER_SUBREPORT}"
   fi
-  if [[ "${SKIP_DOCKER}" -eq 1 ]]; then
-    arm64_args+=(--skip-docker)
-  fi
-  if [[ "${SKIP_APK}" -eq 1 ]]; then
-    arm64_args+=(--skip-apk)
-  fi
-  echo "=== [4C ARM64 Prod & APK] Running arm64_prod_and_apk.sh ==="
-  if bash "${SCRIPT_DIR}/arm64_prod_and_apk.sh" "${arm64_args[@]}" > "${OUT_DIR}/logs/arm64-prod-apk.log" 2>&1; then
-    t1="$(date +%s)"
-    record_stage "4C_arm64_prod_and_apk" "PASS" "$((t1 - t0))" "Docker production E2E & ARM64 APK checks passed (see arm64/arm64-prod-apk-report.json)"
+  t1="$(date +%s)"
+  if [[ "${docker_rc}" -eq 0 ]]; then
+    record_stage "docker" "PASS" "$((t1 - t0))" "Docker production E2E passed (see logs/arm64-docker.log & arm64/arm64-prod-apk-report.json)"
   else
-    t1="$(date +%s)"
-    record_stage "4C_arm64_prod_and_apk" "FAIL" "$((t1 - t0))" "arm64_prod_and_apk.sh failed (see logs/arm64-prod-apk.log)"
+    record_stage "docker" "FAIL" "$((t1 - t0))" "Docker production E2E failed (see logs/arm64-docker.log)"
   fi
 fi
 
-SKIPPED_STAGES=()
-if [[ "${SKIP_FUZZ}" -eq 1 || "${SKIP_GO_FUZZ}" -eq 1 ]]; then
-  SKIPPED_STAGES+=("go-fuzz")
+# ---------------------------------------------------------------------------
+# Stage 3b: 4C Redroid ARM64 Release APK Smoke
+# ---------------------------------------------------------------------------
+if [[ "${ABORTED_BY_FAIL_FAST}" -eq 1 ]]; then
+  record_stage "apk" "SKIPPED" "0" "skipped due to --fail-fast"
+elif [[ "${SKIP_APK}" -eq 1 ]]; then
+  apk_skip_reason="skipped by --skip-apk"
+  if [[ "${ONLY_CPP_FUZZ}" -eq 1 ]]; then
+    apk_skip_reason="skipped by --only-cpp-fuzz"
+  fi
+  record_stage "apk" "SKIPPED" "0" "${apk_skip_reason}"
+else
+  t0="$(date +%s)"
+  mkdir -p "${ARM64_OUT}"
+  apk_args=(--repo-root "${REPO_ROOT}" --out-dir "${ARM64_OUT}" --skip-docker)
+  if [[ -n "${APK_DIR}" ]]; then
+    apk_args+=(--apk-dir "${APK_DIR}")
+  fi
+  echo "=== [4C ARM64 APK Smoke] Running arm64_prod_and_apk.sh (--skip-docker) ==="
+  apk_rc=0
+  bash "${SCRIPT_DIR}/arm64_prod_and_apk.sh" "${apk_args[@]}" > "${OUT_DIR}/logs/arm64-apk.log" 2>&1 || apk_rc=$?
+  cat "${OUT_DIR}/logs/arm64-apk.log" >> "${ARM64_COMBINED_LOG}" || true
+  if [[ -f "${ARM64_OUT}/arm64-prod-apk-report.json" ]]; then
+    cp -f "${ARM64_OUT}/arm64-prod-apk-report.json" "${APK_SUBREPORT}"
+  fi
+  t1="$(date +%s)"
+  if [[ "${apk_rc}" -eq 0 ]]; then
+    record_stage "apk" "PASS" "$((t1 - t0))" "ARM64 Release APK smoke passed (see logs/arm64-apk.log & arm64/arm64-prod-apk-report.json)"
+  else
+    record_stage "apk" "FAIL" "$((t1 - t0))" "ARM64 Release APK smoke failed (see logs/arm64-apk.log)"
+  fi
 fi
-if [[ "${SKIP_FUZZ}" -eq 1 || "${SKIP_CPP_FUZZ}" -eq 1 ]]; then
-  SKIPPED_STAGES+=("cpp-fuzz")
-fi
-if [[ "${SKIP_SOAK}" -eq 1 ]]; then
-  SKIPPED_STAGES+=("soak")
-fi
-if [[ "${SKIP_DOCKER}" -eq 1 ]]; then
-  SKIPPED_STAGES+=("docker")
-fi
-if [[ "${SKIP_APK}" -eq 1 ]]; then
-  SKIPPED_STAGES+=("apk")
+
+# Merge docker & apk sub-reports into arm64/arm64-prod-apk-report.json when both ran.
+if [[ -f "${DOCKER_SUBREPORT}" && -f "${APK_SUBREPORT}" ]]; then
+  PYTHONDONTWRITEBYTECODE=1 python3 - "${DOCKER_SUBREPORT}" "${APK_SUBREPORT}" "${ARM64_OUT}/arm64-prod-apk-report.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+d_rep = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+a_rep = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+merged = {
+    "arch": d_rep.get("arch") or a_rep.get("arch") or "",
+    "passed": bool(d_rep.get("passed")) and bool(a_rep.get("passed")),
+    "dockerProd": d_rep.get("dockerProd", {"status": "SKIPPED", "detail": ""}),
+    "watchAgent": d_rep.get("watchAgent", {"status": "SKIPPED", "detail": ""}),
+    "redroidApk": a_rep.get("redroidApk", {"status": "SKIPPED", "detail": "", "apks": []}),
+}
+Path(sys.argv[3]).write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
 fi
 
 # ---------------------------------------------------------------------------
 # Aggregate Reports: heavy-verify.json & HEAVY_VERIFY_REPORT.md
+# (Always executed, including after --fail-fast abort, for 1A partial attestation!)
 # ---------------------------------------------------------------------------
-PYTHONDONTWRITEBYTECODE=1 python3 - "${RESULTS_TSV}" "${OUT_DIR}" "${OVERALL_FAILED}" "${REPO_ROOT}" "${FUZZ_SECONDS}" "${CPP_FUZZ_TARGETS_PASSED}" "${CPP_FUZZ_CRASHES}" ${SKIPPED_STAGES[@]+"${SKIPPED_STAGES[@]}"} <<'PY'
+PYTHONDONTWRITEBYTECODE=1 python3 - \
+  "${RESULTS_TSV}" "${OUT_DIR}" "${OVERALL_FAILED}" "${ABORTED_BY_FAIL_FAST}" \
+  "${REPO_ROOT}" "${FUZZ_SECONDS}" "${CPP_FUZZ_TARGETS_PASSED}" "${CPP_FUZZ_CRASHES}" <<'PY'
 import json
-import os
 import platform
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+CANONICAL_STAGES = (
+    "go-fuzz:archive",
+    "go-fuzz:extmeta",
+    "go-fuzz:natsort",
+    "go-fuzz:kobo",
+    "go-fuzz:cd2watch",
+    "go-fuzz:cjk",
+    "cpp-fuzz",
+    "soak",
+    "docker",
+    "apk",
+)
+CANONICAL_SET = set(CANONICAL_STAGES)
+
 tsv_path = Path(sys.argv[1])
 out_dir = Path(sys.argv[2])
 overall_failed = int(sys.argv[3]) != 0
-repo_root = Path(sys.argv[4])
-fuzz_seconds = int(sys.argv[5])
-cpp_fuzz_targets_passed = int(sys.argv[6])
-cpp_fuzz_crashes = int(sys.argv[7])
-skipped_stages = sorted({s for s in sys.argv[8:] if s})
+aborted_by_fail_fast = int(sys.argv[4]) != 0
+repo_root = Path(sys.argv[5])
+fuzz_seconds = int(sys.argv[6])
+cpp_fuzz_targets_passed = int(sys.argv[7])
+cpp_fuzz_crashes = int(sys.argv[8])
 
 commit_sha = ""
 tree_oid = ""
@@ -557,6 +533,7 @@ except Exception:
     pass
 
 stages = []
+status_by_stage = {}
 for line in tsv_path.read_text(encoding="utf-8").splitlines():
     if not line.strip():
         continue
@@ -567,6 +544,12 @@ for line in tsv_path.read_text(encoding="utf-8").splitlines():
         "durationSeconds": int(dur),
         "detail": detail,
     })
+    if name in CANONICAL_SET:
+        status_by_stage[name] = status
+
+passed_stages = [s for s in CANONICAL_STAGES if status_by_stage.get(s) == "PASS"]
+failed_stages = [s for s in CANONICAL_STAGES if status_by_stage.get(s) == "FAIL"]
+skipped_stages = [s for s in CANONICAL_STAGES if status_by_stage.get(s) not in ("PASS", "FAIL")]
 
 crash_dir = out_dir / "crashes"
 crash_files = sorted(
@@ -589,10 +572,13 @@ summary = {
     "commitSha": commit_sha,
     "treeOid": tree_oid,
     "dirtyWorktree": dirty_worktree,
-    "passed": (not overall_failed) and len(crash_files) == 0,
+    "passed": (not overall_failed) and len(failed_stages) == 0 and len(crash_files) == 0,
+    "abortedByFailFast": aborted_by_fail_fast,
     "fuzzSeconds": fuzz_seconds,
     "cppFuzzTargetsPassed": cpp_fuzz_targets_passed,
     "cppFuzzCrashes": cpp_fuzz_crashes,
+    "passedStages": passed_stages,
+    "failedStages": failed_stages,
     "skippedStages": skipped_stages,
     "stages": stages,
     "crashArtifacts": crash_files,
@@ -608,6 +594,10 @@ md_lines = [
     f"- **Overall Status**: `{'PASS' if summary['passed'] else 'FAIL'}`",
     f"- **Generated At (UTC)**: `{summary['generatedAt']}`",
     f"- **Host Arch**: `{summary['arch']}`",
+    f"- **Aborted By Fail-Fast**: `{summary['abortedByFailFast']}`",
+    f"- **Passed Stages ({len(passed_stages)})**: `{', '.join(passed_stages) or '(none)'}`",
+    f"- **Failed Stages ({len(failed_stages)})**: `{', '.join(failed_stages) or '(none)'}`",
+    f"- **Skipped Stages ({len(skipped_stages)})**: `{', '.join(skipped_stages) or '(none)'}`",
     f"- **Crash Artifacts**: `{len(crash_files)}`",
     "",
     "| Stage | Status | Duration (s) | Detail |",

@@ -718,6 +718,9 @@ class PrePushLayer2HardLocksTests(unittest.TestCase):
                     "sandbox_warm_restart_ms": 190,
                     "error_count": 0,
                     "sqlite_busy_count": 0,
+                    "conservation_audit_passed": True,
+                    "thumbnail_http_probes_passed": True,
+                    "thumbnail_http_probes_checked": 2,
                 }
 
             # 1. Seed published v4.6.0 baseline tag

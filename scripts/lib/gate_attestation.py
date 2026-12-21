@@ -62,8 +62,17 @@ ANDROID_KVM_SLOT_EXPECTATIONS: dict[str, tuple[int, str]] = {
     "api34:standard": (34, "standard"),
 }
 
+GCP_GO_FUZZ_SUBSTAGES: tuple[str, ...] = (
+    "go-fuzz:archive",
+    "go-fuzz:extmeta",
+    "go-fuzz:natsort",
+    "go-fuzz:kobo",
+    "go-fuzz:cd2watch",
+    "go-fuzz:cjk",
+)
+
 GCP_STAGE_ORDER: tuple[str, ...] = (
-    "go-fuzz",
+    *GCP_GO_FUZZ_SUBSTAGES,
     "cpp-fuzz",
     "soak",
     "docker",
@@ -295,7 +304,10 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
 # Runner scripts whose modification must invalidate ancestor receipt inheritance for the corresponding gate.
 GATE_RUNNER_EXTRA_RULES: dict[str, tuple[str, ...]] = {
     "go_race": ("scripts/go-test-race.sh",),
-    "cpp_fuzz_60s": ("scripts/heavy-verify/run-all.sh",),
+    "cpp_fuzz_60s": (
+        "scripts/heavy-verify/run-all.sh",
+        "scripts/heavy-verify/cpp_fuzz_runner.sh",
+    ),
     "web_e2e_dual": (
         "scripts/verify-web-e2e-dual.sh",
         "scripts/build-reader.sh",
@@ -315,37 +327,113 @@ GATE_RUNNER_EXTRA_RULES: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# Ordered 5-stage positive blast-radius rules for gcp_arm64_heavy (replaces .0 tail & coarse skip rules).
+# Ordered 10-stage positive blast-radius rules for gcp_arm64_heavy (6 Go fuzz packages + cpp-fuzz + soak + docker + apk).
 GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
-    "go-fuzz": {
+    "go-fuzz:archive": {
         "include": (
             "internal/archive/**",
-            "internal/extmeta/**",
-            "internal/natsort/**",
-            "internal/kobo/**",
-            "internal/cd2watch/**",
             "internal/cjk/**",
+            "internal/natsort/**",
             "internal/localfs/**",
             "internal/importedcover/**",
-            "internal/netguard/**",
             "go.mod",
             "go.sum",
+            "scripts/heavy-verify/go_fuzz_runner.sh",
             "scripts/heavy-verify/run-all.sh",
         ),
         "exclude": (
             "**/*.md",
-            "internal/localfs/*_test.go",
+            "internal/cjk/**/*_test.go",
+            "internal/natsort/**/*_test.go",
             "internal/localfs/**/*_test.go",
-            "internal/importedcover/*_test.go",
             "internal/importedcover/**/*_test.go",
-            "internal/netguard/*_test.go",
+        ),
+    },
+    "go-fuzz:extmeta": {
+        "include": (
+            "internal/extmeta/**",
+            "internal/cjk/**",
+            "internal/natsort/**",
+            "internal/netguard/**",
+            "go.mod",
+            "go.sum",
+            "scripts/heavy-verify/go_fuzz_runner.sh",
+            "scripts/heavy-verify/run-all.sh",
+        ),
+        "exclude": (
+            "**/*.md",
+            "internal/cjk/**/*_test.go",
+            "internal/natsort/**/*_test.go",
             "internal/netguard/**/*_test.go",
+        ),
+    },
+    "go-fuzz:natsort": {
+        "include": (
+            "internal/natsort/**",
+            "go.mod",
+            "go.sum",
+            "scripts/heavy-verify/go_fuzz_runner.sh",
+            "scripts/heavy-verify/run-all.sh",
+        ),
+        "exclude": (
+            "**/*.md",
+        ),
+    },
+    "go-fuzz:kobo": {
+        "include": (
+            "internal/kobo/**",
+            "internal/archive/**",
+            "internal/cjk/**",
+            "internal/natsort/**",
+            "internal/localfs/**",
+            "go.mod",
+            "go.sum",
+            "scripts/heavy-verify/go_fuzz_runner.sh",
+            "scripts/heavy-verify/run-all.sh",
+        ),
+        "exclude": (
+            "**/*.md",
+            "internal/archive/**/*_test.go",
+            "internal/cjk/**/*_test.go",
+            "internal/natsort/**/*_test.go",
+            "internal/localfs/**/*_test.go",
+        ),
+    },
+    "go-fuzz:cd2watch": {
+        "include": (
+            "internal/cd2watch/**",
+            "internal/cjk/**",
+            "internal/natsort/**",
+            "internal/localfs/**",
+            "go.mod",
+            "go.sum",
+            "scripts/heavy-verify/go_fuzz_runner.sh",
+            "scripts/heavy-verify/run-all.sh",
+        ),
+        "exclude": (
+            "**/*.md",
+            "internal/cjk/**/*_test.go",
+            "internal/natsort/**/*_test.go",
+            "internal/localfs/**/*_test.go",
+        ),
+    },
+    "go-fuzz:cjk": {
+        "include": (
+            "internal/cjk/**",
+            "go.mod",
+            "go.sum",
+            "scripts/heavy-verify/go_fuzz_runner.sh",
+            "scripts/heavy-verify/run-all.sh",
+        ),
+        "exclude": (
+            "**/*.md",
         ),
     },
     "cpp-fuzz": {
         "include": (
             "android/app/src/main/jni/**",
             "**/jni/**",
+            "scripts/heavy-verify/cpp_fuzz_runner.sh",
             "scripts/heavy-verify/run-all.sh",
         ),
         "exclude": (
@@ -474,11 +562,39 @@ def compute_required_gcp_stages(
 
 
 def recommended_gcp_skip_flags(required_stages: Iterable[str]) -> list[str]:
-    """Return ordered --skip-<stage> flags for stages not in required_stages (empty if none required)."""
-    req_set = {s for s in required_stages if s in GCP_HEAVY_ALL_STAGES}
+    """Return ordered runner flags (--go-fuzz-packages / --skip-<stage>) for required_stages.
+
+    Empty if no stages are required or if all 10 stages are required.
+    Transparently expands legacy ``go-fuzz`` to all 6 ``go-fuzz:*`` sub-stages.
+    """
+    req_set: set[str] = set()
+    for raw in required_stages:
+        if not isinstance(raw, str):
+            continue
+        norm = raw.strip().lower().replace("_", "-")
+        if norm == "go-fuzz":
+            req_set.update(GCP_GO_FUZZ_SUBSTAGES)
+        elif norm == "fuzz":
+            req_set.update(GCP_GO_FUZZ_SUBSTAGES)
+            req_set.add("cpp-fuzz")
+        elif norm in GCP_HEAVY_ALL_STAGES:
+            req_set.add(norm)
     if not req_set:
         return []
-    return [f"--skip-{stage}" for stage in GCP_STAGE_ORDER if stage not in req_set]
+    flags: list[str] = []
+    req_go_pkgs = [
+        s.split(":", 1)[1]
+        for s in GCP_GO_FUZZ_SUBSTAGES
+        if s in req_set
+    ]
+    if not req_go_pkgs:
+        flags.append("--skip-go-fuzz")
+    elif len(req_go_pkgs) < len(GCP_GO_FUZZ_SUBSTAGES):
+        flags.extend(["--go-fuzz-packages", ",".join(req_go_pkgs)])
+    for stage in ("cpp-fuzz", "soak", "docker", "apk"):
+        if stage not in req_set:
+            flags.append(f"--skip-{stage}")
+    return flags
 
 
 def default_receipts_dir() -> Path:
@@ -777,24 +893,90 @@ def record_attested_receipt(
 
     with _receipt_lock(rdir, commit_sha):
         key = ensure_attest_key(rdir)
+        gates = _load_existing_v2_gates(rdir, commit_sha, tree_oid)
+
+        final_status = status_norm
+        final_metrics: dict[str, Any] = dict(metrics)
+
+        if gate_id == "gcp_arm64_heavy" and status_norm in ("PASS", "PARTIAL"):
+            # INVARIANT(§6.13): gcp_arm64_heavy PASS/PARTIAL strictly requires cleanup_verified=True,
+            # non-empty passed_stages, disjoint passed/failed sets, and supports HMAC-verified
+            # same-commit sub-stage accumulation (1A fail-fast partial attestation).
+            new_passed, new_failed, _, base_errs = _extract_gcp_heavy_stage_sets(metrics, status_norm)
+            if base_errs or new_passed is None or new_failed is None:
+                raise AttestationError(
+                    f"Refusing to record invalid gcp_arm64_heavy {status_norm} receipt: "
+                    + ("; ".join(base_errs) if base_errs else "invalid metrics")
+                )
+            rc_val = metrics.get("remote_exit_code")
+            prior_passed: set[str] = set()
+            prior_failed: set[str] = set()
+            has_valid_prior = False
+
+            prior = gates.get("gcp_arm64_heavy")
+            if isinstance(prior, dict) and isinstance(prior.get("metrics"), dict):
+                prior_sig = str(prior.get("hmac_sha256") or "").strip().lower()
+                prior_status = str(prior.get("status") or "").strip().upper()
+                if RE_HEX_64.match(prior_sig) and prior.get("dirty_worktree") is False:
+                    expected_prior_sig = compute_gate_hmac(
+                        key,
+                        schema_version=SCHEMA_VERSION,
+                        commit_sha=commit_sha,
+                        tree_oid=tree_oid,
+                        gate_id="gcp_arm64_heavy",
+                        status=prior_status,
+                        metrics=prior["metrics"],
+                    )
+                    if hmac.compare_digest(expected_prior_sig, prior_sig):
+                        if prior_status in ("PASS", "PARTIAL"):
+                            p_pass, p_fail, _, p_errs = _extract_gcp_heavy_stage_sets(
+                                prior["metrics"], prior_status
+                            )
+                            if not p_errs and p_pass is not None and p_fail is not None:
+                                prior_passed = p_pass
+                                prior_failed = p_fail
+                                has_valid_prior = True
+                        elif prior_status == "FAIL" and isinstance(prior["metrics"].get("failed_stages"), list):
+                            p_fail_raw, pf_err = _normalize_stage_set(
+                                prior["metrics"].get("failed_stages"),
+                                field_name="failed_stages",
+                                allow_unknown=False,
+                            )
+                            if pf_err is None and p_fail_raw:
+                                prior_failed = p_fail_raw
+                                has_valid_prior = True
+
+            if has_valid_prior:
+                merged_passed = (prior_passed | new_passed) - new_failed
+                merged_failed = (prior_failed - new_passed) | new_failed
+                final_status = "PASS" if (len(merged_failed) == 0 and rc_val == 0) else "PARTIAL"
+            else:
+                merged_passed = set(new_passed)
+                merged_failed = set(new_failed)
+                final_status = status_norm
+
+            merged_skipped = set(GCP_HEAVY_ALL_STAGES) - (merged_passed | merged_failed)
+            final_metrics["passed_stages"] = _canonical_stage_list(merged_passed)
+            final_metrics["failed_stages"] = _canonical_stage_list(merged_failed)
+            final_metrics["skipped_stages"] = _canonical_stage_list(merged_skipped)
+
         sig = compute_gate_hmac(
             key,
             schema_version=SCHEMA_VERSION,
             commit_sha=commit_sha,
             tree_oid=tree_oid,
             gate_id=gate_id,
-            status=status_norm,
-            metrics=metrics,
+            status=final_status,
+            metrics=final_metrics,
         )
-        gates = _load_existing_v2_gates(rdir, commit_sha, tree_oid)
         gates[gate_id] = {
-            "status": status_norm,
+            "status": final_status,
             "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "runner": (runner or "").strip(),
             "dirty_worktree": False,
             "evidence": (evidence or "").strip(),
             "host": (host if host is not None else socket.gethostname()).strip() or "unknown",
-            "metrics": metrics,
+            "metrics": final_metrics,
             "hmac_sha256": sig,
         }
         payload: dict[str, Any] = {
@@ -986,22 +1168,45 @@ def get_repo_go_package_count(repo: Path | None, override: int | None = None) ->
     return 1, None
 
 
-def _normalize_skipped_stages(raw_skipped: Any) -> tuple[set[str] | None, str | None]:
-    if raw_skipped is None:
+def _canonical_stage_list(stages: Iterable[str]) -> list[str]:
+    stage_set = set(stages)
+    ordered = [s for s in GCP_STAGE_ORDER if s in stage_set]
+    extras = sorted(stage_set - GCP_HEAVY_ALL_STAGES)
+    return ordered + extras
+
+
+def _normalize_stage_set(
+    raw_stages: Any,
+    *,
+    field_name: str = "stages",
+    allow_unknown: bool = False,
+) -> tuple[set[str] | None, str | None]:
+    """Normalize a list of GCP stage names, transparently expanding legacy 'go-fuzz' & 'fuzz'."""
+    if raw_stages is None:
         return set(), None
-    if not isinstance(raw_skipped, list):
-        return None, "skipped_stages must be a list of strings"
+    if not isinstance(raw_stages, list):
+        return None, f"{field_name} must be a list of strings"
     out: set[str] = set()
-    for item in raw_skipped:
+    for item in raw_stages:
         if not isinstance(item, str) or not item.strip():
-            return None, f"skipped_stages contains invalid entry: {item!r}"
+            return None, f"{field_name} contains invalid entry: {item!r}"
         norm = item.strip().lower().replace("_", "-")
         if norm == "fuzz":
-            out.add("go-fuzz")
+            out.update(GCP_GO_FUZZ_SUBSTAGES)
             out.add("cpp-fuzz")
-        else:
+        elif norm == "go-fuzz":
+            out.update(GCP_GO_FUZZ_SUBSTAGES)
+        elif norm in GCP_HEAVY_ALL_STAGES:
             out.add(norm)
+        elif allow_unknown:
+            out.add(norm)
+        else:
+            return None, f"{field_name} contains unknown stage: {item!r}"
     return out, None
+
+
+def _normalize_skipped_stages(raw_skipped: Any) -> tuple[set[str] | None, str | None]:
+    return _normalize_stage_set(raw_skipped, field_name="skipped_stages", allow_unknown=True)
 
 
 def _validate_real_bubble_contact_sheets(
@@ -1336,27 +1541,118 @@ def sign_real_bubble_visual_audit(
         return target, payload
 
 
-def _validate_gcp_heavy_base_metrics(metrics: dict[str, Any]) -> tuple[set[str] | None, list[str]]:
-    """Validate base gcp_arm64_heavy metrics without enforcing full changed_files stage coverage."""
+def _extract_gcp_heavy_stage_sets(
+    metrics: dict[str, Any],
+    status: str = "PASS",
+) -> tuple[set[str] | None, set[str] | None, set[str] | None, list[str]]:
+    """Validate base gcp_arm64_heavy metrics for PASS/PARTIAL and return (passed, failed, skipped, errors).
+
+    Supports both v3.3 explicit ``passed_stages`` / ``failed_stages`` receipts and legacy v3.2
+    ``PASS`` receipts that only record ``skipped_stages`` (transparently expanding legacy ``go-fuzz``).
+    """
     errors: list[str] = []
+    status_norm = (status or "PASS").strip().upper()
+    if status_norm not in ("PASS", "PARTIAL"):
+        return None, None, None, [f"recorded status is {status_norm!r} (expected 'PASS' or 'PARTIAL')"]
+
     rc = metrics.get("remote_exit_code")
-    if not _is_exact_int(rc) or rc != 0:
-        errors.append(f"remote_exit_code must be 0 (got {rc!r})")
+    if status_norm == "PASS":
+        if not _is_exact_int(rc) or rc != 0:
+            errors.append(f"remote_exit_code must be 0 for PASS (got {rc!r})")
+    else:
+        if not _is_exact_int(rc) or rc < 0:
+            errors.append(f"remote_exit_code must be an exact non-negative int for PARTIAL (got {rc!r})")
+
     if metrics.get("cleanup_verified") is not True:
         errors.append(f"cleanup_verified must be true (got {metrics.get('cleanup_verified')!r})")
+
     sha_val = metrics.get("summary_sha256")
     if not isinstance(sha_val, str) or not sha_val.strip():
         errors.append("summary_sha256 must be a non-empty string")
 
+    has_explicit_stages = ("passed_stages" in metrics) or ("failed_stages" in metrics)
+    if has_explicit_stages:
+        if "passed_stages" not in metrics or not isinstance(metrics.get("passed_stages"), list):
+            errors.append("passed_stages must be a list of strings when stage-level metrics are provided")
+            return None, None, None, errors
+        passed_set, pass_err = _normalize_stage_set(
+            metrics.get("passed_stages"), field_name="passed_stages", allow_unknown=False
+        )
+        if pass_err is not None or passed_set is None:
+            errors.append(pass_err or "invalid passed_stages")
+            return None, None, None, errors
+
+        failed_set, fail_err = _normalize_stage_set(
+            metrics.get("failed_stages"), field_name="failed_stages", allow_unknown=False
+        )
+        if fail_err is not None or failed_set is None:
+            errors.append(fail_err or "invalid failed_stages")
+            return None, None, None, errors
+
+        overlap_pf = passed_set & failed_set
+        if overlap_pf:
+            errors.append(
+                "passed_stages and failed_stages must be disjoint "
+                f"(overlap: {', '.join(_canonical_stage_list(overlap_pf))})"
+            )
+
+        if "skipped_stages" in metrics and metrics.get("skipped_stages") is not None:
+            skipped_set, skip_err = _normalize_skipped_stages(metrics.get("skipped_stages"))
+            if skip_err is not None or skipped_set is None:
+                errors.append(skip_err or "invalid skipped_stages")
+                return None, None, None, errors
+            overlap_ps = passed_set & skipped_set
+            if overlap_ps:
+                errors.append(
+                    "passed_stages and skipped_stages must be disjoint "
+                    f"(overlap: {', '.join(_canonical_stage_list(overlap_ps))})"
+                )
+            overlap_fs = failed_set & skipped_set
+            if overlap_fs:
+                errors.append(
+                    "failed_stages and skipped_stages must be disjoint "
+                    f"(overlap: {', '.join(_canonical_stage_list(overlap_fs))})"
+                )
+        else:
+            skipped_set = set(GCP_HEAVY_ALL_STAGES) - (passed_set | failed_set)
+
+        if len(passed_set) < 1:
+            errors.append(
+                f"passed_stages must contain at least 1 stage (cannot skip all {len(GCP_STAGE_ORDER)} heavy-verify stages)"
+            )
+        if status_norm == "PASS" and len(failed_set) > 0:
+            errors.append(
+                "PASS gcp_arm64_heavy receipt cannot contain non-empty failed_stages "
+                f"({', '.join(_canonical_stage_list(failed_set))})"
+            )
+        return passed_set, failed_set, skipped_set, errors
+
+    # Legacy receipt format (no passed_stages / failed_stages): only valid for PASS.
+    if status_norm == "PARTIAL":
+        errors.append("PARTIAL gcp_arm64_heavy receipt requires non-empty passed_stages")
+        return None, None, None, errors
+
     skipped_set, skip_err = _normalize_skipped_stages(metrics.get("skipped_stages"))
     if skip_err is not None or skipped_set is None:
         errors.append(skip_err or "invalid skipped_stages")
-        return None, errors
+        return None, None, None, errors
     if GCP_HEAVY_ALL_STAGES.issubset(skipped_set):
         errors.append(
-            "skipped_stages cannot skip all 5 heavy-verify stages "
-            f"({', '.join(sorted(GCP_HEAVY_ALL_STAGES))})"
+            f"skipped_stages cannot skip all {len(GCP_STAGE_ORDER)} heavy-verify stages "
+            f"({', '.join(_canonical_stage_list(GCP_HEAVY_ALL_STAGES))})"
         )
+    passed_set = set(GCP_HEAVY_ALL_STAGES) - skipped_set
+    failed_set = set()
+    return passed_set, failed_set, skipped_set, errors
+
+
+def _validate_gcp_heavy_base_metrics(
+    metrics: dict[str, Any],
+    *,
+    status: str = "PASS",
+) -> tuple[set[str] | None, list[str]]:
+    """Validate base gcp_arm64_heavy metrics without enforcing full changed_files stage coverage."""
+    _, _, skipped_set, errors = _extract_gcp_heavy_stage_sets(metrics, status=status)
     return skipped_set, errors
 
 
@@ -1713,13 +2009,17 @@ def validate_gate_metrics(
                     )
 
     elif gate_id == "gcp_arm64_heavy":
-        skipped_set, base_errs = _validate_gcp_heavy_base_metrics(metrics)
+        passed_set, failed_set, _, base_errs = _extract_gcp_heavy_stage_sets(metrics, status=status)
         errors.extend(base_errs)
-        if skipped_set is not None:
+        if passed_set is not None and failed_set is not None:
             req_stages, stage_reasons = compute_required_gcp_stages(changed_files or [])
             for stage in req_stages:
-                if stage in skipped_set:
-                    sample = ", ".join(stage_reasons[stage][:3])
+                sample = ", ".join(stage_reasons[stage][:3])
+                if stage in failed_set:
+                    errors.append(
+                        f"required stage {stage!r} failed (triggered by {sample})"
+                    )
+                elif stage not in passed_set:
                     errors.append(
                         f"cannot skip required stage {stage!r} (triggered by {sample})"
                     )
@@ -1759,6 +2059,19 @@ def validate_gate_metrics(
         bc = metrics.get("sqlite_busy_count")
         if not _is_exact_int(bc) or bc != 0:
             errors.append(f"sqlite_busy_count must be 0 (got {bc!r})")
+        if metrics.get("conservation_audit_passed") is not True:
+            errors.append(
+                f"conservation_audit_passed must be true (got {metrics.get('conservation_audit_passed')!r})"
+            )
+        if metrics.get("thumbnail_http_probes_passed") is not True:
+            errors.append(
+                f"thumbnail_http_probes_passed must be true (got {metrics.get('thumbnail_http_probes_passed')!r})"
+            )
+        thp = metrics.get("thumbnail_http_probes_checked")
+        if not _is_exact_int(thp) or thp < 2:
+            errors.append(
+                f"thumbnail_http_probes_checked must be an exact int >= 2 (got {thp!r})"
+            )
 
     else:
         errors.append(f"unknown gate_id: {gate_id!r}")
@@ -1771,6 +2084,9 @@ class ReceiptVerificationResult(tuple):
 
     inherited_gates: dict[str, Any]
     missing_gcp_stages: list[str]
+    covered_gcp_stages: list[str]
+    failed_gcp_stages: list[str]
+    inherited_gcp_stages: dict[str, str]
 
     def __new__(
         cls,
@@ -1783,6 +2099,9 @@ class ReceiptVerificationResult(tuple):
         *,
         inherited_gates: dict[str, Any] | None = None,
         missing_gcp_stages: list[str] | None = None,
+        covered_gcp_stages: list[str] | None = None,
+        failed_gcp_stages: list[str] | None = None,
+        inherited_gcp_stages: dict[str, str] | None = None,
     ) -> ReceiptVerificationResult:
         obj = super().__new__(
             cls,
@@ -1797,6 +2116,9 @@ class ReceiptVerificationResult(tuple):
         )
         obj.inherited_gates = dict(inherited_gates or {})
         obj.missing_gcp_stages = list(missing_gcp_stages or [])
+        obj.covered_gcp_stages = list(covered_gcp_stages or [])
+        obj.failed_gcp_stages = list(failed_gcp_stages or [])
+        obj.inherited_gcp_stages = dict(inherited_gcp_stages or {})
         return obj
 
     @property
@@ -1832,7 +2154,10 @@ class ReceiptVerificationResult(tuple):
             "invalid_reasons": dict(self[4]),
             "raw_receipt": self[5],
             "inherited_gates": dict(self.inherited_gates),
+            "covered_gcp_stages": list(self.covered_gcp_stages),
             "missing_gcp_stages": list(self.missing_gcp_stages),
+            "failed_gcp_stages": list(self.failed_gcp_stages),
+            "inherited_gcp_stages": dict(self.inherited_gcp_stages),
         }
 
 
@@ -1931,8 +2256,9 @@ def _validate_head_gate_entry_envelope(
     receipt_tree_oid: str,
     resolved_tree_oid: str,
     key: bytes | None,
+    allow_partial: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Validate Schema v2 envelope, tree_oid, dirty_worktree, HMAC, and PASS status for a head gate entry."""
+    """Validate Schema v2 envelope, tree_oid, dirty_worktree, HMAC, and status for a head gate entry."""
     if not isinstance(entry, dict):
         return None, "gate receipt entry must be a JSON object"
     if schema_ver != SCHEMA_VERSION:
@@ -1973,7 +2299,8 @@ def _validate_head_gate_entry_envelope(
     if not RE_HEX_64.match(sig_norm) or not hmac.compare_digest(expected_sig, sig_norm):
         return None, "hmac_sha256 signature mismatch (tampered receipt or wrong key)"
 
-    if status != "PASS":
+    allowed_statuses = ("PASS", "PARTIAL") if allow_partial else ("PASS",)
+    if status not in allowed_statuses:
         if gate == "real_bubble_5a" and status == "PARTIAL":
             total_sheets = metrics.get("contact_sheets_total")
             sheet_hint = (
@@ -1986,7 +2313,8 @@ def _validate_head_gate_entry_envelope(
                 "complete 100% contact-sheet visual audit and run: "
                 "bash scripts/verify-real-bubble-suite.sh --sign-visual-audit <audit_report.md> --out-dir <report_dir>"
             )
-        return None, f"recorded status is {status!r} (expected 'PASS')"
+        expected_desc = "'PASS' or 'PARTIAL'" if allow_partial else "'PASS'"
+        return None, f"recorded status is {status!r} (expected {expected_desc})"
 
     return metrics, None
 
@@ -2008,7 +2336,8 @@ def verify_receipts(
 
     Returns a 6-tuple ReceiptVerificationResult:
       (verified, passed_gates, missing_gates, failed_gates, invalid_reasons, raw_receipt)
-    with `.inherited_gates`, `.missing_gcp_stages`, and `.to_dict()`.
+    with `.inherited_gates`, `.covered_gcp_stages`, `.missing_gcp_stages`,
+    `.failed_gcp_stages`, `.inherited_gcp_stages`, and `.to_dict()`.
     """
     sha = full_sha.strip().lower()
     receipt, read_err = read_raw_receipt(receipts_dir, sha)
@@ -2018,7 +2347,10 @@ def verify_receipts(
     failed: list[str] = []
     invalid_reasons: dict[str, str] = {}
     inherited_gates: dict[str, Any] = {}
+    covered_gcp_stages: list[str] = []
     missing_gcp_stages: list[str] = []
+    failed_gcp_stages: list[str] = []
+    inherited_gcp_stages: dict[str, str] = {}
 
     req_gcp_stages, gcp_stage_reasons = compute_required_gcp_stages(changed_files or [])
 
@@ -2037,6 +2369,9 @@ def verify_receipts(
             None,
             inherited_gates=inherited_gates,
             missing_gcp_stages=missing_gcp_stages,
+            covered_gcp_stages=covered_gcp_stages,
+            failed_gcp_stages=failed_gcp_stages,
+            inherited_gcp_stages=inherited_gcp_stages,
         )
 
     if receipt is not None:
@@ -2056,6 +2391,9 @@ def verify_receipts(
                 receipt,
                 inherited_gates=inherited_gates,
                 missing_gcp_stages=missing_gcp_stages,
+                covered_gcp_stages=covered_gcp_stages,
+                failed_gcp_stages=failed_gcp_stages,
+                inherited_gcp_stages=inherited_gcp_stages,
             )
         gates_map: dict[str, Any] = gates_map_raw
     else:
@@ -2071,6 +2409,9 @@ def verify_receipts(
             receipt,
             inherited_gates=inherited_gates,
             missing_gcp_stages=missing_gcp_stages,
+            covered_gcp_stages=covered_gcp_stages,
+            failed_gcp_stages=failed_gcp_stages,
+            inherited_gcp_stages=inherited_gcp_stages,
         )
 
     # Resolve expected tree OID from git if not explicitly supplied.
@@ -2118,6 +2459,9 @@ def verify_receipts(
                 receipt,
                 inherited_gates=inherited_gates,
                 missing_gcp_stages=missing_gcp_stages,
+                covered_gcp_stages=covered_gcp_stages,
+                failed_gcp_stages=failed_gcp_stages,
+                inherited_gcp_stages=inherited_gcp_stages,
             )
 
     key = load_attest_key(receipts_dir)
@@ -2129,7 +2473,7 @@ def verify_receipts(
     anc_tree_cache: dict[str, str | None] = {}
     anc_delta_files_cache: dict[str, list[str] | None] = {}
     anc_delta_gcp_stages_cache: dict[str, set[str] | None] = {}
-    anc_gcp_state_cache: dict[str, tuple[str, set[str] | None]] = {}
+    anc_gcp_state_cache: dict[str, tuple[str, set[str] | None, set[str] | None]] = {}
 
     def _get_candidate_ancestors() -> list[str]:
         nonlocal ancestors_loaded, candidate_ancestors
@@ -2194,32 +2538,39 @@ def verify_receipts(
                 anc_delta_gcp_stages_cache[anc_sha] = set(dstages)
         return anc_delta_gcp_stages_cache[anc_sha]
 
-    def _inspect_anc_entry(anc_sha: str, gate_id: str) -> tuple[str, dict[str, Any] | None]:
-        """Classify ancestor gate entry as ('absent', None), ('invalid', None), or ('pass', metrics)."""
+    def _inspect_anc_entry(
+        anc_sha: str,
+        gate_id: str,
+        *,
+        allow_partial: bool = False,
+    ) -> tuple[str, dict[str, Any] | None, str]:
+        """Classify ancestor gate entry as ('absent', None, ''), ('invalid', None, ''), or ('valid', metrics, status)."""
         if key is None:
-            return "invalid", None
+            return "invalid", None, ""
         rec_state, anc_data = _inspect_anc_receipt(anc_sha)
         if rec_state == "absent":
-            return "absent", None
+            return "absent", None, ""
         if rec_state != "valid" or anc_data is None:
-            return "invalid", None
+            return "invalid", None, ""
         anc_gates = anc_data["gates"]
         if gate_id not in anc_gates:
-            return "absent", None
+            return "absent", None, ""
         anc_entry = anc_gates.get(gate_id)
         if not isinstance(anc_entry, dict):
-            return "invalid", None
+            return "invalid", None, ""
         if anc_entry.get("dirty_worktree") is not False:
-            return "invalid", None
-        if str(anc_entry.get("status") or "").strip().upper() != "PASS":
-            return "invalid", None
+            return "invalid", None, ""
+        anc_status = str(anc_entry.get("status") or "").strip().upper()
+        allowed_statuses = ("PASS", "PARTIAL") if allow_partial else ("PASS",)
+        if anc_status not in allowed_statuses:
+            return "invalid", None, anc_status
         anc_metrics = anc_entry.get("metrics")
         if not isinstance(anc_metrics, dict):
-            return "invalid", None
+            return "invalid", None, anc_status
         anc_tree = str(anc_data.get("tree_oid") or "").strip().lower()
         sig = anc_entry.get("hmac_sha256")
         if not isinstance(sig, str) or not sig.strip():
-            return "invalid", None
+            return "invalid", None, anc_status
         sig_norm = sig.strip().lower()
         expected_sig = compute_gate_hmac(
             key,
@@ -2227,80 +2578,115 @@ def verify_receipts(
             commit_sha=anc_sha,
             tree_oid=anc_tree,
             gate_id=gate_id,
-            status="PASS",
+            status=anc_status,
             metrics=anc_metrics,
         )
         if not RE_HEX_64.match(sig_norm) or not hmac.compare_digest(expected_sig, sig_norm):
-            return "invalid", None
-        return "pass", anc_metrics
+            return "invalid", None, anc_status
+        return "pass", anc_metrics, anc_status
 
-    def _get_anc_gcp_state(anc_sha: str) -> tuple[str, set[str] | None]:
-        """Classify ancestor gcp_arm64_heavy as ('absent', None), ('invalid', None), or ('pass', skipped_set)."""
+    def _get_anc_gcp_state(anc_sha: str) -> tuple[str, set[str] | None, set[str] | None]:
+        """Classify ancestor gcp_arm64_heavy as ('absent', None, None), ('invalid', None, None), or ('valid', passed, failed)."""
         if anc_sha not in anc_gcp_state_cache:
-            entry_state, anc_metrics = _inspect_anc_entry(anc_sha, "gcp_arm64_heavy")
+            entry_state, anc_metrics, anc_status = _inspect_anc_entry(
+                anc_sha, "gcp_arm64_heavy", allow_partial=True
+            )
             if entry_state != "pass" or anc_metrics is None:
-                anc_gcp_state_cache[anc_sha] = (entry_state, None)
+                anc_gcp_state_cache[anc_sha] = (entry_state, None, None)
             else:
-                anc_skipped, base_errs = _validate_gcp_heavy_base_metrics(anc_metrics)
-                if base_errs or anc_skipped is None:
-                    anc_gcp_state_cache[anc_sha] = ("invalid", None)
+                anc_passed, anc_failed, _, base_errs = _extract_gcp_heavy_stage_sets(
+                    anc_metrics, status=anc_status
+                )
+                if base_errs or anc_passed is None or anc_failed is None:
+                    anc_gcp_state_cache[anc_sha] = ("invalid", None, None)
                 else:
-                    anc_gcp_state_cache[anc_sha] = ("pass", anc_skipped)
+                    anc_gcp_state_cache[anc_sha] = ("valid", anc_passed, anc_failed)
         return anc_gcp_state_cache[anc_sha]
 
     for gate in required_gates:
         if gate == "gcp_arm64_heavy":
             head_has_entry = gate in gates_map
-            head_covered: set[str] = set()
+            head_status = ""
+            head_passed: set[str] = set()
+            head_failed: set[str] = set()
             if head_has_entry:
+                raw_entry = gates_map.get(gate)
+                head_status = (
+                    str(raw_entry.get("status") or "").strip().upper()
+                    if isinstance(raw_entry, dict)
+                    else ""
+                )
                 head_metrics, env_err = _validate_head_gate_entry_envelope(
                     receipts_dir,
                     sha,
                     gate,
-                    gates_map.get(gate),
+                    raw_entry,
                     schema_ver=schema_ver,
                     tree_err=tree_err,
                     receipt_tree_oid=receipt_tree_oid,
                     resolved_tree_oid=resolved_tree_oid,
                     key=key,
+                    allow_partial=True,
                 )
                 if env_err is not None or head_metrics is None:
                     # Anti-Masking Guard: invalid/FAIL/tampered head entry blocks immediately without ancestor fallback.
                     failed.append(gate)
                     invalid_reasons[gate] = env_err or "invalid gcp_arm64_heavy receipt"
                     missing_gcp_stages = list(req_gcp_stages)
+                    covered_gcp_stages = []
+                    failed_gcp_stages = []
+                    inherited_gcp_stages = {}
                     continue
-                head_skipped, base_errs = _validate_gcp_heavy_base_metrics(head_metrics)
-                if base_errs or head_skipped is None:
+                hp, hf, _, base_errs = _extract_gcp_heavy_stage_sets(head_metrics, status=head_status)
+                if base_errs or hp is None or hf is None:
                     failed.append(gate)
                     invalid_reasons[gate] = "; ".join(base_errs) if base_errs else "invalid gcp_arm64_heavy metrics"
                     missing_gcp_stages = list(req_gcp_stages)
+                    covered_gcp_stages = []
+                    failed_gcp_stages = []
+                    inherited_gcp_stages = {}
                     continue
-                head_covered = set(GCP_HEAVY_ALL_STAGES) - head_skipped
+                head_passed = hp
+                head_failed = hf
 
             if not req_gcp_stages:
                 if head_has_entry:
-                    passed.append(gate)
+                    if head_status == "PASS" and not head_failed:
+                        passed.append(gate)
+                    else:
+                        failed.append(gate)
+                        invalid_reasons[gate] = (
+                            f"recorded status is {head_status!r} with unresolved failures"
+                            if head_failed
+                            else f"recorded status is {head_status!r} (expected 'PASS')"
+                        )
                 else:
                     missing.append(gate)
                 continue
 
-            remaining_stages = [s for s in req_gcp_stages if s not in head_covered]
+            # INVARIANT(§6.13): 1A sub-stage verification — head.failed_stages immediately fail without
+            # ancestor fallback; head.passed_stages cover directly; remaining stages scan ancestors with
+            # per-stage anti-masking (never cross a corrupt/unclean ancestor or a newer failed stage).
+            direct_covered = {s for s in req_gcp_stages if s in head_passed and s not in head_failed}
+            failed_gcp_stages = [s for s in req_gcp_stages if s in head_failed]
+            remaining_stages = [s for s in req_gcp_stages if s not in direct_covered and s not in head_failed]
             stage_sources: dict[str, str] = {}
-            still_missing: list[str] = []
 
             if remaining_stages:
                 ancs = _get_candidate_ancestors()
                 for stage in remaining_stages:
                     found_anc = ""
                     for anc_sha in ancs:
-                        gcp_state, anc_skipped = _get_anc_gcp_state(anc_sha)
+                        gcp_state, anc_passed, anc_failed = _get_anc_gcp_state(anc_sha)
                         if gcp_state == "invalid":
-                            # Anti-Masking Guard: never cross a corrupted/FAIL/tampered ancestor to an older PASS.
+                            # Anti-Masking Guard: never cross a corrupted/FAIL/tampered/unclean ancestor.
                             break
-                        if gcp_state == "absent" or anc_skipped is None:
+                        if gcp_state == "absent" or anc_passed is None or anc_failed is None:
                             continue
-                        if stage in anc_skipped:
+                        if stage in anc_failed:
+                            # Anti-Masking Guard: never jump over a newer failed ancestor to a grandparent PASS.
+                            break
+                        if stage not in anc_passed:
                             continue
                         delta_stages = _get_anc_delta_gcp_stages(anc_sha)
                         if delta_stages is None or stage in delta_stages:
@@ -2309,21 +2695,27 @@ def verify_receipts(
                         break
                     if found_anc:
                         stage_sources[stage] = found_anc
-                    else:
-                        still_missing.append(stage)
 
-            missing_gcp_stages = still_missing
-            if stage_sources:
-                inherited_gates[gate] = stage_sources
+            inherited_gcp_stages = {s: stage_sources[s] for s in req_gcp_stages if s in stage_sources}
+            covered_gcp_stages = [s for s in req_gcp_stages if s in direct_covered or s in stage_sources]
+            missing_gcp_stages = [s for s in req_gcp_stages if s not in direct_covered and s not in stage_sources]
+            if inherited_gcp_stages:
+                inherited_gates[gate] = inherited_gcp_stages
 
-            if not still_missing:
+            if not missing_gcp_stages and not failed_gcp_stages:
                 passed.append(gate)
             elif head_has_entry:
                 failed.append(gate)
-                parts = [
-                    f"cannot skip required stage {s!r} (triggered by {', '.join(gcp_stage_reasons[s][:3])})"
-                    for s in still_missing
-                ]
+                parts: list[str] = []
+                for s in failed_gcp_stages:
+                    parts.append(
+                        f"required stage {s!r} failed (triggered by {', '.join(gcp_stage_reasons[s][:3])})"
+                    )
+                for s in missing_gcp_stages:
+                    if s not in head_failed:
+                        parts.append(
+                            f"cannot skip required stage {s!r} (triggered by {', '.join(gcp_stage_reasons[s][:3])})"
+                        )
                 invalid_reasons[gate] = "; ".join(parts)
             else:
                 missing.append(gate)
@@ -2371,7 +2763,7 @@ def verify_receipts(
         watched_patterns = COMPILED_GATE_RULES.get(gate, ()) + COMPILED_GATE_RUNNER_EXTRA_RULES.get(gate, ())
         inherited_sha = ""
         for anc_sha in _get_candidate_ancestors():
-            entry_state, anc_metrics = _inspect_anc_entry(anc_sha, gate)
+            entry_state, anc_metrics, _ = _inspect_anc_entry(anc_sha, gate)
             if entry_state == "invalid":
                 # Anti-Masking Guard: never cross a corrupted/FAIL/PARTIAL/tampered ancestor to an older PASS.
                 break
@@ -2413,6 +2805,9 @@ def verify_receipts(
         receipt,
         inherited_gates=inherited_gates,
         missing_gcp_stages=missing_gcp_stages,
+        covered_gcp_stages=covered_gcp_stages,
+        failed_gcp_stages=failed_gcp_stages,
+        inherited_gcp_stages=inherited_gcp_stages,
     )
 
 
@@ -2525,8 +2920,9 @@ def main(argv: list[str] | None = None) -> int:
                 remote_tree_oid=args.remote_tree_oid,
                 remote_dirty_worktree=args.remote_dirty_worktree,
             )
+            recorded_status = payload["gates"][args.gate]["status"]
             print(
-                f"[GATE-ATTEST] Recorded {args.gate}={args.status} (schema v{SCHEMA_VERSION}) "
+                f"[GATE-ATTEST] Recorded {args.gate}={recorded_status} (schema v{SCHEMA_VERSION}) "
                 f"for {payload['commit_sha']} (tree={payload['tree_oid'][:12]}) -> {rpath}"
             )
             return 0

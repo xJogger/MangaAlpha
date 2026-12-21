@@ -35,6 +35,7 @@ EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 DEFAULT_RECEIPTS_REL = gate_attestation.DEFAULT_RECEIPTS_REL
 SCHEMA_VERSION = gate_attestation.SCHEMA_VERSION
 GATE_ORDER: tuple[str, ...] = gate_attestation.GATE_ORDER
+GCP_GO_FUZZ_SUBSTAGES: tuple[str, ...] = gate_attestation.GCP_GO_FUZZ_SUBSTAGES
 GCP_STAGE_ORDER: tuple[str, ...] = gate_attestation.GCP_STAGE_ORDER
 
 RE_FULL_SHA = gate_attestation.RE_FULL_SHA
@@ -241,7 +242,10 @@ def main(argv: list[str] | None = None) -> int:
     failed_gates: list[str] = []
     invalid_reasons: dict[str, str] = {}
     inherited_gates: dict[str, Any] = {}
+    covered_gcp_stages: list[str] = []
     missing_gcp_stages: list[str] = []
+    failed_gcp_stages: list[str] = []
+    inherited_gcp_stages: dict[str, str] = {}
 
     if args.verify_receipts:
         vr = verify_receipts(
@@ -256,7 +260,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         verified, passed_gates, missing_gates, failed_gates, invalid_reasons, _ = vr
         inherited_gates = vr.inherited_gates
+        covered_gcp_stages = vr.covered_gcp_stages
         missing_gcp_stages = vr.missing_gcp_stages
+        failed_gcp_stages = vr.failed_gcp_stages
+        inherited_gcp_stages = vr.inherited_gcp_stages
 
     commands = {
         g: format_gate_command(
@@ -292,7 +299,10 @@ def main(argv: list[str] | None = None) -> int:
         result["missing_gates"] = missing_gates
         result["failed_gates"] = failed_gates
         result["invalid_reasons"] = invalid_reasons
+        result["covered_gcp_stages"] = covered_gcp_stages
         result["missing_gcp_stages"] = missing_gcp_stages
+        result["failed_gcp_stages"] = failed_gcp_stages
+        result["inherited_gcp_stages"] = inherited_gcp_stages
         result["inherited_gates"] = inherited_gates
 
     if args.json:
