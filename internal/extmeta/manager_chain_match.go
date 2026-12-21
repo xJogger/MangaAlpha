@@ -267,6 +267,80 @@ type matchedBookProgress struct {
 	Page      int
 	Completed bool
 	UpdatedAt string
+	Owner     OpenBookProgressOwner
+}
+
+func userMatchesProgressOwner(userID, username string, owner OpenBookProgressOwner) bool {
+	ownerID := strings.TrimSpace(owner.UserID)
+	ownerName := strings.TrimSpace(owner.Username)
+	userID = strings.TrimSpace(userID)
+	username = strings.TrimSpace(username)
+	if ownerID == "" && ownerName == "" {
+		// Fail-closed: refuse unattributed book_progress exports.
+		return false
+	}
+	if userID == "" {
+		return false
+	}
+	// When both sides carry a username, require case-insensitive equality so separate
+	// installations whose primary admin both use user_id="admin" never cross-write.
+	if ownerName != "" && username != "" {
+		return strings.EqualFold(ownerName, username)
+	}
+	if ownerName != "" {
+		return false
+	}
+	if userID != ownerID {
+		return false
+	}
+	if username != "" && ownerID == database.PrimaryAdminUserID {
+		return false
+	}
+	return true
+}
+
+// resolveProgressBackfillUserID validates whether offline book_progress exported by owner
+// may be backfilled under ctx: requires an explicit matching caller context, or a
+// single-admin self-use instance whose sole enabled admin matches owner. INVARIANT(§5.5)
+func (m *Manager) resolveProgressBackfillUserID(ctx context.Context, owner OpenBookProgressOwner) (string, bool) {
+	if strings.TrimSpace(owner.UserID) == "" && strings.TrimSpace(owner.Username) == "" {
+		return "", false
+	}
+	if sc, ok := database.UserScopeFromContext(ctx); ok && strings.TrimSpace(sc.UserID) != "" {
+		uid := strings.TrimSpace(sc.UserID)
+		var username string
+		if u, err := m.store.UserByID(ctx, uid); err == nil {
+			if !u.Enabled {
+				return "", false
+			}
+			username = strings.TrimSpace(u.Username)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return "", false
+		}
+		if userMatchesProgressOwner(uid, username, owner) {
+			return uid, true
+		}
+		return "", false
+	}
+
+	// Background scrape with no explicit caller context: only allow single-admin self-use
+	// when that sole admin matches the exported progress owner.
+	users, err := m.store.ListUsers(ctx)
+	if err != nil {
+		return "", false
+	}
+	if len(users) == 0 {
+		if userMatchesProgressOwner(database.PrimaryAdminUserID, "", owner) {
+			return database.PrimaryAdminUserID, true
+		}
+		return "", false
+	}
+	if len(users) == 1 && users[0].Enabled && users[0].IsAdmin() {
+		if userMatchesProgressOwner(users[0].ID, users[0].Username, owner) {
+			return users[0].ID, true
+		}
+	}
+	return "", false
 }
 
 func (m *Manager) applyOfflineHits(ctx context.Context, series database.Series, hits []offlineHit, replace bool, expectedSubjectID *int64) (database.ScrapedMetadata, database.SeriesMetadata, error) {
@@ -316,9 +390,22 @@ func (m *Manager) applyOfflineHits(ctx context.Context, series database.Series, 
 		return matchMeta, saved, err
 	}
 	if len(progress) > 0 {
-		userID := database.UserIDFromContext(ctx)
+		type resolvedOwner struct {
+			userID  string
+			allowed bool
+		}
+		ownerCache := make(map[OpenBookProgressOwner]resolvedOwner, 1)
 		for _, item := range progress {
-			if _, pErr := m.store.BackfillBookReadProgressIfNewer(ctx, userID, item.BookID, item.Page, item.Completed, item.UpdatedAt); pErr != nil && m.logger != nil {
+			res, ok := ownerCache[item.Owner]
+			if !ok {
+				uid, allowed := m.resolveProgressBackfillUserID(ctx, item.Owner)
+				res = resolvedOwner{userID: uid, allowed: allowed}
+				ownerCache[item.Owner] = res
+			}
+			if !res.allowed || res.userID == "" {
+				continue
+			}
+			if _, pErr := m.store.BackfillBookReadProgressIfNewer(ctx, res.userID, item.BookID, item.Page, item.Completed, item.UpdatedAt); pErr != nil && m.logger != nil {
 				m.logger.Warn("backfill offline book reading progress failed", "bookId", item.BookID, "error", pErr)
 			}
 		}
@@ -500,6 +587,7 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 	seriesID := entry.EntryID
 	var remotes []remoteBookEntry
 	var openProgress []OpenBookProgress
+	var openProgressOwner OpenBookProgressOwner
 	saveCover := func(raw []byte) (string, error) {
 		ref, err := writeImportedCover(m.importedCovers, raw)
 		if err == nil {
@@ -589,6 +677,13 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 		}
 		if progRows, pErr := ReadOpenBookProgress(ctx, tx, seriesID); pErr == nil {
 			openProgress = progRows
+			if len(openProgress) > 0 {
+				if owner, oErr := ReadOpenBookProgressOwner(ctx, tx); oErr == nil {
+					openProgressOwner = owner
+				} else {
+					return cover, aligned, created, oErr
+				}
+			}
 		} else {
 			return cover, aligned, created, pErr
 		}
@@ -657,6 +752,7 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 				Page:      p.Page,
 				Completed: p.Completed,
 				UpdatedAt: p.UpdatedAt,
+				Owner:     openProgressOwner,
 			})
 		}
 	}

@@ -1285,8 +1285,9 @@ WHERE user_id=? AND book_id IN `+Placeholders(len(chunk)), args...)
 }
 
 // BackfillBookReadProgressIfNewer restores reading progress from an offline metadata
-// source onto (userID, bookID) ONLY when the target has no existing progress/tombstone
-// or its updated_at timestamp is strictly older than exportedUpdatedAt.
+// source onto (userID, bookID) ONLY when a verified non-empty userID is supplied and
+// the target has no existing progress/tombstone or its updated_at timestamp is strictly
+// older than exportedUpdatedAt. INVARIANT(§5.5)
 func (s *Store) BackfillBookReadProgressIfNewer(
 	ctx context.Context,
 	userID, bookID string,
@@ -1296,7 +1297,7 @@ func (s *Store) BackfillBookReadProgressIfNewer(
 ) (bool, error) {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
-		userID = PrimaryAdminUserID
+		return false, nil
 	}
 	bookID = strings.TrimSpace(bookID)
 	if bookID == "" {

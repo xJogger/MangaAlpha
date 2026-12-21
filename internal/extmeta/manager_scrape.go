@@ -305,8 +305,14 @@ VALUES(?,nullif(?,''),?,?,?,'running',?,?)`, run.ID, libraryID, idsJSON, storedM
 		run.StartedAt, run.StartedAt); err != nil {
 		return ScrapeRun{}, err
 	}
-	callerUserID := database.UserIDFromContext(ctx)
-	jobCtx, cancel := context.WithCancel(database.WithUserID(m.ctx, callerUserID))
+	// Only propagate explicit caller identity into the scrape job; background tasks
+	// without UserScope must remain unscoped so offline book_progress ownership checks
+	// distinguish interactive callers from automated runs. INVARIANT(§5.5)
+	baseJobCtx := m.ctx
+	if sc, ok := database.UserScopeFromContext(ctx); ok && strings.TrimSpace(sc.UserID) != "" {
+		baseJobCtx = database.WithUserScope(m.ctx, sc)
+	}
+	jobCtx, cancel := context.WithCancel(baseJobCtx)
 	waitIngest := m.preemptIngestScrapeLocked()
 	m.scrapeCancel = cancel
 	m.scrapeFlush = make(chan struct{}, 1)

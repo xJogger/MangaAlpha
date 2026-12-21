@@ -990,6 +990,49 @@ type OpenBookProgress struct {
 	UpdatedAt  string
 }
 
+// OpenBookProgressOwner identifies the account that exported `book_progress` rows.
+type OpenBookProgressOwner struct {
+	UserID   string
+	Username string
+}
+
+// ReadOpenBookProgressOwner reads progress_owner_user_id and progress_owner_username
+// from the `meta` table (PK seek) so offline backfill strictly validates ownership. INVARIANT(§5.5)
+func ReadOpenBookProgressOwner(ctx context.Context, db sqliteQueryer) (OpenBookProgressOwner, error) {
+	if db == nil {
+		return OpenBookProgressOwner{}, nil
+	}
+	tables, err := listSQLiteTables(ctx, db)
+	if err != nil {
+		return OpenBookProgressOwner{}, err
+	}
+	if !tables["meta"] {
+		return OpenBookProgressOwner{}, nil
+	}
+	rows, err := db.QueryContext(ctx, `
+SELECT key, COALESCE(value, '')
+FROM meta
+WHERE key IN ('progress_owner_user_id', 'progress_owner_username')`)
+	if err != nil {
+		return OpenBookProgressOwner{}, err
+	}
+	defer rows.Close()
+	var owner OpenBookProgressOwner
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return OpenBookProgressOwner{}, err
+		}
+		switch strings.TrimSpace(k) {
+		case "progress_owner_user_id":
+			owner.UserID = strings.TrimSpace(v)
+		case "progress_owner_username":
+			owner.Username = strings.TrimSpace(v)
+		}
+	}
+	return owner, rows.Err()
+}
+
 // ReadOpenBookProgress reads exported reading progress records for seriesEntryID
 // from an optional `book_progress` table in a mangaalpha_meta_v1 / mangaalpha_meta_v2 DB.
 // Returns (nil, nil) when the table does not exist (e.g. share-mode exports).

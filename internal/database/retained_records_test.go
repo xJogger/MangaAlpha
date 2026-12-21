@@ -3,10 +3,14 @@ package database
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/testsqlplan"
 )
 
 func seedRetainedTestSeries(t *testing.T, store *Store, libID, seriesID, seriesName, bookID, bookName string, size int64) {
@@ -468,7 +472,37 @@ INSERT INTO retained_user_records(
 			name:      "idx_retained_deleted_at",
 			query:     `SELECT id FROM retained_user_records INDEXED BY idx_retained_deleted_at ORDER BY deleted_at DESC LIMIT 20`,
 			args:      nil,
+			wantIndex: "USING COVERING INDEX idx_retained_deleted_at",
+		},
+		{
+			name:      "idx_retained_deleted_at_paginated",
+			query:     `SELECT id, orig_name FROM retained_user_records INDEXED BY idx_retained_deleted_at ORDER BY deleted_at DESC, id DESC LIMIT 20 OFFSET 20`,
+			args:      nil,
 			wantIndex: "USING INDEX idx_retained_deleted_at",
+		},
+		{
+			name:      "idx_retained_deleted_at_cursor",
+			query:     `SELECT id, orig_name FROM retained_user_records INDEXED BY idx_retained_deleted_at WHERE deleted_at <= ? AND (deleted_at < ? OR id < ?) AND record_kind='book' ORDER BY deleted_at DESC, id DESC LIMIT 100`,
+			args:      []any{now, now, "ret_2"},
+			wantIndex: "USING INDEX idx_retained_deleted_at",
+		},
+		{
+			name:      "idx_retained_book_ext",
+			query:     `SELECT id FROM retained_user_records INDEXED BY idx_retained_book_ext WHERE ext_source_id=? AND series_ext_entry_id=? AND ext_entry_id=? AND record_kind='book' AND series_ext_entry_id <> '' AND ext_entry_id <> ''`,
+			args:      []any{"ext1", "s1", "eb1"},
+			wantIndex: "USING INDEX idx_retained_book_ext",
+		},
+		{
+			name:      "idx_book_metadata_custom_cover_path",
+			query:     `SELECT 1 FROM book_metadata INDEXED BY idx_book_metadata_custom_cover_path WHERE custom_cover_path <> '' AND custom_cover_path IN (?, ?)`,
+			args:      []any{"cover.jpg", "book-covers/cover.jpg"},
+			wantIndex: "USING COVERING INDEX idx_book_metadata_custom_cover_path",
+		},
+		{
+			name:      "retained_progress_users_pk",
+			query:     `SELECT 1 FROM retained_progress_users WHERE user_id=? LIMIT 1`,
+			args:      []any{"u-1"},
+			wantIndex: "USING PRIMARY KEY (user_id=?)",
 		},
 		{
 			name:      "idx_retained_orig_series",
@@ -499,8 +533,562 @@ INSERT INTO retained_user_records(
 			if strings.Contains(plan, "SCAN retained_user_records\n") || strings.HasSuffix(strings.TrimSpace(plan), "SCAN retained_user_records") {
 				t.Fatalf("%s performed full table SCAN on retained_user_records:\n%s", tc.name, plan)
 			}
+			if strings.Contains(plan, "TEMP B-TREE") {
+				t.Fatalf("%s used TEMP B-TREE:\n%s", tc.name, plan)
+			}
 		})
 	}
+}
+
+func TestRetainedBookCustomCoverActiveReferenceProtection(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-cov", Name: "CovLib", RootCID: "r-cov", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedRetainedTestSeries(t, store, "lib-cov", "s-cov", "CoverWork", "b-cov-1", "Vol01.cbz", 1000)
+	now := FormatBatchMillis(time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC))
+	r1aExec(t, store, `
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b-cov-2','','s-cov','lib-cov','fid-cov-2','cid-s-cov','Vol02.cbz',1000,'pc-2','sha-2',2,?,?,'seed')`, now, now)
+	r1aExec(t, store, `
+INSERT INTO book_metadata(book_id, custom_cover_path, cover_source, updated_at) VALUES
+('b-cov-1', 'shared-cover.jpg', 'custom', ?),
+('b-cov-2', 'book-covers/shared-rel.jpg', 'custom', ?)`, now, now)
+
+	// Even with ZERO retained_cover_refs rows, active book_metadata.custom_cover_path MUST protect both forms.
+	if refd, err := store.IsBookCustomCoverRefRetained(ctx, "shared-cover.jpg"); err != nil || !refd {
+		t.Fatalf("IsBookCustomCoverRefRetained(shared-cover.jpg) = %v, %v; want true", refd, err)
+	}
+	if refd, err := store.IsBookCustomCoverRefRetained(ctx, "shared-rel.jpg"); err != nil || !refd {
+		t.Fatalf("IsBookCustomCoverRefRetained(shared-rel.jpg) = %v, %v; want true (book-covers/ form)", refd, err)
+	}
+	if refd, err := store.IsBookCustomCoverRefRetained(ctx, "unreferenced.jpg"); err != nil || refd {
+		t.Fatalf("IsBookCustomCoverRefRetained(unreferenced.jpg) = %v, %v; want false", refd, err)
+	}
+
+	// After clearing live reference, it becomes unreferenced.
+	r1aExec(t, store, `UPDATE book_metadata SET custom_cover_path='' WHERE book_id='b-cov-1'`)
+	if refd, err := store.IsBookCustomCoverRefRetained(ctx, "shared-cover.jpg"); err != nil || refd {
+		t.Fatalf("IsBookCustomCoverRefRetained(shared-cover.jpg) after clear = %v, %v; want false", refd, err)
+	}
+}
+
+func TestRetainedBookExtEntryIDNoCrossSeriesCollision(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-ext-old", Name: "OldExt", RootCID: "r-ext-old", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	now := FormatBatchMillis(time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC))
+
+	// Series A and Series B share the same open-meta source and BOTH have ext_entry_id="01.zip",
+	// filename="01.zip", and identical size=1024 (with empty sha1 like local_fs).
+	seedLocalBook := func(libID, sid, sName, bid, fileName, extSrc, sExtID, bExtID string, page int) {
+		r1aExec(t, store, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,?,0,1,?,?,'seed')`,
+			sid, "", libID, "cid-"+sid, sName, libID+"/"+sName, now, now)
+		r1aExec(t, store, `
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,?,?,1024,'','',1,?,?,'seed')`,
+			bid, "", sid, libID, "fid-"+bid, "cid-"+sid, fileName, now, now)
+		if sExtID != "" {
+			r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,ext_source_id,ext_entry_id,title,updated_at) VALUES(?,?,?,?,?)`,
+				sid, extSrc, sExtID, sName, now)
+		}
+		if bExtID != "" {
+			r1aExec(t, store, `
+INSERT INTO book_metadata(book_id,ext_source_id,ext_entry_id,updated_at) VALUES(?,?,?,?)`,
+				bid, extSrc, bExtID, now)
+		}
+		if sExtID != "" && bExtID != "" {
+			r1aExec(t, store, `
+INSERT INTO book_source_bindings(book_id,source_id,series_entry_id,entry_id,match_origin,updated_at) VALUES(?,?,?,?,'auto',?)`,
+				bid, extSrc, sExtID, bExtID, now)
+		}
+		if page > 0 {
+			r1aExec(t, store, `
+INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,updated_at) VALUES('admin',?,?,0,?,?)`,
+				bid, sid, page, now)
+		}
+	}
+
+	seedLocalBook("lib-ext-old", "s-alpha", "Series Alpha", "b-alpha-1", "01.zip", "open_meta_1", "s_000001", "01.zip", 11)
+	seedLocalBook("lib-ext-old", "s-beta", "Series Beta", "b-beta-1", "01.zip", "open_meta_1", "s_000002", "01.zip", 22)
+	// Also test books with bare ext_entry_id="01.zip" and NO series_ext_entry_id across Series C & D.
+	seedLocalBook("lib-ext-old", "s-gamma", "Series Gamma", "b-gamma-1", "01.zip", "open_meta_1", "", "01.zip", 33)
+	seedLocalBook("lib-ext-old", "s-delta", "Series Delta", "b-delta-1", "01.zip", "open_meta_1", "", "01.zip", 44)
+
+	if err := store.DeleteLibrary(ctx, "lib-ext-old"); err != nil {
+		t.Fatalf("DeleteLibrary: %v", err)
+	}
+
+	// All 4 books MUST remain 4 distinct retained records (ZERO cross-series merging!).
+	list, err := store.ListRetainedRecords(ctx, "", 0, 50)
+	if err != nil {
+		t.Fatalf("ListRetainedRecords: %v", err)
+	}
+	if list.Total != 4 {
+		t.Fatalf("expected 4 distinct retained book records (no cross-series ext_entry_id merge), got %d", list.Total)
+	}
+	var alphaRecID, betaRecID string
+	for _, it := range list.Items {
+		switch it.Payload.OrigSeriesName {
+		case "Series Alpha":
+			alphaRecID = it.Record.ID
+			if it.Record.SeriesExtEntryID != "s_000001" {
+				t.Fatalf("Series Alpha SeriesExtEntryID = %q, want s_000001", it.Record.SeriesExtEntryID)
+			}
+		case "Series Beta":
+			betaRecID = it.Record.ID
+			if it.Record.SeriesExtEntryID != "s_000002" {
+				t.Fatalf("Series Beta SeriesExtEntryID = %q, want s_000002", it.Record.SeriesExtEntryID)
+			}
+		}
+	}
+	if alphaRecID == "" || betaRecID == "" || alphaRecID == betaRecID {
+		t.Fatalf("expected distinct alpha/beta retained records, got alpha=%q beta=%q", alphaRecID, betaRecID)
+	}
+
+	// Re-import ONLY Series B (with same open_meta_1, s_000002, book ext_entry_id="01.zip") into a new library.
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-ext-new", Name: "NewExt", RootCID: "r-ext-new", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedLocalBook("lib-ext-new", "s-beta-live", "Series Beta", "b-beta-live", "01.zip", "open_meta_1", "s_000002", "01.zip", 0)
+
+	liveBeta, err := store.SeriesByID(ctx, "s-beta-live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	matches, err := store.MatchRetainedForSeries(ctx, liveBeta)
+	if err != nil {
+		t.Fatalf("MatchRetainedForSeries(beta): %v", err)
+	}
+	if len(matches) != 1 || matches[0].Record.ID != betaRecID {
+		t.Fatalf("Series Beta detail matched wrong records: got %d (%+v), want only betaRecID=%q", len(matches), matches, betaRecID)
+	}
+
+	liveBetaBook, err := store.BookByID(ctx, "b-beta-live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bMatches, err := store.MatchRetainedForBook(ctx, liveBetaBook)
+	if err != nil {
+		t.Fatalf("MatchRetainedForBook(beta): %v", err)
+	}
+	if len(bMatches) != 1 || bMatches[0].Record.ID != betaRecID {
+		t.Fatalf("Book Beta detail matched wrong records: got %d, want only betaRecID=%q", len(bMatches), betaRecID)
+	}
+
+	// Remove Series B's retained record so ONLY Series A / Gamma / Delta remain in the vault.
+	if err := store.DeleteRetainedRecord(ctx, betaRecID); err != nil {
+		t.Fatalf("DeleteRetainedRecord(beta): %v", err)
+	}
+
+	// Series B MUST NOT match Series A / Gamma / Delta in detail page OR in batch RestoreMatchedRetainedRecords!
+	matchesAfter, err := store.MatchRetainedForSeries(ctx, liveBeta)
+	if err != nil || len(matchesAfter) != 0 {
+		t.Fatalf("Series Beta MUST NOT cross-match Series A/Gamma/Delta: got %d matches, err=%v", len(matchesAfter), err)
+	}
+	batchRes, err := store.RestoreMatchedRetainedRecords(ctx)
+	if err != nil {
+		t.Fatalf("RestoreMatchedRetainedRecords: %v", err)
+	}
+	if batchRes.RestoredCount != 0 {
+		t.Fatalf("RestoreMatchedRetainedRecords cross-restored %d unrelated book(s): %+v", batchRes.RestoredCount, batchRes.Results)
+	}
+	var leakedCount int
+	_ = store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_read_progress WHERE book_id='b-beta-live'`).Scan(&leakedCount)
+	if leakedCount != 0 {
+		t.Fatalf("Series A progress leaked onto Series B live book!")
+	}
+}
+
+func TestRetainedProgressRestoreRespectsTombstoneAndClampsPage(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-p21-old", Name: "OldP21", RootCID: "r-p21-o", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedRetainedTestSeries(t, store, "lib-p21-old", "s-tomb", "TombstoneManga", "b-tomb", "Tomb01.cbz", 1000)
+	seedRetainedTestSeries(t, store, "lib-p21-old", "s-clamp", "ClampManga", "b-clamp", "Clamp01.cbz", 2000)
+	seedRetainedTestSeries(t, store, "lib-p21-old", "s-old-tomb", "OldTombManga", "b-old-tomb", "OldTomb01.cbz", 3000)
+
+	r1aExec(t, store, `
+INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,updated_at) VALUES
+('admin','b-tomb','s-tomb',0,15,'2026-04-01T10:00:00Z'),
+('admin','b-clamp','s-clamp',0,80,'2026-04-01T10:00:00Z'),
+('admin','b-old-tomb','s-old-tomb',0,25,'2026-04-05T10:00:00Z')`)
+
+	if err := store.DeleteLibrary(ctx, "lib-p21-old"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-import into new library with:
+	// 1) b-tomb-new having a NEWER tombstone (2026-04-10 > 2026-04-01) -> MUST NOT resurrect!
+	// 2) b-clamp-new having zip_indexes.page_count=50 (< snapshot page 80) -> MUST clamp to 50 & completed=1!
+	// 3) b-old-tomb-new having an OLDER tombstone (2026-03-01 < 2026-04-05) -> MUST restore page 25 and clear tombstone!
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-p21-new", Name: "NewP21", RootCID: "r-p21-n", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedRetainedTestSeries(t, store, "lib-p21-new", "s-tomb-new", "TombstoneManga", "b-tomb-new", "Tomb01.cbz", 1000)
+	seedRetainedTestSeries(t, store, "lib-p21-new", "s-clamp-new", "ClampManga", "b-clamp-new", "Clamp01.cbz", 2000)
+	seedRetainedTestSeries(t, store, "lib-p21-new", "s-old-tomb-new", "OldTombManga", "b-old-tomb-new", "OldTomb01.cbz", 3000)
+
+	now := nowText()
+	r1aExec(t, store, `
+INSERT INTO book_read_progress_tombstones(user_id,book_id,series_id,deleted_at) VALUES
+('admin','b-tomb-new','s-tomb-new','2026-04-10T10:00:00Z'),
+('admin','b-old-tomb-new','s-old-tomb-new','2026-03-01T10:00:00Z')`)
+	r1aExec(t, store, `
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at)
+VALUES('b-clamp-new','v1',50,'[]',?,?)`, now, now)
+
+	res, err := store.RestoreMatchedRetainedRecords(ctx)
+	if err != nil {
+		t.Fatalf("RestoreMatchedRetainedRecords: %v", err)
+	}
+	if res.RestoredCount != 3 {
+		t.Fatalf("expected 3 matched records processed, got %+v", res)
+	}
+
+	// 1) Newer tombstone MUST prevent resurrecting cleared progress and keep the tombstone intact.
+	var tombProgCount, tombStill int
+	_ = store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_read_progress WHERE user_id='admin' AND book_id='b-tomb-new'`).Scan(&tombProgCount)
+	_ = store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_read_progress_tombstones WHERE user_id='admin' AND book_id='b-tomb-new'`).Scan(&tombStill)
+	if tombProgCount != 0 || tombStill != 1 {
+		t.Fatalf("newer tombstone failed: progCount=%d (want 0), tombStill=%d (want 1)", tombProgCount, tombStill)
+	}
+
+	// 2) Snapshot page 80 MUST be clamped to page_count=50 and completed=1.
+	var clampPage, clampComp int
+	if err := store.DB().QueryRowContext(ctx, `SELECT page, completed FROM book_read_progress WHERE user_id='admin' AND book_id='b-clamp-new'`).Scan(&clampPage, &clampComp); err != nil {
+		t.Fatalf("query clamped progress: %v", err)
+	}
+	if clampPage != 50 || clampComp != 1 {
+		t.Fatalf("clamped progress = (page=%d, completed=%d), want (50, 1)", clampPage, clampComp)
+	}
+
+	// 3) Older tombstone MUST allow restoring newer snapshot page=25 and remove the obsolete tombstone.
+	var oldTombPage, oldTombLeft int
+	if err := store.DB().QueryRowContext(ctx, `SELECT page FROM book_read_progress WHERE user_id='admin' AND book_id='b-old-tomb-new'`).Scan(&oldTombPage); err != nil || oldTombPage != 25 {
+		t.Fatalf("older tombstone restore page = %d err=%v, want 25", oldTombPage, err)
+	}
+	_ = store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_read_progress_tombstones WHERE user_id='admin' AND book_id='b-old-tomb-new'`).Scan(&oldTombLeft)
+	if oldTombLeft != 0 {
+		t.Fatalf("expected obsolete tombstone removed, count=%d", oldTombLeft)
+	}
+}
+
+func TestRetainedSeriesNoExternalIDMergeScopedByLibrary(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-zh", Name: "ChineseLib", RootCID: "r-zh", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-jp", Name: "JapaneseLib", RootCID: "r-jp", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedRetainedTestSeries(t, store, "lib-zh", "s-zh", "Same Title", "b-zh", "ZH01.cbz", 1000)
+	seedRetainedTestSeries(t, store, "lib-jp", "s-jp", "Same Title", "b-jp", "JP01.cbz", 2000)
+	now := nowText()
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,title,title_lock,summary,summary_lock,match_origin,updated_at) VALUES
+('s-zh','同名漫画（中文版）',1,'中文版手工简介',1,'manual',?),
+('s-jp','同名漫画（日文版）',1,'日文版手工简介',1,'manual',?)`, now, now)
+
+	if err := store.DeleteLibrary(ctx, "lib-zh"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteLibrary(ctx, "lib-jp"); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := store.ListRetainedRecords(ctx, "", 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list.Total != 2 {
+		t.Fatalf("expected 2 distinct retained series records across lib-zh and lib-jp (no cross-library fallback clobber), got %d", list.Total)
+	}
+	summaries := make(map[string]string)
+	for _, it := range list.Items {
+		if it.Payload.SeriesMeta != nil {
+			summaries[it.Record.OrigLibraryID] = it.Payload.SeriesMeta.Summary
+		}
+	}
+	if summaries["lib-zh"] != "中文版手工简介" || summaries["lib-jp"] != "日文版手工简介" {
+		t.Fatalf("manual summaries clobbered across libraries: %+v", summaries)
+	}
+
+	// Deleting the same series name again from the SAME library lib-zh MUST merge into the lib-zh record.
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-zh", Name: "ChineseLib", RootCID: "r-zh", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedRetainedTestSeries(t, store, "lib-zh", "s-zh-2", "Same Title", "b-zh-2", "ZH02.cbz", 1500)
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,title,title_lock,summary,summary_lock,match_origin,updated_at)
+VALUES('s-zh-2','同名漫画（中文修订）',1,'中文版更新简介',1,'manual',?)`, now)
+	if err := store.DeleteLibrary(ctx, "lib-zh"); err != nil {
+		t.Fatal(err)
+	}
+	list2, err := store.ListRetainedRecords(ctx, "", 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list2.Total != 2 {
+		t.Fatalf("same-library fallback merge expected total=2, got %d", list2.Total)
+	}
+}
+
+func TestRetainedListPaginationBoundedAndRestoreChunked(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "retained-chunk.db")
+	restoreDriver := SetTestSQLiteDriver(testsqlplan.Register())
+	t.Cleanup(restoreDriver)
+
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-live", Name: "LiveLib", RootCID: "r-live", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed 230 retained series records (> 200 exact-count cap and > 100 restore chunk size)
+	// and create 125 live matching series in lib-live.
+	const totalRetained = 230
+	const totalLiveMatched = 125
+	baseTime := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	if err := store.WithTx(ctx, func(tx *sql.Tx) error {
+		for i := 0; i < totalRetained; i++ {
+			ts := FormatBatchMillis(baseTime.Add(time.Duration(i) * time.Second))
+			name := fmt.Sprintf("BulkSeries_%04d", i)
+			norm := RetainedSeriesNormTitle(name)
+			rec := RetainedUserRecord{
+				RecordKind:      RetainedKindSeries,
+				OrigLibraryID:   "lib-gone",
+				OrigLibraryName: "GoneLib",
+				OrigSeriesID:    fmt.Sprintf("s-old-%04d", i),
+				NormTitle:       norm,
+				OrigName:        name,
+				HasManualMeta:   true,
+				DeletedAt:       ts,
+				UpdatedAt:       ts,
+			}
+			payload := RetainedPayload{
+				SeriesMeta: &RetainedSeriesMetaSnapshot{
+					Title:       fmt.Sprintf("Restored Title %04d", i),
+					TitleLock:   true,
+					MatchOrigin: "manual",
+				},
+			}
+			if _, err := upsertRetainedRecordTx(ctx, tx, rec, payload); err != nil {
+				return err
+			}
+			if i < totalLiveMatched {
+				sid := fmt.Sprintf("s-live-%04d", i)
+				if _, err := tx.ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id)
+VALUES(?,'','lib-live',?,?,?,0,0,?,?,'seed')`,
+					sid, "cid-"+sid, name, "LiveLib/"+name, ts, ts); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed bulk retained: %v", err)
+	}
+
+	// 1. Page through > 200 records: must resolve ONLY current page (<= 20) and set MatchedCountApprox=true.
+	tr := testsqlplan.NewSession(t, testsqlplan.Config{
+		DSNContains: filepath.ToSlash(dbPath),
+		LargeTables: []string{"series", "books", "series_metadata", "book_metadata", "zip_indexes", "retained_user_records"},
+	})
+	page0, err := store.ListRetainedRecords(ctx, "", 0, 20)
+	if err != nil {
+		t.Fatalf("ListRetainedRecords(page=0): %v", err)
+	}
+	page0Queries := tr.Count()
+	if page0.Total != totalRetained || len(page0.Items) != 20 || !page0.MatchedCountApprox {
+		t.Fatalf("page0 = (total=%d items=%d approx=%v), want (230, 20, true)", page0.Total, len(page0.Items), page0.MatchedCountApprox)
+	}
+	// Each page has <= 20 records, so queries must stay well below an O(230) explosion.
+	if page0Queries > 90 {
+		t.Fatalf("ListRetainedRecords(page=0, size=20) executed %d SQL queries (O(N) regression!)", page0Queries)
+	}
+
+	// 2. Filtered subset <= 200 returns exact matchedCount with MatchedCountApprox=false.
+	sub, err := store.ListRetainedRecords(ctx, "BulkSeries_000", 0, 5)
+	if err != nil {
+		t.Fatalf("ListRetainedRecords(filtered): %v", err)
+	}
+	if sub.Total != 10 || len(sub.Items) != 5 || sub.MatchedCount != 10 || sub.MatchedCountApprox {
+		t.Fatalf("filtered sub = (total=%d items=%d matched=%d approx=%v), want (10, 5, 10, false)",
+			sub.Total, len(sub.Items), sub.MatchedCount, sub.MatchedCountApprox)
+	}
+
+	// 3. Chunked RestoreMatchedRetainedRecords restores all 125 matched records across > 1 batch (batchSize=100)
+	//    and leaves the 105 unmatched records intact.
+	batchRes, err := store.RestoreMatchedRetainedRecords(ctx)
+	if err != nil {
+		t.Fatalf("RestoreMatchedRetainedRecords: %v", err)
+	}
+	if batchRes.RestoredCount != totalLiveMatched || batchRes.SkippedCount != totalRetained-totalLiveMatched {
+		t.Fatalf("batchRes = (restored=%d skipped=%d), want (%d, %d)",
+			batchRes.RestoredCount, batchRes.SkippedCount, totalLiveMatched, totalRetained-totalLiveMatched)
+	}
+	after, err := store.ListRetainedRecords(ctx, "", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Total != totalRetained-totalLiveMatched || after.MatchedCount != 0 || after.MatchedCountApprox {
+		t.Fatalf("after batch restore = (total=%d matched=%d approx=%v), want (%d, 0, false)",
+			after.Total, after.MatchedCount, after.MatchedCountApprox, totalRetained-totalLiveMatched)
+	}
+	// Spot-check a series from the second chunk (> 100) was truly restored!
+	var title120 string
+	if err := store.DB().QueryRowContext(ctx, `SELECT title FROM series_metadata WHERE series_id='s-live-0120'`).Scan(&title120); err != nil || title120 != "Restored Title 0120" {
+		t.Fatalf("second-chunk series metadata = %q (err=%v), want 'Restored Title 0120'", title120, err)
+	}
+}
+
+func TestRetainedMatchForSeriesFastPathAndBatchQueryCount(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "retained-500.db")
+	restoreDriver := SetTestSQLiteDriver(testsqlplan.Register())
+	t.Cleanup(restoreDriver)
+
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-500", Name: "BigSeriesLib", RootCID: "r-500", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	now := FormatBatchMillis(time.Date(2026, 5, 2, 10, 0, 0, 0, time.UTC))
+	const volCount = 500
+	if err := store.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s-500','','lib-500','cid-500','Epic500','BigSeriesLib/Epic500',0,?,?,?,'seed')`, volCount, now, now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,ext_source_id,ext_entry_id,title,updated_at)
+VALUES('s-500',777001,'src_500','ext_s_500','Epic500',?)`, now); err != nil {
+			return err
+		}
+		for i := 1; i <= volCount; i++ {
+			bid := fmt.Sprintf("b-500-%03d", i)
+			fname := fmt.Sprintf("Epic500 Vol %03d.cbz", i)
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,'','s-500','lib-500',?,'cid-500',?,2048,'','',?,?,?,'seed')`,
+				bid, "fid-"+bid, fname, float64(i), now, now); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO book_metadata(book_id,bgm_subject_id,ext_source_id,ext_entry_id,updated_at)
+VALUES(?,?,'src_500',?,?)`, bid, int64(800000+i), fname, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed 500-volume series: %v", err)
+	}
+	series500, err := store.SeriesByID(ctx, "s-500")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Empty vault O(1) fast path: exactly 1 query!
+	planCfg := testsqlplan.Config{
+		DSNContains: filepath.ToSlash(dbPath),
+		LargeTables: []string{"series", "books", "series_metadata", "book_metadata", "zip_indexes", "retained_user_records"},
+	}
+	trEmpty := testsqlplan.NewSession(t, planCfg)
+	emptyMatches, err := store.MatchRetainedForSeries(ctx, series500)
+	if err != nil || len(emptyMatches) != 0 {
+		t.Fatalf("empty MatchRetainedForSeries = %d err=%v, want 0", len(emptyMatches), err)
+	}
+	if qCount := trEmpty.Count(); qCount != 1 {
+		t.Fatalf("empty vault MatchRetainedForSeries executed %d queries, want 1", qCount)
+	}
+
+	// Seed retained records for 1 series + 4 books (covering BGM, Ext, File, NormTitle) with progress for user u-alice only.
+	if err := store.WithTx(ctx, func(tx *sql.Tx) error {
+		p10 := 10
+		if _, err := upsertRetainedRecordTx(ctx, tx, RetainedUserRecord{
+			RecordKind: RetainedKindSeries, OrigLibraryID: "lib-old", OrigSeriesID: "s-old",
+			NormTitle: RetainedSeriesNormTitle("Epic500"), OrigName: "Epic500",
+			BgmSubjectID: 777001, HasManualMeta: true, DeletedAt: now, UpdatedAt: now,
+		}, RetainedPayload{
+			SeriesMeta: &RetainedSeriesMetaSnapshot{Title: "Epic500 Manual", TitleLock: true, MatchOrigin: "manual"},
+		}); err != nil {
+			return err
+		}
+		for _, idx := range []int{1, 150, 350, 500} {
+			fname := fmt.Sprintf("Epic500 Vol %03d.cbz", idx)
+			if _, err := upsertRetainedRecordTx(ctx, tx, RetainedUserRecord{
+				RecordKind: RetainedKindBook, OrigLibraryID: "lib-old", OrigSeriesID: "s-old", OrigBookID: fmt.Sprintf("old-%d", idx),
+				NormTitle: RetainedBookNormTitle("Epic500", fname), OrigName: fname, OrigFileName: fname, FileSize: 2048,
+				BgmSubjectID: int64(800000 + idx), ExtSourceID: "src_500", SeriesExtEntryID: "ext_s_500", ExtEntryID: fname,
+				HasProgress: true, DeletedAt: now, UpdatedAt: now,
+			}, RetainedPayload{
+				OrigSeriesName: "Epic500", SeriesBgmSubjectID: 777001, SeriesExtSourceID: "src_500", SeriesExtEntryID: "ext_s_500",
+				Progress: []RetainedProgressEntry{{UserID: "u-alice", Page: &p10, UpdatedAt: now}},
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed retained records: %v", err)
+	}
+
+	// 2. Non-admin user u-bob with 0 retained progress rows: O(1) fast path = exactly 1 query!
+	bobCtx := WithUserScope(ctx, UserScope{UserID: "u-bob", IsAdmin: false, AllLibraries: true})
+	trBob := testsqlplan.NewSession(t, planCfg)
+	bobMatches, err := store.MatchRetainedForSeries(bobCtx, series500)
+	if err != nil || len(bobMatches) != 0 {
+		t.Fatalf("u-bob MatchRetainedForSeries = %d err=%v, want 0", len(bobMatches), err)
+	}
+	if qCount := trBob.Count(); qCount != 1 {
+		t.Fatalf("non-admin without retained progress executed %d queries, want 1", qCount)
+	}
+
+	// 3. Admin on 500-volume series: batched IN(...) must execute <= 10 queries total (down from ~2,500)
+	//    and accurately match the series record + all 4 book records!
+	trAdmin := testsqlplan.NewSession(t, planCfg)
+	adminMatches, err := store.MatchRetainedForSeries(ctx, series500)
+	if err != nil {
+		t.Fatalf("admin MatchRetainedForSeries(500 vols): %v", err)
+	}
+	adminQueries := trAdmin.Count()
+	if len(adminMatches) != 5 {
+		t.Fatalf("admin MatchRetainedForSeries(500 vols) matched %d records, want 5 (1 series + 4 books)", len(adminMatches))
+	}
+	if adminQueries > 10 {
+		t.Fatalf("admin MatchRetainedForSeries(500 vols) executed %d queries, want <= 10 (N+1 regression!)", adminQueries)
+	}
+	t.Logf("MatchRetainedForSeries(500 vols): queries=%d (empty=1, nonAdminNoProg=1)", adminQueries)
 }
 
 func TestRetainedRecordsDeleteNotFound(t *testing.T) {

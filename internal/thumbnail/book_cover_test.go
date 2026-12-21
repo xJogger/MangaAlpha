@@ -644,3 +644,80 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size
 		t.Fatal("NeedsEPUBCover(ub2) inheriting member bgm_subject_id must return false")
 	}
 }
+
+func TestRemoveUnusedBookCustomCoversProtectsLiveSharedBookMetadata(t *testing.T) {
+	store, first, second := thumbnailTestStore(t)
+	ctx := t.Context()
+	dir := t.TempDir()
+	s, err := NewWithDataDir(store, filepath.Join(dir, "series"), dir, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.SetBookCustomCoverCleanup(s.RemoveUnusedBookCustomCovers)
+
+	// Upload a custom cover on `first` (saved to book-covers/<name>).
+	coverName, err := s.SaveBookCustomCover(ctx, first.ID, testPNG(t, 45, 60))
+	if err != nil {
+		t.Fatalf("SaveBookCustomCover: %v", err)
+	}
+	diskPath := filepath.Join(dir, "book-covers", coverName)
+	if _, err := os.Stat(diskPath); err != nil {
+		t.Fatalf("expected custom cover on disk: %v", err)
+	}
+
+	// Create a second library + live book sharing the EXACT same custom_cover_path
+	// (simulating union inheritance / regroup / re-import reuse).
+	if err := store.UpsertLibrary(ctx, database.Library{ID: "lib-keep", Name: "KeepLib", RootCID: "r-keep", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES('s-keep','lib-keep','cid-keep','KeepSeries','KeepSeries',?,?,'scan');
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b-keep','s-keep','lib-keep','fid-keep','cid-keep','001.cbz',100,'',1,?,?,'scan');`, now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetBookCustomCover(ctx, "b-keep", coverName, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Delete `first`'s library (retains custom cover in vault), then permanently CLEAR the vault:
+	//    RemoveUnusedBookCustomCovers MUST NOT delete diskPath because live `b-keep` still references it!
+	if err := store.DeleteLibrary(ctx, first.LibraryID); err != nil {
+		t.Fatalf("DeleteLibrary: %v", err)
+	}
+	if _, err := store.ClearRetainedRecords(ctx); err != nil {
+		t.Fatalf("ClearRetainedRecords: %v", err)
+	}
+	if _, err := os.Stat(diskPath); err != nil {
+		t.Fatalf("live shared custom cover %q was erroneously deleted on vault clear: %v", coverName, err)
+	}
+
+	// 2. Also test two live books sharing coverName when DeleteBookCustomCover clears one of them:
+	//    diskPath MUST stay intact while the other live book still points to coverName!
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b-keep-2','s-keep','lib-keep','fid-keep-2','cid-keep','002.cbz',100,'',2,?,?,'scan')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetBookCustomCover(ctx, "b-keep-2", coverName, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteBookCustomCover(ctx, "b-keep-2"); err != nil {
+		t.Fatalf("DeleteBookCustomCover(b-keep-2): %v", err)
+	}
+	if _, err := os.Stat(diskPath); err != nil {
+		t.Fatalf("shared custom cover %q deleted while b-keep still references it: %v", coverName, err)
+	}
+
+	// 3. Once the last live reference is cleared, RemoveUnusedBookCustomCovers cleans diskPath.
+	if err := store.ClearBookCustomCover(ctx, "b-keep"); err != nil {
+		t.Fatal(err)
+	}
+	s.RemoveUnusedBookCustomCovers(ctx, []string{coverName})
+	if _, err := os.Stat(diskPath); !os.IsNotExist(err) {
+		t.Fatalf("unreferenced custom cover %q should have been removed, err=%v", coverName, err)
+	}
+	_ = second
+}

@@ -796,6 +796,10 @@ const seriesMetadataPublisherNSFWIndex = `CREATE INDEX IF NOT EXISTS idx_series_
 
 const bookMetadataNSFWIndex = `CREATE INDEX IF NOT EXISTS idx_book_metadata_nsfw ON book_metadata(book_id) WHERE bgm_is_nsfw = 1`
 
+// Partial index on non-empty book_metadata.custom_cover_path keeps live-reference checks
+// O(log N) when guarding book-covers/ files from premature deletion. INVARIANT(§2.8)
+const bookMetadataCustomCoverPathIndex = `CREATE INDEX IF NOT EXISTS idx_book_metadata_custom_cover_path ON book_metadata(custom_cover_path) WHERE custom_cover_path <> ''`
+
 const legacyCoverRefIndexes = `
 CREATE INDEX IF NOT EXISTS idx_series_metadata_legacy_blob ON series_metadata(ext_cover_url)
 WHERE ext_cover_url GLOB 'sqlite-blob://*';
@@ -887,6 +891,7 @@ CREATE TABLE IF NOT EXISTS book_metadata (
 CREATE INDEX IF NOT EXISTS idx_book_metadata_bgm ON book_metadata(bgm_subject_id);
 CREATE INDEX IF NOT EXISTS idx_book_metadata_ext ON book_metadata(ext_source_id,ext_entry_id);
 CREATE INDEX IF NOT EXISTS idx_book_metadata_nsfw ON book_metadata(book_id) WHERE bgm_is_nsfw = 1;
+CREATE INDEX IF NOT EXISTS idx_book_metadata_custom_cover_path ON book_metadata(custom_cover_path) WHERE custom_cover_path <> '';
 
 CREATE TABLE IF NOT EXISTS book_thumbnails (
   book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
@@ -1017,6 +1022,7 @@ CREATE TABLE IF NOT EXISTS retained_user_records (
   file_sha1 TEXT NOT NULL DEFAULT '',
   bgm_subject_id INTEGER NOT NULL DEFAULT 0,
   ext_source_id TEXT NOT NULL DEFAULT '',
+  series_ext_entry_id TEXT NOT NULL DEFAULT '',
   ext_entry_id TEXT NOT NULL DEFAULT '',
   has_progress INTEGER NOT NULL DEFAULT 0,
   has_manual_meta INTEGER NOT NULL DEFAULT 0,
@@ -1029,7 +1035,7 @@ CREATE INDEX IF NOT EXISTS idx_retained_bgm ON retained_user_records(bgm_subject
 CREATE INDEX IF NOT EXISTS idx_retained_ext ON retained_user_records(ext_source_id, ext_entry_id) WHERE ext_entry_id <> '';
 CREATE INDEX IF NOT EXISTS idx_retained_file ON retained_user_records(orig_file_name, file_size) WHERE orig_file_name <> '';
 CREATE INDEX IF NOT EXISTS idx_retained_norm_title ON retained_user_records(norm_title) WHERE norm_title <> '';
-CREATE INDEX IF NOT EXISTS idx_retained_deleted_at ON retained_user_records(deleted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_retained_deleted_at ON retained_user_records(deleted_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_retained_orig_series ON retained_user_records(orig_library_id, orig_series_id) WHERE record_kind = 'series' AND orig_series_id <> '';
 CREATE INDEX IF NOT EXISTS idx_retained_orig_book ON retained_user_records(orig_library_id, orig_book_id) WHERE record_kind = 'book' AND orig_book_id <> '';
 
@@ -1040,7 +1046,18 @@ CREATE TABLE IF NOT EXISTS retained_cover_refs (
   PRIMARY KEY(cover_kind, cover_ref, retained_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_retained_cover_refs_retained ON retained_cover_refs(retained_id);
+
+CREATE TABLE IF NOT EXISTS retained_progress_users (
+  user_id TEXT NOT NULL,
+  retained_id TEXT NOT NULL REFERENCES retained_user_records(id) ON DELETE CASCADE,
+  PRIMARY KEY(user_id, retained_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_retained_progress_users_retained ON retained_progress_users(retained_id);
 `
+
+// Scoped external book key index pairs (ext_source_id, series_ext_entry_id, ext_entry_id) so
+// open-meta per-series book_keys (e.g. "01.zip") never collide across series. INVARIANT(§2.8)
+const retainedBookExtIndex = `CREATE INDEX IF NOT EXISTS idx_retained_book_ext ON retained_user_records(ext_source_id, series_ext_entry_id, ext_entry_id) WHERE record_kind = 'book' AND series_ext_entry_id <> '' AND ext_entry_id <> ''`
 
 const unionBookMetadataDirtySchema = `
 CREATE TABLE IF NOT EXISTS union_book_metadata_dirty (

@@ -531,6 +531,9 @@ func ensurePerformanceIndexes(db *sql.DB) error {
 		if _, err := db.Exec(bookMetadataNSFWIndex); err != nil {
 			return err
 		}
+		if _, err := db.Exec(bookMetadataCustomCoverPathIndex); err != nil {
+			return err
+		}
 	}
 	if exists, err := tableExists(db, "series_thumbnails"); err != nil {
 		return err
@@ -2195,8 +2198,54 @@ func ensureRetainedUserRecordsSchema(db *sql.DB) error {
 		return err
 	}
 	defer mtx.Rollback()
-	if _, err := mtx.tx.ExecContext(ctx, retainedUserRecordsSchema); err != nil {
+	tx := mtx.tx
+	if _, err := tx.ExecContext(ctx, retainedUserRecordsSchema); err != nil {
 		return err
+	}
+	if err := addColumnIfMissingTx(tx, "retained_user_records", "series_ext_entry_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, retainedBookExtIndex); err != nil {
+		return err
+	}
+	var idxSQL string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='index' AND name='idx_retained_deleted_at'`).Scan(&idxSQL); err == nil && idxSQL != "" && !strings.Contains(strings.ToLower(idxSQL), "id desc") {
+		if _, err := tx.ExecContext(ctx, `DROP INDEX idx_retained_deleted_at; CREATE INDEX idx_retained_deleted_at ON retained_user_records(deleted_at DESC, id DESC);`); err != nil {
+			return err
+		}
+	}
+	var hasRetained int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM retained_user_records INDEXED BY idx_retained_deleted_at LIMIT 1`).Scan(&hasRetained); err == nil {
+		var hasProgUsers int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM retained_progress_users LIMIT 1`).Scan(&hasProgUsers); errors.Is(err, sql.ErrNoRows) {
+			rows, qErr := tx.QueryContext(ctx, `SELECT id, payload_json FROM retained_user_records INDEXED BY idx_retained_deleted_at WHERE has_progress=1`)
+			if qErr != nil {
+				return qErr
+			}
+			type progBackfill struct {
+				id      string
+				payload RetainedPayload
+			}
+			var items []progBackfill
+			for rows.Next() {
+				var rid, raw string
+				if sErr := rows.Scan(&rid, &raw); sErr != nil {
+					rows.Close()
+					return sErr
+				}
+				items = append(items, progBackfill{id: rid, payload: parseRetainedPayload(raw)})
+			}
+			if rErr := rows.Err(); rErr != nil {
+				rows.Close()
+				return rErr
+			}
+			rows.Close()
+			for _, it := range items {
+				if err := syncRetainedProgressUsersTx(ctx, tx, it.id, it.payload); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return mtx.Commit()
 }

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
@@ -91,6 +92,8 @@ type Manager struct {
 	fallbackCovers          map[string]fallbackCoverLookup
 	fallbackEpoch           uint64
 	fallbackFlight          singleflight.Group
+	exportInProgress        atomic.Bool
+	exportHookForTest       func(context.Context)
 }
 
 func NewManager(store *database.Store, bgm *bangumi.Service, covers *CoverService, dataDir string, logger *slog.Logger, opts ManagerOptions) (*Manager, error) {

@@ -289,15 +289,16 @@ VALUES('admin', 'b-new', 's-new', 0, 88, '2026-04-09T10:00:00Z')`); err != nil {
 		t.Fatalf("GET /admin/api/retained-records status=%d body=%s", recList.Code, recList.Body.String())
 	}
 	var listResp struct {
-		Items        []map[string]any `json:"items"`
-		Total        int              `json:"total"`
-		MatchedCount int              `json:"matchedCount"`
+		Items              []map[string]any `json:"items"`
+		Total              int              `json:"total"`
+		MatchedCount       int              `json:"matchedCount"`
+		MatchedCountApprox bool             `json:"matchedCountApprox"`
 	}
 	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("unmarshal list: %v", err)
 	}
-	if listResp.Total != 2 || listResp.MatchedCount != 2 {
-		t.Fatalf("expected total=2 matchedCount=2, got %+v", listResp)
+	if listResp.Total != 2 || listResp.MatchedCount != 2 || listResp.MatchedCountApprox {
+		t.Fatalf("expected total=2 matchedCount=2 matchedCountApprox=false, got %+v", listResp)
 	}
 
 	// UserScope fail-closed isolation checks:

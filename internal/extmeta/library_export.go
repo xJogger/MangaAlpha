@@ -16,12 +16,17 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/importedcover"
 )
+
+// ErrLibraryExportInProgress is returned when a concurrent library metadata export
+// or library-to-source conversion is already running on this Manager. INVARIANT(§5.5)
+var ErrLibraryExportInProgress = errors.New("library metadata export already in progress")
 
 const (
 	ExportCoverModeAll        = "all_covers"
@@ -87,13 +92,27 @@ func NormalizeExportCoverMode(raw string) (string, error) {
 	}
 }
 
+func (m *Manager) tryAcquireLibraryExport() (func(), bool) {
+	// Atomic single-flight export guard prevents overlapping multi-GB temp SQLite builds. INVARIANT(§5.5)
+	if !m.exportInProgress.CompareAndSwap(false, true) {
+		return nil, false
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.exportInProgress.Store(false)
+		})
+	}, true
+}
+
 // ExportLibraryToSQLite streams scraped/curated metadata, pre-cached disk covers,
-// and optional reading progress from eligible physical libraries (strictly excluding
-// virtual union libraries) into a standalone mangaalpha_meta_v2 SQLite file at destPath.
+// and optional reading progress from eligible enabled physical libraries (strictly
+// excluding hidden and virtual union libraries) into a standalone mangaalpha_meta_v2
+// SQLite file at destPath.
 //
 // Zero-unpack guarantee: this method ONLY reads from main SQLite metadata tables and
 // already-cached cover files on disk; it NEVER opens any comic archive or performs any
-// remote HTTP fetch.
+// remote HTTP fetch. INVARIANT(§5.1, §5.5)
 func (m *Manager) ExportLibraryToSQLite(
 	ctx context.Context,
 	destPath string,
@@ -110,18 +129,49 @@ func (m *Manager) ExportLibraryToSQLite(
 	if destPath == "" {
 		return LibraryExportStats{}, ErrInvalidConfig
 	}
+	release, ok := m.tryAcquireLibraryExport()
+	if !ok {
+		return LibraryExportStats{}, ErrLibraryExportInProgress
+	}
+	defer release()
+	return m.exportLibraryToSQLiteLocked(ctx, destPath, coverMode, opts)
+}
+
+func (m *Manager) exportLibraryToSQLiteLocked(
+	ctx context.Context,
+	destPath string,
+	coverMode string,
+	opts LibraryExportOptions,
+) (LibraryExportStats, error) {
+	m.mu.RLock()
+	hook := m.exportHookForTest
+	m.mu.RUnlock()
+	if hook != nil {
+		hook(ctx)
+		if err := ctx.Err(); err != nil {
+			return LibraryExportStats{}, err
+		}
+	}
 
 	libIDs, err := m.resolveExportPhysicalLibraries(ctx, opts.LibraryIDs)
 	if err != nil {
 		return LibraryExportStats{}, err
 	}
 
-	progressUserID := strings.TrimSpace(opts.ProgressUserID)
-	if progressUserID == "" {
-		progressUserID = database.UserIDFromContext(ctx)
-	}
-	if progressUserID == "" {
-		progressUserID = database.PrimaryAdminUserID
+	var progressUserID, progressOwnerUsername string
+	if opts.IncludeReadingProgress {
+		progressUserID = strings.TrimSpace(opts.ProgressUserID)
+		if progressUserID == "" {
+			if sc, ok := database.UserScopeFromContext(ctx); ok && strings.TrimSpace(sc.UserID) != "" {
+				progressUserID = strings.TrimSpace(sc.UserID)
+			}
+		}
+		if progressUserID == "" {
+			progressUserID = database.PrimaryAdminUserID
+		}
+		if u, uErr := m.store.UserByID(ctx, progressUserID); uErr == nil {
+			progressOwnerUsername = strings.TrimSpace(u.Username)
+		}
 	}
 
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
@@ -159,6 +209,11 @@ func (m *Manager) ExportLibraryToSQLite(
 
 	if err := initExportMetaV2Schema(ctx, outDB, coverMode, opts.IncludeReadingProgress); err != nil {
 		return LibraryExportStats{}, err
+	}
+	if opts.IncludeReadingProgress {
+		if err := writeExportProgressOwnerMeta(ctx, outDB, progressUserID, progressOwnerUsername); err != nil {
+			return LibraryExportStats{}, err
+		}
 	}
 
 	var tx *sql.Tx
@@ -623,6 +678,12 @@ func (m *Manager) ConvertLibraryToSource(
 		return ConvertLibrarySourceResult{}, ErrUnavailable
 	}
 
+	release, ok := m.tryAcquireLibraryExport()
+	if !ok {
+		return ConvertLibrarySourceResult{}, ErrLibraryExportInProgress
+	}
+	defer release()
+
 	staging, err := os.MkdirTemp(m.root, ".export-src-")
 	if err != nil {
 		return ConvertLibrarySourceResult{}, err
@@ -630,7 +691,7 @@ func (m *Manager) ConvertLibraryToSource(
 	defer os.RemoveAll(staging)
 
 	upstream := filepath.Join(staging, "upstream.sqlite")
-	stats, err := m.ExportLibraryToSQLite(ctx, upstream, opts.LibraryExportOptions)
+	stats, err := m.exportLibraryToSQLiteLocked(ctx, upstream, coverMode, opts.LibraryExportOptions)
 	if err != nil {
 		return ConvertLibrarySourceResult{}, err
 	}
@@ -788,12 +849,33 @@ INSERT INTO meta(key, value) VALUES
 	return nil
 }
 
+func writeExportProgressOwnerMeta(ctx context.Context, db *sql.DB, ownerUserID, ownerUsername string) error {
+	// Record exporter identity so offline book_progress backfill strictly verifies account
+	// ownership and never cross-writes user A's reading progress onto user B. INVARIANT(§5.5)
+	if _, err := db.ExecContext(ctx, `
+INSERT OR REPLACE INTO meta(key, value) VALUES
+  ('progress_owner_user_id', ?),
+  ('progress_owner_username', ?)`,
+		strings.TrimSpace(ownerUserID), strings.TrimSpace(ownerUsername)); err != nil {
+		return fmt.Errorf("write export progress owner meta: %w", err)
+	}
+	return nil
+}
+
+// resolveExportPhysicalLibraries strictly selects enabled non-union physical libraries
+// (excluding hidden libraries enabled=0 and members enrolled under a hidden union library)
+// so hidden content can never leak into exported/pinned offline sources. INVARIANT(§5.5)
 func (m *Manager) resolveExportPhysicalLibraries(ctx context.Context, requested []string) ([]string, error) {
 	if len(requested) == 0 {
 		rows, err := m.store.DB().QueryContext(ctx, `
-SELECT id FROM libraries
-WHERE COALESCE(provider_type, '') <> 'union'
-ORDER BY id ASC`)
+SELECT l.id
+FROM libraries l
+LEFT JOIN union_layers ul ON ul.member_library_id = l.id
+LEFT JOIN libraries up ON up.id = ul.union_library_id
+WHERE l.enabled = 1
+  AND COALESCE(l.provider_type, '') <> 'union'
+  AND (up.id IS NULL OR up.enabled = 1)
+ORDER BY l.id ASC`)
 		if err != nil {
 			return nil, err
 		}
@@ -821,13 +903,22 @@ ORDER BY id ASC`)
 		}
 		seen[libID] = struct{}{}
 		var providerType string
-		err := m.store.DB().QueryRowContext(ctx, `SELECT COALESCE(provider_type, '') FROM libraries WHERE id=?`, libID).Scan(&providerType)
+		var enabled, parentEnabled int
+		err := m.store.DB().QueryRowContext(ctx, `
+SELECT COALESCE(l.provider_type, ''), l.enabled, COALESCE(up.enabled, 1)
+FROM libraries l
+LEFT JOIN union_layers ul ON ul.member_library_id = l.id
+LEFT JOIN libraries up ON up.id = ul.union_library_id
+WHERE l.id=?`, libID).Scan(&providerType, &enabled, &parentEnabled)
 		if err != nil {
 			return nil, err
 		}
 		if strings.EqualFold(strings.TrimSpace(providerType), "union") {
 			// Strictly exclude virtual union libraries to prevent duplicate export.
 			continue
+		}
+		if enabled == 0 || parentEnabled == 0 {
+			return nil, fmt.Errorf("%w: hidden library cannot be exported", ErrInvalidConfig)
 		}
 		out = append(out, libID)
 	}

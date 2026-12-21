@@ -128,11 +128,12 @@ func (s *Server) listRetainedRecordsHandler(w http.ResponseWriter, r *http.Reque
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"items":        items,
-		"total":        res.Total,
-		"page":         page,
-		"size":         size,
-		"matchedCount": res.MatchedCount,
+		"items":              items,
+		"total":              res.Total,
+		"page":               page,
+		"size":               size,
+		"matchedCount":       res.MatchedCount,
+		"matchedCountApprox": res.MatchedCountApprox,
 	})
 }
 

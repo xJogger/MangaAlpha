@@ -2,7 +2,9 @@ package extmeta
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -524,5 +526,383 @@ WHERE book_id='b_new2' AND cover_kind=?`, database.CoverKindImportedFile).Scan(&
 	}
 	if p2Page != 77 || p2Comp != 0 {
 		t.Fatalf("b_new2 newer progress was overwritten! got (page=%d, completed=%d), want (77, 0)", p2Page, p2Comp)
+	}
+}
+
+func TestLibraryExportExcludesHiddenLibraries(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, manager, _ := newTestManager(t, ManagerOptions{})
+
+	now := "2026-07-05T10:00:00Z"
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO libraries(id,name,root_cid,provider_type,root_path,enabled,created_at,updated_at) VALUES
+  ('lib_vis','Visible Phys','r_vis','local','/nonexistent/vis',1,?,?),
+  ('lib_hid','Hidden Phys','r_hid','local','/nonexistent/hid',0,?,?),
+  ('lib_u_vis','Visible Union','u:vis','union','',1,?,?),
+  ('lib_u_vis_m','Member Of Visible Union','r_uvm','local','/nonexistent/uvm',1,?,?),
+  ('lib_u_hid','Hidden Union','u:hid','union','',0,?,?),
+  ('lib_u_hid_m','Member Of Hidden Union','r_uhm','local','/nonexistent/uhm',1,?,?);
+
+INSERT INTO union_layers(union_library_id,member_library_id,priority,created_at) VALUES
+  ('lib_u_vis','lib_u_vis_m',1,?),
+  ('lib_u_hid','lib_u_hid_m',1,?);
+
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+  ('s_vis','lib_vis','c1','VisibleTitle','VisibleTitle',1,?,?,'s1'),
+  ('s_hid','lib_hid','c2','SecretHiddenTitle','SecretHiddenTitle',1,?,?,'s1'),
+  ('s_uvm','lib_u_vis_m','c3','VisibleUnionMemberTitle','VisibleUnionMemberTitle',1,?,?,'s1'),
+  ('s_uhm','lib_u_hid_m','c4','HiddenUnionMemberTitle','HiddenUnionMemberTitle',1,?,?,'s1');
+
+INSERT INTO series_metadata(series_id,title,summary,updated_at) VALUES
+  ('s_vis','公开作品','可见简介',?),
+  ('s_hid','隐藏私密作品','不应导出',?),
+  ('s_uvm','可见联合子库作品','应导出',?),
+  ('s_uhm','隐藏联合子库作品','不应导出',?);
+`,
+		now, now, now, now, now, now, now, now, now, now, now, now,
+		now, now,
+		now, now, now, now, now, now, now, now,
+		now, now, now, now,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default export (LibraryIDs omitted): strictly excludes lib_hid AND lib_u_hid_m.
+	outPath := filepath.Join(t.TempDir(), "visible-only.sqlite")
+	stats, err := manager.ExportLibraryToSQLite(ctx, outPath, LibraryExportOptions{
+		CoverMode: ExportCoverModeNone,
+	})
+	if err != nil {
+		t.Fatalf("ExportLibraryToSQLite(default): %v", err)
+	}
+	if stats.SeriesCount != 2 {
+		t.Fatalf("default export SeriesCount = %d, want 2 (only visible physical + visible union member)", stats.SeriesCount)
+	}
+	db, err := openReadOnlySQLite(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT title FROM entries ORDER BY title`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var titles []string
+	for rows.Next() {
+		var title string
+		if err := rows.Scan(&title); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		titles = append(titles, title)
+	}
+	rows.Close()
+	if len(titles) != 2 || titles[0] != "公开作品" || titles[1] != "可见联合子库作品" {
+		t.Fatalf("exported titles = %v, want [公开作品 可见联合子库作品]", titles)
+	}
+
+	// 2. Explicitly passing a hidden physical library ID MUST be rejected.
+	if _, err := manager.ExportLibraryToSQLite(ctx, filepath.Join(t.TempDir(), "hid.sqlite"), LibraryExportOptions{
+		LibraryIDs: []string{"lib_hid"},
+		CoverMode:  ExportCoverModeNone,
+	}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("explicit hidden library export err = %v, want ErrInvalidConfig", err)
+	}
+	if _, err := manager.ConvertLibraryToSource(ctx, ConvertLibrarySourceOptions{
+		LibraryExportOptions: LibraryExportOptions{
+			LibraryIDs: []string{"lib_hid"},
+			CoverMode:  ExportCoverModeNone,
+		},
+		SourceName: "should-fail",
+	}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("explicit hidden library ConvertLibraryToSource err = %v, want ErrInvalidConfig", err)
+	}
+
+	// 3. Explicitly passing a member of a hidden union library MUST also be rejected.
+	if _, err := manager.ExportLibraryToSQLite(ctx, filepath.Join(t.TempDir(), "hid-member.sqlite"), LibraryExportOptions{
+		LibraryIDs: []string{"lib_u_hid_m"},
+		CoverMode:  ExportCoverModeNone,
+	}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("explicit hidden-union member export err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestLibraryExportSingleFlightConcurrencyGuard(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	_, manager, _ := newTestManager(t, ManagerOptions{})
+
+	// Verify Decision 1A defaults remain intact: empty coverMode -> all_covers, IncludeReadingProgress -> false.
+	if mode, err := NormalizeExportCoverMode(""); err != nil || mode != ExportCoverModeAll {
+		t.Fatalf("NormalizeExportCoverMode('') = %q, %v; want %q", mode, err, ExportCoverModeAll)
+	}
+	var defaultOpts LibraryExportOptions
+	if defaultOpts.IncludeReadingProgress {
+		t.Fatal("default IncludeReadingProgress must remain false")
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	manager.mu.Lock()
+	manager.exportHookForTest = func(hookCtx context.Context) {
+		close(entered)
+		select {
+		case <-release:
+		case <-hookCtx.Done():
+		}
+	}
+	manager.mu.Unlock()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := manager.ExportLibraryToSQLite(ctx, filepath.Join(t.TempDir(), "first.sqlite"), LibraryExportOptions{
+			CoverMode: ExportCoverModeNone,
+		})
+		errCh <- err
+	}()
+
+	<-entered
+
+	// Concurrent ExportLibraryToSQLite and ConvertLibraryToSource must immediately return ErrLibraryExportInProgress.
+	if _, err := manager.ExportLibraryToSQLite(ctx, filepath.Join(t.TempDir(), "second.sqlite"), LibraryExportOptions{
+		CoverMode: ExportCoverModeNone,
+	}); !errors.Is(err, ErrLibraryExportInProgress) {
+		t.Fatalf("concurrent ExportLibraryToSQLite err = %v, want ErrLibraryExportInProgress", err)
+	}
+	if _, err := manager.ConvertLibraryToSource(ctx, ConvertLibrarySourceOptions{
+		LibraryExportOptions: LibraryExportOptions{CoverMode: ExportCoverModeNone},
+		SourceName:           "concurrent",
+	}); !errors.Is(err, ErrLibraryExportInProgress) {
+		t.Fatalf("concurrent ConvertLibraryToSource err = %v, want ErrLibraryExportInProgress", err)
+	}
+
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("first export failed: %v", err)
+	}
+
+	// Clear hook and confirm subsequent export succeeds cleanly.
+	manager.mu.Lock()
+	manager.exportHookForTest = nil
+	manager.mu.Unlock()
+	if _, err := manager.ExportLibraryToSQLite(ctx, filepath.Join(t.TempDir(), "third.sqlite"), LibraryExportOptions{
+		CoverMode: ExportCoverModeNone,
+	}); err != nil {
+		t.Fatalf("subsequent export after completion failed: %v", err)
+	}
+}
+
+func TestLibraryExportProgressOwnerPreventsCrossAccountBackfill(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	waitScrape := func(t *testing.T, mgr *Manager, runID string) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for {
+			cur, err := mgr.ScrapeRunByID(ctx, runID)
+			if err != nil {
+				t.Fatalf("ScrapeRunByID: %v", err)
+			}
+			if cur.Status == "success" {
+				return
+			}
+			if cur.Status == "failed" || cur.Status == "canceled" {
+				t.Fatalf("scrape run ended unexpectedly: %+v", cur)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("scrape run timed out: %+v", cur)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+
+	// ---- Instance A: owner is primary admin username "alice" (user_id="admin") ----
+	storeA, mgrA, _ := newTestManager(t, ManagerOptions{})
+	if _, err := storeA.ClaimAdmin(ctx, "alice", "AliceSecret123!"); err != nil {
+		t.Fatal(err)
+	}
+	now := "2026-07-01T12:00:00Z"
+	if _, err := storeA.DB().ExecContext(ctx, `
+INSERT INTO libraries(id,name,root_cid,provider_type,root_path,enabled,created_at,updated_at) VALUES
+  ('lib_a','AliceLib','r_a','local','/nonexistent/a',1,?,?);
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+  ('s_a','lib_a','c_a','OwnerTestManga','OwnerTestManga',1,?,?,'s1');
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+  ('b_a','s_a','lib_a','f_a','c_a','[测试组] 归属校验漫画 Vol01.cbz',1000,'',1,?,?,'s1');
+INSERT INTO series_metadata(series_id,title,summary,updated_at) VALUES
+  ('s_a','归属校验漫画','跨账号隔离测试简介',?);
+INSERT INTO book_read_progress(user_id,book_id,series_id,page,completed,updated_at) VALUES
+  ('admin','b_a','s_a',37,0,?);
+`, now, now, now, now, now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Share mode (IncludeReadingProgress=false) MUST NOT write progress_owner_* metadata.
+	sharePath := filepath.Join(t.TempDir(), "alice-share.sqlite")
+	if _, err := mgrA.ExportLibraryToSQLite(ctx, sharePath, LibraryExportOptions{
+		CoverMode:              ExportCoverModeNone,
+		IncludeReadingProgress: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	{
+		sDB, err := openReadOnlySQLite(sharePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, err := ReadOpenBookProgressOwner(ctx, sDB)
+		sDB.Close()
+		if err != nil || owner.UserID != "" || owner.Username != "" {
+			t.Fatalf("share mode leaked progress owner meta: %+v err=%v", owner, err)
+		}
+	}
+
+	// Self-migration mode (IncludeReadingProgress=true) MUST record progress_owner_user_id & progress_owner_username.
+	aliceExportPath := filepath.Join(t.TempDir(), "alice-migration.sqlite")
+	aliceCtx := database.WithUserScope(ctx, database.UserScope{UserID: database.PrimaryAdminUserID, IsAdmin: true, AllLibraries: true})
+	if _, err := mgrA.ExportLibraryToSQLite(aliceCtx, aliceExportPath, LibraryExportOptions{
+		CoverMode:              ExportCoverModeNone,
+		IncludeReadingProgress: true,
+		ProgressUserID:         database.PrimaryAdminUserID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	{
+		eDB, err := openReadOnlySQLite(aliceExportPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, err := ReadOpenBookProgressOwner(ctx, eDB)
+		eDB.Close()
+		if err != nil || owner.UserID != "admin" || owner.Username != "alice" {
+			t.Fatalf("exported progress owner = %+v (err=%v), want {admin alice}", owner, err)
+		}
+	}
+
+	// Helper to register aliceExportPath as a ready offline source on a target manager & seed target library.
+	setupTarget := func(t *testing.T, store *database.Store, mgr *Manager, libID, seriesID, bookID string) {
+		t.Helper()
+		src, err := mgr.AddCustomSource(ctx, database.MetadataSource{
+			Kind:       KindOfflineSQLite,
+			SchemaType: SchemaMangaAlphaMetaV2,
+			Name:       "AliceExport",
+			LocalPath:  aliceExportPath,
+			Enabled:    true,
+		})
+		if err != nil {
+			t.Fatalf("AddCustomSource: %v", err)
+		}
+		if _, err := mgr.syncSource(ctx, src, true, false, "sync-owner-test"); err != nil {
+			t.Fatalf("syncSource: %v", err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO libraries(id,name,root_cid,provider_type,root_path,enabled,created_at,updated_at) VALUES
+  (?,'TargetLib','r_t','local','/nonexistent/t',1,?,?)`, libID, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+  (?,?,'c_t','OwnerTestManga','OwnerTestManga',1,?,?,'s1')`, seriesID, libID, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+  (?,?,?,'f_t','c_t','[测试组] 归属校验漫画 Vol01.cbz',1000,'',1,?,?,'s1')`, bookID, seriesID, libID, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetLibraryMetadataSources(ctx, libID, []string{src.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// ---- Instance B: Bob's server (primary admin ALSO has user_id="admin", username="bob") ----
+	storeB, mgrB, _ := newTestManager(t, ManagerOptions{})
+	if _, err := storeB.ClaimAdmin(ctx, "bob", "BobSecret123!"); err != nil {
+		t.Fatal(err)
+	}
+	setupTarget(t, storeB, mgrB, "lib_b", "s_b", "b_b")
+
+	// Bob triggers explicit scrape -> metadata MUST apply, but Alice's progress MUST NOT be written to Bob!
+	bobCtx := database.WithUserScope(ctx, database.UserScope{UserID: database.PrimaryAdminUserID, IsAdmin: true, AllLibraries: true})
+	runBob, err := mgrB.StartMultiScrape(bobCtx, "lib_b", "force", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitScrape(t, mgrB, runBob.ID)
+
+	var bobTitle string
+	if err := storeB.DB().QueryRowContext(ctx, `SELECT title FROM series_metadata WHERE series_id='s_b'`).Scan(&bobTitle); err != nil || bobTitle != "归属校验漫画" {
+		t.Fatalf("Bob metadata title = %q (err=%v), want 归属校验漫画", bobTitle, err)
+	}
+	var bobProgCount int
+	_ = storeB.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_read_progress`).Scan(&bobProgCount)
+	if bobProgCount != 0 {
+		t.Fatalf("Alice's reading progress leaked onto Bob's account! count=%d", bobProgCount)
+	}
+
+	// Background unscoped scrape on Bob's single-admin server MUST ALSO refuse Alice's progress!
+	runBobBg, err := mgrB.StartMultiScrape(ctx, "lib_b", "force", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitScrape(t, mgrB, runBobBg.ID)
+	_ = storeB.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_read_progress`).Scan(&bobProgCount)
+	if bobProgCount != 0 {
+		t.Fatalf("background scrape leaked Alice's progress onto Bob! count=%d", bobProgCount)
+	}
+
+	// ---- Instance C: Alice's new server (same owner username="alice", multi-user test + same-owner test) ----
+	storeC, mgrC, _ := newTestManager(t, ManagerOptions{})
+	if _, err := storeC.ClaimAdmin(ctx, "alice", "AliceNewSecret123!"); err != nil {
+		t.Fatal(err)
+	}
+	carol, err := storeC.CreateUser(ctx, database.CreateUserInput{
+		Username: "carol", Password: "CarolPassword123!", AllLibraries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setupTarget(t, storeC, mgrC, "lib_c", "s_c", "b_c")
+
+	// Multi-user server with unscoped background scrape (len(users)==2) MUST NOT blindly backfill!
+	runMultiBg, err := mgrC.StartMultiScrape(ctx, "lib_c", "force", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitScrape(t, mgrC, runMultiBg.ID)
+	var multiBgCount int
+	_ = storeC.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_read_progress`).Scan(&multiBgCount)
+	if multiBgCount != 0 {
+		t.Fatalf("unscoped background scrape on multi-user server should not backfill progress, got %d", multiBgCount)
+	}
+
+	// Non-owner user Carol context (if elevated) MUST NOT receive Alice's progress.
+	carolAdminCtx := database.WithUserScope(ctx, database.UserScope{UserID: carol.ID, IsAdmin: true, AllLibraries: true})
+	runCarol, err := mgrC.StartMultiScrape(carolAdminCtx, "lib_c", "force", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitScrape(t, mgrC, runCarol.ID)
+	var carolCount int
+	_ = storeC.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_read_progress WHERE user_id=?`, carol.ID).Scan(&carolCount)
+	if carolCount != 0 {
+		t.Fatalf("Alice's progress leaked onto Carol! count=%d", carolCount)
+	}
+
+	// Owner Alice explicitly triggering scrape MUST backfill Alice's own reading progress (page=37)!
+	runAlice, err := mgrC.StartMultiScrape(aliceCtx, "lib_c", "force", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitScrape(t, mgrC, runAlice.ID)
+	var alicePage int
+	if err := storeC.DB().QueryRowContext(ctx, `SELECT page FROM book_read_progress WHERE user_id='admin' AND book_id='b_c'`).Scan(&alicePage); err != nil || alicePage != 37 {
+		t.Fatalf("owner Alice self-backfill page = %d (err=%v), want 37", alicePage, err)
+	}
+	_ = storeC.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_read_progress WHERE user_id=?`, carol.ID).Scan(&carolCount)
+	if carolCount != 0 {
+		t.Fatalf("owner Alice backfill must not touch Carol's progress, got %d", carolCount)
 	}
 }

@@ -4,10 +4,13 @@
 
 ## 5. 离线刮削、侧车索引与网络安全底座
 
-### 5.5 元数据顺延链状态仅追踪结构字段且隐藏库零误报
-- **契约红线**：`metadataChainSourceVersion` 仅含 `enabled`/`ready`/`import_covers`/`schema_type` 四项结构字段，严禁混入 `local_sha256`/`remote_etag`/时间/计数等动态字段；隐藏库（`enabled = 0`）不计提醒（`needsRematch = false`），支持 `dismiss`。
-- **易踩坑与破坏面**：混入动态字段或漏滤隐藏库致例行同步后误亮重匹配横幅或残留幽灵提醒。
-- **守卫单测**：`internal/httpserver/metadata_chain_test.go`、`scripts/ui-libraries-sweep-and-watch.test.cjs`。
+### 5.5 元数据顺延链、`metadata_default_chain`、书库离线源导出与 `book_progress` 归属者校验契约
+- **契约红线**：
+  - **顺延链版本与全局默认链 `metadata_default_chain`**：`metadataChainSourceVersion` 仅含 `enabled`/`ready`/`import_covers`/`schema_type` 四项结构字段，严禁混入 `local_sha256`/`remote_etag`/时间/计数等动态字段；隐藏库（`enabled = 0`）不计提醒（`needsRematch = false`），支持 `dismiss`。`settings.metadata_default_chain` 作为未单独配置 `library_metadata_sources` 的新书库与跨包回退链单一真相源（被 `internal/extmeta`、`internal/bangumi`、`internal/thumbnail`、`internal/httpserver` 共同读取），置顶（`PinMetadataSourceToTop`）保留既有 Bangumi 兜底且删除/卸载元数据来源时须同步剔除悬空源 ID。
+  - **书库转离线源（`ExportLibraryToSQLite` / `ConvertLibraryToSource`）单飞、零拆包与隐藏库隔离**：保持默认 `coverMode = "all_covers"` 与 `includeReadingProgress = false`（分享模式严禁建 `book_progress` 表或写导出者身份），导出与转换受 `Manager` 原子单飞锁（`ErrLibraryExportInProgress`）保护防并发落盘爆仓；物理库筛选严格限定 `enabled = 1 AND provider_type <> 'union'` 且父联合库未隐藏（显式传入隐藏书库 ID 一律拒返 `ErrInvalidConfig`），全程零归档拆包、零外网请求。
+  - **离线源 `book_progress` 归属者校验回填**：仅 `includeReadingProgress = true` 时在导出库 `meta` 表写入 `progress_owner_user_id` 与 `progress_owner_username`。`applyOfflineHits` 回填前须经 `resolveProgressBackfillUserID` 严校归属（交互刮削仅允许当前显式用户匹配导出者，后台无用户上下文仅允许单管理员自用实例且该管理员匹配导出者，匿名无归属或跨实例同名 `admin` 异用户名一律 fail-closed 跳过），`StartMultiScrape` 严禁为无 `UserScope` 的后台调用伪造 `"admin"` 上下文，`BackfillBookReadProgressIfNewer` 对空 `userID` 拒绝写入且尊重墓碑与目标页数钳位。
+- **易踩坑与破坏面**：混入动态字段或漏滤隐藏库致幽灵提醒或隐藏库内容混入置顶离线源污染可见库；缺单飞锁并发导出打爆磁盘；省略归属者用户名比对会在两台同用 `user_id="admin"` 的服务器间将 A 的阅读进度串写给 B；删除源漏清理 `metadata_default_chain` 留下悬空项。
+- **守卫单测**：`internal/httpserver/metadata_chain_test.go`、`internal/extmeta/library_export_test.go`、`internal/httpserver/library_export_source_test.go`、`scripts/ui-libraries-sweep-and-watch.test.cjs`。
 
 ### 5.7 外部入库离线微刮削让位契约与 Bangumi `1010` 版本关系隔离
 - **契约红线**：`ScrapeSeriesIDsOffline` 仅纯离线（`allowOnline = false`）、**不写 `bangumi_scrape_runs`**，管理员 `StartMultiScrape` 时主动让位并将未处理系列回队恢复（零 `ErrBusy`）。Bangumi `relation_type=1010`（不同版本）严格隔离于 `SeriesBookRelations.Versions`，**永不入 `automaticBookRelations`（`isSupplementRelation(1010) == false`）**，仅显式高规格版本上下文按条件穿透。

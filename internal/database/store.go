@@ -26,6 +26,7 @@ var ErrLibraryInUnion = errors.New("library is enrolled in a union library; remo
 type Store struct {
 	db                   *sql.DB
 	path                 string
+	logger               *slog.Logger
 	shelf                shelfCache
 	unpagedBookThreshold int64
 	performance          globalPerformanceCache
@@ -159,6 +160,7 @@ SELECT key, value FROM settings WHERE key IN (?, ?, ?, ?, ?, ?)`,
 		"idx_books_epub_state_nonempty",
 		"idx_series_metadata_pub_nsfw_series",
 		"idx_book_metadata_nsfw",
+		"idx_book_metadata_custom_cover_path",
 		"idx_books_series_eff_number",
 		"idx_series_lib_sort_mod",
 		"idx_kobo_dismissed_lookup",
@@ -322,6 +324,7 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 	s := &Store{
 		db:             db,
 		path:           absPath,
+		logger:         logger,
 		basicAuthCache: make(map[string]time.Time),
 		ftsStopCtx:     ftsCtx,
 		ftsStopCancel:  ftsCancel,
@@ -460,6 +463,13 @@ func (s *Store) Close() error {
 	return errors.Join(roErr, s.db.Close())
 }
 func (s *Store) DB() *sql.DB { return s.db }
+
+func (s *Store) log() *slog.Logger {
+	if s != nil && s.logger != nil {
+		return s.logger
+	}
+	return slog.Default()
+}
 
 // optimizeQueryPlanner runs outside transactions on the server's background
 // maintenance loop. The 0x10012 mask checks all tables across pooled

@@ -830,7 +830,9 @@ func (s *Service) DeleteBookCustomCover(ctx context.Context, bookID string) erro
 	if meta.CustomCoverPath == "" || !filepath.IsLocal(meta.CustomCoverPath) || filepath.Base(meta.CustomCoverPath) != meta.CustomCoverPath {
 		return nil
 	}
-	if retained, rErr := s.store.IsBookCustomCoverRefRetained(ctx, meta.CustomCoverPath); rErr == nil && retained {
+	// Fail-closed: never unlink a shared book-covers/ file while retained_cover_refs or any
+	// other live book_metadata.custom_cover_path row still references it. INVARIANT(§2.8)
+	if retained, rErr := s.store.IsBookCustomCoverRefRetained(ctx, meta.CustomCoverPath); rErr != nil || retained {
 		return nil
 	}
 	// The binding has been removed. A stale disk entry cannot affect resolution.
@@ -839,7 +841,8 @@ func (s *Service) DeleteBookCustomCover(ctx context.Context, bookID string) erro
 }
 
 // RemoveUnusedBookCustomCovers removes orphaned book-covers/ files freed when
-// retained user records are permanently deleted from the vault.
+// retained user records are permanently deleted from the vault. It checks both
+// retained_cover_refs and live book_metadata.custom_cover_path (fail-closed). INVARIANT(§2.8)
 func (s *Service) RemoveUnusedBookCustomCovers(ctx context.Context, names []string) {
 	if s == nil || s.store == nil || s.bookCoverDir == "" || len(names) == 0 {
 		return
