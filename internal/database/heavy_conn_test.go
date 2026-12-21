@@ -434,3 +434,48 @@ DROP INDEX IF EXISTS idx_zip_indexes_summary;`, legacyMatchOriginMigrationKey); 
 	}
 	assertAllPooledConnectionsDefaultCacheSize(t, ctx, s5)
 }
+
+func TestAcquireHeavySQLiteCacheBudgetConcurrentSharing(t *testing.T) {
+	// Not t.Parallel(): exercises process-wide activeHeavyCacheTasks counter.
+	const GiB = int64(1 << 30)
+	// Pure formula: 8 GiB ceiling (2048 MiB) divides evenly across concurrent tasks and respects 32 MiB floor.
+	if got1 := computeHeavySQLiteCacheKBFromBudgetWithConcurrency(8*GiB, false, 1); got1 != -2097152 {
+		t.Fatalf("active=1 budget = %d, want -2097152", got1)
+	}
+	if got2 := computeHeavySQLiteCacheKBFromBudgetWithConcurrency(8*GiB, false, 2); got2 != -1048576 {
+		t.Fatalf("active=2 budget = %d, want -1048576", got2)
+	}
+	if got4 := computeHeavySQLiteCacheKBFromBudgetWithConcurrency(8*GiB, false, 4); got4 != -524288 {
+		t.Fatalf("active=4 budget = %d, want -524288", got4)
+	}
+	if gotMany := computeHeavySQLiteCacheKBFromBudgetWithConcurrency(128*(1<<20), false, 8); gotMany != -32768 {
+		t.Fatalf("many concurrent tasks floor = %d, want -32768 (32 MiB floor)", gotMany)
+	}
+
+	// Live atomic counter acquires, shares budget, and releases idempotently.
+	before := activeHeavyCacheTasks.Load()
+	b1, rel1 := AcquireHeavySQLiteCacheBudget()
+	if got := activeHeavyCacheTasks.Load(); got != before+1 {
+		rel1()
+		t.Fatalf("active count after 1st acquire = %d, want %d", got, before+1)
+	}
+	b2, rel2 := AcquireHeavySQLiteCacheBudget()
+	if got := activeHeavyCacheTasks.Load(); got != before+2 {
+		rel2()
+		rel1()
+		t.Fatalf("active count after 2nd acquire = %d, want %d", got, before+2)
+	}
+	if b2 < b1 {
+		rel2()
+		rel1()
+		t.Fatalf("2nd concurrent heavy budget %d must not exceed 1st %d (more negative = larger cache)", b2, b1)
+	}
+	// Double release must be idempotent and never underflow.
+	rel2()
+	rel2()
+	rel1()
+	rel1()
+	if got := activeHeavyCacheTasks.Load(); got != before {
+		t.Fatalf("active count after releases = %d, want %d", got, before)
+	}
+}

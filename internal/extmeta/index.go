@@ -130,8 +130,8 @@ func BuildSidecarIndex(
 	sideClosed := false
 	var indexedCount int64
 	// Sidecar staging build uses an isolated ephemeral single connection; when source
-	// volume reaches the heavy threshold (>=4 MiB or >=1000 rows), elevate cache_size
-	// dynamically and physically release SQLite C-heap pages via FreeOSMemory on exit. INVARIANT(§2.5)
+	// DB >=4 MiB, elevate cache_size via concurrency-shared heavy budget, and release
+	// SQLite C-heap pages via FreeOSMemory when >=4 MiB or >=1000 indexed rows. INVARIANT(§2.5)
 	defer func() {
 		if !sideClosed {
 			shrinkCtx, shrinkCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -145,7 +145,9 @@ func BuildSidecarIndex(
 	}()
 
 	if useHeavyCache {
-		if _, err := sideDB.ExecContext(ctx, fmt.Sprintf("PRAGMA cache_size = %d", database.ComputeHeavySQLiteCacheKB())); err != nil {
+		cacheKB, releaseBudget := database.AcquireHeavySQLiteCacheBudget()
+		defer releaseBudget()
+		if _, err := sideDB.ExecContext(ctx, fmt.Sprintf("PRAGMA cache_size = %d", cacheKB)); err != nil {
 			return fmt.Errorf("configure sidecar cache_size: %w", err)
 		}
 	}

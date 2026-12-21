@@ -2871,14 +2871,32 @@ type unionZipSyncRow struct {
 	durationNS                 int64
 }
 
+func shouldDriveUnionZipSyncForward(ctx context.Context, q catalogQuerier, unionLibraryID string) bool {
+	var globalZipCount int64
+	var initialized int
+	if err := q.QueryRowContext(ctx, `SELECT initialized, zip_index_count FROM global_stats_rollup WHERE id=1`).Scan(&initialized, &globalZipCount); err != nil || initialized != 1 || globalZipCount <= 2000 {
+		return false
+	}
+	// Bounded index-only probe: if the union library has fewer than half of global
+	// zip_indexes, driving from books(idx_books_library_size) avoids scanning a
+	// huge global zip_indexes covering index for a tiny union library. INVARIANT(§2.3)
+	var marker int
+	err := q.QueryRowContext(ctx, `
+SELECT 1 FROM books INDEXED BY idx_books_library_size
+WHERE library_id=?
+LIMIT 1 OFFSET ?`, unionLibraryID, globalZipCount/2).Scan(&marker)
+	return errors.Is(err, sql.ErrNoRows)
+}
+
 func queryUnionZipIndexesToSync(ctx context.Context, q catalogQuerier, unionLibraryID string) ([]unionZipSyncRow, error) {
-	// Reverse-drive from existing zip_indexes via covering summary index ->
-	// union_book_sources (idx_union_book_sources_src) -> books PK -> target uz
-	// covering index so 500k-book union libraries with sparse zip_indexes avoid
-	// full union-book scans and never touch zip_indexes overflow pages.
-	// Allow inheriting from lower layers ONLY when source_size matches the
-	// winning union book size. INVARIANT(§2.3, §4.2)
-	rows, err := q.QueryContext(ctx, `
+	// Adaptive drive direction:
+	//  - Forward (small union library inside a large DB with many zip_indexes):
+	//    books(idx_books_library_size) -> union_book_sources PK -> zip_indexes(idx_zip_indexes_summary).
+	//  - Reverse (large union library or sparse zip_indexes):
+	//    zip_indexes(idx_zip_indexes_summary) -> union_book_sources(idx_union_book_sources_src) -> books PK.
+	// Both directions enforce INDEXED BY idx_zip_indexes_summary, source_size=ub.size,
+	// minimum priority winner, and skip EPUB cross-replica copies. INVARIANT(§2.3, §4.2)
+	const reverseSQL = `
 SELECT ub.id, ub.file_id, ub.name, ub.size, ub.sha1, ub.file_modified_at,
        ubs.source_book_id, ubs.priority,
        z.page_count, z.index_duration_ns, z.created_at, z.updated_at
@@ -2886,7 +2904,21 @@ FROM zip_indexes z INDEXED BY idx_zip_indexes_summary
 CROSS JOIN union_book_sources ubs INDEXED BY idx_union_book_sources_src ON ubs.source_book_id=z.book_id
 CROSS JOIN books ub ON ub.id=ubs.union_book_id
 LEFT JOIN zip_indexes uz INDEXED BY idx_zip_indexes_summary ON uz.book_id=ub.id
-WHERE ub.library_id=? AND ubs.source_size=ub.size AND uz.book_id IS NULL`, unionLibraryID)
+WHERE ub.library_id=? AND ubs.source_size=ub.size AND uz.book_id IS NULL`
+	const forwardSQL = `
+SELECT ub.id, ub.file_id, ub.name, ub.size, ub.sha1, ub.file_modified_at,
+       ubs.source_book_id, ubs.priority,
+       z.page_count, z.index_duration_ns, z.created_at, z.updated_at
+FROM books ub INDEXED BY idx_books_library_size
+CROSS JOIN union_book_sources ubs ON ubs.union_book_id=ub.id
+CROSS JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=ubs.source_book_id
+LEFT JOIN zip_indexes uz INDEXED BY idx_zip_indexes_summary ON uz.book_id=ub.id
+WHERE ub.library_id=? AND ubs.source_size=ub.size AND uz.book_id IS NULL`
+	querySQL := reverseSQL
+	if shouldDriveUnionZipSyncForward(ctx, q, unionLibraryID) {
+		querySQL = forwardSQL
+	}
+	rows, err := q.QueryContext(ctx, querySQL, unionLibraryID)
 	if err != nil {
 		return nil, err
 	}

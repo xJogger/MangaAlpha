@@ -275,4 +275,18 @@ func TestGateSubStageProgressAndMarkFailed(t *testing.T) {
 	if !strings.Contains(logBuf.String(), "startup upgrade gate failed") || strings.Contains(logBuf.String(), "/var/lib/private/manga.db") {
 		t.Fatalf("expected sanitized error log, got:\n%s", logBuf.String())
 	}
+
+	// Post-failure BeginUpgrade / RegisterTask must NEVER clear terminal failed state or re-block WaitReady.
+	g.BeginUpgrade()
+	g.RegisterTask("late_task", "late task after failure")
+	snapAfter := g.Snapshot()
+	if snapAfter.Upgrading || !snapAfter.Failed || snapAfter.ErrorCode != ErrorCodeUpgradeFailed {
+		t.Fatalf("post-failure BeginUpgrade/RegisterTask mutated failed latch: %+v", snapAfter)
+	}
+	if g.Ready() {
+		t.Fatal("Gate.Ready() became true after post-failure BeginUpgrade/RegisterTask")
+	}
+	if err := g.WaitReady(t.Context()); !errors.Is(err, ErrUpgradeFailed) {
+		t.Fatalf("WaitReady after post-failure RegisterTask = %v, want ErrUpgradeFailed", err)
+	}
 }

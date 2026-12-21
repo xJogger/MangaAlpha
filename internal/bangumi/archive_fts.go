@@ -451,7 +451,9 @@ func buildFTSCompanionFile(ctx context.Context, srcDBPath, dstFTSPath, sourceSig
 	}()
 
 	if useHeavyCache {
-		if _, err := buildDB.ExecContext(ctx, fmt.Sprintf("PRAGMA cache_size = %d", database.ComputeHeavySQLiteCacheKB())); err != nil {
+		cacheKB, releaseBudget := database.AcquireHeavySQLiteCacheBudget()
+		defer releaseBudget()
+		if _, err := buildDB.ExecContext(ctx, fmt.Sprintf("PRAGMA cache_size = %d", cacheKB)); err != nil {
 			return fmt.Errorf("configure companion fts cache_size: %w", err)
 		}
 	}

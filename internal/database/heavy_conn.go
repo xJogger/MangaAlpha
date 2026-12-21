@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -26,6 +27,7 @@ const (
 var (
 	heavyTaskAndroidMode   atomic.Bool
 	heavyTaskConnExecCount atomic.Int64 // observability counter for tests
+	activeHeavyCacheTasks  atomic.Int32 // process-wide active heavy SQLite cache holders
 )
 
 // SetAndroidEmbeddedMode marks the process as running in Android embedded mode
@@ -41,12 +43,43 @@ func isAndroidEmbeddedRuntime() bool {
 // ComputeHeavySQLiteCacheKB calculates the dynamic SQLite PRAGMA cache_size
 // (negative KiB) for isolated ephemeral heavy-task connections. It allocates
 // 30% of real available host/cgroup memory clamped to [32 MiB, 2048 MiB] on
-// standard servers and capped at 48 MiB in Android embedded mode. INVARIANT(§2.5)
+// standard servers (48 MiB in Android embedded mode) and divides the ceiling
+// across concurrently active heavy SQLite tasks in this process. INVARIANT(§2.5)
 func ComputeHeavySQLiteCacheKB() int {
-	return computeHeavySQLiteCacheKBFromBudget(availableSystemMemoryBytes(), isAndroidEmbeddedRuntime())
+	active := int(activeHeavyCacheTasks.Load())
+	if active < 1 {
+		active = 1
+	}
+	return computeHeavySQLiteCacheKBFromBudgetWithConcurrency(
+		availableSystemMemoryBytes(), isAndroidEmbeddedRuntime(), active,
+	)
+}
+
+// AcquireHeavySQLiteCacheBudget reserves a process-wide heavy-task slot and
+// returns a concurrency-shared PRAGMA cache_size (negative KiB) plus an
+// idempotent release function that must be deferred until the temporary SQLite
+// handle is closed. INVARIANT(§2.5)
+func AcquireHeavySQLiteCacheBudget() (cacheKB int, release func()) {
+	active := int(activeHeavyCacheTasks.Add(1))
+	cacheKB = computeHeavySQLiteCacheKBFromBudgetWithConcurrency(
+		availableSystemMemoryBytes(), isAndroidEmbeddedRuntime(), active,
+	)
+	var once sync.Once
+	return cacheKB, func() {
+		once.Do(func() {
+			activeHeavyCacheTasks.Add(-1)
+		})
+	}
 }
 
 func computeHeavySQLiteCacheKBFromBudget(availBytes int64, isAndroid bool) int {
+	return computeHeavySQLiteCacheKBFromBudgetWithConcurrency(availBytes, isAndroid, 1)
+}
+
+func computeHeavySQLiteCacheKBFromBudgetWithConcurrency(availBytes int64, isAndroid bool, activeTasks int) int {
+	if activeTasks < 1 {
+		activeTasks = 1
+	}
 	var budgetKB int64
 	if availBytes > 0 {
 		// Divide before multiplying to avoid int64 overflow on large-RAM hosts.
@@ -57,6 +90,11 @@ func computeHeavySQLiteCacheKBFromBudget(availBytes int64, isAndroid bool) int {
 	if isAndroid {
 		maxKB = heavySQLiteCacheAndroidMaxKB
 	}
+	if budgetKB > maxKB {
+		budgetKB = maxKB
+	}
+	// Share the process-wide heavy cache budget across concurrently active heavy tasks.
+	budgetKB /= int64(activeTasks)
 	if budgetKB < heavySQLiteCacheMinKB {
 		budgetKB = heavySQLiteCacheMinKB
 	}
@@ -86,7 +124,7 @@ func isInMemorySQLitePath(dbPath string) bool {
 	return strings.HasPrefix(lower, "file::memory:") || strings.Contains(lower, "mode=memory")
 }
 
-func resolveHeavyTaskParams(opts heavyTaskConnOptions) (fkVal int, syncMode string, cacheKB int) {
+func resolveHeavyTaskParams(opts heavyTaskConnOptions) (fkVal int, syncMode string, cacheKB int, releaseBudget func()) {
 	fkVal = 1
 	if opts.ForeignKeys != nil && !*opts.ForeignKeys {
 		fkVal = 0
@@ -98,10 +136,11 @@ func resolveHeavyTaskParams(opts heavyTaskConnOptions) (fkVal int, syncMode stri
 		syncMode = "NORMAL"
 	}
 	cacheKB = opts.CacheSizeKB
+	releaseBudget = func() {}
 	if cacheKB >= 0 {
-		cacheKB = ComputeHeavySQLiteCacheKB()
+		cacheKB, releaseBudget = AcquireHeavySQLiteCacheBudget()
 	}
-	return fkVal, syncMode, cacheKB
+	return fkVal, syncMode, cacheKB, releaseBudget
 }
 
 // withHeavyTaskConn opens a dedicated ephemeral single-connection SQLite handle
@@ -117,7 +156,8 @@ func withHeavyTaskConn(ctx context.Context, dbPath string, opts heavyTaskConnOpt
 		return errors.New("withHeavyTaskConn requires a file-backed sqlite path")
 	}
 
-	fkVal, syncMode, cacheKB := resolveHeavyTaskParams(opts)
+	fkVal, syncMode, cacheKB, releaseBudget := resolveHeavyTaskParams(opts)
+	defer releaseBudget()
 	dsn := SQLiteFileURI(dbPath, fmt.Sprintf(
 		"_txlock=immediate&_pragma=busy_timeout(%d)&_pragma=foreign_keys(%d)&_pragma=journal_mode(WAL)&_pragma=synchronous(%s)&_pragma=temp_store(MEMORY)",
 		heavySQLiteBusyTimeoutMS, fkVal, syncMode,
@@ -178,7 +218,8 @@ func withHeavyTaskDB(ctx context.Context, dbPath string, opts heavyTaskConnOptio
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	fkVal, syncMode, cacheKB := resolveHeavyTaskParams(opts)
+	fkVal, syncMode, cacheKB, releaseBudget := resolveHeavyTaskParams(opts)
+	defer releaseBudget()
 	dsn := SQLiteFileURI(dbPath, fmt.Sprintf(
 		"_txlock=immediate&_pragma=busy_timeout(%d)&_pragma=foreign_keys(%d)&_pragma=journal_mode(WAL)&_pragma=synchronous(%s)&_pragma=cache_size(%d)&_pragma=temp_store(MEMORY)&_pragma=wal_autocheckpoint(%d)",
 		heavySQLiteBusyTimeoutMS, fkVal, syncMode, cacheKB, heavySQLiteWALAutocheckpoint,

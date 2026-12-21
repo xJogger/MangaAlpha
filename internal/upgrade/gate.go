@@ -153,7 +153,7 @@ func (g *Gate) BeginUpgrade() {
 }
 
 func (g *Gate) beginUpgradeLocked() {
-	if g.upgrading {
+	if g.upgrading || g.failed {
 		return
 	}
 	g.upgrading = true
@@ -180,6 +180,10 @@ func (g *Gate) RegisterTask(name, label string) {
 		label = name
 	}
 	g.mu.Lock()
+	if g.failed {
+		g.mu.Unlock()
+		return
+	}
 	if !g.upgrading {
 		g.beginUpgradeLocked()
 	}
