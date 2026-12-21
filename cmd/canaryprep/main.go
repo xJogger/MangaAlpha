@@ -2762,6 +2762,8 @@ func sampleRealSeriesThumbnails(
 		}
 	}
 	hasUnionLayers, _ := tableExists(ctx, db, "union_layers")
+	hasUnionSeriesSources, _ := tableExists(ctx, db, "union_series_sources")
+	hasUnionBookSources, _ := tableExists(ctx, db, "union_book_sources")
 	hasSeriesMeta, _ := tableExists(ctx, db, "series_metadata")
 	hasSeriesCandidates, _ := tableExists(ctx, db, "series_cover_candidates")
 	hasBookMeta, _ := tableExists(ctx, db, "book_metadata")
@@ -2783,6 +2785,12 @@ func sampleRealSeriesThumbnails(
 		hasSMExtURL, _ = columnExists(ctx, db, "series_metadata", "ext_cover_url")
 		hasSMExtPath, _ = columnExists(ctx, db, "series_metadata", "ext_cover_path")
 	}
+	hasBMCustomPath := false
+	hasBMCustomURL := false
+	if hasBookMeta {
+		hasBMCustomPath, _ = columnExists(ctx, db, "book_metadata", "custom_cover_path")
+		hasBMCustomURL, _ = columnExists(ctx, db, "book_metadata", "custom_cover_url")
+	}
 
 	firstBookQuery := `SELECT id FROM books WHERE series_id = ? ORDER BY number_sort ASC, name COLLATE NOCASE ASC, id ASC LIMIT 1`
 	if hasNumOverride {
@@ -2803,7 +2811,7 @@ SELECT st.series_id, st.source_book_id, st.source_version, st.path,
        b.library_id, b.file_id, b.name, b.size, b.sha1, b.file_modified_at
 FROM series_thumbnails st
 JOIN series s ON s.id = st.series_id
-JOIN libraries l ON l.id = s.library_id AND l.enabled = 1 AND l.provider_type <> 'union'
+JOIN libraries l ON l.id = s.library_id AND l.enabled = 1
 JOIN books b ON b.id = st.source_book_id AND b.series_id = st.series_id`)
 	if hasSeriesMeta {
 		sb.WriteString(`
@@ -2834,13 +2842,38 @@ WHERE (s.id < ? OR s.id >= ?)`)
     WHERE scc.series_id = st.series_id
       AND (scc.source_id = 'manual' OR scc.cover_kind = 'imported_file')
   )`)
+		if hasUnionSeriesSources {
+			sb.WriteString(`
+  AND NOT EXISTS (
+    SELECT 1 FROM union_series_sources uss
+    JOIN series_cover_candidates scc ON scc.series_id = uss.source_series_id
+    WHERE uss.union_series_id = st.series_id
+      AND (scc.source_id = 'manual' OR scc.cover_kind = 'imported_file')
+  )`)
+		}
 	}
-	if hasBookMeta {
+	if hasBookMeta && (hasBMCustomPath || hasBMCustomURL) {
+		var customPreds []string
+		if hasBMCustomPath {
+			customPreds = append(customPreds, `COALESCE(bm.custom_cover_path, '') <> ''`)
+		}
+		if hasBMCustomURL {
+			customPreds = append(customPreds, `COALESCE(bm.custom_cover_url, '') <> ''`)
+		}
+		customClause := strings.Join(customPreds, " OR ")
 		sb.WriteString(`
   AND NOT EXISTS (
     SELECT 1 FROM book_metadata bm
-    WHERE bm.book_id = b.id AND (COALESCE(bm.custom_cover_path, '') <> '' OR COALESCE(bm.custom_cover_url, '') <> '')
+    WHERE bm.book_id = b.id AND (` + customClause + `)
   )`)
+		if hasUnionBookSources {
+			sb.WriteString(`
+  AND NOT EXISTS (
+    SELECT 1 FROM union_book_sources ubs
+    JOIN book_metadata bm ON bm.book_id = ubs.source_book_id
+    WHERE ubs.union_book_id = b.id AND (` + customClause + `)
+  )`)
+		}
 	}
 	if hasSeriesMeta {
 		sb.WriteString(`
@@ -2868,6 +2901,14 @@ WHERE (s.id < ? OR s.id >= ?)`)
 		if hasSeriesCandidates {
 			sb.WriteString(`
       AND NOT EXISTS (SELECT 1 FROM series_cover_candidates scc WHERE scc.series_id = st.series_id)`)
+			if hasUnionSeriesSources {
+				sb.WriteString(`
+      AND NOT EXISTS (
+        SELECT 1 FROM union_series_sources uss
+        JOIN series_cover_candidates scc ON scc.series_id = uss.source_series_id
+        WHERE uss.union_series_id = st.series_id
+      )`)
+			}
 		}
 		sb.WriteString(`
     )
@@ -2875,6 +2916,14 @@ WHERE (s.id < ? OR s.id >= ?)`)
 	} else if hasSeriesCandidates {
 		sb.WriteString(`
   AND NOT EXISTS (SELECT 1 FROM series_cover_candidates scc WHERE scc.series_id = st.series_id)`)
+		if hasUnionSeriesSources {
+			sb.WriteString(`
+  AND NOT EXISTS (
+    SELECT 1 FROM union_series_sources uss
+    JOIN series_cover_candidates scc ON scc.series_id = uss.source_series_id
+    WHERE uss.union_series_id = st.series_id
+  )`)
+		}
 	}
 	sb.WriteString(`
 ORDER BY st.rowid ASC
@@ -2966,12 +3015,15 @@ func sampleRealBookThumbnails(
 		}
 	}
 	hasUnionLayers, _ := tableExists(ctx, db, "union_layers")
+	hasUnionBookSources, _ := tableExists(ctx, db, "union_book_sources")
+	hasUnionSeriesSources, _ := tableExists(ctx, db, "union_series_sources")
 	hasBookMeta, _ := tableExists(ctx, db, "book_metadata")
 	hasSeriesMeta, _ := tableExists(ctx, db, "series_metadata")
 	hasBookCandidates, _ := tableExists(ctx, db, "book_cover_candidates")
 
 	hasBMCustomPath := false
 	hasBMCustomURL := false
+	hasBMBgmSubjectID := false
 	hasBMBgmURL := false
 	hasBMBgmPath := false
 	hasBMExtURL := false
@@ -2979,10 +3031,15 @@ func sampleRealBookThumbnails(
 	if hasBookMeta {
 		hasBMCustomPath, _ = columnExists(ctx, db, "book_metadata", "custom_cover_path")
 		hasBMCustomURL, _ = columnExists(ctx, db, "book_metadata", "custom_cover_url")
+		hasBMBgmSubjectID, _ = columnExists(ctx, db, "book_metadata", "bgm_subject_id")
 		hasBMBgmURL, _ = columnExists(ctx, db, "book_metadata", "bgm_cover_url")
 		hasBMBgmPath, _ = columnExists(ctx, db, "book_metadata", "bgm_cover_path")
 		hasBMExtURL, _ = columnExists(ctx, db, "book_metadata", "ext_cover_url")
 		hasBMExtPath, _ = columnExists(ctx, db, "book_metadata", "ext_cover_path")
+	}
+	hasSMBgmSubjectID := false
+	if hasSeriesMeta {
+		hasSMBgmSubjectID, _ = columnExists(ctx, db, "series_metadata", "bgm_subject_id")
 	}
 
 	type bookThumbCandidate struct {
@@ -2992,13 +3049,60 @@ func sampleRealBookThumbnails(
 		book          canaryBookRow
 	}
 
+	appendUnionBookTier2Exclusions := func(sb *strings.Builder) {
+		if hasUnionBookSources && hasBookMeta {
+			var srcMetaPreds []string
+			if hasBMBgmSubjectID {
+				srcMetaPreds = append(srcMetaPreds, `COALESCE(sbm.bgm_subject_id, 0) <> 0`)
+			}
+			if hasBMBgmURL {
+				srcMetaPreds = append(srcMetaPreds, `COALESCE(sbm.bgm_cover_url, '') <> ''`)
+			}
+			if hasBMBgmPath {
+				srcMetaPreds = append(srcMetaPreds, `COALESCE(sbm.bgm_cover_path, '') <> ''`)
+			}
+			if hasBMExtURL {
+				srcMetaPreds = append(srcMetaPreds, `COALESCE(sbm.ext_cover_url, '') <> ''`)
+			}
+			if hasBMExtPath {
+				srcMetaPreds = append(srcMetaPreds, `COALESCE(sbm.ext_cover_path, '') <> ''`)
+			}
+			if len(srcMetaPreds) > 0 {
+				sb.WriteString(`
+      AND NOT EXISTS (
+        SELECT 1 FROM union_book_sources ubs
+        JOIN book_metadata sbm ON sbm.book_id = ubs.source_book_id
+        WHERE ubs.union_book_id = bt.book_id
+          AND (` + strings.Join(srcMetaPreds, " OR ") + `)
+      )`)
+			}
+		}
+		if hasUnionBookSources && hasBookCandidates {
+			sb.WriteString(`
+      AND NOT EXISTS (
+        SELECT 1 FROM union_book_sources ubs
+        JOIN book_cover_candidates sbcc ON sbcc.book_id = ubs.source_book_id
+        WHERE ubs.union_book_id = bt.book_id
+      )`)
+		}
+		if hasUnionSeriesSources && hasSeriesMeta && hasSMBgmSubjectID {
+			sb.WriteString(`
+      AND NOT EXISTS (
+        SELECT 1 FROM union_series_sources uss
+        JOIN series_metadata ssm ON ssm.series_id = uss.source_series_id
+        WHERE uss.union_series_id = b.series_id
+          AND COALESCE(ssm.bgm_subject_id, 0) <> 0
+      )`)
+		}
+	}
+
 	var sb strings.Builder
 	sb.WriteString(`
 SELECT bt.book_id, bt.source_version, bt.path,
        b.library_id, b.file_id, b.name, b.size, b.sha1, b.file_modified_at
 FROM book_thumbnails bt
 JOIN books b ON b.id = bt.book_id
-JOIN libraries l ON l.id = b.library_id AND l.enabled = 1 AND l.provider_type <> 'union'`)
+JOIN libraries l ON l.id = b.library_id AND l.enabled = 1`)
 	if hasBookMeta {
 		sb.WriteString(`
 LEFT JOIN book_metadata bm ON bm.book_id = bt.book_id`)
@@ -3013,8 +3117,9 @@ WHERE (bt.book_id < ? OR bt.book_id >= ?)`)
 		sb.WriteString(`
   AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id = l.id)`)
 	}
-	// Tier 1 custom covers are evaluated BEFORE cover_source in internal/thumbnail/book_cover.go,
-	// so non-empty custom_cover_path / custom_cover_url must be excluded unconditionally.
+	// Tier 1 custom covers are evaluated BEFORE cover_source in internal/thumbnail/book_cover.go
+	// across both the target book and all union_book_sources member layers, so non-empty
+	// custom_cover_path / custom_cover_url must be excluded unconditionally.
 	if hasBMCustomPath {
 		sb.WriteString(`
   AND COALESCE(bm.custom_cover_path, '') = ''`)
@@ -3022,6 +3127,22 @@ WHERE (bt.book_id < ? OR bt.book_id >= ?)`)
 	if hasBMCustomURL {
 		sb.WriteString(`
   AND COALESCE(bm.custom_cover_url, '') = ''`)
+	}
+	if hasUnionBookSources && hasBookMeta && (hasBMCustomPath || hasBMCustomURL) {
+		var customPreds []string
+		if hasBMCustomPath {
+			customPreds = append(customPreds, `COALESCE(sbm.custom_cover_path, '') <> ''`)
+		}
+		if hasBMCustomURL {
+			customPreds = append(customPreds, `COALESCE(sbm.custom_cover_url, '') <> ''`)
+		}
+		sb.WriteString(`
+  AND NOT EXISTS (
+    SELECT 1 FROM union_book_sources ubs
+    JOIN book_metadata sbm ON sbm.book_id = ubs.source_book_id
+    WHERE ubs.union_book_id = bt.book_id
+      AND (` + strings.Join(customPreds, " OR ") + `)
+  )`)
 	}
 	if hasBookMeta {
 		sb.WriteString(`
@@ -3046,7 +3167,7 @@ WHERE (bt.book_id < ? OR bt.book_id >= ?)`)
 			sb.WriteString(`
       AND COALESCE(bm.ext_cover_path, '') = ''`)
 		}
-		if hasSeriesMeta {
+		if hasSeriesMeta && hasSMBgmSubjectID {
 			sb.WriteString(`
       AND COALESCE(sm.bgm_subject_id, 0) = 0`)
 		}
@@ -3054,11 +3175,12 @@ WHERE (bt.book_id < ? OR bt.book_id >= ?)`)
 			sb.WriteString(`
       AND NOT EXISTS (SELECT 1 FROM book_cover_candidates bcc WHERE bcc.book_id = b.id)`)
 		}
+		appendUnionBookTier2Exclusions(&sb)
 		sb.WriteString(`
     )
   )`)
 	} else {
-		if hasSeriesMeta {
+		if hasSeriesMeta && hasSMBgmSubjectID {
 			sb.WriteString(`
   AND COALESCE(sm.bgm_subject_id, 0) = 0`)
 		}
@@ -3066,6 +3188,7 @@ WHERE (bt.book_id < ? OR bt.book_id >= ?)`)
 			sb.WriteString(`
   AND NOT EXISTS (SELECT 1 FROM book_cover_candidates bcc WHERE bcc.book_id = b.id)`)
 		}
+		appendUnionBookTier2Exclusions(&sb)
 	}
 	sb.WriteString(`
 ORDER BY bt.rowid ASC

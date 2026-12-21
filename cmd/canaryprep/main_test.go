@@ -2072,7 +2072,8 @@ func TestCanaryPrepStrictRealCoverSamplingExclusionsSkipsAndExactRange(t *testin
 		filepath.Join(srcSeriesDir, "ok_s.png"),
 		filepath.Join(srcSeriesDir, "bgm_s.png"),
 		filepath.Join(srcSeriesDir, "manual_cand_s.png"),
-		filepath.Join(srcSeriesDir, "union_s.png"),
+		filepath.Join(srcSeriesDir, "union_clean_s.png"),
+		filepath.Join(srcSeriesDir, "union_dirty_s.png"),
 		filepath.Join(srcSeriesDir, "member_s.png"),
 		filepath.Join(srcBookDir, "ok_b.png"),
 		filepath.Join(srcBookDir, "ok_bgm_book_override.png"),
@@ -2080,7 +2081,8 @@ func TestCanaryPrepStrictRealCoverSamplingExclusionsSkipsAndExactRange(t *testin
 		filepath.Join(srcBookDir, "bgm_series_auto_b.png"),
 		filepath.Join(srcBookDir, "custom_even_book_b.png"),
 		filepath.Join(srcBookDir, "cand_b.png"),
-		filepath.Join(srcBookDir, "union_b.png"),
+		filepath.Join(srcBookDir, "union_clean_b.png"),
+		filepath.Join(srcBookDir, "union_dirty_b.png"),
 		filepath.Join(srcBookDir, "member_b.png"),
 		filepath.Join(srcBookDir, "like_tricky_b.png"),
 	} {
@@ -2118,21 +2120,30 @@ func TestCanaryPrepStrictRealCoverSamplingExclusionsSkipsAndExactRange(t *testin
 		// - ok-s: clean direct series (MUST BE SAMPLED)
 		// - bgm-s: Bangumi-bound series (sm.bgm_subject_id=1234, cover_source='auto') -> series EXCLUDED
 		// - manual-cand-s: cover_source='book' WITH manual series_cover_candidates -> series EXCLUDED
-		// - union-s / member-s: union & member series -> EXCLUDED
+		// - union-clean-s: union series whose member source has NO cover override -> MUST BE SAMPLED
+		// - union-dirty-s: union series whose member source has series_cover_candidates -> EXCLUDED
+		// - member-s / member-dirty-s: hidden union member series -> EXCLUDED
 		// - canaryXfossilXs: ID where '_' wildcard in LIKE 'canary_fossil_%' would falsely match!
 		`INSERT INTO series(id, library_id, cid, name, relative_path, books_count, created_at, updated_at, seen_scan_id) VALUES
 		 ('ok-s', 'lib-direct', 'c-ok', 'Clean Direct Series', 'Clean', 1, '` + now + `', '` + now + `', 's1'),
 		 ('bgm-s', 'lib-direct', 'c-bgm', 'Bangumi Bound Series', 'BGM', 3, '` + now + `', '` + now + `', 's1'),
 		 ('manual-cand-s', 'lib-direct', 'c-mc', 'Manual Cover Series', 'MC', 1, '` + now + `', '` + now + `', 's1'),
-		 ('union-s', 'lib-union', 'c-u', 'Union Series', 'U', 1, '` + now + `', '` + now + `', 's1'),
-		 ('member-s', 'lib-member', 'c-m', 'Member Series', 'M', 1, '` + now + `', '` + now + `', 's1'),
+		 ('union-clean-s', 'lib-union', 'c-uc', 'Clean Union Series', 'UC', 1, '` + now + `', '` + now + `', 's1'),
+		 ('union-dirty-s', 'lib-union', 'c-ud', 'Dirty Union Series', 'UD', 1, '` + now + `', '` + now + `', 's1'),
+		 ('member-s', 'lib-member', 'c-m', 'Member Clean Series', 'M', 1, '` + now + `', '` + now + `', 's1'),
+		 ('member-dirty-s', 'lib-member', 'c-md', 'Member Dirty Series', 'MD', 1, '` + now + `', '` + now + `', 's1'),
 		 ('canaryXfossilXs', 'lib-direct', 'c-lx', 'Underscore Wildcard Trap', 'LX', 1, '` + now + `', '` + now + `', 's1')`,
+
+		`INSERT INTO union_series_sources(union_series_id, priority, source_series_id, source_library_id) VALUES
+		 ('union-clean-s', 1, 'member-s', 'lib-member'),
+		 ('union-dirty-s', 1, 'member-dirty-s', 'lib-member')`,
 
 		`INSERT INTO series_metadata(series_id, bgm_subject_id, cover_source, updated_at) VALUES
 		 ('bgm-s', 12345, 'auto', '` + now + `'),
 		 ('manual-cand-s', 0, 'book', '` + now + `')`,
-		`INSERT INTO series_cover_candidates(series_id, source_id, cover_kind, cover_ref, updated_at)
-		 VALUES('manual-cand-s', 'manual', 'imported_file', 'custom_manual.jpg', '` + now + `')`,
+		`INSERT INTO series_cover_candidates(series_id, source_id, cover_kind, cover_ref, updated_at) VALUES
+		 ('manual-cand-s', 'manual', 'imported_file', 'custom_manual.jpg', '` + now + `'),
+		 ('member-dirty-s', 'ext_src', 'http_url', 'https://covers.example.test/member.jpg', '` + now + `')`,
 
 		// Books:
 		`INSERT INTO books(id, series_id, library_id, file_id, parent_cid, name, size, pick_code, sha1, file_modified_at, number_sort, created_at, updated_at, seen_scan_id) VALUES
@@ -2142,8 +2153,10 @@ func TestCanaryPrepStrictRealCoverSamplingExclusionsSkipsAndExactRange(t *testin
 		 ('ok-bgm-book-override', 'bgm-s', 'lib-direct', 'f:bgm3', 'c-bgm', 'v3.cbz', 1024, '', 'sha1', '` + mtime + `', 3, '` + now + `', '` + now + `', 's1'),
 		 ('custom-even-book-b', 'ok-s', 'lib-direct', 'f:cust', 'c-ok', 'v2.cbz', 1024, '', 'sha1', '` + mtime + `', 2, '` + now + `', '` + now + `', 's1'),
 		 ('cand-b', 'ok-s', 'lib-direct', 'f:cand', 'c-ok', 'v3.cbz', 1024, '', 'sha1', '` + mtime + `', 3, '` + now + `', '` + now + `', 's1'),
-		 ('union-b', 'union-s', 'lib-union', 'f:union', 'c-u', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1'),
+		 ('union-clean-b', 'union-clean-s', 'lib-union', 'f:uc', 'c-uc', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1'),
+		 ('union-dirty-b', 'union-dirty-s', 'lib-union', 'f:ud', 'c-ud', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1'),
 		 ('member-b', 'member-s', 'lib-member', 'f:member', 'c-m', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1'),
+		 ('member-dirty-b', 'member-dirty-s', 'lib-member', 'f:md', 'c-md', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1'),
 		 ('manual-cand-b', 'manual-cand-s', 'lib-direct', 'f:mcb', 'c-mc', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1'),
 		 ('skip-missing-b', 'ok-s', 'lib-direct', 'f:miss', 'c-ok', 'v4.cbz', 1024, '', 'sha1', '` + mtime + `', 4, '` + now + `', '` + now + `', 's1'),
 		 ('skip-empty-b', 'ok-s', 'lib-direct', 'f:empty', 'c-ok', 'v5.cbz', 1024, '', 'sha1', '` + mtime + `', 5, '` + now + `', '` + now + `', 's1'),
@@ -2152,11 +2165,16 @@ func TestCanaryPrepStrictRealCoverSamplingExclusionsSkipsAndExactRange(t *testin
 		 ('skip-symlink-b', 'ok-s', 'lib-direct', 'f:sym', 'c-ok', 'v8.cbz', 1024, '', 'sha1', '` + mtime + `', 8, '` + now + `', '` + now + `', 's1'),
 		 ('canaryXfossilXb', 'canaryXfossilXs', 'lib-direct', 'f:lx', 'c-lx', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1')`,
 
-		`INSERT INTO book_metadata(book_id, cover_source, custom_cover_path, updated_at) VALUES
-		 ('bgm-auto-b', 'auto', '', '` + now + `'),
-		 ('ok-bgm-book-override', 'book', '', '` + now + `'),
-		 ('custom-even-book-b', 'book', 'uploaded_custom.jpg', '` + now + `'),
-		 ('cand-b', 'auto', '', '` + now + `')`,
+		`INSERT INTO union_book_sources(union_book_id, priority, source_book_id, source_library_id, source_size) VALUES
+		 ('union-clean-b', 1, 'member-b', 'lib-member', 1024),
+		 ('union-dirty-b', 1, 'member-dirty-b', 'lib-member', 1024)`,
+
+		`INSERT INTO book_metadata(book_id, cover_source, custom_cover_path, bgm_subject_id, updated_at) VALUES
+		 ('bgm-auto-b', 'auto', '', 0, '` + now + `'),
+		 ('ok-bgm-book-override', 'book', '', 0, '` + now + `'),
+		 ('custom-even-book-b', 'book', 'uploaded_custom.jpg', 0, '` + now + `'),
+		 ('cand-b', 'auto', '', 0, '` + now + `'),
+		 ('member-dirty-b', 'auto', '', 54321, '` + now + `')`,
 		`INSERT INTO book_cover_candidates(book_id, source_id, cover_kind, cover_ref, updated_at)
 		 VALUES('cand-b', 'ext_src', 'http_url', 'https://covers.example.test/1.jpg', '` + now + `')`,
 
@@ -2164,7 +2182,8 @@ func TestCanaryPrepStrictRealCoverSamplingExclusionsSkipsAndExactRange(t *testin
 		 ('ok-s', 'ok-b', '` + mkVer("f:ok") + `', 'ok_s.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
 		 ('bgm-s', 'bgm-nobm-b', '` + mkVer("f:bgm1") + `', 'bgm_s.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
 		 ('manual-cand-s', 'manual-cand-b', '` + mkVer("f:mcb") + `', 'manual_cand_s.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
-		 ('union-s', 'union-b', '` + mkVer("f:union") + `', 'union_s.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('union-clean-s', 'union-clean-b', '` + mkVer("f:uc") + `', 'union_clean_s.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('union-dirty-s', 'union-dirty-b', '` + mkVer("f:ud") + `', 'union_dirty_s.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
 		 ('member-s', 'member-b', '` + mkVer("f:member") + `', 'member_s.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `')`,
 
 		`INSERT INTO book_thumbnails(book_id, source_version, path, media_type, width, height, size, generation_duration_ns, created_at, updated_at) VALUES
@@ -2174,7 +2193,8 @@ func TestCanaryPrepStrictRealCoverSamplingExclusionsSkipsAndExactRange(t *testin
 		 ('ok-bgm-book-override', '` + mkVer("f:bgm3") + `', 'ok_bgm_book_override.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
 		 ('custom-even-book-b', '` + mkVer("f:cust") + `', 'custom_even_book_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
 		 ('cand-b', '` + mkVer("f:cand") + `', 'cand_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
-		 ('union-b', '` + mkVer("f:union") + `', 'union_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('union-clean-b', '` + mkVer("f:uc") + `', 'union_clean_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('union-dirty-b', '` + mkVer("f:ud") + `', 'union_dirty_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
 		 ('member-b', '` + mkVer("f:member") + `', 'member_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
 		 ('skip-missing-b', '` + mkVer("f:miss") + `', 'does_not_exist.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
 		 ('skip-empty-b', '` + mkVer("f:empty") + `', 'empty_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
@@ -2215,10 +2235,13 @@ func TestCanaryPrepStrictRealCoverSamplingExclusionsSkipsAndExactRange(t *testin
 		}
 	}
 
-	// Must include genuinely direct covers AND the underscore-wildcard-trap non-sentinel book.
+	// Must include genuinely direct covers, clean union covers (no source-side metadata overrides),
+	// AND the underscore-wildcard-trap non-sentinel book.
 	for _, want := range []string{
 		"series:ok-s",
+		"series:union-clean-s",
 		"book:ok-b",
+		"book:union-clean-b",
 		"book:ok-bgm-book-override",
 		"book:canaryXfossilXb",
 	} {
@@ -2227,17 +2250,18 @@ func TestCanaryPrepStrictRealCoverSamplingExclusionsSkipsAndExactRange(t *testin
 		}
 	}
 	// Must EXCLUDE Bangumi-bound series/books, custom covers even with cover_source='book',
-	// manual series_cover_candidates, book_cover_candidates, union, and member libraries.
+	// manual series_cover_candidates, book_cover_candidates, union items with source-side overrides,
+	// and hidden union member libraries.
 	for _, forbidden := range []string{
 		"series:bgm-s",
 		"series:manual-cand-s",
-		"series:union-s",
+		"series:union-dirty-s",
 		"series:member-s",
 		"book:bgm-nobm-b",
 		"book:bgm-auto-b",
 		"book:custom-even-book-b",
 		"book:cand-b",
-		"book:union-b",
+		"book:union-dirty-b",
 		"book:member-b",
 	} {
 		if sampledReal[forbidden] {
