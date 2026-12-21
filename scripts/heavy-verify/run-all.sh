@@ -233,6 +233,20 @@ record_stage() {
   fi
 }
 
+stage_result_status() {
+  local target="$1"
+  local found=""
+  local s st d det
+  if [[ -f "${RESULTS_TSV}" ]]; then
+    while IFS=$'\t' read -r s st d det || [[ -n "${s}" ]]; do
+      if [[ "${s}" == "${target}" ]]; then
+        found="${st}"
+      fi
+    done < "${RESULTS_TSV}"
+  fi
+  printf '%s' "${found}"
+}
+
 # ---------------------------------------------------------------------------
 # Stage 1a: 4A Go Native Fuzz (6 independent package sub-stages)
 # ---------------------------------------------------------------------------
@@ -247,6 +261,28 @@ if [[ "${SKIP_FUZZ}" -eq 1 || "${SKIP_GO_FUZZ}" -eq 1 ]]; then
     record_stage "go-fuzz:${pkg_key}" "SKIPPED" "0" "${go_skip_reason}"
   done
 else
+  declare -A selected_go_map=()
+  selected_go_pkgs=()
+  if [[ -n "${GO_FUZZ_PACKAGES}" ]]; then
+    IFS=',' read -r -a _req_go_pkgs <<< "${GO_FUZZ_PACKAGES}"
+    for _rp in "${_req_go_pkgs[@]}"; do
+      _rp_trim="${_rp//[[:space:]]/}"
+      if [[ -n "${_rp_trim}" ]]; then
+        selected_go_map["${_rp_trim}"]=1
+      fi
+    done
+    for pkg_key in "${GO_FUZZ_CANONICAL_PACKAGES[@]}"; do
+      if [[ -n "${selected_go_map[${pkg_key}]:-}" ]]; then
+        selected_go_pkgs+=("${pkg_key}")
+      fi
+    done
+  else
+    for pkg_key in "${GO_FUZZ_CANONICAL_PACKAGES[@]}"; do
+      selected_go_map["${pkg_key}"]=1
+      selected_go_pkgs+=("${pkg_key}")
+    done
+  fi
+
   go_fuzz_args=(
     --repo-root "${REPO_ROOT}"
     --out-dir "${OUT_DIR}"
@@ -261,17 +297,64 @@ else
   else
     go_fuzz_args+=(--no-fail-fast)
   fi
+  go_t0="$(date +%s)"
   go_fuzz_rc=0
   if [[ -f "${SCRIPT_DIR}/go_fuzz_runner.sh" ]]; then
     bash "${SCRIPT_DIR}/go_fuzz_runner.sh" "${go_fuzz_args[@]}" || go_fuzz_rc=$?
   else
     echo "ERROR: missing decoupled runner ${SCRIPT_DIR}/go_fuzz_runner.sh" >&2
     go_fuzz_rc=127
-    for pkg_key in "${GO_FUZZ_CANONICAL_PACKAGES[@]}"; do
+    for pkg_key in "${selected_go_pkgs[@]}"; do
       record_stage "go-fuzz:${pkg_key}" "FAIL" "0" "missing go_fuzz_runner.sh"
     done
   fi
+  go_t1="$(date +%s)"
+  go_dur="$((go_t1 - go_t0))"
   if [[ "${go_fuzz_rc}" -ne 0 ]]; then
+    has_selected_fail=0
+    for pkg_key in "${selected_go_pkgs[@]}"; do
+      if [[ "$(stage_result_status "go-fuzz:${pkg_key}")" == "FAIL" ]]; then
+        has_selected_fail=1
+        break
+      fi
+    done
+    if [[ "${has_selected_fail}" -eq 0 ]]; then
+      marked_interrupted_fail=0
+      for pkg_key in "${selected_go_pkgs[@]}"; do
+        cur_st="$(stage_result_status "go-fuzz:${pkg_key}")"
+        if [[ "${cur_st}" == "PASS" || "${cur_st}" == "FAIL" ]]; then
+          continue
+        fi
+        if [[ "${marked_interrupted_fail}" -eq 0 ]]; then
+          record_stage "go-fuzz:${pkg_key}" "FAIL" "${go_dur}" "runner exited rc=${go_fuzz_rc} before completing package"
+          marked_interrupted_fail=1
+        elif [[ "${FAIL_FAST}" -eq 1 ]]; then
+          record_stage "go-fuzz:${pkg_key}" "SKIPPED" "0" "skipped due to --fail-fast"
+        else
+          record_stage "go-fuzz:${pkg_key}" "FAIL" "0" "runner exited rc=${go_fuzz_rc} before completing package"
+        fi
+      done
+      if [[ "${marked_interrupted_fail}" -eq 0 && ${#selected_go_pkgs[@]} -gt 0 ]]; then
+        last_pkg="${selected_go_pkgs[$((${#selected_go_pkgs[@]} - 1))]}"
+        record_stage "go-fuzz:${last_pkg}" "FAIL" "${go_dur}" "runner exited rc=${go_fuzz_rc} after package completion"
+      fi
+    else
+      for pkg_key in "${selected_go_pkgs[@]}"; do
+        cur_st="$(stage_result_status "go-fuzz:${pkg_key}")"
+        if [[ -z "${cur_st}" ]]; then
+          if [[ "${FAIL_FAST}" -eq 1 ]]; then
+            record_stage "go-fuzz:${pkg_key}" "SKIPPED" "0" "skipped due to --fail-fast"
+          else
+            record_stage "go-fuzz:${pkg_key}" "FAIL" "0" "runner exited rc=${go_fuzz_rc} before completing package"
+          fi
+        fi
+      done
+    fi
+    for pkg_key in "${GO_FUZZ_CANONICAL_PACKAGES[@]}"; do
+      if [[ -z "${selected_go_map[${pkg_key}]:-}" && -z "$(stage_result_status "go-fuzz:${pkg_key}")" ]]; then
+        record_stage "go-fuzz:${pkg_key}" "SKIPPED" "0" "skipped by --packages"
+      fi
+    done
     OVERALL_FAILED=1
     if [[ "${FAIL_FAST}" -eq 1 ]]; then
       ABORTED_BY_FAIL_FAST=1
@@ -304,6 +387,7 @@ else
   else
     cpp_fuzz_args+=(--no-fail-fast)
   fi
+  cpp_t0="$(date +%s)"
   cpp_fuzz_rc=0
   if [[ -f "${SCRIPT_DIR}/cpp_fuzz_runner.sh" ]]; then
     bash "${SCRIPT_DIR}/cpp_fuzz_runner.sh" "${cpp_fuzz_args[@]}" || cpp_fuzz_rc=$?
@@ -312,11 +396,16 @@ else
     cpp_fuzz_rc=127
     record_stage "cpp-fuzz" "FAIL" "0" "missing cpp_fuzz_runner.sh"
   fi
+  cpp_t1="$(date +%s)"
+  cpp_dur="$((cpp_t1 - cpp_t0))"
   if [[ -f "${cpp_meta}" ]]; then
     # shellcheck disable=SC1090
     source "${cpp_meta}"
   fi
   if [[ "${cpp_fuzz_rc}" -ne 0 ]]; then
+    if [[ "$(stage_result_status "cpp-fuzz")" != "FAIL" ]]; then
+      record_stage "cpp-fuzz" "FAIL" "${cpp_dur}" "runner exited rc=${cpp_fuzz_rc} without stage result"
+    fi
     OVERALL_FAILED=1
     if [[ "${FAIL_FAST}" -eq 1 ]]; then
       ABORTED_BY_FAIL_FAST=1

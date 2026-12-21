@@ -1115,6 +1115,94 @@ VALUES('b_ag_win','s_ag_win','lib-ag',?,'cid_ag_win','Vol02.cbz',2048,'','winsha
 		t.Fatalf("UpgradeGate.WaitReady: %v", err)
 	}
 
+	// Direct SQLite assertions BEFORE HTTP probes: verify millisecond normalization
+	// (.184Z / .703Z) and strict equality across ALL 5 derived tables for both normal
+	// and Windows drive-letter colon-path books, ensuring series_thumbnails was NOT
+	// silently deleted and masked by book-thumbnail fallback.
+	type derivedCheckSpec struct {
+		label      string
+		bookID     string
+		seriesID   string
+		wantMS     string
+		wantFileID string
+	}
+	derivedSpecs := []derivedCheckSpec{
+		{
+			label:      "scanned_normal",
+			bookID:     scannedBook.ID,
+			seriesID:   scannedBook.SeriesID,
+			wantMS:     "2026-01-02T10:00:00.184Z",
+			wantFileID: scannedBook.FileID,
+		},
+		{
+			label:      "windows_drive_colon",
+			bookID:     "b_ag_win",
+			seriesID:   "s_ag_win",
+			wantMS:     "2026-01-02T10:00:01.703Z",
+			wantFileID: winFileID,
+		},
+	}
+	wantDerivedVersions := make(map[string]string, len(derivedSpecs))
+	for _, spec := range derivedSpecs {
+		var dbMtime, dbEPUBVer, dbFileID string
+		if err := a.store.DB().QueryRowContext(ctx,
+			`SELECT COALESCE(file_modified_at, ''), epub_layout_version, file_id FROM books WHERE id = ?`,
+			spec.bookID,
+		).Scan(&dbMtime, &dbEPUBVer, &dbFileID); err != nil {
+			t.Fatalf("%s: query books: %v", spec.label, err)
+		}
+		if dbFileID != spec.wantFileID {
+			t.Fatalf("%s: books.file_id = %q, want %q", spec.label, dbFileID, spec.wantFileID)
+		}
+		if dbMtime != spec.wantMS {
+			t.Fatalf("%s: books.file_modified_at = %q, want millisecond-normalized %q", spec.label, dbMtime, spec.wantMS)
+		}
+		upgradedBook, err := a.store.BookByID(userCtx, spec.bookID)
+		if err != nil {
+			t.Fatalf("%s: BookByID after upgrade: %v", spec.label, err)
+		}
+		wantVer := archive.BookVersion(upgradedBook)
+		if !strings.HasSuffix(wantVer, spec.wantMS) {
+			t.Fatalf("%s: post-upgrade BookVersion %q missing ms suffix %q", spec.label, wantVer, spec.wantMS)
+		}
+		wantDerivedVersions[spec.bookID] = wantVer
+
+		if dbEPUBVer != wantVer {
+			t.Fatalf("%s: books.epub_layout_version = %q, want %q", spec.label, dbEPUBVer, wantVer)
+		}
+		var stBookID, stVer string
+		if err := a.store.DB().QueryRowContext(ctx,
+			`SELECT source_book_id, source_version FROM series_thumbnails WHERE series_id = ?`,
+			spec.seriesID,
+		).Scan(&stBookID, &stVer); err != nil {
+			t.Fatalf("%s: series_thumbnails row missing after upgrade: %v", spec.label, err)
+		}
+		if stBookID != spec.bookID || stVer != wantVer {
+			t.Fatalf("%s: series_thumbnails = (book=%q, ver=%q), want (%q, %q)", spec.label, stBookID, stVer, spec.bookID, wantVer)
+		}
+		var btVer string
+		if err := a.store.DB().QueryRowContext(ctx,
+			`SELECT source_version FROM book_thumbnails WHERE book_id = ?`,
+			spec.bookID,
+		).Scan(&btVer); err != nil || btVer != wantVer {
+			t.Fatalf("%s: book_thumbnails.source_version = %q (err=%v), want %q", spec.label, btVer, err, wantVer)
+		}
+		var zipVer string
+		if err := a.store.DB().QueryRowContext(ctx,
+			`SELECT version FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id = ?`,
+			spec.bookID,
+		).Scan(&zipVer); err != nil || zipVer != wantVer {
+			t.Fatalf("%s: zip_indexes.version = %q (err=%v), want %q", spec.label, zipVer, err, wantVer)
+		}
+		var ciVer string
+		if err := a.store.DB().QueryRowContext(ctx,
+			`SELECT comicinfo_version FROM book_metadata WHERE book_id = ?`,
+			spec.bookID,
+		).Scan(&ciVer); err != nil || ciVer != wantVer {
+			t.Fatalf("%s: book_metadata.comicinfo_version = %q (err=%v), want %q", spec.label, ciVer, err, wantVer)
+		}
+	}
+
 	// Resolve upgraded canonical 13-char TSIDs.
 	scannedSeriesPub, err := a.store.PublicSeriesID(ctx, scannedBook.SeriesID)
 	if err != nil || !id.IsCanonicalTSID(scannedSeriesPub) {
@@ -1158,6 +1246,19 @@ VALUES('b_ag_win','s_ag_win','lib-ag',?,'cid_ag_win','Vol02.cbz',2048,'','winsha
 		cfg, _, decErr := image.DecodeConfig(bytes.NewReader(body))
 		if decErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 			t.Fatalf("GET %s returned invalid image (%dx%d, err=%v)", ep, cfg.Width, cfg.Height, decErr)
+		}
+	}
+
+	// Re-verify AFTER HTTP series thumbnail GETs that both series_thumbnails rows
+	// are still intact (not silently deleted by mismatch + masked by book fallback).
+	for _, spec := range derivedSpecs {
+		var stVer string
+		if err := a.store.DB().QueryRowContext(ctx,
+			`SELECT source_version FROM series_thumbnails WHERE series_id = ?`,
+			spec.seriesID,
+		).Scan(&stVer); err != nil || stVer != wantDerivedVersions[spec.bookID] {
+			t.Fatalf("%s: series_thumbnails row missing or drifted after HTTP probe: got=%q (err=%v), want=%q",
+				spec.label, stVer, err, wantDerivedVersions[spec.bookID])
 		}
 	}
 

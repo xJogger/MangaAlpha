@@ -80,6 +80,7 @@ GCP_STAGE_ORDER: tuple[str, ...] = (
 )
 
 GCP_HEAVY_ALL_STAGES: frozenset[str] = frozenset(GCP_STAGE_ORDER)
+GCP_FUZZ_STAGES: frozenset[str] = frozenset((*GCP_GO_FUZZ_SUBSTAGES, "cpp-fuzz"))
 
 NON_INHERITABLE_GATES: frozenset[str] = frozenset({
     "fast_ci",
@@ -332,6 +333,7 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
     "go-fuzz:archive": {
         "include": (
             "internal/archive/**",
+            "internal/database/models.go",
             "internal/cjk/**",
             "internal/natsort/**",
             "internal/localfs/**",
@@ -352,6 +354,7 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
     "go-fuzz:extmeta": {
         "include": (
             "internal/extmeta/**",
+            "internal/bangumi/**",
             "internal/cjk/**",
             "internal/natsort/**",
             "internal/netguard/**",
@@ -362,6 +365,7 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "exclude": (
             "**/*.md",
+            "internal/bangumi/**/*_test.go",
             "internal/cjk/**/*_test.go",
             "internal/natsort/**/*_test.go",
             "internal/netguard/**/*_test.go",
@@ -383,6 +387,12 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
         "include": (
             "internal/kobo/**",
             "internal/archive/**",
+            "internal/database/**",
+            "internal/cache/**",
+            "internal/id/**",
+            "internal/httpserver/kobo*.go",
+            "internal/httpserver/server.go",
+            "internal/httpserver/auth*.go",
             "internal/cjk/**",
             "internal/natsort/**",
             "internal/localfs/**",
@@ -394,6 +404,10 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
         "exclude": (
             "**/*.md",
             "internal/archive/**/*_test.go",
+            "internal/database/**/*_test.go",
+            "internal/cache/**/*_test.go",
+            "internal/id/**/*_test.go",
+            "internal/httpserver/**/*_test.go",
             "internal/cjk/**/*_test.go",
             "internal/natsort/**/*_test.go",
             "internal/localfs/**/*_test.go",
@@ -911,6 +925,7 @@ def record_attested_receipt(
             rc_val = metrics.get("remote_exit_code")
             prior_passed: set[str] = set()
             prior_failed: set[str] = set()
+            prior_fuzz_seconds: int | float | None = None
             has_valid_prior = False
 
             prior = gates.get("gcp_arm64_heavy")
@@ -936,6 +951,9 @@ def record_attested_receipt(
                                 prior_passed = p_pass
                                 prior_failed = p_fail
                                 has_valid_prior = True
+                                p_fsec = prior["metrics"].get("fuzz_seconds")
+                                if (prior_passed & GCP_FUZZ_STAGES) and _is_finite_number(p_fsec):
+                                    prior_fuzz_seconds = p_fsec
                         elif prior_status == "FAIL" and isinstance(prior["metrics"].get("failed_stages"), list):
                             p_fail_raw, pf_err = _normalize_stage_set(
                                 prior["metrics"].get("failed_stages"),
@@ -950,6 +968,16 @@ def record_attested_receipt(
                 merged_passed = (prior_passed | new_passed) - new_failed
                 merged_failed = (prior_failed - new_passed) | new_failed
                 final_status = "PASS" if (len(merged_failed) == 0 and rc_val == 0) else "PARTIAL"
+                if merged_passed & GCP_FUZZ_STAGES:
+                    new_has_fuzz = bool(new_passed & GCP_FUZZ_STAGES)
+                    new_fsec = final_metrics.get("fuzz_seconds")
+                    if new_has_fuzz:
+                        if prior_fuzz_seconds is not None and _is_finite_number(new_fsec):
+                            final_metrics["fuzz_seconds"] = min(prior_fuzz_seconds, new_fsec)
+                    elif prior_fuzz_seconds is not None:
+                        final_metrics["fuzz_seconds"] = prior_fuzz_seconds
+                    else:
+                        final_metrics.pop("fuzz_seconds", None)
             else:
                 merged_passed = set(new_passed)
                 merged_failed = set(new_failed)
@@ -1625,6 +1653,16 @@ def _extract_gcp_heavy_stage_sets(
                 "PASS gcp_arm64_heavy receipt cannot contain non-empty failed_stages "
                 f"({', '.join(_canonical_stage_list(failed_set))})"
             )
+        if "fuzz_seconds" in metrics:
+            fsec = metrics.get("fuzz_seconds")
+            passed_fuzz = passed_set & GCP_FUZZ_STAGES
+            if not _is_finite_number(fsec) or fsec < 0:
+                errors.append(f"fuzz_seconds must be a non-negative finite number (got {fsec!r})")
+            elif passed_fuzz and fsec < 60:
+                errors.append(
+                    f"fuzz_seconds must be >= 60 when fuzz stages passed (got {fsec!r}, "
+                    f"passed_fuzz={', '.join(_canonical_stage_list(passed_fuzz))})"
+                )
         return passed_set, failed_set, skipped_set, errors
 
     # Legacy receipt format (no passed_stages / failed_stages): only valid for PASS.
@@ -1643,6 +1681,16 @@ def _extract_gcp_heavy_stage_sets(
         )
     passed_set = set(GCP_HEAVY_ALL_STAGES) - skipped_set
     failed_set = set()
+    if "fuzz_seconds" in metrics:
+        fsec = metrics.get("fuzz_seconds")
+        passed_fuzz = passed_set & GCP_FUZZ_STAGES
+        if not _is_finite_number(fsec) or fsec < 0:
+            errors.append(f"fuzz_seconds must be a non-negative finite number (got {fsec!r})")
+        elif passed_fuzz and fsec < 60:
+            errors.append(
+                f"fuzz_seconds must be >= 60 when fuzz stages passed (got {fsec!r}, "
+                f"passed_fuzz={', '.join(_canonical_stage_list(passed_fuzz))})"
+            )
     return passed_set, failed_set, skipped_set, errors
 
 
@@ -2023,6 +2071,9 @@ def validate_gate_metrics(
                     errors.append(
                         f"cannot skip required stage {stage!r} (triggered by {sample})"
                     )
+            extra_failed = [s for s in _canonical_stage_list(failed_set) if s not in req_stages]
+            if extra_failed:
+                errors.append(f"head_failed_stages: {', '.join(extra_failed)}")
 
     elif gate_id == "local_real_upgrade_canary":
         if metrics.get("sandbox_passed") is not True:
@@ -2655,20 +2706,25 @@ def verify_receipts(
                         passed.append(gate)
                     else:
                         failed.append(gate)
-                        invalid_reasons[gate] = (
-                            f"recorded status is {head_status!r} with unresolved failures"
-                            if head_failed
-                            else f"recorded status is {head_status!r} (expected 'PASS')"
-                        )
+                        if head_failed:
+                            failed_gcp_stages = _canonical_stage_list(head_failed)
+                            invalid_reasons[gate] = (
+                                f"head_failed_stages: {', '.join(failed_gcp_stages)} "
+                                f"(recorded status is {head_status!r})"
+                            )
+                        else:
+                            invalid_reasons[gate] = f"recorded status is {head_status!r} (expected 'PASS')"
                 else:
                     missing.append(gate)
                 continue
 
-            # INVARIANT(§6.13): 1A sub-stage verification — head.failed_stages immediately fail without
-            # ancestor fallback; head.passed_stages cover directly; remaining stages scan ancestors with
-            # per-stage anti-masking (never cross a corrupt/unclean ancestor or a newer failed stage).
+            # INVARIANT(§6.13): 1A sub-stage verification — any explicit failure on HEAD
+            # (whether required or non-required) blocks verification consistently without
+            # ancestor fallback; head.passed_stages cover directly; remaining stages scan
+            # ancestors with per-stage anti-masking (never cross a corrupt/unclean ancestor
+            # or a newer failed stage).
             direct_covered = {s for s in req_gcp_stages if s in head_passed and s not in head_failed}
-            failed_gcp_stages = [s for s in req_gcp_stages if s in head_failed]
+            failed_gcp_stages = _canonical_stage_list(head_failed)
             remaining_stages = [s for s in req_gcp_stages if s not in direct_covered and s not in head_failed]
             stage_sources: dict[str, str] = {}
 
@@ -2702,14 +2758,19 @@ def verify_receipts(
             if inherited_gcp_stages:
                 inherited_gates[gate] = inherited_gcp_stages
 
-            if not missing_gcp_stages and not failed_gcp_stages:
+            if not missing_gcp_stages and not head_failed:
                 passed.append(gate)
             elif head_has_entry:
                 failed.append(gate)
                 parts: list[str] = []
-                for s in failed_gcp_stages:
+                for s in req_gcp_stages:
+                    if s in head_failed:
+                        parts.append(
+                            f"required stage {s!r} failed (triggered by {', '.join(gcp_stage_reasons[s][:3])})"
+                        )
+                if head_failed:
                     parts.append(
-                        f"required stage {s!r} failed (triggered by {', '.join(gcp_stage_reasons[s][:3])})"
+                        f"head_failed_stages: {', '.join(failed_gcp_stages)}"
                     )
                 for s in missing_gcp_stages:
                     if s not in head_failed:

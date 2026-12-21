@@ -347,8 +347,8 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 		query string
 		want  int
 	}{
-		{`SELECT COUNT(*) FROM kobo_devices WHERE id NOT LIKE 'canary_fossil_%'`, 0},
-		{`SELECT COUNT(*) FROM kobo_device_entitlements WHERE device_id NOT LIKE 'canary_fossil_%'`, 0},
+		{`SELECT COUNT(*) FROM kobo_devices WHERE (id < 'canary_fossil_' OR id >= 'canary_fossil` + "`" + `')`, 0},
+		{`SELECT COUNT(*) FROM kobo_device_entitlements WHERE (device_id < 'canary_fossil_' OR device_id >= 'canary_fossil` + "`" + `')`, 0},
 		{`SELECT COUNT(*) FROM kobo_devices WHERE id = '` + canaryFossilKoboDevID + `'`, 1},
 		{`SELECT COUNT(*) FROM kobo_device_entitlements WHERE device_id = '` + canaryFossilKoboDevID + `' AND is_removed = 0`, 1},
 	} {
@@ -1894,14 +1894,20 @@ INSERT INTO fts_meta(key, value) VALUES('fts_schema_version', '4'), ('source_sig
 		return rep, vErr
 	}
 
-	// Positive assertion: all 9 dims conserved, 5 sentinels verified, sampled thumbnails resolved to canonical TSIDs.
+	// Positive assertion: all 9 non-sentinel real dims conserved, 5 sentinels verified independently,
+	// and sampled thumbnails resolved to canonical TSIDs.
 	passRep, passErr := runVerifyWithReport(t)
 	if passErr != nil || !passRep.Passed || passRep.ConservationAudit == nil ||
 		!passRep.ConservationAudit.Passed || !passRep.ConservationAudit.SentinelsVerified {
 		t.Fatalf("expected conservation audit PASS, err=%v rep=%+v", passErr, passRep)
 	}
-	if passRep.ConservationAudit.Post.ValidZipIndexes <= passRep.ConservationAudit.Pre.ValidZipIndexes {
-		t.Fatalf("expected union S4 zip_indexes resurrection to increase validZipIndexes: pre=%d post=%d",
+	// Baseline must count ONLY non-sentinel real rows (3 real books/series, 2 real zip_indexes, 1 real progress).
+	if prepRep.ConservationBaseline.BooksTotal != 3 || prepRep.ConservationBaseline.SeriesTotal != 3 ||
+		prepRep.ConservationBaseline.ValidZipIndexes != 2 || prepRep.ConservationBaseline.ReadProgressTotal != 1 {
+		t.Fatalf("expected non-sentinel real baseline (books=3, series=3, zip=2, prog=1), got %+v", prepRep.ConservationBaseline)
+	}
+	if passRep.ConservationAudit.Post.ValidZipIndexes != passRep.ConservationAudit.Pre.ValidZipIndexes {
+		t.Fatalf("expected non-sentinel validZipIndexes exact preservation: pre=%d post=%d",
 			passRep.ConservationAudit.Pre.ValidZipIndexes, passRep.ConservationAudit.Post.ValidZipIndexes)
 	}
 	if len(passRep.ConservationAudit.ResolvedSampledThumbnails) != len(prepRep.SampledThumbnails) {
@@ -1974,6 +1980,44 @@ VALUES('admin', 'real-b1', 'real-s1', 1, 5, ?, ?, ?)`, now, now, now)
 		t.Fatal(err)
 	}
 
+	// Negative test 4 (true zero-shrink): deleting 1 real zip_indexes row MUST FAIL even though
+	// sentinel S4 resurrected 3 union zip_indexes rows (sentinel rows cannot mask lost real rows!).
+	var origRealZipVer string
+	chkZip, err := openReadOnlySQLite(dstMainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := chkZip.QueryRow(`SELECT version FROM zip_indexes WHERE book_id = 'real-b1'`).Scan(&origRealZipVer); err != nil {
+		_ = chkZip.Close()
+		t.Fatal(err)
+	}
+	_ = chkZip.Close()
+	execMain(t, `DELETE FROM zip_indexes WHERE book_id = 'real-b1'`)
+	neg4Rep, neg4Err := runVerifyWithReport(t)
+	if neg4Err == nil || neg4Rep.Passed || !hasFailureContaining(neg4Rep.Failures, "validZipIndexes:") {
+		t.Fatalf("negative test 4: expected validZipIndexes failure (no sentinel masking), err=%v failures=%+v", neg4Err, neg4Rep.Failures)
+	}
+	execMain(t, `INSERT INTO zip_indexes(book_id, version, page_count, index_json, index_duration_ns, created_at, updated_at)
+VALUES('real-b1', ?, 5, '[]', 1, ?, ?)`, origRealZipVer, now, now)
+
+	// Negative test 5 (independent S4 sentinel check): corrupting S4_S2 union zip_indexes MUST FAIL.
+	var origS4S2ZipVer string
+	chkS4, err := openReadOnlySQLite(dstMainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := chkS4.QueryRow(`SELECT version FROM zip_indexes WHERE book_id = ?`, canaryFossilBookS4S2ID).Scan(&origS4S2ZipVer); err != nil {
+		_ = chkS4.Close()
+		t.Fatal(err)
+	}
+	_ = chkS4.Close()
+	execMain(t, `UPDATE zip_indexes SET version = 'bad:s4:s2' WHERE book_id = ?`, canaryFossilBookS4S2ID)
+	neg5Rep, neg5Err := runVerifyWithReport(t)
+	if neg5Err == nil || neg5Rep.Passed || !hasFailureContaining(neg5Rep.Failures, "sentinel_s4_s2_union_zip_index_mismatch:") {
+		t.Fatalf("negative test 5: expected sentinel_s4_s2_union_zip_index_mismatch, err=%v failures=%+v", neg5Err, neg5Rep.Failures)
+	}
+	execMain(t, `UPDATE zip_indexes SET version = ? WHERE book_id = ?`, origS4S2ZipVer, canaryFossilBookS4S2ID)
+
 	// Idempotency check: preparing again from an already-upgraded sandbox containing
 	// canary_fossil_* rows must cleanly reset sentinels and succeed.
 	dstDir2 := filepath.Join(root, "dst2")
@@ -1989,5 +2033,283 @@ VALUES('admin', 'real-b1', 'real-s1', 1, 5, ?, ?, ?)`, now, now, now)
 	}
 	if !prep2Rep.SentinelsInjected || prep2Rep.ConservationBaseline.BooksTotal != prepRep.ConservationBaseline.BooksTotal {
 		t.Fatalf("idempotent second prepare drifted: first=%+v second=%+v", prepRep.ConservationBaseline, prep2Rep.ConservationBaseline)
+	}
+}
+
+func TestCanaryPrepStrictRealCoverSamplingExclusionsSkipsAndExactRange(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "src")
+	dstDir := filepath.Join(root, "dst")
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := database.OpenWithOptions(filepath.Join(srcDir, mainDBFilename), database.OpenOptions{
+		FTSStartDelay: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ClaimAdmin(ctx, "realadmin", "RealAdminPass123!"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	pngBytes, err := makeSentinelSolidPNG()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srcSeriesDir := filepath.Join(srcDir, filepath.FromSlash(seriesThumbsRelDir))
+	srcBookDir := filepath.Join(srcDir, filepath.FromSlash(bookThumbsRelDir))
+	if err := os.MkdirAll(srcSeriesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(srcBookDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{
+		filepath.Join(srcSeriesDir, "ok_s.png"),
+		filepath.Join(srcSeriesDir, "bgm_s.png"),
+		filepath.Join(srcSeriesDir, "manual_cand_s.png"),
+		filepath.Join(srcSeriesDir, "union_s.png"),
+		filepath.Join(srcSeriesDir, "member_s.png"),
+		filepath.Join(srcBookDir, "ok_b.png"),
+		filepath.Join(srcBookDir, "ok_bgm_book_override.png"),
+		filepath.Join(srcBookDir, "bgm_series_nobm_b.png"),
+		filepath.Join(srcBookDir, "bgm_series_auto_b.png"),
+		filepath.Join(srcBookDir, "custom_even_book_b.png"),
+		filepath.Join(srcBookDir, "cand_b.png"),
+		filepath.Join(srcBookDir, "union_b.png"),
+		filepath.Join(srcBookDir, "member_b.png"),
+		filepath.Join(srcBookDir, "like_tricky_b.png"),
+	} {
+		if err := os.WriteFile(p, pngBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Create 0-byte invalid_size file and (on Unix) a symlink file for skip-counter observability.
+	if err := os.WriteFile(filepath.Join(srcBookDir, "empty_b.png"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hasSymlink := false
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(filepath.Join(srcBookDir, "ok_b.png"), filepath.Join(srcBookDir, "symlink_b.png")); err == nil {
+			hasSymlink = true
+		}
+	}
+
+	const mtime = "2025-07-02T10:11:12.345Z"
+	mkVer := func(fid string) string {
+		return fid + ":zip:1024:sha1:" + mtime
+	}
+
+	db := store.DB()
+	stmts := []string{
+		// Libraries: direct local, member local, union
+		`INSERT INTO libraries(id, name, provider_type, root_cid, root_path, enabled, created_at, updated_at) VALUES
+		 ('lib-direct', 'Direct', 'local', 'local:direct', '/tmp/direct', 1, '` + now + `', '` + now + `'),
+		 ('lib-member', 'Member', 'local', 'local:member', '/tmp/member', 1, '` + now + `', '` + now + `'),
+		 ('lib-union', 'Union', 'union', 'union:u1', '', 1, '` + now + `', '` + now + `')`,
+		`INSERT INTO union_layers(union_library_id, member_library_id, priority, created_at)
+		 VALUES('lib-union', 'lib-member', 1, '` + now + `')`,
+
+		// Series:
+		// - ok-s: clean direct series (MUST BE SAMPLED)
+		// - bgm-s: Bangumi-bound series (sm.bgm_subject_id=1234, cover_source='auto') -> series EXCLUDED
+		// - manual-cand-s: cover_source='book' WITH manual series_cover_candidates -> series EXCLUDED
+		// - union-s / member-s: union & member series -> EXCLUDED
+		// - canaryXfossilXs: ID where '_' wildcard in LIKE 'canary_fossil_%' would falsely match!
+		`INSERT INTO series(id, library_id, cid, name, relative_path, books_count, created_at, updated_at, seen_scan_id) VALUES
+		 ('ok-s', 'lib-direct', 'c-ok', 'Clean Direct Series', 'Clean', 1, '` + now + `', '` + now + `', 's1'),
+		 ('bgm-s', 'lib-direct', 'c-bgm', 'Bangumi Bound Series', 'BGM', 3, '` + now + `', '` + now + `', 's1'),
+		 ('manual-cand-s', 'lib-direct', 'c-mc', 'Manual Cover Series', 'MC', 1, '` + now + `', '` + now + `', 's1'),
+		 ('union-s', 'lib-union', 'c-u', 'Union Series', 'U', 1, '` + now + `', '` + now + `', 's1'),
+		 ('member-s', 'lib-member', 'c-m', 'Member Series', 'M', 1, '` + now + `', '` + now + `', 's1'),
+		 ('canaryXfossilXs', 'lib-direct', 'c-lx', 'Underscore Wildcard Trap', 'LX', 1, '` + now + `', '` + now + `', 's1')`,
+
+		`INSERT INTO series_metadata(series_id, bgm_subject_id, cover_source, updated_at) VALUES
+		 ('bgm-s', 12345, 'auto', '` + now + `'),
+		 ('manual-cand-s', 0, 'book', '` + now + `')`,
+		`INSERT INTO series_cover_candidates(series_id, source_id, cover_kind, cover_ref, updated_at)
+		 VALUES('manual-cand-s', 'manual', 'imported_file', 'custom_manual.jpg', '` + now + `')`,
+
+		// Books:
+		`INSERT INTO books(id, series_id, library_id, file_id, parent_cid, name, size, pick_code, sha1, file_modified_at, number_sort, created_at, updated_at, seen_scan_id) VALUES
+		 ('ok-b', 'ok-s', 'lib-direct', 'f:ok', 'c-ok', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1'),
+		 ('bgm-nobm-b', 'bgm-s', 'lib-direct', 'f:bgm1', 'c-bgm', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1'),
+		 ('bgm-auto-b', 'bgm-s', 'lib-direct', 'f:bgm2', 'c-bgm', 'v2.cbz', 1024, '', 'sha1', '` + mtime + `', 2, '` + now + `', '` + now + `', 's1'),
+		 ('ok-bgm-book-override', 'bgm-s', 'lib-direct', 'f:bgm3', 'c-bgm', 'v3.cbz', 1024, '', 'sha1', '` + mtime + `', 3, '` + now + `', '` + now + `', 's1'),
+		 ('custom-even-book-b', 'ok-s', 'lib-direct', 'f:cust', 'c-ok', 'v2.cbz', 1024, '', 'sha1', '` + mtime + `', 2, '` + now + `', '` + now + `', 's1'),
+		 ('cand-b', 'ok-s', 'lib-direct', 'f:cand', 'c-ok', 'v3.cbz', 1024, '', 'sha1', '` + mtime + `', 3, '` + now + `', '` + now + `', 's1'),
+		 ('union-b', 'union-s', 'lib-union', 'f:union', 'c-u', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1'),
+		 ('member-b', 'member-s', 'lib-member', 'f:member', 'c-m', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1'),
+		 ('manual-cand-b', 'manual-cand-s', 'lib-direct', 'f:mcb', 'c-mc', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1'),
+		 ('skip-missing-b', 'ok-s', 'lib-direct', 'f:miss', 'c-ok', 'v4.cbz', 1024, '', 'sha1', '` + mtime + `', 4, '` + now + `', '` + now + `', 's1'),
+		 ('skip-empty-b', 'ok-s', 'lib-direct', 'f:empty', 'c-ok', 'v5.cbz', 1024, '', 'sha1', '` + mtime + `', 5, '` + now + `', '` + now + `', 's1'),
+		 ('skip-unsafe-b', 'ok-s', 'lib-direct', 'f:unsafe', 'c-ok', 'v6.cbz', 1024, '', 'sha1', '` + mtime + `', 6, '` + now + `', '` + now + `', 's1'),
+		 ('skip-badver-b', 'ok-s', 'lib-direct', 'f:badver', 'c-ok', 'v7.cbz', 1024, '', 'sha1', '` + mtime + `', 7, '` + now + `', '` + now + `', 's1'),
+		 ('skip-symlink-b', 'ok-s', 'lib-direct', 'f:sym', 'c-ok', 'v8.cbz', 1024, '', 'sha1', '` + mtime + `', 8, '` + now + `', '` + now + `', 's1'),
+		 ('canaryXfossilXb', 'canaryXfossilXs', 'lib-direct', 'f:lx', 'c-lx', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1')`,
+
+		`INSERT INTO book_metadata(book_id, cover_source, custom_cover_path, updated_at) VALUES
+		 ('bgm-auto-b', 'auto', '', '` + now + `'),
+		 ('ok-bgm-book-override', 'book', '', '` + now + `'),
+		 ('custom-even-book-b', 'book', 'uploaded_custom.jpg', '` + now + `'),
+		 ('cand-b', 'auto', '', '` + now + `')`,
+		`INSERT INTO book_cover_candidates(book_id, source_id, cover_kind, cover_ref, updated_at)
+		 VALUES('cand-b', 'ext_src', 'http_url', 'https://covers.example.test/1.jpg', '` + now + `')`,
+
+		`INSERT INTO series_thumbnails(series_id, source_book_id, source_version, path, media_type, width, height, size, generation_duration_ns, created_at, updated_at) VALUES
+		 ('ok-s', 'ok-b', '` + mkVer("f:ok") + `', 'ok_s.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('bgm-s', 'bgm-nobm-b', '` + mkVer("f:bgm1") + `', 'bgm_s.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('manual-cand-s', 'manual-cand-b', '` + mkVer("f:mcb") + `', 'manual_cand_s.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('union-s', 'union-b', '` + mkVer("f:union") + `', 'union_s.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('member-s', 'member-b', '` + mkVer("f:member") + `', 'member_s.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `')`,
+
+		`INSERT INTO book_thumbnails(book_id, source_version, path, media_type, width, height, size, generation_duration_ns, created_at, updated_at) VALUES
+		 ('ok-b', '` + mkVer("f:ok") + `', 'ok_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('bgm-nobm-b', '` + mkVer("f:bgm1") + `', 'bgm_series_nobm_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('bgm-auto-b', '` + mkVer("f:bgm2") + `', 'bgm_series_auto_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('ok-bgm-book-override', '` + mkVer("f:bgm3") + `', 'ok_bgm_book_override.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('custom-even-book-b', '` + mkVer("f:cust") + `', 'custom_even_book_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('cand-b', '` + mkVer("f:cand") + `', 'cand_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('union-b', '` + mkVer("f:union") + `', 'union_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('member-b', '` + mkVer("f:member") + `', 'member_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('skip-missing-b', '` + mkVer("f:miss") + `', 'does_not_exist.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('skip-empty-b', '` + mkVer("f:empty") + `', 'empty_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('skip-unsafe-b', '` + mkVer("f:unsafe") + `', '../escape.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('skip-badver-b', 'stale:wrong:version', 'ok_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `'),
+		 ('canaryXfossilXb', '` + mkVer("f:lx") + `', 'like_tricky_b.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `')`,
+	}
+	if hasSymlink {
+		stmts = append(stmts,
+			`INSERT INTO book_thumbnails(book_id, source_version, path, media_type, width, height, size, generation_duration_ns, created_at, updated_at)
+			 VALUES('skip-symlink-b', '`+mkVer("f:sym")+`', 'symlink_b.png', 'image/png', 1, 1, 69, 1, '`+now+`', '`+now+`')`,
+		)
+	}
+	for _, stmt := range stmts {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed stmt (%s): %v", stmt, err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var prepOut, prepErr bytes.Buffer
+	if err := run(ctx, []string{
+		"prepare", "--src-data-dir", srcDir, "--dst-data-dir", dstDir, "--synth-extmeta-rows", "10",
+	}, &prepOut, &prepErr); err != nil {
+		t.Fatalf("prepare failed: %v\nstderr=%s", err, prepErr.String())
+	}
+	var rep prepareReport
+	if err := json.Unmarshal(prepOut.Bytes(), &rep); err != nil {
+		t.Fatalf("parse prepare JSON: %v", err)
+	}
+
+	sampledReal := make(map[string]bool)
+	for _, item := range rep.SampledThumbnails {
+		if !item.IsSentinel {
+			sampledReal[item.Kind+":"+item.InternalID] = true
+		}
+	}
+
+	// Must include genuinely direct covers AND the underscore-wildcard-trap non-sentinel book.
+	for _, want := range []string{
+		"series:ok-s",
+		"book:ok-b",
+		"book:ok-bgm-book-override",
+		"book:canaryXfossilXb",
+	} {
+		if !sampledReal[want] {
+			t.Fatalf("expected %s to be sampled, got sampledReal=%+v", want, sampledReal)
+		}
+	}
+	// Must EXCLUDE Bangumi-bound series/books, custom covers even with cover_source='book',
+	// manual series_cover_candidates, book_cover_candidates, union, and member libraries.
+	for _, forbidden := range []string{
+		"series:bgm-s",
+		"series:manual-cand-s",
+		"series:union-s",
+		"series:member-s",
+		"book:bgm-nobm-b",
+		"book:bgm-auto-b",
+		"book:custom-even-book-b",
+		"book:cand-b",
+		"book:union-b",
+		"book:member-b",
+	} {
+		if sampledReal[forbidden] {
+			t.Fatalf("forbidden cover %s leaked into real-cover sampling! sampledReal=%+v", forbidden, sampledReal)
+		}
+	}
+
+	// Verify observable skip counters.
+	for reason, wantMin := range map[string]int{
+		"missing_file":    1,
+		"invalid_size":    1,
+		"unsafe_name":     1,
+		"invalid_version": 1,
+	} {
+		if rep.SampledThumbnailSkips[reason] < wantMin {
+			t.Fatalf("sampledThumbnailSkips[%q] = %d, want >= %d (all=%+v)",
+				reason, rep.SampledThumbnailSkips[reason], wantMin, rep.SampledThumbnailSkips)
+		}
+	}
+	if hasSymlink && rep.SampledThumbnailSkips["symlink"] < 1 {
+		t.Fatalf("sampledThumbnailSkips[\"symlink\"] = %d, want >= 1 (all=%+v)",
+			rep.SampledThumbnailSkips["symlink"], rep.SampledThumbnailSkips)
+	}
+
+	// Verify exact ASCII range cleanup preserved canaryXfossilXs & canaryXfossilXb (NOT falsely matched by LIKE '_').
+	dstDB, err := openReadOnlySQLite(filepath.Join(dstDir, mainDBFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var trickyCnt int
+	if err := dstDB.QueryRow(`SELECT COUNT(*) FROM books WHERE id = 'canaryXfossilXb'`).Scan(&trickyCnt); err != nil || trickyCnt != 1 {
+		_ = dstDB.Close()
+		t.Fatalf("non-sentinel canaryXfossilXb was erroneously deleted! count=%d err=%v", trickyCnt, err)
+	}
+	_ = dstDB.Close()
+
+	// Part 2: Zero-real-sample safeguard — when eligible direct-thumbnail rows exist in DB
+	// yet 0 real thumbnails can be copied from disk, prepare MUST fail clearly!
+	srcEmptyDisk := filepath.Join(root, "src-zero-real")
+	dstEmptyDisk := filepath.Join(root, "dst-zero-real")
+	if err := os.MkdirAll(srcEmptyDisk, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	zStore, err := database.OpenWithOptions(filepath.Join(srcEmptyDisk, mainDBFilename), database.OpenOptions{FTSStartDelay: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zStore.ClaimAdmin(ctx, "realadmin", "RealAdminPass123!"); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO libraries(id, name, provider_type, root_cid, root_path, enabled, created_at, updated_at)
+		 VALUES('lib-z', 'Z', 'local', 'local:z', '/tmp/z', 1, '` + now + `', '` + now + `')`,
+		`INSERT INTO series(id, library_id, cid, name, relative_path, books_count, created_at, updated_at, seen_scan_id)
+		 VALUES('s-z', 'lib-z', 'c-z', 'Z Series', 'Z', 1, '` + now + `', '` + now + `', 's1')`,
+		`INSERT INTO books(id, series_id, library_id, file_id, parent_cid, name, size, pick_code, sha1, file_modified_at, number_sort, created_at, updated_at, seen_scan_id)
+		 VALUES('b-z', 's-z', 'lib-z', 'f:z', 'c-z', 'v1.cbz', 1024, '', 'sha1', '` + mtime + `', 1, '` + now + `', '` + now + `', 's1')`,
+		`INSERT INTO book_thumbnails(book_id, source_version, path, media_type, width, height, size, generation_duration_ns, created_at, updated_at)
+		 VALUES('b-z', '` + mkVer("f:z") + `', 'missing_on_disk.png', 'image/png', 1, 1, 69, 1, '` + now + `', '` + now + `')`,
+	} {
+		if _, err := zStore.DB().ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var zOut, zErr bytes.Buffer
+	err = run(ctx, []string{
+		"prepare", "--src-data-dir", srcEmptyDisk, "--dst-data-dir", dstEmptyDisk, "--synth-extmeta-rows", "10",
+	}, &zOut, &zErr)
+	if err == nil || !strings.Contains(err.Error(), "zero real thumbnails copied") {
+		t.Fatalf("expected zero-real-sample safeguard failure, got err=%v", err)
 	}
 }
