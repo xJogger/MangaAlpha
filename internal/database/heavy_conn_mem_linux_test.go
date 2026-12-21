@@ -36,7 +36,7 @@ Cached:          131072 kB
 		t.Fatalf("parseLinuxProcMeminfoAvailableBytes(fallback) = %d, want %d", got, 512*MiB)
 	}
 
-	// 3. cgroup v2 root limit (512 MiB remaining) combined with 8 GiB host -> min = 512 MiB -> ~153 MiB cache.
+	// 3. cgroup v2 root limit (512 MiB remaining) combined with 8 GiB host -> min = 512 MiB -> ~76.8 MiB cache.
 	readV2 := func(files map[string]string) func(string) ([]byte, error) {
 		return func(p string) ([]byte, error) {
 			if v, ok := files[p]; ok {
@@ -56,8 +56,8 @@ Cached:          131072 kB
 	if combined != 512*MiB {
 		t.Fatalf("combined host 8GiB + cgroup 512MiB = %d, want %d", combined, 512*MiB)
 	}
-	if cacheKB := computeHeavySQLiteCacheKBFromBudget(combined, false); cacheKB != -157286 {
-		t.Fatalf("512MiB cgroup cacheKB = %d, want -157286", cacheKB)
+	if cacheKB := computeHeavySQLiteCacheKBFromBudget(combined, false); cacheKB != -78643 {
+		t.Fatalf("512MiB cgroup cacheKB = %d, want -78643", cacheKB)
 	}
 
 	// 4. cgroup v2 root "max" + nested /proc/self/cgroup sub-slice limit.
@@ -86,5 +86,33 @@ Cached:          131072 kB
 		"/sys/fs/cgroup/memory/memory.usage_in_bytes": "104857600\n",
 	})); okUnlim || cgUnlim != 0 {
 		t.Fatalf("cgroup v1 unlimited sentinel = (%d, %v), want (0, false)", cgUnlim, okUnlim)
+	}
+}
+
+func TestParseLinuxMaxMapCount(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		content string
+		want    int64
+	}{
+		{name: "default_65530", content: "65530", want: 65530},
+		{name: "with_newline_and_whitespace", content: "  262144 \r\n", want: 262144},
+		{name: "zero_invalid", content: "0\n", want: 0},
+		{name: "negative_invalid", content: "-65530\n", want: 0},
+		{name: "non_numeric", content: "unlimited\n", want: 0},
+		{name: "trailing_tokens", content: "65530 extra\n", want: 0},
+		{name: "empty_string", content: "", want: 0},
+		{name: "whitespace_only", content: " \t\n", want: 0},
+		{name: "int64_overflow", content: "99999999999999999999999999999\n", want: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseLinuxMaxMapCount(tc.content); got != tc.want {
+				t.Fatalf("parseLinuxMaxMapCount(%q) = %d, want %d", tc.content, got, tc.want)
+			}
+		})
 	}
 }

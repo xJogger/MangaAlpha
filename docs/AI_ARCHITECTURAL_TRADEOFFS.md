@@ -7,9 +7,9 @@
 > - 调整以下任意阈值前，须同步复核关联的不变量红线与性能回归基线。
 
 ## 1. SQLite 主库常驻页缓存 `16 MiB` vs 重任务独立连接动态内存预算
-- **当前数值与代码位置**：常驻 8 连接池全程锁死 `defaultSQLiteCacheSizeKB = -16384`（`internal/database/store.go`）；重任务独立临时单连接（`withHeavyTaskConn`/`withHeavyTaskDB`，`internal/database/heavy_conn.go`，以及 Bangumi/Extmeta 侧车全量构建）通过 `ComputeHeavySQLiteCacheKB()` 按宿主机可用空闲内存与容器 cgroup 剩余上限最小值的 `30%` 动态分配页缓存（服务端硬下限 `32 MiB` / 硬上限 `2048 MiB`，Android 内嵌封顶 `48 MiB`），退出 `defer` 强制执行 `PRAGMA shrink_memory` + 物理销毁临时连接 + `debug.FreeOSMemory()`。
-- **当初适用前提与防爆意图**：避免多连接常驻池拔高 `cache_size` 导致 `modernc.org/sqlite` 虚拟 C 堆长期滞留内存引发小内存 NAS/容器 OOM，同时为大库升级、FTS 重建、删库、大联合刷新与侧车构建释放充裕临时内存。
-- **何时允许调整/松绑**：可按目标硬件调整 `30%` 比例或 `[32 MiB, 2048 MiB]`/`48 MiB` 上下限，但必须保持常驻连接池零触碰与重任务用完物理销毁归还 OS（遵守 `02 §2.5`）。
+- **当前数值与代码位置**：常驻 8 连接池全程锁死 `defaultSQLiteCacheSizeKB = -16384`（`internal/database/store.go`）；重任务独立临时单连接（`withHeavyTaskConn`/`withHeavyTaskDB`，`internal/database/heavy_conn.go`，以及 Bangumi/Extmeta 侧车全量构建）通过 `AcquireHeavySQLiteCacheBudget()` / `ComputeHeavySQLiteCacheKB()` 按宿主机可用空闲内存与容器 cgroup 剩余上限最小值的 `15%` 动态分配页缓存（服务端硬下限 `32 MiB` / 硬上限 `512 MiB`，Android 内嵌封顶 `48 MiB`），并在 Linux 上追加 `/proc/sys/vm/max_map_count` `35%` VMA 安全护栏（按 `28 KiB/VMA` 折算，极小容器硬封顶至 `max(16 MiB, vmaCapKB)`）且多并发任务均分共享同一进程 RAM/VMA 上限，退出 `defer` 强制执行 `PRAGMA shrink_memory` + 物理销毁临时连接 + `debug.FreeOSMemory()`。
+- **当初适用前提与防爆意图**：避免多连接常驻池拔高 `cache_size` 导致 `modernc.org/sqlite` 虚拟 C 堆长期滞留内存引发小内存 NAS/容器 OOM，同时计入 `modernc.org/memory` `64 KiB` 对齐 `mmap` 仅容 `7 × 4 KiB`（`28 KiB/VMA`、`~2.28×` RSS 放大）的物理特性，防止大库升级撞穿默认 `vm.max_map_count = 65530` 报 `SQLITE_NOMEM (7)`，并为大库升级、FTS 重建、删库、大联合刷新与侧车构建释放充裕临时内存。
+- **何时允许调整/松绑**：可按目标硬件微调 `15%` 比例或 `[32 MiB, 512 MiB]`/`48 MiB` 上下限，但必须保持常驻连接池零触碰、Linux `vm.max_map_count` VMA 护栏（在切换脱离 `modernc.org/memory` 64 KiB VMA 模型前严禁盲目放回 `2 GiB`）与重任务用完物理销毁归还 OS（遵守 `02 §2.5`）。
 
 ## 2. 书架分组内存缓存 `32 MiB` 上限
 - **当前数值与代码位置**：`groupedShelfMaxBytes = 32 << 20`、`groupedShelfMaxItems = 32`、常规缓存 `shelfCacheMaxItems = 256`（`internal/database/shelf_cache.go`）。

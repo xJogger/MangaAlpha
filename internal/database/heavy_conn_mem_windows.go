@@ -38,3 +38,7 @@ func availableSystemMemoryBytes() int64 {
 	}
 	return int64(st.ullAvailPhys)
 }
+
+func systemMaxMapCount() int64 {
+	return 0
+}

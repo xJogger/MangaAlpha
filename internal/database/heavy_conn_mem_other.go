@@ -8,3 +8,7 @@ package database
 func availableSystemMemoryBytes() int64 {
 	return 0
 }
+
+func systemMaxMapCount() int64 {
+	return 0
+}

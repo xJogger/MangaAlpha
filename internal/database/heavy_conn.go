@@ -15,11 +15,14 @@ import (
 )
 
 const (
-	heavySQLiteCacheMinKB        = 32 * 1024   // 32 MiB floor
-	heavySQLiteCacheMaxKB        = 2048 * 1024 // 2048 MiB ceiling
-	heavySQLiteCacheAndroidMaxKB = 48 * 1024   // 48 MiB Android embedded ceiling
-	heavySQLiteCacheBudgetPct    = 30          // 30% of real available free memory
-	heavySQLiteWALAutocheckpoint = 16384       // ~64 MiB at 4 KiB page size
+	heavySQLiteCacheMinKB        = 32 * 1024  // 32 MiB floor
+	heavySQLiteCacheMaxKB        = 512 * 1024 // 512 MiB ceiling (~18,724 VMAs / ~1.14 GiB RSS under modernc.org/memory)
+	heavySQLiteCacheAndroidMaxKB = 48 * 1024  // 48 MiB Android embedded ceiling
+	heavySQLiteCacheBudgetPct    = 15         // 15% of real available free memory (~34% RSS after modernc ~2.28x overhead)
+	heavySQLiteVMABudgetPct      = 35         // 35% of Linux /proc/sys/vm/max_map_count
+	heavySQLiteKBPerModerncVMA   = 28         // 7 x 4 KiB SQLite pages per 64 KiB modernc.org/memory VMA
+	heavySQLiteVMAMinCapKB       = 16 * 1024  // 16 MiB floor for VMA ceiling on ultra-constrained containers
+	heavySQLiteWALAutocheckpoint = 16384      // ~64 MiB at 4 KiB page size
 	heavySQLiteBusyTimeoutMS     = 30000
 	heavySQLiteShrinkTimeout     = 2 * time.Second
 )
@@ -42,16 +45,18 @@ func isAndroidEmbeddedRuntime() bool {
 
 // ComputeHeavySQLiteCacheKB calculates the dynamic SQLite PRAGMA cache_size
 // (negative KiB) for isolated ephemeral heavy-task connections. It allocates
-// 30% of real available host/cgroup memory clamped to [32 MiB, 2048 MiB] on
-// standard servers (48 MiB in Android embedded mode) and divides the ceiling
-// across concurrently active heavy SQLite tasks in this process. INVARIANT(§2.5)
+// 15% of real available host/cgroup memory clamped to [32 MiB, 512 MiB] on
+// standard servers (48 MiB in Android embedded mode), caps by 35% of Linux
+// /proc/sys/vm/max_map_count at 28 KiB per modernc.org/memory VMA, and divides
+// the ceiling across concurrently active heavy SQLite tasks in this process.
+// INVARIANT(§2.5)
 func ComputeHeavySQLiteCacheKB() int {
 	active := int(activeHeavyCacheTasks.Load())
 	if active < 1 {
 		active = 1
 	}
-	return computeHeavySQLiteCacheKBFromBudgetWithConcurrency(
-		availableSystemMemoryBytes(), isAndroidEmbeddedRuntime(), active,
+	return computeHeavySQLiteCacheKBFromBudgetWithLimits(
+		availableSystemMemoryBytes(), isAndroidEmbeddedRuntime(), active, systemMaxMapCount(),
 	)
 }
 
@@ -61,8 +66,8 @@ func ComputeHeavySQLiteCacheKB() int {
 // handle is closed. INVARIANT(§2.5)
 func AcquireHeavySQLiteCacheBudget() (cacheKB int, release func()) {
 	active := int(activeHeavyCacheTasks.Add(1))
-	cacheKB = computeHeavySQLiteCacheKBFromBudgetWithConcurrency(
-		availableSystemMemoryBytes(), isAndroidEmbeddedRuntime(), active,
+	cacheKB = computeHeavySQLiteCacheKBFromBudgetWithLimits(
+		availableSystemMemoryBytes(), isAndroidEmbeddedRuntime(), active, systemMaxMapCount(),
 	)
 	var once sync.Once
 	return cacheKB, func() {
@@ -73,30 +78,66 @@ func AcquireHeavySQLiteCacheBudget() (cacheKB int, release func()) {
 }
 
 func computeHeavySQLiteCacheKBFromBudget(availBytes int64, isAndroid bool) int {
-	return computeHeavySQLiteCacheKBFromBudgetWithConcurrency(availBytes, isAndroid, 1)
+	return computeHeavySQLiteCacheKBFromBudgetWithLimits(availBytes, isAndroid, 1, 0)
 }
 
 func computeHeavySQLiteCacheKBFromBudgetWithConcurrency(availBytes int64, isAndroid bool, activeTasks int) int {
+	return computeHeavySQLiteCacheKBFromBudgetWithLimits(availBytes, isAndroid, activeTasks, 0)
+}
+
+// computeHeavySQLiteCacheKBFromBudgetWithLimits enforces both physical RAM and
+// Linux VMA limits for modernc.org/sqlite ephemeral heavy-task connections.
+//
+// INVARIANT(§2.5): modernc.org/memory allocates 64 KiB aligned mmaps
+// (pageSizeLog=16) and munmaps head/tail alignment slack, creating unmergeable
+// Linux VMAs. Each SQLite 4 KiB page + PgHdr (~4.3 KiB) lands in an 8 KiB slot,
+// fitting only 7 pages (28 KiB effective cache) per 64 KiB VMA (~2.28x RSS
+// amplification, ~9,362 VMAs per 256 MiB cache). Capping at 15% free RAM
+// (<= 512 MiB server / <= 48 MiB Android) and <= 35% of vm.max_map_count
+// prevents mmap ENOMEM -> SQLITE_NOMEM (7) under default Linux max_map_count=65530.
+func computeHeavySQLiteCacheKBFromBudgetWithLimits(availBytes int64, isAndroid bool, activeTasks int, maxMapCount int64) int {
 	if activeTasks < 1 {
 		activeTasks = 1
 	}
+	maxKB := int64(heavySQLiteCacheMaxKB)
+	if isAndroid {
+		maxKB = heavySQLiteCacheAndroidMaxKB
+	}
+	if maxMapCount > 0 {
+		// Guard against int64 overflow on astronomical kernel sysctl values.
+		const maxSafeMapCount = int64(1) << 50
+		mc := maxMapCount
+		if mc > maxSafeMapCount {
+			mc = maxSafeMapCount
+		}
+		vmaCapKB := ((mc * heavySQLiteVMABudgetPct) / 100) * heavySQLiteKBPerModerncVMA
+		if vmaCapKB < heavySQLiteVMAMinCapKB {
+			vmaCapKB = heavySQLiteVMAMinCapKB
+		}
+		if vmaCapKB < maxKB {
+			maxKB = vmaCapKB
+		}
+	}
+
 	var budgetKB int64
 	if availBytes > 0 {
 		// Divide before multiplying to avoid int64 overflow on large-RAM hosts.
 		availKB := availBytes / 1024
 		budgetKB = (availKB * heavySQLiteCacheBudgetPct) / 100
 	}
-	maxKB := int64(heavySQLiteCacheMaxKB)
-	if isAndroid {
-		maxKB = heavySQLiteCacheAndroidMaxKB
-	}
 	if budgetKB > maxKB {
 		budgetKB = maxKB
 	}
-	// Share the process-wide heavy cache budget across concurrently active heavy tasks.
+	// Share the process-wide heavy cache budget (both RAM and VMA ceiling) across
+	// concurrently active heavy tasks.
 	budgetKB /= int64(activeTasks)
-	if budgetKB < heavySQLiteCacheMinKB {
-		budgetKB = heavySQLiteCacheMinKB
+
+	minFloorKB := int64(heavySQLiteCacheMinKB)
+	if maxKB < minFloorKB {
+		minFloorKB = maxKB
+	}
+	if budgetKB < minFloorKB {
+		budgetKB = minFloorKB
 	}
 	if budgetKB > maxKB {
 		budgetKB = maxKB

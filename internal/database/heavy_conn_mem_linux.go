@@ -175,3 +175,26 @@ func parseCgroupV2SelfPath(content string) (string, bool) {
 	}
 	return "", false
 }
+
+// systemMaxMapCount reads Linux /proc/sys/vm/max_map_count to bound
+// modernc.org/memory VMA consumption during heavy SQLite tasks. Returns 0 when
+// unavailable or unreadable. INVARIANT(§2.5)
+func systemMaxMapCount() int64 {
+	raw, err := os.ReadFile("/proc/sys/vm/max_map_count")
+	if err != nil {
+		return 0
+	}
+	return parseLinuxMaxMapCount(string(raw))
+}
+
+func parseLinuxMaxMapCount(content string) int64 {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return 0
+	}
+	val, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || val <= 0 {
+		return 0
+	}
+	return val
+}

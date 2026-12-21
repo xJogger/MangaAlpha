@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"path/filepath"
 	"testing"
 )
@@ -23,28 +24,28 @@ func TestComputeHeavySQLiteCacheKBFromBudget(t *testing.T) {
 		wantKB     int
 	}{
 		{
-			name:       "8GiB_host_clamped_to_2048MiB_ceiling",
+			name:       "8GiB_host_clamped_to_512MiB_ceiling",
 			availBytes: 8 * GiB,
 			isAndroid:  false,
-			wantKB:     -2097152, // 2048 MiB
+			wantKB:     -524288, // 512 MiB
 		},
 		{
-			name:       "64GiB_host_clamped_to_2048MiB_without_overflow",
+			name:       "64GiB_host_clamped_to_512MiB_without_overflow",
 			availBytes: 64 * GiB,
 			isAndroid:  false,
-			wantKB:     -2097152,
+			wantKB:     -524288,
 		},
 		{
-			name:       "512MiB_cgroup_uses_30pct",
+			name:       "512MiB_cgroup_uses_15pct",
 			availBytes: 512 * MiB,
 			isAndroid:  false,
-			wantKB:     -157286, // floor(512*1024*30/100) = 157286 KiB (~153.6 MiB)
+			wantKB:     -78643, // floor(512*1024*15/100) = 78643 KiB (~76.8 MiB)
 		},
 		{
-			name:       "2GiB_host_uses_30pct",
+			name:       "2GiB_host_uses_15pct",
 			availBytes: 2 * GiB,
 			isAndroid:  false,
-			wantKB:     -629145, // ~614.4 MiB
+			wantKB:     -314572, // ~307.2 MiB
 		},
 		{
 			name:       "64MiB_small_memory_clamped_to_32MiB_floor",
@@ -71,10 +72,16 @@ func TestComputeHeavySQLiteCacheKBFromBudget(t *testing.T) {
 			wantKB:     -49152, // 48 MiB Android cap
 		},
 		{
-			name:       "android_128MiB_uses_30pct_within_32_to_48MiB",
-			availBytes: 128 * MiB,
+			name:       "android_256MiB_uses_15pct_within_32_to_48MiB",
+			availBytes: 256 * MiB,
 			isAndroid:  true,
 			wantKB:     -39321, // ~38.4 MiB
+		},
+		{
+			name:       "android_128MiB_clamped_to_32MiB_floor",
+			availBytes: 128 * MiB,
+			isAndroid:  true,
+			wantKB:     -32768,
 		},
 		{
 			name:       "android_64MiB_clamped_to_32MiB_floor",
@@ -95,20 +102,187 @@ func TestComputeHeavySQLiteCacheKBFromBudget(t *testing.T) {
 	}
 }
 
+func TestComputeHeavySQLiteCacheKBVMACeiling(t *testing.T) {
+	t.Parallel()
+
+	const GiB = int64(1 << 30)
+
+	cases := []struct {
+		name        string
+		availBytes  int64
+		isAndroid   bool
+		activeTasks int
+		maxMapCount int64
+		wantKB      int
+	}{
+		{
+			name:        "linux_default_65530_keeps_512MiB_ceiling",
+			availBytes:  16 * GiB,
+			isAndroid:   false,
+			activeTasks: 1,
+			maxMapCount: 65530,
+			wantKB:      -524288, // vmaCap = 22935 * 28 = 642180 KiB >= 524288
+		},
+		{
+			name:        "max_map_count_32768_caps_below_512MiB",
+			availBytes:  16 * GiB,
+			isAndroid:   false,
+			activeTasks: 1,
+			maxMapCount: 32768,
+			wantKB:      -321104, // ((32768*35)/100)*28 = 11468*28
+		},
+		{
+			name:        "max_map_count_16384_caps_to_160552KiB",
+			availBytes:  16 * GiB,
+			isAndroid:   false,
+			activeTasks: 1,
+			maxMapCount: 16384,
+			wantKB:      -160552, // ((16384*35)/100)*28 = 5734*28
+		},
+		{
+			name:        "max_map_count_4096_caps_above_32MiB_floor",
+			availBytes:  16 * GiB,
+			isAndroid:   false,
+			activeTasks: 1,
+			maxMapCount: 4096,
+			wantKB:      -40124, // ((4096*35)/100)*28 = 1433*28 > 32768
+		},
+		{
+			name:        "max_map_count_2048_caps_between_16MiB_and_32MiB",
+			availBytes:  16 * GiB,
+			isAndroid:   false,
+			activeTasks: 1,
+			maxMapCount: 2048,
+			wantKB:      -20048, // ((2048*35)/100)*28 = 716*28
+		},
+		{
+			name:        "max_map_count_1024_clamps_to_16MiB_hard_ceiling",
+			availBytes:  16 * GiB,
+			isAndroid:   false,
+			activeTasks: 1,
+			maxMapCount: 1024,
+			wantKB:      -16384, // ((1024*35)/100)*28 = 10024 < 16384 -> max(16384, 10024)
+		},
+		{
+			name:        "max_map_count_0_disables_vma_cap",
+			availBytes:  16 * GiB,
+			isAndroid:   false,
+			activeTasks: 1,
+			maxMapCount: 0,
+			wantKB:      -524288,
+		},
+		{
+			name:        "max_map_count_maxint64_no_overflow",
+			availBytes:  16 * GiB,
+			isAndroid:   false,
+			activeTasks: 1,
+			maxMapCount: math.MaxInt64,
+			wantKB:      -524288,
+		},
+		{
+			name:        "concurrent_active2_shares_32768_vma_cap",
+			availBytes:  16 * GiB,
+			isAndroid:   false,
+			activeTasks: 2,
+			maxMapCount: 32768,
+			wantKB:      -160552, // 321104 / 2
+		},
+		{
+			name:        "concurrent_active2_shares_65530_512MiB_cap",
+			availBytes:  16 * GiB,
+			isAndroid:   false,
+			activeTasks: 2,
+			maxMapCount: 65530,
+			wantKB:      -262144, // 524288 / 2
+		},
+		{
+			name:        "concurrent_active2_4096_respects_32MiB_floor",
+			availBytes:  16 * GiB,
+			isAndroid:   false,
+			activeTasks: 2,
+			maxMapCount: 4096,
+			wantKB:      -32768, // 40124 / 2 = 20062 < 32768 floor
+		},
+		{
+			name:        "concurrent_active2_1024_stays_at_16MiB_cap",
+			availBytes:  16 * GiB,
+			isAndroid:   false,
+			activeTasks: 2,
+			maxMapCount: 1024,
+			wantKB:      -16384, // minFloorKB = min(32768, 16384) = 16384
+		},
+		{
+			name:        "android_65530_keeps_48MiB_cap",
+			availBytes:  4 * GiB,
+			isAndroid:   true,
+			activeTasks: 1,
+			maxMapCount: 65530,
+			wantKB:      -49152,
+		},
+		{
+			name:        "android_4096_capped_by_vma_below_48MiB",
+			availBytes:  4 * GiB,
+			isAndroid:   true,
+			activeTasks: 1,
+			maxMapCount: 4096,
+			wantKB:      -40124,
+		},
+		{
+			name:        "android_1024_capped_to_16MiB",
+			availBytes:  4 * GiB,
+			isAndroid:   true,
+			activeTasks: 1,
+			maxMapCount: 1024,
+			wantKB:      -16384,
+		},
+		{
+			name:        "android_active2_65530_clamps_to_32MiB_floor",
+			availBytes:  4 * GiB,
+			isAndroid:   true,
+			activeTasks: 2,
+			maxMapCount: 65530,
+			wantKB:      -32768, // 49152 / 2 = 24576 -> 32 MiB floor
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := computeHeavySQLiteCacheKBFromBudgetWithLimits(
+				tc.availBytes, tc.isAndroid, tc.activeTasks, tc.maxMapCount,
+			)
+			if got != tc.wantKB {
+				t.Fatalf("computeHeavySQLiteCacheKBFromBudgetWithLimits(%d, android=%v, active=%d, maxMap=%d) = %d, want %d",
+					tc.availBytes, tc.isAndroid, tc.activeTasks, tc.maxMapCount, got, tc.wantKB)
+			}
+		})
+	}
+}
+
 func TestComputeHeavySQLiteCacheKBRuntimeBoundsAndAndroidMode(t *testing.T) {
+	expectedFloor := heavySQLiteCacheMinKB
+	if mc := systemMaxMapCount(); mc > 0 {
+		vmaCap := int(((mc * heavySQLiteVMABudgetPct) / 100) * heavySQLiteKBPerModerncVMA)
+		if vmaCap < heavySQLiteVMAMinCapKB {
+			vmaCap = heavySQLiteVMAMinCapKB
+		}
+		if vmaCap < expectedFloor {
+			expectedFloor = vmaCap
+		}
+	}
+
 	got := ComputeHeavySQLiteCacheKB()
-	if got > -heavySQLiteCacheMinKB || got < -heavySQLiteCacheMaxKB {
+	if got > -expectedFloor || got < -heavySQLiteCacheMaxKB {
 		t.Fatalf("ComputeHeavySQLiteCacheKB() = %d, want within [%d, %d]",
-			got, -heavySQLiteCacheMaxKB, -heavySQLiteCacheMinKB)
+			got, -heavySQLiteCacheMaxKB, -expectedFloor)
 	}
 
 	prev := heavyTaskAndroidMode.Swap(true)
 	t.Cleanup(func() { heavyTaskAndroidMode.Store(prev) })
 
 	gotAndroid := ComputeHeavySQLiteCacheKB()
-	if gotAndroid > -heavySQLiteCacheMinKB || gotAndroid < -heavySQLiteCacheAndroidMaxKB {
+	if gotAndroid > -expectedFloor || gotAndroid < -heavySQLiteCacheAndroidMaxKB {
 		t.Fatalf("Android ComputeHeavySQLiteCacheKB() = %d, want within [%d, %d]",
-			gotAndroid, -heavySQLiteCacheAndroidMaxKB, -heavySQLiteCacheMinKB)
+			gotAndroid, -heavySQLiteCacheAndroidMaxKB, -expectedFloor)
 	}
 }
 
@@ -438,15 +612,15 @@ DROP INDEX IF EXISTS idx_zip_indexes_summary;`, legacyMatchOriginMigrationKey); 
 func TestAcquireHeavySQLiteCacheBudgetConcurrentSharing(t *testing.T) {
 	// Not t.Parallel(): exercises process-wide activeHeavyCacheTasks counter.
 	const GiB = int64(1 << 30)
-	// Pure formula: 8 GiB ceiling (2048 MiB) divides evenly across concurrent tasks and respects 32 MiB floor.
-	if got1 := computeHeavySQLiteCacheKBFromBudgetWithConcurrency(8*GiB, false, 1); got1 != -2097152 {
-		t.Fatalf("active=1 budget = %d, want -2097152", got1)
+	// Pure formula: 8 GiB ceiling (512 MiB) divides evenly across concurrent tasks and respects 32 MiB floor.
+	if got1 := computeHeavySQLiteCacheKBFromBudgetWithConcurrency(8*GiB, false, 1); got1 != -524288 {
+		t.Fatalf("active=1 budget = %d, want -524288", got1)
 	}
-	if got2 := computeHeavySQLiteCacheKBFromBudgetWithConcurrency(8*GiB, false, 2); got2 != -1048576 {
-		t.Fatalf("active=2 budget = %d, want -1048576", got2)
+	if got2 := computeHeavySQLiteCacheKBFromBudgetWithConcurrency(8*GiB, false, 2); got2 != -262144 {
+		t.Fatalf("active=2 budget = %d, want -262144", got2)
 	}
-	if got4 := computeHeavySQLiteCacheKBFromBudgetWithConcurrency(8*GiB, false, 4); got4 != -524288 {
-		t.Fatalf("active=4 budget = %d, want -524288", got4)
+	if got4 := computeHeavySQLiteCacheKBFromBudgetWithConcurrency(8*GiB, false, 4); got4 != -131072 {
+		t.Fatalf("active=4 budget = %d, want -131072", got4)
 	}
 	if gotMany := computeHeavySQLiteCacheKBFromBudgetWithConcurrency(128*(1<<20), false, 8); gotMany != -32768 {
 		t.Fatalf("many concurrent tasks floor = %d, want -32768 (32 MiB floor)", gotMany)
