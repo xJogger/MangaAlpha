@@ -811,16 +811,67 @@ def sample_pid_memory_and_vmas(pid: int) -> dict[str, Any]:
     }
 
 
-def sample_pid_cgroup_v2(pid: int) -> dict[str, Any] | None:
+def _resolve_expected_cgroup_dir(
+    cg_rel: str | None,
+    *,
+    expected_unit_name: str = "",
+    cgroup_root: Path | None = None,
+) -> Path | None:
+    """Resolve cgroup v2 directory for a target process, preventing parent session cgroup contamination.
+
+    During the brief startup window before `sudo systemd-run --scope --unit=<unit>` moves
+    the child into its transient `.scope` cgroup, `/proc/<pid>/cgroup` still points to the
+    caller's parent SSH session cgroup (which carries prior `perfseed` page-cache peaks).
+    When `expected_unit_name` is set, only the matching transient `.scope` directory is accepted.
+    """
+    root = cgroup_root if cgroup_root is not None else Path("/sys/fs/cgroup")
+    expected_scope = ""
+    if expected_unit_name:
+        expected_scope = (
+            expected_unit_name
+            if expected_unit_name.endswith(".scope")
+            else f"{expected_unit_name}.scope"
+        )
+
+    cg_dir: Path | None = None
+    if cg_rel and cg_rel != "/":
+        cand = root / cg_rel.lstrip("/")
+        if cand.is_dir():
+            cg_dir = cand
+
+    if expected_scope:
+        if cg_dir is not None and cg_dir.name == expected_scope:
+            return cg_dir
+        direct_candidates = [root / "system.slice" / expected_scope]
+        if cg_dir is not None:
+            direct_candidates.append(cg_dir.parent / expected_scope)
+        for cand in direct_candidates:
+            if cand.is_dir():
+                return cand
+        return None
+
+    return cg_dir
+
+
+def sample_pid_cgroup_v2(
+    pid: int,
+    *,
+    expected_unit_name: str = "",
+    cgroup_root: Path | None = None,
+) -> dict[str, Any] | None:
+    cg_rel: str | None = None
     try:
         cg_raw = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace")
+        cg_rel = parse_cgroup_v2_self_path(cg_raw)
     except OSError:
-        return None
-    rel = parse_cgroup_v2_self_path(cg_raw)
-    if not rel or rel == "/":
-        return None
-    cg_dir = Path("/sys/fs/cgroup") / rel.lstrip("/")
-    if not cg_dir.is_dir():
+        cg_rel = None
+
+    cg_dir = _resolve_expected_cgroup_dir(
+        cg_rel,
+        expected_unit_name=expected_unit_name,
+        cgroup_root=cgroup_root,
+    )
+    if cg_dir is None:
         return None
     out: dict[str, Any] = {"cgroup_dir": str(cg_dir)}
     for fname, key in (("memory.current", "memory_current_mib"), ("memory.peak", "memory_peak_mib")):
@@ -891,7 +942,9 @@ class IsolatedServer:
         pid = _find_descendant_pid(self.proc.pid, self.binary.name)
         self.target_pid = pid
         mem = sample_pid_memory_and_vmas(pid)
-        cg = sample_pid_cgroup_v2(pid)
+        cg: dict[str, Any] | None = None
+        if self.isolation_meta.get("cgroup_enforced"):
+            cg = sample_pid_cgroup_v2(pid, expected_unit_name=self.unit_name)
         with self._lock:
             rss_now = mem["rss_mib"]
             hwm_now = max(rss_now, mem["hwm_mib"])

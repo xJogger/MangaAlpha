@@ -414,6 +414,41 @@ class ResourceMatrixEvaluatorsTests(unittest.TestCase):
         self.assertIn("42.5", md)
         self.assertIn("580.0", md)
 
+    def test_resolve_expected_cgroup_dir_ignores_parent_session_cgroup_before_scope_attach(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-cg-scope-test-") as td:
+            cg_root = Path(td)
+            parent_session = cg_root / "user.slice" / "user-1000.slice" / "session-1.scope"
+            parent_session.mkdir(parents=True)
+            (parent_session / "memory.peak").write_text(str(5650 * 1024 * 1024), encoding="utf-8")
+
+            # Before systemd-run attaches the transient scope, /proc/<sudo_pid>/cgroup points to session-1.scope;
+            # must return None rather than reading parent session's 5650 MiB perfseed page-cache peak!
+            res_before = rmr._resolve_expected_cgroup_dir(
+                "/user.slice/user-1000.slice/session-1.scope",
+                expected_unit_name="ma-resmat-p1-1c-768m-1234-p1",
+                cgroup_root=cg_root,
+            )
+            self.assertIsNone(res_before)
+
+            # Once system.slice/<unit>.scope exists, resolve directly to it (even if /proc/<sudo_pid> hasn't caught up)
+            target_scope = cg_root / "system.slice" / "ma-resmat-p1-1c-768m-1234-p1.scope"
+            target_scope.mkdir(parents=True)
+            (target_scope / "memory.peak").write_text(str(760 * 1024 * 1024), encoding="utf-8")
+            res_direct = rmr._resolve_expected_cgroup_dir(
+                "/user.slice/user-1000.slice/session-1.scope",
+                expected_unit_name="ma-resmat-p1-1c-768m-1234-p1",
+                cgroup_root=cg_root,
+            )
+            self.assertEqual(res_direct, target_scope)
+
+            # Matching /proc/<child_pid>/cgroup directly also resolves cleanly
+            res_matched = rmr._resolve_expected_cgroup_dir(
+                "/system.slice/ma-resmat-p1-1c-768m-1234-p1.scope",
+                expected_unit_name="ma-resmat-p1-1c-768m-1234-p1",
+                cgroup_root=cg_root,
+            )
+            self.assertEqual(res_matched, target_scope)
+
 
 if __name__ == "__main__":
     unittest.main()
