@@ -1,0 +1,12 @@
+{
+  "appVersion": "v0.0.0-contract",
+  "arch": "amd64",
+  "category": "bug",
+  "description": "Synthetic contract fixture describing a reader pagination stall with more than ten characters and zero private information.",
+  "diagnosticsRawLen": 148,
+  "diagnosticsSha256": "68aaf0b6eda8e335dd278c678de55d725ccaf7f7065c2b1cd647efbe3e788f9c",
+  "idempotencyKey": "11111111-2222-4333-8444-555555555555",
+  "includeDiagnostics": true,
+  "os": "linux",
+  "title": "Synthetic reader pagination stall"
+}

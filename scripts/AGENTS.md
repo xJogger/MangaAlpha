@@ -5,9 +5,11 @@
 ## 关键文件
 
 - `git-hooks/pre-push` / `privacy-history-scan.py`：双层 Git 预推钩子与全历史零豁免隐私/密钥扫描。
-- `compute-required-gates.py` / `lib/gate_attestation.py`：变更爆炸半径计算与 Schema v2 HMAC 门禁回执签验。
+- `compute-required-gates.py` / `lib/gate_attestation.py`：变更爆炸半径、Schema v2 HMAC 回执签验与 GCP 11 子阶段门票路由（`go-fuzz:{archive,extmeta,natsort,kobo,cd2watch,cjk}` + `cpp-fuzz`/`soak`/`resource-matrix`/`docker`/`apk`）。
 - `verify-fast-ci.sh` / `go-test-race.sh` / `verify-web-e2e-dual.sh` / `verify-android-kvm-matrix.sh` / `verify-real-bubble-suite.sh` / `heavy-verify/run-all.sh`：权威验证运行器。
-- `heavy-verify/go_fuzz_runner.sh` / `heavy-verify/cpp_fuzz_runner.sh` / `heavy-verify/resource_matrix_runner.py`：解耦的 Go/C++17 fuzz 与 4 档 cgroup/cpuset/VMA 资源矩阵运行器。
+- `scripts/heavy-verify/go_fuzz_runner.sh` / `scripts/heavy-verify/cpp_fuzz_runner.sh` / `scripts/heavy-verify/resource_matrix_runner.py`：解耦 Go/C++17 fuzz 与 4 档 `CPU×RAM×VMA` 资源矩阵运行器（云端调度 `c4a-highmem-8` 64 GiB ARM64）。
+- `scripts/ci/sanitize-ubuntu-apt.sh`：Ubuntu CI 第三方 APT 源清洗与 `apt_retry` 底座（保留 `v*` 标签全跑、零 `schedule`/`cron`）。
+- `tests/contracts/feedback/`：跨仓官方反馈零隐私 Golden JSON 契约真相源（`schema_manifest.json` + 4 份 `.golden.json`，由 `internal/feedback/contract_golden_test.go` 与 Worker 仓双端同测）。
 - `manage-invariant-seals.py` / `invariants-gate.test.cjs`：分片 `pass` 印章管理与前端/跨层门禁测试。
 
 ## 硬边界（5 条）

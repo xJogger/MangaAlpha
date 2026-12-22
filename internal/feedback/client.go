@@ -123,7 +123,7 @@ type workerEnvelope struct {
 	Code          string          `json:"code"`
 	Message       string          `json:"message"`
 	RetryAfterSec int             `json:"retryAfterSec"`
-	Data          json.RawMessage `json:"data"`
+	Data          json.RawMessage `json:"data,omitempty"`
 }
 
 func (s *Service) httpClient(ctx context.Context) *http.Client {

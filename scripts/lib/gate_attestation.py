@@ -263,6 +263,7 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
         "cmd/**",
         "internal/**",
         "mobile/**",
+        "tests/contracts/**",
         "go.mod",
         "go.sum",
     ),

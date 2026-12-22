@@ -1,0 +1,212 @@
+{
+  "allowedCategories": [
+    "bug",
+    "eink",
+    "metadata",
+    "perf",
+    "other"
+  ],
+  "allowedTelemetryBuckets": [
+    "shelf",
+    "fts_search",
+    "scan",
+    "scrape",
+    "cover",
+    "page_read"
+  ],
+  "allowedTelemetryReportKinds": [
+    "daily",
+    "upgrade_done",
+    "upgrade_slow_60s"
+  ],
+  "authHeaders": [
+    {
+      "allowInUrlQuery": false,
+      "alphabet": "0123456789ABCDEFGHJKMNPQRSTVWXYZ",
+      "bodyLength": 20,
+      "canonicalLength": 28,
+      "checksumAlgorithm": "sha256-crockford-base32",
+      "checksumLength": 4,
+      "checksumSalt": "ma-fb-chk:",
+      "endpoints": [
+        "/verify",
+        "/submit",
+        "/telemetry"
+      ],
+      "name": "X-MangaAlpha-Feedback-Code",
+      "prefix": "MAFB",
+      "required": true
+    },
+    {
+      "endpoints": [
+        "/verify",
+        "/submit",
+        "/telemetry"
+      ],
+      "format": "<appVersion> (<os>/<arch>)",
+      "name": "X-MangaAlpha-Client",
+      "required": true
+    },
+    {
+      "endpoints": [
+        "/submit"
+      ],
+      "format": "uuid-v4",
+      "name": "Idempotency-Key",
+      "required": false
+    }
+  ],
+  "codeNormalizationVectors": {
+    "invalid": [
+      {
+        "input": "",
+        "name": "empty",
+        "reason": "empty_input"
+      },
+      {
+        "input": "MAFB0123456789ABCDEFGHJK42T3",
+        "name": "checksum_mismatch",
+        "reason": "checksum_mismatch"
+      },
+      {
+        "input": "MAFB-I12345-6789AB-CDEFGH-JK42T2",
+        "name": "illegal_char_I",
+        "reason": "invalid_alphabet"
+      },
+      {
+        "input": "MAFB-L12345-6789AB-CDEFGH-JK42T2",
+        "name": "illegal_char_L",
+        "reason": "invalid_alphabet"
+      },
+      {
+        "input": "MAFB-O12345-6789AB-CDEFGH-JK42T2",
+        "name": "illegal_char_O",
+        "reason": "invalid_alphabet"
+      },
+      {
+        "input": "MAFB-U12345-6789AB-CDEFGH-JK42T2",
+        "name": "illegal_char_U",
+        "reason": "invalid_alphabet"
+      },
+      {
+        "input": "MXYZ0123456789ABCDEFGHJK42T2",
+        "name": "wrong_prefix",
+        "reason": "invalid_prefix"
+      },
+      {
+        "input": "MAFB0123456789ABCDEFGHJK42T",
+        "name": "too_short",
+        "reason": "invalid_length"
+      },
+      {
+        "input": "MAFB0123456789ABCDEFGHJK42T20",
+        "name": "too_long",
+        "reason": "invalid_length"
+      }
+    ],
+    "valid": [
+      {
+        "body20": "0123456789ABCDEFGHJK",
+        "expectedCanonical": "MAFB0123456789ABCDEFGHJK42T2",
+        "expectedChecksum": "42T2",
+        "expectedFormatted": "MAFB-012345-6789AB-CDEFGH-JK42T2",
+        "input": "  mafb-012345-6789ab-cdefgh-jk42t2 \n",
+        "name": "lowercase_hyphenated_padded"
+      },
+      {
+        "body20": "23456789ABCDEFGHJKMN",
+        "expectedCanonical": "MAFB23456789ABCDEFGHJKMNS8W1",
+        "expectedChecksum": "S8W1",
+        "expectedFormatted": "MAFB-234567-89ABCD-EFGHJK-MNS8W1",
+        "input": "MAFB-234567-89ABCD-EFGHJK-MNS8W1",
+        "name": "canonical_display"
+      },
+      {
+        "body20": "MNPQRSTVWXYZ01234567",
+        "expectedCanonical": "MAFBMNPQRSTVWXYZ01234567ZA2F",
+        "expectedChecksum": "ZA2F",
+        "expectedFormatted": "MAFB-MNPQRS-TVWXYZ-012345-67ZA2F",
+        "input": "MAFBMNPQRSTVWXYZ01234567ZA2F",
+        "name": "compact_uppercase"
+      }
+    ]
+  },
+  "defaultEndpoint": "https://malpha.cc/api/feedback/v1",
+  "defaultPortalUrl": "https://malpha.cc/feedback",
+  "files": {
+    "diagnostics_bundle_meta.golden.json": "5e0fc90fd5a6be10343af26bc752e5ae0b8389eab9f18c8f26da4bf25ef8abf8",
+    "error_response.golden.json": "6da18f87cccad2a205c950349bbfe280ced1d7b95744d4ace6591b85fddc5a5e",
+    "ticket_submit_request.golden.json": "c137ba63793b5c43011babc8e6fb7c79bfc388e00569c6a1e4bf3b4e12036cbc",
+    "ticket_submit_response.golden.json": "61c34c2a3feb4dcd0b07f2a1657acb7a86717154633b554c87983488d19b0b12"
+  },
+  "requiredFields": {
+    "diagnostics_bundle_meta.golden.json": [
+      "diagnosticsContentType",
+      "diagnosticsFilename",
+      "diagnosticsRawLen",
+      "diagnosticsSha256",
+      "maxDiagnosticsGzipBytes",
+      "maxDiagnosticsRawBytes",
+      "maxTelemetryDiagnosticsGzipBytes",
+      "maxTelemetrySummaryBytes",
+      "periodDay",
+      "reportKind",
+      "summary",
+      "summary.appVersion",
+      "summary.arch",
+      "summary.errorCount",
+      "summary.libraryScale",
+      "summary.libraryScale.auxDbSizeMBBucket",
+      "summary.libraryScale.booksBucket",
+      "summary.libraryScale.dbSizeMBBucket",
+      "summary.libraryScale.librariesCount",
+      "summary.libraryScale.seriesBucket",
+      "summary.os",
+      "summary.routeLatencyMs",
+      "summary.routeLatencyMs.cover",
+      "summary.routeLatencyMs.fts_search",
+      "summary.routeLatencyMs.page_read",
+      "summary.routeLatencyMs.scan",
+      "summary.routeLatencyMs.scrape",
+      "summary.routeLatencyMs.shelf",
+      "summary.runtime",
+      "summary.runtime.dockerOrAndroidHint",
+      "summary.runtime.goVersion",
+      "summary.runtime.memLimitBucketMB",
+      "summary.runtime.numCPU",
+      "summary.schemaVersion",
+      "summary.sqliteBusyCount",
+      "summary.upgradeWaterfall",
+      "summary.upgradeWaterfall.elapsedMs",
+      "summary.upgradeWaterfall.failed",
+      "summary.upgradeWaterfall.hasRun",
+      "summary.upgradeWaterfall.tasks",
+      "summary.upgradeWaterfall.upgrading"
+    ],
+    "error_response.golden.json": [
+      "code",
+      "message",
+      "ok",
+      "retryAfterSec"
+    ],
+    "ticket_submit_request.golden.json": [
+      "appVersion",
+      "arch",
+      "category",
+      "description",
+      "diagnosticsRawLen",
+      "diagnosticsSha256",
+      "idempotencyKey",
+      "includeDiagnostics",
+      "os",
+      "title"
+    ],
+    "ticket_submit_response.golden.json": [
+      "id",
+      "ok",
+      "status",
+      "webDetailUrl"
+    ]
+  },
+  "schemaVersion": "1.0"
+}

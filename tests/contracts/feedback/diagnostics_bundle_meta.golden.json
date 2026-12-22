@@ -1,0 +1,84 @@
+{
+  "diagnosticsContentType": "application/gzip",
+  "diagnosticsFilename": "diagnostics.txt.gz",
+  "diagnosticsRawLen": 148,
+  "diagnosticsSha256": "68aaf0b6eda8e335dd278c678de55d725ccaf7f7065c2b1cd647efbe3e788f9c",
+  "maxDiagnosticsGzipBytes": 262144,
+  "maxDiagnosticsRawBytes": 524288,
+  "maxTelemetryDiagnosticsGzipBytes": 131072,
+  "maxTelemetrySummaryBytes": 16384,
+  "periodDay": "2026-01-15",
+  "reportKind": "daily",
+  "summary": {
+    "appVersion": "v0.0.0-contract",
+    "arch": "amd64",
+    "errorCount": 1,
+    "libraryScale": {
+      "auxDbSizeMBBucket": "1-4GB",
+      "booksBucket": "10k-50k",
+      "dbSizeMBBucket": "100-512MB",
+      "librariesCount": 2,
+      "seriesBucket": "1k-10k"
+    },
+    "os": "linux",
+    "routeLatencyMs": {
+      "cover": {
+        "count": 42,
+        "p50": 8,
+        "p95": 24,
+        "p99": 45
+      },
+      "fts_search": {
+        "count": 12,
+        "p50": 15,
+        "p95": 35,
+        "p99": 50
+      },
+      "page_read": {
+        "count": 120,
+        "p50": 5,
+        "p95": 18,
+        "p99": 32
+      },
+      "scan": {
+        "count": 2,
+        "p50": 420,
+        "p95": 680,
+        "p99": 680
+      },
+      "scrape": {
+        "count": 4,
+        "p50": 180,
+        "p95": 310,
+        "p99": 310
+      },
+      "shelf": {
+        "count": 30,
+        "p50": 11,
+        "p95": 29,
+        "p99": 41
+      }
+    },
+    "runtime": {
+      "dockerOrAndroidHint": "docker",
+      "goVersion": "go1.24.0",
+      "memLimitBucketMB": "2-4GB",
+      "numCPU": 4
+    },
+    "schemaVersion": 1,
+    "sqliteBusyCount": 0,
+    "upgradeWaterfall": {
+      "elapsedMs": 1450,
+      "failed": false,
+      "hasRun": true,
+      "tasks": [
+        {
+          "durationMs": 1450,
+          "name": "main_db_upgrade",
+          "subStage": "completed"
+        }
+      ],
+      "upgrading": false
+    }
+  }
+}

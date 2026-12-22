@@ -1174,6 +1174,73 @@ class ComputeRequiredGatesTests(unittest.TestCase):
                 self.assertTrue(p.is_file(), f"missing runner script {p}")
                 self.assertNotEqual(p.stat().st_mode & 0o111, 0, f"{p} must be executable")
 
+    def test_tests_contracts_triggers_go_race_and_blocks_inheritance(self) -> None:
+        spec = importlib.util.spec_from_file_location("compute_required_gates_mod", GATES_TOOL)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["compute_required_gates_mod"] = mod
+        spec.loader.exec_module(mod)
+
+        # 1. Direct compute_required_gates check on cross-repo contract manifest and golden fixtures
+        for rel in (
+            "tests/contracts/feedback/schema_manifest.json",
+            "tests/contracts/feedback/diagnostics_bundle_meta.golden.json",
+        ):
+            required, reasons = mod.compute_required_gates([rel])
+            self.assertEqual(required, ["fast_ci", "go_race"], f"{rel} must trigger go_race: {required}")
+            self.assertEqual(reasons["go_race"], [rel])
+
+        # 2. Ancestor inheritance MUST NOT reuse parent go_race PASS when child edits tests/contracts/**
+        with tempfile.TemporaryDirectory(prefix="ma-gates-contracts-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            base_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            go_file = repo / "internal" / "feedback" / "service.go"
+            go_file.parent.mkdir(parents=True, exist_ok=True)
+            go_file.write_text("package feedback\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "feat: feedback seed"], cwd=repo)
+            anc_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            gate_attestation.record_attested_receipt(
+                repo,
+                "go_race",
+                "PASS",
+                _valid_go_race_metrics(packages_passed=1),
+                commit=anc_sha,
+                runner="scripts/go-test-race.sh",
+                receipts_dir=receipts,
+            )
+
+            contract_file = repo / "tests" / "contracts" / "feedback" / "schema_manifest.json"
+            contract_file.parent.mkdir(parents=True, exist_ok=True)
+            contract_file.write_text('{"schemaVersion":"1.0"}\n', encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "test: edit contract manifest"], cwd=repo)
+            head_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            cli_out = json.loads(
+                self._run_gates(repo, receipts, ["--base", anc_sha, "--head", head_sha, "--json"]).stdout
+            )
+            self.assertEqual(cli_out["required_gates"], ["fast_ci", "go_race"])
+            self.assertEqual(
+                cli_out["gate_reasons"]["go_race"],
+                ["tests/contracts/feedback/schema_manifest.json"],
+            )
+
+            vr = gate_attestation.verify_receipts_with_details(
+                receipts,
+                head_sha,
+                ["go_race"],
+                repo=repo,
+                base_ref=base_sha,
+            )
+            self.assertFalse(vr["verified"], "editing tests/contracts/** must invalidate ancestor go_race receipt")
+            self.assertEqual(vr["missing_gates"], ["go_race"])
+            self.assertEqual(vr["inherited_gates"], {})
+
 
 class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
     def _run_gates(
