@@ -160,8 +160,10 @@ jobs:
           BROWSER_NAME: ${{ matrix.browser }}
         run: |
           set -euo pipefail
-          python3 -m pip install --no-cache-dir playwright
-          python3 -m playwright install --with-deps "${BROWSER_NAME}"
+          sudo bash scripts/ci/sanitize-ubuntu-apt.sh
+          source scripts/ci/sanitize-ubuntu-apt.sh
+          apt_retry python3 -m pip install --no-cache-dir playwright
+          apt_retry python3 -m playwright install --with-deps "${BROWSER_NAME}"
 
       - name: Run built-in reader & web Playwright E2E suites
         shell: bash

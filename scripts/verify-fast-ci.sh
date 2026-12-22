@@ -9,13 +9,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 NO_RECEIPT=0
-EXPLICIT_RECORD=0
 RECEIPTS_DIR_ARG=""
 
 if [[ "${MA_RECORD_GATE_RECEIPT:-}" == "0" ]]; then
   NO_RECEIPT=1
 elif [[ "${MA_RECORD_GATE_RECEIPT:-}" == "1" ]]; then
-  EXPLICIT_RECORD=1
+  NO_RECEIPT=0
 fi
 
 usage() {
@@ -33,13 +32,11 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --record-receipt)
-      EXPLICIT_RECORD=1
       NO_RECEIPT=0
       shift
       ;;
     --no-receipt)
       NO_RECEIPT=1
-      EXPLICIT_RECORD=0
       shift
       ;;
     --receipts-dir)
@@ -71,7 +68,7 @@ cleanup() {
 trap cleanup EXIT
 
 # INVARIANT(§6.13): sample HEAD before any check starts to prevent TOCTOU commit drift.
-START_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+START_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify 'HEAD^{commit}' 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
 if [[ "${NO_RECEIPT}" -eq 0 && ! "${START_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
   echo "[ERROR] Refusing to run fast_ci with receipt attestation: unable to resolve git HEAD commit SHA." >&2
   exit 1
@@ -148,13 +145,15 @@ if [[ "${node_tests_rc}" -ne 0 ]]; then
 fi
 echo "[PASS] Node test suites"
 
-echo "=== [fast_ci 4/7] Python unit tests (scripts/test_*.py) ==="
+echo "=== [fast_ci 4/7] Python unit tests (scripts/, scripts/ci/, scripts/heavy-verify/) ==="
 py_tests_rc=0
 (
   cd "${REPO_ROOT}" \
     && PYTHONDONTWRITEBYTECODE=1 \
       PYTHONPATH="${REPO_ROOT}/scripts/lib${PYTHONPATH:+:${PYTHONPATH}}" \
-      python3 -m unittest discover -s scripts -p 'test_*.py'
+      python3 -m unittest discover -s scripts -p 'test_*.py' \
+    && { [[ ! -d scripts/ci ]] || PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/ci -p 'test_*.py'; } \
+    && { [[ ! -d scripts/heavy-verify ]] || PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/heavy-verify -p 'test_*.py'; }
 ) || py_tests_rc=$?
 if [[ "${py_tests_rc}" -ne 0 ]]; then
   echo "[FAIL] Python unit tests failed (rc=${py_tests_rc})" >&2
@@ -222,7 +221,7 @@ if ! wt_status="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=nor
   exit 1
 fi
 
-END_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+END_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify 'HEAD^{commit}' 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
 if [[ -z "${START_HEAD_SHA}" || "${END_HEAD_SHA}" != "${START_HEAD_SHA}" ]]; then
   echo "[ERROR] Refusing to attest fast_ci receipt: git HEAD drifted during run (start=${START_HEAD_SHA:-<unknown>}, end=${END_HEAD_SHA:-<unknown>})." >&2
   exit 1

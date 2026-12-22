@@ -261,7 +261,7 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 		// Existing large DB with pending schema migrations runs on an isolated ephemeral
 		// single-connection *sql.DB (physically purged via PRAGMA shrink_memory + Close +
 		// debug.FreeOSMemory) before opening the resident 8-connection Store.db pool.
-		if err := withHeavyTaskDB(context.Background(), path, heavyTaskConnOptions{}, func(migDB *sql.DB) error {
+		if err := withHeavyTaskDB(context.Background(), path, heavyTaskConnOptions{Logger: logger}, func(migDB *sql.DB) error {
 			if _, err := migDB.Exec(schema); err != nil {
 				return fmt.Errorf("apply schema: %w", err)
 			}
@@ -377,7 +377,13 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 		s.StartSearchFTSWorker(opts.FTSStartDelay)
 	}
 	if logger != nil {
-		logger.Info("database ready", "duration_ms", time.Since(openStart).Milliseconds(), "fts_delay_ms", opts.FTSStartDelay.Milliseconds())
+		logger.Info(
+			"database ready",
+			"duration_ms", time.Since(openStart).Milliseconds(),
+			"fts_delay_ms", opts.FTSStartDelay.Milliseconds(),
+			"heavy_cache_budget_mib", (-ComputeHeavySQLiteCacheKB())/1024,
+			"max_map_count", systemMaxMapCount(),
+		)
 	}
 	return s, nil
 }

@@ -766,7 +766,7 @@ class PrePushLayer2HardLocksTests(unittest.TestCase):
                     "cleanup_verified": True,
                     "summary_sha256": "c" * 64,
                     "fuzz_seconds": 180,
-                    "passed_stages": ["go-fuzz:kobo", "soak", "docker", "apk"],
+                    "passed_stages": ["go-fuzz:kobo", "soak", "resource-matrix", "docker", "apk"],
                     "failed_stages": [],
                 },
                 commit=sha_470,

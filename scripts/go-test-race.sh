@@ -8,6 +8,27 @@
 #   scripts/go-test-race.sh ./internal/archive ...    # explicit package list (never attests go_race receipt)
 set -euo pipefail
 
+# Auto-serialize heavy Go -race runs via ma-heavy-lock (or custom MA_HEAVY_LOCK_BIN)
+# when available on PATH; skipped when lock is already held (MA_HEAVY_LOCK_HELD=1),
+# on --help, or on CI/Linux hosts without a heavy compute lock tool. Uses an internal
+# re-entry guard so stub/external wrappers cannot trigger infinite recursion while
+# preserving the lock tool's own MA_HEAVY_LOCK_HELD semantics.
+LOCK_BIN="${MA_HEAVY_LOCK_BIN:-ma-heavy-lock}"
+if [[ "${MA_HEAVY_LOCK_HELD:-0}" != "1" && "${_MA_GO_TEST_RACE_LOCK_WRAPPED:-0}" != "1" && "${1:-}" != "-h" && "${1:-}" != "--help" ]]; then
+  _resolved_lock_bin=""
+  if [[ "${LOCK_BIN}" == */* ]]; then
+    if [[ -x "${LOCK_BIN}" ]]; then
+      _resolved_lock_bin="${LOCK_BIN}"
+    fi
+  else
+    _resolved_lock_bin="$(command -v "${LOCK_BIN}" 2>/dev/null || true)"
+  fi
+  if [[ -n "${_resolved_lock_bin}" ]]; then
+    export _MA_GO_TEST_RACE_LOCK_WRAPPED=1
+    exec "${_resolved_lock_bin}" --label "go-test-race" -- "$0" "$@"
+  fi
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TIMEOUT="${GO_TEST_RACE_TIMEOUT:-15m}"

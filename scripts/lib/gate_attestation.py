@@ -75,12 +75,19 @@ GCP_STAGE_ORDER: tuple[str, ...] = (
     *GCP_GO_FUZZ_SUBSTAGES,
     "cpp-fuzz",
     "soak",
+    "resource-matrix",
     "docker",
     "apk",
 )
 
 GCP_HEAVY_ALL_STAGES: frozenset[str] = frozenset(GCP_STAGE_ORDER)
+GCP_LEGACY_10_STAGES: frozenset[str] = frozenset(s for s in GCP_STAGE_ORDER if s != "resource-matrix")
 GCP_FUZZ_STAGES: frozenset[str] = frozenset((*GCP_GO_FUZZ_SUBSTAGES, "cpp-fuzz"))
+
+REQUIRED_CANARY_BACKUP_TRACKS: tuple[str, ...] = (
+    "adjacent",
+    "cross_era_v470",
+)
 
 NON_INHERITABLE_GATES: frozenset[str] = frozenset({
     "fast_ci",
@@ -328,7 +335,8 @@ GATE_RUNNER_EXTRA_RULES: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# Ordered 10-stage positive blast-radius rules for gcp_arm64_heavy (6 Go fuzz packages + cpp-fuzz + soak + docker + apk).
+# Ordered 11-stage positive blast-radius rules for gcp_arm64_heavy
+# (6 Go fuzz packages + cpp-fuzz + soak + resource-matrix + docker + apk).
 GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
     "go-fuzz:archive": {
         "include": (
@@ -477,6 +485,35 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
             "internal/perfbench/**",
         ),
     },
+    "resource-matrix": {
+        "include": (
+            "cmd/server/**",
+            "cmd/perfseed/**",
+            "internal/app/**",
+            "internal/database/**",
+            "internal/bangumi/**",
+            "internal/extmeta/**",
+            "internal/cache/**",
+            "internal/archive/**",
+            "internal/thumbnail/**",
+            "internal/cjk/**",
+            "internal/httpserver/low_bandwidth*",
+            "internal/httpserver/auth*",
+            "internal/httpserver/maintenance*",
+            "go.mod",
+            "go.sum",
+            "scripts/heavy-verify/resource_matrix_runner.py",
+            "scripts/heavy-verify/run-all.sh",
+        ),
+        "exclude": (
+            "**/*.md",
+            "**/*_test.go",
+            "internal/buildinfo/**",
+            "internal/testutil/**",
+            "internal/testsqlplan/**",
+            "internal/perfbench/**",
+        ),
+    },
     "docker": {
         "include": (
             "Dockerfile*",
@@ -578,7 +615,7 @@ def compute_required_gcp_stages(
 def recommended_gcp_skip_flags(required_stages: Iterable[str]) -> list[str]:
     """Return ordered runner flags (--go-fuzz-packages / --skip-<stage>) for required_stages.
 
-    Empty if no stages are required or if all 10 stages are required.
+    Empty if no stages are required or if all 11 stages are required.
     Transparently expands legacy ``go-fuzz`` to all 6 ``go-fuzz:*`` sub-stages.
     """
     req_set: set[str] = set()
@@ -605,7 +642,7 @@ def recommended_gcp_skip_flags(required_stages: Iterable[str]) -> list[str]:
         flags.append("--skip-go-fuzz")
     elif len(req_go_pkgs) < len(GCP_GO_FUZZ_SUBSTAGES):
         flags.extend(["--go-fuzz-packages", ",".join(req_go_pkgs)])
-    for stage in ("cpp-fuzz", "soak", "docker", "apk"):
+    for stage in ("cpp-fuzz", "soak", "resource-matrix", "docker", "apk"):
         if stage not in req_set:
             flags.append(f"--skip-{stage}")
     return flags
@@ -1666,6 +1703,9 @@ def _extract_gcp_heavy_stage_sets(
         return passed_set, failed_set, skipped_set, errors
 
     # Legacy receipt format (no passed_stages / failed_stages): only valid for PASS.
+    # Pre-v3.4 legacy receipts never executed "resource-matrix", so infer coverage strictly
+    # over the legacy 10 stages (never falsely granting "resource-matrix"), while still
+    # rejecting all-10 or all-11 full-skip lists.
     if status_norm == "PARTIAL":
         errors.append("PARTIAL gcp_arm64_heavy receipt requires non-empty passed_stages")
         return None, None, None, errors
@@ -1674,12 +1714,12 @@ def _extract_gcp_heavy_stage_sets(
     if skip_err is not None or skipped_set is None:
         errors.append(skip_err or "invalid skipped_stages")
         return None, None, None, errors
-    if GCP_HEAVY_ALL_STAGES.issubset(skipped_set):
+    if GCP_HEAVY_ALL_STAGES.issubset(skipped_set) or GCP_LEGACY_10_STAGES.issubset(skipped_set):
         errors.append(
             f"skipped_stages cannot skip all {len(GCP_STAGE_ORDER)} heavy-verify stages "
             f"({', '.join(_canonical_stage_list(GCP_HEAVY_ALL_STAGES))})"
         )
-    passed_set = set(GCP_HEAVY_ALL_STAGES) - skipped_set
+    passed_set = set(GCP_LEGACY_10_STAGES) - skipped_set
     failed_set = set()
     if "fuzz_seconds" in metrics:
         fsec = metrics.get("fuzz_seconds")
@@ -2123,6 +2163,59 @@ def validate_gate_metrics(
             errors.append(
                 f"thumbnail_http_probes_checked must be an exact int >= 2 (got {thp!r})"
             )
+        # Multi-track historical backup upgrade metrics (backward compatible with legacy receipts
+        # that omit tracks_executed / historical_backup_tracks_passed / tracks_detail).
+        if "tracks_detail" in metrics:
+            td = metrics.get("tracks_detail")
+            if not isinstance(td, dict):
+                errors.append(f"tracks_detail must be a JSON object (got {td!r})")
+            else:
+                for t_name, t_info in td.items():
+                    if not isinstance(t_name, str) or not t_name.strip():
+                        errors.append(f"tracks_detail contains invalid track name: {t_name!r}")
+                        break
+                    if not isinstance(t_info, dict):
+                        errors.append(f"tracks_detail[{t_name!r}] must be a JSON object")
+                        break
+                    if t_info.get("passed") is not True:
+                        errors.append(
+                            f"tracks_detail[{t_name!r}].passed must be true (got {t_info.get('passed')!r})"
+                        )
+        has_tracks_fields = (
+            "tracks_executed" in metrics
+            or "historical_backup_tracks_passed" in metrics
+            or "tracks_detail" in metrics
+        )
+        if has_tracks_fields:
+            if metrics.get("historical_backup_tracks_passed") is not True:
+                errors.append(
+                    "historical_backup_tracks_passed must be true when multi-track metrics are present "
+                    f"(got {metrics.get('historical_backup_tracks_passed')!r})"
+                )
+            te = metrics.get("tracks_executed")
+            if (
+                not isinstance(te, list)
+                or len(te) < 1
+                or not all(isinstance(x, str) and bool(x.strip()) for x in te)
+            ):
+                errors.append(
+                    f"tracks_executed must be a non-empty list of strings (got {te!r})"
+                )
+            else:
+                te_set = {x.strip() for x in te}
+                require_both_tracks = (
+                    metrics.get("live_25600_upgraded") is True
+                    or metrics.get("single_track_mode") is not True
+                )
+                if require_both_tracks:
+                    missing_tracks = [
+                        t for t in REQUIRED_CANARY_BACKUP_TRACKS if t not in te_set
+                    ]
+                    if missing_tracks:
+                        errors.append(
+                            "tracks_executed missing required historical backup track(s): "
+                            f"{', '.join(missing_tracks)} (got {sorted(te_set)!r})"
+                        )
 
     else:
         errors.append(f"unknown gate_id: {gate_id!r}")

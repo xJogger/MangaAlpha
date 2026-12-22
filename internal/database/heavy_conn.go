@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -153,6 +154,8 @@ type heavyTaskConnOptions struct {
 	Synchronous string
 	// CacheSizeKB overrides ComputeHeavySQLiteCacheKB() when negative (test hook).
 	CacheSizeKB int
+	// Logger receives structured INFO logs of the dynamic heavy cache configuration when non-nil.
+	Logger *slog.Logger
 	// onTempDB is an internal test observer invoked with the ephemeral *sql.DB.
 	onTempDB func(*sql.DB)
 }
@@ -248,6 +251,14 @@ func withHeavyTaskConn(ctx context.Context, dbPath string, opts heavyTaskConnOpt
 			return fmt.Errorf("configure heavy task sqlite (%s): %w", stmt, err)
 		}
 	}
+	if opts.Logger != nil {
+		opts.Logger.Info(
+			"heavy sqlite task connection configured",
+			"cache_size_kib", -cacheKB,
+			"cache_size_mib", (-cacheKB)/1024,
+			"max_map_count", systemMaxMapCount(),
+		)
+	}
 
 	return fn(conn)
 }
@@ -284,6 +295,15 @@ func withHeavyTaskDB(ctx context.Context, dbPath string, opts heavyTaskConnOptio
 		debug.FreeOSMemory()
 	}()
 
+	if opts.Logger != nil {
+		opts.Logger.Info(
+			"heavy sqlite task connection configured",
+			"cache_size_kib", -cacheKB,
+			"cache_size_mib", (-cacheKB)/1024,
+			"max_map_count", systemMaxMapCount(),
+		)
+	}
+
 	return fn(tempDB)
 }
 
@@ -305,6 +325,9 @@ func (s *Store) withHeavyTaskConn(ctx context.Context, opts heavyTaskConnOptions
 		}
 		defer conn.Close()
 		return fn(conn)
+	}
+	if opts.Logger == nil {
+		opts.Logger = s.logger
 	}
 	heavyTaskConnExecCount.Add(1)
 	return withHeavyTaskConn(ctx, s.path, opts, fn)

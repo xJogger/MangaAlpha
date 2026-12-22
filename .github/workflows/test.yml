@@ -42,6 +42,9 @@ jobs:
           if [[ -d scripts/heavy-verify ]]; then
             PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/heavy-verify -p 'test_*.py' -v
           fi
+          if [[ -d scripts/ci ]]; then
+            PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v
+          fi
           PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts/lib python3 -m unittest discover -s scripts/lib/android_harness/tests -p 'test_*.py' -v
           bash scripts/verify-android-emu-smoke.sh --self-test
           bash scripts/verify-android-real-bubble.sh --self-test
@@ -69,7 +72,10 @@ jobs:
           set -euo pipefail
           CXX="${CXX:-clang++}"
           if ! command -v "${CXX}" >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y clang
+            sudo bash scripts/ci/sanitize-ubuntu-apt.sh
+            source scripts/ci/sanitize-ubuntu-apt.sh
+            apt_retry sudo apt-get update
+            apt_retry sudo apt-get install -y clang
           fi
           SAN_FLAGS=(-std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined)
 

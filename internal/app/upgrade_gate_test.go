@@ -14,10 +14,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +28,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/httpserver"
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
@@ -1470,5 +1474,167 @@ END;
 	}
 	if strings.Contains(diagBody, "/var/private/secret/fake-komga-115.db") {
 		t.Fatalf("exported diagnostics leaked raw path:\n%s", diagBody)
+	}
+}
+
+// TestUpgradeMaintenanceGate_SingleCore_HealthNotStarved verifies that under a
+// single-core GOMAXPROCS(1) scheduler with an active CPU-intensive batched
+// upgrade worker contending on UpgradeMaintenanceGate, concurrent /health and
+// /api/maintenance/status HTTP probes are never starved (every response < 200ms,
+// total test duration < 1s without external files or network).
+func TestUpgradeMaintenanceGate_SingleCore_HealthNotStarved(t *testing.T) {
+	testStart := time.Now()
+	prevProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prevProcs)
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	gate := upgrade.NewGate(logger)
+	gate.BeginUpgrade()
+	gate.RegisterTask("main_db_upgrade", "升级主数据库索引与短 ID")
+
+	srv := httpserver.New(nil, nil, nil, nil, nil, nil, nil, nil, httpserver.RuntimeInfo{}, logger).WithUpgradeGate(gate)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Simulated CPU-intensive batched upgrade loop with cooperative batch yields
+	// and regular UpgradeMaintenanceGate mutex updates.
+	const totalRows int64 = 100000
+	stopWorker := make(chan struct{})
+	workerStarted := make(chan struct{})
+	var workerWG sync.WaitGroup
+	var sink atomic.Uint64
+	workerWG.Add(1)
+	go func() {
+		defer workerWG.Done()
+		var done int64
+		var acc uint64 = 0x9e3779b97f4a7c15
+		startedSent := false
+		for {
+			select {
+			case <-stopWorker:
+				sink.Store(acc)
+				return
+			default:
+			}
+			// Short CPU-bound batch (~0.2-1ms even under -race) followed by gate lock update + yield.
+			for i := 0; i < 4000; i++ {
+				acc ^= acc << 13
+				acc ^= acc >> 7
+				acc ^= acc << 17
+				acc += uint64(i)
+			}
+			done = (done + 1000) % (totalRows - 1000)
+			if done == 0 {
+				done = 1000
+			}
+			gate.UpdateSubStageProgress("main_db_upgrade", "单核分批升级", done, totalRows, "running batched upgrade")
+			if !startedSent {
+				close(workerStarted)
+				startedSent = true
+			}
+			runtime.Gosched()
+		}
+	}()
+
+	<-workerStarted
+
+	const probeCount = 20
+	type probeResult struct {
+		idx      int
+		endpoint string
+		status   int
+		elapsed  time.Duration
+		err      error
+		body     string
+	}
+	results := make([]probeResult, probeCount)
+	client := ts.Client()
+	client.Timeout = 2 * time.Second
+
+	var probeWG sync.WaitGroup
+	probeWG.Add(probeCount)
+	for i := 0; i < probeCount; i++ {
+		ep := "/health"
+		if i%2 == 1 {
+			ep = "/api/maintenance/status"
+		}
+		go func(idx int, endpoint string) {
+			defer probeWG.Done()
+			reqStart := time.Now()
+			resp, err := client.Get(ts.URL + endpoint)
+			elapsed := time.Since(reqStart)
+			if err != nil {
+				results[idx] = probeResult{idx: idx, endpoint: endpoint, elapsed: elapsed, err: err}
+				return
+			}
+			bodyBytes, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				results[idx] = probeResult{idx: idx, endpoint: endpoint, status: resp.StatusCode, elapsed: elapsed, err: readErr}
+				return
+			}
+			results[idx] = probeResult{
+				idx:      idx,
+				endpoint: endpoint,
+				status:   resp.StatusCode,
+				elapsed:  elapsed,
+				body:     string(bodyBytes),
+			}
+		}(i, ep)
+	}
+	probeWG.Wait()
+
+	close(stopWorker)
+	workerWG.Wait()
+
+	var maxLatency time.Duration
+	for _, r := range results {
+		if r.err != nil {
+			t.Fatalf("probe #%d GET %s failed after %v: %v", r.idx, r.endpoint, r.elapsed, r.err)
+		}
+		if r.status != http.StatusOK {
+			t.Fatalf("probe #%d GET %s status = %d, want 200 (body=%s)", r.idx, r.endpoint, r.status, r.body)
+		}
+		if r.elapsed >= 200*time.Millisecond {
+			t.Fatalf("probe #%d GET %s starved on single core: latency=%v >= 200ms", r.idx, r.endpoint, r.elapsed)
+		}
+		if r.elapsed > maxLatency {
+			maxLatency = r.elapsed
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(r.body), &payload); err != nil {
+			t.Fatalf("probe #%d GET %s invalid JSON (%v): %s", r.idx, r.endpoint, err, r.body)
+		}
+		if payload["status"] != "ok" || payload["upgrading"] != true || payload["failed"] != false {
+			t.Fatalf("probe #%d GET %s unexpected payload: %+v", r.idx, r.endpoint, payload)
+		}
+	}
+
+	// Transition gate to Ready and verify /health flips cleanly within latency budget.
+	gate.FinishTask("main_db_upgrade", nil)
+	gate.MarkReady()
+	postStart := time.Now()
+	postResp, err := client.Get(ts.URL + "/health")
+	postElapsed := time.Since(postStart)
+	if err != nil {
+		t.Fatalf("post-ready GET /health failed: %v", err)
+	}
+	var postPayload map[string]any
+	if err := json.NewDecoder(postResp.Body).Decode(&postPayload); err != nil {
+		_ = postResp.Body.Close()
+		t.Fatalf("decode post-ready /health: %v", err)
+	}
+	_ = postResp.Body.Close()
+	if postResp.StatusCode != http.StatusOK || postPayload["status"] != "ok" || postPayload["upgrading"] != false {
+		t.Fatalf("post-ready /health = (status=%d, payload=%+v), want 200 upgrading=false", postResp.StatusCode, postPayload)
+	}
+	if postElapsed >= 200*time.Millisecond {
+		t.Fatalf("post-ready GET /health latency = %v >= 200ms", postElapsed)
+	}
+
+	totalElapsed := time.Since(testStart)
+	t.Logf("single-core 20 concurrent probes completed: max_probe_latency=%v total=%v", maxLatency, totalElapsed)
+	if totalElapsed >= time.Second {
+		t.Fatalf("single-core test exceeded 1.0s budget: %v", totalElapsed)
 	}
 }

@@ -22,7 +22,10 @@ This directory provides self-contained, zero-secret heavy verification suites de
        3. Exact zero-drift match for `global_stats_rollup` and `cache_stats_rollup` vs base tables
        4. `0` non-terminal rows (`queued` / `running` / `retrying` / `waiting_scan`) in `external_ingest_logs`
 
-3. **4C — Native ARM64 Docker Production Image & Redroid Release APK Smoke**
+3. **2b — 4-Profile Kernel-Isolated Resource Matrix (`resource_matrix_runner.py`)**
+   - Seeds once via `cmd/perfseed --with-legacy-aux-dbs --legacy-upgrade-pending`, clones per profile with `cp -a --reflink=auto`, and executes 4 sequential Linux `cgroup v2` (`systemd-run --scope`) + `taskset` + `sysctl` profiles (`p1_1c_768m`, `p2_8c_1g`, `p3_2c_4g`, `p4_8c_highmem_vma`) with single-core anti-starvation P99 probes, OOM/RSS enforcement, `PRAGMA shrink_memory` drop audit, and temporary `vm.max_map_count=16384` fault injection.
+
+4. **4C — Native ARM64 Docker Production Image & Redroid Release APK Smoke**
    - `arm64_prod_and_apk.sh`:
      - Builds and runs the repository `Dockerfile`, verifying non-root execution, `/health`, `/setup`, local library scan with zero implicit unpacking, page listing/image read, and zero container panics.
      - On `aarch64` hosts when `--apk-dir` is provided, launches `redroid/redroid:14.0.0_64only-latest`, verifies `ro.product.cpu.abi == arm64-v8a`, installs and launches `mangaalpha-arm64.apk` and/or `mangaalpha-eink.apk`, checks process liveness and `logcat` for zero fatal crashes / `UnsatisfiedLinkError`, and validates `screencap -p` PNG integrity.
@@ -59,7 +62,8 @@ Stage 1 (`4A`) supports fine-grained fuzz toggles in addition to `--skip-fuzz` (
 
 - `--skip-go-fuzz`: skips only `4A_go_fuzz` while still running `4A_cpp_libfuzzer`
 - `--skip-cpp-fuzz`: skips only `4A_cpp_libfuzzer` while still running `4A_go_fuzz`
-- `--only-cpp-fuzz`: runs only `4A_cpp_libfuzzer` (shorthand for `--skip-go-fuzz --skip-soak --skip-docker --skip-apk`)
+- `--skip-resource-matrix`: skips Stage 2b (`resource_matrix_runner.py`)
+- `--only-cpp-fuzz`: runs only `4A_cpp_libfuzzer` (shorthand for `--skip-go-fuzz --skip-soak --skip-resource-matrix --skip-docker --skip-apk`)
 
 ```bash
 # Run only C++17 libFuzzer + ASan + UBSan (e.g. after JNI/model-only changes)
@@ -113,5 +117,6 @@ clang++ -std=c++17 -O1 -g -fsanitize=fuzzer,address,undefined \
 
 - `HEAVY_VERIFY_REPORT.md` & `heavy-verify.json`: Aggregated multi-stage report
 - `soak/soak-chaos-report.md` & `soak/soak-chaos-report.json`: Latency percentiles, RSS/FD telemetry, WebDAV Range stats, and SQLite audit results
+- `resource-matrix/resource-matrix.md` & `resource-matrix/resource-matrix.json`: 4-profile cgroup/CPU/VMA stress matrix timings, P99 probes, OOM/RSS/shrink telemetry
 - `arm64/arm64-prod-apk-report.json`: Docker production E2E & Redroid APK verification results + PNG screenshots
 - `crashes/`: Any Go or C++ crash reproducer artifacts captured during fuzzing

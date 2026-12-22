@@ -397,8 +397,10 @@ jobs:
       - name: Install Playwright Chromium
         if: steps.params.outputs.should_run == 'true' && steps.params.outputs.run_e2e == 'true'
         run: |
-          python3 -m pip install --no-cache-dir playwright
-          python3 -m playwright install --with-deps chromium
+          sudo bash scripts/ci/sanitize-ubuntu-apt.sh
+          source scripts/ci/sanitize-ubuntu-apt.sh
+          apt_retry python3 -m pip install --no-cache-dir playwright
+          apt_retry python3 -m playwright install --with-deps chromium
 
       - name: Layer 3 - Playwright Chromium LAN/WAN benchmark
         if: steps.params.outputs.should_run == 'true' && steps.params.outputs.run_e2e == 'true'

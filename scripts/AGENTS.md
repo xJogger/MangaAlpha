@@ -7,7 +7,7 @@
 - `git-hooks/pre-push` / `privacy-history-scan.py`：双层 Git 预推钩子与全历史零豁免隐私/密钥扫描。
 - `compute-required-gates.py` / `lib/gate_attestation.py`：变更爆炸半径计算与 Schema v2 HMAC 门禁回执签验。
 - `verify-fast-ci.sh` / `go-test-race.sh` / `verify-web-e2e-dual.sh` / `verify-android-kvm-matrix.sh` / `verify-real-bubble-suite.sh` / `heavy-verify/run-all.sh`：权威验证运行器。
-- `heavy-verify/go_fuzz_runner.sh` / `heavy-verify/cpp_fuzz_runner.sh`：解耦的 Go/C++17 fuzz 独立子阶段运行器（支持拉云机前本地 3s 预检）。
+- `heavy-verify/go_fuzz_runner.sh` / `heavy-verify/cpp_fuzz_runner.sh` / `heavy-verify/resource_matrix_runner.py`：解耦的 Go/C++17 fuzz 与 4 档 cgroup/cpuset/VMA 资源矩阵运行器。
 - `manage-invariant-seals.py` / `invariants-gate.test.cjs`：分片 `pass` 印章管理与前端/跨层门禁测试。
 
 ## 硬边界（5 条）

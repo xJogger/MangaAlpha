@@ -803,11 +803,12 @@ class ComputeRequiredGatesTests(unittest.TestCase):
                     "--go-fuzz-packages",
                     "archive,extmeta,natsort,kobo,cd2watch",
                     "--skip-cpp-fuzz",
+                    "--skip-resource-matrix",
                     "--skip-apk",
                 ],
             )
 
-            # 3. internal/database production code -> go-fuzz:kobo + soak + docker (kobo fuzz directly imports internal/database)
+            # 3. internal/database production code -> go-fuzz:kobo + soak + resource-matrix + docker
             c_db = commit_files(["internal/database/store.go"], "fix: db tx")
             r_db = json.loads(
                 self._run_gates(repo, receipts, ["--base", c_go, "--head", c_db, "--tag", "v4.5.2", "--json"]).stdout
@@ -816,7 +817,7 @@ class ComputeRequiredGatesTests(unittest.TestCase):
                 r_db["required_gates"],
                 ["fast_ci", "go_race", "gcp_arm64_heavy", "local_real_upgrade_canary"],
             )
-            self.assertEqual(r_db["required_gcp_stages"], ["go-fuzz:kobo", "soak", "docker"])
+            self.assertEqual(r_db["required_gcp_stages"], ["go-fuzz:kobo", "soak", "resource-matrix", "docker"])
             self.assertEqual(
                 r_db["recommended_gcp_skip_flags"],
                 ["--go-fuzz-packages", "kobo", "--skip-cpp-fuzz", "--skip-apk"],
@@ -826,7 +827,7 @@ class ComputeRequiredGatesTests(unittest.TestCase):
                 "run-release-heavy-verify.sh --go-fuzz-packages kobo --skip-cpp-fuzz --skip-apk",
             )
 
-            # 3b. internal/bangumi/** -> go-fuzz:extmeta + soak + docker (extmeta fuzz directly imports internal/bangumi)
+            # 3b. internal/bangumi/** -> go-fuzz:extmeta + soak + resource-matrix + docker
             c_bgm = commit_files(["internal/bangumi/archive_index.go"], "fix: bangumi archive index")
             r_bgm = json.loads(
                 self._run_gates(repo, receipts, ["--base", c_db, "--head", c_bgm, "--tag", "v4.5.2", "--json"]).stdout
@@ -835,9 +836,9 @@ class ComputeRequiredGatesTests(unittest.TestCase):
                 r_bgm["required_gates"],
                 ["fast_ci", "go_race", "gcp_arm64_heavy", "local_real_upgrade_canary"],
             )
-            self.assertEqual(r_bgm["required_gcp_stages"], ["go-fuzz:extmeta", "soak", "docker"])
+            self.assertEqual(r_bgm["required_gcp_stages"], ["go-fuzz:extmeta", "soak", "resource-matrix", "docker"])
 
-            # 3c. Non-fuzz internal package (internal/scanner) -> soak + docker only (skips all go-fuzz)
+            # 3c. Non-fuzz internal package (internal/scanner) -> soak + docker only (skips all go-fuzz & resource-matrix)
             c_scan = commit_files(["internal/scanner/manager.go"], "fix: scanner")
             r_scan = json.loads(
                 self._run_gates(repo, receipts, ["--base", c_bgm, "--head", c_scan, "--tag", "v4.5.2", "--json"]).stdout
@@ -845,11 +846,11 @@ class ComputeRequiredGatesTests(unittest.TestCase):
             self.assertEqual(r_scan["required_gcp_stages"], ["soak", "docker"])
             self.assertEqual(
                 r_scan["recommended_gcp_skip_flags"],
-                ["--skip-go-fuzz", "--skip-cpp-fuzz", "--skip-apk"],
+                ["--skip-go-fuzz", "--skip-cpp-fuzz", "--skip-resource-matrix", "--skip-apk"],
             )
             self.assertEqual(
                 r_scan["gate_commands"]["gcp_arm64_heavy"],
-                "run-release-heavy-verify.sh --skip-go-fuzz --skip-cpp-fuzz --skip-apk",
+                "run-release-heavy-verify.sh --skip-go-fuzz --skip-cpp-fuzz --skip-resource-matrix --skip-apk",
             )
 
             # 4. Bubble JNI + WASM + host changes -> cpp_fuzz_60s, web_e2e_dual, real_bubble_5a, android_kvm_smoke, gcp_arm64_heavy (cpp-fuzz, apk), canary
@@ -1661,7 +1662,7 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                 self.assertFalse(ok, f"expected conflict for {rel} ({tag_val}) with skipped={skipped}")
                 self.assertIn(expect_token, reasons["gcp_arm64_heavy"])
 
-            # 2b. Skipping all 10 stages is ALWAYS rejected both at record-time and verify-time (even on docs-only change)!
+            # 2b. Skipping all 10 legacy or all 11 stages is ALWAYS rejected both at record-time and verify-time!
             c_all_skip = commit_rel("docs/ALL_SKIP.md")
             for full_skip in (
                 ["go-fuzz", "cpp-fuzz", "soak", "docker", "apk"],
@@ -1686,9 +1687,9 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                 ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(
                     receipts, c_all_skip, ["gcp_arm64_heavy"], repo=repo, changed_files=["docs/ALL_SKIP.md"], tag="v4.5.3"
                 )
-                self.assertFalse(ok, f"expected all-10-stages skip reject for {full_skip}")
+                self.assertFalse(ok, f"expected all-stages skip reject for {full_skip}")
                 self.assertEqual(failed, ["gcp_arm64_heavy"])
-                self.assertIn("all 10", reasons["gcp_arm64_heavy"])
+                self.assertIn(f"all {len(gate_attestation.GCP_STAGE_ORDER)}", reasons["gcp_arm64_heavy"])
 
             # 2c. Nested non-root docker-compose.yml and docker/*.md do NOT trigger docker stage conflict
             for safe_rel in ("docs/examples/docker-compose.yml", "docker/DOCKERHUB_README.md"):
@@ -1699,21 +1700,36 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                 )
                 self.assertTrue(ok, f"unexpected rejection for {safe_rel}: {reasons}")
 
-            # 3. Allowed skips: non-fuzz Go change (internal/scanner) requires soak+docker, may skip go-fuzz/cpp-fuzz/apk (even on v4.6.0!);
-            #    while internal/bangumi/parser.go now requires go-fuzz:extmeta + soak + docker!
+            # 3. Allowed skips: non-fuzz Go change (internal/scanner) requires soak+docker, may skip go-fuzz/cpp-fuzz/resource-matrix/apk;
+            #    while internal/bangumi/parser.go requires go-fuzz:extmeta + soak + resource-matrix + docker!
             c_scan = commit_rel("internal/scanner/manager.go")
-            attest_heavy(c_scan, ["go-fuzz", "cpp-fuzz", "apk"])
+            attest_heavy(c_scan, ["go-fuzz", "cpp-fuzz", "resource-matrix", "apk"])
             for tag_val in ("v4.5.3", "v4.6.0"):
                 ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(
                     receipts, c_scan, ["gcp_arm64_heavy"], repo=repo, changed_files=["internal/scanner/manager.go"], tag=tag_val
                 )
                 self.assertTrue(ok, f"unexpected rejection on {tag_val}: {reasons}")
             c_bgm = commit_rel("internal/bangumi/parser.go")
-            attest_heavy(c_bgm, ["go-fuzz:archive", "go-fuzz:natsort", "go-fuzz:kobo", "go-fuzz:cd2watch", "go-fuzz:cjk", "cpp-fuzz", "apk"])
+            gate_attestation.record_attested_receipt(
+                repo,
+                "gcp_arm64_heavy",
+                "PASS",
+                {
+                    "remote_exit_code": 0,
+                    "cleanup_verified": True,
+                    "summary_sha256": "a" * 64,
+                    "fuzz_seconds": 180,
+                    "passed_stages": ["go-fuzz:extmeta", "soak", "resource-matrix", "docker"],
+                    "failed_stages": [],
+                },
+                commit=c_bgm,
+                runner="run-release-heavy-verify.sh",
+                receipts_dir=receipts,
+            )
             ok_bgm, _, _, _, reasons_bgm, _ = gate_attestation.verify_receipts(
                 receipts, c_bgm, ["gcp_arm64_heavy"], repo=repo, changed_files=["internal/bangumi/parser.go"], tag="v4.6.0"
             )
-            self.assertTrue(ok_bgm, f"unexpected rejection for bangumi with go-fuzz:extmeta covered: {reasons_bgm}")
+            self.assertTrue(ok_bgm, f"unexpected rejection for bangumi with go-fuzz:extmeta + resource-matrix covered: {reasons_bgm}")
 
             # 4. Bad remote_exit_code / cleanup_verified / summary_sha256 -> REJECTED at record-time AND verify-time
             for bad_extra in (
@@ -3429,29 +3445,30 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             (["android/app/src/main/jni/tests/host_bubble_detector_test.cpp"], []),
             (["android/app/src/main/jni/tests/host_filter_golden_test.cpp"], []),
             (["custom/jni/tests/test_unit.cpp"], []),
-            # soak-only
-            (["cmd/perfseed/main.go"], ["soak"]),
+            # soak / resource-matrix routing
+            (["cmd/perfseed/main.go"], ["soak", "resource-matrix"]),
             (["scripts/heavy-verify/soak_and_chaos.py"], ["soak"]),
-            # Direct fuzz dependencies closed in Review-Pub-WP34:
-            # - internal/bangumi/** -> go-fuzz:extmeta (+ soak + docker), excluding *_test.go
-            (["internal/bangumi/magazine.go"], ["go-fuzz:extmeta", "soak", "docker"]),
+            (["scripts/heavy-verify/resource_matrix_runner.py"], ["resource-matrix"]),
+            # Direct fuzz dependencies + resource-matrix:
+            # - internal/bangumi/** -> go-fuzz:extmeta (+ soak + resource-matrix + docker), excluding *_test.go
+            (["internal/bangumi/magazine.go"], ["go-fuzz:extmeta", "soak", "resource-matrix", "docker"]),
             (["internal/bangumi/magazine_test.go"], []),
             # - internal/httpserver/{kobo*,server,auth*}.go, internal/database/**, internal/cache/**, internal/id/** -> go-fuzz:kobo
             (["internal/httpserver/kobo.go"], ["go-fuzz:kobo", "soak", "docker"]),
             (["internal/httpserver/kobo_sync.go"], ["go-fuzz:kobo", "soak", "docker"]),
             (["internal/httpserver/server.go"], ["go-fuzz:kobo", "soak", "docker"]),
-            (["internal/httpserver/auth_middleware.go"], ["go-fuzz:kobo", "soak", "docker"]),
+            (["internal/httpserver/auth_middleware.go"], ["go-fuzz:kobo", "soak", "resource-matrix", "docker"]),
             (["internal/httpserver/kobo_test.go", "internal/httpserver/auth_test.go"], []),
             (["internal/httpserver/static/ui/src/00-core.js"], []),
-            (["internal/database/kobo.go"], ["go-fuzz:kobo", "soak", "docker"]),
-            (["internal/database/store.go"], ["go-fuzz:kobo", "soak", "docker"]),
-            (["internal/database/models.go"], ["go-fuzz:archive", "go-fuzz:kobo", "soak", "docker"]),
-            (["internal/cache/cache.go"], ["go-fuzz:kobo", "soak", "docker"]),
+            (["internal/database/kobo.go"], ["go-fuzz:kobo", "soak", "resource-matrix", "docker"]),
+            (["internal/database/store.go"], ["go-fuzz:kobo", "soak", "resource-matrix", "docker"]),
+            (["internal/database/models.go"], ["go-fuzz:archive", "go-fuzz:kobo", "soak", "resource-matrix", "docker"]),
+            (["internal/cache/cache.go"], ["go-fuzz:kobo", "soak", "resource-matrix", "docker"]),
             (["internal/cache/cache_test.go"], []),
             (["internal/id/tsid.go"], ["go-fuzz:kobo", "soak", "docker"]),
             (["internal/id/tsid_test.go"], []),
-            # soak + docker only
-            (["cmd/server/main.go"], ["soak", "docker"]),
+            # soak + resource-matrix + docker vs soak + docker only
+            (["cmd/server/main.go"], ["soak", "resource-matrix", "docker"]),
             (["internal/scanner/manager.go"], ["soak", "docker"]),
             # docker-only
             (["Dockerfile"], ["docker"]),
@@ -3473,10 +3490,10 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             (["models/micro.mabm"], ["apk"]),
             (["scripts/lib/android_harness/smoke_runner.py"], ["apk"]),
             (["scripts/verify-android-emu-smoke.sh"], ["apk"]),
-            # go.mod / go.sum -> all 6 go-fuzz:* + soak + docker + apk (not cpp-fuzz)
-            (["go.mod"], [*gate_attestation.GCP_GO_FUZZ_SUBSTAGES, "soak", "docker", "apk"]),
-            (["go.sum"], [*gate_attestation.GCP_GO_FUZZ_SUBSTAGES, "soak", "docker", "apk"]),
-            # run-all.sh -> all 10 stages
+            # go.mod / go.sum -> all 6 go-fuzz:* + soak + resource-matrix + docker + apk (not cpp-fuzz)
+            (["go.mod"], [*gate_attestation.GCP_GO_FUZZ_SUBSTAGES, "soak", "resource-matrix", "docker", "apk"]),
+            (["go.sum"], [*gate_attestation.GCP_GO_FUZZ_SUBSTAGES, "soak", "resource-matrix", "docker", "apk"]),
+            # run-all.sh -> all 11 stages
             (["scripts/heavy-verify/run-all.sh"], list(gate_attestation.GCP_STAGE_ORDER)),
         ]
         for files, expected_stages in cases:
@@ -3510,7 +3527,7 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             self.assertNotIn("gcp_arm64_heavy", r_rc["required_gates"])
             self.assertEqual(r_rc["required_gcp_stages"], [])
 
-            # --include-release-gates without --tag -> enables gcp_arm64_heavy + canary with exact soak stage!
+            # --include-release-gates without --tag -> enables gcp_arm64_heavy + canary with soak + resource-matrix!
             r_pre = json.loads(
                 self._run_gates(
                     repo, receipts, ["--base", base, "--head", c1, "--include-release-gates", "--json"]
@@ -3520,7 +3537,7 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
                 r_pre["required_gates"],
                 ["fast_ci", "go_race", "gcp_arm64_heavy", "local_real_upgrade_canary"],
             )
-            self.assertEqual(r_pre["required_gcp_stages"], ["soak"])
+            self.assertEqual(r_pre["required_gcp_stages"], ["soak", "resource-matrix"])
             self.assertEqual(
                 r_pre["recommended_gcp_skip_flags"],
                 ["--skip-go-fuzz", "--skip-cpp-fuzz", "--skip-docker", "--skip-apk"],
@@ -3610,7 +3627,7 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             d_p1 = json.loads(r_p1.stdout)
             self.assertEqual(d_p1["resolved_base"], "v4.6.0")
             self.assertIn("internal/database/x.go", d_p1["changed_files"])
-            self.assertEqual(d_p1["required_gcp_stages"], ["go-fuzz:kobo", "soak", "docker"])
+            self.assertEqual(d_p1["required_gcp_stages"], ["go-fuzz:kobo", "soak", "resource-matrix", "docker"])
 
             # Without --tag (pre-tag check via MA_GITHUB_RELEASES_FILE) -> picks highest published (v4.6.0 if v4.7.1 not published)
             rel_file = root / "releases.json"
@@ -3849,7 +3866,11 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
                         "remote_exit_code": 0,
                         "cleanup_verified": True,
                         "summary_sha256": "a" * 64,
-                        "skipped_stages": list(gcp_skipped or []),
+                        "fuzz_seconds": 180,
+                        "passed_stages": [
+                            s for s in gate_attestation.GCP_STAGE_ORDER if s not in set(gcp_skipped or [])
+                        ],
+                        "failed_stages": [],
                     },
                     commit=sha,
                     receipts_dir=receipts,
@@ -3882,7 +3903,14 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
                 self.assertEqual(d_c1["inherited_gates"][g], anc0)
             self.assertEqual(
                 d_c1["inherited_gates"]["gcp_arm64_heavy"],
-                {"go-fuzz:kobo": anc0, "cpp-fuzz": anc0, "soak": anc0, "docker": anc0, "apk": anc0},
+                {
+                    "go-fuzz:kobo": anc0,
+                    "cpp-fuzz": anc0,
+                    "soak": anc0,
+                    "resource-matrix": anc0,
+                    "docker": anc0,
+                    "apk": anc0,
+                },
             )
 
             # Attest ONLY fast_ci + canary on c_docs -> full PASS!
@@ -3898,7 +3926,7 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             self.assertEqual(res_c1_ok.returncode, 0, res_c1_ok.stdout + res_c1_ok.stderr)
             self.assertTrue(json.loads(res_c1_ok.stdout)["verified"])
 
-            # Case 3 (Negative): Touching Go code invalidates go_race + soak/docker, while untouched android/bubble/cpp inherit!
+            # Case 3 (Negative): Touching Go code invalidates go_race + soak/resource-matrix/docker, while untouched android/bubble/cpp inherit!
             c_go_edit = commit_files({"internal/database/store.go": "package database // edit\n"}, "fix: db")
             vr_c3 = gate_attestation.verify_receipts_with_details(
                 receipts,
@@ -3915,7 +3943,7 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             )
             self.assertFalse(vr_c3["verified"])
             self.assertEqual(vr_c3["missing_gates"], ["go_race", "gcp_arm64_heavy"])
-            self.assertEqual(vr_c3["missing_gcp_stages"], ["go-fuzz:kobo", "soak", "docker"])
+            self.assertEqual(vr_c3["missing_gcp_stages"], ["go-fuzz:kobo", "soak", "resource-matrix", "docker"])
             self.assertEqual(vr_c3["inherited_gates"]["android_kvm_smoke"], anc0)
             self.assertEqual(vr_c3["inherited_gates"]["real_bubble_5a"], anc0)
             self.assertEqual(vr_c3["inherited_gates"]["gcp_arm64_heavy"], {"cpp-fuzz": anc0, "apk": anc0})
@@ -3972,7 +4000,7 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             self.assertFalse(vr_mask["verified"])
             self.assertEqual(vr_mask["failed_gates"], ["go_race", "real_bubble_5a", "gcp_arm64_heavy"])
             self.assertEqual(vr_mask["inherited_gates"], {})
-            self.assertEqual(vr_mask["missing_gcp_stages"], ["go-fuzz:kobo", "soak", "docker"])
+            self.assertEqual(vr_mask["missing_gcp_stages"], ["go-fuzz:kobo", "soak", "resource-matrix", "docker"])
 
             # Tampered HMAC on head go_race also triggers Anti-Masking Guard
             mask_rfile = receipts / f"{c_mask}.json"
@@ -4037,7 +4065,7 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
                     "cleanup_verified": True,
                     "summary_sha256": "2" * 64,
                     "fuzz_seconds": 180,
-                    "passed_stages": ["go-fuzz:kobo", "soak", "docker"],
+                    "passed_stages": ["go-fuzz:kobo", "soak", "resource-matrix", "docker"],
                     "failed_stages": [],
                 },
                 commit=c_db_anc,
@@ -4056,10 +4084,16 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             self.assertEqual(vr_comp["missing_gcp_stages"], [])
             self.assertEqual(
                 vr_comp["inherited_gates"]["gcp_arm64_heavy"],
-                {"go-fuzz:kobo": c_db_anc, "soak": c_db_anc, "docker": c_db_anc, "apk": c_apk_anc},
+                {
+                    "go-fuzz:kobo": c_db_anc,
+                    "soak": c_db_anc,
+                    "resource-matrix": c_db_anc,
+                    "docker": c_db_anc,
+                    "apk": c_apk_anc,
+                },
             )
 
-            # Now edit Android again -> apk invalidated while go-fuzz:kobo+soak+docker remain inherited from c_db_anc!
+            # Now edit Android again -> apk invalidated while go-fuzz:kobo+soak+resource-matrix+docker remain inherited from c_db_anc!
             c_comp_apk2 = commit_files({"android/app/src/main/Comp.kt": "class Comp2\n"}, "fix: android comp2")
             r_partial_gcp = self._run_gates(
                 repo,
@@ -4071,13 +4105,13 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             self.assertEqual(d_partial["missing_gcp_stages"], ["apk"])
             self.assertEqual(
                 d_partial["inherited_gates"]["gcp_arm64_heavy"],
-                {"go-fuzz:kobo": c_db_anc, "soak": c_db_anc, "docker": c_db_anc},
+                {"go-fuzz:kobo": c_db_anc, "soak": c_db_anc, "resource-matrix": c_db_anc, "docker": c_db_anc},
             )
             self.assertEqual(
                 d_partial["gate_commands"]["gcp_arm64_heavy"],
-                "run-release-heavy-verify.sh --skip-go-fuzz --skip-cpp-fuzz --skip-soak --skip-docker",
+                "run-release-heavy-verify.sh --skip-go-fuzz --skip-cpp-fuzz --skip-soak --skip-resource-matrix --skip-docker",
             )
-            # Run ONLY apk on c_comp_apk2 -> combines head(apk) + c_db_anc(go-fuzz:kobo, soak, docker) -> PASS!
+            # Run ONLY apk on c_comp_apk2 -> combines head(apk) + c_db_anc(go-fuzz:kobo, soak, resource-matrix, docker) -> PASS!
             gate_attestation.record_attested_receipt(
                 repo,
                 "gcp_arm64_heavy",
@@ -4086,7 +4120,7 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
                     "remote_exit_code": 0,
                     "cleanup_verified": True,
                     "summary_sha256": "3" * 64,
-                    "skipped_stages": ["go-fuzz", "cpp-fuzz", "soak", "docker"],
+                    "skipped_stages": ["go-fuzz", "cpp-fuzz", "soak", "resource-matrix", "docker"],
                 },
                 commit=c_comp_apk2,
                 receipts_dir=receipts,
@@ -4103,7 +4137,7 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             self.assertEqual(vr_combined["missing_gcp_stages"], [])
             self.assertEqual(
                 vr_combined["inherited_gates"]["gcp_arm64_heavy"],
-                {"go-fuzz:kobo": c_db_anc, "soak": c_db_anc, "docker": c_db_anc},
+                {"go-fuzz:kobo": c_db_anc, "soak": c_db_anc, "resource-matrix": c_db_anc, "docker": c_db_anc},
             )
 
             # Case 8 (Boundary — 20-commit cap without base_ref vs 50-commit cap with base_ref, including base itself):
@@ -4171,7 +4205,7 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             self.assertEqual(vr_v1_head["missing_gates"], [])
             self.assertEqual(vr_v1_head["inherited_gates"], {})
             self.assertIn("schema_version", vr_v1_head["invalid_reasons"]["go_race"])
-            self.assertEqual(vr_v1_head["missing_gcp_stages"], ["go-fuzz:kobo", "soak", "docker"])
+            self.assertEqual(vr_v1_head["missing_gcp_stages"], ["go-fuzz:kobo", "soak", "resource-matrix", "docker"])
 
             _run(["git", "checkout", "-q", anc0], cwd=repo)
             c_bad_tree_head = commit_files({"docs/bad_tree.md": "bad tree\n"}, "docs: bad tree head receipt")
@@ -4230,7 +4264,7 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             self.assertFalse(vr_11a["verified"])
             self.assertEqual(vr_11a["missing_gates"], ["go_race", "gcp_arm64_heavy"])
             self.assertEqual(vr_11a["inherited_gates"], {})
-            self.assertEqual(vr_11a["missing_gcp_stages"], ["go-fuzz:kobo", "soak", "docker"])
+            self.assertEqual(vr_11a["missing_gcp_stages"], ["go-fuzz:kobo", "soak", "resource-matrix", "docker"])
 
             # 11b: A2 has PARTIAL real_bubble_5a -> A3 must NOT inherit real_bubble_5a from A1 (anc0),
             # while unrelated absent gate go_race on valid A2 receipt MAY still inherit from A1!
@@ -4348,25 +4382,25 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
             (
                 ["internal/cjk/cjk_unicode_test.go", "internal/cd2watch/proto_fuzz_test.go"],
                 ["go-fuzz:cd2watch", "go-fuzz:cjk"],
-                ["--go-fuzz-packages", "cd2watch,cjk", "--skip-cpp-fuzz", "--skip-soak", "--skip-docker", "--skip-apk"],
+                ["--go-fuzz-packages", "cd2watch,cjk", "--skip-cpp-fuzz", "--skip-soak", "--skip-resource-matrix", "--skip-docker", "--skip-apk"],
             ),
             (
                 ["internal/archive/fuzz_test.go"],
                 ["go-fuzz:archive"],
-                ["--go-fuzz-packages", "archive", "--skip-cpp-fuzz", "--skip-soak", "--skip-docker", "--skip-apk"],
+                ["--go-fuzz-packages", "archive", "--skip-cpp-fuzz", "--skip-soak", "--skip-resource-matrix", "--skip-docker", "--skip-apk"],
             ),
             (
                 ["internal/natsort/fuzz_test.go"],
                 ["go-fuzz:natsort"],
-                ["--go-fuzz-packages", "natsort", "--skip-cpp-fuzz", "--skip-soak", "--skip-docker", "--skip-apk"],
+                ["--go-fuzz-packages", "natsort", "--skip-cpp-fuzz", "--skip-soak", "--skip-resource-matrix", "--skip-docker", "--skip-apk"],
             ),
-            # Production code in internal/archive triggers ONLY go-fuzz:archive + go-fuzz:kobo among go-fuzz
+            # Production code in internal/archive triggers go-fuzz:archive + go-fuzz:kobo + soak + resource-matrix + docker
             (
                 ["internal/archive/zip.go"],
-                ["go-fuzz:archive", "go-fuzz:kobo", "soak", "docker"],
+                ["go-fuzz:archive", "go-fuzz:kobo", "soak", "resource-matrix", "docker"],
                 ["--go-fuzz-packages", "archive,kobo", "--skip-cpp-fuzz", "--skip-apk"],
             ),
-            # Production code in internal/cjk triggers 5 go-fuzz:* (NOT natsort) + soak + docker
+            # Production code in internal/cjk triggers 5 go-fuzz:* (NOT natsort) + soak + resource-matrix + docker
             (
                 ["internal/cjk/cjk.go"],
                 [
@@ -4376,6 +4410,7 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
                     "go-fuzz:cd2watch",
                     "go-fuzz:cjk",
                     "soak",
+                    "resource-matrix",
                     "docker",
                 ],
                 ["--go-fuzz-packages", "archive,extmeta,kobo,cd2watch,cjk", "--skip-cpp-fuzz", "--skip-apk"],
@@ -4384,22 +4419,27 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
             (
                 ["scripts/heavy-verify/go_fuzz_runner.sh"],
                 list(gate_attestation.GCP_GO_FUZZ_SUBSTAGES),
-                ["--skip-cpp-fuzz", "--skip-soak", "--skip-docker", "--skip-apk"],
+                ["--skip-cpp-fuzz", "--skip-soak", "--skip-resource-matrix", "--skip-docker", "--skip-apk"],
             ),
             (
                 ["scripts/heavy-verify/cpp_fuzz_runner.sh"],
                 ["cpp-fuzz"],
-                ["--skip-go-fuzz", "--skip-soak", "--skip-docker", "--skip-apk"],
+                ["--skip-go-fuzz", "--skip-soak", "--skip-resource-matrix", "--skip-docker", "--skip-apk"],
             ),
             (
                 ["scripts/heavy-verify/soak_and_chaos.py"],
                 ["soak"],
-                ["--skip-go-fuzz", "--skip-cpp-fuzz", "--skip-docker", "--skip-apk"],
+                ["--skip-go-fuzz", "--skip-cpp-fuzz", "--skip-resource-matrix", "--skip-docker", "--skip-apk"],
+            ),
+            (
+                ["scripts/heavy-verify/resource_matrix_runner.py"],
+                ["resource-matrix"],
+                ["--skip-go-fuzz", "--skip-cpp-fuzz", "--skip-soak", "--skip-docker", "--skip-apk"],
             ),
             (
                 ["scripts/heavy-verify/arm64_prod_and_apk.sh"],
                 ["docker", "apk"],
-                ["--skip-go-fuzz", "--skip-cpp-fuzz", "--skip-soak"],
+                ["--skip-go-fuzz", "--skip-cpp-fuzz", "--skip-soak", "--skip-resource-matrix"],
             ),
             (
                 ["scripts/heavy-verify/run-all.sh"],
@@ -4451,7 +4491,8 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
             sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
 
             # 1. Legacy v3.2 PASS receipt on disk (NO passed_stages / failed_stages, skipped=["cpp-fuzz", "apk"])
-            #    must infer ALL 6 go-fuzz:* + soak + docker as passed!
+            #    must infer ALL 6 go-fuzz:* + soak + docker as passed (without schema error and WITHOUT falsely
+            #    granting the newer v3.4 "resource-matrix" stage)!
             _write_raw_signed_gate(
                 repo,
                 receipts,
@@ -4465,18 +4506,41 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
                     "skipped_stages": ["cpp-fuzz", "apk"],
                 },
             )
+            # Non-resource-matrix files (natsort + scanner) pass cleanly on legacy v3.2 receipt.
             vr_ok = gate_attestation.verify_receipts_with_details(
                 receipts,
                 sha,
                 ["gcp_arm64_heavy"],
                 repo=repo,
-                changed_files=["internal/archive/zip.go", "internal/cjk/cjk.go"],
+                changed_files=["internal/natsort/sort.go", "internal/scanner/manager.go"],
             )
             self.assertTrue(vr_ok["verified"], vr_ok)
             self.assertEqual(vr_ok["missing_gcp_stages"], [])
             self.assertEqual(vr_ok["failed_gcp_stages"], [])
             self.assertEqual(
                 vr_ok["covered_gcp_stages"],
+                [
+                    "go-fuzz:archive",
+                    "go-fuzz:extmeta",
+                    "go-fuzz:natsort",
+                    "go-fuzz:kobo",
+                    "go-fuzz:cd2watch",
+                    "soak",
+                    "docker",
+                ],
+            )
+            # Resource-matrix files report ONLY "resource-matrix" missing (never falsely covered by v3.2 receipt).
+            vr_need_rm = gate_attestation.verify_receipts_with_details(
+                receipts,
+                sha,
+                ["gcp_arm64_heavy"],
+                repo=repo,
+                changed_files=["internal/archive/zip.go", "internal/cjk/cjk.go"],
+            )
+            self.assertFalse(vr_need_rm["verified"])
+            self.assertEqual(vr_need_rm["missing_gcp_stages"], ["resource-matrix"])
+            self.assertEqual(
+                vr_need_rm["covered_gcp_stages"],
                 [
                     "go-fuzz:archive",
                     "go-fuzz:extmeta",
@@ -4702,7 +4766,7 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
             self.assertEqual(c1_entry["status"], "PARTIAL")
             self.assertEqual(c1_entry["metrics"]["passed_stages"], ["go-fuzz:archive", "go-fuzz:natsort"])
             self.assertEqual(c1_entry["metrics"]["failed_stages"], ["go-fuzz:kobo", "soak"])
-            self.assertEqual(len(c1_entry["metrics"]["skipped_stages"]), 6)
+            self.assertEqual(len(c1_entry["metrics"]["skipped_stages"]), 7)
 
             # Unrecovered PARTIAL on head MUST FAIL compute-required-gates --verify-receipts --json
             res_c1_partial = self._run_gates(
@@ -4712,10 +4776,13 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
             d_c1_p = json.loads(res_c1_partial.stdout)
             self.assertFalse(d_c1_p["verified"])
             self.assertIn("gcp_arm64_heavy", d_c1_p["failed_gates"])
-            self.assertEqual(d_c1_p["required_gcp_stages"], ["go-fuzz:archive", "go-fuzz:natsort", "go-fuzz:kobo", "soak", "docker"])
+            self.assertEqual(
+                d_c1_p["required_gcp_stages"],
+                ["go-fuzz:archive", "go-fuzz:natsort", "go-fuzz:kobo", "soak", "resource-matrix", "docker"],
+            )
             self.assertEqual(d_c1_p["covered_gcp_stages"], ["go-fuzz:archive", "go-fuzz:natsort"])
             self.assertEqual(d_c1_p["failed_gcp_stages"], ["go-fuzz:kobo", "soak"])
-            self.assertEqual(d_c1_p["missing_gcp_stages"], ["go-fuzz:kobo", "soak", "docker"])
+            self.assertEqual(d_c1_p["missing_gcp_stages"], ["go-fuzz:kobo", "soak", "resource-matrix", "docker"])
             self.assertEqual(d_c1_p["inherited_gcp_stages"], {})
             self.assertEqual(
                 d_c1_p["gate_commands"]["gcp_arm64_heavy"],
@@ -4743,7 +4810,7 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
             self.assertEqual(e2["metrics"]["passed_stages"], ["go-fuzz:archive", "go-fuzz:natsort", "go-fuzz:kobo"])
             self.assertEqual(e2["metrics"]["failed_stages"], ["soak"])
 
-            # Same-commit accumulation step 2: passing soak + docker clears failed_stages -> upgrades to PASS!
+            # Same-commit accumulation step 2: passing soak + resource-matrix + docker clears failed_stages -> upgrades to PASS!
             _, p_c1_step3 = gate_attestation.record_attested_receipt(
                 repo,
                 "gcp_arm64_heavy",
@@ -4752,7 +4819,7 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
                     "remote_exit_code": 0,
                     "cleanup_verified": True,
                     "summary_sha256": "c" * 64,
-                    "passed_stages": ["soak", "docker"],
+                    "passed_stages": ["soak", "resource-matrix", "docker"],
                     "failed_stages": [],
                 },
                 commit=c1,
@@ -4763,7 +4830,7 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
             self.assertEqual(e3["status"], "PASS")
             self.assertEqual(
                 e3["metrics"]["passed_stages"],
-                ["go-fuzz:archive", "go-fuzz:natsort", "go-fuzz:kobo", "soak", "docker"],
+                ["go-fuzz:archive", "go-fuzz:natsort", "go-fuzz:kobo", "soak", "resource-matrix", "docker"],
             )
             self.assertEqual(e3["metrics"]["failed_stages"], [])
             vr_c1_ok = gate_attestation.verify_receipts_with_details(
@@ -4817,7 +4884,7 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
                     "remote_exit_code": 1,
                     "cleanup_verified": True,
                     "summary_sha256": "e" * 64,
-                    "passed_stages": ["go-fuzz:archive", "go-fuzz:natsort"],
+                    "passed_stages": ["go-fuzz:archive", "go-fuzz:natsort", "resource-matrix"],
                     "failed_stages": ["go-fuzz:kobo"],
                 },
                 commit=c_part_anc,
@@ -4837,13 +4904,13 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
             d_c2 = json.loads(res_c2.stdout)
             self.assertEqual(
                 d_c2["inherited_gcp_stages"],
-                {"go-fuzz:archive": c_part_anc, "go-fuzz:natsort": c_part_anc},
+                {"go-fuzz:archive": c_part_anc, "go-fuzz:natsort": c_part_anc, "resource-matrix": c_part_anc},
             )
-            self.assertEqual(d_c2["covered_gcp_stages"], ["go-fuzz:archive", "go-fuzz:natsort"])
+            self.assertEqual(d_c2["covered_gcp_stages"], ["go-fuzz:archive", "go-fuzz:natsort", "resource-matrix"])
             self.assertEqual(d_c2["missing_gcp_stages"], ["go-fuzz:kobo", "soak", "docker"])
             self.assertEqual(d_c2["failed_gcp_stages"], [])
 
-            # Run ONLY go-fuzz:kobo + soak + docker on c_kobo_fix -> combines with inherited archive+natsort -> PASS!
+            # Run ONLY go-fuzz:kobo + soak + docker on c_kobo_fix -> combines with inherited archive+natsort+resource-matrix -> PASS!
             gate_attestation.record_attested_receipt(
                 repo,
                 "gcp_arm64_heavy",
@@ -4870,7 +4937,7 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
             self.assertTrue(vr_c2_ok["verified"], vr_c2_ok)
             self.assertEqual(
                 vr_c2_ok["inherited_gcp_stages"],
-                {"go-fuzz:archive": c_part_anc, "go-fuzz:natsort": c_part_anc},
+                {"go-fuzz:archive": c_part_anc, "go-fuzz:natsort": c_part_anc, "resource-matrix": c_part_anc},
             )
             self.assertEqual(vr_c2_ok["missing_gcp_stages"], [])
 
@@ -5021,15 +5088,15 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
             self.assertEqual(summary["failedStages"], ["cpp-fuzz"])
             self.assertEqual(
                 summary["skippedStages"],
-                [*gate_attestation.GCP_GO_FUZZ_SUBSTAGES, "soak", "docker", "apk"],
+                [*gate_attestation.GCP_GO_FUZZ_SUBSTAGES, "soak", "resource-matrix", "docker", "apk"],
             )
-            # Confirm soak/docker/apk recorded skipped due to --fail-fast
+            # Confirm soak/resource-matrix/docker/apk recorded skipped due to --fail-fast
             stage_map = {st["stage"]: st for st in summary["stages"]}
-            for later in ("soak", "docker", "apk"):
+            for later in ("soak", "resource-matrix", "docker", "apk"):
                 self.assertEqual(stage_map[later]["status"], "SKIPPED")
                 self.assertIn("--fail-fast", stage_map[later]["detail"])
 
-            # 4. All-skipped smoke exits 0 and populates all 10 canonical stages in skippedStages
+            # 4. All-skipped smoke exits 0 and populates all 11 canonical stages in skippedStages
             out_skip = root / "out-allskip"
             res_skip = _run(
                 [
@@ -5039,6 +5106,7 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
                     str(out_skip),
                     "--skip-fuzz",
                     "--skip-soak",
+                    "--skip-resource-matrix",
                     "--skip-docker",
                     "--skip-apk",
                     "--no-receipt",
@@ -5138,6 +5206,7 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
                     "2",
                     "--skip-cpp-fuzz",
                     "--skip-soak",
+                    "--skip-resource-matrix",
                     "--skip-docker",
                     "--skip-apk",
                     "--fail-fast",
@@ -5155,7 +5224,17 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
             self.assertEqual(s_ra_gf["failedStages"], ["go-fuzz:kobo"])
             self.assertEqual(
                 s_ra_gf["skippedStages"],
-                ["go-fuzz:archive", "go-fuzz:extmeta", "go-fuzz:cd2watch", "go-fuzz:cjk", "cpp-fuzz", "soak", "docker", "apk"],
+                [
+                    "go-fuzz:archive",
+                    "go-fuzz:extmeta",
+                    "go-fuzz:cd2watch",
+                    "go-fuzz:cjk",
+                    "cpp-fuzz",
+                    "soak",
+                    "resource-matrix",
+                    "docker",
+                    "apk",
+                ],
             )
 
     def test_wp34_head_non_required_fail_fuzz_seconds_guard_and_interrupted_runners(self) -> None:
@@ -5351,7 +5430,7 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
                     "bash", str(hv / "run-all.sh"),
                     "--out-dir", str(out_go_ff),
                     "--go-fuzz-packages", "natsort,kobo,cjk",
-                    "--skip-cpp-fuzz", "--skip-soak", "--skip-docker", "--skip-apk",
+                    "--skip-cpp-fuzz", "--skip-soak", "--skip-resource-matrix", "--skip-docker", "--skip-apk",
                     "--fail-fast", "--no-receipt",
                 ],
                 cwd=fake_repo,
@@ -5371,7 +5450,7 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
                     "bash", str(hv / "run-all.sh"),
                     "--out-dir", str(out_go_noff),
                     "--go-fuzz-packages", "natsort,kobo,cjk",
-                    "--skip-cpp-fuzz", "--skip-soak", "--skip-docker", "--skip-apk",
+                    "--skip-cpp-fuzz", "--skip-soak", "--skip-resource-matrix", "--skip-docker", "--skip-apk",
                     "--no-fail-fast", "--no-receipt",
                 ],
                 cwd=fake_repo,
@@ -5389,7 +5468,7 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
                 [
                     "bash", str(hv / "run-all.sh"),
                     "--out-dir", str(out_cpp_int),
-                    "--skip-go-fuzz", "--skip-soak", "--skip-docker", "--skip-apk",
+                    "--skip-go-fuzz", "--skip-soak", "--skip-resource-matrix", "--skip-docker", "--skip-apk",
                     "--fail-fast", "--no-receipt",
                 ],
                 cwd=fake_repo,
@@ -5401,6 +5480,284 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
             self.assertEqual(s_cpp_int["failedStages"], ["cpp-fuzz"])
             cpp_row = next(st for st in s_cpp_int["stages"] if st["stage"] == "cpp-fuzz")
             self.assertIn("rc=137", cpp_row["detail"])
+
+    def test_wp2_matrix_eleven_stage_routing_legacy_10stage_compat_canary_multitrack_and_race_lock(self) -> None:
+        # 1. Verify exact 11-stage GCP_STAGE_ORDER positioning
+        self.assertEqual(len(gate_attestation.GCP_STAGE_ORDER), 11)
+        soak_idx = gate_attestation.GCP_STAGE_ORDER.index("soak")
+        rm_idx = gate_attestation.GCP_STAGE_ORDER.index("resource-matrix")
+        docker_idx = gate_attestation.GCP_STAGE_ORDER.index("docker")
+        self.assertEqual(rm_idx, soak_idx + 1)
+        self.assertEqual(docker_idx, rm_idx + 1)
+
+        # 2. Verify resource-matrix positive triggers vs zero-trigger exclusions
+        rm_positive = [
+            "cmd/server/main.go",
+            "cmd/perfseed/main.go",
+            "internal/app/app.go",
+            "internal/database/store.go",
+            "internal/bangumi/archive_index.go",
+            "internal/extmeta/index.go",
+            "internal/cache/cache.go",
+            "internal/archive/zip.go",
+            "internal/thumbnail/service.go",
+            "internal/cjk/cjk.go",
+            "internal/httpserver/low_bandwidth.go",
+            "internal/httpserver/auth_middleware.go",
+            "internal/httpserver/maintenance_gate.go",
+            "go.mod",
+            "go.sum",
+            "scripts/heavy-verify/resource_matrix_runner.py",
+            "scripts/heavy-verify/run-all.sh",
+        ]
+        for rel in rm_positive:
+            stages, _ = gate_attestation.compute_required_gcp_stages([rel])
+            self.assertIn("resource-matrix", stages, f"{rel} must trigger resource-matrix (got {stages})")
+
+        rm_negative = [
+            "docs/GUIDE.md",
+            "README.md",
+            "internal/httpserver/static/ui/src/00-core.js",
+            "internal/httpserver/static/eink/eink.js",
+            "android/app/src/main/App.kt",
+            "web/reader/host/BubbleHost.ts",
+            "internal/kobo/service.go",
+            "internal/httpserver/kobo.go",
+            "internal/scanner/manager.go",
+            "internal/database/store_test.go",
+            "internal/buildinfo/buildinfo.go",
+            "internal/testutil/helper.go",
+            "internal/testsqlplan/analyzer.go",
+            "internal/perfbench/bench.go",
+        ]
+        for rel in rm_negative:
+            stages, _ = gate_attestation.compute_required_gcp_stages([rel])
+            self.assertNotIn("resource-matrix", stages, f"{rel} must NOT trigger resource-matrix (got {stages})")
+
+        # 3. Historical 10-stage ancestor receipt compatibility (no schema error; inherits old 10 stages, leaves resource-matrix uncovered)
+        with tempfile.TemporaryDirectory(prefix="ma-wp2-legacy10-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            base_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            (repo / "internal" / "database").mkdir(parents=True)
+            (repo / "internal" / "database" / "store.go").write_text("package database\n", encoding="utf-8")
+            (repo / "android" / "app" / "src" / "main").mkdir(parents=True)
+            (repo / "android" / "app" / "src" / "main" / "App.kt").write_text("class App\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "feat: db + android"], cwd=repo)
+            anc10 = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # Write a pre-WP2 10-stage explicit receipt (missing "resource-matrix" in passed/failed/skipped)
+            _write_raw_signed_gate(
+                repo,
+                receipts,
+                anc10,
+                "gcp_arm64_heavy",
+                "PASS",
+                {
+                    "remote_exit_code": 0,
+                    "cleanup_verified": True,
+                    "summary_sha256": "e" * 64,
+                    "fuzz_seconds": 180,
+                    "passed_stages": ["go-fuzz:kobo", "soak", "docker", "apk"],
+                    "failed_stages": [],
+                    "skipped_stages": [
+                        "go-fuzz:archive", "go-fuzz:extmeta", "go-fuzz:natsort",
+                        "go-fuzz:cd2watch", "go-fuzz:cjk", "cpp-fuzz",
+                    ],
+                },
+            )
+            (repo / "docs").mkdir(parents=True)
+            (repo / "docs" / "note.md").write_text("# doc\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "docs: follow-up"], cwd=repo)
+            head_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # When changed_files require resource-matrix -> inherits old 4 stages cleanly, ONLY resource-matrix missing!
+            vr_rm = gate_attestation.verify_receipts_with_details(
+                receipts,
+                head_sha,
+                ["gcp_arm64_heavy"],
+                repo=repo,
+                changed_files=["internal/database/store.go", "android/app/src/main/App.kt", "docs/note.md"],
+                base_ref=base_sha,
+            )
+            self.assertFalse(vr_rm["verified"])
+            self.assertEqual(vr_rm["failed_gates"], [])
+            self.assertEqual(vr_rm["missing_gates"], ["gcp_arm64_heavy"])
+            self.assertEqual(vr_rm["missing_gcp_stages"], ["resource-matrix"])
+            self.assertEqual(
+                vr_rm["inherited_gcp_stages"],
+                {"go-fuzz:kobo": anc10, "soak": anc10, "docker": anc10, "apk": anc10},
+            )
+
+            # When changed_files do NOT require resource-matrix (only android) -> PASSES via 10-stage ancestor!
+            vr_apk = gate_attestation.verify_receipts_with_details(
+                receipts,
+                head_sha,
+                ["gcp_arm64_heavy"],
+                repo=repo,
+                changed_files=["android/app/src/main/App.kt", "docs/note.md"],
+                base_ref=base_sha,
+            )
+            self.assertTrue(vr_apk["verified"], vr_apk)
+            self.assertEqual(vr_apk["inherited_gcp_stages"], {"apk": anc10})
+
+            # 4. local_real_upgrade_canary multi-track metrics validation (backward compatible with legacy receipts)
+            # 4a. Legacy canary receipt omitting tracks_* fields STILL passes
+            self.assertEqual(
+                gate_attestation.validate_gate_metrics("local_real_upgrade_canary", _valid_canary_metrics()),
+                [],
+            )
+            # 4b. Full dual-track live receipt passes
+            dual_ok = _valid_canary_metrics(
+                live_25600_upgraded=True,
+                tracks_executed=["adjacent", "cross_era_v470"],
+                historical_backup_tracks_passed=True,
+                tracks_detail={
+                    "adjacent": {"passed": True, "upgrade_ms": 1200},
+                    "cross_era_v470": {"passed": True, "upgrade_ms": 4800},
+                },
+            )
+            self.assertEqual(
+                gate_attestation.validate_gate_metrics("local_real_upgrade_canary", dual_ok),
+                [],
+            )
+            # 4c. Single-track non-live dev mode passes with ["adjacent"]
+            single_dev = _valid_canary_metrics(
+                live_25600_upgraded=False,
+                single_track_mode=True,
+                tracks_executed=["adjacent"],
+                historical_backup_tracks_passed=True,
+            )
+            self.assertEqual(
+                gate_attestation.validate_gate_metrics("local_real_upgrade_canary", single_dev),
+                [],
+            )
+            # 4d. Reject invalid multi-track combinations
+            for bad_mt in (
+                {"tracks_executed": ["adjacent", "cross_era_v470"], "historical_backup_tracks_passed": False},
+                {"tracks_executed": ["adjacent", "cross_era_v470"]},
+                {"historical_backup_tracks_passed": True},
+                {"tracks_executed": ["adjacent"], "historical_backup_tracks_passed": True},
+                {"tracks_executed": ["cross_era_v470"], "historical_backup_tracks_passed": True},
+                # Cannot bypass dual-track with single_track_mode=True when live_25600_upgraded=True!
+                {
+                    "live_25600_upgraded": True,
+                    "single_track_mode": True,
+                    "tracks_executed": ["adjacent"],
+                    "historical_backup_tracks_passed": True,
+                },
+                {
+                    "tracks_executed": ["adjacent", "cross_era_v470"],
+                    "historical_backup_tracks_passed": True,
+                    "tracks_detail": "not-a-dict",
+                },
+                {
+                    "tracks_executed": ["adjacent", "cross_era_v470"],
+                    "historical_backup_tracks_passed": True,
+                    "tracks_detail": {"adjacent": {"passed": False}},
+                },
+                # tracks_detail entry missing "passed" key must be rejected!
+                {
+                    "tracks_executed": ["adjacent", "cross_era_v470"],
+                    "historical_backup_tracks_passed": True,
+                    "tracks_detail": {
+                        "adjacent": {"upgrade_ms": 1200},
+                        "cross_era_v470": {"passed": True},
+                    },
+                },
+                # tracks_detail alone without tracks_executed / historical_backup_tracks_passed must be rejected!
+                {
+                    "tracks_detail": {
+                        "adjacent": {"passed": True},
+                        "cross_era_v470": {"passed": True},
+                    },
+                },
+            ):
+                errs = gate_attestation.validate_gate_metrics(
+                    "local_real_upgrade_canary", _valid_canary_metrics(**bad_mt)
+                )
+                self.assertTrue(errs, f"expected multi-track rejection for {bad_mt}")
+
+        # 5. scripts/go-test-race.sh ma-heavy-lock auto-wrap & anti-recursion guard
+        with tempfile.TemporaryDirectory(prefix="ma-wp2-racelock-") as td:
+            root = Path(td)
+            stub_bin = root / "bin"
+            stub_bin.mkdir()
+            for tool in ("bash", "sh", "env", "git", "date", "tr", "dirname"):
+                found = shutil.which(tool)
+                if found:
+                    os.symlink(found, stub_bin / tool)
+
+            lock_log = root / "lock-invocations.txt"
+            go_log = root / "go-invocations.txt"
+
+            # Stub ma-heavy-lock that records invocation (including whether MA_HEAVY_LOCK_HELD was leaked)
+            # and deliberately does NOT set MA_HEAVY_LOCK_HELD=1 to prove internal anti-recursion works!
+            stub_lock = stub_bin / "ma-heavy-lock"
+            stub_lock.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf 'HELD=%s ARGS=%s\\n' \"${{MA_HEAVY_LOCK_HELD:-unset}}\" \"$*\" >> {str(lock_log)!r}\n"
+                "while [[ $# -gt 0 ]]; do\n"
+                "  if [[ \"$1\" == \"--\" ]]; then shift; break; fi\n"
+                "  shift\n"
+                "done\n"
+                "exec \"$@\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(stub_lock, 0o755)
+
+            stub_go = stub_bin / "go"
+            stub_go.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf '%s\\n' \"$*\" >> {str(go_log)!r}\n"
+                "if [[ \"$1\" == \"list\" ]]; then\n"
+                "  echo 'example.test/pkg/a'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(stub_go, 0o755)
+
+            race_script = SCRIPTS_DIR / "go-test-race.sh"
+
+            # 5a. When ma-heavy-lock is on PATH and MA_HEAVY_LOCK_HELD is unset -> wraps ONCE without recursion!
+            res_wrap = _run(
+                ["bash", str(race_script), "--no-receipt", "./example"],
+                cwd=REPO_ROOT,
+                env=_git_env({"PATH": str(stub_bin)}),
+                check=False,
+            )
+            self.assertEqual(res_wrap.returncode, 0, res_wrap.stdout + res_wrap.stderr)
+            lock_lines = lock_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lock_lines), 1, f"expected exactly 1 lock invocation, got {lock_lines}")
+            self.assertIn("HELD=unset", lock_lines[0])
+            self.assertIn("--label go-test-race --", lock_lines[0])
+
+            # 5b. When MA_HEAVY_LOCK_HELD=1 -> skips lock completely!
+            lock_log.unlink()
+            res_held = _run(
+                ["bash", str(race_script), "--no-receipt", "./example"],
+                cwd=REPO_ROOT,
+                env=_git_env({"PATH": str(stub_bin), "MA_HEAVY_LOCK_HELD": "1"}),
+                check=False,
+            )
+            self.assertEqual(res_held.returncode, 0, res_held.stdout + res_held.stderr)
+            self.assertFalse(lock_log.exists(), "lock must not be invoked when MA_HEAVY_LOCK_HELD=1")
+
+            # 5c. Without ma-heavy-lock on PATH (CI environment) -> runs directly with exit 0!
+            stub_lock.unlink()
+            res_ci = _run(
+                ["bash", str(race_script), "--no-receipt", "./example"],
+                cwd=REPO_ROOT,
+                env=_git_env({"PATH": str(stub_bin)}),
+                check=False,
+            )
+            self.assertEqual(res_ci.returncode, 0, res_ci.stdout + res_ci.stderr)
 
 
 if __name__ == "__main__":

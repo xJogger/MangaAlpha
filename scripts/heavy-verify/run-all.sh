@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Unified Heavy Verification Entrypoint (4A Go/C++17 Fuzz + 4B dm-delay Soak/Chaos + 4C ARM64 Docker/Redroid APK).
+# Unified Heavy Verification Entrypoint (4A Go/C++17 Fuzz + 4B dm-delay Soak/Chaos + Resource Matrix + 4C ARM64 Docker/Redroid APK).
 # Produces:
 #   - <out-dir>/HEAVY_VERIFY_REPORT.md
 #   - <out-dir>/heavy-verify.json
@@ -31,6 +31,7 @@ GO_FUZZ_PACKAGES=""
 SAW_GO_FUZZ_PACKAGES=0
 FAIL_FAST=0
 SKIP_SOAK=0
+SKIP_RESOURCE_MATRIX=0
 SKIP_DOCKER=0
 SKIP_APK=0
 RECORD_RECEIPT=0
@@ -66,8 +67,9 @@ Options:
   --go-fuzz-packages <csv>     Run only a subset of Go fuzz packages:
                                archive,extmeta,natsort,kobo,cd2watch,cjk
   --skip-cpp-fuzz              Skip Stage 1 C++17 libFuzzer only (still runs Go native fuzzing)
-  --only-cpp-fuzz              Run only Stage 1 C++17 libFuzzer (shorthand for --skip-go-fuzz --skip-soak --skip-docker --skip-apk)
+  --only-cpp-fuzz              Run only Stage 1 C++17 libFuzzer (shorthand for --skip-go-fuzz --skip-soak --skip-resource-matrix --skip-docker --skip-apk)
   --skip-soak                  Skip Stage 2 (dm-delay soak + SIGKILL chaos audit)
+  --skip-resource-matrix       Skip Stage 2b (4-profile cgroup/cpuset/VMA resource matrix)
   --skip-docker                Skip Stage 3 Part 1 (Docker production image E2E)
   --skip-apk                   Skip Stage 3 Part 2 (Redroid ARM64 Release APK smoke)
   --fail-fast                  Abort remaining stages on first failure (still writes heavy-verify.json)
@@ -113,11 +115,13 @@ while [[ $# -gt 0 ]]; do
       SKIP_GO_FUZZ=1
       SKIP_CPP_FUZZ=0
       SKIP_SOAK=1
+      SKIP_RESOURCE_MATRIX=1
       SKIP_DOCKER=1
       SKIP_APK=1
       shift
       ;;
     --skip-soak) SKIP_SOAK=1; shift ;;
+    --skip-resource-matrix) SKIP_RESOURCE_MATRIX=1; shift ;;
     --skip-docker) SKIP_DOCKER=1; shift ;;
     --skip-apk) SKIP_APK=1; shift ;;
     --fail-fast) FAIL_FAST=1; shift ;;
@@ -476,6 +480,48 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Stage 2b: 4-Profile Kernel-Isolated Resource Matrix (cgroup/cpuset/VMA)
+# ---------------------------------------------------------------------------
+if [[ "${ABORTED_BY_FAIL_FAST}" -eq 1 ]]; then
+  record_stage "resource-matrix" "SKIPPED" "0" "skipped due to --fail-fast"
+elif [[ "${SKIP_RESOURCE_MATRIX}" -eq 0 ]]; then
+  t0="$(date +%s)"
+  matrix_out="${OUT_DIR}/resource-matrix"
+  mkdir -p "${matrix_out}"
+  matrix_bins_ok=1
+  if [[ ! -x "${TMP_BINS}/mangaalpha" || ! -x "${TMP_BINS}/perfseed" ]]; then
+    echo "=== [Resource Matrix] Building mangaalpha & perfseed binaries ==="
+    if ! (cd "${REPO_ROOT}" && CGO_ENABLED=0 go build -o "${TMP_BINS}/mangaalpha" ./cmd/server && CGO_ENABLED=0 go build -o "${TMP_BINS}/perfseed" ./cmd/perfseed) > "${OUT_DIR}/logs/resource-matrix-build.log" 2>&1; then
+      matrix_bins_ok=0
+    fi
+  fi
+  if [[ "${matrix_bins_ok}" -eq 1 ]]; then
+    echo "=== [Resource Matrix] Running resource_matrix_runner.py (scale=${SCALE}) ==="
+    matrix_rc=0
+    PYTHONDONTWRITEBYTECODE=1 python3 "${SCRIPT_DIR}/resource_matrix_runner.py" \
+      --mangaalpha-bin "${TMP_BINS}/mangaalpha" \
+      --perfseed-bin "${TMP_BINS}/perfseed" \
+      --scale "${SCALE}" \
+      --out-dir "${matrix_out}" > "${OUT_DIR}/logs/resource-matrix.log" 2>&1 || matrix_rc=$?
+    t1="$(date +%s)"
+    if [[ "${matrix_rc}" -eq 0 ]]; then
+      record_stage "resource-matrix" "PASS" "$((t1 - t0))" "scale=${SCALE}, 4-profile cgroup/cpuset/VMA matrix passed (see resource-matrix/resource-matrix.json)"
+    else
+      record_stage "resource-matrix" "FAIL" "$((t1 - t0))" "resource_matrix_runner.py failed (see logs/resource-matrix.log & resource-matrix/resource-matrix.json)"
+    fi
+  else
+    t1="$(date +%s)"
+    record_stage "resource-matrix" "FAIL" "$((t1 - t0))" "failed to build mangaalpha/perfseed binaries (see logs/resource-matrix-build.log)"
+  fi
+else
+  matrix_skip_reason="skipped by --skip-resource-matrix"
+  if [[ "${ONLY_CPP_FUZZ}" -eq 1 ]]; then
+    matrix_skip_reason="skipped by --only-cpp-fuzz"
+  fi
+  record_stage "resource-matrix" "SKIPPED" "0" "${matrix_skip_reason}"
+fi
+
+# ---------------------------------------------------------------------------
 # Stage 3a: 4C Native ARM64 Docker Prod Verification
 # ---------------------------------------------------------------------------
 ARM64_OUT="${OUT_DIR}/arm64"
@@ -591,6 +637,7 @@ CANONICAL_STAGES = (
     "go-fuzz:cjk",
     "cpp-fuzz",
     "soak",
+    "resource-matrix",
     "docker",
     "apk",
 )
@@ -651,6 +698,9 @@ sub_reports = {}
 soak_json = out_dir / "soak" / "soak-chaos-report.json"
 if soak_json.is_file():
     sub_reports["soak"] = json.loads(soak_json.read_text(encoding="utf-8"))
+matrix_json = out_dir / "resource-matrix" / "resource-matrix.json"
+if matrix_json.is_file():
+    sub_reports["resource-matrix"] = json.loads(matrix_json.read_text(encoding="utf-8"))
 arm64_json = out_dir / "arm64" / "arm64-prod-apk-report.json"
 if arm64_json.is_file():
     sub_reports["arm64"] = json.loads(arm64_json.read_text(encoding="utf-8"))
@@ -714,6 +764,32 @@ if "soak" in sub_reports:
         f"`{bool(sr.get('audit', {}).get('globalRollupDiff') or sr.get('audit', {}).get('cacheRollupDiff'))}` / "
         f"`{sr.get('audit', {}).get('nonTerminalIngestLogs')}`",
     ]
+
+if "resource-matrix" in sub_reports:
+    rm = sub_reports["resource-matrix"]
+    md_lines += [
+        "",
+        "## Resource Matrix Snapshot",
+        "",
+        f"- **Status**: `{'PASS' if rm.get('passed') else 'FAIL'}` · "
+        f"**Host**: `{rm.get('host_cpus')} CPUs`, `{rm.get('host_mem_total_mib')} MiB RAM` · "
+        f"**Seed**: `{rm.get('seed_elapsed_sec')}s` · **Total**: `{rm.get('total_elapsed_sec')}s`",
+        "",
+        "| Profile | Status | Elapsed (s) | Peak RSS (MiB) | Cgroup Peak (MiB) | P99 Probe (ms) | OOM Kills |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    profiles = rm.get("profiles") or {}
+    for pname in ("p1_1c_768m", "p2_8c_1g", "p3_2c_4g", "p4_8c_highmem_vma"):
+        p = profiles.get(pname)
+        if not isinstance(p, dict):
+            continue
+        cg_pk = p.get("cgroup_memory_peak_mib")
+        cg_txt = f"{cg_pk}" if cg_pk is not None else "-"
+        p99_txt = f"{p['probe_p99_ms']}" if "probe_p99_ms" in p else "-"
+        md_lines.append(
+            f"| `{pname}` | `{'PASS' if p.get('passed') else 'FAIL'}` | "
+            f"{p.get('elapsed_sec', 0)} | {p.get('peak_rss_mib', 0)} | {cg_txt} | {p99_txt} | {p.get('oom_kill', 0)} |"
+        )
 
 (out_dir / "HEAVY_VERIFY_REPORT.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 PY
