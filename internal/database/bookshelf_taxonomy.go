@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§1.3, §2.8, §2.9)
+
 import (
 	"context"
 	"encoding/json"
@@ -48,13 +50,13 @@ type cachedTaxonomyStat struct {
 // BookshelfTagStats returns visible series+book tags ordered by series count DESC,
 // name COLLATE NOCASE ASC (default Top 20) or ranked by CJK-folded query match.
 // Global views reuse enabledLibraryIDs (excluding union physical member libraries to
-// prevent double-counting) and enforce fail-closed UserScope + NSFW isolation. INVARIANT(§1.3, §2.8, §2.9)
+// prevent double-counting) and enforce fail-closed UserScope + NSFW isolation.
 func (s *Store) BookshelfTagStats(ctx context.Context, q BookshelfTaxonomyQuery) (TaxonomyStatsResult, error) {
 	return s.bookshelfTaxonomyStats(ctx, true, q)
 }
 
 // BookshelfGenreStats returns visible series genres ordered by series count DESC,
-// name COLLATE NOCASE ASC (default Top 100) or ranked by CJK-folded query match. INVARIANT(§1.3, §2.8, §2.9)
+// name COLLATE NOCASE ASC (default Top 100) or ranked by CJK-folded query match.
 func (s *Store) BookshelfGenreStats(ctx context.Context, q BookshelfTaxonomyQuery) (TaxonomyStatsResult, error) {
 	return s.bookshelfTaxonomyStats(ctx, false, q)
 }
@@ -70,7 +72,7 @@ func (s *Store) bookshelfTaxonomyStats(ctx context.Context, isTags bool, q Books
 
 	// Match SeriesPage visibility: empty library_id uses enabledLibraryIDs (DisplaysLibrary,
 	// excluding disabled libraries, union physical members, and user_hidden_libraries);
-	// explicit library_id enforces AllowsLibrary on top-level enabled non-member libraries. INVARIANT(§1.3)
+	// explicit library_id enforces AllowsLibrary on top-level enabled non-member libraries.
 	allowedLibs, err := s.catalogLibraryIDs(ctx, q.LibraryIDs)
 	if err != nil {
 		return empty, err
@@ -363,7 +365,7 @@ WHERE sm.is_nsfw=1 AND s.library_id IN `+Placeholders(len(libs)), args...)
 
 // loadWideVisibleSeriesMap loads visible series IDs using covering index seeks on
 // series(library_id, ..., id) and series_metadata(is_nsfw, series_id), avoiding any
-// base-table scan or SQLite TEMP B-TREE. INVARIANT(§2.8, §2.9)
+// base-table scan or SQLite TEMP B-TREE.
 func (s *Store) loadWideVisibleSeriesMap(ctx context.Context, libs []string, excludeNSFW bool) (map[string]uint32, error) {
 	args := make([]any, len(libs))
 	for i, id := range libs {
@@ -413,7 +415,7 @@ WHERE sm.is_nsfw=1`)
 
 // queryBookshelfTaxonomyNarrow drives from series(library_id) via CROSS JOIN onto
 // composite PK covering indexes (series_id, tag|genre) so SQLite never falls back to
-// full table scans under ANALYZE/stale stats and emits zero TEMP B-TREE. INVARIANT(§2.8, §2.9)
+// full table scans under ANALYZE/stale stats and emits zero TEMP B-TREE.
 func (s *Store) queryBookshelfTaxonomyNarrow(ctx context.Context, isTags bool, libs []string, excludeNSFW bool) ([]cachedTaxonomyStat, error) {
 	args := make([]any, len(libs))
 	for i, id := range libs {
@@ -534,7 +536,7 @@ WHERE sm.is_nsfw=1 AND s.library_id IN `+Placeholders(len(libs))+` AND t.`+col+`
 }
 
 // queryBookshelfTaxonomyWide streams covering NOCASE indexes in sorted (value, series_id)
-// order one cursor at a time (safe even with MaxOpenConns=1) with zero SQLite TEMP B-TREE. INVARIANT(§2.8, §2.9)
+// order one cursor at a time (safe even with MaxOpenConns=1) with zero SQLite TEMP B-TREE.
 func (s *Store) queryBookshelfTaxonomyWide(ctx context.Context, isTags bool, visible map[string]uint32) ([]cachedTaxonomyStat, error) {
 	agg := newTaxonomyAggregator()
 

@@ -1,3 +1,7 @@
+// External metadata source sync enforces metadata_default_chain and source-version boundaries,
+// netguard streaming downloads, and pooled outbound transport timeouts without holding m.mu across I/O.
+// INVARIANT(§3.4, §5.5, §5.15)
+
 package extmeta
 
 import (

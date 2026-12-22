@@ -1,5 +1,7 @@
 package httpserver
 
+// INVARIANT(§2.9)
+
 import (
 	"encoding/json"
 	"errors"
@@ -93,7 +95,7 @@ func isBrowserHTMLNavigationRequest(r *http.Request) bool {
 // migrations are executing (or failed) on UpgradeMaintenanceGate, keeping /health,
 // /api/maintenance/status, /ui/*, /favicon.ico, authenticated GET /admin/api/settings,
 // and zero-write-lock GET/POST /admin/api/diagnostics/export accessible while
-// returning 503 Retry-After for all other requests. INVARIANT(§2.9)
+// returning 503 Retry-After for all other requests.
 func (s *Server) upgradeMaintenanceMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.upgradeGate == nil || s.upgradeGate.Ready() {
@@ -145,7 +147,7 @@ func (s *Server) upgradeMaintenanceMiddleware(next http.Handler) http.Handler {
 // while UpgradeMaintenanceGate is closed (upgrading or failed) using strictly
 // read-only SQLite queries (ReadOnlyAuthDB) with zero INSERT/UPDATE/DELETE
 // operations so exports succeed immediately even under a long BEGIN IMMEDIATE
-// upgrade write lock. INVARIANT(§2.9)
+// upgrade write lock.
 func (s *Server) serveMaintenanceDiagnosticsExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	if s.store == nil {

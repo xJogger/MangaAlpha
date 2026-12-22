@@ -1,5 +1,7 @@
 package main
 
+// INVARIANT(§2.8, §2.9)
+
 import (
 	"bytes"
 	"context"
@@ -875,7 +877,7 @@ func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) err
 // vacuumIntoReadOnly opens srcPath strictly read-only (zero writes / zero locks on
 // source) and snapshots it into dstPath via SQLite VACUUM INTO. Because persistent
 // MangaAlpha schemas never reference runtime Go SQLite functions, VACUUM INTO works
-// cleanly across main, Bangumi, and extmeta databases. INVARIANT(§2.8, §2.9)
+// cleanly across main, Bangumi, and extmeta databases.
 func vacuumIntoReadOnly(ctx context.Context, srcPath, dstPath string) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
 		return 0, err
@@ -1661,7 +1663,7 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value`, legacyFTSSchemaVersion);
 }
 
 // rollbackSidecarCJKVersion sets ext_meta.cjk_index_version back to "1" and leaves
-// the sidecar in DELETE journal mode so runtime immutable=1 mounts stay valid. INVARIANT(§2.8, §2.9)
+// the sidecar in DELETE journal mode so runtime immutable=1 mounts stay valid.
 func rollbackSidecarCJKVersion(ctx context.Context, sidecarPath string) error {
 	db, err := openReadWriteSQLite(sidecarPath)
 	if err != nil {
@@ -1690,7 +1692,7 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value`, legacyCJKIndexVersion); 
 // generateSynthGalleryV1AndLegacySidecar builds a SchemaGalleryV1 upstream database
 // and matching cjk_index_version='1' sidecar in single high-throughput transactions,
 // preserving monotonic ext_entries.rowid / ext_fts.rowid order and DELETE journal
-// mode for runtime immutable=1 mounts. INVARIANT(§2.8, §2.9)
+// mode for runtime immutable=1 mounts.
 func generateSynthGalleryV1AndLegacySidecar(
 	ctx context.Context,
 	upstreamPath, sidecarPath string,

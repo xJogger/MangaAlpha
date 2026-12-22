@@ -1,5 +1,7 @@
 package bangumi
 
+// INVARIANT(§2.8, §2.9, §5.9)
+
 import (
 	"context"
 	"crypto/rand"
@@ -89,7 +91,7 @@ func NewService(store *database.Store, dataDir string, logger *slog.Logger) (*Se
 
 // NewServiceDeferred constructs a Bangumi Service without starting proactive
 // background loops (rankWorker and archiveScheduleLoop) until StartBackgroundLoops
-// is called, allowing callers to gate them behind UpgradeMaintenanceGate. INVARIANT(§2.9)
+// is called, allowing callers to gate them behind UpgradeMaintenanceGate.
 func NewServiceDeferred(store *database.Store, dataDir string, logger *slog.Logger) (*Service, error) {
 	return newService(store, dataDir, logger, false)
 }
@@ -166,7 +168,7 @@ WHERE status IN ('queued','running')`, now)
 }
 
 // StartBackgroundLoops starts rankWorker and archiveScheduleLoop at most once.
-// Safe to call concurrently with Close; returns without starting if closed. INVARIANT(§2.9)
+// Safe to call concurrently with Close; returns without starting if closed.
 func (s *Service) StartBackgroundLoops() {
 	if s == nil {
 		return
@@ -908,7 +910,7 @@ func (s *Service) OfflineMatchDetailed(ctx context.Context, series database.Seri
 
 	// Zero-I/O completion/incomplete tag backfill when book-level probing was skipped.
 	// Keep probe.NetVolumeCount untouched so unprobed chapter folders like "[某作][158完]"
-	// never feed chapter counts into forward volume-overflow elimination. INVARIANT(§5.9)
+	// never feed chapter counts into forward volume-overflow elimination.
 	if !probe.HasIncompleteMarker && hasIncompleteVolumeMarker(series.Name) {
 		probe.HasIncompleteMarker = true
 	}
@@ -1382,7 +1384,7 @@ func (s *Service) executeBatch(item scrapeJob) {
 		}
 	}
 
-	// Drain search_fts_dirty synchronously with zero locks held before marking the Bangumi scrape run finished. INVARIANT(§2.8, §2.9)
+	// Drain search_fts_dirty synchronously with zero locks held before marking the Bangumi scrape run finished.
 	if drainErr := s.store.DrainSearchFTSDirty(ctx); drainErr != nil && ctx.Err() == nil {
 		if s.logger != nil {
 			s.logger.Warn("drain search FTS after Bangumi scrape failed", "run", item.runID, "error", drainErr)

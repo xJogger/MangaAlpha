@@ -1,5 +1,7 @@
 package fswatch
 
+// INVARIANT(§2.6)
+
 import (
 	"context"
 	"log/slog"
@@ -140,7 +142,7 @@ func NewManager(store LibraryStore, notifier IngestNotifier, logger *slog.Logger
 	return m
 }
 
-// Start asynchronously reconciles all watch-enabled local libraries so HTTP startup is never blocked. INVARIANT(§2.6)
+// Start asynchronously reconciles all watch-enabled local libraries so HTTP startup is never blocked.
 func (m *Manager) Start(ctx context.Context) {
 	if m == nil {
 		return
@@ -333,7 +335,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 }
 
 // StopLibrary immediately closes any active watcher for libraryID and drops pending coalesced events.
-// Calling this synchronously before deleting or hiding a library guarantees Windows handles are released immediately. INVARIANT(§2.6)
+// Calling this synchronously before deleting or hiding a library guarantees Windows handles are released immediately.
 func (m *Manager) StopLibrary(libraryID string) {
 	if m == nil {
 		return

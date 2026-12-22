@@ -1,3 +1,7 @@
+// Admin and account management routes enforce requireAdmin RBAC, CSRF/session boundaries,
+// outbound timeout budgets, and redacted diagnostics/feedback responses.
+// INVARIANT(§3.4, §5.6, §5.14)
+
 package httpserver
 
 import (

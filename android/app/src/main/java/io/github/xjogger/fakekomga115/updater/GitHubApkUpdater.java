@@ -1,3 +1,5 @@
+// INVARIANT(§6.12)
+
 package io.github.xjogger.fakekomga115.updater;
 
 import android.content.Context;
@@ -149,7 +151,7 @@ public final class GitHubApkUpdater {
 
     /**
      * Zero-privacy User-Agent carrying only app version, build flavor, and Android API level.
-     * Never includes device ID, hardware model, manufacturer, or serial number. INVARIANT(§6.12)
+     * Never includes device ID, hardware model, manufacturer, or serial number.
      */
     static String userAgent(String installedVersion) {
         String ver = sanitizeUaToken(installedVersion);
@@ -683,7 +685,6 @@ public final class GitHubApkUpdater {
         } catch (IllegalArgumentException e) {
             throw new UntrustedUpdateUrlException("GitHub 资源地址无效", e);
         }
-        // INVARIANT(§6.12)
         // Strictly lock APK and SHA256SUMS entry URLs to official https://github.com release path;
         // malpha.cc is strictly forbidden from hosting downloadable binaries or checksums.
         if (!trustedHttps(uri) || !"github.com".equalsIgnoreCase(uri.getHost())

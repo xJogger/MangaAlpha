@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.3, §2.4, §2.5, §2.9, §4.1, §4.2, §4.3, §4.4, §5.11)
+
 import (
 	"context"
 	"database/sql"
@@ -858,7 +860,7 @@ func (s *Store) RefreshUnionLibrary(ctx context.Context, unionLibraryID string) 
 // A directory named "file:..." and a One-Shot can share a legacy CID.
 // Disambiguate strictly via natural key (series.CID) in existingByCID (never deriving
 // legacy id.Series hashes) and anchor surviving series to their existing (ID, ShortID),
-// minting fresh 13-char TSIDs only for genuinely new series. INVARIANT(§2.9, §4.1)
+// minting fresh 13-char TSIDs only for genuinely new series.
 func disambiguateUnionSeriesIDs(desired map[string]*unionMergedSeries, existingByCID map[string]existingUnionSeries) {
 	keys := make([]string, 0, len(desired))
 	for key := range desired {
@@ -1768,7 +1770,7 @@ UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1,progress=progress+? WHER
 		}
 
 		// Chunked ownsTx == true path: run Phase 2 in bounded short transactions so
-		// large union libraries never hold SQLite's write lock across full-table syncs. INVARIANT(§2.4)
+		// large union libraries never hold SQLite's write lock across full-table syncs.
 		phaseWrites := 0
 		anyCatalogMutated := wroteIncrementalChunks
 		anyBookMetaUpdated := false
@@ -1960,7 +1962,7 @@ WHERE id=?`, now, now, unionLibraryID); err != nil {
 	if totalCatalogOps > unionBulkCacheBoostOps {
 		// Large union catalog writes run on an isolated ephemeral heavy-task
 		// connection so resident Store.db pooled connections stay locked at
-		// defaultSQLiteCacheSizeKB (-16384 KiB). INVARIANT(§2.5)
+		// defaultSQLiteCacheSizeKB (-16384 KiB).
 		if err := s.withHeavyTaskConn(ctx, heavyTaskConnOptions{}, runOwnedWritePhases); err != nil {
 			return UnionRefreshStats{}, err
 		}
@@ -2125,7 +2127,7 @@ SELECT EXISTS(
 	}
 	// Conservatively propagate NSFW status from ANY backing source series (or any
 	// volume with bgm_is_nsfw=1) to unlocked union metadata so a non-NSFW metadata
-	// winner can never expose NSFW volumes from another source. INVARIANT(§4.1, §4.4)
+	// winner can never expose NSFW volumes from another source.
 	nsfwWhere := `WHERE nsfw_lock=0 AND is_nsfw=0 AND series_id IN (
   SELECT us.id
   FROM series_metadata ssm
@@ -2694,6 +2696,7 @@ ORDER BY sp.user_id ASC, ub.id ASC, rtrim(sp.updated_at,'Z') DESC, ubs.priority 
 	return chosen, rows.Err()
 }
 
+// writeUnionReadProgressTx merges union/physical read progress by newer updated_at while enforcing atomic tombstone checks inside the write transaction.
 func writeUnionReadProgressTx(ctx context.Context, tx *sql.Tx, rows []unionReadProgressRow) error {
 	if len(rows) == 0 {
 		return nil
@@ -2879,7 +2882,7 @@ func shouldDriveUnionZipSyncForward(ctx context.Context, q catalogQuerier, union
 	}
 	// Bounded index-only probe: if the union library has fewer than half of global
 	// zip_indexes, driving from books(idx_books_library_size) avoids scanning a
-	// huge global zip_indexes covering index for a tiny union library. INVARIANT(§2.3)
+	// huge global zip_indexes covering index for a tiny union library.
 	var marker int
 	err := q.QueryRowContext(ctx, `
 SELECT 1 FROM books INDEXED BY idx_books_library_size
@@ -2895,7 +2898,7 @@ func queryUnionZipIndexesToSync(ctx context.Context, q catalogQuerier, unionLibr
 	//  - Reverse (large union library or sparse zip_indexes):
 	//    zip_indexes(idx_zip_indexes_summary) -> union_book_sources(idx_union_book_sources_src) -> books PK.
 	// Both directions enforce INDEXED BY idx_zip_indexes_summary, source_size=ub.size,
-	// minimum priority winner, and skip EPUB cross-replica copies. INVARIANT(§2.3, §4.2)
+	// minimum priority winner, and skip EPUB cross-replica copies.
 	const reverseSQL = `
 SELECT ub.id, ub.file_id, ub.name, ub.size, ub.sha1, ub.file_modified_at,
        ubs.source_book_id, ubs.priority,
@@ -2939,7 +2942,7 @@ WHERE ub.library_id=? AND ubs.source_size=ub.size AND uz.book_id IS NULL`
 			return nil, err
 		}
 		// EPUB index/layout records are strictly bound to their physical replica version;
-		// never copy across EPUB replicas by size alone. INVARIANT(§4.2)
+		// never copy across EPUB replicas by size alone.
 		if IsEPUBFileName(r.name) {
 			continue
 		}
@@ -4117,7 +4120,7 @@ func writebackUnionCatalogStateTx(ctx context.Context, tx *sql.Tx, bookIDs, seri
 		}
 	}
 	// Also capture any remaining books belonging to deleted union series so
-	// cascade-deleted books never lose user state. INVARIANT(§4.4)
+	// cascade-deleted books never lose user state.
 	if len(uniqueSeries) > 0 {
 		for _, chunk := range chunkStrings(uniqueSeries, sqlInChunkSize) {
 			args := make([]any, len(chunk))
@@ -5085,7 +5088,7 @@ func mergeUnionSeriesMetadataWriteback(dst *SeriesMetadata, src SeriesMetadata) 
 				dst.IsNSFW = src.IsNSFW
 			} else {
 				// Unlocked writeback is strictly monotonic: never let a stale 0
-				// clear a physical source's newly flagged is_nsfw=1. INVARIANT(§4.1, §4.4)
+				// clear a physical source's newly flagged is_nsfw=1.
 				dst.IsNSFW = dst.IsNSFW || src.IsNSFW
 			}
 		}
@@ -5200,7 +5203,7 @@ func derefInt64Ptr(p *int64) int64 {
 }
 
 // selectUnionWritebackTargets applies the three-branch owner library permission filter
-// when writing union-level entries back to physical sources: INVARIANT(§4.4)
+// when writing union-level entries back to physical sources
 //  1. If the owner has direct access to at least one departing/target physical library,
 //     expand ONLY to those authorized physical targets.
 //  2. Else if the owner has access to the union library and no direct access to any mapped
@@ -5456,7 +5459,7 @@ ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`)
 	}
 
 	// 1b. Kobo dismissed items (kobo_device_dismissed_items) writeback to departing/physical sources
-	//     reusing the three-branch owner library permission filter via kobo_devices.user_id. INVARIANT(§4.4, §5.11)
+	//     reusing the three-branch owner library permission filter via kobo_devices.user_id.
 	var hasDismissed int
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kobo_device_dismissed_items WHERE item_type='comic')`).Scan(&hasDismissed); err != nil {
 		return err

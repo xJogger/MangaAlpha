@@ -1,5 +1,7 @@
 package bangumi
 
+// INVARIANT(§3.4)
+
 import (
 	"bytes"
 	"context"
@@ -488,7 +490,7 @@ func (tm *trackerManager) UpdateConfig(ctx context.Context, upd TrackerConfigUpd
 	}
 
 	// Perform external network verification outside any lock so one user's token
-	// verification never stalls other users' tracker or OAuth operations. INVARIANT(§3.4)
+	// verification never stalls other users' tracker or OAuth operations.
 	var verifiedToken string
 	var verifiedUser TrackerUser
 	var verifiedExpiresAt string
@@ -874,7 +876,7 @@ func (tm *trackerManager) SyncSeries(ctx context.Context, seriesID string, manua
 		finalPrivate = remote.Private
 
 		patch := map[string]any{}
-		// Only promote 想读 -> 在读/读过, or 在读 -> 读过; never downgrade 读过/搁置/抛弃. INVARIANT(§3.4)
+		// Only promote 想读 -> 在读/读过, or 在读 -> 读过; never downgrade 读过/搁置/抛弃.
 		if remote.Type == CollectionTypeWish {
 			patch["type"] = desiredType
 			finalType = desiredType

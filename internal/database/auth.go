@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.9, §5.14)
+
 import (
 	"context"
 	"crypto/rand"
@@ -53,7 +55,7 @@ type basicIssuedSessionEntry struct {
 }
 
 // argonSem caps concurrent Argon2id derivations (4 x 32MiB = ~128MiB max) so public
-// login / Basic Auth floods cannot trigger OOM on low-memory hosts or containers. INVARIANT(§5.14)
+// login / Basic Auth floods cannot trigger OOM on low-memory hosts or containers.
 var argonSem = make(chan struct{}, 4)
 
 func (s *Store) HasAdmin(ctx context.Context) (bool, error) {
@@ -70,7 +72,7 @@ func (s *Store) HasAdmin(ctx context.Context) (bool, error) {
 
 // HasAdminReadOnly checks whether an administrator account exists using the
 // isolated read-only auth handle so maintenance-gate requests never contend
-// with an active write transaction. INVARIANT(§2.9)
+// with an active write transaction.
 func (s *Store) HasAdminReadOnly(ctx context.Context) (bool, error) {
 	roDB, err := s.ReadOnlyAuthDB()
 	if err != nil {
@@ -89,7 +91,7 @@ func (s *Store) HasAdminReadOnly(ctx context.Context) (bool, error) {
 
 // LookupSessionUserReadOnly validates an auth_sessions tokenHash against users
 // via the isolated read-only SQLite pool without executing any UPDATE/DELETE
-// (never bumps last_seen_at or prunes expired rows). INVARIANT(§2.9)
+// (never bumps last_seen_at or prunes expired rows).
 func (s *Store) LookupSessionUserReadOnly(ctx context.Context, tokenHash string) (User, bool, error) {
 	tokenHash = strings.TrimSpace(tokenHash)
 	if tokenHash == "" {
@@ -142,7 +144,7 @@ WHERE s.token_hash = ?`, tokenHash).Scan(
 }
 
 // ValidateSessionUserReadOnly hashes rawToken and verifies it via LookupSessionUserReadOnly
-// with strictly zero SQLite write operations. INVARIANT(§2.9)
+// with strictly zero SQLite write operations.
 func (s *Store) ValidateSessionUserReadOnly(ctx context.Context, rawToken string) (User, bool, error) {
 	rawToken = strings.TrimSpace(rawToken)
 	if rawToken == "" {
@@ -152,7 +154,7 @@ func (s *Store) ValidateSessionUserReadOnly(ctx context.Context, rawToken string
 }
 
 // LookupAPIKeyUserReadOnly validates an API key against users via the isolated
-// read-only SQLite pool without updating last_used_at. INVARIANT(§2.9)
+// read-only SQLite pool without updating last_used_at.
 func (s *Store) LookupAPIKeyUserReadOnly(ctx context.Context, rawKey string) (User, bool, error) {
 	rawKey = strings.TrimSpace(rawKey)
 	if rawKey == "" {
@@ -196,7 +198,7 @@ WHERE k.key_hash = ?`, sha256Hex(rawKey)).Scan(
 }
 
 // LookupUserByUsernameReadOnly queries users by username via the isolated
-// read-only SQLite pool with zero write-lock contention. INVARIANT(§2.9)
+// read-only SQLite pool with zero write-lock contention.
 func (s *Store) LookupUserByUsernameReadOnly(ctx context.Context, username string) (User, string, error) {
 	roDB, err := s.ReadOnlyAuthDB()
 	if err != nil {
@@ -231,7 +233,7 @@ WHERE username = ? COLLATE NOCASE`, strings.TrimSpace(username)).Scan(
 
 // VerifyUserPasswordReadOnly authenticates username+password via the isolated
 // read-only SQLite pool and the bounded argonSem concurrency cap without
-// executing any SQLite write transactions. INVARIANT(§2.9)
+// executing any SQLite write transactions.
 func (s *Store) VerifyUserPasswordReadOnly(ctx context.Context, username, password string) (User, bool, error) {
 	username = strings.TrimSpace(username)
 	if username == "" || password == "" {

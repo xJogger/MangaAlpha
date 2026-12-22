@@ -1,6 +1,8 @@
 // Package netguard provides pure-stdlib SSRF validation, safe HTTP clients,
-// and streaming download stall protection without introducing package init hooks. INVARIANT(§3.4, §5.8, §5.15)
+// and streaming download stall protection without introducing package init hooks.
 package netguard
+
+// INVARIANT(§3.4, §5.8, §5.15)
 
 import (
 	"context"
@@ -140,7 +142,7 @@ func resolveStrictFakeIP(override *bool) bool {
 //
 // Redirects are limited to at most 5 hops, validated at each hop, and strip
 // Authorization, Proxy-Authorization, and Cookie headers when crossing hosts
-// or downgrading from HTTPS to HTTP. INVARIANT(§3.4, §5.8, §5.15)
+// or downgrading from HTTPS to HTTP.
 func NewSafeHTTPClient(proxyURL string, timeout time.Duration) *http.Client {
 	return newSafeHTTPClient(proxyURL, timeout, safeClientOptions{})
 }
@@ -179,7 +181,7 @@ func newSafeHTTPClient(proxyURL string, timeout time.Duration, opts safeClientOp
 // NewSafeDownloadClient builds an SSRF-hardened *http.Client for large streaming
 // downloads without an overall http.Client.Timeout ceiling (Timeout == 0).
 // Connect (15s), TLS handshake (15s), and response header (30s) phases remain bounded;
-// pair response body reads with NewIdleTimeoutReader to guard against stalled streams. INVARIANT(§3.4, §5.8, §5.15)
+// pair response body reads with NewIdleTimeoutReader to guard against stalled streams.
 func NewSafeDownloadClient(proxyURL string) (*http.Client, error) {
 	return newSafeDownloadClient(proxyURL, safeClientOptions{})
 }

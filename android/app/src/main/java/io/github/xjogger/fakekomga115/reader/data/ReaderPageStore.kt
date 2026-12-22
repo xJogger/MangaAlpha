@@ -1,3 +1,5 @@
+// INVARIANT(§6.3, §6.11, §6.12)
+
 package io.github.xjogger.fakekomga115.reader.data
 
 import android.graphics.Bitmap
@@ -116,7 +118,6 @@ internal class ReaderPageStore(
      * Pure local-cache read-only lookup for already-committed disk files.
      * Immediately returns `null` on cache miss, closed store, or inactive session without
      * ever invoking [fetchPage] or creating/awaiting [inFlight] downloads.
-     * INVARIANT(§6.3, §6.11)
      */
     suspend fun openCachedOnly(
         book: ReaderBook,
@@ -417,7 +418,6 @@ internal class ReaderPageStore(
                             val created = InFlightDownload(key, page, page.cacheRevision, background)
                             // Singleflight per-page HTTP deduplication: LAZY start + invokeOnCompletion
                             // guarantees cancelling a prefetch waiter never hangs or aborts an active display page.
-                            // INVARIANT(§6.3, §6.12)
                             created.job = storeScope.launch(start = CoroutineStart.LAZY) {
                                 runDownload(created)
                             }

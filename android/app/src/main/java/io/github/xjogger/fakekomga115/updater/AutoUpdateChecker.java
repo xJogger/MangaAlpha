@@ -1,3 +1,5 @@
+// INVARIANT(§6.12)
+
 package io.github.xjogger.fakekomga115.updater;
 
 import android.content.Context;
@@ -21,7 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Shared 24-hour unmetered silent background update checker for both standard (remote mode)
- * and e-ink editions (API 23+ safe, pure Java). INVARIANT(§6.12)
+ * and e-ink editions (API 23+ safe, pure Java).
  */
 public final class AutoUpdateChecker {
     public static final String PREFS_NAME = "mangaalpha_auto_update";
@@ -99,7 +101,7 @@ public final class AutoUpdateChecker {
     /**
      * Returns true only when an active internet-capable unmetered network is present and past
      * the 24h success interval and 6h failure backoff. Offline/waking devices skip silently
-     * without recording a 6h failure lockout. INVARIANT(§6.12)
+     * without recording a 6h failure lockout.
      */
     public static boolean shouldAutoCheck(Context ctx, long nowMs) {
         if (ctx == null) return false;
@@ -122,7 +124,7 @@ public final class AutoUpdateChecker {
      * Singleflight silent background check on an IO thread. Invokes [listener] on the main thread
      * only when an un-dismissed newer official installable release (both APK and SHA256SUMS) is
      * discovered. Offline states skip without recording failure backoff; failures are silently
-     * logged via sanitized [DiagnosticsLog] without dialogs or toasts. INVARIANT(§6.12)
+     * logged via sanitized [DiagnosticsLog] without dialogs or toasts.
      */
     public static void maybeCheckInBackground(Context ctx, Listener listener) {
         if (ctx == null) return;
@@ -144,7 +146,7 @@ public final class AutoUpdateChecker {
                     if (isNewer && !isInstallableRelease(release)) {
                         // Server-only release or CI still uploading APK/SHA256SUMS: never show home
                         // banner, never cache an uninstallable version (prevents 404 install button),
-                        // and do not lock the 24h KEY_LAST_CHECK_AT_MS window. INVARIANT(§6.12)
+                        // and do not lock the 24h KEY_LAST_CHECK_AT_MS window.
                         clearCachedIfMatchingVersion(appCtx, release.version);
                         prefs(appCtx).edit().putLong(KEY_LAST_FAIL_AT_MS, currentTimeMillis()).apply();
                         DiagnosticsLog.append(appCtx, "info", "android_update", "auto_check_asset_pending",

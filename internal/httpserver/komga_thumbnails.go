@@ -1,5 +1,7 @@
 package httpserver
 
+// INVARIANT(§2.8, §5.14)
+
 import (
 	"bytes"
 	"context"
@@ -132,7 +134,7 @@ func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	rawID := chi.URLParam(r, "seriesID")
 	// Resolve external 13-char TSID to internal series.id before hitting on-disk
-	// thumbnail caches so legacy libraries keep 100% cache compatibility. INVARIANT(§2.8)
+	// thumbnail caches so legacy libraries keep 100% cache compatibility.
 	internalID, rErr := s.store.ResolveSeriesID(r.Context(), rawID)
 	if writeThumbnailCanceled(w, r, rErr) {
 		return
@@ -174,12 +176,12 @@ func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
 	s.writeKomgaCover(w, r, data)
 }
 
-// komgaBookThumbnail serves strictly book-own covers without borrowing the owning series cover. INVARIANT(§5.14)
+// komgaBookThumbnail serves strictly book-own covers without borrowing the owning series cover.
 func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	rawID := chi.URLParam(r, "bookID")
 	// Resolve external 13-char TSID to internal book.id before hitting on-disk
-	// thumbnail caches so legacy libraries keep 100% cache compatibility. INVARIANT(§2.8)
+	// thumbnail caches so legacy libraries keep 100% cache compatibility.
 	internalID, rErr := s.store.ResolveBookID(r.Context(), rawID)
 	if writeThumbnailCanceled(w, r, rErr) {
 		return
@@ -287,7 +289,7 @@ func (s *Server) komgaBookPageThumbnail(w http.ResponseWriter, r *http.Request) 
 }
 
 // komgaPageImageHead serves HEAD /api/v1/books/{bookID}/pages/{pageNumber} without
-// opening unindexed cold archives or triggering read progress, prefetch, or thumbnail generation. INVARIANT(§5.14)
+// opening unindexed cold archives or triggering read progress, prefetch, or thumbnail generation.
 func (s *Server) komgaPageImageHead(w http.ResponseWriter, r *http.Request) {
 	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
 	if err != nil {
@@ -349,7 +351,7 @@ func (s *Server) komgaPageImageHead(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	// Cold archive without zip_indexes: NEVER open or unpack on HEAD. INVARIANT(§5.14)
+	// Cold archive without zip_indexes: NEVER open or unpack on HEAD.
 	if book.PageCount > 0 && pageNumber > book.PageCount {
 		w.WriteHeader(http.StatusNotFound)
 		return

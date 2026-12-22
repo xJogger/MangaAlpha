@@ -2,6 +2,8 @@
 
 package fswatch
 
+// INVARIANT(§2.6)
+
 import (
 	"bytes"
 	"context"
@@ -289,7 +291,7 @@ func (w *linuxWatcher) Start(parentCtx context.Context) error {
 	w.mu.Unlock()
 
 	// Start event reader and asynchronous recursive watch registration in background
-	// so server startup is never blocked by large directory trees. INVARIANT(§2.6)
+	// so server startup is never blocked by large directory trees.
 	w.wg.Add(2)
 	go w.eventLoop()
 	go w.initialRegisterLoop()
@@ -832,7 +834,7 @@ func (w *linuxWatcher) handleDirEvent(mask, cookie uint32, childRel string) {
 }
 
 func (w *linuxWatcher) handleFileEvent(mask uint32, childRel string) {
-	// Ordinary file IN_CREATE MUST NOT trigger ingest: wait for IN_CLOSE_WRITE or IN_MOVED_TO. INVARIANT(§2.6)
+	// Ordinary file IN_CREATE MUST NOT trigger ingest: wait for IN_CLOSE_WRITE or IN_MOVED_TO.
 	switch {
 	case mask&unix.IN_CLOSE_WRITE != 0:
 		w.emitEvent(Event{

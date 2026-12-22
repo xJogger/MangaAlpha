@@ -1,3 +1,5 @@
+// INVARIANT(§6.12)
+
 package io.github.xjogger.fakekomga115.shell
 
 import okhttp3.Call
@@ -37,7 +39,7 @@ import javax.net.ssl.X509TrustManager
  *    valid LE chains) and Google Trust Services GTS Root R1 & R4 (so Android 6/7 clients
  *    survive Cloudflare Pages CA issuer rotations between Let's Encrypt and GTS).
  * 3. Optional per-origin TOFU leaf SHA-256 pinning (ONLY when [allowTofu] is true;
- *    strictly disabled for [ServerHttp.publicHttpsClient]). INVARIANT(§6.12)
+ *    strictly disabled for [ServerHttp.publicHttpsClient]).
  */
 class CompositeX509TrustManager internal constructor(
     private val systemTrustManager: X509TrustManager,
@@ -157,7 +159,6 @@ class CompositeX509TrustManager internal constructor(
     }
 
     companion object {
-        // INVARIANT(§6.12)
         // Bundled official roots cover Let's Encrypt (ISRG X1/X2) and Google Trust Services (GTS R1/R4)
         // for Android 6/7 TLS anti-rotation without relaxing publicHttpsClient allowTofu=false.
         private val BUNDLED_ROOT_RESOURCE_NAMES = listOf(

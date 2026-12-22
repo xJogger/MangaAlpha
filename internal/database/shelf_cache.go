@@ -169,6 +169,7 @@ func normalizeTriggerSQL(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+// createShelfRevisions compares full sqlite_master SQL to self-heal drifted triggers via DROP+CREATE. INVARIANT(§1.4)
 func createShelfRevisions(db *sql.DB) error {
 	if err := ensureShelfRevisionTable(db); err != nil {
 		return err

@@ -1,5 +1,7 @@
 package diagnostics
 
+// INVARIANT(§5.6, §5.12)
+
 import (
 	"bufio"
 	"bytes"
@@ -68,7 +70,7 @@ type coverTimeoutThrottleKey struct {
 }
 
 // Event is a strictly allow-listed, sanitized diagnostic record.
-// Never store tokens, passwords, cookies, API keys, full URLs, or private file paths. INVARIANT(§5.6, §5.12)
+// Never store tokens, passwords, cookies, API keys, full URLs, or private file paths.
 type Event struct {
 	Timestamp     string         `json:"ts"`
 	Level         string         `json:"level"`
@@ -943,7 +945,6 @@ func containsNonASCII(s string) bool {
 // isSafeDiagnosticRoute allowlists known internal HTTP routes and non-private
 // single-segment tokens while fail-closing on any multi-segment filesystem path
 // (Synology /volume1/, Docker /data/, /media/, /manga/, /share/, custom mounts, etc.).
-// INVARIANT(§5.6)
 func isSafeDiagnosticRoute(candidate string) bool {
 	if candidate == "" || strings.Contains(candidate, "..") || strings.ContainsAny(candidate, " \t\\") {
 		return false

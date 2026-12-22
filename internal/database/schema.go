@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.8)
+
 const schema = `
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -781,7 +783,7 @@ CREATE INDEX IF NOT EXISTS idx_books_lib_sort_cre ON books(library_id, sort_crea
 const booksPerformanceIndexes = booksSizeIndexes + booksSortKeyIndexes
 
 // Partial unique short_id indexes keep legacy test fixtures inserting empty short_id safe
-// while guaranteeing O(log N) TSID lookups when queries include `short_id <> ”`. INVARIANT(§2.8)
+// while guaranteeing O(log N) TSID lookups when queries include `short_id <> ”`.
 const shortIDPartialIndexes = `
 CREATE UNIQUE INDEX IF NOT EXISTS idx_libraries_short_id ON libraries(short_id) WHERE short_id <> '';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_series_short_id ON series(short_id) WHERE short_id <> '';
@@ -797,7 +799,7 @@ const seriesMetadataPublisherNSFWIndex = `CREATE INDEX IF NOT EXISTS idx_series_
 const bookMetadataNSFWIndex = `CREATE INDEX IF NOT EXISTS idx_book_metadata_nsfw ON book_metadata(book_id) WHERE bgm_is_nsfw = 1`
 
 // Partial index on non-empty book_metadata.custom_cover_path keeps live-reference checks
-// O(log N) when guarding book-covers/ files from premature deletion. INVARIANT(§2.8)
+// O(log N) when guarding book-covers/ files from premature deletion.
 const bookMetadataCustomCoverPathIndex = `CREATE INDEX IF NOT EXISTS idx_book_metadata_custom_cover_path ON book_metadata(custom_cover_path) WHERE custom_cover_path <> ''`
 
 const legacyCoverRefIndexes = `
@@ -1056,7 +1058,7 @@ CREATE INDEX IF NOT EXISTS idx_retained_progress_users_retained ON retained_prog
 `
 
 // Scoped external book key index pairs (ext_source_id, series_ext_entry_id, ext_entry_id) so
-// open-meta per-series book_keys (e.g. "01.zip") never collide across series. INVARIANT(§2.8)
+// open-meta per-series book_keys (e.g. "01.zip") never collide across series.
 const retainedBookExtIndex = `CREATE INDEX IF NOT EXISTS idx_retained_book_ext ON retained_user_records(ext_source_id, series_ext_entry_id, ext_entry_id) WHERE record_kind = 'book' AND series_ext_entry_id <> '' AND ext_entry_id <> ''`
 
 const unionBookMetadataDirtySchema = `

@@ -2,6 +2,8 @@
 
 package main
 
+// INVARIANT(§5.12)
+
 import (
 	"context"
 	"errors"
@@ -321,7 +323,7 @@ func newServerLogger(dataDir string, trayMode bool) (*slog.Logger, string, func(
 	if err != nil {
 		return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})), "", func() {}
 	}
-	// Under -H=windowsgui, os.Stdout may hold an invalid handle; log directly to the rolling log file. INVARIANT(§5.12)
+	// Under -H=windowsgui, os.Stdout may hold an invalid handle; log directly to the rolling log file.
 	return slog.New(slog.NewTextHandler(rw, &slog.HandlerOptions{Level: slog.LevelInfo})), logPath, rw.Close
 }
 
@@ -428,7 +430,7 @@ func runWindowsTrayLoop(cancel context.CancelFunc, cfg trayConfig, readyCh chan<
 	}
 
 	// Use a normal hidden top-level window (hWndParent = 0, never shown) rather than
-	// HWND_MESSAGE so Windows delivers TaskbarCreated and WM_ENDSESSION broadcasts. INVARIANT(§5.12)
+	// HWND_MESSAGE so Windows delivers TaskbarCreated and WM_ENDSESSION broadcasts.
 	hwnd, _, createErr := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),

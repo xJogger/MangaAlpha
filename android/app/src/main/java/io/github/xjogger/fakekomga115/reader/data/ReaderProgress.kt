@@ -1,3 +1,5 @@
+// INVARIANT(§3.7, §6.5)
+
 package io.github.xjogger.fakekomga115.reader.data
 
 import android.content.Context
@@ -125,7 +127,6 @@ internal class MemoryProgressQueueStore : ProgressQueueStore {
 
 // Persist offline reading progress strictly bucketed by (originKey, userId) with monotonic
 // (writerId, sequence) headers so account/server switches never cross-write or roll back state.
-// INVARIANT(§3.7, §6.5)
 internal class SharedPreferencesProgressQueueStore(private val prefs: SharedPreferences) : ProgressQueueStore {
     private data class BucketState(
         val writerId: String,
@@ -439,7 +440,6 @@ object ReaderProgressReplayer {
     }
 
     // Coalesce in-flight offline progress replays per (originKey, userId) on ReaderWrites.scope.
-    // INVARIANT(§3.7, §6.5)
     internal fun replayIfPending(
         store: ProgressQueueStore,
         session: ReaderPreferences.Session,

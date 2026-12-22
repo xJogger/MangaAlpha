@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§1.3, §2.8)
+
 import (
 	"context"
 	"database/sql"
@@ -295,7 +297,7 @@ func (s *Store) resolveSeriesNSFWPolicy(ctx context.Context, rawMode string, inc
 		mode = "exclude"
 	}
 
-	// Database-layer defense-in-depth fail-closed NSFW boundary for scoped user queries. INVARIANT(§1.3)
+	// Database-layer defense-in-depth fail-closed NSFW boundary for scoped user queries.
 	if scoped && !includeHidden && !showNSFW {
 		if mode == "only" {
 			return resolvedNSFWPolicy{mode: "exclude", emptyResult: true}
@@ -303,7 +305,7 @@ func (s *Store) resolveSeriesNSFWPolicy(ctx context.Context, rawMode string, inc
 		mode = "exclude"
 	}
 
-	// Excluding tag/genre "nsfw" forces full NSFW exclusion and contradicts nsfw=only. INVARIANT(§1.3)
+	// Excluding tag/genre "nsfw" forces full NSFW exclusion and contradicts nsfw=only.
 	if hasExcludeNSFWToken(excludeTags) || hasExcludeNSFWToken(excludeGenres) {
 		if mode == "only" {
 			return resolvedNSFWPolicy{mode: "exclude", emptyResult: true}
@@ -1770,7 +1772,7 @@ func buildSeriesFilters(q SeriesQuery, enabledLibs []string, userID string) (str
 	}
 	if strictExcludeNSFW {
 		// Excluding tag/genre "nsfw" hides sm.is_nsfw=1, sm.age_rating>=18, and single-book
-		// bm.bgm_is_nsfw=1 via indexed lookups (partial index idx_book_metadata_nsfw). INVARIANT(§1.3, §2.8)
+		// bm.bgm_is_nsfw=1 via indexed lookups (partial index idx_book_metadata_nsfw).
 		clauses = append(clauses,
 			"NOT EXISTS (SELECT 1 FROM series_metadata sm_age WHERE sm_age.series_id=s.id AND sm_age.age_rating>=18)",
 			"s.id NOT IN (SELECT b_nsfw.series_id FROM book_metadata bm_nsfw CROSS JOIN books b_nsfw ON b_nsfw.id=bm_nsfw.book_id WHERE bm_nsfw.bgm_is_nsfw=1)",

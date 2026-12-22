@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.3, §2.5, §2.9)
+
 import (
 	"context"
 	"database/sql"
@@ -125,7 +127,7 @@ func ensureShortIDAndBookSortIndexes(db *sql.DB) error {
 	}
 	if hasData {
 		// Non-empty legacy DB: leave heavy index drop/create to RunStartupUpgrade
-		// so the main startup path stays <50ms with zero large-table scans. INVARIANT(§2.9)
+		// so the main startup path stays <50ms with zero large-table scans.
 		return nil
 	}
 	// Empty / brand-new database: swap any legacy book expression indexes and
@@ -182,7 +184,7 @@ func (s *Store) startupUpgradeNeeds(ctx context.Context) (needsFused, needsBookV
 // NeedsStartupUpgrade reports whether this main database still requires the
 // one-time fused TSID + two-level sort-key upgrade, derived book-version
 // alignment, or a main-DB FTS5 rebuild (lagging FTS version, shifted rowid
-// anchors, or missing/empty FTS index). INVARIANT(§2.9)
+// anchors, or missing/empty FTS index).
 func (s *Store) NeedsStartupUpgrade(ctx context.Context) (bool, error) {
 	needsFused, needsBookVerV2, needSeriesFTS, needBooksFTS, err := s.startupUpgradeNeeds(ctx)
 	if err != nil {
@@ -214,7 +216,7 @@ func (s *Store) StartStartupUpgradeIfNeeded(gate *upgrade.Gate) bool {
 // countBookDerivedVersionRows counts the rows scanned by the 5-table derived
 // book-version alignment pass using covering indexes only (zip_indexes strictly
 // via idx_zip_indexes_summary; books EPUB state strictly via partial index
-// idx_books_epub_state_nonempty). INVARIANT(§2.9)
+// idx_books_epub_state_nonempty).
 func (s *Store) countBookDerivedVersionRows(ctx context.Context) (int64, error) {
 	queries := []string{
 		`SELECT COUNT(*) FROM series_thumbnails`,
@@ -239,7 +241,7 @@ func (s *Store) countBookDerivedVersionRows(ctx context.Context) (int64, error) 
 // idempotent, crash-recoverable, serializes concurrent callers, cancels cleanly
 // when either ctx or Store.Close() stops, guarantees ftsSeriesReady &&
 // ftsBooksReady == true on success, and reports progress to gate (if non-nil)
-// without calling gate.MarkReady(). INVARIANT(§2.9)
+// without calling gate.MarkReady().
 func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error {
 	if s == nil || s.db == nil {
 		return nil
@@ -513,7 +515,7 @@ func (s *Store) runFusedStartupUpgrade(ctx context.Context, gate *upgrade.Gate, 
 
 	// Run fused startup migration on an isolated ephemeral heavy-task connection
 	// with dynamic cache_size on large DBs (>= 4 MiB) so resident Store.db pooled
-	// connections stay permanently locked at defaultSQLiteCacheSizeKB (-16384 KiB). INVARIANT(§2.5)
+	// connections stay permanently locked at defaultSQLiteCacheSizeKB (-16384 KiB).
 	if err := s.withHeavyTaskConnIfLarge(ctx, heavyTaskConnOptions{}, func(conn *sql.Conn) error {
 		return runFusedStartupUpgradeOnConn(ctx, conn, now, gate, progressBase, rowsTotal, maxBookRowID, maxSeriesRowID, preRecordedOldVers)
 	}); err != nil {
@@ -638,7 +640,7 @@ ORDER BY started_at ASC`)
 	// Step 4: Drop the 4 legacy expression book sort indexes (and idx_books_short_id if partial run)
 	// before bulk-updating books so SQLite avoids per-row index churn.
 	// Also ensure the crash-recoverable book_version_v2_pending staging table exists
-	// before mutating books.file_modified_at so retries never lose pre-upgrade versions. INVARIANT(§2.9)
+	// before mutating books.file_modified_at so retries never lose pre-upgrade versions.
 	if _, err := conn.ExecContext(ctx, bookVersionV2PendingTableDDL); err != nil {
 		return fmt.Errorf("create book_version_v2_pending: %w", err)
 	}
@@ -656,7 +658,7 @@ ORDER BY started_at ASC`)
 	}
 
 	// Step 5: Single-pass PK cursor scan of books (WHERE rowid > ? ORDER BY rowid ASC LIMIT 10000),
-	// accumulating per-series rollups in memory in the same pass (zero second GROUP BY scan). INVARIANT(§2.9)
+	// accumulating per-series rollups in memory in the same pass (zero second GROUP BY scan).
 	sourceBookMeta := make(map[string]upgradeSourceBookMeta, len(neededSourceBooks))
 	seriesAggs := make(map[string]*upgradeSeriesAgg)
 	accumulateSeriesAgg := func(seriesID, cleanMod, cleanCre, batchCreated, contentUpd string) {
@@ -1739,7 +1741,7 @@ func recordPreUpgradeBookVersion(dst map[string]string, b upgradeBookRow, newFil
 // abnormal timestamp sanitization to NULL, or union virtual book timestamp
 // backfill from its winning physical source. Uses exact prefix matching rather
 // than colon splitting so Windows drive letters and HH:MM:SS timestamps are
-// preserved verbatim. INVARIANT(§2.9)
+// preserved verbatim.
 func canonicalizeDerivedBookVersion(oldVer string, b upgradeBookVerRow, isUnion bool, now time.Time) (newVer string, changed bool) {
 	if oldVer == "" {
 		return "", false
@@ -1809,7 +1811,7 @@ WHERE id IN `+Placeholders(len(chunk)), args...)
 // before back-querying books or issuing UPDATEs. Whole-second and already-canonical
 // millisecond UTC timestamps within [1971, now+24h] can never be altered by
 // canonicalizeDerivedBookVersion, eliminating unnecessary books lookups and
-// zip_indexes overflow-page rewrites on unchanged rows. INVARIANT(§2.3)
+// zip_indexes overflow-page rewrites on unchanged rows.
 func derivedBookVersionNeedsCheck(ver string, hasUnionLibs bool, now time.Time) bool {
 	if ver == "" {
 		return false
@@ -2156,7 +2158,7 @@ LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
 	}
 
 	// 3. zip_indexes (covering summary index cursor + Go in-memory pre-filter so
-	// unchanged rows never touch books or rewrite index_json overflow pages). INVARIANT(§2.3)
+	// unchanged rows never touch books or rewrite index_json overflow pages).
 	{
 		reportProgress(subStageAlignZipIndexes)
 		type rowItem struct {
@@ -2465,7 +2467,7 @@ LIMIT ?`, lastBookID, bookVersionMigrationChunkSize)
 
 	// 5b. Propagate changed physical-source versions to winning union virtual books
 	// that have no rows of their own in the 5 derived tables (Path 3 v4.7.1 -> v4.7.2).
-	// Uses idx_union_book_sources_src + PK prefix seek (zero SCAN / zero TEMP B-TREE). INVARIANT(§2.9)
+	// Uses idx_union_book_sources_src + PK prefix seek (zero SCAN / zero TEMP B-TREE).
 	if len(unionLibIDs) > 0 && len(changedOldVers) > 0 {
 		sourceIDs := make([]string, 0, len(changedOldVers))
 		for bookID := range changedOldVers {
@@ -2612,7 +2614,7 @@ func (s *Store) runBookVersionV2UpgradeWithProgress(ctx context.Context, preReco
 	var changedOldVers map[string]string
 	var unionZipCopied int
 	// Run 5-table derived-version alignment on an isolated ephemeral heavy-task
-	// connection with dynamic cache_size on large DBs (>= 4 MiB) and bulk_mode=1. INVARIANT(§2.5)
+	// connection with dynamic cache_size on large DBs (>= 4 MiB) and bulk_mode=1.
 	if err := s.withHeavyTaskConnIfLarge(ctx, heavyTaskConnOptions{}, func(conn *sql.Conn) error {
 		var err error
 		changedOldVers, unionZipCopied, err = migrateBookDerivedVersionsWithStats(ctx, conn, now, preRecordedOldVers, onProgress)

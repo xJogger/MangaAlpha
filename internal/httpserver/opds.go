@@ -1,5 +1,7 @@
 package httpserver
 
+// INVARIANT(§5.1, §5.14)
+
 import (
 	"bytes"
 	"context"
@@ -329,7 +331,7 @@ func parsePositiveInt64(raw string) (int64, bool) {
 // listPagesDetached indexes a single book on demand while detaching from short client
 // timeouts (such as KOReader's 5s FEED_BLOCK_TIMEOUT). Already-indexed books bypass the
 // detached semaphore for instant SQLite reads; at most opdsDetachedIndexMaxConcurrent
-// cold archives may index in the background at once so detached goroutines never pile up. INVARIANT(§5.1)
+// cold archives may index in the background at once so detached goroutines never pile up.
 func (s *Server) listPagesDetached(ctx context.Context, book database.Book) ([]archive.PageEntry, error) {
 	if s.archive == nil {
 		return nil, archive.ErrUnsupportedArchive
@@ -420,7 +422,7 @@ func convertImageToJPEG(ctx context.Context, raw []byte, mimeType string) ([]byt
 
 // serveOPDSPageImage streams a single page for both /api/opds/v1.2 and /opds/v1.2.
 // It strictly separates real page turns / close-time reports (updateProgress=true)
-// from speculative prefetches (updateProgress=false) so prefetching never pollutes progress. INVARIANT(§5.1)
+// from speculative prefetches (updateProgress=false) so prefetching never pollutes progress.
 func (s *Server) serveOPDSPageImage(w http.ResponseWriter, r *http.Request, book database.Book, rawPageNum string, defaultZeroBased bool, requireExplicitUpdateFlag bool) {
 	rawNum, err := strconv.Atoi(strings.TrimSpace(rawPageNum))
 	if err != nil {
@@ -503,7 +505,7 @@ func (s *Server) recordOPDSReadProgress(ctx context.Context, book database.Book,
 	completed := totalPages > 0 && page1 >= totalPages
 	if !completed {
 		if existing, ok, err := s.store.BookReadProgress(ctx, book.ID); err == nil && ok && existing.Completed {
-			// Do not downgrade an already-completed book back to in-progress when re-reading earlier pages. INVARIANT(§5.1)
+			// Do not downgrade an already-completed book back to in-progress when re-reading earlier pages.
 			return
 		}
 	}
@@ -1161,7 +1163,7 @@ func (s *Server) renderSuwayomiChapterList(
 		// Do NOT emit "Progress: N of M" in chapter list summaries: when /metadata omits
 		// pse:lastRead on a completed chapter (to reopen from page 1), opdsforcomic's
 		// suwayomiProgressFromItem() regex fallback would otherwise parse "Progress: N of N"
-		// and jump straight to the last page. /metadata always supplies authoritative pse:lastRead. INVARIANT(§5.1)
+		// and jump straight to the last page. /metadata always supplies authoritative pse:lastRead.
 		var sumParts []string
 		sumParts = append(sumParts, formatBytes(b.Size))
 		if b.PageCount > 0 {
@@ -1499,7 +1501,7 @@ func (s *Server) opdsSuwayomiSeriesThumbnail(w http.ResponseWriter, r *http.Requ
 	s.serveSeriesThumbOrPlaceholder(w, r, series.ID)
 }
 
-// opdsSuwayomiChapterThumbnail serves strictly book-own covers without series fallback. INVARIANT(§5.14)
+// opdsSuwayomiChapterThumbnail serves strictly book-own covers without series fallback.
 func (s *Server) opdsSuwayomiChapterThumbnail(w http.ResponseWriter, r *http.Request) {
 	sRow, okS := parsePositiveInt64(chi.URLParam(r, "seriesID"))
 	bRow, okB := parsePositiveInt64(chi.URLParam(r, "chapterID"))
@@ -2001,7 +2003,7 @@ func (s *Server) opdsKomgaPublishers(w http.ResponseWriter, r *http.Request) {
 // buildKomgaOPDSBookEntry creates an OPDS entry for a book under /opds/v1.2.
 // Indexed books expose an OPDS-PSE page stream link directly (no whole-file download).
 // Unindexed books expose a subsection link to /opds/v1.2/books/{bookID} so listing
-// a series NEVER triggers eager archive downloads across remote 115 / WebDAV storage. INVARIANT(§5.1)
+// a series NEVER triggers eager archive downloads across remote 115 / WebDAV storage.
 func buildKomgaOPDSBookEntry(
 	book database.Book,
 	seriesTitle string,
@@ -2403,7 +2405,7 @@ func (s *Server) opdsKomgaSeriesThumbnail(w http.ResponseWriter, r *http.Request
 	s.serveSeriesThumbOrPlaceholder(w, r, series.ID)
 }
 
-// opdsKomgaBookThumbnail serves strictly book-own covers without series fallback. INVARIANT(§5.14)
+// opdsKomgaBookThumbnail serves strictly book-own covers without series fallback.
 func (s *Server) opdsKomgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
 	if err != nil {

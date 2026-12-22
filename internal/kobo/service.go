@@ -1,5 +1,7 @@
 package kobo
 
+// INVARIANT(§5.1, §5.4)
+
 import (
 	"archive/zip"
 	"context"
@@ -125,7 +127,7 @@ const maxCachedComicCoverBytes = 16 << 20
 
 // ReadCachedComicCover reads OEBPS/images/1.jpg from an already-cached
 // .kepub.epub artifact in kobo-cache without opening the source archive or
-// triggering conversion. INVARIANT(§5.4)
+// triggering conversion.
 func (s *Service) ReadCachedComicCover(book database.Book, device database.KoboDevice) ([]byte, bool) {
 	if s == nil || s.Cache == nil || book.ID == "" || archive.IsEPUB(book.Name) {
 		return nil, false
@@ -415,7 +417,7 @@ func comicCacheKeyWithVersion(book database.Book, bookVer string, device databas
 // ComicCacheKey returns the unified conversion cache key for a comic book and
 // device profile. Series display metadata (title, authors, summary, language,
 // sort number) is intentionally excluded so metadata edits never invalidate
-// cached .kepub.epub artifacts on disk. INVARIANT(§5.4)
+// cached .kepub.epub artifacts on disk.
 func ComicCacheKey(book database.Book, device database.KoboDevice) CacheKey {
 	return comicCacheKeyWithVersion(book, archive.BookVersion(book), device)
 }
@@ -767,7 +769,7 @@ func (s *Service) enqueueComics(ctx context.Context, device database.KoboDevice,
 		if !scope.DisplaysLibrary(book.LibraryID) {
 			continue
 		}
-		// EPUB/KEPUB books use direct passthrough streaming on Kobo; never enqueue implicit unpacking. INVARIANT(§5.1)
+		// EPUB/KEPUB books use direct passthrough streaming on Kobo; never enqueue implicit unpacking.
 		if archive.IsEPUB(book.Name) {
 			continue
 		}
@@ -1049,7 +1051,7 @@ func diffEntitlements(previous, desired []database.KoboEntitlement) []database.K
 // MigrateLegacyBookVersions aligns on-disk Kobo KePub cache files, comic page
 // maps, and committed entitlement revisions after startup book-version
 // canonicalization. It is idempotent and returns immediately when oldVersions is
-// empty or no Kobo devices exist. INVARIANT(§5.4)
+// empty or no Kobo devices exist.
 func (s *Service) MigrateLegacyBookVersions(ctx context.Context, oldVersions map[string]string) error {
 	if s == nil || s.store == nil || len(oldVersions) == 0 {
 		return nil

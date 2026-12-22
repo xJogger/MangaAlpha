@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.8, §2.9)
+
 import (
 	"strings"
 	"unicode"
@@ -457,7 +459,7 @@ func buildExcludeTaxonomyPredicate(colExpr string, rawValues []string) (string, 
 }
 
 // buildSeriesExcludeGenresClause compiles genre exclusions into a correlated NOT EXISTS
-// probe over series_genres covering indexes instead of a high-cardinality NOT IN temp B-tree. INVARIANT(§2.8, §2.9)
+// probe over series_genres covering indexes instead of a high-cardinality NOT IN temp B-tree.
 func buildSeriesExcludeGenresClause(seriesIDCol string, rawValues []string) (string, []any) {
 	pred, args := buildExcludeTaxonomyPredicate("sg.genre", rawValues)
 	if pred == "" {
@@ -467,7 +469,7 @@ func buildSeriesExcludeGenresClause(seriesIDCol string, rawValues []string) (str
 }
 
 // buildSeriesExcludeTagsClause compiles tag exclusions into correlated NOT EXISTS probes
-// over both series_tags and series_book_tags covering indexes without temp B-trees. INVARIANT(§2.8)
+// over both series_tags and series_book_tags covering indexes without temp B-trees.
 func buildSeriesExcludeTagsClause(seriesIDCol string, rawValues []string) (string, []any) {
 	stPred, stArgs := buildExcludeTaxonomyPredicate("st.tag", rawValues)
 	if stPred == "" {
@@ -496,7 +498,7 @@ func hasExcludeNSFWToken(values []string) bool {
 }
 
 // buildSeriesSearchSQL builds an FTS5-backed parameterized SQL condition for series table alias "s".
-// Free-text terms must never fall back to unindexed full-table LIKE/cjk_contains scans. INVARIANT(§2.8)
+// Free-text terms must never fall back to unindexed full-table LIKE/cjk_contains scans.
 func buildSeriesSearchSQL(raw string) (string, []any) {
 	expr := parseSearchQuery(raw)
 	if expr == nil {
@@ -540,7 +542,7 @@ func renderSeriesSearchExpr(expr searchExpr, args *[]any) string {
 			return ""
 		}
 		if sub == "0" {
-			// Negating an empty/stripped operand (e.g. "NOT ー") must never expand to TRUE. INVARIANT(§2.8)
+			// Negating an empty/stripped operand (e.g. "NOT ー") must never expand to TRUE.
 			return "0"
 		}
 		return "(NOT " + sub + ")"
@@ -561,7 +563,7 @@ func renderSeriesSearchExpr(expr searchExpr, args *[]any) string {
 		phrase := cjk.FTSQueryPhrase(val)
 		if folded == "" || phrase == "" {
 			// Stripped punctuation/symbols with no FTS5 tokens must return constant false
-			// rather than expanding into unindexed full-table LIKE scans. INVARIANT(§2.8)
+			// rather than expanding into unindexed full-table LIKE scans.
 			return "0"
 		}
 		switch node.field {
@@ -589,7 +591,7 @@ func renderSeriesSearchExpr(expr searchExpr, args *[]any) string {
 }
 
 // buildBookSearchSQL builds an FTS5-backed parameterized SQL condition for books table alias "b".
-// Free-text terms must never fall back to unindexed full-table LIKE/cjk_contains/json_each scans. INVARIANT(§2.8)
+// Free-text terms must never fall back to unindexed full-table LIKE/cjk_contains/json_each scans.
 func buildBookSearchSQL(raw string) (string, []any) {
 	expr := parseSearchQuery(raw)
 	if expr == nil {
@@ -654,7 +656,7 @@ func renderBookSearchExpr(expr searchExpr, args *[]any) string {
 		phrase := cjk.FTSQueryPhrase(val)
 		if folded == "" || phrase == "" {
 			// Stripped punctuation/symbols with no FTS5 tokens must return constant false
-			// rather than expanding into unindexed full-table scans. INVARIANT(§2.8)
+			// rather than expanding into unindexed full-table scans.
 			return "0"
 		}
 		switch node.field {
@@ -805,7 +807,7 @@ func renderSeriesCandidateSet(expr searchExpr, args *[]any) (string, bool) {
 }
 
 // buildBookSearchCandidateSQL builds an FTS5-backed set query returning
-// matching `book_rowid` values. INVARIANT(§2.8)
+// matching `book_rowid` values.
 func buildBookSearchCandidateSQL(raw string, libs []string) (string, []any, bool) {
 	if len(libs) == 0 {
 		return "", nil, false

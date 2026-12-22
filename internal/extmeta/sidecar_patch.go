@@ -1,5 +1,7 @@
 package extmeta
 
+// INVARIANT(§2.8, §5.15)
+
 import (
 	"context"
 	"database/sql"
@@ -155,7 +157,7 @@ func (m *Manager) patchGalleryV1SidecarUnicode(ctx context.Context, src database
 	}
 
 	// Phase 2 entrance (< 0.5ms write lock): register per-source wait channel and
-	// unload the immutable=1 read-only sidecar handle once in-flight readers drain. INVARIANT(§2.8, §5.15)
+	// unload the immutable=1 read-only sidecar handle once in-flight readers drain.
 	patchStart := time.Now()
 	m.mu.Lock()
 	if m.closed {

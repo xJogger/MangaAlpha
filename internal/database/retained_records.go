@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.8)
+
 import (
 	"context"
 	"crypto/rand"
@@ -354,7 +356,7 @@ func parseRetainedPayload(raw string) RetainedPayload {
 }
 
 func distinctProgressUserIDsTx(ctx context.Context, tx *sql.Tx) ([]string, error) {
-	// Skip-scan PRIMARY KEY(user_id, book_id) in O(U log N) without scanning book_read_progress. INVARIANT(§2.8)
+	// Skip-scan PRIMARY KEY(user_id, book_id) in O(U log N) without scanning book_read_progress.
 	rows, err := tx.QueryContext(ctx, `
 WITH RECURSIVE uids(uid) AS (
   SELECT min(user_id) FROM book_read_progress
@@ -382,7 +384,7 @@ SELECT uid FROM uids WHERE uid IS NOT NULL`)
 
 // retainDeletedBooksTx atomically snapshots books about to be deleted when they carry
 // reading progress, manual/locked metadata, custom/imported covers, or readlist memberships.
-// Pure blank books produce zero rows. Returns imported_file cover_refs protected by retention. INVARIANT(§2.8)
+// Pure blank books produce zero rows. Returns imported_file cover_refs protected by retention.
 func retainDeletedBooksTx(ctx context.Context, tx *sql.Tx, libraryID, libraryName string, bookIDs []string) (map[string]struct{}, error) {
 	protected := make(map[string]struct{})
 	if len(bookIDs) == 0 {
@@ -609,7 +611,7 @@ WHERE b.id IN `+Placeholders(len(qualifyingIDs)), qArgs...)
 		rows.Close()
 
 		// Load parent series external identities (series_metadata + series_source_bindings)
-		// so book records never collide across series on per-series ext_entry_id (e.g. "01.zip"). INVARIANT(§2.8)
+		// so book records never collide across series on per-series ext_entry_id (e.g. "01.zip").
 		type parentSeriesInfo struct {
 			bgmID       int64
 			extSourceID string
@@ -849,7 +851,7 @@ WHERE series_id IN `+sPH, sArgs...)
 
 // retainDeletedSeriesTx atomically snapshots series about to be deleted when they carry
 // manual/locked metadata, manual/custom covers, one_shot_override, or collection memberships.
-// Pure blank series produce zero rows. Returns imported_file cover_refs protected by retention. INVARIANT(§2.8)
+// Pure blank series produce zero rows. Returns imported_file cover_refs protected by retention.
 func retainDeletedSeriesTx(ctx context.Context, tx *sql.Tx, libraryID, libraryName string, seriesIDs []string) (map[string]struct{}, error) {
 	protected := make(map[string]struct{})
 	if len(seriesIDs) == 0 {
@@ -1138,7 +1140,7 @@ func retainDeletedSeriesTx(ctx context.Context, tx *sql.Tx, libraryID, libraryNa
 
 // retainLibraryRecordsTx streams a physical library's series and books in bounded chunks
 // during DeleteLibraryWithOptions(RetainUserRecords: true) so large libraries never load
-// all rows at once or trigger full table scans. INVARIANT(§2.8)
+// all rows at once or trigger full table scans.
 func retainLibraryRecordsTx(ctx context.Context, tx *sql.Tx, libraryID, libraryName string) (map[string]struct{}, error) {
 	protected := make(map[string]struct{})
 	seriesIDs, err := queryStringColumnTx(ctx, tx, `SELECT id FROM series WHERE library_id=? ORDER BY id`, libraryID)
@@ -1252,7 +1254,7 @@ func collectNormSeriesNames(names ...string) []string {
 
 // bookParentSeriesMatches verifies that two book sides belong to the same parent series
 // (same Bangumi series ID, same (ext_source_id, series_ext_entry_id), or same normalized
-// series title, with explicit external ID conflicts always failing closed). INVARIANT(§2.8)
+// series title, with explicit external ID conflicts always failing closed).
 func bookParentSeriesMatches(a, b bookParentSeriesIdentity) bool {
 	bgmMatched := false
 	if a.BgmSubjectID > 0 && b.BgmSubjectID > 0 {
@@ -1355,7 +1357,7 @@ func findExistingRetainedForMergeTx(ctx context.Context, tx *sql.Tx, cand Retain
 		}
 	}
 	// Single-volume external merge MUST include series_ext_entry_id so per-series book_keys
-	// (such as "01.zip" in mangaalpha_meta) never collide across different series. INVARIANT(§2.8)
+	// (such as "01.zip" in mangaalpha_meta) never collide across different series.
 	if cand.RecordKind == RetainedKindBook && cand.ExtSourceID != "" && cand.SeriesExtEntryID != "" && cand.ExtEntryID != "" {
 		if r, ok, err := tryOne(
 			`SELECT `+retainedRecordColumns+` FROM retained_user_records INDEXED BY idx_retained_book_ext WHERE ext_source_id=? AND series_ext_entry_id=? AND ext_entry_id=? AND record_kind='book' AND series_ext_entry_id <> '' AND ext_entry_id <> '' LIMIT 1`,
@@ -1677,7 +1679,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 
 // IsBookCustomCoverRefRetained reports whether a book-covers/ filename is still protected
 // by any retained_user_records entry (retained_cover_refs) OR by any live book_metadata row
-// (via partial index idx_book_metadata_custom_cover_path) so shared files are never unlinked. INVARIANT(§2.8)
+// (via partial index idx_book_metadata_custom_cover_path) so shared files are never unlinked.
 func (s *Store) IsBookCustomCoverRefRetained(ctx context.Context, fileName string) (bool, error) {
 	raw := strings.TrimSpace(fileName)
 	base := filepath.Base(raw)
@@ -1714,7 +1716,7 @@ SELECT 1 FROM retained_user_records INDEXED BY idx_retained_deleted_at LIMIT 1`)
 
 // hasRetainedRecordsForCaller performs a single O(1) probe: non-admin callers short-circuit
 // immediately via retained_progress_users PK when they have zero retained progress rows,
-// while admin/unscoped callers short-circuit via idx_retained_deleted_at on empty vaults. INVARIANT(§2.8)
+// while admin/unscoped callers short-circuit via idx_retained_deleted_at on empty vaults.
 func (s *Store) hasRetainedRecordsForCaller(ctx context.Context) (bool, error) {
 	if sc, ok := UserScopeFromContext(ctx); ok && !sc.IsAdmin {
 		uid := strings.TrimSpace(sc.UserID)
@@ -1786,7 +1788,7 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &extSrc, &extEnt
 }
 
 // MatchRetainedForBook finds retained book records matching a live book strictly via partial indexes
-// while verifying parent series identity to prevent cross-series ext_entry_id collisions. INVARIANT(§2.8)
+// while verifying parent series identity to prevent cross-series ext_entry_id collisions.
 func (s *Store) MatchRetainedForBook(ctx context.Context, book Book) ([]RetainedEntityMatch, error) {
 	hasAny, err := s.hasRetainedRecordsForCaller(ctx)
 	if err != nil || !hasAny {
@@ -1917,7 +1919,7 @@ WHERE book_id=? AND source_id=? AND entry_id=?`, book.ID, bm.ExtSourceID, bm.Ext
 
 // MatchRetainedForSeries finds retained series records matching a live series AND retained
 // book records matching the books inside this series using O(1) caller fast-path + batched
-// IN(...) preloads (<= 10 SQL queries even for 500-volume series). INVARIANT(§2.8)
+// IN(...) preloads (<= 10 SQL queries even for 500-volume series).
 func (s *Store) MatchRetainedForSeries(ctx context.Context, series Series) ([]RetainedEntityMatch, error) {
 	hasAny, err := s.hasRetainedRecordsForCaller(ctx)
 	if err != nil || !hasAny {
@@ -2353,7 +2355,7 @@ ORDER BY l.id`)
 }
 
 // findLiveTargetForRetained reverse-matches a retained record against live visible top-level
-// libraries strictly via indexed seeks (zero full table scan on series/books). INVARIANT(§2.8)
+// libraries strictly via indexed seeks (zero full table scan on series/books).
 func (s *Store) findLiveTargetForRetained(ctx context.Context, rec RetainedUserRecord, payload RetainedPayload, libIDs []string, libNames map[string]string) (*RetainedMatchTarget, error) {
 	if len(libIDs) == 0 {
 		return nil, nil
@@ -2547,7 +2549,7 @@ ORDER BY b.updated_at DESC, b.id ASC LIMIT 10`,
 		}
 		rows.Close()
 	}
-	// 1b. Scoped external source + series_ext_entry_id + ext_entry_id (never match bare book_key without series_ext_entry_id). INVARIANT(§2.8)
+	// 1b. Scoped external source + series_ext_entry_id + ext_entry_id (never match bare book_key without series_ext_entry_id).
 	if rec.ExtSourceID != "" && rec.SeriesExtEntryID != "" && rec.ExtEntryID != "" {
 		// Step 1: Seek live series via idx_series_metadata_ext, then match volume inside that series.
 		sRows, err := s.db.QueryContext(ctx, `
@@ -2801,7 +2803,7 @@ LIMIT 20`, append([]any{"name_fts : " + phrase}, libArgs...)...)
 // ListRetainedRecords paginates retained user records in SQL via idx_retained_deleted_at
 // (ORDER BY deleted_at DESC, id DESC LIMIT ? OFFSET ?) and resolves live targets ONLY for
 // the current page (or exact count when total <= 200), avoiding O(N) query explosions on
-// large vaults. INVARIANT(§2.8)
+// large vaults.
 func (s *Store) ListRetainedRecords(ctx context.Context, search string, page, size int) (RetainedRecordListResult, error) {
 	if page < 0 {
 		page = 0
@@ -2996,7 +2998,7 @@ WHERE b.id=?`, bookID).Scan(&pageCount); err != nil {
 	}
 
 	// Respect book_read_progress_tombstones (identical to BackfillBookReadProgressIfNewer)
-	// so intentionally cleared progress is never resurrected by an older snapshot. INVARIANT(§2.8)
+	// so intentionally cleared progress is never resurrected by an older snapshot.
 	var tombstoneAt string
 	err = tx.QueryRowContext(ctx, `SELECT COALESCE(deleted_at, '') FROM book_read_progress_tombstones WHERE user_id=? AND book_id=?`, userID, bookID).Scan(&tombstoneAt)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -3690,7 +3692,7 @@ func (s *Store) RestoreRetainedRecord(ctx context.Context, recordID, targetID st
 
 // RestoreMatchedRetainedRecords batch-restores all retained records that have a live match
 // using bounded cursor chunks (<= 100 records per write transaction; series pass first, then
-// book pass) to avoid long WAL write-lock holds or whole-batch RetryOnBusy replays. INVARIANT(§2.8)
+// book pass) to avoid long WAL write-lock holds or whole-batch RetryOnBusy replays.
 func (s *Store) RestoreMatchedRetainedRecords(ctx context.Context) (RetainedBatchRestoreResult, error) {
 	libIDs, libNames, err := s.visibleTopLevelLibraries(ctx)
 	if err != nil {

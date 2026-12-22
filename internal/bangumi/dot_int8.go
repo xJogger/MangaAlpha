@@ -1,5 +1,7 @@
 package bangumi
 
+// INVARIANT(§5.10)
+
 import "math"
 
 // dotInt8Kernel dispatches to the fastest verified SIMD kernel for the current CPU
@@ -111,7 +113,7 @@ func LinearInt8Row(xQ []int8, xScale float32, wQ []int8, wScales, bias []float32
 		copy(out[:outDim], bias[:outDim])
 		return
 	}
-	// Direct SIMD dotInt8Kernel calls rely on symmetric [-127, 127] weights and QuantizeRowInt8 activations (zero -128). INVARIANT(§5.10)
+	// Direct SIMD dotInt8Kernel calls rely on symmetric [-127, 127] weights and QuantizeRowInt8 activations (zero -128).
 	o := 0
 	for ; o+3 < outDim; o += 4 {
 		r0 := o * stride

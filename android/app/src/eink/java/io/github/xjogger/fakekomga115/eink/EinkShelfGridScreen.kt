@@ -1,3 +1,5 @@
+// INVARIANT(§6.12)
+
 package io.github.xjogger.fakekomga115.eink
 
 import android.graphics.Bitmap
@@ -213,7 +215,6 @@ internal fun EinkCoverImage(
     }
 
     // Register UiBitmapSlot so evictMemoryForReader can clear active cover bitmaps and prevent OOM.
-    // INVARIANT(§6.12)
     DisposableEffect(coverLoader, bitmapState) {
         val slot = object : EinkCoverLoader.UiBitmapSlot {
             override val hasBitmap: Boolean
@@ -973,7 +974,6 @@ internal fun EinkShelfGridScreen(
             // Key on measureKey (route entry ID + layoutEpoch) and display prefs so every newly
             // mounted or epoch-invalidated shelf layer reports its own measured pageSize even when
             // container bounds match the previous layer, keeping the callback bound to that entry.
-            // INVARIANT(§6.12)
             LaunchedEffect(
                 measureKey,
                 prefs.gridDensity,

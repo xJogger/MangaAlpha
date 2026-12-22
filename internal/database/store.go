@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.5, §2.9)
+
 import (
 	"context"
 	"database/sql"
@@ -94,7 +96,7 @@ func effectiveHeavySchemaMigrationThresholdBytes() int64 {
 // existing large database file (>= 4 MiB) to determine whether any schema/index/
 // rollup migration in applyMigrations is still pending. Brand-new, small (<4 MiB),
 // and already up-to-date hot-restart databases skip withHeavyTaskDB to avoid
-// redundant double-open and STW debug.FreeOSMemory(). INVARIANT(§2.5)
+// redundant double-open and STW debug.FreeOSMemory().
 func needsHeavySchemaMigration(path string) bool {
 	info, err := os.Stat(path)
 	if err != nil || info.IsDir() || info.Size() < effectiveHeavySchemaMigrationThresholdBytes() {
@@ -258,7 +260,7 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 		heavySchemaMigrationExecCount.Add(1)
 		// Existing large DB with pending schema migrations runs on an isolated ephemeral
 		// single-connection *sql.DB (physically purged via PRAGMA shrink_memory + Close +
-		// debug.FreeOSMemory) before opening the resident 8-connection Store.db pool. INVARIANT(§2.5)
+		// debug.FreeOSMemory) before opening the resident 8-connection Store.db pool.
 		if err := withHeavyTaskDB(context.Background(), path, heavyTaskConnOptions{}, func(migDB *sql.DB) error {
 			if _, err := migDB.Exec(schema); err != nil {
 				return fmt.Errorf("apply schema: %w", err)
@@ -294,7 +296,7 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 		stageStart = time.Now()
 		// New, small (<4 MiB), or already up-to-date databases run lightweight schema +
 		// idempotent migration checks strictly at defaultSQLiteCacheSizeKB (-16384 KiB)
-		// with zero cache_size elevation and zero STW FreeOSMemory(). INVARIANT(§2.5)
+		// with zero cache_size elevation and zero STW FreeOSMemory().
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 		if _, err := db.Exec(schema); err != nil {
@@ -418,7 +420,7 @@ func (s *Store) StartSearchFTSWorker(delay time.Duration) {
 // (mode=ro, query_only=1, busy_timeout=1500) isolated from Store.db so
 // maintenance/failure-state administrator authentication and diagnostics export
 // never block on an active BEGIN IMMEDIATE upgrade write transaction in WAL
-// mode. In-memory test databases safely fall back to s.db. INVARIANT(§2.9)
+// mode. In-memory test databases safely fall back to s.db.
 func (s *Store) ReadOnlyAuthDB() (*sql.DB, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("database store is not open")
@@ -1208,7 +1210,7 @@ WHERE union_series_id IN (SELECT id FROM series WHERE library_id=?)`, id); err !
 	var deleteErr error
 	if bookCount > 5000 {
 		// Large library deletion uses an isolated ephemeral heavy-task connection so
-		// resident Store.db pooled connections stay locked at -16384 KiB. INVARIANT(§2.5)
+		// resident Store.db pooled connections stay locked at -16384 KiB.
 		deleteErr = s.withHeavyTaskConn(ctx, heavyTaskConnOptions{}, func(conn *sql.Conn) error {
 			return withConnTx(ctx, conn, runDeleteTx)
 		})

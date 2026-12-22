@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.8, §2.9)
+
 import (
 	"context"
 	"database/sql"
@@ -28,7 +30,6 @@ func (s *Store) tableExistsContext(ctx context.Context, name string) (bool, erro
 // SeedTSIDFloor advances the process-global TSID generator floor above the
 // highest persisted 13-character TSID across all TSID-bearing tables so a
 // backwards wall-clock jump after restart can never collide with existing IDs.
-// INVARIANT(§2.9)
 func (s *Store) SeedTSIDFloor(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return nil
@@ -55,7 +56,7 @@ func (s *Store) SeedTSIDFloor(ctx context.Context) error {
 			continue
 		}
 		var maxShortID string
-		// Partial index seek (O(log N)) requires short_id <> '' matching the index predicate. INVARIANT(§2.8)
+		// Partial index seek (O(log N)) requires short_id <> '' matching the index predicate.
 		err = s.db.QueryRowContext(ctx,
 			`SELECT short_id FROM `+t.table+` INDEXED BY `+t.index+` WHERE short_id <> '' AND length(short_id) = 13 ORDER BY short_id DESC LIMIT 1`,
 		).Scan(&maxShortID)
@@ -129,7 +130,7 @@ func (s *Store) resolveShortIDOnly(ctx context.Context, q catalogQuerier, table,
 	var internalID string
 	if !s.startupUpgradePending.Load() {
 		// Always pair `short_id <> ''` with `INDEXED BY idx_<table>_short_id` so SQLite uses
-		// the partial unique index even without sqlite_stat1 (testsqlplan R1/R2/R3). INVARIANT(§2.8)
+		// the partial unique index even without sqlite_stat1 (testsqlplan R1/R2/R3).
 		err := q.QueryRowContext(ctx,
 			`SELECT id FROM `+table+` INDEXED BY `+indexName+` WHERE short_id=? AND short_id <> ''`,
 			norm,

@@ -6,6 +6,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+// INVARIANT(§6.7, §6.10)
+
 import type { ReaderCustomFilterLike, ReaderMangaFilter } from './ReaderFilterTypes.ts';
 import { computeLevelCurveLUT, evaluateLevelChannel } from './ReaderFilterTypes.ts';
 
@@ -549,7 +551,7 @@ void main() {
 }`;
 
 // Single offscreen WebGL2 context serial queue with overlap tiling, Canvas2D fallback,
-// and bit-exact NeeView/anti-moire filter parity. INVARIANT(§6.7, §6.10)
+// and bit-exact NeeView/anti-moire filter parity.
 class WebGLFilterRendererImpl {
     private gl: WebGL2RenderingContext | null = null;
     private glCanvas: AnyCanvas | null = null;
@@ -754,7 +756,6 @@ class WebGLFilterRendererImpl {
             this.contextLost = false;
             this.contextLostRecoveries += 1;
             // Cap WebGL2 context-lost recoveries at 6 before permanently falling back to Canvas2D.
-            // INVARIANT(§6.7)
             if (this.contextLostRecoveries > MAX_CONTEXT_LOST_RECOVERIES) {
                 this.glUnavailable = true;
                 return null;

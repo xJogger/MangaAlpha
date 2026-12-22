@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.5)
+
 import (
 	"context"
 	"database/sql"
@@ -49,7 +51,6 @@ func isAndroidEmbeddedRuntime() bool {
 // standard servers (48 MiB in Android embedded mode), caps by 35% of Linux
 // /proc/sys/vm/max_map_count at 28 KiB per modernc.org/memory VMA, and divides
 // the ceiling across concurrently active heavy SQLite tasks in this process.
-// INVARIANT(§2.5)
 func ComputeHeavySQLiteCacheKB() int {
 	active := int(activeHeavyCacheTasks.Load())
 	if active < 1 {
@@ -63,7 +64,7 @@ func ComputeHeavySQLiteCacheKB() int {
 // AcquireHeavySQLiteCacheBudget reserves a process-wide heavy-task slot and
 // returns a concurrency-shared PRAGMA cache_size (negative KiB) plus an
 // idempotent release function that must be deferred until the temporary SQLite
-// handle is closed. INVARIANT(§2.5)
+// handle is closed.
 func AcquireHeavySQLiteCacheBudget() (cacheKB int, release func()) {
 	active := int(activeHeavyCacheTasks.Add(1))
 	cacheKB = computeHeavySQLiteCacheKBFromBudgetWithLimits(
@@ -88,7 +89,7 @@ func computeHeavySQLiteCacheKBFromBudgetWithConcurrency(availBytes int64, isAndr
 // computeHeavySQLiteCacheKBFromBudgetWithLimits enforces both physical RAM and
 // Linux VMA limits for modernc.org/sqlite ephemeral heavy-task connections.
 //
-// INVARIANT(§2.5): modernc.org/memory allocates 64 KiB aligned mmaps
+// modernc.org/memory allocates 64 KiB aligned mmaps
 // (pageSizeLog=16) and munmaps head/tail alignment slack, creating unmergeable
 // Linux VMAs. Each SQLite 4 KiB page + PgHdr (~4.3 KiB) lands in an 8 KiB slot,
 // fitting only 7 pages (28 KiB effective cache) per 64 KiB VMA (~2.28x RSS
@@ -188,7 +189,7 @@ func resolveHeavyTaskParams(opts heavyTaskConnOptions) (fkVal int, syncMode stri
 // (MaxOpenConns=1, MaxIdleConns=0) with dynamically sized PRAGMA cache_size so
 // resident pooled connections remain permanently locked at -16384 KiB and
 // modernc.org/sqlite virtual C-heap pages are physically released to the OS on
-// exit (PRAGMA shrink_memory + Close + debug.FreeOSMemory). INVARIANT(§2.5)
+// exit (PRAGMA shrink_memory + Close + debug.FreeOSMemory).
 func withHeavyTaskConn(ctx context.Context, dbPath string, opts heavyTaskConnOptions, fn func(conn *sql.Conn) error) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -254,7 +255,7 @@ func withHeavyTaskConn(ctx context.Context, dbPath string, opts heavyTaskConnOpt
 // withHeavyTaskDB runs startup schema + migration passes on an isolated
 // single-connection *sql.DB (closed and physically purged via PRAGMA shrink_memory
 // + debug.FreeOSMemory before the resident 8-connection Store.db pool is opened)
-// so pooled connections never elevate PRAGMA cache_size. INVARIANT(§2.5)
+// so pooled connections never elevate PRAGMA cache_size.
 func withHeavyTaskDB(ctx context.Context, dbPath string, opts heavyTaskConnOptions, fn func(db *sql.DB) error) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -289,7 +290,7 @@ func withHeavyTaskDB(ctx context.Context, dbPath string, opts heavyTaskConnOptio
 // withHeavyTaskConn runs fn on an isolated ephemeral single connection with
 // dynamically computed large cache_size for file-backed stores. For in-memory
 // or synthetic test stores without a file path, it safely degrades to a pooled
-// Store.db connection without mutating PRAGMA cache_size (keeps -16384). INVARIANT(§2.5)
+// Store.db connection without mutating PRAGMA cache_size (keeps -16384).
 func (s *Store) withHeavyTaskConn(ctx context.Context, opts heavyTaskConnOptions, fn func(conn *sql.Conn) error) error {
 	if s == nil || s.db == nil {
 		return errors.New("database store is not open")
@@ -324,7 +325,7 @@ func isLargeSQLiteFile(dbPath string) bool {
 // an isolated ephemeral heavy-task connection (dynamic cache_size + shrink_memory
 // + Close + debug.FreeOSMemory), while letting tiny/empty DBs (< 4 MiB) run on a
 // standard -16384 KiB pooled connection without elevating cache_size or triggering
-// unnecessary STW debug.FreeOSMemory pauses. INVARIANT(§2.5)
+// unnecessary STW debug.FreeOSMemory pauses.
 func (s *Store) withHeavyTaskConnIfLarge(ctx context.Context, opts heavyTaskConnOptions, fn func(conn *sql.Conn) error) error {
 	if s == nil || s.db == nil {
 		return errors.New("database store is not open")

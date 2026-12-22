@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.5, §2.8, §2.9)
+
 import (
 	"context"
 	"database/sql"
@@ -18,7 +20,7 @@ import (
 
 // ErrSearchIndexUnavailable is returned instead of falling back to unindexed
 // full-table scans when FTS5 is unexpectedly unavailable, corrupted, or has an
-// undrained backlog above the inline sync limit. INVARIANT(§2.8, §2.9)
+// undrained backlog above the inline sync limit.
 var ErrSearchIndexUnavailable = errors.New("search index is temporarily unavailable; please retry shortly")
 
 const (
@@ -39,7 +41,7 @@ var registerCJKSQLFuncsOnce sync.Once
 func registerCJKSQLFunctions() {
 	registerCJKSQLFuncsOnce.Do(func() {
 		// Runtime-only deterministic helpers (never referenced in persistent SQLite triggers
-		// so external sqlite3 tools remain 100% compatible with the database file). INVARIANT(§2.8)
+		// so external sqlite3 tools remain 100% compatible with the database file).
 		_ = sqlite.RegisterDeterministicScalarFunction(
 			"cjk_key",
 			1,
@@ -173,7 +175,7 @@ DROP TABLE IF EXISTS search_fts_dirty;
 	}
 
 	// Upgrade unguarded UPDATE triggers (without WHEN OLD.x IS NOT NEW.x) so unchanged
-	// scanner upserts and rank-only Bangumi backfills never re-enqueue unchanged rows. INVARIANT(§2.8)
+	// scanner upserts and rank-only Bangumi backfills never re-enqueue unchanged rows.
 	var trgDef string
 	if err := db.QueryRow(`SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='trigger' AND name='trg_sfts_books_au'`).Scan(&trgDef); err == nil &&
 		trgDef != "" && !strings.Contains(strings.ToUpper(trgDef), "WHEN OLD.") {
@@ -356,7 +358,7 @@ func (s *Store) rowAnchorsShifted(ctx context.Context, table, settingKey string)
 // searchFTSUpgradeState reports whether series_search_fts or books_search_fts
 // need a full rebuild due to lagging version, shifted rowid anchors after an
 // external VACUUM, or a missing/empty FTS5 index on a non-empty base table.
-// Empty base tables do not require a rebuild. INVARIANT(§2.9)
+// Empty base tables do not require a rebuild.
 func (s *Store) searchFTSUpgradeState(ctx context.Context) (needSeries, needBooks bool, err error) {
 	if s == nil || s.db == nil {
 		return false, false, nil
@@ -709,7 +711,7 @@ func (s *Store) WaitSearchIndexReady(ctx context.Context) error {
 //
 // Lock-order red line: internal lock order is strictly s.ftsMu -> s.beginTx.
 // Callers MUST NOT hold Store.WithTx or any outer mutex (e.g., Store.unionMu
-// or extmeta.Manager.mu) when calling this method. INVARIANT(§2.8, §2.9)
+// or extmeta.Manager.mu) when calling this method.
 func (s *Store) FlushSearchFTSDirtyBatch(ctx context.Context, kind string, limit int) (int, error) {
 	if s == nil || s.db == nil {
 		return 0, nil
@@ -733,7 +735,7 @@ func (s *Store) FlushSearchFTSDirtyBatch(ctx context.Context, kind string, limit
 //
 // Lock-order red line: internal lock order is strictly s.ftsMu -> s.beginTx.
 // Callers MUST NOT invoke DrainSearchFTSDirty inside Store.WithTx or while
-// holding any outer mutex (e.g., Store.unionMu or extmeta.Manager.mu). INVARIANT(§2.8, §2.9)
+// holding any outer mutex (e.g., Store.unionMu or extmeta.Manager.mu).
 func (s *Store) DrainSearchFTSDirty(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return nil
@@ -802,7 +804,7 @@ func (s *Store) SearchIndexReady() (seriesReady, booksReady bool) {
 // single-item edits) are flushed synchronously inline for immediate visibility.
 // If the index is unexpectedly unready or backlogged beyond the inline limit,
 // it wakes/schedules async self-heal and returns ErrSearchIndexUnavailable
-// rather than falling back to an unindexed full-table scan. INVARIANT(§2.8, §2.9)
+// rather than falling back to an unindexed full-table scan.
 func (s *Store) requireSearchFTSFresh(ctx context.Context, kind string) error {
 	if kind == "s" && !s.ftsSeriesReady.Load() {
 		s.triggerSearchFTSSelfHeal("s", errors.New("series FTS5 index not ready"))
@@ -913,7 +915,7 @@ func (s *Store) rebuildSeriesFTS(ctx context.Context) error {
 
 func (s *Store) rebuildSeriesFTSWithProgress(ctx context.Context, onBatch func(lastRowID int64)) error {
 	// Full FTS5 rebuild runs on an isolated ephemeral heavy-task connection with
-	// dynamic cache_size on large DBs (>= 4 MiB) and physically releases memory on exit. INVARIANT(§2.5)
+	// dynamic cache_size on large DBs (>= 4 MiB) and physically releases memory on exit.
 	if err := s.withHeavyTaskConnIfLarge(ctx, heavyTaskConnOptions{}, func(conn *sql.Conn) error {
 		s.ftsMu.Lock()
 		err := withConnTx(ctx, conn, func(tx *sql.Tx) error {
@@ -1182,7 +1184,7 @@ func (s *Store) rebuildBooksFTS(ctx context.Context) error {
 
 func (s *Store) rebuildBooksFTSWithProgress(ctx context.Context, onBatch func(lastRowID int64)) error {
 	// Full FTS5 rebuild runs on an isolated ephemeral heavy-task connection with
-	// dynamic cache_size on large DBs (>= 4 MiB) and physically releases memory on exit. INVARIANT(§2.5)
+	// dynamic cache_size on large DBs (>= 4 MiB) and physically releases memory on exit.
 	if err := s.withHeavyTaskConnIfLarge(ctx, heavyTaskConnOptions{}, func(conn *sql.Conn) error {
 		s.ftsMu.Lock()
 		err := withConnTx(ctx, conn, func(tx *sql.Tx) error {
@@ -1309,7 +1311,7 @@ SELECT `+bookFTSColumns+` FROM books b LEFT JOIN book_metadata bm ON bm.book_id=
 // syncDirtySearchFTSKind reads a snapshot of dirty (row_id, gen) entries, loads
 // their latest source state, updates FTS5, and atomically deletes only matching
 // (row_id, gen) rows in the same transaction so concurrent writes (which bump
-// gen) or transaction rollbacks never lose updates. INVARIANT(§2.8)
+// gen) or transaction rollbacks never lose updates.
 func (s *Store) syncDirtySearchFTSKind(ctx context.Context, kind string, limit int) (int, error) {
 	return s.syncDirtySearchFTSKindOn(ctx, s.db, s.beginTx, kind, limit)
 }

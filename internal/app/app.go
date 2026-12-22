@@ -1,5 +1,7 @@
 package app
 
+// INVARIANT(§2.9, §3.5)
+
 import (
 	"context"
 	"crypto/subtle"
@@ -487,7 +489,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		// Coordinate one-time startup migrations off the main startup thread while binding
 		// lifecycle strictly to App.Shutdown/App.Close before store.Close(). On terminal
 		// failure, explicitly MarkFailed + record a sanitized diagnostics event rather than
-		// leaving the gate stuck in upgrading=true forever. INVARIANT(§2.9)
+		// leaving the gate stuck in upgrading=true forever.
 		a.upgradeWG.Add(1)
 		go func() {
 			defer a.upgradeWG.Done()
@@ -544,7 +546,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		}()
 	}
 
-	// Gate routine background tasks behind UpgradeMaintenanceGate without blocking startup. INVARIANT(§2.9)
+	// Gate routine background tasks behind UpgradeMaintenanceGate without blocking startup.
 	handler.StartTelemetryLoop(bgGateCtx)
 	store.StartSearchFTSWorker(stagger.FTSStartDelay)
 	a.runAfterUpgrade(metadataManager.StartScheduler)
@@ -928,7 +930,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 		go func(inst *activeHTTPServer) {
 			defer wg.Done()
 			// Drain active HTTP requests gracefully before canceling BaseContext;
-			// SSE streams were already closed via a.cancelWork() -> CloseSSE(). INVARIANT(§3.5)
+			// SSE streams were already closed via a.cancelWork() -> CloseSSE().
 			err := inst.srv.Shutdown(ctx)
 			inst.cancelBase()
 			if err != nil {

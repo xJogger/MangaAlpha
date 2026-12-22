@@ -1,5 +1,7 @@
 package pipeline
 
+// INVARIANT(§2.9, §5.13)
+
 import (
 	"context"
 	"crypto/rand"
@@ -28,7 +30,7 @@ var (
 )
 
 // SweepOptions explicitly configures a manual one-click sweep pipeline run,
-// completely decoupled from library_schedules. INVARIANT(§5.13)
+// completely decoupled from library_schedules.
 type SweepOptions struct {
 	Trigger              string
 	ScanMemberLibraryIDs []string
@@ -82,7 +84,7 @@ func New(
 
 // NewDeferred constructs a pipeline Manager without starting its periodic
 // scheduler loop until StartScheduler is called, allowing callers to gate
-// scheduled library runs behind UpgradeMaintenanceGate. INVARIANT(§2.9)
+// scheduled library runs behind UpgradeMaintenanceGate.
 func NewDeferred(
 	store *database.Store,
 	scanMgr *scanner.Manager,
@@ -130,7 +132,7 @@ WHERE status IN ('queued','running')`, now)
 }
 
 // StartScheduler launches the periodic library schedule loop at most once.
-// Safe to call concurrently with Close; returns without starting if closed. INVARIANT(§2.9)
+// Safe to call concurrently with Close; returns without starting if closed.
 func (m *Manager) StartScheduler() {
 	if m == nil {
 		return
@@ -557,7 +559,7 @@ func (m *Manager) execute(item pipelineJob) {
 		return
 	}
 
-	// Stage 3: Offline incremental scrape (never early-returns or blocks Stage 4 cover extraction when offline index is absent). INVARIANT(§5.13)
+	// Stage 3: Offline incremental scrape (never early-returns or blocks Stage 4 cover extraction when offline index is absent).
 	if autoScrape {
 		metadata := m.metadata.Load()
 		skipMessage := "未就绪 Bangumi 离线库，已跳过增量刮削"

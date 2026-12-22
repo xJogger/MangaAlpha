@@ -1,3 +1,7 @@
+// Scoped incremental refresh commits add/update/remove/move operations inside a single
+// bulk_mode WithTx transaction and retains non-blank user records before physical DELETE cascade.
+// INVARIANT(§2.6, §2.8)
+
 package database
 
 import (

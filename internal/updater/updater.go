@@ -1,5 +1,7 @@
 package updater
 
+// INVARIANT(§5.12)
+
 import (
 	"context"
 	"crypto/sha256"
@@ -82,7 +84,7 @@ var (
 )
 
 // allowedUpdateHosts strictly locks release archives, SHA256SUMS, and GitHub API/web probes
-// to official GitHub hosts. NEVER add malpha.cc or third-party mirrors here. INVARIANT(§5.12)
+// to official GitHub hosts. NEVER add malpha.cc or third-party mirrors here.
 var allowedUpdateHosts = map[string]bool{
 	"github.com":                            true,
 	"api.github.com":                        true,
@@ -536,7 +538,7 @@ func (s *Service) maybeAutoCheck() {
 		}
 	}
 	// Top-level budget (45s) exceeds worst-case serial probe chain:
-	// Tier 1 (5s) + Tier 2 (10s) + Tier 3 (10s) + SHA256SUMS (10s) = 35s. INVARIANT(§5.12)
+	// Tier 1 (5s) + Tier 2 (10s) + Tier 3 (10s) + SHA256SUMS (10s) = 35s.
 	checkCtx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
 	defer cancel()
 	_, err := s.CheckNow(checkCtx)
@@ -735,7 +737,7 @@ func isAllowedUpdateURL(rawURL string, allowLoopbackTest bool) error {
 }
 
 // isAllowedMirrorURL enforces the Tier 1 read-only version discovery host boundary,
-// physically isolated from isAllowedUpdateURL. INVARIANT(§5.12)
+// physically isolated from isAllowedUpdateURL.
 func isAllowedMirrorURL(rawURL string, allowLoopbackTest bool) error {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
@@ -777,7 +779,7 @@ func sanitizeUAToken(raw, fallback string) string {
 }
 
 // userAgent builds a privacy-free User-Agent strictly from normalized SemVer (or "dev"),
-// OS/arch, and runtime type (docker|binary) — never hostnames, IPs, device IDs, or paths. INVARIANT(§5.12)
+// OS/arch, and runtime type (docker|binary) — never hostnames, IPs, device IDs, or paths.
 func (s *Service) userAgent() string {
 	var (
 		cur      = buildinfo.Version

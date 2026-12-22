@@ -6,6 +6,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+// INVARIANT(§6.9)
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import Box from '@mui/material/Box';
@@ -146,7 +148,6 @@ export interface HoverToZoomDeps {
  *    before switching to a newly hovered sibling bubble.
  * 3. Guards both `handleHoverMove` and `openTimer` against `visualViewport.scale > 1.01`
  *    so trackpad pinch-zoom never fights the rAF zoom-close listener.
- * INVARIANT(§6.9)
  */
 export function createHoverToZoomController(deps: HoverToZoomDeps) {
     const schedule = deps.scheduleTimeout ?? ((fn, ms) => setTimeout(fn, ms));
@@ -484,7 +485,6 @@ export interface LazyStepCommitCheck {
  * Pure guard (`3B-P2-1`) ensuring a late lazy full-page scan inside `stepBubble`
  * only commits (and clears zoom/close state) while the exact same popup session
  * is still open with NO pending 1A single-click close intent.
- * INVARIANT(§6.9)
  */
 export function resolveLazyStepPopupState(
     check: LazyStepCommitCheck,
@@ -2020,7 +2020,7 @@ export const ReaderBubbleMagnifier = ({
             );
             context.putImageData(imageData, 0, 0);
             // Color filters were applied strictly to foreground pixels in the Worker (`Rev44-P1-2`),
-            // so the canvas itself keeps no CSS filter (independent shadow layer is never inverted). INVARIANT(§6.9)
+            // so the canvas itself keeps no CSS filter (independent shadow layer is never inverted).
             activeCanvas.style.filter = '';
             activeCanvas.style.imageRendering = computed.imageRendering || '';
             activeCanvas.dataset.readerBubbleStickerReady = 'true';
@@ -2057,7 +2057,7 @@ export const ReaderBubbleMagnifier = ({
             cancelled = true;
             controller.abort();
             // Rev441-P1-3: Preserve already-painted sticker canvas across same-session stepping
-            // so fake candidates never flash blank or stretch old pixels before Stage-3 commits. INVARIANT(§6.9)
+            // so fake candidates never flash blank or stretch old pixels before Stage-3 commits.
             if (committedTokenRef.current !== popup.token) {
                 canvas.width = 0;
                 canvas.height = 0;

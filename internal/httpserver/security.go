@@ -1,5 +1,7 @@
 package httpserver
 
+// INVARIANT(§5.14)
+
 import (
 	"encoding/json"
 	"fmt"
@@ -331,7 +333,7 @@ func (l *authRateLimiter) recordFailureInMap(m map[string]*authFailRecord, key s
 			}
 		}
 		if len(m) >= authLimiterMaxHosts {
-			// Evict oldest non-blocked entries only so active lockouts are never wiped by key flooding. INVARIANT(§5.14)
+			// Evict oldest non-blocked entries only so active lockouts are never wiped by key flooding.
 			for k, v := range m {
 				if !v.blockedTil.After(now) {
 					delete(m, k)
@@ -551,7 +553,6 @@ func isAllowedReadOnlySearchContentType(r *http.Request) bool {
 // Only strictly read-only Komga search endpoints (POST /api/v1/series/list and /books/list)
 // tolerate a Referer-only host/port mismatch from non-browser JSON clients while still
 // rejecting cross-site Sec-Fetch-Site, non-same-origin/null Origin, and simple form Content-Types.
-// INVARIANT(§5.14)
 func (s *Server) checkSameOriginCSRF(r *http.Request) bool {
 	if r == nil || !isUnsafeHTTPMethod(r.Method) {
 		return true
@@ -586,7 +587,7 @@ func (s *Server) checkReadOnlyKomgaSearchCSRF(r *http.Request) bool {
 
 // checkSameOriginBrowserRequest validates browser same-origin headers (Sec-Fetch-Site,
 // Origin, Referer) without exempting GET, while allowing plain LAN HTTP and native
-// clients (such as KMReader/Mihon/curl) that do not send browser fetch metadata. INVARIANT(§5.14)
+// clients (such as KMReader/Mihon/curl) that do not send browser fetch metadata.
 func (s *Server) checkSameOriginBrowserRequest(r *http.Request) bool {
 	if r == nil {
 		return true

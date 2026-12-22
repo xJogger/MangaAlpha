@@ -1,5 +1,7 @@
 package upgrade
 
+// INVARIANT(§2.9)
+
 import (
 	"context"
 	"errors"
@@ -79,7 +81,7 @@ type WaterfallSnapshot struct {
 
 // Gate coordinates one-time heavy major-version startup migrations across the
 // main, Bangumi, and external-metadata SQLite databases. Routine upstream
-// metadata updates must never engage Gate. INVARIANT(§2.9)
+// metadata updates must never engage Gate.
 type Gate struct {
 	mu         sync.Mutex
 	logger     *slog.Logger
@@ -135,7 +137,7 @@ func (g *Gate) notifyStateChangedLocked() {
 }
 
 // Ready reports whether the gate is open (no startup upgrade currently running
-// and no terminal startup upgrade failure). INVARIANT(§2.9)
+// and no terminal startup upgrade failure).
 func (g *Gate) Ready() bool {
 	if g == nil {
 		return true
@@ -417,7 +419,7 @@ func (g *Gate) FinishTask(name string, err error) {
 //   - Ready() remains false so maintenance middleware keeps blocking business traffic;
 //   - readyCh is closed so WaitReady callers wake up immediately with ErrUpgradeFailed.
 //
-// Calling MarkFailed repeatedly is safe and idempotent. INVARIANT(§2.9)
+// Calling MarkFailed repeatedly is safe and idempotent.
 func (g *Gate) MarkFailed(err error) {
 	if g == nil {
 		return

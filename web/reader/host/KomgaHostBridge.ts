@@ -7,6 +7,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+// INVARIANT(§6.3, §6.6)
+
 import { ApolloLink } from '@apollo/client';
 import { from } from 'rxjs';
 
@@ -663,7 +665,7 @@ class KomgaBridgeImpl {
                     return uid;
                 })
                 .catch(() => {
-                    // Do NOT fall back to 'admin' on transient lookup failure; allow retry. INVARIANT(§6.3)
+                    // Do NOT fall back to 'admin' on transient lookup failure; allow retry.
                     this.userContextPromise = null;
                     return '';
                 });
@@ -691,7 +693,7 @@ class KomgaBridgeImpl {
                 window.location.reload();
             }
         } catch {
-            // Session expired or transient network error; do not flush stale progress. INVARIANT(§6.3)
+            // Session expired or transient network error; do not flush stale progress.
         }
     }
 
@@ -910,7 +912,7 @@ class KomgaBridgeImpl {
             }
         } else {
             // A fresh navigation without a referrer (for example a URL pasted into the
-            // address bar) must never inherit the previous tab's stale origin. INVARIANT(§6.3, §6.6)
+            // address bar) must never inherit the previous tab's stale origin.
             try {
                 sessionStorage.removeItem(READER_ENTRY_ORIGIN_KEY);
             } catch {
@@ -1049,7 +1051,7 @@ class KomgaBridgeImpl {
     public writeReaderReturnHint(fallbackSeriesId?: string, syncPending = false): void {
         if (!this.currentUserId || this.identityMismatch) return;
         if (this.incognito) {
-            // Incognito readers must not leak the book, series or page into session storage. INVARIANT(§6.3)
+            // Incognito readers must not leak the book, series or page into session storage.
             try {
                 sessionStorage.removeItem(WEB_READER_RETURN_KEY);
             } catch {
@@ -1188,7 +1190,7 @@ class KomgaBridgeImpl {
         if (!pending) return;
         const pathname = window.location?.pathname || '';
         // The traversal only consumed in-document #hash entries and never left the
-        // reader. Drop the pending state and replace straight to the shelf instead. INVARIANT(§6.6)
+        // reader. Drop the pending state and replace straight to the shelf instead.
         if (pathname !== '/reader' && !pathname.startsWith('/reader/')) return;
         if (pending.timer) clearTimeout(pending.timer);
         this.pendingExit = null;
@@ -1301,7 +1303,7 @@ class KomgaBridgeImpl {
         });
     }
 
-    // Transient in-memory seriesId <-> mangaId map only; never persist fk115_reader_series_map_v2 to localStorage. INVARIANT(§6.6)
+    // Transient in-memory seriesId <-> mangaId map only; never persist fk115_reader_series_map_v2 to localStorage.
     private getOrCreateMangaId(seriesId: string): number {
         const existing = this.seriesToMangaId.get(seriesId);
         if (existing !== undefined) return existing;
@@ -1804,7 +1806,7 @@ class KomgaBridgeImpl {
         ]);
         const canonicalSeriesId = series?.id || seriesId;
         const initialCanonicalBookId = initialBook?.id || bookId;
-        // Validate against canonical response IDs so legacy/lowercase entry URLs resolve seamlessly. INVARIANT(§6.6)
+        // Validate against canonical response IDs so legacy/lowercase entry URLs resolve seamlessly.
         if (this.identityMismatch || !canonicalSeriesId || !initialCanonicalBookId || initialBook.seriesId !== canonicalSeriesId) {
             throw new Error('未找到该系列下的漫画卷');
         }
@@ -1875,7 +1877,7 @@ class KomgaBridgeImpl {
         user: Promise<string>,
     ): Promise<void> {
         // Defer non-first-paint neighbor lookups until /pages settles so opening a
-        // volume never contends with the page index or initial image on HTTP/1.1. INVARIANT(§6.3)
+        // volume never contends with the page index or initial image on HTTP/1.1.
         await pages.catch(() => undefined);
         if (this.identityMismatch || this.bundles.get(seededBundle.mangaId) !== seededBundle) {
             return;

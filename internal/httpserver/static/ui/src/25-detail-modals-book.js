@@ -1,3 +1,5 @@
+// INVARIANT(§3.7, §5.14, §6.1)
+
   // --- Bangumi Match Modal ---
 
   function bgmSignedDelta(value) {
@@ -1026,7 +1028,6 @@
   }
 
   // Scope book cover writes with X-FK115-User-Id so mutations stay bound to the active account.
-  // INVARIANT(§3.7, §5.14, §6.1)
   function openBookCoverModal(bookID, bookTitle, rawBookMeta, coverImage, manageButton, opts = {}) {
     const coverURL = `/admin/api/books/${encodeURIComponent(bookID)}/cover`;
     const userId = currentUserId();
@@ -1908,7 +1909,7 @@
   }
 
   // Guard book maintenance polling with routeSeq + X-FK115-User-Id so route or user switches
-  // cannot overwrite a newer view or bump cover versions across accounts. INVARIANT(§3.7, §5.14, §6.1)
+  // cannot overwrite a newer view or bump cover versions across accounts.
   async function pollBookMaint(bookID) {
     const pathname = location.pathname;
     const routeBookID = pathname.match(/^\/books?\/([^/]+)$/)?.[1];
@@ -1940,7 +1941,7 @@
 
   // --- Retained User Records Vault Card & Detail Restore Banner ---
   // Kept in 25-detail-modals-book.js to keep 40-admin-scrape-jobs-settings-users.js within the
-  // 3000-line modular budget while sharing helpers across settings & detail views. INVARIANT(§6.1)
+  // 3000-line modular budget while sharing helpers across settings & detail views.
   function renderRetainedItemBadgesHTML(item) {
     const badges = [];
     const progUsers = Number(item.progressUserCount || 0);
@@ -2273,7 +2274,7 @@
 
   // --- Admin Metadata Data Tools Cards (Duplicates Audit Log + ComicInfo.xml Batch Export) ---
   // Kept in 25-detail-modals-book.js to keep 40-admin-scrape-jobs-settings-users.js within the
-  // 3000-line modular budget. INVARIANT(§6.1)
+  // 3000-line modular budget.
   function renderMetadataDataToolsCardsHTML(libs) {
     const pLibs = (Array.isArray(libs) ? libs : []).filter((l) => l && l.providerType !== 'union');
     const dis = pLibs.length === 0 ? 'disabled' : '';

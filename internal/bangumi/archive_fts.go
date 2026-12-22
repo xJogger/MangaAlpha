@@ -1,5 +1,7 @@
 package bangumi
 
+// INVARIANT(§2.5, §2.8, §5.16)
+
 import (
 	"context"
 	"crypto/rand"
@@ -202,7 +204,7 @@ func (a *ArchiveIndex) BuildFTSCompanionSync(ctx context.Context) error {
 		a.ftsReadMu.Unlock()
 
 		// All in-flight readers have drained and a.ftsDB is nil, so closing oldFTS
-		// releases all open handles on ftsPath before os.Rename (Windows-safe). INVARIANT(§2.8, §5.16)
+		// releases all open handles on ftsPath before os.Rename (Windows-safe).
 		if oldFTS != nil {
 			_ = oldFTS.Close()
 		}
@@ -437,7 +439,7 @@ func buildFTSCompanionFile(ctx context.Context, srcDBPath, dstFTSPath, sourceSig
 	var subjectCount int64
 	// Companion FTS build uses an isolated ephemeral single connection; when source
 	// volume reaches the heavy threshold (>=4 MiB or >=1000 rows), elevate cache_size
-	// dynamically and physically release SQLite C-heap pages via FreeOSMemory on exit. INVARIANT(§2.5)
+	// dynamically and physically release SQLite C-heap pages via FreeOSMemory on exit.
 	defer func() {
 		if !closed {
 			shrinkCtx, shrinkCancel := context.WithTimeout(context.Background(), 2*time.Second)

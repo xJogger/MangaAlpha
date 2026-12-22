@@ -1,5 +1,7 @@
 package oneonefive
 
+// INVARIANT(§2.6, §3.4)
+
 import (
 	"context"
 	"errors"
@@ -113,7 +115,7 @@ func NormalizeAbsPath(raw string) string {
 
 // FolderDetailFromResp converts a 115 SDK GetFolderInfoResp into FolderDetail,
 // appending (FileID, FileName) to the parent-only Paths chain with deduplication
-// so containment checks and scanner/ingest path alignment work even at library root. INVARIANT(§2.6)
+// so containment checks and scanner/ingest path alignment work even at library root.
 func FolderDetailFromResp(info *sdk.GetFolderInfoResp) FolderDetail {
 	if info == nil {
 		return FolderDetail{}
@@ -186,7 +188,7 @@ func (f FolderDetail) ParentID() string {
 
 // RelativePathInLibrary verifies that this folder belongs to the given 115 library
 // (matching rootCID anywhere in the full path chain, including self) and computes
-// the exact series.relative_path aligned with scanner.scan115 and RootCID=="0" handling. INVARIANT(§2.6)
+// the exact series.relative_path aligned with scanner.scan115 and RootCID=="0" handling.
 func (f FolderDetail) RelativePathInLibrary(rootCID, libraryName string) (string, bool) {
 	rootCID = strings.TrimSpace(rootCID)
 	libraryName = strings.TrimSpace(libraryName)
@@ -257,7 +259,7 @@ type Client struct {
 }
 
 // newOneOneFiveTransport clones a dedicated pooled Transport (MaxIdleConnsPerHost >= 16)
-// reused across 115 SDK requests to avoid per-call handshake storms. INVARIANT(§3.4)
+// reused across 115 SDK requests to avoid per-call handshake storms.
 func newOneOneFiveTransport() *http.Transport {
 	var tr *http.Transport
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
@@ -306,7 +308,7 @@ func (c *Client) Reload(ctx context.Context) {
 	)
 	client.SetHttpClient(c.http).SetUserAgent(UserAgent)
 	// Default burst=1 on the shared rate.Limiter (configurable via api_rate_burst, clamped to [1, 20])
-	// to prevent unbounded bursts triggering upstream 115 risk-control throttling. INVARIANT(§3.4)
+	// to prevent unbounded bursts triggering upstream 115 risk-control throttling.
 	c.mu.Lock()
 	c.sdk = client
 	c.limiter = rate.NewLimiter(rate.Limit(requestRate), burst)
@@ -325,7 +327,7 @@ func (c *Client) LimiterBurst() int {
 }
 
 // SaveAndTest verifies candidate tokens via an ephemeral SDK client before saving and
-// reloading, ensuring failed checks never mutate or pollute the live c.sdk session. INVARIANT(§3.4)
+// reloading, ensuring failed checks never mutate or pollute the live c.sdk session.
 func (c *Client) SaveAndTest(ctx context.Context, accessToken, refreshToken string) (ConnectionInfo, error) {
 	if refreshToken == "" {
 		return ConnectionInfo{}, errors.New("refresh token is required")

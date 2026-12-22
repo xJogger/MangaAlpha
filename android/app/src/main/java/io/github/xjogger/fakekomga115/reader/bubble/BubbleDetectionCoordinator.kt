@@ -5,6 +5,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
+
+// INVARIANT(§6.11)
+
 package io.github.xjogger.fakekomga115.reader.bubble
 
 import android.app.ActivityManager
@@ -174,7 +177,7 @@ internal data class BubbleTapHit(
     val viewportHeightPx: Int,
     val density: Float = 1f,
     val safeInsetsPx: Rect = Rect(),
-    /** Current manual page zoom ratio (`scale / minScale`). `>= 1.65f` bypasses single-tap bubble interception. INVARIANT(§6.11) */
+    /* * Current manual page zoom ratio (`scale / minScale`). `>= 1.65f` bypasses single-tap bubble interception. */
     val currentZoomRatio: Float = 1f,
     /** Optional unrotated sub-region in decoder space (split spread / cropped half). */
     val sourceRegion: Rect? = null,
@@ -255,7 +258,7 @@ internal data class BubblePopupState(
  * hardware-budgeted cropping, and session-level OOM/LinkageError circuit breaking.
  *
  * Strictly forbids any network / HTTP / uncached archive fetch: reads pixels ONLY from
- * a leased [RetainedBitmap] or an already-cached local stream supplied via [openCachedOnly]. INVARIANT(§6.11)
+ * a leased [RetainedBitmap] or an already-cached local stream supplied via [openCachedOnly].
  */
 internal class BubbleDetectionCoordinator(
     private val openCachedOnly: suspend (ReaderBook, ReaderPage) -> InputStream?,
@@ -728,7 +731,7 @@ internal class BubbleDetectionCoordinator(
      * In long-strip Webtoon mode (`hit.stripTiles`), when [effectiveRect] spans across two
      * adjacent resident [ViewerStripTileSlice]s, acquires read leases on ALL intersecting
      * uncolored tiles simultaneously and stitches them at their exact vertical offsets so
-     * cross-tile bubbles are never sliced in half. Falls back cleanly to `hit.displayBitmap`. INVARIANT(§6.11)
+     * cross-tile bubbles are never sliced in half. Falls back cleanly to `hit.displayBitmap`.
      */
     internal fun renderUncoloredEffectiveRegionFromMemory(
         hit: BubbleTapHit,
@@ -1420,7 +1423,7 @@ internal class BubbleDetectionCoordinator(
          * Stage-2 (R6) post-expansion hard circuit breaker: rejects an expanded hop (preserving
          * the previous hop's clean single bubble) whenever effective mask area balloons past
          * `2.35x` (broken-outline bleed into adjacent bubble / gutter) or the tight box swallows
-         * more than half a panel (`width > 0.62 * effW && height > 0.42 * effH`). INVARIANT(§6.11)
+         * more than half a panel (`width > 0.62 * effW && height > 0.42 * effH`).
          */
         internal fun shouldAcceptR6ExpandedHop(
             prevEffArea: Float,

@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.1)
+
 import (
 	"context"
 	"database/sql"
@@ -40,7 +42,7 @@ func rollbackConnTx(ctx context.Context, conn *sql.Conn, tx *sql.Tx) {
 // commitConnTx commits tx on conn. If Commit fails (for example due to SQLITE_BUSY
 // or cancellation), database/sql has already marked tx closed while SQLite may still
 // hold an active transaction on the underlying connection; rollbackConnTx ensures
-// the connection is explicitly rolled back or discarded before returning to the pool. INVARIANT(§2.1)
+// the connection is explicitly rolled back or discarded before returning to the pool.
 func commitConnTx(ctx context.Context, conn *sql.Conn, tx *sql.Tx) error {
 	err := tx.Commit()
 	if err != nil {
@@ -140,7 +142,7 @@ func withDBTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
 }
 
 // WithTx executes fn inside a SQLite transaction on a pinned connection and ensures
-// any failed commit or rollback never returns a dirty transaction connection to the pool. INVARIANT(§2.1)
+// any failed commit or rollback never returns a dirty transaction connection to the pool.
 func (s *Store) WithTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	return withDBTx(ctx, s.db, fn)
 }

@@ -1,5 +1,7 @@
 package httpserver
 
+// INVARIANT(§2.8, §5.14)
+
 import (
 	"bytes"
 	"context"
@@ -184,7 +186,7 @@ type clientSettingPatch struct {
 
 // resolveManagedClientSettingKey canonicalizes the 3 managed per-series
 // client_settings prefixes to `<prefix><13-char TSID>` (length <= 51) and
-// returns any distinct legacy key variants to merge/clean atomically. INVARIANT(§2.8)
+// returns any distinct legacy key variants to merge/clean atomically.
 func (s *Server) resolveManagedClientSettingKey(ctx context.Context, rawKey string) (canonKey string, legacyKeys []string, err error) {
 	canonKey = rawKey
 	if rawKey != strings.TrimSpace(rawKey) || len(rawKey) > maxIncomingManagedSeriesKeyLength {
@@ -822,7 +824,7 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		return database.FilterNode{}, err
 	}
 	// Strip JSON null sibling placeholders before single-operator validation
-	// so payloads like {"is":"18","isNot":null} do not collapse to ConstFalse. INVARIANT(§5.14)
+	// so payloads like {"is":"18","isNot":null} do not collapse to ConstFalse.
 	stripNullJSONKeys(rawObj)
 
 	var (
@@ -1186,7 +1188,7 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		}
 	case "poster", "filehash", "url":
 		// Unstored Komga extension fields degrade neutrally so default client clauses in allOf
-		// do not collapse the entire search query to ConstFalse. INVARIANT(§5.14)
+		// do not collapse the entire search query to ConstFalse.
 		return database.FilterNode{ConstTrue: true}, nil
 	case "releasedate":
 		switch op {

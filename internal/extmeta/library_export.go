@@ -1,5 +1,7 @@
 package extmeta
 
+// INVARIANT(§5.1, §5.5)
+
 import (
 	"context"
 	"crypto/sha256"
@@ -25,7 +27,7 @@ import (
 )
 
 // ErrLibraryExportInProgress is returned when a concurrent library metadata export
-// or library-to-source conversion is already running on this Manager. INVARIANT(§5.5)
+// or library-to-source conversion is already running on this Manager.
 var ErrLibraryExportInProgress = errors.New("library metadata export already in progress")
 
 const (
@@ -93,7 +95,7 @@ func NormalizeExportCoverMode(raw string) (string, error) {
 }
 
 func (m *Manager) tryAcquireLibraryExport() (func(), bool) {
-	// Atomic single-flight export guard prevents overlapping multi-GB temp SQLite builds. INVARIANT(§5.5)
+	// Atomic single-flight export guard prevents overlapping multi-GB temp SQLite builds.
 	if !m.exportInProgress.CompareAndSwap(false, true) {
 		return nil, false
 	}
@@ -112,7 +114,7 @@ func (m *Manager) tryAcquireLibraryExport() (func(), bool) {
 //
 // Zero-unpack guarantee: this method ONLY reads from main SQLite metadata tables and
 // already-cached cover files on disk; it NEVER opens any comic archive or performs any
-// remote HTTP fetch. INVARIANT(§5.1, §5.5)
+// remote HTTP fetch.
 func (m *Manager) ExportLibraryToSQLite(
 	ctx context.Context,
 	destPath string,
@@ -851,7 +853,7 @@ INSERT INTO meta(key, value) VALUES
 
 func writeExportProgressOwnerMeta(ctx context.Context, db *sql.DB, ownerUserID, ownerUsername string) error {
 	// Record exporter identity so offline book_progress backfill strictly verifies account
-	// ownership and never cross-writes user A's reading progress onto user B. INVARIANT(§5.5)
+	// ownership and never cross-writes user A's reading progress onto user B.
 	if _, err := db.ExecContext(ctx, `
 INSERT OR REPLACE INTO meta(key, value) VALUES
   ('progress_owner_user_id', ?),
@@ -864,7 +866,7 @@ INSERT OR REPLACE INTO meta(key, value) VALUES
 
 // resolveExportPhysicalLibraries strictly selects enabled non-union physical libraries
 // (excluding hidden libraries enabled=0 and members enrolled under a hidden union library)
-// so hidden content can never leak into exported/pinned offline sources. INVARIANT(§5.5)
+// so hidden content can never leak into exported/pinned offline sources.
 func (m *Manager) resolveExportPhysicalLibraries(ctx context.Context, requested []string) ([]string, error) {
 	if len(requested) == 0 {
 		rows, err := m.store.DB().QueryContext(ctx, `

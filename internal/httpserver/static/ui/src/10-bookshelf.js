@@ -1,3 +1,5 @@
+// INVARIANT(§6.1, §6.2)
+
   // --- Home View (/) ---
 
   function renderHome() {
@@ -533,7 +535,7 @@
     // so variants like `Random` or `random,desc` also use `ORDER BY RANDOM()`.
     // Such sorts reshuffle on every request, so appending pages would silently
     // drop works that were never sampled while the footer still claimed
-    // "loaded everything". Random roaming stays on plain pagination. (INVARIANT(§6.1))
+    // "loaded everything". Random roaming stays on plain pagination.
     const isRandomSort = sort.trim().toLowerCase().includes('random');
     const infiniteEnabled = Boolean(displayPref('shelfInfiniteScroll'));
     const infinite = infiniteEnabled && !isRandomSort;
@@ -570,12 +572,12 @@
     if (!silent) {
       // Cards already in the DOM were rendered for one specific account. A sibling
       // tab can switch users, so reuse them only for that same user and fall back
-      // to the skeleton otherwise — never hand another account's titles over. (INVARIANT(§6.1))
+      // to the skeleton otherwise — never hand another account's titles over.
       const oldList = document.getElementById('library-cards');
       const staleList = document.getElementById('library-updating');
       const cardsOwner = oldList?.getAttribute('data-user-id') ?? staleList?.getAttribute('data-user-id') ?? null;
       // Fail closed on an empty userId: an old `data-user-id=""` grid is not a
-      // safe preview for any account. (INVARIANT(§6.1))
+      // safe preview for any account.
       const currentCards = Boolean(shelfUserId) && cardsOwner === shelfUserId
         ? (oldList?.innerHTML || staleList?.innerHTML || '')
         : '';
@@ -955,7 +957,7 @@
           : ((state.auth && state.auth.userId) || ''));
         // Filter toolbar (#f-genre/#f-tag/#f-pub) and library pill context menu survive
         // partialResizeUpdate (card size change / viewport resize), so their liveness check
-        // must stay route-scoped rather than pinning a single renderedView instance. INVARIANT(§6.1)
+        // must stay route-scoped rather than pinning a single renderedView instance.
         const isToolbarCurrent = () => {
           if (seq !== routeSeq || readToolbarUserId() !== shelfUserId) return false;
           if ((location.pathname || '') !== startPathname) return false;
@@ -1295,7 +1297,7 @@
         const stopObserver = () => {
           if (!observer) return;
           // Only clear the shared reference if it is still ours: a delayed
-          // callback from an old route must not blank the new route's observer. (INVARIANT(§6.2))
+          // callback from an old route must not blank the new route's observer.
           if (state.shelfObserver === observer) state.shelfObserver = null;
           try { observer.disconnect(); } catch (_) {}
           observer = null;
@@ -1583,7 +1585,7 @@
 
   // Dual-state (include / exclude) taxonomy popover with Top-20 hot items, 180ms
   // debounced full-library search, IME composition guard, and mid-tier Escape capture
-  // (yields to confirmModal and stops propagation before openModal). INVARIANT(§6.1)
+  // (yields to confirmModal and stops propagation before openModal).
   function createTaxonomyFilterPicker({ kind, label, trigger, include = [], exclude = [], fetchStats, isStillCurrent, onChange }) {
     if (!trigger) return null;
     let isOpen = false;
@@ -1898,7 +1900,6 @@
   // Desktop-only right-click / Shift+F10 management menu for individual bookshelf
   // library pills (excludes "全部书库", excludes destructive Delete per 1A, ignores
   // touch long-press, and reuses createLibraryActionController with navigateOnTaskStart:false).
-  // INVARIANT(§6.1)
   function bindShelfLibraryContextMenu({ stripEl, activeLibraryID, libraries = [], isStillCurrent, onMutated }) {
     if (!stripEl || typeof stripEl.addEventListener !== 'function') return;
     const libMap = new Map((libraries || []).map((l) => [l.id, l]));

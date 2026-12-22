@@ -7,6 +7,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+// INVARIANT(§6.6)
+
 import CssBaseline from '@mui/material/CssBaseline';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -186,7 +188,7 @@ const GlobalReaderSettingsPage = () => {
 };
 
 // Primary W1 reader route gate: mounts <Reader /> directly under /series/:seriesId/book/:bookId
-// without redirecting through transient numeric /manga/:id/chapter/:order paths. INVARIANT(§6.6)
+// without redirecting through transient numeric /manga/:id/chapter/:order paths.
 const KomgaSeriesBookReader: React.FC = () => {
     const { seriesId = '', bookId = '' } = useParams<{ seriesId: string; bookId: string }>();
     const [searchParams] = useSearchParams();
@@ -198,7 +200,7 @@ const KomgaSeriesBookReader: React.FC = () => {
     const hasPageParam = searchParams.has('page');
     const cleanSearch = buildCleanReaderSearch(searchParams);
     // Validate canonical identity strictly by seriesId/bookId aliases so a chapterSourceOrder
-    // update can never redirect one valid bookId onto another book. INVARIANT(§6.6)
+    // update can never redirect one valid bookId onto another book.
     const canonicalRoute = seriesId && bookId ? KomgaHostBridge.resolveCanonicalRoute(seriesId, bookId) : null;
     const canonicalSeriesId = canonicalRoute?.seriesId ?? '';
     const canonicalBookId = canonicalRoute?.bookId ?? '';
@@ -294,7 +296,7 @@ const KomgaSeriesBookReader: React.FC = () => {
 
 // Degraded fallback for legacy /manga/:mangaId/chapter/:chapterSourceOrder bookmarks:
 // transparently replace to canonical /series/.../book/... when present in current tab memory,
-// otherwise show a clear Chinese prompt instead of blanking or opening the wrong manga. INVARIANT(§6.6)
+// otherwise show a clear Chinese prompt instead of blanking or opening the wrong manga.
 const LegacyMangaChapterRedirect: React.FC = () => {
     const { mangaId = '', chapterSourceOrder = '' } = useParams<{ mangaId: string; chapterSourceOrder: string }>();
     const location = useLocation();

@@ -1,3 +1,5 @@
+// INVARIANT(§6.1, §6.2)
+
 (() => {
   'use strict';
 
@@ -227,7 +229,7 @@
 
   // Tear down both the infinite-scroll observer and any in-flight shelf request.
   // Called on every route change so a stale page response can never render over
-  // the new view (and can never trigger a global 401 redirect after navigation). (INVARIANT(§6.2))
+  // the new view (and can never trigger a global 401 redirect after navigation).
   function teardownShelfObserver() {
     state.shelfOverlayCleanup?.();
     state.shelfOverlayCleanup = null;
@@ -928,7 +930,7 @@
     if (opts.signal) fetchOpts.signal = opts.signal;
     const resp = await fetch(url, fetchOpts);
     // A stale shelf request may abort while the response is already in flight;
-    // never let its body reach a route change or the caller's render path. (INVARIANT(§6.2))
+    // never let its body reach a route change or the caller's render path.
     throwIfAborted();
     if (resp.status === 409) {
       let errData = {};
@@ -1055,7 +1057,7 @@
   // Guard modal/confirm backdrops against accidental dismiss when the user drags
   // text selection from inside the dialog and releases outside onto the backdrop.
   // Requires primary-button press on backdropEl, release on backdropEl (if fired),
-  // and final click target === backdropEl. INVARIANT(§6.1)
+  // and final click target === backdropEl.
   function bindBackdropDismiss(backdropEl, onDismiss) {
     if (!backdropEl || typeof backdropEl.addEventListener !== 'function' || backdropEl.__backdropDismissBound) return;
     backdropEl.__backdropDismissBound = true;
@@ -1206,7 +1208,7 @@
         resolve(Boolean(accepted) && routeSeq === openedRouteSeq && currentUserId === openedUserId);
       };
       // Highest-priority Escape tier: stopImmediatePropagation prevents falling through
-      // to lower popovers or underlying openModal on the same document node. INVARIANT(§6.1)
+      // to lower popovers or underlying openModal on the same document node.
       const onKeyDown = (e) => {
         if (e.key === 'Escape') {
           e.preventDefault();
@@ -1843,7 +1845,7 @@
       if (!raw) continue;
       if (def.ignoreValues && Object.prototype.hasOwnProperty.call(def.ignoreValues, raw.toLowerCase())) continue;
       // Own-property lookup only: values such as `constructor`/`toString` must
-      // render as the raw filter value, never as inherited function source. (INVARIANT(§6.1))
+      // render as the raw filter value, never as inherited function source.
       const text = def.values && Object.prototype.hasOwnProperty.call(def.values, raw)
         ? def.values[raw]
         : raw;

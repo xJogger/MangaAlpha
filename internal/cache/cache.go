@@ -1,5 +1,7 @@
 package cache
 
+// INVARIANT(§2.2, §2.7)
+
 import (
 	"context"
 	"crypto/sha256"
@@ -420,7 +422,7 @@ func (m *Manager) put(ctx context.Context, cacheType, key string, data []byte, m
 	}
 	if fromLoad {
 		// Strict and best-effort (WithOptionalCacheWrites) loads do not share a singleflight key.
-		// Keep an entry published by the other load even if this caller cannot write to SQLite. INVARIANT(§2.2)
+		// Keep an entry published by the other load even if this caller cannot write to SQLite.
 		if _, err := os.Stat(path); err == nil {
 			return nil
 		}
@@ -621,7 +623,7 @@ func entryPath(cacheType, key string) string {
 	return filepath.Join(cacheType, name[:2], name[2:]+".cache")
 }
 
-// Remove only the derived entry within this cache root via os.OpenRoot, regardless of the path in SQLite. INVARIANT(§2.2, §2.7)
+// Remove only the derived entry within this cache root via os.OpenRoot, regardless of the path in SQLite.
 func (m *Manager) remove(cacheType, key string) error {
 	switch cacheType {
 	case TypeRange, TypePage, TypePDFPage:
@@ -650,7 +652,7 @@ type cacheQueries interface {
 }
 
 // SQLite's native busy handler can outlast the Go context deadline. Cap PRAGMA busy_timeout
-// on this connection to the remaining deadline for detached/optional writes, then restore the pool setting. INVARIANT(§2.2, §2.7)
+// on this connection to the remaining deadline for detached/optional writes, then restore the pool setting.
 func rangeWriteConnection(ctx context.Context, db *sql.DB) (*sql.Conn, func(), error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {

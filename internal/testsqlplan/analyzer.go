@@ -1,5 +1,7 @@
 package testsqlplan
 
+// INVARIANT(§2.8, §2.9)
+
 import (
 	"fmt"
 	"slices"
@@ -25,7 +27,6 @@ type PlanNode struct {
 
 // AllowFullScanPredicate explicitly documents and permits a single-pass batch
 // UPDATE/DELETE full scan under Rule R3 (never exempts R1 or R2).
-// INVARIANT(§2.8, §2.9)
 type AllowFullScanPredicate struct {
 	Table       string
 	SQLContains string
@@ -39,11 +40,9 @@ type Config struct {
 	LargeTables []string
 	// FTSTables optionally lists FTS5 virtual tables whose UNINDEXED columns must
 	// never be scanned via empty VIRTUAL TABLE INDEX constraints under WHERE/JOIN.
-	// INVARIANT(§2.8, §2.9)
 	FTSTables []string
 	// AllowFullScanPredicates permits explicitly vetted single-pass batch UPDATE/DELETE
 	// scans under R3 (e.g., temporary-table batch deletes on tables without a secondary index).
-	// INVARIANT(§2.8, §2.9)
 	AllowFullScanPredicates []AllowFullScanPredicate
 	// DSNContains restricts a registered global session to connections whose DSN
 	// contains this substring (normalized with forward slashes). Empty matches all DSNs.
@@ -384,7 +383,7 @@ func parsePlanStep(detail string) (scanInfo, bool, bool) {
 		// SQLite emits "SEARCH ... USING AUTOMATIC [PARTIAL ]COVERING INDEX" when no
 		// persistent index covers the join/filter key, forcing a full-table scan at
 		// runtime to construct a transient B-tree. Treat it identically to bare SCAN
-		// so R1/R2/R3 catch unindexed large-table joins and subqueries. INVARIANT(§2.8, §2.9)
+		// so R1/R2/R3 catch unindexed large-table joins and subqueries.
 		if strings.Contains(up, " USING AUTOMATIC ") {
 			rest := strings.TrimSpace(trimmed[len("SEARCH "):])
 			upRest := strings.ToUpper(rest)

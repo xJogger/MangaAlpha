@@ -9,6 +9,8 @@
 // Zero-STL JNI bridge for MangaAlpha's C++17 comic speech-bubble detector core.
 // Built into libmangaresample.so with APP_STL := none, -fno-exceptions, -fno-rtti.
 
+// INVARIANT(§6.11)
+
 #include "bubble_detector_core.h"
 #include "bubble_micro_unet_core.h"
 #include "jni_bitmap_util.h"
@@ -399,7 +401,7 @@ Java_io_github_xjogger_fakekomga115_reader_bubble_BubbleDetectorNative_predictBu
 
     // Sample global cancel generation BEFORE acquiring gMicroUNetMutex so a concurrent main-thread
     // releaseMicroUNetArenaNative() bump aborts this worker in < 1ms even if the worker wins the
-    // mutex race (eliminates main-thread onTrimMemory / onPageChanged blocking window, 3A-P2-2). INVARIANT(§6.11)
+    // mutex race (eliminates main-thread onTrimMemory / onPageChanged blocking window, 3A-P2-2).
     const int32_t expectedCancelGen = __atomic_load_n(&gMicroUNetCancelGen, __ATOMIC_ACQUIRE);
 
     bool tryModel = (allowModel == JNI_TRUE);

@@ -1,3 +1,7 @@
+// CoverService reuses pooled netguard HTTP clients with bounded concurrency, rate limiting,
+// and circuit breaking while enforcing SSRF and idle-timeout download boundaries.
+// INVARIANT(§3.4, §5.15)
+
 package extmeta
 
 import (

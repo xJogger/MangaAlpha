@@ -1,3 +1,5 @@
+// INVARIANT(§6.12)
+
 package io.github.xjogger.fakekomga115
 
 import android.Manifest
@@ -244,7 +246,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
             // Only real screen geometry/orientation/density changes invalidate cached page sizes
             // across stack layers; pure route push/pop never bumps layoutEpoch. Cancel any in-flight
             // load and arm pendingMeasureLoadEntryId so same-pageSize re-measure never deadlocks
-            // pageLoading=true. INVARIANT(§6.12)
+            // pageLoading=true.
             layoutEpoch++
             if (loadJob?.isActive == true) {
                 loadJob?.cancel()
@@ -971,7 +973,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         if (newSize <= 0 || stage != EinkAppStage.Shelf) return
         val top = routeEntries.lastOrNull() ?: return
         // Bind measurement callbacks strictly to the owning stack entry ID so a departing route's
-        // recomposition frame can never pollute or rescale the active stack top. INVARIANT(§6.12)
+        // recomposition frame can never pollute or rescale the active stack top.
         if (top.id != entryId || top.route == EinkRoute.Settings) return
 
         val oldSize = top.pageSize
@@ -1416,7 +1418,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         effectiveTotalPages: Int,
     ): Boolean {
         // Verify the stack top still matches the exact route entry, pageSize, and layoutEpoch
-        // before clamping so a slow response can never truncate another layer's page. INVARIANT(§6.12)
+        // before clamping so a slow response can never truncate another layer's page.
         val top = routeEntries.lastOrNull() ?: return true
         if (top.id != entryId || top.route != route || top.pageSize != pageSize || top.layoutEpoch != requestEpoch || layoutEpoch != requestEpoch) {
             return true

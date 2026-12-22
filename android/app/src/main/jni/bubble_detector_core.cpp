@@ -6,6 +6,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+// INVARIANT(§6.15)
+
 #include "bubble_detector_core.h"
 
 #if defined(__wasm__)
@@ -1572,7 +1574,7 @@ static BubbleStatusC detectWhiteBubbles(
         if (aspect < 0.2 || aspect > 5.0) continue;
 
         if (physBt != 0u) {
-            // 5-rule safety gate for real physical page-edge bleed bubbles (v4.4.1 unchanged): INVARIANT(§6.15)
+            // 5-rule safety gate for real physical page-edge bleed bubbles (v4.4.1 unchanged)
             // 1) Forbid spanning opposite left+right or top+bottom physical borders.
             if ((physBt & 3u) == 3u || (physBt & 12u) == 12u) continue;
             // 2) Single-edge span caps and tighter area cap (<= 16% reference page area).
@@ -1585,7 +1587,7 @@ static BubbleStatusC detectWhiteBubbles(
             const bool cornerTouch = ((physBt & 3u) != 0u) && ((physBt & 12u) != 0u);
             if (solidity < (cornerTouch ? 0.52 : 0.42)) continue;
         } else if (innerRoiBt != 0u) {
-            // R1 relaxed gate for components touching ONLY inner local FastROI cut borders: INVARIANT(§6.15)
+            // R1 relaxed gate for components touching ONLY inner local FastROI cut borders
             // 1) Forbid spanning BOTH left+right AND top+bottom simultaneously.
             const bool spansLR = ((innerRoiBt & 3u) == 3u);
             const bool spansTB = ((innerRoiBt & 12u) == 12u);
@@ -2041,7 +2043,7 @@ static BubbleStatusC detectRegionCore(
                                      : 0.50;
 
     // Long-strip-safe full-page reference working area (caps effective height to 2 * effFullW so
-    // ultra-tall webtoons never inflate areaFraction denominator and kill small bubbles). INVARIANT(§6.15)
+    // ultra-tall webtoons never inflate areaFraction denominator and kill small bubbles).
     const int64_t effFullW64 = static_cast<int64_t>(maxI32(roiW, fullSrcW));
     const int64_t rawFullH64 = static_cast<int64_t>(maxI32(roiH, fullSrcH));
     const int64_t capFullH64 = maxI64(static_cast<int64_t>(roiH), effFullW64 * 2ll);

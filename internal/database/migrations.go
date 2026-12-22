@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.5, §2.8, §2.9)
+
 import (
 	"context"
 	"database/sql"
@@ -514,7 +516,7 @@ func ensurePerformanceIndexes(db *sql.DB) error {
 		}
 	}
 	// Split empty/already-migrated DBs from non-empty legacy DBs so the main startup thread
-	// stays <50ms and never runs heavy index rebuilds before UpgradeMaintenanceGate. INVARIANT(§2.9)
+	// stays <50ms and never runs heavy index rebuilds before UpgradeMaintenanceGate.
 	if err := ensureShortIDAndBookSortIndexes(db); err != nil {
 		return err
 	}
@@ -1030,7 +1032,7 @@ func syncTriggerDef(db *sql.DB, name, createSQL string) error {
 
 func ensureSeriesRollups(db *sql.DB) error {
 	// Every strftime() inside persistent triggers is wrapped with COALESCE(strftime(...), raw)
-	// so synthetic non-ISO test fixtures (e.g. '2000') never produce NULL into NOT NULL columns. INVARIANT(§2.8)
+	// so synthetic non-ISO test fixtures (e.g. '2000') never produce NULL into NOT NULL columns.
 	bookNewContent := `COALESCE(NULLIF(NEW.content_updated_at,''), NEW.created_at)`
 	bookNewContentNorm := sqlNormTS(bookNewContent)
 	bookNewCreatedNorm := sqlNormTS(`NEW.created_at`)
@@ -1199,7 +1201,7 @@ END`,
 	}
 	// If the fused startup upgrade is still pending for this non-empty legacy DB,
 	// defer series rollups to RunStartupUpgrade (single fused pass) so the main
-	// startup thread performs zero full-table scans. INVARIANT(§2.9)
+	// startup thread performs zero full-table scans.
 	if ready, rErr := isStartupUpgradeReadyDB(db); rErr == nil && !ready {
 		return nil
 	}
@@ -1831,7 +1833,7 @@ SELECT 'admin',bgm_subject_id,series_id,series_title,status,remote_type,remote_v
 	}
 	if len(pending) > 0 {
 		// Scope the dedicated connection so PRAGMA foreign_keys=ON and conn.Close()
-		// run BEFORE subsequent db.* / beginDBTx calls under MaxOpenConns(1). INVARIANT(§2.5)
+		// run BEFORE subsequent db.* / beginDBTx calls under MaxOpenConns(1).
 		if err := func() (retErr error) {
 			ctx := context.Background()
 			conn, err := db.Conn(ctx)

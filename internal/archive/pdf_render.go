@@ -1,5 +1,7 @@
 package archive
 
+// INVARIANT(§5.8)
+
 import (
 	"context"
 	"errors"
@@ -34,7 +36,7 @@ var (
 // sharedPDFCompilationCache returns a process-wide in-memory wazero
 // CompilationCache shared across pdfRenderer instances so the embedded PDFium
 // WASM module is compiled once per process. Individual pdfRenderer.close()
-// calls must only close their own pool and never close this shared cache. INVARIANT(§5.8)
+// calls must only close their own pool and never close this shared cache.
 func sharedPDFCompilationCache() wazero.CompilationCache {
 	pdfCompilationCacheOnce.Do(func() {
 		pdfCompilationCache = wazero.NewCompilationCache()
@@ -129,7 +131,7 @@ func (r *pdfRenderer) document(reader *pdfReader, use func(pdfium.Pdfium, refere
 	}
 	defer instance.Close()
 	// Each request owns a document and its ReaderAt. Both are closed before
-	// returning the worker, so request-scoped Range readers are never retained. INVARIANT(§5.8)
+	// returning the worker, so request-scoped Range readers are never retained.
 	doc, err := instance.OpenDocument(&requests.OpenDocument{
 		FileReader: io.NewSectionReader(reader, 0, reader.size), FileReaderSize: reader.size,
 	})

@@ -1,5 +1,7 @@
 package webdav
 
+// INVARIANT(§3.4, §5.1, §5.3)
+
 import (
 	"bytes"
 	"context"
@@ -220,7 +222,6 @@ func (m *Manager) StatFileSize(
 
 // FetchRange performs rate-limited HTTP Range reads and rejects HTTP 200 full-body
 // fallbacks with ErrRangeNotSupported while suppressing ERROR logs on context.Canceled.
-// INVARIANT(§3.4, §5.1, §5.3)
 func (m *Manager) FetchRange(
 	ctx context.Context,
 	account database.WebDAVAccountSecret,
@@ -536,7 +537,7 @@ func (m *Manager) propfind(
 }
 
 // doWithRetry applies unified per-account rate limiting across PROPFIND, STAT, and Range
-// requests using pooled transports and bounded retry backoffs. INVARIANT(§3.4, §5.1)
+// requests using pooled transports and bounded retry backoffs.
 func (m *Manager) doWithRetry(
 	ctx context.Context,
 	rt *accountRuntime,
@@ -960,7 +961,7 @@ func (m *Manager) runtimeFor(account database.WebDAVAccountSecret) (*accountRunt
 	key := strings.TrimSpace(account.ID)
 	if key == "" {
 		// Ephemeral account (e.g. TestConnection before saving): never store in m.clients
-		// and close idle connections immediately after the request completes. INVARIANT(§3.4)
+		// and close idle connections immediately after the request completes.
 		rt := newAccountRuntime(sig, account, rps)
 		return rt, func() { rt.http.CloseIdleConnections() }, nil
 	}

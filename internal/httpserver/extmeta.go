@@ -1,5 +1,7 @@
 package httpserver
 
+// INVARIANT(§1.1, §5.1)
+
 import (
 	"context"
 	"database/sql"
@@ -1134,7 +1136,6 @@ func parseExportLibraryIDsQuery(r *http.Request) []string {
 // exportDuplicatesAuditLog streams a UTF-8 duplicate manga audit log across physical
 // libraries (strictly excluding virtual union libraries, zero archive unpacking, zero catalog writes).
 // All preflight validation, concurrency gating, and report computation finish before writing 200 headers.
-// INVARIANT(§1.1, §5.1)
 func (s *Server) exportDuplicatesAuditLog(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctx := r.Context()
@@ -1212,7 +1213,6 @@ func (s *Server) exportDuplicatesAuditLog(w http.ResponseWriter, r *http.Request
 // purely from SQLite metadata tables (strictly excluding virtual union libraries, zero archive
 // unpacking, zero catalog writes, peak memory < 16 MiB).
 // All parameter, library, concurrency, and temp-file preflight checks finish before writing 200 headers.
-// INVARIANT(§1.1, §5.1)
 func (s *Server) exportComicInfoZip(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctx := r.Context()

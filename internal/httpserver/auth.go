@@ -1,5 +1,7 @@
 package httpserver
 
+// INVARIANT(§3.1, §5.14, §5.15)
+
 import (
 	"context"
 	"crypto/sha256"
@@ -22,7 +24,7 @@ const (
 	sessionCookieName      = "fk115_session"
 	komgaSessionCookieName = "KOMGA-SESSION"
 	// RFC 6265bis maximum single-cookie lifetime honored by Chromium/WebKit (400 days),
-	// paired with sliding renewal in authMiddleware so active browsers never expire. INVARIANT(§5.14)
+	// paired with sliding renewal in authMiddleware so active browsers never expire.
 	cookieMaxAgeSeconds = 400 * 24 * 3600
 )
 
@@ -284,7 +286,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 		// Auto-issue/reuse a per-device sliding session (remember=0 pool) on non-media Komga API paths
 		// after HTTP Basic succeeds, so CookieJar/X-Auth-Token clients switch to the O(1) session fast path
-		// and overwrite stale cross-account cookies without downgrading media 24h caching. INVARIANT(§3.1,§5.14,§5.15)
+		// and overwrite stale cross-account cookies without downgrading media 24h caching.
 		if principal.Method == "basic" &&
 			(strings.HasPrefix(p, "/api/v1/") || strings.HasPrefix(p, "/api/v2/")) &&
 			p != "/api/v2/users/me" && p != "/api/v1/users/me" && p != "/api/v1/login/set-cookie" &&
@@ -303,7 +305,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) authenticateRequest(r *http.Request) (authPrincipal, bool, bool, time.Duration) {
 	// Stage 1: Explicit X-API-Key / Authorization: Bearer takes highest priority and fails closed
-	// (never falls back to a stale session cookie and never mints session cookies). INVARIANT(§5.14)
+	// (never falls back to a stale session cookie and never mints session cookies).
 	if hasExplicitAPIKeyAuth(r) {
 		for _, rawKey := range candidateAPIKeys(r) {
 			if keyRec, ok, err := s.store.ValidateAPIKey(r.Context(), rawKey); err == nil && ok {
@@ -323,7 +325,6 @@ func (s *Server) authenticateRequest(r *http.Request) (authPrincipal, bool, bool
 	// When no Basic header is present or Basic's username matches the active session user,
 	// return immediately in O(1) with zero password hashing, zero authLimiter lock contention,
 	// no remember=1 downgrade, and no Set-Cookie rewrite. Cross-account Basic skips stale cookies.
-	// INVARIANT(§5.14)
 	for _, token := range candidateSessionTokens(r) {
 		if sess, ok, err := s.store.ValidateSession(r.Context(), token); err == nil && ok {
 			if user, uErr := s.store.UserByID(r.Context(), sess.UserID); uErr == nil && user.Enabled {

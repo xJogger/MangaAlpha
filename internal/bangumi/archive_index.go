@@ -1,5 +1,7 @@
 package bangumi
 
+// INVARIANT(§2.5, §2.8, §5.10, §5.16)
+
 import (
 	"archive/zip"
 	"bufio"
@@ -1090,7 +1092,7 @@ func (a *ArchiveIndex) ImportFromZipFileWithDigest(
 	buildClosed := false
 	// Staging archive build uses an isolated ephemeral single connection; when source
 	// volume reaches the heavy threshold (>=4 MiB or >=1000 rows), elevate cache_size
-	// dynamically and physically release SQLite C-heap pages via FreeOSMemory on exit. INVARIANT(§2.5)
+	// dynamically and physically release SQLite C-heap pages via FreeOSMemory on exit.
 	defer func() {
 		if !buildClosed {
 			shrinkCtx, shrinkCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1282,7 +1284,7 @@ ON CONFLICT(term_key,subject_id) DO UPDATE SET is_primary=MAX(bgm_terms.is_prima
 			return err
 		}
 
-		// Child tankobon volumes must NEVER pollute series search dictionary bgm_terms. INVARIANT(§2.8, §5.16)
+		// Child tankobon volumes must NEVER pollute series search dictionary bgm_terms.
 		if !isChild {
 			if err := insertSubjectTerms(ctx, termStmt, s.ID, nameCN, s.Name, wiki.Aliases); err != nil {
 				return err
@@ -1993,7 +1995,7 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 
 // mountAndScheduleUpgradeIfNeeded mounts an existing bangumi-archive.db strictly
 // read-only (<5ms, zero write transactions, zero full-table scans on cached counts)
-// and defers any required schema/terms/index upgrade to a two-phase background worker. INVARIANT(§2.8, §5.16)
+// and defers any required schema/terms/index upgrade to a two-phase background worker.
 func (a *ArchiveIndex) mountAndScheduleUpgradeIfNeeded() {
 	a.mu.RLock()
 	if a.closed {
@@ -2593,7 +2595,7 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 				} else if tier == RecallTierPhonetic && bestPhonF1 >= 0.65 {
 					// Tier 2E coarse phonetic recall (3A, >=4 syllables): keep strictly below
 					// AutoMatchMinConfidence (0.72) so legacy callers never blind-bind purely
-					// by phonetic overlap while letting MASM-CE v2 + author/volume verify. INVARIANT(§5.10)
+					// by phonetic overlap while letting MASM-CE v2 + author/volume verify.
 					base := 0.34 + 0.24*bestPhonF1
 					if authorHit {
 						base += 0.08
@@ -2605,7 +2607,7 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 				} else if allowAuthorFallback && tier == RecallTierAuthor && authorHit {
 					// Keep strictly below AutoMatchMinConfidence (0.72) so legacy callers
 					// never blind-bind purely by author while letting Head B + volume
-					// disambiguation inspect and decide. INVARIANT(§5.10)
+					// disambiguation inspect and decide.
 					score = round3(min(0.62, 0.36+0.25*bestF1))
 					breakdown.AuthorDelta = 0.14
 					breakdown.TitleScore = round3(bestF1 * 0.5)

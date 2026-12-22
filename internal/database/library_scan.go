@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.9)
+
 import (
 	"context"
 	"database/sql"
@@ -56,7 +58,7 @@ func normalizeScanStagingTimestampsTx(ctx context.Context, tx *sql.Tx, runID str
 // remapStagedSeriesIDsTx replaces freshly minted candidate TSIDs in scan_series_staging
 // with existing series.id values whenever (library_id, cid) already exists in series,
 // cascading the resolved ID into scan_books_staging.series_id before inserting into series.
-// Cross-CID moves/conversions are handled downstream by carrySeriesScanState. INVARIANT(§2.9)
+// Cross-CID moves/conversions are handled downstream by carrySeriesScanState.
 func remapStagedSeriesIDsTx(ctx context.Context, tx *sql.Tx, runID string) error {
 	if _, err := tx.ExecContext(ctx, `
 CREATE TEMP TABLE scan_series_id_map(
@@ -221,7 +223,7 @@ WHERE (series.cid,series.name,series.relative_path,series.one_shot,series.file_m
 	}
 	// Scan order supplies the base value. Metadata writes own number_sort_override.
 	// content_updated_at only advances when (size, sha1, sanitized file_modified_at) genuinely change,
-	// skipping WebDAV calibrated size=0 false diffs and empty-to-populated sha1 backfills. INVARIANT(§2.9)
+	// skipping WebDAV calibrated size=0 false diffs and empty-to-populated sha1 backfills.
 	bookNewBatch := `CASE WHEN created_at<>'' THEN ` + sqlNormTS("created_at") + ` ELSE ? END`
 	bookExistingCreated := sqlNormTS("books.created_at")
 	bookExistingContent := sqlNormTS("COALESCE(NULLIF(books.content_updated_at,''), books.created_at)")
@@ -332,7 +334,7 @@ DELETE FROM series WHERE library_id=?
 	}
 	// Rollups MUST aggregate from the live upserted books table (never scan_books_staging)
 	// so preserved content_updated_at and sanitized file timestamps drive two-tier sort keys
-	// without overwriting existing series.ingest_batch_at. INVARIANT(§2.9)
+	// without overwriting existing series.ingest_batch_at.
 	effIngest := `CASE WHEN s.ingest_batch_at<>'' THEN s.ingest_batch_at WHEN s.created_at<>'' THEN ` + sqlNormTS("s.created_at") + ` ELSE :batch END`
 	effLatestContent := `COALESCE(NULLIF(r.latest_content,''), ` + effIngest + `)`
 	nextSortMod := `(` + effLatestContent + `) || '|' || COALESCE(r.modified, ` + sqlCleanFileTS("s.file_modified_at") + `, ` + effLatestContent + `)`

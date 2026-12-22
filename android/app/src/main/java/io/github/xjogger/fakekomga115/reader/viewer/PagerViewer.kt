@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Tiled image setup and pager navigation adapted from Mihon v0.21.3.
+
+// INVARIANT(§6.10)
+
 package io.github.xjogger.fakekomga115.reader.viewer
 
 import android.content.Context
@@ -771,7 +774,7 @@ internal class PagerViewer(
     /**
      * Pure spatial cache key for `TiledPage` base bitmaps.
      * Deliberately excludes all color-stage parameters so color tweaks never re-run
-     * spatial anti-moire resampling. INVARIANT(§6.10)
+     * spatial anti-moire resampling.
      */
     internal data class SpatialBaseRequest(
         val width: Int,
@@ -891,7 +894,7 @@ internal class PagerViewer(
                 spec.dualPageRotateToFitInvert -> 270
                 else -> 90
             }
-            // The tile task handles OOM itself, but decoder initialization in SSIV can escape AsyncTask. INVARIANT(§6.10)
+            // The tile task handles OOM itself, but decoder initialization in SSIV can escape AsyncTask.
             image.setExecutor { task ->
                 tileExecutor.execute {
                     try {

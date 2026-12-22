@@ -1,3 +1,5 @@
+// INVARIANT(§6.10)
+
 package io.github.xjogger.fakekomga115.reader.viewer
 
 import android.content.Context
@@ -44,7 +46,7 @@ internal class ColorFilteredRegionDecoder(
 
     companion object {
         // Reflects 5 private SSIV fields (decoder/decoderLock/tileMap/Tile.bitmap/Tile.loading);
-        // tightly coupled to proguard-rules.pro `-keep class com.davemorrissey.labs.subscaleview.** { *; }`. INVARIANT(§6.10)
+        // tightly coupled to proguard-rules.pro `-keep class com.davemorrissey.labs.subscaleview.** { *; }`.
         private val decoderField: Field? by lazy {
             runCatching {
                 SubsamplingScaleImageView::class.java.getDeclaredField("decoder").apply {
@@ -137,7 +139,7 @@ internal class ColorFilteredRegionDecoder(
         /**
          * Recycles cached non-loading tiles in [view]'s `tileMap` and resets `tileMap = null`
          * so the next `onDraw` re-initializes tiles through the installed [ColorFilteredRegionDecoder]
-         * while preserving current zoom scale and pan center. INVARIANT(§6.10)
+         * while preserving current zoom scale and pan center.
          */
         fun invalidateTiles(view: SubsamplingScaleImageView): Boolean {
             val mapField = tileMapField ?: return false

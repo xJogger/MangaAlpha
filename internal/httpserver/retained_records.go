@@ -1,3 +1,7 @@
+// Retained user records HTTP handlers enforce admin-only global vault controls
+// and per-user progress-only recovery with library/NSFW isolation for non-admin accounts.
+// INVARIANT(§2.8, §5.14)
+
 package httpserver
 
 import (

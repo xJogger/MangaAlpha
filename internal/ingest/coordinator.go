@@ -1,5 +1,7 @@
 package ingest
 
+// INVARIANT(§2.6, §2.8, §2.9)
+
 import (
 	"context"
 	"crypto/rand"
@@ -697,7 +699,7 @@ func (c *Coordinator) Notify(ctx context.Context, req NotifyRequest) (NotifyRece
 	}
 
 	// Hold lifecycleMu.RLock across enqueue + initial DB log insert so Close() never races
-	// with a concurrent Notify writing status='queued' after shutdown cancellation. INVARIANT(§2.6)
+	// with a concurrent Notify writing status='queued' after shutdown cancellation.
 	c.lifecycleMu.RLock()
 	defer c.lifecycleMu.RUnlock()
 
@@ -999,7 +1001,7 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 		outcome.booksRemoved = commitRes.BooksRemoved
 
 		if commitRes.Changed {
-			// Drain search_fts_dirty synchronously with zero locks held after CommitScopedRefresh before completing ingest. INVARIANT(§2.8, §2.9)
+			// Drain search_fts_dirty synchronously with zero locks held after CommitScopedRefresh before completing ingest.
 			if drainErr := c.store.DrainSearchFTSDirty(execCtx); drainErr != nil && execCtx.Err() == nil {
 				c.logger.Warn("drain search FTS after scoped refresh failed", "library", lib.ID, "error", diagnostics.SanitizeText(drainErr.Error()))
 				c.store.NotifyBookSearchDirty()
@@ -1670,7 +1672,7 @@ func (c *Coordinator) autoMatchLibraryForPath(ctx context.Context, libs []databa
 		case database.Provider115:
 			// Never let a root-level 115 library (cid=0, absPath="/") participate in
 			// cross-provider auto-matching when libraryId is omitted; otherwise unmatched
-			// or hidden local/WebDAV paths would be swallowed as 115 ingest tasks. INVARIANT(§2.6)
+			// or hidden local/WebDAV paths would be swallowed as 115 ingest tasks.
 			if lib.RootCID == "" || lib.RootCID == "0" {
 				continue
 			}

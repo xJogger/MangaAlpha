@@ -1,5 +1,7 @@
 package bangumi
 
+// INVARIANT(§5.10)
+
 import (
 	"regexp"
 	"strconv"
@@ -616,7 +618,7 @@ func extractEditionFamiliesFromHints(hints []string) []string {
 
 // splitEditionFamilies separates structural/re-edited edition families (e.g. 文库版/完全版/爱藏版)
 // from cosmetic color tags (全彩/彩色版/全彩版/数码全彩) so full-color scans never penalize
-// the standard main manga entry while still preferring main over unrelated re-editions. INVARIANT(§5.10)
+// the standard main manga entry while still preferring main over unrelated re-editions.
 func splitEditionFamilies(families []string) (structural []string, hasFullColor bool) {
 	for _, f := range families {
 		switch f {
@@ -722,7 +724,7 @@ func StripStructuredCatalogPrefix(raw string) (stripped string, preservedPrefix 
 // stripStructuredCatalogPrefix strips structured leading catalog/index codes (e.g.
 // TCA0255, CNA0137, B0012, M01, TC-008, ABC123, 001, A) immediately preceding '[' or '【'
 // only when the downstream bracket structure satisfies the dual-valve safety contract,
-// protecting legitimate titles such as AKB0048[Author][Publisher], X[CLAMP], and 07-GHOST[Author]. INVARIANT(§5.10)
+// protecting legitimate titles such as AKB0048[Author][Publisher], X[CLAMP], and 07-GHOST[Author].
 func stripStructuredCatalogPrefix(simp string) (stripped string, preservedPrefix string, strippedClean bool) {
 	trimmed := strings.TrimSpace(simp)
 	if trimmed == "" || strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "【") {

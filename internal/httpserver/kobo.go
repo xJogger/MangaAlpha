@@ -1,5 +1,7 @@
 package httpserver
 
+// INVARIANT(§5.4, §5.14)
+
 import (
 	"bytes"
 	"context"
@@ -42,7 +44,7 @@ const koboDefaultGenreUUID = "00000000-0000-0000-0000-000000000001"
 
 // koboNativeResources mirrors the full official Kobo /v1/initialization
 // Resources template (as used in Komga's KoboController.kt nativeKoboResources)
-// so real Kobo devices never clear Kobo eReader.conf keys on initialization. INVARIANT(§5.4)
+// so real Kobo devices never clear Kobo eReader.conf keys on initialization.
 var koboNativeResources = map[string]string{
 	"account_page":                      "https://secure.kobobooks.com/profile",
 	"account_page_rakuten":              "https://my.rakuten.co.jp/",
@@ -683,7 +685,7 @@ func (s *Server) koboLookupToken(ctx context.Context, deviceID, id string) (kobo
 		return koboItem{}, sql.ErrNoRows
 	}
 	// Canonical 13-char TSID comics and uploads skip kobo_item_aliases; probe
-	// comic primary key first, then upload primary key. INVARIANT(§5.4)
+	// comic primary key first, then upload primary key.
 	if norm, ok := internalid.NormalizeIncomingTSID(id); ok {
 		if item, err := s.lookupKoboComicItem(ctx, norm); err == nil {
 			return item, nil
@@ -759,7 +761,7 @@ func (s *Server) koboResolveDeletableToken(ctx context.Context, deviceID, id str
 		return database.KoboDismissedItemRef{}, sql.ErrNoRows
 	}
 	// Canonical 13-char TSID comics and uploads skip kobo_item_aliases; resolve
-	// comic (preserving §5.11 hidden/NSFW/union protections) then upload. INVARIANT(§5.4)
+	// comic (preserving §5.11 hidden/NSFW/union protections) then upload.
 	if norm, ok := internalid.NormalizeIncomingTSID(id); ok {
 		if targetBookID, err := s.store.ResolveKoboDeletableComic(ctx, deviceID, norm); err == nil {
 			return database.KoboDismissedItemRef{ItemType: "comic", ItemID: targetBookID}, nil
@@ -1035,7 +1037,7 @@ func (s *Server) readKoboUploadCover(userID, stored string) ([]byte, bool) {
 	return raw, true
 }
 
-// koboThumbnail serves strictly book-own covers (upload, book cover, or cached KePub cover) without series fallback. INVARIANT(§5.4, §5.14)
+// koboThumbnail serves strictly book-own covers (upload, book cover, or cached KePub cover) without series fallback.
 func (s *Server) koboThumbnail(w http.ResponseWriter, r *http.Request) {
 	i, err := s.koboLookup(r)
 	if err != nil {

@@ -1,5 +1,7 @@
 package archive
 
+// INVARIANT(§3.4, §5.3)
+
 import (
 	"context"
 	"crypto/sha256"
@@ -62,7 +64,6 @@ type downURLNegEntry struct {
 
 // downURLCoordinator serializes 115 download-URL refreshes via singleflight with
 // bounded failure cooldown so concurrent Range reads never storm upstream APIs.
-// INVARIANT(§3.4, §5.3)
 type downURLCoordinator struct {
 	flight   singleflight.Group
 	mu       sync.Mutex
@@ -275,7 +276,6 @@ func drainAndCloseBody(body io.ReadCloser) {
 
 // fetchBlock streams fixed-size HTTP Range chunks on demand and wraps transport/cancel
 // failures with wrapRemoteIOError so archive parsers never misclassify them as format errors.
-// INVARIANT(§3.4, §5.3)
 func (r *RemoteReaderAt) fetchBlock(ctx context.Context, index int64) ([]byte, error) {
 	start := index * r.blockSize
 	end := min(start+r.blockSize-1, r.book.Size-1)

@@ -1,5 +1,7 @@
 package bangumi
 
+// INVARIANT(§2.8, §2.9)
+
 import (
 	"context"
 	"database/sql"
@@ -491,7 +493,7 @@ func (s *Service) syncOfflineTankobonBooks(ctx context.Context, force bool) (int
 		return updatedBooks, err
 	}
 	if updatedBooks > 0 {
-		// Drain search_fts_dirty synchronously with zero locks held before marking tankobon backfill complete. INVARIANT(§2.8, §2.9)
+		// Drain search_fts_dirty synchronously with zero locks held before marking tankobon backfill complete.
 		if drainErr := s.store.DrainSearchFTSDirty(ctx); drainErr != nil && ctx.Err() == nil {
 			if s.logger != nil {
 				s.logger.Warn("drain search FTS after tankobon backfill failed", "error", drainErr)

@@ -1,5 +1,7 @@
 package thumbnail
 
+// INVARIANT(§2.8)
+
 import (
 	"context"
 	"database/sql"
@@ -831,7 +833,7 @@ func (s *Service) DeleteBookCustomCover(ctx context.Context, bookID string) erro
 		return nil
 	}
 	// Fail-closed: never unlink a shared book-covers/ file while retained_cover_refs or any
-	// other live book_metadata.custom_cover_path row still references it. INVARIANT(§2.8)
+	// other live book_metadata.custom_cover_path row still references it.
 	if retained, rErr := s.store.IsBookCustomCoverRefRetained(ctx, meta.CustomCoverPath); rErr != nil || retained {
 		return nil
 	}
@@ -842,7 +844,7 @@ func (s *Service) DeleteBookCustomCover(ctx context.Context, bookID string) erro
 
 // RemoveUnusedBookCustomCovers removes orphaned book-covers/ files freed when
 // retained user records are permanently deleted from the vault. It checks both
-// retained_cover_refs and live book_metadata.custom_cover_path (fail-closed). INVARIANT(§2.8)
+// retained_cover_refs and live book_metadata.custom_cover_path (fail-closed).
 func (s *Service) RemoveUnusedBookCustomCovers(ctx context.Context, names []string) {
 	if s == nil || s.store == nil || s.bookCoverDir == "" || len(names) == 0 {
 		return

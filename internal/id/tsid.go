@@ -1,5 +1,7 @@
 package id
 
+// INVARIANT(§2.9)
+
 import (
 	"crypto/rand"
 	"strings"
@@ -32,7 +34,7 @@ var crockfordDecodePlus1 = [256]int8{
 // TSIDGenerator mints strictly monotonic, Komga-compatible 13-character
 // uppercase Crockford Base32 TSIDs (42-bit ms since 2020-01-01 UTC + 22-bit counter).
 // Callers must seed its floor from persisted database maxima on startup so clock
-// rollbacks never collide with existing short_id values. INVARIANT(§2.9)
+// rollbacks never collide with existing short_id values.
 type TSIDGenerator struct {
 	mu          sync.Mutex
 	nowFn       func() int64
@@ -106,7 +108,7 @@ func (g *TSIDGenerator) MintBatch(n int) []string {
 
 // SeedFloor advances the generator's floor to at least (maxMs, maxCounter).
 // Subsequent IDs are guaranteed to be strictly greater even if the system clock
-// moves backward. INVARIANT(§2.9)
+// moves backward.
 func (g *TSIDGenerator) SeedFloor(maxMs int64, maxCounter uint32) {
 	if maxMs < tsidEpochMs {
 		return

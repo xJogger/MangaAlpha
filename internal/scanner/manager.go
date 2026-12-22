@@ -1,5 +1,7 @@
 package scanner
 
+// INVARIANT(§2.6, §2.8, §2.9, §5.1)
+
 import (
 	"context"
 	"crypto/rand"
@@ -610,7 +612,7 @@ UPDATE libraries SET last_scan_status='running',last_scan_started_at=?,last_scan
 		}
 		if err == nil {
 			stage = "fts_drain"
-			// Drain search_fts_dirty synchronously with zero locks held before marking the scan completed or emitting SSE. INVARIANT(§2.8, §2.9)
+			// Drain search_fts_dirty synchronously with zero locks held before marking the scan completed or emitting SSE.
 			if drainErr := m.store.DrainSearchFTSDirty(ctx); drainErr != nil && ctx.Err() == nil {
 				m.logger.Warn("drain search FTS after library scan failed", "run", item.runID, "library", item.library.ID, "error", drainErr)
 				m.store.NotifyBookSearchDirty()
@@ -678,7 +680,7 @@ func (m *Manager) scan115(ctx context.Context, item job) (counters, error) {
 			return counts, fmt.Errorf("list %s: %w", current.RelativePath, err)
 		}
 		if current.CID == item.library.RootCID && len(files) == 0 {
-			// Refuse scan commit on an empty root when books already exist so auth/API glitches cannot wipe the catalog. INVARIANT(§5.1)
+			// Refuse scan commit on an empty root when books already exist so auth/API glitches cannot wipe the catalog.
 			var existingBooks int64
 			if err := m.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, item.library.ID).Scan(&existingBooks); err != nil {
 				return counts, err
@@ -708,7 +710,7 @@ func (m *Manager) scan115(ctx context.Context, item job) (counters, error) {
 				continue
 			}
 			counts.files++
-			// Filter only incomplete uploads; keep complete Size==0 files aligned with ingest to avoid dropping history. INVARIANT(§2.6)
+			// Filter only incomplete uploads; keep complete Size==0 files aligned with ingest to avoid dropping history.
 			if !file.Incomplete && isComic(file.Name) {
 				comics = append(comics, file)
 			}
@@ -722,7 +724,7 @@ func (m *Manager) scan115(ctx context.Context, item job) (counters, error) {
 
 // readLocalScanFS isolates blocking local/SMB directory reads behind a bounded
 // concurrency slot with zero scanner lock or database state ownership so context
-// cancellation releases promptly without accumulating stuck readers. INVARIANT(§2.6, §5.1)
+// cancellation releases promptly without accumulating stuck readers.
 func readLocalScanFS[T any](ctx context.Context, slot chan struct{}, read func() (T, error)) (T, error) {
 	var zero T
 	select {
@@ -802,7 +804,7 @@ func (m *Manager) scanLocal(ctx context.Context, item job) (counters, error) {
 			return counts, fmt.Errorf("list %s: %w", current.RelativePath, err)
 		}
 		if current.CID == "." && len(entries) == 0 {
-			// Refuse scan commit on an empty local/SMB root when books already exist to protect against unmounted shares wiping history. INVARIANT(§5.1)
+			// Refuse scan commit on an empty local/SMB root when books already exist to protect against unmounted shares wiping history.
 			var existingBooks int64
 			if err := m.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, item.library.ID).Scan(&existingBooks); err != nil {
 				return counts, err
@@ -886,7 +888,7 @@ func (m *Manager) scanWebDAV(ctx context.Context, item job) (counters, error) {
 			return counts, fmt.Errorf("list %s: %w", current.RelativePath, err)
 		}
 		if current.CID == "." && len(entries) == 0 {
-			// Refuse scan commit on an empty WebDAV root when books already exist to protect against upstream outages wiping history. INVARIANT(§5.1)
+			// Refuse scan commit on an empty WebDAV root when books already exist to protect against upstream outages wiping history.
 			var existingBooks int64
 			if err := m.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, item.library.ID).Scan(&existingBooks); err != nil {
 				return counts, err

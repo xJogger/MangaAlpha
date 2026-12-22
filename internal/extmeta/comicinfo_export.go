@@ -1,5 +1,7 @@
 package extmeta
 
+// INVARIANT(§1.1, §2.3, §2.8, §5.1)
+
 import (
 	"bufio"
 	"bytes"
@@ -577,7 +579,6 @@ func (b comicInfoBookRow) hasScrapedOrCustomMeta() bool {
 // ExportComicInfoZip streams standard ComicInfo.xml files and a root manifest.json
 // directly into w as a ZIP archive from main SQLite metadata tables only (zero archive
 // unpacking, zero catalog writes, virtual union libraries hard-excluded, peak RAM < 16 MiB).
-// INVARIANT(§1.1, §2.3, §2.8, §5.1)
 func ExportComicInfoZip(
 	ctx context.Context,
 	store *database.Store,
@@ -1606,7 +1607,6 @@ func loadComicInfoSeriesBooks(ctx context.Context, db *sql.DB, seriesID string, 
 		joinType = "JOIN"
 	}
 	// Always read zip_indexes via idx_zip_indexes_summary to avoid scanning large index_json overflow pages.
-	// INVARIANT(§2.3, §2.8)
 	rows, err := db.QueryContext(ctx, `
 SELECT b.id, COALESCE(b.short_id, ''), b.name, COALESCE(b.effective_number_sort, 0), COALESCE(z.page_count, 0),
        CASE WHEN bm.book_id IS NOT NULL THEN 1 ELSE 0 END,

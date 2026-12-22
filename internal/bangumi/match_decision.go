@@ -1,5 +1,7 @@
 package bangumi
 
+// INVARIANT(§5.9, §5.10)
+
 import (
 	"cmp"
 	"fmt"
@@ -597,7 +599,7 @@ func computeHeadBCandidateMetrics(
 		// Edition compatibility (F20)
 		// Cosmetic color/layout tags (全彩 / 彩色版 / 全彩版 / 双页版) never penalize
 		// a standard main edition, while unrelated structural re-editions (e.g. 文库版 /
-		// 完全版 / 完全收录版) stay penalized when the query did not ask for them. INVARIANT(§5.10)
+		// 完全版 / 完全收录版) stay penalized when the query did not ask for them.
 		qStructuralFams, qHasColor := splitEditionFamilies(queryFamilies)
 		qNonCosmeticHints := nonCosmeticEditionHints(query.EditionHints)
 		candTitleComb := ToSimplified(cand.NameCN + " " + cand.Name)
@@ -718,7 +720,7 @@ func computeHeadBCandidateMetrics(
 			}
 			// Forward volume-overflow elimination MUST only use book-probed NetVolumeCount
 			// (qLocalVols > 0 after IsChapterMode check), never an unprobed folder tag like
-			// "[158完]" that could be chapter-numbered. INVARIANT(§5.9)
+			// "[158完]" that could be chapter-numbered.
 			if qLocalVols > 0 {
 				tol := max(2, int(math.Ceil(0.15*float64(effVols))))
 				if qLocalVols > effVols+tol {
@@ -1125,7 +1127,7 @@ func computeHeadBCandidateMetrics(
 				primaryRaw = StripArchiveExt(query.Raw)
 			}
 			// Strip cosmetic color/scan tags before passing into Slow MASM-CE v2 so tags
-			// like "数码全彩" / "双页版" never trigger spurious unaligned-tail penalties. INVARIANT(§5.10)
+			// like "数码全彩" / "双页版" never trigger spurious unaligned-tail penalties.
 			if cleanedCE := cleanQueryTitleForCE(primaryRaw); cleanedCE != "" {
 				primaryRaw = cleanedCE
 			}

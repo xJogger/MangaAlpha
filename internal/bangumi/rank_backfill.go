@@ -1,5 +1,7 @@
 package bangumi
 
+// INVARIANT(§2.8, §2.9, §5.10)
+
 import (
 	"context"
 	"database/sql"
@@ -205,7 +207,7 @@ WHERE sm.bgm_subject_id > 0 AND l.enabled=1
 		return updatedSeries, err
 	}
 	if updatedSeries > 0 {
-		// Drain search_fts_dirty synchronously with zero locks held before marking offline Bangumi sync complete. INVARIANT(§2.8, §2.9)
+		// Drain search_fts_dirty synchronously with zero locks held before marking offline Bangumi sync complete.
 		if drainErr := s.store.DrainSearchFTSDirty(ctx); drainErr != nil && ctx.Err() == nil {
 			if s.logger != nil {
 				s.logger.Warn("drain search FTS after offline Bangumi metadata sync failed", "error", drainErr)
@@ -508,7 +510,7 @@ func diffOfflineMetadataRow(cur storedSeriesMetaRow, cand SubjectCandidate) (pen
 		}
 		return upd, changed
 	}
-	// Unlocked scalar fields (non-empty guard: never wipe existing values with blanks). INVARIANT(§5.10)
+	// Unlocked scalar fields (non-empty guard: never wipe existing values with blanks).
 	if !cur.StatusLock {
 		if normStatus := normalizeStatusForSync(inc.Status); normStatus != "" && normStatus != cur.Status {
 			upd.status = normStatus
@@ -561,7 +563,7 @@ func diffOfflineMetadataRow(cur storedSeriesMetaRow, cand SubjectCandidate) (pen
 		}
 	}
 
-	// Unlocked list fields (non-empty guard: never replace populated lists with empty lists). INVARIANT(§5.10)
+	// Unlocked list fields (non-empty guard: never replace populated lists with empty lists).
 	if !cur.GenresLock {
 		clean := cleanSyncStrings(inc.Genres)
 		if len(clean) > 0 {
