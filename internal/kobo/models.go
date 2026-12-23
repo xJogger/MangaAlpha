@@ -78,17 +78,46 @@ func ResolveModel(device database.KoboDevice) (ModelPreset, error) {
 	return ModelPreset{}, errors.New("unknown Kobo model")
 }
 
+func normalizeKoboDitherMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "floyd16":
+		return "floyd16"
+	case "bayer16":
+		return "bayer16"
+	default:
+		return "none"
+	}
+}
+
 // ProfileHash includes only inputs that identify the conversion profile.
-// Bump the version when changing the generated package format or rendering.
+// When Descreen==0 and DitherMode is unset/"none", the exact v1 struct layout
+// is marshaled so pre-existing v4.8.0 caches remain 100% byte-identical.
 func ProfileHash(d database.KoboDevice) string {
+	dither := normalizeKoboDitherMode(d.DitherMode)
+	if d.Descreen == 0 && dither == "none" {
+		profile := struct {
+			Version                  int
+			Model, Direction, Spread string
+			Width, Height            int
+			Color, Crop, AntiRainbow bool
+			Gamma                    uint64
+		}{1, d.ModelID, d.ReadingDirection, d.SpreadMode, d.CustomWidth, d.CustomHeight,
+			d.IsColor, d.CropMargins, d.AntiRainbow, math.Float64bits(d.Gamma)}
+		data, _ := json.Marshal(profile)
+		hash := sha256.Sum256(data)
+		return hex.EncodeToString(hash[:])
+	}
 	profile := struct {
 		Version                  int
 		Model, Direction, Spread string
 		Width, Height            int
 		Color, Crop, AntiRainbow bool
 		Gamma                    uint64
-	}{1, d.ModelID, d.ReadingDirection, d.SpreadMode, d.CustomWidth, d.CustomHeight,
-		d.IsColor, d.CropMargins, d.AntiRainbow, math.Float64bits(d.Gamma)}
+		Descreen                 int
+		DitherMode               string
+	}{2, d.ModelID, d.ReadingDirection, d.SpreadMode, d.CustomWidth, d.CustomHeight,
+		d.IsColor, d.CropMargins, d.AntiRainbow, math.Float64bits(d.Gamma),
+		d.Descreen, dither}
 	data, _ := json.Marshal(profile)
 	hash := sha256.Sum256(data)
 	return hex.EncodeToString(hash[:])

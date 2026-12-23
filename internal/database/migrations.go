@@ -211,6 +211,7 @@ func applyMigrations(db *sql.DB) error {
 		{"libraries", "provider_type", "TEXT NOT NULL DEFAULT '115'"},
 		{"libraries", "webdav_account_id", "TEXT NOT NULL DEFAULT ''"},
 		{"libraries", "root_path", "TEXT NOT NULL DEFAULT ''"},
+		{"libraries", "cover_policy", "TEXT NOT NULL DEFAULT ''"},
 		{"series", "short_id", "TEXT NOT NULL DEFAULT ''"},
 		{"series", "one_shot", "INTEGER NOT NULL DEFAULT 0"},
 		{"series", "books_count", "INTEGER NOT NULL DEFAULT 0"},
@@ -2123,6 +2124,8 @@ CREATE TABLE IF NOT EXISTS kobo_devices (
   crop_margins INTEGER NOT NULL DEFAULT 1,
   gamma REAL NOT NULL DEFAULT 1.0,
   anti_rainbow INTEGER NOT NULL DEFAULT 0,
+  descreen INTEGER NOT NULL DEFAULT 0,
+  dither_mode TEXT NOT NULL DEFAULT 'none',
   unread_only INTEGER NOT NULL DEFAULT 0,
   detected_model TEXT NOT NULL DEFAULT '',
   detected_at INTEGER NOT NULL DEFAULT 0,
@@ -2173,6 +2176,12 @@ CREATE TABLE IF NOT EXISTS kobo_comic_page_maps (
 );
 CREATE INDEX IF NOT EXISTS idx_kobo_comic_page_maps_book ON kobo_comic_page_maps(book_id);
 ` + koboDeviceDismissedSchema); err != nil {
+		return err
+	}
+	if err := addColumnIfMissingTx(tx, "kobo_devices", "descreen", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := addColumnIfMissingTx(tx, "kobo_devices", "dither_mode", "TEXT NOT NULL DEFAULT 'none'"); err != nil {
 		return err
 	}
 	return mtx.Commit()

@@ -507,6 +507,69 @@ internal object BubbleGeometry {
     }
 
     /**
+     * Unified 384px (or active model grid) tap-centered local neural fallback ROI,
+     * 1:1 aligned with Web `BubbleGeometry.ts#computeTapCenteredLocalRoi`:
+     * `span = clamp(round(0.45 * min(effectiveW, effectiveH)), min(192, maxSide), min(768, maxSide))`,
+     * centered directly on `(tapX, tapY)` so the tap lands dead-center on the neural grid.
+     */
+    fun computeTapCenteredFallbackRoi(
+        tapX: Float,
+        tapY: Float,
+        effectiveW: Int,
+        effectiveH: Int,
+    ): RectF? {
+        if (effectiveW <= 0 || effectiveH <= 0 || !tapX.isFinite() || !tapY.isFinite()) {
+            return null
+        }
+        val effWf = effectiveW.toFloat()
+        val effHf = effectiveH.toFloat()
+        val pageMinSide = min(effectiveW, effectiveH).toFloat()
+        val pageMaxSide = max(64f, max(effectiveW, effectiveH).toFloat())
+        val minSpan = min(192f, pageMaxSide)
+        val maxSpan = min(768f, pageMaxSide)
+        val span = floor(0.45 * pageMinSide + 0.5).toFloat().coerceIn(minSpan, maxSpan)
+        val cx = tapX.coerceIn(0f, effWf)
+        val cy = tapY.coerceIn(0f, effHf)
+        val half = span * 0.5f
+        return RectF(cx - half, cy - half, cx + half, cy + half)
+    }
+
+    /**
+     * Builds a clamped synthetic seed candidate around `(tapX, tapY)` solely for passing into
+     * `openPopup(..., forceTapCenteredRoi = true, requireMicroUNet = true)` before replacing it
+     * with the Stage-3 neural `tightEffective` bounds.
+     */
+    fun buildTapCenteredSyntheticCandidate(
+        tapX: Float,
+        tapY: Float,
+        roiSpan: Float,
+        effectiveW: Int,
+        effectiveH: Int,
+    ): BubbleCandidate? {
+        if (effectiveW <= 0 || effectiveH <= 0 || !tapX.isFinite() || !tapY.isFinite() || !roiSpan.isFinite() || roiSpan <= 0f) {
+            return null
+        }
+        val effWf = effectiveW.toFloat()
+        val effHf = effectiveH.toFloat()
+        val half = roiSpan * 0.25f
+        val left = (tapX - half).coerceIn(0f, effWf)
+        val top = (tapY - half).coerceIn(0f, effHf)
+        val right = (tapX + half).coerceIn(left, effWf)
+        val bottom = (tapY + half).coerceIn(top, effHf)
+        val w = right - left
+        val h = bottom - top
+        if (w <= 0f || h <= 0f) return null
+        return BubbleCandidate(
+            x = left,
+            y = top,
+            width = w,
+            height = h,
+            score = 0.50f,
+            kind = BubbleKind.NORMAL_LIGHT,
+        )
+    }
+
+    /**
      * Stage-2 (R6) anchored inner-wall hit expansion: when a mask on grid `[0, modelSize)` touches
      * any inner wall (`minX <= wallMargin`, `maxX >= modelSize - 1 - wallMargin`, etc., where
      * `wallMargin = floor(3 * modelSize / 256 + 0.5)`, i.e. `3@256`, `4@320`, `5@384`) that is NOT

@@ -3498,6 +3498,8 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             (["internal/cjk/cjk_unicode_test.go"], ["go-fuzz:cjk"]),
             (["internal/extmeta/fuzz_test.go"], ["go-fuzz:extmeta"]),
             (["internal/kobo/fuzz_test.go"], ["go-fuzz:kobo"]),
+            (["internal/einkimg/fuzz_test.go"], ["go-fuzz:kobo"]),
+            (["internal/einkimg/pipeline.go"], ["go-fuzz:kobo", "soak", "resource-matrix", "docker"]),
             (["internal/natsort/fuzz_test.go"], ["go-fuzz:natsort"]),
             (["internal/cd2watch/proto_fuzz_test.go"], ["go-fuzz:cd2watch"]),
             # 3 non-fuzz dep packages' prod .go trigger only their dependent go-fuzz:* + soak + docker
@@ -3567,6 +3569,15 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             with self.subTest(files=files):
                 got_stages, reasons = gate_attestation.compute_required_gcp_stages(files)
                 self.assertEqual(got_stages, expected_stages, f"files={files} reasons={reasons}")
+
+        for stage in ("go-fuzz:kobo", "soak", "resource-matrix", "docker"):
+            self.assertIn(
+                "internal/einkimg/**",
+                gate_attestation.GCP_STAGE_PATH_RULES[stage]["include"],
+                f"stage {stage} include list must explicitly contain internal/einkimg/**",
+            )
+        go_fuzz_runner_src = (SCRIPTS_DIR / "heavy-verify" / "go_fuzz_runner.sh").read_text(encoding="utf-8")
+        self.assertIn("./internal/einkimg:FuzzEinkOffloadPipeline", go_fuzz_runner_src)
 
         # 2. --include-release-gates (pre-tag) and prerelease tag behavior via CLI
         with tempfile.TemporaryDirectory(prefix="ma-v32-stages-") as td:

@@ -31,10 +31,10 @@
 - **当初适用前提与防爆意图**：防止 50 万卷大库收到不分页全量请求时一次性加载并序列化巨型 JSON，造成峰值内存与 GC 雪崩。
 - **何时允许调整/松绑**：面向显式分页、游标流式导出或受控运维接口不受此限；若需提高不分页上限，须同步验证超大书库峰值内存与响应耗时。
 
-## 6. 图片重采样 `4000` 万像素与 PDF 解析 `96 MiB` 内存防爆上限
-- **当前数值与代码位置**：`maxResamplePixels = 40_000_000`（`internal/httpserver/low_bandwidth.go`，覆盖省流、封面与 OPDS 转码）及 `pdfParseBudget = 96 << 20`（`internal/archive/pdf_syntax.go`）。
-- **当初适用前提与防爆意图**：拦截像素炸弹或畸形大对象流 PDF，防止单次解码把 NAS 容器或 Android 本机进程打至 OOM。
-- **何时允许调整/松绑**：确需支持超高分辨率画集或超大 PDF 结构流时可上调或改为可配置项，但须同步核算并发工作槽数（`lowBandwidthWorkers`）与峰值内存。
+## 6. 图片重采样 `4000` 万像素、内存感知转码并发槽位与 PDF 解析 `96 MiB` 内存防爆上限
+- **当前数值与代码位置**：`maxResamplePixels = 40_000_000`、全局单页转码并发池 `lowBandwidthWorkers` 经 `computeTranscodeWorkerSlots` 约束 `transcodeWorkersMin = 1`、`transcodeWorkersMax = 4`、`transcodeWorkersMem1GiBBytes = 1024 << 20`（单核或可用/cgroup v2 内存 `<= 1024 MiB` 硬限 `1` 并发）、`transcodeWorkersMem2GiBBytes = 2048 << 20`（`<= 2048 MiB` 限 `2` 并发，常规多核上限 `4` 并发）（`internal/httpserver/low_bandwidth.go`，覆盖省流、封面、OPDS 与实时电纸书卸载转码）及 `pdfParseBudget = 96 << 20`（`internal/archive/pdf_syntax.go`）。
+- **当初适用前提与防爆意图**：拦截像素炸弹或畸形大对象流 PDF，并在窄内存容器（`<= 1 GiB`/`<= 2 GiB`）按真实可用内存与 cgroup v2 `memory.max` 动态收紧单页像素转码并发度，防止并发解码/滤镜把 NAS 容器或 Android 本机进程打至 OOM。
+- **何时允许调整/松绑**：确需支持超高分辨率画集、更高并发或超大 PDF 结构流时可上调或改为可配置项，但须同步核算并发工作槽数（`lowBandwidthWorkers`）与峰值内存。
 
 ## 7. 首屏冷封面 `60ms` 快退与非 `defer` 客户端 `4s` 前台兜底预算
 - **当前数值与代码位置**：浏览器 `defer=1` 客户端走 `queuedForegroundBudget = 60ms`（排队快退）与 `defaultForegroundBudget = 1500ms`；非 `defer` 客户端（Mihon/OPDS/裸 `<img>`）走 **`nonDeferForegroundBudget = 4s`**（`internal/thumbnail/service.go`），由 `internal/httpserver/komga_thumbnails.go` 透传 `defer=1` 分流。

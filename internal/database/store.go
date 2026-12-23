@@ -720,7 +720,7 @@ func (s *Store) AuthorizedVisibleLibrariesBasic(ctx context.Context) ([]Library,
 func (s *Store) librariesBasic(ctx context.Context, enabledOnly, applyPersonalHidden bool) ([]Library, error) {
 	query := `
 SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
- l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
+ l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
  ` + metadataChainNeedsRematchSQL + `
@@ -749,7 +749,7 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 		if err := rows.Scan(
 			&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
 			&item.WebDAVAccountID, &item.WebDAVAccountName, &item.RootPath,
-			&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
+			&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.CoverPolicy, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 			&item.CreatedAt, &item.UpdatedAt,
 			&item.LastScanStartedAt, &item.LastScanCompletedAt, &item.LastScanStatus, &item.LastScanError, &item.MetadataChainNeedsRematch,
 		); err != nil {
@@ -773,7 +773,7 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 func (s *Store) Libraries(ctx context.Context, enabledOnly bool) ([]Library, error) {
 	query := `
 SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
- l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
+ l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
  ` + metadataChainNeedsRematchSQL + `
@@ -798,7 +798,7 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 		if err := rows.Scan(
 			&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
 			&item.WebDAVAccountID, &item.WebDAVAccountName, &item.RootPath,
-			&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
+			&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.CoverPolicy, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 			&item.CreatedAt, &item.UpdatedAt,
 			&item.LastScanStartedAt, &item.LastScanCompletedAt, &item.LastScanStatus, &item.LastScanError, &item.MetadataChainNeedsRematch,
 		); err != nil {
@@ -966,7 +966,7 @@ func (s *Store) libraryDirect(ctx context.Context, id string) (Library, error) {
 	var item Library
 	err := s.db.QueryRowContext(ctx, `
 SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
- l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
+ l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
  `+metadataChainNeedsRematchSQL+`,
@@ -981,7 +981,7 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id
 WHERE l.id=?`, id).Scan(
 		&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
 		&item.WebDAVAccountID, &item.WebDAVAccountName, &item.RootPath,
-		&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
+		&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.CoverPolicy, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 		&item.CreatedAt, &item.UpdatedAt,
 		&item.LastScanStartedAt, &item.LastScanCompletedAt, &item.LastScanStatus, &item.LastScanError, &item.MetadataChainNeedsRematch,
 		&item.SeriesCount, &item.BookCount, &item.ComicBytes,
@@ -1019,7 +1019,7 @@ func (s *Store) libraryBasicDirect(ctx context.Context, q catalogQuerier, id str
 	var item Library
 	err := q.QueryRowContext(ctx, `
 SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
- l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
+ l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
  `+metadataChainNeedsRematchSQL+`
@@ -1031,7 +1031,7 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id
 WHERE l.id=?`, id).Scan(
 		&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
 		&item.WebDAVAccountID, &item.WebDAVAccountName, &item.RootPath,
-		&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
+		&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.CoverPolicy, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 		&item.CreatedAt, &item.UpdatedAt,
 		&item.LastScanStartedAt, &item.LastScanCompletedAt, &item.LastScanStatus, &item.LastScanError, &item.MetadataChainNeedsRematch,
 	)
@@ -1069,8 +1069,8 @@ func (s *Store) UpsertLibrary(ctx context.Context, item Library) error {
 	watchEnabled := item.WatchEnabled && provider == ProviderLocal
 	const upsertSQL = `
 INSERT INTO libraries(
- id,short_id,name,provider_type,root_cid,webdav_account_id,root_path,enabled,watch_enabled,one_shot,oneshots_directory,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+ id,short_id,name,provider_type,root_cid,webdav_account_id,root_path,enabled,watch_enabled,one_shot,oneshots_directory,cover_policy,created_at,updated_at
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
  short_id=CASE WHEN libraries.short_id<>'' THEN libraries.short_id ELSE excluded.short_id END,
  name=excluded.name,
@@ -1082,6 +1082,7 @@ ON CONFLICT(id) DO UPDATE SET
  watch_enabled=excluded.watch_enabled,
  one_shot=excluded.one_shot,
  oneshots_directory=excluded.oneshots_directory,
+ cover_policy=excluded.cover_policy,
  updated_at=excluded.updated_at`
 	if provider == ProviderWebDAV {
 		return s.WithTx(ctx, func(tx *sql.Tx) error {
@@ -1095,14 +1096,14 @@ ON CONFLICT(id) DO UPDATE SET
 			_, err := tx.ExecContext(ctx, upsertSQL,
 				item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
 				webdavAccountID, strings.TrimSpace(item.RootPath),
-				item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), now, now)
+				item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), strings.TrimSpace(item.CoverPolicy), now, now)
 			return err
 		})
 	}
 	_, err := s.db.ExecContext(ctx, upsertSQL,
 		item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
 		webdavAccountID, strings.TrimSpace(item.RootPath),
-		item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), now, now)
+		item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), strings.TrimSpace(item.CoverPolicy), now, now)
 	return err
 }
 

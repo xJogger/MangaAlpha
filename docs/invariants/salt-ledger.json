@@ -226,6 +226,22 @@
       "mutation_rule": "参与 kobo.ProfileHash SHA-256 摘要决定转码分辨率；严禁隐式改写存储值或混用逻辑像素与物理像素。"
     },
     {
+      "field": "KoboDevice.Descreen",
+      "db_column": "kobo_devices.descreen",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.ProfileHash", "crypto/sha256.Sum256", "internal/kobo.ComicCacheKey"],
+      "derived_stores": ["kobo_comic_page_maps.cache_key", "kobo_device_entitlements.revision", "disk:kobo_kepub_cache"],
+      "mutation_rule": "条件参与 kobo.ProfileHash 扩展摘要（descreen==0 且 dither_mode 为 none 时必须保持 v1 结构体序列化与历史哈希逐字节兼容）；仅允许 0..100 整数。"
+    },
+    {
+      "field": "KoboDevice.DitherMode",
+      "db_column": "kobo_devices.dither_mode",
+      "indicators": ["hash_or_version_sink"],
+      "sinks": ["internal/kobo.ProfileHash", "crypto/sha256.Sum256", "internal/kobo.ComicCacheKey"],
+      "derived_stores": ["kobo_comic_page_maps.cache_key", "kobo_device_entitlements.revision", "disk:kobo_kepub_cache"],
+      "mutation_rule": "条件参与 kobo.ProfileHash 扩展摘要并决定黑白 Kobo 16 级抖动 PNG 输出（descreen==0 且 dither_mode 为空或 none 时必须保持 v1 结构体序列化兼容）；仅允许 none/floyd16/bayer16。"
+    },
+    {
       "field": "KoboDevice.Gamma",
       "db_column": "kobo_devices.gamma",
       "indicators": ["hash_or_version_sink"],

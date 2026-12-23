@@ -243,7 +243,9 @@ internal class PagerViewer(
 
     init {
         pager.orientation = if (mode == ReadingMode.VERTICAL) ViewPager2.ORIENTATION_VERTICAL else ViewPager2.ORIENTATION_HORIZONTAL
-        pager.layoutDirection = if (mode == ReadingMode.RIGHT_TO_LEFT) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+        val layoutDir = if (mode == ReadingMode.RIGHT_TO_LEFT) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+        pager.layoutDirection = layoutDir
+        recycler.layoutDirection = layoutDir
         pager.isUserInputEnabled = !instantTurns
         pager.offscreenPageLimit = 1
         (recycler.layoutManager as? LinearLayoutManager)?.isItemPrefetchEnabled = false

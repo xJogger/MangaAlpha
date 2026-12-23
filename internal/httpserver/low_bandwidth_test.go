@@ -3,6 +3,7 @@ package httpserver
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/gif"
@@ -337,5 +338,56 @@ func TestKomgaPageUserScopedCache(t *testing.T) {
 	mixedRec := f.serve(t, mixedReq, http.StatusOK)
 	if !parseVary(mixedRec.Header())["Authorization"] {
 		t.Fatalf("%s mixed cookie+Authorization request Vary missing Authorization: %v", scoped, mixedRec.Header().Values("Vary"))
+	}
+}
+
+func TestComputeTranscodeWorkerSlotsAndSemaphore(t *testing.T) {
+	const MiB = int64(1 << 20)
+	cases := []struct {
+		name     string
+		numCPU   int
+		memBytes int64
+		want     int
+	}{
+		{"single_core_high_ram", 1, 16384 * MiB, 1},
+		{"zero_cpu_clamped", 0, 16384 * MiB, 1},
+		{"multi_core_768m", 8, 768 * MiB, 1},
+		{"multi_core_exact_1024m", 8, 1024 * MiB, 1},
+		{"multi_core_1536m", 8, 1536 * MiB, 2},
+		{"multi_core_exact_2048m", 8, 2048 * MiB, 2},
+		{"dual_core_4096m", 2, 4096 * MiB, 2},
+		{"tri_core_8192m", 3, 8192 * MiB, 3},
+		{"octa_core_8192m", 8, 8192 * MiB, 4},
+		{"high_core_unknown_mem", 16, 0, 4},
+	}
+	for _, tc := range cases {
+		if got := computeTranscodeWorkerSlots(tc.numCPU, tc.memBytes); got != tc.want {
+			t.Errorf("%s: computeTranscodeWorkerSlots(%d, %d) = %d, want %d", tc.name, tc.numCPU, tc.memBytes, got, tc.want)
+		}
+	}
+
+	if c := cap(lowBandwidthWorkers); c < transcodeWorkersMin || c > transcodeWorkersMax {
+		t.Fatalf("cap(lowBandwidthWorkers) = %d, want [%d, %d]", c, transcodeWorkersMin, transcodeWorkersMax)
+	}
+
+	// Verify acquirePageTranscodeSlot blocks and honors cancellation when saturated.
+	capN := cap(lowBandwidthWorkers)
+	releases := make([]func(), 0, capN)
+	for i := 0; i < capN; i++ {
+		rel, ok := acquirePageTranscodeSlot(t.Context())
+		if !ok {
+			t.Fatalf("failed to acquire slot %d/%d", i+1, capN)
+		}
+		releases = append(releases, rel)
+	}
+	defer func() {
+		for _, rel := range releases {
+			rel()
+		}
+	}()
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if rel, ok := acquirePageTranscodeSlot(canceledCtx); ok || rel != nil {
+		t.Fatal("saturated semaphore unexpectedly succeeded on canceled context")
 	}
 }

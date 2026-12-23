@@ -32,6 +32,7 @@ import {
 import {
     clampBubbleRect,
     clientToNatural,
+    computeTapCenteredLocalRoi,
     dedupeBubbles,
     findBubbleAt,
     sortBubbles,
@@ -186,6 +187,16 @@ export function setMainThreadWasmForTests(wasm: BubbleCoreWasm | null): void {
 /** Test-only helper to inspect whether the main-thread WASM instance has been released. */
 export function getMainThreadWasmForTests(): BubbleCoreWasm | null {
     return mainThreadWasm;
+}
+
+/** Returns true once the lightweight main-thread WASM instance is instantiated and ready for sync probes. */
+export function isMainThreadWasmReady(): boolean {
+    return mainThreadWasm !== null && canUseBubbleMagnifier();
+}
+
+/** Triggers non-blocking warmup of the lightweight main-thread WASM instance (0 network when unsupported). */
+export function warmMainThreadWasm(): Promise<BubbleCoreWasm | null> {
+    return ensureMainThreadWasm();
 }
 
 function ensureMainThreadWasm(): Promise<BubbleCoreWasm | null> {
@@ -514,6 +525,10 @@ export interface NaturalStickerRequestOptions {
     devicePixelRatio?: number;
     /** True ONLY for explicit manual local loupe (long-press / right-click / hotkey). */
     allowManualFallback?: boolean;
+    /** When true, bypasses CV box framing and runs a single bounded tap-centered neural ROI pass. */
+    forceTapCenteredRoi?: boolean;
+    /** When true, rejects classic 256 fallback masks and accepts ONLY neural MicroUNet outputs. */
+    requireNeuralModel?: boolean;
     signal?: AbortSignal;
 }
 
@@ -1979,6 +1994,7 @@ export function detectClickCandidateSync(
                 tapBandY,
                 {
                     allowFallback: false,
+                    scoreThreshold: 0.36,
                     referencePageArea: bandRefMetrics.referencePageArea,
                     physicalEdgeMask: bandRefMetrics.physicalEdgeMask,
                 },
@@ -2189,6 +2205,7 @@ export function probeLocalBubbleCandidateSync(
             tapBandY,
             {
                 allowFallback: false,
+                scoreThreshold: 0.36,
                 referencePageArea: bandRefMetrics.referencePageArea,
                 physicalEdgeMask: bandRefMetrics.physicalEdgeMask,
             },
@@ -2505,11 +2522,53 @@ export async function runR6StickerHopLoop(
 }
 
 /**
+ * Returns true when `rect` exceeds Stage-2 oversized box thresholds
+ * (`longSide > 0.72 * min(pageW, pageH)` or `area > 28%` of page area).
+ */
+export function isOversizedBubbleRect(
+    rect: { w: number; h: number } | null | undefined,
+    pageWidth: number,
+    pageHeight: number,
+): boolean {
+    if (!rect || !(pageWidth > 0) || !(pageHeight > 0)) return false;
+    if (!Number.isFinite(rect.w) || !Number.isFinite(rect.h)) return false;
+    const pageMinSide = Math.min(pageWidth, pageHeight);
+    const pageArea = pageWidth * pageHeight;
+    return Math.max(rect.w, rect.h) > 0.72 * pageMinSide || rect.w * rect.h > 0.28 * pageArea;
+}
+
+/**
+ * Returns true when `rect` swallows more than half a panel (`w > 0.62 * pageW && h > 0.42 * pageH`).
+ */
+export function isHalfPanelSwallowRect(
+    rect: { w: number; h: number } | null | undefined,
+    pageWidth: number,
+    pageHeight: number,
+): boolean {
+    if (!rect || !(pageWidth > 0) || !(pageHeight > 0)) return false;
+    if (!Number.isFinite(rect.w) || !Number.isFinite(rect.h)) return false;
+    return (
+        rect.w > pageWidth * R6_PANEL_SWALLOW_MAX_W_RATIO &&
+        rect.h > pageHeight * R6_PANEL_SWALLOW_MAX_H_RATIO
+    );
+}
+
+function isSameNaturalRoi(a: NaturalStickerRoi, b: NaturalStickerRoi): boolean {
+    return (
+        Math.abs(a.roiX - b.roiX) <= 2 &&
+        Math.abs(a.roiY - b.roiY) <= 2 &&
+        Math.abs(a.roiSpan - b.roiSpan) <= 4 &&
+        normalizeModelGridSize(a.modelSize) === normalizeModelGridSize(b.modelSize)
+    );
+}
+
+/**
  * Extracts ROI + HD pixels from the unfiltered in-memory original image (zero network
  * page fetches; decoupled from baked `overrideSrc` filters per `Rev44-P1-2`) and delegates
  * the entire Stage-2/3/4 sticker pipeline to `BubbleDetectorWorker.ts` (`bubble_core.wasm`),
  * running up to `MAX_WALL_HIT_EXPANSION_HOPS = 2` R6 anchored wall-hit hops with safe
- * fallback to the previous valid hop.
+ * fallback to the previous valid hop and a unified tap-centered 384px neural rescue pass
+ * when an oversized/offset CV box fails Stage-3 or triggers half-panel swallow.
  */
 export async function renderNaturalStickerForImage(
     img: HTMLImageElement,
@@ -2527,6 +2586,7 @@ export async function renderNaturalStickerForImage(
         resolveWasmBytesWithGrace(MODEL_GRACE_MS),
     ]);
     if (isStale()) return null;
+    if (options.requireNeuralModel && !modelBytes) return null;
 
     const meta = getUnfilteredPageSource(img);
     const needsUninvert = Boolean(
@@ -2547,14 +2607,20 @@ export async function renderNaturalStickerForImage(
         ? { x: options.tapPoint.x * toOrigX, y: options.tapPoint.y * toOrigY }
         : null;
 
-    const roi1 = computeNaturalStickerRoi(
-        origBubbleRect,
-        sourceDims.width,
-        sourceDims.height,
-        origTapPoint,
-        1.48,
-        activeModelSize,
-    );
+    const tapRoi = origTapPoint
+        ? computeTapCenteredLocalRoi(origTapPoint, sourceDims.width, sourceDims.height, activeModelSize)
+        : null;
+    const roi1 =
+        options.forceTapCenteredRoi && tapRoi
+            ? tapRoi
+            : computeNaturalStickerRoi(
+                  origBubbleRect,
+                  sourceDims.width,
+                  sourceDims.height,
+                  origTapPoint,
+                  1.48,
+                  activeModelSize,
+              );
     const targetPixelScale =
         (options.targetPixelScale ?? 1) *
         Math.max(
@@ -2677,16 +2743,116 @@ export async function renderNaturalStickerForImage(
         }
     };
 
-    const sticker = await runR6StickerHopLoop(roi1, executePass, isStale, MAX_WALL_HIT_EXPANSION_HOPS, {
-        width: sourceDims.width,
-        height: sourceDims.height,
-    });
+    let sticker: NaturalStickerResult | null = null;
+    if (options.forceTapCenteredRoi && tapRoi) {
+        const direct = await executePass(tapRoi, false);
+        if (
+            !isStale() &&
+            direct?.kind === 'rendered' &&
+            (!options.requireNeuralModel || direct.sticker.usedNeuralModel) &&
+            !isHalfPanelSwallowRect(direct.sticker.tightNaturalRect, sourceDims.width, sourceDims.height)
+        ) {
+            sticker = direct.sticker;
+        }
+    } else {
+        sticker = await runR6StickerHopLoop(roi1, executePass, isStale, MAX_WALL_HIT_EXPANSION_HOPS, {
+            width: sourceDims.width,
+            height: sourceDims.height,
+        });
+        const oversizedHalfPanelSwallow = Boolean(
+            sticker &&
+                isOversizedBubbleRect(origBubbleRect, sourceDims.width, sourceDims.height) &&
+                isHalfPanelSwallowRect(sticker.tightNaturalRect, sourceDims.width, sourceDims.height),
+        );
+        if (
+            (!sticker || oversizedHalfPanelSwallow) &&
+            !isStale() &&
+            !options.allowManualFallback &&
+            modelBytes !== null &&
+            tapRoi !== null &&
+            !isSameNaturalRoi(roi1, tapRoi)
+        ) {
+            const fallbackOutcome = await executePass(tapRoi, false);
+            if (
+                !isStale() &&
+                fallbackOutcome?.kind === 'rendered' &&
+                fallbackOutcome.sticker.usedNeuralModel &&
+                !isHalfPanelSwallowRect(
+                    fallbackOutcome.sticker.tightNaturalRect,
+                    sourceDims.width,
+                    sourceDims.height,
+                )
+            ) {
+                sticker = fallbackOutcome.sticker;
+            } else if (oversizedHalfPanelSwallow) {
+                sticker = null;
+            }
+        } else if (oversizedHalfPanelSwallow) {
+            sticker = null;
+        }
+    }
     if (!sticker || isStale()) return null;
+    if (options.requireNeuralModel && !sticker.usedNeuralModel) return null;
     if (toOrigX === 1 && toOrigY === 1) {
         return sticker;
     }
     return {
         ...sticker,
         tightNaturalRect: scaleRectBetweenSpaces(sticker.tightNaturalRect, 1 / toOrigX, 1 / toOrigY),
+    };
+}
+
+/**
+ * Unified 384px tap-centered neural fallback probe when full-page/local CV misses on
+ * long-press or cold-WASM handoff: executes ONE bounded tap-centered MicroUNet pass
+ * (`requireNeuralModel: true`, zero classic fallback) and returns a tight candidate only
+ * when Stage-3 neural gating approves it (so blank artwork still releases cleanly).
+ */
+export async function probeTapCenteredNeuralBubble(
+    img: HTMLImageElement,
+    clientX: number,
+    clientY: number,
+    options?: { signal?: AbortSignal },
+): Promise<BubbleCandidate | null> {
+    if (!canUseBubbleMagnifier()) return null;
+    if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0) || !img.complete) return null;
+    if (options?.signal?.aborted) return null;
+    const point = clientToNatural(img, clientX, clientY);
+    if (!point) return null;
+    const modelBytes = await resolveModelBytesWithGrace(MODEL_GRACE_MS);
+    if (!modelBytes || options?.signal?.aborted || !canUseBubbleMagnifier()) return null;
+    const activeModelSize = getLoadedBubbleModelHeader()?.inputSize ?? MABM_INPUT_SIZE;
+    const tapRoi = computeTapCenteredLocalRoi(point, img.naturalWidth, img.naturalHeight, activeModelSize);
+    if (!tapRoi) return null;
+    const syntheticRect = clampBubbleRect(
+        {
+            x: point.x - tapRoi.roiSpan * 0.25,
+            y: point.y - tapRoi.roiSpan * 0.25,
+            w: tapRoi.roiSpan * 0.5,
+            h: tapRoi.roiSpan * 0.5,
+        },
+        img.naturalWidth,
+        img.naturalHeight,
+    );
+    if (!syntheticRect) return null;
+    const sticker = await renderNaturalStickerForImage(img, {
+        bubbleRect: syntheticRect,
+        tapPoint: point,
+        bubbleKind: 'local',
+        targetPixelScale: 1,
+        shadowEnabled: false,
+        allowManualFallback: false,
+        forceTapCenteredRoi: true,
+        requireNeuralModel: true,
+        signal: options?.signal,
+    });
+    if (!sticker || !sticker.usedNeuralModel || options?.signal?.aborted) return null;
+    const clamped = clampBubbleRect(sticker.tightNaturalRect, img.naturalWidth, img.naturalHeight);
+    if (!clamped) return null;
+    return {
+        rect: clamped,
+        score: 0.5,
+        kind: 'local',
+        textDensity: 0,
     };
 }

@@ -832,7 +832,7 @@ func TestInvariantsFeedbackAndIngestGates(t *testing.T) {
 		}
 	}
 
-	// 8. Frontend FEEDBACK_CATEGORIES in 90-cover-loader-and-init.js must align 1:1 with
+	// 8. Frontend FEEDBACK_CATEGORIES in 45-admin-settings-users.js must align 1:1 with
 	// backend Category constants in internal/feedback/service.go (zero dead options such as 'feature').
 	feedbackSvcPath := filepath.Join(repoRoot, "internal", "feedback", "service.go")
 	feedbackSvcAST, err := parser.ParseFile(fset, feedbackSvcPath, nil, 0)
@@ -874,7 +874,7 @@ func TestInvariantsFeedbackAndIngestGates(t *testing.T) {
 		t.Fatalf("%s: failed to extract backend Category constants", feedbackSvcPath)
 	}
 
-	uiFeedbackPath := filepath.Join(repoRoot, "internal", "httpserver", "static", "ui", "src", "90-cover-loader-and-init.js")
+	uiFeedbackPath := filepath.Join(repoRoot, "internal", "httpserver", "static", "ui", "src", "45-admin-settings-users.js")
 	uiFeedbackRaw, err := os.ReadFile(uiFeedbackPath)
 	if err != nil {
 		t.Fatalf("read %s: %v", uiFeedbackPath, err)

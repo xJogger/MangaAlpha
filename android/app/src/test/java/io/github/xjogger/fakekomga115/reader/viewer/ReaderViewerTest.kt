@@ -141,6 +141,63 @@ class ReaderViewerTest {
     }
 
     @Test
+    fun hardwarePageKeysTurnPagesLogicallyAcrossLtrRtlAndVertical() {
+        val pages = (1..4).map { ReaderPage(it, null) }
+        for (mode in listOf(ReadingMode.LEFT_TO_RIGHT, ReadingMode.RIGHT_TO_LEFT, ReadingMode.VERTICAL)) {
+            for (pageTransitions in listOf(true, false)) {
+                withViewer(mode, pages = pages, pageTransitions = pageTransitions) { viewer, events, _ ->
+                    val pager = pager(viewer)
+                    val recycler = pager.getChildAt(0) as RecyclerView
+                    val lm = recycler.layoutManager as LinearLayoutManager
+                    assertEquals("mode=$mode trans=$pageTransitions initial item", 1, pager.currentItem)
+                    assertEquals("mode=$mode trans=$pageTransitions initial page", 1, events.selectedPage)
+
+                    val pageDown = checkNotNull(readerKeyDirection(KeyEvent.KEYCODE_PAGE_DOWN, mode, false, false, false))
+                    assertEquals("KEYCODE_PAGE_DOWN must be logically forward in $mode", true, pageDown)
+                    viewer.move(pageDown)
+                    if (pageTransitions) shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+                    layout(viewer.view)
+                    assertEquals("mode=$mode trans=$pageTransitions after PAGE_DOWN currentItem", 2, pager.currentItem)
+                    assertEquals("mode=$mode trans=$pageTransitions after PAGE_DOWN selectedPage", 2, events.selectedPage)
+                    val visibleAfterDown = lm.findFirstCompletelyVisibleItemPosition()
+                    assertEquals("mode=$mode trans=$pageTransitions after PAGE_DOWN visible pos", 2, visibleAfterDown)
+                    assertFalse(
+                        "mode=$mode trans=$pageTransitions PAGE_DOWN from page 1 must never land on prev-volume transition card",
+                        lm.findViewByPosition(pager.currentItem) is ReaderTransitionView,
+                    )
+
+                    val pageUp = checkNotNull(readerKeyDirection(KeyEvent.KEYCODE_PAGE_UP, mode, false, false, false))
+                    assertEquals("KEYCODE_PAGE_UP must be logically backward in $mode", false, pageUp)
+                    viewer.move(pageUp)
+                    if (pageTransitions) shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+                    layout(viewer.view)
+                    assertEquals("mode=$mode trans=$pageTransitions after PAGE_UP currentItem", 1, pager.currentItem)
+                    assertEquals("mode=$mode trans=$pageTransitions after PAGE_UP selectedPage", 1, events.selectedPage)
+                    assertEquals("mode=$mode trans=$pageTransitions after PAGE_UP visible pos", 1, lm.findFirstCompletelyVisibleItemPosition())
+
+                    // Verify DPAD horizontal keys also respect RTL vs LTR without breaking logical order.
+                    if (mode == ReadingMode.RIGHT_TO_LEFT || mode == ReadingMode.LEFT_TO_RIGHT) {
+                        val nextDpadKey = if (mode == ReadingMode.RIGHT_TO_LEFT) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+                        val prevDpadKey = if (mode == ReadingMode.RIGHT_TO_LEFT) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+                        val dpadNext = checkNotNull(readerKeyDirection(nextDpadKey, mode, false, false, false))
+                        assertEquals("mode=$mode next DPAD key must be forward", true, dpadNext)
+                        viewer.move(dpadNext)
+                        if (pageTransitions) shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+                        layout(viewer.view)
+                        assertEquals("mode=$mode trans=$pageTransitions after next DPAD currentItem", 2, pager.currentItem)
+                        val dpadPrev = checkNotNull(readerKeyDirection(prevDpadKey, mode, false, false, false))
+                        assertEquals("mode=$mode prev DPAD key must be backward", false, dpadPrev)
+                        viewer.move(dpadPrev)
+                        if (pageTransitions) shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+                        layout(viewer.view)
+                        assertEquals("mode=$mode trans=$pageTransitions after prev DPAD currentItem", 1, pager.currentItem)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     fun horizontalSwipesAndDefaultTapsFollowReadingDirection() {
         val pages = (1..2).map { ReaderPage(it, null) }
         for (rtl in listOf(false, true)) {

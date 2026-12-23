@@ -1703,7 +1703,8 @@ static double brightHoleTextScore(const Component& hole, const Component& dark, 
     if (static_cast<double>(hole.h) < minH || static_cast<double>(hole.h) > maxH) return 0.0;
     if (hole.w < 1 || static_cast<double>(hole.w) > 0.35 * static_cast<double>(dark.w)) return 0.0;
     const double aspect = static_cast<double>(hole.w) / static_cast<double>(maxI32(1, hole.h));
-    if (aspect < 0.1 || aspect > 8.0) return 0.0;
+    // Reject razor-thin horizontal specular hair-shine ribbons (aspect > 5.5) and tall needle slits.
+    if (aspect < 0.15 || aspect > 5.5) return 0.0;
     return clampD(
         minD(static_cast<double>(hole.area) / 90.0, 1.0) * 0.6 +
             minD(static_cast<double>(hole.w) / 16.0, 1.0) * 0.4,
@@ -1756,7 +1757,7 @@ static BubbleStatusC detectDarkBubbles(
         if (aspect < 0.25 || aspect > 4.0) continue;
         const double solidity =
             static_cast<double>(c.area) / maxD(1.0, static_cast<double>(c.w) * static_cast<double>(c.h));
-        if (solidity < 0.45) continue;
+        if (solidity < 0.52) continue;
         if (!eligibleDark.push(c)) return BUBBLE_STATUS_OOM;
     }
     darkComponents.reset();
@@ -1793,6 +1794,7 @@ static BubbleStatusC detectDarkBubbles(
         const Component& c = eligibleDark[i];
 
         int32_t holeCount = 0;
+        int64_t holeAreaSum = 0;
         double holeScoreSum = 0.0;
         const double minX = static_cast<double>(c.x);
         const double maxX = static_cast<double>(c.x + c.w);
@@ -1831,10 +1833,16 @@ static BubbleStatusC detectDarkBubbles(
             const double hs = brightHoleTextScore(hole, c, minDim);
             if (hs > 0.0) {
                 holeScoreSum += hs;
+                holeAreaSum += static_cast<int64_t>(hole.area);
                 holeCount += 1;
             }
         }
-        if (holeCount < 3) continue;
+        if (holeCount < 3 || holeAreaSum < 18) continue;
+        // Reject black hair masses with tiny specular pinpricks (< 0.8% bright text area) and
+        // Swiss-cheese foliage canopies (> 45% bright sky holes).
+        const double brightAreaRatio =
+            static_cast<double>(holeAreaSum) / maxD(1.0, static_cast<double>(c.area));
+        if (brightAreaRatio < 0.008 || brightAreaRatio > 0.45) continue;
         const double holeScore = clampD(holeScoreSum / static_cast<double>(maxI32(2, holeCount)), 0.0, 1.0);
 
         int32_t surroundBright = 0;
@@ -1854,7 +1862,7 @@ static BubbleStatusC detectDarkBubbles(
         }
         const double surround =
             surroundCount > 0 ? static_cast<double>(surroundBright) / static_cast<double>(surroundCount) : 0.0;
-        if (surround < 0.4) continue;
+        if (surround < 0.45) continue;
 
         const double score = 0.45 * holeScore +
                              0.25 * computeShapeScore(c, pageArea) +
@@ -2568,22 +2576,29 @@ BubbleStatusC detectLocalBubbleRgba(
         int32_t right = 0;
         int32_t bottom = 0;
         int32_t matchedStrokes = 0;
+        float minDistToTap = clusterRadius + 1.0f;
+        double strokeBoxAreaSum = 0.0;
+        PodList<double> matchedHeights;
 
         for (size_t i = 0; i < workStrokes.size(); ++i) {
             const StrokeBox& s = workStrokes[i];
             if (!isTextSizedStroke(s, minDim, maxDim, maxStrokeW, maxStrokeH)) continue;
             const float cx = static_cast<float>(s.x) + static_cast<float>(s.w) * 0.5f;
             const float cy = static_cast<float>(s.y) + static_cast<float>(s.h) * 0.5f;
-            if (hypotf(cx - pointX, cy - pointY) <= clusterRadius) {
+            const float dTap = hypotf(cx - pointX, cy - pointY);
+            if (dTap <= clusterRadius) {
+                if (dTap < minDistToTap) minDistToTap = dTap;
                 if (s.x < left) left = s.x;
                 if (s.y < top) top = s.y;
                 if (s.x + s.w > right) right = s.x + s.w;
                 if (s.y + s.h > bottom) bottom = s.y + s.h;
+                strokeBoxAreaSum += static_cast<double>(s.w) * static_cast<double>(s.h);
+                if (!matchedHeights.push(static_cast<double>(s.h))) return BUBBLE_STATUS_OOM;
                 matchedStrokes += 1;
             }
         }
 
-        if (matchedStrokes >= 4 && !workRawGray.empty()) {
+        if (matchedStrokes >= 4 && !workRawGray.empty() && minDistToTap <= 0.60f * clusterRadius) {
             const int32_t span = maxI32(right - left, bottom - top);
             const int32_t pad = maxI32(8, roundToI32(0.18 * static_cast<double>(span)));
             const float rx = clampF(static_cast<float>(left - pad), 0.0f, static_cast<float>(workW));
@@ -2592,6 +2607,21 @@ BubbleStatusC detectLocalBubbleRgba(
             const float maxH = maxF(1.0f, static_cast<float>(workH) - ry);
             const float rw = clampF(static_cast<float>(right + pad) - rx, minF(24.0f, maxW), maxW);
             const float rh = clampF(static_cast<float>(bottom + pad) - ry, minF(24.0f, maxH), maxH);
+            const bool tapInsideBox =
+                (pointX >= rx && pointX <= rx + rw && pointY >= ry && pointY <= ry + rh);
+            const double boxFillRatio = strokeBoxAreaSum / maxD(1.0, static_cast<double>(rw) * static_cast<double>(rh));
+
+            // Require height-consistent dialogue glyphs rather than scattered tree twigs / foliage specks.
+            stableSort(matchedHeights.data(), matchedHeights.size(), [](double a, double b) { return a < b; });
+            const double medH = matchedHeights[matchedHeights.size() / 2u];
+            int32_t consistentHeights = 0;
+            for (size_t i = 0; i < matchedHeights.size(); ++i) {
+                if (matchedHeights[i] >= 0.40 * medH && matchedHeights[i] <= 2.40 * medH) {
+                    ++consistentHeights;
+                }
+            }
+            const bool heightCoherent =
+                consistentHeights >= 4 || (matchedStrokes < 6 && consistentHeights >= 3);
 
             const int32_t bx0 = clampI32(static_cast<int32_t>(floorf(rx)), 0, workW - 1);
             const int32_t by0 = clampI32(static_cast<int32_t>(floorf(ry)), 0, workH - 1);
@@ -2622,7 +2652,8 @@ BubbleStatusC detectLocalBubbleRgba(
             const double inkRatio =
                 totalPx > 0 ? static_cast<double>(inkPx) / static_cast<double>(totalPx) : 1.0;
 
-            if (paperMean >= 204.0 && inkRatio <= 0.34) {
+            if (tapInsideBox && heightCoherent && boxFillRatio >= 0.05 &&
+                paperMean >= 204.0 && inkRatio >= 0.020 && inkRatio <= 0.34) {
                 chosen.x = rx;
                 chosen.y = ry;
                 chosen.w = rw;

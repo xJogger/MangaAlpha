@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"image"
@@ -20,6 +19,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/einkimg"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 )
@@ -27,15 +27,56 @@ import (
 // maxResamplePixels caps decoded+resized pixels at 40M to guard against pixel-bomb OOMs,
 // and low_bw=1 query separation isolates compressed vs original page caches.
 const (
-	lowBandwidthWidth    = 1280
-	maxResamplePixels    = 40_000_000
-	lowBandwidthCacheAge = 5 * time.Minute
+	lowBandwidthWidth            = 1280
+	maxResamplePixels            = 40_000_000
+	lowBandwidthCacheAge         = 5 * time.Minute
+	transcodeWorkersMin          = 1
+	transcodeWorkersMax          = 4
+	transcodeWorkersMem1GiBBytes = 1024 << 20 // <= 1024 MiB or 1 CPU -> hard cap 1
+	transcodeWorkersMem2GiBBytes = 2048 << 20 // <= 2048 MiB -> cap 2
 )
 
 var (
-	lowBandwidthWorkers = make(chan struct{}, max(2, min(4, runtime.NumCPU())))
+	lowBandwidthWorkers = make(chan struct{}, defaultTranscodeWorkerSlots())
 	errJPEGTooLarge     = errors.New("resampled JPEG is not smaller")
 )
+
+// computeTranscodeWorkerSlots bounds global single-page pixel transcoding concurrency
+// by both runtime CPU count and available host / Linux cgroup v2 memory so narrow
+// containers (<=1024 MiB or 1 core) never OOM under concurrent page transcoding.
+func computeTranscodeWorkerSlots(numCPU int, memBytes int64) int {
+	if numCPU <= 1 {
+		return transcodeWorkersMin
+	}
+	slots := min(transcodeWorkersMax, numCPU)
+	if memBytes > 0 {
+		if memBytes <= transcodeWorkersMem1GiBBytes {
+			slots = min(slots, 1)
+		} else if memBytes <= transcodeWorkersMem2GiBBytes {
+			slots = min(slots, 2)
+		}
+	}
+	return max(transcodeWorkersMin, slots)
+}
+
+func defaultTranscodeWorkerSlots() int {
+	return computeTranscodeWorkerSlots(runtime.NumCPU(), database.AvailableSystemMemoryBytes())
+}
+
+// acquirePageTranscodeSlot reserves one slot from the global memory-aware single-page
+// pixel transcode semaphore shared by lowBandwidthPage, OPDS/thumbnail transcoding,
+// and real-time e-ink offload.
+func acquirePageTranscodeSlot(ctx context.Context) (func(), bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case lowBandwidthWorkers <- struct{}{}:
+		return func() { <-lowBandwidthWorkers }, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
 
 func (s *Server) useLowBandwidth(r *http.Request) bool {
 	switch r.URL.Query().Get("low_bw") {
@@ -58,12 +99,11 @@ func (s *Server) lowBandwidthPage(r *http.Request, bookID string, pageNumber int
 			return data
 		}
 	}
-	select {
-	case lowBandwidthWorkers <- struct{}{}:
-	case <-ctx.Done():
+	release, ok := acquirePageTranscodeSlot(ctx)
+	if !ok {
 		return nil
 	}
-	defer func() { <-lowBandwidthWorkers }()
+	defer release()
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -158,62 +198,12 @@ func (w *smallerJPEG) Write(p []byte) (int, error) {
 }
 
 func animatedWebP(data []byte) bool {
-	if len(data) < 12 {
-		return false
-	}
-	for data = data[12:]; len(data) >= 8; {
-		size := uint64(binary.LittleEndian.Uint32(data[4:8]))
-		chunk := string(data[:4])
-		if chunk == "ANIM" || chunk == "ANMF" || chunk == "VP8X" && len(data) > 8 && data[8]&0x02 != 0 {
-			return true
-		}
-		next := 8 + size + size%2
-		if next > uint64(len(data)) {
-			break
-		}
-		data = data[next:]
-	}
-	return false
+	return einkimg.IsAnimatedWebP(data)
 }
 
 // singleGIFFrame walks GIF block metadata without decoding pixels or allocating frames.
 func singleGIFFrame(data []byte) bool {
-	if len(data) < 13 {
-		return false
-	}
-	offset := 13
-	if flags := data[10]; flags&0x80 != 0 {
-		offset += 3 << (1 + (flags & 7))
-	}
-	frames := 0
-	for offset < len(data) {
-		switch data[offset] {
-		case 0x3b: // Trailer
-			return frames == 1
-		case 0x21: // Extension label followed by sub-blocks
-			offset += 2
-		case 0x2c: // Image descriptor, local palette and LZW code size
-			if frames == 1 || len(data)-offset < 10 {
-				return false
-			}
-			frames++
-			flags := data[offset+9]
-			offset += 11
-			if flags&0x80 != 0 {
-				offset += 3 << (1 + (flags & 7))
-			}
-		default:
-			return false
-		}
-		for offset < len(data) {
-			size := int(data[offset])
-			offset += 1 + size
-			if size == 0 {
-				break
-			}
-		}
-	}
-	return false
+	return einkimg.IsSingleFrameGIF(data)
 }
 
 func pageDigest(data []byte) string {

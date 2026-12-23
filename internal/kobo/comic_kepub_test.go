@@ -66,6 +66,9 @@ func TestModelPresetsAndProfile(t *testing.T) {
 		"crop":         func(d *database.KoboDevice) { d.CropMargins = true },
 		"gamma":        func(d *database.KoboDevice) { d.Gamma = 1.8 },
 		"anti-rainbow": func(d *database.KoboDevice) { d.AntiRainbow = true },
+		"descreen":     func(d *database.KoboDevice) { d.Descreen = 30 },
+		"dither-floyd": func(d *database.KoboDevice) { d.DitherMode = "floyd16" },
+		"dither-bayer": func(d *database.KoboDevice) { d.DitherMode = "bayer16" },
 	} {
 		device := base
 		change(&device)
@@ -76,6 +79,123 @@ func TestModelPresetsAndProfile(t *testing.T) {
 	base.DetectedModel, base.UnreadOnly = "Kobo Sage", true
 	if got := ProfileHash(base); got != profile {
 		t.Fatal("non-conversion settings changed profile hash")
+	}
+}
+
+func TestProfileHashV480GoldenCompatibility(t *testing.T) {
+	// Hard-locked golden hashes matching v4.8.0 byte-for-byte when Descreen==0
+	// and DitherMode is "" or "none".
+	goldens := []struct {
+		name   string
+		device database.KoboDevice
+		want   string
+	}{
+		{
+			name: "clara_bw",
+			device: database.KoboDevice{
+				ModelID: "kobo_clara_bw", ReadingDirection: "RTL", SpreadMode: "split",
+				CropMargins: true, Gamma: 1.0,
+			},
+			want: "c2bf3ff6bac789c68401390dc56f8dd141aa9a4a46513842802f19d1adc2bc09",
+		},
+		{
+			name: "libra_colour",
+			device: database.KoboDevice{
+				ModelID: "kobo_libra_colour", IsColor: true, ReadingDirection: "RTL", SpreadMode: "split",
+				CropMargins: true, Gamma: 1.0, AntiRainbow: true,
+			},
+			want: "49e90f6e15fd23043475e9b23f08fe99028e851b04579ba48093f4bf8ea45357",
+		},
+		{
+			name: "custom_840x1100",
+			device: database.KoboDevice{
+				ModelID: "custom", CustomWidth: 840, CustomHeight: 1100, IsColor: true, Gamma: 1.0,
+			},
+			want: "0f1f8348f9c23a5422d7f9f27f72fb953d07011c88c4c667f5e788c1c701323e",
+		},
+	}
+
+	for _, tc := range goldens {
+		t.Run(tc.name, func(t *testing.T) {
+			dEmpty := tc.device
+			dEmpty.Descreen = 0
+			dEmpty.DitherMode = ""
+			if got := ProfileHash(dEmpty); got != tc.want {
+				t.Fatalf("Descreen=0 DitherMode=\"\" hash = %s, want v4.8.0 golden %s", got, tc.want)
+			}
+
+			dNone := tc.device
+			dNone.Descreen = 0
+			dNone.DitherMode = "none"
+			if got := ProfileHash(dNone); got != tc.want {
+				t.Fatalf("Descreen=0 DitherMode=\"none\" hash = %s, want v4.8.0 golden %s", got, tc.want)
+			}
+
+			dDescreen := tc.device
+			dDescreen.Descreen = 25
+			hDescreen := ProfileHash(dDescreen)
+			if hDescreen == tc.want {
+				t.Fatalf("Descreen=25 unexpectedly matched v1 golden hash")
+			}
+
+			dFloyd := tc.device
+			dFloyd.DitherMode = "floyd16"
+			hFloyd := ProfileHash(dFloyd)
+			if hFloyd == tc.want || hFloyd == hDescreen {
+				t.Fatalf("DitherMode=floyd16 hash collided: %s", hFloyd)
+			}
+
+			dBayer := tc.device
+			dBayer.DitherMode = "bayer16"
+			hBayer := ProfileHash(dBayer)
+			if hBayer == tc.want || hBayer == hFloyd {
+				t.Fatalf("DitherMode=bayer16 hash collided: %s", hBayer)
+			}
+		})
+	}
+}
+
+func TestComicKepubDescreenAndDitherPNGOutput(t *testing.T) {
+	grad := image.NewRGBA(image.Rect(0, 0, 128, 128))
+	for y := 0; y < 128; y++ {
+		for x := 0; x < 128; x++ {
+			v := uint8(x * 2)
+			grad.SetRGBA(x, y, color.RGBA{R: v, G: v, B: v, A: 255})
+		}
+	}
+	for _, dither := range []string{"floyd16", "bayer16"} {
+		t.Run(dither, func(t *testing.T) {
+			zr := comicTestZip(t, grad, database.KoboDevice{
+				ModelID:          "kobo_clara_bw",
+				ReadingDirection: "RTL",
+				SpreadMode:       "keep",
+				CropMargins:      false,
+				Gamma:            1.0,
+				Descreen:         30,
+				DitherMode:       dither,
+			})
+			opf := entryText(t, zr, "OEBPS/content.opf")
+			if !strings.Contains(opf, `href="images/1.png" media-type="image/png"`) {
+				t.Fatalf("OPF missing PNG manifest entry for %s: %s", dither, opf)
+			}
+			rawPNG := []byte(entryText(t, zr, "OEBPS/images/1.png"))
+			if len(rawPNG) < 33 || rawPNG[24] != 8 || rawPNG[25] != 0 || rawPNG[28] != 0 {
+				t.Fatalf("%s PNG IHDR invalid: depth=%d colorType=%d interlace=%d", dither, rawPNG[24], rawPNG[25], rawPNG[28])
+			}
+			decoded, err := png.Decode(bytes.NewReader(rawPNG))
+			if err != nil {
+				t.Fatalf("png.Decode: %v", err)
+			}
+			grayImg, ok := decoded.(*image.Gray)
+			if !ok {
+				t.Fatalf("decoded type = %T, want *image.Gray", decoded)
+			}
+			for i, px := range grayImg.Pix {
+				if px%17 != 0 {
+					t.Fatalf("%s produced non-16-level pixel %d at %d", dither, px, i)
+				}
+			}
+		})
 	}
 }
 

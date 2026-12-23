@@ -46,6 +46,13 @@ func isAndroidEmbeddedRuntime() bool {
 	return runtime.GOOS == "android" || heavyTaskAndroidMode.Load()
 }
 
+// AvailableSystemMemoryBytes returns the estimated available system memory in
+// bytes, taking the minimum of host MemAvailable and any Linux cgroup v2/v1
+// memory limit. Returns 0 when unavailable on the current platform.
+func AvailableSystemMemoryBytes() int64 {
+	return availableSystemMemoryBytes()
+}
+
 // ComputeHeavySQLiteCacheKB calculates the dynamic SQLite PRAGMA cache_size
 // (negative KiB) for isolated ephemeral heavy-task connections. It allocates
 // 15% of real available host/cgroup memory clamped to [32 MiB, 512 MiB] on

@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS libraries (
   enabled INTEGER NOT NULL DEFAULT 1,
   one_shot INTEGER NOT NULL DEFAULT 0,
   oneshots_directory TEXT NOT NULL DEFAULT '',
+  cover_policy TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   last_scan_started_at TEXT,

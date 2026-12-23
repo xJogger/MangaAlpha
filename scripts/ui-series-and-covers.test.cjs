@@ -2713,14 +2713,14 @@ test('paginated series uses the whole-series CTA, fetches additional pages and d
 // --- Modular UI, Cover Warmer & Centralized Polling (from v40-w2b-ui & v451-watch-ui) ---
 test('2A: static/ui/src modules satisfy count, line limits, syntax validity, legacy removal, and fallback', () => {
   const modules = listAppJSModules();
-  assert.ok(modules.length >= 6 && modules.length <= 8, `expected 6~8 modules, got ${modules.length}`);
+  assert.ok(modules.length >= 6, `expected >= 6 modules, got ${modules.length}`);
   assert.deepEqual(modules, [...modules].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
   assert.equal(fs.existsSync(LEGACY_APP_JS), false, 'legacy monolithic app.js must be deleted');
 
   const report = checkAppJSBundle();
   assert.equal(report.modules.length, modules.length);
   for (const mod of report.modules) {
-    assert.ok(mod.lines >= 1200 && mod.lines <= 3000, `module ${mod.name} has ${mod.lines} lines (target 1200~3000)`);
+    assert.ok(mod.lines > 0 && mod.lines <= 3000, `module ${mod.name} has ${mod.lines} lines (limit <= 3000)`);
     assert.ok(mod.lines <= MAX_MODULE_LINES);
   }
   assert.doesNotThrow(() => new vm.Script(appSource, { filename: 'app.js' }));

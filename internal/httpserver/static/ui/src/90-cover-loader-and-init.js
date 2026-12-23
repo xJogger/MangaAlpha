@@ -1,930 +1,196 @@
-  // --- Admin Multi-User Management Tab ---
+  // --- AI Agent One-Click Authorization Page (/agent-auth/:requestID) ---
 
-  async function renderAdminUsers(body) {
+  async function renderAgentAuthPage(requestID) {
     const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-    const reqSeq = (state.adminUsersReqSeq = (state.adminUsersReqSeq || 0) + 1);
+    const reqSeq = (state.agentAuthReqSeq = (state.agentAuthReqSeq || 0) + 1);
     const uid = state.auth?.userId || '';
-    const [users, libs] = await Promise.all([
-      api('/admin/api/users'),
-      api('/admin/api/libraries'),
-    ]);
-    const curSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-    if (curSeq !== seq || reqSeq !== state.adminUsersReqSeq || body?.isConnected === false || (state.auth?.userId || '') !== uid) return;
-    const userList = Array.isArray(users) ? users : [];
-    const topLibs = (Array.isArray(libs) ? libs : []).filter((l) => !l.unionParentId);
-    const libNameMap = new Map(topLibs.map((l) => [l.id, l.name]));
+    const isAgentAuthCurrent = (el) => {
+      const curSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+      return curSeq === seq && reqSeq === state.agentAuthReqSeq && (state.auth?.userId || '') === uid && (!el || el.isConnected !== false);
+    };
+    if (!isAdminUser()) {
+      document.title = '权限不足 · MangaAlpha';
+      renderShell('account', `
+        <div class="card" style="max-width:520px;margin:24px auto;text-align:center">
+          <h2 style="margin:0 0 8px">需要管理员权限</h2>
+          <p style="font-size:13px;color:var(--text-secondary);margin:0 0 16px">AI Agent 管理授权仅限管理员账号批准。请切换为管理员账号后再访问此链接。</p>
+          <a href="/" data-nav class="btn btn-primary">返回书架首页</a>
+        </div>`);
+      return;
+    }
+    document.title = 'AI Agent 授权确认 · MangaAlpha';
+    renderShell('admin', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载授权请求…</p></div>`);
+    const content = document.getElementById('page-content');
+    if (!content) return;
 
-    const renderLibScopeBadges = (u) => {
-      if (u.role === 'admin' || u.allLibraries) {
-        return `<span class="badge badge-accent">全部可见书库</span>`;
+    const copySafe = async (txt) => {
+      if (navigator.clipboard && window.isSecureContext) {
+        try { await navigator.clipboard.writeText(txt); return true; } catch (_) {}
       }
-      const ids = Array.isArray(u.allowedLibraryIds) ? u.allowedLibraryIds : [];
-      if (ids.length === 0) {
-        return `<span class="badge badge-danger">未分配任何书库</span>`;
-      }
-      return ids.map((lid) => `<span class="badge">${esc(libNameMap.get(lid) || lid)}</span>`).join(' ');
+      const ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (_) {}
+      document.body.removeChild(ta);
+      return ok;
     };
 
-    body.innerHTML = `
-      <div class="card">
-        <div class="section-head" style="margin-bottom:8px">
-          <h3 style="margin:0">多用户与权限管理（${userList.length} 个账号）</h3>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-create-user">+ 新建普通用户</button>
+    try {
+      const req = await api(`/admin/api/agent/auth-requests/${encodeURIComponent(requestID)}`);
+      if (!isAgentAuthCurrent(content)) return;
+      const isPending = req.status === 'pending';
+      const defaultKeyName = `AI Agent · ${req.clientName || 'Assistant'}`;
+      content.innerHTML = `
+        <div class="card" style="max-width:560px;margin:24px auto">
+          <div class="section-head" style="margin-bottom:10px">
+            <h2 style="margin:0;font-size:20px">AI Agent 授权确认</h2>
+            <span id="agent-auth-status-badge" class="badge ${req.status === 'approved' || req.status === 'consumed' ? 'badge-success' : req.status === 'rejected' ? 'badge-danger' : 'badge-accent'}">
+              ${req.status === 'pending' ? '等待批准' : req.status === 'approved' ? '已批准（等待 Agent 领取）' : req.status === 'consumed' ? '已批准并已被领取' : '已拒绝'}
+            </span>
+          </div>
+          <div style="padding:14px 16px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border);text-align:center;margin-bottom:14px">
+            <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px">安全核对码（请确认与 AI Agent 对话中展示的完全一致）</div>
+            <div style="font-size:28px;font-weight:800;letter-spacing:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--accent)">${esc(req.verificationCode)}</div>
+          </div>
+          <div style="display:grid;gap:6px;font-size:13px;color:var(--text-secondary);margin-bottom:14px">
+            <div>申请客户端：<strong style="color:var(--text)">${esc(req.clientName)}</strong></div>
+            <div>申请用途：<strong style="color:var(--text)">${esc(req.purpose)}</strong></div>
+            <div>请求来源 IP：<code>${esc(req.clientIp || '—')}</code> · 过期时间：${esc(fmtTime(req.expiresAt))}</div>
+          </div>
+          <div style="font-size:12px;color:var(--text-muted);line-height:1.6;padding:8px 10px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border);margin-bottom:14px">
+            批准后将自动签发一个专属 API Key 并一次性交付给该 AI Agent（不暴露你的登录密码）。你随时可以在
+            <a href="/account" data-nav style="color:var(--accent)">「账号设置 → 我的 API Key」</a> 查看或吊销。
+          </div>
+          ${isPending ? `
+            <div class="field" style="margin-bottom:14px">
+              <label>API Key 备注名称（方便后续在「账号设置」识别与吊销）</label>
+              <input type="text" id="agent-auth-key-name" value="${esc(defaultKeyName)}" maxlength="80">
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+              <button type="button" class="btn btn-primary" id="agent-auth-approve">批准授权并签发 API Key</button>
+              <button type="button" class="btn" id="agent-auth-reject">拒绝请求</button>
+              <a href="/admin?tab=bangumi" data-nav class="btn">返回管理后台</a>
+            </div>
+          ` : `
+            <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+              <a href="/account" data-nav class="btn btn-primary">查看 / 管理 API Key</a>
+              <a href="/admin?tab=bangumi" data-nav class="btn">返回元数据刮削</a>
+            </div>
+          `}
+          <div id="agent-auth-result" style="margin-top:14px"></div>
         </div>
-        <p style="font-size:12.5px;color:var(--text-secondary);margin-top:0;line-height:1.65">
-          每位普通用户拥有完全独立的<strong>阅读进度、阅读历史、收藏夹、阅读列表、内置阅读器设置、API Key 与 Bangumi 进度追踪器</strong>；同时支持按账号精细控制可访问的书库范围与 NSFW 权限。普通用户不可访问管理后台、不可编辑作品元数据或自行修改用户名。
-        </p>
-        <div class="table-wrap"><table class="data-table">
-          <thead>
-            <tr>
-              <th>用户名</th>
-              <th>角色 / 状态</th>
-              <th>书库权限</th>
-              <th>NSFW 权限</th>
-              <th>会话 / Key</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${userList.map((u) => {
-              const isPrimaryAdmin = u.role === 'admin';
-              const nsfwBadge = isPrimaryAdmin
-                ? `<span class="badge badge-accent">允许${u.showNsfw ? '（当前开启）' : '（当前隐藏）'}</span>`
-                : (u.allowNsfw
-                  ? `<span class="badge badge-success">已授权${u.showNsfw ? '（当前开启）' : '（当前隐藏）'}</span>`
-                  : `<span class="badge">禁止</span>`);
-              return `
-                <tr>
-                  <td>
-                    <strong>${esc(u.username)}</strong>
-                    <div style="font-size:11.5px;color:var(--text-muted)">创建于 ${esc(fmtTime(u.createdAt))}</div>
-                  </td>
-                  <td>
-                    <span class="badge ${isPrimaryAdmin ? 'badge-accent' : ''}">${isPrimaryAdmin ? '主管理员' : '普通用户'}</span>
-                    ${u.enabled ? `<span class="badge badge-success">正常</span>` : `<span class="badge badge-danger">已停用</span>`}
-                  </td>
-                  <td class="cell-wrap">${renderLibScopeBadges(u)}</td>
-                  <td>${nsfwBadge}</td>
-                  <td style="font-size:12px;color:var(--text-secondary)">${Number(u.sessionCount || 0)} 会话 · ${Number(u.apiKeyCount || 0)} Key</td>
-                  <td>
-                    ${isPrimaryAdmin
-                      ? `<a href="/admin?tab=security" data-nav class="btn btn-sm">管理凭据</a>`
-                      : `<div class="table-actions">
-                          <button type="button" class="btn btn-sm" data-usr-edit="${esc(u.id)}">编辑权限</button>
-                          <button type="button" class="btn btn-sm" data-usr-reset="${esc(u.id)}">重置密码</button>
-                          <button type="button" class="btn btn-sm" data-usr-toggle="${esc(u.id)}" data-usr-enabled="${u.enabled ? '1' : '0'}">${u.enabled ? '停用' : '启用'}</button>
-                          <button type="button" class="btn btn-sm" data-usr-kick="${esc(u.id)}">下线</button>
-                          <button type="button" class="btn btn-sm" data-usr-del="${esc(u.id)}">删除</button>
-                        </div>`}
-                  </td>
-                </tr>`;
-            }).join('')}
-          </tbody>
-        </table></div>
-      </div>
-    `;
+      `;
 
-    if (!body || !body.isConnected) return;
-    const refreshUsers = () => (typeof runAdminSubRender === 'function'
-      ? runAdminSubRender('users', body, () => renderAdminUsers(body))
-      : renderAdminUsers(body).catch((err) => {
-        if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
-      }));
-    const userByID = new Map(userList.map((u) => [u.id, u]));
-
-    const createBtn = body.querySelector('#btn-create-user');
-    if (createBtn) {
-      createBtn.onclick = () => {
-        openUserFormModal(null, topLibs, refreshUsers);
-      };
-    }
-
-    body.querySelectorAll('button[data-usr-edit]').forEach((btn) => {
-      btn.onclick = () => {
-        const u = userByID.get(btn.getAttribute('data-usr-edit'));
-        if (u) openUserFormModal(u, topLibs, refreshUsers);
-      };
-    });
-
-    body.querySelectorAll('button[data-usr-reset]').forEach((btn) => {
-      btn.onclick = () => {
-        const u = userByID.get(btn.getAttribute('data-usr-reset'));
-        if (!u) return;
-        openModal({
-          title: `重置用户「${u.username}」的登录密码`,
-          maxWidth: '460px',
-          bodyHTML: `
-            <form id="usr-reset-form">
-              <p style="font-size:12.5px;color:var(--text-secondary);margin-top:0">重置密码后该用户的所有活跃浏览器会话将立即下线，需要使用新密码重新登录。</p>
-              <div class="field">
-                <label>新密码（至少 8 位）</label>
-                <input type="password" id="usr-reset-pw" autocomplete="new-password" required minlength="8">
-              </div>
-              <div class="field">
-                <label>确认新密码</label>
-                <input type="password" id="usr-reset-pw2" autocomplete="new-password" required minlength="8">
-              </div>
-              <button type="submit" class="btn btn-primary">确认重置密码</button>
-            </form>`,
-          onMount: () => {
-            document.getElementById('usr-reset-form').onsubmit = async (e) => {
-              e.preventDefault();
-              const pw = document.getElementById('usr-reset-pw').value;
-              const pw2 = document.getElementById('usr-reset-pw2').value;
-              if (pw.length < 8) { toast('密码至少需要 8 位字符', 'error'); return; }
-              if (pw !== pw2) { toast('两次输入的密码不一致', 'error'); return; }
-              try {
-                await api(`/admin/api/users/${encodeURIComponent(u.id)}/reset-password`, {
-                  method: 'POST',
-                  body: { password: pw },
-                });
-                closeModal();
-                toast(`已重置「${u.username}」的密码`);
-                void refreshUsers();
-              } catch (err) { toast(err.message, 'error'); }
-            };
-          },
-        });
-      };
-    });
-
-    body.querySelectorAll('button[data-usr-toggle]').forEach((btn) => {
-      btn.onclick = async () => {
-        const uid = btn.getAttribute('data-usr-toggle');
-        const u = userByID.get(uid);
-        if (!u) return;
-        const nextEnabled = !u.enabled;
-        if (!nextEnabled) {
-          const confirmed = await confirmModal(
-            `确认停用用户「${u.username}」？\n停用后将立即强制下线其所有会话，且其 API Key 与 Komga / OPDS Basic 登录将被拒绝；其阅读进度与收藏夹数据会保留，重新启用即可恢复。`,
-            { title: '停用用户', confirmText: '确认停用' },
-          );
-          if (!confirmed || !btn.isConnected) return;
-        }
-        try {
-          await api(`/admin/api/users/${encodeURIComponent(uid)}`, {
-            method: 'PUT',
-            body: { enabled: nextEnabled },
-          });
-          toast(nextEnabled ? `已启用用户「${u.username}」` : `已停用用户「${u.username}」`);
-          void refreshUsers();
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    });
-
-    body.querySelectorAll('button[data-usr-kick]').forEach((btn) => {
-      btn.onclick = async () => {
-        const uid = btn.getAttribute('data-usr-kick');
-        const u = userByID.get(uid);
-        if (!u) return;
-        if (!(await confirmModal(`确认将用户「${u.username}」的所有登录会话强制下线？`, { title: '强制下线', confirmText: '确认下线' }))) return;
-        if (!btn.isConnected) return;
-        try {
-          const res = await api(`/admin/api/users/${encodeURIComponent(uid)}/kick`, { method: 'POST' });
-          toast(`已下线 ${Number(res?.kickedSessions || 0)} 个会话`);
-          void refreshUsers();
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    });
-
-    body.querySelectorAll('button[data-usr-del]').forEach((btn) => {
-      btn.onclick = async () => {
-        const uid = btn.getAttribute('data-usr-del');
-        const u = userByID.get(uid);
-        if (!u) return;
-        const confirmed = await confirmModal(
-          `确认永久删除用户「${u.username}」？\n此操作将彻底清除该用户的阅读进度、阅读历史、收藏夹、阅读列表、API Key 与个人 Bangumi 追踪配置，且不可恢复（不会影响共享书库或其他用户）。`,
-          { title: '永久删除用户', confirmText: '永久删除' },
-        );
-        if (!confirmed || !btn.isConnected) return;
-        try {
-          await api(`/admin/api/users/${encodeURIComponent(uid)}`, { method: 'DELETE' });
-          toast(`已删除用户「${u.username}」`);
-          void refreshUsers();
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    });
-  }
-
-  function openUserFormModal(existing, topLibs, onSaved) {
-    const isEdit = Boolean(existing);
-    const curAllLibs = isEdit ? Boolean(existing.allLibraries) : true;
-    const curAllowedSet = new Set(isEdit && Array.isArray(existing.allowedLibraryIds) ? existing.allowedLibraryIds : []);
-    const curAllowNSFW = isEdit ? Boolean(existing.allowNsfw) : false;
-
-    openModal({
-      title: isEdit ? `编辑用户「${existing.username}」` : '新建普通用户',
-      maxWidth: '560px',
-      bodyHTML: `
-        <form id="usr-form">
-          <div class="field">
-            <label>用户名（2–64 个字符，普通用户不可自行修改）</label>
-            <input type="text" id="usr-f-name" value="${esc(isEdit ? existing.username : '')}" required minlength="2" maxlength="64" placeholder="例如：alice">
-          </div>
-          ${!isEdit ? `
-            <div class="field">
-              <label>初始密码（至少 8 位）</label>
-              <input type="password" id="usr-f-pw" autocomplete="new-password" required minlength="8" placeholder="至少 8 位字符">
-            </div>
-            <div class="field">
-              <label>确认初始密码</label>
-              <input type="password" id="usr-f-pw2" autocomplete="new-password" required minlength="8" placeholder="再次输入密码">
-            </div>` : ''}
-          <div class="field">
-            <label>书库访问范围</label>
-            <div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px">
-              <label class="check-row"><input type="radio" name="usr-lib-mode" value="all" ${curAllLibs ? 'checked' : ''}><span>全部可见书库（含未来新建书库）</span></label>
-              <label class="check-row"><input type="radio" name="usr-lib-mode" value="custom" ${!curAllLibs ? 'checked' : ''}><span>仅允许指定书库</span></label>
-            </div>
-            <div id="usr-lib-picker" class="org-picker-list" style="${curAllLibs ? 'display:none' : ''}">
-              ${topLibs.length === 0
-                ? `<div style="font-size:12px;color:var(--text-muted);padding:8px">当前暂无书库，创建书库后可回来勾选。</div>`
-                : topLibs.map((l) => `
-                  <label class="org-check-item">
-                    <input type="checkbox" name="usr-lib-id" value="${esc(l.id)}" ${curAllowedSet.has(l.id) ? 'checked' : ''}>
-                    <span class="org-check-name">${esc(l.name)}</span>
-                    <span class="badge">${esc(providerLabel(l.providerType, l.webdavAccountName))}</span>
-                    ${l.enabled === false ? `<span class="badge">全局隐藏</span>` : ''}
-                  </label>`).join('')}
-            </div>
-          </div>
-          <div class="field">
-            <label class="check-row">
-              <input type="checkbox" id="usr-f-nsfw" ${curAllowNSFW ? 'checked' : ''}>
-              <span>允许该用户访问 NSFW 作品（开启后用户可在「账号设置」中自行开关 NSFW 显示，默认仍关闭）</span>
-            </label>
-          </div>
-          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
-            <button type="button" class="btn" id="usr-f-cancel">取消</button>
-            <button type="submit" class="btn btn-primary" id="usr-f-submit">${isEdit ? '保存更改' : '创建用户'}</button>
-          </div>
-        </form>
-      `,
-      onMount: () => {
-        document.getElementById('usr-f-cancel').onclick = closeModal;
-        const picker = document.getElementById('usr-lib-picker');
-        document.querySelectorAll('input[name="usr-lib-mode"]').forEach((r) => {
-          r.onchange = () => {
-            if (picker) picker.style.display = r.value === 'custom' && r.checked ? '' : (document.querySelector('input[name="usr-lib-mode"]:checked')?.value === 'custom' ? '' : 'none');
-          };
-        });
-        document.getElementById('usr-form').onsubmit = async (e) => {
-          e.preventDefault();
-          const username = document.getElementById('usr-f-name').value.trim();
-          const allLibraries = document.querySelector('input[name="usr-lib-mode"]:checked')?.value !== 'custom';
-          const visibleLibSet = new Set(topLibs.map((l) => l.id));
-          const preservedHiddenGrants = isEdit
-            ? Array.from(curAllowedSet).filter((lid) => !visibleLibSet.has(lid))
-            : [];
-          const pickedVisible = Array.from(document.querySelectorAll('input[name="usr-lib-id"]:checked')).map((el) => el.value);
-          const allowedLibraryIds = allLibraries ? [] : Array.from(new Set([...pickedVisible, ...preservedHiddenGrants]));
-          const allowNsfw = Boolean(document.getElementById('usr-f-nsfw').checked);
-          const btn = document.getElementById('usr-f-submit');
-          btn.disabled = true;
+      if (isPending) {
+        const approveBtn = document.getElementById('agent-auth-approve');
+        const rejectBtn = document.getElementById('agent-auth-reject');
+        const resultBox = document.getElementById('agent-auth-result');
+        approveBtn.onclick = async () => {
+          approveBtn.disabled = true;
+          rejectBtn.disabled = true;
+          const keyName = (document.getElementById('agent-auth-key-name')?.value || '').trim() || defaultKeyName;
           try {
-            if (isEdit) {
-              await api(`/admin/api/users/${encodeURIComponent(existing.id)}`, {
-                method: 'PUT',
-                body: { username, allLibraries, allowedLibraryIds, allowNsfw },
-              });
-              toast(`已更新用户「${username}」`);
-            } else {
-              const password = document.getElementById('usr-f-pw').value;
-              const password2 = document.getElementById('usr-f-pw2').value;
-              if (password.length < 8) { toast('密码至少需要 8 位字符', 'error'); btn.disabled = false; return; }
-              if (password !== password2) { toast('两次输入的密码不一致', 'error'); btn.disabled = false; return; }
-              await api('/admin/api/users', {
-                method: 'POST',
-                body: { username, password, allLibraries, allowedLibraryIds, allowNsfw },
-              });
-              toast(`已创建普通用户「${username}」`);
+            const res = await api(`/admin/api/agent/auth-requests/${encodeURIComponent(requestID)}/approve`, {
+              method: 'POST',
+              body: { keyName },
+            });
+            if (!isAgentAuthCurrent(content)) return;
+            toast('已批准授权并签发 API Key');
+            const stBadge = document.getElementById('agent-auth-status-badge');
+            if (stBadge) {
+              stBadge.className = 'badge badge-success';
+              stBadge.textContent = '已批准（等待 Agent 领取）';
             }
-            closeModal();
-            if (onSaved) onSaved();
-          } catch (err) {
-            toast(err.message, 'error');
-            btn.disabled = false;
-          }
-        };
-      },
-    });
-  }
-
-  // --- Admin Official Feedback Center Card ---
-
-  const FEEDBACK_PORTAL_DEFAULT = 'https://malpha.cc/feedback';
-  const FEEDBACK_CATEGORIES = [
-    ['bug', 'Bug 报错'],
-    ['eink', '墨水屏适配'],
-    ['metadata', '元数据刮削'],
-    ['perf', '性能与卡顿'],
-    ['other', '其他问题'],
-  ];
-  const FEEDBACK_CATEGORY_LABELS = {
-    bug: 'Bug 报错',
-    eink: '墨水屏适配',
-    metadata: '元数据刮削',
-    perf: '性能与卡顿',
-    feature: '功能建议',
-    other: '其他问题',
-  };
-  const FEEDBACK_ALLOWED_MIME = new Set(['image/png', 'image/jpeg', 'image/webp']);
-  const FEEDBACK_ALLOWED_EXT_RE = /\.(png|jpe?g|webp)$/i;
-  const FEEDBACK_CODE_LEAK_RE = /MAFB-|MAFB(?:[\s._-]*[0-9A-HJKMNP-TV-Z]{6}){4}/i;
-
-  function containsFeedbackCodeLeak(str) {
-    return FEEDBACK_CODE_LEAK_RE.test(String(str || ''));
-  }
-
-  function genFeedbackIdempotencyKey() {
-    const c = typeof crypto !== 'undefined' && crypto ? crypto : null;
-    if (c && typeof c.randomUUID === 'function') {
-      try {
-        const id = c.randomUUID();
-        if (id) return String(id);
-      } catch (_) {}
-    }
-    if (c && typeof c.getRandomValues === 'function' && typeof Uint8Array === 'function') {
-      try {
-        const bytes = new Uint8Array(16);
-        c.getRandomValues(bytes);
-        bytes[6] = (bytes[6] & 0x0f) | 0x40;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        let hex = '';
-        for (let i = 0; i < 16; i += 1) {
-          hex += bytes[i].toString(16).padStart(2, '0');
-        }
-        return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-      } catch (_) {}
-    }
-    const ts = (typeof Date === 'function' ? Date.now() : 0).toString(16).padStart(12, '0').slice(-12);
-    let randHex = '';
-    while (randHex.length < 20) {
-      randHex += Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, '0');
-    }
-    const raw = (ts + randHex).slice(0, 32);
-    const v4 = '4' + raw.slice(13, 16);
-    const variant = ((parseInt(raw[16], 16) & 0x3) | 0x8).toString(16) + raw.slice(17, 20);
-    return `${raw.slice(0, 8)}-${raw.slice(8, 12)}-${v4}-${variant}-${raw.slice(20, 32)}`;
-  }
-
-  function safeFeedbackURL(raw, fallback = FEEDBACK_PORTAL_DEFAULT) {
-    const s = String(raw || '').trim();
-    if (/^https?:\/\//i.test(s)) return s;
-    return fallback;
-  }
-
-  function feedbackLimitsFromStatus(fb) {
-    const limits = (fb && fb.limits) || {};
-    const quota = (fb && fb.quota) || {};
-    const imagesDisabled = Boolean(fb && fb.imagesDisabled);
-    const rawMaxImages = limits.maxImages != null ? Number(limits.maxImages) : (quota.maxImages != null ? Number(quota.maxImages) : 3);
-    const maxImages = imagesDisabled ? 0 : (Number.isFinite(rawMaxImages) && rawMaxImages >= 0 ? rawMaxImages : 3);
-    const rawMaxBytes = Number(limits.maxImageBytes);
-    const maxImageBytes = Number.isFinite(rawMaxBytes) && rawMaxBytes > 0 ? rawMaxBytes : (3 * 1024 * 1024);
-    const rawMinDesc = Number(limits.minDescChars);
-    const minDescChars = Number.isFinite(rawMinDesc) && rawMinDesc > 0 ? rawMinDesc : 10;
-    const rawMaxDesc = Number(limits.maxDescChars);
-    const maxDescChars = Number.isFinite(rawMaxDesc) && rawMaxDesc > 0 ? rawMaxDesc : 4000;
-    return { imagesDisabled, maxImages, maxImageBytes, minDescChars, maxDescChars };
-  }
-
-  function feedbackDisplayHandle(fb) {
-    if (!fb || typeof fb !== 'object') return '已绑定用户';
-    const dn = String(fb.displayName || '').trim();
-    if (dn) return dn;
-    const gh = String(fb.githubLogin || '').trim();
-    if (gh) return `@${gh}`;
-    const nick = String(fb.nickname || '').trim();
-    return nick || '已绑定用户';
-  }
-
-  function renderFeedbackPrimaryBadgeHTML(fb) {
-    const badges = Array.isArray(fb && fb.badges) ? fb.badges.filter(Boolean) : [];
-    const primary = badges.find((b) => b.isFeatured) || badges[0] || null;
-    if (primary) {
-      const code = String(primary.code || '').trim().toLowerCase();
-      const titleAttr = primary.description ? ` title="${esc(primary.description)}"` : '';
-      if (code === 'maintainer') {
-        return `<span class="fb-badge fb-badge-maintainer"${titleAttr}><span class="fb-badge-mark">M</span><span>${esc(primary.label || primary.name || 'Maintainer')}</span></span>`;
-      }
-      if (code === 'code_contributor') {
-        return `<span class="fb-badge fb-badge-contributor"${titleAttr}><span class="fb-badge-mark">C</span><span>${esc(primary.label || primary.name || 'Contributor')}</span></span>`;
-      }
-      if (code === 'core_user') {
-        return `<span class="fb-badge fb-badge-core-user"${titleAttr}><span class="fb-badge-mark">★</span><span>${esc(primary.label || primary.name || '核心用户')}</span></span>`;
-      }
-      const mark = String(primary.icon || '').trim().toLowerCase() === 'star'
-        ? '★'
-        : (primary.icon ? String(primary.icon).slice(0, 2).toUpperCase() : '★');
-      return `<span class="fb-badge"${titleAttr}><span class="fb-badge-mark">${esc(mark)}</span><span>${esc(primary.label || primary.name || primary.code || '徽章')}</span></span>`;
-    }
-    const tierText = String((fb && (fb.tierLabel || fb.tier)) || '已绑定').trim();
-    return `<span class="badge badge-accent">${esc(tierText)}</span>`;
-  }
-
-  function renderFeedbackTelemetryBoxHTML(fb) {
-    const tel = fb && fb.telemetry;
-    if (!tel || !tel.serverAllowed) return '';
-    const enabled = Boolean(tel.effectiveEnabled);
-    const lastAt = tel.localLastDailyAt || tel.lastUploadedAt || '';
-    const statusLine = enabled
-      ? `已开启：每 24 小时静默上传一次脱敏诊断与性能摘要${lastAt ? ` · 最近上报 ${fmtTime(lastAt)}` : ''}。`
-      : '已关闭自动上传：关闭后完全保留自定义显示名、身份徽章与手动提交反馈能力。';
-    return `
-      <div class="fb-telemetry-box" id="fb-telemetry-box">
-        <div class="fb-telemetry-row">
-          <label class="check-row" style="font-weight:600;color:var(--text)">
-            <input type="checkbox" id="fb-telemetry-toggle" ${enabled ? 'checked' : ''}>
-            <span>每日自动上传脱敏日志与性能监测</span>
-          </label>
-          <button type="button" class="btn btn-sm" id="fb-telemetry-preview-btn">预览待上传内容</button>
-        </div>
-        <div class="fb-telemetry-meta">${esc(statusLine)}</div>
-      </div>
-    `;
-  }
-
-  function renderAdminFeedbackCardInnerHTML(fbStatus, lastReceipt) {
-    const fb = (fbStatus && typeof fbStatus === 'object') ? fbStatus : {};
-    const portalUrl = safeFeedbackURL(fb.portalUrl, FEEDBACK_PORTAL_DEFAULT);
-
-    if (fb.loading) {
-      return `
-        <div class="fb-header-row">
-          <div>
-            <h3 style="margin:0 0 4px">官方反馈中心</h3>
-            <div style="font-size:12.5px;color:var(--text-secondary)">正在连接官方反馈中心…</div>
-          </div>
-          <span class="badge">连接中…</span>
-        </div>
-      `;
-    }
-
-    if (fb.loadError) {
-      return `
-        <div class="fb-header-row">
-          <div>
-            <h3 style="margin:0 0 4px">官方反馈中心</h3>
-            <div style="font-size:12.5px;color:var(--text-secondary)">暂时无法连接官方反馈中心（不影响本地书库与诊断日志导出）。</div>
-          </div>
-          <span class="badge badge-warn">暂不可达</span>
-        </div>
-        <div class="fb-warn-box" style="margin-bottom:12px">${esc(fb.error || '网络连接超时或服务暂不可用，请稍后重试。')}</div>
-        <div class="fb-actions-row">
-          <button type="button" class="btn btn-sm btn-primary" id="fb-retry-btn">重试连接</button>
-          <a class="btn btn-sm" id="fb-portal-link" href="${esc(portalUrl)}" target="_blank" rel="noopener noreferrer">前往官网查看详情 ↗</a>
-        </div>
-      `;
-    }
-
-    if (!fb.bound) {
-      return `
-        <div class="fb-header-row">
-          <div>
-            <h3 style="margin:0 0 4px">官方反馈中心</h3>
-            <div style="font-size:12.5px;color:var(--text-secondary)">
-              绑定官方反馈码后，可直接在后台一键提交 Bug 报告或改进建议，自动附带脱敏诊断日志并支持隐私剥离后的截图上传。
-            </div>
-          </div>
-          <span class="badge">未绑定</span>
-        </div>
-        <div class="fb-actions-row" style="margin-bottom:12px">
-          <a class="btn btn-sm" id="fb-portal-link" href="${esc(portalUrl)}" target="_blank" rel="noopener noreferrer">前往官网领取反馈码 ↗</a>
-        </div>
-        <form id="fb-bind-form" class="inline-action-bar" autocomplete="off">
-          <input type="password" id="fb-bind-code" name="code" autocomplete="off" spellcheck="false" placeholder="粘贴官方反馈码（MAFB-...）">
-          <button type="submit" class="btn btn-sm btn-primary" id="fb-bind-submit">绑定反馈码</button>
-        </form>
-        <div class="field-hint" style="margin-top:6px">反馈码仅保存在服务端配置中，提交后输入框会立即清空，界面绝不回显明文。</div>
-      `;
-    }
-
-    if (fb.online === false) {
-      return `
-        <div class="fb-header-row">
-          <div>
-            <h3 style="margin:0 0 4px">官方反馈中心</h3>
-            <div style="font-size:12.5px;color:var(--text-secondary)">当前已绑定官方反馈码，但暂时无法连接官方反馈服务（不影响本地书库与诊断日志导出）。</div>
-          </div>
-          <span class="badge badge-warn">已绑定 · 暂不可达</span>
-        </div>
-        <div class="fb-warn-box" style="margin-bottom:12px">${esc(fb.error || '网络连接超时或服务暂不可用，请稍后重试，或直接前往官网查看反馈状态。')}</div>
-        <div class="fb-actions-row">
-          <button type="button" class="btn btn-sm btn-primary" id="fb-retry-btn">重试连接</button>
-          <a class="btn btn-sm" id="fb-portal-link" href="${esc(portalUrl)}" target="_blank" rel="noopener noreferrer">前往官网查看详情 ↗</a>
-          <button type="button" class="btn btn-sm" id="fb-unbind-btn">解绑反馈码</button>
-        </div>
-      `;
-    }
-
-    const lim = feedbackLimitsFromStatus(fb);
-    const stats = fb.stats || {};
-    const totalSubmitted = Number(stats.totalSubmitted || 0);
-    const acceptedCount = Number(stats.acceptedCount || 0);
-    const openCount = Number(stats.openCount || 0);
-    const handle = feedbackDisplayHandle(fb);
-    const canSubmit = fb.canSubmitNow !== false;
-    const maxImageMiB = Math.max(0.5, Math.round((lim.maxImageBytes / (1024 * 1024)) * 10) / 10);
-    const recent = Array.isArray(fb.recent) ? fb.recent.slice(0, 5) : [];
-
-    return `
-      <div class="fb-header-row">
-        <div>
-          <h3 style="margin:0 0 6px">官方反馈中心</h3>
-          <div class="fb-identity">
-            <span class="fb-handle">${esc(handle)}</span>
-            ${renderFeedbackPrimaryBadgeHTML(fb)}
-            ${fb.codeTail ? `<span class="badge">尾号 ····${esc(fb.codeTail)}</span>` : ''}
-          </div>
-        </div>
-        <div class="fb-actions-row">
-          <a class="btn btn-sm" id="fb-portal-link" href="${esc(portalUrl)}" target="_blank" rel="noopener noreferrer">前往官网查看详情 ↗</a>
-          <button type="button" class="btn btn-sm" id="fb-unbind-btn">解绑</button>
-        </div>
-      </div>
-      <div class="fb-stats-row">
-        <span>累计提交 <strong>${totalSubmitted}</strong></span>
-        <span>已采纳 <strong>${acceptedCount}</strong></span>
-        <span>排队中 <strong>${openCount}</strong></span>
-      </div>
-      ${renderFeedbackTelemetryBoxHTML(fb)}
-      ${!canSubmit ? `<div class="fb-warn-box" id="fb-block-reason" style="margin-bottom:12px">${esc(fb.blockReason || '当前暂时无法提交新反馈，请稍后再试。')}</div>` : ''}
-      <form id="fb-submit-form" class="fb-form-grid" novalidate>
-        <div class="grid-2">
-          <div class="field" style="margin-bottom:0">
-            <label for="fb-category">反馈分类</label>
-            <select id="fb-category" name="category">
-              ${FEEDBACK_CATEGORIES.map(([val, label]) => `<option value="${esc(val)}">${esc(label)}</option>`).join('')}
-            </select>
-            <div class="field-hint">功能建议欢迎前往 <a href="https://github.com/xJogger/MangaAlpha/issues/new?template=feature_request.yml" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">GitHub Issue 模板 ↗</a></div>
-          </div>
-          <div class="field" style="margin-bottom:0">
-            <label for="fb-title">一句话标题（可选）</label>
-            <input type="text" id="fb-title" name="title" maxlength="200" placeholder="可选：简明概括问题或建议">
-          </div>
-        </div>
-        <div class="field" style="margin-bottom:0">
-          <label for="fb-description">问题描述（必填）</label>
-          <textarea id="fb-description" name="description" rows="4" maxlength="${lim.maxDescChars}" placeholder="请描述遇到的现象、复现步骤或期望表现（至少 ${lim.minDescChars} 字，请勿粘贴反馈码或真实凭据）"></textarea>
-          <div class="fb-desc-meta">
-            <span id="fb-desc-counter">0 / ${lim.maxDescChars}（至少 ${lim.minDescChars} 字）</span>
-            <span>自动脱敏保护，切勿粘贴 Token / 密码 / MAFB- 反馈码</span>
-          </div>
-        </div>
-        <div class="fb-warn-box" id="fb-desc-warn" hidden></div>
-        <div class="field" style="margin-bottom:0">
-          <label for="fb-images-input">附带截图（可选）</label>
-          ${lim.imagesDisabled || lim.maxImages <= 0
-            ? `<div class="field-hint">当前账号暂不支持上传截图附件。</div>`
-            : `<input type="file" id="fb-images-input" name="images" accept="image/png,image/jpeg,image/webp" multiple>
-               <div class="field-hint">最多 ${lim.maxImages} 张（PNG / JPEG / WebP，单张 ≤ ${maxImageMiB} MiB）；上传前自动清除 EXIF / GPS 等隐私信息。</div>
-               <div class="fb-images-list" id="fb-images-list"></div>`}
-        </div>
-        <div class="fb-actions-row" style="justify-content:space-between">
-          <label class="check-row">
-            <input type="checkbox" id="fb-include-diag" name="includeDiagnostics" checked>
-            <span>附带当前脱敏诊断日志</span>
-          </label>
-          <button type="submit" class="btn btn-sm btn-primary" id="fb-submit-btn" ${canSubmit ? '' : 'disabled'}>一键提交反馈</button>
-        </div>
-      </form>
-      <div class="fb-success-box" id="fb-submit-result" ${lastReceipt ? '' : 'hidden'}>
-        ${lastReceipt ? `反馈已提交（单号 <code>${esc(lastReceipt.id || '')}</code>） · <a href="${esc(safeFeedbackURL(lastReceipt.webDetailUrl, portalUrl))}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-weight:600">前往官网查看进度 ↗</a>` : ''}
-      </div>
-      ${recent.length > 0 ? `
-        <details class="fb-recent-details">
-          <summary>最近反馈记录（${recent.length}）</summary>
-          <div class="fb-recent-list">
-            ${recent.map((item) => {
-              const catLabel = FEEDBACK_CATEGORY_LABELS[item.category] || item.category || '反馈';
-              const detailUrl = safeFeedbackURL(item.webDetailUrl, portalUrl);
-              const issueUrl = safeFeedbackURL(item.githubIssueUrl, '');
-              return `
-                <div class="fb-recent-item">
-                  <div class="fb-recent-item-head">
-                    <div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px">
-                      <span class="badge">${esc(catLabel)}</span>
-                      <span class="badge badge-accent">${esc(item.statusLabel || item.status || '待处理')}</span>
-                      <strong>${esc(item.title || item.id || '未命名反馈')}</strong>
-                    </div>
-                    <span style="font-size:11.5px;color:var(--text-muted)">${esc(fmtTime(item.createdAt))}</span>
+            if (resultBox) {
+              resultBox.innerHTML = `
+                <div style="padding:12px 14px;border-radius:10px;background:var(--success-soft);border:1px solid var(--success)">
+                  <div style="font-size:13px;font-weight:700;color:var(--success);margin-bottom:6px">✅ 授权已批准！支持自动轮询的 AI Agent 正在自动领取密钥并开始匹配。</div>
+                  <div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px">如果你的 Agent 处于纯网页对话环境不支持自动轮询，也可点击下方按钮手动复制密钥发回对话（此完整密钥仅显示一次）：</div>
+                  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+                    <code class="code-box" style="flex:1;min-width:200px;margin:0;user-select:all">${esc(res.key)}</code>
+                    <button type="button" class="btn btn-sm btn-primary" id="agent-auth-copy-key">复制密钥</button>
                   </div>
-                  ${item.maintainerReply ? `<div class="fb-recent-reply">维护者回复：${esc(item.maintainerReply)}</div>` : ''}
-                  <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:6px;font-size:12px">
-                    <a href="${esc(detailUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">前往官网查看 ↗</a>
-                    ${issueUrl ? `<a href="${esc(issueUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">关联 GitHub Issue ↗</a>` : ''}
+                  <div style="margin-top:10px;font-size:12px">
+                    <a href="/account" data-nav style="color:var(--accent)">前往「账号设置」查看 / 随时吊销 →</a>
                   </div>
                 </div>`;
-            }).join('')}
-          </div>
-        </details>` : ''}
-    `;
-  }
-
-  function renderAdminFeedbackCardHTML(fbStatus) {
-    return `<div class="card" id="admin-feedback-card">${renderAdminFeedbackCardInnerHTML(fbStatus, null)}</div>`;
-  }
-
-  function bindAdminFeedbackCard(body, initialStatus, isStillCurrent) {
-    const card = (body && typeof body.querySelector === 'function' ? body.querySelector('#admin-feedback-card') : null)
-      || document.getElementById('admin-feedback-card');
-    if (!card) return;
-    let currentStatus = initialStatus;
-    let lastReceipt = null;
-    let fetchSeq = 0;
-    const active = () => card.isConnected !== false && (typeof isStillCurrent !== 'function' || isStillCurrent());
-
-    const repaint = (nextStatus, receipt) => {
-      currentStatus = nextStatus;
-      if (receipt !== undefined) lastReceipt = receipt;
-      if (!active()) return;
-      card.innerHTML = renderAdminFeedbackCardInnerHTML(currentStatus, lastReceipt);
-      attach();
-    };
-
-    const attach = () => {
-      const bindForm = card.querySelector('#fb-bind-form');
-      if (bindForm) {
-        bindForm.onsubmit = async (e) => {
-          e.preventDefault();
-          const input = card.querySelector('#fb-bind-code');
-          const submitBtn = card.querySelector('#fb-bind-submit');
-          const code = String((input && input.value) || '').trim();
-          if (input) input.value = '';
-          if (!code) {
-            toast('请输入官方反馈码', 'error');
-            return;
-          }
-          const myFetch = ++fetchSeq;
-          if (submitBtn) submitBtn.disabled = true;
-          try {
-            const next = await api('/admin/api/feedback/bind', { method: 'POST', body: { code } });
-            if (myFetch !== fetchSeq || !active()) return;
-            toast('官方反馈码已绑定');
-            repaint(next, null);
+              const copyBtn = document.getElementById('agent-auth-copy-key');
+              if (copyBtn) {
+                copyBtn.onclick = async () => {
+                  const ok = await copySafe(res.key);
+                  toast(ok ? '已复制 API Key' : '请手动选中复制', ok ? 'info' : 'error');
+                };
+              }
+            }
           } catch (err) {
-            if (myFetch === fetchSeq && active()) {
-              toast(err.message || '绑定反馈码失败', 'error');
-              if (submitBtn) submitBtn.disabled = false;
-            }
+            if (!isAgentAuthCurrent(content)) return;
+            toast(err.message || '批准失败', 'error');
+            approveBtn.disabled = false;
+            rejectBtn.disabled = false;
           }
         };
-      }
-
-      const retryBtn = card.querySelector('#fb-retry-btn');
-      if (retryBtn) {
-        retryBtn.onclick = async () => {
-          const myFetch = ++fetchSeq;
-          retryBtn.disabled = true;
+        rejectBtn.onclick = async () => {
+          approveBtn.disabled = true;
+          rejectBtn.disabled = true;
           try {
-            const next = await api('/admin/api/feedback/status?refresh=1');
-            if (myFetch !== fetchSeq || !active()) return;
-            repaint(next, lastReceipt);
+            await api(`/admin/api/agent/auth-requests/${encodeURIComponent(requestID)}/reject`, { method: 'POST' });
+            if (!isAgentAuthCurrent(content)) return;
+            toast('已拒绝该授权请求');
+            renderAgentAuthPage(requestID);
           } catch (err) {
-            if (myFetch === fetchSeq && active()) {
-              toast(err.message || '重试连接失败', 'error');
-              retryBtn.disabled = false;
-            }
+            if (!isAgentAuthCurrent(content)) return;
+            toast(err.message || '操作失败', 'error');
+            approveBtn.disabled = false;
+            rejectBtn.disabled = false;
           }
         };
       }
-
-      const unbindBtn = card.querySelector('#fb-unbind-btn');
-      if (unbindBtn) {
-        unbindBtn.onclick = async () => {
-          if (typeof confirmModal === 'function') {
-            const ok = await confirmModal('确认解绑当前官方反馈码？解绑后可随时重新绑定。', {
-              title: '解绑反馈码',
-              confirmText: '确认解绑',
-            });
-            if (!ok || !active()) return;
-          }
-          const myFetch = ++fetchSeq;
-          unbindBtn.disabled = true;
-          try {
-            const next = await api('/admin/api/feedback/bind', { method: 'DELETE' });
-            if (myFetch !== fetchSeq || !active()) return;
-            toast('已解绑官方反馈码');
-            repaint(next || { bound: false, portalUrl: FEEDBACK_PORTAL_DEFAULT }, null);
-          } catch (err) {
-            if (myFetch === fetchSeq && active()) {
-              toast(err.message || '解绑失败', 'error');
-              unbindBtn.disabled = false;
-            }
-          }
-        };
-      }
-
-      if (typeof bindFeedbackTelemetryControls === 'function') {
-        bindFeedbackTelemetryControls(card, currentStatus, active, (next) => repaint(next, lastReceipt));
-      }
-
-      const submitForm = card.querySelector('#fb-submit-form');
-      if (submitForm) {
-        const lim = feedbackLimitsFromStatus(currentStatus);
-        const catEl = card.querySelector('#fb-category');
-        const titleEl = card.querySelector('#fb-title');
-        const descEl = card.querySelector('#fb-description');
-        const counterEl = card.querySelector('#fb-desc-counter');
-        const warnEl = card.querySelector('#fb-desc-warn');
-        const imgInput = card.querySelector('#fb-images-input');
-        const imgListEl = card.querySelector('#fb-images-list');
-        const diagEl = card.querySelector('#fb-include-diag');
-        const submitBtn = card.querySelector('#fb-submit-btn');
-        const selectedFiles = [];
-        let submitting = false;
-        let attachmentMutationSeq = 0;
-
-        const snapshotDraftPayload = () => JSON.stringify({
-          category: (catEl && catEl.value) || 'bug',
-          title: String((titleEl && titleEl.value) || '').trim(),
-          description: String((descEl && descEl.value) || '').trim(),
-          includeDiagnostics: Boolean(diagEl && diagEl.checked),
-          attachmentMutationSeq,
-        });
-
-        let draftIdempotencyKey = genFeedbackIdempotencyKey();
-        let lastDraftSnapshot = snapshotDraftPayload();
-
-        const rotateDraftIdempotencyKey = () => {
-          const prev = draftIdempotencyKey;
-          let next = genFeedbackIdempotencyKey();
-          if (next === prev) next = genFeedbackIdempotencyKey();
-          draftIdempotencyKey = next;
-        };
-
-        const syncDraftIdempotencyKey = () => {
-          const snap = snapshotDraftPayload();
-          if (snap !== lastDraftSnapshot) {
-            lastDraftSnapshot = snap;
-            rotateDraftIdempotencyKey();
-          }
-        };
-
-        const setWarn = (msg) => {
-          if (!warnEl) return;
-          if (msg) {
-            warnEl.textContent = msg;
-            warnEl.hidden = false;
-          } else {
-            warnEl.textContent = '';
-            warnEl.hidden = true;
-          }
-        };
-
-        const syncDescHint = () => {
-          const descVal = String((descEl && descEl.value) || '');
-          const titleVal = String((titleEl && titleEl.value) || '');
-          const count = Array.from(descVal.trim()).length;
-          if (counterEl) {
-            counterEl.textContent = `${count} / ${lim.maxDescChars}（至少 ${lim.minDescChars} 字）`;
-          }
-          if (containsFeedbackCodeLeak(descVal) || containsFeedbackCodeLeak(titleVal)) {
-            setWarn('检测到疑似官方反馈码（MAFB-），请先删除后再提交，切勿在反馈正文中粘贴反馈码。');
-          } else {
-            setWarn('');
-          }
-          syncDraftIdempotencyKey();
-        };
-
-        const renderFilesList = () => {
-          if (!imgListEl) return;
-          if (!selectedFiles.length) {
-            imgListEl.innerHTML = '';
-            return;
-          }
-          imgListEl.innerHTML = selectedFiles.map((file, idx) => `
-            <span class="fb-image-chip">
-              <span class="fb-image-chip-name" title="${esc(file.name || '')}">${esc(file.name || `image-${idx + 1}`)}</span>
-              <span>(${esc(fmtBytes(file.size || 0))})</span>
-              <button type="button" class="btn btn-sm" data-fb-remove-img="${idx}" style="height:22px;padding:0 6px;font-size:11px">移除</button>
-            </span>`).join('');
-          imgListEl.querySelectorAll('button[data-fb-remove-img]').forEach((btn) => {
-            btn.onclick = () => {
-              const idx = Number(btn.getAttribute('data-fb-remove-img'));
-              if (Number.isInteger(idx) && idx >= 0 && idx < selectedFiles.length) {
-                selectedFiles.splice(idx, 1);
-                attachmentMutationSeq += 1;
-                syncDraftIdempotencyKey();
-                renderFilesList();
-              }
-            };
-          });
-        };
-
-        if (catEl) catEl.onchange = syncDraftIdempotencyKey;
-        if (descEl) descEl.oninput = syncDescHint;
-        if (titleEl) titleEl.oninput = syncDescHint;
-        if (diagEl) diagEl.onchange = syncDraftIdempotencyKey;
-        if (imgInput) {
-          imgInput.onchange = () => {
-            const incoming = Array.from(imgInput.files || []);
-            imgInput.value = '';
-            for (const file of incoming) {
-              if (selectedFiles.length >= lim.maxImages) {
-                toast(`最多上传 ${lim.maxImages} 张截图`, 'error');
-                break;
-              }
-              const typeOK = FEEDBACK_ALLOWED_MIME.has(String(file.type || '').toLowerCase())
-                || FEEDBACK_ALLOWED_EXT_RE.test(String(file.name || ''));
-              if (!typeOK) {
-                toast(`仅支持 PNG / JPEG / WebP 截图：${file.name || ''}`, 'error');
-                continue;
-              }
-              if (Number(file.size || 0) > lim.maxImageBytes) {
-                toast(`图片超过单张大小限制：${file.name || ''}`, 'error');
-                continue;
-              }
-              selectedFiles.push(file);
-              attachmentMutationSeq += 1;
-            }
-            syncDraftIdempotencyKey();
-            renderFilesList();
-          };
-        }
-
-        submitForm.onsubmit = async (e) => {
-          e.preventDefault();
-          if (submitting || (currentStatus && currentStatus.canSubmitNow === false)) return;
-          const descVal = String((descEl && descEl.value) || '').trim();
-          const titleVal = String((titleEl && titleEl.value) || '').trim();
-          if (containsFeedbackCodeLeak(descVal) || containsFeedbackCodeLeak(titleVal)) {
-            setWarn('检测到疑似官方反馈码（MAFB-），已拦截提交，请移除后重试。');
-            toast('请勿在反馈内容中包含反馈码（MAFB-）', 'error');
-            return;
-          }
-          const runeCount = Array.from(descVal).length;
-          if (runeCount < lim.minDescChars) {
-            setWarn(`问题描述至少需要 ${lim.minDescChars} 个字符（当前 ${runeCount} 字）。`);
-            toast(`问题描述至少需要 ${lim.minDescChars} 字`, 'error');
-            return;
-          }
-          if (runeCount > lim.maxDescChars) {
-            setWarn(`问题描述不能超过 ${lim.maxDescChars} 个字符。`);
-            toast(`问题描述超出长度上限`, 'error');
-            return;
-          }
-          syncDraftIdempotencyKey();
-          setWarn('');
-          submitting = true;
-          if (submitBtn) {
-            submitBtn.disabled = true;
-            submitBtn.textContent = '提交中…';
-          }
-          const myFetch = ++fetchSeq;
-          try {
-            const fd = new FormData();
-            fd.append('category', (catEl && catEl.value) || 'bug');
-            if (titleVal) fd.append('title', titleVal);
-            fd.append('description', descVal);
-            fd.append('includeDiagnostics', diagEl && diagEl.checked ? 'true' : 'false');
-            fd.append('idempotencyKey', draftIdempotencyKey);
-            for (const file of selectedFiles) {
-              fd.append('images', file, file.name || 'screenshot.png');
-            }
-            const res = await api('/admin/api/feedback/submit', { method: 'POST', body: fd });
-            rotateDraftIdempotencyKey();
-            lastDraftSnapshot = snapshotDraftPayload();
-            if (myFetch !== fetchSeq || !active()) return;
-            toast(`反馈已提交（${(res && res.id) || '成功'}）`);
-            const refreshed = await api('/admin/api/feedback/status').catch(() => currentStatus);
-            if (myFetch !== fetchSeq || !active()) return;
-            repaint(refreshed || currentStatus, res || { id: '' });
-          } catch (err) {
-            if (myFetch === fetchSeq && active()) {
-              toast(err.message || '提交反馈失败', 'error');
-              submitting = false;
-              if (submitBtn) {
-                submitBtn.disabled = currentStatus && currentStatus.canSubmitNow === false;
-                submitBtn.textContent = '一键提交反馈';
-              }
-            }
-          }
-        };
-      }
-    };
-
-    attach();
-
-    if (initialStatus && initialStatus.loading) {
-      const myFetch = ++fetchSeq;
-      api('/admin/api/feedback/status').then(
-        (next) => {
-          if (myFetch !== fetchSeq || !active()) return;
-          repaint(next, lastReceipt);
-        },
-        (err) => {
-          if (myFetch !== fetchSeq || !active()) return;
-          repaint({
-            loadError: true,
-            error: (err && err.message) || '官方反馈服务暂时不可达',
-            portalUrl: FEEDBACK_PORTAL_DEFAULT,
-          }, lastReceipt);
-        },
-      );
+    } catch (err) {
+      if (!isAgentAuthCurrent(content)) return;
+      content.innerHTML = `
+        <div class="card" style="max-width:520px;margin:24px auto;text-align:center">
+          <h2 style="margin:0 0 8px">授权请求不可用</h2>
+          <p style="font-size:13px;color:var(--text-secondary);margin:0 0 16px">${esc(err.message || '授权请求不存在或已过期，请让 AI Agent 重新发起申请。')}</p>
+          <a href="/account" data-nav class="btn btn-primary">前往「账号设置」</a>
+          <a href="/admin?tab=bangumi" data-nav class="btn" style="margin-left:8px">返回元数据刮削</a>
+        </div>`;
     }
   }
+
+  window.addEventListener('message', (event) => {
+    if (event.origin !== location.origin) return;
+    const data = event.data;
+    if (!data) return;
+    if (data.type === 'MANGAALPHA_USERSCRIPT_PAIRED' && data.ok) {
+      toast('油猴脚本已自动接收并保存专属 Key');
+      const stEl = document.getElementById('bgm-us-status');
+      if (stEl) {
+        stEl.innerHTML = `<span style="color:var(--success)">✅ 油猴脚本已成功保存服务器地址与专属 Key，现在打开任意 Bangumi 条目页即可生效。</span>`;
+      }
+      return;
+    }
+    if (data.type !== 'MANGAALPHA_BGM_OAUTH_DONE') return;
+    toast(data.message || (data.ok ? 'Bangumi OAuth 授权成功' : 'Bangumi OAuth 授权失败'), data.ok ? 'ok' : 'error');
+    if (location.pathname === '/account' || location.pathname === '/account/') {
+      renderAccountPage();
+      return;
+    }
+    const target = state.bgmOAuthRefreshTarget || document.getElementById('admin-tab-body');
+    if (target && state.adminTab === 'bangumi') {
+      if (typeof runAdminSubRender === 'function') {
+        void runAdminSubRender('bangumi', target, () => renderAdminBangumi(target));
+      } else {
+        renderAdminBangumi(target).catch((err) => {
+          if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
+        });
+      }
+    }
+  });
 
   const coverRetryDelays = [1200, 2000, 3000, 4000, 5000, 5000];
   const COVER_WARM_MAX_CONCURRENCY = 4;

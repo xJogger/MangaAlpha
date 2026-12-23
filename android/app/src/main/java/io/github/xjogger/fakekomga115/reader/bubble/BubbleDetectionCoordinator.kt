@@ -17,6 +17,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
 import android.util.LruCache
@@ -41,6 +42,7 @@ import tachiyomi.decoder.ImageDecoder
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
@@ -903,6 +905,8 @@ internal class BubbleDetectionCoordinator(
         hit: BubbleTapHit,
         bubble: BubbleCandidate,
         jobEpoch: Int,
+        forceTapCenteredRoi: Boolean = false,
+        requireMicroUNet: Boolean = false,
     ): NaturalStickerMaskData? {
         if (isCircuitBroken || !canUseNativeStickerPipeline()) return null
         if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) return null
@@ -916,9 +920,11 @@ internal class BubbleDetectionCoordinator(
         val effH = hit.slotKey.effectiveH
         if (effW <= 0 || effH <= 0) return null
 
-        val activeModelSize = if (shouldUseMicroUNet() &&
+        val hasLoadedNeural = shouldUseMicroUNet() &&
             (BubbleDetectorNative.isMicroUNetLoaded || BubbleDetectorNative.microUNetInputSizeOverrideForTest != null)
-        ) {
+        if (requireMicroUNet && !hasLoadedNeural) return null
+
+        val activeModelSize = if (hasLoadedNeural) {
             BubbleDetectorNative.microUNetInputSize.takeIf {
                 BubbleDetectorNative.isSupportedMaskSide(it)
             } ?: BubbleDetectorNative.MASK_SIDE
@@ -928,24 +934,51 @@ internal class BubbleDetectionCoordinator(
         fun minAreaForGrid(gridSide: Int): Int =
             floor(24.0 * (gridSide / 256.0) * (gridSide / 256.0) + 0.5).toInt()
 
+        fun roisNearlySame(a: RectF, b: RectF): Boolean =
+            abs(a.left - b.left) <= 2f &&
+                abs(a.top - b.top) <= 2f &&
+                abs(a.width() - b.width()) <= 4f
+
         return withContext(workerDispatcher) {
-            val seed = BubbleGeometry.computeStickerSeed(
-                bubble = bubble,
+            val tapFallbackRoi = BubbleGeometry.computeTapCenteredFallbackRoi(
                 tapX = hit.effectiveX,
                 tapY = hit.effectiveY,
                 effectiveW = effW,
                 effectiveH = effH,
             )
-            var roiEffective = BubbleGeometry.computeAdaptiveStickerRoi(
-                bubble = bubble,
-                effectiveW = effW,
-                effectiveH = effH,
-                tapX = hit.effectiveX,
-                tapY = hit.effectiveY,
-            )
+            val seed = if (forceTapCenteredRoi && hit.effectiveX.isFinite() && hit.effectiveY.isFinite()) {
+                PointF(
+                    hit.effectiveX.coerceIn(0f, effW.toFloat()),
+                    hit.effectiveY.coerceIn(0f, effH.toFloat()),
+                )
+            } else {
+                BubbleGeometry.computeStickerSeed(
+                    bubble = bubble,
+                    tapX = hit.effectiveX,
+                    tapY = hit.effectiveY,
+                    effectiveW = effW,
+                    effectiveH = effH,
+                )
+            }
+            var roiEffective = if (forceTapCenteredRoi && tapFallbackRoi != null) {
+                tapFallbackRoi
+            } else {
+                BubbleGeometry.computeAdaptiveStickerRoi(
+                    bubble = bubble,
+                    effectiveW = effW,
+                    effectiveH = effH,
+                    tapX = hit.effectiveX,
+                    tapY = hit.effectiveY,
+                )
+            }
             var runModelSize = activeModelSize
 
-            fun runMaskPass(roiRect: RectF, targetSize: Int): BubbleMaskPrediction? {
+            fun runMaskPass(
+                roiRect: RectF,
+                targetSize: Int,
+                seedX: Float = seed.x,
+                seedY: Float = seed.y,
+            ): BubbleMaskPrediction? {
                 val roiBitmap = renderUncoloredEffectiveRegionFromMemory(
                     hit = hit,
                     effectiveRect = roiRect,
@@ -954,9 +987,9 @@ internal class BubbleDetectionCoordinator(
                 ) ?: return null
                 return try {
                     if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) return null
-                    val tapXGrid = ((seed.x - roiRect.left) * targetSize / roiRect.width())
+                    val tapXGrid = ((seedX - roiRect.left) * targetSize / roiRect.width())
                         .coerceIn(0f, (targetSize - 1).toFloat())
-                    val tapYGrid = ((seed.y - roiRect.top) * targetSize / roiRect.height())
+                    val tapYGrid = ((seedY - roiRect.top) * targetSize / roiRect.height())
                         .coerceIn(0f, (targetSize - 1).toFloat())
                     val validBounds = BubbleGeometry.computeValidMaskBounds(
                         roiRect = roiRect,
@@ -981,15 +1014,84 @@ internal class BubbleDetectionCoordinator(
                 }
             }
 
-            try {
-                var pred = runMaskPass(roiEffective, runModelSize) ?: return@withContext null
-                var curGridSize = pred.gridSize.takeIf {
+            fun isValidPrediction(candidatePred: BubbleMaskPrediction?, roiRect: RectF): Boolean {
+                if (candidatePred == null) return false
+                val gridSide = candidatePred.gridSize.takeIf {
                     BubbleDetectorNative.isSupportedMaskSide(it)
                 } ?: runModelSize
-                if (pred.area < minAreaForGrid(curGridSize) || pred.maxX <= pred.minX || pred.maxY <= pred.minY) {
-                    return@withContext null
+                return candidatePred.area >= minAreaForGrid(gridSide) &&
+                    candidatePred.maxX > candidatePred.minX &&
+                    candidatePred.maxY > candidatePred.minY &&
+                    roiRect.width() > 0f &&
+                    roiRect.height() > 0f
+            }
+
+            fun isPredictionHalfPanelSwallow(candidatePred: BubbleMaskPrediction, roiRect: RectF): Boolean {
+                val gridSide = candidatePred.gridSize.takeIf {
+                    BubbleDetectorNative.isSupportedMaskSide(it)
+                } ?: runModelSize
+                val sx = roiRect.width() / gridSide.toFloat()
+                val sy = roiRect.height() / gridSide.toFloat()
+                val tw = (candidatePred.maxX - candidatePred.minX).coerceAtLeast(1) * sx
+                val th = (candidatePred.maxY - candidatePred.minY).coerceAtLeast(1) * sy
+                return isHalfPanelSwallow(tw, th, effW, effH)
+            }
+
+            try {
+                var usedTapCenteredFallback = forceTapCenteredRoi
+                var pred = runMaskPass(roiEffective, runModelSize)
+                var predValid = isValidPrediction(pred, roiEffective)
+                if (predValid && requireMicroUNet && !pred!!.usedMicroUNet) {
+                    predValid = false
                 }
-                if (!pred.usedMicroUNet && curGridSize == BubbleDetectorNative.MASK_SIDE) {
+                val oversizedHalfPanel = predValid &&
+                    !forceTapCenteredRoi &&
+                    BubbleGeometry.isOversizedBubble(bubble, effW, effH) &&
+                    isPredictionHalfPanelSwallow(pred!!, roiEffective)
+
+                if (forceTapCenteredRoi) {
+                    if (!predValid || isPredictionHalfPanelSwallow(pred!!, roiEffective)) {
+                        return@withContext null
+                    }
+                } else if (!predValid || oversizedHalfPanel) {
+                    // Unified 384px tap-centered neural fallback: when an offset/oversized CV box
+                    // fails Stage-3 or swallows half a panel, retry ONCE centered directly on tap.
+                    var rescued: BubbleMaskPrediction? = null
+                    if (hasLoadedNeural &&
+                        tapFallbackRoi != null &&
+                        hit.effectiveX.isFinite() &&
+                        hit.effectiveY.isFinite() &&
+                        !isCircuitBroken &&
+                        !BubbleDetectorNative.isEpochCancelled(jobEpoch) &&
+                        !roisNearlySame(roiEffective, tapFallbackRoi)
+                    ) {
+                        val fbPred = runMaskPass(
+                            roiRect = tapFallbackRoi,
+                            targetSize = activeModelSize,
+                            seedX = hit.effectiveX.coerceIn(0f, effW.toFloat()),
+                            seedY = hit.effectiveY.coerceIn(0f, effH.toFloat()),
+                        )
+                        if (isValidPrediction(fbPred, tapFallbackRoi) &&
+                            fbPred!!.usedMicroUNet &&
+                            !isPredictionHalfPanelSwallow(fbPred, tapFallbackRoi)
+                        ) {
+                            rescued = fbPred
+                        }
+                    }
+                    if (rescued != null) {
+                        roiEffective = tapFallbackRoi!!
+                        pred = rescued
+                        usedTapCenteredFallback = true
+                    } else {
+                        return@withContext null
+                    }
+                }
+
+                var activePred = pred ?: return@withContext null
+                var curGridSize = activePred.gridSize.takeIf {
+                    BubbleDetectorNative.isSupportedMaskSide(it)
+                } ?: runModelSize
+                if (!activePred.usedMicroUNet && curGridSize == BubbleDetectorNative.MASK_SIDE) {
                     runModelSize = BubbleDetectorNative.MASK_SIDE
                 }
 
@@ -998,24 +1100,24 @@ internal class BubbleDetectionCoordinator(
                 // causing area blowup (> 2.35x) or half-panel swallow (> 62% W && > 42% H) is
                 // rejected so the previous hop's clean single-bubble prediction is preserved.
                 var hop = 0
-                while (hop < MAX_WALL_HIT_EXPANSION_HOPS) {
-                    curGridSize = pred.gridSize.takeIf {
+                while (!usedTapCenteredFallback && hop < MAX_WALL_HIT_EXPANSION_HOPS) {
+                    curGridSize = activePred.gridSize.takeIf {
                         BubbleDetectorNative.isSupportedMaskSide(it)
                     } ?: runModelSize
                     val prevScaleX = roiEffective.width() / curGridSize.toFloat()
                     val prevScaleY = roiEffective.height() / curGridSize.toFloat()
-                    val prevTightW = (pred.maxX - pred.minX).coerceAtLeast(1) * prevScaleX
-                    val prevTightH = (pred.maxY - pred.minY).coerceAtLeast(1) * prevScaleY
-                    val prevEffArea = pred.area.toFloat() * prevScaleX * prevScaleY
+                    val prevTightW = (activePred.maxX - activePred.minX).coerceAtLeast(1) * prevScaleX
+                    val prevTightH = (activePred.maxY - activePred.minY).coerceAtLeast(1) * prevScaleY
+                    val prevEffArea = activePred.area.toFloat() * prevScaleX * prevScaleY
                     if (hop >= 1 && !canAttemptSecondR6Hop(prevTightW, prevTightH)) {
                         break
                     }
                     val expandedRoi = BubbleGeometry.computeExpandedRoiOnWallHit(
                         roiEffective = roiEffective,
-                        minX = pred.minX,
-                        minY = pred.minY,
-                        maxX = pred.maxX,
-                        maxY = pred.maxY,
+                        minX = activePred.minX,
+                        minY = activePred.minY,
+                        maxX = activePred.maxX,
+                        maxY = activePred.maxY,
                         effectiveW = effW,
                         effectiveH = effH,
                         bubbleCenterX = bubble.centerX,
@@ -1058,30 +1160,30 @@ internal class BubbleDetectionCoordinator(
                         break
                     }
                     roiEffective = expandedRoi
-                    pred = retryPred
-                    if (!pred.usedMicroUNet && retryGridSize == BubbleDetectorNative.MASK_SIDE) {
+                    activePred = retryPred
+                    if (!activePred.usedMicroUNet && retryGridSize == BubbleDetectorNative.MASK_SIDE) {
                         runModelSize = BubbleDetectorNative.MASK_SIDE
                     }
                     hop++
                 }
 
-                val finalGridSize = pred.gridSize.takeIf {
+                val finalGridSize = activePred.gridSize.takeIf {
                     BubbleDetectorNative.isSupportedMaskSide(it)
                 } ?: runModelSize
                 val scaleX = roiEffective.width() / finalGridSize.toFloat()
                 val scaleY = roiEffective.height() / finalGridSize.toFloat()
-                val tightLeft = (roiEffective.left + pred.minX * scaleX).coerceIn(0f, effW.toFloat())
-                val tightTop = (roiEffective.top + pred.minY * scaleY).coerceIn(0f, effH.toFloat())
-                val tightRight = (roiEffective.left + pred.maxX * scaleX).coerceIn(tightLeft + 1f, effW.toFloat())
-                val tightBottom = (roiEffective.top + pred.maxY * scaleY).coerceIn(tightTop + 1f, effH.toFloat())
+                val tightLeft = (roiEffective.left + activePred.minX * scaleX).coerceIn(0f, effW.toFloat())
+                val tightTop = (roiEffective.top + activePred.minY * scaleY).coerceIn(0f, effH.toFloat())
+                val tightRight = (roiEffective.left + activePred.maxX * scaleX).coerceIn(tightLeft + 1f, effW.toFloat())
+                val tightBottom = (roiEffective.top + activePred.maxY * scaleY).coerceIn(tightTop + 1f, effH.toFloat())
 
                 NaturalStickerMaskData(
-                    mask256 = pred.mask256,
+                    mask256 = activePred.mask256,
                     roiEffective = roiEffective,
                     tightEffective = RectF(tightLeft, tightTop, tightRight, tightBottom),
-                    usedMicroUNet = pred.usedMicroUNet,
-                    isDarkBubble = pred.isDarkBubble || bubble.kind == BubbleKind.INVERTED_DARK,
-                    rimMask = pred.rimMask,
+                    usedMicroUNet = activePred.usedMicroUNet,
+                    isDarkBubble = activePred.isDarkBubble || bubble.kind == BubbleKind.INVERTED_DARK,
+                    rimMask = activePred.rimMask,
                     gridSize = finalGridSize,
                 )
             } catch (cancel: CancellationException) {
@@ -1425,6 +1527,19 @@ internal class BubbleDetectionCoordinator(
          * `2.35x` (broken-outline bleed into adjacent bubble / gutter) or the tight box swallows
          * more than half a panel (`width > 0.62 * effW && height > 0.42 * effH`).
          */
+        internal fun isHalfPanelSwallow(
+            tightW: Float,
+            tightH: Float,
+            effectiveW: Int,
+            effectiveH: Int,
+        ): Boolean {
+            if (!tightW.isFinite() || !tightH.isFinite() || effectiveW <= 0 || effectiveH <= 0) {
+                return false
+            }
+            return tightW > effectiveW * R6_PANEL_SWALLOW_MAX_W_RATIO &&
+                tightH > effectiveH * R6_PANEL_SWALLOW_MAX_H_RATIO
+        }
+
         internal fun shouldAcceptR6ExpandedHop(
             prevEffArea: Float,
             retryEffArea: Float,
@@ -1439,9 +1554,7 @@ internal class BubbleDetectionCoordinator(
             if (prevEffArea > 0f && retryEffArea > prevEffArea * R6_MAX_AREA_GROWTH_RATIO) {
                 return false
             }
-            if (retryTightW > effectiveW * R6_PANEL_SWALLOW_MAX_W_RATIO &&
-                retryTightH > effectiveH * R6_PANEL_SWALLOW_MAX_H_RATIO
-            ) {
+            if (isHalfPanelSwallow(retryTightW, retryTightH, effectiveW, effectiveH)) {
                 return false
             }
             return true
@@ -1733,19 +1846,59 @@ internal class BubbleSessionController(
         // (score <= 0.20 in bubble_detector_core.cpp) so long-pressing blank artwork still opens
         // the original page actions menu.
         val localCandidate = coordinator.detectLocalSeed(hit, jobEpoch)
-        if (coordinator.isCircuitBroken || localCandidate == null) return false
-        if (localCandidate.score <= SYNTHETIC_FALLBACK_SCORE_CEILING) return false
-        if (localCandidate.borderDistanceTo(hit.effectiveX, hit.effectiveY) > toleranceEffectivePx) {
-            return false
+        if (coordinator.isCircuitBroken) return false
+        if (localCandidate != null &&
+            localCandidate.score > SYNTHETIC_FALLBACK_SCORE_CEILING &&
+            localCandidate.borderDistanceTo(hit.effectiveX, hit.effectiveY) <= toleranceEffectivePx
+        ) {
+            return openPopup(
+                hit = hit,
+                bubbles = listOf(localCandidate),
+                index = 0,
+                triggerMode = config.triggerMode,
+                displayStyle = config.displayStyle,
+                zoom = config.sanitize().zoom,
+                needsFullPageRefinement = coordinator.budget.allowFullPageRefinement,
+            )
         }
+        // Unified 384px tap-centered neural fallback (Mode B): when full-page/ROI CV and local seed
+        // both miss, retry ONCE with a tap-centered neural ROI before releasing the page actions menu.
+        // Strictly requires MicroUNet (never classic 256 fallback) so blank artwork still passes through.
+        return tryModeBTapCenteredNeuralFallback(hit = hit, config = config)
+    }
+
+    private suspend fun tryModeBTapCenteredNeuralFallback(
+        hit: BubbleTapHit,
+        config: ReaderBubbleConfig,
+    ): Boolean {
+        if (config.displayStyle != BubbleDisplayStyle.NATURAL_STICKER) return false
+        if (!coordinator.shouldUseMicroUNet() || !coordinator.canUseNativeStickerPipeline()) return false
+        if (!hit.effectiveX.isFinite() || !hit.effectiveY.isFinite()) return false
+        val unetReady = BubbleDetectorNative.isMicroUNetLoaded || coordinator.ensureMicroUNetLoadedIfEligible()
+        if (!unetReady || coordinator.isCircuitBroken) return false
+        val fallbackRoi = BubbleGeometry.computeTapCenteredFallbackRoi(
+            tapX = hit.effectiveX,
+            tapY = hit.effectiveY,
+            effectiveW = hit.slotKey.effectiveW,
+            effectiveH = hit.slotKey.effectiveH,
+        ) ?: return false
+        val syntheticCandidate = BubbleGeometry.buildTapCenteredSyntheticCandidate(
+            tapX = hit.effectiveX,
+            tapY = hit.effectiveY,
+            roiSpan = fallbackRoi.width(),
+            effectiveW = hit.slotKey.effectiveW,
+            effectiveH = hit.slotKey.effectiveH,
+        ) ?: return false
         return openPopup(
             hit = hit,
-            bubbles = listOf(localCandidate),
+            bubbles = listOf(syntheticCandidate),
             index = 0,
             triggerMode = config.triggerMode,
             displayStyle = config.displayStyle,
             zoom = config.sanitize().zoom,
-            needsFullPageRefinement = coordinator.budget.allowFullPageRefinement,
+            needsFullPageRefinement = false,
+            forceTapCenteredRoi = true,
+            requireMicroUNet = true,
         )
     }
 
@@ -2056,6 +2209,8 @@ internal class BubbleSessionController(
         displayStyle: BubbleDisplayStyle,
         zoom: Float,
         needsFullPageRefinement: Boolean,
+        forceTapCenteredRoi: Boolean = false,
+        requireMicroUNet: Boolean = false,
     ): Boolean {
         val bubble = bubbles.getOrNull(index) ?: return false
         val localOnly = coordinator.budget.localOnly
@@ -2071,7 +2226,13 @@ internal class BubbleSessionController(
             val sessionId = sessionCounter.incrementAndGet()
             val sessionEpoch = BubbleDetectorNative.bumpEpoch()
 
-            val maskData = coordinator.predictNaturalStickerMask(hit, bubble, sessionEpoch)
+            val maskData = coordinator.predictNaturalStickerMask(
+                hit = hit,
+                bubble = bubble,
+                jobEpoch = sessionEpoch,
+                forceTapCenteredRoi = forceTapCenteredRoi,
+                requireMicroUNet = requireMicroUNet,
+            )
             if (coordinator.isCircuitBroken) {
                 dismiss()
                 return false
@@ -2079,6 +2240,24 @@ internal class BubbleSessionController(
             if (sessionCounter.get() != sessionId || maskData == null) {
                 return false
             }
+
+            val resolvedBubbles = if (forceTapCenteredRoi &&
+                maskData.tightEffective.width() > 0f &&
+                maskData.tightEffective.height() > 0f
+            ) {
+                listOf(
+                    bubble.copy(
+                        x = maskData.tightEffective.left,
+                        y = maskData.tightEffective.top,
+                        width = maskData.tightEffective.width(),
+                        height = maskData.tightEffective.height(),
+                        kind = if (maskData.isDarkBubble) BubbleKind.INVERTED_DARK else bubble.kind,
+                    ),
+                )
+            } else {
+                bubbles
+            }
+            val resolvedBubble = resolvedBubbles.getOrNull(index) ?: bubble
 
             val tightRectDp = BubbleGeometry.effectiveRectToViewportDp(
                 rect = maskData.tightEffective,
@@ -2134,7 +2313,7 @@ internal class BubbleSessionController(
             _popupState.value = BubblePopupState(
                 sessionId = sessionId,
                 slotKey = hit.slotKey,
-                bubbles = bubbles,
+                bubbles = resolvedBubbles,
                 currentIndex = index,
                 localOnly = localOnly,
                 triggerMode = triggerMode,
@@ -2156,7 +2335,7 @@ internal class BubbleSessionController(
                     upgradeNaturalStickerHd(
                         sessionId = sessionId,
                         hit = hit,
-                        bubble = bubble,
+                        bubble = resolvedBubble,
                         zoom = zoom,
                         maskData = maskData,
                         placement = refinedPlacement,

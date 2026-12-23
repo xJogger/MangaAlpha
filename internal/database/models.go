@@ -220,6 +220,7 @@ type Library struct {
 	WatchEnabled              bool         `json:"watchEnabled"`
 	OneShot                   bool         `json:"oneShot"`
 	OneshotsDirectory         string       `json:"oneshotsDirectory"`
+	CoverPolicy               string       `json:"coverPolicy,omitempty"`
 	UnionParentID             string       `json:"unionParentId,omitempty"`
 	UnionParentName           string       `json:"unionParentName,omitempty"`
 	UnionPriority             int          `json:"unionPriority,omitempty"`

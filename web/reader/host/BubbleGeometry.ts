@@ -216,6 +216,80 @@ export function computeCropRect(
     return { x, y, w: right - x, h: bottom - y, padding };
 }
 
+export interface TapCenteredLocalRoi {
+    roiX: number;
+    roiY: number;
+    roiSpan: number;
+    hdX: number;
+    hdY: number;
+    hdW: number;
+    hdH: number;
+    tapModelX: number;
+    tapModelY: number;
+    modelSize: number;
+    pageWidth: number;
+    pageHeight: number;
+    bubbleCenterX: number;
+    bubbleCenterY: number;
+}
+
+/**
+ * Unified 384px (or active model grid) tap-centered local neural fallback ROI,
+ * 1:1 aligned with Android `BubbleGeometry.computeTapCenteredFallbackRoi`:
+ * `span = clamp(round(0.45 * min(pageW, pageH)), min(192, maxSide), min(768, maxSide))`,
+ * centered directly on `(tapX, tapY)` so the tap lands at the exact center of the neural grid.
+ */
+export function computeTapCenteredLocalRoi(
+    tapPoint: { x: number; y: number } | null | undefined,
+    naturalWidth: number,
+    naturalHeight: number,
+    modelSize = 256,
+): TapCenteredLocalRoi | null {
+    if (
+        !tapPoint ||
+        !(naturalWidth > 0) ||
+        !(naturalHeight > 0) ||
+        !Number.isFinite(tapPoint.x) ||
+        !Number.isFinite(tapPoint.y)
+    ) {
+        return null;
+    }
+    const safeW = Math.max(1, naturalWidth);
+    const safeH = Math.max(1, naturalHeight);
+    const gridSize = modelSize === 384 ? 384 : modelSize === 320 ? 320 : 256;
+    const pageMinSide = Math.min(safeW, safeH);
+    const pageMaxSide = Math.max(64, Math.max(safeW, safeH));
+    const minSpan = Math.min(192, pageMaxSide);
+    const maxSpan = Math.min(768, pageMaxSide);
+    const roiSpan = clamp(Math.round(0.45 * pageMinSide), minSpan, maxSpan);
+    const cx = clamp(tapPoint.x, 0, safeW);
+    const cy = clamp(tapPoint.y, 0, safeH);
+    const roiX = Math.round(cx - roiSpan * 0.5);
+    const roiY = Math.round(cy - roiSpan * 0.5);
+    const hdX = Math.max(0, Math.min(safeW - 1, roiX));
+    const hdY = Math.max(0, Math.min(safeH - 1, roiY));
+    const hdRight = Math.max(hdX + 1, Math.min(safeW, roiX + roiSpan));
+    const hdBottom = Math.max(hdY + 1, Math.min(safeH, roiY + roiSpan));
+    const tapModelX = clamp(((cx - roiX) / roiSpan) * gridSize, 0, gridSize - 1);
+    const tapModelY = clamp(((cy - roiY) / roiSpan) * gridSize, 0, gridSize - 1);
+    return {
+        roiX,
+        roiY,
+        roiSpan,
+        hdX,
+        hdY,
+        hdW: hdRight - hdX,
+        hdH: hdBottom - hdY,
+        tapModelX,
+        tapModelY,
+        modelSize: gridSize,
+        pageWidth: safeW,
+        pageHeight: safeH,
+        bubbleCenterX: cx,
+        bubbleCenterY: cy,
+    };
+}
+
 export interface PopupInsets {
     top: number;
     right: number;

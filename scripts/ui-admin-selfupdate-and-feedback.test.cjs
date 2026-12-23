@@ -1165,7 +1165,7 @@ class MockFormData {
 
 
 test('v4.2 #11: Official Feedback Center renders above #admin-diagnostics-card and handles unbound, online (badges/validation/MAFB- block/submit/unbind), and offline degraded states', async () => {
-  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  const coverRetryDelays');
+  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  // --- Collections & ReadLists Views ---');
   const settingsSlice = extractSlice('  // --- Admin Cache & Settings Tab ---', '  // --- Admin Security & API Keys Tab ---');
 
   function makeFeedbackHarness(apiImpl) {
@@ -1656,7 +1656,7 @@ test('v4.2 R2 P1-1: .field text input focus border rule matches or exceeds base 
 });
 
 test('v4.3 W1-B1 P1-1: frontend FEEDBACK_CATEGORIES matches backend Category* constants 1:1 without dead feature option', () => {
-  const feedbackJSPath = path.join(__dirname, '../internal/httpserver/static/ui/src/90-cover-loader-and-init.js');
+  const feedbackJSPath = path.join(__dirname, '../internal/httpserver/static/ui/src/45-admin-settings-users.js');
   const feedbackGoPath = path.join(__dirname, '../internal/feedback/service.go');
   const releaseNotesPath = path.join(__dirname, '../docs/release-notes/v4.2.0.md');
   const feedbackJS = fs.readFileSync(feedbackJSPath, 'utf8');
@@ -1664,7 +1664,7 @@ test('v4.3 W1-B1 P1-1: frontend FEEDBACK_CATEGORIES matches backend Category* co
   const releaseNotes = fs.readFileSync(releaseNotesPath, 'utf8');
 
   const catBlockMatch = feedbackJS.match(/const\s+FEEDBACK_CATEGORIES\s*=\s*\[([\s\S]*?)\];/);
-  assert.ok(catBlockMatch, 'FEEDBACK_CATEGORIES array must exist in 90-cover-loader-and-init.js');
+  assert.ok(catBlockMatch, 'FEEDBACK_CATEGORIES array must exist in 45-admin-settings-users.js');
   const frontendKeys = Array.from(catBlockMatch[1].matchAll(/\[\s*'([^']+)'\s*,/g), (m) => m[1]);
   assert.ok(frontendKeys.length > 0, 'FEEDBACK_CATEGORIES must not be empty');
   assert.equal(frontendKeys.length, new Set(frontendKeys).size, 'FEEDBACK_CATEGORIES must not contain duplicate keys');
@@ -1682,7 +1682,7 @@ test('v4.3 W1-B1 P1-1: frontend FEEDBACK_CATEGORIES matches backend Category* co
   );
 
   // Historical/remote display label for feature stays intact, and rendered select omits feature option.
-  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  const coverRetryDelays');
+  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  // --- Collections & ReadLists Views ---');
   const ctx = vm.createContext({
     Object,
     Array,
@@ -1713,7 +1713,7 @@ test('v4.3 W1-B1 P1-1: frontend FEEDBACK_CATEGORIES matches backend Category* co
 });
 
 test('v4.3 W1-B1 P1-3: containsFeedbackCodeLeak and feedback form block MAFB-, 28-char hyphenless, and space-separated variants', async () => {
-  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  const coverRetryDelays');
+  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  // --- Collections & ReadLists Views ---');
   const dom = createInteractiveContainer();
   const toasts = [];
   const submitCalls = [];
@@ -1812,7 +1812,7 @@ test('v4.3 W1-B1 P1-3: containsFeedbackCodeLeak and feedback form block MAFB-, 2
 });
 
 test('v4.3 W1-B1 P2-3: feedback submit sends draft idempotencyKey, reuses on retry after failure, and rotates on content/attachment changes or success', async () => {
-  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  const coverRetryDelays');
+  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  // --- Collections & ReadLists Views ---');
 
   // 1. Verify genFeedbackIdempotencyKey across Chrome 92+ (randomUUID), Chrome 80+ (getRandomValues), and Math.random fallback
   const idKeyRe = /^[0-9a-zA-Z-]{32,36}$/;
@@ -2015,7 +2015,7 @@ test('v4.3 W1-B1 P2-4: app.css keeps overflow-x: clip on .app-root without overf
 });
 
 test('§5.6 behavioral contract: renderAdminSettings renders interactive settings immediately while /admin/api/feedback/status stays pending, and offline retry sends ?refresh=1', async () => {
-  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  const coverRetryDelays');
+  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  // --- Collections & ReadLists Views ---');
   const settingsSlice = extractSlice('  // --- Admin Cache & Settings Tab ---', '  // --- Admin Security & API Keys Tab ---');
 
   function createSettingsFeedbackSandbox(feedbackStatusResponder) {
@@ -2393,7 +2393,7 @@ test('admin settings renders 115 api_rate_burst input and retained records vault
 });
 
 test('feedback identity displays custom displayName without forced @ and ★ core_user badge ONLY in settings feedback card (omitted from overview card and topbar)', async () => {
-  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  const coverRetryDelays');
+  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  // --- Collections & ReadLists Views ---');
   const shellSlice = extractSlice('  function renderShell(activeNav, innerHTML, searchVal = \'\') {', '  const mergedWorks =');
   const overviewSlice = extractSlice('  async function renderAdminOverview(body) {', '  let sourcesRenderSeq = 0;');
 
@@ -2510,7 +2510,7 @@ test('feedback identity displays custom displayName without forced @ and ★ cor
 });
 
 test('1A feedback telemetry toggle defaults by code type, calls PUT /admin/api/feedback/telemetry, preserves badge, and opens plaintext preview modal', async () => {
-  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  const coverRetryDelays');
+  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  // --- Collections & ReadLists Views ---');
   const helperSlice = extractSlice('  // --- Feedback Telemetry Helpers ---', '  // --- Bangumi Match Modal ---');
 
   const maintainerStatus = {

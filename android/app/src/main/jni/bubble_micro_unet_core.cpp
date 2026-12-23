@@ -4743,9 +4743,27 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
         for (size_t i = 0u; i < planeN; ++i) outCleanedRimOrNull[i] = 0.0f;
     }
 
+    OwnedPodBuf<uint8_t> lumaBuf;
+    const uint8_t* lumaOrNull = nullptr;
+    if (guideRgba != nullptr) {
+        if (!lumaBuf.alloc(planeN)) return BUBBLE_STATUS_OOM;
+        uint8_t* lumaDst = lumaBuf.data();
+        for (int32_t y = 0; y < size; ++y) {
+            const uint8_t* row = guideRgba + static_cast<size_t>(y) * static_cast<size_t>(guideStrideBytes);
+            uint8_t* dstRow = lumaDst + static_cast<size_t>(y) * w;
+            for (int32_t x = 0; x < size; ++x) {
+                float l = premulRgbaToWhiteCompositedLuma(row + static_cast<size_t>(x) * 4u);
+                if (invertLuma) l = 255.0f - l;
+                dstRow[x] = roundClampU8(l);
+            }
+        }
+        lumaOrNull = lumaDst;
+    }
+
     // Hard-zero probabilities outside physical page valid bounds BEFORE Stage-3 barrier & quality gates.
     // When v4 probNeckWall is supplied: outside r <= 3px of (tapX, tapY), pixels with probNeckWall >= 0.45f
-    // become hard semantic barriers and attenuate prob by (1.0f - probNeckWall) before connected-component flood.
+    // (or >= 0.64f on bright open white high-prob interiors to protect conjoined twin-bubble lobes from
+    // noisy over-cutting) become hard semantic barriers and attenuate prob by (1.0f - probNeckWall).
     int32_t totalFg = 0;
     for (int32_t y = 0; y < size; ++y) {
         const bool yValid = (y >= vy0 && y < vy1);
@@ -4765,7 +4783,10 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
             if (hasNeckWall) {
                 const float pNeck = clampF(probNeckWallOrNull[i], 0.0f, 1.0f);
                 const float dxTap = static_cast<float>(x) - tapXEff;
-                if ((dxTap * dxTap + dyTap2) > 9.0f && pNeck >= 0.45f) {
+                const bool openBrightInterior =
+                    (lumaOrNull != nullptr && lumaOrNull[i] >= 176u && p >= 0.78f);
+                const float neckThresh = openBrightInterior ? 0.64f : 0.45f;
+                if ((dxTap * dxTap + dyTap2) > 9.0f && pNeck >= neckThresh) {
                     isNeckBarrier = true;
                     p *= (1.0f - pNeck);
                 }
@@ -4794,8 +4815,9 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
     const int32_t minCoreArea = roundHalfUp(16.0f * sRatio2);
     const int32_t minRawFallbackArea = roundHalfUp(320.0f * sRatio2);
 
-    // Scaled R7/R9/R4/R5 thresholds (exact v4.4.2 constants at size==256).
-    const float erodeRSq = (size == 256) ? 1.25f : (1.12f * sRatio) * (1.12f * sRatio);
+    // 4-neighbor 1px erosion (d^2 >= 2 on integer grid) seals 1~2px orthogonal & 45-deg black dividers
+    // without pinching 3px open diagonal conjoined waists or narrow white channels around bold text at S=384.
+    const float erodeRSq = 1.25f;
     const float whiteRimKeepSq = (size == 256) ? 2.89f : (1.70f * sRatio) * (1.70f * sRatio);
     const float smoothBlackRimKeepSq = (size == 256) ? 6.76f : (2.60f * sRatio) * (2.60f * sRatio);
     const float blackRimKeepSq = (size == 256) ? 10.24f : (3.20f * sRatio) * (3.20f * sRatio);
@@ -4810,21 +4832,10 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
     const float smoothExtKeepSq = (0.85f * sRatio) * (0.85f * sRatio);
     const float bristleHaloDistSq = (1.5f * sRatio) * (1.5f * sRatio);
 
-    OwnedPodBuf<uint8_t> lumaBuf;
     bool useLightBarrier = false;
     bool detectedDarkBubble = (isDarkBubble == 1u);
-    if (guideRgba != nullptr) {
-        if (!lumaBuf.alloc(planeN)) return BUBBLE_STATUS_OOM;
-        uint8_t* luma = lumaBuf.data();
-        for (int32_t y = 0; y < size; ++y) {
-            const uint8_t* row = guideRgba + static_cast<size_t>(y) * static_cast<size_t>(guideStrideBytes);
-            uint8_t* dstRow = luma + static_cast<size_t>(y) * w;
-            for (int32_t x = 0; x < size; ++x) {
-                float l = premulRgbaToWhiteCompositedLuma(row + static_cast<size_t>(x) * 4u);
-                if (invertLuma) l = 255.0f - l;
-                dstRow[x] = roundClampU8(l);
-            }
-        }
+    if (lumaOrNull != nullptr) {
+        const uint8_t* luma = lumaOrNull;
         if (isDarkBubble == 0u) {
             detectedDarkBubble = false;
             useLightBarrier = true;
@@ -4851,9 +4862,45 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
                     }
                 }
             }
-            const bool autoDark = (compPx > 0) &&
+            bool autoDark = (compPx > 0) &&
                 (static_cast<int64_t>(darkPx) * 100 >= static_cast<int64_t>(compPx) * 55 ||
                  lumaSum < static_cast<int64_t>(compPx) * 120);
+            // A genuine dark/screentone bubble has a dark outer interior shell, whereas a white bubble
+            // packed with giant bold black calligraphy retains a bright white paper ring just inside its outline.
+            if (autoDark && compPx >= minRawFallbackArea &&
+                static_cast<int64_t>(darkPx) * 100 < static_cast<int64_t>(compPx) * 78) {
+                const int32_t insetStep = maxI32(3, roundHalfUp(5.0f * sRatio));
+                const size_t insetU = static_cast<size_t>(insetStep);
+                int32_t shellTotal = 0;
+                int32_t shellBright = 0;
+                const uint8_t* compMask = workBufA.data();
+                for (int32_t y = vy0; y < vy1; ++y) {
+                    const size_t rowOff = static_cast<size_t>(y) * w;
+                    for (int32_t x = vx0; x < vx1; ++x) {
+                        const size_t i = rowOff + static_cast<size_t>(x);
+                        if (!compMask[i]) continue;
+                        if ((x == vx0 || !compMask[i - 1u]) && x + insetStep < vx1 && compMask[i + insetU]) {
+                            ++shellTotal;
+                            if (luma[i + insetU] >= 180u) ++shellBright;
+                        }
+                        if ((x + 1 == vx1 || !compMask[i + 1u]) && x - insetStep >= vx0 && compMask[i - insetU]) {
+                            ++shellTotal;
+                            if (luma[i - insetU] >= 180u) ++shellBright;
+                        }
+                        if ((y == vy0 || !compMask[i - w]) && y + insetStep < vy1 && compMask[i + insetU * w]) {
+                            ++shellTotal;
+                            if (luma[i + insetU * w] >= 180u) ++shellBright;
+                        }
+                        if ((y + 1 == vy1 || !compMask[i + w]) && y - insetStep >= vy0 && compMask[i - insetU * w]) {
+                            ++shellTotal;
+                            if (luma[i - insetU * w] >= 180u) ++shellBright;
+                        }
+                    }
+                }
+                if (shellTotal >= 24 && shellBright * 100 >= shellTotal * 65) {
+                    autoDark = false;
+                }
+            }
             detectedDarkBubble = autoDark;
             useLightBarrier = !autoDark;
         }
@@ -4965,6 +5012,27 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
         int32_t coreArea = 0;
         if (findNearestMaskPixelSq(eroded, size, tx, ty, seedSearchR, &sx, &sy)) {
             coreArea = floodFill8Sq(eroded, size, sx, sy, floodCore, queueBuf.data());
+        }
+        // When tap lands dead-center on a wide bold black stroke (> 22*sRatio from nearest white),
+        // escape to the nearest eroded white cavity strictly inside the same `bin` connected component.
+        if (coreArea < minCoreArea && luma[static_cast<size_t>(ty) * w + static_cast<size_t>(tx)] < 142u) {
+            int32_t binSx = tx;
+            int32_t binSy = ty;
+            const int32_t wideSearchR = minI32(size / 4, roundHalfUp(48.0f * sRatio));
+            if (findNearestMaskPixelSq(bin, size, tx, ty, seedSearchR, &binSx, &binSy)) {
+                OwnedPodBuf<uint8_t> tapBinBuf;
+                if (!tapBinBuf.alloc(planeN)) return BUBBLE_STATUS_OOM;
+                floodFill4Sq(bin, size, binSx, binSy, tapBinBuf.data(), queueBuf.data(), nullptr);
+                uint8_t* tapBin = tapBinBuf.data();
+                for (size_t i = 0u; i < planeN; ++i) {
+                    tapBin[i] = (eroded[i] && tapBin[i]) ? 1u : 0u;
+                }
+                int32_t wideSx = tx;
+                int32_t wideSy = ty;
+                if (findNearestMaskPixelSq(tapBin, size, tx, ty, wideSearchR, &wideSx, &wideSy)) {
+                    coreArea = floodFill8Sq(eroded, size, wideSx, wideSy, floodCore, queueBuf.data());
+                }
+            }
         }
 
         if (coreArea >= minCoreArea) {
@@ -5818,6 +5886,115 @@ BubbleStatusC refineStickerAlphaStage4Dual(
         }
 
         if (whiteCoreCount >= 32 && whiteCoreCount * 100 >= fgCount * 28) {
+            // Identify dark foreground pixels reachable from the image exterior (alpha < 180) so Step 1
+            // only shaves external hair/sofa/panel spikes and NEVER punches hollow holes through strictly
+            // enclosed interior bold black kanji strokes before Step 2 hole fill.
+            OwnedPodBuf<uint8_t> extPreBuf;
+            OwnedPodBuf<uint8_t> extDarkBuf;
+            OwnedPodBuf<uint32_t> preQBuf;
+            if (!extPreBuf.allocZeroed(n) || !extDarkBuf.allocZeroed(n) || !preQBuf.alloc(n)) {
+                return BUBBLE_STATUS_OOM;
+            }
+            {
+                uint8_t* extPre = extPreBuf.data();
+                uint32_t* pq = preQBuf.data();
+                size_t pHead = 0u;
+                size_t pTail = 0u;
+                const size_t wPre = static_cast<size_t>(width);
+                auto pushPreBorder = [&](int32_t x, int32_t y) noexcept {
+                    const size_t idx = static_cast<size_t>(y) * wPre + static_cast<size_t>(x);
+                    if (inOutAlphaU8[idx] < 180u && !extPre[idx]) {
+                        extPre[idx] = 1u;
+                        pq[pTail++] = packXY(x, y);
+                    }
+                };
+                for (int32_t x = 0; x < width; ++x) {
+                    pushPreBorder(x, 0);
+                    pushPreBorder(x, height - 1);
+                }
+                for (int32_t y = 1; y < height - 1; ++y) {
+                    pushPreBorder(0, y);
+                    pushPreBorder(width - 1, y);
+                }
+                while (pHead < pTail) {
+                    if ((pHead & 4095u) == 0u && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+                    const uint32_t packed = pq[pHead++];
+                    const int32_t cx = unpackX(packed);
+                    const int32_t cy = unpackY(packed);
+                    const size_t cur = static_cast<size_t>(cy) * wPre + static_cast<size_t>(cx);
+                    if (cx > 0 && inOutAlphaU8[cur - 1u] < 180u && !extPre[cur - 1u]) {
+                        extPre[cur - 1u] = 1u;
+                        pq[pTail++] = packXY(cx - 1, cy);
+                    }
+                    if (cx + 1 < width && inOutAlphaU8[cur + 1u] < 180u && !extPre[cur + 1u]) {
+                        extPre[cur + 1u] = 1u;
+                        pq[pTail++] = packXY(cx + 1, cy);
+                    }
+                    if (cy > 0 && inOutAlphaU8[cur - wPre] < 180u && !extPre[cur - wPre]) {
+                        extPre[cur - wPre] = 1u;
+                        pq[pTail++] = packXY(cx, cy - 1);
+                    }
+                    if (cy + 1 < height && inOutAlphaU8[cur + wPre] < 180u && !extPre[cur + wPre]) {
+                        extPre[cur + wPre] = 1u;
+                        pq[pTail++] = packXY(cx, cy + 1);
+                    }
+                }
+
+                // Seed 8-connected flood of dark foreground pixels touching exterior or border.
+                uint8_t* extDark = extDarkBuf.data();
+                pHead = 0u;
+                pTail = 0u;
+                for (int32_t y = 0; y < height; ++y) {
+                    const size_t rowOff = static_cast<size_t>(y) * wPre;
+                    const bool yBorder = (y == 0 || y == height - 1);
+                    const int32_t ny0 = y > 0 ? y - 1 : 0;
+                    const int32_t ny1 = y + 1 < height ? y + 1 : height - 1;
+                    for (int32_t x = 0; x < width; ++x) {
+                        const size_t i = rowOff + static_cast<size_t>(x);
+                        if (inOutAlphaU8[i] == 0u || guideLuma01[i] >= 0.58f) continue;
+                        bool touchesExt = yBorder || (x == 0 || x == width - 1) || (extPre[i] != 0u);
+                        if (!touchesExt) {
+                            const int32_t nx0 = x > 0 ? x - 1 : 0;
+                            const int32_t nx1 = x + 1 < width ? x + 1 : width - 1;
+                            for (int32_t ny = ny0; ny <= ny1 && !touchesExt; ++ny) {
+                                const size_t nRow = static_cast<size_t>(ny) * wPre;
+                                for (int32_t nx = nx0; nx <= nx1; ++nx) {
+                                    if (extPre[nRow + static_cast<size_t>(nx)]) {
+                                        touchesExt = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (touchesExt) {
+                            extDark[i] = 1u;
+                            pq[pTail++] = packXY(x, y);
+                        }
+                    }
+                }
+                while (pHead < pTail) {
+                    if ((pHead & 4095u) == 0u && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+                    const uint32_t packed = pq[pHead++];
+                    const int32_t cx = unpackX(packed);
+                    const int32_t cy = unpackY(packed);
+                    const int32_t ny0 = cy > 0 ? cy - 1 : 0;
+                    const int32_t ny1 = cy + 1 < height ? cy + 1 : height - 1;
+                    const int32_t nx0 = cx > 0 ? cx - 1 : 0;
+                    const int32_t nx1 = cx + 1 < width ? cx + 1 : width - 1;
+                    for (int32_t ny = ny0; ny <= ny1; ++ny) {
+                        const size_t nRow = static_cast<size_t>(ny) * wPre;
+                        for (int32_t nx = nx0; nx <= nx1; ++nx) {
+                            const size_t ni = nRow + static_cast<size_t>(nx);
+                            if (!extDark[ni] && inOutAlphaU8[ni] > 0u && guideLuma01[ni] < 0.58f) {
+                                extDark[ni] = 1u;
+                                pq[pTail++] = packXY(nx, ny);
+                            }
+                        }
+                    }
+                }
+            }
+            const uint8_t* extDarkMask = extDarkBuf.data();
+
             OwnedPodBuf<float> dist2Buf;
             if (!dist2Buf.alloc(n)) return BUBBLE_STATUS_OOM;
             BubbleStatusC edtSt = computeSquaredEdt2d(whiteCore.data(), width, height, dist2Buf.data(), cancel);
@@ -5871,7 +6048,7 @@ BubbleStatusC refineStickerAlphaStage4Dual(
             for (size_t i = 0u; i < n; ++i) {
                 const uint8_t a = inOutAlphaU8[i];
                 if (a == 0u) continue;
-                if (guideLuma01[i] < 0.58f) {
+                if (guideLuma01[i] < 0.58f && extDarkMask[i] != 0u) {
                     float effMaxRim = maxRimBase;
                     if (upsampledPOrNull != nullptr &&
                         upsampledRimOrNull != nullptr &&

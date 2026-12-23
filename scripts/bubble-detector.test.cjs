@@ -9185,3 +9185,594 @@ test('v4.5.2 4-P2-5: BubbleDetectorWorker decouples wasmInitPromise from model l
   }
 });
 
+test('PC right-click overlay piercing, cold-WASM warmup handoff, and blank-area native menu pass-through', async () => {
+  const magnifierSrc = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+
+  // 1. Source contract: handleContextMenu and handleMove pierce overlays via findPageImageAt (zero nearestPageImageFromTarget).
+  assert.equal(
+    magnifierSrc.includes('nearestPageImageFromTarget'),
+    false,
+    'ReaderBubbleMagnifier.tsx must replace nearestPageImageFromTarget with findPageImageAt everywhere',
+  );
+  const extractBlock = (src, anchor) => {
+    const idx = src.indexOf(anchor);
+    assert.ok(idx >= 0, `expected ${anchor}`);
+    const arrow = src.indexOf('=>', idx);
+    const start = src.indexOf('{', arrow >= 0 ? arrow : idx);
+    let depth = 0;
+    for (let i = start; i < src.length; i += 1) {
+      if (src[i] === '{') depth += 1;
+      else if (src[i] === '}') {
+        depth -= 1;
+        if (depth === 0) return src.slice(start, i + 1);
+      }
+    }
+    return '';
+  };
+  const ctxBody = extractBlock(magnifierSrc, 'const handleContextMenu =');
+  assert.match(ctxBody, /findPageImageAt\(\s*event\.clientX\s*,\s*event\.clientY\s*\)/);
+  assert.match(ctxBody, /isMainThreadWasmReady\(\)/);
+  assert.match(ctxBody, /runColdWasmContextMenuProbe\(/);
+  const ptrBody = extractBlock(magnifierSrc, 'const handlePointerDown =');
+  assert.match(ptrBody, /warmMainThreadWasm\(\)/);
+  const moveBody = extractBlock(magnifierSrc, 'const handleMove =');
+  assert.match(moveBody, /findPageImageAt\(\s*event\.clientX\s*,\s*event\.clientY\s*\)/);
+
+  // 2. Execute REAL exported findPageImageAt & runColdWasmContextMenuProbe from ReaderBubbleMagnifier.tsx.
+  const extractExportedFn = (src, signaturePrefix) => {
+    const start = src.indexOf(signaturePrefix);
+    assert.ok(start >= 0, `expected ${signaturePrefix}`);
+    const bodyStart = src.indexOf('{', src.indexOf(')', start));
+    assert.ok(bodyStart >= 0, `expected body for ${signaturePrefix}`);
+    let depth = 0;
+    for (let i = bodyStart; i < src.length; i += 1) {
+      if (src[i] === '{') depth += 1;
+      else if (src[i] === '}') {
+        depth -= 1;
+        if (depth === 0) return src.slice(start, i + 1).replace(/^export\s+/, '');
+      }
+    }
+    throw new Error(`unbalanced braces in ${signaturePrefix}`);
+  };
+  const findPageImageAtJs = moduleApi.stripTypeScriptTypes(
+    extractExportedFn(magnifierSrc, 'export function findPageImageAt('),
+  );
+  const runColdProbeJs = moduleApi.stripTypeScriptTypes(
+    extractExportedFn(magnifierSrc, 'export async function runColdWasmContextMenuProbe('),
+  );
+  const findPageImageAtReal = new Function(`${findPageImageAtJs}\nreturn findPageImageAt;`)();
+  const runColdWasmContextMenuProbeReal = new Function(`${runColdProbeJs}\nreturn runColdWasmContextMenuProbe;`)();
+
+  const overlayEl = { tagName: 'DIV', dataset: {}, closest: () => null };
+  const edgeMaskEl = { tagName: 'DIV', dataset: {}, closest: () => null };
+  const pageImgEl = { tagName: 'IMG', dataset: { readerPageImage: 'true' }, closest: () => null };
+  const originalDocument = globalThis.document;
+  try {
+    globalThis.document = {
+      elementsFromPoint: (x, y) => (x >= 100 && y >= 100 ? [overlayEl, edgeMaskEl, pageImgEl] : [overlayEl]),
+      elementFromPoint: () => overlayEl,
+    };
+    assert.equal(
+      findPageImageAtReal(240, 320),
+      pageImgEl,
+      'REAL findPageImageAt must pierce transparent overlay & edge mask to find underlying page <img>',
+    );
+    assert.equal(
+      findPageImageAtReal(20, 20),
+      null,
+      'REAL findPageImageAt must return null when no page image lies under cursor',
+    );
+  } finally {
+    globalThis.document = originalDocument;
+  }
+
+  // 2b. Behavioral verification of REAL runColdWasmContextMenuProbe (hit, blank pass-through, stale abort).
+  let openCalls = 0;
+  const hitOutcome = await runColdWasmContextMenuProbeReal({
+    warmWasm: async () => ({ ok: true }),
+    isStillValid: () => true,
+    probeSync: () => ({ rect: { x: 10, y: 10, w: 80, h: 60 }, score: 0.85, kind: 'white', textDensity: 0 }),
+    openLocal: () => {
+      openCalls += 1;
+    },
+    displayStyle: 'natural_sticker',
+  });
+  assert.equal(hitOutcome, 'opened-sync-hit');
+  assert.equal(openCalls, 1, 'cold-WASM right-click hitting bubble after warmup must open local magnifier');
+
+  // Stale session (page turned / overlay opened while WASM was warming) -> aborts cleanly with 0 opens.
+  const staleOutcome = await runColdWasmContextMenuProbeReal({
+    warmWasm: async () => ({ ok: true }),
+    isStillValid: () => false,
+    probeSync: () => ({ rect: { x: 10, y: 10, w: 80, h: 60 }, score: 0.85, kind: 'white', textDensity: 0 }),
+    openLocal: () => {
+      openCalls += 1;
+    },
+    displayStyle: 'natural_sticker',
+  });
+  assert.equal(staleOutcome, 'aborted');
+  assert.equal(openCalls, 1, 'stale cold-WASM handoff must never open ghost popup');
+
+  // Blank miss in classic_card mode after warmup -> does not open popup.
+  const classicMiss = await runColdWasmContextMenuProbeReal({
+    warmWasm: async () => ({ ok: true }),
+    isStillValid: () => true,
+    probeSync: () => null,
+    openLocal: () => {
+      openCalls += 1;
+    },
+    displayStyle: 'classic_card',
+  });
+  assert.equal(classicMiss, 'miss');
+  assert.equal(openCalls, 1, 'blank right-click in classic_card must stay closed');
+
+  // Natural sticker mode miss on CV after warmup -> delegates once to openLocal (strictly neural-gated).
+  const neuralAttempt = await runColdWasmContextMenuProbeReal({
+    warmWasm: async () => ({ ok: true }),
+    isStillValid: () => true,
+    probeSync: () => null,
+    openLocal: () => {
+      openCalls += 1;
+    },
+    displayStyle: 'natural_sticker',
+  });
+  assert.equal(neuralAttempt, 'attempted-neural');
+  assert.equal(openCalls, 2);
+
+  // 3. Behavioral verification of cold-WASM warmup & warmMainThreadWasm/isMainThreadWasmReady exports in BubbleDetectionService.
+  const {
+    isMainThreadWasmReady,
+    warmMainThreadWasm,
+    setMainThreadWasmForTests,
+    resetBubbleSessionCircuitBreakerForTests,
+  } = await servicePromise;
+  const wasm = await getWasm();
+  const restoreHardware = installMockHardwareGlobals();
+  try {
+    resetBubbleSessionCircuitBreakerForTests();
+    setMainThreadWasmForTests(null);
+    assert.equal(isMainThreadWasmReady(), false, 'cold mainThreadWasm must report ready=false');
+    setMainThreadWasmForTests(wasm);
+    assert.equal(isMainThreadWasmReady(), true, 'warm mainThreadWasm must report ready=true');
+    assert.equal(await warmMainThreadWasm(), wasm, 'warmMainThreadWasm must resolve existing ready instance');
+  } finally {
+    setMainThreadWasmForTests(null);
+    resetBubbleSessionCircuitBreakerForTests();
+    restoreHardware();
+  }
+});
+
+test('3A unified tap-centered 384px local neural fallback on oversized CV reject / half-panel swallow and CV miss', async () => {
+  const { computeTapCenteredLocalRoi } = await geometryPromise;
+  const {
+    isOversizedBubbleRect,
+    isHalfPanelSwallowRect,
+    renderNaturalStickerForImage,
+    probeTapCenteredNeuralBubble,
+    clearBubbleDetectionCache,
+    resetBubbleSessionCircuitBreakerForTests,
+    setMainThreadWasmForTests,
+  } = await servicePromise;
+  const { loadBubbleModelAsset, getLoadedBubbleModelHeader, resetBubbleModelAssetLoaderForTests } = await loaderPromise;
+  const restoreHardware = installMockHardwareGlobals();
+
+  // 1. Pure ROI geometry parity with Android BubbleGeometry.computeTapCenteredFallbackRoi.
+  const roi384 = computeTapCenteredLocalRoi({ x: 500, y: 700 }, 1000, 1500, 384);
+  assert.ok(roi384, 'computeTapCenteredLocalRoi must return valid ROI');
+  assert.equal(roi384.roiSpan, 450, 'span = round(0.45 * 1000) = 450');
+  assert.equal(roi384.modelSize, 384);
+  assert.ok(Math.abs(roi384.tapModelX - 192) <= 1, `tap must land dead-center X on 384 grid, got ${roi384.tapModelX}`);
+  assert.ok(Math.abs(roi384.tapModelY - 192) <= 1, `tap must land dead-center Y on 384 grid, got ${roi384.tapModelY}`);
+  assert.equal(computeTapCenteredLocalRoi({ x: Number.NaN, y: 100 }, 1000, 1500, 384), null);
+  assert.equal(isOversizedBubbleRect({ w: 800, h: 900 }, 1000, 1500), true);
+  assert.equal(isOversizedBubbleRect({ w: 200, h: 180 }, 1000, 1500), false);
+  assert.equal(isHalfPanelSwallowRect({ w: 650, h: 660 }, 1000, 1500), true);
+  assert.equal(isHalfPanelSwallowRect({ w: 700, h: 300 }, 1000, 1500), false);
+
+  // 2. End-to-end Worker harness verifying:
+  //    (a) Oversized CV box returning Stage-3 rejected triggers ONE tap-centered 384px neural rescue pass.
+  //    (b) Oversized CV box returning half-panel swallow triggers ONE tap-centered 384px neural rescue pass,
+  //        and returns null if neural rescue also rejects (never leaks half-panel swallow).
+  //    (c) probeTapCenteredNeuralBubble returns tight neural candidate when neural succeeds and null on blank.
+  const originalDocument = globalThis.document;
+  const originalWorker = globalThis.Worker;
+  const originalWindow = globalThis.window;
+  const originalFetch = globalThis.fetch;
+  const originalGetComputedStyle = globalThis.getComputedStyle;
+  const seenStickerRois = [];
+  let workerMode = 'reject_then_rescue';
+  const mabmBytes = fs.readFileSync(MABM_PATH);
+  const wasmBytes = fs.readFileSync(WASM_PATH);
+
+  globalThis.window = {
+    innerWidth: 1000,
+    innerHeight: 1500,
+    location: { origin: 'https://reader.example', href: 'https://reader.example/reader/', pathname: '/reader/series/0TSIDSERIES01/book/0TSIDBOOK0001' },
+    getComputedStyle: () => ({ objectFit: 'contain', objectPosition: '50% 50%' }),
+  };
+  globalThis.getComputedStyle = globalThis.window.getComputedStyle;
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.endsWith('/models/bubble_micro_unet_v2.mabm')) {
+      return { ok: true, arrayBuffer: async () => mabmBytes.buffer.slice(mabmBytes.byteOffset, mabmBytes.byteOffset + mabmBytes.byteLength) };
+    }
+    if (s.endsWith('/models/bubble_core.wasm')) {
+      return { ok: true, arrayBuffer: async () => wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength) };
+    }
+    return { ok: false, arrayBuffer: async () => new ArrayBuffer(0) };
+  };
+  globalThis.document = {
+    createElement() {
+      const c = { width: 0, height: 0 };
+      c.getContext = () => ({
+        fillStyle: '#ffffff',
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: 'high',
+        fillRect() {},
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(Math.max(1, w) * Math.max(1, h) * 4) }),
+      });
+      return c;
+    },
+  };
+  globalThis.Worker = class MockNeuralFallbackWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+    }
+    postMessage(msg) {
+      if (!msg || msg.type !== 'renderSticker') return;
+      seenStickerRois.push(msg.roi);
+      const callIdx = seenStickerRois.length;
+      queueMicrotask(() => {
+        if (!this.onmessage) return;
+        const makeStickerPayload = (tightRect, usedNeuralModel) => ({
+          type: 'stickerResult',
+          id: msg.id,
+          sticker: {
+            rgbaBuffer: new ArrayBuffer(16),
+            width: 2,
+            height: 2,
+            tightWidth: 2,
+            tightHeight: 2,
+            padLeft: 0,
+            padTop: 0,
+            padRight: 0,
+            padBottom: 0,
+            tightNaturalRect: tightRect,
+            usedNeuralModel,
+          },
+          stage3EffArea: tightRect.w * tightRect.h,
+          stage3Aspect: Math.max(tightRect.w / tightRect.h, tightRect.h / tightRect.w),
+          tightNaturalRect: tightRect,
+        });
+        if (workerMode === 'reject_then_rescue') {
+          if (callIdx === 1) {
+            this.onmessage({ data: { type: 'stickerResult', id: msg.id, sticker: null } });
+          } else {
+            this.onmessage({ data: makeStickerPayload({ x: 430, y: 630, w: 140, h: 140 }, true) });
+          }
+        } else if (workerMode === 'swallow_then_rescue') {
+          if (callIdx === 1) {
+            this.onmessage({ data: makeStickerPayload({ x: 50, y: 100, w: 720, h: 720 }, true) });
+          } else {
+            this.onmessage({ data: makeStickerPayload({ x: 440, y: 640, w: 120, h: 130 }, true) });
+          }
+        } else if (workerMode === 'swallow_then_reject') {
+          if (callIdx === 1) {
+            this.onmessage({ data: makeStickerPayload({ x: 50, y: 100, w: 720, h: 720 }, true) });
+          } else {
+            this.onmessage({ data: { type: 'stickerResult', id: msg.id, sticker: null } });
+          }
+        } else if (workerMode === 'direct_neural_hit') {
+          this.onmessage({ data: makeStickerPayload({ x: 435, y: 635, w: 130, h: 135 }, true) });
+        } else {
+          this.onmessage({ data: { type: 'stickerResult', id: msg.id, sticker: null } });
+        }
+      });
+    }
+    terminate() {}
+  };
+
+  try {
+    resetBubbleModelAssetLoaderForTests();
+    clearBubbleDetectionCache();
+    resetBubbleSessionCircuitBreakerForTests();
+    setMainThreadWasmForTests(null);
+    const loadedModel = await loadBubbleModelAsset();
+    assert.ok(loadedModel, 'bundled arch=4 384x384 .mabm must load via BubbleModelAssetLoader');
+    const activeInputSize = getLoadedBubbleModelHeader()?.inputSize ?? 256;
+
+    const fakeImg = {
+      complete: true,
+      naturalWidth: 1000,
+      naturalHeight: 1500,
+      src: 'blob:3a-tap-fallback',
+      currentSrc: 'blob:3a-tap-fallback',
+      dataset: { readerPageSrc: '/pages/3a-tap-fallback' },
+      getAttribute: (n) => (n === 'src' ? 'blob:3a-tap-fallback' : null),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 1500 }),
+    };
+
+    // (a) Oversized CV box Stage-3 reject -> rescued via tap-centered local neural ROI.
+    seenStickerRois.length = 0;
+    workerMode = 'reject_then_rescue';
+    const rescuedA = await renderNaturalStickerForImage(fakeImg, {
+      bubbleRect: { x: 40, y: 80, w: 820, h: 900 },
+      tapPoint: { x: 500, y: 700 },
+      allowManualFallback: false,
+    });
+    assert.ok(rescuedA && rescuedA.usedNeuralModel, 'expected tap-centered neural rescue on Stage-3 reject');
+    assert.equal(seenStickerRois.length, 2, 'must run initial ROI + 1 tap-centered rescue pass');
+    assert.equal(seenStickerRois[1].roiSpan, 450);
+    assert.equal(seenStickerRois[1].modelSize, activeInputSize);
+    assert.equal(rescuedA.tightNaturalRect.w, 140);
+
+    // (b) Oversized CV box half-panel swallow -> rescued via tap-centered neural ROI.
+    seenStickerRois.length = 0;
+    workerMode = 'swallow_then_rescue';
+    const rescuedB = await renderNaturalStickerForImage(fakeImg, {
+      bubbleRect: { x: 40, y: 80, w: 820, h: 900 },
+      tapPoint: { x: 500, y: 700 },
+      allowManualFallback: false,
+    });
+    assert.ok(rescuedB && rescuedB.tightNaturalRect.w === 120, 'expected clean rescued bubble instead of half-panel swallow');
+    assert.equal(seenStickerRois.length, 2);
+
+    // (c) Half-panel swallow whose neural rescue also rejects -> must return null (zero swallow leak).
+    seenStickerRois.length = 0;
+    workerMode = 'swallow_then_reject';
+    const rejectedC = await renderNaturalStickerForImage(fakeImg, {
+      bubbleRect: { x: 40, y: 80, w: 820, h: 900 },
+      tapPoint: { x: 500, y: 700 },
+      allowManualFallback: false,
+    });
+    assert.equal(rejectedC, null, 'must return null when both oversized box and tap-centered rescue fail');
+
+    // (d) probeTapCenteredNeuralBubble: neural hit returns score 0.50 tight candidate; blank returns null.
+    seenStickerRois.length = 0;
+    workerMode = 'direct_neural_hit';
+    const neuralHit = await probeTapCenteredNeuralBubble(fakeImg, 500, 700);
+    assert.ok(neuralHit && neuralHit.score === 0.5 && neuralHit.rect.w === 130, 'expected tight neural bubble hit');
+    assert.equal(seenStickerRois.length, 1, 'probeTapCenteredNeuralBubble must execute exactly 1 bounded pass');
+
+    seenStickerRois.length = 0;
+    workerMode = 'blank_reject';
+    const blankMiss = await probeTapCenteredNeuralBubble(fakeImg, 500, 700);
+    assert.equal(blankMiss, null, 'probeTapCenteredNeuralBubble must return null on blank negative');
+  } finally {
+    clearBubbleDetectionCache();
+    resetBubbleSessionCircuitBreakerForTests();
+    resetBubbleModelAssetLoaderForTests();
+    globalThis.document = originalDocument;
+    globalThis.Worker = originalWorker;
+    globalThis.window = originalWindow;
+    globalThis.fetch = originalFetch;
+    globalThis.getComputedStyle = originalGetComputedStyle;
+    restoreHardware();
+  }
+});
+
+test('3A WASM post-processing regressions: c02 bold kanji no hollow holes, c41 conjoined right-lobe at S=384, C4/C6 hair & woods zero false hits', async () => {
+  const wasm = await getWasm();
+  const {
+    probeLocalBubbleCandidateSync,
+    clearBubbleDetectionCache,
+    resetBubbleSessionCircuitBreakerForTests,
+    setMainThreadWasmForTests,
+  } = await servicePromise;
+  const restoreHardware = installMockHardwareGlobals();
+  const heapBefore = wasm.heapUsedBytes();
+
+  // 1. c02/c21: interior 26x30 bold black kanji inside white bubble keeps 0 hollow transparent pixels.
+  {
+    const S = 256;
+    const hd = createImage(S, S, 185);
+    fillRect(hd, S, S, 28, 108, 30, 40, 10); // external dark hair overhang
+    ellipse(hd, S, S, 128, 128, 74, 74, 12, 0);
+    ellipse(hd, S, S, 128, 128, 70, 70, 252, 0);
+    fillRect(hd, S, S, 115, 113, 26, 30, 8); // thick bold black interior kanji
+    const prob = new Float32Array(S * S);
+    for (let y = 0; y < S; y += 1) {
+      for (let x = 0; x < S; x += 1) {
+        const dx = (x - 128) / 72;
+        const dy = (y - 128) / 72;
+        const inBubble = dx * dx + dy * dy <= 1.0;
+        const inHair = x >= 44 && x < 58 && y >= 114 && y < 142;
+        prob[y * S + x] = inBubble || inHair ? 0.92 : 0.02;
+      }
+    }
+    const out = wasm.applyGuidedStickerCutoutDualClipped({
+      srcRgba: hd,
+      srcW: S,
+      srcH: S,
+      probSticker: prob,
+      probRim: null,
+      gridSize: S,
+      roiX: 0,
+      roiY: 0,
+      roiSpan: S,
+      cropX: 0,
+      cropY: 0,
+      cropW: S,
+      cropH: S,
+      isDarkBubble: false,
+      dropShadow: false,
+      invertLuma: false,
+    });
+    assert.ok(out && out.length === S * S * 4, 'c02 WASM cutout must succeed');
+    let hollow = 0;
+    for (let y = 115; y < 141; y += 1) {
+      for (let x = 117; x < 139; x += 1) {
+        if (out[(y * S + x) * 4 + 3] < 200) hollow += 1;
+      }
+    }
+    assert.equal(hollow, 0, `c02 WASM interior bold kanji must have 0 hollow alpha pixels, got ${hollow}`);
+  }
+
+  // 2. c41: conjoined twin-lobe bubble at S=384 with noisy pNeck=0.56 over bright open waist preserves right lobe.
+  {
+    const S = 384;
+    const guide = createImage(S, S, 180);
+    ellipse(guide, S, S, 130, 192, 68, 76, 12, 0);
+    ellipse(guide, S, S, 254, 192, 68, 76, 12, 0);
+    ellipse(guide, S, S, 130, 192, 64, 72, 252, 0);
+    ellipse(guide, S, S, 254, 192, 64, 72, 252, 0);
+    fillRect(guide, S, S, 184, 189, 17, 7, 252);
+    const prob = new Float32Array(S * S);
+    const neckNoisy = new Float32Array(S * S);
+    const neckStrong = new Float32Array(S * S);
+    for (let y = 0; y < S; y += 1) {
+      for (let x = 0; x < S; x += 1) {
+        const i = y * S + x;
+        const d1x = (x - 130) / 65;
+        const d1y = (y - 192) / 73;
+        const d2x = (x - 254) / 65;
+        const d2y = (y - 192) / 73;
+        const inL1 = d1x * d1x + d1y * d1y <= 1.0;
+        const inL2 = d2x * d2x + d2y * d2y <= 1.0;
+        const inWaist = x >= 184 && x < 201 && y >= 189 && y < 196;
+        prob[i] = inL1 || inL2 || inWaist ? 0.90 : 0.02;
+        const atSeam = x >= 190 && x <= 194 && y >= 160 && y <= 224;
+        neckNoisy[i] = atSeam ? 0.56 : 0.02;
+        neckStrong[i] = atSeam ? 0.90 : 0.02;
+      }
+    }
+    const openRes = wasm.extractTightBoundsV4({
+      probSticker: prob,
+      probNeckWall: neckNoisy,
+      guideRgba: guide,
+      size: S,
+      isDarkBubble: 0,
+      tapX: 130,
+      tapY: 192,
+      validX0: 0,
+      validY0: 0,
+      validX1: S,
+      validY1: S,
+    });
+    assert.ok(openRes && openRes.maxX >= 310, `c41 WASM must preserve right lobe across bright waist, got ${JSON.stringify(openRes && { minX: openRes.minX, maxX: openRes.maxX })}`);
+    const cutRes = wasm.extractTightBoundsV4({
+      probSticker: prob,
+      probNeckWall: neckStrong,
+      guideRgba: guide,
+      size: S,
+      isDarkBubble: 0,
+      tapX: 130,
+      tapY: 192,
+      validX0: 0,
+      validY0: 0,
+      validX1: S,
+      validY1: S,
+    });
+    assert.ok(cutRes && cutRes.maxX <= 202, `c41 WASM strong seam pNeck=0.90 must still cut cleanly, got ${JSON.stringify(cutRes && { minX: cutRes.minX, maxX: cutRes.maxX })}`);
+  }
+
+  // 3. C4/C6: black hair specular shine ribbons & scattered woods/twigs return null on probeLocalBubbleCandidateSync.
+  const originalDocument = globalThis.document;
+  const originalWindow = globalThis.window;
+  const originalGetComputedStyle = globalThis.getComputedStyle;
+  const pagesByImg = new Map();
+  globalThis.document = {
+    createElement() {
+      const c = { width: 0, height: 0 };
+      let data = new Uint8ClampedArray(0);
+      c.getContext = () => ({
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: 'high',
+        drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh) {
+          const entry = pagesByImg.get(src);
+          const outW = Math.max(1, Math.round(dw));
+          const outH = Math.max(1, Math.round(dh));
+          data = new Uint8ClampedArray(outW * outH * 4);
+          for (let y = 0; y < outH; y += 1) {
+            const srcY = Math.min(entry.height - 1, Math.max(0, Math.floor(sy + ((y + 0.5) * sh) / outH)));
+            for (let x = 0; x < outW; x += 1) {
+              const srcX = Math.min(entry.width - 1, Math.max(0, Math.floor(sx + ((x + 0.5) * sw) / outW)));
+              const sIdx = (srcY * entry.width + srcX) * 4;
+              const dIdx = (y * outW + x) * 4;
+              data[dIdx] = entry.rgba[sIdx];
+              data[dIdx + 1] = entry.rgba[sIdx + 1];
+              data[dIdx + 2] = entry.rgba[sIdx + 2];
+              data[dIdx + 3] = 255;
+            }
+          }
+        },
+        getImageData: () => ({ data }),
+      });
+      return c;
+    },
+  };
+  globalThis.window = {
+    innerWidth: 640,
+    innerHeight: 800,
+    getComputedStyle: () => ({ objectFit: 'contain', objectPosition: '50% 50%' }),
+  };
+  globalThis.getComputedStyle = globalThis.window.getComputedStyle;
+
+  try {
+    clearBubbleDetectionCache();
+    resetBubbleSessionCircuitBreakerForTests();
+    setMainThreadWasmForTests(wasm);
+
+    const w = 640;
+    const h = 800;
+    const hairRgba = createImage(w, h, 248);
+    ellipse(hairRgba, w, h, 320, 400, 120, 140, 14, 0);
+    fillRect(hairRgba, w, h, 250, 340, 22, 3, 245);
+    fillRect(hairRgba, w, h, 300, 360, 24, 3, 245);
+    fillRect(hairRgba, w, h, 280, 395, 21, 3, 245);
+    fillRect(hairRgba, w, h, 330, 420, 23, 3, 245);
+    fillRect(hairRgba, w, h, 265, 450, 20, 3, 245);
+    const hairImg = {
+      complete: true,
+      naturalWidth: w,
+      naturalHeight: h,
+      src: 'blob:c6-hair',
+      currentSrc: 'blob:c6-hair',
+      dataset: { readerPageSrc: '/pages/c6-hair' },
+      getAttribute: (n) => (n === 'src' ? 'blob:c6-hair' : null),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: w, height: h }),
+    };
+    pagesByImg.set(hairImg, { width: w, height: h, rgba: hairRgba });
+    assert.equal(
+      probeLocalBubbleCandidateSync(hairImg, 320, 400, 'rtl'),
+      null,
+      'C4/C6 black hair specular shine must return null (never swallow native contextmenu)',
+    );
+
+    const woodsRgba = createImage(w, h, 248);
+    fillRect(woodsRgba, w, h, 252, 336, 3, 28, 15);
+    fillRect(woodsRgba, w, h, 274, 342, 4, 4, 15);
+    fillRect(woodsRgba, w, h, 362, 345, 3, 32, 15);
+    fillRect(woodsRgba, w, h, 378, 360, 4, 5, 15);
+    fillRect(woodsRgba, w, h, 256, 444, 5, 4, 15);
+    fillRect(woodsRgba, w, h, 370, 448, 3, 26, 15);
+    const woodsImg = {
+      complete: true,
+      naturalWidth: w,
+      naturalHeight: h,
+      src: 'blob:c6-woods',
+      currentSrc: 'blob:c6-woods',
+      dataset: { readerPageSrc: '/pages/c6-woods' },
+      getAttribute: (n) => (n === 'src' ? 'blob:c6-woods' : null),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: w, height: h }),
+    };
+    pagesByImg.set(woodsImg, { width: w, height: h, rgba: woodsRgba });
+    assert.equal(
+      probeLocalBubbleCandidateSync(woodsImg, 320, 400, 'rtl'),
+      null,
+      'C4/C6 scattered woods/twigs on bright sky must return null (never swallow native contextmenu)',
+    );
+  } finally {
+    clearBubbleDetectionCache();
+    setMainThreadWasmForTests(null);
+    resetBubbleSessionCircuitBreakerForTests();
+    globalThis.document = originalDocument;
+    globalThis.window = originalWindow;
+    globalThis.getComputedStyle = originalGetComputedStyle;
+    restoreHardware();
+  }
+  assert.equal(wasm.heapUsedBytes(), heapBefore, '3A WASM post-processing regressions must leak 0 heap bytes');
+});
+

@@ -10,8 +10,16 @@ import android.graphics.Bitmap
 import android.graphics.RectF
 import android.os.Bundle
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import androidx.viewpager2.widget.ViewPager2
+import io.github.xjogger.fakekomga115.reader.model.ReadingMode
+import io.github.xjogger.fakekomga115.reader.viewer.ReaderTransitionView
+import io.github.xjogger.fakekomga115.reader.viewer.ReaderViewer
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleCandidate
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleKind
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePageSlotKey
@@ -63,6 +71,8 @@ class NativeReaderLifecycleTest {
     private val usersMeCalls = AtomicInteger(0)
     private val parallelOpenLatch = CountDownLatch(4)
     private var enforceParallelOpen = false
+    private var seriesReadingDirection: String? = "LEFT_TO_RIGHT"
+    private var hasAdjacentVolumes = true
 
     @Before
     fun setUp() {
@@ -74,6 +84,8 @@ class NativeReaderLifecycleTest {
             .edit().clear().commit()
         usersMeCalls.set(0)
         enforceParallelOpen = false
+        seriesReadingDirection = "LEFT_TO_RIGHT"
+        hasAdjacentVolumes = true
 
         val samplePng = pngBytes(400, 800)
         server = LocalTestHttpServer { req ->
@@ -94,10 +106,13 @@ class NativeReaderLifecycleTest {
                     usersMeCalls.incrementAndGet()
                     json(200, """{"id":"reader-life","roles":["USER"]}""")
                 }
-                req.path == "/api/v1/series/s1" -> json(
-                    200,
-                    """{"id":"s1","name":"测试系列","metadata":{"title":"测试系列","readingDirection":"LEFT_TO_RIGHT"}}""",
-                ).setHeader("X-FK115-Reading-Direction-Explicit", "1")
+                req.path == "/api/v1/series/s1" -> {
+                    val dirField = seriesReadingDirection?.let { ""","readingDirection":"$it"""" }.orEmpty()
+                    json(
+                        200,
+                        """{"id":"s1","name":"测试系列","metadata":{"title":"测试系列"$dirField}}""",
+                    ).setHeader("X-FK115-Reading-Direction-Explicit", "1")
+                }
                 req.path == "/api/v1/client-settings/user/list" -> json(200, """{}""")
                 req.path == "/admin/api/me" -> json(404, """{"error":"NOT_FOUND"}""")
                 req.path == "/api/v1/books/b1" -> json(
@@ -108,10 +123,11 @@ class NativeReaderLifecycleTest {
                     200,
                     """[
                         {"number":1,"width":400,"height":800,"sizeBytes":${samplePng.size}},
-                        {"number":2,"width":400,"height":800,"sizeBytes":${samplePng.size}}
+                        {"number":2,"width":400,"height":800,"sizeBytes":${samplePng.size}},
+                        {"number":3,"width":400,"height":800,"sizeBytes":${samplePng.size}}
                     ]""",
                 )
-                req.path == "/api/v1/books/b1/next" -> json(
+                req.path == "/api/v1/books/b1/next" && hasAdjacentVolumes -> json(
                     200,
                     """{"id":"b2","seriesId":"s1","name":"Vol02.cbz","metadata":{"title":"第二卷","number":"2"}}""",
                 )
@@ -328,6 +344,77 @@ class NativeReaderLifecycleTest {
             val restoredIds = (0 until entries.length()).map { entries.getJSONObject(it).getString("bookId") }
             assertTrue("Restored changed list must include b0: $restoredIds", restoredIds.contains("b0"))
             assertEquals("reader-life", result.getStringExtra("userId"))
+        }
+    }
+
+    @Test
+    fun dispatchKeyEventPageDownAndPageUpFollowLogicalOrderInLtrRtlAndVertical() {
+        hasAdjacentVolumes = false
+        val modes = listOf(
+            null to ReadingMode.RIGHT_TO_LEFT,
+            "RIGHT_TO_LEFT" to ReadingMode.RIGHT_TO_LEFT,
+            "LEFT_TO_RIGHT" to ReadingMode.LEFT_TO_RIGHT,
+            "VERTICAL" to ReadingMode.VERTICAL,
+        )
+        for ((rawDir, expectedMode) in modes) {
+            seriesReadingDirection = rawDir
+            Robolectric.buildActivity(NativeReaderActivity::class.java, launchIntent("b1")).use { controller ->
+                val activity = controller.setup().get()
+                waitUntil { viewerSpecOf(activity) != null }
+                val spec = checkNotNull(viewerSpecOf(activity))
+                assertEquals("rawDir=$rawDir effectiveMode", expectedMode, spec.effectiveMode)
+
+                val viewer = checkNotNull(fieldOf<ReaderViewer?>(activity, "viewer"))
+                val pager = (viewer.view as ViewGroup).getChildAt(0) as ViewPager2
+                val recycler = pager.getChildAt(0) as RecyclerView
+                val lm = recycler.layoutManager as LinearLayoutManager
+                val expectedLayoutDir = if (expectedMode == ReadingMode.RIGHT_TO_LEFT) {
+                    View.LAYOUT_DIRECTION_RTL
+                } else {
+                    View.LAYOUT_DIRECTION_LTR
+                }
+                assertEquals("mode=$expectedMode pager layoutDirection", expectedLayoutDir, pager.layoutDirection)
+                assertEquals("mode=$expectedMode initial currentItem", 1, pager.currentItem)
+
+                // KEYCODE_PAGE_DOWN must advance logically from page 1 -> page 2 (never backward to position 0 "已是第一卷").
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PAGE_DOWN)))
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PAGE_DOWN)))
+                shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+                assertEquals("mode=$expectedMode after PAGE_DOWN currentItem", 2, pager.currentItem)
+                assertEquals("mode=$expectedMode after PAGE_DOWN position.page", 2, viewer.position?.page)
+                assertFalse(
+                    "mode=$expectedMode after PAGE_DOWN must not land on transition card (pos 0)",
+                    lm.findViewByPosition(pager.currentItem) is ReaderTransitionView,
+                )
+
+                // KEYCODE_PAGE_UP must retreat logically from page 2 -> page 1.
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PAGE_UP)))
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PAGE_UP)))
+                shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+                assertEquals("mode=$expectedMode after PAGE_UP currentItem", 1, pager.currentItem)
+                assertEquals("mode=$expectedMode after PAGE_UP position.page", 1, viewer.position?.page)
+
+                // DPAD_LEFT advances in RTL and retreats in LTR; DPAD_RIGHT does the opposite.
+                if (expectedMode == ReadingMode.RIGHT_TO_LEFT) {
+                    assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT)))
+                    assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_LEFT)))
+                    shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+                    assertEquals("RTL DPAD_LEFT must advance to page 2", 2, pager.currentItem)
+                    assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT)))
+                    assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_RIGHT)))
+                    shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+                    assertEquals("RTL DPAD_RIGHT must retreat to page 1", 1, pager.currentItem)
+                } else if (expectedMode == ReadingMode.LEFT_TO_RIGHT) {
+                    assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT)))
+                    assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_RIGHT)))
+                    shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+                    assertEquals("LTR DPAD_RIGHT must advance to page 2", 2, pager.currentItem)
+                    assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT)))
+                    assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_LEFT)))
+                    shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+                    assertEquals("LTR DPAD_LEFT must retreat to page 1", 1, pager.currentItem)
+                }
+            }
         }
     }
 

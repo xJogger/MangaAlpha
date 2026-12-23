@@ -395,6 +395,7 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
     "go-fuzz:kobo": {
         "include": (
             "internal/kobo/**",
+            "internal/einkimg/**",
             "internal/archive/**",
             "internal/database/**",
             "internal/cache/**",
@@ -471,6 +472,7 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
             "cmd/server/**",
             "cmd/perfseed/**",
             "internal/**",
+            "internal/einkimg/**",
             "go.mod",
             "go.sum",
             "scripts/heavy-verify/run-all.sh",
@@ -496,6 +498,7 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
             "internal/extmeta/**",
             "internal/cache/**",
             "internal/archive/**",
+            "internal/einkimg/**",
             "internal/thumbnail/**",
             "internal/cjk/**",
             "internal/httpserver/low_bandwidth*",
@@ -523,6 +526,7 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
             "docker/**",
             "cmd/server/**",
             "internal/**",
+            "internal/einkimg/**",
             "go.mod",
             "go.sum",
             "scripts/heavy-verify/run-all.sh",

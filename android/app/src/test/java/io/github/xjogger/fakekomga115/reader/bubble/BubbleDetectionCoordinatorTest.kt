@@ -2941,4 +2941,241 @@ class BubbleDetectionCoordinatorTest {
             display.releaseOwner()
         }
     }
+
+    @Test
+    fun modeBTapCentered384NeuralFallbackRescuesCvMissAndPassesThroughBlank(): Unit = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val mask384 = FloatArray(384 * 384) { 0.90f }
+        val rim384 = FloatArray(384 * 384) { 0.75f }
+        val seenBitmapSide = AtomicInteger(-1)
+        val seenTapX = AtomicReference(-1f)
+        val seenTapY = AtomicReference(-1f)
+        val predictCalls = AtomicInteger(0)
+        val neuralMode = AtomicReference("neural_hit")
+
+        // Both FastROI and detectLocalSeed miss completely (simulating CV miss on a real bubble).
+        val provider = FakeProvider(
+            onDetectPage = { _, _ -> emptyList() },
+            onDetectLocal = { _, _, _ -> null },
+        )
+
+        BubbleDetectorNative.isMicroUNetLoadedOverrideForTest = true
+        BubbleDetectorNative.microUNetInputSizeOverrideForTest = 384
+        BubbleDetectorNative.microUNetInChannelsOverrideForTest = 5
+        BubbleDetectorNative.microUNetOutChannelsOverrideForTest = 3
+        BubbleDetectorNative.predictMaskWithValidBoundsOverrideForTest =
+            { roiBmp, tx, ty, _, _, _, _, _, _, _ ->
+                predictCalls.incrementAndGet()
+                seenBitmapSide.set(roiBmp.width)
+                seenTapX.set(tx)
+                seenTapY.set(ty)
+                when (neuralMode.get()) {
+                    "neural_hit" -> BubbleMaskPrediction(
+                        mask256 = mask384.copyOf(),
+                        minX = 112,
+                        minY = 112,
+                        maxX = 272,
+                        maxY = 272,
+                        area = 160 * 160,
+                        usedMicroUNet = true,
+                        isDarkBubble = false,
+                        rimMask = rim384.copyOf(),
+                        gridSize = 384,
+                    )
+                    "classic_fallback" -> BubbleMaskPrediction(
+                        mask256 = FloatArray(256 * 256) { 0.85f },
+                        minX = 64,
+                        minY = 64,
+                        maxX = 192,
+                        maxY = 192,
+                        area = 128 * 128,
+                        usedMicroUNet = false,
+                        gridSize = 256,
+                    )
+                    else -> null
+                }
+            }
+        BubbleDetectorNative.applyGuidedCutoutDualOverrideForTest =
+            { _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ -> true }
+
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                detectorProvider = { provider },
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val controller = BubbleSessionController(coordinator, scope)
+            val modeBConfig = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.LONG_PRESS_BUBBLE,
+                displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+            )
+
+            // 1. CV misses completely, neural 384px tap-centered fallback finds a real bubble -> opens cleanly!
+            val hit = makeHit(500f, 700f, display)
+            assertTrue(
+                "Mode B must rescue CV miss via 384px tap-centered neural fallback",
+                controller.onLongPress(hit, modeBConfig),
+            )
+            assertEquals(1, predictCalls.get())
+            assertEquals(384, seenBitmapSide.get())
+            assertEquals(192f, seenTapX.get(), 1.5f)
+            assertEquals(192f, seenTapY.get(), 1.5f)
+            val opened = controller.popupState.value
+            assertNotNull(opened)
+            assertEquals(1, opened!!.bubbles.size)
+            // Tight neural box replaces synthetic candidate box.
+            assertTrue(opened.currentBubble.width in 150f..220f)
+            controller.dismiss()
+
+            // 2. Classic 256 fallback (usedMicroUNet=false) MUST be rejected on Mode B CV miss so blank passes through.
+            neuralMode.set("classic_fallback")
+            assertFalse(
+                "Mode B tap-centered fallback must reject non-neural classic fallback",
+                controller.onLongPress(hit, modeBConfig),
+            )
+            assertNull(controller.popupState.value)
+
+            // 3. Stage-3 neural reject (blank artwork) -> returns false so page actions menu opens cleanly!
+            neuralMode.set("blank_null")
+            assertFalse(
+                "Mode B tap-centered fallback must return false on blank negative",
+                controller.onLongPress(hit, modeBConfig),
+            )
+            assertNull(controller.popupState.value)
+        } finally {
+            scope.cancel()
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun oversizedCvBoxStage3RejectOrHalfPanelSwallowRecoversViaTapCentered384NeuralFallback(): Unit = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val mask384 = FloatArray(384 * 384) { 0.90f }
+        val rim384 = FloatArray(384 * 384) { 0.75f }
+        val callCount = AtomicInteger(0)
+        val seenTapX = mutableListOf<Float>()
+        val seenTapY = mutableListOf<Float>()
+
+        BubbleDetectorNative.isMicroUNetLoadedOverrideForTest = true
+        BubbleDetectorNative.microUNetInputSizeOverrideForTest = 384
+        BubbleDetectorNative.microUNetInChannelsOverrideForTest = 5
+        BubbleDetectorNative.microUNetOutChannelsOverrideForTest = 3
+
+        val oversizedPanelBox = BubbleCandidate(40f, 80f, 820f, 900f, 0.75f, BubbleKind.NORMAL_LIGHT)
+        val hit = makeHit(500f, 700f, display)
+        val expectedTapRoi = BubbleGeometry.computeTapCenteredFallbackRoi(500f, 700f, 1000, 1500)!!
+        assertEquals(450f, expectedTapRoi.width(), 1e-2f)
+
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+
+            // Case 1: Initial oversized CV box ROI fails Stage-3 (returns null) ->
+            //         retries ONCE at tap-centered 384px ROI and recovers clean tight bubble!
+            callCount.set(0)
+            seenTapX.clear()
+            seenTapY.clear()
+            BubbleDetectorNative.predictMaskWithValidBoundsOverrideForTest =
+                { roiBmp, tx, ty, _, _, _, _, _, _, _ ->
+                    val n = callCount.incrementAndGet()
+                    assertEquals(384, roiBmp.width)
+                    seenTapX.add(tx)
+                    seenTapY.add(ty)
+                    if (n == 1) {
+                        null
+                    } else {
+                        BubbleMaskPrediction(
+                            mask256 = mask384.copyOf(),
+                            minX = 120,
+                            minY = 120,
+                            maxX = 264,
+                            maxY = 264,
+                            area = 144 * 144,
+                            usedMicroUNet = true,
+                            rimMask = rim384.copyOf(),
+                            gridSize = 384,
+                        )
+                    }
+                }
+            val rescued1 = coordinator.predictNaturalStickerMask(hit, oversizedPanelBox, BubbleDetectorNative.activeEpoch)
+            assertNotNull("Oversized CV box Stage-3 reject must recover via tap-centered 384px neural fallback", rescued1)
+            assertEquals(2, callCount.get())
+            assertEquals(expectedTapRoi.width(), rescued1!!.roiEffective.width(), 1e-2f)
+            assertEquals(192f, seenTapX[1], 1.5f)
+            assertEquals(192f, seenTapY[1], 1.5f)
+
+            // Case 2: Initial oversized CV box swallows half a panel (>62% W && >42% H) ->
+            //         retries ONCE at tap-centered 384px ROI and returns clean tight bubble (never swallowed panel!).
+            callCount.set(0)
+            BubbleDetectorNative.predictMaskWithValidBoundsOverrideForTest =
+                { _, _, _, _, _, _, _, _, _, _ ->
+                    val n = callCount.incrementAndGet()
+                    if (n == 1) {
+                        // On 740px giantCap ROI: 340/384 * 740 = 655px > 620px AND > 630px -> half-panel swallow!
+                        BubbleMaskPrediction(
+                            mask256 = mask384.copyOf(),
+                            minX = 20,
+                            minY = 20,
+                            maxX = 360,
+                            maxY = 360,
+                            area = 340 * 340,
+                            usedMicroUNet = true,
+                            rimMask = rim384.copyOf(),
+                            gridSize = 384,
+                        )
+                    } else {
+                        BubbleMaskPrediction(
+                            mask256 = mask384.copyOf(),
+                            minX = 132,
+                            minY = 132,
+                            maxX = 252,
+                            maxY = 252,
+                            area = 120 * 120,
+                            usedMicroUNet = true,
+                            rimMask = rim384.copyOf(),
+                            gridSize = 384,
+                        )
+                    }
+                }
+            val rescued2 = coordinator.predictNaturalStickerMask(hit, oversizedPanelBox, BubbleDetectorNative.activeEpoch)
+            assertNotNull("Oversized half-panel swallow must recover via tap-centered 384px neural fallback", rescued2)
+            assertEquals(2, callCount.get())
+            assertTrue("Recovered tight box must be compact, got w=${rescued2!!.tightEffective.width()}", rescued2.tightEffective.width() < 200f)
+
+            // Case 3: Half-panel swallow whose neural fallback also returns null -> must return null!
+            callCount.set(0)
+            BubbleDetectorNative.predictMaskWithValidBoundsOverrideForTest =
+                { _, _, _, _, _, _, _, _, _, _ ->
+                    if (callCount.incrementAndGet() == 1) {
+                        BubbleMaskPrediction(
+                            mask256 = mask384.copyOf(),
+                            minX = 20,
+                            minY = 20,
+                            maxX = 360,
+                            maxY = 360,
+                            area = 340 * 340,
+                            usedMicroUNet = true,
+                            rimMask = rim384.copyOf(),
+                            gridSize = 384,
+                        )
+                    } else {
+                        null
+                    }
+                }
+            val rejected3 = coordinator.predictNaturalStickerMask(hit, oversizedPanelBox, BubbleDetectorNative.activeEpoch)
+            assertNull("Must reject completely when both oversized panel swallow and tap-centered neural rescue fail", rejected3)
+            assertEquals(2, callCount.get())
+        } finally {
+            display.releaseOwner()
+        }
+    }
 }

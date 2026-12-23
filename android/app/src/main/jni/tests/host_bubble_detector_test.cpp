@@ -6595,6 +6595,240 @@ static bool testV452PthreadPoolConcurrentShutdownReentrantSerialAndIdempotent() 
 #endif
 }
 
+// 64. (3A-c02/c21) Heavy bold black kanji inside white bubble keeps light polarity, escapes wide stroke tap,
+//     and Stage-4 shaving leaves strictly enclosed interior thick bold text 100% solid (0 hollow holes).
+static bool testThickBoldTextPolarityAndInteriorAlphaNoHollowHoles() {
+    const int32_t S = 256;
+    const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+
+    // (A) Stage-3 autoDark + wide-stroke tap escape: white oval bubble (128,128, rx=76, ry=76) packed with
+    //     giant bold black calligraphy bars (~60% dark interior, clean bright white inner rim shell).
+    TestImage guide;
+    CHECK(guide.init(S, S, 180), "c02 guide init failed");
+    guide.ellipse(128, 128, 80, 80, 12, 0);
+    guide.ellipse(128, 128, 76, 76, 252, 0);
+    // Dense bold black strokes covering central interior while leaving a clean white inner shell.
+    guide.fillRect(88, 84, 80, 26, 8);
+    guide.fillRect(88, 118, 80, 26, 8);
+    guide.fillRect(88, 152, 80, 22, 8);
+    guide.fillRect(114, 78, 28, 100, 8);
+
+    float* probIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* probOut = static_cast<float*>(malloc(N * sizeof(float)));
+    CHECK(probIn && probOut, "c02 prob alloc failed");
+    for (int32_t y = 0; y < S; ++y) {
+        for (int32_t x = 0; x < S; ++x) {
+            const double dx = (static_cast<double>(x) - 128.0) / 76.0;
+            const double dy = (static_cast<double>(y) - 128.0) / 76.0;
+            probIn[static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x)] =
+                (dx * dx + dy * dy <= 1.0) ? 0.90f : 0.02f;
+        }
+    }
+
+    BubbleMaskBoundsC bnd{};
+    // Tap dead-center (128, 128) right on top of the 28px-wide bold black central kanji stroke!
+    const BubbleStatusC st = extractTightBubbleBoundsWithBarrierV4(
+        probIn, nullptr, nullptr, guide.rgba, guide.stride, S, 0u, 2u,
+        128.0f, 128.0f, 0.45f, 4, 1u, 0, 0, S, S, probOut, nullptr, &bnd);
+    CHECK(st == BUBBLE_STATUS_OK, "c02 tap on thick bold black stroke must succeed, got st=%d", static_cast<int>(st));
+    CHECK(bnd.isDarkBubble == 0u,
+          "c02 white bubble packed with bold black text must preserve isDarkBubble=0 (not flip dark), got %u",
+          static_cast<unsigned>(bnd.isDarkBubble));
+    CHECK(bnd.minX <= 54 && bnd.maxX >= 200 && bnd.minY <= 54 && bnd.maxY >= 200,
+          "c02 bounds truncated: [%d,%d]x[%d,%d]", bnd.minX, bnd.maxX, bnd.minY, bnd.maxY);
+
+    // (B) Stage-4 HD cutout: interior 26x30px bold black kanji stroke surrounded by white bubble paper must
+    //     suffer ZERO hollow transparent holes after Step 1 shaving + Guided Filter, while an external dark
+    //     overhang touching outside the bubble rim still gets shaved cleanly.
+    TestImage hd;
+    CHECK(hd.init(S, S, 185), "c02 hd init failed");
+    // External dark hair overhang immediately left of the bubble rim.
+    hd.fillRect(28, 108, 30, 40, 10);
+    hd.ellipse(128, 128, 74, 74, 12, 0);
+    hd.ellipse(128, 128, 70, 70, 252, 0);
+    // Interior thick bold black kanji (26x30px, well beyond the 16px morphological close radius!).
+    hd.fillRect(115, 113, 26, 30, 8);
+
+    // Give probIn a slight external spill into the hair overhang (to prove external shave still works)
+    // and full interior probability across the bubble + bold kanji.
+    for (int32_t y = 0; y < S; ++y) {
+        for (int32_t x = 0; x < S; ++x) {
+            const double dx = (static_cast<double>(x) - 128.0) / 72.0;
+            const double dy = (static_cast<double>(y) - 128.0) / 72.0;
+            const bool inBubble = (dx * dx + dy * dy <= 1.0);
+            const bool inHairSpill = (x >= 44 && x < 58 && y >= 114 && y < 142);
+            probIn[static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x)] =
+                (inBubble || inHairSpill) ? 0.92f : 0.02f;
+        }
+    }
+
+    float* guideLuma01 = static_cast<float*>(malloc(N * sizeof(float)));
+    uint8_t* alphaOut = static_cast<uint8_t*>(malloc(N));
+    CHECK(guideLuma01 != nullptr && alphaOut != nullptr, "c02 stage4 alloc failed");
+    for (size_t i = 0; i < N; ++i) {
+        guideLuma01[i] = static_cast<float>(hd.rgba[i * 4u]) / 255.0f;
+    }
+    CHECK(guidedFilterSnapMaskToNativeCrop(guideLuma01, probIn, S, S, 4, 1e-3f, alphaOut, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "c02 guidedFilter failed");
+    const BubbleStatusC st4 = refineStickerAlphaStage4Dual(
+        guideLuma01, probIn, nullptr, alphaOut, S, S, 0u, nullptr, nullptr);
+    CHECK(st4 == BUBBLE_STATUS_OK, "c02 stage4 failed: %d", static_cast<int>(st4));
+    free(guideLuma01);
+
+    int32_t hollowKanjiPx = 0;
+    for (int32_t y = 115; y < 141; ++y) {
+        for (int32_t x = 117; x < 139; ++x) {
+            if (alphaOut[static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x)] < 200u) {
+                ++hollowKanjiPx;
+            }
+        }
+    }
+    CHECK(hollowKanjiPx == 0,
+          "c02/c21: interior 26x30 bold black kanji must have 0 hollow alpha pixels, got %d",
+          hollowKanjiPx);
+
+    // Verify external dark hair overhang at x=46..50 was still shaved cleanly (alpha < 64).
+    int32_t shavedHairPx = 0;
+    for (int32_t y = 118; y < 138; ++y) {
+        for (int32_t x = 45; x < 51; ++x) {
+            if (alphaOut[static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x)] < 64u) {
+                ++shavedHairPx;
+            }
+        }
+    }
+    CHECK(shavedHairPx >= 90,
+          "c02: external dark hair overhang must still shave cleanly, got shaved=%d/120",
+          shavedHairPx);
+
+    free(alphaOut);
+    free(probIn);
+    free(probOut);
+    return true;
+}
+
+// 65. (3A-c41) Conjoined twin-lobe bubble at S=384 with narrow bright open waist & noisy probNeckWall=0.56f
+//     preserves right lobe & text intact (while true high-confidence pNeck=0.90f touching seam still cuts).
+static bool testConjoinedBubbleRightLobePreservedAt384WithoutOvercut() {
+    const int32_t S = 384;
+    const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+
+    TestImage guide;
+    CHECK(guide.init(S, S, 180), "c41 guide init failed");
+    // Left lobe centered at (130, 192), right lobe centered at (254, 192) with a bright open 5px waist channel.
+    guide.ellipse(130, 192, 68, 76, 12, 0);
+    guide.ellipse(254, 192, 68, 76, 12, 0);
+    guide.ellipse(130, 192, 64, 72, 252, 0);
+    guide.ellipse(254, 192, 64, 72, 252, 0);
+    // Open bright diagonal/horizontal connecting corridor across x=184..200, y=189..195 (3~5px diagonal open neck).
+    guide.fillRect(184, 189, 17, 7, 252);
+    // Text inside both left and right lobes.
+    guide.drawText(130, 192, 3, 2, 10, 14, 14, 6, 8);
+    guide.drawText(254, 192, 3, 2, 10, 14, 14, 6, 8);
+
+    float* probIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* neckNoisy = static_cast<float*>(malloc(N * sizeof(float)));
+    float* neckStrong = static_cast<float*>(malloc(N * sizeof(float)));
+    float* probOut = static_cast<float*>(malloc(N * sizeof(float)));
+    CHECK(probIn && neckNoisy && neckStrong && probOut, "c41 alloc failed");
+
+    for (int32_t y = 0; y < S; ++y) {
+        for (int32_t x = 0; x < S; ++x) {
+            const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+            const double d1x = (static_cast<double>(x) - 130.0) / 65.0;
+            const double d1y = (static_cast<double>(y) - 192.0) / 73.0;
+            const double d2x = (static_cast<double>(x) - 254.0) / 65.0;
+            const double d2y = (static_cast<double>(y) - 192.0) / 73.0;
+            const bool inL1 = (d1x * d1x + d1y * d1y <= 1.0);
+            const bool inL2 = (d2x * d2x + d2y * d2y <= 1.0);
+            const bool inWaist = (x >= 184 && x < 201 && y >= 189 && y < 196);
+            probIn[i] = (inL1 || inL2 || inWaist) ? 0.90f : 0.02f;
+            const bool atSeamBand = (x >= 190 && x <= 194 && y >= 160 && y <= 224);
+            neckNoisy[i] = atSeamBand ? 0.56f : 0.02f;
+            neckStrong[i] = atSeamBand ? 0.90f : 0.02f;
+        }
+    }
+
+    // (A) Moderate noisy probNeckWall=0.56f over clean bright open waist -> BOTH lobes preserved!
+    BubbleMaskBoundsC bndOpen{};
+    const BubbleStatusC stOpen = extractTightBubbleBoundsWithBarrierV4(
+        probIn, nullptr, neckNoisy, guide.rgba, guide.stride, S, 0u, 0u,
+        130.0f, 192.0f, 0.45f, 4, 1u, 0, 0, S, S, probOut, nullptr, &bndOpen);
+    CHECK(stOpen == BUBBLE_STATUS_OK, "c41 open conjoined waist failed: %d", static_cast<int>(stOpen));
+    CHECK(bndOpen.maxX >= 310,
+          "c41 conjoined bubble right lobe must stay intact across bright open waist (maxX>=310), got maxX=%d",
+          bndOpen.maxX);
+
+    // (B) True high-confidence touching-pair neck wall (probNeckWall=0.90f) -> cleanly separates left lobe only!
+    BubbleMaskBoundsC bndCut{};
+    const BubbleStatusC stCut = extractTightBubbleBoundsWithBarrierV4(
+        probIn, nullptr, neckStrong, guide.rgba, guide.stride, S, 0u, 0u,
+        130.0f, 192.0f, 0.45f, 4, 1u, 0, 0, S, S, probOut, nullptr, &bndCut);
+    CHECK(stCut == BUBBLE_STATUS_OK, "c41 strong seam cut failed: %d", static_cast<int>(stCut));
+    CHECK(bndCut.maxX <= 202,
+          "c41 true strong probNeckWall=0.90f must still cut right lobe cleanly (maxX<=202), got maxX=%d",
+          bndCut.maxX);
+
+    free(probIn);
+    free(neckNoisy);
+    free(neckStrong);
+    free(probOut);
+    return true;
+}
+
+// 66. (3A-C4/C6) Negative black-hair specular ribbons & scattered woods/twigs on bright sky
+//     are rejected by Stage-1 detectDarkBubbles and detectLocalBubbleRgba Tier-2.
+static bool testNegativeBlackHairAndWoodsRejectedByStage1AndTier2() {
+    // (A) Black hair mass with 5 razor-thin horizontal specular ribbons (aspect ~7.5) and tiny pinpricks
+    //     on white paper -> must produce 0 dark-bubble false positives.
+    TestImage hairImg;
+    CHECK(hairImg.init(640, 800, 248), "C4/C6 hair init failed");
+    hairImg.ellipse(320, 400, 120, 140, 14, 0);
+    // Razor-thin horizontal shine ribbons (aspect 22/3 = 7.33 > 5.5) + tiny 2x2 pinpricks (< 0.8% area).
+    hairImg.fillRect(250, 340, 22, 3, 245);
+    hairImg.fillRect(300, 360, 24, 3, 245);
+    hairImg.fillRect(280, 395, 21, 3, 245);
+    hairImg.fillRect(330, 420, 23, 3, 245);
+    hairImg.fillRect(265, 450, 20, 3, 245);
+    hairImg.fillRect(310, 380, 2, 2, 245);
+    hairImg.fillRect(325, 405, 2, 2, 245);
+    hairImg.fillRect(295, 430, 2, 2, 245);
+
+    BubbleDetectConfigC cfg = bubbleDetectConfigDefault();
+    cfg.scoreThreshold = 0.36f;
+    BubbleCandidateC out[16];
+    int32_t count = 0;
+    CHECK(detectBubblesRgba(hairImg.rgba, hairImg.width, hairImg.height, hairImg.stride,
+                            640.0f, 800.0f, &cfg, out, 16, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "C4/C6 hair detect failed");
+    CHECK(count == 0,
+          "C4/C6 black hair mass with specular shine ribbons must yield 0 bubbles, got %d",
+          count);
+
+    // (B) Scattered woods / twigs / leaves of chaotic sizes around tap on bright sky ->
+    //     detectLocalBubbleRgba(allowFallback=0) must return NOT_FOUND (never trigger Tier-2!).
+    TestImage woodsImg;
+    CHECK(woodsImg.init(640, 800, 248), "C4/C6 woods init failed");
+    // Sparse scattered twigs/specks around (320, 400) with heterogeneous heights & tap outside cluster.
+    woodsImg.fillRect(252, 336, 3, 28, 15);
+    woodsImg.fillRect(274, 342, 4, 4, 15);
+    woodsImg.fillRect(362, 345, 3, 32, 15);
+    woodsImg.fillRect(378, 360, 4, 5, 15);
+    woodsImg.fillRect(256, 444, 5, 4, 15);
+    woodsImg.fillRect(370, 448, 3, 26, 15);
+
+    BubbleLocalConfigC localCfg = bubbleLocalConfigDefault();
+    localCfg.allowFallback = 0u;
+    BubbleCandidateC localCand{};
+    const BubbleStatusC stWoods = detectLocalBubbleRgba(
+        woodsImg.rgba, woodsImg.width, woodsImg.height, woodsImg.stride,
+        640.0f, 800.0f, 320.0f, 400.0f, &localCfg, &localCand, nullptr, nullptr);
+    CHECK(stWoods == BUBBLE_STATUS_NOT_FOUND,
+          "C4/C6 scattered woods/twigs around blank sky tap must return NOT_FOUND, got st=%d (score=%.2f)",
+          static_cast<int>(stWoods), localCand.score);
+
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -6671,6 +6905,9 @@ int main() {
     runTest("wp3_black_surround_bubble_and_bold_internal_glyph_no_pinhole", testWp3BlackSurroundBubbleAndBoldInternalGlyphNoPinhole);
     runTest("v452_non_finite_input_and_mhsa_overflow_propagates_qnan", testV452NonFiniteInputAndMhsaOverflowPropagatesQnan);
     runTest("v452_dot_plane_non_aligned_zero_lsb_parity", testV452DotPlaneNonAlignedZeroLsbParity);
+    runTest("3a_thick_bold_text_polarity_and_interior_alpha_no_hollow_holes", testThickBoldTextPolarityAndInteriorAlphaNoHollowHoles);
+    runTest("3a_conjoined_bubble_right_lobe_preserved_at_384_without_overcut", testConjoinedBubbleRightLobePreservedAt384WithoutOvercut);
+    runTest("3a_negative_black_hair_and_woods_rejected_by_stage1_and_tier2", testNegativeBlackHairAndWoodsRejectedByStage1AndTier2);
     // MUST remain last: shuts down process-global pthread pool permanently.
     runTest("v452_pthread_pool_concurrent_shutdown_reentrant_serial_and_idempotent", testV452PthreadPoolConcurrentShutdownReentrantSerialAndIdempotent);
 

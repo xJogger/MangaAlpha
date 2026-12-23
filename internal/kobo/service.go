@@ -125,7 +125,7 @@ func (s *Service) firstPageHook() func(ctx context.Context, book database.Book, 
 
 const maxCachedComicCoverBytes = 16 << 20
 
-// ReadCachedComicCover reads OEBPS/images/1.jpg from an already-cached
+// ReadCachedComicCover reads OEBPS/images/1.jpg or OEBPS/images/1.png from an already-cached
 // .kepub.epub artifact in kobo-cache without opening the source archive or
 // triggering conversion.
 func (s *Service) ReadCachedComicCover(book database.Book, device database.KoboDevice) ([]byte, bool) {
@@ -142,7 +142,7 @@ func (s *Service) ReadCachedComicCover(book database.Book, device database.KoboD
 	}
 	defer zr.Close()
 	for _, entry := range zr.File {
-		if entry.Name != "OEBPS/images/1.jpg" {
+		if entry.Name != "OEBPS/images/1.jpg" && entry.Name != "OEBPS/images/1.png" {
 			continue
 		}
 		data, err := readEPUBEntry(entry, maxCachedComicCoverBytes)

@@ -28,6 +28,7 @@ import {
     useReaderSettingsStore,
 } from '@/features/reader/stores/ReaderStore.ts';
 import {
+    canUseBubbleMagnifier,
     cancelBubbleDetection,
     detectClickCandidateSync,
     detectForImage,
@@ -35,12 +36,15 @@ import {
     getBubbleDetectorSourceToken,
     getBubbleReadingDirection,
     getCachedBubbles,
+    isMainThreadWasmReady,
     LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE,
     preloadBubbleModelAsset,
     probeLocalBubbleCandidateSync,
+    probeTapCenteredNeuralBubble,
     releaseBubbleWorkerArena,
     renderNaturalStickerForImage,
     setBubbleMagnifierEnabled,
+    warmMainThreadWasm,
     warmUnfilteredImage,
 } from '@/host/BubbleDetectionService.ts';
 import {
@@ -354,7 +358,7 @@ export interface StickerMetrics {
     dpr: number;
 }
 
-function findPageImageAt(clientX: number, clientY: number): HTMLImageElement | null {
+export function findPageImageAt(clientX: number, clientY: number): HTMLImageElement | null {
     if (typeof document === 'undefined') return null;
     const candidates =
         typeof document.elementsFromPoint === 'function'
@@ -362,19 +366,56 @@ function findPageImageAt(clientX: number, clientY: number): HTMLImageElement | n
             : [document.elementFromPoint(clientX, clientY)];
     for (const candidate of candidates) {
         if (!candidate) continue;
-        if (candidate instanceof HTMLImageElement && candidate.dataset.readerPageImage === 'true') {
-            return candidate;
+        const dataset = (candidate as { dataset?: DOMStringMap }).dataset;
+        if (
+            dataset?.readerPageImage === 'true' &&
+            ((typeof HTMLImageElement !== 'undefined' && candidate instanceof HTMLImageElement) ||
+                (candidate as { tagName?: string }).tagName?.toUpperCase() === 'IMG')
+        ) {
+            return candidate as HTMLImageElement;
         }
-        const closest = candidate instanceof Element ? candidate.closest('img[data-reader-page-image="true"]') : null;
-        if (closest instanceof HTMLImageElement) return closest;
+        const closest =
+            typeof (candidate as { closest?: (selector: string) => Element | null }).closest === 'function'
+                ? (candidate as Element).closest('img[data-reader-page-image="true"]')
+                : null;
+        if (closest) return closest as HTMLImageElement;
     }
     return null;
 }
 
-function nearestPageImageFromTarget(target: EventTarget | null): HTMLImageElement | null {
-    if (!(target instanceof Element)) return null;
-    const image = target.closest('img[data-reader-page-image="true"]');
-    return image instanceof HTMLImageElement ? image : null;
+export interface ColdWasmContextMenuProbeDeps {
+    warmWasm: () => Promise<unknown>;
+    isStillValid: () => boolean;
+    probeSync: () => BubbleCandidate | null;
+    openLocal: () => void;
+    displayStyle: 'natural_sticker' | 'classic_card';
+}
+
+/**
+ * Cold-WASM async handoff for desktop right-click (`contextmenu`):
+ * When `mainThreadWasm` has not finished instantiating at the moment the user
+ * right-clicks a page image, warms WASM without swallowing the native context menu
+ * (preserving 4A blank-area pass-through), then re-probes once warm and opens the
+ * local bubble magnifier only if the session is still valid and a genuine bubble
+ * (or neural Stage-3 sticker in `natural_sticker` mode) is found at the click point.
+ */
+export async function runColdWasmContextMenuProbe(
+    deps: ColdWasmContextMenuProbeDeps,
+): Promise<'aborted' | 'opened-sync-hit' | 'attempted-neural' | 'miss'> {
+    const wasm = await deps.warmWasm();
+    if (!wasm || !deps.isStillValid()) {
+        return 'aborted';
+    }
+    const syncHit = deps.probeSync();
+    if (syncHit) {
+        deps.openLocal();
+        return 'opened-sync-hit';
+    }
+    if (deps.displayStyle === 'natural_sticker') {
+        deps.openLocal();
+        return 'attempted-neural';
+    }
+    return 'miss';
 }
 
 function isVisibleImage(img: HTMLImageElement): boolean {
@@ -1110,7 +1151,7 @@ export const ReaderBubbleMagnifier = ({
             const allowFallback = options?.allowFallback === true;
             const reqId = ++localReqSeqRef.current;
             const startToken = getBubbleDetectorSourceToken(img);
-            const bubble = await detectLocalForImage(img, clientX, clientY, {
+            let bubble = await detectLocalForImage(img, clientX, clientY, {
                 priority: 'high',
                 readingDirection: getBubbleReadingDirection(directionRef.current),
                 allowFallback,
@@ -1120,6 +1161,13 @@ export const ReaderBubbleMagnifier = ({
                 (!allowFallback &&
                     (!Number.isFinite(bubble.score) || bubble.score <= LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE))
             ) {
+                if (!allowFallback && settingsRef.current.displayStyle === 'natural_sticker') {
+                    bubble = await probeTapCenteredNeuralBubble(img, clientX, clientY);
+                } else {
+                    return;
+                }
+            }
+            if (!bubble) {
                 return;
             }
             if (
@@ -1322,10 +1370,17 @@ export const ReaderBubbleMagnifier = ({
                 suppressBubbleSwipeFor(900);
             }
         };
+        const handlePointerDown = (event: PointerEvent) => {
+            if (!settingsRef.current.enabled || isMainThreadWasmReady()) return;
+            if (event.button === 2 || event.pointerType === 'touch') {
+                void warmMainThreadWasm();
+            }
+        };
         const handleContextMenu = (event: MouseEvent) => {
             if (!settingsRef.current.enabled || overlayVisibleRef.current || hasBlockingModal()) return;
-            const img = nearestPageImageFromTarget(event.target);
+            const img = findPageImageAt(event.clientX, event.clientY);
             if (!img) return;
+            const wasmCold = !isMainThreadWasmReady() && !getCachedBubbles(img);
             const hit =
                 openRef.current ||
                 Boolean(
@@ -1337,6 +1392,39 @@ export const ReaderBubbleMagnifier = ({
                         { displayStyle: settingsRef.current.displayStyle },
                     ),
                 );
+            if (!hit && wasmCold && !openRef.current && canUseBubbleMagnifier()) {
+                const reqId = ++localReqSeqRef.current;
+                const startToken = getBubbleDetectorSourceToken(img);
+                const clickX = event.clientX;
+                const clickY = event.clientY;
+                void runColdWasmContextMenuProbe({
+                    warmWasm: warmMainThreadWasm,
+                    isStillValid: () =>
+                        !openRef.current &&
+                        shouldCommitLocalPopup({
+                            reqId,
+                            currentReqSeq: localReqSeqRef.current,
+                            enabled: settingsRef.current.enabled,
+                            overlayVisible: overlayVisibleRef.current,
+                            blockingModal: hasBlockingModal(),
+                            imgConnected: img.isConnected,
+                            startToken,
+                            currentToken: getBubbleDetectorSourceToken(img),
+                        }),
+                    probeSync: () =>
+                        probeLocalBubbleCandidateSync(
+                            img,
+                            clickX,
+                            clickY,
+                            getBubbleReadingDirection(directionRef.current),
+                            { displayStyle: settingsRef.current.displayStyle },
+                        ),
+                    openLocal: () => {
+                        void openLocalAt(clickX, clickY, { allowFallback: false });
+                    },
+                    displayStyle: settingsRef.current.displayStyle,
+                });
+            }
             if (!hit) return;
             event.preventDefault();
             event.stopPropagation();
@@ -1346,6 +1434,7 @@ export const ReaderBubbleMagnifier = ({
             }
         };
 
+        element.addEventListener('pointerdown', handlePointerDown, { passive: true });
         element.addEventListener('touchstart', handleTouchStart, { passive: true });
         element.addEventListener('touchmove', handleTouchMove, { passive: true });
         element.addEventListener('touchend', handleTouchEnd, { passive: true });
@@ -1353,6 +1442,7 @@ export const ReaderBubbleMagnifier = ({
         element.addEventListener('contextmenu', handleContextMenu);
         return () => {
             clear();
+            element.removeEventListener('pointerdown', handlePointerDown);
             element.removeEventListener('touchstart', handleTouchStart);
             element.removeEventListener('touchmove', handleTouchMove);
             element.removeEventListener('touchend', handleTouchEnd);
@@ -1617,7 +1707,7 @@ export const ReaderBubbleMagnifier = ({
         let timer: ReturnType<typeof setTimeout> | undefined;
         const handleMove = (event: PointerEvent) => {
             if (openRef.current) return;
-            const img = nearestPageImageFromTarget(event.target);
+            const img = findPageImageAt(event.clientX, event.clientY);
             if (!img) {
                 setHovered(null);
                 return;

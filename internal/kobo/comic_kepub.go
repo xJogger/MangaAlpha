@@ -12,7 +12,7 @@ import (
 	"image"
 	_ "image/gif"
 	"image/jpeg"
-	_ "image/png"
+	"image/png"
 	"io"
 	"strings"
 	"time"
@@ -96,6 +96,7 @@ func convertComicToKepubWithFirstPage(ctx context.Context, dst io.Writer, meta C
 	if strings.EqualFold(device.ReadingDirection, "LTR") {
 		direction = "ltr"
 	}
+	usePNG := comicUsesPNG(model, device)
 	zw := zip.NewWriter(dst)
 	if err := writeMimetype(zw); err != nil {
 		return err
@@ -126,7 +127,10 @@ func convertComicToKepubWithFirstPage(ctx context.Context, dst io.Writer, meta C
 		}
 		bounds := src.Bounds()
 		if device.CropMargins {
-			bounds = cropComicMargins(src)
+			bounds, err = cropComicMarginsCtx(ctx, src, bounds)
+			if err != nil {
+				return err
+			}
 		}
 		parts := comicParts(bounds, device.SpreadMode, direction)
 		if captureFirstPage && sourcePage == 1 && len(firstPageBytes) == 0 &&
@@ -142,16 +146,22 @@ func convertComicToKepubWithFirstPage(ctx context.Context, dst io.Writer, meta C
 				return err
 			}
 			if device.CropMargins && len(parts) > 1 {
-				part.bounds = cropComicMargins(comicPartImage{Image: src, bounds: part.bounds})
+				part.bounds, err = cropComicMarginsCtx(ctx, src, part.bounds)
+				if err != nil {
+					return err
+				}
 			}
-			img := processComicImage(src, part, model, device)
-			pageMap = append(pageMap, sourcePage)
-			wantJPEG := captureFirstPage && len(pageMap) == 1 && len(firstPageBytes) == 0
-			encoded, err := writeComicPage(zw, len(pageMap), img, direction, wantJPEG)
+			img, err := processComicImageCtx(ctx, src, part, model, device)
 			if err != nil {
 				return err
 			}
-			if wantJPEG && len(encoded) > 0 && len(encoded) <= maxCapturedFirstPageBytes {
+			pageMap = append(pageMap, sourcePage)
+			wantCapture := captureFirstPage && len(pageMap) == 1 && len(firstPageBytes) == 0
+			encoded, err := writeComicPage(zw, len(pageMap), img, direction, usePNG, wantCapture)
+			if err != nil {
+				return err
+			}
+			if wantCapture && len(encoded) > 0 && len(encoded) <= maxCapturedFirstPageBytes {
 				firstPageBytes = encoded
 			}
 		}
@@ -175,7 +185,7 @@ func convertComicToKepubWithFirstPage(ctx context.Context, dst io.Writer, meta C
 			return err
 		}
 	}
-	if err := writeComicPackage(zw, meta, len(pageMap), direction); err != nil {
+	if err := writeComicPackage(zw, meta, len(pageMap), direction, usePNG); err != nil {
 		return err
 	}
 	if err := zw.Close(); err != nil {
@@ -212,15 +222,25 @@ func decodeComicPage(page archive.ConversionPage) (image.Image, error) {
 	return img, nil
 }
 
-func writeComicPage(zw *zip.Writer, number int, img image.Image, direction string, captureJPEG bool) ([]byte, error) {
-	w, err := zw.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("OEBPS/images/%d.jpg", number), Method: zip.Store})
+func writeComicPage(zw *zip.Writer, number int, img image.Image, direction string, usePNG, captureEncoded bool) ([]byte, error) {
+	ext := "jpg"
+	if usePNG {
+		ext = "png"
+	}
+	w, err := zw.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("OEBPS/images/%d.%s", number, ext), Method: zip.Store})
 	if err != nil {
 		return nil, err
 	}
+	encodeImg := func(dst io.Writer) error {
+		if usePNG {
+			return (&png.Encoder{CompressionLevel: png.DefaultCompression}).Encode(dst, img)
+		}
+		return jpeg.Encode(dst, img, &jpeg.Options{Quality: 82})
+	}
 	var captured []byte
-	if captureJPEG {
+	if captureEncoded {
 		var buf bytes.Buffer
-		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 82}); err != nil {
+		if err := encodeImg(&buf); err != nil {
 			return nil, err
 		}
 		captured = buf.Bytes()
@@ -228,18 +248,18 @@ func writeComicPage(zw *zip.Writer, number int, img image.Image, direction strin
 			return nil, err
 		}
 	} else {
-		if err := jpeg.Encode(w, img, &jpeg.Options{Quality: 82}); err != nil {
+		if err := encodeImg(w); err != nil {
 			return nil, err
 		}
 	}
 	width, height := img.Bounds().Dx(), img.Bounds().Dy()
 	xhtml := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml" dir="%s"><head><title>%d</title><meta name="viewport" content="width=%d, height=%d"/><style>@page{margin:0}html,body{margin:0;padding:0;width:100%%;height:100%%;text-align:center}img{display:block;margin:0 auto}</style></head><body><div id="book-columns"><div id="book-inner"><span class="koboSpan" id="kobo.1.1"><img src="images/%d.jpg" width="%d" height="%d" alt="Page %d"/></span></div></div></body></html>`,
-		direction, number, width, height, number, width, height, number)
+<html xmlns="http://www.w3.org/1999/xhtml" dir="%s"><head><title>%d</title><meta name="viewport" content="width=%d, height=%d"/><style>@page{margin:0}html,body{margin:0;padding:0;width:100%%;height:100%%;text-align:center}img{display:block;margin:0 auto}</style></head><body><div id="book-columns"><div id="book-inner"><span class="koboSpan" id="kobo.1.1"><img src="images/%d.%s" width="%d" height="%d" alt="Page %d"/></span></div></div></body></html>`,
+		direction, number, width, height, number, ext, width, height, number)
 	return captured, writeEPUBEntry(zw, fmt.Sprintf("OEBPS/page-%d.xhtml", number), xhtml)
 }
 
-func writeComicPackage(zw *zip.Writer, meta ComicMeta, count int, direction string) error {
+func writeComicPackage(zw *zip.Writer, meta ComicMeta, count int, direction string, usePNG bool) error {
 	if meta.Language == "" {
 		meta.Language = "und"
 	}
@@ -253,6 +273,10 @@ func writeComicPackage(zw *zip.Writer, meta ComicMeta, count int, direction stri
 	if id == "" {
 		id = title
 	}
+	ext, mediaType := "jpg", "image/jpeg"
+	if usePNG {
+		ext, mediaType = "png", "image/png"
+	}
 	var manifest, spine strings.Builder
 	if meta.Author != "" {
 		fmt.Fprintf(&manifest, "<dc:creator>%s</dc:creator>", xmlText(meta.Author))
@@ -265,7 +289,7 @@ func writeComicPackage(zw *zip.Writer, meta ComicMeta, count int, direction stri
 		if n == 1 {
 			cover = ` properties="cover-image"`
 		}
-		fmt.Fprintf(&manifest, `<item id="image%d" href="images/%d.jpg" media-type="image/jpeg"%s/><item id="page%d" href="page-%d.xhtml" media-type="application/xhtml+xml"/>`, n, n, cover, n, n)
+		fmt.Fprintf(&manifest, `<item id="image%d" href="images/%d.%s" media-type="%s"%s/><item id="page%d" href="page-%d.xhtml" media-type="application/xhtml+xml"/>`, n, n, ext, mediaType, cover, n, n)
 		fmt.Fprintf(&spine, `<itemref idref="page%d"/>`, n)
 	}
 	opf := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>

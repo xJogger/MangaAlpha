@@ -2387,9 +2387,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             pendingUnlock == null && sheet == null && pageActionsTarget == null && !pageJumpOpen && !closing
         ) {
             val bubbleOpen = bubbleController?.isOpen == true
+            val activeMode = viewerSpec?.effectiveMode ?: effectiveMode
             val forward = readerKeyDirection(
                 event.keyCode,
-                effectiveMode,
+                activeMode,
                 einkMode,
                 snapshot.volumeKeys || bubbleOpen,
                 snapshot.invertVolumeKeys,

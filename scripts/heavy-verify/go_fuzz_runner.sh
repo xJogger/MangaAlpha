@@ -156,7 +156,8 @@ targets_for_package() {
       printf '%s\n' \
         "./internal/kobo:FuzzKoboSyncTokenAndRoutes" \
         "./internal/kobo:FuzzKoboShortAliasAndDeviceProfile" \
-        "./internal/kobo:FuzzKoboUploadPathGuard"
+        "./internal/kobo:FuzzKoboUploadPathGuard" \
+        "./internal/einkimg:FuzzEinkOffloadPipeline"
       ;;
     cd2watch)
       printf '%s\n' \

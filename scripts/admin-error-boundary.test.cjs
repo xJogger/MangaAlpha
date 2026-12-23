@@ -632,7 +632,7 @@ test('renderAdminUsers wraps post-write refreshes in runAdminSubRender into toas
 
 test('Bangumi OAuth postMessage callback wraps renderAdminBangumi in runAdminSubRender into toast without unhandled rejections', async () => {
   const adminSlice = extractSlice('  async function renderAdmin()', '  function paintAdminUpdateBanner(');
-  const oauthMsgSlice = extractSlice("  window.addEventListener('message', (event) => {", '  // --- Admin Multi-User Management Tab ---');
+  const oauthMsgSlice = extractSlice("  window.addEventListener('message', (event) => {", '  const coverRetryDelays');
 
   const toasts = [];
   const unhandled = [];

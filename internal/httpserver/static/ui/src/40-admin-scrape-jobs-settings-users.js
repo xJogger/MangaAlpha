@@ -1,3 +1,596 @@
+  // --- Admin Bangumi Scraper Center ---
+
+  const DEFAULT_RECOMMENDED_META_REPO_URL = 'https://raw.githubusercontent.com/BlackMuseCode/mangaalpha-metadata-repo/main/repo.json';
+
+  function extSafeHttpURL(raw) {
+    const val = String(raw || '').trim();
+    if (!/^https?:\/\/\S+$/i.test(val)) return '';
+    return val;
+  }
+
+  function extSourceKindMeta(kind) {
+    switch (kind) {
+      case 'offline_sqlite': return { label: '离线图库', cls: 'badge-accent' };
+      case 'tag_dictionary': return { label: '标签词典', cls: 'badge-success' };
+      case 'mapping_pack': return { label: '映射包', cls: 'badge-warn' };
+      case 'bangumi_archive': return { label: 'Bangumi 源', cls: 'badge-bgm' };
+      default: return { label: kind || '扩展源', cls: '' };
+    }
+  }
+
+  const EXT_LOCAL_WAL_HINT = '若挂载 Komga database.sqlite，请先停止 Komga 或执行 WAL Checkpoint，勿遗漏 -wal';
+
+  function extSchemaFormatMeta(src) {
+    const raw = String((src && (src.schemaFormat || src.schemaType)) || '').trim();
+    const key = raw.toLowerCase();
+    switch (key) {
+      case 'komga_sqlite_v1':
+        return { label: 'Komga DB', cls: 'badge-accent', raw };
+      case 'mangaalpha_meta_v2':
+        return { label: '开放规范 v2', cls: 'badge-accent', raw };
+      case 'mangaalpha_meta_v1':
+        return { label: '开放规范 v1', cls: '', raw };
+      case 'gallery_v1':
+        return { label: '图库 v1', cls: '', raw };
+      case 'tag_translation_text_v1':
+        return { label: '词典 v1', cls: '', raw };
+      case 'mangaalpha_mapping_v1':
+        return { label: '映射 v1', cls: '', raw };
+      default:
+        return { label: raw, cls: '', raw };
+    }
+  }
+
+  function extWalWarningHTML(src) {
+    if (!src || !src.walWarning) return '';
+    const bytesText = Number(src.walWarningBytes || 0) > 0 ? `（${fmtBytes(src.walWarningBytes)}）` : '';
+    const msg = src.walWarningMessage || '检测到同目录存在未 Checkpoint 的 -wal 日志，可能缺少最新增量数据；请先停止 Komga 或执行 Checkpoint 后再同步';
+    return `<div class="extmeta-wal-warning" role="alert"><strong>⚠ 未 Checkpoint 的 -wal 日志告警${bytesText}：</strong><span>${esc(msg)}</span></div>`;
+  }
+
+  function extUploadPaneHTML(prefix) {
+    return `
+      <div class="extmeta-upload-notice">
+        <strong>大文件与反向代理提示：</strong>超过 20 MiB 的文件将自动按 20 MiB 分片流式上传（兼容 Cloudflare 及常见反向代理 <code>client_max_body_size</code> 限制，单分片支持失败自动重试）；若服务端与离线库位于同一主机，也可切换至「本机路径 / 远程 URL」直接挂载 (<code>localPath</code>)。
+      </div>
+      <div class="field" style="margin-bottom:0">
+        <label for="${esc(prefix)}-upload-file">选择离线包或数据库文件（支持 <code>.sqlite</code> / <code>.sqlite3</code> / <code>.db</code> / <code>.zip</code> / <code>.gz</code> / <code>.zst</code>）</label>
+        <input type="file" id="${esc(prefix)}-upload-file" accept=".sqlite,.sqlite3,.db,.zip,.gz,.gzip,.zst,.zstd">
+        <div class="extmeta-file-meta" id="${esc(prefix)}-upload-file-meta">支持流式直传与自动格式探测（<code>komga_sqlite_v1</code> / 开放规范 v1 &amp; v2 / <code>gallery_v1</code>）。</div>
+      </div>
+      <div class="extmeta-upload-progress" id="${esc(prefix)}-upload-progress-wrap" style="display:none">
+        <div style="font-size:12px;color:var(--accent);margin-bottom:5px" id="${esc(prefix)}-upload-status">正在准备上传…</div>
+        <div class="progress-track"><span id="${esc(prefix)}-upload-bar" style="width:0%"></span></div>
+      </div>
+    `;
+  }
+
+  function buildExtUploadCompletePayload(orderedFields) {
+    const payload = {};
+    (orderedFields || []).forEach(([k, v]) => {
+      if (v == null) return;
+      if (k === 'enabled' || k === 'importCovers') {
+        if (typeof v === 'boolean') {
+          payload[k] = v;
+        } else {
+          const lower = String(v).trim().toLowerCase();
+          if (lower === 'true') payload[k] = true;
+          else if (lower === 'false') payload[k] = false;
+        }
+        return;
+      }
+      if (typeof v === 'boolean') {
+        payload[k] = v;
+        return;
+      }
+      const str = String(v);
+      if (k === 'tagDictSourceId' || str !== '') {
+        payload[k] = str;
+      }
+    });
+    return payload;
+  }
+
+  function bindExtUploadPane({ prefix, uploadBtnId, getOrderedFields, onSuccess }) {
+    const fileInput = document.getElementById(`${prefix}-upload-file`);
+    const fileMeta = document.getElementById(`${prefix}-upload-file-meta`);
+    const progWrap = document.getElementById(`${prefix}-upload-progress-wrap`);
+    const progBar = document.getElementById(`${prefix}-upload-bar`);
+    const progStatus = document.getElementById(`${prefix}-upload-status`);
+    const uploadBtn = document.getElementById(uploadBtnId);
+
+    if (fileInput && fileMeta) {
+      fileInput.onchange = () => {
+        const file = fileInput.files && fileInput.files[0];
+        fileMeta.textContent = file
+          ? `已选择：${file.name}（${fmtBytes(file.size || 0)}）`
+          : '支持流式直传与自动格式探测（komga_sqlite_v1 / 开放规范 v1 & v2 / gallery_v1）。';
+      };
+    }
+
+    if (uploadBtn) {
+      uploadBtn.onclick = async () => {
+        if (uploadBtn.disabled) return;
+        const file = fileInput && fileInput.files && fileInput.files[0];
+        if (!file) {
+          toast('请先选择要上传的 SQLite 或离线压缩包文件', 'error');
+          return;
+        }
+        const orderedFields = typeof getOrderedFields === 'function' ? getOrderedFields(file) : [];
+        const useChunked = Number(file.size || 0) > CHUNKED_UPLOAD_THRESHOLD;
+
+        uploadBtn.disabled = true;
+        if (progWrap) progWrap.style.display = '';
+        if (progBar) progBar.style.width = '0%';
+        if (progStatus) progStatus.textContent = `准备上传 ${file.name}…`;
+
+        try {
+          let res;
+          if (useChunked) {
+            res = await uploadFileInChunks({
+              baseURL: '/admin/api/metadata/sources/upload',
+              file,
+              completeBody: buildExtUploadCompletePayload(orderedFields),
+              isCurrent: () => Boolean(uploadBtn && uploadBtn.isConnected),
+              onProgress: ({ loaded, total, pct, partIndex, totalParts }) => {
+                if (!uploadBtn.isConnected) return;
+                if (progBar) progBar.style.width = `${pct}%`;
+                if (progStatus) {
+                  const partSuffix = totalParts > 1 ? ` · 分片 ${partIndex + 1}/${totalParts}` : '';
+                  progStatus.textContent = `正在分片上传：${pct}%（${fmtBytes(loaded)} / ${fmtBytes(total)}${partSuffix}）`;
+                }
+              },
+              onCompleting: () => {
+                if (!uploadBtn.isConnected) return;
+                if (progBar) progBar.style.width = '100%';
+                if (progStatus) progStatus.textContent = '已上传 100%，服务端正在合并校验并建立索引…';
+              },
+            });
+          } else {
+            const fd = new FormData();
+            orderedFields.forEach(([k, v]) => {
+              if (v != null && (k === 'tagDictSourceId' || String(v) !== '')) {
+                fd.append(k, String(v));
+              }
+            });
+            // Append file part last so the backend can stream directly without temp spill.
+            fd.append('file', file);
+            res = await xhrUploadFormData('/admin/api/metadata/sources/upload', fd, {
+              onProgress: ({ loaded, total, computable, pct }) => {
+                if (progBar) progBar.style.width = `${computable ? pct : 35}%`;
+                if (progStatus) {
+                  if (computable && loaded >= total) {
+                    progStatus.textContent = `已上传 100%（${fmtBytes(total)}），服务端正在探测格式并建立索引…`;
+                  } else if (computable) {
+                    progStatus.textContent = `正在上传：${pct}%（${fmtBytes(loaded)} / ${fmtBytes(total)}）`;
+                  } else {
+                    progStatus.textContent = `正在上传：${fmtBytes(loaded)}…`;
+                  }
+                }
+              },
+            });
+          }
+          if (!uploadBtn.isConnected) return;
+          const sf = extSchemaFormatMeta(res);
+          toast(`离线数据源已上传并导入${sf.label ? ` (${sf.label})` : ''}`);
+          closeModal();
+          if (onSuccess) onSuccess(res);
+        } catch (err) {
+          if (err && err.name === 'AbortError') return;
+          if (uploadBtn.isConnected) uploadBtn.disabled = false;
+          if (progStatus) progStatus.textContent = `上传失败：${err.message}`;
+          toast(err.message, 'error');
+        }
+      };
+    }
+  }
+
+  function extTagDisplayModeLabel(mode) {
+    switch ((mode || 'zh').toLowerCase()) {
+      case 'bilingual': return '中英双语';
+      case 'raw': return '原始标签';
+      default: return '仅中文';
+    }
+  }
+
+  const EXT_GALLERY_TITLE_MODES = {
+    zh_clean: ['中文精简优先', '中文精简优先（保护本地中文）'],
+    jpn_raw: ['优先日文/副标题原文', '优先日文/副标题原文 (title_jpn)'],
+    en_raw: ['优先英文/主标题原文', '优先英文/主标题原文 (title)'],
+  };
+
+  function extGalleryTitleField(prefix, value) {
+    return `<div class="field" id="${prefix}-title-mode-field">
+      <label for="${prefix}-title-mode">标题展示策略</label>
+      <select id="${prefix}-title-mode">
+        ${Object.entries(EXT_GALLERY_TITLE_MODES).map(([mode, [, label]]) =>
+          `<option value="${mode}" ${(value || 'zh_clean') === mode ? 'selected' : ''}>${esc(label)}</option>`).join('')}
+      </select>
+    </div>`;
+  }
+
+  function extGalleryDictionaryStatus(dict, syncing) {
+    if (syncing) return '词典更新中';
+    if (dict?.ready) {
+      return `${dict.enabled ? '词典已就绪' : '词典已停用'} · 上次更新 ${fmtTime(dict.lastUpdatedAt)}`;
+    }
+    return dict?.lastError ? '词典未就绪（可重试下载或本地上传）' : '词典待下载（也可本地上传）';
+  }
+
+  function extAutoUpdateLabel(mode) {
+    switch ((mode || 'manual').toLowerCase()) {
+      case 'weekly': return '每周自动';
+      case 'monthly': return '每月自动';
+      default: return '手动更新';
+    }
+  }
+
+  function extNormalizeChain(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    raw.forEach((item) => {
+      const id = typeof item === 'string' ? item.trim() : String((item && item.sourceId) || '').trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    });
+    return out;
+  }
+
+  function extDeriveRepoPRURL(recommendedRepoUrl) {
+    const raw = String(recommendedRepoUrl || '').trim();
+    const m = raw.match(/^https?:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\//i);
+    if (m) return `https://github.com/${m[1]}/${m[2]}`;
+    return 'https://github.com/BlackMuseCode/mangaalpha-metadata-repo';
+  }
+
+  function extTriggerBlobDownload(filename, content) {
+    if (typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      return false;
+    }
+    const blob = content instanceof Blob ? content : new Blob([String(content || '')], { type: 'application/x-ndjson;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 1500);
+    return true;
+  }
+
+  function extOnlineApiDetailsHTML({ detailsId, inputId, value = '', open = false, includeToggle = false, enabled = false, marginBottom = '0' }) {
+    return `
+        <details id="${esc(detailsId)}" style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;background:var(--bg-input);margin-bottom:${esc(marginBottom)}"${open ? ' open' : ''}>
+          <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-secondary)">高级选项（可选：自定义在线 API）</summary>
+          <div class="field-hint" style="margin-top:8px;margin-bottom:10px">高级可选：仅用于接入自建或第三方兼容 GET ?q= 协议的查询服务；日常离线图库刮削与封面加载无需填写。</div>
+          <div class="field" style="${includeToggle ? '' : 'margin-bottom:0'}">
+            <label for="${esc(inputId)}">在线 API 补全地址（可选${includeToggle ? '，受防封限速与熔断器保护' : ''}）</label>
+            <input type="url" id="${esc(inputId)}" value="${esc(value)}" placeholder="https://api.example.invalid/...">
+          </div>
+          ${includeToggle ? `
+          <div class="field" style="margin-bottom:0">
+            <label class="check-row">
+              <input type="checkbox" id="ems-online-enabled" ${enabled ? 'checked' : ''}>
+              <span>允许在显式开启在线补全时使用该源的在线 API</span>
+            </label>
+          </div>` : ''}
+        </details>`;
+  }
+
+  function openExtMetaSourceModal(src, tagDictSources, onSaved) {
+    const dicts = (tagDictSources || []).slice();
+    if (src.tagDictSourceId && !dicts.some((d) => d.id === src.tagDictSourceId)) {
+      dicts.push({ id: src.tagDictSourceId, name: src.tagDictSourceId });
+    }
+    const kindInfo = extSourceKindMeta(src.kind);
+    const schemaInfo = extSchemaFormatMeta(src);
+    const isOfflineSQLite = src.kind === 'offline_sqlite';
+    const isGallery = schemaInfo.raw === 'gallery_v1' && Boolean(src.titleMode);
+    const dict = dicts.find((item) => item.id === src.tagDictSourceId);
+    const isRepoSource = Boolean(src.repoId);
+    const hasOnlineConfig = Boolean((src.onlineApiUrl && String(src.onlineApiUrl).trim()) || src.onlineEnabled);
+    openModal({
+      title: `配置数据源 · ${src.name}`,
+      maxWidth: '580px',
+      bodyHTML: `
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px">
+          <span class="badge ${kindInfo.cls}">${esc(kindInfo.label)}</span>
+          ${schemaInfo.label ? `<span class="badge ${schemaInfo.cls}" title="${esc(schemaInfo.raw)}">${esc(schemaInfo.label)}</span>` : ''}
+          <span class="badge">${src.ready ? '已就绪' : '尚未就绪'}</span>
+        </div>
+        ${extWalWarningHTML(src)}
+        ${isOfflineSQLite ? `
+        <div class="segmented extmeta-modal-tabs" role="tablist">
+          <button type="button" data-ems-tab="path" class="active">本机路径 / 远程 URL</button>
+          <button type="button" data-ems-tab="upload">Web 流式上传更新</button>
+        </div>` : ''}
+        <div class="field">
+          <label class="check-row">
+            <input type="checkbox" id="ems-enabled" ${src.enabled ? 'checked' : ''}>
+            <span>启用此数据源</span>
+          </label>
+        </div>
+        <div id="ems-pane-path">
+          <div class="field">
+            <label for="ems-download-url">离线包下载地址 (Download URL)</label>
+            <input type="url" id="ems-download-url" value="${esc(src.downloadUrl || '')}" placeholder="https://... (.sqlite / .zst / .gz / .zip / .ndjson.gz)">
+          </div>
+          <div class="field">
+            <label for="ems-local-path">服务器本地文件路径（可选，留空由同步下载管理）</label>
+            <input type="text" id="ems-local-path" value="${esc(src.localPath || '')}" placeholder="/data/metadata/custom.sqlite">
+            <div class="field-hint extmeta-local-wal-hint">${EXT_LOCAL_WAL_HINT}</div>
+          </div>
+        </div>
+        ${isOfflineSQLite ? `
+        <div id="ems-pane-upload" style="display:none;margin-bottom:14px">
+          ${isRepoSource ? '<p class="field-hint">此源由仓库订阅管理。覆盖上传保留名称、说明、下载地址、启用状态、关联标签词典、标签展示模式及自动更新频率。可在「本机路径 / 远程 URL」标签保存可编辑的设置。</p>' : ''}
+          ${extUploadPaneHTML('ems')}
+        </div>` : ''}
+        <div class="grid-2">
+          ${isGallery ? extGalleryTitleField('ems', src.titleMode) : `<div class="field">
+            <label for="ems-tag-dict">关联标签词典</label>
+            <select id="ems-tag-dict">
+              <option value="">不使用翻译词典</option>
+              ${dicts.map((d) => `<option value="${esc(d.id)}" ${src.tagDictSourceId === d.id ? 'selected' : ''}>${esc(d.name)}${d.ready === false ? ' (未就绪)' : ''}</option>`).join('')}
+            </select>
+          </div>`}
+          <div class="field">
+            <label for="ems-tag-mode">标签翻译模式</label>
+            <select id="ems-tag-mode">
+              <option value="zh" ${(src.tagDisplayMode || 'zh') === 'zh' ? 'selected' : ''}>中文标签（默认）</option>
+              <option value="bilingual" ${src.tagDisplayMode === 'bilingual' ? 'selected' : ''}>中英双语标签</option>
+              <option value="raw" ${src.tagDisplayMode === 'raw' ? 'selected' : ''}>英文原始标签（不翻译）</option>
+            </select>
+          </div>
+        </div>
+        ${isGallery ? `
+        <div class="field">
+          <label for="ems-dict-file">附属中文标签词典</label>
+          <div class="field-hint" id="ems-dict-status" data-gallery-source="${esc(src.id)}" aria-live="polite">${esc(extGalleryDictionaryStatus(dict))}</div>
+          <input id="ems-dict-file" type="file" accept=".json,.json.gz">
+          <div class="inline-action-bar">
+            <button type="button" class="btn btn-sm" id="ems-dict-sync">单独更新词典（1.3 MB）</button>
+            <button type="button" class="btn btn-sm" id="ems-dict-upload">上传本地词典文件</button>
+          </div>
+        </div>
+        <div class="field">
+          <button type="button" class="btn btn-sm" id="ems-refresh-titles" ${src.ready ? '' : 'disabled'}>按当前策略刷新已匹配标题</button>
+        </div>` : ''}
+        <div class="field">
+          <label for="ems-auto-update">自动检查更新频率</label>
+          <select id="ems-auto-update">
+            <option value="manual" ${(src.autoUpdate || 'manual') === 'manual' ? 'selected' : ''}>手动更新 (manual)</option>
+            <option value="weekly" ${src.autoUpdate === 'weekly' ? 'selected' : ''}>每周自动更新 (weekly)</option>
+            <option value="monthly" ${src.autoUpdate === 'monthly' ? 'selected' : ''}>每月自动更新 (monthly)</option>
+          </select>
+        </div>
+        ${isOfflineSQLite ? `
+        <div class="field" id="ems-import-covers-wrap">
+          <label class="check-row">
+            <input type="checkbox" id="ems-import-covers" ${src.importCovers || src.importCoversAuto ? 'checked' : ''}>
+            <span>匹配时同时导入内嵌封面到本地</span>
+          </label>
+          <div class="field-hint">开启后将命中作品的内嵌封面复制到本地缓存，后续删除或替换源库不影响已导入封面。</div>
+          ${src.importCoversAuto ? '<div class="field-hint">自动探测时，Komga 数据库默认导入封面。</div>' : ''}
+        </div>` : ''}
+        <div id="ems-online-wrap">
+          ${extOnlineApiDetailsHTML({
+            detailsId: 'ems-online-details',
+            inputId: 'ems-online-url',
+            value: src.onlineApiUrl || '',
+            open: hasOnlineConfig,
+            includeToggle: true,
+            enabled: Boolean(src.onlineEnabled),
+          })}
+        </div>
+      `,
+      footHTML: `
+        <button type="button" class="btn btn-primary" id="ems-save-btn">保存配置</button>
+        ${isOfflineSQLite ? `<button type="button" class="btn btn-primary" id="ems-upload-btn" style="display:none">开始流式上传更新</button>` : ''}
+      `,
+      onMount: () => {
+        const importCovers = document.getElementById('ems-import-covers');
+        let importCoversAuto = Boolean(src.importCoversAuto);
+        if (importCovers) {
+          importCovers.indeterminate = importCoversAuto;
+          importCovers.onchange = () => { importCoversAuto = false; };
+        }
+        if (isGallery) {
+          const base = `/admin/api/metadata/sources/${encodeURIComponent(src.id)}`;
+          const dictStatus = document.getElementById('ems-dict-status');
+          const run = (id, action) => {
+            const btn = document.getElementById(id);
+            btn.onclick = async () => {
+              btn.disabled = true;
+              try {
+                await action();
+              } catch (err) {
+                toast(err.message, 'error');
+              } finally {
+                if (btn.isConnected) btn.disabled = false;
+              }
+            };
+          };
+          run('ems-dict-sync', async () => {
+            if (await startOfflineDownload(`${base}/tag-dict/sync`, { force: false })) {
+              dictStatus.textContent = '词典更新中';
+              toast('已开始更新标签词典');
+              if (onSaved) onSaved();
+            }
+          });
+          run('ems-dict-upload', async () => {
+            const file = document.getElementById('ems-dict-file').files[0];
+            if (!file) {
+              toast('请选择 .json 或 .json.gz 词典文件', 'error');
+              return;
+            }
+            const form = new FormData();
+            form.append('file', file);
+            const upload = await api(`${base}/tag-dict/upload`, { method: 'POST', body: form });
+            dictStatus.textContent = extGalleryDictionaryStatus(upload);
+            toast('词典已上传并生效');
+            if (onSaved) onSaved();
+          });
+          run('ems-refresh-titles', async () => {
+            const result = await api(`${base}/refresh-titles`, { method: 'POST' });
+            toast(`已更新 ${Number(result.updated || 0).toLocaleString()} 个系列的标题字段`);
+            if (onSaved) onSaved();
+          });
+        }
+        if (isOfflineSQLite) {
+          const panePath = document.getElementById('ems-pane-path');
+          const paneUpload = document.getElementById('ems-pane-upload');
+          const onlineWrap = document.getElementById('ems-online-wrap');
+          const saveBtn = document.getElementById('ems-save-btn');
+          const uploadBtn = document.getElementById('ems-upload-btn');
+          const configInputs = ['enabled', 'tag-dict', 'tag-mode', 'auto-update']
+            .map((suffix) => document.getElementById('ems-' + suffix));
+          document.querySelectorAll('button[data-ems-tab]').forEach((tabBtn) => {
+            tabBtn.onclick = () => {
+              const isUpload = tabBtn.getAttribute('data-ems-tab') === 'upload';
+              document.querySelectorAll('button[data-ems-tab]').forEach((other) => {
+                if (other.classList) other.classList.toggle('active', other === tabBtn);
+              });
+              if (panePath) panePath.style.display = isUpload ? 'none' : '';
+              if (onlineWrap) onlineWrap.style.display = isUpload ? 'none' : '';
+              if (paneUpload) paneUpload.style.display = isUpload ? '' : 'none';
+              if (saveBtn) saveBtn.style.display = isUpload ? 'none' : '';
+              if (uploadBtn) uploadBtn.style.display = isUpload ? '' : 'none';
+              if (isRepoSource) configInputs.forEach((input) => { if (input) input.disabled = isUpload; });
+            };
+          });
+          bindExtUploadPane({
+            prefix: 'ems',
+            uploadBtnId: 'ems-upload-btn',
+            getOrderedFields: () => [
+              ['sourceId', src.id],
+              ['kind', 'offline_sqlite'],
+              ['enabled', document.getElementById('ems-enabled')?.checked ? 'true' : 'false'],
+              ['tagDictSourceId', document.getElementById('ems-tag-dict')?.value],
+              ['titleMode', document.getElementById('ems-title-mode')?.value],
+              ['tagDisplayMode', document.getElementById('ems-tag-mode')?.value || 'zh'],
+              ['autoUpdate', document.getElementById('ems-auto-update')?.value || 'manual'],
+              ['importCovers', importCoversAuto ? null : String(importCovers.checked)],
+            ],
+            onSuccess: () => { if (onSaved) onSaved(); },
+          });
+        }
+        document.getElementById('ems-save-btn').onclick = async () => {
+          const btn = document.getElementById('ems-save-btn');
+          btn.disabled = true;
+          try {
+            await api(`/admin/api/metadata/sources/${encodeURIComponent(src.id)}`, {
+              method: 'PUT',
+              body: {
+                enabled: Boolean(document.getElementById('ems-enabled').checked),
+                tagDictSourceId: document.getElementById('ems-tag-dict')?.value,
+                titleMode: document.getElementById('ems-title-mode')?.value,
+                tagDisplayMode: document.getElementById('ems-tag-mode').value,
+                autoUpdate: document.getElementById('ems-auto-update').value,
+                localPath: document.getElementById('ems-local-path').value.trim(),
+                downloadUrl: document.getElementById('ems-download-url').value.trim(),
+                onlineApiUrl: document.getElementById('ems-online-url').value.trim(),
+                onlineEnabled: Boolean(document.getElementById('ems-online-enabled').checked),
+                ...(!importCoversAuto && { importCovers: Boolean(importCovers?.checked) }),
+              },
+            });
+            toast('数据源配置已更新');
+            closeModal();
+            if (onSaved) onSaved();
+          } catch (err) {
+            btn.disabled = false;
+            toast(err.message, 'error');
+          }
+        };
+      },
+    });
+  }
+
+  function extReadPhysLibDraft(pfx, key) {
+    const a = document.getElementById(`extmeta-${pfx}-all-libs`);
+    const cbs = Array.from(document.querySelectorAll(`input[data-extmeta-${pfx}-lib]`));
+    const s = (typeof state === 'object' && state && state[key]) || {};
+    return {
+      allLibs: a ? Boolean(a.checked) : (s.allLibs !== undefined ? Boolean(s.allLibs) : true),
+      libraryIds: cbs.length > 0 ? cbs.filter((c) => c.checked).map((c) => c.value) : (Array.isArray(s.libraryIds) ? s.libraryIds : []),
+    };
+  }
+
+  function extRenderPhysLibChecks(pfx, pLibs, d) {
+    return `<div class="extmeta-export-checks"><label class="check-row"><input type="checkbox" id="extmeta-${pfx}-all-libs" ${d.allLibs ? 'checked' : ''}><span><strong>全部物理书库</strong></span></label>${pLibs.map((l) => `<label class="check-row"><input type="checkbox" data-extmeta-${pfx}-lib="${esc(l.id)}" value="${esc(l.id)}" ${!d.allLibs && d.libraryIds.includes(l.id) ? 'checked' : ''}><span>${esc(l.name)}${l.enabled === false ? ' <span class="badge badge-warn">已隐藏</span>' : ''}</span></label>`).join('')}</div>`;
+  }
+
+  function extBindPhysLibChecks(body, pfx, key, extraFn) {
+    const allEl = document.getElementById(`extmeta-${pfx}-all-libs`);
+    const cbs = Array.from(body.querySelectorAll(`input[data-extmeta-${pfx}-lib]`));
+    const read = () => {
+      const allLibs = allEl ? Boolean(allEl.checked) : true;
+      const d = Object.assign({ allLibs, libraryIds: allLibs ? [] : cbs.filter((c) => c.checked).map((c) => c.value) }, extraFn ? extraFn() : {});
+      if (typeof state === 'object' && state) state[key] = d;
+      return d;
+    };
+    if (allEl) allEl.onchange = () => { if (allEl.checked) cbs.forEach((c) => { c.checked = false; }); read(); };
+    cbs.forEach((cb) => { cb.onchange = () => { if (cb.checked && allEl) allEl.checked = false; if (!cbs.some((c) => c.checked) && allEl) allEl.checked = true; read(); }; });
+    return read;
+  }
+
+  async function extPostBlobDownload(url, payload, fallback, okMsg, setBusy) {
+    if (setBusy) setBusy(true);
+    try {
+      const uid = (typeof currentUserId === 'function' ? currentUserId() : '') || (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
+      const headers = { 'Content-Type': 'application/json', 'X-FK115-UI': '1', ...(uid ? { 'X-FK115-User-Id': uid } : {}) };
+      const resp = await fetch(url, { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify(payload) });
+      if (!resp.ok) { let msg = `导出失败 (${resp.status})`; try { const j = await resp.json(); if (j && j.message) msg = j.message; } catch (_) {} throw new Error(msg); }
+      const cd = resp.headers && typeof resp.headers.get === 'function' ? (resp.headers.get('Content-Disposition') || '') : '';
+      const m = cd.match(/filename="([^"]+)"/i);
+      if (!extTriggerBlobDownload(m ? m[1] : fallback, await resp.blob())) throw new Error('当前环境不支持浏览器 Blob 下载');
+      toast(okMsg);
+    } catch (err) { toast((err && err.message) || '导出失败', 'error'); } finally { if (setBusy) setBusy(false); }
+  }
+
+  function renderLibrarySourceExportCardHTML(libs) {
+    const pLibs = (Array.isArray(libs) ? libs : []).filter((l) => l && l.providerType !== 'union');
+    const prevCover = document.getElementById('extmeta-libexp-cover-mode');
+    const prevProg = document.getElementById('extmeta-libexp-progress');
+    const prevPin = document.getElementById('extmeta-libexp-pin');
+    const prevName = document.getElementById('extmeta-libexp-name');
+    const saved = (typeof state === 'object' && state && state.extMetaLibExportDraft) || {};
+    const libD = extReadPhysLibDraft('libexp', 'extMetaLibExportDraft');
+    const draft = {
+      coverMode: prevCover ? prevCover.value : (saved.coverMode || 'all_covers'),
+      includeReadingProgress: prevProg ? Boolean(prevProg.checked) : Boolean(saved.includeReadingProgress),
+      pinToTop: prevPin ? Boolean(prevPin.checked) : (saved.pinToTop !== undefined ? Boolean(saved.pinToTop) : true),
+      sourceName: prevName ? prevName.value : (typeof saved.sourceName === 'string' ? saved.sourceName : ''),
+    };
+    const dis = pLibs.length === 0 ? 'disabled' : '';
+    return `<div class="card" id="extmeta-lib-export-card">
+      <div class="section-head" style="margin-bottom:8px"><h3>书库刮削成果导出 / 转为离线源</h3><span class="badge">mangaalpha_meta_v2 · 零拆包</span></div>
+      <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px">将物理书库的刮削结果与磁盘已缓存封面打包为独立 <code>.sqlite</code> 离线源（自动排除虚拟联合库与空白未刮削作品，全程零拆包、零外网请求；对外分享不勾选阅读进度时零隐私信息）。</p>
+      <div class="field"><label>导出物理书库范围</label>${extRenderPhysLibChecks('libexp', pLibs, libD)}</div>
+      <div class="grid-2" style="gap:10px;margin-bottom:10px">
+        <div class="field" style="margin:0"><label for="extmeta-libexp-cover-mode">封面打包策略（仅读磁盘缓存）</label>
+          <select id="extmeta-libexp-cover-mode">
+            <option value="all_covers" ${draft.coverMode === 'all_covers' ? 'selected' : ''}>全部已缓存封面（系列+单卷）</option>
+            <option value="series_only" ${draft.coverMode === 'series_only' ? 'selected' : ''}>仅系列封面</option>
+            <option value="none" ${draft.coverMode === 'none' ? 'selected' : ''}>不含封面</option>
+          </select>
+        </div>
+        <div class="field" style="margin:0"><label for="extmeta-libexp-name">离线源名称（可选）</label><input type="text" id="extmeta-libexp-name" value="${esc(draft.sourceName)}" placeholder="留空自动按日期命名"></div>
+      </div>
+      <div class="field" style="margin-bottom:6px"><label class="check-row"><input type="checkbox" id="extmeta-libexp-progress" ${draft.includeReadingProgress ? 'checked' : ''}><span>包含阅读进度记忆（自用迁移勾选；对外分享请保持不勾选）</span></label></div>
+      <div class="field" style="margin-bottom:12px"><label class="check-row"><input type="checkbox" id="extmeta-libexp-pin" ${draft.pinToTop ? 'checked' : ''}><span>转为本机源后自动置顶为刮削顺延链第 1 优先级</span></label></div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+        <button type="button" class="btn btn-primary" id="extmeta-libexp-convert-btn" ${dis}>一键转为本机刮削源</button>
+        <button type="button" class="btn" id="extmeta-libexp-download-btn" ${dis}>导出下载 .sqlite 文件</button>
+      </div>
+    </div>`;
+  }
+
   function openExtMetaAddSourceModal(tagDictSources, onSaved) {
     const dicts = (tagDictSources || []).slice();
     openModal({
@@ -1893,1092 +2486,3 @@
       }
     }
   }
-
-  // --- Admin Cache & Settings Tab ---
-
-  function normalizeUpdateVersion(raw) {
-    return String(raw || '').trim().replace(/^[vV]/, '');
-  }
-
-  function isSelfUpdateBusyState(stName) {
-    return ['backing_up', 'downloading', 'verifying', 'extracting', 'installing', 'restarting'].includes(String(stName || ''));
-  }
-
-  function selfUpdateLayoutLabel(layout) {
-    switch (String(layout || '')) {
-      case 'standalone': return '独立单文件';
-      case 'symlink_current': return '软链接目录 (current → releases)';
-      case 'docker': return 'Docker 容器';
-      case 'android': return 'Android 客户端';
-      case 'go_run': return '临时构建目录';
-      case 'unsupported': return '自定义 / 不可自动替换布局';
-      default: return layout ? String(layout) : '未检测';
-    }
-  }
-
-  function requiredBackupBytesEstimate(dbSizeBytes) {
-    const db = Math.max(0, Number(dbSizeBytes || 0));
-    return db + Math.ceil(db / 5) + 64 * 1024 * 1024;
-  }
-
-  function reloadAfterSelfUpdate() {
-    if (typeof location !== 'undefined' && typeof location.reload === 'function') {
-      location.reload();
-    }
-  }
-
-  function selfUpdateProgressHTML(upd, tracker) {
-    const t = tracker || {};
-    const stName = t.active && t.phase === 'restarting'
-      ? 'restarting'
-      : (t.active && t.phase === 'completed' ? 'completed' : String((upd && upd.selfUpdateState) || 'idle'));
-    if (!stName || stName === 'idle') return '';
-
-    if (stName === 'failed') {
-      const errText = (upd && (upd.selfUpdateError || upd.selfUpdateMessage)) || '自升级失败';
-      return `<div class="update-notice update-notice-danger" id="upd-self-progress-box">自升级失败：${esc(errText)}</div>`;
-    }
-
-    const stageLabels = {
-      downloading: '下载安装包',
-      verifying: 'SHA-256 校验',
-      extracting: '解压与版本验证',
-      backing_up: '备份数据库',
-      installing: '替换程序文件',
-      restarting: '平滑重启中',
-      completed: '升级完成',
-    };
-    const badgeLabel = stageLabels[stName] || stName;
-    let pct = 15;
-    let detail = (upd && upd.selfUpdateMessage) || '';
-    let sizeInfo = '';
-
-    if (stName === 'downloading') {
-      const done = Number(upd && upd.selfUpdateProgressBytes) || 0;
-      const total = Number(upd && upd.selfUpdateTotalBytes) || 0;
-      if (total > 0) {
-        pct = Math.max(4, Math.min(100, Math.round((done * 100) / total)));
-        sizeInfo = `${fmtBytes(done)} / ${fmtBytes(total)} (${pct}%)`;
-      } else if (done > 0) {
-        pct = 35;
-        sizeInfo = fmtBytes(done);
-      }
-      if (!detail) detail = '正在下载更新包…';
-    } else if (stName === 'verifying') {
-      pct = 55;
-    } else if (stName === 'extracting') {
-      pct = 72;
-    } else if (stName === 'backing_up') {
-      pct = 84;
-    } else if (stName === 'installing' || stName === 'restarting') {
-      pct = 94;
-      if (t.active && t.phase === 'restarting') {
-        detail = `正在等待新版本 ${t.targetVersion || ''} 重新上线（期间短暂断连属正常现象）…`;
-      }
-    } else if (stName === 'completed') {
-      pct = 100;
-      detail = `已升级至 ${t.targetVersion || (upd && upd.currentVersion) || ''}，正在刷新页面…`;
-    }
-
-    return `
-      <div class="update-progress-box" id="upd-self-progress-box">
-        <div class="update-progress-head">
-          <span><span class="badge badge-accent">${esc(badgeLabel)}</span> ${esc(detail)}</span>
-          ${sizeInfo ? `<span style="color:var(--text-muted)">${esc(sizeInfo)}</span>` : ''}
-        </div>
-        <div class="progress-track"><span style="width:${pct}%"></span></div>
-        ${upd && upd.selfUpdateBackupPath ? `<div style="font-size:12px;color:var(--text-muted)">数据库备份已保存：<code>${esc(upd.selfUpdateBackupPath)}</code></div>` : ''}
-      </div>
-    `;
-  }
-
-  function updateSelfUpdateProgressDOM(upd) {
-    const slot = document.getElementById('upd-self-progress');
-    if (slot) {
-      slot.innerHTML = selfUpdateProgressHTML(upd, state.selfUpdateTracker);
-    }
-    const applyBtn = document.getElementById('upd-apply-btn');
-    if (applyBtn) {
-      const busy = Boolean((state.selfUpdateTracker && state.selfUpdateTracker.active) || isSelfUpdateBusyState(upd && upd.selfUpdateState));
-      applyBtn.disabled = busy;
-      applyBtn.textContent = busy ? '升级进行中…' : '一键下载并升级';
-    }
-  }
-
-  function scheduleSelfUpdateTick(fn, ms, expectedSeq = null) {
-    if (typeof schedulePoll === 'function') {
-      schedulePoll(fn, ms, expectedSeq);
-      return;
-    }
-    setTimeout(fn, ms);
-  }
-
-  function stopSelfUpdateTick(expectedSeq = null) {
-    if (typeof stopPolling === 'function') {
-      stopPolling(expectedSeq);
-    }
-  }
-
-  function isSelfUpdatePollingCurrent(tracker) {
-    if (!tracker || !tracker.active || state.selfUpdateTracker !== tracker) return false;
-    const curSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-    if (typeof tracker.routeSeq === 'number' && tracker.routeSeq !== curSeq) return false;
-    const curUid = (state.auth && state.auth.userId) || '';
-    if (tracker.userId && curUid !== tracker.userId) return false;
-    const onSettingsPage = typeof location !== 'undefined' &&
-      (location.pathname === '/admin' || location.pathname === '/admin/') &&
-      state.adminTab === 'settings';
-    const progressEl = typeof document !== 'undefined' ? document.getElementById('upd-self-progress') : null;
-    const modalSubmitEl = typeof document !== 'undefined' ? document.getElementById('upd-confirm-submit') : null;
-    const hasActiveUI = Boolean(
-      onSettingsPage ||
-      (progressEl && progressEl.isConnected !== false) ||
-      (modalSubmitEl && modalSubmitEl.isConnected !== false)
-    );
-    return hasActiveUI;
-  }
-
-  function enterSelfUpdateRestart(tracker) {
-    tracker.phase = 'restarting';
-    if (tracker.restartStartedAt == null) tracker.restartStartedAt = Date.now();
-  }
-
-  async function pollSelfUpdateProgress() {
-    const tracker = state.selfUpdateTracker;
-    if (!isSelfUpdatePollingCurrent(tracker)) {
-      if (tracker && typeof tracker.routeSeq === 'number') {
-        stopSelfUpdateTick(tracker.routeSeq);
-      }
-      return;
-    }
-    const boundSeq = typeof tracker.routeSeq === 'number'
-      ? tracker.routeSeq
-      : (typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0));
-    const targetVer = tracker.targetVersion;
-
-    if (tracker.phase === 'applying') {
-      try {
-        const st = await api('/admin/api/update/status');
-        if (!isSelfUpdatePollingCurrent(tracker)) return;
-        state.updateStatus = st;
-        paintAdminUpdateBanner(st);
-        if (st && st.selfUpdateState === 'failed') {
-          tracker.active = false;
-          stopSelfUpdateTick(boundSeq);
-          updateSelfUpdateProgressDOM(st);
-          toast(st.selfUpdateError || '自升级失败', 'error');
-          return;
-        }
-        if (st && st.selfUpdateState === 'idle' && targetVer && normalizeUpdateVersion(st.currentVersion) === normalizeUpdateVersion(targetVer)) {
-          tracker.phase = 'completed';
-          tracker.active = false;
-          stopSelfUpdateTick(boundSeq);
-          updateSelfUpdateProgressDOM(st);
-          toast(`已升级至 ${st.currentVersion}`);
-          setTimeout(() => {
-            const nowSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-            if (nowSeq === boundSeq) reloadAfterSelfUpdate();
-          }, 700);
-          return;
-        }
-        if (st && st.selfUpdateState === 'restarting') {
-          enterSelfUpdateRestart(tracker);
-          updateSelfUpdateProgressDOM(st);
-          scheduleSelfUpdateTick(pollSelfUpdateProgress, 800, boundSeq);
-          return;
-        }
-        if (st && st.selfUpdateState === 'idle') {
-          tracker.active = false;
-          stopSelfUpdateTick(boundSeq);
-          updateSelfUpdateProgressDOM(st);
-          return;
-        }
-        updateSelfUpdateProgressDOM(st);
-        scheduleSelfUpdateTick(pollSelfUpdateProgress, 700, boundSeq);
-      } catch (err) {
-        if (!isSelfUpdatePollingCurrent(tracker)) return;
-        if (err && (err.status === 401 || err.status === 403 || err.code === 'USER_CONTEXT_MISMATCH')) {
-          tracker.active = false;
-          stopSelfUpdateTick(boundSeq);
-          return;
-        }
-        // Network drop or gateway 502/503/504 during shutdown is expected; silently wait for /health.
-        enterSelfUpdateRestart(tracker);
-        updateSelfUpdateProgressDOM(state.updateStatus);
-        scheduleSelfUpdateTick(pollSelfUpdateProgress, 800, boundSeq);
-      }
-      return;
-    }
-
-    // Phase 2: restarting -> poll /health without raising red error toasts on temporary disconnects.
-    if (Date.now() - tracker.restartStartedAt > 90000) {
-      tracker.active = false;
-      stopSelfUpdateTick(boundSeq);
-      const slot = document.getElementById('upd-self-progress');
-      if (slot) {
-        slot.innerHTML = `<div class="update-notice update-notice-warn" id="upd-self-progress-box">等待服务重启超时，请手动刷新页面确认当前运行版本。</div>`;
-      }
-      return;
-    }
-
-    let healthy = false;
-    try {
-      const resp = await fetch('/health', { method: 'GET', cache: 'no-store' });
-      if (resp && resp.ok) {
-        const body = await resp.json().catch(() => null);
-        if (body && body.status === 'ok') {
-          healthy = true;
-        }
-      }
-    } catch (_) {
-      healthy = false;
-    }
-
-    if (!isSelfUpdatePollingCurrent(tracker)) return;
-    if (healthy) {
-      try {
-        const st = await api('/admin/api/update/status');
-        if (!isSelfUpdatePollingCurrent(tracker)) return;
-        state.updateStatus = st;
-        if (st && st.selfUpdateState === 'failed') {
-          tracker.active = false;
-          stopSelfUpdateTick(boundSeq);
-          paintAdminUpdateBanner(st);
-          updateSelfUpdateProgressDOM(st);
-          toast(st.selfUpdateError || '自升级失败，已保留原版本运行', 'error');
-          return;
-        }
-        if (st && targetVer && normalizeUpdateVersion(st.currentVersion) === normalizeUpdateVersion(targetVer)) {
-          tracker.phase = 'completed';
-          tracker.active = false;
-          stopSelfUpdateTick(boundSeq);
-          paintAdminUpdateBanner(st);
-          updateSelfUpdateProgressDOM(st);
-          toast(`已升级至 ${st.currentVersion}`);
-          setTimeout(() => {
-            const nowSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-            if (nowSeq === boundSeq) reloadAfterSelfUpdate();
-          }, 700);
-          return;
-        }
-        if (st && isSelfUpdateBusyState(st.selfUpdateState) && st.selfUpdateState !== 'restarting') {
-          // A connection drop during preparation can recover before restart starts.
-          tracker.phase = 'applying';
-          tracker.restartStartedAt = null;
-          paintAdminUpdateBanner(st);
-        }
-      } catch (_) {
-        // Old process may still be tearing down or new process may still be initializing; keep polling quietly.
-      }
-    }
-    if (!isSelfUpdatePollingCurrent(tracker)) return;
-    updateSelfUpdateProgressDOM(state.updateStatus);
-    scheduleSelfUpdateTick(pollSelfUpdateProgress, 800, boundSeq);
-  }
-
-  function startSelfUpdateTracking(targetVersion, initialStatus) {
-    const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-    const tracker = {
-      active: true,
-      phase: 'applying',
-      targetVersion: String(targetVersion || (initialStatus && initialStatus.selfUpdateTargetVersion) || ''),
-      restartStartedAt: null,
-      routeSeq: seq,
-      userId: (state.auth && state.auth.userId) || '',
-    };
-    if (initialStatus && initialStatus.selfUpdateState === 'restarting') {
-      enterSelfUpdateRestart(tracker);
-    }
-    state.selfUpdateTracker = tracker;
-    updateSelfUpdateProgressDOM(initialStatus);
-    scheduleSelfUpdateTick(pollSelfUpdateProgress, 600, seq);
-  }
-
-  function openSelfUpdateConfirmModal(upd, onStarted) {
-    if (typeof openModal !== 'function') return;
-    const notesRaw = String((upd && upd.releaseNotes) || '').trim();
-    const notesSummary = notesRaw.length > 1200 ? (notesRaw.slice(0, 1200) + '\n…') : notesRaw;
-    const dbBytes = Number((upd && upd.dbSizeBytes) || 0);
-    const freeBytes = Number((upd && upd.backupFreeBytes) || 0);
-    const spaceKnown = Boolean(upd && upd.backupSpaceKnown);
-    const reqBytes = requiredBackupBytesEstimate(dbBytes);
-    const lowSpace = spaceKnown && freeBytes < reqBytes;
-
-    openModal({
-      title: `一键下载并升级至 ${upd.latestVersion || ''}`,
-      maxWidth: '580px',
-      bodyHTML: `
-        <div style="display:grid;gap:12px;font-size:13.5px">
-          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-            <span>当前版本：<code>${esc(upd.currentVersion || '-')}</code></span>
-            <span>→</span>
-            <span>目标版本：<span class="badge badge-accent">${esc(upd.latestVersion || '-')}</span></span>
-          </div>
-          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12.5px;color:var(--text-secondary)">
-            <span>运行平台：<code>${esc(upd.platform || '-')}</code></span>
-            <span>部署布局：<span class="badge">${esc(selfUpdateLayoutLabel(upd.selfUpdateLayout))}</span></span>
-          </div>
-          ${notesSummary ? `
-            <div>
-              <div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:4px">更新说明摘要</div>
-              <pre class="diag-log-view" style="max-height:170px;margin-top:0">${esc(notesSummary)}</pre>
-            </div>` : ''}
-          <div style="padding:10px 12px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg-input);display:grid;gap:6px">
-            <label class="check-row" for="upd-backup-db-checkbox" style="font-weight:600;color:var(--text)">
-              <input type="checkbox" id="upd-backup-db-checkbox">
-              <span>升级前备份数据库</span>
-            </label>
-            <div id="upd-backup-space-hint" style="font-size:12px;color:var(--text-muted)">
-              当前数据库（fake-komga-115.db）体积：${esc(fmtBytes(dbBytes))} · 备份盘可用空间：${spaceKnown ? esc(fmtBytes(freeBytes)) : '未知'}
-            </div>
-            ${lowSpace ? `<div class="update-notice update-notice-warn" id="upd-backup-space-warn" style="margin-bottom:0">备份盘剩余空间低于建议阈值（约 ${esc(fmtBytes(reqBytes))}），勾选备份将被拦截，建议先清理磁盘或取消勾选备份。</div>` : ''}
-          </div>
-          <div style="font-size:12px;color:var(--text-muted)">
-            升级过程会先下载并严格校验 SHA256SUMS 与新版本可执行文件，校验全部通过后才会短暂重启服务（期间页面将自动重连并刷新）。
-          </div>
-        </div>
-      `,
-      footHTML: `
-        <button type="button" class="btn btn-sm" id="upd-confirm-cancel">取消</button>
-        <button type="button" class="btn btn-sm btn-primary" id="upd-confirm-submit">确认并开始升级</button>
-      `,
-      onMount: () => {
-        const cancelBtn = document.getElementById('upd-confirm-cancel');
-        if (cancelBtn) {
-          cancelBtn.onclick = () => { if (typeof closeModal === 'function') closeModal(); };
-        }
-        const submitBtn = document.getElementById('upd-confirm-submit');
-        if (submitBtn) {
-          submitBtn.onclick = async () => {
-            const backupDb = Boolean(document.getElementById('upd-backup-db-checkbox')?.checked);
-            submitBtn.disabled = true;
-            submitBtn.textContent = '启动升级中…';
-            try {
-              const nextSt = await api('/admin/api/update/apply', {
-                method: 'POST',
-                body: { version: upd.latestVersion || '', backupDb },
-              });
-              if (typeof closeModal === 'function') closeModal();
-              state.updateStatus = nextSt;
-              paintAdminUpdateBanner(nextSt);
-              startSelfUpdateTracking(upd.latestVersion || (nextSt && nextSt.selfUpdateTargetVersion) || '', nextSt);
-              toast('已开始下载并校验新版本');
-              if (typeof onStarted === 'function') onStarted(nextSt);
-            } catch (err) {
-              toast(err.message, 'error');
-              submitBtn.disabled = false;
-              submitBtn.textContent = '确认并开始升级';
-            }
-          };
-        }
-      },
-    });
-  }
-
-  async function renderAdminSettings(body) {
-    const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-    const reqSeq = (state.adminSettingsReqSeq = (state.adminSettingsReqSeq || 0) + 1);
-    const uid = state.auth?.userId;
-    const isCurrent = () => (typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0)) === seq
-      && reqSeq === state.adminSettingsReqSeq
-      && body.isConnected !== false
-      && state.auth?.userId === uid;
-    const [cache, settings, diagData, updStatus, apwData] = await Promise.all([
-      api('/admin/api/cache'),
-      api('/admin/api/settings'),
-      api('/admin/api/diagnostics?limit=80').catch(() => ({ status: {}, events: [] })),
-      api('/admin/api/update/status').catch(() => null),
-      api('/admin/api/archive-passwords').catch(() => ({ groups: [], totalPasswords: 0, totalBindings: 0 })),
-    ]);
-    if (!isCurrent()) return;
-    if (updStatus) {
-      state.updateStatus = updStatus;
-      paintAdminUpdateBanner(updStatus);
-    }
-    const upd = updStatus || {};
-    const apwGroups = (apwData && Array.isArray(apwData.groups)) ? apwData.groups : [];
-    const apwTotalBindings = Number(apwData && apwData.totalBindings) || 0;
-    const isAndroidUA = navigator.userAgent.includes('FK115Android/');
-    const selfUpdateBusy = isSelfUpdateBusyState(upd.selfUpdateState) || Boolean(state.selfUpdateTracker && state.selfUpdateTracker.active);
-    const canSelfUpdate = !isAndroidUA && Boolean(upd.selfUpdateSupported) && Boolean(upd.hasUpdate) && !upd.checksumsUnavailable;
-    const entries = cache.entries || {};
-    const pickCacheStat = (t) => (Array.isArray(entries) ? entries.find((e) => e && e.type === t) : entries[t]) || {};
-    const rangeStat = pickCacheStat('range');
-    const pageStat = pickCacheStat('page');
-    const thumbStat = cache.seriesThumbnails || {};
-    const bgmThumb = cache.bangumiCovers || {};
-    const koboCache = cache.koboCache;
-    const diagStatus = (diagData && diagData.status) || {};
-    const diagEvents = (diagData && diagData.events) || [];
-    const listenPortRaw = settings.listenPort || settings.listen_port || settings.port || '';
-    let currentListenPort = Number.parseInt(listenPortRaw, 10) || 25600;
-    const portManagedBy = String(settings.portManagedBy || '').trim().toLowerCase();
-    const portEditable = settings.portEditable === true || settings.portEditable === 'true';
-    const portManagedLabels = {
-      cli: '命令行 --port',
-      env: '环境变量 FK115_PORT',
-      docker: 'Docker 容器',
-      android: 'Android 客户端',
-    };
-    const portManagedNotice = (managedBy) => {
-      if (managedBy === 'cli') return '当前监听端口由命令行参数 --port 指定，管理后台已锁定。如需修改，请调整启动参数后重启服务。';
-      if (managedBy === 'env') return '当前监听端口由环境变量 FK115_PORT 指定，管理后台已锁定。如需修改，请更新环境变量配置后重启服务。';
-      if (managedBy === 'docker') return '当前运行在 Docker 容器中，端口由容器映射托管（-p / FK115_PORT），管理后台已锁定。如需修改，请调整容器端口映射或环境变量后重建容器。';
-      if (managedBy === 'android') return '当前运行在 Android 本机内置模式，管理后台已锁定。如需修改局域网服务端口，请前往「手机端设置」调整。';
-      return '当前监听端口由运行环境托管，不支持在管理后台在线修改。';
-    };
-    const effectiveLocationPort = (loc) => {
-      if (!loc) return 0;
-      const raw = String(loc.port || '').trim();
-      if (raw) {
-        const parsed = Number.parseInt(raw, 10);
-        if (Number.isFinite(parsed) && parsed > 0) return parsed;
-      }
-      const proto = String(loc.protocol || '').toLowerCase();
-      if (proto === 'https:') return 443;
-      if (proto === 'http:') return 80;
-      return 0;
-    };
-    const buildPortTargetURL = (loc, nextPort, targetPath = '/admin?tab=settings') => {
-      const proto = String((loc && loc.protocol) || 'http:');
-      const host = String((loc && loc.hostname) || '127.0.0.1');
-      const bracketed = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-      return `${proto}//${bracketed}:${nextPort}${targetPath}`;
-    };
-    const formatDiagLines = (events) => {
-      if (!events || events.length === 0) return '（暂无诊断事件记录）';
-      return events.slice().reverse().map((ev) => {
-        const ts = (ev.ts || '').replace('T', ' ').replace(/\.\d+Z$/, 'Z');
-        const parts = [`[${ts}]`, (ev.level || 'info').toUpperCase(), `${ev.component || 'core'}/${ev.stage || '-'}`];
-        if (ev.action) parts.push(ev.action);
-        if (ev.code) parts.push(`code=${ev.code}`);
-        if (ev.status) parts.push(`http=${ev.status}`);
-        if (ev.durationMs) parts.push(`${ev.durationMs}ms`);
-        if (ev.detail) parts.push(ev.detail);
-        if (ev.meta && Object.keys(ev.meta).length) parts.push(JSON.stringify(ev.meta));
-        return parts.join(' ');
-      }).join('\n');
-    };
-
-    body.innerHTML = `
-      <div class="card" id="admin-low-bandwidth-card">
-        <h3>省流模式全服策略</h3>
-        <p class="field-hint">最大宽度 1280px · JPEG 75% · 保留 /raw 原图出口</p>
-        <form class="inline-action-bar" id="admin-low-bandwidth-form">
-          <label class="field">
-            <span class="visually-hidden">省流模式全服策略</span>
-            <select id="low-bandwidth-policy" name="low_bandwidth_policy">
-              <option value="off" ${!settings.low_bandwidth_policy || settings.low_bandwidth_policy === 'off' ? 'selected' : ''}>默认关闭（各账号可自行开启）</option>
-              <option value="default_on" ${settings.low_bandwidth_policy === 'default_on' ? 'selected' : ''}>全服默认开启（各账号可自行关闭）</option>
-              <option value="force_on" ${settings.low_bandwidth_policy === 'force_on' ? 'selected' : ''}>强制全服开启（锁定个人开关，适合窄带公网）</option>
-            </select>
-          </label>
-          <button type="submit" class="btn btn-primary btn-sm">保存省流策略</button>
-        </form>
-      </div>
-
-      <div class="card">
-        <div class="section-head" style="flex-wrap:wrap;gap:10px">
-          <div>
-            <h3 style="margin:0 0 4px">软件版本与更新检测</h3>
-            <div style="font-size:12.5px;color:var(--text-secondary)">
-              默认每 24 小时后台静默检查一次 GitHub Releases（自动复用「元数据刮削」页配置的网络代理；未配置则直连）。单文件与标准软链接目录部署支持后台一键下载、SHA-256 校验与平滑重启自升级；Docker / 只读 / 开发构建提供明确提示与手动下载链接。
-            </div>
-          </div>
-          <label class="check-row" style="font-weight:600;color:var(--text)">
-            <input type="checkbox" id="upd-auto-check" ${upd.autoCheckEnabled !== false ? 'checked' : ''}>
-            <span>每 24 小时自动检查更新</span>
-          </label>
-        </div>
-        <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0;font-size:13px">
-          <span>当前版本：<code>${esc(upd.currentVersion || '-')}</code></span>
-          <span class="badge">${esc(upd.platform || '-')}</span>
-          ${upd.selfUpdateLayout ? `<span class="badge" id="upd-layout-badge">${esc(selfUpdateLayoutLabel(upd.selfUpdateLayout))}</span>` : ''}
-          ${upd.inDocker ? `<span class="badge badge-accent">Docker 容器</span>` : ''}
-          ${isAndroidUA ? `<span class="badge badge-accent">Android 客户端</span>` : ''}
-          ${upd.hasUpdate
-            ? `<span class="badge badge-accent">发现新版本：${esc(upd.latestVersion)}</span>`
-            : (upd.latestVersion ? `<span class="badge badge-success">已是最新版本 (${esc(upd.latestVersion)})</span>` : `<span class="badge">尚未检查</span>`)}
-          ${upd.checkedAt ? `<span style="font-size:12px;color:var(--text-muted)">最近检查：${fmtTime(upd.checkedAt)}</span>` : ''}
-        </div>
-        ${upd.hasUpdate && upd.checksumsUnavailable ? `<div class="update-notice update-notice-warn" id="upd-checksums-unavailable-banner">已发现新版本 <strong>${esc(upd.latestVersion)}</strong>，但校验文件（SHA256SUMS）下载受阻，暂无法一键自升级。可在「元数据刮削」页配置代理后重试${upd.releaseUrl ? `，或<a href="${esc(upd.releaseUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-weight:600">手动前往发布页下载 ↗</a>` : '，或手动前往发布页下载'}。</div>` : ''}
-        ${upd.lastError && !(upd.hasUpdate && upd.checksumsUnavailable) ? `<div style="font-size:12.5px;color:var(--danger);margin-bottom:10px">最近检查失败：${esc(upd.lastError)}（若无法直连 GitHub，可在「元数据刮削」页配置网络代理；若刚在『元数据刮削』页填写了代理，请确认已点击『保存刮削设置』而不仅是『测试代理』）</div>` : ''}
-        ${!isAndroidUA && !upd.selfUpdateSupported && upd.selfUpdateReason && !(upd.hasUpdate && upd.checksumsUnavailable) ? `<div class="update-notice" id="upd-self-update-reason">${esc(upd.selfUpdateReason)}</div>` : ''}
-        ${upd.inDocker && upd.dockerCommand ? `
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
-            <div class="code-box" style="flex:1 1 200px;min-width:0;max-width:100%">${esc(upd.dockerCommand)}</div>
-            <button type="button" class="btn btn-sm btn-primary" id="upd-copy-docker">复制拉取命令</button>
-          </div>` : ''}
-        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-          <button type="button" class="btn btn-sm${(canSelfUpdate || (isAndroidUA && upd.hasUpdate) || (!isAndroidUA && !upd.inDocker && upd.hasUpdate && upd.assetUrl)) ? '' : ' btn-primary'}" id="upd-check-now" ${upd.checking || selfUpdateBusy ? 'disabled' : ''}>${upd.checking ? '检查中…' : '立即检查更新'}</button>
-          ${isAndroidUA && upd.hasUpdate ? `<a class="btn btn-sm btn-primary" href="/__android/settings">打开手机端下载并校验安装</a>` : ''}
-          ${canSelfUpdate ? `<button type="button" class="btn btn-sm btn-primary" id="upd-apply-btn" ${selfUpdateBusy ? 'disabled' : ''}>${selfUpdateBusy ? '升级进行中…' : '一键下载并升级'}</button>` : ''}
-          ${!isAndroidUA && !upd.inDocker && upd.hasUpdate && upd.assetUrl ? `<a class="btn btn-sm ${canSelfUpdate ? '' : 'btn-primary'}" href="${esc(upd.assetUrl)}" target="_blank" rel="noopener noreferrer">${canSelfUpdate ? '手动下载 ' : '下载 '}${esc(upd.assetName)}${upd.assetSize ? ` (${fmtBytes(upd.assetSize)})` : ''}</a>` : ''}
-          ${upd.releaseUrl ? `<a class="btn btn-sm" href="${esc(upd.releaseUrl)}" target="_blank" rel="noopener noreferrer">查看 GitHub Release 页面</a>` : ''}
-          ${upd.hasUpdate && !upd.dismissed ? `<button type="button" class="btn btn-sm" id="upd-dismiss-ver">忽略 ${esc(upd.latestVersion)}</button>` : ''}
-          ${upd.hasUpdate && upd.dismissed ? `<button type="button" class="btn btn-sm" id="upd-undismiss-ver">恢复顶部提示</button>` : ''}
-        </div>
-        <div id="upd-self-progress">${selfUpdateProgressHTML(upd, state.selfUpdateTracker)}</div>
-        ${upd.releaseNotes ? `<details style="margin-top:10px" ${upd.hasUpdate ? 'open' : ''}><summary style="cursor:pointer;font-size:12.5px;color:var(--text-secondary)">查看 ${esc(upd.latestVersion || '最新')} 更新日志</summary><pre class="diag-log-view" style="max-height:220px">${esc(upd.releaseNotes)}</pre></details>` : ''}
-      </div>
-
-      <div class="card">
-        <div class="section-head">
-          <h3>磁盘与数据库缓存统计</h3>
-          <button type="button" class="btn btn-sm" data-clear-cache="all">清空全部缓存</button>
-        </div>
-        <div class="stat-grid">
-          <div class="stat-box">
-            <div class="k">Range 分块缓存（115 / WebDAV）</div>
-            <div class="v" style="font-size:17px">${fmtMiB(rangeStat.bytes)} · ${rangeStat.files ?? rangeStat.count ?? 0} 块</div>
-            <button type="button" class="btn btn-sm" style="margin-top:8px" data-clear-cache="range">清理 Range</button>
-          </div>
-          <div class="stat-box">
-            <div class="k">解压页面缓存</div>
-            <div class="v" style="font-size:17px">${fmtMiB(pageStat.bytes)} · ${pageStat.files ?? pageStat.count ?? 0} 页</div>
-            <button type="button" class="btn btn-sm" style="margin-top:8px" data-clear-cache="page">清理页面缓存</button>
-          </div>
-          <div class="stat-box">
-            <div class="k">归档目录索引 (ZIP/RAR)</div>
-            <div class="v" style="font-size:17px">${Number(cache.archiveIndexes || 0).toLocaleString()} 本</div>
-            <button type="button" class="btn btn-sm" style="margin-top:8px" data-clear-cache="archive">清理索引</button>
-          </div>
-          <div class="stat-box">
-            <div class="k">首卷缩略图缓存</div>
-            <div class="v" style="font-size:17px">${fmtMiB(thumbStat.bytes)} · ${thumbStat.files ?? thumbStat.count ?? 0} 张</div>
-            <button type="button" class="btn btn-sm" style="margin-top:8px" data-clear-cache="thumbnail">清理首卷封面</button>
-          </div>
-          ${koboCache ? `<div class="stat-box">
-            <div class="k">Kobo KePub 缓存</div>
-            <div class="v">${fmtBytes(koboCache.sizeBytes)} / ${koboCache.maxBytes / 1024 ** 3} GiB · ${koboCache.count} 本</div>
-            <button type="button" class="btn btn-sm" data-clear-cache="kobo">清理 Kobo 缓存</button>
-          </div>` : ''}
-          <div class="stat-box">
-            <div class="k">Bangumi 懒加载封面缓存</div>
-            <div class="v" style="font-size:17px">${fmtMiB(bgmThumb.bytes)} · ${bgmThumb.files ?? bgmThumb.count ?? 0} 张</div>
-            <button type="button" class="btn btn-sm" style="margin-top:8px" data-clear-cache="bangumi">清理 Bgm 封面</button>
-          </div>
-        </div>
-      </div>
-
-      <form class="card kobo-form" id="kobo-settings">
-        <h3>Kobo 转换与上传设置</h3>
-        <div class="grid-2">
-          <label class="field">Kobo 转换 QPS<input name="kobo_convert_qps" type="number" min="0.001" step="any" required value="${esc(settings.kobo_convert_qps)}"></label>
-          <label class="field">KePub 缓存上限（GiB）<input name="kobo_cache_max_gib" type="number" min="1" required value="${esc(settings.kobo_cache_max_gib)}"></label>
-          <label class="field">Kobo 服务基础地址<input name="kobo_base_url" type="url" placeholder="留空自动识别" value="${esc(settings.kobo_base_url)}"></label>
-          <label class="field">单本 EPUB 上限（MiB）<input name="kobo_upload_max_book_mib" type="number" min="1" required value="${esc(settings.kobo_upload_max_book_mib)}"></label>
-          <label class="field">每位用户的上传配额（GiB）<input name="kobo_upload_user_quota_gib" type="number" min="1" required value="${esc(settings.kobo_upload_user_quota_gib)}"></label>
-          <label class="field">外部兼容主机（可选）<input name="kobo_compat_host" type="url" placeholder="留空使用本机自给自足桩，或填 https://kb.malpha.cc" value="${esc(settings.kobo_compat_host)}"></label>
-        </div>
-        <label class="check-row"><input name="kobo_offline_compat_enabled" type="checkbox" ${settings.kobo_offline_compat_enabled !== 'false' ? 'checked' : ''}> 启用 Kobo 离线兼容模式（默认开启，推荐）</label>
-        <div><button type="submit" class="btn btn-primary">保存 Kobo 设置</button></div>
-      </form>
-
-      <div class="card" id="admin-listen-port-card">
-        <div class="section-head" style="flex-wrap:wrap;gap:8px;margin-bottom:6px">
-          <h3 style="margin:0">服务监听端口</h3>
-          <span class="badge ${portEditable ? 'badge-success' : ''}" id="admin-port-mode-badge">${esc(portEditable ? '可在线热切换' : `由${portManagedLabels[portManagedBy] || '运行环境'}托管`)}</span>
-        </div>
-        <p class="field-hint" style="margin-top:0">${esc(portEditable
-          ? '支持在线热切换 HTTP 监听端口（1024 ~ 65535），生效后无需重启进程；直连访问将自动跳转并重连，反向代理部署需同步更新上游转发端口。'
-          : portManagedNotice(portManagedBy))}</p>
-        <form class="inline-action-bar" id="admin-listen-port-form">
-          <label class="field">
-            <span class="visually-hidden">服务监听端口</span>
-            <input type="number" id="admin-listen-port-input" name="port" min="1024" max="65535" step="1" required value="${esc(String(currentListenPort))}" ${portEditable ? '' : 'disabled'}>
-          </label>
-          <button type="submit" class="btn btn-primary btn-sm" id="admin-listen-port-submit" ${portEditable ? '' : 'disabled'}>应用新端口</button>
-        </form>
-        <div id="admin-listen-port-status" class="field-hint" style="margin-top:8px" hidden></div>
-      </div>
-
-      <form class="card" id="sys-settings-form">
-        <h3>运行参数与缓存策略</h3>
-        <div class="grid-2">
-          <div class="field"><label>115 API 限速 (req/s)</label><input type="text" name="api_rate_per_second" value="${esc(settings.api_rate_per_second || '1')}"></div>
-          <div class="field"><label>115 突发请求上限 (Burst)</label><input type="number" min="1" max="20" step="1" name="api_rate_burst" value="${esc(settings.api_rate_burst || '1')}"><div class="field-hint">默认 1 最稳妥；风控稳定时设 2~3 可加快点开漫画时的首图响应</div></div>
-          <div class="field"><label>下载直链缓存秒数 (downurl_ttl_seconds)</label><input type="number" name="downurl_ttl_seconds" value="${esc(settings.downurl_ttl_seconds || '1200')}"></div>
-          <div class="field"><label>Range 分块大小 (MiB)</label><input type="number" step="0.25" min="0.25" name="range_block_size_mib" value="${esc(bytesToMiBInput(settings.range_block_size, 1))}"></div>
-          <div class="field"><label>Range 缓存上限 (MiB)</label><input type="number" step="1" min="0" name="range_cache_max_mib" value="${esc(bytesToMiBInput(settings.range_cache_max_bytes, 10240))}"></div>
-          <div class="field"><label>页面缓存上限 (MiB)</label><input type="number" step="1" min="0" name="page_cache_max_mib" value="${esc(bytesToMiBInput(settings.page_cache_max_bytes, 5120))}"></div>
-          <div class="field"><label>向后预读页数 (page_prefetch_count)</label><input type="number" name="page_prefetch_count" value="${esc(settings.page_prefetch_count || '2')}"></div>
-          <div class="field"><label>单页最大允许体积 (MiB)</label><input type="number" step="1" min="1" name="max_page_size_mib" value="${esc(bytesToMiBInput(settings.max_page_size, 100))}"></div>
-          <div class="field"><label>下一卷索引预热阈值（剩余页数 1-100）</label><input type="number" name="volume_index_prefetch_remaining_pages" value="${esc(settings.volume_index_prefetch_remaining_pages || '10')}"></div>
-        </div>
-        <div style="display:flex;flex-wrap:wrap;gap:18px;margin:10px 0 16px">
-          <label class="check-row"><input type="checkbox" name="volume_index_prefetch_enabled" ${settings.volume_index_prefetch_enabled === 'true' ? 'checked' : ''}><span>启用下一卷目录索引自动预热</span></label>
-        </div>
-        <p style="margin:0 0 8px;font-size:12px;color:var(--text-muted)">请在「书库管理」的「定时任务」中配置定时扫库、元数据刮削与自动补封面。</p>
-        <p style="margin:0 0 14px;font-size:12px;color:var(--text-muted)">NSFW 访问权限请在「<a href="/admin?tab=users" data-nav style="color:var(--accent)">用户管理</a>」授予，个人前台显示开关请在「<a href="/account" data-nav style="color:var(--accent)">账号设置</a>」调整。</p>
-        <button type="submit" class="btn btn-primary">保存系统设置</button>
-      </form>
-
-      <div class="card">
-        <div class="section-head" style="margin-bottom:8px">
-          <h3 style="margin:0">已记住的压缩包密码（全服共享 · ${apwGroups.length} 组 · ${apwTotalBindings} 本）</h3>
-          ${apwGroups.length > 0 ? `<button type="button" class="btn btn-sm" id="apw-clear-all">全部清空</button>` : ''}
-        </div>
-        <p style="font-size:12.5px;color:var(--text-secondary);margin-top:0">在网页阅读器打开加密 ZIP / RAR 并输入正确密码后会自动记住并绑定对应漫画，同文件夹其它文件也会自动尝试复用。删除或清空密码后将同步清理对应解密页缓存，下次打开会重新提示输入密码。</p>
-        ${apwGroups.length === 0 ? `<div class="empty-box" style="padding:18px">暂未记住任何压缩包密码。</div>` : `
-          <div style="display:grid;gap:12px">
-            ${apwGroups.map((g, idx) => `
-              <div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;background:var(--bg-soft, var(--bg))">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
-                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                    <span class="badge">密码 #${idx + 1}</span>
-                    <code data-apw-text="${esc(g.id)}" data-apw-shown="0" style="font-size:13px;padding:2px 8px;border-radius:6px;background:var(--bg-input)">••••••••</code>
-                    <button type="button" class="btn btn-sm" data-apw-toggle="${esc(g.id)}">显示</button>
-                    <span style="font-size:12px;color:var(--text-muted)">绑定 ${(g.bindings || []).length} 本 · 更新于 ${fmtTime(g.updatedAt)}</span>
-                  </div>
-                  <button type="button" class="btn btn-sm" data-apw-del-group="${esc(g.id)}">删除此密码</button>
-                </div>
-                ${(g.bindings || []).length === 0 ? `<div style="font-size:12px;color:var(--text-muted)">暂无可见绑定条目</div>` : `
-                  <div class="table-wrap"><table class="data-table">
-                    <thead><tr><th>作品</th><th>卷名</th><th>书库</th><th>绑定时间</th><th>操作</th></tr></thead>
-                    <tbody>
-                      ${(g.bindings || []).map((b) => `
-                        <tr>
-                          <td>${b.seriesId ? `<a href="/series/${encodeURIComponent(b.seriesId)}" data-nav style="color:var(--accent)">${esc(b.seriesTitle || b.seriesId)}</a>` : esc(b.seriesTitle || '—')}</td>
-                          <td style="font-size:12.5px">${esc(b.bookName)}</td>
-                          <td style="font-size:12px;color:var(--text-secondary)">${esc(b.libraryName || '—')}</td>
-                          <td style="font-size:12px;color:var(--text-muted)">${fmtTime(b.updatedAt)}</td>
-                          <td><button type="button" class="btn btn-sm" data-apw-del-binding="${esc(b.bookId)}">解绑</button></td>
-                        </tr>`).join('')}
-                    </tbody>
-                  </table></div>`}
-              </div>`).join('')}
-          </div>`}
-      </div>
-
-      ${typeof renderAdminRetainedRecordsCardHTML === 'function' ? renderAdminRetainedRecordsCardHTML() : ''}
-
-      ${typeof renderAdminFeedbackCardHTML === 'function' ? renderAdminFeedbackCardHTML({ loading: true }) : ''}
-
-      <div class="card" id="admin-diagnostics-card">
-        <div class="section-head" style="flex-wrap:wrap;gap:10px">
-          <div>
-            <h3 style="margin:0 0 4px">脱敏诊断日志与排障导出</h3>
-            <div style="font-size:12.5px;color:var(--text-secondary)">
-              仅按白名单记录启动、扫描、归档索引、单页读取、WebDAV/SAF 错误与耗时；自动脱敏凭据、Cookie、API Key、URL 与私人路径，本地限量轮转（上限约 2 MiB，不自动上传）。
-            </div>
-          </div>
-          <label class="check-row" style="font-weight:600;color:var(--text)">
-            <input type="checkbox" id="diag-verbose-toggle" ${diagStatus.verbose ? 'checked' : ''}>
-            <span>详细排障模式</span>
-          </label>
-        </div>
-        <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0 8px;font-size:12.5px;color:var(--text-muted)">
-          <span class="badge ${diagStatus.verbose ? 'badge-accent' : ''}">${diagStatus.verbose ? '详细模式' : '精简模式（默认）'}</span>
-          <span>已记录 ${Number(diagStatus.eventsCount || 0).toLocaleString()} 条 · 占用 ${fmtBytes(diagStatus.totalBytes || 0)}</span>
-          ${diagStatus.hasAndroidLog ? `<span class="badge badge-success">含 Android 原生事件</span>` : ''}
-          <button type="button" class="btn btn-sm" id="diag-refresh-btn">刷新预览</button>
-          ${isAndroidUA
-            ? `<a class="btn btn-sm btn-primary" href="/__android/settings">前往手机端设置导出 (.txt)</a>`
-            : `<a class="btn btn-sm btn-primary" href="/admin/api/diagnostics/export" download>导出诊断报告 (.txt)</a>`}
-          <button type="button" class="btn btn-sm" id="diag-clear-btn">清空日志</button>
-        </div>
-        <pre class="diag-log-view" id="diag-log-preview">${esc(formatDiagLines(diagEvents))}</pre>
-      </div>
-    `;
-
-    const updApplyBtn = document.getElementById('upd-apply-btn');
-    if (updApplyBtn && canSelfUpdate) {
-      updApplyBtn.onclick = () => openSelfUpdateConfirmModal(upd);
-    }
-    if (upd.selfUpdateState === 'failed' && state.selfUpdateTracker) {
-      state.selfUpdateTracker.active = false;
-    }
-    if (isSelfUpdateBusyState(upd.selfUpdateState) && !(state.selfUpdateTracker && state.selfUpdateTracker.active)) {
-      startSelfUpdateTracking(upd.selfUpdateTargetVersion || upd.latestVersion || '', upd);
-    } else if (state.selfUpdateTracker && state.selfUpdateTracker.active) {
-      state.selfUpdateTracker.routeSeq = seq;
-      state.selfUpdateTracker.userId = (state.auth && state.auth.userId) || '';
-      updateSelfUpdateProgressDOM(upd);
-      scheduleSelfUpdateTick(pollSelfUpdateProgress, 700, seq);
-    }
-    const updCheckBtn = document.getElementById('upd-check-now');
-    const refreshSettings = () => (typeof runAdminSubRender === 'function'
-      ? runAdminSubRender('settings', body, () => renderAdminSettings(body))
-      : renderAdminSettings(body).catch((err) => {
-        if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
-      }));
-
-    if (updCheckBtn) {
-      updCheckBtn.onclick = async () => {
-        updCheckBtn.disabled = true;
-        updCheckBtn.textContent = '检查中…';
-        try {
-          const st = await api('/admin/api/update/check', { method: 'POST' });
-          state.updateStatus = st;
-          paintAdminUpdateBanner(st);
-          if (st && st.hasUpdate && st.checksumsUnavailable) toast(`发现新版本 ${st.latestVersion}，但校验文件下载受阻`);
-          else if (st && st.lastError) toast(`检查失败：${st.lastError}`, 'error');
-          else if (st && st.hasUpdate) toast(`发现新版本 ${st.latestVersion}`);
-          else toast('当前已是最新版本');
-          void refreshSettings();
-        } catch (err) {
-          toast(err.message, 'error');
-          updCheckBtn.disabled = false;
-          updCheckBtn.textContent = '立即检查更新';
-        }
-      };
-    }
-    const updAutoToggle = document.getElementById('upd-auto-check');
-    if (updAutoToggle) {
-      updAutoToggle.onchange = async (e) => {
-        const autoCheckEnabled = e.target.checked;
-        try {
-          state.updateStatus = await api('/admin/api/update/config', { method: 'PUT', body: { autoCheckEnabled } });
-          toast(autoCheckEnabled ? '已开启每 24 小时自动检查更新' : '已关闭后台自动检查更新');
-        } catch (err) {
-          e.target.checked = !autoCheckEnabled;
-          toast(err.message, 'error');
-        }
-      };
-    }
-    const updCopyDocker = document.getElementById('upd-copy-docker');
-    if (updCopyDocker && upd.dockerCommand) {
-      updCopyDocker.onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(upd.dockerCommand);
-          toast('已复制 Docker 拉取命令');
-        } catch (_) {
-          toast(upd.dockerCommand);
-        }
-      };
-    }
-    const updDismissBtn = document.getElementById('upd-dismiss-ver');
-    if (updDismissBtn && upd.latestVersion) {
-      updDismissBtn.onclick = async () => {
-        try {
-          state.updateStatus = await api('/admin/api/update/config', { method: 'PUT', body: { dismissVersion: upd.latestVersion } });
-          paintAdminUpdateBanner(state.updateStatus);
-          toast(`已忽略 ${upd.latestVersion} 的顶部提醒`);
-          void refreshSettings();
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    }
-    const updUndismissBtn = document.getElementById('upd-undismiss-ver');
-    if (updUndismissBtn) {
-      updUndismissBtn.onclick = async () => {
-        try {
-          state.updateStatus = await api('/admin/api/update/config', { method: 'PUT', body: { dismissVersion: '' } });
-          paintAdminUpdateBanner(state.updateStatus);
-          void refreshSettings();
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    }
-
-    body.querySelectorAll('button[data-clear-cache]').forEach((btn) => {
-      btn.onclick = async () => {
-        const ct = btn.getAttribute('data-clear-cache');
-        if (!(await confirmModal(`确认清理缓存 (${ct})？`, { title: '清理缓存', confirmText: '确认清理' }))) return;
-        if (!btn.isConnected) return;
-        try {
-          await api(`/admin/api/cache/${encodeURIComponent(ct)}`, { method: 'DELETE' });
-          bumpCoverVersion();
-          toast('缓存清理完成');
-          void refreshSettings();
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    });
-
-    const bandwidthForm = body.querySelector('#admin-low-bandwidth-form');
-    if (bandwidthForm) bandwidthForm.onsubmit = async (event) => {
-      event.preventDefault();
-      const select = bandwidthForm.elements.low_bandwidth_policy;
-      const save = bandwidthForm.querySelector('button[type="submit"]');
-      if (save.disabled) return;
-      save.disabled = select.disabled = true;
-      try {
-        await api('/admin/api/settings', { method: 'PUT', body: { low_bandwidth_policy: select.value } });
-        if (bandwidthForm.isConnected) toast('省流策略已保存');
-      } catch (err) {
-        if (bandwidthForm.isConnected) toast(err.message, 'error');
-      } finally {
-        save.disabled = select.disabled = false;
-      }
-    };
-    if (!body.settingsInitialJumpDone) {
-      body.settingsInitialJumpDone = true;
-      if (new URLSearchParams(location.search).get('section') === 'low-bandwidth') {
-        jumpToSection(body.querySelector('#admin-low-bandwidth-card'));
-      }
-    }
-
-    const koboSettingsForm = body.querySelector('#kobo-settings');
-    if (koboSettingsForm) koboSettingsForm.onsubmit = async (event) => {
-      event.preventDefault();
-      const form = event.currentTarget;
-      const payload = Object.fromEntries(new FormData(form));
-      payload.kobo_offline_compat_enabled = form.elements.kobo_offline_compat_enabled.checked;
-      if (form.elements.kobo_compat_host) {
-        payload.kobo_compat_host = String(form.elements.kobo_compat_host.value || '').trim();
-      }
-      try {
-        await api('/admin/api/settings', { method: 'PUT', body: payload });
-        toast('Kobo 设置已保存');
-      } catch (err) {
-        toast(err.message, 'error');
-        return;
-      }
-      if (form.isConnected) await refreshSettings();
-    };
-
-    const listenPortForm = body.querySelector('#admin-listen-port-form');
-    if (listenPortForm) listenPortForm.onsubmit = async (event) => {
-      event.preventDefault();
-      if (!portEditable) return;
-      const portInput = listenPortForm.querySelector('#admin-listen-port-input') || (listenPortForm.elements && listenPortForm.elements.port);
-      const portSubmit = listenPortForm.querySelector('#admin-listen-port-submit') || listenPortForm.querySelector('button[type="submit"]');
-      const portStatus = body.querySelector('#admin-listen-port-status');
-      if (!portInput || (portSubmit && portSubmit.disabled)) return;
-      const rawText = String(portInput.value || '').trim();
-      const nextPort = Number.parseInt(rawText, 10);
-      if (!/^\d+$/.test(rawText) || !Number.isFinite(nextPort) || nextPort < 1024 || nextPort > 65535) {
-        toast('监听端口必须在 1024 到 65535 之间', 'error');
-        return;
-      }
-      portInput.disabled = true;
-      if (portSubmit) portSubmit.disabled = true;
-      const probeRouteSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-      const isProbeCurrent = () => {
-        const nowSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-        return nowSeq === probeRouteSeq && listenPortForm.isConnected !== false;
-      };
-      let redirecting = false;
-      try {
-        const res = await api('/admin/api/system/port', { method: 'POST', body: { port: nextPort } });
-        if (!isProbeCurrent()) return;
-        const appliedPort = Number(res && res.port) || nextPort;
-        const prevPort = Number(res && res.previousPort) || currentListenPort;
-        currentListenPort = appliedPort;
-        portInput.value = String(appliedPort);
-        if (appliedPort === prevPort) {
-          toast(`监听端口保持为 ${appliedPort}`);
-          return;
-        }
-        const browserPort = effectiveLocationPort(typeof location !== 'undefined' ? location : null);
-        if (browserPort === prevPort && typeof location !== 'undefined') {
-          redirecting = true;
-          const targetURL = buildPortTargetURL(location, appliedPort, '/admin?tab=settings');
-          const healthURL = buildPortTargetURL(location, appliedPort, '/health');
-          const msg = `端口已热切换至 ${appliedPort}，正在自动跳转并重连…`;
-          if (portStatus) {
-            portStatus.hidden = false;
-            portStatus.textContent = msg;
-          }
-          toast(msg);
-          let redirected = false;
-          const deadline = Date.now() + 2500;
-          const schedulePortProbe = (fn, ms) => {
-            if (redirected || !isProbeCurrent()) return;
-            if (typeof schedulePoll === 'function') {
-              schedulePoll(fn, ms, probeRouteSeq);
-              return;
-            }
-            setTimeout(() => {
-              if (!redirected && isProbeCurrent()) fn();
-            }, ms);
-          };
-          const stopPortProbe = () => {
-            if (typeof stopPolling === 'function') {
-              stopPolling(probeRouteSeq);
-            }
-          };
-          const go = () => {
-            if (redirected || !isProbeCurrent()) return;
-            redirected = true;
-            stopPortProbe();
-            location.href = targetURL;
-          };
-          const probe = async () => {
-            if (redirected || !isProbeCurrent()) {
-              stopPortProbe();
-              return;
-            }
-            if (typeof fetch !== 'function') {
-              go();
-              return;
-            }
-            let fetchTimer = null;
-            const fetchOpts = { mode: 'no-cors', cache: 'no-store' };
-            if (typeof AbortController === 'function') {
-              const ctrl = new AbortController();
-              fetchOpts.signal = ctrl.signal;
-              fetchTimer = setTimeout(() => {
-                try { ctrl.abort(); } catch (_) {}
-              }, Math.max(200, deadline - Date.now()));
-            }
-            try {
-              await Promise.resolve(fetch(healthURL, fetchOpts));
-              go();
-            } catch (_) {
-              if (redirected || !isProbeCurrent()) {
-                stopPortProbe();
-                return;
-              }
-              if (Date.now() >= deadline) {
-                go();
-                return;
-              }
-              schedulePortProbe(probe, 400);
-            } finally {
-              if (fetchTimer) clearTimeout(fetchTimer);
-            }
-          };
-          schedulePortProbe(probe, 600);
-        } else {
-          const proxyMsg = `服务已在 ${appliedPort} 监听生效，请同步更新反向代理上游转发端口。`;
-          if (portStatus) {
-            portStatus.hidden = false;
-            portStatus.textContent = proxyMsg;
-          }
-          toast(proxyMsg);
-        }
-      } catch (err) {
-        if (listenPortForm.isConnected !== false) toast(err.message, 'error');
-      } finally {
-        if (!redirecting) {
-          portInput.disabled = !portEditable;
-          if (portSubmit) portSubmit.disabled = !portEditable;
-        }
-      }
-    };
-
-    document.getElementById('sys-settings-form').onsubmit = async (e) => {
-      e.preventDefault();
-      const fd = new FormData(e.target);
-      const payload = {};
-      ['api_rate_per_second', 'api_rate_burst', 'downurl_ttl_seconds', 'page_prefetch_count', 'volume_index_prefetch_remaining_pages']
-        .forEach((k) => { payload[k] = String(fd.get(k) || '').trim(); });
-      const mibPairs = [
-        ['range_block_size', 'range_block_size_mib', 'Range 分块大小'],
-        ['range_cache_max_bytes', 'range_cache_max_mib', 'Range 缓存上限'],
-        ['page_cache_max_bytes', 'page_cache_max_mib', '页面缓存上限'],
-        ['max_page_size', 'max_page_size_mib', '单页最大允许体积'],
-      ];
-      for (const [byteKey, mibField, label] of mibPairs) {
-        const converted = mibInputToBytes(fd.get(mibField));
-        if (converted === null) {
-          toast(`${label} 请输入有效的非负数字 (MiB)`, 'error');
-          return;
-        }
-        payload[byteKey] = converted;
-      }
-      ['volume_index_prefetch_enabled']
-        .forEach((k) => { payload[k] = e.target.elements[k].checked ? 'true' : 'false'; });
-      try {
-        await api('/admin/api/settings', { method: 'PUT', body: payload });
-        state.taxonomies.loaded = false;
-        toast('系统设置已保存');
-        void refreshSettings();
-      } catch (err) { toast(err.message, 'error'); }
-    };
-
-    const apwPwMap = new Map(apwGroups.map((g) => [g.id, g.password || '']));
-    body.querySelectorAll('button[data-apw-toggle]').forEach((btn) => {
-      btn.onclick = () => {
-        const gid = btn.getAttribute('data-apw-toggle');
-        const codeEl = body.querySelector(`code[data-apw-text="${CSS.escape(gid)}"]`);
-        if (!codeEl) return;
-        const shown = codeEl.getAttribute('data-apw-shown') === '1';
-        if (shown) {
-          codeEl.textContent = '••••••••';
-          codeEl.setAttribute('data-apw-shown', '0');
-          btn.textContent = '显示';
-        } else {
-          codeEl.textContent = apwPwMap.get(gid) || '';
-          codeEl.setAttribute('data-apw-shown', '1');
-          btn.textContent = '隐藏';
-        }
-      };
-    });
-    const apwClearBtn = document.getElementById('apw-clear-all');
-    if (apwClearBtn) {
-      apwClearBtn.onclick = async () => {
-        if (!(await confirmModal('确认清空全部已记住的压缩包密码？对应加密卷缓存也将同步清理，下次打开需重新输入密码。', { title: '清空压缩包密码', confirmText: '确认清空' }))) return;
-        if (!apwClearBtn.isConnected) return;
-        try {
-          await api('/admin/api/archive-passwords', { method: 'DELETE' });
-          toast('已清空全部压缩包密码');
-          void refreshSettings();
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    }
-    body.querySelectorAll('button[data-apw-del-group]').forEach((btn) => {
-      btn.onclick = async () => {
-        if (!(await confirmModal('确认删除此条已记住的密码并解除名下全部漫画绑定？', { title: '删除压缩包密码', confirmText: '确认删除' }))) return;
-        if (!btn.isConnected) return;
-        try {
-          await api(`/admin/api/archive-passwords/${encodeURIComponent(btn.getAttribute('data-apw-del-group'))}`, { method: 'DELETE' });
-          toast('压缩包密码已删除');
-          void refreshSettings();
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    });
-    body.querySelectorAll('button[data-apw-del-binding]').forEach((btn) => {
-      btn.onclick = async () => {
-        try {
-          await api(`/admin/api/archive-passwords/bindings/${encodeURIComponent(btn.getAttribute('data-apw-del-binding'))}`, { method: 'DELETE' });
-          toast('已解除该卷密码绑定');
-          void refreshSettings();
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    });
-
-    const diagVerboseToggle = document.getElementById('diag-verbose-toggle');
-    if (diagVerboseToggle) {
-      diagVerboseToggle.onchange = async (e) => {
-        const verbose = e.target.checked;
-        try {
-          await api('/admin/api/diagnostics/config', { method: 'PUT', body: { verbose } });
-          toast(verbose ? '已开启详细诊断记录' : '已切换回精简诊断记录');
-          void refreshSettings();
-        } catch (err) {
-          e.target.checked = !verbose;
-          toast(err.message, 'error');
-        }
-      };
-    }
-    const diagRefreshBtn = document.getElementById('diag-refresh-btn');
-    if (diagRefreshBtn) {
-      diagRefreshBtn.onclick = () => refreshSettings();
-    }
-    const diagClearBtn = document.getElementById('diag-clear-btn');
-    if (diagClearBtn) {
-      diagClearBtn.onclick = async () => {
-        if (!(await confirmModal('确认清空当前所有本地诊断日志？', { title: '清空诊断日志', confirmText: '确认清空' }))) return;
-        if (!diagClearBtn.isConnected) return;
-        try {
-          await api('/admin/api/diagnostics', { method: 'DELETE' });
-          toast('诊断日志已清空');
-          void refreshSettings();
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    }
-
-    if (typeof bindAdminRetainedRecordsCard === 'function') {
-      bindAdminRetainedRecordsCard(body, isCurrent);
-    }
-
-    if (typeof bindAdminFeedbackCard === 'function') {
-      bindAdminFeedbackCard(body, { loading: true }, isCurrent);
-    }
-
-    if (location.hash === '#diagnostics' || location.hash === '#feedback') {
-      const targetId = location.hash === '#feedback' ? 'admin-feedback-card' : 'admin-diagnostics-card';
-      history.replaceState(null, '', location.pathname + location.search);
-      requestAnimationFrame(() => {
-        const targetEl = document.getElementById(targetId)
-          || document.getElementById('admin-feedback-card')
-          || document.getElementById('admin-diagnostics-card');
-        if (targetEl && typeof targetEl.scrollIntoView === 'function') {
-          targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
-      });
-    }
-  }
-
-  // --- Admin Security & API Keys Tab ---

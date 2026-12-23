@@ -38,6 +38,8 @@ type KoboDevice struct {
 	CropMargins                      bool
 	Gamma                            float64
 	AntiRainbow, UnreadOnly          bool
+	Descreen                         int
+	DitherMode                       string
 	DetectedModel                    string
 	DetectedAt                       int64
 	SyncPointJSON                    string
@@ -46,7 +48,7 @@ type KoboDevice struct {
 }
 
 const koboDeviceColumns = `id,user_id,name,token_hash,token_preview,model_id,custom_width,custom_height,
-is_color,reading_direction,spread_mode,crop_margins,gamma,anti_rainbow,unread_only,
+is_color,reading_direction,spread_mode,crop_margins,gamma,anti_rainbow,descreen,dither_mode,unread_only,
 detected_model,detected_at,sync_point_json,last_sync_at,created_at,updated_at,id_format_version`
 
 type koboScanner interface {
@@ -56,7 +58,7 @@ type koboScanner interface {
 func scanKoboDevice(row koboScanner) (d KoboDevice, err error) {
 	err = row.Scan(&d.ID, &d.UserID, &d.Name, &d.TokenHash, &d.TokenPreview, &d.ModelID,
 		&d.CustomWidth, &d.CustomHeight, &d.IsColor, &d.ReadingDirection, &d.SpreadMode,
-		&d.CropMargins, &d.Gamma, &d.AntiRainbow, &d.UnreadOnly, &d.DetectedModel,
+		&d.CropMargins, &d.Gamma, &d.AntiRainbow, &d.Descreen, &d.DitherMode, &d.UnreadOnly, &d.DetectedModel,
 		&d.DetectedAt, &d.SyncPointJSON, &d.LastSyncAt, &d.CreatedAt, &d.UpdatedAt, &d.IDFormatVersion)
 	return
 }
@@ -120,14 +122,20 @@ WHERE token_hash=? AND EXISTS (SELECT 1 FROM users u WHERE u.id=kobo_devices.use
 
 func (s *Store) UpdateKoboDevice(ctx context.Context, d KoboDevice) (KoboDevice, error) {
 	d.Name = strings.TrimSpace(d.Name)
-	if d.Name == "" || d.CustomWidth < 0 || d.CustomHeight < 0 || d.Gamma <= 0 || math.IsNaN(d.Gamma) || math.IsInf(d.Gamma, 0) {
+	d.DitherMode = strings.ToLower(strings.TrimSpace(d.DitherMode))
+	if d.DitherMode == "" {
+		d.DitherMode = "none"
+	}
+	if d.Name == "" || d.CustomWidth < 0 || d.CustomHeight < 0 || d.Gamma <= 0 || math.IsNaN(d.Gamma) || math.IsInf(d.Gamma, 0) ||
+		d.Descreen < 0 || d.Descreen > 100 ||
+		(d.DitherMode != "none" && d.DitherMode != "floyd16" && d.DitherMode != "bayer16") {
 		return KoboDevice{}, errors.New("invalid Kobo device settings")
 	}
 	return scanKoboDevice(s.db.QueryRowContext(ctx, `UPDATE kobo_devices SET
 name=?,model_id=?,custom_width=?,custom_height=?,is_color=?,reading_direction=?,spread_mode=?,
-crop_margins=?,gamma=?,anti_rainbow=?,unread_only=?,updated_at=? WHERE user_id=? AND id=?
+crop_margins=?,gamma=?,anti_rainbow=?,descreen=?,dither_mode=?,unread_only=?,updated_at=? WHERE user_id=? AND id=?
 RETURNING `+koboDeviceColumns, d.Name, d.ModelID, d.CustomWidth, d.CustomHeight, d.IsColor,
-		d.ReadingDirection, d.SpreadMode, d.CropMargins, d.Gamma, d.AntiRainbow, d.UnreadOnly,
+		d.ReadingDirection, d.SpreadMode, d.CropMargins, d.Gamma, d.AntiRainbow, d.Descreen, d.DitherMode, d.UnreadOnly,
 		time.Now().Unix(), UserIDFromContext(ctx), d.ID))
 }
 
