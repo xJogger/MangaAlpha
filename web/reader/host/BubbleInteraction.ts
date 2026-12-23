@@ -19,6 +19,7 @@ interface BubbleController {
 let clickHandler: BubbleClickHandler | null = null;
 let controller: BubbleController | null = null;
 let suppressClickUntil = 0;
+let freeLoupeActive = false;
 
 /**
  * Bridge between the upstream `ReaderViewer` click predicate and the host
@@ -76,9 +77,18 @@ export function isBubbleMagnifierOpen(): boolean {
     return controller?.isOpen() ?? false;
 }
 
+export function setFreeLoupeActive(active: boolean): void {
+    freeLoupeActive = Boolean(active);
+}
+
+export function isFreeLoupeActive(): boolean {
+    return freeLoupeActive;
+}
+
 /** Test hook: clear module-level state without importing React. */
 export function resetBubbleInteractionForTests(): void {
     clickHandler = null;
     controller = null;
     suppressClickUntil = 0;
+    freeLoupeActive = false;
 }

@@ -19,6 +19,7 @@ from e2e_harness import (
     bubble_magnifier_baked_levels_invert_override_src,
     bubble_magnifier_interactions_and_modes,
     bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch,
+    free_loupe_desktop_and_mobile_interactions,
     launch_e2e_browser,
     temporary_server,
 )
@@ -70,6 +71,7 @@ def main():
             bubble_magnifier_interactions_and_modes(fixture)
             bubble_magnifier_baked_levels_invert_override_src(fixture)
             bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch(fixture)
+            free_loupe_desktop_and_mobile_interactions(fixture)
             context.close()
             browser.close()
 

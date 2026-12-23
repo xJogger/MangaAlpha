@@ -59,6 +59,7 @@ import {
     naturalRectToClient,
 } from '@/host/BubbleGeometry.ts';
 import {
+    isFreeLoupeActive,
     registerBubbleClickHandler,
     registerBubbleController,
     suppressBubbleClickFor,
@@ -1647,7 +1648,7 @@ export const ReaderBubbleMagnifier = ({
             setHovered(null);
             const controller = createHoverToZoomController({
                 getSettings: () => settingsRef.current,
-                isOverlayVisible: () => overlayVisibleRef.current,
+                isOverlayVisible: () => overlayVisibleRef.current || isFreeLoupeActive(),
                 hasBlockingModal,
                 getPopup: () => popupRef.current,
                 setPopup: (next) => {

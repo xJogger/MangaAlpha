@@ -18,6 +18,8 @@ export type BubbleMagnifierZoom = 'auto' | '1.5' | '2' | '2.5' | '3';
 export type BubbleDisplayStyle = 'natural_sticker' | 'classic_card';
 export type BubbleKind = 'white' | 'dark' | 'local';
 export type BubbleReadingDirection = 'ltr' | 'rtl';
+export type MagnifierMode = 'off' | 'bubble' | 'loupe';
+export type FreeLoupeSizePreset = 'compact' | 'medium' | 'large';
 
 export interface BubbleRect {
     x: number;
@@ -27,8 +29,10 @@ export interface BubbleRect {
 }
 
 export interface BubbleMagnifierSettings {
-    /** Default off: no listeners, no detection, no visual changes. */
+    /** Default off: strictly mirrors `magnifierMode === 'bubble'` for legacy JSON compatibility. */
     enabled: boolean;
+    /** Unified 3-mode magnifier mode: 'off' | 'bubble' | 'loupe'. */
+    magnifierMode: MagnifierMode;
     /** Optional very thin outlines on the current page/spread. Default off. */
     showOutlines: boolean;
     /** Magnification preference; the popup may clamp it down to fit the viewport. */
@@ -37,6 +41,12 @@ export interface BubbleMagnifierSettings {
     displayStyle: BubbleDisplayStyle;
     /** Desktop fine-pointer hover-to-zoom toggle. Default off. */
     hoverToZoom: boolean;
+    /** PC hold-to-zoom hotkey code for the zero-AI free loupe (default 'KeyZ'). */
+    freeLoupeKey: string;
+    /** Default magnification for the zero-AI free loupe (1.5 ~ 4.0, default 2.2). */
+    freeLoupeZoom: number;
+    /** Rounded-rectangle lens size preset ('compact' | 'medium' | 'large'). */
+    freeLoupeSize: FreeLoupeSizePreset;
 }
 
 export interface BubbleCandidate {
@@ -501,12 +511,210 @@ export const BUBBLE_DISPLAY_STYLE_VALUES: readonly BubbleDisplayStyle[] = Object
     'classic_card',
 ]);
 
+export const MAGNIFIER_MODE_VALUES: readonly MagnifierMode[] = Object.freeze([
+    'off',
+    'bubble',
+    'loupe',
+]);
+
+export const FREE_LOUPE_SIZE_VALUES: readonly FreeLoupeSizePreset[] = Object.freeze([
+    'compact',
+    'medium',
+    'large',
+]);
+
+export const DEFAULT_FREE_LOUPE_KEY = 'KeyZ';
+export const FREE_LOUPE_ZOOM_MIN = 1.5;
+export const FREE_LOUPE_ZOOM_MAX = 4.0;
+export const FREE_LOUPE_ZOOM_DEFAULT = 2.2;
+export const FREE_LOUPE_ZOOM_STEP = 0.25;
+
+export const FORBIDDEN_FREE_LOUPE_CODES: ReadonlySet<string> = new Set([
+    'Escape',
+    'Enter',
+    'NumpadEnter',
+    'Tab',
+    'Backspace',
+    'Delete',
+    'Space',
+    'ArrowLeft',
+    'ArrowRight',
+    'ArrowUp',
+    'ArrowDown',
+    'PageUp',
+    'PageDown',
+    'Home',
+    'End',
+    'KeyA',
+    'KeyD',
+    'KeyW',
+    'KeyS',
+    'Comma',
+    'Period',
+    'ShiftLeft',
+    'ShiftRight',
+    'ControlLeft',
+    'ControlRight',
+    'AltLeft',
+    'AltRight',
+    'MetaLeft',
+    'MetaRight',
+    'CapsLock',
+    'ContextMenu',
+]);
+
+const SAFE_PUNCTUATION_CODES: Readonly<Record<string, string>> = Object.freeze({
+    Backquote: '`',
+    Minus: '-',
+    Equal: '=',
+    BracketLeft: '[',
+    BracketRight: ']',
+    Semicolon: ';',
+    Quote: "'",
+    Slash: '/',
+    Backslash: '\\',
+});
+
+const CHAR_TO_PUNCTUATION_CODE: Readonly<Record<string, string>> = Object.freeze({
+    '`': 'Backquote',
+    '-': 'Minus',
+    '=': 'Equal',
+    '[': 'BracketLeft',
+    ']': 'BracketRight',
+    ';': 'Semicolon',
+    "'": 'Quote',
+    '/': 'Slash',
+    '\\': 'Backslash',
+});
+
+export function clampFreeLoupeZoom(
+    value: unknown,
+    fallback: number = FREE_LOUPE_ZOOM_DEFAULT,
+): number {
+    const parsed =
+        typeof value === 'number'
+            ? value
+            : typeof value === 'string'
+              ? Number.parseFloat(value)
+              : Number.NaN;
+    if (!Number.isFinite(parsed)) return fallback;
+    const clamped = Math.min(FREE_LOUPE_ZOOM_MAX, Math.max(FREE_LOUPE_ZOOM_MIN, parsed));
+    return Math.round(clamped * 100) / 100;
+}
+
+export function normalizeFreeLoupeKeyCode(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^Key[A-Z]$/.test(trimmed)) return trimmed;
+    if (/^Digit[0-9]$/.test(trimmed)) return trimmed;
+    if (Object.prototype.hasOwnProperty.call(SAFE_PUNCTUATION_CODES, trimmed)) return trimmed;
+    const keyMatch = /^key([a-z])$/i.exec(trimmed);
+    if (keyMatch) return `Key${keyMatch[1].toUpperCase()}`;
+    const digitMatch = /^digit([0-9])$/i.exec(trimmed);
+    if (digitMatch) return `Digit${digitMatch[1]}`;
+    if (trimmed.length === 1) {
+        if (/^[a-zA-Z]$/.test(trimmed)) return `Key${trimmed.toUpperCase()}`;
+        if (/^[0-9]$/.test(trimmed)) return `Digit${trimmed}`;
+        if (Object.prototype.hasOwnProperty.call(CHAR_TO_PUNCTUATION_CODE, trimmed)) {
+            return CHAR_TO_PUNCTUATION_CODE[trimmed];
+        }
+    }
+    return null;
+}
+
+export function sanitizeFreeLoupeKey(value: unknown): string {
+    const normalized = normalizeFreeLoupeKeyCode(value);
+    if (!normalized || FORBIDDEN_FREE_LOUPE_CODES.has(normalized)) {
+        return DEFAULT_FREE_LOUPE_KEY;
+    }
+    return normalized;
+}
+
+export function formatFreeLoupeKeyLabel(code: string): string {
+    const safe = sanitizeFreeLoupeKey(code);
+    if (safe.startsWith('Key')) return safe.slice(3);
+    if (safe.startsWith('Digit')) return safe.slice(5);
+    return SAFE_PUNCTUATION_CODES[safe] ?? 'Z';
+}
+
+export type FreeLoupeKeyValidationResult =
+    | { ok: true; code: string; label: string }
+    | { ok: false; reason: 'forbidden' | 'conflict' | 'unsupported' };
+
+export function validateFreeLoupeKeyInput(
+    code: string | undefined,
+    key: string | undefined,
+    conflictingBindings?: readonly string[],
+): FreeLoupeKeyValidationResult {
+    const rawCode = typeof code === 'string' ? code.trim() : '';
+    const rawKey = typeof key === 'string' ? key : '';
+    if (
+        FORBIDDEN_FREE_LOUPE_CODES.has(rawCode) ||
+        rawKey === 'Escape' ||
+        rawKey === ' ' ||
+        rawKey === 'Enter' ||
+        rawKey === 'Tab' ||
+        rawKey === 'Backspace' ||
+        rawKey === 'Delete' ||
+        rawKey.startsWith('Arrow') ||
+        rawKey === 'PageUp' ||
+        rawKey === 'PageDown' ||
+        rawKey === 'Home' ||
+        rawKey === 'End'
+    ) {
+        return { ok: false, reason: 'forbidden' };
+    }
+    const normalized = normalizeFreeLoupeKeyCode(rawCode) ?? normalizeFreeLoupeKeyCode(rawKey);
+    if (!normalized) {
+        return { ok: false, reason: 'unsupported' };
+    }
+    if (FORBIDDEN_FREE_LOUPE_CODES.has(normalized)) {
+        return { ok: false, reason: 'forbidden' };
+    }
+    const label = formatFreeLoupeKeyLabel(normalized);
+    if (conflictingBindings && conflictingBindings.length > 0) {
+        const lowerLabel = label.toLowerCase();
+        const hasConflict = conflictingBindings.some((binding) => {
+            if (typeof binding !== 'string') return false;
+            const trimmed = binding.trim().toLowerCase();
+            if (!trimmed || trimmed.includes('+')) return false;
+            return trimmed === lowerLabel || normalizeFreeLoupeKeyCode(trimmed) === normalized;
+        });
+        if (hasConflict) {
+            return { ok: false, reason: 'conflict' };
+        }
+    }
+    return { ok: true, code: normalized, label };
+}
+
+export function matchesFreeLoupeKey(
+    event: { code?: string; key?: string },
+    configuredCode: string,
+): boolean {
+    const target = sanitizeFreeLoupeKey(configuredCode);
+    if (typeof event.code === 'string' && event.code.trim().length > 0) {
+        const normCode = normalizeFreeLoupeKeyCode(event.code);
+        if (normCode === target) return true;
+        if (normCode !== null) return false;
+    }
+    if (typeof event.key === 'string' && event.key.length > 0) {
+        const normKey = normalizeFreeLoupeKeyCode(event.key);
+        return normKey === target;
+    }
+    return false;
+}
+
 export const DEFAULT_BUBBLE_SETTINGS: BubbleMagnifierSettings = Object.freeze({
     enabled: false,
+    magnifierMode: 'off' as MagnifierMode,
     showOutlines: false,
     zoom: 'auto' as BubbleMagnifierZoom,
     displayStyle: 'natural_sticker' as BubbleDisplayStyle,
     hoverToZoom: false,
+    freeLoupeKey: DEFAULT_FREE_LOUPE_KEY,
+    freeLoupeZoom: FREE_LOUPE_ZOOM_DEFAULT,
+    freeLoupeSize: 'medium' as FreeLoupeSizePreset,
 });
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -517,8 +725,22 @@ export function sanitizeBubbleSettings(value: unknown): BubbleMagnifierSettings 
     const record = asRecord(value);
     const zoom = record.zoom;
     const displayStyle = record.displayStyle;
+    const rawMode =
+        typeof record.magnifierMode === 'string'
+            ? record.magnifierMode
+            : typeof record.mode === 'string'
+              ? record.mode
+              : undefined;
+    const magnifierMode: MagnifierMode =
+        rawMode !== undefined && (MAGNIFIER_MODE_VALUES as readonly string[]).includes(rawMode)
+            ? (rawMode as MagnifierMode)
+            : record.enabled === true
+              ? 'bubble'
+              : 'off';
+    const freeLoupeSize = record.freeLoupeSize;
     return {
-        enabled: record.enabled === true,
+        enabled: magnifierMode === 'bubble',
+        magnifierMode,
         showOutlines: record.showOutlines === true,
         zoom:
             typeof zoom === 'string' && (BUBBLE_MAGNIFIER_ZOOM_VALUES as readonly string[]).includes(zoom)
@@ -530,11 +752,41 @@ export function sanitizeBubbleSettings(value: unknown): BubbleMagnifierSettings 
                 ? (displayStyle as BubbleDisplayStyle)
                 : DEFAULT_BUBBLE_SETTINGS.displayStyle,
         hoverToZoom: record.hoverToZoom === true,
+        freeLoupeKey: sanitizeFreeLoupeKey(record.freeLoupeKey),
+        freeLoupeZoom: clampFreeLoupeZoom(record.freeLoupeZoom, DEFAULT_BUBBLE_SETTINGS.freeLoupeZoom),
+        freeLoupeSize:
+            typeof freeLoupeSize === 'string' &&
+            (FREE_LOUPE_SIZE_VALUES as readonly string[]).includes(freeLoupeSize)
+                ? (freeLoupeSize as FreeLoupeSizePreset)
+                : DEFAULT_BUBBLE_SETTINGS.freeLoupeSize,
     };
 }
 
+export function withMagnifierMode(
+    settings: BubbleMagnifierSettings,
+    mode: MagnifierMode,
+): BubbleMagnifierSettings {
+    return sanitizeBubbleSettings({
+        ...settings,
+        magnifierMode: mode,
+        enabled: mode === 'bubble',
+    });
+}
+
+export function resolveEffectiveMagnifierMode(
+    settings: BubbleMagnifierSettings,
+    hardwareSupported: boolean = isBubbleZoomHardwareSupported(),
+): MagnifierMode {
+    const safe = sanitizeBubbleSettings(settings);
+    if (safe.magnifierMode === 'bubble' && !hardwareSupported) {
+        return 'off';
+    }
+    return safe.magnifierMode;
+}
+
 export function bubbleSettingsSignature(settings: BubbleMagnifierSettings): string {
-    return `${settings.enabled ? 1 : 0}:${settings.showOutlines ? 1 : 0}:${settings.zoom}:${settings.displayStyle}:${settings.hoverToZoom ? 1 : 0}`;
+    const safe = sanitizeBubbleSettings(settings);
+    return `${safe.enabled ? 1 : 0}:${safe.showOutlines ? 1 : 0}:${safe.zoom}:${safe.displayStyle}:${safe.hoverToZoom ? 1 : 0}:${safe.magnifierMode}:${safe.freeLoupeKey}:${safe.freeLoupeZoom}:${safe.freeLoupeSize}`;
 }
 
 export function isBubbleRect(value: unknown): value is BubbleRect {

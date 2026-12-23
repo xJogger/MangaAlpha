@@ -888,10 +888,74 @@ def _bub_enabled(settings, scope_key):
     config = _bub_bubble_value(settings, scope_key)
     if not isinstance(config, dict):
         return False
+    mode = config.get("magnifierMode")
+    if isinstance(mode, str):
+        return mode == "bubble"
     value = config.get("enabled")
     if isinstance(value, str):
         return value.strip().lower() in ("1", "true", "yes", "on")
     return bool(value)
+
+
+def _bub_mode(settings, scope_key):
+    config = _bub_bubble_value(settings, scope_key)
+    if not isinstance(config, dict):
+        return "off"
+    mode = config.get("magnifierMode")
+    if isinstance(mode, str) and mode in ("off", "bubble", "loupe"):
+        return mode
+    return "bubble" if _bub_enabled(settings, scope_key) else "off"
+
+
+def _loupe_el(page):
+    return page.locator('[data-reader-free-loupe="true"]')
+
+
+def _loupe_wait_visible(page, timeout=5000):
+    el = _loupe_el(page)
+    el.wait_for(state="visible", timeout=timeout)
+    return el
+
+
+def _loupe_wait_hidden(page, timeout=4000):
+    el = _loupe_el(page)
+    deadline = time.monotonic() + timeout / 1000
+    while time.monotonic() < deadline:
+        if el.count() == 0 or not el.first.is_visible():
+            return
+        page.wait_for_timeout(60)
+    raise AssertionError("free loupe stayed visible")
+
+
+def _loupe_canvas_sample(page):
+    canvas = page.locator('canvas[data-reader-free-loupe-canvas="true"]')
+    canvas.wait_for(state="visible", timeout=5000)
+    return canvas.evaluate(
+        """(el) => {
+            const ctx = el.getContext('2d');
+            if (!ctx || el.width <= 0 || el.height <= 0) {
+                return { width: el.width, height: el.height, bright: 0, dark: 0, red: 0, filter: '' };
+            }
+            const data = ctx.getImageData(0, 0, el.width, el.height).data;
+            let bright = 0;
+            let dark = 0;
+            let red = 0;
+            for (let i = 0; i < data.length; i += 16) {
+                const r = data[i], g = data[i + 1], b = data[i + 2];
+                if (r > 210 && g > 210 && b > 210) bright += 1;
+                if (r < 80 && g < 80 && b < 80) dark += 1;
+                if (r > 130 && g < 60 && b < 60) red += 1;
+            }
+            return {
+                width: el.width,
+                height: el.height,
+                bright,
+                dark,
+                red,
+                filter: getComputedStyle(el).filter || '',
+            };
+        }"""
+    )
 
 
 def _bub_has_setting(settings, scope_key, setting_key="webUI_bubbleMagnifier"):
@@ -1063,10 +1127,12 @@ def bubble_magnifier_interactions_and_modes(fixture):
 
             # --- Series-scoped enablement through the Bubble settings tab. ---
             _bub_open_settings(page)
-            enable_box = _bub_checkbox(page, "启用气泡放大")
-            enable_box.wait_for(state="attached", timeout=10000)
-            if not enable_box.is_checked():
-                enable_box.check()
+            bubble_mode_btn = page.locator('[data-reader-magnifier-setting-mode="bubble"]')
+            bubble_mode_btn.wait_for(state="visible", timeout=10000)
+            bubble_mode_btn.click()
+            page.locator('[data-reader-bubble-e1-hint="true"]').wait_for(
+                state="visible", timeout=10000
+            )
             snapshot = wait_settings(
                 lambda current: _bub_enabled(current, bubbles_key),
                 "series bubble magnifier setting was not persisted",
@@ -1130,24 +1196,33 @@ def bubble_magnifier_interactions_and_modes(fixture):
             goto_page("Page #1")
 
             # --- Overlay quick toggle stays in sync with the series setting. ---
+            quick_bubble = page.locator('[data-reader-magnifier-mode="bubble"]')
+            quick_off = page.locator('[data-reader-magnifier-mode="off"]')
             ensure_reader_overlay_visible(
                 page,
-                page.get_by_role("button", name="气泡放大已开启", exact=True),
+                quick_bubble,
                 hotkey="m",
                 timeout=10.0,
             )
-            page.get_by_role("button", name="气泡放大已开启", exact=True).click()
+            assert quick_bubble.get_attribute("aria-pressed") == "true", (
+                "overlay quick control did not reflect enabled bubble mode"
+            )
+            quick_off.click()
             wait_settings(
                 lambda current: not _bub_enabled(current, bubbles_key),
                 "overlay quick control did not disable the bubble magnifier",
             )
-            page.get_by_role("button", name="开启气泡放大", exact=True).click()
+            quick_bubble.click()
             wait_settings(
                 lambda current: _bub_enabled(current, bubbles_key),
                 "overlay quick control did not re-enable the bubble magnifier",
             )
-            page.get_by_role("button", name="气泡放大已开启", exact=True).wait_for(
-                state="visible", timeout=10000
+            page.wait_for_function(
+                """() => {
+                    const btn = document.querySelector('[data-reader-magnifier-mode="bubble"]');
+                    return Boolean(btn && btn.getAttribute('aria-pressed') === 'true');
+                }""",
+                timeout=10000,
             )
             _bub_close_overlay(page)
 
@@ -1856,9 +1931,10 @@ def bubble_magnifier_baked_levels_invert_override_src(fixture):
 
             # Verify 3B-P1-1 live in browser: disabling bubble magnifier immediately clears unfiltered ImageBitmap/registry,
             # and re-enabling restores the in-memory blob source cleanly with zero extra page fetches.
-            quick_on = page.get_by_role("button", name="气泡放大已开启", exact=True)
-            ensure_reader_overlay_visible(page, quick_on, hotkey="m", timeout=10.0)
-            quick_on.click()
+            quick_off = page.locator('[data-reader-magnifier-mode="off"]')
+            quick_bubble = page.locator('[data-reader-magnifier-mode="bubble"]')
+            ensure_reader_overlay_visible(page, quick_off, hotkey="m", timeout=10.0)
+            quick_off.click()
             page.wait_for_function(
                 """() => {
                     const img = document.querySelector('img[data-reader-page-image="true"][alt="Page #1"]');
@@ -1867,7 +1943,7 @@ def bubble_magnifier_baked_levels_invert_override_src(fixture):
                 }""",
                 timeout=10000,
             )
-            page.get_by_role("button", name="开启气泡放大", exact=True).click()
+            quick_bubble.click()
             page.wait_for_function(
                 """() => {
                     const img = document.querySelector('img[data-reader-page-image="true"][alt="Page #1"]');
@@ -1891,13 +1967,13 @@ def bubble_magnifier_baked_levels_invert_override_src(fixture):
 
 
 def bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch(fixture):
-    """Wave 2B hardware admission gate E2E: missing WASM SIMD hides quick button, disables settings, and fetches 0 .wasm/.mabm assets."""
+    """Hardware admission gate E2E: missing WASM SIMD disables AI bubble, keeps free loupe usable, and fetches 0 .wasm/.mabm assets."""
     (book,) = fixture.books("Bubbles")
     bubbles_key = f"webui.reader.series.{fixture.series['Bubbles']}"
     setting_key = "webUI_bubbleMagnifier"
 
     try:
-        # Even if the user previously enabled bubble zoom on another device, an unsupported browser must keep it inert.
+        # Even if the user previously enabled AI bubble zoom on another device, an unsupported browser must keep AI inert.
         fixture.settings({
             "webUI_readingMode": "0",
             "webUI_readingDirection": "1",
@@ -1922,12 +1998,15 @@ def bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch(fixture):
         with reader_page(fixture) as page:
             wasm_requests = []
             model_requests = []
+            page_requests = []
 
             def record_asset_req(request):
                 if "bubble_core.wasm" in request.url:
                     wasm_requests.append(request.url)
                 if "bubble_micro_unet_v2.mabm" in request.url:
                     model_requests.append(request.url)
+                if f"/api/v1/books/{book['id']}/pages/" in request.url:
+                    page_requests.append(request.url)
 
             page.on("request", record_asset_req)
             page.add_init_script("WebAssembly.validate = () => false;")
@@ -1937,17 +2016,24 @@ def bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch(fixture):
             )
             page.wait_for_timeout(350)
 
-            # 1. Quick toggle button must be completely hidden when WASM SIMD is unavailable.
+            # 1. Quick control MUST stay visible without WASM SIMD, with AI bubble disabled and free loupe enabled.
             settings_btn = page.get_by_role("button", name=re.compile("设置|Settings"))
             ensure_reader_overlay_visible(page, settings_btn, hotkey="m", timeout=10.0)
-            assert page.get_by_role("button", name="开启气泡放大", exact=True).count() == 0, (
-                "bubble quick button (off) must be hidden without WASM SIMD"
-            )
-            assert page.get_by_role("button", name="气泡放大已开启", exact=True).count() == 0, (
-                "bubble quick button (on) must be hidden without WASM SIMD"
+            quick_wrap = page.locator('[data-reader-magnifier-quick="true"]')
+            quick_wrap.wait_for(state="visible", timeout=10000)
+            quick_bubble = page.locator('[data-reader-magnifier-mode="bubble"]')
+            quick_loupe = page.locator('[data-reader-magnifier-mode="loupe"]')
+            quick_off = page.locator('[data-reader-magnifier-mode="off"]')
+            assert quick_bubble.is_disabled(), "AI bubble quick button must be disabled without WASM SIMD"
+            assert not quick_loupe.is_disabled(), "free loupe quick button must stay enabled without WASM SIMD"
+            assert not quick_off.is_disabled(), "off quick button must stay enabled without WASM SIMD"
+            quick_notice = page.locator('[data-reader-bubble-unsupported-quick="true"]')
+            quick_notice.wait_for(state="visible", timeout=5000)
+            assert "WASM SIMD" in (quick_notice.text_content() or ""), (
+                f"expected WASM SIMD notice in quick control, got {quick_notice.text_content()!r}"
             )
 
-            # 2. Settings tab must disable toggle and show clear Chinese hardware-unsupported notice.
+            # 2. Settings tab must disable AI bubble button, keep loupe usable, and show WebAssembly SIMD notice.
             settings_btn.click()
             tab = page.get_by_role("tab", name=re.compile("气泡|Bubble"))
             tab.wait_for(state="visible", timeout=10000)
@@ -1958,12 +2044,13 @@ def bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch(fixture):
             assert "WebAssembly SIMD" in notice_text, (
                 f"expected WebAssembly SIMD notice in bubble settings, got {notice_text!r}"
             )
-            enable_box = _bub_checkbox(page, "启用气泡放大")
-            enable_box.wait_for(state="attached", timeout=10000)
-            assert enable_box.is_disabled(), "bubble enable toggle must be disabled without WASM SIMD"
-            assert not enable_box.is_checked(), "bubble enable toggle must render unchecked without WASM SIMD"
+            setting_bubble = page.locator('[data-reader-magnifier-setting-mode="bubble"]')
+            setting_loupe = page.locator('[data-reader-magnifier-setting-mode="loupe"]')
+            assert setting_bubble.is_disabled(), "AI bubble setting button must be disabled without WASM SIMD"
+            assert setting_bubble.get_attribute("aria-pressed") == "false"
+            assert not setting_loupe.is_disabled(), "free loupe setting button must remain enabled without WASM SIMD"
 
-            # 3. Clicking a speech bubble must NOT open popup or render outlines, and 0 .wasm/.mabm assets are fetched.
+            # 3. Clicking a speech bubble must NOT open AI popup or render outlines, and 0 .wasm/.mabm assets are fetched.
             _bub_close_settings_and_overlay(page)
             pt = _bubble_client_point(page, "Page #1", 380, 205)
             page.mouse.click(pt["x"], pt["y"])
@@ -1974,6 +2061,32 @@ def bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch(fixture):
             assert page.locator("[data-reader-bubble-outline]").count() == 0, (
                 "bubble outlines must never render when WASM SIMD is unsupported"
             )
+
+            # 4. Switching to 'loupe' on the SAME no-WASM-SIMD browser works 100% with 0 .wasm/.mabm/page refetches.
+            ensure_reader_overlay_visible(page, quick_loupe, hotkey="m", timeout=10.0)
+            quick_loupe.click()
+            _bub_wait_settings(
+                fixture,
+                page,
+                lambda cur: _bub_mode(cur, bubbles_key) == "loupe",
+                "free loupe mode was not persisted on no-WASM-SIMD browser",
+            )
+            _bub_close_overlay(page)
+            req_before = len(page_requests)
+            page.mouse.move(pt["x"], pt["y"])
+            page.keyboard.down("z")
+            loupe = _loupe_wait_visible(page)
+            assert loupe.get_attribute("data-reader-free-loupe-trigger") == "hotkey"
+            sample = _loupe_canvas_sample(page)
+            assert sample["bright"] > 0 and sample["dark"] > 0, (
+                f"no-WASM-SIMD free loupe canvas did not paint decoded page pixels: {sample}"
+            )
+            page.keyboard.up("z")
+            _loupe_wait_hidden(page)
+
+            assert len(page_requests) == req_before, (
+                f"no-WASM-SIMD free loupe issued extra page fetches: {page_requests[req_before:]}"
+            )
             assert len(wasm_requests) == 0, (
                 f"unsupported browser must issue 0 bubble_core.wasm fetches, saw {wasm_requests}"
             )
@@ -1981,7 +2094,343 @@ def bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch(fixture):
                 f"unsupported browser must issue 0 bubble_micro_unet_v2.mabm fetches, saw {model_requests}"
             )
             page.remove_listener("request", record_asset_req)
-            print("PASS no-WASM-SIMD browser hides quick toggle, disables bubble settings, and issues 0 .wasm/.mabm fetches")
+            print("PASS no-WASM-SIMD browser disables AI bubble, keeps free loupe working, and issues 0 .wasm/.mabm fetches")
     finally:
+        fixture.settings({setting_key: None}, key=bubbles_key)
+
+
+def free_loupe_desktop_and_mobile_interactions(fixture):
+    """Exercise zero-AI free loupe across PC (Z hold, right-drag, wheel 1.5x~4x, Shift+Right, custom key, E1) and mobile touch."""
+    (book,) = fixture.books("Bubbles")
+    bubbles_key = f"webui.reader.series.{fixture.series['Bubbles']}"
+    setting_key = "webUI_bubbleMagnifier"
+    blank_point = (240, 310)
+
+    try:
+        fixture.settings({
+            "webUI_readingMode": "0",
+            "webUI_readingDirection": "1",
+            "webUI_pageScaleMode": None,
+            "webUI_shouldUseAutoWebtoonMode": "false",
+            setting_key: None,
+        })
+        fixture.settings({setting_key: None}, key=bubbles_key)
+        fixture.call("PATCH", fixture.progress(book), {"page": 1, "completed": False})
+
+        with reader_page(fixture) as page:
+            wasm_requests = []
+            model_requests = []
+            page_requests = []
+
+            def record_req(request):
+                if "bubble_core.wasm" in request.url:
+                    wasm_requests.append(request.url)
+                if "bubble_micro_unet_v2.mabm" in request.url:
+                    model_requests.append(request.url)
+                if f"/api/v1/books/{book['id']}/pages/" in request.url:
+                    page_requests.append(request.url)
+
+            page.on("request", record_req)
+            page.goto(fixture.entry("Bubbles", book), wait_until="domcontentloaded")
+            page.locator('img[data-reader-page-image="true"][alt="Page #1"]').wait_for(
+                state="visible", timeout=20000
+            )
+            page.wait_for_timeout(300)
+
+            pt = _bubble_client_point(page, "Page #1", 380, 205)
+
+            # 1. Mode 'off': Z hold does NOT open loupe, right-click passes native contextmenu.
+            page.evaluate(
+                """() => {
+                    window.__loupeCtxEvents = [];
+                    window.__loupeCtxHandler = (e) => {
+                        window.__loupeCtxEvents.push({
+                            shiftKey: Boolean(e.shiftKey),
+                            defaultPrevented: Boolean(e.defaultPrevented),
+                        });
+                    };
+                    window.addEventListener('contextmenu', window.__loupeCtxHandler, false);
+                }"""
+            )
+            page.mouse.move(pt["x"], pt["y"])
+            page.keyboard.down("z")
+            page.wait_for_timeout(150)
+            assert _loupe_el(page).count() == 0, "free loupe opened while magnifier mode is off"
+            page.keyboard.up("z")
+            page.mouse.click(pt["x"], pt["y"], button="right")
+            off_ctx = page.evaluate("() => window.__loupeCtxEvents[window.__loupeCtxEvents.length - 1]")
+            assert off_ctx and off_ctx["defaultPrevented"] is False, (
+                f"mode 'off' must not intercept right-click contextmenu: {off_ctx}"
+            )
+
+            # 2. Switch to 'loupe' mode via quick control; verify per-series persistence & zero WASM/MABM fetch.
+            quick_loupe = page.locator('[data-reader-magnifier-mode="loupe"]')
+            ensure_reader_overlay_visible(page, quick_loupe, hotkey="m", timeout=10.0)
+            quick_loupe.click()
+            snapshot = _bub_wait_settings(
+                fixture,
+                page,
+                lambda cur: _bub_mode(cur, bubbles_key) == "loupe" and not _bub_enabled(cur, bubbles_key),
+                "free loupe mode was not persisted per series",
+            )
+            assert not _bub_has_setting(snapshot, GLOBAL_SETTING), (
+                "enabling per-series free loupe leaked into global settings"
+            )
+            _bub_close_overlay(page)
+
+            # 3. Hold Z -> 60fps loupe opens, renders real pixels with 0 page refetches & 0 WASM/MABM, releases cleanly.
+            req_before = len(page_requests)
+            page.mouse.move(pt["x"], pt["y"])
+            page.keyboard.down("z")
+            loupe = _loupe_wait_visible(page)
+            assert loupe.get_attribute("data-reader-free-loupe-trigger") == "hotkey"
+            badge_text = (page.locator('[data-reader-free-loupe-badge="true"]').text_content() or "").strip()
+            assert badge_text == "2.2x", f"expected default 2.2x badge, got {badge_text!r}"
+            sample = _loupe_canvas_sample(page)
+            assert sample["bright"] > 0 and sample["dark"] > 0 and sample["red"] > 0, (
+                f"free loupe canvas did not paint decoded page pixels: {sample}"
+            )
+            assert "drop-shadow" not in sample["filter"].lower()
+            box_before = loupe.bounding_box()
+            pt2 = _bubble_client_point(page, "Page #1", 215, 415)
+            page.mouse.move(pt2["x"], pt2["y"])
+            page.wait_for_timeout(120)
+            box_after = loupe.bounding_box()
+            assert box_before and box_after and (
+                abs(box_after["x"] - box_before["x"]) > 5 or abs(box_after["y"] - box_before["y"]) > 5
+            ), f"free loupe did not follow mouse movement: {box_before} -> {box_after}"
+
+            # 4. Mouse wheel live zoom (1.5x ~ 4.0x, step 0.25x) without flipping page.
+            page.mouse.wheel(0, -120)
+            page.wait_for_timeout(80)
+            assert loupe.get_attribute("data-reader-free-loupe-zoom") == "2.45", (
+                f"expected 2.45 zoom after one wheel-up, got {loupe.get_attribute('data-reader-free-loupe-zoom')!r}"
+            )
+            for _ in range(10):
+                page.mouse.wheel(0, -120)
+            page.wait_for_timeout(80)
+            assert loupe.get_attribute("data-reader-free-loupe-zoom") == "4", (
+                f"expected 4x max zoom clamp, got {loupe.get_attribute('data-reader-free-loupe-zoom')!r}"
+            )
+            for _ in range(15):
+                page.mouse.wheel(0, 120)
+            page.wait_for_timeout(80)
+            assert loupe.get_attribute("data-reader-free-loupe-zoom") == "1.5", (
+                f"expected 1.5x min zoom clamp, got {loupe.get_attribute('data-reader-free-loupe-zoom')!r}"
+            )
+            assert page.locator('img[data-reader-page-image="true"][alt="Page #1"]').is_visible(), (
+                "wheel zoom while loupe active unexpectedly flipped page"
+            )
+            page.keyboard.up("z")
+            _loupe_wait_hidden(page)
+            _bub_wait_settings(
+                fixture,
+                page,
+                lambda cur: (_bub_bubble_value(cur, bubbles_key) or {}).get("freeLoupeZoom") == 1.5,
+                "wheel-adjusted freeLoupeZoom was not persisted",
+            )
+
+            # 5. Plain right-drag opens loupe & suppresses native contextmenu; release closes cleanly.
+            page.mouse.move(pt["x"], pt["y"])
+            page.mouse.down(button="right")
+            loupe = _loupe_wait_visible(page)
+            assert loupe.get_attribute("data-reader-free-loupe-trigger") == "right_drag"
+            page.mouse.move(pt2["x"], pt2["y"])
+            page.wait_for_timeout(80)
+            page.mouse.up(button="right")
+            _loupe_wait_hidden(page)
+
+            # 6. Shift + Right-Click rescue hatch passes native browser contextmenu through.
+            prev_ctx_count = page.evaluate("() => window.__loupeCtxEvents.length")
+            page.keyboard.down("Shift")
+            page.mouse.click(pt["x"], pt["y"], button="right")
+            page.keyboard.up("Shift")
+            page.wait_for_timeout(120)
+            shift_ctx = page.evaluate(
+                "(prev) => window.__loupeCtxEvents.slice(prev).pop() || null",
+                prev_ctx_count,
+            )
+            assert shift_ctx and shift_ctx["shiftKey"] is True and shift_ctx["defaultPrevented"] is False, (
+                f"Shift+Right-Click rescue hatch must pass native menu through: {shift_ctx}"
+            )
+            assert _loupe_el(page).count() == 0, "Shift+Right-Click must not open free loupe"
+
+            # 7. Focused editable input must NOT have Z stolen by free loupe.
+            page.evaluate(
+                """() => {
+                    const inp = document.createElement('input');
+                    inp.id = '__e2e_loupe_input_guard';
+                    inp.style.cssText = 'position:fixed;top:4px;left:4px;z-index:99999;';
+                    document.body.appendChild(inp);
+                    inp.focus();
+                }"""
+            )
+            page.keyboard.down("z")
+            page.wait_for_timeout(120)
+            assert _loupe_el(page).count() == 0, "free loupe stole Z key while an input had focus"
+            page.keyboard.up("z")
+            page.evaluate("() => document.getElementById('__e2e_loupe_input_guard')?.remove()")
+
+            # 8. Custom PC hotkey in Settings: reject forbidden ArrowLeft, accept X, and reset to Z.
+            _bub_open_settings(page)
+            key_btn = page.locator('[data-reader-loupe-key-button="true"]')
+            key_btn.wait_for(state="visible", timeout=10000)
+            key_btn.click()
+            page.keyboard.press("ArrowLeft")
+            page.locator('[data-reader-loupe-key-error="true"]').wait_for(state="visible", timeout=5000)
+            page.keyboard.press("x")
+            page.wait_for_function(
+                """() => {
+                    const b = document.querySelector('[data-reader-loupe-key-button="true"]');
+                    return Boolean(b && (b.textContent || '').includes('当前：X'));
+                }""",
+                timeout=5000,
+            )
+            _bub_close_settings_and_overlay(page)
+            page.mouse.move(pt["x"], pt["y"])
+            page.keyboard.down("z")
+            page.wait_for_timeout(100)
+            assert _loupe_el(page).count() == 0, "old Z key still opened loupe after rebinding to X"
+            page.keyboard.up("z")
+            page.keyboard.down("x")
+            _loupe_wait_visible(page)
+            page.keyboard.up("x")
+            _loupe_wait_hidden(page)
+
+            _bub_open_settings(page)
+            page.locator('[data-reader-loupe-key-reset="true"]').click()
+            page.wait_for_function(
+                """() => {
+                    const b = document.querySelector('[data-reader-loupe-key-button="true"]');
+                    return Boolean(b && (b.textContent || '').includes('当前：Z'));
+                }""",
+                timeout=5000,
+            )
+            _bub_close_settings_and_overlay(page)
+
+            # Assert 0 WASM / 0 MABM / 0 extra page fetches across ALL free-loupe operations so far!
+            assert len(page_requests) == req_before, (
+                f"free loupe issued extra page fetches: {page_requests[req_before:]}"
+            )
+            assert len(wasm_requests) == 0, f"free loupe must never fetch bubble_core.wasm: {wasm_requests}"
+            assert len(model_requests) == 0, f"free loupe must never fetch bubble_micro_unet_v2.mabm: {model_requests}"
+
+            # 9. Decision E1: in AI 'bubble' mode, holding Z over non-bubble area temporarily opens free loupe.
+            quick_bubble = page.locator('[data-reader-magnifier-mode="bubble"]')
+            ensure_reader_overlay_visible(page, quick_bubble, hotkey="m", timeout=10.0)
+            quick_bubble.click()
+            _bub_wait_settings(
+                fixture,
+                page,
+                lambda cur: _bub_mode(cur, bubbles_key) == "bubble",
+                "switching to bubble mode failed before E1 check",
+            )
+            _bub_close_overlay(page)
+            blank_pt = _bubble_client_point(page, "Page #1", *blank_point)
+            page.mouse.move(blank_pt["x"], blank_pt["y"])
+            page.keyboard.down("z")
+            e1_loupe = _loupe_wait_visible(page)
+            assert e1_loupe.get_attribute("data-reader-free-loupe-mode") == "bubble"
+            assert e1_loupe.get_attribute("data-reader-free-loupe-trigger") == "hotkey"
+            page.keyboard.up("z")
+            _loupe_wait_hidden(page)
+
+            # 10. Mobile touch (390x844): 350ms long-press opens loupe ABOVE finger, top-edge flips BELOW, two-finger cancels!
+            fixture.settings(
+                {setting_key: json.dumps({"magnifierMode": "loupe", "enabled": False, "freeLoupeZoom": 2.2})},
+                key=bubbles_key,
+            )
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.goto(fixture.entry("Bubbles", book), wait_until="domcontentloaded")
+            page.locator('img[data-reader-page-image="true"][alt="Page #1"]').wait_for(
+                state="visible", timeout=20000
+            )
+            page.wait_for_timeout(300)
+
+            mid_pt = _bubble_client_point(page, "Page #1", 320, 500)
+            top_pt = _bubble_client_point(page, "Page #1", 320, 70)
+            page.evaluate(
+                """({ x, y }) => {
+                    const mkTouch = (target, id, cx, cy) => {
+                        if (typeof Touch === 'function') {
+                            try {
+                                return new Touch({ identifier: id, target, clientX: cx, clientY: cy, pageX: cx, pageY: cy, screenX: cx, screenY: cy });
+                            } catch (_) {
+                                // WebKit exposes Touch as a non-constructable interface; fall back to TouchLike.
+                            }
+                        }
+                        return { identifier: id, target, clientX: cx, clientY: cy, pageX: cx, pageY: cy, screenX: cx, screenY: cy };
+                    };
+                    window.__dispatchLoupeTouch = (type, active, changed) => {
+                        const target = document.querySelector('img[data-reader-page-image="true"][alt="Page #1"]');
+                        if (!target) throw new Error('missing Page #1 image');
+                        const ev = new Event(type, { bubbles: true, cancelable: true });
+                        Object.defineProperty(ev, 'touches', { value: active.map((t) => mkTouch(target, t.id, t.x, t.y)) });
+                        Object.defineProperty(ev, 'targetTouches', { value: active.map((t) => mkTouch(target, t.id, t.x, t.y)) });
+                        Object.defineProperty(ev, 'changedTouches', { value: changed.map((t) => mkTouch(target, t.id, t.x, t.y)) });
+                        target.dispatchEvent(ev);
+                    };
+                    window.__dispatchLoupeTouch('touchstart', [{ id: 1, x, y }], [{ id: 1, x, y }]);
+                }""",
+                {"x": mid_pt["x"], "y": mid_pt["y"]},
+            )
+            page.wait_for_timeout(440)
+            touch_loupe = _loupe_wait_visible(page)
+            assert touch_loupe.get_attribute("data-reader-free-loupe-trigger") == "touch"
+            above_box = touch_loupe.bounding_box()
+            assert above_box and above_box["y"] + above_box["height"] < mid_pt["y"], (
+                f"mobile loupe should sit ABOVE finger (finger y={mid_pt['y']}), got {above_box}"
+            )
+            assert above_box["x"] >= 0 and above_box["x"] + above_box["width"] <= 391
+            assert above_box["y"] >= 0 and above_box["y"] + above_box["height"] <= 845
+
+            # Drag finger near top edge -> loupe flips BELOW finger cleanly inside viewport.
+            page.evaluate(
+                """({ x, y }) => {
+                    window.__dispatchLoupeTouch('touchmove', [{ id: 1, x, y }], [{ id: 1, x, y }]);
+                }""",
+                {"x": top_pt["x"], "y": top_pt["y"]},
+            )
+            page.wait_for_timeout(120)
+            below_box = touch_loupe.bounding_box()
+            assert below_box and below_box["y"] > top_pt["y"], (
+                f"near-top mobile loupe should flip BELOW finger (finger y={top_pt['y']}), got {below_box}"
+            )
+            assert below_box["x"] >= 0 and below_box["x"] + below_box["width"] <= 391
+            assert below_box["y"] >= 0 and below_box["y"] + below_box["height"] <= 845
+
+            # Two-finger touch immediately cancels active loupe to yield to pinch-zoom!
+            page.evaluate(
+                """({ x, y }) => {
+                    window.__dispatchLoupeTouch(
+                        'touchstart',
+                        [{ id: 1, x, y }, { id: 2, x: x + 40, y: y + 40 }],
+                        [{ id: 2, x: x + 40, y: y + 40 }]
+                    );
+                }""",
+                {"x": top_pt["x"], "y": top_pt["y"]},
+            )
+            _loupe_wait_hidden(page)
+            page.evaluate(
+                """({ x, y }) => {
+                    window.__dispatchLoupeTouch('touchend', [], [{ id: 1, x, y }, { id: 2, x: x + 40, y: y + 40 }]);
+                    delete window.__dispatchLoupeTouch;
+                }""",
+                {"x": top_pt["x"], "y": top_pt["y"]},
+            )
+
+            page.remove_listener("request", record_req)
+            print(
+                "PASS free loupe PC (Z hold, right-drag, wheel 1.5x~4x, Shift+Right rescue, custom key, E1) "
+                "and mobile touch (above-finger offset, top-edge flip, two-finger pinch cancel)"
+            )
+    finally:
+        fixture.settings({
+            "webUI_readingMode": "0",
+            "webUI_readingDirection": "0",
+            "webUI_pageScaleMode": None,
+            "webUI_shouldUseAutoWebtoonMode": "false",
+            setting_key: None,
+        })
         fixture.settings({setting_key: None}, key=bubbles_key)
 

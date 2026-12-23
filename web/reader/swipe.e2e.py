@@ -651,10 +651,10 @@ def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books
         )
         expect(quick_settings).to_be_visible()
         quick_settings.click()
-        bubble_toggle = page.get_by_role("button", name="开启气泡放大", exact=True)
+        bubble_toggle = page.locator('[data-reader-magnifier-mode="bubble"]')
         expect(bubble_toggle).to_be_visible()
         bubble_toggle.click()
-        expect(page.get_by_role("button", name="气泡放大已开启", exact=True)).to_be_visible()
+        expect(bubble_toggle).to_have_attribute("aria-pressed", "true")
         # Close the quick-settings dialog first; Escape may also dismiss the overlay.
         page.keyboard.press("Escape")
         expect(page.get_by_role("dialog")).not_to_be_visible()
@@ -766,6 +766,76 @@ def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books
         # nodes). Assert the actual page image so this check is independent of
         # overlay visibility.
         expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+
+        # 6. Mobile free loupe mode ('loupe'): fast swipes still turn pages, long-press drags loupe, two-finger cancels.
+        page.evaluate("""() => {
+            Object.defineProperty(window, 'visualViewport', {
+                configurable: true,
+                value: { scale: 1, width: 390, height: 844, offsetLeft: 0, offsetTop: 0 },
+            });
+        }""")
+        bubble_setting_toggle(json.dumps({"magnifierMode": "loupe", "enabled": False, "freeLoupeZoom": 2.2}))
+        page.goto(entry_url)
+        expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+        expect_indicator(page, 1, rtl=True, total=4)
+        page.wait_for_timeout(200)
+
+        # Normal horizontal swipe turns pages cleanly without opening free loupe.
+        dispatch_swipe(page, cdp, 80, 422, 200, 422)
+        expect_indicator(page, 2, rtl=True, total=4)
+        expect(page.locator('[data-reader-free-loupe="true"]')).to_have_count(0)
+        dispatch_swipe(page, cdp, 280, 422, 160, 422)
+        expect_indicator(page, 1, rtl=True, total=4)
+
+        # Single-finger long-press (~420ms) activates loupe above finger; two-finger touch cancels immediately.
+        mid_x, mid_y = _bubble_client_point(page, "Page #1", 320 / 640, 480 / 900)
+        page.evaluate(
+            """({ x, y }) => {
+""" + _DOM_TOUCH_DISPATCH_HELPER_JS + """
+                const target = document.querySelector('img[alt="Page #1"]');
+                if (!target) throw new Error('missing Page #1 image');
+                window.__swipeLoupeDispatch = (type, active, changed) => {
+                    dispatchSyntheticTouch(target, type, active, changed);
+                };
+                window.__swipeLoupeDispatch('touchstart', [{ id: 1, x, y }], [{ id: 1, x, y }]);
+            }""",
+            {"x": mid_x, "y": mid_y},
+        )
+        page.wait_for_timeout(440)
+        loupe = page.locator('[data-reader-free-loupe="true"]')
+        expect(loupe).to_be_visible(timeout=5000)
+        loupe_box = loupe.bounding_box()
+        assert loupe_box and loupe_box["y"] + loupe_box["height"] < mid_y, (
+            f"mobile swipe loupe must sit above finger y={mid_y}, got {loupe_box}"
+        )
+        # Drag while active must NOT flip page.
+        page.evaluate(
+            """({ x, y }) => {
+                window.__swipeLoupeDispatch('touchmove', [{ id: 1, x: x + 90, y }], [{ id: 1, x: x + 90, y }]);
+            }""",
+            {"x": mid_x, "y": mid_y},
+        )
+        page.wait_for_timeout(100)
+        expect_indicator(page, 1, rtl=True, total=4)
+        # Second finger immediately cancels loupe.
+        page.evaluate(
+            """({ x, y }) => {
+                window.__swipeLoupeDispatch(
+                    'touchstart',
+                    [{ id: 1, x: x + 90, y }, { id: 2, x: x + 30, y: y + 40 }],
+                    [{ id: 2, x: x + 30, y: y + 40 }]
+                );
+            }""",
+            {"x": mid_x, "y": mid_y},
+        )
+        expect(loupe).to_have_count(0, timeout=4000)
+        page.evaluate(
+            """({ x, y }) => {
+                window.__swipeLoupeDispatch('touchend', [], [{ id: 1, x: x + 90, y }, { id: 2, x: x + 30, y: y + 40 }]);
+                delete window.__swipeLoupeDispatch;
+            }""",
+            {"x": mid_x, "y": mid_y},
+        )
 
         assert not errors, errors
     finally:

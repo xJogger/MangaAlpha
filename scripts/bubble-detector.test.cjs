@@ -323,6 +323,10 @@ test('bubble settings sanitize defaults, unknown fields, displayStyle, hoverToZo
   assert.deepEqual(sanitizeBubbleSettings(undefined), DEFAULT_BUBBLE_SETTINGS);
   assert.equal(DEFAULT_BUBBLE_SETTINGS.displayStyle, 'natural_sticker');
   assert.equal(DEFAULT_BUBBLE_SETTINGS.hoverToZoom, false);
+  assert.equal(DEFAULT_BUBBLE_SETTINGS.magnifierMode, 'off');
+  assert.equal(DEFAULT_BUBBLE_SETTINGS.freeLoupeKey, 'KeyZ');
+  assert.equal(DEFAULT_BUBBLE_SETTINGS.freeLoupeZoom, 2.2);
+  assert.equal(DEFAULT_BUBBLE_SETTINGS.freeLoupeSize, 'medium');
   assert.deepEqual(
     sanitizeBubbleSettings({
       enabled: 1,
@@ -334,10 +338,14 @@ test('bubble settings sanitize defaults, unknown fields, displayStyle, hoverToZo
     }),
     {
       enabled: false,
+      magnifierMode: 'off',
       showOutlines: false,
       zoom: 'auto',
       displayStyle: 'natural_sticker',
       hoverToZoom: false,
+      freeLoupeKey: 'KeyZ',
+      freeLoupeZoom: 2.2,
+      freeLoupeSize: 'medium',
     },
   );
   assert.deepEqual(
@@ -350,10 +358,14 @@ test('bubble settings sanitize defaults, unknown fields, displayStyle, hoverToZo
     }),
     {
       enabled: true,
+      magnifierMode: 'bubble',
       showOutlines: true,
       zoom: '2.5',
       displayStyle: 'classic_card',
       hoverToZoom: true,
+      freeLoupeKey: 'KeyZ',
+      freeLoupeZoom: 2.2,
+      freeLoupeSize: 'medium',
     },
   );
   assert.equal(
@@ -364,7 +376,7 @@ test('bubble settings sanitize defaults, unknown fields, displayStyle, hoverToZo
       displayStyle: 'natural_sticker',
       hoverToZoom: false,
     }),
-    '1:0:2:natural_sticker:0',
+    '1:0:2:natural_sticker:0:bubble:KeyZ:2.2:medium',
   );
   assert.equal(
     bubbleSettingsSignature({
@@ -374,7 +386,7 @@ test('bubble settings sanitize defaults, unknown fields, displayStyle, hoverToZo
       displayStyle: 'classic_card',
       hoverToZoom: true,
     }),
-    '1:0:2:classic_card:1',
+    '1:0:2:classic_card:1:bubble:KeyZ:2.2:medium',
   );
 });
 

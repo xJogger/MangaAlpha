@@ -53,8 +53,10 @@ def main() -> None:
     shutil.copy2(host_dir / "host" / "BubbleDetectorWorker.ts", target_host_dir / "BubbleDetectorWorker.ts")
     shutil.copy2(host_dir / "host" / "BubbleDetectionService.ts", target_host_dir / "BubbleDetectionService.ts")
     shutil.copy2(host_dir / "host" / "BubbleGeometry.ts", target_host_dir / "BubbleGeometry.ts")
+    shutil.copy2(host_dir / "host" / "FreeLoupeGeometry.ts", target_host_dir / "FreeLoupeGeometry.ts")
     shutil.copy2(host_dir / "host" / "BubbleInteraction.ts", target_host_dir / "BubbleInteraction.ts")
     shutil.copy2(host_dir / "host" / "ReaderBubbleMagnifier.tsx", target_host_dir / "ReaderBubbleMagnifier.tsx")
+    shutil.copy2(host_dir / "host" / "ReaderFreeLoupe.tsx", target_host_dir / "ReaderFreeLoupe.tsx")
     shutil.copy2(host_dir / "host" / "ReaderBubbleSettings.tsx", target_host_dir / "ReaderBubbleSettings.tsx")
     shutil.copy2(host_dir / "host" / "ReaderBubbleQuickControl.tsx", target_host_dir / "ReaderBubbleQuickControl.tsx")
     shutil.copy2(host_dir / "host" / "KomgaReaderApp.tsx", root / "src" / "App.tsx")
@@ -3676,12 +3678,23 @@ import {
     },""",
         """    bubbleMagnifier: {
         convert: (value: string, defaultValue: BubbleMagnifierSettings): BubbleMagnifierSettings => {
-            const merged = convertToObject<BubbleMagnifierSettings>(value, defaultValue);
-            return {
-                ...DEFAULT_BUBBLE_SETTINGS,
-                ...merged,
-                ...sanitizeBubbleSettings(merged),
-            };
+            let parsed: unknown = undefined;
+            try {
+                parsed = JSON.parse(value);
+            } catch {
+                parsed = convertToObject<BubbleMagnifierSettings>(value, defaultValue);
+            }
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                return sanitizeBubbleSettings(defaultValue ?? DEFAULT_BUBBLE_SETTINGS);
+            }
+            const raw = parsed as Record<string, unknown>;
+            const hasExplicitMode =
+                typeof raw.magnifierMode === 'string' || typeof raw.mode === 'string';
+            const base = sanitizeBubbleSettings(defaultValue ?? DEFAULT_BUBBLE_SETTINGS);
+            const merged = hasExplicitMode
+                ? { ...base, ...raw }
+                : { ...base, ...raw, magnifierMode: undefined, mode: undefined };
+            return sanitizeBubbleSettings(merged);
         },
         toConstrainedValue: (value: BubbleMagnifierSettings): BubbleMagnifierSettings =>
             sanitizeBubbleSettings(value),
@@ -3771,7 +3784,8 @@ import { consumeBubbleClick } from '@/host/BubbleInteraction.ts';""",
         reader_screen,
         "import { ReaderAutoScroll } from '@/features/reader/auto-scroll/ReaderAutoScroll.tsx';",
         """import { ReaderAutoScroll } from '@/features/reader/auto-scroll/ReaderAutoScroll.tsx';
-import { ReaderBubbleMagnifier } from '@/host/ReaderBubbleMagnifier.tsx';""",
+import { ReaderBubbleMagnifier } from '@/host/ReaderBubbleMagnifier.tsx';
+import { ReaderFreeLoupe } from '@/host/ReaderFreeLoupe.tsx';""",
     )
     replace_exact(
         reader_screen,
@@ -3779,7 +3793,8 @@ import { ReaderBubbleMagnifier } from '@/host/ReaderBubbleMagnifier.tsx';""",
             <ReaderAutoScroll />""",
         """            <ReaderRGBAFilter />
             <ReaderAutoScroll />
-            <ReaderBubbleMagnifier scrollElementRef={scrollElementRef} />""",
+            <ReaderBubbleMagnifier scrollElementRef={scrollElementRef} />
+            <ReaderFreeLoupe scrollElementRef={scrollElementRef} />""",
     )
     replace_exact(
         reader_page,
