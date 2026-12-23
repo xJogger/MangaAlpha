@@ -8,8 +8,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -326,5 +328,116 @@ VALUES('ser-cj',901,'auto',?)`, now); err != nil {
 	r, g, _, _ := img.At(0, 0).RGBA()
 	if g <= r {
 		t.Fatalf("expected green local page-1 cover after batch extraction, got RGBA r=%d g=%d", r, g)
+	}
+}
+
+func TestCatalogRevisionHeaderAcrossAuthenticatedCatalogEndpoints(t *testing.T) {
+	t.Parallel()
+	f := newAdminV34Fixture(t)
+	ctx := t.Context()
+
+	libRoot := filepath.Join(t.TempDir(), "catrev-lib")
+	if err := os.MkdirAll(libRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-rev", Name: "RevLib", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + libRoot, RootPath: libRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := f.store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('ser-rev','lib-rev','ser-rev','RevSeries','RevSeries',1,?,?,'scan');
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('book-rev','ser-rev','lib-rev','RevSeries/01.cbz','ser-rev','','01.cbz',100,1,?,?,'scan');`,
+		now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	colRec := f.jsonRequest(t, "owner", http.MethodPost, "/api/v1/collections", `{"name":"RevCol","seriesIds":["ser-rev"]}`, http.StatusOK)
+	colID := decodeV33[map[string]any](t, colRec)["id"].(string)
+	rlRec := f.jsonRequest(t, "owner", http.MethodPost, "/api/v1/readlists", `{"name":"RevRL","bookIds":["book-rev"]}`, http.StatusOK)
+	rlID := decodeV33[map[string]any](t, rlRec)["id"].(string)
+
+	readCatalogRev := func() int64 {
+		t.Helper()
+		rev, err := f.store.CatalogRevision(ctx)
+		if err != nil {
+			t.Fatalf("CatalogRevision: %v", err)
+		}
+		return rev
+	}
+
+	endpoints := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/admin/api/auth/status", ""},
+		{http.MethodGet, "/admin/api/bookshelf/series", ""},
+		{http.MethodGet, "/admin/api/bookshelf/tags", ""},
+		{http.MethodGet, "/admin/api/bookshelf/genres", ""},
+		{http.MethodGet, "/admin/api/bookshelf/continue-reading", ""},
+		{http.MethodGet, "/admin/api/bookshelf/history", ""},
+		{http.MethodGet, "/admin/api/series/ser-rev/detail", ""},
+		{http.MethodGet, "/admin/api/books/book-rev/detail", ""},
+		{http.MethodGet, "/admin/api/libraries", ""},
+		{http.MethodGet, "/api/v1/libraries", ""},
+		{http.MethodGet, "/api/v1/libraries/lib-rev", ""},
+		{http.MethodGet, "/api/v1/series", ""},
+		{http.MethodPost, "/api/v1/series/list", `{}`},
+		{http.MethodGet, "/api/v1/series/ser-rev", ""},
+		{http.MethodGet, "/api/v1/series/ser-rev/books", ""},
+		{http.MethodGet, "/api/v1/books/book-rev", ""},
+		{http.MethodGet, "/api/v1/collections", ""},
+		{http.MethodGet, "/api/v1/collections/" + colID, ""},
+		{http.MethodGet, "/api/v1/collections/" + colID + "/series", ""},
+		{http.MethodGet, "/api/v1/readlists", ""},
+		{http.MethodGet, "/api/v1/readlists/" + rlID, ""},
+		{http.MethodGet, "/api/v1/readlists/" + rlID + "/books", ""},
+	}
+
+	assertAllCarryRev := func(wantRev int64) {
+		t.Helper()
+		wantStr := strconv.FormatInt(wantRev, 10)
+		for _, ep := range endpoints {
+			rec := f.jsonRequest(t, "owner", ep.method, ep.path, ep.body, http.StatusOK)
+			if got := rec.Header().Get("X-FK115-Catalog-Revision"); got != wantStr {
+				t.Fatalf("%s %s X-FK115-Catalog-Revision = %q, want %q", ep.method, ep.path, got, wantStr)
+			}
+		}
+		// Read-only catalog accesses MUST NOT mutate shelf_revision.catalog (+0).
+		if after := readCatalogRev(); after != wantRev {
+			t.Fatalf("read-only catalog requests bumped shelf_revision.catalog: %d -> %d", wantRev, after)
+		}
+	}
+
+	rev0 := readCatalogRev()
+	assertAllCarryRev(rev0)
+
+	// Switching coverPolicy immediately increments shelf_revision.catalog (+1) and all catalog endpoints reflect it.
+	f.jsonRequest(t, "owner", http.MethodPut, "/admin/api/libraries/lib-rev", `{"coverPolicy":"local_first"}`, http.StatusOK)
+	rev1 := readCatalogRev()
+	if rev1 != rev0+1 {
+		t.Fatalf("coverPolicy change catalog = %d -> %d, want +1", rev0, rev1)
+	}
+	assertAllCarryRev(rev1)
+
+	// Unauthenticated requests MUST NEVER emit X-FK115-Catalog-Revision.
+	handler := f.server.Handler()
+	for _, unauthPath := range []string{"/admin/api/auth/status", "/api/v1/libraries", "/api/v1/series", "/api/v1/claim", "/health"} {
+		req := httptest.NewRequest(http.MethodGet, unauthPath, nil)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if hdr := w.Header().Get("X-FK115-Catalog-Revision"); hdr != "" {
+			t.Fatalf("unauthenticated GET %s leaked X-FK115-Catalog-Revision=%q", unauthPath, hdr)
+		}
+	}
+
+	// Binary thumbnail hot path MUST NOT attach X-FK115-Catalog-Revision.
+	recThumb := f.jsonRequest(t, "owner", http.MethodGet, "/api/v1/series/ser-rev/thumbnail?placeholder=1&defer=1", "", http.StatusOK)
+	if hdr := recThumb.Header().Get("X-FK115-Catalog-Revision"); hdr != "" {
+		t.Fatalf("binary thumbnail endpoint unexpectedly emitted X-FK115-Catalog-Revision=%q", hdr)
 	}
 }

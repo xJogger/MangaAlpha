@@ -721,3 +721,109 @@ VALUES('b-keep-2','s-keep','lib-keep','fid-keep-2','cid-keep','002.cbz',100,'',2
 	}
 	_ = second
 }
+
+func TestHasBookHigherPriorityCoverTiersAndIncludeMatched(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	store, err := database.Open(filepath.Join(tmp, "higher-priority-cover.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib1", Name: "Lib", ProviderType: database.ProviderLocal, RootPath: tmp, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := "2026-01-01T00:00:00Z"
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s1','lib1','s1','Series','Series',6,?,?,'scan')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"b-custom-path", "b-custom-url", "b-lock-bgm", "b-lock-ext", "b-lock-empty", "b-auto-matched"} {
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,'s1','lib1',?,'s1','',?,100,?,?,?,'scan')`, id, "Series/"+id+".cbz", id+".cbz", i+1, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO book_metadata(book_id,custom_cover_path,cover_source) VALUES('b-custom-path','custom.jpg','book');
+INSERT INTO book_metadata(book_id,custom_cover_url,cover_source) VALUES('b-custom-url','https://covers.example.test/c.jpg','auto');
+INSERT INTO book_metadata(book_id,bgm_subject_id,cover_source) VALUES('b-lock-bgm',42,'bangumi');
+INSERT INTO book_metadata(book_id,ext_cover_url,cover_source) VALUES('b-lock-ext','https://covers.example.test/e.jpg','ext');
+INSERT INTO book_metadata(book_id,cover_source) VALUES('b-lock-empty','bangumi');
+INSERT INTO book_metadata(book_id,bgm_subject_id,ext_cover_url,cover_source) VALUES('b-auto-matched',43,'https://covers.example.test/a.jpg','auto');`); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := New(store, filepath.Join(tmp, "thumbs"), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+
+	mustBook := func(id string) database.Book {
+		t.Helper()
+		b, err := store.BookByID(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// Under metadata_first:
+	for _, tc := range []struct {
+		id             string
+		includeMatched bool
+		want           bool
+	}{
+		{"b-custom-path", false, true},
+		{"b-custom-path", true, true},
+		{"b-custom-url", false, true},
+		{"b-custom-url", true, true},
+		{"b-lock-bgm", false, true},
+		{"b-lock-bgm", true, true},
+		{"b-lock-ext", false, true},
+		{"b-lock-ext", true, true},
+		// Locked to bangumi with NO actual bangumi cover/candidates -> allow fallback page-1 extraction.
+		{"b-lock-empty", false, false},
+		{"b-lock-empty", true, false},
+		// Auto matched book: skipped when includeMatched=false under metadata_first, allowed when includeMatched=true.
+		{"b-auto-matched", false, true},
+		{"b-auto-matched", true, false},
+	} {
+		got, err := s.HasBookHigherPriorityCover(ctx, mustBook(tc.id), tc.includeMatched)
+		if err != nil || got != tc.want {
+			t.Fatalf("metadata_first %s includeMatched=%v => (%v,%v), want (%v,nil)", tc.id, tc.includeMatched, got, err, tc.want)
+		}
+	}
+
+	// Switch library to local_first: Tier-1 and Tier-2 locked covers MUST STILL return true,
+	// while auto-matched book returns false even when includeMatched=false.
+	localPolicy := database.CoverPolicyLocalFirst
+	if _, _, err := store.UpdatePhysicalLibraryWithCoverPolicy(ctx, "lib1", nil, nil, nil, nil, &localPolicy); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id             string
+		includeMatched bool
+		want           bool
+	}{
+		{"b-custom-path", true, true},
+		{"b-custom-url", true, true},
+		{"b-lock-bgm", false, true},
+		{"b-lock-bgm", true, true},
+		{"b-lock-ext", false, true},
+		{"b-lock-ext", true, true},
+		{"b-auto-matched", false, false},
+		{"b-auto-matched", true, false},
+	} {
+		got, err := s.HasBookHigherPriorityCover(ctx, mustBook(tc.id), tc.includeMatched)
+		if err != nil || got != tc.want {
+			t.Fatalf("local_first %s includeMatched=%v => (%v,%v), want (%v,nil)", tc.id, tc.includeMatched, got, err, tc.want)
+		}
+	}
+}

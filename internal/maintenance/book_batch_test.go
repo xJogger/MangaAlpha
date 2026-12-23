@@ -652,13 +652,17 @@ func TestBatchPDFPageOneCoversAndComicInfoAccounting(t *testing.T) {
 }
 
 func TestBatchBookCoversIncludeMatchedAndLocalFirstPolicy(t *testing.T) {
-	t.Run("includeMatched_and_extractPage1_allow_matched_volumes_even_under_metadata_first", func(t *testing.T) {
+	t.Run("includeMatched_allows_auto_matched_volumes_while_extractPage1_alone_respects_metadata_first", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			opts JobOptions
+			name          string
+			opts          JobOptions
+			wantGenerated int
+			wantSkipped   int
+			wantBook1     bool
 		}{
-			{"fallbackPage1_plus_includeMatched", JobOptions{FallbackPage1: true, IncludeMatched: true}},
-			{"extractPage1_only", JobOptions{ExtractPage1: true}},
+			{"fallbackPage1_plus_includeMatched", JobOptions{FallbackPage1: true, IncludeMatched: true}, 2, 0, true},
+			{"extractPage1_plus_includeMatched", JobOptions{ExtractPage1: true, IncludeMatched: true}, 2, 0, true},
+			{"extractPage1_only_skips_matched_under_metadata_first", JobOptions{ExtractPage1: true, IncludeMatched: false}, 1, 1, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				store, thumbs, manager, _ := bookBatchFixture(t)
@@ -673,17 +677,22 @@ func TestBatchBookCoversIncludeMatchedAndLocalFirstPolicy(t *testing.T) {
 					t.Fatal(err)
 				}
 				run := startBookBatch(t, manager, OperationBatchBookCovers, TargetSeries, "series", tc.opts)
-				if run.GeneratedCount != 2 || run.SkippedCount != 0 {
-					t.Fatalf("%s run = %+v, want generated=2 skipped=0", tc.name, run)
+				if run.GeneratedCount != tc.wantGenerated || run.SkippedCount != tc.wantSkipped {
+					t.Fatalf("%s run = %+v, want generated=%d skipped=%d", tc.name, run, tc.wantGenerated, tc.wantSkipped)
 				}
-				for _, id := range []string{"book-1", "book-2"} {
-					b, err := store.BookByID(ctx, id)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if ok, err := thumbs.HasBookThumbnail(ctx, b); err != nil || !ok {
-						t.Fatalf("%s expected cached page-1 thumbnail for %s: ok=%v err=%v", tc.name, id, ok, err)
-					}
+				b1, err := store.BookByID(ctx, "book-1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ok, err := thumbs.HasBookThumbnail(ctx, b1); err != nil || ok != tc.wantBook1 {
+					t.Fatalf("%s book-1 thumbnail ok=%v want=%v err=%v", tc.name, ok, tc.wantBook1, err)
+				}
+				b2, err := store.BookByID(ctx, "book-2")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ok, err := thumbs.HasBookThumbnail(ctx, b2); err != nil || !ok {
+					t.Fatalf("%s expected cached page-1 thumbnail for book-2: ok=%v err=%v", tc.name, ok, err)
 				}
 				var revAfter int64
 				if err := store.DB().QueryRowContext(ctx, `SELECT catalog FROM shelf_revision WHERE id=1`).Scan(&revAfter); err != nil {
@@ -693,6 +702,90 @@ func TestBatchBookCoversIncludeMatchedAndLocalFirstPolicy(t *testing.T) {
 					t.Fatalf("%s did not bump shelf_revision.catalog: %d -> %d", tc.name, revBefore, revAfter)
 				}
 			})
+		}
+	})
+
+	t.Run("tier1_custom_and_tier2_explicit_external_locks_never_unpack_even_with_includeMatched_extractPage1_force", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			insertSQL string
+			cand      *database.BookCoverCandidate
+		}{
+			{
+				name:      "tier1_custom_cover_path",
+				insertSQL: `INSERT INTO book_metadata(book_id,custom_cover_path,cover_source) VALUES('book-1','custom-vol1.jpg','book')`,
+			},
+			{
+				name:      "tier1_custom_cover_url",
+				insertSQL: `INSERT INTO book_metadata(book_id,custom_cover_url,cover_source) VALUES('book-1','https://covers.example.test/custom.jpg','auto')`,
+			},
+			{
+				name:      "tier2_locked_bangumi",
+				insertSQL: `INSERT INTO book_metadata(book_id,bgm_subject_id,cover_source) VALUES('book-1',41,'bangumi')`,
+			},
+			{
+				name:      "tier2_locked_ext",
+				insertSQL: `INSERT INTO book_metadata(book_id,ext_cover_url,cover_source) VALUES('book-1','https://covers.example.test/ext.jpg','ext')`,
+			},
+			{
+				name:      "tier2_locked_ext_candidate",
+				insertSQL: `INSERT INTO book_metadata(book_id,cover_source) VALUES('book-1','ext')`,
+				cand: &database.BookCoverCandidate{
+					BookID: "book-1", SourceID: "ext-src", EntryID: "e1",
+					CoverKind: database.CoverKindHTTPURL, CoverRef: "https://covers.example.test/ext-cand.jpg", NSFWKnown: true,
+				},
+			},
+		} {
+			for _, op := range []string{OperationBatchBookCovers, OperationBatchComicInfo} {
+				t.Run(tc.name+"/"+op, func(t *testing.T) {
+					store, _, manager, _ := bookBatchFixture(t)
+					ctx := t.Context()
+					// Even under local_first policy + IncludeMatched + ExtractPage1 + Force, Tier-1/Tier-2 MUST skip page-1 unpack!
+					localPolicy := database.CoverPolicyLocalFirst
+					if _, _, err := store.UpdatePhysicalLibraryWithCoverPolicy(ctx, "library", nil, nil, nil, nil, &localPolicy); err != nil {
+						t.Fatal(err)
+					}
+					if op == OperationBatchComicInfo {
+						// Pre-extract ComicInfo without page-1 so the second pass isolates ExtractPage1 page-1 protection.
+						pre := startBookBatch(t, manager, OperationBatchComicInfo, TargetSeries, "series", JobOptions{})
+						if pre.GeneratedCount != 2 {
+							t.Fatalf("pre-pass ComicInfo: %+v", pre)
+						}
+						assertBatchTableCount(t, store, "zip_indexes", 0)
+						assertBatchTableCount(t, store, "book_thumbnails", 0)
+						if _, err := store.DB().ExecContext(ctx, `DELETE FROM book_metadata WHERE book_id='book-1'`); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if _, err := store.DB().ExecContext(ctx, tc.insertSQL); err != nil {
+						t.Fatal(err)
+					}
+					if tc.cand != nil {
+						if err := store.UpsertBookCoverCandidates(ctx, []database.BookCoverCandidate{*tc.cand}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					opts := JobOptions{FallbackPage1: true, ExtractPage1: true, IncludeMatched: true, Force: true}
+					if op == OperationBatchComicInfo {
+						opts = JobOptions{ExtractPage1: true, IncludeMatched: true, Force: false}
+					}
+					run := startBookBatch(t, manager, op, TargetSeries, "series", opts)
+					if run.FailedCount != 0 {
+						t.Fatalf("%s/%s failed: %+v", tc.name, op, run)
+					}
+					// book-1 MUST have 0 zip_indexes and 0 book_thumbnails (zero page-1 unpack!).
+					var book1Indexed, book1Thumb, book2Thumb int
+					if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM zip_indexes WHERE book_id='book-1'`).Scan(&book1Indexed); err != nil || book1Indexed != 0 {
+						t.Fatalf("%s/%s unexpectedly unpacked book-1: zip_indexes=%d err=%v", tc.name, op, book1Indexed, err)
+					}
+					if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_thumbnails WHERE book_id='book-1'`).Scan(&book1Thumb); err != nil || book1Thumb != 0 {
+						t.Fatalf("%s/%s unexpectedly created book_thumbnail for book-1: count=%d err=%v", tc.name, op, book1Thumb, err)
+					}
+					if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_thumbnails WHERE book_id='book-2'`).Scan(&book2Thumb); err != nil || book2Thumb != 1 {
+						t.Fatalf("%s/%s expected book-2 thumbnail generated: count=%d err=%v", tc.name, op, book2Thumb, err)
+					}
+				})
+			}
 		}
 	})
 

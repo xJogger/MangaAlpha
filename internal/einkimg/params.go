@@ -46,10 +46,10 @@ const (
 	MaxOutputPixels = 40_000_000
 	MaxOutputEdge   = 32768
 
-	DefaultQuality      = 82
+	DefaultQuality      = 85
 	MinQuality          = 50
 	MaxQuality          = 95
-	DefaultUSMRadius    = 1.2
+	DefaultUSMRadius    = 1.0
 	MinUSMRadius        = 0.3
 	MaxUSMRadius        = 3.0
 	DefaultUSMThreshold = 4
@@ -168,12 +168,25 @@ func DefaultParams() Params {
 	}
 }
 
-// ExpandPreset expands a named e-ink offload preset into concrete Params.
+// ExpandPreset expands a named e-ink offload preset into concrete Params
+// matching the frozen eink_offload_v1 contract table (v1.2 §3.3).
 func ExpandPreset(name string) (Params, bool) {
 	p := DefaultParams()
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", PresetCustom:
 		p.Preset = PresetCustom
+		p.Fit = FitContain
+		p.Crop = false
+		p.Descreen = 0
+		p.Kernel = KernelCatmullRom
+		p.USMAmount = 0
+		p.USMRadius = DefaultUSMRadius
+		p.USMThreshold = DefaultUSMThreshold
+		p.AutoLevels = false
+		p.Gamma = 1.0
+		p.Dither = DitherNone
+		p.Format = FormatAuto
+		p.Quality = DefaultQuality
 		return p, true
 	case PresetBalanced:
 		p.Preset = PresetBalanced
@@ -183,13 +196,13 @@ func ExpandPreset(name string) (Params, bool) {
 		p.AutoLevels = true
 		p.Gamma = 1.0
 		p.Kernel = KernelCatmullRom
-		p.Descreen = 0
-		p.USMAmount = 30
-		p.USMRadius = 1.0
+		p.Descreen = 20
+		p.USMAmount = 25
+		p.USMRadius = DefaultUSMRadius
 		p.USMThreshold = DefaultUSMThreshold
 		p.Dither = DitherNone
 		p.Format = FormatAuto
-		p.Quality = 82
+		p.Quality = DefaultQuality
 		return p, true
 	case PresetCrispBW:
 		p.Preset = PresetCrispBW
@@ -197,31 +210,31 @@ func ExpandPreset(name string) (Params, bool) {
 		p.Crop = true
 		p.Gray = true
 		p.AutoLevels = true
-		p.Gamma = 1.15
+		p.Gamma = 1.0
 		p.Kernel = KernelLanczos3
-		p.Descreen = 25
-		p.USMAmount = 60
-		p.USMRadius = 1.0
+		p.Descreen = 40
+		p.USMAmount = 35
+		p.USMRadius = DefaultUSMRadius
 		p.USMThreshold = DefaultUSMThreshold
 		p.Dither = DitherFloyd16
 		p.Format = FormatAuto
-		p.Quality = 85
+		p.Quality = DefaultQuality
 		return p, true
 	case PresetFast:
 		p.Preset = PresetFast
 		p.Fit = FitContain
 		p.Crop = true
 		p.Gray = true
-		p.AutoLevels = false
+		p.AutoLevels = true
 		p.Gamma = 1.0
-		p.Kernel = KernelArea
+		p.Kernel = KernelCatmullRom
 		p.Descreen = 0
 		p.USMAmount = 0
 		p.USMRadius = DefaultUSMRadius
 		p.USMThreshold = DefaultUSMThreshold
 		p.Dither = DitherNone
-		p.Format = FormatJPEG
-		p.Quality = 78
+		p.Format = FormatAuto
+		p.Quality = 82
 		return p, true
 	default:
 		return Params{}, false

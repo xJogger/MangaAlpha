@@ -691,34 +691,51 @@ test('library & union modals support coverPolicy, bumpCoverVersion on change, an
   }
 
   // 5. Decision 4B for volume batch cover extraction (batch_book_covers -> POST /admin/api/maintenance-jobs)
-  const clickBatchCovers = async (libId, acceptConfirm = true) => {
+  const clickBatchCovers = async (libId, { acceptConfirm = true, unmatchedOnly = undefined } = {}) => {
     confirmCalls.length = 0;
     confirmReply = acceptConfirm;
     const beforeCount = apiCalls.filter((c) => c.url === '/admin/api/maintenance-jobs').length;
     body.querySelector(`button[data-lib-batch-covers="${libId}"]`).onclick();
+    const cb = doc.getElementById('bm-job-unmatched-only');
+    assert.ok(cb, 'batch_book_covers modal must render #bm-job-unmatched-only checkbox');
+    const defaultChecked = cb.checked;
+    if (unmatchedOnly !== undefined) cb.checked = unmatchedOnly;
     await doc.getElementById('bm-job-start').onclick();
     const jobs = apiCalls.filter((c) => c.url === '/admin/api/maintenance-jobs').slice(beforeCount);
-    return { confirmed: confirmCalls.slice(), jobs };
+    return { confirmed: confirmCalls.slice(), jobs, defaultChecked };
   };
 
   const batchLocal = await clickBatchCovers('lib-local');
   assert.equal(batchLocal.confirmed.length, 0);
+  assert.equal(batchLocal.defaultChecked, true, 'metadata_first default must check unmatched-only');
   assert.equal(batchLocal.jobs.length, 1);
   assert.equal(batchLocal.jobs[0].body.extractPage1, true);
+  assert.equal(batchLocal.jobs[0].body.includeMatched, false);
+
+  const batchLocalAll = await clickBatchCovers('lib-local', { unmatchedOnly: false });
+  assert.equal(batchLocalAll.jobs.length, 1);
+  assert.equal(batchLocalAll.jobs[0].body.includeMatched, true);
 
   const batchPureLocalUnion = await clickBatchCovers('lib-union-local');
   assert.equal(batchPureLocalUnion.confirmed.length, 0);
   assert.equal(batchPureLocalUnion.jobs.length, 1);
 
   for (const remoteId of ['lib-115', 'lib-wd', 'lib-union-mixed']) {
-    const canceled = await clickBatchCovers(remoteId, false);
+    const canceled = await clickBatchCovers(remoteId, { acceptConfirm: false });
     assert.equal(canceled.confirmed.length, 1, `batch_book_covers on ${remoteId} must pop remote confirm`);
     assert.equal(canceled.jobs.length, 0, `cancel on ${remoteId} must not submit maintenance job`);
 
-    const accepted = await clickBatchCovers(remoteId, true);
+    const accepted = await clickBatchCovers(remoteId, { acceptConfirm: true });
     assert.equal(accepted.confirmed.length, 1);
     assert.equal(accepted.jobs.length, 1);
     assert.equal(accepted.jobs[0].body.extractPage1, true);
+    if (remoteId === 'lib-115') {
+      assert.equal(accepted.defaultChecked, false, 'lib-115 with local_first must default unmatched-only unchecked');
+      assert.equal(accepted.jobs[0].body.includeMatched, true);
+    } else {
+      assert.equal(accepted.defaultChecked, true, `${remoteId} under metadata_first must default unmatched-only checked`);
+      assert.equal(accepted.jobs[0].body.includeMatched, false);
+    }
   }
 });
 
@@ -832,7 +849,7 @@ test('api() and handleVisibilityAuthCheck propagate shelf_revision.catalog incre
   assert.ok(ctx.state.coverVer > afterVisBump);
 });
 
-test('series detail openBatchMaintModal enforces Decision 4B remote confirm for 115/webdav/mixed-union and skips for local/pure-local-union', async () => {
+test('series detail openBatchMaintModal enforces Decision 4B remote confirm, policy default checkbox, and includeMatched toggle', async () => {
   const { doc, makeContainer } = createFakeDOM();
   const modalBody = makeContainer('modal-body');
   const modalFoot = makeContainer('modal-foot');
@@ -842,6 +859,7 @@ test('series detail openBatchMaintModal enforces Decision 4B remote confirm for 
 
   const ctx = vm.createContext({
     document: doc,
+    state: { auth: { defaultCoverPolicy: 'metadata_first' } },
     esc: (v) => String(v ?? ''),
     toast: () => {},
     confirmModal: async (msg, opts) => {
@@ -861,7 +879,7 @@ test('series detail openBatchMaintModal enforces Decision 4B remote confirm for 
   });
   vm.runInContext(extractSlice('  function openBatchMaintModal(', '  function pickStartBook('), ctx);
 
-  const runCase = async (library, unionSources, accept) => {
+  const runCase = async (library, unionSources, accept, { unmatchedOnly = undefined } = {}) => {
     apiCalls.length = 0;
     confirmCalls.length = 0;
     confirmReply = accept;
@@ -873,22 +891,52 @@ test('series detail openBatchMaintModal enforces Decision 4B remote confirm for 
       library,
       unionSources,
     });
+    const cb = doc.getElementById('bm-job-unmatched-only');
+    assert.ok(cb, 'batch_book_covers modal must render #bm-job-unmatched-only checkbox');
+    const defaultChecked = cb.checked;
+    if (unmatchedOnly !== undefined) cb.checked = unmatchedOnly;
     await doc.getElementById('bm-job-start').onclick();
-    return { confirms: confirmCalls.length, jobs: apiCalls.length, body: apiCalls[0]?.body || null };
+    return { confirms: confirmCalls.length, jobs: apiCalls.length, defaultChecked, body: apiCalls[0]?.body || null };
   };
 
+  // metadata_first default -> checked -> submits includeMatched: false
   assert.deepEqual(await runCase({ id: 'l1', providerType: 'local' }, null, false), {
-    confirms: 0, jobs: 1, body: { operation: 'batch_book_covers', targetType: 'series', targetId: 's-1', force: false, fallbackPage1: true, extractPage1: true },
+    confirms: 0, jobs: 1, defaultChecked: true,
+    body: { operation: 'batch_book_covers', targetType: 'series', targetId: 's-1', force: false, fallbackPage1: true, extractPage1: true, includeMatched: false },
   });
+  // Unchecking checkbox under metadata_first -> submits includeMatched: true
+  assert.deepEqual(await runCase({ id: 'l1', providerType: 'local', coverPolicy: 'metadata_first' }, null, false, { unmatchedOnly: false }), {
+    confirms: 0, jobs: 1, defaultChecked: true,
+    body: { operation: 'batch_book_covers', targetType: 'series', targetId: 's-1', force: false, fallbackPage1: true, extractPage1: true, includeMatched: true },
+  });
+  // local_first library -> unchecked by default -> submits includeMatched: true
+  assert.deepEqual(await runCase({ id: 'l2', providerType: 'local', coverPolicy: 'local_first' }, null, false), {
+    confirms: 0, jobs: 1, defaultChecked: false,
+    body: { operation: 'batch_book_covers', targetType: 'series', targetId: 's-1', force: false, fallbackPage1: true, extractPage1: true, includeMatched: true },
+  });
+  // Checking checkbox under local_first -> submits includeMatched: false
+  assert.deepEqual(await runCase({ id: 'l2', providerType: 'local', effectiveCoverPolicy: 'local_first' }, null, false, { unmatchedOnly: true }), {
+    confirms: 0, jobs: 1, defaultChecked: false,
+    body: { operation: 'batch_book_covers', targetType: 'series', targetId: 's-1', force: false, fallbackPage1: true, extractPage1: true, includeMatched: false },
+  });
+  // Global default_cover_policy=local_first applies when library has empty coverPolicy
+  ctx.state.auth.defaultCoverPolicy = 'local_first';
   assert.deepEqual(await runCase({ id: 'u1', providerType: 'union', unionLayers: [{ providerType: 'local' }] }, null, false), {
-    confirms: 0, jobs: 1, body: { operation: 'batch_book_covers', targetType: 'series', targetId: 's-1', force: false, fallbackPage1: true, extractPage1: true },
+    confirms: 0, jobs: 1, defaultChecked: false,
+    body: { operation: 'batch_book_covers', targetType: 'series', targetId: 's-1', force: false, fallbackPage1: true, extractPage1: true, includeMatched: true },
   });
-  assert.deepEqual(await runCase({ id: 'r1', providerType: '115' }, null, false), { confirms: 1, jobs: 0, body: null });
+  ctx.state.auth.defaultCoverPolicy = 'metadata_first';
+  assert.match(modalBody.innerHTML, /始终保留自定义上传/);
+  assert.match(modalBody.innerHTML, /手动锁定的外源封面/);
+
+  // Remote 4B confirm checks
+  assert.deepEqual(await runCase({ id: 'r1', providerType: '115' }, null, false), { confirms: 1, jobs: 0, defaultChecked: true, body: null });
   assert.deepEqual(await runCase({ id: 'r2', providerType: 'webdav' }, null, true), {
-    confirms: 1, jobs: 1, body: { operation: 'batch_book_covers', targetType: 'series', targetId: 's-1', force: false, fallbackPage1: true, extractPage1: true },
+    confirms: 1, jobs: 1, defaultChecked: true,
+    body: { operation: 'batch_book_covers', targetType: 'series', targetId: 's-1', force: false, fallbackPage1: true, extractPage1: true, includeMatched: false },
   });
   assert.deepEqual(await runCase({ id: 'u2', providerType: 'union' }, [{ providerType: 'local' }, { providerType: 'webdav' }], false), {
-    confirms: 1, jobs: 0, body: null,
+    confirms: 1, jobs: 0, defaultChecked: true, body: null,
   });
 });
 

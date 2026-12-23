@@ -1136,54 +1136,64 @@ func TestInvariantPrivateAuthVaryStaticGate(t *testing.T) {
 	}
 
 	fset := token.NewFileSet()
-	komgaPath := filepath.Join(repoRoot, "internal", "httpserver", "komga.go")
-	komgaAST, err := parser.ParseFile(fset, komgaPath, nil, 0)
-	if err != nil {
-		t.Fatalf("parse %s: %v", komgaPath, err)
-	}
+	httpDir := filepath.Join(repoRoot, "internal", "httpserver")
 
-	// 1. Assert writeKomgaPageImage and writeKomgaCover both call writePrivateAuthVary.
-	requiredCallers := map[string]bool{
-		"writeKomgaPageImage": false,
-		"writeKomgaCover":     false,
+	// 1. Assert writeKomgaPageImage, writeKomgaCover (komga.go) and writeEinkOffloadPageResponse,
+	//    serveKomgaEinkPageHead (eink_offload.go) all call writePrivateAuthVary.
+	requiredCallers := map[string]struct {
+		file   string
+		called bool
+	}{
+		"writeKomgaPageImage":          {file: "komga.go"},
+		"writeKomgaCover":              {file: "komga.go"},
+		"writeEinkOffloadPageResponse": {file: "eink_offload.go"},
+		"serveKomgaEinkPageHead":       {file: "eink_offload.go"},
 	}
 	foundHelper := false
-	for _, decl := range komgaAST.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil {
-			continue
+	for _, fileName := range []string{"komga.go", "eink_offload.go"} {
+		filePath := filepath.Join(httpDir, fileName)
+		fileAST, err := parser.ParseFile(fset, filePath, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", filePath, err)
 		}
-		if fn.Name.Name == "writePrivateAuthVary" {
-			foundHelper = true
-			continue
-		}
-		if _, wanted := requiredCallers[fn.Name.Name]; !wanted {
-			continue
-		}
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
+		for _, decl := range fileAST.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			if fileName == "komga.go" && fn.Name.Name == "writePrivateAuthVary" {
+				foundHelper = true
+				continue
+			}
+			req, wanted := requiredCallers[fn.Name.Name]
+			if !wanted || req.file != fileName {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "writePrivateAuthVary" {
+					req.called = true
+					requiredCallers[fn.Name.Name] = req
+					return false
+				}
 				return true
-			}
-			if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "writePrivateAuthVary" {
-				requiredCallers[fn.Name.Name] = true
-				return false
-			}
-			return true
-		})
+			})
+		}
 	}
 	if !foundHelper {
-		t.Fatalf("%s: writePrivateAuthVary helper not found", komgaPath)
+		t.Fatalf("%s: writePrivateAuthVary helper not found", filepath.Join(httpDir, "komga.go"))
 	}
-	for fnName, called := range requiredCallers {
-		if !called {
-			t.Fatalf("%s: %s must call writePrivateAuthVary (§3.6)", komgaPath, fnName)
+	for fnName, req := range requiredCallers {
+		if !req.called {
+			t.Fatalf("%s: %s must call writePrivateAuthVary (§3.6)", filepath.Join(httpDir, req.file), fnName)
 		}
 	}
 
 	// 2. Forbid hardcoded Vary headers containing Authorization anywhere in internal/httpserver/*.go
 	//    (excluding *_test.go) outside the body of writePrivateAuthVary.
-	httpDir := filepath.Join(repoRoot, "internal", "httpserver")
 	entries, err := os.ReadDir(httpDir)
 	if err != nil {
 		t.Fatalf("readdir %s: %v", httpDir, err)

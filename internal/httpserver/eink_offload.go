@@ -21,14 +21,10 @@ import (
 const (
 	settingEinkServerOffloadEnabled = "eink_server_offload_enabled"
 
-	einkOffloadMinEdge          = 64
-	einkOffloadMaxEdge          = 3200
-	einkOffloadMaxScaledPixels  = 24_000_000
-	einkOffloadDefaultQuality   = 85
-	einkOffloadFastQuality      = 82
-	einkOffloadDefaultUSMRadius = 1.0
-	einkOffloadDefaultUSMThresh = 4
-	einkOffloadMaxGamma         = 4.0
+	einkOffloadMinEdge         = 64
+	einkOffloadMaxEdge         = 3200
+	einkOffloadMaxScaledPixels = 24_000_000
+	einkOffloadMaxGamma        = 4.0
 )
 
 var einkOffloadQueueTimeout = 3 * time.Second
@@ -143,61 +139,19 @@ type einkOffloadSpec struct {
 	subrect *einkNormSubrect
 }
 
-// expandEinkOffloadPreset expands an eink_preset name according to the frozen
-// eink_offload_v1 contract table (§3.3). Unrecognized or empty names default to balanced.
+// expandEinkOffloadPreset delegates preset expansion to einkimg.ExpandPreset
+// (single source of truth for frozen contract v1.2 §3.3). Unrecognized or empty
+// names default to balanced, and HTTP eink=1 requests default gray=true (§3.2).
 func expandEinkOffloadPreset(raw string) einkimg.Params {
-	p := einkimg.Params{
-		Preset:       einkimg.PresetBalanced,
-		Fit:          einkimg.FitContain,
-		Part:         einkimg.PartFull,
-		Kernel:       einkimg.KernelCatmullRom,
-		Gray:         true,
-		Levels:       einkimg.Levels{Black: 0, White: 100, Center: 50},
-		Gamma:        1.0,
-		USMRadius:    einkOffloadDefaultUSMRadius,
-		USMThreshold: einkOffloadDefaultUSMThresh,
-		Dither:       einkimg.DitherNone,
-		Format:       einkimg.FormatAuto,
-		Quality:      einkOffloadDefaultQuality,
+	name := strings.ToLower(strings.TrimSpace(raw))
+	if name == "" {
+		name = einkimg.PresetBalanced
 	}
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case einkimg.PresetCrispBW:
-		p.Preset = einkimg.PresetCrispBW
-		p.Crop = true
-		p.Descreen = 40
-		p.Kernel = einkimg.KernelLanczos3
-		p.USMAmount = 35
-		p.AutoLevels = true
-		p.Dither = einkimg.DitherFloyd16
-		p.Quality = einkOffloadDefaultQuality
-	case einkimg.PresetFast:
-		p.Preset = einkimg.PresetFast
-		p.Crop = true
-		p.Descreen = 0
-		p.Kernel = einkimg.KernelCatmullRom
-		p.USMAmount = 0
-		p.AutoLevels = true
-		p.Dither = einkimg.DitherNone
-		p.Quality = einkOffloadFastQuality
-	case einkimg.PresetCustom:
-		p.Preset = einkimg.PresetCustom
-		p.Crop = false
-		p.Descreen = 0
-		p.Kernel = einkimg.KernelCatmullRom
-		p.USMAmount = 0
-		p.AutoLevels = false
-		p.Dither = einkimg.DitherNone
-		p.Quality = einkOffloadDefaultQuality
-	default: // balanced
-		p.Preset = einkimg.PresetBalanced
-		p.Crop = true
-		p.Descreen = 20
-		p.Kernel = einkimg.KernelCatmullRom
-		p.USMAmount = 25
-		p.AutoLevels = true
-		p.Dither = einkimg.DitherNone
-		p.Quality = einkOffloadDefaultQuality
+	p, ok := einkimg.ExpandPreset(name)
+	if !ok {
+		p, _ = einkimg.ExpandPreset(einkimg.PresetBalanced)
 	}
+	p.Gray = true
 	return p
 }
 

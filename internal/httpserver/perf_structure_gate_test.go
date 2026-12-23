@@ -426,15 +426,16 @@ func TestPerfHTTPStructure(t *testing.T) {
 			// Cold shelf keys are exercised once per independent fixture. The
 			// item counts grow in continue reading and detail while SQL stays fixed.
 			cases := []budget{
-				// The first Basic Auth request records the client and auto-issues a reusable remember=0 session, including BEGIN, pruning, and COMMIT.
-				{"libraries", "/api/v1/libraries", "", 3, 4 << 10, 14},
-				{"libraries-repeat", "/api/v1/libraries", "", 3, 4 << 10, 6},
+				// The first Basic Auth request records the client and auto-issues a reusable remember=0 session, including BEGIN, pruning, and COMMIT;
+				// authenticated catalog JSON endpoints also perform a single O(1) PK lookup on shelf_revision(id=1) for X-FK115-Catalog-Revision.
+				{"libraries", "/api/v1/libraries", "", 3, 4 << 10, 15},
+				{"libraries-repeat", "/api/v1/libraries", "", 3, 4 << 10, 7},
 				{"recent", series + "size=12&sort=lastModifiedDate,desc", "content", 12, 32 << 10, 20},
 				{"added", series + "size=12&sort=createdDate,desc", "content", 12, 32 << 10, 14},
 				{"single", series + "size=12&library_id=local", "content", 12, 32 << 10, 18},
 				{"all", series + "size=12", "content", 12, 32 << 10, 14},
 				{"union", series + "size=12&library_id=" + f.union, "content", 1, 8 << 10, 18},
-				{"offset", series + "size=12&page=5&library_id=local", "content", 12, 32 << 10, 12},
+				{"offset", series + "size=12&page=5&library_id=local", "content", 12, 32 << 10, 13},
 				{"grouped-all", grouped + "size=12", "content", 12, 32 << 10, 16},
 				{"grouped-single", grouped + "size=12&library_id=local", "content", 12, 32 << 10, 17},
 				{"grouped-offset", grouped + "size=12&page=5", "content", 12, 32 << 10, 12},
@@ -442,13 +443,13 @@ func TestPerfHTTPStructure(t *testing.T) {
 				{"grouped-rare", grouped + "size=12&tag=rare", "content", volumes / 20, 12 << 10, 11},
 				{"common", series + "size=12&tag=common", "content", 12, 32 << 10, 12},
 				{"category", series + "size=6&genre=adventure", "content", 6, 16 << 10, 12},
-				{"fts", series + "size=12&search=Silver+Meridian&sort=relevance,asc", "content", volumes / 20, 12 << 10, 11},
+				{"fts", series + "size=12&search=Silver+Meridian&sort=relevance,asc", "content", volumes / 20, 12 << 10, 12},
 				{"grouped-fts", grouped + "size=12&search=Silver+Meridian", "content", volumes / 20, 12 << 10, 11},
-				{"continue", "/admin/api/bookshelf/continue-reading?size=50&merge_bangumi=1", "content", volumes / 2, 64 << 10, 6},
-				{"continue-limit", "/admin/api/bookshelf/continue-reading?size=8", "content", 8, 24 << 10, 6},
+				{"continue", "/admin/api/bookshelf/continue-reading?size=50&merge_bangumi=1", "content", volumes / 2, 64 << 10, 7},
+				{"continue-limit", "/admin/api/bookshelf/continue-reading?size=8", "content", 8, 24 << 10, 7},
 				{"detail", work + "/detail?booksLimit=60&includeMaint=0", "books", min(volumes, 60), 128 << 10, 17},
 				{"volumes", work + "/detail?booksOnly=1&booksLimit=60&booksOffset=15", "books", min(volumes-15, 60), 96 << 10, 14},
-				{"union-detail", union + "/detail?booksLimit=60&includeMaint=0", "books", 1, 24 << 10, 20},
+				{"union-detail", union + "/detail?booksLimit=60&includeMaint=0", "books", 1, 24 << 10, 21},
 				{"oneshot-detail", "/admin/api/series/single/detail?booksLimit=60&includeMaint=0", "books", 1, 24 << 10, 29},
 				{"remote-detail", "/admin/api/series/remote/detail?booksLimit=60&includeMaint=0", "books", 1, 24 << 10, 17},
 				{"versions", "/admin/api/bookshelf/series/work/versions", "versions", 3, 8 << 10, 11},

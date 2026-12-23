@@ -3845,6 +3845,7 @@ ORDER BY ubs.priority ASC`, unionBookID)
 		src.SourceBookID = b.ID
 		src.SourceBookShortID = b.ShortID
 		src.SourceLibraryID = b.LibraryID
+		src.ProviderType = (Library{ProviderType: src.ProviderType}).EffectiveProvider()
 		src.Active = len(sources) == 0
 		books = append(books, b)
 		sources = append(sources, src)
@@ -3895,6 +3896,7 @@ ORDER BY uss.priority ASC`, unionSeriesID, func(rows *sql.Rows) (UnionSeriesSour
 			var item UnionSeriesSource
 			err := rows.Scan(&item.UnionSeriesID, &item.Priority, &item.SourceSeriesID, &item.SourceLibraryID, &item.SourceLibraryShortID,
 				&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName)
+			item.ProviderType = (Library{ProviderType: item.ProviderType}).EffectiveProvider()
 			return item, err
 		})
 		if err != nil {
@@ -3968,6 +3970,7 @@ ORDER BY ubs.union_book_id ASC, ubs.priority ASC`, args...)
 				rows.Close()
 				return nil, nil, err
 			}
+			item.ProviderType = (Library{ProviderType: item.ProviderType}).EffectiveProvider()
 			item.Active = lastBookID != item.UnionBookID
 			lastBookID = item.UnionBookID
 			if hasScope && !scope.IsAdmin && !scope.AllowsLibrary(item.SourceLibraryID) {
@@ -4082,6 +4085,7 @@ ORDER BY s.books_count DESC,
 		if hasScope && !scope.DisplaysLibrary(item.LibraryID) {
 			continue
 		}
+		item.ProviderType = (Library{ProviderType: item.ProviderType}).EffectiveProvider()
 		item.OneShot = oneShotInt != 0
 		item.URL = "/series/" + item.SeriesID
 		out = append(out, item)

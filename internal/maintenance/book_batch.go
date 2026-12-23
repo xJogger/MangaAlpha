@@ -143,14 +143,9 @@ func (m *Manager) batchSeries(ctx context.Context, run *Run, seriesID string, op
 			switch run.Operation {
 			case OperationBatchBookCovers:
 				if pageOneMode {
-					if !options.IncludeMatched && !options.ExtractPage1 {
-						var hasCover bool
-						hasCover, err = m.thumbs.HasBookMetadataCover(ctx, book)
-						if err == nil && hasCover {
-							break
-						}
-					}
-					if err == nil {
+					var hasCover bool
+					hasCover, err = m.thumbs.HasBookHigherPriorityCover(ctx, book, options.IncludeMatched)
+					if err == nil && !hasCover {
 						generated, err = m.batchPageOne(ctx, book, options.Force)
 					}
 					break
@@ -250,14 +245,12 @@ func (m *Manager) batchBookComicInfo(ctx context.Context, book database.Book, op
 	if isUnsupported && !archive.IsPDF(book.Name) {
 		return parsed, false, nil
 	}
-	if !options.IncludeMatched {
-		hasCover, cErr := m.thumbs.HasBookMetadataCover(ctx, book)
-		if cErr != nil {
-			return parsed, false, cErr
-		}
-		if hasCover {
-			return parsed, false, nil
-		}
+	hasCover, cErr := m.thumbs.HasBookHigherPriorityCover(ctx, book, options.IncludeMatched)
+	if cErr != nil {
+		return parsed, false, cErr
+	}
+	if hasCover {
+		return parsed, false, nil
 	}
 	if isUnsupported {
 		// The cover is optional even when ComicInfo is unsupported. Keep

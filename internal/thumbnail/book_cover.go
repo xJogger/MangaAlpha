@@ -604,15 +604,28 @@ func (s *Service) HasSourceBookBangumiCover(ctx context.Context, book database.B
 }
 
 func (s *Service) HasBookUserCover(ctx context.Context, book database.Book) (bool, error) {
-	return s.hasBookMetadataCover(ctx, book, false, false)
+	return s.hasBookMetadataCover(ctx, book, false, false, false)
 }
 
 // HasBookMetadataCover checks configured covers without fetching an image.
 func (s *Service) HasBookMetadataCover(ctx context.Context, book database.Book) (bool, error) {
-	return s.hasBookMetadataCover(ctx, book, true, true)
+	return s.HasBookHigherPriorityCover(ctx, book, false)
 }
 
-func (s *Service) hasBookMetadataCover(ctx context.Context, book database.Book, includeBangumi, respectBookSource bool) (bool, error) {
+// HasBookHigherPriorityCover reports whether a book already has a higher-priority
+// cover that must skip archive page-1 unpacking:
+//   - Tier 1 (CustomCoverPath/CustomCoverURL anywhere in the allowed candidate chain)
+//     ALWAYS returns true regardless of includeMatched or cover_source.
+//   - Tier 2 (explicit external lock cover_source IN ('bangumi','ext','external')
+//     with an effective external/Bangumi cover) ALWAYS returns true regardless of includeMatched.
+//   - Tier 3/4 (cover_source == "" / "auto", or explicit local cover_source):
+//     returns false when includeMatched is true (or explicit local / local_first policy),
+//     otherwise returns true iff an effective external/Bangumi cover exists.
+func (s *Service) HasBookHigherPriorityCover(ctx context.Context, book database.Book, includeMatched bool) (bool, error) {
+	return s.hasBookMetadataCover(ctx, book, true, true, includeMatched)
+}
+
+func (s *Service) hasBookMetadataCover(ctx context.Context, book database.Book, includeBangumi, respectBookSource, includeMatched bool) (bool, error) {
 	candidates, err := s.bookCoverCandidates(ctx, book)
 	if err != nil {
 		return false, err
@@ -629,26 +642,39 @@ func (s *Service) hasBookMetadataCover(ctx context.Context, book database.Book, 
 			return true, nil
 		}
 	}
+	src := ""
 	if respectBookSource {
-		src := strings.ToLower(strings.TrimSpace(candidates[0].meta.CoverSource))
+		src = strings.ToLower(strings.TrimSpace(candidates[0].meta.CoverSource))
 		if isExplicitLocalCoverMode(src) {
 			return false, nil
 		}
-		if src == "" || src == database.CoverSourceAuto {
+		switch src {
+		case "", database.CoverSourceAuto:
+			if includeMatched {
+				return false, nil
+			}
 			if policy, pErr := s.store.EffectiveLibraryCoverPolicy(ctx, book.LibraryID); pErr == nil && policy == database.CoverPolicyLocalFirst {
+				return false, nil
+			}
+		case database.CoverSourceBangumi, "ext", "external":
+			// Tier 2: explicit external lock always checks for an effective external/Bangumi cover,
+			// never bypassed by includeMatched or local_first policy.
+		default:
+			if includeMatched {
 				return false, nil
 			}
 		}
 	}
 	showNSFW := s.store.ShowNSFW(ctx)
 	memberBangumi := !database.ProtectedBookMatch(candidates[0].meta.MatchOrigin)
+	allowLegacyExt := !respectBookSource || src != database.CoverSourceBangumi
 	for i, candidate := range candidates {
 		if !candidate.allowed {
 			continue
 		}
 		m := candidate.meta
 		allowBangumi := includeBangumi && (i == 0 || memberBangumi)
-		if m.ExtCoverPath != "" || m.ExtCoverURL != "" ||
+		if (allowLegacyExt && (m.ExtCoverPath != "" || m.ExtCoverURL != "")) ||
 			(allowBangumi && m.BgmSubjectID > 0 && (showNSFW || !m.BgmIsNSFW)) {
 			return true, nil
 		}

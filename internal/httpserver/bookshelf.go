@@ -74,6 +74,7 @@ func (s *Server) bookshelfVersions(w http.ResponseWriter, r *http.Request) {
 			s.writeDBErrorMessage(w, r, err, "Could not read versions.")
 			return
 		}
+		v.Provider = (database.Library{ProviderType: v.Provider}).EffectiveProvider()
 		v.ID = internalID
 		if shortID != "" {
 			v.ID = shortID

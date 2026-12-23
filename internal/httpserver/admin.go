@@ -70,15 +70,18 @@ func (s *Server) adminRoutes(r chi.Router) {
 	r.Delete("/me/client-connections/{connID}", s.deleteMyClientConnection)
 
 	// Built-in bookshelf & reader endpoints available to any authorized user (library & NSFW visibility enforced per user)
-	r.Get("/bookshelf/series", s.bookshelfSeries)
-	r.Get("/bookshelf/tags", s.bookshelfTags)
-	r.Get("/bookshelf/genres", s.bookshelfGenres)
-	r.Get("/bookshelf/versions/{seriesID}", s.bookshelfVersions)
-	r.Get("/bookshelf/series/{seriesID}/versions", s.bookshelfVersions)
-	r.Get("/bookshelf/continue-reading", s.bookshelfContinueReading)
-	r.Get("/bookshelf/history", s.bookshelfHistory)
-	r.Get("/series/{seriesID}/detail", s.seriesRichDetail)
-	r.Get("/books/{bookID}/detail", s.bookRichDetail)
+	r.Group(func(cr chi.Router) {
+		cr.Use(s.withCatalogRevisionHeader)
+		cr.Get("/bookshelf/series", s.bookshelfSeries)
+		cr.Get("/bookshelf/tags", s.bookshelfTags)
+		cr.Get("/bookshelf/genres", s.bookshelfGenres)
+		cr.Get("/bookshelf/versions/{seriesID}", s.bookshelfVersions)
+		cr.Get("/bookshelf/series/{seriesID}/versions", s.bookshelfVersions)
+		cr.Get("/bookshelf/continue-reading", s.bookshelfContinueReading)
+		cr.Get("/bookshelf/history", s.bookshelfHistory)
+		cr.Get("/series/{seriesID}/detail", s.seriesRichDetail)
+		cr.Get("/books/{bookID}/detail", s.bookRichDetail)
+	})
 	r.Post("/books/{bookID}/unlock", s.unlockBookArchiveHandler)
 
 	// Per-user Bangumi userscript pairing & Bangumi progress tracker
@@ -144,7 +147,7 @@ func (s *Server) adminRoutes(r chi.Router) {
 		ar.Get("/webdav-accounts/{accountID}/folders", s.listWebDAVFolders)
 
 		// Libraries, union refresh, schedules, pipelines, settings, scans, covers, maintenance, cache
-		ar.Get("/libraries", s.listLibraries)
+		ar.With(s.withCatalogRevisionHeader).Get("/libraries", s.listLibraries)
 		ar.Post("/libraries", s.createLibrary)
 		ar.Put("/libraries/{libraryID}", s.updateLibrary)
 		ar.Delete("/libraries/{libraryID}", s.deleteLibrary)
@@ -2196,6 +2199,7 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		"webdavAccountName": library.WebDAVAccountName,
 		"oneShot":           library.OneShot,
 		"oneshotsDirectory": library.OneshotsDirectory,
+		"coverPolicy":       library.CoverPolicy,
 	}
 	if len(library.UnionLayers) > 0 {
 		libPayload["unionLayers"] = publicUnionLayers(library.UnionLayers, nil)

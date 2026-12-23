@@ -246,3 +246,93 @@ func TestCoverPolicyStoreUnionIsolationAndCatalogRevisionBumps(t *testing.T) {
 		t.Fatalf("physical cover_policy change did not bump catalog: %d -> %d", revBeforePhys, revAfterPhys)
 	}
 }
+
+func TestUnionLegacyEmptyProviderTypeNormalizedTo115(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, err := Open(filepath.Join(t.TempDir(), "legacy-empty-provider.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	now := "2026-01-01T00:00:00Z"
+	// Insert a local member and a legacy 115 member with empty provider_type=''.
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO libraries(id,name,provider_type,root_cid,root_path,enabled,created_at,updated_at)
+VALUES('m-local','LocalMember','local','local:/comics','/comics',1,?,?),
+      ('m-legacy-115','Legacy115','','cid-115','',1,?,?)`, now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s-local','m-local','s-local','SharedWork','SharedWork',1,?,?,'scan'),
+      ('s-115','m-legacy-115','s-115','SharedWork','SharedWork',1,?,?,'scan')`, now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b-local','s-local','m-local','SharedWork/01.cbz','s-local','','01.cbz',100,1,?,?,'scan'),
+      ('b-115','s-115','m-legacy-115','fid-115-1','s-115','pc1','01.cbz',200,1,?,?,'scan')`, now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "MixedLegacyUnion", true, []string{"m-local", "m-legacy-115"})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary: %v", err)
+	}
+
+	// 1. Library() / Libraries() -> populateUnionLayers must normalize empty provider_type to "115".
+	loaded, err := store.Library(ctx, unionLib.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.UnionLayers) != 2 {
+		t.Fatalf("UnionLayers len = %d, want 2", len(loaded.UnionLayers))
+	}
+	layerByMember := make(map[string]UnionLayer, len(loaded.UnionLayers))
+	for _, ly := range loaded.UnionLayers {
+		layerByMember[ly.MemberLibraryID] = ly
+	}
+	if got := layerByMember["m-local"].ProviderType; got != ProviderLocal {
+		t.Fatalf("local layer ProviderType = %q, want %q", got, ProviderLocal)
+	}
+	if got := layerByMember["m-legacy-115"].ProviderType; got != Provider115 {
+		t.Fatalf("legacy empty-provider layer ProviderType = %q, want %q", got, Provider115)
+	}
+
+	// 2. UnionSeriesSourceDetails (series + book sources) and UnionBookSourceBooks must normalize "" -> "115".
+	var unionSeriesID, unionBookID string
+	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=? LIMIT 1`, unionLib.ID).Scan(&unionSeriesID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE series_id=? LIMIT 1`, unionSeriesID).Scan(&unionBookID); err != nil {
+		t.Fatal(err)
+	}
+	seriesSources, bookSources, err := store.UnionSeriesSourceDetails(ctx, unionSeriesID, []string{unionBookID}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seriesSources) != 2 {
+		t.Fatalf("seriesSources len = %d, want 2", len(seriesSources))
+	}
+	for _, src := range seriesSources {
+		if src.SourceLibraryID == "m-legacy-115" && src.ProviderType != Provider115 {
+			t.Fatalf("UnionSeriesSourceDetails series source ProviderType = %q, want %q", src.ProviderType, Provider115)
+		}
+	}
+	for _, src := range bookSources[unionBookID] {
+		if src.SourceLibraryID == "m-legacy-115" && src.ProviderType != Provider115 {
+			t.Fatalf("UnionSeriesSourceDetails book source ProviderType = %q, want %q", src.ProviderType, Provider115)
+		}
+	}
+	_, replicaSources, err := store.UnionBookSourceBooks(ctx, unionBookID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range replicaSources {
+		if src.SourceLibraryID == "m-legacy-115" && src.ProviderType != Provider115 {
+			t.Fatalf("UnionBookSourceBooks source ProviderType = %q, want %q", src.ProviderType, Provider115)
+		}
+	}
+}

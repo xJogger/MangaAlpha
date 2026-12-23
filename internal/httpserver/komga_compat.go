@@ -71,6 +71,77 @@ func isPrivateJSONReaderSetting(key string) bool {
 	return isAndroidReaderSetting(key) || isKOReaderSetting(key)
 }
 
+var koreaderForbiddenLocalOnlyFields = map[string]struct{}{
+	"api_key":        {},
+	"proxy_mode":     {},
+	"proxy_url":      {},
+	"proxy_username": {},
+	"proxy_password": {},
+	"insecure_tls":   {},
+}
+
+func normalizeKOReaderFieldKey(key string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(key)), "-", "_")
+}
+
+func isForbiddenKOReaderField(key string) bool {
+	_, forbidden := koreaderForbiddenLocalOnlyFields[normalizeKOReaderFieldKey(key)]
+	return forbidden
+}
+
+// findForbiddenKOReaderFieldJSON recursively scans a JSON payload (including nested
+// objects and objects inside arrays) and returns the first forbidden local-only
+// KOReader credential field key found (contract v1.2 §2.1).
+func findForbiddenKOReaderFieldJSON(raw []byte) (string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	type frame struct {
+		isObj     bool
+		expectKey bool
+	}
+	var stack []frame
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		switch v := tok.(type) {
+		case json.Delim:
+			switch v {
+			case '{':
+				if n := len(stack); n > 0 && stack[n-1].isObj {
+					stack[n-1].expectKey = true
+				}
+				stack = append(stack, frame{isObj: true, expectKey: true})
+			case '[':
+				if n := len(stack); n > 0 && stack[n-1].isObj {
+					stack[n-1].expectKey = true
+				}
+				stack = append(stack, frame{isObj: false})
+			case '}', ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+			}
+		case string:
+			if n := len(stack); n > 0 && stack[n-1].isObj && stack[n-1].expectKey {
+				if isForbiddenKOReaderField(v) {
+					return v, nil
+				}
+				stack[n-1].expectKey = false
+			} else if n := len(stack); n > 0 && stack[n-1].isObj {
+				stack[n-1].expectKey = true
+			}
+		default:
+			if n := len(stack); n > 0 && stack[n-1].isObj {
+				stack[n-1].expectKey = true
+			}
+		}
+	}
+}
+
 // webUIClientSettingRanges keeps the built-in web UI's display preferences
 // inside sane bounds; arbitrary webui.* keys remain free-form for the reader.
 var webUIClientSettingRanges = map[string]struct {
@@ -342,6 +413,37 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 			if json.Unmarshal([]byte(*patch.value), &object) != nil || object == nil {
 				writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", "Reader settings require a JSON object.")
 				return
+			}
+		}
+		if isKOReaderSetting(canonKey) {
+			if patch.value != nil {
+				if forbidden, fErr := findForbiddenKOReaderFieldJSON([]byte(*patch.value)); fErr != nil {
+					writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", "Reader settings require valid JSON.")
+					return
+				} else if forbidden != "" {
+					writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", fmt.Sprintf("KOReader local-only field %q cannot be synced.", forbidden))
+					return
+				}
+			}
+			if update.Changes != nil {
+				changeFields := make([]string, 0, len(update.Changes))
+				for field := range update.Changes {
+					changeFields = append(changeFields, field)
+				}
+				sort.Strings(changeFields)
+				for _, field := range changeFields {
+					if isForbiddenKOReaderField(field) {
+						writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", fmt.Sprintf("KOReader local-only field %q cannot be synced.", field))
+						return
+					}
+					if forbidden, fErr := findForbiddenKOReaderFieldJSON(update.Changes[field]); fErr != nil {
+						writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", "Reader settings require valid JSON.")
+						return
+					} else if forbidden != "" {
+						writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", fmt.Sprintf("KOReader local-only field %q cannot be synced.", forbidden))
+						return
+					}
+				}
 			}
 		}
 		if update.Changes != nil {

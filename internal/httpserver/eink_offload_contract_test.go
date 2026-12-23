@@ -451,6 +451,10 @@ func TestEinkOffloadContractManifestIntegrityAndZeroPrivacy(t *testing.T) {
 
 func TestEinkOffloadContractEndToEndHTTP(t *testing.T) {
 	// Parse all golden contracts strictly first.
+	var manifest einkContractManifest
+	if err := decodeEinkContractStrictJSON(readEinkContractFile(t, "schema_manifest.json"), &manifest); err != nil {
+		t.Fatalf("decode schema_manifest.json: %v", err)
+	}
 	var authGolden einkContractAuthStatusGolden
 	if err := decodeEinkContractStrictJSON(readEinkContractFile(t, "auth_status_capabilities.golden.json"), &authGolden); err != nil {
 		t.Fatalf("decode auth_status_capabilities.golden.json: %v", err)
@@ -771,6 +775,136 @@ SELECT count(*) FROM cache_entries WHERE cache_type='page' AND cache_key LIKE ?`
 					}
 				}
 			})
+		}
+	})
+
+	// 2d. Verify all 6 forbiddenLocalOnlyFields from schema_manifest.json are rejected (400 INVALID_CLIENT_SETTING)
+	// across top-level value, nested objects/arrays, PATCH changes, and hyphen/uppercase variants, with zero DB persistence.
+	t.Run("koreader_forbidden_local_only_fields", func(t *testing.T) {
+		if len(manifest.KOReaderSettings.ForbiddenLocalOnlyFields) != 6 {
+			t.Fatalf("expected 6 forbiddenLocalOnlyFields in manifest, got %v", manifest.KOReaderSettings.ForbiddenLocalOnlyFields)
+		}
+		patchSettings := func(body any) *httptest.ResponseRecorder {
+			t.Helper()
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPatch, "/api/v1/client-settings/user", bytes.NewReader(raw))
+			req.Header.Set("X-API-Key", readerAPIKey)
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			return w
+		}
+		listSettings := func() map[string]map[string]any {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/client-settings/user/list", nil)
+			req.Header.Set("X-API-Key", readerAPIKey)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET client-settings/user/list status=%d body=%s", w.Code, w.Body.String())
+			}
+			var out map[string]map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+			return out
+		}
+		assertRejected := func(label, settingKey string, payload any) {
+			t.Helper()
+			w := patchSettings(payload)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status=%d, want 400 (body=%s)", label, w.Code, w.Body.String())
+			}
+			var errResp map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
+				t.Fatalf("%s: decode error json: %v", label, err)
+			}
+			if errResp["error"] != "INVALID_CLIENT_SETTING" {
+				t.Fatalf("%s: error=%v, want INVALID_CLIENT_SETTING", label, errResp["error"])
+			}
+			if listed := listSettings(); listed[settingKey] != nil {
+				t.Fatalf("%s: rejected key %q was unexpectedly persisted: %+v", label, settingKey, listed[settingKey])
+			}
+		}
+
+		for idx, field := range manifest.KOReaderSettings.ForbiddenLocalOnlyFields {
+			hyphenUpper := strings.ToUpper(strings.ReplaceAll(field, "_", "-"))
+			parts := strings.Split(field, "_")
+			for i, p := range parts {
+				if len(p) > 0 {
+					parts[i] = strings.ToUpper(p[:1]) + p[1:]
+				}
+			}
+			mixedCase := strings.Join(parts, "-")
+			key := "koreader.device.forbidden_case_" + string(rune('a'+idx))
+
+			// 1. Top-level object value
+			assertRejected(field+"/top_obj", key, map[string]any{
+				key: map[string]any{"value": map[string]any{field: "secret-val", "preset": "balanced"}},
+			})
+			// 2. Top-level JSON string value with uppercase-hyphen variant
+			strPayload, _ := json.Marshal(map[string]any{hyphenUpper: "secret-val"})
+			assertRejected(field+"/top_str_hyphen_upper", key, map[string]any{
+				key: map[string]any{"value": string(strPayload)},
+			})
+			// 3. Nested object + array value with mixed-case hyphen variant
+			assertRejected(field+"/nested_array", key, map[string]any{
+				key: map[string]any{"value": map[string]any{
+					"profile": map[string]any{
+						"entries": []any{map[string]any{mixedCase: true}},
+					},
+				}},
+			})
+			// 4. PATCH changes top-level key
+			assertRejected(field+"/changes_top", key, map[string]any{
+				key: map[string]any{"changes": map[string]any{field: "secret-val"}},
+			})
+			// 5. PATCH changes top-level hyphen/uppercase variant
+			assertRejected(field+"/changes_top_hyphen_upper", key, map[string]any{
+				key: map[string]any{"changes": map[string]any{hyphenUpper: "secret-val"}},
+			})
+			// 6. PATCH changes nested object
+			assertRejected(field+"/changes_nested", key, map[string]any{
+				key: map[string]any{"changes": map[string]any{
+					"network": map[string]any{mixedCase: "secret-val"},
+				}},
+			})
+		}
+
+		// Valid KOReader settings (including a harmless string value equal to "api_key" under a safe field) succeed!
+		wOK := patchSettings(map[string]any{
+			"koreader.reader.global": map[string]any{
+				"value": map[string]any{
+					"preset":     "crisp_bw",
+					"auto_crop":  true,
+					"note_label": "api_key",
+				},
+			},
+		})
+		if wOK.Code != http.StatusNoContent {
+			t.Fatalf("valid koreader value status=%d, want 204 (body=%s)", wOK.Code, wOK.Body.String())
+		}
+		wChangesOK := patchSettings(map[string]any{
+			"koreader.reader.global": map[string]any{
+				"changes": map[string]any{
+					"dither": "floyd16",
+				},
+			},
+		})
+		if wChangesOK.Code != http.StatusNoContent {
+			t.Fatalf("valid koreader changes status=%d, want 204 (body=%s)", wChangesOK.Code, wChangesOK.Body.String())
+		}
+		listed := listSettings()
+		saved, ok := listed["koreader.reader.global"]
+		if !ok {
+			t.Fatalf("expected koreader.reader.global in list response, got %+v", listed)
+		}
+		valStr, _ := saved["value"].(string)
+		if !strings.Contains(valStr, `"dither":"floyd16"`) || !strings.Contains(valStr, `"preset":"crisp_bw"`) {
+			t.Fatalf("unexpected persisted koreader.reader.global value: %s", valStr)
 		}
 	})
 }

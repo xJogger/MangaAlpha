@@ -543,11 +543,40 @@ func TestStreamingScratchBudgetUnder1MiBAndAllKernelsAndFilters(t *testing.T) {
 }
 
 func TestPresetsCanonicalHashAndContextCancellation(t *testing.T) {
+	if DefaultQuality != 85 || DefaultUSMRadius != 1.0 {
+		t.Fatalf("defaults drifted from v1.2 §3.3: DefaultQuality=%d DefaultUSMRadius=%v, want 85 / 1.0",
+			DefaultQuality, DefaultUSMRadius)
+	}
+
+	// Verify ExpandPreset strictly aligns with frozen contract v1.2 §3.3.
+	wantPresets := map[string]struct {
+		crop       bool
+		descreen   int
+		kernel     string
+		usm        int
+		autoLevels bool
+		gamma      float64
+		dither     string
+		quality    int
+	}{
+		PresetBalanced: {crop: true, descreen: 20, kernel: KernelCatmullRom, usm: 25, autoLevels: true, gamma: 1.0, dither: DitherNone, quality: 85},
+		PresetCrispBW:  {crop: true, descreen: 40, kernel: KernelLanczos3, usm: 35, autoLevels: true, gamma: 1.0, dither: DitherFloyd16, quality: 85},
+		PresetFast:     {crop: true, descreen: 0, kernel: KernelCatmullRom, usm: 0, autoLevels: true, gamma: 1.0, dither: DitherNone, quality: 82},
+		PresetCustom:   {crop: false, descreen: 0, kernel: KernelCatmullRom, usm: 0, autoLevels: false, gamma: 1.0, dither: DitherNone, quality: 85},
+	}
+
 	hashes := make(map[string]string)
 	for _, preset := range []string{PresetBalanced, PresetCrispBW, PresetFast, PresetCustom} {
 		p, ok := ExpandPreset(preset)
 		if !ok {
 			t.Fatalf("ExpandPreset(%q) failed", preset)
+		}
+		w := wantPresets[preset]
+		if p.Crop != w.crop || p.Descreen != w.descreen || p.Kernel != w.kernel ||
+			p.USMAmount != w.usm || p.USMRadius != 1.0 || p.USMThreshold != 4 ||
+			p.AutoLevels != w.autoLevels || p.Gamma != w.gamma || p.Dither != w.dither ||
+			p.Format != FormatAuto || p.Quality != w.quality {
+			t.Fatalf("ExpandPreset(%q) = %+v, want v1.2 §3.3 %+v", preset, p, w)
 		}
 		norm, err := p.Normalize()
 		if err != nil {

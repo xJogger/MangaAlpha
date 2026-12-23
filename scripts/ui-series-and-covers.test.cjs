@@ -1406,15 +1406,18 @@ test('series detail exposes One-shot toggle when canToggleOneShot=true, read-onl
   assert.equal(batchCoverBtn.textContent, '提取归档卷封面');
   batchCoverBtn.onclick();
   assert.match(h.modalRoot.innerHTML, /提取归档卷封面 · 多卷连载/);
-  assert.match(h.modalRoot.innerHTML, /默认补提缺失单卷封面的分卷；始终保留自定义封面与已匹配的 Bangumi\/外部单卷封面/);
-  assert.match(h.modalRoot.innerHTML, /重新提取已缓存的本地卷封面（仍自动保留自定义及已匹配的单卷元数据封面）/);
+  assert.match(h.modalRoot.innerHTML, /始终保留自定义上传封面与手动锁定的 Bangumi\/外部外源封面/);
+  assert.match(h.modalRoot.innerHTML, /仅补提未匹配外源封面的分卷（取消勾选将一并提取已匹配分卷的第 1 页，仍始终保留自定义上传与手动锁定的外源封面）/);
+  assert.match(h.modalRoot.innerHTML, /重新提取已缓存的本地卷封面（仍始终保留自定义上传与手动锁定的外源封面）/);
   assert.match(h.modalRoot.innerHTML, /离线数据库单卷封面请前往「元数据与刮削」按顺延链匹配/);
   assert.equal(h.doc.getElementById('bm-job-extra'), null, 'archive cover extraction modal must not render fallback toggle');
   assert.deepEqual(
     h.modalRoot.querySelectorAll('input[type="checkbox"]').map((cb) => cb.id),
-    ['bm-job-force'],
-    'archive cover extraction modal must only render the force checkbox',
+    ['bm-job-unmatched-only', 'bm-job-force'],
+    'archive cover extraction modal must render unmatched-only and force checkboxes',
   );
+  const unmatchedCb1 = h.doc.getElementById('bm-job-unmatched-only');
+  assert.equal(unmatchedCb1.checked, true);
   const forceCb1 = h.doc.getElementById('bm-job-force');
   assert.equal(forceCb1.checked, false);
   forceCb1.checked = true;
@@ -1427,6 +1430,7 @@ test('series detail exposes One-shot toggle when canToggleOneShot=true, read-onl
     targetId: 's-multi',
     fallbackPage1: true,
     extractPage1: true,
+    includeMatched: false,
     force: true,
   });
 
@@ -1810,6 +1814,7 @@ test('admin libraries supports oneshotsDirectory quick-fill, create/edit payload
     targetId: 'lib-1',
     fallbackPage1: true,
     extractPage1: true,
+    includeMatched: false,
     force: false,
   });
 });

@@ -309,20 +309,39 @@
       }
       return false;
     })();
+    const resolveEffectiveCoverPolicy = () => {
+      const explicitEff = String(library?.effectiveCoverPolicy || '').trim().toLowerCase();
+      if (explicitEff === 'local_first' || explicitEff === 'metadata_first') return explicitEff;
+      const libPolicy = String(library?.coverPolicy || '').trim().toLowerCase();
+      if (libPolicy === 'local_first' || libPolicy === 'metadata_first') return libPolicy;
+      const globalPolicy = String(
+        (typeof state === 'object' && state && state.auth && state.auth.defaultCoverPolicy) || '',
+      ).trim().toLowerCase();
+      return globalPolicy === 'local_first' ? 'local_first' : 'metadata_first';
+    };
+    const effectiveCoverPolicy = isCovers ? resolveEffectiveCoverPolicy() : 'metadata_first';
+    const defaultUnmatchedOnly = effectiveCoverPolicy !== 'local_first';
     const title = isCovers ? `提取归档卷封面 · ${targetName}` : `批量读取 ComicInfo · ${targetName}`;
     const desc = isCovers
-      ? '显式从漫画归档第 1 页提取并缓存单卷封面（默认补提缺失单卷封面的分卷；始终保留自定义封面与已匹配的 Bangumi/外部单卷封面，自动跳过固实 RAR 与未解锁加密包）。离线数据库单卷封面请前往「元数据与刮削」按顺延链匹配。'
+      ? '显式从漫画归档第 1 页提取并缓存单卷封面（始终保留自定义上传封面与手动锁定的 Bangumi/外部外源封面，自动跳过固实 RAR 与未解锁加密包）。离线数据库单卷封面请前往「元数据与刮削」按顺延链匹配。'
       : '显式按需流式读取漫画归档内的 ComicInfo.xml 并缓存卷元数据（自动跳过固实 RAR、加密包及手工锁定字段）。';
     const extraLabel = '顺带补全第 1 页卷封面';
+    const unmatchedOnlyLabel = '仅补提未匹配外源封面的分卷（取消勾选将一并提取已匹配分卷的第 1 页，仍始终保留自定义上传与手动锁定的外源封面）';
     const forceLabel = isCovers
-      ? '重新提取已缓存的本地卷封面（仍自动保留自定义及已匹配的单卷元数据封面）'
+      ? '重新提取已缓存的本地卷封面（仍始终保留自定义上传与手动锁定的外源封面）'
       : '强制重读（重新解析已读过 ComicInfo 的卷）';
     openModal({
       title,
       maxWidth: '520px',
       bodyHTML: `
         <p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);line-height:1.6">${esc(desc)}</p>
-        ${isCovers ? '' : `
+        ${isCovers ? `
+        <div class="field">
+          <label class="check-row">
+            <input type="checkbox" id="bm-job-unmatched-only" ${defaultUnmatchedOnly ? 'checked' : ''}>
+            <span>${esc(unmatchedOnlyLabel)}</span>
+          </label>
+        </div>` : `
         <div class="field">
           <label class="check-row">
             <input type="checkbox" id="bm-job-extra">
@@ -359,8 +378,10 @@
             force: forceChecked,
           };
           if (isCovers) {
+            const unmatchedOnly = Boolean(document.getElementById('bm-job-unmatched-only')?.checked);
             payload.fallbackPage1 = true;
             payload.extractPage1 = true;
+            payload.includeMatched = !unmatchedOnly;
           } else {
             payload.extractPage1 = extraChecked;
           }

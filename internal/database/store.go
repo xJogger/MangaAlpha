@@ -923,6 +923,7 @@ ORDER BY ul.union_library_id,ul.priority ASC,ul.member_library_id ASC`, args...)
 		); err != nil {
 			return err
 		}
+		layer.ProviderType = (Library{ProviderType: layer.ProviderType}).EffectiveProvider()
 		if hasScope && !scope.IsAdmin && !scope.AllowsLibrary(layer.MemberLibraryID) {
 			continue
 		}

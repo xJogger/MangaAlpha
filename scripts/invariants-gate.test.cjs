@@ -4433,6 +4433,30 @@ test('invariant: docs/AI_ARCHITECTURAL_TRADEOFFS.md structure, link & Go source 
       goRe: /\bmaxResamplePixels\s*=\s*40_000_000\b/,
     },
     {
+      name: 'einkOffloadMaxEdge',
+      docNeedle: 'einkOffloadMaxEdge = 3200',
+      file: 'internal/httpserver/eink_offload.go',
+      goRe: /\beinkOffloadMaxEdge\s*=\s*3200\b/,
+    },
+    {
+      name: 'einkOffloadMaxScaledPixels',
+      docNeedle: 'einkOffloadMaxScaledPixels = 24_000_000',
+      file: 'internal/httpserver/eink_offload.go',
+      goRe: /\beinkOffloadMaxScaledPixels\s*=\s*24_000_000\b/,
+    },
+    {
+      name: 'einkOffloadQueueTimeout',
+      docNeedle: 'einkOffloadQueueTimeout = 3 * time.Second',
+      file: 'internal/httpserver/eink_offload.go',
+      goRe: /\beinkOffloadQueueTimeout\s*=\s*3\s*\*\s*time\.Second\b/,
+    },
+    {
+      name: 'maxStreamingScratchBytes',
+      docNeedle: 'maxStreamingScratchBytes = 900 * 1024',
+      file: 'internal/einkimg/filters.go',
+      goRe: /\bmaxStreamingScratchBytes\s*=\s*900\s*\*\s*1024\b/,
+    },
+    {
       name: 'pdfParseBudget',
       docNeedle: 'pdfParseBudget = 96 << 20',
       file: 'internal/archive/pdf_syntax.go',

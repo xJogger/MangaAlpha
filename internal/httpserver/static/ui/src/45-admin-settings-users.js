@@ -997,6 +997,7 @@
       payload.eink_server_offload_enabled = offloadEl ? (offloadEl.checked ? 'true' : 'false') : 'true';
       try {
         await api('/admin/api/settings', { method: 'PUT', body: payload });
+        if (state.auth) state.auth.defaultCoverPolicy = payload.default_cover_policy;
         state.taxonomies.loaded = false;
         if (typeof bumpCoverVersion === 'function') bumpCoverVersion();
         toast('系统设置已保存');

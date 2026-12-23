@@ -103,6 +103,31 @@ func (s *Server) currentPrincipal(r *http.Request) (authPrincipal, bool) {
 	return val, ok
 }
 
+// writeCatalogRevisionHeader attaches the monotonic read-only shelf_revision.catalog
+// counter to authenticated catalog JSON responses so SPA / /eink clients immediately
+// bust 24h thumbnail caches within the 60s auth reuse window without writing DB.
+func (s *Server) writeCatalogRevisionHeader(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	if s == nil || s.store == nil || r == nil {
+		return 0, false
+	}
+	if _, authed := s.currentPrincipal(r); !authed {
+		return 0, false
+	}
+	rev, err := s.store.CatalogRevision(r.Context())
+	if err != nil {
+		return 0, false
+	}
+	w.Header().Set("X-FK115-Catalog-Revision", strconv.FormatInt(rev, 10))
+	return rev, true
+}
+
+func (s *Server) withCatalogRevisionHeader(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.writeCatalogRevisionHeader(w, r)
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) requireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		principal, ok := s.currentPrincipal(r)
@@ -685,9 +710,11 @@ func (s *Server) authStatusHandler(w http.ResponseWriter, r *http.Request) {
 			resp["codenameQuote"] = quote
 		}
 		resp["capabilities"] = s.buildAuthStatusCapabilities(r.Context())
-		if catRev, err := s.store.CatalogRevision(r.Context()); err == nil {
+		if defaultPolicy, err := s.store.DefaultCoverPolicy(r.Context()); err == nil {
+			resp["defaultCoverPolicy"] = defaultPolicy
+		}
+		if catRev, ok := s.writeCatalogRevisionHeader(w, r); ok {
 			resp["catalogRevision"] = catRev
-			w.Header().Set("X-FK115-Catalog-Revision", strconv.FormatInt(catRev, 10))
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
