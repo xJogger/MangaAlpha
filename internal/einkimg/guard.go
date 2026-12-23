@@ -75,19 +75,25 @@ func IsSingleFrameGIF(data []byte) bool {
 	return false
 }
 
+// Is16BitColorModel reports whether a decoded color model uses 16-bit channels
+// (requiring 2x per-channel memory compared to 8-bit buffers across PNG/TIFF/etc.).
+func Is16BitColorModel(cm color.Model) bool {
+	return cm == color.RGBA64Model ||
+		cm == color.NRGBA64Model ||
+		cm == color.Gray16Model
+}
+
 // Is16BitPNG reports whether a PNG stream uses 16-bit channels (8 bytes/pixel decoded).
 func Is16BitPNG(data []byte, cfg image.Config) bool {
 	if len(data) > 24 && data[24] == 16 {
 		return true
 	}
-	return cfg.ColorModel == color.RGBA64Model ||
-		cfg.ColorModel == color.NRGBA64Model ||
-		cfg.ColorModel == color.Gray16Model
+	return Is16BitColorModel(cfg.ColorModel)
 }
 
 // CheckImageSafe inspects encoded image headers without decoding full pixel buffers.
-// Enforces the 40M pixel bomb cap (doubled for 16-bit PNGs), single-edge <= 32768,
-// and rejects multi-frame GIF and animated WebP inputs.
+// Enforces the 40M pixel bomb cap (halved to 20M for 16-bit PNG/TIFF color models),
+// single-edge <= 32768, and rejects multi-frame GIF and animated WebP inputs.
 func CheckImageSafe(data []byte) (image.Config, string, error) {
 	if len(data) == 0 {
 		return image.Config{}, "", ErrUnsupportedFormat
@@ -110,13 +116,13 @@ func CheckImageSafe(data []byte) (image.Config, string, error) {
 		if IsAnimatedWebP(data) {
 			return image.Config{}, format, ErrAnimatedImage
 		}
-	case "png":
-		if Is16BitPNG(data, cfg) && cfg.Width > (MaxSourcePixels/2)/cfg.Height {
-			return image.Config{}, format, ErrImageTooLarge
-		}
-	case "jpeg", "bmp", "tiff":
+	case "png", "jpeg", "bmp", "tiff":
 	default:
 		return image.Config{}, format, fmt.Errorf("%w: %s", ErrUnsupportedFormat, format)
+	}
+	is16Bit := Is16BitColorModel(cfg.ColorModel) || (format == "png" && Is16BitPNG(data, cfg))
+	if is16Bit && cfg.Width > (MaxSourcePixels/2)/cfg.Height {
+		return image.Config{}, format, ErrImageTooLarge
 	}
 	return cfg, format, nil
 }

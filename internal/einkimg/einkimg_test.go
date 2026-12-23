@@ -12,6 +12,7 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"math"
 	"net/url"
 	"testing"
 )
@@ -627,5 +628,72 @@ func TestMultiTileUSMSeamlessAtBoundary(t *testing.T) {
 				t.Fatalf("rgba USM tile seam mismatch at (%d,%d): got %+v want %+v", x, y, got, wantC)
 			}
 		}
+	}
+}
+
+func makeMinimalGrayTIFFHeader(w, h, bitsPerSample uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{'I', 'I'})
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(42))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(8))
+	// 5 IFD entries sorted by tag ID: ImageWidth, ImageLength, BitsPerSample, Compression, Photometric
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(5))
+	writeEntry := func(tag, typ uint16, count, val uint32) {
+		_ = binary.Write(&buf, binary.LittleEndian, tag)
+		_ = binary.Write(&buf, binary.LittleEndian, typ)
+		_ = binary.Write(&buf, binary.LittleEndian, count)
+		_ = binary.Write(&buf, binary.LittleEndian, val)
+	}
+	writeEntry(256, 4, 1, w)
+	writeEntry(257, 4, 1, h)
+	writeEntry(258, 3, 1, bitsPerSample)
+	writeEntry(259, 3, 1, 1) // uncompressed
+	writeEntry(262, 3, 1, 1) // BlackIsZero
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+	return buf.Bytes()
+}
+
+func TestSubrectOverflowAnd16BitTIFFGuard(t *testing.T) {
+	img := image.NewGray(image.Rect(0, 0, 100, 100))
+
+	// Signed int overflow in Subrect.X/Y must return ErrEmptySubrect instead of flipping image.Rect.
+	for _, sr := range []*Rect{
+		{X: math.MaxInt - 5, Y: 0, W: 100, H: 50},
+		{X: 0, Y: math.MaxInt - 5, W: 50, H: 100},
+		{X: 100, Y: 0, W: 10, H: 10},
+		{X: 0, Y: 100, W: 10, H: 10},
+	} {
+		p := DefaultParams()
+		p.Subrect = sr
+		if _, err := ResolveRegion(t.Context(), img, p); !errors.Is(err, ErrEmptySubrect) {
+			t.Fatalf("ResolveRegion(%+v) err = %v, want ErrEmptySubrect", sr, err)
+		}
+	}
+
+	// Partial overlap near edge must clamp safely without overflow even with huge W/H.
+	pClamp := DefaultParams()
+	pClamp.Subrect = &Rect{X: 80, Y: 90, W: math.MaxInt, H: math.MaxInt}
+	got, err := ResolveRegion(t.Context(), img, pClamp)
+	if err != nil {
+		t.Fatalf("ResolveRegion partial clamp: %v", err)
+	}
+	want := image.Rect(80, 90, 100, 100)
+	if got != want {
+		t.Fatalf("ResolveRegion partial clamp = %v, want %v", got, want)
+	}
+
+	// 16-bit TIFF exceeding 20M pixels (5000x5000 = 25M) must be rejected by CheckImageSafe,
+	// whereas 8-bit 25M TIFF and 16-bit 16M TIFF (4000x4000) remain allowed.
+	tiff16TooBig := makeMinimalGrayTIFFHeader(5000, 5000, 16)
+	if _, fmtName, err := CheckImageSafe(tiff16TooBig); !errors.Is(err, ErrImageTooLarge) || fmtName != "tiff" {
+		t.Fatalf("CheckImageSafe(16-bit 25M TIFF) = (%q, %v), want (tiff, ErrImageTooLarge)", fmtName, err)
+	}
+	tiff8Allowed := makeMinimalGrayTIFFHeader(5000, 5000, 8)
+	if _, fmtName, err := CheckImageSafe(tiff8Allowed); err != nil || fmtName != "tiff" {
+		t.Fatalf("CheckImageSafe(8-bit 25M TIFF) = (%q, %v), want (tiff, nil)", fmtName, err)
+	}
+	tiff16Allowed := makeMinimalGrayTIFFHeader(4000, 4000, 16)
+	if _, fmtName, err := CheckImageSafe(tiff16Allowed); err != nil || fmtName != "tiff" {
+		t.Fatalf("CheckImageSafe(16-bit 16M TIFF) = (%q, %v), want (tiff, nil)", fmtName, err)
 	}
 }

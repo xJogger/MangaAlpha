@@ -196,13 +196,20 @@ func ResolveRegion(ctx context.Context, src image.Image, p Params) (image.Rectan
 	// Path A: Original-coordinate subrect slice (webtoon strip).
 	// Preserves vertical [Y, Y+H) strictly; crop=1 performs ONLY left/right horizontal trim.
 	if p.Subrect != nil {
-		req := image.Rect(
+		if p.Subrect.X < 0 || p.Subrect.Y < 0 || p.Subrect.W <= 0 || p.Subrect.H <= 0 {
+			return image.Rectangle{}, ErrInvalidParams
+		}
+		if p.Subrect.X >= orig.Dx() || p.Subrect.Y >= orig.Dy() {
+			return image.Rectangle{}, ErrEmptySubrect
+		}
+		w := min(p.Subrect.W, orig.Dx()-p.Subrect.X)
+		h := min(p.Subrect.H, orig.Dy()-p.Subrect.Y)
+		region := image.Rect(
 			orig.Min.X+p.Subrect.X,
 			orig.Min.Y+p.Subrect.Y,
-			orig.Min.X+p.Subrect.X+p.Subrect.W,
-			orig.Min.Y+p.Subrect.Y+p.Subrect.H,
+			orig.Min.X+p.Subrect.X+w,
+			orig.Min.Y+p.Subrect.Y+h,
 		)
-		region := orig.Intersect(req)
 		if region.Empty() {
 			return image.Rectangle{}, ErrEmptySubrect
 		}

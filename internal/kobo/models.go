@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/einkimg"
 )
 
 type ModelPreset struct {
@@ -93,8 +94,9 @@ func normalizeKoboDitherMode(mode string) string {
 // When Descreen==0 and DitherMode is unset/"none", the exact v1 struct layout
 // is marshaled so pre-existing v4.8.0 caches remain 100% byte-identical.
 func ProfileHash(d database.KoboDevice) string {
+	descreen := max(0, min(einkimg.MaxDescreen, d.Descreen))
 	dither := normalizeKoboDitherMode(d.DitherMode)
-	if d.Descreen == 0 && dither == "none" {
+	if descreen == 0 && dither == "none" {
 		profile := struct {
 			Version                  int
 			Model, Direction, Spread string
@@ -117,7 +119,7 @@ func ProfileHash(d database.KoboDevice) string {
 		DitherMode               string
 	}{2, d.ModelID, d.ReadingDirection, d.SpreadMode, d.CustomWidth, d.CustomHeight,
 		d.IsColor, d.CropMargins, d.AntiRainbow, math.Float64bits(d.Gamma),
-		d.Descreen, dither}
+		descreen, dither}
 	data, _ := json.Marshal(profile)
 	hash := sha256.Sum256(data)
 	return hex.EncodeToString(hash[:])

@@ -151,6 +151,20 @@ func TestProfileHashV480GoldenCompatibility(t *testing.T) {
 			if hBayer == tc.want || hBayer == hFloyd {
 				t.Fatalf("DitherMode=bayer16 hash collided: %s", hBayer)
 			}
+
+			// Negative Descreen clamps to 0 (v1 golden hash); >100 clamps to 100.
+			dNeg := tc.device
+			dNeg.Descreen = -5
+			if got := ProfileHash(dNeg); got != tc.want {
+				t.Fatalf("Descreen=-5 hash = %s, want v1 golden %s", got, tc.want)
+			}
+			d100 := tc.device
+			d100.Descreen = 100
+			dOver := tc.device
+			dOver.Descreen = 250
+			if got, want100 := ProfileHash(dOver), ProfileHash(d100); got != want100 {
+				t.Fatalf("Descreen=250 hash = %s, want Descreen=100 hash %s", got, want100)
+			}
 		})
 	}
 }
