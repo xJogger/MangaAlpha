@@ -235,25 +235,40 @@ def verify_bookshelf_filters_context_menu_and_modals(context, origin, root, page
     expect(page.locator("#modal-backdrop")).to_have_count(0)
     assert urlsplit(page.url).path.startswith("/libraries"), f"sweep from shelf must remain on /libraries, got {page.url}"
 
-    # Verify Escape stack: confirmModal -> openModal (2 Escapes unwind strictly one layer at a time)
-    union_pill.click(button="right")
-    expect(page.locator("#shelf-lib-context-menu")).to_be_visible()
-    page.locator('#shelf-lib-context-menu button[data-shelf-ctx-act="cover"]').click()
-    expect(page.locator("#modal-backdrop")).to_be_visible()
-    cover_all = page.locator("#cover-all")
-    if not cover_all.is_checked():
-        cover_all.check()
-    page.locator("#cover-start").click()
-    expect(page.locator("#confirm-backdrop")).to_be_visible()
-    expect(page.locator("#modal-backdrop")).to_be_visible()
+    # Verify Decision 4B remote confirmation + Escape stack: confirmModal -> openModal
+    # (pure-local union skips remote confirmation; 115 cloud library MUST prompt #confirm-backdrop
+    # and 2 Escapes unwind strictly one layer at a time).
+    remote_lib = call("POST", "/admin/api/libraries", {
+        "name": "网盘验收副库",
+        "providerType": "115",
+        "rootCid": "123456",
+        "enabled": True,
+    })
+    remote_id = (remote_lib.get("library") or remote_lib)["id"]
+    try:
+        page.goto("/libraries")
+        remote_pill = page.locator(f'.lib-strip a.lib-pill[data-shelf-lib-id="{remote_id}"]')
+        expect(remote_pill).to_be_visible()
+        remote_pill.click(button="right")
+        expect(page.locator("#shelf-lib-context-menu")).to_be_visible()
+        page.locator('#shelf-lib-context-menu button[data-shelf-ctx-act="cover"]').click()
+        expect(page.locator("#modal-backdrop")).to_be_visible()
+        cover_all = page.locator("#cover-all")
+        if not cover_all.is_checked():
+            cover_all.check()
+        page.locator("#cover-start").click()
+        expect(page.locator("#confirm-backdrop")).to_be_visible()
+        expect(page.locator("#modal-backdrop")).to_be_visible()
 
-    page.keyboard.press("Escape")
-    expect(page.locator("#confirm-backdrop")).to_have_count(0)
-    expect(page.locator("#modal-backdrop")).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(page.locator("#confirm-backdrop")).to_have_count(0)
+        expect(page.locator("#modal-backdrop")).to_be_visible()
 
-    page.keyboard.press("Escape")
-    expect(page.locator("#modal-backdrop")).to_have_count(0)
-    print("PASS Shelf pill right-click TSID sweep (200 OK), no-delete/All-Libraries guards, and confirm->modal Escape stack verified")
+        page.keyboard.press("Escape")
+        expect(page.locator("#modal-backdrop")).to_have_count(0)
+    finally:
+        context.request.delete(f"/admin/api/libraries/{remote_id}", headers=headers)
+    print("PASS Shelf pill right-click TSID sweep (200 OK), no-delete/All-Libraries guards, Decision 4B remote confirm, and confirm->modal Escape stack verified")
 
     # 5. Non-admin account with access to libraries must NOT get management context menu on right-click
     reader_creds = {
