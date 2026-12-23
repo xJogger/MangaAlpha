@@ -1155,7 +1155,7 @@ class ReaderUiScreenshotTest {
                 onBubbleConfigChange = { edited = edited.copy(bubbleConfig = it) },
             )
         }
-        compose.onNodeWithText("气泡点击放大").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("智能气泡放大").performScrollTo().assertIsDisplayed().performClick()
         compose.runOnIdle {
             assertTrue(edited.bubbleConfig.enabled)
             assertEquals(BubbleDisplayStyle.NATURAL_STICKER, edited.bubbleConfig.displayStyle)

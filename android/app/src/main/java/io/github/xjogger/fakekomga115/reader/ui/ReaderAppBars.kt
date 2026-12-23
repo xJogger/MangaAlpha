@@ -56,12 +56,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -73,9 +76,26 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.xjogger.fakekomga115.reader.model.MagnifierMode
 import kotlin.math.roundToInt
 
 private const val ChromeAnimationMillis = 200
+
+private object ReaderAppBarExtraIcons {
+    val PageActions = icon(
+        "PageActions",
+        "M12,8c1.1,0 2,-.9 2,-2s-.9,-2 -2,-2 -2,.9 -2,2 .9,2 2,2z M12,10c-1.1,0 -2,.9 -2,2s.9,2 2,2 2,-.9 2,-2 -.9,-2 -2,-2z M12,16c-1.1,0 -2,.9 -2,2s.9,2 2,2 2,-.9 2,-2 -.9,-2 -2,-2z",
+    )
+    val LoupeZoom = icon(
+        "LoupeZoom",
+        "M15.5,14h-.79l-.28,-.27A6.47,6.47 0,0 0,16 9.5 6.5,6.5 0,1 0,9.5 16c1.61,0 3.09,-.59 4.23,-1.57l.27,.28v.79l5,4.99L20.49,19l-4.99,-5z M9.5,14C7.01,14 5,11.99 5,9.5S7.01,5 9.5,5 14,7.01 14,9.5 11.99,14 9.5,14z M12,10h-2v2H9v-2H7V9h2V7h1v2h2v1z",
+    )
+
+    private fun icon(name: String, path: String): ImageVector =
+        ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
+            .addPath(pathData = PathParser().parsePathString(path).toNodes(), fill = SolidColor(Color.Black))
+            .build()
+}
 
 // Reserve stable bar bounds so a transient system-bar swipe cannot move or cover reader controls.
 @OptIn(ExperimentalLayoutApi::class)
@@ -98,7 +118,9 @@ internal fun ReaderTopBar(
     onBack: () -> Unit,
     onWeb: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    onPageActions: (() -> Unit)? = null,
 ) {
+    val einkMode = LocalReaderEinkMode.current
     ReaderChromeVisibility(
         visible = visible,
         modifier = modifier,
@@ -149,8 +171,23 @@ internal fun ReaderTopBar(
                             ChromeButton(ReaderIcons.OpenInBrowser, label, onWeb)
                         }
                     }
+                    if (!einkMode && onPageActions != null) {
+                        val pageActionsLabel = "页面操作"
+                        TooltipBox(
+                            positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+                            tooltip = { PlainTooltip { Text("页面操作（保存 / 分享 / 设为封面）") } },
+                            state = rememberTooltipState(),
+                        ) {
+                            ChromeButton(
+                                icon = ReaderAppBarExtraIcons.PageActions,
+                                label = pageActionsLabel,
+                                onClick = onPageActions,
+                                modifier = Modifier.testTag("reader_top_bar_page_actions"),
+                            )
+                        }
+                    }
                 }
-                if (LocalReaderEinkMode.current) HorizontalDivider(thickness = 1.dp, color = Color.Black)
+                if (einkMode) HorizontalDivider(thickness = 1.dp, color = Color.Black)
             }
         }
     }
@@ -165,8 +202,27 @@ internal fun ReaderBottomBar(
     onSettings: () -> Unit,
     bubbleEnabled: Boolean = false,
     onToggleBubble: (() -> Unit)? = null,
+    magnifierMode: MagnifierMode? = null,
 ) {
     val einkMode = LocalReaderEinkMode.current
+    val effectiveMagnifierActive = if (magnifierMode != null) magnifierMode != MagnifierMode.OFF else bubbleEnabled
+    val magnifierStateDesc = when (magnifierMode) {
+        MagnifierMode.SMART_BUBBLE -> "智能气泡放大"
+        MagnifierMode.FREE_LOUPE -> "普通局部放大镜"
+        MagnifierMode.OFF -> "已关闭"
+        null -> if (bubbleEnabled) "已开启" else "已关闭"
+    }
+    val magnifierIcon = when {
+        einkMode -> if (effectiveMagnifierActive) ReaderIcons.BubbleZoom else ReaderIcons.BubbleZoomOff
+        magnifierMode == MagnifierMode.FREE_LOUPE -> ReaderAppBarExtraIcons.LoupeZoom
+        effectiveMagnifierActive -> ReaderIcons.BubbleZoom
+        else -> ReaderIcons.BubbleZoomOff
+    }
+    val magnifierContentDesc = if (!einkMode && magnifierMode == MagnifierMode.FREE_LOUPE) {
+        "普通局部放大镜"
+    } else {
+        "气泡放大"
+    }
     Surface(
         color = readerChromeBackgroundColor(),
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -205,10 +261,10 @@ internal fun ReaderBottomBar(
                     IconButton(
                         onClick = onToggleBubble,
                         modifier = Modifier.einkControlIndication(bubbleInteractions)
-                            .semantics { stateDescription = if (bubbleEnabled) "已开启" else "已关闭" },
+                            .semantics { stateDescription = magnifierStateDesc },
                         interactionSource = bubbleInteractions,
                     ) {
-                        if (einkMode && bubbleEnabled) {
+                        if (einkMode && effectiveMagnifierActive) {
                             Box(
                                 modifier = Modifier
                                     .size(34.dp)
@@ -224,9 +280,9 @@ internal fun ReaderBottomBar(
                             }
                         } else {
                             Icon(
-                                if (bubbleEnabled) ReaderIcons.BubbleZoom else ReaderIcons.BubbleZoomOff,
-                                contentDescription = "气泡放大",
-                                tint = if (bubbleEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                magnifierIcon,
+                                contentDescription = magnifierContentDesc,
+                                tint = if (effectiveMagnifierActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                             )
                         }
                     }
@@ -238,9 +294,14 @@ internal fun ReaderBottomBar(
 }
 
 @Composable
-private fun ChromeButton(icon: ImageVector, label: String, onClick: () -> Unit) {
+private fun ChromeButton(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val interactions = rememberEinkControlInteractions()
-    IconButton(onClick, Modifier.einkControlIndication(interactions), interactionSource = interactions) {
+    IconButton(onClick, modifier.einkControlIndication(interactions), interactionSource = interactions) {
         Icon(icon, label, tint = MaterialTheme.colorScheme.onSurface)
     }
 }

@@ -76,6 +76,7 @@ import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
 import io.github.xjogger.fakekomga115.reader.model.EinkDefaultFlashInterval
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
+import io.github.xjogger.fakekomga115.reader.model.MagnifierMode
 import io.github.xjogger.fakekomga115.reader.model.MangaFilterPresetId
 import io.github.xjogger.fakekomga115.reader.model.NavBarMode
 import io.github.xjogger.fakekomga115.reader.model.ReaderBackground
@@ -143,6 +144,13 @@ private val BUBBLE_ZOOM_OPTIONS = listOf(
     2.0f to "2.0x",
     2.5f to "2.5x",
     3.0f to "3.0x",
+)
+
+private val FREE_LOUPE_ZOOM_PRESETS = listOf(
+    1.5f to "1.5x",
+    2.2f to "2.2x",
+    3.0f to "3.0x",
+    4.0f to "4.0x",
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -627,47 +635,52 @@ private fun SettingBlocks.bubbleSettingsBlocks(
 ) {
     val safeBubble = bubbleConfig.sanitize()
     val unavailable = bubbleUnavailableReason != null
-    val effectiveChecked = !unavailable && safeBubble.enabled
     val update: (ReaderBubbleConfig) -> Unit = { next ->
         onBubbleConfigChange?.invoke(next.sanitize())
     }
-    add {
-        Row(
-            modifier = if (unavailable) Modifier.alpha(0.45f) else Modifier,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    if (einkMode) {
+        val effectiveChecked = !unavailable && safeBubble.isSmartBubbleActive
+        add {
             Row(
-                Modifier.weight(1f)
-                    .heightIn(min = if (einkMode) 36.dp else 48.dp)
-                    .toggleable(
-                        value = effectiveChecked,
-                        enabled = !unavailable,
-                        role = Role.Switch,
-                        onValueChange = { update(safeBubble.copy(enabled = it)) },
-                    ),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = if (unavailable) Modifier.alpha(0.45f) else Modifier,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text("气泡点击放大", style = MaterialTheme.typography.bodyMedium)
-                    if (bubbleUnavailableReason != null) {
-                        Text(
-                            bubbleUnavailableReason,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                Row(
+                    Modifier.weight(1f)
+                        .heightIn(min = 36.dp)
+                        .toggleable(
+                            value = effectiveChecked,
+                            enabled = !unavailable,
+                            role = Role.Switch,
+                            onValueChange = {
+                                update(
+                                    safeBubble.withMagnifierMode(
+                                        if (it) MagnifierMode.SMART_BUBBLE else MagnifierMode.OFF,
+                                    ),
+                                )
+                            },
+                        ),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("气泡点击放大", style = MaterialTheme.typography.bodyMedium)
+                        if (bubbleUnavailableReason != null) {
+                            Text(
+                                bubbleUnavailableReason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
+                    SettingSwitch(effectiveChecked, enabled = !unavailable)
                 }
-                SettingSwitch(effectiveChecked, enabled = !unavailable)
-            }
-            if (!unavailable && controls.perSeries && hasBubbleOverride && onClearSeriesBubbleConfig != null) {
-                if (einkMode) EinkButton("沿用全局", onClick = onClearSeriesBubbleConfig)
-                else ReaderTextButton(onClick = onClearSeriesBubbleConfig) { Text("沿用全局") }
+                if (!unavailable && controls.perSeries && hasBubbleOverride && onClearSeriesBubbleConfig != null) {
+                    EinkButton("沿用全局", onClick = onClearSeriesBubbleConfig)
+                }
             }
         }
-    }
-    if (unavailable || !safeBubble.enabled) return
-    if (einkMode) {
+        if (unavailable || !safeBubble.isSmartBubbleActive) return
         add { Text("气泡展示样式", style = MaterialTheme.typography.titleSmall) }
         BubbleDisplayStyle.entries.chunked(2).forEach { row ->
             add {
@@ -712,47 +725,148 @@ private fun SettingBlocks.bubbleSettingsBlocks(
                 onCheckedChange = { update(safeBubble.copy(showOutlines = it)) },
             )
         }
+        return
+    }
+
+    val effectiveMode = if (unavailable && safeBubble.isSmartBubbleActive) {
+        MagnifierMode.OFF
     } else {
-        add {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("气泡展示样式", style = MaterialTheme.typography.titleSmall)
-                @OptIn(ExperimentalLayoutApi::class)
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (style in BubbleDisplayStyle.entries) {
-                        ReaderFilterChip(
-                            selected = safeBubble.displayStyle == style,
-                            onClick = { update(safeBubble.copy(displayStyle = style)) },
-                            label = { Text(style.label) },
-                        )
-                    }
+        safeBubble.magnifierMode
+    }
+    add {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("页面局部放大", style = MaterialTheme.typography.titleSmall)
+                if (controls.perSeries && hasBubbleOverride && onClearSeriesBubbleConfig != null) {
+                    ReaderTextButton(onClick = onClearSeriesBubbleConfig) { Text("沿用全局") }
                 }
-                Text("气泡触发方式", style = MaterialTheme.typography.titleSmall)
-                @OptIn(ExperimentalLayoutApi::class)
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (mode in BubbleTriggerMode.entries) {
-                        ReaderFilterChip(
-                            selected = safeBubble.triggerMode == mode,
-                            onClick = { update(safeBubble.copy(triggerMode = mode)) },
-                            label = { Text(mode.label) },
-                        )
-                    }
+            }
+            @OptIn(ExperimentalLayoutApi::class)
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (mode in MagnifierMode.entries) {
+                    val disabled = mode == MagnifierMode.SMART_BUBBLE && unavailable
+                    ReaderFilterChip(
+                        selected = effectiveMode == mode,
+                        onClick = {
+                            if (!disabled) {
+                                update(safeBubble.withMagnifierMode(mode))
+                            }
+                        },
+                        label = { Text(mode.label) },
+                        modifier = Modifier
+                            .testTag("magnifier_mode_${mode.wireValue}")
+                            .then(if (disabled) Modifier.alpha(0.45f) else Modifier),
+                        enabled = !disabled,
+                    )
                 }
-                Text("气泡默认倍率", style = MaterialTheme.typography.titleSmall)
-                @OptIn(ExperimentalLayoutApi::class)
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    BUBBLE_ZOOM_OPTIONS.forEach { (zoomValue, label) ->
-                        ReaderFilterChip(
-                            selected = isZoomOptionSelected(safeBubble, zoomValue),
-                            onClick = { update(safeBubble.copy(zoom = zoomValue)) },
-                            label = { Text(label) },
-                        )
-                    }
-                }
-                SimpleToggleRow(
-                    title = "显示气泡轮廓提示",
-                    checked = safeBubble.showOutlines,
-                    onCheckedChange = { update(safeBubble.copy(showOutlines = it)) },
+            }
+            if (bubbleUnavailableReason != null) {
+                Text(
+                    "$bubbleUnavailableReason（普通局部放大镜仍可正常使用）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+            when (effectiveMode) {
+                MagnifierMode.OFF -> Unit
+                MagnifierMode.SMART_BUBBLE -> {
+                    Text("气泡展示样式", style = MaterialTheme.typography.titleSmall)
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (style in BubbleDisplayStyle.entries) {
+                            ReaderFilterChip(
+                                selected = safeBubble.displayStyle == style,
+                                onClick = { update(safeBubble.copy(displayStyle = style)) },
+                                label = { Text(style.label) },
+                            )
+                        }
+                    }
+                    Text("气泡触发方式", style = MaterialTheme.typography.titleSmall)
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (mode in BubbleTriggerMode.entries) {
+                            ReaderFilterChip(
+                                selected = safeBubble.triggerMode == mode,
+                                onClick = { update(safeBubble.copy(triggerMode = mode)) },
+                                label = { Text(mode.label) },
+                            )
+                        }
+                    }
+                    Text("气泡默认倍率", style = MaterialTheme.typography.titleSmall)
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BUBBLE_ZOOM_OPTIONS.forEach { (zoomValue, label) ->
+                            ReaderFilterChip(
+                                selected = isZoomOptionSelected(safeBubble, zoomValue),
+                                onClick = { update(safeBubble.copy(zoom = zoomValue)) },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    SimpleToggleRow(
+                        title = "显示气泡轮廓提示",
+                        checked = safeBubble.showOutlines,
+                        onCheckedChange = { update(safeBubble.copy(showOutlines = it)) },
+                    )
+                }
+                MagnifierMode.FREE_LOUPE -> {
+                    val loupeZoom = safeBubble.effectiveFreeLoupeZoom
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("放大倍率", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = FreeLoupeGeometry.formatZoomBadge(loupeZoom),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.testTag("free_loupe_zoom_value"),
+                        )
+                    }
+                    Slider(
+                        value = loupeZoom,
+                        onValueChange = { raw ->
+                            val snapped = ((raw * 10f).roundToInt() / 10f).coerceIn(
+                                ReaderBubbleConfig.MIN_FREE_LOUPE_ZOOM,
+                                ReaderBubbleConfig.MAX_FREE_LOUPE_ZOOM,
+                            )
+                            if (abs(snapped - loupeZoom) >= 0.05f) {
+                                update(safeBubble.copy(freeLoupeZoom = snapped))
+                            }
+                        },
+                        valueRange = ReaderBubbleConfig.MIN_FREE_LOUPE_ZOOM..ReaderBubbleConfig.MAX_FREE_LOUPE_ZOOM,
+                        steps = 24,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("free_loupe_zoom_slider")
+                            .semantics { contentDescription = "局部放大镜倍率" },
+                    )
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FREE_LOUPE_ZOOM_PRESETS.forEach { (presetZoom, label) ->
+                            ReaderFilterChip(
+                                selected = abs(loupeZoom - presetZoom) < 0.05f,
+                                onClick = { update(safeBubble.copy(freeLoupeZoom = presetZoom)) },
+                                label = { Text(label) },
+                                modifier = Modifier.testTag("free_loupe_zoom_preset_$label"),
+                            )
+                        }
+                    }
+                    Text(
+                        text = "在漫画页面长按并拖动即可局部放大，双指缩放不受影响；单页保存/设封面请点顶/底栏页面操作",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("free_loupe_hint"),
+                    )
+                }
             }
         }
     }
@@ -1915,9 +2029,22 @@ private fun Inherit(field: String, controls: ReaderSettingControls) {
 }
 
 @Composable
-internal fun ReaderFilterChip(selected: Boolean, onClick: () -> Unit, label: @Composable () -> Unit) {
+internal fun ReaderFilterChip(
+    selected: Boolean,
+    onClick: () -> Unit,
+    label: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
     val interactions = rememberEinkControlInteractions()
-    FilterChip(selected, onClick, label, Modifier.einkControlIndication(interactions), interactionSource = interactions)
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = label,
+        modifier = modifier.einkControlIndication(interactions),
+        enabled = enabled,
+        interactionSource = interactions,
+    )
 }
 
 @Composable

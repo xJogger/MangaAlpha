@@ -102,6 +102,7 @@ import io.github.xjogger.fakekomga115.reader.model.DownloadedEpub
 import io.github.xjogger.fakekomga115.reader.model.EinkDefaultFlashInterval
 import io.github.xjogger.fakekomga115.reader.model.EpubExportHelper
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
+import io.github.xjogger.fakekomga115.reader.model.MagnifierMode
 import io.github.xjogger.fakekomga115.reader.model.NativeReaderSettings
 import io.github.xjogger.fakekomga115.reader.model.NavBarMode
 import io.github.xjogger.fakekomga115.reader.model.PageActionsHelper
@@ -119,6 +120,7 @@ import io.github.xjogger.fakekomga115.reader.model.migrateLegacyDownsampleFilter
 import io.github.xjogger.fakekomga115.reader.ui.ChapterNavigator
 import io.github.xjogger.fakekomga115.reader.ui.EinkRefreshHelper
 import io.github.xjogger.fakekomga115.reader.ui.EpubUnsupportedUiState
+import io.github.xjogger.fakekomga115.reader.ui.FreeLoupeState
 import io.github.xjogger.fakekomga115.reader.ui.NaturalBubbleStickerOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderBrightnessDimOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderBubbleMagnifierOverlay
@@ -127,6 +129,7 @@ import io.github.xjogger.fakekomga115.reader.ui.ReaderChromeVisibility
 import io.github.xjogger.fakekomga115.reader.ui.ReaderBottomBar
 import io.github.xjogger.fakekomga115.reader.ui.ReaderColorTab
 import io.github.xjogger.fakekomga115.reader.ui.ReaderFlashOverlay
+import io.github.xjogger.fakekomga115.reader.ui.ReaderFreeLoupeOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderPageAction
 import io.github.xjogger.fakekomga115.reader.ui.ReaderPageActionsSheet
 import io.github.xjogger.fakekomga115.reader.ui.ReaderPageIndicator
@@ -152,6 +155,8 @@ import io.github.xjogger.fakekomga115.reader.ui.readerStatusBarInsets
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionAppearance
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionInfo
 import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
+import io.github.xjogger.fakekomga115.reader.viewer.FreeLoupeGestureHost
+import io.github.xjogger.fakekomga115.reader.viewer.FreeLoupeGestureListener
 import io.github.xjogger.fakekomga115.reader.viewer.LongPressPageTarget
 import io.github.xjogger.fakekomga115.reader.viewer.MangaAgslColorEffect
 import io.github.xjogger.fakekomga115.reader.viewer.PrecomputedColorLut
@@ -161,6 +166,7 @@ import io.github.xjogger.fakekomga115.reader.viewer.RetainedBitmap
 import io.github.xjogger.fakekomga115.reader.viewer.ViewerBubblePageHit
 import io.github.xjogger.fakekomga115.reader.viewer.ViewerBubbleRect
 import io.github.xjogger.fakekomga115.reader.viewer.ViewerEvents
+import io.github.xjogger.fakekomga115.reader.viewer.ViewerFreeLoupeSample
 import io.github.xjogger.fakekomga115.reader.viewer.ViewerSpec
 import io.github.xjogger.fakekomga115.reader.viewer.ancestorToChildPoint
 import io.github.xjogger.fakekomga115.reader.viewer.childToAncestorPoint
@@ -216,6 +222,17 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var lastLongPressTargetForBubble: LongPressPageTarget? = null
     private var activeFallbackBubbleBitmap: RetainedBitmap? = null
     private var activeFallbackBubbleSlot: BubblePageSlotKey? = null
+    private var freeLoupeSessionCounter = 0L
+    private var activeFreeLoupeSessionId = 0L
+    private var freeLoupeState by mutableStateOf<FreeLoupeState?>(null)
+    private var freeLoupeHdBitmap: RetainedBitmap? = null
+    private var freeLoupeHdSlot: FreeLoupeHdSlot? = null
+    private var freeLoupeDecodeJob: Job? = null
+    private var freeLoupeDecodingSlot: FreeLoupeHdSlot? = null
+    private val freeLoupeListener = object : FreeLoupeGestureListener {
+        override fun onFreeLoupeSample(sample: ViewerFreeLoupeSample) = handleFreeLoupeSample(sample)
+        override fun onFreeLoupeEnd() = dismissFreeLoupe(releaseCache = false)
+    }
     private var lastSafeInsets: Insets = Insets.NONE
     private var lastGeometryConfig: ReaderGeometryConfigSnapshot? = null
     private var lastViewportPaddingLeft = 0
@@ -250,6 +267,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
         if (bubbleController?.isOpen == true) {
             dismissBubblePopup()
+        }
+        if (freeLoupeState != null) {
+            (viewer as? FreeLoupeGestureHost)?.cancelFreeLoupeGesture()
+            dismissFreeLoupe(releaseCache = false)
         }
         view.removeCallbacks(viewportLayoutOutlineRefreshRunnable)
         view.postOnAnimation(viewportLayoutOutlineRefreshRunnable)
@@ -336,6 +357,15 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var einkProbeJob: Job? = null
 
     private enum class Sheet { MODE, ORIENTATION, SETTINGS }
+    private data class FreeLoupeHdSlot(
+        val bookId: String,
+        val pageNumber: Int,
+        val half: PageHalf,
+        val cropBorders: Boolean,
+        val rotation: Int,
+        val sourceRegion: Rect?,
+        val lutSignature: String?,
+    )
     private data class PendingUnlock(val bookId: String, val retry: () -> Unit)
     private data class EpubErrorContext(
         val book: ReaderBook,
@@ -514,8 +544,30 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val splitEnabled = if (effectiveMode.isWebtoonType) snapshot?.webtoonDualPageSplit == true
         else snapshot?.dualPageSplit == true
         val halfNumber = if (splitEnabled) readerHalfNumber(viewerSpec, pageHalf) else null
+        val bubbleUnavailableReason = resolveBubbleUnavailableReason(
+            einkMode = einkMode,
+            tier = bubbleCoordinator?.budget?.tier,
+        )
+        val effectiveBubbleCfg = resolveEffectiveBubbleConfig(
+            config = snapshot?.bubbleConfig,
+            einkMode = einkMode,
+            smartBubbleUnavailable = bubbleUnavailableReason != null,
+        )
+        val freeLoupeActiveForHost = !BuildConfig.IS_EINK_EDITION &&
+            !einkMode &&
+            effectiveBubbleCfg.isFreeLoupeActive &&
+            !showChrome &&
+            !colorTab &&
+            sheet == null &&
+            pageActionsTarget == null &&
+            !pageJumpOpen &&
+            activeUnlock == null &&
+            status == null
+        LaunchedEffect(freeLoupeActiveForHost, viewerSpec, currentBook?.id) {
+            syncFreeLoupeHost(freeLoupeActiveForHost)
+        }
         val bubblePopupState = bubbleController?.popupState?.collectAsState()?.value
-        val outlinesVisible = snapshot?.bubbleConfig?.let { it.enabled && it.showOutlines } == true &&
+        val outlinesVisible = effectiveBubbleCfg.isSmartBubbleActive && effectiveBubbleCfg.showOutlines &&
             bubblePopupState == null && !showChrome && !colorTab && sheet == null && status == null
         val bubbleImageModifier = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             activeAgslActive && effectConfig != null
@@ -596,11 +648,21 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     imageColorFilter = bubbleImageColorFilter,
                     rgbaOverlay = bubbleRgbaOverlay,
                     applyMaskedRgbaOnAgsl = applyMaskedRgbaOnViewportEffect,
-                    onBackdropLongPress = if (snapshot?.bubbleConfig?.triggerMode == BubbleTriggerMode.LONG_PRESS_BUBBLE) {
+                    onBackdropLongPress = if (effectiveBubbleCfg.isSmartBubbleActive &&
+                        effectiveBubbleCfg.triggerMode == BubbleTriggerMode.LONG_PRESS_BUBBLE
+                    ) {
                         { offset -> handleBubbleBackdropLongPress(offset.x, offset.y) }
                     } else {
                         null
                     },
+                )
+            }
+            if (!BuildConfig.IS_EINK_EDITION && !einkMode && freeLoupeState != null) {
+                ReaderFreeLoupeOverlay(
+                    state = freeLoupeState,
+                    imageModifier = bubbleImageModifier,
+                    imageColorFilter = bubbleImageColorFilter,
+                    rgbaOverlay = bubbleRgbaOverlay,
                 )
             }
             // 4. Negative custom-brightness dim overlay ABOVE bubble popup card for eye protection.
@@ -618,6 +680,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 visible, seriesTitle, currentBook?.let { it.title.ifBlank { it.numberLabel } }.orEmpty(),
                 incognito, ::finish, if (currentBook != null && !incognito && !einkMode) ::switchToWeb else null,
                 Modifier.align(Alignment.TopCenter),
+                onPageActions = if (!BuildConfig.IS_EINK_EDITION && !einkMode && currentBook != null && total > 0) {
+                    ::openCurrentPageActions
+                } else {
+                    null
+                },
             )
             ReaderChromeVisibility(
                 visible = visible && total > 0,
@@ -640,18 +707,15 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                             )
                         }
                     }
-                    val bubbleUnavailableReason = resolveBubbleUnavailableReason(
-                        einkMode = einkMode,
-                        tier = bubbleCoordinator?.budget?.tier,
-                    )
                     ReaderBottomBar(
                         crop, { sheet = Sheet.MODE }, { sheet = Sheet.ORIENTATION },
                         ::toggleCrop, {
                             selectedTab = 0
                             sheet = Sheet.SETTINGS
                         },
-                        bubbleEnabled = bubbleUnavailableReason == null && snapshot?.bubbleConfig?.enabled == true,
-                        onToggleBubble = if (bubbleUnavailableReason != null) null else ::toggleBubbleMagnifier,
+                        bubbleEnabled = effectiveBubbleCfg.isSmartBubbleActive,
+                        onToggleBubble = if (einkMode && bubbleUnavailableReason != null) null else ::toggleBubbleMagnifier,
+                        magnifierMode = if (einkMode) null else effectiveBubbleCfg.magnifierMode,
                     )
                 }
             }
@@ -775,6 +839,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         if (closing) return
         dismissUnlock()
         dismissSheet()
+        dismissFreeLoupe(releaseCache = true)
         dismissBubblePopup(pageChanged = true)
         bubbleCoordinator?.clearCache()
         pageActionsTarget = null
@@ -1154,6 +1219,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             if (status == null) {
                 viewer = created
                 viewport.addView(created.view, FrameLayout.LayoutParams(-1, -1))
+                syncFreeLoupeHost()
             } else {
                 scope.cancel()
                 created.recycle()
@@ -1162,6 +1228,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     }
 
     private fun removeViewer() {
+        dismissFreeLoupe(releaseCache = true)
         dismissBubblePopup(pageChanged = true)
         cancelPageBackground()
         selectedPage = null
@@ -1206,6 +1273,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         this.pageFinished = pageFinished
         ready = true
         if (turned) {
+            dismissFreeLoupe(releaseCache = true)
             dismissBubblePopup(pageChanged = true)
         }
         refreshBubbleOutlines()
@@ -1244,6 +1312,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     private fun seek(target: Int) {
         if (!closing && status == null && target in 1..pages.size) {
+            dismissFreeLoupe(releaseCache = true)
             dismissBubblePopup(pageChanged = true)
             cancelPageBackground()
             viewer?.seek(target)
@@ -1256,13 +1325,14 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         if (closing || status != null || pendingUnlock != null) return
 
         val bubbleCtrl = bubbleController
-        val bubbleCfg = snapshot.bubbleConfig
+        val bubbleUnavailable = resolveBubbleUnavailableReason(einkMode, bubbleCoordinator?.budget?.tier) != null
+        val bubbleCfg = resolveEffectiveBubbleConfig(snapshot.bubbleConfig, einkMode, bubbleUnavailable)
         if (bubbleCtrl != null && bubbleCtrl.isOpen) {
             dismissBubblePopup()
             return
         }
         if (bubbleCtrl != null &&
-            bubbleCfg.enabled &&
+            bubbleCfg.isSmartBubbleActive &&
             bubbleCfg.triggerMode == BubbleTriggerMode.TAP_WHEN_ENABLED &&
             !showChrome &&
             !colorTabVisible &&
@@ -1322,8 +1392,31 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     override fun toggleControls() {
         if (closing || status != null) return
         showChrome = !showChrome
-        if (showChrome) dismissBubblePopup()
+        if (showChrome) {
+            dismissFreeLoupe(releaseCache = false)
+            dismissBubblePopup()
+        }
+        syncFreeLoupeHost()
         applyAppearance()
+    }
+
+    private fun openCurrentPageActions() {
+        if (closing || status != null || pendingUnlock != null || sheet != null ||
+            exportingPage?.isActive == true || pendingGallerySave != null || !api.session.current()
+        ) return
+        if (pages.isEmpty()) return
+        dismissFreeLoupe(releaseCache = false)
+        dismissBubblePopup()
+        val currentPosition = viewer?.position ?: ReaderPosition(page, pageHalf)
+        val primary = currentPosition.page.coerceIn(1, pages.size)
+        val half = if (viewerSpec?.dualPageSplit == true) currentPosition.half else PageHalf.FULL
+        val spreadPages = viewer?.adjacentPreloadedPages?.filter { it in 1..pages.size }?.sorted().orEmpty()
+        val secondary = spreadPages.firstOrNull { it != primary }
+        pageActionsTarget = LongPressPageTarget(
+            primaryPage = primary,
+            secondaryPage = secondary,
+            half = half,
+        )
     }
 
     override fun longPress(target: LongPressPageTarget) {
@@ -1334,13 +1427,16 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val current = viewer
         val currentBook = book
         val bubbleCtrl = bubbleController
-        val bubbleCfg = snapshot?.bubbleConfig
-        if (bubbleCtrl != null &&
+        val bubbleUnavailable = resolveBubbleUnavailableReason(einkMode, bubbleCoordinator?.budget?.tier) != null
+        val route = resolvePageLongPressRoute(snapshot?.bubbleConfig, einkMode, bubbleUnavailable)
+        if (route == PageLongPressRoute.IGNORED_FREE_LOUPE) {
+            return
+        }
+        val bubbleCfg = resolveEffectiveBubbleConfig(snapshot?.bubbleConfig, einkMode, bubbleUnavailable)
+        if (route == PageLongPressRoute.SMART_BUBBLE_LONG_PRESS &&
+            bubbleCtrl != null &&
             current != null &&
             currentBook != null &&
-            bubbleCfg != null &&
-            bubbleCfg.enabled &&
-            bubbleCfg.triggerMode == BubbleTriggerMode.LONG_PRESS_BUBBLE &&
             target.viewportX.isFinite() &&
             target.viewportY.isFinite()
         ) {
@@ -1469,6 +1565,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         colorPreview = null
         mangaFilterPreview = null
         compareOriginal = false
+        dismissFreeLoupe(releaseCache = true)
         dismissBubblePopup(pageChanged = true)
         pageActionsTarget = null
         pageJumpOpen = false
@@ -1626,6 +1723,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         colorPreview = null
         mangaFilterPreview = null
         compareOriginal = false
+        dismissFreeLoupe(releaseCache = true)
         dismissBubblePopup(pageChanged = true)
         pageActionsTarget = null
         pageJumpOpen = false
@@ -1715,9 +1813,14 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             inspecting?.cancel()
             inspecting = null
         }
-        bubbleController?.onConfigChanged(updated.bubbleConfig)
-        if (updated.bubbleConfig.enabled &&
-            updated.bubbleConfig.displayStyle == BubbleDisplayStyle.NATURAL_STICKER &&
+        val bubbleUnavailable = resolveBubbleUnavailableReason(einkMode, bubbleCoordinator?.budget?.tier) != null
+        val effectiveBubbleCfg = resolveEffectiveBubbleConfig(updated.bubbleConfig, einkMode, bubbleUnavailable)
+        bubbleController?.onConfigChanged(effectiveBubbleCfg)
+        if (!effectiveBubbleCfg.isFreeLoupeActive || einkMode) {
+            dismissFreeLoupe(releaseCache = true)
+        }
+        if (effectiveBubbleCfg.isSmartBubbleActive &&
+            effectiveBubbleCfg.displayStyle == BubbleDisplayStyle.NATURAL_STICKER &&
             bubbleCoordinator?.shouldUseMicroUNet() == true
         ) {
             readerScope.launch { bubbleCoordinator?.ensureMicroUNetLoadedIfEligible() }
@@ -1725,6 +1828,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         refreshBubbleOutlines()
         applyAppearance()
         renderViewer()
+        syncFreeLoupeHost()
         inspectWebtoon()
     }
 
@@ -1824,18 +1928,269 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             einkMode = einkMode,
             tier = bubbleCoordinator?.budget?.tier,
         )
-        if (unavailableReason != null) {
+        if (einkMode && unavailableReason != null) {
             toast(unavailableReason)
             return
         }
-        val nextEnabled = !snapshot.bubbleConfig.enabled
-        if (nextEnabled && bubbleCoordinator?.isCircuitBroken == true) {
+        val smartBubbleAvailable = unavailableReason == null && bubbleCoordinator?.isCircuitBroken != true
+        val currentMode = resolveEffectiveBubbleConfig(
+            config = snapshot.bubbleConfig,
+            einkMode = einkMode,
+            smartBubbleUnavailable = unavailableReason != null,
+        ).magnifierMode
+        val nextMode = nextToolbarMagnifierMode(
+            current = currentMode,
+            einkMode = einkMode,
+            smartBubbleAvailable = smartBubbleAvailable,
+        )
+        if (einkMode && nextMode == MagnifierMode.SMART_BUBBLE && bubbleCoordinator?.isCircuitBroken == true) {
             bubbleCoordinator?.notifyCircuitBrokenIfNeeded()
             return
         }
-        val updated = snapshot.bubbleConfig.copy(enabled = nextEnabled)
+        val updated = snapshot.bubbleConfig.withMagnifierMode(nextMode)
         updateBubbleConfig(updated, useSeries = perSeries || settings?.hasOverride("bubbleConfig") == true)
-        toast(if (nextEnabled) "已开启气泡放大" else "已关闭气泡放大")
+        toast(
+            when (nextMode) {
+                MagnifierMode.OFF -> if (einkMode) "已关闭气泡放大" else "已关闭局部放大"
+                MagnifierMode.SMART_BUBBLE -> if (einkMode) "已开启气泡放大" else "已切换：智能气泡放大"
+                MagnifierMode.FREE_LOUPE -> "已切换：普通局部放大镜（长按拖动放大）"
+            },
+        )
+    }
+
+    private fun syncFreeLoupeHost(explicitAllow: Boolean? = null) {
+        val currentViewer = viewer as? FreeLoupeGestureHost ?: return
+        val allow = explicitAllow ?: (
+            !BuildConfig.IS_EINK_EDITION &&
+                !einkMode &&
+                !closing &&
+                status == null &&
+                pendingUnlock == null &&
+                sheet == null &&
+                pageActionsTarget == null &&
+                !pageJumpOpen &&
+                !showChrome &&
+                !colorTabVisible &&
+                config?.bubbleConfig?.isFreeLoupeActive == true
+            )
+        if (!allow) {
+            currentViewer.setFreeLoupeGesture(false, null)
+            dismissFreeLoupe(releaseCache = false)
+        } else {
+            currentViewer.setFreeLoupeGesture(true, freeLoupeListener)
+        }
+    }
+
+    private fun handleFreeLoupeSample(sample: ViewerFreeLoupeSample) {
+        if (BuildConfig.IS_EINK_EDITION || einkMode || closing || status != null) {
+            dismissFreeLoupe(releaseCache = true)
+            return
+        }
+        val snapshot = config ?: return
+        if (!snapshot.bubbleConfig.isFreeLoupeActive) {
+            dismissFreeLoupe(releaseCache = true)
+            return
+        }
+        val current = viewer ?: return
+        val currentBook = book ?: return
+        val offset = childToAncestorPoint(current.view, root, 0f, 0f) ?: android.graphics.PointF(0f, 0f)
+        val touchXPx = sample.viewportX + offset.x
+        val touchYPx = sample.viewportY + offset.y
+        if (freeLoupeState == null) {
+            activeFreeLoupeSessionId = ++freeLoupeSessionCounter
+        }
+        val sessionId = activeFreeLoupeSessionId
+        val slot = FreeLoupeHdSlot(
+            bookId = currentBook.id,
+            pageNumber = sample.page.number,
+            half = sample.half,
+            cropBorders = viewerSpec?.cropBorders == true,
+            rotation = sample.rotation,
+            sourceRegion = sample.sourceRegion?.let(::Rect),
+            lutSignature = activeColorLut?.signature,
+        )
+        val cachedHd = if (freeLoupeHdSlot == slot) {
+            freeLoupeHdBitmap?.takeUnless { it.isOwnerReleased }
+        } else {
+            null
+        }
+        val resolvedBitmap = cachedHd ?: sample.displayBitmap
+        val resolvedIsColored = when {
+            cachedHd != null -> activeColorLut != null
+            sample.displayBitmap != null -> sample.displayBitmapIsColored
+            else -> sample.displayBitmapIsColored
+        }
+        val background = snapshot.background.let {
+            if (it == ReaderBackground.AUTO) detectedBackground ?: it.fallbackColor(resources.configuration)
+            else it.fallbackColor(resources.configuration)
+        }
+        freeLoupeState = FreeLoupeState(
+            sessionId = sessionId,
+            touchXPx = touchXPx,
+            touchYPx = touchYPx,
+            normX = sample.normX,
+            normY = sample.normY,
+            effectiveWidth = sample.effectiveSize.width,
+            effectiveHeight = sample.effectiveSize.height,
+            contentScale = sample.contentScale,
+            zoom = snapshot.bubbleConfig.effectiveFreeLoupeZoom,
+            viewportWidthPx = root.width.coerceAtLeast(1),
+            viewportHeightPx = root.height.coerceAtLeast(1),
+            safeLeftPx = lastSafeInsets.left,
+            safeTopPx = lastSafeInsets.top,
+            safeRightPx = lastSafeInsets.right,
+            safeBottomPx = lastSafeInsets.bottom,
+            bitmap = resolvedBitmap,
+            bitmapIsColored = resolvedIsColored,
+            stripTiles = if (resolvedBitmap == null) sample.stripTiles else emptyList(),
+            pageBackgroundColor = background,
+        )
+
+        // When no strip tiles are present (Paged mode) and either spatialBase is absent
+        // or the source image is substantially sharper than the display base, decode a single
+        // cached local bitmap via openCachedOnly (strictly zero network requests) for crisp 60fps panning.
+        val needsCachedHd = sample.stripTiles.isEmpty() && cachedHd == null && (
+            sample.displayBitmap == null ||
+                sample.effectiveSize.width > (sample.displayBitmap.width * 1.25f)
+            )
+        if (needsCachedHd && freeLoupeDecodingSlot != slot) {
+            scheduleFreeLoupeCachedDecode(currentBook, sample, slot, sessionId)
+        }
+    }
+
+    private fun scheduleFreeLoupeCachedDecode(
+        targetBook: ReaderBook,
+        sample: ViewerFreeLoupeSample,
+        slot: FreeLoupeHdSlot,
+        sessionId: Long,
+    ) {
+        freeLoupeDecodeJob?.cancel()
+        freeLoupeDecodingSlot = slot
+        val lutSnapshot = activeColorLut
+        freeLoupeDecodeJob = readerScope.launch {
+            try {
+                val decoded = decodeCachedFreeLoupeBitmap(
+                    targetBook = targetBook,
+                    page = sample.page,
+                    sourceRegion = slot.sourceRegion,
+                    cropBorders = slot.cropBorders,
+                    rotation = slot.rotation,
+                    colorLut = lutSnapshot,
+                )
+                if (closing || isDestroyed) {
+                    decoded?.releaseOwner()
+                    return@launch
+                }
+                if (decoded != null) {
+                    releaseFreeLoupeHdBitmap()
+                    freeLoupeHdBitmap = decoded
+                    freeLoupeHdSlot = slot
+                    val currentState = freeLoupeState
+                    if (currentState != null && currentState.sessionId == sessionId) {
+                        freeLoupeState = currentState.copy(
+                            bitmap = decoded,
+                            bitmapIsColored = lutSnapshot != null,
+                            stripTiles = emptyList(),
+                        )
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } finally {
+                if (freeLoupeDecodingSlot == slot) {
+                    freeLoupeDecodingSlot = null
+                }
+            }
+        }
+    }
+
+    private suspend fun decodeCachedFreeLoupeBitmap(
+        targetBook: ReaderBook,
+        page: ReaderPage,
+        sourceRegion: Rect?,
+        cropBorders: Boolean,
+        rotation: Int,
+        colorLut: PrecomputedColorLut?,
+    ): RetainedBitmap? = withContext(Dispatchers.IO) {
+        val stream = store.openCachedOnly(targetBook, page) ?: return@withContext null
+        try {
+            stream.use { input ->
+                val decoder = ImageDecoder.newInstance(input, cropBorders && sourceRegion == null)
+                    ?: return@withContext null
+                try {
+                    if (decoder.width <= 0 || decoder.height <= 0) return@withContext null
+                    val bounds = sourceRegion?.let { r ->
+                        Rect(
+                            r.left.coerceIn(0, decoder.width - 1),
+                            r.top.coerceIn(0, decoder.height - 1),
+                            r.right.coerceIn(1, decoder.width),
+                            r.bottom.coerceIn(1, decoder.height),
+                        )
+                    } ?: Rect(0, 0, decoder.width, decoder.height)
+                    if (bounds.isEmpty) return@withContext null
+                    var sampleSize = 1
+                    val maxPixels = FREE_LOUPE_HD_MAX_PIXELS
+                    while (
+                        sampleSize < (1 shl 20) &&
+                        bounds.width() / (sampleSize * 2) > 0 &&
+                        bounds.height() / (sampleSize * 2) > 0 &&
+                        (
+                            max(bounds.width() / sampleSize, bounds.height() / sampleSize) > FREE_LOUPE_HD_MAX_SIDE ||
+                                (bounds.width() / sampleSize).toLong() * (bounds.height() / sampleSize).toLong() > maxPixels
+                            )
+                    ) {
+                        sampleSize *= 2
+                    }
+                    val raw = decoder.decode(bounds, sampleSize) ?: return@withContext null
+                    val rot = ((rotation % 360) + 360) % 360
+                    val oriented = if (rot == 0) {
+                        raw
+                    } else {
+                        val matrix = Matrix().apply { setRotate(rot.toFloat()) }
+                        try {
+                            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, false)
+                        } finally {
+                            if (!raw.isRecycled) raw.recycle()
+                        }
+                    }
+                    val finalBitmap = if (colorLut != null && !colorLut.isIdentity) {
+                        if (oriented.isMutable && oriented.config == Bitmap.Config.ARGB_8888) {
+                            colorLut.applyInPlace(oriented)
+                            oriented
+                        } else {
+                            val copy = colorLut.createColoredCopy(oriented)
+                            if (!oriented.isRecycled) oriented.recycle()
+                            copy ?: return@withContext null
+                        }
+                    } else {
+                        oriented
+                    }
+                    RetainedBitmap(finalBitmap)
+                } finally {
+                    decoder.recycle()
+                }
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun releaseFreeLoupeHdBitmap() {
+        freeLoupeHdBitmap?.releaseOwner()
+        freeLoupeHdBitmap = null
+        freeLoupeHdSlot = null
+    }
+
+    private fun dismissFreeLoupe(releaseCache: Boolean = false) {
+        freeLoupeState = null
+        freeLoupeDecodeJob?.cancel()
+        freeLoupeDecodeJob = null
+        freeLoupeDecodingSlot = null
+        if (releaseCache) {
+            releaseFreeLoupeHdBitmap()
+        }
     }
 
     private fun updateBubbleConfig(updated: ReaderBubbleConfig, useSeries: Boolean) {
@@ -1856,9 +2211,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val bubbleCtrl = bubbleController ?: return
         if (!bubbleCtrl.isOpen) return
         val snapshot = config
+        val bubbleUnavailable = resolveBubbleUnavailableReason(einkMode, bubbleCoordinator?.budget?.tier) != null
+        val effectiveBubbleCfg = resolveEffectiveBubbleConfig(snapshot?.bubbleConfig, einkMode, bubbleUnavailable)
         if (snapshot == null ||
-            !snapshot.bubbleConfig.enabled ||
-            snapshot.bubbleConfig.triggerMode != BubbleTriggerMode.LONG_PRESS_BUBBLE
+            !effectiveBubbleCfg.isSmartBubbleActive ||
+            effectiveBubbleCfg.triggerMode != BubbleTriggerMode.LONG_PRESS_BUBBLE
         ) {
             dismissBubblePopup()
             return
@@ -1882,7 +2239,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             dispatchBubbleBackdropLongPress(
                 hasPageHit = true,
                 buildTapHit = { buildBubbleTapHit(current, currentBook, pageHit) },
-                onLongPress = { tapHit -> bubbleCtrl.onLongPress(tapHit, snapshot.bubbleConfig) },
+                onLongPress = { tapHit -> bubbleCtrl.onLongPress(tapHit, effectiveBubbleCfg) },
                 isStillOpen = { bubbleCtrl.isOpen },
                 onSwitched = { alignActiveBubbleToViewport(current) },
                 onDismiss = { dismissBubblePopup() },
@@ -2055,8 +2412,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val current = viewer
         val currentBook = book
         val coord = bubbleCoordinator
+        val bubbleUnavailable = resolveBubbleUnavailableReason(einkMode, coord?.budget?.tier) != null
+        val effectiveBubbleCfg = resolveEffectiveBubbleConfig(snapshot?.bubbleConfig, einkMode, bubbleUnavailable)
         if (closing || snapshot == null || current == null || currentBook == null || coord == null ||
-            !snapshot.bubbleConfig.enabled || !snapshot.bubbleConfig.showOutlines || coord.isCircuitBroken
+            !effectiveBubbleCfg.isSmartBubbleActive || !effectiveBubbleCfg.showOutlines || coord.isCircuitBroken
         ) {
             bubbleOutlinesDp = emptyList()
             return
@@ -2326,6 +2685,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
         val activeSpatial = effectiveFilter.spatialSpec()
         val viewerLut = activeColorLut
+        if (freeLoupeHdSlot != null && freeLoupeHdSlot?.lutSignature != viewerLut?.signature) {
+            releaseFreeLoupeHdBitmap()
+        }
         viewer?.updateFilterPipeline(activeSpatial, viewerLut)
         viewerSpec?.let { spec ->
             if (spec.spatialFilter != activeSpatial || spec.colorLut?.signature != viewerLut?.signature) {
@@ -2420,6 +2782,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         if (geometryChanged && bubbleController?.isOpen == true) {
             dismissBubblePopup()
         }
+        if (geometryChanged) {
+            (viewer as? FreeLoupeGestureHost)?.cancelFreeLoupeGesture()
+            dismissFreeLoupe(releaseCache = false)
+        }
         renderViewer(layout = newConfig)
         applyAppearance(newConfig)
         if (geometryChanged && ::viewport.isInitialized) {
@@ -2455,6 +2821,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     override fun onPause() {
         resumed = false
+        (viewer as? FreeLoupeGestureHost)?.cancelFreeLoupeGesture()
+        dismissFreeLoupe(releaseCache = true)
         cancelPageBackground()
         stopFlash()
         progress?.flush()
@@ -2501,6 +2869,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             return
         }
         dismissUnlock()
+        dismissFreeLoupe(releaseCache = true)
         dismissBubblePopup(pageChanged = true)
         sheet = null
         pageActionsTarget = null
@@ -2566,6 +2935,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            releaseFreeLoupeHdBitmap()
             BubbleDetectorNative.releaseMicroUNetArena()
         }
     }
@@ -2581,6 +2951,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         bubbleController?.close()
         bubbleController = null
         bubbleCoordinator = null
+        dismissFreeLoupe(releaseCache = true)
         releaseFallbackBubbleBitmap()
         BubbleDetectorNative.releaseMicroUNetArena()
         if (::viewport.isInitialized) {
@@ -2595,6 +2966,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     companion object {
         private val SESSION_ERRORS = setOf(401, 403, 409)
+        private const val FREE_LOUPE_HD_MAX_SIDE = 2048
+        private const val FREE_LOUPE_HD_MAX_PIXELS = 4_194_304L
         private fun validId(id: String) = id.matches(Regex("[A-Za-z0-9_-]+"))
 
         @JvmStatic
@@ -2798,6 +3171,55 @@ internal fun resolveBubbleUnavailableReason(
     BubbleDetectionCoordinator.MSG_INSUFFICIENT_RAM_STANDARD
 } else {
     null
+}
+
+internal fun resolveEffectiveBubbleConfig(
+    config: ReaderBubbleConfig?,
+    einkMode: Boolean,
+    smartBubbleUnavailable: Boolean = false,
+): ReaderBubbleConfig {
+    val clean = (config ?: ReaderBubbleConfig.DEFAULT).sanitize()
+    if (einkMode && clean.isFreeLoupeActive) {
+        return clean.withMagnifierMode(MagnifierMode.OFF)
+    }
+    if (!einkMode && smartBubbleUnavailable && clean.isSmartBubbleActive) {
+        return clean.withMagnifierMode(MagnifierMode.OFF)
+    }
+    return clean
+}
+
+internal fun nextToolbarMagnifierMode(
+    current: MagnifierMode,
+    einkMode: Boolean,
+    smartBubbleAvailable: Boolean,
+): MagnifierMode = when {
+    einkMode -> if (current == MagnifierMode.SMART_BUBBLE) MagnifierMode.OFF else MagnifierMode.SMART_BUBBLE
+    !smartBubbleAvailable -> if (current == MagnifierMode.FREE_LOUPE) MagnifierMode.OFF else MagnifierMode.FREE_LOUPE
+    else -> when (current) {
+        MagnifierMode.OFF -> MagnifierMode.SMART_BUBBLE
+        MagnifierMode.SMART_BUBBLE -> MagnifierMode.FREE_LOUPE
+        MagnifierMode.FREE_LOUPE -> MagnifierMode.OFF
+    }
+}
+
+internal enum class PageLongPressRoute {
+    IGNORED_FREE_LOUPE,
+    SMART_BUBBLE_LONG_PRESS,
+    PAGE_ACTIONS_SHEET,
+}
+
+internal fun resolvePageLongPressRoute(
+    bubbleConfig: ReaderBubbleConfig?,
+    einkMode: Boolean,
+    smartBubbleUnavailable: Boolean = false,
+): PageLongPressRoute {
+    val effective = resolveEffectiveBubbleConfig(bubbleConfig, einkMode, smartBubbleUnavailable)
+    return when {
+        !einkMode && effective.isFreeLoupeActive -> PageLongPressRoute.IGNORED_FREE_LOUPE
+        effective.isSmartBubbleActive && effective.triggerMode == BubbleTriggerMode.LONG_PRESS_BUBBLE ->
+            PageLongPressRoute.SMART_BUBBLE_LONG_PRESS
+        else -> PageLongPressRoute.PAGE_ACTIONS_SHEET
+    }
 }
 
 internal enum class BackdropLongPressAction {

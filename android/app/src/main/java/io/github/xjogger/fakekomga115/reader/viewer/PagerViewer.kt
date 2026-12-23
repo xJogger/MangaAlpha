@@ -14,8 +14,10 @@ import android.graphics.PorterDuff
 import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
+import android.os.SystemClock
 import android.view.GestureDetector
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.View
@@ -42,6 +44,8 @@ import io.github.xjogger.fakekomga115.reader.model.SpatialFilterSpec
 import io.github.xjogger.fakekomga115.reader.model.ZoomStart
 import io.github.xjogger.fakekomga115.reader.model.migrateLegacyDownsampleFilter
 import io.github.xjogger.fakekomga115.reader.ui.EinkWaterRipple
+import io.github.xjogger.fakekomga115.reader.ui.FreeLoupeTouchOutcome
+import io.github.xjogger.fakekomga115.reader.ui.FreeLoupeTouchStateMachine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -58,6 +62,32 @@ import java.io.InputStream
 import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+internal data class ViewerFreeLoupeSample(
+    val viewportX: Float,
+    val viewportY: Float,
+    val page: ReaderPage,
+    val half: PageHalf,
+    val rotation: Int,
+    val sourceRegion: Rect?,
+    val effectiveSize: PageSize,
+    val normX: Float,
+    val normY: Float,
+    val contentScale: Float,
+    val displayBitmap: RetainedBitmap?,
+    val displayBitmapIsColored: Boolean,
+    val stripTiles: List<ViewerStripTileSlice> = emptyList(),
+)
+
+internal interface FreeLoupeGestureListener {
+    fun onFreeLoupeSample(sample: ViewerFreeLoupeSample)
+    fun onFreeLoupeEnd()
+}
+
+internal interface FreeLoupeGestureHost {
+    fun setFreeLoupeGesture(enabled: Boolean, listener: FreeLoupeGestureListener?)
+    fun cancelFreeLoupeGesture()
+}
 
 /** Once pixels are shown on e-ink, late resampling can no longer replace the first frame. */
 internal class EinkPagePresentation {
@@ -123,7 +153,7 @@ internal class PagerViewer(
         Long,
         Boolean,
     ) -> Bitmap?)? = null,
-) : ReaderViewer {
+) : ReaderViewer, FreeLoupeGestureHost {
     private val mode = spec.effectiveMode
     private val instantTurns = spec.instantPageTurns(waterRipple.isSupported)
     private val rippleEnabled = spec.usesWaterRipple(waterRipple.isSupported)
@@ -157,12 +187,14 @@ internal class PagerViewer(
     private var suppressTap = false
     private val adapter = Pages()
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var freeLoupeListener: FreeLoupeGestureListener? = null
+    private var freeLoupeTimerRunnable: Runnable? = null
 
     private val tapDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent) = true
 
         override fun onLongPress(e: MotionEvent) {
-            if (closed || suppressTap || hitsActionAt(e.x, e.y)) return
+            if (closed || suppressTap || freeLoupeTracker.enabled || hitsActionAt(e.x, e.y)) return
             val holder = currentPageHolder() ?: return
             suppressTap = true
             holder.longPressTarget(e.x, e.y)?.let(events::longPress)
@@ -178,12 +210,123 @@ internal class PagerViewer(
         }
     })
 
+    private val freeLoupeTracker: FreeLoupeTouchStateMachine = FreeLoupeTouchStateMachine(
+        touchSlopPx = touchSlop.toFloat(),
+        scheduleTimer = { delayMs, action ->
+            freeLoupeTimerRunnable?.let(view::removeCallbacks)
+            val runnable = Runnable {
+                freeLoupeTimerRunnable = null
+                action()
+            }
+            freeLoupeTimerRunnable = runnable
+            view.postDelayed(runnable, delayMs)
+        },
+        cancelTimer = {
+            freeLoupeTimerRunnable?.let(view::removeCallbacks)
+            freeLoupeTimerRunnable = null
+        },
+        canActivateAt = { x, y ->
+            !closed &&
+                !spec.einkMode &&
+                view.isAttachedToWindow &&
+                pager.scrollState == ViewPager2.SCROLL_STATE_IDLE &&
+                !hitsActionAt(x, y) &&
+                hitTestFreeLoupe(x, y, clampToPage = false) != null
+        },
+        onActivate = { x, y ->
+            suppressTap = true
+            view.parent?.requestDisallowInterceptTouchEvent(true)
+            cancelChildrenTouchForLoupe(x, y)
+            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            hitTestFreeLoupe(x, y, clampToPage = true)?.let { freeLoupeListener?.onFreeLoupeSample(it) }
+        },
+        onMove = { x, y ->
+            hitTestFreeLoupe(x, y, clampToPage = true)?.let { freeLoupeListener?.onFreeLoupeSample(it) }
+        },
+        onEnd = {
+            view.parent?.requestDisallowInterceptTouchEvent(false)
+            freeLoupeListener?.onFreeLoupeEnd()
+        },
+    )
+
+    private var cancelChildrenAction: ((Float, Float) -> Unit)? = null
+
+    private fun cancelChildrenTouchForLoupe(x: Float, y: Float) {
+        cancelChildrenAction?.invoke(x, y)
+    }
+
     override val view = object : FrameLayout(context) {
         private var transition = -1
         private var down = 0f
         private var downAcross = 0f
 
+        init {
+            cancelChildrenAction = { cx, cy ->
+                transition = -1
+                suppressTap = true
+                val now = SystemClock.uptimeMillis()
+                val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, cx, cy, 0)
+                try {
+                    tapDetector.onTouchEvent(cancel)
+                    super.dispatchTouchEvent(cancel)
+                } finally {
+                    cancel.recycle()
+                }
+            }
+        }
+
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            if (freeLoupeTracker.enabled) {
+                val outcome = when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> freeLoupeTracker.onActionDown(
+                        pointerId = event.getPointerId(0),
+                        x = event.x,
+                        y = event.y,
+                        hitsAction = hitsActionAt(event.x, event.y),
+                    )
+                    MotionEvent.ACTION_POINTER_DOWN -> freeLoupeTracker.onActionPointerDown()
+                    MotionEvent.ACTION_MOVE -> freeLoupeTracker.onActionMove(event.pointerCount) { pid ->
+                        val idx = event.findPointerIndex(pid)
+                        if (idx >= 0) event.getX(idx) to event.getY(idx) else null
+                    }
+                    MotionEvent.ACTION_POINTER_UP -> freeLoupeTracker.onActionPointerUp(
+                        event.getPointerId(event.actionIndex),
+                    )
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> freeLoupeTracker.onActionUpOrCancel()
+                    else -> if (freeLoupeTracker.isActive) {
+                        FreeLoupeTouchOutcome.CONSUME_LOUPE
+                    } else {
+                        FreeLoupeTouchOutcome.PASS_THROUGH
+                    }
+                }
+                when (outcome) {
+                    FreeLoupeTouchOutcome.CONSUME_LOUPE -> {
+                        transition = -1
+                        suppressTap = true
+                        return true
+                    }
+                    FreeLoupeTouchOutcome.CANCELLED_FOR_MULTITOUCH -> {
+                        transition = -1
+                        suppressTap = true
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                        val syntheticDown = MotionEvent.obtain(
+                            event.downTime,
+                            event.eventTime,
+                            MotionEvent.ACTION_DOWN,
+                            event.getX(0),
+                            event.getY(0),
+                            event.metaState,
+                        )
+                        try {
+                            super.dispatchTouchEvent(syntheticDown)
+                        } finally {
+                            syntheticDown.recycle()
+                        }
+                        return super.dispatchTouchEvent(event)
+                    }
+                    FreeLoupeTouchOutcome.PASS_THROUGH -> Unit
+                }
+            }
             val coordinate = if (mode == ReadingMode.VERTICAL) event.y else event.x
             val across = if (mode == ReadingMode.VERTICAL) event.x else event.y
             when (event.actionMasked) {
@@ -223,6 +366,7 @@ internal class PagerViewer(
 
     private val callback = object : ViewPager2.OnPageChangeCallback() {
         override fun onPageSelected(position: Int) {
+            freeLoupeTracker.reset()
             if (!closed && !repaging) updateSelection(position)
             refreshLoading()
             refreshActivePages()
@@ -234,6 +378,9 @@ internal class PagerViewer(
         }
 
         override fun onPageScrollStateChanged(state: Int) {
+            if (state != ViewPager2.SCROLL_STATE_IDLE) {
+                freeLoupeTracker.reset()
+            }
             if (state == ViewPager2.SCROLL_STATE_IDLE) {
                 refreshActivePages()
                 if (regroup) requestRepage() else publishPosition()
@@ -355,6 +502,21 @@ internal class PagerViewer(
             if (spatialChanged) holder.refreshResampling()
             if (colorChanged) holder.refreshColor()
         }
+    }
+
+    override fun setFreeLoupeGesture(enabled: Boolean, listener: FreeLoupeGestureListener?) {
+        val allow = enabled && !spec.einkMode && !closed
+        freeLoupeListener = if (allow) listener else null
+        freeLoupeTracker.enabled = allow
+    }
+
+    override fun cancelFreeLoupeGesture() {
+        freeLoupeTracker.reset()
+    }
+
+    private fun hitTestFreeLoupe(viewportX: Float, viewportY: Float, clampToPage: Boolean): ViewerFreeLoupeSample? {
+        if (closed) return null
+        return currentPageHolder()?.hitTestFreeLoupe(viewportX, viewportY, clampToPage)
     }
 
     override fun hitTestBubblePage(viewportX: Float, viewportY: Float): ViewerBubblePageHit? {
@@ -480,6 +642,8 @@ internal class PagerViewer(
 
     override fun recycle() {
         closed = true
+        freeLoupeTracker.enabled = false
+        freeLoupeListener = null
         neighborProbe?.cancel()
         pager.unregisterOnPageChangeCallback(callback)
         pager.adapter = null
@@ -692,6 +856,34 @@ internal class PagerViewer(
                 tile.hitTestBubblePage(viewportX, viewportY)?.let { return it }
             }
             return null
+        }
+
+        fun hitTestFreeLoupe(viewportX: Float, viewportY: Float, clampToPage: Boolean): ViewerFreeLoupeSample? {
+            for (tile in images) {
+                tile.hitTestFreeLoupe(viewportX, viewportY, clampToPage = false)?.let { return it }
+            }
+            if (!clampToPage || images.isEmpty()) return null
+            var bestTile: TiledPage? = null
+            var bestDist = Float.MAX_VALUE
+            for (tile in images) {
+                val pt = ancestorToChildPoint(tile, view, viewportX, viewportY) ?: continue
+                val dx = when {
+                    pt.x < 0f -> -pt.x
+                    pt.x > tile.width -> pt.x - tile.width
+                    else -> 0f
+                }
+                val dy = when {
+                    pt.y < 0f -> -pt.y
+                    pt.y > tile.height -> pt.y - tile.height
+                    else -> 0f
+                }
+                val dist = dx * dx + dy * dy
+                if (dist < bestDist) {
+                    bestDist = dist
+                    bestTile = tile
+                }
+            }
+            return bestTile?.hitTestFreeLoupe(viewportX, viewportY, clampToPage = true)
         }
 
         fun visibleBubblePages(): List<ViewerBubbleVisiblePage> =
@@ -1358,6 +1550,40 @@ internal class PagerViewer(
                 isManuallyZoomed = isManuallyZoomed,
                 spatialBase = spatialBase,
                 orientedToViewport = ::mapOrientedToViewport,
+            )
+        }
+
+        fun hitTestFreeLoupe(viewportX: Float, viewportY: Float, clampToPage: Boolean): ViewerFreeLoupeSample? {
+            val size = effectivePageSize() ?: return null
+            if (!image.isReady || image.width <= 0 || image.height <= 0 || width <= 0 || height <= 0) return null
+            if (!clampToPage) {
+                val tilePoint = ancestorToChildPoint(this, view, viewportX, viewportY) ?: return null
+                if (tilePoint.x < 0f || tilePoint.x > width || tilePoint.y < 0f || tilePoint.y > height) return null
+            }
+            val imgPoint = ancestorToChildPoint(image, view, viewportX, viewportY) ?: return null
+            val oriented = image.viewToSourceCoord(imgPoint.x, imgPoint.y) ?: return null
+            if (!clampToPage && (oriented.x < 0f || oriented.x > size.width || oriented.y < 0f || oriented.y > size.height)) {
+                return null
+            }
+            val clampedX = oriented.x.coerceIn(0f, size.width.toFloat())
+            val clampedY = oriented.y.coerceIn(0f, size.height.toFloat())
+            val viewScale = minOf(abs(image.scaleX), abs(image.scaleY))
+            val contentScale = image.scale * viewScale
+            val activeDisplay = if (colorLut != null) coloredBase ?: spatialBase else spatialBase
+            val activeColored = colorLut != null && coloredBase != null
+            return ViewerFreeLoupeSample(
+                viewportX = viewportX,
+                viewportY = viewportY,
+                page = page,
+                half = pageHalf,
+                rotation = rotation,
+                sourceRegion = sourceRegion?.let(::Rect),
+                effectiveSize = size,
+                normX = (clampedX / size.width.toFloat()).coerceIn(0f, 1f),
+                normY = (clampedY / size.height.toFloat()).coerceIn(0f, 1f),
+                contentScale = contentScale,
+                displayBitmap = activeDisplay,
+                displayBitmapIsColored = activeColored,
             )
         }
 

@@ -3,6 +3,33 @@ package io.github.xjogger.fakekomga115.reader.model
 import org.json.JSONObject
 
 /**
+ * Top-level magnifier mode for the Android native comic reader.
+ *
+ * - [OFF]: disabled (zero listeners, zero AI/CV detection).
+ * - [SMART_BUBBLE]: speech-bubble AI/CV detection and sticker/card magnification.
+ * - [FREE_LOUPE]: zero-AI, zero-network free-drag local loupe (standard edition only).
+ */
+internal enum class MagnifierMode(
+    val wireValue: String,
+    val label: String,
+) {
+    OFF("off", "关闭"),
+    SMART_BUBBLE("bubble", "智能气泡放大"),
+    FREE_LOUPE("loupe", "普通局部放大镜"),
+    ;
+
+    companion object {
+        fun fromStored(raw: String?, fallback: MagnifierMode = OFF): MagnifierMode {
+            if (raw.isNullOrBlank()) return fallback
+            val trimmed = raw.trim()
+            return entries.find {
+                it.name.equals(trimmed, ignoreCase = true) || it.wireValue.equals(trimmed, ignoreCase = true)
+            } ?: fallback
+        }
+    }
+}
+
+/**
  * Gesture trigger mode for the optional speech-bubble magnifier in the Android native reader.
  */
 internal enum class BubbleTriggerMode(
@@ -49,8 +76,12 @@ internal enum class BubbleDisplayStyle(
 }
 
 /**
- * Per-series / global configuration for the optional Android speech-bubble magnifier.
- * Default is strictly disabled (`enabled = false`, zero listeners and zero CV detection).
+ * Per-series / global configuration for the optional Android reader magnifier.
+ * Default is strictly disabled (`magnifierMode = OFF`, `enabled = false`, zero listeners and zero CV detection).
+ *
+ * Backward-compatibility rule:
+ * - [enabled] stays strictly aligned with `magnifierMode == MagnifierMode.SMART_BUBBLE` so legacy callers
+ *   and `BubbleDetectionCoordinator` NEVER initialize or trigger smart-bubble CV/MicroUNet in [MagnifierMode.FREE_LOUPE].
  */
 internal data class ReaderBubbleConfig(
     val enabled: Boolean = false,
@@ -59,33 +90,53 @@ internal data class ReaderBubbleConfig(
     /** `0f` means automatic `1.95x` magnification; otherwise clamped to `1.5f..3.0f`. */
     val zoom: Float = AUTO_ZOOM,
     val showOutlines: Boolean = false,
+    val magnifierMode: MagnifierMode = if (enabled) MagnifierMode.SMART_BUBBLE else MagnifierMode.OFF,
+    /** Magnification factor for [MagnifierMode.FREE_LOUPE], clamped to `1.5f..4.0f`. */
+    val freeLoupeZoom: Float = DEFAULT_FREE_LOUPE_ZOOM,
 ) {
+    val isSmartBubbleActive: Boolean get() = magnifierMode == MagnifierMode.SMART_BUBBLE
+
+    val isFreeLoupeActive: Boolean get() = magnifierMode == MagnifierMode.FREE_LOUPE
+
     val isAutoZoom: Boolean get() = !zoom.isFinite() || zoom <= 0f
 
     val effectiveZoom: Float
         get() = if (isAutoZoom) AUTO_EFFECTIVE_ZOOM else zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
 
+    val effectiveFreeLoupeZoom: Float
+        get() = sanitizeFreeLoupeZoom(freeLoupeZoom)
+
+    fun withMagnifierMode(mode: MagnifierMode): ReaderBubbleConfig = copy(
+        enabled = mode == MagnifierMode.SMART_BUBBLE,
+        magnifierMode = mode,
+    ).sanitize()
+
     fun sanitize(): ReaderBubbleConfig = ReaderBubbleConfig(
-        enabled = enabled,
+        enabled = magnifierMode == MagnifierMode.SMART_BUBBLE,
         triggerMode = triggerMode,
         displayStyle = displayStyle,
         zoom = sanitizeZoom(zoom),
         showOutlines = showOutlines,
+        magnifierMode = magnifierMode,
+        freeLoupeZoom = sanitizeFreeLoupeZoom(freeLoupeZoom),
     )
 
     fun signature(): String {
         val s = sanitize()
         val zoomTag = if (s.isAutoZoom) "auto" else formatJsDecimal(s.zoom)
-        return "${if (s.enabled) 1 else 0}:${s.triggerMode.name}:${s.displayStyle.name}:${if (s.showOutlines) 1 else 0}:$zoomTag"
+        val loupeZoomTag = formatJsDecimal(s.freeLoupeZoom)
+        return "${if (s.enabled) 1 else 0}:${s.magnifierMode.wireValue}:${s.triggerMode.name}:${s.displayStyle.name}:${if (s.showOutlines) 1 else 0}:$zoomTag:$loupeZoomTag"
     }
 
     fun toJson(): JSONObject {
         val s = sanitize()
         return JSONObject()
             .put("enabled", s.enabled)
+            .put("magnifierMode", s.magnifierMode.wireValue)
             .put("triggerMode", s.triggerMode.name)
             .put("displayStyle", s.displayStyle.name)
             .put("zoom", if (s.isAutoZoom) 0.0 else roundedDouble(s.zoom, 2))
+            .put("freeLoupeZoom", roundedDouble(s.freeLoupeZoom, 2))
             .put("showOutlines", s.showOutlines)
     }
 
@@ -94,6 +145,9 @@ internal data class ReaderBubbleConfig(
         const val AUTO_EFFECTIVE_ZOOM = 1.95f
         const val MIN_ZOOM = 1.5f
         const val MAX_ZOOM = 3.0f
+        const val DEFAULT_FREE_LOUPE_ZOOM = 2.2f
+        const val MIN_FREE_LOUPE_ZOOM = 1.5f
+        const val MAX_FREE_LOUPE_ZOOM = 4.0f
 
         val DEFAULT = ReaderBubbleConfig()
 
@@ -108,8 +162,22 @@ internal data class ReaderBubbleConfig(
                 rawZoom is String -> rawZoom.trim().toFloatOrNull() ?: AUTO_ZOOM
                 else -> AUTO_ZOOM
             }
+            val rawFreeLoupeZoom = obj.opt("freeLoupeZoom")
+            val parsedFreeLoupeZoom = when (rawFreeLoupeZoom) {
+                is Number -> rawFreeLoupeZoom.toFloat()
+                is String -> rawFreeLoupeZoom.trim().toFloatOrNull() ?: DEFAULT_FREE_LOUPE_ZOOM
+                else -> DEFAULT_FREE_LOUPE_ZOOM
+            }
+            val parsedEnabled = obj.opt("enabled") as? Boolean ?: DEFAULT.enabled
+            val legacyFallbackMode = if (parsedEnabled) MagnifierMode.SMART_BUBBLE else MagnifierMode.OFF
+            val rawMode = obj.opt("magnifierMode") as? String
+            val parsedMode = if (!rawMode.isNullOrBlank()) {
+                MagnifierMode.fromStored(rawMode, legacyFallbackMode)
+            } else {
+                legacyFallbackMode
+            }
             return ReaderBubbleConfig(
-                enabled = obj.opt("enabled") as? Boolean ?: DEFAULT.enabled,
+                enabled = parsedMode == MagnifierMode.SMART_BUBBLE,
                 triggerMode = BubbleTriggerMode.fromStored(
                     obj.opt("triggerMode") as? String,
                     DEFAULT.triggerMode,
@@ -120,8 +188,19 @@ internal data class ReaderBubbleConfig(
                 ),
                 zoom = parsedZoom,
                 showOutlines = obj.opt("showOutlines") as? Boolean ?: DEFAULT.showOutlines,
+                magnifierMode = parsedMode,
+                freeLoupeZoom = parsedFreeLoupeZoom,
             ).sanitize()
         }
+
+        fun sanitizeFreeLoupeZoom(value: Float): Float =
+            sanitizeDecimalFloat(
+                value,
+                MIN_FREE_LOUPE_ZOOM,
+                MAX_FREE_LOUPE_ZOOM,
+                DEFAULT_FREE_LOUPE_ZOOM,
+                decimals = 2,
+            )
 
         private fun sanitizeZoom(value: Float): Float {
             if (!value.isFinite() || value <= 0f) return AUTO_ZOOM

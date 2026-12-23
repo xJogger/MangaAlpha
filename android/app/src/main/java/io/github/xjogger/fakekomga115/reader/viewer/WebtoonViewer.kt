@@ -11,8 +11,10 @@ import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
+import android.os.SystemClock
 import android.view.GestureDetector
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
@@ -31,6 +33,8 @@ import io.github.xjogger.fakekomga115.reader.data.pageImageRegion
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.model.SpatialFilterSpec
 import io.github.xjogger.fakekomga115.reader.model.migrateLegacyDownsampleFilter
+import io.github.xjogger.fakekomga115.reader.ui.FreeLoupeTouchOutcome
+import io.github.xjogger.fakekomga115.reader.ui.FreeLoupeTouchStateMachine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -215,7 +219,7 @@ internal class WebtoonViewer(
     private val events: ViewerEvents,
     start: Int,
     startHalf: PageHalf = PageHalf.FULL,
-) : ReaderViewer {
+) : ReaderViewer, FreeLoupeGestureHost {
     private val maxTargetPixels = PageResampler.recommendedMaxTargetPixels(
         einkMode = spec.einkMode,
         lowRam = PageResampler.isLowRamDevice(context),
@@ -242,6 +246,7 @@ internal class WebtoonViewer(
     private var tappedTransition: Boolean? = null
     private val recycler = WebtoonRecyclerView(
         context, layout, spec, events, ::updateViewport, ::hitsActionAt, ::longPressTarget, ::swipePastEdge, ::tap, ::stepPage,
+        ::hitTestFreeLoupe,
     )
     override val view: View get() = recycler
 
@@ -350,7 +355,49 @@ internal class WebtoonViewer(
 
     override fun recycle() {
         closed = true
+        recycler.setFreeLoupeGesture(false, null)
         recycler.list.adapter = null
+    }
+
+    override fun setFreeLoupeGesture(enabled: Boolean, listener: FreeLoupeGestureListener?) {
+        recycler.setFreeLoupeGesture(enabled && !spec.einkMode && !closed, listener)
+    }
+
+    override fun cancelFreeLoupeGesture() {
+        recycler.cancelFreeLoupeGesture()
+    }
+
+    private fun hitTestFreeLoupe(viewportX: Float, viewportY: Float, clampToPage: Boolean): ViewerFreeLoupeSample? {
+        if (closed) return null
+        val list = recycler.list
+        for (i in 0 until list.childCount) {
+            val holder = list.getChildViewHolder(list.getChildAt(i)) as? StripHolder ?: continue
+            holder.hitTestFreeLoupe(viewportX, viewportY, clampToPage = false)?.let { return it }
+        }
+        if (!clampToPage) return null
+        var bestHolder: StripHolder? = null
+        var bestDist = Float.MAX_VALUE
+        for (i in 0 until list.childCount) {
+            val child = list.getChildAt(i)
+            val holder = list.getChildViewHolder(child) as? StripHolder ?: continue
+            val pt = ancestorToChildPoint(holder.image, recycler, viewportX, viewportY) ?: continue
+            val dx = when {
+                pt.x < 0f -> -pt.x
+                pt.x > holder.image.width -> pt.x - holder.image.width
+                else -> 0f
+            }
+            val dy = when {
+                pt.y < 0f -> -pt.y
+                pt.y > holder.image.height -> pt.y - holder.image.height
+                else -> 0f
+            }
+            val dist = dx * dx + dy * dy
+            if (dist < bestDist) {
+                bestDist = dist
+                bestHolder = holder
+            }
+        }
+        return bestHolder?.hitTestFreeLoupe(viewportX, viewportY, clampToPage = true)
     }
 
     override fun refreshTransitions() {
@@ -819,6 +866,35 @@ internal class WebtoonViewer(
             )
         }
 
+        fun hitTestFreeLoupe(viewportX: Float, viewportY: Float, clampToPage: Boolean): ViewerFreeLoupeSample? {
+            val current = strip ?: return null
+            val size = effectiveSize() ?: return null
+            if (image.width <= 0 || image.height <= 0 || size.width <= 0 || size.height <= 0) return null
+            val imgPoint = ancestorToChildPoint(image, recycler, viewportX, viewportY) ?: return null
+            if (!clampToPage && (imgPoint.x < 0f || imgPoint.x > image.width || imgPoint.y < 0f || imgPoint.y > image.height)) {
+                return null
+            }
+            val clampedX = imgPoint.x.coerceIn(0f, image.width.toFloat())
+            val clampedY = imgPoint.y.coerceIn(0f, image.height.toFloat())
+            val contentScale = image.width.toFloat() / size.width.toFloat()
+            val tiles = image.residentBubbleSlices(size.height)
+            return ViewerFreeLoupeSample(
+                viewportX = viewportX,
+                viewportY = viewportY,
+                page = current.page,
+                half = current.half,
+                rotation = rotation,
+                sourceRegion = sourceRegion?.let(::Rect),
+                effectiveSize = size,
+                normX = (clampedX / image.width.toFloat()).coerceIn(0f, 1f),
+                normY = (clampedY / image.height.toFloat()).coerceIn(0f, 1f),
+                contentScale = contentScale,
+                displayBitmap = null,
+                displayBitmapIsColored = tiles.any { it.isColored },
+                stripTiles = tiles,
+            )
+        }
+
         fun toVisibleBubblePage(): ViewerBubbleVisiblePage? {
             val current = strip ?: return null
             val size = effectiveSize() ?: return null
@@ -885,6 +961,7 @@ private class WebtoonRecyclerView(
     private val swipePastEdge: (Boolean) -> Unit,
     private val tap: (Float, Float) -> Unit,
     private val stepPage: (Boolean) -> Unit,
+    private val hitTestFreeLoupe: (Float, Float, Boolean) -> ViewerFreeLoupeSample?,
 ) : FrameLayout(context) {
     val list: RecyclerView = object : RecyclerView(context) {
         override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
@@ -914,6 +991,67 @@ private class WebtoonRecyclerView(
     private var atEnd = false
     private var suppressTap = false
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    private var freeLoupeListener: FreeLoupeGestureListener? = null
+    private var freeLoupeTimerRunnable: Runnable? = null
+    private val freeLoupeTracker: FreeLoupeTouchStateMachine = FreeLoupeTouchStateMachine(
+        touchSlopPx = slop.toFloat(),
+        scheduleTimer = { delayMs, action ->
+            freeLoupeTimerRunnable?.let(this::removeCallbacks)
+            val runnable = Runnable {
+                freeLoupeTimerRunnable = null
+                action()
+            }
+            freeLoupeTimerRunnable = runnable
+            postDelayed(runnable, delayMs)
+        },
+        cancelTimer = {
+            freeLoupeTimerRunnable?.let(this::removeCallbacks)
+            freeLoupeTimerRunnable = null
+        },
+        canActivateAt = { x, y ->
+            !spec.einkMode &&
+                isAttachedToWindow &&
+                list.scrollState == RecyclerView.SCROLL_STATE_IDLE &&
+                !scaling &&
+                !panning &&
+                !hitsActionAt(x, y) &&
+                hitTestFreeLoupe(x, y, false) != null
+        },
+        onActivate = { x, y ->
+            suppressTap = true
+            panning = false
+            scaling = false
+            list.stopScroll()
+            parent?.requestDisallowInterceptTouchEvent(true)
+            val now = SystemClock.uptimeMillis()
+            val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, x, y, 0)
+            try {
+                taps.onTouchEvent(cancel)
+                super.dispatchTouchEvent(cancel)
+            } finally {
+                cancel.recycle()
+            }
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            hitTestFreeLoupe(x, y, true)?.let { freeLoupeListener?.onFreeLoupeSample(it) }
+        },
+        onMove = { x, y ->
+            hitTestFreeLoupe(x, y, true)?.let { freeLoupeListener?.onFreeLoupeSample(it) }
+        },
+        onEnd = {
+            parent?.requestDisallowInterceptTouchEvent(false)
+            freeLoupeListener?.onFreeLoupeEnd()
+        },
+    )
+
+    fun setFreeLoupeGesture(enabled: Boolean, listener: FreeLoupeGestureListener?) {
+        val allow = enabled && !spec.einkMode
+        freeLoupeListener = if (allow) listener else null
+        freeLoupeTracker.enabled = allow
+    }
+
+    fun cancelFreeLoupeGesture() {
+        freeLoupeTracker.reset()
+    }
     private val fingers = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
             scaling = true
@@ -931,7 +1069,7 @@ private class WebtoonRecyclerView(
         override fun onDown(e: MotionEvent) = true
 
         override fun onLongPress(e: MotionEvent) {
-            if (!isAttachedToWindow || suppressTap || hitsActionAt(e.x, e.y)) return
+            if (!isAttachedToWindow || suppressTap || freeLoupeTracker.enabled || hitsActionAt(e.x, e.y)) return
             val target = longPressTarget(e.x, e.y) ?: return
             suppressTap = true
             events.longPress(target)
@@ -968,6 +1106,57 @@ private class WebtoonRecyclerView(
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (freeLoupeTracker.enabled) {
+            val outcome = when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> freeLoupeTracker.onActionDown(
+                    pointerId = event.getPointerId(0),
+                    x = event.x,
+                    y = event.y,
+                    hitsAction = hitsActionAt(event.x, event.y),
+                )
+                MotionEvent.ACTION_POINTER_DOWN -> freeLoupeTracker.onActionPointerDown()
+                MotionEvent.ACTION_MOVE -> freeLoupeTracker.onActionMove(event.pointerCount) { pid ->
+                    val idx = event.findPointerIndex(pid)
+                    if (idx >= 0) event.getX(idx) to event.getY(idx) else null
+                }
+                MotionEvent.ACTION_POINTER_UP -> freeLoupeTracker.onActionPointerUp(
+                    event.getPointerId(event.actionIndex),
+                )
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> freeLoupeTracker.onActionUpOrCancel()
+                else -> if (freeLoupeTracker.isActive) {
+                    FreeLoupeTouchOutcome.CONSUME_LOUPE
+                } else {
+                    FreeLoupeTouchOutcome.PASS_THROUGH
+                }
+            }
+            when (outcome) {
+                FreeLoupeTouchOutcome.CONSUME_LOUPE -> {
+                    suppressTap = true
+                    return true
+                }
+                FreeLoupeTouchOutcome.CANCELLED_FOR_MULTITOUCH -> {
+                    suppressTap = true
+                    scaling = true
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    val syntheticDown = MotionEvent.obtain(
+                        event.downTime,
+                        event.eventTime,
+                        MotionEvent.ACTION_DOWN,
+                        event.getX(0),
+                        event.getY(0),
+                        event.metaState,
+                    )
+                    try {
+                        fingers.onTouchEvent(syntheticDown)
+                    } finally {
+                        syntheticDown.recycle()
+                    }
+                    fingers.onTouchEvent(event)
+                    return true
+                }
+                FreeLoupeTouchOutcome.PASS_THROUGH -> Unit
+            }
+        }
         val wasGesturing = scaling || panning
         fingers.onTouchEvent(event)
         when (event.actionMasked) {
