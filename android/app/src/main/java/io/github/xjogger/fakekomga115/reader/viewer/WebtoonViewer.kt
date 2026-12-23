@@ -30,6 +30,11 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.data.pageImageRegion
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadAppliedOps
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadFit
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadPart
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadRequest
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.model.SpatialFilterSpec
 import io.github.xjogger.fakekomga115.reader.model.migrateLegacyDownsampleFilter
@@ -226,6 +231,7 @@ internal class WebtoonViewer(
     )
     private var spatialSpec: SpatialFilterSpec = spec.effectiveSpatialFilter()
     private var colorLut: PrecomputedColorLut? = spec.colorLut?.takeUnless { it.isIdentity }
+    private var einkOffload: EinkOffloadViewerSpec? = if (spec.einkMode) spec.einkOffload?.takeIf { it.isActive } else null
     private var filterRevision = 0
     private val cancelBuf: ByteBuffer = PageResampler.createCancelBuffer(0)
     private var filterEpoch = 0
@@ -428,6 +434,56 @@ internal class WebtoonViewer(
             (recycler.list.getChildViewHolder(child) as? StripHolder)?.image?.setFilterRevision(filterRevision)
         }
         updateViewport()
+    }
+
+    override fun updateEinkOffload(offload: EinkOffloadViewerSpec?) {
+        val nextOffload = if (spec.einkMode) offload?.takeIf { it.isActive } else null
+        if (einkOffload == nextOffload) return
+        einkOffload = nextOffload
+        sizes.clear()
+        for (index in 0 until recycler.list.childCount) {
+            val child = recycler.list.getChildAt(index)
+            (recycler.list.getChildViewHolder(child) as? StripHolder)?.reloadForOffloadChange()
+        }
+        updateViewport()
+    }
+
+    override fun offloadRequestsForPrefetch(page: ReaderPage): List<EinkOffloadRequest> {
+        if (!spec.einkMode || einkOffload == null) return emptyList()
+        val matchingStrips = strips.filter { it.page.number == page.number }
+        val rotation = requestedRotationFor(page.size)
+        if (matchingStrips.isEmpty()) {
+            return listOfNotNull(buildOffloadRequest(PageHalf.FULL, rotation))
+        }
+        return matchingStrips.mapNotNull { strip ->
+            buildOffloadRequest(strip.half, rotation)
+        }
+    }
+
+    private fun requestedRotationFor(size: PageSize?): Int = when {
+        !spec.dualPageRotateToFit || spec.dualPageSplit || size?.wide != true -> 0
+        spec.dualPageRotateToFitInvert -> 270
+        else -> 90
+    }
+
+    private fun offloadStripWidth(): Int {
+        val dm = recycler.resources.displayMetrics
+        val baseW = if (recycler.width > 0) recycler.width else dm.widthPixels.coerceAtLeast(EinkOffloadCapabilities.MIN_EDGE)
+        val pad = (baseW * (spec.webtoonSidePadding.coerceIn(0, 25) / 100f)).roundToInt()
+        return (baseW - pad * 2).coerceAtLeast(EinkOffloadCapabilities.MIN_EDGE)
+    }
+
+    private fun buildOffloadRequest(half: PageHalf, rotate: Int): EinkOffloadRequest? {
+        if (!spec.einkMode) return null
+        val activeOffload = einkOffload ?: return null
+        return activeOffload.buildRequest(
+            viewportWidth = offloadStripWidth(),
+            viewportHeight = 0,
+            cropBorders = spec.cropBorders,
+            part = EinkOffloadPart.fromPageHalf(half),
+            rotate = rotate,
+            fit = EinkOffloadFit.WIDTH,
+        )
     }
 
     override fun hitTestBubblePage(viewportX: Float, viewportY: Float): ViewerBubblePageHit? {
@@ -653,6 +709,8 @@ internal class WebtoonViewer(
             private set
         var rotation: Int = 0
             private set
+        var appliedOps: EinkOffloadAppliedOps = EinkOffloadAppliedOps.NONE
+            private set
         val ready: Boolean get() = failure == null && image.visibleTilesReady()
         var failure: Throwable? = null
             private set
@@ -707,23 +765,39 @@ internal class WebtoonViewer(
                         requestRepage()
                         return@launch
                     }
-                    store.read(book, page) { stream ->
-                        decoder = ImageDecoder.newInstance(stream, spec.cropBorders && current.half == PageHalf.FULL)
+                    val requestedRotation = requestedRotationFor(original)
+                    val offloadRequest = buildOffloadRequest(current.half, requestedRotation)
+                    var loadedAppliedOps = EinkOffloadAppliedOps.NONE
+                    if (offloadRequest != null) {
+                        store.readWithOffload(book, page, offloadRequest) { stream, meta ->
+                            loadedAppliedOps = meta.appliedOps
+                            val localCrop = spec.cropBorders && !loadedAppliedOps.skipLocalCropAndSlice && current.half == PageHalf.FULL
+                            decoder = ImageDecoder.newInstance(stream, localCrop)
+                        }
+                    } else {
+                        store.read(book, page) { stream ->
+                            decoder = ImageDecoder.newInstance(stream, spec.cropBorders && current.half == PageHalf.FULL)
+                        }
                     }
                     val source = decoder ?: throw IOException("Unsupported image format")
-                    val rotation = when {
-                        !spec.dualPageRotateToFit || spec.dualPageSplit || original?.wide != true -> 0
-                        spec.dualPageRotateToFitInvert -> 270
-                        else -> 90
-                    }
-                    val regionBounds = pageImageRegion(source, current.half, spec.cropBorders)
-                    val region = StripRegion(regionBounds, rotation)
-                    this@StripHolder.rotation = rotation
-                    this@StripHolder.sourceRegion = if (current.half != PageHalf.FULL) {
+                    val localOps = resolveLocalPipelineAfterOffload(
+                        requestedCropBorders = spec.cropBorders,
+                        requestedHalf = current.half,
+                        requestedRotationDegrees = requestedRotation,
+                        requestedSpatialFilter = spatialSpec,
+                        requestedColorLut = colorLut,
+                        appliedOps = loadedAppliedOps,
+                    )
+                    val regionBounds = pageImageRegion(source, localOps.splitHalf, localOps.cropBorders)
+                    val region = StripRegion(regionBounds, localOps.rotationDegrees)
+                    this@StripHolder.appliedOps = loadedAppliedOps
+                    this@StripHolder.rotation = localOps.rotationDegrees
+                    this@StripHolder.sourceRegion = if (localOps.splitHalf != PageHalf.FULL) {
                         Rect(regionBounds)
                     } else {
                         null
                     }
+                    image.setFilterBitmap(localOps.filterBitmapDraw)
                     val size = region.size
                     if (size.width <= 0 || size.height <= 0) throw IOException("Invalid image dimensions")
                     sizes[current] = size
@@ -737,8 +811,16 @@ internal class WebtoonViewer(
                         for (index in plan.indices) {
                             if (image.has(index, plan)) continue
                             var tile: StripTile? = null
-                            val activeSpatial = spatialSpec
-                            val activeLut = colorLut
+                            val tileOps = resolveLocalPipelineAfterOffload(
+                                requestedCropBorders = spec.cropBorders,
+                                requestedHalf = current.half,
+                                requestedRotationDegrees = requestedRotation,
+                                requestedSpatialFilter = spatialSpec,
+                                requestedColorLut = colorLut,
+                                appliedOps = loadedAppliedOps,
+                            )
+                            val activeSpatial = tileOps.spatialFilter
+                            val activeLut = tileOps.colorLut
                             val activeEpoch = filterEpoch
                             try {
                                 withContext(decodes) {
@@ -915,6 +997,12 @@ internal class WebtoonViewer(
             updateViewport()
         }
 
+        fun reloadForOffloadChange() {
+            if (strip == null || closed) return
+            release()
+            if (frame.isAttachedToWindow) load()
+        }
+
         fun release() {
             job?.cancel()
             job = null
@@ -922,9 +1010,11 @@ internal class WebtoonViewer(
             requests?.close()
             requests = null
             image.onRegionChanged = null
+            image.setFilterBitmap(true)
             image.clear()
             sourceRegion = null
             rotation = 0
+            appliedOps = EinkOffloadAppliedOps.NONE
             edgeColor = null
             failure = null
             loading.visibility = View.VISIBLE
@@ -1329,6 +1419,10 @@ internal class StripImageView(context: Context) : View(context) {
 
     fun setFilterRevision(revision: Int) {
         filterRevision = revision
+    }
+
+    fun setFilterBitmap(filter: Boolean) {
+        paint.isFilterBitmap = filter
     }
 
     fun showRegion(rect: Rect?) {

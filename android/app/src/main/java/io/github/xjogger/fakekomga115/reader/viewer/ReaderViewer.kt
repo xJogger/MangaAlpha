@@ -25,6 +25,15 @@ import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadAppliedOps
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadFit
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadPart
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadRequest
+import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
+import io.github.xjogger.fakekomga115.reader.model.ReaderLevelFilter
+import io.github.xjogger.fakekomga115.reader.model.ReaderMangaFilter
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.model.ResizeInterpolationMode
 import io.github.xjogger.fakekomga115.reader.model.ScaleType
@@ -98,6 +107,119 @@ internal data class ViewerBubbleVisiblePage(
     val orientedToViewport: (ViewerBubbleRect) -> RectF?,
 )
 
+/**
+ * Effective e-ink server offload session passed into [PagerViewer] / [WebtoonViewer].
+ * Always `null` outside e-ink mode or when user opt-in / server capability is inactive.
+ */
+internal data class EinkOffloadViewerSpec(
+    val config: EinkOffloadConfig,
+    val capabilities: EinkOffloadCapabilities,
+    val levelFilter: ReaderLevelFilter = ReaderLevelFilter.DEFAULT,
+    val invertedColors: Boolean = false,
+) {
+    val isActive: Boolean
+        get() = config.enabled && capabilities.isSupportedAndEnabled
+
+    fun buildRequest(
+        viewportWidth: Int,
+        viewportHeight: Int,
+        cropBorders: Boolean,
+        part: EinkOffloadPart = EinkOffloadPart.FULL,
+        rotate: Int = 0,
+        fit: EinkOffloadFit = EinkOffloadFit.CONTAIN,
+    ): EinkOffloadRequest? {
+        if (!isActive) return null
+        return EinkOffloadRequest.fromReaderConfig(
+            config = ReaderConfigSnapshot(
+                mangaFilter = ReaderMangaFilter(level = levelFilter),
+                invertedColors = invertedColors,
+                einkOffload = config,
+            ),
+            capabilities = capabilities,
+            viewportWidth = viewportWidth,
+            viewportHeight = viewportHeight,
+            cropBorders = cropBorders,
+            part = part,
+            rotate = rotate,
+            fit = fit,
+        )
+    }
+
+    companion object {
+        fun fromReaderConfig(
+            einkMode: Boolean,
+            config: ReaderConfigSnapshot?,
+            capabilities: EinkOffloadCapabilities?,
+            compareOriginal: Boolean = false,
+        ): EinkOffloadViewerSpec? {
+            if (!einkMode || config == null || capabilities?.isSupportedAndEnabled != true) return null
+            val clean = config.einkOffload.sanitize()
+            if (!clean.enabled) return null
+            val rawLevel = if (compareOriginal) ReaderLevelFilter.DEFAULT else config.mangaFilter.level.sanitize()
+            val effectiveLevel = if (
+                rawLevel.enabled && (rawLevel.black != 0 || rawLevel.white != 100 || rawLevel.center != 50)
+            ) {
+                rawLevel
+            } else {
+                ReaderLevelFilter.DEFAULT
+            }
+            val effectiveInvert = !compareOriginal && config.invertedColors
+            return EinkOffloadViewerSpec(
+                config = clean,
+                capabilities = capabilities,
+                levelFilter = effectiveLevel,
+                invertedColors = effectiveInvert,
+            )
+        }
+    }
+}
+
+/**
+ * Local pipeline actions remaining after applying server-confirmed `X-MA-Applied-Ops`
+ * (Frozen Contract v1.2 §3.5 & §5.2).
+ */
+internal data class EffectiveLocalPipelineOps(
+    val cropBorders: Boolean,
+    val splitHalf: PageHalf,
+    val rotationDegrees: Int,
+    val spatialFilter: SpatialFilterSpec,
+    val colorLut: PrecomputedColorLut?,
+    val filterBitmapDraw: Boolean,
+)
+
+internal fun resolveLocalPipelineAfterOffload(
+    requestedCropBorders: Boolean,
+    requestedHalf: PageHalf,
+    requestedRotationDegrees: Int,
+    requestedSpatialFilter: SpatialFilterSpec,
+    requestedColorLut: PrecomputedColorLut?,
+    appliedOps: EinkOffloadAppliedOps,
+): EffectiveLocalPipelineOps {
+    val skipCrop = appliedOps.skipLocalCropAndSlice
+    val skipRotate = appliedOps.skipLocalRotate
+    val skipColorAndAntiMoire = appliedOps.skipLocalColorAndAntiMoire
+    val skipScaleAndDither = appliedOps.skipLocalScaleAndDither
+    return EffectiveLocalPipelineOps(
+        cropBorders = requestedCropBorders && !skipCrop,
+        splitHalf = if (skipCrop) PageHalf.FULL else requestedHalf,
+        rotationDegrees = if (skipRotate) 0 else requestedRotationDegrees,
+        spatialFilter = if (skipColorAndAntiMoire || skipScaleAndDither) {
+            SpatialFilterSpec.DISABLED
+        } else {
+            requestedSpatialFilter
+        },
+        colorLut = if (skipColorAndAntiMoire) null else requestedColorLut?.takeUnless { it.isIdentity },
+        filterBitmapDraw = !appliedOps.dithered,
+    )
+}
+
+internal fun scaleTypeToOffloadFit(scaleType: ScaleType): EinkOffloadFit = when (scaleType) {
+    ScaleType.FIT_WIDTH -> EinkOffloadFit.WIDTH
+    ScaleType.FIT_HEIGHT -> EinkOffloadFit.HEIGHT
+    ScaleType.ORIGINAL_SIZE -> EinkOffloadFit.ORIGINAL
+    ScaleType.FIT_SCREEN, ScaleType.STRETCH, ScaleType.SMART_FIT -> EinkOffloadFit.CONTAIN
+}
+
 internal data class ViewerSpec(
     val effectiveMode: ReadingMode,
     val scaleType: ScaleType,
@@ -122,6 +244,7 @@ internal data class ViewerSpec(
     val waterRippleMode: WaterRippleMode = WaterRippleMode.OFF,
     val spatialFilter: SpatialFilterSpec? = null,
     val colorLut: PrecomputedColorLut? = null,
+    val einkOffload: EinkOffloadViewerSpec? = null,
 ) {
     fun effectiveSpatialFilter(): SpatialFilterSpec =
         spatialFilter ?: SpatialFilterSpec.from(migrateLegacyDownsampleFilter(downsampleFilter))
@@ -183,6 +306,8 @@ internal interface ReaderViewer {
     fun updateFilterPipeline(spatial: SpatialFilterSpec, colorLut: PrecomputedColorLut?) {
         updateDownsampleFilter(spatialSpecToLegacyDownsample(spatial))
     }
+    fun updateEinkOffload(offload: EinkOffloadViewerSpec?) {}
+    fun offloadRequestsForPrefetch(page: ReaderPage): List<EinkOffloadRequest> = emptyList()
     fun hitTestBubblePage(viewportX: Float, viewportY: Float): ViewerBubblePageHit? = null
     fun visibleBubblePages(): List<ViewerBubbleVisiblePage> = emptyList()
     fun alignViewportToBubble(pageNumber: Int, half: PageHalf, viewportRect: RectF) {}

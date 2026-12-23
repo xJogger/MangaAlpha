@@ -16,8 +16,8 @@
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderSettingsSheet.kt": {
       "file_count": 1,
       "kind": "file",
-      "prod_sha256": "a5f4d20bcb6cd406843456995668ab57abd61bbe1af7703d123d9053ecc3d0ae",
-      "reason": "Wave 4B standard 3-state magnifier settings UI only"
+      "prod_sha256": "ec8e0b25e52933403090e29bae14fccdd2b89aaf08b1790acbc75d4df308cb96",
+      "reason": "Wave 4 wire eink_offload_v1 settings blocks and pure monochrome dark theme tokens into e-ink ReaderSettingsSheet"
     }
   }
 }

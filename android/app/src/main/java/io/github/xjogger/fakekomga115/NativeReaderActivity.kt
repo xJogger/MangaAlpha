@@ -100,6 +100,8 @@ import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
 import io.github.xjogger.fakekomga115.reader.model.DownloadedEpub
 import io.github.xjogger.fakekomga115.reader.model.EinkDefaultFlashInterval
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
 import io.github.xjogger.fakekomga115.reader.model.EpubExportHelper
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
 import io.github.xjogger.fakekomga115.reader.model.MagnifierMode
@@ -117,6 +119,9 @@ import io.github.xjogger.fakekomga115.reader.model.SpreadCombineMode
 import io.github.xjogger.fakekomga115.reader.model.TapAction
 import io.github.xjogger.fakekomga115.reader.model.TapLayout
 import io.github.xjogger.fakekomga115.reader.model.migrateLegacyDownsampleFilter
+import io.github.xjogger.fakekomga115.reader.model.readEinkDarkModePref
+import io.github.xjogger.fakekomga115.reader.model.readEinkOffloadConfigPref
+import io.github.xjogger.fakekomga115.reader.model.writeEinkOffloadConfigPref
 import io.github.xjogger.fakekomga115.reader.ui.ChapterNavigator
 import io.github.xjogger.fakekomga115.reader.ui.EinkRefreshHelper
 import io.github.xjogger.fakekomga115.reader.ui.EpubUnsupportedUiState
@@ -155,6 +160,7 @@ import io.github.xjogger.fakekomga115.reader.ui.readerStatusBarInsets
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionAppearance
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionInfo
 import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
+import io.github.xjogger.fakekomga115.reader.viewer.EinkOffloadViewerSpec
 import io.github.xjogger.fakekomga115.reader.viewer.FreeLoupeGestureHost
 import io.github.xjogger.fakekomga115.reader.viewer.FreeLoupeGestureListener
 import io.github.xjogger.fakekomga115.reader.viewer.LongPressPageTarget
@@ -279,6 +285,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var seriesTitle by mutableStateOf("")
     private var incognito = false
     private var einkMode = false
+    private var einkDarkMode by mutableStateOf(false)
+    private var offloadCapabilities by mutableStateOf<EinkOffloadCapabilities?>(null)
+    private var offloadCapabilitiesJob: Job? = null
     private var appliedEinkSystemBarsHidden: Boolean? = null
     private val pageKeys = mutableSetOf<Int>()
     private var book by mutableStateOf<ReaderBook?>(null)
@@ -404,6 +413,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             return
         }
         einkMode = BuildConfig.IS_EINK_EDITION || intent.getBooleanExtra("einkMode", false)
+        einkDarkMode = if (einkMode) runCatching { readEinkDarkModePref(this) }.getOrDefault(false) else false
         api = ReaderApi(session, AppBootstrapPrefs(this).deviceId())
         ReaderPreferences.cachedIdentity(session)?.let { cached ->
             api.seedIdentity(cached.userId, cached.isAdmin, cached.rolesKnown)
@@ -431,6 +441,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         } catch (_: IOException) {
             showError("无法创建临时图片缓存。")
             return
+        }
+        if (einkMode) {
+            fetchEinkOffloadCapabilitiesAsync()
         }
         val bubbleBudget = BubbleRuntimeBudget.fromContext(this, einkMode)
         val appContext = applicationContext
@@ -818,6 +831,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                         einkMode = einkMode,
                         tier = bubbleCoordinator?.budget?.tier,
                     ),
+                    einkOffloadCapabilities = if (einkMode) offloadCapabilities else null,
+                    onEinkOffloadChange = if (einkMode) { updated -> updateEinkOffload(updated, perSeries) } else null,
+                    onClearSeriesEinkOffload = if (einkMode) ::clearSeriesEinkOffload else null,
+                    hasEinkOffloadOverride = einkMode && preferences.hasSeriesEinkOffloadOverride(),
                 )
                 null -> Unit
             }
@@ -1064,12 +1081,44 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             readingDirectionLock = series.readingDirectionLock,
         )
 
-        val preferences = NativeReaderSettings(api, seriesId, einkMode)
+        val preferences = NativeReaderSettings(
+            api = api,
+            seriesId = seriesId,
+            einkMode = einkMode,
+            localEinkOffloadFallback = if (einkMode) readEinkOffloadConfigPref(this) else null,
+        )
         if (rawSettings != null) {
             preferences.loadFrom(rawSettings)
+            if (einkMode) {
+                writeEinkOffloadConfigPref(this, preferences.snapshot(perSeriesView = false).einkOffload)
+            }
         }
         settings = preferences
         refreshSettings()
+    }
+
+    private fun fetchEinkOffloadCapabilitiesAsync() {
+        if (!einkMode || closing || offloadCapabilitiesJob?.isActive == true) return
+        offloadCapabilitiesJob = readerScope.launch {
+            val caps = try {
+                api.fetchEinkOffloadCapabilities()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                null
+            }
+            if (closing || isDestroyed || !api.session.current()) return@launch
+            if (offloadCapabilities != caps) {
+                offloadCapabilities = caps
+                if (status == null && book != null) {
+                    applyAppearance()
+                    renderViewer()
+                    if (resumed && ready && selectedPage == page) {
+                        prefetchNext()
+                    }
+                }
+            }
+        }
     }
 
     private fun inspectWebtoon() {
@@ -1167,6 +1216,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val effects = displayEffects ?: snapshot
         val effectiveFilter = resolveEffectiveMangaFilter(effects.mangaFilter, einkMode, compareOriginal)
         val activeSpatial = effectiveFilter.spatialSpec()
+        val activeOffload = EinkOffloadViewerSpec.fromReaderConfig(
+            einkMode = einkMode,
+            config = effects,
+            capabilities = offloadCapabilities,
+            compareOriginal = compareOriginal,
+        )
         val spec = ViewerSpec(
             effectiveMode = mode,
             downsampleFilter = snapshot.downsampleFilter,
@@ -1191,20 +1246,29 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             einkMode = einkMode,
             alwaysShowChapterTransition = snapshot.alwaysShowChapterTransition,
             autoBackground = !einkMode && snapshot.background == ReaderBackground.AUTO,
+            einkOffload = activeOffload,
         )
         val previousSpec = viewerSpec
         val sameStructuralSpec = previousSpec != null && previousSpec.copy(
             downsampleFilter = spec.downsampleFilter,
             spatialFilter = spec.spatialFilter,
             colorLut = spec.colorLut,
+            einkOffload = spec.einkOffload,
         ) == spec
         if (!force && sameStructuralSpec) {
             val spatialChanged = previousSpec.effectiveSpatialFilter() != spec.effectiveSpatialFilter()
             val colorChanged = previousSpec.colorLut?.signature != spec.colorLut?.signature
+            val offloadChanged = previousSpec.einkOffload != spec.einkOffload
             if (spatialChanged || colorChanged) {
                 viewer?.updateFilterPipeline(spec.effectiveSpatialFilter(), spec.colorLut)
             }
+            if (offloadChanged) {
+                viewer?.updateEinkOffload(spec.einkOffload)
+            }
             viewerSpec = spec
+            if (offloadChanged && resumed && ready && selectedPage == page) {
+                prefetchNext()
+            }
             return
         }
         if (force || previousSpec != spec) {
@@ -1291,8 +1355,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     private fun prefetchNext() {
         val current = book ?: return
+        val activeViewer = viewer
         prefetch?.cancel()
-        val upcoming = selectPrefetchPages(pages, page, viewer?.adjacentPreloadedPages.orEmpty())
+        val upcoming = selectPrefetchPages(pages, page, activeViewer?.adjacentPreloadedPages.orEmpty())
         if (upcoming.isEmpty()) {
             prefetch = null
             return
@@ -1300,7 +1365,18 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         prefetch = readerScope.launch {
             for (entry in upcoming) {
                 try {
-                    store.prefetch(current, entry)
+                    val offloadReqs = if (einkMode) {
+                        activeViewer?.offloadRequestsForPrefetch(entry).orEmpty()
+                    } else {
+                        emptyList()
+                    }
+                    if (offloadReqs.isNotEmpty()) {
+                        for (req in offloadReqs) {
+                            store.prefetchWithOffload(current, entry, req)
+                        }
+                    } else {
+                        store.prefetch(current, entry)
+                    }
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (_: Exception) {
@@ -2207,6 +2283,24 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         refreshSettings()
     }
 
+    private fun updateEinkOffload(updated: EinkOffloadConfig, useSeries: Boolean) {
+        if (!einkMode || closing || !api.session.current()) return
+        val clean = updated.sanitize()
+        if (useSeries) {
+            settings?.updateSeriesEinkOffload(clean, ::settingsSyncError)
+        } else {
+            settings?.updateGlobalEinkOffload(clean, ::settingsSyncError)
+            writeEinkOffloadConfigPref(this, clean)
+        }
+        refreshSettings()
+    }
+
+    private fun clearSeriesEinkOffload() {
+        if (!einkMode || closing || !api.session.current()) return
+        settings?.clearSeriesEinkOffload(::settingsSyncError)
+        refreshSettings()
+    }
+
     private fun handleBubbleBackdropLongPress(x: Float, y: Float) {
         val bubbleCtrl = bubbleController ?: return
         if (!bubbleCtrl.isOpen) return
@@ -2614,11 +2708,24 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private fun applyAppearance(configuration: Configuration = resources.configuration) {
         if (!::root.isInitialized || closing) return
         val snapshot = config
-        val background = if (einkMode) AndroidColor.WHITE else snapshot?.background?.let {
-            if (it == ReaderBackground.AUTO) detectedBackground ?: it.fallbackColor(configuration)
-            else it.fallbackColor(configuration)
-        } ?: AndroidColor.BLACK
+        val isEinkDark = einkMode && runCatching { readEinkDarkModePref(this) }.getOrDefault(false)
+        einkDarkMode = isEinkDark
+        val background = if (einkMode) {
+            if (isEinkDark) AndroidColor.BLACK else AndroidColor.WHITE
+        } else {
+            snapshot?.background?.let {
+                if (it == ReaderBackground.AUTO) detectedBackground ?: it.fallbackColor(configuration)
+                else it.fallbackColor(configuration)
+            } ?: AndroidColor.BLACK
+        }
         root.setBackgroundColor(background)
+        if (einkMode) {
+            @Suppress("DEPRECATION")
+            window.statusBarColor = background
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = background
+            window.decorView.setBackgroundColor(background)
+        }
 
         val effects = displayEffects
         val effectiveFilter = resolveEffectiveMangaFilter(effects?.mangaFilter, einkMode, compareOriginal)
@@ -2626,10 +2733,16 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val inverted = effects?.invertedColors == true
         val hasColorEffect = effectiveFilter.hasActiveColorFilter() || grayscale || inverted
         val colorSig = PrecomputedColorLut.colorSignature(effectiveFilter, grayscale, inverted)
+        val offloadActive = EinkOffloadViewerSpec.fromReaderConfig(
+            einkMode = einkMode,
+            config = effects ?: snapshot,
+            capabilities = offloadCapabilities,
+            compareOriginal = compareOriginal,
+        ) != null
 
         var agslApplied = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (!hasColorEffect) {
+            if (!hasColorEffect || offloadActive) {
                 if (activeAgslActive || activeViewportAgslSignature != null) {
                     runCatching {
                         MangaAgslColorEffect.applyToViewport(viewport, ReaderMangaFilter.DEFAULT, false, false)
@@ -2726,7 +2839,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
         val insets = WindowCompat.getInsetsController(window, root)
         insets.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        val darkIcons = einkMode || if (chromeVisible) {
+        val darkIcons = if (einkMode) {
+            !isEinkDark
+        } else if (chromeVisible) {
             (configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES
         } else {
             ColorUtils.calculateLuminance(background) > 0.5
@@ -2875,6 +2990,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         pageActionsTarget = null
         pageJumpOpen = false
         opening?.cancel()
+        offloadCapabilitiesJob?.cancel()
         cancelPageBackground()
         neighbors?.cancel()
         changingVolume?.cancel()
@@ -2948,6 +3064,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         bubbleGestureJob = null
         bubbleOutlinesJob?.cancel()
         bubbleOutlinesJob = null
+        offloadCapabilitiesJob?.cancel()
+        offloadCapabilitiesJob = null
         bubbleController?.close()
         bubbleController = null
         bubbleCoordinator = null

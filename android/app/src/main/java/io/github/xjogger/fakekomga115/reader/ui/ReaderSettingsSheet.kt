@@ -75,6 +75,8 @@ import io.github.xjogger.fakekomga115.reader.model.BubbleDisplayStyle
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
 import io.github.xjogger.fakekomga115.reader.model.EinkDefaultFlashInterval
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
 import io.github.xjogger.fakekomga115.reader.model.MagnifierMode
 import io.github.xjogger.fakekomga115.reader.model.MangaFilterPresetId
@@ -182,12 +184,17 @@ internal fun ReaderSettingsSheet(
     onClearSeriesBubbleConfig: (() -> Unit)? = null,
     hasBubbleOverride: Boolean = false,
     bubbleUnavailableReason: String? = null,
+    einkOffloadCapabilities: EinkOffloadCapabilities? = null,
+    onEinkOffloadChange: ((EinkOffloadConfig) -> Unit)? = null,
+    onClearSeriesEinkOffload: (() -> Unit)? = null,
+    hasEinkOffloadOverride: Boolean = false,
 ) {
     val einkMode = LocalReaderEinkMode.current
     val colorPreview = selectedTab == ReaderColorTab
-    val scrim = if (colorPreview) Color.Transparent else Color.Black.copy(alpha = 0.48f)
+    val scrim = if (colorPreview || einkMode) Color.Transparent else Color.Black.copy(alpha = 0.48f)
     var sliderDragging by remember(selectedTab) { mutableStateOf(false) }
     var comparingOriginal by remember(selectedTab) { mutableStateOf(false) }
+    var offloadAdvancedExpanded by remember(selectedTab, controls.perSeries) { mutableStateOf(false) }
 
     DisposableEffect(selectedTab) {
         onDispose {
@@ -200,6 +207,17 @@ internal fun ReaderSettingsSheet(
         when (selectedTab) {
             0 -> readingModePage(config, effectiveMode, fallbackMode, controls)
             1 -> {
+                if (einkMode && onEinkOffloadChange != null) {
+                    items += einkOffloadSettingBlocks(
+                        config = config.einkOffload,
+                        capabilities = einkOffloadCapabilities,
+                        advancedExpanded = offloadAdvancedExpanded,
+                        onToggleAdvancedExpanded = { offloadAdvancedExpanded = !offloadAdvancedExpanded },
+                        onConfigChange = onEinkOffloadChange,
+                        hasSeriesOverride = controls.perSeries && hasEinkOffloadOverride,
+                        onClearSeriesOverride = onClearSeriesEinkOffload,
+                    )
+                }
                 if (showLowBandwidth) {
                     lowBandwidthBlocks(lowBandwidthState, savingLowBandwidth, onLowBandwidthChange)
                 }
@@ -289,6 +307,7 @@ private fun ReaderSettingsTabs(
 ) {
     val labels = listOf("阅读模式", "常规", "色彩滤镜")
     if (LocalReaderEinkMode.current) {
+        val colors = MaterialTheme.colorScheme
         Row(
             Modifier.fillMaxWidth().padding(horizontal = if (onDismiss == null) 16.dp else 8.dp),
             horizontalArrangement = Arrangement.spacedBy(if (onDismiss == null) 0.dp else 4.dp),
@@ -300,14 +319,14 @@ private fun ReaderSettingsTabs(
                     val weight = if (onDismiss == null) 1f else label.length + 1f
                     Box(
                         Modifier.weight(weight).heightIn(min = 32.dp)
-                            .background(if (selected) Color.Black else Color.White)
-                            .border(1.dp, Color.Black)
+                            .background(if (selected) colors.primary else colors.surface)
+                            .border(1.dp, colors.outline)
                             .selectable(selected = selected, role = Role.Tab, onClick = { onTabChange(index) })
                             .padding(4.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            label, color = if (selected) Color.White else Color.Black,
+                            label, color = if (selected) colors.onPrimary else colors.onSurface,
                             style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
                         )
                     }
@@ -1925,11 +1944,12 @@ private fun ToggleSetting(title: String, field: String, checked: Boolean, contro
 @Composable
 private fun SettingSwitch(checked: Boolean, enabled: Boolean = true) {
     if (LocalReaderEinkMode.current) {
+        val colors = MaterialTheme.colorScheme
         Text(
             if (checked) "开" else "关",
-            Modifier.background(if (checked) Color.Black else Color.White).border(1.dp, Color.Black)
+            Modifier.background(if (checked) colors.primary else colors.surface).border(1.dp, colors.outline)
                 .clearAndSetSemantics {}.padding(horizontal = 12.dp, vertical = 4.dp),
-            color = if (checked) Color.White else Color.Black,
+            color = if (checked) colors.onPrimary else colors.onSurface,
         )
     } else {
         Switch(checked = checked, onCheckedChange = null, enabled = enabled)

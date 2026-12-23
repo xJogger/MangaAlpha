@@ -7,6 +7,7 @@ package io.github.xjogger.fakekomga115.reader.viewer
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -33,11 +34,17 @@ import androidx.viewpager2.widget.ViewPager2
 import com.davemorrissey.labs.subscaleview.ImageRotation
 import com.davemorrissey.labs.subscaleview.ImageSource
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
+import io.github.xjogger.fakekomga115.reader.data.OpenedPageStream
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
+import io.github.xjogger.fakekomga115.reader.data.pageImageRegion
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadAppliedOps
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadPart
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadRequest
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.model.ScaleType
 import io.github.xjogger.fakekomga115.reader.model.SpatialFilterSpec
@@ -57,6 +64,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tachiyomi.decoder.ImageDecoder
+import java.io.Closeable
+import java.io.FileInputStream
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
@@ -164,6 +174,7 @@ internal class PagerViewer(
     )
     private var spatialSpec: SpatialFilterSpec = spec.effectiveSpatialFilter()
     private var colorLut: PrecomputedColorLut? = spec.colorLut?.takeUnless { it.isIdentity }
+    private var einkOffload: EinkOffloadViewerSpec? = if (spec.einkMode) spec.einkOffload?.takeIf { it.isActive } else null
     private val pager = ViewPager2(context)
     private val recycler = pager.getChildAt(0) as RecyclerView
     private var spreads = readerSpreads(pages, spec)
@@ -504,6 +515,77 @@ internal class PagerViewer(
         }
     }
 
+    override fun updateEinkOffload(offload: EinkOffloadViewerSpec?) {
+        val nextOffload = if (spec.einkMode) offload?.takeIf { it.isActive } else null
+        if (einkOffload == nextOffload) return
+        einkOffload = nextOffload
+        for (index in 0 until recycler.childCount) {
+            val holder = recycler.getChildViewHolder(recycler.getChildAt(index)) as? PageHolder ?: continue
+            holder.reloadForOffloadChange()
+        }
+    }
+
+    override fun offloadRequestsForPrefetch(page: ReaderPage): List<EinkOffloadRequest> {
+        if (!spec.einkMode || einkOffload == null) return emptyList()
+        val matchingSpreads = spreads.filter { page.number in it.start..it.end }
+        if (matchingSpreads.isEmpty()) {
+            val req = buildOffloadRequest(
+                half = PageHalf.FULL,
+                rotate = requestedRotationFor(page.size),
+                spreadPageCount = 1,
+            )
+            return listOfNotNull(req)
+        }
+        return matchingSpreads.mapNotNull { spread ->
+            val half = if (spread.start == spread.end) spread.half else PageHalf.FULL
+            val spreadCount = (spread.end - spread.start + 1).coerceAtLeast(1)
+            buildOffloadRequest(
+                half = half,
+                rotate = requestedRotationFor(page.size),
+                spreadPageCount = spreadCount,
+            )
+        }
+    }
+
+    private fun requestedRotationFor(size: PageSize?): Int {
+        val rotate = spec.dualPageRotateToFit && !spec.dualPageSplit && size?.wide == true
+        return when {
+            !rotate -> 0
+            spec.dualPageRotateToFitInvert -> 270
+            else -> 90
+        }
+    }
+
+    private fun offloadViewportSize(spreadPageCount: Int): Pair<Int, Int> {
+        val dm = view.resources.displayMetrics
+        val rawW = if (pager.width > 0) pager.width else dm.widthPixels.coerceAtLeast(EinkOffloadCapabilities.MIN_EDGE)
+        val rawH = if (pager.height > 0) pager.height else dm.heightPixels.coerceAtLeast(EinkOffloadCapabilities.MIN_EDGE)
+        val effW = if (spreadPageCount >= 2) {
+            (rawW / spreadPageCount).coerceAtLeast(EinkOffloadCapabilities.MIN_EDGE)
+        } else {
+            rawW
+        }
+        return effW to rawH
+    }
+
+    private fun buildOffloadRequest(
+        half: PageHalf,
+        rotate: Int,
+        spreadPageCount: Int,
+    ): EinkOffloadRequest? {
+        if (!spec.einkMode) return null
+        val activeOffload = einkOffload ?: return null
+        val (vpW, vpH) = offloadViewportSize(spreadPageCount)
+        return activeOffload.buildRequest(
+            viewportWidth = vpW,
+            viewportHeight = vpH,
+            cropBorders = spec.cropBorders,
+            part = EinkOffloadPart.fromPageHalf(half),
+            rotate = rotate,
+            fit = scaleTypeToOffloadFit(spec.scaleType),
+        )
+    }
+
     override fun setFreeLoupeGesture(enabled: Boolean, listener: FreeLoupeGestureListener?) {
         val allow = enabled && !spec.einkMode && !closed
         freeLoupeListener = if (allow) listener else null
@@ -786,30 +868,82 @@ internal class PagerViewer(
 
                     physicalPages.forEachIndexed { index, page ->
                         val image = TiledPage(container.context, page)
-                        image.pageHalf = if (value.start == value.end) value.half else PageHalf.FULL
+                        val half = if (value.start == value.end) value.half else PageHalf.FULL
+                        image.pageHalf = half
                         image.setActiveForBase(!closed && bindingAdapterPosition == pager.currentItem)
                         images.add(image)
                         row.addView(image, LinearLayout.LayoutParams(0, -1, 1f))
                         sizeSpread()
-                        val region = if (value.half == PageHalf.FULL) null else {
-                            store.splitRegion(book, page, value.half, spec.cropBorders)
+                        val requestedRotation = requestedRotationFor(sizes[index])
+                        val offloadRequest = buildOffloadRequest(
+                            half = half,
+                            rotate = requestedRotation,
+                            spreadPageCount = physicalPages.size,
+                        )
+                        val opened: OpenedPageStream? = if (offloadRequest != null) {
+                            store.openWithOffload(book, page, offloadRequest)
+                        } else {
+                            null
                         }
-                        val rotate = spec.dualPageRotateToFit && !spec.dualPageSplit && sizes[index]?.wide == true
-                        image.show(store.open(book, page), region, rotate, onSize = { size ->
-                            if (aspectRatios.size == 2) {
-                                aspectRatios[index] = 1f / size.ratio
-                                sizeSpread()
+                        var pageStream: InputStream? = opened?.stream
+                        var pageCloseable: Closeable? = opened
+                        var streamOwnedByImage = false
+                        try {
+                            val appliedOps = opened?.offloadMeta?.appliedOps ?: EinkOffloadAppliedOps.NONE
+                            val localOps = resolveLocalPipelineAfterOffload(
+                                requestedCropBorders = spec.cropBorders,
+                                requestedHalf = half,
+                                requestedRotationDegrees = requestedRotation,
+                                requestedSpatialFilter = spatialSpec,
+                                requestedColorLut = colorLut,
+                                appliedOps = appliedOps,
+                            )
+                            val region = when {
+                                localOps.splitHalf == PageHalf.FULL -> null
+                                opened != null -> withContext(tileDecodes) {
+                                    computeSplitRegionFromFileStream(opened.stream, localOps.splitHalf, localOps.cropBorders)
+                                }
+                                else -> store.splitRegion(book, page, localOps.splitHalf, localOps.cropBorders)
                             }
-                        }, onLoaded = {
-                            pendingPages.remove(page)
-                            updateLoading()
-                            readyCount++
-                            if (readyCount == physicalPages.size && failure == null) {
-                                loading.visibility = View.GONE
-                                ready = true
-                                publishPosition()
+                            if (pageStream == null) {
+                                val regular = store.open(book, page)
+                                pageStream = regular
+                                pageCloseable = regular
                             }
-                        }, onError = { fail(it, page) })
+                            val input = checkNotNull(pageStream)
+                            val closeable = checkNotNull(pageCloseable)
+                            streamOwnedByImage = true
+                            image.show(
+                                input = input,
+                                closeable = closeable,
+                                region = region,
+                                rotationDegrees = localOps.rotationDegrees,
+                                cropBorders = localOps.cropBorders,
+                                appliedOps = appliedOps,
+                                onSize = { size ->
+                                    if (aspectRatios.size == 2) {
+                                        aspectRatios[index] = 1f / size.ratio
+                                        sizeSpread()
+                                    }
+                                },
+                                onLoaded = {
+                                    pendingPages.remove(page)
+                                    updateLoading()
+                                    readyCount++
+                                    if (readyCount == physicalPages.size && failure == null) {
+                                        loading.visibility = View.GONE
+                                        ready = true
+                                        publishPosition()
+                                    }
+                                },
+                                onError = { fail(it, page) },
+                            )
+                        } catch (error: Throwable) {
+                            if (!streamOwnedByImage) {
+                                runCatching { pageCloseable?.close() }
+                            }
+                            throw error
+                        }
                     }
                     if (spec.autoBackground) {
                         edgeColor = try {
@@ -850,6 +984,12 @@ internal class PagerViewer(
         fun refreshResampling() = images.forEach { it.scheduleBase(resetFallback = true) }
 
         fun refreshColor() = images.forEach { it.refreshColor() }
+
+        fun reloadForOffloadChange() {
+            if (spread == null || closed) return
+            release()
+            if (container.isAttachedToWindow) load()
+        }
 
         fun hitTestBubblePage(viewportX: Float, viewportY: Float): ViewerBubblePageHit? {
             for (tile in images) {
@@ -997,6 +1137,8 @@ internal class PagerViewer(
         private var sourceSize: PageSize? = null
         private var sourceRegion: Rect? = null
         private var rotation = 0
+        private var localCropBorders = spec.cropBorders
+        private var appliedOps: EinkOffloadAppliedOps = EinkOffloadAppliedOps.NONE
         private val baseRect = RectF()
         private val origin = PointF()
         private val basePaint = Paint()
@@ -1006,15 +1148,27 @@ internal class PagerViewer(
         private var colorEpoch = 0
         private var decoderInstalled = false
 
+        private fun effectiveColorLut(): PrecomputedColorLut? =
+            if (appliedOps.skipLocalColorAndAntiMoire) null else colorLut
+
+        private fun effectiveSpatialSpec(): SpatialFilterSpec =
+            if (appliedOps.skipLocalColorAndAntiMoire || appliedOps.skipLocalScaleAndDither) {
+                SpatialFilterSpec.DISABLED
+            } else {
+                spatialSpec
+            }
+
         private val image = object : SubsamplingScaleImageView(context) {
             override fun onDraw(canvas: Canvas) {
-                if (colorLut != null && !decoderInstalled) {
-                    if (ColorFilteredRegionDecoder.installOn(this) { colorLut }) {
+                val activeLut = effectiveColorLut()
+                if (activeLut != null && !decoderInstalled) {
+                    if (ColorFilteredRegionDecoder.installOn(this) { effectiveColorLut() }) {
                         decoderInstalled = true
                     }
                 }
+                val activeSpatial = effectiveSpatialSpec()
                 if (presentation?.waiting == true) {
-                    if (!spatialSpec.enabled || (isReady && scale > minScale * 1.03f)) {
+                    if (!activeSpatial.enabled || (isReady && scale > minScale * 1.03f)) {
                         if (isReady) fallbackNativeFromDraw()
                     } else {
                         // SSIV initializes tiles and dispatches onReady from onDraw.
@@ -1030,7 +1184,7 @@ internal class PagerViewer(
                         return
                     }
                 }
-                val displayRetained = if (colorLut != null) coloredBase else spatialBase
+                val displayRetained = if (activeLut != null) coloredBase else spatialBase
                 if (displayRetained == null || !isReady || scale > minScale * 1.03f) {
                     super.onDraw(canvas)
                     if (displayRetained != null && isReady && scale <= minScale * 1.03f) invalidate()
@@ -1042,7 +1196,7 @@ internal class PagerViewer(
                     val layer = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
                     try {
                         super.onDraw(canvas)
-                        val activeDisplay = if (colorLut != null) coloredBase else spatialBase
+                        val activeDisplay = if (effectiveColorLut() != null) coloredBase else spatialBase
                         if (activeDisplay !== displayRetained || scale > minScale * 1.03f) return@withBitmap true
                         sourceToViewCoord(0f, 0f, origin) ?: return@withBitmap true
                         val x = left + translationX + (1f - scaleX) * pivotX
@@ -1067,6 +1221,7 @@ internal class PagerViewer(
         }
         private val remaining = RectF()
         private var stream: InputStream? = null
+        private var closeableStream: Closeable? = null
         private var downX = 0f
         private var downY = 0f
         private var multitouch = false
@@ -1077,17 +1232,28 @@ internal class PagerViewer(
         }
 
         fun show(
-            input: InputStream, region: Rect?, rotate: Boolean, onSize: (PageSize) -> Unit,
-            onLoaded: () -> Unit, onError: (Throwable) -> Unit,
+            input: InputStream,
+            closeable: Closeable,
+            region: Rect?,
+            rotationDegrees: Int,
+            cropBorders: Boolean,
+            appliedOps: EinkOffloadAppliedOps,
+            onSize: (PageSize) -> Unit,
+            onLoaded: () -> Unit,
+            onError: (Throwable) -> Unit,
         ) {
             stream = input
+            closeableStream = closeable
             sourceRegion = region
+            this.appliedOps = appliedOps
+            localCropBorders = cropBorders
             decoderInstalled = false
-            rotation = when {
-                !rotate -> 0
-                spec.dualPageRotateToFitInvert -> 270
-                else -> 90
+            rotation = when (((rotationDegrees % 360) + 360) % 360) {
+                90 -> 90
+                270 -> 270
+                else -> 0
             }
+            val rotated = rotation == 90 || rotation == 270
             // The tile task handles OOM itself, but decoder initialization in SSIV can escape AsyncTask.
             image.setExecutor { task ->
                 tileExecutor.execute {
@@ -1110,7 +1276,7 @@ internal class PagerViewer(
             image.setMinimumTileDpi(180)
             image.setMaxTileSize(2048)
             image.setHardwareConfig(false)
-            image.setCropBorders(spec.cropBorders && region == null)
+            image.setCropBorders(cropBorders && region == null)
             image.setPanLimit(SubsamplingScaleImageView.PAN_LIMIT_INSIDE)
             image.setMinimumScaleType(when (spec.scaleType) {
                 ScaleType.FIT_SCREEN, ScaleType.STRETCH -> SubsamplingScaleImageView.SCALE_TYPE_CENTER_INSIDE
@@ -1127,7 +1293,7 @@ internal class PagerViewer(
             image.setDoubleTapZoomStyle(SubsamplingScaleImageView.ZOOM_FOCUS_CENTER)
             image.setOnImageEventListener(object : SubsamplingScaleImageView.DefaultOnImageEventListener() {
                 override fun onReady() {
-                    val size = if (rotate) PageSize(image.sHeight, image.sWidth) else PageSize(image.sWidth, image.sHeight)
+                    val size = if (rotated) PageSize(image.sHeight, image.sWidth) else PageSize(image.sWidth, image.sHeight)
                     if (size.width <= 0 || size.height <= 0 || image.width <= 0 || image.height <= 0) return
                     sourceSize = size
                     onSize(size)
@@ -1147,10 +1313,11 @@ internal class PagerViewer(
                 }
 
                 override fun onImageLoaded() {
-                    if (presentation?.waiting == true && spatialSpec.enabled) {
+                    val activeSpatial = effectiveSpatialSpec()
+                    if (presentation?.waiting == true && activeSpatial.enabled) {
                         deferredLoaded = onLoaded
                     } else {
-                        if (!spatialSpec.enabled) presentation?.showNative()
+                        if (!activeSpatial.enabled) presentation?.showNative()
                         onLoaded()
                     }
                 }
@@ -1222,7 +1389,7 @@ internal class PagerViewer(
 
         private fun showNative() {
             pendingNativeFallback = false
-            if (spatialSpec.enabled) {
+            if (effectiveSpatialSpec().enabled) {
                 (baseRequest ?: currentTarget())?.let { abandonedRequest = it }
             } else {
                 abandonedRequest = null
@@ -1233,7 +1400,8 @@ internal class PagerViewer(
         }
 
         private fun currentTarget(): SpatialBaseRequest? {
-            if (!spatialSpec.enabled) return null
+            val activeSpatial = effectiveSpatialSpec()
+            if (!activeSpatial.enabled) return null
             val dimensions = sourceSize ?: return null
             if (!image.isReady || image.width == 0 || image.height == 0 || stream == null) return null
             val rawWidth: Int
@@ -1248,11 +1416,11 @@ internal class PagerViewer(
             }
             if (rawWidth <= 0 || rawHeight <= 0) return null
             val (clampedW, clampedH) = PageResampler.clampTargetSize(rawWidth, rawHeight, maxTargetPixels)
-            return SpatialBaseRequest(clampedW, clampedH, spatialSpec)
+            return SpatialBaseRequest(clampedW, clampedH, activeSpatial)
         }
 
         private fun syncLegacyBaseField() {
-            base = if (colorLut != null) rawColoredBitmap else rawSpatialBitmap
+            base = if (effectiveColorLut() != null) rawColoredBitmap else rawSpatialBitmap
         }
 
         private fun clearColoredBase() {
@@ -1283,9 +1451,10 @@ internal class PagerViewer(
         fun setActiveForBase(active: Boolean) {
             if (activeForBase == active) return
             activeForBase = active
+            val activeLut = effectiveColorLut()
             if (active) {
                 scheduleBase()
-                if (colorLut != null && spatialBase != null && coloredBaseSignature != colorLut?.signature) {
+                if (activeLut != null && spatialBase != null && coloredBaseSignature != activeLut.signature) {
                     scheduleColorDerive()
                 }
             } else if (presentation == null || !presentation.waiting) {
@@ -1295,9 +1464,9 @@ internal class PagerViewer(
         }
 
         fun refreshColor() {
-            val activeLut = colorLut
+            val activeLut = effectiveColorLut()
             if (activeLut != null && !decoderInstalled) {
-                if (ColorFilteredRegionDecoder.installOn(image) { colorLut }) {
+                if (ColorFilteredRegionDecoder.installOn(image) { effectiveColorLut() }) {
                     decoderInstalled = true
                 }
             }
@@ -1317,7 +1486,7 @@ internal class PagerViewer(
         }
 
         private fun scheduleColorDerive() {
-            val activeLut = colorLut ?: return
+            val activeLut = effectiveColorLut() ?: return
             val sourceSpatial = spatialBase ?: return
             if (coloredBaseSignature == activeLut.signature && coloredBase != null) return
             colorEpoch++
@@ -1334,7 +1503,7 @@ internal class PagerViewer(
                     }
                     if (colorEpoch == myColorEpoch &&
                         spatialBase === sourceSpatial &&
-                        colorLut?.signature == activeLut.signature &&
+                        effectiveColorLut()?.signature == activeLut.signature &&
                         derived != null
                     ) {
                         val nextColored = checkNotNull(derived)
@@ -1365,7 +1534,7 @@ internal class PagerViewer(
                 abandonedRequest = null
                 pendingNativeFallback = false
             }
-            if (!spatialSpec.enabled) {
+            if (!effectiveSpatialSpec().enabled) {
                 abandonedRequest = null
                 pendingNativeFallback = false
                 if (spatialBase != null || baseRequest != null || presentation?.waiting == true || deferredLoaded != null) showNative()
@@ -1404,7 +1573,8 @@ internal class PagerViewer(
             }
             val region = sourceRegion
             val angle = rotation
-            val snapshotColorLut = colorLut
+            val cropForBase = localCropBorders && region == null
+            val snapshotColorLut = effectiveColorLut()
             colorEpoch++
             val myColorEpoch = colorEpoch
             PageResampler.cancelEpoch(colorCancelBuf, myColorEpoch)
@@ -1420,7 +1590,7 @@ internal class PagerViewer(
                                 renderSpatialBase != null -> renderSpatialBase.invoke(
                                     input,
                                     region,
-                                    spec.cropBorders && region == null,
+                                    cropForBase,
                                     target.width,
                                     target.height,
                                     target.spatialSpec,
@@ -1433,7 +1603,7 @@ internal class PagerViewer(
                                 renderBase !== DEFAULT_RENDER_BASE -> renderBase(
                                     input,
                                     region,
-                                    spec.cropBorders && region == null,
+                                    cropForBase,
                                     target.width,
                                     target.height,
                                     spatialSpecToLegacyDownsample(target.spatialSpec),
@@ -1442,7 +1612,7 @@ internal class PagerViewer(
                                 else -> decodeSpatialBase(
                                     input,
                                     region,
-                                    spec.cropBorders && region == null,
+                                    cropForBase,
                                     target.width,
                                     target.height,
                                     target.spatialSpec,
@@ -1470,7 +1640,7 @@ internal class PagerViewer(
                         spatialBase = RetainedBitmap(nextSpatial)
                         rawSpatialBitmap = nextSpatial
                         spatialResult = null
-                        val currentLut = colorLut
+                        val currentLut = effectiveColorLut()
                         if (currentLut == null) {
                             syncLegacyBaseField()
                         } else if (coloredResult != null && snapshotColorLut?.signature == currentLut.signature) {
@@ -1569,8 +1739,9 @@ internal class PagerViewer(
             val clampedY = oriented.y.coerceIn(0f, size.height.toFloat())
             val viewScale = minOf(abs(image.scaleX), abs(image.scaleY))
             val contentScale = image.scale * viewScale
-            val activeDisplay = if (colorLut != null) coloredBase ?: spatialBase else spatialBase
-            val activeColored = colorLut != null && coloredBase != null
+            val activeLut = effectiveColorLut()
+            val activeDisplay = if (activeLut != null) coloredBase ?: spatialBase else spatialBase
+            val activeColored = activeLut != null && coloredBase != null
             return ViewerFreeLoupeSample(
                 viewportX = viewportX,
                 viewportY = viewportY,
@@ -1652,12 +1823,15 @@ internal class PagerViewer(
             abandonedRequest = null
             deferredLoaded = null
             decoderInstalled = false
+            appliedOps = EinkOffloadAppliedOps.NONE
+            localCropBorders = spec.cropBorders
             clearBase()
             sourceSize = null
             sourceRegion = null
             image.setOnImageEventListener(null)
             image.recycle()
-            runCatching { stream?.close() }
+            runCatching { closeableStream?.close() ?: stream?.close() }
+            closeableStream = null
             stream = null
         }
     }
@@ -1667,6 +1841,35 @@ internal class PagerViewer(
         val tileExecutor = tileDecodes.asExecutor()
         val DEFAULT_RENDER_BASE: (InputStream, Rect?, Boolean, Int, Int, DownsampleFilter, Int) -> Bitmap? =
             ::decodeResampledBase
+
+        fun computeSplitRegionFromFileStream(
+            stream: FileInputStream,
+            half: PageHalf,
+            cropBorders: Boolean,
+        ): Rect {
+            val startPos = stream.channel.position()
+            val nonClosing = object : FilterInputStream(stream) {
+                override fun close() {}
+            }
+            try {
+                if (!cropBorders) {
+                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeStream(nonClosing, null, opts)
+                    if (opts.outWidth > 0 && opts.outHeight > 0) {
+                        return half.region(opts.outWidth, opts.outHeight)
+                    }
+                    stream.channel.position(startPos)
+                }
+                val decoder = ImageDecoder.newInstance(nonClosing, false) ?: throw IOException("Unsupported image")
+                try {
+                    return pageImageRegion(decoder, half, cropBorders)
+                } finally {
+                    decoder.recycle()
+                }
+            } finally {
+                stream.channel.position(startPos)
+            }
+        }
 
         fun decodeResampledBase(
             input: InputStream,
