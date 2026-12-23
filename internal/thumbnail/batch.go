@@ -599,6 +599,13 @@ func (m *BatchManager) finish(item batchJob, run BatchRun, status string) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	errorsJSON, _ := json.Marshal(run.Errors)
 	ctx := context.Background()
+	if run.GeneratedCount > 0 {
+		if bErr := database.RetryOnBusyDefault(ctx, func() error {
+			return m.store.BumpCatalogRevision(ctx)
+		}); bErr != nil && m.logger != nil {
+			m.logger.Warn("bump catalog revision after thumbnail batch", "run", item.runID, "error", bErr)
+		}
+	}
 	err := database.RetryOnBusyDefault(ctx, func() error {
 		_, err := m.store.DB().ExecContext(ctx, `
 UPDATE thumbnail_runs SET status=?,completed_at=?,total_series=?,processed_series=?,
@@ -610,13 +617,6 @@ WHERE id=?`,
 	})
 	if err != nil && m.logger != nil {
 		m.logger.Error("finish thumbnail job", "run", item.runID, "error", err)
-	}
-	if run.GeneratedCount > 0 {
-		if bErr := database.RetryOnBusyDefault(ctx, func() error {
-			return m.store.BumpCatalogRevision(ctx)
-		}); bErr != nil && m.logger != nil {
-			m.logger.Warn("bump catalog revision after thumbnail batch", "run", item.runID, "error", bErr)
-		}
 	}
 }
 

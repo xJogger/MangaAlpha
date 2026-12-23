@@ -96,6 +96,11 @@ func (m *Manager) executeBookBatch(ctx context.Context, run *Run, options JobOpt
 			return err
 		})
 	}
+	if pageOneGenerated && run.Operation == OperationBatchComicInfo {
+		_ = database.RetryOnBusyDefault(context.Background(), func() error {
+			return m.store.BumpCatalogRevision(context.Background())
+		})
+	}
 	switch {
 	case ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, sql.ErrNoRows):
 		m.finish(*run, "canceled")
@@ -104,11 +109,6 @@ func (m *Manager) executeBookBatch(ctx context.Context, run *Run, options JobOpt
 		m.finish(*run, "failed")
 	default:
 		m.finishWithCounts(*run)
-	}
-	if pageOneGenerated && run.Operation == OperationBatchComicInfo {
-		_ = database.RetryOnBusyDefault(context.Background(), func() error {
-			return m.store.BumpCatalogRevision(context.Background())
-		})
 	}
 }
 
