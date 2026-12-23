@@ -31,6 +31,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileNotFoundException
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.UUID
@@ -66,9 +67,25 @@ internal data class PageCacheKey(
 internal class OpenedPageStream(
     val stream: FileInputStream,
     val offloadMeta: EinkOffloadResponseMeta = EinkOffloadResponseMeta.NONE,
+    private val duplicator: (() -> OpenedPageStream?)? = null,
     private val onClose: (() -> Unit)? = null,
 ) : java.io.Closeable {
+    private val closed = AtomicBoolean(false)
+
+    val isClosed: Boolean
+        get() = closed.get()
+
+    /**
+     * Opens an independent [FileInputStream] backed by the same local cached or transient fallback
+     * file while keeping [ReaderPageStore]'s reference count intact (zero extra HTTP requests).
+     */
+    fun duplicate(): OpenedPageStream? {
+        if (closed.get()) return null
+        return duplicator?.invoke()
+    }
+
     override fun close() {
+        if (!closed.compareAndSet(false, true)) return
         try {
             stream.close()
         } finally {
@@ -295,11 +312,15 @@ internal class ReaderPageStore private constructor(
         openFile(book, page, background = true).close()
     }
 
-    suspend fun detectWebtoon(book: ReaderBook, pages: List<ReaderPage>): Boolean {
+    suspend fun detectWebtoon(
+        book: ReaderBook,
+        pages: List<ReaderPage>,
+        offloadRequestForPage: ((ReaderPage) -> EinkOffloadRequest?)? = null,
+    ): Boolean {
         var tallPages = 0
         for (page in pages.take(5)) {
             val ratio = try {
-                probeSize(book, page)?.ratio
+                probeSize(book, page, offloadRequestForPage?.invoke(page))?.ratio
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
@@ -317,8 +338,22 @@ internal class ReaderPageStore private constructor(
         return false
     }
 
-    private suspend fun probeSize(book: ReaderBook, page: ReaderPage): PageSize? =
-        page.size ?: withPageStream(book, page, background = true, consume = ::imageBounds)
+    private suspend fun probeSize(
+        book: ReaderBook,
+        page: ReaderPage,
+        offloadRequest: EinkOffloadRequest? = null,
+    ): PageSize? {
+        page.size?.let { return it }
+        if (offloadRequest != null && fetchOffloadPage != null) {
+            return openWithOffload(book, page, offloadRequest, background = true).use { opened ->
+                opened.offloadMeta.origSize?.also { page.size = it }
+                    ?: withContext(backgroundDecodes) {
+                        resolvePageSizeFromStream(page, opened.stream, opened.offloadMeta)
+                    }
+            }
+        }
+        return withPageStream(book, page, background = true, consume = ::imageBounds)
+    }
 
     suspend fun evict(book: ReaderBook, page: ReaderPage) {
         withContext(Dispatchers.IO) {
@@ -355,21 +390,81 @@ internal class ReaderPageStore private constructor(
         }
     }
 
-    suspend fun size(book: ReaderBook, page: ReaderPage, background: Boolean = false): PageSize =
+    suspend fun size(
+        book: ReaderBook,
+        page: ReaderPage,
+        background: Boolean = false,
+        offloadRequest: EinkOffloadRequest? = null,
+    ): PageSize =
         page.inspectLock.withLock {
             page.size?.let { return it }
-            val size = withPageStream(book, page, background = background, consume = ::imageBounds)
-                ?: withPageStream(book, page, background = background) { stream ->
-                    val decoder = ImageDecoder.newInstance(stream) ?: throw IOException("Unsupported image")
+            val size = if (offloadRequest != null && fetchOffloadPage != null) {
+                openWithOffload(book, page, offloadRequest, background = background).use { opened ->
+                    opened.offloadMeta.origSize?.also { page.size = it }
+                        ?: withContext(if (background) backgroundDecodes else visibleDecodes) {
+                            resolvePageSizeFromStream(page, opened.stream, opened.offloadMeta)
+                        }
+                } ?: throw IOException("Unsupported image")
+            } else {
+                withPageStream(book, page, background = background, consume = ::imageBounds)
+                    ?: withPageStream(book, page, background = background) { stream ->
+                        val decoder = ImageDecoder.newInstance(stream) ?: throw IOException("Unsupported image")
+                        try {
+                            if (decoder.width <= 0 || decoder.height <= 0) throw IOException("Invalid image dimensions")
+                            PageSize(decoder.width, decoder.height)
+                        } finally {
+                            decoder.recycle()
+                        }
+                    }
+            }
+            size.also { page.size = it }
+        }
+
+    /**
+     * Resolves and backfills [ReaderPage.size] from `X-MA-Orig-Size` or, if absent (such as
+     * `X-MA-Offload-Fallback: 1`), decodes bounds from the already-open [FileInputStream] and
+     * rewinds `channel.position(startPos)` with zero extra HTTP requests.
+     */
+    internal fun resolvePageSizeFromStream(
+        page: ReaderPage,
+        stream: FileInputStream,
+        meta: EinkOffloadResponseMeta,
+    ): PageSize? {
+        page.size?.let { return it }
+        meta.origSize?.let {
+            page.size = it
+            return it
+        }
+        val startPos = stream.channel.position()
+        val nonClosing = object : FilterInputStream(stream) {
+            override fun close() {}
+        }
+        val decoded = try {
+            imageBounds(nonClosing) ?: run {
+                stream.channel.position(startPos)
+                val decoder = try {
+                    ImageDecoder.newInstance(nonClosing, false)
+                } catch (_: LinkageError) {
+                    null
+                }
+                if (decoder != null) {
                     try {
-                        if (decoder.width <= 0 || decoder.height <= 0) throw IOException("Invalid image dimensions")
-                        PageSize(decoder.width, decoder.height)
+                        if (decoder.width > 0 && decoder.height > 0) PageSize(decoder.width, decoder.height) else null
                     } finally {
                         decoder.recycle()
                     }
+                } else {
+                    null
                 }
-            size.also { page.size = it }
+            }
+        } finally {
+            stream.channel.position(startPos)
         }
+        if (decoded != null) {
+            page.size = decoded
+        }
+        return decoded
+    }
 
     private fun imageBounds(stream: InputStream): PageSize? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -677,17 +772,7 @@ internal class ReaderPageStore private constructor(
                             consumedUncached = true
                             uncached.pendingOpens = (uncached.pendingOpens - 1).coerceAtLeast(0)
                             try {
-                                checkOpen()
-                                val fis = uncached.file.inputStream()
-                                uncached.openStreams++
-                                OpenedPageStream(fis, uncached.meta) {
-                                    synchronized(files) {
-                                        uncached.openStreams = (uncached.openStreams - 1).coerceAtLeast(0)
-                                        if (uncached.pendingOpens == 0 && uncached.openStreams == 0) {
-                                            uncached.file.delete()
-                                        }
-                                    }
-                                }
+                                openUncachedStreamLocked(uncached)
                             } catch (err: Throwable) {
                                 if (uncached.pendingOpens == 0 && uncached.openStreams == 0) {
                                     uncached.file.delete()
@@ -769,12 +854,71 @@ internal class ReaderPageStore private constructor(
     private fun cachedOpenedStreamLocked(key: PageCacheKey): OpenedPageStream? {
         val entry = files[key] ?: return null
         return try {
-            OpenedPageStream(entry.file.inputStream(), entry.offloadMeta ?: EinkOffloadResponseMeta.NONE)
+            openCachedEntryStreamLocked(entry)
         } catch (_: FileNotFoundException) {
             bytes -= entry.bytes
             files.remove(key)
             null
         }
+    }
+
+    private fun openCachedEntryStreamLocked(entry: Cached): OpenedPageStream {
+        val fis = entry.file.inputStream()
+        val meta = entry.offloadMeta ?: EinkOffloadResponseMeta.NONE
+        var streamRef: OpenedPageStream? = null
+        val opened = OpenedPageStream(
+            stream = fis,
+            offloadMeta = meta,
+            duplicator = {
+                synchronized(files) {
+                    if (closed || !sessionCurrent() || streamRef?.isClosed != false) {
+                        null
+                    } else {
+                        try {
+                            openCachedEntryStreamLocked(entry)
+                        } catch (_: IOException) {
+                            null
+                        }
+                    }
+                }
+            },
+        )
+        streamRef = opened
+        return opened
+    }
+
+    private fun openUncachedStreamLocked(uncached: UncachedDelivery): OpenedPageStream {
+        checkOpen()
+        val fis = uncached.file.inputStream()
+        uncached.openStreams++
+        var streamRef: OpenedPageStream? = null
+        val opened = OpenedPageStream(
+            stream = fis,
+            offloadMeta = uncached.meta,
+            duplicator = {
+                synchronized(files) {
+                    if (closed || !sessionCurrent() || streamRef?.isClosed != false || uncached.openStreams <= 0) {
+                        null
+                    } else {
+                        try {
+                            openUncachedStreamLocked(uncached)
+                        } catch (_: IOException) {
+                            null
+                        }
+                    }
+                }
+            },
+            onClose = {
+                synchronized(files) {
+                    uncached.openStreams = (uncached.openStreams - 1).coerceAtLeast(0)
+                    if (uncached.pendingOpens == 0 && uncached.openStreams == 0) {
+                        uncached.file.delete()
+                    }
+                }
+            },
+        )
+        streamRef = opened
+        return opened
     }
 
     private suspend fun acquirePermit(entry: InFlightDownload): Pair<Semaphore, Boolean> {

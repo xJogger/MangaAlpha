@@ -102,6 +102,7 @@ import io.github.xjogger.fakekomga115.reader.model.DownloadedEpub
 import io.github.xjogger.fakekomga115.reader.model.EinkDefaultFlashInterval
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadRequest
 import io.github.xjogger.fakekomga115.reader.model.EpubExportHelper
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
 import io.github.xjogger.fakekomga115.reader.model.MagnifierMode
@@ -288,6 +289,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var einkDarkMode by mutableStateOf(false)
     private var offloadCapabilities by mutableStateOf<EinkOffloadCapabilities?>(null)
     private var offloadCapabilitiesJob: Job? = null
+    private var offloadCapabilitiesResolved = false
     private var appliedEinkSystemBarsHidden: Boolean? = null
     private val pageKeys = mutableSetOf<Int>()
     private var book by mutableStateOf<ReaderBook?>(null)
@@ -1099,6 +1101,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     private fun fetchEinkOffloadCapabilitiesAsync() {
         if (!einkMode || closing || offloadCapabilitiesJob?.isActive == true) return
+        offloadCapabilitiesResolved = false
         offloadCapabilitiesJob = readerScope.launch {
             val caps = try {
                 api.fetchEinkOffloadCapabilities()
@@ -1108,14 +1111,19 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 null
             }
             if (closing || isDestroyed || !api.session.current()) return@launch
-            if (offloadCapabilities != caps) {
+            offloadCapabilitiesResolved = true
+            val changed = offloadCapabilities != caps
+            if (changed) {
                 offloadCapabilities = caps
                 if (status == null && book != null) {
                     applyAppearance()
                     renderViewer()
-                    if (resumed && ready && selectedPage == page) {
-                        prefetchNext()
-                    }
+                }
+            }
+            if (status == null && book != null && resumed && ready && selectedPage == page) {
+                inspectWebtoon()
+                if (changed || prefetch == null) {
+                    prefetchNext()
                 }
             }
         }
@@ -1126,8 +1134,21 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         if (!resumed || !ready || selectedPage != page || inspectedWebtoon ||
             !readingDirection.detectWebtoon(config, bookReadingDirectionHint) || inspecting?.isActive == true
         ) return
+        if (einkMode &&
+            config?.einkOffload?.enabled == true &&
+            offloadCapabilities == null &&
+            !offloadCapabilitiesResolved &&
+            offloadCapabilitiesJob?.isActive == true
+        ) return
+        val activeViewer = viewer
+        val offloadRequestForPage: ((ReaderPage) -> EinkOffloadRequest?)? =
+            if (einkMode && viewerSpec?.einkOffload != null) {
+                { target -> activeViewer?.offloadRequestsForPrefetch(target)?.firstOrNull() }
+            } else {
+                null
+            }
         inspecting = readerScope.launch {
-            val webtoon = store.detectWebtoon(current, pages)
+            val webtoon = store.detectWebtoon(current, pages, offloadRequestForPage = offloadRequestForPage)
             if (book == current && readingDirection.detectWebtoon(config, bookReadingDirectionHint)) {
                 inspectedWebtoon = true
                 if (webtoon) {
@@ -1263,10 +1284,13 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 viewer?.updateFilterPipeline(spec.effectiveSpatialFilter(), spec.colorLut)
             }
             if (offloadChanged) {
+                inspecting?.cancel()
+                inspecting = null
                 viewer?.updateEinkOffload(spec.einkOffload)
             }
             viewerSpec = spec
             if (offloadChanged && resumed && ready && selectedPage == page) {
+                inspectWebtoon()
                 prefetchNext()
             }
             return
@@ -1357,6 +1381,15 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val current = book ?: return
         val activeViewer = viewer
         prefetch?.cancel()
+        if (einkMode &&
+            config?.einkOffload?.enabled == true &&
+            offloadCapabilities == null &&
+            !offloadCapabilitiesResolved &&
+            offloadCapabilitiesJob?.isActive == true
+        ) {
+            prefetch = null
+            return
+        }
         val upcoming = selectPrefetchPages(pages, page, activeViewer?.adjacentPreloadedPages.orEmpty())
         if (upcoming.isEmpty()) {
             prefetch = null

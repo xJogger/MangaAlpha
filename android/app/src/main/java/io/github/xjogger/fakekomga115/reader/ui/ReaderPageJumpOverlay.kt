@@ -30,7 +30,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.paneTitle
@@ -54,10 +53,11 @@ internal fun ReaderPageJumpOverlay(
             onSeek(target)
         }
     }
+    val colors = MaterialTheme.colorScheme
     BackHandler(onBack = onDismiss)
     Box(Modifier.fillMaxSize()) {
         Box(
-            Modifier.matchParentSize().background(Color.White)
+            Modifier.matchParentSize().background(colors.background)
                 .clickable(interactionSource = null, indication = null, onClickLabel = "关闭跳页", onClick = onDismiss),
         )
         Box(
@@ -65,10 +65,10 @@ internal fun ReaderPageJumpOverlay(
             contentAlignment = Alignment.Center,
         ) {
             Surface(
-                modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().border(1.dp, Color.Black)
+                modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().border(1.dp, colors.outline)
                     .semantics { paneTitle = "跳转页码" },
-                color = Color.White,
-                contentColor = Color.Black,
+                color = colors.surface,
+                contentColor = colors.onSurface,
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("跳转页码", style = MaterialTheme.typography.titleMedium)
@@ -76,11 +76,11 @@ internal fun ReaderPageJumpOverlay(
                     BasicTextField(
                         value = input,
                         onValueChange = { input = it.filter { digit -> digit in '0'..'9' }.take(10) },
-                        modifier = Modifier.fillMaxWidth().border(1.dp, Color.Black).padding(6.dp)
+                        modifier = Modifier.fillMaxWidth().border(1.dp, colors.outline).padding(6.dp)
                             .semantics { contentDescription = "页码" },
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color.Black),
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
                         singleLine = true,
-                        cursorBrush = SolidColor(Color.Black),
+                        cursorBrush = SolidColor(colors.onSurface),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(onDone = { confirm() }),
                     )

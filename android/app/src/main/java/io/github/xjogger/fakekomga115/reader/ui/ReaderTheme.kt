@@ -276,8 +276,13 @@ internal fun ReaderTheme(
 internal fun rememberEinkControlInteractions(): MutableInteractionSource? =
     if (LocalReaderEinkMode.current) remember { MutableInteractionSource() } else null
 
-internal fun Modifier.einkControlIndication(interactions: MutableInteractionSource?): Modifier =
-    if (interactions == null) this else indication(interactions, EinkControlIndication)
+@Composable
+internal fun Modifier.einkControlIndication(interactions: MutableInteractionSource?): Modifier {
+    if (interactions == null) return this
+    val resolved = LocalIndication.current.takeIf { it === EinkControlIndication || it === EinkDarkControlIndication }
+        ?: if (LocalReaderEinkDarkMode.current) EinkDarkControlIndication else EinkControlIndication
+    return indication(interactions, resolved)
+}
 
 private data object EinkControlIndication : IndicationNodeFactory {
     override fun create(interactionSource: InteractionSource): DelegatableNode =

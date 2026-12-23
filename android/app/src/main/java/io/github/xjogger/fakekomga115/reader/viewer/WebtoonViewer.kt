@@ -758,23 +758,71 @@ internal class WebtoonViewer(
                         sizes.keys.removeAll { it.page == page }
                         store.evict(book, page)
                     }
-                    val original = if (spec.dualPageSplit || spec.dualPageRotateToFit) store.size(book, page) else page.size
-                    if (spec.dualPageSplit && (current.half != PageHalf.FULL) != (original?.wide == true) &&
-                        buildStrips() != strips
-                    ) {
-                        requestRepage()
-                        return@launch
-                    }
-                    val requestedRotation = requestedRotationFor(original)
-                    val offloadRequest = buildOffloadRequest(current.half, requestedRotation)
+                    var requestedRotation: Int
                     var loadedAppliedOps = EinkOffloadAppliedOps.NONE
-                    if (offloadRequest != null) {
-                        store.readWithOffload(book, page, offloadRequest) { stream, meta ->
+                    val activeOffload = einkOffload
+                    if (activeOffload != null) {
+                        val knownSize = page.size
+                        if (knownSize != null &&
+                            spec.dualPageSplit &&
+                            (current.half != PageHalf.FULL) != knownSize.wide &&
+                            buildStrips() != strips
+                        ) {
+                            requestRepage()
+                            return@launch
+                        }
+                        val initialRotation = requestedRotationFor(knownSize)
+                        requestedRotation = initialRotation
+                        val initialRequest = checkNotNull(buildOffloadRequest(current.half, initialRotation))
+                        var needsRepage = false
+                        var refetchRotation: Int? = null
+                        store.readWithOffload(book, page, initialRequest) { stream, meta ->
+                            val resolved = store.resolvePageSizeFromStream(page, stream, meta)
+                            if (spec.dualPageSplit && (current.half != PageHalf.FULL) != (resolved?.wide == true)) {
+                                needsRepage = true
+                                return@readWithOffload
+                            }
+                            val neededRotation = requestedRotationFor(resolved)
+                            if (neededRotation != initialRotation && !meta.fallback) {
+                                refetchRotation = neededRotation
+                                return@readWithOffload
+                            }
+                            requestedRotation = neededRotation
                             loadedAppliedOps = meta.appliedOps
                             val localCrop = spec.cropBorders && !loadedAppliedOps.skipLocalCropAndSlice && current.half == PageHalf.FULL
                             decoder = ImageDecoder.newInstance(stream, localCrop)
                         }
+                        if (needsRepage && buildStrips() != strips) {
+                            requestRepage()
+                            return@launch
+                        }
+                        val nextRot = refetchRotation
+                        if (nextRot != null) {
+                            requestedRotation = nextRot
+                            val rotatedRequest = buildOffloadRequest(current.half, nextRot)
+                            if (rotatedRequest != null) {
+                                store.readWithOffload(book, page, rotatedRequest) { stream, meta ->
+                                    loadedAppliedOps = meta.appliedOps
+                                    val localCrop = spec.cropBorders && !loadedAppliedOps.skipLocalCropAndSlice && current.half == PageHalf.FULL
+                                    decoder = ImageDecoder.newInstance(stream, localCrop)
+                                }
+                            }
+                        } else if (decoder == null) {
+                            store.readWithOffload(book, page, initialRequest) { stream, meta ->
+                                loadedAppliedOps = meta.appliedOps
+                                val localCrop = spec.cropBorders && !loadedAppliedOps.skipLocalCropAndSlice && current.half == PageHalf.FULL
+                                decoder = ImageDecoder.newInstance(stream, localCrop)
+                            }
+                        }
                     } else {
+                        val original = if (spec.dualPageSplit || spec.dualPageRotateToFit) store.size(book, page) else page.size
+                        if (spec.dualPageSplit && (current.half != PageHalf.FULL) != (original?.wide == true) &&
+                            buildStrips() != strips
+                        ) {
+                            requestRepage()
+                            return@launch
+                        }
+                        requestedRotation = requestedRotationFor(original)
                         store.read(book, page) { stream ->
                             decoder = ImageDecoder.newInstance(stream, spec.cropBorders && current.half == PageHalf.FULL)
                         }

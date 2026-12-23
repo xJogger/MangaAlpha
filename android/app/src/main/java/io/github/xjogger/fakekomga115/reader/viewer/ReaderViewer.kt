@@ -153,8 +153,13 @@ internal data class EinkOffloadViewerSpec(
             compareOriginal: Boolean = false,
         ): EinkOffloadViewerSpec? {
             if (!einkMode || config == null || capabilities?.isSupportedAndEnabled != true) return null
-            val clean = config.einkOffload.sanitize()
-            if (!clean.enabled) return null
+            val rawOffload = config.einkOffload.sanitize()
+            if (!rawOffload.enabled) return null
+            val effectiveOffload = if (!compareOriginal && config.grayscale) {
+                rawOffload.copy(gray = true, antiRainbow = false)
+            } else {
+                rawOffload
+            }
             val rawLevel = if (compareOriginal) ReaderLevelFilter.DEFAULT else config.mangaFilter.level.sanitize()
             val effectiveLevel = if (
                 rawLevel.enabled && (rawLevel.black != 0 || rawLevel.white != 100 || rawLevel.center != 50)
@@ -165,7 +170,7 @@ internal data class EinkOffloadViewerSpec(
             }
             val effectiveInvert = !compareOriginal && config.invertedColors
             return EinkOffloadViewerSpec(
-                config = clean,
+                config = effectiveOffload,
                 capabilities = capabilities,
                 levelFilter = effectiveLevel,
                 invertedColors = effectiveInvert,

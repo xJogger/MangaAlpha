@@ -660,8 +660,8 @@ private fun SettingBlocks.bubbleSettingsBlocks(
     if (einkMode) {
         val effectiveChecked = !unavailable && safeBubble.isSmartBubbleActive
         add {
+            val colors = MaterialTheme.colorScheme
             Row(
-                modifier = if (unavailable) Modifier.alpha(0.45f) else Modifier,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
@@ -683,16 +683,32 @@ private fun SettingBlocks.bubbleSettingsBlocks(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("气泡点击放大", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "气泡点击放大",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.onSurface,
+                        )
                         if (bubbleUnavailableReason != null) {
                             Text(
                                 bubbleUnavailableReason,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = colors.onSurfaceVariant,
                             )
                         }
                     }
-                    SettingSwitch(effectiveChecked, enabled = !unavailable)
+                    if (unavailable) {
+                        Text(
+                            "不可用",
+                            Modifier
+                                .background(colors.surface)
+                                .border(1.dp, colors.outline)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.onSurface,
+                        )
+                    } else {
+                        SettingSwitch(effectiveChecked, enabled = true)
+                    }
                 }
                 if (!unavailable && controls.perSeries && hasBubbleOverride && onClearSeriesBubbleConfig != null) {
                     EinkButton("沿用全局", onClick = onClearSeriesBubbleConfig)

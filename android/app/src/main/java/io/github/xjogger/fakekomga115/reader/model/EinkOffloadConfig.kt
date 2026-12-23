@@ -608,11 +608,18 @@ internal data class EinkOffloadRequest(
             rotate: Int = 0,
             fit: EinkOffloadFit = EinkOffloadFit.CONTAIN,
             gamma: Float = 1.0f,
+            compareOriginal: Boolean = false,
         ): EinkOffloadRequest? {
             if (!config.einkOffload.enabled) return null
             if (capabilities?.isSupportedAndEnabled != true) return null
+            val rawOffload = config.einkOffload.sanitize()
+            val effectiveOffload = if (!compareOriginal && config.grayscale) {
+                rawOffload.copy(gray = true, antiRainbow = false)
+            } else {
+                rawOffload
+            }
             return EinkOffloadRequest(
-                config = config.einkOffload.sanitize(),
+                config = effectiveOffload,
                 viewportWidth = viewportWidth,
                 viewportHeight = viewportHeight,
                 fit = fit,
@@ -620,9 +627,9 @@ internal data class EinkOffloadRequest(
                 part = part,
                 subrect = subrect,
                 rotate = rotate,
-                levelFilter = config.mangaFilter.level,
+                levelFilter = if (compareOriginal) ReaderLevelFilter.DEFAULT else config.mangaFilter.level,
                 gamma = gamma,
-                invert = config.invertedColors,
+                invert = !compareOriginal && config.invertedColors,
                 maxEdge = capabilities.maxEdge,
             )
         }

@@ -70,6 +70,7 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicReferenceArray
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -459,8 +460,13 @@ internal class PagerViewer(
         neighborProbe = scope.launch {
             for (neighbor in listOfNotNull(pages.getOrNull(page), pages.getOrNull(page - 2))) {
                 if (neighbor.size != null) continue
+                val offloadRequest = buildOffloadRequest(
+                    half = PageHalf.FULL,
+                    rotate = 0,
+                    spreadPageCount = 1,
+                )
                 val size = try {
-                    store.size(book, neighbor, background = true)
+                    store.size(book, neighbor, background = true, offloadRequest = offloadRequest)
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (_: Exception) {
@@ -846,11 +852,54 @@ internal class PagerViewer(
             pendingPages.addAll(physicalPages)
             updateLoading()
             loadJob = scope.launch(start = CoroutineStart.LAZY) {
+                val preopened = AtomicReferenceArray<OpenedPageStream?>(physicalPages.size)
+                val preopenedRotations = IntArray(physicalPages.size)
                 try {
                     if (retry) {
                         for (page in failed?.let(::listOf) ?: physicalPages) store.evict(book, page)
                     }
-                    val sizes = if (spec.dualPageSplit || spec.dualPageRotateToFit || physicalPages.size == 2) {
+                    val activeOffload = einkOffload
+                    val sizes: List<PageSize?> = if (activeOffload != null) {
+                        val knownSingleSplitMismatch = physicalPages.size == 1 &&
+                            spec.dualPageSplit &&
+                            physicalPages[0].size != null &&
+                            (physicalPages[0].size?.wide == true) != (value.half != PageHalf.FULL)
+                        val knownDoubleHasWide = physicalPages.size == 2 &&
+                            physicalPages.any { it.size?.wide == true }
+                        if (knownSingleSplitMismatch || knownDoubleHasWide) {
+                            physicalPages.map { it.size }
+                        } else {
+                            val initialHalf = if (value.start == value.end) value.half else PageHalf.FULL
+                            coroutineScope {
+                                physicalPages.mapIndexed { index, page ->
+                                    async {
+                                        val initRot = requestedRotationFor(page.size)
+                                        preopenedRotations[index] = initRot
+                                        val req = buildOffloadRequest(
+                                            half = initialHalf,
+                                            rotate = initRot,
+                                            spreadPageCount = physicalPages.size,
+                                        ) ?: return@async page.size
+                                        val opened = store.openWithOffload(book, page, req)
+                                        try {
+                                            val resolved = page.size
+                                                ?: opened.offloadMeta.origSize?.also { page.size = it }
+                                                ?: withContext(tileDecodes) {
+                                                    store.resolvePageSizeFromStream(page, opened.stream, opened.offloadMeta)
+                                                }
+                                            if (!preopened.compareAndSet(index, null, opened)) {
+                                                runCatching { opened.close() }
+                                            }
+                                            resolved
+                                        } catch (err: Throwable) {
+                                            runCatching { opened.close() }
+                                            throw err
+                                        }
+                                    }
+                                }.map { it.await() }
+                            }
+                        }
+                    } else if (spec.dualPageSplit || spec.dualPageRotateToFit || physicalPages.size == 2) {
                         coroutineScope {
                             physicalPages.map { page -> async { store.size(book, page) } }.map { it.await() }
                         }
@@ -864,7 +913,11 @@ internal class PagerViewer(
                         requestRepage()
                         return@launch
                     }
-                    if (physicalPages.size == 2) aspectRatios.addAll(sizes.map { 1f / checkNotNull(it).ratio })
+                    if (physicalPages.size == 2) {
+                        aspectRatios.addAll(
+                            sizes.map { s -> if (s != null && s.width > 0 && s.height > 0) 1f / s.ratio else 1f / 1.4f },
+                        )
+                    }
 
                     physicalPages.forEachIndexed { index, page ->
                         val image = TiledPage(container.context, page)
@@ -875,15 +928,32 @@ internal class PagerViewer(
                         row.addView(image, LinearLayout.LayoutParams(0, -1, 1f))
                         sizeSpread()
                         val requestedRotation = requestedRotationFor(sizes[index])
-                        val offloadRequest = buildOffloadRequest(
-                            half = half,
-                            rotate = requestedRotation,
-                            spreadPageCount = physicalPages.size,
-                        )
-                        val opened: OpenedPageStream? = if (offloadRequest != null) {
-                            store.openWithOffload(book, page, offloadRequest)
+                        val takenPreopened = preopened.getAndSet(index, null)
+                        val opened: OpenedPageStream? = if (takenPreopened != null) {
+                            val needsRotateRefetch = requestedRotation != preopenedRotations[index] &&
+                                !takenPreopened.offloadMeta.fallback
+                            if (needsRotateRefetch) {
+                                runCatching { takenPreopened.close() }
+                                val rotatedReq = buildOffloadRequest(
+                                    half = half,
+                                    rotate = requestedRotation,
+                                    spreadPageCount = physicalPages.size,
+                                )
+                                if (rotatedReq != null) store.openWithOffload(book, page, rotatedReq) else null
+                            } else {
+                                takenPreopened
+                            }
                         } else {
-                            null
+                            val offloadRequest = buildOffloadRequest(
+                                half = half,
+                                rotate = requestedRotation,
+                                spreadPageCount = physicalPages.size,
+                            )
+                            if (offloadRequest != null) {
+                                store.openWithOffload(book, page, offloadRequest)
+                            } else {
+                                null
+                            }
                         }
                         var pageStream: InputStream? = opened?.stream
                         var pageCloseable: Closeable? = opened
@@ -916,6 +986,7 @@ internal class PagerViewer(
                             image.show(
                                 input = input,
                                 closeable = closeable,
+                                openedStream = opened,
                                 region = region,
                                 rotationDegrees = localOps.rotationDegrees,
                                 cropBorders = localOps.cropBorders,
@@ -968,6 +1039,9 @@ internal class PagerViewer(
                 } catch (problem: OutOfMemoryError) {
                     fail(problem)
                 } finally {
+                    for (i in 0 until preopened.length()) {
+                        preopened.getAndSet(i, null)?.let { stream -> runCatching { stream.close() } }
+                    }
                     if (loadJob === coroutineContext[Job]) loadJob = null
                 }
             }
@@ -1222,6 +1296,7 @@ internal class PagerViewer(
         private val remaining = RectF()
         private var stream: InputStream? = null
         private var closeableStream: Closeable? = null
+        private var openedStream: OpenedPageStream? = null
         private var downX = 0f
         private var downY = 0f
         private var multitouch = false
@@ -1234,6 +1309,7 @@ internal class PagerViewer(
         fun show(
             input: InputStream,
             closeable: Closeable,
+            openedStream: OpenedPageStream? = null,
             region: Rect?,
             rotationDegrees: Int,
             cropBorders: Boolean,
@@ -1244,6 +1320,7 @@ internal class PagerViewer(
         ) {
             stream = input
             closeableStream = closeable
+            this.openedStream = openedStream
             sourceRegion = region
             this.appliedOps = appliedOps
             localCropBorders = cropBorders
@@ -1580,11 +1657,18 @@ internal class PagerViewer(
             PageResampler.cancelEpoch(colorCancelBuf, myColorEpoch)
             colorJob?.cancel()
             colorJob = null
+            val sourceOpened = openedStream
             baseJob = scope.launch {
                 var spatialResult: Bitmap? = null
                 var coloredResult: Bitmap? = null
                 try {
-                    store.open(book, page).use { input ->
+                    val decodeHandle: Closeable = if (sourceOpened != null) {
+                        sourceOpened.duplicate() ?: return@launch
+                    } else {
+                        store.open(book, page)
+                    }
+                    decodeHandle.use { handle ->
+                        val input = if (handle is OpenedPageStream) handle.stream else handle as InputStream
                         withContext(tileDecodes) {
                             val rendered = when {
                                 renderSpatialBase != null -> renderSpatialBase.invoke(
@@ -1832,6 +1916,7 @@ internal class PagerViewer(
             image.recycle()
             runCatching { closeableStream?.close() ?: stream?.close() }
             closeableStream = null
+            openedStream = null
             stream = null
         }
     }

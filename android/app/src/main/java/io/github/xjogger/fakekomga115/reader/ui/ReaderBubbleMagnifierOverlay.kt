@@ -173,12 +173,12 @@ internal fun ReaderBubbleMagnifierOverlay(
 
         val cardShape = if (einkMode) RectangleShape else RoundedCornerShape(16.dp)
         val cardBorder = if (einkMode) {
-            BorderStroke(2.dp, Color.Black)
+            BorderStroke(2.dp, colors.outline)
         } else {
             BorderStroke(1.dp, colors.outlineVariant)
         }
-        val cardContainerColor = if (einkMode) Color.White else colors.surfaceContainerHigh
-        val cardContentColor = if (einkMode) Color.Black else colors.onSurface
+        val cardContainerColor = if (einkMode) colors.surface else colors.surfaceContainerHigh
+        val cardContentColor = colors.onSurface
 
         Surface(
             modifier = Modifier
@@ -197,11 +197,11 @@ internal fun ReaderBubbleMagnifierOverlay(
             border = cardBorder,
         ) {
             val innerLinerModifier = if (einkMode) {
-                // 2dp pure white inner liner directly inside the 2dp pure black outer frame.
+                // 2dp contrasting inner liner directly inside the 2dp outer frame.
                 Modifier
                     .fillMaxSize()
                     .padding(2.dp)
-                    .border(2.dp, Color.White, RectangleShape)
+                    .border(2.dp, colors.surface, RectangleShape)
             } else {
                 Modifier.fillMaxSize()
             }
@@ -222,7 +222,7 @@ internal fun ReaderBubbleMagnifierOverlay(
                             .align(Alignment.CenterHorizontally)
                             .testTag("bubble_magnifier_image_box")
                             .clip(imageShape)
-                            .background(if (einkMode) Color.White else colors.surfaceContainerLowest),
+                            .background(if (einkMode) colors.surface else colors.surfaceContainerLowest),
                         contentAlignment = Alignment.Center,
                     ) {
                         val cropBitmap = state.cropBitmap
@@ -276,7 +276,7 @@ private fun BubbleMagnifierFooter(
     onOpenPageMenu: (() -> Unit)?,
 ) {
     val colors = MaterialTheme.colorScheme
-    val dividerColor = if (einkMode) Color.Black else colors.outlineVariant
+    val dividerColor = if (einkMode) colors.outline else colors.outlineVariant
     val showPageMenu = state.triggerMode == BubbleTriggerMode.LONG_PRESS_BUBBLE && onOpenPageMenu != null
     val zoomLabel = remember(state.activeZoom) { formatBubbleZoomLabel(state.activeZoom) }
 
@@ -300,7 +300,7 @@ private fun BubbleMagnifierFooter(
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Clip,
-                    color = if (einkMode) Color.Black else colors.onSurfaceVariant,
+                    color = if (einkMode) colors.onSurface else colors.onSurfaceVariant,
                     modifier = Modifier
                         .padding(start = 6.dp)
                         .testTag("bubble_magnifier_counter"),
@@ -325,7 +325,7 @@ private fun BubbleMagnifierFooter(
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Clip,
-                        color = if (einkMode) Color.Black else colors.onSurface,
+                        color = colors.onSurface,
                         modifier = Modifier.testTag("bubble_magnifier_counter"),
                     )
                     CompactMagnifierIconButton(
@@ -382,8 +382,7 @@ private fun CompactMagnifierIconButton(
 ) {
     val colors = MaterialTheme.colorScheme
     val tint = when {
-        einkMode && enabled -> Color.Black
-        einkMode -> Color(0xFF888888)
+        einkMode -> colors.onSurface
         enabled -> colors.onSurface
         else -> colors.onSurface.copy(alpha = 0.38f)
     }
@@ -399,12 +398,14 @@ private fun CompactMagnifierIconButton(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = tint,
-            modifier = Modifier.size(18.dp),
-        )
+        if (!einkMode || enabled) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 
@@ -416,9 +417,9 @@ private fun BubbleZoomChip(
 ) {
     val colors = MaterialTheme.colorScheme
     val shape = if (einkMode) RectangleShape else RoundedCornerShape(8.dp)
-    val bgColor = if (einkMode) Color.White else colors.secondaryContainer
-    val fgColor = if (einkMode) Color.Black else colors.onSecondaryContainer
-    val borderMod = if (einkMode) Modifier.border(1.dp, Color.Black, shape) else Modifier
+    val bgColor = if (einkMode) colors.surface else colors.secondaryContainer
+    val fgColor = if (einkMode) colors.onSurface else colors.onSecondaryContainer
+    val borderMod = if (einkMode) Modifier.border(1.dp, colors.outline, shape) else Modifier
 
     Box(
         modifier = Modifier
@@ -459,11 +460,13 @@ internal fun ReaderBubbleOutlinesOverlay(
     einkMode: Boolean = LocalReaderEinkMode.current,
 ) {
     if (outlinesDp.isEmpty()) return
-    val primary = MaterialTheme.colorScheme.primary
+    val colors = MaterialTheme.colorScheme
+    val primary = colors.primary
+    val einkOutline = colors.outline
     Canvas(modifier = modifier.fillMaxSize()) {
         val dash = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx()), 0f)
         val strokeWidth = if (einkMode) 1.5.dp.toPx() else 1.dp.toPx()
-        val strokeColor = if (einkMode) Color.Black else primary.copy(alpha = 0.55f)
+        val strokeColor = if (einkMode) einkOutline else primary.copy(alpha = 0.55f)
         for (rect in outlinesDp) {
             if (rect.width() <= 0f || rect.height() <= 0f) continue
             val topLeft = Offset(rect.left.dp.toPx(), rect.top.dp.toPx())

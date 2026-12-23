@@ -187,7 +187,7 @@ internal fun ReaderTopBar(
                         }
                     }
                 }
-                if (einkMode) HorizontalDivider(thickness = 1.dp, color = Color.Black)
+                if (einkMode) HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
             }
         }
     }
@@ -228,7 +228,7 @@ internal fun ReaderBottomBar(
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column {
-            if (einkMode) HorizontalDivider(thickness = 1.dp, color = Color.Black)
+            if (einkMode) HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
             Row(
                 modifier = Modifier.fillMaxWidth().windowInsetsPadding(
                     readerNavigationBarInsets().union(
@@ -265,17 +265,19 @@ internal fun ReaderBottomBar(
                         interactionSource = bubbleInteractions,
                     ) {
                         if (einkMode && effectiveMagnifierActive) {
+                            val colors = MaterialTheme.colorScheme
                             Box(
                                 modifier = Modifier
-                                    .size(34.dp)
-                                    .background(Color.Black)
-                                    .border(1.dp, Color.Black),
+                                    .size(26.dp)
+                                    .background(colors.primary)
+                                    .border(1.dp, colors.outline),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
                                     ReaderIcons.BubbleZoom,
                                     contentDescription = "气泡放大",
-                                    tint = Color.White,
+                                    tint = colors.onPrimary,
+                                    modifier = Modifier.size(22.dp),
                                 )
                             }
                         } else {
@@ -378,7 +380,8 @@ internal fun VerticalChapterNavigator(
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
             VolumeButton(false, canPrevious, onVolume, size = 36.dp)
-            Surface(color = Color.White, contentColor = Color.Black) {
+            val colors = MaterialTheme.colorScheme
+            Surface(color = colors.surface, contentColor = colors.onSurface) {
                 Column(
                     Modifier.widthIn(min = 54.dp).padding(2.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),

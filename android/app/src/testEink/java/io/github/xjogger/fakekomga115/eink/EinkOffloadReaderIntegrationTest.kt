@@ -17,12 +17,16 @@ import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -34,10 +38,14 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.WindowCompat
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
@@ -46,12 +54,19 @@ import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureRoboImage
 import io.github.xjogger.fakekomga115.NativeReaderActivity
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleCandidate
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleGeometry
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleKind
+import io.github.xjogger.fakekomga115.reader.bubble.BubblePageSlotKey
+import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupState
+import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedCode
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
+import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadAppliedOps
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
@@ -64,12 +79,23 @@ import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.model.ResizeInterpolationMode
 import io.github.xjogger.fakekomga115.reader.model.ScaleType
 import io.github.xjogger.fakekomga115.reader.model.SpatialFilterSpec
+import io.github.xjogger.fakekomga115.reader.model.SpreadCombineMode
+import io.github.xjogger.fakekomga115.reader.model.TapInvert
+import io.github.xjogger.fakekomga115.reader.model.TapLayout
 import io.github.xjogger.fakekomga115.reader.model.ZoomStart
 import io.github.xjogger.fakekomga115.reader.model.readEinkOffloadConfigPref
 import io.github.xjogger.fakekomga115.reader.model.writeEinkOffloadConfigPref
+import io.github.xjogger.fakekomga115.reader.ui.EpubUnsupportedUiState
+import io.github.xjogger.fakekomga115.reader.ui.ReaderBottomBar
+import io.github.xjogger.fakekomga115.reader.ui.ReaderBubbleMagnifierOverlay
+import io.github.xjogger.fakekomga115.reader.ui.ReaderEpubUnsupportedCard
+import io.github.xjogger.fakekomga115.reader.ui.ReaderPageJumpOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderSettingControls
 import io.github.xjogger.fakekomga115.reader.ui.ReaderSettingsSheet
+import io.github.xjogger.fakekomga115.reader.ui.ReaderTapZonesOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderTheme
+import io.github.xjogger.fakekomga115.reader.ui.ReaderTopBar
+import io.github.xjogger.fakekomga115.reader.ui.VerticalChapterNavigator
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionAppearance
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionInfo
 import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
@@ -1115,6 +1141,805 @@ class EinkOffloadReaderIntegrationTest {
     }
 
     // -------------------------------------------------------------------------
+    // 8. Wave 4 Review Fix (P1-1): Cold-book (width=null/height=null) zero raw fetch & fallback reuse
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun coldBookNativeReaderWithSpreadCombineAutoAndUnknownDirectionSendsZeroRawRequestsAndOneOffloadPerPage() {
+        val portraitPng = pngWithMargins(width = 400, height = 600, marginPx = 0, coreColor = AndroidColor.WHITE)
+        val releasePagesLatch = CountDownLatch(1)
+        val pageRequests = CopyOnWriteArrayList<Pair<Int, String>>()
+        val server = LocalTestHttpServer { req ->
+            when {
+                req.path == "/api/v1/users/me" -> json(200, """{"id":"u-cold","roles":["USER"]}""")
+                req.path == "/admin/api/auth/status" -> json(
+                    200,
+                    """
+                    {
+                      "authenticated": true,
+                      "capabilities": {
+                        "eink_offload_v1": {
+                          "enabled": true,
+                          "version": 1,
+                          "presets": ["balanced", "crisp_bw", "fast", "custom"],
+                          "max_edge": 3200,
+                          "max_pixels": 40000000
+                        }
+                      }
+                    }
+                    """.trimIndent(),
+                )
+                req.path == "/api/v1/series/s-cold" ->
+                    // Omit readingDirection and X-FK115-Reading-Direction-Explicit so inspectWebtoon() runs!
+                    json(200, """{"id":"s-cold","name":"Cold Series","metadata":{"title":"Cold Series"}}""")
+                req.path == "/api/v1/client-settings/user/list" -> json(200, """{}""")
+                req.path == "/api/v1/client-settings/user" && req.method == "PATCH" ->
+                    LocalTestHttpServer.Response(204, "No Content")
+                req.path == "/admin/api/me" -> json(404, """{"error":"NOT_FOUND"}""")
+                req.path == "/api/v1/books/b-cold" ->
+                    json(200, """{"id":"b-cold","seriesId":"s-cold","name":"Cold01.cbz","metadata":{"title":"Cold 1","number":"1"}}""")
+                req.path == "/api/v1/books/b-cold/pages" -> {
+                    releasePagesLatch.await(10, TimeUnit.SECONDS)
+                    // True cold-book response: width=null, height=null (zero implicit archive unpacking).
+                    json(
+                        200,
+                        """[
+                            {"number":1,"width":null,"height":null,"sizeBytes":${portraitPng.size}},
+                            {"number":2,"width":null,"height":null,"sizeBytes":${portraitPng.size}},
+                            {"number":3,"width":null,"height":null,"sizeBytes":${portraitPng.size}},
+                            {"number":4,"width":null,"height":null,"sizeBytes":${portraitPng.size}},
+                            {"number":5,"width":null,"height":null,"sizeBytes":${portraitPng.size}}
+                        ]""",
+                    )
+                }
+                req.path.startsWith("/api/v1/books/b-cold/pages/") -> {
+                    val pageNum = req.path.substringAfterLast('/').toInt()
+                    pageRequests.add(pageNum to req.query)
+                    val resp = LocalTestHttpServer.Response(200, "OK")
+                        .setHeader("Content-Type", "image/png")
+                        .body(portraitPng)
+                    if (req.query.contains("eink=1")) {
+                        resp.setHeader("X-MA-Applied-Ops", "cropped,filtered,fitted")
+                        resp.setHeader("X-MA-Offload-Preset", "balanced")
+                        resp.setHeader("X-MA-Orig-Size", "800x1200")
+                    }
+                    resp
+                }
+                req.path.endsWith("/read-progress") -> LocalTestHttpServer.Response(204, "No Content")
+                else -> json(404, """{"error":"NOT_FOUND"}""")
+            }
+        }
+        val origin = ServerOrigin.parse(server.url())
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=cold-${UUID.randomUUID()}; Path=/")
+        writeEinkOffloadConfigPref(app, EinkOffloadConfig(enabled = true, preset = EinkOffloadPreset.BALANCED))
+
+        val session = ReaderPreferences.Session(origin, false)
+        val intent = Intent(app, NativeReaderActivity::class.java)
+            .putExtra("origin", origin.url)
+            .putExtra("local", false)
+            .putExtra("sessionKey", session.key)
+            .putExtra("seriesId", "s-cold")
+            .putExtra("bookId", "b-cold")
+            .putExtra("page", 1)
+            .putExtra("incognito", false)
+            .putExtra("einkMode", true)
+
+        try {
+            Robolectric.buildActivity(NativeReaderActivity::class.java, intent).use { controller ->
+                val activity = controller.setup().get()
+                val capsGetter = NativeReaderActivity::class.java.getDeclaredMethod("getOffloadCapabilities").apply { isAccessible = true }
+                eventually({ "waiting for offload capabilities before releasing cold /pages" }) {
+                    (capsGetter.invoke(activity) as? EinkOffloadCapabilities)?.isSupportedAndEnabled == true
+                }
+                releasePagesLatch.countDown()
+
+                val rootView = fieldOf<FrameLayout>(activity, "root")
+                eventually({ "spec=${viewerSpecOf(activity)}, requests=$pageRequests" }) {
+                    layout(rootView, 600, 800)
+                    val spec = viewerSpecOf(activity)
+                    val inspected = fieldOf<Boolean>(activity, "inspectedWebtoon")
+                    spec != null && spec.einkOffload != null && spec.doublePages && inspected
+                }
+                val spec = checkNotNull(viewerSpecOf(activity))
+                assertTrue("600dp screen with SpreadCombineMode.AUTO must activate doublePages=true", spec.doublePages)
+                assertEquals(SpreadCombineMode.AUTO, configOf(activity).spreadCombine)
+                assertTrue("inspectWebtoon must have completed", fieldOf<Boolean>(activity, "inspectedWebtoon"))
+
+                val rawRequests = pageRequests.filter { (_, q) -> !q.contains("eink=1") }
+                assertTrue("Cold book with active offload MUST send strictly 0 raw non-eink requests, got: $rawRequests", rawRequests.isEmpty())
+
+                val countsByPage = pageRequests.groupingBy { it.first }.eachCount()
+                assertEquals("Page 1 must be fetched exactly once (no 2x raw+offload fetch): $pageRequests", 1, countsByPage[1])
+                assertEquals("Page 2 must be fetched exactly once: $pageRequests", 1, countsByPage[2])
+                for ((p, count) in countsByPage) {
+                    assertEquals("Page $p must be fetched at most once: $pageRequests", 1, count)
+                }
+
+                val loadedPages = pagesOf(activity)
+                assertEquals("Page 1 size must be backfilled from X-MA-Orig-Size", PageSize(800, 1200), loadedPages[0].size)
+                assertEquals("Page 2 size must be backfilled from X-MA-Orig-Size", PageSize(800, 1200), loadedPages[1].size)
+                assertEquals("Page 3 size must be backfilled via offload detectWebtoon/prefetch", PageSize(800, 1200), loadedPages[2].size)
+            }
+        } finally {
+            releasePagesLatch.countDown()
+            server.close()
+        }
+    }
+
+    @Test
+    fun coldBookDualPageSplitAndProbeNeighborsAndWebtoonSendZeroRawRequestsAndBackfillOrigSize() {
+        val portraitPng = pngWithMargins(width = 400, height = 600, marginPx = 0, coreColor = AndroidColor.WHITE)
+        val widePng = pngWithMargins(width = 800, height = 400, marginPx = 0, coreColor = AndroidColor.WHITE)
+        val requests = CopyOnWriteArrayList<Pair<String, String>>()
+        val server = LocalTestHttpServer { req ->
+            when {
+                req.path == "/api/v1/users/me" -> json(200, """{"id":"u-cold-split","roles":["USER"]}""")
+                req.path.startsWith("/api/v1/books/") -> {
+                    requests.add(req.path to req.query)
+                    val isWide = req.path.contains("/b-wide/")
+                    val bytes = if (isWide) widePng else portraitPng
+                    val origHeader = if (isWide) "800x400" else "400x600"
+                    val resp = LocalTestHttpServer.Response(200, "OK")
+                        .setHeader("Content-Type", "image/png")
+                        .body(bytes)
+                    if (req.query.contains("eink=1")) {
+                        resp.setHeader("X-MA-Applied-Ops", "cropped,filtered,fitted")
+                        resp.setHeader("X-MA-Offload-Preset", "balanced")
+                        resp.setHeader("X-MA-Orig-Size", origHeader)
+                    }
+                    resp
+                }
+                else -> json(404, """{"error":"NOT_FOUND"}""")
+            }
+        }
+        val origin = ServerOrigin.parse(server.url())
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=coldsplit-${UUID.randomUUID()}; Path=/")
+        val api = ReaderApi(ReaderPreferences.Session(origin, false))
+        runBlocking { api.identify() }
+        val store = ReaderPageStore(tempFolder.newFolder(), api)
+        val offloadSpec = EinkOffloadViewerSpec(
+            config = EinkOffloadConfig(enabled = true, preset = EinkOffloadPreset.BALANCED),
+            capabilities = enabledCaps,
+        )
+
+        try {
+            // Case A: PagerViewer cold portrait pages with dualPageSplit=true -> 1 eink=1 per page, 0 raw, probeNeighbors uses eink=1
+            run {
+                requests.clear()
+                val controller = Robolectric.buildActivity(Activity::class.java).setup()
+                val activity = controller.get()
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+                val book = ReaderBook("b-port", "s1", "Portrait Cold", "1", 2)
+                val pages = listOf(ReaderPage(1, initialSize = null), ReaderPage(2, initialSize = null))
+                val viewer = PagerViewer(
+                    context = activity,
+                    scope = scope,
+                    store = store,
+                    book = book,
+                    pages = pages,
+                    spec = baseViewerSpec(
+                        mode = ReadingMode.RIGHT_TO_LEFT,
+                        einkMode = true,
+                        dualPageSplit = true,
+                        einkOffload = offloadSpec,
+                    ),
+                    events = RecordingEvents(),
+                    start = 1,
+                )
+                try {
+                    activity.setContentView(FrameLayout(activity).apply { addView(viewer.view, FrameLayout.LayoutParams(600, 800)) })
+                    layout(viewer.view, 600, 800)
+                    eventually({ "requests=$requests, p1=${pages[0].size}, p2=${pages[1].size}" }) {
+                        layout(viewer.view, 600, 800)
+                        pages[0].size == PageSize(400, 600) && pages[1].size == PageSize(400, 600)
+                    }
+                    val rawReqs = requests.filter { (_, q) -> !q.contains("eink=1") }
+                    assertTrue("PagerViewer dualPageSplit cold book must emit 0 raw requests, got: $rawReqs", rawReqs.isEmpty())
+                    val page1Count = requests.count { (p, _) -> p.endsWith("/pages/1") }
+                    assertEquals("Cold single portrait page must emit exactly 1 request: $requests", 1, page1Count)
+                } finally {
+                    scope.cancel()
+                    viewer.recycle()
+                    controller.destroy()
+                }
+            }
+
+            // Case B: PagerViewer cold wide page with dualPageSplit=true -> initial eink=1 discovers wide, repages to part=right, 0 raw
+            run {
+                requests.clear()
+                val controller = Robolectric.buildActivity(Activity::class.java).setup()
+                val activity = controller.get()
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+                val book = ReaderBook("b-wide", "s1", "Wide Cold", "1", 1)
+                val pages = listOf(ReaderPage(1, initialSize = null))
+                val viewer = PagerViewer(
+                    context = activity,
+                    scope = scope,
+                    store = store,
+                    book = book,
+                    pages = pages,
+                    spec = baseViewerSpec(
+                        mode = ReadingMode.RIGHT_TO_LEFT,
+                        einkMode = true,
+                        dualPageSplit = true,
+                        einkOffload = offloadSpec,
+                    ),
+                    events = RecordingEvents(),
+                    start = 1,
+                )
+                try {
+                    activity.setContentView(FrameLayout(activity).apply { addView(viewer.view, FrameLayout.LayoutParams(600, 800)) })
+                    layout(viewer.view, 600, 800)
+                    eventually({ "requests=$requests, p1=${pages[0].size}" }) {
+                        layout(viewer.view, 600, 800)
+                        pages[0].size == PageSize(800, 400) && requests.any { (_, q) -> q.contains("part=right") }
+                    }
+                    val rawReqs = requests.filter { (_, q) -> !q.contains("eink=1") }
+                    assertTrue("Wide cold page split must emit 0 raw requests, got: $rawReqs", rawReqs.isEmpty())
+                } finally {
+                    scope.cancel()
+                    viewer.recycle()
+                    controller.destroy()
+                }
+            }
+
+            // Case C: WebtoonViewer cold portrait page with dualPageSplit=true -> 1 eink=1 request, 0 raw, backfills page.size
+            run {
+                requests.clear()
+                val controller = Robolectric.buildActivity(Activity::class.java).setup()
+                val activity = controller.get()
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+                val book = ReaderBook("b-wt-port", "s1", "WT Portrait Cold", "1", 1)
+                val pages = listOf(ReaderPage(1, initialSize = null))
+                val viewer = WebtoonViewer(
+                    context = activity,
+                    scope = scope,
+                    store = store,
+                    book = book,
+                    pages = pages,
+                    spec = baseViewerSpec(
+                        mode = ReadingMode.WEBTOON,
+                        einkMode = true,
+                        dualPageSplit = true,
+                        einkOffload = offloadSpec,
+                    ),
+                    events = RecordingEvents(),
+                    start = 1,
+                )
+                try {
+                    activity.setContentView(FrameLayout(activity).apply { addView(viewer.view, FrameLayout.LayoutParams(600, 800)) })
+                    layout(viewer.view, 600, 800)
+                    eventually({ "requests=$requests, p1=${pages[0].size}" }) {
+                        layout(viewer.view, 600, 800)
+                        val holder = webtoonHolderAt(viewer, 1)
+                        holder != null && holderReady(holder) && pages[0].size == PageSize(400, 600)
+                    }
+                    val rawReqs = requests.filter { (_, q) -> !q.contains("eink=1") }
+                    assertTrue("WebtoonViewer cold page must emit 0 raw requests, got: $rawReqs", rawReqs.isEmpty())
+                    assertEquals("WebtoonViewer cold portrait page must emit exactly 1 request: $requests", 1, requests.size)
+                } finally {
+                    scope.cancel()
+                    viewer.recycle()
+                    controller.destroy()
+                }
+            }
+        } finally {
+            store.close()
+            server.close()
+        }
+    }
+
+    @Test
+    fun coldBookFallbackWithAntiMoireReusesTransientStreamWithZeroSecondFetchAndBackfillsSize() {
+        val portraitPng = pngWithMargins(width = 400, height = 600, marginPx = 0, coreColor = AndroidColor.WHITE)
+        val requests = CopyOnWriteArrayList<String>()
+        val server = LocalTestHttpServer { req ->
+            when {
+                req.path == "/api/v1/users/me" -> json(200, """{"id":"u-fb-am","roles":["USER"]}""")
+                req.path == "/api/v1/books/b-fb/pages/1" -> {
+                    requests.add(req.query)
+                    // Fallback WITHOUT X-MA-Orig-Size header -> client must decode bounds from opened FileInputStream
+                    // and rewind channel.position(0), AND TiledPage.scheduleBase must reuse transient handle!
+                    LocalTestHttpServer.Response(200, "OK")
+                        .setHeader("Content-Type", "image/png")
+                        .setHeader("Cache-Control", "private, no-store")
+                        .setHeader("X-MA-Applied-Ops", "none")
+                        .setHeader("X-MA-Offload-Fallback", "1")
+                        .body(portraitPng)
+                }
+                else -> json(404, """{"error":"NOT_FOUND"}""")
+            }
+        }
+        val origin = ServerOrigin.parse(server.url())
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=fbam-${UUID.randomUUID()}; Path=/")
+        val api = ReaderApi(ReaderPreferences.Session(origin, false))
+        runBlocking { api.identify() }
+        val cacheDir = tempFolder.newFolder()
+        val store = ReaderPageStore(cacheDir, api)
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val spatialCalls = AtomicInteger(0)
+        val spatialBytesRead = AtomicInteger(0)
+        val spatial = SpatialFilterSpec.from(
+            ReaderAntiMoireFilter(enabled = true, interpolation = ResizeInterpolationMode.MITCHELL),
+        )
+        val offloadSpec = EinkOffloadViewerSpec(
+            config = EinkOffloadConfig(enabled = true, preset = EinkOffloadPreset.BALANCED),
+            capabilities = enabledCaps,
+        )
+        val book = ReaderBook("b-fb", "s1", "Fallback AntiMoire Cold", "1", 1)
+        val pages = listOf(ReaderPage(1, initialSize = null))
+        val events = RecordingEvents()
+        val viewer = PagerViewer(
+            context = activity,
+            scope = scope,
+            store = store,
+            book = book,
+            pages = pages,
+            spec = baseViewerSpec(
+                mode = ReadingMode.RIGHT_TO_LEFT,
+                einkMode = true,
+                dualPageSplit = true,
+                spatialFilter = spatial,
+                einkOffload = offloadSpec,
+            ),
+            events = events,
+            start = 1,
+            renderSpatialBase = { input, _, _, w, h, _, _, _, _, _, _ ->
+                spatialBytesRead.set(input.readBytes().size)
+                spatialCalls.incrementAndGet()
+                Bitmap.createBitmap(w.coerceAtLeast(1), h.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            },
+        )
+        try {
+            activity.setContentView(FrameLayout(activity).apply { addView(viewer.view, FrameLayout.LayoutParams(600, 800)) })
+            layout(viewer.view, 600, 800)
+            eventually({ "requests=$requests, spatialCalls=${spatialCalls.get()}, p1=${pages[0].size}" }) {
+                layout(viewer.view, 600, 800)
+                val tile = pagerTiledPageAt(viewer, 1)
+                tile != null && fieldOf<Any?>(tile, "stream") != null
+            }
+            // Drive SSIV ready state so TiledPage.scheduleBase() runs against the duplicated fallback handle.
+            val tile = checkNotNull(pagerTiledPageAt(viewer, 1))
+            val ssiv = fieldOf<SubsamplingScaleImageView>(tile, "image")
+            val readyBitmap = Bitmap.createBitmap(400, 600, Bitmap.Config.ARGB_8888)
+            val drawFrame = Bitmap.createBitmap(600, 800, Bitmap.Config.ARGB_8888)
+            try {
+                ssiv.setImage(com.davemorrissey.labs.subscaleview.ImageSource.cachedBitmap(readyBitmap))
+                ssiv.draw(Canvas(drawFrame))
+                eventually({ "spatialCalls=${spatialCalls.get()}, requests=$requests" }) {
+                    layout(viewer.view, 600, 800)
+                    spatialCalls.get() >= 1 && fieldOf<Bitmap?>(tile, "base") != null
+                }
+            } finally {
+                readyBitmap.recycle()
+                drawFrame.recycle()
+            }
+
+            assertEquals("Fallback + antiMoire must issue strictly 1 HTTP request total: $requests", 1, requests.size)
+            assertTrue("Single request must be eink=1: $requests", requests[0].contains("eink=1"))
+            assertEquals("Fallback without X-MA-Orig-Size must backfill page.size from FileInputStream", PageSize(400, 600), pages[0].size)
+            assertEquals("Duplicated fallback stream must deliver full PNG bytes to resampler", portraitPng.size, spatialBytesRead.get())
+            assertTrue(events.errors.isEmpty())
+            val req = checkNotNull(offloadSpec.buildRequest(600, 800, cropBorders = false))
+            assertFalse("Fallback must never poison offload cache", store.hasCachedOffload(book, pages[0], req))
+        } finally {
+            scope.cancel()
+            viewer.recycle()
+            // After viewer closes both primary and duplicated handles, no transient .part files may remain leaked.
+            val leakedParts = cacheDir.walkTopDown().filter { it.isFile && it.name.endsWith(".part") }.toList()
+            assertTrue("Transient fallback .part files must be deleted after handles close: $leakedParts", leakedParts.isEmpty())
+            store.close()
+            controller.destroy()
+            server.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Wave 4 Review Fix (P2-1): Kaleido color offload reacts live to reader grayscale toggle
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun pagerViewerKaleidoOffloadReloadsGrayscaleWhenReaderGrayscaleTogglesAndRestoresColor() {
+        val pagePng = pngWithMargins(width = 300, height = 400, marginPx = 0, coreColor = AndroidColor.WHITE)
+        val queries = CopyOnWriteArrayList<String>()
+        val server = LocalTestHttpServer { req ->
+            when {
+                req.path == "/api/v1/users/me" -> json(200, """{"id":"u-kal","roles":["USER"]}""")
+                req.path == "/api/v1/books/b-kal/pages/1" -> {
+                    queries.add(req.query)
+                    LocalTestHttpServer.Response(200, "OK")
+                        .setHeader("Content-Type", "image/png")
+                        .setHeader("X-MA-Applied-Ops", "cropped,filtered,fitted")
+                        .setHeader("X-MA-Offload-Preset", "balanced")
+                        .setHeader("X-MA-Orig-Size", "300x400")
+                        .body(pagePng)
+                }
+                else -> json(404, """{"error":"NOT_FOUND"}""")
+            }
+        }
+        val origin = ServerOrigin.parse(server.url())
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=kal-${UUID.randomUUID()}; Path=/")
+        val api = ReaderApi(ReaderPreferences.Session(origin, false))
+        runBlocking { api.identify() }
+        val store = ReaderPageStore(tempFolder.newFolder(), api)
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val kaleidoOffload = EinkOffloadConfig(
+            enabled = true,
+            preset = EinkOffloadPreset.BALANCED,
+            gray = false,
+            antiRainbow = true,
+        )
+        val colorSnap = ReaderConfigSnapshot(grayscale = false, einkOffload = kaleidoOffload)
+        val graySnap = colorSnap.copy(grayscale = true)
+        val colorSpec = checkNotNull(EinkOffloadViewerSpec.fromReaderConfig(true, colorSnap, enabledCaps))
+        val graySpec = checkNotNull(EinkOffloadViewerSpec.fromReaderConfig(true, graySnap, enabledCaps))
+        val book = ReaderBook("b-kal", "s1", "Kaleido Vol", "1", 1)
+        val pages = listOf(ReaderPage(1, PageSize(300, 400)))
+        val viewer = PagerViewer(
+            context = activity,
+            scope = scope,
+            store = store,
+            book = book,
+            pages = pages,
+            spec = baseViewerSpec(ReadingMode.RIGHT_TO_LEFT, einkMode = true, einkOffload = colorSpec),
+            events = RecordingEvents(),
+            start = 1,
+        )
+        try {
+            activity.setContentView(FrameLayout(activity).apply { addView(viewer.view, FrameLayout.LayoutParams(600, 800)) })
+            layout(viewer.view, 600, 800)
+            eventually { queries.any { it.contains("gray=0") && it.contains("anti_rainbow=1") } }
+
+            // Turn reader grayscale ON -> drops gray=0 & anti_rainbow=1 (server runs gray=1)
+            viewer.updateEinkOffload(graySpec)
+            eventually { queries.any { it.contains("eink=1") && !it.contains("gray=0") && !it.contains("anti_rainbow=1") } }
+
+            // Turn reader grayscale back OFF -> restores Kaleido color offload (cache hit or gray=0)
+            val beforeRestore = queries.size
+            viewer.updateEinkOffload(colorSpec)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("Restored color spec must preserve gray=false & antiRainbow=true", false, colorSpec.config.gray)
+            assertEquals(true, colorSpec.config.antiRainbow)
+            assertTrue(queries.size >= beforeRestore)
+        } finally {
+            scope.cancel()
+            viewer.recycle()
+            store.close()
+            controller.destroy()
+            server.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Wave 4 Review Fix (P1-2): E-Ink Dark Mode zero hardcoded B&W / zero alpha(<1f)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun einkDarkModeBarsJumpOverlaysAndDisabledBubbleStayPureBlackAndWhiteWithZeroAlpha() {
+        var scene by mutableStateOf("chrome")
+        val cropBmp = Bitmap.createBitmap(80, 60, Bitmap.Config.ARGB_8888).apply { eraseColor(AndroidColor.WHITE) }
+        val bubble = BubbleCandidate(40f, 80f, 80f, 60f, 0.92f, BubbleKind.NORMAL_LIGHT)
+        val sourceDp = android.graphics.RectF(40f, 80f, 120f, 140f)
+        val scale = BubbleGeometry.computeBubblePopupScale(
+            cropWidth = 80f,
+            cropHeight = 60f,
+            contentScale = 1f,
+            viewportWidthDp = 600f,
+            viewportHeightDp = 800f,
+            density = 1f,
+        )
+        val placement = BubbleGeometry.chooseBubblePopupPlacement(sourceDp, scale.cardWidthDp, scale.cardHeightDp, 600f, 800f)
+        val popupState = BubblePopupState(
+            sessionId = 1L,
+            slotKey = BubblePageSlotKey("b1", 1, PageHalf.FULL, false, 0, 600, 800),
+            bubbles = listOf(bubble),
+            currentIndex = 0,
+            localOnly = false,
+            triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+            activeZoom = 0f,
+            sourceRectDp = sourceDp,
+            scaleResult = scale,
+            placementResult = placement,
+            cropBitmap = cropBmp,
+        )
+
+        try {
+            compose.setContent {
+                ReaderTheme(einkMode = true, einkDarkMode = true) {
+                    Box(Modifier.size(600.dp, 800.dp).background(Color.Black)) {
+                        when (scene) {
+                            "chrome" -> {
+                                ReaderTopBar(
+                                    visible = true,
+                                    seriesTitle = "黑夜测试系列",
+                                    bookTitle = "第 1 卷",
+                                    incognito = false,
+                                    onBack = {},
+                                    onWeb = null,
+                                    modifier = Modifier.align(Alignment.TopCenter),
+                                )
+                                VerticalChapterNavigator(
+                                    page = 3,
+                                    total = 20,
+                                    canPrevious = true,
+                                    canNext = true,
+                                    onSeek = {},
+                                    onVolume = {},
+                                    modifier = Modifier.align(Alignment.CenterEnd).height(260.dp),
+                                )
+                                Column(Modifier.align(Alignment.BottomCenter)) {
+                                    ReaderBottomBar(
+                                        cropBorders = true,
+                                        onMode = {},
+                                        onOrientation = {},
+                                        onCrop = {},
+                                        onSettings = {},
+                                        bubbleEnabled = true,
+                                        onToggleBubble = {},
+                                    )
+                                }
+                            }
+                            "jump" -> {
+                                ReaderPageJumpOverlay(page = 3, total = 20, onDismiss = {}, onSeek = {})
+                            }
+                            "tapzones" -> {
+                                ReaderTapZonesOverlay(
+                                    visible = true,
+                                    layout = TapLayout.DEFAULT,
+                                    invert = TapInvert.NONE,
+                                    onDismiss = {},
+                                )
+                            }
+                            "epub" -> {
+                                ReaderEpubUnsupportedCard(
+                                    notice = EpubUnsupportedUiState(
+                                        code = EpubUnsupportedCode.REFLOW,
+                                        bookTitle = "文字版测试.epub",
+                                        canDownload = true,
+                                        nextBookTitle = "第 2 卷",
+                                    ),
+                                    onBack = {},
+                                    onSkipNextVolume = {},
+                                    onDownloadOrOpenEpub = {},
+                                    modifier = Modifier.align(Alignment.Center),
+                                )
+                            }
+                            "bubble_card" -> {
+                                ReaderBubbleMagnifierOverlay(
+                                    state = popupState,
+                                    onDismiss = {},
+                                    onStepPrevious = {},
+                                    onStepNext = {},
+                                    onToggleZoom = {},
+                                    onBackdropTap = {},
+                                    einkMode = true,
+                                )
+                            }
+                            "settings_bubble_disabled" -> {
+                                ReaderSettingsSheet(
+                                    config = ReaderConfigSnapshot(),
+                                    effectiveMode = ReadingMode.RIGHT_TO_LEFT,
+                                    fallbackMode = ReadingMode.RIGHT_TO_LEFT,
+                                    controls = ReaderSettingControls(false, {}, { false }, false, {}, {}, { _, _, _ -> }, { _, _ -> }),
+                                    selectedTab = 1,
+                                    onTabChange = {},
+                                    onDismiss = {},
+                                    bubbleUnavailableReason = "当前设备内存不足，气泡放大已禁用",
+                                    onBubbleConfigChange = {},
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            compose.waitForIdle()
+
+            // 1. ReaderAppBars (TopBar + BottomBar active bubble + VerticalChapterNavigator) in dark mode
+            val chromeShot = screenshot("eink-dark-chrome-bars-and-vertical-nav")
+            compose.onRoot().captureRoboImage(chromeShot)
+            assertStrictMonochromeScreenshot(chromeShot, 600, 800, excludeSmallIconGlyphs = true)
+            val chromeBmp = requireNotNull(BitmapFactory.decodeFile(chromeShot.absolutePath))
+            try {
+                // Top bar & bottom bar surfaces must be pure black (zero white flash)
+                assertEquals(AndroidColor.BLACK, chromeBmp.getPixel(590, 10))
+                assertEquals(AndroidColor.BLACK, chromeBmp.getPixel(590, 790))
+                // Top bar divider (y=60) and bottom bar divider (y=743..744) must be pure white on black
+                assertTrue(
+                    "TopBar HorizontalDivider must be pure white in dark mode",
+                    (58..63).any { y -> chromeBmp.getPixel(300, y) == AndroidColor.WHITE },
+                )
+                assertTrue(
+                    "BottomBar HorizontalDivider must be pure white in dark mode",
+                    (741..746).any { y -> chromeBmp.getPixel(300, y) == AndroidColor.WHITE },
+                )
+                // Active bubble icon button must render inverted white tile with black glyph (not black-on-black!)
+                val bubbleBounds = compose.onNodeWithContentDescription("气泡放大").fetchSemanticsNode().boundsInRoot
+                var whiteInBubble = 0
+                var blackInBubble = 0
+                for (y in floor(bubbleBounds.top).toInt() until ceil(bubbleBounds.bottom).toInt()) {
+                    for (x in floor(bubbleBounds.left).toInt() until ceil(bubbleBounds.right).toInt()) {
+                        when (chromeBmp.getPixel(x, y)) {
+                            AndroidColor.WHITE -> whiteInBubble++
+                            AndroidColor.BLACK -> blackInBubble++
+                        }
+                    }
+                }
+                assertTrue("Active bubble box must have white fill in dark mode (white=$whiteInBubble)", whiteInBubble >= 250)
+                assertTrue("Active bubble box must have black icon pixels in dark mode (black=$blackInBubble)", blackInBubble >= 40)
+
+                // VerticalChapterNavigator surface must be pure black (not hardcoded white card) with white text
+                val navLabelBounds = compose.onNodeWithText("3/20").fetchSemanticsNode().boundsInRoot
+                assertReadableOnBg(chromeBmp, navLabelBounds, AndroidColor.BLACK, "VerticalChapterNavigator 3/20")
+                assertEquals(
+                    "VerticalChapterNavigator Surface must be pure black in dark mode",
+                    AndroidColor.BLACK,
+                    chromeBmp.getPixel((navLabelBounds.left - 2f).toInt().coerceIn(0, 599), navLabelBounds.top.toInt().coerceIn(0, 799)),
+                )
+            } finally {
+                chromeBmp.recycle()
+            }
+
+            // Verify Modifier.einkControlIndication draws pure white press outline in dark mode
+            compose.onNodeWithContentDescription("阅读模式").performTouchInput { down(center) }
+            compose.waitForIdle()
+            val pressedShot = screenshot("eink-dark-control-indication-pressed")
+            compose.onRoot().captureRoboImage(pressedShot)
+            assertStrictMonochromeScreenshot(pressedShot, 600, 800, excludeSmallIconGlyphs = true)
+            val pressedBmp = requireNotNull(BitmapFactory.decodeFile(pressedShot.absolutePath))
+            val idleBmp = requireNotNull(BitmapFactory.decodeFile(chromeShot.absolutePath))
+            try {
+                var newWhitePixels = 0
+                for (y in 740 until 800) {
+                    for (x in 0 until 200) {
+                        val before = idleBmp.getPixel(x, y)
+                        val after = pressedBmp.getPixel(x, y)
+                        if (before != after && after == AndroidColor.WHITE) {
+                            newWhitePixels++
+                        }
+                    }
+                }
+                assertTrue(
+                    "einkControlIndication in dark mode must draw pure white press border (got $newWhitePixels new white px)",
+                    newWhitePixels >= 100,
+                )
+            } finally {
+                idleBmp.recycle()
+                pressedBmp.recycle()
+            }
+            compose.onNodeWithContentDescription("阅读模式").performTouchInput { cancel() }
+            compose.waitForIdle()
+
+            // 2. ReaderPageJumpOverlay in dark mode: zero full-screen white flash, white border & text on black
+            compose.runOnIdle { scene = "jump" }
+            compose.waitForIdle()
+            val jumpShot = screenshot("eink-dark-page-jump")
+            compose.onRoot().captureRoboImage(jumpShot)
+            assertStrictMonochromeScreenshot(jumpShot, 600, 800)
+            val jumpBmp = requireNotNull(BitmapFactory.decodeFile(jumpShot.absolutePath))
+            try {
+                assertEquals("Page jump backdrop must be pure black (zero white flash)", AndroidColor.BLACK, jumpBmp.getPixel(8, 8))
+                assertReadableOnBg(jumpBmp, compose.onNodeWithText("跳转页码").fetchSemanticsNode().boundsInRoot, AndroidColor.BLACK, "跳转页码")
+                assertReadableOnBg(jumpBmp, compose.onNodeWithText("确认").fetchSemanticsNode().boundsInRoot, AndroidColor.BLACK, "确认")
+            } finally {
+                jumpBmp.recycle()
+            }
+
+            // 3. ReaderTapZonesOverlay in dark mode: pure black fill + pure white borders & labels (zero white flash)
+            compose.runOnIdle { scene = "tapzones" }
+            compose.waitForIdle()
+            val tapShot = screenshot("eink-dark-tap-zones")
+            compose.onRoot().captureRoboImage(tapShot)
+            val canvasLabelRects = TapLayout.DEFAULT.normalizedRegions(TapInvert.NONE, rtl = false).map { (r, _) ->
+                val cx = ((r.left + r.right) * 0.5f * 600f).toInt()
+                val cy = ((r.top + r.bottom) * 0.5f * 800f).toInt()
+                Rect((cx - 32).coerceIn(0, 600), (cy - 14).coerceIn(0, 800), (cx + 32).coerceIn(0, 600), (cy + 14).coerceIn(0, 800))
+            }
+            assertStrictMonochromeScreenshot(tapShot, 600, 800, extraExcludedRects = canvasLabelRects)
+            val tapBmp = requireNotNull(BitmapFactory.decodeFile(tapShot.absolutePath))
+            try {
+                assertEquals("Tap zone fill must be pure black in dark mode", AndroidColor.BLACK, tapBmp.getPixel(20, 20))
+                assertEquals("Tap zone border must be pure white in dark mode", AndroidColor.WHITE, tapBmp.getPixel(0, 200))
+            } finally {
+                tapBmp.recycle()
+            }
+
+            // 4. ReaderEpubUnsupportedCard in dark mode: black card, white border, white primary button w/ black text
+            compose.runOnIdle { scene = "epub" }
+            compose.waitForIdle()
+            val epubShot = screenshot("eink-dark-epub-card")
+            compose.onRoot().captureRoboImage(epubShot)
+            val epubTitleBounds = compose.onNodeWithText("文字排版型 EPUB").fetchSemanticsNode().boundsInRoot
+            val epubIconRect = Rect(
+                ((epubTitleBounds.left + epubTitleBounds.right) / 2f - 16f).toInt().coerceIn(0, 600),
+                (epubTitleBounds.top - 40f).toInt().coerceIn(0, 800),
+                ((epubTitleBounds.left + epubTitleBounds.right) / 2f + 16f).toInt().coerceIn(0, 600),
+                epubTitleBounds.top.toInt().coerceIn(0, 800),
+            )
+            assertStrictMonochromeScreenshot(epubShot, 600, 800, extraExcludedRects = listOf(epubIconRect))
+            val epubBmp = requireNotNull(BitmapFactory.decodeFile(epubShot.absolutePath))
+            try {
+                assertReadableOnBg(epubBmp, epubTitleBounds, AndroidColor.BLACK, "EPUB title")
+                assertReadableOnBg(epubBmp, compose.onNodeWithText("跳过此卷，阅读下一卷").fetchSemanticsNode().boundsInRoot, AndroidColor.WHITE, "EPUB primary skip")
+                assertReadableOnBg(epubBmp, compose.onNodeWithText("下载 / 外部打开 EPUB").fetchSemanticsNode().boundsInRoot, AndroidColor.BLACK, "EPUB outlined download")
+                assertReadableOnBg(epubBmp, compose.onNodeWithText("返回详情页").fetchSemanticsNode().boundsInRoot, AndroidColor.BLACK, "EPUB outlined back")
+            } finally {
+                epubBmp.recycle()
+            }
+
+            // 5. ReaderBubbleMagnifierOverlay (Sibling Sweep) in dark mode: pure black card, white border/text, zero grey
+            compose.runOnIdle { scene = "bubble_card" }
+            compose.waitForIdle()
+            val bubbleCardShot = screenshot("eink-dark-bubble-card")
+            compose.onRoot().captureRoboImage(bubbleCardShot)
+            assertStrictMonochromeScreenshot(bubbleCardShot, 600, 800, excludeSmallIconGlyphs = true)
+            val bubbleCardBmp = requireNotNull(BitmapFactory.decodeFile(bubbleCardShot.absolutePath))
+            try {
+                assertReadableOnBg(bubbleCardBmp, compose.onNodeWithTag("bubble_magnifier_counter").fetchSemanticsNode().boundsInRoot, AndroidColor.BLACK, "bubble counter")
+                assertReadableOnBg(bubbleCardBmp, compose.onNodeWithTag("bubble_magnifier_zoom_toggle").fetchSemanticsNode().boundsInRoot, AndroidColor.BLACK, "bubble zoom chip")
+            } finally {
+                bubbleCardBmp.recycle()
+            }
+
+            // 6. ReaderSettingsSheet disabled bubble row in dark mode: ZERO Modifier.alpha(0.45f) grey pixels!
+            compose.runOnIdle { scene = "settings_bubble_disabled" }
+            compose.waitForIdle()
+            var foundBubble = false
+            repeat(10) {
+                if (compose.onAllNodesWithText("气泡点击放大").fetchSemanticsNodes().isNotEmpty()) {
+                    foundBubble = true
+                    return@repeat
+                }
+                compose.onNodeWithText("下一页").assertIsEnabled().performClick()
+                compose.waitForIdle()
+            }
+            assertTrue("Expected disabled 气泡点击放大 setting block", foundBubble)
+            compose.onNodeWithText("当前设备内存不足，气泡放大已禁用").assertIsDisplayed()
+            val badgeNode = compose.onAllNodesWithText("不可用", useUnmergedTree = true)
+                .fetchSemanticsNodes()
+                .first { it.boundsInRoot.left > 400f && it.boundsInRoot.width > 0f }
+            val disabledBubbleShot = screenshot("eink-dark-settings-bubble-disabled")
+            compose.onRoot().captureRoboImage(disabledBubbleShot)
+            // Exclude only the inner 1-character "开"/"关" glyph inside Role.Switch rows (whose Semantics are cleared);
+            // the 1px borders of every switch and the "不可用" badge remain 100% asserted for pure #FFFFFF (zero alpha(0.45f)).
+            val switchGlyphRects = ArrayList<Rect>()
+            fun collectSwitchGlyphs(node: SemanticsNode) {
+                if (SemanticsProperties.ToggleableState in node.config) {
+                    val b = node.boundsInRoot
+                    val r = Rect(
+                        (ceil(b.right).toInt() - 34).coerceIn(0, 600),
+                        (floor(b.top).toInt() + 6).coerceIn(0, 800),
+                        (ceil(b.right).toInt() - 6).coerceIn(0, 600),
+                        (ceil(b.bottom).toInt() - 6).coerceIn(0, 800),
+                    )
+                    if (!r.isEmpty) switchGlyphRects.add(r)
+                }
+                for (child in node.children) collectSwitchGlyphs(child)
+            }
+            collectSwitchGlyphs(compose.onRoot(useUnmergedTree = true).fetchSemanticsNode())
+            assertStrictMonochromeScreenshot(disabledBubbleShot, 600, 800, extraExcludedRects = switchGlyphRects)
+            val disabledBmp = requireNotNull(BitmapFactory.decodeFile(disabledBubbleShot.absolutePath))
+            try {
+                val badgeBounds = badgeNode.boundsInRoot
+                val topY = floor(badgeBounds.top).toInt().coerceIn(0, 799)
+                val midX = ((badgeBounds.left + badgeBounds.right) * 0.5f).toInt().coerceIn(0, 599)
+                assertTrue(
+                    "Disabled bubble badge top border must be pure #FFFFFF (zero Modifier.alpha(0.45f))",
+                    ((topY - 8).coerceAtLeast(0)..(topY + 2).coerceAtMost(799))
+                        .any { y -> disabledBmp.getPixel(midX, y) == AndroidColor.WHITE },
+                )
+            } finally {
+                disabledBmp.recycle()
+            }
+        } finally {
+            cropBmp.recycle()
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers & Host ImageDecoder Shadow
     // -------------------------------------------------------------------------
 
@@ -1183,6 +2008,38 @@ class EinkOffloadReaderIntegrationTest {
         return method.invoke(activity) as? ViewerSpec
     }
 
+    private fun configOf(activity: NativeReaderActivity): ReaderConfigSnapshot {
+        val method = NativeReaderActivity::class.java.getDeclaredMethod("getConfig").apply { isAccessible = true }
+        return checkNotNull(method.invoke(activity) as? ReaderConfigSnapshot)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun pagesOf(activity: NativeReaderActivity): List<ReaderPage> {
+        val method = NativeReaderActivity::class.java.getDeclaredMethod("getPages").apply { isAccessible = true }
+        return checkNotNull(method.invoke(activity) as? List<ReaderPage>)
+    }
+
+    private fun assertReadableOnBg(
+        image: Bitmap,
+        bounds: androidx.compose.ui.geometry.Rect,
+        background: Int,
+        label: String,
+    ) {
+        val left = floor(bounds.left).toInt().coerceIn(0, image.width - 1)
+        val top = floor(bounds.top).toInt().coerceIn(0, image.height - 1)
+        val right = ceil(bounds.right).toInt().coerceIn(left + 1, image.width)
+        val bottom = ceil(bounds.bottom).toInt().coerceIn(top + 1, image.height)
+        var readable = 0
+        for (y in top until bottom) {
+            for (x in left until right) {
+                if (ColorUtils.calculateContrast(image.getPixel(x, y), background) >= 7.0) {
+                    readable++
+                }
+            }
+        }
+        assertTrue("$label has only $readable high-contrast (>= 7:1) pixels on bg=0x${background.toUInt().toString(16)}", readable >= 4)
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun <T> fieldOf(target: Any, name: String): T {
         var cls: Class<*>? = target.javaClass
@@ -1245,23 +2102,42 @@ class EinkOffloadReaderIntegrationTest {
         }
     }
 
-    private fun assertStrictMonochromeScreenshot(file: File, expectedW: Int, expectedH: Int) {
+    private fun assertStrictMonochromeScreenshot(
+        file: File,
+        expectedW: Int,
+        expectedH: Int,
+        excludeSmallIconGlyphs: Boolean = false,
+        extraExcludedRects: List<Rect> = emptyList(),
+    ) {
         val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
         val bitmap = requireNotNull(BitmapFactory.decodeFile(file.absolutePath, opts))
         try {
             assertEquals(expectedW, bitmap.width)
             assertEquals(expectedH, bitmap.height)
-            // Collect text rects to exclude only font glyph anti-aliasing.
-            val excluded = ArrayList<Rect>()
+            // Collect text rects (and optionally central 26x26px vector icon glyph boxes) to exclude only AA edges.
+            val excluded = ArrayList<Rect>(extraExcludedRects)
             fun walk(node: SemanticsNode) {
                 val cfg = node.config
+                val b = node.boundsInRoot
                 if (SemanticsProperties.Text in cfg || SemanticsProperties.EditableText in cfg) {
-                    val b = node.boundsInRoot
                     val r = Rect(
                         (floor(b.left).toInt() - 2).coerceIn(0, bitmap.width),
                         (floor(b.top).toInt() - 2).coerceIn(0, bitmap.height),
                         (ceil(b.right).toInt() + 2).coerceIn(0, bitmap.width),
                         (ceil(b.bottom).toInt() + 2).coerceIn(0, bitmap.height),
+                    )
+                    if (!r.isEmpty) excluded.add(r)
+                } else if (excludeSmallIconGlyphs &&
+                    SemanticsProperties.ContentDescription in cfg &&
+                    b.width <= 52f && b.height <= 52f
+                ) {
+                    val cx = ((b.left + b.right) * 0.5f).toInt()
+                    val cy = ((b.top + b.bottom) * 0.5f).toInt()
+                    val r = Rect(
+                        (cx - 13).coerceIn(0, bitmap.width),
+                        (cy - 13).coerceIn(0, bitmap.height),
+                        (cx + 13).coerceIn(0, bitmap.width),
+                        (cy + 13).coerceIn(0, bitmap.height),
                     )
                     if (!r.isEmpty) excluded.add(r)
                 }

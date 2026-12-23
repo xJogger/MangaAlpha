@@ -47,6 +47,7 @@ import io.github.xjogger.fakekomga115.reader.ui.EinkOffloadSettingsPanel
 import io.github.xjogger.fakekomga115.reader.ui.ReaderEinkDarkColors
 import io.github.xjogger.fakekomga115.reader.ui.ReaderTheme
 import io.github.xjogger.fakekomga115.reader.ui.einkOffloadSettingBlocks
+import io.github.xjogger.fakekomga115.reader.viewer.EinkOffloadViewerSpec
 import io.github.xjogger.fakekomga115.shell.LocalTestHttpServer
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
@@ -792,6 +793,88 @@ class EinkDarkModeAndOffloadTest {
             assertEquals(AndroidColor.WHITE, activity.window.navigationBarColor)
             assertTrue("Light mode must use dark status bar icons (isAppearanceLightStatusBars=true)", insetsCtrl.isAppearanceLightStatusBars)
         }
+    }
+
+    @Test
+    fun kaleidoColorOffloadHonorsReaderGrayscaleToggleAndRestoresColorWhenDisabled() {
+        val caps = EinkOffloadCapabilities(enabled = true, version = 1)
+        val kaleido = EinkOffloadConfig(
+            enabled = true,
+            preset = EinkOffloadPreset.BALANCED,
+            gray = false,
+            antiRainbow = true,
+        )
+        val colorSnap = ReaderConfigSnapshot(grayscale = false, einkOffload = kaleido)
+        val graySnap = colorSnap.copy(grayscale = true)
+
+        // 1. Kaleido color mode (grayscale = false) sends gray=0 & anti_rainbow=1
+        val colorReq = checkNotNull(
+            EinkOffloadRequest.fromReaderConfig(colorSnap, caps, 1072, 1448, cropBorders = true),
+        )
+        val colorParams = colorReq.toQueryParams().toMap()
+        assertFalse(colorReq.config.gray)
+        assertTrue(colorReq.config.antiRainbow)
+        assertEquals("0", colorParams["gray"])
+        assertEquals("1", colorParams["anti_rainbow"])
+
+        val colorViewerSpec = checkNotNull(
+            EinkOffloadViewerSpec.fromReaderConfig(einkMode = true, config = colorSnap, capabilities = caps),
+        )
+        assertFalse(colorViewerSpec.config.gray)
+        assertTrue(colorViewerSpec.config.antiRainbow)
+        val colorViewerReq = checkNotNull(colorViewerSpec.buildRequest(1072, 1448, cropBorders = true))
+        assertEquals(colorReq.canonicalKey(), colorViewerReq.canonicalKey())
+
+        // 2. Enabling reader grayscale forces gray=true, antiRainbow=false (drops gray=0 & anti_rainbow=1, changes cache key)
+        val forcedGrayReq = checkNotNull(
+            EinkOffloadRequest.fromReaderConfig(graySnap, caps, 1072, 1448, cropBorders = true),
+        )
+        val forcedGrayParams = forcedGrayReq.toQueryParams().toMap()
+        assertTrue(forcedGrayReq.config.gray)
+        assertFalse(forcedGrayReq.config.antiRainbow)
+        assertNull("Forced grayscale must omit gray=0 so server executes gray=1", forcedGrayParams["gray"])
+        assertNull("Forced grayscale must disable anti_rainbow", forcedGrayParams["anti_rainbow"])
+        assertNotEquals(
+            "Grayscale override must change offload canonical cache key",
+            colorReq.canonicalKey(),
+            forcedGrayReq.canonicalKey(),
+        )
+
+        val forcedGrayViewerSpec = checkNotNull(
+            EinkOffloadViewerSpec.fromReaderConfig(einkMode = true, config = graySnap, capabilities = caps),
+        )
+        assertTrue(forcedGrayViewerSpec.config.gray)
+        assertFalse(forcedGrayViewerSpec.config.antiRainbow)
+        assertNotEquals(colorViewerSpec, forcedGrayViewerSpec)
+        val forcedGrayViewerReq = checkNotNull(forcedGrayViewerSpec.buildRequest(1072, 1448, cropBorders = true))
+        assertEquals(forcedGrayReq.canonicalKey(), forcedGrayViewerReq.canonicalKey())
+
+        // 3. compareOriginal=true must NOT force grayscale override
+        val compareReq = checkNotNull(
+            EinkOffloadRequest.fromReaderConfig(graySnap, caps, 1072, 1448, cropBorders = true, compareOriginal = true),
+        )
+        assertFalse(compareReq.config.gray)
+        assertTrue(compareReq.config.antiRainbow)
+        assertEquals("0", compareReq.toQueryParams().toMap()["gray"])
+
+        val compareViewerSpec = checkNotNull(
+            EinkOffloadViewerSpec.fromReaderConfig(
+                einkMode = true,
+                config = graySnap,
+                capabilities = caps,
+                compareOriginal = true,
+            ),
+        )
+        assertFalse(compareViewerSpec.config.gray)
+        assertTrue(compareViewerSpec.config.antiRainbow)
+
+        // 4. Toggling reader grayscale back OFF restores Kaleido color offload & original cache key
+        val restoredReq = checkNotNull(
+            EinkOffloadRequest.fromReaderConfig(graySnap.copy(grayscale = false), caps, 1072, 1448, cropBorders = true),
+        )
+        assertEquals(colorReq.canonicalKey(), restoredReq.canonicalKey())
+        assertEquals("0", restoredReq.toQueryParams().toMap()["gray"])
+        assertEquals("1", restoredReq.toQueryParams().toMap()["anti_rainbow"])
     }
 
     @Test

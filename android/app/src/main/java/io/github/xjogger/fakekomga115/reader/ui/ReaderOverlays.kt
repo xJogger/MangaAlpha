@@ -62,6 +62,7 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter as ComposeColorFilter
 import androidx.compose.ui.graphics.ColorMatrix as ComposeColorMatrix
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -197,6 +198,10 @@ internal fun ReaderTapZonesOverlay(
     rtl: Boolean = false,
 ) {
     val einkMode = LocalReaderEinkMode.current
+    val colors = MaterialTheme.colorScheme
+    val einkFill = colors.surface
+    val einkStroke = colors.outline
+    val einkTextColor = colors.onSurface
     ReaderChromeVisibility(visible, modifier, enter = fadeIn(), exit = fadeOut()) {
         val regions = remember(layout, invert, rtl) { layout.normalizedRegions(invert, rtl) }
         val measurer = rememberTextMeasurer()
@@ -223,14 +228,14 @@ internal fun ReaderTapZonesOverlay(
                     val width = rect.width() * size.width
                     val height = rect.height() * size.height
                     if (einkMode) {
-                        drawRect(Color.White, Offset(left, top), Size(width, height))
-                        drawRect(Color.Black, Offset(left, top), Size(width, height), style = Stroke(2.dp.toPx()))
+                        drawRect(einkFill, Offset(left, top), Size(width, height))
+                        drawRect(einkStroke, Offset(left, top), Size(width, height), style = Stroke(2.dp.toPx()))
                     } else {
                         drawRect(color.copy(alpha = 0.78f), Offset(left, top), Size(width, height))
                     }
                     val text = measurer.measure(
                         label,
-                        TextStyle(color = if (einkMode) Color.Black else Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                        TextStyle(color = if (einkMode) einkTextColor else Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
                     )
                     if (text.size.width <= width && text.size.height <= height) {
                         drawText(
@@ -242,6 +247,7 @@ internal fun ReaderTapZonesOverlay(
             }
             Button(
                 onClick = onDismiss,
+                shape = if (einkMode) RectangleShape else ButtonDefaults.shape,
                 modifier = Modifier.align(Alignment.TopCenter)
                     .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top))
                     .padding(top = 12.dp),
@@ -376,7 +382,8 @@ internal fun ReaderEpubUnsupportedCard(
         .semantics { liveRegion = LiveRegionMode.Polite }
     Card(
         modifier = cardModifier,
-        border = if (einkMode) BorderStroke(1.5.dp, Color.Black) else null,
+        shape = if (einkMode) RectangleShape else CardDefaults.shape,
+        border = if (einkMode) BorderStroke(1.5.dp, colors.outline) else null,
         colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerHigh, contentColor = colors.onSurface),
     ) {
         val contentModifier = Modifier
@@ -390,7 +397,7 @@ internal fun ReaderEpubUnsupportedCard(
             Icon(
                 imageVector = if (notice.code == EpubUnsupportedCode.DRM) ReaderIcons.Lock else ReaderIcons.BookOpen,
                 contentDescription = null,
-                tint = if (einkMode) Color.Black else colors.primary,
+                tint = colors.primary,
             )
             Text(
                 text = notice.title,
@@ -422,17 +429,18 @@ internal fun ReaderEpubUnsupportedCard(
                     Button(
                         onClick = onSkipNextVolume,
                         enabled = !notice.downloading,
+                        shape = if (einkMode) RectangleShape else ButtonDefaults.shape,
                         colors = if (einkMode) {
                             ButtonDefaults.buttonColors(
-                                containerColor = Color.Black,
-                                contentColor = Color.White,
-                                disabledContainerColor = Color.White,
-                                disabledContentColor = Color.Black,
+                                containerColor = colors.primary,
+                                contentColor = colors.onPrimary,
+                                disabledContainerColor = colors.surface,
+                                disabledContentColor = colors.onSurface,
                             )
                         } else {
                             ButtonDefaults.buttonColors()
                         },
-                        border = if (einkMode && notice.downloading) BorderStroke(1.dp, Color.Black) else null,
+                        border = if (einkMode && notice.downloading) BorderStroke(1.dp, colors.outline) else null,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("跳过此卷，阅读下一卷", textAlign = TextAlign.Center)
@@ -448,17 +456,18 @@ internal fun ReaderEpubUnsupportedCard(
                         !hasSkip -> Button(
                             onClick = onDownloadOrOpenEpub,
                             enabled = !notice.downloading,
+                            shape = if (einkMode) RectangleShape else ButtonDefaults.shape,
                             colors = if (einkMode) {
                                 ButtonDefaults.buttonColors(
-                                    containerColor = Color.Black,
-                                    contentColor = Color.White,
-                                    disabledContainerColor = Color.White,
-                                    disabledContentColor = Color.Black,
+                                    containerColor = colors.primary,
+                                    contentColor = colors.onPrimary,
+                                    disabledContainerColor = colors.surface,
+                                    disabledContentColor = colors.onSurface,
                                 )
                             } else {
                                 ButtonDefaults.buttonColors()
                             },
-                            border = if (einkMode && notice.downloading) BorderStroke(1.dp, Color.Black) else null,
+                            border = if (einkMode && notice.downloading) BorderStroke(1.dp, colors.outline) else null,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(downloadLabel, textAlign = TextAlign.Center)
@@ -466,12 +475,13 @@ internal fun ReaderEpubUnsupportedCard(
                         einkMode -> OutlinedButton(
                             onClick = onDownloadOrOpenEpub,
                             enabled = !notice.downloading,
-                            border = BorderStroke(1.dp, Color.Black),
+                            shape = RectangleShape,
+                            border = BorderStroke(1.dp, colors.outline),
                             colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = Color.White,
-                                contentColor = Color.Black,
-                                disabledContainerColor = Color.White,
-                                disabledContentColor = Color.Black,
+                                containerColor = colors.surface,
+                                contentColor = colors.onSurface,
+                                disabledContainerColor = colors.surface,
+                                disabledContentColor = colors.onSurface,
                             ),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -489,10 +499,11 @@ internal fun ReaderEpubUnsupportedCard(
                 if (einkMode) {
                     OutlinedButton(
                         onClick = onBack,
-                        border = BorderStroke(1.dp, Color.Black),
+                        shape = RectangleShape,
+                        border = BorderStroke(1.dp, colors.outline),
                         colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = Color.White,
-                            contentColor = Color.Black,
+                            containerColor = colors.surface,
+                            contentColor = colors.onSurface,
                         ),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
