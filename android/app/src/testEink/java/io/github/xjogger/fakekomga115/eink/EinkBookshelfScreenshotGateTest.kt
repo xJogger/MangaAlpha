@@ -13,6 +13,9 @@ import android.view.View
 import android.view.WindowManager
 import android.view.inspector.WindowInspector
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.snapshots.Snapshot
@@ -41,6 +44,11 @@ import androidx.compose.ui.test.isEditable
 import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.github.takahirom.roborazzi.captureScreenRoboImage
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
+import io.github.xjogger.fakekomga115.reader.ui.EinkButton
+import io.github.xjogger.fakekomga115.reader.ui.EinkModalSheet
+import io.github.xjogger.fakekomga115.reader.ui.ReaderTheme
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import io.github.xjogger.fakekomga115.shell.TofuCertStore
 import io.github.xjogger.fakekomga115.shell.TofuCertificateUntrustedException
@@ -309,19 +317,173 @@ class EinkBookshelfScreenshotGateTest {
     }
 
     // -------------------------------------------------------------------------
-    // 4. Complete Settings Screen (All 4 Pages Reachable, Zero Scroll, Pure B&W)
+    // 4. Complete Settings Screen (All 5 Pages Reachable, Zero Scroll, Pure B&W)
     // -------------------------------------------------------------------------
 
     @Test
     @Config(qualifiers = QUALIFIER_6_INCH)
     fun settingsAllFourPages6Inch600x800ReachableZeroScrollAndPureMonochrome() {
-        verifySettingsAllFourPages(tag = "600x800", expectedW = 600, expectedH = 800, captureAllPages = true)
+        verifySettingsAllFivePages(tag = "600x800", expectedW = 600, expectedH = 800, captureAllPages = true)
     }
 
     @Test
     @Config(qualifiers = QUALIFIER_10_3_INCH)
     fun settingsAllFourPages10Inch1404x1872ReachableZeroScrollAndPureMonochrome() {
-        verifySettingsAllFourPages(tag = "1404x1872", expectedW = 1404, expectedH = 1872, captureAllPages = false)
+        verifySettingsAllFivePages(tag = "1404x1872", expectedW = 1404, expectedH = 1872, captureAllPages = false)
+    }
+
+    // -------------------------------------------------------------------------
+    // 4b. Pure Black & White Dark Mode (Decision D1) Purity & Reader Modal Sheet
+    // -------------------------------------------------------------------------
+
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH)
+    fun darkModeShelfSettingsAndReaderModalSheet6Inch600x800ArePureBlackAndWhiteWithZeroAlpha() {
+        val loadedCovers = AtomicInteger(0)
+        val coverLoader = createMonochromeCoverLoader(loadedCovers, missingItemId = "s-6")
+        var measuredPageSize = 0
+        val remountPass = mutableIntStateOf(0)
+        val tiles = sampleHomeTiles()
+        val darkPrefs = EinkShelfPrefs(
+            gridDensity = EinkGridDensity.STANDARD,
+            textScale = EinkTextScale.NORMAL,
+            darkMode = true,
+        )
+        compose.setContent {
+            key(remountPass.intValue) {
+                EinkMonoTheme(darkMode = true) {
+                    EinkShelfGridScreen(
+                        route = EinkRoute.Home(view = EinkHomeView.RECENT, page = 0),
+                        origin = origin,
+                        coverLoader = coverLoader,
+                        userId = "u-1",
+                        coverVersion = "1",
+                        prefs = darkPrefs,
+                        libraries = sampleLibraries(),
+                        headerTitle = "首页",
+                        tiles = tiles,
+                        totalElements = 24L,
+                        totalPages = 3,
+                        loading = false,
+                        errorMessage = null,
+                        showSearchDialog = false,
+                        showJumpDialog = false,
+                        showLibraryPicker = false,
+                        onPageSizeMeasured = { measuredPageSize = it },
+                        onSelectHomeView = {},
+                        onSelectLibrary = {},
+                        onSelectSort = {},
+                        onToggleMerge = {},
+                        onOpenSearchDialog = {},
+                        onDismissSearchDialog = {},
+                        onApplySearch = {},
+                        onOpenJumpDialog = {},
+                        onDismissJumpDialog = {},
+                        onJumpPage = {},
+                        onOpenLibraryPicker = {},
+                        onDismissLibraryPicker = {},
+                        onPreviousPage = {},
+                        onNextPage = {},
+                        onRetry = {},
+                        onBackSubPage = {},
+                        onOpenSettings = {},
+                        onSelectTab = {},
+                        onToggleDarkMode = {},
+                    )
+                }
+            }
+        }
+        waitForCoversRendered(
+            coverLoader = coverLoader,
+            expectedCachedCovers = 5,
+            isReady = { measuredPageSize > 0 && loadedCovers.get() >= 5 },
+            absentFallbackTexts = listOf("钢之", "葬送", "迷宫", "光死", "虫师"),
+            triggerRemount = { remountPass.intValue++ },
+        )
+        assertNoScrollableNodes()
+        compose.onNodeWithText("日间").assertFullyDisplayed()
+        compose.onNodeWithText("搜索").assertFullyDisplayed()
+        compose.onNodeWithText("设置").assertFullyDisplayed()
+
+        val darkShelfFile = screenshot("eink-shelf-home-dark-600x800")
+        compose.onRoot().captureRoboImage(darkShelfFile)
+        val coverExclusionRects = computeTileCoverExclusionRects(tiles.map { it.title })
+        assertRootScreenshotPurity(
+            file = darkShelfFile,
+            expectedW = 600,
+            expectedH = 800,
+            extraExcludedRects = coverExclusionRects,
+        )
+        // In dark mode, active bottom tab is pure white (#FFFFFF) and inactive tab is pure black (#000000).
+        val bmp = decodeRawPng(darkShelfFile)
+        try {
+            val activeBounds = compose.onNodeWithText("首页").fetchSemanticsNode().boundsInRoot
+            val inactiveBounds = compose.onNodeWithText("书库").fetchSemanticsNode().boundsInRoot
+            assertEquals(
+                "Dark mode active tab must be pure white",
+                PURE_WHITE,
+                bmp.getPixel((activeBounds.left + 8f).toInt(), activeBounds.center.y.toInt()),
+            )
+            assertEquals(
+                "Dark mode inactive tab must be pure black",
+                PURE_BLACK,
+                bmp.getPixel((inactiveBounds.left + 8f).toInt(), inactiveBounds.center.y.toInt()),
+            )
+            // Outer top-left margin must be pure black
+            assertEquals("Dark mode canvas must be pure black", PURE_BLACK, bmp.getPixel(2, 2))
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH)
+    fun readerEinkDarkModalSheet6Inch600x800ZeroAlphaScrimAndPureBlackAndWhite() {
+        compose.setContent {
+            ReaderTheme(einkMode = true, einkDarkMode = true) {
+                // Pure white page backdrop proves that the translucent scrim passed below is
+                // stripped to Color.Transparent (0% alpha, zero grey darkening over the page).
+                Box(
+                    modifier = androidx.compose.ui.Modifier
+                        .fillMaxSize()
+                        .background(androidx.compose.ui.graphics.Color.White),
+                ) {
+                    EinkModalSheet(
+                        onDismiss = {},
+                        title = "阅读设置",
+                        scrim = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.48f),
+                        blocks = listOf(
+                            { EinkButton("均衡清晰", selected = true) {} },
+                            { EinkButton("网点极致锐利", selected = false) {} },
+                        ),
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("阅读设置").assertFullyDisplayed()
+        compose.onNodeWithText("均衡清晰").assertFullyDisplayed()
+        compose.onNodeWithText("网点极致锐利").assertFullyDisplayed()
+
+        val sheetFile = screenshot("eink-reader-modal-dark-600x800")
+        compose.onRoot().captureRoboImage(sheetFile)
+        assertRootScreenshotPurity(sheetFile, expectedW = 600, expectedH = 800)
+        val bmp = decodeRawPng(sheetFile)
+        try {
+            assertEquals(
+                "Area above dark EinkModalSheet must stay pure white (zero alpha scrim)",
+                PURE_WHITE,
+                bmp.getPixel(10, 10),
+            )
+            val sheetBounds = compose.onNodeWithText("阅读设置").fetchSemanticsNode().boundsInRoot
+            assertEquals(
+                "Dark EinkModalSheet surface must be pure black",
+                PURE_BLACK,
+                bmp.getPixel(2, sheetBounds.center.y.toInt()),
+            )
+        } finally {
+            bmp.recycle()
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -754,7 +916,7 @@ class EinkBookshelfScreenshotGateTest {
         )
     }
 
-    private fun verifySettingsAllFourPages(
+    private fun verifySettingsAllFivePages(
         tag: String,
         expectedW: Int,
         expectedH: Int,
@@ -763,6 +925,16 @@ class EinkBookshelfScreenshotGateTest {
         TofuCertStore.pin(
             "https://manga.example.com",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        val offloadState = androidx.compose.runtime.mutableStateOf(EinkOffloadConfig(enabled = true))
+        val caps = EinkOffloadCapabilities(
+            enabled = true,
+            version = 1,
+            presets = listOf("balanced", "crisp_bw", "fast", "custom"),
+            resamplers = listOf("catmullrom", "mitchell", "lanczos3", "area"),
+            dithers = listOf("none", "floyd16", "bayer16"),
+            maxEdge = 3200,
+            maxPixels = 40_000_000L,
         )
         compose.setContent {
             EinkMonoTheme {
@@ -775,38 +947,64 @@ class EinkBookshelfScreenshotGateTest {
                         volumeKeysPageTurn = true,
                         invertVolumeKeys = false,
                         autoFullRefreshEveryPages = 5,
+                        offloadConfig = offloadState.value,
                     ),
+                    offloadCapabilities = caps,
+                    offloadConfig = offloadState.value,
+                    onOffloadConfigChange = { offloadState.value = it },
                 )
             }
         }
         compose.waitForIdle()
 
-        // Page 1/4: Account & Server
+        // Page 1/5: Account & Server
         assertNoScrollableNodes()
         compose.onNodeWithText("账户与服务器").assertFullyDisplayed()
         compose.onNodeWithText("切换服务器").assertFullyDisplayed()
         compose.onNodeWithText("退出登录").assertFullyDisplayed()
         compose.onNodeWithText("管理证书 (1)").assertFullyDisplayed()
-        compose.onNodeWithText("第 1 / 4 页 · 账户").assertFullyDisplayed()
+        compose.onNodeWithText("第 1 / 5 页 · 账户").assertFullyDisplayed()
         val accountFile = screenshot("eink-settings-account-$tag")
         compose.onRoot().captureRoboImage(accountFile)
         assertRootScreenshotPurity(accountFile, expectedW, expectedH)
 
-        // Page 2/4: Display & Controls
+        // Page 2/5: Display & Controls (including pure B&W dark mode switch)
         compose.onNodeWithText("下一页").performClick()
         compose.waitForIdle()
         assertNoScrollableNodes()
         compose.onNodeWithText("显示与操控").assertFullyDisplayed()
+        compose.onNodeWithText("黑夜模式（纯黑底白字）").assertFullyDisplayed()
         compose.onNodeWithText("书架网格密度").assertFullyDisplayed()
         compose.onNodeWithText("物理音量键翻书架页").assertFullyDisplayed()
         compose.onNodeWithText("书架自动全刷间隔").assertFullyDisplayed()
         compose.onNodeWithText("清理本地封面缓存").assertFullyDisplayed()
-        compose.onNodeWithText("第 2 / 4 页 · 显示").assertFullyDisplayed()
+        compose.onNodeWithText("第 2 / 5 页 · 显示").assertFullyDisplayed()
         val displayFile = screenshot("eink-settings-display-$tag")
         compose.onRoot().captureRoboImage(displayFile)
         assertRootScreenshotPurity(displayFile, expectedW, expectedH)
 
-        // Page 3/4: Hardware Refresh & No-ADB Probe
+        // Page 3/5: Server Real-Time Compute Offload (collapsed + expanded advanced tuning, zero scroll)
+        compose.onNodeWithText("下一页").performClick()
+        compose.waitForIdle()
+        assertNoScrollableNodes()
+        compose.onNodeWithText("服务端实时算力卸载").assertFullyDisplayed()
+        compose.onNodeWithText("均衡清晰").assertFullyDisplayed()
+        compose.onNodeWithText("网点极致锐利").assertFullyDisplayed()
+        compose.onNodeWithText("纯省电极速").assertFullyDisplayed()
+        compose.onNodeWithText("▶ 高级参数微调（展开）").assertFullyDisplayed().performClick()
+        compose.waitForIdle()
+        assertNoScrollableNodes()
+        compose.onNodeWithText("抗摩尔纹").assertFullyDisplayed()
+        compose.onNodeWithText("USM 锐化").assertFullyDisplayed()
+        compose.onNodeWithText("16 级抖动").assertFullyDisplayed()
+        compose.onNodeWithText("第 3 / 5 页 · 卸载").assertFullyDisplayed()
+        if (captureAllPages) {
+            val offloadFile = screenshot("eink-settings-offload-$tag")
+            compose.onRoot().captureRoboImage(offloadFile)
+            assertRootScreenshotPurity(offloadFile, expectedW, expectedH)
+        }
+
+        // Page 4/5: Hardware Refresh & No-ADB Probe
         compose.onNodeWithText("下一页").performClick()
         compose.waitForIdle()
         assertNoScrollableNodes()
@@ -814,20 +1012,20 @@ class EinkBookshelfScreenshotGateTest {
         compose.onNodeWithText("立即全刷清残影").assertFullyDisplayed()
         compose.onNodeWithText("记录探测基线（换页前）").assertFullyDisplayed()
         compose.onNodeWithText("上报硬件探测结果（免 ADB）").assertFullyDisplayed()
-        compose.onNodeWithText("第 3 / 4 页 · 硬件").assertFullyDisplayed()
+        compose.onNodeWithText("第 4 / 5 页 · 硬件").assertFullyDisplayed()
         if (captureAllPages) {
             val hardwareFile = screenshot("eink-settings-hardware-$tag")
             compose.onRoot().captureRoboImage(hardwareFile)
             assertRootScreenshotPurity(hardwareFile, expectedW, expectedH)
         }
 
-        // Page 4/4: Dedicated E-Ink Self-Updater
+        // Page 5/5: Dedicated E-Ink Self-Updater
         compose.onNodeWithText("下一页").performClick()
         compose.waitForIdle()
         assertNoScrollableNodes()
         compose.onNodeWithText("专版应用自更新").assertFullyDisplayed()
         compose.onNodeWithText("检查更新").assertFullyDisplayed()
-        compose.onNodeWithText("第 4 / 4 页 · 更新").assertFullyDisplayed()
+        compose.onNodeWithText("第 5 / 5 页 · 更新").assertFullyDisplayed()
         if (captureAllPages) {
             val updateFile = screenshot("eink-settings-update-$tag")
             compose.onRoot().captureRoboImage(updateFile)

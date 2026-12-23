@@ -2,7 +2,11 @@ package io.github.xjogger.fakekomga115.reader.data
 
 import android.graphics.Rect
 import android.net.Uri
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadRequest
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadResponseMeta
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
+import io.github.xjogger.fakekomga115.reader.model.ServerAuthCapabilities
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
@@ -270,6 +274,23 @@ internal class ReaderApi(
         return parseLowBandwidthState(preferences)
     }
 
+    /**
+     * Queries `GET /admin/api/auth/status` for server capability discovery (Frozen Contract v1.2 §1).
+     * Gracefully degrades to [ServerAuthCapabilities.UNSUPPORTED] on legacy servers lacking `capabilities`.
+     */
+    suspend fun fetchCapabilities(): ServerAuthCapabilities = try {
+        ServerAuthCapabilities.fromAuthStatusJson(getObject(AUTH_STATUS))
+    } catch (error: ReaderHttpError) {
+        if (error.status == 404 || error.status == 401 || error.status == 403) {
+            ServerAuthCapabilities.UNSUPPORTED
+        } else {
+            throw error
+        }
+    }
+
+    suspend fun fetchEinkOffloadCapabilities(): EinkOffloadCapabilities? =
+        fetchCapabilities().einkOffload
+
     suspend fun updateLowBandwidthMode(enabled: Boolean): LowBandwidthState? {
         val raw = json("$ACCOUNT/preferences", "PUT", JSONObject().put("lowBandwidthMode", enabled))
         val parsed = raw.takeIf { it.isNotBlank() }?.let { runCatching { JSONObject(it) }.getOrNull() }
@@ -310,6 +331,26 @@ internal class ReaderApi(
         id: String, page: Int, background: Boolean, lowBw: Boolean,
         transfer: (InputStream, Long) -> T,
     ): T = requestImage(pageImagePath(id, page, lowBw), background, allowResampling = lowBw, transfer)
+
+    /**
+     * Fetches a page via `eink_offload_v1` (`eink=1`, skipping `low_bw` per Contract §3.1) and
+     * exposes authoritative [EinkOffloadResponseMeta] parsed strictly from the actual HTTP headers.
+     */
+    suspend fun <T> einkOffloadImage(
+        id: String,
+        page: Int,
+        background: Boolean,
+        offloadRequest: EinkOffloadRequest,
+        transfer: (InputStream, Long, EinkOffloadResponseMeta) -> T,
+    ): T = request(
+        path = einkOffloadPageImagePath(id, page, offloadRequest),
+        accept = PAGE_ACCEPT,
+        background = background,
+    ) { response ->
+        val meta = EinkOffloadResponseMeta.fromHeaders { name -> response.header(name) }
+        val body = response.body ?: throw IOException("Missing page body")
+        transfer(body.byteStream(), body.contentLength(), meta)
+    }
 
     suspend fun <T> originalImage(
         id: String, page: Int, transfer: (InputStream, Long) -> T,
@@ -445,6 +486,7 @@ internal class ReaderApi(
         private const val PAGE_ACCEPT = "image/*, application/octet-stream"
         private const val EPUB_ACCEPT = "application/epub+zip, application/octet-stream"
         private const val ACCOUNT = "/admin/api/me"
+        private const val AUTH_STATUS = "/admin/api/auth/status"
         private const val SETTINGS = "/api/v1/client-settings/user"
         private const val MAX_JSON_BYTES = 8 * 1024 * 1024
         private val jsonType = "application/json; charset=utf-8".toMediaType()
@@ -504,6 +546,16 @@ private fun resolveBookDownloadPath(origin: ServerOrigin?, raw: String?): String
 // Visible pages report progress separately. This flag also protects prefetch and incognito reads.
 internal fun pageImagePath(id: String, page: Int, lowBw: Boolean): String =
     "${bookPath(id)}/pages/$page?updateProgress=false&low_bw=${if (lowBw) 1 else 0}"
+
+// Contract §3.1: `eink=1` takes over from `low_bw` and omits `low_bw` completely while preserving `updateProgress=false`.
+internal fun einkOffloadPageImagePath(id: String, page: Int, offloadRequest: EinkOffloadRequest): String {
+    val sb = StringBuilder(128)
+    sb.append(bookPath(id)).append("/pages/").append(page).append("?updateProgress=false")
+    for ((name, value) in offloadRequest.toQueryParams()) {
+        sb.append('&').append(Uri.encode(name)).append('=').append(Uri.encode(value))
+    }
+    return sb.toString()
+}
 
 internal suspend fun <T> withOriginalPagePath(id: String, page: Int, fetch: suspend (String) -> T): T =
     try {

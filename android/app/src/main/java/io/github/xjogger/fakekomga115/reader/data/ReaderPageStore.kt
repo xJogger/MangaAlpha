@@ -6,6 +6,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Rect
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadRequest
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadResponseMeta
 import io.github.xjogger.fakekomga115.reader.model.PageActionsHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -48,21 +50,61 @@ internal enum class PageHalf {
 
 internal data class ExportedPageImage(val bytes: ByteArray, val mimeType: String, val extension: String)
 
-internal data class PageCacheKey(val bookId: String, val number: Int, val lowBw: Boolean, val original: Boolean = false)
+internal data class PageCacheKey(
+    val bookId: String,
+    val number: Int,
+    val lowBw: Boolean,
+    val original: Boolean = false,
+    val offloadKey: String = "",
+)
+
+/**
+ * Page stream paired with authoritative [EinkOffloadResponseMeta] parsed from actual HTTP headers.
+ * For uncached fallback deliveries (`X-MA-Offload-Fallback: 1`), closing the stream cleans up the
+ * transient temp file without ever polluting the offload LRU cache (Contract §3.5 & §5.2).
+ */
+internal class OpenedPageStream(
+    val stream: FileInputStream,
+    val offloadMeta: EinkOffloadResponseMeta = EinkOffloadResponseMeta.NONE,
+    private val onClose: (() -> Unit)? = null,
+) : java.io.Closeable {
+    override fun close() {
+        try {
+            stream.close()
+        } finally {
+            onClose?.invoke()
+        }
+    }
+}
 
 /** A temporary LRU owned by one reader window. Every fetch stays scoped to its authenticated API. */
-internal class ReaderPageStore(
+internal class ReaderPageStore private constructor(
     cacheDir: File,
     private val sessionCurrent: () -> Boolean,
-    private val retryDelay: suspend (Long) -> Unit = { delay(it) },
-    private val fetchStatus: suspend (String, Int?) -> BookLoadStatus? = { _, _ -> null },
+    private val retryDelay: suspend (Long) -> Unit,
+    private val fetchStatus: suspend (String, Int?) -> BookLoadStatus?,
     private val fetchPage: suspend (PageCacheKey, Boolean, (InputStream, Long) -> Unit) -> Unit,
+    private val fetchOffloadPage: (suspend (PageCacheKey, EinkOffloadRequest, Boolean, (InputStream, Long, EinkOffloadResponseMeta) -> Unit) -> Unit)?,
 ) {
+    constructor(
+        cacheDir: File,
+        sessionCurrent: () -> Boolean,
+        retryDelay: suspend (Long) -> Unit = { delay(it) },
+        fetchStatus: suspend (String, Int?) -> BookLoadStatus? = { _, _ -> null },
+        fetchPage: suspend (PageCacheKey, Boolean, (InputStream, Long) -> Unit) -> Unit,
+    ) : this(cacheDir, sessionCurrent, retryDelay, fetchStatus, fetchPage, null)
+
     constructor(cacheDir: File, api: ReaderApi) : this(
-        cacheDir, api.session::current, fetchStatus = api::loadStatus,
+        cacheDir = cacheDir,
+        sessionCurrent = api.session::current,
+        retryDelay = { delay(it) },
+        fetchStatus = api::loadStatus,
         fetchPage = { key, background, transfer ->
             if (key.original) api.originalImage(key.bookId, key.number, transfer)
             else api.image(key.bookId, key.number, background, key.lowBw, transfer)
+        },
+        fetchOffloadPage = { key, offloadRequest, background, transfer ->
+            api.einkOffloadImage(key.bookId, key.number, background, offloadRequest, transfer)
         },
     )
 
@@ -72,12 +114,23 @@ internal class ReaderPageStore(
     @Volatile internal var beforeStartInFlightForTest: (suspend () -> Unit)? = null
 
     private val directory = createTempPageDir(cacheDir)
-    private data class Cached(val file: File, val bytes: Long)
+    private data class Cached(
+        val file: File,
+        val bytes: Long,
+        val offloadMeta: EinkOffloadResponseMeta? = null,
+    )
+    private class UncachedDelivery(
+        val file: File,
+        val meta: EinkOffloadResponseMeta,
+        var pendingOpens: Int,
+        var openStreams: Int = 0,
+    )
     private class InFlightDownload(
         val key: PageCacheKey,
         val page: ReaderPage,
         val revision: Int,
         initialBackground: Boolean,
+        val offloadRequest: EinkOffloadRequest? = null,
     ) {
         var foregroundWaiters: Int = if (initialBackground) 0 else 1
         var backgroundWaiters: Int = if (initialBackground) 1 else 0
@@ -86,6 +139,7 @@ internal class ReaderPageStore(
         }
         val result = CompletableDeferred<Unit>()
         @Volatile var hasForeground: Boolean = !initialBackground
+        var uncachedDelivery: UncachedDelivery? = null
         lateinit var job: Job
     }
 
@@ -113,6 +167,106 @@ internal class ReaderPageStore(
     }
 
     suspend fun open(book: ReaderBook, page: ReaderPage): InputStream = openFile(book, page)
+
+    /**
+     * Opens a page optionally using `eink_offload_v1`.
+     * - When [offloadRequest] is `null` or offload transport is unavailable, opens the regular page stream
+     *   with [EinkOffloadResponseMeta.NONE].
+     * - When [offloadRequest] is non-null, isolates memory/disk cache keys by [EinkOffloadRequest.canonicalKey],
+     *   propagates `X-MA-Orig-Size` to [ReaderPage.size] for cold spread/webtoon detection, and refuses to
+     *   cache `X-MA-Offload-Fallback: 1` responses while seamlessly returning the original bytes to caller.
+     */
+    suspend fun openWithOffload(
+        book: ReaderBook,
+        page: ReaderPage,
+        offloadRequest: EinkOffloadRequest?,
+        background: Boolean = false,
+    ): OpenedPageStream = openFileWithMeta(
+        book = book,
+        page = page,
+        background = background,
+        original = false,
+        offloadRequest = offloadRequest.takeIf { fetchOffloadPage != null },
+    )
+
+    suspend fun prefetchWithOffload(
+        book: ReaderBook,
+        page: ReaderPage,
+        offloadRequest: EinkOffloadRequest?,
+    ) {
+        openWithOffload(book, page, offloadRequest, background = true).close()
+    }
+
+    suspend fun <T> readWithOffload(
+        book: ReaderBook,
+        page: ReaderPage,
+        offloadRequest: EinkOffloadRequest?,
+        background: Boolean = false,
+        consume: (FileInputStream, EinkOffloadResponseMeta) -> T,
+    ): T = openWithOffload(book, page, offloadRequest, background).use { opened ->
+        withContext(if (background) backgroundDecodes else visibleDecodes) {
+            consume(opened.stream, opened.offloadMeta)
+        }
+    }
+
+    fun cachedOffloadMeta(
+        book: ReaderBook,
+        page: ReaderPage,
+        offloadRequest: EinkOffloadRequest,
+    ): EinkOffloadResponseMeta? = synchronized(files) {
+        if (closed || !sessionCurrent()) return@synchronized null
+        val key = PageCacheKey(
+            bookId = book.id,
+            number = page.number,
+            lowBw = false,
+            original = false,
+            offloadKey = offloadRequest.canonicalKey(),
+        )
+        files[key]?.offloadMeta
+    }
+
+    fun hasCachedOffload(
+        book: ReaderBook,
+        page: ReaderPage,
+        offloadRequest: EinkOffloadRequest,
+    ): Boolean = synchronized(files) {
+        if (closed || !sessionCurrent()) return@synchronized false
+        val key = PageCacheKey(
+            bookId = book.id,
+            number = page.number,
+            lowBw = false,
+            original = false,
+            offloadKey = offloadRequest.canonicalKey(),
+        )
+        files.containsKey(key)
+    }
+
+    fun clearOffloadCache() {
+        val jobsToCancel = synchronized(files) {
+            val fileIter = files.entries.iterator()
+            while (fileIter.hasNext()) {
+                val (key, entry) = fileIter.next()
+                if (key.offloadKey.isNotEmpty()) {
+                    bytes -= entry.bytes
+                    entry.file.delete()
+                    fileIter.remove()
+                }
+            }
+            val cancelled = ArrayList<Job>()
+            val flightIter = inFlight.entries.iterator()
+            while (flightIter.hasNext()) {
+                val (key, entry) = flightIter.next()
+                if (key.offloadKey.isNotEmpty()) {
+                    cancelled.add(entry.job)
+                    flightIter.remove()
+                }
+            }
+            cancelled
+        }
+        for (job in jobsToCancel) {
+            job.cancel()
+        }
+    }
 
     /**
      * Pure local-cache read-only lookup for already-committed disk files.
@@ -169,20 +323,34 @@ internal class ReaderPageStore(
     suspend fun evict(book: ReaderBook, page: ReaderPage) {
         withContext(Dispatchers.IO) {
             page.inspectLock.withLock {
-                val cancelledJob = synchronized(files) {
+                val cancelledJobs = synchronized(files) {
                     page.cacheRevision++
-                    val key = PageCacheKey(book.id, page.number, lowBandwidth)
-                    val active = inFlight.remove(key)
-                    files.remove(key)?.let { entry ->
-                        bytes -= entry.bytes
-                        entry.file.delete()
+                    val cancelled = ArrayList<Job>()
+                    val flightIter = inFlight.entries.iterator()
+                    while (flightIter.hasNext()) {
+                        val (key, active) = flightIter.next()
+                        if (key.bookId == book.id && key.number == page.number) {
+                            cancelled.add(active.job)
+                            flightIter.remove()
+                        }
+                    }
+                    val fileIter = files.entries.iterator()
+                    while (fileIter.hasNext()) {
+                        val (key, entry) = fileIter.next()
+                        if (key.bookId == book.id && key.number == page.number) {
+                            bytes -= entry.bytes
+                            entry.file.delete()
+                            fileIter.remove()
+                        }
                     }
                     page.transfer.value = null
                     page.size = null
                     page.splitRegions.clear()
-                    active?.job
+                    cancelled
                 }
-                cancelledJob?.cancel()
+                for (job in cancelledJobs) {
+                    job.cancel()
+                }
             }
         }
     }
@@ -393,16 +561,37 @@ internal class ReaderPageStore(
 
     private suspend fun openFile(
         book: ReaderBook, page: ReaderPage, background: Boolean = false, original: Boolean = false,
-    ): FileInputStream {
-        val key = PageCacheKey(book.id, page.number, lowBw = !original && lowBandwidth, original = original)
-        var opened: FileInputStream? = null
+    ): FileInputStream = openFileWithMeta(book, page, background, original, offloadRequest = null).stream
+
+    private suspend fun openFileWithMeta(
+        book: ReaderBook,
+        page: ReaderPage,
+        background: Boolean = false,
+        original: Boolean = false,
+        offloadRequest: EinkOffloadRequest? = null,
+    ): OpenedPageStream {
+        val activeOffload = if (!original) offloadRequest else null
+        val key = PageCacheKey(
+            bookId = book.id,
+            number = page.number,
+            lowBw = !original && activeOffload == null && lowBandwidth,
+            original = original,
+            offloadKey = activeOffload?.canonicalKey().orEmpty(),
+        )
+        var opened: OpenedPageStream? = null
         try {
             return withContext(Dispatchers.IO) {
                 while (true) {
                     coroutineContext.ensureActive()
                     val streamOrDownload: Any = synchronized(files) {
                         checkOpen()
-                        cachedStreamLocked(key)?.let { return@synchronized it }
+                        cachedOpenedStreamLocked(key)?.let { hit ->
+                            val origSize = hit.offloadMeta.origSize
+                            if (origSize != null && page.size == null) {
+                                page.size = origSize
+                            }
+                            return@synchronized hit
+                        }
                         val existing = inFlight[key]
                         if (existing != null && existing.revision == page.cacheRevision) {
                             if (background) {
@@ -415,7 +604,13 @@ internal class ReaderPageStore(
                             notifyWaiterAttachedForTestLocked(key, background)
                             existing
                         } else {
-                            val created = InFlightDownload(key, page, page.cacheRevision, background)
+                            val created = InFlightDownload(
+                                key = key,
+                                page = page,
+                                revision = page.cacheRevision,
+                                initialBackground = background,
+                                offloadRequest = activeOffload,
+                            )
                             // Singleflight per-page HTTP deduplication: LAZY start + invokeOnCompletion
                             // guarantees cancelling a prefetch waiter never hangs or aborts an active display page.
                             created.job = storeScope.launch(start = CoroutineStart.LAZY) {
@@ -433,13 +628,14 @@ internal class ReaderPageStore(
                             created
                         }
                     }
-                    if (streamOrDownload is FileInputStream) {
+                    if (streamOrDownload is OpenedPageStream) {
                         return@withContext streamOrDownload.also { opened = it }
                     }
                     val entry = streamOrDownload as InFlightDownload
                     beforeStartInFlightForTest?.invoke()
                     entry.job.start()
                     var completed = false
+                    var consumedUncached = false
                     try {
                         entry.result.await()
                         completed = true
@@ -452,6 +648,15 @@ internal class ReaderPageStore(
                             }
                             if (entry.foregroundWaiters == 0) {
                                 entry.hasForeground = false
+                            }
+                            if (!completed) {
+                                val uncached = entry.uncachedDelivery
+                                if (uncached != null && !consumedUncached) {
+                                    uncached.pendingOpens = (uncached.pendingOpens - 1).coerceAtLeast(0)
+                                    if (uncached.pendingOpens == 0 && uncached.openStreams == 0) {
+                                        uncached.file.delete()
+                                    }
+                                }
                             }
                             if (!completed && entry.foregroundWaiters == 0 && entry.backgroundWaiters == 0) {
                                 if (inFlight[key] === entry) inFlight.remove(key)
@@ -466,7 +671,37 @@ internal class ReaderPageStore(
                             }
                         }
                     }
-                    cachedStream(key)?.let { return@withContext it.also { opened = it } }
+                    val delivered = synchronized(files) {
+                        val uncached = entry.uncachedDelivery
+                        if (uncached != null) {
+                            consumedUncached = true
+                            uncached.pendingOpens = (uncached.pendingOpens - 1).coerceAtLeast(0)
+                            try {
+                                checkOpen()
+                                val fis = uncached.file.inputStream()
+                                uncached.openStreams++
+                                OpenedPageStream(fis, uncached.meta) {
+                                    synchronized(files) {
+                                        uncached.openStreams = (uncached.openStreams - 1).coerceAtLeast(0)
+                                        if (uncached.pendingOpens == 0 && uncached.openStreams == 0) {
+                                            uncached.file.delete()
+                                        }
+                                    }
+                                }
+                            } catch (err: Throwable) {
+                                if (uncached.pendingOpens == 0 && uncached.openStreams == 0) {
+                                    uncached.file.delete()
+                                }
+                                throw err
+                            }
+                        } else {
+                            checkOpen()
+                            cachedOpenedStreamLocked(key)
+                        }
+                    }
+                    if (delivered != null) {
+                        return@withContext delivered.also { opened = it }
+                    }
                 }
                 @Suppress("UNREACHABLE_CODE")
                 throw IllegalStateException("Unreachable")
@@ -528,15 +763,13 @@ internal class ReaderPageStore(
         }
     }
 
-    private fun cachedStream(key: PageCacheKey): FileInputStream? = synchronized(files) {
-        checkOpen()
-        cachedStreamLocked(key)
-    }
+    private fun cachedStreamLocked(key: PageCacheKey): FileInputStream? =
+        cachedOpenedStreamLocked(key)?.stream
 
-    private fun cachedStreamLocked(key: PageCacheKey): FileInputStream? {
+    private fun cachedOpenedStreamLocked(key: PageCacheKey): OpenedPageStream? {
         val entry = files[key] ?: return null
         return try {
-            entry.file.inputStream()
+            OpenedPageStream(entry.file.inputStream(), entry.offloadMeta ?: EinkOffloadResponseMeta.NONE)
         } catch (_: FileNotFoundException) {
             bytes -= entry.bytes
             files.remove(key)
@@ -604,6 +837,8 @@ internal class ReaderPageStore(
         var semaphore: Semaphore? = null
         var temporary: File? = null
         var reportedProgress = false
+        var responseOffloadMeta: EinkOffloadResponseMeta? = null
+        var uncachedOwned = false
         try {
             val (acquired, startedAsBackground) = acquirePermit(entry)
             semaphore = acquired
@@ -647,25 +882,57 @@ internal class ReaderPageStore(
                     if (total == 0L) throw IOException("Empty page")
                 }
             }
+            val offloadReq = entry.offloadRequest
+            val offloadFetcher = fetchOffloadPage
+            val executeFetch: suspend (Boolean) -> Unit = { bg ->
+                if (offloadReq != null && offloadFetcher != null) {
+                    offloadFetcher(key, offloadReq, bg) { input, length, meta ->
+                        responseOffloadMeta = meta
+                        transfer(input, length)
+                    }
+                } else {
+                    fetchPage(key, bg, transfer)
+                }
+            }
             try {
-                fetchPage(key, startedAsBackground, transfer)
+                executeFetch(startedAsBackground)
             } catch (error: ReaderHttpError) {
                 if (!entry.hasForeground || (error.status != 502 && error.status != 503)) throw error
                 retryDelay(VISIBLE_PAGE_RETRY_DELAY_MS)
                 coroutineContext.ensureActive()
                 synchronized(files) { checkOpen() }
-                fetchPage(key, false, transfer)
+                executeFetch(false)
             }
             coroutineContext.ensureActive()
             val written = temporary ?: throw IOException("Empty page")
+            val meta = responseOffloadMeta
+            // Contract §5.2: propagate true uncropped X-MA-Orig-Size for spread/webtoon detection.
+            if (meta?.origSize != null) {
+                page.size = meta.origSize
+            }
+            // Contract §3.5 & §5.2: fallback (`X-MA-Offload-Fallback: 1`) or headerless non-offload
+            // responses must NEVER poison the offload persistent cache; deliver transiently instead.
+            val cacheInFiles = offloadReq == null || (meta != null && meta.isCacheableOffloadResult)
             synchronized(files) {
                 checkOpen()
                 if (page.cacheRevision != entry.revision) throw CancellationException("Page invalidated")
-                if (!files.containsKey(key)) {
-                    val cached = Cached(written, written.length())
-                    files[key] = cached
-                    bytes += cached.bytes
-                    trim()
+                if (cacheInFiles) {
+                    if (!files.containsKey(key)) {
+                        val cached = Cached(written, written.length(), meta)
+                        files[key] = cached
+                        bytes += cached.bytes
+                        trim()
+                    }
+                } else {
+                    val waiters = entry.foregroundWaiters + entry.backgroundWaiters
+                    if (waiters > 0) {
+                        entry.uncachedDelivery = UncachedDelivery(
+                            file = written,
+                            meta = meta ?: EinkOffloadResponseMeta.NONE,
+                            pendingOpens = waiters,
+                        )
+                        uncachedOwned = true
+                    }
                 }
                 if (inFlight[key] === entry) inFlight.remove(key)
             }
@@ -681,7 +948,7 @@ internal class ReaderPageStore(
             if (reportedProgress) page.transfer.value = null
             synchronized(files) {
                 val file = temporary
-                if (file != null && files[key]?.file != file) file.delete()
+                if (file != null && !uncachedOwned && files[key]?.file != file) file.delete()
             }
         }
     }
@@ -726,6 +993,22 @@ internal class ReaderPageStore(
         private const val MAX_COVER_DIMENSION = 2400
         private val PNG_HEADER = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
         private val pruneOldDirectories = java.util.concurrent.atomic.AtomicBoolean()
+
+        internal fun forOffloadTest(
+            cacheDir: File,
+            sessionCurrent: () -> Boolean = { true },
+            fetchPage: suspend (PageCacheKey, Boolean, (InputStream, Long) -> Unit) -> Unit = { _, _, _ ->
+                throw IOException("Unexpected regular fetch")
+            },
+            fetchOffloadPage: suspend (PageCacheKey, EinkOffloadRequest, Boolean, (InputStream, Long, EinkOffloadResponseMeta) -> Unit) -> Unit,
+        ): ReaderPageStore = ReaderPageStore(
+            cacheDir = cacheDir,
+            sessionCurrent = sessionCurrent,
+            retryDelay = { delay(it) },
+            fetchStatus = { _, _ -> null },
+            fetchPage = fetchPage,
+            fetchOffloadPage = fetchOffloadPage,
+        )
 
         private fun createTempPageDir(parent: File): File {
             if (!parent.isDirectory && !parent.mkdirs()) {

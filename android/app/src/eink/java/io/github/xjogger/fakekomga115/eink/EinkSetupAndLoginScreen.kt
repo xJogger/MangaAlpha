@@ -27,7 +27,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
@@ -82,18 +81,19 @@ internal fun EinkMonoTextField(
     onImeAction: (() -> Unit)? = null,
 ) {
     val focusManager = LocalFocusManager.current
+    val colors = MaterialTheme.colorScheme
     Column(modifier = modifier.fillMaxWidth()) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-            color = Color.Black,
+            color = colors.onBackground,
             modifier = Modifier.padding(bottom = 4.dp),
         )
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color.White)
-                .border(2.dp, Color.Black)
+                .background(colors.surface)
+                .border(2.dp, colors.outline)
                 .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
             BasicTextField(
@@ -101,8 +101,8 @@ internal fun EinkMonoTextField(
                 onValueChange = onValueChange,
                 enabled = enabled,
                 singleLine = true,
-                textStyle = MaterialTheme.typography.bodyLarge.copy(color = Color.Black),
-                cursorBrush = SolidColor(Color.Black),
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+                cursorBrush = SolidColor(colors.onSurface),
                 visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
                 keyboardOptions = KeyboardOptions(
                     keyboardType = keyboardType,
@@ -128,7 +128,7 @@ internal fun EinkMonoTextField(
             Text(
                 text = hint,
                 style = MaterialTheme.typography.bodySmall,
-                color = Color.Black,
+                color = colors.onBackground,
                 modifier = Modifier.padding(top = 4.dp),
             )
         }
@@ -151,6 +151,7 @@ internal fun EinkServerSetupScreen(
     var urlInput by remember(initialUrl) { mutableStateOf(initialUrl) }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val colors = MaterialTheme.colorScheme
 
     fun submit() {
         focusManager.clearFocus()
@@ -161,7 +162,7 @@ internal fun EinkServerSetupScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.White)
+            .background(colors.background)
             .verticalScroll(rememberScrollState())
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -174,7 +175,7 @@ internal fun EinkServerSetupScreen(
             Text(
                 text = "MangaAlpha 墨水屏",
                 style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                color = Color.Black,
+                color = colors.onBackground,
             )
             if (canCancel) {
                 EinkMonoButton(label = "返回", onClick = onCancel, enabled = !busy)
@@ -185,7 +186,7 @@ internal fun EinkServerSetupScreen(
         Text(
             text = "配置远端书库服务器",
             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-            color = Color.Black,
+            color = colors.onBackground,
         )
 
         EinkMonoTextField(
@@ -203,20 +204,20 @@ internal fun EinkServerSetupScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color.White)
-                    .border(2.dp, Color.Black)
+                    .background(colors.surface)
+                    .border(2.dp, colors.outline)
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = "服务端尚未初始化管理员",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    color = Color.Black,
+                    color = colors.onSurface,
                 )
                 Text(
                     text = "请先在电脑或手机浏览器访问 $unclaimedHintUrl/setup 设置主管理员密码，完成后点击下方「连接检测」。",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = Color.Black,
+                    color = colors.onSurface,
                 )
             }
         }
@@ -225,14 +226,14 @@ internal fun EinkServerSetupScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color.White)
-                    .border(2.dp, Color.Black)
+                    .background(colors.surface)
+                    .border(2.dp, colors.outline)
                     .padding(10.dp),
             ) {
                 Text(
                     text = errorMessage,
                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                    color = Color.Black,
+                    color = colors.onSurface,
                 )
             }
         }
@@ -272,6 +273,7 @@ internal fun EinkLoginScreen(
     var showPassword by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val colors = MaterialTheme.colorScheme
 
     fun submit() {
         focusManager.clearFocus()
@@ -282,7 +284,7 @@ internal fun EinkLoginScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.White)
+            .background(colors.background)
             .verticalScroll(rememberScrollState())
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -295,7 +297,7 @@ internal fun EinkLoginScreen(
             Text(
                 text = "登录书库",
                 style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                color = Color.Black,
+                color = colors.onBackground,
             )
             EinkMonoButton(
                 label = "换服务器",
@@ -312,20 +314,20 @@ internal fun EinkLoginScreen(
         Text(
             text = "服务器：$originUrl",
             style = MaterialTheme.typography.bodyMedium,
-            color = Color.Black,
+            color = colors.onBackground,
         )
 
         if (!reason.isNullOrBlank()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color.Black)
+                    .background(colors.primary)
                     .padding(10.dp),
             ) {
                 Text(
                     text = reason,
                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                    color = Color.White,
+                    color = colors.onPrimary,
                 )
             }
         }
@@ -367,14 +369,14 @@ internal fun EinkLoginScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color.White)
-                    .border(2.dp, Color.Black)
+                    .background(colors.surface)
+                    .border(2.dp, colors.outline)
                     .padding(10.dp),
             ) {
                 Text(
                     text = errorMessage,
                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                    color = Color.Black,
+                    color = colors.onSurface,
                 )
             }
         }
@@ -408,6 +410,7 @@ internal fun EinkTofuCertDialog(
         onDismissRequest = onDismiss,
         title = if (certError.fingerprintChanged) "证书指纹变更警告" else "核对服务器证书",
     ) {
+        val colors = MaterialTheme.colorScheme
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -420,40 +423,40 @@ internal fun EinkTofuCertDialog(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color.Black)
+                        .background(colors.primary)
                         .padding(10.dp),
                 ) {
                     Text(
                         text = "证书指纹已变更，请核实是否为本人服务器",
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                        color = Color.White,
+                        color = colors.onPrimary,
                     )
                 }
             } else {
                 Text(
                     text = "该服务器使用自签名或私有 CA 证书，请核对以下 SHA-256 指纹后再决定是否信任：",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = Color.Black,
+                    color = colors.onSurface,
                 )
             }
 
             Text(
                 text = "服务器：${certError.originUrl}",
                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                color = Color.Black,
+                color = colors.onSurface,
             )
 
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .border(1.dp, Color.Black)
+                    .border(1.dp, colors.outline)
                     .padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
                     text = "SHA-256 指纹",
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                    color = Color.Black,
+                    color = colors.onSurface,
                 )
                 Text(
                     text = certError.formattedFingerprint(),
@@ -461,26 +464,26 @@ internal fun EinkTofuCertDialog(
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
                     ),
-                    color = Color.Black,
+                    color = colors.onSurface,
                 )
             }
 
             Text(
                 text = "颁发主体：${certError.subjectDn.ifBlank { "未知" }}",
                 style = MaterialTheme.typography.bodySmall,
-                color = Color.Black,
+                color = colors.onSurface,
             )
             if (certError.issuerDn.isNotBlank()) {
                 Text(
                     text = "签发机构：${certError.issuerDn}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color.Black,
+                    color = colors.onSurface,
                 )
             }
             Text(
                 text = "有效期：${formatCertificateDate(certError.notBeforeMs)} 至 ${formatCertificateDate(certError.notAfterMs)}",
                 style = MaterialTheme.typography.bodySmall,
-                color = Color.Black,
+                color = colors.onSurface,
             )
         }
 

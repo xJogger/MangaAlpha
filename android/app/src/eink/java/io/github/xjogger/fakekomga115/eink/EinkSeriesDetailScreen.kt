@@ -22,7 +22,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -201,16 +200,17 @@ internal fun EinkSeriesDetailScreen(
         }
     }
 
+    val colors = MaterialTheme.colorScheme
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.White),
+            .background(colors.background),
     ) {
         // Section 1: Detail Header
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color.White)
+                .background(colors.background)
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -223,7 +223,7 @@ internal fun EinkSeriesDetailScreen(
                 Text(
                     text = series?.title ?: "作品详情",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = Color.Black,
+                    color = colors.onBackground,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -244,7 +244,7 @@ internal fun EinkSeriesDetailScreen(
                             Text(
                                 text = "共 ${series.booksCount} 卷 · 已读 ${series.booksReadCount} 卷",
                                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                color = Color.Black,
+                                color = colors.onBackground,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -252,7 +252,7 @@ internal fun EinkSeriesDetailScreen(
                                 Text(
                                     text = series.summary,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = Color.Black,
+                                    color = colors.onBackground,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -350,7 +350,7 @@ internal fun EinkSeriesDetailScreen(
                         Text(
                             text = "正在加载分卷…",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                            color = Color.Black,
+                            color = colors.onBackground,
                         )
                     }
                 }
@@ -363,7 +363,7 @@ internal fun EinkSeriesDetailScreen(
                         Text(
                             text = errorMessage,
                             style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
-                            color = Color.Black,
+                            color = colors.onBackground,
                             textAlign = TextAlign.Center,
                         )
                         Spacer(modifier = Modifier.height(12.dp))
@@ -375,7 +375,7 @@ internal fun EinkSeriesDetailScreen(
                         Text(
                             text = "暂无分卷",
                             style = MaterialTheme.typography.titleMedium,
-                            color = Color.Black,
+                            color = colors.onBackground,
                         )
                     }
                 }
@@ -389,6 +389,7 @@ internal fun EinkSeriesDetailScreen(
                         coverVersion = coverVersion,
                         coversReleased = coversReleased,
                         coverSessionEpoch = coverSessionEpoch,
+                        darkBackground = prefs.darkMode,
                     )
                 }
             }
@@ -469,7 +470,7 @@ private fun EinkVersionPickerDialog(
                     Text(
                         text = "${page + 1} / $totalPages",
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                        color = Color.Black,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                     EinkMonoButton(
                         label = "下一页",

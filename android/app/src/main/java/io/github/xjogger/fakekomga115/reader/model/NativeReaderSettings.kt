@@ -86,6 +86,8 @@ internal data class ReaderConfigSnapshot(
     val grayscale: Boolean = false,
     val invertedColors: Boolean = false,
     val useWebReader: Boolean = false,
+    val einkOffload: EinkOffloadConfig = EinkOffloadConfig.DEFAULT,
+    val hasSeriesEinkOffload: Boolean = false,
 )
 
 /** Keep writes serialized across reader windows. INVARIANT(§6.5) */
@@ -100,6 +102,7 @@ internal class NativeReaderSettings(
     seriesId: String,
     private val einkMode: Boolean,
     private val waterRippleSupported: Boolean = EinkWaterRipple.process.isSupported,
+    private val localEinkOffloadFallback: EinkOffloadConfig? = null,
 ) {
     private val globalKey = ReaderApi.globalKey(einkMode)
     private val seriesKey = ReaderApi.seriesKey(seriesId, einkMode)
@@ -158,6 +161,13 @@ internal class NativeReaderSettings(
         val seriesBubbleConfig = resolveBubbleConfigFrom(series)
         val globalBubbleConfig = resolveBubbleConfigFrom(global) ?: defaults.bubbleConfig
         val effectiveBubbleConfig = if (perSeriesView) seriesBubbleConfig ?: globalBubbleConfig else globalBubbleConfig
+        val seriesEinkOffload = if (einkMode) resolveEinkOffloadFrom(series) else null
+        val globalEinkOffload = if (einkMode) {
+            resolveEinkOffloadFrom(global) ?: localEinkOffloadFallback?.sanitize() ?: defaults.einkOffload
+        } else {
+            EinkOffloadConfig.DEFAULT
+        }
+        val effectiveEinkOffload = if (perSeriesView) seriesEinkOffload ?: globalEinkOffload else globalEinkOffload
         return ReaderConfigSnapshot(
             mode = if (perSeriesView) seriesMode ?: ReadingMode.DEFAULT else globalMode,
             seriesMode = seriesMode,
@@ -223,6 +233,8 @@ internal class NativeReaderSettings(
             grayscale = bool("grayscale", defaults.grayscale),
             invertedColors = bool("invertedColors", defaults.invertedColors),
             useWebReader = webDefault(),
+            einkOffload = effectiveEinkOffload,
+            hasSeriesEinkOffload = seriesEinkOffload != null,
         )
     }
 
@@ -312,6 +324,24 @@ internal class NativeReaderSettings(
         write(mapOf(FIELD_BUBBLE_CONFIG to JSONObject.NULL), perSeries = true, onError = onError)
     }
 
+    fun updateGlobalEinkOffload(config: EinkOffloadConfig, onError: (Boolean) -> Unit = {}) {
+        if (!einkMode) return
+        write(mapOf(FIELD_EINK_OFFLOAD to config.sanitize().toJson()), perSeries = false, onError = onError)
+    }
+
+    fun updateSeriesEinkOffload(config: EinkOffloadConfig, onError: (Boolean) -> Unit = {}) {
+        if (!einkMode) return
+        write(mapOf(FIELD_EINK_OFFLOAD to config.sanitize().toJson()), perSeries = true, onError = onError)
+    }
+
+    fun clearSeriesEinkOffload(onError: (Boolean) -> Unit = {}) {
+        if (!einkMode) return
+        write(mapOf(FIELD_EINK_OFFLOAD to JSONObject.NULL), perSeries = true, onError = onError)
+    }
+
+    fun hasSeriesEinkOffloadOverride(): Boolean =
+        einkMode && resolveEinkOffloadFrom(series) != null
+
     fun hasOverride(field: String): Boolean = field !in globalOnlyFields && seriesOverride(field) != null
 
     private fun seriesOverride(field: String): Any? =
@@ -392,6 +422,7 @@ internal class NativeReaderSettings(
         private const val FIELD_MANGA_FILTER = "mangaFilter"
         private const val FIELD_DOWNSAMPLE_FILTER = "downsampleFilter"
         private const val FIELD_BUBBLE_CONFIG = "bubbleConfig"
+        private const val FIELD_EINK_OFFLOAD = "einkOffload"
 
         private val globalOnlyFields = setOf("useWebReader", "waterRippleMode")
 
@@ -445,6 +476,9 @@ internal class NativeReaderSettings(
 
         private fun resolveBubbleConfigFrom(settings: JSONObject): ReaderBubbleConfig? =
             explicitValue(settings, FIELD_BUBBLE_CONFIG)?.let(ReaderBubbleConfig::fromJsonOrNull)
+
+        private fun resolveEinkOffloadFrom(settings: JSONObject): EinkOffloadConfig? =
+            explicitValue(settings, FIELD_EINK_OFFLOAD)?.let(EinkOffloadConfig::fromJsonOrNull)
 
         private fun extractWebSeriesMangaFilter(all: JSONObject, key: String): ReaderMangaFilter? {
             val container = parseFilterJsonObject(all.optJSONObject(key)?.opt("value")) ?: return null

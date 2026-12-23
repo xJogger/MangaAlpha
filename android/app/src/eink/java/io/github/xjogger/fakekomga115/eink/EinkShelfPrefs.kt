@@ -2,6 +2,10 @@ package io.github.xjogger.fakekomga115.eink
 
 import android.content.Context
 import android.content.SharedPreferences
+import io.github.xjogger.fakekomga115.reader.model.EINK_SHELF_KEY_DARK_MODE
+import io.github.xjogger.fakekomga115.reader.model.EINK_SHELF_KEY_OFFLOAD_CONFIG
+import io.github.xjogger.fakekomga115.reader.model.EINK_SHELF_PREFS_NAME
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
 import io.github.xjogger.fakekomga115.shell.TofuCertStore
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -35,17 +39,20 @@ internal data class EinkShelfPrefs(
     val invertVolumeKeys: Boolean = false,
     val autoFullRefreshEveryPages: Int = DEFAULT_AUTO_FULL_REFRESH_PAGES,
     val mergeBangumi: Boolean = false,
+    val darkMode: Boolean = false,
+    val offloadConfig: EinkOffloadConfig = EinkOffloadConfig.DEFAULT,
     val pinnedUserId: String = "",
     val pinnedUsername: String = "",
 ) {
     fun sanitized(): EinkShelfPrefs = copy(
         autoFullRefreshEveryPages = autoFullRefreshEveryPages.coerceAtLeast(0),
+        offloadConfig = offloadConfig.sanitize(),
         pinnedUserId = pinnedUserId.trim(),
         pinnedUsername = pinnedUsername.trim(),
     )
 
     companion object {
-        const val PREFS_NAME = "eink_shelf_prefs"
+        const val PREFS_NAME = EINK_SHELF_PREFS_NAME
         const val DEFAULT_AUTO_FULL_REFRESH_PAGES = 5
 
         private const val KEY_GRID_DENSITY = "grid_density"
@@ -54,12 +61,31 @@ internal data class EinkShelfPrefs(
         private const val KEY_INVERT_VOLUME_KEYS = "invert_volume_keys"
         private const val KEY_AUTO_FULL_REFRESH_PAGES = "auto_full_refresh_every_pages"
         private const val KEY_MERGE_BANGUMI = "merge_bangumi"
+        const val KEY_DARK_MODE = EINK_SHELF_KEY_DARK_MODE
+        const val KEY_OFFLOAD_CONFIG = EINK_SHELF_KEY_OFFLOAD_CONFIG
         private const val PREFIX_PINNED_USER_ID = "pinned_user_id_"
         private const val PREFIX_PINNED_USERNAME = "pinned_username_"
 
         fun prefs(context: Context): SharedPreferences {
             val appCtx = context.applicationContext ?: context
             return appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        }
+
+        fun isDarkMode(context: Context): Boolean =
+            prefs(context).getBoolean(KEY_DARK_MODE, false)
+
+        fun setDarkMode(context: Context, darkMode: Boolean) {
+            prefs(context).edit().putBoolean(KEY_DARK_MODE, darkMode).apply()
+        }
+
+        fun loadOffloadConfig(context: Context): EinkOffloadConfig =
+            EinkOffloadConfig.fromJsonOrNull(prefs(context).getString(KEY_OFFLOAD_CONFIG, null))
+                ?: EinkOffloadConfig.DEFAULT
+
+        fun saveOffloadConfig(context: Context, config: EinkOffloadConfig) {
+            prefs(context).edit()
+                .putString(KEY_OFFLOAD_CONFIG, config.sanitize().toJson().toString())
+                .apply()
         }
 
         fun load(context: Context, originUrl: String = ""): EinkShelfPrefs {
@@ -75,6 +101,8 @@ internal data class EinkShelfPrefs(
             } else {
                 ""
             }
+            val offload = EinkOffloadConfig.fromJsonOrNull(sp.getString(KEY_OFFLOAD_CONFIG, null))
+                ?: EinkOffloadConfig.DEFAULT
             return EinkShelfPrefs(
                 gridDensity = EinkGridDensity.fromName(sp.getString(KEY_GRID_DENSITY, null)),
                 textScale = EinkTextScale.fromName(sp.getString(KEY_TEXT_SCALE, null)),
@@ -85,6 +113,8 @@ internal data class EinkShelfPrefs(
                     DEFAULT_AUTO_FULL_REFRESH_PAGES,
                 ).coerceAtLeast(0),
                 mergeBangumi = sp.getBoolean(KEY_MERGE_BANGUMI, false),
+                darkMode = sp.getBoolean(KEY_DARK_MODE, false),
+                offloadConfig = offload,
                 pinnedUserId = pinnedUserId,
                 pinnedUsername = pinnedUsername,
             ).sanitized()
@@ -99,6 +129,8 @@ internal data class EinkShelfPrefs(
                 .putBoolean(KEY_INVERT_VOLUME_KEYS, clean.invertVolumeKeys)
                 .putInt(KEY_AUTO_FULL_REFRESH_PAGES, clean.autoFullRefreshEveryPages)
                 .putBoolean(KEY_MERGE_BANGUMI, clean.mergeBangumi)
+                .putBoolean(KEY_DARK_MODE, clean.darkMode)
+                .putString(KEY_OFFLOAD_CONFIG, clean.offloadConfig.toJson().toString())
             val originSuffix = originKeySuffix(originUrl)
             if (originSuffix != null) {
                 editor.putString(PREFIX_PINNED_USER_ID + originSuffix, clean.pinnedUserId)

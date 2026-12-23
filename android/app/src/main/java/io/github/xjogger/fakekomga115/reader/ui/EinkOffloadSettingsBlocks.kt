@@ -1,0 +1,651 @@
+// INVARIANT(§6.12)
+package io.github.xjogger.fakekomga115.reader.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadAvailability
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadDither
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadPreset
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadResampler
+import io.github.xjogger.fakekomga115.reader.model.resolveEinkOffloadAvailability
+
+/**
+ * Pure monochrome (#000000 / #FFFFFF, zero alpha / zero ripple / zero animation) settings blocks
+ * for `eink_offload_v1` real-time server compute offload (Decisions C1 + Q1A, Frozen Contract v1.2).
+ *
+ * Designed for direct single-line insertion into `ReaderSettingsSheet.kt`'s `EinkModalSheet` blocks
+ * list (auto-paginated) as well as zero-scroll reuse in `EinkSettingsScreen.kt`.
+ */
+internal fun einkOffloadSettingBlocks(
+    config: EinkOffloadConfig,
+    capabilities: EinkOffloadCapabilities?,
+    advancedExpanded: Boolean,
+    onToggleAdvancedExpanded: () -> Unit,
+    onConfigChange: (EinkOffloadConfig) -> Unit,
+    hasSeriesOverride: Boolean = false,
+    onClearSeriesOverride: (() -> Unit)? = null,
+): List<@Composable () -> Unit> {
+    val clean = config.sanitize()
+    val availability = resolveEinkOffloadAvailability(capabilities)
+    val canEnable = availability.canUse
+    val active = canEnable && clean.enabled
+
+    val items = ArrayList<@Composable () -> Unit>(12)
+
+    // Block 1: Master switch + optional series override clear
+    items.add {
+        val colors = MaterialTheme.colorScheme
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "服务端实时算力卸载",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = colors.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            if (hasSeriesOverride && onClearSeriesOverride != null) {
+                EinkButton("沿用全局", onClick = onClearSeriesOverride)
+            }
+            EinkButton(
+                label = when {
+                    !canEnable -> "不可用"
+                    clean.enabled -> "已开启"
+                    else -> "已关闭"
+                },
+                enabled = canEnable,
+                selected = active,
+                onClick = {
+                    if (canEnable) {
+                        onConfigChange(clean.copy(enabled = !clean.enabled))
+                    }
+                },
+            )
+        }
+    }
+
+    // Block 2: Plain-language availability / fallback note
+    items.add {
+        val colors = MaterialTheme.colorScheme
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.surface)
+                .border(1.dp, colors.outline)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+        ) {
+            Text(
+                text = availability.statusDescription(capabilities),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurface,
+            )
+        }
+    }
+
+    if (!active) {
+        return items
+    }
+
+    // Block 3: 3 one-click presets (Decision Q1A)
+    items.add {
+        val colors = MaterialTheme.colorScheme
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "画质与算力预设",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = colors.onSurface,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                for (preset in EinkOffloadPreset.quickPresets) {
+                    val supported = capabilities?.supportsPreset(preset) != false
+                    EinkButton(
+                        label = preset.label,
+                        modifier = Modifier.weight(1f),
+                        enabled = supported,
+                        selected = clean.preset == preset && !clean.hasAdvancedOverrides(),
+                        onClick = {
+                            onConfigChange(clean.clearAdvancedOverrides().copy(preset = preset))
+                        },
+                    )
+                }
+            }
+            Text(
+                text = clean.preset.description,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+
+    // Block 4: Screen color mode (B&W grayscale vs Kaleido color e-ink)
+    items.add {
+        val colors = MaterialTheme.colorScheme
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "墨水屏色彩模式",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = colors.onSurface,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                EinkButton(
+                    label = "黑白屏（8-bit 灰度）",
+                    modifier = Modifier.weight(1f),
+                    selected = clean.gray,
+                    onClick = { onConfigChange(clean.copy(gray = true, antiRainbow = false)) },
+                )
+                EinkButton(
+                    label = "彩墨屏（Kaleido）",
+                    modifier = Modifier.weight(1f),
+                    selected = !clean.gray,
+                    onClick = { onConfigChange(clean.copy(gray = false)) },
+                )
+            }
+        }
+    }
+
+    // Block 5: Collapsible advanced tuning toggle header
+    items.add {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            EinkButton(
+                label = if (advancedExpanded) "▼ 高级参数微调（收起）" else "▶ 高级参数微调（展开）",
+                modifier = Modifier.weight(1f),
+                selected = advancedExpanded,
+                onClick = onToggleAdvancedExpanded,
+            )
+            if (clean.hasAdvancedOverrides()) {
+                EinkButton(
+                    label = "恢复预设",
+                    onClick = { onConfigChange(clean.clearAdvancedOverrides()) },
+                )
+            }
+        }
+    }
+
+    if (!advancedExpanded) {
+        return items
+    }
+
+    // Block 6: Descreen (0..100)
+    items.add {
+        val effDescreen = clean.effectiveDescreen()
+        EinkOffloadStepRow(
+            label = "抗摩尔纹去网",
+            valueText = if (clean.descreen == null) "$effDescreen（预设）" else "$effDescreen",
+            value = effDescreen,
+            range = EinkOffloadConfig.MIN_DESCREEN..EinkOffloadConfig.MAX_DESCREEN,
+            step = 10,
+            onValueChange = { next -> onConfigChange(clean.copy(descreen = next)) },
+        )
+    }
+
+    // Block 7: Resampling kernel
+    items.add {
+        val colors = MaterialTheme.colorScheme
+        val effKernel = clean.effectiveResampler()
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "重采样核",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = colors.onSurface,
+            )
+            val rows = EinkOffloadResampler.entries.chunked(2)
+            for (row in rows) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    for (kernel in row) {
+                        val supported = capabilities?.supportsResampler(kernel) != false
+                        EinkButton(
+                            label = kernel.label,
+                            modifier = Modifier.weight(1f),
+                            enabled = supported,
+                            selected = effKernel == kernel,
+                            onClick = { onConfigChange(clean.copy(resample = kernel.wireValue)) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Block 8: USM sharpen (0..200%)
+    items.add {
+        val effUsm = clean.effectiveUsm()
+        EinkOffloadStepRow(
+            label = "USM 锐化强度",
+            valueText = if (clean.usm == null) "$effUsm%（预设）" else "$effUsm%",
+            value = effUsm,
+            range = EinkOffloadConfig.MIN_USM..EinkOffloadConfig.MAX_USM,
+            step = 10,
+            onValueChange = { next -> onConfigChange(clean.copy(usm = next)) },
+        )
+    }
+
+    // Block 9: 16-level dither (B&W only) OR Kaleido anti-rainbow (color only)
+    if (clean.gray) {
+        items.add {
+            val colors = MaterialTheme.colorScheme
+            val effDither = clean.effectiveDither()
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "16 级灰度抖动",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = colors.onSurface,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    for (dither in EinkOffloadDither.entries) {
+                        val supported = capabilities?.supportsDither(dither) != false
+                        EinkButton(
+                            label = dither.label,
+                            modifier = Modifier.weight(1f),
+                            enabled = supported,
+                            selected = effDither == dither,
+                            onClick = { onConfigChange(clean.copy(dither = dither.wireValue)) },
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        items.add {
+            val colors = MaterialTheme.colorScheme
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "彩墨防彩虹纹滤波",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = colors.onSurface,
+                    )
+                    Text(
+                        text = "仅彩墨屏生效；彩墨模式下自动关闭灰度抖动。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurface,
+                    )
+                }
+                EinkButton(
+                    label = if (clean.antiRainbow) "已开启" else "已关闭",
+                    selected = clean.antiRainbow,
+                    onClick = { onConfigChange(clean.copy(antiRainbow = !clean.antiRainbow)) },
+                )
+            }
+        }
+    }
+
+    return items
+}
+
+/**
+ * Self-contained, zero-scroll panel for `EinkSettingsScreen.kt` (fits 600x800 e-ink displays in
+ * both collapsed and expanded advanced-tuning states with zero vertical scrolling).
+ */
+@Composable
+internal fun EinkOffloadSettingsPanel(
+    config: EinkOffloadConfig,
+    capabilities: EinkOffloadCapabilities?,
+    onConfigChange: (EinkOffloadConfig) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val clean = config.sanitize()
+    val availability = resolveEinkOffloadAvailability(capabilities)
+    val canEnable = availability.canUse
+    val active = canEnable && clean.enabled
+    var advancedExpanded by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        // Server capability status box
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.surface)
+                .border(1.dp, colors.outline)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            val statusHeading = when (availability) {
+                EinkOffloadAvailability.AVAILABLE -> "服务端能力：可用（eink_offload_v1）"
+                EinkOffloadAvailability.DISABLED_BY_ADMIN -> "服务端能力：已关闭（后台禁用）"
+                EinkOffloadAvailability.SERVER_UNSUPPORTED -> "服务端能力：不支持（旧版服务端）"
+            }
+            Text(
+                text = statusHeading,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                color = colors.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = availability.statusDescription(capabilities),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        // Master switch row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, colors.outline)
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "启用服务端实时算力卸载",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontWeight = if (canEnable) FontWeight.Bold else FontWeight.Normal,
+                    ),
+                    color = colors.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (canEnable) {
+                        "默认关闭；开启后翻页由服务端实时处理，异常自动回落本机"
+                    } else {
+                        "当前不可用，已自动回落本机渲染"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            EinkButton(
+                label = when {
+                    !canEnable -> "不可用"
+                    clean.enabled -> "已开启"
+                    else -> "已关闭"
+                },
+                enabled = canEnable,
+                selected = active,
+                onClick = {
+                    if (canEnable) {
+                        onConfigChange(clean.copy(enabled = !clean.enabled))
+                    }
+                },
+            )
+        }
+
+        if (active) {
+            // 3 one-click presets
+            Text(
+                text = "一键预设",
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                color = colors.onBackground,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (preset in EinkOffloadPreset.quickPresets) {
+                    val supported = capabilities?.supportsPreset(preset) != false
+                    EinkButton(
+                        label = preset.label,
+                        modifier = Modifier.weight(1f),
+                        enabled = supported,
+                        selected = clean.preset == preset && !clean.hasAdvancedOverrides(),
+                        onClick = {
+                            onConfigChange(clean.clearAdvancedOverrides().copy(preset = preset))
+                        },
+                    )
+                }
+            }
+            if (!advancedExpanded) {
+                Text(
+                    text = clean.preset.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onBackground,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            // Screen color type row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "屏幕类型",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    color = colors.onBackground,
+                )
+                EinkButton(
+                    label = "黑白屏",
+                    modifier = Modifier.weight(1f),
+                    selected = clean.gray,
+                    onClick = { onConfigChange(clean.copy(gray = true, antiRainbow = false)) },
+                )
+                EinkButton(
+                    label = "彩墨屏",
+                    modifier = Modifier.weight(1f),
+                    selected = !clean.gray,
+                    onClick = { onConfigChange(clean.copy(gray = false)) },
+                )
+            }
+
+            // Collapsible advanced tuning toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                EinkButton(
+                    label = if (advancedExpanded) "▼ 高级参数微调（收起）" else "▶ 高级参数微调（展开）",
+                    modifier = Modifier.weight(1f),
+                    selected = advancedExpanded,
+                    onClick = { advancedExpanded = !advancedExpanded },
+                )
+                if (clean.hasAdvancedOverrides()) {
+                    EinkButton(
+                        label = "恢复预设",
+                        onClick = { onConfigChange(clean.clearAdvancedOverrides()) },
+                    )
+                }
+            }
+
+            if (advancedExpanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, colors.outline)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    val effDescreen = clean.effectiveDescreen()
+                    EinkOffloadStepRow(
+                        label = "抗摩尔纹",
+                        valueText = "$effDescreen",
+                        value = effDescreen,
+                        range = EinkOffloadConfig.MIN_DESCREEN..EinkOffloadConfig.MAX_DESCREEN,
+                        step = 10,
+                        onValueChange = { next -> onConfigChange(clean.copy(descreen = next)) },
+                    )
+
+                    val effUsm = clean.effectiveUsm()
+                    EinkOffloadStepRow(
+                        label = "USM 锐化",
+                        valueText = "$effUsm%",
+                        value = effUsm,
+                        range = EinkOffloadConfig.MIN_USM..EinkOffloadConfig.MAX_USM,
+                        step = 10,
+                        onValueChange = { next -> onConfigChange(clean.copy(usm = next)) },
+                    )
+
+                    HorizontalDivider(color = colors.outline)
+
+                    val effKernel = clean.effectiveResampler()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "重采样",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = colors.onSurface,
+                        )
+                        for (kernel in EinkOffloadResampler.entries) {
+                            val supported = capabilities?.supportsResampler(kernel) != false
+                            val shortLabel = when (kernel) {
+                                EinkOffloadResampler.CATMULLROM -> "Catmull"
+                                EinkOffloadResampler.MITCHELL -> "Mitchell"
+                                EinkOffloadResampler.LANCZOS3 -> "Lanczos3"
+                                EinkOffloadResampler.AREA -> "区域"
+                            }
+                            EinkButton(
+                                label = shortLabel,
+                                modifier = Modifier.weight(1f),
+                                enabled = supported,
+                                selected = effKernel == kernel,
+                                onClick = { onConfigChange(clean.copy(resample = kernel.wireValue)) },
+                            )
+                        }
+                    }
+
+                    if (clean.gray) {
+                        val effDither = clean.effectiveDither()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "16 级抖动",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = colors.onSurface,
+                            )
+                            for (dither in EinkOffloadDither.entries) {
+                                val supported = capabilities?.supportsDither(dither) != false
+                                EinkButton(
+                                    label = dither.label,
+                                    modifier = Modifier.weight(1f),
+                                    enabled = supported,
+                                    selected = effDither == dither,
+                                    onClick = { onConfigChange(clean.copy(dither = dither.wireValue)) },
+                                )
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "彩墨防彩虹纹滤波",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = colors.onSurface,
+                            )
+                            EinkButton(
+                                label = if (clean.antiRainbow) "已开启" else "已关闭",
+                                selected = clean.antiRainbow,
+                                onClick = { onConfigChange(clean.copy(antiRainbow = !clean.antiRainbow)) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EinkOffloadStepRow(
+    label: String,
+    valueText: String,
+    value: Int,
+    range: IntRange,
+    step: Int,
+    onValueChange: (Int) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val dec = (value - step).coerceIn(range)
+    val inc = (value + step).coerceIn(range)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 32.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+            color = colors.onSurface,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        EinkButton(
+            label = "-$step",
+            enabled = dec != value,
+            onClick = { onValueChange(dec) },
+        )
+        Text(
+            text = valueText,
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+            color = colors.onSurface,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        EinkButton(
+            label = "+$step",
+            enabled = inc != value,
+            onClick = { onValueChange(inc) },
+        )
+    }
+}

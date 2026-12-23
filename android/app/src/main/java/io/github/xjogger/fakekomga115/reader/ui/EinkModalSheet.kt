@@ -45,17 +45,21 @@ import kotlin.math.roundToInt
 internal fun EinkModalSheet(
     onDismiss: () -> Unit,
     title: String,
-    scrim: Color = Color.Black.copy(alpha = 0.32f),
+    scrim: Color = Color.Transparent,
     colorPreview: Boolean = false,
     header: @Composable () -> Unit = {},
     blocks: List<@Composable () -> Unit>,
     pinnedCount: Int = 0,
     compactHeader: (@Composable () -> Unit)? = null,
 ) {
+    val colors = MaterialTheme.colorScheme
+    val isEinkDark = LocalReaderEinkDarkMode.current
+    // Enforce zero translucent scrim in e-ink dark mode (Decision D1: pure #000000/#FFFFFF, zero alpha).
+    val effectiveScrim = if (isEinkDark) Color.Transparent else scrim
     BackHandler(onBack = onDismiss)
     Box(Modifier.fillMaxSize()) {
         Box(
-            Modifier.matchParentSize().background(scrim)
+            Modifier.matchParentSize().background(effectiveScrim)
                 .clickable(interactionSource = null, indication = null, onClickLabel = "关闭菜单", onClick = onDismiss),
         )
         BoxWithConstraints(
@@ -66,15 +70,17 @@ internal fun EinkModalSheet(
         ) {
             val useCompactHeader = maxHeight < 210.dp && compactHeader != null
             Surface(
-                Modifier.fillMaxWidth().semantics { paneTitle = title },
-                color = Color.White,
-                contentColor = Color.Black,
+                Modifier.fillMaxWidth()
+                    .then(if (isEinkDark) Modifier.border(1.dp, colors.outline) else Modifier)
+                    .semantics { paneTitle = title },
+                color = colors.surface,
+                contentColor = colors.onSurface,
             ) {
                 EinkSheetPages(
                     colorPreview,
                     title = {
                         Column {
-                            HorizontalDivider(color = Color.Black)
+                            HorizontalDivider(color = colors.outline)
                             if (useCompactHeader) {
                                 compactHeader?.invoke()
                             } else {
@@ -83,7 +89,12 @@ internal fun EinkModalSheet(
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        title,
+                                        Modifier.weight(1f),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = colors.onSurface,
+                                    )
                                     EinkButton("关闭", onClick = onDismiss)
                                 }
                                 header()
@@ -172,8 +183,9 @@ private data class Probe(val index: Int)
 
 @Composable
 private fun EinkSheetFooter(page: Int, total: Int, onPage: (Int) -> Unit) {
+    val colors = MaterialTheme.colorScheme
     Column {
-        HorizontalDivider(color = Color.Black)
+        HorizontalDivider(color = colors.outline)
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -183,6 +195,7 @@ private fun EinkSheetFooter(page: Int, total: Int, onPage: (Int) -> Unit) {
             Text(
                 "第 $page / $total 页", Modifier.weight(1f),
                 style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
+                color = colors.onSurface,
             )
             EinkButton("下一页", enabled = page < total) { onPage(page + 1) }
         }
@@ -197,19 +210,20 @@ internal fun EinkButton(
     selected: Boolean? = null,
     onClick: () -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     val inverted = selected == true
     val action = if (selected == null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick)
     else Modifier.selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
     Box(
         modifier.heightIn(min = 32.dp)
-            .background(if (inverted) Color.Black else Color.White)
-            .then(if (enabled) Modifier.border(1.dp, Color.Black) else Modifier)
+            .background(if (inverted) colors.primary else colors.surface)
+            .then(if (enabled) Modifier.border(1.dp, colors.outline) else Modifier)
             .then(action).padding(horizontal = 6.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             label, style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
-            color = if (inverted) Color.White else Color.Black,
+            color = if (inverted) colors.onPrimary else colors.onSurface,
         )
     }
 }

@@ -140,9 +140,10 @@ internal class EinkCoverLoader(
         version: String = "",
         targetWidthPx: Int,
         targetHeightPx: Int,
+        darkBackground: Boolean = false,
     ): Bitmap? {
         val diskKey = diskKeyFor(origin, resource, itemId, userId, version)
-        val memKey = memoryKeyFor(diskKey, targetWidthPx, targetHeightPx)
+        val memKey = memoryKeyFor(diskKey, targetWidthPx, targetHeightPx, darkBackground)
         val cached = memoryCache.get(memKey)
         return if (cached != null && !cached.isRecycled) cached else null
     }
@@ -155,11 +156,13 @@ internal class EinkCoverLoader(
         version: String = "",
         targetWidthPx: Int,
         targetHeightPx: Int,
+        darkBackground: Boolean = false,
     ): Bitmap? {
         if (itemId.isBlank()) return null
         val startEpoch = memoryEpoch.get()
         val diskKey = diskKeyFor(origin, resource, itemId, userId, version)
-        val memKey = memoryKeyFor(diskKey, targetWidthPx, targetHeightPx)
+        val memKey = memoryKeyFor(diskKey, targetWidthPx, targetHeightPx, darkBackground)
+        val flattenBg = if (darkBackground) Color.BLACK else Color.WHITE
 
         val memHit = memoryCache.get(memKey)
         if (memHit != null && !memHit.isRecycled) {
@@ -170,7 +173,7 @@ internal class EinkCoverLoader(
         if (diskHitBytes != null) {
             if (memoryEpoch.get() != startEpoch) return null
             val decoded = withContext(Dispatchers.Default) {
-                decodeSampledRgb565(diskHitBytes, targetWidthPx, targetHeightPx)
+                decodeSampledRgb565(diskHitBytes, targetWidthPx, targetHeightPx, flattenBg)
             }
             if (decoded != null) {
                 if (memoryEpoch.get() != startEpoch) {
@@ -196,7 +199,7 @@ internal class EinkCoverLoader(
         if (memoryEpoch.get() != startEpoch) return null
 
         val decoded = withContext(Dispatchers.Default) {
-            decodeSampledRgb565(fetched.bytes, targetWidthPx, targetHeightPx)
+            decodeSampledRgb565(fetched.bytes, targetWidthPx, targetHeightPx, flattenBg)
         } ?: return null
 
         if (memoryEpoch.get() != startEpoch) {
@@ -467,16 +470,22 @@ internal class EinkCoverLoader(
             return sb.toString()
         }
 
-        internal fun memoryKeyFor(diskKey: String, targetWidthPx: Int, targetHeightPx: Int): String {
+        internal fun memoryKeyFor(
+            diskKey: String,
+            targetWidthPx: Int,
+            targetHeightPx: Int,
+            darkBackground: Boolean = false,
+        ): String {
             val bucketW = ((targetWidthPx.coerceAtLeast(32) + 15) / 16) * 16
             val bucketH = ((targetHeightPx.coerceAtLeast(32) + 15) / 16) * 16
-            return "$diskKey|${bucketW}x$bucketH"
+            return if (darkBackground) "$diskKey|${bucketW}x$bucketH|dark" else "$diskKey|${bucketW}x$bucketH"
         }
 
         internal fun decodeSampledRgb565(
             bytes: ByteArray,
             targetWidthPx: Int,
             targetHeightPx: Int,
+            backgroundColor: Int = Color.WHITE,
         ): Bitmap? {
             if (bytes.isEmpty()) return null
             val bounds = BitmapFactory.Options().apply {
@@ -514,7 +523,7 @@ internal class EinkCoverLoader(
             return try {
                 val rgb565 = Bitmap.createBitmap(decoded.width, decoded.height, Bitmap.Config.RGB_565)
                 val canvas = Canvas(rgb565)
-                canvas.drawColor(Color.WHITE)
+                canvas.drawColor(backgroundColor)
                 canvas.drawBitmap(decoded, 0f, 0f, null)
                 decoded.recycle()
                 rgb565

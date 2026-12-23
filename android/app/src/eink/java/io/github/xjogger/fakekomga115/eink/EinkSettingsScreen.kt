@@ -30,7 +30,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,6 +38,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.xjogger.fakekomga115.BuildConfig
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
+import io.github.xjogger.fakekomga115.reader.ui.EinkOffloadSettingsPanel
 import io.github.xjogger.fakekomga115.reader.ui.EinkRefreshHelper
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs
 import io.github.xjogger.fakekomga115.shell.CellularNetworkGuard
@@ -60,6 +62,7 @@ import java.util.Locale
 private enum class EinkSettingsPage(val shortLabel: String, val fullTitle: String) {
     ACCOUNT("账户", "账户与服务器"),
     DISPLAY("显示", "显示与操控"),
+    OFFLOAD("卸载", "服务端实时算力卸载"),
     HARDWARE("硬件", "墨水屏硬件与免 ADB 探测"),
     UPDATE("更新", "专版应用自更新"),
 }
@@ -100,7 +103,11 @@ internal fun EinkSettingsScreen(
     onLogout: () -> Unit = {},
     onTriggerFullRefresh: () -> Unit = {},
     onClearCoverCache: () -> Unit = {},
+    offloadCapabilities: EinkOffloadCapabilities? = null,
+    offloadConfig: EinkOffloadConfig = prefs.offloadConfig,
+    onOffloadConfigChange: ((EinkOffloadConfig) -> Unit)? = null,
 ) {
+    val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
     val appContext = remember(context) { context.applicationContext ?: context }
     val activity = remember(context) { context.findActivity() }
@@ -337,7 +344,7 @@ internal fun EinkSettingsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.White)
+            .background(colors.background)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -350,14 +357,14 @@ internal fun EinkSettingsScreen(
             Text(
                 text = "墨水屏设置",
                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                color = Color.Black,
+                color = colors.onBackground,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             EinkMonoButton(label = "返回", onClick = onBack)
         }
 
-        // 4 segmented monochrome tabs (zero scroll)
+        // 5 segmented monochrome tabs (zero scroll)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -380,13 +387,13 @@ internal fun EinkSettingsScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             val activePage = pages[currentPageIdx]
             Text(
                 text = activePage.fullTitle,
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                color = Color.Black,
+                color = colors.onBackground,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -421,7 +428,7 @@ internal fun EinkSettingsScreen(
                         Text(
                             text = "已钉扎自签证书（TOFU）",
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            color = Color.Black,
+                            color = colors.onSurface,
                         )
                         val certSummary = when {
                             pinnedCerts.isEmpty() -> "当前无已钉扎的自签证书指纹。"
@@ -432,7 +439,7 @@ internal fun EinkSettingsScreen(
                         Text(
                             text = certSummary,
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color.Black,
+                            color = colors.onSurface,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -485,6 +492,13 @@ internal fun EinkSettingsScreen(
                 }
 
                 EinkSettingsPage.DISPLAY -> {
+                    EinkToggleRow(
+                        label = "黑夜模式（纯黑底白字）",
+                        subtitle = "仅改变界面底色与文字，漫画画面是否反色由阅读器内独立控制",
+                        checked = prefs.darkMode,
+                        onToggle = { onPrefsChange(prefs.copy(darkMode = !prefs.darkMode)) },
+                    )
+
                     EinkSettingSectionLabel("书架网格密度")
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -559,10 +573,24 @@ internal fun EinkSettingsScreen(
                             Text(
                                 text = "已清理封面缓存",
                                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                color = Color.Black,
+                                color = colors.onBackground,
                             )
                         }
                     }
+                }
+
+                EinkSettingsPage.OFFLOAD -> {
+                    EinkOffloadSettingsPanel(
+                        config = offloadConfig,
+                        capabilities = offloadCapabilities,
+                        onConfigChange = { updated ->
+                            if (onOffloadConfigChange != null) {
+                                onOffloadConfigChange(updated)
+                            } else {
+                                onPrefsChange(prefs.copy(offloadConfig = updated))
+                            }
+                        },
+                    )
                 }
 
                 EinkSettingsPage.HARDWARE -> {
@@ -585,12 +613,12 @@ internal fun EinkSettingsScreen(
                         Text(
                             text = "免 ADB 硬件探测",
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            color = Color.Black,
+                            color = colors.onSurface,
                         )
                         Text(
                             text = "只读采集脱敏后的墨水屏属性与驱动符号（严格过滤隐私）。可先记录基线，切到系统阅读器翻页后再上报对比。",
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color.Black,
+                            color = colors.onSurface,
                         )
                         EinkKeyValueRow(
                             label = "基线状态",
@@ -600,7 +628,7 @@ internal fun EinkSettingsScreen(
                             Text(
                                 text = probeStatusLine,
                                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                color = Color.Black,
+                                color = colors.onSurface,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -705,14 +733,14 @@ internal fun EinkSettingsScreen(
                         Text(
                             text = updateStatusText,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = Color.Black,
+                            color = colors.onSurface,
                         )
                         if (release != null && release.notes.isNotBlank()) {
                             EinkDivider()
                             Text(
                                 text = release.notes.take(180) + if (release.notes.length > 180) "…" else "",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = Color.Black,
+                                color = colors.onSurface,
                                 maxLines = 4,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -728,7 +756,7 @@ internal fun EinkSettingsScreen(
                             Text(
                                 text = updateProgressText,
                                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                color = Color.Black,
+                                color = colors.onSurface,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -815,7 +843,7 @@ internal fun EinkSettingsScreen(
             Text(
                 text = "第 ${currentPageIdx + 1} / ${pages.size} 页 · ${pages[currentPageIdx].shortLabel}",
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                color = Color.Black,
+                color = colors.onBackground,
             )
             EinkMonoButton(
                 label = "下一页",
@@ -835,7 +863,7 @@ internal fun EinkSettingsScreen(
             Text(
                 text = notice.message,
                 style = MaterialTheme.typography.bodyMedium,
-                color = Color.Black,
+                color = colors.onSurface,
             )
             Spacer(modifier = Modifier.height(14.dp))
             Row(
@@ -866,7 +894,7 @@ internal fun EinkSettingsScreen(
                 Text(
                     text = "暂无已钉扎的自签证书指纹。",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = Color.Black,
+                    color = colors.onSurface,
                 )
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -875,21 +903,21 @@ internal fun EinkSettingsScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .border(1.dp, Color.Black)
+                                .border(1.dp, colors.outline)
                                 .padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
                                 text = pinnedOrigin,
                                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                color = Color.Black,
+                                color = colors.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
                                 text = formatColonFingerprint(sha256),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = Color.Black,
+                                color = colors.onSurface,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -953,7 +981,7 @@ internal fun EinkSettingsScreen(
             Text(
                 text = notes.take(600) + if (notes.length > 600) "…" else "",
                 style = MaterialTheme.typography.bodySmall,
-                color = Color.Black,
+                color = colors.onSurface,
                 maxLines = 14,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -979,7 +1007,7 @@ internal fun EinkSettingsScreen(
             Text(
                 text = "当前正使用移动蜂窝或计费网络，下载 ${BuildConfig.UPDATER_APK_ASSET} 可能消耗较多流量，是否继续？",
                 style = MaterialTheme.typography.bodyMedium,
-                color = Color.Black,
+                color = colors.onSurface,
             )
             Spacer(modifier = Modifier.height(14.dp))
             Row(
@@ -1013,7 +1041,7 @@ internal fun EinkSettingsScreen(
             Text(
                 text = permMsg,
                 style = MaterialTheme.typography.bodyMedium,
-                color = Color.Black,
+                color = colors.onSurface,
             )
             Spacer(modifier = Modifier.height(14.dp))
             Row(
@@ -1115,11 +1143,12 @@ internal fun EinkSettingsScreen(
 private fun EinkInfoBox(
     content: @Composable () -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color.White)
-            .border(1.dp, Color.Black)
+            .background(colors.surface)
+            .border(1.dp, colors.outline)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -1132,7 +1161,7 @@ private fun EinkSettingSectionLabel(text: String) {
     Text(
         text = text,
         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-        color = Color.Black,
+        color = MaterialTheme.colorScheme.onBackground,
     )
 }
 
@@ -1141,6 +1170,7 @@ private fun EinkKeyValueRow(
     label: String,
     value: String,
 ) {
+    val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.Top,
@@ -1149,12 +1179,12 @@ private fun EinkKeyValueRow(
         Text(
             text = "$label：",
             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-            color = Color.Black,
+            color = colors.onSurface,
         )
         Text(
             text = value,
             style = MaterialTheme.typography.bodyMedium,
-            color = Color.Black,
+            color = colors.onSurface,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -1167,24 +1197,39 @@ private fun EinkToggleRow(
     label: String,
     checked: Boolean,
     enabled: Boolean = true,
+    subtitle: String? = null,
     onToggle: () -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, Color.Black)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .border(1.dp, colors.outline)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium.copy(
-                fontWeight = if (enabled) FontWeight.Bold else FontWeight.Normal,
-            ),
-            color = Color.Black,
+        Column(
             modifier = Modifier.weight(1f),
-        )
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontWeight = if (enabled) FontWeight.Bold else FontWeight.Normal,
+                ),
+                color = colors.onSurface,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
         Box(modifier = Modifier.padding(start = 8.dp)) {
             EinkMonoChip(
                 label = if (checked) "已开启" else "已关闭",

@@ -1,5 +1,6 @@
 package io.github.xjogger.fakekomga115.eink
 
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
 import java.io.IOException
 import java.util.Locale
 
@@ -157,6 +158,7 @@ internal data class EinkAuthStatus(
     val username: String,
     val isAdmin: Boolean,
     val version: String,
+    val einkOffloadCapabilities: EinkOffloadCapabilities? = null,
 )
 
 internal data class EinkLoginResult(

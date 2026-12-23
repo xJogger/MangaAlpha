@@ -32,7 +32,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -186,7 +185,9 @@ internal fun EinkCoverImage(
     modifier: Modifier = Modifier,
     coversReleased: Boolean = false,
     coverSessionEpoch: Int = 0,
+    darkBackground: Boolean = LocalEinkDarkMode.current,
 ) {
+    val colors = MaterialTheme.colorScheme
     val bitmapState = remember(
         origin.url,
         resource,
@@ -196,6 +197,7 @@ internal fun EinkCoverImage(
         coverWidthPx,
         coverHeightPx,
         coverSessionEpoch,
+        darkBackground,
     ) {
         mutableStateOf(
             if (coversReleased) {
@@ -209,6 +211,7 @@ internal fun EinkCoverImage(
                     version = coverVersion,
                     targetWidthPx = coverWidthPx,
                     targetHeightPx = coverHeightPx,
+                    darkBackground = darkBackground,
                 )
             },
         )
@@ -241,6 +244,7 @@ internal fun EinkCoverImage(
         coverHeightPx,
         coversReleased,
         coverSessionEpoch,
+        darkBackground,
     ) {
         if (coversReleased) {
             bitmapState.value = null
@@ -256,6 +260,7 @@ internal fun EinkCoverImage(
             version = coverVersion,
             targetWidthPx = coverWidthPx,
             targetHeightPx = coverHeightPx,
+            darkBackground = darkBackground,
         )
         if (!coversReleased) {
             bitmapState.value = loaded
@@ -264,8 +269,8 @@ internal fun EinkCoverImage(
 
     Box(
         modifier = modifier
-            .background(Color.White)
-            .border(1.dp, Color.Black),
+            .background(colors.surface)
+            .border(1.dp, colors.outline),
         contentAlignment = Alignment.Center,
     ) {
         val active = if (coversReleased) null else bitmapState.value
@@ -283,7 +288,7 @@ internal fun EinkCoverImage(
             Text(
                 text = fallbackTitle.trim().take(2).ifBlank { "无" },
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                color = Color.Black,
+                color = colors.onSurface,
                 textAlign = TextAlign.Center,
                 maxLines = 1,
                 overflow = TextOverflow.Clip,
@@ -304,7 +309,9 @@ internal fun EinkStaticGrid(
     modifier: Modifier = Modifier,
     coversReleased: Boolean = false,
     coverSessionEpoch: Int = 0,
+    darkBackground: Boolean = LocalEinkDarkMode.current,
 ) {
+    val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val cellW = with(density) { layout.cellWidthPx.toDp() }
     val cellH = with(density) { layout.cellHeightPx.toDp() }
@@ -354,19 +361,20 @@ internal fun EinkStaticGrid(
                                     modifier = Modifier.fillMaxSize(),
                                     coversReleased = coversReleased,
                                     coverSessionEpoch = coverSessionEpoch,
+                                    darkBackground = darkBackground,
                                 )
                                 if (tile.badge.isNotBlank()) {
                                     Box(
                                         modifier = Modifier
                                             .align(Alignment.BottomEnd)
-                                            .background(if (tile.invertedBadge) Color.Black else Color.White)
-                                            .border(1.dp, Color.Black)
+                                            .background(if (tile.invertedBadge) colors.primary else colors.surface)
+                                            .border(1.dp, colors.outline)
                                             .padding(horizontal = 4.dp, vertical = 1.dp),
                                     ) {
                                         Text(
                                             text = tile.badge,
                                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                            color = if (tile.invertedBadge) Color.White else Color.Black,
+                                            color = if (tile.invertedBadge) colors.onPrimary else colors.onSurface,
                                             maxLines = 1,
                                             overflow = TextOverflow.Clip,
                                         )
@@ -383,7 +391,7 @@ internal fun EinkStaticGrid(
                                 Text(
                                     text = tile.title,
                                     style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                    color = Color.Black,
+                                    color = colors.onBackground,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                     textAlign = TextAlign.Center,
@@ -411,9 +419,10 @@ internal fun EinkPagerBar(
     onOpenJumpDialog: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = MaterialTheme.colorScheme
     val safeTotalPages = totalPages.coerceAtLeast(1)
     val safePage = currentPage.coerceIn(0, safeTotalPages - 1)
-    Column(modifier = modifier.fillMaxWidth().background(Color.White)) {
+    Column(modifier = modifier.fillMaxWidth().background(colors.background)) {
         EinkDivider(thickness = 1.dp)
         Row(
             modifier = Modifier
@@ -429,8 +438,8 @@ internal fun EinkPagerBar(
             )
             Box(
                 modifier = Modifier
-                    .border(1.dp, Color.Black)
-                    .background(Color.White)
+                    .border(1.dp, colors.outline)
+                    .background(colors.surface)
                     .clickable(enabled = !loading && safeTotalPages > 1, role = Role.Button, onClick = onOpenJumpDialog)
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 contentAlignment = Alignment.Center,
@@ -438,7 +447,7 @@ internal fun EinkPagerBar(
                 Text(
                     text = "第 ${safePage + 1} / $safeTotalPages 页" + if (safeTotalPages > 1) " [跳页]" else "",
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                    color = Color.Black,
+                    color = colors.onSurface,
                     maxLines = 1,
                 )
             }
@@ -487,10 +496,11 @@ internal fun EinkJumpPageDialog(
         title = "跳转到指定页",
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            val colors = MaterialTheme.colorScheme
             Text(
                 text = "共 $totalElements 项，共 $safeTotal 页",
                 style = MaterialTheme.typography.bodyMedium,
-                color = Color.Black,
+                color = colors.onSurface,
             )
             EinkMonoTextField(
                 value = input,
@@ -507,7 +517,7 @@ internal fun EinkJumpPageDialog(
                 Text(
                     text = error.orEmpty(),
                     style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                    color = Color.Black,
+                    color = colors.onSurface,
                 )
             }
             Row(
@@ -657,7 +667,7 @@ internal fun EinkLibraryPickerDialog(
                     Text(
                         text = "${dialogPage + 1} / $totalPages",
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                        color = Color.Black,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                     EinkMonoButton(
                         label = "下一页",
@@ -681,7 +691,8 @@ internal fun EinkBottomNavBar(
     onSelectTab: (EinkMainTab) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(modifier = modifier.fillMaxWidth().background(Color.White)) {
+    val colors = MaterialTheme.colorScheme
+    Column(modifier = modifier.fillMaxWidth().background(colors.background)) {
         EinkDivider(thickness = 2.dp)
         Row(
             modifier = Modifier
@@ -696,7 +707,7 @@ internal fun EinkBottomNavBar(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .background(if (selected) Color.Black else Color.White)
+                        .background(if (selected) colors.primary else colors.surface)
                         .selectable(
                             selected = selected,
                             role = Role.Tab,
@@ -707,7 +718,7 @@ internal fun EinkBottomNavBar(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(3.dp)
-                            .background(if (selected) Color.Black else Color.White),
+                            .background(if (selected) colors.primary else colors.surface),
                     )
                     Box(
                         modifier = Modifier
@@ -720,7 +731,7 @@ internal fun EinkBottomNavBar(
                             style = MaterialTheme.typography.labelLarge.copy(
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                             ),
-                            color = if (selected) Color.White else Color.Black,
+                            color = if (selected) colors.onPrimary else colors.onSurface,
                             maxLines = 1,
                         )
                     }
@@ -730,7 +741,7 @@ internal fun EinkBottomNavBar(
                         modifier = Modifier
                             .width(1.dp)
                             .fillMaxHeight()
-                            .background(Color.Black),
+                            .background(colors.outline),
                     )
                 }
             }
@@ -779,7 +790,9 @@ internal fun EinkShelfGridScreen(
     coversReleased: Boolean = false,
     coverSessionEpoch: Int = 0,
     measureKey: Any = route,
+    onToggleDarkMode: (() -> Unit)? = null,
 ) {
+    val colors = MaterialTheme.colorScheme
     val activeTab = route.mainTab() ?: EinkMainTab.HOME
     val activeSearch = when (route) {
         is EinkRoute.Home -> route.search
@@ -796,13 +809,13 @@ internal fun EinkShelfGridScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.White),
+            .background(colors.background),
     ) {
         // Section 1: Fixed Top Bar
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color.White)
+                .background(colors.background)
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -831,7 +844,7 @@ internal fun EinkShelfGridScreen(
                             Text(
                                 text = headerTitle,
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = Color.Black,
+                                color = colors.onBackground,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -840,7 +853,7 @@ internal fun EinkShelfGridScreen(
                             Text(
                                 text = headerTitle,
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = Color.Black,
+                                color = colors.onBackground,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -851,6 +864,12 @@ internal fun EinkShelfGridScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (onToggleDarkMode != null) {
+                        EinkMonoButton(
+                            label = if (prefs.darkMode) "日间" else "夜间",
+                            onClick = onToggleDarkMode,
+                        )
+                    }
                     EinkMonoButton(
                         label = if (activeSearch.isNotBlank()) "搜索*" else "搜索",
                         onClick = onOpenSearchDialog,
@@ -930,7 +949,7 @@ internal fun EinkShelfGridScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(1.dp, Color.Black)
+                        .border(1.dp, colors.outline)
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -938,7 +957,7 @@ internal fun EinkShelfGridScreen(
                     Text(
                         text = "筛选：$activeSearch",
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                        color = Color.Black,
+                        color = colors.onBackground,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
@@ -993,7 +1012,7 @@ internal fun EinkShelfGridScreen(
                         Text(
                             text = "正在加载…",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                            color = Color.Black,
+                            color = colors.onBackground,
                         )
                     }
                 }
@@ -1006,7 +1025,7 @@ internal fun EinkShelfGridScreen(
                         Text(
                             text = errorMessage,
                             style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
-                            color = Color.Black,
+                            color = colors.onBackground,
                             textAlign = TextAlign.Center,
                         )
                         Spacer(modifier = Modifier.height(12.dp))
@@ -1018,7 +1037,7 @@ internal fun EinkShelfGridScreen(
                         Text(
                             text = if (activeSearch.isNotBlank()) "未找到匹配内容" else "暂无内容",
                             style = MaterialTheme.typography.titleMedium,
-                            color = Color.Black,
+                            color = colors.onBackground,
                         )
                     }
                 }
@@ -1032,6 +1051,7 @@ internal fun EinkShelfGridScreen(
                         coverVersion = coverVersion,
                         coversReleased = coversReleased,
                         coverSessionEpoch = coverSessionEpoch,
+                        darkBackground = prefs.darkMode,
                     )
                 }
             }

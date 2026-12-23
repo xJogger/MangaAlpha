@@ -33,10 +33,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import io.github.xjogger.fakekomga115.eink.EinkAppStage
 import io.github.xjogger.fakekomga115.eink.EinkBookItem
@@ -76,6 +76,8 @@ import io.github.xjogger.fakekomga115.eink.withPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderProgressReplayer
 import io.github.xjogger.fakekomga115.reader.data.SharedPreferencesProgressQueueStore
 import io.github.xjogger.fakekomga115.reader.data.progressOriginKey
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
 import io.github.xjogger.fakekomga115.reader.model.EpubExportHelper
 import io.github.xjogger.fakekomga115.reader.ui.EinkRefreshHelper
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs
@@ -122,6 +124,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
     private var authBusy by mutableStateOf(false)
     private var authError by mutableStateOf<String?>(null)
     private var lastAuthenticatedUserId: String = ""
+    private var offloadCapabilities by mutableStateOf<EinkOffloadCapabilities?>(null)
     private var pendingTofuError by mutableStateOf<TofuCertificateUntrustedException?>(null)
     private var lastTofuRetryAction: (() -> Unit)? = null
 
@@ -204,6 +207,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
 
         val savedUrl = bootstrapPrefs.remoteUrl()
         shelfPrefs = EinkShelfPrefs.load(this, savedUrl)
+        applyEinkSystemBars(shelfPrefs.darkMode)
         availableUpdateVersion = AutoUpdateChecker.getCachedAvailableVersion(this)
 
         onBackPressedDispatcher.addCallback(
@@ -220,7 +224,10 @@ class EinkBookshelfActivity : AppCompatActivity() {
         )
 
         setContent {
-            EinkMonoTheme(textScale = shelfPrefs.textScale) {
+            EinkMonoTheme(
+                textScale = shelfPrefs.textScale,
+                darkMode = shelfPrefs.darkMode,
+            ) {
                 RenderRootContent()
             }
         }
@@ -402,6 +409,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
                                 onLogout = { handleLogout() },
                                 onTriggerFullRefresh = { triggerFullRefresh() },
                                 onClearCoverCache = { handleClearCoverCache() },
+                                offloadCapabilities = offloadCapabilities,
+                                offloadConfig = shelfPrefs.offloadConfig,
+                                onOffloadConfigChange = { updated -> handleOffloadConfigChange(updated) },
                             )
                         }
                         is EinkRoute.SeriesDetail -> {
@@ -511,6 +521,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
                                 coversReleased = coversReleasedForBackground,
                                 coverSessionEpoch = coverSessionEpoch,
                                 measureKey = activeMeasureKey,
+                                onToggleDarkMode = {
+                                    handlePrefsChange(shelfPrefs.copy(darkMode = !shelfPrefs.darkMode))
+                                },
                             )
                         }
                     }
@@ -691,6 +704,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 }
                 if (status.authenticated) {
                     val previousUserId = activeInMemoryUserId.ifBlank { loadedPrefs.pinnedUserId }
+                    offloadCapabilities = status.einkOffloadCapabilities
                     EinkShelfPrefs.savePinnedIdentity(this@EinkBookshelfActivity, origin.url, status.userId, status.username)
                     lastAuthenticatedUserId = status.userId
                     shelfPrefs = shelfPrefs.copy(
@@ -713,6 +727,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     replayPendingProgressAsync()
                     triggerLoadOrDeferForCurrentEntry()
                 } else {
+                    offloadCapabilities = null
                     if (originChanged) {
                         shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
                     }
@@ -775,6 +790,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 }
                 authBusy = false
                 stage = EinkAppStage.Shelf
+                refreshCapabilitiesAsync(origin, api)
                 replayPendingProgressAsync()
                 triggerLoadOrDeferForCurrentEntry()
             } catch (ce: CancellationException) {
@@ -822,6 +838,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
             PlatformCookieStore.clearOrigin(origin)
             EinkShelfPrefs.clearPinnedIdentity(this@EinkBookshelfActivity, origin.url)
             lastAuthenticatedUserId = ""
+            offloadCapabilities = null
             shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
             loadJob?.cancel()
             epubJob?.cancel()
@@ -857,6 +874,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 EinkShelfPrefs.clearPinnedIdentity(this@EinkBookshelfActivity, origin.url)
             }
             lastAuthenticatedUserId = ""
+            offloadCapabilities = null
             shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
             loadJob?.cancel()
             epubJob?.cancel()
@@ -932,6 +950,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
             lastAuthenticatedUserId = shelfPrefs.pinnedUserId
         }
         EinkShelfPrefs.clearPinnedIdentity(this, origin.url)
+        offloadCapabilities = null
         shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
         // Preserve offline progress queue and routeEntries so re-login restores exact route!
         stage = EinkAppStage.Login(
@@ -943,9 +962,13 @@ class EinkBookshelfActivity : AppCompatActivity() {
     private fun handlePrefsChange(updated: EinkShelfPrefs) {
         val prevDensity = shelfPrefs.gridDensity
         val prevScale = shelfPrefs.textScale
+        val prevDarkMode = shelfPrefs.darkMode
         shelfPrefs = updated.sanitized()
         val originUrl = currentOrigin?.url ?: bootstrapPrefs.remoteUrl()
         EinkShelfPrefs.save(this, shelfPrefs, originUrl)
+        if (prevDarkMode != shelfPrefs.darkMode) {
+            applyEinkSystemBars(shelfPrefs.darkMode)
+        }
         if (prevDensity != shelfPrefs.gridDensity || prevScale != shelfPrefs.textScale) {
             // Only real gridDensity/textScale or screen-config changes increment layoutEpoch;
             // pure route push/pop never invalidates lower stack layers.
@@ -957,6 +980,41 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     pendingMeasureLoadEntryId = top.id
                 }
             }
+        }
+    }
+
+    private fun handleOffloadConfigChange(updated: EinkOffloadConfig) {
+        val clean = updated.sanitize()
+        handlePrefsChange(shelfPrefs.copy(offloadConfig = clean))
+        val origin = currentOrigin ?: return
+        val api = ensureApi(origin)
+        if (shelfPrefs.pinnedUserId.isBlank()) return
+        lifecycleScope.launch {
+            runCatchingCancellable {
+                api.saveEinkOffloadConfig(clean)
+            }
+        }
+    }
+
+    private fun refreshCapabilitiesAsync(origin: ServerOrigin, api: EinkBookshelfApi) {
+        lifecycleScope.launch {
+            val caps = runCatchingCancellable { api.authStatus() }.getOrNull()?.einkOffloadCapabilities
+            if (currentOrigin?.url == origin.url && stage == EinkAppStage.Shelf) {
+                offloadCapabilities = caps
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyEinkSystemBars(darkMode: Boolean) {
+        val win = window ?: return
+        val barColor = if (darkMode) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+        win.statusBarColor = barColor
+        win.navigationBarColor = barColor
+        win.decorView.setBackgroundColor(barColor)
+        WindowCompat.getInsetsController(win, win.decorView).apply {
+            isAppearanceLightStatusBars = !darkMode
+            isAppearanceLightNavigationBars = !darkMode
         }
     }
 
@@ -1724,10 +1782,11 @@ private fun CheckingConnectionView(
     allowSwitchServer: Boolean,
     onSwitchServer: () -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.White)
+            .background(colors.background)
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -1738,13 +1797,13 @@ private fun CheckingConnectionView(
             Text(
                 text = message,
                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                color = Color.Black,
+                color = colors.onBackground,
             )
             if (originUrl.isNotBlank()) {
                 Text(
                     text = originUrl,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = Color.Black,
+                    color = colors.onBackground,
                 )
             }
             if (allowSwitchServer) {

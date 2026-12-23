@@ -2,6 +2,8 @@
 // Reader chrome adapted from Mihon v0.21.3 (Mihon Open Source Project).
 package io.github.xjogger.fakekomga115.reader.ui
 
+import android.content.Context
+import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.view.View
 import android.view.Window
@@ -34,10 +36,14 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.compositionLocalWithComputedDefaultOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
@@ -46,11 +52,15 @@ import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
+import io.github.xjogger.fakekomga115.reader.model.EINK_SHELF_KEY_DARK_MODE
+import io.github.xjogger.fakekomga115.reader.model.EINK_SHELF_PREFS_NAME
+import io.github.xjogger.fakekomga115.reader.model.readEinkDarkModePref
 import kotlinx.coroutines.launch
 
 // Mihon's Default palette, from TachiyomiColorScheme (primary #2979FF, neutral #919094).
@@ -145,7 +155,32 @@ internal val ReaderEinkColors = lightColorScheme(
     errorContainer = Color.Black, onErrorContainer = Color.White, scrim = Color.Black,
 )
 
+/**
+ * Pure monochrome dark color scheme (#000000 / #FFFFFF) for e-ink UI chrome (Decision D1).
+ * Strictly affects reader UI chrome only; never mutates manga image `invertedColors`.
+ */
+internal val ReaderEinkDarkColors = darkColorScheme(
+    primary = Color.White, onPrimary = Color.Black,
+    primaryContainer = Color.White, onPrimaryContainer = Color.Black, inversePrimary = Color.Black,
+    secondary = Color.White, onSecondary = Color.Black,
+    secondaryContainer = Color.White, onSecondaryContainer = Color.Black,
+    tertiary = Color.White, onTertiary = Color.Black,
+    tertiaryContainer = Color.White, onTertiaryContainer = Color.Black,
+    background = Color.Black, onBackground = Color.White,
+    surface = Color.Black, onSurface = Color.White,
+    surfaceVariant = Color.Black, onSurfaceVariant = Color.White, surfaceTint = Color.Black,
+    surfaceBright = Color.Black, surfaceDim = Color.Black,
+    surfaceContainerLowest = Color.Black, surfaceContainerLow = Color.Black,
+    surfaceContainer = Color.Black, surfaceContainerHigh = Color.Black, surfaceContainerHighest = Color.Black,
+    inverseSurface = Color.White, inverseOnSurface = Color.Black,
+    outline = Color.White, outlineVariant = Color.White,
+    error = Color.White, onError = Color.Black,
+    errorContainer = Color.Black, onErrorContainer = Color.White, scrim = Color.Black,
+)
+
 internal val LocalReaderEinkMode = compositionLocalOf { false }
+
+internal val LocalReaderEinkDarkMode = compositionLocalOf { false }
 
 internal val LocalReaderDarkTheme = compositionLocalWithComputedDefaultOf {
     (LocalConfiguration.currentValue.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
@@ -156,8 +191,11 @@ internal fun readerBarBackgroundColor(colorScheme: ColorScheme, isDark: Boolean)
     colorScheme.surfaceColorAtElevation(3.dp).copy(alpha = if (isDark) 0.90f else 0.95f)
 
 @Composable
-internal fun readerChromeBackgroundColor(): Color = if (LocalReaderEinkMode.current) Color.White
-else readerBarBackgroundColor(MaterialTheme.colorScheme, LocalReaderDarkTheme.current)
+internal fun readerChromeBackgroundColor(): Color = if (LocalReaderEinkMode.current) {
+    MaterialTheme.colorScheme.surface
+} else {
+    readerBarBackgroundColor(MaterialTheme.colorScheme, LocalReaderDarkTheme.current)
+}
 
 @Composable
 internal fun ReaderChromeVisibility(
@@ -176,18 +214,53 @@ internal fun ReaderChromeVisibility(
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
-internal fun ReaderTheme(einkMode: Boolean = false, content: @Composable () -> Unit) {
-    val isDark = !einkMode && isSystemInDarkTheme()
+internal fun ReaderTheme(
+    einkMode: Boolean = false,
+    einkDarkMode: Boolean? = null,
+    content: @Composable () -> Unit,
+) {
+    val context = LocalContext.current
+    var persistedEinkDark by remember(context, einkMode) {
+        mutableStateOf(
+            if (einkMode) runCatching { readEinkDarkModePref(context) }.getOrDefault(false) else false,
+        )
+    }
+    if (einkMode && einkDarkMode == null) {
+        DisposableEffect(context) {
+            val prefs = runCatching {
+                val appCtx = context.applicationContext ?: context
+                appCtx.getSharedPreferences(EINK_SHELF_PREFS_NAME, Context.MODE_PRIVATE)
+            }.getOrNull()
+            if (prefs != null) {
+                persistedEinkDark = prefs.getBoolean(EINK_SHELF_KEY_DARK_MODE, false)
+            }
+            val listener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
+                if (key == null || key == EINK_SHELF_KEY_DARK_MODE) {
+                    persistedEinkDark = sp.getBoolean(EINK_SHELF_KEY_DARK_MODE, false)
+                }
+            }
+            prefs?.registerOnSharedPreferenceChangeListener(listener)
+            onDispose {
+                prefs?.unregisterOnSharedPreferenceChangeListener(listener)
+            }
+        }
+    }
+    val resolvedEinkDark = einkMode && (einkDarkMode ?: persistedEinkDark)
+    val isDark = if (einkMode) resolvedEinkDark else isSystemInDarkTheme()
     val colors = when {
+        resolvedEinkDark -> ReaderEinkDarkColors
         einkMode -> ReaderEinkColors
         isDark -> ReaderMihonDarkColors
         else -> ReaderMihonLightColors
     }
-    CompositionLocalProvider(LocalReaderEinkMode provides einkMode) {
+    CompositionLocalProvider(
+        LocalReaderEinkMode provides einkMode,
+        LocalReaderEinkDarkMode provides resolvedEinkDark,
+    ) {
         ReaderTheme(colors, isDark) {
             if (einkMode) {
                 CompositionLocalProvider(
-                    LocalIndication provides EinkControlIndication,
+                    LocalIndication provides if (resolvedEinkDark) EinkDarkControlIndication else EinkControlIndication,
                     LocalRippleConfiguration provides null,
                     LocalOverscrollConfiguration provides null,
                     content = content,
@@ -232,6 +305,37 @@ private data object EinkControlIndication : IndicationNodeFactory {
                 if (active.isNotEmpty()) {
                     drawRect(Color.White, style = Stroke(4.dp.toPx()))
                     drawRect(Color.Black, style = Stroke(2.dp.toPx()))
+                }
+            }
+        }
+}
+
+private data object EinkDarkControlIndication : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode =
+        object : Modifier.Node(), DrawModifierNode {
+            private val active = mutableSetOf<Interaction>()
+
+            override fun onAttach() {
+                coroutineScope.launch {
+                    interactionSource.interactions.collect { interaction ->
+                        when (interaction) {
+                            is PressInteraction.Press, is FocusInteraction.Focus -> active.add(interaction)
+                            is PressInteraction.Release -> active.remove(interaction.press)
+                            is PressInteraction.Cancel -> active.remove(interaction.press)
+                            is FocusInteraction.Unfocus -> active.remove(interaction.focus)
+                        }
+                        invalidateDraw()
+                    }
+                }
+            }
+
+            override fun onDetach() = active.clear()
+
+            override fun ContentDrawScope.draw() {
+                drawContent()
+                if (active.isNotEmpty()) {
+                    drawRect(Color.Black, style = Stroke(4.dp.toPx()))
+                    drawRect(Color.White, style = Stroke(2.dp.toPx()))
                 }
             }
         }

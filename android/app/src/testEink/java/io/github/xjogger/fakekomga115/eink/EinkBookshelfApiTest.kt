@@ -1,5 +1,7 @@
 package io.github.xjogger.fakekomga115.eink
 
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadPreset
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
@@ -574,5 +576,74 @@ class EinkBookshelfApiTest {
         assertEquals("b-1", fallbackAction.bookId)
         assertEquals(1, fallbackAction.page)
         assertFalse(fallbackAction.crossVersion)
+    }
+
+    @Test
+    fun authStatusParsesEinkOffloadCapabilitiesAndSaveConfigPatchesGlobalKey() = runBlocking {
+        val recorded = ArrayList<RecordedCall>()
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=caps-tok; Path=/")
+        val client = buildClient(recorded) { request, _ ->
+            when {
+                request.url.encodedPath == "/admin/api/auth/status" -> jsonResponse(
+                    request,
+                    200,
+                    """
+                    {
+                      "claimed": true,
+                      "authenticated": true,
+                      "userId": "u-9",
+                      "username": "eink-user",
+                      "isAdmin": false,
+                      "version": "v4.9.0",
+                      "capabilities": {
+                        "koreader_settings": true,
+                        "eink_offload_v1": {
+                          "enabled": true,
+                          "version": 1,
+                          "presets": ["balanced", "crisp_bw", "fast", "custom"],
+                          "max_edge": 3200,
+                          "max_pixels": 40000000
+                        }
+                      }
+                    }
+                    """.trimIndent(),
+                )
+                request.url.encodedPath == "/api/v1/client-settings/user" && request.method == "PATCH" ->
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(204)
+                        .message("No Content")
+                        .body("".toResponseBody(null))
+                        .build()
+                else -> jsonResponse(request, 404, "{}")
+            }
+        }
+        val api = EinkBookshelfApi(
+            origin = origin,
+            deviceId = "dev-eink-caps",
+            userIdProvider = { "u-9" },
+            httpClient = client,
+        )
+
+        val status = api.authStatus()
+        assertTrue(status.authenticated)
+        assertNotNull(status.einkOffloadCapabilities)
+        assertTrue(status.einkOffloadCapabilities!!.isSupportedAndEnabled)
+        assertEquals(3200, status.einkOffloadCapabilities!!.maxEdge)
+        assertEquals(40_000_000L, status.einkOffloadCapabilities!!.maxPixels)
+
+        api.saveEinkOffloadConfig(EinkOffloadConfig(enabled = true, preset = EinkOffloadPreset.CRISP_BW))
+        val patchCall = recorded.last()
+        assertEquals("PATCH", patchCall.method)
+        assertEquals("/api/v1/client-settings/user", patchCall.path)
+        assertEquals(origin.url, patchCall.headers["Origin"])
+        assertEquals("u-9", patchCall.headers["X-FK115-User-Id"])
+        val payload = JSONObject(patchCall.body)
+        val global = payload.getJSONObject("android.reader.eink.global")
+        assertFalse(global.getBoolean("allowUnauthenticated"))
+        val offload = global.getJSONObject("changes").getJSONObject("einkOffload")
+        assertTrue(offload.getBoolean("enabled"))
+        assertEquals("crisp_bw", offload.getString("preset"))
     }
 }

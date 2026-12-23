@@ -1,5 +1,8 @@
 package io.github.xjogger.fakekomga115.eink
 
+import io.github.xjogger.fakekomga115.reader.data.ReaderApi
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import io.github.xjogger.fakekomga115.shell.TofuCertificateUntrustedException
@@ -40,6 +43,27 @@ internal class EinkBookshelfApi(
             username = obj.optStringSafe("username"),
             isAdmin = obj.optBoolean("isAdmin", false),
             version = obj.optStringSafe("version"),
+            einkOffloadCapabilities = EinkOffloadCapabilities.fromAuthStatusJson(obj),
+        )
+    }
+
+    /**
+     * Persists global e-ink server offload config to `android.reader.eink.global` so opening
+     * `NativeReaderActivity` sees the same preference immediately across devices.
+     */
+    suspend fun saveEinkOffloadConfig(config: EinkOffloadConfig) {
+        val url = urlBuilder("api", "v1", "client-settings", "user").build()
+        val changes = JSONObject().put("einkOffload", config.sanitize().toJson())
+        val update = JSONObject()
+            .put("allowUnauthenticated", false)
+            .put("changes", changes)
+        val payload = JSONObject().put(ReaderApi.globalKey(einkMode = true), update).toString()
+        executeJson(
+            method = "PATCH",
+            url = url,
+            jsonBody = payload,
+            treat401AsUnauthorized = false,
+            allowNoContent = true,
         )
     }
 

@@ -25,10 +25,12 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -50,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
 import kotlinx.coroutines.launch
 
 /**
@@ -95,77 +98,136 @@ internal val EinkMonoColorScheme = lightColorScheme(
 )
 
 /**
- * Zero-ripple, zero-animation press/focus indication that draws a crisp 2dp pure-black inner frame.
+ * Pure monochrome dark (#000000 background / #FFFFFF foreground) color scheme (Decision D1).
+ * Strictly zero greyscale, zero alpha, zero chroma; inverted buttons use pure white bg / black text.
+ */
+internal val EinkMonoDarkColorScheme = darkColorScheme(
+    primary = Color.White,
+    onPrimary = Color.Black,
+    primaryContainer = Color.White,
+    onPrimaryContainer = Color.Black,
+    inversePrimary = Color.Black,
+    secondary = Color.White,
+    onSecondary = Color.Black,
+    secondaryContainer = Color.White,
+    onSecondaryContainer = Color.Black,
+    tertiary = Color.White,
+    onTertiary = Color.Black,
+    tertiaryContainer = Color.White,
+    onTertiaryContainer = Color.Black,
+    background = Color.Black,
+    onBackground = Color.White,
+    surface = Color.Black,
+    onSurface = Color.White,
+    surfaceVariant = Color.Black,
+    onSurfaceVariant = Color.White,
+    surfaceTint = Color.Black,
+    surfaceBright = Color.Black,
+    surfaceDim = Color.Black,
+    surfaceContainerLowest = Color.Black,
+    surfaceContainerLow = Color.Black,
+    surfaceContainer = Color.Black,
+    surfaceContainerHigh = Color.Black,
+    surfaceContainerHighest = Color.Black,
+    inverseSurface = Color.White,
+    inverseOnSurface = Color.Black,
+    outline = Color.White,
+    outlineVariant = Color.White,
+    error = Color.White,
+    onError = Color.Black,
+    errorContainer = Color.Black,
+    onErrorContainer = Color.White,
+    scrim = Color.Black,
+)
+
+internal val LocalEinkDarkMode = compositionLocalOf { false }
+
+/**
+ * Zero-ripple, zero-animation press/focus indication that draws a crisp 2dp monochrome inner frame.
  */
 internal data object EinkSolidBorderIndication : IndicationNodeFactory {
     override fun create(interactionSource: InteractionSource): DelegatableNode =
-        object : Modifier.Node(), DrawModifierNode {
-            private val active = mutableSetOf<Interaction>()
+        createBorderIndicationNode(interactionSource, Color.Black)
+}
 
-            override fun onAttach() {
-                coroutineScope.launch {
-                    interactionSource.interactions.collect { interaction ->
-                        when (interaction) {
-                            is PressInteraction.Press, is FocusInteraction.Focus -> active.add(interaction)
-                            is PressInteraction.Release -> active.remove(interaction.press)
-                            is PressInteraction.Cancel -> active.remove(interaction.press)
-                            is FocusInteraction.Unfocus -> active.remove(interaction.focus)
-                        }
-                        invalidateDraw()
-                    }
+internal data object EinkSolidWhiteBorderIndication : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode =
+        createBorderIndicationNode(interactionSource, Color.White)
+}
+
+private fun createBorderIndicationNode(
+    interactionSource: InteractionSource,
+    borderColor: Color,
+): DelegatableNode = object : Modifier.Node(), DrawModifierNode {
+    private val active = mutableSetOf<Interaction>()
+
+    override fun onAttach() {
+        coroutineScope.launch {
+            interactionSource.interactions.collect { interaction ->
+                when (interaction) {
+                    is PressInteraction.Press, is FocusInteraction.Focus -> active.add(interaction)
+                    is PressInteraction.Release -> active.remove(interaction.press)
+                    is PressInteraction.Cancel -> active.remove(interaction.press)
+                    is FocusInteraction.Unfocus -> active.remove(interaction.focus)
                 }
-            }
-
-            override fun onDetach() {
-                active.clear()
-            }
-
-            override fun ContentDrawScope.draw() {
-                drawContent()
-                if (active.isNotEmpty()) {
-                    val strokePx = 2.dp.toPx()
-                    val half = strokePx / 2f
-                    val drawW = (size.width - strokePx).coerceAtLeast(0f)
-                    val drawH = (size.height - strokePx).coerceAtLeast(0f)
-                    if (drawW > 0f && drawH > 0f) {
-                        drawRect(
-                            color = Color.Black,
-                            topLeft = Offset(half, half),
-                            size = Size(drawW, drawH),
-                            style = Stroke(width = strokePx),
-                        )
-                    }
-                }
+                invalidateDraw()
             }
         }
+    }
+
+    override fun onDetach() {
+        active.clear()
+    }
+
+    override fun ContentDrawScope.draw() {
+        drawContent()
+        if (active.isNotEmpty()) {
+            val strokePx = 2.dp.toPx()
+            val half = strokePx / 2f
+            val drawW = (size.width - strokePx).coerceAtLeast(0f)
+            val drawH = (size.height - strokePx).coerceAtLeast(0f)
+            if (drawW > 0f && drawH > 0f) {
+                drawRect(
+                    color = borderColor,
+                    topLeft = Offset(half, half),
+                    size = Size(drawW, drawH),
+                    style = Stroke(width = strokePx),
+                )
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun EinkMonoTheme(
     textScale: EinkTextScale = EinkTextScale.NORMAL,
+    darkMode: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    val colors = if (darkMode) EinkMonoDarkColorScheme else EinkMonoColorScheme
+    val indication = if (darkMode) EinkSolidWhiteBorderIndication else EinkSolidBorderIndication
     val baseDensity = LocalDensity.current
     val scaledDensity = Density(
         density = baseDensity.density,
         fontScale = baseDensity.fontScale * textScale.multiplier,
     )
-    MaterialTheme(colorScheme = EinkMonoColorScheme) {
+    MaterialTheme(colorScheme = colors) {
         CompositionLocalProvider(
+            LocalEinkDarkMode provides darkMode,
             LocalDensity provides scaledDensity,
-            LocalIndication provides EinkSolidBorderIndication,
+            LocalIndication provides indication,
             LocalRippleConfiguration provides null,
             LocalOverscrollConfiguration provides null,
-            LocalContentColor provides Color.Black,
+            LocalContentColor provides colors.onBackground,
             content = content,
         )
     }
 }
 
 /**
- * Pure-white double-bordered e-ink dialog with zero dim scrim and zero window animation.
- * Outer 2dp black border + 4dp white inset + inner 1dp black border.
+ * Pure monochrome double-bordered e-ink dialog with zero dim scrim and zero window animation.
+ * Outer 2dp outline border + 4dp background inset + inner 1dp outline border.
  */
 @Composable
 internal fun EinkDialog(
@@ -174,6 +236,8 @@ internal fun EinkDialog(
     properties: DialogProperties = DialogProperties(usePlatformDefaultWidth = false),
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
+    val darkMode = LocalEinkDarkMode.current
     Dialog(onDismissRequest = onDismissRequest, properties = properties) {
         val view = LocalView.current
         SideEffect {
@@ -182,17 +246,21 @@ internal fun EinkDialog(
                 window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
                 window.setDimAmount(0f)
                 window.setWindowAnimations(0)
+                WindowCompat.getInsetsController(window, view).apply {
+                    isAppearanceLightStatusBars = !darkMode
+                    isAppearanceLightNavigationBars = !darkMode
+                }
             }
         }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp)
-                .background(Color.White)
-                .border(2.dp, Color.Black)
+                .background(colors.background)
+                .border(2.dp, colors.outline)
                 .padding(4.dp)
-                .border(1.dp, Color.Black)
-                .background(Color.White)
+                .border(1.dp, colors.outline)
+                .background(colors.background)
                 .padding(16.dp),
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
@@ -200,7 +268,7 @@ internal fun EinkDialog(
                     Text(
                         text = title,
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = Color.Black,
+                        color = colors.onBackground,
                         modifier = Modifier.padding(bottom = 10.dp),
                     )
                     EinkDivider(modifier = Modifier.padding(bottom = 12.dp))
@@ -219,14 +287,15 @@ internal fun EinkMonoButton(
     enabled: Boolean = true,
     filled: Boolean = false,
 ) {
-    val bg = if (filled && enabled) Color.Black else Color.White
-    val fg = if (filled && enabled) Color.White else Color.Black
+    val colors = MaterialTheme.colorScheme
+    val bg = if (filled && enabled) colors.primary else colors.background
+    val fg = if (filled && enabled) colors.onPrimary else colors.onBackground
     val borderWidth = if (enabled) 2.dp else 1.dp
     Box(
         modifier = modifier
             .heightIn(min = 44.dp)
             .background(bg)
-            .border(borderWidth, Color.Black)
+            .border(borderWidth, colors.outline)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
@@ -250,13 +319,14 @@ internal fun EinkMonoChip(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
-    val bg = if (selected) Color.Black else Color.White
-    val fg = if (selected) Color.White else Color.Black
+    val colors = MaterialTheme.colorScheme
+    val bg = if (selected) colors.primary else colors.background
+    val fg = if (selected) colors.onPrimary else colors.onBackground
     Box(
         modifier = modifier
             .heightIn(min = 38.dp)
             .background(bg)
-            .border(if (selected) 2.dp else 1.dp, Color.Black)
+            .border(if (selected) 2.dp else 1.dp, colors.outline)
             .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
@@ -280,6 +350,6 @@ internal fun EinkDivider(
     HorizontalDivider(
         modifier = modifier.fillMaxWidth(),
         thickness = thickness,
-        color = Color.Black,
+        color = MaterialTheme.colorScheme.outline,
     )
 }

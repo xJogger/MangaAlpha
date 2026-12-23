@@ -25,7 +25,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -431,11 +430,12 @@ internal fun EinkEpubActionDialog(
         onDismissRequest = onDismiss,
         title = if (book.isDrmEpub) "DRM EPUB 书籍" else "文本 EPUB 书籍",
     ) {
+        val colors = MaterialTheme.colorScheme
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
                 text = book.title,
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                color = Color.Black,
+                color = colors.onSurface,
             )
 
             when (state) {
@@ -447,7 +447,7 @@ internal fun EinkEpubActionDialog(
                             "该书籍为文本流式 EPUB，建议调用本机电纸书阅读器打开或导出到本机书架。"
                         },
                         style = MaterialTheme.typography.bodyMedium,
-                        color = Color.Black,
+                        color = colors.onSurface,
                     )
                     EinkMonoButton(
                         label = "下载并打开阅读器",
@@ -470,7 +470,7 @@ internal fun EinkEpubActionDialog(
                     Text(
                         text = state.statusText,
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                        color = Color.Black,
+                        color = colors.onSurface,
                     )
                     val fraction = if (state.totalBytes > 0L) {
                         (state.loadedBytes.toFloat() / state.totalBytes.toFloat()).coerceIn(0f, 1f)
@@ -481,15 +481,15 @@ internal fun EinkEpubActionDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(14.dp)
-                            .background(Color.White)
-                            .border(1.dp, Color.Black),
+                            .background(colors.surface)
+                            .border(1.dp, colors.outline),
                     ) {
                         if (fraction > 0f) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxHeight()
                                     .fillMaxWidth(fraction)
-                                    .background(Color.Black),
+                                    .background(colors.primary),
                             )
                         }
                     }
@@ -503,7 +503,7 @@ internal fun EinkEpubActionDialog(
                     Text(
                         text = state.message,
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                        color = Color.Black,
+                        color = colors.onSurface,
                     )
                     EinkMonoButton(
                         label = "完成",
@@ -516,13 +516,13 @@ internal fun EinkEpubActionDialog(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .border(2.dp, Color.Black)
+                            .border(2.dp, colors.outline)
                             .padding(10.dp),
                     ) {
                         Text(
                             text = state.message,
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                            color = Color.Black,
+                            color = colors.onSurface,
                         )
                     }
                     EinkMonoButton(
