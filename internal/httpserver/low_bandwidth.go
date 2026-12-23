@@ -70,6 +70,9 @@ func acquirePageTranscodeSlot(ctx context.Context) (func(), bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	select {
 	case lowBandwidthWorkers <- struct{}{}:
 		return func() { <-lowBandwidthWorkers }, true

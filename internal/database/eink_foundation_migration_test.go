@@ -26,26 +26,26 @@ func TestLibraryCoverPolicyAndKoboDescreenDitherMigrations(t *testing.T) {
 		RootCID:      "local:/synthetic/cover-policy",
 		RootPath:     "/synthetic/cover-policy",
 		Enabled:      true,
-		CoverPolicy:  "first_book_prefer",
+		CoverPolicy:  CoverPolicyLocalFirst,
 	}
 	if err := store.UpsertLibrary(ctx, lib); err != nil {
 		t.Fatalf("UpsertLibrary: %v", err)
 	}
 
 	gotLib, err := store.Library(ctx, lib.ID)
-	if err != nil || gotLib.CoverPolicy != "first_book_prefer" {
+	if err != nil || gotLib.CoverPolicy != CoverPolicyLocalFirst {
 		t.Fatalf("Library() CoverPolicy = %q, err=%v", gotLib.CoverPolicy, err)
 	}
 	gotBasic, err := store.LibraryBasic(ctx, lib.ID)
-	if err != nil || gotBasic.CoverPolicy != "first_book_prefer" {
+	if err != nil || gotBasic.CoverPolicy != CoverPolicyLocalFirst {
 		t.Fatalf("LibraryBasic() CoverPolicy = %q, err=%v", gotBasic.CoverPolicy, err)
 	}
 	allLibs, err := store.Libraries(ctx, false)
-	if err != nil || len(allLibs) != 1 || allLibs[0].CoverPolicy != "first_book_prefer" {
+	if err != nil || len(allLibs) != 1 || allLibs[0].CoverPolicy != CoverPolicyLocalFirst {
 		t.Fatalf("Libraries() = %+v, err=%v", allLibs, err)
 	}
 	basicLibs, err := store.LibrariesBasic(ctx, false)
-	if err != nil || len(basicLibs) != 1 || basicLibs[0].CoverPolicy != "first_book_prefer" {
+	if err != nil || len(basicLibs) != 1 || basicLibs[0].CoverPolicy != CoverPolicyLocalFirst {
 		t.Fatalf("LibrariesBasic() = %+v, err=%v", basicLibs, err)
 	}
 
@@ -92,8 +92,11 @@ func TestLibraryCoverPolicyAndKoboDescreenDitherMigrations(t *testing.T) {
 		t.Fatal("expected error for unsupported dither_mode")
 	}
 
-	// Simulate legacy pre-v4.9.0 database missing cover_policy, descreen, and dither_mode.
+	// Simulate legacy pre-v4.9.0 database missing cover_policy, descreen, and dither_mode
+	// (with the pre-v4.9.0 libraries trigger that did not yet reference cover_policy).
 	for _, stmt := range []string{
+		`DROP TRIGGER IF EXISTS fk115_shelf_libraries_update`,
+		`CREATE TRIGGER fk115_shelf_libraries_update AFTER UPDATE OF enabled,name,provider_type,one_shot ON libraries WHEN (SELECT bulk_mode FROM shelf_revision WHERE id=1)=0 BEGIN UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1; END`,
 		`ALTER TABLE libraries DROP COLUMN cover_policy`,
 		`ALTER TABLE kobo_devices DROP COLUMN descreen`,
 		`ALTER TABLE kobo_devices DROP COLUMN dither_mode`,

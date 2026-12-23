@@ -311,6 +311,10 @@ func (s *Server) komgaPageImageHead(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		if isEinkOffloadRequest(r) {
+			s.serveKomgaEinkPageHead(w, r, book, pageNumber)
+			return
+		}
 		entry := pages[pageNumber-1]
 		mimeType := entry.MimeType
 		if mimeType == "" {
@@ -354,6 +358,10 @@ func (s *Server) komgaPageImageHead(w http.ResponseWriter, r *http.Request) {
 	// Cold archive without zip_indexes: NEVER open or unpack on HEAD.
 	if book.PageCount > 0 && pageNumber > book.PageCount {
 		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if isEinkOffloadRequest(r) {
+		s.serveKomgaEinkPageHead(w, r, book, pageNumber)
 		return
 	}
 	w.Header().Set("Cache-Control", "private, no-store")

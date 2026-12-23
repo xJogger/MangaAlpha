@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -682,6 +683,11 @@ func (s *Server) authStatusHandler(w http.ResponseWriter, r *http.Request) {
 		if codename, quote := buildinfo.CodenameForVersion(buildinfo.Version); codename != "" {
 			resp["codename"] = codename
 			resp["codenameQuote"] = quote
+		}
+		resp["capabilities"] = s.buildAuthStatusCapabilities(r.Context())
+		if catRev, err := s.store.CatalogRevision(r.Context()); err == nil {
+			resp["catalogRevision"] = catRev
+			w.Header().Set("X-FK115-Catalog-Revision", strconv.FormatInt(catRev, 10))
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)

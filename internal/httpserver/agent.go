@@ -228,6 +228,7 @@ func (s *Server) agentListLibraries(w http.ResponseWriter, r *http.Request) {
 			"hidden":              !lib.Enabled,
 			"oneShot":             lib.OneShot,
 			"oneshotsDirectory":   lib.OneshotsDirectory,
+			"coverPolicy":         lib.CoverPolicy,
 			"seriesCount":         lib.SeriesCount,
 			"bookCount":           lib.BookCount,
 			"comicBytes":          lib.ComicBytes,
@@ -255,6 +256,7 @@ func (s *Server) agentPatchLibrary(w http.ResponseWriter, r *http.Request) {
 		Hidden            *bool   `json:"hidden"`
 		OneShot           *bool   `json:"oneShot"`
 		OneshotsDirectory *string `json:"oneshotsDirectory"`
+		CoverPolicy       *string `json:"coverPolicy"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -263,7 +265,7 @@ func (s *Server) agentPatchLibrary(w http.ResponseWriter, r *http.Request) {
 		enabled := !*req.Hidden
 		req.Enabled = &enabled
 	}
-	s.saveLibraryUpdate(w, r, item, req.Name, req.Enabled, req.OneShot, req.OneshotsDirectory, nil)
+	s.saveLibraryUpdate(w, r, item, req.Name, req.Enabled, req.OneShot, req.OneshotsDirectory, req.CoverPolicy, nil)
 }
 
 func (s *Server) agentScanLibrary(w http.ResponseWriter, r *http.Request) {
@@ -779,8 +781,20 @@ func (s *Server) agentPatchSettings(w http.ResponseWriter, r *http.Request) {
 		case string:
 			converted[k] = typed
 		case bool:
+			if k == database.DefaultCoverPolicyKey {
+				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "default_cover_policy must be metadata_first or local_first")
+				return
+			}
 			converted[k] = strconv.FormatBool(typed)
 		case float64:
+			if k == database.DefaultCoverPolicyKey {
+				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "default_cover_policy must be metadata_first or local_first")
+				return
+			}
+			if k == database.EinkServerOffloadEnabledKey {
+				writeError(w, http.StatusBadRequest, "INVALID_SETTING", k+" must be true or false")
+				return
+			}
 			if k == "api_rate_burst" && (math.IsNaN(typed) || math.IsInf(typed, 0) || math.Trunc(typed) != typed) {
 				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "api_rate_burst must be an integer between 1 and 20")
 				return
@@ -803,6 +817,19 @@ func (s *Server) agentPatchSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	for k, v := range converted {
 		switch {
+		case k == database.DefaultCoverPolicyKey:
+			if !database.IsValidDefaultCoverPolicy(v) {
+				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "default_cover_policy must be metadata_first or local_first")
+				return
+			}
+			converted[k] = database.NormalizeDefaultCoverPolicy(v)
+		case k == database.EinkServerOffloadEnabledKey:
+			parsed, ok := database.ParseStrictBoolSetting(v)
+			if !ok {
+				writeError(w, http.StatusBadRequest, "INVALID_SETTING", k+" must be true or false")
+				return
+			}
+			converted[k] = strconv.FormatBool(parsed)
 		case allowedBool[k]:
 			parsed, err := strconv.ParseBool(v)
 			if err != nil {

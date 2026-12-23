@@ -191,6 +191,14 @@ func (m *BatchManager) Close() {
 	})
 }
 
+// BatchOptions configures a series first-volume cover extraction job.
+type BatchOptions struct {
+	All            bool
+	Limit          int
+	MissingUnbound bool
+	IncludeMatched bool
+}
+
 func (m *BatchManager) Start(
 	ctx context.Context,
 	libraryID string,
@@ -198,6 +206,11 @@ func (m *BatchManager) Start(
 	limit int,
 ) (BatchRun, error) {
 	return m.start(ctx, libraryID, all, limit, false)
+}
+
+func (m *BatchManager) StartWithOptions(ctx context.Context, libraryID string, opts BatchOptions) (BatchRun, error) {
+	missingUnbound := opts.MissingUnbound && !opts.IncludeMatched
+	return m.start(ctx, libraryID, opts.All, opts.Limit, missingUnbound)
 }
 
 func (m *BatchManager) StartMissingUnbound(ctx context.Context, libraryID string, all bool, limit int) (BatchRun, error) {
@@ -597,6 +610,13 @@ WHERE id=?`,
 	})
 	if err != nil && m.logger != nil {
 		m.logger.Error("finish thumbnail job", "run", item.runID, "error", err)
+	}
+	if run.GeneratedCount > 0 {
+		if bErr := database.RetryOnBusyDefault(ctx, func() error {
+			return m.store.BumpCatalogRevision(ctx)
+		}); bErr != nil && m.logger != nil {
+			m.logger.Warn("bump catalog revision after thumbnail batch", "run", item.runID, "error", bErr)
+		}
 	}
 }
 

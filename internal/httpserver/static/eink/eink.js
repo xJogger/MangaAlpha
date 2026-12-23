@@ -5,6 +5,47 @@
     return document.getElementById(id);
   }
 
+  var einkThemeKey = 'fk115_eink_theme';
+  var currentEinkTheme = 'day';
+  try {
+    if (window.localStorage && window.localStorage.getItem(einkThemeKey) === 'night') {
+      currentEinkTheme = 'night';
+    }
+  } catch (err) {}
+
+  function applyEinkTheme(mode) {
+    var isNight = mode === 'night';
+    currentEinkTheme = isNight ? 'night' : 'day';
+    var root = document.documentElement;
+    if (root) {
+      var cls = String(root.className || '').replace(/(?:^|\s)eink-night(?=\s|$)/g, ' ').replace(/^\s+|\s+$/g, '');
+      root.className = isNight ? (cls ? cls + ' eink-night' : 'eink-night') : cls;
+      if (typeof root.setAttribute === 'function') {
+        root.setAttribute('data-eink-theme', currentEinkTheme);
+      }
+    }
+    var toggleBtn = byId('theme-toggle');
+    if (toggleBtn) {
+      toggleBtn.textContent = isNight ? '日间' : '夜间';
+      if (typeof toggleBtn.setAttribute === 'function') {
+        toggleBtn.setAttribute('aria-pressed', isNight ? 'true' : 'false');
+        toggleBtn.setAttribute('aria-label', isNight ? '切换为日间模式' : '切换为夜间模式');
+      }
+    }
+  }
+
+  applyEinkTheme(currentEinkTheme);
+  var einkThemeToggle = byId('theme-toggle');
+  if (einkThemeToggle) {
+    einkThemeToggle.onclick = function () {
+      var nextTheme = currentEinkTheme === 'night' ? 'day' : 'night';
+      try {
+        if (window.localStorage) window.localStorage.setItem(einkThemeKey, nextTheme);
+      } catch (err) {}
+      applyEinkTheme(nextTheme);
+    };
+  }
+
   // Legacy e-ink browser ES5 syntax compatibility (var/XHR, no unpolyfilled modern APIs)
   // and per-user X-FK115-User-Id request scoping on all shell requests. INVARIANT(§3.7, §5.14, §6.1)
   function request(method, url, body, callback) {
@@ -20,6 +61,16 @@
       try {
         data = JSON.parse(xhr.responseText);
       } catch (err) {}
+      if (typeof syncEinkCatalogRevision === 'function') {
+        var hdrRev = null;
+        if (typeof xhr.getResponseHeader === 'function') {
+          try {
+            hdrRev = xhr.getResponseHeader('X-FK115-Catalog-Revision') || xhr.getResponseHeader('X-FK115-Shelf-Revision');
+          } catch (err) {}
+        }
+        if (hdrRev !== null && hdrRev !== undefined && hdrRev !== '') syncEinkCatalogRevision(hdrRev);
+        if (data && typeof data === 'object') syncEinkCatalogRevision(data);
+      }
       callback(xhr.status, data);
     };
     xhr.onerror = xhr.ontimeout = function () {
@@ -377,6 +428,47 @@
       window.localStorage.setItem(key, coverVer);
     } catch (err) {}
     return coverVer;
+  }
+
+  function syncEinkCatalogRevision(source) {
+    var raw = null;
+    if (typeof source === 'number' || typeof source === 'string') {
+      raw = source;
+    } else if (source && typeof source === 'object') {
+      if (source.catalogRevision !== undefined && source.catalogRevision !== null) raw = source.catalogRevision;
+      else if (source.catalog_revision !== undefined && source.catalog_revision !== null) raw = source.catalog_revision;
+      else if (source.shelfRevision && source.shelfRevision.catalog !== undefined) raw = source.shelfRevision.catalog;
+      else if (source.shelf_revision && source.shelf_revision.catalog !== undefined) raw = source.shelf_revision.catalog;
+    }
+    if (raw === null || raw === undefined || raw === '') return false;
+    var nextRev = Number(String(raw).replace(/^\s+|\s+$/g, ''));
+    if (!isFinite(nextRev) || nextRev < 0) return false;
+    nextRev = Math.floor(nextRev);
+    var revKey = userID ? ('fk115_catalog_rev_' + userID) : 'fk115_catalog_rev';
+    var prevRaw = null;
+    try {
+      prevRaw = window.localStorage ? window.localStorage.getItem(revKey) : null;
+    } catch (err) {}
+    if (prevRaw === null || prevRaw === '') {
+      try {
+        if (window.localStorage) window.localStorage.setItem(revKey, String(nextRev));
+      } catch (err) {}
+      return false;
+    }
+    var prevRev = Number(prevRaw);
+    if (isFinite(prevRev) && nextRev > prevRev) {
+      var verKey = userID ? ('fk115_cover_ver_' + userID) : 'fk115_cover_ver';
+      var curVer = Number(coverVer) || 0;
+      coverVer = String(Math.max(Date.now(), curVer + 1));
+      try {
+        if (window.localStorage) {
+          window.localStorage.setItem(revKey, String(nextRev));
+          window.localStorage.setItem(verKey, coverVer);
+        }
+      } catch (err) {}
+      return true;
+    }
+    return false;
   }
 
   function finishHeaderStep() {

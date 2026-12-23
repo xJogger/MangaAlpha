@@ -26,13 +26,18 @@ const (
 	maxClientSettingValueLength       = 8192
 	androidReaderGlobalKey            = "android.reader.global"
 	androidReaderEinkGlobalKey        = "android.reader.eink.global"
+	koreaderReaderGlobalKey           = "koreader.reader.global"
+	koreaderDeviceKeyPrefix           = "koreader.device."
 )
 
 var (
 	androidReaderSeriesKey             = regexp.MustCompile(`^android\.reader\.(?:eink\.)?series\.[a-zA-Z0-9_-]+$`)
+	koreaderReaderSeriesKey            = regexp.MustCompile(`^koreader\.reader\.series\.[a-zA-Z0-9_-]+$`)
+	koreaderDeviceKey                  = regexp.MustCompile(`^koreader\.device\.[a-zA-Z0-9._-]+$`)
 	managedSeriesClientSettingPrefixes = []string{
 		"android.reader.eink.series.",
 		"android.reader.series.",
+		"koreader.reader.series.",
 		"webui.reader.series.",
 	}
 )
@@ -48,6 +53,22 @@ func splitManagedSeriesClientSettingKey(key string) (prefix, seriesID string, ok
 
 func isAndroidReaderSetting(key string) bool {
 	return key == androidReaderGlobalKey || key == androidReaderEinkGlobalKey || androidReaderSeriesKey.MatchString(key)
+}
+
+func isKOReaderDeviceSetting(key string) bool {
+	if !koreaderDeviceKey.MatchString(key) {
+		return false
+	}
+	suffix := strings.TrimPrefix(key, koreaderDeviceKeyPrefix)
+	return suffix != "" && !strings.Contains(key, "..")
+}
+
+func isKOReaderSetting(key string) bool {
+	return key == koreaderReaderGlobalKey || koreaderReaderSeriesKey.MatchString(key) || isKOReaderDeviceSetting(key)
+}
+
+func isPrivateJSONReaderSetting(key string) bool {
+	return isAndroidReaderSetting(key) || isKOReaderSetting(key)
 }
 
 // webUIClientSettingRanges keeps the built-in web UI's display preferences
@@ -172,7 +193,7 @@ func (s *Server) komgaClientSettings(w http.ResponseWriter, r *http.Request) {
 	for key, item := range settings {
 		out[key] = map[string]any{
 			"value":                item.Value,
-			"allowUnauthenticated": item.AllowUnauthenticated && !isAndroidReaderSetting(key),
+			"allowUnauthenticated": item.AllowUnauthenticated && !isPrivateJSONReaderSetting(key),
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -197,6 +218,9 @@ func (s *Server) resolveManagedClientSettingKey(ctx context.Context, rawKey stri
 		return rawKey, nil, nil
 	}
 	if strings.HasPrefix(prefix, "android.") && !isAndroidReaderSetting(rawKey) {
+		return rawKey, nil, nil
+	}
+	if strings.HasPrefix(prefix, "koreader.") && !koreaderReaderSeriesKey.MatchString(rawKey) {
 		return rawKey, nil, nil
 	}
 	pubSID, err := s.store.CanonicalPublicSeriesID(ctx, rawSID)
@@ -287,17 +311,21 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 			s.writeDBError(w, r, err)
 			return
 		}
-		android := isAndroidReaderSetting(canonKey)
+		privateJSON := isPrivateJSONReaderSetting(canonKey)
+		if err := validateClientSetting(canonKey, nil); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", err.Error())
+			return
+		}
 		patch := validatedPatch{
 			canonKey:   canonKey,
 			legacyKeys: legacyKeys,
 			update:     update,
-			android:    android,
+			android:    privateJSON,
 		}
 		if len(update.Value) != 0 && string(update.Value) != "null" {
 			var value string
 			err := json.Unmarshal(update.Value, &value)
-			if err != nil && android {
+			if err != nil && privateJSON {
 				value = string(update.Value)
 			} else if err != nil {
 				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
@@ -309,20 +337,20 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", err.Error())
 			return
 		}
-		if android && patch.value != nil {
+		if privateJSON && patch.value != nil {
 			var object map[string]json.RawMessage
 			if json.Unmarshal([]byte(*patch.value), &object) != nil || object == nil {
-				writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", "Android reader settings require a JSON object.")
+				writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", "Reader settings require a JSON object.")
 				return
 			}
 		}
 		if update.Changes != nil {
 			webReader := canonKey == "webui.reader.globalMeta" || strings.HasPrefix(canonKey, "webui.reader.series.")
-			if patch.value != nil || (!android && (!webReader || update.AllowUnauthenticated)) {
+			if patch.value != nil || (!privateJSON && (!webReader || update.AllowUnauthenticated)) {
 				writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", "Field changes are only supported for private reader metadata.")
 				return
 			}
-			if !android {
+			if !privateJSON {
 				patch.webChanges = make(map[string]*string, len(update.Changes))
 				for field, raw := range update.Changes {
 					var value *string
@@ -448,14 +476,20 @@ func validateClientSetting(key string, value *string) error {
 		return errors.New("client setting key is too long")
 	case strings.HasPrefix(key, "android.") && !isAndroidReaderSetting(key):
 		return errors.New("Android reader setting key must be android.reader.global, android.reader.series.<seriesId>, android.reader.eink.global or android.reader.eink.series.<seriesId>")
-	case !strings.HasPrefix(key, "koharia.") && !strings.HasPrefix(key, "webui.") && !strings.HasPrefix(key, "kmreader.") && !isAndroidReaderSetting(key):
-		return errors.New("client setting key must start with koharia., webui., kmreader. or android.reader.")
+	case strings.HasPrefix(key, "koreader.") && !isKOReaderSetting(key):
+		return errors.New("KOReader setting key must be koreader.reader.global, koreader.reader.series.<seriesId> or koreader.device.<deviceId>")
+	case !strings.HasPrefix(key, "koharia.") && !strings.HasPrefix(key, "webui.") && !strings.HasPrefix(key, "kmreader.") && !isAndroidReaderSetting(key) && !isKOReaderSetting(key):
+		return errors.New("client setting key must start with koharia., webui., kmreader., android.reader. or koreader.")
 	}
 	sensitiveTarget := key
 	if prefix, _, ok := splitManagedSeriesClientSettingKey(key); ok {
 		// Only inspect the fixed prefix segment for managed per-series keys so
 		// arbitrary valid series IDs never trigger false-positive sensitive blocks.
 		sensitiveTarget = prefix
+	} else if isKOReaderDeviceSetting(key) {
+		// Only inspect the fixed prefix segment for koreader.device.<deviceId> so
+		// arbitrary valid device IDs never trigger false-positive sensitive blocks.
+		sensitiveTarget = koreaderDeviceKeyPrefix
 	}
 	lowerKey := strings.ToLower(sensitiveTarget)
 	for _, marker := range []string{"token", "authorization", "cookie", "password"} {

@@ -42,6 +42,12 @@ func matchesOneshotsDirectory(relDir, configuredDir string) bool {
 // UpdatePhysicalLibrary saves the administrator's edits in a short transaction and
 // refreshes any owning union library outside the config write lock when needed.
 func (s *Store) UpdatePhysicalLibrary(ctx context.Context, libraryID string, name *string, enabled, oneShot *bool, oneshotsDirectory *string) (Library, RegroupResult, error) {
+	return s.UpdatePhysicalLibraryWithCoverPolicy(ctx, libraryID, name, enabled, oneShot, oneshotsDirectory, nil)
+}
+
+// UpdatePhysicalLibraryWithCoverPolicy saves physical library edits (including optional coverPolicy)
+// in a short transaction and refreshes any owning union library outside the config write lock when needed.
+func (s *Store) UpdatePhysicalLibraryWithCoverPolicy(ctx context.Context, libraryID string, name *string, enabled, oneShot *bool, oneshotsDirectory, coverPolicy *string) (Library, RegroupResult, error) {
 	var (
 		libID     string
 		result    RegroupResult
@@ -73,6 +79,12 @@ func (s *Store) UpdatePhysicalLibrary(ctx context.Context, libraryID string, nam
 		if enabled != nil {
 			lib.Enabled = *enabled
 		}
+		if coverPolicy != nil {
+			if !IsValidLibraryCoverPolicy(*coverPolicy) {
+				return ErrInvalidCoverPolicy
+			}
+			lib.CoverPolicy = NormalizeLibraryCoverPolicy(*coverPolicy)
+		}
 		changed := updateOneShotRule(&lib, oneShot, oneshotsDirectory)
 		if changed {
 			if lib.UnionParentID != "" {
@@ -83,8 +95,8 @@ func (s *Store) UpdatePhysicalLibrary(ctx context.Context, libraryID string, nam
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `
-UPDATE libraries SET name=?,enabled=?,one_shot=?,oneshots_directory=?,updated_at=? WHERE id=?`,
-			lib.Name, lib.Enabled, lib.OneShot, lib.OneshotsDirectory, nowText(), lib.ID); err != nil {
+UPDATE libraries SET name=?,enabled=?,one_shot=?,oneshots_directory=?,cover_policy=?,updated_at=? WHERE id=?`,
+			lib.Name, lib.Enabled, lib.OneShot, lib.OneshotsDirectory, lib.CoverPolicy, nowText(), lib.ID); err != nil {
 			return err
 		}
 		if changed {

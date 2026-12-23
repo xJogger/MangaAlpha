@@ -640,6 +640,7 @@
               ${nested ? `<span class="badge badge-accent">#${layerRank + 1}</span>` : ''}
               <strong style="font-size:${nested ? '14.5px' : '15.5px'};overflow-wrap:anywhere">${esc(l.name)}</strong>
               <span class="badge ${isUnion ? 'badge-accent' : ''}">${esc(providerLabel(l.providerType, l.webdavAccountName))}</span>
+              ${l.coverPolicy === 'local_first' ? '<span class="badge">本地封面优先</span>' : (l.coverPolicy === 'metadata_first' ? '<span class="badge">元数据封面优先</span>' : '')}
               ${renderWatchBadgeHTML(l)}
               ${oneshotBadges(l)}
               ${isSub && !nested ? `<span class="badge">子库 · 归属：${esc(l.unionParentName)} (#${Number(l.unionPriority || 0) + 1})</span>` : ''}
@@ -843,6 +844,16 @@
 
           <div id="nl-browser-drawer" style="display:none;margin-bottom:14px"></div>
 
+          <div class="field" id="nl-cover-policy-wrap" style="margin-bottom:12px">
+            <label for="nl-cover-policy">封面优先级</label>
+            <select id="nl-cover-policy">
+              <option value="">跟随全局默认</option>
+              <option value="metadata_first">元数据封面优先</option>
+              <option value="local_first">本地封面优先</option>
+            </select>
+            <div class="field-hint" id="nl-cover-policy-hint">留空跟随系统默认封面优先级；本地优先时未提取第 1 页仍自动用外源封面兜底。</div>
+          </div>
+
           <div id="nl-oneshots-dir-wrap" class="field" style="margin-bottom:12px">
             <div class="field-label-row">
               <label for="nl-oneshots-dir">单篇目录名 (oneshotsDirectory，可选)</label>
@@ -897,6 +908,12 @@
             document.getElementById('nl-oneshot-wrap').style.display = v === 'union' ? 'none' : '';
             const oneshotsDirWrap = document.getElementById('nl-oneshots-dir-wrap');
             if (oneshotsDirWrap) oneshotsDirWrap.style.display = v === 'union' ? 'none' : '';
+            const nlCoverHint = document.getElementById('nl-cover-policy-hint');
+            if (nlCoverHint) {
+              nlCoverHint.textContent = v === 'union'
+                ? '联合库按自身策略生效，不穿透子库设置。'
+                : '留空跟随系统默认封面优先级；本地优先时未提取第 1 页仍自动用外源封面兜底。';
+            }
             const drawer = document.getElementById('nl-browser-drawer');
             if (drawer) {
               drawer._browseSeq = (Number(drawer._browseSeq) || 0) + 1;
@@ -968,6 +985,10 @@
                 if (btn.isConnected === false) return;
               }
               const payload = { name, providerType, oneShot, enabled: true };
+              const rawNlCoverPolicy = String(document.getElementById('nl-cover-policy')?.value || '').trim();
+              if (rawNlCoverPolicy === 'metadata_first' || rawNlCoverPolicy === 'local_first') {
+                payload.coverPolicy = rawNlCoverPolicy;
+              }
               if (providerType !== 'union') {
                 payload.oneshotsDirectory = (document.getElementById('nl-oneshots-dir')?.value || '').trim();
               }
@@ -984,6 +1005,7 @@
               }
               const res = await api('/admin/api/libraries', { method: 'POST', body: payload });
               state.libraries = [];
+              if (payload.coverPolicy && typeof bumpCoverVersion === 'function') bumpCoverVersion();
               if (providerType === 'union' && res && res.stats) {
                 toast(`联合库已创建并完成合并（${res.stats.seriesCount} 部 / ${res.stats.booksCount} 册）`);
               } else {
@@ -1219,13 +1241,18 @@
       btn.onclick = () => ctl.openCoverModal(btn.dataset.libCover, btn.dataset.provider);
     });
     body.querySelectorAll('button[data-lib-batch-covers]').forEach((btn) => {
-      btn.onclick = () => openBatchMaintModal({
-        operation: 'batch_book_covers',
-        targetType: 'library',
-        targetId: btn.getAttribute('data-lib-batch-covers'),
-        targetName: btn.getAttribute('data-lib-name') || '书库',
-        onStarted: () => navigate('/admin?tab=jobs&section=covers'),
-      });
+      btn.onclick = () => {
+        const lid = btn.getAttribute('data-lib-batch-covers');
+        return openBatchMaintModal({
+          operation: 'batch_book_covers',
+          targetType: 'library',
+          targetId: lid,
+          targetName: btn.getAttribute('data-lib-name') || '书库',
+          library: libByID.get(lid) || null,
+          libByID,
+          onStarted: () => navigate('/admin?tab=jobs&section=covers'),
+        });
+      };
     });
     body.querySelectorAll('button[data-lib-batch-comicinfo]').forEach((btn) => {
       btn.onclick = () => openBatchMaintModal({
@@ -1820,10 +1847,49 @@
         },
       });
     };
+    const normalizeCoverPolicy = (raw) => {
+      const val = String(raw || '').trim().toLowerCase();
+      return val === 'metadata_first' || val === 'local_first' ? val : '';
+    };
+    const coverPolicyFieldHTML = (prefix, currentPolicy, hint) => {
+      const val = normalizeCoverPolicy(currentPolicy);
+      return `<div class="field">
+        <label for="${prefix}-cover-policy">封面优先级</label>
+        <select id="${prefix}-cover-policy">
+          <option value="" ${val === '' ? 'selected' : ''}>跟随全局默认</option>
+          <option value="metadata_first" ${val === 'metadata_first' ? 'selected' : ''}>元数据封面优先</option>
+          <option value="local_first" ${val === 'local_first' ? 'selected' : ''}>本地封面优先</option>
+        </select>
+        <div class="field-hint">${esc(hint)}</div>
+      </div>`;
+    };
+    const isRemoteCoverProvider = (pt) => {
+      const norm = String(pt || '').trim().toLowerCase();
+      return norm === '115' || norm === 'webdav';
+    };
+    const hasRemoteCoverSource = (lib, providerOverride = '') => {
+      const pt = String(providerOverride || (lib && lib.providerType) || '').trim().toLowerCase();
+      if (isRemoteCoverProvider(pt)) return true;
+      if (pt === 'local') return false;
+      if (pt === 'union') {
+        const layers = Array.isArray(lib && lib.unionLayers) ? lib.unionLayers : [];
+        if (layers.length > 0) {
+          return layers.some((ly) => {
+            if (!ly) return false;
+            if (isRemoteCoverProvider(ly.providerType)) return true;
+            const mem = ly.memberLibraryId ? libByID.get(ly.memberLibraryId) : null;
+            return Boolean(mem && isRemoteCoverProvider(mem.providerType));
+          });
+        }
+        return true;
+      }
+      return false;
+    };
     const openEditUnionModal = (libOrID) => {
       const lib = resolveLib(libOrID);
       if (!lib) return;
       const libID = lib.id;
+      const origCoverPolicy = normalizeCoverPolicy(lib.coverPolicy);
       const candidates = allLibs.filter((x) => x.providerType !== 'union' && (!x.unionParentId || x.unionParentId === libID));
       let selected = (lib.unionLayers || []).map((ly) => ly.memberLibraryId);
       const originalRule = oneshotRule(lib);
@@ -1843,6 +1909,7 @@
         bodyHTML: `
           <div class="field"><label>联合库名称</label><input type="text" id="eu-name" value="${esc(lib.name)}"></div>
           <div class="field"><label class="check-row"><input type="checkbox" id="eu-hidden" ${!lib.enabled ? 'checked' : ''}><span>隐藏此联合库</span></label></div>
+          ${coverPolicyFieldHTML('eu', origCoverPolicy, '联合库按自身策略生效，不穿透子库设置。')}
           ${oneshotFields('eu', lib)}
           ${mixedRules ? '<div class="field"><label class="check-row"><input type="checkbox" id="eu-unify-rule">将以上 One-shot 规则应用到全部成员</label></div>' : ''}
           <div class="field"><label>成员物理库与层优先级（#1 最高；移出后原物理库自动恢复独立显示）</label><div id="eu-picker" class="union-layer-list"></div></div>
@@ -1926,12 +1993,21 @@
               const rule = getRule();
               const applyRule = !sameOneshotFields(originalRule, rule) || document.getElementById('eu-unify-rule')?.checked;
               const nextEnabled = !document.getElementById('eu-hidden').checked;
+              const nextCoverPolicy = normalizeCoverPolicy(document.getElementById('eu-cover-policy')?.value);
+              const coverPolicyChanged = nextCoverPolicy !== origCoverPolicy;
               const res = await api(`/admin/api/libraries/${encodeURIComponent(libID)}`, {
                 method: 'PUT',
-                body: { name: document.getElementById('eu-name').value.trim(), enabled: nextEnabled, memberLibraryIds: selected, ...(applyRule ? rule : {}) },
+                body: {
+                  name: document.getElementById('eu-name').value.trim(),
+                  enabled: nextEnabled,
+                  memberLibraryIds: selected,
+                  ...(coverPolicyChanged ? { coverPolicy: nextCoverPolicy } : {}),
+                  ...(applyRule ? rule : {}),
+                },
               });
               state.libraries = [];
               if (state.taxonomies) state.taxonomies.loaded = false;
+              if (coverPolicyChanged && typeof bumpCoverVersion === 'function') bumpCoverVersion();
               if (sweepChanged) {
                 sweepPrefsMap[libID] = await api(`/admin/api/libraries/${encodeURIComponent(libID)}/sweep-pref`, { method: 'PUT', body: nextSweep });
               }
@@ -1951,6 +2027,7 @@
       const l = resolveLib(libOrObj);
       if (!l) return;
       const isTopStandalone = !l.unionParentId;
+      const origCoverPolicy = normalizeCoverPolicy(l.coverPolicy);
       const savedPref = sweepPrefsMap[l.id] || {};
       openModal({
         title: `编辑书库 · ${l.name}`,
@@ -1958,6 +2035,9 @@
         bodyHTML: `
           <div class="field"><label>书库名称</label><input type="text" id="el-name" value="${esc(l.name)}"></div>
           <div class="field"><label class="check-row"><input type="checkbox" id="el-hidden" ${!l.enabled ? 'checked' : ''}><span>隐藏此书库（保留全部数据，不参与展示、客户端、扫描与刮削等其余操作）</span></label></div>
+          ${coverPolicyFieldHTML('el', origCoverPolicy, l.unionParentId
+            ? '仅在该子库移出联合库独立展示时生效；所属联合库按自身策略生效，不穿透子库设置。'
+            : '留空跟随系统默认封面优先级；本地优先时未提取第 1 页仍自动用外源封面兜底。')}
           ${oneshotFields('el', l)}
           ${l.providerType === 'local' && typeof renderLocalWatchFieldHTML === 'function' ? renderLocalWatchFieldHTML('el', Boolean(l.watchEnabled)) : ''}
           ${isTopStandalone ? `<section class="modal-form-section" id="el-sweep-pref-section">
@@ -2007,17 +2087,21 @@
                 ? elWatchCtl.readPatch()
                 : (elWatchCtl ? elWatchCtl.read() : undefined);
               const nextEnabled = !document.getElementById('el-hidden').checked;
+              const nextCoverPolicy = normalizeCoverPolicy(document.getElementById('el-cover-policy')?.value);
+              const coverPolicyChanged = nextCoverPolicy !== origCoverPolicy;
               const res = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}`, {
                 method: 'PUT',
                 body: {
                   name: document.getElementById('el-name').value.trim(),
                   enabled: nextEnabled,
+                  ...(coverPolicyChanged ? { coverPolicy: nextCoverPolicy } : {}),
                   ...(watchPatch !== undefined ? { watchEnabled: watchPatch } : {}),
                   ...(!l.unionParentId ? getRule() : {}),
                 },
               });
               state.libraries = [];
               if (state.taxonomies) state.taxonomies.loaded = false;
+              if (coverPolicyChanged && typeof bumpCoverVersion === 'function') bumpCoverVersion();
               if (sweepChanged) {
                 sweepPrefsMap[l.id] = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}/sweep-pref`, { method: 'PUT', body: nextSweep });
               }
@@ -2131,7 +2215,8 @@
       const lib = resolveLib(libOrID);
       const libID = typeof libOrID === 'string' ? libOrID : (lib && lib.id);
       if (!libID) return;
-      const local = (providerOverride || (lib && lib.providerType) || '') === 'local';
+      const isRemote = hasRemoteCoverSource(lib, providerOverride);
+      const local = !isRemote;
       openModal({
         title: '提取首卷作为系列封面',
         maxWidth: '520px',
@@ -2153,18 +2238,20 @@
               limit.reportValidity();
               return;
             }
-            if (all.checked) {
-              const confirmed = await confirmModal('确认处理全库？远程库可能产生网络流量，任务可在后台取消。', {
-                title: '确认全库提取首卷封面',
-                confirmText: '开始全库提取',
+            if (isRemote) {
+              const confirmed = await confirmModal('网盘库批量提取第 1 页需要按需拉取归档分片，可能消耗网盘流量或触发限速，确认继续？', {
+                title: '确认网盘库提取封面',
+                confirmText: '确认继续',
               });
               if (!confirmed || !start.isConnected || start.disabled) return;
             }
             start.disabled = true;
+            const missingUnbound = Boolean(document.getElementById('cover-unbound')?.checked);
             try {
               await api('/admin/api/cover-jobs', { method: 'POST', body: {
                 libraryId: libID,
-                missingUnbound: document.getElementById('cover-unbound').checked,
+                missingUnbound,
+                ...(missingUnbound ? {} : { includeMatched: true }),
                 all: all.checked,
                 limit: all.checked ? 0 : Number(limit.value),
               } });

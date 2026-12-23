@@ -42,13 +42,17 @@ func koboDeviceDTO(d database.KoboDevice, dismissedCount ...int) map[string]any 
 	if len(dismissedCount) > 0 && dismissedCount[0] > 0 {
 		dismissed = dismissedCount[0]
 	}
+	ditherMode := strings.ToLower(strings.TrimSpace(d.DitherMode))
+	if ditherMode == "" {
+		ditherMode = "none"
+	}
 	out := map[string]any{
 		"id": d.ID, "name": d.Name, "tokenPreview": d.TokenPreview, "modelId": d.ModelID,
 		"customWidth": d.CustomWidth, "customHeight": d.CustomHeight, "isColor": d.IsColor,
 		"readingDirection": d.ReadingDirection, "spreadMode": d.SpreadMode, "cropMargins": d.CropMargins,
-		"gamma": d.Gamma, "antiRainbow": d.AntiRainbow, "unreadOnly": d.UnreadOnly,
-		"detectedModel": d.DetectedModel, "lastSyncAt": d.LastSyncAt, "matchedPreset": nil,
-		"dismissedCount": dismissed,
+		"gamma": d.Gamma, "antiRainbow": d.AntiRainbow, "descreen": d.Descreen, "ditherMode": ditherMode,
+		"unreadOnly": d.UnreadOnly, "detectedModel": d.DetectedModel, "lastSyncAt": d.LastSyncAt,
+		"matchedPreset": nil, "dismissedCount": dismissed,
 	}
 	if preset, ok := kobo.MatchDetectedModel(d.DetectedModel); ok {
 		out["matchedPreset"] = koboPresetDTO(preset)
@@ -103,6 +107,8 @@ type koboDevicePatch struct {
 	CropMargins        *bool
 	Gamma              *float64
 	AntiRainbow        *bool
+	Descreen           *int
+	DitherMode         *string
 	UnreadOnly         *bool
 	AdoptDetectedModel bool
 }
@@ -124,6 +130,8 @@ func (p koboDevicePatch) apply(d *database.KoboDevice) error {
 	applyKoboField(&d.CropMargins, p.CropMargins)
 	applyKoboField(&d.Gamma, p.Gamma)
 	applyKoboField(&d.AntiRainbow, p.AntiRainbow)
+	applyKoboField(&d.Descreen, p.Descreen)
+	applyKoboField(&d.DitherMode, p.DitherMode)
 	applyKoboField(&d.UnreadOnly, p.UnreadOnly)
 	if p.AdoptDetectedModel {
 		preset, ok := kobo.MatchDetectedModel(d.DetectedModel)
@@ -133,8 +141,14 @@ func (p koboDevicePatch) apply(d *database.KoboDevice) error {
 		d.ModelID = preset.ID
 	}
 	d.Name = strings.TrimSpace(d.Name)
+	d.DitherMode = strings.ToLower(strings.TrimSpace(d.DitherMode))
+	if d.DitherMode == "" {
+		d.DitherMode = "none"
+	}
 	if d.Name == "" || len(d.Name) > 128 || d.CustomWidth < 0 || d.CustomHeight < 0 ||
 		!(d.Gamma >= 0.1 && d.Gamma <= 10) ||
+		d.Descreen < 0 || d.Descreen > 100 ||
+		(d.DitherMode != "none" && d.DitherMode != "floyd16" && d.DitherMode != "bayer16") ||
 		(d.ReadingDirection != "LTR" && d.ReadingDirection != "RTL") ||
 		(d.SpreadMode != "split" && d.SpreadMode != "rotate" && d.SpreadMode != "keep") {
 		return errors.New("Invalid Kobo device settings.")
@@ -163,7 +177,8 @@ func (s *Server) koboCreateDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	device := database.KoboDevice{
 		ID: "kobo_" + internalid.NewTSID(), ReadingDirection: "RTL", SpreadMode: "split",
-		CropMargins: true, Gamma: 1, IDFormatVersion: database.KoboDeviceFormatVersionV2,
+		CropMargins: true, Gamma: 1, Descreen: 0, DitherMode: "none",
+		IDFormatVersion: database.KoboDeviceFormatVersionV2,
 	}
 	if err := patch.apply(&device); err != nil {
 		writeError(w, 400, "INVALID_KOBO_DEVICE", err.Error())
@@ -174,11 +189,11 @@ func (s *Server) koboCreateDevice(w http.ResponseWriter, r *http.Request) {
 	device.TokenPreview = token[:6]
 	_, err := s.store.DB().ExecContext(ctx, `
 INSERT INTO kobo_devices(id,user_id,name,token_hash,token_preview,model_id,custom_width,custom_height,is_color,
- reading_direction,spread_mode,crop_margins,gamma,anti_rainbow,unread_only,id_format_version,created_at,updated_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, device.ID, database.UserIDFromContext(ctx),
+ reading_direction,spread_mode,crop_margins,gamma,anti_rainbow,descreen,dither_mode,unread_only,id_format_version,created_at,updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, device.ID, database.UserIDFromContext(ctx),
 		device.Name, koboTokenHash(token), device.TokenPreview, device.ModelID, device.CustomWidth, device.CustomHeight,
 		device.IsColor, device.ReadingDirection, device.SpreadMode, device.CropMargins, device.Gamma, device.AntiRainbow,
-		device.UnreadOnly, database.KoboDeviceFormatVersionV2, now, now)
+		device.Descreen, device.DitherMode, device.UnreadOnly, database.KoboDeviceFormatVersionV2, now, now)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return

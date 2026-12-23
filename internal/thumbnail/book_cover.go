@@ -177,12 +177,27 @@ func (s bookCoverResolver) resolve(ctx context.Context, bookID string) (bookCove
 			return s.visibleBookCover(ctx, bookID, data)
 		}
 	}
-	mode := candidates[0].meta.CoverSource
-	if mode == "archive" {
+	mode := strings.ToLower(strings.TrimSpace(candidates[0].meta.CoverSource))
+	if isExplicitLocalCoverMode(mode) {
 		mode = database.CoverSourceBook
 	}
 	if mode == "external" {
 		mode = "ext"
+	}
+	localChecked := false
+	if mode == "" || mode == database.CoverSourceAuto {
+		if policy, pErr := s.store.EffectiveLibraryCoverPolicy(ctx, book.LibraryID); pErr == nil && policy == database.CoverPolicyLocalFirst {
+			localChecked = true
+			for _, item := range candidates {
+				data, ok, rErr := s.readBookThumbnail(ctx, item.book)
+				if rErr != nil {
+					return bookCoverHit{}, rErr
+				}
+				if ok {
+					return s.visibleBookCover(ctx, bookID, bookCoverHit{Data: data, source: "book"})
+				}
+			}
+		}
 	}
 	if mode != database.CoverSourceBook {
 		memberBangumi := !database.ProtectedBookMatch(candidates[0].meta.MatchOrigin)
@@ -209,13 +224,15 @@ func (s bookCoverResolver) resolve(ctx context.Context, bookID string) (bookCove
 			}
 		}
 	}
-	for _, item := range candidates {
-		data, ok, err := s.readBookThumbnail(ctx, item.book)
-		if err != nil {
-			return bookCoverHit{}, err
-		}
-		if ok {
-			return s.visibleBookCover(ctx, bookID, bookCoverHit{Data: data, source: "book"})
+	if !localChecked {
+		for _, item := range candidates {
+			data, ok, err := s.readBookThumbnail(ctx, item.book)
+			if err != nil {
+				return bookCoverHit{}, err
+			}
+			if ok {
+				return s.visibleBookCover(ctx, bookID, bookCoverHit{Data: data, source: "book"})
+			}
 		}
 	}
 
@@ -614,8 +631,13 @@ func (s *Service) hasBookMetadataCover(ctx context.Context, book database.Book, 
 	}
 	if respectBookSource {
 		src := strings.ToLower(strings.TrimSpace(candidates[0].meta.CoverSource))
-		if src == database.CoverSourceBook || src == "archive" {
+		if isExplicitLocalCoverMode(src) {
 			return false, nil
+		}
+		if src == "" || src == database.CoverSourceAuto {
+			if policy, pErr := s.store.EffectiveLibraryCoverPolicy(ctx, book.LibraryID); pErr == nil && policy == database.CoverPolicyLocalFirst {
+				return false, nil
+			}
 		}
 	}
 	showNSFW := s.store.ShowNSFW(ctx)

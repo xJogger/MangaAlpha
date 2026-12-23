@@ -157,6 +157,8 @@
     pollInFlightToken: 0,
     coverVer: 0,
     coverVerUserId: '',
+    catalogRev: null,
+    catalogRevUserId: '',
     authCheckedAt: 0,
     adminTab: 'overview',
     bgmProxyProbeHTML: '',
@@ -577,6 +579,15 @@
       if (typeof syncPendingProgressBadgesInDom === 'function') syncPendingProgressBadgesInDom();
       if (typeof replayPendingProgressQueue === 'function') void replayPendingProgressQueue();
     }
+    const uidForCover = state.auth && state.auth.authenticated ? (state.auth.userId || '') : '';
+    const coverVerKey = uidForCover ? `fk115_cover_ver_${uidForCover}` : '';
+    if (coverVerKey && (!ev.key || ev.key === coverVerKey)) {
+      const nextVer = Number(localStorage.getItem(coverVerKey)) || 0;
+      if (nextVer > (state.coverVer || 0)) {
+        state.coverVer = nextVer;
+        state.coverVerUserId = uidForCover;
+      }
+    }
   });
   window.addEventListener('online', () => {
     if (typeof replayPendingProgressQueue === 'function') void replayPendingProgressQueue();
@@ -958,6 +969,13 @@
       err.status = resp.status;
       err.code = data && (data.code || data.error);
       throw err;
+    }
+    if (typeof syncCatalogRevision === 'function') {
+      const hdrRev = resp.headers && typeof resp.headers.get === 'function'
+        ? (resp.headers.get('X-FK115-Catalog-Revision') || resp.headers.get('X-FK115-Shelf-Revision'))
+        : null;
+      if (hdrRev != null && hdrRev !== '') syncCatalogRevision(hdrRev);
+      if (data && typeof data === 'object' && !Array.isArray(data)) syncCatalogRevision(data);
     }
     return data;
   }
@@ -1682,8 +1700,18 @@
     if (typeof unmaskApp === 'function') unmaskApp();
     const admin = isAdminUser();
     const accountLink = '/account';
+    const booklistsActive = activeNav === 'collections' || activeNav === 'readlists';
+    const hasSearchVal = Boolean(String(searchVal || '').trim());
+    const tabIcon = {
+      home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>',
+      libraries: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5V5.5A1.5 1.5 0 0 1 5.5 4H9v16H5.5A1.5 1.5 0 0 1 4 18.5Z"/><path d="M9 4h6v16H9z"/><path d="M15 4h3.5A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5H15z"/></svg>',
+      booklists: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h12a1 1 0 0 1 1 1v15l-7-4-7 4V5a1 1 0 0 1 1-1Z"/></svg>',
+      history: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+      admin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>',
+      account: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-4 4.5-6 8-6s6.5 2 8 6"/></svg>',
+    };
     app.innerHTML = `
-      <header class="topbar">
+      <header class="topbar${hasSearchVal ? ' mobile-search-open' : ''}">
         <div class="topbar-inner">
           <a href="/" data-nav class="brand">
             <img class="brand-mark" src="${brandIconURL(state.theme)}" alt="">
@@ -1704,16 +1732,57 @@
             <input type="text" id="global-search-input" placeholder="搜索书名、原目录名、作者…" value="${esc(searchVal)}">
           </form>
           <div class="topbar-actions">
+            <button type="button" class="btn btn-sm mobile-search-btn" id="mobile-search-toggle-btn" aria-label="搜索" aria-expanded="${hasSearchVal ? 'true' : 'false'}" aria-controls="global-search-form" title="搜索书名、原目录名、作者">⌕</button>
             <button type="button" class="btn btn-sm" id="theme-toggle-btn" data-theme-btn title="${esc(themeButtonTitle(state.themeMode))}">${esc(themeButtonLabel(state.themeMode))}</button>
             ${state.auth.username ? `<a href="${accountLink}" data-nav class="user-pill${activeNav === 'account' ? ' active' : ''}" title="个人账号设置、显示偏好与 API Key">${esc(state.auth.username)}</a>` : ''}
             ${isAndroidClient() && (activeNav === 'admin' || activeNav === 'account') ? androidSettingsLink() : ''}
             ${admin && activeNav === 'admin' && isAndroidLocalClient() ? '<a class="btn btn-sm" href="/__android/stop">停止服务</a>' : ''}
-            <button type="button" class="btn btn-sm" id="logout-btn">退出</button>
+            <button type="button" class="btn btn-sm topbar-logout-btn" id="logout-btn">退出</button>
           </div>
         </div>
       </header>
       <main class="page-shell" id="page-content">${innerHTML}</main>
+      <nav class="mobile-tabbar" id="mobile-tabbar" aria-label="移动端主导航">
+        <a href="/" data-nav class="mobile-tabbar-item${activeNav === 'home' ? ' active' : ''}" data-mobile-tab="home"${activeNav === 'home' ? ' aria-current="page"' : ''}>
+          <span class="mobile-tabbar-icon" aria-hidden="true">${tabIcon.home}</span>
+          <span class="mobile-tabbar-label">书架</span>
+        </a>
+        <a href="/libraries" data-nav class="mobile-tabbar-item${activeNav === 'libraries' ? ' active' : ''}" data-mobile-tab="libraries"${activeNav === 'libraries' ? ' aria-current="page"' : ''}>
+          <span class="mobile-tabbar-icon" aria-hidden="true">${tabIcon.libraries}</span>
+          <span class="mobile-tabbar-label">书库</span>
+        </a>
+        <a href="/collections" data-nav class="mobile-tabbar-item${booklistsActive ? ' active' : ''}" data-mobile-tab="booklists"${booklistsActive ? ' aria-current="page"' : ''}>
+          <span class="mobile-tabbar-icon" aria-hidden="true">${tabIcon.booklists}</span>
+          <span class="mobile-tabbar-label">书单</span>
+        </a>
+        <a href="/history" data-nav class="mobile-tabbar-item${activeNav === 'history' ? ' active' : ''}" data-mobile-tab="history"${activeNav === 'history' ? ' aria-current="page"' : ''}>
+          <span class="mobile-tabbar-icon" aria-hidden="true">${tabIcon.history}</span>
+          <span class="mobile-tabbar-label">历史</span>
+        </a>
+        ${admin
+          ? `<a href="/admin" data-nav class="mobile-tabbar-item${activeNav === 'admin' ? ' active' : ''}" data-mobile-tab="admin"${activeNav === 'admin' ? ' aria-current="page"' : ''}>
+               <span class="mobile-tabbar-icon" aria-hidden="true">${tabIcon.admin}</span>
+               <span class="mobile-tabbar-label">管理</span>
+             </a>`
+          : `<a href="/account" data-nav class="mobile-tabbar-item${activeNav === 'account' ? ' active' : ''}" data-mobile-tab="account"${activeNav === 'account' ? ' aria-current="page"' : ''}>
+               <span class="mobile-tabbar-icon" aria-hidden="true">${tabIcon.account}</span>
+               <span class="mobile-tabbar-label">我的</span>
+             </a>`}
+      </nav>
     `;
+    const mobileSearchBtn = document.getElementById('mobile-search-toggle-btn');
+    if (mobileSearchBtn) {
+      mobileSearchBtn.onclick = () => {
+        const header = app.querySelector ? app.querySelector('.topbar') : null;
+        if (!header || !header.classList) return;
+        const opened = header.classList.toggle('mobile-search-open');
+        mobileSearchBtn.setAttribute('aria-expanded', opened ? 'true' : 'false');
+        if (opened) {
+          const searchInput = document.getElementById('global-search-input');
+          if (searchInput && typeof searchInput.focus === 'function') searchInput.focus();
+        }
+      };
+    }
     document.getElementById('theme-toggle-btn').onclick = () => {
       setThemeMode(nextThemeMode(state.themeMode));
     };

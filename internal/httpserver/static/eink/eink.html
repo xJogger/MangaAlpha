@@ -16,9 +16,31 @@
     })();
   </script>
   {{else if eq .Mode "login"}}
+  <script>
+    (function () {
+      try {
+        if (window.localStorage && window.localStorage.getItem('fk115_eink_theme') === 'night') {
+          var r = document.documentElement;
+          r.className = r.className ? r.className + ' eink-night' : 'eink-night';
+          r.setAttribute('data-eink-theme', 'night');
+        }
+      } catch (err) {}
+    })();
+  </script>
   <link rel="stylesheet" href="{{.LoginCSSURL}}">
   <script defer src="{{.LoginJSURL}}"></script>
   {{else}}
+  <script>
+    (function () {
+      try {
+        if (window.localStorage && window.localStorage.getItem('fk115_eink_theme') === 'night') {
+          var r = document.documentElement;
+          r.className = r.className ? r.className + ' eink-night' : 'eink-night';
+          r.setAttribute('data-eink-theme', 'night');
+        }
+      } catch (err) {}
+    })();
+  </script>
   <link rel="stylesheet" href="{{.EinkCSSURL}}">
   <script defer src="{{.EinkJSURL}}"></script>
   {{end}}
@@ -52,6 +74,7 @@
         <input id="search-merge" name="merge" type="hidden" disabled>
         <button type="submit">搜索</button>
       </form>
+      <button type="button" id="theme-toggle" aria-pressed="false" aria-label="切换为夜间模式">夜间</button>
       <a href="/?standard=1" id="standard">标准版</a>
     </div>
     <div id="library-controls" hidden>

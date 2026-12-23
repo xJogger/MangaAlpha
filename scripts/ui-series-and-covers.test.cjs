@@ -1426,6 +1426,7 @@ test('series detail exposes One-shot toggle when canToggleOneShot=true, read-onl
     targetType: 'series',
     targetId: 's-multi',
     fallbackPage1: true,
+    extractPage1: true,
     force: true,
   });
 
@@ -1808,6 +1809,7 @@ test('admin libraries supports oneshotsDirectory quick-fill, create/edit payload
     targetType: 'library',
     targetId: 'lib-1',
     fallbackPage1: true,
+    extractPage1: true,
     force: false,
   });
 });

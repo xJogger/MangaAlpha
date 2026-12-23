@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -222,5 +223,195 @@ func TestKomgaPatchClientSettingsRejectsWhitespaceKeysAndTrimsRangeValues(t *tes
 		if !ok || item.Value != want {
 			t.Fatalf("setting %q = (%q, %v), want (%q, true)", k, item.Value, ok, want)
 		}
+	}
+}
+
+func TestKOReaderClientSettingsSync(t *testing.T) {
+	srv, store, _, _ := setupV27TestServer(t, "")
+	ctx := t.Context()
+	const password = "KOReaderPass123!"
+	if _, err := store.ClaimAdmin(ctx, "owner", password); err != nil {
+		t.Fatal(err)
+	}
+	aliceUser, err := store.CreateUser(ctx, database.CreateUserInput{Username: "alice", Password: password, AllLibraries: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser(ctx, database.CreateUserInput{Username: "bob", Password: password, AllLibraries: true}); err != nil {
+		t.Fatal(err)
+	}
+	aliceKey, _, err := store.CreateAPIKeyForUser(ctx, aliceUser.ID, "koreader-alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a library + series with a >260-char legacy ID containing "token" and "password" plus a 13-char TSID.
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-ko", Name: "KO Lib", ProviderType: database.ProviderLocal, RootPath: t.TempDir(), Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	longLegacySID := "s_legacy_token_password_" + strings.Repeat("a", 260)
+	const shortSID = "0A1B2C3D4E5F6"
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES(?,?,'lib-ko',?,'KO Series','KO Series',1,?,?,'scan')`, longLegacySID, shortSID, longLegacySID, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := srv.Handler()
+	const endpoint = "/api/v1/client-settings/user"
+
+	doAPIKey := func(method, path, apiKey, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if apiKey != "" {
+			req.Header.Set("X-API-Key", apiKey)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+	doBasic := func(method, path, user, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if user != "" {
+			req.SetBasicAuth(user, password)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+
+	type setting struct {
+		Value  string `json:"value"`
+		Public bool   `json:"allowUnauthenticated"`
+	}
+	readAlice := func() map[string]setting {
+		t.Helper()
+		w := doAPIKey(http.MethodGet, endpoint+"/list", aliceKey, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET list status=%d body=%s", w.Code, w.Body.String())
+		}
+		var out map[string]setting
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// Pre-seed legacy long series key to verify canonicalization + merge + residual cleanup.
+	oldSeriesKey := "koreader.reader.series." + longLegacySID
+	canonSeriesKey := "koreader.reader.series." + shortSID
+	deviceKey := "koreader.device.kobo.libra_2-token"
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO client_settings(user_id,key,value,allow_unauthenticated,updated_at) VALUES(?,?,?,0,?)`,
+		aliceUser.ID, oldSeriesKey, `{"legacyFlag":true,"direction":"ltr"}`, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. PATCH valid 3-tier keys via X-API-Key (string JSON, native JSON object, atomic changes merge, allowUnauthenticated forced false).
+	patchBody := `{
+		"koreader.reader.global":{"value":"{\"auto_crop\":true,\"old_key\":1}","allowUnauthenticated":true},
+		` + strconv.Quote(oldSeriesKey) + `:{"changes":{"direction":"rtl"}},
+		` + strconv.Quote(deviceKey) + `:{"value":{"hardware_profile":{"w":1264,"h":1680},"server_offload":{"preset":"crisp_bw"}},"allowUnauthenticated":true}
+	}`
+	if w := doAPIKey(http.MethodPatch, endpoint, aliceKey, patchBody); w.Code != http.StatusNoContent {
+		t.Fatalf("PATCH koreader keys status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// Atomic changes merge with null key deletion on global key.
+	if w := doAPIKey(http.MethodPatch, endpoint, aliceKey, `{"koreader.reader.global":{"changes":{"auto_crop":false,"old_key":null,"dither":"floyd16"}}}`); w.Code != http.StatusNoContent {
+		t.Fatalf("PATCH koreader changes status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	aliceSettings := readAlice()
+	if _, leakedLegacy := aliceSettings[oldSeriesKey]; leakedLegacy {
+		t.Fatalf("legacy key %q was not cleaned up during canonicalization", oldSeriesKey)
+	}
+	for _, k := range []string{"koreader.reader.global", canonSeriesKey, deviceKey} {
+		it, ok := aliceSettings[k]
+		if !ok {
+			t.Fatalf("missing expected key %q in %+v", k, aliceSettings)
+		}
+		if it.Public {
+			t.Fatalf("key %q must force allowUnauthenticated=false", k)
+		}
+	}
+	if aliceSettings["koreader.reader.global"].Value != `{"auto_crop":false,"dither":"floyd16"}` {
+		t.Fatalf("global value = %s", aliceSettings["koreader.reader.global"].Value)
+	}
+	if aliceSettings[canonSeriesKey].Value != `{"direction":"rtl","legacyFlag":true}` {
+		t.Fatalf("series value = %s", aliceSettings[canonSeriesKey].Value)
+	}
+
+	// 2. Per-user isolation: Bob sees zero of Alice's koreader.* settings.
+	wBob := doBasic(http.MethodGet, endpoint+"/list", "bob", "")
+	if wBob.Code != http.StatusOK || strings.TrimSpace(wBob.Body.String()) != "{}" {
+		t.Fatalf("bob saw unexpected settings: status=%d body=%s", wBob.Code, wBob.Body.String())
+	}
+
+	// 3. Reject non-object JSON values, >8192B values, and all illegal koreader.* keys with 400 INVALID_CLIENT_SETTING.
+	for _, badBody := range []string{
+		`{"koreader.reader.global":{"value":"not-json"}}`,
+		`{"koreader.reader.global":{"value":"[1,2,3]"}}`,
+		`{"koreader.reader.global":{"value":{"big":"` + strings.Repeat("x", 8192) + `"}}}`,
+		`{"koreader.device.kobo_1":{"changes":{"big":"` + strings.Repeat("x", 8192) + `"}}}`,
+	} {
+		w := doAPIKey(http.MethodPatch, endpoint, aliceKey, badBody)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "INVALID_CLIENT_SETTING") {
+			t.Fatalf("bad body %q: status=%d body=%s, want 400 INVALID_CLIENT_SETTING", badBody, w.Code, w.Body.String())
+		}
+	}
+
+	for _, badKey := range []string{
+		"koreader.other",
+		"koreader.token",
+		"koreader.reader.global.extra",
+		"koreader.reader.series.",
+		"koreader.reader.series.a/b",
+		"koreader.reader.series.a..b",
+		"koreader.reader.series.a b",
+		"koreader.device.",
+		"koreader.device..",
+		"koreader.device..a",
+		"koreader.device.a..b",
+		"koreader.device.a/b",
+		"koreader.device.Kobo Aura ONE",
+		" koreader.device.kobo_1",
+		"koreader.device.kobo_1\t",
+		"koreader.device." + strings.Repeat("d", 250),
+	} {
+		w := doAPIKey(http.MethodPatch, endpoint, aliceKey, `{`+strconv.Quote(badKey)+`:{"value":{"a":1}}}`)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "INVALID_CLIENT_SETTING") {
+			t.Fatalf("bad key %q: status=%d body=%s, want 400 INVALID_CLIENT_SETTING", badKey, w.Code, w.Body.String())
+		}
+	}
+
+	// 4. Delete via PATCH null AND DELETE string array both return 204 and clean canonical + legacy residual rows.
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO client_settings(user_id,key,value,allow_unauthenticated,updated_at) VALUES(?,?,?,0,?)`,
+		aliceUser.ID, oldSeriesKey, `{"stale":true}`, now); err != nil {
+		t.Fatal(err)
+	}
+	if w := doAPIKey(http.MethodDelete, endpoint, aliceKey, `[`+strconv.Quote(canonSeriesKey)+`]`); w.Code != http.StatusNoContent {
+		t.Fatalf("DELETE array status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := doAPIKey(http.MethodPatch, endpoint, aliceKey, `{`+strconv.Quote(deviceKey)+`:{"value":null}}`); w.Code != http.StatusNoContent {
+		t.Fatalf("PATCH null delete status=%d body=%s", w.Code, w.Body.String())
+	}
+	afterDel := readAlice()
+	for _, gone := range []string{canonSeriesKey, oldSeriesKey, deviceKey} {
+		if _, exists := afterDel[gone]; exists {
+			t.Fatalf("deleted key %q still present", gone)
+		}
+	}
+	if _, exists := afterDel["koreader.reader.global"]; !exists {
+		t.Fatalf("global key should still exist")
 	}
 }

@@ -68,11 +68,21 @@ test('Kobo device forms preserve the empty default model and send typed preferen
     name: { value: ' Fixture ' }, modelId: { value: '' }, readingDirection: { value: 'RTL' }, spreadMode: { value: 'split' },
     customWidth: { value: '' }, customHeight: { value: '' }, gamma: { value: '1.2' },
     isColor: { checked: false }, cropMargins: { checked: true }, antiRainbow: { checked: false }, unreadOnly: { checked: true },
+    descreen: { value: '35' }, ditherMode: { value: 'floyd16' },
   };
   assert.deepEqual(JSON.parse(JSON.stringify(koboDevicePayload(elements))), {
     name: 'Fixture', modelId: '', readingDirection: 'RTL', spreadMode: 'split',
     customWidth: 0, customHeight: 0, gamma: 1.2, isColor: false, cropMargins: true, antiRainbow: false, unreadOnly: true,
+    descreen: 35, ditherMode: 'floyd16',
   });
+  const defaultsOnly = {
+    name: { value: 'Default' }, modelId: { value: '' }, readingDirection: { value: 'RTL' }, spreadMode: { value: 'split' },
+    customWidth: { value: '' }, customHeight: { value: '' }, gamma: { value: '1' },
+    isColor: { checked: false }, cropMargins: { checked: true }, antiRainbow: { checked: false }, unreadOnly: { checked: false },
+  };
+  const parsedDefault = JSON.parse(JSON.stringify(koboDevicePayload(defaultsOnly)));
+  assert.equal(parsedDefault.descreen, 0);
+  assert.equal(parsedDefault.ditherMode, 'none');
 });
 
 test('Kobo opt-in restores the checkbox after a failed write and preconverts the current list', async () => {

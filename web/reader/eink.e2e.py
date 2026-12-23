@@ -60,18 +60,20 @@ def prepare_library(context, origin, root, password):
     return library["id"], series, other_series, book["id"], collection["id"], readlist["id"]
 
 
-def assert_layout(page, expect_tiles=True):
+def assert_layout(page, expect_tiles=True, night=False):
     expect(page.locator("#grid")).to_have_attribute("aria-busy", "false")
     if expect_tiles:
         expect(page.locator(".tile").first).to_be_visible()
-    checks = page.evaluate("""() => {
+    checks = page.evaluate("""({night}) => {
       const near = (a, b, eps = 0.75) => Math.abs(a - b) <= eps;
       const rect = (box) => ({
         left: box.left, top: box.top, right: box.right, bottom: box.bottom,
         width: box.width, height: box.height,
       });
-      const nodes = [...document.querySelectorAll('body, nav a, .tile, #pager button, #view-bar a')];
+      const nodes = [...document.querySelectorAll('body, nav a, .tile, #pager button, #view-bar a, #theme-toggle')];
       const black = 'rgb(0, 0, 0)', white = 'rgb(255, 255, 255)';
+      const fg = night ? white : black;
+      const bg = night ? black : white;
       const grid = document.querySelector('#grid');
       const gridBox = grid.getBoundingClientRect();
       const fits = (node) => node.scrollHeight <= node.clientHeight && node.scrollWidth <= node.clientWidth;
@@ -183,11 +185,13 @@ def assert_layout(page, expect_tiles=True):
       let headerFailureDetail = null;
       const leftHeaderBox = bounds(leftHeader);
       const searchBox = bounds('#search');
+      const themeBox = bounds('#theme-toggle');
       const standardBox = bounds('#standard');
       const headerHeightOk = near(header.height, 36);
       const headerChildrenOk = [
         [leftHeader, leftHeaderBox],
         ['#search', searchBox],
+        ['#theme-toggle', themeBox],
         ['#standard', standardBox],
       ].every(([selector, box]) => {
         const ok = box.top >= header.top - 0.75 && box.bottom <= header.bottom + 0.75 &&
@@ -198,7 +202,8 @@ def assert_layout(page, expect_tiles=True):
         return ok;
       });
       const headerOrderOk = leftHeaderBox.right <= searchBox.left + 0.75 &&
-        searchBox.right <= standardBox.left + 0.75;
+        searchBox.right <= themeBox.left + 0.75 &&
+        themeBox.right <= standardBox.left + 0.75;
       const headerOk = headerHeightOk && headerChildrenOk && headerOrderOk;
       if (!headerOk && !headerFailureDetail) {
         headerFailureDetail = {
@@ -207,6 +212,7 @@ def assert_layout(page, expect_tiles=True):
           header: rect(header),
           leftHeader: rect(leftHeaderBox),
           search: rect(searchBox),
+          theme: rect(themeBox),
           standard: rect(standardBox),
         };
       }
@@ -216,8 +222,8 @@ def assert_layout(page, expect_tiles=True):
         const style = getComputedStyle(node);
         const inverted = node.hasAttribute('aria-current');
         const ok = style.transitionDuration === '0s' && style.animationName === 'none' &&
-          style.color === (inverted ? white : black) &&
-          style.backgroundColor === (inverted ? black : white);
+          style.color === (inverted ? bg : fg) &&
+          style.backgroundColor === (inverted ? fg : bg);
         if (!ok && !colorsFailureDetail) {
           colorsFailureDetail = {
             tag: node.tagName,
@@ -307,7 +313,7 @@ def assert_layout(page, expect_tiles=True):
       if (colorsFailureDetail) result.colorsFailureDetail = colorsFailureDetail;
       if (cardFailureDetail) result.cardFailureDetail = cardFailureDetail;
       return result;
-    }""")
+    }""", {"night": night})
     assert all(checks[key] for key in (
         "noScroll", "navigation", "pagination", "gridMargin", "header", "colors", "cards",
     )), f"{page.url}: {checks}"
@@ -354,7 +360,7 @@ _webkit_tab_focus_skip_logged = False
 def assert_focus_order(page, tile_count, browser_name="chromium"):
     global _webkit_tab_focus_skip_logged
     selectors = (
-        "#recent", "#continuing", "#search-input", "#search button", "#standard",
+        "#recent", "#continuing", "#search-input", "#search button", "#theme-toggle", "#standard",
         *(f".tile:nth-child({i + 1})" for i in range(tile_count)),
         "#page-number", "#jump button", "#next",
         "#nav-home", "#nav-libraries", "#nav-collections", "#nav-readlists", "#nav-history",
@@ -602,6 +608,43 @@ def cover_geometry(page):
         page.unroute(covers)
 
 
+def theme_toggle(page):
+    """Verify pure B&W day/night theme toggle, persistence across reload, and image filter decoupling."""
+    page.goto("/eink")
+    assert_layout(page, night=False)
+    toggle = page.locator("#theme-toggle")
+    expect(toggle).to_have_text("夜间")
+    expect(toggle).to_have_attribute("aria-pressed", "false")
+
+    toggle.click()
+    expect(toggle).to_have_text("日间")
+    expect(toggle).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("html")).to_have_attribute("data-eink-theme", "night")
+    assert page.evaluate("document.documentElement.classList.contains('eink-night')")
+    assert page.evaluate("localStorage.getItem('fk115_eink_theme')") == "night"
+    assert_layout(page, night=True)
+
+    # Reload must apply night theme immediately from localStorage with zero animation/flash.
+    page.reload()
+    expect(page.locator("html")).to_have_attribute("data-eink-theme", "night")
+    expect(page.locator("#theme-toggle")).to_have_text("日间")
+    assert_layout(page, night=True)
+    assert page.evaluate("""() => {
+      const imgs = [...document.querySelectorAll('.tile-cover img')];
+      return imgs.every((img) => getComputedStyle(img).filter === 'none');
+    }"""), "e-ink UI night mode must not invert comic cover images"
+
+    # Toggle back to day mode and confirm persistence.
+    page.locator("#theme-toggle").click()
+    expect(page.locator("#theme-toggle")).to_have_text("夜间")
+    expect(page.locator("#theme-toggle")).to_have_attribute("aria-pressed", "false")
+    assert page.evaluate("localStorage.getItem('fk115_eink_theme')") == "day"
+    assert_layout(page, night=False)
+    page.reload()
+    assert_layout(page, night=False)
+    print("PASS e-ink pure B&W day/night toggle, localStorage persistence, and cover image decoupling")
+
+
 def delayed_stylesheet_layout(browser, origin, storage_state):
     """WP1.1 regression: delay eink.css by 250ms and verify zero white-screen layout deadlock."""
     delayed_context = browser.new_context(
@@ -696,6 +739,7 @@ def run(browser, origin, root, browser_name="chromium"):
     library_controls(page, library)
     assert json_request(context, origin, "GET", f"/api/v1/books/{book}")["media"]["pagesCount"] == 0
     cover_geometry(page)
+    theme_toggle(page)
     book_launch(page, series, book)
 
     page.set_viewport_size({"width": 360, "height": 800})

@@ -611,9 +611,21 @@
           <div class="field"><label>向后预读页数 (page_prefetch_count)</label><input type="number" name="page_prefetch_count" value="${esc(settings.page_prefetch_count || '2')}"></div>
           <div class="field"><label>单页最大允许体积 (MiB)</label><input type="number" step="1" min="1" name="max_page_size_mib" value="${esc(bytesToMiBInput(settings.max_page_size, 100))}"></div>
           <div class="field"><label>下一卷索引预热阈值（剩余页数 1-100）</label><input type="number" name="volume_index_prefetch_remaining_pages" value="${esc(settings.volume_index_prefetch_remaining_pages || '10')}"></div>
+          <div class="field">
+            <label for="sys-default-cover-policy">默认封面优先级</label>
+            <select id="sys-default-cover-policy" name="default_cover_policy">
+              <option value="metadata_first" ${(!settings.default_cover_policy || settings.default_cover_policy === 'metadata_first') ? 'selected' : ''}>元数据封面优先（默认）</option>
+              <option value="local_first" ${settings.default_cover_policy === 'local_first' ? 'selected' : ''}>本地封面优先</option>
+            </select>
+            <div class="field-hint">未提取第 1 页时自动用外源封面兜底，绝不扫库拆包。</div>
+          </div>
         </div>
-        <div style="display:flex;flex-wrap:wrap;gap:18px;margin:10px 0 16px">
+        <div style="display:flex;flex-direction:column;gap:10px;margin:10px 0 16px">
           <label class="check-row"><input type="checkbox" name="volume_index_prefetch_enabled" ${settings.volume_index_prefetch_enabled === 'true' ? 'checked' : ''}><span>启用下一卷目录索引自动预热</span></label>
+          <div>
+            <label class="check-row"><input type="checkbox" id="sys-eink-server-offload" name="eink_server_offload_enabled" ${settings.eink_server_offload_enabled !== 'false' && settings.eink_server_offload_enabled !== false ? 'checked' : ''}><span>电纸书服务端实时算力卸载（默认开启）</span></label>
+            <div class="field-hint" style="margin:4px 0 0 24px">允许 KOReader 插件与墨水屏专版将仿 KCC 切边、抗摩尔纹与 16 级抖动卸载到服务端实时处理。</div>
+          </div>
         </div>
         <p style="margin:0 0 8px;font-size:12px;color:var(--text-muted)">请在「书库管理」的「定时任务」中配置定时扫库、元数据刮削与自动补封面。</p>
         <p style="margin:0 0 14px;font-size:12px;color:var(--text-muted)">NSFW 访问权限请在「<a href="/admin?tab=users" data-nav style="color:var(--accent)">用户管理</a>」授予，个人前台显示开关请在「<a href="/account" data-nav style="color:var(--accent)">账号设置</a>」调整。</p>
@@ -973,11 +985,20 @@
         }
         payload[byteKey] = converted;
       }
+      const rawCoverPolicy = String(fd.get('default_cover_policy') || '').trim();
+      if (rawCoverPolicy === 'local_first' || rawCoverPolicy === 'metadata_first') {
+        payload.default_cover_policy = rawCoverPolicy;
+      } else {
+        payload.default_cover_policy = 'metadata_first';
+      }
       ['volume_index_prefetch_enabled']
         .forEach((k) => { payload[k] = e.target.elements[k].checked ? 'true' : 'false'; });
+      const offloadEl = e.target.elements && e.target.elements.eink_server_offload_enabled;
+      payload.eink_server_offload_enabled = offloadEl ? (offloadEl.checked ? 'true' : 'false') : 'true';
       try {
         await api('/admin/api/settings', { method: 'PUT', body: payload });
         state.taxonomies.loaded = false;
+        if (typeof bumpCoverVersion === 'function') bumpCoverVersion();
         toast('系统设置已保存');
         void refreshSettings();
       } catch (err) { toast(err.message, 'error'); }

@@ -107,10 +107,24 @@ func (s *Store) CreateUnionLibrary(
 	enabled bool,
 	memberLibraryIDs []string,
 ) (Library, UnionRefreshStats, error) {
+	return s.CreateUnionLibraryWithCoverPolicy(ctx, name, enabled, memberLibraryIDs, "")
+}
+
+func (s *Store) CreateUnionLibraryWithCoverPolicy(
+	ctx context.Context,
+	name string,
+	enabled bool,
+	memberLibraryIDs []string,
+	coverPolicy string,
+) (Library, UnionRefreshStats, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return Library{}, UnionRefreshStats{}, errors.New("union library name is required")
 	}
+	if !IsValidLibraryCoverPolicy(coverPolicy) {
+		return Library{}, UnionRefreshStats{}, ErrInvalidCoverPolicy
+	}
+	coverPolicy = NormalizeLibraryCoverPolicy(coverPolicy)
 	hexPart, err := randomHexID(8)
 	if err != nil {
 		return Library{}, UnionRefreshStats{}, err
@@ -135,9 +149,9 @@ func (s *Store) CreateUnionLibrary(
 
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO libraries(
- id,short_id,name,provider_type,root_cid,webdav_account_id,root_path,enabled,one_shot,oneshots_directory,created_at,updated_at,union_book_metadata_initialized
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)`,
-			unionID, unionID, name, ProviderUnion, locator, "", "", enabled, oneShot, oneshotsDir, now, now); err != nil {
+ id,short_id,name,provider_type,root_cid,webdav_account_id,root_path,enabled,one_shot,oneshots_directory,cover_policy,created_at,updated_at,union_book_metadata_initialized
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1)`,
+			unionID, unionID, name, ProviderUnion, locator, "", "", enabled, oneShot, oneshotsDir, coverPolicy, now, now); err != nil {
 			return UnionRefreshStats{}, err
 		}
 		if err := replaceUnionMembers(ctx, tx, unionID, members, now); err != nil {
@@ -176,6 +190,14 @@ func (s *Store) UpdateUnionLibrary(
 // outside the config write lock only when members or One-Shot grouping changed.
 func (s *Store) UpdateUnionLibraryWithOneShot(ctx context.Context, unionID string, name *string, enabled *bool, memberIDs []string,
 	oneShot *bool, directory *string) (Library, UnionRefreshStats, RegroupResult, error) {
+	return s.UpdateUnionLibraryWithCoverPolicy(ctx, unionID, name, enabled, memberIDs, oneShot, directory, nil)
+}
+
+// UpdateUnionLibraryWithCoverPolicy saves union configuration (including optional coverPolicy
+// and any member One-Shot regrouping) in a short transaction, then runs chunked union refresh
+// outside the config write lock only when members or One-Shot grouping changed.
+func (s *Store) UpdateUnionLibraryWithCoverPolicy(ctx context.Context, unionID string, name *string, enabled *bool, memberIDs []string,
+	oneShot *bool, directory, coverPolicy *string) (Library, UnionRefreshStats, RegroupResult, error) {
 	var (
 		stats     UnionRefreshStats
 		result    RegroupResult
@@ -205,6 +227,12 @@ func (s *Store) UpdateUnionLibraryWithOneShot(ctx context.Context, unionID strin
 		}
 		if enabled != nil {
 			lib.Enabled = *enabled
+		}
+		if coverPolicy != nil {
+			if !IsValidLibraryCoverPolicy(*coverPolicy) {
+				return ErrInvalidCoverPolicy
+			}
+			lib.CoverPolicy = NormalizeLibraryCoverPolicy(*coverPolicy)
 		}
 
 		oldIDs := make([]string, 0, len(lib.UnionLayers))
@@ -250,8 +278,8 @@ func (s *Store) UpdateUnionLibraryWithOneShot(ctx context.Context, unionID strin
 
 		now := nowText()
 		if _, err := tx.ExecContext(ctx, `
-UPDATE libraries SET name=?,enabled=?,one_shot=?,oneshots_directory=?,updated_at=? WHERE id=?`,
-			lib.Name, lib.Enabled, lib.OneShot, lib.OneshotsDirectory, now, unionID); err != nil {
+UPDATE libraries SET name=?,enabled=?,one_shot=?,oneshots_directory=?,cover_policy=?,updated_at=? WHERE id=?`,
+			lib.Name, lib.Enabled, lib.OneShot, lib.OneshotsDirectory, lib.CoverPolicy, now, unionID); err != nil {
 			return err
 		}
 		if membersChanged {

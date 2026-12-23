@@ -93,6 +93,7 @@ nav a {
 #search { display: -webkit-flex; display: flex; -webkit-flex: 0 1 175px; flex: 0 1 175px; min-width: 0; margin: 0 4px 0 auto; padding-left: 4px; }
 #search-input { -webkit-flex: 1 1 0; flex: 1 1 0; width: 0; }
 #search button { -webkit-flex-shrink: 0; flex-shrink: 0; border-left: 0; padding: 4px; }
+#theme-toggle { -webkit-flex-shrink: 0; flex-shrink: 0; margin-right: 4px; padding: 4px; }
 #standard { -webkit-flex-shrink: 0; flex-shrink: 0; padding: 4px; }
 #series-meta { margin: 0 8px; font-size: 14px; }
 
@@ -254,9 +255,73 @@ nav a {
   #page-number { width: 3.5em; }
 }
 @media (max-width: 390px) {
-  #search { -webkit-flex-basis: 130px; flex-basis: 130px; }
+  #search { -webkit-flex-basis: 110px; flex-basis: 110px; }
 }
 @media (max-height: 370px) {
   nav { height: 36px; }
   #pager button, #pager input { height: 30px; }
+}
+
+html.eink-night,
+html.eink-night body {
+  background: #000000;
+  color: #FFFFFF;
+}
+html.eink-night a,
+html.eink-night button,
+html.eink-night input,
+html.eink-night select {
+  color: #FFFFFF;
+  background: #000000;
+  border-color: #FFFFFF;
+}
+html.eink-night button:disabled {
+  color: #FFFFFF;
+  border-color: #FFFFFF;
+}
+html.eink-night input::placeholder {
+  color: #FFFFFF;
+}
+html.eink-night a:focus,
+html.eink-night button:focus,
+html.eink-night input:focus,
+html.eink-night select:focus {
+  outline-color: #FFFFFF;
+}
+html.eink-night a[aria-current] {
+  color: #000000;
+  background: #FFFFFF;
+}
+html.eink-night a[aria-current]:focus {
+  outline-color: #000000;
+}
+html.eink-night nav,
+html.eink-night #view-bar,
+html.eink-night #pager,
+html.eink-night #merge-label,
+html.eink-night .dialog {
+  border-color: #FFFFFF;
+}
+html.eink-night #merge:checked {
+  background: #FFFFFF;
+}
+html.eink-night .tile {
+  background: #000000;
+  color: #FFFFFF;
+}
+html.eink-night .tile-cover.cover-empty {
+  background: #000000;
+  border-color: #FFFFFF;
+}
+html.eink-night .tile-cover img {
+  border-color: #FFFFFF;
+}
+html.eink-night .tile-status-epub {
+  background: #FFFFFF;
+  color: #000000;
+}
+html.eink-night #modal,
+html.eink-night .dialog {
+  background: #000000;
+  color: #FFFFFF;
 }

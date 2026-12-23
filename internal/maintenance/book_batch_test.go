@@ -650,3 +650,97 @@ func TestBatchPDFPageOneCoversAndComicInfoAccounting(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchBookCoversIncludeMatchedAndLocalFirstPolicy(t *testing.T) {
+	t.Run("includeMatched_and_extractPage1_allow_matched_volumes_even_under_metadata_first", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts JobOptions
+		}{
+			{"fallbackPage1_plus_includeMatched", JobOptions{FallbackPage1: true, IncludeMatched: true}},
+			{"extractPage1_only", JobOptions{ExtractPage1: true}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				store, thumbs, manager, _ := bookBatchFixture(t)
+				ctx := t.Context()
+				if _, err := store.DB().ExecContext(ctx,
+					`INSERT INTO book_metadata(book_id,bgm_subject_id,ext_cover_url) VALUES('book-1',41,'https://covers.example.test/ext.jpg')`,
+				); err != nil {
+					t.Fatal(err)
+				}
+				var revBefore int64
+				if err := store.DB().QueryRowContext(ctx, `SELECT catalog FROM shelf_revision WHERE id=1`).Scan(&revBefore); err != nil {
+					t.Fatal(err)
+				}
+				run := startBookBatch(t, manager, OperationBatchBookCovers, TargetSeries, "series", tc.opts)
+				if run.GeneratedCount != 2 || run.SkippedCount != 0 {
+					t.Fatalf("%s run = %+v, want generated=2 skipped=0", tc.name, run)
+				}
+				for _, id := range []string{"book-1", "book-2"} {
+					b, err := store.BookByID(ctx, id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if ok, err := thumbs.HasBookThumbnail(ctx, b); err != nil || !ok {
+						t.Fatalf("%s expected cached page-1 thumbnail for %s: ok=%v err=%v", tc.name, id, ok, err)
+					}
+				}
+				var revAfter int64
+				if err := store.DB().QueryRowContext(ctx, `SELECT catalog FROM shelf_revision WHERE id=1`).Scan(&revAfter); err != nil {
+					t.Fatal(err)
+				}
+				if revAfter <= revBefore {
+					t.Fatalf("%s did not bump shelf_revision.catalog: %d -> %d", tc.name, revBefore, revAfter)
+				}
+			})
+		}
+	})
+
+	t.Run("local_first_fallbackPage1_extracts_matched_auto_books_and_protects_custom_and_explicit_bangumi", func(t *testing.T) {
+		store, thumbs, manager, _ := bookBatchFixture(t)
+		ctx := t.Context()
+		localPolicy := database.CoverPolicyLocalFirst
+		if _, _, err := store.UpdatePhysicalLibraryWithCoverPolicy(ctx, "library", nil, nil, nil, nil, &localPolicy); err != nil {
+			t.Fatal(err)
+		}
+		// book-1 has matched Bangumi cover with cover_source='auto' -> MUST be extracted under local_first!
+		// book-2 has Tier-1 custom cover -> MUST remain protected and skipped!
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO book_metadata(book_id,bgm_subject_id,cover_source) VALUES('book-1',41,'auto');
+INSERT INTO book_metadata(book_id,custom_cover_url,cover_source) VALUES('book-2','https://covers.example.test/custom.jpg','auto');`); err != nil {
+			t.Fatal(err)
+		}
+		var bgmPNG bytes.Buffer
+		if err := png.Encode(&bgmPNG, image.NewRGBA(image.Rect(0, 0, 29, 39))); err != nil {
+			t.Fatal(err)
+		}
+		thumbs.SetPublicBangumiCoverFetcher(func(context.Context, string, int64) ([]byte, error) { return bgmPNG.Bytes(), nil })
+		thumbs.SetBangumiCoverFetcher(func(context.Context, string, int64) ([]byte, error) { return bgmPNG.Bytes(), nil })
+
+		// Before extraction, local_first falls back to Bangumi (29x39) for book-1.
+		before, ok, err := thumbs.GetBookCover(ctx, "book-1")
+		if err != nil || !ok {
+			t.Fatalf("GetBookCover before extraction: ok=%v err=%v", ok, err)
+		}
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(before.Bytes)); err != nil || cfg.Width != 29 || cfg.Height != 39 {
+			t.Fatalf("before extraction size=%dx%d err=%v, want 29x39", cfg.Width, cfg.Height, err)
+		}
+
+		run := startBookBatch(t, manager, OperationBatchBookCovers, TargetSeries, "series", JobOptions{FallbackPage1: true})
+		if run.GeneratedCount != 1 || run.SkippedCount != 1 {
+			t.Fatalf("local_first FallbackPage1 run = %+v, want generated=1 skipped=1", run)
+		}
+		// After extraction, book-1 immediately serves local page-1 (64x80 from fixture)!
+		after, ok, err := thumbs.GetBookCover(ctx, "book-1")
+		if err != nil || !ok {
+			t.Fatalf("GetBookCover after extraction: ok=%v err=%v", ok, err)
+		}
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(after.Bytes)); err != nil || cfg.Width != 64 || cfg.Height != 80 {
+			t.Fatalf("after extraction size=%dx%d err=%v, want 64x80 (local page-1)", cfg.Width, cfg.Height, err)
+		}
+		var book2Indexed int
+		if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM zip_indexes WHERE book_id='book-2'`).Scan(&book2Indexed); err != nil || book2Indexed != 0 {
+			t.Fatalf("book-2 with custom cover was unexpectedly unpacked: %d (err=%v)", book2Indexed, err)
+		}
+	})
+}

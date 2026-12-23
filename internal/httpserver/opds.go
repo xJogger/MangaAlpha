@@ -454,21 +454,35 @@ func (s *Server) serveOPDSPageImage(w http.ResponseWriter, r *http.Request, book
 		return
 	}
 
-	data, mimeType, lowBandwidth := page.Data, page.Entry.MimeType, false
-	if s.useLowBandwidth(r) {
-		if resized := s.lowBandwidthPage(r, book.ID, page1, data); resized != nil {
-			data, mimeType, lowBandwidth = resized, "image/jpeg", true
+	if isEinkOffloadRequest(r) {
+		outcome := s.einkOffloadPage(r, book.ID, page1, page.Data)
+		if outcome.canceled {
+			writeThumbnailCanceled(w, r, context.Canceled)
+			return
 		}
-	} else if r.URL.Query().Get("low_bw") != "0" {
-		if convert := strings.TrimSpace(r.URL.Query().Get("convert")); strings.EqualFold(convert, "jpeg") || strings.EqualFold(convert, "jpg") {
-			data, mimeType = convertImageToJPEG(r.Context(), data, mimeType)
+		if writeThumbnailCanceled(w, r, nil) {
+			return
 		}
-	}
-	if writeThumbnailCanceled(w, r, nil) {
-		return
-	}
-	if err := writePageImage(w, data, mimeType, lowBandwidth); err != nil {
-		return
+		if err := s.writeEinkOffloadPageResponse(w, r, page.Data, page.Entry.MimeType, outcome); err != nil {
+			return
+		}
+	} else {
+		data, mimeType, lowBandwidth := page.Data, page.Entry.MimeType, false
+		if s.useLowBandwidth(r) {
+			if resized := s.lowBandwidthPage(r, book.ID, page1, data); resized != nil {
+				data, mimeType, lowBandwidth = resized, "image/jpeg", true
+			}
+		} else if r.URL.Query().Get("low_bw") != "0" {
+			if convert := strings.TrimSpace(r.URL.Query().Get("convert")); strings.EqualFold(convert, "jpeg") || strings.EqualFold(convert, "jpg") {
+				data, mimeType = convertImageToJPEG(r.Context(), data, mimeType)
+			}
+		}
+		if writeThumbnailCanceled(w, r, nil) {
+			return
+		}
+		if err := writePageImage(w, data, mimeType, lowBandwidth); err != nil {
+			return
+		}
 	}
 
 	s.thumbs.MaybeGenerate(book, page1, page.Data)

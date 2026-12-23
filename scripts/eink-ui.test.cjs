@@ -44,6 +44,7 @@ function shell(url, {
   bridge,
   agent = '',
   savedMerge = '0',
+  savedTheme = null,
   coverVer = '1700000000000',
   readyState,
   computedStyle,
@@ -91,6 +92,9 @@ function shell(url, {
   const timers = new Map();
   const stored = [];
   const localMap = new Map([['fk115_merge_bangumi', savedMerge]]);
+  if (savedTheme !== null && savedTheme !== undefined) {
+    localMap.set('fk115_eink_theme', String(savedTheme));
+  }
   if (coverVer !== null && coverVer !== undefined) {
     localMap.set('fk115_cover_ver_reader/1', String(coverVer));
   }
@@ -138,7 +142,9 @@ function shell(url, {
       }
     };
   }
+  const documentElement = new Element('html');
   const document = {
+    documentElement,
     body, getElementById: (id) => elements[id],
     createElement: (tag) => new Element(tag),
     createDocumentFragment: () => new Element('fragment'), addEventListener() {},
@@ -750,4 +756,63 @@ test('e-ink emits direct /reader/series/:sid/book/:bid links when seriesId is pr
   assert.equal(typeof directCard.onclick, 'function');
   assert.equal(fallbackCard.href, '/reader/book/legacy-book-only?page=3');
   assert.equal(typeof fallbackCard.onclick, 'function');
+});
+
+test('e-ink day/night toggle uses pure B&W classes, persists to localStorage, and injects early head bootstrap', () => {
+  // Early anti-flash inline script in eink.html head before stylesheet
+  assert.match(html, /fk115_eink_theme/);
+  assert.match(html, /id="theme-toggle"/);
+  assert.match(css, /html\.eink-night,\s*html\.eink-night body\s*\{[^}]*background:\s*#000000;[^}]*color:\s*#FFFFFF;/);
+  assert.doesNotMatch(css, /filter\s*:/);
+
+  // Default day mode writes nothing to localStorage on boot
+  const dayView = shell('/eink');
+  assert.equal(dayView.document.documentElement.getAttribute('data-eink-theme'), 'day');
+  assert.equal(dayView.document.documentElement.className || '', '');
+  assert.equal(dayView.elements['theme-toggle'].textContent, '夜间');
+  assert.equal(dayView.elements['theme-toggle'].getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(dayView.stored, []);
+
+  // Toggle to night mode
+  dayView.elements['theme-toggle'].onclick();
+  assert.equal(dayView.document.documentElement.getAttribute('data-eink-theme'), 'night');
+  assert.equal(dayView.document.documentElement.className, 'eink-night');
+  assert.equal(dayView.elements['theme-toggle'].textContent, '日间');
+  assert.equal(dayView.elements['theme-toggle'].getAttribute('aria-pressed'), 'true');
+  assert.equal(dayView.localMap.get('fk115_eink_theme'), 'night');
+
+  // Toggle back to day mode
+  dayView.elements['theme-toggle'].onclick();
+  assert.equal(dayView.document.documentElement.getAttribute('data-eink-theme'), 'day');
+  assert.equal(dayView.document.documentElement.className, '');
+  assert.equal(dayView.elements['theme-toggle'].textContent, '夜间');
+  assert.equal(dayView.elements['theme-toggle'].getAttribute('aria-pressed'), 'false');
+  assert.equal(dayView.localMap.get('fk115_eink_theme'), 'day');
+
+  // Cold boot with saved night preference applies night mode immediately
+  const nightView = shell('/eink', { savedTheme: 'night' });
+  assert.equal(nightView.document.documentElement.getAttribute('data-eink-theme'), 'night');
+  assert.equal(nightView.document.documentElement.className, 'eink-night');
+  assert.equal(nightView.elements['theme-toggle'].textContent, '日间');
+  assert.equal(nightView.elements['theme-toggle'].getAttribute('aria-pressed'), 'true');
+});
+
+test('e-ink bumps fk115_cover_ver_<uid> when X-FK115-Catalog-Revision increments across responses', () => {
+  const view = shell('/eink', { coverVer: '1700000000000' });
+  // Initial baseline revision 10 records rev without unnecessary bump
+  view.list.respond({ totalElements: 1, content: [series] }, 200, { 'X-FK115-Catalog-Revision': '10' });
+  assert.equal(view.localMap.get('fk115_catalog_rev_reader/1'), '10');
+  assert.equal(view.localMap.get('fk115_cover_ver_reader/1'), '1700000000000');
+
+  // Next request with incremented revision 11 bumps cover version
+  view.elements.next.onclick();
+  // Trigger a fresh load with revision 11 by changing page via jump
+  view.elements['page-number'].value = '1';
+  // Simulate a response with catalogRevision 11 on a fresh shell that already recorded baseline 10
+  const second = shell('/eink', { coverVer: '1700000000000' });
+  second.localMap.set('fk115_catalog_rev_reader/1', '10');
+  second.list.respond({ totalElements: 1, content: [series], catalogRevision: 11 }, 200);
+  const bumped = Number(second.localMap.get('fk115_cover_ver_reader/1'));
+  assert.ok(bumped > 1700000000000, 'incremented catalogRevision must bump e-ink cover version');
+  assert.equal(second.localMap.get('fk115_catalog_rev_reader/1'), '11');
 });

@@ -1929,7 +1929,8 @@
     const runAction = async (lib, act) => {
       if (!lib || typeof createLibraryActionController !== 'function') return;
       try {
-        if (act === 'sweep' || act === 'edit') {
+        const needsFullUnionCover = act === 'cover' && lib.providerType === 'union' && !(Array.isArray(lib.unionLayers) && lib.unionLayers.length > 0);
+        if (act === 'sweep' || act === 'edit' || needsFullUnionCover) {
           const { ctl, adminLib } = await loadFullController(lib.id);
           if (typeof isStillCurrent === 'function' && !isStillCurrent()) return;
           if (!adminLib) {
@@ -1938,6 +1939,8 @@
           }
           if (act === 'sweep') {
             await ctl.triggerSweepForLibraries([adminLib]);
+          } else if (act === 'cover') {
+            ctl.openCoverModal(adminLib);
           } else if (adminLib.providerType === 'union') {
             ctl.openEditUnionModal(adminLib);
           } else {

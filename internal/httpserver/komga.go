@@ -1124,14 +1124,28 @@ func (s *Server) serveKomgaPageImage(w http.ResponseWriter, r *http.Request, raw
 		s.archiveErrorForBook(w, book.PublicID(), err)
 		return
 	}
-	data, mimeType, lowBandwidth := page.Data, page.Entry.MimeType, false
-	if !raw && s.useLowBandwidth(r) {
-		if resized := s.lowBandwidthPage(r, book.ID, pageNumber, data); resized != nil {
-			data, mimeType, lowBandwidth = resized, "image/jpeg", true
+	if !raw && isEinkOffloadRequest(r) {
+		outcome := s.einkOffloadPage(r, book.ID, pageNumber, page.Data)
+		if outcome.canceled {
+			writeThumbnailCanceled(w, r, context.Canceled)
+			return
 		}
-	}
-	if err := s.writeKomgaPageImage(w, r, raw, data, mimeType, lowBandwidth); err != nil {
-		return
+		if writeThumbnailCanceled(w, r, nil) {
+			return
+		}
+		if err := s.writeEinkOffloadPageResponse(w, r, page.Data, page.Entry.MimeType, outcome); err != nil {
+			return
+		}
+	} else {
+		data, mimeType, lowBandwidth := page.Data, page.Entry.MimeType, false
+		if !raw && s.useLowBandwidth(r) {
+			if resized := s.lowBandwidthPage(r, book.ID, pageNumber, data); resized != nil {
+				data, mimeType, lowBandwidth = resized, "image/jpeg", true
+			}
+		}
+		if err := s.writeKomgaPageImage(w, r, raw, data, mimeType, lowBandwidth); err != nil {
+			return
+		}
 	}
 	s.thumbs.MaybeGenerate(book, pageNumber, page.Data)
 	if isExplicitPagePrefetch(r) {

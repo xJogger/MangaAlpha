@@ -20,9 +20,10 @@ const (
 )
 
 type JobOptions struct {
-	FallbackPage1 bool `json:"fallbackPage1"`
-	ExtractPage1  bool `json:"extractPage1"`
-	Force         bool `json:"force"`
+	FallbackPage1  bool `json:"fallbackPage1"`
+	ExtractPage1   bool `json:"extractPage1"`
+	IncludeMatched bool `json:"includeMatched"`
+	Force          bool `json:"force"`
 }
 
 // StartJob accepts legacy maintenance operations and the explicit volume batches.
@@ -80,12 +81,15 @@ func (m *Manager) executeBookBatch(ctx context.Context, run *Run, options JobOpt
 	ctx = database.WithUserScope(ctx, database.UserScope{
 		UserID: database.PrimaryAdminUserID, IsAdmin: true, AllowNSFW: true, ShowNSFW: true,
 	})
-	var err error
+	var (
+		err              error
+		pageOneGenerated bool
+	)
 	if run.TargetType == TargetSeries {
-		err = m.batchSeries(ctx, run, run.SeriesID, options)
+		err = m.batchSeries(ctx, run, run.SeriesID, options, &pageOneGenerated)
 	} else if _, err = m.batchLibrary(ctx, run.TargetID); err == nil {
 		err = m.eachLibrarySeries(ctx, run.TargetID, func(id string) error {
-			err := m.batchSeries(ctx, run, id, options)
+			err := m.batchSeries(ctx, run, id, options, &pageOneGenerated)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil // The series was removed after the cursor page was read.
 			}
@@ -101,21 +105,28 @@ func (m *Manager) executeBookBatch(ctx context.Context, run *Run, options JobOpt
 	default:
 		m.finishWithCounts(*run)
 	}
+	if pageOneGenerated && run.Operation == OperationBatchComicInfo {
+		_ = database.RetryOnBusyDefault(context.Background(), func() error {
+			return m.store.BumpCatalogRevision(context.Background())
+		})
+	}
 }
 
-func (m *Manager) batchSeries(ctx context.Context, run *Run, seriesID string, options JobOptions) error {
+func (m *Manager) batchSeries(ctx context.Context, run *Run, seriesID string, options JobOptions, pageOneGenerated *bool) error {
 	series, err := m.store.SeriesByID(ctx, seriesID)
 	if err != nil {
 		return err
 	}
+	pageOneMode := run.Operation == OperationBatchBookCovers &&
+		(options.FallbackPage1 || options.ExtractPage1 || options.IncludeMatched)
 	var matches map[string]thumbnail.VolumeMatchResult
 	var matchErr error
-	if run.Operation == OperationBatchBookCovers && !options.FallbackPage1 {
+	if run.Operation == OperationBatchBookCovers && !pageOneMode {
 		matches, matchErr = m.matchSeriesVolumes(ctx, series)
 	}
 	return m.eachBookPage(ctx, series, func(books []database.Book) error {
 		var metas map[string]database.BookMetadata
-		if run.Operation == OperationBatchBookCovers && !options.FallbackPage1 {
+		if run.Operation == OperationBatchBookCovers && !pageOneMode {
 			metas, err = m.bookMetadataPage(ctx, books)
 			if err != nil {
 				return err
@@ -131,10 +142,15 @@ func (m *Manager) batchSeries(ctx context.Context, run *Run, seriesID string, op
 			run.CurrentItem = book.Name
 			switch run.Operation {
 			case OperationBatchBookCovers:
-				if options.FallbackPage1 {
-					var hasCover bool
-					hasCover, err = m.thumbs.HasBookMetadataCover(ctx, book)
-					if err == nil && !hasCover {
+				if pageOneMode {
+					if !options.IncludeMatched && !options.ExtractPage1 {
+						var hasCover bool
+						hasCover, err = m.thumbs.HasBookMetadataCover(ctx, book)
+						if err == nil && hasCover {
+							break
+						}
+					}
+					if err == nil {
 						generated, err = m.batchPageOne(ctx, book, options.Force)
 					}
 					break
@@ -147,7 +163,11 @@ func (m *Manager) batchSeries(ctx context.Context, run *Run, seriesID string, op
 				}
 				generated, err = m.batchBookCover(ctx, book, meta, candidate, matchErr, options)
 			case OperationBatchComicInfo:
-				generated, err = m.batchBookComicInfo(ctx, book, options)
+				var coverGen bool
+				generated, coverGen, err = m.batchBookComicInfo(ctx, book, options)
+				if coverGen && pageOneGenerated != nil {
+					*pageOneGenerated = true
+				}
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -217,34 +237,36 @@ func (m *Manager) batchBookCover(ctx context.Context, book database.Book, meta d
 	return false, matchErr
 }
 
-func (m *Manager) batchBookComicInfo(ctx context.Context, book database.Book, options JobOptions) (bool, error) {
+func (m *Manager) batchBookComicInfo(ctx context.Context, book database.Book, options JobOptions) (bool, bool, error) {
 	status, parsed, err := m.archive.ExtractBookComicInfoWithOptions(ctx, book, options.Force)
 	if err != nil {
-		return parsed, err
+		return parsed, false, err
 	}
 	if !options.ExtractPage1 || status == archive.ComicInfoSkippedSolid ||
 		status == archive.ComicInfoSkippedEncrypted {
-		return parsed, nil
+		return parsed, false, nil
 	}
 	isUnsupported := status == archive.ComicInfoSkippedUnsupported
 	if isUnsupported && !archive.IsPDF(book.Name) {
-		return parsed, nil
+		return parsed, false, nil
 	}
-	hasCover, cErr := m.thumbs.HasBookMetadataCover(ctx, book)
-	if cErr != nil {
-		return parsed, cErr
-	}
-	if hasCover {
-		return parsed, nil
+	if !options.IncludeMatched {
+		hasCover, cErr := m.thumbs.HasBookMetadataCover(ctx, book)
+		if cErr != nil {
+			return parsed, false, cErr
+		}
+		if hasCover {
+			return parsed, false, nil
+		}
 	}
 	if isUnsupported {
 		// The cover is optional even when ComicInfo is unsupported. Keep
 		// the ComicInfo result counted as skipped after a successful cover.
-		_, err = m.batchPageOne(ctx, book, false)
-		return parsed, err
+		coverGen, err := m.batchPageOne(ctx, book, false)
+		return parsed, coverGen, err
 	}
 	generated, pageErr := m.batchPageOne(ctx, book, false)
-	return parsed || generated, pageErr
+	return parsed || generated, generated, pageErr
 }
 
 func (m *Manager) batchPageOne(ctx context.Context, book database.Book, force bool) (bool, error) {

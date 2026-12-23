@@ -1596,6 +1596,7 @@
     const prevIsAdmin = isAdminAuth(prevAuthObj);
     const prevAllowNsfw = Boolean(prevAuthObj.allowNsfw);
     const prevShowNsfw = Boolean(prevAuthObj.showNsfw);
+    const prevCoverVer = state.coverVer || 0;
     const returnHint = prevUid ? consumeWebReaderReturnHint(prevUid) : null;
     state.authCheckedAt = 0;
     if (!prevAuthObj.authenticated) {
@@ -1640,7 +1641,11 @@
     const routeUncovered = typeof location !== 'undefined' && typeof location?.pathname === 'string' && !isReaderReturnCoveredPath(location.pathname);
     state.auth = st;
     state.authCheckedAt = Date.now();
-    if (permChanged || routeUncovered) {
+    const catalogBumped = Boolean(
+      (typeof syncCatalogRevision === 'function' && syncCatalogRevision(st)) ||
+      (state.coverVer || 0) !== prevCoverVer,
+    );
+    if (permChanged || routeUncovered || catalogBumped) {
       if (permChanged && typeof bumpCoverVersion === 'function') bumpCoverVersion();
       clearProtectedDom();
       if (typeof replayPendingProgressQueue === 'function') void replayPendingProgressQueue();
@@ -1672,6 +1677,7 @@
     const prevIsAdmin = isAdminAuth(prevAuthObj);
     const prevAllowNsfw = Boolean(prevAuthObj.allowNsfw);
     const prevShowNsfw = Boolean(prevAuthObj.showNsfw);
+    const prevCoverVer = state.coverVer || 0;
     const runCheck = (async () => {
       let st;
       try {
@@ -1701,6 +1707,14 @@
       }
       state.auth = st;
       state.authCheckedAt = Date.now();
+      const catalogBumped = Boolean(
+        (typeof syncCatalogRevision === 'function' && syncCatalogRevision(st)) ||
+        (state.coverVer || 0) !== prevCoverVer,
+      );
+      if (catalogBumped) {
+        await route({ reuseAuth: true });
+        return;
+      }
     })();
     visibilityAuthCheckInFlight = runCheck;
     try {
@@ -1900,6 +1914,7 @@
       } else {
         loadCoverVersion();
       }
+      if (typeof syncCatalogRevision === 'function') syncCatalogRevision(state.auth);
     }
     if (nextUserId !== prevUserId || prevAuthenticated !== Boolean(state.auth.authenticated)) {
       if (document.getElementById('modal-root')?.firstElementChild) closeModal();

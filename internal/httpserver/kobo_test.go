@@ -3114,3 +3114,79 @@ func TestKoboDeleteEntitlementAntiZombieAndBatchLimit500(t *testing.T) {
 		t.Fatalf("500-item DELETE should succeed and record deduplicated item, got %d rows", dismissedCount)
 	}
 }
+
+func TestKoboHTTPDeviceDescreenAndDitherMode(t *testing.T) {
+	t.Parallel()
+	f := newKoboHTTPFixture(t)
+	owner := "fixture-owner"
+
+	// 1. Defaults when omitted: descreen=0, ditherMode="none".
+	defResp := koboTestDecode[map[string]any](t, f.jsonRequest(http.MethodPost, "/admin/api/me/kobo/devices", owner, map[string]any{
+		"name": "Default Kobo",
+	}, http.StatusCreated))
+	if defResp["descreen"] != float64(0) || defResp["ditherMode"] != "none" {
+		t.Fatalf("default create DTO = (descreen=%v, ditherMode=%v), want (0, \"none\")", defResp["descreen"], defResp["ditherMode"])
+	}
+
+	// 2. Create with explicit descreen + ditherMode persists into DB and DTO.
+	created := koboTestDecode[map[string]any](t, f.jsonRequest(http.MethodPost, "/admin/api/me/kobo/devices", owner, map[string]any{
+		"name":       "Libra Crisp",
+		"modelId":    "kobo_libra_2",
+		"descreen":   40,
+		"ditherMode": "floyd16",
+	}, http.StatusCreated))
+	devID := created["id"].(string)
+	if created["descreen"] != float64(40) || created["ditherMode"] != "floyd16" {
+		t.Fatalf("explicit create DTO = (descreen=%v, ditherMode=%v), want (40, \"floyd16\")", created["descreen"], created["ditherMode"])
+	}
+
+	// Verify GET /admin/api/me/kobo/devices returns persisted descreen & ditherMode.
+	listResp := koboTestDecode[struct {
+		Devices []map[string]any `json:"devices"`
+	}](t, f.jsonRequest(http.MethodGet, "/admin/api/me/kobo/devices", owner, nil, http.StatusOK))
+	found := false
+	for _, d := range listResp.Devices {
+		if d["id"] == devID {
+			found = true
+			if d["descreen"] != float64(40) || d["ditherMode"] != "floyd16" {
+				t.Fatalf("list DTO = (descreen=%v, ditherMode=%v), want (40, \"floyd16\")", d["descreen"], d["ditherMode"])
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("created device %q missing from list", devID)
+	}
+
+	// 3. PATCH updates descreen & ditherMode (including bayer16 and "" -> "none" normalization).
+	patched := koboTestDecode[map[string]any](t, f.jsonRequest(http.MethodPatch, "/admin/api/me/kobo/devices/"+devID, owner, map[string]any{
+		"descreen":   100,
+		"ditherMode": "bayer16",
+	}, http.StatusOK))
+	if patched["descreen"] != float64(100) || patched["ditherMode"] != "bayer16" {
+		t.Fatalf("patch bayer16 DTO = (descreen=%v, ditherMode=%v), want (100, \"bayer16\")", patched["descreen"], patched["ditherMode"])
+	}
+
+	patchedEmpty := koboTestDecode[map[string]any](t, f.jsonRequest(http.MethodPatch, "/admin/api/me/kobo/devices/"+devID, owner, map[string]any{
+		"descreen":   0,
+		"ditherMode": "",
+	}, http.StatusOK))
+	if patchedEmpty["descreen"] != float64(0) || patchedEmpty["ditherMode"] != "none" {
+		t.Fatalf("patch empty ditherMode DTO = (descreen=%v, ditherMode=%v), want (0, \"none\")", patchedEmpty["descreen"], patchedEmpty["ditherMode"])
+	}
+
+	// 4. Invalid descreen (<0 or >100) and unsupported ditherMode return 400 INVALID_KOBO_DEVICE on POST and PATCH.
+	for _, bad := range []map[string]any{
+		{"name": "Bad Low", "descreen": -1},
+		{"name": "Bad High", "descreen": 101},
+		{"name": "Bad Dither", "ditherMode": "atkinson"},
+	} {
+		wPost := f.jsonRequest(http.MethodPost, "/admin/api/me/kobo/devices", owner, bad, http.StatusBadRequest)
+		if !strings.Contains(wPost.Body.String(), "INVALID_KOBO_DEVICE") {
+			t.Fatalf("POST invalid %v body=%s, want INVALID_KOBO_DEVICE", bad, wPost.Body.String())
+		}
+		wPatch := f.jsonRequest(http.MethodPatch, "/admin/api/me/kobo/devices/"+devID, owner, bad, http.StatusBadRequest)
+		if !strings.Contains(wPatch.Body.String(), "INVALID_KOBO_DEVICE") {
+			t.Fatalf("PATCH invalid %v body=%s, want INVALID_KOBO_DEVICE", bad, wPatch.Body.String())
+		}
+	}
+}

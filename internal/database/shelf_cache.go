@@ -198,7 +198,7 @@ func createShelfRevisions(db *sql.DB) error {
 	targets := []struct {
 		table, revision, update, condition string
 	}{
-		{"libraries", "catalog", " OF enabled,name,provider_type,one_shot", ""},
+		{"libraries", "catalog", " OF " + shelfLibraryColumns, ""},
 		{"union_layers", "catalog", "", ""},
 		{"series", "catalog", " OF " + shelfSeriesColumns, ""},
 		{"books", "catalog", " OF " + shelfBookUpdateTriggerColumns, ""},
@@ -251,6 +251,7 @@ func createShelfRevisions(db *sql.DB) error {
 	return mtx.Commit()
 }
 
+const shelfLibraryColumns = "enabled,name,provider_type,one_shot,cover_policy"
 const shelfSeriesColumns = "library_id,cid,name,relative_path,one_shot,one_shot_override," +
 	"file_modified_at,books_count,latest_book_modified_at,latest_book_created_at," +
 	"ingest_batch_at,latest_book_content_updated_at,sort_modified_at,sort_created_at,created_at,updated_at"
@@ -273,6 +274,10 @@ const shelfBookMetadataDefaults = "('','','[]','[]',0,0)"
 
 func shelfProjectionCondition(table, op string) string {
 	switch table {
+	case "libraries":
+		if op == "UPDATE" {
+			return " AND " + metadataTupleDiff("OLD", "NEW", shelfLibraryColumns)
+		}
 	case "series":
 		if op == "UPDATE" {
 			return " AND " + metadataTupleDiff("OLD", "NEW", shelfSeriesColumns)

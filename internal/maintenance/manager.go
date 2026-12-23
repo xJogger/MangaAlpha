@@ -627,12 +627,18 @@ func (m *Manager) finishWithCounts(run Run) {
 func (m *Manager) finish(run Run, status string) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	errorsJSON, _ := json.Marshal(run.Errors)
-	_, _ = m.store.DB().ExecContext(context.Background(), `
+	ctx := context.Background()
+	_, _ = m.store.DB().ExecContext(ctx, `
 UPDATE maintenance_runs SET status=CASE WHEN cancel_requested=1 THEN 'canceled' ELSE ? END,completed_at=?,total_items=?,processed_items=?,
  generated_count=?,skipped_count=?,failed_count=?,current_item=?,errors_json=?
 WHERE id=?`,
 		status, now, run.TotalItems, run.ProcessedItems, run.GeneratedCount,
 		run.SkippedCount, run.FailedCount, run.CurrentItem, string(errorsJSON), run.ID)
+	if run.GeneratedCount > 0 && (run.Operation == OperationSeriesThumbnail || run.Operation == OperationBatchBookCovers) {
+		_ = database.RetryOnBusyDefault(ctx, func() error {
+			return m.store.BumpCatalogRevision(ctx)
+		})
+	}
 }
 
 func (m *Manager) cancelRequested(ctx context.Context, runID string) bool {

@@ -78,6 +78,8 @@
   --radius: 12px;
   --radius-lg: 16px;
   --header-h: 60px;
+  --mobile-tabbar-h: 56px;
+  --mobile-tabbar-offset: 0px;
 }
 
 [data-theme="light"] {
@@ -5848,5 +5850,247 @@ html[data-card-size="compact"] .book-poster-actions .btn {
   }
   .tax-picker-search {
     font-size: 16px;
+  }
+}
+
+/* Mobile 5-Tab fixed navigation, booklist segmented switch & Kobo descreen slider */
+.mobile-tabbar {
+  display: none;
+}
+
+.mobile-search-btn {
+  display: none;
+}
+
+.org-booklist-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  margin-bottom: 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  gap: 2px;
+}
+
+.org-booklist-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 4px 16px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition: background 0.15s, color 0.15s;
+}
+
+.org-booklist-tab:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.org-booklist-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.org-booklist-tab.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.kobo-descreen-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.kobo-descreen-control input[type="range"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  accent-color: var(--accent);
+}
+
+.kobo-descreen-control input[type="number"] {
+  flex: 0 0 76px;
+  width: 76px;
+}
+
+@media (max-width: 767px) {
+  :root {
+    --mobile-tabbar-offset: calc(var(--mobile-tabbar-h) + env(safe-area-inset-bottom, 0px));
+  }
+
+  html.kb-typing {
+    --mobile-tabbar-offset: 0px;
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    height: auto;
+  }
+
+  .topbar-inner {
+    flex-wrap: wrap;
+    padding: 7px 10px;
+    gap: 6px 8px;
+  }
+
+  .brand {
+    font-size: 14.5px;
+    gap: 6px;
+  }
+
+  .brand-mark {
+    width: 26px;
+    height: 26px;
+  }
+
+  .topnav {
+    display: none;
+  }
+
+  .topbar-logout-btn {
+    display: none;
+  }
+
+  .mobile-search-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    min-width: 30px;
+    min-height: 28px;
+    padding: 0;
+    font-size: 14px;
+    line-height: 1;
+  }
+
+  .topbar-search {
+    display: none;
+    order: 4;
+    flex-basis: 100%;
+    width: 100%;
+    max-width: none;
+    margin-left: 0;
+  }
+
+  .topbar.mobile-search-open .topbar-search {
+    display: block;
+  }
+
+  .user-pill {
+    max-width: 82px;
+  }
+
+  .mobile-tabbar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 45;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    align-items: stretch;
+    min-height: var(--mobile-tabbar-h);
+    padding: 4px 4px calc(4px + env(safe-area-inset-bottom, 0px));
+    background: var(--bg-elevated-88);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-top: 1px solid var(--border);
+  }
+
+  html.kb-typing .mobile-tabbar {
+    display: none;
+  }
+
+  .mobile-tabbar-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-width: 0;
+    padding: 4px 2px;
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.2;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .mobile-tabbar-item:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .mobile-tabbar-item.active {
+    color: var(--accent);
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+
+  .mobile-tabbar-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+  }
+
+  .mobile-tabbar-icon svg {
+    width: 18px;
+    height: 18px;
+    display: block;
+  }
+
+  .mobile-tabbar-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
+  .page-shell {
+    padding-bottom: calc(48px + var(--mobile-tabbar-offset));
+  }
+
+  .site-footer {
+    padding-bottom: calc(14px + var(--mobile-tabbar-offset));
+  }
+
+  .toast-stack {
+    left: 12px;
+    right: 12px;
+    bottom: calc(14px + var(--mobile-tabbar-offset));
+    max-width: none;
+  }
+
+  .pagination {
+    padding-bottom: calc(8px + var(--mobile-tabbar-offset));
+  }
+
+  .series-books-batch-bar {
+    position: sticky;
+    bottom: var(--mobile-tabbar-offset);
+    z-index: 25;
+    box-shadow: var(--shadow);
+  }
+
+  .lib-batch-bar {
+    scroll-margin-bottom: var(--mobile-tabbar-offset);
+  }
+
+  .org-booklist-switch {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
   }
 }

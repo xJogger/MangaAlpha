@@ -119,6 +119,70 @@
     loadCoverVersion(true);
   }
 
+  function extractCatalogRevision(source) {
+    if (source === null || source === undefined || source === '') return null;
+    if (typeof source === 'number' || typeof source === 'string') {
+      const n = Number(String(source).trim());
+      return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+    }
+    if (typeof source !== 'object') return null;
+    const candidates = [
+      source.catalogRevision,
+      source.catalog_revision,
+      source.coverRevision,
+      source.shelfRevision && typeof source.shelfRevision === 'object' ? source.shelfRevision.catalog : undefined,
+      source.shelf_revision && typeof source.shelf_revision === 'object' ? source.shelf_revision.catalog : undefined,
+    ];
+    for (const raw of candidates) {
+      if (raw === null || raw === undefined || raw === '') continue;
+      const n = Number(String(raw).trim());
+      if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+    }
+    return null;
+  }
+
+  function syncCatalogRevision(source) {
+    const nextRev = extractCatalogRevision(source);
+    if (nextRev === null) return false;
+    const uid = currentUserId();
+    if (!uid) return false;
+    const storageKey = `fk115_catalog_rev_${uid}`;
+    let storedRev = null;
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw !== null && raw !== '') {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed >= 0) storedRev = Math.floor(parsed);
+      }
+    } catch (_) {}
+    const memRev = state.catalogRevUserId === uid && typeof state.catalogRev === 'number' && Number.isFinite(state.catalogRev)
+      ? state.catalogRev
+      : null;
+    let prevRev = null;
+    if (storedRev !== null && memRev !== null) prevRev = Math.max(storedRev, memRev);
+    else if (storedRev !== null) prevRev = storedRev;
+    else if (memRev !== null) prevRev = memRev;
+
+    if (prevRev === null) {
+      state.catalogRev = nextRev;
+      state.catalogRevUserId = uid;
+      try { localStorage.setItem(storageKey, String(nextRev)); } catch (_) {}
+      return false;
+    }
+    if (nextRev > prevRev) {
+      state.catalogRev = nextRev;
+      state.catalogRevUserId = uid;
+      try { localStorage.setItem(storageKey, String(nextRev)); } catch (_) {}
+      bumpCoverVersion();
+      return true;
+    }
+    if (state.catalogRevUserId !== uid || state.catalogRev !== prevRev) {
+      state.catalogRev = prevRev;
+      state.catalogRevUserId = uid;
+    }
+    return false;
+  }
+
   function coverThumbURL(type, id, version = state.coverVer) {
     const uid = currentUserId();
     const scope = uid ? `u=${encodeURIComponent(uid)}&` : '';
@@ -216,8 +280,35 @@
     if (typeof state === 'object' && state) state.bookCoverObserver = observer;
   }
 
-  function openBatchMaintModal({ operation, targetType, targetId, targetName, onStarted }) {
+  function openBatchMaintModal({ operation, targetType, targetId, targetName, library = null, unionSources = null, libByID = null, onStarted }) {
     const isCovers = operation === 'batch_book_covers';
+    const isRemoteProvider = (pt) => {
+      const norm = String(pt || '').trim().toLowerCase();
+      return norm === '115' || norm === 'webdav';
+    };
+    const isRemoteCoverTarget = (() => {
+      if (!isCovers || !library) return false;
+      const pt = String(library.providerType || '').trim().toLowerCase();
+      if (isRemoteProvider(pt)) return true;
+      if (pt === 'local') return false;
+      if (pt === 'union') {
+        const layers = Array.isArray(library.unionLayers) && library.unionLayers.length > 0
+          ? library.unionLayers
+          : (Array.isArray(unionSources) ? unionSources : []);
+        if (layers.length > 0) {
+          return layers.some((ly) => {
+            if (!ly) return false;
+            if (isRemoteProvider(ly.providerType)) return true;
+            const mem = ly.memberLibraryId && libByID && typeof libByID.get === 'function'
+              ? libByID.get(ly.memberLibraryId)
+              : null;
+            return Boolean(mem && isRemoteProvider(mem.providerType));
+          });
+        }
+        return true;
+      }
+      return false;
+    })();
     const title = isCovers ? `提取归档卷封面 · ${targetName}` : `批量读取 ComicInfo · ${targetName}`;
     const desc = isCovers
       ? '显式从漫画归档第 1 页提取并缓存单卷封面（默认补提缺失单卷封面的分卷；始终保留自定义封面与已匹配的 Bangumi/外部单卷封面，自动跳过固实 RAR 与未解锁加密包）。离线数据库单卷封面请前往「元数据与刮削」按顺延链匹配。'
@@ -251,6 +342,13 @@
         if (!startBtn) return;
         startBtn.onclick = async () => {
           if (startBtn.disabled) return;
+          if (isRemoteCoverTarget) {
+            const confirmed = await confirmModal('网盘库批量提取第 1 页需要按需拉取归档分片，可能消耗网盘流量或触发限速，确认继续？', {
+              title: '确认网盘库提取封面',
+              confirmText: '确认继续',
+            });
+            if (!confirmed || !startBtn.isConnected || startBtn.disabled) return;
+          }
           startBtn.disabled = true;
           const extraChecked = Boolean(document.getElementById('bm-job-extra')?.checked);
           const forceChecked = Boolean(document.getElementById('bm-job-force')?.checked);
@@ -260,8 +358,12 @@
             targetId,
             force: forceChecked,
           };
-          if (isCovers) payload.fallbackPage1 = true;
-          else payload.extractPage1 = extraChecked;
+          if (isCovers) {
+            payload.fallbackPage1 = true;
+            payload.extractPage1 = true;
+          } else {
+            payload.extractPage1 = extraChecked;
+          }
           try {
             await api('/admin/api/maintenance-jobs', { method: 'POST', body: payload });
             toast(isCovers ? '提取归档卷封面任务已加入队列' : '批量读取 ComicInfo 任务已加入队列');
@@ -1410,6 +1512,8 @@
         targetType: 'series',
         targetId: seriesID,
         targetName: title,
+        library: lib,
+        unionSources: detail.unionSeriesSources || oneShotUnionSources,
         onStarted: () => {
           if (!onCurrentSeries()) return;
           navigate(operation === 'batch_book_covers'

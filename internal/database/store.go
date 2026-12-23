@@ -601,6 +601,25 @@ func (s *Store) GetSetting(ctx context.Context, key string) (string, error) {
 
 func (s *Store) SetSetting(ctx context.Context, key, value string) error {
 	now := nowText()
+	if key == DefaultCoverPolicyKey {
+		normalized := NormalizeDefaultCoverPolicy(value)
+		return s.WithTx(ctx, func(tx *sql.Tx) error {
+			var rawPrev string
+			if err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, key).Scan(&rawPrev); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			prevEffective := NormalizeDefaultCoverPolicy(rawPrev)
+			if err := upsertSetting(ctx, tx, key, normalized, now); err != nil {
+				return err
+			}
+			if normalized != prevEffective {
+				if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1`); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
 	if key != "show_nsfw" {
 		return upsertSetting(ctx, s.db, key, value, now)
 	}
@@ -1096,14 +1115,14 @@ ON CONFLICT(id) DO UPDATE SET
 			_, err := tx.ExecContext(ctx, upsertSQL,
 				item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
 				webdavAccountID, strings.TrimSpace(item.RootPath),
-				item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), strings.TrimSpace(item.CoverPolicy), now, now)
+				item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
 			return err
 		})
 	}
 	_, err := s.db.ExecContext(ctx, upsertSQL,
 		item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
 		webdavAccountID, strings.TrimSpace(item.RootPath),
-		item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), strings.TrimSpace(item.CoverPolicy), now, now)
+		item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
 	return err
 }
 

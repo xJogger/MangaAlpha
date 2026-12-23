@@ -375,6 +375,10 @@
       if (!content) return;
       content.innerHTML = `
         <section class="section">
+          <div class="org-booklist-switch" role="tablist" aria-label="书单类型切换">
+            <a href="/collections" data-nav role="tab" aria-selected="true" class="org-booklist-tab active" data-booklist-tab="collections">收藏夹</a>
+            <a href="/readlists" data-nav role="tab" aria-selected="false" class="org-booklist-tab" data-booklist-tab="readlists">阅读列表</a>
+          </div>
           <div class="section-head" style="flex-wrap:wrap;gap:10px">
             <h2>收藏夹（${page ? page.totalElements : items.length}）</h2>
             <div class="org-toolbar">
@@ -585,6 +589,10 @@
       if (!content) return;
       content.innerHTML = `
         <section class="section">
+          <div class="org-booklist-switch" role="tablist" aria-label="书单类型切换">
+            <a href="/collections" data-nav role="tab" aria-selected="false" class="org-booklist-tab" data-booklist-tab="collections">收藏夹</a>
+            <a href="/readlists" data-nav role="tab" aria-selected="true" class="org-booklist-tab active" data-booklist-tab="readlists">阅读列表</a>
+          </div>
           <div class="section-head" style="flex-wrap:wrap;gap:10px">
             <h2>阅读列表（${page ? page.totalElements : items.length}）</h2>
             <div class="org-toolbar">
@@ -1383,6 +1391,12 @@
     const options = color => models.filter(p => p.id && p.id !== 'custom' && p.isColor === color)
       .map(p => `<option value="${esc(p.id)}" ${modelId === p.id ? 'selected' : ''}>${esc(p.name)}（${p.width} × ${p.height}）</option>`).join('');
     const check = (name, label, checked) => `<label class="check-row"><input type="checkbox" name="${name}" ${checked ? 'checked' : ''}> ${label}</label>`;
+    const rawDescreen = Number(device.descreen);
+    const descreen = Number.isFinite(rawDescreen) ? Math.max(0, Math.min(100, Math.round(rawDescreen))) : 0;
+    const rawDither = String(device.ditherMode || 'none').trim().toLowerCase();
+    const ditherMode = (rawDither === 'floyd16' || rawDither === 'bayer16') ? rawDither : 'none';
+    const selectedPreset = models.find(p => p && p.id === modelId);
+    const colorScreen = modelId === 'custom' ? Boolean(device.isColor) : Boolean(selectedPreset && selectedPreset.isColor);
     return `<form class="kobo-form" data-kobo-device-form>
       <div class="grid-2">
         <label class="field">设备名称<input name="name" required maxlength="128" value="${esc(device.name || '')}"></label>
@@ -1407,6 +1421,18 @@
           ${[['split', '切分'], ['rotate', '旋转'], ['keep', '保留']].map(([value, label]) => `<option value="${value}" ${device.spreadMode === value ? 'selected' : ''}>${label}</option>`).join('')}
         </select></label>
         <label class="field">Gamma<input type="number" name="gamma" min="0.1" max="10" step="any" required value="${esc(device.gamma || 1)}"></label>
+        <label class="field">抗摩尔纹去网纹强度（0–100，0 = 关闭）
+          <div class="kobo-descreen-control">
+            <input type="range" data-kobo-descreen-range min="0" max="100" step="1" value="${descreen}" aria-label="抗摩尔纹去网纹强度滑块">
+            <input type="number" name="descreen" min="0" max="100" step="1" value="${descreen}">
+          </div>
+        </label>
+        <label class="field">16 级墨水屏抖动<select name="ditherMode">
+          <option value="none" ${ditherMode === 'none' ? 'selected' : ''}>关闭（默认）</option>
+          <option value="floyd16" ${ditherMode === 'floyd16' ? 'selected' : ''}>Floyd-Steinberg 16 级</option>
+          <option value="bayer16" ${ditherMode === 'bayer16' ? 'selected' : ''}>有序 Bayer 16 级</option>
+        </select>
+        <span class="field-hint" data-kobo-dither-hint>${colorScreen ? '提示：16 级墨水屏抖动仅对黑白墨水屏生效，当前彩墨设备会自动跳过抖动。' : '仅对黑白墨水屏生效；彩墨设备将自动跳过 16 级灰度抖动。'}</span></label>
       </div>
       <div class="kobo-actions">
         ${check('cropMargins', '裁边', device.cropMargins !== false)}
@@ -1440,6 +1466,10 @@
     for (const key of ['name', 'modelId', 'readingDirection', 'spreadMode']) payload[key] = elements[key].value.trim();
     for (const key of ['customWidth', 'customHeight', 'gamma']) payload[key] = Number(elements[key].value);
     for (const key of ['isColor', 'cropMargins', 'antiRainbow', 'unreadOnly']) payload[key] = elements[key].checked;
+    const rawDescreen = Number(elements.descreen ? elements.descreen.value : 0);
+    payload.descreen = Number.isFinite(rawDescreen) ? Math.max(0, Math.min(100, Math.round(rawDescreen))) : 0;
+    const rawDither = String(elements.ditherMode ? elements.ditherMode.value : 'none').trim().toLowerCase();
+    payload.ditherMode = (rawDither === 'floyd16' || rawDither === 'bayer16') ? rawDither : 'none';
     return payload;
   }
 
@@ -1486,12 +1516,38 @@
       deviceList.querySelector('#kobo-copy-endpoint')?.addEventListener('click', () => copy(`api_endpoint=${syncURL}`));
       for (const form of deviceList.querySelectorAll('[data-kobo-device-form]')) {
         const id = form.closest('[data-kobo-device]')?.dataset.koboDevice;
+        const ditherHint = form.querySelector('[data-kobo-dither-hint]');
+        const descreenRange = form.querySelector('[data-kobo-descreen-range]');
+        const descreenInput = form.elements.descreen;
+        const syncDitherHint = () => {
+          if (!ditherHint) return;
+          const mid = form.elements.modelId ? form.elements.modelId.value : '';
+          const preset = models.find(p => p && p.id === mid);
+          const isColorDev = mid === 'custom' ? Boolean(form.elements.isColor && form.elements.isColor.checked) : Boolean(preset && preset.isColor);
+          ditherHint.textContent = isColorDev
+            ? '提示：16 级墨水屏抖动仅对黑白墨水屏生效，当前彩墨设备会自动跳过抖动。'
+            : '仅对黑白墨水屏生效；彩墨设备将自动跳过 16 级灰度抖动。';
+        };
         const setupCustom = () => {
           const custom = form.elements.modelId.value === 'custom';
           form.querySelector('[data-kobo-custom]').hidden = !custom;
           form.elements.customWidth.required = custom;
           form.elements.customHeight.required = custom;
+          syncDitherHint();
         };
+        if (descreenRange && descreenInput) {
+          descreenRange.oninput = () => {
+            const v = Math.max(0, Math.min(100, Math.round(Number(descreenRange.value) || 0)));
+            descreenInput.value = String(v);
+          };
+          descreenInput.oninput = () => {
+            const raw = Number(descreenInput.value);
+            if (Number.isFinite(raw)) {
+              descreenRange.value = String(Math.max(0, Math.min(100, Math.round(raw))));
+            }
+          };
+        }
+        if (form.elements.isColor) form.elements.isColor.onchange = syncDitherHint;
         form.elements.modelId.onchange = setupCustom;
         setupCustom();
         form.onsubmit = async event => {
@@ -1959,6 +2015,7 @@
           </div>
           <div class="kobo-actions">
             ${isAdmin ? `<a href="/admin" data-nav class="btn btn-sm">前往管理后台 →</a>` : ''}
+            <button type="button" class="btn btn-sm" id="acc-logout-btn">退出登录</button>
           </div>
         </div>
 
@@ -2241,6 +2298,20 @@
       `;
 
       const isCurrent = () => seq === routeSeq && state.auth?.userId === uid && content.isConnected !== false;
+      const accLogoutBtn = document.getElementById('acc-logout-btn');
+      if (accLogoutBtn) {
+        accLogoutBtn.onclick = async () => {
+          const topLogout = document.getElementById('logout-btn');
+          if (topLogout && typeof topLogout.onclick === 'function') {
+            return topLogout.onclick();
+          }
+          try { await api('/admin/api/auth/logout', { method: 'POST', allow401: true }); } catch (_) {}
+          state.authCheckedAt = 0;
+          if (typeof bumpCoverVersion === 'function') bumpCoverVersion();
+          if (typeof resetDisplayPrefs === 'function') resetDisplayPrefs();
+          if (typeof navigate === 'function') navigate('/login', true);
+        };
+      }
       const kobo = document.getElementById('kobo');
       const countBadge = document.getElementById('acc-connections-count');
       let connectionsCount = 0;

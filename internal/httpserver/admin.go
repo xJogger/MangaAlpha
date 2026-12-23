@@ -686,6 +686,7 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		WatchEnabled      bool     `json:"watchEnabled"`
 		OneShot           bool     `json:"oneShot"`
 		OneshotsDirectory string   `json:"oneshotsDirectory"`
+		CoverPolicy       string   `json:"coverPolicy"`
 		MemberLibraryIDs  []string `json:"memberLibraryIds"`
 	}
 	if !decodeJSON(w, r, &request) {
@@ -696,6 +697,11 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "INVALID_LIBRARY", "name is required")
 		return
 	}
+	if !database.IsValidLibraryCoverPolicy(request.CoverPolicy) {
+		writeError(w, 400, "INVALID_COVER_POLICY", "coverPolicy must be empty, metadata_first, or local_first")
+		return
+	}
+	coverPolicy := database.NormalizeLibraryCoverPolicy(request.CoverPolicy)
 	provider := strings.ToLower(strings.TrimSpace(request.ProviderType))
 	if provider == "" {
 		provider = database.Provider115
@@ -711,7 +717,7 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 			s.writeDBError(w, r, err)
 			return
 		}
-		lib, stats, err := s.store.CreateUnionLibrary(r.Context(), request.Name, enabled, memberIDs)
+		lib, stats, err := s.store.CreateUnionLibraryWithCoverPolicy(r.Context(), request.Name, enabled, memberIDs, coverPolicy)
 		if err != nil {
 			writeError(w, 400, "INVALID_UNION_LIBRARY", err.Error())
 			return
@@ -816,6 +822,7 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	item.OneshotsDirectory = strings.TrimSpace(request.OneshotsDirectory)
+	item.CoverPolicy = coverPolicy
 
 	var existing int
 	_ = s.store.DB().QueryRowContext(r.Context(), dupQuery, dupArgs...).Scan(&existing)
@@ -865,6 +872,7 @@ func (s *Server) updateLibrary(w http.ResponseWriter, r *http.Request) {
 		WatchEnabled      *bool     `json:"watchEnabled"`
 		OneShot           *bool     `json:"oneShot"`
 		OneshotsDirectory *string   `json:"oneshotsDirectory"`
+		CoverPolicy       *string   `json:"coverPolicy"`
 		MemberLibraryIDs  *[]string `json:"memberLibraryIds"`
 	}
 	if !decodeJSON(w, r, &request) {
@@ -879,16 +887,16 @@ func (s *Server) updateLibrary(w http.ResponseWriter, r *http.Request) {
 		}
 		memberIDs = resolved
 	}
-	s.saveLibraryUpdateWithWatch(w, r, item, request.Name, request.Enabled, request.WatchEnabled, request.OneShot, request.OneshotsDirectory, memberIDs)
+	s.saveLibraryUpdateWithWatch(w, r, item, request.Name, request.Enabled, request.WatchEnabled, request.OneShot, request.OneshotsDirectory, request.CoverPolicy, memberIDs)
 }
 
 func (s *Server) saveLibraryUpdate(w http.ResponseWriter, r *http.Request, item database.Library,
-	name *string, enabled, oneShot *bool, directory *string, memberIDs []string) {
-	s.saveLibraryUpdateWithWatch(w, r, item, name, enabled, nil, oneShot, directory, memberIDs)
+	name *string, enabled, oneShot *bool, directory, coverPolicy *string, memberIDs []string) {
+	s.saveLibraryUpdateWithWatch(w, r, item, name, enabled, nil, oneShot, directory, coverPolicy, memberIDs)
 }
 
 func (s *Server) saveLibraryUpdateWithWatch(w http.ResponseWriter, r *http.Request, item database.Library,
-	name *string, enabled, watchEnabled, oneShot *bool, directory *string, memberIDs []string) {
+	name *string, enabled, watchEnabled, oneShot *bool, directory, coverPolicy *string, memberIDs []string) {
 	ctx := r.Context()
 	isUnion := item.EffectiveProvider() == database.ProviderUnion
 	invalidCode := "INVALID_LIBRARY"
@@ -898,6 +906,14 @@ func (s *Server) saveLibraryUpdateWithWatch(w http.ResponseWriter, r *http.Reque
 	if name != nil && strings.TrimSpace(*name) == "" {
 		writeError(w, 400, invalidCode, "name is required")
 		return
+	}
+	if coverPolicy != nil {
+		if !database.IsValidLibraryCoverPolicy(*coverPolicy) {
+			writeError(w, 400, "INVALID_COVER_POLICY", "coverPolicy must be empty, metadata_first, or local_first")
+			return
+		}
+		normalized := database.NormalizeLibraryCoverPolicy(*coverPolicy)
+		coverPolicy = &normalized
 	}
 	if watchEnabled != nil && *watchEnabled {
 		if status, code, msg, ok := s.validateLibraryWatchEnabled(item.EffectiveProvider(), item.RootPath, true); !ok {
@@ -910,12 +926,14 @@ func (s *Server) saveLibraryUpdateWithWatch(w http.ResponseWriter, r *http.Reque
 	var regroup database.RegroupResult
 	var err error
 	if isUnion {
-		updated, _, regroup, err = s.store.UpdateUnionLibraryWithOneShot(ctx, item.ID, name, enabled,
-			memberIDs, oneShot, directory)
+		updated, _, regroup, err = s.store.UpdateUnionLibraryWithCoverPolicy(ctx, item.ID, name, enabled,
+			memberIDs, oneShot, directory, coverPolicy)
 	} else {
-		updated, regroup, err = s.store.UpdatePhysicalLibrary(ctx, item.ID, name, enabled, oneShot, directory)
+		updated, regroup, err = s.store.UpdatePhysicalLibraryWithCoverPolicy(ctx, item.ID, name, enabled, oneShot, directory, coverPolicy)
 	}
 	switch {
+	case errors.Is(err, database.ErrInvalidCoverPolicy):
+		writeError(w, 400, "INVALID_COVER_POLICY", err.Error())
 	case errors.Is(err, database.ErrLibraryScanActive):
 		writeError(w, 409, "SCAN_ACTIVE", err.Error())
 	case errors.Is(err, sql.ErrNoRows):
@@ -1220,6 +1238,8 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	settings[database.LowBandwidthPolicyKey] = database.NormalizeLowBandwidthPolicy(settings[database.LowBandwidthPolicyKey])
+	settings[database.DefaultCoverPolicyKey] = database.NormalizeDefaultCoverPolicy(settings[database.DefaultCoverPolicyKey])
+	settings[database.EinkServerOffloadEnabledKey] = strconv.FormatBool(database.NormalizeEinkServerOffloadEnabled(settings[database.EinkServerOffloadEnabledKey]))
 	for key, fallback := range koboSettingDefaults {
 		if _, ok := settings[key]; !ok {
 			settings[key] = fallback
@@ -1327,7 +1347,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "api_rate_burst must be an integer between 1 and 20")
 				return
 			}
-			if key != "show_nsfw" || json.Unmarshal(value, &flag) != nil {
+			if (key != "show_nsfw" && key != database.EinkServerOffloadEnabledKey) || json.Unmarshal(value, &flag) != nil {
 				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "Invalid value for "+key)
 				return
 			}
@@ -1350,6 +1370,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		"rar_max_dictionary_size":               true,
 		"show_nsfw":                             true,
 		database.LowBandwidthPolicyKey:          true,
+		database.DefaultCoverPolicyKey:          true,
+		database.EinkServerOffloadEnabledKey:    true,
 	}
 	nonNegativeIntegers := map[string]bool{
 		"range_block_size": true, "range_cache_max_bytes": true,
@@ -1378,6 +1400,23 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		if key == database.LowBandwidthPolicyKey && value != database.NormalizeLowBandwidthPolicy(value) {
 			writeError(w, http.StatusBadRequest, "INVALID_SETTING", "low_bandwidth_policy must be off, default_on or force_on")
 			return
+		}
+		if key == database.DefaultCoverPolicyKey {
+			if !database.IsValidDefaultCoverPolicy(value) {
+				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "default_cover_policy must be metadata_first or local_first")
+				return
+			}
+			request[key] = database.NormalizeDefaultCoverPolicy(value)
+			continue
+		}
+		if key == database.EinkServerOffloadEnabledKey {
+			parsed, ok := database.ParseStrictBoolSetting(value)
+			if !ok {
+				writeError(w, http.StatusBadRequest, "INVALID_SETTING", key+" must be true or false")
+				return
+			}
+			request[key] = strconv.FormatBool(parsed)
+			continue
 		}
 		if key == "volume_index_prefetch_enabled" || key == "show_nsfw" {
 			parsed, err := strconv.ParseBool(value)
@@ -1549,6 +1588,7 @@ func (s *Server) startCoverJob(w http.ResponseWriter, r *http.Request) {
 		All            bool   `json:"all"`
 		Limit          int    `json:"limit"`
 		MissingUnbound bool   `json:"missingUnbound"`
+		IncludeMatched bool   `json:"includeMatched"`
 	}
 	if !decodeJSON(w, r, &request) {
 		return
@@ -1568,11 +1608,12 @@ func (s *Server) startCoverJob(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	start := s.covers.Start
-	if request.MissingUnbound {
-		start = s.covers.StartMissingUnbound
-	}
-	run, err := start(ctx, internalLibID, request.All, request.Limit)
+	run, err := s.covers.StartWithOptions(ctx, internalLibID, thumbnail.BatchOptions{
+		All:            request.All,
+		Limit:          request.Limit,
+		MissingUnbound: request.MissingUnbound,
+		IncludeMatched: request.IncludeMatched,
+	})
 	if err != nil {
 		status := http.StatusConflict
 		code := "COVER_JOB_START_FAILED"
