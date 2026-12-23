@@ -1181,14 +1181,35 @@ class ComputeRequiredGatesTests(unittest.TestCase):
         sys.modules["compute_required_gates_mod"] = mod
         spec.loader.exec_module(mod)
 
-        # 1. Direct compute_required_gates check on cross-repo contract manifest and golden fixtures
+        # 1. Direct compute_required_gates check on cross-repo contract manifests and golden fixtures
+        self.assertIn("tests/contracts/eink_offload/**", gate_attestation.GATE_PATH_RULES["go_race"])
+        self.assertIn("tests/contracts/eink_offload/**", gate_attestation.GCP_STAGE_PATH_RULES["docker"]["include"])
         for rel in (
             "tests/contracts/feedback/schema_manifest.json",
             "tests/contracts/feedback/diagnostics_bundle_meta.golden.json",
+            "tests/contracts/eink_offload/schema_manifest.json",
+            "tests/contracts/eink_offload/auth_status_capabilities.golden.json",
+            "tests/contracts/eink_offload/offload_fallback_headers.golden.json",
+            "tests/contracts/eink_offload/offload_presets_and_query.golden.json",
         ):
             required, reasons = mod.compute_required_gates([rel])
-            self.assertEqual(required, ["fast_ci", "go_race"], f"{rel} must trigger go_race: {required}")
+            self.assertEqual(required, ["fast_ci", "go_race"], f"{rel} must trigger fast_ci + go_race: {required}")
             self.assertEqual(reasons["go_race"], [rel])
+
+        for rel in (
+            "tests/contracts/eink_offload/schema_manifest.json",
+            "tests/contracts/eink_offload/auth_status_capabilities.golden.json",
+        ):
+            req_rel, reasons_rel = mod.compute_required_gates([rel], include_release_gates=True)
+            self.assertEqual(
+                req_rel,
+                ["fast_ci", "go_race", "gcp_arm64_heavy", "local_real_upgrade_canary"],
+                f"{rel} release gates mismatch: {req_rel}",
+            )
+            self.assertEqual(reasons_rel["go_race"], [rel])
+            gcp_stages, gcp_reasons = gate_attestation.compute_required_gcp_stages([rel])
+            self.assertEqual(gcp_stages, ["docker"], f"{rel} must route docker stage: {gcp_stages} ({gcp_reasons})")
+            self.assertEqual(gcp_reasons["docker"], [rel])
 
         # 2. Ancestor inheritance MUST NOT reuse parent go_race PASS when child edits tests/contracts/**
         with tempfile.TemporaryDirectory(prefix="ma-gates-contracts-") as td:
@@ -1240,6 +1261,54 @@ class ComputeRequiredGatesTests(unittest.TestCase):
             self.assertFalse(vr["verified"], "editing tests/contracts/** must invalidate ancestor go_race receipt")
             self.assertEqual(vr["missing_gates"], ["go_race"])
             self.assertEqual(vr["inherited_gates"], {})
+
+            # 3. Ancestor inheritance MUST NOT reuse parent go_race or docker stage when child edits tests/contracts/eink_offload/**
+            gate_attestation.record_attested_receipt(
+                repo,
+                "go_race",
+                "PASS",
+                _valid_go_race_metrics(packages_passed=1),
+                commit=head_sha,
+                runner="scripts/go-test-race.sh",
+                receipts_dir=receipts,
+            )
+            eink_contract = repo / "tests" / "contracts" / "eink_offload" / "schema_manifest.json"
+            eink_contract.parent.mkdir(parents=True, exist_ok=True)
+            eink_contract.write_text('{"schemaVersion":"1.2"}\n', encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "test: edit eink_offload contract manifest"], cwd=repo)
+            eink_head = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            eink_cli = json.loads(
+                self._run_gates(
+                    repo,
+                    receipts,
+                    ["--base", head_sha, "--head", eink_head, "--include-release-gates", "--json"],
+                ).stdout
+            )
+            self.assertEqual(
+                eink_cli["required_gates"],
+                ["fast_ci", "go_race", "gcp_arm64_heavy", "local_real_upgrade_canary"],
+            )
+            self.assertEqual(
+                eink_cli["gate_reasons"]["go_race"],
+                ["tests/contracts/eink_offload/schema_manifest.json"],
+            )
+            self.assertEqual(eink_cli["required_gcp_stages"], ["docker"])
+
+            vr_eink = gate_attestation.verify_receipts_with_details(
+                receipts,
+                eink_head,
+                ["go_race"],
+                repo=repo,
+                base_ref=base_sha,
+            )
+            self.assertFalse(
+                vr_eink["verified"],
+                "editing tests/contracts/eink_offload/** must invalidate ancestor go_race receipt",
+            )
+            self.assertEqual(vr_eink["missing_gates"], ["go_race"])
+            self.assertEqual(vr_eink["inherited_gates"], {})
 
 
 class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
@@ -3548,6 +3617,8 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             (["./docker-compose.prod.yml"], ["docker"]),
             (["docker/entrypoint.sh"], ["docker"]),
             (["scripts/build-bubble-wasm.sh"], ["docker"]),
+            (["tests/contracts/eink_offload/schema_manifest.json"], ["docker"]),
+            (["tests/contracts/eink_offload/offload_fallback_headers.golden.json"], ["docker"]),
             # docker + apk
             (["scripts/heavy-verify/arm64_prod_and_apk.sh"], ["docker", "apk"]),
             (["scripts/build-reader.sh"], ["docker", "apk"]),

@@ -1,5 +1,7 @@
 package httpserver
 
+// INVARIANT(§2.2, §3.1, §3.6, §5.4)
+
 import (
 	"context"
 	"crypto/sha256"

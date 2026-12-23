@@ -1,5 +1,7 @@
 package einkimg
 
+// INVARIANT(§5.4)
+
 import (
 	"crypto/sha256"
 	"encoding/hex"

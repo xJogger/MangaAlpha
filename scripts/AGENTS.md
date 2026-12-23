@@ -10,6 +10,7 @@
 - `scripts/heavy-verify/go_fuzz_runner.sh` / `scripts/heavy-verify/cpp_fuzz_runner.sh` / `scripts/heavy-verify/resource_matrix_runner.py`：解耦 Go/C++17 fuzz 与 4 档 `CPU×RAM×VMA` 资源矩阵运行器（云端调度 `c4a-highmem-8` 64 GiB ARM64）。
 - `scripts/ci/sanitize-ubuntu-apt.sh`：Ubuntu CI 第三方 APT 源清洗与 `apt_retry` 底座（保留 `v*` 标签全跑、零 `schedule`/`cron`）。
 - `tests/contracts/feedback/`：跨仓官方反馈零隐私 Golden JSON 契约真相源（`schema_manifest.json` + 4 份 `.golden.json`，由 `internal/feedback/contract_golden_test.go` 与 Worker 仓双端同测）。
+- `tests/contracts/eink_offload/`：跨仓电纸书实时算力卸载与 `koreader.*` 设置零隐私 Golden JSON 契约真相源（`schema_manifest.json` + 3 份 `.golden.json` SHA-256 锁，由 `internal/httpserver/eink_offload_contract_test.go` 校验并纳入 `go_race`/`docker` 门禁路由）。
 - `manage-invariant-seals.py` / `invariants-gate.test.cjs`：分片 `pass` 印章管理与前端/跨层门禁测试。
 
 ## 硬边界（5 条）

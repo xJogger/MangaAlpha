@@ -1,5 +1,7 @@
 package thumbnail
 
+// INVARIANT(§1.4, §5.14)
+
 import (
 	"context"
 	"crypto/rand"

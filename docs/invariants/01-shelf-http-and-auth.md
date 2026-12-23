@@ -22,9 +22,12 @@
 - **守卫单测**：`internal/database/shelf_cache_test.go`、`internal/database/bookshelf_filter_test.go`、`internal/httpserver/bookshelf_filter_test.go`、`internal/httpserver/third_party_client_contract_test.go`。
 
 ### 1.4 触发器演进须全句比对 `sqlite_master` 自动修复
-- **契约红线**：`createShelfRevisions`（`internal/database/shelf_cache.go`）与 `ensureStatsRollupTables`（`internal/database/stats_rollup.go`）必比对 `sqlite_master.sql` 完整文本判定触发器漂移并 `DROP + CREATE`（禁仅 `CREATE TRIGGER IF NOT EXISTS`）；`loadShelfCached` 须防范空洞取消引发丢弃雪崩。
-- **易踩坑与破坏面**：存量旧库原地升级后继续跑旧版宽触发器，缓存收敛优化静默失效。
-- **守卫单测**：`internal/database/shelf_cache_test.go`。
+- **契约红线**：
+  - **触发器自愈与防雪崩**：`createShelfRevisions`（`internal/database/shelf_cache.go`）与 `ensureStatsRollupTables`（`internal/database/stats_rollup.go`）必比对 `sqlite_master.sql` 完整文本判定触发器漂移并 `DROP + CREATE`（禁仅 `CREATE TRIGGER IF NOT EXISTS`）；`loadShelfCached` 须防范空洞取消引发丢弃雪崩。
+  - **封面策略触发器、批任务推进序与全目录只读修订头**：`fk115_shelf_libraries_update`（`shelfLibraryColumns`）必纳入 `cover_policy`，修改单库 `cover_policy` 或全局 `default_cover_policy` 同步推进 `shelf_revision.catalog`；`thumbnail.BatchManager.finish` 与 `maintenance.Manager.finish`/`executeBookBatch` 必先递增 `shelf_revision.catalog` 再落盘完成态防连续任务竞态；全部已鉴权目录 JSON 端点经 `writeCatalogRevisionHeader`/`withCatalogRevisionHeader`（`internal/httpserver/auth.go`）只读输出 `X-FK115-Catalog-Revision`（未登录严禁输出）。
+  - **已登录能力协商与 `koreader.*` 凭据拦截**：`GET /admin/api/auth/status` 仅在已登录态输出 `capabilities`（含 `koreader_settings` 与 `eink_offload_v1`），未登录态零泄露；`/api/v1/client-settings/user` 仅放行 `koreader.reader.global`、`koreader.reader.series.<id>`、`koreader.device.<id>` 三键（禁匿名写入）并经 `findForbiddenKOReaderFieldJSON`（`internal/httpserver/komga_compat.go`）递归遍历嵌套对象与数组拦截 `api_key`/`proxy_mode`/`proxy_url`/`proxy_username`/`proxy_password`/`insecure_tls` 六项本地凭据字段。
+- **易踩坑与破坏面**：存量旧库继续跑旧版宽触发器令缓存失效；漏推 `catalog` 或未登录泄 `capabilities`/修订头导致客户端封面陈旧或暴露部署能力；放行 `koreader.*` 嵌套凭据会将代理密码同步入库。
+- **守卫单测**：`internal/database/shelf_cache_test.go`、`internal/httpserver/cover_policy_http_test.go`、`internal/httpserver/eink_offload_contract_test.go`、`internal/httpserver/komga_compat_test.go`、`internal/maintenance/book_batch_test.go`。
 
 ---
 
@@ -34,8 +37,9 @@
 - **契约红线**：
   - SPA 封面统一经 `coverThumbURL(type, id, ver)` 生成 `?u=<uid>&v=<ver>&defer=1&placeholder=1`（覆盖 `series|books|collections|readlists`），电纸书经 `coverFrame` 生成 `?defer=1&placeholder=0&u=...&v=...`；严禁手拼裸 `/api/v1/.../thumbnail` 或重试追加 `_r=` 污染缓存键。
   - 真实封面默认 `24h` 私有强缓存 + `ETag`（占位图恒 `private, no-store`，见 05 §5.14）；**响应携带 `Set-Cookie` 必须强制降级 `Cache-Control: private, no-store`**，故 `authMiddleware` Basic 复用会话必检 `!isKomgaMediaPath(p)` 禁对媒体路径下发 `Set-Cookie`；**`showNSFW == true` 封面严禁下发 24h `max-age`**，须维持 `private, no-cache` + `ETag` 每次重验证。
-- **易踩坑与破坏面**：绕过唯一入口或加 `_r=` 会致 `503` 不重试裂图与缓存击穿；`Set-Cookie` 配 `max-age` 或 NSFW 封面 24h 强缓存会在撤权/关闭 NSFW 后残留敏感图。
-- **守卫单测**：`scripts/invariants-gate.test.cjs`、`scripts/ui-series-and-covers.test.cjs`、`scripts/eink-ui.test.cjs`、`internal/httpserver/v40_w2a_test.go`、`internal/httpserver/third_party_client_contract_test.go`。
+  - **`eink=1` `MAEINK01` 页缓存信封、`HEAD` 零拆包与降级禁缓存**：`/api/v1/books/{id}/pages/{n}?eink=1` 及 OPDS 对应端点经 `einkOffloadPage`/`writeEinkOffloadPageResponse`（`internal/httpserver/eink_offload.go`）以 `MAEINK01` 二进制信封复用页缓存（总开关关闭优先于热缓存）；`serveKomgaEinkPageHead` 处理 `HEAD ?eink=1` 仅读现有页与信封缓存，未命中严禁拆包且禁伪造 `ETag`/`Content-Length`；任何关闭/参数错/超限/满槽超时/解码降级响应必须返回 `X-MA-Applied-Ops: none` + `X-MA-Offload-Fallback: 1` + `Cache-Control: private, no-store`，严禁输出 `-eink-` `ETag` 或写入缓存。
+- **易踩坑与破坏面**：绕过唯一入口或加 `_r=` 会致 `503` 不重试裂图与缓存击穿；`Set-Cookie` 配 `max-age` 或 NSFW 封面 24h 强缓存会在撤权/关闭 NSFW 后残留敏感图；`eink=1` 降级写缓存或伪造 `ETag` 会将未处理原图污染给客户端。
+- **守卫单测**：`scripts/invariants-gate.test.cjs`、`scripts/ui-series-and-covers.test.cjs`、`scripts/eink-ui.test.cjs`、`internal/httpserver/v40_w2a_test.go`、`internal/httpserver/third_party_client_contract_test.go`、`internal/httpserver/eink_offload_test.go`、`internal/httpserver/eink_offload_contract_test.go`。
 
 ### 3.2 阅读器页图省流必须显式携带 `low_bw=1` 隔离缓存键
 - **契约红线**：正文页图在 `?u=<uid>` 匹配时启用 `max-age=3600` 私有缓存，省流请求（含移动端自动裁白边经 `useReaderPageURL` 构造）必显式带 `low_bw=1` 隔离原图与压缩图缓存键；关闭省流须立刻清会话临时省流并切回无 `low_bw=1` URL。
@@ -66,9 +70,9 @@
 - **守卫单测**：`internal/app/port_hotswap_test.go`、`internal/app/wiring_test.go`、`internal/httpserver/selfupdate_test.go`。
 
 ### 3.6 纯会话 Cookie 图片/封面私有缓存 `Vary` 严禁输出 `Authorization`（Chrome 160+ 兼容）
-- **契约红线**：Chromium 160+ 将 `Vary: Authorization` 视为强制联网重验证；`writeKomgaPageImage` 与 `writeKomgaCover` 必统一调 `writePrivateAuthVary`（`internal/httpserver/komga.go`），在 `principal.Method == "session"` 且请求无 `Authorization` 头时仅输出 `Vary: Cookie, X-Auth-Token, X-API-Key, X-FK115-User-Id`，否则保留 `Authorization`。
-- **易踩坑与破坏面**：硬编码含 `Authorization` 的 `Vary` 会使 Chrome 160+ 翻页与封面私有磁盘缓存全面失效。
-- **守卫单测**：`internal/httpserver/low_bandwidth_test.go`、`internal/httpserver/invariants_gate_test.go`、`web/reader/progress.e2e.py`、`web/reader/series_detail.e2e.py`。
+- **契约红线**：Chromium 160+ 将 `Vary: Authorization` 视为强制联网重验证；`writeKomgaPageImage`、`writeKomgaCover`（`internal/httpserver/komga.go`）及 `writeEinkOffloadPageResponse`、`serveKomgaEinkPageHead`（`internal/httpserver/eink_offload.go`）必统一调 `writePrivateAuthVary`，在 `principal.Method == "session"` 且请求无 `Authorization` 头时仅输出 `Vary: Cookie, X-Auth-Token, X-API-Key, X-FK115-User-Id`，否则保留 `Authorization`。
+- **易踩坑与破坏面**：硬编码含 `Authorization` 的 `Vary` 会使 Chrome 160+ 翻页、电纸书卸载页图与封面私有磁盘缓存全面失效。
+- **守卫单测**：`internal/httpserver/low_bandwidth_test.go`、`internal/httpserver/eink_offload_test.go`、`internal/httpserver/invariants_gate_test.go`、`web/reader/progress.e2e.py`、`web/reader/series_detail.e2e.py`。
 
 ### 3.7 `POST /api/v1/books/{bookID}/read-progress/beacon?u=<uid>` 三重锁与跨设备防回滚对账契约
 - **契约红线**：
