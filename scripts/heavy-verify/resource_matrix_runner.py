@@ -1389,7 +1389,10 @@ def run_profile_p1(
         targets = [
             (origin + "/health", {}, {200}),
             (origin + "/api/maintenance/status", {}, {200}),
-            (origin + "/", {"Accept": "text/html"}, {200, 503}),
+            # During upgrade GET / returns 503 (or 200 if ready & open); once the upgrade gate
+            # transitions to ready before probe_stop fires, unauthenticated GET / redirects
+            # cleanly to /login (307/302) because _http_get_raw disables redirect following.
+            (origin + "/", {"Accept": "text/html"}, {200, 302, 307, 503}),
         ]
 
         def _hit(url: str, hdrs: dict[str, str], allowed: set[int]) -> None:

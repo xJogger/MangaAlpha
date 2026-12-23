@@ -82,6 +82,7 @@ def verify_bookshelf_filters_context_menu_and_modals(context, origin, root, page
     # 1. Modal drag-select anti-dismiss, anchored top layout, and source switcher placement
     page.goto(f"/series/{sid}")
     expect(page.locator("#series-actions")).to_be_visible()
+    page.wait_for_load_state("networkidle")
     page.locator('#series-actions button.action-menu-trigger').click()
     page.locator("#btn-open-bgm").click()
     expect(page.locator("#modal-backdrop")).to_be_visible()
@@ -188,6 +189,7 @@ def verify_bookshelf_filters_context_menu_and_modals(context, origin, root, page
     expect(page.locator("#library-cards")).not_to_contain_text("Series RareTrad")
     expect(page.locator("#library-cards")).to_contain_text("Series Alpha")
     expect(page.locator("#library-cards")).to_contain_text("Series Mature")
+    page.wait_for_load_state("networkidle")
 
     page.reload()
     expect(page.locator("#f-active .filter-chip-exclude")).to_contain_text("冷門繁體標籤")
@@ -204,6 +206,7 @@ def verify_bookshelf_filters_context_menu_and_modals(context, origin, root, page
 
     auth_after = call("GET", "/admin/api/auth/status")
     assert auth_after["showNsfw"] is True, "view-level #f-nsfw must never mutate user showNsfw preference"
+    page.wait_for_load_state("networkidle")
     print("PASS Union Top-20 tag dedup, Simplified->Traditional rare tag exclude, reload persistence, and view-level #f-nsfw verified")
 
     # 4. Desktop right-click context menu on library pills (TSID sweep 200 OK, Escape stack, All-Libraries & no-delete)
@@ -234,6 +237,7 @@ def verify_bookshelf_filters_context_menu_and_modals(context, origin, root, page
     assert sweep_res_body.get("started", 0) >= 1 or sweep_res_body.get("alreadyQueued", 0) >= 1, sweep_res_body
     expect(page.locator("#modal-backdrop")).to_have_count(0)
     assert urlsplit(page.url).path.startswith("/libraries"), f"sweep from shelf must remain on /libraries, got {page.url}"
+    page.wait_for_load_state("networkidle")
 
     # Verify Decision 4B remote confirmation + Escape stack: confirmModal -> openModal
     # (pure-local union skips remote confirmation; 115 cloud library MUST prompt #confirm-backdrop
@@ -266,6 +270,7 @@ def verify_bookshelf_filters_context_menu_and_modals(context, origin, root, page
 
         page.keyboard.press("Escape")
         expect(page.locator("#modal-backdrop")).to_have_count(0)
+        page.wait_for_load_state("networkidle")
     finally:
         context.request.delete(f"/admin/api/libraries/{remote_id}", headers=headers)
     print("PASS Shelf pill right-click TSID sweep (200 OK), no-delete/All-Libraries guards, Decision 4B remote confirm, and confirm->modal Escape stack verified")
@@ -378,6 +383,7 @@ def verify(context, origin, root, sid, bid, browser_name="chromium"):
     network_status.clear()
     page.goto(origin)
     expect(card).to_be_visible()
+    page.wait_for_load_state("networkidle")
     if cdp is not None:
         transfers = {path: network_status[rid] for rid, path in paths.items()
                      if path in ("/ui/app.js", "/ui/app.css") and rid in network_status}
@@ -386,9 +392,13 @@ def verify(context, origin, root, sid, bid, browser_name="chromium"):
         print(f"SKIP (chromium-only CDP probe: immutable asset transfer check on {browser_name})")
 
     page.goto(f"/series/{sid}")
+    expect(page.locator("#series-actions .btn-cta-read")).to_contain_text("第 082 卷")
+    page.wait_for_function("document.getElementById('series-cover-img').naturalWidth > 0")
+    page.wait_for_load_state("networkidle")
     page.reload()
     expect(page.locator("#series-actions .btn-cta-read")).to_contain_text("第 082 卷")
     page.wait_for_function("document.getElementById('series-cover-img').naturalWidth > 0")
+    page.wait_for_load_state("networkidle")
     previous_cover = page.locator("#series-cover-img").evaluate("(img) => img.src")
     assert previous_cover == cover_url, (previous_cover, cover_url)
     cover_query = parse_qs(urlsplit(previous_cover).query)
@@ -438,6 +448,7 @@ def verify(context, origin, root, sid, bid, browser_name="chromium"):
     page.keyboard.press("Escape")
     expect(page.locator('.tax-picker-popover[data-tax-picker="genres"]')).to_have_count(0)
     page.unroute(series_route)
+    page.wait_for_load_state("networkidle")
     print("PASS Library taxonomy queries stay deferred until advanced filter panel/pickers expand")
 
     verify_bookshelf_filters_context_menu_and_modals(context, origin, root, page, sid)

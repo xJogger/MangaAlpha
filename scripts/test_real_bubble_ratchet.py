@@ -793,6 +793,373 @@ class RealBubbleRatchetTests(unittest.TestCase):
             self.assertIn("web:chromium:case_timeout:tap_vs_lp:tap_vs_lp_split", remaining)
             self.assertNotIn("web:chromium:case_fixed:tap:hollow_core", remaining)
 
+    def test_c6_strict_monotonic_subsumption_and_fail_closed_reversals(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-ratchet-c6-sub-") as td:
+            bpath = Path(td) / "known_limitations.json"
+            initial = rbr.validate_and_parse_baseline({
+                "schemaVersion": 1,
+                "limitations": [
+                    {
+                        "platform": "web",
+                        "browser": "chromium",
+                        "caseId": "neg_sample_05",
+                        "mode": "C6",
+                        "category": "negative_false_positive",
+                        "max_metric_ceiling": {"false_positive": 1.0},
+                    },
+                    {
+                        "platform": "web",
+                        "browser": "webkit",
+                        "caseId": "neg_sample_13",
+                        "mode": "C6",
+                        "category": "negative_false_positive",
+                        "max_metric_ceiling": {"false_positive": 1.0},
+                    },
+                ],
+            })
+            rbr.save_baseline_atomic(bpath, initial, commit="base100")
+
+            def _c6_report(*, browser: str, case_id: str, fake_popup: bool = False, ctx_prevented: bool = False,
+                           page_unchanged: bool = True, overlay_closed: bool = True,
+                           same_page_refetches: int = 0) -> dict:
+                return _make_web_report(
+                    browser=browser,
+                    positive_results=[_make_pos_case("case_ok")],
+                    conflicts_checks={
+                        "C1": {"passed": True, "details": []},
+                        "C2": {"passed": True, "details": []},
+                        "C3": {"passed": True, "details": []},
+                        "C4": {"passed": True, "details": []},
+                        "C5": {"passed": True, "details": []},
+                        "C6": {
+                            "passed": False,
+                            "details": [
+                                {
+                                    "caseId": case_id,
+                                    "zone": "center",
+                                    "longPress": {
+                                        "fakePopupOpened": fake_popup,
+                                        "contextMenuDefaultPrevented": ctx_prevented,
+                                        "pageUnchanged": page_unchanged,
+                                        "overlayClosed": overlay_closed,
+                                        "samePageRefetches": same_page_refetches,
+                                        "passed": False,
+                                    },
+                                    "rightClick": {
+                                        "fakePopupOpened": False,
+                                        "contextMenuDefaultPrevented": False,
+                                        "pageUnchanged": True,
+                                        "overlayClosed": True,
+                                        "samePageRefetches": 0,
+                                        "passed": True,
+                                    },
+                                    "passed": False,
+                                }
+                            ],
+                        },
+                    },
+                )
+
+            # 1. C6 negative_false_positive -> stage1_negative_contextmenu_intercept passes as ratcheted improvement
+            rep_improved = _c6_report(browser="chromium", case_id="neg_sample_05", ctx_prevented=True)
+            obs_imp, scopes_imp = rbr.extract_web_observations(rep_improved)
+            ev_dry = rbr.apply_ratchet_workflow(obs_imp, scopes_imp, bpath, tighten=False, commit="imp101")
+            self.assertEqual(ev_dry.verdict, "VERDICT: PASS (RATCHETED)")
+            self.assertTrue(ev_dry.passed)
+            self.assertEqual(ev_dry.exit_code, 0)
+            self.assertEqual(ev_dry.unlisted_regressions, [])
+            self.assertEqual(ev_dry.tightenable_entries, [])
+            self.assertEqual(len(ev_dry.ratcheted_known), 1)
+            self.assertEqual(
+                ev_dry.ratcheted_known[0]["subsumed_from"],
+                "web:chromium:neg_sample_05:C6:negative_false_positive",
+            )
+            self.assertEqual(len(ev_dry.narrowed_transitions), 1)
+            self.assertTrue(
+                any(
+                    "[RATCHET NARROW] web:chromium:neg_sample_05:C6:negative_false_positive -> "
+                    "web:chromium:neg_sample_05:C6:stage1_negative_contextmenu_intercept" in n
+                    for n in ev_dry.tighten_notices
+                ),
+                ev_dry.tighten_notices,
+            )
+            as_json = ev_dry.to_dict()
+            self.assertIn("narrowed_transitions", as_json)
+            self.assertEqual(len(as_json["narrowed_transitions"]), 1)
+            self.assertEqual(
+                as_json["narrowed_transitions"][0]["newKey"],
+                "web:chromium:neg_sample_05:C6:stage1_negative_contextmenu_intercept",
+            )
+            # Dry run must not mutate disk
+            self.assertEqual(
+                {e.key_str for e in rbr.load_baseline(bpath)},
+                {
+                    "web:chromium:neg_sample_05:C6:negative_false_positive",
+                    "web:webkit:neg_sample_13:C6:negative_false_positive",
+                },
+            )
+
+            # 1b. --tighten-ratchet narrows the entry one-way while keeping unevaluated webkit entry intact
+            ev_tight = rbr.apply_ratchet_workflow(obs_imp, scopes_imp, bpath, tighten=True, commit="imp101")
+            self.assertTrue(ev_tight.passed)
+            self.assertEqual(ev_tight.narrowed_count, 1)
+            narrowed_disk = {e.key_str for e in rbr.load_baseline(bpath)}
+            self.assertEqual(
+                narrowed_disk,
+                {
+                    "web:chromium:neg_sample_05:C6:stage1_negative_contextmenu_intercept",
+                    "web:webkit:neg_sample_13:C6:negative_false_positive",
+                },
+            )
+
+            # 2. Reverse direction (stage1_negative_contextmenu_intercept in baseline -> negative_false_positive) MUST FAIL!
+            rep_revert = _c6_report(browser="chromium", case_id="neg_sample_05", fake_popup=True)
+            obs_rev, scopes_rev = rbr.extract_web_observations(rep_revert)
+            ev_rev = rbr.apply_ratchet_workflow(obs_rev, scopes_rev, bpath, tighten=False, commit="rev102")
+            self.assertEqual(ev_rev.verdict, "VERDICT: FAIL (REGRESSION)")
+            self.assertFalse(ev_rev.passed)
+            self.assertEqual(ev_rev.exit_code, 1)
+            self.assertEqual([u.category for u in ev_rev.unlisted_regressions], ["negative_false_positive"])
+
+            # 3. No prior negative_false_positive in baseline -> stage1_negative_contextmenu_intercept MUST FAIL!
+            rep_unlisted = _c6_report(browser="chromium", case_id="neg_brand_new", ctx_prevented=True)
+            obs_un, scopes_un = rbr.extract_web_observations(rep_unlisted)
+            ev_un = rbr.apply_ratchet_workflow(obs_un, scopes_un, bpath, tighten=False, commit="un103")
+            self.assertEqual(ev_un.verdict, "VERDICT: FAIL (REGRESSION)")
+            self.assertFalse(ev_un.passed)
+            self.assertEqual([u.category for u in ev_un.unlisted_regressions], ["stage1_negative_contextmenu_intercept"])
+
+            # 6. Zero-tolerance observation on C6 (menu_conflict or same_page_refetch) with negative_false_positive in baseline MUST FAIL!
+            for label, rep_zt, expected_cat in (
+                (
+                    "menu_conflict",
+                    _c6_report(browser="webkit", case_id="neg_sample_13", ctx_prevented=True, page_unchanged=False),
+                    "menu_conflict",
+                ),
+                (
+                    "same_page_refetch",
+                    _c6_report(browser="webkit", case_id="neg_sample_13", same_page_refetches=1),
+                    "same_page_refetch",
+                ),
+            ):
+                with self.subTest(zt=label):
+                    obs_zt, scopes_zt = rbr.extract_web_observations(rep_zt)
+                    ev_zt = rbr.apply_ratchet_workflow(obs_zt, scopes_zt, bpath, tighten=True, commit="zt104")
+                    self.assertEqual(ev_zt.verdict, "VERDICT: FAIL (REGRESSION)")
+                    self.assertFalse(ev_zt.passed)
+                    self.assertEqual(ev_zt.exit_code, 1)
+                    self.assertIn(expected_cat, {v.category for v in ev_zt.zero_tolerance_violations})
+
+    def test_timeout_fixed_unmasked_tap_vs_lp_split_subsumption_and_fail_closed_guards(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-ratchet-split-sub-") as td:
+            bpath = Path(td) / "known_limitations.json"
+            initial = rbr.validate_and_parse_baseline({
+                "schemaVersion": 1,
+                "limitations": [
+                    # Case 1: standalone tap_sticker_timeout -> fixed, exposes tap_vs_lp_split
+                    {
+                        "platform": "web",
+                        "browser": "chromium",
+                        "caseId": "case_c05",
+                        "mode": "tap",
+                        "category": "tap_sticker_timeout",
+                        "max_metric_ceiling": {"not_opened": 1.0},
+                    },
+                    # Case 2: tap_sticker_timeout + pre-existing longPress:hollow_core -> tap fixed, exposes tap_vs_lp_split
+                    {
+                        "platform": "web",
+                        "browser": "webkit",
+                        "caseId": "case_c02",
+                        "mode": "tap",
+                        "category": "tap_sticker_timeout",
+                        "max_metric_ceiling": {"not_opened": 1.0},
+                    },
+                    {
+                        "platform": "web",
+                        "browser": "webkit",
+                        "caseId": "case_c02",
+                        "mode": "longPress",
+                        "category": "hollow_core",
+                        "max_metric_ceiling": {"core_opaque_deficit": 0.25},
+                    },
+                    # Case 3: BOTH tap & lp timeouts fixed -> replaced by ONE tap_vs_lp_split (strict shrink 2 -> 1)
+                    {
+                        "platform": "web",
+                        "browser": "chromium",
+                        "caseId": "case_both_to",
+                        "mode": "tap",
+                        "category": "tap_sticker_timeout",
+                        "max_metric_ceiling": {"not_opened": 1.0},
+                    },
+                    {
+                        "platform": "web",
+                        "browser": "chromium",
+                        "caseId": "case_both_to",
+                        "mode": "longPress",
+                        "category": "lp_sticker_timeout",
+                        "max_metric_ceiling": {"not_opened": 1.0},
+                    },
+                    # Case 4: unrelated newly-PASS entry (pure delete-only alongside narrowed entries)
+                    {
+                        "platform": "web",
+                        "browser": "chromium",
+                        "caseId": "case_pure_fix",
+                        "mode": "tap",
+                        "category": "hollow_core",
+                        "max_metric_ceiling": {"core_opaque_deficit": 0.20},
+                    },
+                ],
+            })
+            rbr.save_baseline_atomic(bpath, initial, commit="base200")
+
+            # 4a. Combined chromium + webkit run: all strict improvements pass ratcheted & tighten atomically
+            rep_chr = _make_web_report(
+                browser="chromium",
+                positive_results=[
+                    _make_pos_case("case_c05", consistency_fail=True, area_dev=0.3041, aspect_dev=0.1071),
+                    _make_pos_case("case_both_to", consistency_fail=True, area_dev=0.35, aspect_dev=0.12),
+                    _make_pos_case("case_pure_fix", tap_core=0.95),
+                ],
+            )
+            rep_wk = _make_web_report(
+                browser="webkit",
+                positive_results=[
+                    _make_pos_case(
+                        "case_c02",
+                        tap_core=0.95,
+                        lp_core=0.42,  # deficit 0.18 <= 0.25 ceiling
+                        consistency_fail=True,
+                        area_dev=0.4821,
+                        aspect_dev=0.0412,
+                    ),
+                ],
+            )
+            obs_c, scopes_c = rbr.extract_web_observations(rep_chr)
+            obs_w, scopes_w = rbr.extract_web_observations(rep_wk)
+            all_obs = rbr._dedupe_observations(obs_c + obs_w)
+            all_scopes = scopes_c | scopes_w
+
+            ev_dry = rbr.apply_ratchet_workflow(all_obs, all_scopes, bpath, tighten=False, commit="imp201")
+            self.assertEqual(ev_dry.verdict, "VERDICT: PASS (RATCHETED)")
+            self.assertTrue(ev_dry.passed)
+            self.assertEqual(ev_dry.unlisted_regressions, [])
+            # Subsumed timeout entries must NOT appear in pure delete-only tightenable_entries!
+            self.assertEqual(
+                {e.key_str for e in ev_dry.tightenable_entries},
+                {"web:chromium:case_pure_fix:tap:hollow_core"},
+            )
+            self.assertEqual(len(ev_dry.narrowed_transitions), 3)
+            ratcheted_by_key = {r["key"]: r for r in ev_dry.ratcheted_known}
+            self.assertEqual(
+                ratcheted_by_key["web:chromium:case_c05:tap_vs_lp:tap_vs_lp_split"]["subsumed_from"],
+                ["web:chromium:case_c05:tap:tap_sticker_timeout"],
+            )
+            self.assertEqual(
+                ratcheted_by_key["web:webkit:case_c02:tap_vs_lp:tap_vs_lp_split"]["subsumed_from"],
+                ["web:webkit:case_c02:tap:tap_sticker_timeout"],
+            )
+            self.assertEqual(
+                ratcheted_by_key["web:chromium:case_both_to:tap_vs_lp:tap_vs_lp_split"]["subsumed_from"],
+                [
+                    "web:chromium:case_both_to:tap:tap_sticker_timeout",
+                    "web:chromium:case_both_to:longPress:lp_sticker_timeout",
+                ],
+            )
+            self.assertTrue(any("[RATCHET NARROW]" in n for n in ev_dry.tighten_notices))
+
+            # Tighten atomically: 6 entries -> 4 entries (1 pure delete + 1 double-timeout shrink + 2 1-to-1 narrows)
+            ev_tight = rbr.apply_ratchet_workflow(all_obs, all_scopes, bpath, tighten=True, commit="imp201")
+            self.assertTrue(ev_tight.passed)
+            self.assertEqual(ev_tight.tightened_count, 1)
+            self.assertEqual(ev_tight.narrowed_count, 3)
+            after_map = {e.key_str: e for e in rbr.load_baseline(bpath)}
+            self.assertEqual(
+                set(after_map.keys()),
+                {
+                    "web:chromium:case_c05:tap_vs_lp:tap_vs_lp_split",
+                    "web:chromium:case_both_to:tap_vs_lp:tap_vs_lp_split",
+                    "web:webkit:case_c02:longPress:hollow_core",
+                    "web:webkit:case_c02:tap_vs_lp:tap_vs_lp_split",
+                },
+            )
+            self.assertAlmostEqual(
+                after_map["web:chromium:case_c05:tap_vs_lp:tap_vs_lp_split"].max_metric_ceiling["area_dev"],
+                0.3541,
+                places=4,
+            )
+            self.assertAlmostEqual(
+                after_map["web:webkit:case_c02:tap_vs_lp:tap_vs_lp_split"].max_metric_ceiling["area_dev"],
+                0.5321,
+                places=4,
+            )
+
+            # 4b. Subsequent run reverting to tap_sticker_timeout MUST FAIL!
+            rep_revert_to = _make_web_report(
+                browser="chromium",
+                positive_results=[_make_pos_case("case_c05", tap_opened=False, lp_opened=True)],
+            )
+            obs_rt, scopes_rt = rbr.extract_web_observations(rep_revert_to)
+            ev_rt = rbr.apply_ratchet_workflow(obs_rt, scopes_rt, bpath, tighten=False, commit="rev202")
+            self.assertEqual(ev_rt.verdict, "VERDICT: FAIL (REGRESSION)")
+            self.assertEqual([u.category for u in ev_rt.unlisted_regressions], ["tap_sticker_timeout"])
+
+            # 4c. Subsequent run breaching newly locked area_dev ceiling (0.40 > 0.3541) MUST FAIL!
+            rep_breach_new = _make_web_report(
+                browser="chromium",
+                positive_results=[_make_pos_case("case_c05", consistency_fail=True, area_dev=0.40, aspect_dev=0.10)],
+            )
+            obs_bn, scopes_bn = rbr.extract_web_observations(rep_breach_new)
+            ev_bn = rbr.apply_ratchet_workflow(obs_bn, scopes_bn, bpath, tighten=False, commit="br203")
+            self.assertEqual(ev_bn.verdict, "VERDICT: FAIL (REGRESSION)")
+            self.assertEqual(len(ev_bn.ceiling_breaches), 1)
+            self.assertEqual(ev_bn.ceiling_breaches[0]["key"], "web:chromium:case_c05:tap_vs_lp:tap_vs_lp_split")
+
+            # 5a. Unlisted tap_vs_lp_split with NO prior timeout in baseline MUST FAIL!
+            rep_unlisted_split = _make_web_report(
+                browser="chromium",
+                positive_results=[_make_pos_case("case_brand_new", consistency_fail=True, area_dev=0.35, aspect_dev=0.10)],
+            )
+            obs_us, scopes_us = rbr.extract_web_observations(rep_unlisted_split)
+            ev_us = rbr.apply_ratchet_workflow(obs_us, scopes_us, bpath, tighten=False, commit="us204")
+            self.assertEqual(ev_us.verdict, "VERDICT: FAIL (REGRESSION)")
+            self.assertEqual([u.category for u in ev_us.unlisted_regressions], ["tap_vs_lp_split"])
+
+            # 5b. Single-path new unlisted failure OR ceiling breach alongside tap_vs_lp_split MUST FAIL!
+            rbr.save_baseline_atomic(bpath, initial, commit="base200-reset")
+            rep_new_single_fail = _make_web_report(
+                browser="chromium",
+                positive_results=[
+                    _make_pos_case("case_c05", tap_core=0.40, consistency_fail=True, area_dev=0.32, aspect_dev=0.10)
+                ],
+            )
+            obs_sf, scopes_sf = rbr.extract_web_observations(rep_new_single_fail)
+            ev_sf = rbr.apply_ratchet_workflow(obs_sf, scopes_sf, bpath, tighten=True, commit="sf205")
+            self.assertEqual(ev_sf.verdict, "VERDICT: FAIL (REGRESSION)")
+            self.assertEqual(
+                {u.category for u in ev_sf.unlisted_regressions},
+                {"hollow_core", "tap_vs_lp_split"},
+            )
+            self.assertEqual(ev_sf.narrowed_transitions, [])
+            self.assertEqual(len(rbr.load_baseline(bpath)), len(initial), "failed run must never mutate baseline")
+
+            # Ceiling breach on longPress:hollow_core (lp_core=0.20 -> deficit=0.40 > 0.25) alongside tap_vs_lp_split MUST FAIL!
+            rep_lp_breach = _make_web_report(
+                browser="webkit",
+                positive_results=[
+                    _make_pos_case("case_c02", tap_core=0.95, lp_core=0.20, consistency_fail=True, area_dev=0.45, aspect_dev=0.05)
+                ],
+            )
+            obs_lb, scopes_lb = rbr.extract_web_observations(rep_lp_breach)
+            ev_lb = rbr.apply_ratchet_workflow(obs_lb, scopes_lb, bpath, tighten=True, commit="lb206")
+            self.assertEqual(ev_lb.verdict, "VERDICT: FAIL (REGRESSION)")
+            self.assertEqual(len(ev_lb.ceiling_breaches), 1)
+            self.assertEqual([u.category for u in ev_lb.unlisted_regressions], ["tap_vs_lp_split"])
+            self.assertEqual(ev_lb.narrowed_transitions, [])
+
+            # Backwards-compatible 2-arg call to tighten_baseline_entries still works unchanged
+            kept_only = rbr.tighten_baseline_entries(initial, [initial[-1]])
+            self.assertEqual(len(kept_only), len(initial) - 1)
+
 
 if __name__ == "__main__":
     unittest.main()

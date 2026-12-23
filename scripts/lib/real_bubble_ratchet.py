@@ -180,6 +180,25 @@ class LimitationEntry:
         return out
 
 
+@dataclass(frozen=True)
+class NarrowedTransition:
+    old_entries: tuple[LimitationEntry, ...]
+    new_entry: LimitationEntry
+    rule: str = ""
+
+    @property
+    def old_keys(self) -> list[str]:
+        return [e.key_str for e in self.old_entries]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule": self.rule,
+            "oldKeys": self.old_keys,
+            "newKey": self.new_entry.key_str,
+            "newEntry": self.new_entry.to_json_dict(),
+        }
+
+
 @dataclass
 class RatchetEvaluation:
     verdict: str
@@ -192,7 +211,9 @@ class RatchetEvaluation:
     ratcheted_known: list[dict[str, Any]]
     tightenable_entries: list[LimitationEntry]
     tighten_notices: list[str]
+    narrowed_transitions: list[NarrowedTransition] = field(default_factory=list)
     tightened_count: int = 0
+    narrowed_count: int = 0
     initialized_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
@@ -207,7 +228,9 @@ class RatchetEvaluation:
             "ratchetedKnown": list(self.ratcheted_known),
             "tightenableKeys": [e.key_str for e in self.tightenable_entries],
             "tightenNotices": list(self.tighten_notices),
+            "narrowed_transitions": [t.to_dict() for t in self.narrowed_transitions],
             "tightenedCount": self.tightened_count,
+            "narrowedCount": self.narrowed_count,
             "initializedCount": self.initialized_count,
         }
 
@@ -1224,22 +1247,26 @@ def evaluate_ratchet(
     baseline_map: dict[tuple[str, str, str, str, str], LimitationEntry] = {
         e.key: e for e in baseline_entries
     }
-    observed_keys: set[tuple[str, str, str, str, str]] = set()
+    observed_keys: set[tuple[str, str, str, str, str]] = {obs.key for obs in observations}
 
     zt_violations: list[FailureObservation] = []
     unlisted: list[FailureObservation] = []
     breaches: list[dict[str, Any]] = []
     ratcheted: list[dict[str, Any]] = []
+    unmatched: list[FailureObservation] = []
+    zt_scopes: set[tuple[str, str, str, str]] = set()
+    breach_scopes: set[tuple[str, str, str, str]] = set()
 
+    # Pass 1: Immutable zero-tolerance red lines FIRST, then exact 5-tuple baseline matching.
     for obs in observations:
-        observed_keys.add(obs.key)
         if obs.zero_tolerance or is_zero_tolerance_entry(obs.category, mode=obs.mode, case_id=obs.case_id):
             zt_violations.append(obs)
+            zt_scopes.add(obs.scope_key)
             continue
 
         entry = baseline_map.get(obs.key)
         if entry is None:
-            unlisted.append(obs)
+            unmatched.append(obs)
             continue
 
         within, breach_reasons = check_metric_ceiling(obs.metrics, entry.max_metric_ceiling)
@@ -1250,6 +1277,7 @@ def evaluate_ratchet(
                 "max_metric_ceiling": entry.max_metric_ceiling,
                 "reasons": breach_reasons,
             })
+            breach_scopes.add(obs.scope_key)
         else:
             ratcheted.append({
                 "key": obs.key_str,
@@ -1257,9 +1285,125 @@ def evaluate_ratchet(
                 "max_metric_ceiling": entry.max_metric_ceiling,
             })
 
+    # Pass 2: Strict monotonic severity subsumption for unmatched non-zero-tolerance observations.
+    # Neither Rule A nor Rule B can ever subsume a single-path (tap / longPress) failure, so any
+    # unmatched tap/longPress observation is guaranteed to be an unlisted regression.
+    bad_single_path_scopes: set[tuple[str, str, str, str]] = (
+        zt_scopes
+        | breach_scopes
+        | {o.scope_key for o in unmatched if o.mode in ("tap", "longPress")}
+    )
+    narrowed_transitions: list[NarrowedTransition] = []
+    subsumed_old_keys: set[tuple[str, str, str, str, str]] = set()
+
+    for obs in unmatched:
+        # Rule A: C6 negative_false_positive -> stage1_negative_contextmenu_intercept
+        # (Stage-2 rejected the false candidate with zero popup/page/overlay leak).
+        if obs.mode == "C6" and obs.category == "stage1_negative_contextmenu_intercept":
+            old_key = (obs.platform, obs.browser, obs.case_id, "C6", "negative_false_positive")
+            old = baseline_map.get(old_key)
+            has_other_c6_bad = (
+                obs.scope_key in zt_scopes
+                or obs.scope_key in breach_scopes
+                or any(o is not obs and o.scope_key == obs.scope_key for o in unmatched)
+            )
+            if (
+                old is not None
+                and old.key not in observed_keys
+                and old.key not in subsumed_old_keys
+                and not has_other_c6_bad
+            ):
+                narrowed_entry = LimitationEntry(
+                    platform=obs.platform,
+                    browser=obs.browser,
+                    case_id=obs.case_id,
+                    mode="C6",
+                    category="stage1_negative_contextmenu_intercept",
+                    max_metric_ceiling=compute_ceiling_for_metrics(obs.metrics),
+                    baseline_metrics=dict(obs.metrics),
+                    note=obs.detail[:160] if obs.detail else f"Narrowed from {old.key_str}",
+                )
+                subsumed_old_keys.add(old.key)
+                narrowed_transitions.append(
+                    NarrowedTransition(
+                        old_entries=(old,),
+                        new_entry=narrowed_entry,
+                        rule="c6_false_positive_to_stage1_intercept",
+                    )
+                )
+                ratcheted.append({
+                    "key": obs.key_str,
+                    "observed": obs.to_dict(),
+                    "max_metric_ceiling": narrowed_entry.max_metric_ceiling,
+                    "subsumed_from": old.key_str,
+                })
+                continue
+
+        # Rule B: Fixing a pre-existing tap_sticker_timeout and/or lp_sticker_timeout unmasks
+        # tap_vs_lp_split, provided neither tap nor longPress has any zero-tolerance, unlisted,
+        # or ceiling-breach failure in the current run.
+        if obs.mode == "tap_vs_lp" and obs.category == "tap_vs_lp_split":
+            candidate_timeout_keys = (
+                (obs.platform, obs.browser, obs.case_id, "tap", "tap_sticker_timeout"),
+                (obs.platform, obs.browser, obs.case_id, "longPress", "lp_sticker_timeout"),
+            )
+            has_active_timeout = any(k in observed_keys for k in candidate_timeout_keys)
+            subsumed_old = (
+                []
+                if has_active_timeout
+                else [
+                    baseline_map[k]
+                    for k in candidate_timeout_keys
+                    if k in baseline_map and k not in observed_keys and k not in subsumed_old_keys
+                ]
+            )
+            tap_scope = (obs.platform, obs.browser, obs.case_id, "tap")
+            lp_scope = (obs.platform, obs.browser, obs.case_id, "longPress")
+            has_split_or_path_bad = (
+                obs.scope_key in zt_scopes
+                or obs.scope_key in breach_scopes
+                or tap_scope in bad_single_path_scopes
+                or lp_scope in bad_single_path_scopes
+            )
+            if subsumed_old and not has_split_or_path_bad:
+                narrowed_entry = LimitationEntry(
+                    platform=obs.platform,
+                    browser=obs.browser,
+                    case_id=obs.case_id,
+                    mode="tap_vs_lp",
+                    category="tap_vs_lp_split",
+                    max_metric_ceiling=compute_ceiling_for_metrics(obs.metrics),
+                    baseline_metrics=dict(obs.metrics),
+                    note=(
+                        obs.detail[:160]
+                        if obs.detail
+                        else f"Narrowed from {', '.join(e.key_str for e in subsumed_old)}"
+                    ),
+                )
+                for oe in subsumed_old:
+                    subsumed_old_keys.add(oe.key)
+                narrowed_transitions.append(
+                    NarrowedTransition(
+                        old_entries=tuple(subsumed_old),
+                        new_entry=narrowed_entry,
+                        rule="timeout_fixed_unmasked_tap_vs_lp_split",
+                    )
+                )
+                ratcheted.append({
+                    "key": obs.key_str,
+                    "observed": obs.to_dict(),
+                    "max_metric_ceiling": narrowed_entry.max_metric_ceiling,
+                    "subsumed_from": [e.key_str for e in subsumed_old],
+                })
+                continue
+
+        unlisted.append(obs)
+
     failed_scopes: set[tuple[str, str, str, str]] = {obs.scope_key for obs in observations}
     tightenable: list[LimitationEntry] = []
     for entry in baseline_entries:
+        if entry.key in subsumed_old_keys:
+            continue
         if entry.scope_key not in evaluated_scopes or entry.key in observed_keys:
             continue
         if entry.scope_key in failed_scopes:
@@ -1279,6 +1423,10 @@ def evaluate_ratchet(
     tighten_notices = [
         f"[RATCHET TIGHTEN] {entry.key_str} is now PASS! Run with --tighten-ratchet to lock in the gain."
         for entry in tightenable
+    ] + [
+        f"[RATCHET NARROW] {' + '.join(tr.old_keys)} -> {tr.new_entry.key_str} "
+        f"(strict improvement; run with --tighten-ratchet to lock in the narrower ceiling)."
+        for tr in narrowed_transitions
     ]
 
     if zt_violations or unlisted or breaches:
@@ -1305,16 +1453,54 @@ def evaluate_ratchet(
         ratcheted_known=ratcheted,
         tightenable_entries=tightenable,
         tighten_notices=tighten_notices,
+        narrowed_transitions=narrowed_transitions,
     )
 
 
 def tighten_baseline_entries(
     baseline_entries: list[LimitationEntry],
     tightenable_entries: list[LimitationEntry],
+    replacements: list[NarrowedTransition] | None = None,
 ) -> list[LimitationEntry]:
-    """Strictly one-way delete-only ratchet tightening."""
+    """One-way ratchet tightening: delete newly-PASS entries and narrow subsumed transitions."""
     drop_keys = {e.key for e in tightenable_entries}
-    return [e for e in baseline_entries if e.key not in drop_keys]
+    if not replacements:
+        return [e for e in baseline_entries if e.key not in drop_keys]
+
+    existing_keys = {e.key for e in baseline_entries}
+    new_entries: list[LimitationEntry] = []
+    seen_new_keys: set[tuple[str, str, str, str, str]] = set()
+    for tr in replacements:
+        if not tr.old_entries:
+            raise RatchetConfigError("NarrowedTransition must reference at least one subsumed baseline entry")
+        if is_zero_tolerance_entry(
+            tr.new_entry.category,
+            mode=tr.new_entry.mode,
+            case_id=tr.new_entry.case_id,
+        ):
+            raise RatchetConfigError(
+                f"Refusing to write zero-tolerance entry during ratchet narrowing: {tr.new_entry.key_str}"
+            )
+        matched_old = [oe for oe in tr.old_entries if oe.key in existing_keys]
+        if not matched_old:
+            raise RatchetConfigError(
+                f"NarrowedTransition subsumed entry not found in baseline: {tr.old_keys}"
+            )
+        for oe in matched_old:
+            drop_keys.add(oe.key)
+        if tr.new_entry.key not in seen_new_keys:
+            seen_new_keys.add(tr.new_entry.key)
+            new_entries.append(tr.new_entry)
+
+    kept = [e for e in baseline_entries if e.key not in drop_keys]
+    kept_keys = {e.key for e in kept}
+    deduped_new = [e for e in new_entries if e.key not in kept_keys]
+    updated = sorted(kept + deduped_new, key=lambda x: x.key)
+    if len(updated) > len(baseline_entries):
+        raise RatchetConfigError(
+            f"Ratchet tightening invariant violated: updated count {len(updated)} > baseline count {len(baseline_entries)}"
+        )
+    return updated
 
 
 def init_baseline_from_observations(
@@ -1378,10 +1564,20 @@ def apply_ratchet_workflow(
 
     entries = load_baseline(baseline_path) if baseline_path.is_file() else []
     ev = evaluate_ratchet(observations, evaluated_scopes, entries, baseline_path=str(baseline_path))
-    if tighten and ev.passed and ev.tightenable_entries and baseline_path.is_file():
-        updated = tighten_baseline_entries(entries, ev.tightenable_entries)
+    if tighten and ev.passed and ev.tightenable_entries and baseline_path.is_file() or (
+        tighten and ev.passed and ev.narrowed_transitions and baseline_path.is_file()
+    ):
+        updated = tighten_baseline_entries(
+            entries,
+            ev.tightenable_entries,
+            replacements=ev.narrowed_transitions,
+        )
+        assert len(updated) <= len(entries), (
+            f"Ratchet tightening must never grow baseline ({len(updated)} > {len(entries)})"
+        )
         save_baseline_atomic(baseline_path, updated, commit=commit)
         ev.tightened_count = len(ev.tightenable_entries)
+        ev.narrowed_count = len(ev.narrowed_transitions)
     return ev
 
 
@@ -1393,6 +1589,10 @@ def format_ratchet_summary_text(ev: RatchetEvaluation) -> str:
         lines.append(
             f"[RATCHET TIGHTENED] Removed {ev.tightened_count} newly-PASS entry(ies) from {ev.baseline_path} (one-way delete-only)."
         )
+    if ev.narrowed_count > 0:
+        lines.append(
+            f"[RATCHET NARROWED] Narrowed {ev.narrowed_count} subsumed entry(ies) in {ev.baseline_path} (one-way monotonic)."
+        )
     if ev.initialized_count > 0:
         lines.append(
             f"[RATCHET INIT] Generated baseline with {ev.initialized_count} limitation(s) at {ev.baseline_path}."
@@ -1403,7 +1603,8 @@ def format_ratchet_summary_text(ev: RatchetEvaluation) -> str:
         f"unlistedRegressions={len(ev.unlisted_regressions)} | "
         f"ceilingBreaches={len(ev.ceiling_breaches)} | "
         f"ratchetedKnown={len(ev.ratcheted_known)} | "
-        f"tightenable={len(ev.tightenable_entries)}"
+        f"tightenable={len(ev.tightenable_entries)} | "
+        f"narrowable={len(ev.narrowed_transitions)}"
     )
     for o in ev.zero_tolerance_violations:
         lines.append(f"  [ZERO-TOLERANCE FAIL] {o.key_str}: {o.detail}")
@@ -1412,7 +1613,10 @@ def format_ratchet_summary_text(ev: RatchetEvaluation) -> str:
     for b in ev.ceiling_breaches:
         lines.append(f"  [CEILING BREACH]      {b['key']}: {'; '.join(b['reasons'])}")
     for r in ev.ratcheted_known:
-        lines.append(f"  [RATCHETED KNOWN]     {r['key']}: observed={r['observed']['metrics']} <= ceiling={r['max_metric_ceiling']}")
+        sub_note = f" (subsumed_from={r['subsumed_from']})" if "subsumed_from" in r else ""
+        lines.append(
+            f"  [RATCHETED KNOWN]     {r['key']}: observed={r['observed']['metrics']} <= ceiling={r['max_metric_ceiling']}{sub_note}"
+        )
     return "\n".join(lines)
 
 
