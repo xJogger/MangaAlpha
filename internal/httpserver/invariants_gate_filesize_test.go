@@ -22,10 +22,6 @@ const (
 // back within budget.
 var legacyGoFileLineCeilings = map[string]int{
 	// Production files (> 2,200 lines)
-	"internal/database/union.go":            6251, // Wave 3B pending split
-	"cmd/canaryprep/main.go":                6213, // Wave 3B pending split
-	"internal/database/retained_records.go": 4075, // Wave 3B pending split
-	"internal/bangumi/archive_index.go":     3407, // Wave 3B pending split
 	"internal/database/catalog.go":          2728,
 	"internal/database/startup_upgrade.go":  2669,
 	"internal/extmeta/index.go":             2597,
