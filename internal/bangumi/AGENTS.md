@@ -4,7 +4,7 @@
 
 ## 关键文件
 
-- `archive_index.go` / `archive_fts.go` / `archive_schedule.go`：离线主库、伴生 FTS5、增量升级与定时更新。
+- `archive_index.go` / `archive_online_update.go` / `archive_terms_upgrade.go` / `archive_fts.go` / `archive_schedule.go`：离线主库查询与只读挂载、在线镜像下载/ZIP 导入、词典/关系索引与后台两阶段热切升级、伴生 FTS5 与定时更新。
 - `match_decision.go` / `micro_engine_v2.go` / `masm_v2_cascade.go`：`ScrapeEngine v2` 评分、防误绑与级联决策。
 - `parser.go` / `parser_hybrid.go` / `phonetic.go` / `crosslingual_dict.go`：标题规范化、音素索引与跨语种词典。
 - `volume_probe.go` / `book_relations.go` / `tankobon_backfill.go` / `tracker.go`：零拆包子卷探针、单行本关系与进度追踪。
