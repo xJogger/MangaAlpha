@@ -303,6 +303,131 @@ def verify_bookshelf_filters_context_menu_and_modals(context, origin, root, page
     print("PASS Non-admin right-click on library pill does not open management context menu")
 
 
+def verify_narrow_mobile_dual_theme_layout(page, sid):
+    """Verify 360x800 narrow mobile viewport in light & dark themes has zero horizontal overflow
+    and keeps the fixed 5-Tab bottom navigation bar in-bounds without occluding bottom content."""
+    orig_viewport = page.viewport_size or {"width": 1280, "height": 720}
+    orig_theme_mode = page.evaluate("() => localStorage.getItem('fk115_theme_mode')")
+    try:
+        page.set_viewport_size({"width": 360, "height": 800})
+        for theme in ("light", "dark"):
+            page.evaluate(
+                """(mode) => {
+                    localStorage.setItem('fk115_theme_mode', mode);
+                    document.documentElement.setAttribute('data-theme', mode);
+                }""",
+                theme,
+            )
+            for route_label, path, content_selector, bottom_item_selector in (
+                ("bookshelf", "/libraries", "#library-cards a.poster-card", "#library-cards a.poster-card"),
+                ("series-detail", f"/series/{sid}", "#series-books-body", "#series-books-more-bar"),
+            ):
+                page.goto(path)
+                expect(page.locator(content_selector).first).to_be_visible()
+                page.wait_for_load_state("networkidle")
+                page.evaluate(
+                    "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+                )
+
+                active_theme = page.evaluate(
+                    "() => document.documentElement.getAttribute('data-theme')"
+                )
+                assert active_theme == theme, (
+                    f"{route_label} ({theme}): expected data-theme={theme!r}, got {active_theme!r}"
+                )
+
+                # 1. Zero horizontal overflow at 360px viewport width.
+                metrics = page.evaluate(
+                    """() => ({
+                        innerWidth: window.innerWidth,
+                        docScrollWidth: document.documentElement.scrollWidth,
+                        bodyScrollWidth: document.body ? document.body.scrollWidth : 0,
+                    })"""
+                )
+                assert metrics["docScrollWidth"] <= metrics["innerWidth"], (
+                    f"{route_label} ({theme}) horizontal overflow: "
+                    f"documentElement.scrollWidth={metrics['docScrollWidth']} > innerWidth={metrics['innerWidth']}"
+                )
+                assert metrics["bodyScrollWidth"] <= metrics["innerWidth"], (
+                    f"{route_label} ({theme}) body horizontal overflow: "
+                    f"body.scrollWidth={metrics['bodyScrollWidth']} > innerWidth={metrics['innerWidth']}"
+                )
+
+                # 2. Fixed 5-Tab bottom navigation bar buttons fit strictly inside [0, 360].
+                tabbar = page.locator("#mobile-tabbar")
+                expect(tabbar).to_be_visible()
+                tabbar_box = tabbar.bounding_box()
+                assert tabbar_box is not None and tabbar_box["height"] > 0, (
+                    f"{route_label} ({theme}): #mobile-tabbar missing valid bounding box: {tabbar_box}"
+                )
+                tab_items = tabbar.locator(".mobile-tabbar-item")
+                tab_count = tab_items.count()
+                assert tab_count == 5, (
+                    f"{route_label} ({theme}): expected 5 bottom nav buttons, got {tab_count}"
+                )
+                prev_right = -1.0
+                for idx in range(tab_count):
+                    btn = tab_items.nth(idx)
+                    expect(btn).to_be_visible()
+                    box = btn.bounding_box()
+                    assert box is not None and box["width"] > 0 and box["height"] > 0, (
+                        f"{route_label} ({theme}) tab #{idx}: invalid box {box}"
+                    )
+                    assert box["x"] >= 0 and (box["x"] + box["width"]) <= 360.0 + 0.5, (
+                        f"{route_label} ({theme}) tab #{idx} outside [0, 360]: {box}"
+                    )
+                    assert box["x"] >= prev_right - 0.5, (
+                        f"{route_label} ({theme}) tab #{idx} overlaps previous tab: prev_right={prev_right}, box={box}"
+                    )
+                    prev_right = box["x"] + box["width"]
+
+                # 3. Scrolling to the very bottom must leave bottom core content unobstructed by #mobile-tabbar.
+                page.evaluate(
+                    """() => new Promise(resolve => {
+                        window.scrollTo(0, document.documentElement.scrollHeight);
+                        requestAnimationFrame(() => requestAnimationFrame(resolve));
+                    })"""
+                )
+                tabbar_after_scroll = tabbar.bounding_box()
+                assert tabbar_after_scroll is not None
+                last_core = page.locator(bottom_item_selector).last
+                expect(last_core).to_be_visible()
+                last_box = last_core.bounding_box()
+                assert last_box is not None and last_box["height"] > 0, (
+                    f"{route_label} ({theme}): bottom core element {bottom_item_selector!r} missing box"
+                )
+                last_bottom = last_box["y"] + last_box["height"]
+                assert last_bottom <= tabbar_after_scroll["y"] + 1.0, (
+                    f"{route_label} ({theme}): bottom content occluded by #mobile-tabbar "
+                    f"(content bottom={last_bottom:.1f} > tabbar top={tabbar_after_scroll['y']:.1f})"
+                )
+                page_shell_pad_bottom = page.evaluate(
+                    """() => {
+                        const el = document.querySelector('.page-shell');
+                        return el ? parseFloat(getComputedStyle(el).paddingBottom || '0') : 0;
+                    }"""
+                )
+                assert page_shell_pad_bottom >= tabbar_after_scroll["height"], (
+                    f"{route_label} ({theme}): .page-shell padding-bottom {page_shell_pad_bottom:.1f}px "
+                    f"< #mobile-tabbar height {tabbar_after_scroll['height']:.1f}px"
+                )
+    finally:
+        page.set_viewport_size(orig_viewport)
+        page.evaluate(
+            """(mode) => {
+                if (mode === null) {
+                    localStorage.removeItem('fk115_theme_mode');
+                } else {
+                    localStorage.setItem('fk115_theme_mode', mode);
+                }
+                const dark = mode === 'dark' || (mode !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+                document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+            }""",
+            orig_theme_mode,
+        )
+    print("PASS 360x800 narrow mobile dual-theme (light/dark) zero-overflow and 5-Tab non-occlusion verified")
+
+
 def verify(context, origin, root, sid, bid, browser_name="chromium"):
     page = context.new_page()
     requests, errors = [], []
@@ -452,6 +577,7 @@ def verify(context, origin, root, sid, bid, browser_name="chromium"):
     print("PASS Library taxonomy queries stay deferred until advanced filter panel/pickers expand")
 
     verify_bookshelf_filters_context_menu_and_modals(context, origin, root, page, sid)
+    verify_narrow_mobile_dual_theme_layout(page, sid)
     assert not errors, errors
 
     headers = {"Origin": origin, "X-FK115-UI": "1"}

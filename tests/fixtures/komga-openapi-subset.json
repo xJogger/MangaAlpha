@@ -1,0 +1,660 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "MangaAlpha Komga REST Compatibility Subset",
+    "version": "1.0.0",
+    "description": "Trimmed Komga OpenAPI response schema contract covering MangaAlpha's compatible REST endpoints, non-null array guarantees, and pagination wrappers."
+  },
+  "paths": {
+    "/api/v1/libraries": {
+      "implemented": true,
+      "expectedStatus": 200,
+      "responseSchema": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/LibraryDto" }
+      }
+    },
+    "/api/v1/series": {
+      "implemented": true,
+      "expectedStatus": 200,
+      "responseSchema": { "$ref": "#/components/schemas/PageSeriesDto" }
+    },
+    "/api/v1/series/{id}": {
+      "implemented": true,
+      "expectedStatus": 200,
+      "responseSchema": { "$ref": "#/components/schemas/SeriesDto" }
+    },
+    "/api/v1/series/{id}/books": {
+      "implemented": true,
+      "expectedStatus": 200,
+      "responseSchema": { "$ref": "#/components/schemas/PageBookDto" }
+    },
+    "/api/v1/books/{id}": {
+      "implemented": true,
+      "expectedStatus": 200,
+      "responseSchema": { "$ref": "#/components/schemas/BookDto" }
+    },
+    "/api/v1/books/{id}/pages": {
+      "implemented": true,
+      "expectedStatus": 200,
+      "responseSchema": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/PageDto" }
+      }
+    },
+    "/api/v1/books/{id}/manifest": {
+      "implemented": false,
+      "expectedStatus": 404,
+      "notes": "MangaAlpha serves Komga page listings at /api/v1/books/{id}/pages; Readium WebPub /manifest is not currently implemented and returns a structured JSON 404 NOT_FOUND.",
+      "responseSchema": { "$ref": "#/components/schemas/ErrorDto" }
+    },
+    "/api/v1/collections": {
+      "implemented": true,
+      "expectedStatus": 200,
+      "responseSchema": { "$ref": "#/components/schemas/PageCollectionDto" }
+    },
+    "/api/v1/readlists": {
+      "implemented": true,
+      "expectedStatus": 200,
+      "responseSchema": { "$ref": "#/components/schemas/PageReadListDto" }
+    },
+    "/api/v2/authors": {
+      "implemented": true,
+      "expectedStatus": 200,
+      "responseSchema": { "$ref": "#/components/schemas/PageAuthorDto" }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ErrorDto": {
+        "type": "object",
+        "required": ["error", "message"],
+        "properties": {
+          "error": { "type": "string" },
+          "message": { "type": "string" }
+        }
+      },
+      "SortDto": {
+        "type": "object",
+        "required": ["empty", "sorted", "unsorted"],
+        "properties": {
+          "empty": { "type": "boolean" },
+          "sorted": { "type": "boolean" },
+          "unsorted": { "type": "boolean" }
+        }
+      },
+      "PageableDto": {
+        "type": "object",
+        "required": ["sort", "offset", "pageNumber", "pageSize", "paged", "unpaged"],
+        "properties": {
+          "sort": { "$ref": "#/components/schemas/SortDto" },
+          "offset": { "type": "integer" },
+          "pageNumber": { "type": "integer" },
+          "pageSize": { "type": "integer" },
+          "paged": { "type": "boolean" },
+          "unpaged": { "type": "boolean" }
+        }
+      },
+      "LibraryDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "root",
+          "unavailable",
+          "importComicInfoBook",
+          "importComicInfoSeries",
+          "importComicInfoSeriesAppendVolume",
+          "importComicInfoCollection",
+          "importComicInfoReadList",
+          "importEpubBook",
+          "importEpubSeries",
+          "importMylarSeries",
+          "importLocalArtwork",
+          "importBarcodeIsbn",
+          "scanForceModifiedTime",
+          "scanOnStartup",
+          "scanInterval",
+          "scanCbx",
+          "scanPdf",
+          "scanEpub",
+          "scanDirectoryExclusions",
+          "repairExtensions",
+          "convertToCbz",
+          "emptyTrashAfterScan",
+          "seriesCover",
+          "hashFiles",
+          "hashPages",
+          "hashKoreader",
+          "analyzeDimensions",
+          "oneshotsDirectory"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "root": { "type": "string" },
+          "unavailable": { "type": "boolean" },
+          "importComicInfoBook": { "type": "boolean" },
+          "importComicInfoSeries": { "type": "boolean" },
+          "importComicInfoSeriesAppendVolume": { "type": "boolean" },
+          "importComicInfoCollection": { "type": "boolean" },
+          "importComicInfoReadList": { "type": "boolean" },
+          "importEpubBook": { "type": "boolean" },
+          "importEpubSeries": { "type": "boolean" },
+          "importMylarSeries": { "type": "boolean" },
+          "importLocalArtwork": { "type": "boolean" },
+          "importBarcodeIsbn": { "type": "boolean" },
+          "scanForceModifiedTime": { "type": "boolean" },
+          "scanOnStartup": { "type": "boolean" },
+          "scanInterval": { "type": "string" },
+          "scanCbx": { "type": "boolean" },
+          "scanPdf": { "type": "boolean" },
+          "scanEpub": { "type": "boolean" },
+          "scanDirectoryExclusions": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "repairExtensions": { "type": "boolean" },
+          "convertToCbz": { "type": "boolean" },
+          "emptyTrashAfterScan": { "type": "boolean" },
+          "seriesCover": { "type": "string" },
+          "hashFiles": { "type": "boolean" },
+          "hashPages": { "type": "boolean" },
+          "hashKoreader": { "type": "boolean" },
+          "analyzeDimensions": { "type": "boolean" },
+          "oneshotsDirectory": { "type": "string", "nullable": true }
+        }
+      },
+      "AuthorDto": {
+        "type": "object",
+        "required": ["name", "role"],
+        "properties": {
+          "name": { "type": "string" },
+          "role": { "type": "string" }
+        }
+      },
+      "WebLinkDto": {
+        "type": "object",
+        "required": ["label", "url"],
+        "properties": {
+          "label": { "type": "string" },
+          "url": { "type": "string" }
+        }
+      },
+      "AlternateTitleDto": {
+        "type": "object",
+        "required": ["label", "title"],
+        "properties": {
+          "label": { "type": "string" },
+          "title": { "type": "string" }
+        }
+      },
+      "SeriesMetadataDto": {
+        "type": "object",
+        "required": [
+          "status",
+          "statusLock",
+          "created",
+          "lastModified",
+          "title",
+          "titleLock",
+          "titleSort",
+          "titleSortLock",
+          "summary",
+          "summaryLock",
+          "readingDirection",
+          "readingDirectionLock",
+          "publisher",
+          "publisherLock",
+          "ageRating",
+          "ageRatingLock",
+          "language",
+          "languageLock",
+          "genres",
+          "genresLock",
+          "tags",
+          "tagsLock",
+          "totalBookCount",
+          "totalBookCountLock",
+          "sharingLabels",
+          "sharingLabelsLock",
+          "links",
+          "linksLock",
+          "alternateTitles",
+          "alternateTitlesLock"
+        ],
+        "properties": {
+          "status": { "type": "string" },
+          "statusLock": { "type": "boolean" },
+          "created": { "type": "string" },
+          "lastModified": { "type": "string" },
+          "title": { "type": "string" },
+          "titleLock": { "type": "boolean" },
+          "titleSort": { "type": "string" },
+          "titleSortLock": { "type": "boolean" },
+          "summary": { "type": "string" },
+          "summaryLock": { "type": "boolean" },
+          "readingDirection": { "type": "string" },
+          "readingDirectionLock": { "type": "boolean" },
+          "publisher": { "type": "string" },
+          "publisherLock": { "type": "boolean" },
+          "ageRating": { "type": "integer", "nullable": true },
+          "ageRatingLock": { "type": "boolean" },
+          "language": { "type": "string" },
+          "languageLock": { "type": "boolean" },
+          "genres": { "type": "array", "items": { "type": "string" } },
+          "genresLock": { "type": "boolean" },
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "tagsLock": { "type": "boolean" },
+          "totalBookCount": { "type": "integer", "nullable": true },
+          "totalBookCountLock": { "type": "boolean" },
+          "sharingLabels": { "type": "array", "items": { "type": "string" } },
+          "sharingLabelsLock": { "type": "boolean" },
+          "links": { "type": "array", "items": { "$ref": "#/components/schemas/WebLinkDto" } },
+          "linksLock": { "type": "boolean" },
+          "alternateTitles": { "type": "array", "items": { "$ref": "#/components/schemas/AlternateTitleDto" } },
+          "alternateTitlesLock": { "type": "boolean" }
+        }
+      },
+      "SeriesBooksMetadataDto": {
+        "type": "object",
+        "required": [
+          "authors",
+          "tags",
+          "releaseDate",
+          "summary",
+          "summaryNumber",
+          "created",
+          "lastModified"
+        ],
+        "properties": {
+          "authors": { "type": "array", "items": { "$ref": "#/components/schemas/AuthorDto" } },
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "releaseDate": { "type": "string", "nullable": true },
+          "summary": { "type": "string" },
+          "summaryNumber": { "type": "string" },
+          "created": { "type": "string" },
+          "lastModified": { "type": "string" }
+        }
+      },
+      "SeriesDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "libraryId",
+          "name",
+          "url",
+          "created",
+          "lastModified",
+          "fileLastModified",
+          "booksCount",
+          "booksReadCount",
+          "booksUnreadCount",
+          "booksInProgressCount",
+          "metadata",
+          "booksMetadata",
+          "deleted",
+          "oneshot"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "libraryId": { "type": "string" },
+          "name": { "type": "string" },
+          "url": { "type": "string" },
+          "created": { "type": "string" },
+          "lastModified": { "type": "string" },
+          "fileLastModified": { "type": "string" },
+          "booksCount": { "type": "integer" },
+          "booksReadCount": { "type": "integer" },
+          "booksUnreadCount": { "type": "integer" },
+          "booksInProgressCount": { "type": "integer" },
+          "scrapeCandidates": { "type": "array", "items": { "type": "object" } },
+          "metadata": { "$ref": "#/components/schemas/SeriesMetadataDto" },
+          "booksMetadata": { "$ref": "#/components/schemas/SeriesBooksMetadataDto" },
+          "deleted": { "type": "boolean" },
+          "oneshot": { "type": "boolean" }
+        }
+      },
+      "BookMediaDto": {
+        "type": "object",
+        "required": [
+          "status",
+          "mediaType",
+          "pagesCount",
+          "comment",
+          "mediaProfile",
+          "epubDivinaCompatible",
+          "epubIsKepub"
+        ],
+        "properties": {
+          "status": { "type": "string", "enum": ["READY", "UNKNOWN", "ERROR", "UNSUPPORTED", "OUTDATED"] },
+          "mediaType": { "type": "string" },
+          "pagesCount": { "type": "integer" },
+          "comment": { "type": "string" },
+          "mediaProfile": { "type": "string", "enum": ["DIVINA", "PDF", "EPUB"] },
+          "epubDivinaCompatible": { "type": "boolean" },
+          "epubIsKepub": { "type": "boolean" }
+        }
+      },
+      "BookMetadataDto": {
+        "type": "object",
+        "required": [
+          "title",
+          "titleLock",
+          "summary",
+          "summaryLock",
+          "number",
+          "numberLock",
+          "numberSort",
+          "numberSortLock",
+          "releaseDate",
+          "releaseDateLock",
+          "authors",
+          "authorsLock",
+          "tags",
+          "tagsLock",
+          "isbn",
+          "isbnLock",
+          "links",
+          "linksLock",
+          "created",
+          "lastModified"
+        ],
+        "properties": {
+          "title": { "type": "string" },
+          "titleLock": { "type": "boolean" },
+          "summary": { "type": "string" },
+          "summaryLock": { "type": "boolean" },
+          "number": { "type": "string" },
+          "numberLock": { "type": "boolean" },
+          "numberSort": { "type": "number" },
+          "numberSortLock": { "type": "boolean" },
+          "releaseDate": { "type": "string", "nullable": true },
+          "releaseDateLock": { "type": "boolean" },
+          "authors": { "type": "array", "items": { "$ref": "#/components/schemas/AuthorDto" } },
+          "authorsLock": { "type": "boolean" },
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "tagsLock": { "type": "boolean" },
+          "isbn": { "type": "string" },
+          "isbnLock": { "type": "boolean" },
+          "links": { "type": "array", "items": { "$ref": "#/components/schemas/WebLinkDto" } },
+          "linksLock": { "type": "boolean" },
+          "created": { "type": "string" },
+          "lastModified": { "type": "string" }
+        }
+      },
+      "BookReadProgressDto": {
+        "type": "object",
+        "required": ["page", "completed", "readDate", "created", "lastModified", "deviceId", "deviceName"],
+        "properties": {
+          "page": { "type": "integer" },
+          "completed": { "type": "boolean" },
+          "readDate": { "type": "string" },
+          "created": { "type": "string" },
+          "lastModified": { "type": "string" },
+          "deviceId": { "type": "string" },
+          "deviceName": { "type": "string" }
+        }
+      },
+      "BookDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "seriesId",
+          "seriesTitle",
+          "libraryId",
+          "name",
+          "url",
+          "number",
+          "created",
+          "lastModified",
+          "fileLastModified",
+          "sizeBytes",
+          "size",
+          "fileHash",
+          "media",
+          "metadata",
+          "readProgress",
+          "deleted",
+          "oneshot"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "seriesId": { "type": "string" },
+          "seriesTitle": { "type": "string" },
+          "libraryId": { "type": "string" },
+          "name": { "type": "string" },
+          "url": { "type": "string" },
+          "number": { "type": "integer" },
+          "created": { "type": "string" },
+          "lastModified": { "type": "string" },
+          "fileLastModified": { "type": "string" },
+          "sizeBytes": { "type": "integer" },
+          "size": { "type": "string" },
+          "fileHash": { "type": "string" },
+          "media": { "$ref": "#/components/schemas/BookMediaDto" },
+          "metadata": { "$ref": "#/components/schemas/BookMetadataDto" },
+          "readProgress": { "$ref": "#/components/schemas/BookReadProgressDto", "nullable": true },
+          "deleted": { "type": "boolean" },
+          "oneshot": { "type": "boolean" }
+        }
+      },
+      "PageDto": {
+        "type": "object",
+        "required": ["number", "fileName", "mediaType", "width", "height", "sizeBytes", "size"],
+        "properties": {
+          "number": { "type": "integer" },
+          "fileName": { "type": "string" },
+          "mediaType": { "type": "string" },
+          "width": { "type": "integer", "nullable": true },
+          "height": { "type": "integer", "nullable": true },
+          "sizeBytes": { "type": "integer" },
+          "size": { "type": "string" }
+        }
+      },
+      "CollectionDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "ordered",
+          "seriesIds",
+          "createdDate",
+          "lastModifiedDate",
+          "filtered"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "ordered": { "type": "boolean" },
+          "seriesIds": { "type": "array", "items": { "type": "string" } },
+          "createdDate": { "type": "string" },
+          "lastModifiedDate": { "type": "string" },
+          "filtered": { "type": "boolean" }
+        }
+      },
+      "ReadListDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "summary",
+          "ordered",
+          "bookIds",
+          "createdDate",
+          "lastModifiedDate",
+          "filtered"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "summary": { "type": "string" },
+          "ordered": { "type": "boolean" },
+          "bookIds": { "type": "array", "items": { "type": "string" } },
+          "createdDate": { "type": "string" },
+          "lastModifiedDate": { "type": "string" },
+          "filtered": { "type": "boolean" }
+        }
+      },
+      "PageSeriesDto": {
+        "type": "object",
+        "isPageWrapper": true,
+        "required": [
+          "content",
+          "pageable",
+          "totalElements",
+          "totalPages",
+          "last",
+          "size",
+          "number",
+          "sort",
+          "numberOfElements",
+          "first",
+          "empty"
+        ],
+        "properties": {
+          "content": { "type": "array", "items": { "$ref": "#/components/schemas/SeriesDto" } },
+          "pageable": { "$ref": "#/components/schemas/PageableDto" },
+          "totalElements": { "type": "integer" },
+          "totalPages": { "type": "integer" },
+          "last": { "type": "boolean" },
+          "size": { "type": "integer" },
+          "number": { "type": "integer" },
+          "sort": { "$ref": "#/components/schemas/SortDto" },
+          "numberOfElements": { "type": "integer" },
+          "first": { "type": "boolean" },
+          "empty": { "type": "boolean" }
+        }
+      },
+      "PageBookDto": {
+        "type": "object",
+        "isPageWrapper": true,
+        "required": [
+          "content",
+          "pageable",
+          "totalElements",
+          "totalPages",
+          "last",
+          "size",
+          "number",
+          "sort",
+          "numberOfElements",
+          "first",
+          "empty"
+        ],
+        "properties": {
+          "content": { "type": "array", "items": { "$ref": "#/components/schemas/BookDto" } },
+          "pageable": { "$ref": "#/components/schemas/PageableDto" },
+          "totalElements": { "type": "integer" },
+          "totalPages": { "type": "integer" },
+          "last": { "type": "boolean" },
+          "size": { "type": "integer" },
+          "number": { "type": "integer" },
+          "sort": { "$ref": "#/components/schemas/SortDto" },
+          "numberOfElements": { "type": "integer" },
+          "first": { "type": "boolean" },
+          "empty": { "type": "boolean" }
+        }
+      },
+      "PageCollectionDto": {
+        "type": "object",
+        "isPageWrapper": true,
+        "required": [
+          "content",
+          "pageable",
+          "totalElements",
+          "totalPages",
+          "last",
+          "size",
+          "number",
+          "sort",
+          "numberOfElements",
+          "first",
+          "empty"
+        ],
+        "properties": {
+          "content": { "type": "array", "items": { "$ref": "#/components/schemas/CollectionDto" } },
+          "pageable": { "$ref": "#/components/schemas/PageableDto" },
+          "totalElements": { "type": "integer" },
+          "totalPages": { "type": "integer" },
+          "last": { "type": "boolean" },
+          "size": { "type": "integer" },
+          "number": { "type": "integer" },
+          "sort": { "$ref": "#/components/schemas/SortDto" },
+          "numberOfElements": { "type": "integer" },
+          "first": { "type": "boolean" },
+          "empty": { "type": "boolean" }
+        }
+      },
+      "PageReadListDto": {
+        "type": "object",
+        "isPageWrapper": true,
+        "required": [
+          "content",
+          "pageable",
+          "totalElements",
+          "totalPages",
+          "last",
+          "size",
+          "number",
+          "sort",
+          "numberOfElements",
+          "first",
+          "empty"
+        ],
+        "properties": {
+          "content": { "type": "array", "items": { "$ref": "#/components/schemas/ReadListDto" } },
+          "pageable": { "$ref": "#/components/schemas/PageableDto" },
+          "totalElements": { "type": "integer" },
+          "totalPages": { "type": "integer" },
+          "last": { "type": "boolean" },
+          "size": { "type": "integer" },
+          "number": { "type": "integer" },
+          "sort": { "$ref": "#/components/schemas/SortDto" },
+          "numberOfElements": { "type": "integer" },
+          "first": { "type": "boolean" },
+          "empty": { "type": "boolean" }
+        }
+      },
+      "PageAuthorDto": {
+        "type": "object",
+        "isPageWrapper": true,
+        "required": [
+          "content",
+          "pageable",
+          "totalElements",
+          "totalPages",
+          "last",
+          "size",
+          "number",
+          "sort",
+          "numberOfElements",
+          "first",
+          "empty"
+        ],
+        "properties": {
+          "content": { "type": "array", "items": { "$ref": "#/components/schemas/AuthorDto" } },
+          "pageable": { "$ref": "#/components/schemas/PageableDto" },
+          "totalElements": { "type": "integer" },
+          "totalPages": { "type": "integer" },
+          "last": { "type": "boolean" },
+          "size": { "type": "integer" },
+          "number": { "type": "integer" },
+          "sort": { "$ref": "#/components/schemas/SortDto" },
+          "numberOfElements": { "type": "integer" },
+          "first": { "type": "boolean" },
+          "empty": { "type": "boolean" }
+        }
+      },
+      "WebPubManifestDto": {
+        "type": "object",
+        "required": ["metadata", "links", "readingOrder"],
+        "properties": {
+          "metadata": { "type": "object" },
+          "links": { "type": "array", "items": { "type": "object" } },
+          "readingOrder": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    }
+  }
+}
