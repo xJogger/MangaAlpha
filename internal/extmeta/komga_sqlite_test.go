@@ -482,7 +482,7 @@ INSERT INTO wal_only VALUES(42);`); err != nil {
 	if err := os.Chmod(readDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(readDir, 0o700)
+	defer func() { _ = os.Chmod(readDir, 0o700) }()
 	readOnly, err := openKomgaReadOnlySQLite(readPath)
 	if err != nil {
 		t.Fatal(err)
@@ -511,7 +511,7 @@ INSERT INTO wal_only VALUES(42);`); err != nil {
 	if err := os.Chmod(copyDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(copyDir, 0o700)
+	defer func() { _ = os.Chmod(copyDir, 0o700) }()
 	fallback, checkpointedOnly, err := openKomgaSQLiteSnapshot(copyPath)
 	if err != nil {
 		t.Fatal(err)

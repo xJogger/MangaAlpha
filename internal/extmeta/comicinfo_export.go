@@ -1509,7 +1509,7 @@ func loadComicInfoSeriesMetaBatch(ctx context.Context, db *sql.DB, seriesIDs []s
 	for i, id := range seriesIDs {
 		args[i] = id
 	}
-	rows, err := db.QueryContext(ctx, `
+	rows, err := db.QueryContext(ctx, database.ExpandInPlaceholders(`
 SELECT series_id, bgm_subject_id, COALESCE(scrape_status,''), COALESCE(match_origin,''),
        COALESCE(ext_source_id,''), COALESCE(ext_entry_id,''), COALESCE(cover_source,'auto'),
        COALESCE(status,''), COALESCE(title,''), COALESCE(title_sort,''), COALESCE(summary,''),
@@ -1526,7 +1526,7 @@ SELECT series_id, bgm_subject_id, COALESCE(scrape_status,''), COALESCE(match_ori
        COALESCE(authors_lock,0), COALESCE(alternate_titles_lock,0), COALESCE(links_lock,0),
        COALESCE(sharing_labels_lock,0), COALESCE(nsfw_lock,0)
 FROM series_metadata
-WHERE series_id IN `+database.Placeholders(len(seriesIDs)), args...)
+WHERE series_id IN (?...)`, len(seriesIDs)), args...)
 	if err != nil {
 		return nil, err
 	}

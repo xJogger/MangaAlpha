@@ -165,6 +165,7 @@ FROM books old CROSS JOIN books new WHERE old.id=? AND new.id=?`)
 		{"book_page_progress", "last_loaded_page,max_loaded_page,page_count,updated_at",
 			"last_loaded_page=excluded.last_loaded_page,max_loaded_page=excluded.max_loaded_page,page_count=excluded.page_count,updated_at=excluded.updated_at", "updated_at"},
 	} {
+		//nolint:gosec // G202: table/columns/fields come from hardcoded regroup table descriptors
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO `+item.table+`(user_id,book_id,series_id,`+item.columns+`)
 SELECT old.user_id,m.new_id,m.new_series,`+item.columns+`
@@ -213,6 +214,7 @@ WHERE item_type='comic' AND item_id IN (SELECT old_id FROM union_regroup_books W
 	}
 
 	for _, table := range []string{"book_source_bindings", "book_cover_candidates"} {
+		//nolint:gosec // G202: table comes from hardcoded 2-element literal slice
 		if _, err := tx.ExecContext(ctx, `
 UPDATE OR IGNORE `+table+` AS old SET book_id=m.new_id FROM union_regroup_books m WHERE old.book_id=m.old_id`); err != nil {
 			return err
@@ -226,6 +228,7 @@ UPDATE OR IGNORE `+table+` AS old SET book_id=m.new_id FROM union_regroup_books 
 	} {
 		// Archive versions start with the file ID. Union directory IDs
 		// contain NUL, so the comparison and splice must use byte offsets.
+		//nolint:gosec // G202: item fields come from hardcoded regroup table descriptors
 		if _, err := tx.ExecContext(ctx, `
 UPDATE OR IGNORE `+item.table+` AS old
 SET `+item.id+`=m.new_id,

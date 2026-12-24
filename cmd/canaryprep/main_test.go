@@ -376,9 +376,13 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer fkRows.Close()
 	fkViolations := 0
 	for fkRows.Next() {
 		fkViolations++
+	}
+	if err := fkRows.Err(); err != nil {
+		t.Fatal(err)
 	}
 	_ = fkRows.Close()
 	if fkViolations != 0 {
@@ -1402,7 +1406,9 @@ VALUES('secondary-admin', 'canaryadmin', ?, 'admin', 1, 1, 1, 0, ?, ?)`,
 		_ = a.Shutdown(shutCtx)
 		cancel()
 		_ = a.Close()
-		<-errCh
+		if exitErr := <-errCh; exitErr != nil {
+			t.Logf("app exit: %v", exitErr)
+		}
 		if res.StatusCode != http.StatusOK {
 			t.Fatalf("GET /admin/api/status = %d, want 200 (body=%s)", res.StatusCode, string(body))
 		}
@@ -3414,7 +3420,9 @@ func TestCanaryPrepPreV470SchemaEndToEndPrepareUpgradeAuditAndThumbnailProbes(t 
 		_ = a.Shutdown(shutCtx)
 		cancel()
 		_ = a.Close()
-		<-errCh
+		if exitErr := <-errCh; exitErr != nil {
+			t.Logf("app exit: %v", exitErr)
+		}
 	}()
 
 	origin := "http://" + a.ListenAddr()

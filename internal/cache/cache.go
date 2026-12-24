@@ -578,28 +578,28 @@ func (m *Manager) DeleteBookPages(ctx context.Context, bookIDs []string) error {
 		}
 		seen[bookID] = true
 		prefix := bookID + ":"
-		rows, err := m.store.DB().QueryContext(ctx, `
-SELECT cache_key, cache_type FROM cache_entries
-WHERE cache_type IN (?,?) AND cache_key >= ? AND cache_key < ?`,
-			TypePage, TypePDFPage, prefix, bookID+";")
-		if err != nil {
-			return err
-		}
 		type item struct{ key, cacheType string }
 		var victims []item
-		for rows.Next() {
-			var v item
-			if err := rows.Scan(&v.key, &v.cacheType); err != nil {
-				rows.Close()
+		if err := func() error {
+			rows, err := m.store.DB().QueryContext(ctx, `
+SELECT cache_key, cache_type FROM cache_entries
+WHERE cache_type IN (?,?) AND cache_key >= ? AND cache_key < ?`,
+				TypePage, TypePDFPage, prefix, bookID+";")
+			if err != nil {
 				return err
 			}
-			victims = append(victims, v)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			defer rows.Close()
+			for rows.Next() {
+				var v item
+				if err := rows.Scan(&v.key, &v.cacheType); err != nil {
+					return err
+				}
+				victims = append(victims, v)
+			}
+			return rows.Err()
+		}(); err != nil {
 			return err
 		}
-		rows.Close()
 		for _, v := range victims {
 			if err := m.remove(v.cacheType, v.key); err != nil {
 				return err

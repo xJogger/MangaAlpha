@@ -14,7 +14,7 @@ const (
 	// The API token is stored separately in SettingCD2WatchTokenSecret so Store.Settings()
 	// automatically excludes it via NOT LIKE '%\_secret'.
 	SettingCD2WatchConfig      = "cd2_watch_config"
-	SettingCD2WatchTokenSecret = "cd2_watch_token_secret"
+	SettingCD2WatchTokenSecret = "cd2_watch_token_secret" //nolint:gosec // G101: SQLite settings table key name, not a hardcoded secret
 )
 
 var ErrLibraryWatchUnsupportedProvider = errors.New("仅本地目录书库支持开启本地实时监听")

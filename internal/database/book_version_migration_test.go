@@ -966,16 +966,19 @@ DELETE FROM settings WHERE key = ?;
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer rows.Close()
 		var updated []string
 		for rows.Next() {
 			var bid string
 			if err := rows.Scan(&bid); err != nil {
-				rows.Close()
 				t.Fatal(err)
 			}
 			updated = append(updated, bid)
 		}
-		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		_ = rows.Close()
 
 		wantUpdated := []string{"b_epoch", "b_nano"}
 		if strings.Join(updated, ",") != strings.Join(wantUpdated, ",") {

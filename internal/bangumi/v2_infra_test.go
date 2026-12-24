@@ -57,7 +57,7 @@ func TestV2DotInt8BitExactParity(t *testing.T) {
 		t.Fatalf("expected positive scale, got %v", scale)
 	}
 	for i, v := range q {
-		if v < -127 || v > 127 {
+		if v < -127 {
 			t.Fatalf("quantized[%d]=%d out of [-127,127]", i, v)
 		}
 		if i >= len(src) && v != 0 {

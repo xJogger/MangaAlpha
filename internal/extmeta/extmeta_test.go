@@ -155,7 +155,10 @@ func TestSSRFClientBlocksNonPublicTargetsAndRedirects(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRequest(%q): %v", raw, err)
 		}
-		_, doErr := client.Do(req)
+		resp, doErr := client.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
 		if doErr == nil {
 			t.Fatalf("expected request to %q to be blocked", raw)
 		}
@@ -186,13 +189,19 @@ func TestSSRFClientBlocksNonPublicTargetsAndRedirects(t *testing.T) {
 	// Verify proxy URL validation & target host checking in proxy mode.
 	badProxyClient := NewSafeHTTPClient("ftp://127.0.0.1:8080", 5*time.Second)
 	req, _ := http.NewRequest(http.MethodGet, "https://example.invalid/repo.json", nil)
-	if _, err := badProxyClient.Do(req); !errors.Is(err, ErrInvalidProxyURL) {
+	if resp, err := badProxyClient.Do(req); !errors.Is(err, ErrInvalidProxyURL) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
 		t.Fatalf("expected ErrInvalidProxyURL, got %v", err)
 	}
 
 	proxyClient := NewSafeHTTPClient("http://127.0.0.1:8888", 5*time.Second)
 	privReq, _ := http.NewRequest(http.MethodGet, "http://169.254.169.254/latest", nil)
-	if _, err := proxyClient.Do(privReq); !errors.Is(err, ErrSSRFBlocked) {
+	if resp, err := proxyClient.Do(privReq); !errors.Is(err, ErrSSRFBlocked) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
 		t.Fatalf("expected link-local target to be blocked even with proxy, got %v", err)
 	}
 }
@@ -270,7 +279,10 @@ func TestSSRFClientRedirectsAndHeaderStripping(t *testing.T) {
 
 	// 6th redirect must fail.
 	req6, _ := http.NewRequest(http.MethodGet, mainSrv.URL+"/hop-loop?n=0", nil)
-	if _, err := client.Do(req6); !errors.Is(err, ErrTooManyRedirects) {
+	if resp, err := client.Do(req6); !errors.Is(err, ErrTooManyRedirects) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
 		t.Fatalf("expected ErrTooManyRedirects on 6th hop, got %v", err)
 	}
 
@@ -290,7 +302,10 @@ func TestSSRFClientRedirectsAndHeaderStripping(t *testing.T) {
 	// Redirect to RFC1918 IP or file:// must be blocked even in allowLoopbackForTest mode.
 	for _, path := range []string{"/to-private", "/to-file"} {
 		r, _ := http.NewRequest(http.MethodGet, mainSrv.URL+path, nil)
-		if _, err := client.Do(r); !errors.Is(err, ErrSSRFBlocked) {
+		if resp, err := client.Do(r); !errors.Is(err, ErrSSRFBlocked) {
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
 			t.Fatalf("expected ErrSSRFBlocked for redirect %s, got %v", path, err)
 		}
 	}
@@ -1736,6 +1751,7 @@ VALUES(?,?,?,?, 'Manga', '', ?, 0, 0, 0, 0)`)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer stmt.Close()
 	// Seed 200+ issues across 2006..2025 (excluding 2020-03 and 2020-07 inserted explicitly below).
 	var gid int64 = 1000000
 	otherCount := 0
@@ -1767,7 +1783,7 @@ VALUES(?,?,?,?, 'Manga', '', ?, 0, 0, 0, 0)`)
 	july2020IDs := map[string]bool{"3749394": true}
 	bestModifierVariantIDs := map[string]bool{}
 	for i := 0; i < 30; i++ {
-		var variantGID int64 = 3800000 + int64(i)
+		variantGID := 3800000 + int64(i)
 		idStr := fmt.Sprintf("%d", variantGID)
 		july2020IDs[idStr] = true
 		var title, titleJPN string

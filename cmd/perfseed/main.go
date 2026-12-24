@@ -378,7 +378,7 @@ CREATE TABLE bgm_subject_relations (
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	seriesCount := subjects / 2
 	if seriesCount < 1 {
@@ -806,10 +806,11 @@ func patchMainDBForLegacyAux(
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	hasTitleMode := false
 	if rows, qErr := tx.QueryContext(ctx, `PRAGMA table_info(metadata_sources)`); qErr == nil {
+		defer rows.Close()
 		for rows.Next() {
 			var cid, notNull, pk int
 			var name, colType string
@@ -817,6 +818,9 @@ func patchMainDBForLegacyAux(
 			if rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk) == nil && strings.EqualFold(name, "title_mode") {
 				hasTitleMode = true
 			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
 		}
 		_ = rows.Close()
 	}
@@ -1007,7 +1011,7 @@ func seedLegacyUpgradePendingMainDB(ctx context.Context, dataDir string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	// Clean any prior perf_fossil_* sentinels in child-to-parent FK order.
 	cleanupSteps := []struct {
@@ -1035,7 +1039,7 @@ func seedLegacyUpgradePendingMainDB(ctx context.Context, dataDir string) error {
 	}
 	for _, step := range cleanupSteps {
 		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM `+step.table+` WHERE `+step.col+` >= ? AND `+step.col+` < ?`,
+			`DELETE FROM `+step.table+` WHERE `+step.col+` >= ? AND `+step.col+` < ?`, //nolint:gosec // G202: step.table/col come from hardcoded cleanupSteps slice
 			perfFossilPrefix, perfFossilPrefixUpper,
 		); err != nil {
 			return fmt.Errorf("clean sentinel %s: %w", step.table, err)

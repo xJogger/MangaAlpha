@@ -76,14 +76,14 @@ func perfCountArchiveIO(t *testing.T, service *archive.Service, counts *perfArch
 		}
 		hook := reflect.NewAt(field.Type(), field.Addr().UnsafePointer()).Elem()
 		original := hook.Interface().(opener)
-		hook.Set(reflect.ValueOf(opener(func(ctx context.Context, book database.Book) (archive.ReaderAtCloser, int64, error) {
+		hook.Set(reflect.ValueOf(func(ctx context.Context, book database.Book) (archive.ReaderAtCloser, int64, error) {
 			counts.open.Add(1)
 			reader, size, err := original(ctx, book)
 			if reader != nil {
 				reader = perfArchiveReader{reader, counts}
 			}
 			return reader, size, err
-		})))
+		}))
 	}
 }
 

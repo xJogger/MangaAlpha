@@ -103,7 +103,7 @@ func TestSeriesBooksMetadataWritesAndOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	for _, statement := range []struct {
 		query string
 		args  []any
@@ -195,6 +195,7 @@ func dropSeriesBooksMetadataFixture(t *testing.T, store *Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer rows.Close()
 	var triggers []string
 	for rows.Next() {
 		var name string
@@ -206,7 +207,7 @@ func dropSeriesBooksMetadataFixture(t *testing.T, store *Store) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	rows.Close()
+	_ = rows.Close()
 	for _, name := range triggers {
 		r1aExec(t, store, "DROP TRIGGER "+name)
 	}

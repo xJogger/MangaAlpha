@@ -20,7 +20,7 @@ const (
 	// Official public MangaAlpha Bangumi OAuth app credentials (blank callback URL in bgm.tv/dev/app).
 	// Users may override these with their own custom Bangumi OAuth app in Admin settings.
 	DefaultOAuthClientID     = "bgm76156b038da30df08"
-	DefaultOAuthClientSecret = "782ab4a52a5d9a9994ea75fed1d8cc81"
+	DefaultOAuthClientSecret = "782ab4a52a5d9a9994ea75fed1d8cc81" //nolint:gosec // G101: public Bangumi OAuth desktop/self-hosted app client secret (overridable in Admin settings)
 
 	defaultOAuthBaseURL = "https://bgm.tv"
 

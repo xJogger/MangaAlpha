@@ -398,7 +398,7 @@ VALUES('work-book-b','sqlite-blob://primary/open-book/stale')`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if err := store.ReplaceSeriesSourceBindingsTx(ctx, tx, "work", []SeriesSourceBinding{
 		{SourceID: "primary", EntryID: "primary-series"},
 		{SourceID: "next", EntryID: "next-series", MatchOrigin: "agent", Confidence: 0.9, SourceGeneration: "g2"},

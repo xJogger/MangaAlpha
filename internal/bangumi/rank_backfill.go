@@ -130,6 +130,7 @@ WHERE sm.bgm_subject_id > 0 AND l.enabled=1
 	if err != nil {
 		return 0, err
 	}
+	defer rows.Close()
 
 	bySubject := make(map[int64][]storedSeriesMetaRow)
 	var subjectIDs []int64
@@ -155,7 +156,6 @@ WHERE sm.bgm_subject_id > 0 AND l.enabled=1
 			&r.LinksJSON, &linksLock,
 			&isNSFW, &nsfwLock, &r.UpdatedAt, &r.KeepChainFields, &r.NSFWUnionMember, &r.NSFWBoundVolume,
 		); err != nil {
-			rows.Close()
 			return 0, err
 		}
 		r.StatusLock = statusLock != 0
@@ -270,8 +270,7 @@ func loadArchiveSubjectsBatch(ctx context.Context, db *sql.DB, hasTotalEpisodes 
 	for i, id := range ids {
 		args[i] = id
 	}
-	rows, err := db.QueryContext(ctx, `
-SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN `+database.Placeholders(len(ids)), args...)
+	rows, err := db.QueryContext(ctx, archiveSubjectSelectInSQL(hasTotalEpisodes, len(ids)), args...)
 	if err != nil {
 		return nil, err
 	}

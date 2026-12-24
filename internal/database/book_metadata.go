@@ -195,21 +195,21 @@ func (s *Store) BookMetadataMap(ctx context.Context, bookIDs []string) (map[stri
 		for i, id := range chunk {
 			args[i] = id
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT `+bookMetadataColumns+` FROM book_metadata WHERE book_id IN `+Placeholders(len(chunk)), args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			m, err := scanBookMetadata(rows)
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`SELECT `+bookMetadataColumns+` FROM book_metadata WHERE book_id IN (?...)`, len(chunk)), args...)
 			if err != nil {
-				rows.Close()
-				return nil, err
+				return err
 			}
-			out[m.BookID] = m
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
+			defer rows.Close()
+			for rows.Next() {
+				m, err := scanBookMetadata(rows)
+				if err != nil {
+					return err
+				}
+				out[m.BookID] = m
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
 	}

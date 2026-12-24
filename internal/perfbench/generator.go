@@ -308,7 +308,7 @@ func configureOutput(ctx context.Context, stage, out string, options Options, m 
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	for id, rel := range roots {
 		if _, err := tx.ExecContext(ctx, "UPDATE libraries SET root_path=? WHERE id=?", filepath.Join(out, rel), id); err != nil {
 			return err

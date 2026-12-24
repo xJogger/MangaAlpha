@@ -343,11 +343,11 @@ func (s *Store) loadNSFWOnlySeriesIDs(ctx context.Context, libs []string) ([]str
 	for i, id := range libs {
 		args[i] = id
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT sm.series_id
 FROM series_metadata sm INDEXED BY idx_series_metadata_nsfw_series
 CROSS JOIN series s ON s.id=sm.series_id
-WHERE sm.is_nsfw=1 AND s.library_id IN `+Placeholders(len(libs)), args...)
+WHERE sm.is_nsfw=1 AND s.library_id IN (?...)`, len(libs)), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -371,26 +371,25 @@ func (s *Store) loadWideVisibleSeriesMap(ctx context.Context, libs []string, exc
 	for i, id := range libs {
 		args[i] = id
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT s.id FROM series s WHERE s.library_id IN `+Placeholders(len(libs)), args...)
+	rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`SELECT s.id FROM series s WHERE s.library_id IN (?...)`, len(libs)), args...)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	visible := make(map[string]uint32)
 	var nextID uint32 = 1
 	for rows.Next() {
 		var sid string
 		if err := rows.Scan(&sid); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		visible[sid] = nextID
 		nextID++
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, err
 	}
-	rows.Close()
+	_ = rows.Close()
 	if !excludeNSFW || len(visible) == 0 {
 		return visible, nil
 	}
@@ -429,11 +428,12 @@ func (s *Store) queryBookshelfTaxonomyNarrow(ctx context.Context, isTags bool, l
 	agg := newTaxonomyAggregator()
 
 	scanTable := func(table, col string) error {
-		rows, err := s.db.QueryContext(ctx, `
+		//nolint:gosec // G202: table/col/nsfwClause are internal static SQL fragments; library IDs are bound placeholders
+		rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT s.id, t.`+col+`
 FROM series s
 CROSS JOIN `+table+` t ON t.series_id=s.id
-WHERE s.library_id IN `+Placeholders(len(libs))+nsfwClause+` AND t.`+col+`<>''`, args...)
+WHERE s.library_id IN (?...)`+nsfwClause+` AND t.`+col+`<>''`, len(libs)), args...)
 		if err != nil {
 			return err
 		}
@@ -486,12 +486,13 @@ func (s *Store) queryBookshelfTaxonomyNarrowNSFWOnly(ctx context.Context, isTags
 	agg := newTaxonomyAggregator()
 
 	scanTable := func(table, col string) error {
-		rows, err := s.db.QueryContext(ctx, `
+		//nolint:gosec // G202: table/col are internal static SQL identifiers; library IDs are bound placeholders
+		rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT sm.series_id, t.`+col+`
 FROM series_metadata sm INDEXED BY idx_series_metadata_nsfw_series
 CROSS JOIN series s ON s.id=sm.series_id
 CROSS JOIN `+table+` t ON t.series_id=s.id
-WHERE sm.is_nsfw=1 AND s.library_id IN `+Placeholders(len(libs))+` AND t.`+col+`<>''`, args...)
+WHERE sm.is_nsfw=1 AND s.library_id IN (?...) AND t.`+col+`<>''`, len(libs)), args...)
 		if err != nil {
 			return err
 		}
@@ -568,6 +569,7 @@ func (s *Store) streamWideCoveringTaxonomy(
 	agg *taxonomyAggregator,
 	recordCrossTable bool,
 ) error {
+	//nolint:gosec // G202: table/col/indexName are internal static SQL identifiers
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT t.`+col+`, t.series_id FROM `+table+` t INDEXED BY `+indexName+` WHERE t.`+col+` COLLATE NOCASE > ''`)
 	if err != nil {

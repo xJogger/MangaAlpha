@@ -398,6 +398,7 @@ func (m *BatchManager) CancelLibrary(ctx context.Context, libraryID string) {
 	if err != nil {
 		return
 	}
+	defer rows.Close()
 	var ids []string
 	for rows.Next() {
 		var id string
@@ -405,7 +406,8 @@ func (m *BatchManager) CancelLibrary(ctx context.Context, libraryID string) {
 			ids = append(ids, id)
 		}
 	}
-	rows.Close()
+	_ = rows.Err()
+	_ = rows.Close()
 	for _, id := range ids {
 		_ = m.Cancel(ctx, id)
 	}
@@ -708,6 +710,7 @@ ORDER BY s.sort_modified_at DESC,s.name COLLATE NOCASE ASC,s.id ASC`
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	type candidate struct {
 		batchSeries
 		hasMetadata bool
@@ -716,12 +719,11 @@ ORDER BY s.sort_modified_at DESC,s.name COLLATE NOCASE ASC,s.id ASC`
 	for rows.Next() {
 		var c candidate
 		if err := rows.Scan(&c.ID, &c.Name, &c.hasMetadata); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		candidates = append(candidates, c)
 	}
-	rows.Close()
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
@@ -790,6 +792,7 @@ ORDER BY s.sort_modified_at DESC,s.name COLLATE NOCASE ASC,s.id ASC`
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	type candidate struct {
 		batchSeries
 		hasMetadata   bool
@@ -799,12 +802,11 @@ ORDER BY s.sort_modified_at DESC,s.name COLLATE NOCASE ASC,s.id ASC`
 	for rows.Next() {
 		var c candidate
 		if err := rows.Scan(&c.ID, &c.Name, &c.hasMetadata, &c.firstProvider); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		candidates = append(candidates, c)
 	}
-	rows.Close()
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}

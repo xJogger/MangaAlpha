@@ -75,6 +75,7 @@ func (s *Store) ListCollections(
 	case strings.HasPrefix(sortVal, "name"):
 		order = "c.name COLLATE NOCASE " + sortDirection(sortVal) + ", c.id ASC"
 	}
+	//nolint:gosec // G202: where/order built from static allowlist clauses and bound placeholders
 	query := `SELECT c.id,c.short_id,c.name,c.ordered,c.kobo_sync,c.created_at,c.updated_at FROM collections c` + where + ` ORDER BY ` + order
 	qArgs := append([]any(nil), args...)
 	if !unpaged {
@@ -193,37 +194,37 @@ func (s *Store) populateCollectionMembers(ctx context.Context, items []Collectio
 		for i, id := range chunk {
 			args[i] = id
 		}
-		query := `
+		query := ExpandInPlaceholders(`
 SELECT cs.collection_id, cs.series_id, s.library_id, l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id), COALESCE(sm.is_nsfw, 0)
 FROM collection_series cs
 JOIN series s ON s.id=cs.series_id
 JOIN libraries l ON l.id=s.library_id
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
-WHERE cs.collection_id IN ` + Placeholders(len(chunk)) + `
-ORDER BY cs.collection_id ASC, cs.position ASC, cs.series_id ASC`
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var cid, sid, lid string
-			var enabled, isNSFW int
-			if err := rows.Scan(&cid, &sid, &lid, &enabled, &isNSFW); err != nil {
-				rows.Close()
+WHERE cs.collection_id IN (?...)
+ORDER BY cs.collection_id ASC, cs.position ASC, cs.series_id ASC`, len(chunk))
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, query, args...)
+			if err != nil {
 				return err
 			}
-			idx := idxByID[cid]
-			if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
-				items[idx].Filtered = true
-				continue
+			defer rows.Close()
+			for rows.Next() {
+				var cid, sid, lid string
+				var enabled, isNSFW int
+				if err := rows.Scan(&cid, &sid, &lid, &enabled, &isNSFW); err != nil {
+					return err
+				}
+				idx := idxByID[cid]
+				if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
+					items[idx].Filtered = true
+					continue
+				}
+				items[idx].SeriesIDs = append(items[idx].SeriesIDs, sid)
 			}
-			items[idx].SeriesIDs = append(items[idx].SeriesIDs, sid)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
 			return err
 		}
-		rows.Close()
 	}
 	return nil
 }
@@ -387,11 +388,11 @@ ORDER BY cs.position ASC, cs.series_id ASC`, collectionID)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var sid, lid string
 		var enabled, isNSFW int
 		if err := rows.Scan(&sid, &lid, &enabled, &isNSFW); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
@@ -401,10 +402,9 @@ ORDER BY cs.position ASC, cs.series_id ASC`, collectionID)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, err
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	existingSet := make(map[string]struct{}, len(existingVisible)+len(preservedInvisible))
 	for _, sid := range existingVisible {
@@ -475,7 +475,7 @@ ON CONFLICT(collection_id,series_id) DO UPDATE SET position=excluded.position`,
 			args = append(args, sid)
 		}
 		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM collection_series WHERE collection_id=? AND series_id IN `+Placeholders(len(chunk)),
+			ExpandInPlaceholders(`DELETE FROM collection_series WHERE collection_id=? AND series_id IN (?...)`, len(chunk)),
 			args...); err != nil {
 			return nil, err
 		}
@@ -555,6 +555,7 @@ func (s *Store) CollectionSeriesPage(
 			order = `COALESCE(NULLIF((SELECT sm.title_sort FROM series_metadata sm WHERE sm.series_id=s.id),''), s.name) COLLATE NOCASE ` + dir + `, s.id ` + dir
 		}
 	}
+	//nolint:gosec // G202: from/where/order built from static allowlist clauses and bound placeholders
 	query := `
 SELECT s.id,s.short_id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count` +
 		from + where + ` ORDER BY ` + order
@@ -666,6 +667,7 @@ func (s *Store) ListReadLists(
 	case strings.HasPrefix(sortVal, "name"):
 		order = "r.name COLLATE NOCASE " + sortDirection(sortVal) + ", r.id ASC"
 	}
+	//nolint:gosec // G202: where/order built from static allowlist clauses and bound placeholders
 	query := `SELECT r.id,r.short_id,r.name,r.summary,r.ordered,r.kobo_sync,r.created_at,r.updated_at FROM readlists r` + where + ` ORDER BY ` + order
 	qArgs := append([]any(nil), args...)
 	if !unpaged {
@@ -784,37 +786,37 @@ func (s *Store) populateReadListMembers(ctx context.Context, items []ReadList) e
 		for i, id := range chunk {
 			args[i] = id
 		}
-		query := `
+		query := ExpandInPlaceholders(`
 SELECT rb.readlist_id, rb.book_id, b.library_id, l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id), COALESCE(sm.is_nsfw, 0)
 FROM readlist_books rb
 JOIN books b ON b.id=rb.book_id
 JOIN libraries l ON l.id=b.library_id
 LEFT JOIN series_metadata sm ON sm.series_id=b.series_id
-WHERE rb.readlist_id IN ` + Placeholders(len(chunk)) + `
-ORDER BY rb.readlist_id ASC, rb.position ASC, rb.book_id ASC`
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var rid, bid, lid string
-			var enabled, isNSFW int
-			if err := rows.Scan(&rid, &bid, &lid, &enabled, &isNSFW); err != nil {
-				rows.Close()
+WHERE rb.readlist_id IN (?...)
+ORDER BY rb.readlist_id ASC, rb.position ASC, rb.book_id ASC`, len(chunk))
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, query, args...)
+			if err != nil {
 				return err
 			}
-			idx := idxByID[rid]
-			if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
-				items[idx].Filtered = true
-				continue
+			defer rows.Close()
+			for rows.Next() {
+				var rid, bid, lid string
+				var enabled, isNSFW int
+				if err := rows.Scan(&rid, &bid, &lid, &enabled, &isNSFW); err != nil {
+					return err
+				}
+				idx := idxByID[rid]
+				if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
+					items[idx].Filtered = true
+					continue
+				}
+				items[idx].BookIDs = append(items[idx].BookIDs, bid)
 			}
-			items[idx].BookIDs = append(items[idx].BookIDs, bid)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
 			return err
 		}
-		rows.Close()
 	}
 	return nil
 }
@@ -1025,11 +1027,11 @@ WHERE NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	visible := 0
 	for rows.Next() {
 		var libraryID string
 		if err := rows.Scan(&libraryID); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		if !scoped || scope.DisplaysLibrary(libraryID) {
@@ -1037,10 +1039,9 @@ WHERE NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, err
 	}
-	rows.Close()
+	_ = rows.Close()
 	if visible != len(bookIDs) {
 		return nil, ErrReadListBookUnavailable
 	}
@@ -1055,33 +1056,34 @@ SELECT coalesce(max(position),-1) FROM readlist_books WHERE readlist_id=?`,
 			item.ID).Scan(&position); err != nil {
 			return nil, err
 		}
-		insRows, err := tx.QueryContext(ctx, `
+		added, err := func() (int, error) {
+			insRows, err := tx.QueryContext(ctx, `
 INSERT INTO readlist_books(readlist_id,book_id,position)
 SELECT ?,requested.value,?+row_number() OVER (ORDER BY requested.key)
 FROM json_each(?) requested
 WHERE NOT EXISTS (SELECT 1 FROM readlist_books rb WHERE rb.readlist_id=? AND rb.book_id=requested.value)
 RETURNING book_id`,
-			item.ID, position, string(bookJSON), item.ID)
+				item.ID, position, string(bookJSON), item.ID)
+			if err != nil {
+				return 0, err
+			}
+			defer insRows.Close()
+			added := 0
+			for insRows.Next() {
+				var bid string
+				if err := insRows.Scan(&bid); err != nil {
+					return 0, err
+				}
+				added++
+				if koboSynced[i] {
+					unblockBooks = append(unblockBooks, bid)
+				}
+			}
+			return added, insRows.Err()
+		}()
 		if err != nil {
 			return nil, err
 		}
-		added := 0
-		for insRows.Next() {
-			var bid string
-			if err := insRows.Scan(&bid); err != nil {
-				insRows.Close()
-				return nil, err
-			}
-			added++
-			if koboSynced[i] {
-				unblockBooks = append(unblockBooks, bid)
-			}
-		}
-		if err := insRows.Err(); err != nil {
-			insRows.Close()
-			return nil, err
-		}
-		insRows.Close()
 		item.AddedCount = added
 		item.SkippedCount = len(bookIDs) - item.AddedCount
 		if _, err := tx.ExecContext(ctx, `UPDATE readlists SET updated_at=? WHERE id=? AND user_id=?`,
@@ -1144,11 +1146,11 @@ ORDER BY rb.position ASC, rb.book_id ASC`, readListID)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var bid, lid string
 		var enabled, isNSFW int
 		if err := rows.Scan(&bid, &lid, &enabled, &isNSFW); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
@@ -1158,10 +1160,9 @@ ORDER BY rb.position ASC, rb.book_id ASC`, readListID)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, err
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	existingSet := make(map[string]struct{}, len(existingVisible)+len(preservedInvisible))
 	for _, bid := range existingVisible {
@@ -1232,7 +1233,7 @@ ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`,
 			args = append(args, bid)
 		}
 		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM readlist_books WHERE readlist_id=? AND book_id IN `+Placeholders(len(chunk)),
+			ExpandInPlaceholders(`DELETE FROM readlist_books WHERE readlist_id=? AND book_id IN (?...)`, len(chunk)),
 			args...); err != nil {
 			return nil, err
 		}
@@ -1302,6 +1303,7 @@ func (s *Store) ReadListBooksPage(
 			order = `b.name COLLATE NOCASE ` + sortDirection(sortVal) + `, b.id ASC`
 		}
 	}
+	//nolint:gosec // G202: from/where/order built from static allowlist clauses and bound placeholders
 	query := `
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,

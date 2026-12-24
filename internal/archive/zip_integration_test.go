@@ -127,15 +127,13 @@ func makeTestZIP(t *testing.T) []byte {
 	t.Helper()
 	var output bytes.Buffer
 	writer := zip.NewWriter(&output)
-	storeHeader := &zip.FileHeader{Name: "1.jpg", Method: zip.Store}
-	storeHeader.SetModTime(time.Unix(0, 0))
+	storeHeader := &zip.FileHeader{Name: "1.jpg", Method: zip.Store, Modified: time.Unix(0, 0)}
 	first, err := writer.CreateHeader(storeHeader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = first.Write([]byte(strings.Repeat("jpeg-data-", 30)))
-	deflateHeader := &zip.FileHeader{Name: "10.png", Method: zip.Deflate}
-	deflateHeader.SetModTime(time.Unix(0, 0))
+	deflateHeader := &zip.FileHeader{Name: "10.png", Method: zip.Deflate, Modified: time.Unix(0, 0)}
 	second, err := writer.CreateHeader(deflateHeader)
 	if err != nil {
 		t.Fatal(err)

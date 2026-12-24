@@ -50,23 +50,23 @@ func (s *Store) SeriesBooksMetadataMap(ctx context.Context, seriesIDs []string) 
 		for i, id := range chunk {
 			args[i] = id
 		}
-		rows, err := s.db.QueryContext(ctx, "SELECT series_id,"+seriesBooksMetadataColumns+
-			" FROM series_books_metadata WHERE series_id IN "+Placeholders(len(args)), args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var id string
-			m, err := scanSeriesBooksMetadata(rows, &id)
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders("SELECT series_id,"+seriesBooksMetadataColumns+
+				" FROM series_books_metadata WHERE series_id IN (?...)", len(args)), args...)
 			if err != nil {
-				rows.Close()
-				return nil, err
+				return err
 			}
-			result[id] = m
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
+			defer rows.Close()
+			for rows.Next() {
+				var id string
+				m, err := scanSeriesBooksMetadata(rows, &id)
+				if err != nil {
+					return err
+				}
+				result[id] = m
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
 	}
@@ -92,11 +92,12 @@ func recomputeSeriesBooksMetadataTx(ctx context.Context, tx *sql.Tx, seriesIDs .
 		for i, id := range chunk {
 			args[i], values[i] = id, "(?)"
 		}
+		//nolint:gosec // G202: values contains only literal "(?)" tuples; all values bound via ?
 		if _, err := tx.ExecContext(ctx, "INSERT INTO series_books_metadata_dirty(series_id) VALUES "+
 			strings.Join(values, ",")+" ON CONFLICT DO NOTHING", args...); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM series_books_metadata_dirty WHERE series_id IN "+Placeholders(len(args)), args...); err != nil {
+		if _, err := tx.ExecContext(ctx, ExpandInPlaceholders("DELETE FROM series_books_metadata_dirty WHERE series_id IN (?...)", len(args)), args...); err != nil {
 			return err
 		}
 	}

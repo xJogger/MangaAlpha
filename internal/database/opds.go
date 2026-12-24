@@ -27,8 +27,16 @@ func (s *Store) tableRowIDs(ctx context.Context, table string, ids []string) (ma
 	if len(ids) == 0 {
 		return out, nil
 	}
+	var queryTpl string
 	switch table {
-	case "series", "books", "libraries", "collections":
+	case "series":
+		queryTpl = `SELECT id, rowid FROM series WHERE id IN (?...)`
+	case "books":
+		queryTpl = `SELECT id, rowid FROM books WHERE id IN (?...)`
+	case "libraries":
+		queryTpl = `SELECT id, rowid FROM libraries WHERE id IN (?...)`
+	case "collections":
+		queryTpl = `SELECT id, rowid FROM collections WHERE id IN (?...)`
 	default:
 		return nil, fmt.Errorf("unsupported table %q", table)
 	}
@@ -38,25 +46,24 @@ func (s *Store) tableRowIDs(ctx context.Context, table string, ids []string) (ma
 		for i, id := range chunk {
 			args[i] = id
 		}
-		query := fmt.Sprintf(`SELECT id, rowid FROM %s WHERE id IN %s`, table, Placeholders(len(chunk)))
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var id string
-			var rowID int64
-			if err := rows.Scan(&id, &rowID); err != nil {
-				rows.Close()
-				return nil, err
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(queryTpl, len(chunk)), args...)
+			if err != nil {
+				return err
 			}
-			out[id] = rowID
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			defer rows.Close()
+			for rows.Next() {
+				var id string
+				var rowID int64
+				if err := rows.Scan(&id, &rowID); err != nil {
+					return err
+				}
+				out[id] = rowID
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		rows.Close()
 	}
 	return out, nil
 }
@@ -181,12 +188,13 @@ func (s *Store) OnDeckBooksPage(ctx context.Context, page, size int) ([]Book, in
 	// pick each series' first unread book via the covering idx_books_series_eff_number
 	// index in one materialized pass, and return both the requested page of book IDs
 	// and exact total count (even when offset >= total).
-	query := `
+	//nolint:gosec // G202: nsfwClause is a hardcoded internal SQL literal; values bound via ?
+	query := ExpandInPlaceholders(`
 WITH candidate_series AS (
   SELECT p.series_id, MAX(p.updated_at) AS last_read_at
   FROM book_read_progress p
   JOIN series s ON s.id=p.series_id
-  WHERE p.user_id=? AND s.library_id IN ` + Placeholders(len(enabledLibs)) + nsfwClause + `
+  WHERE p.user_id=? AND s.library_id IN (?...)`+nsfwClause+`
   GROUP BY p.series_id
   HAVING SUM(CASE WHEN p.completed=1 THEN 1 ELSE 0 END) > 0
      AND SUM(CASE WHEN p.completed=0 THEN 1 ELSE 0 END) = 0
@@ -221,18 +229,18 @@ _page AS (
 SELECT _page.book_id, _total.n
 FROM _total
 LEFT JOIN _page ON 1=1
-ORDER BY _page.last_read_at DESC, _page.series_id ASC`
+ORDER BY _page.last_read_at DESC, _page.series_id ASC`, len(enabledLibs))
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, 0, err
 	}
+	defer rows.Close()
 	var total int64
 	sliceIDs := make([]string, 0, size)
 	for rows.Next() {
 		var bid sql.NullString
 		var n int64
 		if err := rows.Scan(&bid, &n); err != nil {
-			rows.Close()
 			return nil, 0, err
 		}
 		total = n
@@ -241,10 +249,9 @@ ORDER BY _page.last_read_at DESC, _page.series_id ASC`
 		}
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, 0, err
 	}
-	rows.Close()
+	_ = rows.Close()
 	if total == 0 || len(sliceIDs) == 0 {
 		return []Book{}, total, nil
 	}

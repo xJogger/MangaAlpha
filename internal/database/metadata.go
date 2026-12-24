@@ -311,32 +311,32 @@ func (s *Store) SeriesMetadatas(
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		query := `SELECT ` + seriesMetadataColumns +
-			` FROM series_metadata WHERE series_id IN ` + Placeholders(len(args))
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			meta, err := scanSeriesMetadataRow(rows)
+		query := ExpandInPlaceholders(`SELECT `+seriesMetadataColumns+
+			` FROM series_metadata WHERE series_id IN (?...)`, len(args))
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, query, args...)
 			if err != nil {
-				rows.Close()
-				return nil, err
+				return err
 			}
-			series := byID[meta.SeriesID]
-			if strings.TrimSpace(meta.Title) == "" {
-				meta.Title = series.Name
+			defer rows.Close()
+			for rows.Next() {
+				meta, err := scanSeriesMetadataRow(rows)
+				if err != nil {
+					return err
+				}
+				series := byID[meta.SeriesID]
+				if strings.TrimSpace(meta.Title) == "" {
+					meta.Title = series.Name
+				}
+				if strings.TrimSpace(meta.TitleSort) == "" {
+					meta.TitleSort = meta.Title
+				}
+				out[meta.SeriesID] = meta
 			}
-			if strings.TrimSpace(meta.TitleSort) == "" {
-				meta.TitleSort = meta.Title
-			}
-			out[meta.SeriesID] = meta
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		rows.Close()
 	}
 	return out, nil
 }
@@ -1273,6 +1273,7 @@ SELECT genres_json,tags_json,authors_json FROM series_metadata WHERE series_id=?
 		authorsJSON = []byte(oldAuthors)
 	}
 
+	//nolint:gosec // G202: seriesMetadataColumns and seriesMetadataChangedSQL are package-static column lists
 	res, err := tx.ExecContext(ctx, `
 INSERT INTO series_metadata(
  `+seriesMetadataColumns+`
@@ -1360,10 +1361,12 @@ WHERE `+seriesMetadataChangedSQL,
 		if item.previous == item.current {
 			continue
 		}
+		//nolint:gosec // G202: table/matches come from the inline static literal slice above
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+item.table+" WHERE series_id=? AND NOT EXISTS ("+
 			"SELECT 1 FROM json_each(?) j WHERE "+item.matches+")", m.SeriesID, item.current); err != nil {
 			return err
 		}
+		//nolint:gosec // G202: table/columns/values come from the inline static literal slice above
 		if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO "+item.table+"(series_id,"+item.columns+") "+
 			"SELECT ?,"+item.values+" FROM json_each(?) j", m.SeriesID, item.current); err != nil {
 			return err
@@ -1672,12 +1675,12 @@ func (s *Store) queryReadListBookTags(ctx context.Context, readListID string, li
 	for _, id := range libs {
 		args = append(args, id)
 	}
-	query := `
+	query := ExpandInPlaceholders(`
 SELECT bm.tags_json
 FROM readlist_books rb
 JOIN books b ON b.id=rb.book_id
 JOIN book_metadata bm ON bm.book_id=b.id
-WHERE rb.readlist_id=? AND b.library_id IN ` + Placeholders(len(libs)) + ` AND bm.tags_json<>'' AND bm.tags_json<>'[]'`
+WHERE rb.readlist_id=? AND b.library_id IN (?...) AND bm.tags_json<>'' AND bm.tags_json<>'[]'`, len(libs))
 	if resolvedSeriesID != "" {
 		query += ` AND b.series_id=?`
 		args = append(args, resolvedSeriesID)

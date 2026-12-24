@@ -397,3 +397,36 @@ INSERT INTO books(
 		}
 	}
 }
+
+func TestExpandInPlaceholders(t *testing.T) {
+	cases := []struct {
+		name   string
+		query  string
+		counts []int
+		want   string
+	}{
+		{
+			name:   "single list",
+			query:  "SELECT id FROM books WHERE id IN (?...)",
+			counts: []int{3},
+			want:   "SELECT id FROM books WHERE id IN (?,?,?)",
+		},
+		{
+			name:   "multiple lists",
+			query:  "SELECT * FROM t WHERE a IN (?...) AND b IN (?...)",
+			counts: []int{2, 1},
+			want:   "SELECT * FROM t WHERE a IN (?,?) AND b IN (?)",
+		},
+		{
+			name:   "zero count matches Placeholders(0)",
+			query:  "SELECT * FROM t WHERE a IN (?...)",
+			counts: []int{0},
+			want:   "SELECT * FROM t WHERE a IN ",
+		},
+	}
+	for _, tc := range cases {
+		if got := ExpandInPlaceholders(tc.query, tc.counts...); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

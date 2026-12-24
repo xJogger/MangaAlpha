@@ -746,7 +746,7 @@ VALUES ('series','source','old','auto','')`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rebind.Rollback()
+	defer func() { _ = rebind.Rollback() }()
 	if _, err := rebind.ExecContext(ctx, `UPDATE series_metadata SET ext_entry_id='new',match_origin='manual' WHERE series_id='series'`); err != nil {
 		t.Fatal(err)
 	}

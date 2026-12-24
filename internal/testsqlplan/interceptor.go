@@ -388,14 +388,14 @@ func (c *planConn) Close() error {
 }
 
 func (c *planConn) Begin() (driver.Tx, error) {
-	return c.inner.Begin()
+	return c.inner.Begin() //nolint:staticcheck // SA1019: required by database/sql/driver.Conn interface
 }
 
 func (c *planConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	if bt, ok := c.inner.(driver.ConnBeginTx); ok {
 		return bt.BeginTx(ctx, opts)
 	}
-	return c.inner.Begin()
+	return c.inner.Begin() //nolint:staticcheck // SA1019: fallback for drivers without ConnBeginTx
 }
 
 func (c *planConn) Ping(ctx context.Context) error {
@@ -450,7 +450,7 @@ func (c *planConn) queryInner(ctx context.Context, query string, args []driver.N
 	if sq, ok := st.(driver.StmtQueryContext); ok {
 		rows, err = sq.QueryContext(ctx, args)
 	} else {
-		rows, err = st.Query(namedToValues(args))
+		rows, err = st.Query(namedToValues(args)) //nolint:staticcheck // SA1019: fallback for drivers without StmtQueryContext
 	}
 	if err != nil {
 		_ = st.Close()
@@ -652,7 +652,7 @@ func (s *planStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (
 	if sq, ok := s.inner.(driver.StmtQueryContext); ok {
 		rows, err = sq.QueryContext(ctx, args)
 	} else {
-		rows, err = s.inner.Query(namedToValues(args))
+		rows, err = s.inner.Query(namedToValues(args)) //nolint:staticcheck // SA1019: fallback for drivers without StmtQueryContext
 	}
 	if err == nil && shouldRecord {
 		s.explained.Store(true)
@@ -682,7 +682,7 @@ func (s *planStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (d
 	if se, ok := s.inner.(driver.StmtExecContext); ok {
 		res, err = se.ExecContext(ctx, args)
 	} else {
-		res, err = s.inner.Exec(namedToValues(args))
+		res, err = s.inner.Exec(namedToValues(args)) //nolint:staticcheck // SA1019: fallback for drivers without StmtExecContext
 	}
 	if err == nil && shouldRecord {
 		s.explained.Store(true)
@@ -705,7 +705,7 @@ func (s *planStmt) Query(args []driver.Value) (driver.Rows, error) {
 		shouldRecord = true
 		planRows, explainErr = s.conn.explainOnSameConn(context.Background(), s.query, valuesToNamed(args))
 	}
-	rows, err := s.inner.Query(args)
+	rows, err := s.inner.Query(args) //nolint:staticcheck // SA1019: required by database/sql/driver.Stmt interface
 	if err == nil && shouldRecord {
 		s.explained.Store(true)
 		site := captureCallSite()
@@ -727,7 +727,7 @@ func (s *planStmt) Exec(args []driver.Value) (driver.Result, error) {
 		shouldRecord = true
 		planRows, explainErr = s.conn.explainOnSameConn(context.Background(), s.query, valuesToNamed(args))
 	}
-	res, err := s.inner.Exec(args)
+	res, err := s.inner.Exec(args) //nolint:staticcheck // SA1019: required by database/sql/driver.Stmt interface
 	if err == nil && shouldRecord {
 		s.explained.Store(true)
 		site := captureCallSite()

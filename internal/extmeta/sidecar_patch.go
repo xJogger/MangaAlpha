@@ -242,43 +242,47 @@ func scanDirtyGalleryEntries(ctx context.Context, upstreamPath string, expectedC
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		rows, err := upDB.QueryContext(ctx, `
+		batchCount, err := func() (int, error) {
+			rows, err := upDB.QueryContext(ctx, `
 SELECT gid, COALESCE(title, ''), COALESCE(title_jpn, '')
 FROM gallery
 WHERE gid > ?
 ORDER BY gid ASC
 LIMIT ?`, lastGID, galleryPatchScanBatch)
+			if err != nil {
+				return 0, fmt.Errorf("scan upstream gallery rows: %w", err)
+			}
+			defer rows.Close()
+			batchCount := 0
+			for rows.Next() {
+				var gid int64
+				var title, titleJPN string
+				if err := rows.Scan(&gid, &title, &titleJPN); err != nil {
+					return 0, fmt.Errorf("scan upstream gallery row: %w", err)
+				}
+				lastGID = gid
+				batchCount++
+				scanned++
+				if cjk.NeedsUnicodeRepair(title) || cjk.NeedsUnicodeRepair(titleJPN) {
+					dirty = append(dirty, dirtyGalleryEntry{
+						gid:       gid,
+						entryID:   strconv.FormatInt(gid, 10),
+						title:     title,
+						titleJPN:  titleJPN,
+						normTitle: cjk.ExactTitleKey(title),
+						normAlt:   cjk.ExactTitleKey(titleJPN),
+						ftsText:   cjk.FTSJoinValues([]string{title, titleJPN}),
+					})
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return 0, fmt.Errorf("iterate upstream gallery rows: %w", err)
+			}
+			return batchCount, nil
+		}()
 		if err != nil {
-			return nil, fmt.Errorf("scan upstream gallery rows: %w", err)
+			return nil, err
 		}
-		batchCount := 0
-		for rows.Next() {
-			var gid int64
-			var title, titleJPN string
-			if err := rows.Scan(&gid, &title, &titleJPN); err != nil {
-				rows.Close()
-				return nil, fmt.Errorf("scan upstream gallery row: %w", err)
-			}
-			lastGID = gid
-			batchCount++
-			scanned++
-			if cjk.NeedsUnicodeRepair(title) || cjk.NeedsUnicodeRepair(titleJPN) {
-				dirty = append(dirty, dirtyGalleryEntry{
-					gid:       gid,
-					entryID:   strconv.FormatInt(gid, 10),
-					title:     title,
-					titleJPN:  titleJPN,
-					normTitle: cjk.ExactTitleKey(title),
-					normAlt:   cjk.ExactTitleKey(titleJPN),
-					ftsText:   cjk.FTSJoinValues([]string{title, titleJPN}),
-				})
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("iterate upstream gallery rows: %w", err)
-		}
-		rows.Close()
 		if batchCount < galleryPatchScanBatch {
 			break
 		}
@@ -326,7 +330,7 @@ func patchGallerySidecarFile(ctx context.Context, indexPath string, expectedCoun
 	if err != nil {
 		return 0, fmt.Errorf("begin sidecar patch tx: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	patchedCount, err := applyGalleryPatchTx(ctx, tx, expectedCount, dirty)
 	if err != nil {

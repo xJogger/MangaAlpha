@@ -308,24 +308,29 @@ func (m *Manager) eachLibrarySeries(ctx context.Context, id string, visit func(s
 	var lastName string
 	var lastRow int64
 	for {
-		rows, err := m.store.DB().QueryContext(ctx, `
+		ids, err := func() ([]string, error) {
+			rows, err := m.store.DB().QueryContext(ctx, `
 SELECT s.id,s.name,s.rowid FROM series s JOIN libraries l ON l.id=s.library_id AND l.enabled=1
 WHERE s.library_id=? AND (s.name,s.rowid)>(?,?)
 ORDER BY s.name,s.rowid LIMIT ?`, id, lastName, lastRow, batchPageSize)
-		if err != nil {
-			return err
-		}
-		ids := make([]string, 0, batchPageSize)
-		for rows.Next() {
-			var seriesID string
-			if err := rows.Scan(&seriesID, &lastName, &lastRow); err != nil {
-				rows.Close()
-				return err
+			if err != nil {
+				return nil, err
 			}
-			ids = append(ids, seriesID)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
+			defer rows.Close()
+			ids := make([]string, 0, batchPageSize)
+			for rows.Next() {
+				var seriesID string
+				if err := rows.Scan(&seriesID, &lastName, &lastRow); err != nil {
+					return nil, err
+				}
+				ids = append(ids, seriesID)
+			}
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+			return ids, nil
+		}()
+		if err != nil {
 			return err
 		}
 		for _, seriesID := range ids {
@@ -353,31 +358,36 @@ FROM books b JOIN libraries l ON l.id=b.library_id AND l.enabled=1 WHERE b.serie
 		}
 		query += ` ORDER BY b.number_sort,b.rowid LIMIT ?`
 		args = append(args, batchPageSize)
-		rows, err := m.store.DB().QueryContext(ctx, query, args...)
-		if err != nil {
-			return err
-		}
-		books := make([]database.Book, 0, batchPageSize)
-		for rows.Next() {
-			book := database.Book{SeriesID: series.ID, LibraryID: series.LibraryID}
-			var modified sql.NullString
-			if err := rows.Scan(&book.ID, &book.FileID, &book.Name, &book.Size, &book.SHA1,
-				&modified, &book.ParentCID, &book.PickCode, &book.EPUBModeOverride, &lastNumber, &lastRow); err != nil {
-				rows.Close()
-				return err
+		books, err := func() ([]database.Book, error) {
+			rows, err := m.store.DB().QueryContext(ctx, query, args...)
+			if err != nil {
+				return nil, err
 			}
-			if modified.Valid && modified.String != "" {
-				value, err := time.Parse(time.RFC3339Nano, modified.String)
-				if err != nil {
-					value = time.Unix(0, 0).UTC()
+			defer rows.Close()
+			books := make([]database.Book, 0, batchPageSize)
+			for rows.Next() {
+				book := database.Book{SeriesID: series.ID, LibraryID: series.LibraryID}
+				var modified sql.NullString
+				if err := rows.Scan(&book.ID, &book.FileID, &book.Name, &book.Size, &book.SHA1,
+					&modified, &book.ParentCID, &book.PickCode, &book.EPUBModeOverride, &lastNumber, &lastRow); err != nil {
+					return nil, err
 				}
-				book.FileModifiedAt = &value
+				if modified.Valid && modified.String != "" {
+					value, err := time.Parse(time.RFC3339Nano, modified.String)
+					if err != nil {
+						value = time.Unix(0, 0).UTC()
+					}
+					book.FileModifiedAt = &value
+				}
+				book.NumberSort = lastNumber
+				books = append(books, book)
 			}
-			book.NumberSort = lastNumber
-			books = append(books, book)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+			return books, nil
+		}()
+		if err != nil {
 			return err
 		}
 		if len(books) > 0 {

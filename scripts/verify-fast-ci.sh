@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Authoritative fast_ci gate runner (WP3).
-# Runs privacy working-tree scan, UI bundle/syntax check, Node invariant/unit tests,
-# Python gate/harness unit tests, dual-OS `go vet`, and optional sibling docs drift
-# check, then attests a Schema v2 HMAC `fast_ci: PASS` receipt on a clean worktree.
+# Runs privacy working-tree scan, decisions ledger parity, UI bundle/syntax/tsc check,
+# Node invariant/unit tests, Python gate/harness unit tests, dual-OS `go vet`,
+# pure-Go mobile export build, `golangci-lint`, `govulncheck`, and optional sibling
+# docs drift check, then attests a Schema v2 HMAC `fast_ci: PASS` receipt on a clean worktree.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,9 +75,29 @@ if [[ "${NO_RECEIPT}" -eq 0 && ! "${START_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
   exit 1
 fi
 
+resolve_go_tool() {
+  local name="$1"
+  if command -v "${name}" >/dev/null 2>&1; then
+    command -v "${name}"
+    return 0
+  fi
+  local gobin gopath
+  gobin="$(go env GOBIN 2>/dev/null || true)"
+  if [[ -n "${gobin}" && -x "${gobin}/${name}" ]]; then
+    printf '%s\n' "${gobin}/${name}"
+    return 0
+  fi
+  gopath="$(go env GOPATH 2>/dev/null || true)"
+  if [[ -n "${gopath}" && -x "${gopath}/bin/${name}" ]]; then
+    printf '%s\n' "${gopath}/bin/${name}"
+    return 0
+  fi
+  return 1
+}
+
 total_start="$(date +%s)"
 
-echo "=== [fast_ci 1/7] Working-tree privacy & secret scan ==="
+echo "=== [fast_ci 1/11] Working-tree privacy & secret scan ==="
 privacy_json="${TMP_DIR}/privacy.json"
 privacy_rc=0
 set +e
@@ -116,21 +137,46 @@ if [[ "${privacy_rc}" -ne 0 || "${privacy_violations}" -ne 0 ]]; then
 fi
 echo "[PASS] privacy-history-scan.py --working-tree (0 violations)"
 
+echo "=== [fast_ci 2/11] Decisions ledger parity (scripts/verify-decisions.py) ==="
+decisions_checked=false
+decisions_rc=0
+if [[ -f "${REPO_ROOT}/scripts/verify-decisions.py" ]]; then
+  decisions_checked=true
+  (
+    cd "${REPO_ROOT}" \
+      && PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/verify-decisions.py"
+  ) || decisions_rc=$?
+  if [[ "${decisions_rc}" -ne 0 ]]; then
+    echo "[FAIL] scripts/verify-decisions.py failed (rc=${decisions_rc})" >&2
+    exit "${decisions_rc}"
+  fi
+  echo "[PASS] scripts/verify-decisions.py"
+elif [[ -f "${REPO_ROOT}/docs/DECISIONS.md" ]]; then
+  echo "[FAIL] docs/DECISIONS.md exists but scripts/verify-decisions.py is missing" >&2
+  exit 1
+else
+  echo "[INFO] scripts/verify-decisions.py not present in fixture repo; skipping."
+fi
+
 # INVARIANT(§6.13): chain multi-statement subshells with explicit `&&` because `|| rc=$?` suppresses `set -e`.
-echo "=== [fast_ci 2/7] UI bundle & e-ink syntax check ==="
+echo "=== [fast_ci 3/11] UI bundle & e-ink syntax check ==="
+ui_bundle_args=(--check)
+if [[ -d "${REPO_ROOT}/.cache/suwayomi-webui" || -n "${FK115_TSC_BIN:-}" ]]; then
+  ui_bundle_args=(--check --require-tsc)
+fi
 ui_bundle_rc=0
 (
   cd "${REPO_ROOT}" \
-    && node scripts/ui-bundle.cjs --check \
+    && node scripts/ui-bundle.cjs "${ui_bundle_args[@]}" \
     && { [[ ! -f "internal/httpserver/static/eink/eink.js" ]] || node --check internal/httpserver/static/eink/eink.js; }
 ) || ui_bundle_rc=$?
 if [[ "${ui_bundle_rc}" -ne 0 ]]; then
   echo "[FAIL] UI bundle / syntax check failed (rc=${ui_bundle_rc})" >&2
   exit "${ui_bundle_rc}"
 fi
-echo "[PASS] UI bundle & syntax check"
+echo "[PASS] UI bundle & syntax check (${ui_bundle_args[*]})"
 
-echo "=== [fast_ci 3/7] Node test suites (scripts/*.test.cjs) ==="
+echo "=== [fast_ci 4/11] Node test suites (scripts/*.test.cjs) ==="
 node_tests_rc=0
 (
   cd "${REPO_ROOT}" \
@@ -145,7 +191,7 @@ if [[ "${node_tests_rc}" -ne 0 ]]; then
 fi
 echo "[PASS] Node test suites"
 
-echo "=== [fast_ci 4/7] Python unit tests (scripts/, scripts/ci/, scripts/heavy-verify/) ==="
+echo "=== [fast_ci 5/11] Python unit tests (scripts/, scripts/ci/, scripts/heavy-verify/) ==="
 py_tests_rc=0
 (
   cd "${REPO_ROOT}" \
@@ -161,7 +207,7 @@ if [[ "${py_tests_rc}" -ne 0 ]]; then
 fi
 echo "[PASS] Python unit tests"
 
-echo "=== [fast_ci 5/7] go vet ./... ==="
+echo "=== [fast_ci 6/11] go vet ./... ==="
 go_vet_rc=0
 (
   cd "${REPO_ROOT}" \
@@ -173,7 +219,7 @@ if [[ "${go_vet_rc}" -ne 0 ]]; then
 fi
 echo "[PASS] go vet ./..."
 
-echo "=== [fast_ci 6/7] GOOS=windows GOARCH=amd64 go vet ./... ==="
+echo "=== [fast_ci 7/11] GOOS=windows GOARCH=amd64 go vet ./... ==="
 go_vet_windows_rc=0
 (
   cd "${REPO_ROOT}" \
@@ -185,7 +231,61 @@ if [[ "${go_vet_windows_rc}" -ne 0 ]]; then
 fi
 echo "[PASS] GOOS=windows GOARCH=amd64 go vet ./..."
 
-echo "=== [fast_ci 7/7] Optional sibling docs drift check ==="
+echo "=== [fast_ci 8/11] Pure-Go mobile export build (CGO_ENABLED=0 go build ./mobile/...) ==="
+mobile_build_checked=false
+mobile_build_rc=0
+if [[ -d "${REPO_ROOT}/mobile" ]]; then
+  mobile_build_checked=true
+  (
+    cd "${REPO_ROOT}" \
+      && CGO_ENABLED=0 go build ./mobile/...
+  ) || mobile_build_rc=$?
+  if [[ "${mobile_build_rc}" -ne 0 ]]; then
+    echo "[FAIL] CGO_ENABLED=0 go build ./mobile/... failed (rc=${mobile_build_rc})" >&2
+    exit "${mobile_build_rc}"
+  fi
+  echo "[PASS] CGO_ENABLED=0 go build ./mobile/..."
+else
+  echo "[INFO] mobile/ directory not present in fixture repo; skipping."
+fi
+
+echo "=== [fast_ci 9/11] golangci-lint run --timeout=5m ==="
+golangci_lint_checked=false
+golangci_lint_rc=0
+if GOLANGCI_LINT_BIN="$(resolve_go_tool golangci-lint)"; then
+  golangci_lint_checked=true
+  (
+    cd "${REPO_ROOT}" \
+      && "${GOLANGCI_LINT_BIN}" run --timeout=5m
+  ) || golangci_lint_rc=$?
+  if [[ "${golangci_lint_rc}" -ne 0 ]]; then
+    echo "[FAIL] golangci-lint run --timeout=5m failed (rc=${golangci_lint_rc})" >&2
+    exit "${golangci_lint_rc}"
+  fi
+  echo "[PASS] golangci-lint run --timeout=5m"
+else
+  echo "[WARN] golangci-lint not found on PATH/GOPATH; skipping."
+fi
+
+echo "=== [fast_ci 10/11] govulncheck ./... ==="
+govulncheck_checked=false
+govulncheck_rc=0
+if GOVULNCHECK_BIN="$(resolve_go_tool govulncheck)"; then
+  govulncheck_checked=true
+  (
+    cd "${REPO_ROOT}" \
+      && "${GOVULNCHECK_BIN}" ./...
+  ) || govulncheck_rc=$?
+  if [[ "${govulncheck_rc}" -ne 0 ]]; then
+    echo "[FAIL] govulncheck ./... failed (rc=${govulncheck_rc})" >&2
+    exit "${govulncheck_rc}"
+  fi
+  echo "[PASS] govulncheck ./..."
+else
+  echo "[WARN] govulncheck not found on PATH/GOPATH; skipping."
+fi
+
+echo "=== [fast_ci 11/11] Optional sibling docs drift check ==="
 DOCS_REPO="${DOCS_REPO_DIR:-${MA_DOCS_REPO:-$(cd "${REPO_ROOT}/.." && pwd)/MangaAlpha-docs}}"
 docs_drift_checked=false
 docs_drift_rc=0
@@ -228,8 +328,11 @@ if [[ -z "${START_HEAD_SHA}" || "${END_HEAD_SHA}" != "${START_HEAD_SHA}" ]]; the
 fi
 
 metrics_json="$(PYTHONDONTWRITEBYTECODE=1 python3 - \
-  "${privacy_rc}" "${privacy_violations}" "${ui_bundle_rc}" "${node_tests_rc}" \
-  "${py_tests_rc}" "${go_vet_rc}" "${go_vet_windows_rc}" \
+  "${privacy_rc}" "${privacy_violations}" "${decisions_checked}" "${decisions_rc}" \
+  "${ui_bundle_rc}" "${node_tests_rc}" "${py_tests_rc}" "${go_vet_rc}" "${go_vet_windows_rc}" \
+  "${mobile_build_checked}" "${mobile_build_rc}" \
+  "${golangci_lint_checked}" "${golangci_lint_rc}" \
+  "${govulncheck_checked}" "${govulncheck_rc}" \
   "${docs_drift_checked}" "${docs_drift_rc}" "${total_elapsed}" <<'PY'
 import json
 import sys
@@ -237,14 +340,22 @@ import sys
 print(json.dumps({
     "privacy_rc": int(sys.argv[1]),
     "privacy_violations": int(sys.argv[2]),
-    "ui_bundle_rc": int(sys.argv[3]),
-    "node_tests_rc": int(sys.argv[4]),
-    "py_tests_rc": int(sys.argv[5]),
-    "go_vet_rc": int(sys.argv[6]),
-    "go_vet_windows_rc": int(sys.argv[7]),
-    "docs_drift_checked": sys.argv[8] == "true",
-    "docs_drift_rc": int(sys.argv[9]),
-    "duration_seconds": int(sys.argv[10]),
+    "decisions_checked": sys.argv[3] == "true",
+    "decisions_rc": int(sys.argv[4]),
+    "ui_bundle_rc": int(sys.argv[5]),
+    "node_tests_rc": int(sys.argv[6]),
+    "py_tests_rc": int(sys.argv[7]),
+    "go_vet_rc": int(sys.argv[8]),
+    "go_vet_windows_rc": int(sys.argv[9]),
+    "mobile_build_checked": sys.argv[10] == "true",
+    "mobile_build_rc": int(sys.argv[11]),
+    "golangci_lint_checked": sys.argv[12] == "true",
+    "golangci_lint_rc": int(sys.argv[13]),
+    "govulncheck_checked": sys.argv[14] == "true",
+    "govulncheck_rc": int(sys.argv[15]),
+    "docs_drift_checked": sys.argv[16] == "true",
+    "docs_drift_rc": int(sys.argv[17]),
+    "duration_seconds": int(sys.argv[18]),
 }, sort_keys=True))
 PY
 )"

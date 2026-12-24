@@ -314,7 +314,10 @@ func TestNewSafeDownloadClientConfigAndSecurity(t *testing.T) {
 	if base.MaxIdleConns < 64 || base.MaxIdleConnsPerHost != 16 {
 		t.Fatalf("unexpected pool defaults: MaxIdleConns=%d MaxIdleConnsPerHost=%d", base.MaxIdleConns, base.MaxIdleConnsPerHost)
 	}
-	if _, err := client.Get("http://0177.0.0.1/catalog.sqlite.zst"); !errors.Is(err, ErrSSRFBlocked) {
+	if resp, err := client.Get("http://0177.0.0.1/catalog.sqlite.zst"); !errors.Is(err, ErrSSRFBlocked) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
 		t.Fatalf("expected ErrSSRFBlocked for non-canonical IPv4, got %v", err)
 	}
 

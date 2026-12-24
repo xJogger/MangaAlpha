@@ -227,6 +227,7 @@ func createShelfRevisions(db *sql.DB) error {
 				cond += fmt.Sprintf(" AND %s.key='%s'", record, t.condition)
 			}
 			projectionCondition := shelfProjectionCondition(t.table, op)
+			//nolint:gosec // G201: trigger DDL constructed strictly from hardcoded schema table/column descriptors
 			createSQL := fmt.Sprintf(
 				"CREATE TRIGGER %s AFTER %s%s ON %s%s BEGIN UPDATE shelf_revision SET %s=%s+1 WHERE id=1; END",
 				trigName, op, suffix, t.table, cond+projectionCondition, t.revision, t.revision,
@@ -768,7 +769,7 @@ func (s *Store) warmShelfQueries(ctx context.Context, catalog bool) {
 		}
 	}
 	if catalog && stillCurrent(false) {
-		adminCtx := ctx
+		var adminCtx context.Context
 		scope, scoped := UserScopeFromContext(ctx)
 		if scoped && scope.IsAdmin {
 			scope.HiddenLibraries = nil

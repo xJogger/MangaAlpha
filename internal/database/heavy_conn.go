@@ -274,10 +274,7 @@ func withHeavyTaskConn(ctx context.Context, dbPath string, opts heavyTaskConnOpt
 // single-connection *sql.DB (closed and physically purged via PRAGMA shrink_memory
 // + debug.FreeOSMemory before the resident 8-connection Store.db pool is opened)
 // so pooled connections never elevate PRAGMA cache_size.
-func withHeavyTaskDB(ctx context.Context, dbPath string, opts heavyTaskConnOptions, fn func(db *sql.DB) error) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+func withHeavyTaskDB(_ context.Context, dbPath string, opts heavyTaskConnOptions, fn func(db *sql.DB) error) error {
 	fkVal, syncMode, cacheKB, releaseBudget := resolveHeavyTaskParams(opts)
 	defer releaseBudget()
 	dsn := SQLiteFileURI(dbPath, fmt.Sprintf(

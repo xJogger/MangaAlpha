@@ -10,6 +10,7 @@ import (
 // Source IDs on imported cover candidates are provenance and outlive the source.
 func clearMetadataSourceBindings(ctx context.Context, tx *sql.Tx, sourceFilter, id string) error {
 	for _, table := range []string{"series_source_bindings", "book_source_bindings", "series_cover_candidates", "book_cover_candidates"} {
+		//nolint:gosec // G202: table and sourceFilter are hardcoded internal SQL fragments; id is bound via ?
 		query := "DELETE FROM " + table + " WHERE source_id " + sourceFilter
 		if table == "series_cover_candidates" || table == "book_cover_candidates" {
 			query += " AND cover_kind<>'imported_file'"
@@ -32,6 +33,7 @@ func clearMetadataSourceBindings(ctx context.Context, tx *sql.Tx, sourceFilter, 
 			coverParentMatch = " AND (c.series_entry_id='' OR c.series_entry_id=b.series_entry_id)"
 		}
 		// %[1]s is the entity prefix, shared by the tables and their primary keys.
+		//nolint:gosec // G201: entity/sourceFilter/fragments are hardcoded internal constants; id is bound via ?
 		query := fmt.Sprintf(`
 WITH removed AS MATERIALIZED (SELECT id FROM metadata_sources WHERE id %[2]s),
 affected(id) AS MATERIALIZED (

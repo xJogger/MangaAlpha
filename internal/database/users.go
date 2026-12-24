@@ -711,20 +711,19 @@ ORDER BY l.id`, string(ids), userID, RoleAdmin)
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	target := make([]string, 0)
 	for rows.Next() {
 		var lid string
 		if err := rows.Scan(&lid); err != nil {
-			rows.Close()
 			return err
 		}
 		target = append(target, lid)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return err
 	}
-	rows.Close()
+	_ = rows.Close()
 	if slices.Equal(current, target) {
 		return nil
 	}

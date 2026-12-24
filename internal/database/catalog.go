@@ -539,10 +539,12 @@ SELECT 1 FROM libraries l WHERE l.id=? AND l.enabled=1
 	}
 	queryArgs = append(queryArgs, limit, offset)
 
+	//nolint:gosec // G202: CTE/projection/order clauses are built from static allowlists and bound placeholders
 	query := "WITH " + page + " SELECT " + seriesRowColumns +
 		" FROM _page p CROSS JOIN series s ON s.id=p.id" + outerOrder
 	if counted != "" {
 		// The total row survives even when the requested offset is past the end.
+		//nolint:gosec // G202: CTE/projection/order clauses are built from static allowlists and bound placeholders
 		query = prefix + ", " + page + ", _total AS (SELECT count(*) AS n FROM " + counted + ")" +
 			" SELECT " + seriesRowColumns + ", _total.n FROM _total LEFT JOIN _page p ON true" +
 			" LEFT JOIN series s ON s.id=p.id" + outerOrder
@@ -742,13 +744,14 @@ func (s *Store) querySeriesBgmRankAscFast(
 		args = append(args, id)
 	}
 	args = append(args, q.Size+1, offset)
-	query := `
+	//nolint:gosec // G202: nsfwClause is a static predicate and library IDs are bound placeholders
+	query := ExpandInPlaceholders(`
 SELECT s.id,s.short_id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count
 FROM series_metadata sm
 CROSS JOIN series s ON s.id=sm.series_id
-WHERE sm.bgm_rank>0` + nsfwClause + ` AND s.library_id IN ` + Placeholders(len(libs)) + `
+WHERE sm.bgm_rank>0`+nsfwClause+` AND s.library_id IN (?...)
 ORDER BY sm.bgm_rank ASC, s.name COLLATE NOCASE ASC, s.id ASC
-LIMIT ? OFFSET ?`
+LIMIT ? OFFSET ?`, len(libs))
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, false, err
@@ -1106,6 +1109,7 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 			candCTE = `WITH _cand(book_rowid) AS MATERIALIZED (SELECT b.rowid AS book_rowid` + source + where + `)`
 			candQueryArgs = append(append([]any(nil), sourceArgs...), args...)
 		}
+		//nolint:gosec // G202: CTE, joins, and order clauses are built from static allowlists and bound placeholders
 		query := candCTE + `, _tot AS (SELECT COUNT(*) AS n FROM _cand), _page AS (
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort AS number_sort,b.created_at,b.updated_at,
@@ -1310,7 +1314,7 @@ func (s *Store) queryProgressScopedBooks(
 	}
 	// Resolve the small set of visible series IDs first (typically tens of rows) so the
 	// books lookup uses idx_books_series_number instead of scanning all 200k+ books by library.
-	seriesQuery := `
+	seriesQuery := ExpandInPlaceholders(`
 SELECT DISTINCT src.series_id
 FROM (
   SELECT series_id FROM book_read_progress WHERE user_id=?
@@ -1318,7 +1322,7 @@ FROM (
   SELECT series_id FROM book_read_progress_tombstones WHERE user_id=? AND deleted_at>=?
 ) src
 CROSS JOIN series s ON s.id=src.series_id
-WHERE s.library_id IN ` + Placeholders(len(enabledLibs))
+WHERE s.library_id IN (?...)`, len(enabledLibs))
 	if excludeNSFW {
 		seriesQuery += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.is_nsfw=1)`
 	}
@@ -1327,20 +1331,19 @@ WHERE s.library_id IN ` + Placeholders(len(enabledLibs))
 	if err != nil {
 		return nil, 0, err
 	}
+	defer sRows.Close()
 	var seriesIDs []string
 	for sRows.Next() {
 		var sid string
 		if err := sRows.Scan(&sid); err != nil {
-			sRows.Close()
 			return nil, 0, err
 		}
 		seriesIDs = append(seriesIDs, sid)
 	}
 	if err := sRows.Err(); err != nil {
-		sRows.Close()
 		return nil, 0, err
 	}
-	sRows.Close()
+	_ = sRows.Close()
 	if len(seriesIDs) == 0 {
 		return []Book{}, 0, nil
 	}
@@ -1353,20 +1356,22 @@ WHERE s.library_id IN ` + Placeholders(len(enabledLibs))
 		for i, id := range chunk {
 			args[i] = id
 		}
-		query := `
+		query := ExpandInPlaceholders(`
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
  coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
 FROM books b
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
-WHERE b.series_id IN ` + Placeholders(len(chunk)) + `
-ORDER BY b.series_id ASC, b.effective_number_sort ASC, b.name COLLATE NOCASE ASC, b.id ASC`
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, 0, err
-		}
-		part, err := scanBookRows(rows)
-		rows.Close()
+WHERE b.series_id IN (?...)
+ORDER BY b.series_id ASC, b.effective_number_sort ASC, b.name COLLATE NOCASE ASC, b.id ASC`, len(chunk))
+		part, err := func() ([]Book, error) {
+			rows, err := s.db.QueryContext(ctx, query, args...)
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			return scanBookRows(rows)
+		}()
 		if err != nil {
 			return nil, 0, err
 		}
@@ -1461,23 +1466,25 @@ func (s *Store) BooksByIDs(ctx context.Context, ids []string) (map[string]Book, 
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		query := `
+		query := ExpandInPlaceholders(`
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
  coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
 FROM books b
 JOIN libraries l ON l.id=b.library_id AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
-WHERE b.id IN ` + Placeholders(len(args))
+WHERE b.id IN (?...)`, len(args))
 		if excludeNSFW {
 			query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm_nsfw WHERE sm_nsfw.series_id=b.series_id AND sm_nsfw.is_nsfw=1)`
 		}
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, err
-		}
-		items, err := scanBookRows(rows)
-		rows.Close()
+		items, err := func() ([]Book, error) {
+			rows, err := s.db.QueryContext(ctx, query, args...)
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			return scanBookRows(rows)
+		}()
 		if err != nil {
 			return nil, err
 		}
@@ -1504,20 +1511,22 @@ func (s *Store) SeriesByIDs(ctx context.Context, ids []string) (map[string]Serie
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		query := `
+		query := ExpandInPlaceholders(`
 SELECT s.id,s.short_id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count
 FROM series s
 JOIN libraries l ON l.id=s.library_id AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
-WHERE s.id IN ` + Placeholders(len(args))
+WHERE s.id IN (?...)`, len(args))
 		if excludeNSFW {
 			query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm_nsfw WHERE sm_nsfw.series_id=s.id AND sm_nsfw.is_nsfw=1)`
 		}
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, err
-		}
-		items, err := scanSeriesRows(rows)
-		rows.Close()
+		items, err := func() ([]Series, error) {
+			rows, err := s.db.QueryContext(ctx, query, args...)
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			return scanSeriesRows(rows)
+		}()
 		if err != nil {
 			return nil, err
 		}
@@ -2688,4 +2697,17 @@ func Placeholders(count int) string {
 		return ""
 	}
 	return fmt.Sprintf("(%s)", strings.TrimSuffix(strings.Repeat("?,", count), ","))
+}
+
+const inPlaceholderToken = "(?...)"
+
+// ExpandInPlaceholders replaces each "(?...)" token in query with a
+// parameterized "(?,?,...)" placeholder list of the corresponding count.
+// Only '?' placeholders are ever emitted, keeping dynamic IN lists structurally
+// safe from SQL injection.
+func ExpandInPlaceholders(query string, counts ...int) string {
+	for _, n := range counts {
+		query = strings.Replace(query, inPlaceholderToken, Placeholders(n), 1)
+	}
+	return query
 }

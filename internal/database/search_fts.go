@@ -317,6 +317,7 @@ type ftsRowAnchor struct {
 }
 
 func (s *Store) saveRowAnchors(ctx context.Context, table, settingKey string) {
+	//nolint:gosec // G202: table is an internal static literal ("series"|"books")
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT rowid, id FROM `+table+` ORDER BY rowid DESC LIMIT 3`)
 	if err != nil {
@@ -329,6 +330,9 @@ func (s *Store) saveRowAnchors(ctx context.Context, table, settingKey string) {
 		if err := rows.Scan(&a.RowID, &a.ID); err == nil {
 			anchors = append(anchors, a)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return
 	}
 	raw, _ := json.Marshal(anchors)
 	_ = s.SetSetting(ctx, settingKey, string(raw))
@@ -1030,29 +1034,29 @@ func loadSeriesFTSByRowIDsOn(ctx context.Context, q catalogQuerier, rowIDs []int
 		for i, id := range chunk {
 			args[i] = id
 		}
-		rows, err := q.QueryContext(ctx, `
+		if err := func() error {
+			rows, err := q.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT s.rowid, s.id, s.name,
        COALESCE(sm.title,''), COALESCE(sm.publisher,''), COALESCE(sm.alternate_titles_json,'')
 FROM series s
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
-WHERE s.rowid IN `+Placeholders(len(chunk)), args...)
-		if err != nil {
-			return nil, nil, err
-		}
-		for rows.Next() {
-			var r seriesFTSRow
-			if err := rows.Scan(&r.rowID, &r.seriesID, &r.name, &r.title, &r.publisher, &r.altJSON); err != nil {
-				rows.Close()
-				return nil, nil, err
+WHERE s.rowid IN (?...)`, len(chunk)), args...)
+			if err != nil {
+				return err
 			}
-			present[r.rowID] = true
-			out = append(out, r)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			defer rows.Close()
+			for rows.Next() {
+				var r seriesFTSRow
+				if err := rows.Scan(&r.rowID, &r.seriesID, &r.name, &r.title, &r.publisher, &r.altJSON); err != nil {
+					return err
+				}
+				present[r.rowID] = true
+				out = append(out, r)
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, nil, err
 		}
-		rows.Close()
 	}
 	if len(out) > 0 {
 		if err := attachSeriesFTSTaxonomiesOn(ctx, q, out); err != nil {
@@ -1074,87 +1078,85 @@ func attachSeriesFTSTaxonomiesOn(ctx context.Context, q catalogQuerier, batch []
 		for i, id := range chunk {
 			args[i] = id
 		}
-		ph := Placeholders(len(chunk))
-
-		tRows, err := q.QueryContext(ctx, `SELECT series_id, tag FROM series_tags WHERE series_id IN `+ph, args...)
-		if err != nil {
-			return err
-		}
-		for tRows.Next() {
-			var sid, val string
-			if err := tRows.Scan(&sid, &val); err != nil {
-				tRows.Close()
+		if err := func() error {
+			tRows, err := q.QueryContext(ctx, ExpandInPlaceholders(`SELECT series_id, tag FROM series_tags WHERE series_id IN (?...)`, len(chunk)), args...)
+			if err != nil {
 				return err
 			}
-			if idx, ok := idxByID[sid]; ok {
-				batch[idx].tags = append(batch[idx].tags, val)
+			defer tRows.Close()
+			for tRows.Next() {
+				var sid, val string
+				if err := tRows.Scan(&sid, &val); err != nil {
+					return err
+				}
+				if idx, ok := idxByID[sid]; ok {
+					batch[idx].tags = append(batch[idx].tags, val)
+				}
 			}
-		}
-		if err := tRows.Err(); err != nil {
-			tRows.Close()
+			return tRows.Err()
+		}(); err != nil {
 			return err
 		}
-		tRows.Close()
 
-		btRows, err := q.QueryContext(ctx, `SELECT series_id, tag FROM series_book_tags WHERE series_id IN `+ph, args...)
-		if err != nil {
-			return err
-		}
-		for btRows.Next() {
-			var sid, val string
-			if err := btRows.Scan(&sid, &val); err != nil {
-				btRows.Close()
+		if err := func() error {
+			btRows, err := q.QueryContext(ctx, ExpandInPlaceholders(`SELECT series_id, tag FROM series_book_tags WHERE series_id IN (?...)`, len(chunk)), args...)
+			if err != nil {
 				return err
 			}
-			if idx, ok := idxByID[sid]; ok {
-				batch[idx].tags = append(batch[idx].tags, val)
+			defer btRows.Close()
+			for btRows.Next() {
+				var sid, val string
+				if err := btRows.Scan(&sid, &val); err != nil {
+					return err
+				}
+				if idx, ok := idxByID[sid]; ok {
+					batch[idx].tags = append(batch[idx].tags, val)
+				}
 			}
-		}
-		if err := btRows.Err(); err != nil {
-			btRows.Close()
+			return btRows.Err()
+		}(); err != nil {
 			return err
 		}
-		btRows.Close()
 
-		gRows, err := q.QueryContext(ctx, `SELECT series_id, genre FROM series_genres WHERE series_id IN `+ph, args...)
-		if err != nil {
-			return err
-		}
-		for gRows.Next() {
-			var sid, val string
-			if err := gRows.Scan(&sid, &val); err != nil {
-				gRows.Close()
+		if err := func() error {
+			gRows, err := q.QueryContext(ctx, ExpandInPlaceholders(`SELECT series_id, genre FROM series_genres WHERE series_id IN (?...)`, len(chunk)), args...)
+			if err != nil {
 				return err
 			}
-			if idx, ok := idxByID[sid]; ok {
-				batch[idx].genres = append(batch[idx].genres, val)
+			defer gRows.Close()
+			for gRows.Next() {
+				var sid, val string
+				if err := gRows.Scan(&sid, &val); err != nil {
+					return err
+				}
+				if idx, ok := idxByID[sid]; ok {
+					batch[idx].genres = append(batch[idx].genres, val)
+				}
 			}
-		}
-		if err := gRows.Err(); err != nil {
-			gRows.Close()
+			return gRows.Err()
+		}(); err != nil {
 			return err
 		}
-		gRows.Close()
 
-		aRows, err := q.QueryContext(ctx, `SELECT series_id, name FROM series_authors WHERE series_id IN `+ph, args...)
-		if err != nil {
-			return err
-		}
-		for aRows.Next() {
-			var sid, val string
-			if err := aRows.Scan(&sid, &val); err != nil {
-				aRows.Close()
+		if err := func() error {
+			aRows, err := q.QueryContext(ctx, ExpandInPlaceholders(`SELECT series_id, name FROM series_authors WHERE series_id IN (?...)`, len(chunk)), args...)
+			if err != nil {
 				return err
 			}
-			if idx, ok := idxByID[sid]; ok {
-				batch[idx].authors = append(batch[idx].authors, val)
+			defer aRows.Close()
+			for aRows.Next() {
+				var sid, val string
+				if err := aRows.Scan(&sid, &val); err != nil {
+					return err
+				}
+				if idx, ok := idxByID[sid]; ok {
+					batch[idx].authors = append(batch[idx].authors, val)
+				}
 			}
-		}
-		if err := aRows.Err(); err != nil {
-			aRows.Close()
+			return aRows.Err()
+		}(); err != nil {
 			return err
 		}
-		aRows.Close()
 	}
 	return nil
 }
@@ -1206,29 +1208,30 @@ func (s *Store) rebuildBooksFTSWithProgress(ctx context.Context, onBatch func(la
 		}
 		var lastRowID int64
 		for ctx.Err() == nil {
-			rows, err := conn.QueryContext(ctx, `
+			batch, err := func() ([]bookFTSRow, error) {
+				rows, err := conn.QueryContext(ctx, `
 SELECT `+bookFTSColumns+`
 FROM books b LEFT JOIN book_metadata bm ON bm.book_id=b.id
 WHERE b.rowid > ?
 ORDER BY b.rowid ASC
 LIMIT ?`, lastRowID, searchFTSBooksBatchSize)
+				if err != nil {
+					return nil, err
+				}
+				defer rows.Close()
+				batch := make([]bookFTSRow, 0, min(searchFTSBooksBatchSize, 512))
+				for rows.Next() {
+					var r bookFTSRow
+					if err := rows.Scan(&r.rowID, &r.name, &r.title, &r.summary, &r.tagsJSON, &r.authorsJSON); err != nil {
+						return nil, err
+					}
+					batch = append(batch, r)
+				}
+				return batch, rows.Err()
+			}()
 			if err != nil {
 				return err
 			}
-			batch := make([]bookFTSRow, 0, min(searchFTSBooksBatchSize, 512))
-			for rows.Next() {
-				var r bookFTSRow
-				if err := rows.Scan(&r.rowID, &r.name, &r.title, &r.summary, &r.tagsJSON, &r.authorsJSON); err != nil {
-					rows.Close()
-					return err
-				}
-				batch = append(batch, r)
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return err
-			}
-			rows.Close()
 			if len(batch) == 0 {
 				break
 			}
@@ -1285,25 +1288,25 @@ func loadBooksFTSByRowIDsOn(ctx context.Context, q catalogQuerier, rowIDs []int6
 		for i, id := range chunk {
 			args[i] = id
 		}
-		rows, err := q.QueryContext(ctx, `
-SELECT `+bookFTSColumns+` FROM books b LEFT JOIN book_metadata bm ON bm.book_id=b.id WHERE b.rowid IN `+Placeholders(len(chunk)), args...)
-		if err != nil {
-			return nil, nil, err
-		}
-		for rows.Next() {
-			var r bookFTSRow
-			if err := rows.Scan(&r.rowID, &r.name, &r.title, &r.summary, &r.tagsJSON, &r.authorsJSON); err != nil {
-				rows.Close()
-				return nil, nil, err
+		if err := func() error {
+			rows, err := q.QueryContext(ctx, ExpandInPlaceholders(`
+SELECT `+bookFTSColumns+` FROM books b LEFT JOIN book_metadata bm ON bm.book_id=b.id WHERE b.rowid IN (?...)`, len(chunk)), args...)
+			if err != nil {
+				return err
 			}
-			present[r.rowID] = true
-			out = append(out, r)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			defer rows.Close()
+			for rows.Next() {
+				var r bookFTSRow
+				if err := rows.Scan(&r.rowID, &r.name, &r.title, &r.summary, &r.tagsJSON, &r.authorsJSON); err != nil {
+					return err
+				}
+				present[r.rowID] = true
+				out = append(out, r)
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, nil, err
 		}
-		rows.Close()
 	}
 	return out, present, nil
 }
@@ -1331,22 +1334,21 @@ func (s *Store) syncDirtySearchFTSKindOn(
 	if err != nil {
 		return 0, err
 	}
+	defer rows.Close()
 	var items []dirtyRowItem
 	var rowIDs []int64
 	for rows.Next() {
 		var it dirtyRowItem
 		if err := rows.Scan(&it.rowID, &it.gen); err != nil {
-			rows.Close()
 			return 0, err
 		}
 		items = append(items, it)
 		rowIDs = append(rowIDs, it.rowID)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return 0, err
 	}
-	rows.Close()
+	_ = rows.Close()
 	if len(items) == 0 {
 		return 0, nil
 	}

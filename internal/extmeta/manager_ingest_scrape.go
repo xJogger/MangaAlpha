@@ -261,7 +261,8 @@ func (m *Manager) loadIngestTargets(ctx context.Context, seriesIDs []string, pla
 		if err != nil {
 			return nil, err
 		}
-		rows, err := m.store.DB().QueryContext(ctx, `
+		if err := func() error {
+			rows, err := m.store.DB().QueryContext(ctx, `
 SELECT s.id,s.library_id,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.books_count,
        CASE WHEN s.library_id IN (SELECT value FROM json_each(?))
               AND NOT EXISTS (SELECT 1 FROM books WHERE series_id=s.id LIMIT 1 OFFSET 1)
@@ -280,29 +281,28 @@ FROM series s
 JOIN libraries l ON l.id=s.library_id
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
 WHERE s.id IN (SELECT value FROM json_each(?)) AND `+topLevelLibraryFilter, string(komgaJSON), string(idsJSON))
-		if err != nil {
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var t ingestTarget
+				var extCoverURL string
+				if scanErr := rows.Scan(
+					&t.series.ID, &t.series.LibraryID, &t.series.Name, &t.series.RelativePath,
+					&t.series.OneShot, &t.series.OneShotOverride, &t.series.BooksCount,
+					&t.singleBookName, &extCoverURL, &t.bound, &t.subjectID, &t.origin,
+					&t.bgmCoverURL, &t.extSourceID, &t.extEntryID, &t.seriesNSFW, &t.seriesNSFWLock,
+				); scanErr != nil {
+					return scanErr
+				}
+				t.coverSHA1 = ExtractThumbSHA1(extCoverURL)
+				out[t.series.ID] = t
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var t ingestTarget
-			var extCoverURL string
-			if scanErr := rows.Scan(
-				&t.series.ID, &t.series.LibraryID, &t.series.Name, &t.series.RelativePath,
-				&t.series.OneShot, &t.series.OneShotOverride, &t.series.BooksCount,
-				&t.singleBookName, &extCoverURL, &t.bound, &t.subjectID, &t.origin,
-				&t.bgmCoverURL, &t.extSourceID, &t.extEntryID, &t.seriesNSFW, &t.seriesNSFWLock,
-			); scanErr != nil {
-				rows.Close()
-				return nil, scanErr
-			}
-			t.coverSHA1 = ExtractThumbSHA1(extCoverURL)
-			out[t.series.ID] = t
-		}
-		if rErr := rows.Err(); rErr != nil {
-			rows.Close()
-			return nil, rErr
-		}
-		rows.Close()
 	}
 	return out, nil
 }

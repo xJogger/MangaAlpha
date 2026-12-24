@@ -401,7 +401,6 @@ func retainDeletedBooksTx(ctx context.Context, tx *sql.Tx, libraryID, libraryNam
 		for i, bid := range chunk {
 			args[i] = bid
 		}
-		ph := Placeholders(len(chunk))
 
 		// 1. Progress via PRIMARY KEY(user_id, book_id) seek.
 		progByBook := make(map[string][]RetainedProgressEntry)
@@ -412,135 +411,127 @@ func retainDeletedBooksTx(ctx context.Context, tx *sql.Tx, libraryID, libraryNam
 					pArgs = append(pArgs, u)
 				}
 				pArgs = append(pArgs, args...)
-				rows, err := tx.QueryContext(ctx, `
+				if err := func() error {
+					rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT user_id, book_id, completed, page, COALESCE(read_date,''), COALESCE(completed_at,''), updated_at
 FROM book_read_progress
-WHERE user_id IN `+Placeholders(len(uChunk))+`
-  AND book_id IN `+ph+`
-  AND (COALESCE(page,0) > 0 OR completed = 1)`, pArgs...)
-				if err != nil {
+WHERE user_id IN (?...)
+  AND book_id IN (?...)
+  AND (COALESCE(page,0) > 0 OR completed = 1)`, len(uChunk), len(chunk)), pArgs...)
+					if err != nil {
+						return err
+					}
+					defer rows.Close()
+					for rows.Next() {
+						var uid, bid, readDate, completedAt, updatedAt string
+						var completed int
+						var page sql.NullInt64
+						if err := rows.Scan(&uid, &bid, &completed, &page, &readDate, &completedAt, &updatedAt); err != nil {
+							return err
+						}
+						var pagePtr *int
+						if page.Valid && page.Int64 > 0 {
+							v := int(page.Int64)
+							pagePtr = &v
+						}
+						progByBook[bid] = append(progByBook[bid], RetainedProgressEntry{
+							UserID:      uid,
+							Page:        pagePtr,
+							Completed:   completed != 0,
+							ReadDate:    readDate,
+							CompletedAt: completedAt,
+							UpdatedAt:   updatedAt,
+						})
+					}
+					return rows.Err()
+				}(); err != nil {
 					return nil, err
 				}
-				for rows.Next() {
-					var uid, bid, readDate, completedAt, updatedAt string
-					var completed int
-					var page sql.NullInt64
-					if err := rows.Scan(&uid, &bid, &completed, &page, &readDate, &completedAt, &updatedAt); err != nil {
-						rows.Close()
-						return nil, err
-					}
-					var pagePtr *int
-					if page.Valid && page.Int64 > 0 {
-						v := int(page.Int64)
-						pagePtr = &v
-					}
-					progByBook[bid] = append(progByBook[bid], RetainedProgressEntry{
-						UserID:      uid,
-						Page:        pagePtr,
-						Completed:   completed != 0,
-						ReadDate:    readDate,
-						CompletedAt: completedAt,
-						UpdatedAt:   updatedAt,
-					})
-				}
-				if err := rows.Err(); err != nil {
-					rows.Close()
-					return nil, err
-				}
-				rows.Close()
 			}
 		}
 
 		// 2. Book metadata via PK(book_id).
 		metaByBook := make(map[string]BookMetadata)
-		{
-			rows, err := tx.QueryContext(ctx, `SELECT `+bookMetadataColumns+` FROM book_metadata WHERE book_id IN `+ph, args...)
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`SELECT `+bookMetadataColumns+` FROM book_metadata WHERE book_id IN (?...)`, len(chunk)), args...)
 			if err != nil {
-				return nil, err
+				return err
 			}
+			defer rows.Close()
 			for rows.Next() {
 				bm, err := scanBookMetadata(rows)
 				if err != nil {
-					rows.Close()
-					return nil, err
+					return err
 				}
 				metaByBook[bm.BookID] = bm
 			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
 		}
 
 		// 3. Book cover candidates via PK(book_id, source_id).
 		coversByBook := make(map[string][]BookCoverCandidate)
-		{
-			rows, err := tx.QueryContext(ctx, `SELECT `+bookCoverCandidateColumns+` FROM book_cover_candidates WHERE book_id IN `+ph+` ORDER BY book_id, rank_order, source_id`, args...)
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`SELECT `+bookCoverCandidateColumns+` FROM book_cover_candidates WHERE book_id IN (?...) ORDER BY book_id, rank_order, source_id`, len(chunk)), args...)
 			if err != nil {
-				return nil, err
+				return err
 			}
+			defer rows.Close()
 			for rows.Next() {
 				c, err := scanBookCoverCandidate(rows)
 				if err != nil {
-					rows.Close()
-					return nil, err
+					return err
 				}
 				coversByBook[c.BookID] = append(coversByBook[c.BookID], c)
 			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
 		}
 
 		// 4. Book source bindings via PK(book_id, source_id).
 		bindingsByBook := make(map[string][]BookSourceBinding)
-		{
-			rows, err := tx.QueryContext(ctx, `SELECT `+bookSourceBindingColumns+` FROM book_source_bindings WHERE book_id IN `+ph+` ORDER BY book_id, source_id`, args...)
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`SELECT `+bookSourceBindingColumns+` FROM book_source_bindings WHERE book_id IN (?...) ORDER BY book_id, source_id`, len(chunk)), args...)
 			if err != nil {
-				return nil, err
+				return err
 			}
+			defer rows.Close()
 			for rows.Next() {
 				b, err := scanBookSourceBinding(rows)
 				if err != nil {
-					rows.Close()
-					return nil, err
+					return err
 				}
 				bindingsByBook[b.BookID] = append(bindingsByBook[b.BookID], b)
 			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
 		}
 
 		// 5. Readlist memberships via idx_readlist_books_book(book_id, readlist_id).
 		readlistsByBook := make(map[string][]RetainedReadListRef)
-		{
-			rows, err := tx.QueryContext(ctx, `SELECT book_id, readlist_id, position FROM readlist_books WHERE book_id IN `+ph+` ORDER BY book_id, readlist_id`, args...)
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`SELECT book_id, readlist_id, position FROM readlist_books WHERE book_id IN (?...) ORDER BY book_id, readlist_id`, len(chunk)), args...)
 			if err != nil {
-				return nil, err
+				return err
 			}
+			defer rows.Close()
 			for rows.Next() {
 				var bid, rlid string
 				var pos int
 				if err := rows.Scan(&bid, &rlid, &pos); err != nil {
-					rows.Close()
-					return nil, err
+					return err
 				}
 				readlistsByBook[bid] = append(readlistsByBook[bid], RetainedReadListRef{
 					ReadListID: rlid,
 					Position:   pos,
 				})
 			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
 		}
 
 		// Identify strictly qualifying books (blank books produce ZERO writes).
@@ -588,27 +579,27 @@ WHERE user_id IN `+Placeholders(len(uChunk))+`
 			numberSort                           float64
 		}
 		cores := make(map[string]bookCore, len(qualifyingIDs))
-		rows, err := tx.QueryContext(ctx, `
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT b.id, b.series_id, b.name, b.size, b.sha1, b.effective_number_sort, COALESCE(s.name,'')
 FROM books b
 LEFT JOIN series s ON s.id=b.series_id
-WHERE b.id IN `+Placeholders(len(qualifyingIDs)), qArgs...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var bc bookCore
-			if err := rows.Scan(&bc.id, &bc.seriesID, &bc.name, &bc.size, &bc.sha1, &bc.numberSort, &bc.seriesName); err != nil {
-				rows.Close()
-				return nil, err
+WHERE b.id IN (?...)`, len(qualifyingIDs)), qArgs...)
+			if err != nil {
+				return err
 			}
-			cores[bc.id] = bc
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			defer rows.Close()
+			for rows.Next() {
+				var bc bookCore
+				if err := rows.Scan(&bc.id, &bc.seriesID, &bc.name, &bc.size, &bc.sha1, &bc.numberSort, &bc.seriesName); err != nil {
+					return err
+				}
+				cores[bc.id] = bc
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		rows.Close()
 
 		// Load parent series external identities (series_metadata + series_source_bindings)
 		// so book records never collide across series on per-series ext_entry_id (e.g. "01.zip").
@@ -638,55 +629,54 @@ WHERE b.id IN `+Placeholders(len(qualifyingIDs)), qArgs...)
 				for i, sid := range sChunk {
 					sArgs[i] = sid
 				}
-				sPH := Placeholders(len(sChunk))
-				sRows, err := tx.QueryContext(ctx, `
+				if err := func() error {
+					sRows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT series_id, COALESCE(bgm_subject_id, 0), COALESCE(ext_source_id, ''), COALESCE(ext_entry_id, ''), COALESCE(title, '')
 FROM series_metadata
-WHERE series_id IN `+sPH, sArgs...)
-				if err != nil {
-					return nil, err
-				}
-				for sRows.Next() {
-					var sid string
-					var info parentSeriesInfo
-					if err := sRows.Scan(&sid, &info.bgmID, &info.extSourceID, &info.extEntryID, &info.title); err != nil {
-						sRows.Close()
-						return nil, err
+WHERE series_id IN (?...)`, len(sChunk)), sArgs...)
+					if err != nil {
+						return err
 					}
-					parentSeriesMeta[sid] = info
-				}
-				if err := sRows.Err(); err != nil {
-					sRows.Close()
+					defer sRows.Close()
+					for sRows.Next() {
+						var sid string
+						var info parentSeriesInfo
+						if err := sRows.Scan(&sid, &info.bgmID, &info.extSourceID, &info.extEntryID, &info.title); err != nil {
+							return err
+						}
+						parentSeriesMeta[sid] = info
+					}
+					return sRows.Err()
+				}(); err != nil {
 					return nil, err
 				}
-				sRows.Close()
 
-				sbRows, err := tx.QueryContext(ctx, `
+				if err := func() error {
+					sbRows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT series_id, source_id, entry_id
 FROM series_source_bindings
-WHERE series_id IN `+sPH, sArgs...)
-				if err != nil {
+WHERE series_id IN (?...)`, len(sChunk)), sArgs...)
+					if err != nil {
+						return err
+					}
+					defer sbRows.Close()
+					for sbRows.Next() {
+						var sid, srcID, eID string
+						if err := sbRows.Scan(&sid, &srcID, &eID); err != nil {
+							return err
+						}
+						if srcID == "" || eID == "" {
+							continue
+						}
+						if parentSeriesBindings[sid] == nil {
+							parentSeriesBindings[sid] = make(map[string]string)
+						}
+						parentSeriesBindings[sid][srcID] = eID
+					}
+					return sbRows.Err()
+				}(); err != nil {
 					return nil, err
 				}
-				for sbRows.Next() {
-					var sid, srcID, eID string
-					if err := sbRows.Scan(&sid, &srcID, &eID); err != nil {
-						sbRows.Close()
-						return nil, err
-					}
-					if srcID == "" || eID == "" {
-						continue
-					}
-					if parentSeriesBindings[sid] == nil {
-						parentSeriesBindings[sid] = make(map[string]string)
-					}
-					parentSeriesBindings[sid][srcID] = eID
-				}
-				if err := sbRows.Err(); err != nil {
-					sbRows.Close()
-					return nil, err
-				}
-				sbRows.Close()
 			}
 		}
 
@@ -864,121 +854,110 @@ func retainDeletedSeriesTx(ctx context.Context, tx *sql.Tx, libraryID, libraryNa
 		for i, sid := range chunk {
 			args[i] = sid
 		}
-		ph := Placeholders(len(chunk))
 
 		type seriesCore struct {
 			id, name        string
 			oneShotOverride bool
 		}
 		cores := make(map[string]seriesCore, len(chunk))
-		{
-			rows, err := tx.QueryContext(ctx, `SELECT id, name, one_shot_override FROM series WHERE id IN `+ph, args...)
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`SELECT id, name, one_shot_override FROM series WHERE id IN (?...)`, len(chunk)), args...)
 			if err != nil {
-				return nil, err
+				return err
 			}
+			defer rows.Close()
 			for rows.Next() {
 				var sc seriesCore
 				var ov int
 				if err := rows.Scan(&sc.id, &sc.name, &ov); err != nil {
-					rows.Close()
-					return nil, err
+					return err
 				}
 				sc.oneShotOverride = ov != 0
 				cores[sc.id] = sc
 			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
 		}
 
 		metaBySeries := make(map[string]SeriesMetadata)
-		{
-			rows, err := tx.QueryContext(ctx, `SELECT `+seriesMetadataColumns+` FROM series_metadata WHERE series_id IN `+ph, args...)
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`SELECT `+seriesMetadataColumns+` FROM series_metadata WHERE series_id IN (?...)`, len(chunk)), args...)
 			if err != nil {
-				return nil, err
+				return err
 			}
+			defer rows.Close()
 			for rows.Next() {
 				sm, err := scanSeriesMetadataRow(rows)
 				if err != nil {
-					rows.Close()
-					return nil, err
+					return err
 				}
 				metaBySeries[sm.SeriesID] = sm
 			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
 		}
 
 		coversBySeries := make(map[string][]SeriesCoverCandidate)
-		{
-			rows, err := tx.QueryContext(ctx, `SELECT `+seriesCoverCandidateColumns+` FROM series_cover_candidates WHERE series_id IN `+ph+` ORDER BY series_id, rank_order, source_id`, args...)
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`SELECT `+seriesCoverCandidateColumns+` FROM series_cover_candidates WHERE series_id IN (?...) ORDER BY series_id, rank_order, source_id`, len(chunk)), args...)
 			if err != nil {
-				return nil, err
+				return err
 			}
+			defer rows.Close()
 			for rows.Next() {
 				c, err := scanSeriesCoverCandidate(rows)
 				if err != nil {
-					rows.Close()
-					return nil, err
+					return err
 				}
 				coversBySeries[c.SeriesID] = append(coversBySeries[c.SeriesID], c)
 			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
 		}
 
 		bindingsBySeries := make(map[string][]SeriesSourceBinding)
-		{
-			rows, err := tx.QueryContext(ctx, `SELECT `+seriesSourceBindingColumns+` FROM series_source_bindings WHERE series_id IN `+ph+` ORDER BY series_id, source_id`, args...)
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`SELECT `+seriesSourceBindingColumns+` FROM series_source_bindings WHERE series_id IN (?...) ORDER BY series_id, source_id`, len(chunk)), args...)
 			if err != nil {
-				return nil, err
+				return err
 			}
+			defer rows.Close()
 			for rows.Next() {
 				sb, err := scanSeriesSourceBinding(rows)
 				if err != nil {
-					rows.Close()
-					return nil, err
+					return err
 				}
 				bindingsBySeries[sb.SeriesID] = append(bindingsBySeries[sb.SeriesID], sb)
 			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
 		}
 
 		colsBySeries := make(map[string][]RetainedCollectionRef)
-		{
-			rows, err := tx.QueryContext(ctx, `SELECT series_id, collection_id, position FROM collection_series WHERE series_id IN `+ph+` ORDER BY series_id, collection_id`, args...)
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`SELECT series_id, collection_id, position FROM collection_series WHERE series_id IN (?...) ORDER BY series_id, collection_id`, len(chunk)), args...)
 			if err != nil {
-				return nil, err
+				return err
 			}
+			defer rows.Close()
 			for rows.Next() {
 				var sid, cid string
 				var pos int
 				if err := rows.Scan(&sid, &cid, &pos); err != nil {
-					rows.Close()
-					return nil, err
+					return err
 				}
 				colsBySeries[sid] = append(colsBySeries[sid], RetainedCollectionRef{
 					CollectionID: cid,
 					Position:     pos,
 				})
 			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
 		}
 
 		for _, sid := range chunk {
@@ -1967,6 +1946,7 @@ func (s *Store) MatchRetainedForSeries(ctx context.Context, series Series) ([]Re
 			if err != nil {
 				return nil, err
 			}
+			defer sRows.Close()
 			var seriesCands []prioRec
 			for sRows.Next() {
 				var prio int
@@ -1979,7 +1959,6 @@ func (s *Store) MatchRetainedForSeries(ctx context.Context, series Series) ([]Re
 					&r.BgmSubjectID, &r.ExtSourceID, &r.SeriesExtEntryID, &r.ExtEntryID,
 					&hasProg, &hasMeta, &hasCol, &r.PayloadJSON, &r.DeletedAt, &r.UpdatedAt,
 				); err != nil {
-					sRows.Close()
 					return nil, err
 				}
 				r.HasProgress = hasProg != 0
@@ -1988,10 +1967,9 @@ func (s *Store) MatchRetainedForSeries(ctx context.Context, series Series) ([]Re
 				seriesCands = append(seriesCands, prioRec{prio: prio, rec: r})
 			}
 			if err := sRows.Err(); err != nil {
-				sRows.Close()
 				return nil, err
 			}
-			sRows.Close()
+			_ = sRows.Close()
 			slices.SortStableFunc(seriesCands, func(a, b prioRec) int {
 				return a.prio - b.prio
 			})
@@ -2044,6 +2022,7 @@ LIMIT 500`, series.ID)
 	if err != nil {
 		return nil, err
 	}
+	defer bRows.Close()
 	var books []bookWithMeta
 	needBookBindings := false
 	for bRows.Next() {
@@ -2052,7 +2031,6 @@ LIMIT 500`, series.ID)
 			&bm.book.ID, &bm.book.ShortID, &bm.book.SeriesID, &bm.book.LibraryID, &bm.book.Name, &bm.book.Size, &bm.book.SHA1,
 			&bm.metaTitle, &bm.bgmSubjectID, &bm.extSourceID, &bm.extEntryID,
 		); err != nil {
-			bRows.Close()
 			return nil, err
 		}
 		if bm.extSourceID != "" && bm.extEntryID != "" {
@@ -2070,10 +2048,9 @@ LIMIT 500`, series.ID)
 		books = append(books, bm)
 	}
 	if err := bRows.Err(); err != nil {
-		bRows.Close()
 		return nil, err
 	}
-	bRows.Close()
+	_ = bRows.Close()
 
 	if len(books) == 0 {
 		return matches, nil
@@ -2090,12 +2067,12 @@ WHERE b.series_id=?`, series.ID)
 		if err != nil {
 			return nil, err
 		}
+		defer bsbRows.Close()
 		type bsbKey struct{ bookID, sourceID, entryID string }
 		bsbSeries := make(map[bsbKey]string)
 		for bsbRows.Next() {
 			var bid, srcID, sEntry, eID string
 			if err := bsbRows.Scan(&bid, &srcID, &sEntry, &eID); err != nil {
-				bsbRows.Close()
 				return nil, err
 			}
 			if sEntry != "" {
@@ -2109,10 +2086,9 @@ WHERE b.series_id=?`, series.ID)
 			}
 		}
 		if err := bsbRows.Err(); err != nil {
-			bsbRows.Close()
 			return nil, err
 		}
-		bsbRows.Close()
+		_ = bsbRows.Close()
 		for i := range books {
 			if books[i].seriesExtEntryID == "" && books[i].extSourceID != "" && books[i].extEntryID != "" {
 				books[i].seriesExtEntryID = bsbSeries[bsbKey{books[i].book.ID, books[i].extSourceID, books[i].extEntryID}]
@@ -2360,7 +2336,6 @@ func (s *Store) findLiveTargetForRetained(ctx context.Context, rec RetainedUserR
 	if len(libIDs) == 0 {
 		return nil, nil
 	}
-	libPh := Placeholders(len(libIDs))
 	libArgs := make([]any, len(libIDs))
 	for i, lid := range libIDs {
 		libArgs[i] = lid
@@ -2370,12 +2345,12 @@ func (s *Store) findLiveTargetForRetained(ctx context.Context, rec RetainedUserR
 		// 1a. Bangumi subject ID via idx_series_metadata_bgm_sub.
 		if rec.BgmSubjectID > 0 {
 			var sid, sShort, sName, lid string
-			err := s.db.QueryRowContext(ctx, `
+			err := s.db.QueryRowContext(ctx, ExpandInPlaceholders(`
 SELECT s.id, s.short_id, s.name, s.library_id
 FROM series_metadata sm
 JOIN series s ON s.id=sm.series_id
-WHERE sm.bgm_subject_id=? AND sm.bgm_subject_id > 0 AND s.library_id IN `+libPh+`
-ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`,
+WHERE sm.bgm_subject_id=? AND sm.bgm_subject_id > 0 AND s.library_id IN (?...)
+ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`, len(libIDs)),
 				append([]any{rec.BgmSubjectID}, libArgs...)...).Scan(&sid, &sShort, &sName, &lid)
 			if err == nil {
 				return &RetainedMatchTarget{
@@ -2391,12 +2366,12 @@ ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`,
 		// 1b. External source + entry ID via idx_series_metadata_ext.
 		if rec.ExtSourceID != "" && rec.ExtEntryID != "" {
 			var sid, sShort, sName, lid string
-			err := s.db.QueryRowContext(ctx, `
+			err := s.db.QueryRowContext(ctx, ExpandInPlaceholders(`
 SELECT s.id, s.short_id, s.name, s.library_id
 FROM series_metadata sm
 JOIN series s ON s.id=sm.series_id
-WHERE sm.ext_source_id=? AND sm.ext_entry_id=? AND sm.ext_source_id <> '' AND s.library_id IN `+libPh+`
-ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`,
+WHERE sm.ext_source_id=? AND sm.ext_entry_id=? AND sm.ext_source_id <> '' AND s.library_id IN (?...)
+ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`, len(libIDs)),
 				append([]any{rec.ExtSourceID, rec.ExtEntryID}, libArgs...)...).Scan(&sid, &sShort, &sName, &lid)
 			if err == nil {
 				return &RetainedMatchTarget{
@@ -2412,11 +2387,11 @@ ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`,
 		// 2a. Exact folder name via idx_series_library_name(library_id, name).
 		if rec.OrigName != "" {
 			var sid, sShort, sName, lid string
-			err := s.db.QueryRowContext(ctx, `
+			err := s.db.QueryRowContext(ctx, ExpandInPlaceholders(`
 SELECT s.id, s.short_id, s.name, s.library_id
 FROM series s
-WHERE s.library_id IN `+libPh+` AND s.name=?
-ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`,
+WHERE s.library_id IN (?...) AND s.name=?
+ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`, len(libIDs)),
 				append(append([]any{}, libArgs...), rec.OrigName)...).Scan(&sid, &sShort, &sName, &lid)
 			if err == nil {
 				return &RetainedMatchTarget{
@@ -2429,12 +2404,12 @@ ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`,
 				return nil, err
 			}
 			// 2b. Case-insensitive metadata title via idx_series_metadata_title.
-			err = s.db.QueryRowContext(ctx, `
+			err = s.db.QueryRowContext(ctx, ExpandInPlaceholders(`
 SELECT s.id, s.short_id, s.name, s.library_id
 FROM series_metadata sm
 JOIN series s ON s.id=sm.series_id
-WHERE sm.title=? COLLATE NOCASE AND s.library_id IN `+libPh+`
-ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`,
+WHERE sm.title=? COLLATE NOCASE AND s.library_id IN (?...)
+ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`, len(libIDs)),
 				append([]any{rec.OrigName}, libArgs...)...).Scan(&sid, &sShort, &sName, &lid)
 			if err == nil {
 				return &RetainedMatchTarget{
@@ -2450,13 +2425,13 @@ ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`,
 		// 2c. CJK variant match via FTS5 series_search_fts (when ready) + Go NormalizeMatchKey verification.
 		if rec.NormTitle != "" && rec.OrigName != "" && s.ftsSeriesReady.Load() {
 			if phrase := cjk.FTSQueryPhrase(rec.OrigName); phrase != "" {
-				rows, err := s.db.QueryContext(ctx, `
+				rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT s.id, s.short_id, s.name, s.library_id, COALESCE(sm.title,'')
 FROM series_search_fts f
 JOIN series s ON s.rowid=f.rowid
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
-WHERE f.series_search_fts MATCH ? AND s.library_id IN `+libPh+`
-LIMIT 20`, append([]any{"{name_fts title_fts alt_fts} : " + phrase}, libArgs...)...)
+WHERE f.series_search_fts MATCH ? AND s.library_id IN (?...)
+LIMIT 20`, len(libIDs)), append([]any{"{name_fts title_fts alt_fts} : " + phrase}, libArgs...)...)
 				if err != nil {
 					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 						return nil, err
@@ -2513,30 +2488,29 @@ LIMIT 20`, append([]any{"{name_fts title_fts alt_fts} : " + phrase}, libArgs...)
 
 	// 1a. Bangumi subject ID via idx_book_metadata_bgm.
 	if rec.BgmSubjectID > 0 {
-		rows, err := s.db.QueryContext(ctx, `
+		rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT b.id, b.short_id, b.series_id, s.short_id, s.name, b.name, b.library_id,
        COALESCE(sm.title,''), COALESCE(sm.bgm_subject_id,0), COALESCE(sm.ext_source_id,''), COALESCE(sm.ext_entry_id,'')
 FROM book_metadata bm
 JOIN books b ON b.id=bm.book_id
 JOIN series s ON s.id=b.series_id
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
-WHERE bm.bgm_subject_id=? AND b.library_id IN `+libPh+`
-ORDER BY b.updated_at DESC, b.id ASC LIMIT 10`,
+WHERE bm.bgm_subject_id=? AND b.library_id IN (?...)
+ORDER BY b.updated_at DESC, b.id ASC LIMIT 10`, len(libIDs)),
 			append([]any{rec.BgmSubjectID}, libArgs...)...)
 		if err != nil {
 			return nil, err
 		}
+		defer rows.Close()
 		for rows.Next() {
 			var bid, bShort, sid, sShort, sName, bName, lid, smTitle, smExtSrc, smExtEntry string
 			var smBgmID int64
 			if err := rows.Scan(&bid, &bShort, &sid, &sShort, &sName, &bName, &lid, &smTitle, &smBgmID, &smExtSrc, &smExtEntry); err != nil {
-				rows.Close()
 				return nil, err
 			}
 			if !bookParentSeriesMatches(retParent, liveParentFromRow(sName, smTitle, smBgmID, smExtSrc, smExtEntry)) {
 				continue
 			}
-			rows.Close()
 			return &RetainedMatchTarget{
 				Kind: RetainedKindBook, ID: bid, ShortID: bShort,
 				SeriesID: sid, SeriesShort: sShort, BookID: bid, BookShort: bShort, Name: bName,
@@ -2544,39 +2518,37 @@ ORDER BY b.updated_at DESC, b.id ASC LIMIT 10`,
 			}, nil
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
 			return nil, err
 		}
-		rows.Close()
+		_ = rows.Close()
 	}
 	// 1b. Scoped external source + series_ext_entry_id + ext_entry_id (never match bare book_key without series_ext_entry_id).
 	if rec.ExtSourceID != "" && rec.SeriesExtEntryID != "" && rec.ExtEntryID != "" {
 		// Step 1: Seek live series via idx_series_metadata_ext, then match volume inside that series.
-		sRows, err := s.db.QueryContext(ctx, `
+		sRows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT s.id, s.short_id, s.library_id
 FROM series_metadata sm
 JOIN series s ON s.id=sm.series_id
-WHERE sm.ext_source_id=? AND sm.ext_entry_id=? AND sm.ext_source_id <> '' AND s.library_id IN `+libPh+`
-ORDER BY s.updated_at DESC, s.id ASC LIMIT 10`,
+WHERE sm.ext_source_id=? AND sm.ext_entry_id=? AND sm.ext_source_id <> '' AND s.library_id IN (?...)
+ORDER BY s.updated_at DESC, s.id ASC LIMIT 10`, len(libIDs)),
 			append([]any{rec.ExtSourceID, rec.SeriesExtEntryID}, libArgs...)...)
 		if err != nil {
 			return nil, err
 		}
+		defer sRows.Close()
 		type matchedExtSeries struct{ id, shortID, libID string }
 		var extSeries []matchedExtSeries
 		for sRows.Next() {
 			var ms matchedExtSeries
 			if err := sRows.Scan(&ms.id, &ms.shortID, &ms.libID); err != nil {
-				sRows.Close()
 				return nil, err
 			}
 			extSeries = append(extSeries, ms)
 		}
 		if err := sRows.Err(); err != nil {
-			sRows.Close()
 			return nil, err
 		}
-		sRows.Close()
+		_ = sRows.Close()
 		for _, ms := range extSeries {
 			var bid, bShort, bName string
 			err := s.db.QueryRowContext(ctx, `
@@ -2602,14 +2574,14 @@ ORDER BY b.updated_at DESC, b.id ASC LIMIT 1`,
 		}
 		// Step 2: Secondary-source fallback via idx_book_metadata_ext verified against book_source_bindings.series_entry_id.
 		var bid, bShort, sid, sShort, bName, lid string
-		err = s.db.QueryRowContext(ctx, `
+		err = s.db.QueryRowContext(ctx, ExpandInPlaceholders(`
 SELECT b.id, b.short_id, b.series_id, s.short_id, b.name, b.library_id
 FROM book_metadata bm
 JOIN books b ON b.id=bm.book_id
 JOIN series s ON s.id=b.series_id
 JOIN book_source_bindings bsb ON bsb.book_id=b.id AND bsb.source_id=bm.ext_source_id
-WHERE bm.ext_source_id=? AND bm.ext_entry_id=? AND bsb.series_entry_id=? AND b.library_id IN `+libPh+`
-ORDER BY b.updated_at DESC, b.id ASC LIMIT 1`,
+WHERE bm.ext_source_id=? AND bm.ext_entry_id=? AND bsb.series_entry_id=? AND b.library_id IN (?...)
+ORDER BY b.updated_at DESC, b.id ASC LIMIT 1`, len(libIDs)),
 			append([]any{rec.ExtSourceID, rec.ExtEntryID, rec.SeriesExtEntryID}, libArgs...)...).Scan(&bid, &bShort, &sid, &sShort, &bName, &lid)
 		if err == nil {
 			return &RetainedMatchTarget{
@@ -2624,24 +2596,24 @@ ORDER BY b.updated_at DESC, b.id ASC LIMIT 1`,
 	}
 	// 2. Exact filename + file size via idx_books_library_name(library_id, name) with parent series guard.
 	if rec.OrigFileName != "" {
-		rows, err := s.db.QueryContext(ctx, `
+		rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT b.id, b.short_id, b.series_id, s.short_id, s.name, b.name, b.size, b.sha1, b.library_id,
        COALESCE(sm.title,''), COALESCE(sm.bgm_subject_id,0), COALESCE(sm.ext_source_id,''), COALESCE(sm.ext_entry_id,'')
 FROM books b
 JOIN series s ON s.id=b.series_id
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
-WHERE b.library_id IN `+libPh+` AND b.name=?
+WHERE b.library_id IN (?...) AND b.name=?
 ORDER BY b.updated_at DESC, b.id ASC
-LIMIT 50`, append(append([]any{}, libArgs...), rec.OrigFileName)...)
+LIMIT 50`, len(libIDs)), append(append([]any{}, libArgs...), rec.OrigFileName)...)
 		if err != nil {
 			return nil, err
 		}
+		defer rows.Close()
 		var fallback *RetainedMatchTarget
 		for rows.Next() {
 			var bid, bShort, sid, sShort, sName, bName, sha1, lid, smTitle, smExtSrc, smExtEntry string
 			var size, smBgmID int64
 			if err := rows.Scan(&bid, &bShort, &sid, &sShort, &sName, &bName, &size, &sha1, &lid, &smTitle, &smBgmID, &smExtSrc, &smExtEntry); err != nil {
-				rows.Close()
 				return nil, err
 			}
 			if size != rec.FileSize {
@@ -2662,7 +2634,6 @@ LIMIT 50`, append(append([]any{}, libArgs...), rec.OrigFileName)...)
 				LibraryID: lid, LibraryName: libNames[lid], MatchReason: "file_name_size",
 			}
 			if rec.NormTitle == "" || RetainedBookNormTitle(sName, bName) == rec.NormTitle {
-				rows.Close()
 				return cand, nil
 			}
 			if fallback == nil {
@@ -2670,26 +2641,26 @@ LIMIT 50`, append(append([]any{}, libArgs...), rec.OrigFileName)...)
 			}
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
 			return nil, err
 		}
-		rows.Close()
+		_ = rows.Close()
 		if fallback != nil {
 			return fallback, nil
 		}
 	}
 	// 3a. Parent series exact name -> scan only that series' books via idx_books_series_number for norm_title match.
 	if rec.NormTitle != "" && payload.OrigSeriesName != "" {
-		sRows, err := s.db.QueryContext(ctx, `
+		sRows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT s.id, s.short_id, s.name, s.library_id,
        COALESCE(sm.title,''), COALESCE(sm.bgm_subject_id,0), COALESCE(sm.ext_source_id,''), COALESCE(sm.ext_entry_id,'')
 FROM series s
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
-WHERE s.library_id IN `+libPh+` AND s.name=?
-LIMIT 5`, append(append([]any{}, libArgs...), payload.OrigSeriesName)...)
+WHERE s.library_id IN (?...) AND s.name=?
+LIMIT 5`, len(libIDs)), append(append([]any{}, libArgs...), payload.OrigSeriesName)...)
 		if err != nil {
 			return nil, err
 		}
+		defer sRows.Close()
 		type candSeries struct {
 			id, shortID, name, libID string
 			parent                   bookParentSeriesIdentity
@@ -2700,7 +2671,6 @@ LIMIT 5`, append(append([]any{}, libArgs...), payload.OrigSeriesName)...)
 			var smTitle, smExtSrc, smExtEntry string
 			var smBgmID int64
 			if err := sRows.Scan(&cs.id, &cs.shortID, &cs.name, &cs.libID, &smTitle, &smBgmID, &smExtSrc, &smExtEntry); err != nil {
-				sRows.Close()
 				return nil, err
 			}
 			cs.parent = liveParentFromRow(cs.name, smTitle, smBgmID, smExtSrc, smExtEntry)
@@ -2710,35 +2680,37 @@ LIMIT 5`, append(append([]any{}, libArgs...), payload.OrigSeriesName)...)
 			matchedSeries = append(matchedSeries, cs)
 		}
 		if err := sRows.Err(); err != nil {
-			sRows.Close()
 			return nil, err
 		}
-		sRows.Close()
+		_ = sRows.Close()
 		for _, cs := range matchedSeries {
-			bRows, err := s.db.QueryContext(ctx, `SELECT id, short_id, name FROM books WHERE series_id=? ORDER BY effective_number_sort ASC LIMIT 500`, cs.id)
+			found, err := func() (*RetainedMatchTarget, error) {
+				bRows, err := s.db.QueryContext(ctx, `SELECT id, short_id, name FROM books WHERE series_id=? ORDER BY effective_number_sort ASC LIMIT 500`, cs.id)
+				if err != nil {
+					return nil, err
+				}
+				defer bRows.Close()
+				for bRows.Next() {
+					var bid, bShort, bName string
+					if err := bRows.Scan(&bid, &bShort, &bName); err != nil {
+						return nil, err
+					}
+					if RetainedBookNormTitle(cs.name, bName) == rec.NormTitle {
+						return &RetainedMatchTarget{
+							Kind: RetainedKindBook, ID: bid, ShortID: bShort,
+							SeriesID: cs.id, SeriesShort: cs.shortID, BookID: bid, BookShort: bShort, Name: bName,
+							LibraryID: cs.libID, LibraryName: libNames[cs.libID], MatchReason: "norm_title",
+						}, nil
+					}
+				}
+				return nil, bRows.Err()
+			}()
 			if err != nil {
 				return nil, err
 			}
-			for bRows.Next() {
-				var bid, bShort, bName string
-				if err := bRows.Scan(&bid, &bShort, &bName); err != nil {
-					bRows.Close()
-					return nil, err
-				}
-				if RetainedBookNormTitle(cs.name, bName) == rec.NormTitle {
-					bRows.Close()
-					return &RetainedMatchTarget{
-						Kind: RetainedKindBook, ID: bid, ShortID: bShort,
-						SeriesID: cs.id, SeriesShort: cs.shortID, BookID: bid, BookShort: bShort, Name: bName,
-						LibraryID: cs.libID, LibraryName: libNames[cs.libID], MatchReason: "norm_title",
-					}, nil
-				}
+			if found != nil {
+				return found, nil
 			}
-			if err := bRows.Err(); err != nil {
-				bRows.Close()
-				return nil, err
-			}
-			bRows.Close()
 		}
 	}
 	// 3b. FTS5 books_search_fts fallback (when ready) + Go NormalizeMatchKey & parent-series verification.
@@ -2748,15 +2720,15 @@ LIMIT 5`, append(append([]any{}, libArgs...), payload.OrigSeriesName)...)
 			qSeed = strings.TrimSpace(rec.OrigName)
 		}
 		if phrase := cjk.FTSQueryPhrase(qSeed); phrase != "" {
-			rows, err := s.db.QueryContext(ctx, `
+			rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT b.id, b.short_id, b.series_id, s.short_id, s.name, b.name, b.library_id,
        COALESCE(sm.title,''), COALESCE(sm.bgm_subject_id,0), COALESCE(sm.ext_source_id,''), COALESCE(sm.ext_entry_id,'')
 FROM books_search_fts f
 JOIN books b ON b.rowid=f.rowid
 JOIN series s ON s.id=b.series_id
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
-WHERE f.books_search_fts MATCH ? AND b.library_id IN `+libPh+`
-LIMIT 20`, append([]any{"name_fts : " + phrase}, libArgs...)...)
+WHERE f.books_search_fts MATCH ? AND b.library_id IN (?...)
+LIMIT 20`, len(libIDs)), append([]any{"name_fts : " + phrase}, libArgs...)...)
 			if err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return nil, err
@@ -3060,6 +3032,7 @@ WHERE ubs.union_book_id=?`, userID, userID, bookID)
 	if err != nil {
 		return false, err
 	}
+	defer repRows.Close()
 	type repTarget struct {
 		id, seriesID, updatedAt, tombstoneAt string
 		pageCount                            int
@@ -3068,16 +3041,14 @@ WHERE ubs.union_book_id=?`, userID, userID, bookID)
 	for repRows.Next() {
 		var rt repTarget
 		if err := repRows.Scan(&rt.id, &rt.seriesID, &rt.updatedAt, &rt.tombstoneAt, &rt.pageCount); err != nil {
-			repRows.Close()
 			return false, err
 		}
 		reps = append(reps, rt)
 	}
 	if err := repRows.Err(); err != nil {
-		repRows.Close()
 		return false, err
 	}
-	repRows.Close()
+	_ = repRows.Close()
 
 	for _, rt := range reps {
 		if rt.updatedAt != "" {
@@ -4005,10 +3976,10 @@ func (s *Store) DeleteRetainedRecord(ctx context.Context, recordID string) error
 			if err != nil {
 				return err
 			}
+			defer rows.Close()
 			for rows.Next() {
 				var kind, ref string
 				if err := rows.Scan(&kind, &ref); err != nil {
-					rows.Close()
 					return err
 				}
 				switch kind {
@@ -4019,10 +3990,9 @@ func (s *Store) DeleteRetainedRecord(ctx context.Context, recordID string) error
 				}
 			}
 			if err := rows.Err(); err != nil {
-				rows.Close()
 				return err
 			}
-			rows.Close()
+			_ = rows.Close()
 
 			res, err := tx.ExecContext(ctx, `DELETE FROM retained_user_records WHERE id=?`, recordID)
 			if err != nil {
@@ -4056,10 +4026,10 @@ func (s *Store) ClearRetainedRecords(ctx context.Context) (int64, error) {
 			if err != nil {
 				return err
 			}
+			defer rows.Close()
 			for rows.Next() {
 				var kind, ref string
 				if err := rows.Scan(&kind, &ref); err != nil {
-					rows.Close()
 					return err
 				}
 				switch kind {
@@ -4070,10 +4040,9 @@ func (s *Store) ClearRetainedRecords(ctx context.Context) (int64, error) {
 				}
 			}
 			if err := rows.Err(); err != nil {
-				rows.Close()
 				return err
 			}
-			rows.Close()
+			_ = rows.Close()
 
 			res, err := tx.ExecContext(ctx, `DELETE FROM retained_user_records`)
 			if err != nil {

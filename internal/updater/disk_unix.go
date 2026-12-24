@@ -40,7 +40,7 @@ func FreeSpaceBytes(dir string) (int64, error) {
 	if st.Bsize <= 0 {
 		return 0, errors.New("invalid filesystem block size")
 	}
-	bavail := uint64(st.Bavail)
+	bavail := uint64(st.Bavail) //nolint:unconvert // Statfs_t.Bavail is int64 on BSD Unix targets
 	bsize := uint64(st.Bsize)
 	if bavail > math.MaxInt64/bsize {
 		return math.MaxInt64, nil

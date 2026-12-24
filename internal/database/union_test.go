@@ -911,9 +911,9 @@ END;`)
 		var stats UnionRefreshStats
 		if chunked {
 			// Keep an independent reader/writer active as the refresh releases the WAL write lock.
-			writer, err := store.DB().Conn(ctx)
-			if err != nil {
-				t.Fatal(err)
+			writer, connErr := store.DB().Conn(ctx)
+			if connErr != nil {
+				t.Fatal(connErr)
 			}
 			defer writer.Close()
 			if _, err := writer.ExecContext(ctx, `PRAGMA busy_timeout=15000`); err != nil {
@@ -967,7 +967,7 @@ END;`)
 			if beginErr != nil {
 				t.Fatal(beginErr)
 			}
-			defer tx.Rollback()
+			defer func() { _ = tx.Rollback() }()
 			stats, err = store.refreshUnionLibrary(ctx, union.ID, tx)
 		}
 		if err != nil {
@@ -1458,6 +1458,9 @@ func TestUnionFullMigrationCollectionAndReadListMinPositionCompaction(t *testing
 			ids = append(ids, sid)
 			pos = append(pos, p)
 		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
 		return ids, pos
 	}
 	readRL := func(rlID string) ([]string, []int) {
@@ -1477,6 +1480,9 @@ func TestUnionFullMigrationCollectionAndReadListMinPositionCompaction(t *testing
 			}
 			ids = append(ids, bid)
 			pos = append(pos, p)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		return ids, pos
 	}

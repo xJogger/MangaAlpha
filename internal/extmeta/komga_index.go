@@ -94,25 +94,25 @@ func loadKomgaIndexHints(ctx context.Context, db sqliteQueryer, info KomgaSchema
 		return nil, err
 	}
 	for _, query := range coverQueries {
-		rows, err := db.QueryContext(ctx, "SELECT DISTINCT "+query.seriesColumn+query.from)
-		if err != nil {
+		if err := func() error {
+			rows, err := db.QueryContext(ctx, "SELECT DISTINCT "+query.seriesColumn+query.from)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					return err
+				}
+				if hint := byID[strings.TrimSpace(id)]; hint != nil {
+					hint.hasCover = true
+				}
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if hint := byID[strings.TrimSpace(id)]; hint != nil {
-				hint.hasCover = true
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
 	}
 	return hints, nil
 }
@@ -146,10 +146,10 @@ WHERE (c.n=1 OR %s<>0)%s%s`,
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var id, name, rawURL, title string
 		if err := rows.Scan(&id, &name, &rawURL, &title); err != nil {
-			rows.Close()
 			return err
 		}
 		if hint := byID[strings.TrimSpace(id)]; hint != nil {

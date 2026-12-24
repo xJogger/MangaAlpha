@@ -1041,6 +1041,9 @@ INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at
 			}
 			out[id] = ts
 		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
 		return out
 	}
 	got := dismissedMap()

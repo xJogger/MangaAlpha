@@ -597,7 +597,7 @@ func getMangaAlphaMetaV1Entry(ctx context.Context, db sqliteQueryer, sourceID, e
 	if len(parsedAuthors) > 0 {
 		detailed := make([]KomgaAuthor, 0, len(parsedAuthors))
 		for _, a := range parsedAuthors {
-			detailed = append(detailed, KomgaAuthor{Name: a.Name, Role: a.Role})
+			detailed = append(detailed, KomgaAuthor(a))
 		}
 		ensureRawFields()["detailedAuthors"] = detailed
 	}
@@ -881,6 +881,7 @@ ORDER BY gt.tid ASC`, gid)
 		if qErr != nil {
 			return nil, qErr
 		}
+		defer tRows.Close()
 		for tRows.Next() {
 			var tagName sql.NullString
 			if sErr := tRows.Scan(&tagName); sErr == nil && strings.TrimSpace(tagName.String) != "" {
@@ -888,10 +889,9 @@ ORDER BY gt.tid ASC`, gid)
 			}
 		}
 		if rErr := tRows.Err(); rErr != nil {
-			tRows.Close()
 			return nil, rErr
 		}
-		tRows.Close()
+		_ = tRows.Close()
 	}
 
 	authors, tags := ParseGalleryTags(rawTags)

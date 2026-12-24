@@ -116,7 +116,8 @@ func TestAppCloseWithoutShutdownStopsActiveListener(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatalf("app.Start exited with error: %v", err)
 	}
-	if _, err := http.Get("http://" + addr + "/health"); err == nil {
+	if resp, err := http.Get("http://" + addr + "/health"); err == nil {
+		_ = resp.Body.Close()
 		t.Fatal("expected listener to be closed after App.Close()")
 	}
 }

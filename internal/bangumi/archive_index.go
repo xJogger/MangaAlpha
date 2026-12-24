@@ -490,7 +490,7 @@ func (a *ArchiveIndex) StartOnlineUpdate() (ArchiveStatus, error) {
 func (a *ArchiveIndex) StartOnlineUpdateWithOptions(force bool) (ArchiveStatus, error) {
 	ctx, st, err := a.beginOnlineUpdate(context.Background())
 	if err == nil {
-		go a.runOnlineUpdate(ctx, force, "", nil)
+		go func() { _ = a.runOnlineUpdate(ctx, force, "", nil) }()
 	}
 	return st, err
 }
@@ -1159,23 +1159,23 @@ CREATE TABLE IF NOT EXISTS bgm_subject_relations (
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
 	subjStmt, err := tx.PrepareContext(ctx, `
 INSERT INTO bgm_subjects(
  id,platform,is_series,is_nsfw,name,name_cn,summary,publisher,status,release_date,
  total_volumes,total_episodes,score,rank,genres_json,tags_json,authors_json,aliases_json,isbn
 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
-		tx.Rollback()
 		return err
 	}
+	defer subjStmt.Close()
 	termStmt, err := tx.PrepareContext(ctx, `
 INSERT INTO bgm_terms(term_key,subject_id,is_primary) VALUES(?,?,?)
 ON CONFLICT(term_key,subject_id) DO UPDATE SET is_primary=MAX(bgm_terms.is_primary, excluded.is_primary)`)
 	if err != nil {
-		subjStmt.Close()
-		tx.Rollback()
 		return err
 	}
+	defer termStmt.Close()
 
 	var importedCount int64
 	err = streamZipLines(ctx, subjFile, func(line []byte) error {
@@ -1293,10 +1293,9 @@ ON CONFLICT(term_key,subject_id) DO UPDATE SET is_primary=MAX(bgm_terms.is_prima
 		importedCount++
 		return nil
 	})
-	subjStmt.Close()
-	termStmt.Close()
+	_ = subjStmt.Close()
+	_ = termStmt.Close()
 	if err != nil {
-		tx.Rollback()
 		return err
 	}
 	if len(bookRelations) > 0 {
@@ -1305,23 +1304,20 @@ INSERT INTO bgm_subject_relations(subject_id,relation_type,related_subject_id,so
 VALUES(?,?,?,?)
 ON CONFLICT(subject_id,relation_type,related_subject_id) DO UPDATE SET sort_order=excluded.sort_order`)
 		if err != nil {
-			tx.Rollback()
 			return err
 		}
+		defer relStmt.Close()
 		for _, rel := range bookRelations {
 			if _, err := relStmt.ExecContext(ctx, rel.SubjectID, rel.RelationType, rel.RelatedSubjectID, rel.Order); err != nil {
-				relStmt.Close()
-				tx.Rollback()
 				return err
 			}
 		}
-		relStmt.Close()
+		_ = relStmt.Close()
 	}
 	// Count persisted relations so duplicate dump lines count only once.
 	var tankobonCount int64
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM bgm_subject_relations WHERE relation_type=?`,
 		relationTypeTankobon).Scan(&tankobonCount); err != nil {
-		tx.Rollback()
 		return err
 	}
 	importedAt := time.Now().UTC().Format(time.RFC3339)
@@ -1337,7 +1333,6 @@ ON CONFLICT(subject_id,relation_type,related_subject_id) DO UPDATE SET sort_orde
 		"includes_nsfw":         "1",
 	} {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES(?,?)`, k, v); err != nil {
-			tx.Rollback()
 			return err
 		}
 	}
@@ -1696,6 +1691,7 @@ func (a *ArchiveIndex) upgradeExistingIndexIfNeeded() {
 func inspectArchiveCapabilities(db sqlQueryer) archiveCapabilities {
 	var caps archiveCapabilities
 	if cRows, err := db.QueryContext(context.Background(), `PRAGMA table_info(bgm_subjects)`); err == nil {
+		defer cRows.Close()
 		for cRows.Next() {
 			var cid, notNull, pk int
 			var cName, cType string
@@ -1711,12 +1707,14 @@ func inspectArchiveCapabilities(db sqlQueryer) archiveCapabilities {
 				}
 			}
 		}
+		_ = cRows.Err()
 		_ = cRows.Close()
 	}
 	if sRows, err := db.QueryContext(context.Background(), `
 SELECT type, name FROM sqlite_master
 WHERE (type='table' AND name='bgm_subject_relations')
    OR (type='index' AND name='idx_bgm_subject_relations_rel')`); err == nil {
+		defer sRows.Close()
 		for sRows.Next() {
 			var objType, objName string
 			if sRows.Scan(&objType, &objName) == nil {
@@ -1727,6 +1725,7 @@ WHERE (type='table' AND name='bgm_subject_relations')
 				}
 			}
 		}
+		_ = sRows.Err()
 		_ = sRows.Close()
 	}
 	return caps
@@ -1737,7 +1736,7 @@ func upgradeArchiveRelationsSchema(ctx context.Context, db *sql.DB, addISBN, add
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if err := upgradeArchiveRelationsSchemaTx(ctx, tx, addISBN, addRelTable); err != nil {
 		return err
 	}
@@ -1779,7 +1778,7 @@ func upgradeArchiveTerms(ctx context.Context, db *sql.DB, addNSFW, rebuild bool,
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	count, err := upgradeArchiveTermsTx(ctx, tx, addNSFW, rebuild, prevSchemaVer, nil, false)
 	if err != nil {
 		return 0, err
@@ -1830,9 +1829,9 @@ func upgradeArchiveTermsTx(
 			if err != nil {
 				return 0, err
 			}
+			defer insID.Close()
 			for _, src := range dirty {
 				if _, err := insID.ExecContext(ctx, src.id); err != nil {
-					_ = insID.Close()
 					return 0, err
 				}
 			}
@@ -1848,14 +1847,13 @@ ON CONFLICT(term_key,subject_id) DO UPDATE SET is_primary=MAX(bgm_terms.is_prima
 			if err != nil {
 				return 0, err
 			}
+			defer stmt.Close()
 			for _, src := range dirty {
 				var aliases []database.AlternateTitle
 				if err := json.Unmarshal([]byte(src.aliasesJSON), &aliases); err != nil {
-					_ = stmt.Close()
 					return 0, fmt.Errorf("decode aliases for subject %d: %w", src.id, err)
 				}
 				if err := insertSubjectTerms(ctx, stmt, src.id, src.nameCN, src.name, aliases); err != nil {
-					_ = stmt.Close()
 					return 0, err
 				}
 			}
@@ -1941,12 +1939,14 @@ func openArchiveReadOnlySnapshot(dbPath string, logger *slog.Logger) (
 		_ = opened.Close()
 		return nil, nil, archiveCapabilities{}, 0, 0, nil, false
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var k, v string
 		if rows.Scan(&k, &v) == nil {
 			meta[k] = v
 		}
 	}
+	_ = rows.Err()
 	_ = rows.Close()
 
 	caps = inspectArchiveCapabilities(opened)
@@ -2260,7 +2260,7 @@ func (a *ArchiveIndex) runLocalArchiveUpgradeWrite(
 		}
 		return
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	if needRelSchema {
 		if err := upgradeArchiveRelationsSchemaTx(ctx, tx, !caps.hasISBNCol, !caps.hasRelTable); err != nil {
@@ -2396,16 +2396,16 @@ func (a *ArchiveIndex) SearchDetailed(
 
 	// Tier 2A: Exact dictionary lookup (bgm_terms + companion bgm_extra_terms).
 	if len(keys) > 0 {
-		placeholders := database.Placeholders(len(keys))
 		args := make([]any, len(keys))
 		for i, k := range keys {
 			args[i] = k
 		}
 		rows, err := db.QueryContext(ctx,
-			`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key IN `+placeholders+` LIMIT 120`, args...)
+			database.ExpandInPlaceholders(`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key IN (?...) LIMIT 120`, len(args)), args...)
 		if err != nil {
 			return nil, err
 		}
+		defer rows.Close()
 		for rows.Next() {
 			var id int64
 			if rows.Scan(&id) == nil {
@@ -2414,11 +2414,15 @@ func (a *ArchiveIndex) SearchDetailed(
 				recordTier(id, RecallTierExact)
 			}
 		}
-		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		_ = rows.Close()
 
 		if ftsDB != nil {
 			if eRows, eErr := ftsDB.QueryContext(ctx,
-				`SELECT subject_id, MIN(is_weak) FROM bgm_extra_terms WHERE term_key IN `+placeholders+` GROUP BY subject_id LIMIT 80`, args...); eErr == nil {
+				database.ExpandInPlaceholders(`SELECT subject_id, MIN(is_weak) FROM bgm_extra_terms WHERE term_key IN (?...) GROUP BY subject_id LIMIT 80`, len(args)), args...); eErr == nil {
+				defer eRows.Close()
 				for eRows.Next() {
 					var id int64
 					var isWeak int
@@ -2433,16 +2437,19 @@ func (a *ArchiveIndex) SearchDetailed(
 						}
 					}
 				}
-				eRows.Close()
+				_ = eRows.Err()
+				_ = eRows.Close()
 			} else if eRows, eErr := ftsDB.QueryContext(ctx,
-				`SELECT DISTINCT subject_id FROM bgm_extra_terms WHERE term_key IN `+placeholders+` LIMIT 80`, args...); eErr == nil {
+				database.ExpandInPlaceholders(`SELECT DISTINCT subject_id FROM bgm_extra_terms WHERE term_key IN (?...) LIMIT 80`, len(args)), args...); eErr == nil {
+				defer eRows.Close()
 				for eRows.Next() {
 					var id int64
 					if eRows.Scan(&id) == nil {
 						recordTier(id, RecallTierExact)
 					}
 				}
-				eRows.Close()
+				_ = eRows.Err()
+				_ = eRows.Close()
 			}
 		}
 	}
@@ -2453,25 +2460,29 @@ func (a *ArchiveIndex) SearchDetailed(
 			`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key>=? AND term_key<? LIMIT 60`,
 			prefix, prefix+"\uffff")
 		if err == nil {
+			defer pRows.Close()
 			for pRows.Next() {
 				var id int64
 				if pRows.Scan(&id) == nil {
 					recordTier(id, RecallTierPrefix)
 				}
 			}
-			pRows.Close()
+			_ = pRows.Err()
+			_ = pRows.Close()
 		}
 		if ftsDB != nil {
 			if epRows, eErr := ftsDB.QueryContext(ctx,
 				`SELECT DISTINCT subject_id FROM bgm_extra_terms WHERE term_key>=? AND term_key<? LIMIT 40`,
 				prefix, prefix+"\uffff"); eErr == nil {
+				defer epRows.Close()
 				for epRows.Next() {
 					var id int64
 					if epRows.Scan(&id) == nil {
 						recordTier(id, RecallTierPrefix)
 					}
 				}
-				epRows.Close()
+				_ = epRows.Err()
+				_ = epRows.Close()
 			}
 		}
 	}
@@ -2507,8 +2518,7 @@ func (a *ArchiveIndex) SearchDetailed(
 		for i, id := range ids {
 			idArgs[i] = id
 		}
-		sRows, err := db.QueryContext(ctx, `
-SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN `+database.Placeholders(len(idArgs)), idArgs...)
+		sRows, err := db.QueryContext(ctx, archiveSubjectSelectInSQL(hasTotalEpisodes, len(idArgs)), idArgs...)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -2677,9 +2687,9 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 			for i, k := range trimKeys {
 				trimArgs[i] = k
 			}
-			trimPh := database.Placeholders(len(trimKeys))
 			if tRows, tErr := db.QueryContext(ctx,
-				`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key IN `+trimPh+` LIMIT 60`, trimArgs...); tErr == nil {
+				database.ExpandInPlaceholders(`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key IN (?...) LIMIT 60`, len(trimKeys)), trimArgs...); tErr == nil {
+				defer tRows.Close()
 				for tRows.Next() {
 					var id int64
 					if tRows.Scan(&id) == nil && id > 0 {
@@ -2689,11 +2699,13 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 						}
 					}
 				}
-				tRows.Close()
+				_ = tRows.Err()
+				_ = tRows.Close()
 			}
 			if ftsDB != nil {
 				if etRows, eErr := ftsDB.QueryContext(ctx,
-					`SELECT DISTINCT subject_id FROM bgm_extra_terms WHERE term_key IN `+trimPh+` AND is_weak=0 LIMIT 40`, trimArgs...); eErr == nil {
+					database.ExpandInPlaceholders(`SELECT DISTINCT subject_id FROM bgm_extra_terms WHERE term_key IN (?...) AND is_weak=0 LIMIT 40`, len(trimKeys)), trimArgs...); eErr == nil {
+					defer etRows.Close()
 					for etRows.Next() {
 						var id int64
 						if etRows.Scan(&id) == nil && id > 0 {
@@ -2703,7 +2715,8 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 							}
 						}
 					}
-					etRows.Close()
+					_ = etRows.Err()
+					_ = etRows.Close()
 				}
 			}
 			if len(trimIDs) > 0 {
@@ -2732,9 +2745,14 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 					continue
 				}
 				pref := string(runes[:max(6, len(runes)*2/3)])
-				if pRows, pErr := db.QueryContext(ctx,
-					`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key>=? AND term_key<? LIMIT 30`,
-					pref, pref+"\uffff"); pErr == nil {
+				func() {
+					pRows, pErr := db.QueryContext(ctx,
+						`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key>=? AND term_key<? LIMIT 30`,
+						pref, pref+"\uffff")
+					if pErr != nil {
+						return
+					}
+					defer pRows.Close()
 					for pRows.Next() {
 						var id int64
 						if pRows.Scan(&id) == nil && id > 0 {
@@ -2744,8 +2762,8 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 							}
 						}
 					}
-					pRows.Close()
-				}
+					_ = pRows.Err()
+				}()
 			}
 			if len(shortPrefixIDs) > 0 {
 				spHits, spMax, spErr := loadAndScore(shortPrefixIDs, false)
@@ -2859,8 +2877,7 @@ func (a *ArchiveIndex) SubjectByID(ctx context.Context, subjectID int64) (Subjec
 		return SubjectCandidate{}, false, nil
 	}
 	primaryOwners := a.getPrimaryTitleOwners(ctx, db)
-	row := db.QueryRowContext(ctx, `
-SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id=?`, subjectID)
+	row := db.QueryRowContext(ctx, archiveSubjectSelectByIDSQL(hasTotalEpisodes), subjectID)
 	cand, err := scanSubjectCandidateRowWithOwners(row, primaryOwners)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SubjectCandidate{}, false, nil
@@ -3003,13 +3020,21 @@ func loadArchiveTankobonsBatch(ctx context.Context, db *sql.DB, hasISBN bool, pa
 	return loadArchiveRelatedRows(ctx, db, hasISBN, parents, []int{relationTypeTankobon})
 }
 
-func archiveSubjectColumns(hasTotalEpisodes bool) string {
-	const columns = `id,platform,is_series,coalesce(is_nsfw,0),name,name_cn,summary,publisher,status,release_date,
+const archiveSubjectBaseColumns = `id,platform,is_series,coalesce(is_nsfw,0),name,name_cn,summary,publisher,status,release_date,
  total_volumes,score,rank,genres_json,tags_json,authors_json,aliases_json`
+
+func archiveSubjectSelectByIDSQL(hasTotalEpisodes bool) string {
 	if hasTotalEpisodes {
-		return columns + ",total_episodes"
+		return "SELECT " + archiveSubjectBaseColumns + ",total_episodes FROM bgm_subjects WHERE id=?"
 	}
-	return columns + ",NULL"
+	return "SELECT " + archiveSubjectBaseColumns + ",NULL FROM bgm_subjects WHERE id=?"
+}
+
+func archiveSubjectSelectInSQL(hasTotalEpisodes bool, count int) string {
+	if hasTotalEpisodes {
+		return database.ExpandInPlaceholders("SELECT "+archiveSubjectBaseColumns+",total_episodes FROM bgm_subjects WHERE id IN (?...)", count)
+	}
+	return database.ExpandInPlaceholders("SELECT "+archiveSubjectBaseColumns+",NULL FROM bgm_subjects WHERE id IN (?...)", count)
 }
 
 // loadPrimaryTitleOwners scans bgm_terms WHERE is_primary = 1 into an immutable map of
@@ -3233,7 +3258,7 @@ func streamZipLines(ctx context.Context, zf *zip.File, fn func([]byte) error) er
 }
 
 func streamBoundedLines(ctx context.Context, name string, src io.Reader, maxEntryBytes int64, maxLineBytes int, fn func([]byte) error) error {
-	var r io.Reader = src
+	r := src
 	var lr *io.LimitedReader
 	if maxEntryBytes > 0 {
 		lr = &io.LimitedReader{R: src, N: maxEntryBytes + 1}

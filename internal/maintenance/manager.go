@@ -329,6 +329,7 @@ RETURNING id`, libraryID, libraryID, libraryID)
 	if err != nil {
 		return
 	}
+	defer rows.Close()
 	ids := make(map[string]struct{})
 	for rows.Next() {
 		var id string
@@ -336,7 +337,8 @@ RETURNING id`, libraryID, libraryID, libraryID)
 			ids[id] = struct{}{}
 		}
 	}
-	rows.Close()
+	_ = rows.Err()
+	_ = rows.Close()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := ids[m.activeRunID]; ok && m.activeStop != nil {

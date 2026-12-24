@@ -1,0 +1,65 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - errcheck
+    - ineffassign
+    - bodyclose
+    - rowserrcheck
+    - sqlclosecheck
+    - unconvert
+    - gosec
+  settings:
+    govet:
+      enable:
+        - nilness
+        - unusedwrite
+    staticcheck:
+      checks:
+        - "all"
+        - "-ST1000"
+        - "-ST1003"
+        - "-ST1005"
+        - "-ST1016"
+        - "-ST1020"
+        - "-ST1021"
+        - "-ST1022"
+        - "-QF*"
+    gosec:
+      includes:
+        - G101
+        - G201
+        - G202
+        - G401
+        - G402
+  exclusions:
+    generated: lax
+    presets:
+      - std-error-handling
+    rules:
+      # ZipCrypto / legacy PDF R2-R4 standards require MD5/SHA1/RC4 primitives.
+      - path: '^internal/archive/'
+        linters:
+          - gosec
+        text: '\bG401\b'
+      # Unit tests embed synthetic dummy tokens/URLs to verify redaction and auth flows.
+      - path: '_test\.go$'
+        linters:
+          - gosec
+        text: '\bG101\b'
+      # Test-only fixtures (synthetic encrypted PDF MD5 keys & local loopback mock TLS).
+      - path: '^internal/testutil/'
+        linters:
+          - gosec
+        text: '\bG40[12]\b'
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

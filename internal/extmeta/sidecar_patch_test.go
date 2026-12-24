@@ -71,7 +71,7 @@ CREATE TABLE gid_tid (gid INTEGER, tid INTEGER);`
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	insGallery, err := tx.Prepare(`INSERT INTO gallery(gid, token, title, title_jpn, category, thumb, rating) VALUES(?,?,?,?,?,?,4.5)`)
 	if err != nil {
 		t.Fatal(err)
@@ -163,19 +163,18 @@ ORDER BY e.rowid ASC`)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer rows.Close()
 	var snaps []entrySnapshot
 	for rows.Next() {
 		var s entrySnapshot
 		var hasFTSInt int
 		if err := rows.Scan(&s.entryID, &s.normTitle, &s.normAlt, &s.ftsText, &hasFTSInt); err != nil {
-			rows.Close()
 			t.Fatal(err)
 		}
 		s.hasFTS = hasFTSInt != 0
 		snaps = append(snaps, s)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		t.Fatal(err)
 	}
 	rows.Close()
@@ -184,7 +183,7 @@ ORDER BY e.rowid ASC`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.Exec(`DELETE FROM ext_meta WHERE key = 'cjk_index_version'`); err != nil {
 		t.Fatal(err)
@@ -1400,21 +1399,26 @@ func TestGallerySurgicalPatchFTSQueryPlansAndSmallOpenMetaUpgrade(t *testing.T) 
 		{"range_desc", `EXPLAIN QUERY PLAN SELECT rowid, CAST(entry_id AS INTEGER), entry_id FROM ext_fts WHERE rowid <= ? AND rowid >= ? ORDER BY rowid DESC LIMIT 1`, []any{2, 1}},
 		{"spot_match", `EXPLAIN QUERY PLAN SELECT 1 FROM ext_fts WHERE ext_fts MATCH ? AND rowid = ? LIMIT 1`, []any{`"星" + "光"`, 1}},
 	} {
-		rows, err := db.QueryContext(ctx, tc.sql, tc.args...)
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		var details []string
-		for rows.Next() {
-			var id, parent, notused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-				rows.Close()
+		details := func() []string {
+			rows, err := db.QueryContext(ctx, tc.sql, tc.args...)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			defer rows.Close()
+			var details []string
+			for rows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+					t.Fatal(err)
+				}
+				details = append(details, detail)
+			}
+			if err := rows.Err(); err != nil {
 				t.Fatal(err)
 			}
-			details = append(details, detail)
-		}
-		rows.Close()
+			return details
+		}()
 		joined := strings.Join(details, " | ")
 		t.Logf("plan[%s]: %s", tc.name, joined)
 		if strings.Contains(strings.ToUpper(joined), "USE TEMP B-TREE") {

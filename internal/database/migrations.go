@@ -321,41 +321,46 @@ WHERE reading_direction='LEFT_TO_RIGHT' AND reading_direction_lock=0;`); err != 
 	type backfill struct{ seriesID, direction string }
 	var lastID string
 	for {
-		rows, err := tx.Query(`
+		updates, count, err := func() ([]backfill, int, error) {
+			rows, err := tx.Query(`
 SELECT series_id,tags_json,genres_json,alternate_titles_json,title,language
 FROM series_metadata
 WHERE series_id>? AND bgm_subject_id>0 AND reading_direction_lock=0 AND reading_direction=''
 ORDER BY series_id LIMIT ?`, lastID, batchSize)
-		if err != nil {
-			return err
-		}
-		var updates []backfill
-		count := 0
-		for rows.Next() {
-			var tagsJSON, genresJSON, alternateTitlesJSON, title, language string
-			if err := rows.Scan(&lastID, &tagsJSON, &genresJSON, &alternateTitlesJSON, &title, &language); err != nil {
-				rows.Close()
-				return err
+			if err != nil {
+				return nil, 0, err
 			}
-			count++
-			var tags, genres []string
-			var alternateTitles []AlternateTitle
-			_ = json.Unmarshal([]byte(tagsJSON), &tags)
-			_ = json.Unmarshal([]byte(genresJSON), &genres)
-			_ = json.Unmarshal([]byte(alternateTitlesJSON), &alternateTitles)
-			var originalTitle string
-			for _, alt := range alternateTitles {
-				if strings.TrimSpace(alt.Label) == "原名" && strings.TrimSpace(alt.Title) != "" {
-					originalTitle = alt.Title
-					break
+			defer rows.Close()
+			var updates []backfill
+			count := 0
+			for rows.Next() {
+				var tagsJSON, genresJSON, alternateTitlesJSON, title, language string
+				if err := rows.Scan(&lastID, &tagsJSON, &genresJSON, &alternateTitlesJSON, &title, &language); err != nil {
+					return nil, 0, err
+				}
+				count++
+				var tags, genres []string
+				var alternateTitles []AlternateTitle
+				_ = json.Unmarshal([]byte(tagsJSON), &tags)
+				_ = json.Unmarshal([]byte(genresJSON), &genres)
+				_ = json.Unmarshal([]byte(alternateTitlesJSON), &alternateTitles)
+				var originalTitle string
+				for _, alt := range alternateTitles {
+					if strings.TrimSpace(alt.Label) == "原名" && strings.TrimSpace(alt.Title) != "" {
+						originalTitle = alt.Title
+						break
+					}
+				}
+				if direction := InferReadingDirection(tags, genres, originalTitle, title, language); direction != "" {
+					updates = append(updates, backfill{lastID, direction})
 				}
 			}
-			if direction := InferReadingDirection(tags, genres, originalTitle, title, language); direction != "" {
-				updates = append(updates, backfill{lastID, direction})
+			if err := rows.Err(); err != nil {
+				return nil, 0, err
 			}
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
+			return updates, count, nil
+		}()
+		if err != nil {
 			return err
 		}
 		for _, item := range updates {
@@ -2233,6 +2238,7 @@ func ensureRetainedUserRecordsSchema(db *sql.DB) error {
 			if qErr != nil {
 				return qErr
 			}
+			defer rows.Close()
 			type progBackfill struct {
 				id      string
 				payload RetainedPayload
@@ -2241,16 +2247,14 @@ func ensureRetainedUserRecordsSchema(db *sql.DB) error {
 			for rows.Next() {
 				var rid, raw string
 				if sErr := rows.Scan(&rid, &raw); sErr != nil {
-					rows.Close()
 					return sErr
 				}
 				items = append(items, progBackfill{id: rid, payload: parseRetainedPayload(raw)})
 			}
 			if rErr := rows.Err(); rErr != nil {
-				rows.Close()
 				return rErr
 			}
-			rows.Close()
+			_ = rows.Close()
 			for _, it := range items {
 				if err := syncRetainedProgressUsersTx(ctx, tx, it.id, it.payload); err != nil {
 					return err

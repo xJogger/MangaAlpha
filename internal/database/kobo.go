@@ -242,6 +242,7 @@ AND NOT EXISTS (
 }
 
 func (s *Store) queryKoboUploads(ctx context.Context, predicate string, args ...any) ([]KoboUpload, error) {
+	//nolint:gosec // G202: predicate is an internal static SQL fragment from package callers; values are bound
 	rows, err := s.db.QueryContext(ctx, `SELECT `+koboUploadColumns+` FROM kobo_uploads WHERE `+predicate+` ORDER BY created_at,id`, args...)
 	if err != nil {
 		return nil, err
@@ -364,23 +365,23 @@ func (s *Store) EnsureKoboItemAliases(ctx context.Context, items []KoboItemAlias
 		if err != nil {
 			return err
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT alias_id FROM kobo_item_aliases WHERE alias_id IN (SELECT value FROM json_each(?))`, string(rawIDs))
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, `SELECT alias_id FROM kobo_item_aliases WHERE alias_id IN (SELECT value FROM json_each(?))`, string(rawIDs))
+			if err != nil {
 				return err
 			}
-			existing[id] = struct{}{}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			defer rows.Close()
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					return err
+				}
+				existing[id] = struct{}{}
+			}
+			return rows.Err()
+		}(); err != nil {
 			return err
 		}
-		rows.Close()
 	}
 
 	var missing []KoboItemAlias
@@ -481,26 +482,26 @@ func (s *Store) ListKoboComicPageMapCacheKeysByBookIDs(ctx context.Context, book
 		for i, bid := range chunk {
 			args[i] = bid
 		}
-		rows, err := s.db.QueryContext(ctx, `
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT book_id, cache_key
 FROM kobo_comic_page_maps
-WHERE book_id IN `+Placeholders(len(chunk)), args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var bid, cacheKey string
-			if err := rows.Scan(&bid, &cacheKey); err != nil {
-				rows.Close()
-				return nil, err
+WHERE book_id IN (?...)`, len(chunk)), args...)
+			if err != nil {
+				return err
 			}
-			out[bid] = append(out[bid], cacheKey)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			defer rows.Close()
+			for rows.Next() {
+				var bid, cacheKey string
+				if err := rows.Scan(&bid, &cacheKey); err != nil {
+					return err
+				}
+				out[bid] = append(out[bid], cacheKey)
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		rows.Close()
 	}
 	return out, nil
 }
@@ -561,19 +562,21 @@ func (s *Store) BooksByIDsRaw(ctx context.Context, ids []string) (map[string]Boo
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		query := `
+		query := ExpandInPlaceholders(`
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
  coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
 FROM books b
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
-WHERE b.id IN ` + Placeholders(len(args))
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, err
-		}
-		items, err := scanBookRows(rows)
-		rows.Close()
+WHERE b.id IN (?...)`, len(args))
+		items, err := func() ([]Book, error) {
+			rows, err := s.db.QueryContext(ctx, query, args...)
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			return scanBookRows(rows)
+		}()
 		if err != nil {
 			return nil, err
 		}
@@ -928,58 +931,58 @@ func (s *Store) KoboSeriesMetaByIDs(ctx context.Context, seriesIDs []string) (ma
 		return out, nil
 	}
 	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
-		query := `SELECT s.id,s.name,COALESCE(sm.title,''),COALESCE(sm.authors_json,'[]'),COALESCE(sm.summary,''),COALESCE(sm.language,'')
+		query := ExpandInPlaceholders(`SELECT s.id,s.name,COALESCE(sm.title,''),COALESCE(sm.authors_json,'[]'),COALESCE(sm.summary,''),COALESCE(sm.language,'')
 FROM series s LEFT JOIN series_metadata sm ON sm.series_id=s.id
-WHERE s.id IN ` + Placeholders(len(chunk))
+WHERE s.id IN (?...)`, len(chunk))
 		args := make([]any, 0, len(chunk))
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var seriesID, seriesName, metaTitle, authorsJSON, summary, language string
-			if err := rows.Scan(&seriesID, &seriesName, &metaTitle, &authorsJSON, &summary, &language); err != nil {
-				rows.Close()
-				return nil, err
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, query, args...)
+			if err != nil {
+				return err
 			}
-			title := strings.TrimSpace(metaTitle)
-			if title == "" {
-				title = strings.TrimSpace(seriesName)
-			}
-			var parsedAuthors []Author
-			_ = json.Unmarshal([]byte(authorsJSON), &parsedAuthors)
-			var authors []string
-			if len(parsedAuthors) > 0 {
-				seen := make(map[string]struct{}, len(parsedAuthors))
-				authors = make([]string, 0, len(parsedAuthors))
-				for _, a := range parsedAuthors {
-					name := strings.TrimSpace(a.Name)
-					if name == "" {
-						continue
+			defer rows.Close()
+			for rows.Next() {
+				var seriesID, seriesName, metaTitle, authorsJSON, summary, language string
+				if err := rows.Scan(&seriesID, &seriesName, &metaTitle, &authorsJSON, &summary, &language); err != nil {
+					return err
+				}
+				title := strings.TrimSpace(metaTitle)
+				if title == "" {
+					title = strings.TrimSpace(seriesName)
+				}
+				var parsedAuthors []Author
+				_ = json.Unmarshal([]byte(authorsJSON), &parsedAuthors)
+				var authors []string
+				if len(parsedAuthors) > 0 {
+					seen := make(map[string]struct{}, len(parsedAuthors))
+					authors = make([]string, 0, len(parsedAuthors))
+					for _, a := range parsedAuthors {
+						name := strings.TrimSpace(a.Name)
+						if name == "" {
+							continue
+						}
+						if _, dup := seen[name]; dup {
+							continue
+						}
+						seen[name] = struct{}{}
+						authors = append(authors, name)
 					}
-					if _, dup := seen[name]; dup {
-						continue
-					}
-					seen[name] = struct{}{}
-					authors = append(authors, name)
+				}
+				out[seriesID] = KoboSeriesMeta{
+					SeriesID: seriesID,
+					Title:    title,
+					Authors:  authors,
+					Summary:  strings.TrimSpace(summary),
+					Language: strings.TrimSpace(language),
 				}
 			}
-			out[seriesID] = KoboSeriesMeta{
-				SeriesID: seriesID,
-				Title:    title,
-				Authors:  authors,
-				Summary:  strings.TrimSpace(summary),
-				Language: strings.TrimSpace(language),
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		rows.Close()
 	}
 	return out, nil
 }
@@ -1227,6 +1230,7 @@ WHERE dm.device_id=?`, userID, deviceID)
 		if err != nil {
 			return err
 		}
+		defer rows.Close()
 		var visible, orphans []KoboDismissedItemRef
 		visibleSet := make(map[KoboDismissedItemRef]struct{})
 		for rows.Next() {
@@ -1234,7 +1238,6 @@ WHERE dm.device_id=?`, userID, deviceID)
 			var bookID, libID string
 			var comicVisible, comicNSFW, uploadVisible int
 			if err := rows.Scan(&ref.ItemType, &ref.ItemID, &bookID, &libID, &comicVisible, &comicNSFW, &uploadVisible); err != nil {
-				rows.Close()
 				return err
 			}
 			switch ref.ItemType {
@@ -1257,10 +1260,9 @@ WHERE dm.device_id=?`, userID, deviceID)
 			}
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
 			return err
 		}
-		rows.Close()
+		_ = rows.Close()
 
 		var toDelete []KoboDismissedItemRef
 		if restoreAll {
@@ -1498,28 +1500,28 @@ SELECT EXISTS(
 		for _, bid := range chunk {
 			args = append(args, bid)
 		}
-		rows, err := tx.QueryContext(ctx, `
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
 DELETE FROM kobo_device_dismissed_items
 WHERE item_type='comic'
   AND device_id IN (SELECT id FROM kobo_devices WHERE user_id=?)
-  AND item_id IN `+Placeholders(len(chunk))+`
-RETURNING device_id, item_id`, args...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var pair removedPair
-			if err := rows.Scan(&pair.deviceID, &pair.itemID); err != nil {
-				rows.Close()
+  AND item_id IN (?...)
+RETURNING device_id, item_id`, len(chunk)), args...)
+			if err != nil {
 				return err
 			}
-			removed = append(removed, pair)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			defer rows.Close()
+			for rows.Next() {
+				var pair removedPair
+				if err := rows.Scan(&pair.deviceID, &pair.itemID); err != nil {
+					return err
+				}
+				removed = append(removed, pair)
+			}
+			return rows.Err()
+		}(); err != nil {
 			return err
 		}
-		rows.Close()
 	}
 	if len(removed) == 0 {
 		return nil
@@ -1564,23 +1566,23 @@ SELECT EXISTS(
 		for i, sid := range chunk {
 			args[i] = sid
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT id FROM books WHERE series_id IN `+Placeholders(len(chunk)), args...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var bid string
-			if err := rows.Scan(&bid); err != nil {
-				rows.Close()
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`SELECT id FROM books WHERE series_id IN (?...)`, len(chunk)), args...)
+			if err != nil {
 				return err
 			}
-			bookIDs = append(bookIDs, bid)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			defer rows.Close()
+			for rows.Next() {
+				var bid string
+				if err := rows.Scan(&bid); err != nil {
+					return err
+				}
+				bookIDs = append(bookIDs, bid)
+			}
+			return rows.Err()
+		}(); err != nil {
 			return err
 		}
-		rows.Close()
 	}
 	return unblockKoboDismissedBooksTx(ctx, tx, userID, bookIDs)
 }

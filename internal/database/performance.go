@@ -95,21 +95,22 @@ func (s *Store) ArchiveIndexVersions(ctx context.Context, bookIDs []string) (map
 		for i, id := range chunk {
 			args[i] = id
 		}
-		rows, err := s.db.QueryContext(ctx,
-			`SELECT book_id,version FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id IN `+Placeholders(len(chunk)), args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var id, version string
-			if err := rows.Scan(&id, &version); err != nil {
-				rows.Close()
-				return nil, err
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx,
+				ExpandInPlaceholders(`SELECT book_id,version FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id IN (?...)`, len(chunk)), args...)
+			if err != nil {
+				return err
 			}
-			versions[id] = version
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
+			defer rows.Close()
+			for rows.Next() {
+				var id, version string
+				if err := rows.Scan(&id, &version); err != nil {
+					return err
+				}
+				versions[id] = version
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
 	}
@@ -255,7 +256,6 @@ func (s *Store) SetBookEPUBModeOverride(ctx context.Context, bookID, mode string
 	for len(frontier) > 0 {
 		var next []string
 		for _, chunk := range chunkStrings(frontier, sqlInChunkSize) {
-			ph := Placeholders(len(chunk))
 			qArgs := make([]any, 0, len(chunk)*2)
 			for _, id := range chunk {
 				qArgs = append(qArgs, id)
@@ -263,32 +263,32 @@ func (s *Store) SetBookEPUBModeOverride(ctx context.Context, bookID, mode string
 			for _, id := range chunk {
 				qArgs = append(qArgs, id)
 			}
-			rows, err := tx.QueryContext(ctx, `
-SELECT source_book_id FROM union_book_sources WHERE union_book_id IN `+ph+`
+			if err := func() error {
+				rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
+SELECT source_book_id FROM union_book_sources WHERE union_book_id IN (?...)
 UNION
-SELECT union_book_id FROM union_book_sources WHERE source_book_id IN `+ph, qArgs...)
-			if err != nil {
-				return err
-			}
-			for rows.Next() {
-				var linked string
-				if err := rows.Scan(&linked); err != nil {
-					rows.Close()
+SELECT union_book_id FROM union_book_sources WHERE source_book_id IN (?...)`, len(chunk), len(chunk)), qArgs...)
+				if err != nil {
 					return err
 				}
-				if linked != "" {
-					if _, dup := seen[linked]; !dup {
-						seen[linked] = struct{}{}
-						ids = append(ids, linked)
-						next = append(next, linked)
+				defer rows.Close()
+				for rows.Next() {
+					var linked string
+					if err := rows.Scan(&linked); err != nil {
+						return err
+					}
+					if linked != "" {
+						if _, dup := seen[linked]; !dup {
+							seen[linked] = struct{}{}
+							ids = append(ids, linked)
+							next = append(next, linked)
+						}
 					}
 				}
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
+				return rows.Err()
+			}(); err != nil {
 				return err
 			}
-			rows.Close()
 		}
 		frontier = next
 	}
@@ -296,7 +296,6 @@ SELECT union_book_id FROM union_book_sources WHERE source_book_id IN `+ph, qArgs
 	var totalChanged int64
 	var countErr error
 	for _, chunk := range chunkStrings(ids, sqlInChunkSize) {
-		ph := Placeholders(len(chunk))
 		updArgs := make([]any, 0, len(chunk)+1)
 		updArgs = append(updArgs, normalized)
 		delArgs := make([]any, 0, len(chunk))
@@ -304,12 +303,12 @@ SELECT union_book_id FROM union_book_sources WHERE source_book_id IN `+ph, qArgs
 			updArgs = append(updArgs, id)
 			delArgs = append(delArgs, id)
 		}
-		if _, err := tx.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, ExpandInPlaceholders(`
 UPDATE books SET epub_mode_override=?,epub_layout='',epub_layout_version='',reading_dir_hint=''
-WHERE id IN `+ph, updArgs...); err != nil {
+WHERE id IN (?...)`, len(chunk)), updArgs...); err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM zip_indexes WHERE book_id IN `+ph, delArgs...)
+		res, err := tx.ExecContext(ctx, ExpandInPlaceholders(`DELETE FROM zip_indexes WHERE book_id IN (?...)`, len(chunk)), delArgs...)
 		if err != nil {
 			return err
 		}
@@ -534,7 +533,7 @@ func (s *Store) stopDownloadStatsWorker() {
 	s.downloadMu.Unlock()
 	s.downloadWG.Wait()
 	// Flush any remaining pending entries synchronously before closing s.db.
-	s.flushDownloadStatsOnce()
+	_ = s.flushDownloadStatsOnce()
 }
 
 func (s *Store) runDownloadStatsWorker() {
@@ -763,12 +762,12 @@ WHERE b.series_id=?`, seriesID)
 	if err != nil {
 		return SeriesPerformanceStats{}, err
 	}
+	defer rows.Close()
 	var totalIndexDuration time.Duration
 	for rows.Next() {
 		var bookID, version, updated string
 		var durationNS int64
 		if err := rows.Scan(&bookID, &version, &durationNS, &updated); err != nil {
-			rows.Close()
 			return SeriesPerformanceStats{}, err
 		}
 		if currentVersions != nil && currentVersions[bookID] != version {
@@ -785,7 +784,6 @@ WHERE b.series_id=?`, seriesID)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return SeriesPerformanceStats{}, err
 	}
 	if err := rows.Close(); err != nil {

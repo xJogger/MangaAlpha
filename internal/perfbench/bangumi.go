@@ -33,7 +33,7 @@ func seedBangumi(ctx context.Context, root string, subjects int, seed int64) (er
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, bangumiSchema); err != nil {
 		return err
 	}

@@ -249,7 +249,7 @@ func TestArchiveDigestPolicyOfficialChineseAndCustom(t *testing.T) {
 	sum := sha256.Sum256(dumpBytes)
 	validDigest := "sha256:" + hex.EncodeToString(sum[:])
 
-	runWith := func(t *testing.T, metaURL, digest string, logger *slog.Logger) (error, int) {
+	runWith := func(t *testing.T, metaURL, digest string, logger *slog.Logger) (int, error) {
 		t.Helper()
 		idx, err := NewArchiveIndex(t.TempDir(), logger)
 		if err != nil {
@@ -277,7 +277,7 @@ func TestArchiveDigestPolicyOfficialChineseAndCustom(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return idx.runOnlineUpdate(ctx, true, metaURL, client), downloads
+		return downloads, idx.runOnlineUpdate(ctx, true, metaURL, client)
 	}
 
 	// 1. Official & Chinese sources MUST reject empty digest before downloading.
@@ -289,7 +289,7 @@ func TestArchiveDigestPolicyOfficialChineseAndCustom(t *testing.T) {
 		{"chinese", ChineseArchiveMetaURL},
 	} {
 		t.Run(tc.name+"_empty_digest_rejected", func(t *testing.T) {
-			err, dl := runWith(t, tc.url, "", nil)
+			dl, err := runWith(t, tc.url, "", nil)
 			if err == nil {
 				t.Fatalf("%s source accepted empty digest", tc.name)
 			}
@@ -311,7 +311,7 @@ func TestArchiveDigestPolicyOfficialChineseAndCustom(t *testing.T) {
 
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
-		err, dl := runWith(t, "https://mirror.example.test/latest.json", "", logger)
+		dl, err := runWith(t, "https://mirror.example.test/latest.json", "", logger)
 		if err != nil {
 			t.Fatalf("custom source empty digest failed: %v", err)
 		}
@@ -341,7 +341,7 @@ func TestArchiveDigestPolicyOfficialChineseAndCustom(t *testing.T) {
 		"sha256:" + strings.Repeat("z", 64),
 	} {
 		t.Run("custom_malformed_digest_"+bad[:min(12, len(bad))], func(t *testing.T) {
-			err, dl := runWith(t, "https://mirror.example.test/latest.json", bad, nil)
+			dl, err := runWith(t, "https://mirror.example.test/latest.json", bad, nil)
 			if err == nil || dl != 0 {
 				t.Fatalf("malformed digest %q: err=%v downloads=%d, want error and 0 downloads", bad, err, dl)
 			}
@@ -354,7 +354,7 @@ func TestArchiveDigestPolicyOfficialChineseAndCustom(t *testing.T) {
 		if wrong == validDigest {
 			wrong = "sha256:" + strings.Repeat("1", 64)
 		}
-		err, dl := runWith(t, "https://mirror.example.test/latest.json", wrong, nil)
+		dl, err := runWith(t, "https://mirror.example.test/latest.json", wrong, nil)
 		if err == nil || !strings.Contains(err.Error(), "SHA256 mismatch") || dl != 1 {
 			t.Fatalf("mismatched digest: err=%v downloads=%d, want SHA256 mismatch after 1 download", err, dl)
 		}
@@ -362,7 +362,7 @@ func TestArchiveDigestPolicyOfficialChineseAndCustom(t *testing.T) {
 
 	// 5. Official source with valid digest succeeds.
 	t.Run("official_valid_digest_passes", func(t *testing.T) {
-		err, dl := runWith(t, OfficialArchiveMetaURL, validDigest, nil)
+		dl, err := runWith(t, OfficialArchiveMetaURL, validDigest, nil)
 		if err != nil || dl != 1 {
 			t.Fatalf("official valid digest failed: err=%v downloads=%d", err, dl)
 		}
@@ -793,7 +793,7 @@ CREATE INDEX idx_bgm_subject_relations_src
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	insSubj, err := tx.PrepareContext(ctx, `
 INSERT INTO bgm_subjects(id,platform,is_series,is_nsfw,name,name_cn,summary,publisher,status,release_date,rank,genres_json,tags_json,authors_json,aliases_json,isbn)
@@ -1096,6 +1096,9 @@ func TestNewArchiveIndexStartupNonBlockingAndAsyncUpgrade(t *testing.T) {
 					t.Fatal(err)
 				}
 				lines = append(lines, detail)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
 			}
 			plan := strings.Join(lines, " | ")
 			if strings.Contains(strings.ToUpper(plan), "CORRELATED") {

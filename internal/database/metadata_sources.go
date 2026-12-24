@@ -831,6 +831,7 @@ func (s *Store) UpdateMetadataSourceSyncState(
 	if err != nil {
 		return MetadataSource{}, err
 	}
+	//nolint:gosec // G202: sets contains only hardcoded "col=?" assignments; all values bound via ?
 	res, err := tx.ExecContext(ctx,
 		`UPDATE metadata_sources SET `+strings.Join(sets, ",")+` WHERE id=?`, args...)
 	if err != nil {
@@ -1078,6 +1079,7 @@ func (s *Store) ListSeriesForMappingExport(ctx context.Context, filter MappingEx
 		}
 	}
 
+	//nolint:gosec // G202: clauses contains only hardcoded SQL predicates with bound ? parameters
 	query := `
 SELECT s.id, s.library_id, s.name, COALESCE(NULLIF(sm.title,''), s.name),
        sm.authors_json, sm.bgm_subject_id, sm.ext_source_id, sm.ext_entry_id,
@@ -1271,19 +1273,18 @@ ORDER BY l.id ASC`)
 				if err != nil {
 					return err
 				}
+				defer rows.Close()
 				for rows.Next() {
 					var libID string
 					if err := rows.Scan(&libID); err != nil {
-						rows.Close()
 						return err
 					}
 					libs = append(libs, libID)
 				}
 				if err := rows.Err(); err != nil {
-					rows.Close()
 					return err
 				}
-				rows.Close()
+				_ = rows.Close()
 			} else {
 				for _, libID := range cleanTargets {
 					var exists int

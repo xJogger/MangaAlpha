@@ -45,6 +45,8 @@ const koboDefaultGenreUUID = "00000000-0000-0000-0000-000000000001"
 // koboNativeResources mirrors the full official Kobo /v1/initialization
 // Resources template (as used in Komga's KoboController.kt nativeKoboResources)
 // so real Kobo devices never clear Kobo eReader.conf keys on initialization.
+//
+//nolint:gosec // G101: official Kobo public initialization endpoint URL template, not credentials
 var koboNativeResources = map[string]string{
 	"account_page":                      "https://secure.kobobooks.com/profile",
 	"account_page_rakuten":              "https://my.rakuten.co.jp/",

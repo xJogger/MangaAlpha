@@ -56,8 +56,9 @@ func (a *ArchiveIndex) closeDetachedFTS(db *sql.DB) {
 	if db == nil {
 		return
 	}
+	// Write barrier waits for in-flight RLock readers to drain before closing old DB.
 	a.ftsReadMu.Lock()
-	a.ftsReadMu.Unlock()
+	a.ftsReadMu.Unlock() //nolint:staticcheck // SA2001: intentional RWMutex write barrier (INVARIANT §5.16)
 	_ = db.Close()
 }
 
@@ -94,11 +95,17 @@ func tryOpenCompanionFTS(ftsPath, expectedSig string) (*sql.DB, bool) {
 		_ = db.Close()
 		return nil, false
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var k, v string
 		if rows.Scan(&k, &v) == nil {
 			meta[k] = v
 		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		_ = db.Close()
+		return nil, false
 	}
 	_ = rows.Close()
 	if meta["fts_schema_version"] != ftsSchemaVersion || meta["source_sig"] != expectedSig {
@@ -362,12 +369,14 @@ func BuildFTSCompanionStandalone(ctx context.Context, srcArchivePath, dstFTSPath
 	}
 	meta := map[string]string{}
 	if rows, qErr := srcDB.QueryContext(ctx, `SELECT key, value FROM meta`); qErr == nil {
+		defer rows.Close()
 		for rows.Next() {
 			var k, v string
 			if rows.Scan(&k, &v) == nil {
 				meta[k] = v
 			}
 		}
+		_ = rows.Err()
 		_ = rows.Close()
 	}
 	var cnt int64
@@ -563,34 +572,30 @@ INSERT INTO bgm_phonetic_fts(subject_id, skeletons) VALUES(?, ?)`)
 			return err
 		}
 		batch = batch[:0]
-		rows, err := srcDB.QueryContext(ctx, chunkQuery, lastID)
-		if err != nil {
-			closeAllStmts()
-			_ = tx.Rollback()
-			return fmt.Errorf("scan bangumi archive for companion fts: %w", err)
-		}
-		for rows.Next() {
-			var item rawSubj
-			if scanErr := rows.Scan(&item.id, &item.isSeries, &item.name, &item.nameCN, &item.publisher, &item.authorsJSON, &item.aliasStr); scanErr != nil {
-				_ = rows.Close()
-				closeAllStmts()
-				_ = tx.Rollback()
-				return scanErr
+		if err := func() error {
+			rows, err := srcDB.QueryContext(ctx, chunkQuery, lastID)
+			if err != nil {
+				return fmt.Errorf("scan bangumi archive for companion fts: %w", err)
 			}
-			lastID = item.id
-			if item.isSeries == 0 {
-				if _, isChild := childTankobons[item.id]; isChild {
-					continue
+			defer rows.Close()
+			for rows.Next() {
+				var item rawSubj
+				if scanErr := rows.Scan(&item.id, &item.isSeries, &item.name, &item.nameCN, &item.publisher, &item.authorsJSON, &item.aliasStr); scanErr != nil {
+					return scanErr
 				}
+				lastID = item.id
+				if item.isSeries == 0 {
+					if _, isChild := childTankobons[item.id]; isChild {
+						continue
+					}
+				}
+				batch = append(batch, item)
 			}
-			batch = append(batch, item)
-		}
-		rErr := rows.Err()
-		_ = rows.Close()
-		if rErr != nil {
+			return rows.Err()
+		}(); err != nil {
 			closeAllStmts()
 			_ = tx.Rollback()
-			return rErr
+			return err
 		}
 		if len(batch) == 0 && lastID == 0 {
 			break
@@ -969,10 +974,14 @@ func queryCompanionFTS(ctx context.Context, ftsDB *sql.DB, parsed ParsedQuery, l
 				probeToks = probeToks[:8]
 			}
 			relaxedExpr := buildFTSRelaxed3GramExpr("titles", probeToks)
-			rows, err := ftsDB.QueryContext(ctx,
-				`SELECT subject_id, titles FROM bgm_fts WHERE bgm_fts MATCH ? ORDER BY bm25(bgm_fts) LIMIT 60`,
-				relaxedExpr)
-			if err == nil {
+			func() {
+				rows, err := ftsDB.QueryContext(ctx,
+					`SELECT subject_id, titles FROM bgm_fts WHERE bgm_fts MATCH ? ORDER BY bm25(bgm_fts) LIMIT 60`,
+					relaxedExpr)
+				if err != nil {
+					return
+				}
+				defer rows.Close()
 				need := (len(uniq)*3 + 3) / 4 // ceil(0.75 * len(uniq))
 				for rows.Next() {
 					var id int64
@@ -988,8 +997,8 @@ func queryCompanionFTS(ctx context.Context, ftsDB *sql.DB, parsed ParsedQuery, l
 						}
 					}
 				}
-				_ = rows.Close()
-			}
+				_ = rows.Err()
+			}()
 		}
 	}
 
@@ -1039,7 +1048,7 @@ func queryCompanionAuthors(ctx context.Context, ftsDB *sql.DB, parsed ParsedQuer
 	}
 	args[len(authorKeys)] = limit
 	rows, err := ftsDB.QueryContext(ctx,
-		`SELECT DISTINCT subject_id FROM bgm_author_works WHERE author_key IN `+database.Placeholders(len(authorKeys))+` LIMIT ?`,
+		database.ExpandInPlaceholders(`SELECT DISTINCT subject_id FROM bgm_author_works WHERE author_key IN (?...) LIMIT ?`, len(authorKeys)),
 		args...)
 	if err != nil {
 		return nil
@@ -1085,9 +1094,14 @@ func queryCompanionPhonetic(ctx context.Context, ftsDB *sql.DB, parsed ParsedQue
 		}
 		expr := buildFTSColumnExpr("skeletons", andToks, " AND ")
 		added := 0
-		if rows, err := ftsDB.QueryContext(ctx,
-			`SELECT subject_id FROM bgm_phonetic_fts WHERE bgm_phonetic_fts MATCH ? LIMIT ?`,
-			expr, limit); err == nil {
+		func() {
+			rows, err := ftsDB.QueryContext(ctx,
+				`SELECT subject_id FROM bgm_phonetic_fts WHERE bgm_phonetic_fts MATCH ? LIMIT ?`,
+				expr, limit)
+			if err != nil {
+				return
+			}
+			defer rows.Close()
 			for rows.Next() {
 				var id int64
 				if rows.Scan(&id) == nil && id > 0 && !seen[id] {
@@ -1096,8 +1110,8 @@ func queryCompanionPhonetic(ctx context.Context, ftsDB *sql.DB, parsed ParsedQue
 					added++
 				}
 			}
-			_ = rows.Close()
-		}
+			_ = rows.Err()
+		}()
 		// 2. Bounded 2-bigram relaxed disjunction ONLY when strict AND returned 0 hits and len(uniq) >= 4
 		if added == 0 && len(uniq) >= 4 && len(out) < limit {
 			probe := uniq
@@ -1113,9 +1127,14 @@ func queryCompanionPhonetic(ctx context.Context, ftsDB *sql.DB, parsed ParsedQue
 			}
 			relExpr := "skeletons : (" + strings.Join(clauses, " OR ") + ")"
 			need := max(2, (len(uniq)*3+4)/5) // >= 60% syllable bigram hit
-			if rows, err := ftsDB.QueryContext(ctx,
-				`SELECT subject_id, skeletons FROM bgm_phonetic_fts WHERE bgm_phonetic_fts MATCH ? LIMIT 32`,
-				relExpr); err == nil {
+			func() {
+				rows, err := ftsDB.QueryContext(ctx,
+					`SELECT subject_id, skeletons FROM bgm_phonetic_fts WHERE bgm_phonetic_fts MATCH ? LIMIT 32`,
+					relExpr)
+				if err != nil {
+					return
+				}
+				defer rows.Close()
 				for rows.Next() {
 					var id int64
 					var skel string
@@ -1130,8 +1149,8 @@ func queryCompanionPhonetic(ctx context.Context, ftsDB *sql.DB, parsed ParsedQue
 						}
 					}
 				}
-				_ = rows.Close()
-			}
+				_ = rows.Err()
+			}()
 		}
 	}
 
@@ -1346,32 +1365,33 @@ func (a *ArchiveIndex) CountLinkedTankobonsBatch(ctx context.Context, subjectIDs
 		for i, id := range chunk {
 			args[i+1] = id
 		}
-		rows, err := db.QueryContext(ctx, `
+		if err := func() error {
+			rows, err := db.QueryContext(ctx, database.ExpandInPlaceholders(`
 SELECT r.subject_id, coalesce(c.name,''), coalesce(c.name_cn,'')
 FROM bgm_subject_relations r
 JOIN bgm_subjects c ON c.id = r.related_subject_id
-WHERE r.relation_type = ? AND r.subject_id IN `+database.Placeholders(len(chunk)), args...)
-		if err != nil {
+WHERE r.relation_type = ? AND r.subject_id IN (?...)`, len(chunk)), args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var parentID int64
+				var cName, cNameCN string
+				if rows.Scan(&parentID, &cName, &cNameCN) == nil {
+					if !isExtraTankobonTitle(cName, cNameCN) {
+						out[parentID]++
+					}
+				}
+			}
+			return rows.Err()
+		}(); err != nil {
 			msg := strings.ToLower(err.Error())
 			if strings.Contains(msg, "no such table") || strings.Contains(msg, "no such column") {
 				return out, nil
 			}
 			return out, err
 		}
-		for rows.Next() {
-			var parentID int64
-			var cName, cNameCN string
-			if rows.Scan(&parentID, &cName, &cNameCN) == nil {
-				if !isExtraTankobonTitle(cName, cNameCN) {
-					out[parentID]++
-				}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return out, err
-		}
-		_ = rows.Close()
 	}
 	return out, nil
 }

@@ -168,6 +168,7 @@ ORDER BY l.name COLLATE NOCASE, l.id`, id)
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	var using []string
 	for rows.Next() {
 		var (
@@ -176,7 +177,6 @@ ORDER BY l.name COLLATE NOCASE, l.id`, id)
 			unionNames string
 		)
 		if err := rows.Scan(&name, &enabled, &unionNames); err != nil {
-			rows.Close()
 			return err
 		}
 		label := strings.TrimSpace(name)

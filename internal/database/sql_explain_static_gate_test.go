@@ -574,7 +574,7 @@ func extractCallsInExpr(
 				return true
 			}
 			method := sel.Sel.Name
-			sqlArgIdx := -1
+			var sqlArgIdx int
 			switch method {
 			case "QueryContext", "QueryRowContext", "ExecContext", "PrepareContext":
 				sqlArgIdx = 1
@@ -662,6 +662,12 @@ func resolveStringExpr(expr ast.Expr, pkgStrings, locals map[string]string) (str
 		}
 		return "", false
 	case *ast.CallExpr:
+		if isExpandInPlaceholdersCall(e) && len(e.Args) >= 1 {
+			if tpl, ok := resolveStringExpr(e.Args[0], pkgStrings, locals); ok {
+				return strings.ReplaceAll(tpl, inPlaceholderToken, "(?)"), true
+			}
+			return "", false
+		}
 		if isPlaceholdersHelperCall(e) {
 			return "(?)", true
 		}
@@ -675,6 +681,16 @@ func resolveStringExpr(expr ast.Expr, pkgStrings, locals map[string]string) (str
 	default:
 		return "", false
 	}
+}
+
+func isExpandInPlaceholdersCall(call *ast.CallExpr) bool {
+	switch fn := call.Fun.(type) {
+	case *ast.Ident:
+		return fn.Name == "ExpandInPlaceholders"
+	case *ast.SelectorExpr:
+		return fn.Sel.Name == "ExpandInPlaceholders"
+	}
+	return false
 }
 
 func isPlaceholdersHelperCall(call *ast.CallExpr) bool {

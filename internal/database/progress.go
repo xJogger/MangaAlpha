@@ -128,48 +128,48 @@ func (s *Store) SeriesReadProgresses(
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		query := `
+		query := ExpandInPlaceholders(`
 SELECT b.series_id, b.effective_number_sort,
  CASE WHEN p.book_id IS NULL THEN 0 ELSE 1 END AS has_progress,
  coalesce(p.completed,0)
 FROM books b
 LEFT JOIN book_read_progress p ON p.user_id=? AND p.book_id=b.id
-WHERE b.series_id IN ` + Placeholders(len(chunk)) + `
-ORDER BY b.series_id ASC,b.effective_number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var seriesID string
-			var numberSort float64
-			var hasProgress, completed int
-			if err := rows.Scan(&seriesID, &numberSort, &hasProgress, &completed); err != nil {
-				rows.Close()
-				return nil, err
+WHERE b.series_id IN (?...)
+ORDER BY b.series_id ASC,b.effective_number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, len(chunk))
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, query, args...)
+			if err != nil {
+				return err
 			}
-			progress := out[seriesID]
-			progress.BooksCount++
-			progress.MaxNumberSort = numberSort
-			switch {
-			case hasProgress != 0 && completed != 0:
-				progress.BooksReadCount++
-				if continuousMap[seriesID] {
-					progress.LastReadContinuousNumberSort = numberSort
+			defer rows.Close()
+			for rows.Next() {
+				var seriesID string
+				var numberSort float64
+				var hasProgress, completed int
+				if err := rows.Scan(&seriesID, &numberSort, &hasProgress, &completed); err != nil {
+					return err
 				}
-			case hasProgress != 0:
-				progress.BooksInProgressCount++
-				continuousMap[seriesID] = false
-			default:
-				continuousMap[seriesID] = false
+				progress := out[seriesID]
+				progress.BooksCount++
+				progress.MaxNumberSort = numberSort
+				switch {
+				case hasProgress != 0 && completed != 0:
+					progress.BooksReadCount++
+					if continuousMap[seriesID] {
+						progress.LastReadContinuousNumberSort = numberSort
+					}
+				case hasProgress != 0:
+					progress.BooksInProgressCount++
+					continuousMap[seriesID] = false
+				default:
+					continuousMap[seriesID] = false
+				}
+				out[seriesID] = progress
 			}
-			out[seriesID] = progress
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		rows.Close()
 	}
 	for id, progress := range out {
 		progress.BooksUnreadCount = progress.BooksCount -
@@ -419,53 +419,53 @@ func (s *Store) bookReadProgresses(ctx context.Context, bookIDs []string, includ
 	userID := UserIDFromContext(ctx)
 	unique := cleanStringSliceCaseSensitive(bookIDs)
 	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
-		query := `
+		query := ExpandInPlaceholders(`
 SELECT book_id,series_id,completed,page,read_date,completed_at,updated_at
-FROM book_read_progress WHERE user_id=? AND book_id IN ` + Placeholders(len(chunk))
+FROM book_read_progress WHERE user_id=? AND book_id IN (?...)`, len(chunk))
 		args := make([]any, 0, 1+len(chunk))
 		args = append(args, userID)
 		for _, id := range chunk {
 			args = append(args, id)
 		}
 		if includeResets {
-			query += `
+			query += ExpandInPlaceholders(`
 UNION ALL
 SELECT d.book_id,d.series_id,0,NULL,NULL,NULL,d.deleted_at
-FROM book_read_progress_tombstones d WHERE d.user_id=? AND d.book_id IN ` + Placeholders(len(chunk)) + `
-AND NOT EXISTS (SELECT 1 FROM book_read_progress p WHERE p.user_id=d.user_id AND p.book_id=d.book_id)`
+FROM book_read_progress_tombstones d WHERE d.user_id=? AND d.book_id IN (?...)
+AND NOT EXISTS (SELECT 1 FROM book_read_progress p WHERE p.user_id=d.user_id AND p.book_id=d.book_id)`, len(chunk))
 			args = append(args, args...)
 		}
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, query, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var progress BookReadProgress
+				var completed int
+				var page sql.NullInt64
+				var readDate, completedAt, updatedAt sql.NullString
+				if err := rows.Scan(
+					&progress.BookID, &progress.SeriesID, &completed,
+					&page, &readDate, &completedAt, &updatedAt,
+				); err != nil {
+					return err
+				}
+				progress.Completed = completed != 0
+				if page.Valid {
+					value := int(page.Int64)
+					progress.Page = &value
+				}
+				progress.ReadDate = parseNullableTime(readDate)
+				progress.CompletedAt = parseNullableTime(completedAt)
+				progress.UpdatedAt = parseTime(updatedAt.String)
+				out[progress.BookID] = progress
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var progress BookReadProgress
-			var completed int
-			var page sql.NullInt64
-			var readDate, completedAt, updatedAt sql.NullString
-			if err := rows.Scan(
-				&progress.BookID, &progress.SeriesID, &completed,
-				&page, &readDate, &completedAt, &updatedAt,
-			); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			progress.Completed = completed != 0
-			if page.Valid {
-				value := int(page.Int64)
-				progress.Page = &value
-			}
-			progress.ReadDate = parseNullableTime(readDate)
-			progress.CompletedAt = parseNullableTime(completedAt)
-			progress.UpdatedAt = parseTime(updatedAt.String)
-			out[progress.BookID] = progress
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
 	}
 	return out, nil
 }
@@ -1151,12 +1151,13 @@ func (s *Store) OnDeckBooks(ctx context.Context, q OnDeckQuery) ([]Book, int64, 
 		args = append(args, id)
 	}
 	args = append(args, userID, limit, offset)
-	query := `
+	//nolint:gosec // G202: nsfwClause is a static predicate and library IDs are bound placeholders
+	query := ExpandInPlaceholders(`
 WITH candidate_series AS (
   SELECT p.series_id, MAX(p.updated_at) AS last_read_at
   FROM book_read_progress p
   JOIN series s ON s.id=p.series_id
-  WHERE p.user_id=? AND s.library_id IN ` + Placeholders(len(libs)) + nsfwClause + `
+  WHERE p.user_id=? AND s.library_id IN (?...)`+nsfwClause+`
   GROUP BY p.series_id
   HAVING SUM(CASE WHEN p.completed=1 THEN 1 ELSE 0 END) > 0
      AND SUM(CASE WHEN p.completed=0 THEN 1 ELSE 0 END) = 0
@@ -1198,7 +1199,7 @@ FROM _total
 LEFT JOIN _page ON 1=1
 LEFT JOIN books b ON b.id=_page.book_id
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
-ORDER BY _page.last_read_at DESC, _page.series_id ASC`
+ORDER BY _page.last_read_at DESC, _page.series_id ASC`, len(libs))
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, 0, err
@@ -1258,28 +1259,28 @@ func (s *Store) BookReadProgressesForUser(ctx context.Context, userID string, bo
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		rows, err := s.db.QueryContext(ctx, `
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT book_id, COALESCE(page, 0), COALESCE(completed, 0), COALESCE(updated_at, '')
 FROM book_read_progress
-WHERE user_id=? AND book_id IN `+Placeholders(len(chunk)), args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var row BookReadProgressExportRow
-			var completedInt int
-			if err := rows.Scan(&row.BookID, &row.Page, &completedInt, &row.UpdatedAt); err != nil {
-				rows.Close()
-				return nil, err
+WHERE user_id=? AND book_id IN (?...)`, len(chunk)), args...)
+			if err != nil {
+				return err
 			}
-			row.Completed = completedInt != 0
-			out[row.BookID] = row
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			defer rows.Close()
+			for rows.Next() {
+				var row BookReadProgressExportRow
+				var completedInt int
+				if err := rows.Scan(&row.BookID, &row.Page, &completedInt, &row.UpdatedAt); err != nil {
+					return err
+				}
+				row.Completed = completedInt != 0
+				out[row.BookID] = row
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		rows.Close()
 	}
 	return out, nil
 }

@@ -67,6 +67,7 @@ func probeSeriesVolumesWithParsed(ctx context.Context, store *database.Store, se
 	if store != nil && store.DB() != nil && strings.TrimSpace(series.ID) != "" {
 		rows, err := store.DB().QueryContext(ctx, volumeProbeBooksQuery, series.ID)
 		if err == nil {
+			defer rows.Close()
 			for rows.Next() {
 				var name string
 				if rows.Scan(&name) == nil && strings.TrimSpace(name) != "" {

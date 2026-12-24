@@ -71,6 +71,7 @@ WHERE EXISTS (
 		if err != nil {
 			t.Fatalf("query failed: %v", err)
 		}
+		defer rows.Close()
 		var ids []int64
 		for rows.Next() {
 			var id int64
@@ -78,6 +79,9 @@ WHERE EXISTS (
 				t.Fatal(err)
 			}
 			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		_ = rows.Close()
 		elapsed := time.Since(started)
@@ -136,7 +140,11 @@ WHERE EXISTS (
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer rows.Close()
 		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		_ = rows.Close()
 
@@ -168,7 +176,11 @@ WHERE s.id IN (
 		if err != nil {
 			t.Fatalf("query failed: %v", err)
 		}
+		defer rows.Close()
 		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		_ = rows.Close()
 
@@ -199,7 +211,11 @@ WHERE r.relation_type = 1003 AND coalesce(p.is_series, 0) = 1`)
 		if err != nil {
 			t.Fatalf("preload join failed: %v", err)
 		}
+		defer rows.Close()
 		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		_ = rows.Close()
 		tr.AssertNoViolations(t)
@@ -220,7 +236,11 @@ WHERE EXISTS (
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer rows2.Close()
 		for rows2.Next() {
+		}
+		if err := rows2.Err(); err != nil {
+			t.Fatal(err)
 		}
 		_ = rows2.Close()
 		tr.AssertNoViolations(t)
@@ -251,7 +271,11 @@ CROSS JOIN bgm_subject_relations r ON r.related_subject_id >= s.id`)
 		if err != nil {
 			t.Fatalf("query failed: %v", err)
 		}
+		defer rows.Close()
 		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		_ = rows.Close()
 
@@ -287,7 +311,11 @@ JOIN bgm_subjects s ON s.id = r.id`)
 		if err != nil {
 			t.Fatalf("CTE query failed: %v", err)
 		}
+		defer rows.Close()
 		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		_ = rows.Close()
 		tr.AssertNoViolations(t)
@@ -311,7 +339,11 @@ LEFT JOIN bgm_subject_relations r ON r.related_subject_id = s.id`)
 		if err != nil {
 			t.Fatalf("query failed: %v", err)
 		}
+		defer rows.Close()
 		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		_ = rows.Close()
 
@@ -359,7 +391,11 @@ LEFT JOIN rel_view ON rel_view.related_subject_id = r.id`)
 		if err != nil {
 			t.Fatalf("query failed: %v", err)
 		}
+		defer rows.Close()
 		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		_ = rows.Close()
 
@@ -404,6 +440,7 @@ func TestAnalyzerR3FilteredWriteScanNegativeAllowlistAndPositive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer stmt.Close()
 		if _, err := stmt.ExecContext(ctx, 1, "Vol 1"); err != nil {
 			t.Fatal(err)
 		}
@@ -416,11 +453,16 @@ WHERE EXISTS (SELECT 1 FROM bgm_terms t WHERE t.subject_id = s.id)`)
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer qStmt.Close()
 		qRows, err := qStmt.QueryContext(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer qRows.Close()
 		for qRows.Next() {
+		}
+		if err := qRows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		_ = qRows.Close()
 		_ = qStmt.Close()
@@ -441,7 +483,7 @@ WHERE EXISTS (SELECT 1 FROM bgm_terms t WHERE t.subject_id = s.id)`)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := legacyStmt.Exec([]driver.Value{int64(99)}); err != nil {
+		if _, err := legacyStmt.Exec([]driver.Value{int64(99)}); err != nil { //nolint:staticcheck // SA1019: explicitly tests legacy driver.Stmt.Exec interception
 			t.Fatal(err)
 		}
 		_ = legacyStmt.Close()
@@ -450,7 +492,7 @@ WHERE EXISTS (SELECT 1 FROM bgm_terms t WHERE t.subject_id = s.id)`)
 		if err != nil {
 			t.Fatal(err)
 		}
-		lRows, err := legacyQStmt.Query(nil)
+		lRows, err := legacyQStmt.Query(nil) //nolint:staticcheck // SA1019: explicitly tests legacy driver.Stmt.Query interception
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -610,13 +652,18 @@ INSERT INTO ext_fts(rowid, entry_id, text) VALUES (1, '100', 'starlight journey'
 		{`SELECT rowid, entry_id FROM ext_fts WHERE rowid >= ? AND rowid <= ? ORDER BY rowid ASC LIMIT 1`, []any{1, 10}},
 		{`SELECT COALESCE(MIN(rowid), 0), COALESCE(MAX(rowid), 0) FROM ext_fts`, nil},
 	} {
-		rows, err := db.QueryContext(ctx, tc.sql, tc.args...)
-		if err != nil {
-			t.Fatalf("positive query %q: %v", tc.sql, err)
-		}
-		for rows.Next() {
-		}
-		_ = rows.Close()
+		func() {
+			rows, err := db.QueryContext(ctx, tc.sql, tc.args...)
+			if err != nil {
+				t.Fatalf("positive query %q: %v", tc.sql, err)
+			}
+			defer rows.Close()
+			for rows.Next() {
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+		}()
 	}
 	tr.AssertNoViolations(t)
 	if tr.Count() != 4 {
@@ -629,7 +676,11 @@ INSERT INTO ext_fts(rowid, entry_id, text) VALUES (1, '100', 'starlight journey'
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer rows.Close()
 	for rows.Next() {
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
 	}
 	_ = rows.Close()
 	violations := tr.Violations()
@@ -658,7 +709,11 @@ INSERT INTO ext_fts(rowid, entry_id, text) VALUES (1, '100', 'starlight journey'
 			if err != nil {
 				t.Fatalf("%s query failed: %v", tc.name, err)
 			}
+			defer r.Close()
 			for r.Next() {
+			}
+			if err := r.Err(); err != nil {
+				t.Fatal(err)
 			}
 			_ = r.Close()
 			vs := tr.Violations()

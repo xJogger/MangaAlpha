@@ -4,7 +4,7 @@
     "cmd/perfseed": {
       "file_count": 1,
       "kind": "dir",
-      "prod_sha256": "709fab04cbaae3d3fb1fb8972ef694962891deb69fd4279ca85c0b780c21b20f",
+      "prod_sha256": "d26aad63118adb0715e99d10d1290083b9b38858cbc880d039a8547799897006",
       "reason": "纯离线合成造数 CLI 工具，不编入生产服务二进制，无跨层运行时锁序或缓存耦合"
     }
   }

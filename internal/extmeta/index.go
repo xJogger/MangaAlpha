@@ -320,63 +320,67 @@ LIMIT ?`, selTitleSort, selAuthors, selAgeRating, selSharing, selOrigName, selAl
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
-		rows, err := upDB.QueryContext(ctx, query, lastRowID, sidecarBatchSize)
+		batch, err := func() ([]sidecarRow, error) {
+			rows, err := upDB.QueryContext(ctx, query, lastRowID, sidecarBatchSize)
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			batch := make([]sidecarRow, 0, sidecarBatchSize)
+			for rows.Next() {
+				var rid int64
+				var r sidecarRow
+				var titleSort, authorsRaw, sharingRaw, origName, altTitlesRaw string
+				var ageRating sql.NullInt64
+				if err := rows.Scan(&rid, &r.entryID, &r.title, &r.titleAlt, &r.coverURL, &r.category, &r.isNSFW, &titleSort, &authorsRaw, &ageRating, &sharingRaw, &origName, &altTitlesRaw); err != nil {
+					return nil, err
+				}
+				lastRowID = rid
+				if strings.TrimSpace(r.entryID) == "" {
+					continue
+				}
+				if r.isNSFW != 0 {
+					r.isNSFW = 1
+				}
+				if ageRating.Valid && ageRating.Int64 >= 18 {
+					r.isNSFW = 1
+				}
+				if sharingRaw != "" {
+					for _, label := range parseStringListField(sharingRaw) {
+						if isNSFWKeyword(label) {
+							r.isNSFW = 1
+							break
+						}
+					}
+				}
+
+				if ts := strings.TrimSpace(titleSort); ts != "" {
+					r.extraKeys = append(r.extraKeys, ts)
+					r.ftsExtra = append(r.ftsExtra, ts)
+				}
+				if on := strings.TrimSpace(origName); on != "" {
+					r.extraKeys = append(r.extraKeys, on)
+					r.ftsExtra = append(r.ftsExtra, on)
+				}
+				for _, at := range parseOpenAlternateTitlesJSON(altTitlesRaw) {
+					if t := strings.TrimSpace(at.Title); t != "" {
+						r.extraKeys = append(r.extraKeys, t)
+						r.ftsExtra = append(r.ftsExtra, t)
+					}
+				}
+				if authors := parseFlexibleAuthorNames(authorsRaw); len(authors) > 0 {
+					r.ftsExtra = append(r.ftsExtra, authors...)
+				}
+				batch = append(batch, r)
+			}
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+			return batch, nil
+		}()
 		if err != nil {
 			return total, err
 		}
-		batch := make([]sidecarRow, 0, sidecarBatchSize)
-		for rows.Next() {
-			var rid int64
-			var r sidecarRow
-			var titleSort, authorsRaw, sharingRaw, origName, altTitlesRaw string
-			var ageRating sql.NullInt64
-			if err := rows.Scan(&rid, &r.entryID, &r.title, &r.titleAlt, &r.coverURL, &r.category, &r.isNSFW, &titleSort, &authorsRaw, &ageRating, &sharingRaw, &origName, &altTitlesRaw); err != nil {
-				rows.Close()
-				return total, err
-			}
-			lastRowID = rid
-			if strings.TrimSpace(r.entryID) == "" {
-				continue
-			}
-			if r.isNSFW != 0 {
-				r.isNSFW = 1
-			}
-			if ageRating.Valid && ageRating.Int64 >= 18 {
-				r.isNSFW = 1
-			}
-			if sharingRaw != "" {
-				for _, label := range parseStringListField(sharingRaw) {
-					if isNSFWKeyword(label) {
-						r.isNSFW = 1
-						break
-					}
-				}
-			}
-
-			if ts := strings.TrimSpace(titleSort); ts != "" {
-				r.extraKeys = append(r.extraKeys, ts)
-				r.ftsExtra = append(r.ftsExtra, ts)
-			}
-			if on := strings.TrimSpace(origName); on != "" {
-				r.extraKeys = append(r.extraKeys, on)
-				r.ftsExtra = append(r.ftsExtra, on)
-			}
-			for _, at := range parseOpenAlternateTitlesJSON(altTitlesRaw) {
-				if t := strings.TrimSpace(at.Title); t != "" {
-					r.extraKeys = append(r.extraKeys, t)
-					r.ftsExtra = append(r.ftsExtra, t)
-				}
-			}
-			if authors := parseFlexibleAuthorNames(authorsRaw); len(authors) > 0 {
-				r.ftsExtra = append(r.ftsExtra, authors...)
-			}
-			batch = append(batch, r)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return total, err
-		}
-		rows.Close()
 		if len(batch) == 0 {
 			break
 		}
@@ -440,62 +444,66 @@ LIMIT ?`, selFileName, selBookKey)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rows, err := upDB.QueryContext(ctx, bookQuery, lastBookRowID, sidecarBatchSize)
+		batch, rowCount, err := func() ([]fileKeyRow, int, error) {
+			rows, err := upDB.QueryContext(ctx, bookQuery, lastBookRowID, sidecarBatchSize)
+			if err != nil {
+				return nil, 0, err
+			}
+			defer rows.Close()
+			seen := make(map[string]struct{})
+			batch := make([]fileKeyRow, 0, sidecarBatchSize)
+			rowCount := 0
+			for rows.Next() {
+				var rid int64
+				var entryID, fileName, bookKey string
+				if err := rows.Scan(&rid, &entryID, &fileName, &bookKey); err != nil {
+					return nil, 0, err
+				}
+				lastBookRowID = rid
+				rowCount++
+				entryID = strings.TrimSpace(entryID)
+				if entryID == "" {
+					continue
+				}
+				for _, key := range komgaFilenameKeys(fileName, bookKey) {
+					dedupeKey := entryID + "\x00" + key
+					if _, dup := seen[dedupeKey]; dup {
+						continue
+					}
+					seen[dedupeKey] = struct{}{}
+					batch = append(batch, fileKeyRow{entryID: entryID, normKey: key})
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return nil, 0, err
+			}
+			return batch, rowCount, nil
+		}()
 		if err != nil {
 			return err
 		}
-		seen := make(map[string]struct{})
-		batch := make([]fileKeyRow, 0, sidecarBatchSize)
-		rowCount := 0
-		for rows.Next() {
-			var rid int64
-			var entryID, fileName, bookKey string
-			if err := rows.Scan(&rid, &entryID, &fileName, &bookKey); err != nil {
-				rows.Close()
-				return err
-			}
-			lastBookRowID = rid
-			rowCount++
-			entryID = strings.TrimSpace(entryID)
-			if entryID == "" {
-				continue
-			}
-			for _, key := range komgaFilenameKeys(fileName, bookKey) {
-				dedupeKey := entryID + "\x00" + key
-				if _, dup := seen[dedupeKey]; dup {
-					continue
-				}
-				seen[dedupeKey] = struct{}{}
-				batch = append(batch, fileKeyRow{entryID: entryID, normKey: key})
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
 		if len(batch) > 0 {
-			tx, err := sideDB.BeginTx(ctx, nil)
-			if err != nil {
-				return err
-			}
-			stmt, err := tx.PrepareContext(ctx, `INSERT INTO ext_entry_keys(entry_id, norm_key, match_kind) VALUES(?,?,?)`)
-			if err != nil {
-				_ = tx.Rollback()
-				return err
-			}
-			for _, item := range batch {
-				if _, err := stmt.ExecContext(ctx, item.entryID, item.normKey, openMetaFileKey); err != nil {
-					_ = stmt.Close()
-					_ = tx.Rollback()
+			if err := func() error {
+				tx, err := sideDB.BeginTx(ctx, nil)
+				if err != nil {
 					return err
 				}
-			}
-			if err := stmt.Close(); err != nil {
-				_ = tx.Rollback()
-				return err
-			}
-			if err := tx.Commit(); err != nil {
+				defer func() { _ = tx.Rollback() }()
+				stmt, err := tx.PrepareContext(ctx, `INSERT INTO ext_entry_keys(entry_id, norm_key, match_kind) VALUES(?,?,?)`)
+				if err != nil {
+					return err
+				}
+				defer stmt.Close()
+				for _, item := range batch {
+					if _, err := stmt.ExecContext(ctx, item.entryID, item.normKey, openMetaFileKey); err != nil {
+						return err
+					}
+				}
+				if err := stmt.Close(); err != nil {
+					return err
+				}
+				return tx.Commit()
+			}(); err != nil {
 				return err
 			}
 		}
@@ -543,7 +551,7 @@ func buildSidecarFromKomgaSQLiteV1(
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	seriesList, err := queryKomgaSeries(ctx, tx, info, "", false, false)
 	if err != nil {
 		return 0, err
@@ -671,35 +679,39 @@ func buildSidecarFromGalleryV1(
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
-		rows, err := upDB.QueryContext(ctx, `
+		batch, err := func() ([]sidecarRow, error) {
+			rows, err := upDB.QueryContext(ctx, `
 SELECT gid, COALESCE(title,''), COALESCE(title_jpn,''), COALESCE(thumb,''), COALESCE(category,'')
 FROM gallery
 WHERE gid > ?
 ORDER BY gid ASC
 LIMIT ?`, lastGID, sidecarBatchSize)
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			batch := make([]sidecarRow, 0, sidecarBatchSize)
+			for rows.Next() {
+				var gid int64
+				var r sidecarRow
+				if err := rows.Scan(&gid, &r.title, &r.titleAlt, &r.coverURL, &r.category); err != nil {
+					return nil, err
+				}
+				lastGID = gid
+				r.entryID = strconv.FormatInt(gid, 10)
+				if IsGalleryCategoryNSFW(r.category) {
+					r.isNSFW = 1
+				}
+				batch = append(batch, r)
+			}
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+			return batch, nil
+		}()
 		if err != nil {
 			return total, err
 		}
-		batch := make([]sidecarRow, 0, sidecarBatchSize)
-		for rows.Next() {
-			var gid int64
-			var r sidecarRow
-			if err := rows.Scan(&gid, &r.title, &r.titleAlt, &r.coverURL, &r.category); err != nil {
-				rows.Close()
-				return total, err
-			}
-			lastGID = gid
-			r.entryID = strconv.FormatInt(gid, 10)
-			if IsGalleryCategoryNSFW(r.category) {
-				r.isNSFW = 1
-			}
-			batch = append(batch, r)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return total, err
-		}
-		rows.Close()
 		if len(batch) == 0 {
 			break
 		}
@@ -722,7 +734,7 @@ func insertSidecarBatch(ctx context.Context, sideDB *sql.DB, batch []sidecarRow)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	entryStmt, err := tx.PrepareContext(ctx, `
 INSERT INTO ext_entries(entry_id, norm_title, norm_alt, raw_title, thumb_sha1, category, is_nsfw)
@@ -1383,19 +1395,18 @@ LIMIT ?`, normQ, normQ, exactLimit)
 	if err != nil {
 		return nil, false, err
 	}
+	defer exactRows.Close()
 	rowCount := 0
 	for exactRows.Next() {
 		var eid, rawTitle, sha1, cat, nt, na string
 		var nsfw int
 		if err := exactRows.Scan(&eid, &rawTitle, &sha1, &cat, &nsfw, &nt, &na); err != nil {
-			exactRows.Close()
 			return nil, false, err
 		}
 		rowCount++
 		s.addRecallCandidate(eid, rawTitle, sha1, cat, nsfw, nt, na, "exact", false, normQ, plan, recalled, candidates)
 	}
 	if err := exactRows.Err(); err != nil {
-		exactRows.Close()
 		return nil, false, err
 	}
 	exactRows.Close()
@@ -1495,12 +1506,12 @@ LIMIT ?`, matchExpr, recallBudget)
 		if err != nil {
 			return 0, err
 		}
+		defer ftsRows.Close()
 		highScoreHits := 0
 		for ftsRows.Next() {
 			var eid, rawTitle, sha1, cat, nt, na string
 			var nsfw int
 			if err := ftsRows.Scan(&eid, &rawTitle, &sha1, &cat, &nsfw, &nt, &na); err != nil {
-				ftsRows.Close()
 				return highScoreHits, err
 			}
 			_, already := recalled[eid]
@@ -1512,9 +1523,7 @@ LIMIT ?`, matchExpr, recallBudget)
 				highScoreHits++
 			}
 		}
-		err = ftsRows.Err()
-		ftsRows.Close()
-		return highScoreHits, err
+		return highScoreHits, ftsRows.Err()
 	}
 
 	phraseHighHits := 0
@@ -1875,6 +1884,7 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	type loadedGalleryRow struct {
 		g             galleryMatch
 		id            string
@@ -1900,7 +1910,6 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 		var item loadedGalleryRow
 		var expunged, removed, replaced int
 		if err := rows.Scan(&item.g.gid, &item.title, &item.titleJPN, &expunged, &removed, &replaced, &item.g.rootGID, &item.g.rating, &item.g.hasCover); err != nil {
-			rows.Close()
 			return err
 		}
 		g := &item.g
@@ -2007,12 +2016,12 @@ GROUP BY gt.gid`, string(tagBatch))
 			if qErr != nil {
 				return qErr
 			}
+			defer tagRows.Close()
 			for tagRows.Next() {
 				var gid int64
 				var hasAnthTag, artistCnt int
 				var creatorTagsRaw string
 				if sErr := tagRows.Scan(&gid, &hasAnthTag, &artistCnt, &creatorTagsRaw); sErr != nil {
-					tagRows.Close()
 					return sErr
 				}
 				if hasAnthTag != 0 || artistCnt >= 4 {
@@ -2025,10 +2034,9 @@ GROUP BY gt.gid`, string(tagBatch))
 				}
 			}
 			if rErr := tagRows.Err(); rErr != nil {
-				tagRows.Close()
 				return rErr
 			}
-			tagRows.Close()
+			_ = tagRows.Close()
 		}
 	}
 
@@ -2430,7 +2438,7 @@ func komgaSeriesToEntry(sourceID string, ks *KomgaSeriesEntry) *Entry {
 	links := make([]OpenLink, 0, len(ks.Links))
 	for _, l := range ks.Links {
 		if strings.TrimSpace(l.URL) != "" {
-			links = append(links, OpenLink{Label: l.Label, URL: l.URL})
+			links = append(links, OpenLink(l))
 		}
 	}
 

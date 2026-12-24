@@ -346,6 +346,7 @@ LEFT JOIN book_read_progress_tombstones d ON d.book_id=t.id AND d.user_id=?`,
 		if err != nil {
 			return err
 		}
+		defer rows.Close()
 		type target struct {
 			id, series       string
 			updated, deleted sql.NullString
@@ -355,7 +356,6 @@ LEFT JOIN book_read_progress_tombstones d ON d.book_id=t.id AND d.user_id=?`,
 		for rows.Next() {
 			var t target
 			if err := rows.Scan(&t.id, &t.series, &t.updated, &t.completed, &t.deleted); err != nil {
-				rows.Close()
 				return err
 			}
 			if t.id == book.ID {

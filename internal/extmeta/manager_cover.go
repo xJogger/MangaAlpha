@@ -254,7 +254,7 @@ func (m *Manager) EntryCover(ctx context.Context, sourceID, entryID string) ([]b
 	if err != nil {
 		return nil, "", err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	switch sidecar.Schema() {
 	case SchemaKomgaSQLiteV1:
 		info, err := DetectKomgaSchema(ctx, tx)

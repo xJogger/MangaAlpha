@@ -188,7 +188,7 @@ func TestGetOrLoadKeepsBytesAfterBusyCacheWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	manager, err := New(store, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -463,7 +463,7 @@ func TestGetFreshNonBlockingUnderSQLiteLockAndThrottledFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lockTx.Rollback()
+	defer func() { _ = lockTx.Rollback() }()
 
 	// With a short deadline while SQLite holds an exclusive write lock, a disk hit MUST
 	// return (data, true, nil) immediately without waiting for SQLite or timing out.

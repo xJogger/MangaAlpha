@@ -94,10 +94,16 @@ func TestDownloadAndDecompressNilClientUsesStreamingSafeClientAndIdleWatchdog(t 
 	if defaultClient.Timeout != 0 {
 		t.Fatalf("default download client Timeout = %v, want 0", defaultClient.Timeout)
 	}
-	if _, err := defaultClient.Get("http://127.0.0.1/forbidden.sqlite"); !errors.Is(err, ErrSSRFBlocked) {
+	if resp, err := defaultClient.Get("http://127.0.0.1/forbidden.sqlite"); !errors.Is(err, ErrSSRFBlocked) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
 		t.Fatalf("expected ErrSSRFBlocked for loopback on default download client, got %v", err)
 	}
-	if _, err := defaultClient.Get("http://0177.0.0.1/forbidden.sqlite"); !errors.Is(err, ErrSSRFBlocked) {
+	if resp, err := defaultClient.Get("http://0177.0.0.1/forbidden.sqlite"); !errors.Is(err, ErrSSRFBlocked) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
 		t.Fatalf("expected ErrSSRFBlocked for non-canonical IPv4 on default download client, got %v", err)
 	}
 

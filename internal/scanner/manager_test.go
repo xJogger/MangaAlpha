@@ -213,7 +213,9 @@ INSERT INTO books(
 		t.Fatalf("old book changed before commit: %+v, %v", book, err)
 	}
 
-	manager.discardStaging(item)
+	if err := manager.discardStaging(item); err != nil {
+		t.Fatalf("discardStaging: %v", err)
+	}
 	if _, err := store.SeriesByID(ctx, oldSeriesID); err != nil {
 		t.Fatalf("discard removed old series: %v", err)
 	}

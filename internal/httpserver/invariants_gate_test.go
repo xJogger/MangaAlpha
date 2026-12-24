@@ -2223,9 +2223,9 @@ func parseOverviewRoutingTableSections(overviewText string) (map[string]string, 
 		for _, m := range matches {
 			major1, _ := strconv.Atoi(m[1])
 			minor1, _ := strconv.Atoi(m[2])
-			major2, minor2 := major1, minor1
+			minor2 := minor1
 			if m[3] != "" {
-				major2, _ = strconv.Atoi(m[3])
+				major2, _ := strconv.Atoi(m[3])
 				minor2, _ = strconv.Atoi(m[4])
 				if major1 != major2 || minor2 < minor1 {
 					errs = append(errs, fmt.Sprintf("docs/INVARIANTS.md:%d invalid section range §%s.%s ~ §%s.%s for %s", idx+1, m[1], m[2], m[3], m[4], shardName))
@@ -6551,7 +6551,6 @@ func verifyPassSeals(repoRoot string) passSealVerifyResult {
 		}
 
 		if actualSHA != e.ProdSHA256 || actualCount != e.FileCount {
-			entryOK = false
 			addErr("STALE_SEAL", item.target, item.shard,
 				fmt.Sprintf("%s (target=%s, recorded=%s[%d], actual=%s[%d])",
 					stalePassSealGuidance, item.target, e.ProdSHA256[:12], e.FileCount, actualSHA[:12], actualCount))

@@ -284,6 +284,7 @@ func (m *Manager) CancelLibrary(ctx context.Context, libraryID string) {
 	if err != nil {
 		return
 	}
+	defer rows.Close()
 	var ids []string
 	for rows.Next() {
 		var id string
@@ -291,7 +292,8 @@ func (m *Manager) CancelLibrary(ctx context.Context, libraryID string) {
 			ids = append(ids, id)
 		}
 	}
-	rows.Close()
+	_ = rows.Err()
+	_ = rows.Close()
 	for _, id := range ids {
 		_ = m.Cancel(ctx, id)
 	}

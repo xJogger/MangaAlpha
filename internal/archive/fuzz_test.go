@@ -628,7 +628,7 @@ func TestArchiveSignedOffsetOverflowGuards(t *testing.T) {
 	binary.LittleEndian.PutUint64(z64Rec[4:12], 44)
 	binary.LittleEndian.PutUint64(z64Rec[32:40], 1)
 	binary.LittleEndian.PutUint64(z64Rec[40:48], 32)
-	binary.LittleEndian.PutUint64(z64Rec[48:56], uint64(^uint64(0)>>1))
+	binary.LittleEndian.PutUint64(z64Rec[48:56], ^uint64(0)>>1)
 	crafted.Write(z64Rec[:])
 	var z64Loc [20]byte
 	binary.LittleEndian.PutUint32(z64Loc[0:4], 0x07064b50)

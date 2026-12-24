@@ -78,8 +78,8 @@ func TestBangumiTrackerOAuthExchangeRefreshAnd401Retry(t *testing.T) {
 					return
 				}
 				lastRefreshRedirect = r.FormValue("redirect_uri")
-				activeAccessToken = "oauth_tok_v" + string(rune('1'+n))
-				activeRefreshToken = "oauth_ref_v" + string(rune('1'+n))
+				activeAccessToken = "oauth_tok_v" + string('1'+n)
+				activeRefreshToken = "oauth_ref_v" + string('1'+n)
 				resp := map[string]any{
 					"access_token":  activeAccessToken,
 					"refresh_token": activeRefreshToken,

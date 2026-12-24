@@ -149,28 +149,27 @@ func (s *Store) ArchivePasswordCandidatesForBook(ctx context.Context, books ...B
 		for i, id := range bookIDs {
 			args[i] = id
 		}
-		rows, err := s.db.QueryContext(ctx, `
+		rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT p.id, p.password
 FROM archive_password_bindings b
 JOIN archive_passwords p ON p.id=b.password_id
-WHERE b.book_id IN `+Placeholders(len(bookIDs))+`
-ORDER BY b.updated_at DESC`, args...)
+WHERE b.book_id IN (?...)
+ORDER BY b.updated_at DESC`, len(bookIDs)), args...)
 		if err != nil {
 			return nil, err
 		}
+		defer rows.Close()
 		for rows.Next() {
 			var id, pw string
 			if err := rows.Scan(&id, &pw); err != nil {
-				rows.Close()
 				return nil, err
 			}
 			add(id, pw, "direct")
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
 			return nil, err
 		}
-		rows.Close()
+		_ = rows.Close()
 	}
 
 	nonDirectCount := 0
@@ -187,19 +186,19 @@ ORDER BY b.updated_at DESC`, args...)
 		for i, id := range seriesIDs {
 			args[i] = id
 		}
-		rows, err := s.db.QueryContext(ctx, `
+		rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT p.id, p.password
 FROM archive_password_bindings b
 JOIN archive_passwords p ON p.id=b.password_id
-WHERE b.series_id IN `+Placeholders(len(seriesIDs))+`
-ORDER BY b.updated_at DESC`, args...)
+WHERE b.series_id IN (?...)
+ORDER BY b.updated_at DESC`, len(seriesIDs)), args...)
 		if err != nil {
 			return nil, err
 		}
+		defer rows.Close()
 		for rows.Next() && nonDirectCount < maxArchiveFolderRetryCandidates {
 			var id, pw string
 			if err := rows.Scan(&id, &pw); err != nil {
-				rows.Close()
 				return nil, err
 			}
 			if !seenPass[pw] {
@@ -208,10 +207,9 @@ ORDER BY b.updated_at DESC`, args...)
 			}
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
 			return nil, err
 		}
-		rows.Close()
+		_ = rows.Close()
 	}
 
 	// 3. Same folder (library_id, parent_cid) bindings — covers One-Shot directories and physical folders
@@ -226,31 +224,31 @@ ORDER BY b.updated_at DESC`, args...)
 			continue
 		}
 		seenFolders[fk] = true
-		rows, err := s.db.QueryContext(ctx, `
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, `
 SELECT p.id, p.password
 FROM archive_password_bindings b
 JOIN archive_passwords p ON p.id=b.password_id
 WHERE b.library_id=? AND b.parent_cid=?
 ORDER BY b.updated_at DESC`, fk.libID, fk.parentCID)
-		if err != nil {
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() && nonDirectCount < maxArchiveFolderRetryCandidates {
+				var id, pw string
+				if err := rows.Scan(&id, &pw); err != nil {
+					return err
+				}
+				if !seenPass[pw] {
+					add(id, pw, "folder")
+					nonDirectCount++
+				}
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		for rows.Next() && nonDirectCount < maxArchiveFolderRetryCandidates {
-			var id, pw string
-			if err := rows.Scan(&id, &pw); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if !seenPass[pw] {
-				add(id, pw, "folder")
-				nonDirectCount++
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
 	}
 
 	return out, nil
@@ -265,13 +263,13 @@ ORDER BY updated_at DESC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	groups := make([]ArchivePasswordGroup, 0)
 	byID := make(map[string]int)
 	for rows.Next() {
 		var g ArchivePasswordGroup
 		var created, updated string
 		if err := rows.Scan(&g.ID, &g.Password, &created, &updated); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		g.CreatedAt = parseTime(created)
@@ -281,10 +279,9 @@ ORDER BY updated_at DESC, id ASC`)
 		groups = append(groups, g)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, err
 	}
-	rows.Close()
+	_ = rows.Close()
 	if len(groups) == 0 {
 		return groups, nil
 	}
@@ -346,32 +343,31 @@ func (s *Store) expandUnionRelatedBookIDsTx(ctx context.Context, tx *sql.Tx, boo
 			args[i] = id
 			args[len(chunk)+i] = id
 		}
-		ph := Placeholders(len(chunk))
-		rows, err := tx.QueryContext(ctx, `
+		if err := func() error {
+			rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT union_book_id, source_book_id
 FROM union_book_sources
-WHERE union_book_id IN `+ph+` OR source_book_id IN `+ph, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var uID, sID string
-			if err := rows.Scan(&uID, &sID); err != nil {
-				rows.Close()
-				return nil, err
+WHERE union_book_id IN (?...) OR source_book_id IN (?...)`, len(chunk), len(chunk)), args...)
+			if err != nil {
+				return err
 			}
-			for _, id := range []string{uID, sID} {
-				if id != "" && !seen[id] {
-					seen[id] = true
-					out = append(out, id)
+			defer rows.Close()
+			for rows.Next() {
+				var uID, sID string
+				if err := rows.Scan(&uID, &sID); err != nil {
+					return err
+				}
+				for _, id := range []string{uID, sID} {
+					if id != "" && !seen[id] {
+						seen[id] = true
+						out = append(out, id)
+					}
 				}
 			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		rows.Close()
 	}
 	return out, nil
 }
@@ -382,7 +378,7 @@ func deleteZipIndexesTx(ctx context.Context, tx *sql.Tx, bookIDs []string) error
 		for i, id := range chunk {
 			args[i] = id
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM zip_indexes WHERE book_id IN `+Placeholders(len(chunk)), args...); err != nil {
+		if _, err := tx.ExecContext(ctx, ExpandInPlaceholders(`DELETE FROM zip_indexes WHERE book_id IN (?...)`, len(chunk)), args...); err != nil {
 			return err
 		}
 	}
@@ -407,20 +403,19 @@ func (s *Store) DeleteArchivePassword(ctx context.Context, passwordID string) ([
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	var bookIDs []string
 	for rows.Next() {
 		var bid string
 		if err := rows.Scan(&bid); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		bookIDs = append(bookIDs, bid)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, err
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	res, err := tx.ExecContext(ctx, `DELETE FROM archive_passwords WHERE id=?`, passwordID)
 	if err != nil {
@@ -470,7 +465,7 @@ func (s *Store) DeleteArchivePasswordBinding(ctx context.Context, bookID string)
 		for i, id := range chunk {
 			args[i] = id
 		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM archive_password_bindings WHERE book_id IN `+Placeholders(len(chunk)), args...)
+		res, err := tx.ExecContext(ctx, ExpandInPlaceholders(`DELETE FROM archive_password_bindings WHERE book_id IN (?...)`, len(chunk)), args...)
 		if err != nil {
 			return nil, err
 		}
@@ -513,20 +508,19 @@ func (s *Store) ClearAllArchivePasswords(ctx context.Context) ([]string, error) 
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	var bookIDs []string
 	for rows.Next() {
 		var bid string
 		if err := rows.Scan(&bid); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		bookIDs = append(bookIDs, bid)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, err
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM archive_password_bindings`); err != nil {
 		return nil, err

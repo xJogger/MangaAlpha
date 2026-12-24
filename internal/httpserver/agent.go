@@ -432,6 +432,7 @@ LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE b.series_id=?
 ORDER BY b.number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, series.ID)
 	if qErr == nil {
+		defer bRows.Close()
 		for bRows.Next() {
 			var id, shortID, name string
 			var sz int64
@@ -447,7 +448,8 @@ ORDER BY b.number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, series.ID)
 				})
 			}
 		}
-		bRows.Close()
+		_ = bRows.Err()
+		_ = bRows.Close()
 	}
 	if books == nil {
 		books = []map[string]any{}

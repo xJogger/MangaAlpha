@@ -303,7 +303,7 @@ func (s *Server) uploadMetadataTagDictionary(w http.ResponseWriter, r *http.Requ
 		}
 		return
 	}
-	defer r.MultipartForm.RemoveAll()
+	defer func() { _ = r.MultipartForm.RemoveAll() }()
 	uploads := r.MultipartForm.File["file"]
 	if len(uploads) != 1 || len(r.MultipartForm.File) != 1 {
 		s.metadataError(w, extmeta.ErrInvalidConfig)

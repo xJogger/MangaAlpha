@@ -415,6 +415,9 @@ VALUES(?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)`,
 		}
 		colMembers = append(colMembers, sid)
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Equal(colMembers, []string{legacyUnionDirID, legacyUnionOSID}) {
 		t.Fatalf("collection memberships lost or mutated: got %v, want [%s %s]", colMembers, legacyUnionDirID, legacyUnionOSID)
 	}

@@ -406,6 +406,7 @@ func (m *Manager) CancelLibrary(ctx context.Context, libraryID string) {
 	if err != nil {
 		return
 	}
+	defer rows.Close()
 	var ids []string
 	for rows.Next() {
 		var id string
@@ -413,7 +414,8 @@ func (m *Manager) CancelLibrary(ctx context.Context, libraryID string) {
 			ids = append(ids, id)
 		}
 	}
-	rows.Close()
+	_ = rows.Err()
+	_ = rows.Close()
 	for _, id := range ids {
 		_ = m.Cancel(ctx, id)
 	}
@@ -1127,12 +1129,11 @@ func (m *Manager) writeTx(ctx context.Context, write func(*sql.Tx) error) error 
 
 func (m *Manager) discardStaging(item job) error {
 	return m.writeTx(context.Background(), func(tx *sql.Tx) error {
-		for _, table := range []string{"scan_books_staging", "scan_series_staging"} {
-			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE run_id=?`, item.runID); err != nil {
-				return err
-			}
+		if _, err := tx.Exec(`DELETE FROM scan_books_staging WHERE run_id=?`, item.runID); err != nil {
+			return err
 		}
-		return nil
+		_, err := tx.Exec(`DELETE FROM scan_series_staging WHERE run_id=?`, item.runID)
+		return err
 	})
 }
 

@@ -153,9 +153,8 @@ func writeCBZ(w io.Writer, pages [][]byte, rng *rand.Rand) error {
 			Name: fmt.Sprintf("%03d.jpg", i+1), Method: zip.Store,
 			CRC32:            crc32.ChecksumIEEE(page),
 			CompressedSize64: uint64(len(page)), UncompressedSize64: uint64(len(page)),
-			ReaderVersion: 20, CreatorVersion: 20,
+			ReaderVersion: 20, CreatorVersion: 20, Modified: fixtureTime,
 		}
-		head.SetModTime(fixtureTime)
 		payload := page
 		if rng != nil {
 			head.Flags = 1

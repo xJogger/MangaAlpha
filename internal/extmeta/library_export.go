@@ -228,6 +228,7 @@ func (m *Manager) exportLibraryToSQLiteLocked(
 		if err != nil {
 			return err
 		}
+		//nolint:sqlclosecheck // closed by commitBatch/rollbackBatch + defer rollbackBatch
 		entryStmt, err = tx.PrepareContext(ctx, `
 INSERT INTO entries(
   id, orig_name, title, title_alt, title_sort, alt_titles_json,
@@ -239,6 +240,7 @@ INSERT INTO entries(
 		if err != nil {
 			return err
 		}
+		//nolint:sqlclosecheck // closed by commitBatch/rollbackBatch + defer rollbackBatch
 		bookStmt, err = tx.PrepareContext(ctx, `
 INSERT INTO books(
   series_entry_id, book_key, file_name, number, number_sort,
@@ -249,6 +251,7 @@ INSERT INTO books(
 			return err
 		}
 		if opts.IncludeReadingProgress {
+			//nolint:sqlclosecheck // closed by commitBatch/rollbackBatch + defer rollbackBatch
 			progStmt, err = tx.PrepareContext(ctx, `
 INSERT INTO book_progress(
   entry_id, book_key, book_name, book_number, page, completed, updated_at
@@ -301,8 +304,8 @@ INSERT INTO book_progress(
 		}
 	}
 
+	defer rollbackBatch()
 	if err := beginBatch(); err != nil {
-		rollbackBatch()
 		return LibraryExportStats{}, err
 	}
 
@@ -1313,6 +1316,7 @@ ORDER BY (source_id = 'manual') DESC, rank_order ASC, source_id ASC`, seriesID)
 			out = append(out, c)
 		}
 	}
+	_ = rows.Err()
 	return out
 }
 
@@ -1333,6 +1337,7 @@ ORDER BY (source_id = 'manual') DESC, rank_order ASC, source_id ASC`, bookID)
 			out = append(out, c)
 		}
 	}
+	_ = rows.Err()
 	return out
 }
 

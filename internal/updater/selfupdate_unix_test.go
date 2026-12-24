@@ -77,7 +77,7 @@ func TestApplyUnixPlan_SymlinkCurrentRelativeAndAbsolute(t *testing.T) {
 				t.Fatal(err)
 			}
 			currentLink := filepath.Join(base, "current")
-			origTarget := filepath.Join("releases", "v3.4.0")
+			var origTarget string
 			if absStyle {
 				origTarget = oldRelDir
 			} else {

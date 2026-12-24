@@ -2829,7 +2829,7 @@ func TestKoboDeleteEntitlementAntiZombieRestoreAndCatalogRevision(t *testing.T) 
 	// 5. Anti-zombie checks:
 	//    (a) Change device conversion profile (ProfileHash change) -> dismissed items must NOT resurrect!
 	f.jsonRequest("PATCH", "/admin/api/me/kobo/devices/"+devAID, owner, map[string]any{"gamma": 1.4}, 200)
-	profileEntriesA, tokA := syncAll(devAPath, tokA)
+	profileEntriesA, _ := syncAll(devAPath, tokA)
 	for _, e := range profileEntriesA {
 		if e.NewEntitlement != nil && (e.NewEntitlement.BookEntitlement.ID == alias1A || e.NewEntitlement.BookEntitlement.ID == aliasUpload) {
 			t.Fatalf("dismissed item resurrected after ProfileHash change: %+v", e.NewEntitlement.BookEntitlement)

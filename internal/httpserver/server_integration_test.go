@@ -489,6 +489,7 @@ INSERT INTO books(
 		},
 		"fullTextSearch": "One",
 	})
+	defer response.Body.Close()
 	decodeResponseJSON(t, response, &structuredSeriesPage)
 	if structuredSeriesPage["totalElements"].(float64) != 1 {
 		t.Fatalf("structured series search failed: %#v", structuredSeriesPage)
@@ -628,6 +629,7 @@ INSERT INTO books(
 	hideResp := requestJSONWithClient(t, sessionClient, http.MethodPut, server.URL+"/admin/api/libraries/"+libraryID, map[string]any{
 		"enabled": false,
 	})
+	defer hideResp.Body.Close()
 	var hiddenLibDTO database.Library
 	decodeResponseJSON(t, hideResp, &hiddenLibDTO)
 	if hiddenLibDTO.Enabled || hiddenLibDTO.Name != "Comics" || hiddenLibDTO.SeriesCount != 2 || hiddenLibDTO.BookCount != 3 {
@@ -714,6 +716,7 @@ INSERT INTO books(
 	unhideResp := requestJSONWithClient(t, sessionClient, http.MethodPut, server.URL+"/admin/api/libraries/"+libraryID, map[string]any{
 		"enabled": true,
 	})
+	defer unhideResp.Body.Close()
 	decodeResponseJSON(t, unhideResp, &hiddenLibDTO)
 	if !hiddenLibDTO.Enabled {
 		t.Fatal("library should be visible again after unhide")

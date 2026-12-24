@@ -35,10 +35,10 @@ func TestIsBusyError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	other, err := db.BeginTx(ctx, nil)
 	if err == nil {
-		other.Rollback()
+		_ = other.Rollback()
 		t.Fatal("two simultaneous SQLite transactions acquired the write lock")
 	}
 	if !IsBusyError(fmt.Errorf("begin transaction: %w", err)) {
@@ -153,7 +153,7 @@ func TestBookReadProgressRetriesWALWriterContention(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer writer.Rollback()
+		defer func() { _ = writer.Rollback() }()
 
 		result := make(chan error, 2)
 		page := 2
@@ -195,7 +195,7 @@ func TestBookProgressRetryRollsBackOrder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer writer.Rollback()
+		defer func() { _ = writer.Rollback() }()
 		unexpected, busy := store.db.BeginTx(ctx, nil)
 		if !IsBusyError(busy) {
 			if unexpected != nil {
@@ -287,11 +287,16 @@ func TestCanceledSQLiteQueriesReleaseWALSnapshot(t *testing.T) {
 					var value string
 					queryErr = conn.QueryRowContext(queryCtx, query, name).Scan(&value)
 				} else {
-					var rows *sql.Rows
-					rows, queryErr = conn.QueryContext(queryCtx, query, name)
-					if rows != nil {
-						_ = rows.Close()
-					}
+					queryErr = func() error {
+						rows, err := conn.QueryContext(queryCtx, query, name)
+						if rows != nil {
+							defer rows.Close()
+							if err == nil {
+								err = rows.Err()
+							}
+						}
+						return err
+					}()
 				}
 				if !errors.Is(queryErr, context.Canceled) {
 					t.Fatalf("query returned %v, want cancellation", queryErr)
@@ -402,7 +407,7 @@ func TestRecordBookDownloadOptionalCoalescingUnderWriteLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lockTx.Rollback()
+	defer func() { _ = lockTx.Rollback() }()
 
 	optCtx := WithOptionalCacheWrites(ctx, nil)
 	book := Book{ID: "bk", SeriesID: "ser"}

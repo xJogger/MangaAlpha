@@ -1725,6 +1725,9 @@ func TestUnionWritebackCollectionReadListUserLibraryIsolationAndDeterministicOrd
 			ids = append(ids, id)
 			pos = append(pos, p)
 		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
 		return ids, pos
 	}
 	queryRLPositions := func(rlID string) ([]string, []int) {
@@ -1745,6 +1748,9 @@ func TestUnionWritebackCollectionReadListUserLibraryIsolationAndDeterministicOrd
 			}
 			ids = append(ids, id)
 			pos = append(pos, p)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		return ids, pos
 	}
@@ -2777,6 +2783,9 @@ func TestUnionWritebackKoboDismissedOwnerLibraryPermissionThreeBranches(t *testi
 				t.Fatal(err)
 			}
 			out = append(out, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		return out
 	}

@@ -549,7 +549,7 @@ func (w *linuxWatcher) addWatchRecursive(startAbs, startRel string, isRoot bool)
 			first = false
 			continue
 		}
-		key := devIno{dev: uint64(st.Dev), ino: uint64(st.Ino)}
+		key := devIno{dev: uint64(st.Dev), ino: uint64(st.Ino)} //nolint:unconvert // Stat_t.Dev is uint32 on linux/mips
 		if _, seen := visited[key]; seen {
 			first = false
 			continue

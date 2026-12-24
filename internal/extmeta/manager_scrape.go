@@ -533,6 +533,7 @@ func (m *Manager) ScrapeRuns() []ScrapeRun {
 		}
 		out = append(out, m.mergeScrapeProgress(run))
 	}
+	_ = rows.Err()
 	return out
 }
 
@@ -1606,17 +1607,16 @@ ORDER BY b.number_sort ASC, b.name COLLATE NOCASE ASC, b.id ASC`, seriesID)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	var locals []localBookCandidate
 	for rows.Next() {
 		var item localBookCandidate
 		if scanErr := rows.Scan(&item.ID, &item.Name, &item.FileID, &item.NumberSort, &item.MetadataNumber); scanErr != nil {
-			rows.Close()
 			return nil, scanErr
 		}
 		locals = append(locals, item)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, err
 	}
 	rows.Close()

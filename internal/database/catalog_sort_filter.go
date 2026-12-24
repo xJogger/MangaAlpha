@@ -37,11 +37,11 @@ func (s *Store) queryAgeRatings(ctx context.Context, libraryIDs []string) ([]str
 	if empty {
 		return []string{}, nil
 	}
-	query := `
+	query := ExpandInPlaceholders(`
 SELECT DISTINCT sm.age_rating
 FROM series_metadata sm
 JOIN series s ON s.id=sm.series_id
-WHERE sm.age_rating IS NOT NULL AND TRIM(CAST(sm.age_rating AS TEXT))<>'' AND s.library_id IN ` + Placeholders(len(libs))
+WHERE sm.age_rating IS NOT NULL AND TRIM(CAST(sm.age_rating AS TEXT))<>'' AND s.library_id IN (?...)`, len(libs))
 	if !s.ShowNSFW(ctx) {
 		query += ` AND sm.is_nsfw=0`
 	}
@@ -91,7 +91,7 @@ func (s *Store) DeleteClientSettings(ctx context.Context, keys []string) error {
 				args = append(args, k)
 			}
 			if _, err := tx.ExecContext(ctx,
-				`DELETE FROM client_settings WHERE user_id=? AND key IN `+Placeholders(len(chunk)),
+				ExpandInPlaceholders(`DELETE FROM client_settings WHERE user_id=? AND key IN (?...)`, len(chunk)),
 				args...,
 			); err != nil {
 				return err

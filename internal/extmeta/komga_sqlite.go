@@ -451,10 +451,10 @@ func loadKomgaSeriesSubtables(
 		if err != nil {
 			return err
 		}
+		defer rows.Close()
 		for rows.Next() {
 			var sid, label, rawURL string
 			if err := rows.Scan(&sid, &label, &rawURL); err != nil {
-				rows.Close()
 				return err
 			}
 			if idx, ok := indexByID[strings.TrimSpace(sid)]; ok {
@@ -485,10 +485,10 @@ func loadKomgaSeriesSubtables(
 		if err != nil {
 			return err
 		}
+		defer rows.Close()
 		for rows.Next() {
 			var sid, label, title string
 			if err := rows.Scan(&sid, &label, &title); err != nil {
-				rows.Close()
 				return err
 			}
 			if idx, ok := indexByID[strings.TrimSpace(sid)]; ok {
@@ -530,10 +530,10 @@ func loadKomgaSeriesSubtables(
 		if err != nil {
 			return err
 		}
+		defer rows.Close()
 		for rows.Next() {
 			var tid, sid string
 			if err := rows.Scan(&tid, &sid); err != nil {
-				rows.Close()
 				return err
 			}
 			if idx, ok := indexByID[strings.TrimSpace(sid)]; ok && strings.TrimSpace(tid) != "" {
@@ -671,10 +671,10 @@ WHERE 1=1`,
 		if err != nil {
 			return err
 		}
+		defer arows.Close()
 		for arows.Next() {
 			var bid, name, role string
 			if err := arows.Scan(&bid, &name, &role); err != nil {
-				arows.Close()
 				return err
 			}
 			if loc, ok := locByBookID[strings.TrimSpace(bid)]; ok {
@@ -701,10 +701,10 @@ WHERE 1=1`,
 		if err != nil {
 			return err
 		}
+		defer trows.Close()
 		for trows.Next() {
 			var bid, tag string
 			if err := trows.Scan(&bid, &tag); err != nil {
-				trows.Close()
 				return err
 			}
 			if loc, ok := locByBookID[strings.TrimSpace(bid)]; ok {
@@ -726,10 +726,10 @@ WHERE 1=1`,
 		if err != nil {
 			return err
 		}
+		defer lrows.Close()
 		for lrows.Next() {
 			var bid, label, rawURL string
 			if err := lrows.Scan(&bid, &label, &rawURL); err != nil {
-				lrows.Close()
 				return err
 			}
 			if loc, ok := locByBookID[strings.TrimSpace(bid)]; ok {
@@ -763,10 +763,10 @@ WHERE 1=1`,
 		if err != nil {
 			return err
 		}
+		defer trows.Close()
 		for trows.Next() {
 			var tid, bid string
 			if err := trows.Scan(&tid, &bid); err != nil {
-				trows.Close()
 				return err
 			}
 			if loc, ok := locByBookID[strings.TrimSpace(bid)]; ok && strings.TrimSpace(tid) != "" {
@@ -892,7 +892,7 @@ func ReadKomgaThumbnailBLOB(ctx context.Context, dbPath, kind, thumbID string) (
 	if err != nil {
 		return nil, "", err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := komgaCoverRating(ctx, tx, kind, thumbID, "", ""); err != nil {
 		return nil, "", err
 	}

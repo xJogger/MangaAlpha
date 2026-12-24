@@ -262,7 +262,7 @@ func seedCatalog(ctx context.Context, store *database.Store, dir string, spec sc
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	for _, lib := range []struct{ id, name, provider, root string }{
 		{mainLibrary, "Perf main shelf", "local", "catalog/main"},
 		{secondLibrary, "Perf secondary shelf", "local", "catalog/secondary"},

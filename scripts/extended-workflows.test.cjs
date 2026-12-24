@@ -740,7 +740,9 @@ test('test.yml defines concurrency, fast-gates (with C++17 ASan/UBSan + perfbenc
 
   // fast-gates checks
   for (const required of [
-    'node scripts/ui-bundle.cjs --check && node --check internal/httpserver/static/eink/eink.js',
+    'node scripts/ui-bundle.cjs --syntax-only && node --check internal/httpserver/static/eink/eink.js',
+    'python3 scripts/verify-decisions.py',
+    'node scripts/ui-bundle.cjs --check --require-tsc',
     'node --test scripts/*.test.cjs',
     "python3 -m unittest discover -s scripts/perf -p 'test_*.py' -v",
     'scripts/heavy-verify',
@@ -750,6 +752,12 @@ test('test.yml defines concurrency, fast-gates (with C++17 ASan/UBSan + perfbenc
     'GOOS=windows GOARCH=amd64 go vet ./...',
     'CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server',
     'CGO_ENABLED=0 go build -o /tmp/perfseed ./cmd/perfseed',
+    'CGO_ENABLED=0 go build ./mobile/...',
+    'GOLANGCI_LINT_VERSION="v2.16.0"',
+    '9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758',
+    'golangci-lint" run --timeout=5m',
+    'go install golang.org/x/vuln/cmd/govulncheck@v1.1.4',
+    'govulncheck" ./...',
     'go test -count=1 ./internal/perfbench',
     '-fsanitize=address,undefined',
     'host_bubble_detector_test.cpp',
@@ -760,6 +768,16 @@ test('test.yml defines concurrency, fast-gates (with C++17 ASan/UBSan + perfbenc
   ]) {
     assert.ok(fastGates.includes(required), `fast-gates must include "${required}"`);
   }
+  assert.ok(
+    fastGates.indexOf('bash scripts/build-reader.sh') <
+      fastGates.indexOf('node scripts/ui-bundle.cjs --check --require-tsc'),
+    'fast-gates must run `ui-bundle.cjs --check --require-tsc` after `build-reader.sh`'
+  );
+  assert.ok(
+    fastGates.indexOf('bash scripts/build-reader.sh') <
+      fastGates.indexOf('node --test scripts/*.test.cjs'),
+    'fast-gates must run `scripts/*.test.cjs` (including ui-bundle-tsc.test.cjs) after `build-reader.sh`'
+  );
 
   // go-race 4 shards must partition (go list ./... \ {internal/perfbench}) completely with zero overlap,
   // and checkout full git history (fetch-depth: 0) so diff-based invariant gates resolve merge-base in CI.

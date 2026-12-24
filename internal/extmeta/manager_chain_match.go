@@ -123,7 +123,7 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 				return nil, nil, err
 			}
 			if entry != nil {
-				origin, confidence, matchTier = "mapping", 1, matchTierDirectID
+				origin, confidence = "mapping", 1
 			}
 		}
 		if entry != nil {
@@ -582,7 +582,7 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 	if err != nil {
 		return cover, aligned, nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	entry := hit.entry
 	seriesID := entry.EntryID
 	var remotes []remoteBookEntry

@@ -88,8 +88,12 @@ func checkDatabase(t *testing.T, dir string, m Manifest) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer rows.Close()
 	if rows.Next() {
 		t.Fatal("foreign key check reported violations")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
 	}
 	if err := rows.Close(); err != nil {
 		t.Fatal(err)

@@ -127,7 +127,7 @@ func (s perfPlanStmt) QueryContext(ctx context.Context, args []driver.NamedValue
 	for i, a := range args {
 		vals[i] = a.Value
 	}
-	return s.Stmt.Query(vals)
+	return s.Stmt.Query(vals) //nolint:staticcheck // SA1019: fallback for drivers implementing legacy driver.Stmt
 }
 
 func (s perfPlanStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
@@ -139,7 +139,7 @@ func (s perfPlanStmt) ExecContext(ctx context.Context, args []driver.NamedValue)
 	for i, a := range args {
 		vals[i] = a.Value
 	}
-	return s.Stmt.Exec(vals)
+	return s.Stmt.Exec(vals) //nolint:staticcheck // SA1019: fallback for drivers implementing legacy driver.Stmt
 }
 
 func perfPlanSource() string {
@@ -688,7 +688,7 @@ func perfSyncCachedUnionIndexes(ctx context.Context, store *Store, union string)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	copied, err := syncUnionZipIndexesTx(ctx, tx, union, func() error {
 		return fmt.Errorf("union unexpectedly tried to inherit an archive index")
 	})

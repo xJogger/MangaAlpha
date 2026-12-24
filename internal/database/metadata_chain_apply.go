@@ -96,21 +96,22 @@ func applyChainBooks(ctx context.Context, tx *sql.Tx, series SeriesMetadata, mat
 	if len(match.Books) == 0 && !match.Replace {
 		return nil
 	}
+	//nolint:gosec // G202: bookMetadataColumns is an internal constant column projection
 	books, err := tx.QueryContext(ctx, "SELECT "+qualifyMetadataColumns("m", bookMetadataColumns)+" FROM books b CROSS JOIN book_metadata m ON m.book_id=b.id WHERE b.series_id=?", seriesID)
 	if err != nil {
 		return err
 	}
+	defer books.Close()
 	existing := make(map[string]BookMetadata)
 	for books.Next() {
 		meta, err := scanBookMetadata(books)
 		if err != nil {
-			books.Close()
 			return err
 		}
 		existing[meta.BookID] = meta
 	}
 	err = books.Err()
-	books.Close()
+	_ = books.Close()
 	if err != nil {
 		return err
 	}

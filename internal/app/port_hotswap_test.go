@@ -56,7 +56,7 @@ func startHotSwapApp(t *testing.T, dataDir string, port int, managedBy, loopback
 	return a, errCh
 }
 
-func doBasicJSON(t *testing.T, method, url string, body any) (*http.Response, []byte) {
+func doBasicJSON(t *testing.T, method, url string, body any) (int, []byte) {
 	t.Helper()
 	var reader io.Reader
 	if body != nil {
@@ -84,7 +84,7 @@ func doBasicJSON(t *testing.T, method, url string, body any) (*http.Response, []
 	if err != nil {
 		t.Fatalf("read %s %s body: %v", method, url, err)
 	}
-	return resp, raw
+	return resp.StatusCode, raw
 }
 
 func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
@@ -105,9 +105,9 @@ func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
 	baseB := fmt.Sprintf("http://127.0.0.1:%d", portB)
 
 	// 1. Verify initial /admin/api/status and /admin/api/settings metadata.
-	stResp, stRaw := doBasicJSON(t, http.MethodGet, baseA+"/admin/api/status", nil)
-	if stResp.StatusCode != http.StatusOK {
-		t.Fatalf("initial status=%d body=%s", stResp.StatusCode, stRaw)
+	stCode, stRaw := doBasicJSON(t, http.MethodGet, baseA+"/admin/api/status", nil)
+	if stCode != http.StatusOK {
+		t.Fatalf("initial status=%d body=%s", stCode, stRaw)
 	}
 	var stBody map[string]any
 	if err := json.Unmarshal(stRaw, &stBody); err != nil {
@@ -118,9 +118,9 @@ func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
 		t.Fatalf("unexpected status port fields: %+v", stBody)
 	}
 
-	setResp, setRaw := doBasicJSON(t, http.MethodGet, baseA+"/admin/api/settings", nil)
-	if setResp.StatusCode != http.StatusOK {
-		t.Fatalf("initial settings=%d body=%s", setResp.StatusCode, setRaw)
+	setCode, setRaw := doBasicJSON(t, http.MethodGet, baseA+"/admin/api/settings", nil)
+	if setCode != http.StatusOK {
+		t.Fatalf("initial settings=%d body=%s", setCode, setRaw)
 	}
 	var setBody map[string]string
 	if err := json.Unmarshal(setRaw, &setBody); err != nil {
@@ -154,9 +154,9 @@ func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
 	}()
 
 	// 3. Hot-swap from portA -> portB via POST /admin/api/system/port.
-	swapResp, swapRaw := doBasicJSON(t, http.MethodPost, baseA+"/admin/api/system/port", map[string]int{"port": portB})
-	if swapResp.StatusCode != http.StatusOK {
-		t.Fatalf("port hot-swap status=%d body=%s", swapResp.StatusCode, swapRaw)
+	swapCode, swapRaw := doBasicJSON(t, http.MethodPost, baseA+"/admin/api/system/port", map[string]int{"port": portB})
+	if swapCode != http.StatusOK {
+		t.Fatalf("port hot-swap status=%d body=%s", swapCode, swapRaw)
 	}
 	var swapBody struct {
 		Port         int  `json:"port"`
@@ -181,9 +181,9 @@ func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
 	}
 
 	// 5. Same-port request on new port returns 200 idempotently.
-	sameResp, sameRaw := doBasicJSON(t, http.MethodPost, baseB+"/admin/api/system/port", map[string]int{"port": portB})
-	if sameResp.StatusCode != http.StatusOK {
-		t.Fatalf("same-port status=%d body=%s", sameResp.StatusCode, sameRaw)
+	sameCode, sameRaw := doBasicJSON(t, http.MethodPost, baseB+"/admin/api/system/port", map[string]int{"port": portB})
+	if sameCode != http.StatusOK {
+		t.Fatalf("same-port status=%d body=%s", sameCode, sameRaw)
 	}
 
 	// 6. Connect a NEW SSE subscriber on portB and verify it receives live events!
@@ -219,12 +219,12 @@ func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
 	}()
 
 	// Trigger a real SSE publish on portB.
-	colResp, colRaw := doBasicJSON(t, http.MethodPost, baseB+"/api/v1/collections", map[string]any{
+	colCode, colRaw := doBasicJSON(t, http.MethodPost, baseB+"/api/v1/collections", map[string]any{
 		"name":      "HotSwapSSECheck",
 		"seriesIds": []string{},
 	})
-	if colResp.StatusCode != http.StatusOK {
-		t.Fatalf("create collection on portB status=%d body=%s", colResp.StatusCode, colRaw)
+	if colCode != http.StatusOK {
+		t.Fatalf("create collection on portB status=%d body=%s", colCode, colRaw)
 	}
 	select {
 	case ev := <-eventCh:
@@ -237,7 +237,10 @@ func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
 
 	// 7. Old SSE subscriber on portA must disconnect gracefully after the drain delay (~500ms).
 	select {
-	case <-oldSSEClosed:
+	case sseErr := <-oldSSEClosed:
+		if sseErr != nil {
+			t.Logf("old SSE stream closed with: %v", sseErr)
+		}
 	case <-time.After(4 * time.Second):
 		t.Fatal("old SSE stream on portA did not close after port hot-swap")
 	}
@@ -257,9 +260,9 @@ func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
 	}
 
 	// 9. Status and /admin/api/me on portB reflect new port and errCh still hasn't fired.
-	stResp2, stRaw2 := doBasicJSON(t, http.MethodGet, baseB+"/admin/api/status", nil)
-	if stResp2.StatusCode != http.StatusOK {
-		t.Fatalf("status on portB=%d body=%s", stResp2.StatusCode, stRaw2)
+	stCode2, stRaw2 := doBasicJSON(t, http.MethodGet, baseB+"/admin/api/status", nil)
+	if stCode2 != http.StatusOK {
+		t.Fatalf("status on portB=%d body=%s", stCode2, stRaw2)
 	}
 	var stBody2 map[string]any
 	if err := json.Unmarshal(stRaw2, &stBody2); err != nil {
@@ -268,9 +271,9 @@ func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
 	if int(stBody2["port"].(float64)) != portB || stBody2["adminUrl"] != baseB {
 		t.Fatalf("unexpected status on portB: %+v", stBody2)
 	}
-	meResp, meRaw := doBasicJSON(t, http.MethodGet, baseB+"/admin/api/me", nil)
-	if meResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /admin/api/me on portB=%d body=%s", meResp.StatusCode, meRaw)
+	meCode, meRaw := doBasicJSON(t, http.MethodGet, baseB+"/admin/api/me", nil)
+	if meCode != http.StatusOK {
+		t.Fatalf("GET /admin/api/me on portB=%d body=%s", meCode, meRaw)
 	}
 	var meBody struct {
 		Clients struct {
@@ -334,24 +337,24 @@ func TestPortHotSwapPortInUseAndInvalidPort(t *testing.T) {
 	defer busyLn.Close()
 	busyPort := busyLn.Addr().(*net.TCPAddr).Port
 
-	resp, raw := doBasicJSON(t, http.MethodPost, baseA+"/admin/api/system/port", map[string]int{"port": busyPort})
-	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(raw), "PORT_IN_USE") {
-		t.Fatalf("busy port response: status=%d body=%s, want 409 PORT_IN_USE", resp.StatusCode, raw)
+	busyCode, raw := doBasicJSON(t, http.MethodPost, baseA+"/admin/api/system/port", map[string]int{"port": busyPort})
+	if busyCode != http.StatusConflict || !strings.Contains(string(raw), "PORT_IN_USE") {
+		t.Fatalf("busy port response: status=%d body=%s, want 409 PORT_IN_USE", busyCode, raw)
 	}
 	// Old port must stay completely intact and serving.
 	if a.Port() != portA {
 		t.Fatalf("app port mutated on bind failure: got %d want %d", a.Port(), portA)
 	}
-	hResp, _ := doBasicJSON(t, http.MethodGet, baseA+"/health", nil)
-	if hResp.StatusCode != http.StatusOK {
-		t.Fatalf("old port health failed after PORT_IN_USE: status=%d", hResp.StatusCode)
+	hCode, _ := doBasicJSON(t, http.MethodGet, baseA+"/health", nil)
+	if hCode != http.StatusOK {
+		t.Fatalf("old port health failed after PORT_IN_USE: status=%d", hCode)
 	}
 
 	// Out-of-range ports must return 400 INVALID_PORT.
 	for _, badPort := range []int{0, 80, 1023, 65536, -1} {
-		r, body := doBasicJSON(t, http.MethodPost, baseA+"/admin/api/system/port", map[string]int{"port": badPort})
-		if r.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "INVALID_PORT") {
-			t.Fatalf("badPort %d: status=%d body=%s, want 400 INVALID_PORT", badPort, r.StatusCode, body)
+		code, body := doBasicJSON(t, http.MethodPost, baseA+"/admin/api/system/port", map[string]int{"port": badPort})
+		if code != http.StatusBadRequest || !strings.Contains(string(body), "INVALID_PORT") {
+			t.Fatalf("badPort %d: status=%d body=%s, want 400 INVALID_PORT", badPort, code, body)
 		}
 	}
 }
@@ -378,7 +381,7 @@ func TestPortHotSwapManagedLocking(t *testing.T) {
 			a, _ := startHotSwapApp(t, t.TempDir(), portA, tc.managedByOpt, tc.loopbackToken, nil)
 			baseA := fmt.Sprintf("http://127.0.0.1:%d", portA)
 
-			doReq := func(method, path string, body any) (*http.Response, []byte) {
+			doReq := func(method, path string, body any) (int, []byte) {
 				var reader io.Reader
 				if body != nil {
 					raw, _ := json.Marshal(body)
@@ -398,12 +401,12 @@ func TestPortHotSwapManagedLocking(t *testing.T) {
 				}
 				defer resp.Body.Close()
 				raw, _ := io.ReadAll(resp.Body)
-				return resp, raw
+				return resp.StatusCode, raw
 			}
 
-			stResp, stRaw := doReq(http.MethodGet, "/admin/api/status", nil)
-			if stResp.StatusCode != http.StatusOK {
-				t.Fatalf("status=%d body=%s", stResp.StatusCode, stRaw)
+			stCode, stRaw := doReq(http.MethodGet, "/admin/api/status", nil)
+			if stCode != http.StatusOK {
+				t.Fatalf("status=%d body=%s", stCode, stRaw)
 			}
 			var st map[string]any
 			_ = json.Unmarshal(stRaw, &st)
@@ -411,9 +414,9 @@ func TestPortHotSwapManagedLocking(t *testing.T) {
 				t.Fatalf("status managed fields = (%v, %v), want (%q, false)", st["portManagedBy"], st["portEditable"], tc.wantManagedBy)
 			}
 
-			swResp, swRaw := doReq(http.MethodPost, "/admin/api/system/port", map[string]int{"port": portB})
-			if swResp.StatusCode != http.StatusConflict || !strings.Contains(string(swRaw), "PORT_MANAGED") {
-				t.Fatalf("managed port switch = %d %s, want 409 PORT_MANAGED", swResp.StatusCode, swRaw)
+			swCode, swRaw := doReq(http.MethodPost, "/admin/api/system/port", map[string]int{"port": portB})
+			if swCode != http.StatusConflict || !strings.Contains(string(swRaw), "PORT_MANAGED") {
+				t.Fatalf("managed port switch = %d %s, want 409 PORT_MANAGED", swCode, swRaw)
 			}
 			if a.Port() != portA {
 				t.Fatalf("managed app port changed to %d", a.Port())

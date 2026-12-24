@@ -263,7 +263,7 @@ INSERT INTO book_read_progress(user_id,book_id,series_id,page,completed,updated_
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer tx.Rollback()
+				defer func() { _ = tx.Rollback() }()
 				check := func(want lastRead) {
 					t.Helper()
 					var got lastRead

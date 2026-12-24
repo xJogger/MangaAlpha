@@ -220,12 +220,14 @@ func (s *Store) BuildDuplicateAuditReport(ctx context.Context, opts DuplicateExp
 	// Optional external source friendly name map (tiny metadata_sources table).
 	extSourceNames := make(map[string]string)
 	if srcRows, sErr := s.db.QueryContext(ctx, `SELECT id, name FROM metadata_sources`); sErr == nil {
+		defer srcRows.Close()
 		for srcRows.Next() {
 			var sid, sname string
 			if scanErr := srcRows.Scan(&sid, &sname); scanErr == nil && sid != "" && strings.TrimSpace(sname) != "" {
 				extSourceNames[sid] = strings.TrimSpace(sname)
 			}
 		}
+		_ = srcRows.Err()
 		_ = srcRows.Close()
 	}
 
@@ -303,48 +305,48 @@ WHERE sm.bgm_subject_id > 0
   AND COALESCE(l.provider_type, '') <> ?` + libClause + `
 ORDER BY sm.bgm_subject_id ASC, s.id ASC`
 
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return DuplicateAuditReport{}, err
-		}
-		var curID int64
-		var curSeries []string
-		flushBGM := func() {
-			if curID > 0 && len(curSeries) >= 2 {
-				keyGroups = append(keyGroups, rawKeyGroup{
-					key:       fmt.Sprintf("Bangumi #%d", curID),
-					sortOrder: 0,
-					bgmID:     curID,
-					seriesIDs: curSeries,
-				})
-				for i := 1; i < len(curSeries); i++ {
-					unionSeries(curSeries[0], curSeries[i])
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, query, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			var curID int64
+			var curSeries []string
+			flushBGM := func() {
+				if curID > 0 && len(curSeries) >= 2 {
+					keyGroups = append(keyGroups, rawKeyGroup{
+						key:       fmt.Sprintf("Bangumi #%d", curID),
+						sortOrder: 0,
+						bgmID:     curID,
+						seriesIDs: curSeries,
+					})
+					for i := 1; i < len(curSeries); i++ {
+						unionSeries(curSeries[0], curSeries[i])
+					}
 				}
 			}
-		}
-		for rows.Next() {
-			var bgmID int64
-			var sid, lid string
-			if err := rows.Scan(&bgmID, &sid, &lid); err != nil {
-				_ = rows.Close()
-				return DuplicateAuditReport{}, err
+			for rows.Next() {
+				var bgmID int64
+				var sid, lid string
+				if err := rows.Scan(&bgmID, &sid, &lid); err != nil {
+					return err
+				}
+				if _, ok := allowedLibs[lid]; !ok {
+					continue
+				}
+				if bgmID != curID {
+					flushBGM()
+					curID = bgmID
+					curSeries = nil
+				}
+				curSeries = append(curSeries, sid)
 			}
-			if _, ok := allowedLibs[lid]; !ok {
-				continue
-			}
-			if bgmID != curID {
-				flushBGM()
-				curID = bgmID
-				curSeries = nil
-			}
-			curSeries = append(curSeries, sid)
-		}
-		flushBGM()
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
+			flushBGM()
+			return rows.Err()
+		}(); err != nil {
 			return DuplicateAuditReport{}, err
 		}
-		_ = rows.Close()
 	}
 
 	// 1b. Duplicate external source (ext_source_id, ext_entry_id) pairs via idx_series_metadata_ext.
@@ -376,47 +378,47 @@ WHERE sm.ext_source_id <> ''
   AND COALESCE(l.provider_type, '') <> ?` + libClause + `
 ORDER BY sm.ext_source_id ASC, sm.ext_entry_id ASC, s.id ASC`
 
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return DuplicateAuditReport{}, err
-		}
-		var curSrc, curEntry string
-		var curSeries []string
-		flushExt := func() {
-			if curEntry != "" && len(curSeries) >= 2 {
-				label := formatExtMatchKey(curSrc, curEntry, extSourceNames)
-				keyGroups = append(keyGroups, rawKeyGroup{
-					key:       label,
-					sortOrder: 1,
-					seriesIDs: curSeries,
-				})
-				for i := 1; i < len(curSeries); i++ {
-					unionSeries(curSeries[0], curSeries[i])
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, query, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			var curSrc, curEntry string
+			var curSeries []string
+			flushExt := func() {
+				if curEntry != "" && len(curSeries) >= 2 {
+					label := formatExtMatchKey(curSrc, curEntry, extSourceNames)
+					keyGroups = append(keyGroups, rawKeyGroup{
+						key:       label,
+						sortOrder: 1,
+						seriesIDs: curSeries,
+					})
+					for i := 1; i < len(curSeries); i++ {
+						unionSeries(curSeries[0], curSeries[i])
+					}
 				}
 			}
-		}
-		for rows.Next() {
-			var srcID, entryID, sid, lid string
-			if err := rows.Scan(&srcID, &entryID, &sid, &lid); err != nil {
-				_ = rows.Close()
-				return DuplicateAuditReport{}, err
+			for rows.Next() {
+				var srcID, entryID, sid, lid string
+				if err := rows.Scan(&srcID, &entryID, &sid, &lid); err != nil {
+					return err
+				}
+				if _, ok := allowedLibs[lid]; !ok {
+					continue
+				}
+				if srcID != curSrc || entryID != curEntry {
+					flushExt()
+					curSrc, curEntry = srcID, entryID
+					curSeries = nil
+				}
+				curSeries = append(curSeries, sid)
 			}
-			if _, ok := allowedLibs[lid]; !ok {
-				continue
-			}
-			if srcID != curSrc || entryID != curEntry {
-				flushExt()
-				curSrc, curEntry = srcID, entryID
-				curSeries = nil
-			}
-			curSeries = append(curSeries, sid)
-		}
-		flushExt()
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
+			flushExt()
+			return rows.Err()
+		}(); err != nil {
 			return DuplicateAuditReport{}, err
 		}
-		_ = rows.Close()
 	}
 
 	// Collect connected components and fetch series metadata + exact byte totals in 400-ID chunks.
@@ -462,76 +464,75 @@ ORDER BY sm.ext_source_id ASC, sm.ext_entry_id ASC, s.id ASC`
 			for i, id := range chunk {
 				args[i] = id
 			}
-			ph := Placeholders(len(chunk))
 
 			// Load series info + metadata.
-			rows, err := s.db.QueryContext(ctx, `
+			if err := func() error {
+				rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT s.id, s.library_id, l.name, COALESCE(l.provider_type, ''),
        COALESCE(s.relative_path, ''), s.name, COALESCE(sm.title, ''),
        COALESCE(sm.bgm_subject_id, 0), COALESCE(sm.ext_source_id, ''), COALESCE(sm.ext_entry_id, '')
 FROM series s
 JOIN libraries l ON l.id = s.library_id
 LEFT JOIN series_metadata sm ON sm.series_id = s.id
-WHERE s.id IN `+ph, args...)
-			if err != nil {
+WHERE s.id IN (?...)`, len(chunk)), args...)
+				if err != nil {
+					return err
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var e DuplicateSeriesEntry
+					var bgmNull sql.NullInt64
+					if err := rows.Scan(
+						&e.SeriesID, &e.LibraryID, &e.LibraryName, &e.ProviderType,
+						&e.RelativePath, &e.SeriesName, &e.Title,
+						&bgmNull, &e.ExtSourceID, &e.ExtEntryID,
+					); err != nil {
+						return err
+					}
+					if bgmNull.Valid && bgmNull.Int64 > 0 {
+						e.BgmSubjectID = bgmNull.Int64
+					}
+					if strings.TrimSpace(e.Title) == "" {
+						e.Title = e.SeriesName
+					}
+					if strings.TrimSpace(e.RelativePath) == "" {
+						e.RelativePath = e.SeriesName
+					}
+					entryBySeries[e.SeriesID] = e
+				}
+				return rows.Err()
+			}(); err != nil {
 				return DuplicateAuditReport{}, err
 			}
-			for rows.Next() {
-				var e DuplicateSeriesEntry
-				var bgmNull sql.NullInt64
-				if err := rows.Scan(
-					&e.SeriesID, &e.LibraryID, &e.LibraryName, &e.ProviderType,
-					&e.RelativePath, &e.SeriesName, &e.Title,
-					&bgmNull, &e.ExtSourceID, &e.ExtEntryID,
-				); err != nil {
-					_ = rows.Close()
-					return DuplicateAuditReport{}, err
-				}
-				if bgmNull.Valid && bgmNull.Int64 > 0 {
-					e.BgmSubjectID = bgmNull.Int64
-				}
-				if strings.TrimSpace(e.Title) == "" {
-					e.Title = e.SeriesName
-				}
-				if strings.TrimSpace(e.RelativePath) == "" {
-					e.RelativePath = e.SeriesName
-				}
-				entryBySeries[e.SeriesID] = e
-			}
-			if err := rows.Err(); err != nil {
-				_ = rows.Close()
-				return DuplicateAuditReport{}, err
-			}
-			_ = rows.Close()
 
 			// Load exact volume count and byte total via covering idx_books_series_size(series_id, size).
-			sizeRows, err := s.db.QueryContext(ctx, `
+			if err := func() error {
+				sizeRows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT series_id, COUNT(*), COALESCE(SUM(size), 0)
 FROM books
-WHERE series_id IN `+ph+`
-GROUP BY series_id`, args...)
-			if err != nil {
+WHERE series_id IN (?...)
+GROUP BY series_id`, len(chunk)), args...)
+				if err != nil {
+					return err
+				}
+				defer sizeRows.Close()
+				for sizeRows.Next() {
+					var sid string
+					var cnt int
+					var total int64
+					if err := sizeRows.Scan(&sid, &cnt, &total); err != nil {
+						return err
+					}
+					if e, ok := entryBySeries[sid]; ok {
+						e.BooksCount = cnt
+						e.TotalBytes = total
+						entryBySeries[sid] = e
+					}
+				}
+				return sizeRows.Err()
+			}(); err != nil {
 				return DuplicateAuditReport{}, err
 			}
-			for sizeRows.Next() {
-				var sid string
-				var cnt int
-				var total int64
-				if err := sizeRows.Scan(&sid, &cnt, &total); err != nil {
-					_ = sizeRows.Close()
-					return DuplicateAuditReport{}, err
-				}
-				if e, ok := entryBySeries[sid]; ok {
-					e.BooksCount = cnt
-					e.TotalBytes = total
-					entryBySeries[sid] = e
-				}
-			}
-			if err := sizeRows.Err(); err != nil {
-				_ = sizeRows.Close()
-				return DuplicateAuditReport{}, err
-			}
-			_ = sizeRows.Close()
 		}
 
 		for _, acc := range comps {

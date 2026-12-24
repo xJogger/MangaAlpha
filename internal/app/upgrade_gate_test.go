@@ -1111,7 +1111,9 @@ VALUES('b_ag_win','s_ag_win','lib-ag',?,'cid_ag_win','Vol02.cbz',2048,'','winsha
 		_ = a.Shutdown(shutCtx)
 		cancel()
 		_ = a.Close()
-		<-errCh
+		if exitErr := <-errCh; exitErr != nil {
+			t.Logf("app exit: %v", exitErr)
+		}
 	}()
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 20*time.Second)

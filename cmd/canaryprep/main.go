@@ -37,7 +37,7 @@ const (
 	bangumiDBFilename  = "bangumi-archive.db"
 	bangumiFTSFilename = "bangumi-archive.fts.db"
 	extmetaDirName     = "extmeta"
-	canaryAPIKeyFile   = ".canary_api_key"
+	canaryAPIKeyFile   = ".canary_api_key" //nolint:gosec // G101: temporary canary key filename, not a credential
 	synthSourceID      = "canary_synth_gallery"
 	synthSourceName    = "Canary Synthetic Gallery"
 
@@ -921,6 +921,7 @@ ORDER BY id ASC`)
 				if qErr != nil {
 					report.Failures = append(report.Failures, fmt.Sprintf("query_metadata_sources_failed:%v", qErr))
 				} else {
+					defer rows.Close()
 					for rows.Next() {
 						var id, sidecarPath string
 						var readyInt int
@@ -1188,8 +1189,7 @@ func vacuumIntoReadOnly(ctx context.Context, srcPath, dstPath string) (int64, er
 	}
 	defer srcDB.Close()
 
-	escapedDst := strings.ReplaceAll(dstPath, "'", "''")
-	if _, err := srcDB.ExecContext(ctx, "VACUUM INTO '"+escapedDst+"'"); err != nil {
+	if _, err := srcDB.ExecContext(ctx, "VACUUM INTO ?", dstPath); err != nil {
 		_ = os.Remove(dstPath)
 		return 0, fmt.Errorf("VACUUM INTO %s: %w", dstPath, err)
 	}
@@ -1475,7 +1475,7 @@ func sanitizeAndPrepareSandboxMain(
 	if err != nil {
 		return res, fmt.Errorf("begin sanitize tx: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	if ok, _ := tableExists(ctx, tx, "provider_accounts"); ok {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM provider_accounts`); err != nil {
@@ -1754,13 +1754,11 @@ func sanitizeSettingsTx(ctx context.Context, tx *sql.Tx, now, legacyBgmUpgradeSi
 			bookVersionV2SettingKey,
 		)
 	}
-	placeholders := make([]string, len(keysToDelete))
 	args := make([]any, len(keysToDelete))
 	for i, k := range keysToDelete {
-		placeholders[i] = "?"
 		args[i] = k
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
+	if _, err := tx.ExecContext(ctx, database.ExpandInPlaceholders(`DELETE FROM settings WHERE key IN (?...)`, len(args)), args...); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -2029,6 +2027,7 @@ func upsertOfflineMetadataSourceTx(
 	if len(names) == 0 {
 		return errors.New("metadata_sources has no matching columns")
 	}
+	//nolint:gosec // G201: column names come strictly from PRAGMA table_info allowlist; values bound via ?
 	stmt := fmt.Sprintf(
 		`INSERT INTO metadata_sources(%s) VALUES(%s) ON CONFLICT(id) DO UPDATE SET %s`,
 		strings.Join(names, ", "),
@@ -2056,6 +2055,7 @@ func readMetadataSources(ctx context.Context, db *sql.DB) ([]metadataSourceRow, 
 		}
 		return "0"
 	}
+	//nolint:gosec // G201: column projections are hardcoded constant literals via colOrEmpty/colOrZero
 	q := fmt.Sprintf(`
 SELECT id, %s, %s, %s, %s, %s, %s
 FROM metadata_sources
@@ -2125,6 +2125,7 @@ func insertDynamicTx(ctx context.Context, tx *sql.Tx, table string, cols map[str
 	if len(names) == 0 {
 		return fmt.Errorf("insertDynamicTx(%s): no matching columns", table)
 	}
+	//nolint:gosec // G201: table/column identifiers are internal canary schema constants; values bound via ?
 	stmt := fmt.Sprintf(`INSERT INTO %s(%s) VALUES(%s)`, table, strings.Join(names, ", "), strings.Join(placeholders, ", "))
 	_, err := tx.ExecContext(ctx, stmt, args...)
 	return err
@@ -2143,6 +2144,7 @@ func updateDynamicTx(ctx context.Context, tx *sql.Tx, table string, cols map[str
 	if len(setParts) == 0 {
 		return nil
 	}
+	//nolint:gosec // G201: table/column/where fragments are internal canary schema constants; values bound via ?
 	stmt := fmt.Sprintf(`UPDATE %s SET %s`, table, strings.Join(setParts, ", "))
 	if strings.TrimSpace(whereClause) != "" {
 		stmt += " WHERE " + whereClause
@@ -2470,7 +2472,7 @@ func rollbackBangumiArchive(ctx context.Context, bgmPath string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO meta(key, value) VALUES('terms_schema_version', ?)
@@ -2498,7 +2500,7 @@ func rollbackBangumiFTS(ctx context.Context, ftsPath string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO fts_meta(key, value) VALUES('fts_schema_version', ?)
@@ -2525,7 +2527,7 @@ func rollbackSidecarCJKVersion(ctx context.Context, sidecarPath string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO ext_meta(key, value) VALUES('cjk_index_version', ?)
@@ -2943,11 +2945,15 @@ func inspectBangumiLegacyUpgradeSignature(ctx context.Context, bgmPath string) (
 		if err != nil {
 			return "", err
 		}
+		defer rows.Close()
 		for rows.Next() {
 			var k, v string
 			if rows.Scan(&k, &v) == nil {
 				meta[k] = v
 			}
+		}
+		if err := rows.Err(); err != nil {
+			return "", err
 		}
 		_ = rows.Close()
 	}
@@ -3201,9 +3207,9 @@ func makeSentinelSolidPNG() ([]byte, error) {
 // thumbnail probe has a unique non-placeholder SHA-256 and decodes cleanly.
 func makeDeterministicProbePNG(seed string) ([]byte, error) {
 	sum := sha256.Sum256([]byte("canary-probe-png:" + seed))
-	r := uint8(0x20 + (sum[0] % 0xC0))
-	g := uint8(0x20 + (sum[1] % 0xC0))
-	b := uint8(0x20 + (sum[2] % 0xC0))
+	r := 0x20 + (sum[0] % 0xC0)
+	g := 0x20 + (sum[1] % 0xC0)
+	b := 0x20 + (sum[2] % 0xC0)
 	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
 	for y := 0; y < 8; y++ {
 		for x := 0; x < 8; x++ {
@@ -3377,7 +3383,7 @@ func injectLivingFossilSentinelsTx(
 			continue
 		}
 		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM `+step.table+` WHERE `+step.col+` >= ? AND `+step.col+` < ?`,
+			`DELETE FROM `+step.table+` WHERE `+step.col+` >= ? AND `+step.col+` < ?`, //nolint:gosec // G202: step.table/col come from hardcoded cleanupSteps slice
 			canaryFossilPrefix, canaryFossilPrefixUpper,
 		); err != nil {
 			return false, caps, fmt.Errorf("clean sentinel %s: %w", step.table, err)
@@ -4889,7 +4895,7 @@ func sampleOrMaterializeRealThumbnails(
 	if err != nil {
 		return nil, skips, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	hasSeriesThumbs, _ := tableExists(ctx, tx, "series_thumbnails")
 	hasBookThumbs, _ := tableExists(ctx, tx, "book_thumbnails")
@@ -5080,6 +5086,7 @@ LIMIT 200`)
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	type seriesSeed struct {
 		id, cid, name string
 	}
@@ -5087,13 +5094,11 @@ LIMIT 200`)
 	for rows.Next() {
 		var s seriesSeed
 		if err := rows.Scan(&s.id, &s.cid, &s.name); err != nil {
-			_ = rows.Close()
 			return err
 		}
 		candidates = append(candidates, s)
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return err
 	}
 	_ = rows.Close()
@@ -5250,17 +5255,16 @@ LIMIT 200`)
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	var candidates []canaryBookRow
 	for rows.Next() {
 		var b canaryBookRow
 		if err := rows.Scan(&b.id, &b.libraryID, &b.fileID, &b.name, &b.size, &b.sha1, &b.fileModifiedAt); err != nil {
-			_ = rows.Close()
 			return err
 		}
 		candidates = append(candidates, b)
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return err
 	}
 	_ = rows.Close()

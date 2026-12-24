@@ -110,26 +110,26 @@ WHERE r.subject_id IN ` + database.Placeholders(len(chunk))
 				args = append(args, kind)
 			}
 		}
-		rows, err := db.QueryContext(ctx, query+" ORDER BY r.subject_id,r.sort_order,r.related_subject_id,r.relation_type", args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var id int64
-			var item TankobonSubject
-			if err := rows.Scan(&id, &item.RelationType, &item.SubjectID, &item.Name, &item.NameCN,
-				&item.Date, &item.Summary, &item.ISBN, &item.Order, &item.NSFW, &item.IsSeries); err != nil {
-				rows.Close()
-				return nil, err
+		if err := func() error {
+			rows, err := db.QueryContext(ctx, query+" ORDER BY r.subject_id,r.sort_order,r.related_subject_id,r.relation_type", args...)
+			if err != nil {
+				return err
 			}
-			item.RelationLabel = RelationTypeLabel(item.RelationType)
-			item.NSFWKnown = true
-			item.CoverURL = CoverEndpointURL(item.SubjectID)
-			out[id] = append(out[id], item)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
+			defer rows.Close()
+			for rows.Next() {
+				var id int64
+				var item TankobonSubject
+				if err := rows.Scan(&id, &item.RelationType, &item.SubjectID, &item.Name, &item.NameCN,
+					&item.Date, &item.Summary, &item.ISBN, &item.Order, &item.NSFW, &item.IsSeries); err != nil {
+					return err
+				}
+				item.RelationLabel = RelationTypeLabel(item.RelationType)
+				item.NSFWKnown = true
+				item.CoverURL = CoverEndpointURL(item.SubjectID)
+				out[id] = append(out[id], item)
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
 	}
@@ -191,33 +191,38 @@ func loadArchiveBookRelations(ctx context.Context, db *sql.DB, hasISBN bool, par
 
 func loadArchiveBookSubjects(ctx context.Context, db *sql.DB, hasISBN bool, ids []int64) (map[int64]TankobonSubject, error) {
 	out := make(map[int64]TankobonSubject, len(ids))
-	isbn := "''"
-	if hasISBN {
-		isbn = "coalesce(isbn,'')"
-	}
 	for chunk := range slices.Chunk(ids, 400) {
 		args := make([]any, len(chunk))
 		for i, id := range chunk {
 			args[i] = id
 		}
-		rows, err := db.QueryContext(ctx, `SELECT id,coalesce(name,''),coalesce(name_cn,''),coalesce(release_date,''),
- coalesce(summary,''),`+isbn+`,coalesce(is_series,0),coalesce(is_nsfw,0) FROM bgm_subjects WHERE id IN `+database.Placeholders(len(args)), args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var item TankobonSubject
-			if err := rows.Scan(&item.SubjectID, &item.Name, &item.NameCN, &item.Date, &item.Summary, &item.ISBN, &item.IsSeries, &item.NSFW); err != nil {
-				rows.Close()
-				return nil, err
+		if err := func() error {
+			const (
+				queryWithISBN = `SELECT id,coalesce(name,''),coalesce(name_cn,''),coalesce(release_date,''),
+ coalesce(summary,''),coalesce(isbn,''),coalesce(is_series,0),coalesce(is_nsfw,0) FROM bgm_subjects WHERE id IN (?...)`
+				queryNoISBN = `SELECT id,coalesce(name,''),coalesce(name_cn,''),coalesce(release_date,''),
+ coalesce(summary,''),'',coalesce(is_series,0),coalesce(is_nsfw,0) FROM bgm_subjects WHERE id IN (?...)`
+			)
+			tpl := queryNoISBN
+			if hasISBN {
+				tpl = queryWithISBN
 			}
-			item.NSFWKnown = true
-			item.CoverURL = CoverEndpointURL(item.SubjectID)
-			out[item.SubjectID] = item
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
+			rows, err := db.QueryContext(ctx, database.ExpandInPlaceholders(tpl, len(args)), args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var item TankobonSubject
+				if err := rows.Scan(&item.SubjectID, &item.Name, &item.NameCN, &item.Date, &item.Summary, &item.ISBN, &item.IsSeries, &item.NSFW); err != nil {
+					return err
+				}
+				item.NSFWKnown = true
+				item.CoverURL = CoverEndpointURL(item.SubjectID)
+				out[item.SubjectID] = item
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
 	}

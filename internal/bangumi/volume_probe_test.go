@@ -37,6 +37,9 @@ func TestVolumeProbeIndexedSeekQueryPlan(t *testing.T) {
 		}
 		planLines = append(planLines, detail)
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	plan := strings.Join(planLines, "\n")
 	if !strings.Contains(plan, "INDEX idx_books_series_number (series_id=?)") {
 		t.Fatalf("volume probe query must seek via idx_books_series_number, got:\n%s", plan)

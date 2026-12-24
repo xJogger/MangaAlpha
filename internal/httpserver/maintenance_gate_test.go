@@ -370,7 +370,7 @@ func TestMaintenanceDiagnosticsExportZeroWriteLockConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("locker BEGIN IMMEDIATE: %v", err)
 	}
-	defer lockTx.Rollback()
+	defer func() { _ = lockTx.Rollback() }()
 	if _, err := lockTx.ExecContext(ctx, `
 INSERT INTO settings(key, value, updated_at) VALUES('test_write_lock_holder', '1', '2026-01-01T00:00:00Z')
 ON CONFLICT(key) DO UPDATE SET value=excluded.value`); err != nil {

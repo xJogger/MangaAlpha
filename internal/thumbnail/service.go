@@ -1077,6 +1077,7 @@ ORDER BY uss.priority ASC`, unionSeriesID)
 	if err != nil {
 		return nil
 	}
+	defer rows.Close()
 	type memberRef struct {
 		seriesID string
 	}
@@ -1085,7 +1086,6 @@ ORDER BY uss.priority ASC`, unionSeriesID)
 		var srcSeriesID, srcLibID string
 		var enabled, memberNSFW bool
 		if err := rows.Scan(&srcSeriesID, &srcLibID, &enabled, &memberNSFW); err != nil {
-			rows.Close()
 			return nil
 		}
 		if !enabled || (memberNSFW && !showNSFW) || (scoped && !scope.AllowsLibrary(srcLibID)) {
@@ -1683,11 +1683,11 @@ func (s *Service) cleanupOrphans(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	known := make(map[string]struct{})
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			rows.Close()
 			return err
 		}
 		known[filepath.Base(name)] = struct{}{}

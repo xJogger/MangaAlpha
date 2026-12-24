@@ -40,26 +40,31 @@ FROM book_metadata bm JOIN books b ON b.id=bm.book_id WHERE b.library_id=? ORDER
 	}
 	out := make(map[string][]string, len(queries))
 	for name, q := range queries {
-		var rows *sql.Rows
-		var err error
-		if strings.Contains(q, "?") {
-			rows, err = store.DB().QueryContext(ctx, q, unionID)
-		} else {
-			rows, err = store.DB().QueryContext(ctx, q)
-		}
-		if err != nil {
-			t.Fatalf("snapshot %s: %v", name, err)
-		}
-		var lines []string
-		for rows.Next() {
-			var line string
-			if err := rows.Scan(&line); err != nil {
-				rows.Close()
+		lines := func() []string {
+			var rows *sql.Rows
+			var err error
+			if strings.Contains(q, "?") {
+				rows, err = store.DB().QueryContext(ctx, q, unionID)
+			} else {
+				rows, err = store.DB().QueryContext(ctx, q)
+			}
+			if err != nil {
+				t.Fatalf("snapshot %s: %v", name, err)
+			}
+			defer rows.Close()
+			var lines []string
+			for rows.Next() {
+				var line string
+				if err := rows.Scan(&line); err != nil {
+					t.Fatal(err)
+				}
+				lines = append(lines, line)
+			}
+			if err := rows.Err(); err != nil {
 				t.Fatal(err)
 			}
-			lines = append(lines, line)
-		}
-		rows.Close()
+			return lines
+		}()
 		out[name] = lines
 	}
 	return out
@@ -628,6 +633,9 @@ func TestUnionScopedMigrationCollectionAndReadListMinPositionCompaction(t *testi
 		colIDs = append(colIDs, sid)
 		colPos = append(colPos, p)
 	}
+	if err := colRows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Equal(colIDs, []string{"sc_so1", uSeries, "sc_so2"}) || !slices.Equal(colPos, []int{0, 1, 2}) {
 		t.Fatalf("scoped collection_series = ids:%v pos:%v, want [sc_so1 %s sc_so2] [0 1 2]", colIDs, colPos, uSeries)
 	}
@@ -647,6 +655,9 @@ func TestUnionScopedMigrationCollectionAndReadListMinPositionCompaction(t *testi
 		}
 		rlIDs = append(rlIDs, bid)
 		rlPos = append(rlPos, p)
+	}
+	if err := rlRows.Err(); err != nil {
+		t.Fatal(err)
 	}
 	if !slices.Equal(rlIDs, []string{"sc_bo1", uBook, "sc_bo2"}) || !slices.Equal(rlPos, []int{0, 1, 2}) {
 		t.Fatalf("scoped readlist_books = ids:%v pos:%v, want [sc_bo1 %s sc_bo2] [0 1 2]", rlIDs, rlPos, uBook)

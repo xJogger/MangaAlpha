@@ -216,6 +216,7 @@ INSERT INTO book_read_progress(user_id,book_id,series_id,page,completed,updated_
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer bRows.Close()
 	var gotBlobs [][]byte
 	for bRows.Next() {
 		var fn string
@@ -225,7 +226,10 @@ INSERT INTO book_read_progress(user_id,book_id,series_id,page,completed,updated_
 		}
 		gotBlobs = append(gotBlobs, blob)
 	}
-	bRows.Close()
+	if err := bRows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	_ = bRows.Close()
 	if len(gotBlobs) != 2 || !bytes.Equal(gotBlobs[0], bookCustomCover) || !bytes.Equal(gotBlobs[1], bookThumbCover) {
 		t.Fatalf("unexpected book cover blobs: count=%d", len(gotBlobs))
 	}
@@ -278,6 +282,9 @@ INSERT INTO book_read_progress(user_id,book_id,series_id,page,completed,updated_
 					}
 				}
 			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 	}
 	scanTable(`SELECT * FROM meta`)
@@ -588,16 +595,19 @@ INSERT INTO series_metadata(series_id,title,summary,updated_at) VALUES
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer rows.Close()
 	var titles []string
 	for rows.Next() {
 		var title string
 		if err := rows.Scan(&title); err != nil {
-			rows.Close()
 			t.Fatal(err)
 		}
 		titles = append(titles, title)
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	_ = rows.Close()
 	if len(titles) != 2 || titles[0] != "公开作品" || titles[1] != "可见联合子库作品" {
 		t.Fatalf("exported titles = %v, want [公开作品 可见联合子库作品]", titles)
 	}

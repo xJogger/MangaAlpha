@@ -346,7 +346,6 @@ func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error
 			}
 			return err
 		}
-		preRecordedOldVers = nil
 		doneBase += derivedTotal
 	}
 
@@ -551,30 +550,28 @@ func runFusedStartupUpgradeOnConn(ctx context.Context, conn *sql.Conn, now time.
 
 	// Step 2: Load libraries (identify union libraries) + completed scan_runs windows.
 	isUnionLib := make(map[string]bool)
-	{
+	if err := func() error {
 		rows, err := conn.QueryContext(ctx, `SELECT id, provider_type FROM libraries`)
 		if err != nil {
 			return fmt.Errorf("load libraries: %w", err)
 		}
+		defer rows.Close()
 		for rows.Next() {
 			var libID, prov string
 			if err := rows.Scan(&libID, &prov); err != nil {
-				rows.Close()
 				return err
 			}
 			if prov == ProviderUnion {
 				isUnionLib[libID] = true
 			}
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
+		return rows.Err()
+	}(); err != nil {
+		return err
 	}
 
 	windows := make(map[string][]historicalScanWindow)
-	{
+	if err := func() error {
 		rows, err := conn.QueryContext(ctx, `
 SELECT COALESCE(library_id,''), COALESCE(started_at,''), COALESCE(completed_at,'')
 FROM scan_runs
@@ -583,10 +580,10 @@ ORDER BY started_at ASC`)
 		if err != nil {
 			return fmt.Errorf("load scan_runs windows: %w", err)
 		}
+		defer rows.Close()
 		for rows.Next() {
 			var libID, startRaw, endRaw string
 			if err := rows.Scan(&libID, &startRaw, &endRaw); err != nil {
-				rows.Close()
 				return err
 			}
 			st, ok1 := parseFlexibleTimestamp(startRaw)
@@ -600,11 +597,9 @@ ORDER BY started_at ASC`)
 				batchStr: FormatBatchMillis(st),
 			})
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
+		return rows.Err()
+	}(); err != nil {
+		return err
 	}
 	batchResolver := newHistoricalBatchResolver(windows)
 
@@ -854,49 +849,47 @@ ORDER BY started_at ASC`)
 		}
 
 		if len(updates) > 0 {
-			mtx, err := beginConnTx(ctx, conn)
-			if err != nil {
-				return err
-			}
-			stmtPhys, err := mtx.tx.PrepareContext(ctx, `
+			if err := func() error {
+				mtx, err := beginConnTx(ctx, conn)
+				if err != nil {
+					return err
+				}
+				defer mtx.Rollback()
+				stmtPhys, err := mtx.tx.PrepareContext(ctx, `
 UPDATE books
 SET short_id=?, file_created_at=?, file_modified_at=?, content_updated_at=?, sort_created_at=?, sort_modified_at=?
 WHERE rowid=?`)
-			if err != nil {
-				mtx.Rollback()
-				return err
-			}
-			stmtUnion, err := mtx.tx.PrepareContext(ctx, `
+				if err != nil {
+					return err
+				}
+				defer stmtPhys.Close()
+				stmtUnion, err := mtx.tx.PrepareContext(ctx, `
 UPDATE books
 SET short_id=?, created_at=?, file_created_at=?, file_modified_at=?, content_updated_at=?, sort_created_at=?, sort_modified_at=?
 WHERE rowid=?`)
-			if err != nil {
-				_ = stmtPhys.Close()
-				mtx.Rollback()
-				return err
-			}
-			for _, u := range updates {
-				if u.updateCreatedAt {
-					_, err = stmtUnion.ExecContext(ctx, u.shortID, u.createdAt, u.fileCreatedAt, u.fileModifiedAt, u.contentUpdatedAt, u.sortCreatedAt, u.sortModifiedAt, u.rowID)
-				} else {
-					_, err = stmtPhys.ExecContext(ctx, u.shortID, u.fileCreatedAt, u.fileModifiedAt, u.contentUpdatedAt, u.sortCreatedAt, u.sortModifiedAt, u.rowID)
-				}
 				if err != nil {
-					_ = stmtPhys.Close()
-					_ = stmtUnion.Close()
-					mtx.Rollback()
-					return fmt.Errorf("update book rowid %d: %w", u.rowID, err)
-				}
-			}
-			_ = stmtPhys.Close()
-			_ = stmtUnion.Close()
-			if len(chunkPending) > 0 {
-				if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
-					mtx.Rollback()
 					return err
 				}
-			}
-			if err := mtx.Commit(); err != nil {
+				defer stmtUnion.Close()
+				for _, u := range updates {
+					if u.updateCreatedAt {
+						_, err = stmtUnion.ExecContext(ctx, u.shortID, u.createdAt, u.fileCreatedAt, u.fileModifiedAt, u.contentUpdatedAt, u.sortCreatedAt, u.sortModifiedAt, u.rowID)
+					} else {
+						_, err = stmtPhys.ExecContext(ctx, u.shortID, u.fileCreatedAt, u.fileModifiedAt, u.contentUpdatedAt, u.sortCreatedAt, u.sortModifiedAt, u.rowID)
+					}
+					if err != nil {
+						return fmt.Errorf("update book rowid %d: %w", u.rowID, err)
+					}
+				}
+				_ = stmtPhys.Close()
+				_ = stmtUnion.Close()
+				if len(chunkPending) > 0 {
+					if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
+						return err
+					}
+				}
+				return mtx.Commit()
+			}(); err != nil {
 				return err
 			}
 		}
@@ -914,65 +907,65 @@ WHERE rowid=?`)
 		}
 		end := min(start+startupUpgradeBookChunkSize, len(deferredUnionBooks))
 		batch := deferredUnionBooks[start:end]
-		mtx, err := beginConnTx(ctx, conn)
-		if err != nil {
-			return err
-		}
-		stmt, err := mtx.tx.PrepareContext(ctx, `
+		if err := func() error {
+			mtx, err := beginConnTx(ctx, conn)
+			if err != nil {
+				return err
+			}
+			defer mtx.Rollback()
+			stmt, err := mtx.tx.PrepareContext(ctx, `
 UPDATE books
 SET short_id=?, created_at=?, file_created_at=?, file_modified_at=?, content_updated_at=?, sort_created_at=?, sort_modified_at=?
 WHERE rowid=?`)
-		if err != nil {
-			mtx.Rollback()
-			return err
-		}
-		var chunkPending []pendingBookVersion
-		for _, b := range batch {
-			cleanFileCre := SanitizeFileTimeString(b.fileCreatedAt, now)
-			cleanFileMod := SanitizeFileTimeString(b.fileModifiedAt, now)
-			var batchCreated, contentUpd string
-			if srcMeta, ok := sourceBookMeta[unionBookWinner[b.id]]; ok {
-				batchCreated = srcMeta.createdAt
-				contentUpd = srcMeta.contentUpdatedAt
-				cleanFileCre = firstNonEmpty(cleanFileCre, srcMeta.fileCreatedAt)
-				cleanFileMod = firstNonEmpty(cleanFileMod, srcMeta.fileModifiedAt)
-			} else {
-				batchCreated = batchResolver.resolve(b.libraryID, b.createdAt, now)
-				contentUpd = batchCreated
-				if strings.TrimSpace(b.contentUpdatedAt) != "" {
-					contentUpd = NormalizeStoredBatchMillis(b.contentUpdatedAt, now)
-				}
-			}
-			if oldVer, changed := recordPreUpgradeBookVersion(preRecordedOldVers, b, cleanFileMod); changed {
-				chunkPending = append(chunkPending, pendingBookVersion{bookID: b.id, oldVer: oldVer})
-			}
-			sortCre := BuildBookSortCreatedAt(batchCreated, cleanFileCre, cleanFileMod, now)
-			sortMod := BuildBookSortModifiedAt(contentUpd, cleanFileMod, now)
-			if _, err := stmt.ExecContext(ctx,
-				b.shortID, batchCreated, nullableString(cleanFileCre), nullableString(cleanFileMod),
-				contentUpd, sortCre, sortMod, b.rowID,
-			); err != nil {
-				_ = stmt.Close()
-				mtx.Rollback()
-				return fmt.Errorf("update deferred union book rowid %d: %w", b.rowID, err)
-			}
-			accumulateSeriesAgg(b.seriesID, cleanFileMod, cleanFileCre, batchCreated, contentUpd)
-		}
-		_ = stmt.Close()
-		if len(chunkPending) > 0 {
-			if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
-				mtx.Rollback()
+			if err != nil {
 				return err
 			}
-		}
-		if err := mtx.Commit(); err != nil {
+			defer stmt.Close()
+			var chunkPending []pendingBookVersion
+			for _, b := range batch {
+				cleanFileCre := SanitizeFileTimeString(b.fileCreatedAt, now)
+				cleanFileMod := SanitizeFileTimeString(b.fileModifiedAt, now)
+				var batchCreated, contentUpd string
+				if srcMeta, ok := sourceBookMeta[unionBookWinner[b.id]]; ok {
+					batchCreated = srcMeta.createdAt
+					contentUpd = srcMeta.contentUpdatedAt
+					cleanFileCre = firstNonEmpty(cleanFileCre, srcMeta.fileCreatedAt)
+					cleanFileMod = firstNonEmpty(cleanFileMod, srcMeta.fileModifiedAt)
+				} else {
+					batchCreated = batchResolver.resolve(b.libraryID, b.createdAt, now)
+					contentUpd = batchCreated
+					if strings.TrimSpace(b.contentUpdatedAt) != "" {
+						contentUpd = NormalizeStoredBatchMillis(b.contentUpdatedAt, now)
+					}
+				}
+				if oldVer, changed := recordPreUpgradeBookVersion(preRecordedOldVers, b, cleanFileMod); changed {
+					chunkPending = append(chunkPending, pendingBookVersion{bookID: b.id, oldVer: oldVer})
+				}
+				sortCre := BuildBookSortCreatedAt(batchCreated, cleanFileCre, cleanFileMod, now)
+				sortMod := BuildBookSortModifiedAt(contentUpd, cleanFileMod, now)
+				if _, err := stmt.ExecContext(ctx,
+					b.shortID, batchCreated, nullableString(cleanFileCre), nullableString(cleanFileMod),
+					contentUpd, sortCre, sortMod, b.rowID,
+				); err != nil {
+					return fmt.Errorf("update deferred union book rowid %d: %w", b.rowID, err)
+				}
+				accumulateSeriesAgg(b.seriesID, cleanFileMod, cleanFileCre, batchCreated, contentUpd)
+			}
+			_ = stmt.Close()
+			if len(chunkPending) > 0 {
+				if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
+					return err
+				}
+			}
+			return mtx.Commit()
+		}(); err != nil {
 			return err
 		}
 	}
 	// Release book winner maps before rebuilding indexes & scanning series.
-	sourceBookMeta = nil
-	unionBookWinner = nil
-	neededSourceBooks = nil
+	clear(sourceBookMeta)
+	clear(unionBookWinner)
+	clear(neededSourceBooks)
 	deferredUnionBooks = nil
 
 	// Step 6: Build the 4 physical-column book sort indexes + idx_books_short_id sequentially.
@@ -1021,22 +1014,21 @@ WHERE rowid=?`)
 		if err != nil {
 			return err
 		}
+		defer mtx.Rollback()
 		stmt, err := mtx.tx.PrepareContext(ctx, `
 UPDATE series
 SET short_id=?, file_modified_at=?, books_count=?, latest_book_modified_at=?, latest_book_created_at=?,
     ingest_batch_at=?, latest_book_content_updated_at=?, sort_created_at=?, sort_modified_at=?
 WHERE rowid=?`)
 		if err != nil {
-			mtx.Rollback()
 			return err
 		}
+		defer stmt.Close()
 		for _, u := range updates {
 			if _, err := stmt.ExecContext(ctx,
 				u.shortID, u.fileModifiedAt, u.booksCount, u.latestBookMod, u.latestBookCre,
 				u.ingestBatchAt, u.latestContentUpd, u.sortCreatedAt, u.sortModifiedAt, u.rowID,
 			); err != nil {
-				_ = stmt.Close()
-				mtx.Rollback()
 				return fmt.Errorf("update series rowid %d: %w", u.rowID, err)
 			}
 		}
@@ -1274,10 +1266,12 @@ func nullableString(v string) sql.NullString {
 }
 
 func backfillSmallTableShortIDs(ctx context.Context, conn *sql.Conn, table string) error {
+	//nolint:gosec // G202: table is an internal static literal ("libraries"|"collections"|"readlists")
 	rows, err := conn.QueryContext(ctx, `SELECT id, short_id FROM `+table+` ORDER BY rowid ASC`)
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	type pair struct {
 		rowID   string
 		shortID string
@@ -1288,7 +1282,6 @@ func backfillSmallTableShortIDs(ctx context.Context, conn *sql.Conn, table strin
 	for rows.Next() {
 		var p pair
 		if err := rows.Scan(&p.rowID, &p.shortID); err != nil {
-			rows.Close()
 			return err
 		}
 		if id.IsCanonicalTSID(p.shortID) {
@@ -1305,10 +1298,9 @@ func backfillSmallTableShortIDs(ctx context.Context, conn *sql.Conn, table strin
 		all = append(all, p)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return err
 	}
-	rows.Close()
+	_ = rows.Close()
 	if len(all) == 0 {
 		return nil
 	}
@@ -1331,6 +1323,7 @@ func backfillSmallTableShortIDs(ctx context.Context, conn *sql.Conn, table strin
 		return err
 	}
 	defer mtx.Rollback()
+	//nolint:gosec // G202: table is an internal static literal ("libraries"|"collections"|"readlists")
 	stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE `+table+` SET short_id=? WHERE id=?`)
 	if err != nil {
 		return err
@@ -1518,6 +1511,7 @@ WHERE key LIKE 'webui.reader.series.%'
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	type csRow struct {
 		userID      string
 		key         string
@@ -1529,16 +1523,14 @@ WHERE key LIKE 'webui.reader.series.%'
 	for rows.Next() {
 		var r csRow
 		if err := rows.Scan(&r.userID, &r.key, &r.value, &r.allowUnauth, &r.updatedAt); err != nil {
-			rows.Close()
 			return err
 		}
 		items = append(items, r)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return err
 	}
-	rows.Close()
+	_ = rows.Close()
 	if len(items) == 0 {
 		return nil
 	}
@@ -1688,34 +1680,35 @@ func loadPendingBookVersions(ctx context.Context, conn *sql.Conn) (map[string]st
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		rows, err := conn.QueryContext(ctx, `
+		count, err := func() (int, error) {
+			rows, err := conn.QueryContext(ctx, `
 SELECT rowid, book_id, old_version
 FROM book_version_v2_pending
 WHERE rowid > ?
 ORDER BY rowid ASC
 LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
+			if err != nil {
+				return 0, fmt.Errorf("load book_version_v2_pending: %w", err)
+			}
+			defer rows.Close()
+			count := 0
+			for rows.Next() {
+				var rowID int64
+				var bookID, oldVer string
+				if err := rows.Scan(&rowID, &bookID, &oldVer); err != nil {
+					return 0, err
+				}
+				count++
+				lastRowID = rowID
+				if bookID != "" && oldVer != "" {
+					out[bookID] = oldVer
+				}
+			}
+			return count, rows.Err()
+		}()
 		if err != nil {
-			return nil, fmt.Errorf("load book_version_v2_pending: %w", err)
-		}
-		count := 0
-		for rows.Next() {
-			var rowID int64
-			var bookID, oldVer string
-			if err := rows.Scan(&rowID, &bookID, &oldVer); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			count++
-			lastRowID = rowID
-			if bookID != "" && oldVer != "" {
-				out[bookID] = oldVer
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
 			return nil, err
 		}
-		rows.Close()
 		if count < bookVersionMigrationChunkSize {
 			break
 		}
@@ -1783,26 +1776,26 @@ func loadUpgradeBookVerRowsByIDs(ctx context.Context, conn *sql.Conn, bookIDs []
 		for i, bid := range chunk {
 			args[i] = bid
 		}
-		rows, err := conn.QueryContext(ctx, `
+		if err := func() error {
+			rows, err := conn.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT id, library_id, file_id, name, size, sha1, file_modified_at
 FROM books
-WHERE id IN `+Placeholders(len(chunk)), args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var r upgradeBookVerRow
-			if err := rows.Scan(&r.id, &r.libraryID, &r.fileID, &r.name, &r.size, &r.sha1, &r.fileModifiedAt); err != nil {
-				rows.Close()
-				return nil, err
+WHERE id IN (?...)`, len(chunk)), args...)
+			if err != nil {
+				return err
 			}
-			out[r.id] = r
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			defer rows.Close()
+			for rows.Next() {
+				var r upgradeBookVerRow
+				if err := rows.Scan(&r.id, &r.libraryID, &r.fileID, &r.name, &r.size, &r.sha1, &r.fileModifiedAt); err != nil {
+					return err
+				}
+				out[r.id] = r
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		rows.Close()
 	}
 	return out, nil
 }
@@ -1917,25 +1910,23 @@ func migrateBookDerivedVersionsWithStats(ctx context.Context, conn *sql.Conn, no
 
 	isUnionLib := make(map[string]bool)
 	var unionLibIDs []string
-	{
+	if err := func() error {
 		rows, err := conn.QueryContext(ctx, `SELECT id FROM libraries WHERE provider_type=? ORDER BY id ASC`, ProviderUnion)
 		if err != nil {
-			return nil, 0, fmt.Errorf("load union libraries: %w", err)
+			return fmt.Errorf("load union libraries: %w", err)
 		}
+		defer rows.Close()
 		for rows.Next() {
 			var libID string
 			if err := rows.Scan(&libID); err != nil {
-				rows.Close()
-				return nil, 0, err
+				return err
 			}
 			isUnionLib[libID] = true
 			unionLibIDs = append(unionLibIDs, libID)
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, 0, err
-		}
-		rows.Close()
+		return rows.Err()
+	}(); err != nil {
+		return nil, 0, err
 	}
 	hasUnionLibs := len(unionLibIDs) > 0
 
@@ -1962,36 +1953,37 @@ func migrateBookDerivedVersionsWithStats(ctx context.Context, conn *sql.Conn, no
 			if err := ctx.Err(); err != nil {
 				return nil, 0, err
 			}
-			rows, err := conn.QueryContext(ctx, `
+			var candidates []rowItem
+			var bookIDs []string
+			scannedCount, err := func() (int, error) {
+				rows, err := conn.QueryContext(ctx, `
 SELECT rowid, source_book_id, source_version
 FROM series_thumbnails
 WHERE rowid > ?
 ORDER BY rowid ASC
 LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
+				if err != nil {
+					return 0, fmt.Errorf("scan series_thumbnails: %w", err)
+				}
+				defer rows.Close()
+				scanned := 0
+				for rows.Next() {
+					var r rowItem
+					if err := rows.Scan(&r.rowID, &r.sourceBookID, &r.sourceVersion); err != nil {
+						return 0, err
+					}
+					scanned++
+					lastRowID = r.rowID
+					if r.sourceBookID != "" && derivedBookVersionNeedsCheck(r.sourceVersion, hasUnionLibs, now) {
+						candidates = append(candidates, r)
+						bookIDs = append(bookIDs, r.sourceBookID)
+					}
+				}
+				return scanned, rows.Err()
+			}()
 			if err != nil {
-				return nil, 0, fmt.Errorf("scan series_thumbnails: %w", err)
-			}
-			scannedCount := 0
-			var candidates []rowItem
-			var bookIDs []string
-			for rows.Next() {
-				var r rowItem
-				if err := rows.Scan(&r.rowID, &r.sourceBookID, &r.sourceVersion); err != nil {
-					rows.Close()
-					return nil, 0, err
-				}
-				scannedCount++
-				lastRowID = r.rowID
-				if r.sourceBookID != "" && derivedBookVersionNeedsCheck(r.sourceVersion, hasUnionLibs, now) {
-					candidates = append(candidates, r)
-					bookIDs = append(bookIDs, r.sourceBookID)
-				}
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
 				return nil, 0, err
 			}
-			rows.Close()
 			if scannedCount == 0 {
 				break
 			}
@@ -2017,28 +2009,28 @@ LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
 					recordChanged(b.id, r.sourceVersion)
 				}
 				if len(updates) > 0 {
-					mtx, err := beginConnTx(ctx, conn)
-					if err != nil {
-						return nil, 0, err
-					}
-					stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE series_thumbnails SET source_version=? WHERE rowid=?`)
-					if err != nil {
-						mtx.Rollback()
-						return nil, 0, err
-					}
-					for _, u := range updates {
-						if _, err := stmt.ExecContext(ctx, u.newVer, u.rowID); err != nil {
-							_ = stmt.Close()
-							mtx.Rollback()
-							return nil, 0, fmt.Errorf("update series_thumbnails rowid %d: %w", u.rowID, err)
+					if err := func() error {
+						mtx, err := beginConnTx(ctx, conn)
+						if err != nil {
+							return err
 						}
-					}
-					_ = stmt.Close()
-					if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
-						mtx.Rollback()
-						return nil, 0, err
-					}
-					if err := mtx.Commit(); err != nil {
+						defer mtx.Rollback()
+						stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE series_thumbnails SET source_version=? WHERE rowid=?`)
+						if err != nil {
+							return err
+						}
+						defer stmt.Close()
+						for _, u := range updates {
+							if _, err := stmt.ExecContext(ctx, u.newVer, u.rowID); err != nil {
+								return fmt.Errorf("update series_thumbnails rowid %d: %w", u.rowID, err)
+							}
+						}
+						_ = stmt.Close()
+						if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
+							return err
+						}
+						return mtx.Commit()
+					}(); err != nil {
 						return nil, 0, err
 					}
 				}
@@ -2068,36 +2060,37 @@ LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
 			if err := ctx.Err(); err != nil {
 				return nil, 0, err
 			}
-			rows, err := conn.QueryContext(ctx, `
+			var candidates []rowItem
+			var bookIDs []string
+			scannedCount, err := func() (int, error) {
+				rows, err := conn.QueryContext(ctx, `
 SELECT rowid, book_id, source_version
 FROM book_thumbnails
 WHERE rowid > ?
 ORDER BY rowid ASC
 LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
+				if err != nil {
+					return 0, fmt.Errorf("scan book_thumbnails: %w", err)
+				}
+				defer rows.Close()
+				scanned := 0
+				for rows.Next() {
+					var r rowItem
+					if err := rows.Scan(&r.rowID, &r.bookID, &r.sourceVersion); err != nil {
+						return 0, err
+					}
+					scanned++
+					lastRowID = r.rowID
+					if r.bookID != "" && derivedBookVersionNeedsCheck(r.sourceVersion, hasUnionLibs, now) {
+						candidates = append(candidates, r)
+						bookIDs = append(bookIDs, r.bookID)
+					}
+				}
+				return scanned, rows.Err()
+			}()
 			if err != nil {
-				return nil, 0, fmt.Errorf("scan book_thumbnails: %w", err)
-			}
-			scannedCount := 0
-			var candidates []rowItem
-			var bookIDs []string
-			for rows.Next() {
-				var r rowItem
-				if err := rows.Scan(&r.rowID, &r.bookID, &r.sourceVersion); err != nil {
-					rows.Close()
-					return nil, 0, err
-				}
-				scannedCount++
-				lastRowID = r.rowID
-				if r.bookID != "" && derivedBookVersionNeedsCheck(r.sourceVersion, hasUnionLibs, now) {
-					candidates = append(candidates, r)
-					bookIDs = append(bookIDs, r.bookID)
-				}
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
 				return nil, 0, err
 			}
-			rows.Close()
 			if scannedCount == 0 {
 				break
 			}
@@ -2123,28 +2116,28 @@ LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
 					recordChanged(b.id, r.sourceVersion)
 				}
 				if len(updates) > 0 {
-					mtx, err := beginConnTx(ctx, conn)
-					if err != nil {
-						return nil, 0, err
-					}
-					stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE book_thumbnails SET source_version=? WHERE rowid=?`)
-					if err != nil {
-						mtx.Rollback()
-						return nil, 0, err
-					}
-					for _, u := range updates {
-						if _, err := stmt.ExecContext(ctx, u.newVer, u.rowID); err != nil {
-							_ = stmt.Close()
-							mtx.Rollback()
-							return nil, 0, fmt.Errorf("update book_thumbnails rowid %d: %w", u.rowID, err)
+					if err := func() error {
+						mtx, err := beginConnTx(ctx, conn)
+						if err != nil {
+							return err
 						}
-					}
-					_ = stmt.Close()
-					if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
-						mtx.Rollback()
-						return nil, 0, err
-					}
-					if err := mtx.Commit(); err != nil {
+						defer mtx.Rollback()
+						stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE book_thumbnails SET source_version=? WHERE rowid=?`)
+						if err != nil {
+							return err
+						}
+						defer stmt.Close()
+						for _, u := range updates {
+							if _, err := stmt.ExecContext(ctx, u.newVer, u.rowID); err != nil {
+								return fmt.Errorf("update book_thumbnails rowid %d: %w", u.rowID, err)
+							}
+						}
+						_ = stmt.Close()
+						if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
+							return err
+						}
+						return mtx.Commit()
+					}(); err != nil {
 						return nil, 0, err
 					}
 				}
@@ -2174,36 +2167,37 @@ LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
 			if err := ctx.Err(); err != nil {
 				return nil, 0, err
 			}
-			rows, err := conn.QueryContext(ctx, `
+			var candidates []rowItem
+			var bookIDs []string
+			scannedCount, err := func() (int, error) {
+				rows, err := conn.QueryContext(ctx, `
 SELECT book_id, version
 FROM zip_indexes INDEXED BY idx_zip_indexes_summary
 WHERE book_id > ?
 ORDER BY book_id ASC
 LIMIT ?`, lastBookID, bookVersionMigrationChunkSize)
+				if err != nil {
+					return 0, fmt.Errorf("scan zip_indexes: %w", err)
+				}
+				defer rows.Close()
+				scanned := 0
+				for rows.Next() {
+					var r rowItem
+					if err := rows.Scan(&r.bookID, &r.version); err != nil {
+						return 0, err
+					}
+					scanned++
+					lastBookID = r.bookID
+					if r.bookID != "" && derivedBookVersionNeedsCheck(r.version, hasUnionLibs, now) {
+						candidates = append(candidates, r)
+						bookIDs = append(bookIDs, r.bookID)
+					}
+				}
+				return scanned, rows.Err()
+			}()
 			if err != nil {
-				return nil, 0, fmt.Errorf("scan zip_indexes: %w", err)
-			}
-			scannedCount := 0
-			var candidates []rowItem
-			var bookIDs []string
-			for rows.Next() {
-				var r rowItem
-				if err := rows.Scan(&r.bookID, &r.version); err != nil {
-					rows.Close()
-					return nil, 0, err
-				}
-				scannedCount++
-				lastBookID = r.bookID
-				if r.bookID != "" && derivedBookVersionNeedsCheck(r.version, hasUnionLibs, now) {
-					candidates = append(candidates, r)
-					bookIDs = append(bookIDs, r.bookID)
-				}
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
 				return nil, 0, err
 			}
-			rows.Close()
 			if scannedCount == 0 {
 				break
 			}
@@ -2229,28 +2223,28 @@ LIMIT ?`, lastBookID, bookVersionMigrationChunkSize)
 					recordChanged(b.id, r.version)
 				}
 				if len(updates) > 0 {
-					mtx, err := beginConnTx(ctx, conn)
-					if err != nil {
-						return nil, 0, err
-					}
-					stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE zip_indexes SET version=? WHERE book_id=?`)
-					if err != nil {
-						mtx.Rollback()
-						return nil, 0, err
-					}
-					for _, u := range updates {
-						if _, err := stmt.ExecContext(ctx, u.newVer, u.bookID); err != nil {
-							_ = stmt.Close()
-							mtx.Rollback()
-							return nil, 0, fmt.Errorf("update zip_indexes book %s: %w", u.bookID, err)
+					if err := func() error {
+						mtx, err := beginConnTx(ctx, conn)
+						if err != nil {
+							return err
 						}
-					}
-					_ = stmt.Close()
-					if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
-						mtx.Rollback()
-						return nil, 0, err
-					}
-					if err := mtx.Commit(); err != nil {
+						defer mtx.Rollback()
+						stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE zip_indexes SET version=? WHERE book_id=?`)
+						if err != nil {
+							return err
+						}
+						defer stmt.Close()
+						for _, u := range updates {
+							if _, err := stmt.ExecContext(ctx, u.newVer, u.bookID); err != nil {
+								return fmt.Errorf("update zip_indexes book %s: %w", u.bookID, err)
+							}
+						}
+						_ = stmt.Close()
+						if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
+							return err
+						}
+						return mtx.Commit()
+					}(); err != nil {
 						return nil, 0, err
 					}
 				}
@@ -2280,36 +2274,37 @@ LIMIT ?`, lastBookID, bookVersionMigrationChunkSize)
 			if err := ctx.Err(); err != nil {
 				return nil, 0, err
 			}
-			rows, err := conn.QueryContext(ctx, `
+			var candidates []rowItem
+			var bookIDs []string
+			scannedCount, err := func() (int, error) {
+				rows, err := conn.QueryContext(ctx, `
 SELECT rowid, book_id, comicinfo_version
 FROM book_metadata
 WHERE rowid > ?
 ORDER BY rowid ASC
 LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
+				if err != nil {
+					return 0, fmt.Errorf("scan book_metadata: %w", err)
+				}
+				defer rows.Close()
+				scanned := 0
+				for rows.Next() {
+					var r rowItem
+					if err := rows.Scan(&r.rowID, &r.bookID, &r.comicinfoVersion); err != nil {
+						return 0, err
+					}
+					scanned++
+					lastRowID = r.rowID
+					if r.bookID != "" && derivedBookVersionNeedsCheck(r.comicinfoVersion, hasUnionLibs, now) {
+						candidates = append(candidates, r)
+						bookIDs = append(bookIDs, r.bookID)
+					}
+				}
+				return scanned, rows.Err()
+			}()
 			if err != nil {
-				return nil, 0, fmt.Errorf("scan book_metadata: %w", err)
-			}
-			scannedCount := 0
-			var candidates []rowItem
-			var bookIDs []string
-			for rows.Next() {
-				var r rowItem
-				if err := rows.Scan(&r.rowID, &r.bookID, &r.comicinfoVersion); err != nil {
-					rows.Close()
-					return nil, 0, err
-				}
-				scannedCount++
-				lastRowID = r.rowID
-				if r.bookID != "" && derivedBookVersionNeedsCheck(r.comicinfoVersion, hasUnionLibs, now) {
-					candidates = append(candidates, r)
-					bookIDs = append(bookIDs, r.bookID)
-				}
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
 				return nil, 0, err
 			}
-			rows.Close()
 			if scannedCount == 0 {
 				break
 			}
@@ -2335,28 +2330,28 @@ LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
 					recordChanged(b.id, r.comicinfoVersion)
 				}
 				if len(updates) > 0 {
-					mtx, err := beginConnTx(ctx, conn)
-					if err != nil {
-						return nil, 0, err
-					}
-					stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE book_metadata SET comicinfo_version=? WHERE rowid=?`)
-					if err != nil {
-						mtx.Rollback()
-						return nil, 0, err
-					}
-					for _, u := range updates {
-						if _, err := stmt.ExecContext(ctx, u.newVer, u.rowID); err != nil {
-							_ = stmt.Close()
-							mtx.Rollback()
-							return nil, 0, fmt.Errorf("update book_metadata rowid %d: %w", u.rowID, err)
+					if err := func() error {
+						mtx, err := beginConnTx(ctx, conn)
+						if err != nil {
+							return err
 						}
-					}
-					_ = stmt.Close()
-					if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
-						mtx.Rollback()
-						return nil, 0, err
-					}
-					if err := mtx.Commit(); err != nil {
+						defer mtx.Rollback()
+						stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE book_metadata SET comicinfo_version=? WHERE rowid=?`)
+						if err != nil {
+							return err
+						}
+						defer stmt.Close()
+						for _, u := range updates {
+							if _, err := stmt.ExecContext(ctx, u.newVer, u.rowID); err != nil {
+								return fmt.Errorf("update book_metadata rowid %d: %w", u.rowID, err)
+							}
+						}
+						_ = stmt.Close()
+						if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
+							return err
+						}
+						return mtx.Commit()
+					}(); err != nil {
 						return nil, 0, err
 					}
 				}
@@ -2385,37 +2380,38 @@ LIMIT ?`, lastRowID, bookVersionMigrationChunkSize)
 			if err := ctx.Err(); err != nil {
 				return nil, 0, err
 			}
-			rows, err := conn.QueryContext(ctx, `
+			var candidates []rowItem
+			scannedCount, err := func() (int, error) {
+				rows, err := conn.QueryContext(ctx, `
 SELECT id, library_id, file_id, name, size, sha1, file_modified_at, epub_layout_version
 FROM books INDEXED BY idx_books_epub_state_nonempty
 WHERE (epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>'') AND id > ?
 ORDER BY id ASC
 LIMIT ?`, lastBookID, bookVersionMigrationChunkSize)
+				if err != nil {
+					return 0, fmt.Errorf("scan books epub_layout_version: %w", err)
+				}
+				defer rows.Close()
+				scanned := 0
+				for rows.Next() {
+					var r rowItem
+					if err := rows.Scan(
+						&r.book.id, &r.book.libraryID, &r.book.fileID, &r.book.name,
+						&r.book.size, &r.book.sha1, &r.book.fileModifiedAt, &r.epubLayoutVersion,
+					); err != nil {
+						return 0, err
+					}
+					scanned++
+					lastBookID = r.book.id
+					if derivedBookVersionNeedsCheck(r.epubLayoutVersion, hasUnionLibs, now) {
+						candidates = append(candidates, r)
+					}
+				}
+				return scanned, rows.Err()
+			}()
 			if err != nil {
-				return nil, 0, fmt.Errorf("scan books epub_layout_version: %w", err)
-			}
-			scannedCount := 0
-			var candidates []rowItem
-			for rows.Next() {
-				var r rowItem
-				if err := rows.Scan(
-					&r.book.id, &r.book.libraryID, &r.book.fileID, &r.book.name,
-					&r.book.size, &r.book.sha1, &r.book.fileModifiedAt, &r.epubLayoutVersion,
-				); err != nil {
-					rows.Close()
-					return nil, 0, err
-				}
-				scannedCount++
-				lastBookID = r.book.id
-				if derivedBookVersionNeedsCheck(r.epubLayoutVersion, hasUnionLibs, now) {
-					candidates = append(candidates, r)
-				}
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
 				return nil, 0, err
 			}
-			rows.Close()
 			if scannedCount == 0 {
 				break
 			}
@@ -2432,28 +2428,28 @@ LIMIT ?`, lastBookID, bookVersionMigrationChunkSize)
 				recordChanged(r.book.id, r.epubLayoutVersion)
 			}
 			if len(updates) > 0 {
-				mtx, err := beginConnTx(ctx, conn)
-				if err != nil {
-					return nil, 0, err
-				}
-				stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE books SET epub_layout_version=? WHERE id=?`)
-				if err != nil {
-					mtx.Rollback()
-					return nil, 0, err
-				}
-				for _, u := range updates {
-					if _, err := stmt.ExecContext(ctx, u.newVer, u.bookID); err != nil {
-						_ = stmt.Close()
-						mtx.Rollback()
-						return nil, 0, fmt.Errorf("update books epub_layout_version %s: %w", u.bookID, err)
+				if err := func() error {
+					mtx, err := beginConnTx(ctx, conn)
+					if err != nil {
+						return err
 					}
-				}
-				_ = stmt.Close()
-				if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
-					mtx.Rollback()
-					return nil, 0, err
-				}
-				if err := mtx.Commit(); err != nil {
+					defer mtx.Rollback()
+					stmt, err := mtx.tx.PrepareContext(ctx, `UPDATE books SET epub_layout_version=? WHERE id=?`)
+					if err != nil {
+						return err
+					}
+					defer stmt.Close()
+					for _, u := range updates {
+						if _, err := stmt.ExecContext(ctx, u.newVer, u.bookID); err != nil {
+							return fmt.Errorf("update books epub_layout_version %s: %w", u.bookID, err)
+						}
+					}
+					_ = stmt.Close()
+					if err := insertPendingBookVersionsTx(ctx, mtx.tx, chunkPending); err != nil {
+						return err
+					}
+					return mtx.Commit()
+				}(); err != nil {
 					return nil, 0, err
 				}
 			}
@@ -2489,34 +2485,34 @@ LIMIT ?`, lastBookID, bookVersionMigrationChunkSize)
 			for i, sid := range chunk {
 				args[i] = sid
 			}
-			rows, err := conn.QueryContext(ctx, `
+			if err := func() error {
+				rows, err := conn.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT ubs.source_book_id, ubs.union_book_id
 FROM union_book_sources ubs INDEXED BY idx_union_book_sources_src
-WHERE ubs.source_book_id IN `+Placeholders(len(chunk))+`
+WHERE ubs.source_book_id IN (?...)
   AND NOT EXISTS (
     SELECT 1 FROM union_book_sources w
     WHERE w.union_book_id = ubs.union_book_id AND w.priority < ubs.priority
-  )`, args...)
-			if err != nil {
-				return nil, 0, fmt.Errorf("lookup winning union books: %w", err)
-			}
-			for rows.Next() {
-				var p winPair
-				if err := rows.Scan(&p.sourceBookID, &p.unionBookID); err != nil {
-					rows.Close()
-					return nil, 0, err
+  )`, len(chunk)), args...)
+				if err != nil {
+					return fmt.Errorf("lookup winning union books: %w", err)
 				}
-				if _, already := changedOldVers[p.unionBookID]; already {
-					continue
+				defer rows.Close()
+				for rows.Next() {
+					var p winPair
+					if err := rows.Scan(&p.sourceBookID, &p.unionBookID); err != nil {
+						return err
+					}
+					if _, already := changedOldVers[p.unionBookID]; already {
+						continue
+					}
+					winPairs = append(winPairs, p)
+					neededBookIDs = append(neededBookIDs, p.sourceBookID, p.unionBookID)
 				}
-				winPairs = append(winPairs, p)
-				neededBookIDs = append(neededBookIDs, p.sourceBookID, p.unionBookID)
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
+				return rows.Err()
+			}(); err != nil {
 				return nil, 0, err
 			}
-			rows.Close()
 		}
 
 		if len(winPairs) > 0 {

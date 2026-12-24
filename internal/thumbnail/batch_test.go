@@ -357,6 +357,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'scan')`,
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var id, name string
 		if err := rows.Scan(&id, &name); err != nil {
@@ -364,7 +365,10 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'scan')`,
 		}
 		nameByUnionID[id] = name
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	_ = rows.Close()
 
 	var mu sync.Mutex
 	var touched []string

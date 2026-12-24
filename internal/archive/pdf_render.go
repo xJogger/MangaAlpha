@@ -147,7 +147,7 @@ func (r *pdfRenderer) document(reader *pdfReader, use func(pdfium.Pdfium, refere
 		}
 		return fmt.Errorf("%w: PDFium open: %w", ErrInvalidPDF, err)
 	}
-	defer instance.FPDF_CloseDocument(&requests.FPDF_CloseDocument{Document: doc.Document})
+	defer func() { _, _ = instance.FPDF_CloseDocument(&requests.FPDF_CloseDocument{Document: doc.Document}) }()
 	err = use(instance, doc.Document)
 	if reader.err != nil {
 		return reader.err

@@ -387,26 +387,25 @@ func (s *Store) entityPublicIDMap(ctx context.Context, table string, ids []strin
 		for i, v := range chunk {
 			args[i] = v
 		}
-		rows, err := s.db.QueryContext(ctx,
-			`SELECT id, short_id FROM `+table+` WHERE id IN `+Placeholders(len(chunk)),
-			args...,
-		)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var internalID, shortID string
-			if err := rows.Scan(&internalID, &shortID); err != nil {
-				rows.Close()
-				return nil, err
+		if err := func() error {
+			//nolint:gosec // G202: table is an internal entity table constant passed by package-private callers
+			query := ExpandInPlaceholders(`SELECT id, short_id FROM `+table+` WHERE id IN (?...)`, len(chunk))
+			rows, err := s.db.QueryContext(ctx, query, args...)
+			if err != nil {
+				return err
 			}
-			out[internalID] = firstNonEmpty(shortID, internalID)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+			defer rows.Close()
+			for rows.Next() {
+				var internalID, shortID string
+				if err := rows.Scan(&internalID, &shortID); err != nil {
+					return err
+				}
+				out[internalID] = firstNonEmpty(shortID, internalID)
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
-		rows.Close()
 	}
 	return out, nil
 }

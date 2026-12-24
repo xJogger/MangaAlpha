@@ -37,6 +37,7 @@ func normalizeScanStagingTimestampsTx(ctx context.Context, tx *sql.Tx, runID str
 			col,
 		)
 	}
+	//nolint:gosec // G202: internal static SQL timestamp expressions over fixed column names
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE scan_series_staging SET file_modified_at=`+sqlSanitizeStagedTSExpr("file_modified_at", "?")+
 			` WHERE run_id=? AND `+needsSanitize("file_modified_at"),
@@ -44,6 +45,7 @@ func normalizeScanStagingTimestampsTx(ctx context.Context, tx *sql.Tx, runID str
 	); err != nil {
 		return err
 	}
+	//nolint:gosec // G202: internal static SQL timestamp expressions over fixed column names
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE scan_books_staging SET file_created_at=`+sqlSanitizeStagedTSExpr("file_created_at", "?")+
 			`, file_modified_at=`+sqlSanitizeStagedTSExpr("file_modified_at", "?")+
@@ -106,6 +108,7 @@ WHERE b.run_id=? AND b.series_id=m.staged_id`, runID); err != nil {
 }
 
 func backfillMissingScanShortIDsTx(ctx context.Context, tx *sql.Tx, table, libraryID, runID string) error {
+	//nolint:gosec // G202: table is an internal static literal ("series"|"books")
 	rows, err := tx.QueryContext(ctx,
 		`SELECT id FROM `+table+` WHERE library_id=? AND seen_scan_id=? AND short_id=''`,
 		libraryID, runID,
@@ -113,24 +116,24 @@ func backfillMissingScanShortIDsTx(ctx context.Context, tx *sql.Tx, table, libra
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	var missing []string
 	for rows.Next() {
 		var rowID string
 		if err := rows.Scan(&rowID); err != nil {
-			rows.Close()
 			return err
 		}
 		missing = append(missing, rowID)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return err
 	}
-	rows.Close()
+	_ = rows.Close()
 	if len(missing) == 0 {
 		return nil
 	}
 	minted := id.MintTSIDBatch(len(missing))
+	//nolint:gosec // G202: table is an internal static literal ("series"|"books")
 	stmt, err := tx.PrepareContext(ctx, `UPDATE `+table+` SET short_id=? WHERE id=? AND short_id=''`)
 	if err != nil {
 		return err
@@ -191,6 +194,7 @@ WHERE r.id=? AND l.id=? AND r.status='running' AND r.cancel_requested=0 AND l.en
 	}
 
 	seriesNewBatch := `CASE WHEN created_at<>'' THEN ` + sqlNormTS("created_at") + ` ELSE ? END`
+	//nolint:gosec // G202: seriesNewBatch is a static SQL timestamp normalization expression
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO series(
  id,short_id,library_id,cid,name,relative_path,one_shot,file_modified_at,
@@ -229,6 +233,7 @@ WHERE (series.cid,series.name,series.relative_path,series.one_shot,series.file_m
 	bookExistingContent := sqlNormTS("COALESCE(NULLIF(books.content_updated_at,''), books.created_at)")
 	contentChangedPred := `((excluded.size<>books.size AND NOT (excluded.size=0 AND books.size>0)) OR (excluded.sha1<>books.sha1 AND NOT (books.sha1='' AND excluded.sha1<>'')) OR (COALESCE(excluded.file_modified_at,'')<>COALESCE(` + sqlCleanFileTS("books.file_modified_at") + `,'')))`
 	nextBookContent := `CASE WHEN ` + contentChangedPred + ` THEN ? ELSE ` + bookExistingContent + ` END`
+	//nolint:gosec // G202: timestamp/sort expressions are static SQL fragments; values are bound placeholders
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO books(
  id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
@@ -339,6 +344,7 @@ DELETE FROM series WHERE library_id=?
 	effLatestContent := `COALESCE(NULLIF(r.latest_content,''), ` + effIngest + `)`
 	nextSortMod := `(` + effLatestContent + `) || '|' || COALESCE(r.modified, ` + sqlCleanFileTS("s.file_modified_at") + `, ` + effLatestContent + `)`
 	nextSortCre := `(` + effIngest + `) || '|' || COALESCE(r.created, r.modified, ` + sqlCleanFileTS("s.file_modified_at") + `, ` + effIngest + `)`
+	//nolint:gosec // G202: rollup timestamp/sort expressions are static SQL fragments; values are named bindings
 	if _, err := tx.ExecContext(ctx, `
 WITH rollups AS (
  SELECT b.series_id,
@@ -367,10 +373,11 @@ FROM rollups r WHERE s.id=r.series_id AND (
 		sql.Named("run_id", runID), sql.Named("batch", batchStr)); err != nil {
 		return err
 	}
-	for _, table := range []string{"scan_books_staging", "scan_series_staging"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE run_id=?`, runID); err != nil {
-			return err
-		}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM scan_books_staging WHERE run_id=?`, runID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM scan_series_staging WHERE run_id=?`, runID); err != nil {
+		return err
 	}
 	// Bulk mode suppresses shelf triggers while the catalog and progress are moved.
 	if _, err := tx.ExecContext(ctx, `
@@ -466,6 +473,7 @@ CREATE TEMP TABLE scan_reassigned_books(
 
 func moveReassignedBookState(ctx context.Context, tx *sql.Tx) error {
 	for _, table := range []string{"book_read_progress", "book_read_progress_tombstones", "book_page_progress", "book_download_stats"} {
+		//nolint:gosec // G202: table comes from the inline static literal slice above
 		if _, err := tx.ExecContext(ctx, `
 UPDATE `+table+` AS p SET series_id=m.new_series_id FROM scan_reassigned_books m
 WHERE p.book_id=m.book_id`); err != nil {
@@ -553,6 +561,7 @@ FROM scan_series_successors m WHERE run.series_id=m.old_id AND run.book_id IS NU
 	for _, pair := range []struct{ table, fields string }{
 		{"series_genres", "genre"}, {"series_tags", "tag"}, {"series_authors", "name,role"},
 	} {
+		//nolint:gosec // G202: table/fields come from the inline static literal slice above
 		if _, err := tx.ExecContext(ctx, `
 INSERT OR IGNORE INTO `+pair.table+`(series_id,`+pair.fields+`)
 SELECT next.new_id,`+pair.fields+`
@@ -562,6 +571,7 @@ WHERE NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=next.new_i
 		}
 	}
 	_, fields, _ := strings.Cut(seriesMetadataColumns, ",")
+	//nolint:gosec // G202: fields is sliced from package-static seriesMetadataColumns
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO series_metadata(series_id,`+fields+`)
 SELECT next.new_id,`+fields+`
@@ -573,6 +583,7 @@ WHERE true ON CONFLICT(series_id) DO NOTHING`); err != nil {
 		{"series_source_bindings", "source_id,entry_id,match_origin,confidence,source_generation,updated_at"},
 		{"series_cover_candidates", "source_id,entry_id,cover_kind,cover_ref,is_nsfw,nsfw_known,rank_order,source_generation,updated_at"},
 	} {
+		//nolint:gosec // G202: table/fields come from the inline static literal slice above
 		if _, err := tx.ExecContext(ctx, `
 INSERT OR IGNORE INTO `+pair.table+`(series_id,`+pair.fields+`)
 SELECT next.new_id,`+pair.fields+`

@@ -4,7 +4,7 @@
     "internal/perfbench": {
       "file_count": 7,
       "kind": "dir",
-      "prod_sha256": "81732d541e3d3a0c49557e3a5301675153d0004e74efb1345092afd7b2c563e3",
+      "prod_sha256": "87c0ea8eb453148743bb9cec8121f1bd1c7f09d50ca471b8dac82357a5a6db0f",
       "reason": "纯离线 HTTP 与目录压测基准辅助包，不进入生产服务运行路径"
     }
   }

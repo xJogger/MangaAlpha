@@ -123,19 +123,18 @@ SELECT key, value FROM settings WHERE key IN (?, ?, ?, ?, ?, ?)`,
 	if err != nil {
 		return true
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var k, v string
 		if err := rows.Scan(&k, &v); err != nil {
-			rows.Close()
 			return true
 		}
 		markerVals[k] = v
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return true
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	for _, reqKey := range []string{
 		readingDirectionMigrationKey,
@@ -549,8 +548,7 @@ func (s *Store) BackupTo(ctx context.Context, destPath string) error {
 	}
 	tmpPath := destPath + ".tmp"
 	_ = os.Remove(tmpPath)
-	escaped := strings.ReplaceAll(filepath.ToSlash(tmpPath), "'", "''")
-	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+	if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", filepath.ToSlash(tmpPath)); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("sqlite vacuum backup: %w", err)
 	}

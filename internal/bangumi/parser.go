@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type ParsedQuery struct {
@@ -698,11 +699,8 @@ func stripLeadingSortLetterPrefix(s string) string {
 	if rest == "" || countCJKIdeographs(rest) < 3 {
 		return s
 	}
-	for _, r := range rest {
-		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) {
-			return rest
-		}
-		break
+	if r, _ := utf8.DecodeRuneInString(rest); unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) {
+		return rest
 	}
 	return s
 }
@@ -1506,10 +1504,9 @@ func isLikelyLatinPersonName(s string) bool {
 }
 
 func isStrongDashPart(s string) bool {
-	runes := []rune(s)
 	han := 0
 	latin := 0
-	for _, r := range runes {
+	for _, r := range s {
 		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) {
 			han++
 		} else if unicode.IsLetter(r) {

@@ -109,14 +109,14 @@ func (f *epubTestFixture) hookEPUBOpener() {
 	openField := epubField.Elem().FieldByName("open")
 	hook := reflect.NewAt(openField.Type(), openField.Addr().UnsafePointer()).Elem()
 	orig := hook.Interface().(opener)
-	hook.Set(reflect.ValueOf(opener(func(ctx context.Context, book database.Book) (archive.ReaderAtCloser, int64, error) {
+	hook.Set(reflect.ValueOf(func(ctx context.Context, book database.Book) (archive.ReaderAtCloser, int64, error) {
 		f.opens.Add(1)
 		r, sz, err := orig(ctx, book)
 		if err != nil {
 			return nil, 0, err
 		}
 		return epubCountingReaderAtCloser{ReaderAtCloser: r, reads: &f.reads}, sz, nil
-	})))
+	}))
 }
 
 func (f *epubTestFixture) seedLocalBook(libID, seriesID, bookID, fileName string, raw []byte, nsfw bool) database.Book {

@@ -327,29 +327,29 @@ SELECT EXISTS(SELECT 1 FROM scan_runs WHERE library_id=? AND status IN ('queued'
 				for _, pcid := range chunk {
 					args = append(args, pcid)
 				}
-				rows, err := tx.QueryContext(ctx, `
+				if err := func() error {
+					rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT id,short_id,series_id,file_id,parent_cid,name,size,pick_code,sha1,
  file_created_at,file_modified_at,number_sort,created_at,content_updated_at,sort_created_at,sort_modified_at
 FROM books
-WHERE library_id=? AND parent_cid IN `+Placeholders(len(chunk)), args...)
-				if err != nil {
-					return err
-				}
-				for rows.Next() {
-					var b scopedExistingBook
-					if err := rows.Scan(&b.ID, &b.ShortID, &b.SeriesID, &b.FileID, &b.ParentCID, &b.Name, &b.Size,
-						&b.PickCode, &b.SHA1, &b.FileCreatedAt, &b.FileModifiedAt, &b.NumberSort,
-						&b.CreatedAt, &b.ContentUpdatedAt, &b.SortCreatedAt, &b.SortModifiedAt); err != nil {
-						rows.Close()
+WHERE library_id=? AND parent_cid IN (?...)`, len(chunk)), args...)
+					if err != nil {
 						return err
 					}
-					existingTargetBooks[b.FileID] = b
-				}
-				if err := rows.Err(); err != nil {
-					rows.Close()
+					defer rows.Close()
+					for rows.Next() {
+						var b scopedExistingBook
+						if err := rows.Scan(&b.ID, &b.ShortID, &b.SeriesID, &b.FileID, &b.ParentCID, &b.Name, &b.Size,
+							&b.PickCode, &b.SHA1, &b.FileCreatedAt, &b.FileModifiedAt, &b.NumberSort,
+							&b.CreatedAt, &b.ContentUpdatedAt, &b.SortCreatedAt, &b.SortModifiedAt); err != nil {
+							return err
+						}
+						existingTargetBooks[b.FileID] = b
+					}
+					return rows.Err()
+				}(); err != nil {
 					return err
 				}
-				rows.Close()
 			}
 
 			// 2. Also load existing books by desired file_id to detect cross-directory moves.
@@ -369,29 +369,29 @@ WHERE library_id=? AND parent_cid IN `+Placeholders(len(chunk)), args...)
 				for _, fid := range chunk {
 					args = append(args, fid)
 				}
-				rows, err := tx.QueryContext(ctx, `
+				if err := func() error {
+					rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT id,short_id,series_id,file_id,parent_cid,name,size,pick_code,sha1,
  file_created_at,file_modified_at,number_sort,created_at,content_updated_at,sort_created_at,sort_modified_at
 FROM books
-WHERE library_id=? AND file_id IN `+Placeholders(len(chunk)), args...)
-				if err != nil {
-					return err
-				}
-				for rows.Next() {
-					var b scopedExistingBook
-					if err := rows.Scan(&b.ID, &b.ShortID, &b.SeriesID, &b.FileID, &b.ParentCID, &b.Name, &b.Size,
-						&b.PickCode, &b.SHA1, &b.FileCreatedAt, &b.FileModifiedAt, &b.NumberSort,
-						&b.CreatedAt, &b.ContentUpdatedAt, &b.SortCreatedAt, &b.SortModifiedAt); err != nil {
-						rows.Close()
+WHERE library_id=? AND file_id IN (?...)`, len(chunk)), args...)
+					if err != nil {
 						return err
 					}
-					existingByFile[b.FileID] = b
-				}
-				if err := rows.Err(); err != nil {
-					rows.Close()
+					defer rows.Close()
+					for rows.Next() {
+						var b scopedExistingBook
+						if err := rows.Scan(&b.ID, &b.ShortID, &b.SeriesID, &b.FileID, &b.ParentCID, &b.Name, &b.Size,
+							&b.PickCode, &b.SHA1, &b.FileCreatedAt, &b.FileModifiedAt, &b.NumberSort,
+							&b.CreatedAt, &b.ContentUpdatedAt, &b.SortCreatedAt, &b.SortModifiedAt); err != nil {
+							return err
+						}
+						existingByFile[b.FileID] = b
+					}
+					return rows.Err()
+				}(); err != nil {
 					return err
 				}
-				rows.Close()
 			}
 
 			// 3. Load existing series in scope strictly by natural key (library_id, cid) and by existing book series_ids.
@@ -412,28 +412,28 @@ WHERE library_id=? AND file_id IN `+Placeholders(len(chunk)), args...)
 				for _, cid := range chunk {
 					args = append(args, cid)
 				}
-				rows, err := tx.QueryContext(ctx, `
+				if err := func() error {
+					rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT id,short_id,cid,name,relative_path,one_shot,file_modified_at,
  ingest_batch_at,latest_book_content_updated_at,sort_created_at,sort_modified_at,created_at
-FROM series WHERE library_id=? AND cid IN `+Placeholders(len(chunk)), args...)
-				if err != nil {
-					return err
-				}
-				for rows.Next() {
-					var es scopedExistingSeries
-					if err := rows.Scan(&es.ID, &es.ShortID, &es.CID, &es.Name, &es.RelativePath, &es.OneShot, &es.FileModifiedAt,
-						&es.IngestBatchAt, &es.LatestBookContentUpdatedAt, &es.SortCreatedAt, &es.SortModifiedAt, &es.CreatedAt); err != nil {
-						rows.Close()
+FROM series WHERE library_id=? AND cid IN (?...)`, len(chunk)), args...)
+					if err != nil {
 						return err
 					}
-					existingSeries[es.ID] = es
-					existingSeriesByCID[es.CID] = es
-				}
-				if err := rows.Err(); err != nil {
-					rows.Close()
+					defer rows.Close()
+					for rows.Next() {
+						var es scopedExistingSeries
+						if err := rows.Scan(&es.ID, &es.ShortID, &es.CID, &es.Name, &es.RelativePath, &es.OneShot, &es.FileModifiedAt,
+							&es.IngestBatchAt, &es.LatestBookContentUpdatedAt, &es.SortCreatedAt, &es.SortModifiedAt, &es.CreatedAt); err != nil {
+							return err
+						}
+						existingSeries[es.ID] = es
+						existingSeriesByCID[es.CID] = es
+					}
+					return rows.Err()
+				}(); err != nil {
 					return err
 				}
-				rows.Close()
 			}
 
 			seriesIDSet := make(map[string]struct{}, len(existingByFile))
@@ -448,28 +448,28 @@ FROM series WHERE library_id=? AND cid IN `+Placeholders(len(chunk)), args...)
 				for i, sid := range chunk {
 					args[i] = sid
 				}
-				rows, err := tx.QueryContext(ctx, `
+				if err := func() error {
+					rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT id,short_id,cid,name,relative_path,one_shot,file_modified_at,
  ingest_batch_at,latest_book_content_updated_at,sort_created_at,sort_modified_at,created_at
-FROM series WHERE id IN `+Placeholders(len(chunk)), args...)
-				if err != nil {
-					return err
-				}
-				for rows.Next() {
-					var es scopedExistingSeries
-					if err := rows.Scan(&es.ID, &es.ShortID, &es.CID, &es.Name, &es.RelativePath, &es.OneShot, &es.FileModifiedAt,
-						&es.IngestBatchAt, &es.LatestBookContentUpdatedAt, &es.SortCreatedAt, &es.SortModifiedAt, &es.CreatedAt); err != nil {
-						rows.Close()
+FROM series WHERE id IN (?...)`, len(chunk)), args...)
+					if err != nil {
 						return err
 					}
-					existingSeries[es.ID] = es
-					existingSeriesByCID[es.CID] = es
-				}
-				if err := rows.Err(); err != nil {
-					rows.Close()
+					defer rows.Close()
+					for rows.Next() {
+						var es scopedExistingSeries
+						if err := rows.Scan(&es.ID, &es.ShortID, &es.CID, &es.Name, &es.RelativePath, &es.OneShot, &es.FileModifiedAt,
+							&es.IngestBatchAt, &es.LatestBookContentUpdatedAt, &es.SortCreatedAt, &es.SortModifiedAt, &es.CreatedAt); err != nil {
+							return err
+						}
+						existingSeries[es.ID] = es
+						existingSeriesByCID[es.CID] = es
+					}
+					return rows.Err()
+				}(); err != nil {
 					return err
 				}
-				rows.Close()
 			}
 			for _, es := range existingSeries {
 				if strings.TrimSpace(es.RelativePath) != "" {
@@ -744,26 +744,26 @@ WHERE cover_kind='imported_file' AND book_id IN `+Placeholders(len(chunk)), args
 					for i, sid := range chunk {
 						args[i] = sid
 					}
-					rows, err := tx.QueryContext(ctx, `
+					if err := func() error {
+						rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT s.id FROM series s
-WHERE s.id IN `+Placeholders(len(chunk))+`
-  AND NOT EXISTS (SELECT 1 FROM books b WHERE b.series_id=s.id)`, args...)
-					if err != nil {
-						return err
-					}
-					for rows.Next() {
-						var sid string
-						if err := rows.Scan(&sid); err != nil {
-							rows.Close()
+WHERE s.id IN (?...)
+  AND NOT EXISTS (SELECT 1 FROM books b WHERE b.series_id=s.id)`, len(chunk)), args...)
+						if err != nil {
 							return err
 						}
-						seriesToDelete = append(seriesToDelete, sid)
-					}
-					if err := rows.Err(); err != nil {
-						rows.Close()
+						defer rows.Close()
+						for rows.Next() {
+							var sid string
+							if err := rows.Scan(&sid); err != nil {
+								return err
+							}
+							seriesToDelete = append(seriesToDelete, sid)
+						}
+						return rows.Err()
+					}(); err != nil {
 						return err
 					}
-					rows.Close()
 				}
 			}
 			slices.Sort(seriesToDelete)
@@ -825,14 +825,15 @@ WHERE cover_kind='imported_file' AND series_id IN `+Placeholders(len(chunk)), ar
 					args = append(args, sid)
 				}
 				args = append(args, sql.Named("batch", now))
-				res, err := tx.ExecContext(ctx, `
+				//nolint:gosec // G202: rollup timestamp/sort expressions are static SQL fragments; series IDs and batch are bound
+				res, err := tx.ExecContext(ctx, ExpandInPlaceholders(`
 WITH rollups AS (
   SELECT series_id,
          count(*) AS n,
          MAX(`+sqlCleanFileTS("file_modified_at")+`) AS modified,
          MAX(`+sqlCleanFileTS("file_created_at")+`) AS created,
          MAX(`+sqlNormTS("COALESCE(NULLIF(content_updated_at,''), created_at)")+`) AS latest_content
-  FROM books WHERE series_id IN `+Placeholders(len(chunk))+` GROUP BY series_id
+  FROM books WHERE series_id IN (?...) GROUP BY series_id
 )
 UPDATE series AS s
 SET books_count=r.n,
@@ -847,7 +848,7 @@ WHERE s.id=r.series_id AND (
   (s.books_count,s.latest_book_modified_at,s.latest_book_created_at,
    s.ingest_batch_at,s.latest_book_content_updated_at,s.sort_modified_at,s.sort_created_at)
   IS NOT (r.n,r.modified,r.created,`+effIngest+`,`+effLatestContent+`,`+nextSortMod+`,`+nextSortCre+`)
-)`, args...)
+)`, len(chunk)), args...)
 				if err != nil {
 					return err
 				}

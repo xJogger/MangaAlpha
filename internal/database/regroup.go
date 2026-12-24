@@ -254,20 +254,19 @@ func regroupLibraryOneShotTx(ctx context.Context, tx *sql.Tx, lib Library) (Regr
 	if err != nil {
 		return RegroupResult{}, err
 	}
+	defer sRows.Close()
 	for sRows.Next() {
 		var es existingRegroupSeries
 		var cid string
 		if err := sRows.Scan(&es.id, &es.shortID, &cid, &es.ingestBatchAt); err != nil {
-			sRows.Close()
 			return RegroupResult{}, err
 		}
 		existingByCID[cid] = es
 	}
 	if err := sRows.Err(); err != nil {
-		sRows.Close()
 		return RegroupResult{}, err
 	}
-	sRows.Close()
+	_ = sRows.Close()
 
 	rows, err := tx.QueryContext(ctx, `
 SELECT b.id,b.file_id,b.parent_cid,b.name,b.file_modified_at,b.content_updated_at,b.created_at,s.relative_path,s.one_shot
@@ -430,6 +429,7 @@ DELETE FROM series WHERE library_id=?
 	effLatestContent := `COALESCE(NULLIF(r.latest_content,''), ` + effIngest + `)`
 	nextSortMod := `(` + effLatestContent + `) || '|' || COALESCE(r.modified, ` + sqlCleanFileTS("s.file_modified_at") + `, ` + effLatestContent + `)`
 	nextSortCre := `(` + effIngest + `) || '|' || COALESCE(r.created, r.modified, ` + sqlCleanFileTS("s.file_modified_at") + `, ` + effIngest + `)`
+	//nolint:gosec // G202: sqlCleanFileTS/sqlNormTS emit hardcoded SQL column expressions; values bound via named params
 	if _, err := tx.ExecContext(ctx, `
 WITH rollups AS (
  SELECT t.series_id,

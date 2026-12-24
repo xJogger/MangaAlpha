@@ -235,21 +235,21 @@ func (s *Store) BooksWithExternalCover(ctx context.Context, bookIDs []string, sh
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		rows, err := s.db.QueryContext(ctx, booksWithExternalCoverQuery(len(chunk)), args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return nil, err
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, booksWithExternalCoverQuery(len(chunk)), args...)
+			if err != nil {
+				return err
 			}
-			result[id] = true
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
+			defer rows.Close()
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					return err
+				}
+				result[id] = true
+			}
+			return rows.Err()
+		}(); err != nil {
 			return nil, err
 		}
 	}
@@ -405,17 +405,17 @@ ORDER BY cover_ref`, seriesID, seriesID)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	var refs []string
 	for rows.Next() {
 		var ref string
 		if err := rows.Scan(&ref); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		refs = append(refs, ref)
 	}
 	err = rows.Err()
-	rows.Close()
+	_ = rows.Close()
 	if err != nil {
 		return nil, err
 	}

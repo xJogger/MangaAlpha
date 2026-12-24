@@ -1179,7 +1179,7 @@ func TestThirdPartyClientKoboSyncDismissUnblockAndTokenRedaction(t *testing.T) {
 	}
 
 	// Next incremental sync commits removals for both alias1 and alias2 on devA; devB is unaffected.
-	remA, tokA := doKoboSync(devAPath, tokA)
+	remA, _ := doKoboSync(devAPath, tokA)
 	if len(remA) != 2 {
 		t.Fatalf("devA post-delete sync len=%d, want 2 ChangedEntitlement removals: %+v", len(remA), remA)
 	}
