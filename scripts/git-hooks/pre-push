@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Dual-layer versioned Git pre-push guard (WP4):
+# Dual-layer versioned Git pre-push guard (WP4 + Lock 0):
+#   Pass 0 / Lock 0 (remote refs/tags/v*): forbids deleting or overwriting existing remote v* tags
+#     unless explicitly unlocked via MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 + MA_ALLOW_TAG_REWRITE_REASON.
 #   Layer 1 (ALL branches & tags, ZERO waiver): full-history privacy/secret scan.
+#   Decisions check (non-delete pushes): verifies docs/DECISIONS.md constant bindings when present.
 #   Layer 2 (v* tags):
 #     - 4 NON-WAIVABLE pre-locks (2.1 no branch+v* mixed push, 2.2 tag SHA == remote main HEAD,
 #       2.3 local docs drift + formal vX.Y.Z changelog draft check if sibling docs repo is present,
 #       2.4 cloud GitHub Actions Attempt-1 green for CI and Extended Verification).
 #     - Formal vX.Y.Z tags: blast-radius required gate receipts check with audited 2A
-#       human-approved break-glass waiver (for local receipts only; never waives Layer 1 or Locks 2.1-2.4).
+#       human-approved break-glass waiver (for local receipts only; never waives Lock 0, Layer 1, or Locks 2.1-2.4).
 set -euo pipefail
 
 REMOTE_NAME="${1:-origin}"
@@ -24,6 +27,7 @@ fi
 
 PRIVACY_SCANNER="${REPO_ROOT}/scripts/privacy-history-scan.py"
 GATES_TOOL="${REPO_ROOT}/scripts/compute-required-gates.py"
+DECISIONS_VERIFIER="${REPO_ROOT}/scripts/verify-decisions.py"
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "[PRE-PUSH ERROR] python3 is required for pre-push guards." >&2
@@ -212,7 +216,8 @@ if failures:
 PY
 }
 
-# Pre-scan pushed refs for mixed branch + v* tag detection (Lock 2.1).
+# Pre-scan pushed refs for mixed branch + v* tag detection (Lock 2.1) and non-delete flag.
+HAS_NON_DELETE_PUSH=0
 HAS_NON_DELETE_BRANCH=0
 FIRST_BRANCH_REF=""
 HAS_NON_DELETE_VTAG=0
@@ -222,6 +227,7 @@ for entry in "${PUSH_LINES[@]}"; do
   if [[ -z "${local_oid:-}" ]] || is_zero_oid "${local_oid}"; then
     continue
   fi
+  HAS_NON_DELETE_PUSH=1
   if [[ "${remote_ref}" == refs/heads/* || "${local_ref}" == refs/heads/* ]]; then
     HAS_NON_DELETE_BRANCH=1
     if [[ -z "${FIRST_BRANCH_REF}" ]]; then
@@ -234,6 +240,88 @@ for entry in "${PUSH_LINES[@]}"; do
       FIRST_VTAG_REF="${remote_ref:-${local_ref}}"
     fi
   fi
+done
+
+# ---------------------------------------------------------------------------
+# Pass 0 / Lock 0: Remote v* release tag immutability lock (forbid delete / overwrite)
+# INVARIANT(§6.13): Deleting or overwriting any remote refs/tags/v* is blocked unconditionally
+# unless BOTH MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 AND non-empty MA_ALLOW_TAG_REWRITE_REASON
+# are explicitly set by the user (MA_GATE_WAIVER_* NEVER unlocks Lock 0).
+# ---------------------------------------------------------------------------
+lock0_remote_target="${REMOTE_URL:-${REMOTE_NAME}}"
+for entry in "${PUSH_LINES[@]}"; do
+  read -r local_ref local_oid remote_ref remote_oid <<< "${entry}"
+  if [[ ! "${remote_ref:-}" =~ ^refs/tags/v ]]; then
+    continue
+  fi
+
+  tag_rewrite_action=""
+  existing_remote_oid="${remote_oid:-}"
+  if [[ -z "${local_oid:-}" ]] || is_zero_oid "${local_oid}"; then
+    tag_rewrite_action="delete"
+  else
+    local_oid_lc="$(printf '%s' "${local_oid}" | tr '[:upper:]' '[:lower:]')"
+    remote_oid_lc="$(printf '%s' "${remote_oid:-}" | tr '[:upper:]' '[:lower:]')"
+    if [[ -n "${remote_oid_lc}" ]] && ! is_zero_oid "${remote_oid_lc}" && [[ "${remote_oid_lc}" != "${local_oid_lc}" ]]; then
+      tag_rewrite_action="overwrite"
+      existing_remote_oid="${remote_oid_lc}"
+    else
+      # Always query live remote tag state via ls-remote to guard against stale local ref cache.
+      set +e
+      ls_tag_out="$(git -C "${REPO_ROOT}" ls-remote -- "${lock0_remote_target}" "${remote_ref}" </dev/null 2>/dev/null)"
+      ls_tag_rc=$?
+      set -e
+      if [[ "${ls_tag_rc}" -ne 0 ]]; then
+        {
+          echo "========================================================================"
+          echo "[PRE-PUSH BLOCKED][LOCK 0] Failed to query remote tag state via ls-remote!"
+          echo "  Ref    : ${remote_ref}"
+          echo "  Remote : ${REMOTE_LABEL}"
+          echo "  Policy : Lock 0 fail-closes when remote tag existence cannot be verified."
+          echo "========================================================================"
+        } >&2
+        exit 1
+      fi
+      live_tag_oid="$(printf '%s\n' "${ls_tag_out}" | awk -v ref="${remote_ref}" '$2 == ref { print tolower($1); exit }')"
+      if [[ -n "${live_tag_oid}" && "${live_tag_oid}" != "${local_oid_lc}" ]]; then
+        tag_rewrite_action="overwrite"
+        existing_remote_oid="${live_tag_oid}"
+      fi
+    fi
+  fi
+
+  if [[ -z "${tag_rewrite_action}" ]]; then
+    continue
+  fi
+
+  raw_tag_reason="${MA_ALLOW_TAG_REWRITE_REASON:-}"
+  trimmed_tag_reason="$(python3 -c 'import sys; print(" ".join(sys.argv[1].split()))' "${raw_tag_reason}")"
+  if [[ "${MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER:-}" == "1" && -n "${trimmed_tag_reason}" ]]; then
+    {
+      echo "+======================================================================+"
+      echo "| [PRE-PUSH WARNING][LOCK 0 TAG REWRITE BREAK-GLASS ACTIVE]            |"
+      echo "| Action        : ${tag_rewrite_action}"
+      echo "| Remote Ref    : ${remote_ref}"
+      echo "| Remote OID    : ${existing_remote_oid:-<unknown>}"
+      echo "| Local OID     : ${local_oid:-<delete>}"
+      echo "| Reason        : ${trimmed_tag_reason}"
+      echo "+======================================================================+"
+    } >&2
+    continue
+  fi
+
+  {
+    echo "========================================================================"
+    echo "[PRE-PUSH BLOCKED][LOCK 0] Remote v* release tag ${tag_rewrite_action} is forbidden!"
+    echo "  Remote Ref : ${remote_ref}"
+    echo "  Remote OID : ${existing_remote_oid:-<remote>}"
+    echo "  Local OID  : ${local_oid:-<delete>}"
+    echo "  Policy     : Remote v* tags are immutable (MA_GATE_WAIVER_* cannot unlock Lock 0)."
+    echo "  Break-Glass (explicit user approval ONLY):"
+    echo "    MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 MA_ALLOW_TAG_REWRITE_REASON=\"<reason>\" git push ..."
+    echo "========================================================================"
+  } >&2
+  exit 1
 done
 
 # ---------------------------------------------------------------------------
@@ -267,6 +355,22 @@ for entry in "${PUSH_LINES[@]}"; do
     exit 1
   fi
 done
+
+# ---------------------------------------------------------------------------
+# Decisions Ledger Check (non-delete pushes when verifier & docs/DECISIONS.md exist)
+# ---------------------------------------------------------------------------
+if [[ "${HAS_NON_DELETE_PUSH}" -eq 1 && -f "${DECISIONS_VERIFIER}" && -f "${REPO_ROOT}/docs/DECISIONS.md" ]]; then
+  if ! python3 "${DECISIONS_VERIFIER}" --repo "${REPO_ROOT}" </dev/null >/dev/null; then
+    {
+      echo "========================================================================"
+      echo "[PRE-PUSH BLOCKED][DECISIONS] docs/DECISIONS.md verification FAILED!"
+      echo "  Script : ${DECISIONS_VERIFIER}"
+      echo "  Action : Run 'python3 scripts/verify-decisions.py' and fix drift before pushing."
+      echo "========================================================================"
+    } >&2
+    exit 1
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # Pass 2 / Layer 2: Release tag (v*) 4 non-waivable pre-locks + gate receipts

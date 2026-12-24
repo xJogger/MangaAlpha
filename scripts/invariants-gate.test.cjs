@@ -1923,6 +1923,10 @@ test('invariant: §6.13/§6.14 WP4 dual-layer pre-push/receipts & WP5 5A zero-to
   const prePush = fs.readFileSync(path.join(REPO_ROOT, 'scripts/git-hooks/pre-push'), 'utf8');
   assert.match(prePush, /" "\.join\(sys\.argv\[1\]\.split\(\)\)/);
   for (const lockToken of [
+    'LOCK 0',
+    'MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER',
+    'MA_ALLOW_TAG_REWRITE_REASON',
+    'verify-decisions.py',
     'LOCK 2.1',
     'LOCK 2.2',
     'LOCK 2.3',
@@ -4375,114 +4379,141 @@ test('invariant: pass fingerprint seals under docs/invariants/seals/*.json verif
   }
 });
 
-test('invariant: docs/AI_ARCHITECTURAL_TRADEOFFS.md structure, link & Go source constant parity', () => {
-  const tradeoffsPath = path.join(REPO_ROOT, 'docs/AI_ARCHITECTURAL_TRADEOFFS.md');
-  assert.equal(fs.existsSync(tradeoffsPath), true, 'docs/AI_ARCHITECTURAL_TRADEOFFS.md must exist');
+test('invariant: docs/DECISIONS.md dual-column structure, byte budget, link & Go source constant parity', () => {
+  const legacyPath = path.join(REPO_ROOT, 'docs/AI_ARCHITECTURAL_TRADEOFFS.md');
+  assert.equal(fs.existsSync(legacyPath), false, 'legacy docs/AI_ARCHITECTURAL_TRADEOFFS.md must be removed');
 
-  const raw = fs.readFileSync(tradeoffsPath, 'utf8').replace(/\r\n/g, '\n');
-  const lines = raw.endsWith('\n') ? raw.slice(0, -1).split('\n') : raw.split('\n');
-  assert.ok(lines.length > 0 && lines.length <= 130, `docs/AI_ARCHITECTURAL_TRADEOFFS.md has ${lines.length} lines, limit is 130`);
+  const decisionsPath = path.join(REPO_ROOT, 'docs/DECISIONS.md');
+  assert.equal(fs.existsSync(decisionsPath), true, 'docs/DECISIONS.md must exist');
 
-  const sectionNums = [];
-  for (const line of lines) {
-    const m = /^##\s+(\d+)\.\s+\S/.exec(line);
-    if (m) sectionNums.push(Number(m[1]));
-  }
-  assert.deepEqual(
-    sectionNums,
-    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-    'docs/AI_ARCHITECTURAL_TRADEOFFS.md must define exactly 10 numbered sections (## 1. .. ## 10.)'
+  const rawBuf = fs.readFileSync(decisionsPath);
+  assert.ok(
+    rawBuf.length > 0 && rawBuf.length <= 5400,
+    `docs/DECISIONS.md is ${rawBuf.length} UTF-8 bytes, limit is 5400`
   );
+  const raw = rawBuf.toString('utf8').replace(/\r\n/g, '\n');
+
+  for (let i = 1; i <= 8; i += 1) {
+    const id = `UD-${String(i).padStart(2, '0')}`;
+    assert.equal(raw.includes(id), true, `docs/DECISIONS.md must define ${id}`);
+  }
+  for (let i = 1; i <= 10; i += 1) {
+    const id = `AT-${String(i).padStart(2, '0')}`;
+    assert.equal(raw.includes(id), true, `docs/DECISIONS.md must define ${id}`);
+  }
 
   const overview = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
   assert.equal(
-    overview.includes('AI_ARCHITECTURAL_TRADEOFFS.md'),
+    overview.includes('DECISIONS.md'),
     true,
-    'docs/INVARIANTS.md must link to AI_ARCHITECTURAL_TRADEOFFS.md'
+    'docs/INVARIANTS.md must link to DECISIONS.md'
   );
+  assert.equal(
+    overview.includes('AI_ARCHITECTURAL_TRADEOFFS.md'),
+    false,
+    'docs/INVARIANTS.md must not link to legacy AI_ARCHITECTURAL_TRADEOFFS.md'
+  );
+
+  const verifierOut = execFileSync(
+    'python3',
+    [path.join(REPO_ROOT, 'scripts/verify-decisions.py'), '--repo', REPO_ROOT, '--json'],
+    { encoding: 'utf8' }
+  );
+  const verifierJson = JSON.parse(verifierOut);
+  assert.equal(verifierJson.ok, true, `scripts/verify-decisions.py failed: ${JSON.stringify(verifierJson.errors)}`);
+  assert.ok(verifierJson.ud >= 8, `expected >= 8 UD entries, got ${verifierJson.ud}`);
+  assert.ok(verifierJson.at >= 10, `expected >= 10 AT entries, got ${verifierJson.at}`);
+  assert.ok(verifierJson.bindings >= 33, `expected >= 33 constant bindings, got ${verifierJson.bindings}`);
+  assert.ok(verifierJson.size_bytes <= 5400, `expected size_bytes <= 5400, got ${verifierJson.size_bytes}`);
 
   const constantParityChecks = [
     {
+      name: 'defaultSQLiteCacheSizeKB',
+      docNeedle: 'internal/database/store.go: defaultSQLiteCacheSizeKB = -16384',
+      file: 'internal/database/store.go',
+      goRe: /\bdefaultSQLiteCacheSizeKB\s*=\s*-16384\b/,
+    },
+    {
       name: 'nonDeferForegroundBudget',
-      docNeedle: 'nonDeferForegroundBudget = 4s',
+      docNeedle: 'internal/thumbnail/service.go: nonDeferForegroundBudget = 4 * time.Second',
       file: 'internal/thumbnail/service.go',
       goRe: /\bnonDeferForegroundBudget\s*=\s*4\s*\*\s*time\.Second\b/,
     },
     {
       name: 'queuedForegroundBudget',
-      docNeedle: 'queuedForegroundBudget = 60ms',
+      docNeedle: 'internal/thumbnail/service.go: queuedForegroundBudget = 60 * time.Millisecond',
       file: 'internal/thumbnail/service.go',
       goRe: /\bqueuedForegroundBudget\s*=\s*60\s*\*\s*time\.Millisecond\b/,
     },
     {
       name: 'defaultForegroundBudget',
-      docNeedle: 'defaultForegroundBudget = 1500ms',
+      docNeedle: 'internal/thumbnail/service.go: defaultForegroundBudget = 1500 * time.Millisecond',
       file: 'internal/thumbnail/service.go',
       goRe: /\bdefaultForegroundBudget\s*=\s*1500\s*\*\s*time\.Millisecond\b/,
     },
     {
       name: 'groupedShelfMaxBytes',
-      docNeedle: 'groupedShelfMaxBytes = 32 << 20',
+      docNeedle: 'internal/database/shelf_cache.go: groupedShelfMaxBytes = 32 << 20',
       file: 'internal/database/shelf_cache.go',
       goRe: /\bgroupedShelfMaxBytes\s*=\s*32\s*<<\s*20\b/,
     },
     {
       name: 'maxResamplePixels',
-      docNeedle: 'maxResamplePixels = 40_000_000',
+      docNeedle: 'internal/httpserver/low_bandwidth.go: maxResamplePixels = 40_000_000',
       file: 'internal/httpserver/low_bandwidth.go',
       goRe: /\bmaxResamplePixels\s*=\s*40_000_000\b/,
     },
     {
       name: 'einkOffloadMaxEdge',
-      docNeedle: 'einkOffloadMaxEdge = 3200',
+      docNeedle: 'internal/httpserver/eink_offload.go: einkOffloadMaxEdge = 3200',
       file: 'internal/httpserver/eink_offload.go',
       goRe: /\beinkOffloadMaxEdge\s*=\s*3200\b/,
     },
     {
       name: 'einkOffloadMaxScaledPixels',
-      docNeedle: 'einkOffloadMaxScaledPixels = 24_000_000',
+      docNeedle: 'internal/httpserver/eink_offload.go: einkOffloadMaxScaledPixels = 24_000_000',
       file: 'internal/httpserver/eink_offload.go',
       goRe: /\beinkOffloadMaxScaledPixels\s*=\s*24_000_000\b/,
     },
     {
       name: 'einkOffloadQueueTimeout',
-      docNeedle: 'einkOffloadQueueTimeout = 3 * time.Second',
+      docNeedle: 'internal/httpserver/eink_offload.go: einkOffloadQueueTimeout = 3 * time.Second',
       file: 'internal/httpserver/eink_offload.go',
       goRe: /\beinkOffloadQueueTimeout\s*=\s*3\s*\*\s*time\.Second\b/,
     },
     {
       name: 'maxStreamingScratchBytes',
-      docNeedle: 'maxStreamingScratchBytes = 900 * 1024',
+      docNeedle: 'internal/einkimg/filters.go: maxStreamingScratchBytes = 900 * 1024',
       file: 'internal/einkimg/filters.go',
       goRe: /\bmaxStreamingScratchBytes\s*=\s*900\s*\*\s*1024\b/,
     },
     {
       name: 'pdfParseBudget',
-      docNeedle: 'pdfParseBudget = 96 << 20',
+      docNeedle: 'internal/archive/pdf_syntax.go: pdfParseBudget = 96 << 20',
       file: 'internal/archive/pdf_syntax.go',
       goRe: /\bpdfParseBudget\s*=\s*96\s*<<\s*20\b/,
     },
     {
       name: 'AutoPreconvertWindowSize',
-      docNeedle: 'AutoPreconvertWindowSize = 10',
+      docNeedle: 'internal/kobo/service.go: AutoPreconvertWindowSize = 10',
       file: 'internal/kobo/service.go',
       goRe: /\bAutoPreconvertWindowSize\s*=\s*10\b/,
     },
     {
       name: 'failedCooldownDuration',
-      docNeedle: 'failedCooldownDuration = time.Hour',
+      docNeedle: 'internal/kobo/service.go: failedCooldownDuration = time.Hour',
       file: 'internal/kobo/service.go',
       goRe: /\bfailedCooldownDuration\s*=\s*time\.Hour\b/,
     },
     {
       name: 'DefaultConversionQPS',
-      docNeedle: 'DefaultConversionQPS = 1.0',
+      docNeedle: 'internal/kobo/queue.go: DefaultConversionQPS = 1.0',
       file: 'internal/kobo/queue.go',
       goRe: /\bDefaultConversionQPS\s*=\s*1\.0\b/,
     },
     {
       name: 'searchFTSSyncInlineLimit',
-      docNeedle: 'searchFTSSyncInlineLimit = 500',
+      docNeedle: 'internal/database/search_fts.go: searchFTSSyncInlineLimit = 500',
       file: 'internal/database/search_fts.go',
       goRe: /\bsearchFTSSyncInlineLimit\s*=\s*500\b/,
     },
@@ -4493,12 +4524,7 @@ test('invariant: docs/AI_ARCHITECTURAL_TRADEOFFS.md structure, link & Go source 
     assert.equal(
       raw.includes(check.docNeedle),
       true,
-      `docs/AI_ARCHITECTURAL_TRADEOFFS.md must accurately document ${check.docNeedle}`
-    );
-    assert.equal(
-      raw.includes(check.file),
-      true,
-      `docs/AI_ARCHITECTURAL_TRADEOFFS.md must cite source file ${check.file} for ${check.name}`
+      `docs/DECISIONS.md must accurately bind ${check.docNeedle}`
     );
     if (!fileCache.has(check.file)) {
       fileCache.set(check.file, fs.readFileSync(path.join(REPO_ROOT, check.file), 'utf8'));
@@ -4506,7 +4532,7 @@ test('invariant: docs/AI_ARCHITECTURAL_TRADEOFFS.md structure, link & Go source 
     assert.match(
       fileCache.get(check.file),
       check.goRe,
-      `${check.file} declaration for ${check.name} drifted from docs/AI_ARCHITECTURAL_TRADEOFFS.md`
+      `${check.file} declaration for ${check.name} drifted from docs/DECISIONS.md`
     );
   }
 });

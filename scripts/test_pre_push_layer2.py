@@ -529,8 +529,18 @@ class PrePushLayer2HardLocksTests(unittest.TestCase):
             remote_tags = _run(["git", "tag", "-l"], cwd=bare).stdout.splitlines()
             self.assertIn("v4.5.9", remote_tags)
 
-            # 3. Deleting a tag does NOT trigger Locks 2.1-2.4.
-            res_delete = _run(["git", "push", "origin", ":refs/tags/v4.5.9"], cwd=clone, env=base_env, check=False)
+            # 3. Deleting a v* tag is blocked by Lock 0 by default, and with Lock 0 break-glass
+            #    succeeds cleanly without triggering Locks 2.1-2.4.
+            res_delete_blocked = _run(["git", "push", "origin", ":refs/tags/v4.5.9"], cwd=clone, env=base_env, check=False)
+            self.assertNotEqual(res_delete_blocked.returncode, 0, "Lock 0 must block remote v* tag deletion by default")
+            self.assertIn("[LOCK 0]", res_delete_blocked.stderr)
+
+            lock0_env = dict(
+                base_env,
+                MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER="1",
+                MA_ALLOW_TAG_REWRITE_REASON="test cleanup approved",
+            )
+            res_delete = _run(["git", "push", "origin", ":refs/tags/v4.5.9"], cwd=clone, env=lock0_env, check=False)
             self.assertEqual(res_delete.returncode, 0, res_delete.stderr)
 
     def test_lock_2_3_blocks_invalid_android_versioncode_tags_non_waivable(self) -> None:
@@ -652,7 +662,12 @@ class PrePushLayer2HardLocksTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(r_grouped.returncode, 0, r_grouped.stderr)
-            _run(["git", "push", "-q", "origin", ":refs/tags/v4.7.1"], cwd=clone, env=base_env)
+            lock0_del_env = dict(
+                base_env,
+                MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER="1",
+                MA_ALLOW_TAG_REWRITE_REASON="test cleanup between buildinfo syntax variants",
+            )
+            _run(["git", "push", "-q", "origin", ":refs/tags/v4.7.1"], cwd=clone, env=lock0_del_env)
 
             # 6. Typed raw-string literal in var block -> passes Lock 2.3 cleanly!
             bi_path.write_text(
@@ -671,7 +686,7 @@ class PrePushLayer2HardLocksTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(r_raw.returncode, 0, r_raw.stderr)
-            _run(["git", "push", "-q", "origin", ":refs/tags/v4.7.1"], cwd=clone, env=base_env)
+            _run(["git", "push", "-q", "origin", ":refs/tags/v4.7.1"], cwd=clone, env=lock0_del_env)
 
             # 7. Matching single-line var Version = "v4.7.1" -> passes Lock 2.3 cleanly!
             bi_path.write_text('package buildinfo\n\nvar Version = "v4.7.1"\n', encoding="utf-8")
