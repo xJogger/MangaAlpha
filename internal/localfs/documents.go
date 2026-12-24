@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
@@ -23,6 +24,73 @@ type DocumentBackend interface {
 var documents struct {
 	sync.RWMutex
 	backend DocumentBackend
+}
+
+type openBookObserverEntry struct {
+	id uint64
+	fn func(rootPath, relativePath string) error
+}
+
+var (
+	openBookObserver    atomic.Pointer[func(rootPath, relativePath string) error]
+	openBookObserverMu  sync.Mutex
+	openBookObserverSeq uint64
+	openBookObservers   []openBookObserverEntry
+)
+
+func rebuildOpenBookObserverLocked() {
+	if len(openBookObservers) == 0 {
+		openBookObserver.Store(nil)
+		return
+	}
+	if len(openBookObservers) == 1 {
+		fn := openBookObservers[0].fn
+		openBookObserver.Store(&fn)
+		return
+	}
+	snapshot := make([]func(rootPath, relativePath string) error, len(openBookObservers))
+	for i, e := range openBookObservers {
+		snapshot[i] = e.fn
+	}
+	composite := func(rootPath, relativePath string) error {
+		for _, fn := range snapshot {
+			if err := fn(rootPath, relativePath); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	openBookObserver.Store(&composite)
+}
+
+// SetOpenBookObserverForTest registers a test observer invoked by OpenBook for
+// local filesystem paths after ResolveSafePath and before os.Open.
+// Multiple concurrent or nested observers are supported and restored independently.
+func SetOpenBookObserverForTest(fn func(rootPath, relativePath string) error) (restore func()) {
+	if fn == nil {
+		return func() {}
+	}
+	openBookObserverMu.Lock()
+	openBookObserverSeq++
+	id := openBookObserverSeq
+	openBookObservers = append(openBookObservers, openBookObserverEntry{id: id, fn: fn})
+	rebuildOpenBookObserverLocked()
+	openBookObserverMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			openBookObserverMu.Lock()
+			for i, e := range openBookObservers {
+				if e.id == id {
+					openBookObservers = append(openBookObservers[:i], openBookObservers[i+1:]...)
+					break
+				}
+			}
+			rebuildOpenBookObserverLocked()
+			openBookObserverMu.Unlock()
+		})
+	}
 }
 
 func SetDocumentBackend(backend DocumentBackend) {
@@ -117,6 +185,11 @@ func OpenBook(root, rel string) (*os.File, error) {
 		fullPath, err := ResolveSafePath(root, rel)
 		if err != nil {
 			return nil, err
+		}
+		if obsPtr := openBookObserver.Load(); obsPtr != nil && *obsPtr != nil {
+			if err := (*obsPtr)(root, rel); err != nil {
+				return nil, err
+			}
 		}
 		return os.Open(fullPath)
 	}

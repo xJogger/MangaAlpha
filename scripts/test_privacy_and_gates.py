@@ -1515,6 +1515,49 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
             self.assertEqual(failed, ["fast_ci"])
             self.assertIn("privacy_violations", reasons["fast_ci"])
 
+            # Real repo (.golangci.yml present): fast_ci receipt MUST fail-closed if golangci_lint_checked != True
+            # or ui_tsc_checked != True (when tsconfig.ui.json or ui_tsc_checked is present).
+            real_repo = _init_temp_repo(root / "real-repo-case")
+            (real_repo / ".golangci.yml").write_text("version: '2'\n", encoding="utf-8")
+            (real_repo / "tsconfig.ui.json").write_text("{}\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=real_repo)
+            _run(["git", "commit", "-q", "-m", "chore: add golangci and tsconfig"], cwd=real_repo)
+            real_sha = _run(["git", "rev-parse", "HEAD"], cwd=real_repo).stdout.strip()
+            real_receipts = root / "real-receipts"
+
+            for bad_label, bad_overrides, expected_key in (
+                ("missing_golangci", {}, "golangci_lint_checked"),
+                ("false_golangci", {"golangci_lint_checked": False, "ui_tsc_checked": True}, "golangci_lint_checked"),
+                ("false_ui_tsc", {"golangci_lint_checked": True, "ui_tsc_checked": False}, "ui_tsc_checked"),
+            ):
+                gate_attestation.record_attested_receipt(
+                    real_repo,
+                    "fast_ci",
+                    "PASS",
+                    _valid_fast_ci_metrics(**bad_overrides),
+                    commit=real_sha,
+                    receipts_dir=real_receipts,
+                )
+                ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(
+                    real_receipts, real_sha, ["fast_ci"], repo=real_repo
+                )
+                self.assertFalse(ok, f"expected real repo reject for {bad_label}")
+                self.assertEqual(failed, ["fast_ci"])
+                self.assertIn(expected_key, reasons["fast_ci"])
+
+            gate_attestation.record_attested_receipt(
+                real_repo,
+                "fast_ci",
+                "PASS",
+                _valid_fast_ci_metrics(golangci_lint_checked=True, ui_tsc_checked=True),
+                commit=real_sha,
+                receipts_dir=real_receipts,
+            )
+            ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(
+                real_receipts, real_sha, ["fast_ci"], repo=real_repo
+            )
+            self.assertTrue(ok, f"expected real repo fast_ci PASS with golangci_lint_checked & ui_tsc_checked: {reasons}")
+
             # cpp_fuzz_60s negative & positive
             for bad_m in (
                 {"fuzz_targets_passed": 1, "min_fuzz_seconds": 60, "crashes": 0},
@@ -2425,6 +2468,112 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             self.assertIn("drifted", r_drift.stderr)
             self.assertFalse((receipts / f"{sha_before}.json").exists())
             self.assertFalse((receipts / f"{sha_after}.json").exists())
+
+    def test_verify_fast_ci_runner_fail_closed_in_real_repo_and_home_local_bin_lookup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-runner-fastci-real-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root / "repo")
+            receipts = root / "receipts"
+            denylist = root / "empty-denylist.txt"
+            denylist.write_text("# empty\n", encoding="utf-8")
+
+            (repo / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SCRIPTS_DIR / "verify-fast-ci.sh", repo / "scripts" / "verify-fast-ci.sh")
+            shutil.copy2(PRIVACY_SCANNER, repo / "scripts" / "privacy-history-scan.py")
+            shutil.copy2(ATTEST_TOOL, repo / "scripts" / "lib" / "gate_attestation.py")
+            shutil.copy2(GATES_TOOL, repo / "scripts" / "compute-required-gates.py")
+            os.chmod(repo / "scripts" / "verify-fast-ci.sh", 0o755)
+
+            # Presence of .golangci.yml marks a real repository (fail-closed in receipt mode).
+            (repo / ".golangci.yml").write_text("version: '2'\n", encoding="utf-8")
+            (repo / "tsconfig.ui.json").write_text("{}\n", encoding="utf-8")
+            # Stub ui-bundle.cjs requires --require-tsc when attesting receipt and prints OK [tsc]:
+            (repo / "scripts" / "ui-bundle.cjs").write_text(
+                "const args = process.argv.slice(2);\n"
+                "if (process.env.EXPECT_REQUIRE_TSC === '1' && !args.includes('--require-tsc')) {\n"
+                "  console.error('missing --require-tsc'); process.exit(1);\n"
+                "}\n"
+                "if (args.includes('--require-tsc')) console.log('OK [tsc]: 0 blocked errors');\n"
+                "process.exit(0);\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "sample.test.cjs").write_text(
+                "const test = require('node:test'); test('ok', () => {});\n", encoding="utf-8"
+            )
+            (repo / "scripts" / "test_sample.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            (repo / "go.mod").write_text("module example.com/fastcireal\n\ngo 1.22\n", encoding="utf-8")
+            (repo / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: real repo fast_ci fixture"], cwd=repo)
+            sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # Build an isolated PATH with go/node/python3/bash/standard utils, WITHOUT golangci-lint or govulncheck.
+            fake_home = root / "home"
+            fake_home.mkdir()
+            fake_gopath = root / "gopath"
+            fake_gopath.mkdir()
+            clean_bin = root / "clean-bin"
+            clean_bin.mkdir()
+            for tool in ("go", "node", "python3", "bash"):
+                resolved = shutil.which(tool)
+                if resolved:
+                    os.symlink(resolved, clean_bin / tool)
+            isolated_path = f"{clean_bin}:/usr/bin:/bin"
+
+            base_env = _git_env({
+                "HOME": str(fake_home),
+                "GOPATH": str(fake_gopath),
+                "GOBIN": "",
+                "PATH": isolated_path,
+                "MA_GATE_RECEIPTS_DIR": str(receipts),
+                "MA_PRIVACY_DENYLIST_FILE": str(denylist),
+                "MA_DOCS_REPO": str(root / "absent-docs-repo"),
+                "EXPECT_REQUIRE_TSC": "1",
+            })
+
+            # 1. Missing golangci-lint in authoritative receipt mode MUST fail-closed and attest nothing!
+            r_no_lint = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=base_env, check=False)
+            self.assertNotEqual(r_no_lint.returncode, 0, "must fail-closed when golangci-lint is missing in real repo")
+            self.assertIn("golangci-lint not found", r_no_lint.stderr)
+            self.assertFalse((receipts / f"{sha}.json").exists())
+
+            # 2. Place golangci-lint in $HOME/.local/bin (not in PATH) -> resolved by resolve_go_tool(),
+            #    but missing govulncheck without MA_FAST_CI_OFFLINE=1 MUST still fail-closed!
+            local_bin = fake_home / ".local" / "bin"
+            local_bin.mkdir(parents=True, exist_ok=True)
+            stub_lint = local_bin / "golangci-lint"
+            stub_lint.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            os.chmod(stub_lint, 0o755)
+
+            r_no_vuln = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=base_env, check=False)
+            self.assertNotEqual(r_no_vuln.returncode, 0, "must fail-closed when govulncheck is missing and not offline")
+            self.assertIn("govulncheck not found", r_no_vuln.stderr)
+            self.assertFalse((receipts / f"{sha}.json").exists())
+
+            # 3. With MA_FAST_CI_OFFLINE=1 + golangci-lint in ~/.local/bin -> passes and attests valid receipt!
+            offline_env = dict(base_env, MA_FAST_CI_OFFLINE="1")
+            r_offline_ok = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=offline_env, check=False)
+            self.assertEqual(r_offline_ok.returncode, 0, r_offline_ok.stdout + r_offline_ok.stderr)
+            rec = json.loads((receipts / f"{sha}.json").read_text(encoding="utf-8"))
+            self.assertTrue(rec["gates"]["fast_ci"]["metrics"]["golangci_lint_checked"])
+            self.assertFalse(rec["gates"]["fast_ci"]["metrics"]["govulncheck_checked"])
+            self.assertTrue(rec["gates"]["fast_ci"]["metrics"]["ui_tsc_checked"])
+            ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["fast_ci"], repo=repo)
+            self.assertTrue(ok, reasons)
+
+            # 4. With stub govulncheck in ~/.local/bin and online mode -> both golangci_lint_checked & govulncheck_checked True!
+            stub_vuln = local_bin / "govulncheck"
+            stub_vuln.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            os.chmod(stub_vuln, 0o755)
+            r_online_ok = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=base_env, check=False)
+            self.assertEqual(r_online_ok.returncode, 0, r_online_ok.stdout + r_online_ok.stderr)
+            rec2 = json.loads((receipts / f"{sha}.json").read_text(encoding="utf-8"))
+            self.assertTrue(rec2["gates"]["fast_ci"]["metrics"]["golangci_lint_checked"])
+            self.assertTrue(rec2["gates"]["fast_ci"]["metrics"]["govulncheck_checked"])
+            self.assertTrue(rec2["gates"]["fast_ci"]["metrics"]["ui_tsc_checked"])
 
     def test_verify_web_e2e_dual_runner_runs_12_of_12_and_attests(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-runner-webe2e-") as td:
@@ -3694,6 +3843,28 @@ class PrePushHookE2ETests(unittest.TestCase):
             self.assertNotEqual(r_drift.returncode, 0, "pre-push must block drifted docs/DECISIONS.md")
             self.assertIn("[PRE-PUSH BLOCKED][DECISIONS]", r_drift.stderr)
             self.assertIn("limitA", r_drift.stderr)
+
+            # Restore valid constant, then delete docs/DECISIONS.md while verify-decisions.py remains -> MUST fail-closed!
+            (clone / "pkg" / "cfg.go").write_text("package pkg\nconst limitA = 42\n", encoding="utf-8")
+            (clone / "docs" / "DECISIONS.md").unlink()
+            _run(["git", "add", "-A"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "chore: accidentally delete DECISIONS.md"], cwd=clone)
+            r_missing_doc = _run(["git", "push", "origin", "main"], cwd=clone, env=base_env, check=False)
+            self.assertNotEqual(r_missing_doc.returncode, 0, "pre-push must fail-closed when docs/DECISIONS.md is deleted")
+            self.assertIn("[PRE-PUSH BLOCKED][DECISIONS]", r_missing_doc.stderr)
+
+            # Restore docs/DECISIONS.md, then delete scripts/verify-decisions.py -> MUST also fail-closed!
+            (clone / "docs" / "DECISIONS.md").write_text(
+                f"# Decisions\n\n## 一、 用户主权决策区（UD-01 ~ UD-08）\n\n{ud}\n\n"
+                f"## 二、 AI 工程折中透明区（AT-01 ~ AT-10）\n\n{at}\n",
+                encoding="utf-8",
+            )
+            (clone / "scripts" / "verify-decisions.py").unlink()
+            _run(["git", "add", "-A"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "chore: accidentally delete verify-decisions.py"], cwd=clone)
+            r_missing_verifier = _run(["git", "push", "origin", "main"], cwd=clone, env=base_env, check=False)
+            self.assertNotEqual(r_missing_verifier.returncode, 0, "pre-push must fail-closed when verify-decisions.py is deleted")
+            self.assertIn("[PRE-PUSH BLOCKED][DECISIONS]", r_missing_verifier.stderr)
 
 
 class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):

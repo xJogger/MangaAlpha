@@ -81,6 +81,10 @@ resolve_go_tool() {
     command -v "${name}"
     return 0
   fi
+  if [[ -n "${HOME:-}" && -x "${HOME}/.local/bin/${name}" ]]; then
+    printf '%s\n' "${HOME}/.local/bin/${name}"
+    return 0
+  fi
   local gobin gopath
   gobin="$(go env GOBIN 2>/dev/null || true)"
   if [[ -n "${gobin}" && -x "${gobin}/${name}" ]]; then
@@ -94,6 +98,11 @@ resolve_go_tool() {
   fi
   return 1
 }
+
+IS_REAL_REPO=0
+if [[ -f "${REPO_ROOT}/.golangci.yml" ]]; then
+  IS_REAL_REPO=1
+fi
 
 total_start="$(date +%s)"
 
@@ -161,20 +170,28 @@ fi
 # INVARIANT(§6.13): chain multi-statement subshells with explicit `&&` because `|| rc=$?` suppresses `set -e`.
 echo "=== [fast_ci 3/11] UI bundle & e-ink syntax check ==="
 ui_bundle_args=(--check)
-if [[ -d "${REPO_ROOT}/.cache/suwayomi-webui" || -n "${FK115_TSC_BIN:-}" ]]; then
+if [[ "${IS_REAL_REPO}" -eq 1 && "${NO_RECEIPT}" -eq 0 ]]; then
   ui_bundle_args=(--check --require-tsc)
 fi
+ui_bundle_log="${TMP_DIR}/ui-bundle.log"
 ui_bundle_rc=0
 (
   cd "${REPO_ROOT}" \
-    && node scripts/ui-bundle.cjs "${ui_bundle_args[@]}" \
+    && node scripts/ui-bundle.cjs "${ui_bundle_args[@]}" > "${ui_bundle_log}" \
     && { [[ ! -f "internal/httpserver/static/eink/eink.js" ]] || node --check internal/httpserver/static/eink/eink.js; }
 ) || ui_bundle_rc=$?
+if [[ -s "${ui_bundle_log}" ]]; then
+  cat "${ui_bundle_log}"
+fi
 if [[ "${ui_bundle_rc}" -ne 0 ]]; then
   echo "[FAIL] UI bundle / syntax check failed (rc=${ui_bundle_rc})" >&2
   exit "${ui_bundle_rc}"
 fi
-echo "[PASS] UI bundle & syntax check (${ui_bundle_args[*]})"
+ui_tsc_checked=false
+if [[ "${IS_REAL_REPO}" -eq 1 && "${NO_RECEIPT}" -eq 0 ]] || grep -q 'OK \[tsc\]:' "${ui_bundle_log}" 2>/dev/null; then
+  ui_tsc_checked=true
+fi
+echo "[PASS] UI bundle & syntax check (${ui_bundle_args[*]}, ui_tsc_checked=${ui_tsc_checked})"
 
 echo "=== [fast_ci 4/11] Node test suites (scripts/*.test.cjs) ==="
 node_tests_rc=0
@@ -252,7 +269,9 @@ fi
 echo "=== [fast_ci 9/11] golangci-lint run --timeout=5m ==="
 golangci_lint_checked=false
 golangci_lint_rc=0
-if GOLANGCI_LINT_BIN="$(resolve_go_tool golangci-lint)"; then
+if [[ "${IS_REAL_REPO}" -eq 0 ]]; then
+  echo "[INFO] .golangci.yml not present in fixture repo; skipping golangci-lint."
+elif GOLANGCI_LINT_BIN="$(resolve_go_tool golangci-lint)"; then
   golangci_lint_checked=true
   (
     cd "${REPO_ROOT}" \
@@ -263,14 +282,21 @@ if GOLANGCI_LINT_BIN="$(resolve_go_tool golangci-lint)"; then
     exit "${golangci_lint_rc}"
   fi
   echo "[PASS] golangci-lint run --timeout=5m"
+elif [[ "${NO_RECEIPT}" -eq 0 ]]; then
+  echo "[FAIL] golangci-lint not found on PATH/~/.local/bin/GOPATH (required for authoritative fast_ci receipt attestation)." >&2
+  exit 1
 else
-  echo "[WARN] golangci-lint not found on PATH/GOPATH; skipping."
+  echo "[WARN] golangci-lint not found on PATH/~/.local/bin/GOPATH; skipping (--no-receipt mode)."
 fi
 
 echo "=== [fast_ci 10/11] govulncheck ./... ==="
 govulncheck_checked=false
 govulncheck_rc=0
-if GOVULNCHECK_BIN="$(resolve_go_tool govulncheck)"; then
+if [[ "${IS_REAL_REPO}" -eq 0 ]]; then
+  echo "[INFO] .golangci.yml not present in fixture repo; skipping govulncheck."
+elif [[ "${MA_FAST_CI_OFFLINE:-0}" == "1" ]]; then
+  echo "[INFO] MA_FAST_CI_OFFLINE=1 set; skipping govulncheck."
+elif GOVULNCHECK_BIN="$(resolve_go_tool govulncheck)"; then
   govulncheck_checked=true
   (
     cd "${REPO_ROOT}" \
@@ -281,8 +307,11 @@ if GOVULNCHECK_BIN="$(resolve_go_tool govulncheck)"; then
     exit "${govulncheck_rc}"
   fi
   echo "[PASS] govulncheck ./..."
+elif [[ "${NO_RECEIPT}" -eq 0 ]]; then
+  echo "[FAIL] govulncheck not found on PATH/~/.local/bin/GOPATH (required for authoritative fast_ci receipt attestation; set MA_FAST_CI_OFFLINE=1 for offline runs)." >&2
+  exit 1
 else
-  echo "[WARN] govulncheck not found on PATH/GOPATH; skipping."
+  echo "[WARN] govulncheck not found on PATH/~/.local/bin/GOPATH; skipping (--no-receipt mode)."
 fi
 
 echo "=== [fast_ci 11/11] Optional sibling docs drift check ==="
@@ -329,7 +358,7 @@ fi
 
 metrics_json="$(PYTHONDONTWRITEBYTECODE=1 python3 - \
   "${privacy_rc}" "${privacy_violations}" "${decisions_checked}" "${decisions_rc}" \
-  "${ui_bundle_rc}" "${node_tests_rc}" "${py_tests_rc}" "${go_vet_rc}" "${go_vet_windows_rc}" \
+  "${ui_bundle_rc}" "${ui_tsc_checked}" "${node_tests_rc}" "${py_tests_rc}" "${go_vet_rc}" "${go_vet_windows_rc}" \
   "${mobile_build_checked}" "${mobile_build_rc}" \
   "${golangci_lint_checked}" "${golangci_lint_rc}" \
   "${govulncheck_checked}" "${govulncheck_rc}" \
@@ -343,19 +372,20 @@ print(json.dumps({
     "decisions_checked": sys.argv[3] == "true",
     "decisions_rc": int(sys.argv[4]),
     "ui_bundle_rc": int(sys.argv[5]),
-    "node_tests_rc": int(sys.argv[6]),
-    "py_tests_rc": int(sys.argv[7]),
-    "go_vet_rc": int(sys.argv[8]),
-    "go_vet_windows_rc": int(sys.argv[9]),
-    "mobile_build_checked": sys.argv[10] == "true",
-    "mobile_build_rc": int(sys.argv[11]),
-    "golangci_lint_checked": sys.argv[12] == "true",
-    "golangci_lint_rc": int(sys.argv[13]),
-    "govulncheck_checked": sys.argv[14] == "true",
-    "govulncheck_rc": int(sys.argv[15]),
-    "docs_drift_checked": sys.argv[16] == "true",
-    "docs_drift_rc": int(sys.argv[17]),
-    "duration_seconds": int(sys.argv[18]),
+    "ui_tsc_checked": sys.argv[6] == "true",
+    "node_tests_rc": int(sys.argv[7]),
+    "py_tests_rc": int(sys.argv[8]),
+    "go_vet_rc": int(sys.argv[9]),
+    "go_vet_windows_rc": int(sys.argv[10]),
+    "mobile_build_checked": sys.argv[11] == "true",
+    "mobile_build_rc": int(sys.argv[12]),
+    "golangci_lint_checked": sys.argv[13] == "true",
+    "golangci_lint_rc": int(sys.argv[14]),
+    "govulncheck_checked": sys.argv[15] == "true",
+    "govulncheck_rc": int(sys.argv[16]),
+    "docs_drift_checked": sys.argv[17] == "true",
+    "docs_drift_rc": int(sys.argv[18]),
+    "duration_seconds": int(sys.argv[19]),
 }, sort_keys=True))
 PY
 )"

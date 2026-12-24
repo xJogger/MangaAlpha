@@ -20,6 +20,10 @@ const {
 } = require('./ui-bundle.cjs');
 
 const UI_BUNDLE_SCRIPT = path.join(__dirname, 'ui-bundle.cjs');
+const detectedTscInfo = discoverTscBinary({ rootDir: ROOT_DIR, env: process.env });
+const tscRequiredSkip = !detectedTscInfo && !process.env.CI
+  ? 'requires bash scripts/build-reader.sh or FK115_TSC_BIN'
+  : false;
 
 function runBundleCLI(args, extraEnv = {}) {
   return spawnSync(process.execPath, [UI_BUNDLE_SCRIPT, ...args], {
@@ -39,7 +43,7 @@ function withTempDir(prefix, fn) {
   }
 }
 
-test('real repository passes `ui-bundle.cjs --check --require-tsc` with 0 blocked errors and strict ES5 AST', () => {
+test('real repository passes `ui-bundle.cjs --check --require-tsc` with 0 blocked errors and strict ES5 AST', { skip: tscRequiredSkip }, () => {
   const tscInfo = discoverTscBinary();
   assert.ok(tscInfo && tscInfo.tscBin, 'expected tsc binary to be discoverable in workspace cache or env');
   assert.ok(tscInfo.typescriptEntry, 'expected typescript compiler API to be discoverable alongside tsc');
@@ -69,7 +73,7 @@ test('CLI flags: --syntax-only skips tsc, missing tsc skips cleanly without --re
   assert.match(hardFail.stderr, /tsc binary not found \(--require-tsc active\)/);
 });
 
-test('cross-shard tsc catches TS2304/TS2451/TS2554/TS2353/TS2349 with exact src/<module>:<line>:<col> mapping', () => {
+test('cross-shard tsc catches TS2304/TS2451/TS2554/TS2353/TS2349 with exact src/<module>:<line>:<col> mapping', { skip: tscRequiredSkip }, () => {
   const tscInfo = discoverTscBinary();
   assert.ok(tscInfo, 'tsc binary must be available for cross-shard regression test');
 
@@ -165,7 +169,7 @@ test('cross-shard tsc catches TS2304/TS2451/TS2554/TS2353/TS2349 with exact src/
   });
 });
 
-test('TS2339 weak DOM property noise is exempted while host bridge globals & catch(err) pass cleanly', () => {
+test('TS2339 weak DOM property noise is exempted while host bridge globals & catch(err) pass cleanly', { skip: tscRequiredSkip }, () => {
   const tscInfo = discoverTscBinary();
   assert.ok(tscInfo, 'tsc binary must be available');
   assert.equal(isBlockedTscCode('TS2339'), false);
@@ -215,7 +219,7 @@ test('TS2339 weak DOM property noise is exempted while host bridge globals & cat
   });
 });
 
-test('strict ES5 AST lock rejects ES6+ syntax in eink.js with exact line numbers and allows valid ES5', () => {
+test('strict ES5 AST lock rejects ES6+ syntax in eink.js with exact line numbers and allows valid ES5', { skip: tscRequiredSkip }, () => {
   const tsAPI = loadTypeScriptAPI();
   assert.ok(tsAPI, 'typescript compiler API must be loadable');
 

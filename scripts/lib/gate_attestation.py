@@ -1989,6 +1989,18 @@ def validate_gate_metrics(
         pv = metrics.get("privacy_violations")
         if not _is_exact_int(pv) or pv != 0:
             errors.append(f"privacy_violations must be 0 (got {pv!r})")
+        if repo is not None and (repo / ".golangci.yml").is_file():
+            if metrics.get("golangci_lint_checked") is not True:
+                errors.append(
+                    "golangci_lint_checked must be true for repos with .golangci.yml "
+                    f"(got {metrics.get('golangci_lint_checked')!r})"
+                )
+            if (repo / "tsconfig.ui.json").is_file() or "ui_tsc_checked" in metrics:
+                if metrics.get("ui_tsc_checked") is not True:
+                    errors.append(
+                        "ui_tsc_checked must be true for repos with .golangci.yml "
+                        f"(got {metrics.get('ui_tsc_checked')!r})"
+                    )
 
     elif gate_id == "go_race":
         if metrics.get("full_suite") is not True:

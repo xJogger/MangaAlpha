@@ -100,8 +100,11 @@ func parseErrorCodesMarkdown(raw string) (parsedErrorCodesDoc, []string) {
 	return doc, errs
 }
 
-func extractProductionErrorCodes(t *testing.T, internalRoot string) map[string][]string {
+func extractProductionErrorCodes(t *testing.T, repoRoot string, scanDirs ...string) map[string][]string {
 	t.Helper()
+	if len(scanDirs) == 0 {
+		scanDirs = []string{"internal", "cmd"}
+	}
 	found := make(map[string][]string)
 	add := func(code, loc string) {
 		if !reErrorCodeFormat.MatchString(code) {
@@ -137,147 +140,150 @@ func extractProductionErrorCodes(t *testing.T, internalRoot string) map[string][
 	}
 
 	fset := token.NewFileSet()
-	err := filepath.WalkDir(internalRoot, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
-			return nil
-		}
-		rel, err := filepath.Rel(internalRoot, path)
-		if err != nil {
-			return err
-		}
-		relSlash := filepath.ToSlash(rel)
-		pkgDir := strings.SplitN(relSlash, "/", 2)[0]
+	for _, dirName := range scanDirs {
+		scanRoot := filepath.Join(repoRoot, filepath.FromSlash(dirName))
+		err := filepath.WalkDir(scanRoot, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			rel, err := filepath.Rel(repoRoot, path)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			isHTTPServerPkg := strings.HasPrefix(relSlash, "internal/httpserver/")
 
-		file, err := parser.ParseFile(fset, path, nil, 0)
-		if err != nil {
-			t.Fatalf("parse %s: %v", path, err)
-		}
+			file, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", path, err)
+			}
 
-		locOf := func(pos token.Pos) string {
-			p := fset.Position(pos)
-			return relSlash + ":" + strconv.Itoa(p.Line)
-		}
+			locOf := func(pos token.Pos) string {
+				p := fset.Position(pos)
+				return relSlash + ":" + strconv.Itoa(p.Line)
+			}
 
-		for _, decl := range file.Decls {
-			fd, isFunc := decl.(*ast.FuncDecl)
-			isClassifyError := isFunc && relSlash == "diagnostics/diagnostics.go" && fd.Name.Name == "ClassifyError"
+			for _, decl := range file.Decls {
+				fd, isFunc := decl.(*ast.FuncDecl)
+				isClassifyError := isFunc && relSlash == "internal/diagnostics/diagnostics.go" && fd.Name.Name == "ClassifyError"
 
-			ast.Inspect(decl, func(n ast.Node) bool {
-				switch x := n.(type) {
-				case *ast.CallExpr:
-					var fnName string
-					switch fn := x.Fun.(type) {
-					case *ast.Ident:
-						fnName = fn.Name
-					case *ast.SelectorExpr:
-						fnName = fn.Sel.Name
-					}
-					switch fnName {
-					case "writeError":
-						if len(x.Args) >= 3 {
-							if s, ok := stringLit(x.Args[2]); ok {
-								add(s, locOf(x.Args[2].Pos()))
-							}
+				ast.Inspect(decl, func(n ast.Node) bool {
+					switch x := n.(type) {
+					case *ast.CallExpr:
+						var fnName string
+						switch fn := x.Fun.(type) {
+						case *ast.Ident:
+							fnName = fn.Name
+						case *ast.SelectorExpr:
+							fnName = fn.Sel.Name
 						}
-					case "writeEPUBError":
-						if len(x.Args) >= 1 {
-							if s, ok := stringLit(x.Args[0]); ok {
-								add(s, locOf(x.Args[0].Pos()))
-							}
-						}
-					case "writeKomgaThumbnailErrorOrHead":
-						if len(x.Args) >= 4 {
-							if s, ok := stringLit(x.Args[3]); ok {
-								add(s, locOf(x.Args[3].Pos()))
-							}
-						}
-					case "readBoundedFeedbackField":
-						if len(x.Args) >= 4 {
-							if s, ok := stringLit(x.Args[3]); ok {
-								add(s, locOf(x.Args[3].Pos()))
-							}
-						}
-					case "WriteString":
-						if pkgDir == "httpserver" && len(x.Args) >= 2 {
-							ast.Inspect(x.Args[1], func(sub ast.Node) bool {
-								expr, ok := sub.(ast.Expr)
-								if !ok {
-									return true
+						switch fnName {
+						case "writeError":
+							if len(x.Args) >= 3 {
+								if s, ok := stringLit(x.Args[2]); ok {
+									add(s, locOf(x.Args[2].Pos()))
 								}
-								if s, ok := stringLit(expr); ok {
-									for _, m := range reRawJSONCodeLit.FindAllStringSubmatch(s, -1) {
-										if len(m) == 2 {
-											add(m[1], locOf(sub.Pos()))
+							}
+						case "writeEPUBError":
+							if len(x.Args) >= 1 {
+								if s, ok := stringLit(x.Args[0]); ok {
+									add(s, locOf(x.Args[0].Pos()))
+								}
+							}
+						case "writeKomgaThumbnailErrorOrHead":
+							if len(x.Args) >= 4 {
+								if s, ok := stringLit(x.Args[3]); ok {
+									add(s, locOf(x.Args[3].Pos()))
+								}
+							}
+						case "readBoundedFeedbackField":
+							if len(x.Args) >= 4 {
+								if s, ok := stringLit(x.Args[3]); ok {
+									add(s, locOf(x.Args[3].Pos()))
+								}
+							}
+						case "WriteString":
+							if isHTTPServerPkg && len(x.Args) >= 2 {
+								ast.Inspect(x.Args[1], func(sub ast.Node) bool {
+									expr, ok := sub.(ast.Expr)
+									if !ok {
+										return true
+									}
+									if s, ok := stringLit(expr); ok {
+										for _, m := range reRawJSONCodeLit.FindAllStringSubmatch(s, -1) {
+											if len(m) == 2 {
+												add(m[1], locOf(sub.Pos()))
+											}
 										}
 									}
-								}
-								return true
-							})
-						}
-					}
-				case *ast.CompositeLit:
-					if id, ok := x.Type.(*ast.Ident); ok && id.Name == "archiveDiagnosticError" && len(x.Elts) >= 2 {
-						if s, ok := stringLit(x.Elts[1]); ok {
-							add(s, locOf(x.Elts[1].Pos()))
-						}
-					}
-					for _, elt := range x.Elts {
-						kv, ok := elt.(*ast.KeyValueExpr)
-						if !ok {
-							continue
-						}
-						if keyID, ok := kv.Key.(*ast.Ident); ok && keyID.Name == "Code" {
-							if s, ok := stringLit(kv.Value); ok {
-								add(s, locOf(kv.Value.Pos()))
+									return true
+								})
 							}
 						}
-						if keyStr, ok := stringLit(kv.Key); ok && keyStr == "code" {
-							if s, ok := stringLit(kv.Value); ok {
-								add(s, locOf(kv.Value.Pos()))
+					case *ast.CompositeLit:
+						if id, ok := x.Type.(*ast.Ident); ok && id.Name == "archiveDiagnosticError" && len(x.Elts) >= 2 {
+							if s, ok := stringLit(x.Elts[1]); ok {
+								add(s, locOf(x.Elts[1].Pos()))
 							}
 						}
-					}
-				case *ast.AssignStmt:
-					if pkgDir == "httpserver" && len(x.Lhs) == len(x.Rhs) {
-						for i, lhs := range x.Lhs {
-							id, ok := lhs.(*ast.Ident)
+						for _, elt := range x.Elts {
+							kv, ok := elt.(*ast.KeyValueExpr)
 							if !ok {
 								continue
 							}
-							if id.Name == "code" || id.Name == "errCode" || id.Name == "invalidCode" {
-								if s, ok := stringLit(x.Rhs[i]); ok {
-									add(s, locOf(x.Rhs[i].Pos()))
+							if keyID, ok := kv.Key.(*ast.Ident); ok && keyID.Name == "Code" {
+								if s, ok := stringLit(kv.Value); ok {
+									add(s, locOf(kv.Value.Pos()))
+								}
+							}
+							if keyStr, ok := stringLit(kv.Key); ok && keyStr == "code" {
+								if s, ok := stringLit(kv.Value); ok {
+									add(s, locOf(kv.Value.Pos()))
+								}
+							}
+						}
+					case *ast.AssignStmt:
+						if isHTTPServerPkg && len(x.Lhs) == len(x.Rhs) {
+							for i, lhs := range x.Lhs {
+								id, ok := lhs.(*ast.Ident)
+								if !ok {
+									continue
+								}
+								if id.Name == "code" || id.Name == "errCode" || id.Name == "invalidCode" {
+									if s, ok := stringLit(x.Rhs[i]); ok {
+										add(s, locOf(x.Rhs[i].Pos()))
+									}
+								}
+							}
+						}
+					case *ast.ReturnStmt:
+						if isClassifyError {
+							for _, res := range x.Results {
+								if s, ok := stringLit(res); ok {
+									add(s, locOf(res.Pos()))
+								}
+							}
+						} else if isHTTPServerPkg && len(x.Results) >= 2 {
+							for i := 0; i+1 < len(x.Results); i++ {
+								if isHTTPStatusExpr(x.Results[i]) {
+									if s, ok := stringLit(x.Results[i+1]); ok {
+										add(s, locOf(x.Results[i+1].Pos()))
+									}
 								}
 							}
 						}
 					}
-				case *ast.ReturnStmt:
-					if isClassifyError {
-						for _, res := range x.Results {
-							if s, ok := stringLit(res); ok {
-								add(s, locOf(res.Pos()))
-							}
-						}
-					} else if pkgDir == "httpserver" && len(x.Results) >= 2 {
-						for i := 0; i+1 < len(x.Results); i++ {
-							if isHTTPStatusExpr(x.Results[i]) {
-								if s, ok := stringLit(x.Results[i+1]); ok {
-									add(s, locOf(x.Results[i+1].Pos()))
-								}
-							}
-						}
-					}
-				}
-				return true
-			})
+					return true
+				})
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", scanRoot, err)
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("walk %s: %v", internalRoot, err)
 	}
 	return found
 }
@@ -337,8 +343,28 @@ func TestErrorCodesRegistryGate(t *testing.T) {
 		}
 	}
 
-	// 3. Enforce strict bidirectional alignment with production source code.
-	srcCodes := extractProductionErrorCodes(t, filepath.Join("..", "..", "internal"))
+	t.Run("ScansCmdDirectorySelfTest", func(t *testing.T) {
+		tmp := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(tmp, "internal", "pkg"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(tmp, "cmd", "server"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmp, "internal", "pkg", "a.go"), []byte("package pkg\ntype E struct{ Code string }\nvar _ = E{Code: \"INTERNAL_SAMPLE_CODE\"}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmp, "cmd", "server", "b.go"), []byte("package main\ntype E struct{ Code string }\nvar _ = E{Code: \"CMD_SAMPLE_CODE\"}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got := extractProductionErrorCodes(t, tmp, "internal", "cmd")
+		if len(got["INTERNAL_SAMPLE_CODE"]) != 1 || len(got["CMD_SAMPLE_CODE"]) != 1 {
+			t.Fatalf("expected both internal/ and cmd/ codes to be extracted, got %v", got)
+		}
+	})
+
+	// 3. Enforce strict bidirectional alignment with production source code (internal/ + cmd/).
+	srcCodes := extractProductionErrorCodes(t, filepath.Join("..", ".."), "internal", "cmd")
 
 	var missingInDoc []string
 	var reusedInSrc []string

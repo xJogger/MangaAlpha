@@ -1,3 +1,4 @@
+// INVARIANT(§5.1): 四源物理零隐式拆包陷阱（localfs.OpenBook 钩子 + chmod 0o000、SAF DocumentBackend、WebDAV GET/Range、115 DownURL/Download），用于在合同回归中实时拦截扫库/离线刮削/书架浏览/OPDS 对归档内部字节的隐式读取。
 package unpacktrap
 
 import (
@@ -30,6 +31,17 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 )
 
+const (
+	// SourceLocalDisk identifies archive byte reads intercepted via localfs.OpenBook or wrapped local readers.
+	SourceLocalDisk = "localfs"
+	// SourceLocalSAF identifies archive byte reads intercepted via localfs.DocumentBackend.Open.
+	SourceLocalSAF = "localfs_saf"
+	// SourceWebDAV identifies archive byte reads intercepted via WebDAV GET/Range.
+	SourceWebDAV = "webdav"
+	// SourceOneOneFive identifies archive byte reads intercepted via 115 DownURL/DownloadRange.
+	SourceOneOneFive = "oneonefive"
+)
+
 // ErrTrappedByteRead is returned by armed trap wrappers when fail-when-armed mode is active.
 var ErrTrappedByteRead = errors.New("zero-unpack trap triggered: implicit archive byte read while armed")
 
@@ -56,6 +68,7 @@ type ZeroUnpackTrapGuard struct {
 	armedHits     atomic.Int64
 
 	mu         sync.Mutex
+	sourceHits map[string]int64
 	targetHits map[string]int64
 	violations []Violation
 }
@@ -63,6 +76,7 @@ type ZeroUnpackTrapGuard struct {
 // New creates an armed ZeroUnpackTrapGuard that fails archive reads while armed.
 func New() *ZeroUnpackTrapGuard {
 	g := &ZeroUnpackTrapGuard{
+		sourceHits: make(map[string]int64),
 		targetHits: make(map[string]int64),
 	}
 	g.armed.Store(true)
@@ -87,6 +101,7 @@ func (g *ZeroUnpackTrapGuard) Reset() {
 	g.totalHits.Store(0)
 	g.armedHits.Store(0)
 	g.mu.Lock()
+	clear(g.sourceHits)
 	clear(g.targetHits)
 	g.violations = nil
 	g.mu.Unlock()
@@ -98,11 +113,14 @@ func (g *ZeroUnpackTrapGuard) Hits() int64 { return g.totalHits.Load() }
 // ArmedHits returns the number of archive data-path accesses that occurred while armed.
 func (g *ZeroUnpackTrapGuard) ArmedHits() int64 { return g.armedHits.Load() }
 
-// HitsFor returns the hit count recorded for a specific target key/path.
-func (g *ZeroUnpackTrapGuard) HitsFor(target string) int64 {
+// HitsFor returns the hit count recorded for a specific target key/path or source name.
+func (g *ZeroUnpackTrapGuard) HitsFor(key string) int64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.targetHits[target]
+	if n := g.targetHits[key]; n > 0 {
+		return n
+	}
+	return g.sourceHits[key]
 }
 
 // Violations returns a snapshot copy of all armed violations recorded so far.
@@ -124,6 +142,9 @@ func (g *ZeroUnpackTrapGuard) RecordAccess(source, op, target, detail string) er
 		stack = string(debug.Stack())
 	}
 	g.mu.Lock()
+	if source != "" {
+		g.sourceHits[source]++
+	}
 	g.targetHits[target]++
 	if armed {
 		g.violations = append(g.violations, Violation{
@@ -188,7 +209,7 @@ func (r *trappedReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if err := r.guard.RecordAccess("localfs", "Read", r.target, fmt.Sprintf("len=%d", len(p))); err != nil {
+	if err := r.guard.RecordAccess(SourceLocalDisk, "Read", r.target, fmt.Sprintf("len=%d", len(p))); err != nil {
 		return 0, err
 	}
 	return r.base.Read(p)
@@ -209,40 +230,64 @@ func (r *trappedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if err := r.guard.RecordAccess("localfs", "ReadAt", r.target, fmt.Sprintf("off=%d len=%d", off, len(p))); err != nil {
+	if err := r.guard.RecordAccess(SourceLocalDisk, "ReadAt", r.target, fmt.Sprintf("off=%d len=%d", off, len(p))); err != nil {
 		return 0, err
 	}
 	return r.base.ReadAt(p, off)
 }
 
 // LocalDiskTrap manages a real localfs directory of archive fixtures.
-// On non-root Unix systems, armed archive files are physically chmod 0o000 so
-// directory listings (os.ReadDir/os.Stat) succeed while any os.Open byte read
-// fails at the kernel boundary; it also provides wrapped readers and an optional
-// localfs.DocumentBackend trap that captures exact Go stacks on Open().
+// It installs a scoped localfs.OpenBook observer hook (enforcing armed blocking
+// with os.ErrPermission and Go stack capture across all OSes including Windows
+// and root Linux) and additionally applies POSIX chmod 0o000 on non-root Unix
+// so directory listings succeed while direct os.Open fails at the kernel boundary.
 type LocalDiskTrap struct {
 	tb      testing.TB
 	guard   *ZeroUnpackTrapGuard
 	rootDir string
 
-	mu    sync.Mutex
-	files map[string]string // relPath -> absPath
+	mu              sync.Mutex
+	files           map[string]string // relPath -> absPath
+	restoreObserver func()
 }
 
-// NewLocalDiskTrap creates a LocalDiskTrap rooted at rootDir.
+// NewLocalDiskTrap creates a LocalDiskTrap rooted at rootDir and installs a
+// scoped localfs.OpenBook observer hook automatically cleaned up on Close/Cleanup.
 func NewLocalDiskTrap(tb testing.TB, guard *ZeroUnpackTrapGuard, rootDir string) *LocalDiskTrap {
 	tb.Helper()
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
 		tb.Fatalf("mkdir %s: %v", rootDir, err)
 	}
+	cleanRoot := filepath.Clean(rootDir)
 	lt := &LocalDiskTrap{
 		tb:      tb,
 		guard:   guard,
 		rootDir: rootDir,
 		files:   make(map[string]string),
 	}
-	tb.Cleanup(lt.RestoreAllPermissions)
+	lt.restoreObserver = localfs.SetOpenBookObserverForTest(func(rootPath, relativePath string) error {
+		if filepath.Clean(rootPath) != cleanRoot {
+			return nil
+		}
+		if err := lt.guard.RecordAccess(SourceLocalDisk, "localfs.OpenBook", relativePath, ""); err != nil {
+			return fmt.Errorf("%w: %w", os.ErrPermission, err)
+		}
+		return nil
+	})
+	tb.Cleanup(lt.Close)
 	return lt
+}
+
+// Close unregisters the localfs.OpenBook observer hook and restores mode 0o644 on all tracked files.
+func (lt *LocalDiskTrap) Close() {
+	lt.mu.Lock()
+	restore := lt.restoreObserver
+	lt.restoreObserver = nil
+	lt.mu.Unlock()
+	if restore != nil {
+		restore()
+	}
+	lt.RestoreAllPermissions()
 }
 
 // RootDir returns the root directory path.
@@ -391,7 +436,7 @@ func (b *localDocumentBackendTrap) List(_, rel string) (string, error) {
 }
 
 func (b *localDocumentBackendTrap) Open(_, rel string) (int32, error) {
-	if err := b.lt.guard.RecordAccess("localfs_saf", "Open", "saf:"+rel, ""); err != nil {
+	if err := b.lt.guard.RecordAccess(SourceLocalSAF, "Open", "saf:"+rel, ""); err != nil {
 		return -1, err
 	}
 	fullPath, err := localfs.ResolveSafePath(b.lt.rootDir, rel)
@@ -481,7 +526,7 @@ func (ws *WebDAVServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Last-Modified", mod.UTC().Format(http.TimeFormat))
 		w.WriteHeader(http.StatusOK)
 	case http.MethodGet:
-		if err := ws.guard.RecordAccess("webdav", r.Method, reqPath, "range="+r.Header.Get("Range")); err != nil {
+		if err := ws.guard.RecordAccess(SourceWebDAV, r.Method, reqPath, "range="+r.Header.Get("Range")); err != nil {
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
@@ -821,7 +866,7 @@ func (m *OneOneFiveMock) serveAPI(w http.ResponseWriter, r *http.Request) {
 	case "/open/ufile/downurl":
 		_ = r.ParseForm()
 		pickCode := strings.TrimSpace(r.FormValue("pick_code"))
-		if err := m.guard.RecordAccess("oneonefive", "DownURL", "115:downurl:"+pickCode, ""); err != nil {
+		if err := m.guard.RecordAccess(SourceOneOneFive, "DownURL", "115:downurl:"+pickCode, ""); err != nil {
 			w.WriteHeader(http.StatusForbidden)
 			_ = json.NewEncoder(w).Encode(map[string]any{"state": false, "code": 403, "message": err.Error()})
 			return
@@ -854,7 +899,7 @@ func (m *OneOneFiveMock) serveAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *OneOneFiveMock) serveDownload(w http.ResponseWriter, r *http.Request) {
-	if err := m.guard.RecordAccess("oneonefive", "DownloadRange", r.URL.Path, "range="+r.Header.Get("Range")); err != nil {
+	if err := m.guard.RecordAccess(SourceOneOneFive, "DownloadRange", r.URL.Path, "range="+r.Header.Get("Range")); err != nil {
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}

@@ -656,31 +656,29 @@ func TestZeroUnpackFourSourcesFiveStagesContract(t *testing.T) {
 		t.Fatalf("expected ArmedHits to increase after armed 115 ReadPage (before=%d after=%d)", davArmedHits, guard.ArmedHits())
 	}
 
-	if localTrap.SupportsKernelChmodTrap() {
-		if _, err := archSvc.ReadPage(ctx, localBook, 1); err == nil {
-			t.Fatal("armed localfs chmod 0000 trap failed to block archive ReadPage")
+	cloudArmedHits := guard.ArmedHits()
+	if _, err := archSvc.ReadPage(ctx, localBook, 1); err == nil {
+		t.Fatal("armed localfs OpenBook trap failed to block archive ReadPage")
+	}
+	if guard.ArmedHits() <= cloudArmedHits || guard.HitsFor(unpacktrap.SourceLocalDisk) == 0 {
+		t.Fatalf("expected armed localfs ReadPage to hit localfs.OpenBook trap (armedHits before=%d after=%d localHits=%d)",
+			cloudArmedHits, guard.ArmedHits(), guard.HitsFor(unpacktrap.SourceLocalDisk))
+	}
+	var sawLocalStack bool
+	for _, v := range guard.Violations() {
+		if v.Source == unpacktrap.SourceLocalDisk && v.Op == "localfs.OpenBook" && strings.Contains(v.Stack, "OpenBook") {
+			sawLocalStack = true
+			break
 		}
+	}
+	if !sawLocalStack {
+		t.Fatalf("expected localfs.OpenBook violation with full Go call stack, got %+v", guard.Violations())
 	}
 
 	// Disarm trap and verify genuine page-1 reads succeed across all 4 sources!
 	guard.Disarm()
 	guard.Reset()
 	localTrap.SyncPermissions()
-
-	// Also prove LocalDiskTrap.OpenWrapped sits on a real file reader path.
-	wrappedFile, err := localTrap.OpenWrapped("星尘航海录/Vol.01.cbz")
-	if err != nil {
-		t.Fatalf("OpenWrapped: %v", err)
-	}
-	magic := make([]byte, 4)
-	if n, err := wrappedFile.ReadAt(magic, 0); err != nil || n != 4 || string(magic) != "PK\x03\x04" {
-		_ = wrappedFile.Close()
-		t.Fatalf("wrapped local read = (%d, %q, %v), want ZIP header", n, string(magic), err)
-	}
-	_ = wrappedFile.Close()
-	if guard.HitsFor("local:星尘航海录/Vol.01.cbz") == 0 {
-		t.Fatal("expected wrapped local file read to register hit")
-	}
 
 	// Read page 1 from physical local, WebDAV, 115, and union books.
 	for _, tc := range []struct {
@@ -707,7 +705,10 @@ func TestZeroUnpackFourSourcesFiveStagesContract(t *testing.T) {
 		t.Fatalf("GET union page 1 status=%d len=%d", pageRec.Code, pageRec.Body.Len())
 	}
 
-	// Confirm the WebDAV & 115 traps actually saw live disarmed traffic (anti-no-op proof).
+	// Confirm localfs, WebDAV & 115 traps actually saw live disarmed traffic (anti-no-op proof).
+	if guard.HitsFor(unpacktrap.SourceLocalDisk) == 0 {
+		t.Fatalf("expected disarmed localfs read to hit localfs.OpenBook trap, hits=%d", guard.Hits())
+	}
 	if guard.HitsFor("/comics/星尘航海录/Vol.01.cbz") == 0 {
 		t.Fatalf("expected disarmed WebDAV read to hit trapped path, hits=%d", guard.Hits())
 	}

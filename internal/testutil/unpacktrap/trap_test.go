@@ -5,9 +5,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/xJogger/fake-komga-115/internal/localfs"
 )
 
 func TestZeroUnpackTrapGuardConcurrencyAndWrappers(t *testing.T) {
@@ -125,4 +129,56 @@ func TestZeroUnpackWebDAVServerAllowsPropfindAndTrapsGet(t *testing.T) {
 	if rangeResp.StatusCode != http.StatusPartialContent || string(part) != "synthetic" {
 		t.Fatalf("disarmed Range GET status=%d body=%q", rangeResp.StatusCode, string(part))
 	}
+}
+
+func TestLocalDiskTrapOpenBookObserverIsolationAndOutOfOrderClose(t *testing.T) {
+	t.Parallel()
+
+	dirA := filepath.Join(t.TempDir(), "root-a")
+	dirB := filepath.Join(t.TempDir(), "root-b")
+	guardA := New()
+	guardB := New()
+
+	trapA := NewLocalDiskTrap(t, guardA, dirA)
+	trapB := NewLocalDiskTrap(t, guardB, dirB)
+	trapA.WriteArchive("SeriesA/Vol01.cbz", []byte("archive-a"))
+	trapB.WriteArchive("SeriesB/Vol01.cbz", []byte("archive-b"))
+
+	// Armed OpenBook on rootA hits guardA with os.ErrPermission + ErrTrappedByteRead and does not disturb guardB.
+	if _, err := localfs.OpenBook(dirA, "SeriesA/Vol01.cbz"); !errors.Is(err, os.ErrPermission) || !errors.Is(err, ErrTrappedByteRead) {
+		t.Fatalf("armed OpenBook(dirA) err = %v, want wrapped os.ErrPermission + ErrTrappedByteRead", err)
+	}
+	if guardA.HitsFor(SourceLocalDisk) != 1 || guardA.ArmedHits() != 1 {
+		t.Fatalf("guardA hits=%d armed=%d, want 1/1", guardA.HitsFor(SourceLocalDisk), guardA.ArmedHits())
+	}
+	guardB.AssertZeroHits(t, "rootA-access-must-not-hit-rootB")
+
+	// Closing trapA BEFORE trapB must NOT unregister trapB's observer.
+	trapA.Close()
+	if _, err := localfs.OpenBook(dirB, "SeriesB/Vol01.cbz"); !errors.Is(err, os.ErrPermission) || !errors.Is(err, ErrTrappedByteRead) {
+		t.Fatalf("armed OpenBook(dirB) after trapA.Close() err = %v, want os.ErrPermission + ErrTrappedByteRead", err)
+	}
+	if guardB.HitsFor(SourceLocalDisk) != 1 || len(guardB.Violations()) != 1 || !strings.Contains(guardB.Violations()[0].Stack, "OpenBook") {
+		t.Fatalf("expected guardB violation with OpenBook stack, hits=%d violations=%d", guardB.HitsFor(SourceLocalDisk), len(guardB.Violations()))
+	}
+
+	// Disarm trapB -> real OpenBook succeeds and increments SourceLocalDisk hit count with 0 violations.
+	guardB.Disarm()
+	guardB.Reset()
+	trapB.SyncPermissions()
+	f, err := localfs.OpenBook(dirB, "SeriesB/Vol01.cbz")
+	if err != nil {
+		t.Fatalf("disarmed OpenBook(dirB): %v", err)
+	}
+	got, _ := io.ReadAll(f)
+	_ = f.Close()
+	if string(got) != "archive-b" {
+		t.Fatalf("disarmed OpenBook(dirB) content = %q, want archive-b", string(got))
+	}
+	if guardB.HitsFor(SourceLocalDisk) != 1 || guardB.HitsFor("SeriesB/Vol01.cbz") != 1 {
+		t.Fatalf("disarmed guardB hits: source=%d target=%d, want 1/1",
+			guardB.HitsFor(SourceLocalDisk), guardB.HitsFor("SeriesB/Vol01.cbz"))
+	}
+	guardB.AssertZeroViolations(t, "disarmed-openbook")
+	trapB.Close()
 }

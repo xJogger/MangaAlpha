@@ -357,9 +357,20 @@ for entry in "${PUSH_LINES[@]}"; do
 done
 
 # ---------------------------------------------------------------------------
-# Decisions Ledger Check (non-delete pushes when verifier & docs/DECISIONS.md exist)
+# Decisions Ledger Check (non-delete pushes when verifier or docs/DECISIONS.md exists)
 # ---------------------------------------------------------------------------
-if [[ "${HAS_NON_DELETE_PUSH}" -eq 1 && -f "${DECISIONS_VERIFIER}" && -f "${REPO_ROOT}/docs/DECISIONS.md" ]]; then
+if [[ "${HAS_NON_DELETE_PUSH}" -eq 1 ]] && [[ -f "${DECISIONS_VERIFIER}" || -f "${REPO_ROOT}/docs/DECISIONS.md" ]]; then
+  if [[ ! -f "${DECISIONS_VERIFIER}" || ! -f "${REPO_ROOT}/docs/DECISIONS.md" ]]; then
+    {
+      echo "========================================================================"
+      echo "[PRE-PUSH BLOCKED][DECISIONS] Decisions ledger pair is incomplete!"
+      echo "  Script : ${DECISIONS_VERIFIER} ($([[ -f "${DECISIONS_VERIFIER}" ]] && echo present || echo MISSING))"
+      echo "  Ledger : ${REPO_ROOT}/docs/DECISIONS.md ($([[ -f "${REPO_ROOT}/docs/DECISIONS.md" ]] && echo present || echo MISSING))"
+      echo "  Action : Restore the missing file before pushing."
+      echo "========================================================================"
+    } >&2
+    exit 1
+  fi
   if ! python3 "${DECISIONS_VERIFIER}" --repo "${REPO_ROOT}" </dev/null >/dev/null; then
     {
       echo "========================================================================"

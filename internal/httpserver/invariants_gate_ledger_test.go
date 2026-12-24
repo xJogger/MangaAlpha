@@ -1237,35 +1237,75 @@ func evaluateDiffNewAnchorsSyncManual(
 	pkgPositives := make(map[pkgSecKey][]fileDelta)
 
 	for _, ch := range changes {
+		oldPath := strings.TrimPrefix(filepath.ToSlash(ch.OldPath), "./")
 		currPath := strings.TrimPrefix(filepath.ToSlash(ch.Path), "./")
-		if !isInvariantAnchorProductionFile(currPath) {
+		hasOld := oldPath != "" && isInvariantAnchorProductionFile(oldPath)
+		hasNew := currPath != "" && isInvariantAnchorProductionFile(currPath)
+		if !hasOld && !hasNew {
 			continue
 		}
-		oldPath := currPath
-		if ch.OldPath != "" {
-			oldPath = strings.TrimPrefix(filepath.ToSlash(ch.OldPath), "./")
+
+		var oldCounts, newCounts map[string]int
+		if hasOld {
+			oldCounts = countSourceInvariantAnchors(oldPath, ch.OldContent)
 		}
-		oldCounts := countSourceInvariantAnchors(oldPath, ch.OldContent)
-		newCounts := countSourceInvariantAnchors(currPath, ch.NewContent)
-		pkgDir := filepath.ToSlash(filepath.Dir(currPath))
-		seenSec := make(map[string]bool, len(oldCounts)+len(newCounts))
-		for secID := range oldCounts {
-			seenSec[secID] = true
+		if hasNew {
+			newCounts = countSourceInvariantAnchors(currPath, ch.NewContent)
 		}
-		for secID := range newCounts {
-			seenSec[secID] = true
+
+		oldPkg := ""
+		if hasOld {
+			oldPkg = filepath.ToSlash(filepath.Dir(oldPath))
 		}
-		for secID := range seenSec {
-			delta := newCounts[secID] - oldCounts[secID]
-			if delta == 0 {
-				continue
+		newPkg := ""
+		if hasNew {
+			newPkg = filepath.ToSlash(filepath.Dir(currPath))
+		}
+
+		if hasOld && hasNew && oldPkg == newPkg {
+			seenSec := make(map[string]bool, len(oldCounts)+len(newCounts))
+			for secID := range oldCounts {
+				seenSec[secID] = true
 			}
-			key := pkgSecKey{pkgDir: pkgDir, secID: secID}
-			pkgNetDelta[key] += delta
-			if delta > 0 {
+			for secID := range newCounts {
+				seenSec[secID] = true
+			}
+			for secID := range seenSec {
+				delta := newCounts[secID] - oldCounts[secID]
+				if delta == 0 {
+					continue
+				}
+				key := pkgSecKey{pkgDir: newPkg, secID: secID}
+				pkgNetDelta[key] += delta
+				if delta > 0 {
+					pkgPositives[key] = append(pkgPositives[key], fileDelta{
+						path:  currPath,
+						delta: delta,
+					})
+				}
+			}
+			continue
+		}
+
+		if hasOld {
+			for secID, count := range oldCounts {
+				if count == 0 {
+					continue
+				}
+				key := pkgSecKey{pkgDir: oldPkg, secID: secID}
+				pkgNetDelta[key] -= count
+			}
+		}
+		if hasNew {
+			for secID, count := range newCounts {
+				if count == 0 {
+					continue
+				}
+				key := pkgSecKey{pkgDir: newPkg, secID: secID}
+				pkgNetDelta[key] += count
 				pkgPositives[key] = append(pkgPositives[key], fileDelta{
 					path:  currPath,
-					delta: delta,
+					delta: count,
 				})
 			}
 		}
@@ -1364,13 +1404,17 @@ func parseGitDiffNameStatusZ(raw []byte) ([]gitDiffNameStatusEntry, error) {
 		}
 		p := string(parts[i+1])
 		oldPath := p
-		if code == 'A' {
+		newPath := p
+		switch code {
+		case 'A':
 			oldPath = ""
+		case 'D':
+			newPath = ""
 		}
 		out = append(out, gitDiffNameStatusEntry{
 			Status:  status,
 			OldPath: oldPath,
-			NewPath: p,
+			NewPath: newPath,
 		})
 		i += 2
 	}
@@ -1637,20 +1681,114 @@ func TestInvariantDiffNewAnchorsSyncManualGateSelfTest(t *testing.T) {
 		}
 	})
 
-	// Bonus sanity check on NUL-delimited git diff parser for M/A/R/C entries.
+	// Case 7: Real cross-package git rename (R100 / R075) must debit old package and credit
+	//         target package separately (never cancel target package +1 with old package -1).
+	t.Run("case7_cross_package_git_rename_blocks_without_old_pkg_cancel", func(t *testing.T) {
+		for _, status := range []string{"R100", "R075"} {
+			raw := []byte(status + "\x00internal/httpserver/moved.go\x00internal/oneonefive/moved.go\x00")
+			entries, err := parseGitDiffNameStatusZ(raw)
+			if err != nil {
+				t.Fatalf("parseGitDiffNameStatusZ(%s): %v", status, err)
+			}
+			if len(entries) != 1 || entries[0].OldPath != "internal/httpserver/moved.go" || entries[0].NewPath != "internal/oneonefive/moved.go" {
+				t.Fatalf("unexpected rename entry for %s: %+v", status, entries)
+			}
+			changes := []diffAnchorSourceChange{
+				{
+					OldPath:    entries[0].OldPath,
+					Path:       entries[0].NewPath,
+					OldContent: []byte("package httpserver\n// INVARIANT(§3.4)\nfunc f() {}\n"),
+					NewContent: []byte("package oneonefive\n// INVARIANT(§3.4)\nfunc f() {}\n"),
+				},
+			}
+			netAdded, violations := evaluateDiffNewAnchorsSyncManual(changes, baseShards, baseShards)
+			if len(netAdded) != 1 || netAdded[0] != "3.4" || len(violations) != 1 || violations[0].TotalDelta != 1 {
+				t.Fatalf("%s cross-package rename must block target package (+1): netAdded=%v violations=%+v", status, netAdded, violations)
+			}
+			if len(violations[0].TriggerInfo) != 1 || violations[0].TriggerInfo[0] != "internal/oneonefive/moved.go (+1)" {
+				t.Fatalf("%s unexpected trigger info: %+v", status, violations[0].TriggerInfo)
+			}
+		}
+	})
+
+	// Case 8: Renaming *_test.go to production *.go must not debit test-file anchors against production.
+	t.Run("case8_test_file_renamed_to_prod_does_not_debit_test_anchors", func(t *testing.T) {
+		changes := []diffAnchorSourceChange{
+			{
+				OldPath:    "internal/database/helper_test.go",
+				Path:       "internal/database/helper.go",
+				OldContent: []byte("package database\n// INVARIANT(§2.8)\nfunc helper() {}\n"),
+				NewContent: []byte("package database\n// INVARIANT(§2.8)\nfunc helper() {}\n"),
+			},
+		}
+		netAdded, violations := evaluateDiffNewAnchorsSyncManual(changes, baseShards, baseShards)
+		if len(netAdded) != 1 || netAdded[0] != "2.8" || len(violations) != 1 || violations[0].TotalDelta != 1 {
+			t.Fatalf("expected _test.go -> .go rename to count as +1 net-new prod anchor, got netAdded=%v violations=%+v", netAdded, violations)
+		}
+		if len(violations[0].TriggerInfo) != 1 || violations[0].TriggerInfo[0] != "internal/database/helper.go (+1)" {
+			t.Fatalf("unexpected trigger info: %+v", violations[0].TriggerInfo)
+		}
+	})
+
+	// Case 9: Same-package split deleting original file (D old.go + 2 x A part_*.go) conserves 1:1 anchors.
+	t.Run("case9_same_package_delete_and_split_conserves_anchors", func(t *testing.T) {
+		raw := []byte("D\x00internal/httpserver/legacy.go\x00A\x00internal/httpserver/part_a.go\x00A\x00internal/httpserver/part_b.go\x00")
+		entries, err := parseGitDiffNameStatusZ(raw)
+		if err != nil {
+			t.Fatalf("parseGitDiffNameStatusZ: %v", err)
+		}
+		if len(entries) != 3 || entries[0].OldPath != "internal/httpserver/legacy.go" || entries[0].NewPath != "" {
+			t.Fatalf("unexpected split entries: %+v", entries)
+		}
+		conserved := []diffAnchorSourceChange{
+			{
+				OldPath:    entries[0].OldPath,
+				Path:       entries[0].NewPath,
+				OldContent: []byte("package httpserver\n// INVARIANT(§3.4, §2.8)\nfunc old() {}\n"),
+				NewContent: nil,
+			},
+			{
+				OldPath:    entries[1].OldPath,
+				Path:       entries[1].NewPath,
+				OldContent: nil,
+				NewContent: []byte("package httpserver\n// INVARIANT(§3.4)\nfunc a() {}\n"),
+			},
+			{
+				OldPath:    entries[2].OldPath,
+				Path:       entries[2].NewPath,
+				OldContent: nil,
+				NewContent: []byte("package httpserver\n// INVARIANT(§2.8)\nfunc b() {}\n"),
+			},
+		}
+		netAdded, violations := evaluateDiffNewAnchorsSyncManual(conserved, baseShards, baseShards)
+		if len(netAdded) != 0 || len(violations) != 0 {
+			t.Fatalf("expected 1:1 D+2A same-package split to pass, got netAdded=%v violations=%+v", netAdded, violations)
+		}
+
+		// Adding an extra duplicate §2.8 in part_a must still be blocked (+1).
+		duplicated := append([]diffAnchorSourceChange(nil), conserved...)
+		duplicated[1].NewContent = []byte("package httpserver\n// INVARIANT(§3.4, §2.8)\nfunc a() {}\n")
+		netAddedDup, violationsDup := evaluateDiffNewAnchorsSyncManual(duplicated, baseShards, baseShards)
+		if len(netAddedDup) != 1 || netAddedDup[0] != "2.8" || len(violationsDup) != 1 || violationsDup[0].TotalDelta != 1 {
+			t.Fatalf("expected extra duplicated §2.8 in D+2A split to be blocked (+1), got netAdded=%v violations=%+v", netAddedDup, violationsDup)
+		}
+	})
+
+	// Bonus sanity check on NUL-delimited git diff parser for M/A/D/R/C entries.
 	t.Run("parse_git_diff_name_status_z", func(t *testing.T) {
-		raw := []byte("M\x00internal/a.go\x00A\x00internal/b.go\x00R100\x00internal/old.go\x00internal/new.go\x00C095\x00internal/src.go\x00internal/dst.go\x00")
+		raw := []byte("M\x00internal/a.go\x00A\x00internal/b.go\x00D\x00internal/del.go\x00R100\x00internal/old.go\x00internal/new.go\x00C095\x00internal/src.go\x00internal/dst.go\x00")
 		got, err := parseGitDiffNameStatusZ(raw)
 		if err != nil {
 			t.Fatalf("parseGitDiffNameStatusZ: %v", err)
 		}
-		if len(got) != 4 {
-			t.Fatalf("len=%d, want 4: %+v", len(got), got)
+		if len(got) != 5 {
+			t.Fatalf("len=%d, want 5: %+v", len(got), got)
 		}
 		if got[0].OldPath != "internal/a.go" || got[0].NewPath != "internal/a.go" ||
 			got[1].OldPath != "" || got[1].NewPath != "internal/b.go" ||
-			got[2].OldPath != "internal/old.go" || got[2].NewPath != "internal/new.go" ||
-			got[3].OldPath != "" || got[3].NewPath != "internal/dst.go" {
+			got[2].OldPath != "internal/del.go" || got[2].NewPath != "" ||
+			got[3].OldPath != "internal/old.go" || got[3].NewPath != "internal/new.go" ||
+			got[4].OldPath != "" || got[4].NewPath != "internal/dst.go" {
 			t.Fatalf("unexpected parsed diff entries: %+v", got)
 		}
 	})
@@ -1705,7 +1843,7 @@ func TestInvariantDiffNewAnchorsSyncManualGate(t *testing.T) {
 	// 2. Collect all changed production source files from <base> to current working tree
 	//    (committed + staged + unstaged + untracked). Use -M (renames) without -C (copies)
 	//    so copied files with existing anchors are counted as net-new additions.
-	diffOut, err := runGitBytes(repoRoot, "diff", "-z", "--name-status", "-M", "--diff-filter=ACMRT", baseSHA)
+	diffOut, err := runGitBytes(repoRoot, "diff", "-z", "--name-status", "-M", "--diff-filter=ACMRTD", baseSHA)
 	if err != nil {
 		t.Fatalf("collect git diff against %s: %v", baseSHA, err)
 	}
@@ -1720,27 +1858,47 @@ func TestInvariantDiffNewAnchorsSyncManualGate(t *testing.T) {
 	}
 
 	seenNewPaths := make(map[string]bool, len(diffEntries))
+	seenOldOnlyPaths := make(map[string]bool, len(diffEntries))
 	var changes []diffAnchorSourceChange
 	addChange := func(oldPath, newPath string) {
+		oldSlash := strings.TrimPrefix(filepath.ToSlash(oldPath), "./")
 		newSlash := strings.TrimPrefix(filepath.ToSlash(newPath), "./")
-		if seenNewPaths[newSlash] || !isInvariantAnchorProductionFile(newSlash) {
+		hasOldProd := oldSlash != "" && isInvariantAnchorProductionFile(oldSlash)
+		hasNewProd := newSlash != "" && isInvariantAnchorProductionFile(newSlash)
+		if !hasOldProd && !hasNewProd {
 			return
 		}
-		seenNewPaths[newSlash] = true
+		if hasNewProd {
+			if seenNewPaths[newSlash] {
+				return
+			}
+			seenNewPaths[newSlash] = true
+		} else {
+			if seenOldOnlyPaths[oldSlash] {
+				return
+			}
+			seenOldOnlyPaths[oldSlash] = true
+		}
 
-		absNew := filepath.Join(repoRoot, filepath.FromSlash(newSlash))
-		fi, err := os.Stat(absNew)
-		if err != nil || fi.IsDir() {
-			return
-		}
-		newBytes, err := os.ReadFile(absNew)
-		if err != nil {
-			t.Fatalf("read changed production file %s: %v", newSlash, err)
+		var newBytes []byte
+		if hasNewProd {
+			absNew := filepath.Join(repoRoot, filepath.FromSlash(newSlash))
+			fi, err := os.Stat(absNew)
+			if err != nil || fi.IsDir() {
+				newSlash = ""
+			} else {
+				newBytes, err = os.ReadFile(absNew)
+				if err != nil {
+					t.Fatalf("read changed production file %s: %v", newSlash, err)
+				}
+			}
+		} else {
+			newSlash = ""
 		}
 
 		var oldBytes []byte
-		oldSlash := strings.TrimPrefix(filepath.ToSlash(oldPath), "./")
-		if oldSlash != "" && isInvariantAnchorProductionFile(oldSlash) {
+		if hasOldProd {
+			var err error
 			oldBytes, err = runGitBytes(repoRoot, "show", baseSHA+":"+oldSlash)
 			if err != nil {
 				t.Fatalf("git show %s:%s: %v", baseSHA, oldSlash, err)
@@ -1749,6 +1907,9 @@ func TestInvariantDiffNewAnchorsSyncManualGate(t *testing.T) {
 			oldSlash = ""
 		}
 
+		if oldSlash == "" && newSlash == "" {
+			return
+		}
 		changes = append(changes, diffAnchorSourceChange{
 			OldPath:    oldSlash,
 			Path:       newSlash,
