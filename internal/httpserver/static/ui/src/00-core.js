@@ -1792,7 +1792,7 @@
       bumpCoverVersion();
       state.auth = { claimed: true, authenticated: false, userId: '', username: '', role: '', isAdmin: false, allowNsfw: false, showNsfw: false, allLibraries: false, authorizedLibrariesCount: 0, hasHiddenLibraries: false, version: '', codename: '', codenameQuote: '' };
       state.libraries = [];
-      state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
+      state.taxonomies = { loaded: false, key: '', genres: [], tags: [], publishers: [] };
       state.updateStatus = null;
       resetDisplayPrefs();
       navigate('/login', true);
@@ -1993,10 +1993,15 @@
           allowNsfw: true,
           showNsfw: false,
           allLibraries: true,
+          authorizedLibrariesCount: Number(res.authorizedLibrariesCount || 0),
+          hasHiddenLibraries: Boolean(res.hasHiddenLibraries),
+          version: res.version || '',
+          codename: res.codename || '',
+          codenameQuote: res.codenameQuote || '',
         };
         bumpCoverVersion();
         state.libraries = [];
-        state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
+        state.taxonomies = { loaded: false, key: '', genres: [], tags: [], publishers: [] };
         resetDisplayPrefs();
         toast('管理员账号设置成功');
         navigate('/', true);
@@ -2066,10 +2071,15 @@
           allowNsfw: Boolean(res.allowNsfw),
           showNsfw: Boolean(res.showNsfw),
           allLibraries: Boolean(res.allLibraries),
+          authorizedLibrariesCount: Number(res.authorizedLibrariesCount || 0),
+          hasHiddenLibraries: Boolean(res.hasHiddenLibraries),
+          version: res.version || '',
+          codename: res.codename || '',
+          codenameQuote: res.codenameQuote || '',
         };
         bumpCoverVersion();
         state.libraries = [];
-        state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
+        state.taxonomies = { loaded: false, key: '', genres: [], tags: [], publishers: [] };
         resetDisplayPrefs();
         navigate(safeRedirectTarget(redirect), true);
       } catch (err) {

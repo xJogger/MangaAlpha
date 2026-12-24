@@ -1342,7 +1342,7 @@
     extOverview = {},
     navigateOnTaskStart = true,
     isActive = () => true,
-    onMutated = () => {},
+    onMutated = (_info) => {},
     onBusyChange = () => {},
   } = {}) {
     const enabledLibs = allLibs.filter((l) => l.enabled);
@@ -2230,8 +2230,9 @@
           const all = document.getElementById('cover-all');
           const limit = document.getElementById('cover-limit');
           const start = document.getElementById('cover-start');
-          all.onchange = () => { limit.disabled = all.checked; };
-          all.onchange();
+          const syncLimit = () => { limit.disabled = all.checked; };
+          all.onchange = syncLimit;
+          syncLimit();
           start.onclick = async () => {
             if (start.disabled) return;
             if (!all.checked && (!limit.value || !limit.checkValidity())) {
@@ -2401,11 +2402,11 @@
         </div>`;
       const up = document.getElementById('bloc-up');
       if (up) up.onclick = () => browseLocalDrawer(res.parent);
-      document.getElementById('bloc-pick-cur').onclick = () => {
+      document.getElementById('bloc-pick-cur').onclick = (ev) => {
         const localInput = document.getElementById('nl-local-path');
         if (localInput) {
           localInput.value = res.current;
-          if (typeof localInput.onchange === 'function') localInput.onchange();
+          if (typeof localInput.onchange === 'function') localInput.onchange(ev);
         }
         drawer.style.display = 'none';
       };
@@ -2413,11 +2414,11 @@
         el.onclick = () => browseLocalDrawer(el.getAttribute('data-bloc-open'));
       });
       drawer.querySelectorAll('[data-bloc-pick]').forEach((btn) => {
-        btn.onclick = () => {
+        btn.onclick = (ev) => {
           const localInput = document.getElementById('nl-local-path');
           if (localInput) {
             localInput.value = btn.getAttribute('data-bloc-pick');
-            if (typeof localInput.onchange === 'function') localInput.onchange();
+            if (typeof localInput.onchange === 'function') localInput.onchange(ev);
           }
           const nameInput = document.getElementById('nl-name');
           if (!nameInput.value.trim()) nameInput.value = btn.getAttribute('data-bloc-name');

@@ -476,7 +476,7 @@
     return alignedSize > SERIES_BOOKS_BATCH_SIZE && alignedSize > cols ? alignedSize - cols : alignedSize;
   }
 
-  async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false, throwOnAccessError = false, throwOnError = false, booksLimit, signal = null } = {}) {
+  async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false, throwOnAccessError = false, throwOnError = false, booksLimit = undefined, signal = null } = {}) {
     const seq = routeSeq;
     const reqSeq = (state.seriesDetailReqSeq = (state.seriesDetailReqSeq || 0) + 1);
     const uid = currentUserId();

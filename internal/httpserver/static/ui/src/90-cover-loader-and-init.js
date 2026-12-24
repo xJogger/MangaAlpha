@@ -1359,7 +1359,7 @@
     }
     state.seriesBooks = null;
     state.libraries = [];
-    state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
+    state.taxonomies = { loaded: false, key: '', genres: [], tags: [], publishers: [] };
     state.historyView = null;
     state.shelfView = null;
     if (typeof resetDisplayPrefs === 'function') {
@@ -1441,9 +1441,16 @@
       authenticated: false,
       userId: '',
       username: '',
+      role: '',
       isAdmin: false,
       allowNsfw: false,
       showNsfw: false,
+      allLibraries: false,
+      authorizedLibrariesCount: 0,
+      hasHiddenLibraries: false,
+      version: '',
+      codename: '',
+      codenameQuote: '',
       ...(recovered ? { recoveredUnauthorized: true } : {}),
     };
   }
@@ -1920,7 +1927,7 @@
       if (document.getElementById('modal-root')?.firstElementChild) closeModal();
       state.seriesBooks = null;
       state.libraries = [];
-      state.taxonomies = { loaded: false, genres: [], tags: [], publishers: [] };
+      state.taxonomies = { loaded: false, key: '', genres: [], tags: [], publishers: [] };
       resetDisplayPrefs();
       const appEl = document.getElementById('app');
       if (appEl && appEl.innerHTML) {
@@ -2109,7 +2116,7 @@ window.addEventListener('fk115-folder', (event) => {
   const input = document.getElementById('nl-local-path');
   if (input && typeof event.detail === 'string') {
     input.value = event.detail;
-    if (typeof input.onchange === 'function') input.onchange();
+    if (typeof input.onchange === 'function') input.onchange(event);
   }
 });
 

@@ -947,7 +947,7 @@
     });
   }
 
-  function openBookUnlockModal(bookID, bookTitle, { unlocked = false, onUnlocked } = {}) {
+  function openBookUnlockModal(bookID, bookTitle, { unlocked = false, onUnlocked = undefined } = {}) {
     openModal({
       title: `解锁加密归档 · ${bookTitle}`,
       maxWidth: '460px',

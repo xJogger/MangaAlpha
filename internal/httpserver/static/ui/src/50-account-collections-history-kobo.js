@@ -1473,7 +1473,7 @@
     return payload;
   }
 
-  async function renderKoboDevices(panel, isCurrent, onCount = () => {}) {
+  async function renderKoboDevices(panel, isCurrent, onCount = (_count) => {}) {
     let syncURL = '';
     const deviceList = panel?.querySelector('[data-kobo-devices]');
     if (!deviceList) return;
@@ -1770,7 +1770,7 @@
       Number(Boolean(b.current)) - Number(Boolean(a.current)) || b.lastSeen - a.lastSeen);
   }
 
-  async function renderAccountDevices(panel, currentDevice, isCurrent, onCount = () => {}) {
+  async function renderAccountDevices(panel, currentDevice, isCurrent, onCount = (_count) => {}) {
     if (!panel) return;
     const deviceURL = '/admin/api/me/devices';
     const clientURL = '/admin/api/me/client-connections';
@@ -2300,10 +2300,10 @@
       const isCurrent = () => seq === routeSeq && state.auth?.userId === uid && content.isConnected !== false;
       const accLogoutBtn = document.getElementById('acc-logout-btn');
       if (accLogoutBtn) {
-        accLogoutBtn.onclick = async () => {
+        accLogoutBtn.onclick = async (ev) => {
           const topLogout = document.getElementById('logout-btn');
           if (topLogout && typeof topLogout.onclick === 'function') {
-            return topLogout.onclick();
+            return topLogout.onclick(ev);
           }
           try { await api('/admin/api/auth/logout', { method: 'POST', allow401: true }); } catch (_) {}
           state.authCheckedAt = 0;
