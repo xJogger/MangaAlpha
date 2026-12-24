@@ -4,10 +4,10 @@
 
 ## 关键文件
 
-- `server.go` / `komga.go` / `admin.go`：鉴权、CSRF、封面/页图统一响应与错误映射。
+- `server.go` / `komga.go` / `admin.go` / `admin_settings_cache.go` / `admin_jobs_metadata.go`：鉴权、CSRF、封面/页图、书库/设置/缓存与任务/元数据管理接口。
 - `kobo.go` / `kobo_sync.go` / `opds.go` / `low_bandwidth.go`：Kobo、OPDS 与省流重采样边界。
 - `static/ui/src/*.js` / `static/ui/app.css` / `static/eink/eink.js`：模块化 SPA、双主题样式与电纸书壳。
-- `invariants_gate_test.go` / `v40_w2a_test.go`：架构门禁与契约回归单测。
+- `invariants_gate*_test.go`（`invariants_gate_test.go` 底座 + `ledger`/`seals_salts`/`http_shelf`/`db_union`/`scrape_ops`/`filesize` 6 分册）/ `v40_w2a_test.go`：架构门禁、行数棘轮与契约回归单测。
 
 ## 硬边界（6 条）
 
