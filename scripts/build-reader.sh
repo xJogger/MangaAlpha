@@ -36,10 +36,10 @@ fi
 
 export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 PNPM_CMD=""
-if command -v pnpm >/dev/null 2>&1; then
-  PNPM_CMD="pnpm"
-elif command -v corepack >/dev/null 2>&1; then
+if command -v corepack >/dev/null 2>&1; then
   PNPM_CMD="corepack pnpm"
+elif command -v pnpm >/dev/null 2>&1; then
+  PNPM_CMD="pnpm"
 else
   echo "Installing pnpm via npx..."
   PNPM_CMD="npx --yes pnpm@11.1.2"

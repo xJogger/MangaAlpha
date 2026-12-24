@@ -1,8 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-ARG GO_VERSION=1.26
-
-FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS reader-build
+FROM --platform=$BUILDPLATFORM node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS reader-build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates clang curl lld python3 tar \
@@ -25,7 +23,7 @@ RUN mkdir -p internal/httpserver/static/reader_dist \
     && bash scripts/build-bubble-wasm.sh \
     && bash scripts/build-reader.sh
 
-FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS build
 WORKDIR /src
 RUN apk add --no-cache ca-certificates tzdata
 
@@ -52,7 +50,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       -o /out/fake-komga-115 \
       ./cmd/server
 
-FROM alpine:3.22
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="MangaAlpha" \

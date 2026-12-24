@@ -441,12 +441,13 @@ test('extended-verify.yml uses concurrency, smart path filtering, 3-browser Play
   assert.match(onSection, /^\s+workflow_dispatch:/m);
   assert.match(onSection, /^\s+run_reader_e2e:/m);
   assert.match(onSection, /^\s+run_android_unit:/m);
+  assert.match(onSection, /^\s+run_windows_unit:/m);
 
   // Concurrency group protects main and release tags from cancellation
   const concurrencySection = extractTopLevelSection(verifyYml, 'concurrency');
   assert.match(concurrencySection, /cancel-in-progress:\s*\$\{\{\s*github\.ref != 'refs\/heads\/main' && !startsWith\(github\.ref, 'refs\/tags\/v'\)\s*\}\}/);
 
-  // Jobs topology: changes -> parallel (reader-e2e matrix, android-unit)
+  // Jobs topology: changes -> parallel (reader-e2e matrix, android-unit, windows-unit-smoke)
   const jobsSection = extractTopLevelSection(verifyYml, 'jobs');
   const extractJob = jobName => {
     const re = new RegExp(`^  ${jobName}:\\r?\\n([\\s\\S]*?)(?=^  [A-Za-z0-9_-]+:|(?![\\s\\S]))`, 'm');
@@ -458,16 +459,35 @@ test('extended-verify.yml uses concurrency, smart path filtering, 3-browser Play
   const changesJob = extractJob('changes');
   const readerJob = extractJob('reader-e2e');
   const androidJob = extractJob('android-unit');
+  const windowsJob = extractJob('windows-unit-smoke');
 
   assert.match(changesJob, /fetch-depth:\s*0/);
   assert.match(changesJob, /should_run_reader:/);
   assert.match(changesJob, /should_run_android:/);
+  assert.match(changesJob, /should_run_windows:/);
   assert.match(changesJob, /\^v\(0\|\[1-9\]\[0-9\]\*\)\\\.\(0\|\[1-9\]\[0-9\]\*\)\\\.\(0\|\[1-9\]\[0-9\]\*\)\$/);
 
   assert.match(readerJob, /^\s+needs:\s*\[changes\]/m);
   assert.match(readerJob, /if:\s*needs\.changes\.outputs\.should_run_reader == 'true'/);
   assert.match(androidJob, /^\s+needs:\s*\[changes\]/m);
   assert.match(androidJob, /if:\s*needs\.changes\.outputs\.should_run_android == 'true'/);
+  assert.match(windowsJob, /^\s+name:\s*Windows Native Go Unit Smoke$/m);
+  assert.match(windowsJob, /^\s+needs:\s*(?:\[changes\]|changes)\s*$/m);
+  assert.match(windowsJob, /if:\s*needs\.changes\.outputs\.should_run_windows == 'true'/);
+  assert.match(windowsJob, /^\s+runs-on:\s*windows-latest$/m);
+  assert.match(windowsJob, /^\s+timeout-minutes:\s*10$/m);
+  assert.match(windowsJob, /actions\/checkout@[0-9a-f]{40}\s+#\s*v5\b/);
+  assert.match(windowsJob, /actions\/setup-go@[0-9a-f]{40}\s+#\s*v6\b/);
+  assert.match(windowsJob, /go-version-file:\s*go\.mod/);
+  assert.match(windowsJob, /cache:\s*true/);
+  assert.match(windowsJob, /shell:\s*pwsh/);
+  assert.match(windowsJob, /\$env:CGO_ENABLED\s*=\s*"0"/);
+  assert.ok(
+    windowsJob.includes(
+      'go test -count=1 -timeout 6m ./internal/localfs ./internal/database ./internal/archive ./internal/updater ./internal/fswatch'
+    ),
+    'windows-unit-smoke must run the 5 targeted Go packages with -count=1 -timeout 6m'
+  );
 
   // G1: reader-e2e 3-browser matrix requirements (all 5 Playwright E2E suites)
   assert.match(readerJob, /timeout-minutes:\s*25/);
@@ -523,7 +543,7 @@ test('extended-verify.yml uses concurrency, smart path filtering, 3-browser Play
     androidJob,
     /gradle -p android --no-daemon --stacktrace :app:testStandardDebugUnitTest :app:testEinkDebugUnitTest :app:lintEinkRelease/
   );
-  assert.match(androidJob, /actions\/upload-artifact@v7/);
+  assert.match(androidJob, /actions\/upload-artifact@(?:v7|[0-9a-f]{40}\s+#\s*v7)\b/);
   assert.match(androidJob, /android\/app\/build\/outputs\/roborazzi\//);
   assert.match(androidJob, /android\/app\/build\/test-results\/testStandardDebugUnitTest\//);
   assert.match(androidJob, /android\/app\/build\/test-results\/testEinkDebugUnitTest\//);
@@ -580,6 +600,7 @@ test('extended-verify.yml Classify changed paths script accurately filters reade
           PUSH_BEFORE: '',
           INPUT_RUN_READER_E2E: '',
           INPUT_RUN_ANDROID_UNIT: '',
+          INPUT_RUN_WINDOWS_UNIT: '',
           ...extraEnv,
         },
         encoding: 'utf8',
@@ -588,81 +609,89 @@ test('extended-verify.yml Classify changed paths script accurately filters reade
       return parseGithubOutput(fs.readFileSync(outputFile, 'utf8'));
     };
 
-    // 1. Shallow clone / initial commit with no parent & no valid base -> conservative both true
+    // 1. Shallow clone / initial commit with no parent & no valid base -> conservative reader/android true, windows always false on branch push
     assert.deepEqual(
       runFilter({ EVENT_NAME: 'push', REF_NAME: 'main', REF_TYPE: 'branch', FULL_REF: 'refs/heads/main', PUSH_BEFORE: '0000000000000000000000000000000000000000' }),
-      { should_run_reader: 'true', should_run_android: 'true' }
+      { should_run_reader: 'true', should_run_android: 'true', should_run_windows: 'false' }
     );
 
-    // 2. workflow_dispatch respects inputs
+    // 2. workflow_dispatch respects inputs (including run_windows_unit)
     assert.deepEqual(
-      runFilter({ EVENT_NAME: 'workflow_dispatch', INPUT_RUN_READER_E2E: 'true', INPUT_RUN_ANDROID_UNIT: 'false' }),
-      { should_run_reader: 'true', should_run_android: 'false' }
+      runFilter({ EVENT_NAME: 'workflow_dispatch', INPUT_RUN_READER_E2E: 'true', INPUT_RUN_ANDROID_UNIT: 'false', INPUT_RUN_WINDOWS_UNIT: 'false' }),
+      { should_run_reader: 'true', should_run_android: 'false', should_run_windows: 'false' }
     );
     assert.deepEqual(
-      runFilter({ EVENT_NAME: 'workflow_dispatch', INPUT_RUN_READER_E2E: 'false', INPUT_RUN_ANDROID_UNIT: 'true' }),
-      { should_run_reader: 'false', should_run_android: 'true' }
+      runFilter({ EVENT_NAME: 'workflow_dispatch', INPUT_RUN_READER_E2E: 'false', INPUT_RUN_ANDROID_UNIT: 'true', INPUT_RUN_WINDOWS_UNIT: 'false' }),
+      { should_run_reader: 'false', should_run_android: 'true', should_run_windows: 'false' }
+    );
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'workflow_dispatch', INPUT_RUN_READER_E2E: 'false', INPUT_RUN_ANDROID_UNIT: 'false', INPUT_RUN_WINDOWS_UNIT: 'true' }),
+      { should_run_reader: 'false', should_run_android: 'false', should_run_windows: 'true' }
     );
 
-    // 3. Stable tag runs both; prerelease tag skips both
+    // 3. Stable tag runs all three (reader + android + windows); non-stable tags skip all three
     assert.deepEqual(
       runFilter({ EVENT_NAME: 'push', REF_NAME: 'v4.3.0', REF_TYPE: 'tag', FULL_REF: 'refs/tags/v4.3.0' }),
-      { should_run_reader: 'true', should_run_android: 'true' }
+      { should_run_reader: 'true', should_run_android: 'true', should_run_windows: 'true' }
     );
     assert.deepEqual(
       runFilter({ EVENT_NAME: 'push', REF_NAME: 'v4.3.0-rc.1', REF_TYPE: 'tag', FULL_REF: 'refs/tags/v4.3.0-rc.1' }),
-      { should_run_reader: 'false', should_run_android: 'false' }
+      { should_run_reader: 'false', should_run_android: 'false', should_run_windows: 'false' }
+    );
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'push', REF_NAME: 'v04.3.0', REF_TYPE: 'tag', FULL_REF: 'refs/tags/v04.3.0' }),
+      { should_run_reader: 'false', should_run_android: 'false', should_run_windows: 'false' }
     );
 
-    // 4. Docs / script tests only -> both false
+    // 4. Docs / script tests only -> all false
     const docsSha = writeAndCommit(['docs/INVARIANTS.md', 'README.md', 'scripts/extended-workflows.test.cjs'], 'docs');
     assert.deepEqual(
       runFilter({ EVENT_NAME: 'pull_request', PR_BASE_SHA: baseSha }),
-      { should_run_reader: 'false', should_run_android: 'false' }
+      { should_run_reader: 'false', should_run_android: 'false', should_run_windows: 'false' }
     );
 
-    // 5. Reader-only change -> reader=true, android=false
+    // 5. Reader-only change -> reader=true, android=false, windows=false
     const readerSha = writeAndCommit(['web/reader/progress.e2e.py'], 'reader');
     assert.deepEqual(
       runFilter({ EVENT_NAME: 'pull_request', PR_BASE_SHA: docsSha }),
-      { should_run_reader: 'true', should_run_android: 'false' }
+      { should_run_reader: 'true', should_run_android: 'false', should_run_windows: 'false' }
     );
 
-    // 6. Android-only change -> reader=false, android=true
+    // 6. Android-only change -> reader=false, android=true, windows=false
     const androidSha = writeAndCommit(['android/app/src/main/java/Test.java'], 'android');
     assert.deepEqual(
       runFilter({ EVENT_NAME: 'pull_request', PR_BASE_SHA: readerSha }),
-      { should_run_reader: 'false', should_run_android: 'true' }
+      { should_run_reader: 'false', should_run_android: 'true', should_run_windows: 'false' }
     );
 
-    // 7. internal/httpserver change -> both true (web server + gomobile binding)
+    // 7. internal/httpserver change on push main -> reader=true, android=true, windows=false
     const httpSha = writeAndCommit(['internal/httpserver/komga.go'], 'http');
     assert.deepEqual(
       runFilter({ EVENT_NAME: 'push', REF_NAME: 'main', REF_TYPE: 'branch', FULL_REF: 'refs/heads/main', PUSH_BEFORE: androidSha }),
-      { should_run_reader: 'true', should_run_android: 'true' }
+      { should_run_reader: 'true', should_run_android: 'true', should_run_windows: 'false' }
     );
 
-    // 8. internal/database change -> reader=false, android=true
+    // 8. internal/database change -> reader=false, android=true, windows=false
     const dbSha = writeAndCommit(['internal/database/catalog.go'], 'db');
     assert.deepEqual(
       runFilter({ EVENT_NAME: 'pull_request', PR_BASE_SHA: httpSha }),
-      { should_run_reader: 'false', should_run_android: 'true' }
+      { should_run_reader: 'false', should_run_android: 'true', should_run_windows: 'false' }
     );
 
-    // 9. Workflow file change itself -> both true
+    // 9. Workflow file change itself on PR -> reader=true, android=true, windows=false
     const wfSha = writeAndCommit(['.github/workflows/extended-verify.yml'], 'workflow');
     assert.deepEqual(
       runFilter({ EVENT_NAME: 'pull_request', PR_BASE_SHA: dbSha }),
-      { should_run_reader: 'true', should_run_android: 'true' }
+      { should_run_reader: 'true', should_run_android: 'true', should_run_windows: 'false' }
     );
 
-    // 10. Empty diff (identical base and HEAD) -> both false with clean exit
+    // 10. Empty diff (identical base and HEAD) -> all false with clean exit
     assert.deepEqual(
       runFilter({ EVENT_NAME: 'pull_request', PR_BASE_SHA: wfSha }),
-      { should_run_reader: 'false', should_run_android: 'false' }
+      { should_run_reader: 'false', should_run_android: 'false', should_run_windows: 'false' }
     );
 
-    // 11. git diff failure -> conservative fail-open enables both suites
+    // 11. git diff failure on PR -> conservative fail-open enables reader/android, windows stays false
     const fakeBin = path.join(tmpDir, 'fake-bin');
     fs.mkdirSync(fakeBin, { recursive: true });
     const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
@@ -678,7 +707,7 @@ test('extended-verify.yml Classify changed paths script accurately filters reade
         EVENT_NAME: 'pull_request',
         PR_BASE_SHA: dbSha,
       }),
-      { should_run_reader: 'true', should_run_android: 'true' }
+      { should_run_reader: 'true', should_run_android: 'true', should_run_windows: 'false' }
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

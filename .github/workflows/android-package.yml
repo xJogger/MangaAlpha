@@ -31,19 +31,19 @@ jobs:
       NDK_VERSION: 28.2.13676358
       GOMOBILE_VERSION: v0.0.0-20261117202452-47699113848a
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: "24"
-      - uses: actions/setup-go@v6
+          node-version: "24.24.0"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: "17"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
         with:
           gradle-version: "8.9"
       - name: Set up Android SDK command-line tools
@@ -53,7 +53,7 @@ jobs:
           log-accepted-android-sdk-licenses: "false"
       - name: Prepare SDK and NDK
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;${NDK_VERSION}"
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: inputs.reader-artifact
         with:
           name: reader-dist
@@ -148,7 +148,7 @@ jobs:
           tools="${ANDROID_HOME}/build-tools/35.0.0"
           "${tools}/zipalign" -P 16 -f 4 "${apk}" "${RUNNER_TEMP}/mangaalpha-arm64-unsigned.apk"
           "${tools}/zipalign" -c -P 16 4 "${RUNNER_TEMP}/mangaalpha-arm64-unsigned.apk"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mangaalpha-standard-unsigned
           path: ${{ runner.temp }}/mangaalpha-arm64-unsigned.apk
@@ -162,12 +162,12 @@ jobs:
     env:
       NDK_VERSION: 28.2.13676358
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: "17"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
         with:
           gradle-version: "8.9"
       - name: Set up Android SDK command-line tools
@@ -191,7 +191,7 @@ jobs:
           tools="${ANDROID_HOME}/build-tools/35.0.0"
           "${tools}/zipalign" -P 16 -f 4 "${apk}" "${RUNNER_TEMP}/mangaalpha-eink-unsigned.apk"
           "${tools}/zipalign" -c -P 16 4 "${RUNNER_TEMP}/mangaalpha-eink-unsigned.apk"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mangaalpha-eink-unsigned
           path: ${{ runner.temp }}/mangaalpha-eink-unsigned.apk
@@ -207,7 +207,7 @@ jobs:
     # job gets access through the environment restricted to trusted refs.
     environment: android-signing
     steps:
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: "17"
@@ -215,11 +215,11 @@ jobs:
         with:
           packages: "build-tools;35.0.0"
           log-accepted-android-sdk-licenses: "false"
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: mangaalpha-standard-unsigned
           path: unsigned
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: mangaalpha-eink-unsigned
           path: unsigned
@@ -268,7 +268,7 @@ jobs:
 
           verify_signed signed/mangaalpha-arm64.apk io.github.xjogger.mangaalpha 26
           verify_signed signed/mangaalpha-eink.apk io.github.xjogger.mangaalpha.eink 23
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mangaalpha-android-signed
           path: |

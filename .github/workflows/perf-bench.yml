@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
@@ -330,13 +330,13 @@ jobs:
             echo "baseline_ref=${baseline_ref}"
           } >> "${GITHUB_OUTPUT}"
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         if: steps.params.outputs.should_run == 'true'
         with:
           go-version-file: go.mod
           cache: true
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         if: steps.params.outputs.should_run == 'true'
         with:
           python-version: '3.12'
@@ -368,10 +368,10 @@ jobs:
             --out-json /tmp/perf-out/http-bench.json \
             --out-md /tmp/perf-out/http-bench.md
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         if: steps.params.outputs.should_run == 'true' && steps.params.outputs.run_e2e == 'true'
         with:
-          node-version: '24'
+          node-version: "24.24.0"
 
       - name: Build candidate binary with built-in reader
         if: steps.params.outputs.should_run == 'true' && steps.params.outputs.run_e2e == 'true'
@@ -455,7 +455,7 @@ jobs:
 
       - name: Upload performance reports
         if: always() && steps.params.outputs.should_run == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: perf-report-${{ steps.params.outputs.scale }}
           path: /tmp/perf-out/

@@ -509,7 +509,7 @@ test('GitHub Release and Docker workflows enforce CI pre-check, draft release, e
   );
   assert.ok(promoteYml.includes('MAJOR_MINOR='), 'docker-promote.yml must extract MAJOR_MINOR');
   assert.ok(promoteYml.includes('MAJOR='), 'docker-promote.yml must extract MAJOR');
-  assert.match(promoteYml, /actions\/checkout@v5/);
+  assert.match(promoteYml, /actions\/checkout@(?:v5|[0-9a-f]{40}\s+#\s*v5)\b/);
   assert.match(promoteYml, /PRIMARY_IMAGE:\s*xjogger\/mangaalpha/);
   assert.match(promoteYml, /LEGACY_IMAGE:\s*blacktal\/fake-komga-115/);
   assert.match(promoteYml, /secrets\.DOCKERHUB_XJOGGER_USERNAME/);
@@ -590,4 +590,131 @@ test('Dockerfile, README.md, and docs/RELEASING.md preserve runtime compatibilit
   assert.match(releasing, /docker\/DOCKERHUB_README\.md/);
   assert.match(releasing, /docker\/DOCKERHUB_LEGACY_README\.md/);
   assert.match(releasing, /public/);
+});
+
+test('OpenSSF supply-chain gates: zero top-level write permissions, 100% 40-char SHA action pins, exact node-version, and @sha256 Dockerfile FROM pins', () => {
+  const workflowsDir = path.join(repoRoot, '.github/workflows');
+  const workflowFiles = fs
+    .readdirSync(workflowsDir)
+    .filter(name => /\.(?:yml|yaml)$/.test(name))
+    .sort();
+  assert.ok(workflowFiles.length >= 8, `expected at least 8 workflow files, found ${workflowFiles.length}`);
+
+  const topLevelWriteViolations = [];
+  const unpinnedActionViolations = [];
+  const floatingNodeViolations = [];
+  let totalExternalUses = 0;
+
+  for (const fileName of workflowFiles) {
+    const relPath = `.github/workflows/${fileName}`;
+    const content = readRepoFile(relPath);
+    const lines = content.split(/\r?\n/);
+
+    // 1. Top-level permissions: block must exist and must never grant any ": write" or "write-all".
+    let foundTopPermissions = false;
+    let inTopPermissions = false;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (/^permissions\s*:/.test(line)) {
+        foundTopPermissions = true;
+        const inlineVal = line.replace(/^permissions\s*:/, '').replace(/#.*$/, '').trim();
+        if (inlineVal) {
+          if (/\bwrite\b/i.test(inlineVal)) {
+            topLevelWriteViolations.push(`${relPath}:${i + 1}: ${line.trim()}`);
+          }
+          inTopPermissions = false;
+        } else {
+          inTopPermissions = true;
+        }
+        continue;
+      }
+      if (inTopPermissions) {
+        if (/^\s*$/.test(line) || /^\s*#/.test(line)) {
+          continue;
+        }
+        if (!/^[ \t]+/.test(line)) {
+          inTopPermissions = false;
+        } else {
+          const uncommented = line.replace(/#.*$/, '');
+          if (/:\s*write\b/i.test(uncommented)) {
+            topLevelWriteViolations.push(`${relPath}:${i + 1}: ${line.trim()}`);
+          }
+        }
+      }
+    }
+    assert.equal(foundTopPermissions, true, `${relPath} must define top-level permissions:`);
+
+    // 2. Every external uses: (excluding local ./) must pin a 40-char lowercase hex SHA + version comment.
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (/^\s*#/.test(line)) continue;
+      const usesMatch = line.match(/^\s*(?:-\s*)?uses:\s*(.+)$/);
+      if (usesMatch) {
+        const rawSpec = usesMatch[1].trim();
+        if (/^["']?\.\//.test(rawSpec)) {
+          continue;
+        }
+        totalExternalUses += 1;
+        if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40}\s+#\s*\S+/.test(rawSpec)) {
+          unpinnedActionViolations.push(`${relPath}:${i + 1}: ${rawSpec}`);
+        }
+      }
+
+      const nodeMatch = line.match(/^\s*node-version:\s*["']?([^"'\s#]+)["']?/);
+      if (nodeMatch && !/^\d+\.\d+\.\d+$/.test(nodeMatch[1])) {
+        floatingNodeViolations.push(`${relPath}:${i + 1}: node-version=${nodeMatch[1]}`);
+      }
+    }
+  }
+
+  assert.deepEqual(
+    topLevelWriteViolations,
+    [],
+    `top-level permissions must not contain ": write":\n${topLevelWriteViolations.join('\n')}`
+  );
+  assert.ok(totalExternalUses >= 40, `expected at least 40 external uses: entries, got ${totalExternalUses}`);
+  assert.deepEqual(
+    unpinnedActionViolations,
+    [],
+    `all external workflow actions must pin 40-char lowercase SHA + version comment:\n${unpinnedActionViolations.join('\n')}`
+  );
+  assert.deepEqual(
+    floatingNodeViolations,
+    [],
+    `all workflow node-version entries must pin exact X.Y.Z semver:\n${floatingNodeViolations.join('\n')}`
+  );
+
+  // Explicitly ensure docker.yml downgraded top-level actions: write -> actions: read
+  const dockerYml = readRepoFile('.github/workflows/docker.yml');
+  assert.match(dockerYml, /^permissions:\r?\n\s+contents:\s*read\r?\n\s+actions:\s*read\b/m);
+
+  // 3. All Dockerfile FROM lines must pin @sha256:<64hex> and forbid ${...} interpolation.
+  const dockerfile = readRepoFile('Dockerfile');
+  const fromViolations = [];
+  let fromCount = 0;
+  for (const [idx, rawLine] of dockerfile.split(/\r?\n/).entries()) {
+    const trimmed = rawLine.trim();
+    if (!/^FROM\s+/i.test(trimmed)) continue;
+    fromCount += 1;
+    if (/\$\{[^}]+\}/.test(trimmed)) {
+      fromViolations.push(`Dockerfile:${idx + 1}: forbidden \${...} interpolation in "${trimmed}"`);
+      continue;
+    }
+    const tokens = trimmed.split(/\s+/).slice(1);
+    let imageRef = '';
+    for (const token of tokens) {
+      if (token.startsWith('--')) continue;
+      imageRef = token;
+      break;
+    }
+    if (!/^[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$/.test(imageRef)) {
+      fromViolations.push(`Dockerfile:${idx + 1}: unpinned FROM image "${imageRef}" in "${trimmed}"`);
+    }
+  }
+  assert.equal(fromCount, 3, `expected 3 FROM stages in Dockerfile, got ${fromCount}`);
+  assert.deepEqual(
+    fromViolations,
+    [],
+    `all Dockerfile FROM lines must pin tag@sha256:<64hex> without \${...}:\n${fromViolations.join('\n')}`
+  );
 });

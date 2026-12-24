@@ -35,7 +35,7 @@ jobs:
             echo "::error::Commit ${GITHUB_SHA} does not have all main-branch CI (.github/workflows/test.yml) runs completed+success on Attempt-1."
             exit 1
           }
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Require release notes before building
         run: test -s "docs/release-notes/${GITHUB_REF_NAME}.md"
       - name: Compute Android version
@@ -54,10 +54,10 @@ jobs:
           # Reserve codes below ...99 for previews of the same release.
           code=$((major * 1000000 + minor * 10000 + patch * 100 + 99))
           printf 'name=%s\ncode=%s\n' "${tag#v}" "${code}" >> "${GITHUB_OUTPUT}"
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: "24"
-      - uses: actions/setup-go@v6
+          node-version: "24.24.0"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
           cache: true
@@ -69,7 +69,7 @@ jobs:
         run: go test ./...
       - name: Vet
         run: go vet ./...
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: reader-dist
           path: internal/httpserver/static/reader_dist/
@@ -98,12 +98,12 @@ jobs:
             goarch: arm64
             archive: tar.gz
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: reader-dist
           path: internal/httpserver/static/reader_dist
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
           cache: true
@@ -144,7 +144,7 @@ jobs:
           else
             tar -C dist -czf "dist/${package}.tar.gz" "${package}"
           fi
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mangaalpha-server-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/*.${{ matrix.archive }}
@@ -168,13 +168,13 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: mangaalpha-server-*
           path: dist
           merge-multiple: true
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: mangaalpha-android-signed
           path: dist

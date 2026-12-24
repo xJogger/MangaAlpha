@@ -1,20 +1,20 @@
 module github.com/xJogger/fake-komga-115
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/OpenListTeam/115-sdk-go v0.2.3
-	github.com/go-chi/chi/v5 v5.2.3
+	github.com/go-chi/chi/v5 v5.5.0
 	github.com/klauspost/compress v1.20.5
 	github.com/klippa-app/go-pdfium v1.21.4
 	github.com/nwaples/rardecode/v2 v2.2.3
 	github.com/tetratelabs/wazero v1.12.0
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.61.0
 	golang.org/x/image v0.48.0
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
-	golang.org/x/sys v0.50.0
-	golang.org/x/text v0.44.0
+	golang.org/x/sys v0.51.0
+	golang.org/x/text v0.45.0
 	golang.org/x/time v0.14.0
 	modernc.org/libc v1.66.10
 	modernc.org/sqlite v1.42.2
