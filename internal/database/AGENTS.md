@@ -6,7 +6,8 @@
 
 - `tx.go` / `busy_retry.go`：固定连接事务封装与写锁退避/可选写入上下文。
 - `shelf_cache.go` / `catalog.go`：`shelf_revision` 触发器、`groupedShelfCache` 与大库列表查询。
-- `union.go`：分层联合库（OverlayFS）物化、稀疏绑定/封面/索引/进度同步。
+- `union.go` / `union_rollup_metadata.go` / `union_progress_zip.go` / `union_writeback_perms.go`（及 `union_scoped.go` / `union_regroup.go`）：分层联合库（OverlayFS）核心刷新、聚合统计与元数据/封面继承、阅读进度合并与 `zip_indexes` 同步、双向物理库回写与权限收敛。
+- `retained_records.go` / `retained_capture.go` / `retained_restore.go`：三删暂存记录查询与共享封面守卫、删库/删系列/删卷同事务原子捕获、后台批量与详情页按权恢复。
 - `migrations.go` / `schema.go` / `startup_upgrade.go`：幂等升级迁移、双键索引与单遍融合启动升级。
 - `short_id.go` / `sort_keys.go`：13 位 TSID 双兼容解析/保底与 49 字符两级排序公式。
 
