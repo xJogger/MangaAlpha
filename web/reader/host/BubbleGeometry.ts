@@ -496,22 +496,48 @@ export function findBubbleAt(
     y: number,
     toleranceNatural: number,
 ): BubbleCandidate | null {
-    let best: BubbleCandidate | null = null;
-    let bestDistance = Infinity;
+    if (!bubbles.length || !Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const tol = Number.isFinite(toleranceNatural) ? Math.max(0, toleranceNatural) : 0;
+
+    // 1:1 parity with Android `BubbleGeometry.findBubbleAt`: when multiple candidates
+    // contain `(x, y)` (e.g. a panel-sized box overlapping a tighter speech bubble),
+    // prefer the smallest-area enclosing bubble (ties broken by higher score).
+    let bestInside: BubbleCandidate | null = null;
+    let bestInsideArea = Infinity;
+    let bestOutside: BubbleCandidate | null = null;
+    let bestOutsideDist = Infinity;
+    let bestOutsideArea = Infinity;
+
     for (const bubble of bubbles) {
         const { rect } = bubble;
+        const area = Math.max(0, rect.w) * Math.max(0, rect.h);
         if (x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h) {
-            return bubble;
+            if (
+                bestInside === null ||
+                area < bestInsideArea - 1e-3 ||
+                (Math.abs(area - bestInsideArea) <= 1e-3 && bubble.score > bestInside.score)
+            ) {
+                bestInside = bubble;
+                bestInsideArea = area;
+            }
+            continue;
         }
+        if (bestInside !== null) continue;
         const dx = Math.max(rect.x - x, 0, x - (rect.x + rect.w));
         const dy = Math.max(rect.y - y, 0, y - (rect.y + rect.h));
         const distance = Math.hypot(dx, dy);
-        if (distance <= toleranceNatural && distance < bestDistance) {
-            best = bubble;
-            bestDistance = distance;
+        if (
+            distance <= tol &&
+            (bestOutside === null ||
+                distance < bestOutsideDist - 1e-3 ||
+                (Math.abs(distance - bestOutsideDist) <= 1e-3 && area < bestOutsideArea))
+        ) {
+            bestOutside = bubble;
+            bestOutsideDist = distance;
+            bestOutsideArea = area;
         }
     }
-    return best;
+    return bestInside ?? bestOutside;
 }
 
 export function moveBubbleSelection(

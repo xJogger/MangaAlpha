@@ -658,6 +658,30 @@ test('findBubbleAt measures shortest Euclidean distance to rect border for large
   assert.equal(findBubbleAt(bubbles, 360, 440, 24), null, 'corner distance > 24 must miss');
 });
 
+test('findBubbleAt prefers smallest enclosing bubble regardless of array order (1:1 Android parity)', async () => {
+  const { findBubbleAt } = await geometryPromise;
+  const panelBox = { rect: { x: 660, y: 1770, w: 780, h: 870 }, kind: 'white', score: 0.78, textDensity: 0.08 };
+  const tightBubble = { rect: { x: 545, y: 1858, w: 376, h: 391 }, kind: 'white', score: 0.75, textDensity: 0.14 };
+
+  // Tap inside both overlapping boxes must select the smaller enclosing bubble in either order.
+  assert.equal(findBubbleAt([panelBox, tightBubble], 670, 2062, 24), tightBubble);
+  assert.equal(findBubbleAt([tightBubble, panelBox], 670, 2062, 24), tightBubble);
+
+  // Tap inside only the larger box selects the larger box.
+  assert.equal(findBubbleAt([panelBox, tightBubble], 1200, 2400, 24), panelBox);
+
+  // Equal-area inside boxes break ties by higher score.
+  const lowScore = { rect: { x: 100, y: 100, w: 120, h: 120 }, kind: 'white', score: 0.65, textDensity: 0.1 };
+  const highScore = { rect: { x: 100, y: 100, w: 120, h: 120 }, kind: 'white', score: 0.85, textDensity: 0.1 };
+  assert.equal(findBubbleAt([lowScore, highScore], 150, 150, 24), highScore);
+  assert.equal(findBubbleAt([highScore, lowScore], 150, 150, 24), highScore);
+
+  // Equal border distance outside boxes breaks ties by smaller area.
+  const outerBig = { rect: { x: 100, y: 100, w: 400, h: 400 }, kind: 'white', score: 0.9, textDensity: 0.1 };
+  const outerSmall = { rect: { x: 100, y: 200, w: 80, h: 80 }, kind: 'white', score: 0.7, textDensity: 0.1 };
+  assert.equal(findBubbleAt([outerBig, outerSmall], 90, 240, 24), outerSmall);
+});
+
 test('computePopupScale deducts reservedLeft and margin so desktop popups never overflow or clip footer', async () => {
   const { choosePopupPlacement, computePopupScale } = await geometryPromise;
   const insets = { top: 8, right: 8, bottom: 8, left: 8 };
@@ -1171,7 +1195,10 @@ test('BubbleMicroUNet v2 (.mabm) via bubble_core.wasm matches golden 16x16 U-Net
   } = await typesPromise;
   const { hasOnlyFiniteValues, instantiateBubbleCoreWasmFromBytes } = await wasmPromise;
 
-  const goldenPath = path.join(repo, 'tests/fixtures/manga-bubble-mask-golden.json');
+  const webGoldenPath = path.join(repo, 'tests/fixtures/manga-bubble-mask-golden-web.json');
+  const goldenPath = fs.existsSync(webGoldenPath)
+    ? webGoldenPath
+    : path.join(repo, 'tests/fixtures/manga-bubble-mask-golden.json');
   const golden = JSON.parse(fs.readFileSync(goldenPath, 'utf8'));
   const raw = fs.readFileSync(MABM_PATH);
   assert.equal(golden.schemaVersion, 2);
@@ -1667,7 +1694,7 @@ test('BubbleModelAssetLoader loads static ./models/bubble_micro_unet_v2.mabm & b
       );
       assert.ok(a && a === b && b === c && getLoadedBubbleModelBytes() === a);
       assert.equal(getLoadedBubbleModelHeader()?.archId, 4);
-      assert.equal(getLoadedBubbleModelHeader()?.inputSize, 384);
+      assert.equal(getLoadedBubbleModelHeader()?.inputSize, 320);
       assert.equal(getLoadedBubbleModelHeader()?.inChannels, 5);
       assert.equal(getLoadedBubbleModelHeader()?.outChannels, 3);
       assert.equal(getLoadedBubbleModelHeader()?.quantMode, 1);
@@ -5193,12 +5220,12 @@ test('v4.4.3 Wave 2B dynamic .mabm header parser & WASM loader support both arch
   const realInfo = parseMabmHeader(realU8);
   assert.ok(realInfo);
   assert.equal(realInfo.archId, 4);
-  assert.equal(realInfo.inputSize, 384);
+  assert.equal(realInfo.inputSize, 320);
   assert.equal(realInfo.inChannels, 5);
   assert.equal(realInfo.outChannels, 3);
   assert.equal(realInfo.quantMode, 1);
-  assert.equal(realInfo.expectedBytes, 588078);
-  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), 'b4be240a');
+  assert.equal(realInfo.expectedBytes, 1084926);
+  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), '78f6ecbc');
 
   // Verify backward-compatible synthetic arch=2 (256, 1-head, 221,508 B) still parses & loads cleanly.
   const synthArch2 = new Uint8Array(221508);
@@ -9969,6 +9996,11 @@ test('Wave A2: sanitizeStage1CandidateForTapRoi clamps bloated boxes with 1:1 An
   assert.ok(Math.abs(seedX - tap.x) < 1e-3, `bloated seedX must lock to exact tap ${tap.x}, got ${seedX}`);
   assert.ok(Math.abs(seedY - tap.y) < 1e-3, `bloated seedY must lock to exact tap ${tap.y}, got ${seedY}`);
   assert.equal(roiBloated.roiSpan, Math.round(260 * 1.48), 'roiSpan must derive from clamped effectiveRect (w=220, h=260)');
+  assert.ok(
+    Math.abs(roiBloated.roiX + roiBloated.roiSpan * 0.5 - tap.x) <= 1 &&
+      Math.abs(roiBloated.roiY + roiBloated.roiSpan * 0.5 - tap.y) <= 1,
+    'bloated Stage-1 ROI center must anchor strictly on tap even when clipped by bloated box edge',
+  );
 
   //    (b) Stale tap outside bloatedBox + margin (Rev441-P1-3 stepping) must NOT clamp to stale tap.
   const staleTap = { x: 960, y: 1360 };

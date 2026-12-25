@@ -2191,8 +2191,8 @@ static bool test1ALeftBleedBubbleAndOffPageMaskZeroing() {
     CHECK(bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize) == BUBBLE_STATUS_OK, "1A model load failed");
     CHECK(model.loaded == 1u && model.archId == 4u && model.inputSize == 384u &&
               model.inChannels == 5u && model.outChannels == 3u && model.quantMode == 1u &&
-              model.crc32 == 0xb4be240au,
-          "v4 BubbleMicroUNet arch=4 W8A32 3-head CRC32 must match 0xb4be240a");
+              model.crc32 == 0x600b993eu,
+          "v4-App-Pro BubbleMicroUNet arch=4 W8A32 3-head CRC32 must match 0x600b993e");
     free(mabmBytes);
 
     const int32_t mS = static_cast<int32_t>(model.inputSize);
@@ -7125,9 +7125,17 @@ static bool testWaveA1DualTierWebFastAndAppProSmokeAndBench() {
         bubbleMicroUNetModelFree(&model);
     }
 
-    // Optional production .mabm benchmark & 1T/4T 0-LSB parity when run from repo root.
-    FILE* fp = fopen("web/reader/public/models/bubble_micro_unet_v2.mabm", "rb");
-    if (fp) {
+    // Optional production .mabm dual-tier benchmark & 1T/4T 0-LSB parity when run from repo root.
+    const char* prodPaths[2] = {
+        "web/reader/public/models/bubble_micro_unet_v2.mabm",
+        "android/app/src/standard/assets/bubble_micro_unet_v2.mabm",
+    };
+    const char* prodLabels[2] = {"prod-web-fast", "prod-app-pro"};
+    for (int pi = 0; pi < 2; ++pi) {
+        FILE* fp = fopen(prodPaths[pi], "rb");
+        if (!fp) {
+            continue;
+        }
         fseek(fp, 0, SEEK_END);
         const long fsz = ftell(fp);
         fseek(fp, 0, SEEK_SET);
@@ -7174,8 +7182,8 @@ static bool testWaveA1DualTierWebFastAndAppProSmokeAndBench() {
                 const double p4Ms = nowMs() - p4Start;
 
                 CHECK(memcmp(o1, o4, nPix * sizeof(float)) == 0, "production .mabm 1T vs 4T must be 0-LSB identical");
-                printf("  [TIER-BENCH] prod-v2.mabm (S=%d, bytes=%ld, W=%u): 1T=%.2f ms, 4T=%.2f ms\n",
-                       S, fsz, prod.weightCount, p1Ms, p4Ms);
+                printf("  [TIER-BENCH] %s (S=%d, bytes=%ld, W=%u): 1T=%.2f ms, 4T=%.2f ms\n",
+                       prodLabels[pi], S, fsz, prod.weightCount, p1Ms, p4Ms);
                 free(inBuf);
                 free(o1);
                 free(o4);
