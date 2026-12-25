@@ -212,6 +212,7 @@ func (s *Server) getMyAccount(w http.ResponseWriter, r *http.Request) {
 			"name":              lib.Name,
 			"providerType":      lib.ProviderType,
 			"webdavAccountName": lib.WebDAVAccountName,
+			"gdriveAccountName": lib.GDriveAccountName,
 		}
 		_, hidden := scope.HiddenLibraries[lib.ID]
 		if hidden {

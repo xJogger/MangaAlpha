@@ -40,6 +40,8 @@ const (
 	SourceWebDAV = "webdav"
 	// SourceOneOneFive identifies archive byte reads intercepted via 115 DownURL/DownloadRange.
 	SourceOneOneFive = "oneonefive"
+	// SourceGDrive identifies archive byte reads intercepted via Google Drive files/{id}?alt=media.
+	SourceGDrive = "gdrive"
 )
 
 // ErrTrappedByteRead is returned by armed trap wrappers when fail-when-armed mode is active.
@@ -454,10 +456,11 @@ type WebDAVServer struct {
 	guard      *ZeroUnpackTrapGuard
 	rootPrefix string
 
-	rootEmpty atomic.Bool
-	mu        sync.RWMutex
-	files     map[string][]byte // clean relative paths under rootPrefix, e.g. "SeriesA/Vol01.cbz"
-	modTimes  map[string]time.Time
+	rootEmpty     atomic.Bool
+	mu            sync.RWMutex
+	files         map[string][]byte // clean relative paths under rootPrefix, e.g. "SeriesA/Vol01.cbz"
+	modTimes      map[string]time.Time
+	zeroSizePaths map[string]bool
 }
 
 // NewWebDAVServer starts a guarded WebDAV httptest.Server serving files under rootPrefix.
@@ -468,10 +471,11 @@ func NewWebDAVServer(tb testing.TB, guard *ZeroUnpackTrapGuard, rootPrefix strin
 		cleanPrefix = "/comics"
 	}
 	ws := &WebDAVServer{
-		guard:      guard,
-		rootPrefix: cleanPrefix,
-		files:      make(map[string][]byte, len(initialFiles)),
-		modTimes:   make(map[string]time.Time, len(initialFiles)),
+		guard:         guard,
+		rootPrefix:    cleanPrefix,
+		files:         make(map[string][]byte, len(initialFiles)),
+		modTimes:      make(map[string]time.Time, len(initialFiles)),
+		zeroSizePaths: make(map[string]bool),
 	}
 	now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 	for rel, data := range initialFiles {
@@ -492,6 +496,17 @@ func (ws *WebDAVServer) RootPath() string { return ws.rootPrefix }
 
 // SetRootEmpty toggles whether PROPFIND on the root returns 0 children (simulating an empty mount).
 func (ws *WebDAVServer) SetRootEmpty(empty bool) { ws.rootEmpty.Store(empty) }
+
+// SetZeroSizePaths configures specific relative paths to report getcontentlength=0 in PROPFIND
+// while still reporting the real Content-Length on HEAD (simulating virtual cold WebDAV mounts).
+func (ws *WebDAVServer) SetZeroSizePaths(relPaths ...string) {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	for _, rel := range relPaths {
+		cleanRel := strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(rel, "\\", "/")), "/")
+		ws.zeroSizePaths[cleanRel] = true
+	}
+}
 
 // PutFile adds or replaces an archive fixture at relPath under RootPath.
 func (ws *WebDAVServer) PutFile(relPath string, data []byte) {
@@ -592,7 +607,11 @@ func (ws *WebDAVServer) handlePropfind(w http.ResponseWriter, r *http.Request, r
 					childDirs[sub] = mod
 				}
 			} else if rem != "" {
-				childFiles = append(childFiles, fileEntry{name: rem, size: len(data), mod: mod})
+				reportedSize := len(data)
+				if ws.zeroSizePaths[rel] {
+					reportedSize = 0
+				}
+				childFiles = append(childFiles, fileEntry{name: rem, size: reportedSize, mod: mod})
 			}
 		}
 		ws.mu.RUnlock()

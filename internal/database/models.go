@@ -10,7 +10,11 @@ const (
 	Provider115    = "115"
 	ProviderLocal  = "local"
 	ProviderWebDAV = "webdav"
+	ProviderGDrive = "gdrive"
 	ProviderUnion  = "union"
+
+	GDriveAuthModeOAuth     = "oauth"
+	GDriveAuthModeTokenJSON = "token_json"
 
 	CoverSourceAuto    = "auto"
 	CoverSourceBangumi = "bangumi"
@@ -152,6 +156,37 @@ type WebDAVAccountSecret struct {
 	Password string
 }
 
+type GDriveAccount struct {
+	ID              string  `json:"id"`
+	Name            string  `json:"name"`
+	AuthMode        string  `json:"authMode"`
+	Email           string  `json:"email,omitempty"`
+	ClientID        string  `json:"clientId,omitempty"`
+	HasClientSecret bool    `json:"hasClientSecret"`
+	HasToken        bool    `json:"hasToken"`
+	TokenExpiry     string  `json:"tokenExpiry,omitempty"`
+	TeamDriveID     string  `json:"teamDriveId,omitempty"`
+	RatePerSecond   float64 `json:"ratePerSecond"`
+	CreatedAt       string  `json:"createdAt"`
+	UpdatedAt       string  `json:"updatedAt"`
+}
+
+type GDriveAccountSecret struct {
+	GDriveAccount
+	ClientSecret string `json:"-"`
+	TokenJSON    string `json:"-"`
+}
+
+type LibraryCryptSecret struct {
+	Enabled                 bool
+	Password                string
+	Password2               string
+	FilenameEncryption      string
+	DirectoryNameEncryption bool
+	FilenameEncoding        string
+	EncryptedSuffix         string
+}
+
 type UnionLayer struct {
 	UnionLibraryID       string `json:"unionLibraryId"`
 	UnionLibraryShortID  string `json:"-"`
@@ -160,6 +195,7 @@ type UnionLayer struct {
 	MemberLibraryName    string `json:"memberLibraryName"`
 	ProviderType         string `json:"providerType"`
 	WebDAVAccountName    string `json:"webdavAccountName,omitempty"`
+	GDriveAccountName    string `json:"gdriveAccountName,omitempty"`
 	Priority             int    `json:"priority"`
 }
 
@@ -174,6 +210,7 @@ type UnionSeriesSource struct {
 	SourceLibraryName    string `json:"sourceLibraryName"`
 	ProviderType         string `json:"providerType"`
 	WebDAVAccountName    string `json:"webdavAccountName,omitempty"`
+	GDriveAccountName    string `json:"gdriveAccountName,omitempty"`
 }
 
 type UnionBookSource struct {
@@ -187,6 +224,7 @@ type UnionBookSource struct {
 	SourceLibraryName    string `json:"sourceLibraryName"`
 	ProviderType         string `json:"providerType"`
 	WebDAVAccountName    string `json:"webdavAccountName,omitempty"`
+	GDriveAccountName    string `json:"gdriveAccountName,omitempty"`
 	SourceSize           int64  `json:"sourceSize"`
 	Active               bool   `json:"active"`
 }
@@ -208,33 +246,42 @@ type UnionRefreshStats struct {
 type LibrarySummary = Library
 
 type Library struct {
-	ID                        string       `json:"id"`
-	ShortID                   string       `json:"-"`
-	Name                      string       `json:"name"`
-	ProviderType              string       `json:"providerType"`
-	RootCID                   string       `json:"rootCid"`
-	WebDAVAccountID           string       `json:"webdavAccountId,omitempty"`
-	WebDAVAccountName         string       `json:"webdavAccountName,omitempty"`
-	RootPath                  string       `json:"rootPath,omitempty"`
-	Enabled                   bool         `json:"enabled"`
-	WatchEnabled              bool         `json:"watchEnabled"`
-	OneShot                   bool         `json:"oneShot"`
-	OneshotsDirectory         string       `json:"oneshotsDirectory"`
-	CoverPolicy               string       `json:"coverPolicy,omitempty"`
-	UnionParentID             string       `json:"unionParentId,omitempty"`
-	UnionParentName           string       `json:"unionParentName,omitempty"`
-	UnionPriority             int          `json:"unionPriority,omitempty"`
-	UnionLayers               []UnionLayer `json:"unionLayers,omitempty"`
-	CreatedAt                 string       `json:"createdAt"`
-	UpdatedAt                 string       `json:"updatedAt"`
-	LastScanStartedAt         *string      `json:"lastScanStartedAt"`
-	LastScanCompletedAt       *string      `json:"lastScanCompletedAt"`
-	LastScanStatus            string       `json:"lastScanStatus"`
-	LastScanError             string       `json:"lastScanError"`
-	SeriesCount               int64        `json:"seriesCount"`
-	BookCount                 int64        `json:"bookCount"`
-	ComicBytes                int64        `json:"comicBytes"`
-	MetadataChainNeedsRematch bool         `json:"metadataChainNeedsRematch"`
+	ID                           string       `json:"id"`
+	ShortID                      string       `json:"-"`
+	Name                         string       `json:"name"`
+	ProviderType                 string       `json:"providerType"`
+	RootCID                      string       `json:"rootCid"`
+	WebDAVAccountID              string       `json:"webdavAccountId,omitempty"`
+	WebDAVAccountName            string       `json:"webdavAccountName,omitempty"`
+	GDriveAccountID              string       `json:"gdriveAccountId,omitempty"`
+	GDriveAccountName            string       `json:"gdriveAccountName,omitempty"`
+	RootPath                     string       `json:"rootPath,omitempty"`
+	CryptEnabled                 bool         `json:"cryptEnabled,omitempty"`
+	HasCryptPassword             bool         `json:"hasCryptPassword,omitempty"`
+	HasCryptPassword2            bool         `json:"hasCryptPassword2,omitempty"`
+	CryptFilenameEncryption      string       `json:"cryptFilenameEncryption,omitempty"`
+	CryptDirectoryNameEncryption bool         `json:"cryptDirectoryNameEncryption,omitempty"`
+	CryptFilenameEncoding        string       `json:"cryptFilenameEncoding,omitempty"`
+	CryptEncryptedSuffix         string       `json:"cryptEncryptedSuffix,omitempty"`
+	Enabled                      bool         `json:"enabled"`
+	WatchEnabled                 bool         `json:"watchEnabled"`
+	OneShot                      bool         `json:"oneShot"`
+	OneshotsDirectory            string       `json:"oneshotsDirectory"`
+	CoverPolicy                  string       `json:"coverPolicy,omitempty"`
+	UnionParentID                string       `json:"unionParentId,omitempty"`
+	UnionParentName              string       `json:"unionParentName,omitempty"`
+	UnionPriority                int          `json:"unionPriority,omitempty"`
+	UnionLayers                  []UnionLayer `json:"unionLayers,omitempty"`
+	CreatedAt                    string       `json:"createdAt"`
+	UpdatedAt                    string       `json:"updatedAt"`
+	LastScanStartedAt            *string      `json:"lastScanStartedAt"`
+	LastScanCompletedAt          *string      `json:"lastScanCompletedAt"`
+	LastScanStatus               string       `json:"lastScanStatus"`
+	LastScanError                string       `json:"lastScanError"`
+	SeriesCount                  int64        `json:"seriesCount"`
+	BookCount                    int64        `json:"bookCount"`
+	ComicBytes                   int64        `json:"comicBytes"`
+	MetadataChainNeedsRematch    bool         `json:"metadataChainNeedsRematch"`
 }
 
 func (l Library) PublicID() string {
@@ -246,7 +293,7 @@ func (l Library) PublicID() string {
 
 func (l Library) EffectiveProvider() string {
 	switch l.ProviderType {
-	case ProviderLocal, ProviderWebDAV, ProviderUnion:
+	case ProviderLocal, ProviderWebDAV, ProviderGDrive, ProviderUnion:
 		return l.ProviderType
 	default:
 		return Provider115
@@ -393,26 +440,29 @@ type BangumiScrapeRun struct {
 }
 
 type Book struct {
-	ID                string
-	ShortID           string
-	SeriesID          string
-	LibraryID         string
-	FileID            string
-	ParentCID         string
-	Name              string
-	Size              int64
-	PickCode          string
-	SHA1              string
-	FileCreatedAt     *time.Time
-	FileModifiedAt    *time.Time
-	NumberSort        float64
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
-	PageCount         int
-	EPUBModeOverride  string
-	EPUBLayout        string
-	EPUBLayoutVersion string
-	ReadingDirHint    string
+	ID                  string
+	ShortID             string
+	SeriesID            string
+	LibraryID           string
+	FileID              string
+	ParentCID           string
+	Name                string
+	Size                int64
+	PickCode            string
+	SHA1                string
+	FileCreatedAt       *time.Time
+	FileModifiedAt      *time.Time
+	NumberSort          float64
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+	PageCount           int
+	EPUBModeOverride    string
+	EPUBLayout          string
+	EPUBLayoutVersion   string
+	ReadingDirHint      string
+	RawSize             int64
+	NeedSizeCalibration bool
+	ResourceKey         string
 }
 
 func (b Book) PublicID() string {
@@ -551,6 +601,7 @@ type ScanRun struct {
 	LibraryName       string  `json:"libraryName"`
 	ProviderType      string  `json:"providerType,omitempty"`
 	WebDAVAccountName string  `json:"webdavAccountName,omitempty"`
+	GDriveAccountName string  `json:"gdriveAccountName,omitempty"`
 	Status            string  `json:"status"`
 	TriggerType       string  `json:"triggerType"`
 	StartedAt         *string `json:"startedAt"`
@@ -601,6 +652,7 @@ type PipelineRun struct {
 	LibraryName       string   `json:"libraryName"`
 	ProviderType      string   `json:"providerType,omitempty"`
 	WebDAVAccountName string   `json:"webdavAccountName,omitempty"`
+	GDriveAccountName string   `json:"gdriveAccountName,omitempty"`
 	TriggerType       string   `json:"triggerType"`
 	Status            string   `json:"status"` // queued | running | success | partial | failed | canceled
 	Stage             string   `json:"stage"`  // queued | scan | union_refresh | bangumi | cover | done
@@ -623,6 +675,7 @@ type BangumiMatch struct {
 	LibraryName       string `json:"libraryName"`
 	ProviderType      string `json:"providerType"`
 	WebDAVAccountName string `json:"webdavAccountName,omitempty"`
+	GDriveAccountName string `json:"gdriveAccountName,omitempty"`
 	BooksCount        int    `json:"booksCount"`
 	BooksReadCount    int    `json:"booksReadCount"`
 	OneShot           bool   `json:"oneshot"`

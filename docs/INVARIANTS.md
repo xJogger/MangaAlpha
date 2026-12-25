@@ -19,8 +19,8 @@
 
 ## 全局十大架构红线速览
 
-1. **零隐式拆包与空挂载点保护**：扫库、离线刮削、书架浏览、详情加载、Kobo `library/sync`、`HEAD /download`、单册/页缩略图及冷 EPUB 后台预取严禁读取归档内部字节；已有书籍的本地/SMB/WebDAV 根目录返回 `0` 项必须拒绝提交扫描。（详见 `03`、`04`、`05`）
-2. **按需流式读取与加密容错**：115/WebDAV 仅按 HTTP `Range` 分块流式读取并限速；本地/SMB 经 `*os.File` 随机读且跳过 Range 缓存；ZIP/非固实 RAR/PDF/EPUB 纯 Go 流式读取（PDFium 每次归还前释放文档与 `ReaderAt`），网络/超时/取消错严禁误判为 `422` 格式错或密码错。（详见 `03`）
+1. **零隐式拆包与空挂载点保护**：扫库、离线刮削、书架浏览、详情加载、Kobo `library/sync`、`HEAD /download`、单册/页缩略图及冷 EPUB 后台预取严禁读取归档内部字节；已有书籍的本地/SMB/WebDAV/115/Google Drive 根目录返回 `0` 项必须拒绝提交扫描；`Rclone Crypt` 扫库零字节解密且 `rawSize <= 32` 延迟首读校准，Range 盘缓存仅存密文块。（详见 `03`、`04`、`05`）
+2. **按需流式读取与加密容错**：115/WebDAV/Google Drive 仅按 HTTP `Range` 分块流式读取并限速（Google Drive 扫库懒加载裸 `drive.Fs` `ListR`、读页走 `fileId` `O(1)` Range 直读）；本地/SMB 经 `*os.File` 随机读且跳过 Range 缓存；ZIP/非固实 RAR/PDF/EPUB 纯 Go 流式读取（PDFium 每次归还前释放文档与 `ReaderAt`），网络/超时/取消错严禁误判为 `422` 格式错或密码错。（详见 `03`）
 3. **多用户 RBAC、`UserScope` Fail-Closed 与写安全**：管理员与 `/api/agent/v1/*` 必经 `requireAdmin` 返 `403`；浏览器写请求强检同源 CSRF 与 `X-FK115-User-Id`；`argonSem` 限并发且 `authRateLimiter` 淘汰保护已封禁条目；空书库白名单 fail-closed 返回空集；隐藏库（`enabled = 0`）与 NSFW 彻底隔离；未登录态与公开端点零版本泄露。（详见 `01`、`03`、`05`）
 4. **书架缓存修订与 HTTP 缓存键规范**：只读 GET 端点严禁递增 `shelf_revision.catalog`；单用户可见性走 `VisibilityCacheKey`；封面统一走 `coverThumbURL`（`?u=<uid>&v=<ver>&defer=1&placeholder=1`），带 `Set-Cookie` 强制 `no-store`、`showNSFW` 封面禁 24h 强缓存，纯会话 Cookie 图片响应 `Vary` 禁含 `Authorization`；省流显式携带 `low_bw=1`。（详见 `01`、`05`）
 5. **主库 SQLite 事务锁与物理页布局**：写事务统一走 `WithTx`/`beginTx` 保证失败同连接 `ROLLBACK`；Android 打开任意库前固定 `PRAGMA temp_store_directory`，重建父表迁移在事务外独立连接关外键；读页热路径包裹 `WithOptionalCacheWrites`；`zip_indexes` 不读 `index_json` 必显式 `INDEXED BY idx_zip_indexes_summary`；宽表排序走 `WITH _page AS MATERIALIZED` 窄 `rowid` 分页；统计走 `O(1)` 预聚合触发器与级联失效。（详见 `02`）

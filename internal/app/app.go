@@ -30,6 +30,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
 	"github.com/xJogger/fake-komga-115/internal/feedback"
 	"github.com/xJogger/fake-komga-115/internal/fswatch"
+	"github.com/xJogger/fake-komga-115/internal/gdrive"
 	"github.com/xJogger/fake-komga-115/internal/httpserver"
 	"github.com/xJogger/fake-komga-115/internal/ingest"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
@@ -95,6 +96,7 @@ type App struct {
 	cache         *cache.Manager
 	archive       *archive.Service
 	webdavMgr     *webdav.Manager
+	gdriveMgr     *gdrive.Manager
 	Kobo          *kobo.Service
 	bangumi       *bangumi.Service
 	metadata      *extmeta.Manager
@@ -215,8 +217,15 @@ func New(ctx context.Context, options Options) (*App, error) {
 	}
 	client := oneonefive.New(store, options.Logger)
 	webdavManager := webdav.NewManager()
-	scanManager := scanner.NewWithWebDAV(store, client, webdavManager, options.Logger)
-	archiveService := archive.NewServiceWithWebDAV(store, client, webdavManager, cacheManager, options.Logger)
+	proxyURLProvider := func(ctx context.Context) string {
+		proxy, _ := store.GetSetting(ctx, bangumi.SettingProxyURL)
+		return proxy
+	}
+	gdriveManager := gdrive.NewManager(store, gdrive.WithProxyURLProvider(func() string {
+		return proxyURLProvider(context.Background())
+	}))
+	scanManager := scanner.NewWithWebDAV(store, client, webdavManager, options.Logger).WithGDrive(gdriveManager)
+	archiveService := archive.NewServiceWithWebDAV(store, client, webdavManager, cacheManager, options.Logger).WithGDrive(gdriveManager)
 	archiveService.SetComicInfoParser(parseBookComicInfo)
 
 	stageStart = time.Now()
@@ -285,10 +294,6 @@ func New(ctx context.Context, options Options) (*App, error) {
 		return out, nil
 	})
 
-	proxyURLProvider := func(ctx context.Context) string {
-		proxy, _ := store.GetSetting(ctx, bangumi.SettingProxyURL)
-		return proxy
-	}
 	stageStart = time.Now()
 	options.Logger.Info("startup stage start", "stage", "extmeta")
 	externalCovers, err := extmeta.NewCoverService(extmeta.CoverConfig{DataDir: dataDir, ProxyURLProvider: proxyURLProvider})
@@ -427,7 +432,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 			PortManagedBy:  portManagedBy,
 			TrustedProxies: options.TrustedProxies,
 		}, options.Logger,
-	).WithServices(webdavManager, bangumiService).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithFSWatch(fsWatchManager).WithCD2Watch(cd2WatchSubscriber).WithDiagnostics(diagRecorder).WithTelemetryMetrics(diagRecorder.Metrics()).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService).WithUpgradeGate(upgradeGate)
+	).WithServices(webdavManager, bangumiService).WithGDrive(gdriveManager).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithFSWatch(fsWatchManager).WithCD2Watch(cd2WatchSubscriber).WithDiagnostics(diagRecorder).WithTelemetryMetrics(diagRecorder.Metrics()).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService).WithUpgradeGate(upgradeGate)
 	if err := handler.CleanupMetadataUploads(); err != nil {
 		options.Logger.Warn("clean up stale metadata uploads", "code", diagnostics.ClassifyError(err))
 	}
@@ -464,7 +469,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	bgGateCtx, bgGateCancel := context.WithCancel(context.Background())
 	a := &App{
 		server: server, httpSrv: handler, rawHandler: rawHandler, routes: routes, store: store, scanner: scanManager, ingest: ingestCoordinator, fsWatch: fsWatchManager, cd2Watch: cd2WatchSubscriber, pipelines: pipelineManager,
-		thumbs: thumbnailService, covers: coverManager, tasks: maintenanceManager, cache: cacheManager, archive: archiveService, webdavMgr: webdavManager, bangumi: bangumiService,
+		thumbs: thumbnailService, covers: coverManager, tasks: maintenanceManager, cache: cacheManager, archive: archiveService, webdavMgr: webdavManager, gdriveMgr: gdriveManager, bangumi: bangumiService,
 		updater: updaterService, feedback: feedbackService, metadata: metadataManager, diag: diagRecorder, logger: options.Logger,
 		upgradeGate: upgradeGate, upgradeCtx: upgradeCtx, upgradeCancel: upgradeCancel,
 		bgGateCtx: bgGateCtx, bgGateCancel: bgGateCancel,
@@ -1091,6 +1096,9 @@ func (a *App) closeResources() error {
 	}
 	if a.webdavMgr != nil {
 		a.webdavMgr.Close()
+	}
+	if a.gdriveMgr != nil {
+		a.gdriveMgr.Close()
 	}
 	return errors.Join(bgmErr, cacheErr, a.store.Close())
 }

@@ -1307,7 +1307,7 @@ func (s *Store) ReadListBooksPage(
 	query := `
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
- coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint` + from + ` LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id` + where + ` ORDER BY ` + order
+ coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,b.raw_size,b.need_size_calibration,b.resource_key` + from + ` LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id` + where + ` ORDER BY ` + order
 	qArgs := append([]any(nil), rlArgs...)
 	if !q.Unpaged {
 		query += ` LIMIT ? OFFSET ?`

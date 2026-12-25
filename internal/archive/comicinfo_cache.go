@@ -129,6 +129,10 @@ func WithoutComicInfoCaching(ctx context.Context) context.Context {
 	return context.WithValue(ctx, suppressComicInfoKey{}, true)
 }
 
+func withoutComicInfoCachingFromContext(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(suppressComicInfoKey{}) == true
+}
+
 func comicInfoEntry(name string) bool {
 	return strings.EqualFold(path.Base(strings.ReplaceAll(name, "\\", "/")), "ComicInfo.xml")
 }
@@ -401,7 +405,7 @@ func (s *Service) readComicInfo(ctx context.Context, book database.Book, hint co
 
 func (z *ZIPService) readComicInfo(ctx context.Context, book database.Book, hint comicInfoHint) ([]byte, error) {
 	blockSize := z.store.Int64Setting(ctx, "range_block_size", 1<<20)
-	readerAt, size, err := openBookReaderAtWithSize(ctx, book, z.store, z.client, z.webdav, z.cache, z.logger, blockSize)
+	readerAt, size, err := openBookReaderAtWithSize(ctx, book, z.store, z.client, z.webdav, z.gdrive, z.cache, z.logger, blockSize)
 	if err != nil {
 		return nil, err
 	}

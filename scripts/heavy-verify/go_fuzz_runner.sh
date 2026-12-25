@@ -140,7 +140,8 @@ targets_for_package() {
         "./internal/archive:FuzzZIPListAndRead" \
         "./internal/archive:FuzzRAROpenAndList" \
         "./internal/archive:FuzzPDFSyntaxAndXref" \
-        "./internal/archive:FuzzEPUBParseAndDRMProbe"
+        "./internal/archive:FuzzEPUBParseAndDRMProbe" \
+        "./internal/cryptwrap:FuzzCryptWrapDecryptMetaAndSize"
       ;;
     extmeta)
       printf '%s\n' \

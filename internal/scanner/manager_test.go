@@ -13,7 +13,6 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/id"
-	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/testutil/fixturetime"
 )
 
@@ -75,7 +74,7 @@ func TestSaveOneShotStripsKEPUBDoubleExtension(t *testing.T) {
 	store, library, item := scannerTestStore(t, true)
 	manager := &Manager{store: store}
 	now := time.Now().UTC()
-	files := []oneonefive.File{
+	files := []scannedBookFile{
 		{
 			ID: "file-kepub", Name: "Light Novel Vol.1.kepub.epub", Size: 100, PickCode: "p1", SHA1: "s1",
 			CreatedAt: now, ModifiedAt: now,
@@ -110,7 +109,7 @@ func TestSaveOneShotCreatesOneSeriesPerFile(t *testing.T) {
 	store, library, item := scannerTestStore(t, true)
 	manager := &Manager{store: store}
 	now := time.Now().UTC()
-	file := oneonefive.File{
+	file := scannedBookFile{
 		ID: "file-1", Name: "My Comic.cbz", Size: 42, PickCode: "pick", SHA1: "sha",
 		CreatedAt: now.Add(-time.Hour), ModifiedAt: now,
 	}
@@ -119,7 +118,7 @@ func TestSaveOneShotCreatesOneSeriesPerFile(t *testing.T) {
 	second.PickCode = "pick-2"
 	if err := manager.saveOneShots(context.Background(), item, queueDir{
 		CID: "parent", Name: "Folder", RelativePath: "Root/Folder", ModifiedAt: now,
-	}, []oneonefive.File{file, second}); err != nil {
+	}, []scannedBookFile{file, second}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -198,12 +197,12 @@ INSERT INTO books(
 			t.Fatalf("seed scan state: %s: %v", fixture.sql, err)
 		}
 	}
-	file := oneonefive.File{
+	file := scannedBookFile{
 		ID: "file-1", Name: "My Comic.cbz", Size: 42, PickCode: "pick",
 		CreatedAt: now, ModifiedAt: now,
 	}
 	dir := queueDir{CID: "old-folder", RelativePath: "Root/Old", ModifiedAt: now}
-	if err := manager.saveOneShots(ctx, item, dir, []oneonefive.File{file}); err != nil {
+	if err := manager.saveOneShots(ctx, item, dir, []scannedBookFile{file}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.SeriesByID(ctx, oldSeriesID); err != nil {
@@ -219,7 +218,7 @@ INSERT INTO books(
 	if _, err := store.SeriesByID(ctx, oldSeriesID); err != nil {
 		t.Fatalf("discard removed old series: %v", err)
 	}
-	if err := manager.saveOneShots(ctx, item, dir, []oneonefive.File{file}); err != nil {
+	if err := manager.saveOneShots(ctx, item, dir, []scannedBookFile{file}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.CommitLibraryScan(ctx, library.ID, item.runID); err != nil {
@@ -318,7 +317,7 @@ func TestMatchesOneshotsDirectoryAndStagesMixedCatalog(t *testing.T) {
 		t.Helper()
 		var count counters
 		for _, dir := range []queueDir{regular, mixed} {
-			files := []oneonefive.File{{ID: dir.CID + "-1", Name: "A.cbz"}, {ID: dir.CID + "-2", Name: "B.cbz"}}
+			files := []scannedBookFile{{ID: dir.CID + "-1", Name: "A.cbz"}, {ID: dir.CID + "-2", Name: "B.cbz"}}
 			if err := manager.persistDirComics(ctx, item, dir, files, &count); err != nil {
 				t.Fatal(err)
 			}
@@ -683,7 +682,7 @@ VALUES(?,?,'running','manual',?,?)`, runID, library.ID, now, now); err != nil {
 		RelativePath: "DupSeries",
 		ModifiedAt:   batchTime,
 		ParentCID:    "cid-dup",
-		Files: []oneonefive.File{
+		Files: []scannedBookFile{
 			{ID: "f-dup-1", Name: "01.cbz", Size: 100, ModifiedAt: batchTime},
 		},
 	}); err != nil {
@@ -696,7 +695,7 @@ VALUES(?,?,'running','manual',?,?)`, runID, library.ID, now, now); err != nil {
 		RelativePath: "DupSeries",
 		ModifiedAt:   batchTime,
 		ParentCID:    "cid-dup",
-		Files: []oneonefive.File{
+		Files: []scannedBookFile{
 			{ID: "f-dup-1", Name: "01.cbz", Size: 100, ModifiedAt: batchTime},
 			{ID: "f-dup-2", Name: "02.cbz", Size: 200, ModifiedAt: batchTime},
 		},

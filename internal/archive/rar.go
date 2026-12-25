@@ -22,6 +22,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/gdrive"
 	"github.com/xJogger/fake-komga-115/internal/natsort"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
@@ -33,6 +34,7 @@ type RARService struct {
 	store         *database.Store
 	client        *oneonefive.Client
 	webdav        *webdav.Manager
+	gdrive        *gdrive.Manager
 	cache         *cache.Manager
 	logger        *slog.Logger
 	directoriesMu sync.Mutex
@@ -457,7 +459,7 @@ func (r *RARService) listFilesWithPassword(
 	indexBlockSize := r.store.Int64Setting(ctx, "rar_index_block_size", 64<<10)
 	dataBlockSize := r.store.Int64Setting(ctx, "range_block_size", 1<<20)
 	remoteFS := newRemoteArchiveFS(
-		ctx, book, r.store, r.client, r.webdav, r.cache, r.logger, indexBlockSize, dataBlockSize,
+		ctx, book, r.store, r.client, r.webdav, r.gdrive, r.cache, r.logger, indexBlockSize, dataBlockSize,
 	)
 	maxDictionarySize := r.store.Int64Setting(ctx, "rar_max_dictionary_size", 100<<20)
 	if maxDictionarySize < 256<<10 {
@@ -723,6 +725,7 @@ type remoteArchiveFS struct {
 	store          *database.Store
 	client         *oneonefive.Client
 	webdav         *webdav.Manager
+	gdrive         *gdrive.Manager
 	cache          *cache.Manager
 	logger         *slog.Logger
 	indexSize      int64
@@ -742,6 +745,7 @@ func newRemoteArchiveFS(
 	store *database.Store,
 	client *oneonefive.Client,
 	webdavManager *webdav.Manager,
+	gdriveManager *gdrive.Manager,
 	cacheManager *cache.Manager,
 	logger *slog.Logger,
 	indexSize, dataSize int64,
@@ -753,7 +757,7 @@ func newRemoteArchiveFS(
 		dataSize = 1 << 20
 	}
 	return &remoteArchiveFS{
-		ctx: ctx, book: book, store: store, client: client, webdav: webdavManager,
+		ctx: ctx, book: book, store: store, client: client, webdav: webdavManager, gdrive: gdriveManager,
 		cache: cacheManager, logger: logger, indexSize: indexSize, dataSize: dataSize,
 		listTracker: &rarReadTracker{},
 	}
@@ -796,7 +800,7 @@ func (r *remoteArchiveFS) Open(name string) (fs.File, error) {
 		book.Size = sz
 	}
 	reader, actualSize, err := openBookReaderAtWithSize(
-		ctx, book, r.store, r.client, r.webdav, r.cache, r.logger, blockSize,
+		ctx, book, r.store, r.client, r.webdav, r.gdrive, r.cache, r.logger, blockSize,
 	)
 	if err != nil {
 		tracker.recordOpenErr(err)

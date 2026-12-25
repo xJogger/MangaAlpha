@@ -38,6 +38,7 @@ type BatchRun struct {
 	LibraryName       string   `json:"libraryName"`
 	ProviderType      string   `json:"providerType,omitempty"`
 	WebDAVAccountName string   `json:"webdavAccountName,omitempty"`
+	GDriveAccountName string   `json:"gdriveAccountName,omitempty"`
 	Mode              string   `json:"mode"`
 	RequestedLimit    int      `json:"requestedLimit"`
 	Status            string   `json:"status"`
@@ -414,11 +415,12 @@ func (m *BatchManager) CancelLibrary(ctx context.Context, libraryID string) {
 }
 
 const batchRunSelect = `
-SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),coalesce(w.name,''),r.mode,r.requested_limit,r.status,
+SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),coalesce(w.name,''),coalesce(g.name,''),r.mode,r.requested_limit,r.status,
  r.total_series,r.processed_series,r.generated_count,r.skipped_count,r.failed_count,
  r.current_series,r.errors_json,r.cancel_requested,r.started_at,r.completed_at,r.created_at
 FROM thumbnail_runs r LEFT JOIN libraries l ON l.id=r.library_id
-LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id`
+LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
+LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id`
 
 func (m *BatchManager) Runs(ctx context.Context, limit int) ([]BatchRun, error) {
 	if limit <= 0 || limit > 200 {
@@ -453,7 +455,7 @@ func scanBatchRun(row rowScanner) (BatchRun, error) {
 	var run BatchRun
 	var errorsJSON string
 	err := row.Scan(
-		&run.ID, &run.LibraryID, &run.LibraryName, &run.ProviderType, &run.WebDAVAccountName,
+		&run.ID, &run.LibraryID, &run.LibraryName, &run.ProviderType, &run.WebDAVAccountName, &run.GDriveAccountName,
 		&run.Mode, &run.RequestedLimit,
 		&run.Status, &run.TotalSeries, &run.ProcessedSeries, &run.GeneratedCount,
 		&run.SkippedCount, &run.FailedCount, &run.CurrentSeries, &errorsJSON,

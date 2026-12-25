@@ -1113,14 +1113,14 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 		query := candCTE + `, _tot AS (SELECT COUNT(*) AS n FROM _cand), _page AS (
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort AS number_sort,b.created_at,b.updated_at,
- b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
+ b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,b.raw_size,b.need_size_calibration,b.resource_key
 FROM _cand _c
 CROSS JOIN books b ON b.rowid=_c.book_rowid` + extraBookJoins + `
 ORDER BY ` + order + ` LIMIT ? OFFSET ?
 )
 SELECT p.id,p.short_id,p.series_id,p.library_id,p.file_id,p.parent_cid,p.name,p.size,p.pick_code,p.sha1,
  p.file_created_at,p.file_modified_at,p.number_sort,p.created_at,p.updated_at,
- coalesce(z.page_count,0),p.epub_mode_override,p.epub_layout,p.epub_layout_version,p.reading_dir_hint,(SELECT n FROM _tot) AS _total
+ coalesce(z.page_count,0),p.epub_mode_override,p.epub_layout,p.epub_layout_version,p.reading_dir_hint,p.raw_size,p.need_size_calibration,p.resource_key,(SELECT n FROM _tot) AS _total
 FROM _page p
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=p.id`
 		queryArgs := make([]any, 0, len(candQueryArgs)+len(orderArgs)+2)
@@ -1279,7 +1279,7 @@ func bookPageSelectWithJoins(source, extraJoins, where, order string) string {
 	return `
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
- coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint` + source + ` LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id` + extraJoins + where + ` ORDER BY ` + order
+ coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,b.raw_size,b.need_size_calibration,b.resource_key` + source + ` LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id` + extraJoins + where + ` ORDER BY ` + order
 }
 
 func bookPageNarrowSelectWithJoins(source, extraJoins, where, order, limitClause string) string {
@@ -1293,7 +1293,7 @@ WITH _page AS MATERIALIZED (
 )
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
- coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
+ coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,b.raw_size,b.need_size_calibration,b.resource_key
 FROM _page _pg
 CROSS JOIN books b ON b.rowid=_pg.book_rowid
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
@@ -1359,7 +1359,7 @@ WHERE s.library_id IN (?...)`, len(enabledLibs))
 		query := ExpandInPlaceholders(`
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
- coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
+ coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,b.raw_size,b.need_size_calibration,b.resource_key
 FROM books b
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE b.series_id IN (?...)
@@ -1421,7 +1421,7 @@ func (s *Store) bookByIDDirect(ctx context.Context, id string, includeHidden, ex
 	query := `
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
- coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
+ coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,b.raw_size,b.need_size_calibration,b.resource_key
 FROM books b`
 	if !includeHidden {
 		query += ` JOIN libraries l ON l.id=b.library_id AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)`
@@ -1436,7 +1436,7 @@ WHERE b.id=?`
 		&item.ID, &item.ShortID, &item.SeriesID, &item.LibraryID, &item.FileID, &item.ParentCID,
 		&item.Name, &item.Size, &item.PickCode, &item.SHA1, &fileCreated, &fileModified,
 		&item.NumberSort, &created, &updated, &item.PageCount,
-		&item.EPUBModeOverride, &item.EPUBLayout, &item.EPUBLayoutVersion, &item.ReadingDirHint,
+		&item.EPUBModeOverride, &item.EPUBLayout, &item.EPUBLayoutVersion, &item.ReadingDirHint, &item.RawSize, &item.NeedSizeCalibration, &item.ResourceKey,
 	)
 	if err != nil {
 		return Book{}, err
@@ -1469,7 +1469,7 @@ func (s *Store) BooksByIDs(ctx context.Context, ids []string) (map[string]Book, 
 		query := ExpandInPlaceholders(`
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
- coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
+ coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,b.raw_size,b.need_size_calibration,b.resource_key
 FROM books b
 JOIN libraries l ON l.id=b.library_id AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
@@ -2604,7 +2604,7 @@ func scanBookRows(rows *sql.Rows) ([]Book, error) {
 			&item.ID, &item.ShortID, &item.SeriesID, &item.LibraryID, &item.FileID, &item.ParentCID,
 			&item.Name, &item.Size, &item.PickCode, &item.SHA1, &fileCreated, &fileModified,
 			&item.NumberSort, &created, &updated, &item.PageCount,
-			&item.EPUBModeOverride, &item.EPUBLayout, &item.EPUBLayoutVersion, &item.ReadingDirHint,
+			&item.EPUBModeOverride, &item.EPUBLayout, &item.EPUBLayoutVersion, &item.ReadingDirHint, &item.RawSize, &item.NeedSizeCalibration, &item.ResourceKey,
 		); err != nil {
 			return nil, err
 		}
@@ -2628,7 +2628,7 @@ func scanBookRowsWithTotal(rows *sql.Rows) ([]Book, int64, error) {
 			&item.ID, &item.ShortID, &item.SeriesID, &item.LibraryID, &item.FileID, &item.ParentCID,
 			&item.Name, &item.Size, &item.PickCode, &item.SHA1, &fileCreated, &fileModified,
 			&item.NumberSort, &created, &updated, &item.PageCount,
-			&item.EPUBModeOverride, &item.EPUBLayout, &item.EPUBLayoutVersion, &item.ReadingDirHint,
+			&item.EPUBModeOverride, &item.EPUBLayout, &item.EPUBLayoutVersion, &item.ReadingDirHint, &item.RawSize, &item.NeedSizeCalibration, &item.ResourceKey,
 			&total,
 		); err != nil {
 			return nil, 0, err

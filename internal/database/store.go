@@ -736,13 +736,15 @@ func (s *Store) AuthorizedVisibleLibrariesBasic(ctx context.Context) ([]Library,
 
 func (s *Store) librariesBasic(ctx context.Context, enabledOnly, applyPersonalHidden bool) ([]Library, error) {
 	query := `
-SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
+SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.gdrive_account_id,coalesce(g.name,''),l.root_path,
+ l.crypt_enabled,l.crypt_password<>'',l.crypt_password2<>'',l.crypt_filename_encryption,l.crypt_directory_name_encryption,l.crypt_filename_encoding,l.crypt_encrypted_suffix,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
  ` + metadataChainNeedsRematchSQL + `
 FROM libraries l
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
+LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 LEFT JOIN union_layers ul ON ul.member_library_id=l.id
 LEFT JOIN libraries up ON up.id=ul.union_library_id
 LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
@@ -765,7 +767,8 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 		var item Library
 		if err := rows.Scan(
 			&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
-			&item.WebDAVAccountID, &item.WebDAVAccountName, &item.RootPath,
+			&item.WebDAVAccountID, &item.WebDAVAccountName, &item.GDriveAccountID, &item.GDriveAccountName, &item.RootPath,
+			&item.CryptEnabled, &item.HasCryptPassword, &item.HasCryptPassword2, &item.CryptFilenameEncryption, &item.CryptDirectoryNameEncryption, &item.CryptFilenameEncoding, &item.CryptEncryptedSuffix,
 			&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.CoverPolicy, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 			&item.CreatedAt, &item.UpdatedAt,
 			&item.LastScanStartedAt, &item.LastScanCompletedAt, &item.LastScanStatus, &item.LastScanError, &item.MetadataChainNeedsRematch,
@@ -789,13 +792,15 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 
 func (s *Store) Libraries(ctx context.Context, enabledOnly bool) ([]Library, error) {
 	query := `
-SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
+SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.gdrive_account_id,coalesce(g.name,''),l.root_path,
+ l.crypt_enabled,l.crypt_password<>'',l.crypt_password2<>'',l.crypt_filename_encryption,l.crypt_directory_name_encryption,l.crypt_filename_encoding,l.crypt_encrypted_suffix,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
  ` + metadataChainNeedsRematchSQL + `
 FROM libraries l
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
+LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 LEFT JOIN union_layers ul ON ul.member_library_id=l.id
 LEFT JOIN libraries up ON up.id=ul.union_library_id
 LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
@@ -814,7 +819,8 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 		var item Library
 		if err := rows.Scan(
 			&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
-			&item.WebDAVAccountID, &item.WebDAVAccountName, &item.RootPath,
+			&item.WebDAVAccountID, &item.WebDAVAccountName, &item.GDriveAccountID, &item.GDriveAccountName, &item.RootPath,
+			&item.CryptEnabled, &item.HasCryptPassword, &item.HasCryptPassword2, &item.CryptFilenameEncryption, &item.CryptDirectoryNameEncryption, &item.CryptFilenameEncoding, &item.CryptEncryptedSuffix,
 			&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.CoverPolicy, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 			&item.CreatedAt, &item.UpdatedAt,
 			&item.LastScanStartedAt, &item.LastScanCompletedAt, &item.LastScanStatus, &item.LastScanError, &item.MetadataChainNeedsRematch,
@@ -902,10 +908,11 @@ func populateUnionLayers(ctx context.Context, q catalogQuerier, libs []Library) 
 		args[i] = id
 	}
 	rows, err := q.QueryContext(ctx, `
-SELECT ul.union_library_id,ul.member_library_id,ml.short_id,ml.name,ml.provider_type,coalesce(w.name,''),ul.priority
+SELECT ul.union_library_id,ul.member_library_id,ml.short_id,ml.name,ml.provider_type,coalesce(w.name,''),coalesce(g.name,''),ul.priority
 FROM union_layers ul
 JOIN libraries ml ON ml.id=ul.member_library_id
 LEFT JOIN webdav_accounts w ON w.id=ml.webdav_account_id
+LEFT JOIN gdrive_accounts g ON g.id=ml.gdrive_account_id
 WHERE ul.union_library_id IN `+Placeholders(len(args))+`
 ORDER BY ul.union_library_id,ul.priority ASC,ul.member_library_id ASC`, args...)
 	if err != nil {
@@ -917,7 +924,7 @@ ORDER BY ul.union_library_id,ul.priority ASC,ul.member_library_id ASC`, args...)
 		var layer UnionLayer
 		if err := rows.Scan(
 			&layer.UnionLibraryID, &layer.MemberLibraryID, &layer.MemberLibraryShortID, &layer.MemberLibraryName,
-			&layer.ProviderType, &layer.WebDAVAccountName, &layer.Priority,
+			&layer.ProviderType, &layer.WebDAVAccountName, &layer.GDriveAccountName, &layer.Priority,
 		); err != nil {
 			return err
 		}
@@ -983,7 +990,8 @@ func (s *Store) Library(ctx context.Context, id string) (Library, error) {
 func (s *Store) libraryDirect(ctx context.Context, id string) (Library, error) {
 	var item Library
 	err := s.db.QueryRowContext(ctx, `
-SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
+SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.gdrive_account_id,coalesce(g.name,''),l.root_path,
+ l.crypt_enabled,l.crypt_password<>'',l.crypt_password2<>'',l.crypt_filename_encryption,l.crypt_directory_name_encryption,l.crypt_filename_encoding,l.crypt_encrypted_suffix,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
@@ -993,12 +1001,14 @@ SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coa
  (SELECT coalesce(sum(b.size),0) FROM books b WHERE b.library_id=l.id)
 FROM libraries l
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
+LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 LEFT JOIN union_layers ul ON ul.member_library_id=l.id
 LEFT JOIN libraries up ON up.id=ul.union_library_id
 LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id
 WHERE l.id=?`, id).Scan(
 		&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
-		&item.WebDAVAccountID, &item.WebDAVAccountName, &item.RootPath,
+		&item.WebDAVAccountID, &item.WebDAVAccountName, &item.GDriveAccountID, &item.GDriveAccountName, &item.RootPath,
+		&item.CryptEnabled, &item.HasCryptPassword, &item.HasCryptPassword2, &item.CryptFilenameEncryption, &item.CryptDirectoryNameEncryption, &item.CryptFilenameEncoding, &item.CryptEncryptedSuffix,
 		&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.CoverPolicy, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 		&item.CreatedAt, &item.UpdatedAt,
 		&item.LastScanStartedAt, &item.LastScanCompletedAt, &item.LastScanStatus, &item.LastScanError, &item.MetadataChainNeedsRematch,
@@ -1036,19 +1046,22 @@ func (s *Store) libraryBasic(ctx context.Context, q catalogQuerier, id string) (
 func (s *Store) libraryBasicDirect(ctx context.Context, q catalogQuerier, id string) (Library, error) {
 	var item Library
 	err := q.QueryRowContext(ctx, `
-SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
+SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.gdrive_account_id,coalesce(g.name,''),l.root_path,
+ l.crypt_enabled,l.crypt_password<>'',l.crypt_password2<>'',l.crypt_filename_encryption,l.crypt_directory_name_encryption,l.crypt_filename_encoding,l.crypt_encrypted_suffix,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
  `+metadataChainNeedsRematchSQL+`
 FROM libraries l
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
+LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 LEFT JOIN union_layers ul ON ul.member_library_id=l.id
 LEFT JOIN libraries up ON up.id=ul.union_library_id
 LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id
 WHERE l.id=?`, id).Scan(
 		&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
-		&item.WebDAVAccountID, &item.WebDAVAccountName, &item.RootPath,
+		&item.WebDAVAccountID, &item.WebDAVAccountName, &item.GDriveAccountID, &item.GDriveAccountName, &item.RootPath,
+		&item.CryptEnabled, &item.HasCryptPassword, &item.HasCryptPassword2, &item.CryptFilenameEncryption, &item.CryptDirectoryNameEncryption, &item.CryptFilenameEncoding, &item.CryptEncryptedSuffix,
 		&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.CoverPolicy, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 		&item.CreatedAt, &item.UpdatedAt,
 		&item.LastScanStartedAt, &item.LastScanCompletedAt, &item.LastScanStatus, &item.LastScanError, &item.MetadataChainNeedsRematch,
@@ -1084,17 +1097,19 @@ func (s *Store) UpsertLibrary(ctx context.Context, item Library) error {
 	}
 	provider := item.EffectiveProvider()
 	webdavAccountID := strings.TrimSpace(item.WebDAVAccountID)
+	gdriveAccountID := strings.TrimSpace(item.GDriveAccountID)
 	watchEnabled := item.WatchEnabled && provider == ProviderLocal
 	const upsertSQL = `
 INSERT INTO libraries(
- id,short_id,name,provider_type,root_cid,webdav_account_id,root_path,enabled,watch_enabled,one_shot,oneshots_directory,cover_policy,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ id,short_id,name,provider_type,root_cid,webdav_account_id,gdrive_account_id,root_path,enabled,watch_enabled,one_shot,oneshots_directory,cover_policy,created_at,updated_at
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
  short_id=CASE WHEN libraries.short_id<>'' THEN libraries.short_id ELSE excluded.short_id END,
  name=excluded.name,
  provider_type=excluded.provider_type,
  root_cid=excluded.root_cid,
  webdav_account_id=excluded.webdav_account_id,
+ gdrive_account_id=excluded.gdrive_account_id,
  root_path=excluded.root_path,
  enabled=excluded.enabled,
  watch_enabled=excluded.watch_enabled,
@@ -1113,14 +1128,30 @@ ON CONFLICT(id) DO UPDATE SET
 			}
 			_, err := tx.ExecContext(ctx, upsertSQL,
 				item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
-				webdavAccountID, strings.TrimSpace(item.RootPath),
+				webdavAccountID, "", strings.TrimSpace(item.RootPath),
+				item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
+			return err
+		})
+	}
+	if provider == ProviderGDrive {
+		return s.WithTx(ctx, func(tx *sql.Tx) error {
+			var exists int
+			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM gdrive_accounts WHERE id=?`, gdriveAccountID).Scan(&exists); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrGDriveAccountNotFound
+				}
+				return err
+			}
+			_, err := tx.ExecContext(ctx, upsertSQL,
+				item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
+				"", gdriveAccountID, strings.TrimSpace(item.RootPath),
 				item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
 			return err
 		})
 	}
 	_, err := s.db.ExecContext(ctx, upsertSQL,
 		item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
-		webdavAccountID, strings.TrimSpace(item.RootPath),
+		webdavAccountID, gdriveAccountID, strings.TrimSpace(item.RootPath),
 		item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
 	return err
 }

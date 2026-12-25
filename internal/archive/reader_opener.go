@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/cache"
+	"github.com/xJogger/fake-komga-115/internal/cryptwrap"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/gdrive"
 	"github.com/xJogger/fake-komga-115/internal/localfs"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
@@ -29,18 +31,36 @@ type noopCloseReaderAt struct {
 
 func (noopCloseReaderAt) Close() error { return nil }
 
-func openBookReaderAt(
-	ctx context.Context,
-	book database.Book,
-	store *database.Store,
-	client115 *oneonefive.Client,
-	webdavMgr *webdav.Manager,
-	cacheManager *cache.Manager,
-	logger *slog.Logger,
-	blockSize int64,
-) (ReaderAtCloser, error) {
-	reader, _, err := openBookReaderAtWithSize(ctx, book, store, client115, webdavMgr, cacheManager, logger, blockSize)
-	return reader, err
+type cryptReaderAtCloser struct {
+	dec    *cryptwrap.DecryptedReaderAt
+	raw    ReaderAtCloser
+	remote bool
+}
+
+func (c *cryptReaderAtCloser) ReadAt(p []byte, off int64) (int, error) {
+	return c.dec.ReadAt(p, off)
+}
+
+func (c *cryptReaderAtCloser) Close() error {
+	err1 := c.dec.Close()
+	var err2 error
+	if c.raw != nil {
+		err2 = c.raw.Close()
+	}
+	if err1 != nil {
+		return err1
+	}
+	return err2
+}
+
+func isRemoteReaderAt(r ReaderAtCloser) bool {
+	if _, ok := r.(noopCloseReaderAt); ok {
+		return true
+	}
+	if c, ok := r.(*cryptReaderAtCloser); ok {
+		return c.remote
+	}
+	return false
 }
 
 func openBookReaderAtWithSize(
@@ -49,6 +69,7 @@ func openBookReaderAtWithSize(
 	store *database.Store,
 	client115 *oneonefive.Client,
 	webdavMgr *webdav.Manager,
+	gdriveMgr *gdrive.Manager,
 	cacheManager *cache.Manager,
 	logger *slog.Logger,
 	blockSize int64,
@@ -60,14 +81,23 @@ func openBookReaderAtWithSize(
 	if !library.Enabled {
 		return nil, 0, sql.ErrNoRows
 	}
-	if localReplicaOnlyFromContext(ctx) && library.EffectiveProvider() != database.ProviderLocal {
+	provider := library.EffectiveProvider()
+	if localReplicaOnlyFromContext(ctx) && provider != database.ProviderLocal {
 		return nil, 0, ErrLocalReplicaUnavailable
 	}
+	if provider == database.ProviderUnion {
+		return nil, 0, sql.ErrNoRows
+	}
+
+	if library.CryptEnabled {
+		return openEncryptedBookReaderAtWithSize(ctx, book, library, store, client115, webdavMgr, gdriveMgr, cacheManager, logger, blockSize)
+	}
+
 	actualSize := book.Size
 	// Local/SMB archives read directly via *os.File skipping Range disk cache, while
 	// localReplicaOnly contexts strictly reject non-local failover to prevent implicit cloud unpacking.
 	// INVARIANT(§5.1, §5.13)
-	switch library.EffectiveProvider() {
+	switch provider {
 	case database.ProviderLocal:
 		reportLoadProvider(ctx, database.ProviderLocal)
 		file, err := localfs.OpenBook(library.RootPath, book.FileID)
@@ -128,14 +158,186 @@ func openBookReaderAtWithSize(
 			ctx, book, library, account, store, webdavMgr, cacheManager, logger, blockSize,
 		)}, actualSize, nil
 
-	case database.ProviderUnion:
-		return nil, 0, sql.ErrNoRows
+	case database.ProviderGDrive:
+		reportLoadProvider(ctx, database.ProviderGDrive)
+		if gdriveMgr == nil {
+			gdriveMgr = gdrive.NewManager(store)
+		}
+		if actualSize <= 0 {
+			if detected, rk, statErr := gdriveMgr.StatFileSize(ctx, library.GDriveAccountID, book.FileID, book.ResourceKey); statErr == nil && detected > 0 {
+				actualSize = detected
+				book.Size = detected
+				if rk != "" {
+					book.ResourceKey = rk
+				}
+				_ = store.CalibrateBookSize(ctx, book.ID, detected, detected, rk)
+			}
+		}
+		return noopCloseReaderAt{NewGDriveReaderAt(
+			ctx, book, library, store, gdriveMgr, cacheManager, logger, blockSize,
+		)}, actualSize, nil
 
 	default:
 		reportLoadProvider(ctx, database.Provider115)
 		return noopCloseReaderAt{NewRemoteReaderAtWithBlockSize(
 			ctx, book, store, client115, cacheManager, logger, blockSize,
 		)}, actualSize, nil
+	}
+}
+
+// openEncryptedBookReaderAtWithSize enforces the strict layering order:
+// archive parser -> cryptwrap.DecryptedReaderAt (pure memory) -> 1 MiB ciphertext Range disk cache -> physical backend.
+// When rawSize <= 32 or need_size_calibration is set, CalibrateRawSize runs before DecryptedSize.
+func openEncryptedBookReaderAtWithSize(
+	ctx context.Context,
+	book database.Book,
+	library database.Library,
+	store *database.Store,
+	client115 *oneonefive.Client,
+	webdavMgr *webdav.Manager,
+	gdriveMgr *gdrive.Manager,
+	cacheManager *cache.Manager,
+	logger *slog.Logger,
+	blockSize int64,
+) (ReaderAtCloser, int64, error) {
+	sec, err := store.LibraryCryptSecret(ctx, library.ID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("load library crypt secret: %w", err)
+	}
+	dec, err := cryptwrap.NewDecorator(cryptwrap.Config{
+		Enabled:                 sec.Enabled,
+		Password:                sec.Password,
+		Password2:               sec.Password2,
+		FilenameEncryption:      sec.FilenameEncryption,
+		DirectoryNameEncryption: sec.DirectoryNameEncryption,
+		FilenameEncoding:        sec.FilenameEncoding,
+		EncryptedSuffix:         sec.EncryptedSuffix,
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("init crypt decorator: %w", err)
+	}
+
+	rawSize := book.RawSize
+	if rawSize <= 0 && !book.NeedSizeCalibration && book.Size > 0 {
+		rawSize = dec.Cipher().EncryptedSize(book.Size)
+	}
+	needCal := book.NeedSizeCalibration || rawSize <= cryptwrap.RcloneCryptHeaderBytes
+	provider := library.EffectiveProvider()
+	discoveredRK := book.ResourceKey
+
+	var (
+		rawReader ReaderAtCloser
+		isRemote  bool
+	)
+	switch provider {
+	case database.ProviderLocal:
+		reportLoadProvider(ctx, database.ProviderLocal)
+		file, err := localfs.OpenBook(library.RootPath, book.FileID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if detected := detectFileSize(file); detected > 0 && detected != rawSize {
+			rawSize = detected
+			needCal = false
+		}
+		plainSize, resolvedRaw, calibrated, err := dec.EnsurePlainSize(ctx, rawSize, needCal, func(context.Context) (int64, error) {
+			return detectFileSize(file), nil
+		})
+		if err != nil {
+			_ = file.Close()
+			return nil, 0, err
+		}
+		if calibrated || book.Size != plainSize || book.RawSize != resolvedRaw {
+			_ = store.CalibrateBookSize(ctx, book.ID, plainSize, resolvedRaw, "")
+		}
+		decReader, err := dec.NewDecryptedReaderAt(ctx, file, resolvedRaw)
+		if err != nil {
+			_ = file.Close()
+			return nil, 0, err
+		}
+		return &cryptReaderAtCloser{dec: decReader, raw: file, remote: false}, plainSize, nil
+
+	case database.ProviderWebDAV:
+		reportLoadProvider(ctx, database.ProviderWebDAV)
+		if webdavMgr == nil {
+			webdavMgr = webdav.NewManager()
+		}
+		account, err := store.WebDAVAccountSecret(ctx, library.WebDAVAccountID)
+		if err != nil {
+			return nil, 0, fmt.Errorf("load WebDAV account: %w", err)
+		}
+		plainSize, resolvedRaw, calibrated, err := dec.EnsurePlainSize(ctx, rawSize, needCal, func(calCtx context.Context) (int64, error) {
+			return webdavMgr.StatFileSize(calCtx, account, library.RootPath, book.FileID)
+		})
+		if err != nil {
+			return nil, 0, err
+		}
+		if calibrated || book.Size != plainSize || book.RawSize != resolvedRaw {
+			_ = store.CalibrateBookSize(ctx, book.ID, plainSize, resolvedRaw, "")
+		}
+		rawBook := book
+		rawBook.Size = resolvedRaw
+		rawReader = noopCloseReaderAt{NewWebDAVReaderAt(
+			ctx, rawBook, library, account, store, webdavMgr, cacheManager, logger, blockSize,
+		)}
+		isRemote = true
+		decReader, err := dec.NewDecryptedReaderAt(ctx, rawReader, resolvedRaw)
+		if err != nil {
+			return nil, 0, err
+		}
+		return &cryptReaderAtCloser{dec: decReader, raw: rawReader, remote: isRemote}, plainSize, nil
+
+	case database.ProviderGDrive:
+		reportLoadProvider(ctx, database.ProviderGDrive)
+		if gdriveMgr == nil {
+			gdriveMgr = gdrive.NewManager(store)
+		}
+		plainSize, resolvedRaw, calibrated, err := dec.EnsurePlainSize(ctx, rawSize, needCal, func(calCtx context.Context) (int64, error) {
+			sz, rk, statErr := gdriveMgr.StatFileSize(calCtx, library.GDriveAccountID, book.FileID, book.ResourceKey)
+			if rk != "" {
+				discoveredRK = rk
+			}
+			return sz, statErr
+		})
+		if err != nil {
+			return nil, 0, err
+		}
+		if calibrated || book.Size != plainSize || book.RawSize != resolvedRaw || discoveredRK != book.ResourceKey {
+			_ = store.CalibrateBookSize(ctx, book.ID, plainSize, resolvedRaw, discoveredRK)
+		}
+		rawBook := book
+		rawBook.Size = resolvedRaw
+		rawBook.ResourceKey = discoveredRK
+		rawReader = noopCloseReaderAt{NewGDriveReaderAt(
+			ctx, rawBook, library, store, gdriveMgr, cacheManager, logger, blockSize,
+		)}
+		isRemote = true
+		decReader, err := dec.NewDecryptedReaderAt(ctx, rawReader, resolvedRaw)
+		if err != nil {
+			return nil, 0, err
+		}
+		return &cryptReaderAtCloser{dec: decReader, raw: rawReader, remote: isRemote}, plainSize, nil
+
+	default:
+		reportLoadProvider(ctx, database.Provider115)
+		plainSize, resolvedRaw, calibrated, err := dec.EnsurePlainSize(ctx, rawSize, needCal, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		if calibrated || book.Size != plainSize || book.RawSize != resolvedRaw {
+			_ = store.CalibrateBookSize(ctx, book.ID, plainSize, resolvedRaw, "")
+		}
+		rawBook := book
+		rawBook.Size = resolvedRaw
+		rawReader = noopCloseReaderAt{NewRemoteReaderAtWithBlockSize(
+			ctx, rawBook, store, client115, cacheManager, logger, blockSize,
+		)}
+		isRemote = true
+		decReader, err := dec.NewDecryptedReaderAt(ctx, rawReader, resolvedRaw)
+		if err != nil {
+			return nil, 0, err
+		}
+		return &cryptReaderAtCloser{dec: decReader, raw: rawReader, remote: isRemote}, plainSize, nil
 	}
 }
 

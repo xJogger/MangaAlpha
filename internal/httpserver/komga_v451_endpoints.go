@@ -45,6 +45,7 @@ func komgaLibraryDTO(library database.Library, libMaps ...map[string]string) map
 		"unavailable":                       false,
 		"providerType":                      library.ProviderType,
 		"webdavAccountName":                 library.WebDAVAccountName,
+		"gdriveAccountName":                 library.GDriveAccountName,
 		"importComicInfoBook":               false,
 		"importComicInfoSeries":             false,
 		"importComicInfoSeriesAppendVolume": false,

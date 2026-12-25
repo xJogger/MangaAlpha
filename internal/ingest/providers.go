@@ -30,6 +30,8 @@ func (c *Coordinator) collectScopedDirs(
 	case database.ProviderWebDAV:
 		dirs, truncated, err = c.collectWebDAVDirs(ctx, entry)
 		return dirs, false, false, truncated, "", err
+	case database.ProviderGDrive:
+		return nil, false, false, false, "", errors.New("incremental path ingest is not supported for Google Drive libraries; trigger a library scan instead")
 	default:
 		dirs, notReady, truncated, notReadyReason, err = c.collect115Dirs(ctx, entry, isFinalAttempt)
 		return dirs, notReady, false, truncated, notReadyReason, err

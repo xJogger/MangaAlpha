@@ -38,6 +38,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
 	"github.com/xJogger/fake-komga-115/internal/feedback"
 	"github.com/xJogger/fake-komga-115/internal/fswatch"
+	"github.com/xJogger/fake-komga-115/internal/gdrive"
 	"github.com/xJogger/fake-komga-115/internal/ingest"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
@@ -57,6 +58,7 @@ type Server struct {
 	store                 *database.Store
 	client                *oneonefive.Client
 	webdav                *webdav.Manager
+	gdrive                *gdrive.Manager
 	bangumi               *bangumi.Service
 	metadata              *extmeta.Manager
 	scanner               *scanner.Manager
@@ -86,6 +88,7 @@ type Server struct {
 	trustedProxies        *trustedProxyChecker
 	authLimiter           *authRateLimiter
 	bgmOAuthStates        *bangumiOAuthStateStore
+	gdriveOAuthStates     *gdriveOAuthStateStore
 	agentAuth             *agentAuthStore
 
 	placeholder          []byte
@@ -146,6 +149,7 @@ func New(
 		trustedProxies:    newTrustedProxyChecker(runtimeInfo.TrustedProxies),
 		authLimiter:       newAuthRateLimiter(),
 		bgmOAuthStates:    newBangumiOAuthStateStore(),
+		gdriveOAuthStates: newGDriveOAuthStateStore(),
 		agentAuth:         newAgentAuthStore(),
 		placeholder:       makePlaceholder(),
 		opdsIndexSem:      make(chan struct{}, opdsDetachedIndexMaxConcurrent),
@@ -165,6 +169,13 @@ func New(
 
 func (s *Server) WithMetadata(manager *extmeta.Manager) *Server {
 	s.metadata = manager
+	return s
+}
+
+func (s *Server) WithGDrive(manager *gdrive.Manager) *Server {
+	if manager != nil {
+		s.gdrive = manager
+	}
 	return s
 }
 

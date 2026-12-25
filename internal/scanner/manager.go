@@ -18,8 +18,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/cryptwrap"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/gdrive"
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/localfs"
 	"github.com/xJogger/fake-komga-115/internal/natsort"
@@ -31,6 +33,7 @@ type Manager struct {
 	store  *database.Store
 	client *oneonefive.Client
 	webdav *webdav.Manager
+	gdrive *gdrive.Manager
 	logger *slog.Logger
 
 	ctx    context.Context
@@ -116,6 +119,14 @@ func NewWithWebDAV(
 	}
 	m.wg.Add(1)
 	go m.worker()
+	return m
+}
+
+// WithGDrive attaches a shared lazy Google Drive manager to the scanner.
+func (m *Manager) WithGDrive(mgr *gdrive.Manager) *Manager {
+	if m != nil && mgr != nil {
+		m.gdrive = mgr
+	}
 	return m
 }
 
@@ -336,7 +347,7 @@ func (m *Manager) createRun(ctx context.Context, library database.Library, trigg
 	}
 	run := database.ScanRun{
 		ID: randomID(), LibraryID: &library.ID, LibraryName: library.Name,
-		ProviderType: library.EffectiveProvider(), WebDAVAccountName: library.WebDAVAccountName,
+		ProviderType: library.EffectiveProvider(), WebDAVAccountName: library.WebDAVAccountName, GDriveAccountName: library.GDriveAccountName,
 		TriggerType: trigger, Status: "queued", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	err := database.RetryOnBusyDefault(ctx, func() error {
@@ -422,11 +433,12 @@ func (m *Manager) CancelLibrary(ctx context.Context, libraryID string) {
 }
 
 const scanRunSelect = `
-SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),coalesce(w.name,''),
+SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),coalesce(w.name,''),coalesce(g.name,''),
  r.status,r.trigger_type,r.started_at,r.completed_at,r.directories_seen,r.files_seen,
  r.series_seen,r.books_seen,r.current_path,r.error,r.cancel_requested,r.created_at
 FROM scan_runs r LEFT JOIN libraries l ON l.id=r.library_id
-LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id`
+LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
+LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id`
 
 func (m *Manager) Runs(ctx context.Context, limit int) ([]database.ScanRun, error) {
 	if limit <= 0 || limit > 200 {
@@ -455,7 +467,7 @@ func (m *Manager) Run(ctx context.Context, id string) (database.ScanRun, error) 
 func scanRun(row interface{ Scan(...any) error }) (database.ScanRun, error) {
 	var run database.ScanRun
 	err := row.Scan(
-		&run.ID, &run.LibraryID, &run.LibraryName, &run.ProviderType, &run.WebDAVAccountName,
+		&run.ID, &run.LibraryID, &run.LibraryName, &run.ProviderType, &run.WebDAVAccountName, &run.GDriveAccountName,
 		&run.Status, &run.TriggerType, &run.StartedAt, &run.CompletedAt, &run.DirectoriesSeen, &run.FilesSeen,
 		&run.SeriesSeen, &run.BooksSeen, &run.CurrentPath, &run.Error, &run.CancelRequested, &run.CreatedAt,
 	)
@@ -641,17 +653,23 @@ UPDATE libraries SET last_scan_status='running',last_scan_started_at=?,last_scan
 }
 
 func (m *Manager) scan(ctx context.Context, item job) (counters, error) {
+	dec, err := m.loadLibraryCryptDecorator(ctx, item.library)
+	if err != nil {
+		return counters{}, err
+	}
 	switch item.library.EffectiveProvider() {
 	case database.ProviderLocal:
-		return m.scanLocal(ctx, item)
+		return m.scanLocal(ctx, item, dec)
 	case database.ProviderWebDAV:
-		return m.scanWebDAV(ctx, item)
+		return m.scanWebDAV(ctx, item, dec)
+	case database.ProviderGDrive:
+		return m.scanGDrive(ctx, item, dec)
 	default:
-		return m.scan115(ctx, item)
+		return m.scan115(ctx, item, dec)
 	}
 }
 
-func (m *Manager) scan115(ctx context.Context, item job) (counters, error) {
+func (m *Manager) scan115(ctx context.Context, item job, dec *cryptwrap.Decorator) (counters, error) {
 	rootInfo, err := m.client.FolderInfo(ctx, item.library.RootCID)
 	if err != nil {
 		return counters{}, fmt.Errorf("read root folder: %w", err)
@@ -692,7 +710,7 @@ func (m *Manager) scan115(ctx context.Context, item job) (counters, error) {
 			}
 		}
 		counts.directories++
-		var comics []oneonefive.File
+		var comics []scannedBookFile
 		for _, file := range files {
 			if file.IsDir {
 				childCID := strings.TrimSpace(file.ID)
@@ -703,18 +721,52 @@ func (m *Manager) scan115(ctx context.Context, item job) (counters, error) {
 					continue
 				}
 				visitedCID[childCID] = true
+				dirName := file.Name
+				if dec != nil {
+					decName, derr := dec.DecryptDirSegment(file.Name)
+					if derr != nil {
+						continue
+					}
+					dirName = decName
+				}
 				queue = append(queue, queueDir{
 					CID:          childCID,
-					Name:         file.Name,
-					RelativePath: path.Join(current.RelativePath, file.Name),
+					Name:         dirName,
+					RelativePath: path.Join(current.RelativePath, dirName),
 					ModifiedAt:   file.ModifiedAt,
 				})
 				continue
 			}
 			counts.files++
 			// Filter only incomplete uploads; keep complete Size==0 files aligned with ingest to avoid dropping history.
-			if !file.Incomplete && isComic(file.Name) {
-				comics = append(comics, file)
+			if file.Incomplete {
+				continue
+			}
+			logicalName := file.Name
+			plainSize := file.Size
+			needCal := false
+			if dec != nil {
+				meta, derr := dec.DecryptEntryMeta(file.Name, file.Size, false)
+				if derr != nil {
+					continue
+				}
+				logicalName = path.Base(meta.LogicalRelPath)
+				plainSize = meta.PlainSize
+				needCal = meta.NeedSizeCalibration
+			}
+			if isComic(logicalName) {
+				comics = append(comics, scannedBookFile{
+					ID:                  file.ID,
+					ParentID:            file.ParentID,
+					Name:                logicalName,
+					Size:                plainSize,
+					RawSize:             file.Size,
+					NeedSizeCalibration: needCal,
+					PickCode:            file.PickCode,
+					SHA1:                file.SHA1,
+					CreatedAt:           file.CreatedAt,
+					ModifiedAt:          file.ModifiedAt,
+				})
 			}
 		}
 		if err := m.persistDirComics(ctx, item, current, comics, &counts); err != nil {
@@ -759,7 +811,7 @@ func readLocalScanFS[T any](ctx context.Context, slot chan struct{}, read func()
 	}
 }
 
-func (m *Manager) scanLocal(ctx context.Context, item job) (counters, error) {
+func (m *Manager) scanLocal(ctx context.Context, item job, dec *cryptwrap.Decorator) (counters, error) {
 	type localRoot struct{ clean, resolved string }
 	root, err := readLocalScanFS(ctx, m.localIOSlot, func() (localRoot, error) {
 		clean, err := localfs.CleanRoot(item.library.RootPath)
@@ -816,7 +868,7 @@ func (m *Manager) scanLocal(ctx context.Context, item job) (counters, error) {
 			}
 		}
 		counts.directories++
-		var comics []oneonefive.File
+		var comics []scannedBookFile
 		for _, entry := range entries {
 			if entry.IsDir {
 				realKey := entry.RealDirKey
@@ -829,24 +881,48 @@ func (m *Manager) scanLocal(ctx context.Context, item job) (counters, error) {
 					}
 					visitedReal[realKey] = true
 				}
+				dirName := entry.Name
+				relPath := path.Join(current.RelativePath, entry.Name)
+				if dec != nil {
+					meta, derr := dec.DecryptEntryMeta(entry.RelPath, 0, true)
+					if derr != nil {
+						continue
+					}
+					dirName = path.Base(meta.LogicalRelPath)
+					relPath = path.Join(rootName, meta.LogicalRelPath)
+				}
 				queue = append(queue, queueDir{
 					CID:          entry.RelPath,
-					Name:         entry.Name,
-					RelativePath: path.Join(current.RelativePath, entry.Name),
+					Name:         dirName,
+					RelativePath: relPath,
 					ModifiedAt:   entry.ModifiedAt,
 					RealKey:      realKey,
 				})
 				continue
 			}
 			counts.files++
-			if isComic(entry.Name) {
-				comics = append(comics, oneonefive.File{
-					ID:         entry.RelPath,
-					ParentID:   current.CID,
-					Name:       entry.Name,
-					Size:       entry.Size,
-					CreatedAt:  entry.ModifiedAt,
-					ModifiedAt: entry.ModifiedAt,
+			logicalName := entry.Name
+			plainSize := entry.Size
+			needCal := false
+			if dec != nil {
+				meta, derr := dec.DecryptEntryMeta(entry.RelPath, entry.Size, false)
+				if derr != nil {
+					continue
+				}
+				logicalName = path.Base(meta.LogicalRelPath)
+				plainSize = meta.PlainSize
+				needCal = meta.NeedSizeCalibration
+			}
+			if isComic(logicalName) {
+				comics = append(comics, scannedBookFile{
+					ID:                  entry.RelPath,
+					ParentID:            current.CID,
+					Name:                logicalName,
+					Size:                plainSize,
+					RawSize:             entry.Size,
+					NeedSizeCalibration: needCal,
+					CreatedAt:           entry.ModifiedAt,
+					ModifiedAt:          entry.ModifiedAt,
 				})
 			}
 		}
@@ -857,7 +933,7 @@ func (m *Manager) scanLocal(ctx context.Context, item job) (counters, error) {
 	return counts, nil
 }
 
-func (m *Manager) scanWebDAV(ctx context.Context, item job) (counters, error) {
+func (m *Manager) scanWebDAV(ctx context.Context, item job, dec *cryptwrap.Decorator) (counters, error) {
 	if m.webdav == nil {
 		m.webdav = webdav.NewManager()
 	}
@@ -900,27 +976,51 @@ func (m *Manager) scanWebDAV(ctx context.Context, item job) (counters, error) {
 			}
 		}
 		counts.directories++
-		var comics []oneonefive.File
+		var comics []scannedBookFile
 		for _, entry := range entries {
 			if entry.IsDir {
+				dirName := entry.Name
+				relPath := path.Join(current.RelativePath, entry.Name)
+				if dec != nil {
+					meta, derr := dec.DecryptEntryMeta(entry.RelPath, 0, true)
+					if derr != nil {
+						continue
+					}
+					dirName = path.Base(meta.LogicalRelPath)
+					relPath = path.Join(rootName, meta.LogicalRelPath)
+				}
 				queue = append(queue, queueDir{
 					CID:          entry.RelPath,
-					Name:         entry.Name,
-					RelativePath: path.Join(current.RelativePath, entry.Name),
+					Name:         dirName,
+					RelativePath: relPath,
 					ModifiedAt:   entry.ModifiedAt,
 				})
 				continue
 			}
 			counts.files++
-			if isComic(entry.Name) {
-				comics = append(comics, oneonefive.File{
-					ID:         entry.RelPath,
-					ParentID:   current.CID,
-					Name:       entry.Name,
-					Size:       entry.Size,
-					SHA1:       entry.ETag,
-					CreatedAt:  entry.ModifiedAt,
-					ModifiedAt: entry.ModifiedAt,
+			logicalName := entry.Name
+			plainSize := entry.Size
+			needCal := false
+			if dec != nil {
+				meta, derr := dec.DecryptEntryMeta(entry.RelPath, entry.Size, false)
+				if derr != nil {
+					continue
+				}
+				logicalName = path.Base(meta.LogicalRelPath)
+				plainSize = meta.PlainSize
+				needCal = meta.NeedSizeCalibration
+			}
+			if isComic(logicalName) {
+				comics = append(comics, scannedBookFile{
+					ID:                  entry.RelPath,
+					ParentID:            current.CID,
+					Name:                logicalName,
+					Size:                plainSize,
+					RawSize:             entry.Size,
+					NeedSizeCalibration: needCal,
+					SHA1:                entry.ETag,
+					CreatedAt:           entry.ModifiedAt,
+					ModifiedAt:          entry.ModifiedAt,
 				})
 			}
 		}
@@ -935,11 +1035,11 @@ func (m *Manager) persistDirComics(
 	ctx context.Context,
 	item job,
 	current queueDir,
-	comics []oneonefive.File,
+	comics []scannedBookFile,
 	counts *counters,
 ) error {
 	if len(comics) > 0 {
-		slices.SortFunc(comics, func(a, b oneonefive.File) int {
+		slices.SortFunc(comics, func(a, b scannedBookFile) int {
 			if natsort.Less(a.Name, b.Name) {
 				return -1
 			}
@@ -970,7 +1070,7 @@ func (m *Manager) saveSeries(
 	ctx context.Context,
 	item job,
 	dir queueDir,
-	files []oneonefive.File,
+	files []scannedBookFile,
 ) error {
 	return m.saveScannedSeries(ctx, item, scannedSeries{
 		ID:           id.NewTSID(),
@@ -1002,7 +1102,7 @@ func (m *Manager) saveOneShots(
 	ctx context.Context,
 	item job,
 	dir queueDir,
-	files []oneonefive.File,
+	files []scannedBookFile,
 ) error {
 	return m.writeTx(ctx, func(tx *sql.Tx) error {
 		for _, file := range files {
@@ -1014,7 +1114,7 @@ func (m *Manager) saveOneShots(
 	})
 }
 
-func oneShotSeries(item job, dir queueDir, file oneonefive.File) scannedSeries {
+func oneShotSeries(item job, dir queueDir, file scannedBookFile) scannedSeries {
 	return scannedSeries{
 		ID:           id.NewTSID(),
 		CID:          id.OneShotCID(file.ID),
@@ -1023,7 +1123,7 @@ func oneShotSeries(item job, dir queueDir, file oneonefive.File) scannedSeries {
 		ModifiedAt:   file.ModifiedAt,
 		OneShot:      true,
 		ParentCID:    dir.CID,
-		Files:        []oneonefive.File{file},
+		Files:        []scannedBookFile{file},
 	}
 }
 
@@ -1035,7 +1135,7 @@ type scannedSeries struct {
 	ModifiedAt   time.Time
 	OneShot      bool
 	ParentCID    string
-	Files        []oneonefive.File
+	Files        []scannedBookFile
 }
 
 func (m *Manager) saveScannedSeries(
@@ -1085,16 +1185,18 @@ RETURNING id`,
 		fileModified := nullableTimestampString(database.SanitizeFileTime(file.ModifiedAt, batchTime))
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO scan_books_staging(
- run_id,id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
+ run_id,id,series_id,library_id,file_id,parent_cid,name,size,raw_size,need_size_calibration,resource_key,pick_code,sha1,
  file_created_at,file_modified_at,number_sort,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(run_id,library_id,file_id) DO UPDATE SET
  series_id=excluded.series_id,parent_cid=excluded.parent_cid,
- name=excluded.name,size=excluded.size,pick_code=excluded.pick_code,sha1=excluded.sha1,
+ name=excluded.name,size=excluded.size,raw_size=excluded.raw_size,
+ need_size_calibration=excluded.need_size_calibration,resource_key=excluded.resource_key,
+ pick_code=excluded.pick_code,sha1=excluded.sha1,
  file_created_at=excluded.file_created_at,file_modified_at=excluded.file_modified_at,
  number_sort=excluded.number_sort,updated_at=excluded.updated_at`,
 			item.runID, bookID, series.ID, item.library.ID, file.ID, series.ParentCID,
-			file.Name, file.Size, file.PickCode, file.SHA1,
+			file.Name, file.Size, file.RawSize, file.NeedSizeCalibration, file.ResourceKey, file.PickCode, file.SHA1,
 			fileCreated, fileModified,
 			float64(index+1), now, now)
 		if err != nil {

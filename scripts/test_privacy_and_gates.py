@@ -3919,6 +3919,10 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             (["internal/localfs/scan.go"], ["go-fuzz:archive", "go-fuzz:kobo", "go-fuzz:cd2watch", "soak", "docker"]),
             (["internal/importedcover/cover.go"], ["go-fuzz:archive", "soak", "docker"]),
             (["internal/netguard/ssrf.go"], ["go-fuzz:extmeta", "soak", "docker"]),
+            (["internal/cryptwrap/decorator.go"], ["go-fuzz:archive", "go-fuzz:kobo", "soak", "resource-matrix", "docker"]),
+            (["internal/cryptwrap/cryptwrap_test.go"], []),
+            (["internal/gdrive/client.go"], ["go-fuzz:archive", "go-fuzz:kobo", "soak", "resource-matrix", "docker"]),
+            (["internal/gdrive/gdrive_test.go"], []),
             # cpp-fuzz vs jni/tests calibration: fuzz_*.cpp -> cpp-fuzz only; host_*/test_*/*_test.cpp -> []
             (["android/app/src/main/jni/bubble_detector_core.cpp"], ["cpp-fuzz", "apk"]),
             (["android/app/src/main/jni/bubble_core.cpp"], ["cpp-fuzz", "apk"]),

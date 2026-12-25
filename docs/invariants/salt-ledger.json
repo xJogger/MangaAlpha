@@ -194,6 +194,13 @@
       "mutation_rule": "13 位大写 TSID 部分唯一索引键，对外 API/OPDS 公开收藏夹标识；生成后严禁改写，反查必须携带 short_id <> ''。"
     },
     {
+      "field": "GDriveAccount.ID",
+      "db_column": "gdrive_accounts.id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["libraries.gdrive_account_id"],
+      "mutation_rule": "gdrive_accounts 主键，被 Google Drive 书库引用以加载 OAuth TokenStore 与双通道限速器；存在关联书库时禁止删除，严禁原地改写主键。"
+    },
+    {
       "field": "KoboDevice.AntiRainbow",
       "db_column": "kobo_devices.anti_rainbow",
       "indicators": ["hash_or_version_sink"],

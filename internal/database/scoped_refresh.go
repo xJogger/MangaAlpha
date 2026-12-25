@@ -25,13 +25,16 @@ var (
 )
 
 type ScopedRefreshFile struct {
-	FileID         string
-	Name           string
-	Size           int64
-	PickCode       string
-	SHA1           string
-	FileCreatedAt  time.Time
-	FileModifiedAt time.Time
+	FileID              string
+	Name                string
+	Size                int64
+	RawSize             int64
+	NeedSizeCalibration bool
+	ResourceKey         string
+	PickCode            string
+	SHA1                string
+	FileCreatedAt       time.Time
+	FileModifiedAt      time.Time
 }
 
 type ScopedRefreshDir struct {
@@ -74,22 +77,25 @@ type scopedDesiredSeries struct {
 }
 
 type scopedDesiredBook struct {
-	ID               string
-	ShortID          string
-	SeriesCID        string
-	SeriesID         string
-	FileID           string
-	ParentCID        string
-	Name             string
-	Size             int64
-	PickCode         string
-	SHA1             string
-	FileCreatedAt    string
-	FileModifiedAt   string
-	NumberSort       float64
-	ContentUpdatedAt string
-	SortCreatedAt    string
-	SortModifiedAt   string
+	ID                  string
+	ShortID             string
+	SeriesCID           string
+	SeriesID            string
+	FileID              string
+	ParentCID           string
+	Name                string
+	Size                int64
+	RawSize             int64
+	NeedSizeCalibration bool
+	ResourceKey         string
+	PickCode            string
+	SHA1                string
+	FileCreatedAt       string
+	FileModifiedAt      string
+	NumberSort          float64
+	ContentUpdatedAt    string
+	SortCreatedAt       string
+	SortModifiedAt      string
 }
 
 type scopedExistingSeries struct {
@@ -108,22 +114,25 @@ type scopedExistingSeries struct {
 }
 
 type scopedExistingBook struct {
-	ID               string
-	ShortID          string
-	SeriesID         string
-	FileID           string
-	ParentCID        string
-	Name             string
-	Size             int64
-	PickCode         string
-	SHA1             string
-	FileCreatedAt    sql.NullString
-	FileModifiedAt   sql.NullString
-	NumberSort       float64
-	CreatedAt        string
-	ContentUpdatedAt string
-	SortCreatedAt    string
-	SortModifiedAt   string
+	ID                  string
+	ShortID             string
+	SeriesID            string
+	FileID              string
+	ParentCID           string
+	Name                string
+	Size                int64
+	RawSize             int64
+	NeedSizeCalibration bool
+	ResourceKey         string
+	PickCode            string
+	SHA1                string
+	FileCreatedAt       sql.NullString
+	FileModifiedAt      sql.NullString
+	NumberSort          float64
+	CreatedAt           string
+	ContentUpdatedAt    string
+	SortCreatedAt       string
+	SortModifiedAt      string
 }
 
 type scopedReassignedBook struct {
@@ -277,16 +286,19 @@ SELECT EXISTS(SELECT 1 FROM scan_runs WHERE library_id=? AND status IN ('queued'
 						}
 						unionKeysSet[NormalizeUnionSeriesPath(relPath)] = struct{}{}
 						desiredBooksByFile[f.FileID] = &scopedDesiredBook{
-							SeriesCID:      sCID,
-							FileID:         f.FileID,
-							ParentCID:      dir.ParentCID,
-							Name:           f.Name,
-							Size:           f.Size,
-							PickCode:       f.PickCode,
-							SHA1:           f.SHA1,
-							FileCreatedAt:  fCre,
-							FileModifiedAt: fMod,
-							NumberSort:     1,
+							SeriesCID:           sCID,
+							FileID:              f.FileID,
+							ParentCID:           dir.ParentCID,
+							Name:                f.Name,
+							Size:                f.Size,
+							RawSize:             f.RawSize,
+							NeedSizeCalibration: f.NeedSizeCalibration,
+							ResourceKey:         f.ResourceKey,
+							PickCode:            f.PickCode,
+							SHA1:                f.SHA1,
+							FileCreatedAt:       fCre,
+							FileModifiedAt:      fMod,
+							NumberSort:          1,
 						}
 					}
 				} else {
@@ -304,16 +316,19 @@ SELECT EXISTS(SELECT 1 FROM scan_runs WHERE library_id=? AND status IN ('queued'
 						fMod := SanitizeFileTime(f.FileModifiedAt, batchTime)
 						fCre := SanitizeFileTime(f.FileCreatedAt, batchTime)
 						desiredBooksByFile[f.FileID] = &scopedDesiredBook{
-							SeriesCID:      sCID,
-							FileID:         f.FileID,
-							ParentCID:      dir.ParentCID,
-							Name:           f.Name,
-							Size:           f.Size,
-							PickCode:       f.PickCode,
-							SHA1:           f.SHA1,
-							FileCreatedAt:  fCre,
-							FileModifiedAt: fMod,
-							NumberSort:     float64(idx + 1),
+							SeriesCID:           sCID,
+							FileID:              f.FileID,
+							ParentCID:           dir.ParentCID,
+							Name:                f.Name,
+							Size:                f.Size,
+							RawSize:             f.RawSize,
+							NeedSizeCalibration: f.NeedSizeCalibration,
+							ResourceKey:         f.ResourceKey,
+							PickCode:            f.PickCode,
+							SHA1:                f.SHA1,
+							FileCreatedAt:       fCre,
+							FileModifiedAt:      fMod,
+							NumberSort:          float64(idx + 1),
 						}
 					}
 				}
@@ -329,7 +344,7 @@ SELECT EXISTS(SELECT 1 FROM scan_runs WHERE library_id=? AND status IN ('queued'
 				}
 				if err := func() error {
 					rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
-SELECT id,short_id,series_id,file_id,parent_cid,name,size,pick_code,sha1,
+SELECT id,short_id,series_id,file_id,parent_cid,name,size,raw_size,need_size_calibration,resource_key,pick_code,sha1,
  file_created_at,file_modified_at,number_sort,created_at,content_updated_at,sort_created_at,sort_modified_at
 FROM books
 WHERE library_id=? AND parent_cid IN (?...)`, len(chunk)), args...)
@@ -340,6 +355,7 @@ WHERE library_id=? AND parent_cid IN (?...)`, len(chunk)), args...)
 					for rows.Next() {
 						var b scopedExistingBook
 						if err := rows.Scan(&b.ID, &b.ShortID, &b.SeriesID, &b.FileID, &b.ParentCID, &b.Name, &b.Size,
+							&b.RawSize, &b.NeedSizeCalibration, &b.ResourceKey,
 							&b.PickCode, &b.SHA1, &b.FileCreatedAt, &b.FileModifiedAt, &b.NumberSort,
 							&b.CreatedAt, &b.ContentUpdatedAt, &b.SortCreatedAt, &b.SortModifiedAt); err != nil {
 							return err
@@ -371,7 +387,7 @@ WHERE library_id=? AND parent_cid IN (?...)`, len(chunk)), args...)
 				}
 				if err := func() error {
 					rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
-SELECT id,short_id,series_id,file_id,parent_cid,name,size,pick_code,sha1,
+SELECT id,short_id,series_id,file_id,parent_cid,name,size,raw_size,need_size_calibration,resource_key,pick_code,sha1,
  file_created_at,file_modified_at,number_sort,created_at,content_updated_at,sort_created_at,sort_modified_at
 FROM books
 WHERE library_id=? AND file_id IN (?...)`, len(chunk)), args...)
@@ -382,6 +398,7 @@ WHERE library_id=? AND file_id IN (?...)`, len(chunk)), args...)
 					for rows.Next() {
 						var b scopedExistingBook
 						if err := rows.Scan(&b.ID, &b.ShortID, &b.SeriesID, &b.FileID, &b.ParentCID, &b.Name, &b.Size,
+							&b.RawSize, &b.NeedSizeCalibration, &b.ResourceKey,
 							&b.PickCode, &b.SHA1, &b.FileCreatedAt, &b.FileModifiedAt, &b.NumberSort,
 							&b.CreatedAt, &b.ContentUpdatedAt, &b.SortCreatedAt, &b.SortModifiedAt); err != nil {
 							return err
@@ -564,6 +581,14 @@ FROM series WHERE id IN (?...)`, len(chunk)), args...)
 					candidateEmptySeries[eb.SeriesID] = struct{}{}
 					affectedSeriesSet[db.SeriesID] = struct{}{}
 				}
+				if db.Size == 0 && db.NeedSizeCalibration && eb.Size > 0 && eb.RawSize > 32 && !eb.NeedSizeCalibration {
+					db.Size = eb.Size
+					db.RawSize = eb.RawSize
+					db.NeedSizeCalibration = false
+				}
+				if db.ResourceKey == "" && eb.ResourceKey != "" {
+					db.ResourceKey = eb.ResourceKey
+				}
 				sizeChanged := db.Size != eb.Size && !(db.Size == 0 && eb.Size > 0)
 				sha1Changed := db.SHA1 != eb.SHA1 && !(eb.SHA1 == "" && db.SHA1 != "")
 				modChanged := db.FileModifiedAt != SanitizeFileTimeString(nullStrVal(eb.FileModifiedAt), batchTime)
@@ -577,7 +602,8 @@ FROM series WHERE id IN (?...)`, len(chunk)), args...)
 				db.SortCreatedAt = BuildBookSortCreatedAt(existingCreated, db.FileCreatedAt, db.FileModifiedAt, batchTime)
 				db.SortModifiedAt = BuildBookSortModifiedAt(db.ContentUpdatedAt, db.FileModifiedAt, batchTime)
 				if eb.SeriesID != db.SeriesID || eb.ParentCID != db.ParentCID || eb.Name != db.Name ||
-					eb.Size != db.Size || eb.PickCode != db.PickCode || eb.SHA1 != db.SHA1 ||
+					eb.Size != db.Size || eb.RawSize != db.RawSize || eb.NeedSizeCalibration != db.NeedSizeCalibration ||
+					eb.ResourceKey != db.ResourceKey || eb.PickCode != db.PickCode || eb.SHA1 != db.SHA1 ||
 					nullStrVal(eb.FileCreatedAt) != db.FileCreatedAt ||
 					nullStrVal(eb.FileModifiedAt) != db.FileModifiedAt ||
 					eb.NumberSort != db.NumberSort ||
@@ -674,12 +700,12 @@ WHERE id=?`,
 			for _, db := range booksToInsert {
 				if _, err := tx.ExecContext(ctx, `
 INSERT INTO books(
- id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
+ id,short_id,series_id,library_id,file_id,parent_cid,name,size,raw_size,need_size_calibration,resource_key,pick_code,sha1,
  file_created_at,file_modified_at,number_sort,
  content_updated_at,sort_created_at,sort_modified_at,
  created_at,updated_at,seen_scan_id
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-					db.ID, db.ShortID, db.SeriesID, libraryID, db.FileID, db.ParentCID, db.Name, db.Size, db.PickCode, db.SHA1,
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+					db.ID, db.ShortID, db.SeriesID, libraryID, db.FileID, db.ParentCID, db.Name, db.Size, db.RawSize, db.NeedSizeCalibration, db.ResourceKey, db.PickCode, db.SHA1,
 					nullableString(db.FileCreatedAt), nullableString(db.FileModifiedAt), db.NumberSort,
 					db.ContentUpdatedAt, db.SortCreatedAt, db.SortModifiedAt,
 					now, now, seenScanID); err != nil {
@@ -689,12 +715,12 @@ INSERT INTO books(
 			for _, db := range booksToUpdate {
 				if _, err := tx.ExecContext(ctx, `
 UPDATE books SET
- series_id=?,parent_cid=?,name=?,size=?,pick_code=?,sha1=?,
+ series_id=?,parent_cid=?,name=?,size=?,raw_size=?,need_size_calibration=?,resource_key=?,pick_code=?,sha1=?,
  file_created_at=?,file_modified_at=?,number_sort=?,
  content_updated_at=?,sort_created_at=?,sort_modified_at=?,
  updated_at=?,seen_scan_id=?
 WHERE library_id=? AND file_id=?`,
-					db.SeriesID, db.ParentCID, db.Name, db.Size, db.PickCode, db.SHA1,
+					db.SeriesID, db.ParentCID, db.Name, db.Size, db.RawSize, db.NeedSizeCalibration, db.ResourceKey, db.PickCode, db.SHA1,
 					nullableString(db.FileCreatedAt), nullableString(db.FileModifiedAt), db.NumberSort,
 					db.ContentUpdatedAt, db.SortCreatedAt, db.SortModifiedAt,
 					now, seenScanID,

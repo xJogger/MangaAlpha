@@ -77,6 +77,7 @@ func (s *Server) adminRoutes(r chi.Router) {
 	r.Post("/bangumi/tracker/test", s.testBangumiTracker)
 	r.Post("/bangumi/tracker/oauth/start", s.startBangumiTrackerOAuth)
 	r.Get("/bangumi/tracker/oauth/callback", s.bangumiTrackerOAuthCallback)
+	r.Get("/gdrive-accounts/oauth/callback", s.gdriveOAuthCallback)
 	r.Post("/bangumi/tracker/oauth/exchange", s.exchangeBangumiTrackerOAuthCode)
 	r.Post("/bangumi/tracker/oauth/refresh", s.refreshBangumiTrackerOAuth)
 	r.Post("/series/{seriesID}/bangumi/tracker/retry", s.retrySeriesBangumiTracker)
@@ -130,6 +131,15 @@ func (s *Server) adminRoutes(r chi.Router) {
 		ar.Delete("/webdav-accounts/{accountID}", s.deleteWebDAVAccount)
 		ar.Post("/webdav-accounts/test", s.testWebDAVAccount)
 		ar.Get("/webdav-accounts/{accountID}/folders", s.listWebDAVFolders)
+
+		// Google Drive storage sources
+		ar.Get("/gdrive-accounts", s.listGDriveAccounts)
+		ar.Post("/gdrive-accounts", s.createGDriveAccount)
+		ar.Put("/gdrive-accounts/{accountID}", s.updateGDriveAccount)
+		ar.Delete("/gdrive-accounts/{accountID}", s.deleteGDriveAccount)
+		ar.Post("/gdrive-accounts/test", s.testGDriveAccount)
+		ar.Post("/gdrive-accounts/oauth/start", s.startGDriveOAuth)
+		ar.Get("/gdrive-accounts/{accountID}/folders", s.listGDriveFolders)
 
 		// Libraries, union refresh, schedules, pipelines, settings, scans, covers, maintenance, cache
 		ar.With(s.withCatalogRevisionHeader).Get("/libraries", s.listLibraries)
@@ -214,6 +224,7 @@ func (s *Server) adminRoutes(r chi.Router) {
 func (s *Server) adminStatus(w http.ResponseWriter, r *http.Request) {
 	account, _ := s.store.Account(r.Context())
 	webdavAccounts, _ := s.store.WebDAVAccounts(r.Context())
+	gdriveAccounts, _ := s.store.GDriveAccounts(r.Context())
 	adminCtx := adminCatalogContext(r.Context())
 	libraries, series, books, comicBytes, err := s.store.Counts(adminCtx)
 	if err != nil {
@@ -231,9 +242,10 @@ func (s *Server) adminStatus(w http.ResponseWriter, r *http.Request) {
 	matched, unmatched, _, _ := s.store.ScrapeSummary(adminCtx)
 	rt := s.RuntimeInfo()
 	writeJSON(w, 200, map[string]any{
-		"configured":      account.RefreshToken != "" || len(webdavAccounts) > 0 || (libraries+hiddenLibraries) > 0,
+		"configured":      account.RefreshToken != "" || len(webdavAccounts) > 0 || len(gdriveAccounts) > 0 || (libraries+hiddenLibraries) > 0,
 		"configured115":   account.RefreshToken != "",
 		"webdavAccounts":  len(webdavAccounts),
+		"gdriveAccounts":  len(gdriveAccounts),
 		"libraries":       libraries,
 		"hiddenLibraries": hiddenLibraries,
 		"series":          series,
@@ -357,17 +369,20 @@ func (s *Server) listLibraries(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Name              string   `json:"name"`
-		ProviderType      string   `json:"providerType"`
-		RootCID           string   `json:"rootCid"`
-		WebDAVAccountID   string   `json:"webdavAccountId"`
-		RootPath          string   `json:"rootPath"`
-		Enabled           *bool    `json:"enabled"`
-		WatchEnabled      bool     `json:"watchEnabled"`
-		OneShot           bool     `json:"oneShot"`
-		OneshotsDirectory string   `json:"oneshotsDirectory"`
-		CoverPolicy       string   `json:"coverPolicy"`
-		MemberLibraryIDs  []string `json:"memberLibraryIds"`
+		Name              string               `json:"name"`
+		ProviderType      string               `json:"providerType"`
+		RootCID           string               `json:"rootCid"`
+		WebDAVAccountID   string               `json:"webdavAccountId"`
+		GDriveAccountID   string               `json:"gdriveAccountId"`
+		RootFolderID      string               `json:"rootFolderId"`
+		RootPath          string               `json:"rootPath"`
+		Enabled           *bool                `json:"enabled"`
+		WatchEnabled      bool                 `json:"watchEnabled"`
+		OneShot           bool                 `json:"oneShot"`
+		OneshotsDirectory string               `json:"oneshotsDirectory"`
+		CoverPolicy       string               `json:"coverPolicy"`
+		MemberLibraryIDs  []string             `json:"memberLibraryIds"`
+		Crypt             *libraryCryptRequest `json:"crypt"`
 	}
 	if !decodeJSON(w, r, &request) {
 		return
@@ -491,9 +506,50 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		}
 		dupQuery = `SELECT count(*) FROM libraries WHERE provider_type='webdav' AND (root_cid=? OR (webdav_account_id=? AND root_path=?))`
 		dupArgs = []any{locator, accountID, cleanRemote}
+	case database.ProviderGDrive:
+		accountID := strings.TrimSpace(request.GDriveAccountID)
+		if accountID == "" {
+			writeError(w, 400, "INVALID_LIBRARY", "gdriveAccountId is required for Google Drive libraries")
+			return
+		}
+		if _, err := s.store.GDriveAccount(r.Context(), accountID); err != nil {
+			writeError(w, 400, "INVALID_GDRIVE_ACCOUNT", "Selected Google Drive account does not exist")
+			return
+		}
+		cleanPath := "/" + strings.Trim(strings.ReplaceAll(strings.TrimSpace(request.RootPath), "\\", "/"), "/")
+		rootFolderID := strings.TrimSpace(request.RootFolderID)
+		var locator string
+		if rootFolderID != "" && rootFolderID != "root" {
+			locator = "gdrive:" + accountID + ":id:" + rootFolderID
+		} else {
+			locator = "gdrive:" + accountID + ":" + cleanPath
+		}
+		item = database.Library{
+			ID:              newLibID,
+			ShortID:         newLibID,
+			Name:            request.Name,
+			ProviderType:    database.ProviderGDrive,
+			RootCID:         locator,
+			GDriveAccountID: accountID,
+			RootPath:        cleanPath,
+			Enabled:         enabled,
+			OneShot:         request.OneShot,
+		}
+		dupQuery = `SELECT count(*) FROM libraries WHERE provider_type='gdrive' AND root_cid=?`
+		dupArgs = []any{locator}
 	default:
 		writeError(w, 400, "INVALID_PROVIDER", "Unsupported providerType: "+provider)
 		return
+	}
+
+	var cryptSecret *database.LibraryCryptSecret
+	if request.Crypt != nil {
+		sec, cErr := resolveLibraryCryptSecret(request.Crypt, nil)
+		if cErr != nil {
+			writeError(w, 400, "INVALID_CRYPT_CONFIG", cErr.Error())
+			return
+		}
+		cryptSecret = &sec
 	}
 
 	if request.WatchEnabled && provider != database.ProviderLocal {
@@ -514,12 +570,20 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.UpsertLibrary(r.Context(), item); err != nil {
 		if errors.Is(err, database.ErrWebDAVAccountNotFound) {
 			writeError(w, 400, "INVALID_WEBDAV_ACCOUNT", "Selected WebDAV account does not exist")
+		} else if errors.Is(err, database.ErrGDriveAccountNotFound) {
+			writeError(w, 400, "INVALID_GDRIVE_ACCOUNT", "Selected Google Drive account does not exist")
 		} else if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			writeError(w, 409, "LIBRARY_EXISTS", "This library root is already configured.")
 		} else {
 			s.writeDBError(w, r, err)
 		}
 		return
+	}
+	if cryptSecret != nil {
+		if err := s.store.UpdateLibraryCryptSecret(r.Context(), item.ID, *cryptSecret, false); err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
 	}
 	item, _ = s.store.Library(r.Context(), item.ID)
 	if item.WatchEnabled && item.Enabled {
@@ -547,16 +611,27 @@ func (s *Server) updateLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		Name              *string   `json:"name"`
-		Enabled           *bool     `json:"enabled"`
-		WatchEnabled      *bool     `json:"watchEnabled"`
-		OneShot           *bool     `json:"oneShot"`
-		OneshotsDirectory *string   `json:"oneshotsDirectory"`
-		CoverPolicy       *string   `json:"coverPolicy"`
-		MemberLibraryIDs  *[]string `json:"memberLibraryIds"`
+		Name              *string              `json:"name"`
+		Enabled           *bool                `json:"enabled"`
+		WatchEnabled      *bool                `json:"watchEnabled"`
+		OneShot           *bool                `json:"oneShot"`
+		OneshotsDirectory *string              `json:"oneshotsDirectory"`
+		CoverPolicy       *string              `json:"coverPolicy"`
+		MemberLibraryIDs  *[]string            `json:"memberLibraryIds"`
+		Crypt             *libraryCryptRequest `json:"crypt"`
 	}
 	if !decodeJSON(w, r, &request) {
 		return
+	}
+	var cryptSecret *database.LibraryCryptSecret
+	if request.Crypt != nil && item.EffectiveProvider() != database.ProviderUnion {
+		existingSec, _ := s.store.LibraryCryptSecret(ctx, item.ID)
+		sec, cErr := resolveLibraryCryptSecret(request.Crypt, &existingSec)
+		if cErr != nil {
+			writeError(w, 400, "INVALID_CRYPT_CONFIG", cErr.Error())
+			return
+		}
+		cryptSecret = &sec
 	}
 	var memberIDs []string
 	if request.MemberLibraryIDs != nil {
@@ -567,16 +642,16 @@ func (s *Server) updateLibrary(w http.ResponseWriter, r *http.Request) {
 		}
 		memberIDs = resolved
 	}
-	s.saveLibraryUpdateWithWatch(w, r, item, request.Name, request.Enabled, request.WatchEnabled, request.OneShot, request.OneshotsDirectory, request.CoverPolicy, memberIDs)
+	s.saveLibraryUpdateWithCrypt(w, r, item, request.Name, request.Enabled, request.WatchEnabled, request.OneShot, request.OneshotsDirectory, request.CoverPolicy, memberIDs, cryptSecret)
 }
 
 func (s *Server) saveLibraryUpdate(w http.ResponseWriter, r *http.Request, item database.Library,
 	name *string, enabled, oneShot *bool, directory, coverPolicy *string, memberIDs []string) {
-	s.saveLibraryUpdateWithWatch(w, r, item, name, enabled, nil, oneShot, directory, coverPolicy, memberIDs)
+	s.saveLibraryUpdateWithCrypt(w, r, item, name, enabled, nil, oneShot, directory, coverPolicy, memberIDs, nil)
 }
 
-func (s *Server) saveLibraryUpdateWithWatch(w http.ResponseWriter, r *http.Request, item database.Library,
-	name *string, enabled, watchEnabled, oneShot *bool, directory, coverPolicy *string, memberIDs []string) {
+func (s *Server) saveLibraryUpdateWithCrypt(w http.ResponseWriter, r *http.Request, item database.Library,
+	name *string, enabled, watchEnabled, oneShot *bool, directory, coverPolicy *string, memberIDs []string, cryptSecret *database.LibraryCryptSecret) {
 	ctx := r.Context()
 	isUnion := item.EffectiveProvider() == database.ProviderUnion
 	invalidCode := "INVALID_LIBRARY"
@@ -634,6 +709,14 @@ func (s *Server) saveLibraryUpdateWithWatch(w http.ResponseWriter, r *http.Reque
 				s.writeDBError(w, r, wErr)
 				return
 			}
+		}
+		if cryptSecret != nil && !isUnion {
+			if cErr := s.store.UpdateLibraryCryptSecret(ctx, updated.ID, *cryptSecret, true); cErr != nil {
+				s.writeDBError(w, r, cErr)
+				return
+			}
+		}
+		if (watchEnabled != nil || cryptSecret != nil) && !isUnion {
 			if refreshed, rErr := s.store.Library(ctx, updated.ID); rErr == nil {
 				updated = refreshed
 			}

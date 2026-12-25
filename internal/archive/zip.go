@@ -23,6 +23,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/gdrive"
 	"github.com/xJogger/fake-komga-115/internal/natsort"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
@@ -32,6 +33,7 @@ type ZIPService struct {
 	store         *database.Store
 	client        *oneonefive.Client
 	webdav        *webdav.Manager
+	gdrive        *gdrive.Manager
 	cache         *cache.Manager
 	logger        *slog.Logger
 	open          func(context.Context, database.Book) (ReaderAtCloser, int64, error)
@@ -221,13 +223,14 @@ func NewZIPServiceWithWebDAV(
 	cacheManager *cache.Manager,
 	logger *slog.Logger,
 ) *ZIPService {
-	return &ZIPService{
+	z := &ZIPService{
 		store: store, client: client, webdav: webdavManager, cache: cacheManager, logger: logger,
-		open: func(ctx context.Context, book database.Book) (ReaderAtCloser, int64, error) {
-			blockSize := store.Int64Setting(ctx, "range_block_size", 1<<20)
-			return openBookReaderAtWithSize(ctx, book, store, client, webdavManager, cacheManager, logger, blockSize)
-		},
 	}
+	z.open = func(ctx context.Context, book database.Book) (ReaderAtCloser, int64, error) {
+		blockSize := store.Int64Setting(ctx, "range_block_size", 1<<20)
+		return openBookReaderAtWithSize(ctx, book, store, client, webdavManager, z.gdrive, cacheManager, logger, blockSize)
+	}
+	return z
 }
 
 func (z *ZIPService) ListPages(ctx context.Context, book database.Book) ([]PageEntry, error) {

@@ -753,10 +753,11 @@
     return '';
   }
 
-  function providerLabel(p, webdavAccountName = '') {
+  function providerLabel(p, accountName = '') {
     switch ((p || '115').toLowerCase()) {
       case 'local': return '本地 / SMB';
-      case 'webdav': return webdavAccountName ? `WebDAV · ${webdavAccountName}` : 'WebDAV';
+      case 'webdav': return accountName ? `WebDAV · ${accountName}` : 'WebDAV';
+      case 'gdrive': return accountName ? `Google Drive · ${accountName}` : 'Google Drive';
       case 'union': return '联合库';
       default: return '115 网盘';
     }
@@ -770,7 +771,7 @@
   function librarySourceText(libraryID) {
     const lib = libraryByID(libraryID);
     if (!lib) return '';
-    return `${lib.name} · ${providerLabel(lib.providerType, lib.webdavAccountName)}`;
+    return `${lib.name} · ${providerLabel(lib.providerType, lib.webdavAccountName || lib.gdriveAccountName || '')}`;
   }
 
   async function ensureLibrariesLoaded() {

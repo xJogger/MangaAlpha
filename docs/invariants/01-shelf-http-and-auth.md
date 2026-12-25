@@ -5,9 +5,9 @@
 ## 1. 书架缓存与 `shelf_revision` 边界
 
 ### 1.1 只读 GET 端点严禁递增 `shelf_revision.catalog`
-- **契约红线**：书架、详情、缩略图、页图、Kobo 同步清单与管理员元数据导出端点（`/admin/api/metadata/export-duplicates-log`、`/admin/api/metadata/export-comicinfo-zip`）均属只读路径；任何内部懒写回（公开 Bangumi 封面落盘、缓存访问时间记录、Kobo 同步点提交）或只读统计/流式导出严禁修改受触发器监控的 `series_metadata`/`book_metadata` 列或递增 `shelf_revision.catalog`。
-- **易踩坑与破坏面**：冷封面拉取顺带 `UPDATE series_metadata` 或只读导出夹带写表会反复清空 `groupedShelfCache` 与 `shelf_cache` 并诱发后台 `WarmShelf` 雪崩，拖垮大库列表延迟。
-- **守卫单测**：`internal/httpserver/invariants_gate_test.go`、`internal/thumbnail/pillar1_test.go`、`internal/database/duplicates_export_test.go`、`internal/httpserver/metadata_tools_export_test.go`。
+- **契约红线**：书架、详情、缩略图、页图、Kobo 同步清单与管理员元数据导出端点（`/admin/api/metadata/export-duplicates-log`、`/admin/api/metadata/export-comicinfo-zip`）均属只读路径；任何内部懒写回（公开 Bangumi 封面落盘、缓存访问时间记录、Kobo 同步点提交、首次读页加密体积校准 `Store.CalibrateBookSize`）或只读统计/流式导出严禁修改受触发器监控的 `series_metadata`/`book_metadata`/`books` 列或递增 `shelf_revision.catalog`。
+- **易踩坑与破坏面**：冷封面拉取顺带 `UPDATE series_metadata` 或只读导出/体积校准夹带写受监控列会反复清空 `groupedShelfCache` 与 `shelf_cache` 并诱发后台 `WarmShelf` 雪崩，拖垮大库列表延迟。
+- **守卫单测**：`internal/httpserver/invariants_gate_test.go`、`internal/thumbnail/pillar1_test.go`、`internal/database/duplicates_export_test.go`、`internal/database/storage_gdrive_test.go`、`internal/httpserver/metadata_tools_export_test.go`。
 
 ### 1.2 元数据触发器列白名单严禁混入内部缓存路径或纯详情字段
 - **契约红线**：`shelfSeriesMetadataColumns` 与 `shelfBookMetadataColumns`（`internal/database/shelf_cache.go`）仅保留直接影响书架卡片排序、筛选、分组或 NSFW 可见性的列，排除 `bgm_cover_path`、`ext_cover_path` 与纯详情列；`fk115_shelf_series_update` 与 `fk115_shelf_books_update` 必用显式 `AFTER UPDATE OF ...`（`books` 追踪 `content_updated_at`/`sort_created_at`/`sort_modified_at`/`number_sort`/`number_sort_override`，排除 `short_id`/`seen_scan_id`/`size`/`updated_at`/`epub_*`；`series` 排除 `short_id`/`seen_scan_id`），保证回填 `short_id` 产生 `+0` `catalog` 与 `+0` `search_fts_dirty`。
@@ -57,9 +57,10 @@
 - **契约红线**：
   - 115（`internal/oneonefive/client.go` 独立池化 `Transport`、默认 `burst=1` 且 `api_rate_burst` 钳位 `[1, 20]` 限速，且 `SaveAndTest` 验通前严禁污染在线 `c.sdk`）、WebDAV、Bangumi、外部封面（`internal/extmeta/cover.go`）与扩展源同步（`internal/extmeta/manager_sync.go`）高频出站 `http.Transport` 按配置池化复用且 `MaxIdleConnsPerHost >= 16`；直连拨号（`internal/extmeta/ssrf.go`）启用 Happy Eyeballs 应对 IPv6 黑洞并排空关闭落败连接；Bangumi OAuth 刷新与 115 `downurl` 走 `singleflight` + 失败冷却期。
   - **父子超时预算防倒挂**：多级串行回退/探测链路（含 `internal/httpserver/admin.go` 管理端探测与自更新发现）各级子超时之和必须严格 `<` 外层父 `Context` 总预算，严禁前序阶段耗尽父 `ctx` 饿死末级兜底。
+  - **Google Drive 单一 `TokenStore` 与双通道限速**：`internal/gdrive` 全部 OAuth2 交换/刷新与 `files/{fileId}?alt=media` Range 请求须走 `internal/netguard` 客户端（通过 `oauth2.HTTPClient` 注入，禁 `http.DefaultClient`）；扫库与直读共享单账号 `TokenStore`（`singleflight` 强刷回写 SQLite）与 `DualChannelLimiter`（前台交互翻页高优插队、后台扫库/封面让位）。
   - Bangumi 追番 `UpdateConfig` 外部 Token 网络验权**必在全局互斥锁外执行**，经每用户 `userRefreshLock` 串行化防 `refresh_token` 双花；收藏状态同步仅单向晋升，**严禁将远端 `读过`/`搁置`/`抛弃` 降级回 `在读`**。
 - **易踩坑与破坏面**：临时新建 `http.Client`、放开 115 无界突发上限或验通前改写 `c.sdk` 会引发握手风暴、IPv6 黑洞卡死 20s、连接泄漏或风控；子超时倒挂会饿死兜底分支；锁内网络验权拖垮多用户并发，反向降级覆写站内终态。
-- **守卫单测**：`internal/extmeta/pillar2_test.go`、`internal/archive/pillar3_test.go`、`internal/bangumi/tracker_oauth_test.go`、`internal/bangumi/tracker_test.go`、`internal/webdav/client_test.go`、`internal/app/public_cover_test.go`。
+- **守卫单测**：`internal/extmeta/pillar2_test.go`、`internal/archive/pillar3_test.go`、`internal/bangumi/tracker_oauth_test.go`、`internal/bangumi/tracker_test.go`、`internal/webdav/client_test.go`、`internal/gdrive/gdrive_test.go`、`internal/httpserver/admin_gdrive_test.go`、`internal/app/public_cover_test.go`。
 
 ### 3.5 端口热切换、三步停机序、`sseHub` 锁外鉴权与独立停机超时预算
 - **契约红线**：

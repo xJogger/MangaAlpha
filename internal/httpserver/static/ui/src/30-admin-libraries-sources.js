@@ -288,9 +288,10 @@
     const reqSeq = ++sourcesRenderSeq;
     const renderRouteSeq = routeSeq;
     const uid = currentUserId();
-    const [acc115, webdavs, cd2WatchCfg, allLibs] = await Promise.all([
+    const [acc115, webdavs, gdrives, cd2WatchCfg, allLibs] = await Promise.all([
       api('/admin/api/account'),
       api('/admin/api/webdav-accounts'),
+      api('/admin/api/gdrive-accounts').catch(() => []),
       api('/admin/api/cd2-watch').catch(() => null),
       api('/admin/api/libraries').catch(() => []),
     ]);
@@ -357,6 +358,33 @@
                       <button type="button" class="btn btn-sm" data-wd-test="${esc(w.id)}">测试</button>
                       <button type="button" class="btn btn-sm" data-wd-edit='${esc(JSON.stringify(w))}'>编辑</button>
                       <button type="button" class="btn btn-sm" data-wd-del="${esc(w.id)}">删除</button>
+                    </div></td>
+                  </tr>`).join('')}
+              </tbody>
+            </table></div>`}
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <h3>Google Drive 账号列表（只读 OAuth / rclone Token JSON）</h3>
+          <button type="button" class="btn btn-primary btn-sm" id="gd-add-btn">+ 新增 Google Drive 账号</button>
+        </div>
+        ${(gdrives || []).length === 0
+          ? `<div class="empty-box">暂未添加 Google Drive 账号。支持自建 Google Cloud OAuth 网页授权或直接粘贴 <code>rclone authorize "drive"</code> Token JSON。</div>`
+          : `<div class="table-wrap"><table class="data-table">
+              <thead><tr><th>名称</th><th>接入模式</th><th>账号邮箱</th><th>授权状态</th><th>限速 (req/s)</th><th>操作</th></tr></thead>
+              <tbody>
+                ${(gdrives || []).map((g) => `
+                  <tr>
+                    <td><strong>${esc(g.name)}</strong>${g.teamDriveId ? `<div style="font-size:11.5px;color:var(--text-muted)">共享云盘：<code>${esc(g.teamDriveId)}</code></div>` : ''}</td>
+                    <td><span class="badge">${g.authMode === 'token_json' ? 'Token JSON' : '自建 OAuth'}</span></td>
+                    <td>${esc(g.email || '—')}</td>
+                    <td>${g.hasToken ? '<span class="badge badge-success">已授权</span>' : '<span class="badge badge-warn">待授权</span>'}${g.tokenExpiry ? `<div style="font-size:11.5px;color:var(--text-muted)">到期：${fmtTime(g.tokenExpiry)}</div>` : ''}</td>
+                    <td>${g.ratePerSecond || 8}</td>
+                    <td><div class="table-actions">
+                      <button type="button" class="btn btn-sm" data-gd-test="${esc(g.id)}">测试</button>
+                      <button type="button" class="btn btn-sm" data-gd-edit='${esc(JSON.stringify(g))}'>编辑</button>
+                      <button type="button" class="btn btn-sm" data-gd-del="${esc(g.id)}">删除</button>
                     </div></td>
                   </tr>`).join('')}
               </tbody>
@@ -432,6 +460,315 @@
         await refreshSources();
       };
     });
+
+    const gdAddBtn = document.getElementById('gd-add-btn');
+    if (gdAddBtn) gdAddBtn.onclick = () => openGDriveModal(null, () => refreshSources());
+    body.querySelectorAll('button[data-gd-test]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const res = await api('/admin/api/gdrive-accounts/test', { method: 'POST', body: { id: btn.getAttribute('data-gd-test') } });
+          toast(res && res.email ? `Google Drive 连接正常（${res.email}）` : 'Google Drive 连接测试通过');
+          if (res && res.email) void refreshSources();
+        } catch (err) { toast(err.message, 'error'); }
+      };
+    });
+    body.querySelectorAll('button[data-gd-edit]').forEach((btn) => {
+      btn.onclick = () => openGDriveModal(JSON.parse(btn.getAttribute('data-gd-edit')), () => refreshSources());
+    });
+    body.querySelectorAll('button[data-gd-del]').forEach((btn) => {
+      btn.onclick = async () => {
+        if (btn.disabled) return;
+        const confirmed = await confirmModal('确认删除该 Google Drive 账号？（若仍有书库使用该账号将拒绝删除）', {
+          title: '删除 Google Drive 账号',
+          confirmText: '确认删除',
+        });
+        if (!confirmed || !btn.isConnected || btn.disabled) return;
+        const origText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '删除中…';
+        try {
+          await api(`/admin/api/gdrive-accounts/${encodeURIComponent(btn.getAttribute('data-gd-del'))}`, { method: 'DELETE' });
+          toast('已删除 Google Drive 账号');
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = origText;
+          toast(err.message, 'error');
+          return;
+        }
+        if (!body.isConnected) return;
+        await refreshSources();
+      };
+    });
+  }
+
+  function openGDriveModal(existing, onSaved) {
+    const isEdit = Boolean(existing && existing.id);
+    const initialMode = (existing && existing.authMode === 'token_json') ? 'token_json' : 'oauth';
+    const callbackHint = `${window.location.origin}/admin/api/gdrive-accounts/oauth/callback`;
+    let cleanupMsgListener = null;
+    openModal({
+      title: isEdit ? `编辑 Google Drive 账号 · ${existing.name}` : '新增 Google Drive 账号',
+      maxWidth: '580px',
+      bodyHTML: `
+        <div class="grid-2">
+          <div class="field">
+            <label for="gd-name">账号备注名称</label>
+            <input type="text" id="gd-name" placeholder="例如：个人 Google Drive / 共享漫画盘" value="${esc(existing ? existing.name : '')}">
+          </div>
+          <div class="field">
+            <label for="gd-mode">授权接入模式</label>
+            <select id="gd-mode">
+              <option value="oauth"${initialMode === 'oauth' ? ' selected' : ''}>模式 A：自建 Google Cloud OAuth 网页授权</option>
+              <option value="token_json"${initialMode === 'token_json' ? ' selected' : ''}>模式 B：直接粘贴 rclone authorize Token JSON</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="gd-oauth-guide" class="field" style="${initialMode === 'oauth' ? '' : 'display:none'}">
+          <div class="field-hint">
+            仅申请最小只读权限 <code>drive.readonly</code>。请在 Google Cloud Console OAuth 客户端的「已获授权的重定向 URI」添加：
+            <br><code>${esc(callbackHint)}</code>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="gd-client-id">Client ID${initialMode === 'token_json' ? '（可选，填后支持自动续期）' : ''}</label>
+            <input type="text" id="gd-client-id" placeholder="xxx.apps.googleusercontent.com" value="${esc(existing ? (existing.clientId || '') : '')}">
+          </div>
+          <div class="field">
+            <label for="gd-client-secret">Client Secret${isEdit && existing.hasClientSecret ? '（已保存，留空保持不变）' : ''}</label>
+            <input type="password" id="gd-client-secret" placeholder="${isEdit && existing.hasClientSecret ? '留空不修改' : 'Google OAuth Client Secret'}">
+          </div>
+        </div>
+
+        <div id="gd-token-box" class="field" style="${initialMode === 'token_json' ? '' : 'display:none'}">
+          <label for="gd-token-json">rclone Token JSON${isEdit && existing.hasToken ? '（已保存，留空保持不变）' : ''}</label>
+          <textarea id="gd-token-json" rows="4" placeholder='直接粘贴 rclone authorize "drive" 输出的 {"access_token":...,"refresh_token":...,"expiry":...}'></textarea>
+          <div class="field-hint">凭据仅落库于 SQLite 单一 TokenStore，API 响应与诊断日志绝不回显明文 Token。</div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="gd-team-drive">共享云盘 ID (Shared Drive / Team Drive，可选)</label>
+            <input type="text" id="gd-team-drive" placeholder="留空表示“我的云端硬盘”" value="${esc(existing ? (existing.teamDriveId || '') : '')}">
+          </div>
+          <div class="field">
+            <label for="gd-rate">双通道限速上限 (req/s，默认 8)</label>
+            <input type="number" step="0.5" min="0.5" max="100" id="gd-rate" value="${existing && existing.ratePerSecond ? existing.ratePerSecond : 8}">
+            <div class="field-hint">前台翻页读取自动优先插队，后台扫库/封面自动让位。</div>
+          </div>
+        </div>
+      `,
+      footHTML: `
+        <button type="button" class="btn" id="gd-modal-oauth" style="${initialMode === 'oauth' ? '' : 'display:none'}">打开 Google 网页授权</button>
+        <button type="button" class="btn" id="gd-modal-test">测试连接</button>
+        <button type="button" class="btn btn-primary" id="gd-modal-save">保存</button>
+      `,
+      onMount: () => {
+        const modeSel = document.getElementById('gd-mode');
+        const oauthGuide = document.getElementById('gd-oauth-guide');
+        const tokenBox = document.getElementById('gd-token-box');
+        const oauthBtn = document.getElementById('gd-modal-oauth');
+        const syncMode = () => {
+          const isOAuth = modeSel.value === 'oauth';
+          if (oauthGuide) oauthGuide.style.display = isOAuth ? '' : 'none';
+          if (tokenBox) tokenBox.style.display = isOAuth ? 'none' : '';
+          if (oauthBtn) oauthBtn.style.display = isOAuth ? '' : 'none';
+        };
+        modeSel.onchange = syncMode;
+
+        const readPayload = () => ({
+          name: document.getElementById('gd-name').value.trim(),
+          authMode: modeSel.value,
+          clientId: document.getElementById('gd-client-id').value.trim(),
+          clientSecret: document.getElementById('gd-client-secret').value.trim(),
+          tokenJson: document.getElementById('gd-token-json').value.trim(),
+          teamDriveId: document.getElementById('gd-team-drive').value.trim(),
+          ratePerSecond: parseFloat(document.getElementById('gd-rate').value) || 8,
+        });
+
+        const onOAuthMessage = (ev) => {
+          if (ev.origin !== window.location.origin) return;
+          const data = ev.data;
+          if (!data || data.type !== 'mangaalpha-gdrive-oauth') return;
+          if (cleanupMsgListener) cleanupMsgListener();
+          if (data.ok) {
+            toast(data.message || 'Google Drive 授权成功');
+            closeModal();
+            if (onSaved) onSaved();
+          } else {
+            toast(data.message || 'Google Drive 授权失败', 'error');
+          }
+        };
+        window.addEventListener('message', onOAuthMessage);
+        cleanupMsgListener = () => {
+          window.removeEventListener('message', onOAuthMessage);
+          cleanupMsgListener = null;
+        };
+
+        if (oauthBtn) {
+          oauthBtn.onclick = async () => {
+            const p = readPayload();
+            try {
+              const res = await api('/admin/api/gdrive-accounts/oauth/start', {
+                method: 'POST',
+                body: {
+                  accountId: isEdit ? existing.id : '',
+                  name: p.name || 'Google Drive',
+                  clientId: p.clientId,
+                  clientSecret: p.clientSecret,
+                  teamDriveId: p.teamDriveId,
+                  ratePerSecond: p.ratePerSecond,
+                },
+              });
+              if (res && res.authorizeUrl) {
+                window.open(res.authorizeUrl, 'mangaalpha-gdrive-oauth', 'width=560,height=680');
+              }
+            } catch (err) { toast(err.message, 'error'); }
+          };
+        }
+
+        document.getElementById('gd-modal-test').onclick = async () => {
+          try {
+            const p = readPayload();
+            const body = {
+              id: isEdit ? existing.id : '',
+              clientId: p.clientId,
+              clientSecret: p.clientSecret,
+              tokenJson: p.tokenJson,
+              teamDriveId: p.teamDriveId,
+              ratePerSecond: p.ratePerSecond,
+            };
+            const res = await api('/admin/api/gdrive-accounts/test', { method: 'POST', body });
+            toast(res && res.email ? `Google Drive 连接正常（${res.email}）` : 'Google Drive 连接测试通过');
+          } catch (err) { toast(err.message, 'error'); }
+        };
+
+        document.getElementById('gd-modal-save').onclick = async () => {
+          const payload = readPayload();
+          try {
+            if (isEdit) {
+              await api(`/admin/api/gdrive-accounts/${encodeURIComponent(existing.id)}`, { method: 'PUT', body: payload });
+            } else {
+              await api('/admin/api/gdrive-accounts', { method: 'POST', body: payload });
+            }
+            if (cleanupMsgListener) cleanupMsgListener();
+            toast('Google Drive 账号已保存');
+            closeModal();
+            if (onSaved) onSaved();
+          } catch (err) { toast(err.message, 'error'); }
+        };
+      },
+    });
+  }
+
+  function renderLibraryCryptSectionHTML(prefix, existingLib = null) {
+    const enabled = Boolean(existingLib && existingLib.cryptEnabled);
+    const hasPw = Boolean(existingLib && existingLib.hasCryptPassword);
+    const hasPw2 = Boolean(existingLib && existingLib.hasCryptPassword2);
+    const fnEnc = (existingLib && existingLib.cryptFilenameEncryption) || 'standard';
+    const dirEnc = existingLib && existingLib.cryptEnabled ? Boolean(existingLib.cryptDirectoryNameEncryption) : true;
+    const fnEncoding = (existingLib && existingLib.cryptFilenameEncoding) || 'base32';
+    const suffix = (existingLib && existingLib.cryptEncryptedSuffix) || '.bin';
+    return `
+      <details id="${prefix}-crypt-details" style="margin-top:12px;border:1px solid var(--border);border-radius:var(--radius-sm,8px);padding:8px 10px">
+        <summary style="cursor:pointer;font-weight:600;font-size:13px">
+          透明解密（Rclone / OpenList Crypt，可选）${enabled ? ' <span class="badge badge-accent">已启用</span>' : ''}
+        </summary>
+        <div style="margin-top:10px">
+          <div class="field">
+            <label class="check-row">
+              <input type="checkbox" id="${prefix}-crypt-enabled"${enabled ? ' checked' : ''}>
+              <span>启用 Rclone / OpenList Crypt 透明只读解密（磁盘缓存仅存密文块，零明文落盘）</span>
+            </label>
+          </div>
+          <div id="${prefix}-crypt-fields" style="${enabled ? '' : 'display:none'}">
+            <div class="grid-2">
+              <div class="field">
+                <label for="${prefix}-crypt-pw">主密码 (password)${hasPw ? '（已保存，留空不变）' : ''}</label>
+                <input type="password" id="${prefix}-crypt-pw" placeholder="${hasPw ? '留空保持已存密码' : '输入明文、rclone obscure 或 ___Obfuscated___ 串'}">
+              </div>
+              <div class="field">
+                <label for="${prefix}-crypt-pw2">盐密码 (password2，可选)${hasPw2 ? '（已保存，留空不变）' : ''}</label>
+                <input type="password" id="${prefix}-crypt-pw2" placeholder="${hasPw2 ? '留空保持已存盐值' : '可选，与 rclone crypt 配置一致'}">
+              </div>
+            </div>
+            <div class="field">
+              <label class="check-row">
+                <input type="checkbox" id="${prefix}-crypt-obscured">
+                <span>上方输入的是已混淆密码（<code>rclone obscure</code> 密文；OpenList 导出的 <code>___Obfuscated___</code> 前缀会自动识别）</span>
+              </label>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="${prefix}-crypt-fn-enc">文件名加密模式 (filename_encryption)</label>
+                <select id="${prefix}-crypt-fn-enc">
+                  <option value="standard"${fnEnc === 'standard' ? ' selected' : ''}>standard（标准加密，默认）</option>
+                  <option value="obfuscate"${fnEnc === 'obfuscate' ? ' selected' : ''}>obfuscate（简单混淆）</option>
+                  <option value="off"${fnEnc === 'off' ? ' selected' : ''}>off（仅加密内容，不加密文件名）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="${prefix}-crypt-fn-encoding">文件名编码 (filename_encoding)</label>
+                <select id="${prefix}-crypt-fn-encoding">
+                  <option value="base32"${fnEncoding === 'base32' ? ' selected' : ''}>base32（原版 Rclone 默认）</option>
+                  <option value="base64"${fnEncoding === 'base64' ? ' selected' : ''}>base64（OpenList Crypt 默认）</option>
+                  <option value="base32768"${fnEncoding === 'base32768' ? ' selected' : ''}>base32768</option>
+                </select>
+                <div class="field-hint">注意：OpenList Crypt 默认使用 <code>base64</code>，原版 Rclone 默认使用 <code>base32</code>，选错将无法解密目录与文件名。</div>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label class="check-row">
+                  <input type="checkbox" id="${prefix}-crypt-dir-enc"${dirEnc ? ' checked' : ''}>
+                  <span>加密目录名 (directory_name_encryption)</span>
+                </label>
+              </div>
+              <div class="field" id="${prefix}-crypt-suffix-wrap" style="${fnEnc === 'off' ? '' : 'display:none'}">
+                <label for="${prefix}-crypt-suffix">密文后缀 (suffix)</label>
+                <input type="text" id="${prefix}-crypt-suffix" value="${esc(suffix)}" placeholder=".bin">
+              </div>
+            </div>
+          </div>
+        </div>
+      </details>
+    `;
+  }
+
+  function bindLibraryCryptSection(prefix, existingLib = null) {
+    const enabledEl = document.getElementById(`${prefix}-crypt-enabled`);
+    const fieldsEl = document.getElementById(`${prefix}-crypt-fields`);
+    const fnEncEl = document.getElementById(`${prefix}-crypt-fn-enc`);
+    const suffixWrap = document.getElementById(`${prefix}-crypt-suffix-wrap`);
+    if (enabledEl && fieldsEl) {
+      enabledEl.onchange = () => {
+        fieldsEl.style.display = enabledEl.checked ? '' : 'none';
+      };
+    }
+    if (fnEncEl && suffixWrap) {
+      fnEncEl.onchange = () => {
+        suffixWrap.style.display = fnEncEl.value === 'off' ? '' : 'none';
+      };
+    }
+    return {
+      read() {
+        const isEnabled = Boolean(enabledEl && enabledEl.checked);
+        const hadEnabled = Boolean(existingLib && existingLib.cryptEnabled);
+        if (!isEnabled && !hadEnabled) return null;
+        return {
+          enabled: isEnabled,
+          password: document.getElementById(`${prefix}-crypt-pw`)?.value || '',
+          password2: document.getElementById(`${prefix}-crypt-pw2`)?.value || '',
+          passwordsObscured: Boolean(document.getElementById(`${prefix}-crypt-obscured`)?.checked),
+          filenameEncryption: document.getElementById(`${prefix}-crypt-fn-enc`)?.value || 'standard',
+          directoryNameEncryption: Boolean(document.getElementById(`${prefix}-crypt-dir-enc`)?.checked),
+          filenameEncoding: document.getElementById(`${prefix}-crypt-fn-encoding`)?.value || 'base32',
+          encryptedSuffix: (document.getElementById(`${prefix}-crypt-suffix`)?.value || '.bin').trim() || '.bin',
+        };
+      },
+    };
   }
 
   function openWebDAVModal(existing, onSaved) {
@@ -519,9 +856,10 @@
     const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
     const reqSeq = (state.adminLibrariesReqSeq = (state.adminLibrariesReqSeq || 0) + 1);
     const uid = state.auth?.userId || '';
-    const [libs, webdavs, schedRes, extOverview, sweepPrefRes] = await Promise.all([
+    const [libs, webdavs, gdrives, schedRes, extOverview, sweepPrefRes] = await Promise.all([
       api('/admin/api/libraries'),
       api('/admin/api/webdav-accounts'),
+      api('/admin/api/gdrive-accounts').catch(() => []),
       api('/admin/api/schedules').catch(() => ({ timezone: '', schedules: {} })),
       api('/admin/api/metadata/overview').catch((err) => err && err.status === 404
         ? api('/admin/api/ext-meta/overview').catch(() => ({}))
@@ -639,7 +977,8 @@
               <label class="lib-select-label"><input type="checkbox" data-lib-select="${id}" aria-label="选择书库 ${name}" ${l.enabled ? '' : 'disabled'}></label>
               ${nested ? `<span class="badge badge-accent">#${layerRank + 1}</span>` : ''}
               <strong style="font-size:${nested ? '14.5px' : '15.5px'};overflow-wrap:anywhere">${esc(l.name)}</strong>
-              <span class="badge ${isUnion ? 'badge-accent' : ''}">${esc(providerLabel(l.providerType, l.webdavAccountName))}</span>
+              <span class="badge ${isUnion ? 'badge-accent' : ''}">${esc(providerLabel(l.providerType, l.webdavAccountName || l.gdriveAccountName || ''))}</span>
+              ${l.cryptEnabled ? '<span class="badge badge-accent" title="Rclone / OpenList Crypt 透明只读解密">🔒 Crypt</span>' : ''}
               ${l.coverPolicy === 'local_first' ? '<span class="badge">本地封面优先</span>' : (l.coverPolicy === 'metadata_first' ? '<span class="badge">元数据封面优先</span>' : '')}
               ${renderWatchBadgeHTML(l)}
               ${oneshotBadges(l)}
@@ -649,7 +988,7 @@
             </div>
             <div style="font-size:12px;color:var(--text-muted);margin-top:6px;overflow-wrap:anywhere;word-break:break-word">
               ${isUnion
-                ? `叠加层级：${(l.unionLayers || []).map((ly, idx) => `#${idx + 1} ${esc(ly.memberLibraryName)} (${esc(providerLabel(ly.providerType, ly.webdavAccountName))})`).join(' → ') || '无'}`
+                ? `叠加层级：${(l.unionLayers || []).map((ly, idx) => `#${idx + 1} ${esc(ly.memberLibraryName)} (${esc(providerLabel(ly.providerType, ly.webdavAccountName || ly.gdriveAccountName || ''))})`).join(' → ') || '无'}`
                 : `定位标识：<code>${esc(l.providerType === '115' ? `CID:${l.rootCid}` : l.rootPath || l.rootCid)}</code>`}
               · ${Number(l.seriesCount || 0).toLocaleString()} 系列 · ${Number(l.bookCount ?? l.booksCount ?? 0).toLocaleString()} 册 · ${fmtBytes(l.comicBytes)}
             </div>
@@ -781,6 +1120,7 @@
                 <option value="115">115 网盘目录</option>
                 <option value="local">服务器本地 / SMB 挂载目录</option>
                 <option value="webdav">WebDAV 远程目录（CloudDrive2 / OpenList / NAS）</option>
+                <option value="gdrive">Google Drive 云盘目录（读写分离）</option>
                 <option value="union">联合库（多物理库按优先级分层叠加）</option>
               </select>
             </div>
@@ -829,6 +1169,25 @@
             </div>
           </div>
 
+          <div id="nl-gdrive-box" style="display:none">
+            <div class="grid-2">
+              <div class="field">
+                <label for="nl-gd-account">选择 Google Drive 账号</label>
+                <select id="nl-gd-account">
+                  ${(gdrives || []).map((g) => `<option value="${esc(g.id)}">${esc(g.name)}${g.email ? ` (${esc(g.email)})` : ''}</option>`).join('') || '<option value="">请先在「存储源」中添加 Google Drive 账号</option>'}
+                </select>
+              </div>
+              <div class="field">
+                <div class="field-label-row">
+                  <label for="nl-gd-path">Google Drive 根目录路径</label>
+                  <button type="button" class="btn btn-sm" id="nl-browse-gd">浏览云盘目录</button>
+                </div>
+                <input type="text" id="nl-gd-path" value="/" placeholder="/Comics">
+                <input type="hidden" id="nl-gd-folder-id" value="">
+              </div>
+            </div>
+          </div>
+
           <div id="nl-union-box" style="display:none;margin-bottom:12px">
             <div class="field" style="margin-bottom:6px">
               <label>选择要纳入的物理书库并调整层优先级（#1 优先级最高，同名文件上层覆盖下层，读取失败自动回退下层）</label>
@@ -867,6 +1226,7 @@
             <input type="checkbox" id="nl-oneshot">
             <span>单本漫画库（One-Shots 模式：每个压缩包独立成为一部作品）</span>
           </label>
+          <div id="nl-crypt-wrap">${renderLibraryCryptSectionHTML('nl', null)}</div>
         `,
         footHTML: `<button type="button" class="btn btn-primary" id="nl-create-btn">创建书库</button>`,
         onMount: () => {
@@ -899,13 +1259,17 @@
             localPath.onchange = () => nlWatchCtl.trigger(true);
           }
           const provSel = document.getElementById('nl-provider');
+          const nlCryptCtl = bindLibraryCryptSection('nl', null);
           provSel.onchange = () => {
             const v = provSel.value;
             document.getElementById('nl-115-box').style.display = v === '115' ? '' : 'none';
             document.getElementById('nl-local-box').style.display = v === 'local' ? '' : 'none';
             document.getElementById('nl-webdav-box').style.display = v === 'webdav' ? '' : 'none';
+            document.getElementById('nl-gdrive-box').style.display = v === 'gdrive' ? '' : 'none';
             document.getElementById('nl-union-box').style.display = v === 'union' ? '' : 'none';
             document.getElementById('nl-oneshot-wrap').style.display = v === 'union' ? 'none' : '';
+            const cryptWrap = document.getElementById('nl-crypt-wrap');
+            if (cryptWrap) cryptWrap.style.display = v === 'union' ? 'none' : '';
             const oneshotsDirWrap = document.getElementById('nl-oneshots-dir-wrap');
             if (oneshotsDirWrap) oneshotsDirWrap.style.display = v === 'union' ? 'none' : '';
             const nlCoverHint = document.getElementById('nl-cover-policy-hint');
@@ -962,6 +1326,21 @@
             if (!acc) { toast('请先选择 WebDAV 账号', 'error'); return; }
             browseWebDAVDrawer(acc, document.getElementById('nl-wd-path').value.trim() || '/');
           };
+          const browseGDriveBtn = document.getElementById('nl-browse-gd');
+          if (browseGDriveBtn) {
+            browseGDriveBtn.onclick = () => {
+              const acc = document.getElementById('nl-gd-account').value;
+              if (!acc) { toast('请先选择 Google Drive 账号', 'error'); return; }
+              browseGDriveDrawer(acc, 'root', [{ id: 'root', name: 'Google Drive 根目录' }]);
+            };
+          }
+          const nlGdPathInput = document.getElementById('nl-gd-path');
+          if (nlGdPathInput) {
+            nlGdPathInput.oninput = () => {
+              const fid = document.getElementById('nl-gd-folder-id');
+              if (fid) fid.value = '';
+            };
+          }
 
           const createBtn = document.getElementById('nl-create-btn');
           createBtn.onclick = async (ev) => {
@@ -999,9 +1378,18 @@
               } else if (providerType === 'webdav') {
                 payload.webdavAccountId = document.getElementById('nl-wd-account').value;
                 payload.rootPath = document.getElementById('nl-wd-path').value.trim() || '/';
+              } else if (providerType === 'gdrive') {
+                payload.gdriveAccountId = document.getElementById('nl-gd-account').value;
+                payload.rootPath = document.getElementById('nl-gd-path').value.trim() || '/';
+                const gdFolderId = (document.getElementById('nl-gd-folder-id')?.value || '').trim();
+                if (gdFolderId) payload.rootFolderId = gdFolderId;
               } else if (providerType === 'union') {
                 Object.assign(payload, oneshotRule(libByID.get(newUnionSelected[0])));
                 payload.memberLibraryIds = newUnionSelected;
+              }
+              if (providerType !== 'union') {
+                const cryptCfg = nlCryptCtl.read();
+                if (cryptCfg) payload.crypt = cryptCfg;
               }
               const res = await api('/admin/api/libraries', { method: 'POST', body: payload });
               state.libraries = [];
@@ -2040,6 +2428,7 @@
             : '留空跟随系统默认封面优先级；本地优先时未提取第 1 页仍自动用外源封面兜底。')}
           ${oneshotFields('el', l)}
           ${l.providerType === 'local' && typeof renderLocalWatchFieldHTML === 'function' ? renderLocalWatchFieldHTML('el', Boolean(l.watchEnabled)) : ''}
+          ${renderLibraryCryptSectionHTML('el', l)}
           ${isTopStandalone ? `<section class="modal-form-section" id="el-sweep-pref-section">
             <h4>手动扫库默认选项</h4>
             <div class="field"><label class="check-row"><input type="checkbox" id="el-sweep-remember" ${savedPref.remembered ? 'checked' : ''}><span>记住扫库选择（点击「扫库」直接运行，不再弹窗）</span></label></div>
@@ -2057,6 +2446,7 @@
           const elWatchCtl = l.providerType === 'local' && typeof bindLocalWatchField === 'function'
             ? bindLocalWatchField({ prefix: 'el', getPath: () => l.rootPath || '', initialChecked: Boolean(l.watchEnabled), immediate: true })
             : null;
+          const elCryptCtl = bindLibraryCryptSection('el', l);
           const sweepCoverCtl = isTopStandalone ? bindSweepCoverFields('el-sweep') : null;
           const readEditSweep = () => {
             const cov = sweepCoverCtl ? sweepCoverCtl.read() : { extractLocalCover: false, extractRemoteCover: false, remoteCoverLimit: 5 };
@@ -2089,6 +2479,7 @@
               const nextEnabled = !document.getElementById('el-hidden').checked;
               const nextCoverPolicy = normalizeCoverPolicy(document.getElementById('el-cover-policy')?.value);
               const coverPolicyChanged = nextCoverPolicy !== origCoverPolicy;
+              const cryptCfg = elCryptCtl.read();
               const res = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}`, {
                 method: 'PUT',
                 body: {
@@ -2096,6 +2487,7 @@
                   enabled: nextEnabled,
                   ...(coverPolicyChanged ? { coverPolicy: nextCoverPolicy } : {}),
                   ...(watchPatch !== undefined ? { watchEnabled: watchPatch } : {}),
+                  ...(cryptCfg ? { crypt: cryptCfg } : {}),
                   ...(!l.unionParentId ? getRule() : {}),
                 },
               });
@@ -2473,6 +2865,71 @@
           document.getElementById('nl-wd-path').value = btn.getAttribute('data-bwd-pick');
           const nameInput = document.getElementById('nl-name');
           if (!nameInput.value.trim()) nameInput.value = btn.getAttribute('data-bwd-name');
+          drawer.style.display = 'none';
+        };
+      });
+    } catch (err) {
+      if (reqSeq !== drawer._browseSeq || drawer.isConnected === false) return;
+      drawer.innerHTML = `<div class="folder-browser" style="color:var(--danger);padding:10px">${esc(err.message)}</div>`;
+    }
+  }
+
+  async function browseGDriveDrawer(accountID, parentID, crumbs) {
+    const drawer = document.getElementById('nl-browser-drawer');
+    if (!drawer) return;
+    const reqSeq = (drawer._browseSeq = (Number(drawer._browseSeq) || 0) + 1);
+    drawer.style.display = '';
+    drawer.innerHTML = `<div class="folder-browser">正在读取 Google Drive 目录…</div>`;
+    try {
+      const res = await api(`/admin/api/gdrive-accounts/${encodeURIComponent(accountID)}/folders?parentId=${encodeURIComponent(parentID)}`);
+      if (reqSeq !== drawer._browseSeq || drawer.isConnected === false) return;
+      const curPath = crumbs.length <= 1 ? '/' : '/' + crumbs.slice(1).map((c) => c.name).join('/');
+      const folders = Array.isArray(res.folders) ? res.folders : [];
+      drawer.innerHTML = `
+        <div class="folder-browser">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;padding:4px 8px;border-bottom:1px solid var(--border);gap:6px 8px">
+            <code style="font-size:12px;word-break:break-all;min-width:0">${esc(curPath)}</code>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${crumbs.length > 1 ? `<button type="button" class="btn btn-sm" id="bgd-up">上级目录</button>` : ''}
+              <button type="button" class="btn btn-sm btn-primary" id="bgd-pick-cur">选用当前目录</button>
+            </div>
+          </div>
+          ${folders.map((f) => `
+            <div class="folder-item">
+              <span data-bgd-open="${esc(f.id)}" data-bgd-name="${esc(f.name)}" style="flex:1">📁 ${esc(f.name)}</span>
+              <button type="button" class="btn btn-sm" data-bgd-pick="${esc(f.id)}" data-bgd-name="${esc(f.name)}">选用</button>
+            </div>`).join('') || `<div style="padding:12px;color:var(--text-muted)">无子目录</div>`}
+        </div>`;
+      const up = document.getElementById('bgd-up');
+      if (up && crumbs.length > 1) {
+        up.onclick = () => {
+          const prev = crumbs.slice(0, -1);
+          browseGDriveDrawer(accountID, prev[prev.length - 1].id, prev);
+        };
+      }
+      document.getElementById('bgd-pick-cur').onclick = () => {
+        document.getElementById('nl-gd-path').value = curPath;
+        const fid = document.getElementById('nl-gd-folder-id');
+        if (fid) fid.value = parentID === 'root' ? '' : parentID;
+        drawer.style.display = 'none';
+      };
+      drawer.querySelectorAll('[data-bgd-open]').forEach((el) => {
+        el.onclick = () => {
+          const fid = el.getAttribute('data-bgd-open');
+          const fname = el.getAttribute('data-bgd-name');
+          browseGDriveDrawer(accountID, fid, crumbs.concat([{ id: fid, name: fname }]));
+        };
+      });
+      drawer.querySelectorAll('[data-bgd-pick]').forEach((btn) => {
+        btn.onclick = () => {
+          const fid = btn.getAttribute('data-bgd-pick');
+          const fname = btn.getAttribute('data-bgd-name');
+          const nextPath = curPath === '/' ? `/${fname}` : `${curPath}/${fname}`;
+          document.getElementById('nl-gd-path').value = nextPath;
+          const fidEl = document.getElementById('nl-gd-folder-id');
+          if (fidEl) fidEl.value = fid;
+          const nameInput = document.getElementById('nl-name');
+          if (!nameInput.value.trim()) nameInput.value = fname;
           drawer.style.display = 'none';
         };
       });

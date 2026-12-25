@@ -154,6 +154,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			isStaticReaderAssetPath(p) ||
 			isPublicUserscriptPath(p, r.Method) ||
 			isBangumiOAuthCallbackPath(p, r.Method) ||
+			isGDriveOAuthCallbackPath(p, r.Method) ||
 			isPublicAgentDiscoveryPath(p, r.Method) ||
 			(p == "/api/v1/client-settings/global/list" && r.Method == http.MethodGet) ||
 			(p == "/api/v1/oauth2/providers" && r.Method == http.MethodGet) {

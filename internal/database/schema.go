@@ -131,6 +131,20 @@ CREATE TABLE IF NOT EXISTS webdav_accounts (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS gdrive_accounts (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  auth_mode TEXT NOT NULL DEFAULT 'oauth',
+  email TEXT NOT NULL DEFAULT '',
+  client_id TEXT NOT NULL DEFAULT '',
+  client_secret TEXT NOT NULL DEFAULT '',
+  token_json TEXT NOT NULL DEFAULT '',
+  team_drive_id TEXT NOT NULL DEFAULT '',
+  rate_per_second REAL NOT NULL DEFAULT 8,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS libraries (
   id TEXT PRIMARY KEY,
   short_id TEXT NOT NULL DEFAULT '',
@@ -138,7 +152,15 @@ CREATE TABLE IF NOT EXISTS libraries (
   provider_type TEXT NOT NULL DEFAULT '115',
   root_cid TEXT NOT NULL UNIQUE,
   webdav_account_id TEXT NOT NULL DEFAULT '',
+  gdrive_account_id TEXT NOT NULL DEFAULT '',
   root_path TEXT NOT NULL DEFAULT '',
+  crypt_enabled INTEGER NOT NULL DEFAULT 0,
+  crypt_password TEXT NOT NULL DEFAULT '',
+  crypt_password2 TEXT NOT NULL DEFAULT '',
+  crypt_filename_encryption TEXT NOT NULL DEFAULT 'standard',
+  crypt_directory_name_encryption INTEGER NOT NULL DEFAULT 1,
+  crypt_filename_encoding TEXT NOT NULL DEFAULT 'base32',
+  crypt_encrypted_suffix TEXT NOT NULL DEFAULT '.bin',
   enabled INTEGER NOT NULL DEFAULT 1,
   one_shot INTEGER NOT NULL DEFAULT 0,
   oneshots_directory TEXT NOT NULL DEFAULT '',
@@ -223,6 +245,9 @@ CREATE TABLE IF NOT EXISTS books (
   epub_layout TEXT NOT NULL DEFAULT '',
   epub_layout_version TEXT NOT NULL DEFAULT '',
   reading_dir_hint TEXT NOT NULL DEFAULT '',
+  raw_size INTEGER NOT NULL DEFAULT 0,
+  need_size_calibration INTEGER NOT NULL DEFAULT 0,
+  resource_key TEXT NOT NULL DEFAULT '',
   UNIQUE(library_id, file_id),
   FOREIGN KEY(series_id) REFERENCES series(id) ON DELETE CASCADE,
   FOREIGN KEY(library_id) REFERENCES libraries(id) ON DELETE CASCADE
@@ -264,6 +289,9 @@ CREATE TABLE IF NOT EXISTS scan_books_staging (
   file_created_at TEXT,
   file_modified_at TEXT,
   number_sort REAL NOT NULL,
+  raw_size INTEGER NOT NULL DEFAULT 0,
+  need_size_calibration INTEGER NOT NULL DEFAULT 0,
+  resource_key TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   PRIMARY KEY(run_id, id),

@@ -942,11 +942,17 @@ test('release.yml, docker.yml, and test.yml remain completely decoupled from per
 
 test('android-package.yml and extended-verify.yml lock GOMOBILE_VERSION and wrap go install/get/mod download in 3-attempt exponential-backoff retry with GODEBUG=http2client=0', () => {
   const goMod = readRepoFile('go.mod');
-  assert.equal(
-    /golang\.org\/x\/mobile\b/.test(goMod),
-    false,
-    'main go.mod must not require golang.org/x/mobile directly'
-  );
+  const mobileLines = goMod
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /^(?:require\s+)?golang\.org\/x\/mobile\s+/.test(line));
+  for (const line of mobileLines) {
+    assert.match(
+      line,
+      /\/\/\s*indirect\b/,
+      `main go.mod must not require golang.org/x/mobile directly: ${line}`
+    );
+  }
 
   const workflowPaths = [
     '.github/workflows/android-package.yml',
@@ -967,6 +973,15 @@ test('android-package.yml and extended-verify.yml lock GOMOBILE_VERSION and wrap
       `${wfPath} GOMOBILE_VERSION must be pinned to a concrete version, got ${gomobileVersion}`
     );
     pinnedVersions.add(gomobileVersion);
+    for (const line of mobileLines) {
+      const m = line.match(/golang\.org\/x\/mobile\s+(\S+)/);
+      assert.ok(m, `unable to parse golang.org/x/mobile version from: ${line}`);
+      assert.equal(
+        m[1],
+        gomobileVersion,
+        `indirect golang.org/x/mobile (${m[1]}) in go.mod must strictly match ${wfPath} GOMOBILE_VERSION (${gomobileVersion})`
+      );
+    }
 
     // 2. Bind Go runtime step must define go_retry with 3 attempts, exponential backoff,
     //    GODEBUG=http2client=0 on retries, and wrap go install / go get / go mod download.

@@ -708,12 +708,13 @@ func (s *Store) UnionBookSourceBooks(ctx context.Context, unionBookID string) ([
 	rows, err := s.db.QueryContext(ctx, `
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,coalesce(z.page_count,0),
- b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,
- ubs.priority,l.short_id,l.name,l.provider_type,coalesce(w.name,''),ubs.source_size
+ b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,b.raw_size,b.need_size_calibration,b.resource_key,
+ ubs.priority,l.short_id,l.name,l.provider_type,coalesce(w.name,''),coalesce(g.name,''),ubs.source_size
 FROM union_book_sources ubs
 JOIN books b ON b.id=ubs.source_book_id
 JOIN libraries l ON l.id=ubs.source_library_id
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
+LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE ubs.union_book_id=?
   AND l.enabled=1
@@ -736,8 +737,8 @@ ORDER BY ubs.priority ASC`, unionBookID)
 			&b.ID, &b.ShortID, &b.SeriesID, &b.LibraryID, &b.FileID, &b.ParentCID,
 			&b.Name, &b.Size, &b.PickCode, &b.SHA1, &fileCreated, &fileModified,
 			&b.NumberSort, &created, &updated, &b.PageCount,
-			&b.EPUBModeOverride, &b.EPUBLayout, &b.EPUBLayoutVersion, &b.ReadingDirHint,
-			&src.Priority, &src.SourceLibraryShortID, &src.SourceLibraryName, &src.ProviderType, &src.WebDAVAccountName, &src.SourceSize,
+			&b.EPUBModeOverride, &b.EPUBLayout, &b.EPUBLayoutVersion, &b.ReadingDirHint, &b.RawSize, &b.NeedSizeCalibration, &b.ResourceKey,
+			&src.Priority, &src.SourceLibraryShortID, &src.SourceLibraryName, &src.ProviderType, &src.WebDAVAccountName, &src.GDriveAccountName, &src.SourceSize,
 		); err != nil {
 			return nil, nil, err
 		}
@@ -790,15 +791,16 @@ func (s *Store) UnionSeriesSourceDetails(
 		var err error
 		seriesSources, err = listMetadataRows(ctx, s.db, `
 SELECT uss.union_series_id,uss.priority,uss.source_series_id,uss.source_library_id,l.short_id,
- l.name,l.provider_type,coalesce(w.name,'')
+ l.name,l.provider_type,coalesce(w.name,''),coalesce(g.name,'')
 FROM union_series_sources uss
 JOIN libraries l ON l.id=uss.source_library_id AND l.enabled=1
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
+LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 WHERE uss.union_series_id=?
 ORDER BY uss.priority ASC`, unionSeriesID, func(rows *sql.Rows) (UnionSeriesSource, error) {
 			var item UnionSeriesSource
 			err := rows.Scan(&item.UnionSeriesID, &item.Priority, &item.SourceSeriesID, &item.SourceLibraryID, &item.SourceLibraryShortID,
-				&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName)
+				&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.GDriveAccountName)
 			item.ProviderType = (Library{ProviderType: item.ProviderType}).EffectiveProvider()
 			return item, err
 		})
@@ -857,10 +859,11 @@ ORDER BY uss.priority ASC`, unionSeriesID, func(rows *sql.Rows) (UnionSeriesSour
 		if err := func() error {
 			rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT ubs.union_book_id,ubs.priority,ubs.source_book_id,ubs.source_library_id,l.short_id,
- l.name,l.provider_type,coalesce(w.name,''),ubs.source_size
+ l.name,l.provider_type,coalesce(w.name,''),coalesce(g.name,''),ubs.source_size
 FROM union_book_sources ubs
 JOIN libraries l ON l.id=ubs.source_library_id AND l.enabled=1
 LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
+LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 WHERE ubs.union_book_id IN (?...)
 ORDER BY ubs.union_book_id ASC, ubs.priority ASC`, len(chunk)), args...)
 			if err != nil {
@@ -871,7 +874,7 @@ ORDER BY ubs.union_book_id ASC, ubs.priority ASC`, len(chunk)), args...)
 			for rows.Next() {
 				var item UnionBookSource
 				if err := rows.Scan(&item.UnionBookID, &item.Priority, &item.SourceBookID, &item.SourceLibraryID, &item.SourceLibraryShortID,
-					&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.SourceSize); err != nil {
+					&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.GDriveAccountName, &item.SourceSize); err != nil {
 					return err
 				}
 				item.ProviderType = (Library{ProviderType: item.ProviderType}).EffectiveProvider()

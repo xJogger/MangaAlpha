@@ -1471,6 +1471,8 @@ func (c *Coordinator) resolvePathForLibrary(ctx context.Context, lib database.Li
 		return resolveLocalPathForLibrary(lib, rawPath)
 	case database.ProviderWebDAV:
 		return resolveWebDAVPathForLibrary(lib, rawPath)
+	case database.ProviderGDrive:
+		return targetSpec{}, "", errors.New("incremental path ingest is not supported for Google Drive libraries; trigger a library scan instead")
 	default:
 		return c.resolve115PathForLibrary(ctx, lib, rawPath)
 	}

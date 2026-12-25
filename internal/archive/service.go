@@ -18,6 +18,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/gdrive"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 	"golang.org/x/sync/singleflight"
@@ -57,6 +58,7 @@ type PageData struct {
 type Service struct {
 	store          *database.Store
 	logger         *slog.Logger
+	gdrive         *gdrive.Manager
 	zip            *ZIPService
 	rar            *RARService
 	pdf            *pdfService
@@ -97,14 +99,14 @@ func NewServiceWithWebDAV(
 	service.pdf = &pdfService{
 		store: store, cache: cacheManager, renderer: newPDFRenderer(),
 		open: func(ctx context.Context, book database.Book) (ReaderAtCloser, int64, error) {
-			return openPDFBook(ctx, book, store, client, webdavManager, cacheManager, logger)
+			return openPDFBook(ctx, book, store, client, webdavManager, service.gdrive, cacheManager, logger)
 		},
 	}
 	service.epub = &epubService{
 		store: store, cache: cacheManager, logger: logger,
 		open: func(ctx context.Context, book database.Book) (ReaderAtCloser, int64, error) {
 			blockSize := store.Int64Setting(ctx, "range_block_size", 1<<20)
-			return openBookReaderAtWithSize(ctx, book, store, client, webdavManager, cacheManager, logger, blockSize)
+			return openBookReaderAtWithSize(ctx, book, store, client, webdavManager, service.gdrive, cacheManager, logger, blockSize)
 		},
 	}
 	service.pagePrefetch = newPagePrefetcher(func(ctx context.Context, book database.Book, page int) (PageData, error) {
@@ -119,6 +121,20 @@ func NewServiceWithWebDAV(
 		service.startComicInfoCache()
 	}
 	return service
+}
+
+// WithGDrive attaches a shared lazy Google Drive manager to all archive readers (ZIP/RAR/PDF/EPUB).
+func (s *Service) WithGDrive(mgr *gdrive.Manager) *Service {
+	if s != nil && mgr != nil {
+		s.gdrive = mgr
+		if s.zip != nil {
+			s.zip.gdrive = mgr
+		}
+		if s.rar != nil {
+			s.rar.gdrive = mgr
+		}
+	}
+	return s
 }
 
 type localReplicaOnlyKey struct{}
@@ -226,7 +242,7 @@ func (s *Service) OpenBookStream(ctx context.Context, book database.Book) (io.Re
 	var lastErr error
 	for idx, cand := range candidates {
 		readerAt, size, err := openBookReaderAtWithSize(
-			ctx, cand, s.store, s.zip.client, s.zip.webdav, s.zip.cache, s.logger, blockSize,
+			ctx, cand, s.store, s.zip.client, s.zip.webdav, s.gdrive, s.zip.cache, s.logger, blockSize,
 		)
 		if err == nil {
 			modTime := cand.UpdatedAt
@@ -278,7 +294,7 @@ func (s *Service) cachedArchiveFormat(ctx context.Context, book database.Book) s
 
 func (s *Service) detectMagicFormat(ctx context.Context, book database.Book) string {
 	readerAt, actualSize, err := openBookReaderAtWithSize(
-		ctx, book, s.store, s.zip.client, s.zip.webdav, s.zip.cache, s.logger, 64<<10,
+		ctx, book, s.store, s.zip.client, s.zip.webdav, s.gdrive, s.zip.cache, s.logger, 64<<10,
 	)
 	if err != nil || actualSize < 4 {
 		if readerAt != nil {

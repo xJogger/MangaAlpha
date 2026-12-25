@@ -7,12 +7,13 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/gdrive"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
 func openPDFBook(ctx context.Context, book database.Book, store *database.Store, client *oneonefive.Client,
-	webDAV *webdav.Manager, cacheManager *cache.Manager, logger *slog.Logger,
+	webDAV *webdav.Manager, gdriveMgr *gdrive.Manager, cacheManager *cache.Manager, logger *slog.Logger,
 ) (ReaderAtCloser, int64, error) {
 	// Small metadata reads should not pull megabytes of an adjacent image.
 	blockSize := store.Int64Setting(ctx, "range_block_size", 1<<20)
@@ -20,11 +21,11 @@ func openPDFBook(ctx context.Context, book database.Book, store *database.Store,
 		blockSize = 1 << 20
 	}
 	blockSize = min(blockSize, 256<<10)
-	reader, size, err := openBookReaderAtWithSize(ctx, book, store, client, webDAV, cacheManager, logger, blockSize)
+	reader, size, err := openBookReaderAtWithSize(ctx, book, store, client, webDAV, gdriveMgr, cacheManager, logger, blockSize)
 	if err != nil {
 		return nil, 0, err
 	}
-	if _, remote := reader.(noopCloseReaderAt); remote {
+	if isRemoteReaderAt(reader) {
 		reader = &pdfRangeReader{ReaderAtCloser: reader, blockSize: blockSize, size: size, remaining: 256 << 20}
 	}
 	return reader, size, nil

@@ -390,6 +390,38 @@ func sanitizeAndPrepareSandboxMain(
 		res.sanitizedTables = append(res.sanitizedTables, "webdav_accounts")
 	}
 
+	if ok, _ := tableExists(ctx, tx, "gdrive_accounts"); ok {
+		cols, cErr := tableColumnSet(ctx, tx, "gdrive_accounts")
+		if cErr != nil {
+			return res, cErr
+		}
+		if err := updateDynamicTx(ctx, tx, "gdrive_accounts", cols, []colVal{
+			{"client_id", ""},
+			{"client_secret", ""},
+			{"token_json", ""},
+			{"account_email", ""},
+		}, ""); err != nil {
+			return res, fmt.Errorf("sanitize gdrive_accounts: %w", err)
+		}
+		res.sanitizedTables = append(res.sanitizedTables, "gdrive_accounts")
+	}
+
+	if ok, _ := tableExists(ctx, tx, "libraries"); ok {
+		cols, cErr := tableColumnSet(ctx, tx, "libraries")
+		if cErr != nil {
+			return res, cErr
+		}
+		if cols["crypt_password"] || cols["crypt_password2"] {
+			if err := updateDynamicTx(ctx, tx, "libraries", cols, []colVal{
+				{"crypt_password", ""},
+				{"crypt_password2", ""},
+			}, ""); err != nil {
+				return res, fmt.Errorf("sanitize libraries crypt passwords: %w", err)
+			}
+			res.sanitizedTables = append(res.sanitizedTables, "libraries(crypt)")
+		}
+	}
+
 	if ok, _ := tableExists(ctx, tx, "user_bangumi_trackers"); ok {
 		cols, cErr := tableColumnSet(ctx, tx, "user_bangumi_trackers")
 		if cErr != nil {

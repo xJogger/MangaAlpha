@@ -238,6 +238,7 @@ WHERE (series.cid,series.name,series.relative_path,series.one_shot,series.file_m
 INSERT INTO books(
  id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
  file_created_at,file_modified_at,number_sort,
+ raw_size,need_size_calibration,resource_key,
  content_updated_at,sort_created_at,sort_modified_at,
  created_at,updated_at,seen_scan_id
 )
@@ -246,6 +247,7 @@ SELECT
  CASE WHEN length(id)=13 AND id NOT GLOB '*[^0-9A-HJKMNP-TV-Z]*' THEN id ELSE '' END,
  series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
  NULLIF(file_created_at,''),NULLIF(file_modified_at,''),number_sort,
+ raw_size,need_size_calibration,resource_key,
  `+bookNewBatch+`,
  (`+bookNewBatch+`) || '|' || COALESCE(NULLIF(file_created_at,''), NULLIF(file_modified_at,''), `+bookNewBatch+`),
  (`+bookNewBatch+`) || '|' || COALESCE(NULLIF(file_modified_at,''), `+bookNewBatch+`),
@@ -254,7 +256,11 @@ SELECT
  run_id
 FROM scan_books_staging WHERE run_id=?
 ON CONFLICT(library_id,file_id) DO UPDATE SET
- series_id=excluded.series_id,parent_cid=excluded.parent_cid,name=excluded.name,size=excluded.size,
+ series_id=excluded.series_id,parent_cid=excluded.parent_cid,name=excluded.name,
+ size=CASE WHEN excluded.size=0 AND excluded.need_size_calibration=1 AND books.size>0 AND books.raw_size>32 AND books.need_size_calibration=0 THEN books.size ELSE excluded.size END,
+ raw_size=CASE WHEN excluded.size=0 AND excluded.need_size_calibration=1 AND books.size>0 AND books.raw_size>32 AND books.need_size_calibration=0 THEN books.raw_size ELSE excluded.raw_size END,
+ need_size_calibration=CASE WHEN excluded.size=0 AND excluded.need_size_calibration=1 AND books.size>0 AND books.raw_size>32 AND books.need_size_calibration=0 THEN 0 ELSE excluded.need_size_calibration END,
+ resource_key=CASE WHEN excluded.resource_key<>'' THEN excluded.resource_key ELSE books.resource_key END,
  pick_code=excluded.pick_code,sha1=excluded.sha1,file_created_at=excluded.file_created_at,
  file_modified_at=excluded.file_modified_at,number_sort=excluded.number_sort,
  content_updated_at=`+nextBookContent+`,
@@ -263,9 +269,14 @@ ON CONFLICT(library_id,file_id) DO UPDATE SET
  updated_at=excluded.updated_at,
  seen_scan_id=excluded.seen_scan_id
 WHERE (books.series_id,books.parent_cid,books.name,books.size,books.pick_code,books.sha1,
-       books.file_created_at,books.file_modified_at,books.number_sort)
-   IS NOT (excluded.series_id,excluded.parent_cid,excluded.name,excluded.size,excluded.pick_code,excluded.sha1,
-           excluded.file_created_at,excluded.file_modified_at,excluded.number_sort)
+       books.file_created_at,books.file_modified_at,books.number_sort,books.raw_size,books.need_size_calibration,books.resource_key)
+   IS NOT (excluded.series_id,excluded.parent_cid,excluded.name,
+           CASE WHEN excluded.size=0 AND excluded.need_size_calibration=1 AND books.size>0 AND books.raw_size>32 AND books.need_size_calibration=0 THEN books.size ELSE excluded.size END,
+           excluded.pick_code,excluded.sha1,
+           excluded.file_created_at,excluded.file_modified_at,excluded.number_sort,
+           CASE WHEN excluded.size=0 AND excluded.need_size_calibration=1 AND books.size>0 AND books.raw_size>32 AND books.need_size_calibration=0 THEN books.raw_size ELSE excluded.raw_size END,
+           CASE WHEN excluded.size=0 AND excluded.need_size_calibration=1 AND books.size>0 AND books.raw_size>32 AND books.need_size_calibration=0 THEN 0 ELSE excluded.need_size_calibration END,
+           CASE WHEN excluded.resource_key<>'' THEN excluded.resource_key ELSE books.resource_key END)
    OR books.content_updated_at='' OR books.sort_created_at='' OR books.sort_modified_at=''`,
 		batchStr, batchStr, batchStr, batchStr, batchStr, batchStr, batchStr, runID,
 		batchStr, batchStr, batchStr); err != nil {

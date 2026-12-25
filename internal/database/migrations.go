@@ -287,6 +287,9 @@ func applyMigrations(db *sql.DB) error {
 	if err := ensureV42ClearStaleChainReminders(db); err != nil {
 		return err
 	}
+	if err := ensureV410StorageSchema(db); err != nil {
+		return err
+	}
 	return ensureStatsRollupTables(db)
 }
 

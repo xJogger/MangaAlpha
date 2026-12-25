@@ -343,6 +343,8 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
     "go-fuzz:archive": {
         "include": (
             "internal/archive/**",
+            "internal/cryptwrap/**",
+            "internal/gdrive/**",
             "internal/database/models.go",
             "internal/cjk/**",
             "internal/natsort/**",
@@ -355,6 +357,8 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "exclude": (
             "**/*.md",
+            "internal/cryptwrap/**/*_test.go",
+            "internal/gdrive/**/*_test.go",
             "internal/cjk/**/*_test.go",
             "internal/natsort/**/*_test.go",
             "internal/localfs/**/*_test.go",
@@ -398,6 +402,8 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
             "internal/kobo/**",
             "internal/einkimg/**",
             "internal/archive/**",
+            "internal/cryptwrap/**",
+            "internal/gdrive/**",
             "internal/database/**",
             "internal/cache/**",
             "internal/id/**",
@@ -415,6 +421,8 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
         "exclude": (
             "**/*.md",
             "internal/archive/**/*_test.go",
+            "internal/cryptwrap/**/*_test.go",
+            "internal/gdrive/**/*_test.go",
             "internal/database/**/*_test.go",
             "internal/cache/**/*_test.go",
             "internal/id/**/*_test.go",
@@ -499,6 +507,8 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
             "internal/extmeta/**",
             "internal/cache/**",
             "internal/archive/**",
+            "internal/cryptwrap/**",
+            "internal/gdrive/**",
             "internal/einkimg/**",
             "internal/thumbnail/**",
             "internal/cjk/**",
@@ -513,6 +523,8 @@ GCP_STAGE_PATH_RULES: dict[str, dict[str, tuple[str, ...]]] = {
         "exclude": (
             "**/*.md",
             "**/*_test.go",
+            "internal/cryptwrap/**/*_test.go",
+            "internal/gdrive/**/*_test.go",
             "internal/buildinfo/**",
             "internal/testutil/**",
             "internal/testsqlplan/**",
