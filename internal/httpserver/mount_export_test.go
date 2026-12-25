@@ -394,7 +394,7 @@ VALUES('s1','b1','v1','thumb_s1.jpg','image/jpeg',300,420,1024,?,?)`, now, now);
 			finalCursor = pageResp.Cursor
 			break
 		}
-		if !strings.HasPrefix(pageResp.NextCursor, "page:") {
+		if !strings.HasPrefix(pageResp.NextCursor, "cid:") {
 			t.Fatalf("page %d invalid nextCursor=%q", pages, pageResp.NextCursor)
 		}
 		cursor = pageResp.NextCursor
@@ -463,7 +463,7 @@ VALUES('s1','b1','v1','thumb_s1.jpg','image/jpeg',300,420,1024,?,?)`, now, now);
 	}
 
 	// 7. Invalid cursors & invalid limit fail cleanly.
-	for _, badCursor := range []string{"invalid", "rev:", "rev:-1", "rev:abc", "page:0", "page:-1:rev:1", "page:1:rev:bad", "rev:+1"} {
+	for _, badCursor := range []string{"invalid", "rev:", "rev:-1", "rev:abc", "page:0", "page:0:rev:1", "cid:", "cid:!!!:rev:1", "cid:YQ:rev:-1", "cid:YQ:rev:bad", "rev:+1"} {
 		rec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+libA.PublicID()+"/snapshot?cursor="+badCursor, adminKey, nil)
 		if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "MOUNT_INVALID_CURSOR" {
 			t.Fatalf("bad cursor %q: got %d/%s, want 400/MOUNT_INVALID_CURSOR", badCursor, rec.Code, errorCode(t, rec))
@@ -570,6 +570,153 @@ ORDER BY b.series_id ASC, b.effective_number_sort ASC, b.name COLLATE NOCASE ASC
 	}
 	if !strings.Contains(planText, "idx_zip_indexes_summary") {
 		t.Fatalf("mount snapshot books query must use idx_zip_indexes_summary:\n%s", planText)
+	}
+
+	// 12. EXPLAIN QUERY PLAN for keyset series pagination (page 1 & continuation, all & non-NSFW):
+	//     must use UNIQUE(library_id, cid) with ZERO USE TEMP B-TREE and ZERO bare table SCAN.
+	seriesPlanQueries := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{
+			name: "page1_all",
+			sql: `EXPLAIN QUERY PLAN
+SELECT s.id, s.short_id, s.library_id, s.cid, s.name, s.relative_path,
+       s.one_shot, s.one_shot_override, s.books_count, s.updated_at,
+       coalesce(st.updated_at, ''), coalesce(st.source_version, '')
+FROM series s
+LEFT JOIN series_thumbnails st ON st.series_id = s.id
+WHERE s.library_id = ?
+ORDER BY s.cid ASC
+LIMIT ?`,
+			args: []any{libA.ID, 50},
+		},
+		{
+			name: "page1_safe",
+			sql: `EXPLAIN QUERY PLAN
+SELECT s.id, s.short_id, s.library_id, s.cid, s.name, s.relative_path,
+       s.one_shot, s.one_shot_override, s.books_count, s.updated_at,
+       coalesce(st.updated_at, ''), coalesce(st.source_version, '')
+FROM series s
+LEFT JOIN series_thumbnails st ON st.series_id = s.id
+WHERE s.library_id = ?
+  AND NOT EXISTS (SELECT 1 FROM series_metadata sm_nsfw WHERE sm_nsfw.series_id = s.id AND sm_nsfw.is_nsfw = 1)
+ORDER BY s.cid ASC
+LIMIT ?`,
+			args: []any{libA.ID, 50},
+		},
+		{
+			name: "after_cid_all",
+			sql: `EXPLAIN QUERY PLAN
+SELECT s.id, s.short_id, s.library_id, s.cid, s.name, s.relative_path,
+       s.one_shot, s.one_shot_override, s.books_count, s.updated_at,
+       coalesce(st.updated_at, ''), coalesce(st.source_version, '')
+FROM series s
+LEFT JOIN series_thumbnails st ON st.series_id = s.id
+WHERE s.library_id = ?
+  AND s.cid > ?
+ORDER BY s.cid ASC
+LIMIT ?`,
+			args: []any{libA.ID, "cid-s2", 50},
+		},
+		{
+			name: "after_cid_safe",
+			sql: `EXPLAIN QUERY PLAN
+SELECT s.id, s.short_id, s.library_id, s.cid, s.name, s.relative_path,
+       s.one_shot, s.one_shot_override, s.books_count, s.updated_at,
+       coalesce(st.updated_at, ''), coalesce(st.source_version, '')
+FROM series s
+LEFT JOIN series_thumbnails st ON st.series_id = s.id
+WHERE s.library_id = ?
+  AND s.cid > ?
+  AND NOT EXISTS (SELECT 1 FROM series_metadata sm_nsfw WHERE sm_nsfw.series_id = s.id AND sm_nsfw.is_nsfw = 1)
+ORDER BY s.cid ASC
+LIMIT ?`,
+			args: []any{libA.ID, "cid-s2", 50},
+		},
+	}
+	for _, pq := range seriesPlanQueries {
+		var lines []string
+		func() {
+			planRows, pErr := store.DB().QueryContext(ctx, pq.sql, pq.args...)
+			if pErr != nil {
+				t.Fatalf("EXPLAIN QUERY PLAN %s: %v", pq.name, pErr)
+			}
+			defer planRows.Close()
+			for planRows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := planRows.Scan(&id, &parent, &notused, &detail); err != nil {
+					t.Fatalf("scan plan %s: %v", pq.name, err)
+				}
+				lines = append(lines, detail)
+			}
+			if err := planRows.Err(); err != nil {
+				t.Fatalf("plan rows err %s: %v", pq.name, err)
+			}
+		}()
+		txt := strings.Join(lines, "\n")
+		if strings.Contains(txt, "USE TEMP B-TREE") {
+			t.Fatalf("mount snapshot %s must NOT use USE TEMP B-TREE:\n%s", pq.name, txt)
+		}
+		if strings.Contains(txt, "SCAN ") {
+			t.Fatalf("mount snapshot %s must NOT bare SCAN:\n%s", pq.name, txt)
+		}
+	}
+
+	// 13. Mid-pagination deletion triggers revision-drift reset (cursorReset=true) so no surviving series is dropped.
+	p1Rec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+libA.ID+"/snapshot?limit=2", adminKey, nil)
+	if p1Rec.Code != http.StatusOK {
+		t.Fatalf("drift page1 status=%d body=%s", p1Rec.Code, p1Rec.Body.String())
+	}
+	var p1 mountSnapshotResponse
+	if err := json.Unmarshal(p1Rec.Body.Bytes(), &p1); err != nil {
+		t.Fatalf("decode drift page1: %v", err)
+	}
+	if !p1.HasMore || !strings.HasPrefix(p1.NextCursor, "cid:") {
+		t.Fatalf("drift page1 expected hasMore+cid cursor, got %+v", p1)
+	}
+	// Delete s1 between page 1 and page 2 (triggers catalog revision bump).
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM series WHERE id='s1'`); err != nil {
+		t.Fatalf("delete s1 mid-pagination: %v", err)
+	}
+	p2Rec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+libA.ID+"/snapshot?limit=2&cursor="+p1.NextCursor, adminKey, nil)
+	if p2Rec.Code != http.StatusOK {
+		t.Fatalf("drift page2 status=%d body=%s", p2Rec.Code, p2Rec.Body.String())
+	}
+	var p2 mountSnapshotResponse
+	if err := json.Unmarshal(p2Rec.Body.Bytes(), &p2); err != nil {
+		t.Fatalf("decode drift page2: %v", err)
+	}
+	if !p2.CursorReset || !p2.FullSnapshot {
+		t.Fatalf("expected cursorReset=true & fullSnapshot=true after mid-pagination delete, got %+v", p2)
+	}
+	recovered := append([]mountSnapshotSeries{}, p2.Series...)
+	nextCur := p2.NextCursor
+	for nextCur != "" {
+		rec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+libA.ID+"/snapshot?limit=2&cursor="+nextCur, adminKey, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("drift follow-up status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var page mountSnapshotResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatalf("decode drift follow-up: %v", err)
+		}
+		recovered = append(recovered, page.Series...)
+		nextCur = page.NextCursor
+	}
+	if len(recovered) != 4 {
+		t.Fatalf("expected all 4 surviving series after mid-pagination delete, got %d (%+v)", len(recovered), recovered)
+	}
+	gotRecoveredIDs := make(map[string]bool, len(recovered))
+	for _, ser := range recovered {
+		gotRecoveredIDs[ser.ID] = true
+	}
+	for _, wantID := range []string{"0SR0000000002", "0SR0000000003", "0SR0000000004", "0SR0000000005"} {
+		if !gotRecoveredIDs[wantID] {
+			t.Fatalf("surviving series %s dropped during mid-pagination delete: %+v", wantID, gotRecoveredIDs)
+		}
 	}
 }
 

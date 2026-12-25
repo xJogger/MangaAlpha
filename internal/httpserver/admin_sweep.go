@@ -19,19 +19,33 @@ type sweepOptionRequest struct {
 	RemoteCoverLimit     int      `json:"remoteCoverLimit"`
 }
 
-func libraryStorageCaps(lib database.Library) (hasLocal, hasRemote bool) {
+func libraryStorageCaps(lib database.Library, layerProviders ...database.UnionLayerProviderSummary) (hasLocal, hasRemote bool) {
 	switch lib.EffectiveProvider() {
 	case database.ProviderLocal:
 		return true, false
 	case database.ProviderRemoteMA, database.ProviderSuwayomi:
 		return false, false
 	case database.ProviderUnion:
-		for _, layer := range lib.UnionLayers {
-			prov := strings.ToLower(strings.TrimSpace(layer.ProviderType))
-			if prov == database.ProviderLocal {
-				hasLocal = true
-			} else if database.IsPhysicalArchiveProvider(prov) {
-				hasRemote = true
+		if len(layerProviders) > 0 {
+			for _, layer := range layerProviders {
+				if !layer.Enabled {
+					continue
+				}
+				prov := strings.ToLower(strings.TrimSpace(layer.ProviderType))
+				if prov == database.ProviderLocal {
+					hasLocal = true
+				} else if database.IsPhysicalArchiveProvider(prov) {
+					hasRemote = true
+				}
+			}
+		} else {
+			for _, layer := range lib.UnionLayers {
+				prov := strings.ToLower(strings.TrimSpace(layer.ProviderType))
+				if prov == database.ProviderLocal {
+					hasLocal = true
+				} else if database.IsPhysicalArchiveProvider(prov) {
+					hasRemote = true
+				}
 			}
 		}
 		return hasLocal, hasRemote
@@ -245,7 +259,11 @@ func (s *Server) startLibrariesSweep(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		hasLocal, hasRemote := libraryStorageCaps(lib)
+		var layerProviders []database.UnionLayerProviderSummary
+		if lib.EffectiveProvider() == database.ProviderUnion {
+			layerProviders, _ = s.store.UnionLibraryLayerProviders(ctx, lib.ID)
+		}
+		hasLocal, hasRemote := libraryStorageCaps(lib, layerProviders...)
 		effLocal := chosen.ExtractLocalCover && hasLocal
 		effRemote := chosen.ExtractRemoteCover && hasRemote
 		effLimit, err := database.ValidateSweepRemoteCoverLimit(effRemote, chosen.RemoteCoverLimit)

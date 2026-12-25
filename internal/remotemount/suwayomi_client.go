@@ -158,7 +158,7 @@ func (m *Manager) suwayomiEnsureSimpleLogin(
 		}
 	}
 
-	val, err, _ := rt.sf.Do("suw_simple_login", func() (any, error) {
+	ch := rt.sf.DoChan("suw_simple_login", func() (any, error) {
 		if !force {
 			rt.authMu.Lock()
 			cookie := rt.sessionCookie
@@ -167,14 +167,16 @@ func (m *Manager) suwayomiEnsureSimpleLogin(
 				return cookie, nil
 			}
 		}
-		if err := rt.waitRate(ctx); err != nil {
+		sfCtx, sfCancel := context.WithTimeout(m.baseContext(), controlHTTPTimeout)
+		defer sfCancel()
+		if err := rt.waitRate(sfCtx); err != nil {
 			return "", err
 		}
 		form := url.Values{}
 		form.Set("user", acct.Username)
 		form.Set("pass", acct.Secret)
 		endpoint := strings.TrimRight(acct.BaseURL, "/") + "/login.html"
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+		req, err := http.NewRequestWithContext(sfCtx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 		if err != nil {
 			return "", err
 		}
@@ -213,11 +215,16 @@ func (m *Manager) suwayomiEnsureSimpleLogin(
 		rt.authMu.Unlock()
 		return headerVal, nil
 	})
-	if err != nil {
-		return "", err
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return "", res.Err
+		}
+		cookieStr, _ := res.Val.(string)
+		return cookieStr, nil
 	}
-	cookieStr, _ := val.(string)
-	return cookieStr, nil
 }
 
 func (m *Manager) suwayomiEnsureBearerToken(
@@ -239,7 +246,7 @@ func (m *Manager) suwayomiEnsureBearerToken(
 		}
 	}
 
-	val, err, _ := rt.sf.Do("suw_bearer_login", func() (any, error) {
+	ch := rt.sf.DoChan("suw_bearer_login", func() (any, error) {
 		if !force {
 			rt.authMu.Lock()
 			tok := rt.bearerToken
@@ -250,12 +257,15 @@ func (m *Manager) suwayomiEnsureBearerToken(
 			}
 		}
 
+		sfCtx, sfCancel := context.WithTimeout(m.baseContext(), controlHTTPTimeout)
+		defer sfCancel()
+
 		rt.authMu.Lock()
 		refreshTok := rt.refreshToken
 		rt.authMu.Unlock()
 
 		if refreshTok != "" {
-			if accessTok, ok := m.suwayomiTryRefreshToken(ctx, acct, rt, refreshTok); ok && accessTok != "" {
+			if accessTok, ok := m.suwayomiTryRefreshToken(sfCtx, acct, rt, refreshTok); ok && accessTok != "" {
 				rt.authMu.Lock()
 				rt.bearerToken = accessTok
 				rt.bearerExpiry = parseJWTExpiry(accessTok, time.Now().UTC().Add(15*time.Minute))
@@ -264,7 +274,7 @@ func (m *Manager) suwayomiEnsureBearerToken(
 			}
 		}
 
-		if err := rt.waitRate(ctx); err != nil {
+		if err := rt.waitRate(sfCtx); err != nil {
 			return "", err
 		}
 		payload := suwayomiGraphQLRequest{
@@ -281,7 +291,7 @@ func (m *Manager) suwayomiEnsureBearerToken(
 			return "", err
 		}
 		endpoint := strings.TrimRight(acct.BaseURL, "/") + "/api/graphql"
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+		req, err := http.NewRequestWithContext(sfCtx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
 		if err != nil {
 			return "", err
 		}
@@ -309,8 +319,8 @@ func (m *Manager) suwayomiEnsureBearerToken(
 		if err := json.Unmarshal(respBody, &gqlResp); err != nil {
 			return "", fmt.Errorf("decode suwayomi login response: %w", err)
 		}
-		if len(gqlResp.Errors) > 0 && len(gqlResp.Data) == 0 {
-			return "", fmt.Errorf("suwayomi login error: %s", gqlResp.Errors[0].Message)
+		if len(gqlResp.Errors) > 0 {
+			return "", fmt.Errorf("suwayomi login error: %s", diagnostics.SanitizeText(gqlResp.Errors[0].Message))
 		}
 		var data struct {
 			Login struct {
@@ -334,11 +344,16 @@ func (m *Manager) suwayomiEnsureBearerToken(
 		rt.authMu.Unlock()
 		return accessTok, nil
 	})
-	if err != nil {
-		return "", err
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return "", res.Err
+		}
+		tokenStr, _ := res.Val.(string)
+		return tokenStr, nil
 	}
-	tokenStr, _ := val.(string)
-	return tokenStr, nil
 }
 
 func (m *Manager) suwayomiTryRefreshToken(
@@ -381,7 +396,7 @@ func (m *Manager) suwayomiTryRefreshToken(
 		return "", false
 	}
 	var gqlResp suwayomiGraphQLResponse
-	if json.Unmarshal(respBody, &gqlResp) != nil || len(gqlResp.Data) == 0 {
+	if json.Unmarshal(respBody, &gqlResp) != nil || len(gqlResp.Errors) > 0 || len(gqlResp.Data) == 0 {
 		return "", false
 	}
 	var data struct {
@@ -482,9 +497,11 @@ func (m *Manager) suwayomiDoGraphQL(
 					continue
 				}
 			}
-			if len(gqlResp.Data) == 0 || bytes.Equal(bytes.TrimSpace(gqlResp.Data), []byte("null")) {
-				return nil, fmt.Errorf("suwayomi GraphQL error: %s", gqlResp.Errors[0].Message)
+			msg := strings.TrimSpace(gqlResp.Errors[0].Message)
+			if msg == "" {
+				msg = "unknown GraphQL error"
 			}
+			return nil, fmt.Errorf("%w: suwayomi GraphQL error: %s", ErrTransientUpstream, diagnostics.SanitizeText(msg))
 		}
 		return gqlResp.Data, nil
 	}
@@ -754,6 +771,9 @@ func (m *Manager) suwayomiFetchMediaBytes(
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
 			_ = resp.Body.Close()
 			cancel()
+			if resp.StatusCode == http.StatusNotFound {
+				return nil, "", "", false, resp.StatusCode, fmt.Errorf("%w: suwayomi media HTTP 404", ErrRemoteNotFound)
+			}
 			if isTransientHTTPStatus(resp.StatusCode) {
 				return nil, "", "", false, resp.StatusCode, fmt.Errorf("%w: suwayomi media HTTP %d", ErrTransientUpstream, resp.StatusCode)
 			}

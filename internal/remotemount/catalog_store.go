@@ -155,9 +155,13 @@ func (m *Manager) commitRemoteCatalog(
 		seenScanID = "remote_sync"
 	}
 
-	var result remoteCatalogCommitResult
+	var (
+		result       remoteCatalogCommitResult
+		unusedCovers []string
+	)
 	err := database.RetryOnBusyDefault(ctx, func() error {
 		result = remoteCatalogCommitResult{}
+		unusedCovers = nil
 		return m.store.WithTx(ctx, func(tx *sql.Tx) error {
 			var enabled bool
 			if err := tx.QueryRowContext(ctx, `SELECT enabled FROM libraries WHERE id=?`, lib.ID).Scan(&enabled); err != nil {
@@ -205,6 +209,10 @@ func (m *Manager) commitRemoteCatalog(
 			desiredSeriesCIDs := make(map[string]struct{}, len(batch.Series))
 			desiredBookFileIDs := make(map[string]struct{})
 			touchedSeriesIDs := make(map[string]struct{}, len(batch.Series))
+			var (
+				deleteBookIDs   []string
+				deleteSeriesIDs []string
+			)
 
 			for _, ds := range batch.Series {
 				cid := strings.TrimSpace(ds.CID)
@@ -447,9 +455,20 @@ ON CONFLICT(book_id) DO UPDATE SET
 							existingZipByBook[bookID] = existingZipSummary{Version: ver, PageCount: dbBook.PageCount}
 						}
 					}
+
+					titleChanged, err := upsertRemoteBookTitleTx(
+						ctx, tx, bookID, dbBook.Name, dbBook.Title, batch.PreserveLocalScrape, now, enterBulk,
+					)
+					if err != nil {
+						return err
+					}
+					if titleChanged {
+						catalogChanged = true
+						affectedUnionKeysSet[database.NormalizeUnionSeriesPath(ds.RelativePath)] = struct{}{}
+					}
 				}
 
-				// In incremental delta mode, prune books removed from an updated series.
+				// In incremental delta mode, collect books removed from an updated series for retention-aware deletion.
 				if !batch.FullSnapshot {
 					for fid, eb := range existingBooksByFile {
 						if eb.SeriesID != seriesID {
@@ -458,12 +477,7 @@ ON CONFLICT(book_id) DO UPDATE SET
 						if _, keep := seriesBookFileIDs[fid]; keep {
 							continue
 						}
-						if err := enterBulk(); err != nil {
-							return err
-						}
-						if _, err := tx.ExecContext(ctx, `DELETE FROM books WHERE id=?`, eb.ID); err != nil {
-							return err
-						}
+						deleteBookIDs = append(deleteBookIDs, eb.ID)
 						delete(existingBooksByFile, fid)
 						catalogChanged = true
 						touchedSeriesIDs[seriesID] = struct{}{}
@@ -485,27 +499,14 @@ ON CONFLICT(book_id) DO UPDATE SET
 				}
 			}
 
-			// Delete stale books and series.
+			// Collect stale books and series for atomic UD-03 retention + chunked deletion.
 			if batch.FullSnapshot {
-				var deleteBookIDs []string
 				for fid, eb := range existingBooksByFile {
 					if _, keep := desiredBookFileIDs[fid]; !keep {
 						deleteBookIDs = append(deleteBookIDs, eb.ID)
 						touchedSeriesIDs[eb.SeriesID] = struct{}{}
 					}
 				}
-				if len(deleteBookIDs) > 0 {
-					if err := enterBulk(); err != nil {
-						return err
-					}
-					slices.Sort(deleteBookIDs)
-					if err := execChunkedDeleteTx(ctx, tx, `DELETE FROM books WHERE id IN `, deleteBookIDs); err != nil {
-						return err
-					}
-					catalogChanged = true
-				}
-
-				var deleteSeriesIDs []string
 				for cid, es := range existingSeriesByCID {
 					if _, keep := desiredSeriesCIDs[cid]; !keep {
 						deleteSeriesIDs = append(deleteSeriesIDs, es.ID)
@@ -513,18 +514,7 @@ ON CONFLICT(book_id) DO UPDATE SET
 						delete(touchedSeriesIDs, es.ID)
 					}
 				}
-				if len(deleteSeriesIDs) > 0 {
-					if err := enterBulk(); err != nil {
-						return err
-					}
-					slices.Sort(deleteSeriesIDs)
-					if err := execChunkedDeleteTx(ctx, tx, `DELETE FROM series WHERE id IN `, deleteSeriesIDs); err != nil {
-						return err
-					}
-					catalogChanged = true
-				}
 			} else if len(batch.DeletedSeriesCIDs) > 0 {
-				var deleteSeriesIDs []string
 				for _, rawCID := range batch.DeletedSeriesCIDs {
 					cid := strings.TrimSpace(rawCID)
 					if cid == "" {
@@ -536,16 +526,17 @@ ON CONFLICT(book_id) DO UPDATE SET
 						delete(touchedSeriesIDs, es.ID)
 					}
 				}
-				if len(deleteSeriesIDs) > 0 {
-					if err := enterBulk(); err != nil {
-						return err
-					}
-					slices.Sort(deleteSeriesIDs)
-					if err := execChunkedDeleteTx(ctx, tx, `DELETE FROM series WHERE id IN `, deleteSeriesIDs); err != nil {
-						return err
-					}
-					catalogChanged = true
+			}
+			if len(deleteBookIDs) > 0 || len(deleteSeriesIDs) > 0 {
+				if err := enterBulk(); err != nil {
+					return err
 				}
+				var delErr error
+				unusedCovers, delErr = m.store.DeleteRemoteCatalogItemsTx(ctx, tx, lib.ID, deleteBookIDs, deleteSeriesIDs)
+				if delErr != nil {
+					return delErr
+				}
+				catalogChanged = true
 			}
 
 			// Recompute series rollups and sort keys for touched series.
@@ -599,8 +590,8 @@ ON CONFLICT(book_id) DO UPDATE SET
 		return remoteCatalogCommitResult{}, err
 	}
 
+	m.store.FinalizeRemoteCatalogCommit(ctx, result.Changed, unusedCovers)
 	if result.Changed {
-		m.store.NotifyBookSearchDirty()
 		m.refreshUnionParentIfNeeded(ctx, lib.ID, result.AffectedUnionKeys)
 		if m.cfg.hooks.OnLibrarySynced != nil {
 			m.cfg.hooks.OnLibrarySynced(lib.ID, result.Counts)
@@ -614,18 +605,18 @@ func (m *Manager) refreshUnionParentIfNeeded(ctx context.Context, memberLibID st
 	if err != nil || !ok || unionID == "" {
 		return
 	}
-	if m.cfg.hooks.OnUnionRefresh != nil {
-		m.cfg.hooks.OnUnionRefresh(unionID)
-		return
-	}
+	var refreshErr error
 	if len(affectedKeys) > 0 && len(affectedKeys) <= 200 {
-		if _, err := m.store.RefreshUnionSeriesKeys(ctx, unionID, affectedKeys); err != nil && ctx.Err() == nil {
-			m.logger.Warn("incremental union refresh after remote sync failed", "union", unionID, "member", memberLibID, "error", err)
+		if _, refreshErr = m.store.RefreshUnionSeriesKeys(ctx, unionID, affectedKeys); refreshErr != nil && ctx.Err() == nil {
+			m.logger.Warn("incremental union refresh after remote sync failed", "union", unionID, "member", memberLibID, "error", refreshErr)
 		}
-		return
+	} else {
+		if _, refreshErr = m.store.RefreshUnionLibrary(ctx, unionID); refreshErr != nil && ctx.Err() == nil {
+			m.logger.Warn("full union refresh after remote sync failed", "union", unionID, "member", memberLibID, "error", refreshErr)
+		}
 	}
-	if _, err := m.store.RefreshUnionLibrary(ctx, unionID); err != nil && ctx.Err() == nil {
-		m.logger.Warn("full union refresh after remote sync failed", "union", unionID, "member", memberLibID, "error", err)
+	if refreshErr == nil && m.cfg.hooks.OnUnionRefresh != nil {
+		m.cfg.hooks.OnUnionRefresh(unionID)
 	}
 }
 
@@ -1007,18 +998,63 @@ WHERE id=?`,
 	return nil
 }
 
-func execChunkedDeleteTx(ctx context.Context, tx *sql.Tx, queryPrefix string, ids []string) error {
-	for _, chunk := range chunkStringSlice(ids, 400) {
-		args := make([]any, len(chunk))
-		for i, idVal := range chunk {
-			args[i] = idVal
-		}
-		//nolint:gosec // G202: queryPrefix is a static internal DELETE literal and Placeholders emits only (?,...)
-		if _, err := tx.ExecContext(ctx, queryPrefix+database.Placeholders(len(chunk)), args...); err != nil {
-			return err
-		}
+func upsertRemoteBookTitleTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	bookID, bookName, remoteTitle string,
+	preserveLocalScrape bool,
+	now string,
+	enterBulk func() error,
+) (bool, error) {
+	desiredTitle := strings.TrimSpace(remoteTitle)
+	defaultTitle := strings.TrimSpace(database.StripArchiveExt(bookName))
+	if desiredTitle == "" || desiredTitle == defaultTitle {
+		return false, nil
 	}
-	return nil
+	var (
+		curTitle     string
+		titleLock    int
+		matchOrigin  string
+		bgmSubjectID int64
+		extEntryID   string
+	)
+	err := tx.QueryRowContext(ctx, `
+SELECT title,title_lock,match_origin,bgm_subject_id,ext_entry_id
+FROM book_metadata WHERE book_id=?`, bookID).Scan(
+		&curTitle, &titleLock, &matchOrigin, &bgmSubjectID, &extEntryID,
+	)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		if titleLock != 0 || matchOrigin == "manual" || matchOrigin == "agent" {
+			return false, nil
+		}
+		if preserveLocalScrape && (bgmSubjectID > 0 || strings.TrimSpace(extEntryID) != "") {
+			return false, nil
+		}
+		if curTitle == desiredTitle {
+			return false, nil
+		}
+		if err := enterBulk(); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE book_metadata SET title=?,updated_at=? WHERE book_id=?`,
+			desiredTitle, now, bookID); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if err := enterBulk(); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO book_metadata(book_id,title,updated_at) VALUES(?,?,?)`,
+		bookID, desiredTitle, now); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func chunkStringSlice(items []string, size int) [][]string {

@@ -1,11 +1,14 @@
 package database
 
+// INVARIANT(§2.8)
+
 import (
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -517,4 +520,153 @@ ORDER BY ul.union_library_id ASC, ul.priority ASC`, len(chunk)), args...)
 		}
 	}
 	return out, nil
+}
+
+// HasCustomLibraryMetadataSources reports whether libraryID has an explicit
+// per-library metadata source chain configured in library_metadata_sources.
+func (s *Store) HasCustomLibraryMetadataSources(ctx context.Context, libraryID string) (bool, error) {
+	libraryID = strings.TrimSpace(libraryID)
+	if libraryID == "" {
+		return false, nil
+	}
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM library_metadata_sources WHERE library_id=?)`, libraryID).Scan(&exists)
+	return exists, err
+}
+
+// DeleteRemoteCatalogItemsTx atomically retains non-blank user data (progress, manual/locked
+// metadata, collections/readlists, custom/imported covers) before deleting remote catalog
+// books and series, and returns truly unreferenced imported_file cover refs for post-commit cleanup.
+func (s *Store) DeleteRemoteCatalogItemsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	libraryID string,
+	deleteBookIDs, deleteSeriesIDs []string,
+) ([]string, error) {
+	seriesIDs := cleanStringSliceCaseSensitive(deleteSeriesIDs)
+	bookIDs := cleanStringSliceCaseSensitive(deleteBookIDs)
+
+	if len(seriesIDs) > 0 {
+		for _, chunk := range chunkStrings(seriesIDs, sqlInChunkSize) {
+			args := make([]any, len(chunk))
+			for i, sid := range chunk {
+				args[i] = sid
+			}
+			childIDs, err := queryStringColumnTx(ctx, tx,
+				ExpandInPlaceholders(`SELECT id FROM books WHERE series_id IN (?...)`, len(chunk)), args...)
+			if err != nil {
+				return nil, err
+			}
+			bookIDs = append(bookIDs, childIDs...)
+		}
+		bookIDs = cleanStringSliceCaseSensitive(bookIDs)
+	}
+	if len(bookIDs) == 0 && len(seriesIDs) == 0 {
+		return nil, nil
+	}
+	slices.Sort(bookIDs)
+	slices.Sort(seriesIDs)
+
+	var libName, libProvider string
+	if err := tx.QueryRowContext(ctx, `SELECT name, provider_type FROM libraries WHERE id=?`, libraryID).Scan(&libName, &libProvider); err != nil {
+		return nil, err
+	}
+
+	var coverRefs []string
+	for _, chunk := range chunkStrings(bookIDs, sqlInChunkSize) {
+		args := make([]any, len(chunk))
+		for i, bid := range chunk {
+			args[i] = bid
+		}
+		refs, err := queryImportedCoverRefs(ctx, tx, ExpandInPlaceholders(`
+SELECT DISTINCT cover_ref FROM book_cover_candidates
+WHERE cover_kind='imported_file' AND book_id IN (?...)`, len(chunk)), args...)
+		if err != nil {
+			return nil, err
+		}
+		coverRefs = append(coverRefs, refs...)
+	}
+	for _, chunk := range chunkStrings(seriesIDs, sqlInChunkSize) {
+		args := make([]any, len(chunk))
+		for i, sid := range chunk {
+			args[i] = sid
+		}
+		refs, err := queryImportedCoverRefs(ctx, tx, ExpandInPlaceholders(`
+SELECT DISTINCT cover_ref FROM series_cover_candidates
+WHERE cover_kind='imported_file' AND series_id IN (?...)`, len(chunk)), args...)
+		if err != nil {
+			return nil, err
+		}
+		coverRefs = append(coverRefs, refs...)
+	}
+	coverRefs = cleanStringSliceCaseSensitive(coverRefs)
+
+	if libProvider != ProviderUnion {
+		if len(bookIDs) > 0 {
+			retainedBookRefs, err := retainDeletedBooksTx(ctx, tx, libraryID, libName, bookIDs)
+			if err != nil {
+				return nil, err
+			}
+			coverRefs = filterExcludedCoverRefs(coverRefs, retainedBookRefs)
+		}
+		if len(seriesIDs) > 0 {
+			retainedSeriesRefs, err := retainDeletedSeriesTx(ctx, tx, libraryID, libName, seriesIDs)
+			if err != nil {
+				return nil, err
+			}
+			coverRefs = filterExcludedCoverRefs(coverRefs, retainedSeriesRefs)
+		}
+	}
+
+	if len(bookIDs) > 0 {
+		if err := execChunkedDelete(ctx, tx, `DELETE FROM books WHERE id IN `, bookIDs); err != nil {
+			return nil, err
+		}
+	}
+	if len(seriesIDs) > 0 {
+		if err := execChunkedDelete(ctx, tx, `DELETE FROM series WHERE id IN `, seriesIDs); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(coverRefs) == 0 {
+		return nil, nil
+	}
+	unused := make([]string, 0, len(coverRefs))
+	for _, ref := range coverRefs {
+		var stillReferenced bool
+		if err := tx.QueryRowContext(ctx, `
+SELECT EXISTS (SELECT 1 FROM series_cover_candidates WHERE cover_kind='imported_file' AND cover_ref=?)
+    OR EXISTS (SELECT 1 FROM book_cover_candidates WHERE cover_kind='imported_file' AND cover_ref=?)
+    OR EXISTS (SELECT 1 FROM retained_cover_refs WHERE cover_kind='imported_file' AND cover_ref=?)`,
+			ref, ref, ref).Scan(&stillReferenced); err != nil {
+			return nil, err
+		}
+		if !stillReferenced {
+			unused = append(unused, ref)
+		}
+	}
+	return unused, nil
+}
+
+// FinalizeRemoteCatalogCommit invalidates derived caches, reclaims unused imported covers,
+// and synchronously drains search_fts_dirty after a remote mount catalog transaction commits.
+// Callers must invoke this outside WithTx and before broadcasting LibraryChanged SSE.
+func (s *Store) FinalizeRemoteCatalogCommit(ctx context.Context, changed bool, unusedImportedCovers []string) {
+	if s == nil {
+		return
+	}
+	if changed {
+		s.invalidateArchiveIndexStats()
+		s.InvalidateGlobalPerformance()
+		if len(unusedImportedCovers) > 0 {
+			if cleanup := s.importedCoverCleanup(); cleanup != nil {
+				cleanup(ctx, unusedImportedCovers)
+			}
+		}
+	}
+	if drainErr := s.DrainSearchFTSDirty(ctx); drainErr != nil {
+		s.NotifyBookSearchDirty()
+	}
 }

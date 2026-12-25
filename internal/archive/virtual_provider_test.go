@@ -420,3 +420,155 @@ func TestResolveCandidatesRestrictedSubAccountReturnsErrVirtualRemoteBook(t *tes
 		t.Fatalf("OpenBookStream(restricted sub-account) = %v, want ErrVirtualRemoteBook", err)
 	}
 }
+
+type stubNotFoundErr struct{}
+
+func (stubNotFoundErr) Error() string  { return "virtual page not found" }
+func (stubNotFoundErr) NotFound() bool { return true }
+
+func TestVolumeIndexPrefetcherSkipsVirtualBooksZeroUpstreamCalls(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := database.Open(filepath.Join(dir, "prefetch-virtual.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.SetSetting(ctx, "volume_index_prefetch_enabled", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetSetting(ctx, "volume_index_prefetch_remaining_pages", "10"); err != nil {
+		t.Fatal(err)
+	}
+
+	suwAcct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "SuwPref", Kind: database.RemoteAccountKindSuwayomi, BaseURL: "http://suw-pref.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib_suw_pref", Name: "SuwPref", ProviderType: database.ProviderSuwayomi,
+		RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, stmt := range []string{
+		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id)
+		 VALUES('s_pref','SPREF00000001','lib_suw_pref','suwayomi:manga:9','PrefManga','SuwPref/PrefManga',0,2,'` + now + `','` + now + `','s1')`,
+		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
+		 VALUES('b_pref_1','BPREF00000001','s_pref','lib_suw_pref','suwayomi:ch:1','suwayomi:manga:9','Ch01.cbz',0,'','',1,'` + now + `','` + now + `','s1'),
+		       ('b_pref_2','BPREF00000002','s_pref','lib_suw_pref','suwayomi:ch:2','suwayomi:manga:9','Ch02.cbz',0,'','',2,'` + now + `','` + now + `','s1')`,
+	} {
+		if _, err := store.DB().ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cacheMgr, err := cache.New(store, filepath.Join(dir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vp := &stubVirtualMediaProvider{}
+	svc := NewService(store, nil, cacheMgr, slog.New(slog.NewTextHandler(io.Discard, nil))).WithVirtualMediaProvider(vp)
+	defer svc.Close()
+
+	b1, err := store.BookByID(ctx, "b_pref_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Run prefetch synchronously via worker + wait for pending map to drain.
+	svc.PrefetchNextVolumeIndex(b1, 10, 10)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		svc.volumePrefetch.mu.Lock()
+		pendingLen := len(svc.volumePrefetch.pending)
+		svc.volumePrefetch.mu.Unlock()
+		if pendingLen == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if vp.listCalls.Load() != 0 || vp.readCalls.Load() != 0 {
+		t.Fatalf("VolumeIndexPrefetcher invoked VirtualMediaProvider: list=%d read=%d, want 0/0",
+			vp.listCalls.Load(), vp.readCalls.Load())
+	}
+}
+
+func TestVirtualPageNotFoundNormalizesToErrNoRowsNoBlindUnionFailover(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := database.Open(filepath.Join(dir, "virtual-404.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	localDir := filepath.Join(dir, "local-lib")
+	localPNG := makeTestPNGBytes(t, 10, 20, 30)
+	cbzPath := filepath.Join(localDir, "SharedSeries", "Vol01.cbz")
+	cbzSize := writeTestCBZ(t, cbzPath, map[string][]byte{"001.png": localPNG})
+
+	maAcct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "MA404", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: "http://ma404.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lib := range []database.Library{
+		{ID: "lib_rm_404", Name: "RM404", ProviderType: database.ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "t1", RootCID: "remotema:" + maAcct.ID + ":t1", Enabled: true},
+		{ID: "lib_loc_404", Name: "LOC404", ProviderType: database.ProviderLocal, RootCID: "local:" + localDir, RootPath: localDir, Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, stmt := range []string{
+		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id)
+		 VALUES('s_rm_404','SRM4040000001','lib_rm_404','rma:series:1','SharedSeries','RM404/SharedSeries',0,1,'` + now + `','` + now + `','s1'),
+		       ('s_loc_404','SLOC404000001','lib_loc_404','SharedSeries','SharedSeries','LOC404/SharedSeries',0,1,'` + now + `','` + now + `','s1')`,
+		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
+		 VALUES('b_rm_404','BRM4040000001','s_rm_404','lib_rm_404','rma:book:1','rma:series:1','Vol01.cbz',100,'','',1,'` + now + `','` + now + `','s1')`,
+	} {
+		if _, err := store.DB().ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b_loc_404','BLOC404000001','s_loc_404','lib_loc_404','SharedSeries/Vol01.cbz','SharedSeries','Vol01.cbz',?,'','',1,?,?,'s1')`, cbzSize, now, now); err != nil {
+		t.Fatal(err)
+	}
+	uLib, _, err := store.CreateUnionLibrary(ctx, "Union404", true, []string{"lib_rm_404", "lib_loc_404"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uBooks, _, err := store.BooksPage(ctx, database.BookQuery{LibraryIDs: []string{uLib.ID}, Unpaged: true})
+	if err != nil || len(uBooks) != 1 {
+		t.Fatalf("BooksPage(Union404): %+v err=%v", uBooks, err)
+	}
+
+	cacheMgr, err := cache.New(store, filepath.Join(dir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vp := &stubVirtualMediaProvider{
+		pages: map[string][]VirtualPageMeta{
+			"rma:book:1": {{Index: 1, Name: "0001.png", MediaType: "image/png"}},
+		},
+		failBooks: map[string]error{
+			"rma:book:1": stubNotFoundErr{},
+		},
+	}
+	svc := NewService(store, nil, cacheMgr, slog.New(slog.NewTextHandler(io.Discard, nil))).WithVirtualMediaProvider(vp)
+	defer svc.Close()
+
+	// Out-of-bounds / NotFound on primary remote_ma replica must normalize to sql.ErrNoRows
+	// and NOT fall over to the local replica (which would have returned localPNG for page 1!).
+	if _, err := svc.ReadPage(ctx, uBooks[0], 1); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("ReadPage(NotFound virtual primary) = %v, want sql.ErrNoRows (no blind union failover)", err)
+	}
+}

@@ -96,6 +96,24 @@ func (s *Service) resolveVirtualLibrary(ctx context.Context, book database.Book)
 	return lib, true, nil
 }
 
+type virtualNotFoundErr interface {
+	NotFound() bool
+}
+
+func normalizeVirtualPageError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return sql.ErrNoRows
+	}
+	var nf virtualNotFoundErr
+	if errors.As(err, &nf) && nf.NotFound() {
+		return sql.ErrNoRows
+	}
+	return err
+}
+
 func (s *Service) listVirtualPages(ctx context.Context, lib database.Library, book database.Book) ([]PageEntry, error) {
 	vp := s.virtualMediaProvider()
 	if vp == nil {
@@ -105,7 +123,7 @@ func (s *Service) listVirtualPages(ctx context.Context, lib database.Library, bo
 	reportLoadStage(ctx, "indexing", "正在获取远端书库页面目录…")
 	metaPages, err := vp.ListVirtualPages(ctx, lib, book)
 	if err != nil {
-		return nil, err
+		return nil, normalizeVirtualPageError(err)
 	}
 	entries := make([]PageEntry, 0, len(metaPages))
 	for i, p := range metaPages {
@@ -163,7 +181,7 @@ func (s *Service) readVirtualPage(ctx context.Context, lib database.Library, boo
 	reportLoadStage(ctx, "downloading", "正在从远端书库拉取页面图像…")
 	content, err := vp.ReadVirtualPage(ctx, lib, book, pageNumber)
 	if err != nil {
-		return PageData{}, err
+		return PageData{}, normalizeVirtualPageError(err)
 	}
 	if name := strings.TrimSpace(content.FileName); name != "" {
 		entry.Name = name

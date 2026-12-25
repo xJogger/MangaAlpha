@@ -233,6 +233,11 @@ func New(ctx context.Context, options Options) (*App, error) {
 				srv.NotifyRemoteLibrarySynced(libraryID)
 			}
 		},
+		OnUnionRefresh: func(unionLibraryID string) {
+			if srv := httpSrvRef.Load(); srv != nil {
+				srv.NotifyRemoteLibrarySynced(unionLibraryID)
+			}
+		},
 		RangeCacheMaxBytes: func(ctx context.Context) int64 {
 			return store.Int64Setting(ctx, "range_cache_max_bytes", remotemount.DefaultRangeCacheMaxBytes)
 		},

@@ -1,6 +1,10 @@
+// In-process mock upstream MangaAlpha server with mount snapshot, SSE, and trap enforcement.
+// INVARIANT(§5.1)
+
 package remotemountmock
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -789,8 +793,10 @@ func (m *MockUpstreamMangaAlpha) handleSnapshot(w http.ResponseWriter, r *http.R
 
 	var (
 		fullSnapshot bool
+		cursorReset  bool
 		unchanged    bool
 		offset       int
+		afterCID     string
 		sinceRev     int64
 		isDelta      bool
 	)
@@ -798,10 +804,27 @@ func (m *MockUpstreamMangaAlpha) handleSnapshot(w http.ResponseWriter, r *http.R
 	switch {
 	case cursor == "":
 		fullSnapshot = true
+	case strings.HasPrefix(cursor, "cid:"):
+		rest := strings.TrimPrefix(cursor, "cid:")
+		b64CID, revStr, sepOK := strings.Cut(rest, ":rev:")
+		if sepOK {
+			decoded, decErr := base64.RawURLEncoding.DecodeString(b64CID)
+			revVal, revErr := strconv.ParseInt(revStr, 10, 64)
+			if decErr == nil && len(decoded) > 0 && revErr == nil && revVal >= 0 {
+				if revVal != curRev {
+					cursorReset = true
+				} else {
+					afterCID = string(decoded)
+				}
+			}
+		}
+		fullSnapshot = true
 	case strings.HasPrefix(cursor, "full:"):
 		parts := strings.Split(cursor, ":")
 		if len(parts) == 3 {
-			if off, err := strconv.Atoi(parts[2]); err == nil && off >= 0 {
+			if revVal, err := strconv.ParseInt(parts[1], 10, 64); err == nil && revVal != curRev {
+				cursorReset = true
+			} else if off, err := strconv.Atoi(parts[2]); err == nil && off >= 0 {
 				offset = off
 			}
 		}
@@ -874,7 +897,15 @@ func (m *MockUpstreamMangaAlpha) handleSnapshot(w http.ResponseWriter, r *http.R
 		}
 	} else {
 		fullSnapshot = true
-		for _, sid := range lib.seriesOrder {
+		sortedIDs := make([]string, 0, len(lib.seriesByID))
+		for sid := range lib.seriesByID {
+			if afterCID != "" && sid <= afterCID {
+				continue
+			}
+			sortedIDs = append(sortedIDs, sid)
+		}
+		slices.Sort(sortedIDs)
+		for _, sid := range sortedIDs {
 			st := lib.seriesByID[sid]
 			if st != nil {
 				allMatched = append(allMatched, cloneMASeries(st.series))
@@ -899,8 +930,9 @@ func (m *MockUpstreamMangaAlpha) handleSnapshot(w http.ResponseWriter, r *http.R
 	if hasMore {
 		if isDelta {
 			nextCursor = fmt.Sprintf("delta:%d:%d:%d", sinceRev, curRev, end)
-		} else {
-			nextCursor = fmt.Sprintf("full:%d:%d", curRev, end)
+		} else if len(pageSeries) > 0 {
+			lastKey := base64.RawURLEncoding.EncodeToString([]byte(pageSeries[len(pageSeries)-1].ID))
+			nextCursor = fmt.Sprintf("cid:%s:rev:%d", lastKey, curRev)
 		}
 	}
 
@@ -913,6 +945,7 @@ func (m *MockUpstreamMangaAlpha) handleSnapshot(w http.ResponseWriter, r *http.R
 		"nextCursor":       nextCursor,
 		"catalogRevision":  curRev,
 		"fullSnapshot":     fullSnapshot,
+		"cursorReset":      cursorReset,
 		"unchanged":        false,
 		"hasMore":          hasMore,
 		"series":           pageSeries,

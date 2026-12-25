@@ -958,7 +958,9 @@ func (s *Server) applyKomgaBookReadProgress(ctx context.Context, w http.Response
 	if s.kobo != nil && res.NewlyCompleted {
 		s.triggerKoboAutoPreconvertForUser(userID)
 	}
-	s.enqueueRemoteProgressPush(ctx, book, page, res.Completed, res.UpdatedAt)
+	if strings.TrimSpace(r.Header.Get(HeaderMAMountChain)) == "" {
+		s.enqueueRemoteProgressPush(ctx, book, page, res.Completed, res.UpdatedAt)
+	}
 	if !res.UpdatedAt.IsZero() {
 		w.Header().Set("X-FK115-Progress-Updated-At", res.UpdatedAt.UTC().Format(time.RFC3339Nano))
 	}
@@ -1171,7 +1173,9 @@ func (s *Server) serveKomgaPageImage(w http.ResponseWriter, r *http.Request, raw
 		}
 	}
 	s.thumbs.MaybeGenerate(book, pageNumber, page.Data)
-	if isExplicitPagePrefetch(r) {
+	if isExplicitPagePrefetch(r) ||
+		r.URL.Query().Get("updateProgress") == "0" ||
+		strings.TrimSpace(r.Header.Get(HeaderMAMountChain)) != "" {
 		return
 	}
 	if err := s.store.RecordBookPageProgress(r.Context(), book, pageNumber, page.TotalPages); err != nil {

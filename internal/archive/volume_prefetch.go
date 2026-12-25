@@ -241,6 +241,9 @@ func (p *VolumeIndexPrefetcher) process(job volumePrefetchJob) {
 	pages, err := p.buildIndex(ctx, next)
 	if err != nil {
 		p.recordFailure(nextKey, err)
+		if errors.Is(err, ErrVirtualRemoteBook) {
+			return
+		}
 		p.logger.Warn(
 			"next volume index prefetch failed",
 			"book", next.ID,
@@ -284,6 +287,8 @@ func volumePrefetchErrorReason(err error) string {
 		return "encrypted_archive"
 	case errors.Is(err, ErrMultiVolumeRAR):
 		return "multi_volume_rar"
+	case errors.Is(err, ErrVirtualRemoteBook):
+		return "virtual_remote_book"
 	default:
 		return "index_build_failed"
 	}

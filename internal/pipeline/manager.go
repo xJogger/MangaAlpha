@@ -638,7 +638,11 @@ func (m *Manager) execute(item pipelineJob) {
 			runCover bool
 		)
 		if item.sweep != nil {
-			incLocal, incRemote := sweepCoverApplicability(lib, item.sweep.ExtractLocalCover, item.sweep.ExtractRemoteCover)
+			var layerProviders []database.UnionLayerProviderSummary
+			if lib.EffectiveProvider() == database.ProviderUnion {
+				layerProviders, _ = m.store.UnionLibraryLayerProviders(ctx, lib.ID)
+			}
+			incLocal, incRemote := sweepCoverApplicability(lib, item.sweep.ExtractLocalCover, item.sweep.ExtractRemoteCover, layerProviders...)
 			if incLocal || incRemote {
 				runCover = true
 				m.updateProgress(item.runID, "cover", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
@@ -841,7 +845,7 @@ func (m *Manager) runAndWaitMetadata(ctx context.Context, libraryID string) (ext
 	}
 }
 
-func sweepCoverApplicability(lib database.Library, wantLocal, wantRemote bool) (includeLocal, includeRemote bool) {
+func sweepCoverApplicability(lib database.Library, wantLocal, wantRemote bool, layerProviders ...database.UnionLayerProviderSummary) (includeLocal, includeRemote bool) {
 	prov := lib.EffectiveProvider()
 	switch {
 	case prov == database.ProviderLocal:
@@ -850,12 +854,26 @@ func sweepCoverApplicability(lib database.Library, wantLocal, wantRemote bool) (
 		return false, false
 	case prov == database.ProviderUnion:
 		var hasLocal, hasRemote bool
-		for _, layer := range lib.UnionLayers {
-			lp := (database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()
-			if lp == database.ProviderLocal {
-				hasLocal = true
-			} else if database.IsPhysicalArchiveProvider(lp) {
-				hasRemote = true
+		if len(layerProviders) > 0 {
+			for _, layer := range layerProviders {
+				if !layer.Enabled {
+					continue
+				}
+				lp := (database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()
+				if lp == database.ProviderLocal {
+					hasLocal = true
+				} else if database.IsPhysicalArchiveProvider(lp) {
+					hasRemote = true
+				}
+			}
+		} else {
+			for _, layer := range lib.UnionLayers {
+				lp := (database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()
+				if lp == database.ProviderLocal {
+					hasLocal = true
+				} else if database.IsPhysicalArchiveProvider(lp) {
+					hasRemote = true
+				}
 			}
 		}
 		return wantLocal && hasLocal, wantRemote && hasRemote

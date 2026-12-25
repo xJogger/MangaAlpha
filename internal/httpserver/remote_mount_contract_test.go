@@ -937,3 +937,338 @@ func TestArchiveErrorForBookModelSuppressesVirtualEPUBDownloadURL(t *testing.T) 
 		}
 	}
 }
+
+// TestDualRealServersNSFWConsistencyZeroUpstreamPageProgressAndMutualUnionCycle exercises two real
+// in-process httpserver.Server instances wired end-to-end (real SQLite, archive, thumbnail, remotemount):
+//  1. Upstream admin has users.show_nsfw=0 (allow_nsfw=1) and exports an NSFW series -> downstream
+//     fetches cover (200), /pages (200), /pages/1 (200 valid PNG), and pushes read progress (204),
+//     while upstream users.show_nsfw stays 0 and upstream book_page_progress stays 0 rows;
+//     downstream /pages/99 returns 404 NOT_FOUND; non-AllowNSFW upstream user still gets 404.
+//  2. Mutual A(Union->B) <-> B(Union->A) read-page immediately returns 400 REMOTE_MOUNT_CYCLE_DETECTED
+//     with zero deadlock via multi-hop X-MA-Mount-Chain passthrough.
+func TestDualRealServersNSFWConsistencyZeroUpstreamPageProgressAndMutualUnionCycle(t *testing.T) {
+	ctx := t.Context()
+
+	type realNode struct {
+		dir      string
+		store    *database.Store
+		cacheMgr *cache.Manager
+		rmMgr    *remotemount.Manager
+		archSvc  *archive.Service
+		thumbs   *thumbnail.Service
+		srv      *Server
+		ts       *httptest.Server
+		adminKey string
+	}
+	newNode := func(name string) *realNode {
+		t.Helper()
+		dir := t.TempDir()
+		store, err := database.Open(filepath.Join(dir, name+".db"))
+		if err != nil {
+			t.Fatalf("open %s db: %v", name, err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		if _, err := store.ClaimAdmin(ctx, "admin", "AdminPass123!"); err != nil {
+			t.Fatalf("claim %s admin: %v", name, err)
+		}
+		adminKey, _, err := store.CreateAPIKey(ctx, name+"-key")
+		if err != nil {
+			t.Fatalf("create %s api key: %v", name, err)
+		}
+		cacheMgr, err := cache.New(store, filepath.Join(dir, "cache"))
+		if err != nil {
+			t.Fatalf("cache %s: %v", name, err)
+		}
+		t.Cleanup(func() { _ = cacheMgr.Close() })
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		rmMgr := remotemount.New(store, cacheMgr, logger, remotemount.WithAllowLoopbackForTest(true))
+		t.Cleanup(func() { _ = rmMgr.Close() })
+		scanMgr := scanner.New(store, nil, logger)
+		scanMgr.SetRemoteMountSyncer(rmMgr)
+		t.Cleanup(scanMgr.Close)
+		archSvc := archive.NewService(store, nil, cacheMgr, logger).WithVirtualMediaProvider(&contractArchiveAdapter{mgr: rmMgr})
+		t.Cleanup(archSvc.Close)
+		thumbs, err := thumbnail.NewWithDataDir(store, filepath.Join(dir, "thumbs"), dir, logger)
+		if err != nil {
+			t.Fatalf("thumbs %s: %v", name, err)
+		}
+		thumbs.WithVirtualCoverFetcher(&contractThumbAdapter{mgr: rmMgr})
+		t.Cleanup(thumbs.Close)
+		srv := New(store, nil, scanMgr, cacheMgr, archSvc, thumbs, nil, nil, RuntimeInfo{DataDir: dir}, logger).WithRemoteMount(rmMgr)
+		srv.remoteMountAllowLoopbackForTest = true
+		t.Cleanup(srv.Close)
+		ts := httptest.NewServer(srv.Handler())
+		t.Cleanup(ts.Close)
+		return &realNode{
+			dir: dir, store: store, cacheMgr: cacheMgr, rmMgr: rmMgr,
+			archSvc: archSvc, thumbs: thumbs, srv: srv, ts: ts, adminKey: adminKey,
+		}
+	}
+
+	nodeA := newNode("nodeA")
+	nodeB := newNode("nodeB")
+
+	// Seed a real physical CBZ + NSFW series on Server B; ensure Server B's admin has show_nsfw=0 in DB!
+	if _, err := nodeB.store.DB().ExecContext(ctx, `UPDATE users SET allow_nsfw=1, show_nsfw=0 WHERE id='admin'`); err != nil {
+		t.Fatal(err)
+	}
+	bRoot := filepath.Join(nodeB.dir, "phys-b")
+	writeContractCBZ(t, filepath.Join(bRoot, "SecretNSFW", "Vol01.cbz"), 0x5A)
+	bLib := database.Library{
+		ID: "lib_b_phys", Name: "BPhys", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + bRoot, RootPath: bRoot, Enabled: true,
+	}
+	if err := nodeB.store.UpsertLibrary(ctx, bLib); err != nil {
+		t.Fatal(err)
+	}
+	bScanRun, err := nodeB.srv.scanner.StartLibrary(ctx, bLib.ID, "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fin := waitContractScanRun(t, ctx, nodeB.srv.scanner, bScanRun.ID); fin.Status != "success" {
+		t.Fatalf("nodeB scan status=%s err=%s", fin.Status, fin.Error)
+	}
+	var bSeriesID, bBookID string
+	if err := nodeB.store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=?`, bLib.ID).Scan(&bSeriesID); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeB.store.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE series_id=?`, bSeriesID).Scan(&bBookID); err != nil {
+		t.Fatal(err)
+	}
+	// Mark series NSFW and generate a real thumbnail on Server B.
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := nodeB.store.DB().ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,title,is_nsfw,updated_at) VALUES(?,'NSFW Secret Series',1,?)
+ON CONFLICT(series_id) DO UPDATE SET title=excluded.title,is_nsfw=1`, bSeriesID, now); err != nil {
+		t.Fatal(err)
+	}
+	bBookModel, err := nodeB.store.BookByID(database.WithUserScope(ctx, database.UserScope{
+		UserID: "admin", IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true,
+	}), bBookID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeB.thumbs.GenerateWithOptions(ctx, bBookModel, remotemountmock.MakeValidPNG(64, 96, 0x33), true); err != nil {
+		t.Fatalf("generate nodeB cover: %v", err)
+	}
+	bLibFresh, err := nodeB.store.LibraryBasic(ctx, bLib.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Node A mounts Node B via remote_ma (push_progress=false initially) and enables show_nsfw=1 for admin A.
+	if _, err := nodeA.store.DB().ExecContext(ctx, `UPDATE users SET allow_nsfw=1, show_nsfw=1 WHERE id='admin'`); err != nil {
+		t.Fatal(err)
+	}
+	acctAtoB, err := nodeA.store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "MountB", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: nodeB.ts.URL,
+		AuthMode: database.RemoteAuthModeAPIKey, Secret: nodeB.adminKey, PushProgress: false,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	libAfromB := database.Library{
+		ID: "lib_a_from_b", Name: "FromB", ProviderType: database.ProviderRemoteMA,
+		RemoteAccountID: acctAtoB.ID, RemoteTargetID: bLibFresh.PublicID(),
+		RootCID: "remotema:" + acctAtoB.ID + ":" + bLibFresh.PublicID(), Enabled: true,
+	}
+	if err := nodeA.store.UpsertLibrary(ctx, libAfromB); err != nil {
+		t.Fatal(err)
+	}
+	if counts, err := nodeA.rmMgr.SyncLibrary(ctx, libAfromB); err != nil || counts.Series != 1 || counts.Books != 1 {
+		t.Fatalf("nodeA SyncLibrary(from nodeB) = %+v err=%v", counts, err)
+	}
+
+	var aSeriesShort, aBookShort string
+	if err := nodeA.store.DB().QueryRowContext(ctx, `SELECT short_id FROM series WHERE library_id=?`, libAfromB.ID).Scan(&aSeriesShort); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeA.store.DB().QueryRowContext(ctx, `SELECT short_id FROM books WHERE library_id=?`, libAfromB.ID).Scan(&aBookShort); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1a. Downstream fetches NSFW series cover -> 200 OK image/* (even though nodeB admin has show_nsfw=0!).
+	covRec := doMountAPIReq(nodeA.srv, http.MethodGet, "/api/v1/series/"+aSeriesShort+"/thumbnail", nodeA.adminKey, nil)
+	if covRec.Code != http.StatusOK || !strings.HasPrefix(covRec.Header().Get("Content-Type"), "image/") {
+		t.Fatalf("nodeA NSFW series cover = %d ct=%q body=%s", covRec.Code, covRec.Header().Get("Content-Type"), covRec.Body.String())
+	}
+
+	// 1b. Downstream lists pages -> 200 OK (1 page).
+	pagesRec := doMountAPIReq(nodeA.srv, http.MethodGet, "/api/v1/books/"+aBookShort+"/pages", nodeA.adminKey, nil)
+	if pagesRec.Code != http.StatusOK {
+		t.Fatalf("nodeA /pages = %d body=%s", pagesRec.Code, pagesRec.Body.String())
+	}
+
+	// 1c. Downstream reads page 1 -> 200 OK valid PNG.
+	p1Rec := doMountAPIReq(nodeA.srv, http.MethodGet, "/api/v1/books/"+aBookShort+"/pages/1", nodeA.adminKey, nil)
+	if p1Rec.Code != http.StatusOK {
+		t.Fatalf("nodeA /pages/1 = %d body=%s", p1Rec.Code, p1Rec.Body.String())
+	}
+	if _, err := png.DecodeConfig(bytes.NewReader(p1Rec.Body.Bytes())); err != nil {
+		t.Fatalf("nodeA /pages/1 did not return valid PNG: %v", err)
+	}
+
+	// 1d. Upstream Server B users.show_nsfw MUST remain 0 AND book_page_progress MUST have 0 rows!
+	var bShowNSFW int
+	if err := nodeB.store.DB().QueryRowContext(ctx, `SELECT show_nsfw FROM users WHERE id='admin'`).Scan(&bShowNSFW); err != nil || bShowNSFW != 0 {
+		t.Fatalf("nodeB admin show_nsfw mutated to %d (err=%v), want 0", bShowNSFW, err)
+	}
+	var bPageProgRows int
+	if err := nodeB.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_page_progress`).Scan(&bPageProgRows); err != nil || bPageProgRows != 0 {
+		t.Fatalf("nodeB book_page_progress polluted with %d rows (err=%v), want 0", bPageProgRows, err)
+	}
+
+	// 1e. Out-of-bounds page 99 on Node A returns 404 NOT_FOUND (not 502!).
+	p99Rec := doMountAPIReq(nodeA.srv, http.MethodGet, "/api/v1/books/"+aBookShort+"/pages/99", nodeA.adminKey, nil)
+	if p99Rec.Code != http.StatusNotFound {
+		t.Fatalf("nodeA /pages/99 = %d body=%s, want 404", p99Rec.Code, p99Rec.Body.String())
+	}
+
+	// 1f. Progress pushback to Node B (with X-MA-Mount-Chain on NSFW book while nodeB show_nsfw=0) returns 204!
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/books/"+bBookModel.PublicID()+"/read-progress", strings.NewReader(`{"page":1,"completed":true}`))
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchReq.Header.Set("X-API-Key", nodeB.adminKey)
+	patchReq.Header.Set(HeaderMAMountChain, "downstream-node-a")
+	patchRec := httptest.NewRecorder()
+	nodeB.srv.Handler().ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusNoContent {
+		t.Fatalf("nodeB mount-chained NSFW progress pushback = %d body=%s, want 204", patchRec.Code, patchRec.Body.String())
+	}
+
+	// 1g. Non-AllowNSFW user on Node B (even with can_mount=1 & X-MA-Mount-Chain) MUST still get 404 on NSFW cover/page!
+	safeUser, err := nodeB.store.CreateUser(ctx, database.CreateUserInput{
+		Username: "safe-mounter", Password: "SafePassword123!",
+		AllLibraries: false, AllowedLibraryIDs: []string{bLib.ID}, MountableLibraryIDs: []string{bLib.ID}, AllowNSFW: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	safeKey, _, err := nodeB.store.CreateAPIKey(database.WithUserScope(ctx, safeUser.Scope()), "safe-mounter-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bSeriesShort string
+	_ = nodeB.store.DB().QueryRowContext(ctx, `SELECT short_id FROM series WHERE id=?`, bSeriesID).Scan(&bSeriesShort)
+	safeCovRec := doMountAPIReq(nodeB.srv, http.MethodGet, "/api/v1/series/"+bSeriesShort+"/thumbnail", safeKey, map[string]string{
+		HeaderMAMountChain: "downstream-node-a",
+	})
+	if safeCovRec.Code != http.StatusNotFound {
+		t.Fatalf("non-AllowNSFW user got %d on NSFW thumbnail with X-MA-Mount-Chain, want 404", safeCovRec.Code)
+	}
+	safePageRec := doMountAPIReq(nodeB.srv, http.MethodGet, "/api/v1/books/"+bBookModel.PublicID()+"/pages/1", safeKey, map[string]string{
+		HeaderMAMountChain: "downstream-node-a",
+	})
+	if safePageRec.Code != http.StatusNotFound {
+		t.Fatalf("non-AllowNSFW user got %d on NSFW page with X-MA-Mount-Chain, want 404", safePageRec.Code)
+	}
+
+	// 2. Real mutual A(Union -> B) <-> B(Union -> A) cycle detection: zero deadlock, HTTP 400 REMOTE_MOUNT_CYCLE_DETECTED!
+	acctBtoA, err := nodeB.store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "MountA", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: nodeA.ts.URL,
+		AuthMode: database.RemoteAuthModeAPIKey, Secret: nodeA.adminKey,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	libAMember := database.Library{
+		ID: "lib_a_cyc_mem", Name: "ACycMem", ProviderType: database.ProviderRemoteMA,
+		RemoteAccountID: acctAtoB.ID, RemoteTargetID: "union_b",
+		RootCID: "remotema:" + acctAtoB.ID + ":union_b", Enabled: true,
+	}
+	libBMember := database.Library{
+		ID: "lib_b_cyc_mem", Name: "BCycMem", ProviderType: database.ProviderRemoteMA,
+		RemoteAccountID: acctBtoA.ID, RemoteTargetID: "union_a",
+		RootCID: "remotema:" + acctBtoA.ID + ":union_a", Enabled: true,
+	}
+	if err := nodeA.store.UpsertLibrary(ctx, libAMember); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeB.store.UpsertLibrary(ctx, libBMember); err != nil {
+		t.Fatal(err)
+	}
+	unionA, _, err := nodeA.store.CreateUnionLibrary(ctx, "UnionA", true, []string{libAMember.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unionB, _, err := nodeB.store.CreateUnionLibrary(ctx, "UnionB", true, []string{libBMember.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed mutual virtual books inside each member library and refresh both unions so:
+	// UnionA book (pubID = 0BKCYCA000001) -> remote_ma points to UnionB book (0BKCYCB000001) -> remote_ma points back to UnionA book (0BKCYCA000001)!
+	for _, seed := range []struct {
+		st        *database.Store
+		memLibID  string
+		seriesID  string
+		seriesSID string
+		bookID    string
+		bookSID   string
+		targetBK  string
+	}{
+		{nodeA.store, libAMember.ID, "s_cyc_a", "0SRCYCA000001", "b_cyc_a", "0BKMEMA000001", "0BKCYCB000001"},
+		{nodeB.store, libBMember.ID, "s_cyc_b", "0SRCYCB000001", "b_cyc_b", "0BKMEMB000001", "0BKCYCA000001"},
+	} {
+		if _, err := seed.st.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,?,1,?,?,'cyc')`,
+			seed.seriesID, seed.seriesSID, seed.memLibID, "rma:series:cyc", "CycleSeries", "Mem/CycleSeries", now, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := seed.st.DB().ExecContext(ctx, `
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,?,?,100,?,'sha',1,?,?,'cyc')`,
+			seed.bookID, seed.bookSID, seed.seriesID, seed.memLibID,
+			remotemount.PrefixRMABook+seed.targetBK, "rma:series:cyc", "01.cbz", seed.targetBK, now, now); err != nil {
+			t.Fatal(err)
+		}
+		// Pre-seed page_count=1 so ReadPage goes straight into /pages/1 proxy chain!
+		if _, err := seed.st.DB().ExecContext(ctx, `
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at)
+VALUES(?,'v1',1,'[]',?,?)`, seed.bookID, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := nodeA.store.RefreshUnionLibrary(ctx, unionA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nodeB.store.RefreshUnionLibrary(ctx, unionB.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Pin union book short_ids to match the cross-node targets cleanly.
+	var unionABookID, unionBBookID string
+	if err := nodeA.store.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE library_id=?`, unionA.ID).Scan(&unionABookID); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeB.store.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE library_id=?`, unionB.ID).Scan(&unionBBookID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nodeA.store.DB().ExecContext(ctx, `UPDATE books SET short_id='0BKCYCA000001' WHERE id=?`, unionABookID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nodeB.store.DB().ExecContext(ctx, `UPDATE books SET short_id='0BKCYCB000001' WHERE id=?`, unionBBookID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read page 1 from Node A over real HTTP with a tight 5s timeout -> MUST return 400 REMOTE_MOUNT_CYCLE_DETECTED!
+	cycCtx, cycCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cycCancel()
+	cycReq, err := http.NewRequestWithContext(cycCtx, http.MethodGet, nodeA.ts.URL+"/api/v1/books/0BKCYCA000001/pages/1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cycReq.Header.Set("X-API-Key", nodeA.adminKey)
+	cycResp, err := http.DefaultClient.Do(cycReq)
+	if err != nil {
+		t.Fatalf("mutual A<->B cycle HTTP request failed: %v", err)
+	}
+	defer cycResp.Body.Close()
+	cycBody, _ := io.ReadAll(cycResp.Body)
+	if cycResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("mutual A<->B cycle status = %d body=%s, want 400 REMOTE_MOUNT_CYCLE_DETECTED", cycResp.StatusCode, string(cycBody))
+	}
+	var cycErr map[string]any
+	if err := json.Unmarshal(cycBody, &cycErr); err != nil || cycErr["error"] != "REMOTE_MOUNT_CYCLE_DETECTED" {
+		t.Fatalf("mutual A<->B cycle body = %s, want error=REMOTE_MOUNT_CYCLE_DETECTED", string(cycBody))
+	}
+}

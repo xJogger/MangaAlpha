@@ -44,10 +44,21 @@ func (m *Manager) ListVirtualPages(ctx context.Context, lib database.Library, bo
 		return nil, err
 	}
 
-	val, err, _ := rt.sf.Do("list_pages:"+memKey, func() (any, error) {
-		if cached, ok := m.getCachedVirtualPages(memKey); ok {
-			return cached, nil
+	incomingChain := IncomingMountChainFromContext(ctx)
+	sfKey := "list_pages:" + memKey
+	if incomingChain != "" {
+		sfKey += "\x00" + incomingChain
+	}
+
+	ch := rt.sf.DoChan(sfKey, func() (any, error) {
+		if incomingChain == "" {
+			if cached, ok := m.getCachedVirtualPages(memKey); ok {
+				return cached, nil
+			}
 		}
+		sfCtx, sfCancel := context.WithTimeout(WithIncomingMountChain(m.baseContext(), incomingChain), controlHTTPTimeout)
+		defer sfCancel()
+
 		started := time.Now()
 		var cached []cachedVirtualPage
 
@@ -57,7 +68,7 @@ func (m *Manager) ListVirtualPages(ctx context.Context, lib database.Library, bo
 			if !ok {
 				return nil, fmt.Errorf("invalid remote_ma book file_id %q", book.FileID)
 			}
-			pages, fetchErr := m.maFetchBookPages(ctx, acct, rt, remoteBookID)
+			pages, fetchErr := m.maFetchBookPages(sfCtx, acct, rt, remoteBookID)
 			if fetchErr != nil {
 				return nil, fetchErr
 			}
@@ -78,7 +89,7 @@ func (m *Manager) ListVirtualPages(ctx context.Context, lib database.Library, bo
 			if convErr != nil || chID <= 0 {
 				return nil, fmt.Errorf("invalid suwayomi chapter id %q", rawChID)
 			}
-			pagePaths, fetchErr := m.suwayomiFetchChapterPages(ctx, acct, rt, chID)
+			pagePaths, fetchErr := m.suwayomiFetchChapterPages(sfCtx, acct, rt, chID)
 			if fetchErr != nil {
 				return nil, fetchErr
 			}
@@ -112,18 +123,23 @@ func (m *Manager) ListVirtualPages(ctx context.Context, lib database.Library, bo
 
 		if len(cached) > 0 {
 			m.putCachedVirtualPages(memKey, cached)
-			m.recordVirtualPageSummary(ctx, book.ID, ver, len(cached), time.Since(started))
+			m.recordVirtualPageSummary(sfCtx, book.ID, ver, len(cached), time.Since(started))
 			if m.cfg.hooks.OnBookPagesIndexed != nil {
 				m.cfg.hooks.OnBookPagesIndexed(book.ID, len(cached))
 			}
 		}
 		return cached, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		cached, _ := res.Val.([]cachedVirtualPage)
+		return extractVirtualPages(cached), nil
 	}
-	cached, _ := val.([]cachedVirtualPage)
-	return extractVirtualPages(cached), nil
 }
 
 // ReadVirtualPage streams a single 1-based page from local cache.TypeRange or fetches,
@@ -176,9 +192,18 @@ func (m *Manager) ReadVirtualPage(ctx context.Context, lib database.Library, boo
 		return VirtualPageData{}, err
 	}
 
-	val, err, _ := rt.sf.Do("read_page:"+rangeKey, func() (any, error) {
-		if m.cacheMgr != nil {
-			if raw, hit, err := m.cacheMgr.Get(ctx, cache.TypeRange, rangeKey); err == nil && hit {
+	incomingChain := IncomingMountChainFromContext(ctx)
+	sfKey := "read_page:" + rangeKey
+	if incomingChain != "" {
+		sfKey += "\x00" + incomingChain
+	}
+
+	ch := rt.sf.DoChan(sfKey, func() (any, error) {
+		sfCtx, sfCancel := context.WithTimeout(WithIncomingMountChain(m.baseContext(), incomingChain), mediaReadIdleTimeout+controlHTTPTimeout)
+		defer sfCancel()
+
+		if incomingChain == "" && m.cacheMgr != nil {
+			if raw, hit, err := m.cacheMgr.Get(sfCtx, cache.TypeRange, rangeKey); err == nil && hit {
 				if mediaType, vErr := validateRemoteImageData(raw); vErr == nil {
 					return VirtualPageData{
 						Data:      raw,
@@ -189,7 +214,7 @@ func (m *Manager) ReadVirtualPage(ctx context.Context, lib database.Library, boo
 			}
 		}
 
-		release, semErr := rt.acquirePageSlot(ctx)
+		release, semErr := rt.acquirePageSlot(sfCtx)
 		if semErr != nil {
 			return VirtualPageData{}, semErr
 		}
@@ -202,9 +227,9 @@ func (m *Manager) ReadVirtualPage(ctx context.Context, lib database.Library, boo
 		)
 		switch provider {
 		case database.ProviderRemoteMA:
-			raw, mediaType, fetchErr = m.maFetchBookPageBytes(ctx, acct, rt, remoteBookID, pageNum)
+			raw, mediaType, fetchErr = m.maFetchBookPageBytes(sfCtx, acct, rt, remoteBookID, pageNum)
 		case database.ProviderSuwayomi:
-			raw, mediaType, fetchErr = m.readSuwayomiPageBytes(ctx, acct, rt, lib, book, ver, pageNum)
+			raw, mediaType, fetchErr = m.readSuwayomiPageBytes(sfCtx, acct, rt, lib, book, ver, pageNum)
 		default:
 			return VirtualPageData{}, fmt.Errorf("%w: %s", ErrUnsupportedProvider, provider)
 		}
@@ -213,15 +238,13 @@ func (m *Manager) ReadVirtualPage(ctx context.Context, lib database.Library, boo
 		}
 
 		if m.cacheMgr != nil {
-			maxBytes := m.rangeCacheMaxBytes(ctx)
-			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			if database.OptionalCacheWrites(ctx) {
-				writeCtx = database.WithOptionalCacheWrites(writeCtx, m.logger)
-			}
+			maxBytes := m.rangeCacheMaxBytes(sfCtx)
+			writeCtx, cancel := context.WithTimeout(m.baseContext(), 2*time.Second)
+			writeCtx = database.WithOptionalCacheWrites(writeCtx, m.logger)
 			putErr := m.cacheMgr.Put(writeCtx, cache.TypeRange, rangeKey, raw, maxBytes)
 			cancel()
 			if putErr != nil {
-				if filtered := database.OptionalCacheWriteError(ctx, "put remote page cache", putErr); filtered != nil {
+				if filtered := database.OptionalCacheWriteError(writeCtx, "put remote page cache", putErr); filtered != nil {
 					m.logger.Warn("cache remote page failed", "key", rangeKey, "error", filtered)
 				}
 			}
@@ -233,11 +256,16 @@ func (m *Manager) ReadVirtualPage(ctx context.Context, lib database.Library, boo
 			FileName:  fmt.Sprintf("%04d%s", pageNum, extFromMimeType(mediaType)),
 		}, nil
 	})
-	if err != nil {
-		return VirtualPageData{}, err
+	select {
+	case <-ctx.Done():
+		return VirtualPageData{}, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return VirtualPageData{}, res.Err
+		}
+		data, _ := res.Val.(VirtualPageData)
+		return data, nil
 	}
-	res, _ := val.(VirtualPageData)
-	return res, nil
 }
 
 func (m *Manager) readSuwayomiPageBytes(

@@ -3,6 +3,7 @@ package remotemount
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -40,7 +41,7 @@ const (
 	DefaultSSEBackoffMin        = 2 * time.Second
 	DefaultSSEBackoffMax        = 60 * time.Second
 	DefaultMaxPageConcurrency   = 4
-	DefaultRangeCacheMaxBytes   = int64(512 << 20)
+	DefaultRangeCacheMaxBytes   = 512 << 20
 
 	controlHTTPTimeout     = 30 * time.Second
 	mediaReadIdleTimeout   = 45 * time.Second
@@ -66,10 +67,43 @@ var (
 	// ErrUnsupportedProvider is returned when a library is neither remote_ma nor suwayomi.
 	ErrUnsupportedProvider = errors.New("library is not a remote mount provider")
 	// ErrInvalidPageNumber is returned when a requested 1-based page number is invalid.
-	ErrInvalidPageNumber = errors.New("invalid virtual page number")
+	ErrInvalidPageNumber error = remoteNotFoundError("invalid virtual page number")
+	// ErrRemoteNotFound is returned when an upstream explicitly responds with HTTP 404 Not Found.
+	ErrRemoteNotFound error = remoteNotFoundError("remote resource not found")
 	// ErrAccountNotConfigured is returned when a remote library lacks an account or target binding.
 	ErrAccountNotConfigured = errors.New("remote mount library is missing account or target configuration")
 )
+
+type remoteNotFoundError string
+
+func (e remoteNotFoundError) Error() string  { return string(e) }
+func (e remoteNotFoundError) NotFound() bool { return true }
+func (e remoteNotFoundError) Unwrap() error  { return sql.ErrNoRows }
+
+type incomingMountChainKey struct{}
+
+// WithIncomingMountChain attaches a normalized incoming X-MA-Mount-Chain header
+// value to ctx so outbound remote_ma proxy calls append this instance's ID
+// instead of resetting the hop chain.
+func WithIncomingMountChain(ctx context.Context, chain string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	chain = strings.TrimSpace(chain)
+	if chain == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, incomingMountChainKey{}, chain)
+}
+
+// IncomingMountChainFromContext returns any incoming X-MA-Mount-Chain header attached to ctx.
+func IncomingMountChainFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	val, _ := ctx.Value(incomingMountChainKey{}).(string)
+	return strings.TrimSpace(val)
+}
 
 // VirtualPage describes a single page exposed by a remote virtual book.
 type VirtualPage struct {

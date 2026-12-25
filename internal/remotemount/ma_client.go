@@ -41,6 +41,7 @@ type maSnapshotResponse struct {
 	NextCursor       string             `json:"nextCursor"`
 	CatalogRevision  int64              `json:"catalogRevision"`
 	FullSnapshot     bool               `json:"fullSnapshot"`
+	CursorReset      bool               `json:"cursorReset"`
 	Unchanged        bool               `json:"unchanged"`
 	HasMore          bool               `json:"hasMore"`
 	Series           []maSnapshotSeries `json:"series"`
@@ -97,8 +98,19 @@ type maErrorEnvelope struct {
 }
 
 func applyMAAuthHeaders(req *http.Request, acct database.RemoteAccount, localInstanceID string) {
-	if localInstanceID != "" {
-		req.Header.Set(HeaderMAMountChain, localInstanceID)
+	incoming := IncomingMountChainFromContext(req.Context())
+	local := strings.TrimSpace(localInstanceID)
+	var chain string
+	switch {
+	case incoming != "" && local != "":
+		chain = incoming + "," + local
+	case incoming != "":
+		chain = incoming
+	case local != "":
+		chain = local
+	}
+	if chain != "" {
+		req.Header.Set(HeaderMAMountChain, chain)
 	}
 	switch acct.AuthMode {
 	case database.RemoteAuthModeAPIKey:
@@ -143,6 +155,9 @@ func classifyMAHTTPError(statusCode int, body []byte) error {
 		if env.Code == "REMOTE_SELF_MOUNT_LOOP" || env.Error == "REMOTE_SELF_MOUNT_LOOP" {
 			return ErrSelfMountLoop
 		}
+	}
+	if statusCode == http.StatusNotFound {
+		return fmt.Errorf("%w: remote_ma upstream HTTP 404", ErrRemoteNotFound)
 	}
 	if isTransientHTTPStatus(statusCode) {
 		return fmt.Errorf("%w: remote_ma upstream HTTP %d", ErrTransientUpstream, statusCode)
@@ -448,7 +463,7 @@ func (m *Manager) maFetchBookPageBytes(
 	}
 
 	endpoint := strings.TrimRight(acct.BaseURL, "/") + "/api/v1/books/" +
-		url.PathEscape(strings.TrimSpace(remoteBookID)) + "/pages/" + strconv.Itoa(pageNum)
+		url.PathEscape(strings.TrimSpace(remoteBookID)) + "/pages/" + strconv.Itoa(pageNum) + "?updateProgress=0"
 
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

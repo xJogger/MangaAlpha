@@ -65,13 +65,17 @@ func desiredTrackerProgress(snap database.BangumiTrackerSeriesSnapshot, explicit
 		ignoredExtras[keyword] = true
 	}
 
+	seriesText := normalizeVolumeText(strings.TrimSpace(snap.SeriesName + " " + snap.SeriesRelativePath))
+	suwayomiBareChapters := snap.TreatBareNumbersAsChapters ||
+		(database.Library{ProviderType: snap.ProviderType}).EffectiveProvider() == database.ProviderSuwayomi
+
 	books := make([]trackerBookProgress, len(snap.Books))
 	bareCount, maxBare, lowerPart := 0, 0, 2.0
 	if len(books) >= 3 {
 		lowerPart = 3
 	}
 	for i, book := range snap.Books {
-		progress := classifyTrackerBook(book, ignoredExtras)
+		progress := classifyTrackerBook(book, ignoredExtras, book.IsSuwayomiChapter || suwayomiBareChapters)
 		books[i] = progress
 		if progress.kind == trackerBareNumber {
 			bareCount++
@@ -82,9 +86,6 @@ func desiredTrackerProgress(snap database.BangumiTrackerSeriesSnapshot, explicit
 		}
 	}
 
-	seriesText := normalizeVolumeText(strings.TrimSpace(snap.SeriesName + " " + snap.SeriesRelativePath))
-	suwayomiBareChapters := snap.TreatBareNumbersAsChapters ||
-		(database.Library{ProviderType: snap.ProviderType}).EffectiveProvider() == database.ProviderSuwayomi
 	bareAreChapters := suwayomiBareChapters ||
 		(trackerSeriesChaptersRe.MatchString(seriesText) && !trackerSeriesVolumesRe.MatchString(seriesText))
 	if !bareAreChapters && totalVolumes > 0 {
@@ -151,7 +152,7 @@ func desiredTrackerProgress(snap database.BangumiTrackerSeriesSnapshot, explicit
 	return collectionType, volume, episode
 }
 
-func classifyTrackerBook(book database.BangumiTrackerBookEntry, ignoredExtras map[string]bool) trackerBookProgress {
+func classifyTrackerBook(book database.BangumiTrackerBookEntry, ignoredExtras map[string]bool, isSuwayomi bool) trackerBookProgress {
 	stem := normalizeVolumeText(stripArchiveExt(book.Name))
 	title := normalizeVolumeText(book.MetaTitle)
 	surfaces := [2]string{stem, title}
@@ -164,15 +165,17 @@ func classifyTrackerBook(book database.BangumiTrackerBookEntry, ignoredExtras ma
 			return trackerBookProgress{kind: trackerVolume, number: n}
 		}
 	}
-	for _, name := range surfaces {
-		part := extractPartKind(name)
-		if part == "" {
-			if m := trackerVolumePartRe.FindStringSubmatch(name); m != nil {
-				part = firstNonEmpty(m[1], m[2])
+	if !isSuwayomi {
+		for _, name := range surfaces {
+			part := extractPartKind(name)
+			if part == "" {
+				if m := trackerVolumePartRe.FindStringSubmatch(name); m != nil {
+					part = firstNonEmpty(m[1], m[2])
+				}
 			}
-		}
-		if part != "" {
-			return trackerBookProgress{kind: trackerVolume, part: part}
+			if part != "" {
+				return trackerBookProgress{kind: trackerVolume, part: part}
+			}
 		}
 	}
 	metaNumber := trackerBareNumberValue(normalizeVolumeText(book.MetaNumber))
@@ -202,6 +205,13 @@ func classifyTrackerBook(book database.BangumiTrackerBookEntry, ignoredExtras ma
 	}
 	if metaNumber > 0 {
 		return trackerBookProgress{kind: trackerBareNumber, number: metaNumber, seriesEnd: seriesEnd}
+	}
+	if isSuwayomi {
+		ep := 0.0
+		if !math.IsNaN(book.EffectiveNumberSort) && !math.IsInf(book.EffectiveNumberSort, 0) && book.EffectiveNumberSort > 0 {
+			ep = book.EffectiveNumberSort
+		}
+		return trackerBookProgress{kind: trackerChapter, number: ep, seriesEnd: seriesEnd}
 	}
 	return trackerBookProgress{kind: trackerVolume}
 }

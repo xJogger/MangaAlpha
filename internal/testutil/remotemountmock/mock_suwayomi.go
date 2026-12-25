@@ -1,3 +1,6 @@
+// In-process mock Suwayomi GraphQL/REST server with zero-fetch trap enforcement.
+// INVARIANT(§5.1)
+
 package remotemountmock
 
 import (

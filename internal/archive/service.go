@@ -118,7 +118,7 @@ func NewServiceWithWebDAV(
 	})
 	service.volumePrefetch = newVolumeIndexPrefetcher(
 		store, func(ctx context.Context, book database.Book) ([]PageEntry, error) {
-			return service.ListPages(WithoutComicInfoCaching(ctx), book)
+			return service.ListPages(WithPhysicalArchiveOnly(WithoutComicInfoCaching(ctx)), book)
 		}, logger,
 	)
 	if store != nil {

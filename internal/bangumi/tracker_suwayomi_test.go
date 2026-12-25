@@ -150,6 +150,46 @@ func TestDesiredTrackerProgressSuwayomiBareChapters(t *testing.T) {
 			wantVol: 2,
 			wantEp:  142,
 		},
+		{
+			name: "suwayomi numberless pure subtitle and 前篇/后篇 fall back to EffectiveNumberSort as ep never vol",
+			snap: database.BangumiTrackerSeriesSnapshot{
+				SeriesName:                 "无数字副标题连载",
+				ProviderType:               database.ProviderSuwayomi,
+				TreatBareNumbersAsChapters: true,
+				SeriesStatus:               "ONGOING",
+				TotalBookCount:             &totalVol15,
+				Books: []database.BangumiTrackerBookEntry{
+					{BookID: "sub-1", Name: "[ScanA] 黎明.cbz", EffectiveNumberSort: 140, Completed: true, IsSuwayomiChapter: true},
+					{BookID: "sub-2", Name: "[ScanA] 前篇.cbz", EffectiveNumberSort: 141, Completed: true, IsSuwayomiChapter: true},
+					{BookID: "sub-3", Name: "[ScanA] 后篇.cbz", EffectiveNumberSort: 150, Completed: true, IsSuwayomiChapter: true},
+				},
+				TotalBooks:     3,
+				CompletedCount: 3,
+				AllCompleted:   true,
+			},
+			wantVol: 0,
+			wantEp:  150,
+		},
+		{
+			name: "mixed union suwayomi numberless chapter with 前篇 does not inflate volume count",
+			snap: database.BangumiTrackerSeriesSnapshot{
+				SeriesName:                 "混合纯副标题",
+				ProviderType:               database.ProviderUnion,
+				TreatBareNumbersAsChapters: false,
+				SeriesStatus:               "ONGOING",
+				TotalBookCount:             &totalVol5,
+				Books: []database.BangumiTrackerBookEntry{
+					{BookID: "phys-1", Name: "Vol.01.cbz", EffectiveNumberSort: 1, Completed: true, IsSuwayomiChapter: false},
+					{BookID: "suw-sub-1", Name: "[ScanA] 黎明.cbz", EffectiveNumberSort: 142, Completed: true, IsSuwayomiChapter: true},
+					{BookID: "suw-sub-2", Name: "[ScanA] 前篇.cbz", EffectiveNumberSort: 143, Completed: true, IsSuwayomiChapter: true},
+				},
+				TotalBooks:     3,
+				CompletedCount: 3,
+				AllCompleted:   true,
+			},
+			wantVol: 1,
+			wantEp:  143,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gotType, gotVol, gotEp := desiredTrackerProgress(tc.snap, false)

@@ -19,6 +19,8 @@ func (m *Manager) syncRemoteMA(ctx context.Context, lib database.Library) (SyncC
 		return SyncCounts{}, database.ErrRemoteAccountKindMismatch
 	}
 
+	const maxSnapshotRevisionRestarts = 2
+
 	reqCursor := strings.TrimSpace(lib.RemoteSyncCursor)
 	_ = parseRemoteCursor(reqCursor)
 
@@ -28,6 +30,8 @@ func (m *Manager) syncRemoteMA(ctx context.Context, lib database.Library) (SyncC
 		fullSnapshot  bool
 		finalCursor   string
 		upstreamID    string
+		snapshotRev   int64
+		restarts      int
 		seenCursors   = make(map[string]struct{})
 		pageIteration = 0
 	)
@@ -65,8 +69,34 @@ func (m *Manager) syncRemoteMA(ctx context.Context, lib database.Library) (SyncC
 				return m.currentLibraryCounts(ctx, lib.ID)
 			}
 			fullSnapshot = snap.FullSnapshot
-		} else if snap.FullSnapshot {
-			fullSnapshot = true
+			snapshotRev = snap.CatalogRevision
+		} else {
+			if snap.CursorReset {
+				restarts++
+				if restarts > maxSnapshotRevisionRestarts {
+					return SyncCounts{}, fmt.Errorf("%w: remote_ma snapshot revision drifted repeatedly during pagination", ErrTransientUpstream)
+				}
+				allSeries = nil
+				deletedIDs = nil
+				seenCursors = make(map[string]struct{})
+				fullSnapshot = snap.FullSnapshot
+				snapshotRev = snap.CatalogRevision
+			} else if snapshotRev > 0 && snap.CatalogRevision > 0 && snap.CatalogRevision != snapshotRev {
+				restarts++
+				if restarts > maxSnapshotRevisionRestarts {
+					return SyncCounts{}, fmt.Errorf("%w: remote_ma snapshot revision drifted repeatedly during pagination", ErrTransientUpstream)
+				}
+				allSeries = nil
+				deletedIDs = nil
+				seenCursors = make(map[string]struct{})
+				fullSnapshot = false
+				snapshotRev = 0
+				reqCursor = ""
+				pageIteration = 0
+				continue
+			} else if snap.FullSnapshot {
+				fullSnapshot = true
+			}
 		}
 
 		allSeries = append(allSeries, snap.Series...)
@@ -161,9 +191,14 @@ func (m *Manager) syncRemoteMA(ctx context.Context, lib database.Library) (SyncC
 		}
 	}
 
+	hasCustomChain, err := m.store.HasCustomLibraryMetadataSources(ctx, lib.ID)
+	if err != nil {
+		return SyncCounts{}, err
+	}
+
 	commitRes, err := m.commitRemoteCatalog(ctx, lib, remoteCatalogBatch{
 		FullSnapshot:        fullSnapshot,
-		PreserveLocalScrape: false,
+		PreserveLocalScrape: hasCustomChain,
 		SeenScanID:          "remote_ma",
 		Series:              desiredSeries,
 		DeletedSeriesCIDs:   deletedCIDs,

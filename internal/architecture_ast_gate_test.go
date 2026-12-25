@@ -129,6 +129,46 @@ var packageDependencyRules = []depRule{
 		forbiddenPkgPrefix: "internal/extmeta",
 		reason:             "unidirectional scrape dependency invariant: internal/bangumi must never import internal/extmeta",
 	},
+	{
+		sourcePkgPrefix:    "internal/remotemount",
+		forbiddenPkgPrefix: "internal/archive",
+		reason:             "layering invariant: internal/remotemount must not depend on archive layer",
+	},
+	{
+		sourcePkgPrefix:    "internal/remotemount",
+		forbiddenPkgPrefix: "internal/httpserver",
+		reason:             "layering invariant: internal/remotemount must not depend on HTTP transport layer",
+	},
+	{
+		sourcePkgPrefix:    "internal/remotemount",
+		forbiddenPkgPrefix: "internal/pipeline",
+		reason:             "layering invariant: internal/remotemount must not depend on pipeline orchestration layer",
+	},
+	{
+		sourcePkgPrefix:    "internal/remotemount",
+		forbiddenPkgPrefix: "internal/scanner",
+		reason:             "layering invariant: internal/remotemount must not depend on scanner layer",
+	},
+	{
+		sourcePkgPrefix:    "internal/remotemount",
+		forbiddenPkgPrefix: "internal/thumbnail",
+		reason:             "layering invariant: internal/remotemount must not depend on thumbnail layer",
+	},
+	{
+		sourcePkgPrefix:    "internal/archive",
+		forbiddenPkgPrefix: "internal/remotemount",
+		reason:             "narrow-interface invariant: internal/archive must bridge remote media via VirtualMediaProvider without importing internal/remotemount",
+	},
+	{
+		sourcePkgPrefix:    "internal/thumbnail",
+		forbiddenPkgPrefix: "internal/remotemount",
+		reason:             "narrow-interface invariant: internal/thumbnail must bridge remote covers via VirtualCoverFetcher without importing internal/remotemount",
+	},
+	{
+		sourcePkgPrefix:    "internal/scanner",
+		forbiddenPkgPrefix: "internal/remotemount",
+		reason:             "narrow-interface invariant: internal/scanner must bridge remote sync via RemoteMountSyncer without importing internal/remotemount",
+	},
 }
 
 func matchesPkgPrefix(relDir, prefix string) bool {
@@ -228,6 +268,36 @@ func TestArchitecturePackageDependencyBoundaries(t *testing.T) {
 				relFile:   "internal/extmeta/manager.go",
 				imports:   []string{repoModulePath + "/internal/bangumi"},
 				wantCount: 0,
+			},
+			{
+				name:    "remotemount importing archive/httpserver/pipeline/scanner/thumbnail fails",
+				relFile: "internal/remotemount/manager.go",
+				imports: []string{
+					repoModulePath + "/internal/archive",
+					repoModulePath + "/internal/httpserver",
+					repoModulePath + "/internal/pipeline",
+					repoModulePath + "/internal/scanner",
+					repoModulePath + "/internal/thumbnail",
+				},
+				wantCount: 5,
+			},
+			{
+				name:      "archive importing remotemount fails",
+				relFile:   "internal/archive/virtual_provider.go",
+				imports:   []string{repoModulePath + "/internal/remotemount"},
+				wantCount: 1,
+			},
+			{
+				name:      "thumbnail importing remotemount fails",
+				relFile:   "internal/thumbnail/virtual_cover.go",
+				imports:   []string{repoModulePath + "/internal/remotemount"},
+				wantCount: 1,
+			},
+			{
+				name:      "scanner importing remotemount fails",
+				relFile:   "internal/scanner/manager.go",
+				imports:   []string{repoModulePath + "/internal/remotemount"},
+				wantCount: 1,
 			},
 		}
 		for _, tc := range cases {

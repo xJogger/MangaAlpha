@@ -58,7 +58,7 @@ func (m *Manager) syncSuwayomi(ctx context.Context, lib database.Library) (SyncC
 				FileID:         PrefixSuwayomiBook + strconv.Itoa(ch.ID),
 				ParentCID:      cid,
 				Name:           chName,
-				Title:          strings.TrimSpace(ch.Name),
+				Title:          database.StripArchiveExt(chName),
 				Size:           0,
 				PickCode:       strconv.Itoa(ch.SourceOrder),
 				SHA1:           "",

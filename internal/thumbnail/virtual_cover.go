@@ -6,6 +6,7 @@ package thumbnail
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -125,6 +126,21 @@ func (s *Service) clearRemoteCoverFiles() error {
 	return os.MkdirAll(s.remoteCoverDir, 0o700)
 }
 
+func (s *Service) isSeriesNSFWFailClosed(ctx context.Context, seriesID string) bool {
+	if s.store == nil || strings.TrimSpace(seriesID) == "" {
+		return true
+	}
+	var isNSFW int
+	err := s.store.DB().QueryRowContext(ctx, `SELECT coalesce(is_nsfw, 0) FROM series_metadata WHERE series_id=?`, seriesID).Scan(&isNSFW)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	return isNSFW != 0
+}
+
 func (s *Service) getVirtualSeriesCover(ctx context.Context, series database.Series) (Data, bool, error) {
 	if s.virtualCoverFetcherRef() == nil || s.store == nil {
 		return Data{}, false, nil
@@ -145,9 +161,13 @@ func (s *Service) getVirtualSeriesCover(ctx context.Context, series database.Ser
 		if err != nil || len(fallbackIDs) == 0 {
 			return Data{}, false, nil
 		}
+		showNSFW := s.store.ShowNSFW(ctx)
 		for _, srcSeriesID := range fallbackIDs {
 			srcSeries, sErr := s.store.SeriesByIDAny(ctx, srcSeriesID, true)
 			if sErr != nil {
+				continue
+			}
+			if !showNSFW && s.isSeriesNSFWFailClosed(ctx, srcSeries.ID) {
 				continue
 			}
 			remoteID := strings.TrimSpace(srcSeries.CID)
@@ -189,7 +209,11 @@ func (s *Service) resolveVirtualBookCover(ctx context.Context, candidates []book
 	if s.virtualCoverFetcherRef() == nil || s.store == nil {
 		return bookCoverHit{}, nil
 	}
+	showNSFW := s.store.ShowNSFW(ctx)
 	for _, item := range candidates {
+		if !showNSFW && (item.meta.BgmIsNSFW || s.isSeriesNSFWFailClosed(ctx, item.book.SeriesID)) {
+			continue
+		}
 		lib, err := s.store.LibraryBasic(ctx, item.book.LibraryID)
 		if err != nil || !lib.Enabled || !lib.IsRemoteMount() {
 			continue
@@ -308,7 +332,11 @@ func (s *Service) fetchAndCacheVirtualCover(
 		if baseCtx == nil {
 			baseCtx = context.Background()
 		}
-		dlCtx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
+		// Preserve request context values (e.g., X-MA-Mount-Chain) while detaching
+		// from caller cancellation and binding lifetime to service shutdown.
+		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		stopBgCancel := context.AfterFunc(baseCtx, cancel)
+		defer stopBgCancel()
 		defer cancel()
 
 		select {

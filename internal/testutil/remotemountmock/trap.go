@@ -1,3 +1,6 @@
+// In-process zero-page-fetch trap guard for remote mount contract tests.
+// INVARIANT(§5.1)
+
 package remotemountmock
 
 import (

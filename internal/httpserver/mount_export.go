@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/remotemount"
 )
 
 const (
@@ -63,6 +65,7 @@ type mountSnapshotResponse struct {
 	NextCursor       string                `json:"nextCursor,omitempty"`
 	CatalogRevision  int64                 `json:"catalogRevision"`
 	FullSnapshot     bool                  `json:"fullSnapshot"`
+	CursorReset      bool                  `json:"cursorReset,omitempty"`
 	Unchanged        bool                  `json:"unchanged"`
 	HasMore          bool                  `json:"hasMore"`
 	Series           []mountSnapshotSeries `json:"series"`
@@ -113,13 +116,106 @@ type mountCursorKind uint8
 const (
 	mountCursorEmpty mountCursorKind = iota
 	mountCursorRev
-	mountCursorPage
+	mountCursorCID
 )
 
 type parsedMountCursor struct {
-	kind   mountCursorKind
-	offset int
-	rev    int64
+	kind     mountCursorKind
+	afterCID string
+	rev      int64
+}
+
+func (s *Server) mountChainMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawChain := strings.TrimSpace(strings.Join(r.Header.Values(HeaderMAMountChain), ","))
+		if rawChain == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		localID, err := s.store.InstanceIdentityID(r.Context())
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		w.Header().Set(HeaderMAInstanceID, localID)
+		hops, ok := s.validateRequestMountChain(w, r, localID)
+		if !ok {
+			return
+		}
+		ctx := remotemount.WithIncomingMountChain(r.Context(), strings.Join(hops, ","))
+		if scope, hasScope := database.UserScopeFromContext(ctx); hasScope && scope.AllowNSFW && !scope.ShowNSFW {
+			if s.shouldAllowMountNSFWForRequest(ctx, r, scope) {
+				scope.ShowNSFW = true
+				ctx = database.WithUserScope(ctx, scope)
+				if principal, ok := s.currentPrincipal(r); ok {
+					principal.ShowNSFW = true
+					ctx = context.WithValue(ctx, authContextKey{}, principal)
+				}
+			}
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// shouldAllowMountNSFWForRequest aligns data-plane NSFW visibility with the mount control plane
+// (which filters by AllowNSFW + CanMountLibrary) for authenticated mount-chained requests without
+// mutating persisted user show_nsfw preferences.
+func (s *Server) shouldAllowMountNSFWForRequest(ctx context.Context, r *http.Request, scope database.UserScope) bool {
+	if s == nil || s.store == nil || !scope.AllowNSFW {
+		return false
+	}
+	rel, ok := strings.CutPrefix(r.URL.Path, "/api/v1/")
+	if !ok {
+		return false
+	}
+	parts := strings.Split(strings.Trim(rel, "/"), "/")
+	method := r.Method
+	switch {
+	case len(parts) == 3 && parts[0] == "series" && parts[2] == "thumbnail" &&
+		(method == http.MethodGet || method == http.MethodHead):
+		internalID, err := s.store.ResolveSeriesID(ctx, parts[1])
+		if err != nil {
+			return false
+		}
+		var libID string
+		if err := s.store.DB().QueryRowContext(ctx, `SELECT library_id FROM series WHERE id=?`, internalID).Scan(&libID); err != nil {
+			return false
+		}
+		return scope.CanMountLibrary(libID)
+
+	case len(parts) >= 3 && parts[0] == "books":
+		isDataPlane := false
+		switch {
+		case len(parts) == 3 && parts[2] == "thumbnail" && (method == http.MethodGet || method == http.MethodHead):
+			isDataPlane = true
+		case len(parts) == 3 && (parts[2] == "pages" || parts[2] == "manifest") && method == http.MethodGet:
+			isDataPlane = true
+		case len(parts) == 3 && parts[2] == "read-progress" && (method == http.MethodGet || method == http.MethodPatch):
+			isDataPlane = true
+		case len(parts) == 4 && parts[2] == "pages" && (method == http.MethodGet || method == http.MethodHead):
+			isDataPlane = true
+		case len(parts) == 5 && parts[2] == "pages" && parts[4] == "raw" && method == http.MethodGet:
+			isDataPlane = true
+		}
+		if !isDataPlane {
+			return false
+		}
+		internalID, err := s.store.ResolveBookID(ctx, parts[1])
+		if err != nil {
+			return false
+		}
+		var libID string
+		if err := s.store.DB().QueryRowContext(ctx, `SELECT library_id FROM books WHERE id=?`, internalID).Scan(&libID); err != nil {
+			return false
+		}
+		return scope.CanMountLibrary(libID)
+	default:
+		return false
+	}
+}
+
+func encodeMountCIDCursor(lastCID string, rev int64) string {
+	return "cid:" + base64.RawURLEncoding.EncodeToString([]byte(lastCID)) + ":rev:" + strconv.FormatInt(rev, 10)
 }
 
 func (s *Server) registerMountExportRoutes(r chi.Router) {
@@ -157,20 +253,20 @@ func parseMountSnapshotCursor(raw string) (parsedMountCursor, error) {
 		}
 		return parsedMountCursor{kind: mountCursorRev, rev: rev}, nil
 	}
-	if rest, ok := strings.CutPrefix(raw, "page:"); ok {
-		offStr, revStr, sepOK := strings.Cut(rest, ":rev:")
-		if !sepOK || !isASCIIDigits(offStr) || !isASCIIDigits(revStr) {
-			return parsedMountCursor{}, fmt.Errorf("invalid page cursor")
+	if rest, ok := strings.CutPrefix(raw, "cid:"); ok {
+		b64CID, revStr, sepOK := strings.Cut(rest, ":rev:")
+		if !sepOK || b64CID == "" || !isASCIIDigits(revStr) {
+			return parsedMountCursor{}, fmt.Errorf("invalid cid cursor")
 		}
-		offset, err := strconv.Atoi(offStr)
-		if err != nil || offset < 0 {
-			return parsedMountCursor{}, fmt.Errorf("invalid page cursor offset")
+		decoded, err := base64.RawURLEncoding.DecodeString(b64CID)
+		if err != nil || len(decoded) == 0 || base64.RawURLEncoding.EncodeToString(decoded) != b64CID {
+			return parsedMountCursor{}, fmt.Errorf("invalid cid cursor payload")
 		}
 		rev, err := strconv.ParseInt(revStr, 10, 64)
 		if err != nil || rev < 0 {
-			return parsedMountCursor{}, fmt.Errorf("invalid page cursor revision")
+			return parsedMountCursor{}, fmt.Errorf("invalid cid cursor revision")
 		}
-		return parsedMountCursor{kind: mountCursorPage, offset: offset, rev: rev}, nil
+		return parsedMountCursor{kind: mountCursorCID, afterCID: string(decoded), rev: rev}, nil
 	}
 	return parsedMountCursor{}, fmt.Errorf("unsupported cursor format")
 }
@@ -336,17 +432,21 @@ func (s *Server) mountExportLibrarySnapshot(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	offset := 0
-	effectiveRev := catalogRev
-	if cursor.kind == mountCursorPage {
-		offset = cursor.offset
-		if cursor.rev < catalogRev {
-			effectiveRev = cursor.rev
+	afterCID := ""
+	cursorReset := false
+	if cursor.kind == mountCursorCID {
+		if cursor.rev != catalogRev {
+			// Upstream catalog changed mid-pagination; reset to page 1 of the latest revision
+			// so keyset scanning never misses or duplicates shifted rows.
+			afterCID = ""
+			cursorReset = true
+		} else {
+			afterCID = cursor.afterCID
 		}
 	}
 
 	excludeNSFW := !scope.AllowNSFW
-	pageRows, hasMore, err := s.loadMountSnapshotSeriesRows(ctx, lib.ID, excludeNSFW, limit, offset)
+	pageRows, hasMore, err := s.loadMountSnapshotSeriesRows(ctx, lib.ID, excludeNSFW, afterCID, limit)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
@@ -362,16 +462,17 @@ func (s *Server) mountExportLibrarySnapshot(w http.ResponseWriter, r *http.Reque
 		InstanceID:       localID,
 		LibraryID:        lib.PublicID(),
 		LibraryName:      lib.Name,
-		Cursor:           fmt.Sprintf("rev:%d", effectiveRev),
+		Cursor:           fmt.Sprintf("rev:%d", catalogRev),
 		CatalogRevision:  catalogRev,
 		FullSnapshot:     true,
+		CursorReset:      cursorReset,
 		Unchanged:        false,
 		HasMore:          hasMore,
 		Series:           outSeries,
 		DeletedSeriesIDs: []string{},
 	}
-	if hasMore {
-		resp.NextCursor = fmt.Sprintf("page:%d:rev:%d", offset+len(outSeries), effectiveRev)
+	if hasMore && len(pageRows) > 0 {
+		resp.NextCursor = encodeMountCIDCursor(pageRows[len(pageRows)-1].series.CID, catalogRev)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -380,19 +481,20 @@ func (s *Server) loadMountSnapshotSeriesRows(
 	ctx context.Context,
 	libraryID string,
 	excludeNSFW bool,
-	limit, offset int,
+	afterCID string,
+	limit int,
 ) ([]mountSeriesRow, bool, error) {
-	const sqlAll = `
+	const sqlFirstAll = `
 SELECT s.id, s.short_id, s.library_id, s.cid, s.name, s.relative_path,
        s.one_shot, s.one_shot_override, s.books_count, s.updated_at,
        coalesce(st.updated_at, ''), coalesce(st.source_version, '')
 FROM series s
 LEFT JOIN series_thumbnails st ON st.series_id = s.id
 WHERE s.library_id = ?
-ORDER BY s.id ASC
-LIMIT ? OFFSET ?`
+ORDER BY s.cid ASC
+LIMIT ?`
 
-	const sqlSafe = `
+	const sqlFirstSafe = `
 SELECT s.id, s.short_id, s.library_id, s.cid, s.name, s.relative_path,
        s.one_shot, s.one_shot_override, s.books_count, s.updated_at,
        coalesce(st.updated_at, ''), coalesce(st.source_version, '')
@@ -400,14 +502,49 @@ FROM series s
 LEFT JOIN series_thumbnails st ON st.series_id = s.id
 WHERE s.library_id = ?
   AND NOT EXISTS (SELECT 1 FROM series_metadata sm_nsfw WHERE sm_nsfw.series_id = s.id AND sm_nsfw.is_nsfw = 1)
-ORDER BY s.id ASC
-LIMIT ? OFFSET ?`
+ORDER BY s.cid ASC
+LIMIT ?`
 
-	query := sqlAll
-	if excludeNSFW {
-		query = sqlSafe
+	const sqlAfterAll = `
+SELECT s.id, s.short_id, s.library_id, s.cid, s.name, s.relative_path,
+       s.one_shot, s.one_shot_override, s.books_count, s.updated_at,
+       coalesce(st.updated_at, ''), coalesce(st.source_version, '')
+FROM series s
+LEFT JOIN series_thumbnails st ON st.series_id = s.id
+WHERE s.library_id = ?
+  AND s.cid > ?
+ORDER BY s.cid ASC
+LIMIT ?`
+
+	const sqlAfterSafe = `
+SELECT s.id, s.short_id, s.library_id, s.cid, s.name, s.relative_path,
+       s.one_shot, s.one_shot_override, s.books_count, s.updated_at,
+       coalesce(st.updated_at, ''), coalesce(st.source_version, '')
+FROM series s
+LEFT JOIN series_thumbnails st ON st.series_id = s.id
+WHERE s.library_id = ?
+  AND s.cid > ?
+  AND NOT EXISTS (SELECT 1 FROM series_metadata sm_nsfw WHERE sm_nsfw.series_id = s.id AND sm_nsfw.is_nsfw = 1)
+ORDER BY s.cid ASC
+LIMIT ?`
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if afterCID == "" {
+		query := sqlFirstAll
+		if excludeNSFW {
+			query = sqlFirstSafe
+		}
+		rows, err = s.store.DB().QueryContext(ctx, query, libraryID, limit+1)
+	} else {
+		query := sqlAfterAll
+		if excludeNSFW {
+			query = sqlAfterSafe
+		}
+		rows, err = s.store.DB().QueryContext(ctx, query, libraryID, afterCID, limit+1)
 	}
-	rows, err := s.store.DB().QueryContext(ctx, query, libraryID, limit+1, offset)
 	if err != nil {
 		return nil, false, err
 	}

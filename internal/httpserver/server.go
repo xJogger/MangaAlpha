@@ -493,6 +493,7 @@ func (s *Server) routes() chi.Router {
 	r.Get("/api/logout", s.authLogoutHandler)
 	r.Post("/api/logout", s.authLogoutHandler)
 	r.Route("/api/v1", func(r chi.Router) {
+		r.Use(s.mountChainMiddleware)
 		s.komgaRoutes(r)
 		s.registerMountExportRoutes(r)
 		r.Get("/instance-identity", s.getInstanceIdentity)
@@ -1691,6 +1692,10 @@ func (s *Server) archiveErrorForBook(w http.ResponseWriter, publicBookID string,
 		writeError(w, http.StatusUnprocessableEntity, "MULTI_VOLUME_RAR_NOT_SUPPORTED", err.Error())
 	case errors.Is(err, archive.ErrInvalidRAR), errors.Is(err, archive.ErrUnsupportedRAR):
 		writeError(w, http.StatusUnprocessableEntity, "INVALID_RAR", err.Error())
+	case errors.Is(err, remotemount.ErrSelfMountLoop):
+		writeError(w, http.StatusBadRequest, "REMOTE_SELF_MOUNT_LOOP", "禁止将本机 MangaAlpha 实例挂载为自身的远端源。")
+	case errors.Is(err, remotemount.ErrMountCycleDetected):
+		writeError(w, http.StatusBadRequest, "REMOTE_MOUNT_CYCLE_DETECTED", "检测到远端套娃挂载环路或超过最大跳数限制（最多 3 跳）。")
 	case errors.Is(err, archive.ErrVirtualRemoteBook):
 		writeError(w, http.StatusBadRequest, "VIRTUAL_BOOK_NO_ARCHIVE_FILE", archive.ErrVirtualRemoteBook.Error())
 	case errors.Is(err, archive.ErrUnsupportedArchive):

@@ -1,7 +1,8 @@
 // Remote mount lifecycle manager: zero startup I/O, pinned-origin clients, and bounded Close().
-// INVARIANT(§5.1, §5.15)
 
 package remotemount
+
+// INVARIANT(§5.1, §5.15)
 
 import (
 	"context"
@@ -87,9 +88,26 @@ func (rt *accountRuntime) acquirePageSlot(ctx context.Context) (func(), error) {
 
 type accountWatcher struct {
 	kind     string
+	spec     accountConnSpec
 	libIDs   []string
 	targetID map[string]string
 	cancel   context.CancelFunc
+}
+
+func accountConnSpecForAccount(acct database.RemoteAccount) accountConnSpec {
+	ratePerSec := acct.RatePerSecond
+	if ratePerSec <= 0 || math.IsNaN(ratePerSec) || math.IsInf(ratePerSec, 0) {
+		ratePerSec = 6
+	}
+	return accountConnSpec{
+		kind:          acct.Kind,
+		baseURL:       strings.TrimRight(strings.TrimSpace(acct.BaseURL), "/"),
+		authMode:      acct.AuthMode,
+		username:      acct.Username,
+		secret:        acct.Secret,
+		insecureTLS:   acct.InsecureTLS,
+		ratePerSecond: ratePerSec,
+	}
 }
 
 type progressPushKey struct {
@@ -191,10 +209,10 @@ func (m *Manager) Start(ctx context.Context) {
 	m.started = true
 	rootCtx := m.rootCtx
 	rootCancel := m.rootCancel
+	m.wg.Add(2)
 	m.lifeMu.Unlock()
 
 	// Propagate parent context cancellation into m.rootCtx without spawning a dangling watcher.
-	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		select {
@@ -204,7 +222,6 @@ func (m *Manager) Start(ctx context.Context) {
 		}
 	}()
 
-	m.wg.Add(1)
 	go m.runCoordinator(rootCtx)
 }
 
@@ -336,16 +353,27 @@ func (m *Manager) reconcileWatchers(ctx context.Context) {
 		slices.Sort(grp.libIDs)
 	}
 
+	desiredSpecs := make(map[string]accountConnSpec, len(desired))
+	for acctID := range desired {
+		acct, loadErr := m.store.RemoteAccountSecret(ctx, acctID)
+		if loadErr != nil {
+			continue
+		}
+		desiredSpecs[acctID] = accountConnSpecForAccount(acct)
+	}
+
 	m.lifeMu.Lock()
-	defer m.lifeMu.Unlock()
 	if m.closed || ctx.Err() != nil {
+		m.lifeMu.Unlock()
 		return
 	}
 
-	// Stop watchers for accounts with zero enabled remote libraries or changed library sets.
+	// Stop watchers for accounts with zero enabled remote libraries, changed credentials/URL, or changed library sets.
 	for acctID, existing := range m.watchers {
 		grp, ok := desired[acctID]
-		if !ok || existing.kind != grp.kind || !slices.Equal(existing.libIDs, grp.libIDs) || !stringMapEqual(existing.targetID, grp.targetMap) {
+		wantSpec, hasSpec := desiredSpecs[acctID]
+		if !ok || !hasSpec || existing.kind != grp.kind || existing.spec != wantSpec ||
+			!slices.Equal(existing.libIDs, grp.libIDs) || !stringMapEqual(existing.targetID, grp.targetMap) {
 			if existing.cancel != nil {
 				existing.cancel()
 			}
@@ -355,12 +383,17 @@ func (m *Manager) reconcileWatchers(ctx context.Context) {
 
 	// Start watchers for active accounts.
 	for acctID, grp := range desired {
+		wantSpec, hasSpec := desiredSpecs[acctID]
+		if !hasSpec {
+			continue
+		}
 		if _, running := m.watchers[acctID]; running {
 			continue
 		}
 		watchCtx, watchCancel := context.WithCancel(ctx)
 		m.watchers[acctID] = &accountWatcher{
 			kind:     grp.kind,
+			spec:     wantSpec,
 			libIDs:   slices.Clone(grp.libIDs),
 			targetID: cloneStringMap(grp.targetMap),
 			cancel:   watchCancel,
@@ -376,6 +409,24 @@ func (m *Manager) reconcileWatchers(ctx context.Context) {
 			m.wg.Add(1)
 			go m.runSuwayomiPollWatcher(watchCtx, acctID, libsCopy)
 		}
+	}
+	m.lifeMu.Unlock()
+
+	// Evict and close idle pools for accounts removed, disabled, or reconfigured.
+	var staleRuntimes []*accountRuntime
+	m.rtMu.Lock()
+	for acctID, rt := range m.runtimes {
+		wantSpec, active := desiredSpecs[acctID]
+		if !active || rt == nil || rt.spec != wantSpec {
+			if rt != nil {
+				staleRuntimes = append(staleRuntimes, rt)
+			}
+			delete(m.runtimes, acctID)
+		}
+	}
+	m.rtMu.Unlock()
+	for _, rt := range staleRuntimes {
+		rt.closeIdle()
 	}
 }
 
@@ -672,16 +723,28 @@ func (m *Manager) EnqueueProgressPush(
 		updatedAt:    updatedAt,
 	}
 
+	// Fixed lock order: lifeMu -> progressMu (guards wg.Add against Close()'s wg.Wait). INVARIANT(§5.1)
+	m.lifeMu.Lock()
+	if m.closed || m.rootCtx.Err() != nil {
+		m.lifeMu.Unlock()
+		return
+	}
 	m.progressMu.Lock()
 	if existing, exists := m.progressPending[key]; !exists || !item.updatedAt.Before(existing.updatedAt) {
 		m.progressPending[key] = item
 	}
+	spawnWorker := false
 	if !m.progressRunning {
 		m.progressRunning = true
 		m.wg.Add(1)
-		go m.runProgressPushWorker(rootCtx)
+		spawnWorker = true
 	}
 	m.progressMu.Unlock()
+	m.lifeMu.Unlock()
+
+	if spawnWorker {
+		go m.runProgressPushWorker(rootCtx)
+	}
 
 	select {
 	case m.progressWake <- struct{}{}:
@@ -769,20 +832,16 @@ func (m *Manager) loadAccountRuntime(ctx context.Context, accountID string) (dat
 	return acct, rt, nil
 }
 
+func (m *Manager) baseContext() context.Context {
+	if m != nil && m.rootCtx != nil {
+		return m.rootCtx
+	}
+	return context.Background()
+}
+
 func (m *Manager) runtimeForAccount(acct database.RemoteAccount) (*accountRuntime, error) {
-	ratePerSec := acct.RatePerSecond
-	if ratePerSec <= 0 || math.IsNaN(ratePerSec) || math.IsInf(ratePerSec, 0) {
-		ratePerSec = 6
-	}
-	spec := accountConnSpec{
-		kind:          acct.Kind,
-		baseURL:       strings.TrimRight(strings.TrimSpace(acct.BaseURL), "/"),
-		authMode:      acct.AuthMode,
-		username:      acct.Username,
-		secret:        acct.Secret,
-		insecureTLS:   acct.InsecureTLS,
-		ratePerSecond: ratePerSec,
-	}
+	spec := accountConnSpecForAccount(acct)
+	ratePerSec := spec.ratePerSecond
 
 	acctID := strings.TrimSpace(acct.ID)
 	if acctID != "" {
@@ -858,8 +917,8 @@ func (m *Manager) rangeCacheMaxBytes(ctx context.Context) int64 {
 		}
 	}
 	if m != nil && m.store != nil {
-		if mb := m.store.Int64Setting(ctx, "range_cache_max_mb", 0); mb > 0 {
-			return mb << 20
+		if maxBytes := m.store.Int64Setting(ctx, "range_cache_max_bytes", 0); maxBytes > 0 {
+			return maxBytes
 		}
 	}
 	return DefaultRangeCacheMaxBytes

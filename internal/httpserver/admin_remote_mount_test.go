@@ -856,6 +856,14 @@ VALUES('bk-rma-u1','bk-rma-u1','ser-rma-u',?,'rma:u1','rma:su','','VirtualOnly.e
 	}); !hasL || hasR {
 		t.Fatalf("libraryStorageCaps(union[local+remote_ma]) = (%v, %v), want (true, false)", hasL, hasR)
 	}
+	if hasL, hasR := libraryStorageCaps(
+		database.Library{ProviderType: database.ProviderUnion},
+		database.UnionLayerProviderSummary{ProviderType: database.ProviderLocal, Enabled: false},
+		database.UnionLayerProviderSummary{ProviderType: database.ProviderWebDAV, Enabled: false},
+		database.UnionLayerProviderSummary{ProviderType: database.ProviderRemoteMA, Enabled: true},
+	); hasL || hasR {
+		t.Fatalf("libraryStorageCaps(disabled physical + enabled remote_ma) = (%v, %v), want (false, false)", hasL, hasR)
+	}
 
 	// 5. Agent manifest includes remote_ma and suwayomi in providers.
 	manifestRec := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/api/agent/v1/manifest", nil)

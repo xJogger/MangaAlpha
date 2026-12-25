@@ -69,52 +69,86 @@ func (m *Manager) Enqueue(ctx context.Context, operation, targetType, targetID s
 
 // batchLibrary rejects disabled libraries, virtual remote mount libraries, and
 // physical union member libraries (UnionParentID != "") so batch jobs never expose
-// hidden union sources or unpack remote mounts. INVARIANT(§4.1)
+// hidden union sources or unpack remote mounts. INVARIANT(§4.1, §5.13)
 func (m *Manager) batchLibrary(ctx context.Context, id string) (database.Library, error) {
 	library, err := m.store.LibraryBasic(ctx, id)
-	if err == nil && (!library.Enabled || library.UnionParentID != "" || isLibraryVirtualRemoteOnly(library)) {
+	if err != nil {
+		return database.Library{}, err
+	}
+	if !library.Enabled || library.UnionParentID != "" {
 		return database.Library{}, sql.ErrNoRows
 	}
-	return library, err
+	virtOnly, vErr := isLibraryVirtualRemoteOnly(ctx, m.store, library)
+	if vErr != nil {
+		return database.Library{}, vErr
+	}
+	if virtOnly {
+		return database.Library{}, sql.ErrNoRows
+	}
+	return library, nil
 }
 
-func isLibraryVirtualRemoteOnly(lib database.Library) bool {
+func isLibraryVirtualRemoteOnly(ctx context.Context, store *database.Store, lib database.Library) (bool, error) {
 	if lib.IsRemoteMount() {
-		return true
+		return true, nil
 	}
-	if lib.EffectiveProvider() == database.ProviderUnion && len(lib.UnionLayers) > 0 {
-		for _, layer := range lib.UnionLayers {
-			lp := (database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()
-			if database.IsPhysicalArchiveProvider(lp) {
-				return false
-			}
-		}
-		return true
+	if lib.EffectiveProvider() != database.ProviderUnion || store == nil {
+		return false, nil
 	}
-	return false
-}
-
-func libraryHasRemoteMountLayer(lib database.Library) bool {
-	for _, layer := range lib.UnionLayers {
-		if database.IsRemoteMountProvider((database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()) {
-			return true
-		}
-	}
-	return false
-}
-
-func (m *Manager) isVirtualRemoteBook(ctx context.Context, book database.Book) (bool, error) {
-	lib, err := m.store.LibraryBasic(ctx, book.LibraryID)
+	layers, err := store.UnionLibraryLayerProviders(ctx, lib.ID)
 	if err != nil {
 		return false, err
 	}
-	if isLibraryVirtualRemoteOnly(lib) {
-		return true, nil
+	hasEnabledLayer := false
+	for _, layer := range layers {
+		if !layer.Enabled {
+			continue
+		}
+		hasEnabledLayer = true
+		if database.IsPhysicalArchiveProvider(layer.ProviderType) {
+			return false, nil
+		}
 	}
-	if lib.EffectiveProvider() != database.ProviderUnion || !libraryHasRemoteMountLayer(lib) {
+	return hasEnabledLayer, nil
+}
+
+func isVirtualRemoteBook(ctx context.Context, store *database.Store, book database.Book) (bool, error) {
+	if store == nil || book.LibraryID == "" {
 		return false, nil
 	}
-	byBook, err := m.store.UnionBookSourcesByIDs(ctx, []string{book.ID})
+	lib, err := store.LibraryBasic(ctx, book.LibraryID)
+	if err != nil {
+		return false, err
+	}
+	if lib.IsRemoteMount() {
+		return true, nil
+	}
+	if lib.EffectiveProvider() != database.ProviderUnion {
+		return false, nil
+	}
+	layers, err := store.UnionLibraryLayerProviders(ctx, lib.ID)
+	if err != nil {
+		return false, err
+	}
+	hasEnabledPhysical := false
+	hasEnabledRemote := false
+	for _, layer := range layers {
+		if !layer.Enabled {
+			continue
+		}
+		if database.IsPhysicalArchiveProvider(layer.ProviderType) {
+			hasEnabledPhysical = true
+		} else if database.IsRemoteMountProvider(layer.ProviderType) {
+			hasEnabledRemote = true
+		}
+	}
+	if !hasEnabledRemote {
+		return false, nil
+	}
+	if !hasEnabledPhysical {
+		return true, nil
+	}
+	byBook, err := store.UnionBookSourcesByIDs(ctx, []string{book.ID})
 	if err != nil {
 		return false, err
 	}
@@ -124,6 +158,10 @@ func (m *Manager) isVirtualRemoteBook(ctx context.Context, book database.Book) (
 		}
 	}
 	return true, nil
+}
+
+func (m *Manager) isVirtualRemoteBook(ctx context.Context, book database.Book) (bool, error) {
+	return isVirtualRemoteBook(ctx, m.store, book)
 }
 
 func (m *Manager) executeBookBatch(ctx context.Context, run *Run, options JobOptions) {

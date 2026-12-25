@@ -101,7 +101,11 @@ func New(
 		store,
 		func(ctx context.Context, book database.Book, force bool) (bool, error) {
 			// Force rebuild must also purge UnionBookSourceIDs so stale source indexes are not
-			// re-inherited, and must pass WithoutComicInfoCaching to avoid implicit metadata writes. INVARIANT(§4.2, §5.1)
+			// re-inherited, and must pass WithoutComicInfoCaching + WithPhysicalArchiveOnly to avoid
+			// implicit metadata writes or waking remote mount upstreams. INVARIANT(§4.2, §5.1)
+			if virt, vErr := isVirtualRemoteBook(ctx, store, book); vErr == nil && virt {
+				return false, nil
+			}
 			version := archive.BookVersion(book)
 			if !force {
 				valid, err := store.HasArchiveIndexVersion(ctx, book.ID, version)
@@ -119,7 +123,10 @@ func New(
 					}
 				}
 			}
-			if _, err := archiveService.ListPages(archive.WithoutComicInfoCaching(ctx), book); err != nil {
+			if _, err := archiveService.ListPages(archive.WithPhysicalArchiveOnly(archive.WithoutComicInfoCaching(ctx)), book); err != nil {
+				if errors.Is(err, archive.ErrVirtualRemoteBook) {
+					return false, nil
+				}
 				return false, err
 			}
 			return true, nil
