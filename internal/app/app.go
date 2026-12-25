@@ -37,6 +37,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/pipeline"
+	"github.com/xJogger/fake-komga-115/internal/remotemount"
 	"github.com/xJogger/fake-komga-115/internal/scanner"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 	"github.com/xJogger/fake-komga-115/internal/updater"
@@ -97,6 +98,7 @@ type App struct {
 	archive       *archive.Service
 	webdavMgr     *webdav.Manager
 	gdriveMgr     *gdrive.Manager
+	remoteMount   *remotemount.Manager
 	Kobo          *kobo.Service
 	bangumi       *bangumi.Service
 	metadata      *extmeta.Manager
@@ -224,8 +226,20 @@ func New(ctx context.Context, options Options) (*App, error) {
 	gdriveManager := gdrive.NewManager(store, gdrive.WithProxyURLProvider(func() string {
 		return proxyURLProvider(context.Background())
 	}))
+	var httpSrvRef atomic.Pointer[httpserver.Server]
+	remoteMountMgr := remotemount.New(store, cacheManager, options.Logger, remotemount.WithLocalServerHooks(remotemount.LocalServerHooks{
+		OnLibrarySynced: func(libraryID string, _ remotemount.SyncCounts) {
+			if srv := httpSrvRef.Load(); srv != nil {
+				srv.NotifyRemoteLibrarySynced(libraryID)
+			}
+		},
+		RangeCacheMaxBytes: func(ctx context.Context) int64 {
+			return store.Int64Setting(ctx, "range_cache_max_bytes", remotemount.DefaultRangeCacheMaxBytes)
+		},
+	}))
 	scanManager := scanner.NewWithWebDAV(store, client, webdavManager, options.Logger).WithGDrive(gdriveManager)
-	archiveService := archive.NewServiceWithWebDAV(store, client, webdavManager, cacheManager, options.Logger).WithGDrive(gdriveManager)
+	scanManager.SetRemoteMountSyncer(remoteMountMgr)
+	archiveService := archive.NewServiceWithWebDAV(store, client, webdavManager, cacheManager, options.Logger).WithGDrive(gdriveManager).WithVirtualMediaProvider(&remoteMountArchiveAdapter{mgr: remoteMountMgr})
 	archiveService.SetComicInfoParser(parseBookComicInfo)
 
 	stageStart = time.Now()
@@ -233,6 +247,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	bangumiService, err := bangumi.NewServiceDeferred(store, filepath.Join(dataDir, "bangumi"), options.Logger)
 	if err != nil {
 		archiveService.Close()
+		_ = remoteMountMgr.Close()
 		_ = cacheManager.Close()
 		scanManager.Close()
 		store.Close()
@@ -247,6 +262,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	if err != nil {
 		_ = bangumiService.Close()
 		archiveService.Close()
+		_ = remoteMountMgr.Close()
 		_ = cacheManager.Close()
 		scanManager.Close()
 		store.Close()
@@ -254,6 +270,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	}
 	options.Logger.Info("startup stage complete", "stage", "thumbnails", "duration_ms", time.Since(stageStart).Milliseconds())
 	thumbnailService.SetBangumiCoverFetcher(bangumiService.FetchCoverBytes)
+	thumbnailService.WithVirtualCoverFetcher(&remoteMountThumbnailAdapter{mgr: remoteMountMgr})
 	archiveService.SetEPUBCoverSink(thumbnailService)
 	thumbnailService.SetTankobonMatcher(func(ctx context.Context, series database.Series, meta database.SeriesMetadata, books []thumbnail.VolumeMatchBook, allowLive bool) ([]thumbnail.VolumeMatchResult, error) {
 		subjectID := *meta.BgmSubjectID
@@ -307,6 +324,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		thumbnailService.Close()
 		_ = bangumiService.Close()
 		archiveService.Close()
+		_ = remoteMountMgr.Close()
 		_ = cacheManager.Close()
 		scanManager.Close()
 		store.Close()
@@ -322,6 +340,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		thumbnailService.Close()
 		_ = bangumiService.Close()
 		archiveService.Close()
+		_ = remoteMountMgr.Close()
 		_ = cacheManager.Close()
 		scanManager.Close()
 		store.Close()
@@ -432,7 +451,8 @@ func New(ctx context.Context, options Options) (*App, error) {
 			PortManagedBy:  portManagedBy,
 			TrustedProxies: options.TrustedProxies,
 		}, options.Logger,
-	).WithServices(webdavManager, bangumiService).WithGDrive(gdriveManager).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithFSWatch(fsWatchManager).WithCD2Watch(cd2WatchSubscriber).WithDiagnostics(diagRecorder).WithTelemetryMetrics(diagRecorder.Metrics()).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService).WithUpgradeGate(upgradeGate)
+	).WithServices(webdavManager, bangumiService).WithGDrive(gdriveManager).WithRemoteMount(remoteMountMgr).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithFSWatch(fsWatchManager).WithCD2Watch(cd2WatchSubscriber).WithDiagnostics(diagRecorder).WithTelemetryMetrics(diagRecorder.Metrics()).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService).WithUpgradeGate(upgradeGate)
+	httpSrvRef.Store(handler)
 	if err := handler.CleanupMetadataUploads(); err != nil {
 		options.Logger.Warn("clean up stale metadata uploads", "code", diagnostics.ClassifyError(err))
 	}
@@ -457,6 +477,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		thumbnailService.Close()
 		_ = bangumiService.Close()
 		archiveService.Close()
+		_ = remoteMountMgr.Close()
 		_ = cacheManager.Close()
 		scanManager.Close()
 		store.Close()
@@ -469,7 +490,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	bgGateCtx, bgGateCancel := context.WithCancel(context.Background())
 	a := &App{
 		server: server, httpSrv: handler, rawHandler: rawHandler, routes: routes, store: store, scanner: scanManager, ingest: ingestCoordinator, fsWatch: fsWatchManager, cd2Watch: cd2WatchSubscriber, pipelines: pipelineManager,
-		thumbs: thumbnailService, covers: coverManager, tasks: maintenanceManager, cache: cacheManager, archive: archiveService, webdavMgr: webdavManager, gdriveMgr: gdriveManager, bangumi: bangumiService,
+		thumbs: thumbnailService, covers: coverManager, tasks: maintenanceManager, cache: cacheManager, archive: archiveService, webdavMgr: webdavManager, gdriveMgr: gdriveManager, remoteMount: remoteMountMgr, bangumi: bangumiService,
 		updater: updaterService, feedback: feedbackService, metadata: metadataManager, diag: diagRecorder, logger: options.Logger,
 		upgradeGate: upgradeGate, upgradeCtx: upgradeCtx, upgradeCancel: upgradeCancel,
 		bgGateCtx: bgGateCtx, bgGateCancel: bgGateCancel,
@@ -559,6 +580,9 @@ func New(ctx context.Context, options Options) (*App, error) {
 	a.runAfterUpgrade(pipelineManager.StartScheduler)
 	a.runAfterUpgrade(func() {
 		bangumiService.StartLegacyArchiveAutoUpgrade(stagger.BangumiAutoUpgradeDelay)
+	})
+	a.runAfterUpgrade(func() {
+		remoteMountMgr.Start(bgGateCtx)
 	})
 	handler.WithPortSwitcher(a.SwitchPort)
 	options.Logger.Info("application initialized", "port", effectivePort, "port_managed_by", portManagedBy, "duration_ms", time.Since(initStart).Milliseconds())
@@ -1074,6 +1098,9 @@ func (a *App) closeResources() error {
 		a.Kobo.Close()
 	}
 	a.archive.Close()
+	if a.remoteMount != nil {
+		_ = a.remoteMount.Close()
+	}
 	var cacheErr error
 	if a.cache != nil {
 		cacheErr = a.cache.Close()
@@ -1355,6 +1382,57 @@ func sumAuxSQLiteBytes(dataDir string) int64 {
 		}
 	}
 	return total
+}
+
+type remoteMountArchiveAdapter struct {
+	mgr *remotemount.Manager
+}
+
+func (a *remoteMountArchiveAdapter) ListVirtualPages(ctx context.Context, lib database.Library, book database.Book) ([]archive.VirtualPageMeta, error) {
+	pages, err := a.mgr.ListVirtualPages(ctx, lib, book)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]archive.VirtualPageMeta, len(pages))
+	for i, p := range pages {
+		out[i] = archive.VirtualPageMeta{
+			Index:     p.Index,
+			Name:      p.Name,
+			MediaType: p.MediaType,
+			Width:     p.Width,
+			Height:    p.Height,
+		}
+	}
+	return out, nil
+}
+
+func (a *remoteMountArchiveAdapter) ReadVirtualPage(ctx context.Context, lib database.Library, book database.Book, pageNum int) (archive.VirtualPageContent, error) {
+	data, err := a.mgr.ReadVirtualPage(ctx, lib, book, pageNum)
+	if err != nil {
+		return archive.VirtualPageContent{}, err
+	}
+	return archive.VirtualPageContent{
+		Data:      data.Data,
+		MediaType: data.MediaType,
+		FileName:  data.FileName,
+	}, nil
+}
+
+type remoteMountThumbnailAdapter struct {
+	mgr *remotemount.Manager
+}
+
+func (a *remoteMountThumbnailAdapter) FetchVirtualCover(ctx context.Context, lib database.Library, seriesOrBook, remoteID, ifNoneMatch string) (thumbnail.VirtualCoverResult, error) {
+	res, err := a.mgr.FetchVirtualCover(ctx, lib, seriesOrBook, remoteID, ifNoneMatch)
+	if err != nil {
+		return thumbnail.VirtualCoverResult{}, err
+	}
+	return thumbnail.VirtualCoverResult{
+		Data:        res.Data,
+		ContentType: res.ContentType,
+		ETag:        res.ETag,
+		NotModified: res.NotModified,
+	}, nil
 }
 
 // The Android WebView uses a per-process cookie in addition to normal app

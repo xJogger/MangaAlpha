@@ -1,3 +1,6 @@
+// Virtual media provider bridge enforcing physicalArchiveOnly / localReplicaOnly guardrails.
+// INVARIANT(§5.1, §5.13)
+
 package archive
 
 import (

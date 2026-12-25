@@ -450,7 +450,7 @@ func (s *Server) serveOPDSPageImage(w http.ResponseWriter, r *http.Request, book
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Page not found.")
 			return
 		}
-		s.archiveErrorForBook(w, book.PublicID(), err)
+		s.archiveErrorForBookModel(r.Context(), w, book, err)
 		return
 	}
 
@@ -524,10 +524,12 @@ func (s *Server) recordOPDSReadProgress(ctx context.Context, book database.Book,
 		}
 	}
 	pageVal := page1
-	if err := s.store.UpdateBookReadProgress(ctx, book, &completed, &pageVal); err != nil {
+	res, err := s.store.UpdateBookReadProgressWithResult(ctx, book, &completed, &pageVal)
+	if err != nil {
 		s.logger.Warn("record opds read progress", "error", err, "sqlite_code", database.SQLiteErrorCode(err), "book_id", book.ID)
 		return
 	}
+	s.enqueueRemoteProgressPush(ctx, book, &pageVal, res.Completed, res.UpdatedAt)
 	userID := database.UserIDFromContext(ctx)
 	s.sse.PublishForUser(userID, "ReadProgressChanged", map[string]any{
 		"bookId": book.PublicID(),
@@ -1412,7 +1414,7 @@ func (s *Server) opdsSuwayomiChapterMetadata(w http.ResponseWriter, r *http.Requ
 	// automatically re-indexes if the underlying archive file was replaced).
 	pages, lErr := s.listPagesDetached(r.Context(), book)
 	if lErr != nil {
-		s.archiveErrorForBook(w, book.PublicID(), lErr)
+		s.archiveErrorForBookModel(r.Context(), w, book, lErr)
 		return
 	}
 	pageCount := len(pages)
@@ -2350,7 +2352,7 @@ func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read 
 	if read || !isColdProtected {
 		pages, err := s.listPagesDetached(r.Context(), book)
 		if err != nil {
-			s.archiveErrorForBook(w, book.PublicID(), err)
+			s.archiveErrorForBookModel(r.Context(), w, book, err)
 			return
 		}
 		book.PageCount = len(pages)

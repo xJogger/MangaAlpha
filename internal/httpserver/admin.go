@@ -426,6 +426,7 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		}
 		pubLib := s.publicLibrary(r.Context(), lib)
 		stats.UnionLibraryID = pubLib.ID
+		s.refreshRemoteMountWatchers()
 		if s.sse != nil {
 			s.sse.PublishMatching("LibraryAdded", map[string]any{"libraryId": pubLib.ID}, func(uid string) bool {
 				u, uErr := s.store.UserByID(r.Context(), uid)
@@ -666,6 +667,9 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 	if item.WatchEnabled && item.Enabled {
 		s.syncFSWatchAsync()
 	}
+	if item.IsRemoteMount() {
+		s.refreshRemoteMountWatchers()
+	}
 	writeJSON(w, 201, s.publicLibrary(r.Context(), item))
 }
 
@@ -838,6 +842,9 @@ func (s *Server) saveLibraryUpdateWithCrypt(w http.ResponseWriter, r *http.Reque
 				s.syncFSWatchAsync()
 			}
 		}
+		if isUnion || item.IsRemoteMount() || updated.IsRemoteMount() {
+			s.refreshRemoteMountWatchers()
+		}
 		writeJSON(w, 200, libraryUpdateResponse{
 			Library: s.publicLibrary(ctx, updated), Regrouped: regroup.Regrouped, RegroupMovedBooks: regroup.MovedBooks, RegroupNeedsRescan: regroup.NeedsRescan,
 		})
@@ -922,9 +929,17 @@ SELECT count(*) FROM union_layers WHERE member_library_id=?`,
 		writeError(w, 409, "LIBRARY_IN_UNION", database.ErrLibraryInUnion.Error())
 		return
 	}
-	var unionLayers []database.UnionLayer
-	if lib, err := s.store.LibraryBasic(ctx, libraryID); err == nil && lib.EffectiveProvider() == database.ProviderUnion {
-		unionLayers = lib.UnionLayers
+	var (
+		unionLayers []database.UnionLayer
+		wasRemote   bool
+	)
+	if lib, err := s.store.LibraryBasic(ctx, libraryID); err == nil {
+		if lib.EffectiveProvider() == database.ProviderUnion {
+			unionLayers = lib.UnionLayers
+			wasRemote = true
+		} else if lib.IsRemoteMount() {
+			wasRemote = true
+		}
 	}
 	retainUserRecords, err := parseDeleteLibraryRetainOption(r)
 	if err != nil {
@@ -946,6 +961,9 @@ SELECT count(*) FROM union_layers WHERE member_library_id=?`,
 		return
 	}
 	s.stopLibraryWatch(libraryID)
+	if wasRemote {
+		s.refreshRemoteMountWatchers()
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

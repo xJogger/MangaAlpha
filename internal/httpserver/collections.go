@@ -624,7 +624,11 @@ func (s *Server) komgaReadListBookSibling(w http.ResponseWriter, r *http.Request
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, bookDTOWithLibraryPublicID(sibling, series, s.publicLibraryID(ctx, sibling.LibraryID), seriesMeta, progress, ok, bookMeta))
+	dto := bookDTOWithLibraryPublicID(sibling, series, s.publicLibraryID(ctx, sibling.LibraryID), seriesMeta, progress, ok, bookMeta)
+	if bookEPUBFileDownloadURL(sibling) != "" && s.isBookVirtualRemote(ctx, sibling) {
+		dto["fileDownloadUrl"] = ""
+	}
+	writeJSON(w, http.StatusOK, dto)
 }
 
 func (s *Server) komgaReadListThumbnail(w http.ResponseWriter, r *http.Request) {

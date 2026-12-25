@@ -1,3 +1,6 @@
+// On-demand virtual page/cover proxy with range-cache validation and zero cold-phase fetches.
+// INVARIANT(§5.1, §5.15)
+
 package remotemount
 
 import (

@@ -1,3 +1,6 @@
+// Virtual remote cover proxy honoring defer=1 fast-fallback without opening remote pages.
+// INVARIANT(§5.1)
+
 package thumbnail
 
 import (

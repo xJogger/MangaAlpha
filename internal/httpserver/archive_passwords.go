@@ -33,7 +33,7 @@ func (s *Server) unlockBookArchiveHandler(w http.ResponseWriter, r *http.Request
 	}
 	pageCount, err := s.archive.VerifyAndBindBookPassword(r.Context(), book, req.Password)
 	if err != nil {
-		s.archiveErrorForBook(w, book.PublicID(), err)
+		s.archiveErrorForBookModel(r.Context(), w, book, err)
 		return
 	}
 	if s.kobo != nil {

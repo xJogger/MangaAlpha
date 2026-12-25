@@ -641,6 +641,9 @@ func (s *Server) komgaBookByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dto := bookDTOWithLibraryPublicID(book, series, s.publicLibraryID(r.Context(), book.LibraryID), seriesMeta, progress, ok, bookMeta)
+	if bookEPUBFileDownloadURL(book) != "" && s.isBookVirtualRemote(r.Context(), book) {
+		dto["fileDownloadUrl"] = ""
+	}
 	if dir := bookReadingDirectionHint(book); dir != "" {
 		w.Header().Set("X-FK115-Reading-Direction", dir)
 	}
@@ -736,11 +739,16 @@ func (s *Server) bookDTOs(r *http.Request, items []database.Book) ([]any, error)
 		return nil, err
 	}
 	libMap := s.libraryPublicIDMap(r.Context())
+	virtualEPUBs := s.virtualRemoteEPUBBookSet(r.Context(), items)
 	for _, item := range items {
 		series := seriesMap[item.SeriesID]
 		meta := metaMap[series.ID]
 		progress, hasProg := progresses[item.ID]
-		out = append(out, bookDTOWithLibraryPublicID(item, series, publicIDOr(libMap, item.LibraryID), meta, progress, hasProg, bookMetas[item.ID]))
+		dto := bookDTOWithLibraryPublicID(item, series, publicIDOr(libMap, item.LibraryID), meta, progress, hasProg, bookMetas[item.ID])
+		if virtualEPUBs[item.ID] {
+			dto["fileDownloadUrl"] = ""
+		}
+		out = append(out, dto)
 	}
 	return out, nil
 }
@@ -789,7 +797,11 @@ func (s *Server) komgaBookSibling(w http.ResponseWriter, r *http.Request, next b
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, bookDTOWithLibraryPublicID(sibling, series, s.publicLibraryID(r.Context(), sibling.LibraryID), seriesMeta, progress, ok, bookMeta))
+	dto := bookDTOWithLibraryPublicID(sibling, series, s.publicLibraryID(r.Context(), sibling.LibraryID), seriesMeta, progress, ok, bookMeta)
+	if bookEPUBFileDownloadURL(sibling) != "" && s.isBookVirtualRemote(r.Context(), sibling) {
+		dto["fileDownloadUrl"] = ""
+	}
+	writeJSON(w, http.StatusOK, dto)
 }
 
 func (s *Server) komgaBookReadProgress(w http.ResponseWriter, r *http.Request) {
@@ -946,6 +958,7 @@ func (s *Server) applyKomgaBookReadProgress(ctx context.Context, w http.Response
 	if s.kobo != nil && res.NewlyCompleted {
 		s.triggerKoboAutoPreconvertForUser(userID)
 	}
+	s.enqueueRemoteProgressPush(ctx, book, page, res.Completed, res.UpdatedAt)
 	if !res.UpdatedAt.IsZero() {
 		w.Header().Set("X-FK115-Progress-Updated-At", res.UpdatedAt.UTC().Format(time.RFC3339Nano))
 	}
@@ -1037,7 +1050,7 @@ func (s *Server) komgaBookFile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book file not found.")
 			return
 		}
-		s.archiveErrorForBook(w, book.PublicID(), err)
+		s.archiveErrorForBookModel(r.Context(), w, book, err)
 		return
 	}
 	defer closer.Close()
@@ -1056,7 +1069,7 @@ func (s *Server) komgaPages(w http.ResponseWriter, r *http.Request) {
 	wasCold := book.PageCount == 0
 	pages, err := s.archive.ListPages(database.WithOptionalCacheWrites(r.Context(), s.logger), book)
 	if err != nil {
-		s.archiveErrorForBook(w, book.PublicID(), err)
+		s.archiveErrorForBookModel(r.Context(), w, book, err)
 		return
 	}
 	if wasCold && len(pages) > 0 {
@@ -1131,7 +1144,7 @@ func (s *Server) serveKomgaPageImage(w http.ResponseWriter, r *http.Request, raw
 			writeError(w, 404, "NOT_FOUND", "Page not found.")
 			return
 		}
-		s.archiveErrorForBook(w, book.PublicID(), err)
+		s.archiveErrorForBookModel(r.Context(), w, book, err)
 		return
 	}
 	if !raw && isEinkOffloadRequest(r) {

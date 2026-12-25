@@ -895,7 +895,7 @@ func (s *Server) koboDownload(w http.ResponseWriter, r *http.Request) {
 			if writeThumbnailCanceled(w, r, err) {
 				return
 			}
-			if errors.Is(err, sql.ErrNoRows) || errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, sql.ErrNoRows) || errors.Is(err, os.ErrNotExist) || errors.Is(err, archive.ErrVirtualRemoteBook) {
 				http.NotFound(w, r)
 			} else {
 				writeError(w, http.StatusServiceUnavailable, "KOBO_DOWNLOAD_FAILED", "EPUB file stream is unavailable.")
@@ -928,7 +928,7 @@ func (s *Server) koboDownload(w http.ResponseWriter, r *http.Request) {
 		if writeThumbnailCanceled(w, r, err) {
 			return
 		}
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, archive.ErrVirtualRemoteBook) {
 			http.NotFound(w, r)
 		} else {
 			writeError(w, http.StatusServiceUnavailable, "KOBO_CONVERSION_FAILED", "Comic conversion is unavailable.")

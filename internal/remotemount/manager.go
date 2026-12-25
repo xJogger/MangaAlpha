@@ -1,3 +1,6 @@
+// Remote mount lifecycle manager: zero startup I/O, pinned-origin clients, and bounded Close().
+// INVARIANT(§5.1, §5.15)
+
 package remotemount
 
 import (

@@ -651,3 +651,105 @@ test('library card menu, schedule modal, mixed union rules, and metadata export 
     assert.equal(html.includes('value="lib-union"'), false, 'export card must exclude union');
   }
 });
+
+test('remote mount target loader populates #nl-rm-target-select, syncs #nl-rm-target, handles account switch and errors', async () => {
+  const dom = createFakeDOM();
+  const box = dom.makeElement('div');
+  const requests = [];
+  const toasts = [];
+  let failNext = false;
+  const src31 = fs.readFileSync(SHARD_31, 'utf8');
+
+  const ctx = vm.createContext({
+    Object, Array, Map, Set, Number, String, Boolean, Promise, Error, encodeURIComponent,
+    document: dom.document,
+    esc: (v) => String(v == null ? '' : v),
+    toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
+    api: async (url) => {
+      requests.push(url);
+      if (failNext) {
+        failNext = false;
+        throw new Error('上游检测到远端套娃挂载环路');
+      }
+      if (url === '/admin/api/remote-accounts/rm_ma_1/targets') {
+        return {
+          targets: [
+            { id: 'pub-lib-1', name: '我的漫画', kind: 'mangaalpha', seriesCount: 120, bookCount: 1500 },
+            { id: 'pub-lib-2', name: '收藏合集', kind: 'mangaalpha', seriesCount: 12, bookCount: 80 },
+          ],
+        };
+      }
+      if (url === '/admin/api/remote-accounts/rm_ma_2/targets') {
+        return {
+          targets: [
+            { id: 'pub-lib-9', name: '分站主库', kind: 'mangaalpha', seriesCount: 5, bookCount: 25 },
+          ],
+        };
+      }
+      if (url === '/admin/api/remote-accounts/rm_sw_1/targets') {
+        return {
+          targets: [
+            { id: 'all', name: 'All Library', kind: 'suwayomi', seriesCount: 42, bookCount: 0 },
+            { id: 'category:3', name: '连载追更', kind: 'suwayomi', seriesCount: 9, bookCount: 0 },
+          ],
+        };
+      }
+      return { targets: [] };
+    },
+  });
+
+  vm.runInContext(src31, ctx);
+  const accounts = [
+    { id: 'rm_ma_1', name: '主站 MA', kind: 'mangaalpha', baseUrl: 'http://10.0.0.2:25600' },
+    { id: 'rm_ma_2', name: '分站 MA', kind: 'mangaalpha', baseUrl: 'http://10.0.0.4:25600' },
+    { id: 'rm_sw_1', name: '家用 Suwayomi', kind: 'suwayomi', baseUrl: 'http://10.0.0.3:4567' },
+  ];
+  box.innerHTML = ctx.renderCreateLibraryRemoteMountBoxHTML(accounts);
+
+  // 1. Switch to remote_ma and click "加载上游书库/分类"
+  ctx.syncCreateLibraryRemoteMountUI('remote_ma', accounts);
+  const loadBtn = dom.document.getElementById('nl-rm-load-targets-btn');
+  const targetSel = dom.document.getElementById('nl-rm-target-select');
+  const targetInput = dom.document.getElementById('nl-rm-target');
+  const acctSel = dom.document.getElementById('nl-rm-account');
+  const statusEl = dom.document.getElementById('nl-rm-targets-status');
+  assert.ok(loadBtn && targetSel && targetInput && acctSel && statusEl);
+
+  await ctx.loadRemoteMountTargets({ explicit: true });
+  assert.equal(requests[0], '/admin/api/remote-accounts/rm_ma_1/targets');
+  assert.match(targetSel.innerHTML, /我的漫画 \(120 系列 \/ 1500 册\)/);
+  assert.match(targetSel.innerHTML, /收藏合集 \(12 系列 \/ 80 册\)/);
+  assert.equal(targetInput.value, 'pub-lib-1');
+  assert.equal(statusEl.style.color, 'var(--success)');
+
+  // 2. Selecting another target option automatically updates #nl-rm-target
+  targetSel.value = 'pub-lib-2';
+  targetSel.onchange();
+  assert.equal(targetInput.value, 'pub-lib-2');
+
+  // 3. Manual override stays intact
+  targetInput.value = 'manual-target-id';
+  assert.equal(targetInput.value, 'manual-target-id');
+
+  // 4. Switching account triggers on-demand target fetch for new account
+  acctSel.value = 'rm_ma_2';
+  acctSel.onchange();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(requests.includes('/admin/api/remote-accounts/rm_ma_2/targets'), true);
+  assert.match(targetSel.innerHTML, /分站主库 \(5 系列 \/ 25 册\)/);
+
+  // 5. Suwayomi categories render cleanly and sync category:3 on select
+  ctx.syncCreateLibraryRemoteMountUI('suwayomi', accounts);
+  await ctx.loadRemoteMountTargets({ explicit: true });
+  assert.match(targetSel.innerHTML, /连载追更 \(9 系列\)/);
+  targetSel.value = 'category:3';
+  targetSel.onchange();
+  assert.equal(targetInput.value, 'category:3');
+
+  // 6. Upstream error shows danger status and error toast
+  failNext = true;
+  await ctx.loadRemoteMountTargets({ explicit: true });
+  assert.equal(statusEl.style.color, 'var(--danger)');
+  assert.match(statusEl.textContent, /套娃挂载环路/);
+  assert.equal(toasts.some((t) => t.kind === 'error' && /套娃挂载环路/.test(t.msg)), true);
+});

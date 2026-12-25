@@ -417,17 +417,25 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var virtualBooks map[string]bool
-	if isLibraryVirtualRemoteOnly(library) {
-		virtualBooks = make(map[string]bool, len(books))
-		for _, b := range books {
-			virtualBooks[b.ID] = true
+	var epubBookIDs []string
+	for _, b := range books {
+		if bookEPUBFileDownloadURL(b) != "" {
+			epubBookIDs = append(epubBookIDs, b.ID)
 		}
-	} else if library.EffectiveProvider() == database.ProviderUnion && libraryHasRemoteMountLayer(library) && len(bookIDs) > 0 {
-		if byBook, vErr := s.store.UnionBookSourcesByIDs(ctx, bookIDs); vErr == nil {
-			virtualBooks = make(map[string]bool, len(bookIDs))
-			for _, id := range bookIDs {
-				if !unionBookHasPhysicalSource(byBook[id]) {
-					virtualBooks[id] = true
+	}
+	if len(epubBookIDs) > 0 {
+		if s.isLibraryVirtualRemoteOnly(ctx, library) {
+			virtualBooks = make(map[string]bool, len(epubBookIDs))
+			for _, id := range epubBookIDs {
+				virtualBooks[id] = true
+			}
+		} else if library.EffectiveProvider() == database.ProviderUnion && s.libraryHasRemoteMountLayer(ctx, library) {
+			if byBook, vErr := s.store.UnionBookSourcesByIDs(ctx, epubBookIDs); vErr == nil {
+				virtualBooks = make(map[string]bool, len(epubBookIDs))
+				for _, id := range epubBookIDs {
+					if !unionBookHasPhysicalSource(byBook[id]) {
+						virtualBooks[id] = true
+					}
 				}
 			}
 		}
@@ -885,7 +893,7 @@ func (s *Server) buildBookRichDetail(
 	libPubID := library.PublicID()
 	bookDTO := bookDTOWithLibraryPublicID(book, series, libPubID, seriesMeta, progress, hasProgress, bookMeta)
 	fileDownloadURL := bookEPUBFileDownloadURL(book)
-	if s.isBookVirtualRemoteWithLibrary(ctx, book, library) {
+	if fileDownloadURL != "" && s.isBookVirtualRemoteWithLibrary(ctx, book, library) {
 		fileDownloadURL = ""
 		bookDTO["fileDownloadUrl"] = ""
 	}
@@ -1001,7 +1009,7 @@ func (s *Server) postBookEPUBMode(w http.ResponseWriter, r *http.Request) {
 	}
 	pages, listErr := s.archive.ListPages(ctx, book)
 	if listErr != nil && !errors.Is(listErr, archive.ErrEPUBReflowUnsupported) && !errors.Is(listErr, archive.ErrEPUBDRMUnsupported) {
-		s.archiveErrorForBook(w, book.PublicID(), listErr)
+		s.archiveErrorForBookModel(ctx, w, book, listErr)
 		return
 	}
 	book, err = s.store.BookByID(ctx, book.ID)

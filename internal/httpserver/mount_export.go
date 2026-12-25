@@ -1,3 +1,7 @@
+// Upstream MangaAlpha mount export protocol: UserScope+can_mount, mount-chain anti-loop,
+// and summary-only zip_indexes reads without overflow index_json scans.
+// INVARIANT(§2.8, §5.1, §5.15)
+
 package httpserver
 
 import (

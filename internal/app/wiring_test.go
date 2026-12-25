@@ -209,3 +209,58 @@ VALUES('app-kb','app-ks','app-klib','vol1.cbz','app-ks','','Vol01.cbz',?,1,?,?,'
 		t.Fatalf("expected app-wired Kobo first-page hook to write book_thumbnails, got (%v, %v)", has, err)
 	}
 }
+
+func TestAppWiresRemoteMountLifecycleAndZeroLeak(t *testing.T) {
+	dataDir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	a, err := New(context.Background(), Options{
+		Host:                 "127.0.0.1",
+		Port:                 0,
+		DataDir:              dataDir,
+		Logger:               logger,
+		InitialAdminUsername: "rmwireadmin",
+		InitialAdminPassword: "RemoteWirePassword123!",
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	if a.remoteMount == nil {
+		_ = a.Close()
+		t.Fatal("expected App.remoteMount manager to be initialized")
+	}
+
+	// Verify remote-accounts admin route and targets 404 handling are live on rawHandler.
+	reqList := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/admin/api/remote-accounts", nil)
+	reqList.SetBasicAuth("rmwireadmin", "RemoteWirePassword123!")
+	recList := httptest.NewRecorder()
+	a.rawHandler.ServeHTTP(recList, reqList)
+	if recList.Code != http.StatusOK {
+		_ = a.Close()
+		t.Fatalf("GET /admin/api/remote-accounts status=%d body=%s", recList.Code, recList.Body.String())
+	}
+	reqTargets := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/admin/api/remote-accounts/rm_missing/targets", nil)
+	reqTargets.SetBasicAuth("rmwireadmin", "RemoteWirePassword123!")
+	recTargets := httptest.NewRecorder()
+	a.rawHandler.ServeHTTP(recTargets, reqTargets)
+	if recTargets.Code != http.StatusNotFound {
+		_ = a.Close()
+		t.Fatalf("GET /admin/api/remote-accounts/rm_missing/targets status=%d body=%s", recTargets.Code, recTargets.Body.String())
+	}
+
+	errCh, err := a.Start()
+	if err != nil {
+		_ = a.Close()
+		t.Fatalf("app.Start: %v", err)
+	}
+	closeStart := time.Now()
+	if err := a.Close(); err != nil {
+		t.Fatalf("app.Close: %v", err)
+	}
+	if elapsed := time.Since(closeStart); elapsed >= 3*time.Second {
+		t.Fatalf("app.Close took %v, expected clean fast teardown", elapsed)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("app.Start exited with error: %v", err)
+	}
+}

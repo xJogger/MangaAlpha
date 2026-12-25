@@ -1,6 +1,6 @@
 package netguard
 
-// INVARIANT(§3.4)
+// INVARIANT(§3.4, §5.15)
 
 import (
 	"context"

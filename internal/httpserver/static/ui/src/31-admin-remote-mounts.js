@@ -383,6 +383,129 @@
     });
   }
 
+  let remoteMountTargetLoadSeq = 0;
+
+  function formatRemoteTargetOptionLabel(target) {
+    if (!target || typeof target !== 'object') return '';
+    const id = String(target.id || '').trim();
+    const name = String(target.name || id).trim() || id;
+    const seriesCount = Number(target.seriesCount || 0);
+    const bookCount = Number(target.bookCount || 0);
+    if (String(target.kind || '').trim().toLowerCase() === 'mangaalpha' || bookCount > 0) {
+      return `${name} (${seriesCount} 系列 / ${bookCount} 册)`;
+    }
+    if (seriesCount > 0) {
+      return `${name} (${seriesCount} 系列)`;
+    }
+    return id && id !== name ? `${name} (${id})` : name;
+  }
+
+  function resetRemoteMountTargetSelect(placeholderText) {
+    const targetSel = document.getElementById('nl-rm-target-select');
+    const statusEl = document.getElementById('nl-rm-targets-status');
+    const hint = placeholderText || '点击「加载上游书库/分类」或手动输入';
+    if (targetSel) {
+      targetSel.innerHTML = `<option value="">${esc(hint)}</option>`;
+      targetSel.value = '';
+    }
+    if (statusEl) {
+      statusEl.style.display = 'none';
+      statusEl.textContent = '';
+      statusEl.style.color = '';
+    }
+  }
+
+  async function loadRemoteMountTargets(opts) {
+    const explicit = Boolean(opts && opts.explicit);
+    const acctSel = document.getElementById('nl-rm-account');
+    const targetSel = document.getElementById('nl-rm-target-select');
+    const loadBtn = document.getElementById('nl-rm-load-targets-btn');
+    const targetInput = document.getElementById('nl-rm-target');
+    const statusEl = document.getElementById('nl-rm-targets-status');
+    const accountID = String(acctSel && acctSel.value ? acctSel.value : '').trim();
+    if (!accountID) {
+      resetRemoteMountTargetSelect('请先选择远端挂载账号');
+      if (explicit && typeof toast === 'function') toast('请先选择远端挂载账号', 'error');
+      return;
+    }
+    if (typeof api !== 'function') return;
+
+    remoteMountTargetLoadSeq += 1;
+    const seq = remoteMountTargetLoadSeq;
+    const origText = loadBtn ? loadBtn.textContent : '加载上游书库/分类';
+    if (loadBtn) {
+      loadBtn.disabled = true;
+      loadBtn.textContent = '加载中…';
+    }
+    if (statusEl) {
+      statusEl.style.display = '';
+      statusEl.style.color = '';
+      statusEl.textContent = '正在加载上游书库/分类列表…';
+    }
+    try {
+      const res = await api(`/admin/api/remote-accounts/${encodeURIComponent(accountID)}/targets`);
+      if (seq !== remoteMountTargetLoadSeq) return;
+      if (acctSel && String(acctSel.value || '').trim() !== accountID) return;
+      if (targetSel && targetSel.isConnected === false) return;
+
+      const targets = Array.isArray(res && res.targets) ? res.targets : [];
+      if (targets.length === 0) {
+        if (targetSel) {
+          targetSel.innerHTML = '<option value="">未发现可挂载目标（仍可手动输入）</option>';
+          targetSel.value = '';
+        }
+        if (statusEl) {
+          statusEl.style.display = '';
+          statusEl.style.color = '';
+          statusEl.textContent = '上游未返回可挂载的书库或分类，可直接在下方手动输入目标标识。';
+        }
+        if (explicit && typeof toast === 'function') {
+          toast('上游未返回可挂载的书库或分类，可手动输入目标标识', 'error');
+        }
+        return;
+      }
+
+      if (targetSel) {
+        const optionRows = targets.map((t) => `<option value="${esc(t.id)}">${esc(formatRemoteTargetOptionLabel(t))}</option>`).join('');
+        targetSel.innerHTML = `<option value="">选择上游书库 / 分类（共 ${targets.length} 项）</option>${optionRows}`;
+        const curVal = String(targetInput && targetInput.value ? targetInput.value : '').trim();
+        if (curVal && targets.some((t) => t && String(t.id) === curVal)) {
+          targetSel.value = curVal;
+        } else if (!curVal) {
+          const firstID = String(targets[0].id || '').trim();
+          targetSel.value = firstID;
+          if (targetInput && firstID) targetInput.value = firstID;
+        } else {
+          targetSel.value = '';
+        }
+      }
+      if (statusEl) {
+        statusEl.style.display = '';
+        statusEl.style.color = 'var(--success)';
+        statusEl.textContent = `已加载 ${targets.length} 个上游目标，选择后将自动填入目标标识（仍支持手动修改）。`;
+      }
+    } catch (err) {
+      if (seq !== remoteMountTargetLoadSeq) return;
+      if (targetSel && targetSel.isConnected === false) return;
+      const msg = (err && err.message) || '加载上游书库/分类失败';
+      if (targetSel) {
+        targetSel.innerHTML = '<option value="">加载失败，可重试或手动输入</option>';
+        targetSel.value = '';
+      }
+      if (statusEl) {
+        statusEl.style.display = '';
+        statusEl.style.color = 'var(--danger)';
+        statusEl.textContent = msg;
+      }
+      if (typeof toast === 'function') toast(msg, 'error');
+    } finally {
+      if (seq === remoteMountTargetLoadSeq && loadBtn && loadBtn.isConnected !== false) {
+        loadBtn.disabled = false;
+        loadBtn.textContent = origText;
+      }
+    }
+  }
+
   function renderCreateLibraryRemoteMountBoxHTML(remoteAccounts) {
     const list = Array.isArray(remoteAccounts) ? remoteAccounts : [];
     const maOptions = list
@@ -397,9 +520,19 @@
             <select id="nl-rm-account">${maOptions || '<option value="">请先在「存储源」中添加对应远端账号</option>'}</select>
           </div>
           <div class="field">
-            <label for="nl-rm-target">上游目标标识 (remoteTargetId)</label>
-            <input type="text" id="nl-rm-target" placeholder="上游书库 ID（或 Suwayomi 分类如 category:1 / all）">
+            <label for="nl-rm-target-select">上游书库 / 分类选择</label>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <select id="nl-rm-target-select" style="flex:1 1 160px;min-width:0">
+                <option value="">点击「加载上游书库/分类」或手动输入</option>
+              </select>
+              <button type="button" class="btn btn-sm" id="nl-rm-load-targets-btn" style="flex:0 0 auto">加载上游书库/分类</button>
+            </div>
           </div>
+        </div>
+        <div class="field">
+          <label for="nl-rm-target">上游目标标识 (remoteTargetId)</label>
+          <input type="text" id="nl-rm-target" placeholder="上游书库 ID（或 Suwayomi 分类如 category:1 / all）">
+          <div class="field-hint" id="nl-rm-targets-status" style="display:none"></div>
         </div>
         <div class="field-hint" id="nl-rm-target-hint" style="margin-bottom:10px">填写上游 MangaAlpha 书库公开 ID（需上游账号具备该库的「允许远端挂载」权限）。远端虚拟挂载库不持有物理归档文件，已自动关闭 Rclone Crypt 与实时目录监听。</div>
       </div>`;
@@ -409,6 +542,7 @@
     const isRM = providerType === 'remote_ma' || providerType === 'suwayomi';
     const box = document.getElementById('nl-remote-mount-box');
     if (box) box.style.display = isRM ? '' : 'none';
+    remoteMountTargetLoadSeq += 1;
 
     const cryptWrap = document.getElementById('nl-crypt-wrap');
     const oneshotWrap = document.getElementById('nl-oneshot-wrap');
@@ -425,7 +559,30 @@
         if (list.length > 0) acctSel.value = list[0].id;
         else acctSel.value = '';
       }
+      resetRemoteMountTargetSelect(list.length > 0 ? '点击「加载上游书库/分类」或手动输入' : '请先添加对应远端账号');
       const targetInput = document.getElementById('nl-rm-target');
+      const targetSel = document.getElementById('nl-rm-target-select');
+      const loadBtn = document.getElementById('nl-rm-load-targets-btn');
+      if (loadBtn) {
+        loadBtn.disabled = list.length === 0;
+        loadBtn.textContent = '加载上游书库/分类';
+        loadBtn.onclick = () => { void loadRemoteMountTargets({ explicit: true }); };
+      }
+      if (targetSel) {
+        targetSel.onchange = () => {
+          const picked = String(targetSel.value || '').trim();
+          if (picked && targetInput) targetInput.value = picked;
+        };
+      }
+      if (acctSel) {
+        acctSel.onchange = () => {
+          remoteMountTargetLoadSeq += 1;
+          resetRemoteMountTargetSelect('点击「加载上游书库/分类」或手动输入');
+          if (String(acctSel.value || '').trim()) {
+            void loadRemoteMountTargets({ explicit: false });
+          }
+        };
+      }
       const targetHint = document.getElementById('nl-rm-target-hint');
       if (targetInput) {
         targetInput.placeholder = wantKind === 'suwayomi'

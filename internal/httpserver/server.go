@@ -44,6 +44,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/pipeline"
+	"github.com/xJogger/fake-komga-115/internal/remotemount"
 	"github.com/xJogger/fake-komga-115/internal/scanner"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 	"github.com/xJogger/fake-komga-115/internal/updater"
@@ -59,6 +60,7 @@ type Server struct {
 	client                *oneonefive.Client
 	webdav                *webdav.Manager
 	gdrive                *gdrive.Manager
+	remoteMount           *remotemount.Manager
 	bangumi               *bangumi.Service
 	metadata              *extmeta.Manager
 	scanner               *scanner.Manager
@@ -178,6 +180,33 @@ func (s *Server) WithGDrive(manager *gdrive.Manager) *Server {
 		s.gdrive = manager
 	}
 	return s
+}
+
+func (s *Server) WithRemoteMount(manager *remotemount.Manager) *Server {
+	if manager != nil {
+		s.remoteMount = manager
+	}
+	return s
+}
+
+// NotifyRemoteLibrarySynced broadcasts a lightweight LibraryChanged SSE event to
+// authorized subscribers after a remote mount library commits catalog changes.
+func (s *Server) NotifyRemoteLibrarySynced(libraryID string) {
+	if s == nil || s.sse == nil || s.store == nil || strings.TrimSpace(libraryID) == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	payload := map[string]any{
+		"libraryId": s.publicLibraryID(ctx, libraryID),
+	}
+	s.sse.PublishMatching("LibraryChanged", payload, func(uid string) bool {
+		u, err := s.store.UserByID(ctx, uid)
+		if err != nil || !u.Enabled {
+			return false
+		}
+		return u.Scope().AllowsLibrary(libraryID)
+	})
 }
 
 func (s *Server) WithServices(webdavManager *webdav.Manager, bangumiService *bangumi.Service) *Server {
@@ -1598,6 +1627,18 @@ func boolQuery(r *http.Request, key string) *bool {
 
 func (s *Server) archiveError(w http.ResponseWriter, err error) {
 	s.archiveErrorForBook(w, "", err)
+}
+
+func (s *Server) archiveErrorForBookModel(ctx context.Context, w http.ResponseWriter, book database.Book, err error) {
+	publicBookID := book.PublicID()
+	if publicBookID != "" &&
+		(errors.Is(err, archive.ErrEPUBReflowUnsupported) ||
+			errors.Is(err, archive.ErrEPUBDRMUnsupported) ||
+			errors.Is(err, archive.ErrInvalidEPUB)) &&
+		s.isBookVirtualRemote(ctx, book) {
+		publicBookID = ""
+	}
+	s.archiveErrorForBook(w, publicBookID, err)
 }
 
 // archiveErrorForBook writes an archive-reading error response. Callers must
