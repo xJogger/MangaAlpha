@@ -335,7 +335,8 @@ class AndroidInvariantsGateTest {
             mabmBytes.size in BubbleDetectorNative.MICRO_UNET_MIN_BYTES..BubbleDetectorNative.MICRO_UNET_MAX_BYTES,
         )
         validateMabmAssetHeaderAndCrc(mabmBytes, standardMabm.name)
-        // Exercise the dynamic arch=3 (320x320, dual-head) and arch=4 (384x384 W8A32 & 256x256 FP16) header + CRC32 validators.
+        // Exercise the dynamic arch=3 (320x320, dual-head) and arch=4 (384x384 W8A32, 256x256 FP16,
+        // v4-Web-Fast S=320 cb=416, & v4-App-Pro S=384 cb=624) header + CRC32 validators.
         validateMabmAssetHeaderAndCrc(buildSyntheticArch3Mabm(inputSize = 320, nBot = 4, outChannels = 2), "synthetic_arch3_320")
         val synthArch4W8 = buildSyntheticArch4Mabm(inputSize = 384, quantMode = 1)
         assertEquals("Default arch=4 W8A32 file size must be exact 588,078 B", 588_078, synthArch4W8.size)
@@ -343,6 +344,65 @@ class AndroidInvariantsGateTest {
         validateMabmAssetHeaderAndCrc(
             buildSyntheticArch4Mabm(inputSize = 256, dAttn = 0, numHeads = 0, quantMode = 0),
             "synthetic_arch4_256_fp16_nomhsa",
+        )
+        val synthWebFast = buildSyntheticArch4Mabm(
+            inputSize = 320,
+            c0 = 24,
+            c1 = 36,
+            c2 = 80,
+            c3 = 176,
+            cb = 416,
+            nBot = 4,
+            cr = 24,
+            outChannels = 3,
+            inChannels = 5,
+            dAttn = 96,
+            numHeads = 4,
+            quantMode = 1,
+        )
+        assertTrue(
+            "v4-Web-Fast S=320 cb=416 must fit within 1.5 MiB budget, got ${synthWebFast.size}",
+            synthWebFast.size <= 1_572_864,
+        )
+        validateMabmAssetHeaderAndCrc(synthWebFast, "synthetic_v4_web_fast_320_cb416")
+        val synthAppPro = buildSyntheticArch4Mabm(
+            inputSize = 384,
+            c0 = 28,
+            c1 = 48,
+            c2 = 112,
+            c3 = 256,
+            cb = 624,
+            nBot = 4,
+            cr = 32,
+            outChannels = 3,
+            inChannels = 5,
+            dAttn = 128,
+            numHeads = 8,
+            quantMode = 1,
+        )
+        assertTrue(
+            "v4-App-Pro S=384 cb=624 must fit within 3.0 MiB budget, got ${synthAppPro.size}",
+            synthAppPro.size <= 3_145_728,
+        )
+        validateMabmAssetHeaderAndCrc(synthAppPro, "synthetic_v4_app_pro_384_cb624")
+        val badCbOverCap = buildSyntheticArch4Mabm(
+            inputSize = 384,
+            c0 = 28,
+            c1 = 48,
+            c2 = 112,
+            c3 = 256,
+            cb = 772,
+            nBot = 4,
+            cr = 32,
+            outChannels = 3,
+            inChannels = 5,
+            dAttn = 128,
+            numHeads = 8,
+            quantMode = 1,
+        )
+        assertTrue(
+            "arch=4 validator must reject cb=772 (> 768)",
+            runCatching { validateMabmAssetHeaderAndCrc(badCbOverCap, "bad_arch4_cb772") }.isFailure,
         )
         // Verify arch=4 validator strictly rejects non-zero reserved byte [56..63] and mismatched scaleCount.
         val badReserved = synthArch4W8.copyOf().also { it[63] = 1 }
@@ -683,7 +743,7 @@ class AndroidInvariantsGateTest {
                     assertEquals("$label arch=4 reserved header byte[$i] must be 0", 0.toByte(), bytes[i])
                 }
                 for (ch in listOf(c0, c1, c2, c3, cb)) {
-                    assertTrue("$label arch=4 invalid channel width $ch", ch in 8..512 && (ch and 3) == 0)
+                    assertTrue("$label arch=4 invalid channel width $ch", ch in 8..768 && (ch and 3) == 0)
                 }
                 assertTrue("$label arch=4 nBot must be in 1..4, got $nBot", nBot in 1..4)
                 assertTrue("$label arch=4 cr must be in 8..128 & %4==0, got $cr", cr in 8..128 && (cr and 3) == 0)

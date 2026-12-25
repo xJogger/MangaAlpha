@@ -278,7 +278,7 @@ export function computeArch4MabmParamCounts(
 ): { weightCount: number; biasCount: number; scaleCount: number; fileBytes: number } | null {
     const mainChs = [c0, c1, c2, c3, cb];
     for (const ch of mainChs) {
-        if (!Number.isInteger(ch) || ch < 8 || ch > 512 || (ch & 3) !== 0) return null;
+        if (!Number.isInteger(ch) || ch < 8 || ch > 768 || (ch & 3) !== 0) return null;
     }
     if (!Number.isInteger(nBot) || nBot < 1 || nBot > 4) return null;
     if (!Number.isInteger(cr) || cr < 8 || cr > 128 || (cr & 3) !== 0) return null;

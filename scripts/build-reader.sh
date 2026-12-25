@@ -146,7 +146,7 @@ else:
     (scale_count,) = struct.unpack_from("<I", data, 52)
     if any(b != 0 for b in data[56:64]):
         raise SystemExit("ERROR: arch=4 MABM reserved header bytes [56..63] must be zero")
-    if any(ch < 8 or ch > 512 or (ch & 3) != 0 for ch in (c0, c1, c2, c3, cb)):
+    if any(ch < 8 or ch > 768 or (ch & 3) != 0 for ch in (c0, c1, c2, c3, cb)):
         raise SystemExit("ERROR: arch=4 MABM invalid channel spec")
     if n_bot < 1 or n_bot > 4 or cr < 8 or cr > 128 or (cr & 3) != 0:
         raise SystemExit(f"ERROR: arch=4 MABM invalid n_bot={n_bot} cr={cr}")

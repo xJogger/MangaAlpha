@@ -193,8 +193,8 @@ def validate_arch4_spec(
     if not _is_strict_int(input_size) or input_size not in ALLOWED_V4_INPUT_SIZES or (input_size % 16) != 0:
         raise ValueError(f"Invalid arch4 input_size={input_size}; allowed={ALLOWED_V4_INPUT_SIZES}")
     for name, val in (("c0", c0), ("c1", c1), ("c2", c2), ("c3", c3), ("cb", cb)):
-        if not _is_strict_int(val) or val < 8 or val > 512 or (val % 4) != 0:
-            raise ValueError(f"Invalid arch4 channel {name}={val}; must be a multiple of 4 in [8, 512]")
+        if not _is_strict_int(val) or val < 8 or val > 768 or (val % 4) != 0:
+            raise ValueError(f"Invalid arch4 channel {name}={val}; must be a multiple of 4 in [8, 768]")
     if not _is_strict_int(cr) or cr < 8 or cr > 128 or (cr % 4) != 0:
         raise ValueError(f"Invalid arch4 channel cr={cr}; must be a multiple of 4 in [8, 128]")
     if not _is_strict_int(n_bot) or n_bot not in ALLOWED_V4_N_BOT:
@@ -410,11 +410,11 @@ class Arch4Spec:
 def parse_channels_csv_v4(spec_str: str) -> Tuple[int, int, int, int, int]:
     parts = [p.strip() for p in spec_str.split(",") if p.strip()]
     if len(parts) != 5:
-        raise ValueError(f"--channels must have 5 comma-separated multiples of 4 in [8, 512], got: {spec_str!r}")
+        raise ValueError(f"--channels must have 5 comma-separated multiples of 4 in [8, 768], got: {spec_str!r}")
     vals = tuple(int(p) for p in parts)
     for v in vals:
-        if v < 8 or v > 512 or (v % 4) != 0:
-            raise ValueError(f"Every channel in --channels must be a multiple of 4 in [8, 512], got: {vals}")
+        if v < 8 or v > 768 or (v % 4) != 0:
+            raise ValueError(f"Every channel in --channels must be a multiple of 4 in [8, 768], got: {vals}")
     return vals  # type: ignore[return-value]
 
 
@@ -5193,6 +5193,23 @@ def run_local_selftest_v4() -> int:
     assert (w, b, sc, fb) == (DEFAULT_V4_WEIGHT_COUNT, DEFAULT_V4_BIAS_COUNT, DEFAULT_V4_SCALE_COUNT, DEFAULT_V4_FILE_BYTES)
     assert spec.layer_count == 37
     print(f"[SELFTEST] Arch4Spec locked counts OK: W={w:,} B={b:,} SC={sc:,} bytes={fb:,} layers={spec.layer_count}", flush=True)
+
+    # Verify dual-tier v4-Web-Fast (cb=416) & v4-App-Pro (cb=624) pass [8, 768] while cb=772 is rejected.
+    web_fast = Arch4Spec(input_size=320, c0=24, c1=36, c2=80, c3=176, cb=416, n_bot=4, cr=24, d_attn=96, num_heads=4, quant_mode=1)
+    app_pro = Arch4Spec(input_size=384, c0=28, c1=48, c2=112, c3=256, cb=624, n_bot=4, cr=32, d_attn=128, num_heads=8, quant_mode=1)
+    wf_w, wf_b, wf_sc, wf_fb = web_fast.param_counts()
+    ap_w, ap_b, ap_sc, ap_fb = app_pro.param_counts()
+    assert wf_fb <= 1572864 and ap_fb <= 3145728, f"Dual-tier size exceeded budget: web_fast={wf_fb} app_pro={ap_fb}"
+    assert parse_channels_csv_v4("28,48,112,256,624") == (28, 48, 112, 256, 624)
+    try:
+        Arch4Spec(input_size=384, c0=28, c1=48, c2=112, c3=256, cb=772, n_bot=4, cr=32, d_attn=128, num_heads=8, quant_mode=1)
+        raise AssertionError("cb=772 (>768) must raise ValueError")
+    except ValueError:
+        pass
+    print(
+        f"[SELFTEST] Dual-tier specs OK: v4-Web-Fast={wf_fb:,} B (W={wf_w:,}), v4-App-Pro={ap_fb:,} B (W={ap_w:,})",
+        flush=True,
+    )
 
     # C++ ctypes vs pure-Python ch4 check
     S_sm = 48

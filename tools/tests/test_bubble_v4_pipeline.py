@@ -176,14 +176,14 @@ class TestArch4BinaryAndMathContract(unittest.TestCase):
             {"input_size": 240},
             {"input_size": 272},
             {"input_size": 512},
-            # Main channels must be multiples of 4 in [8, 512]
+            # Main channels must be multiples of 4 in [8, 768]
             {"c0": 4},
             {"c0": 10},
             {"c0": 18},
-            {"c0": 516},
+            {"c0": 772},
             {"c1": 6},
             {"c2": 14},
-            {"c3": 520},
+            {"c3": 776},
             {"cb": 1024},
             # cr must be a multiple of 4 in [8, 128]
             {"cr": 4},
@@ -231,7 +231,7 @@ class TestArch4BinaryAndMathContract(unittest.TestCase):
                     v4.Arch4Spec(**bad_kw)
 
         # parse_channels_csv_v4 negative cases
-        for bad_csv in ("4,32,64,128,320", "10,32,64,128,320", "20,32,64,128,516", "20,32,64,128"):
+        for bad_csv in ("4,32,64,128,320", "10,32,64,128,320", "20,32,64,128,772", "20,32,64,128"):
             with self.subTest(bad_csv=bad_csv):
                 with self.assertRaises(ValueError):
                     v4.parse_channels_csv_v4(bad_csv)

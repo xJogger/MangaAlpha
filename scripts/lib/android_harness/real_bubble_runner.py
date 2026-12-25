@@ -202,7 +202,7 @@ def validate_mabm_v4_384(data: bytes, source_label: str = REQUIRED_MABM_ASSET) -
     (scale_count,) = struct.unpack_from("<I", data, 52)
     if any(byte != 0 for byte in data[56:64]):
         raise RuntimeError(f"arch=4 MABM reserved header bytes [56..63] must be zero in {source_label}")
-    if any(ch < 8 or ch > 512 or (ch & 3) != 0 for ch in (c0, c1, c2, c3, cb)):
+    if any(ch < 8 or ch > 768 or (ch & 3) != 0 for ch in (c0, c1, c2, c3, cb)):
         raise RuntimeError(f"arch=4 MABM invalid encoder/bottleneck channel spec in {source_label}")
     if n_bot < 1 or n_bot > 4 or cr < 8 or cr > 128 or (cr & 3) != 0:
         raise RuntimeError(f"arch=4 MABM invalid n_bot={n_bot} or cr={cr} in {source_label}")
