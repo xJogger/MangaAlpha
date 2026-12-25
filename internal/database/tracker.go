@@ -24,22 +24,24 @@ type BangumiTrackerRecord struct {
 }
 
 type BangumiTrackerSeriesSnapshot struct {
-	SeriesID            string
-	SeriesName          string
-	SeriesRelativePath  string
-	SeriesTitle         string
-	OneShot             bool
-	BgmSubjectID        int64
-	SeriesStatus        string
-	TotalBookCount      *int
-	TotalEpisodeCount   *int
-	Books               []BangumiTrackerBookEntry
-	IsNSFW              bool
-	TotalBooks          int
-	CompletedCount      int
-	HasAnyProgress      bool
-	MaxCompletedOrdinal int
-	AllCompleted        bool
+	SeriesID                   string
+	SeriesName                 string
+	SeriesRelativePath         string
+	SeriesTitle                string
+	ProviderType               string
+	TreatBareNumbersAsChapters bool
+	OneShot                    bool
+	BgmSubjectID               int64
+	SeriesStatus               string
+	TotalBookCount             *int
+	TotalEpisodeCount          *int
+	Books                      []BangumiTrackerBookEntry
+	IsNSFW                     bool
+	TotalBooks                 int
+	CompletedCount             int
+	HasAnyProgress             bool
+	MaxCompletedOrdinal        int
+	AllCompleted               bool
 }
 
 type BangumiTrackerBookEntry struct {
@@ -51,6 +53,7 @@ type BangumiTrackerBookEntry struct {
 	BgmSubjectID        int64
 	Completed           bool
 	Page                int
+	IsSuwayomiChapter   bool
 }
 
 func (s *Store) UpsertBangumiTrackerRecord(ctx context.Context, rec BangumiTrackerRecord) error {
@@ -185,11 +188,18 @@ func (s *Store) BangumiTrackerSeriesSnapshot(ctx context.Context, seriesID strin
 	if displayTitle == "" {
 		displayTitle = series.Name
 	}
+	var rawProvider string
+	if err := s.db.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, series.LibraryID).Scan(&rawProvider); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return BangumiTrackerSeriesSnapshot{}, false, err
+	}
+	providerType := (Library{ProviderType: rawProvider}).EffectiveProvider()
+
 	snap := BangumiTrackerSeriesSnapshot{
 		SeriesID:           series.ID,
 		SeriesName:         series.Name,
 		SeriesRelativePath: series.RelativePath,
 		SeriesTitle:        displayTitle,
+		ProviderType:       providerType,
 		OneShot:            series.EffectiveOneShot(),
 		BgmSubjectID:       bgmID,
 		SeriesStatus:       strings.TrimSpace(meta.Status),
@@ -199,7 +209,7 @@ func (s *Store) BangumiTrackerSeriesSnapshot(ctx context.Context, seriesID strin
 	}
 	userID := UserIDFromContext(ctx)
 	rows, err := s.db.QueryContext(ctx, `
-SELECT b.id, b.name, b.effective_number_sort,
+SELECT b.id, b.file_id, b.name, b.size, b.effective_number_sort,
  coalesce(bm.title,''), coalesce(bm.number,''), coalesce(bm.bgm_subject_id,0),
  p.book_id IS NOT NULL, coalesce(p.completed,0), coalesce(p.page,0)
 FROM books b
@@ -212,17 +222,27 @@ ORDER BY b.effective_number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, userID
 	}
 	defer rows.Close()
 
+	var (
+		bookFileIDs []string
+		bookSizes   []int64
+	)
 	for rows.Next() {
-		var book BangumiTrackerBookEntry
-		var hasProgress bool
-		var completed int
-		if err := rows.Scan(&book.BookID, &book.Name, &book.EffectiveNumberSort,
+		var (
+			book        BangumiTrackerBookEntry
+			fileID      string
+			size        int64
+			hasProgress bool
+			completed   int
+		)
+		if err := rows.Scan(&book.BookID, &fileID, &book.Name, &size, &book.EffectiveNumberSort,
 			&book.MetaTitle, &book.MetaNumber, &book.BgmSubjectID,
 			&hasProgress, &completed, &book.Page); err != nil {
 			return BangumiTrackerSeriesSnapshot{}, false, err
 		}
 		book.Completed = hasProgress && completed != 0
 		snap.Books = append(snap.Books, book)
+		bookFileIDs = append(bookFileIDs, fileID)
+		bookSizes = append(bookSizes, size)
 		if hasProgress && (book.Completed || book.Page > 0) {
 			snap.HasAnyProgress = true
 		}
@@ -236,5 +256,72 @@ ORDER BY b.effective_number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, userID
 		return BangumiTrackerSeriesSnapshot{}, false, err
 	}
 	snap.AllCompleted = snap.TotalBooks > 0 && snap.CompletedCount == snap.TotalBooks
+
+	const suwayomiChapterPrefix = "suwayomi:ch:"
+	switch providerType {
+	case ProviderSuwayomi:
+		snap.TreatBareNumbersAsChapters = true
+		for i := range snap.Books {
+			snap.Books[i].IsSuwayomiChapter = true
+		}
+	case ProviderUnion:
+		if len(snap.Books) > 0 {
+			srcRows, err := s.db.QueryContext(ctx, `
+SELECT b.id, coalesce(sl.provider_type, ''), coalesce(sb.file_id, '')
+FROM books b
+JOIN union_book_sources ubs ON ubs.union_book_id = b.id
+LEFT JOIN libraries sl ON sl.id = ubs.source_library_id
+LEFT JOIN books sb ON sb.id = ubs.source_book_id
+WHERE b.series_id = ?`, series.ID)
+			if err != nil {
+				return BangumiTrackerSeriesSnapshot{}, false, err
+			}
+			defer srcRows.Close()
+
+			hasMapped := make(map[string]bool, len(snap.Books))
+			bookHasSuwayomi := make(map[string]bool)
+			bookHasPhysical := make(map[string]bool)
+			for srcRows.Next() {
+				var bid, srcProvider, srcFileID string
+				if err := srcRows.Scan(&bid, &srcProvider, &srcFileID); err != nil {
+					return BangumiTrackerSeriesSnapshot{}, false, err
+				}
+				hasMapped[bid] = true
+				effSrcProvider := (Library{ProviderType: srcProvider}).EffectiveProvider()
+				if effSrcProvider == ProviderSuwayomi || strings.HasPrefix(srcFileID, suwayomiChapterPrefix) {
+					bookHasSuwayomi[bid] = true
+				}
+				if IsPhysicalArchiveProvider(effSrcProvider) {
+					bookHasPhysical[bid] = true
+				}
+			}
+			if err := srcRows.Err(); err != nil {
+				return BangumiTrackerSeriesSnapshot{}, false, err
+			}
+
+			seriesHasSuwayomi := false
+			seriesHasPhysical := false
+			for i := range snap.Books {
+				bid := snap.Books[i].BookID
+				if hasMapped[bid] {
+					if bookHasSuwayomi[bid] {
+						seriesHasSuwayomi = true
+					}
+					if bookHasPhysical[bid] {
+						seriesHasPhysical = true
+					}
+					if bookHasSuwayomi[bid] && !bookHasPhysical[bid] {
+						snap.Books[i].IsSuwayomiChapter = true
+					}
+				} else if strings.HasPrefix(bookFileIDs[i], suwayomiChapterPrefix) {
+					seriesHasSuwayomi = true
+					snap.Books[i].IsSuwayomiChapter = true
+				} else if bookSizes[i] > 0 || bookFileIDs[i] != "" {
+					seriesHasPhysical = true
+				}
+			}
+			snap.TreatBareNumbersAsChapters = seriesHasSuwayomi && !seriesHasPhysical
+		}
+	}
 	return snap, true, nil
 }

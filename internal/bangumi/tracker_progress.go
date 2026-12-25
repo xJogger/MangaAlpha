@@ -23,7 +23,7 @@ var (
 
 	trackerBareRangeRe    = regexp.MustCompile(`(?:^|[\s_#.(（\[【-])(` + trackerNumber + `)\s*[-~～]\s*#?\s*(` + trackerNumber + `)(?:$|[\s)）\]】]|完)`)
 	trackerCircledRangeRe = regexp.MustCompile(`([①-⑳㉑-㉟㊱-㊿])\s*[-~～]\s*([①-⑳㉑-㉟㊱-㊿])`)
-	trackerLeadingNumRe   = regexp.MustCompile(`^(#?` + trackerNumber + `)(?:\s+|[_-])`)
+	trackerLeadingNumRe   = regexp.MustCompile(`^(#?` + trackerNumber + `)(?:\s+|[_-]|:\s+)`)
 
 	trackerSeriesChaptersRe = regexp.MustCompile(`(?:\d+\s*[-~～]\s*\d+\s*[话話回]|全\s*\d+\s*[话話回]|第?\s*\d+\s*[话話回]|连载话|连载版|\[连载\]|【连载】)`)
 	trackerSeriesVolumesRe  = regexp.MustCompile(`(?i)(?:第?\s*\d+(?:\s*[-~～]\s*\d+)?\s*[卷册冊集巻]|单行本|[卷册]版|(?:^|[^a-z0-9])vol(?:ume)?(?:\.|[\s_-]*\d|$))`)
@@ -83,11 +83,13 @@ func desiredTrackerProgress(snap database.BangumiTrackerSeriesSnapshot, explicit
 	}
 
 	seriesText := normalizeVolumeText(strings.TrimSpace(snap.SeriesName + " " + snap.SeriesRelativePath))
-	bareAreChapters := trackerSeriesChaptersRe.MatchString(seriesText) && !trackerSeriesVolumesRe.MatchString(seriesText)
-	if totalVolumes > 0 {
+	suwayomiBareChapters := snap.TreatBareNumbersAsChapters ||
+		(database.Library{ProviderType: snap.ProviderType}).EffectiveProvider() == database.ProviderSuwayomi
+	bareAreChapters := suwayomiBareChapters ||
+		(trackerSeriesChaptersRe.MatchString(seriesText) && !trackerSeriesVolumesRe.MatchString(seriesText))
+	if !bareAreChapters && totalVolumes > 0 {
 		// Subtract or divide the local values to keep the comparisons within int range.
-		bareAreChapters = bareAreChapters ||
-			bareCount > totalVolumes && (bareCount-totalVolumes >= 3 || maxBare/2 >= totalVolumes) ||
+		bareAreChapters = bareCount > totalVolumes && (bareCount-totalVolumes >= 3 || maxBare/2 >= totalVolumes) ||
 			bareCount <= totalVolumes && maxBare/2 >= totalVolumes && maxBare-totalVolumes >= 5
 	}
 
@@ -95,9 +97,10 @@ func desiredTrackerProgress(snap database.BangumiTrackerSeriesSnapshot, explicit
 	lastChapterEndsSeries := false
 	for i, book := range books {
 		if book.kind == trackerBareNumber {
-			book.kind = trackerVolume
-			if bareAreChapters {
+			if bareAreChapters || snap.Books[i].IsSuwayomiChapter {
 				book.kind = trackerChapter
+			} else {
+				book.kind = trackerVolume
 			}
 		}
 		switch book.kind {
@@ -227,11 +230,19 @@ func parseTrackerNumber(text string) (float64, bool) {
 func trackerBareNumberValue(text string) float64 {
 	n, hasNumber, _ := extractVolumeAndPart(text, true)
 	if !hasNumber {
+		noBrackets := strings.TrimSpace(squareBracketRe.ReplaceAllString(text, " "))
 		if m := vmLeadingPureNumRe.FindStringSubmatch(text); m != nil {
 			n, hasNumber = parseTrackerNumber(m[1])
 		} else if m := trackerLeadingNumRe.FindStringSubmatch(text); m != nil {
 			n, hasNumber = parseVolumeCandidate(m[1])
-		} else {
+		} else if noBrackets != "" && noBrackets != text {
+			if m := vmLeadingPureNumRe.FindStringSubmatch(noBrackets); m != nil {
+				n, hasNumber = parseTrackerNumber(m[1])
+			} else if m := trackerLeadingNumRe.FindStringSubmatch(noBrackets); m != nil {
+				n, hasNumber = parseVolumeCandidate(m[1])
+			}
+		}
+		if !hasNumber {
 			n, hasNumber = parseVolumeCandidate(text)
 		}
 	}

@@ -1,0 +1,776 @@
+package httpserver
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
+)
+
+func doMountAPIReq(srv *Server, method, target, apiKey string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, nil)
+	if apiKey != "" {
+		req.Header.Set("X-API-Key", apiKey)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestMountExportLibrariesSnapshotPermissionsAndPagination(t *testing.T) {
+	srv, store, _ := newRemoteMountTestServer(t, true)
+	ctx := t.Context()
+
+	// Create API keys for admin and normal users.
+	adminKey, _, err := store.CreateAPIKey(ctx, "admin-mount")
+	if err != nil {
+		t.Fatalf("CreateAPIKey(admin): %v", err)
+	}
+
+	// Normal user with AllLibraries=true, AllowNSFW=false, can_mount initially false on all libraries.
+	readerUser, _, err := store.UserByUsername(ctx, "reader")
+	if err != nil {
+		t.Fatalf("UserByUsername(reader): %v", err)
+	}
+	readerCtx := database.WithUserScope(ctx, readerUser.Scope())
+	readerKey, _, err := store.CreateAPIKey(readerCtx, "reader-mount")
+	if err != nil {
+		t.Fatalf("CreateAPIKey(reader): %v", err)
+	}
+
+	// Restricted user: allowed only libA (and later granted can_mount on libA), AllowNSFW=false.
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	var archiveTrapHits atomic.Int32
+	trapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		archiveTrapHits.Add(1)
+		http.Error(w, "archive must never be opened during mount export", http.StatusInternalServerError)
+	}))
+	t.Cleanup(trapSrv.Close)
+
+	wdAcct, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{
+			Name:          "TrapWD",
+			BaseURL:       trapSrv.URL,
+			RatePerSecond: 100,
+		},
+	}, false)
+	if err != nil {
+		t.Fatalf("UpsertWebDAVAccount: %v", err)
+	}
+	rmAcct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name:    "UpstreamMA",
+		Kind:    database.RemoteAccountKindMangaAlpha,
+		BaseURL: "http://198.51.100.10:8080",
+	}, false)
+	if err != nil {
+		t.Fatalf("UpsertRemoteAccount: %v", err)
+	}
+
+	// Seed libraries:
+	// - lib-a: enabled WebDAV library (backed by trapSrv to prove zero archive opens!)
+	// - lib-b: enabled local library
+	// - lib-hidden: disabled library (must be hidden / 404)
+	// - lib-remote: remote_ma library (must be excluded from /libraries & 403 on snapshot)
+	// - lib-member + lib-union: union library wrapping lib-member (lib-member hidden / 404, lib-union allowed)
+	for _, lib := range []database.Library{
+		{ID: "lib-a", Name: "Alpha WebDAV", ProviderType: database.ProviderWebDAV, WebDAVAccountID: wdAcct.ID, RootCID: "webdav:lib-a", RootPath: "/alpha", Enabled: true},
+		{ID: "lib-b", Name: "Beta Local", ProviderType: database.ProviderLocal, RootCID: "local:lib-b", RootPath: "/beta", Enabled: true},
+		{ID: "lib-hidden", Name: "Hidden Lib", ProviderType: database.ProviderLocal, RootCID: "local:lib-hidden", RootPath: "/hidden", Enabled: false},
+		{ID: "lib-remote", Name: "Nested Remote", ProviderType: database.ProviderRemoteMA, RemoteAccountID: rmAcct.ID, RemoteTargetID: "up-1", RootCID: "remotema:" + rmAcct.ID + ":up-1", Enabled: true},
+		{ID: "lib-member", Name: "Union Member", ProviderType: database.ProviderLocal, RootCID: "local:lib-member", RootPath: "/member", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatalf("UpsertLibrary(%s): %v", lib.ID, err)
+		}
+	}
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "Union Export", true, []string{"lib-member"})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary: %v", err)
+	}
+
+	libA, err := store.LibraryBasic(ctx, "lib-a")
+	if err != nil {
+		t.Fatalf("LibraryBasic(lib-a): %v", err)
+	}
+	libB, err := store.LibraryBasic(ctx, "lib-b")
+	if err != nil {
+		t.Fatalf("LibraryBasic(lib-b): %v", err)
+	}
+
+	restrictedUser, err := store.CreateUser(ctx, database.CreateUserInput{
+		Username:            "mount-restricted",
+		Password:            "RestrictedPass123!",
+		AllLibraries:        false,
+		AllowedLibraryIDs:   []string{libA.ID},
+		MountableLibraryIDs: []string{libA.ID},
+		AllowNSFW:           false,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(restricted): %v", err)
+	}
+	restrictedKey, _, err := store.CreateAPIKey(database.WithUserScope(ctx, restrictedUser.Scope()), "restricted-mount")
+	if err != nil {
+		t.Fatalf("CreateAPIKey(restricted): %v", err)
+	}
+
+	// Seed 5 series in lib-a: s1, s2, s3 (has 1 safe + 1 NSFW book), s4 (NSFW series), s5.
+	seriesSeed := []struct {
+		id, shortID, name, relPath string
+		oneShot                    int
+		isNSFW                     int
+		title, summary, pub, lang  string
+		ageRating                  int
+		bgmID                      int64
+		genres, tags               []string
+		authors                    []database.Author
+	}{
+		{"s1", "0SR0000000001", "Series One", "Alpha WebDAV/Series One", 0, 0, "系列一", "简介一", "集英社", "zh", 12, 10001, []string{"Action"}, []string{"Shonen"}, []database.Author{{Name: "作者A", Role: "writer"}}},
+		{"s2", "0SR0000000002", "Series Two", "Alpha WebDAV/Series Two", 1, 0, "", "简介二", "讲谈社", "ja", 0, 0, []string{"Comedy"}, []string{"SliceOfLife"}, []database.Author{{Name: "作者B", Role: "penciller"}}},
+		{"s3", "0SR0000000003", "Series Three", "Alpha WebDAV/Series Three", 0, 0, "系列三", "", "", "", 0, 0, nil, nil, nil},
+		{"s4", "0SR0000000004", "NSFW Series", "Alpha WebDAV/NSFW Series", 0, 1, "成人系列", "NSFW简介", "R18社", "ja", 18, 10004, []string{"Adult"}, []string{"NSFW"}, []database.Author{{Name: "作者N", Role: "writer"}}},
+		{"s5", "0SR0000000005", "Series Five", "Alpha WebDAV/Series Five", 0, 0, "系列五", "简介五", "小学馆", "zh", 15, 10005, []string{"SciFi"}, []string{"Mecha"}, []database.Author{{Name: "作者E", Role: "writer"}}},
+	}
+	for _, s := range seriesSeed {
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,?,?,1,?,?,'scan1')`,
+			s.id, s.shortID, libA.ID, "cid-"+s.id, s.name, s.relPath, s.oneShot, now, now); err != nil {
+			t.Fatalf("insert series %s: %v", s.id, err)
+		}
+		var bgmVal any
+		if s.bgmID > 0 {
+			bgmVal = s.bgmID
+		}
+		var ageVal any
+		if s.ageRating > 0 {
+			ageVal = s.ageRating
+		}
+		genresJSON, _ := json.Marshal(s.genres)
+		tagsJSON, _ := json.Marshal(s.tags)
+		authorsJSON, _ := json.Marshal(s.authors)
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series_metadata(
+  series_id,bgm_subject_id,status,title,summary,publisher,language,age_rating,is_nsfw,
+  genres_json,tags_json,authors_json,updated_at
+) VALUES(?,?,'ENDED',?,?,?,?,?,?,?,?,?,?)`,
+			s.id, bgmVal, s.title, s.summary, s.pub, s.lang, ageVal, s.isNSFW,
+			string(genresJSON), string(tagsJSON), string(authorsJSON), now); err != nil {
+			t.Fatalf("insert series_metadata %s: %v", s.id, err)
+		}
+		for _, g := range s.genres {
+			_, _ = store.DB().ExecContext(ctx, `INSERT OR IGNORE INTO series_genres(series_id,genre) VALUES(?,?)`, s.id, g)
+		}
+		for _, tg := range s.tags {
+			_, _ = store.DB().ExecContext(ctx, `INSERT OR IGNORE INTO series_tags(series_id,tag) VALUES(?,?)`, s.id, tg)
+		}
+		for _, a := range s.authors {
+			_, _ = store.DB().ExecContext(ctx, `INSERT OR IGNORE INTO series_authors(series_id,name,role) VALUES(?,?,?)`, s.id, a.Name, a.Role)
+		}
+	}
+	// Also test normalized table-only tag (not in tags_json) on s5 to ensure normalized table merge works.
+	if _, err := store.DB().ExecContext(ctx, `INSERT OR IGNORE INTO series_tags(series_id,tag) VALUES('s5','NormalizedOnlyTag')`); err != nil {
+		t.Fatalf("insert series_tags extra: %v", err)
+	}
+
+	// Seed books across series, including zip_indexes summary (page_count=180) and book_metadata.
+	fCreated := "2026-01-02T03:04:05Z"
+	fMod := "2026-01-03T04:05:06.123456789Z"
+	booksSeed := []struct {
+		id, shortID, sid, name string
+		size                   int64
+		sha1                   string
+		numSort                float64
+		pageCount              int
+		metaTitle              string
+		bookNSFW               int
+		readDir                string
+	}{
+		{"b1", "0BK0000000001", "s1", "Vol 01.cbz", 12345, "abc123", 1.0, 180, "自定义卷一", 0, "RIGHT_TO_LEFT"},
+		{"b2", "0BK0000000002", "s1", "Vol 02.cbz", 23456, "def456", 2.0, 0, "", 0, ""},
+		{"b3", "0BK0000000003", "s2", "OneShot.cbz", 5000, "", 1.0, 44, "", 0, ""},
+		{"b4", "0BK0000000004", "s3", "Safe 01.cbz", 6000, "", 1.0, 20, "", 0, ""},
+		{"b5", "0BK0000000005", "s3", "Adult 02.cbz", 7000, "", 2.0, 25, "单册R18", 1, ""},
+		{"b6", "0BK0000000006", "s4", "NSFW Vol 01.cbz", 8000, "", 1.0, 30, "", 0, ""},
+		{"b7", "0BK0000000007", "s5", "Vol 01.cbz", 9000, "", 1.0, 12, "", 0, ""},
+	}
+	for _, b := range booksSeed {
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(
+  id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
+  file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id,reading_dir_hint
+) VALUES(?,?,?,?,?,?,?,?,'',?,?,?,?,?,?, 'scan1', ?)`,
+			b.id, b.shortID, b.sid, libA.ID, "/alpha/"+b.sid+"/"+b.name, "cid-"+b.sid, b.name, b.size, b.sha1,
+			fCreated, fMod, b.numSort, now, now, b.readDir); err != nil {
+			t.Fatalf("insert book %s: %v", b.id, err)
+		}
+		if b.pageCount > 0 {
+			if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at)
+VALUES(?,'v1',?,'[{"name":"should-not-be-read"}]',?,?)`,
+				b.id, b.pageCount, now, now); err != nil {
+				t.Fatalf("insert zip_indexes %s: %v", b.id, err)
+			}
+		}
+		if b.metaTitle != "" || b.bookNSFW != 0 {
+			if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO book_metadata(book_id,title,bgm_is_nsfw,updated_at)
+VALUES(?,?,?,?)`, b.id, b.metaTitle, b.bookNSFW, now); err != nil {
+				t.Fatalf("insert book_metadata %s: %v", b.id, err)
+			}
+		}
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series_thumbnails(series_id,source_book_id,source_version,path,media_type,width,height,size,created_at,updated_at)
+VALUES('s1','b1','v1','thumb_s1.jpg','image/jpeg',300,420,1024,?,?)`, now, now); err != nil {
+		t.Fatalf("insert series_thumbnails: %v", err)
+	}
+
+	localID, err := store.InstanceIdentityID(ctx)
+	if err != nil {
+		t.Fatalf("InstanceIdentityID: %v", err)
+	}
+	revBefore, err := store.CatalogRevision(ctx)
+	if err != nil {
+		t.Fatalf("CatalogRevision(before): %v", err)
+	}
+
+	// 1. Unauthenticated request fails with 401.
+	unauthRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries", "", nil)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /mount/libraries status=%d, want 401", unauthRec.Code)
+	}
+
+	// 2. Admin /mount/libraries returns lib-a, lib-b, lib-union; excludes hidden, union member, remote_ma.
+	adminLibsRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries", adminKey, nil)
+	if adminLibsRec.Code != http.StatusOK {
+		t.Fatalf("admin /mount/libraries status=%d body=%s", adminLibsRec.Code, adminLibsRec.Body.String())
+	}
+	if gotHdr := adminLibsRec.Header().Get(HeaderMAInstanceID); gotHdr != localID {
+		t.Fatalf("X-MA-Instance-ID = %q, want %q", gotHdr, localID)
+	}
+	if gotCatHdr := adminLibsRec.Header().Get("X-FK115-Catalog-Revision"); gotCatHdr != strconv.FormatInt(revBefore, 10) {
+		t.Fatalf("X-FK115-Catalog-Revision = %q, want %d", gotCatHdr, revBefore)
+	}
+	var adminLibsResp mountLibrariesResponse
+	if err := json.Unmarshal(adminLibsRec.Body.Bytes(), &adminLibsResp); err != nil {
+		t.Fatalf("decode admin libraries: %v", err)
+	}
+	if adminLibsResp.InstanceID != localID {
+		t.Fatalf("instanceId = %q, want %q", adminLibsResp.InstanceID, localID)
+	}
+	gotLibIDs := make(map[string]mountLibraryDTO, len(adminLibsResp.Libraries))
+	for _, item := range adminLibsResp.Libraries {
+		gotLibIDs[item.ID] = item
+	}
+	if len(gotLibIDs) != 3 {
+		t.Fatalf("admin mountable libraries count = %d (%+v), want 3 (lib-a, lib-b, union)", len(gotLibIDs), adminLibsResp.Libraries)
+	}
+	libADTO, ok := gotLibIDs[libA.PublicID()]
+	if !ok || libADTO.Name != "Alpha WebDAV" || libADTO.ProviderType != database.ProviderWebDAV || libADTO.SeriesCount != 5 || libADTO.BookCount != 7 || libADTO.CatalogRevision != revBefore {
+		t.Fatalf("unexpected lib-a DTO: %+v (want series=5 books=7 rev=%d)", libADTO, revBefore)
+	}
+	if _, ok := gotLibIDs[libB.PublicID()]; !ok {
+		t.Fatalf("expected lib-b %q in admin mount libraries", libB.PublicID())
+	}
+	if _, ok := gotLibIDs[unionLib.PublicID()]; !ok {
+		t.Fatalf("expected union lib %q in admin mount libraries", unionLib.PublicID())
+	}
+
+	// 3. Normal user with can_mount=0 gets empty libraries list and 403 MOUNT_FORBIDDEN on snapshot.
+	readerLibsRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries", readerKey, nil)
+	if readerLibsRec.Code != http.StatusOK {
+		t.Fatalf("reader /mount/libraries status=%d body=%s", readerLibsRec.Code, readerLibsRec.Body.String())
+	}
+	var readerLibsResp mountLibrariesResponse
+	if err := json.Unmarshal(readerLibsRec.Body.Bytes(), &readerLibsResp); err != nil {
+		t.Fatalf("decode reader libraries: %v", err)
+	}
+	if len(readerLibsResp.Libraries) != 0 {
+		t.Fatalf("reader without can_mount got %d libraries, want 0", len(readerLibsResp.Libraries))
+	}
+	readerSnapRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+libA.PublicID()+"/snapshot", readerKey, nil)
+	if readerSnapRec.Code != http.StatusForbidden || errorCode(t, readerSnapRec) != "MOUNT_FORBIDDEN" {
+		t.Fatalf("reader snapshot without can_mount = %d/%s, want 403/MOUNT_FORBIDDEN", readerSnapRec.Code, errorCode(t, readerSnapRec))
+	}
+	if readerSnapRec.Header().Get(HeaderMAInstanceID) != localID {
+		t.Fatalf("403 snapshot missing X-MA-Instance-ID")
+	}
+
+	// 4. Restricted user with can_mount=1 on libA ONLY:
+	//    - sees only libA in /libraries
+	//    - gets 404 on libB (no AllowsLibrary), hidden lib, union member
+	//    - gets 403 on remote_ma lib (as admin too)
+	//    - snapshot filters out NSFW series s4 AND NSFW book b5 inside s3!
+	restLibsRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries", restrictedKey, nil)
+	var restLibsResp mountLibrariesResponse
+	if err := json.Unmarshal(restLibsRec.Body.Bytes(), &restLibsResp); err != nil {
+		t.Fatalf("decode restricted libraries: %v", err)
+	}
+	if len(restLibsResp.Libraries) != 1 || restLibsResp.Libraries[0].ID != libA.PublicID() {
+		t.Fatalf("restricted libraries = %+v, want only %s", restLibsResp.Libraries, libA.PublicID())
+	}
+
+	for _, tc := range []struct {
+		name     string
+		target   string
+		key      string
+		wantCode int
+		wantErr  string
+	}{
+		{"unauthorized libB", libB.PublicID(), restrictedKey, http.StatusNotFound, "NOT_FOUND"},
+		{"hidden library", "lib-hidden", adminKey, http.StatusNotFound, "NOT_FOUND"},
+		{"union member library", "lib-member", adminKey, http.StatusNotFound, "NOT_FOUND"},
+		{"remote_ma export forbidden", "lib-remote", adminKey, http.StatusForbidden, "MOUNT_FORBIDDEN"},
+	} {
+		rec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+tc.target+"/snapshot", tc.key, nil)
+		if rec.Code != tc.wantCode || errorCode(t, rec) != tc.wantErr {
+			t.Fatalf("%s: got %d/%s, want %d/%s (body=%s)", tc.name, rec.Code, errorCode(t, rec), tc.wantCode, tc.wantErr, rec.Body.String())
+		}
+	}
+
+	// Restricted non-NSFW snapshot (using shortID) must exclude s4 and b5.
+	restSnapRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+libA.PublicID()+"/snapshot", restrictedKey, nil)
+	if restSnapRec.Code != http.StatusOK {
+		t.Fatalf("restricted snapshot status=%d body=%s", restSnapRec.Code, restSnapRec.Body.String())
+	}
+	var restSnap mountSnapshotResponse
+	if err := json.Unmarshal(restSnapRec.Body.Bytes(), &restSnap); err != nil {
+		t.Fatalf("decode restricted snapshot: %v", err)
+	}
+	if len(restSnap.Series) != 4 {
+		t.Fatalf("non-NSFW snapshot series count = %d, want 4 (s4 must be excluded)", len(restSnap.Series))
+	}
+	for _, ser := range restSnap.Series {
+		if ser.ID == "0SR0000000004" || ser.Metadata.IsNSFW {
+			t.Fatalf("NSFW series leaked to non-AllowNSFW user: %+v", ser)
+		}
+		if ser.ID == "0SR0000000003" {
+			if len(ser.Books) != 1 || ser.Books[0].ID != "0BK0000000004" {
+				t.Fatalf("NSFW book leaked in s3 for non-AllowNSFW user: %+v", ser.Books)
+			}
+		}
+	}
+
+	// 5. Admin paginated snapshot (limit=2) returns all 5 series deterministically (including NSFW s4 and b5)
+	//    even though admin has default show_nsfw=0 (AllowNSFW=true).
+	var collected []mountSnapshotSeries
+	cursor := ""
+	pages := 0
+	var finalCursor string
+	for {
+		pages++
+		target := "/api/v1/mount/libraries/" + libA.ID + "/snapshot?limit=2"
+		if cursor != "" {
+			target += "&cursor=" + cursor
+		}
+		rec := doMountAPIReq(srv, http.MethodGet, target, adminKey, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("page %d status=%d body=%s", pages, rec.Code, rec.Body.String())
+		}
+		var pageResp mountSnapshotResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &pageResp); err != nil {
+			t.Fatalf("decode page %d: %v", pages, err)
+		}
+		if !pageResp.FullSnapshot || pageResp.Unchanged || pageResp.InstanceID != localID || pageResp.LibraryID != libA.PublicID() {
+			t.Fatalf("unexpected page %d header fields: %+v", pages, pageResp)
+		}
+		collected = append(collected, pageResp.Series...)
+		if !pageResp.HasMore {
+			if pageResp.NextCursor != "" {
+				t.Fatalf("final page should omit nextCursor, got %q", pageResp.NextCursor)
+			}
+			finalCursor = pageResp.Cursor
+			break
+		}
+		if !strings.HasPrefix(pageResp.NextCursor, "page:") {
+			t.Fatalf("page %d invalid nextCursor=%q", pages, pageResp.NextCursor)
+		}
+		cursor = pageResp.NextCursor
+		if pages > 5 {
+			t.Fatal("pagination loop exceeded expected page count")
+		}
+	}
+	if pages != 3 || len(collected) != 5 {
+		t.Fatalf("paginated admin snapshot got %d pages / %d series, want 3 / 5", pages, len(collected))
+	}
+	if finalCursor != fmt.Sprintf("rev:%d", revBefore) {
+		t.Fatalf("finalCursor = %q, want rev:%d", finalCursor, revBefore)
+	}
+
+	// Verify frozen wire fields on s1, s2, s3, s4, s5.
+	s1 := collected[0]
+	if s1.ID != "0SR0000000001" || s1.Name != "Series One" || s1.RelativePath != "Alpha WebDAV/Series One" ||
+		s1.OneShot || s1.CoverRevision == "" || s1.Metadata.Title != "系列一" ||
+		s1.Metadata.Summary != "简介一" || s1.Metadata.Status != "ENDED" ||
+		s1.Metadata.Publisher != "集英社" || s1.Metadata.Language != "zh" ||
+		s1.Metadata.AgeRating != 12 || s1.Metadata.IsNSFW || s1.Metadata.BgmSubjectID != 10001 ||
+		len(s1.Metadata.Genres) != 1 || s1.Metadata.Genres[0] != "Action" ||
+		len(s1.Metadata.Tags) != 1 || s1.Metadata.Tags[0] != "Shonen" ||
+		len(s1.Metadata.Authors) != 1 || s1.Metadata.Authors[0].Name != "作者A" || s1.Metadata.Authors[0].Role != "writer" {
+		t.Fatalf("unexpected s1 payload: %+v", s1)
+	}
+	if len(s1.Books) != 2 ||
+		s1.Books[0].ID != "0BK0000000001" || s1.Books[0].Name != "Vol 01.cbz" || s1.Books[0].Title != "自定义卷一" ||
+		s1.Books[0].Size != 12345 || s1.Books[0].SHA1 != "abc123" || s1.Books[0].NumberSort != 1.0 ||
+		s1.Books[0].PageCount != 180 || s1.Books[0].FileCreatedAt != fCreated || s1.Books[0].FileModifiedAt != fMod ||
+		s1.Books[0].ReadingDirHint != "RIGHT_TO_LEFT" ||
+		s1.Books[1].ID != "0BK0000000002" || s1.Books[1].Title != "Vol 02" || s1.Books[1].PageCount != 0 {
+		t.Fatalf("unexpected s1 books: %+v", s1.Books)
+	}
+	if !collected[1].OneShot || collected[1].Metadata.Title != "Series Two" {
+		t.Fatalf("unexpected s2 fallback title/oneShot: %+v", collected[1])
+	}
+	if len(collected[2].Books) != 2 {
+		t.Fatalf("admin should see both safe and NSFW book in s3, got %+v", collected[2].Books)
+	}
+	if !collected[3].Metadata.IsNSFW || collected[3].Metadata.AgeRating != 18 {
+		t.Fatalf("admin should see s4 NSFW metadata, got %+v", collected[3])
+	}
+	foundNormTag := false
+	for _, tg := range collected[4].Metadata.Tags {
+		if tg == "NormalizedOnlyTag" {
+			foundNormTag = true
+		}
+	}
+	if !foundNormTag {
+		t.Fatalf("expected s5 tags to include NormalizedOnlyTag from series_tags, got %+v", collected[4].Metadata.Tags)
+	}
+
+	// 6. O(1) unchanged short-circuit when cursor == rev:<current>.
+	unchRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+libA.PublicID()+"/snapshot?cursor="+finalCursor, adminKey, nil)
+	if unchRec.Code != http.StatusOK {
+		t.Fatalf("unchanged snapshot status=%d body=%s", unchRec.Code, unchRec.Body.String())
+	}
+	var unchResp mountSnapshotResponse
+	if err := json.Unmarshal(unchRec.Body.Bytes(), &unchResp); err != nil {
+		t.Fatalf("decode unchanged snapshot: %v", err)
+	}
+	if !unchResp.Unchanged || unchResp.FullSnapshot || unchResp.HasMore || len(unchResp.Series) != 0 ||
+		unchResp.Cursor != finalCursor || unchResp.CatalogRevision != revBefore || unchResp.DeletedSeriesIDs == nil {
+		t.Fatalf("unexpected unchanged response: %+v", unchResp)
+	}
+
+	// 7. Invalid cursors & invalid limit fail cleanly.
+	for _, badCursor := range []string{"invalid", "rev:", "rev:-1", "rev:abc", "page:0", "page:-1:rev:1", "page:1:rev:bad", "rev:+1"} {
+		rec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+libA.PublicID()+"/snapshot?cursor="+badCursor, adminKey, nil)
+		if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "MOUNT_INVALID_CURSOR" {
+			t.Fatalf("bad cursor %q: got %d/%s, want 400/MOUNT_INVALID_CURSOR", badCursor, rec.Code, errorCode(t, rec))
+		}
+	}
+	badLimitRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+libA.PublicID()+"/snapshot?limit=notanint", adminKey, nil)
+	if badLimitRec.Code != http.StatusBadRequest || errorCode(t, badLimitRec) != "INVALID_LIMIT" {
+		t.Fatalf("bad limit: got %d/%s, want 400/INVALID_LIMIT", badLimitRec.Code, errorCode(t, badLimitRec))
+	}
+
+	// 8. X-MA-Mount-Chain cycle & >3-hop rejection across /libraries and /snapshot.
+	for _, path := range []string{
+		"/api/v1/mount/libraries",
+		"/api/v1/mount/libraries/" + libA.PublicID() + "/snapshot",
+	} {
+		selfLoop := doMountAPIReq(srv, http.MethodGet, path, adminKey, map[string]string{
+			HeaderMAMountChain: "upstream-a," + localID,
+		})
+		if selfLoop.Code != http.StatusBadRequest || errorCode(t, selfLoop) != "REMOTE_MOUNT_CYCLE_DETECTED" {
+			t.Fatalf("%s self-loop: got %d/%s, want 400/REMOTE_MOUNT_CYCLE_DETECTED", path, selfLoop.Code, errorCode(t, selfLoop))
+		}
+		if selfLoop.Header().Get(HeaderMAInstanceID) != localID {
+			t.Fatalf("%s self-loop missing X-MA-Instance-ID", path)
+		}
+		tooDeep := doMountAPIReq(srv, http.MethodGet, path, adminKey, map[string]string{
+			HeaderMAMountChain: "hop1,hop2,hop3,hop4",
+		})
+		if tooDeep.Code != http.StatusBadRequest || errorCode(t, tooDeep) != "REMOTE_MOUNT_CYCLE_DETECTED" {
+			t.Fatalf("%s >3 hops: got %d/%s, want 400/REMOTE_MOUNT_CYCLE_DETECTED", path, tooDeep.Code, errorCode(t, tooDeep))
+		}
+		okChain := doMountAPIReq(srv, http.MethodGet, path, adminKey, map[string]string{
+			HeaderMAMountChain: "hop1,hop2,hop3",
+		})
+		if okChain.Code != http.StatusOK {
+			t.Fatalf("%s 3-hop chain: got %d, want 200 (body=%s)", path, okChain.Code, okChain.Body.String())
+		}
+	}
+
+	// 9. Zero archive opening & zero shelf_revision.catalog mutation on all read-only calls above!
+	if got := archiveTrapHits.Load(); got != 0 {
+		t.Fatalf("mount export triggered %d archive HTTP reads, want 0", got)
+	}
+	revAfterReads, err := store.CatalogRevision(ctx)
+	if err != nil {
+		t.Fatalf("CatalogRevision(after reads): %v", err)
+	}
+	if revAfterReads != revBefore {
+		t.Fatalf("read-only mount export bumped catalog revision from %d to %d", revBefore, revAfterReads)
+	}
+
+	// 10. Bumping catalog revision invalidates old rev:<N> cursor and yields full snapshot at new rev.
+	if err := store.BumpCatalogRevision(ctx); err != nil {
+		t.Fatalf("BumpCatalogRevision: %v", err)
+	}
+	revNext, _ := store.CatalogRevision(ctx)
+	staleRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+libA.PublicID()+"/snapshot?cursor="+finalCursor, adminKey, nil)
+	if staleRec.Code != http.StatusOK {
+		t.Fatalf("stale cursor snapshot status=%d body=%s", staleRec.Code, staleRec.Body.String())
+	}
+	var staleResp mountSnapshotResponse
+	if err := json.Unmarshal(staleRec.Body.Bytes(), &staleResp); err != nil {
+		t.Fatalf("decode stale snapshot: %v", err)
+	}
+	if staleResp.Unchanged || !staleResp.FullSnapshot || len(staleResp.Series) != 5 || staleResp.Cursor != fmt.Sprintf("rev:%d", revNext) {
+		t.Fatalf("stale cursor should return full snapshot at rev:%d, got %+v", revNext, staleResp)
+	}
+
+	// 11. EXPLAIN QUERY PLAN check: zero bare table scans & covering idx_zip_indexes_summary on books query.
+	explainBooks, err := store.DB().QueryContext(ctx, `
+EXPLAIN QUERY PLAN
+SELECT b.id, b.short_id, b.series_id, b.name,
+       coalesce(bm.title, ''),
+       b.size, b.sha1, b.effective_number_sort,
+       coalesce(z.page_count, 0),
+       coalesce(b.file_created_at, ''),
+       coalesce(b.file_modified_at, ''),
+       b.updated_at,
+       b.reading_dir_hint
+FROM books b
+LEFT JOIN book_metadata bm ON bm.book_id = b.id
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id = b.id
+WHERE b.series_id IN ('s1','s2')
+  AND coalesce(bm.bgm_is_nsfw, 0) = 0
+ORDER BY b.series_id ASC, b.effective_number_sort ASC, b.name COLLATE NOCASE ASC, b.id ASC`)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN books: %v", err)
+	}
+	defer explainBooks.Close()
+	var planLines []string
+	for explainBooks.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := explainBooks.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan plan: %v", err)
+		}
+		planLines = append(planLines, detail)
+	}
+	if err := explainBooks.Err(); err != nil {
+		t.Fatalf("plan rows err: %v", err)
+	}
+	planText := strings.Join(planLines, "\n")
+	if strings.Contains(planText, "SCAN ") {
+		t.Fatalf("mount snapshot books query must not perform bare table SCAN:\n%s", planText)
+	}
+	if !strings.Contains(planText, "idx_zip_indexes_summary") {
+		t.Fatalf("mount snapshot books query must use idx_zip_indexes_summary:\n%s", planText)
+	}
+}
+
+func TestMountExportSSEEventsFilterEnrichAndCancelCleanup(t *testing.T) {
+	origInterval := mountSSEKeepaliveInterval
+	mountSSEKeepaliveInterval = 50 * time.Millisecond
+	t.Cleanup(func() { mountSSEKeepaliveInterval = origInterval })
+
+	srv, store, cookies := newRemoteMountTestServer(t, true)
+	ctx := t.Context()
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, lib := range []database.Library{
+		{ID: "sse-lib-a", Name: "SSE Alpha", ProviderType: database.ProviderLocal, RootCID: "local:sse-a", Enabled: true},
+		{ID: "sse-lib-b", Name: "SSE Beta", ProviderType: database.ProviderLocal, RootCID: "local:sse-b", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatalf("UpsertLibrary(%s): %v", lib.ID, err)
+		}
+	}
+	libA, err := store.LibraryBasic(ctx, "sse-lib-a")
+	if err != nil {
+		t.Fatalf("LibraryBasic(sse-lib-a): %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('ser-safe','0SR1000000001','sse-lib-a','cid-safe','Safe','SSE Alpha/Safe',1,?,?,'scan'),
+      ('ser-nsfw','0SR1000000002','sse-lib-a','cid-nsfw','NSFW','SSE Alpha/NSFW',1,?,?,'scan')`,
+		now, now, now, now); err != nil {
+		t.Fatalf("insert series: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,title,is_nsfw,updated_at)
+VALUES('ser-safe','Safe',0,?),('ser-nsfw','NSFW',1,?)`, now, now); err != nil {
+		t.Fatalf("insert series_metadata: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('bk-safe','0BK1000000001','ser-safe','sse-lib-a','f1','cid-safe','01.cbz',100,'',1,?,?,'scan')`, now, now); err != nil {
+		t.Fatalf("insert book: %v", err)
+	}
+
+	// Normal user with can_mount=0 must be rejected with 403 MOUNT_FORBIDDEN on /events.
+	readerUser, _, err := store.UserByUsername(ctx, "reader")
+	if err != nil {
+		t.Fatalf("UserByUsername(reader): %v", err)
+	}
+	readerKey, _, err := store.CreateAPIKey(database.WithUserScope(ctx, readerUser.Scope()), "reader-sse")
+	if err != nil {
+		t.Fatalf("CreateAPIKey(reader): %v", err)
+	}
+	forbidRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+libA.PublicID()+"/events", readerKey, nil)
+	if forbidRec.Code != http.StatusForbidden || errorCode(t, forbidRec) != "MOUNT_FORBIDDEN" {
+		t.Fatalf("reader /events without can_mount = %d/%s, want 403/MOUNT_FORBIDDEN", forbidRec.Code, errorCode(t, forbidRec))
+	}
+
+	// Cycle header on /events must return 400 REMOTE_MOUNT_CYCLE_DETECTED.
+	localID, err := store.InstanceIdentityID(ctx)
+	if err != nil {
+		t.Fatalf("InstanceIdentityID: %v", err)
+	}
+	if err := store.SetUserLibraryCanMount(ctx, readerUser.ID, libA.ID, true); err != nil {
+		t.Fatalf("SetUserLibraryCanMount: %v", err)
+	}
+	cycleRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+libA.PublicID()+"/events", readerKey, map[string]string{
+		HeaderMAMountChain: localID,
+	})
+	if cycleRec.Code != http.StatusBadRequest || errorCode(t, cycleRec) != "REMOTE_MOUNT_CYCLE_DETECTED" {
+		t.Fatalf("/events self-loop = %d/%s, want 400/REMOTE_MOUNT_CYCLE_DETECTED", cycleRec.Code, errorCode(t, cycleRec))
+	}
+
+	// Real streaming SSE test over httptest.Server.
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	streamCtx, cancelStream := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelStream()
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, ts.URL+"/api/v1/mount/libraries/"+libA.PublicID()+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-API-Key", readerKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("connect /events: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/events status=%d, want 200", resp.StatusCode)
+	}
+	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("/events Content-Type=%q, want text/event-stream*", resp.Header.Get("Content-Type"))
+	}
+	if !strings.Contains(resp.Header.Get("Cache-Control"), "no-cache") {
+		t.Fatalf("/events Cache-Control=%q, want containing no-cache", resp.Header.Get("Cache-Control"))
+	}
+	if resp.Header.Get(HeaderMAInstanceID) != localID {
+		t.Fatalf("/events X-MA-Instance-ID=%q, want %q", resp.Header.Get(HeaderMAInstanceID), localID)
+	}
+
+	reader := bufio.NewReader(resp.Body)
+	firstLine, err := reader.ReadString('\n')
+	if err != nil || !strings.HasPrefix(firstLine, ": connected") {
+		t.Fatalf("expected ': connected' prelude, got %q err=%v", firstLine, err)
+	}
+	_, _ = reader.ReadString('\n')
+
+	// Publish filtered-out events first:
+	// 1. Non-catalog event (ReadProgressChanged)
+	srv.sse.Publish("ReadProgressChanged", map[string]any{"libraryId": libA.ID, "bookId": "bk-safe"})
+	// 2. Different library event (sse-lib-b)
+	srv.sse.Publish("SeriesAdded", map[string]any{"libraryId": "sse-lib-b", "seriesId": "other"})
+	// 3. NSFW series event in target library (reader has AllowNSFW=false)
+	srv.sse.Publish("SeriesChanged", map[string]any{"libraryId": libA.ID, "seriesId": "0SR1000000002"})
+	// 4. Matching safe BookChanged event (using internal library ID, expecting public ID + catalogRevision)
+	srv.sse.Publish("BookChanged", map[string]any{"libraryId": libA.ID, "seriesId": "0SR1000000001", "bookId": "0BK1000000001"})
+
+	readNextSSEEvent := func() (string, map[string]any, bool) {
+		var sawKeepalive bool
+		var evName string
+		for {
+			line, rErr := reader.ReadString('\n')
+			if rErr != nil {
+				t.Fatalf("read SSE stream: %v", rErr)
+			}
+			trimmed := strings.TrimSpace(line)
+			if trimmed == ": keepalive" {
+				sawKeepalive = true
+				continue
+			}
+			if after, ok := strings.CutPrefix(trimmed, "event: "); ok {
+				evName = strings.TrimSpace(after)
+				continue
+			}
+			if after, ok := strings.CutPrefix(trimmed, "data: "); ok {
+				var payload map[string]any
+				if err := json.Unmarshal([]byte(strings.TrimSpace(after)), &payload); err != nil {
+					t.Fatalf("unmarshal SSE data %q: %v", after, err)
+				}
+				return evName, payload, sawKeepalive
+			}
+		}
+	}
+
+	ev1, data1, _ := readNextSSEEvent()
+	if ev1 != "BookChanged" {
+		t.Fatalf("first received mount SSE event = %q (%+v), want BookChanged (other/NSFW events must be filtered)", ev1, data1)
+	}
+	if data1["libraryId"] != libA.PublicID() || data1["seriesId"] != "0SR1000000001" || data1["bookId"] != "0BK1000000001" {
+		t.Fatalf("unexpected BookChanged payload: %+v", data1)
+	}
+	if revFloat, ok := data1["catalogRevision"].(float64); !ok || revFloat <= 0 {
+		t.Fatalf("BookChanged missing positive catalogRevision: %+v", data1)
+	}
+
+	// 5. Patch safe series metadata via Komga PATCH -> emits MetadataChanged on /mount/libraries/{id}/events!
+	patchRec := doRemoteMountAdminReq(srv, cookies, http.MethodPatch, "/api/v1/series/0SR1000000001/metadata", map[string]any{
+		"summary": "Updated summary for mount SSE",
+	})
+	if patchRec.Code != http.StatusNoContent {
+		t.Fatalf("patch series metadata status=%d body=%s", patchRec.Code, patchRec.Body.String())
+	}
+
+	ev2, data2, _ := readNextSSEEvent()
+	if ev2 != "MetadataChanged" || data2["libraryId"] != libA.PublicID() || data2["seriesId"] != "0SR1000000001" {
+		t.Fatalf("expected MetadataChanged for 0SR1000000001, got %q %+v", ev2, data2)
+	}
+
+	// 6. Wait for keepalive frame (interval = 50ms in test).
+	keepaliveFound := false
+	for i := 0; i < 10; i++ {
+		line, rErr := reader.ReadString('\n')
+		if rErr != nil {
+			t.Fatalf("read keepalive: %v", rErr)
+		}
+		if strings.TrimSpace(line) == ": keepalive" {
+			keepaliveFound = true
+			break
+		}
+	}
+	if !keepaliveFound {
+		t.Fatal("expected ': keepalive' comment frame on idle SSE stream")
+	}
+
+	// 7. Cancel client context & close response -> subscriber MUST be unregistered promptly (zero leak).
+	cancelStream()
+	_ = resp.Body.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.sse.mu.Lock()
+		n := len(srv.sse.clients)
+		srv.sse.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	srv.sse.mu.Lock()
+	remaining := len(srv.sse.clients)
+	srv.sse.mu.Unlock()
+	t.Fatalf("SSE subscriber leaked after client cancel: remaining=%d", remaining)
+}

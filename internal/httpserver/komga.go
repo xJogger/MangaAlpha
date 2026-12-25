@@ -366,7 +366,8 @@ func (s *Server) patchKomgaSeriesMetadata(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	if _, err := s.store.PatchSeriesMetadata(r.Context(), item, patch.SeriesMetadataPatch); err != nil {
+	updatedMeta, err := s.store.PatchSeriesMetadata(r.Context(), item, patch.SeriesMetadataPatch)
+	if err != nil {
 		if errors.Is(err, database.ErrBookBangumiNSFWConflict) {
 			writeError(w, http.StatusConflict, "BANGUMI_NSFW_CONFLICT", "请先清除手工绑定的 NSFW 单卷，再将所属系列锁定为非 NSFW。")
 		} else {
@@ -374,6 +375,7 @@ func (s *Server) patchKomgaSeriesMetadata(w http.ResponseWriter, r *http.Request
 		}
 		return
 	}
+	s.publishMetadataChangedEvent(r.Context(), item.LibraryID, item.ID, "", updatedMeta.IsNSFW)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1218,6 +1220,14 @@ func (s *Server) patchKomgaBookMetadata(w http.ResponseWriter, r *http.Request) 
 		s.writeDBError(w, r, err)
 		return
 	}
+	var seriesNSFW, bookNSFW int
+	_ = s.store.DB().QueryRowContext(ctx, `
+SELECT coalesce(sm.is_nsfw, 0), coalesce(bm.bgm_is_nsfw, 0)
+FROM books b
+LEFT JOIN series_metadata sm ON sm.series_id = b.series_id
+LEFT JOIN book_metadata bm ON bm.book_id = b.id
+WHERE b.id = ?`, book.ID).Scan(&seriesNSFW, &bookNSFW)
+	s.publishMetadataChangedEvent(ctx, book.LibraryID, book.SeriesID, book.PublicID(), seriesNSFW != 0 || bookNSFW != 0)
 	w.WriteHeader(http.StatusNoContent)
 }
 

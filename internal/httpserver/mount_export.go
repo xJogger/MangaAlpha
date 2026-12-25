@@ -1,0 +1,999 @@
+package httpserver
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
+)
+
+const (
+	defaultMountSnapshotLimit = 500
+	maxMountSnapshotLimit     = 500
+	mountSQLChunkSize         = 400
+)
+
+var mountSSEKeepaliveInterval = 25 * time.Second
+
+var mountAllowedSSEEvents = map[string]bool{
+	"SeriesAdded":     true,
+	"SeriesChanged":   true,
+	"SeriesDeleted":   true,
+	"BookAdded":       true,
+	"BookChanged":     true,
+	"BookDeleted":     true,
+	"MetadataChanged": true,
+}
+
+type mountLibraryDTO struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	ProviderType    string `json:"providerType"`
+	SeriesCount     int64  `json:"seriesCount"`
+	BookCount       int64  `json:"bookCount"`
+	CatalogRevision int64  `json:"catalogRevision"`
+}
+
+type mountLibrariesResponse struct {
+	InstanceID string            `json:"instanceId"`
+	Libraries  []mountLibraryDTO `json:"libraries"`
+}
+
+type mountSnapshotResponse struct {
+	InstanceID       string                `json:"instanceId"`
+	LibraryID        string                `json:"libraryId"`
+	LibraryName      string                `json:"libraryName"`
+	Cursor           string                `json:"cursor"`
+	NextCursor       string                `json:"nextCursor,omitempty"`
+	CatalogRevision  int64                 `json:"catalogRevision"`
+	FullSnapshot     bool                  `json:"fullSnapshot"`
+	Unchanged        bool                  `json:"unchanged"`
+	HasMore          bool                  `json:"hasMore"`
+	Series           []mountSnapshotSeries `json:"series"`
+	DeletedSeriesIDs []string              `json:"deletedSeriesIds"`
+}
+
+type mountSnapshotSeries struct {
+	ID            string                      `json:"id"`
+	Name          string                      `json:"name"`
+	RelativePath  string                      `json:"relativePath"`
+	OneShot       bool                        `json:"oneShot"`
+	CoverRevision string                      `json:"coverRevision"`
+	UpdatedAt     string                      `json:"updatedAt"`
+	Metadata      mountSnapshotSeriesMetadata `json:"metadata"`
+	Books         []mountSnapshotBook         `json:"books"`
+}
+
+type mountSnapshotSeriesMetadata struct {
+	Title        string            `json:"title"`
+	Summary      string            `json:"summary"`
+	Status       string            `json:"status"`
+	Publisher    string            `json:"publisher"`
+	Language     string            `json:"language"`
+	AgeRating    int               `json:"ageRating"`
+	IsNSFW       bool              `json:"isNsfw"`
+	BgmSubjectID int64             `json:"bgmSubjectId"`
+	Genres       []string          `json:"genres"`
+	Tags         []string          `json:"tags"`
+	Authors      []database.Author `json:"authors"`
+}
+
+type mountSnapshotBook struct {
+	ID             string  `json:"id"`
+	Name           string  `json:"name"`
+	Title          string  `json:"title"`
+	Size           int64   `json:"size"`
+	SHA1           string  `json:"sha1"`
+	NumberSort     float64 `json:"numberSort"`
+	PageCount      int     `json:"pageCount"`
+	FileCreatedAt  string  `json:"fileCreatedAt"`
+	FileModifiedAt string  `json:"fileModifiedAt"`
+	UpdatedAt      string  `json:"updatedAt"`
+	ReadingDirHint string  `json:"readingDirHint"`
+}
+
+type mountCursorKind uint8
+
+const (
+	mountCursorEmpty mountCursorKind = iota
+	mountCursorRev
+	mountCursorPage
+)
+
+type parsedMountCursor struct {
+	kind   mountCursorKind
+	offset int
+	rev    int64
+}
+
+func (s *Server) registerMountExportRoutes(r chi.Router) {
+	r.Route("/mount", func(mr chi.Router) {
+		mr.With(s.withCatalogRevisionHeader).Get("/libraries", s.mountExportLibraries)
+		mr.With(s.withCatalogRevisionHeader).Get("/libraries/{libraryID}/snapshot", s.mountExportLibrarySnapshot)
+		mr.Get("/libraries/{libraryID}/events", s.mountExportLibraryEvents)
+	})
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseMountSnapshotCursor(raw string) (parsedMountCursor, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return parsedMountCursor{kind: mountCursorEmpty}, nil
+	}
+	if rest, ok := strings.CutPrefix(raw, "rev:"); ok {
+		if !isASCIIDigits(rest) {
+			return parsedMountCursor{}, fmt.Errorf("invalid rev cursor")
+		}
+		rev, err := strconv.ParseInt(rest, 10, 64)
+		if err != nil || rev < 0 {
+			return parsedMountCursor{}, fmt.Errorf("invalid rev cursor")
+		}
+		return parsedMountCursor{kind: mountCursorRev, rev: rev}, nil
+	}
+	if rest, ok := strings.CutPrefix(raw, "page:"); ok {
+		offStr, revStr, sepOK := strings.Cut(rest, ":rev:")
+		if !sepOK || !isASCIIDigits(offStr) || !isASCIIDigits(revStr) {
+			return parsedMountCursor{}, fmt.Errorf("invalid page cursor")
+		}
+		offset, err := strconv.Atoi(offStr)
+		if err != nil || offset < 0 {
+			return parsedMountCursor{}, fmt.Errorf("invalid page cursor offset")
+		}
+		rev, err := strconv.ParseInt(revStr, 10, 64)
+		if err != nil || rev < 0 {
+			return parsedMountCursor{}, fmt.Errorf("invalid page cursor revision")
+		}
+		return parsedMountCursor{kind: mountCursorPage, offset: offset, rev: rev}, nil
+	}
+	return parsedMountCursor{}, fmt.Errorf("unsupported cursor format")
+}
+
+func (s *Server) prepareMountExportRequest(w http.ResponseWriter, r *http.Request) (string, database.UserScope, bool) {
+	var scope database.UserScope
+	if principal, ok := s.currentPrincipal(r); ok {
+		scope = principal.userScope()
+	} else if ctxScope, ok := database.UserScopeFromContext(r.Context()); ok {
+		scope = ctxScope
+	} else {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return "", database.UserScope{}, false
+	}
+
+	localID, err := s.store.InstanceIdentityID(r.Context())
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return "", database.UserScope{}, false
+	}
+	w.Header().Set(HeaderMAInstanceID, localID)
+	if _, ok := s.validateRequestMountChain(w, r, localID); !ok {
+		return "", database.UserScope{}, false
+	}
+	return localID, scope, true
+}
+
+func (s *Server) resolveMountTargetLibrary(
+	w http.ResponseWriter,
+	r *http.Request,
+	scope database.UserScope,
+	rawLibraryID string,
+) (database.Library, bool) {
+	rawLibraryID = strings.TrimSpace(rawLibraryID)
+	if rawLibraryID == "" {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+		return database.Library{}, false
+	}
+	lib, err := s.store.LibraryBasic(r.Context(), rawLibraryID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+			return database.Library{}, false
+		}
+		s.writeDBError(w, r, err)
+		return database.Library{}, false
+	}
+	if !lib.Enabled || lib.UnionParentID != "" || !scope.AllowsLibrary(lib.ID) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+		return database.Library{}, false
+	}
+	if lib.IsRemoteMount() {
+		writeError(w, http.StatusForbidden, "MOUNT_FORBIDDEN", "Virtual remote mount libraries cannot be exported as mount targets.")
+		return database.Library{}, false
+	}
+	if !scope.CanMountLibrary(lib.ID) {
+		writeError(w, http.StatusForbidden, "MOUNT_FORBIDDEN", "Current user is not authorized to mount this library.")
+		return database.Library{}, false
+	}
+	return lib, true
+}
+
+func (s *Server) mountExportLibraries(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	localID, scope, ok := s.prepareMountExportRequest(w, r)
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	catalogRev, err := s.store.CatalogRevision(ctx)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	libs, err := s.store.Libraries(ctx, true)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	out := make([]mountLibraryDTO, 0, len(libs))
+	for _, lib := range libs {
+		if !lib.Enabled || lib.UnionParentID != "" || lib.IsRemoteMount() {
+			continue
+		}
+		if !scope.AllowsLibrary(lib.ID) || !scope.CanMountLibrary(lib.ID) {
+			continue
+		}
+		out = append(out, mountLibraryDTO{
+			ID:              lib.PublicID(),
+			Name:            lib.Name,
+			ProviderType:    lib.EffectiveProvider(),
+			SeriesCount:     lib.SeriesCount,
+			BookCount:       lib.BookCount,
+			CatalogRevision: catalogRev,
+		})
+	}
+	writeJSON(w, http.StatusOK, mountLibrariesResponse{
+		InstanceID: localID,
+		Libraries:  out,
+	})
+}
+
+type mountSeriesRow struct {
+	series         database.Series
+	updatedAtRaw   string
+	thumbUpdatedAt string
+	thumbSourceVer string
+}
+
+func (s *Server) mountExportLibrarySnapshot(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	localID, scope, ok := s.prepareMountExportRequest(w, r)
+	if !ok {
+		return
+	}
+	lib, ok := s.resolveMountTargetLibrary(w, r, scope, chi.URLParam(r, "libraryID"))
+	if !ok {
+		return
+	}
+
+	limit := defaultMountSnapshotLimit
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_LIMIT", "limit must be an integer")
+			return
+		}
+		if parsed <= 0 {
+			limit = defaultMountSnapshotLimit
+		} else if parsed > maxMountSnapshotLimit {
+			limit = maxMountSnapshotLimit
+		} else {
+			limit = parsed
+		}
+	}
+
+	cursor, err := parseMountSnapshotCursor(r.URL.Query().Get("cursor"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "MOUNT_INVALID_CURSOR", "Invalid snapshot cursor format.")
+		return
+	}
+
+	ctx := r.Context()
+	catalogRev, err := s.store.CatalogRevision(ctx)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+
+	if cursor.kind == mountCursorRev && cursor.rev == catalogRev {
+		writeJSON(w, http.StatusOK, mountSnapshotResponse{
+			InstanceID:       localID,
+			LibraryID:        lib.PublicID(),
+			LibraryName:      lib.Name,
+			Cursor:           fmt.Sprintf("rev:%d", catalogRev),
+			CatalogRevision:  catalogRev,
+			FullSnapshot:     false,
+			Unchanged:        true,
+			HasMore:          false,
+			Series:           []mountSnapshotSeries{},
+			DeletedSeriesIDs: []string{},
+		})
+		return
+	}
+
+	offset := 0
+	effectiveRev := catalogRev
+	if cursor.kind == mountCursorPage {
+		offset = cursor.offset
+		if cursor.rev < catalogRev {
+			effectiveRev = cursor.rev
+		}
+	}
+
+	excludeNSFW := !scope.AllowNSFW
+	pageRows, hasMore, err := s.loadMountSnapshotSeriesRows(ctx, lib.ID, excludeNSFW, limit, offset)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+
+	outSeries, err := s.hydrateMountSnapshotSeries(ctx, lib, pageRows, excludeNSFW)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+
+	resp := mountSnapshotResponse{
+		InstanceID:       localID,
+		LibraryID:        lib.PublicID(),
+		LibraryName:      lib.Name,
+		Cursor:           fmt.Sprintf("rev:%d", effectiveRev),
+		CatalogRevision:  catalogRev,
+		FullSnapshot:     true,
+		Unchanged:        false,
+		HasMore:          hasMore,
+		Series:           outSeries,
+		DeletedSeriesIDs: []string{},
+	}
+	if hasMore {
+		resp.NextCursor = fmt.Sprintf("page:%d:rev:%d", offset+len(outSeries), effectiveRev)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) loadMountSnapshotSeriesRows(
+	ctx context.Context,
+	libraryID string,
+	excludeNSFW bool,
+	limit, offset int,
+) ([]mountSeriesRow, bool, error) {
+	const sqlAll = `
+SELECT s.id, s.short_id, s.library_id, s.cid, s.name, s.relative_path,
+       s.one_shot, s.one_shot_override, s.books_count, s.updated_at,
+       coalesce(st.updated_at, ''), coalesce(st.source_version, '')
+FROM series s
+LEFT JOIN series_thumbnails st ON st.series_id = s.id
+WHERE s.library_id = ?
+ORDER BY s.id ASC
+LIMIT ? OFFSET ?`
+
+	const sqlSafe = `
+SELECT s.id, s.short_id, s.library_id, s.cid, s.name, s.relative_path,
+       s.one_shot, s.one_shot_override, s.books_count, s.updated_at,
+       coalesce(st.updated_at, ''), coalesce(st.source_version, '')
+FROM series s
+LEFT JOIN series_thumbnails st ON st.series_id = s.id
+WHERE s.library_id = ?
+  AND NOT EXISTS (SELECT 1 FROM series_metadata sm_nsfw WHERE sm_nsfw.series_id = s.id AND sm_nsfw.is_nsfw = 1)
+ORDER BY s.id ASC
+LIMIT ? OFFSET ?`
+
+	query := sqlAll
+	if excludeNSFW {
+		query = sqlSafe
+	}
+	rows, err := s.store.DB().QueryContext(ctx, query, libraryID, limit+1, offset)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	items := make([]mountSeriesRow, 0, min(limit, 64))
+	for rows.Next() {
+		var (
+			row         mountSeriesRow
+			oneShotInt  int
+			overrideInt int
+		)
+		if err := rows.Scan(
+			&row.series.ID, &row.series.ShortID, &row.series.LibraryID, &row.series.CID,
+			&row.series.Name, &row.series.RelativePath, &oneShotInt, &overrideInt,
+			&row.series.BooksCount, &row.updatedAtRaw,
+			&row.thumbUpdatedAt, &row.thumbSourceVer,
+		); err != nil {
+			return nil, false, err
+		}
+		row.series.OneShot = oneShotInt != 0
+		row.series.OneShotOverride = overrideInt != 0
+		items = append(items, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+
+	hasMore := false
+	if len(items) > limit {
+		hasMore = true
+		items = items[:limit]
+	}
+	return items, hasMore, nil
+}
+
+func (s *Server) hydrateMountSnapshotSeries(
+	ctx context.Context,
+	lib database.Library,
+	rows []mountSeriesRow,
+	excludeNSFW bool,
+) ([]mountSnapshotSeries, error) {
+	if len(rows) == 0 {
+		return []mountSnapshotSeries{}, nil
+	}
+
+	seriesModels := make([]database.Series, len(rows))
+	seriesIDs := make([]string, len(rows))
+	for i := range rows {
+		seriesModels[i] = rows[i].series
+		seriesIDs[i] = rows[i].series.ID
+	}
+
+	metaMap, err := s.store.SeriesMetadatas(ctx, seriesModels)
+	if err != nil {
+		return nil, err
+	}
+	genresBySeries, err := s.loadMountSeriesStringTable(ctx,
+		`SELECT series_id, genre FROM series_genres WHERE series_id IN (?...) ORDER BY series_id ASC, genre ASC`,
+		seriesIDs)
+	if err != nil {
+		return nil, err
+	}
+	tagsBySeries, err := s.loadMountSeriesStringTable(ctx,
+		`SELECT series_id, tag FROM series_tags WHERE series_id IN (?...) ORDER BY series_id ASC, tag ASC`,
+		seriesIDs)
+	if err != nil {
+		return nil, err
+	}
+	authorsBySeries, err := s.loadMountSeriesAuthors(ctx, seriesIDs)
+	if err != nil {
+		return nil, err
+	}
+	booksBySeries, err := s.loadMountSnapshotBooks(ctx, seriesIDs, excludeNSFW)
+	if err != nil {
+		return nil, err
+	}
+	effCoverPolicy, _ := s.store.EffectiveLibraryCoverPolicy(ctx, lib.ID)
+
+	out := make([]mountSnapshotSeries, 0, len(rows))
+	for _, row := range rows {
+		sid := row.series.ID
+		meta := metaMap[sid]
+
+		title := strings.TrimSpace(meta.Title)
+		if title == "" {
+			title = row.series.Name
+		}
+		status := strings.TrimSpace(meta.Status)
+		if status == "" {
+			status = "ONGOING"
+		}
+		ageRating := 0
+		if meta.AgeRating != nil {
+			ageRating = *meta.AgeRating
+		}
+		var bgmSubjectID int64
+		if meta.BgmSubjectID != nil && *meta.BgmSubjectID > 0 {
+			bgmSubjectID = *meta.BgmSubjectID
+		}
+
+		genres := mergeUniqueStrings(meta.Genres, genresBySeries[sid])
+		tags := mergeUniqueStrings(meta.Tags, tagsBySeries[sid])
+		authors := mergeUniqueAuthors(meta.Authors, authorsBySeries[sid])
+		books := booksBySeries[sid]
+		if books == nil {
+			books = []mountSnapshotBook{}
+		}
+
+		out = append(out, mountSnapshotSeries{
+			ID:            row.series.PublicID(),
+			Name:          row.series.Name,
+			RelativePath:  row.series.RelativePath,
+			OneShot:       row.series.EffectiveOneShot(),
+			CoverRevision: buildMountCoverRevision(effCoverPolicy, row.thumbUpdatedAt, row.thumbSourceVer, meta),
+			UpdatedAt:     row.updatedAtRaw,
+			Metadata: mountSnapshotSeriesMetadata{
+				Title:        title,
+				Summary:      meta.Summary,
+				Status:       status,
+				Publisher:    meta.Publisher,
+				Language:     meta.Language,
+				AgeRating:    ageRating,
+				IsNSFW:       meta.IsNSFW,
+				BgmSubjectID: bgmSubjectID,
+				Genres:       genres,
+				Tags:         tags,
+				Authors:      authors,
+			},
+			Books: books,
+		})
+	}
+	return out, nil
+}
+
+func chunkMountIDs(ids []string, size int) [][]string {
+	if len(ids) == 0 || size <= 0 {
+		return nil
+	}
+	chunks := make([][]string, 0, (len(ids)+size-1)/size)
+	for start := 0; start < len(ids); start += size {
+		end := min(start+size, len(ids))
+		chunks = append(chunks, ids[start:end])
+	}
+	return chunks
+}
+
+func (s *Server) loadMountSeriesStringTable(
+	ctx context.Context,
+	queryTemplate string,
+	seriesIDs []string,
+) (map[string][]string, error) {
+	out := make(map[string][]string, len(seriesIDs))
+	for _, chunk := range chunkMountIDs(seriesIDs, mountSQLChunkSize) {
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		if err := func() error {
+			rows, err := s.store.DB().QueryContext(ctx, database.ExpandInPlaceholders(queryTemplate, len(chunk)), args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var sid, val string
+				if err := rows.Scan(&sid, &val); err != nil {
+					return err
+				}
+				if trimmed := strings.TrimSpace(val); trimmed != "" {
+					out[sid] = append(out[sid], trimmed)
+				}
+			}
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (s *Server) loadMountSeriesAuthors(ctx context.Context, seriesIDs []string) (map[string][]database.Author, error) {
+	const tmpl = `SELECT series_id, name, role FROM series_authors WHERE series_id IN (?...) ORDER BY series_id ASC, name ASC, role ASC`
+	out := make(map[string][]database.Author, len(seriesIDs))
+	for _, chunk := range chunkMountIDs(seriesIDs, mountSQLChunkSize) {
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		if err := func() error {
+			rows, err := s.store.DB().QueryContext(ctx, database.ExpandInPlaceholders(tmpl, len(chunk)), args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var sid string
+				var a database.Author
+				if err := rows.Scan(&sid, &a.Name, &a.Role); err != nil {
+					return err
+				}
+				a.Name = strings.TrimSpace(a.Name)
+				a.Role = strings.TrimSpace(a.Role)
+				if a.Name != "" {
+					out[sid] = append(out[sid], a)
+				}
+			}
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (s *Server) loadMountSnapshotBooks(
+	ctx context.Context,
+	seriesIDs []string,
+	excludeNSFW bool,
+) (map[string][]mountSnapshotBook, error) {
+	const sqlAll = `
+SELECT b.id, b.short_id, b.series_id, b.name,
+       coalesce(bm.title, ''),
+       b.size, b.sha1, b.effective_number_sort,
+       coalesce(z.page_count, 0),
+       coalesce(b.file_created_at, ''),
+       coalesce(b.file_modified_at, ''),
+       b.updated_at,
+       b.reading_dir_hint
+FROM books b
+LEFT JOIN book_metadata bm ON bm.book_id = b.id
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id = b.id
+WHERE b.series_id IN (?...)
+ORDER BY b.series_id ASC, b.effective_number_sort ASC, b.name COLLATE NOCASE ASC, b.id ASC`
+
+	const sqlSafe = `
+SELECT b.id, b.short_id, b.series_id, b.name,
+       coalesce(bm.title, ''),
+       b.size, b.sha1, b.effective_number_sort,
+       coalesce(z.page_count, 0),
+       coalesce(b.file_created_at, ''),
+       coalesce(b.file_modified_at, ''),
+       b.updated_at,
+       b.reading_dir_hint
+FROM books b
+LEFT JOIN book_metadata bm ON bm.book_id = b.id
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id = b.id
+WHERE b.series_id IN (?...)
+  AND coalesce(bm.bgm_is_nsfw, 0) = 0
+ORDER BY b.series_id ASC, b.effective_number_sort ASC, b.name COLLATE NOCASE ASC, b.id ASC`
+
+	tmpl := sqlAll
+	if excludeNSFW {
+		tmpl = sqlSafe
+	}
+
+	out := make(map[string][]mountSnapshotBook, len(seriesIDs))
+	for _, chunk := range chunkMountIDs(seriesIDs, mountSQLChunkSize) {
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		if err := func() error {
+			rows, err := s.store.DB().QueryContext(ctx, database.ExpandInPlaceholders(tmpl, len(chunk)), args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var (
+					id, shortID, seriesID, metaTitle string
+					item                             mountSnapshotBook
+				)
+				if err := rows.Scan(
+					&id, &shortID, &seriesID, &item.Name,
+					&metaTitle,
+					&item.Size, &item.SHA1, &item.NumberSort,
+					&item.PageCount,
+					&item.FileCreatedAt,
+					&item.FileModifiedAt,
+					&item.UpdatedAt,
+					&item.ReadingDirHint,
+				); err != nil {
+					return err
+				}
+				if shortID != "" {
+					item.ID = shortID
+				} else {
+					item.ID = id
+				}
+				item.Title = strings.TrimSpace(metaTitle)
+				if item.Title == "" {
+					item.Title = database.StripArchiveExt(item.Name)
+				}
+				out[seriesID] = append(out[seriesID], item)
+			}
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func mergeUniqueStrings(primary, extra []string) []string {
+	out := make([]string, 0, len(primary)+len(extra))
+	seen := make(map[string]struct{}, len(primary)+len(extra))
+	for _, list := range [][]string{primary, extra} {
+		for _, item := range list {
+			v := strings.TrimSpace(item)
+			if v == "" {
+				continue
+			}
+			if _, ok := seen[v]; ok {
+				continue
+			}
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func mergeUniqueAuthors(primary, extra []database.Author) []database.Author {
+	out := make([]database.Author, 0, len(primary)+len(extra))
+	type authorKey struct{ name, role string }
+	seen := make(map[authorKey]struct{}, len(primary)+len(extra))
+	for _, list := range [][]database.Author{primary, extra} {
+		for _, a := range list {
+			name := strings.TrimSpace(a.Name)
+			role := strings.TrimSpace(a.Role)
+			if name == "" {
+				continue
+			}
+			key := authorKey{name: name, role: role}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, database.Author{Name: name, Role: role})
+		}
+	}
+	return out
+}
+
+func buildMountCoverRevision(coverPolicy, thumbUpdatedAt, thumbSourceVer string, meta database.SeriesMetadata) string {
+	h := sha256.New()
+	for _, part := range []string{
+		coverPolicy,
+		meta.CoverSource,
+		meta.BgmCoverURL,
+		meta.BgmCoverPath,
+		meta.ExtCoverURL,
+		meta.ExtCoverPath,
+		thumbUpdatedAt,
+		thumbSourceVer,
+	} {
+		_, _ = io.WriteString(h, part)
+		_, _ = io.WriteString(h, "|")
+	}
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:8])
+}
+
+func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request) {
+	localID, scope, ok := s.prepareMountExportRequest(w, r)
+	if !ok {
+		return
+	}
+	lib, ok := s.resolveMountTargetLibrary(w, r, scope, chi.URLParam(r, "libraryID"))
+	if !ok {
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "SSE_UNSUPPORTED", "Streaming is not supported by this response writer.")
+		return
+	}
+	userID := scope.UserID
+	if strings.TrimSpace(userID) == "" {
+		userID = database.UserIDFromContext(r.Context())
+	}
+	// Subscribe before writing the initial SSE prelude so immediately published events are never lost.
+	ch, unsubscribe, ok := s.sse.subscribe(userID)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "SSE_CAPACITY_EXCEEDED", "Event streams are unavailable or at capacity.")
+		return
+	}
+	defer unsubscribe()
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set(HeaderMAInstanceID, localID)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(": connected\n\n"))
+	flusher.Flush()
+
+	interval := mountSSEKeepaliveInterval
+	if interval <= 0 {
+		interval = 25 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case evt, open := <-ch:
+			if !open {
+				return
+			}
+			data, matched := s.filterAndEnrichMountEvent(r.Context(), lib, scope, evt)
+			if !matched {
+				continue
+			}
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt.Event, data); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-ticker.C:
+			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) filterAndEnrichMountEvent(
+	ctx context.Context,
+	targetLib database.Library,
+	scope database.UserScope,
+	evt sseEvent,
+) (string, bool) {
+	if !mountAllowedSSEEvents[evt.Event] {
+		return "", false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(evt.Data), &payload); err != nil || payload == nil {
+		return "", false
+	}
+
+	rawLibID, _ := payload["libraryId"].(string)
+	rawLibID = strings.TrimSpace(rawLibID)
+	rawSeriesID, _ := payload["seriesId"].(string)
+	rawSeriesID = strings.TrimSpace(rawSeriesID)
+	rawBookID, _ := payload["bookId"].(string)
+	rawBookID = strings.TrimSpace(rawBookID)
+
+	if rawLibID != "" {
+		if rawLibID != targetLib.ID && (targetLib.ShortID == "" || rawLibID != targetLib.ShortID) {
+			return "", false
+		}
+	} else if !s.mountEventMatchesLibraryFallback(ctx, targetLib.ID, rawSeriesID, rawBookID) {
+		return "", false
+	}
+
+	if !scope.AllowNSFW && s.mountEventIsNSFW(ctx, evt.Event, payload, rawSeriesID, rawBookID) {
+		return "", false
+	}
+
+	out := make(map[string]any, len(payload)+2)
+	for k, v := range payload {
+		out[k] = v
+	}
+	out["libraryId"] = targetLib.PublicID()
+	if !hasPositiveCatalogRevision(out["catalogRevision"]) {
+		if rev, err := s.store.CatalogRevision(ctx); err == nil {
+			out["catalogRevision"] = rev
+		}
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return "", false
+	}
+	return string(encoded), true
+}
+
+func hasPositiveCatalogRevision(raw any) bool {
+	switch v := raw.(type) {
+	case float64:
+		return v > 0
+	case int64:
+		return v > 0
+	case int:
+		return v > 0
+	default:
+		return false
+	}
+}
+
+func (s *Server) mountEventMatchesLibraryFallback(ctx context.Context, targetLibID, rawSeriesID, rawBookID string) bool {
+	if rawSeriesID != "" {
+		resolved, err := s.store.ResolveSeriesID(ctx, rawSeriesID)
+		if err != nil {
+			return false
+		}
+		var libID string
+		if err := s.store.DB().QueryRowContext(ctx, `SELECT library_id FROM series WHERE id=?`, resolved).Scan(&libID); err == nil {
+			return libID == targetLibID
+		}
+		return false
+	}
+	if rawBookID != "" {
+		resolved, err := s.store.ResolveBookID(ctx, rawBookID)
+		if err != nil {
+			return false
+		}
+		var libID string
+		if err := s.store.DB().QueryRowContext(ctx, `SELECT library_id FROM books WHERE id=?`, resolved).Scan(&libID); err == nil {
+			return libID == targetLibID
+		}
+		return false
+	}
+	return false
+}
+
+func (s *Server) mountEventIsNSFW(
+	ctx context.Context,
+	eventType string,
+	payload map[string]any,
+	rawSeriesID, rawBookID string,
+) bool {
+	if flag, ok := payload["isNsfw"].(bool); ok && flag {
+		return true
+	}
+	if eventType == "SeriesDeleted" || eventType == "BookDeleted" {
+		return false
+	}
+	if rawSeriesID != "" {
+		if resolved, err := s.store.ResolveSeriesID(ctx, rawSeriesID); err == nil {
+			var nsfw int
+			if err := s.store.DB().QueryRowContext(ctx, `SELECT is_nsfw FROM series_metadata WHERE series_id=?`, resolved).Scan(&nsfw); err == nil && nsfw != 0 {
+				return true
+			}
+		}
+	}
+	if rawBookID != "" {
+		if resolved, err := s.store.ResolveBookID(ctx, rawBookID); err == nil {
+			var seriesNSFW, bookNSFW int
+			err := s.store.DB().QueryRowContext(ctx, `
+SELECT coalesce(sm.is_nsfw, 0), coalesce(bm.bgm_is_nsfw, 0)
+FROM books b
+LEFT JOIN series_metadata sm ON sm.series_id = b.series_id
+LEFT JOIN book_metadata bm ON bm.book_id = b.id
+WHERE b.id = ?`, resolved).Scan(&seriesNSFW, &bookNSFW)
+			if err == nil && (seriesNSFW != 0 || bookNSFW != 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) publishMetadataChangedEvent(ctx context.Context, libraryID, seriesID, bookID string, isNSFW bool) {
+	if s == nil || s.sse == nil || libraryID == "" {
+		return
+	}
+	rev, _ := s.store.CatalogRevision(ctx)
+	payload := map[string]any{
+		"libraryId":       s.publicLibraryID(ctx, libraryID),
+		"catalogRevision": rev,
+	}
+	if seriesID != "" {
+		payload["seriesId"] = s.publicSeriesID(ctx, seriesID)
+	}
+	if bookID != "" {
+		payload["bookId"] = bookID
+	}
+	if isNSFW {
+		payload["isNsfw"] = true
+	}
+	s.sse.PublishMatching("MetadataChanged", payload, func(uid string) bool {
+		if s.store == nil {
+			return false
+		}
+		u, err := s.store.UserByID(ctx, uid)
+		if err != nil || !u.Enabled {
+			return false
+		}
+		scope := u.Scope()
+		if !scope.AllowsLibrary(libraryID) {
+			return false
+		}
+		if isNSFW && !scope.AllowNSFW {
+			return false
+		}
+		return true
+	})
+}

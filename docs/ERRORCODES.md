@@ -185,6 +185,8 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `METADATA_UPSTREAM_FAILED` | `httpserver` | 502 | External metadata repository, source, or scrape operation error. |
 | `METHOD_NOT_ALLOWED` | `httpserver` | 405 | Machine-readable API or subsystem error code. |
 | `MISSING_POLL_TOKEN` | `httpserver` | 401 | Machine-readable API or subsystem error code. |
+| `MOUNT_FORBIDDEN` | `httpserver` | 403 | User lacks can_mount authorization for the target library or library cannot be exported as a mount target. |
+| `MOUNT_INVALID_CURSOR` | `httpserver` | 400 | Remote mount snapshot cursor parameter is malformed. |
 | `MULTI_VOLUME_RAR_NOT_SUPPORTED` | `httpserver` | 422 | Multi-volume RAR archive is unsupported for streaming page reads. |
 | `NOT_EPUB` | `httpserver` | 400 | Machine-readable API or subsystem error code. |
 | `NOT_FOUND` | `diagnostics, httpserver, webdav` | 404 | Machine-readable API or subsystem error code. |

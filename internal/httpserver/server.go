@@ -465,6 +465,7 @@ func (s *Server) routes() chi.Router {
 	r.Post("/api/logout", s.authLogoutHandler)
 	r.Route("/api/v1", func(r chi.Router) {
 		s.komgaRoutes(r)
+		s.registerMountExportRoutes(r)
 		r.Get("/instance-identity", s.getInstanceIdentity)
 		r.Head("/instance-identity", s.getInstanceIdentity)
 		r.Post("/eink/probe", s.postEinkProbe)
