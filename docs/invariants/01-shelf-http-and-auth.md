@@ -58,9 +58,10 @@
   - 115（`internal/oneonefive/client.go` 独立池化 `Transport`、默认 `burst=1` 且 `api_rate_burst` 钳位 `[1, 20]` 限速，且 `SaveAndTest` 验通前严禁污染在线 `c.sdk`）、WebDAV、Bangumi、外部封面（`internal/extmeta/cover.go`）与扩展源同步（`internal/extmeta/manager_sync.go`）高频出站 `http.Transport` 按配置池化复用且 `MaxIdleConnsPerHost >= 16`；直连拨号（`internal/extmeta/ssrf.go`）启用 Happy Eyeballs 应对 IPv6 黑洞并排空关闭落败连接；Bangumi OAuth 刷新与 115 `downurl` 走 `singleflight` + 失败冷却期。
   - **父子超时预算防倒挂**：多级串行回退/探测链路（含 `internal/httpserver/admin.go` 管理端探测与自更新发现）各级子超时之和必须严格 `<` 外层父 `Context` 总预算，严禁前序阶段耗尽父 `ctx` 饿死末级兜底。
   - **Google Drive 单一 `TokenStore` 与双通道限速**：`internal/gdrive` 全部 OAuth2 交换/刷新与 `files/{fileId}?alt=media` Range 请求须走 `internal/netguard` 客户端（通过 `oauth2.HTTPClient` 注入，禁 `http.DefaultClient`）；扫库与直读共享单账号 `TokenStore`（`singleflight` 强刷回写 SQLite）与 `DualChannelLimiter`（前台交互翻页高优插队、后台扫库/封面让位）。
+  - **远端挂载源站钉扎双 Transport 与防环路**：`netguard.NewPinnedOriginClient`（`internal/netguard/pinned_origin.go`）按 `(scheme, host, port)` 钉扎上游并隔离源站与跨源 `Transport`（跨源撤销局域网/回环/自签 TLS 豁免、封死元数据与非规范 IP、仅放行经 `CheckRedirect` 批准的媒体 302 且剥离 `Authorization`/`X-API-Key`/`Cookie`/`Proxy-Authorization`，阻断直发跨源首发请求）；`admin_remote_mount.go` 经 `X-MA-Instance-ID` 阻断自挂载、经 `X-MA-Mount-Chain` 拦截环路与 `> 3` 跳，且 `mangaalpha` 探测须在身份校验后附带凭据验权。
   - Bangumi 追番 `UpdateConfig` 外部 Token 网络验权**必在全局互斥锁外执行**，经每用户 `userRefreshLock` 串行化防 `refresh_token` 双花；收藏状态同步仅单向晋升，**严禁将远端 `读过`/`搁置`/`抛弃` 降级回 `在读`**。
 - **易踩坑与破坏面**：临时新建 `http.Client`、放开 115 无界突发上限或验通前改写 `c.sdk` 会引发握手风暴、IPv6 黑洞卡死 20s、连接泄漏或风控；子超时倒挂会饿死兜底分支；锁内网络验权拖垮多用户并发，反向降级覆写站内终态。
-- **守卫单测**：`internal/extmeta/pillar2_test.go`、`internal/archive/pillar3_test.go`、`internal/bangumi/tracker_oauth_test.go`、`internal/bangumi/tracker_test.go`、`internal/webdav/client_test.go`、`internal/gdrive/gdrive_test.go`、`internal/httpserver/admin_gdrive_test.go`、`internal/app/public_cover_test.go`。
+- **守卫单测**：`internal/extmeta/pillar2_test.go`、`internal/archive/pillar3_test.go`、`internal/bangumi/tracker_oauth_test.go`、`internal/bangumi/tracker_test.go`、`internal/webdav/client_test.go`、`internal/gdrive/gdrive_test.go`、`internal/httpserver/admin_gdrive_test.go`、`internal/netguard/pinned_origin_test.go`、`internal/httpserver/admin_remote_mount_test.go`、`internal/app/public_cover_test.go`。
 
 ### 3.5 端口热切换、三步停机序、`sseHub` 锁外鉴权与独立停机超时预算
 - **契约红线**：

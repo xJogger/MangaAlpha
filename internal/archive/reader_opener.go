@@ -85,10 +85,13 @@ func openBookReaderAtWithSize(
 	if localReplicaOnlyFromContext(ctx) && provider != database.ProviderLocal {
 		return nil, 0, ErrLocalReplicaUnavailable
 	}
+	if database.IsRemoteMountProvider(provider) {
+		return nil, 0, ErrVirtualRemoteBook
+	}
 	if provider == database.ProviderUnion {
 		return nil, 0, sql.ErrNoRows
 	}
-	if database.IsRemoteMountProvider(provider) {
+	if physicalArchiveOnlyFromContext(ctx) && !database.IsPhysicalArchiveProvider(provider) {
 		return nil, 0, ErrVirtualRemoteBook
 	}
 

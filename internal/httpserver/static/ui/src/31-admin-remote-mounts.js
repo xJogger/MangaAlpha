@@ -218,6 +218,7 @@
       `,
       onMount: () => {
         const kindSel = document.getElementById('rm-kind');
+        const urlInput = document.getElementById('rm-url');
         const authSel = document.getElementById('rm-auth-mode');
         const userWrap = document.getElementById('rm-user-wrap');
         const secretWrap = document.getElementById('rm-secret-wrap');
@@ -228,8 +229,25 @@
         const testResultEl = document.getElementById('rm-test-result');
         let probedInstanceID = isEdit ? String(existing.remoteInstanceId || '') : '';
 
+        const clearProbeState = () => {
+          probedInstanceID = '';
+          if (testResultEl) {
+            testResultEl.style.display = 'none';
+            testResultEl.textContent = '';
+          }
+        };
+
         const syncVisibility = () => {
           const kind = kindSel ? kindSel.value : initKind;
+          const simpleOpt = authSel && authSel.querySelector ? authSel.querySelector('option[value="simple_login"]') : null;
+          if (simpleOpt) {
+            const allowSimple = kind === 'suwayomi';
+            simpleOpt.hidden = !allowSimple;
+            simpleOpt.disabled = !allowSimple;
+          }
+          if (kind === 'mangaalpha' && authSel && authSel.value === 'simple_login') {
+            authSel.value = 'api_key';
+          }
           const auth = authSel ? authSel.value : initAuth;
           if (userWrap) userWrap.style.display = (auth === 'basic' || auth === 'simple_login') ? '' : 'none';
           if (secretWrap) secretWrap.style.display = auth === 'none' ? 'none' : '';
@@ -241,12 +259,15 @@
           }
         };
         syncVisibility();
+        if (urlInput) {
+          urlInput.oninput = clearProbeState;
+        }
         if (kindSel) {
           kindSel.onchange = () => {
             if (!isEdit && authSel) {
               authSel.value = kindSel.value === 'suwayomi' ? 'none' : 'api_key';
             }
-            probedInstanceID = '';
+            clearProbeState();
             syncVisibility();
           };
         }
@@ -282,6 +303,10 @@
             if (testBtn.disabled) return;
             const payload = readForm();
             if (!payload.baseUrl) { toast('请先输入上游服务器根地址', 'error'); return; }
+            if (payload.kind === 'mangaalpha' && payload.authMode === 'simple_login') {
+              toast('同族 MangaAlpha 不支持简单登录认证，请改用 API Key / HTTP Basic / Bearer Token', 'error');
+              return;
+            }
             const testBody = {
               kind: payload.kind,
               baseUrl: payload.baseUrl,
@@ -301,7 +326,7 @@
               if (res && res.instanceId) probedInstanceID = String(res.instanceId);
               if (testResultEl) {
                 testResultEl.style.display = '';
-                testResultEl.style.color = 'var(--success, #16a34a)';
+                testResultEl.style.color = 'var(--success)';
                 testResultEl.textContent = res && res.instanceId
                   ? `连接通过 · 上游实例 ID：${res.instanceId}`
                   : '连接测试通过';
@@ -310,7 +335,7 @@
             } catch (err) {
               if (testResultEl) {
                 testResultEl.style.display = '';
-                testResultEl.style.color = 'var(--danger, #dc2626)';
+                testResultEl.style.color = 'var(--danger)';
                 testResultEl.textContent = (err && err.message) || '连接测试失败';
               }
               toast((err && err.message) || '连接测试失败', 'error');
@@ -330,6 +355,10 @@
             const payload = readForm();
             if (!payload.name) { toast('请输入账号备注名称', 'error'); return; }
             if (!payload.baseUrl) { toast('请输入上游服务器根地址', 'error'); return; }
+            if (payload.kind === 'mangaalpha' && payload.authMode === 'simple_login') {
+              toast('同族 MangaAlpha 不支持简单登录认证，请改用 API Key / HTTP Basic / Bearer Token', 'error');
+              return;
+            }
             if (!(payload.ratePerSecond > 0 && payload.ratePerSecond <= 60)) {
               toast('请求限速需在 0.5 ~ 60 req/s 之间', 'error');
               return;
@@ -404,6 +433,8 @@
           : '上游 MangaAlpha 书库公开 ID';
         if (wantKind === 'suwayomi' && !String(targetInput.value || '').trim()) {
           targetInput.value = 'all';
+        } else if (wantKind === 'mangaalpha' && String(targetInput.value || '').trim() === 'all') {
+          targetInput.value = '';
         }
       }
       if (targetHint) {

@@ -876,7 +876,7 @@ func (s *Server) updateCredentialsHandler(w http.ResponseWriter, r *http.Request
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeJSON(w, http.StatusOK, publicUserWithMap(updated, s.libraryPublicIDMap(r.Context())))
 }
 
 func (s *Server) listSessionsHandler(w http.ResponseWriter, r *http.Request) {

@@ -960,3 +960,123 @@ func TestPinnedOriginClientSelfSignedTLSAndOffOriginTLSStrictness(t *testing.T) 
 		t.Fatalf("expected off-origin x509.UnknownAuthorityError, got %T: %v", offTLSErr, offTLSErr)
 	}
 }
+
+func TestPinnedOriginClientMediaModeBlocksDirectOffOriginHop0(t *testing.T) {
+	t.Parallel()
+
+	var externalHits atomic.Int32
+	var seenHeadersMu sync.Mutex
+	var seenAuth, seenKey, seenCookie, seenProxyAuth string
+
+	externalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		externalHits.Add(1)
+		seenHeadersMu.Lock()
+		seenAuth = r.Header.Get("Authorization")
+		seenKey = r.Header.Get("X-API-Key")
+		seenCookie = r.Header.Get("Cookie")
+		seenProxyAuth = r.Header.Get("Proxy-Authorization")
+		seenHeadersMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("external-media"))
+	}))
+	defer externalSrv.Close()
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect-media" {
+			http.Redirect(w, r, externalSrv.URL+"/img.png", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer originSrv.Close()
+
+	mediaClient, err := NewPinnedOriginClient(
+		originSrv.URL,
+		5*time.Second,
+		WithAllowPrivateLAN(true),
+		WithAllowLoopbackForTest(true),
+		WithAllowCrossOriginMediaRedirect(true),
+	)
+	if err != nil {
+		t.Fatalf("NewPinnedOriginClient: %v", err)
+	}
+	defer mediaClient.CloseIdleConnections()
+
+	// 1. Direct Hop-0 request to an off-origin URL MUST be rejected with ErrCrossOriginRedirectBlocked
+	//    and zero requests must reach the external server (even with media redirects enabled).
+	directReq, err := http.NewRequest(http.MethodGet, externalSrv.URL+"/steal", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directReq.Header.Set("Authorization", "Bearer top-secret")
+	directReq.Header.Set("X-API-Key", "api-key-secret")
+	directReq.Header.Set("Cookie", "sid=cookie-secret")
+	directReq.Header.Set("Proxy-Authorization", "Basic cHJveHk=")
+
+	respDirect, err := mediaClient.Do(directReq)
+	if respDirect != nil {
+		_ = respDirect.Body.Close()
+	}
+	if !errors.Is(err, ErrCrossOriginRedirectBlocked) {
+		t.Fatalf("direct off-origin Hop-0 request: got %v, want ErrCrossOriginRedirectBlocked", err)
+	}
+	if got := externalHits.Load(); got != 0 {
+		t.Fatalf("external server received %d requests on blocked direct Hop-0 call, want 0", got)
+	}
+
+	// 2. Legitimate 302 redirect originating from baseOrigin MUST succeed and strip all 4 sensitive headers.
+	redirReq, err := http.NewRequest(http.MethodGet, originSrv.URL+"/redirect-media", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redirReq.Header.Set("Authorization", "Bearer top-secret")
+	redirReq.Header.Set("X-API-Key", "api-key-secret")
+	redirReq.Header.Set("Cookie", "sid=cookie-secret")
+	redirReq.Header.Set("Proxy-Authorization", "Basic cHJveHk=")
+
+	respRedir, err := mediaClient.Do(redirReq)
+	if err != nil {
+		t.Fatalf("origin -> external 302 redirect failed: %v", err)
+	}
+	body, _ := io.ReadAll(respRedir.Body)
+	_ = respRedir.Body.Close()
+	if string(body) != "external-media" {
+		t.Fatalf("redirect body = %q, want external-media", string(body))
+	}
+	if got := externalHits.Load(); got != 1 {
+		t.Fatalf("external server hits = %d, want 1", got)
+	}
+	seenHeadersMu.Lock()
+	if seenAuth != "" || seenKey != "" || seenCookie != "" || seenProxyAuth != "" {
+		t.Fatalf("redirect leaked sensitive headers: auth=%q key=%q cookie=%q proxyAuth=%q",
+			seenAuth, seenKey, seenCookie, seenProxyAuth)
+	}
+	seenHeadersMu.Unlock()
+
+	// 3. Defense-in-depth: even if RoundTrip receives an approved context with sensitive headers
+	//    still present, it strips them on a cloned request without mutating the caller's request.
+	rt := mediaClient.Transport.(*pinnedOriginRoundTripper)
+	approvedCtx := context.WithValue(context.Background(), approvedOffOriginRedirectKey{}, true)
+	rtReq, err := http.NewRequestWithContext(approvedCtx, http.MethodGet, externalSrv.URL+"/img2.png", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtReq.Header.Set("Authorization", "Bearer rt-secret")
+	rtReq.Header.Set("X-API-Key", "rt-key")
+	rtReq.Header.Set("Cookie", "sid=rt-cookie")
+	rtReq.Header.Set("Proxy-Authorization", "Basic cnQ=")
+	respRT, err := rt.RoundTrip(rtReq)
+	if err != nil {
+		t.Fatalf("RoundTrip with approved context: %v", err)
+	}
+	_ = respRT.Body.Close()
+	seenHeadersMu.Lock()
+	if seenAuth != "" || seenKey != "" || seenCookie != "" || seenProxyAuth != "" {
+		t.Fatalf("RoundTrip defense-in-depth leaked sensitive headers: auth=%q key=%q cookie=%q proxyAuth=%q",
+			seenAuth, seenKey, seenCookie, seenProxyAuth)
+	}
+	seenHeadersMu.Unlock()
+	if rtReq.Header.Get("Authorization") != "Bearer rt-secret" {
+		t.Fatalf("RoundTrip unexpectedly mutated caller request headers")
+	}
+}

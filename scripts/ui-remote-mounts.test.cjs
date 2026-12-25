@@ -192,6 +192,7 @@ test('create library modal hides and clears Crypt, Watch, and OneShot when switc
     CSS: { escape: (s) => String(s) },
     routeSeq: 1,
     activeActionMenu: null,
+    WEEKDAY_NAMES: ['周日', '周一', '周二', '周三', '周四', '周五', '周六'],
     state: { auth: { authenticated: true, userId: 'admin', isAdmin: true }, libraries: [], routeSeq: 1 },
     document: dom.document,
     esc: (v) => String(v == null ? '' : v),
@@ -424,4 +425,229 @@ test('remote mount accounts card renders list, tests connection, and saves new a
   assert.equal(requests[1].body.remoteInstanceId, '11111111-2222-4333-8444-555555555555');
   assert.equal(refreshed, 1);
   assert.equal(toasts.some((t) => t.kind === 'error'), false);
+});
+
+test('editing remote account clears probedInstanceID on baseUrl edit, blocks simple_login for mangaalpha, and uses pure CSS vars', async () => {
+  const src31 = fs.readFileSync(SHARD_31, 'utf8');
+  assert.equal(/var\(--(?:success|danger)\s*,/.test(src31), false, '31-admin-remote-mounts.js must use pure var(--success)/var(--danger)');
+
+  const dom = createFakeDOM();
+  const modalBox = dom.makeElement('div');
+  const modalFoot = dom.makeElement('div');
+  const requests = [];
+  const toasts = [];
+  const ctx = vm.createContext({
+    Object, Array, Map, Set, Number, String, Boolean, Promise, Error, JSON, encodeURIComponent, parseFloat,
+    document: dom.document,
+    esc: (v) => String(v == null ? '' : v),
+    toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
+    confirmModal: async () => true,
+    closeModal: () => {},
+    openModal: ({ bodyHTML, footHTML, onMount }) => {
+      modalBox.innerHTML = bodyHTML || '';
+      modalFoot.innerHTML = footHTML || '';
+      if (onMount) onMount();
+    },
+    api: async (url, opts = {}) => {
+      requests.push({ url, method: opts.method || 'GET', body: opts.body });
+      return { id: 'rm_1' };
+    },
+  });
+
+  vm.runInContext(src31, ctx);
+
+  // 1. Editing existing mangaalpha account disables simple_login option & resets if baseUrl changes.
+  ctx.openRemoteAccountModal({
+    id: 'rm_1',
+    name: 'Main MA',
+    kind: 'mangaalpha',
+    baseUrl: 'http://10.0.0.2:25600',
+    authMode: 'api_key',
+    hasSecret: true,
+    remoteInstanceId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    ratePerSecond: 6,
+  }, () => {});
+
+  const authSel = dom.document.getElementById('rm-auth-mode');
+  const simpleOpt = authSel.querySelector('option[value="simple_login"]');
+  assert.ok(simpleOpt, 'expected simple_login option in #rm-auth-mode');
+  assert.equal(simpleOpt.hidden, true);
+  assert.equal(simpleOpt.disabled, true);
+
+  // Simulate visible test result, then edit #rm-url -> must clear probedInstanceID and hide #rm-test-result!
+  const testRes = dom.document.getElementById('rm-test-result');
+  testRes.style.display = '';
+  testRes.textContent = 'old ok';
+  const urlInput = dom.document.getElementById('rm-url');
+  urlInput.value = 'http://10.0.0.99:25600';
+  urlInput.oninput();
+  assert.equal(testRes.style.display, 'none');
+  assert.equal(testRes.textContent, '');
+
+  dom.document.getElementById('rm-secret').value = 'new-key';
+  await dom.document.getElementById('rm-modal-save').onclick();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, 'PUT');
+  assert.equal(requests[0].body.remoteInstanceId, '');
+
+  // 2. Switching new modal to suwayomi re-enables simple_login; switching back to mangaalpha resets simple_login -> api_key.
+  ctx.openRemoteAccountModal(null, () => {});
+  const kindSel = dom.document.getElementById('rm-kind');
+  const authSel2 = dom.document.getElementById('rm-auth-mode');
+  const simpleOpt2 = authSel2.querySelector('option[value="simple_login"]');
+  assert.equal(simpleOpt2.disabled, true);
+  kindSel.value = 'suwayomi';
+  kindSel.onchange();
+  assert.equal(simpleOpt2.disabled, false);
+  assert.equal(simpleOpt2.hidden, false);
+  authSel2.value = 'simple_login';
+  kindSel.value = 'mangaalpha';
+  kindSel.onchange();
+  assert.equal(authSel2.value, 'api_key');
+  assert.equal(simpleOpt2.disabled, true);
+});
+
+test('switching create-library modal from suwayomi back to remote_ma clears default all target', () => {
+  const dom = createFakeDOM();
+  const box = dom.makeElement('div');
+  const src31 = fs.readFileSync(SHARD_31, 'utf8');
+  const ctx = vm.createContext({
+    Object, Array, Map, Set, Number, String, Boolean,
+    document: dom.document,
+    esc: (v) => String(v == null ? '' : v),
+  });
+  vm.runInContext(src31, ctx);
+  const accounts = [
+    { id: 'rm_ma', name: 'MA', kind: 'mangaalpha', baseUrl: 'http://10.0.0.2:25600' },
+    { id: 'rm_sw', name: 'SW', kind: 'suwayomi', baseUrl: 'http://10.0.0.3:4567' },
+  ];
+  box.innerHTML = ctx.renderCreateLibraryRemoteMountBoxHTML(accounts);
+
+  ctx.syncCreateLibraryRemoteMountUI('suwayomi', accounts);
+  assert.equal(dom.document.getElementById('nl-rm-target').value, 'all');
+
+  ctx.syncCreateLibraryRemoteMountUI('remote_ma', accounts);
+  assert.equal(dom.document.getElementById('nl-rm-target').value, '');
+
+  // Custom target on suwayomi (not 'all') is preserved when switching.
+  dom.document.getElementById('nl-rm-target').value = 'custom-id';
+  ctx.syncCreateLibraryRemoteMountUI('remote_ma', accounts);
+  assert.equal(dom.document.getElementById('nl-rm-target').value, 'custom-id');
+});
+
+test('library card menu, schedule modal, mixed union rules, and metadata export cards filter remote mount providers', async () => {
+  const dom = createFakeDOM();
+  const body = dom.makeElement('div');
+  const modalBox = dom.makeElement('div');
+  const modalFoot = dom.makeElement('div');
+  const requests = [];
+  const toasts = [];
+
+  const coreProviders = extractSlice('  function isRemoteMountProvider(', '  async function ensureLibrariesLoaded(');
+  const cryptSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
+  const libsSlice = extractSlice('  // --- Admin Libraries Tab ---', '  async function browse115Drawer(');
+  const remoteMountSrc = fs.readFileSync(SHARD_31, 'utf8');
+  const exportHelpers = extractSlice('  function extReadPhysLibDraft(', '  async function extPostBlobDownload(');
+  const libSourceExportSlice = extractSlice('  function renderLibrarySourceExportCardHTML(', '  function openExtMetaAddSourceModal(');
+  const dataToolsSlice = extractSlice('  function renderMetadataDataToolsCardsHTML(', '  function extBuildNativeExportURL(');
+
+  const fixtureLibs = [
+    { id: 'lib-loc', name: 'Local Dir', providerType: 'local', enabled: true, oneShot: false, oneshotsDirectory: '_oneshots' },
+    { id: 'lib-loc-os', name: 'Local OneShot', providerType: 'local', enabled: true, oneShot: true, oneshotsDirectory: '' },
+    { id: 'lib-rma', name: 'Remote MA', providerType: 'remote_ma', enabled: true, oneShot: false, oneshotsDirectory: '', remoteAccountName: 'Main MA', remoteTargetId: 'T1' },
+    { id: 'lib-sw', name: 'Suwayomi', providerType: 'suwayomi', enabled: true, oneShot: false, oneshotsDirectory: '', remoteAccountName: 'Home SW', remoteTargetId: 'all' },
+    { id: 'lib-union', name: 'Union Shelf', providerType: 'union', enabled: true, oneShot: false, oneshotsDirectory: '_oneshots', unionLayers: [] },
+  ];
+
+  const ctx = vm.createContext({
+    Object, Array, Map, Set, Number, String, Boolean, Promise, Error, JSON, RegExp, encodeURIComponent, parseFloat,
+    navigator: { userAgent: 'Mozilla/5.0' },
+    CSS: { escape: (s) => String(s) },
+    routeSeq: 1,
+    activeActionMenu: null,
+    WEEKDAY_NAMES: ['周日', '周一', '周二', '周三', '周四', '周五', '周六'],
+    state: { auth: { authenticated: true, userId: 'admin', isAdmin: true }, libraries: [], routeSeq: 1 },
+    document: dom.document,
+    esc: (v) => String(v == null ? '' : v),
+    fmtTime: () => '-',
+    fmtBytes: () => '0 B',
+    formatScheduleSummary: () => '',
+    extNormalizeChain: () => [],
+    renderActionMenu: (_label, itemsHTML) => `<div class="action-menu">${itemsHTML}</div>`,
+    actionMenuItem: (label, attrs) => `<button type="button" ${attrs}>${label}</button>`,
+    closeActionMenu: () => {},
+    toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
+    confirmModal: async () => true,
+    closeModal: () => {},
+    navigate: () => {},
+    renderLocalWatchFieldHTML: (prefix, checked) => `<input type="checkbox" id="${prefix}-watch-enabled" ${checked ? 'checked' : ''}>`,
+    bindLocalWatchField: ({ prefix }) => ({
+      trigger() {}, cancel() {}, flush: async () => {},
+      read() { return Boolean(dom.document.getElementById(`${prefix}-watch-enabled`)?.checked); },
+      setCryptBlocked() {},
+    }),
+    openModal: ({ bodyHTML, footHTML, onMount }) => {
+      modalBox.innerHTML = bodyHTML || '';
+      modalFoot.innerHTML = footHTML || '';
+      if (onMount) onMount(modalBox);
+    },
+    api: async (url, opts = {}) => {
+      requests.push({ url, method: opts.method || 'GET', body: opts.body });
+      if (url === '/admin/api/libraries' && !opts.method) return fixtureLibs;
+      if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
+      if (url === '/admin/api/remote-accounts') return [];
+      if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
+      if (url === '/admin/api/metadata/overview') return {};
+      if (url === '/admin/api/sweep-prefs') return { prefs: {} };
+      return {};
+    },
+  });
+
+  vm.runInContext(
+    coreProviders + '\n' + cryptSlice + '\n' + libsSlice + '\n' + remoteMountSrc + '\n' +
+    exportHelpers + '\n' + libSourceExportSlice + '\n' + dataToolsSlice,
+    ctx,
+  );
+  await ctx.renderAdminLibraries(body);
+
+  // 1. [P1-3] Library card More menu hides physical extraction actions for remote_ma & suwayomi, keeps them for local.
+  assert.equal(body.innerHTML.includes('data-lib-cover="lib-loc"'), true);
+  assert.equal(body.innerHTML.includes('data-lib-batch-covers="lib-loc"'), true);
+  assert.equal(body.innerHTML.includes('data-lib-batch-comicinfo="lib-loc"'), true);
+  for (const rmID of ['lib-rma', 'lib-sw']) {
+    assert.equal(body.innerHTML.includes(`data-lib-cover="${rmID}"`), false, `${rmID} must hide data-lib-cover`);
+    assert.equal(body.innerHTML.includes(`data-lib-batch-covers="${rmID}"`), false, `${rmID} must hide data-lib-batch-covers`);
+    assert.equal(body.innerHTML.includes(`data-lib-batch-comicinfo="${rmID}"`), false, `${rmID} must hide data-lib-batch-comicinfo`);
+  }
+
+  // 2. [P1-3] Schedule modal hides autoCoverLimit for remote_ma and keeps it for local.
+  const rmSchedBtn = body.querySelector('button[data-lib-schedule="lib-rma"]');
+  assert.ok(rmSchedBtn);
+  rmSchedBtn.onclick();
+  assert.equal(modalBox.innerHTML.includes('id="sch-cover-limit"'), false, 'remote_ma schedule modal must hide autoCoverLimit');
+  const locSchedBtn = body.querySelector('button[data-lib-schedule="lib-loc"]');
+  assert.ok(locSchedBtn);
+  locSchedBtn.onclick();
+  assert.equal(modalBox.innerHTML.includes('id="sch-cover-limit"'), true, 'local schedule modal must keep autoCoverLimit');
+
+  // 3. [P2-A2] Mixed union [remote_ma, local(_oneshots)] is compatible & inherits _oneshots;
+  //            [remote_ma, local(oneShot:true)] is incompatible!
+  const ctl = ctx.createLibraryActionController({ allLibs: fixtureLibs });
+  assert.equal(ctl.unionRulesCompatible(['lib-rma', 'lib-loc']), true);
+  assert.equal(ctl.unionRulesCompatible(['lib-loc', 'lib-sw']), true);
+  assert.equal(ctl.unionRulesCompatible(['lib-rma', 'lib-loc-os']), false);
+  assert.equal(ctl.unionRulesCompatible(['lib-loc-os', 'lib-sw']), false);
+  assert.equal(ctl.firstUnionPhysical(['lib-rma', 'lib-loc']).id, 'lib-loc');
+
+  // 4. [P2-B1] Metadata export / duplicates / ComicInfo export cards only include physical archive libraries.
+  const srcExpHTML = ctx.renderLibrarySourceExportCardHTML(fixtureLibs);
+  const toolsHTML = ctx.renderMetadataDataToolsCardsHTML(fixtureLibs);
+  for (const html of [srcExpHTML, toolsHTML]) {
+    assert.equal(html.includes('value="lib-loc"'), true);
+    assert.equal(html.includes('value="lib-loc-os"'), true);
+    assert.equal(html.includes('value="lib-rma"'), false, 'export card must exclude remote_ma');
+    assert.equal(html.includes('value="lib-sw"'), false, 'export card must exclude suwayomi');
+    assert.equal(html.includes('value="lib-union"'), false, 'export card must exclude union');
+  }
 });

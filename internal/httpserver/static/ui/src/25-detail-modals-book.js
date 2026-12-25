@@ -2276,7 +2276,7 @@
   // Kept in 25-detail-modals-book.js to keep 40-admin-scrape-jobs-settings-users.js within the
   // 3000-line modular budget.
   function renderMetadataDataToolsCardsHTML(libs) {
-    const pLibs = (Array.isArray(libs) ? libs : []).filter((l) => l && l.providerType !== 'union');
+    const pLibs = (Array.isArray(libs) ? libs : []).filter((l) => Boolean(l && (typeof isPhysicalArchiveProvider === 'function' ? isPhysicalArchiveProvider(l.providerType) : (l.providerType !== 'union' && l.providerType !== 'remote_ma' && l.providerType !== 'suwayomi'))));
     const dis = pLibs.length === 0 ? 'disabled' : '';
     const dupD = extReadPhysLibDraft('dup', 'extMetaDupExportDraft');
     const ciD = extReadPhysLibDraft('ci', 'extMetaComicInfoDraft');

@@ -138,6 +138,7 @@ func (s *Service) WithGDrive(mgr *gdrive.Manager) *Service {
 }
 
 type localReplicaOnlyKey struct{}
+type physicalArchiveOnlyKey struct{}
 
 // WithLocalReplicaOnly restricts archive replica resolution and opening to
 // enabled local/SMB physical replicas only, preventing silent failover to
@@ -153,12 +154,27 @@ func localReplicaOnlyFromContext(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(localReplicaOnlyKey{}) == true
 }
 
+// WithPhysicalArchiveOnly restricts archive replica resolution and opening to
+// enabled physical archive providers (115/local/webdav/gdrive) only, returning
+// ErrVirtualRemoteBook when a book or union volume has no physical archive replica.
+func WithPhysicalArchiveOnly(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, physicalArchiveOnlyKey{}, true)
+}
+
+func physicalArchiveOnlyFromContext(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(physicalArchiveOnlyKey{}) == true
+}
+
 func (s *Service) resolveCandidates(ctx context.Context, book database.Book) ([]database.Book, bool, error) {
 	localOnly := localReplicaOnlyFromContext(ctx)
+	physicalOnly := physicalArchiveOnlyFromContext(ctx)
 	if s.store != nil {
 		sources, srcMeta, err := s.store.UnionBookSourceBooks(ctx, book.ID)
 		if err == nil && len(sources) > 0 {
-			if !localOnly {
+			if !localOnly && !physicalOnly {
 				return sources, true, nil
 			}
 			filtered := make([]database.Book, 0, len(sources))
@@ -167,33 +183,72 @@ func (s *Service) resolveCandidates(ctx context.Context, book database.Book) ([]
 				if i < len(srcMeta) {
 					provider = srcMeta[i].ProviderType
 				}
-				if (database.Library{ProviderType: provider}).EffectiveProvider() == database.ProviderLocal {
+				eff := (database.Library{ProviderType: provider}).EffectiveProvider()
+				if localOnly {
+					if eff == database.ProviderLocal {
+						filtered = append(filtered, cand)
+					}
+					continue
+				}
+				if database.IsPhysicalArchiveProvider(eff) {
 					filtered = append(filtered, cand)
 				}
 			}
 			if len(filtered) == 0 {
-				return nil, true, ErrLocalReplicaUnavailable
+				if localOnly {
+					return nil, true, ErrLocalReplicaUnavailable
+				}
+				return nil, true, ErrVirtualRemoteBook
 			}
 			return filtered, true, nil
 		}
-		if localOnly {
+		if localOnly || physicalOnly {
 			if err != nil {
 				return nil, false, err
 			}
 			lib, libErr := s.store.LibraryBasic(ctx, book.LibraryID)
 			if libErr != nil {
 				if errors.Is(libErr, sql.ErrNoRows) {
-					return nil, false, ErrLocalReplicaUnavailable
+					if localOnly {
+						return nil, false, ErrLocalReplicaUnavailable
+					}
+					return nil, false, sql.ErrNoRows
 				}
 				return nil, false, libErr
 			}
-			if !lib.Enabled || lib.EffectiveProvider() != database.ProviderLocal {
-				return nil, false, ErrLocalReplicaUnavailable
+			if !lib.Enabled {
+				if localOnly {
+					return nil, false, ErrLocalReplicaUnavailable
+				}
+				return nil, false, sql.ErrNoRows
+			}
+			eff := lib.EffectiveProvider()
+			if localOnly {
+				if eff != database.ProviderLocal {
+					return nil, false, ErrLocalReplicaUnavailable
+				}
+				return []database.Book{book}, false, nil
+			}
+			if database.IsRemoteMountProvider(eff) {
+				return nil, false, ErrVirtualRemoteBook
+			}
+			if eff == database.ProviderUnion {
+				for _, layer := range lib.UnionLayers {
+					if database.IsRemoteMountProvider((database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()) {
+						return nil, false, ErrVirtualRemoteBook
+					}
+				}
+				return nil, false, sql.ErrNoRows
+			}
+			if !database.IsPhysicalArchiveProvider(eff) {
+				return nil, false, ErrVirtualRemoteBook
 			}
 			return []database.Book{book}, false, nil
 		}
 	} else if localOnly {
 		return nil, false, ErrLocalReplicaUnavailable
+	} else if physicalOnly {
+		return nil, false, ErrVirtualRemoteBook
 	}
 	return []database.Book{book}, false, nil
 }
@@ -231,6 +286,7 @@ func (s *Service) ReadEPUBCover(ctx context.Context, book database.Book) ([]byte
 // OpenBookStream opens the underlying archive file as an io.ReadSeeker suitable for
 // http.ServeContent (supporting HEAD and HTTP Range / 206 Partial Content across all providers).
 func (s *Service) OpenBookStream(ctx context.Context, book database.Book) (io.ReadSeeker, int64, time.Time, io.Closer, error) {
+	ctx = WithPhysicalArchiveOnly(ctx)
 	candidates, _, err := s.resolveCandidates(ctx, book)
 	if err != nil {
 		return nil, 0, time.Time{}, nil, err

@@ -780,6 +780,52 @@ WHERE ubs.union_book_id=? ORDER BY ubs.priority ASC`, unionBookID)
 	return out, rows.Err()
 }
 
+// UnionBookSourcesByIDs batch-resolves enabled backing sources for the requested
+// union book IDs via WITHOUT ROWID PK chunks (400 IDs/chunk, zero N+1), ordered
+// by priority ascending per book without filtering hidden union member libraries.
+func (s *Store) UnionBookSourcesByIDs(ctx context.Context, unionBookIDs []string) (map[string][]UnionBookSource, error) {
+	unique := cleanStringSliceCaseSensitive(unionBookIDs)
+	out := make(map[string][]UnionBookSource, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
+		args := make([]any, len(chunk))
+		for i, bookID := range chunk {
+			args[i] = bookID
+		}
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
+SELECT ubs.union_book_id,ubs.priority,ubs.source_book_id,ubs.source_library_id,
+ l.short_id,l.name,l.provider_type,ubs.source_size
+FROM union_book_sources ubs
+JOIN libraries l ON l.id=ubs.source_library_id AND l.enabled=1
+WHERE ubs.union_book_id IN (?...)
+ORDER BY ubs.union_book_id ASC, ubs.priority ASC`, len(chunk)), args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var item UnionBookSource
+				if err := rows.Scan(
+					&item.UnionBookID, &item.Priority, &item.SourceBookID, &item.SourceLibraryID,
+					&item.SourceLibraryShortID, &item.SourceLibraryName, &item.ProviderType, &item.SourceSize,
+				); err != nil {
+					return err
+				}
+				item.ProviderType = (Library{ProviderType: item.ProviderType}).EffectiveProvider()
+				item.Active = len(out[item.UnionBookID]) == 0
+				out[item.UnionBookID] = append(out[item.UnionBookID], item)
+			}
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // UnionSeriesSourceDetails returns source annotations for the requested volumes.
 func (s *Store) UnionSeriesSourceDetails(
 	ctx context.Context,

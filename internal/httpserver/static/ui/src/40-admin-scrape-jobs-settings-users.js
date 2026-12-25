@@ -604,7 +604,7 @@
   }
 
   function renderLibrarySourceExportCardHTML(libs) {
-    const pLibs = (Array.isArray(libs) ? libs : []).filter((l) => l && l.providerType !== 'union');
+    const pLibs = (Array.isArray(libs) ? libs : []).filter((l) => Boolean(l && (typeof isPhysicalArchiveProvider === 'function' ? isPhysicalArchiveProvider(l.providerType) : (l.providerType !== 'union' && l.providerType !== 'remote_ma' && l.providerType !== 'suwayomi'))));
     const prevCover = document.getElementById('extmeta-libexp-cover-mode');
     const prevProg = document.getElementById('extmeta-libexp-progress');
     const prevPin = document.getElementById('extmeta-libexp-pin');

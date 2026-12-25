@@ -136,11 +136,12 @@ func New(
 				return false, err
 			}
 			started := time.Now()
+			physCtx := archive.WithPhysicalArchiveOnly(ctx)
 			var coverData []byte
-			page, err := archiveService.ReadPage(archive.WithoutComicInfoCaching(ctx), book, 1)
+			page, err := archiveService.ReadPage(archive.WithoutComicInfoCaching(physCtx), book, 1)
 			if err != nil {
 				if errors.Is(err, archive.ErrEPUBReflowUnsupported) {
-					coverData, err = archiveService.ReadEPUBCover(ctx, book)
+					coverData, err = archiveService.ReadEPUBCover(physCtx, book)
 					if err != nil {
 						return false, err
 					}

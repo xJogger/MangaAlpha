@@ -711,7 +711,7 @@ func (s *Service) enqueueSyncedWindowForDevice(userCtx context.Context, device d
 
 	maxBudget := s.Cache.MaxBytes() / 2
 	scope, _ := database.UserScopeFromContext(userCtx)
-	remoteLibCache := make(map[string]bool)
+	skipRemoteMount := s.speculativeSkipRemoteMountBookSet(userCtx, books)
 	selected := make([]database.Book, 0, AutoPreconvertWindowSize)
 	windowCount := 0
 	var totalBytes int64
@@ -720,7 +720,7 @@ func (s *Service) enqueueSyncedWindowForDevice(userCtx context.Context, device d
 		if !scope.DisplaysLibrary(b.LibraryID) {
 			continue
 		}
-		if archive.IsEPUB(b.Name) || s.isRemoteMountLibrary(userCtx, remoteLibCache, b.LibraryID) {
+		if archive.IsEPUB(b.Name) || skipRemoteMount[b.ID] {
 			continue
 		}
 		key := ComicCacheKey(b, device)
@@ -761,35 +761,90 @@ func (s *Service) EnqueueComics(ctx context.Context, deviceID string, books []da
 	return s.enqueueComics(ctx, device, books, explicit)
 }
 
-func (s *Service) isRemoteMountLibrary(ctx context.Context, cache map[string]bool, libraryID string) bool {
-	if s == nil || s.store == nil || libraryID == "" {
-		return false
+func (s *Service) speculativeSkipRemoteMountBookSet(ctx context.Context, books []database.Book) map[string]bool {
+	skip := make(map[string]bool)
+	if s == nil || s.store == nil || len(books) == 0 {
+		return skip
 	}
-	if cached, ok := cache[libraryID]; ok {
-		return cached
-	}
-	lib, err := s.store.LibraryBasic(ctx, libraryID)
-	isRemote := false
-	if err == nil {
+	libs := make(map[string]database.Library)
+	var mixedUnionBookIDs []string
+	for _, b := range books {
+		if b.LibraryID == "" {
+			continue
+		}
+		lib, seen := libs[b.LibraryID]
+		if !seen {
+			loaded, err := s.store.LibraryBasic(ctx, b.LibraryID)
+			if err != nil {
+				// Fail closed on library lookup error for speculative preconvert.
+				libs[b.LibraryID] = database.Library{ProviderType: database.ProviderRemoteMA}
+				skip[b.ID] = true
+				continue
+			}
+			lib = loaded
+			libs[b.LibraryID] = lib
+		}
 		if lib.IsRemoteMount() {
-			isRemote = true
-		} else if lib.EffectiveProvider() == database.ProviderUnion && len(lib.UnionLayers) > 0 {
-			isRemote = true
+			skip[b.ID] = true
+			continue
+		}
+		if lib.EffectiveProvider() == database.ProviderUnion {
+			hasPhysicalLayer := false
+			hasRemoteLayer := false
 			for _, layer := range lib.UnionLayers {
-				if database.IsPhysicalArchiveProvider((database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()) {
-					isRemote = false
-					break
+				lp := (database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()
+				if database.IsPhysicalArchiveProvider(lp) {
+					hasPhysicalLayer = true
 				}
+				if database.IsRemoteMountProvider(lp) {
+					hasRemoteLayer = true
+				}
+			}
+			if len(lib.UnionLayers) > 0 && !hasPhysicalLayer {
+				skip[b.ID] = true
+				continue
+			}
+			if hasRemoteLayer {
+				mixedUnionBookIDs = append(mixedUnionBookIDs, b.ID)
 			}
 		}
 	}
-	cache[libraryID] = isRemote
-	return isRemote
+	if len(mixedUnionBookIDs) == 0 {
+		return skip
+	}
+	byBook, err := s.store.UnionBookSourcesByIDs(ctx, mixedUnionBookIDs)
+	if err != nil {
+		for _, id := range mixedUnionBookIDs {
+			skip[id] = true
+		}
+		return skip
+	}
+	for _, id := range mixedUnionBookIDs {
+		srcs := byBook[id]
+		if len(srcs) == 0 || database.IsRemoteMountProvider(srcs[0].ProviderType) {
+			skip[id] = true
+			continue
+		}
+		hasPhysical := false
+		for _, src := range srcs {
+			if database.IsPhysicalArchiveProvider(src.ProviderType) {
+				hasPhysical = true
+				break
+			}
+		}
+		if !hasPhysical {
+			skip[id] = true
+		}
+	}
+	return skip
 }
 
 func (s *Service) enqueueComics(ctx context.Context, device database.KoboDevice, books []database.Book, explicit bool) (int, error) {
 	scope, _ := database.UserScopeFromContext(ctx)
-	remoteLibCache := make(map[string]bool)
+	var skipRemoteMount map[string]bool
+	if !explicit {
+		skipRemoteMount = s.speculativeSkipRemoteMountBookSet(ctx, books)
+	}
 	count := 0
 	for _, book := range books {
 		if err := ctx.Err(); err != nil {
@@ -802,8 +857,9 @@ func (s *Service) enqueueComics(ctx context.Context, device database.KoboDevice,
 		if archive.IsEPUB(book.Name) {
 			continue
 		}
-		// Never speculatively preconvert virtual remote mount books during background Kobo sync.
-		if !explicit && s.isRemoteMountLibrary(ctx, remoteLibCache, book.LibraryID) {
+		// Never speculatively preconvert virtual remote mount books (or mixed-union volumes whose
+		// winning enabled source is a remote mount / lacks physical replicas) during background Kobo sync.
+		if !explicit && skipRemoteMount[book.ID] {
 			continue
 		}
 		if explicit {

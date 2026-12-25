@@ -221,25 +221,58 @@ func TestAdminRemoteAccountCRUDAndProbes(t *testing.T) {
 		}
 	}
 
-	// 2. Mock independent upstream MangaAlpha server.
+	// 2. Mock independent upstream MangaAlpha server (instance-identity + authenticated /api/v1/series probe).
 	const upstreamUUID = "11111111-2222-4333-8444-555555555555"
+	const upstreamUUID2 = "99999999-8888-4777-8666-555555555555"
 	var gotAPIKey, gotChain string
+	var gotBasicUser, gotBasicPass string
+	var seriesAuthHits int
 	mockUpstreamMA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/instance-identity" {
+		switch r.URL.Path {
+		case "/api/v1/instance-identity":
+			gotAPIKey = r.Header.Get("X-API-Key")
+			gotChain = r.Header.Get(HeaderMAMountChain)
+			w.Header().Set(HeaderMAInstanceID, upstreamUUID)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"instanceId":    upstreamUUID,
+				"product":       "MangaAlpha",
+				"mountProtocol": 1,
+			})
+		case "/api/v1/series":
+			seriesAuthHits++
+			if k := r.Header.Get("X-API-Key"); k == "TOP_SECRET_MA_KEY" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"content":[]}`))
+				return
+			}
+			if u, p, ok := r.BasicAuth(); ok && u == "ma-basic-user" && p == "ma-basic-pass" {
+				gotBasicUser, gotBasicPass = u, p
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"content":[]}`))
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
 			http.NotFound(w, r)
-			return
 		}
-		gotAPIKey = r.Header.Get("X-API-Key")
-		gotChain = r.Header.Get(HeaderMAMountChain)
-		w.Header().Set(HeaderMAInstanceID, upstreamUUID)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"instanceId":    upstreamUUID,
-			"product":       "MangaAlpha",
-			"mountProtocol": 1,
-		})
 	}))
 	defer mockUpstreamMA.Close()
+
+	mockUpstreamMA2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/instance-identity" {
+			w.Header().Set(HeaderMAInstanceID, upstreamUUID2)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"instanceId":    upstreamUUID2,
+				"product":       "MangaAlpha",
+				"mountProtocol": 1,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockUpstreamMA2.Close()
 
 	// Mock Suwayomi server.
 	var suwayomiBasicUser, suwayomiBasicPass string
@@ -352,12 +385,107 @@ func TestAdminRemoteAccountCRUDAndProbes(t *testing.T) {
 		t.Fatalf("upstream MA test expected 200, got %d %s", okTestRec.Code, okTestRec.Body.String())
 	}
 	okBody := decodeJSONMap(t, okTestRec)
-	if okBody["instanceId"] != upstreamUUID || gotAPIKey != "TOP_SECRET_MA_KEY" || gotChain != localID {
-		t.Fatalf("unexpected upstream MA probe result=%+v key=%q chain=%q local=%q", okBody, gotAPIKey, gotChain, localID)
+	if okBody["instanceId"] != upstreamUUID || gotAPIKey != "TOP_SECRET_MA_KEY" || gotChain != localID || seriesAuthHits == 0 {
+		t.Fatalf("unexpected upstream MA probe result=%+v key=%q chain=%q local=%q seriesAuthHits=%d",
+			okBody, gotAPIKey, gotChain, localID, seriesAuthHits)
 	}
 	reloadedMA, err := store.RemoteAccount(ctx, createdMA.ID)
 	if err != nil || reloadedMA.RemoteInstanceID != upstreamUUID {
 		t.Fatalf("expected remote_instance_id persisted=%q, got (%q, %v)", upstreamUUID, reloadedMA.RemoteInstanceID, err)
+	}
+
+	// 7b. [P2-B2] Invalid API key against upstream MA MUST fail 502 REMOTE_TEST_FAILED (not falsely succeed on public identity)!
+	badAuthTest := doRemoteMountAdminReq(srv, cookies, http.MethodPost, "/admin/api/remote-accounts/test", map[string]any{
+		"kind":     "mangaalpha",
+		"baseUrl":  mockUpstreamMA.URL,
+		"authMode": "api_key",
+		"secret":   "WRONG_KEY",
+	})
+	if badAuthTest.Code != http.StatusBadGateway || errorCode(t, badAuthTest) != "REMOTE_TEST_FAILED" {
+		t.Fatalf("upstream MA bad api_key expected 502 REMOTE_TEST_FAILED, got %d %s", badAuthTest.Code, badAuthTest.Body.String())
+	}
+	// authMode == "none" skips /api/v1/series auth probe and succeeds on /api/v1/instance-identity alone.
+	prevHits := seriesAuthHits
+	noneAuthTest := doRemoteMountAdminReq(srv, cookies, http.MethodPost, "/admin/api/remote-accounts/test", map[string]any{
+		"kind":     "mangaalpha",
+		"baseUrl":  mockUpstreamMA.URL,
+		"authMode": "none",
+	})
+	if noneAuthTest.Code != http.StatusOK || seriesAuthHits != prevHits {
+		t.Fatalf("upstream MA authMode=none expected 200 without /series probe: status=%d hits=%d->%d body=%s",
+			noneAuthTest.Code, prevHits, seriesAuthHits, noneAuthTest.Body.String())
+	}
+
+	// 7c. [P2-B2] kind=mangaalpha MUST reject authMode=simple_login on create, update, and test!
+	for _, tc := range []struct {
+		name, method, path string
+		body               map[string]any
+	}{
+		{"create", http.MethodPost, "/admin/api/remote-accounts", map[string]any{"name": "BadAuth", "kind": "mangaalpha", "baseUrl": mockUpstreamMA.URL, "authMode": "simple_login"}},
+		{"update", http.MethodPut, "/admin/api/remote-accounts/" + createdMA.ID, map[string]any{"name": "BadAuth", "kind": "mangaalpha", "baseUrl": mockUpstreamMA.URL, "authMode": "simple_login"}},
+		{"test", http.MethodPost, "/admin/api/remote-accounts/test", map[string]any{"kind": "mangaalpha", "baseUrl": mockUpstreamMA.URL, "authMode": "simple_login"}},
+	} {
+		rec := doRemoteMountAdminReq(srv, cookies, tc.method, tc.path, tc.body)
+		if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "INVALID_REMOTE_ACCOUNT" {
+			t.Fatalf("mangaalpha simple_login %s expected 400 INVALID_REMOTE_ACCOUNT, got %d %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 7d. [P2-B2] testRemoteAccount username fallback is symmetric with secret on sameRemoteOrigin!
+	basicCreate := doRemoteMountAdminReq(srv, cookies, http.MethodPost, "/admin/api/remote-accounts", map[string]any{
+		"name": "MA Basic", "kind": "mangaalpha", "baseUrl": mockUpstreamMA.URL,
+		"authMode": "basic", "username": "ma-basic-user", "secret": "ma-basic-pass",
+	})
+	if basicCreate.Code != http.StatusCreated {
+		t.Fatalf("create basic MA status=%d body=%s", basicCreate.Code, basicCreate.Body.String())
+	}
+	var basicMA database.RemoteAccount
+	_ = json.Unmarshal(basicCreate.Body.Bytes(), &basicMA)
+	gotBasicUser, gotBasicPass = "", ""
+	sameOriginFallback := doRemoteMountAdminReq(srv, cookies, http.MethodPost, "/admin/api/remote-accounts/test", map[string]any{
+		"id": basicMA.ID, "kind": "mangaalpha", "baseUrl": mockUpstreamMA.URL + "/", "authMode": "basic", "username": "", "secret": "",
+	})
+	if sameOriginFallback.Code != http.StatusOK || gotBasicUser != "ma-basic-user" || gotBasicPass != "ma-basic-pass" {
+		t.Fatalf("same-origin username+secret fallback failed: status=%d user=%q pass=%q body=%s",
+			sameOriginFallback.Code, gotBasicUser, gotBasicPass, sameOriginFallback.Body.String())
+	}
+	// Clean up basicMA.
+	_ = doRemoteMountAdminReq(srv, cookies, http.MethodDelete, "/admin/api/remote-accounts/"+basicMA.ID, nil)
+
+	// 7e. [P1-4] Changing baseUrl in updateRemoteAccount MUST clear stale remoteInstanceId (even if old ID is resubmitted),
+	//     and accept a fresh distinct remoteInstanceId if probed against the new origin!
+	staleUpd := doRemoteMountAdminReq(srv, cookies, http.MethodPut, "/admin/api/remote-accounts/"+createdMA.ID, map[string]any{
+		"name":             "Switched Origin Stale ID",
+		"kind":             "mangaalpha",
+		"baseUrl":          mockUpstreamMA2.URL,
+		"authMode":         "api_key",
+		"secret":           "TOP_SECRET_MA_KEY",
+		"remoteInstanceId": upstreamUUID, // stale old server UUID!
+	})
+	if staleUpd.Code != http.StatusOK {
+		t.Fatalf("update baseUrl with stale remoteInstanceId status=%d body=%s", staleUpd.Code, staleUpd.Body.String())
+	}
+	var afterStale database.RemoteAccount
+	_ = json.Unmarshal(staleUpd.Body.Bytes(), &afterStale)
+	if afterStale.RemoteInstanceID != "" {
+		t.Fatalf("expected stale remoteInstanceId cleared on baseUrl change, got %q", afterStale.RemoteInstanceID)
+	}
+	// Restore original baseUrl with fresh distinct UUID.
+	freshUpd := doRemoteMountAdminReq(srv, cookies, http.MethodPut, "/admin/api/remote-accounts/"+createdMA.ID, map[string]any{
+		"name":             "Upstream MA Restored",
+		"kind":             "mangaalpha",
+		"baseUrl":          mockUpstreamMA.URL,
+		"authMode":         "api_key",
+		"secret":           "TOP_SECRET_MA_KEY",
+		"remoteInstanceId": upstreamUUID,
+	})
+	if freshUpd.Code != http.StatusOK {
+		t.Fatalf("restore original baseUrl status=%d body=%s", freshUpd.Code, freshUpd.Body.String())
+	}
+	var afterFresh database.RemoteAccount
+	_ = json.Unmarshal(freshUpd.Body.Bytes(), &afterFresh)
+	if afterFresh.RemoteInstanceID != upstreamUUID {
+		t.Fatalf("expected fresh remoteInstanceId=%q preserved, got %q", upstreamUUID, afterFresh.RemoteInstanceID)
 	}
 
 	// 8. Test Suwayomi probe (success + 401 failure).
@@ -593,6 +721,128 @@ VALUES('bk-rma','bk-rma','ser-rma',?,'rma:b1','rma:s1','','Vol01.epub',0,1,'comi
 		t.Fatalf("OPDS for local EPUB must retain acquisition link: status=%d body=%s", opdsLoc.Code, opdsLoc.Body.String())
 	}
 
+	// 3b. [P2-B3] seriesRichDetail and bookRichDetail include remoteAccountName and suppress fileDownloadUrl for virtual books!
+	serDetRec := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/admin/api/series/ser-rma/detail", nil)
+	if serDetRec.Code != http.StatusOK {
+		t.Fatalf("seriesRichDetail(ser-rma) status=%d body=%s", serDetRec.Code, serDetRec.Body.String())
+	}
+	serDet := decodeJSONMap(t, serDetRec)
+	serLib, _ := serDet["library"].(map[string]any)
+	if serLib["remoteAccountName"] != "MA Upstream" {
+		t.Fatalf("seriesRichDetail library.remoteAccountName = %v, want MA Upstream", serLib["remoteAccountName"])
+	}
+	if booksAny, ok := serDet["books"].([]any); !ok || len(booksAny) != 1 {
+		t.Fatalf("seriesRichDetail books unexpected: %+v", serDet["books"])
+	} else if b0, _ := booksAny[0].(map[string]any); b0["fileDownloadUrl"] != "" {
+		t.Fatalf("seriesRichDetail virtual EPUB book fileDownloadUrl = %q, want empty", b0["fileDownloadUrl"])
+	}
+
+	bkDetRec := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/admin/api/books/bk-rma/detail", nil)
+	if bkDetRec.Code != http.StatusOK {
+		t.Fatalf("bookRichDetail(bk-rma) status=%d body=%s", bkDetRec.Code, bkDetRec.Body.String())
+	}
+	bkDet := decodeJSONMap(t, bkDetRec)
+	if bkDet["remoteAccountName"] != "MA Upstream" {
+		t.Fatalf("bookRichDetail remoteAccountName = %v, want MA Upstream", bkDet["remoteAccountName"])
+	}
+	if bkDet["fileDownloadUrl"] != "" {
+		t.Fatalf("bookRichDetail virtual EPUB fileDownloadUrl = %q, want empty", bkDet["fileDownloadUrl"])
+	}
+	if embBook, _ := bkDet["book"].(map[string]any); embBook["fileDownloadUrl"] != "" {
+		t.Fatalf("bookRichDetail embedded book.fileDownloadUrl = %q, want empty", embBook["fileDownloadUrl"])
+	}
+
+	// 3c. [P1-3] Mixed Union library [remote_ma (#1), local (#2)]:
+	//     - VirtualOnly.epub (only in remote_ma) hides OPDS acquisition, clears fileDownloadUrl, and rejects /file with 400
+	//     - Both.epub (remote_ma + local) retains OPDS acquisition and fileDownloadUrl!
+	_, err = store.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('ser-rma-u','ser-rma-u',?,'rma:su','SharedSeries','Remote MA Lib/SharedSeries',2,?,?,'s'),
+      ('ser-loc-u','ser-loc-u','lib-phys-opds','loc:su','SharedSeries','Local Shelf/SharedSeries',1,?,?,'s')`,
+		maLib.ID, now, now, now, now)
+	if err != nil {
+		t.Fatalf("insert mixed union series: %v", err)
+	}
+	_, err = store.DB().ExecContext(ctx, `
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,epub_layout,created_at,updated_at,seen_scan_id)
+VALUES('bk-rma-u1','bk-rma-u1','ser-rma-u',?,'rma:u1','rma:su','','VirtualOnly.epub',0,1,'comic',?,?,'s'),
+      ('bk-rma-u2','bk-rma-u2','ser-rma-u',?,'rma:u2','rma:su','','Both.epub',0,2,'comic',?,?,'s'),
+      ('bk-loc-u2','bk-loc-u2','ser-loc-u','lib-phys-opds','/SharedSeries/Both.epub','loc:su','','Both.epub',4096,2,'comic',?,?,'s')`,
+		maLib.ID, now, now, maLib.ID, now, now, now, now)
+	if err != nil {
+		t.Fatalf("insert mixed union books: %v", err)
+	}
+	mixedUnion, _, err := store.CreateUnionLibrary(ctx, "Mixed OPDS Union", true, []string{maLib.ID, localLib.ID})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary(mixed OPDS): %v", err)
+	}
+	mixedSeriesList, _, err := store.SeriesPage(ctx, database.SeriesQuery{LibraryIDs: []string{mixedUnion.ID}, Unpaged: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sharedSeries database.Series
+	for _, sr := range mixedSeriesList {
+		if sr.Name == "SharedSeries" {
+			sharedSeries = sr
+			break
+		}
+	}
+	if sharedSeries.ID == "" {
+		t.Fatalf("SharedSeries not materialized in mixed union: %+v", mixedSeriesList)
+	}
+	mixedBooks, _, err := store.BooksPage(ctx, database.BookQuery{SeriesID: sharedSeries.ID, Unpaged: true})
+	if err != nil || len(mixedBooks) != 2 {
+		t.Fatalf("mixed union books = %+v err=%v", mixedBooks, err)
+	}
+	var virtUnionBook, bothUnionBook database.Book
+	for _, b := range mixedBooks {
+		if err := store.RecordArchiveIndexBuild(ctx, b.ID, archive.BookVersion(b), `[]`, 10, time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		if b.Name == "VirtualOnly.epub" {
+			virtUnionBook = b
+		} else if b.Name == "Both.epub" {
+			bothUnionBook = b
+		}
+	}
+
+	opdsMixed := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/opds/v1.2/series/"+sharedSeries.PublicID(), nil)
+	if opdsMixed.Code != http.StatusOK {
+		t.Fatalf("OPDS mixed union series status=%d body=%s", opdsMixed.Code, opdsMixed.Body.String())
+	}
+	opdsMixedBody := opdsMixed.Body.String()
+	if strings.Contains(opdsMixedBody, "/api/v1/books/"+virtUnionBook.PublicID()+"/file") {
+		t.Fatalf("OPDS mixed union must hide acquisition link for virtual-only book %s: %s", virtUnionBook.PublicID(), opdsMixedBody)
+	}
+	if !strings.Contains(opdsMixedBody, "/api/v1/books/"+bothUnionBook.PublicID()+"/file") {
+		t.Fatalf("OPDS mixed union must retain acquisition link for physical-backed book %s: %s", bothUnionBook.PublicID(), opdsMixedBody)
+	}
+	if !strings.Contains(opdsMixedBody, "/opds/v1.2/books/"+virtUnionBook.PublicID()+"/pages/{pageNumber}") {
+		t.Fatalf("OPDS mixed union must retain PSE stream for virtual-only book %s: %s", virtUnionBook.PublicID(), opdsMixedBody)
+	}
+
+	// Single-book OPDS & /file & bookRichDetail on virtual-only union book
+	virtFileRec := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/api/v1/books/"+virtUnionBook.PublicID()+"/file", nil)
+	if virtFileRec.Code != http.StatusBadRequest || errorCode(t, virtFileRec) != "VIRTUAL_BOOK_NO_ARCHIVE_FILE" {
+		t.Fatalf("GET /file on virtual-only union book = %d %s, want 400 VIRTUAL_BOOK_NO_ARCHIVE_FILE", virtFileRec.Code, virtFileRec.Body.String())
+	}
+	virtDetRec := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/admin/api/books/"+virtUnionBook.PublicID()+"/detail", nil)
+	if virtDetRec.Code != http.StatusOK {
+		t.Fatalf("bookRichDetail(virtual-only union) status=%d body=%s", virtDetRec.Code, virtDetRec.Body.String())
+	}
+	virtDet := decodeJSONMap(t, virtDetRec)
+	if virtDet["fileDownloadUrl"] != "" {
+		t.Fatalf("bookRichDetail virtual-only union book fileDownloadUrl = %q, want empty", virtDet["fileDownloadUrl"])
+	}
+	bothDetRec := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/admin/api/books/"+bothUnionBook.PublicID()+"/detail", nil)
+	if bothDetRec.Code != http.StatusOK {
+		t.Fatalf("bookRichDetail(both union) status=%d body=%s", bothDetRec.Code, bothDetRec.Body.String())
+	}
+	bothDet := decodeJSONMap(t, bothDetRec)
+	if bothDet["fileDownloadUrl"] != "/api/v1/books/"+bothUnionBook.PublicID()+"/file" {
+		t.Fatalf("bookRichDetail physical-backed union book fileDownloadUrl = %q, want /api/v1/books/%s/file", bothDet["fileDownloadUrl"], bothUnionBook.PublicID())
+	}
+
 	// 4. libraryStorageCaps skips remote mount cover extraction.
 	if hasL, hasR := libraryStorageCaps(maLib); hasL || hasR {
 		t.Fatalf("libraryStorageCaps(remote_ma) = (%v, %v), want (false, false)", hasL, hasR)
@@ -712,5 +962,69 @@ func TestUserMountableLibraryIDsAPI(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("created user %s not found in GET /admin/api/users", created.ID)
+	}
+}
+
+func TestUpdateCredentialsReturnsPublicMountableLibraryIDs(t *testing.T) {
+	srv, store, cookies := newRemoteMountTestServer(t, true)
+	ctx := t.Context()
+
+	libA := database.Library{
+		ID: "lib_legacy_cred_a", ShortID: "000000000009A", Name: "Cred Phys A",
+		ProviderType: database.ProviderLocal, RootCID: "local:" + t.TempDir(), RootPath: t.TempDir(), Enabled: true,
+	}
+	if err := store.UpsertLibrary(ctx, libA); err != nil {
+		t.Fatalf("UpsertLibrary: %v", err)
+	}
+
+	createRec := doRemoteMountAdminReq(srv, cookies, http.MethodPost, "/admin/api/users", map[string]any{
+		"username":            "creduser",
+		"password":            "OldCredPass123!",
+		"allLibraries":        false,
+		"allowedLibraryIds":   []string{libA.ShortID},
+		"mountableLibraryIds": []string{libA.ShortID},
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create user status=%d body=%s", createRec.Code, createRec.Body.String())
+	}
+	var created database.User
+	_ = json.Unmarshal(createRec.Body.Bytes(), &created)
+
+	// Log in as creduser and call PUT /admin/api/auth/credentials.
+	loginReq := httptest.NewRequest(http.MethodPost, "/admin/api/auth/login", strings.NewReader(`{"username":"creduser","password":"OldCredPass123!"}`))
+	loginReq.Host = "example.test"
+	loginReq.Header.Set("Origin", "http://example.test")
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("creduser login status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+
+	credReq := httptest.NewRequest(http.MethodPut, "/admin/api/auth/credentials", strings.NewReader(`{"currentPassword":"OldCredPass123!","newPassword":"NewCredPass456!"}`))
+	credReq.Host = "example.test"
+	credReq.Header.Set("Origin", "http://example.test")
+	credReq.Header.Set("Content-Type", "application/json")
+	credReq.Header.Set("X-FK115-User-Id", created.ID)
+	for _, c := range loginRec.Result().Cookies() {
+		credReq.AddCookie(c)
+	}
+	credRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(credRec, credReq)
+	if credRec.Code != http.StatusOK {
+		t.Fatalf("PUT /admin/api/auth/credentials status=%d body=%s", credRec.Code, credRec.Body.String())
+	}
+	var updated database.User
+	if err := json.Unmarshal(credRec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode updated credentials user: %v", err)
+	}
+	if !slices.Equal(updated.AllowedLibraryIDs, []string{libA.ShortID}) {
+		t.Fatalf("allowedLibraryIds = %v, want public [%s]", updated.AllowedLibraryIDs, libA.ShortID)
+	}
+	if !slices.Equal(updated.MountableLibraryIDs, []string{libA.ShortID}) {
+		t.Fatalf("mountableLibraryIds = %v, want public [%s]", updated.MountableLibraryIDs, libA.ShortID)
+	}
+	if strings.Contains(credRec.Body.String(), libA.ID) {
+		t.Fatalf("PUT /admin/api/auth/credentials leaked internal library ID %q: %s", libA.ID, credRec.Body.String())
 	}
 }

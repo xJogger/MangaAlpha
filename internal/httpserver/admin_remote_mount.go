@@ -158,7 +158,14 @@ func resolveRemoteAuthMode(kind, raw string) (string, bool) {
 	if strings.TrimSpace(raw) == "" && kind == database.RemoteAccountKindSuwayomi {
 		return database.RemoteAuthModeNone, true
 	}
-	return database.NormalizeRemoteAuthMode(raw)
+	mode, ok := database.NormalizeRemoteAuthMode(raw)
+	if !ok {
+		return "", false
+	}
+	if kind == database.RemoteAccountKindMangaAlpha && mode == database.RemoteAuthModeSimpleLogin {
+		return "", false
+	}
+	return mode, true
 }
 
 func applyRemoteAccountAuth(req *http.Request, authMode, username, secret string) {
@@ -234,6 +241,9 @@ func (s *Server) createRemoteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	remoteInstID := strings.TrimSpace(req.RemoteInstanceID)
+	if kind != database.RemoteAccountKindMangaAlpha {
+		remoteInstID = ""
+	}
 	if remoteInstID != "" {
 		localID, idErr := s.store.InstanceIdentityID(r.Context())
 		if idErr != nil {
@@ -318,7 +328,13 @@ func (s *Server) updateRemoteAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_ACCOUNT", err.Error())
 		return
 	}
+	urlChanged := !sameRemoteOrigin(cleanURL, existing.BaseURL) || cleanURL != existing.BaseURL
 	remoteInstID := strings.TrimSpace(req.RemoteInstanceID)
+	if kind != database.RemoteAccountKindMangaAlpha {
+		remoteInstID = ""
+	} else if urlChanged && (remoteInstID == "" || strings.EqualFold(remoteInstID, existing.RemoteInstanceID)) {
+		remoteInstID = ""
+	}
 	if remoteInstID != "" {
 		localID, idErr := s.store.InstanceIdentityID(r.Context())
 		if idErr != nil {
@@ -463,7 +479,7 @@ func (s *Server) testRemoteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	username := strings.TrimSpace(req.Username)
-	if username == "" && hasExisting && strings.TrimSpace(req.BaseURL) == "" {
+	if username == "" && hasExisting && existing.Username != "" && sameRemoteOrigin(cleanURL, existing.BaseURL) {
 		username = existing.Username
 	}
 	secret := req.Secret
@@ -559,6 +575,45 @@ func (s *Server) probeRemoteMangaAlpha(
 		return
 	}
 
+	if authMode != database.RemoteAuthModeNone {
+		authReq, err := http.NewRequestWithContext(testCtx, http.MethodGet, cleanURL+"/api/v1/series?size=1", nil)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_REMOTE_ACCOUNT", diagnostics.SanitizeText(err.Error()))
+			return
+		}
+		authReq.Header.Set("Accept", "application/json")
+		authReq.Header.Set(HeaderMAMountChain, localID)
+		applyRemoteAccountAuth(authReq, authMode, username, secret)
+
+		authResp, err := client.Do(authReq)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "REMOTE_TEST_FAILED", "验证上游 MangaAlpha 凭据失败："+diagnostics.SanitizeText(err.Error()))
+			return
+		}
+		authBody, _ := io.ReadAll(io.LimitReader(authResp.Body, remoteMountTestMaxBodyBytes))
+		_ = authResp.Body.Close()
+
+		if authResp.StatusCode == http.StatusUnauthorized || authResp.StatusCode == http.StatusForbidden {
+			writeError(w, http.StatusBadGateway, "REMOTE_TEST_FAILED", fmt.Sprintf("上游 MangaAlpha 凭据鉴权失败（HTTP %d），请检查认证方式与凭据。", authResp.StatusCode))
+			return
+		}
+		if authResp.StatusCode == http.StatusBadRequest {
+			var authErrPayload struct {
+				Code  string `json:"code"`
+				Error string `json:"error"`
+			}
+			_ = json.Unmarshal(authBody, &authErrPayload)
+			if authErrPayload.Code == "REMOTE_MOUNT_CYCLE_DETECTED" || authErrPayload.Error == "REMOTE_MOUNT_CYCLE_DETECTED" {
+				writeError(w, http.StatusBadRequest, "REMOTE_MOUNT_CYCLE_DETECTED", "上游检测到远端套娃挂载环路或超过最大跳数限制。")
+				return
+			}
+		}
+		if authResp.StatusCode < 200 || authResp.StatusCode >= 300 {
+			writeError(w, http.StatusBadGateway, "REMOTE_TEST_FAILED", fmt.Sprintf("上游 MangaAlpha 鉴权探测返回 HTTP %d。", authResp.StatusCode))
+			return
+		}
+	}
+
 	if hasExisting && existing.ID != "" && sameRemoteOrigin(cleanURL, existing.BaseURL) && existing.Kind == database.RemoteAccountKindMangaAlpha {
 		_ = s.store.UpdateRemoteAccountInstanceID(r.Context(), existing.ID, upstreamInstanceID)
 	}
@@ -642,27 +697,88 @@ func isLibraryVirtualRemoteOnly(lib database.Library) bool {
 	return false
 }
 
+func libraryHasRemoteMountLayer(lib database.Library) bool {
+	for _, layer := range lib.UnionLayers {
+		if database.IsRemoteMountProvider((database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()) {
+			return true
+		}
+	}
+	return false
+}
+
+func unionBookHasPhysicalSource(srcs []database.UnionBookSource) bool {
+	for _, src := range srcs {
+		if database.IsPhysicalArchiveProvider(src.ProviderType) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isBookVirtualRemoteWithLibrary(ctx context.Context, book database.Book, lib database.Library) bool {
+	if isLibraryVirtualRemoteOnly(lib) {
+		return true
+	}
+	if lib.EffectiveProvider() != database.ProviderUnion || !libraryHasRemoteMountLayer(lib) {
+		return false
+	}
+	byBook, err := s.store.UnionBookSourcesByIDs(ctx, []string{book.ID})
+	if err != nil {
+		return false
+	}
+	return !unionBookHasPhysicalSource(byBook[book.ID])
+}
+
 func (s *Server) isBookVirtualRemote(ctx context.Context, book database.Book) bool {
 	lib, err := s.store.LibraryBasic(ctx, book.LibraryID)
 	if err != nil {
 		return false
 	}
-	return isLibraryVirtualRemoteOnly(lib)
+	return s.isBookVirtualRemoteWithLibrary(ctx, book, lib)
 }
 
-func (s *Server) virtualRemoteLibrarySet(ctx context.Context, books []database.Book) map[string]bool {
+func (s *Server) virtualRemoteBookSet(ctx context.Context, books []database.Book) map[string]bool {
 	out := make(map[string]bool)
-	seen := make(map[string]struct{})
+	if len(books) == 0 {
+		return out
+	}
+	libs := make(map[string]database.Library)
+	var mixedUnionBookIDs []string
 	for _, b := range books {
 		if b.LibraryID == "" {
 			continue
 		}
-		if _, ok := seen[b.LibraryID]; ok {
+		lib, seen := libs[b.LibraryID]
+		if !seen {
+			loaded, err := s.store.LibraryBasic(ctx, b.LibraryID)
+			if err != nil {
+				libs[b.LibraryID] = database.Library{}
+				continue
+			}
+			lib = loaded
+			libs[b.LibraryID] = lib
+		}
+		if lib.ID == "" {
 			continue
 		}
-		seen[b.LibraryID] = struct{}{}
-		if lib, err := s.store.LibraryBasic(ctx, b.LibraryID); err == nil && isLibraryVirtualRemoteOnly(lib) {
-			out[b.LibraryID] = true
+		if isLibraryVirtualRemoteOnly(lib) {
+			out[b.ID] = true
+			continue
+		}
+		if lib.EffectiveProvider() == database.ProviderUnion && libraryHasRemoteMountLayer(lib) {
+			mixedUnionBookIDs = append(mixedUnionBookIDs, b.ID)
+		}
+	}
+	if len(mixedUnionBookIDs) == 0 {
+		return out
+	}
+	byBook, err := s.store.UnionBookSourcesByIDs(ctx, mixedUnionBookIDs)
+	if err != nil {
+		return out
+	}
+	for _, id := range mixedUnionBookIDs {
+		if !unionBookHasPhysicalSource(byBook[id]) {
+			out[id] = true
 		}
 	}
 	return out

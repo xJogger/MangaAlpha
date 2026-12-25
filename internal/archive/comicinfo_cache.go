@@ -195,6 +195,8 @@ func (s *Service) queueComicInfo(ctx context.Context, book, logical database.Boo
 		hint.status = ComicInfoSkippedEncrypted
 	case isEPUB && errors.Is(readErr, ErrEPUBReflowUnsupported):
 		// Still backfill OPF metadata collected during the first open of a reflow EPUB.
+	case errors.Is(readErr, ErrVirtualRemoteBook):
+		return
 	case readErr != nil:
 		return
 	}
@@ -226,8 +228,11 @@ func (s *Service) ExtractBookComicInfo(ctx context.Context, book database.Book) 
 
 // ExtractBookComicInfoWithOptions also reports whether metadata was newly parsed.
 func (s *Service) ExtractBookComicInfoWithOptions(ctx context.Context, book database.Book, force bool) (string, bool, error) {
-	ctx = withLogicalBookContext(ctx, book)
+	ctx = WithPhysicalArchiveOnly(withLogicalBookContext(ctx, book))
 	candidates, _, err := s.resolveCandidates(ctx, book)
+	if errors.Is(err, ErrVirtualRemoteBook) {
+		return ComicInfoSkippedUnsupported, false, nil
+	}
 	if err != nil {
 		return "", false, err
 	}
@@ -236,6 +241,9 @@ func (s *Service) ExtractBookComicInfoWithOptions(ctx context.Context, book data
 			continue
 		}
 		status, changed, err := s.extractPhysicalComicInfo(ctx, comicInfoJob{book: physical, logical: book}, force)
+		if errors.Is(err, ErrVirtualRemoteBook) {
+			return ComicInfoSkippedUnsupported, false, nil
+		}
 		if i == len(candidates)-1 || !shouldFallbackReplica(err) {
 			return status, changed, err
 		}
@@ -320,6 +328,8 @@ func (s *Service) extractPhysicalComicInfo(ctx context.Context, job comicInfoJob
 			switch {
 			case errors.Is(epErr, ErrEPUBDRMUnsupported):
 				status = ComicInfoSkippedEncrypted
+			case errors.Is(epErr, ErrVirtualRemoteBook):
+				return ComicInfoSkippedUnsupported, false, nil
 			case epErr != nil:
 				return "", false, epErr
 			case !parsed.hasAny():
@@ -341,6 +351,8 @@ func (s *Service) extractPhysicalComicInfo(ctx context.Context, job comicInfoJob
 				status = ComicInfoSkippedSolid
 			case isArchivePasswordError(err):
 				status = ComicInfoSkippedEncrypted
+			case errors.Is(err, ErrVirtualRemoteBook):
+				return ComicInfoSkippedUnsupported, false, nil
 			case errors.Is(err, ErrUnsupportedArchive), errors.Is(err, ErrMultiVolumeRAR):
 				status = ComicInfoSkippedUnsupported
 			case err != nil:

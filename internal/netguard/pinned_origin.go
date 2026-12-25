@@ -294,6 +294,12 @@ func buildPinnedTransport(
 	return base
 }
 
+type approvedOffOriginRedirectKey struct{}
+
+func isApprovedOffOriginRedirect(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(approvedOffOriginRedirectKey{}) == true
+}
+
 type pinnedOriginRoundTripper struct {
 	baseOrigin                    normalizedOrigin
 	originTransport               *http.Transport
@@ -330,11 +336,16 @@ func (p *pinnedOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 		}
 		return p.originTransport.RoundTrip(req)
 	}
-	if !p.allowCrossOriginMediaRedirect {
+	if !p.allowCrossOriginMediaRedirect || !isApprovedOffOriginRedirect(req.Context()) {
 		return nil, fmt.Errorf("%w: target %s does not match pinned origin %s", ErrCrossOriginRedirectBlocked, formatURLOrigin(req.URL), p.baseOrigin.String())
 	}
 	if err := validatePinnedTargetURL(req.URL, false, p.allowLoopbackForTest); err != nil {
 		return nil, err
+	}
+	if hasSensitiveRedirectHeader(req.Header) {
+		cloned := req.Clone(req.Context())
+		stripSensitiveRedirectHeaders(cloned.Header)
+		req = cloned
 	}
 	return p.offOriginTransport.RoundTrip(req)
 }
@@ -362,6 +373,9 @@ func (p *pinnedOriginRoundTripper) checkRedirect(req *http.Request, via []*http.
 	if req.URL.User != nil {
 		return fmt.Errorf("%w: embedded credentials are not allowed", ErrSSRFBlocked)
 	}
+	if len(via) == 0 || via[0] == nil || !p.isBaseOrigin(via[0].URL) {
+		return fmt.Errorf("%w: redirect chain did not originate from pinned origin %s", ErrCrossOriginRedirectBlocked, p.baseOrigin.String())
+	}
 
 	targetIsOrigin := p.isBaseOrigin(req.URL)
 	hadLeftOrigin := false
@@ -380,10 +394,30 @@ func (p *pinnedOriginRoundTripper) checkRedirect(req *http.Request, via []*http.
 		if hadLeftOrigin && targetIsOrigin {
 			return fmt.Errorf("%w: redirect back to pinned origin after leaving origin is blocked", ErrSSRFBlocked)
 		}
-		return validatePinnedTargetURL(req.URL, false, p.allowLoopbackForTest)
+		if err := validatePinnedTargetURL(req.URL, false, p.allowLoopbackForTest); err != nil {
+			return err
+		}
+		*req = *req.WithContext(context.WithValue(req.Context(), approvedOffOriginRedirectKey{}, true))
+		return nil
 	}
 
 	return validatePinnedTargetURL(req.URL, p.allowPrivateLAN, p.effectiveLoopback())
+}
+
+func isSensitiveRedirectHeaderName(k string) bool {
+	return strings.EqualFold(k, "Authorization") ||
+		strings.EqualFold(k, "X-API-Key") ||
+		strings.EqualFold(k, "Cookie") ||
+		strings.EqualFold(k, "Proxy-Authorization")
+}
+
+func hasSensitiveRedirectHeader(h http.Header) bool {
+	for k := range h {
+		if isSensitiveRedirectHeaderName(k) {
+			return true
+		}
+	}
+	return false
 }
 
 func stripSensitiveRedirectHeaders(h http.Header) {
@@ -395,10 +429,7 @@ func stripSensitiveRedirectHeaders(h http.Header) {
 	h.Del("Cookie")
 	h.Del("Proxy-Authorization")
 	for k := range h {
-		if strings.EqualFold(k, "Authorization") ||
-			strings.EqualFold(k, "X-API-Key") ||
-			strings.EqualFold(k, "Cookie") ||
-			strings.EqualFold(k, "Proxy-Authorization") {
+		if isSensitiveRedirectHeaderName(k) {
 			delete(h, k)
 		}
 	}

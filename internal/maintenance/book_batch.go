@@ -67,14 +67,63 @@ func (m *Manager) Enqueue(ctx context.Context, operation, targetType, targetID s
 	return m.StartJob(ctx, operation, targetType, targetID, options)
 }
 
-// batchLibrary rejects disabled libraries and physical union member libraries
-// (UnionParentID != "") so batch jobs never expose or mutate hidden union sources directly. INVARIANT(§4.1)
+// batchLibrary rejects disabled libraries, virtual remote mount libraries, and
+// physical union member libraries (UnionParentID != "") so batch jobs never expose
+// hidden union sources or unpack remote mounts. INVARIANT(§4.1)
 func (m *Manager) batchLibrary(ctx context.Context, id string) (database.Library, error) {
 	library, err := m.store.LibraryBasic(ctx, id)
-	if err == nil && (!library.Enabled || library.UnionParentID != "") {
+	if err == nil && (!library.Enabled || library.UnionParentID != "" || isLibraryVirtualRemoteOnly(library)) {
 		return database.Library{}, sql.ErrNoRows
 	}
 	return library, err
+}
+
+func isLibraryVirtualRemoteOnly(lib database.Library) bool {
+	if lib.IsRemoteMount() {
+		return true
+	}
+	if lib.EffectiveProvider() == database.ProviderUnion && len(lib.UnionLayers) > 0 {
+		for _, layer := range lib.UnionLayers {
+			lp := (database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()
+			if database.IsPhysicalArchiveProvider(lp) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func libraryHasRemoteMountLayer(lib database.Library) bool {
+	for _, layer := range lib.UnionLayers {
+		if database.IsRemoteMountProvider((database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) isVirtualRemoteBook(ctx context.Context, book database.Book) (bool, error) {
+	lib, err := m.store.LibraryBasic(ctx, book.LibraryID)
+	if err != nil {
+		return false, err
+	}
+	if isLibraryVirtualRemoteOnly(lib) {
+		return true, nil
+	}
+	if lib.EffectiveProvider() != database.ProviderUnion || !libraryHasRemoteMountLayer(lib) {
+		return false, nil
+	}
+	byBook, err := m.store.UnionBookSourcesByIDs(ctx, []string{book.ID})
+	if err != nil {
+		return false, err
+	}
+	for _, src := range byBook[book.ID] {
+		if database.IsPhysicalArchiveProvider(src.ProviderType) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (m *Manager) executeBookBatch(ctx context.Context, run *Run, options JobOptions) {
@@ -233,7 +282,15 @@ func (m *Manager) batchBookCover(ctx context.Context, book database.Book, meta d
 }
 
 func (m *Manager) batchBookComicInfo(ctx context.Context, book database.Book, options JobOptions) (bool, bool, error) {
-	status, parsed, err := m.archive.ExtractBookComicInfoWithOptions(ctx, book, options.Force)
+	if virtual, err := m.isVirtualRemoteBook(ctx, book); err != nil {
+		return false, false, err
+	} else if virtual {
+		return false, false, nil
+	}
+	status, parsed, err := m.archive.ExtractBookComicInfoWithOptions(archive.WithPhysicalArchiveOnly(ctx), book, options.Force)
+	if errors.Is(err, archive.ErrVirtualRemoteBook) {
+		return false, false, nil
+	}
 	if err != nil {
 		return parsed, false, err
 	}
@@ -263,18 +320,24 @@ func (m *Manager) batchBookComicInfo(ctx context.Context, book database.Book, op
 }
 
 func (m *Manager) batchPageOne(ctx context.Context, book database.Book, force bool) (bool, error) {
+	if virtual, err := m.isVirtualRemoteBook(ctx, book); err != nil {
+		return false, err
+	} else if virtual {
+		return false, nil
+	}
 	if !force {
 		valid, err := m.thumbs.HasBookThumbnail(ctx, book)
 		if err != nil || valid {
 			return false, err
 		}
 	}
+	physCtx := archive.WithPhysicalArchiveOnly(ctx)
 	var coverData []byte
-	page, err := m.archive.ReadPage(archive.WithoutComicInfoCaching(ctx), book, 1)
+	page, err := m.archive.ReadPage(archive.WithoutComicInfoCaching(physCtx), book, 1)
 	switch {
 	case errors.Is(err, archive.ErrEPUBReflowUnsupported):
-		coverData, err = m.archive.ReadEPUBCover(ctx, book)
-		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, archive.ErrEPUBDRMUnsupported) {
+		coverData, err = m.archive.ReadEPUBCover(physCtx, book)
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, archive.ErrEPUBDRMUnsupported) || errors.Is(err, archive.ErrVirtualRemoteBook) {
 			return false, nil
 		}
 		if err != nil {

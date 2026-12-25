@@ -54,6 +54,19 @@ func sameOneShotRule(a, b Library) bool {
 	return a.OneShot || strings.EqualFold(strings.TrimSpace(a.OneshotsDirectory), strings.TrimSpace(b.OneshotsDirectory))
 }
 
+func sameUnionMemberOneShotRule(a, b Library) bool {
+	if a.OneShot != b.OneShot {
+		return false
+	}
+	if a.OneShot {
+		return true
+	}
+	if a.IsRemoteMount() || b.IsRemoteMount() {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(a.OneshotsDirectory), strings.TrimSpace(b.OneshotsDirectory))
+}
+
 func loadUnionMembers(ctx context.Context, q catalogQuerier, unionID string, memberIDs []string) ([]Library, error) {
 	cleanIDs := cleanStringSliceCaseSensitive(memberIDs)
 	if len(cleanIDs) == 0 {
@@ -90,12 +103,29 @@ func validateUnionMembers(ctx context.Context, q catalogQuerier, unionID string,
 	if err != nil {
 		return nil, false, "", err
 	}
-	for _, member := range members[1:] {
-		if !sameOneShotRule(members[0], member) {
+	firstPhysIdx := -1
+	for i, member := range members {
+		if member.IsRemoteMount() {
+			if member.OneShot || (firstPhysIdx >= 0 && members[firstPhysIdx].OneShot) {
+				return nil, false, "", ErrUnionOneShotMismatch
+			}
+			continue
+		}
+		if firstPhysIdx < 0 {
+			if member.OneShot && i > 0 {
+				return nil, false, "", ErrUnionOneShotMismatch
+			}
+			firstPhysIdx = i
+			continue
+		}
+		if !sameOneShotRule(members[firstPhysIdx], member) {
 			return nil, false, "", ErrUnionOneShotMismatch
 		}
 	}
-	return members, members[0].OneShot, strings.TrimSpace(members[0].OneshotsDirectory), nil
+	if firstPhysIdx >= 0 {
+		return members, members[firstPhysIdx].OneShot, strings.TrimSpace(members[firstPhysIdx].OneshotsDirectory), nil
+	}
+	return members, false, "", nil
 }
 
 func (s *Store) CreateUnionLibrary(
@@ -249,7 +279,7 @@ func (s *Store) UpdateUnionLibraryWithCoverPolicy(ctx context.Context, unionID s
 		case explicitRule:
 			members, err = loadUnionMembers(ctx, tx, unionID, memberIDs)
 			for _, member := range members {
-				ruleChanged = ruleChanged || !sameOneShotRule(lib, member)
+				ruleChanged = ruleChanged || !sameUnionMemberOneShotRule(lib, member)
 			}
 		case membersChanged:
 			members, lib.OneShot, lib.OneshotsDirectory, err = validateUnionMembers(ctx, tx, unionID, memberIDs)
@@ -1707,38 +1737,52 @@ WHERE id=?`, now, now, unionLibraryID); err != nil {
 
 func syncUnionOneShotRule(ctx context.Context, tx *sql.Tx, union Library) (bool, error) {
 	rows, err := tx.QueryContext(ctx, `
-SELECT m.one_shot,m.oneshots_directory
+SELECT m.provider_type,m.one_shot,m.oneshots_directory
 FROM union_layers ul JOIN libraries m ON m.id=ul.member_library_id
 WHERE ul.union_library_id=? ORDER BY ul.priority`, union.ID)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
-	var first Library
-	haveRule, mixedRule := false, false
+	var firstPhys Library
+	havePhys, haveRemote, mixedRule := false, false, false
 	for rows.Next() {
 		var member Library
-		if err := rows.Scan(&member.OneShot, &member.OneshotsDirectory); err != nil {
+		if err := rows.Scan(&member.ProviderType, &member.OneShot, &member.OneshotsDirectory); err != nil {
 			return false, err
 		}
-		if !haveRule {
-			first, haveRule = member, true
-		} else {
-			mixedRule = mixedRule || !sameOneShotRule(first, member)
+		if member.IsRemoteMount() {
+			haveRemote = true
+			if member.OneShot || (havePhys && firstPhys.OneShot) {
+				mixedRule = true
+			}
+			continue
+		}
+		if !havePhys {
+			firstPhys, havePhys = member, true
+			if member.OneShot && haveRemote {
+				mixedRule = true
+			}
+			continue
+		}
+		if !sameOneShotRule(firstPhys, member) {
+			mixedRule = true
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
-	dir := strings.TrimSpace(first.OneshotsDirectory)
-	if mixedRule {
-		// Historical mixed unions have no library-wide One-Shot rule.
-		first.OneShot, dir = false, ""
-	}
-	if !haveRule || (first.OneShot == union.OneShot && dir == union.OneshotsDirectory) {
+	if !havePhys && !haveRemote {
 		return false, nil
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE libraries SET one_shot=?,oneshots_directory=? WHERE id=?`, first.OneShot, dir, union.ID)
+	wantOneShot, dir := false, ""
+	if !mixedRule && havePhys {
+		wantOneShot, dir = firstPhys.OneShot, strings.TrimSpace(firstPhys.OneshotsDirectory)
+	}
+	if wantOneShot == union.OneShot && dir == union.OneshotsDirectory {
+		return false, nil
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE libraries SET one_shot=?,oneshots_directory=? WHERE id=?`, wantOneShot, dir, union.ID)
 	return err == nil, err
 }
 

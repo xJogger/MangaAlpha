@@ -915,7 +915,7 @@
       libByID, subsByUnion, topLibs, enabledLibs, eligibleForNewUnion,
       libraryChains, chainCandidates, hasOnlineCapable, sourcesByID,
       oneshotRule, sameOneshotRule, oneshotBadges, renderUnionPicker,
-      scannable, refreshUnion,
+      isRMProvider, unionRulesCompatible, firstUnionPhysical, scannable, refreshUnion,
     } = ctl;
     const chainNeedsRematchForLib = (lib) => Boolean(lib && lib.enabled !== false && lib.metadataChainNeedsRematch);
     const rematchLibsCount = topLibs.filter((lib) => !lib.unionParentId && lib.enabled !== false && chainNeedsRematchForLib(lib)).length;
@@ -980,8 +980,8 @@
     };
 
     const renderLibCardHTML = (l, nested = false, layerRank = 0) => {
-      const isUnion = l.providerType === 'union';
-      const isSub = Boolean(l.unionParentId);
+      const isUnion = l.providerType === 'union', isSub = Boolean(l.unionParentId);
+      const isVirtualOnly = isRMProvider(l.providerType) || (isUnion && (l.unionLayers || []).length > 0 && (l.unionLayers || []).every((ly) => isRMProvider(ly.providerType)));
       const batchSubmitting = Boolean(state.extMetaBatchSubmitting);
       const sched = schedulesMap[l.id];
       const schedText = formatScheduleSummary(sched);
@@ -1047,11 +1047,11 @@
               <button type="button" class="btn btn-sm" data-lib-chain-edit="${id}">顺延链</button>
               ${scheduleButton}
               ${renderActionMenu('更多 ▾', `
-                <div class="action-menu-group-label">批处理</div>
+                ${!isVirtualOnly ? `<div class="action-menu-group-label">批处理</div>
                 ${actionMenuItem('提取首卷作为系列封面…', `data-lib-cover="${id}" data-provider="${esc(l.providerType)}" title="提取首卷作为系列封面（供书架与第 1 卷展示）"`)}
                 ${actionMenuItem('提取归档卷封面', `data-lib-batch-covers="${id}" data-lib-name="${name}" title="提取归档卷封面（逐卷补提未匹配分卷）"`)}
                 ${actionMenuItem('批量读取 ComicInfo', `data-lib-batch-comicinfo="${id}" data-lib-name="${name}"`)}
-                <div class="action-menu-divider"></div>
+                <div class="action-menu-divider"></div>` : ''}
                 <div class="action-menu-group-label">书库管理</div>
                 ${actionMenuItem(editLabel, editAttrs)}
                 ${actionMenuItem('隐藏', `${hideAttrs} data-lib-next-enabled="false"`)}
@@ -1261,10 +1261,9 @@
         onMount: () => {
           const checkNewUnionRules = () => {
             const warning = document.getElementById('nl-union-rule-warning');
-            const rules = newUnionSelected.map((id) => oneshotRule(libByID.get(id)));
-            const mismatch = rules.some((rule) => !sameOneshotRule(rule, rules[0]));
+            const mismatch = !unionRulesCompatible(newUnionSelected);
             if (warning) {
-              warning.textContent = mismatch ? '所选物理子库的 One-Shots 模式与单篇目录名必须一致，请调整成员选择。' : '';
+              warning.textContent = mismatch ? '所选子库的 One-Shots 模式与单篇目录名必须一致（远端挂载库仅可与连载库混排），请调整成员选择。' : '';
               warning.hidden = !mismatch;
             }
             return !mismatch;
@@ -1419,7 +1418,7 @@
               } else if (isRM) {
                 if (typeof applyCreateLibraryRemoteMountPayload === 'function' && !applyCreateLibraryRemoteMountPayload(providerType, payload)) return;
               } else if (providerType === 'union') {
-                Object.assign(payload, oneshotRule(libByID.get(newUnionSelected[0])));
+                Object.assign(payload, oneshotRule(firstUnionPhysical(newUnionSelected)));
                 payload.memberLibraryIds = newUnionSelected;
               }
               if (providerType !== 'union' && !isRM) {
@@ -1817,11 +1816,11 @@
       if (lib.providerType === 'union') return libLayerList(lib, memberIDsOverride).some((ly) => ly.providerType === 'local');
       return lib.providerType === 'local';
     };
+    const isRMProvider = (p) => (typeof isRemoteMountProvider === 'function' ? isRemoteMountProvider(p) : (p === 'remote_ma' || p === 'suwayomi'));
     const libHasRemote = (lib, memberIDsOverride = null) => {
       if (!lib) return false;
-      const isRM = (p) => p === 'remote_ma' || p === 'suwayomi';
-      if (lib.providerType === 'union') return libLayerList(lib, memberIDsOverride).some((ly) => ly.providerType !== 'local' && !isRM(ly.providerType));
-      return lib.providerType !== 'local' && !isRM(lib.providerType);
+      if (lib.providerType === 'union') return libLayerList(lib, memberIDsOverride).some((ly) => ly.providerType !== 'local' && !isRMProvider(ly.providerType));
+      return lib.providerType !== 'local' && !isRMProvider(lib.providerType);
     };
     const defaultSweepMembers = (lib, memberIDsOverride = null) => {
       const layers = libLayerList(lib, memberIDsOverride);
@@ -1895,6 +1894,13 @@
       const literal = b.oneshotsDirectory.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       return new RegExp(`^${literal}$`, 'iu').test(a.oneshotsDirectory);
     };
+    const unionRulesCompatible = (ids) => {
+      const libs = ids.map((id) => libByID.get(id)).filter(Boolean);
+      const phys = libs.filter((l) => !isRMProvider(l.providerType));
+      if (libs.length > phys.length && phys.some((l) => Boolean(l.oneShot))) return false;
+      return !phys.map((l) => oneshotRule(l)).some((r, _, arr) => !sameOneshotRule(r, arr[0]));
+    };
+    const firstUnionPhysical = (ids) => ids.map((id) => libByID.get(id)).find((l) => l && !isRMProvider(l.providerType)) || libByID.get(ids[0]);
     const sameOneshotFields = (a, b) => a.oneShot === b.oneShot && a.oneshotsDirectory === b.oneshotsDirectory;
     const oneshotBadges = (lib, showStandard = false) => {
       const { oneShot, oneshotsDirectory } = oneshotRule(lib);
@@ -2170,9 +2176,9 @@
         libraryId: libID, enabled: false, frequency: 'daily', weekday: 0, timeOfDay: '03:00',
         scanMemberLibraryIds: [], autoBangumi: true, autoCoverLimit: 0,
       };
-      const isUnion = lib.providerType === 'union';
-      const isSub = Boolean(lib.unionParentId);
-      const allowUnlimitedCover = lib.providerType === 'local' || isUnion;
+      const isUnion = lib.providerType === 'union', isSub = Boolean(lib.unionParentId);
+      const isVirtualOnly = isRMProvider(lib.providerType) || (isUnion && (lib.unionLayers || []).length > 0 && (lib.unionLayers || []).every((ly) => isRMProvider(ly.providerType)));
+      const allowUnlimitedCover = !isVirtualOnly && (lib.providerType === 'local' || isUnion);
       openModal({
         title: `定时任务 · ${lib.name}`,
         maxWidth: '520px',
@@ -2197,16 +2203,16 @@
             ${(lib.unionLayers || []).map((ly, idx) => `<label class="union-layer-item" style="cursor:pointer;justify-content:flex-start">
               <input type="checkbox" class="sch-member-cb" value="${esc(ly.memberLibraryId)}" ${(existing.scanMemberLibraryIds || []).includes(ly.memberLibraryId) ? 'checked' : ''}>
               <span><strong>#${idx + 1}</strong> ${esc(ly.memberLibraryName)}</span>
-              <span class="badge">${esc(providerLabel(ly.providerType, ly.webdavAccountName))}</span>
+              <span class="badge">${esc(providerLabel(ly.providerType, ly.webdavAccountName || ly.gdriveAccountName || ly.remoteAccountName || ''))}</span>
             </label>`).join('')}
           </div></div>` : ''}
           ${!isSub ? `<div class="field"><label class="check-row"><input type="checkbox" id="sch-bgm" ${existing.autoBangumi !== false ? 'checked' : ''}><span>扫库成功后自动执行元数据刮削（增量匹配新作品）</span></label></div>
-            <div class="field"><label>未匹配元数据且缺封面作品的自动补封面上限（默认 0 = 不自动补封面）</label>
+            ${!isVirtualOnly ? `<div class="field"><label>未匹配元数据且缺封面作品的自动补封面上限（默认 0 = 不自动补封面）</label>
               <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
                 <input type="number" id="sch-cover-limit" min="0" max="10000" value="${existing.autoCoverLimit < 0 ? 0 : Number(existing.autoCoverLimit || 0)}" style="max-width:140px" ${existing.autoCoverLimit === -1 ? 'disabled' : ''}>
                 ${allowUnlimitedCover ? `<label class="check-row" style="margin:0"><input type="checkbox" id="sch-cover-unlimited" ${existing.autoCoverLimit === -1 ? 'checked' : ''}><span>不限数量</span></label>` : ''}
               </div>
-            </div>` : ''}
+            </div>` : ''}` : ''}
         `,
         footHTML: `${!isSub ? '<button type="button" class="btn" id="sch-run">手动运行</button>' : ''}<button type="button" class="btn btn-primary" id="sch-save">保存定时配置</button>`,
         onMount: (modalBody) => {
@@ -2317,8 +2323,7 @@
       const candidates = allLibs.filter((x) => x.providerType !== 'union' && (!x.unionParentId || x.unionParentId === libID));
       let selected = (lib.unionLayers || []).map((ly) => ly.memberLibraryId);
       const originalRule = oneshotRule(lib);
-      const rules = selected.map((id) => oneshotRule(libByID.get(id)));
-      const mixedRules = rules.some((rule) => !sameOneshotRule(rule, rules[0]));
+      const mixedRules = !unionRulesCompatible(selected);
       const savedPref = sweepPrefsMap[libID] || {};
       const sweepDraft = {
         remembered: Boolean(savedPref.remembered),
@@ -2373,7 +2378,7 @@
               ${layers.map((ly, idx) => `<label class="union-layer-item" style="cursor:pointer;justify-content:flex-start">
                 <input type="checkbox" class="eu-sweep-member-cb" value="${esc(ly.memberLibraryId)}" ${sweepDraft.scanMemberLibraryIds.includes(ly.memberLibraryId) ? 'checked' : ''}>
                 <span><strong>#${idx + 1}</strong> ${esc(ly.memberLibraryName)}</span>
-                <span class="badge">${esc(providerLabel(ly.providerType, ly.webdavAccountName))}</span>
+                <span class="badge">${esc(providerLabel(ly.providerType, ly.webdavAccountName || ly.gdriveAccountName || ly.remoteAccountName || ''))}</span>
               </label>`).join('')}</div></div>` : ''}
               ${buildSweepCoverFieldsHTML('eu-sweep', {
                 hasLocal: libHasLocal(lib, selected), hasRemote: libHasRemote(lib, selected),
@@ -2708,7 +2713,7 @@
       libByID, subsByUnion, topLibs, enabledLibs, eligibleForNewUnion,
       libraryChains, chainCandidates, hasOnlineCapable, sourcesByID,
       oneshotRule, sameOneshotRule, oneshotBadges, renderUnionPicker,
-      scannable, refreshUnion, isSweeping: () => sweeping,
+      isRMProvider, unionRulesCompatible, firstUnionPhysical, scannable, refreshUnion, isSweeping: () => sweeping,
       submitSweep, openSweepModal, triggerSweepForLibraries,
       openScheduleModal, openEditUnionModal, openEditLibraryModal,
       toggleHideLibrary, scanLibrary, refreshUnionLibrary,

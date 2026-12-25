@@ -705,3 +705,246 @@ func TestRemoteMountDuplicatesExportExcludesVirtualLibraries(t *testing.T) {
 			report.SeriesGroups, report.BookGroups)
 	}
 }
+
+func TestMetadataChainStateExcludesUncustomizedRemoteMA(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "metadata-chain-remote-ma.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	maAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
+		Name: "MA", Kind: RemoteAccountKindMangaAlpha, BaseURL: "https://ma.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suwAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
+		Name: "Suw", Kind: RemoteAccountKindSuwayomi, BaseURL: "http://suw.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lib := range []Library{
+		{ID: "lib_loc", Name: "Local", ProviderType: ProviderLocal, RootCID: "local:/a", RootPath: "/a", Enabled: true},
+		{ID: "lib_rma_default", Name: "RemoteMA Default", ProviderType: ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "L1", RootCID: "remotema:" + maAcct.ID + ":L1", Enabled: true},
+		{ID: "lib_rma_custom", Name: "RemoteMA Custom", ProviderType: ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "L2", RootCID: "remotema:" + maAcct.ID + ":L2", Enabled: true},
+		{ID: "lib_suw", Name: "Suwayomi", ProviderType: ProviderSuwayomi, RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Register a custom metadata source and attach it ONLY to lib_rma_custom.
+	src, err := store.CreateMetadataSource(ctx, MetadataSource{
+		ID: "src-ext-1", Name: "Ext1", Kind: "offline_sqlite", Enabled: true, Ready: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateMetadataSource: %v", err)
+	}
+	if err := store.SetLibraryMetadataSources(ctx, "lib_rma_custom", []string{src.ID}); err != nil {
+		t.Fatalf("SetLibraryMetadataSources: %v", err)
+	}
+	// Clear initial applied state on lib_rma_custom so we test source-change propagation cleanly.
+	if err := store.DismissMetadataChainReminder(ctx, ""); err != nil {
+		t.Fatalf("DismissMetadataChainReminder: %v", err)
+	}
+
+	// Trigger source chain change: local, suwayomi, and customized remote_ma must be marked;
+	// uncustomized remote_ma (lib_rma_default) must NOT be marked!
+	if err := store.MarkLibrariesUsingSourceChainChanged(ctx, src.ID, "rev-2"); err != nil {
+		t.Fatalf("MarkLibrariesUsingSourceChainChanged: %v", err)
+	}
+
+	// Also inject a stale library_metadata_chain_state row for lib_rma_default to verify
+	// GetLibraryMetadataChainState, ListAllLibraryMetadataChainStates, and metadataChainNeedsRematchSQL
+	// all suppress NeedsRematch for uncustomized remote_ma.
+	if err := store.MarkLibraryMetadataChainChanged(ctx, "lib_rma_default", "stale-v1"); err != nil {
+		t.Fatalf("MarkLibraryMetadataChainChanged: %v", err)
+	}
+
+	// 1. GetLibraryMetadataChainState
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"lib_loc", true},
+		{"lib_suw", true},
+		{"lib_rma_custom", true},
+		{"lib_rma_default", false},
+	} {
+		st, err := store.GetLibraryMetadataChainState(ctx, tc.id)
+		if err != nil {
+			t.Fatalf("GetLibraryMetadataChainState(%s): %v", tc.id, err)
+		}
+		if st.NeedsRematch != tc.want {
+			t.Errorf("GetLibraryMetadataChainState(%s).NeedsRematch = %v, want %v (%+v)", tc.id, st.NeedsRematch, tc.want, st)
+		}
+	}
+
+	// 2. ListAllLibraryMetadataChainStates
+	allStates, err := store.ListAllLibraryMetadataChainStates(ctx)
+	if err != nil {
+		t.Fatalf("ListAllLibraryMetadataChainStates: %v", err)
+	}
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"lib_loc", true},
+		{"lib_suw", true},
+		{"lib_rma_custom", true},
+		{"lib_rma_default", false},
+	} {
+		if got := allStates[tc.id].NeedsRematch; got != tc.want {
+			t.Errorf("ListAllLibraryMetadataChainStates[%s].NeedsRematch = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+
+	// 3. Library / LibraryBasic / Libraries (metadataChainNeedsRematchSQL)
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"lib_loc", true},
+		{"lib_suw", true},
+		{"lib_rma_custom", true},
+		{"lib_rma_default", false},
+	} {
+		lib, err := store.LibraryBasic(ctx, tc.id)
+		if err != nil {
+			t.Fatalf("LibraryBasic(%s): %v", tc.id, err)
+		}
+		if lib.MetadataChainNeedsRematch != tc.want {
+			t.Errorf("LibraryBasic(%s).MetadataChainNeedsRematch = %v, want %v", tc.id, lib.MetadataChainNeedsRematch, tc.want)
+		}
+	}
+
+	// 4. Verify markLibrariesUsingSourceChainChanged did not insert a fresh row for uncustomized remote_ma.
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM library_metadata_chain_state WHERE library_id='lib_rma_default'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkLibrariesUsingSourceChainChanged(ctx, src.ID, "rev-3"); err != nil {
+		t.Fatal(err)
+	}
+	var cnt int
+	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM library_metadata_chain_state WHERE library_id='lib_rma_default'`).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 0 {
+		t.Fatalf("expected 0 chain_state rows inserted for uncustomized remote_ma, got %d", cnt)
+	}
+}
+
+func TestUnionMixedRemoteMountWithOneshotsDirectoryAndSourcesByIDs(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "union-mixed-remote.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	maAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
+		Name: "MA", Kind: RemoteAccountKindMangaAlpha, BaseURL: "https://ma.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suwAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
+		Name: "Suw", Kind: RemoteAccountKindSuwayomi, BaseURL: "http://suw.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, lib := range []Library{
+		{ID: "lib_loc_osdir", Name: "LocalDir", ProviderType: ProviderLocal, RootCID: "local:/a", RootPath: "/a", Enabled: true, OneShot: false, OneshotsDirectory: "_oneshots"},
+		{ID: "lib_loc_osdir2", Name: "LocalDirOther", ProviderType: ProviderLocal, RootCID: "local:/b", RootPath: "/b", Enabled: true, OneShot: false, OneshotsDirectory: "_shorts"},
+		{ID: "lib_loc_oneshot", Name: "LocalOneShot", ProviderType: ProviderLocal, RootCID: "local:/c", RootPath: "/c", Enabled: true, OneShot: true},
+		{ID: "lib_rma", Name: "RemoteMA", ProviderType: ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "L1", RootCID: "remotema:" + maAcct.ID + ":L1", Enabled: true},
+		{ID: "lib_suw", Name: "Suwayomi", ProviderType: ProviderSuwayomi, RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Remote mount + physical OneShot=true MUST fail with ErrUnionOneShotMismatch (both orders).
+	if _, _, err := store.CreateUnionLibrary(ctx, "Bad1", true, []string{"lib_rma", "lib_loc_oneshot"}); !errors.Is(err, ErrUnionOneShotMismatch) {
+		t.Fatalf("[remote_ma, oneshot] err = %v, want ErrUnionOneShotMismatch", err)
+	}
+	if _, _, err := store.CreateUnionLibrary(ctx, "Bad2", true, []string{"lib_loc_oneshot", "lib_rma"}); !errors.Is(err, ErrUnionOneShotMismatch) {
+		t.Fatalf("[oneshot, remote_ma] err = %v, want ErrUnionOneShotMismatch", err)
+	}
+
+	// 2. Remote mount + two physical serial libraries with DIFFERENT oneshots_directory MUST still fail.
+	if _, _, err := store.CreateUnionLibrary(ctx, "Bad3", true, []string{"lib_rma", "lib_loc_osdir", "lib_loc_osdir2"}); !errors.Is(err, ErrUnionOneShotMismatch) {
+		t.Fatalf("[remote_ma, _oneshots, _shorts] err = %v, want ErrUnionOneShotMismatch", err)
+	}
+
+	// 3. Remote mount FIRST + physical serial library with oneshots_directory="_oneshots" MUST succeed
+	//    and inherit OneshotsDirectory="_oneshots" from the first physical member!
+	now := nowText()
+	for _, stmt := range []string{
+		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id) VALUES
+		 ('s_rma','SRMA000000010','lib_rma','c1','MixedSeries','RemoteMA/MixedSeries',0,2,'` + now + `','` + now + `','s1'),
+		 ('s_loc','SLOC000000010','lib_loc_osdir','c1','MixedSeries','LocalDir/MixedSeries',0,1,'` + now + `','` + now + `','s1')`,
+		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id) VALUES
+		 ('b_rma_1','BRMA100000010','s_rma','lib_rma','rma:1','c1','Vol01.cbz',0,'','',1,'` + now + `','` + now + `','s1'),
+		 ('b_rma_2','BRMA200000010','s_rma','lib_rma','rma:2','c1','Vol02.cbz',0,'','',2,'` + now + `','` + now + `','s1'),
+		 ('b_loc_1','BLOC100000010','s_loc','lib_loc_osdir','/MixedSeries/Vol01.cbz','c1','Vol01.cbz',2048,'','',1,'` + now + `','` + now + `','s1')`,
+	} {
+		if _, err := store.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	uLib, _, err := store.CreateUnionLibrary(ctx, "Mixed Union", true, []string{"lib_rma", "lib_loc_osdir"})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary([remote_ma, local(_oneshots)]): %v", err)
+	}
+	if uLib.OneShot || uLib.OneshotsDirectory != "_oneshots" {
+		t.Fatalf("mixed union rules = (oneShot=%v, dir=%q), want (false, \"_oneshots\")", uLib.OneShot, uLib.OneshotsDirectory)
+	}
+
+	// Updating with explicit same rule (oneShot=false, dir="_oneshots") must NOT falsely trigger regroup error!
+	keepOneShot := false
+	keepDir := "_oneshots"
+	if _, _, _, err := store.UpdateUnionLibraryWithOneShot(ctx, uLib.ID, nil, nil, nil, &keepOneShot, &keepDir); err != nil {
+		t.Fatalf("UpdateUnionLibraryWithOneShot unchanged rule on mixed union: %v", err)
+	}
+
+	// Verify UnionBookSourcesByIDs returns ordered enabled sources for both books in batch!
+	uBooks, _, err := store.BooksPage(ctx, BookQuery{LibraryIDs: []string{uLib.ID}, Unpaged: true})
+	if err != nil || len(uBooks) != 2 {
+		t.Fatalf("BooksPage(union) len=%d err=%v", len(uBooks), err)
+	}
+	bookIDs := []string{uBooks[0].ID, uBooks[1].ID}
+	byBook, err := store.UnionBookSourcesByIDs(ctx, bookIDs)
+	if err != nil {
+		t.Fatalf("UnionBookSourcesByIDs: %v", err)
+	}
+	byName := make(map[string]Book, len(uBooks))
+	for _, b := range uBooks {
+		byName[b.Name] = b
+	}
+	v1Srcs := byBook[byName["Vol01.cbz"].ID]
+	if len(v1Srcs) != 2 || v1Srcs[0].ProviderType != ProviderRemoteMA || !v1Srcs[0].Active || v1Srcs[1].ProviderType != ProviderLocal || v1Srcs[1].Active {
+		t.Fatalf("Vol01.cbz UnionBookSourcesByIDs = %+v, want [remote_ma(active), local]", v1Srcs)
+	}
+	v2Srcs := byBook[byName["Vol02.cbz"].ID]
+	if len(v2Srcs) != 1 || v2Srcs[0].ProviderType != ProviderRemoteMA || !v2Srcs[0].Active {
+		t.Fatalf("Vol02.cbz UnionBookSourcesByIDs = %+v, want [remote_ma(active)]", v2Srcs)
+	}
+
+	// All-remote-mount union succeeds with empty OneshotsDirectory.
+	uRemoteOnly, _, err := store.CreateUnionLibrary(ctx, "Remote Only Union", true, []string{"lib_suw"})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary([suwayomi]): %v", err)
+	}
+	if uRemoteOnly.OneShot || uRemoteOnly.OneshotsDirectory != "" {
+		t.Fatalf("remote-only union rules = (oneShot=%v, dir=%q), want (false, \"\")", uRemoteOnly.OneShot, uRemoteOnly.OneshotsDirectory)
+	}
+}

@@ -2130,14 +2130,14 @@ func (s *Server) renderKomgaBookEntries(
 		return
 	}
 
-	virtualLibs := s.virtualRemoteLibrarySet(r.Context(), books)
+	virtualBooks := s.virtualRemoteBookSet(r.Context(), books)
 	entries := make([]opdsEntry, 0, len(books))
 	for _, b := range books {
 		sr := seriesMap[b.SeriesID]
 		meta := metaMap[b.SeriesID]
 		prog, hasProg := progMap[b.ID]
 		entries = append(entries, buildKomgaOPDSBookEntry(
-			b, opdsSeriesDisplayTitle(sr, meta), meta, prog, hasProg, includeSeriesTitle, virtualLibs[b.LibraryID],
+			b, opdsSeriesDisplayTitle(sr, meta), meta, prog, hasProg, includeSeriesTitle, virtualBooks[b.ID],
 		))
 	}
 

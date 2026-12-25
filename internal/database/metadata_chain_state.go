@@ -15,24 +15,24 @@ type LibraryMetadataChainState struct {
 	NeedsRematch        bool   `json:"needsRematch"`
 }
 
-const metadataChainNeedsRematchSQL = "coalesce(l.enabled=1 AND mcs.chain_version<>'' AND mcs.chain_version<>mcs.applied_chain_version,0)"
-
-func scanLibraryMetadataChainState(row interface{ Scan(...any) error }) (LibraryMetadataChainState, error) {
-	var state LibraryMetadataChainState
-	err := row.Scan(&state.LibraryID, &state.ChainVersion, &state.AppliedChainVersion)
-	state.NeedsRematch = state.ChainVersion != "" && state.ChainVersion != state.AppliedChainVersion
-	return state, err
-}
+const metadataChainNeedsRematchSQL = "coalesce(l.enabled=1 AND mcs.chain_version<>'' AND mcs.chain_version<>mcs.applied_chain_version AND (l.provider_type<>'remote_ma' OR EXISTS (SELECT 1 FROM library_metadata_sources lc WHERE lc.library_id=l.id)),0)"
 
 func (s *Store) GetLibraryMetadataChainState(ctx context.Context, libraryID string) (LibraryMetadataChainState, error) {
-	return scanLibraryMetadataChainState(s.db.QueryRowContext(ctx, `
-SELECT l.id,coalesce(mcs.chain_version,''),coalesce(mcs.applied_chain_version,'')
-FROM libraries l LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id WHERE l.id=?`, libraryID))
+	var state LibraryMetadataChainState
+	var remoteMADefaultSkip bool
+	err := s.db.QueryRowContext(ctx, `
+SELECT l.id,coalesce(mcs.chain_version,''),coalesce(mcs.applied_chain_version,''),
+ CASE WHEN l.provider_type='remote_ma' AND NOT EXISTS (SELECT 1 FROM library_metadata_sources lc WHERE lc.library_id=l.id) THEN 1 ELSE 0 END
+FROM libraries l LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id WHERE l.id=?`, libraryID).
+		Scan(&state.LibraryID, &state.ChainVersion, &state.AppliedChainVersion, &remoteMADefaultSkip)
+	state.NeedsRematch = !remoteMADefaultSkip && state.ChainVersion != "" && state.ChainVersion != state.AppliedChainVersion
+	return state, err
 }
 
 func (s *Store) ListAllLibraryMetadataChainStates(ctx context.Context) (map[string]LibraryMetadataChainState, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT mcs.library_id,mcs.chain_version,mcs.applied_chain_version,l.enabled
+SELECT mcs.library_id,mcs.chain_version,mcs.applied_chain_version,l.enabled,
+ CASE WHEN l.provider_type='remote_ma' AND NOT EXISTS (SELECT 1 FROM library_metadata_sources lc WHERE lc.library_id=l.id) THEN 1 ELSE 0 END
 FROM library_metadata_chain_state mcs
 JOIN libraries l ON l.id=mcs.library_id`)
 	if err != nil {
@@ -43,10 +43,11 @@ JOIN libraries l ON l.id=mcs.library_id`)
 	for rows.Next() {
 		var state LibraryMetadataChainState
 		var enabled bool
-		if err := rows.Scan(&state.LibraryID, &state.ChainVersion, &state.AppliedChainVersion, &enabled); err != nil {
+		var remoteMADefaultSkip bool
+		if err := rows.Scan(&state.LibraryID, &state.ChainVersion, &state.AppliedChainVersion, &enabled, &remoteMADefaultSkip); err != nil {
 			return nil, err
 		}
-		state.NeedsRematch = enabled && state.ChainVersion != "" && state.ChainVersion != state.AppliedChainVersion
+		state.NeedsRematch = enabled && !remoteMADefaultSkip && state.ChainVersion != "" && state.ChainVersion != state.AppliedChainVersion
 		out[state.LibraryID] = state
 	}
 	return out, rows.Err()
@@ -87,7 +88,7 @@ func markLibrariesUsingSourceChainChanged(ctx context.Context, db metadataExecer
 INSERT INTO library_metadata_chain_state(library_id,chain_version,updated_at)
 SELECT l.id,?,? FROM libraries l
 WHERE NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
-AND (NOT EXISTS (SELECT 1 FROM library_metadata_sources lc WHERE lc.library_id=l.id)
+AND ((l.provider_type<>'remote_ma' AND NOT EXISTS (SELECT 1 FROM library_metadata_sources lc WHERE lc.library_id=l.id))
  OR EXISTS (SELECT 1 FROM library_metadata_sources lc WHERE lc.library_id=l.id AND lc.source_id `+sourceFilter+`))
 `+upsertMetadataChainVersionSQL, version, now, id)
 	return err

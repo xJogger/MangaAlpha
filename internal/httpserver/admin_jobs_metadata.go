@@ -416,6 +416,23 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		unionBookSources = s.publicUnionBookSourcesMap(ctx, unionBookSources, nil)
 	}
 
+	var virtualBooks map[string]bool
+	if isLibraryVirtualRemoteOnly(library) {
+		virtualBooks = make(map[string]bool, len(books))
+		for _, b := range books {
+			virtualBooks[b.ID] = true
+		}
+	} else if library.EffectiveProvider() == database.ProviderUnion && libraryHasRemoteMountLayer(library) && len(bookIDs) > 0 {
+		if byBook, vErr := s.store.UnionBookSourcesByIDs(ctx, bookIDs); vErr == nil {
+			virtualBooks = make(map[string]bool, len(bookIDs))
+			for _, id := range bookIDs {
+				if !unionBookHasPhysicalSource(byBook[id]) {
+					virtualBooks[id] = true
+				}
+			}
+		}
+	}
+
 	bookDTOList := make([]any, 0, len(books))
 	bookExtras := make(map[string]any, len(books))
 	libPubID := library.PublicID()
@@ -423,6 +440,9 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		bm := bookMetas[b.ID]
 		bookProgress, hasProgress := bookProgresses[b.ID]
 		dto := bookDTOWithLibraryPublicID(b, series, libPubID, meta, bookProgress, hasProgress, bm)
+		if virtualBooks[b.ID] {
+			dto["fileDownloadUrl"] = ""
+		}
 		if hasProgress {
 			progressDTO := dto["readProgress"].(map[string]any)
 			// Match julianday's millisecond rounding, which caps the fraction at .999.
@@ -512,6 +532,7 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		"providerType":      library.ProviderType,
 		"webdavAccountName": library.WebDAVAccountName,
 		"gdriveAccountName": library.GDriveAccountName,
+		"remoteAccountName": library.RemoteAccountName,
 		"oneShot":           library.OneShot,
 		"oneshotsDirectory": library.OneshotsDirectory,
 		"coverPolicy":       library.CoverPolicy,
@@ -862,8 +883,14 @@ func (s *Server) buildBookRichDetail(
 	s.addEffectiveBookCover(r, book.ID, rawBookMeta)
 
 	libPubID := library.PublicID()
+	bookDTO := bookDTOWithLibraryPublicID(book, series, libPubID, seriesMeta, progress, hasProgress, bookMeta)
+	fileDownloadURL := bookEPUBFileDownloadURL(book)
+	if s.isBookVirtualRemoteWithLibrary(ctx, book, library) {
+		fileDownloadURL = ""
+		bookDTO["fileDownloadUrl"] = ""
+	}
 	return map[string]any{
-		"book":                 bookDTOWithLibraryPublicID(book, series, libPubID, seriesMeta, progress, hasProgress, bookMeta),
+		"book":                 bookDTO,
 		"rawBookMeta":          rawBookMeta,
 		"seriesId":             series.PublicID(),
 		"seriesTitle":          seriesMeta.Title,
@@ -874,6 +901,7 @@ func (s *Server) buildBookRichDetail(
 		"providerType":         library.ProviderType,
 		"webdavAccountName":    library.WebDAVAccountName,
 		"gdriveAccountName":    library.GDriveAccountName,
+		"remoteAccountName":    library.RemoteAccountName,
 		"unionSources":         unionSources,
 		"relativePath":         webBookPath(series, book),
 		"archiveType":          webArchiveType(book.Name),
@@ -881,7 +909,7 @@ func (s *Server) buildBookRichDetail(
 		"epubLayout":           epubLayout,
 		"epubModeOverride":     bookEPUBModeOverride(book),
 		"readingDirectionHint": bookReadingDirectionHint(book),
-		"fileDownloadUrl":      bookEPUBFileDownloadURL(book),
+		"fileDownloadUrl":      fileDownloadURL,
 		"encrypted":            encrypted,
 		"unlocked":             unlocked,
 		"coverCandidates":      candidateDetails,
@@ -981,6 +1009,10 @@ func (s *Server) postBookEPUBMode(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	epubDownloadURL := bookEPUBFileDownloadURL(book)
+	if s.isBookVirtualRemote(ctx, book) {
+		epubDownloadURL = ""
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                   true,
 		"bookId":               book.PublicID(),
@@ -988,7 +1020,7 @@ func (s *Server) postBookEPUBMode(w http.ResponseWriter, r *http.Request) {
 		"epubLayout":           bookEPUBLayout(book),
 		"pageCount":            len(pages),
 		"readingDirectionHint": bookReadingDirectionHint(book),
-		"fileDownloadUrl":      bookEPUBFileDownloadURL(book),
+		"fileDownloadUrl":      epubDownloadURL,
 	})
 }
 

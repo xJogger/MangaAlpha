@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
+	"errors"
 	"image"
 	"image/png"
 	"io"
@@ -836,4 +838,96 @@ INSERT INTO book_metadata(book_id,custom_cover_url,cover_source) VALUES('book-2'
 			t.Fatalf("book-2 with custom cover was unexpectedly unpacked: %d (err=%v)", book2Indexed, err)
 		}
 	})
+}
+
+func TestBatchMaintenanceSkipsRemoteMountAndVirtualUnionBooks(t *testing.T) {
+	store, _, manager, _ := bookBatchFixture(t)
+	ctx := t.Context()
+
+	maAcct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "MA", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: "https://ma.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suwAcct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "Suw", Kind: database.RemoteAccountKindSuwayomi, BaseURL: "http://suw.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lib := range []database.Library{
+		{ID: "lib_rma", Name: "RemoteMA", ProviderType: database.ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "L1", RootCID: "remotema:" + maAcct.ID + ":L1", Enabled: true},
+		{ID: "lib_suw", Name: "Suwayomi", ProviderType: database.ProviderSuwayomi, RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, stmt := range []string{
+		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id) VALUES
+		 ('ser_rma','SERRMA0000101','lib_rma','c1','Series','RemoteMA/Series',0,1,'` + now + `','` + now + `','s1'),
+		 ('ser_suw','SERSUW0000101','lib_suw','c1','SuwOnly','Suwayomi/SuwOnly',0,1,'` + now + `','` + now + `','s1')`,
+		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id) VALUES
+		 ('bk_rma_virt','BKRMAV0000101','ser_rma','lib_rma','rma:virt','c1','VirtualOnly.cbz',0,'','',3,'` + now + `','` + now + `','s1'),
+		 ('bk_suw_ch1','BKSUWC0000101','ser_suw','lib_suw','suwayomi:ch:1','c1','Ch01.cbz',0,'','',1,'` + now + `','` + now + `','s1')`,
+	} {
+		if _, err := store.DB().ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. batchLibrary / StartJob(TargetLibrary) MUST reject remote_ma, suwayomi, and remote-only union libraries.
+	for _, libID := range []string{"lib_rma", "lib_suw"} {
+		for _, op := range []string{OperationBatchBookCovers, OperationBatchComicInfo} {
+			if _, err := manager.StartJob(ctx, op, TargetLibrary, libID, JobOptions{FallbackPage1: true}); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("StartJob(%s, %s) = %v, want sql.ErrNoRows", op, libID, err)
+			}
+		}
+	}
+	remoteOnlyUnion, _, err := store.CreateUnionLibrary(ctx, "RemoteOnlyUnion", true, []string{"lib_suw"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.StartJob(ctx, OperationBatchBookCovers, TargetLibrary, remoteOnlyUnion.ID, JobOptions{FallbackPage1: true}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("StartJob(remote-only union) = %v, want sql.ErrNoRows", err)
+	}
+
+	// 2. Direct batchPageOne / batchBookComicInfo on standalone remote_ma book cleanly skips with zero error.
+	rmaBook, err := store.BookByID(ctx, "bk_rma_virt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gen, err := manager.batchPageOne(ctx, rmaBook, true); err != nil || gen {
+		t.Fatalf("batchPageOne(remote_ma) = (%v,%v), want (false,nil)", gen, err)
+	}
+	if parsed, coverGen, err := manager.batchBookComicInfo(ctx, rmaBook, JobOptions{ExtractPage1: true, Force: true}); err != nil || parsed || coverGen {
+		t.Fatalf("batchBookComicInfo(remote_ma) = (%v,%v,%v), want (false,false,nil)", parsed, coverGen, err)
+	}
+
+	// 3. Mixed union [lib_rma (#1), library (local #2)]:
+	//    - VirtualOnly.cbz (only in lib_rma) is skipped with 0 errors
+	//    - book-1 & book-2 (physical in local) succeed for BOTH batchPageOne and batchBookComicInfo!
+	mixedUnion, _, err := store.CreateUnionLibrary(ctx, "MixedBatchUnion", true, []string{"lib_rma", "library"})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary(mixed): %v", err)
+	}
+	covStarted, err := manager.StartJob(ctx, OperationBatchBookCovers, TargetLibrary, mixedUnion.ID, JobOptions{FallbackPage1: true})
+	if err != nil {
+		t.Fatalf("StartJob(mixed covers): %v", err)
+	}
+	covRun := waitRun(t, manager, covStarted.ID)
+	if covRun.Status != "success" || covRun.ProcessedItems != 3 || covRun.FailedCount != 0 || covRun.GeneratedCount != 2 || covRun.SkippedCount != 1 {
+		t.Fatalf("mixed union page-1 batch = %+v, want status=success processed=3 generated=2 skipped=1 failed=0", covRun)
+	}
+	ciStarted, err := manager.StartJob(ctx, OperationBatchComicInfo, TargetLibrary, mixedUnion.ID, JobOptions{ExtractPage1: true})
+	if err != nil {
+		t.Fatalf("StartJob(mixed comicinfo): %v", err)
+	}
+	ciRun := waitRun(t, manager, ciStarted.ID)
+	if ciRun.Status != "success" || ciRun.ProcessedItems != 3 || ciRun.FailedCount != 0 || ciRun.GeneratedCount != 2 || ciRun.SkippedCount != 1 {
+		t.Fatalf("mixed union ComicInfo batch = %+v, want status=success processed=3 generated=2 skipped=1 failed=0", ciRun)
+	}
 }
