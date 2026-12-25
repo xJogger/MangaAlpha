@@ -22,14 +22,14 @@ const (
 // back within budget.
 var legacyGoFileLineCeilings = map[string]int{
 	// Production files (> 2,200 lines)
-	"internal/database/catalog.go":          2728,
-	"internal/database/startup_upgrade.go":  2669,
-	"internal/extmeta/index.go":             2597,
-	"internal/httpserver/opds.go":           2465,
-	"internal/updater/updater.go":           2446,
-	"internal/database/metadata.go":         2395,
-	"internal/archive/epub.go":              2378,
-	"internal/database/migrations.go":       2309,
+	"internal/database/catalog.go":         2728,
+	"internal/database/startup_upgrade.go": 2669,
+	"internal/extmeta/index.go":            2597,
+	"internal/httpserver/opds.go":          2465,
+	"internal/updater/updater.go":          2446,
+	"internal/database/metadata.go":        2395,
+	"internal/archive/epub.go":             2378,
+	"internal/database/migrations.go":      2309,
 
 	// Test files (> 2,500 lines)
 	"cmd/canaryprep/main_test.go":               3907,
