@@ -1,0 +1,383 @@
+package remotemount
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/cache"
+	"github.com/xJogger/fake-komga-115/internal/database"
+)
+
+// ListVirtualPages returns the ordered virtual page list for a remote_ma or suwayomi book.
+// On cache miss it singleflights a single upstream /pages (/manifest fallback) or Suwayomi
+// fetchChapterPages call and backfills the lightweight zip_indexes summary row.
+func (m *Manager) ListVirtualPages(ctx context.Context, lib database.Library, book database.Book) ([]VirtualPage, error) {
+	if m == nil || m.store == nil {
+		return nil, errors.New("remote mount manager is not initialized")
+	}
+	provider := lib.EffectiveProvider()
+	if !database.IsRemoteMountProvider(provider) {
+		return nil, fmt.Errorf("%w: %s", ErrUnsupportedProvider, provider)
+	}
+	if strings.TrimSpace(lib.RemoteAccountID) == "" {
+		return nil, ErrAccountNotConfigured
+	}
+
+	ver := virtualBookVersion(book)
+	memKey := book.ID + "\x00" + ver
+	if cached, ok := m.getCachedVirtualPages(memKey); ok {
+		return extractVirtualPages(cached), nil
+	}
+
+	acct, rt, err := m.loadAccountRuntime(ctx, lib.RemoteAccountID)
+	if err != nil {
+		return nil, err
+	}
+
+	val, err, _ := rt.sf.Do("list_pages:"+memKey, func() (any, error) {
+		if cached, ok := m.getCachedVirtualPages(memKey); ok {
+			return cached, nil
+		}
+		started := time.Now()
+		var cached []cachedVirtualPage
+
+		switch provider {
+		case database.ProviderRemoteMA:
+			remoteBookID, ok := ExtractRemoteBookID(book.FileID)
+			if !ok {
+				return nil, fmt.Errorf("invalid remote_ma book file_id %q", book.FileID)
+			}
+			pages, fetchErr := m.maFetchBookPages(ctx, acct, rt, remoteBookID)
+			if fetchErr != nil {
+				return nil, fetchErr
+			}
+			cached = make([]cachedVirtualPage, 0, len(pages))
+			for i, p := range pages {
+				if p.Index <= 0 {
+					p.Index = i + 1
+				}
+				cached = append(cached, cachedVirtualPage{page: p})
+			}
+
+		case database.ProviderSuwayomi:
+			rawChID, ok := ExtractRemoteBookID(book.FileID)
+			if !ok {
+				return nil, fmt.Errorf("invalid suwayomi chapter file_id %q", book.FileID)
+			}
+			chID, convErr := strconv.Atoi(rawChID)
+			if convErr != nil || chID <= 0 {
+				return nil, fmt.Errorf("invalid suwayomi chapter id %q", rawChID)
+			}
+			pagePaths, fetchErr := m.suwayomiFetchChapterPages(ctx, acct, rt, chID)
+			if fetchErr != nil {
+				return nil, fetchErr
+			}
+			cached = make([]cachedVirtualPage, 0, len(pagePaths))
+			for i, pPath := range pagePaths {
+				trimmedPath := strings.TrimSpace(pPath)
+				name := path.Base(trimmedPath)
+				if name == "" || name == "." || name == "/" {
+					name = fmt.Sprintf("%04d.jpg", i+1)
+				}
+				mime := mimeTypeFromName(name)
+				if mime == "" {
+					mime = "image/jpeg"
+				}
+				if mimeTypeFromName(name) == "" {
+					name = fmt.Sprintf("%04d%s", i+1, extFromMimeType(mime))
+				}
+				cached = append(cached, cachedVirtualPage{
+					page: VirtualPage{
+						Index:     i + 1,
+						Name:      name,
+						MediaType: mime,
+					},
+					remotePath: trimmedPath,
+				})
+			}
+
+		default:
+			return nil, fmt.Errorf("%w: %s", ErrUnsupportedProvider, provider)
+		}
+
+		if len(cached) > 0 {
+			m.putCachedVirtualPages(memKey, cached)
+			m.recordVirtualPageSummary(ctx, book.ID, ver, len(cached), time.Since(started))
+			if m.cfg.hooks.OnBookPagesIndexed != nil {
+				m.cfg.hooks.OnBookPagesIndexed(book.ID, len(cached))
+			}
+		}
+		return cached, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	cached, _ := val.([]cachedVirtualPage)
+	return extractVirtualPages(cached), nil
+}
+
+// ReadVirtualPage streams a single 1-based page from local cache.TypeRange or fetches,
+// validates, and caches it on demand from the pinned remote upstream.
+func (m *Manager) ReadVirtualPage(ctx context.Context, lib database.Library, book database.Book, pageNum int) (VirtualPageData, error) {
+	if m == nil || m.store == nil {
+		return VirtualPageData{}, errors.New("remote mount manager is not initialized")
+	}
+	if pageNum < 1 {
+		return VirtualPageData{}, fmt.Errorf("%w: %d", ErrInvalidPageNumber, pageNum)
+	}
+	provider := lib.EffectiveProvider()
+	if !database.IsRemoteMountProvider(provider) {
+		return VirtualPageData{}, fmt.Errorf("%w: %s", ErrUnsupportedProvider, provider)
+	}
+	if strings.TrimSpace(lib.RemoteAccountID) == "" {
+		return VirtualPageData{}, ErrAccountNotConfigured
+	}
+	remoteBookID, ok := ExtractRemoteBookID(book.FileID)
+	if !ok {
+		return VirtualPageData{}, fmt.Errorf("invalid remote book file_id %q", book.FileID)
+	}
+
+	ver := virtualBookVersion(book)
+	var keyPrefix string
+	switch provider {
+	case database.ProviderRemoteMA:
+		keyPrefix = "rma"
+	case database.ProviderSuwayomi:
+		keyPrefix = "suwa"
+	default:
+		return VirtualPageData{}, fmt.Errorf("%w: %s", ErrUnsupportedProvider, provider)
+	}
+	rangeKey := virtualPageRangeKey(keyPrefix, lib.ID, remoteBookID, ver, pageNum)
+
+	if m.cacheMgr != nil {
+		if raw, hit, err := m.cacheMgr.Get(ctx, cache.TypeRange, rangeKey); err == nil && hit {
+			if mediaType, vErr := validateRemoteImageData(raw); vErr == nil {
+				return VirtualPageData{
+					Data:      raw,
+					MediaType: mediaType,
+					FileName:  fmt.Sprintf("%04d%s", pageNum, extFromMimeType(mediaType)),
+				}, nil
+			}
+		}
+	}
+
+	acct, rt, err := m.loadAccountRuntime(ctx, lib.RemoteAccountID)
+	if err != nil {
+		return VirtualPageData{}, err
+	}
+
+	val, err, _ := rt.sf.Do("read_page:"+rangeKey, func() (any, error) {
+		if m.cacheMgr != nil {
+			if raw, hit, err := m.cacheMgr.Get(ctx, cache.TypeRange, rangeKey); err == nil && hit {
+				if mediaType, vErr := validateRemoteImageData(raw); vErr == nil {
+					return VirtualPageData{
+						Data:      raw,
+						MediaType: mediaType,
+						FileName:  fmt.Sprintf("%04d%s", pageNum, extFromMimeType(mediaType)),
+					}, nil
+				}
+			}
+		}
+
+		release, semErr := rt.acquirePageSlot(ctx)
+		if semErr != nil {
+			return VirtualPageData{}, semErr
+		}
+		defer release()
+
+		var (
+			raw       []byte
+			mediaType string
+			fetchErr  error
+		)
+		switch provider {
+		case database.ProviderRemoteMA:
+			raw, mediaType, fetchErr = m.maFetchBookPageBytes(ctx, acct, rt, remoteBookID, pageNum)
+		case database.ProviderSuwayomi:
+			raw, mediaType, fetchErr = m.readSuwayomiPageBytes(ctx, acct, rt, lib, book, ver, pageNum)
+		default:
+			return VirtualPageData{}, fmt.Errorf("%w: %s", ErrUnsupportedProvider, provider)
+		}
+		if fetchErr != nil {
+			return VirtualPageData{}, fetchErr
+		}
+
+		if m.cacheMgr != nil {
+			maxBytes := m.rangeCacheMaxBytes(ctx)
+			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			if database.OptionalCacheWrites(ctx) {
+				writeCtx = database.WithOptionalCacheWrites(writeCtx, m.logger)
+			}
+			putErr := m.cacheMgr.Put(writeCtx, cache.TypeRange, rangeKey, raw, maxBytes)
+			cancel()
+			if putErr != nil {
+				if filtered := database.OptionalCacheWriteError(ctx, "put remote page cache", putErr); filtered != nil {
+					m.logger.Warn("cache remote page failed", "key", rangeKey, "error", filtered)
+				}
+			}
+		}
+
+		return VirtualPageData{
+			Data:      raw,
+			MediaType: mediaType,
+			FileName:  fmt.Sprintf("%04d%s", pageNum, extFromMimeType(mediaType)),
+		}, nil
+	})
+	if err != nil {
+		return VirtualPageData{}, err
+	}
+	res, _ := val.(VirtualPageData)
+	return res, nil
+}
+
+func (m *Manager) readSuwayomiPageBytes(
+	ctx context.Context,
+	acct database.RemoteAccount,
+	rt *accountRuntime,
+	lib database.Library,
+	book database.Book,
+	ver string,
+	pageNum int,
+) ([]byte, string, error) {
+	memKey := book.ID + "\x00" + ver
+	if cached, ok := m.getCachedVirtualPages(memKey); ok {
+		if pageNum > len(cached) {
+			return nil, "", fmt.Errorf("%w: %d > %d", ErrInvalidPageNumber, pageNum, len(cached))
+		}
+		if pagePath := strings.TrimSpace(cached[pageNum-1].remotePath); pagePath != "" {
+			raw, mime, _, _, _, err := m.suwayomiFetchMediaBytes(ctx, acct, rt, pagePath, "")
+			return raw, mime, err
+		}
+	}
+
+	// If the chapter has a known manga ID, sourceOrder, and pageCount > 0, try direct REST page path first.
+	if book.PageCount > 0 {
+		if pageNum > book.PageCount {
+			return nil, "", fmt.Errorf("%w: %d > %d", ErrInvalidPageNumber, pageNum, book.PageCount)
+		}
+		if mangaID, ok := ExtractRemoteSeriesID(book.ParentCID); ok && strings.TrimSpace(book.PickCode) != "" {
+			directPath := fmt.Sprintf("/api/v1/manga/%s/chapter/%s/page/%d",
+				url.PathEscape(mangaID), url.PathEscape(strings.TrimSpace(book.PickCode)), pageNum-1)
+			raw, mime, _, _, statusCode, err := m.suwayomiFetchMediaBytes(ctx, acct, rt, directPath, "")
+			if err == nil {
+				return raw, mime, nil
+			}
+			if statusCode != http.StatusNotFound {
+				return nil, "", err
+			}
+		}
+	}
+
+	// Lazily resolve chapter pages via GraphQL fetchChapterPages once on first read.
+	pages, err := m.ListVirtualPages(ctx, lib, book)
+	if err != nil {
+		return nil, "", err
+	}
+	if pageNum > len(pages) {
+		return nil, "", fmt.Errorf("%w: %d > %d", ErrInvalidPageNumber, pageNum, len(pages))
+	}
+	cached, ok := m.getCachedVirtualPages(memKey)
+	if !ok || pageNum > len(cached) || strings.TrimSpace(cached[pageNum-1].remotePath) == "" {
+		return nil, "", fmt.Errorf("suwayomi page path unavailable for chapter %s page %d", book.FileID, pageNum)
+	}
+	raw, mime, _, _, _, err := m.suwayomiFetchMediaBytes(ctx, acct, rt, cached[pageNum-1].remotePath, "")
+	return raw, mime, err
+}
+
+// FetchVirtualCover proxies and validates a series or book cover from the pinned remote upstream.
+func (m *Manager) FetchVirtualCover(
+	ctx context.Context,
+	lib database.Library,
+	seriesOrBook, remoteID, ifNoneMatch string,
+) (VirtualCoverData, error) {
+	if m == nil || m.store == nil {
+		return VirtualCoverData{}, errors.New("remote mount manager is not initialized")
+	}
+	provider := lib.EffectiveProvider()
+	if !database.IsRemoteMountProvider(provider) {
+		return VirtualCoverData{}, fmt.Errorf("%w: %s", ErrUnsupportedProvider, provider)
+	}
+	if strings.TrimSpace(lib.RemoteAccountID) == "" {
+		return VirtualCoverData{}, ErrAccountNotConfigured
+	}
+	acct, rt, err := m.loadAccountRuntime(ctx, lib.RemoteAccountID)
+	if err != nil {
+		return VirtualCoverData{}, err
+	}
+
+	switch provider {
+	case database.ProviderRemoteMA:
+		return m.maFetchCoverBytes(ctx, acct, rt, seriesOrBook, remoteID, ifNoneMatch)
+	case database.ProviderSuwayomi:
+		thumbPath := m.resolveSuwayomiCoverPath(acct.ID, remoteID)
+		if thumbPath == "" {
+			return VirtualCoverData{}, errors.New("empty suwayomi cover target")
+		}
+		raw, mime, etag, notModified, _, fetchErr := m.suwayomiFetchMediaBytes(ctx, acct, rt, thumbPath, ifNoneMatch)
+		if fetchErr != nil {
+			return VirtualCoverData{}, fetchErr
+		}
+		if notModified {
+			return VirtualCoverData{ETag: etag, NotModified: true}, nil
+		}
+		return VirtualCoverData{
+			Data:        raw,
+			ContentType: mime,
+			ETag:        etag,
+		}, nil
+	default:
+		return VirtualCoverData{}, fmt.Errorf("%w: %s", ErrUnsupportedProvider, provider)
+	}
+}
+
+func (m *Manager) resolveSuwayomiCoverPath(accountID, remoteID string) string {
+	trimmed := strings.TrimSpace(remoteID)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return trimmed
+	}
+	mangaID := strings.TrimPrefix(trimmed, PrefixSuwayomiSeries)
+	mangaID = strings.TrimSpace(mangaID)
+	if mangaID == "" {
+		return ""
+	}
+	if cachedPath := m.getSuwayomiThumbPath(accountID, mangaID); cachedPath != "" {
+		return cachedPath
+	}
+	return "/api/v1/manga/" + url.PathEscape(mangaID) + "/thumbnail"
+}
+
+func (m *Manager) recordVirtualPageSummary(ctx context.Context, bookID, ver string, pageCount int, elapsed time.Duration) {
+	if m == nil || m.store == nil || bookID == "" || pageCount <= 0 {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := m.store.RecordArchiveIndexBuild(writeCtx, bookID, ver, "[]", pageCount, elapsed); err != nil {
+		if filtered := database.OptionalCacheWriteError(ctx, "record virtual page summary", err); filtered != nil {
+			m.logger.Warn("record virtual page summary failed", "book", bookID, "error", filtered)
+		}
+	}
+}
+
+func virtualPageRangeKey(prefix, libID, remoteBookID, ver string, pageNum int) string {
+	return fmt.Sprintf("%s:%s:%s:%s:%d", prefix, libID, remoteBookID, ver, pageNum)
+}
+
+func extractVirtualPages(items []cachedVirtualPage) []VirtualPage {
+	out := make([]VirtualPage, len(items))
+	for i, item := range items {
+		out[i] = item.page
+	}
+	return out
+}

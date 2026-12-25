@@ -1,0 +1,725 @@
+package remotemount
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
+)
+
+type maLibrariesResponse struct {
+	InstanceID string              `json:"instanceId"`
+	Libraries  []maLibraryListItem `json:"libraries"`
+}
+
+type maLibraryListItem struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	ProviderType    string `json:"providerType"`
+	SeriesCount     int    `json:"seriesCount"`
+	BookCount       int    `json:"bookCount"`
+	CatalogRevision int64  `json:"catalogRevision"`
+}
+
+type maSnapshotResponse struct {
+	InstanceID       string             `json:"instanceId"`
+	LibraryID        string             `json:"libraryId"`
+	LibraryName      string             `json:"libraryName"`
+	Cursor           string             `json:"cursor"`
+	NextCursor       string             `json:"nextCursor"`
+	CatalogRevision  int64              `json:"catalogRevision"`
+	FullSnapshot     bool               `json:"fullSnapshot"`
+	Unchanged        bool               `json:"unchanged"`
+	HasMore          bool               `json:"hasMore"`
+	Series           []maSnapshotSeries `json:"series"`
+	DeletedSeriesIDs []string           `json:"deletedSeriesIds"`
+}
+
+type maSnapshotSeries struct {
+	ID            string              `json:"id"`
+	Name          string              `json:"name"`
+	RelativePath  string              `json:"relativePath"`
+	OneShot       bool                `json:"oneShot"`
+	CoverRevision string              `json:"coverRevision"`
+	UpdatedAt     string              `json:"updatedAt"`
+	Metadata      *maSnapshotMetadata `json:"metadata"`
+	Books         []maSnapshotBook    `json:"books"`
+}
+
+type maSnapshotMetadata struct {
+	Title        string            `json:"title"`
+	Summary      string            `json:"summary"`
+	Status       string            `json:"status"`
+	Publisher    string            `json:"publisher"`
+	Language     string            `json:"language"`
+	AgeRating    *int              `json:"ageRating"`
+	IsNSFW       bool              `json:"isNsfw"`
+	BgmSubjectID int64             `json:"bgmSubjectId"`
+	Genres       []string          `json:"genres"`
+	Tags         []string          `json:"tags"`
+	Authors      []database.Author `json:"authors"`
+}
+
+type maSnapshotBook struct {
+	ID             string  `json:"id"`
+	Name           string  `json:"name"`
+	Title          string  `json:"title"`
+	Size           int64   `json:"size"`
+	SHA1           string  `json:"sha1"`
+	NumberSort     float64 `json:"numberSort"`
+	PageCount      int     `json:"pageCount"`
+	FileCreatedAt  string  `json:"fileCreatedAt"`
+	FileModifiedAt string  `json:"fileModifiedAt"`
+	UpdatedAt      string  `json:"updatedAt"`
+	ReadingDirHint string  `json:"readingDirHint"`
+}
+
+type maSSEEvent struct {
+	Event string
+	Data  string
+}
+
+type maErrorEnvelope struct {
+	Code  string `json:"code"`
+	Error string `json:"error"`
+}
+
+func applyMAAuthHeaders(req *http.Request, acct database.RemoteAccount, localInstanceID string) {
+	if localInstanceID != "" {
+		req.Header.Set(HeaderMAMountChain, localInstanceID)
+	}
+	switch acct.AuthMode {
+	case database.RemoteAuthModeAPIKey:
+		if acct.Secret != "" {
+			req.Header.Set("X-API-Key", acct.Secret)
+		}
+	case database.RemoteAuthModeBearer:
+		if acct.Secret != "" {
+			req.Header.Set("Authorization", "Bearer "+acct.Secret)
+		}
+	case database.RemoteAuthModeBasic:
+		if acct.Username != "" || acct.Secret != "" {
+			req.SetBasicAuth(acct.Username, acct.Secret)
+		}
+	}
+}
+
+func (m *Manager) localInstanceID(ctx context.Context) (string, error) {
+	if m == nil || m.store == nil {
+		return "", nil
+	}
+	return m.store.InstanceIdentityID(ctx)
+}
+
+func verifyMAInstanceID(localID, headerID, bodyID string) (string, error) {
+	upstreamID := strings.TrimSpace(bodyID)
+	if upstreamID == "" {
+		upstreamID = strings.TrimSpace(headerID)
+	}
+	if localID != "" && upstreamID != "" && strings.EqualFold(localID, upstreamID) {
+		return upstreamID, ErrSelfMountLoop
+	}
+	return upstreamID, nil
+}
+
+func classifyMAHTTPError(statusCode int, body []byte) error {
+	var env maErrorEnvelope
+	if len(body) > 0 && json.Unmarshal(body, &env) == nil {
+		if env.Code == "REMOTE_MOUNT_CYCLE_DETECTED" || env.Error == "REMOTE_MOUNT_CYCLE_DETECTED" {
+			return ErrMountCycleDetected
+		}
+		if env.Code == "REMOTE_SELF_MOUNT_LOOP" || env.Error == "REMOTE_SELF_MOUNT_LOOP" {
+			return ErrSelfMountLoop
+		}
+	}
+	if isTransientHTTPStatus(statusCode) {
+		return fmt.Errorf("%w: remote_ma upstream HTTP %d", ErrTransientUpstream, statusCode)
+	}
+	return fmt.Errorf("remote_ma upstream HTTP %d", statusCode)
+}
+
+func (m *Manager) maListLibraries(ctx context.Context, acct database.RemoteAccount, rt *accountRuntime) ([]RemoteTarget, error) {
+	localID, err := m.localInstanceID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := rt.waitRate(ctx); err != nil {
+		return nil, err
+	}
+	endpoint := strings.TrimRight(acct.BaseURL, "/") + "/api/v1/mount/libraries"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	applyMAAuthHeaders(req, acct, localID)
+
+	resp, err := rt.controlClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+	}
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxControlResponseSize))
+	if readErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrTransientUpstream, readErr)
+	}
+	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
+		return nil, loopErr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, classifyMAHTTPError(resp.StatusCode, body)
+	}
+
+	var payload maLibrariesResponse
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("decode remote_ma libraries response: %w", err)
+	}
+	upstreamID, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), payload.InstanceID)
+	if loopErr != nil {
+		return nil, loopErr
+	}
+	if upstreamID != "" && acct.ID != "" && acct.RemoteInstanceID != upstreamID && m.store != nil {
+		_ = m.store.UpdateRemoteAccountInstanceID(ctx, acct.ID, upstreamID)
+	}
+
+	targets := make([]RemoteTarget, 0, len(payload.Libraries))
+	for _, item := range payload.Libraries {
+		if strings.TrimSpace(item.ID) == "" {
+			continue
+		}
+		targets = append(targets, RemoteTarget{
+			ID:          strings.TrimSpace(item.ID),
+			Name:        nonEmptyString(strings.TrimSpace(item.Name), strings.TrimSpace(item.ID)),
+			Kind:        database.RemoteAccountKindMangaAlpha,
+			SeriesCount: item.SeriesCount,
+			BookCount:   item.BookCount,
+		})
+	}
+	return targets, nil
+}
+
+func (m *Manager) maFetchSnapshotPage(
+	ctx context.Context,
+	acct database.RemoteAccount,
+	rt *accountRuntime,
+	targetID, cursor string,
+	limit int,
+) (maSnapshotResponse, string, error) {
+	localID, err := m.localInstanceID(ctx)
+	if err != nil {
+		return maSnapshotResponse{}, "", err
+	}
+	if err := rt.waitRate(ctx); err != nil {
+		return maSnapshotResponse{}, "", err
+	}
+	if limit <= 0 {
+		limit = defaultSnapshotLimit
+	}
+	q := url.Values{}
+	if strings.TrimSpace(cursor) != "" {
+		q.Set("cursor", strings.TrimSpace(cursor))
+	}
+	q.Set("limit", strconv.Itoa(limit))
+	endpoint := strings.TrimRight(acct.BaseURL, "/") + "/api/v1/mount/libraries/" + url.PathEscape(strings.TrimSpace(targetID)) + "/snapshot?" + q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return maSnapshotResponse{}, "", err
+	}
+	req.Header.Set("Accept", "application/json")
+	applyMAAuthHeaders(req, acct, localID)
+
+	resp, err := rt.controlClient.Do(req)
+	if err != nil {
+		return maSnapshotResponse{}, "", fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+	}
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxControlResponseSize))
+	if readErr != nil {
+		return maSnapshotResponse{}, "", fmt.Errorf("%w: %v", ErrTransientUpstream, readErr)
+	}
+	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
+		return maSnapshotResponse{}, "", loopErr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return maSnapshotResponse{}, "", classifyMAHTTPError(resp.StatusCode, body)
+	}
+
+	payload, err := decodeMASnapshotJSON(body)
+	if err != nil {
+		return maSnapshotResponse{}, "", err
+	}
+	upstreamID, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), payload.InstanceID)
+	if loopErr != nil {
+		return maSnapshotResponse{}, "", loopErr
+	}
+	return payload, upstreamID, nil
+}
+
+func decodeMASnapshotJSON(raw []byte) (maSnapshotResponse, error) {
+	var payload maSnapshotResponse
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return maSnapshotResponse{}, fmt.Errorf("decode remote_ma snapshot: %w", err)
+	}
+	return payload, nil
+}
+
+func (m *Manager) maFetchBookPages(
+	ctx context.Context,
+	acct database.RemoteAccount,
+	rt *accountRuntime,
+	remoteBookID string,
+) ([]VirtualPage, error) {
+	localID, err := m.localInstanceID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := rt.waitRate(ctx); err != nil {
+		return nil, err
+	}
+
+	base := strings.TrimRight(acct.BaseURL, "/")
+	escapedID := url.PathEscape(strings.TrimSpace(remoteBookID))
+	pagesURL := base + "/api/v1/books/" + escapedID + "/pages"
+	pages, statusCode, err := m.maFetchPagesEndpoint(ctx, acct, rt, localID, pagesURL)
+	if err == nil {
+		return pages, nil
+	}
+	if statusCode != http.StatusNotFound && statusCode != http.StatusMethodNotAllowed && statusCode != http.StatusNotImplemented {
+		return nil, err
+	}
+
+	if err := rt.waitRate(ctx); err != nil {
+		return nil, err
+	}
+	manifestURL := base + "/api/v1/books/" + escapedID + "/manifest"
+	manifestPages, _, manifestErr := m.maFetchPagesEndpoint(ctx, acct, rt, localID, manifestURL)
+	if manifestErr != nil {
+		return nil, manifestErr
+	}
+	return manifestPages, nil
+}
+
+func (m *Manager) maFetchPagesEndpoint(
+	ctx context.Context,
+	acct database.RemoteAccount,
+	rt *accountRuntime,
+	localID, endpoint string,
+) ([]VirtualPage, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "application/json")
+	applyMAAuthHeaders(req, acct, localID)
+
+	resp, err := rt.controlClient.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+	}
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxControlResponseSize))
+	if readErr != nil {
+		return nil, resp.StatusCode, fmt.Errorf("%w: %v", ErrTransientUpstream, readErr)
+	}
+	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
+		return nil, resp.StatusCode, loopErr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, resp.StatusCode, classifyMAHTTPError(resp.StatusCode, body)
+	}
+	pages, err := parseMAPagesOrManifestJSON(body)
+	return pages, resp.StatusCode, err
+}
+
+// parseMAPagesOrManifestJSON decodes either Komga/MangaAlpha /pages arrays or RWPM/Divina /manifest payloads.
+func parseMAPagesOrManifestJSON(raw []byte) ([]VirtualPage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty pages response")
+	}
+
+	type rawPage struct {
+		Number    int    `json:"number"`
+		Index     int    `json:"index"`
+		FileName  string `json:"fileName"`
+		Name      string `json:"name"`
+		Title     string `json:"title"`
+		Href      string `json:"href"`
+		MediaType string `json:"mediaType"`
+		Type      string `json:"type"`
+		Width     int    `json:"width"`
+		Height    int    `json:"height"`
+	}
+
+	var list []rawPage
+	if trimmed[0] == '[' {
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return nil, fmt.Errorf("decode pages array: %w", err)
+		}
+	} else {
+		var manifest struct {
+			Pages        []rawPage `json:"pages"`
+			ReadingOrder []rawPage `json:"readingOrder"`
+		}
+		if err := json.Unmarshal(trimmed, &manifest); err != nil {
+			return nil, fmt.Errorf("decode manifest object: %w", err)
+		}
+		if len(manifest.Pages) > 0 {
+			list = manifest.Pages
+		} else {
+			list = manifest.ReadingOrder
+		}
+	}
+
+	out := make([]VirtualPage, 0, len(list))
+	for i, item := range list {
+		idx := item.Number
+		if idx <= 0 {
+			idx = item.Index
+		}
+		if idx <= 0 {
+			idx = i + 1
+		}
+		mediaType := nonEmptyString(strings.TrimSpace(item.MediaType), strings.TrimSpace(item.Type))
+		name := nonEmptyString(strings.TrimSpace(item.FileName), strings.TrimSpace(item.Name))
+		if name == "" {
+			name = strings.TrimSpace(item.Title)
+		}
+		if name == "" && strings.TrimSpace(item.Href) != "" {
+			if u, uErr := url.Parse(strings.TrimSpace(item.Href)); uErr == nil {
+				base := strings.TrimSpace(u.Path)
+				if slash := strings.LastIndexByte(base, '/'); slash >= 0 {
+					base = base[slash+1:]
+				}
+				name = base
+			}
+		}
+		if mediaType == "" && name != "" {
+			mediaType = mimeTypeFromName(name)
+		}
+		if mediaType == "" {
+			mediaType = "image/jpeg"
+		}
+		if name == "" {
+			name = fmt.Sprintf("%04d%s", idx, extFromMimeType(mediaType))
+		}
+		w := max(0, item.Width)
+		h := max(0, item.Height)
+		out = append(out, VirtualPage{
+			Index:     idx,
+			Name:      name,
+			MediaType: mediaType,
+			Width:     w,
+			Height:    h,
+		})
+	}
+	return out, nil
+}
+
+func (m *Manager) maFetchBookPageBytes(
+	ctx context.Context,
+	acct database.RemoteAccount,
+	rt *accountRuntime,
+	remoteBookID string,
+	pageNum int,
+) ([]byte, string, error) {
+	localID, err := m.localInstanceID(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := rt.waitRate(ctx); err != nil {
+		return nil, "", err
+	}
+
+	endpoint := strings.TrimRight(acct.BaseURL, "/") + "/api/v1/books/" +
+		url.PathEscape(strings.TrimSpace(remoteBookID)) + "/pages/" + strconv.Itoa(pageNum)
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	applyMAAuthHeaders(req, acct, localID)
+
+	resp, err := rt.mediaClient.Do(req)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+	}
+	defer resp.Body.Close()
+
+	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
+		return nil, "", loopErr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return nil, "", classifyMAHTTPError(resp.StatusCode, errBody)
+	}
+
+	idleReader := netguard.NewIdleTimeoutReader(resp.Body, mediaReadIdleTimeout, cancel)
+	defer idleReader.Close()
+
+	data, err := io.ReadAll(io.LimitReader(idleReader, maxRemoteImageBytes+1))
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: %v", ErrTransientUpstream, err)
+	}
+	if len(data) > maxRemoteImageBytes {
+		return nil, "", fmt.Errorf("%w: page exceeds max bytes", ErrInvalidRemoteImage)
+	}
+	mediaType, err := validateRemoteImageData(data)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, mediaType, nil
+}
+
+func (m *Manager) maFetchCoverBytes(
+	ctx context.Context,
+	acct database.RemoteAccount,
+	rt *accountRuntime,
+	seriesOrBook, remoteID, ifNoneMatch string,
+) (VirtualCoverData, error) {
+	localID, err := m.localInstanceID(ctx)
+	if err != nil {
+		return VirtualCoverData{}, err
+	}
+	if err := rt.waitRate(ctx); err != nil {
+		return VirtualCoverData{}, err
+	}
+
+	cleanID := strings.TrimSpace(remoteID)
+	cleanID = strings.TrimPrefix(cleanID, PrefixRMASeries)
+	cleanID = strings.TrimPrefix(cleanID, PrefixRMABook)
+	if cleanID == "" {
+		return VirtualCoverData{}, errors.New("empty remote cover ID")
+	}
+	resource := "series"
+	if strings.EqualFold(strings.TrimSpace(seriesOrBook), "book") {
+		resource = "books"
+	}
+	endpoint := strings.TrimRight(acct.BaseURL, "/") + "/api/v1/" + resource + "/" + url.PathEscape(cleanID) + "/thumbnail"
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return VirtualCoverData{}, err
+	}
+	applyMAAuthHeaders(req, acct, localID)
+	if inm := strings.TrimSpace(ifNoneMatch); inm != "" {
+		req.Header.Set("If-None-Match", inm)
+	}
+
+	resp, err := rt.mediaClient.Do(req)
+	if err != nil {
+		return VirtualCoverData{}, fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+	}
+	defer resp.Body.Close()
+
+	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
+		return VirtualCoverData{}, loopErr
+	}
+	etag := strings.TrimSpace(resp.Header.Get("ETag"))
+	if resp.StatusCode == http.StatusNotModified {
+		return VirtualCoverData{ETag: etag, NotModified: true}, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return VirtualCoverData{}, classifyMAHTTPError(resp.StatusCode, errBody)
+	}
+
+	idleReader := netguard.NewIdleTimeoutReader(resp.Body, mediaReadIdleTimeout, cancel)
+	defer idleReader.Close()
+
+	data, err := io.ReadAll(io.LimitReader(idleReader, maxRemoteImageBytes+1))
+	if err != nil {
+		return VirtualCoverData{}, fmt.Errorf("%w: %v", ErrTransientUpstream, err)
+	}
+	if len(data) > maxRemoteImageBytes {
+		return VirtualCoverData{}, fmt.Errorf("%w: cover exceeds max bytes", ErrInvalidRemoteImage)
+	}
+	mediaType, err := validateRemoteImageData(data)
+	if err != nil {
+		return VirtualCoverData{}, err
+	}
+	return VirtualCoverData{
+		Data:        data,
+		ContentType: mediaType,
+		ETag:        etag,
+	}, nil
+}
+
+func (m *Manager) pushRemoteMAProgress(ctx context.Context, item progressPushItem) error {
+	acct, rt, err := m.loadAccountRuntime(ctx, item.accountID)
+	if err != nil {
+		return err
+	}
+	if !acct.PushProgress || acct.Kind != database.RemoteAccountKindMangaAlpha {
+		return nil
+	}
+	localID, err := m.localInstanceID(ctx)
+	if err != nil {
+		return err
+	}
+	if err := rt.waitRate(ctx); err != nil {
+		return err
+	}
+
+	payload := map[string]any{
+		"completed": item.completed,
+	}
+	if item.page > 0 {
+		payload["page"] = item.page
+	}
+	rawBody, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	endpoint := strings.TrimRight(acct.BaseURL, "/") + "/api/v1/books/" +
+		url.PathEscape(strings.TrimSpace(item.remoteBookID)) + "/read-progress"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewReader(rawBody))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-FK115-Progress-Client-Updated-At", item.updatedAt.UTC().Format(time.RFC3339Nano))
+	applyMAAuthHeaders(req, acct, localID)
+
+	resp, err := rt.controlClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
+		return loopErr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return classifyMAHTTPError(resp.StatusCode, body)
+	}
+	return nil
+}
+
+func (m *Manager) streamRemoteMAEvents(
+	ctx context.Context,
+	accountID, targetID string,
+	eventCh chan<- maSSEEvent,
+) error {
+	acct, rt, err := m.loadAccountRuntime(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	localID, err := m.localInstanceID(ctx)
+	if err != nil {
+		return err
+	}
+	if err := rt.waitRate(ctx); err != nil {
+		return err
+	}
+
+	endpoint := strings.TrimRight(acct.BaseURL, "/") + "/api/v1/mount/libraries/" +
+		url.PathEscape(strings.TrimSpace(targetID)) + "/events"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Cache-Control", "no-cache")
+	applyMAAuthHeaders(req, acct, localID)
+
+	resp, err := rt.streamClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
+		return loopErr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return classifyMAHTTPError(resp.StatusCode, body)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 16<<10), 256<<10)
+
+	var (
+		curEvent string
+		curData  strings.Builder
+	)
+	flush := func() error {
+		if curEvent == "" && curData.Len() == 0 {
+			return nil
+		}
+		ev := maSSEEvent{
+			Event: strings.TrimSpace(curEvent),
+			Data:  strings.TrimSpace(curData.String()),
+		}
+		curEvent = ""
+		curData.Reset()
+		if strings.EqualFold(ev.Event, "ping") || strings.EqualFold(ev.Event, "heartbeat") {
+			return nil
+		}
+		select {
+		case eventCh <- ev:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" {
+			if err := flush(); err != nil {
+				return err
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		field, value, hasColon := strings.Cut(line, ":")
+		if !hasColon {
+			continue
+		}
+		value = strings.TrimPrefix(value, " ")
+		switch field {
+		case "event":
+			curEvent = value
+		case "data":
+			if curData.Len() > 0 {
+				curData.WriteByte('\n')
+			}
+			curData.WriteString(value)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	return io.EOF
+}
