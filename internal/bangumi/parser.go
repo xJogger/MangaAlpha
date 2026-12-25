@@ -14,6 +14,7 @@ type ParsedQuery struct {
 	Raw             string   `json:"raw"`
 	Candidates      []string `json:"candidates"`
 	Authors         []string `json:"authors"`
+	SoftAuthors     []string `json:"softAuthors,omitempty"`
 	Publisher       string   `json:"publisher"`
 	EditionHints    []string `json:"editionHints"`
 	SubfolderSuffix string   `json:"subfolderSuffix,omitempty"`
@@ -366,7 +367,9 @@ func parseCoreName(rawName string) ParsedQuery {
 		}
 	}
 
+	isUnbracketed := !strings.ContainsAny(simp, "[]【】")
 	var candidates []string
+	var softAuthors []string
 	var compoundTitles []compoundTitle
 	var addCandidate func(val string, depth int, allowCompound bool)
 	addCandidate = func(val string, depth int, allowCompound bool) {
@@ -409,8 +412,70 @@ func parseCoreName(rawName string) ParsedQuery {
 				if numericPunctuationRe.MatchString(base) {
 					continue
 				}
+				// On unbracketed underscore-delimited filenames ("040_Title_SubTitle_Author_v01-04"),
+				// reconstruct space-joined full title + prefix-minus-trailing-author instead of
+				// exploding every underscore into bare stem fragments that hijack parent series.
+				// Inside bracketed tokens ("[AliasA_AliasB_AliasC]"), "_" remains an alias separator.
+				if isUnbracketed && strings.Contains(base, "_") {
+					rawUParts := strings.Split(base, "_")
+					uParts := make([]string, 0, len(rawUParts))
+					for _, up := range rawUParts {
+						up = strings.TrimSpace(up)
+						if up != "" {
+							uParts = append(uParts, up)
+						}
+					}
+					if len(uParts) >= 2 {
+						fullSpaced := cleanTitleSurface(strings.Join(uParts, " "))
+						if len([]rune(fullSpaced)) >= 2 && !isNoiseBracket(fullSpaced) {
+							candidates = appendUniqueText(candidates, fullSpaced)
+						}
+						last := uParts[len(uParts)-1]
+						prefixMinusLast := cleanTitleSurface(strings.Join(uParts[:len(uParts)-1], " "))
+						if len([]rune(prefixMinusLast)) >= 2 && !isNoiseBracket(prefixMinusLast) {
+							candidates = appendUniqueText(candidates, prefixMinusLast)
+							if strings.ContainsAny(prefixMinusLast, "/／|｜") {
+								for _, slashSub := range strings.FieldsFunc(prefixMinusLast, func(r rune) bool { return r == '/' || r == '／' || r == '|' || r == '｜' }) {
+									slashSub = cleanTitleSurface(slashSub)
+									if len([]rune(slashSub)) >= 2 && !isNoiseBracket(slashSub) {
+										candidates = appendUniqueText(candidates, slashSub)
+									}
+								}
+							}
+						}
+						if len(authors) == 0 && len([]rune(last)) >= 2 && !isNoiseBracket(last) && matchPublisher(last) == "" {
+							for _, sa := range splitAuthorsToken(last) {
+								if len([]rune(sa)) >= 2 && !isNoiseBracket(sa) && matchPublisher(sa) == "" {
+									softAuthors = appendUniqueText(softAuthors, sa)
+								}
+							}
+						}
+						// Support two-word Latin pen names at the tail (e.g. "045_Title_First_Last_v01-06").
+						if len(uParts) >= 3 && isASCIIAlphaWord(uParts[len(uParts)-2]) && isASCIIAlphaWord(uParts[len(uParts)-1]) {
+							prefixMinus2 := cleanTitleSurface(strings.Join(uParts[:len(uParts)-2], " "))
+							if len([]rune(prefixMinus2)) >= 2 && !isNoiseBracket(prefixMinus2) {
+								candidates = appendUniqueText(candidates, prefixMinus2)
+							}
+							if len(authors) == 0 {
+								softAuthors = appendUniqueText(softAuthors, uParts[len(uParts)-2]+" "+uParts[len(uParts)-1])
+							}
+						}
+						// For 2-segment underscore names, also keep the right segment as fallback
+						// in case the layout is "Author_Title" or "AliasA_AliasB".
+						if len(uParts) == 2 {
+							rightClean := cleanTitleSurface(last)
+							if len([]rune(rightClean)) >= 2 && !isNoiseBracket(rightClean) {
+								candidates = appendUniqueText(candidates, rightClean)
+							}
+						}
+					}
+				}
 				_, issueStart, issueEnd, hasIssue := extractMagazineIssueSpan(base)
-				for _, sep := range []string{"_", "／", "/", " - ", " — ", " ─ ", "※", "：", ":", "～", "~", "-"} {
+				seps := []string{"|", "｜", "／", "/", " - ", " — ", " ─ ", "※", "：", ":", "～", "~", "-"}
+				if !isUnbracketed {
+					seps = append([]string{"_"}, seps...)
+				}
+				for _, sep := range seps {
 					if strings.Contains(base, sep) {
 						if hasIssue && (sep == "-" || (sep == "/" && !strings.Contains(base[:issueStart], "/") && !strings.Contains(base[issueEnd:], "/"))) {
 							continue
@@ -454,14 +519,22 @@ func parseCoreName(rawName string) ParsedQuery {
 			left := cleanTitleSurface(parts[0])
 			right := cleanTitleSurface(parts[1])
 			if left != "" && right != "" {
-				addCandidate(outsideWithParens, 0, true)
-				addCandidate(right, 0, false)
+				if len([]rune(left)) >= 2 && !isNoiseBracket(left) && matchPublisher(left) == "" {
+					for _, sa := range splitAuthorsToken(left) {
+						if len([]rune(sa)) >= 2 && !isNoiseBracket(sa) && matchPublisher(sa) == "" {
+							softAuthors = appendUniqueText(softAuthors, sa)
+						}
+					}
+				}
+				addCandidate(outsideWithParens, 0, false)
+				addCandidate(right, 0, !strings.ContainsAny(right, "/／"))
 				addCandidate(left, 0, false)
 			} else {
 				addCandidate(outsideWithParens, 0, true)
 			}
 		} else {
-			addCandidate(outsideWithParens, 0, true)
+			allowComp := !strings.Contains(outsideWithParens, "_")
+			addCandidate(outsideWithParens, 0, allowComp)
 		}
 	}
 	for i, tok := range titleTokens {
@@ -483,10 +556,24 @@ func parseCoreName(rawName string) ParsedQuery {
 		Raw:            rawName,
 		Candidates:     candidates,
 		Authors:        authors,
+		SoftAuthors:    softAuthors,
 		Publisher:      publisher,
 		EditionHints:   editionHints,
 		compoundTitles: compoundTitles,
 	}
+}
+
+func isASCIIAlphaWord(s string) bool {
+	if len(s) < 2 || len(s) > 24 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '\'') {
+			return false
+		}
+	}
+	return true
 }
 
 func splitCompoundTitle(s string) []string {

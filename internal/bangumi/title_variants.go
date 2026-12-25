@@ -929,6 +929,20 @@ func stripSubtitleSurfaceNoise(raw string) string {
 		return ""
 	}
 	s = stripUnclosedTail(s)
+	// Strip trailing noise/region parentheticals such as "（境外版）" / "(电子版)" so they
+	// never survive into subtitle extraction as fake Han subtitles.
+	for {
+		m := trailingParenRe.FindString(s)
+		if m == "" {
+			break
+		}
+		inner := strings.TrimSpace(strings.Trim(strings.TrimSpace(m), "()（）"))
+		if inner != "" && (isNoiseBracket(inner) || subtitleNoiseTokenRe.MatchString(inner) || matchPublisher(inner) != "") {
+			s = strings.TrimSpace(strings.TrimSuffix(s, m))
+			continue
+		}
+		break
+	}
 	s = strings.TrimSpace(editionRe.ReplaceAllString(s, " "))
 	s = cleanTitleSurface(s)
 	// Strip trailing standalone format/region/cosmetic tokens separated by whitespace.
@@ -940,6 +954,15 @@ func stripSubtitleSurfaceNoise(raw string) string {
 		fields = fields[1:]
 	}
 	return strings.TrimSpace(strings.Join(fields, " "))
+}
+
+func hasKanaRunes(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) {
+			return true
+		}
+	}
+	return false
 }
 
 func extractDistinctLatinCore(stem string) string {
@@ -1048,19 +1071,29 @@ func analyzeSubtitleQuery(query ParsedQuery) subtitleQueryContext {
 		left := strings.TrimSpace(surf[:bangIdx])
 		right := strings.TrimSpace(strings.TrimLeft(surf[bangIdx+sepLen:], "!！ \t　"))
 		leftHan := extractHanRunes(left)
+		leftKey := NormalizeMatchKey(normalizeNoToZhi(left))
 		rightHan := extractHanRunes(right)
-		if len([]rune(leftHan)) >= 2 && len([]rune(rightHan)) >= 2 && !isNonSubtitleNoiseSegment(right) {
+		// Skip mid-sentence light-novel exclamations ("...！？... 完结篇 暗夜终章") where
+		// the right side is itself a long multi-clause continuation (>10 Han chars) so the
+		// rightmost subtitle separator in step 2 isolates the true trailing subtitle.
+		// For pure-Latin left stems (e.g. "Oui Chef！是的主廚！", "SPARK！～火花～"), require
+		// an explicit arc/spinoff suffix on right so bilingual "English! ChineseTitle" pairs
+		// are never mistaken for missing subtitles.
+		rightIsExplicitArc := isIndependentCJKArcTail(right) || spinoffMarkerRe.MatchString(right)
+		if (len([]rune(leftHan)) >= 2 || (len([]rune(leftKey)) >= 3 && (hasKanaRunes(left) || rightIsExplicitArc))) &&
+			len([]rune(rightHan)) >= 2 && len([]rune(rightHan)) <= 10 && !isNonSubtitleNoiseSegment(right) {
 			// Distinguish leading generation prefix (e.g. "活力!闹剧一家": short 2-3 Han prefix,
-			// right side is NOT a chapter/arc suffix) vs "Stem! SubTitle" (e.g. "守护星月！解印之章").
+			// right side is NOT a chapter/arc suffix) vs "Stem! SubTitle" (e.g. "守护星月！解印之章",
+			// "BLAME! 失落的星海回廊").
 			rightNorm := normalizeNoToZhi(right)
 			rightIsArc := strings.HasSuffix(rightNorm, "篇") || strings.HasSuffix(rightNorm, "之章") || strings.HasSuffix(rightNorm, "之卷")
-			if !rightIsArc && len([]rune(leftHan)) <= 3 && len([]rune(rightHan)) >= len([]rune(leftHan)) {
+			if !rightIsArc && len([]rune(leftHan)) >= 2 && len([]rune(leftHan)) <= 3 && len([]rune(rightHan)) >= len([]rune(leftHan)) {
 				ctx.genPrefixRaw = left
 				ctx.genPrefixHan = leftHan
 				ctx.genBaseKey = NormalizeMatchKey(rightNorm)
 			} else {
 				ctx.stemRaw = left
-				ctx.stemKey = NormalizeMatchKey(normalizeNoToZhi(left))
+				ctx.stemKey = leftKey
 				ctx.stemHanKey = leftHan
 				ctx.stemLatinCore = extractDistinctLatinCore(left)
 				ctx.subRaw = right
@@ -1115,18 +1148,22 @@ func analyzeSubtitleQuery(query ParsedQuery) subtitleQueryContext {
 		}
 		leftHan := extractHanRunes(left)
 		// Skip bilingual "English Title + Chinese Translation" splits where the left side has
-		// zero Han characters and is not a compact 2..4-letter all-caps series acronym followed
-		// directly by a Chinese subtitle (e.g. "STARLIGHT ECHO星光回响", "KAZE~疾风", "IRON BEAST铁兽物语").
+		// zero Han characters, EXCEPT when left is a compact uppercase acronym ("XYZ 失乐园"),
+		// left is a Japanese Kana title ("しゅばりえーる 失落的星海回廊"), or right carries an
+		// explicit independent arc/spinoff suffix ("完结篇 / 外传 / 之章 / 之卷").
 		if len([]rune(leftHan)) < 2 {
 			rightStartsLatin := len(right) > 0 && isASCIIAlphaByte(right[0])
 			isCompactAcronym := !rightStartsLatin && !strings.ContainsAny(left, " \t") && len(left) >= 2 && len(left) <= 4 && left == strings.ToUpper(left) && extractDistinctLatinCore(left) != ""
-			if !isCompactAcronym {
+			isKanaStem := len([]rune(leftKey)) >= 3 && hasKanaRunes(left)
+			isExplicitArcSub := !rightStartsLatin && len([]rune(leftKey)) >= 3 &&
+				(isIndependentCJKArcTail(right) || spinoffMarkerRe.MatchString(right))
+			if !isCompactAcronym && !isKanaStem && !isExplicitArcSub {
 				i = j
 				continue
 			}
 		}
 		// Skip symmetric publisher cover taglines wrapped in matching dashes (e.g. "Title-封面宣传语-"),
-		// checking query.Raw as well since cleanTitleSurface trims a trailing '-'.
+		// checking query.Raw as well since cleanTitleSurface trims trailing '-'.
 		if surf[byteOffsets[j]] == '-' {
 			cleanRight := strings.TrimSuffix(right, "-")
 			rawSimp := ToSimplified(query.Raw)
@@ -1271,16 +1308,21 @@ func candidateIsSubtitleParentHijack(subCtx subtitleQueryContext, cand SubjectCa
 	candAllSurface := strings.Join(surfParts, " ")
 
 	fullRunes := len([]rune(subCtx.fullKey))
+	subMissingFromCand := subCtx.subHanKey != "" && hanRecallIgnoringDe(subCtx.subHanKey, candAllSurface) < 0.50
 	// If any candidate title already covers >= 80% of the full query key with strong match
 	// (including cross-script LCP transliteration such as "舞勇传卡塔卡塔" <-> "舞勇传KATAKATA"),
-	// it is NOT a bare parent stem.
+	// it is NOT a bare parent stem — EXCEPT when the candidate is strictly shorter than a
+	// long light-novel query and completely omits an explicit non-edition subtitle tail.
 	for _, ck := range candKeys {
 		if ck == subCtx.fullKey {
 			return false
 		}
 		cLen := len([]rune(ck))
 		if fullRunes > 0 && float64(cLen)/float64(fullRunes) >= 0.80 {
-			if strings.HasPrefix(ck, subCtx.fullKey) || strings.HasPrefix(subCtx.fullKey, ck) || charMultisetF1(subCtx.fullKey, ck) >= 0.80 {
+			if strings.HasPrefix(ck, subCtx.fullKey) {
+				return false
+			}
+			if !subMissingFromCand && (strings.HasPrefix(subCtx.fullKey, ck) || charMultisetF1(subCtx.fullKey, ck) >= 0.80) {
 				return false
 			}
 			if lcpSc, _, _, crossS := lcpTitleSimilarity(subCtx.fullKey, ck); lcpSc > 0 && crossS {

@@ -182,6 +182,8 @@ func computeHeadBCandidateMetrics(
 	spCtx := analyzeSpinoffQuery(query)
 	subCtx := analyzeSubtitleQuery(query)
 	queryHasDoujinOOD := HasExplicitDoujinOODMarker(query.Raw)
+	queryHasConvOOD := HasExplicitConventionOODMarker(query.Raw)
+	queryHasArtMagOOD := HasExplicitArtbookOrMagazineOODMarker(query.Raw)
 
 	metrics := make([]headBCandidateMetrics, n)
 	rawBases := make([]float64, n)
@@ -554,6 +556,44 @@ func computeHeadBCandidateMetrics(
 		if len(effQAuthors) > 0 {
 			coauthRatio = float64(matchedQA) / float64(len(effQAuthors))
 		}
+		// Positive-only soft author disambiguation (from unbracketed "Author - Title" or
+		// "042_Title_Author_v01-08"): boosts when matching a real candidate creator while
+		// never inflicting authorMismatch or sameScriptAuthorConflict on non-matches.
+		var softMatchedRaws []string
+		if len(effQAuthors) == 0 && len(query.SoftAuthors) > 0 && len(cAuthorKeys) > 0 {
+			for _, sa := range query.SoftAuthors {
+				sak := NormalizeMatchKey(sa)
+				if len([]rune(sak)) < 2 || sak == matchedQK {
+					continue
+				}
+				hitThis := false
+				for _, cak := range cAuthorKeys {
+					if sak == cak {
+						authExact = 1.0
+						authFuzzy = 1.0
+						hitThis = true
+						break
+					}
+				}
+				if !hitThis {
+					for _, caRaw := range cAuthorRaw {
+						if authorsMatch(sa, caRaw) {
+							authFuzzy = 1.0
+							hitThis = true
+							break
+						}
+					}
+				}
+				if hitThis {
+					matchedQA++
+					softMatchedRaws = append(softMatchedRaws, sa)
+				}
+			}
+			if matchedQA > 0 {
+				hasQA = 1.0
+				coauthRatio = float64(matchedQA) / float64(len(query.SoftAuthors))
+			}
+		}
 
 		// Platform & media (F14..F18)
 		plat := cand.Platform
@@ -895,7 +935,11 @@ func computeHeadBCandidateMetrics(
 		// Skip phonetic F1 computation on exact matches (O(1) fast path = 1.0).
 		copy(m.feats40[:32], f[:])
 		yearCompat := releaseYearUpperCompat(query.Raw, cand.ReleaseDate)
-		doujinOODVeto := queryHasDoujinOOD && !candidateLooksDoujinOrEvent(cand)
+		// Artbook/magazine OOD veto only blocks serialized multi-volume comics from being
+		// hijacked by "[Author] Title 公式画集 Artbook" while preserving genuine single-volume
+		// Bangumi artbooks/guidebooks whose canonical title omits the word "画集".
+		artMagHijacksSeries := queryHasArtMagOOD && cand.IsSeries && (effVols == 0 || effVols >= 2) && !candidateLooksArtbookOrMagazine(cand)
+		doujinOODVeto := (queryHasDoujinOOD && !candidateLooksDoujinOrEvent(cand, queryHasConvOOD)) || artMagHijacksSeries
 		phonF1 := 1.0
 		if !isExact {
 			phonF1 = bestCandidatePhoneticF1(qRawTitles, cand)
@@ -981,10 +1025,13 @@ func computeHeadBCandidateMetrics(
 		m.spinoffSuffixExactHit = spinoffSuffixExactHit
 		m.subtitleParentHijack = subtitleParentHijack
 		m.subtitleInfixHit = subtitleInfixHit
-		if authFuzzy > 0.5 && len(effQAuthors) > 0 {
-			qaRaws := make([]string, len(effQAuthors))
-			for qi, qa := range effQAuthors {
-				qaRaws[qi] = qa.raw
+		if authFuzzy > 0.5 && (len(effQAuthors) > 0 || len(softMatchedRaws) > 0) {
+			qaRaws := softMatchedRaws
+			if len(effQAuthors) > 0 {
+				qaRaws = make([]string, len(effQAuthors))
+				for qi, qa := range effQAuthors {
+					qaRaws[qi] = qa.raw
+				}
 			}
 			if mc, tc := candidateRealCreatorMatchPrecision(qaRaws, cand); tc > 0 && mc == tc {
 				m.soloCreatorExact = true
@@ -993,7 +1040,7 @@ func computeHeadBCandidateMetrics(
 		m.authorMatched = authFuzzy > 0.5
 		m.authorExact = authExact > 0.5
 		m.matchedQACount = matchedQA
-		m.authorMismatch = hasQA > 0.5 && hasRealCA && authFuzzy < 0.5
+		m.authorMismatch = len(effQAuthors) > 0 && hasRealCA && authFuzzy < 0.5
 		if m.authorMismatch {
 			qaRaws := make([]string, len(effQAuthors))
 			for qi, qa := range effQAuthors {

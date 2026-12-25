@@ -302,6 +302,26 @@ func scoreCandidateDetailedWithSubCtx(query ParsedQuery, subCtx subtitleQueryCon
 				b.AuthorDelta = -0.08
 			}
 		}
+	} else if len(query.SoftAuthors) > 0 && len(cand.Authors) > 0 {
+		for _, sa := range query.SoftAuthors {
+			sak := NormalizeMatchKey(sa)
+			if len([]rune(sak)) < 2 || sak == matchedQueryKey {
+				continue
+			}
+			for _, ca := range cand.Authors {
+				if authorsMatch(sa, ca.Name) {
+					authorMatched = true
+					break
+				}
+			}
+			if authorMatched {
+				break
+			}
+		}
+		if authorMatched {
+			score += 0.14
+			b.AuthorDelta = 0.14
+		}
 	}
 
 	// Guard against scanlator-credit homonym (e.g. [恶之华] in another manga's folder)

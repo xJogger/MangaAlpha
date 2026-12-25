@@ -467,3 +467,114 @@ func TestStructuredCatalogPrefixDualValveAndAdjacentParenAuthor(t *testing.T) {
 		}
 	})
 }
+
+func TestMetamorphicScrapeArenaHardeningGuards(t *testing.T) {
+	t.Run("M04 unbracketed Author - Title uses SoftAuthors and rejects mid-word Head A spans", func(t *testing.T) {
+		p := ParseSeriesName("虚构星野 - 苍穹幻想曲")
+		if !slices.Contains(p.Candidates, "苍穹幻想曲") {
+			t.Fatalf("expected right-hand title in Candidates, got %v", p.Candidates)
+		}
+		if len(p.Authors) != 0 {
+			t.Fatalf("expected hard Authors empty on ambiguous dash layout, got %v", p.Authors)
+		}
+		if !slices.Contains(p.SoftAuthors, "虚构星野") {
+			t.Fatalf("expected left-hand creator in SoftAuthors, got %v", p.SoftAuthors)
+		}
+		if spanHasCleanWordBoundary("虚构作者 - STARLIGHT 苍穹之海", "STARL", false) {
+			t.Fatalf("mid-word ASCII span STARL must be rejected")
+		}
+		if spanHasCleanWordBoundary("虚构作者 - 苍穹幻想曲", "苍穹", false) {
+			t.Fatalf("mid-word CJK author span 苍穹 must be rejected")
+		}
+		if !spanHasCleanWordBoundary("TCA0255[苍穹幻想曲][虚构星野]", "苍穹幻想曲", true) {
+			t.Fatalf("bracket-bounded title span must be accepted")
+		}
+		if !spanHasCleanWordBoundary("[苍穹幻想曲完]", "苍穹幻想曲", true) {
+			t.Fatalf("title span followed by CJK status rune 完 must be accepted")
+		}
+	})
+
+	t.Run("M14 underscore-delimited releases preserve full subtitle without bare stem hijack", func(t *testing.T) {
+		p := ParseSeriesName("040_星际旅人_哀心回廊之章_虚构青木_v01-04")
+		if !slices.Contains(p.Candidates, "星际旅人 哀心回廊之章") {
+			t.Fatalf("expected space-joined prefix-minus-author candidate, got %v", p.Candidates)
+		}
+		if slices.Contains(p.Candidates, "星际旅人") {
+			t.Fatalf("bare first underscore stem must NOT be emitted on multi-underscore title, got %v", p.Candidates)
+		}
+		if !slices.Contains(p.SoftAuthors, "虚构青木") {
+			t.Fatalf("expected trailing author in SoftAuthors, got %v", p.SoftAuthors)
+		}
+
+		pTwoLatin := ParseSeriesName("045_虚构星海_Alpha_Beta_v01-06")
+		if !slices.Contains(pTwoLatin.Candidates, "虚构星海") || !slices.Contains(pTwoLatin.SoftAuthors, "Alpha Beta") {
+			t.Fatalf("expected 2-word ASCII pen-name extraction, cands=%v softAuthors=%v", pTwoLatin.Candidates, pTwoLatin.SoftAuthors)
+		}
+	})
+
+	t.Run("M16 Latin/Kana stem and long light-novel subtitle anti-hijack guards", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw       string
+			candTitle string
+		}{
+			{"[虚构作者] STARLIGHT! 暗影之章", "STARLIGHT!"},
+			{"[虚构作者] Vividred Horizon 完结篇", "Vividred Horizon"},
+			{"[虚构作者] ふぃくしょんてーる 失落的星海回廊", "ふぃくしょんてーる"},
+			{"[虚构作者] 虚构反派千金擅自展开恋爱支线！？和毛茸茸的伙伴度过乡村慢活 完结篇 暗夜终章", "虚构反派千金擅自展开恋爱支线！？和毛茸茸的伙伴度过乡村慢活"},
+		} {
+			q := ParseSeriesName(tc.raw)
+			subCtx := analyzeSubtitleQuery(q)
+			cand := SubjectCandidate{ID: 999, NameCN: tc.candTitle, Name: tc.candTitle, Platform: PlatformComic, IsSeries: true}
+			if !candidateIsSubtitleParentHijack(subCtx, cand) {
+				t.Errorf("expected subtitle parent hijack=true for raw=%q vs cand=%q (subCtx=%+v)", tc.raw, tc.candTitle, subCtx)
+			}
+		}
+		// Bilingual English + Chinese title without explicit arc suffix must NOT trigger false hijack.
+		qBi := ParseSeriesName("Starlight Echo 甜蜜的季节")
+		if candidateIsSubtitleParentHijack(analyzeSubtitleQuery(qBi), SubjectCandidate{ID: 998, NameCN: "Starlight Echo", Name: "Starlight Echo", Platform: PlatformComic, IsSeries: true}) {
+			t.Fatalf("bilingual English + Chinese title must not false-trigger subtitle parent hijack")
+		}
+		// Bracketed underscore alias list ("[AliasA_AliasB_AliasC]") must still split each alias.
+		qBr := ParseSeriesName("[虚构作者][虚构别名甲_虚构别名乙_虚构别名丙][东立]")
+		if !slices.Contains(qBr.Candidates, "虚构别名甲") || !slices.Contains(qBr.Candidates, "虚构别名乙") {
+			t.Fatalf("bracketed underscore alias list must preserve individual aliases, got %v", qBr.Candidates)
+		}
+		// Pipe-separated bilingual titles must split cleanly on "|" / "｜".
+		qPipe := ParseSeriesName("虚构星海物语 | 虚构ほしうみ [虚构作者]")
+		if !slices.Contains(qPipe.Candidates, "虚构星海物语") || !slices.Contains(qPipe.Candidates, "虚构ほしうみ") {
+			t.Fatalf("pipe-separated bilingual title must emit both halves, got %v", qPipe.Candidates)
+		}
+		// Trailing region noise parens (e.g. （境外版）) must NOT trigger false parent-hijack.
+		qRegion := ParseSeriesName("[虚构作者][虚构星月乐园 starpark（境外版）][Vol.01]")
+		if candidateIsSubtitleParentHijack(analyzeSubtitleQuery(qRegion), SubjectCandidate{ID: 996, NameCN: "虚构星月乐园～starpark～", Name: "虚构星月乐园～starpark～", Platform: PlatformComic, IsSeries: true}) {
+			t.Fatalf("trailing region paren （境外版） must not false-trigger subtitle parent hijack")
+		}
+	})
+
+	t.Run("M17 strict convention OOD and M18 artbook/magazine OOD guards", func(t *testing.T) {
+		taggedMain := SubjectCandidate{
+			ID:       1001,
+			NameCN:   "星际旅人 哀心回廊",
+			Name:     "星际旅人 哀心回廊",
+			Platform: PlatformComic,
+			Tags:     []string{"官方同人", "科幻"},
+		}
+		if !HasExplicitConventionOODMarker("(C103) [星光工房 (虚构青木)] 星际旅人 哀心回廊") {
+			t.Fatalf("expected C103 to trigger strict convention OOD marker")
+		}
+		if candidateLooksDoujinOrEvent(taggedMain, true) {
+			t.Fatalf("loose user tag 官方同人 must NOT bypass strict convention OOD marker")
+		}
+		if !HasExplicitArtbookOrMagazineOODMarker("[虚构作者] STARLIGHT! 公式画集 Illustrations Artbook") {
+			t.Fatalf("expected artbook OOD marker")
+		}
+		plainComic := SubjectCandidate{ID: 1002, NameCN: "STARLIGHT!", Name: "STARLIGHT!", Platform: PlatformComic}
+		if candidateLooksArtbookOrMagazine(plainComic) {
+			t.Fatalf("plain comic must NOT pass candidateLooksArtbookOrMagazine")
+		}
+		realArtbook := SubjectCandidate{ID: 1003, NameCN: "STARLIGHT! 官方画集", Name: "STARLIGHT! Illustrations", Platform: PlatformComic}
+		if !candidateLooksArtbookOrMagazine(realArtbook) {
+			t.Fatalf("real artbook entry must pass candidateLooksArtbookOrMagazine")
+		}
+	})
+}
