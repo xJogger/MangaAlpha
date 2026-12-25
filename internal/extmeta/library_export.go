@@ -867,29 +867,33 @@ INSERT OR REPLACE INTO meta(key, value) VALUES
 	return nil
 }
 
-// resolveExportPhysicalLibraries strictly selects enabled non-union physical libraries
-// (excluding hidden libraries enabled=0 and members enrolled under a hidden union library)
-// so hidden content can never leak into exported/pinned offline sources.
+// resolveExportPhysicalLibraries strictly selects enabled physical archive libraries
+// (IsPhysicalArchiveProvider: 115, local, webdav, gdrive; excluding union, remote mount,
+// hidden libraries enabled=0, and members enrolled under a hidden union library)
+// so hidden or virtual mounted content can never leak into exported/pinned offline sources.
 func (m *Manager) resolveExportPhysicalLibraries(ctx context.Context, requested []string) ([]string, error) {
 	if len(requested) == 0 {
 		rows, err := m.store.DB().QueryContext(ctx, `
-SELECT l.id
+SELECT l.id, COALESCE(l.provider_type, '')
 FROM libraries l
 LEFT JOIN union_layers ul ON ul.member_library_id = l.id
 LEFT JOIN libraries up ON up.id = ul.union_library_id
 WHERE l.enabled = 1
-  AND COALESCE(l.provider_type, '') <> 'union'
+  AND COALESCE(l.provider_type, '') IN ('', ?, ?, ?, ?)
   AND (up.id IS NULL OR up.enabled = 1)
-ORDER BY l.id ASC`)
+ORDER BY l.id ASC`, database.Provider115, database.ProviderLocal, database.ProviderWebDAV, database.ProviderGDrive)
 		if err != nil {
 			return nil, err
 		}
 		defer rows.Close()
 		var out []string
 		for rows.Next() {
-			var libID string
-			if err := rows.Scan(&libID); err != nil {
+			var libID, providerType string
+			if err := rows.Scan(&libID, &providerType); err != nil {
 				return nil, err
+			}
+			if !database.IsPhysicalArchiveProvider((database.Library{ProviderType: providerType}).EffectiveProvider()) {
+				continue
 			}
 			out = append(out, libID)
 		}
@@ -918,8 +922,9 @@ WHERE l.id=?`, libID).Scan(&providerType, &enabled, &parentEnabled)
 		if err != nil {
 			return nil, err
 		}
-		if strings.EqualFold(strings.TrimSpace(providerType), "union") {
-			// Strictly exclude virtual union libraries to prevent duplicate export.
+		effProvider := (database.Library{ProviderType: providerType}).EffectiveProvider()
+		if !database.IsPhysicalArchiveProvider(effProvider) {
+			// Strictly exclude virtual union and remote mount libraries to prevent duplicate/recursive export.
 			continue
 		}
 		if enabled == 0 || parentEnabled == 0 {

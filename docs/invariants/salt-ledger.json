@@ -614,6 +614,13 @@
       "mutation_rule": "13 位大写 TSID 部分唯一索引键，对外 API/OPDS 公开阅读列表标识；生成后严禁改写，反查必须携带 short_id <> ''。"
     },
     {
+      "field": "RemoteAccount.ID",
+      "db_column": "remote_accounts.id",
+      "indicators": ["sql_unique_anchor"],
+      "derived_stores": ["libraries.remote_account_id"],
+      "mutation_rule": "remote_accounts 主键，被远端挂载书库（remote_ma / suwayomi）引用以加载鉴权凭据、限速与上游实例身份锚点；存在关联书库时禁止删除，严禁原地改写主键。"
+    },
+    {
       "field": "RetainedCoverRef.CoverKind",
       "db_column": "retained_cover_refs.cover_kind",
       "indicators": ["sql_unique_anchor"],

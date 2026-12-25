@@ -149,15 +149,15 @@ type DuplicateAuditReport struct {
 	TotalReclaimableBytes int64
 }
 
-// ListPhysicalLibraries resolves the target physical libraries (strictly excluding
-// virtual union libraries where provider_type = 'union'). When requestedIDs is empty,
-// all physical libraries are returned. Unknown or union IDs are silently ignored (fail-closed).
+// ListPhysicalLibraries resolves the target physical archive libraries (strictly limited to
+// IsPhysicalArchiveProvider: 115, local, webdav, gdrive; excluding union and virtual remote mounts).
+// When requestedIDs is empty, all physical libraries are returned. Unknown or non-physical IDs are silently ignored (fail-closed).
 func (s *Store) ListPhysicalLibraries(ctx context.Context, requestedIDs []string) ([]DuplicatePhysicalLibrary, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, COALESCE(short_id, ''), name, COALESCE(provider_type, '')
 FROM libraries
-WHERE COALESCE(provider_type, '') <> ?
-ORDER BY name COLLATE NOCASE ASC, id ASC`, ProviderUnion)
+WHERE COALESCE(provider_type, '') IN ('', ?, ?, ?, ?)
+ORDER BY name COLLATE NOCASE ASC, id ASC`, Provider115, ProviderLocal, ProviderWebDAV, ProviderGDrive)
 	if err != nil {
 		return nil, err
 	}
@@ -181,6 +181,9 @@ ORDER BY name COLLATE NOCASE ASC, id ASC`, ProviderUnion)
 		var lib DuplicatePhysicalLibrary
 		if err := rows.Scan(&lib.ID, &lib.ShortID, &lib.Name, &lib.ProviderType); err != nil {
 			return nil, err
+		}
+		if !IsPhysicalArchiveProvider((Library{ProviderType: lib.ProviderType}).EffectiveProvider()) {
+			continue
 		}
 		if requested != nil {
 			if _, ok := requested[lib.ID]; !ok {
@@ -280,10 +283,10 @@ func (s *Store) BuildDuplicateAuditReport(ctx context.Context, opts DuplicateExp
 
 	// 1a. Duplicate Bangumi subject IDs via idx_series_metadata_bgm_sub.
 	{
-		args := make([]any, 0, 2+2*len(libArgs))
-		args = append(args, ProviderUnion)
+		args := make([]any, 0, 8+2*len(libArgs))
+		args = append(args, Provider115, ProviderLocal, ProviderWebDAV, ProviderGDrive)
 		args = append(args, libArgs...)
-		args = append(args, ProviderUnion)
+		args = append(args, Provider115, ProviderLocal, ProviderWebDAV, ProviderGDrive)
 		args = append(args, libArgs...)
 		query := `
 WITH dup_bgm AS MATERIALIZED (
@@ -292,7 +295,7 @@ WITH dup_bgm AS MATERIALIZED (
   JOIN series s ON s.id = sm.series_id
   JOIN libraries l ON l.id = s.library_id
   WHERE sm.bgm_subject_id > 0
-    AND COALESCE(l.provider_type, '') <> ?` + libClause + `
+    AND COALESCE(l.provider_type, '') IN ('', ?, ?, ?, ?)` + libClause + `
   GROUP BY sm.bgm_subject_id
   HAVING COUNT(DISTINCT s.id) >= 2
 )
@@ -302,7 +305,7 @@ JOIN series_metadata sm ON sm.bgm_subject_id = d.bgm_subject_id
 JOIN series s ON s.id = sm.series_id
 JOIN libraries l ON l.id = s.library_id
 WHERE sm.bgm_subject_id > 0
-  AND COALESCE(l.provider_type, '') <> ?` + libClause + `
+  AND COALESCE(l.provider_type, '') IN ('', ?, ?, ?, ?)` + libClause + `
 ORDER BY sm.bgm_subject_id ASC, s.id ASC`
 
 		if err := func() error {
@@ -351,10 +354,10 @@ ORDER BY sm.bgm_subject_id ASC, s.id ASC`
 
 	// 1b. Duplicate external source (ext_source_id, ext_entry_id) pairs via idx_series_metadata_ext.
 	{
-		args := make([]any, 0, 2+2*len(libArgs))
-		args = append(args, ProviderUnion)
+		args := make([]any, 0, 8+2*len(libArgs))
+		args = append(args, Provider115, ProviderLocal, ProviderWebDAV, ProviderGDrive)
 		args = append(args, libArgs...)
-		args = append(args, ProviderUnion)
+		args = append(args, Provider115, ProviderLocal, ProviderWebDAV, ProviderGDrive)
 		args = append(args, libArgs...)
 		query := `
 WITH dup_ext AS MATERIALIZED (
@@ -364,7 +367,7 @@ WITH dup_ext AS MATERIALIZED (
   JOIN libraries l ON l.id = s.library_id
   WHERE sm.ext_source_id <> ''
     AND sm.ext_entry_id <> ''
-    AND COALESCE(l.provider_type, '') <> ?` + libClause + `
+    AND COALESCE(l.provider_type, '') IN ('', ?, ?, ?, ?)` + libClause + `
   GROUP BY sm.ext_source_id, sm.ext_entry_id
   HAVING COUNT(DISTINCT s.id) >= 2
 )
@@ -375,7 +378,7 @@ JOIN series s ON s.id = sm.series_id
 JOIN libraries l ON l.id = s.library_id
 WHERE sm.ext_source_id <> ''
   AND sm.ext_entry_id <> ''
-  AND COALESCE(l.provider_type, '') <> ?` + libClause + `
+  AND COALESCE(l.provider_type, '') IN ('', ?, ?, ?, ?)` + libClause + `
 ORDER BY sm.ext_source_id ASC, sm.ext_entry_id ASC, s.id ASC`
 
 		if err := func() error {
@@ -635,10 +638,10 @@ GROUP BY series_id`, len(chunk)), args...)
 			}
 		}
 
-		args := make([]any, 0, 2+2*len(bookLibArgs))
-		args = append(args, ProviderUnion)
+		args := make([]any, 0, 8+2*len(bookLibArgs))
+		args = append(args, Provider115, ProviderLocal, ProviderWebDAV, ProviderGDrive)
 		args = append(args, bookLibArgs...)
-		args = append(args, ProviderUnion)
+		args = append(args, Provider115, ProviderLocal, ProviderWebDAV, ProviderGDrive)
 		args = append(args, bookLibArgs...)
 		query := `
 WITH dup_keys AS MATERIALIZED (
@@ -646,7 +649,7 @@ WITH dup_keys AS MATERIALIZED (
   FROM books b
   JOIN libraries l ON l.id = b.library_id
   WHERE b.size > 0
-    AND COALESCE(l.provider_type, '') <> ?` + bookLibClause + `
+    AND COALESCE(l.provider_type, '') IN ('', ?, ?, ?, ?)` + bookLibClause + `
   GROUP BY b.name, b.size
   HAVING COUNT(*) >= 2
 )
@@ -656,7 +659,7 @@ JOIN dup_keys d ON d.name = b.name AND d.size = b.size
 JOIN libraries l ON l.id = b.library_id
 JOIN series s ON s.id = b.series_id
 WHERE b.size > 0
-  AND COALESCE(l.provider_type, '') <> ?` + bookLibClause + `
+  AND COALESCE(l.provider_type, '') IN ('', ?, ?, ?, ?)` + bookLibClause + `
 ORDER BY b.size DESC, b.name ASC, l.name COLLATE NOCASE ASC, s.relative_path ASC, b.id ASC`
 
 		if err := s.withReadOnlyTempFileConn(ctx, func(conn *sql.Conn) error {

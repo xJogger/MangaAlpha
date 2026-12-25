@@ -55,18 +55,19 @@ const (
 )
 
 var (
-	ErrInvalidRequest             = errors.New("invalid ingest request")
-	ErrInvalidPath                = errors.New("invalid path: control characters and '..' traversal are not allowed")
-	ErrTooManyPaths               = errors.New("too many paths in a single request (maximum 100)")
-	ErrPathOutsideLibrary         = errors.New("target path is outside the library root")
-	ErrLibraryNotFound            = errors.New("library not found")
-	ErrNoMatchingLibrary          = errors.New("no enabled physical library matches the provided path")
-	ErrLibraryHidden              = errors.New("library is hidden")
-	ErrUnionNotDirectlyIngestible = errors.New("union library cannot be ingested directly; notify a physical member library")
-	ErrCryptNotDirectlyIngestible = errors.New("incremental path ingest is not supported for encrypted (Rclone Crypt) libraries; trigger a full library scan instead")
-	ErrQueueFull                  = errors.New("ingest queue is full")
-	ErrEmptyMountpoint            = errors.New("library root appears empty while books exist in database; refusing to wipe catalog")
-	ErrNotFound                   = errors.New("ingest job not found")
+	ErrInvalidRequest                   = errors.New("invalid ingest request")
+	ErrInvalidPath                      = errors.New("invalid path: control characters and '..' traversal are not allowed")
+	ErrTooManyPaths                     = errors.New("too many paths in a single request (maximum 100)")
+	ErrPathOutsideLibrary               = errors.New("target path is outside the library root")
+	ErrLibraryNotFound                  = errors.New("library not found")
+	ErrNoMatchingLibrary                = errors.New("no enabled physical library matches the provided path")
+	ErrLibraryHidden                    = errors.New("library is hidden")
+	ErrUnionNotDirectlyIngestible       = errors.New("union library cannot be ingested directly; notify a physical member library")
+	ErrCryptNotDirectlyIngestible       = errors.New("incremental path ingest is not supported for encrypted (Rclone Crypt) libraries; trigger a full library scan instead")
+	ErrRemoteMountNotDirectlyIngestible = errors.New("incremental path ingest is not supported for remote mount libraries; trigger a remote sync instead")
+	ErrQueueFull                        = errors.New("ingest queue is full")
+	ErrEmptyMountpoint                  = errors.New("library root appears empty while books exist in database; refusing to wipe catalog")
+	ErrNotFound                         = errors.New("ingest job not found")
 )
 
 var defaultRetryDelays = []time.Duration{
@@ -612,6 +613,9 @@ func (c *Coordinator) Notify(ctx context.Context, req NotifyRequest) (NotifyRece
 		}
 		if lib.EffectiveProvider() == database.ProviderUnion {
 			return NotifyReceipt{}, ErrUnionNotDirectlyIngestible
+		}
+		if lib.IsRemoteMount() {
+			return NotifyReceipt{}, ErrRemoteMountNotDirectlyIngestible
 		}
 		if !lib.Enabled {
 			return NotifyReceipt{}, ErrLibraryHidden
@@ -1484,8 +1488,12 @@ func (c *Coordinator) resolvePathForLibrary(ctx context.Context, lib database.Li
 		return resolveWebDAVPathForLibrary(lib, rawPath)
 	case database.ProviderGDrive:
 		return targetSpec{}, "", errors.New("incremental path ingest is not supported for Google Drive libraries; trigger a library scan instead")
-	default:
+	case database.ProviderRemoteMA, database.ProviderSuwayomi:
+		return targetSpec{}, "", ErrRemoteMountNotDirectlyIngestible
+	case database.Provider115:
 		return c.resolve115PathForLibrary(ctx, lib, rawPath)
+	default:
+		return targetSpec{}, "", fmt.Errorf("%w: unsupported provider %q", ErrInvalidRequest, lib.EffectiveProvider())
 	}
 }
 
@@ -1670,7 +1678,7 @@ func (c *Coordinator) autoMatchLibraryForPath(ctx context.Context, libs []databa
 
 	for _, lib := range libs {
 		prov := lib.EffectiveProvider()
-		if prov == database.ProviderUnion {
+		if !database.IsPhysicalArchiveProvider(prov) {
 			continue
 		}
 		switch prov {

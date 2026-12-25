@@ -1117,6 +1117,7 @@ SELECT s.id, COALESCE(NULLIF(sm.title,''), s.name), s.name, s.library_id,
  l.name, l.provider_type,
  CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
  CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ CASE WHEN l.remote_account_id<>'' THEN coalesce((SELECT rm.name FROM remote_accounts rm WHERE rm.id=l.remote_account_id),'') ELSE '' END,
  s.books_count, ` + effectiveOneShotSQL + `,
  (SELECT count(*) FROM book_read_progress p INDEXED BY idx_book_read_progress_series
   WHERE p.user_id=? AND p.series_id=s.id AND p.completed=1)
@@ -1143,7 +1144,7 @@ ORDER BY s.books_count DESC,
 		var oneShotInt int
 		if err := rows.Scan(
 			&item.SeriesID, &item.Title, &item.OriginalName, &item.LibraryID,
-			&item.LibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.GDriveAccountName,
+			&item.LibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.GDriveAccountName, &item.RemoteAccountName,
 			&item.BooksCount, &oneShotInt, &item.BooksReadCount,
 		); err != nil {
 			return nil, err

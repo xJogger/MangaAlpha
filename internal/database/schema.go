@@ -39,6 +39,7 @@ CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
 CREATE TABLE IF NOT EXISTS user_library_access (
   user_id TEXT NOT NULL,
   library_id TEXT NOT NULL,
+  can_mount INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(user_id, library_id),
   FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
   FOREIGN KEY(library_id) REFERENCES libraries(id) ON DELETE CASCADE
@@ -145,6 +146,22 @@ CREATE TABLE IF NOT EXISTS gdrive_accounts (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS remote_accounts (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  auth_mode TEXT NOT NULL DEFAULT 'api_key',
+  username TEXT NOT NULL DEFAULT '',
+  secret TEXT NOT NULL DEFAULT '',
+  remote_instance_id TEXT NOT NULL DEFAULT '',
+  insecure_tls INTEGER NOT NULL DEFAULT 0,
+  rate_per_second REAL NOT NULL DEFAULT 6,
+  push_progress INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS libraries (
   id TEXT PRIMARY KEY,
   short_id TEXT NOT NULL DEFAULT '',
@@ -153,6 +170,9 @@ CREATE TABLE IF NOT EXISTS libraries (
   root_cid TEXT NOT NULL UNIQUE,
   webdav_account_id TEXT NOT NULL DEFAULT '',
   gdrive_account_id TEXT NOT NULL DEFAULT '',
+  remote_account_id TEXT NOT NULL DEFAULT '',
+  remote_target_id TEXT NOT NULL DEFAULT '',
+  remote_sync_cursor TEXT NOT NULL DEFAULT '',
   root_path TEXT NOT NULL DEFAULT '',
   crypt_enabled INTEGER NOT NULL DEFAULT 0,
   crypt_password TEXT NOT NULL DEFAULT '',

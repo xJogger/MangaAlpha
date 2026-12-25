@@ -27,19 +27,20 @@ var (
 )
 
 type User struct {
-	ID                string   `json:"id"`
-	Username          string   `json:"username"`
-	Role              string   `json:"role"` // "admin" | "user"
-	Enabled           bool     `json:"enabled"`
-	AllLibraries      bool     `json:"allLibraries"`
-	AllowedLibraryIDs []string `json:"allowedLibraryIds"`
-	HiddenLibraryIDs  []string `json:"hiddenLibraryIds"`
-	AllowNSFW         bool     `json:"allowNsfw"`
-	ShowNSFW          bool     `json:"showNsfw"`
-	CreatedAt         string   `json:"createdAt"`
-	UpdatedAt         string   `json:"updatedAt"`
-	SessionCount      int      `json:"sessionCount,omitempty"`
-	APIKeyCount       int      `json:"apiKeyCount,omitempty"`
+	ID                  string   `json:"id"`
+	Username            string   `json:"username"`
+	Role                string   `json:"role"` // "admin" | "user"
+	Enabled             bool     `json:"enabled"`
+	AllLibraries        bool     `json:"allLibraries"`
+	AllowedLibraryIDs   []string `json:"allowedLibraryIds"`
+	HiddenLibraryIDs    []string `json:"hiddenLibraryIds"`
+	MountableLibraryIDs []string `json:"mountableLibraryIds"`
+	AllowNSFW           bool     `json:"allowNsfw"`
+	ShowNSFW            bool     `json:"showNsfw"`
+	CreatedAt           string   `json:"createdAt"`
+	UpdatedAt           string   `json:"updatedAt"`
+	SessionCount        int      `json:"sessionCount,omitempty"`
+	APIKeyCount         int      `json:"apiKeyCount,omitempty"`
 }
 
 func (u User) IsAdmin() bool {
@@ -61,29 +62,39 @@ func (u User) Scope() UserScope {
 	for _, id := range u.HiddenLibraryIDs {
 		hiddenSet[id] = struct{}{}
 	}
+	mountLibs := cleanStringSliceCaseSensitive(u.MountableLibraryIDs)
+	slices.Sort(mountLibs)
+	mountableSet := make(map[string]bool, len(mountLibs))
+	for _, id := range mountLibs {
+		mountableSet[id] = true
+	}
 	return UserScope{
-		UserID:            u.ID,
-		Username:          u.Username,
-		IsAdmin:           u.IsAdmin(),
-		AllowNSFW:         u.AllowNSFW,
-		ShowNSFW:          u.ShowNSFW,
-		AllLibraries:      u.AllLibraries || u.IsAdmin(),
-		AllowedLibraryIDs: libs,
-		HiddenLibraries:   hiddenSet,
-		allowedSet:        allowedSet,
+		UserID:              u.ID,
+		Username:            u.Username,
+		IsAdmin:             u.IsAdmin(),
+		AllowNSFW:           u.AllowNSFW,
+		ShowNSFW:            u.ShowNSFW,
+		AllLibraries:        u.AllLibraries || u.IsAdmin(),
+		AllowedLibraryIDs:   libs,
+		HiddenLibraries:     hiddenSet,
+		MountableLibraryIDs: mountLibs,
+		allowedSet:          allowedSet,
+		mountableSet:        mountableSet,
 	}
 }
 
 type UserScope struct {
-	UserID            string
-	Username          string
-	IsAdmin           bool
-	AllowNSFW         bool
-	ShowNSFW          bool
-	AllLibraries      bool
-	AllowedLibraryIDs []string
-	HiddenLibraries   map[string]struct{}
-	allowedSet        map[string]bool
+	UserID              string
+	Username            string
+	IsAdmin             bool
+	AllowNSFW           bool
+	ShowNSFW            bool
+	AllLibraries        bool
+	AllowedLibraryIDs   []string
+	HiddenLibraries     map[string]struct{}
+	MountableLibraryIDs []string
+	allowedSet          map[string]bool
+	mountableSet        map[string]bool
 }
 
 func (sc UserScope) EffectiveShowNSFW() bool {
@@ -103,6 +114,26 @@ func (sc UserScope) AllowsLibrary(libraryID string) bool {
 func (sc UserScope) DisplaysLibrary(libraryID string) bool {
 	_, hidden := sc.HiddenLibraries[libraryID]
 	return sc.AllowsLibrary(libraryID) && !hidden
+}
+
+// CanMountLibrary reports whether the user is explicitly authorized to expose libraryID
+// to downstream MangaAlpha remote mounts. Admins are always allowed; normal users fail closed
+// unless they both have library access and explicit can_mount=1 authorization.
+func (sc UserScope) CanMountLibrary(libraryID string) bool {
+	libraryID = strings.TrimSpace(libraryID)
+	if libraryID == "" {
+		return false
+	}
+	if sc.IsAdmin {
+		return true
+	}
+	if !sc.AllowsLibrary(libraryID) {
+		return false
+	}
+	if sc.mountableSet != nil {
+		return sc.mountableSet[libraryID]
+	}
+	return slices.Contains(sc.MountableLibraryIDs, libraryID)
 }
 
 func (sc UserScope) VisibilityKey() string {
@@ -144,6 +175,15 @@ func WithUserScope(ctx context.Context, scope UserScope) context.Context {
 		scope.allowedSet = make(map[string]bool, len(libs))
 		for _, id := range libs {
 			scope.allowedSet[id] = true
+		}
+	}
+	if !scope.IsAdmin && scope.mountableSet == nil && len(scope.MountableLibraryIDs) > 0 {
+		mountLibs := cleanStringSliceCaseSensitive(scope.MountableLibraryIDs)
+		slices.Sort(mountLibs)
+		scope.MountableLibraryIDs = mountLibs
+		scope.mountableSet = make(map[string]bool, len(mountLibs))
+		for _, id := range mountLibs {
+			scope.mountableSet[id] = true
 		}
 	}
 	return context.WithValue(ctx, userScopeContextKey{}, scope)
@@ -201,22 +241,31 @@ func (s *Store) VisibilityCacheKey(ctx context.Context) string {
 	return "all:0"
 }
 
-func (s *Store) loadUserAllowedLibraryIDs(ctx context.Context, userID string) ([]string, error) {
+func (s *Store) loadUserLibraryAccess(ctx context.Context, userID string, allLibraries bool) ([]string, []string, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT library_id FROM user_library_access WHERE user_id=? ORDER BY library_id ASC`, userID)
+SELECT library_id, can_mount FROM user_library_access WHERE user_id=? ORDER BY library_id ASC`, userID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
-	out := make([]string, 0)
+	allowed := make([]string, 0)
+	mountable := make([]string, 0)
 	for rows.Next() {
-		var lid string
-		if err := rows.Scan(&lid); err != nil {
-			return nil, err
+		var (
+			lid      string
+			canMount int
+		)
+		if err := rows.Scan(&lid, &canMount); err != nil {
+			return nil, nil, err
 		}
-		out = append(out, lid)
+		if !allLibraries {
+			allowed = append(allowed, lid)
+		}
+		if canMount != 0 {
+			mountable = append(mountable, lid)
+		}
 	}
-	return out, rows.Err()
+	return allowed, mountable, rows.Err()
 }
 
 func loadUserHiddenLibraryIDs(ctx context.Context, db interface {
@@ -261,12 +310,14 @@ FROM users WHERE id=?`, strings.TrimSpace(id)).Scan(
 	u.AllowNSFW = allowNSFWInt != 0 || u.IsAdmin()
 	u.ShowNSFW = showNSFWInt != 0 && u.AllowNSFW
 	u.AllowedLibraryIDs = []string{}
-	if !u.AllLibraries {
-		libs, err := s.loadUserAllowedLibraryIDs(ctx, u.ID)
+	u.MountableLibraryIDs = []string{}
+	if !u.IsAdmin() {
+		allowed, mountable, err := s.loadUserLibraryAccess(ctx, u.ID, u.AllLibraries)
 		if err != nil {
 			return User{}, err
 		}
-		u.AllowedLibraryIDs = libs
+		u.AllowedLibraryIDs = allowed
+		u.MountableLibraryIDs = mountable
 	}
 	u.HiddenLibraryIDs, err = loadUserHiddenLibraryIDs(ctx, s.db, u.ID)
 	if err != nil {
@@ -298,12 +349,14 @@ FROM users WHERE username=? COLLATE NOCASE`, strings.TrimSpace(username)).Scan(
 	u.AllowNSFW = allowNSFWInt != 0 || u.IsAdmin()
 	u.ShowNSFW = showNSFWInt != 0 && u.AllowNSFW
 	u.AllowedLibraryIDs = []string{}
-	if !u.AllLibraries {
-		libs, err := s.loadUserAllowedLibraryIDs(ctx, u.ID)
+	u.MountableLibraryIDs = []string{}
+	if !u.IsAdmin() {
+		allowed, mountable, err := s.loadUserLibraryAccess(ctx, u.ID, u.AllLibraries)
 		if err != nil {
 			return User{}, "", err
 		}
-		u.AllowedLibraryIDs = libs
+		u.AllowedLibraryIDs = allowed
+		u.MountableLibraryIDs = mountable
 	}
 	u.HiddenLibraryIDs, err = loadUserHiddenLibraryIDs(ctx, s.db, u.ID)
 	if err != nil {
@@ -345,6 +398,7 @@ ORDER BY CASE WHEN u.role='admin' THEN 0 ELSE 1 END, u.created_at ASC, u.id ASC`
 		u.ShowNSFW = showNSFWInt != 0 && u.AllowNSFW
 		u.AllowedLibraryIDs = []string{}
 		u.HiddenLibraryIDs = []string{}
+		u.MountableLibraryIDs = []string{}
 		byID[u.ID] = len(out)
 		out = append(out, u)
 	}
@@ -352,9 +406,9 @@ ORDER BY CASE WHEN u.role='admin' THEN 0 ELSE 1 END, u.created_at ASC, u.id ASC`
 		return nil, err
 	}
 	aRows, err := s.db.QueryContext(ctx, `
-SELECT user_id, library_id, 0 AS hidden FROM user_library_access
+SELECT user_id, library_id, can_mount, 0 AS hidden FROM user_library_access
 UNION ALL
-SELECT user_id, library_id, 1 FROM user_hidden_libraries
+SELECT user_id, library_id, 0, 1 FROM user_hidden_libraries
 ORDER BY user_id, library_id`)
 	if err != nil {
 		return nil, err
@@ -362,15 +416,21 @@ ORDER BY user_id, library_id`)
 	defer aRows.Close()
 	for aRows.Next() {
 		var uid, lid string
+		var canMount int
 		var hidden bool
-		if err := aRows.Scan(&uid, &lid, &hidden); err != nil {
+		if err := aRows.Scan(&uid, &lid, &canMount, &hidden); err != nil {
 			return nil, err
 		}
 		if idx, ok := byID[uid]; ok {
 			if hidden {
 				out[idx].HiddenLibraryIDs = append(out[idx].HiddenLibraryIDs, lid)
-			} else if !out[idx].AllLibraries {
-				out[idx].AllowedLibraryIDs = append(out[idx].AllowedLibraryIDs, lid)
+			} else {
+				if !out[idx].AllLibraries {
+					out[idx].AllowedLibraryIDs = append(out[idx].AllowedLibraryIDs, lid)
+				}
+				if canMount != 0 && !out[idx].IsAdmin() {
+					out[idx].MountableLibraryIDs = append(out[idx].MountableLibraryIDs, lid)
+				}
 			}
 		}
 	}
@@ -378,11 +438,12 @@ ORDER BY user_id, library_id`)
 }
 
 type CreateUserInput struct {
-	Username          string
-	Password          string
-	AllLibraries      bool
-	AllowedLibraryIDs []string
-	AllowNSFW         bool
+	Username            string
+	Password            string
+	AllLibraries        bool
+	AllowedLibraryIDs   []string
+	MountableLibraryIDs []string
+	AllowNSFW           bool
 }
 
 func (s *Store) CreateUser(ctx context.Context, in CreateUserInput) (User, error) {
@@ -427,7 +488,11 @@ VALUES(?,?,?,'user',1,?,?,0,?,?)`,
 		return User{}, err
 	}
 	if !in.AllLibraries {
-		if err := replaceUserLibraryAccessTx(ctx, tx, id, in.AllowedLibraryIDs); err != nil {
+		if err := replaceUserLibraryAccessWithMountTx(ctx, tx, id, in.AllowedLibraryIDs, in.MountableLibraryIDs); err != nil {
+			return User{}, err
+		}
+	} else if len(in.MountableLibraryIDs) > 0 {
+		if err := replaceUserMountableLibrariesForAllTx(ctx, tx, id, in.MountableLibraryIDs); err != nil {
 			return User{}, err
 		}
 	}
@@ -439,11 +504,12 @@ VALUES(?,?,?,'user',1,?,?,0,?,?)`,
 }
 
 type UpdateUserInput struct {
-	Username          *string
-	Enabled           *bool
-	AllLibraries      *bool
-	AllowedLibraryIDs *[]string
-	AllowNSFW         *bool
+	Username            *string
+	Enabled             *bool
+	AllLibraries        *bool
+	AllowedLibraryIDs   *[]string
+	MountableLibraryIDs *[]string
+	AllowNSFW           *bool
 }
 
 func (s *Store) UpdateUser(ctx context.Context, userID string, in UpdateUserInput) (User, error) {
@@ -534,13 +600,43 @@ UPDATE users SET username=?,enabled=?,all_libraries=?,allow_nsfw=?,show_nsfw=?,u
 			return User{}, err
 		}
 	}
-	if nextAllLibs {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM user_library_access WHERE user_id=?`, userID); err != nil {
-			return User{}, err
-		}
-	} else if in.AllowedLibraryIDs != nil {
-		if err := replaceUserLibraryAccessTx(ctx, tx, userID, *in.AllowedLibraryIDs); err != nil {
-			return User{}, err
+	if !cur.IsAdmin() {
+		switch {
+		case nextAllLibs:
+			if in.MountableLibraryIDs != nil {
+				if err := replaceUserMountableLibrariesForAllTx(ctx, tx, userID, *in.MountableLibraryIDs); err != nil {
+					return User{}, err
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM user_library_access WHERE user_id=? AND can_mount=0`, userID); err != nil {
+					return User{}, err
+				}
+			}
+		case in.AllowedLibraryIDs != nil:
+			var mountIDs []string
+			if in.MountableLibraryIDs != nil {
+				mountIDs = *in.MountableLibraryIDs
+			} else {
+				mountIDs, err = loadUserMountableLibraryIDsTx(ctx, tx, userID)
+				if err != nil {
+					return User{}, err
+				}
+			}
+			if err := replaceUserLibraryAccessWithMountTx(ctx, tx, userID, *in.AllowedLibraryIDs, mountIDs); err != nil {
+				return User{}, err
+			}
+		case in.MountableLibraryIDs != nil:
+			if cur.AllLibraries {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM user_library_access WHERE user_id=?`, userID); err != nil {
+					return User{}, err
+				}
+			} else if err := updateUserExistingLibraryMountFlagsTx(ctx, tx, userID, *in.MountableLibraryIDs); err != nil {
+				return User{}, err
+			}
+		case cur.AllLibraries:
+			if _, err := tx.ExecContext(ctx, `DELETE FROM user_library_access WHERE user_id=?`, userID); err != nil {
+				return User{}, err
+			}
 		}
 	}
 	if !nextAllLibs && !cur.IsAdmin() {
@@ -800,7 +896,119 @@ func (s *Store) DeleteUser(ctx context.Context, userID string) error {
 	return nil
 }
 
-func replaceUserLibraryAccessTx(ctx context.Context, tx *sql.Tx, userID string, libraryIDs []string) error {
+// SetUserLibraryAccessWithMount atomically updates a non-admin user's allowed libraries
+// and per-library can_mount authorizations. For restricted users (all_libraries=0),
+// can_mount=1 is only granted for libraries present in allowedLibraryIDs (fail-closed).
+func (s *Store) SetUserLibraryAccessWithMount(ctx context.Context, userID string, allowedLibraryIDs, mountableLibraryIDs []string) (User, error) {
+	userID = strings.TrimSpace(userID)
+	mtx, err := s.beginTx(ctx)
+	if err != nil {
+		return User{}, err
+	}
+	defer mtx.Rollback()
+	tx := mtx.tx
+
+	var role string
+	var allLibsInt int
+	if err := tx.QueryRowContext(ctx, `SELECT role, all_libraries FROM users WHERE id=?`, userID).Scan(&role, &allLibsInt); err != nil {
+		return User{}, err
+	}
+	if strings.EqualFold(role, RoleAdmin) {
+		return User{}, ErrCannotModifyAdmin
+	}
+	if allLibsInt != 0 {
+		if err := replaceUserMountableLibrariesForAllTx(ctx, tx, userID, mountableLibraryIDs); err != nil {
+			return User{}, err
+		}
+	} else {
+		if err := replaceUserLibraryAccessWithMountTx(ctx, tx, userID, allowedLibraryIDs, mountableLibraryIDs); err != nil {
+			return User{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+DELETE FROM user_hidden_libraries
+WHERE user_id=? AND library_id NOT IN (SELECT library_id FROM user_library_access WHERE user_id=?)`, userID, userID); err != nil {
+			return User{}, err
+		}
+	}
+	if err := mtx.Commit(); err != nil {
+		return User{}, err
+	}
+	s.clearBasicAuthCache()
+	return s.UserByID(ctx, userID)
+}
+
+// SetUserLibraryCanMount toggles can_mount for a single user/library pair.
+// For restricted users (all_libraries=0), enabling can_mount requires existing access to libraryID.
+func (s *Store) SetUserLibraryCanMount(ctx context.Context, userID, libraryID string, canMount bool) error {
+	userID = strings.TrimSpace(userID)
+	resolvedLibID := strings.TrimSpace(libraryID)
+	if res, err := s.ResolveLibraryID(ctx, resolvedLibID); err == nil && res != "" {
+		resolvedLibID = res
+	}
+	if err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		var role string
+		var allLibsInt int
+		if err := tx.QueryRowContext(ctx, `SELECT role, all_libraries FROM users WHERE id=?`, userID).Scan(&role, &allLibsInt); err != nil {
+			return err
+		}
+		if strings.EqualFold(role, RoleAdmin) {
+			return nil
+		}
+		var libExists int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM libraries WHERE id=?`, resolvedLibID).Scan(&libExists); err != nil {
+			return err
+		}
+		if libExists == 0 {
+			return sql.ErrNoRows
+		}
+		if allLibsInt != 0 {
+			if canMount {
+				_, err := tx.ExecContext(ctx, `
+INSERT INTO user_library_access(user_id,library_id,can_mount) VALUES(?,?,1)
+ON CONFLICT(user_id,library_id) DO UPDATE SET can_mount=1`, userID, resolvedLibID)
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `DELETE FROM user_library_access WHERE user_id=? AND library_id=?`, userID, resolvedLibID)
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE user_library_access SET can_mount=? WHERE user_id=? AND library_id=?`,
+			boolInt(canMount), userID, resolvedLibID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 && canMount {
+			return sql.ErrNoRows
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	s.clearBasicAuthCache()
+	return nil
+}
+
+func loadUserMountableLibraryIDsTx(ctx context.Context, tx *sql.Tx, userID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT library_id FROM user_library_access WHERE user_id=? AND can_mount<>0`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var lid string
+		if err := rows.Scan(&lid); err != nil {
+			return nil, err
+		}
+		out = append(out, lid)
+	}
+	return out, rows.Err()
+}
+
+func replaceUserLibraryAccessWithMountTx(ctx context.Context, tx *sql.Tx, userID string, libraryIDs, mountableIDs []string) error {
+	mountSet := make(map[string]bool, len(mountableIDs))
+	for _, lid := range cleanStringSliceCaseSensitive(mountableIDs) {
+		mountSet[lid] = true
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM user_library_access WHERE user_id=?`, userID); err != nil {
 		return err
 	}
@@ -812,7 +1020,40 @@ func replaceUserLibraryAccessTx(ctx context.Context, tx *sql.Tx, userID string, 
 		if exists == 0 {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO user_library_access(user_id,library_id) VALUES(?,?)`, userID, lid); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO user_library_access(user_id,library_id,can_mount) VALUES(?,?,?)`,
+			userID, lid, boolInt(mountSet[lid])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func replaceUserMountableLibrariesForAllTx(ctx context.Context, tx *sql.Tx, userID string, mountableIDs []string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM user_library_access WHERE user_id=?`, userID); err != nil {
+		return err
+	}
+	for _, lid := range cleanStringSliceCaseSensitive(mountableIDs) {
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM libraries WHERE id=?`, lid).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO user_library_access(user_id,library_id,can_mount) VALUES(?,?,1)`,
+			userID, lid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func updateUserExistingLibraryMountFlagsTx(ctx context.Context, tx *sql.Tx, userID string, mountableIDs []string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE user_library_access SET can_mount=0 WHERE user_id=?`, userID); err != nil {
+		return err
+	}
+	for _, lid := range cleanStringSliceCaseSensitive(mountableIDs) {
+		if _, err := tx.ExecContext(ctx, `UPDATE user_library_access SET can_mount=1 WHERE user_id=? AND library_id=?`, userID, lid); err != nil {
 			return err
 		}
 	}

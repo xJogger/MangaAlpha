@@ -39,6 +39,7 @@ type BatchRun struct {
 	ProviderType      string   `json:"providerType,omitempty"`
 	WebDAVAccountName string   `json:"webdavAccountName,omitempty"`
 	GDriveAccountName string   `json:"gdriveAccountName,omitempty"`
+	RemoteAccountName string   `json:"remoteAccountName,omitempty"`
 	Mode              string   `json:"mode"`
 	RequestedLimit    int      `json:"requestedLimit"`
 	Status            string   `json:"status"`
@@ -131,7 +132,7 @@ func NewBatchManager(
 			} else if errors.Is(err, archive.ErrSolidRAR) || errors.Is(err, archive.ErrUnsupportedArchive) ||
 				errors.Is(err, archive.ErrArchivePasswordRequired) || errors.Is(err, archive.ErrArchivePasswordInvalid) ||
 				errors.Is(err, archive.ErrEncryptedPDF) || errors.Is(err, archive.ErrEPUBDRMUnsupported) ||
-				errors.Is(err, archive.ErrLocalReplicaUnavailable) ||
+				errors.Is(err, archive.ErrLocalReplicaUnavailable) || errors.Is(err, archive.ErrVirtualRemoteBook) ||
 				errors.Is(err, sql.ErrNoRows) {
 				// Skip locked/unsupported/solid/unavailable-local archives silently during background cover generation.
 				return false, nil
@@ -415,12 +416,14 @@ func (m *BatchManager) CancelLibrary(ctx context.Context, libraryID string) {
 }
 
 const batchRunSelect = `
-SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),coalesce(w.name,''),coalesce(g.name,''),r.mode,r.requested_limit,r.status,
+SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),
+ CASE WHEN coalesce(l.webdav_account_id,'')<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
+ CASE WHEN coalesce(l.gdrive_account_id,'')<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ CASE WHEN coalesce(l.remote_account_id,'')<>'' THEN coalesce((SELECT rm.name FROM remote_accounts rm WHERE rm.id=l.remote_account_id),'') ELSE '' END,
+ r.mode,r.requested_limit,r.status,
  r.total_series,r.processed_series,r.generated_count,r.skipped_count,r.failed_count,
  r.current_series,r.errors_json,r.cancel_requested,r.started_at,r.completed_at,r.created_at
-FROM thumbnail_runs r LEFT JOIN libraries l ON l.id=r.library_id
-LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
-LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id`
+FROM thumbnail_runs r LEFT JOIN libraries l ON l.id=r.library_id`
 
 func (m *BatchManager) Runs(ctx context.Context, limit int) ([]BatchRun, error) {
 	if limit <= 0 || limit > 200 {
@@ -455,7 +458,7 @@ func scanBatchRun(row rowScanner) (BatchRun, error) {
 	var run BatchRun
 	var errorsJSON string
 	err := row.Scan(
-		&run.ID, &run.LibraryID, &run.LibraryName, &run.ProviderType, &run.WebDAVAccountName, &run.GDriveAccountName,
+		&run.ID, &run.LibraryID, &run.LibraryName, &run.ProviderType, &run.WebDAVAccountName, &run.GDriveAccountName, &run.RemoteAccountName,
 		&run.Mode, &run.RequestedLimit,
 		&run.Status, &run.TotalSeries, &run.ProcessedSeries, &run.GeneratedCount,
 		&run.SkippedCount, &run.FailedCount, &run.CurrentSeries, &errorsJSON,
@@ -626,12 +629,31 @@ WHERE id=?`,
 	}
 }
 
+func librarySkipsPhysicalCoverBatch(lib database.Library) bool {
+	if lib.IsRemoteMount() {
+		return true
+	}
+	if lib.EffectiveProvider() == database.ProviderUnion && len(lib.UnionLayers) > 0 {
+		for _, layer := range lib.UnionLayers {
+			lp := (database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()
+			if database.IsPhysicalArchiveProvider(lp) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func (m *BatchManager) selectedCount(
 	ctx context.Context,
 	libraryID string,
 	all bool,
 	limit int,
 ) (int, error) {
+	if lib, err := m.store.LibraryBasic(ctx, libraryID); err == nil && librarySkipsPhysicalCoverBatch(lib) {
+		return 0, nil
+	}
 	var total int
 	err := m.store.DB().QueryRowContext(ctx, `
 SELECT count(*) FROM series s
@@ -649,6 +671,9 @@ func (m *BatchManager) selectSeries(
 	all bool,
 	limit int,
 ) ([]batchSeries, error) {
+	if lib, err := m.store.LibraryBasic(ctx, libraryID); err == nil && librarySkipsPhysicalCoverBatch(lib) {
+		return nil, nil
+	}
 	query := `
 SELECT s.id,s.name FROM series s
 WHERE s.library_id=? AND EXISTS (SELECT 1 FROM books existing_book WHERE existing_book.series_id=s.id)
@@ -701,6 +726,9 @@ const batchBoundCover = `EXISTS(SELECT 1 FROM series_cover_candidates c WHERE c.
  (coalesce(sm.ext_source_id,'')<>'' AND coalesce(sm.ext_entry_id,'')<>'' AND coalesce(sm.ext_cover_url,'')<>'')`
 
 func (m *BatchManager) selectMissingUnbound(ctx context.Context, libraryID string, all bool, limit int) ([]batchSeries, error) {
+	if lib, err := m.store.LibraryBasic(ctx, libraryID); err == nil && librarySkipsPhysicalCoverBatch(lib) {
+		return nil, nil
+	}
 	query := `
 SELECT s.id,s.name,c.series_id IS NOT NULL
 FROM series s LEFT JOIN series_metadata sm ON sm.series_id=s.id
@@ -752,6 +780,9 @@ func (m *BatchManager) selectMissingUnboundFiltered(ctx context.Context, library
 	lib, err := m.store.LibraryBasic(ctx, libraryID)
 	if err != nil {
 		return nil, err
+	}
+	if librarySkipsPhysicalCoverBatch(lib) {
+		return nil, nil
 	}
 	if lib.EffectiveProvider() != database.ProviderUnion {
 		if lib.EffectiveProvider() == database.ProviderLocal {
@@ -820,7 +851,7 @@ ORDER BY s.sort_modified_at DESC,s.name COLLATE NOCASE ASC,s.id ASC`
 			return nil, err
 		}
 		provider := strings.ToLower(strings.TrimSpace(c.firstProvider))
-		if provider == "" || provider == "none" {
+		if provider == "" || provider == "none" || !database.IsPhysicalArchiveProvider(provider) {
 			continue
 		}
 		isLocal := provider == database.ProviderLocal

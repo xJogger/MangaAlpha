@@ -35,9 +35,13 @@ func (c *Coordinator) collectScopedDirs(
 		return dirs, false, false, truncated, "", err
 	case database.ProviderGDrive:
 		return nil, false, false, false, "", errors.New("incremental path ingest is not supported for Google Drive libraries; trigger a library scan instead")
-	default:
+	case database.ProviderRemoteMA, database.ProviderSuwayomi:
+		return nil, false, false, false, "", ErrRemoteMountNotDirectlyIngestible
+	case database.Provider115:
 		dirs, notReady, truncated, notReadyReason, err = c.collect115Dirs(ctx, entry, isFinalAttempt)
 		return dirs, notReady, false, truncated, notReadyReason, err
+	default:
+		return nil, false, false, false, "", fmt.Errorf("%w: unsupported provider %q", ErrInvalidRequest, entry.library.EffectiveProvider())
 	}
 }
 

@@ -685,9 +685,10 @@ WHERE book_id=? AND source_id=? AND entry_id=?`, book.ID, bm.ExtSourceID, bm.Ext
 			add(r, "ext_entry_id")
 		}
 	}
-	// 2. Exact filename + file size via idx_retained_file (verifying SHA1 and parent series).
+	// 2. Exact filename + positive file size via idx_retained_file (verifying SHA1 and parent series).
+	// Zero-size virtual chapters skip this branch and fall through to parent-scoped norm_title matching.
 	bookNorm := RetainedBookNormTitle(seriesName, book.Name)
-	if book.Name != "" {
+	if book.Name != "" && book.Size > 0 {
 		recs, err := s.queryRetainedRows(ctx,
 			`SELECT `+retainedRecordColumns+` FROM retained_user_records INDEXED BY idx_retained_file WHERE orig_file_name=? AND file_size=? AND orig_file_name <> '' AND record_kind='book'`,
 			book.Name, book.Size)
@@ -695,10 +696,10 @@ WHERE book_id=? AND source_id=? AND entry_id=?`, book.ID, bm.ExtSourceID, bm.Ext
 			return nil, err
 		}
 		for _, r := range recs {
-			if book.SHA1 != "" && r.FileSHA1 != "" && !strings.EqualFold(book.SHA1, r.FileSHA1) {
+			if r.FileSize <= 0 {
 				continue
 			}
-			if book.Size == 0 && r.NormTitle != "" && bookNorm != "" && r.NormTitle != bookNorm {
+			if book.SHA1 != "" && r.FileSHA1 != "" && !strings.EqualFold(book.SHA1, r.FileSHA1) {
 				continue
 			}
 			add(r, "file_name_size")
@@ -960,7 +961,7 @@ WHERE b.series_id=?`, series.ID)
 				extPairs = append(extPairs, pair)
 			}
 		}
-		if b.book.Name != "" {
+		if b.book.Name != "" && b.book.Size > 0 {
 			if _, ok := fileSet[b.book.Name]; !ok {
 				fileSet[b.book.Name] = struct{}{}
 				fileNames = append(fileNames, b.book.Name)
@@ -1110,15 +1111,12 @@ WHERE b.series_id=?`, series.ID)
 				addBook(item, "ext_entry_id")
 			}
 		}
-		if b.book.Name != "" {
+		if b.book.Name != "" && b.book.Size > 0 {
 			for _, item := range byFile[b.book.Name] {
-				if item.rec.FileSize != b.book.Size {
+				if item.rec.FileSize <= 0 || item.rec.FileSize != b.book.Size {
 					continue
 				}
 				if b.book.SHA1 != "" && item.rec.FileSHA1 != "" && !strings.EqualFold(b.book.SHA1, item.rec.FileSHA1) {
-					continue
-				}
-				if b.book.Size == 0 && item.rec.NormTitle != "" && b.bookNorm != "" && item.rec.NormTitle != b.bookNorm {
 					continue
 				}
 				addBook(item, "file_name_size")

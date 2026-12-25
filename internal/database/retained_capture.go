@@ -868,7 +868,7 @@ func findExistingRetainedForMergeTx(ctx context.Context, tx *sql.Tx, cand Retain
 			return r, ok, err
 		}
 	}
-	if cand.RecordKind == RetainedKindBook && cand.OrigFileName != "" {
+	if cand.RecordKind == RetainedKindBook && cand.OrigFileName != "" && cand.FileSize > 0 {
 		recs, err := queryRetainedRowsTx(ctx, tx,
 			`SELECT `+retainedRecordColumns+` FROM retained_user_records INDEXED BY idx_retained_file WHERE orig_file_name=? AND file_size=? AND orig_file_name <> '' AND record_kind='book' LIMIT 50`,
 			cand.OrigFileName, cand.FileSize,
@@ -883,9 +883,7 @@ func findExistingRetainedForMergeTx(ctx context.Context, tx *sql.Tx, cand Retain
 			if !bookParentSeriesMatches(candParent, retainedBookParentIdentity(r, parseRetainedPayload(r.PayloadJSON))) {
 				continue
 			}
-			if cand.FileSize > 0 || cand.NormTitle == "" || r.NormTitle == "" || r.NormTitle == cand.NormTitle {
-				return r, true, nil
-			}
+			return r, true, nil
 		}
 	}
 	if cand.NormTitle != "" {

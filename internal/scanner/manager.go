@@ -29,6 +29,15 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
+// RemoteMountSyncer syncs a virtual remote mount library (remote_ma / suwayomi).
+// Implementations persist remote catalog updates directly and return the synced series/book totals.
+type RemoteMountSyncer interface {
+	SyncRemoteLibrary(ctx context.Context, lib database.Library) (seriesCount, bookCount int, err error)
+}
+
+// ErrRemoteMountSyncerUnavailable is returned when a remote mount scan runs without a registered syncer.
+var ErrRemoteMountSyncerUnavailable = errors.New("remote mount syncer is not configured")
+
 type Manager struct {
 	store  *database.Store
 	client *oneonefive.Client
@@ -46,6 +55,7 @@ type Manager struct {
 	// Serialize submissions with the worker's deferred union enqueue decision.
 	enqueueMu      sync.Mutex
 	mu             sync.Mutex
+	remoteSyncer   RemoteMountSyncer
 	pending        []job
 	queued         map[string]string
 	deferredUnions map[string]bool
@@ -128,6 +138,25 @@ func (m *Manager) WithGDrive(mgr *gdrive.Manager) *Manager {
 		m.gdrive = mgr
 	}
 	return m
+}
+
+// SetRemoteMountSyncer registers the remote mount syncer used for remote_ma and suwayomi libraries.
+func (m *Manager) SetRemoteMountSyncer(syncer RemoteMountSyncer) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.remoteSyncer = syncer
+	m.mu.Unlock()
+}
+
+func (m *Manager) remoteMountSyncer() RemoteMountSyncer {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.remoteSyncer
 }
 
 func (m *Manager) AddCompletionListener(fn func(libraryID, runID, trigger, status string)) {
@@ -347,7 +376,8 @@ func (m *Manager) createRun(ctx context.Context, library database.Library, trigg
 	}
 	run := database.ScanRun{
 		ID: randomID(), LibraryID: &library.ID, LibraryName: library.Name,
-		ProviderType: library.EffectiveProvider(), WebDAVAccountName: library.WebDAVAccountName, GDriveAccountName: library.GDriveAccountName,
+		ProviderType: library.EffectiveProvider(), WebDAVAccountName: library.WebDAVAccountName,
+		GDriveAccountName: library.GDriveAccountName, RemoteAccountName: library.RemoteAccountName,
 		TriggerType: trigger, Status: "queued", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	err := database.RetryOnBusyDefault(ctx, func() error {
@@ -433,12 +463,13 @@ func (m *Manager) CancelLibrary(ctx context.Context, libraryID string) {
 }
 
 const scanRunSelect = `
-SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),coalesce(w.name,''),coalesce(g.name,''),
+SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),
+ CASE WHEN coalesce(l.webdav_account_id,'')<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
+ CASE WHEN coalesce(l.gdrive_account_id,'')<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ CASE WHEN coalesce(l.remote_account_id,'')<>'' THEN coalesce((SELECT rm.name FROM remote_accounts rm WHERE rm.id=l.remote_account_id),'') ELSE '' END,
  r.status,r.trigger_type,r.started_at,r.completed_at,r.directories_seen,r.files_seen,
  r.series_seen,r.books_seen,r.current_path,r.error,r.cancel_requested,r.created_at
-FROM scan_runs r LEFT JOIN libraries l ON l.id=r.library_id
-LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
-LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id`
+FROM scan_runs r LEFT JOIN libraries l ON l.id=r.library_id`
 
 func (m *Manager) Runs(ctx context.Context, limit int) ([]database.ScanRun, error) {
 	if limit <= 0 || limit > 200 {
@@ -467,7 +498,7 @@ func (m *Manager) Run(ctx context.Context, id string) (database.ScanRun, error) 
 func scanRun(row interface{ Scan(...any) error }) (database.ScanRun, error) {
 	var run database.ScanRun
 	err := row.Scan(
-		&run.ID, &run.LibraryID, &run.LibraryName, &run.ProviderType, &run.WebDAVAccountName, &run.GDriveAccountName,
+		&run.ID, &run.LibraryID, &run.LibraryName, &run.ProviderType, &run.WebDAVAccountName, &run.GDriveAccountName, &run.RemoteAccountName,
 		&run.Status, &run.TriggerType, &run.StartedAt, &run.CompletedAt, &run.DirectoriesSeen, &run.FilesSeen,
 		&run.SeriesSeen, &run.BooksSeen, &run.CurrentPath, &run.Error, &run.CancelRequested, &run.CreatedAt,
 	)
@@ -616,6 +647,16 @@ UPDATE libraries SET last_scan_status='running',last_scan_started_at=?,last_scan
 		var stats database.UnionRefreshStats
 		stats, err = m.store.RefreshUnionLibrary(ctx, item.library.ID)
 		counts.series, counts.books = int64(stats.SeriesCount), int64(stats.BooksCount)
+	} else if database.IsRemoteMountProvider(provider) {
+		stage = "remote_sync"
+		counts, err = m.scanRemoteMount(ctx, item)
+		if err == nil {
+			stage = "fts_drain"
+			if drainErr := m.store.DrainSearchFTSDirty(ctx); drainErr != nil && ctx.Err() == nil {
+				m.logger.Warn("drain search FTS after remote mount sync failed", "run", item.runID, "library", item.library.ID, "error", drainErr)
+				m.store.NotifyBookSearchDirty()
+			}
+		}
 	} else {
 		counts, err = m.scan(ctx, item)
 		if err == nil {
@@ -653,20 +694,40 @@ UPDATE libraries SET last_scan_status='running',last_scan_started_at=?,last_scan
 }
 
 func (m *Manager) scan(ctx context.Context, item job) (counters, error) {
+	provider := item.library.EffectiveProvider()
+	if database.IsRemoteMountProvider(provider) {
+		return m.scanRemoteMount(ctx, item)
+	}
 	dec, err := m.loadLibraryCryptDecorator(ctx, item.library)
 	if err != nil {
 		return counters{}, err
 	}
-	switch item.library.EffectiveProvider() {
+	switch provider {
 	case database.ProviderLocal:
 		return m.scanLocal(ctx, item, dec)
 	case database.ProviderWebDAV:
 		return m.scanWebDAV(ctx, item, dec)
 	case database.ProviderGDrive:
 		return m.scanGDrive(ctx, item, dec)
-	default:
+	case database.Provider115:
 		return m.scan115(ctx, item, dec)
+	case database.ProviderRemoteMA, database.ProviderSuwayomi:
+		return m.scanRemoteMount(ctx, item)
+	default:
+		return counters{}, fmt.Errorf("unsupported library provider %q", provider)
 	}
+}
+
+func (m *Manager) scanRemoteMount(ctx context.Context, item job) (counters, error) {
+	syncer := m.remoteMountSyncer()
+	if syncer == nil {
+		return counters{}, fmt.Errorf("%w (provider=%s)", ErrRemoteMountSyncerUnavailable, item.library.EffectiveProvider())
+	}
+	seriesCount, bookCount, err := syncer.SyncRemoteLibrary(ctx, item.library)
+	if err != nil {
+		return counters{}, err
+	}
+	return counters{series: int64(seriesCount), books: int64(bookCount)}, nil
 }
 
 func (m *Manager) scan115(ctx context.Context, item job, dec *cryptwrap.Decorator) (counters, error) {

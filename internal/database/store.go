@@ -740,6 +740,9 @@ SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,
  CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
  l.gdrive_account_id,
  CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ l.remote_account_id,
+ CASE WHEN l.remote_account_id<>'' THEN coalesce((SELECT rm.name FROM remote_accounts rm WHERE rm.id=l.remote_account_id),'') ELSE '' END,
+ l.remote_target_id,l.remote_sync_cursor,
  l.root_path,
  l.crypt_enabled,l.crypt_password<>'',l.crypt_password2<>'',l.crypt_filename_encryption,l.crypt_directory_name_encryption,l.crypt_filename_encoding,l.crypt_encrypted_suffix,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
@@ -769,7 +772,8 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 		var item Library
 		if err := rows.Scan(
 			&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
-			&item.WebDAVAccountID, &item.WebDAVAccountName, &item.GDriveAccountID, &item.GDriveAccountName, &item.RootPath,
+			&item.WebDAVAccountID, &item.WebDAVAccountName, &item.GDriveAccountID, &item.GDriveAccountName,
+			&item.RemoteAccountID, &item.RemoteAccountName, &item.RemoteTargetID, &item.RemoteSyncCursor, &item.RootPath,
 			&item.CryptEnabled, &item.HasCryptPassword, &item.HasCryptPassword2, &item.CryptFilenameEncryption, &item.CryptDirectoryNameEncryption, &item.CryptFilenameEncoding, &item.CryptEncryptedSuffix,
 			&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.CoverPolicy, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 			&item.CreatedAt, &item.UpdatedAt,
@@ -798,6 +802,9 @@ SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,
  CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
  l.gdrive_account_id,
  CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ l.remote_account_id,
+ CASE WHEN l.remote_account_id<>'' THEN coalesce((SELECT rm.name FROM remote_accounts rm WHERE rm.id=l.remote_account_id),'') ELSE '' END,
+ l.remote_target_id,l.remote_sync_cursor,
  l.root_path,
  l.crypt_enabled,l.crypt_password<>'',l.crypt_password2<>'',l.crypt_filename_encryption,l.crypt_directory_name_encryption,l.crypt_filename_encoding,l.crypt_encrypted_suffix,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
@@ -823,7 +830,8 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 		var item Library
 		if err := rows.Scan(
 			&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
-			&item.WebDAVAccountID, &item.WebDAVAccountName, &item.GDriveAccountID, &item.GDriveAccountName, &item.RootPath,
+			&item.WebDAVAccountID, &item.WebDAVAccountName, &item.GDriveAccountID, &item.GDriveAccountName,
+			&item.RemoteAccountID, &item.RemoteAccountName, &item.RemoteTargetID, &item.RemoteSyncCursor, &item.RootPath,
 			&item.CryptEnabled, &item.HasCryptPassword, &item.HasCryptPassword2, &item.CryptFilenameEncryption, &item.CryptDirectoryNameEncryption, &item.CryptFilenameEncoding, &item.CryptEncryptedSuffix,
 			&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.CoverPolicy, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 			&item.CreatedAt, &item.UpdatedAt,
@@ -915,6 +923,7 @@ func populateUnionLayers(ctx context.Context, q catalogQuerier, libs []Library) 
 SELECT ul.union_library_id,ul.member_library_id,ml.short_id,ml.name,ml.provider_type,
  CASE WHEN ml.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=ml.webdav_account_id),'') ELSE '' END,
  CASE WHEN ml.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=ml.gdrive_account_id),'') ELSE '' END,
+ CASE WHEN ml.remote_account_id<>'' THEN coalesce((SELECT rm.name FROM remote_accounts rm WHERE rm.id=ml.remote_account_id),'') ELSE '' END,
  ul.priority
 FROM union_layers ul
 JOIN libraries ml ON ml.id=ul.member_library_id
@@ -929,7 +938,7 @@ ORDER BY ul.union_library_id,ul.priority ASC,ul.member_library_id ASC`, args...)
 		var layer UnionLayer
 		if err := rows.Scan(
 			&layer.UnionLibraryID, &layer.MemberLibraryID, &layer.MemberLibraryShortID, &layer.MemberLibraryName,
-			&layer.ProviderType, &layer.WebDAVAccountName, &layer.GDriveAccountName, &layer.Priority,
+			&layer.ProviderType, &layer.WebDAVAccountName, &layer.GDriveAccountName, &layer.RemoteAccountName, &layer.Priority,
 		); err != nil {
 			return err
 		}
@@ -999,6 +1008,9 @@ SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,
  CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
  l.gdrive_account_id,
  CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ l.remote_account_id,
+ CASE WHEN l.remote_account_id<>'' THEN coalesce((SELECT rm.name FROM remote_accounts rm WHERE rm.id=l.remote_account_id),'') ELSE '' END,
+ l.remote_target_id,l.remote_sync_cursor,
  l.root_path,
  l.crypt_enabled,l.crypt_password<>'',l.crypt_password2<>'',l.crypt_filename_encryption,l.crypt_directory_name_encryption,l.crypt_filename_encoding,l.crypt_encrypted_suffix,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
@@ -1014,7 +1026,8 @@ LEFT JOIN libraries up ON up.id=ul.union_library_id
 LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id
 WHERE l.id=?`, id).Scan(
 		&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
-		&item.WebDAVAccountID, &item.WebDAVAccountName, &item.GDriveAccountID, &item.GDriveAccountName, &item.RootPath,
+		&item.WebDAVAccountID, &item.WebDAVAccountName, &item.GDriveAccountID, &item.GDriveAccountName,
+		&item.RemoteAccountID, &item.RemoteAccountName, &item.RemoteTargetID, &item.RemoteSyncCursor, &item.RootPath,
 		&item.CryptEnabled, &item.HasCryptPassword, &item.HasCryptPassword2, &item.CryptFilenameEncryption, &item.CryptDirectoryNameEncryption, &item.CryptFilenameEncoding, &item.CryptEncryptedSuffix,
 		&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.CoverPolicy, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 		&item.CreatedAt, &item.UpdatedAt,
@@ -1057,6 +1070,9 @@ SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,
  CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
  l.gdrive_account_id,
  CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ l.remote_account_id,
+ CASE WHEN l.remote_account_id<>'' THEN coalesce((SELECT rm.name FROM remote_accounts rm WHERE rm.id=l.remote_account_id),'') ELSE '' END,
+ l.remote_target_id,l.remote_sync_cursor,
  l.root_path,
  l.crypt_enabled,l.crypt_password<>'',l.crypt_password2<>'',l.crypt_filename_encryption,l.crypt_directory_name_encryption,l.crypt_filename_encoding,l.crypt_encrypted_suffix,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
@@ -1069,7 +1085,8 @@ LEFT JOIN libraries up ON up.id=ul.union_library_id
 LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id
 WHERE l.id=?`, id).Scan(
 		&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
-		&item.WebDAVAccountID, &item.WebDAVAccountName, &item.GDriveAccountID, &item.GDriveAccountName, &item.RootPath,
+		&item.WebDAVAccountID, &item.WebDAVAccountName, &item.GDriveAccountID, &item.GDriveAccountName,
+		&item.RemoteAccountID, &item.RemoteAccountName, &item.RemoteTargetID, &item.RemoteSyncCursor, &item.RootPath,
 		&item.CryptEnabled, &item.HasCryptPassword, &item.HasCryptPassword2, &item.CryptFilenameEncryption, &item.CryptDirectoryNameEncryption, &item.CryptFilenameEncoding, &item.CryptEncryptedSuffix,
 		&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.CoverPolicy, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 		&item.CreatedAt, &item.UpdatedAt,
@@ -1107,11 +1124,27 @@ func (s *Store) UpsertLibrary(ctx context.Context, item Library) error {
 	provider := item.EffectiveProvider()
 	webdavAccountID := strings.TrimSpace(item.WebDAVAccountID)
 	gdriveAccountID := strings.TrimSpace(item.GDriveAccountID)
+	remoteAccountID := strings.TrimSpace(item.RemoteAccountID)
+	remoteTargetID := strings.TrimSpace(item.RemoteTargetID)
+	remoteSyncCursor := strings.TrimSpace(item.RemoteSyncCursor)
+	if IsRemoteMountProvider(provider) {
+		if item.CryptEnabled {
+			return ErrCryptUnsupportedProvider
+		}
+		if item.WatchEnabled {
+			return ErrLibraryWatchUnsupportedProvider
+		}
+		if remoteAccountID == "" {
+			return ErrRemoteAccountNotFound
+		}
+	} else if remoteAccountID != "" {
+		return ErrRemoteAccountKindMismatch
+	}
 	watchEnabled := item.WatchEnabled && provider == ProviderLocal && !item.CryptEnabled
 	const upsertSQL = `
 INSERT INTO libraries(
- id,short_id,name,provider_type,root_cid,webdav_account_id,gdrive_account_id,root_path,enabled,watch_enabled,one_shot,oneshots_directory,cover_policy,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ id,short_id,name,provider_type,root_cid,webdav_account_id,gdrive_account_id,remote_account_id,remote_target_id,remote_sync_cursor,root_path,enabled,watch_enabled,one_shot,oneshots_directory,cover_policy,created_at,updated_at
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
  short_id=CASE WHEN libraries.short_id<>'' THEN libraries.short_id ELSE excluded.short_id END,
  name=excluded.name,
@@ -1119,6 +1152,13 @@ ON CONFLICT(id) DO UPDATE SET
  root_cid=excluded.root_cid,
  webdav_account_id=excluded.webdav_account_id,
  gdrive_account_id=excluded.gdrive_account_id,
+ remote_account_id=excluded.remote_account_id,
+ remote_target_id=excluded.remote_target_id,
+ remote_sync_cursor=CASE
+   WHEN excluded.remote_account_id<>libraries.remote_account_id OR excluded.remote_target_id<>libraries.remote_target_id THEN excluded.remote_sync_cursor
+   WHEN excluded.remote_sync_cursor<>'' THEN excluded.remote_sync_cursor
+   ELSE libraries.remote_sync_cursor
+ END,
  root_path=excluded.root_path,
  enabled=excluded.enabled,
  watch_enabled=excluded.watch_enabled,
@@ -1137,7 +1177,7 @@ ON CONFLICT(id) DO UPDATE SET
 			}
 			_, err := tx.ExecContext(ctx, upsertSQL,
 				item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
-				webdavAccountID, "", strings.TrimSpace(item.RootPath),
+				webdavAccountID, "", "", "", "", strings.TrimSpace(item.RootPath),
 				item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
 			return err
 		})
@@ -1153,14 +1193,33 @@ ON CONFLICT(id) DO UPDATE SET
 			}
 			_, err := tx.ExecContext(ctx, upsertSQL,
 				item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
-				"", gdriveAccountID, strings.TrimSpace(item.RootPath),
+				"", gdriveAccountID, "", "", "", strings.TrimSpace(item.RootPath),
 				item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
+			return err
+		})
+	}
+	if IsRemoteMountProvider(provider) {
+		return s.WithTx(ctx, func(tx *sql.Tx) error {
+			var acctKind string
+			if err := tx.QueryRowContext(ctx, `SELECT kind FROM remote_accounts WHERE id=?`, remoteAccountID).Scan(&acctKind); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrRemoteAccountNotFound
+				}
+				return err
+			}
+			if !RemoteAccountKindMatchesProvider(acctKind, provider) {
+				return ErrRemoteAccountKindMismatch
+			}
+			_, err := tx.ExecContext(ctx, upsertSQL,
+				item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
+				"", "", remoteAccountID, remoteTargetID, remoteSyncCursor, strings.TrimSpace(item.RootPath),
+				item.Enabled, false, false, "", NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
 			return err
 		})
 	}
 	_, err := s.db.ExecContext(ctx, upsertSQL,
 		item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
-		webdavAccountID, gdriveAccountID, strings.TrimSpace(item.RootPath),
+		webdavAccountID, gdriveAccountID, "", "", "", strings.TrimSpace(item.RootPath),
 		item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
 	return err
 }

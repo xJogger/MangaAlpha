@@ -128,7 +128,9 @@ func (s *Store) UpsertLibrarySchedule(ctx context.Context, item LibrarySchedule)
 	if item.AutoCoverLimit < -1 || item.AutoCoverLimit > 10000 {
 		return LibrarySchedule{}, errors.New("autoCoverLimit must be -1 (unlimited), 0 (disabled), or 1..10000")
 	}
-	if item.AutoCoverLimit == -1 && lib.EffectiveProvider() != ProviderLocal && lib.EffectiveProvider() != ProviderUnion {
+	if lib.IsRemoteMount() {
+		item.AutoCoverLimit = 0
+	} else if item.AutoCoverLimit == -1 && lib.EffectiveProvider() != ProviderLocal && lib.EffectiveProvider() != ProviderUnion {
 		return LibrarySchedule{}, errors.New("unlimited auto-cover is only supported for local/SMB or union libraries")
 	}
 	cleanMembers := cleanStringSliceCaseSensitive(item.ScanMemberLibraryIDs)
@@ -194,6 +196,7 @@ const pipelineRunSelect = `
 SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),
  CASE WHEN coalesce(l.webdav_account_id,'')<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
  CASE WHEN coalesce(l.gdrive_account_id,'')<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ CASE WHEN coalesce(l.remote_account_id,'')<>'' THEN coalesce((SELECT rm.name FROM remote_accounts rm WHERE rm.id=l.remote_account_id),'') ELSE '' END,
  r.trigger_type,r.status,r.stage,
  r.scan_run_ids_json,r.bangumi_run_id,r.cover_run_id,r.summary,r.error,
  r.cancel_requested,r.started_at,r.completed_at,r.created_at
@@ -232,7 +235,7 @@ func scanPipelineRun(scanner interface{ Scan(...any) error }) (PipelineRun, erro
 		cancelInt   int
 	)
 	if err := scanner.Scan(
-		&item.ID, &item.LibraryID, &item.LibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.GDriveAccountName,
+		&item.ID, &item.LibraryID, &item.LibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.GDriveAccountName, &item.RemoteAccountName,
 		&item.TriggerType, &item.Status, &item.Stage,
 		&scanIDsJSON, &item.BangumiRunID, &item.CoverRunID, &item.Summary, &item.Error,
 		&cancelInt, &item.StartedAt, &item.CompletedAt, &item.CreatedAt,

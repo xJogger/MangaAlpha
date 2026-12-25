@@ -200,6 +200,7 @@ func classifyPreconvertHardError(err error) (hard bool, passwordErr bool) {
 		errors.Is(err, archive.ErrEPUBDRMUnsupported) ||
 		errors.Is(err, archive.ErrEPUBReflowUnsupported) ||
 		errors.Is(err, archive.ErrUnsupportedArchive) ||
+		errors.Is(err, archive.ErrVirtualRemoteBook) ||
 		errors.Is(err, image.ErrFormat) ||
 		errors.Is(err, ErrComicHasNoPages) {
 		return true, false
@@ -710,6 +711,7 @@ func (s *Service) enqueueSyncedWindowForDevice(userCtx context.Context, device d
 
 	maxBudget := s.Cache.MaxBytes() / 2
 	scope, _ := database.UserScopeFromContext(userCtx)
+	remoteLibCache := make(map[string]bool)
 	selected := make([]database.Book, 0, AutoPreconvertWindowSize)
 	windowCount := 0
 	var totalBytes int64
@@ -718,7 +720,7 @@ func (s *Service) enqueueSyncedWindowForDevice(userCtx context.Context, device d
 		if !scope.DisplaysLibrary(b.LibraryID) {
 			continue
 		}
-		if archive.IsEPUB(b.Name) {
+		if archive.IsEPUB(b.Name) || s.isRemoteMountLibrary(userCtx, remoteLibCache, b.LibraryID) {
 			continue
 		}
 		key := ComicCacheKey(b, device)
@@ -759,8 +761,35 @@ func (s *Service) EnqueueComics(ctx context.Context, deviceID string, books []da
 	return s.enqueueComics(ctx, device, books, explicit)
 }
 
+func (s *Service) isRemoteMountLibrary(ctx context.Context, cache map[string]bool, libraryID string) bool {
+	if s == nil || s.store == nil || libraryID == "" {
+		return false
+	}
+	if cached, ok := cache[libraryID]; ok {
+		return cached
+	}
+	lib, err := s.store.LibraryBasic(ctx, libraryID)
+	isRemote := false
+	if err == nil {
+		if lib.IsRemoteMount() {
+			isRemote = true
+		} else if lib.EffectiveProvider() == database.ProviderUnion && len(lib.UnionLayers) > 0 {
+			isRemote = true
+			for _, layer := range lib.UnionLayers {
+				if database.IsPhysicalArchiveProvider((database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()) {
+					isRemote = false
+					break
+				}
+			}
+		}
+	}
+	cache[libraryID] = isRemote
+	return isRemote
+}
+
 func (s *Service) enqueueComics(ctx context.Context, device database.KoboDevice, books []database.Book, explicit bool) (int, error) {
 	scope, _ := database.UserScopeFromContext(ctx)
+	remoteLibCache := make(map[string]bool)
 	count := 0
 	for _, book := range books {
 		if err := ctx.Err(); err != nil {
@@ -771,6 +800,10 @@ func (s *Service) enqueueComics(ctx context.Context, device database.KoboDevice,
 		}
 		// EPUB/KEPUB books use direct passthrough streaming on Kobo; never enqueue implicit unpacking.
 		if archive.IsEPUB(book.Name) {
+			continue
+		}
+		// Never speculatively preconvert virtual remote mount books during background Kobo sync.
+		if !explicit && s.isRemoteMountLibrary(ctx, remoteLibCache, book.LibraryID) {
 			continue
 		}
 		if explicit {

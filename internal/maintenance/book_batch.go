@@ -283,6 +283,7 @@ func (m *Manager) batchPageOne(ctx context.Context, book database.Book, force bo
 	case errors.Is(err, archive.ErrSolidRAR), errors.Is(err, archive.ErrArchivePasswordRequired),
 		errors.Is(err, archive.ErrArchivePasswordInvalid), errors.Is(err, archive.ErrUnsupportedArchive),
 		errors.Is(err, archive.ErrEncryptedPDF), errors.Is(err, archive.ErrEPUBDRMUnsupported),
+		errors.Is(err, archive.ErrVirtualRemoteBook),
 		errors.Is(err, sql.ErrNoRows):
 		return false, nil
 	case err != nil:

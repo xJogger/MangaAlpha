@@ -250,6 +250,9 @@ func (m *Manager) StartMultiScrape(ctx context.Context, libraryID, mode string, 
 	all := len(selected) == 0 || (len(selected) > 1 && len(selected) == len(eligible))
 	if len(selected) == 0 {
 		for _, lib := range eligible {
+			if (database.Library{ProviderType: lib.providerType}).EffectiveProvider() == database.ProviderRemoteMA {
+				continue
+			}
 			selected = append(selected, lib.id)
 		}
 	}
@@ -657,6 +660,7 @@ WHERE ` + topLevelLibraryFilter + `
 	komgaIDs, _ := json.Marshal(komgaLibraries)
 	query += " AND s.library_id IN (SELECT value FROM json_each(?))"
 	if mode != bangumi.ScrapeModeForce {
+		query += " AND coalesce(l.provider_type,'')<>'remote_ma'"
 		query += " AND NOT (coalesce(sm.match_origin,'')='' AND (coalesce(sm.bgm_subject_id,0)>0 OR coalesce(sm.ext_entry_id,'')<>''))"
 	}
 	switch mode {

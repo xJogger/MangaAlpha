@@ -712,6 +712,7 @@ SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.
  ubs.priority,l.short_id,l.name,l.provider_type,
  CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
  CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ CASE WHEN l.remote_account_id<>'' THEN coalesce((SELECT rm.name FROM remote_accounts rm WHERE rm.id=l.remote_account_id),'') ELSE '' END,
  ubs.source_size
 FROM union_book_sources ubs
 JOIN books b ON b.id=ubs.source_book_id
@@ -739,7 +740,7 @@ ORDER BY ubs.priority ASC`, unionBookID)
 			&b.Name, &b.Size, &b.PickCode, &b.SHA1, &fileCreated, &fileModified,
 			&b.NumberSort, &created, &updated, &b.PageCount,
 			&b.EPUBModeOverride, &b.EPUBLayout, &b.EPUBLayoutVersion, &b.ReadingDirHint, &b.RawSize, &b.NeedSizeCalibration, &b.ResourceKey,
-			&src.Priority, &src.SourceLibraryShortID, &src.SourceLibraryName, &src.ProviderType, &src.WebDAVAccountName, &src.GDriveAccountName, &src.SourceSize,
+			&src.Priority, &src.SourceLibraryShortID, &src.SourceLibraryName, &src.ProviderType, &src.WebDAVAccountName, &src.GDriveAccountName, &src.RemoteAccountName, &src.SourceSize,
 		); err != nil {
 			return nil, nil, err
 		}
@@ -794,14 +795,15 @@ func (s *Store) UnionSeriesSourceDetails(
 SELECT uss.union_series_id,uss.priority,uss.source_series_id,uss.source_library_id,l.short_id,
  l.name,l.provider_type,
  CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
- CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END
+ CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ CASE WHEN l.remote_account_id<>'' THEN coalesce((SELECT rm.name FROM remote_accounts rm WHERE rm.id=l.remote_account_id),'') ELSE '' END
 FROM union_series_sources uss
 JOIN libraries l ON l.id=uss.source_library_id AND l.enabled=1
 WHERE uss.union_series_id=?
 ORDER BY uss.priority ASC`, unionSeriesID, func(rows *sql.Rows) (UnionSeriesSource, error) {
 			var item UnionSeriesSource
 			err := rows.Scan(&item.UnionSeriesID, &item.Priority, &item.SourceSeriesID, &item.SourceLibraryID, &item.SourceLibraryShortID,
-				&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.GDriveAccountName)
+				&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.GDriveAccountName, &item.RemoteAccountName)
 			item.ProviderType = (Library{ProviderType: item.ProviderType}).EffectiveProvider()
 			return item, err
 		})
@@ -863,6 +865,7 @@ SELECT ubs.union_book_id,ubs.priority,ubs.source_book_id,ubs.source_library_id,l
  l.name,l.provider_type,
  CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
  CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ CASE WHEN l.remote_account_id<>'' THEN coalesce((SELECT rm.name FROM remote_accounts rm WHERE rm.id=l.remote_account_id),'') ELSE '' END,
  ubs.source_size
 FROM union_book_sources ubs
 JOIN libraries l ON l.id=ubs.source_library_id AND l.enabled=1
@@ -876,7 +879,7 @@ ORDER BY ubs.union_book_id ASC, ubs.priority ASC`, len(chunk)), args...)
 			for rows.Next() {
 				var item UnionBookSource
 				if err := rows.Scan(&item.UnionBookID, &item.Priority, &item.SourceBookID, &item.SourceLibraryID, &item.SourceLibraryShortID,
-					&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.GDriveAccountName, &item.SourceSize); err != nil {
+					&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.GDriveAccountName, &item.RemoteAccountName, &item.SourceSize); err != nil {
 					return err
 				}
 				item.ProviderType = (Library{ProviderType: item.ProviderType}).EffectiveProvider()

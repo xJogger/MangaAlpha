@@ -301,8 +301,9 @@ ORDER BY b.updated_at DESC, b.id ASC LIMIT 1`, len(libIDs)),
 			return nil, err
 		}
 	}
-	// 2. Exact filename + file size via idx_books_library_name(library_id, name) with parent series guard.
-	if rec.OrigFileName != "" {
+	// 2. Exact filename + positive file size via idx_books_library_name(library_id, name) with parent series guard.
+	// Zero-size virtual chapters skip Step 2 and match via Step 3a/3b parent-series-scoped norm_title.
+	if rec.OrigFileName != "" && rec.FileSize > 0 {
 		rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT b.id, b.short_id, b.series_id, s.short_id, s.name, b.name, b.size, b.sha1, b.library_id,
        COALESCE(sm.title,''), COALESCE(sm.bgm_subject_id,0), COALESCE(sm.ext_source_id,''), COALESCE(sm.ext_entry_id,'')
@@ -323,16 +324,13 @@ LIMIT 50`, len(libIDs)), append(append([]any{}, libArgs...), rec.OrigFileName)..
 			if err := rows.Scan(&bid, &bShort, &sid, &sShort, &sName, &bName, &size, &sha1, &lid, &smTitle, &smBgmID, &smExtSrc, &smExtEntry); err != nil {
 				return nil, err
 			}
-			if size != rec.FileSize {
+			if size <= 0 || size != rec.FileSize {
 				continue
 			}
 			if sha1 != "" && rec.FileSHA1 != "" && !strings.EqualFold(sha1, rec.FileSHA1) {
 				continue
 			}
 			if !bookParentSeriesMatches(retParent, liveParentFromRow(sName, smTitle, smBgmID, smExtSrc, smExtEntry)) {
-				continue
-			}
-			if size == 0 && rec.NormTitle != "" && RetainedBookNormTitle(sName, bName) != rec.NormTitle {
 				continue
 			}
 			cand := &RetainedMatchTarget{

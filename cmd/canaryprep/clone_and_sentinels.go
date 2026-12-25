@@ -406,6 +406,22 @@ func sanitizeAndPrepareSandboxMain(
 		res.sanitizedTables = append(res.sanitizedTables, "gdrive_accounts")
 	}
 
+	if ok, _ := tableExists(ctx, tx, "remote_accounts"); ok {
+		cols, cErr := tableColumnSet(ctx, tx, "remote_accounts")
+		if cErr != nil {
+			return res, cErr
+		}
+		if err := updateDynamicTx(ctx, tx, "remote_accounts", cols, []colVal{
+			{"base_url", "http://127.0.0.1:1/disabled"},
+			{"username", ""},
+			{"secret", ""},
+			{"push_progress", 0},
+		}, ""); err != nil {
+			return res, fmt.Errorf("sanitize remote_accounts: %w", err)
+		}
+		res.sanitizedTables = append(res.sanitizedTables, "remote_accounts")
+	}
+
 	if ok, _ := tableExists(ctx, tx, "libraries"); ok {
 		cols, cErr := tableColumnSet(ctx, tx, "libraries")
 		if cErr != nil {
@@ -698,10 +714,17 @@ WHERE key LIKE '%\_secret' ESCAPE '\'
 	// Disable automatic update checks & Kobo preconversion explicitly and ensure
 	// full sandbox admin NSFW visibility. Only dial back main FTS versions when
 	// --preserve-versions is false.
+	// Regenerate an independent sandbox instance_identity_id whenever the table exists
+	// so the cloned sandbox never shares the production server's mount identity UUID.
+	sandboxInstanceID, err := database.NewUUIDv4()
+	if err != nil {
+		return fmt.Errorf("generate sandbox instance_identity_id: %w", err)
+	}
 	upserts := [][2]string{
 		{"update_check_enabled", "false"},
 		{"kobo_auto_preconvert_enabled", "false"},
 		{"show_nsfw", "true"},
+		{database.SettingInstanceIdentityID, sandboxInstanceID},
 	}
 	if !preserveVersions {
 		upserts = append(upserts,

@@ -123,6 +123,10 @@ func (s *Store) UpsertLibrarySweepPref(ctx context.Context, item LibrarySweepPre
 	if lib.UnionParentID != "" {
 		return LibrarySweepPref{}, errors.New("sweep preferences are only supported for top-level libraries")
 	}
+	if lib.IsRemoteMount() {
+		item.ExtractLocalCover = false
+		item.ExtractRemoteCover = false
+	}
 	limit, err := ValidateSweepRemoteCoverLimit(item.ExtractRemoteCover, item.RemoteCoverLimit)
 	if err != nil {
 		return LibrarySweepPref{}, err

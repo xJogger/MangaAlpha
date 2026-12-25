@@ -1319,7 +1319,7 @@ func (s *Service) executeBatch(item scrapeJob) {
 	_, _ = s.store.DB().ExecContext(ctx,
 		`UPDATE bangumi_scrape_runs SET status='running',started_at=? WHERE id=?`, now, item.runID)
 
-	targets, err := s.loadTargetSeries(ctx, item.libraryID)
+	targets, err := s.loadTargetSeries(ctx, item.libraryID, item.mode)
 	if err != nil {
 		run.Errors = append(run.Errors, err.Error())
 		s.finishRun(item.runID, run, "failed")
@@ -1427,7 +1427,7 @@ func shouldSkipByMode(mode string, scrapeStatus string) bool {
 	}
 }
 
-func (s *Service) loadTargetSeries(ctx context.Context, libraryID string) ([]scrapeTarget, error) {
+func (s *Service) loadTargetSeries(ctx context.Context, libraryID, mode string) ([]scrapeTarget, error) {
 	query := `
 SELECT s.id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.books_count,
        coalesce(sm.scrape_status,'none'),coalesce(sm.match_origin,''),
@@ -1438,9 +1438,12 @@ LEFT JOIN series_metadata sm ON sm.series_id=s.id`
 	var args []any
 	if libraryID != "" {
 		query += ` WHERE s.library_id=? AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)`
+		if mode != ScrapeModeForce {
+			query += ` AND coalesce(l.provider_type,'')<>'remote_ma'`
+		}
 		args = append(args, libraryID)
 	} else {
-		query += ` WHERE l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)`
+		query += ` WHERE l.enabled=1 AND coalesce(l.provider_type,'')<>'remote_ma' AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)`
 	}
 	query += ` ORDER BY s.updated_at DESC,s.id ASC`
 	rows, err := s.store.DB().QueryContext(ctx, query, args...)

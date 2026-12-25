@@ -78,8 +78,12 @@ var transparentProxyFakeIPPrefixes = [...]netip.Prefix{
 }
 
 type safeClientOptions struct {
-	allowLoopbackForTest bool
-	strictFakeIP         *bool
+	allowLoopbackForTest          bool
+	allowLoopback                 bool
+	allowPrivateLAN               bool
+	insecureSkipVerify            bool
+	allowCrossOriginMediaRedirect bool
+	strictFakeIP                  *bool
 }
 
 // ClientOption customizes safe HTTP client or dialer behavior (primarily for testing).
@@ -210,17 +214,19 @@ func newSafeDownloadClient(proxyURL string, opts safeClientOptions) (*http.Clien
 	}, nil
 }
 
+func cloneDefaultTransport() *http.Transport {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		return dt.Clone()
+	}
+	return &http.Transport{}
+}
+
 func buildSafeTransport(
 	parsedProxy *url.URL,
 	dialTimeout, tlsHandshakeTimeout, responseHeaderTimeout time.Duration,
 	opts safeClientOptions,
 ) *http.Transport {
-	var base *http.Transport
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-		base = dt.Clone()
-	} else {
-		base = &http.Transport{}
-	}
+	base := cloneDefaultTransport()
 	base.TLSHandshakeTimeout = tlsHandshakeTimeout
 	base.ResponseHeaderTimeout = responseHeaderTimeout
 	base.MaxIdleConns = 64

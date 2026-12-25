@@ -562,7 +562,10 @@ func (m *Manager) execute(item pipelineJob) {
 	}
 
 	// Stage 3: Offline incremental scrape (never early-returns or blocks Stage 4 cover extraction when offline index is absent).
-	if autoScrape {
+	// ProviderRemoteMA mirrors upstream MangaAlpha metadata and skips local batch scrape by default; ProviderSuwayomi stays eligible.
+	if autoScrape && lib.EffectiveProvider() == database.ProviderRemoteMA {
+		summaryParts = append(summaryParts, "同族远端书库已跳过本地刮削")
+	} else if autoScrape {
 		metadata := m.metadata.Load()
 		skipMessage := "未就绪 Bangumi 离线库，已跳过增量刮削"
 		var ready bool
@@ -626,8 +629,9 @@ func (m *Manager) execute(item pipelineJob) {
 		return
 	}
 
-	// Stage 4: Missing-unbound cover extraction (runs even when Stage 3 skipped due to no offline index).
-	if m.covers != nil {
+	// Stage 4: Missing-unbound cover extraction (runs even when Stage 3 skipped due to no offline index;
+	// skipped for virtual remote mount libraries whose covers come from upstream proxy cache).
+	if m.covers != nil && !lib.IsRemoteMount() {
 		var (
 			cRun     thumbnail.BatchRun
 			cErr     error
@@ -838,21 +842,27 @@ func (m *Manager) runAndWaitMetadata(ctx context.Context, libraryID string) (ext
 }
 
 func sweepCoverApplicability(lib database.Library, wantLocal, wantRemote bool) (includeLocal, includeRemote bool) {
-	switch lib.EffectiveProvider() {
-	case database.ProviderLocal:
+	prov := lib.EffectiveProvider()
+	switch {
+	case prov == database.ProviderLocal:
 		return wantLocal, false
-	case database.ProviderUnion:
+	case database.IsRemoteMountProvider(prov):
+		return false, false
+	case prov == database.ProviderUnion:
 		var hasLocal, hasRemote bool
 		for _, layer := range lib.UnionLayers {
-			if strings.EqualFold(strings.TrimSpace(layer.ProviderType), database.ProviderLocal) {
+			lp := (database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()
+			if lp == database.ProviderLocal {
 				hasLocal = true
-			} else {
+			} else if database.IsPhysicalArchiveProvider(lp) {
 				hasRemote = true
 			}
 		}
 		return wantLocal && hasLocal, wantRemote && hasRemote
-	default:
+	case database.IsPhysicalArchiveProvider(prov):
 		return false, wantRemote
+	default:
+		return false, false
 	}
 }
 

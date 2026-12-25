@@ -140,6 +140,7 @@ WHERE s.token_hash = ?`, tokenHash).Scan(
 	u.ShowNSFW = showNSFWInt != 0 && u.AllowNSFW
 	u.AllowedLibraryIDs = []string{}
 	u.HiddenLibraryIDs = []string{}
+	u.MountableLibraryIDs = []string{}
 	return u, true, nil
 }
 
@@ -194,6 +195,7 @@ WHERE k.key_hash = ?`, sha256Hex(rawKey)).Scan(
 	u.ShowNSFW = showNSFWInt != 0 && u.AllowNSFW
 	u.AllowedLibraryIDs = []string{}
 	u.HiddenLibraryIDs = []string{}
+	u.MountableLibraryIDs = []string{}
 	return u, true, nil
 }
 
@@ -228,6 +230,7 @@ WHERE username = ? COLLATE NOCASE`, strings.TrimSpace(username)).Scan(
 	u.ShowNSFW = showNSFWInt != 0 && u.AllowNSFW
 	u.AllowedLibraryIDs = []string{}
 	u.HiddenLibraryIDs = []string{}
+	u.MountableLibraryIDs = []string{}
 	return u, passwordHash, nil
 }
 

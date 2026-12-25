@@ -119,6 +119,7 @@ var (
 	ErrMultiVolumeRAR          = errors.New("multi-volume RAR/CBR archives are not supported")
 	ErrUnsupportedRAR          = errors.New("the RAR/CBR archive uses an unsupported feature")
 	ErrLocalReplicaUnavailable = errors.New("no enabled local physical replica available for this book")
+	ErrVirtualRemoteBook       = archiveDiagnosticError{"虚拟远端挂载单册不包含物理归档文件流", "VIRTUAL_BOOK_NO_ARCHIVE_FILE"}
 )
 
 // ErrArchivePasswordBindingInvalid signals a remembered ZIP password that failed cold validation.

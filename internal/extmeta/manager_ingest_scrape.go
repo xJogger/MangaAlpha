@@ -280,7 +280,7 @@ SELECT s.id,s.library_id,s.name,s.relative_path,s.one_shot,s.one_shot_override,s
 FROM series s
 JOIN libraries l ON l.id=s.library_id
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
-WHERE s.id IN (SELECT value FROM json_each(?)) AND `+topLevelLibraryFilter, string(komgaJSON), string(idsJSON))
+WHERE s.id IN (SELECT value FROM json_each(?)) AND coalesce(l.provider_type,'')<>'remote_ma' AND `+topLevelLibraryFilter, string(komgaJSON), string(idsJSON))
 			if err != nil {
 				return err
 			}

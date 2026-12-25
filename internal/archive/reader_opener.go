@@ -88,6 +88,9 @@ func openBookReaderAtWithSize(
 	if provider == database.ProviderUnion {
 		return nil, 0, sql.ErrNoRows
 	}
+	if database.IsRemoteMountProvider(provider) {
+		return nil, 0, ErrVirtualRemoteBook
+	}
 
 	if library.CryptEnabled {
 		return openEncryptedBookReaderAtWithSize(ctx, book, library, store, client115, webdavMgr, gdriveMgr, cacheManager, logger, blockSize)
@@ -177,11 +180,17 @@ func openBookReaderAtWithSize(
 			ctx, book, library, store, gdriveMgr, cacheManager, logger, blockSize,
 		)}, actualSize, nil
 
-	default:
+	case database.Provider115:
 		reportLoadProvider(ctx, database.Provider115)
 		return noopCloseReaderAt{NewRemoteReaderAtWithBlockSize(
 			ctx, book, store, client115, cacheManager, logger, blockSize,
 		)}, actualSize, nil
+
+	case database.ProviderRemoteMA, database.ProviderSuwayomi:
+		return nil, 0, ErrVirtualRemoteBook
+
+	default:
+		return nil, 0, fmt.Errorf("%w: unsupported archive provider %q", ErrUnsupportedArchive, provider)
 	}
 }
 
@@ -318,7 +327,7 @@ func openEncryptedBookReaderAtWithSize(
 		}
 		return &cryptReaderAtCloser{dec: decReader, raw: rawReader, remote: isRemote}, plainSize, nil
 
-	default:
+	case database.Provider115:
 		reportLoadProvider(ctx, database.Provider115)
 		plainSize, resolvedRaw, calibrated, err := dec.EnsurePlainSize(ctx, rawSize, needCal, nil)
 		if err != nil {
@@ -338,6 +347,12 @@ func openEncryptedBookReaderAtWithSize(
 			return nil, 0, err
 		}
 		return &cryptReaderAtCloser{dec: decReader, raw: rawReader, remote: isRemote}, plainSize, nil
+
+	case database.ProviderRemoteMA, database.ProviderSuwayomi:
+		return nil, 0, ErrVirtualRemoteBook
+
+	default:
+		return nil, 0, fmt.Errorf("%w: unsupported archive provider %q", ErrUnsupportedArchive, provider)
 	}
 }
 

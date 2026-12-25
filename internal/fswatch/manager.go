@@ -183,7 +183,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 
 	desired := make(map[string]database.Library)
 	for _, lib := range libs {
-		if lib.Enabled && lib.EffectiveProvider() == database.ProviderLocal && lib.WatchEnabled && !lib.CryptEnabled && strings.TrimSpace(lib.RootPath) != "" {
+		if lib.Enabled && lib.IsPhysicalArchive() && lib.EffectiveProvider() == database.ProviderLocal && lib.WatchEnabled && !lib.CryptEnabled && strings.TrimSpace(lib.RootPath) != "" {
 			desired[lib.ID] = lib
 		}
 	}

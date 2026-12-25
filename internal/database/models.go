@@ -7,14 +7,25 @@ import (
 )
 
 const (
-	Provider115    = "115"
-	ProviderLocal  = "local"
-	ProviderWebDAV = "webdav"
-	ProviderGDrive = "gdrive"
-	ProviderUnion  = "union"
+	Provider115      = "115"
+	ProviderLocal    = "local"
+	ProviderWebDAV   = "webdav"
+	ProviderGDrive   = "gdrive"
+	ProviderRemoteMA = "remote_ma"
+	ProviderSuwayomi = "suwayomi"
+	ProviderUnion    = "union"
 
 	GDriveAuthModeOAuth     = "oauth"
 	GDriveAuthModeTokenJSON = "token_json"
+
+	RemoteAccountKindMangaAlpha = "mangaalpha"
+	RemoteAccountKindSuwayomi   = "suwayomi"
+
+	RemoteAuthModeNone        = "none"
+	RemoteAuthModeAPIKey      = "api_key"
+	RemoteAuthModeBasic       = "basic"
+	RemoteAuthModeBearer      = "bearer"
+	RemoteAuthModeSimpleLogin = "simple_login"
 
 	CoverSourceAuto    = "auto"
 	CoverSourceBangumi = "bangumi"
@@ -177,6 +188,23 @@ type GDriveAccountSecret struct {
 	TokenJSON    string `json:"-"`
 }
 
+type RemoteAccount struct {
+	ID               string  `json:"id"`
+	Name             string  `json:"name"`
+	Kind             string  `json:"kind"`
+	BaseURL          string  `json:"baseUrl"`
+	AuthMode         string  `json:"authMode"`
+	Username         string  `json:"username,omitempty"`
+	Secret           string  `json:"-"`
+	HasSecret        bool    `json:"hasSecret"`
+	RemoteInstanceID string  `json:"remoteInstanceId,omitempty"`
+	InsecureTLS      bool    `json:"insecureTls"`
+	RatePerSecond    float64 `json:"ratePerSecond"`
+	PushProgress     bool    `json:"pushProgress"`
+	CreatedAt        string  `json:"createdAt"`
+	UpdatedAt        string  `json:"updatedAt"`
+}
+
 type LibraryCryptSecret struct {
 	Enabled                 bool
 	Password                string
@@ -196,6 +224,7 @@ type UnionLayer struct {
 	ProviderType         string `json:"providerType"`
 	WebDAVAccountName    string `json:"webdavAccountName,omitempty"`
 	GDriveAccountName    string `json:"gdriveAccountName,omitempty"`
+	RemoteAccountName    string `json:"remoteAccountName,omitempty"`
 	Priority             int    `json:"priority"`
 }
 
@@ -211,6 +240,7 @@ type UnionSeriesSource struct {
 	ProviderType         string `json:"providerType"`
 	WebDAVAccountName    string `json:"webdavAccountName,omitempty"`
 	GDriveAccountName    string `json:"gdriveAccountName,omitempty"`
+	RemoteAccountName    string `json:"remoteAccountName,omitempty"`
 }
 
 type UnionBookSource struct {
@@ -225,6 +255,7 @@ type UnionBookSource struct {
 	ProviderType         string `json:"providerType"`
 	WebDAVAccountName    string `json:"webdavAccountName,omitempty"`
 	GDriveAccountName    string `json:"gdriveAccountName,omitempty"`
+	RemoteAccountName    string `json:"remoteAccountName,omitempty"`
 	SourceSize           int64  `json:"sourceSize"`
 	Active               bool   `json:"active"`
 }
@@ -255,6 +286,10 @@ type Library struct {
 	WebDAVAccountName            string       `json:"webdavAccountName,omitempty"`
 	GDriveAccountID              string       `json:"gdriveAccountId,omitempty"`
 	GDriveAccountName            string       `json:"gdriveAccountName,omitempty"`
+	RemoteAccountID              string       `json:"remoteAccountId,omitempty"`
+	RemoteAccountName            string       `json:"remoteAccountName,omitempty"`
+	RemoteTargetID               string       `json:"remoteTargetId,omitempty"`
+	RemoteSyncCursor             string       `json:"remoteSyncCursor,omitempty"`
 	RootPath                     string       `json:"rootPath,omitempty"`
 	CryptEnabled                 bool         `json:"cryptEnabled,omitempty"`
 	HasCryptPassword             bool         `json:"hasCryptPassword,omitempty"`
@@ -291,13 +326,42 @@ func (l Library) PublicID() string {
 	return l.ID
 }
 
+// IsPhysicalArchiveProvider reports whether provider backs byte-level physical archive files.
+func IsPhysicalArchiveProvider(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case Provider115, ProviderLocal, ProviderWebDAV, ProviderGDrive:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsRemoteMountProvider reports whether provider is a virtual remote mount source
+// without underlying physical archive files.
+func IsRemoteMountProvider(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case ProviderRemoteMA, ProviderSuwayomi:
+		return true
+	default:
+		return false
+	}
+}
+
 func (l Library) EffectiveProvider() string {
-	switch l.ProviderType {
-	case ProviderLocal, ProviderWebDAV, ProviderGDrive, ProviderUnion:
-		return l.ProviderType
+	switch strings.ToLower(strings.TrimSpace(l.ProviderType)) {
+	case ProviderLocal, ProviderWebDAV, ProviderGDrive, ProviderRemoteMA, ProviderSuwayomi, ProviderUnion:
+		return strings.ToLower(strings.TrimSpace(l.ProviderType))
 	default:
 		return Provider115
 	}
+}
+
+func (l Library) IsPhysicalArchive() bool {
+	return IsPhysicalArchiveProvider(l.EffectiveProvider())
+}
+
+func (l Library) IsRemoteMount() bool {
+	return IsRemoteMountProvider(l.EffectiveProvider())
 }
 
 type Series struct {
@@ -602,6 +666,7 @@ type ScanRun struct {
 	ProviderType      string  `json:"providerType,omitempty"`
 	WebDAVAccountName string  `json:"webdavAccountName,omitempty"`
 	GDriveAccountName string  `json:"gdriveAccountName,omitempty"`
+	RemoteAccountName string  `json:"remoteAccountName,omitempty"`
 	Status            string  `json:"status"`
 	TriggerType       string  `json:"triggerType"`
 	StartedAt         *string `json:"startedAt"`
@@ -653,6 +718,7 @@ type PipelineRun struct {
 	ProviderType      string   `json:"providerType,omitempty"`
 	WebDAVAccountName string   `json:"webdavAccountName,omitempty"`
 	GDriveAccountName string   `json:"gdriveAccountName,omitempty"`
+	RemoteAccountName string   `json:"remoteAccountName,omitempty"`
 	TriggerType       string   `json:"triggerType"`
 	Status            string   `json:"status"` // queued | running | success | partial | failed | canceled
 	Stage             string   `json:"stage"`  // queued | scan | union_refresh | bangumi | cover | done
@@ -676,6 +742,7 @@ type BangumiMatch struct {
 	ProviderType      string `json:"providerType"`
 	WebDAVAccountName string `json:"webdavAccountName,omitempty"`
 	GDriveAccountName string `json:"gdriveAccountName,omitempty"`
+	RemoteAccountName string `json:"remoteAccountName,omitempty"`
 	BooksCount        int    `json:"booksCount"`
 	BooksReadCount    int    `json:"booksReadCount"`
 	OneShot           bool   `json:"oneshot"`

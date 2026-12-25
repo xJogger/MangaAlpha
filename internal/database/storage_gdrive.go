@@ -353,6 +353,13 @@ func (s *Store) UpdateLibraryCryptSecret(
 		suffix = ".bin"
 	}
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		var provider string
+		if err := tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, resolvedID).Scan(&provider); err != nil {
+			return err
+		}
+		if IsRemoteMountProvider((Library{ProviderType: provider}).EffectiveProvider()) {
+			return ErrCryptUnsupportedProvider
+		}
 		res, err := tx.ExecContext(ctx, `
 UPDATE libraries
 SET crypt_enabled=?,

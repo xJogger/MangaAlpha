@@ -261,6 +261,9 @@ func (s *Store) UpdateUnionLibraryWithCoverPolicy(ctx context.Context, unionID s
 			checkIDs := append(oldIDs, unionID)
 			regroupIDs := make([]string, 0, len(members))
 			for _, member := range members {
+				if member.IsRemoteMount() {
+					return ErrRemoteMountRegroupUnsupported
+				}
 				checkIDs = append(checkIDs, member.ID)
 				regroupIDs = append(regroupIDs, member.ID)
 			}
