@@ -232,8 +232,9 @@ type Coordinator struct {
 	stop        sync.Once
 	lifecycleMu sync.RWMutex
 
-	scraperMu sync.RWMutex
-	scraper   SeriesScraper
+	scraperMu        sync.RWMutex
+	scraper          SeriesScraper
+	onLibraryChanged func(libraryID string)
 
 	rootCacheMu sync.Mutex
 	root115     map[string]cached115Root
@@ -365,6 +366,26 @@ func (c *Coordinator) getScraper() SeriesScraper {
 	s := c.scraper
 	c.scraperMu.RUnlock()
 	return s
+}
+
+// SetOnLibraryChanged registers a post-commit notification callback fired when
+// scoped ingest mutates a physical library or refreshes its parent union library.
+func (c *Coordinator) SetOnLibraryChanged(fn func(libraryID string)) {
+	c.scraperMu.Lock()
+	c.onLibraryChanged = fn
+	c.scraperMu.Unlock()
+}
+
+func (c *Coordinator) notifyLibraryChanged(libraryID string) {
+	if strings.TrimSpace(libraryID) == "" {
+		return
+	}
+	c.scraperMu.RLock()
+	fn := c.onLibraryChanged
+	c.scraperMu.RUnlock()
+	if fn != nil {
+		fn(libraryID)
+	}
 }
 
 func (c *Coordinator) Stop() {
@@ -1019,6 +1040,7 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 				c.store.NotifyBookSearchDirty()
 			}
 			scrapeIDs := commitRes.AffectedSeriesIDs
+			var refreshedUnionID string
 			parentUnionID, isSub, uLookupErr := c.store.UnionParentLibraryID(execCtx, lib.ID)
 			if uLookupErr != nil {
 				c.logger.Warn("lookup union parent after scoped refresh", "library", lib.ID, "error", diagnostics.SanitizeText(uLookupErr.Error()))
@@ -1029,6 +1051,7 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 						c.completeEntryForJobs(entry.key, entry.ingestIDs, entryOutcome{status: StatusCanceled, errMsg: "ingest canceled"})
 						return
 					}
+					c.notifyLibraryChanged(lib.ID)
 					if truncated {
 						c.scheduleFallbackFullScan(lib.ID)
 					}
@@ -1041,6 +1064,7 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 					})
 					return
 				}
+				refreshedUnionID = parentUnionID
 				parentLib, pErr := c.store.LibraryBasic(execCtx, parentUnionID)
 				if pErr == nil && parentLib.Enabled {
 					scrapeIDs = unionRes.AffectedSeriesIDs
@@ -1054,6 +1078,10 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 					scraper.ScrapeSeriesIDsOffline(execCtx, scrapeIDs)
 					outcome.scrapeTriggered = true
 				}
+			}
+			c.notifyLibraryChanged(lib.ID)
+			if refreshedUnionID != "" {
+				c.notifyLibraryChanged(refreshedUnionID)
 			}
 		}
 	}

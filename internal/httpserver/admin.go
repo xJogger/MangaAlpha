@@ -845,6 +845,14 @@ func (s *Server) saveLibraryUpdateWithCrypt(w http.ResponseWriter, r *http.Reque
 		if isUnion || item.IsRemoteMount() || updated.IsRemoteMount() {
 			s.refreshRemoteMountWatchers()
 		}
+		if isUnion || regroup.Regrouped {
+			s.NotifyRemoteLibrarySynced(updated.ID)
+			if !isUnion && regroup.Regrouped {
+				if parentID, isSub, pErr := s.store.UnionParentLibraryID(ctx, updated.ID); pErr == nil && isSub && parentID != "" {
+					s.NotifyRemoteLibrarySynced(parentID)
+				}
+			}
+		}
 		writeJSON(w, 200, libraryUpdateResponse{
 			Library: s.publicLibrary(ctx, updated), Regrouped: regroup.Regrouped, RegroupMovedBooks: regroup.MovedBooks, RegroupNeedsRescan: regroup.NeedsRescan,
 		})
@@ -988,6 +996,7 @@ func (s *Server) refreshUnionLibrary(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	s.NotifyRemoteLibrarySynced(lib.ID)
 	updated, _ := s.store.Library(ctx, lib.ID)
 	pubUpdated := s.publicLibrary(ctx, updated)
 	stats.UnionLibraryID = pubUpdated.ID

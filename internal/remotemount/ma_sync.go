@@ -172,6 +172,7 @@ func (m *Manager) syncRemoteMA(ctx context.Context, lib database.Library) (SyncC
 			Name:           displayName,
 			RelativePath:   relPath,
 			OneShot:        s.OneShot,
+			CoverRevision:  strings.TrimSpace(s.CoverRevision),
 			FileModifiedAt: parseFlexibleTime(s.UpdatedAt),
 			Metadata:       meta,
 			Books:          books,

@@ -146,10 +146,11 @@ type SyncCounts struct {
 
 // LocalServerHooks allows the host server to observe sync/index updates and supply cache caps.
 type LocalServerHooks struct {
-	OnLibrarySynced    func(libraryID string, counts SyncCounts)
-	OnBookPagesIndexed func(bookID string, pageCount int)
-	OnUnionRefresh     func(unionLibraryID string)
-	RangeCacheMaxBytes func(ctx context.Context) int64
+	OnLibrarySynced      func(libraryID string, counts SyncCounts)
+	OnBookPagesIndexed   func(bookID string, pageCount int)
+	OnUnionRefresh       func(unionLibraryID string)
+	OnSeriesCoverChanged func(libraryID, remoteSeriesID string)
+	RangeCacheMaxBytes   func(ctx context.Context) int64
 }
 
 type managerConfig struct {

@@ -190,7 +190,7 @@ func (s *Server) WithRemoteMount(manager *remotemount.Manager) *Server {
 }
 
 // NotifyRemoteLibrarySynced broadcasts a lightweight LibraryChanged SSE event to
-// authorized subscribers after a remote mount library commits catalog changes.
+// authorized subscribers after a library or union catalog update commits.
 func (s *Server) NotifyRemoteLibrarySynced(libraryID string) {
 	if s == nil || s.sse == nil || s.store == nil || strings.TrimSpace(libraryID) == "" {
 		return
@@ -199,6 +199,9 @@ func (s *Server) NotifyRemoteLibrarySynced(libraryID string) {
 	defer cancel()
 	payload := map[string]any{
 		"libraryId": s.publicLibraryID(ctx, libraryID),
+	}
+	if rev, err := s.store.CatalogRevision(ctx); err == nil && rev > 0 {
+		payload["catalogRevision"] = rev
 	}
 	s.sse.PublishMatching("LibraryChanged", payload, func(uid string) bool {
 		u, err := s.store.UserByID(ctx, uid)

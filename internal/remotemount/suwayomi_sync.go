@@ -70,12 +70,13 @@ func (m *Manager) syncSuwayomi(ctx context.Context, lib database.Library) (SyncC
 		}
 
 		desiredSeries = append(desiredSeries, desiredRemoteSeries{
-			CID:          cid,
-			Name:         title,
-			RelativePath: relPath,
-			OneShot:      false,
-			Metadata:     buildSuwayomiDesiredMetadata(manga, title),
-			Books:        books,
+			CID:           cid,
+			Name:          title,
+			RelativePath:  relPath,
+			OneShot:       false,
+			CoverRevision: strings.TrimSpace(manga.ThumbnailURL),
+			Metadata:      buildSuwayomiDesiredMetadata(manga, title),
+			Books:         books,
 		})
 	}
 

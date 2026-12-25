@@ -3,12 +3,15 @@ package thumbnail
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -130,5 +133,112 @@ ON CONFLICT(series_id) DO UPDATE SET is_nsfw=0,nsfw_lock=1`, unionSeriesID, now)
 	}
 	if fetcher.hits.Load() != 1 {
 		t.Fatalf("expected 1 virtual cover fetch when ShowNSFW=true, got %d", fetcher.hits.Load())
+	}
+}
+
+type switchableVirtualCoverFetcher struct {
+	mu   sync.Mutex
+	data []byte
+	err  error
+	hits atomic.Int32
+}
+
+func (f *switchableVirtualCoverFetcher) FetchVirtualCover(_ context.Context, _ database.Library, _, _, _ string) (VirtualCoverResult, error) {
+	f.hits.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return VirtualCoverResult{}, f.err
+	}
+	return VirtualCoverResult{
+		Data:        append([]byte(nil), f.data...),
+		ContentType: "image/png",
+	}, nil
+}
+
+func makeColoredStubPNG(t *testing.T, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 16, 24))
+	for y := 0; y < 24; y++ {
+		for x := 0; x < 16; x++ {
+			img.Set(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestInvalidateVirtualCoverRemovesDiskFileAndClearsCooldown(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := database.Open(filepath.Join(dir, "vcover-inval.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	svc, err := NewWithDataDir(store, filepath.Join(dir, "thumbs"), dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	v1 := makeColoredStubPNG(t, color.RGBA{R: 200, G: 20, B: 20, A: 255})
+	v2 := makeColoredStubPNG(t, color.RGBA{R: 20, G: 20, B: 210, A: 255})
+	fetcher := &switchableVirtualCoverFetcher{data: v1}
+	svc.WithVirtualCoverFetcher(fetcher)
+
+	lib := database.Library{ID: "lib_vc_inval", ProviderType: database.ProviderRemoteMA, Enabled: true}
+	remoteID := "rma:series:ser-1"
+	diskName := virtualCoverFileName(lib.ID, "series", remoteID)
+	diskPath := svc.remoteCoverPath(diskName)
+
+	// 1. Cold fetch caches v1 on disk.
+	d1, ok, err := svc.getVirtualCover(ctx, lib, "series", remoteID, false)
+	if err != nil || !ok || len(d1.Bytes) == 0 {
+		t.Fatalf("initial getVirtualCover = (ok=%v len=%d err=%v)", ok, len(d1.Bytes), err)
+	}
+	if _, statErr := os.Stat(diskPath); statErr != nil {
+		t.Fatalf("expected cached file at %s: %v", diskPath, statErr)
+	}
+
+	// 2. Subsequent call serves from disk cache (no upstream refetch).
+	if _, ok2, err2 := svc.getVirtualCover(ctx, lib, "series", remoteID, false); err2 != nil || !ok2 {
+		t.Fatalf("cached getVirtualCover = (ok=%v err=%v)", ok2, err2)
+	}
+	if fetcher.hits.Load() != 1 {
+		t.Fatalf("expected 1 upstream fetch before invalidation, got %d", fetcher.hits.Load())
+	}
+
+	// 3. Seed failure cooldown too, then invalidate -> both disk file and cooldown must clear!
+	svc.recordVirtualCoverFailure(diskName)
+	if !svc.isVirtualCoverCoolingDown(diskName) {
+		t.Fatal("expected cooldown to be active before InvalidateVirtualCover")
+	}
+	fetcher.mu.Lock()
+	fetcher.data = v2
+	fetcher.mu.Unlock()
+
+	svc.InvalidateVirtualCover(lib.ID, "series", remoteID)
+	if _, statErr := os.Stat(diskPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected invalidated file to be deleted, stat err=%v", statErr)
+	}
+	if svc.isVirtualCoverCoolingDown(diskName) {
+		t.Fatal("expected InvalidateVirtualCover to clear failure cooldown")
+	}
+
+	// 4. Next fetch retrieves fresh v2 bytes.
+	d2, ok3, err3 := svc.getVirtualCover(ctx, lib, "series", remoteID, false)
+	if err3 != nil || !ok3 || len(d2.Bytes) == 0 {
+		t.Fatalf("post-invalidation getVirtualCover = (ok=%v len=%d err=%v)", ok3, len(d2.Bytes), err3)
+	}
+	if fetcher.hits.Load() != 2 {
+		t.Fatalf("expected 2nd upstream fetch after invalidation, got %d", fetcher.hits.Load())
+	}
+	if bytes.Equal(d1.Bytes, d2.Bytes) {
+		t.Fatal("expected refreshed cover bytes to differ from invalidated v1 bytes")
 	}
 }

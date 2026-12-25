@@ -34,6 +34,7 @@ const (
 var mountSSEKeepaliveInterval = 25 * time.Second
 
 var mountAllowedSSEEvents = map[string]bool{
+	"LibraryChanged":  true,
 	"SeriesAdded":     true,
 	"SeriesChanged":   true,
 	"SeriesDeleted":   true,
@@ -927,6 +928,8 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 	if strings.TrimSpace(userID) == "" {
 		userID = database.UserIDFromContext(r.Context())
 	}
+	lastSentCatalogRev, _ := s.store.CatalogRevision(r.Context())
+
 	// Subscribe before writing the initial SSE prelude so immediately published events are never lost.
 	ch, unsubscribe, ok := s.sse.subscribe(userID)
 	if !ok {
@@ -951,6 +954,21 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	sendEvent := func(evt sseEvent) (wrote bool, alive bool) {
+		data, rev, matched := s.filterAndEnrichMountEvent(r.Context(), lib, scope, evt)
+		if !matched {
+			return false, true
+		}
+		if rev > lastSentCatalogRev {
+			lastSentCatalogRev = rev
+		}
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt.Event, data); err != nil {
+			return false, false
+		}
+		flusher.Flush()
+		return true, true
+	}
+
 	for {
 		select {
 		case <-r.Context().Done():
@@ -959,15 +977,39 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 			if !open {
 				return
 			}
-			data, matched := s.filterAndEnrichMountEvent(r.Context(), lib, scope, evt)
-			if !matched {
-				continue
-			}
-			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt.Event, data); err != nil {
+			if _, alive := sendEvent(evt); !alive {
 				return
 			}
-			flusher.Flush()
 		case <-ticker.C:
+			// Drain any already-queued live event first so specific events advance
+			// lastSentCatalogRev before the keepalive catalog-revision fallback runs.
+			select {
+			case evt, open := <-ch:
+				if !open {
+					return
+				}
+				wrote, alive := sendEvent(evt)
+				if !alive {
+					return
+				}
+				if wrote {
+					continue
+				}
+			default:
+			}
+			if curRev, err := s.store.CatalogRevision(r.Context()); err == nil && curRev > lastSentCatalogRev {
+				lastSentCatalogRev = curRev
+				if payload, mErr := json.Marshal(map[string]any{
+					"libraryId":       lib.PublicID(),
+					"catalogRevision": curRev,
+				}); mErr == nil {
+					if _, err := fmt.Fprintf(w, "event: LibraryChanged\ndata: %s\n\n", payload); err != nil {
+						return
+					}
+					flusher.Flush()
+					continue
+				}
+			}
 			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
 				return
 			}
@@ -981,13 +1023,13 @@ func (s *Server) filterAndEnrichMountEvent(
 	targetLib database.Library,
 	scope database.UserScope,
 	evt sseEvent,
-) (string, bool) {
+) (string, int64, bool) {
 	if !mountAllowedSSEEvents[evt.Event] {
-		return "", false
+		return "", 0, false
 	}
 	var payload map[string]any
 	if err := json.Unmarshal([]byte(evt.Data), &payload); err != nil || payload == nil {
-		return "", false
+		return "", 0, false
 	}
 
 	rawLibID, _ := payload["libraryId"].(string)
@@ -997,16 +1039,20 @@ func (s *Server) filterAndEnrichMountEvent(
 	rawBookID, _ := payload["bookId"].(string)
 	rawBookID = strings.TrimSpace(rawBookID)
 
-	if rawLibID != "" {
+	if evt.Event == "LibraryChanged" {
+		if rawLibID == "" || (rawLibID != targetLib.ID && (targetLib.ShortID == "" || rawLibID != targetLib.ShortID)) {
+			return "", 0, false
+		}
+	} else if rawLibID != "" {
 		if rawLibID != targetLib.ID && (targetLib.ShortID == "" || rawLibID != targetLib.ShortID) {
-			return "", false
+			return "", 0, false
 		}
 	} else if !s.mountEventMatchesLibraryFallback(ctx, targetLib.ID, rawSeriesID, rawBookID) {
-		return "", false
+		return "", 0, false
 	}
 
 	if !scope.AllowNSFW && s.mountEventIsNSFW(ctx, evt.Event, payload, rawSeriesID, rawBookID) {
-		return "", false
+		return "", 0, false
 	}
 
 	out := make(map[string]any, len(payload)+2)
@@ -1014,29 +1060,36 @@ func (s *Server) filterAndEnrichMountEvent(
 		out[k] = v
 	}
 	out["libraryId"] = targetLib.PublicID()
-	if !hasPositiveCatalogRevision(out["catalogRevision"]) {
-		if rev, err := s.store.CatalogRevision(ctx); err == nil {
-			out["catalogRevision"] = rev
+	rev, _ := extractPositiveCatalogRevision(out["catalogRevision"])
+	if rev <= 0 || evt.Event == "LibraryChanged" {
+		if curRev, err := s.store.CatalogRevision(ctx); err == nil && curRev >= rev {
+			out["catalogRevision"] = curRev
+			rev = curRev
 		}
 	}
 	encoded, err := json.Marshal(out)
 	if err != nil {
-		return "", false
+		return "", 0, false
 	}
-	return string(encoded), true
+	return string(encoded), rev, true
 }
 
-func hasPositiveCatalogRevision(raw any) bool {
+func extractPositiveCatalogRevision(raw any) (int64, bool) {
 	switch v := raw.(type) {
 	case float64:
-		return v > 0
+		if v > 0 {
+			return int64(v), true
+		}
 	case int64:
-		return v > 0
+		if v > 0 {
+			return v, true
+		}
 	case int:
-		return v > 0
-	default:
-		return false
+		if v > 0 {
+			return int64(v), true
+		}
 	}
+	return 0, false
 }
 
 func (s *Server) mountEventMatchesLibraryFallback(ctx context.Context, targetLibID, rawSeriesID, rawBookID string) bool {

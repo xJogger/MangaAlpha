@@ -152,9 +152,10 @@ type Manager struct {
 	libLocks  map[string]*sync.Mutex
 	suwLastTS map[string]int64
 
-	metaCacheMu   sync.RWMutex
-	pageListCache map[string][]cachedVirtualPage
-	suwThumbCache map[string]string
+	metaCacheMu     sync.RWMutex
+	pageListCache   map[string][]cachedVirtualPage
+	suwThumbCache   map[string]string
+	seriesCoverRevs map[string]string
 
 	progressMu      sync.Mutex
 	progressPending map[progressPushKey]progressPushItem
@@ -188,6 +189,7 @@ func New(store *database.Store, cacheMgr *cache.Manager, logger *slog.Logger, op
 		suwLastTS:       make(map[string]int64),
 		pageListCache:   make(map[string][]cachedVirtualPage),
 		suwThumbCache:   make(map[string]string),
+		seriesCoverRevs: make(map[string]string),
 		progressPending: make(map[progressPushKey]progressPushItem),
 		progressWake:    make(chan struct{}, 1),
 	}
@@ -966,6 +968,34 @@ func (m *Manager) getSuwayomiThumbPath(accountID, mangaID string) string {
 	val := m.suwThumbCache[key]
 	m.metaCacheMu.RUnlock()
 	return val
+}
+
+func (m *Manager) getSeriesCoverRev(libraryID, seriesCID string) (string, bool) {
+	key := libraryID + "\x00" + seriesCID
+	m.metaCacheMu.RLock()
+	rev, ok := m.seriesCoverRevs[key]
+	m.metaCacheMu.RUnlock()
+	return rev, ok
+}
+
+func (m *Manager) applySeriesCoverRevs(libraryID string, updates map[string]string, deletedCIDs []string) {
+	if len(updates) == 0 && len(deletedCIDs) == 0 {
+		return
+	}
+	m.metaCacheMu.Lock()
+	defer m.metaCacheMu.Unlock()
+	if m.seriesCoverRevs == nil {
+		m.seriesCoverRevs = make(map[string]string)
+	}
+	for _, cid := range deletedCIDs {
+		delete(m.seriesCoverRevs, libraryID+"\x00"+cid)
+	}
+	if len(m.seriesCoverRevs)+len(updates) > maxVirtualPageEntries*32 {
+		clear(m.seriesCoverRevs)
+	}
+	for cid, rev := range updates {
+		m.seriesCoverRevs[libraryID+"\x00"+cid] = rev
+	}
 }
 
 func addJitter(base time.Duration) time.Duration {

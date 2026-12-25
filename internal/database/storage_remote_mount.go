@@ -653,11 +653,15 @@ SELECT EXISTS (SELECT 1 FROM series_cover_candidates WHERE cover_kind='imported_
 // FinalizeRemoteCatalogCommit invalidates derived caches, reclaims unused imported covers,
 // and synchronously drains search_fts_dirty after a remote mount catalog transaction commits.
 // Callers must invoke this outside WithTx and before broadcasting LibraryChanged SSE.
-func (s *Store) FinalizeRemoteCatalogCommit(ctx context.Context, changed bool, unusedImportedCovers []string) {
+func (s *Store) FinalizeRemoteCatalogCommit(
+	ctx context.Context,
+	catalogChanged, zipSummaryChanged bool,
+	unusedImportedCovers []string,
+) {
 	if s == nil {
 		return
 	}
-	if changed {
+	if catalogChanged || zipSummaryChanged {
 		s.invalidateArchiveIndexStats()
 		s.InvalidateGlobalPerformance()
 		if len(unusedImportedCovers) > 0 {
@@ -666,7 +670,9 @@ func (s *Store) FinalizeRemoteCatalogCommit(ctx context.Context, changed bool, u
 			}
 		}
 	}
-	if drainErr := s.DrainSearchFTSDirty(ctx); drainErr != nil {
-		s.NotifyBookSearchDirty()
+	if catalogChanged {
+		if drainErr := s.DrainSearchFTSDirty(ctx); drainErr != nil {
+			s.NotifyBookSearchDirty()
+		}
 	}
 }

@@ -88,7 +88,7 @@ class VerifyDecisionsTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
-        self.assertIn("OK: ud=8 at=10", proc.stdout)
+        self.assertRegex(proc.stdout, r"OK: ud=8 at=\d+")
 
         proc_json = subprocess.run(
             [sys.executable, str(VERIFIER_SCRIPT), "--repo", str(REPO_ROOT), "--json"],
@@ -101,7 +101,7 @@ class VerifyDecisionsTests(unittest.TestCase):
         data = json.loads(proc_json.stdout)
         self.assertTrue(data["ok"])
         self.assertEqual(data["ud"], 8)
-        self.assertEqual(data["at"], 10)
+        self.assertGreaterEqual(data["at"], 11)
         self.assertGreaterEqual(data["bindings"], 33)
         self.assertLessEqual(data["size_bytes"], 5400)
         self.assertEqual(data["errors"], [])

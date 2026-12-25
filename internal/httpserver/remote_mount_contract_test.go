@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"image/color"
 	_ "image/jpeg"
 	"image/png"
 	"io"
@@ -1270,5 +1271,443 @@ VALUES(?,'v1',1,'[]',?,?)`, seed.bookID, now, now); err != nil {
 	var cycErr map[string]any
 	if err := json.Unmarshal(cycBody, &cycErr); err != nil || cycErr["error"] != "REMOTE_MOUNT_CYCLE_DETECTED" {
 		t.Fatalf("mutual A<->B cycle body = %s, want error=REMOTE_MOUNT_CYCLE_DETECTED", string(cycBody))
+	}
+}
+
+// TestDualRealServersRealTimeSSESyncOnScannerAndUnionRefresh exercises real-time SSE
+// incremental sync between two real in-process httpserver.Server instances:
+//  1. Upstream runs a real scanner.Manager scan adding a new book to a physical library ->
+//     NotifyRemoteLibrarySynced broadcasts LibraryChanged -> downstream's live remote_ma
+//     SSE watcher debounces and automatically syncs the new book into SQLite.
+//  2. Upstream's physical library is also a member of an upstream union library mounted by
+//     downstream -> scanning the physical member triggers scanner's automatic union_refresh
+//     -> completion listener broadcasts LibraryChanged for the parent union -> downstream's
+//     union mount automatically syncs the new book via SSE with zero manual SyncLibrary call.
+func TestDualRealServersRealTimeSSESyncOnScannerAndUnionRefresh(t *testing.T) {
+	ctx := t.Context()
+
+	type realNode struct {
+		dir      string
+		store    *database.Store
+		cacheMgr *cache.Manager
+		rmMgr    *remotemount.Manager
+		scanMgr  *scanner.Manager
+		srv      *Server
+		ts       *httptest.Server
+		adminKey string
+	}
+	newNode := func(name string) *realNode {
+		t.Helper()
+		dir := t.TempDir()
+		store, err := database.Open(filepath.Join(dir, name+".db"))
+		if err != nil {
+			t.Fatalf("open %s db: %v", name, err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		if _, err := store.ClaimAdmin(ctx, "admin", "AdminPass123!"); err != nil {
+			t.Fatalf("claim %s admin: %v", name, err)
+		}
+		adminKey, _, err := store.CreateAPIKey(ctx, name+"-key")
+		if err != nil {
+			t.Fatalf("create %s api key: %v", name, err)
+		}
+		cacheMgr, err := cache.New(store, filepath.Join(dir, "cache"))
+		if err != nil {
+			t.Fatalf("cache %s: %v", name, err)
+		}
+		t.Cleanup(func() { _ = cacheMgr.Close() })
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		rmMgr := remotemount.New(store, cacheMgr, logger,
+			remotemount.WithAllowLoopbackForTest(true),
+			remotemount.WithStartupDelay(5*time.Millisecond),
+			remotemount.WithSSEBackoff(20*time.Millisecond, 100*time.Millisecond),
+		)
+		t.Cleanup(func() { _ = rmMgr.Close() })
+		scanMgr := scanner.New(store, nil, logger)
+		scanMgr.SetRemoteMountSyncer(rmMgr)
+		t.Cleanup(scanMgr.Close)
+		archSvc := archive.NewService(store, nil, cacheMgr, logger).WithVirtualMediaProvider(&contractArchiveAdapter{mgr: rmMgr})
+		t.Cleanup(archSvc.Close)
+		thumbs, err := thumbnail.NewWithDataDir(store, filepath.Join(dir, "thumbs"), dir, logger)
+		if err != nil {
+			t.Fatalf("thumbs %s: %v", name, err)
+		}
+		thumbs.WithVirtualCoverFetcher(&contractThumbAdapter{mgr: rmMgr})
+		t.Cleanup(thumbs.Close)
+		srv := New(store, nil, scanMgr, cacheMgr, archSvc, thumbs, nil, nil, RuntimeInfo{DataDir: dir}, logger).WithRemoteMount(rmMgr)
+		srv.remoteMountAllowLoopbackForTest = true
+		t.Cleanup(srv.Close)
+		// Mirror app.go completion wiring so physical scans and union_refresh runs emit LibraryChanged SSE.
+		scanMgr.AddCompletionListener(func(libraryID, _, _, status string) {
+			if status == "success" {
+				srv.NotifyRemoteLibrarySynced(libraryID)
+			}
+		})
+		ts := httptest.NewServer(srv.Handler())
+		t.Cleanup(ts.Close)
+		return &realNode{
+			dir: dir, store: store, cacheMgr: cacheMgr, rmMgr: rmMgr,
+			scanMgr: scanMgr, srv: srv, ts: ts, adminKey: adminKey,
+		}
+	}
+
+	upstream := newNode("upstream-sse")
+	downstream := newNode("downstream-sse")
+
+	// Seed upstream standalone physical library (for direct physical scan test)
+	// AND a separate member library wrapped in an upstream union library (for union refresh test).
+	physRoot := filepath.Join(upstream.dir, "phys-direct")
+	writeContractCBZ(t, filepath.Join(physRoot, "DirectSeriesA", "Vol01.cbz"), 0x11)
+	upPhysLib := database.Library{
+		ID: "up_phys_direct", Name: "UpDirect", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + physRoot, RootPath: physRoot, Enabled: true,
+	}
+	if err := upstream.store.UpsertLibrary(ctx, upPhysLib); err != nil {
+		t.Fatal(err)
+	}
+
+	memberRoot := filepath.Join(upstream.dir, "phys-union-member")
+	writeContractCBZ(t, filepath.Join(memberRoot, "UnionSeriesA", "Vol01.cbz"), 0x22)
+	upMemberLib := database.Library{
+		ID: "up_phys_member", Name: "UpMember", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + memberRoot, RootPath: memberRoot, Enabled: true,
+	}
+	if err := upstream.store.UpsertLibrary(ctx, upMemberLib); err != nil {
+		t.Fatal(err)
+	}
+	for _, libID := range []string{upPhysLib.ID, upMemberLib.ID} {
+		run, err := upstream.scanMgr.StartLibrary(ctx, libID, "manual")
+		if err != nil {
+			t.Fatalf("initial upstream scan %s: %v", libID, err)
+		}
+		if fin := waitContractScanRun(t, ctx, upstream.scanMgr, run.ID); fin.Status != "success" {
+			t.Fatalf("initial upstream scan %s status=%s err=%s", libID, fin.Status, fin.Error)
+		}
+	}
+	upUnionLib, _, err := upstream.store.CreateUnionLibrary(ctx, "UpUnion", true, []string{upMemberLib.ID})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary on upstream: %v", err)
+	}
+	upPhysFresh, err := upstream.store.LibraryBasic(ctx, upPhysLib.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upUnionFresh, err := upstream.store.LibraryBasic(ctx, upUnionLib.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Downstream configures remote account pointing at upstream and mounts BOTH upPhysLib and upUnionLib.
+	acct, err := downstream.store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "UpReal", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: upstream.ts.URL,
+		AuthMode: database.RemoteAuthModeAPIKey, Secret: upstream.adminKey, RatePerSecond: 50,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	downDirectLib := database.Library{
+		ID: "down_direct", Name: "MirrorDirect", ProviderType: database.ProviderRemoteMA,
+		RemoteAccountID: acct.ID, RemoteTargetID: upPhysFresh.PublicID(),
+		RootCID: "remotema:" + acct.ID + ":" + upPhysFresh.PublicID(), Enabled: true,
+	}
+	downUnionLib := database.Library{
+		ID: "down_union", Name: "MirrorUnion", ProviderType: database.ProviderRemoteMA,
+		RemoteAccountID: acct.ID, RemoteTargetID: upUnionFresh.PublicID(),
+		RootCID: "remotema:" + acct.ID + ":" + upUnionFresh.PublicID(), Enabled: true,
+	}
+	for _, lib := range []database.Library{downDirectLib, downUnionLib} {
+		if err := downstream.store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+		if counts, err := downstream.rmMgr.SyncLibrary(ctx, lib); err != nil || counts.Series != 1 || counts.Books != 1 {
+			t.Fatalf("initial downstream SyncLibrary(%s) = %+v err=%v", lib.ID, counts, err)
+		}
+	}
+
+	// Start downstream SSE watchers and wait until BOTH SSE subscriptions are live on upstream.
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	t.Cleanup(bgCancel)
+	downstream.rmMgr.Start(bgCtx)
+
+	sseDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(sseDeadline) {
+		upstream.srv.sse.mu.Lock()
+		n := len(upstream.srv.sse.clients)
+		upstream.srv.sse.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	upstream.srv.sse.mu.Lock()
+	liveClients := len(upstream.srv.sse.clients)
+	upstream.srv.sse.mu.Unlock()
+	if liveClients < 2 {
+		t.Fatalf("expected 2 live downstream SSE clients on upstream, got %d", liveClients)
+	}
+
+	// 1. Add a new book to upstream physical library and run real scanner.Manager scan.
+	writeContractCBZ(t, filepath.Join(physRoot, "DirectSeriesB", "Vol01.cbz"), 0x33)
+	runDirect, err := upstream.scanMgr.StartLibrary(ctx, upPhysLib.ID, "manual")
+	if err != nil {
+		t.Fatalf("StartLibrary(upPhysLib): %v", err)
+	}
+	if fin := waitContractScanRun(t, ctx, upstream.scanMgr, runDirect.ID); fin.Status != "success" {
+		t.Fatalf("upPhysLib scan status=%s err=%s", fin.Status, fin.Error)
+	}
+
+	// 2. Add a new book to upstream union member library and scan it (scanner auto-schedules union_refresh!).
+	writeContractCBZ(t, filepath.Join(memberRoot, "UnionSeriesB", "Vol01.cbz"), 0x44)
+	runMember, err := upstream.scanMgr.StartLibrary(ctx, upMemberLib.ID, "manual")
+	if err != nil {
+		t.Fatalf("StartLibrary(upMemberLib): %v", err)
+	}
+	if fin := waitContractScanRun(t, ctx, upstream.scanMgr, runMember.ID); fin.Status != "success" {
+		t.Fatalf("upMemberLib scan status=%s err=%s", fin.Status, fin.Error)
+	}
+
+	// Assert downstream automatically receives BOTH LibraryChanged SSE events and persists
+	// the newly scanned books for both the direct mount AND the union mount without manual sync!
+	waitDownstreamBooks := func(libID string, wantBooks int) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			var cnt int
+			if err := downstream.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, libID).Scan(&cnt); err == nil && cnt == wantBooks {
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		var got int
+		_ = downstream.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, libID).Scan(&got)
+		t.Fatalf("downstream library %s timed out waiting for %d books via real SSE sync (got %d)", libID, wantBooks, got)
+	}
+	waitDownstreamBooks(downDirectLib.ID, 2)
+	waitDownstreamBooks(downUnionLib.ID, 2)
+}
+
+func makeSolidColorPNG(t *testing.T, width, height int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode solid png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func decodeCenterPixelRGBA(t *testing.T, raw []byte) color.RGBA {
+	t.Helper()
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("decode image: %v", err)
+	}
+	b := img.Bounds()
+	cx, cy := (b.Min.X+b.Max.X)/2, (b.Min.Y+b.Max.Y)/2
+	r, g, bl, a := img.At(cx, cy).RGBA()
+	return color.RGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(bl >> 8), A: uint8(a >> 8)}
+}
+
+// TestRemoteMountCoverRevisionChangeInvalidatesVirtualCoverCache verifies that when an upstream
+// remote_ma series CoverRevision or Suwayomi manga thumbnailUrl changes, downstream sync
+// automatically invalidates the cached remote-covers/<hash>.jpg file so the next /thumbnail
+// request fetches the updated cover bytes.
+func TestRemoteMountCoverRevisionChangeInvalidatesVirtualCoverCache(t *testing.T) {
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	store, err := database.Open(filepath.Join(tmpDir, "cover-inval.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if _, err := store.ClaimAdmin(ctx, "admin", "CoverAdminPass123!"); err != nil {
+		t.Fatal(err)
+	}
+	cacheMgr, err := cache.New(store, filepath.Join(tmpDir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cacheMgr.Close() })
+
+	thumbSvc, err := thumbnail.NewWithDataDir(store, filepath.Join(tmpDir, "thumbnails", "series"), tmpDir, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(thumbSvc.Close)
+
+	rmMgr := remotemount.New(store, cacheMgr, logger,
+		remotemount.WithAllowLoopbackForTest(true),
+		remotemount.WithLocalServerHooks(remotemount.LocalServerHooks{
+			OnSeriesCoverChanged: func(libraryID, remoteSeriesID string) {
+				thumbSvc.InvalidateVirtualCover(libraryID, "series", remoteSeriesID)
+			},
+		}),
+	)
+	t.Cleanup(func() { _ = rmMgr.Close() })
+	thumbSvc.WithVirtualCoverFetcher(&contractThumbAdapter{mgr: rmMgr})
+
+	scanMgr := scanner.New(store, nil, logger)
+	scanMgr.SetRemoteMountSyncer(rmMgr)
+	t.Cleanup(scanMgr.Close)
+	archSvc := archive.NewService(store, nil, cacheMgr, logger).WithVirtualMediaProvider(&contractArchiveAdapter{mgr: rmMgr})
+	t.Cleanup(archSvc.Close)
+	srv := New(store, nil, scanMgr, cacheMgr, archSvc, thumbSvc, nil, nil, RuntimeInfo{DataDir: tmpDir}, logger).
+		WithRemoteMount(rmMgr)
+	srv.remoteMountAllowLoopbackForTest = true
+	t.Cleanup(srv.Close)
+
+	redPNG := makeSolidColorPNG(t, 64, 96, color.RGBA{R: 220, G: 25, B: 25, A: 255})
+	bluePNG := makeSolidColorPNG(t, 64, 96, color.RGBA{R: 25, G: 40, B: 230, A: 255})
+
+	// Setup MockUpstreamMangaAlpha + MockSuwayomiServer.
+	mockMA := remotemountmock.NewMockUpstreamMangaAlpha(t, nil)
+	mockMA.SetAPIKey("cov-key")
+	mockMA.AddLibrary(remotemountmock.MALibrary{ID: "cov-lib", Name: "CovLib", ProviderType: "local"})
+	mockMA.AddSeries("cov-lib", remotemountmock.MASeries{
+		ID:            "ser-cov-1",
+		Name:          "CoverSeriesMA",
+		RelativePath:  "CovLib/CoverSeriesMA",
+		CoverRevision: "rev-red-1",
+		Books: []remotemountmock.MABook{
+			{ID: "bk-cov-1", Name: "01.cbz", Size: 512, NumberSort: 1, PageCount: 10},
+		},
+	})
+	mockMA.SetSeriesCover("ser-cov-1", `"etag-red"`, redPNG)
+
+	mockSuw := remotemountmock.NewMockSuwayomiServer(t, nil)
+	mockSuw.AddCategory(remotemountmock.SuwayomiCategory{ID: 1, Name: "All", Default: true})
+	mockSuw.AddManga(remotemountmock.SuwayomiManga{
+		ID:           201,
+		CategoryIDs:  []int{1},
+		Title:        "CoverSeriesSuw",
+		ThumbnailURL: "/api/v1/manga/201/thumbnail?v=1",
+		InLibrary:    true,
+		Chapters: []remotemountmock.SuwayomiChapter{
+			{ID: 2001, Name: "Ch.01", ChapterNumber: 1, SourceOrder: 1, PageCount: 5},
+		},
+	})
+	mockSuw.SetMangaCover(201, `"etag-suw-red"`, redPNG)
+
+	maAcct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "MA", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: mockMA.URL(),
+		AuthMode: database.RemoteAuthModeAPIKey, Secret: "cov-key", RatePerSecond: 30,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suwAcct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "Suw", Kind: database.RemoteAccountKindSuwayomi, BaseURL: mockSuw.URL(),
+		AuthMode: database.RemoteAuthModeNone, RatePerSecond: 30,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmaLib := database.Library{
+		ID: "lib_cov_rma", Name: "CovRMA", ProviderType: database.ProviderRemoteMA,
+		RemoteAccountID: maAcct.ID, RemoteTargetID: "cov-lib", RootCID: "remotema:" + maAcct.ID + ":cov-lib", Enabled: true,
+	}
+	suwLib := database.Library{
+		ID: "lib_cov_suw", Name: "CovSuw", ProviderType: database.ProviderSuwayomi,
+		RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true,
+	}
+	for _, lib := range []database.Library{rmaLib, suwLib} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rmMgr.SyncLibrary(ctx, lib); err != nil {
+			t.Fatalf("initial sync %s: %v", lib.ID, err)
+		}
+	}
+
+	var maSeriesShort, suwSeriesShort string
+	if err := store.DB().QueryRowContext(ctx, `SELECT short_id FROM series WHERE library_id=?`, rmaLib.ID).Scan(&maSeriesShort); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT short_id FROM series WHERE library_id=?`, suwLib.ID).Scan(&suwSeriesShort); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. First /thumbnail fetch caches RED cover on disk for both remote_ma and suwayomi.
+	for _, tc := range []struct {
+		name, shortID string
+	}{
+		{"remote_ma", maSeriesShort},
+		{"suwayomi", suwSeriesShort},
+	} {
+		rec := doBasicAuthReq(srv, "admin", "CoverAdminPass123!", database.PrimaryAdminUserID,
+			http.MethodGet, "/api/v1/series/"+tc.shortID+"/thumbnail", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("[%s] initial cover status=%d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		px := decodeCenterPixelRGBA(t, rec.Body.Bytes())
+		if px.R < 150 || px.B > 100 {
+			t.Fatalf("[%s] expected initial RED cover, got RGBA=%+v", tc.name, px)
+		}
+	}
+
+	// Verify disk files exist in remote-covers/.
+	remoteCoverDir := filepath.Join(tmpDir, "thumbnails", "remote-covers")
+	entriesBefore, err := os.ReadDir(remoteCoverDir)
+	if err != nil || len(entriesBefore) != 2 {
+		t.Fatalf("expected 2 cached remote covers on disk, got %d err=%v", len(entriesBefore), err)
+	}
+
+	// 2. Replace covers upstream with BLUE and advance CoverRevision / ThumbnailURL.
+	mockMA.SetSeriesCover("ser-cov-1", `"etag-blue"`, bluePNG)
+	mockMA.AddSeries("cov-lib", remotemountmock.MASeries{
+		ID:            "ser-cov-1",
+		Name:          "CoverSeriesMA",
+		RelativePath:  "CovLib/CoverSeriesMA",
+		CoverRevision: "rev-blue-2",
+		Books: []remotemountmock.MABook{
+			{ID: "bk-cov-1", Name: "01.cbz", Size: 512, NumberSort: 1, PageCount: 10},
+		},
+	})
+	mockSuw.SetMangaCover(201, `"etag-suw-blue"`, bluePNG)
+	mockSuw.AddManga(remotemountmock.SuwayomiManga{
+		ID:           201,
+		CategoryIDs:  []int{1},
+		Title:        "CoverSeriesSuw",
+		ThumbnailURL: "/api/v1/manga/201/thumbnail?v=2",
+		InLibrary:    true,
+		Chapters: []remotemountmock.SuwayomiChapter{
+			{ID: 2001, Name: "Ch.01", ChapterNumber: 1, SourceOrder: 1, PageCount: 5},
+		},
+	})
+
+	// 3. Re-sync downstream -> old remote-covers/<hash>.jpg files MUST be deleted automatically!
+	for _, lib := range []database.Library{rmaLib, suwLib} {
+		if _, err := rmMgr.SyncLibrary(ctx, lib); err != nil {
+			t.Fatalf("second sync %s: %v", lib.ID, err)
+		}
+	}
+	entriesAfterSync, err := os.ReadDir(remoteCoverDir)
+	if err != nil || len(entriesAfterSync) != 0 {
+		t.Fatalf("expected stale remote covers to be deleted on sync, remaining=%d err=%v", len(entriesAfterSync), err)
+	}
+
+	// 4. Next /thumbnail requests fetch and return the NEW BLUE covers!
+	for _, tc := range []struct {
+		name, shortID string
+	}{
+		{"remote_ma", maSeriesShort},
+		{"suwayomi", suwSeriesShort},
+	} {
+		rec := doBasicAuthReq(srv, "admin", "CoverAdminPass123!", database.PrimaryAdminUserID,
+			http.MethodGet, "/api/v1/series/"+tc.shortID+"/thumbnail", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("[%s] refreshed cover status=%d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		px := decodeCenterPixelRGBA(t, rec.Body.Bytes())
+		if px.B < 150 || px.R > 100 {
+			t.Fatalf("[%s] expected refreshed BLUE cover, got RGBA=%+v", tc.name, px)
+		}
 	}
 }

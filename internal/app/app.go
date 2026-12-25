@@ -227,6 +227,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		return proxyURLProvider(context.Background())
 	}))
 	var httpSrvRef atomic.Pointer[httpserver.Server]
+	var thumbsRef atomic.Pointer[thumbnail.Service]
 	remoteMountMgr := remotemount.New(store, cacheManager, options.Logger, remotemount.WithLocalServerHooks(remotemount.LocalServerHooks{
 		OnLibrarySynced: func(libraryID string, _ remotemount.SyncCounts) {
 			if srv := httpSrvRef.Load(); srv != nil {
@@ -236,6 +237,11 @@ func New(ctx context.Context, options Options) (*App, error) {
 		OnUnionRefresh: func(unionLibraryID string) {
 			if srv := httpSrvRef.Load(); srv != nil {
 				srv.NotifyRemoteLibrarySynced(unionLibraryID)
+			}
+		},
+		OnSeriesCoverChanged: func(libraryID, remoteSeriesID string) {
+			if thumbs := thumbsRef.Load(); thumbs != nil {
+				thumbs.InvalidateVirtualCover(libraryID, "series", remoteSeriesID)
 			}
 		},
 		RangeCacheMaxBytes: func(ctx context.Context) int64 {
@@ -274,6 +280,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		return nil, err
 	}
 	options.Logger.Info("startup stage complete", "stage", "thumbnails", "duration_ms", time.Since(stageStart).Milliseconds())
+	thumbsRef.Store(thumbnailService)
 	thumbnailService.SetBangumiCoverFetcher(bangumiService.FetchCoverBytes)
 	thumbnailService.WithVirtualCoverFetcher(&remoteMountThumbnailAdapter{mgr: remoteMountMgr})
 	archiveService.SetEPUBCoverSink(thumbnailService)
@@ -458,6 +465,19 @@ func New(ctx context.Context, options Options) (*App, error) {
 		}, options.Logger,
 	).WithServices(webdavManager, bangumiService).WithGDrive(gdriveManager).WithRemoteMount(remoteMountMgr).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithFSWatch(fsWatchManager).WithCD2Watch(cd2WatchSubscriber).WithDiagnostics(diagRecorder).WithTelemetryMetrics(diagRecorder.Metrics()).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService).WithUpgradeGate(upgradeGate)
 	httpSrvRef.Store(handler)
+	scanManager.AddCompletionListener(func(libraryID, _, _, status string) {
+		if status != "success" {
+			return
+		}
+		if srv := httpSrvRef.Load(); srv != nil {
+			srv.NotifyRemoteLibrarySynced(libraryID)
+		}
+	})
+	ingestCoordinator.SetOnLibraryChanged(func(libraryID string) {
+		if srv := httpSrvRef.Load(); srv != nil {
+			srv.NotifyRemoteLibrarySynced(libraryID)
+		}
+	})
 	if err := handler.CleanupMetadataUploads(); err != nil {
 		options.Logger.Warn("clean up stale metadata uploads", "code", diagnostics.ClassifyError(err))
 	}

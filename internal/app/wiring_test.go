@@ -2,6 +2,7 @@ package app
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -262,5 +264,125 @@ func TestAppWiresRemoteMountLifecycleAndZeroLeak(t *testing.T) {
 	}
 	if err := <-errCh; err != nil {
 		t.Fatalf("app.Start exited with error: %v", err)
+	}
+}
+
+func TestAppWiresScanCompletionToMountSSELibraryChanged(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	libRoot := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	a, err := New(ctx, Options{
+		Host:                 "127.0.0.1",
+		Port:                 0,
+		DataDir:              dataDir,
+		Logger:               logger,
+		InitialAdminUsername: "sseappadmin",
+		InitialAdminPassword: "SSEAppPassword123!",
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := a.Close(); err != nil {
+			t.Errorf("app.Close: %v", err)
+		}
+	})
+
+	// Seed a real CBZ inside a local library.
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	seriesDir := filepath.Join(libRoot, "AppSSESeries")
+	if err := os.MkdirAll(seriesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var cbzBuf bytes.Buffer
+	zw := zip.NewWriter(&cbzBuf)
+	w, err := zw.Create("001.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(pngBuf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seriesDir, "Vol01.cbz"), cbzBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.store.UpsertLibrary(ctx, database.Library{
+		ID: "app-sse-lib", Name: "AppSSELib", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + libRoot, RootPath: libRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := a.store.LibraryBasic(ctx, "app-sse-lib")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiKey, _, err := a.store.CreateAPIKey(ctx, "app-sse-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(a.rawHandler)
+	t.Cleanup(ts.Close)
+
+	streamCtx, cancelStream := context.WithTimeout(ctx, 8*time.Second)
+	defer cancelStream()
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, ts.URL+"/api/v1/mount/libraries/"+lib.PublicID()+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-API-Key", apiKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("connect /events: %v", err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	if first, rErr := reader.ReadString('\n'); rErr != nil || !strings.HasPrefix(first, ": connected") {
+		t.Fatalf("expected ': connected', got %q err=%v", first, rErr)
+	}
+	_, _ = reader.ReadString('\n')
+
+	// Trigger a real scan on App's scanner -> app.go completion listener MUST emit LibraryChanged!
+	if _, err := a.scanner.StartLibrary(ctx, lib.ID, "manual"); err != nil {
+		t.Fatalf("StartLibrary: %v", err)
+	}
+
+	var evName string
+	for {
+		line, rErr := reader.ReadString('\n')
+		if rErr != nil {
+			t.Fatalf("read SSE event: %v", rErr)
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, ":") {
+			continue
+		}
+		if after, ok := strings.CutPrefix(trimmed, "event: "); ok {
+			evName = strings.TrimSpace(after)
+			continue
+		}
+		if after, ok := strings.CutPrefix(trimmed, "data: "); ok {
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimSpace(after)), &payload); err != nil {
+				t.Fatalf("decode SSE payload: %v", err)
+			}
+			if evName == "LibraryChanged" && payload["libraryId"] == lib.PublicID() {
+				if rev, ok := payload["catalogRevision"].(float64); !ok || rev <= 0 {
+					t.Fatalf("LibraryChanged missing positive catalogRevision: %+v", payload)
+				}
+				return
+			}
+		}
 	}
 }

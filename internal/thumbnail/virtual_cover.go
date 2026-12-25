@@ -126,6 +126,31 @@ func (s *Service) clearRemoteCoverFiles() error {
 	return os.MkdirAll(s.remoteCoverDir, 0o700)
 }
 
+// InvalidateVirtualCover removes the cached remote cover file and failure-cooldown
+// entry for (libraryID, seriesOrBook, remoteID) so subsequent thumbnail requests
+// fetch fresh cover bytes from the upstream server.
+func (s *Service) InvalidateVirtualCover(libraryID, seriesOrBook, remoteID string) {
+	if s == nil || s.remoteCoverDir == "" {
+		return
+	}
+	libraryID = strings.TrimSpace(libraryID)
+	seriesOrBook = strings.TrimSpace(seriesOrBook)
+	remoteID = strings.TrimSpace(remoteID)
+	if libraryID == "" || seriesOrBook == "" || remoteID == "" {
+		return
+	}
+	diskName := virtualCoverFileName(libraryID, seriesOrBook, remoteID)
+	diskPath := s.remoteCoverPath(diskName)
+	s.remoteCoverMu.Lock()
+	s.remoteCoverClearEpoch++
+	delete(s.remoteCoverFailures, diskName)
+	err := os.Remove(diskPath)
+	s.remoteCoverMu.Unlock()
+	if err != nil && !errors.Is(err, os.ErrNotExist) && s.logger != nil {
+		s.logger.Warn("remove invalidated virtual cover", "file", diskName, "error", err)
+	}
+}
+
 func (s *Service) isSeriesNSFWFailClosed(ctx context.Context, seriesID string) bool {
 	if s.store == nil || strings.TrimSpace(seriesID) == "" {
 		return true

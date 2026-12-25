@@ -48,6 +48,7 @@ type desiredRemoteSeries struct {
 	Name           string
 	RelativePath   string
 	OneShot        bool
+	CoverRevision  string
 	FileModifiedAt time.Time
 	Metadata       desiredRemoteMetadata
 	Books          []desiredRemoteBook
@@ -64,6 +65,7 @@ type remoteCatalogBatch struct {
 type remoteCatalogCommitResult struct {
 	Counts            SyncCounts
 	Changed           bool
+	ZipSummaryChanged bool
 	AffectedUnionKeys []string
 }
 
@@ -156,12 +158,18 @@ func (m *Manager) commitRemoteCatalog(
 	}
 
 	var (
-		result       remoteCatalogCommitResult
-		unusedCovers []string
+		result           remoteCatalogCommitResult
+		unusedCovers     []string
+		updatedCoverRevs map[string]string
+		changedCoverCIDs []string
+		deletedCoverCIDs []string
 	)
 	err := database.RetryOnBusyDefault(ctx, func() error {
 		result = remoteCatalogCommitResult{}
 		unusedCovers = nil
+		updatedCoverRevs = make(map[string]string)
+		changedCoverCIDs = nil
+		deletedCoverCIDs = nil
 		return m.store.WithTx(ctx, func(tx *sql.Tx) error {
 			var enabled bool
 			if err := tx.QueryRowContext(ctx, `SELECT enabled FROM libraries WHERE id=?`, lib.ID).Scan(&enabled); err != nil {
@@ -206,6 +214,7 @@ func (m *Manager) commitRemoteCatalog(
 
 			affectedUnionKeysSet := make(map[string]struct{})
 			catalogChanged := false
+			zipSummaryChanged := false
 			desiredSeriesCIDs := make(map[string]struct{}, len(batch.Series))
 			desiredBookFileIDs := make(map[string]struct{})
 			touchedSeriesIDs := make(map[string]struct{}, len(batch.Series))
@@ -285,6 +294,22 @@ WHERE id=?`,
 						catalogChanged = true
 						affectedUnionKeysSet[database.NormalizeUnionSeriesPath(ds.RelativePath)] = struct{}{}
 						touchedSeriesIDs[seriesID] = struct{}{}
+					}
+				}
+				if coverRev := strings.TrimSpace(ds.CoverRevision); coverRev != "" {
+					updatedCoverRevs[cid] = coverRev
+					if hasSeries {
+						prevRev, seen := m.getSeriesCoverRev(lib.ID, cid)
+						if seen && prevRev != coverRev {
+							if err := enterBulk(); err != nil {
+								return err
+							}
+							catalogChanged = true
+							changedCoverCIDs = append(changedCoverCIDs, cid)
+							affectedUnionKeysSet[database.NormalizeUnionSeriesPath(ds.RelativePath)] = struct{}{}
+						} else if !seen {
+							changedCoverCIDs = append(changedCoverCIDs, cid)
+						}
 					}
 				}
 
@@ -453,6 +478,8 @@ ON CONFLICT(book_id) DO UPDATE SET
 								return err
 							}
 							existingZipByBook[bookID] = existingZipSummary{Version: ver, PageCount: dbBook.PageCount}
+							zipSummaryChanged = true
+							affectedUnionKeysSet[database.NormalizeUnionSeriesPath(ds.RelativePath)] = struct{}{}
 						}
 					}
 
@@ -510,6 +537,7 @@ ON CONFLICT(book_id) DO UPDATE SET
 				for cid, es := range existingSeriesByCID {
 					if _, keep := desiredSeriesCIDs[cid]; !keep {
 						deleteSeriesIDs = append(deleteSeriesIDs, es.ID)
+						deletedCoverCIDs = append(deletedCoverCIDs, cid)
 						affectedUnionKeysSet[database.NormalizeUnionSeriesPath(es.RelativePath)] = struct{}{}
 						delete(touchedSeriesIDs, es.ID)
 					}
@@ -522,6 +550,7 @@ ON CONFLICT(book_id) DO UPDATE SET
 					}
 					if es, ok := existingSeriesByCID[cid]; ok {
 						deleteSeriesIDs = append(deleteSeriesIDs, es.ID)
+						deletedCoverCIDs = append(deletedCoverCIDs, cid)
 						affectedUnionKeysSet[database.NormalizeUnionSeriesPath(es.RelativePath)] = struct{}{}
 						delete(touchedSeriesIDs, es.ID)
 					}
@@ -552,11 +581,20 @@ ON CONFLICT(book_id) DO UPDATE SET
 			}
 
 			if bulkEnabled {
-				if catalogChanged {
+				switch {
+				case catalogChanged && zipSummaryChanged:
+					if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1,progress=progress+1 WHERE id=1`); err != nil {
+						return err
+					}
+				case catalogChanged:
 					if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1 WHERE id=1`); err != nil {
 						return err
 					}
-				} else {
+				case zipSummaryChanged:
+					if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0,progress=progress+1 WHERE id=1`); err != nil {
+						return err
+					}
+				default:
 					if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0 WHERE id=1`); err != nil {
 						return err
 					}
@@ -581,6 +619,7 @@ ON CONFLICT(book_id) DO UPDATE SET
 			result = remoteCatalogCommitResult{
 				Counts:            SyncCounts{Series: seriesCount, Books: bookCount},
 				Changed:           catalogChanged,
+				ZipSummaryChanged: zipSummaryChanged,
 				AffectedUnionKeys: keys,
 			}
 			return nil
@@ -590,8 +629,27 @@ ON CONFLICT(book_id) DO UPDATE SET
 		return remoteCatalogCommitResult{}, err
 	}
 
-	m.store.FinalizeRemoteCatalogCommit(ctx, result.Changed, unusedCovers)
-	if result.Changed {
+	m.applySeriesCoverRevs(lib.ID, updatedCoverRevs, deletedCoverCIDs)
+	if m.cfg.hooks.OnSeriesCoverChanged != nil && (len(changedCoverCIDs) > 0 || len(deletedCoverCIDs) > 0) {
+		seenInvalidated := make(map[string]struct{}, len(changedCoverCIDs)+len(deletedCoverCIDs))
+		for _, cid := range changedCoverCIDs {
+			if _, dup := seenInvalidated[cid]; dup {
+				continue
+			}
+			seenInvalidated[cid] = struct{}{}
+			m.cfg.hooks.OnSeriesCoverChanged(lib.ID, cid)
+		}
+		for _, cid := range deletedCoverCIDs {
+			if _, dup := seenInvalidated[cid]; dup {
+				continue
+			}
+			seenInvalidated[cid] = struct{}{}
+			m.cfg.hooks.OnSeriesCoverChanged(lib.ID, cid)
+		}
+	}
+
+	m.store.FinalizeRemoteCatalogCommit(ctx, result.Changed, result.ZipSummaryChanged, unusedCovers)
+	if result.Changed || result.ZipSummaryChanged {
 		m.refreshUnionParentIfNeeded(ctx, lib.ID, result.AffectedUnionKeys)
 		if m.cfg.hooks.OnLibrarySynced != nil {
 			m.cfg.hooks.OnLibrarySynced(lib.ID, result.Counts)

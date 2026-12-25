@@ -881,7 +881,14 @@ VALUES('bk-safe','0BK1000000001','ser-safe','sse-lib-a','f1','cid-safe','01.cbz'
 		t.Fatalf("patch series metadata status=%d body=%s", patchRec.Code, patchRec.Body.String())
 	}
 
+	// Under -race with a 50ms keepalive interval, the keepalive catalogRevision
+	// fallback may emit LibraryChanged in the brief window between the SQLite commit
+	// and Publish("MetadataChanged"); allow at most one preceding LibraryChanged for
+	// libA and require MetadataChanged for 0SR1000000001 to arrive promptly.
 	ev2, data2, _ := readNextSSEEvent()
+	if ev2 == "LibraryChanged" && data2["libraryId"] == libA.PublicID() {
+		ev2, data2, _ = readNextSSEEvent()
+	}
 	if ev2 != "MetadataChanged" || data2["libraryId"] != libA.PublicID() || data2["seriesId"] != "0SR1000000001" {
 		t.Fatalf("expected MetadataChanged for 0SR1000000001, got %q %+v", ev2, data2)
 	}
@@ -920,4 +927,125 @@ VALUES('bk-safe','0BK1000000001','ser-safe','sse-lib-a','f1','cid-safe','01.cbz'
 	remaining := len(srv.sse.clients)
 	srv.sse.mu.Unlock()
 	t.Fatalf("SSE subscriber leaked after client cancel: remaining=%d", remaining)
+}
+
+func TestMountExportSSELibraryChangedAndKeepaliveRevisionFallback(t *testing.T) {
+	origInterval := mountSSEKeepaliveInterval
+	mountSSEKeepaliveInterval = 40 * time.Millisecond
+	t.Cleanup(func() { mountSSEKeepaliveInterval = origInterval })
+
+	srv, store, _ := newRemoteMountTestServer(t, true)
+	ctx := t.Context()
+
+	for _, lib := range []database.Library{
+		{ID: "sse-lc-a", Name: "SSE LC Alpha", ProviderType: database.ProviderLocal, RootCID: "local:sse-lc-a", Enabled: true},
+		{ID: "sse-lc-b", Name: "SSE LC Beta", ProviderType: database.ProviderLocal, RootCID: "local:sse-lc-b", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatalf("UpsertLibrary(%s): %v", lib.ID, err)
+		}
+	}
+	libA, err := store.LibraryBasic(ctx, "sse-lc-a")
+	if err != nil {
+		t.Fatalf("LibraryBasic(sse-lc-a): %v", err)
+	}
+	adminKey, _, err := store.CreateAPIKey(ctx, "admin-sse-lc")
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	streamCtx, cancelStream := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelStream()
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, ts.URL+"/api/v1/mount/libraries/"+libA.PublicID()+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-API-Key", adminKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("connect /events: %v", err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	if firstLine, rErr := reader.ReadString('\n'); rErr != nil || !strings.HasPrefix(firstLine, ": connected") {
+		t.Fatalf("expected ': connected', got %q err=%v", firstLine, rErr)
+	}
+	_, _ = reader.ReadString('\n')
+
+	readNextSSEEvent := func() (string, map[string]any) {
+		var evName string
+		for {
+			line, rErr := reader.ReadString('\n')
+			if rErr != nil {
+				t.Fatalf("read SSE stream: %v", rErr)
+			}
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, ":") {
+				continue
+			}
+			if after, ok := strings.CutPrefix(trimmed, "event: "); ok {
+				evName = strings.TrimSpace(after)
+				continue
+			}
+			if after, ok := strings.CutPrefix(trimmed, "data: "); ok {
+				var payload map[string]any
+				if err := json.Unmarshal([]byte(strings.TrimSpace(after)), &payload); err != nil {
+					t.Fatalf("unmarshal SSE data %q: %v", after, err)
+				}
+				return evName, payload
+			}
+		}
+	}
+
+	// 1. Mismatched / missing libraryId LibraryChanged events MUST be dropped;
+	//    matching internal library ID MUST be rewritten to publicLibID with latest catalogRevision.
+	srv.sse.Publish("LibraryChanged", map[string]any{"libraryId": "sse-lc-b"})
+	srv.sse.Publish("LibraryChanged", map[string]any{})
+	srv.sse.Publish("LibraryChanged", map[string]any{"libraryId": libA.ID})
+
+	ev1, data1 := readNextSSEEvent()
+	if ev1 != "LibraryChanged" || data1["libraryId"] != libA.PublicID() {
+		t.Fatalf("expected rewritten LibraryChanged for %s, got %q %+v", libA.PublicID(), ev1, data1)
+	}
+	rev1, ok := data1["catalogRevision"].(float64)
+	if !ok || rev1 <= 0 {
+		t.Fatalf("expected positive catalogRevision on LibraryChanged, got %+v", data1)
+	}
+
+	// 2. Out-of-band catalog write (no explicit SSE broadcast) -> keepalive tick detects
+	//    curRev > lastSentCatalogRev and emits a fallback LibraryChanged event!
+	if err := store.BumpCatalogRevision(ctx); err != nil {
+		t.Fatalf("BumpCatalogRevision: %v", err)
+	}
+	wantRev, err := store.CatalogRevision(ctx)
+	if err != nil {
+		t.Fatalf("CatalogRevision: %v", err)
+	}
+	ev2, data2 := readNextSSEEvent()
+	if ev2 != "LibraryChanged" || data2["libraryId"] != libA.PublicID() {
+		t.Fatalf("expected keepalive fallback LibraryChanged for %s, got %q %+v", libA.PublicID(), ev2, data2)
+	}
+	if rev2, ok := data2["catalogRevision"].(float64); !ok || int64(rev2) != wantRev {
+		t.Fatalf("fallback LibraryChanged catalogRevision = %v, want %d", data2["catalogRevision"], wantRev)
+	}
+
+	// 3. Subsequent idle tick with unchanged revision emits ': keepalive' (no duplicate LibraryChanged storm).
+	for i := 0; i < 6; i++ {
+		line, rErr := reader.ReadString('\n')
+		if rErr != nil {
+			t.Fatalf("read idle keepalive: %v", rErr)
+		}
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "event: ") {
+			t.Fatalf("unexpected duplicate SSE event after revision already sent: %q", trimmed)
+		}
+		if trimmed == ": keepalive" {
+			return
+		}
+	}
+	t.Fatal("expected ': keepalive' after fallback LibraryChanged advanced lastSentCatalogRev")
 }
