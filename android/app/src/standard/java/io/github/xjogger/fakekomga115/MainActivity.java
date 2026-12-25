@@ -58,6 +58,7 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderProgressReplayer;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
 import io.github.xjogger.fakekomga115.shell.OriginWebRequests;
+import io.github.xjogger.fakekomga115.shell.PlatformCookieStore;
 import io.github.xjogger.fakekomga115.shell.ReaderLaunchInterceptor;
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
 import io.github.xjogger.fakekomga115.shell.ServerHttp;
@@ -242,6 +243,13 @@ public final class MainActivity extends Activity {
         handleSettingsShortcut(intent);
     }
 
+    @Override protected void onPause() {
+        if (web != null && origin != null && mainFramePageFinished) {
+            PlatformCookieStore.reconcileWithCookieManager(origin.url);
+        }
+        super.onPause();
+    }
+
     @Override protected void onResume() {
         super.onResume();
         if (isFinishing()) return;
@@ -287,6 +295,9 @@ public final class MainActivity extends Activity {
         // Standard APK e-ink mode launches the shared zero-WebView native Compose bookshelf
         // directly for both REMOTE and LOCAL modes without touching WebView.
         if (nextEink && (next == AppBootstrapPrefs.Mode.REMOTE || next == AppBootstrapPrefs.Mode.LOCAL)) {
+            if (web != null && origin != null) {
+                PlatformCookieStore.reconcileWithCookieManager(origin.url);
+            }
             mode = next;
             einkMode = true;
             configuredRemote = remote;
@@ -304,6 +315,9 @@ public final class MainActivity extends Activity {
                     .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
             finish();
             return;
+        }
+        if (web != null && origin != null) {
+            PlatformCookieStore.reconcileWithCookieManager(origin.url);
         }
         mode = next;
         einkMode = nextEink;
@@ -362,6 +376,9 @@ public final class MainActivity extends Activity {
     }
 
     private void openSettings() {
+        if (web != null && origin != null) {
+            PlatformCookieStore.reconcileWithCookieManager(origin.url);
+        }
         startActivity(new Intent(this, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP));
     }
 
@@ -852,6 +869,7 @@ public final class MainActivity extends Activity {
 
             @Override public void doUpdateVisitedHistory(WebView current, String url, boolean isReload) {
                 if (web != current || !target.contains(url)) return;
+                PlatformCookieStore.reconcileWithCookieManager(target.url);
                 if (isAuthPage(url)) {
                     if (!local) OriginWebRequests.syncRemoteCacheOwner(MainActivity.this, target, false);
                     return;
@@ -892,6 +910,7 @@ public final class MainActivity extends Activity {
                     syncUpdateBannerAttachment();
                     showPickedFolder();
                     syncSystemBarsFromPage(current, url);
+                    PlatformCookieStore.reconcileWithCookieManager(target.url);
                     if (isAuthPage(url)) {
                         if (!local) OriginWebRequests.syncRemoteCacheOwner(MainActivity.this, target, false);
                     } else {
@@ -1080,10 +1099,15 @@ public final class MainActivity extends Activity {
             }
         };
         if (local) {
-            cookies.setCookie(target.url, ServerHttp.GUARD + "=" + guard + "; Path=/; HttpOnly; SameSite=Strict",
+            String guardCookie = ServerHttp.GUARD + "=" + guard + "; Path=/; HttpOnly; SameSite=Strict";
+            cookies.setCookie(target.url, guardCookie,
                     ok -> {
-                        if (ok) load.run();
-                        else if (web == view) {
+                        if (ok) {
+                            if (web == view) {
+                                PlatformCookieStore.setCookie(target.url, guardCookie);
+                                load.run();
+                            }
+                        } else if (web == view) {
                             mainFrameUrl = target.url + "/";
                             connectionFailed(view, Uri.parse(mainFrameUrl), "GUARD_COOKIE");
                         }
@@ -1091,6 +1115,8 @@ public final class MainActivity extends Activity {
         } else {
             // Cookies are scoped by hostname and path, so changing ports alone would retain the guard.
             String expired = ServerHttp.GUARD + "=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict";
+            PlatformCookieStore.setCookie(ServerHttp.LOOPBACK, expired);
+            PlatformCookieStore.setCookie(target.url, expired);
             cookies.setCookie(ServerHttp.LOOPBACK, expired, ok -> {
                 if (web == view) cookies.setCookie(target.url, expired, ignored -> load.run());
             });

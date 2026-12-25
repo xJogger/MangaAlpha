@@ -1,4 +1,4 @@
-// INVARIANT(§6.12)
+// INVARIANT(§6.4, §6.12)
 
 package io.github.xjogger.fakekomga115.shell;
 
@@ -36,6 +36,10 @@ import okhttp3.HttpUrl;
 public final class PlatformCookieStore {
     private static final String PREFS_NAME = "eink_cookie_store";
     private static final String KEY_COOKIES_JSON = "cookies_v1";
+    private static final String[] AUTH_SESSION_COOKIES = {
+            "fk115_session",
+            "KOMGA-SESSION",
+    };
     private static final String[] KNOWN_SESSION_COOKIES = {
             "fk115_session",
             "KOMGA-SESSION",
@@ -179,6 +183,122 @@ public final class PlatformCookieStore {
             sb.append(name).append('=').append(value);
         }
         return sb.length() == 0 ? null : sb.toString();
+    }
+
+    private static Map<String, String> parseCookieHeader(String header) {
+        if (header == null || header.isEmpty()) return Collections.emptyMap();
+        Map<String, String> parsed = new LinkedHashMap<>();
+        for (String pair : header.split(";")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String name = pair.substring(0, eq).trim();
+            String value = pair.substring(eq + 1).trim();
+            if (name.isEmpty() || value.isEmpty()) continue;
+            if (!parsed.containsKey(name)) {
+                parsed.put(name, value);
+            }
+        }
+        return parsed;
+    }
+
+    /**
+     * Reconciles the SharedPreferences mirror (`ENTRIES`) against Chromium [CookieManager]
+     * for an active WebView origin so WebView-native POST logout deletions are removed from
+     * the mirror (allowing cache-owner eviction) and WebView-native POST login sessions are
+     * persisted back into the mirror.
+     *
+     * No-ops when [CookieManager] is unavailable or throws, preserving the mirror on
+     * WebView-less devices. Always preserves `fk115_mobile_guard`, which is managed explicitly
+     * by local/remote lifecycle code.
+     */
+    public static void reconcileWithCookieManager(String originUrl) {
+        if (originUrl == null || originUrl.isEmpty()) return;
+        HttpUrl httpUrl = HttpUrl.parse(originUrl);
+        if (httpUrl == null) return;
+        CookieManager cm = safeCookieManager();
+        if (cm == null) return;
+
+        String rawCmHeader;
+        try {
+            rawCmHeader = cm.getCookie(originUrl);
+        } catch (UnsatisfiedLinkError | RuntimeException ignored) {
+            return;
+        }
+        String cmHeader = filterNonEmptyCookies(rawCmHeader);
+        Map<String, String> cmMap = parseCookieHeader(cmHeader);
+        long now = System.currentTimeMillis();
+
+        LOCK.writeLock().lock();
+        try {
+            boolean changed = false;
+
+            Iterator<Map.Entry<CookieKey, StoredCookie>> it = ENTRIES.entrySet().iterator();
+            while (it.hasNext()) {
+                StoredCookie stored = it.next().getValue();
+                if (stored.expiresAt <= now) {
+                    it.remove();
+                    changed = true;
+                    continue;
+                }
+                Cookie cookie = stored.cookie;
+                if (ServerHttp.GUARD.equals(cookie.name())) {
+                    continue;
+                }
+                if (cookie.matches(httpUrl) && !cmMap.containsKey(cookie.name())) {
+                    it.remove();
+                    changed = true;
+                }
+            }
+
+            for (String sessionName : AUTH_SESSION_COOKIES) {
+                String cmValue = cmMap.get(sessionName);
+                if (cmValue == null || cmValue.isEmpty()) continue;
+
+                boolean alreadySynced = false;
+                List<CookieKey> staleKeys = null;
+                for (Map.Entry<CookieKey, StoredCookie> entry : ENTRIES.entrySet()) {
+                    Cookie existing = entry.getValue().cookie;
+                    if (!sessionName.equals(existing.name()) || !existing.matches(httpUrl)) {
+                        continue;
+                    }
+                    if (cmValue.equals(existing.value()) && !alreadySynced) {
+                        alreadySynced = true;
+                    } else {
+                        if (staleKeys == null) staleKeys = new ArrayList<>();
+                        staleKeys.add(entry.getKey());
+                    }
+                }
+                if (staleKeys != null) {
+                    for (CookieKey staleKey : staleKeys) {
+                        ENTRIES.remove(staleKey);
+                        changed = true;
+                    }
+                }
+                if (!alreadySynced) {
+                    StringBuilder setCookie = new StringBuilder()
+                            .append(sessionName).append('=').append(cmValue)
+                            .append("; Path=/; HttpOnly");
+                    if (httpUrl.isHttps()) {
+                        setCookie.append("; Secure");
+                    }
+                    Cookie parsed = Cookie.parse(httpUrl, setCookie.toString());
+                    if (parsed != null) {
+                        CookieKey key = new CookieKey(
+                                parsed.domain().toLowerCase(Locale.ROOT),
+                                parsed.path(),
+                                parsed.name());
+                        ENTRIES.put(key, new StoredCookie(parsed, parsed.expiresAt(), parsed.persistent()));
+                        changed = true;
+                    }
+                }
+            }
+
+            if (changed) {
+                persistLocked();
+            }
+        } finally {
+            LOCK.writeLock().unlock();
+        }
     }
 
     public static String getCookieHeader(String url) {
