@@ -530,6 +530,8 @@ export interface NaturalStickerRequestOptions {
     forceTapCenteredRoi?: boolean;
     /** When true, rejects classic 256 fallback masks and accepts ONLY neural MicroUNet outputs. */
     requireNeuralModel?: boolean;
+    /** When true, skips the secondary tapRoi pass after a clean non-bloated primary rejection (halves C6 prewarm latency). */
+    singlePassOnly?: boolean;
     signal?: AbortSignal;
 }
 
@@ -566,6 +568,8 @@ export interface Stage3VerdictRequestOptions {
     forceTapCenteredRoi?: boolean;
     /** When true, rejects classic 256 fallback masks and accepts ONLY neural MicroUNet outputs. */
     requireNeuralModel?: boolean;
+    /** When true, skips the secondary tapRoi pass after a clean non-bloated primary rejection (halves C6 prewarm latency). */
+    singlePassOnly?: boolean;
     signal?: AbortSignal;
 }
 
@@ -1314,6 +1318,40 @@ interface RgbaRegion {
     height: number;
     rgba: Uint8ClampedArray;
     scale: number;
+}
+
+/**
+ * Fast (~0.02 ms) synchronous check for whether a browser `<img>` has already decoded
+ * pixels into its 2D canvas backing surface. On WebKit GTK / Safari, freshly-navigated
+ * large `http://` JPEGs can report `img.complete && naturalWidth > 0` while `drawImage()`
+ * still writes zero pixels (`alpha === 0`). Returns `true` for mock test images lacking
+ * `decode()` so Node unit tests remain unaffected.
+ */
+export function isImageDrawableSync(img: HTMLImageElement): boolean {
+    if (!img || !img.complete || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) return false;
+    if (typeof img.decode !== 'function' || typeof document === 'undefined') return true;
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 16;
+    const context = canvas.getContext('2d', { alpha: true, willReadFrequently: true });
+    if (!context) {
+        canvas.width = 0;
+        canvas.height = 0;
+        return true;
+    }
+    try {
+        context.drawImage(img, 0, 0, img.naturalWidth, img.naturalHeight, 0, 0, 16, 16);
+        const data = context.getImageData(0, 0, 16, 16).data;
+        for (let i = 3; i < data.length; i += 16) {
+            if (data[i] > 0) return true;
+        }
+        return false;
+    } catch {
+        return true;
+    } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+    }
 }
 
 function readRegion(
@@ -3144,7 +3182,7 @@ export async function probeStage3VerdictForImage(
                 isHalfPanelSwallowRect(result.tightNaturalRect, sourceDims.width, sourceDims.height),
         );
         if (
-            (!result || oversizedHalfPanelSwallow) &&
+            ((!result && !options.singlePassOnly) || oversizedHalfPanelSwallow) &&
             !isStale() &&
             modelBytes !== null &&
             tapRoi !== null &&
@@ -3397,6 +3435,7 @@ export async function prewarmStage3VerdictForImage(
             bubbleRect: candidate.rect,
             tapPoint: point,
             bubbleKind: candidate.kind,
+            singlePassOnly: true,
             signal: options?.signal,
         });
         if (isAborted()) return null;

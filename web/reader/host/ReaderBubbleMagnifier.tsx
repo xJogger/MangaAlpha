@@ -36,6 +36,7 @@ import {
     getBubbleDetectorSourceToken,
     getBubbleReadingDirection,
     getCachedBubbles,
+    isImageDrawableSync,
     isMainThreadWasmReady,
     LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE,
     preloadBubbleModelAsset,
@@ -1210,6 +1211,129 @@ export const ReaderBubbleMagnifier = ({
             const point = clientToNatural(img, event.clientX, event.clientY);
             if (!point) return false;
             const alreadyCachedFull = Boolean(getCachedBubbles(img));
+            // On WebKit GTK / Safari, freshly-navigated large http:// JPEGs can report
+            // `img.complete && naturalWidth > 0` before pixels are rasterized to the 2D
+            // canvas backing surface (`drawImage` writes all alpha=0). Await `img.decode()`
+            // once before running click detection so the first tap never falls through to
+            // turn the page; if decoded pixels show blank artwork, replay via C4 cleanly.
+            if (!alreadyCachedFull && !isImageDrawableSync(img)) {
+                const reqId = ++localReqSeqRef.current;
+                const startToken = getBubbleDetectorSourceToken(img);
+                const clickX = event.clientX;
+                const clickY = event.clientY;
+                const clickDir = getBubbleReadingDirection(directionRef.current);
+                const clickStyle = settingsRef.current.displayStyle;
+                const startRouteKey = currentRouteKeyRef.current;
+                const generation = ++blankTapGenerationRef.current;
+                const scroll = getCurrentScrollPos();
+                pendingBlankTapRef.current = {
+                    generation,
+                    clientX: clickX,
+                    clientY: clickY,
+                    scrollX: scroll.x,
+                    scrollY: scroll.y,
+                    timestampMs: Date.now(),
+                    wasPopupOpenAtTap: false,
+                };
+                pendingBlankTapTargetRef.current = img;
+                pendingBlankTapRouteRef.current = startRouteKey;
+                void (async () => {
+                    try {
+                        if (typeof img.decode === 'function') {
+                            await img.decode();
+                        }
+                    } catch {
+                        // Continue and retry sync probe even if decode rejects.
+                    }
+                    if (!isImageDrawableSync(img) && typeof requestAnimationFrame === 'function') {
+                        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+                    }
+                    if (
+                        !shouldCommitLocalPopup({
+                            reqId,
+                            currentReqSeq: localReqSeqRef.current,
+                            enabled: settingsRef.current.enabled,
+                            overlayVisible: overlayVisibleRef.current,
+                            blockingModal: hasBlockingModal(),
+                            imgConnected: img.isConnected,
+                            startToken,
+                            currentToken: getBubbleDetectorSourceToken(img),
+                        }) ||
+                        openRef.current
+                    ) {
+                        return;
+                    }
+                    const retryPoint = clientToNatural(img, clickX, clickY);
+                    const retryCandidate = retryPoint
+                        ? detectClickCandidateSync(img, clickX, clickY, clickDir, { displayStyle: clickStyle })
+                        : null;
+                    if (retryCandidate && retryPoint) {
+                        clearSingleClickCloseTimer();
+                        setStickerZoomOverride(null);
+                        if (clickStyle !== 'natural_sticker') {
+                            clearPendingBlankTap(true);
+                        }
+                        const next: OpenPopup = {
+                            img,
+                            bubbles: retryCandidate.bubbles,
+                            index: retryCandidate.index,
+                            token: startToken,
+                            point: retryPoint,
+                            localOnly: false,
+                            openedByHover: false,
+                            fullPageRefined: Boolean(getCachedBubbles(img)),
+                        };
+                        resetSessionSteppingState(next.token, next.bubbles);
+                        openRef.current = true;
+                        popupRef.current = next;
+                        setPopup(next);
+                        if (clickStyle !== 'natural_sticker') {
+                            refineWithFullPage(next);
+                        }
+                        return;
+                    }
+                    if (pendingBlankTapRef.current?.generation === generation) {
+                        const pendingIntent = pendingBlankTapRef.current;
+                        const curScroll = getCurrentScrollPos();
+                        maybeReplaySwallowedReaderTapOnStage3Veto(
+                            pendingIntent,
+                            blankTapGenerationRef.current,
+                            Date.now(),
+                            (cx, cy) => {
+                                const target =
+                                    (img.isConnected ? img : null) ??
+                                    findPageImageAt(cx, cy) ??
+                                    scrollElementRef.current;
+                                if (!target || typeof MouseEvent === 'undefined') return;
+                                const synthetic = new MouseEvent('click', {
+                                    bubbles: true,
+                                    cancelable: true,
+                                    composed: true,
+                                    view: typeof window !== 'undefined' ? window : undefined,
+                                    button: 0,
+                                    buttons: 0,
+                                    clientX: cx,
+                                    clientY: cy,
+                                });
+                                markSyntheticBlankTapEvent(synthetic);
+                                target.dispatchEvent(synthetic);
+                            },
+                            {
+                                currentScrollX: curScroll.x,
+                                currentScrollY: curScroll.y,
+                                isPopupOpen: openRef.current,
+                                routeUnchanged:
+                                    startRouteKey === currentRouteKeyRef.current &&
+                                    img.isConnected &&
+                                    !overlayVisibleRef.current &&
+                                    !hasBlockingModal() &&
+                                    !isFreeLoupeActive(),
+                            },
+                        );
+                    }
+                })();
+                return true;
+            }
             const candidate = detectClickCandidateSync(
                 img,
                 event.clientX,
