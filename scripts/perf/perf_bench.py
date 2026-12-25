@@ -64,13 +64,18 @@ def percentile(samples, fraction):
     return ordered[lower] + (ordered[upper] - ordered[lower]) * (index - lower)
 
 
-def summarize(samples):
-    return {
+def summarize(samples, unit="ms"):
+    p99 = round(percentile(samples, 0.99), 2)
+    out = {
         "p50": round(percentile(samples, 0.50), 2),
         "p95": round(percentile(samples, 0.95), 2),
+        "p99": p99,
         "max": round(max(samples), 2),
         "mean": round(statistics.mean(samples), 2),
     }
+    if unit == "ms":
+        out["p99_ms"] = p99
+    return out
 
 
 def delta(baseline, candidate):
@@ -139,7 +144,7 @@ class Results:
             groups = {
                 v: [x for samples in versions[v].values() for x in samples] for v in both
             }
-            values = {v: summarize(samples) if samples else None for v, samples in groups.items()}
+            values = {v: summarize(samples, unit=unit) if samples else None for v, samples in groups.items()}
             old = groups.get("baseline")
             new = groups["candidate"]
             ms, percent = None, None
@@ -229,13 +234,13 @@ def markdown_report(report, timing_regression_policy="fail"):
         a, b = ((row.get(v) or {}).get("p95") for v in ("baseline", "candidate"))
         lines.append(f'| {label} | {cell(a)} | {cell(b)} | {cell(row["deltaMs"])} | '
                      f'{cell(row["deltaPct"])} | {row["threshold"]} | {STATUS[row["status"]]} |')
-    lines += ["", "| 场景 / 指标 | 版本 | P50 | P95 | Max | 均值 |",
-              "| --- | --- | ---: | ---: | ---: | ---: |"]
+    lines += ["", "| 场景 / 指标 | 版本 | P50 | P95 | P99 | Max | 均值 |",
+              "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
     for row in report["metrics"]:
         label = f'{row["profile"]} / {row["scenario"]} / {row["metric"]} ({row["unit"]})'
         for version in ("baseline", "candidate"):
             if row.get(version):
-                values = " | ".join(cell(row[version][metric]) for metric in ("p50", "p95", "max", "mean"))
+                values = " | ".join(cell(row[version].get(metric)) for metric in ("p50", "p95", "p99", "max", "mean"))
                 lines.append(f"| {label} | {version} | {values} |")
     lines += ["", "| 场景 | 结构门禁 | 状态 |", "| --- | --- | --- |"]
     for gate in report["gates"]:

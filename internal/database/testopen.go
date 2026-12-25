@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +22,12 @@ var (
 
 func loadTestTemplateDB() ([]byte, error) {
 	testTemplateOnce.Do(func() {
+		if prebuilt := strings.TrimSpace(os.Getenv("MA_TEST_TEMPLATE_DB")); prebuilt != "" {
+			if raw, err := os.ReadFile(prebuilt); err == nil && len(raw) > 0 {
+				testTemplateBytes = raw
+				return
+			}
+		}
 		tmpDir, err := os.MkdirTemp("", "fk115-db-template-*")
 		if err != nil {
 			testTemplateErr = fmt.Errorf("create template temp dir: %w", err)
@@ -91,7 +98,12 @@ func OpenTestStore(tb testing.TB, path string) (*Store, error) {
 		return nil, err
 	}
 
-	dsn := SQLiteFileURI(path, testStoreDSNQuery)
+	dsnQuery := testStoreDSNQuery
+	if os.Getenv("MA_TEST_SYNC_OFF") == "1" {
+		dsnQuery = strings.Replace(dsnQuery, "_pragma=synchronous(NORMAL)", "_pragma=synchronous(OFF)", 1)
+		dsnQuery = strings.Replace(dsnQuery, "_pragma=cache_size(-16384)", "_pragma=cache_size(-2048)", 1)
+	}
+	dsn := SQLiteFileURI(path, dsnQuery)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -112,6 +124,12 @@ func OpenTestStore(tb testing.TB, path string) (*Store, error) {
 		ftsStopCancel:  ftsCancel,
 		ftsWake:        make(chan struct{}, 1),
 	}
-	s.startSearchFTSWorker()
+	if os.Getenv("MA_TEST_MANUAL_FTS") == "1" {
+		// Template DB already ran Open() & marked FTS5 versions ready; caller drains FTS explicitly.
+		s.ftsSeriesReady.Store(true)
+		s.ftsBooksReady.Store(true)
+	} else {
+		s.startSearchFTSWorker()
+	}
 	return s, nil
 }

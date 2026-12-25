@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -15,6 +16,10 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 import io
 import xml.etree.ElementTree as ET
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
 
 from mock_webdav import DAV, STAT_KEYS, serve_in_thread
 from perf_bench import (BenchError, DATABASE, FIXTURE_VERSION, Results, admin_suite,
@@ -260,10 +265,17 @@ class ResultTest(unittest.TestCase):
         self.assertEqual(first_card["deltaMs"], 125)
         self.assertEqual(first_card["deltaPct"], 31.25)
         self.assertEqual(first_card["candidate"]["max"], 525)
+        self.assertEqual(first_card["candidate"]["p99"], round(percentile([400, 525, 525], 0.99), 2))
+        self.assertEqual(first_card["candidate"]["p99_ms"], first_card["candidate"]["p99"])
+        range_bytes = next(row for row in report["metrics"] if row["metric"] == "rangeBytes")
+        self.assertEqual(range_bytes["candidate"]["p99"], 0.0)
+        self.assertNotIn("p99_ms", range_bytes["candidate"])
         self.assertEqual(percentile([100, 200, 300], 0.95), 290)
+        self.assertEqual(percentile([100, 200, 300], 0.99), 298)
         self.assertEqual(set(row["status"] for row in report["gates"]), {"OK", "FAIL", "SKIPPED"})
         self.assertEqual(json.loads(json_report(report)), report)
         self.assertIn("基线 P95", markdown_report(report))
+        self.assertIn("| P50 | P95 | P99 | Max | 均值 |", markdown_report(report))
         self.assertIn("🔴 REGRESSION", markdown_report(report))
         for output in (json_report(report), markdown_report(report)):
             self.assertNotIn("/home/", output)

@@ -296,11 +296,100 @@ type unionReadProgressRow struct {
 	updatedAt                string
 }
 
+type unionProgressTombstoneRow struct {
+	userID, bookID, seriesID string
+	deletedAt                string
+}
+
 type unionPageProgressRow struct {
 	userID, bookID, seriesID string
 	lastLoaded, maxLoaded    int
 	pageCount                int
 	updatedAt                string
+}
+
+func queryUnionReadProgressTombstonesToInherit(ctx context.Context, q catalogQuerier, unionLibraryID string) ([]unionProgressTombstoneRow, error) {
+	// Drive from book_read_progress_tombstones (small) via idx_union_book_sources_src instead of scanning all union books.
+	rows, err := q.QueryContext(ctx, `
+SELECT st.user_id, ub.id, ub.series_id, st.deleted_at
+FROM book_read_progress_tombstones st
+CROSS JOIN union_book_sources ubs ON ubs.source_book_id=st.book_id
+CROSS JOIN books ub ON ub.id=ubs.union_book_id AND ub.library_id=?
+LEFT JOIN book_read_progress up ON up.user_id=st.user_id AND up.book_id=ub.id
+LEFT JOIN book_read_progress_tombstones ut ON ut.user_id=st.user_id AND ut.book_id=ub.id
+WHERE (up.book_id IS NULL OR rtrim(st.deleted_at,'Z') >= rtrim(up.updated_at,'Z'))
+  AND (ut.book_id IS NULL OR rtrim(st.deleted_at,'Z') > rtrim(ut.deleted_at,'Z'))
+ORDER BY st.user_id ASC, ub.id ASC, rtrim(st.deleted_at,'Z') DESC`, unionLibraryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var chosen []unionProgressTombstoneRow
+	seen := map[string]bool{}
+	for rows.Next() {
+		var r unionProgressTombstoneRow
+		if err := rows.Scan(&r.userID, &r.bookID, &r.seriesID, &r.deletedAt); err != nil {
+			return nil, err
+		}
+		key := r.userID + "\x00" + r.bookID
+		if !seen[key] {
+			seen[key] = true
+			chosen = append(chosen, r)
+		}
+	}
+	return chosen, rows.Err()
+}
+
+// writeUnionProgressTombstonesTx propagates physical source reset tombstones onto union books
+// while atomically refusing to clobber strictly newer union progress written concurrently.
+func writeUnionProgressTombstonesTx(ctx context.Context, tx *sql.Tx, rows []unionProgressTombstoneRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	insTomb, err := tx.PrepareContext(ctx, `
+INSERT INTO book_read_progress_tombstones(user_id,book_id,series_id,deleted_at)
+SELECT ?,?,?,?
+WHERE NOT EXISTS (
+  SELECT 1 FROM book_read_progress p
+  WHERE p.user_id=? AND p.book_id=? AND rtrim(p.updated_at,'Z') > rtrim(?,'Z')
+)
+ON CONFLICT(user_id,book_id) DO UPDATE SET
+  series_id=excluded.series_id,
+  deleted_at=excluded.deleted_at
+WHERE rtrim(excluded.deleted_at,'Z') > rtrim(book_read_progress_tombstones.deleted_at,'Z')`)
+	if err != nil {
+		return err
+	}
+	defer insTomb.Close()
+	delRead, err := tx.PrepareContext(ctx, `
+DELETE FROM book_read_progress
+WHERE user_id=? AND book_id=? AND rtrim(updated_at,'Z') <= rtrim(?,'Z')`)
+	if err != nil {
+		return err
+	}
+	defer delRead.Close()
+	delPage, err := tx.PrepareContext(ctx, `
+DELETE FROM book_page_progress
+WHERE user_id=? AND book_id=? AND rtrim(updated_at,'Z') <= rtrim(?,'Z')`)
+	if err != nil {
+		return err
+	}
+	defer delPage.Close()
+	for _, r := range rows {
+		if _, err := insTomb.ExecContext(ctx,
+			r.userID, r.bookID, r.seriesID, r.deletedAt,
+			r.userID, r.bookID, r.deletedAt,
+		); err != nil {
+			return err
+		}
+		if _, err := delRead.ExecContext(ctx, r.userID, r.bookID, r.deletedAt); err != nil {
+			return err
+		}
+		if _, err := delPage.ExecContext(ctx, r.userID, r.bookID, r.deletedAt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func queryUnionReadProgressToInherit(ctx context.Context, q catalogQuerier, unionLibraryID string) ([]unionReadProgressRow, error) {
@@ -454,6 +543,18 @@ func inheritUnionProgressTx(
 	unionLibraryID string,
 	enableBulk func() error,
 ) (int, int, error) {
+	tombChosen, err := queryUnionReadProgressTombstonesToInherit(ctx, tx, unionLibraryID)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(tombChosen) > 0 {
+		if err := enableBulk(); err != nil {
+			return 0, 0, err
+		}
+		if err := writeUnionProgressTombstonesTx(ctx, tx, tombChosen); err != nil {
+			return 0, 0, err
+		}
+	}
 	chosen, err := queryUnionReadProgressToInherit(ctx, tx, unionLibraryID)
 	if err != nil {
 		return 0, 0, err
@@ -475,7 +576,7 @@ func inheritUnionProgressTx(
 			return 0, 0, err
 		}
 	}
-	return len(chosen), len(pageChosen), nil
+	return len(chosen) + len(tombChosen), len(pageChosen), nil
 }
 
 func inheritUnionProgressChunked(
@@ -484,6 +585,20 @@ func inheritUnionProgressChunked(
 	unionLibraryID string,
 	writePhaseChunk func(func(*sql.Tx, func() error) (bool, bool, error)) error,
 ) (int, error) {
+	tombChosen, err := queryUnionReadProgressTombstonesToInherit(ctx, q, unionLibraryID)
+	if err != nil {
+		return 0, err
+	}
+	for chunk := range slices.Chunk(tombChosen, unionPhase2ChunkSize) {
+		if err := writePhaseChunk(func(tx *sql.Tx, enableBulk func() error) (bool, bool, error) {
+			if err := enableBulk(); err != nil {
+				return false, false, err
+			}
+			return false, true, writeUnionProgressTombstonesTx(ctx, tx, chunk)
+		}); err != nil {
+			return 0, err
+		}
+	}
 	chosen, err := queryUnionReadProgressToInherit(ctx, q, unionLibraryID)
 	if err != nil {
 		return 0, err
@@ -500,16 +615,16 @@ func inheritUnionProgressChunked(
 	}
 	pageChosen, err := queryUnionPageProgressToInherit(ctx, q, unionLibraryID)
 	if err != nil {
-		return len(chosen), err
+		return len(chosen) + len(tombChosen), err
 	}
 	for chunk := range slices.Chunk(pageChosen, unionPhase2ChunkSize) {
 		if err := writePhaseChunk(func(tx *sql.Tx, _ func() error) (bool, bool, error) {
 			return false, false, writeUnionPageProgressTx(ctx, tx, chunk)
 		}); err != nil {
-			return len(chosen), err
+			return len(chosen) + len(tombChosen), err
 		}
 	}
-	return len(chosen), nil
+	return len(chosen) + len(tombChosen), nil
 }
 
 func archiveBookFormat(name string) string {

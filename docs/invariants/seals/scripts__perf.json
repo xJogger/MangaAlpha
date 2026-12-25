@@ -4,7 +4,7 @@
     "scripts/perf": {
       "file_count": 3,
       "kind": "dir",
-      "prod_sha256": "f4fa32f9abfd2d5a5abc24fe2a5f7da164564cba0ba85702fc184a94c0bd11d0",
+      "prod_sha256": "4be3fb53a7c4b2e3f38f1b235cb7124f38ecf475fa1834a91de56e4d1a77d466",
       "reason": "纯离线性能基准与 Mock WebDAV 压测脚本目录，零生产运行时状态耦合"
     }
   }

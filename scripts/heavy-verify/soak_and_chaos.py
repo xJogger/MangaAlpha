@@ -131,14 +131,58 @@ def percentile(samples: list[float], fraction: float) -> float:
 
 def summarize_latencies(samples: list[float]) -> dict[str, Any]:
     if not samples:
-        return {"count": 0, "p50Ms": 0.0, "p95Ms": 0.0, "maxMs": 0.0, "meanMs": 0.0}
+        return {
+            "count": 0,
+            "p50Ms": 0.0,
+            "p95Ms": 0.0,
+            "p99Ms": 0.0,
+            "p99_ms": 0.0,
+            "maxMs": 0.0,
+            "meanMs": 0.0,
+        }
+    p99 = round(percentile(samples, 0.99), 2)
     return {
         "count": len(samples),
         "p50Ms": round(percentile(samples, 0.50), 2),
         "p95Ms": round(percentile(samples, 0.95), 2),
+        "p99Ms": p99,
+        "p99_ms": p99,
         "maxMs": round(max(samples), 2),
         "meanMs": round(statistics.mean(samples), 2),
     }
+
+
+DEFAULT_SLOW_DISK_READER_P99_LIMIT_MS = 80.0
+
+
+def evaluate_reader_p99_gate(
+    soak_report: dict[str, Any],
+    disk_info: dict[str, Any],
+    *,
+    limit_ms: float = DEFAULT_SLOW_DISK_READER_P99_LIMIT_MS,
+    enforce_on_direct_fs: bool = False,
+) -> tuple[dict[str, Any], list[str]]:
+    """Evaluate foreground page-read P99 latency against the slow-HDD soak ceiling (<= 80ms)."""
+    buckets = (soak_report.get("metrics") or {}).get("buckets") or {}
+    reader_bucket = buckets.get("reader_image") or {}
+    count = int(reader_bucket.get("count") or 0)
+    raw_p99 = reader_bucket.get("p99_ms", reader_bucket.get("p99Ms", 0.0))
+    observed_p99 = round(float(raw_p99 or 0.0), 2)
+    disk_mode = str(disk_info.get("mode") or "")
+    enforced = (disk_mode == "dm-delay" or enforce_on_direct_fs) and limit_ms > 0
+    failures: list[str] = []
+    if enforced and count > 0 and observed_p99 > limit_ms:
+        failures.append(f"reader_image_p99_exceeded:{observed_p99}>{limit_ms}")
+    gate = {
+        "bucket": "reader_image",
+        "count": count,
+        "p99_ms": observed_p99,
+        "limitMs": round(float(limit_ms), 2),
+        "diskMode": disk_mode,
+        "enforced": enforced,
+        "passed": len(failures) == 0,
+    }
+    return gate, failures
 
 
 def make_synthetic_cbz(path: Path, page_count: int = 2) -> None:
@@ -1564,13 +1608,23 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "",
         "## Phase A: Mixed-Workload Soak Metrics",
         "",
-        "| Traffic Class | Requests | P50 (ms) | P95 (ms) | Max (ms) | Mean (ms) | Unexpected 5xx |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Traffic Class | Requests | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) | Mean (ms) | Unexpected 5xx |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for name, b in report["soak"]["metrics"]["buckets"].items():
+        p99_val = float(b.get("p99_ms", b.get("p99Ms", 0.0)))
         lines.append(
             f"| `{name}` | {b['count']} | {b['p50Ms']:.2f} | {b['p95Ms']:.2f} | "
-            f"{b['maxMs']:.2f} | {b['meanMs']:.2f} | {b['unexpected5xx']} |"
+            f"{p99_val:.2f} | {b['maxMs']:.2f} | {b['meanMs']:.2f} | {b['unexpected5xx']} |"
+        )
+    reader_p99_gate = report.get("readerP99Gate")
+    if isinstance(reader_p99_gate, dict):
+        gate_state = "PASS" if reader_p99_gate.get("passed") else "FAIL"
+        enforced_tag = "enforced" if reader_p99_gate.get("enforced") else "advisory"
+        lines.append("")
+        lines.append(
+            f"- **Foreground Reader Page P99 Gate ({enforced_tag})**: `{gate_state}` "
+            f"(p99_ms=`{reader_p99_gate.get('p99_ms', 0.0):.2f} ms`, limit=`{reader_p99_gate.get('limitMs', 80.0):.2f} ms`)"
         )
     lines += [
         "",
@@ -1667,6 +1721,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--boot-readiness-limit-ms", type=float, default=5000.0)
     parser.add_argument("--upgrade-wait-timeout", type=float, default=300.0)
     parser.add_argument("--admin-p95-limit-ms", type=float, default=2000.0)
+    parser.add_argument(
+        "--reader-p99-limit-ms",
+        type=float,
+        default=DEFAULT_SLOW_DISK_READER_P99_LIMIT_MS,
+        help="Foreground reader page P99 latency ceiling in ms during slow-disk (dm-delay) soak (default: 80.0)",
+    )
+    parser.add_argument(
+        "--enforce-reader-p99",
+        action="store_true",
+        default=False,
+        help="Also enforce --reader-p99-limit-ms in direct-fs (--no-dm-delay) mode",
+    )
     parser.add_argument("--rss-growth-limit-ratio", type=float, default=3.0)
     return parser.parse_args(argv)
 
@@ -1758,6 +1824,13 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
                         b = soak_report["metrics"]["buckets"].get(admin_bucket)
                         if b and b["p95Ms"] > args.admin_p95_limit_ms:
                             failures.append(f"{admin_bucket}_p95_exceeded:{b['p95Ms']}>{args.admin_p95_limit_ms}")
+                    reader_p99_gate, p99_failures = evaluate_reader_p99_gate(
+                        soak_report,
+                        disk_info,
+                        limit_ms=args.reader_p99_limit_ms,
+                        enforce_on_direct_fs=args.enforce_reader_p99,
+                    )
+                    failures.extend(p99_failures)
                     if (
                         len(soak_report["procSamples"]) >= 3
                         and soak_report["rssGrowthRatio"] > args.rss_growth_limit_ratio
@@ -1816,6 +1889,7 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
         "disk": disk_info,
         "browseZeroUnpack": browse_gate,
         "soak": soak_report,
+        "readerP99Gate": reader_p99_gate,
         "chaos": chaos_report,
         "audit": audit_report,
         "canaryVerify": canary_verify,

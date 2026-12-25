@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -1523,5 +1524,94 @@ func TestUnionFullMigrationCollectionAndReadListMinPositionCompaction(t *testing
 	gotRLIDs, gotRLPos = readRL("rl_aff")
 	if !slices.Equal(gotRLPos, []int{0, 1, 2, 3}) || gotRLIDs[3] == uBook {
 		t.Fatalf("rl_aff after conflict MIN(position) = ids:%v pos:%v, want contiguous [0 1 2 3] with union promoted from 5", gotRLIDs, gotRLPos)
+	}
+}
+
+func TestUnionInheritsPhysicalProgressTombstoneAcrossMemberDisableReenable(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+
+	for _, lib := range []Library{
+		{ID: "phys-tomb-a", Name: "PhysA", ProviderType: ProviderLocal, RootCID: "local:/a", RootPath: "/a", Enabled: true},
+		{ID: "phys-tomb-b", Name: "PhysB", ProviderType: ProviderLocal, RootCID: "local:/b", RootPath: "/b", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := "2026-01-01T00:00:00Z"
+	r1aExec(t, store, `INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+('s_ta','phys-tomb-a','WorkT','WorkT','a/WorkT',1,?,?,'scan'),
+('s_tb','phys-tomb-b','WorkScoped','WorkScoped','b/WorkScoped',1,?,?,'scan')`, now, now, now, now)
+	r1aExec(t, store, `INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id) VALUES
+('b_ta','s_ta','phys-tomb-a','WorkT/01.cbz','WorkT','','01.cbz',100,1,?,?,'scan'),
+('b_tb','s_tb','phys-tomb-b','WorkScoped/01.cbz','WorkScoped','','01.cbz',100,1,?,?,'scan')`, now, now, now, now)
+
+	union, _, err := store.CreateUnionLibrary(ctx, "TombUnion", true, []string{"phys-tomb-a", "phys-tomb-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uBookA1 := mustBookIDByFileID(t, store, union.ID, "WorkT\x0001.cbz")
+	uSeriesA1 := mustSeriesIDByCID(t, store, union.ID, "WorkT")
+
+	// User reads union book then explicitly resets progress (creating tombstones on union & physical book).
+	p5 := 5
+	notDone := false
+	res, err := store.UpdateBookReadProgressWithResult(ctx, Book{ID: uBookA1, SeriesID: uSeriesA1}, &notDone, &p5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteBookReadProgress(ctx, uBookA1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Disable and re-enable member phys-tomb-a (deleting & recreating the union book via full refresh).
+	disabled, enabled := false, true
+	if _, _, err := store.UpdatePhysicalLibrary(ctx, "phys-tomb-a", nil, &disabled, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.UpdatePhysicalLibrary(ctx, "phys-tomb-a", nil, &enabled, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	uBookA2 := mustBookIDByFileID(t, store, union.ID, "WorkT\x0001.cbz")
+	uSeriesA2 := mustSeriesIDByCID(t, store, union.ID, "WorkT")
+
+	// Late stale replay older than the tombstone MUST be rejected and never resurrect deleted progress.
+	staleCtx := WithBookProgressClientUpdatedAt(ctx, res.UpdatedAt.Add(-5*time.Second))
+	if err := store.UpdateBookReadProgress(staleCtx, Book{ID: uBookA2, SeriesID: uSeriesA2}, &notDone, &p5); !errors.Is(err, ErrStaleBookProgressWrite) {
+		t.Fatalf("stale replay after member disable/re-enable err=%v, want ErrStaleBookProgressWrite", err)
+	}
+	if p, ok, err := store.BookReadProgress(ctx, uBookA2); err != nil || ok {
+		t.Fatalf("stale replay resurrected tombstoned progress: ok=%v p=%+v err=%v", ok, p, err)
+	}
+
+	// Also verify scoped RefreshUnionSeriesKeys inherits physical tombstones identically.
+	r1aExec(t, store, `INSERT INTO book_read_progress_tombstones(user_id,book_id,series_id,deleted_at)
+VALUES('admin','b_tb','s_tb','2026-03-10T00:00:00Z')`)
+	if _, err := store.RefreshUnionSeriesKeys(ctx, union.ID, []string{"WorkScoped"}); err != nil {
+		t.Fatalf("RefreshUnionSeriesKeys: %v", err)
+	}
+	uBookB := mustBookIDByFileID(t, store, union.ID, "WorkScoped\x0001.cbz")
+	uSeriesB := mustSeriesIDByCID(t, store, union.ID, "WorkScoped")
+	staleScopedCtx := WithBookProgressClientUpdatedAt(ctx, time.Date(2026, 3, 9, 0, 0, 0, 0, time.UTC))
+	if err := store.UpdateBookReadProgress(staleScopedCtx, Book{ID: uBookB, SeriesID: uSeriesB}, &notDone, &p5); !errors.Is(err, ErrStaleBookProgressWrite) {
+		t.Fatalf("stale replay after RefreshUnionSeriesKeys tombstone inherit err=%v, want ErrStaleBookProgressWrite", err)
+	}
+
+	// Verify EXPLAIN QUERY PLAN for full tombstone-inherit query uses idx_union_book_sources_src without scanning books/union_book_sources.
+	plan := explainR1A(t, store, `
+SELECT st.user_id, ub.id, ub.series_id, st.deleted_at
+FROM book_read_progress_tombstones st
+CROSS JOIN union_book_sources ubs ON ubs.source_book_id=st.book_id
+CROSS JOIN books ub ON ub.id=ubs.union_book_id AND ub.library_id=?
+LEFT JOIN book_read_progress up ON up.user_id=st.user_id AND up.book_id=ub.id
+LEFT JOIN book_read_progress_tombstones ut ON ut.user_id=st.user_id AND ut.book_id=ub.id
+WHERE (up.book_id IS NULL OR rtrim(st.deleted_at,'Z') >= rtrim(up.updated_at,'Z'))
+  AND (ut.book_id IS NULL OR rtrim(st.deleted_at,'Z') > rtrim(ut.deleted_at,'Z'))
+ORDER BY st.user_id ASC, ub.id ASC, rtrim(st.deleted_at,'Z') DESC`, union.ID)
+	if !strings.Contains(plan, "idx_union_book_sources_src") || strings.Contains(plan, "SCAN books") || strings.Contains(plan, "SCAN union_book_sources") || strings.Contains(plan, "AUTOMATIC") {
+		t.Fatalf("unexpected query plan for tombstone inheritance:\n%s", plan)
 	}
 }

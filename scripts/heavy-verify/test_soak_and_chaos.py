@@ -139,6 +139,45 @@ class SoakAndChaosUnitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sc.parse_blockdev_sectors("not-a-number")
 
+    def test_summarize_latencies_p99_and_slow_disk_reader_gate(self) -> None:
+        empty = sc.summarize_latencies([])
+        self.assertEqual(empty["p99Ms"], 0.0)
+        self.assertEqual(empty["p99_ms"], 0.0)
+
+        samples = [float(i) for i in range(1, 101)]
+        summary = sc.summarize_latencies(samples)
+        self.assertEqual(summary["count"], 100)
+        self.assertEqual(summary["p50Ms"], 50.5)
+        self.assertEqual(summary["p95Ms"], 95.05)
+        self.assertEqual(summary["p99Ms"], 99.01)
+        self.assertEqual(summary["p99_ms"], 99.01)
+
+        soak_ok = {"metrics": {"buckets": {"reader_image": {"count": 100, "p99Ms": 79.5, "p99_ms": 79.5}}}}
+        gate_ok, fail_ok = sc.evaluate_reader_p99_gate(soak_ok, {"mode": "dm-delay"})
+        self.assertTrue(gate_ok["passed"])
+        self.assertTrue(gate_ok["enforced"])
+        self.assertEqual(gate_ok["limitMs"], 80.0)
+        self.assertEqual(fail_ok, [])
+
+        soak_slow = {"metrics": {"buckets": {"reader_image": {"count": 100, "p99Ms": 80.5, "p99_ms": 80.5}}}}
+        gate_fail, fail_dm = sc.evaluate_reader_p99_gate(soak_slow, {"mode": "dm-delay"})
+        self.assertFalse(gate_fail["passed"])
+        self.assertTrue(gate_fail["enforced"])
+        self.assertEqual(fail_dm, ["reader_image_p99_exceeded:80.5>80.0"])
+
+        # Advisory in direct-fs unless enforce_on_direct_fs=True.
+        gate_adv, fail_adv = sc.evaluate_reader_p99_gate(soak_slow, {"mode": "direct-fs"})
+        self.assertTrue(gate_adv["passed"])
+        self.assertFalse(gate_adv["enforced"])
+        self.assertEqual(fail_adv, [])
+
+        gate_strict, fail_strict = sc.evaluate_reader_p99_gate(
+            soak_slow, {"mode": "direct-fs"}, enforce_on_direct_fs=True
+        )
+        self.assertFalse(gate_strict["passed"])
+        self.assertTrue(gate_strict["enforced"])
+        self.assertEqual(fail_strict, ["reader_image_p99_exceeded:80.5>80.0"])
+
     def test_audit_sqlite_passes_exact_rollup(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-audit-ok-") as tmp:
             db = Path(tmp) / "test.db"
@@ -426,6 +465,15 @@ class SoakAndChaosSmokeE2ETest(unittest.TestCase):
             self.assertTrue(report["passed"])
             self.assertTrue(report["browseZeroUnpack"]["passed"])
             self.assertEqual(report["soak"]["metrics"]["totalUnexpected5xx"], 0)
+            self.assertIn("readerP99Gate", report)
+            self.assertIn("p99_ms", report["readerP99Gate"])
+            for bucket in report["soak"]["metrics"]["buckets"].values():
+                self.assertIn("p99Ms", bucket)
+                self.assertIn("p99_ms", bucket)
+                self.assertEqual(bucket["p99Ms"], bucket["p99_ms"])
+                self.assertGreaterEqual(bucket["p99_ms"], bucket["p95Ms"])
+                self.assertLessEqual(bucket["p99_ms"], bucket["maxMs"])
+            self.assertIn("P99 (ms)", report_md.read_text(encoding="utf-8"))
             self.assertEqual(report["soak"]["webdavStats"]["fullGetViolations"], 0)
             self.assertGreater(report["chaos"]["stormCounts"]["progressWrites"], 0)
             self.assertGreater(report["chaos"]["stormCounts"]["ingestNotifies"], 0)

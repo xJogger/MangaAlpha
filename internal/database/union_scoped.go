@@ -1598,12 +1598,77 @@ ORDER BY ub.id ASC, rtrim(sp.updated_at,'Z') DESC, ubs.priority ASC`, len(chunk)
 	return chosen, nil
 }
 
+func queryScopedUnionReadProgressTombstones(ctx context.Context, q catalogQuerier, bookIDs []string) ([]unionProgressTombstoneRow, error) {
+	if len(bookIDs) == 0 {
+		return nil, nil
+	}
+	users, err := distinctProgressUserIDs(ctx, q, "book_read_progress_tombstones")
+	if err != nil || len(users) == 0 {
+		return nil, err
+	}
+	var chosen []unionProgressTombstoneRow
+	seen := make(map[string]bool)
+	for _, uid := range users {
+		for _, chunk := range chunkStrings(bookIDs, sqlInChunkSize) {
+			args := make([]any, 0, 1+len(chunk))
+			args = append(args, uid)
+			for _, bid := range chunk {
+				args = append(args, bid)
+			}
+			if err := func() error {
+				rows, err := q.QueryContext(ctx, ExpandInPlaceholders(`
+SELECT st.user_id, ub.id, ub.series_id, st.deleted_at
+FROM books ub
+JOIN union_book_sources ubs ON ubs.union_book_id=ub.id
+JOIN book_read_progress_tombstones st ON st.user_id=? AND st.book_id=ubs.source_book_id
+LEFT JOIN book_read_progress up ON up.user_id=st.user_id AND up.book_id=ub.id
+LEFT JOIN book_read_progress_tombstones ut ON ut.user_id=st.user_id AND ut.book_id=ub.id
+WHERE ub.id IN (?...)
+  AND (up.book_id IS NULL OR rtrim(st.deleted_at,'Z') >= rtrim(up.updated_at,'Z'))
+  AND (ut.book_id IS NULL OR rtrim(st.deleted_at,'Z') > rtrim(ut.deleted_at,'Z'))
+ORDER BY ub.id ASC, rtrim(st.deleted_at,'Z') DESC`, len(chunk)), args...)
+				if err != nil {
+					return err
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var r unionProgressTombstoneRow
+					if err := rows.Scan(&r.userID, &r.bookID, &r.seriesID, &r.deletedAt); err != nil {
+						return err
+					}
+					key := r.userID + "\x00" + r.bookID
+					if !seen[key] {
+						seen[key] = true
+						chosen = append(chosen, r)
+					}
+				}
+				return rows.Err()
+			}(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return chosen, nil
+}
+
 func inheritUnionProgressScopedTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	bookIDs []string,
 	enableBulk func() error,
 ) (int, int, error) {
+	tombChosen, err := queryScopedUnionReadProgressTombstones(ctx, tx, bookIDs)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(tombChosen) > 0 {
+		if err := enableBulk(); err != nil {
+			return 0, 0, err
+		}
+		if err := writeUnionProgressTombstonesTx(ctx, tx, tombChosen); err != nil {
+			return 0, 0, err
+		}
+	}
 	chosen, err := queryScopedUnionReadProgress(ctx, tx, bookIDs)
 	if err != nil {
 		return 0, 0, err
@@ -1625,7 +1690,7 @@ func inheritUnionProgressScopedTx(
 			return 0, 0, err
 		}
 	}
-	return len(chosen), len(pageChosen), nil
+	return len(chosen) + len(tombChosen), len(pageChosen), nil
 }
 
 // Phase 7 (PK-driven): sync zip_indexes strictly via ub.id IN (...) on target and
