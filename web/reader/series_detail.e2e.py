@@ -578,6 +578,7 @@ def verify(context, origin, root, sid, bid, browser_name="chromium"):
 
     verify_bookshelf_filters_context_menu_and_modals(context, origin, root, page, sid)
     verify_narrow_mobile_dual_theme_layout(page, sid)
+    verify_spa_route_event_listener_zero_slope(context, origin, sid, browser_name=browser_name)
     assert not errors, errors
 
     headers = {"Origin": origin, "X-FK115-UI": "1"}
@@ -618,6 +619,121 @@ def verify(context, origin, root, sid, bid, browser_name="chromium"):
     print("PASS A second account in the same browser could not reuse the first account's fresh cover")
 
     verify_retired_eink_guide(context, origin)
+
+
+def verify_spa_route_event_listener_zero_slope(context, origin, sid, browser_name="chromium"):
+    """15-round SPA route round-trip CDP JSEventListeners zero-slope leak probe (Chromium only)."""
+    if browser_name != "chromium":
+        print(
+            f"SKIP (chromium-only CDP probe: 15-round SPA JSEventListeners zero-slope check on {browser_name})"
+        )
+        return
+
+    spa_page = context.new_page()
+    spa_errors = []
+    spa_page.on("pageerror", lambda err: spa_errors.append(str(err)))
+    cdp = context.new_cdp_session(spa_page)
+    cdp.send("Performance.enable")
+    has_heap_gc = False
+    try:
+        cdp.send("HeapProfiler.enable")
+        has_heap_gc = True
+    except Exception:
+        has_heap_gc = False
+
+    def settle_and_measure_listeners():
+        spa_page.wait_for_load_state("networkidle")
+        spa_page.evaluate(
+            "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        )
+        if has_heap_gc:
+            try:
+                cdp.send("HeapProfiler.collectGarbage")
+            except Exception:
+                pass
+            spa_page.evaluate("() => new Promise(r => requestAnimationFrame(r))")
+            try:
+                cdp.send("HeapProfiler.collectGarbage")
+            except Exception:
+                pass
+        metrics = cdp.send("Performance.getMetrics").get("metrics", [])
+        by_name = {item["name"]: item["value"] for item in metrics}
+        assert "JSEventListeners" in by_name, f"missing JSEventListeners in CDP metrics: {by_name}"
+        return int(by_name["JSEventListeners"])
+
+    try:
+        spa_page.goto(origin)
+        expect(spa_page.locator("#home-updated")).to_be_visible()
+        spa_page.wait_for_load_state("networkidle")
+
+        counts = {}
+        for round_idx in range(1, 16):
+            # 1. / -> /libraries
+            spa_page.locator('.topnav a[href="/libraries"][data-nav]').click()
+            expect(spa_page.locator(f'#library-cards a[href="/series/{sid}"]')).to_be_visible()
+            spa_page.wait_for_load_state("networkidle")
+
+            # 2. /libraries -> /series/:id
+            spa_page.locator(f'#library-cards a[href="/series/{sid}"]').first.click()
+            expect(spa_page.locator("#series-actions")).to_be_visible()
+            expect(spa_page.locator('#series-books-body a[href^="/book/"]').first).to_be_visible()
+            spa_page.wait_for_load_state("networkidle")
+
+            # 3. /series/:id -> single-book detail -> open & close Modal
+            spa_page.locator('#series-books-body a[href^="/book/"]').first.click()
+            expect(spa_page.locator("#bk-manage-cover")).to_be_visible()
+            spa_page.wait_for_load_state("networkidle")
+            spa_page.locator("#bk-manage-cover").click()
+            expect(spa_page.locator("#modal-backdrop")).to_be_visible()
+            spa_page.keyboard.press("Escape")
+            expect(spa_page.locator("#modal-backdrop")).to_have_count(0)
+
+            # 4. /book/:id -> /admin + switch Tab
+            spa_page.locator('.topnav a[href="/admin"][data-nav]').click()
+            expect(spa_page.locator(".admin-tabs")).to_be_visible()
+            spa_page.wait_for_load_state("networkidle")
+            tab_btn = spa_page.locator(
+                'button[data-admin-tab="libraries"]'
+                if round_idx % 2 == 1
+                else 'button[data-admin-tab="users"]'
+            )
+            tab_btn.click()
+            expect(spa_page.locator("#admin-tab-body")).to_be_visible()
+            spa_page.wait_for_load_state("networkidle")
+
+            # 5. /admin -> /account
+            spa_page.locator('.topbar-actions a.user-pill[href="/account"]').click()
+            expect(spa_page.locator("#page-content")).to_be_visible()
+            spa_page.wait_for_load_state("networkidle")
+
+            # 6. /account -> /
+            spa_page.locator('.topnav a[href="/"][data-nav]').click()
+            expect(spa_page.locator("#home-updated")).to_be_visible()
+            counts[round_idx] = settle_and_measure_listeners()
+
+        summary_points = {r: counts[r] for r in (3, 6, 9, 12, 15)}
+        delta = counts[15] - counts[3]
+        print(
+            f"CDP SPA JSEventListeners curve (rounds 1..15): "
+            f"r3={summary_points[3]} r6={summary_points[6]} r9={summary_points[9]} "
+            f"r12={summary_points[12]} r15={summary_points[15]} delta(r15-r3)={delta} "
+            f"all={[counts[i] for i in range(1, 16)]}"
+        )
+        assert not spa_errors, f"unexpected SPA pageerrors during 15-round probe: {spa_errors}"
+        assert delta <= 0, (
+            f"SPA JSEventListeners leaked across 12 post-warmup rounds: "
+            f"round_3={counts[3]}, round_15={counts[15]}, delta={delta}, curve={counts}"
+        )
+        print(
+            f"PASS 15-round SPA route round-trip CDP JSEventListeners zero-slope verified "
+            f"(r3={counts[3]}, r15={counts[15]}, delta={delta})"
+        )
+    finally:
+        try:
+            cdp.detach()
+        except Exception:
+            pass
+        spa_page.close()
 
 
 def verify_retired_eink_guide(context, origin):

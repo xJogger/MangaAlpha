@@ -9,6 +9,177 @@
 import type { BubbleCandidate, BubbleKind, BubbleReadingDirection } from './BubbleDetectorTypes.ts';
 import { MABM_INPUT_SIZE } from './BubbleDetectorTypes.ts';
 
+declare global {
+    interface MangaAlphaReaderDiagSnapshot {
+        readonly activeTextures: number;
+        readonly activeFramebuffers: number;
+        readonly unclosedImageBitmaps: number;
+        readonly pinnedBlobUrls: number;
+        readonly cachedBlobUrls: number;
+        readonly wasmMemoryBytes: number;
+    }
+
+    interface MangaAlphaReaderDiag extends MangaAlphaReaderDiagSnapshot {
+        (): MangaAlphaReaderDiagSnapshot;
+        readonly snapshot: () => MangaAlphaReaderDiagSnapshot;
+    }
+
+    interface Window {
+        __MA_READER_DIAG__?: MangaAlphaReaderDiag;
+    }
+}
+
+interface ReaderDiagProviders {
+    activeTextures: () => number;
+    activeFramebuffers: () => number;
+    unclosedImageBitmaps: () => number;
+    cachedBlobUrls: () => number;
+    wasmMemoryBytes: () => number;
+    pinnedBlobCollectors: Set<() => Iterable<string>>;
+}
+
+const READER_DIAG_PROVIDERS_SYM = Symbol.for('mangaalpha.readerDiagProviders');
+const WASM_DIAG_CHANNEL_NAME = '__ma_reader_wasm_diag__';
+
+function isBrowserWindowScope(): boolean {
+    return typeof window !== 'undefined' && typeof document !== 'undefined';
+}
+
+function isDedicatedWorkerScope(): boolean {
+    if (typeof window !== 'undefined') return false;
+    const scope = globalThis as { WorkerGlobalScope?: unknown };
+    return typeof scope.WorkerGlobalScope === 'function';
+}
+
+function ensureReaderDiagProviders(): ReaderDiagProviders | null {
+    if (!isBrowserWindowScope()) return null;
+    const existing = window.__MA_READER_DIAG__ as
+        | (MangaAlphaReaderDiag & { [READER_DIAG_PROVIDERS_SYM]?: ReaderDiagProviders })
+        | undefined;
+    if (existing && existing[READER_DIAG_PROVIDERS_SYM]) {
+        return existing[READER_DIAG_PROVIDERS_SYM]!;
+    }
+    const providers: ReaderDiagProviders = {
+        activeTextures: () => 0,
+        activeFramebuffers: () => 0,
+        unclosedImageBitmaps: () => 0,
+        cachedBlobUrls: () => 0,
+        wasmMemoryBytes: () => 0,
+        pinnedBlobCollectors: new Set(),
+    };
+    const computePinnedBlobUrls = (): number => {
+        const urls = new Set<string>();
+        for (const collect of providers.pinnedBlobCollectors) {
+            try {
+                for (const url of collect()) {
+                    if (url) urls.add(url);
+                }
+            } catch {
+                // Ignore isolated collector errors.
+            }
+        }
+        return urls.size;
+    };
+    const buildSnapshot = (): MangaAlphaReaderDiagSnapshot => ({
+        activeTextures: providers.activeTextures(),
+        activeFramebuffers: providers.activeFramebuffers(),
+        unclosedImageBitmaps: providers.unclosedImageBitmaps(),
+        pinnedBlobUrls: computePinnedBlobUrls(),
+        cachedBlobUrls: providers.cachedBlobUrls(),
+        wasmMemoryBytes: providers.wasmMemoryBytes(),
+    });
+    const diag = function readMangaAlphaReaderDiag(): MangaAlphaReaderDiagSnapshot {
+        return buildSnapshot();
+    } as unknown as MangaAlphaReaderDiag & { [READER_DIAG_PROVIDERS_SYM]?: ReaderDiagProviders };
+    Object.defineProperties(diag, {
+        activeTextures: { enumerable: true, get: () => providers.activeTextures() },
+        activeFramebuffers: { enumerable: true, get: () => providers.activeFramebuffers() },
+        unclosedImageBitmaps: { enumerable: true, get: () => providers.unclosedImageBitmaps() },
+        pinnedBlobUrls: { enumerable: true, get: computePinnedBlobUrls },
+        cachedBlobUrls: { enumerable: true, get: () => providers.cachedBlobUrls() },
+        wasmMemoryBytes: { enumerable: true, get: () => providers.wasmMemoryBytes() },
+        snapshot: { enumerable: true, value: buildSnapshot },
+        [READER_DIAG_PROVIDERS_SYM]: { enumerable: false, value: providers },
+    });
+    window.__MA_READER_DIAG__ = diag;
+    return providers;
+}
+
+const mainThreadWasmRefs = new Set<WeakRef<BubbleCoreWasm>>();
+let fallbackMainWasmBytes = 0;
+let latestWorkerWasmBytes = 0;
+let workerDiagChannel: BroadcastChannel | null = null;
+let mainDiagChannelSubscribed = false;
+
+function ensureMainWasmDiagSubscription(): void {
+    if (mainDiagChannelSubscribed || !isBrowserWindowScope()) return;
+    mainDiagChannelSubscribed = true;
+    if (typeof BroadcastChannel !== 'function') return;
+    try {
+        const channel = new BroadcastChannel(WASM_DIAG_CHANNEL_NAME);
+        (channel as unknown as { unref?: () => void }).unref?.();
+        channel.onmessage = (event: MessageEvent<{ type?: string; bytes?: unknown }>) => {
+            const payload = event.data;
+            if (
+                payload &&
+                payload.type === 'wasm-mem' &&
+                typeof payload.bytes === 'number' &&
+                Number.isFinite(payload.bytes) &&
+                payload.bytes >= 0
+            ) {
+                latestWorkerWasmBytes = payload.bytes;
+            }
+        };
+    } catch {
+        // Ignore BroadcastChannel restriction errors in opaque contexts.
+    }
+}
+
+function publishWorkerWasmMemoryBytes(bytes: number): void {
+    if (!isDedicatedWorkerScope() || typeof BroadcastChannel !== 'function') return;
+    try {
+        if (!workerDiagChannel) {
+            workerDiagChannel = new BroadcastChannel(WASM_DIAG_CHANNEL_NAME);
+            (workerDiagChannel as unknown as { unref?: () => void }).unref?.();
+        }
+        workerDiagChannel.postMessage({ type: 'wasm-mem', bytes });
+    } catch {
+        // Ignore BroadcastChannel transport failures inside workers.
+    }
+}
+
+function readTrackedWasmMemoryBytes(): number {
+    let mainBytes = 0;
+    if (typeof WeakRef === 'function') {
+        for (const ref of Array.from(mainThreadWasmRefs)) {
+            const inst = ref.deref();
+            if (!inst) {
+                mainThreadWasmRefs.delete(ref);
+            } else {
+                mainBytes += inst.memoryBytes();
+            }
+        }
+    } else {
+        mainBytes = fallbackMainWasmBytes;
+    }
+    return mainBytes + latestWorkerWasmBytes;
+}
+
+function registerBubbleCoreWasmForDiag(instance: BubbleCoreWasm): void {
+    if (isBrowserWindowScope()) {
+        ensureMainWasmDiagSubscription();
+        if (typeof WeakRef === 'function') {
+            mainThreadWasmRefs.add(new WeakRef(instance));
+        } else {
+            fallbackMainWasmBytes = instance.memoryBytes();
+        }
+        const providers = ensureReaderDiagProviders();
+        if (providers) {
+            providers.wasmMemoryBytes = readTrackedWasmMemoryBytes;
+        }
+    }
+}
+
 /**
  * Zero-dependency WebAssembly SIMD128 bridge to MangaAlpha's single-source C++17
  * speech-bubble detector & BubbleMicroUNet v2/v3/v4 core (`bubble_core.wasm`).
@@ -516,9 +687,29 @@ function assertWasmExports(raw: WebAssembly.Exports): BubbleWasmExports {
 
 export class BubbleCoreWasm {
     private readonly exports: BubbleWasmExports;
+    private lastReportedMemoryBytes = -1;
 
     constructor(instance: WebAssembly.Instance) {
         this.exports = assertWasmExports(instance.exports);
+        registerBubbleCoreWasmForDiag(this);
+        this.reportMemoryBytes();
+    }
+
+    public memoryBytes(): number {
+        return this.exports.memory.buffer.byteLength;
+    }
+
+    private reportMemoryBytes(): void {
+        const bytes = this.exports.memory.buffer.byteLength;
+        if (bytes === this.lastReportedMemoryBytes) return;
+        this.lastReportedMemoryBytes = bytes;
+        if (isBrowserWindowScope()) {
+            if (typeof WeakRef !== 'function') {
+                fallbackMainWasmBytes = bytes;
+            }
+            return;
+        }
+        publishWorkerWasmMemoryBytes(bytes);
     }
 
     public abiVersion(): number {
@@ -589,6 +780,7 @@ export class BubbleCoreWasm {
                     this.exports.ma_wasm_free(ptr);
                 }
             }
+            this.reportMemoryBytes();
         }
     }
 
@@ -666,10 +858,12 @@ export class BubbleCoreWasm {
 
     public freeModel(): void {
         this.exports.ma_unet_model_free();
+        this.reportMemoryBytes();
     }
 
     public freeArena(): void {
         this.exports.ma_unet_arena_free();
+        this.reportMemoryBytes();
     }
 
     public detectBubblesRgba(
@@ -1494,4 +1688,12 @@ export async function loadBubbleCoreWasmFromUrl(wasmUrl: string): Promise<Bubble
         cache: 'default',
     });
     return instantiateBubbleCoreWasmFromResponse(response);
+}
+
+if (isBrowserWindowScope()) {
+    ensureMainWasmDiagSubscription();
+    const diagProviders = ensureReaderDiagProviders();
+    if (diagProviders) {
+        diagProviders.wasmMemoryBytes = readTrackedWasmMemoryBytes;
+    }
 }

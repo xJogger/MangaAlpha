@@ -199,4 +199,166 @@ class RetainedBitmapTest {
             pool.shutdownNow()
         }
     }
+
+    @Test
+    fun fiftyRoundRotationAndInterruptedAsyncDecodeDrainsAllLeasesAndRecycles() {
+        val rounds = 50
+        val workersPerBitmap = 3
+        val pool = Executors.newFixedThreadPool(workersPerBitmap * 3 + 2)
+        val failure = AtomicReference<Throwable?>(null)
+        val totalInterruptedReads = AtomicInteger(0)
+
+        data class TrackedSlot(
+            val label: String,
+            val retained: RetainedBitmap,
+            val bitmap: Bitmap,
+            val recycleCount: AtomicInteger,
+        )
+
+        val tracked = ArrayList<TrackedSlot>(rounds * 3)
+        var activeFreeLoupeCache: TrackedSlot? = null
+
+        try {
+            repeat(rounds) { round ->
+                val spatialBmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888).apply {
+                    eraseColor(Color.rgb((round * 5) % 256, 90, 180))
+                }
+                val bubbleBmp = Bitmap.createBitmap(12, 12, Bitmap.Config.ARGB_8888).apply {
+                    eraseColor(Color.rgb(200, (round * 7) % 256, 64))
+                }
+                val loupeBmp = Bitmap.createBitmap(16, 20, Bitmap.Config.ARGB_8888).apply {
+                    eraseColor(Color.rgb(64, 140, (round * 9) % 256))
+                }
+
+                val spatialRecycles = AtomicInteger(0)
+                val bubbleRecycles = AtomicInteger(0)
+                val loupeRecycles = AtomicInteger(0)
+
+                val spatialSlot = TrackedSlot(
+                    label = "round-$round-spatialBase",
+                    retained = RetainedBitmap(spatialBmp) {
+                        spatialRecycles.incrementAndGet()
+                        it.recycle()
+                    },
+                    bitmap = spatialBmp,
+                    recycleCount = spatialRecycles,
+                )
+                val bubbleSlot = TrackedSlot(
+                    label = "round-$round-fallbackBubble",
+                    retained = RetainedBitmap(bubbleBmp) {
+                        bubbleRecycles.incrementAndGet()
+                        it.recycle()
+                    },
+                    bitmap = bubbleBmp,
+                    recycleCount = bubbleRecycles,
+                )
+                val loupeSlot = TrackedSlot(
+                    label = "round-$round-freeLoupeHd",
+                    retained = RetainedBitmap(loupeBmp) {
+                        loupeRecycles.incrementAndGet()
+                        it.recycle()
+                    },
+                    bitmap = loupeBmp,
+                    recycleCount = loupeRecycles,
+                )
+                tracked.add(spatialSlot)
+                tracked.add(bubbleSlot)
+                tracked.add(loupeSlot)
+
+                // Simulate portrait <-> landscape rotation swapping the previous cached loupe bitmap.
+                activeFreeLoupeCache?.retained?.releaseOwner()
+                activeFreeLoupeCache = loupeSlot
+
+                val enteredLease = CountDownLatch(workersPerBitmap * 2)
+                val interruptGate = CountDownLatch(1)
+                val roundDone = CountDownLatch(workersPerBitmap * 3)
+
+                // Concurrent async bubble/magnifier readers interrupted mid-flight by rotation.
+                for (slot in listOf(spatialSlot, bubbleSlot)) {
+                    repeat(workersPerBitmap) {
+                        pool.execute {
+                            try {
+                                slot.retained.withBitmap { leased ->
+                                    if (leased.isRecycled) {
+                                        throw AssertionError("Observed recycled bitmap in ${slot.label}")
+                                    }
+                                    leased.getPixel(0, 0)
+                                    enteredLease.countDown()
+                                    interruptGate.await(5, TimeUnit.SECONDS)
+                                    if (leased.isRecycled) {
+                                        throw AssertionError("Bitmap recycled before lease release in ${slot.label}")
+                                    }
+                                    totalInterruptedReads.incrementAndGet()
+                                }
+                            } catch (t: Throwable) {
+                                failure.compareAndSet(null, t)
+                            } finally {
+                                roundDone.countDown()
+                            }
+                        }
+                    }
+                }
+
+                // Concurrent free-loupe async pan readers racing with slot replacement & onDestroy.
+                repeat(workersPerBitmap) {
+                    pool.execute {
+                        try {
+                            interruptGate.await(5, TimeUnit.SECONDS)
+                            loupeSlot.retained.withBitmap { leased ->
+                                if (leased.isRecycled) {
+                                    throw AssertionError("Observed recycled bitmap in ${loupeSlot.label}")
+                                }
+                                leased.getPixel(4, 4)
+                            }
+                        } catch (t: Throwable) {
+                            failure.compareAndSet(null, t)
+                        } finally {
+                            roundDone.countDown()
+                        }
+                    }
+                }
+
+                assertTrue("Round $round workers failed to enter lease", enteredLease.await(5, TimeUnit.SECONDS))
+                assertTrue(spatialSlot.retained.activeLeaseCount > 0)
+                assertTrue(bubbleSlot.retained.activeLeaseCount > 0)
+
+                // Rotation triggers owner release while async decodes still hold leases -> must defer recycle.
+                spatialSlot.retained.releaseOwner()
+                bubbleSlot.retained.releaseOwner()
+                assertFalse("Spatial bitmap recycled while lease active in round $round", spatialBmp.isRecycled)
+                assertFalse("Bubble bitmap recycled while lease active in round $round", bubbleBmp.isRecycled)
+
+                // Interrupt / cancel in-flight async tasks so their finally blocks release leases.
+                interruptGate.countDown()
+                assertTrue("Round $round async workers timed out", roundDone.await(10, TimeUnit.SECONDS))
+                failure.get()?.let { throw AssertionError("Failure in round $round", it) }
+
+                assertEquals(0, spatialSlot.retained.activeLeaseCount)
+                assertTrue(spatialSlot.retained.isOwnerReleased)
+                assertTrue(spatialBmp.isRecycled)
+                assertEquals(1, spatialSlot.recycleCount.get())
+
+                assertEquals(0, bubbleSlot.retained.activeLeaseCount)
+                assertTrue(bubbleSlot.retained.isOwnerReleased)
+                assertTrue(bubbleBmp.isRecycled)
+                assertEquals(1, bubbleSlot.recycleCount.get())
+            }
+
+            // Final onDestroy tears down the last surviving free-loupe HD bitmap.
+            activeFreeLoupeCache?.retained?.releaseOwner()
+            activeFreeLoupeCache = null
+
+            assertEquals(rounds * 3, tracked.size)
+            assertTrue("Expected interrupted async decode leases to execute", totalInterruptedReads.get() >= rounds * workersPerBitmap * 2)
+            for (slot in tracked) {
+                assertEquals("${slot.label}: activeLeaseCount must be 0", 0, slot.retained.activeLeaseCount)
+                assertTrue("${slot.label}: isOwnerReleased must be true", slot.retained.isOwnerReleased)
+                assertTrue("${slot.label}: underlying Bitmap must be recycled", slot.bitmap.isRecycled)
+                assertEquals("${slot.label}: recycle must run exactly once", 1, slot.recycleCount.get())
+                assertNull("${slot.label}: tryAcquireLease must return null after teardown", slot.retained.tryAcquireLease())
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
 }

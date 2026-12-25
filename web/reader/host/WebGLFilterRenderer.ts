@@ -15,6 +15,174 @@ import {
     resolveScaleAdaptiveSpatial,
 } from './ReaderFilterTypes.ts';
 
+declare global {
+    interface MangaAlphaReaderDiagSnapshot {
+        readonly activeTextures: number;
+        readonly activeFramebuffers: number;
+        readonly unclosedImageBitmaps: number;
+        readonly pinnedBlobUrls: number;
+        readonly cachedBlobUrls: number;
+        readonly wasmMemoryBytes: number;
+    }
+
+    interface MangaAlphaReaderDiag extends MangaAlphaReaderDiagSnapshot {
+        (): MangaAlphaReaderDiagSnapshot;
+        readonly snapshot: () => MangaAlphaReaderDiagSnapshot;
+    }
+
+    interface Window {
+        __MA_READER_DIAG__?: MangaAlphaReaderDiag;
+    }
+}
+
+interface ReaderDiagProviders {
+    activeTextures: () => number;
+    activeFramebuffers: () => number;
+    unclosedImageBitmaps: () => number;
+    cachedBlobUrls: () => number;
+    wasmMemoryBytes: () => number;
+    pinnedBlobCollectors: Set<() => Iterable<string>>;
+}
+
+const READER_DIAG_PROVIDERS_SYM = Symbol.for('mangaalpha.readerDiagProviders');
+const READER_DIAG_HOOKS_SYM = Symbol.for('mangaalpha.readerDiagBrowserHooks');
+
+function ensureReaderDiagProviders(): ReaderDiagProviders | null {
+    if (typeof window === 'undefined') return null;
+    const existing = window.__MA_READER_DIAG__ as
+        | (MangaAlphaReaderDiag & { [READER_DIAG_PROVIDERS_SYM]?: ReaderDiagProviders })
+        | undefined;
+    if (existing && existing[READER_DIAG_PROVIDERS_SYM]) {
+        return existing[READER_DIAG_PROVIDERS_SYM]!;
+    }
+    const providers: ReaderDiagProviders = {
+        activeTextures: () => 0,
+        activeFramebuffers: () => 0,
+        unclosedImageBitmaps: () => 0,
+        cachedBlobUrls: () => 0,
+        wasmMemoryBytes: () => 0,
+        pinnedBlobCollectors: new Set(),
+    };
+    const computePinnedBlobUrls = (): number => {
+        const urls = new Set<string>();
+        for (const collect of providers.pinnedBlobCollectors) {
+            try {
+                for (const url of collect()) {
+                    if (url) urls.add(url);
+                }
+            } catch {
+                // Ignore isolated collector errors.
+            }
+        }
+        return urls.size;
+    };
+    const buildSnapshot = (): MangaAlphaReaderDiagSnapshot => ({
+        activeTextures: providers.activeTextures(),
+        activeFramebuffers: providers.activeFramebuffers(),
+        unclosedImageBitmaps: providers.unclosedImageBitmaps(),
+        pinnedBlobUrls: computePinnedBlobUrls(),
+        cachedBlobUrls: providers.cachedBlobUrls(),
+        wasmMemoryBytes: providers.wasmMemoryBytes(),
+    });
+    const diag = function readMangaAlphaReaderDiag(): MangaAlphaReaderDiagSnapshot {
+        return buildSnapshot();
+    } as unknown as MangaAlphaReaderDiag & { [READER_DIAG_PROVIDERS_SYM]?: ReaderDiagProviders };
+    Object.defineProperties(diag, {
+        activeTextures: { enumerable: true, get: () => providers.activeTextures() },
+        activeFramebuffers: { enumerable: true, get: () => providers.activeFramebuffers() },
+        unclosedImageBitmaps: { enumerable: true, get: () => providers.unclosedImageBitmaps() },
+        pinnedBlobUrls: { enumerable: true, get: computePinnedBlobUrls },
+        cachedBlobUrls: { enumerable: true, get: () => providers.cachedBlobUrls() },
+        wasmMemoryBytes: { enumerable: true, get: () => providers.wasmMemoryBytes() },
+        snapshot: { enumerable: true, value: buildSnapshot },
+        [READER_DIAG_PROVIDERS_SYM]: { enumerable: false, value: providers },
+    });
+    window.__MA_READER_DIAG__ = diag;
+    return providers;
+}
+
+// Weak-referenced observers for browser-scoped ImageBitmap and baked filter blob URL lifetimes.
+const bakedFilterBlobs = new WeakSet<Blob>();
+const liveBakedBlobUrls = new Set<string>();
+const openImageBitmaps = new WeakSet<ImageBitmap>();
+let unclosedImageBitmapCount = 0;
+
+function installBrowserResourceObservers(): void {
+    if (typeof window === 'undefined') return;
+    const win = window as unknown as Record<symbol, unknown>;
+    if (win[READER_DIAG_HOOKS_SYM]) return;
+    win[READER_DIAG_HOOKS_SYM] = true;
+
+    try {
+        if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+            const origCreateObjectURL = URL.createObjectURL.bind(URL);
+            URL.createObjectURL = (obj: Blob | MediaSource): string => {
+                const url = origCreateObjectURL(obj);
+                if (typeof Blob !== 'undefined' && obj instanceof Blob && bakedFilterBlobs.has(obj)) {
+                    liveBakedBlobUrls.add(url);
+                }
+                return url;
+            };
+        }
+        if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+            const origRevokeObjectURL = URL.revokeObjectURL.bind(URL);
+            URL.revokeObjectURL = (url: string): void => {
+                if (typeof url === 'string') {
+                    liveBakedBlobUrls.delete(url);
+                }
+                origRevokeObjectURL(url);
+            };
+        }
+    } catch {
+        // Ignore frozen or non-writable URL globals.
+    }
+
+    try {
+        if (
+            typeof ImageBitmap !== 'undefined' &&
+            ImageBitmap.prototype &&
+            typeof ImageBitmap.prototype.close === 'function'
+        ) {
+            const origClose = ImageBitmap.prototype.close;
+            ImageBitmap.prototype.close = function closeTrackedImageBitmap(this: ImageBitmap): void {
+                if (openImageBitmaps.delete(this)) {
+                    unclosedImageBitmapCount = Math.max(0, unclosedImageBitmapCount - 1);
+                }
+                return origClose.call(this);
+            };
+        }
+        if (typeof window.createImageBitmap === 'function') {
+            const origCreateImageBitmap = window.createImageBitmap.bind(window);
+            window.createImageBitmap = ((...args: Parameters<typeof window.createImageBitmap>) =>
+                origCreateImageBitmap(...args).then((bmp) => {
+                    if (bmp && typeof bmp === 'object' && !openImageBitmaps.has(bmp)) {
+                        openImageBitmaps.add(bmp);
+                        unclosedImageBitmapCount += 1;
+                    }
+                    return bmp;
+                })) as typeof window.createImageBitmap;
+        }
+    } catch {
+        // Ignore frozen or non-writable ImageBitmap globals.
+    }
+}
+
+function collectMountedPageBlobUrls(): string[] {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+        return [];
+    }
+    const urls: string[] = [];
+    const nodes = document.querySelectorAll<HTMLImageElement>('img[data-reader-page-image="true"]');
+    for (let i = 0; i < nodes.length; i += 1) {
+        const img = nodes[i];
+        const src = img.currentSrc || img.getAttribute('src') || img.src || '';
+        if (src.startsWith('blob:')) {
+            urls.push(src);
+        }
+    }
+    return urls;
+}
+
 export type FilterRendererKind = 'webgl2' | 'canvas2d';
 
 export interface MangaFilterRenderRequest {
@@ -133,12 +301,20 @@ function canvasToBlob(canvas: AnyCanvas, type: string, quality?: number): Promis
 async function encodeCanvas(canvas: AnyCanvas): Promise<Blob> {
     try {
         const blob = await canvasToBlob(canvas, 'image/webp', 0.96);
-        if (blob && blob.size > 0 && blob.type !== 'image/png') return blob;
-        if (blob && blob.size > 0) return blob;
+        if (blob && blob.size > 0 && blob.type !== 'image/png') {
+            bakedFilterBlobs.add(blob);
+            return blob;
+        }
+        if (blob && blob.size > 0) {
+            bakedFilterBlobs.add(blob);
+            return blob;
+        }
     } catch {
         // Fall through to PNG.
     }
-    return canvasToBlob(canvas, 'image/png');
+    const pngBlob = await canvasToBlob(canvas, 'image/png');
+    if (pngBlob) bakedFilterBlobs.add(pngBlob);
+    return pngBlob;
 }
 
 function hexToRgb(hex: string): [number, number, number] {
@@ -586,6 +762,68 @@ class WebGLFilterRendererImpl {
     private queue: Task<MangaFilterRenderResult>[] = [];
     private running = false;
     private sequence = 0;
+    private activeTextureCount = 0;
+    private activeFramebufferCount = 0;
+    private liveTextures = new WeakSet<WebGLTexture>();
+    private liveFramebuffers = new WeakSet<WebGLFramebuffer>();
+
+    public getActiveTextureCount(): number {
+        return this.activeTextureCount;
+    }
+
+    public getActiveFramebufferCount(): number {
+        return this.activeFramebufferCount;
+    }
+
+    private createTrackedTexture(gl: WebGL2RenderingContext): WebGLTexture | null {
+        const texture = gl.createTexture();
+        if (texture && !this.liveTextures.has(texture)) {
+            this.liveTextures.add(texture);
+            this.activeTextureCount += 1;
+        }
+        return texture;
+    }
+
+    private deleteTrackedTexture(gl: WebGL2RenderingContext, texture: WebGLTexture | null): void {
+        if (!texture) return;
+        try {
+            gl.deleteTexture(texture);
+        } finally {
+            if (this.liveTextures.delete(texture)) {
+                this.activeTextureCount = Math.max(0, this.activeTextureCount - 1);
+            }
+        }
+    }
+
+    private createTrackedFramebuffer(gl: WebGL2RenderingContext): WebGLFramebuffer | null {
+        const framebuffer = gl.createFramebuffer();
+        if (framebuffer && !this.liveFramebuffers.has(framebuffer)) {
+            this.liveFramebuffers.add(framebuffer);
+            this.activeFramebufferCount += 1;
+        }
+        return framebuffer;
+    }
+
+    private deleteTrackedFramebuffer(
+        gl: WebGL2RenderingContext,
+        framebuffer: WebGLFramebuffer | null,
+    ): void {
+        if (!framebuffer) return;
+        try {
+            gl.deleteFramebuffer(framebuffer);
+        } finally {
+            if (this.liveFramebuffers.delete(framebuffer)) {
+                this.activeFramebufferCount = Math.max(0, this.activeFramebufferCount - 1);
+            }
+        }
+    }
+
+    private resetTrackedGLResources(): void {
+        this.activeTextureCount = 0;
+        this.activeFramebufferCount = 0;
+        this.liveTextures = new WeakSet<WebGLTexture>();
+        this.liveFramebuffers = new WeakSet<WebGLFramebuffer>();
+    }
 
     public render(request: MangaFilterRenderRequest): Promise<MangaFilterRenderResult> {
         const signal = request.signal;
@@ -751,6 +989,7 @@ class WebGLFilterRendererImpl {
         eventTarget.removeEventListener?.('webglcontextlost', this.handleContextLost as EventListener, false);
         eventTarget.removeEventListener?.('webglcontextrestored', this.handleContextRestored, false);
         releaseCanvas(canvas);
+        this.resetTrackedGLResources();
     }
 
     private handleContextLost = (event: Event): void => {
@@ -758,6 +997,7 @@ class WebGLFilterRendererImpl {
         this.contextLost = true;
         this.programs.clear();
         this.quadBuffer = null;
+        this.resetTrackedGLResources();
     };
 
     private handleContextRestored = (): void => {
@@ -900,11 +1140,11 @@ class WebGLFilterRendererImpl {
     }
 
     private createTarget(gl: WebGL2RenderingContext, width: number, height: number, floatBuffer = false): Target {
-        const texture = gl.createTexture();
-        const framebuffer = gl.createFramebuffer();
+        const texture = this.createTrackedTexture(gl);
+        const framebuffer = this.createTrackedFramebuffer(gl);
         if (!texture || !framebuffer) {
-            if (framebuffer) gl.deleteFramebuffer(framebuffer);
-            if (texture) gl.deleteTexture(texture);
+            if (framebuffer) this.deleteTrackedFramebuffer(gl, framebuffer);
+            if (texture) this.deleteTrackedTexture(gl, texture);
             throw new Error('Failed to allocate filter surface');
         }
         gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -928,8 +1168,8 @@ class WebGLFilterRendererImpl {
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
         const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
         if (status !== gl.FRAMEBUFFER_COMPLETE) {
-            gl.deleteFramebuffer(framebuffer);
-            gl.deleteTexture(texture);
+            this.deleteTrackedFramebuffer(gl, framebuffer);
+            this.deleteTrackedTexture(gl, texture);
             throw new Error(`Incomplete filter framebuffer: ${status}`);
         }
         return { texture, framebuffer, width, height };
@@ -937,8 +1177,8 @@ class WebGLFilterRendererImpl {
 
     private deleteTarget(gl: WebGL2RenderingContext, target: Target | null): void {
         if (!target) return;
-        gl.deleteFramebuffer(target.framebuffer);
-        gl.deleteTexture(target.texture);
+        this.deleteTrackedFramebuffer(gl, target.framebuffer);
+        this.deleteTrackedTexture(gl, target.texture);
     }
 
     private uploadSource(
@@ -951,7 +1191,7 @@ class WebGLFilterRendererImpl {
         sw: number,
         sh: number,
     ): WebGLTexture {
-        const texture = gl.createTexture();
+        const texture = this.createTrackedTexture(gl);
         if (!texture) throw new Error('Failed to create source texture');
         let upload: TexImageSource = source as TexImageSource;
         let cropCanvas: AnyCanvas | null = null;
@@ -971,7 +1211,7 @@ class WebGLFilterRendererImpl {
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
             return texture;
         } catch (error) {
-            gl.deleteTexture(texture);
+            this.deleteTrackedTexture(gl, texture);
             throw error;
         } finally {
             releaseCanvas(cropCanvas);
@@ -1179,7 +1419,7 @@ class WebGLFilterRendererImpl {
                     liveTarget = null;
                     liveTexture = null;
                 } else if (liveTexture) {
-                    gl.deleteTexture(liveTexture);
+                    this.deleteTrackedTexture(gl, liveTexture);
                     liveTexture = null;
                 }
             };
@@ -2184,4 +2424,16 @@ function applyCpuColorFilters(
 
 export const WebGLFilterRenderer = new WebGLFilterRendererImpl();
 export { WebGLFilterRendererImpl };
+
+if (typeof window !== 'undefined') {
+    installBrowserResourceObservers();
+    const diagProviders = ensureReaderDiagProviders();
+    if (diagProviders) {
+        diagProviders.activeTextures = () => WebGLFilterRenderer.getActiveTextureCount();
+        diagProviders.activeFramebuffers = () => WebGLFilterRenderer.getActiveFramebufferCount();
+        diagProviders.unclosedImageBitmaps = () => unclosedImageBitmapCount;
+        diagProviders.cachedBlobUrls = () => liveBakedBlobUrls.size;
+        diagProviders.pinnedBlobCollectors.add(collectMountedPageBlobUrls);
+    }
+}
 

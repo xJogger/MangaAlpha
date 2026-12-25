@@ -1,12 +1,14 @@
 package io.github.xjogger.fakekomga115
 
 import android.app.Activity
+import android.content.ComponentCallbacks2
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.RectF
 import android.os.Bundle
 import android.os.Looper
@@ -20,6 +22,7 @@ import androidx.viewpager2.widget.ViewPager2
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.viewer.ReaderTransitionView
 import io.github.xjogger.fakekomga115.reader.viewer.ReaderViewer
+import io.github.xjogger.fakekomga115.reader.viewer.RetainedBitmap
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleCandidate
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleKind
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePageSlotKey
@@ -30,7 +33,11 @@ import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupState
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleSessionController
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.reader.data.ProgressUpdate
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
@@ -46,6 +53,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -60,8 +68,10 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "zh-rCN-w393dp-h820dp-notnight-mdpi")
@@ -310,6 +320,210 @@ class NativeReaderLifecycleTest {
     }
 
     @Test
+    fun fiftyRoundConfigRotationInterruptedMagnifierAndOnDestroyReleasesAllRetainedBitmaps() {
+        val rounds = 50
+        val workerPool = Executors.newFixedThreadPool(4)
+        val workerFailure = AtomicReference<Throwable?>(null)
+        val tracked = ArrayList<Triple<String, RetainedBitmap, Bitmap>>(rounds * 2)
+        val releaseFreeLoupeHdMethod = NativeReaderActivity::class.java
+            .getDeclaredMethod("releaseFreeLoupeHdBitmap")
+            .apply { isAccessible = true }
+
+        try {
+            Robolectric.buildActivity(NativeReaderActivity::class.java, launchIntent("b1")).use { controller ->
+                val activity = controller.setup().get()
+                waitUntil { viewerSpecOf(activity) != null }
+
+                val bubbleController = checkNotNull(fieldOf<BubbleSessionController?>(activity, "bubbleController"))
+                val popupFlow = fieldOf<MutableStateFlow<BubblePopupState?>>(bubbleController, "_popupState")
+                val readerScope = fieldOf<CoroutineScope>(activity, "readerScope")
+
+                repeat(rounds) { idx ->
+                    val round = idx + 1
+                    val bubbleBmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888).apply {
+                        eraseColor(Color.rgb((round * 5) % 256, 128, 200))
+                    }
+                    val bubbleRetained = RetainedBitmap(bubbleBmp)
+                    tracked.add(Triple("round-$round-fallbackBubble", bubbleRetained, bubbleBmp))
+
+                    val loupeBmp = Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).apply {
+                        eraseColor(Color.rgb(64, (round * 7) % 256, 180))
+                    }
+                    val loupeRetained = RetainedBitmap(loupeBmp)
+                    tracked.add(Triple("round-$round-freeLoupeHd", loupeRetained, loupeBmp))
+
+                    // Swap freeLoupeHdBitmap via the activity's real owner-release helper, mirroring cached HD decode.
+                    releaseFreeLoupeHdMethod.invoke(activity)
+                    setField(activity, "freeLoupeHdBitmap", loupeRetained)
+                    setField(activity, "activeFallbackBubbleBitmap", bubbleRetained)
+
+                    val slotKey = BubblePageSlotKey(
+                        bookId = "b1",
+                        pageNumber = ((idx % 3) + 1),
+                        half = PageHalf.FULL,
+                        cropBorders = false,
+                        rotation = 0,
+                        effectiveW = 400,
+                        effectiveH = 800,
+                    )
+                    popupFlow.value = BubblePopupState(
+                        sessionId = round.toLong(),
+                        slotKey = slotKey,
+                        bubbles = listOf(
+                            BubbleCandidate(
+                                x = 80f,
+                                y = 120f,
+                                width = 120f,
+                                height = 90f,
+                                score = 0.9f,
+                                kind = BubbleKind.NORMAL_LIGHT,
+                            ),
+                        ),
+                        currentIndex = 0,
+                        localOnly = false,
+                        triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                        activeZoom = 0f,
+                        sourceRectDp = RectF(40f, 60f, 160f, 150f),
+                        scaleResult = BubblePopupScaleResult(
+                            contentWidthDp = 240f,
+                            contentHeightDp = 180f,
+                            cardWidthDp = 264f,
+                            cardHeightDp = 248f,
+                            canvasWidthPx = 240,
+                            canvasHeightPx = 180,
+                            scale = 2f,
+                            density = 1f,
+                        ),
+                        placementResult = BubblePopupPlacementResult(
+                            xDp = 50f,
+                            yDp = 100f,
+                            placement = BubblePopupPlacement.ABOVE,
+                            fit = 1f,
+                        ),
+                        cropBitmap = null,
+                    )
+
+                    val bubbleLeaseEntered = CountDownLatch(1)
+                    val loupeLeaseEntered = CountDownLatch(1)
+                    val bgReaderEntered = CountDownLatch(1)
+                    val bgReaderRelease = CountDownLatch(1)
+                    val bgReaderDone = CountDownLatch(1)
+
+                    // Simulate in-flight async bubble and free-loupe decode jobs holding leases when rotation arrives.
+                    val bubbleJob = readerScope.launch(Dispatchers.IO) {
+                        bubbleRetained.withBitmap { leased ->
+                            if (leased.isRecycled) throw AssertionError("Recycled bubble bitmap during lease")
+                            leased.getPixel(0, 0)
+                            bubbleLeaseEntered.countDown()
+                            awaitCancellation()
+                        }
+                    }
+                    val loupeJob = readerScope.launch(Dispatchers.IO) {
+                        loupeRetained.withBitmap { leased ->
+                            if (leased.isRecycled) throw AssertionError("Recycled loupe bitmap during lease")
+                            leased.getPixel(0, 0)
+                            loupeLeaseEntered.countDown()
+                            awaitCancellation()
+                        }
+                    }
+                    setField(activity, "bubbleGestureJob", bubbleJob)
+                    setField(activity, "freeLoupeDecodeJob", loupeJob)
+
+                    workerPool.execute {
+                        try {
+                            bubbleRetained.withBitmap { leased ->
+                                if (leased.isRecycled) throw AssertionError("Recycled bubble bitmap on bg thread")
+                                leased.getPixel(4, 4)
+                                bgReaderEntered.countDown()
+                                bgReaderRelease.await(5, TimeUnit.SECONDS)
+                                if (leased.isRecycled) throw AssertionError("Recycled before bg lease released")
+                            }
+                        } catch (t: Throwable) {
+                            workerFailure.compareAndSet(null, t)
+                        } finally {
+                            bgReaderDone.countDown()
+                        }
+                    }
+
+                    assertTrue("Round $round bubble decode lease did not start", bubbleLeaseEntered.await(5, TimeUnit.SECONDS))
+                    assertTrue("Round $round loupe decode lease did not start", loupeLeaseEntered.await(5, TimeUnit.SECONDS))
+                    assertTrue("Round $round bg reader lease did not start", bgReaderEntered.await(5, TimeUnit.SECONDS))
+                    assertTrue("Round $round expected active bubble leases", bubbleRetained.activeLeaseCount >= 2)
+                    assertTrue("Round $round expected active loupe lease", loupeRetained.activeLeaseCount >= 1)
+
+                    // Alternate portrait <-> landscape config rotation (and periodically foldable width).
+                    val landscape = round % 2 == 1
+                    val nextConfig = Configuration(activity.resources.configuration).apply {
+                        orientation = if (landscape) {
+                            Configuration.ORIENTATION_LANDSCAPE
+                        } else {
+                            Configuration.ORIENTATION_PORTRAIT
+                        }
+                        screenWidthDp = if (landscape) 820 else 393
+                        screenHeightDp = if (landscape) 393 else 820
+                        smallestScreenWidthDp = if (round % 10 == 0) 640 else 393
+                    }
+                    controller.configurationChange(nextConfig)
+                    shadowOf(Looper.getMainLooper()).idle()
+
+                    // Owner released fallback bubble bitmap during rotation, but bg reader still holds a lease.
+                    assertFalse("Round $round rotation must dismiss open bubble popup", bubbleController.isOpen)
+                    assertNull(
+                        "Round $round activeFallbackBubbleBitmap reference must be cleared on rotation",
+                        fieldOf<RetainedBitmap?>(activity, "activeFallbackBubbleBitmap"),
+                    )
+                    assertTrue("Round $round fallback bubble owner must be released", bubbleRetained.isOwnerReleased)
+                    assertFalse("Round $round bitmap must wait for active bg lease before recycle", bubbleBmp.isRecycled)
+
+                    bgReaderRelease.countDown()
+                    assertTrue("Round $round bg reader timed out", bgReaderDone.await(5, TimeUnit.SECONDS))
+                    waitUntil { bubbleJob.isCompleted && loupeJob.isCompleted }
+                    workerFailure.get()?.let { throw AssertionError("Worker failure in round $round", it) }
+
+                    assertEquals("Round $round fallback bubble activeLeaseCount must drain to 0", 0, bubbleRetained.activeLeaseCount)
+                    assertTrue("Round $round fallback bubble must recycle after leases release", bubbleBmp.isRecycled)
+                    assertEquals("Round $round loupe decode lease must drain to 0 after cancel", 0, loupeRetained.activeLeaseCount)
+
+                    if (round % 5 == 0) {
+                        @Suppress("DEPRECATION")
+                        activity.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+                        shadowOf(Looper.getMainLooper()).idle()
+                        assertNull(fieldOf<RetainedBitmap?>(activity, "freeLoupeHdBitmap"))
+                        assertTrue("Round $round trimMemory must release freeLoupeHdBitmap", loupeRetained.isOwnerReleased)
+                        assertTrue("Round $round trimMemory must recycle freeLoupeHdBitmap", loupeBmp.isRecycled)
+                    }
+                }
+
+                // Final full teardown through pause -> stop -> destroy (onDestroy).
+                controller.pause().stop().destroy()
+                shadowOf(Looper.getMainLooper()).idle()
+
+                assertNull(
+                    "onDestroy must clear activeFallbackBubbleBitmap",
+                    fieldOf<RetainedBitmap?>(activity, "activeFallbackBubbleBitmap"),
+                )
+                assertNull(
+                    "onDestroy must clear freeLoupeHdBitmap",
+                    fieldOf<RetainedBitmap?>(activity, "freeLoupeHdBitmap"),
+                )
+            }
+
+            workerPool.shutdown()
+            assertTrue("Worker pool did not terminate cleanly", workerPool.awaitTermination(15, TimeUnit.SECONDS))
+            workerFailure.get()?.let { throw AssertionError("Background worker failed", it) }
+
+            assertEquals(rounds * 2, tracked.size)
+            for ((label, retained, bitmap) in tracked) {
+                assertEquals("$label: activeLeaseCount must be 0", 0, retained.activeLeaseCount)
+                assertTrue("$label: isOwnerReleased must be true", retained.isOwnerReleased)
+                assertTrue("$label: underlying Bitmap.isRecycled must be true", bitmap.isRecycled)
+            }
+        } finally {
+            workerPool.shutdownNow()
+        }
+    }
+
+    @Test
     fun onSaveInstanceStatePersistsAndRestoresChangedBooksList() {
         val savedBundle = Bundle()
         Robolectric.buildActivity(NativeReaderActivity::class.java, launchIntent("b1")).use { controller ->
@@ -448,6 +662,12 @@ class NativeReaderLifecycleTest {
         val field = target.javaClass.getDeclaredField(name)
         field.isAccessible = true
         return field.get(target) as T
+    }
+
+    private fun setField(target: Any, name: String, value: Any?) {
+        val field = target.javaClass.getDeclaredField(name)
+        field.isAccessible = true
+        field.set(target, value)
     }
 
     private fun waitUntil(timeoutSeconds: Long = 8, condition: () -> Boolean) {
