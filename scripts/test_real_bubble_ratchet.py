@@ -167,6 +167,7 @@ class RealBubbleRatchetTests(unittest.TestCase):
             ("web", "chromium", "neg_1", "C4", "menu_conflict"),
             ("android", "kvm", "case_1", "mode_a", "mode_a_menu"),
             ("android", "kvm", "proto_1", "mode_b", "mode_b_menu"),
+            ("web", "chromium", "case_1", "tap", "roi_border_clip"),
         ]
         for platform, browser, case_id, mode, category in forbidden_cases:
             with self.subTest(category=category, mode=mode):
@@ -1159,6 +1160,81 @@ class RealBubbleRatchetTests(unittest.TestCase):
             # Backwards-compatible 2-arg call to tighten_baseline_entries still works unchanged
             kept_only = rbr.tighten_baseline_entries(initial, [initial[-1]])
             self.assertEqual(len(kept_only), len(initial) - 1)
+
+    def test_3d_edge_metrics_roi_border_clip_zero_tolerance_and_rim_bleed_jaggedness_ratchet(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-ratchet-3d-") as td:
+            bpath = Path(td) / "known_limitations.json"
+
+            # 1. roiBorderClipPixels > 0 is HARD zero-tolerance: fails evaluation AND blocks --init-ratchet-baseline.
+            clipped_case = _make_pos_case("case_clip")
+            clipped_case["tap"]["roiBorderClipPixels"] = 14
+            clipped_case["tap"]["failures"] = ["roiBorderClipPixels 14 > 0"]
+            clipped_case["tap"]["passed"] = False
+            rep_clip = _make_web_report(positive_results=[clipped_case])
+            obs_clip, scopes_clip = rbr.extract_web_observations(rep_clip)
+            ev_clip = rbr.evaluate_ratchet(obs_clip, scopes_clip, [])
+            self.assertEqual(ev_clip.verdict, "VERDICT: FAIL (REGRESSION)")
+            self.assertEqual(ev_clip.exit_code, 1)
+            self.assertIn("roi_border_clip", {v.category for v in ev_clip.zero_tolerance_violations})
+            with self.assertRaises(rbr.RatchetConfigError):
+                rbr.apply_ratchet_workflow(obs_clip, scopes_clip, bpath, init_baseline=True, commit="clip01")
+            self.assertFalse(bpath.exists())
+
+            # 1b. Text-only roi_border_clip failure message without numeric field still triggers zero-tolerance.
+            clipped_msg_case = _make_pos_case("case_clip_msg")
+            clipped_msg_case["tap"]["failures"] = ["ROI border clip detected on right edge"]
+            clipped_msg_case["tap"]["passed"] = False
+            obs_cm, scopes_cm = rbr.extract_web_observations(_make_web_report(positive_results=[clipped_msg_case]))
+            ev_cm = rbr.evaluate_ratchet(obs_cm, scopes_cm, [])
+            self.assertEqual(ev_cm.verdict, "VERDICT: FAIL (REGRESSION)")
+            self.assertIn("roi_border_clip", {v.category for v in ev_cm.zero_tolerance_violations})
+
+            # 2. rimDarkBleedRatio > 0.025 and contourJaggednessTv > 3.5 are ratchetable with strict ceilings.
+            bleed_case = _make_pos_case("case_bleed")
+            bleed_case["tap"]["rimDarkBleedRatio"] = 0.062
+            bleed_case["tap"]["contourJaggednessTv"] = 4.25
+            bleed_case["tap"]["failures"] = [
+                "rimDarkBleedRatio 0.062 > 0.025",
+                "contourJaggednessTv 4.25 > 3.5",
+            ]
+            bleed_case["tap"]["passed"] = False
+            rep_bleed = _make_web_report(positive_results=[bleed_case])
+            obs_b, scopes_b = rbr.extract_web_observations(rep_bleed)
+
+            # Unlisted -> FAIL (REGRESSION)
+            ev_unlisted = rbr.evaluate_ratchet(obs_b, scopes_b, [])
+            self.assertEqual(ev_unlisted.verdict, "VERDICT: FAIL (REGRESSION)")
+            self.assertEqual(
+                {u.category for u in ev_unlisted.unlisted_regressions},
+                {"rim_dark_bleed", "contour_jaggedness"},
+            )
+
+            # Init baseline succeeds (no zero-tolerance violations) and records finite ceilings.
+            ev_init = rbr.apply_ratchet_workflow(obs_b, scopes_b, bpath, init_baseline=True, commit="edge01")
+            self.assertEqual(ev_init.verdict, "VERDICT: PASS (RATCHETED)")
+            loaded = {e.key_str: e for e in rbr.load_baseline(bpath)}
+            self.assertIn("web:chromium:case_bleed:tap:rim_dark_bleed", loaded)
+            self.assertIn("web:chromium:case_bleed:tap:contour_jaggedness", loaded)
+
+            # Exceeding ceiling (rimDarkBleedRatio=0.18 > ~0.112) -> FAIL (REGRESSION)
+            worse_case = _make_pos_case("case_bleed")
+            worse_case["tap"]["rimDarkBleedRatio"] = 0.18
+            worse_case["tap"]["contourJaggednessTv"] = 4.25
+            worse_case["tap"]["passed"] = False
+            obs_w, scopes_w = rbr.extract_web_observations(_make_web_report(positive_results=[worse_case]))
+            ev_worse = rbr.evaluate_ratchet(obs_w, scopes_w, rbr.load_baseline(bpath))
+            self.assertEqual(ev_worse.verdict, "VERDICT: FAIL (REGRESSION)")
+            self.assertEqual(len(ev_worse.ceiling_breaches), 1)
+
+            # Once fixed (rimDarkBleedRatio=0.01, contourJaggednessTv=1.4), --tighten-ratchet deletes both entries!
+            clean_case = _make_pos_case("case_bleed")
+            clean_case["tap"]["rimDarkBleedRatio"] = 0.01
+            clean_case["tap"]["contourJaggednessTv"] = 1.4
+            obs_clean, scopes_clean = rbr.extract_web_observations(_make_web_report(positive_results=[clean_case]))
+            ev_tight = rbr.apply_ratchet_workflow(obs_clean, scopes_clean, bpath, tighten=True, commit="edge02")
+            self.assertEqual(ev_tight.verdict, "VERDICT: PASS")
+            self.assertEqual(ev_tight.tightened_count, 2)
+            self.assertEqual(len(rbr.load_baseline(bpath)), 0)
 
 
 if __name__ == "__main__":

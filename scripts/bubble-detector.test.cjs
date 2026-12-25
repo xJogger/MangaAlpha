@@ -10486,4 +10486,448 @@ test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, AbortController can
   assert.match(magnifierSrc, /addEventListener\(\s*'scroll'\s*,\s*handlePrewarmScroll/);
 });
 
+// ---------------------------------------------------------------------------
+// M2-P1-Quality: Bubble Sticker 3D Edge Metrics + +/-5px 5-Point Tap-Jitter IoU
+// ---------------------------------------------------------------------------
+
+function measureBubble3DEdgeMetricsJs(rgba, w, h, touch, expectedFgMask = null) {
+  let roiBorderClipPixels = 0;
+  for (let x = 0; x < w; x += 1) {
+    if (!touch.top && rgba[x * 4 + 3] > 4) roiBorderClipPixels += 1;
+    if (!touch.bottom && rgba[((h - 1) * w + x) * 4 + 3] > 4) roiBorderClipPixels += 1;
+  }
+  for (let y = 1; y < h - 1; y += 1) {
+    if (!touch.left && rgba[(y * w) * 4 + 3] > 4) roiBorderClipPixels += 1;
+    if (!touch.right && rgba[(y * w + (w - 1)) * 4 + 3] > 4) roiBorderClipPixels += 1;
+  }
+
+  const n = w * h;
+  const bin = new Uint8Array(n);
+  const luma = new Uint8Array(n);
+  const hist = new Int32Array(256);
+  let fgPixels = 0;
+  for (let i = 0; i < n; i += 1) {
+    const off = i * 4;
+    const a = rgba[off + 3];
+    const lv = (54 * rgba[off] + 183 * rgba[off + 1] + 19 * rgba[off + 2] + 128) >> 8;
+    luma[i] = lv;
+    if (a >= 128) {
+      bin[i] = 1;
+      fgPixels += 1;
+      hist[lv] += 1;
+    }
+  }
+  if (fgPixels === 0) {
+    return { roiBorderClipPixels, rimDarkBleedRatio: 0, contourJaggednessTv: 0, fgPixels: 0 };
+  }
+
+  let cum = 0;
+  const halfFg = Math.floor(fgPixels / 2);
+  let medianInteriorLuma = 255;
+  for (let v = 0; v < 256; v += 1) {
+    cum += hist[v];
+    if (cum >= halfFg) {
+      medianInteriorLuma = v;
+      break;
+    }
+  }
+  const darkThresh = medianInteriorLuma - 45;
+  let rimPixels = 0;
+  let rimDarkCount = 0;
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const idx = y * w + x;
+      if (!bin[idx]) continue;
+      let nearOutside = false;
+      for (let dy = -2; dy <= 2 && !nearOutside; dy += 1) {
+        for (let dx = -2; dx <= 2; dx += 1) {
+          if (Math.abs(dx) + Math.abs(dy) > 2) continue;
+          const nx = x + dx;
+          const ny = y + dy;
+          if (nx < 0 || nx >= w || ny < 0 || ny >= h || !bin[ny * w + nx]) {
+            nearOutside = true;
+            break;
+          }
+        }
+      }
+      if (!nearOutside) continue;
+      rimPixels += 1;
+      if (luma[idx] < darkThresh && (!expectedFgMask || expectedFgMask[idx] === 0)) {
+        rimDarkCount += 1;
+      }
+    }
+  }
+  const rimDarkBleedRatio = rimPixels > 0 ? rimDarkCount / rimPixels : 0;
+
+  // Moore-neighbor outer contour trace + step-8 chord tangent turning TV / (2*pi).
+  // Start from leftmost foreground pixel near mid-height (avoids degree-1 spike tips).
+  let startX = -1;
+  let startY = -1;
+  const midRow = Math.floor(h / 2);
+  for (let dr = 0; dr < h && startY < 0; dr += 1) {
+    for (const sign of dr === 0 ? [0] : [-1, 1]) {
+      const y = midRow + sign * dr;
+      if (y < 0 || y >= h) continue;
+      for (let x = 0; x < w; x += 1) {
+        if (bin[y * w + x]) {
+          startX = x;
+          startY = y;
+          break;
+        }
+      }
+      if (startY >= 0) break;
+    }
+  }
+  let contourJaggednessTv = 0;
+  if (startX >= 0) {
+    const ddx = [1, 1, 0, -1, -1, -1, 0, 1];
+    const ddy = [0, 1, 1, 1, 0, -1, -1, -1];
+    const maxPts = (w + h) * 8 + 64;
+    const cxArr = new Int32Array(maxPts);
+    const cyArr = new Int32Array(maxPts);
+    let cnt = 0;
+    let curX = startX;
+    let curY = startY;
+    let backDir = 4;
+    let firstDir = -1;
+    for (let step = 0; step < maxPts; step += 1) {
+      cxArr[cnt] = curX;
+      cyArr[cnt] = curY;
+      cnt += 1;
+      let foundDir = -1;
+      for (let k = 1; k <= 8; k += 1) {
+        const dir = (backDir + k) & 7;
+        const nx = curX + ddx[dir];
+        const ny = curY + ddy[dir];
+        if (nx >= 0 && nx < w && ny >= 0 && ny < h && bin[ny * w + nx]) {
+          foundDir = dir;
+          break;
+        }
+      }
+      if (foundDir < 0) break;
+      if (cnt === 1) {
+        firstDir = foundDir;
+      } else if (curX === startX && curY === startY && foundDir === firstDir) {
+        cnt -= 1;
+        break;
+      }
+      curX += ddx[foundDir];
+      curY += ddy[foundDir];
+      backDir = (foundDir + 4) & 7;
+    }
+    const strideK = 8;
+    if (cnt >= strideK * 3) {
+      let totalTurn = 0;
+      for (let i = 0; i < cnt; i += 1) {
+        const ip = (i - strideK + cnt) % cnt;
+        const inn = (i + strideK) % cnt;
+        const vx1 = cxArr[i] - cxArr[ip];
+        const vy1 = cyArr[i] - cyArr[ip];
+        const vx2 = cxArr[inn] - cxArr[i];
+        const vy2 = cyArr[inn] - cyArr[i];
+        totalTurn += Math.abs(Math.atan2(vx1 * vy2 - vy1 * vx2, vx1 * vx2 + vy1 * vy2));
+      }
+      contourJaggednessTv = totalTurn / (strideK * 2 * Math.PI);
+    }
+  }
+
+  return { roiBorderClipPixels, rimDarkBleedRatio, contourJaggednessTv, fgPixels };
+}
+
+test('M2-P1-Quality: bubble sticker 3D edge metrics and +/-5px 5-point tap jitter IoU >= 0.90', async () => {
+  const wasm = await getWasmWithModel();
+  const { renderNaturalBubbleSticker } = await stickerPromise;
+  const S = wasm.modelInputSize();
+  const pageW = 800;
+  const pageH = 1000;
+  const pageN = pageW * pageH;
+
+  // 1. Non-tautological sanity check on synthetic smooth/jagged/bleed/clip masks.
+  {
+    const mk = () => new Uint8ClampedArray(160 * 160 * 4);
+    const smooth = mk();
+    const jagged = mk();
+    const bleed = mk();
+    const clip = mk();
+    for (let y = 0; y < 160; y += 1) {
+      for (let x = 0; x < 160; x += 1) {
+        const dx = x - 80;
+        const dy = y - 80;
+        const d = Math.hypot(dx, dy);
+        const ang = Math.atan2(dy, dx);
+        const off = (y * 160 + x) * 4;
+        if (d <= 50) {
+          smooth[off] = smooth[off + 1] = smooth[off + 2] = 252;
+          smooth[off + 3] = 255;
+          const isBleed = d >= 47 && dx > 0;
+          bleed[off] = bleed[off + 1] = bleed[off + 2] = isBleed ? 20 : 252;
+          bleed[off + 3] = 255;
+        }
+        const sawR = 50 + ((Math.floor((ang + 4) * 16) & 1) ? 8 : -8);
+        if (d <= sawR) {
+          jagged[off] = jagged[off + 1] = jagged[off + 2] = 252;
+          jagged[off + 3] = 255;
+        }
+        if (x < 40 && y >= 40 && y < 120) {
+          clip[off] = clip[off + 1] = clip[off + 2] = 252;
+          clip[off + 3] = 255;
+        }
+      }
+    }
+    const noTouch = { left: false, right: false, top: false, bottom: false };
+    const mSmooth = measureBubble3DEdgeMetricsJs(smooth, 160, 160, noTouch);
+    const mJagged = measureBubble3DEdgeMetricsJs(jagged, 160, 160, noTouch);
+    const mBleed = measureBubble3DEdgeMetricsJs(bleed, 160, 160, noTouch);
+    const mClip = measureBubble3DEdgeMetricsJs(clip, 160, 160, noTouch);
+    assert.equal(mSmooth.roiBorderClipPixels, 0);
+    assert.ok(mClip.roiBorderClipPixels >= 70);
+    assert.equal(mSmooth.rimDarkBleedRatio, 0);
+    assert.ok(mBleed.rimDarkBleedRatio > 0.2);
+    assert.ok(mSmooth.contourJaggednessTv < 1.5 && mJagged.contourJaggednessTv > mSmooth.contourJaggednessTv * 3);
+  }
+
+  // 2. Multi-morphology bubbles (round, tall vertical ellipse, conjoined double with thin neck, spiky burst, frameless clean).
+  const morphs = [
+    { name: 'round', tapX: 400, tapY: 480, roiSpan: 380, maxTv: 2.5, frameless: false },
+    { name: 'tall_ellipse', tapX: 400, tapY: 480, roiSpan: 520, maxTv: 2.5, frameless: false },
+    { name: 'conjoined_double', tapX: 395, tapY: 420, roiSpan: 480, maxTv: 4.5, frameless: false },
+    { name: 'spiky_burst', tapX: 400, tapY: 480, roiSpan: 460, maxTv: 14.0, frameless: false },
+    { name: 'frameless_clean', tapX: 400, tapY: 480, roiSpan: 380, maxTv: 2.5, frameless: true },
+  ];
+  const jitterPts = [
+    [0, 0],
+    [-5, -5],
+    [5, -5],
+    [-5, 5],
+    [5, 5],
+  ];
+
+  for (let mi = 0; mi < morphs.length; mi += 1) {
+    const ms = morphs[mi];
+    const pageRgba = createImage(pageW, pageH, ms.frameless ? 220 : 168);
+    for (let y = 0; y < pageH; y += 1) {
+      for (let x = 0; x < pageW; x += 1) {
+        const bg = ms.frameless
+          ? ((x + y) % 4 === 0 ? 214 : 224)
+          : ((x + y) % 4 === 0 ? 142 : 176);
+        const off = (y * pageW + x) * 4;
+        pageRgba[off] = pageRgba[off + 1] = pageRgba[off + 2] = bg;
+        pageRgba[off + 3] = 255;
+      }
+    }
+    if (ms.frameless) {
+      // Nearby dark panel bars outside the frameless bubble to verify zero dark rim bleed.
+      fillRect(pageRgba, pageW, pageH, 220, 320, 360, 16, 16);
+      fillRect(pageRgba, pageW, pageH, 220, 624, 360, 16, 16);
+    }
+    const gtPageMask = new Uint8Array(pageN);
+    const paintShape = (insideFn, outlineFn) => {
+      for (let y = 80; y < pageH - 80; y += 1) {
+        for (let x = 80; x < pageW - 80; x += 1) {
+          if (outlineFn(x, y)) {
+            gtPageMask[y * pageW + x] = 1;
+            const v = insideFn(x, y) ? 252 : 16;
+            const off = (y * pageW + x) * 4;
+            pageRgba[off] = pageRgba[off + 1] = pageRgba[off + 2] = v;
+            pageRgba[off + 3] = 255;
+          }
+        }
+      }
+    };
+
+    if (mi === 0) {
+      paintShape(
+        (x, y) => (x - 400) ** 2 + (y - 480) ** 2 <= 116 ** 2,
+        (x, y) => (x - 400) ** 2 + (y - 480) ** 2 <= 120 ** 2,
+      );
+      drawText(pageRgba, pageW, pageH, 400, 480, 4, 4, 14);
+    } else if (mi === 1) {
+      paintShape(
+        (x, y) => ((x - 400) / 86) ** 2 + ((y - 480) / 176) ** 2 <= 1,
+        (x, y) => ((x - 400) / 90) ** 2 + ((y - 480) / 180) ** 2 <= 1,
+      );
+      drawText(pageRgba, pageW, pageH, 400, 480, 3, 7, 14);
+    } else if (mi === 2) {
+      const inUnion = (x, y, shrink) => {
+        const r1x = 94 - shrink;
+        const r1y = 86 - shrink;
+        const d1 = ((x - 385) / r1x) ** 2 + ((y - 405) / r1y) ** 2;
+        const d2 = ((x - 420) / r1x) ** 2 + ((y - 555) / r1y) ** 2;
+        const neckCenter = 385 + (35 * (y - 405)) / 150;
+        const inNeck = y >= 465 && y <= 495 && Math.abs(x - neckCenter) <= 24 - shrink;
+        return d1 <= 1 || d2 <= 1 || inNeck;
+      };
+      paintShape(
+        (x, y) => inUnion(x, y, 4),
+        (x, y) => inUnion(x, y, 0),
+      );
+      drawText(pageRgba, pageW, pageH, 385, 405, 3, 3, 14);
+      drawText(pageRgba, pageW, pageH, 420, 555, 3, 3, 14);
+    } else if (mi === 3) {
+      // Spiky burst / explosion shout bubble (12 broad triangular flares with uniform 3px crisp outline).
+      const inStar = (x, y) => {
+        const dx = x - 400;
+        const dy = y - 480;
+        const d = Math.hypot(dx, dy);
+        let ang = Math.atan2(dy, dx);
+        if (ang < 0) ang += Math.PI * 2;
+        const sector = (ang / (Math.PI * 2)) * 12;
+        const frac = Math.abs(sector - Math.floor(sector) - 0.5) * 2;
+        const rLim = 104 + 44 * (1 - frac);
+        return d <= rLim;
+      };
+      const inStarInner = (x, y) =>
+        inStar(x, y) &&
+        inStar(x - 3, y) &&
+        inStar(x + 3, y) &&
+        inStar(x, y - 3) &&
+        inStar(x, y + 3) &&
+        inStar(x - 2, y - 2) &&
+        inStar(x + 2, y - 2) &&
+        inStar(x - 2, y + 2) &&
+        inStar(x + 2, y + 2);
+      paintShape(inStarInner, inStar);
+      drawText(pageRgba, pageW, pageH, 400, 480, 3, 4, 14);
+    } else {
+      paintShape(
+        (x, y) => (x - 400) ** 2 + (y - 480) ** 2 <= 118 ** 2,
+        (x, y) => (x - 400) ** 2 + (y - 480) ** 2 <= 118 ** 2,
+      );
+      drawText(pageRgba, pageW, pageH, 400, 480, 4, 4, 14);
+    }
+
+    const pageMasks = [];
+    for (let pi = 0; pi < jitterPts.length; pi += 1) {
+      const tx = ms.tapX + jitterPts[pi][0];
+      const ty = ms.tapY + jitterPts[pi][1];
+      const roiSpan = ms.roiSpan;
+      const roiX = tx - Math.floor(roiSpan / 2);
+      const roiY = ty - Math.floor(roiSpan / 2);
+      const hdX = Math.max(0, roiX);
+      const hdY = Math.max(0, roiY);
+      const hdW = Math.min(pageW, roiX + roiSpan) - hdX;
+      const hdH = Math.min(pageH, roiY + roiSpan) - hdY;
+
+      const modelRgba = new Uint8ClampedArray(S * S * 4);
+      modelRgba.fill(255);
+      for (let gy = 0; gy < S; gy += 1) {
+        const sy = Math.floor(roiY + ((gy + 0.5) * roiSpan) / S);
+        for (let gx = 0; gx < S; gx += 1) {
+          const sx = Math.floor(roiX + ((gx + 0.5) * roiSpan) / S);
+          if (sx >= 0 && sx < pageW && sy >= 0 && sy < pageH) {
+            const sp = (sy * pageW + sx) * 4;
+            const dp = (gy * S + gx) * 4;
+            modelRgba[dp] = pageRgba[sp];
+            modelRgba[dp + 1] = pageRgba[sp + 1];
+            modelRgba[dp + 2] = pageRgba[sp + 2];
+            modelRgba[dp + 3] = 255;
+          }
+        }
+      }
+      const hdCrop = cropImage({ width: pageW, height: pageH, rgba: pageRgba }, { sx: hdX, sy: hdY, sw: hdW, sh: hdH });
+      const roi = {
+        roiX,
+        roiY,
+        roiSpan,
+        hdX,
+        hdY,
+        hdW,
+        hdH,
+        tapModelX: ((tx - roiX) * S) / roiSpan,
+        tapModelY: ((ty - roiY) * S) / roiSpan,
+        modelSize: S,
+        pageWidth: pageW,
+        pageHeight: pageH,
+      };
+      const out = renderNaturalBubbleSticker(
+        {
+          modelRgba,
+          hdRgba: hdCrop.rgba,
+          hdPixelWidth: hdCrop.width,
+          hdPixelHeight: hdCrop.height,
+          roi,
+          bubbleKind: 'white',
+          shadowEnabled: false,
+          allowExpand: false,
+          allowManualFallback: false,
+        },
+        wasm,
+      );
+      assert.ok(out && out.width > 0 && out.height > 0, `M2-3D [${ms.name} pt=${pi}] render failed`);
+      const stickerPx = new Uint8ClampedArray(out.rgbaBuffer);
+
+      // Project tight cutout mask back into natural 800x1000 page coordinates (matching NaturalBubbleStickerEngine px0=floor).
+      const natMask = new Uint8Array(pageN);
+      const natOriginX = roi.hdX + Math.floor(out.tightNaturalRect.x - roi.hdX) - out.padLeft;
+      const natOriginY = roi.hdY + Math.floor(out.tightNaturalRect.y - roi.hdY) - out.padTop;
+      for (let y = 0; y < out.height; y += 1) {
+        const py = natOriginY + y;
+        if (py < 0 || py >= pageH) continue;
+        for (let x = 0; x < out.width; x += 1) {
+          const px = natOriginX + x;
+          if (px < 0 || px >= pageW) continue;
+          if (stickerPx[(y * out.width + x) * 4 + 3] >= 128) {
+            natMask[py * pageW + px] = 1;
+          }
+        }
+      }
+      pageMasks.push(natMask);
+
+      if (pi === 0) {
+        const stickerGt = new Uint8Array(out.width * out.height);
+        for (let y = 0; y < out.height; y += 1) {
+          const py = natOriginY + y;
+          if (py < 0 || py >= pageH) continue;
+          for (let x = 0; x < out.width; x += 1) {
+            const px = natOriginX + x;
+            if (px >= 0 && px < pageW) {
+              stickerGt[y * out.width + x] = gtPageMask[py * pageW + px];
+            }
+          }
+        }
+        const touch = {
+          left: out.tightNaturalRect.x <= 1,
+          right: out.tightNaturalRect.x + out.tightNaturalRect.w >= pageW - 1,
+          top: out.tightNaturalRect.y <= 1,
+          bottom: out.tightNaturalRect.y + out.tightNaturalRect.h >= pageH - 1,
+        };
+        const mExt = measureBubble3DEdgeMetricsJs(stickerPx, out.width, out.height, touch, stickerGt);
+        const mRaw = measureBubble3DEdgeMetricsJs(stickerPx, out.width, out.height, touch, null);
+        assert.equal(mExt.roiBorderClipPixels, 0, `[${ms.name}] RoiBorderClipPixels=${mExt.roiBorderClipPixels} != 0`);
+        assert.ok(
+          mExt.rimDarkBleedRatio <= 0.025,
+          `[${ms.name}] extRimDarkBleedRatio=${mExt.rimDarkBleedRatio.toFixed(4)} > 0.025`,
+        );
+        if (ms.frameless) {
+          assert.ok(
+            mRaw.rimDarkBleedRatio <= 0.025,
+            `[${ms.name}] frameless rawRimDarkBleedRatio=${mRaw.rimDarkBleedRatio.toFixed(4)} > 0.025`,
+          );
+        }
+        assert.ok(
+          mExt.contourJaggednessTv > 0.5 && mExt.contourJaggednessTv <= ms.maxTv,
+          `[${ms.name}] ContourJaggednessTV=${mExt.contourJaggednessTv.toFixed(3)} outside (0.5, ${ms.maxTv}]`,
+        );
+      }
+    }
+
+    let minPairIoU = 1.0;
+    for (let a = 0; a < pageMasks.length; a += 1) {
+      for (let b = a + 1; b < pageMasks.length; b += 1) {
+        let inter = 0;
+        let uni = 0;
+        for (let i = 0; i < pageN; i += 1) {
+          const ma = pageMasks[a][i];
+          const mb = pageMasks[b][i];
+          if (ma && mb) inter += 1;
+          if (ma || mb) uni += 1;
+        }
+        const pairIoU = uni > 0 ? inter / uni : 0;
+        if (pairIoU < minPairIoU) minPairIoU = pairIoU;
+      }
+    }
+    assert.ok(minPairIoU >= 0.9, `[${ms.name}] 5-point +/-5px tap-jitter min pairwise IoU=${minPairIoU.toFixed(4)} < 0.90`);
+  }
+});
+
 

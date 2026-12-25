@@ -2435,3 +2435,850 @@ test('reader filter: resolveScaleAdaptiveSpatial, :fixed signature, Area kernel,
   assert.match(settingsSrc, /value:\s*'area'/);
   assert.match(settingsSrc, /scaleAdaptive/);
 });
+
+// ---------------------------------------------------------------------------
+// M2-P1-Quality: B4 Furigana micro-doublet, knife-edge W_10_90, anti-halo,
+// 800x3600 WebGL tiled seam (maxTextureSize=1536 vs 4096), and 200 odd-prime
+// geometry parity (fixed seed 0x4D415031).
+// ---------------------------------------------------------------------------
+
+function clampIntJs(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function roundClampU8Js(v) {
+  if (!Number.isFinite(v) || v <= 0) return 0;
+  if (v >= 255) return 255;
+  return Math.round(v);
+}
+
+function buildExtendedB4ZoneAChartJs(w, h) {
+  const rgba = new Uint8Array(w * h * 4);
+  const fillRect = (x0, y0, x1, y1, val) => {
+    const cx0 = clampIntJs(x0, 0, w);
+    const cx1 = clampIntJs(x1, 0, w);
+    const cy0 = clampIntJs(y0, 0, h);
+    const cy1 = clampIntJs(y1, 0, h);
+    for (let y = cy0; y < cy1; y += 1) {
+      let off = (y * w + cx0) * 4;
+      for (let x = cx0; x < cx1; x += 1) {
+        rgba[off] = val;
+        rgba[off + 1] = val;
+        rgba[off + 2] = val;
+        rgba[off + 3] = 255;
+        off += 4;
+      }
+    }
+  };
+  fillRect(0, 0, w, h, 255);
+
+  const combos = [
+    [1, 2],
+    [1, 3],
+    [2, 2],
+    [2, 3],
+  ];
+  const rows = [
+    { bg: 255, horizontal: false, tag: 'w255_V' },
+    { bg: 255, horizontal: true, tag: 'w255_H' },
+    { bg: 232, horizontal: false, tag: 'g232_V' },
+    { bg: 232, horizontal: true, tag: 'g232_H' },
+  ];
+
+  const margin = 24;
+  const gridH = Math.floor((h * 5) / 8);
+  const cellW = Math.floor((w - 2 * margin) / 4);
+  const cellH = Math.floor((gridH - margin) / 4);
+  const doublets = [];
+
+  for (let ri = 0; ri < rows.length; ri += 1) {
+    const rcfg = rows[ri];
+    for (let ci = 0; ci < combos.length; ci += 1) {
+      const [sw, gap] = combos[ci];
+      const x0 = margin + ci * cellW + 8;
+      const y0 = margin + ri * cellH + 8;
+      const x1 = margin + (ci + 1) * cellW - 8;
+      const y1 = margin + (ri + 1) * cellH - 8;
+      fillRect(x0, y0, x1, y1, rcfg.bg);
+
+      const totalSpan = sw * 2 + gap;
+      if (!rcfg.horizontal) {
+        const sx1 = x0 + Math.floor((x1 - x0 - totalSpan) / 2);
+        const sx2 = sx1 + sw + gap;
+        const syStart = y0 + 16;
+        const syEnd = y1 - 16;
+        fillRect(sx1, syStart, sx1 + sw, syEnd, 0);
+        fillRect(sx2, syStart, sx2 + sw, syEnd, 0);
+        doublets.push({
+          name: `${rcfg.tag}_${sw}px_g${gap}`,
+          bg: rcfg.bg,
+          strokeW: sw,
+          gap,
+          horizontal: false,
+          stroke1Pos: sx1 + sw * 0.5,
+          stroke2Pos: sx2 + sw * 0.5,
+          valleyPos: sx1 + sw + gap * 0.5,
+          spanStart: syStart + 8,
+          spanEnd: syEnd - 8,
+        });
+      } else {
+        const sy1 = y0 + Math.floor((y1 - y0 - totalSpan) / 2);
+        const sy2 = sy1 + sw + gap;
+        const sxStart = x0 + 16;
+        const sxEnd = x1 - 16;
+        fillRect(sxStart, sy1, sxEnd, sy1 + sw, 0);
+        fillRect(sxStart, sy2, sxEnd, sy2 + sw, 0);
+        doublets.push({
+          name: `${rcfg.tag}_${sw}px_g${gap}`,
+          bg: rcfg.bg,
+          strokeW: sw,
+          gap,
+          horizontal: true,
+          stroke1Pos: sy1 + sw * 0.5,
+          stroke2Pos: sy2 + sw * 0.5,
+          valleyPos: sy1 + sw + gap * 0.5,
+          spanStart: sxStart + 8,
+          spanEnd: sxEnd - 8,
+        });
+      }
+    }
+  }
+
+  const edgeTop = gridH + 16;
+  const edgeBot = h - margin;
+  const edgeCellW = Math.floor((w - 2 * margin) / 4);
+  const edgeDefs = [
+    { name: 'edge_0_255_V', lo: 0, hi: 255, horizontal: false, slant: 0.0 },
+    { name: 'edge_32_224_V', lo: 32, hi: 224, horizontal: false, slant: 1.0 / 16.0 },
+    { name: 'edge_0_255_H', lo: 0, hi: 255, horizontal: true, slant: 0.0 },
+    { name: 'edge_32_224_H', lo: 32, hi: 224, horizontal: true, slant: 1.0 / 16.0 },
+  ];
+  const edges = [];
+  for (let i = 0; i < edgeDefs.length; i += 1) {
+    const ed = edgeDefs[i];
+    const x0 = margin + i * edgeCellW + 8;
+    const x1 = margin + (i + 1) * edgeCellW - 8;
+    if (!ed.horizontal) {
+      const midX = (x0 + x1) * 0.5;
+      const span0 = edgeTop + 16;
+      const span1 = edgeBot - 16;
+      for (let y = edgeTop; y < edgeBot; y += 1) {
+        const ex = midX + ed.slant * (y - span0);
+        for (let x = x0; x < x1; x += 1) {
+          const v = x + 0.5 < ex ? ed.lo : ed.hi;
+          const off = (y * w + x) * 4;
+          rgba[off] = v;
+          rgba[off + 1] = v;
+          rgba[off + 2] = v;
+          rgba[off + 3] = 255;
+        }
+      }
+      edges.push({ ...ed, edgePos: midX, spanStart: span0, spanEnd: span1 });
+    } else {
+      const midY = (edgeTop + edgeBot) * 0.5;
+      const span0 = x0 + 16;
+      const span1 = x1 - 16;
+      for (let y = edgeTop; y < edgeBot; y += 1) {
+        for (let x = x0; x < x1; x += 1) {
+          const ey = midY + ed.slant * (x - span0);
+          const v = y + 0.5 < ey ? ed.lo : ed.hi;
+          const off = (y * w + x) * 4;
+          rgba[off] = v;
+          rgba[off + 1] = v;
+          rgba[off + 2] = v;
+          rgba[off + 3] = 255;
+        }
+      }
+      edges.push({ ...ed, edgePos: midY, spanStart: span0, spanEnd: span1 });
+    }
+  }
+  return { rgba, doublets, edges };
+}
+
+function sampleLumaRgbaJs(rgba, w, x, y) {
+  const off = (y * w + x) * 4;
+  return 0.2126 * rgba[off] + 0.7152 * rgba[off + 1] + 0.0722 * rgba[off + 2];
+}
+
+function measureFuriganaValleyModulationJs(rgba, w, h, sp, scaleX, scaleY) {
+  const scaleCross = sp.horizontal ? scaleY : scaleX;
+  const scaleAlong = sp.horizontal ? scaleX : scaleY;
+  const maxCross = (sp.horizontal ? h : w) - 1;
+  const maxAlong = (sp.horizontal ? w : h) - 1;
+
+  const a0 = clampIntJs(Math.ceil(sp.spanStart * scaleAlong) + 2, 0, maxAlong);
+  const a1 = clampIntJs(Math.floor(sp.spanEnd * scaleAlong) - 2, a0 + 1, maxAlong + 1);
+  if (a1 <= a0) return 0;
+
+  const c1 = sp.stroke1Pos * scaleCross;
+  const c2 = sp.stroke2Pos * scaleCross;
+  const pitchDst = Math.abs(c2 - c1);
+  const winHalf = Math.ceil(pitchDst) + 4;
+  const midDst = Math.round(sp.valleyPos * scaleCross);
+  const p0 = clampIntJs(midDst - winHalf, 0, maxCross);
+  const p1 = clampIntJs(midDst + winHalf, p0 + 2, maxCross);
+  const profile = new Float64Array(p1 - p0 + 1);
+
+  for (let i = 0; i < profile.length; i += 1) {
+    const pos = p0 + i;
+    let sum = 0;
+    for (let a = a0; a < a1; a += 1) {
+      sum += sp.horizontal ? sampleLumaRgbaJs(rgba, w, a, pos) : sampleLumaRgbaJs(rgba, w, pos, a);
+    }
+    profile[i] = sum / (a1 - a0);
+  }
+
+  const searchRad = Math.max(1, Math.ceil(pitchDst * 0.42));
+  let idx1Center = clampIntJs(Math.round(c1 - 0.5) - p0, 0, profile.length - 1);
+  let idx2Center = clampIntJs(Math.round(c2 - 0.5) - p0, 0, profile.length - 1);
+  if (idx2Center <= idx1Center + 1) {
+    idx1Center = clampIntJs(Math.floor(c1 - 0.5) - p0, 0, profile.length - 2);
+    idx2Center = clampIntJs(Math.ceil(c2 - 0.5) - p0, idx1Center + 2, profile.length - 1);
+  }
+
+  let minIdx1 = idx1Center;
+  let minVal1 = 256;
+  for (let i = Math.max(0, idx1Center - searchRad); i <= Math.min(idx2Center - 1, idx1Center + searchRad); i += 1) {
+    if (profile[i] < minVal1) {
+      minVal1 = profile[i];
+      minIdx1 = i;
+    }
+  }
+  let minIdx2 = idx2Center;
+  let minVal2 = 256;
+  for (let i = Math.max(minIdx1 + 1, idx2Center - searchRad); i <= Math.min(profile.length - 1, idx2Center + searchRad); i += 1) {
+    if (profile[i] < minVal2) {
+      minVal2 = profile[i];
+      minIdx2 = i;
+    }
+  }
+  if (minIdx2 <= minIdx1 + 1) return 0;
+  let valleyVal = -1;
+  for (let i = minIdx1 + 1; i < minIdx2; i += 1) {
+    if (profile[i] > valleyVal) valleyVal = profile[i];
+  }
+  const iCore = 0.5 * (minVal1 + minVal2);
+  return (valleyVal - iCore) / Math.max(1, sp.bg - iCore);
+}
+
+function measureKnifeEdgeJs(rgba, w, h, ed, scaleX, scaleY) {
+  const scaleCross = ed.horizontal ? scaleY : scaleX;
+  const scaleAlong = ed.horizontal ? scaleX : scaleY;
+  const maxCross = (ed.horizontal ? h : w) - 1;
+  const maxAlong = (ed.horizontal ? w : h) - 1;
+  const a0 = clampIntJs(Math.ceil(ed.spanStart * scaleAlong) + 4, 0, maxAlong);
+  const a1 = clampIntJs(Math.floor(ed.spanEnd * scaleAlong) - 4, a0 + 1, maxAlong + 1);
+  const lvl10 = ed.lo + 0.1 * (ed.hi - ed.lo);
+  const lvl90 = ed.lo + 0.9 * (ed.hi - ed.lo);
+
+  const m = { w1090: 99, overshoot: 0, undershoot: 0, outerOvershoot: 0, outerUndershoot: 0 };
+  if (Math.abs(ed.slant) > 1e-6) {
+    const oversample = 8;
+    const halfRange = 12;
+    const numBins = halfRange * 2 * oversample;
+    const binSum = new Float64Array(numBins);
+    const binCnt = new Int32Array(numBins);
+    const cosTheta = 1.0 / Math.hypot(1.0, ed.slant * (scaleCross / scaleAlong));
+
+    for (let a = a0; a < a1; a += 1) {
+      const srcAlong = (a + 0.5) / scaleAlong;
+      const edgeCrossDst = (ed.edgePos + ed.slant * (srcAlong - ed.spanStart)) * scaleCross;
+      const cMin = clampIntJs(Math.floor(edgeCrossDst) - halfRange, 0, maxCross);
+      const cMax = clampIntJs(Math.ceil(edgeCrossDst) + halfRange, cMin, maxCross);
+      for (let c = cMin; c <= cMax; c += 1) {
+        const v = ed.horizontal ? sampleLumaRgbaJs(rgba, w, a, c) : sampleLumaRgbaJs(rgba, w, c, a);
+        const dist = (c + 0.5 - edgeCrossDst) * cosTheta;
+        const binIdx = Math.floor((dist + halfRange) * oversample);
+        if (binIdx >= 0 && binIdx < numBins) {
+          binSum[binIdx] += v;
+          binCnt[binIdx] += 1;
+        }
+      }
+    }
+
+    const pts = [];
+    for (let i = 0; i < numBins; i += 1) {
+      if (binCnt[i] > 0) {
+        const d = (i + 0.5) / oversample - halfRange;
+        const v = binSum[i] / binCnt[i];
+        pts.push({ d, v });
+        if (v - ed.hi > m.overshoot) m.overshoot = v - ed.hi;
+        if (ed.lo - v > m.undershoot) m.undershoot = ed.lo - v;
+        if (Math.abs(d) >= 2.0) {
+          if (v - ed.hi > m.outerOvershoot) m.outerOvershoot = v - ed.hi;
+          if (ed.lo - v > m.outerUndershoot) m.outerUndershoot = ed.lo - v;
+        }
+      }
+    }
+    let x10 = NaN;
+    let x90 = NaN;
+    for (let i = 0; i + 1 < pts.length; i += 1) {
+      if (Number.isNaN(x10) && pts[i].v <= lvl10 && pts[i + 1].v >= lvl10 && pts[i + 1].v > pts[i].v) {
+        x10 = pts[i].d + ((lvl10 - pts[i].v) / (pts[i + 1].v - pts[i].v)) * (pts[i + 1].d - pts[i].d);
+      }
+      if (Number.isNaN(x90) && pts[i].v <= lvl90 && pts[i + 1].v >= lvl90 && pts[i + 1].v > pts[i].v) {
+        x90 = pts[i].d + ((lvl90 - pts[i].v) / (pts[i + 1].v - pts[i].v)) * (pts[i + 1].d - pts[i].d);
+      }
+    }
+    if (!Number.isNaN(x10) && !Number.isNaN(x90)) m.w1090 = Math.abs(x90 - x10);
+    return m;
+  }
+
+  const edgeDst = ed.edgePos * scaleCross;
+  const cMin = clampIntJs(Math.floor(edgeDst) - 16, 0, maxCross);
+  const cMax = clampIntJs(Math.ceil(edgeDst) + 16, cMin + 4, maxCross);
+  const profile = new Float64Array(cMax - cMin + 1);
+  for (let i = 0; i < profile.length; i += 1) {
+    const pos = cMin + i;
+    let sum = 0;
+    for (let a = a0; a < a1; a += 1) {
+      sum += ed.horizontal ? sampleLumaRgbaJs(rgba, w, a, pos) : sampleLumaRgbaJs(rgba, w, pos, a);
+    }
+    profile[i] = sum / (a1 - a0);
+    if (profile[i] - ed.hi > m.overshoot) m.overshoot = profile[i] - ed.hi;
+    if (ed.lo - profile[i] > m.undershoot) m.undershoot = ed.lo - profile[i];
+  }
+  let x10 = NaN;
+  let x90 = NaN;
+  for (let i = 0; i + 1 < profile.length; i += 1) {
+    if (Number.isNaN(x10) && profile[i] <= lvl10 && profile[i + 1] >= lvl10 && profile[i + 1] > profile[i]) {
+      x10 = i + (lvl10 - profile[i]) / (profile[i + 1] - profile[i]);
+    }
+    if (Number.isNaN(x90) && profile[i] <= lvl90 && profile[i + 1] >= lvl90 && profile[i + 1] > profile[i]) {
+      x90 = i + (lvl90 - profile[i]) / (profile[i + 1] - profile[i]);
+    }
+  }
+  if (!Number.isNaN(x10) && !Number.isNaN(x90)) m.w1090 = Math.abs(x90 - x10);
+  return m;
+}
+
+// Mirrors WebGLFilterRenderer.ts tiled loop (renderTile) using computeWebGLTilePlan
+// so Node tests verify exact GPU tile-boundary math (uSrcOriginX/Y, uTargetOriginX/Y,
+// TILE_OVERLAP=16, descreen, resample, sharpen) without requiring a headless GPU.
+function runWebGLTiledSpatialJs(
+  srcRgba,
+  sourceWidth,
+  sourceHeight,
+  targetWidth,
+  targetHeight,
+  mangaFilter,
+  maxTextureSize,
+  helpers,
+) {
+  const {
+    computeWebGLTilePlan,
+    resolveScaleAdaptiveSpatial,
+    descreenRgbaBySigma,
+    usmSharpenRgba,
+    evalAxisWeight,
+    computeAxisRadius,
+  } = helpers;
+  const TILE_OVERLAP = 16;
+  const plan = computeWebGLTilePlan(
+    sourceWidth,
+    sourceHeight,
+    targetWidth,
+    targetHeight,
+    mangaFilter,
+    maxTextureSize,
+  );
+  assert.equal(plan.fitsTileLimit, true, `tile plan must fit maxTextureSize=${maxTextureSize}`);
+
+  const spatial = resolveScaleAdaptiveSpatial(
+    sourceWidth,
+    sourceHeight,
+    targetWidth,
+    targetHeight,
+    mangaFilter.antiMoire,
+  );
+  const descreenEnabled = mangaFilter.antiMoire.enabled && spatial.hasDescreen && spatial.effSigma >= 0.30;
+  const sharpenEnabled = mangaFilter.antiMoire.enabled && mangaFilter.antiMoire.sharpenEnabled && spatial.effUSM > 0;
+  const mode = mangaFilter.antiMoire.interpolation || 'lanczos3';
+
+  const output = new Uint8Array(targetWidth * targetHeight * 4);
+  let tileCount = 0;
+
+  for (let coreY = 0; coreY < targetHeight; coreY += plan.maxCoreHeight) {
+    const coreY1 = Math.min(targetHeight, coreY + plan.maxCoreHeight);
+    for (let coreX = 0; coreX < targetWidth; coreX += plan.maxCoreWidth) {
+      const coreX1 = Math.min(targetWidth, coreX + plan.maxCoreWidth);
+      tileCount += 1;
+
+      const expandedX0 = Math.max(0, coreX - plan.padTargetX);
+      const expandedY0 = Math.max(0, coreY - plan.padTargetY);
+      const expandedX1 = Math.min(targetWidth, coreX1 + plan.padTargetX);
+      const expandedY1 = Math.min(targetHeight, coreY1 + plan.padTargetY);
+      const expandedWidth = expandedX1 - expandedX0;
+      const expandedHeight = expandedY1 - expandedY0;
+
+      const sourceX0 = plan.needsResample
+        ? Math.max(0, Math.floor(expandedX0 * plan.scaleX - plan.supportX - TILE_OVERLAP))
+        : expandedX0;
+      const sourceY0 = plan.needsResample
+        ? Math.max(0, Math.floor(expandedY0 * plan.scaleY - plan.supportY - TILE_OVERLAP))
+        : expandedY0;
+      const sourceX1 = plan.needsResample
+        ? Math.min(sourceWidth, Math.ceil(expandedX1 * plan.scaleX + plan.supportX + TILE_OVERLAP))
+        : expandedX1;
+      const sourceY1 = plan.needsResample
+        ? Math.min(sourceHeight, Math.ceil(expandedY1 * plan.scaleY + plan.supportY + TILE_OVERLAP))
+        : expandedY1;
+      const regionW = sourceX1 - sourceX0;
+      const regionH = sourceY1 - sourceY0;
+
+      // Crop source tile matching uploadSource().
+      let cur = new Uint8Array(regionW * regionH * 4);
+      for (let ry = 0; ry < regionH; ry += 1) {
+        const sOff = ((sourceY0 + ry) * sourceWidth + sourceX0) * 4;
+        cur.set(srcRgba.subarray(sOff, sOff + regionW * 4), ry * regionW * 4);
+      }
+
+      if (descreenEnabled) {
+        cur = descreenRgbaBySigma(cur, regionW, regionH, spatial.effSigma);
+      }
+
+      if (plan.needsResample) {
+        const ratioX = Math.max(1.0, plan.scaleX);
+        const radX = computeAxisRadius(plan.scaleX, mode);
+        const horiz = new Float64Array(expandedWidth * regionH * 4);
+        for (let ry = 0; ry < regionH; ry += 1) {
+          for (let ox = 0; ox < expandedWidth; ox += 1) {
+            const gx = expandedX0 + ox + 0.5;
+            const srcX = gx * plan.scaleX - sourceX0;
+            const baseIdx = Math.floor(srcX);
+            const base = baseIdx + 0.5;
+            let accR = 0;
+            let accG = 0;
+            let accB = 0;
+            let accA = 0;
+            let wSum = 0;
+            for (let k = -radX; k <= radX; k += 1) {
+              const wt = evalAxisWeight(base + k, srcX, plan.scaleX, ratioX, mode);
+              if (Math.abs(wt) < 1e-7) continue;
+              const sx = clampIntJs(baseIdx + k, 0, regionW - 1);
+              const sOff = (ry * regionW + sx) * 4;
+              const a = cur[sOff + 3] / 255;
+              accR += (cur[sOff] / 255) * a * wt;
+              accG += (cur[sOff + 1] / 255) * a * wt;
+              accB += (cur[sOff + 2] / 255) * a * wt;
+              accA += a * wt;
+              wSum += wt;
+            }
+            const dOff = (ry * expandedWidth + ox) * 4;
+            if (Math.abs(wSum) > 1e-6) {
+              const outA = accA / wSum;
+              if (outA > 1e-5) {
+                horiz[dOff] = accR / wSum / outA;
+                horiz[dOff + 1] = accG / wSum / outA;
+                horiz[dOff + 2] = accB / wSum / outA;
+                horiz[dOff + 3] = outA;
+              }
+            }
+          }
+        }
+        const ratioY = Math.max(1.0, plan.scaleY);
+        const radY = computeAxisRadius(plan.scaleY, mode);
+        const resampled = new Uint8Array(expandedWidth * expandedHeight * 4);
+        for (let oy = 0; oy < expandedHeight; oy += 1) {
+          const gy = expandedY0 + oy + 0.5;
+          const srcY = gy * plan.scaleY - sourceY0;
+          const baseIdx = Math.floor(srcY);
+          const base = baseIdx + 0.5;
+          for (let ox = 0; ox < expandedWidth; ox += 1) {
+            let accR = 0;
+            let accG = 0;
+            let accB = 0;
+            let accA = 0;
+            let wSum = 0;
+            for (let k = -radY; k <= radY; k += 1) {
+              const wt = evalAxisWeight(base + k, srcY, plan.scaleY, ratioY, mode);
+              if (Math.abs(wt) < 1e-7) continue;
+              const sy = clampIntJs(baseIdx + k, 0, regionH - 1);
+              const sOff = (sy * expandedWidth + ox) * 4;
+              const a = horiz[sOff + 3];
+              accR += horiz[sOff] * a * wt;
+              accG += horiz[sOff + 1] * a * wt;
+              accB += horiz[sOff + 2] * a * wt;
+              accA += a * wt;
+              wSum += wt;
+            }
+            const dOff = (oy * expandedWidth + ox) * 4;
+            if (Math.abs(wSum) > 1e-6) {
+              const outA = accA / wSum;
+              if (outA > 1e-5) {
+                resampled[dOff] = roundClampU8Js((accR / wSum / outA) * 255);
+                resampled[dOff + 1] = roundClampU8Js((accG / wSum / outA) * 255);
+                resampled[dOff + 2] = roundClampU8Js((accB / wSum / outA) * 255);
+                resampled[dOff + 3] = roundClampU8Js(outA * 255);
+              }
+            }
+          }
+        }
+        cur = resampled;
+      }
+
+      if (sharpenEnabled) {
+        cur = usmSharpenRgba(
+          cur,
+          expandedWidth,
+          expandedHeight,
+          spatial.effUSM,
+          mangaFilter.antiMoire.sharpenRadius,
+          mangaFilter.antiMoire.sharpenThreshold,
+        );
+      }
+
+      const coreW = coreX1 - coreX;
+      for (let y = coreY; y < coreY1; y += 1) {
+        const srcRow = (y - expandedY0) * expandedWidth + (coreX - expandedX0);
+        const dstRow = y * targetWidth + coreX;
+        output.set(cur.subarray(srcRow * 4, (srcRow + coreW) * 4), dstRow * 4);
+      }
+    }
+  }
+  return { output, tileCount, plan };
+}
+
+test('reader filter: B4 furigana micro-doublet, knife-edge W_10_90, and anti-halo gate', async () => {
+  const { resolveScaleAdaptiveSpatial } = await loadFilterTypes();
+  const { runSpatialPipeline } = require('./export-filter-golden.cjs');
+
+  const srcW = 1200;
+  const srcH = 1200;
+  const chart = buildExtendedB4ZoneAChartJs(srcW, srcH);
+  const presets = [
+    { name: 'crisp_bw', descreen: 25, usm: 40, radius: 1.15, threshold: 4, isBalanced: false },
+    { name: 'balanced', descreen: 20, usm: 30, radius: 1.1, threshold: 4, isBalanced: true },
+  ];
+  const ratios = [1.0, 0.88, 0.72, 0.52];
+
+  for (const preset of presets) {
+    const antiMoire = {
+      enabled: true,
+      interpolation: 'mitchell',
+      descreen: preset.descreen,
+      scaleAdaptive: true,
+      dotKeep: false,
+      sharpenEnabled: true,
+      sharpenAmount: preset.usm,
+      sharpenRadius: preset.radius,
+      sharpenThreshold: preset.threshold,
+    };
+    for (const r of ratios) {
+      const dstW = Math.round(srcW * r);
+      const dstH = Math.round(srcH * r);
+      const out = runSpatialPipeline(chart.rgba, srcW, srcH, dstW, dstH, antiMoire, resolveScaleAdaptiveSpatial);
+      const scaleX = dstW / srcW;
+      const scaleY = dstH / srcH;
+
+      let checked = 0;
+      for (const sp of chart.doublets) {
+        if ((sp.strokeW + sp.gap) * r < 2.5) continue;
+        const mod = measureFuriganaValleyModulationJs(out, dstW, dstH, sp, scaleX, scaleY);
+        checked += 1;
+        const minReq = r >= 0.85 ? 0.85 : 0.45;
+        assert.ok(
+          mod >= minReq,
+          `[${preset.name} r=${r} ${sp.name}] ValleyModulation=${mod.toFixed(4)} < ${minReq}`,
+        );
+      }
+      assert.ok(checked > 0);
+
+      for (const ed of chart.edges) {
+        const em = measureKnifeEdgeJs(out, dstW, dstH, ed, scaleX, scaleY);
+        if (ed.lo === 0 && ed.hi === 255) {
+          assert.equal(em.overshoot, 0, `[${preset.name} r=${r} ${ed.name}] 0->255 overshoot=${em.overshoot}`);
+          assert.equal(em.undershoot, 0, `[${preset.name} r=${r} ${ed.name}] 0->255 undershoot=${em.undershoot}`);
+        } else {
+          const maxW = r >= 0.85 ? 1.35 : 1.65;
+          assert.ok(em.w1090 <= maxW, `[${preset.name} r=${r} ${ed.name}] W_10_90=${em.w1090.toFixed(3)} > ${maxW}`);
+          assert.ok(
+            em.outerOvershoot <= 6.0 && em.outerUndershoot <= 6.0,
+            `[${preset.name} r=${r} ${ed.name}] outerHalo=(+${em.outerOvershoot.toFixed(2)}/-${em.outerUndershoot.toFixed(2)}) > 6.0`,
+          );
+          const peakLim = r >= 0.85 ? 6.0 : preset.isBalanced ? 9.5 : 12.0;
+          assert.ok(
+            em.overshoot <= peakLim && em.undershoot <= peakLim,
+            `[${preset.name} r=${r} ${ed.name}] peak1px=(+${em.overshoot.toFixed(2)}/-${em.undershoot.toFixed(2)}) > ${peakLim}`,
+          );
+        }
+      }
+    }
+  }
+});
+
+test('reader filter: 800x3600 webtoon tiled seam (maxTextureSize=1536 vs untiled) <= 1 LSB', async () => {
+  const { resolveScaleAdaptiveSpatial, sanitizeMangaFilter } = await loadFilterTypes();
+  const { computeWebGLTilePlan } = await loadRenderer();
+  const goldenMod = require('./export-filter-golden.cjs');
+
+  const srcW = 800;
+  const srcH = 3600;
+  const dstW = 400;
+  const dstH = 1800;
+  const src = new Uint8Array(srcW * srcH * 4);
+  for (let y = 0; y < srcH; y += 1) {
+    let phase = (y + 100) % 400;
+    if (phase > 200) phase = 400 - phase;
+    const gy = 32 + (180 * phase) / 200;
+    for (let x = 0; x < srcW; x += 1) {
+      const gx = (35 * x) / (srcW - 1);
+      const v = roundClampU8Js(gy + gx);
+      const off = (y * srcW + x) * 4;
+      src[off] = v;
+      src[off + 1] = v;
+      src[off + 2] = v;
+      src[off + 3] = 255;
+    }
+  }
+  const drawLine = (xStart, slope, thickness) => {
+    const span = 430;
+    for (let y = 0; y < srcH; y += 1) {
+      const fx = xStart + y * slope;
+      let m = (fx - 340) % span;
+      if (m < 0) m += span;
+      const ix = Math.round(340 + m);
+      for (let dt = 0; dt < thickness; dt += 1) {
+        const px = ix + dt;
+        if (px >= 340 && px < 780) {
+          const off = (y * srcW + px) * 4;
+          src[off] = 10;
+          src[off + 1] = 10;
+          src[off + 2] = 10;
+          src[off + 3] = 255;
+        }
+      }
+    }
+  };
+  const rad = Math.PI / 180;
+  drawLine(360, Math.tan(30 * rad), 1);
+  drawLine(450, Math.tan(45 * rad), 2);
+  drawLine(560, Math.tan(60 * rad), 3);
+  drawLine(680, -Math.tan(45 * rad), 2);
+
+  const mangaFilter = sanitizeMangaFilter({
+    antiMoire: {
+      enabled: true,
+      interpolation: 'mitchell',
+      descreen: 25,
+      scaleAdaptive: true,
+      dotKeep: false,
+      sharpenEnabled: true,
+      sharpenAmount: 40,
+      sharpenRadius: 1.15,
+      sharpenThreshold: 4,
+    },
+  });
+
+  const untiled = goldenMod.runSpatialPipeline(
+    src,
+    srcW,
+    srcH,
+    dstW,
+    dstH,
+    mangaFilter.antiMoire,
+    resolveScaleAdaptiveSpatial,
+  );
+  const tiledRes = runWebGLTiledSpatialJs(src, srcW, srcH, dstW, dstH, mangaFilter, 1536, {
+    computeWebGLTilePlan,
+    resolveScaleAdaptiveSpatial,
+    descreenRgbaBySigma: goldenMod.descreenRgbaBySigma,
+    usmSharpenRgba: goldenMod.usmSharpenRgba,
+    evalAxisWeight: goldenMod.evalAxisWeight,
+    computeAxisRadius: goldenMod.computeAxisRadius,
+  });
+  assert.ok(tiledRes.tileCount >= 3, `expected >= 3 vertical tiles at maxTextureSize=1536, got ${tiledRes.tileCount}`);
+
+  const seams = [];
+  for (let sy = tiledRes.plan.maxCoreHeight; sy < dstH; sy += tiledRes.plan.maxCoreHeight) {
+    seams.push(sy);
+  }
+  assert.ok(seams.length >= 2, `expected >= 2 internal seams, got ${seams.join(',')}`);
+
+  const rowMean = (buf, y) => {
+    let sum = 0;
+    for (let x = 20; x < 140; x += 1) sum += sampleLumaRgbaJs(buf, dstW, x, y);
+    return sum / 120;
+  };
+
+  let maxSeamDiff = 0;
+  for (const sy of seams) {
+    for (let y = Math.max(0, sy - 2); y <= Math.min(dstH - 1, sy + 1); y += 1) {
+      for (let x = 0; x < dstW; x += 1) {
+        const off = (y * dstW + x) * 4;
+        for (let c = 0; c < 4; c += 1) {
+          const d = Math.abs(tiledRes.output[off + c] - untiled[off + c]);
+          if (d > maxSeamDiff) maxSeamDiff = d;
+        }
+      }
+    }
+    const seamGrad = Math.abs(rowMean(tiledRes.output, sy) - rowMean(tiledRes.output, sy - 1));
+    const adj = [];
+    for (let dy = -8; dy <= 7; dy += 1) {
+      if (dy === -1) continue;
+      if (sy + dy >= 0 && sy + dy + 1 < dstH) {
+        adj.push(Math.abs(rowMean(tiledRes.output, sy + dy + 1) - rowMean(tiledRes.output, sy + dy)));
+      }
+    }
+    adj.sort((a, b) => a - b);
+    const med = adj[Math.floor(adj.length / 2)];
+    const ratio = med > 1e-6 ? seamGrad / med : 1.0;
+    assert.ok(
+      ratio >= 0.95 && ratio <= 1.05,
+      `Webtoon seam y=${sy} gradient 1st-diff ratio=${ratio.toFixed(4)} outside [0.95, 1.05]`,
+    );
+  }
+  assert.ok(maxSeamDiff <= 1, `Webtoon 800x3600 maxSeamAbsDiff=${maxSeamDiff} > 1 LSB`);
+});
+
+test('reader filter: 200 deterministic odd-prime / extreme-aspect geometry parity (seed 0x4D415031)', async () => {
+  const { resolveScaleAdaptiveSpatial, sanitizeMangaFilter } = await loadFilterTypes();
+  const { computeWebGLTilePlan } = await loadRenderer();
+  const goldenMod = require('./export-filter-golden.cjs');
+
+  const kernels = ['lanczos3', 'spline36', 'mitchell', 'bicubic', 'bilinear', 'area'];
+  const primes = [
+    7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83,
+    89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167,
+    173, 179, 181, 191, 193, 197, 199, 211, 223, 227, 229, 233, 239, 241,
+  ];
+  const descreenChoices = [0, 20, 25, 40];
+  const usmChoices = [0, 30, 40];
+
+  const cases = [
+    { srcW: 19, srcH: 1023, dstW: 13, dstH: 697, kernel: 'mitchell', descreen: 25, usm: 40, seed: 1 },
+    { srcW: 777, srcH: 31, dstW: 419, dstH: 17, kernel: 'lanczos3', descreen: 20, usm: 30, seed: 2 },
+    { srcW: 1403, srcH: 1871, dstW: 659, dstH: 879, kernel: 'mitchell', descreen: 25, usm: 40, seed: 3 },
+    { srcW: 61, srcH: 2053, dstW: 37, dstH: 1249, kernel: 'spline36', descreen: 25, usm: 35, seed: 4 },
+  ];
+
+  let state = 0x4d415031 >>> 0;
+  const nextU32 = () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state;
+  };
+  for (let i = 4; i < 200; i += 1) {
+    let sw = primes[nextU32() % primes.length];
+    let sh = primes[nextU32() % primes.length];
+    if (i % 9 === 0) {
+      sw = primes[nextU32() % 8];
+      sh = 251 + (nextU32() % 250);
+      if (sh % 2 === 0) sh += 1;
+    } else if (i % 9 === 4) {
+      sw = 251 + (nextU32() % 250);
+      if (sw % 2 === 0) sw += 1;
+      sh = primes[nextU32() % 8];
+    }
+    const bucket = i % 10;
+    let r = 1.0;
+    if (bucket === 0) r = 0.11 + (nextU32() % 50) / 1000;
+    else if (bucket <= 3) r = 0.25 + (nextU32() % 350) / 1000;
+    else if (bucket <= 6) r = 0.6 + (nextU32() % 350) / 1000;
+    else r = 0.95 + (nextU32() % 1551) / 1000;
+    let dw = Math.max(2, Math.round(sw * r));
+    let dh = Math.max(2, Math.round(sh * r));
+    if (dw * dh > 350000) {
+      dw = Math.max(2, Math.round(sw * 0.73));
+      dh = Math.max(2, Math.round(sh * 0.73));
+    }
+    cases.push({
+      srcW: sw,
+      srcH: sh,
+      dstW: dw,
+      dstH: dh,
+      kernel: kernels[nextU32() % kernels.length],
+      descreen: descreenChoices[nextU32() % 4],
+      usm: usmChoices[nextU32() % 3],
+      seed: i + 1,
+    });
+  }
+  assert.equal(cases.length, 200);
+
+  const buildSrc = (w, h, seed) => {
+    const buf = new Uint8Array(w * h * 4);
+    const denX = Math.max(1, w - 1);
+    const denY = Math.max(1, h - 1);
+    for (let y = 0; y < h; y += 1) {
+      const fy = y / denY;
+      for (let x = 0; x < w; x += 1) {
+        const fx = x / denX;
+        const phase = (x * 37 + y * 91 + seed * 131) & 0xff;
+        let r = roundClampU8Js(30 + 180 * fx + 30 * Math.sin((x + y + seed) * 0.35));
+        let g = roundClampU8Js(25 + 190 * fy + 25 * Math.cos((x * 2 - y + seed) * 0.27));
+        let b = roundClampU8Js(40 + 140 * 0.5 * (fx + fy) + (phase % 32));
+        if ((x + y + seed) % 17 === 0) {
+          r = 18;
+          g = 22;
+          b = 26;
+        }
+        const off = (y * w + x) * 4;
+        buf[off] = r;
+        buf[off + 1] = g;
+        buf[off + 2] = b;
+        buf[off + 3] = 255;
+      }
+    }
+    return buf;
+  };
+
+  let tiledVerified = 0;
+  let maxTiledDiff = 0;
+  for (let i = 0; i < cases.length; i += 1) {
+    const tc = cases[i];
+    const mangaFilter = sanitizeMangaFilter({
+      antiMoire: {
+        enabled: true,
+        interpolation: tc.kernel,
+        descreen: tc.descreen,
+        scaleAdaptive: true,
+        dotKeep: false,
+        sharpenEnabled: tc.usm > 0,
+        sharpenAmount: tc.usm,
+        sharpenRadius: 1.15,
+        sharpenThreshold: 0,
+      },
+    });
+    const plan = computeWebGLTilePlan(tc.srcW, tc.srcH, tc.dstW, tc.dstH, mangaFilter, 2048);
+    assert.ok(plan.maxCoreWidth >= 16 && plan.maxCoreHeight >= 16, `case ${i} invalid tile plan`);
+    assert.ok(Number.isFinite(plan.scaleX) && Number.isFinite(plan.scaleY), `case ${i} NaN scale`);
+
+    const src = buildSrc(tc.srcW, tc.srcH, tc.seed);
+    const out = goldenMod.runSpatialPipeline(
+      src,
+      tc.srcW,
+      tc.srcH,
+      tc.dstW,
+      tc.dstH,
+      mangaFilter.antiMoire,
+      resolveScaleAdaptiveSpatial,
+    );
+    assert.equal(out.length, tc.dstW * tc.dstH * 4, `case ${i} output length`);
+    for (let j = 0; j < out.length; j += 4) {
+      assert.equal(out[j + 3], 255, `case ${i} opaque alpha drift`);
+    }
+
+    // Cross-check tiled WebGL pipeline vs untiled on all 4 extreme-aspect cases plus every 25th case.
+    if (i < 4 || i % 25 === 0) {
+      const tileCap = Math.max(256, Math.min(1024, Math.max(tc.srcW, tc.srcH, tc.dstW, tc.dstH) - 1));
+      const smallPlan = computeWebGLTilePlan(tc.srcW, tc.srcH, tc.dstW, tc.dstH, mangaFilter, tileCap);
+      if (smallPlan.fitsTileLimit) {
+        const tiled = runWebGLTiledSpatialJs(src, tc.srcW, tc.srcH, tc.dstW, tc.dstH, mangaFilter, tileCap, {
+          computeWebGLTilePlan,
+          resolveScaleAdaptiveSpatial,
+          descreenRgbaBySigma: goldenMod.descreenRgbaBySigma,
+          usmSharpenRgba: goldenMod.usmSharpenRgba,
+          evalAxisWeight: goldenMod.evalAxisWeight,
+          computeAxisRadius: goldenMod.computeAxisRadius,
+        });
+        for (let j = 0; j < out.length; j += 1) {
+          const d = Math.abs(tiled.output[j] - out[j]);
+          if (d > maxTiledDiff) maxTiledDiff = d;
+          assert.ok(d <= 1, `case ${i} (${tc.srcW}x${tc.srcH}->${tc.dstW}x${tc.dstH}) tiled diff=${d} > 1`);
+        }
+        tiledVerified += 1;
+      }
+    }
+  }
+  assert.ok(tiledVerified >= 6, `expected >= 6 tiled odd-prime parity checks, got ${tiledVerified}`);
+  assert.ok(maxTiledDiff <= 1, `maxTiledDiff=${maxTiledDiff} > 1`);
+});

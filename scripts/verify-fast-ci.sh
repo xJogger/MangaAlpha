@@ -106,7 +106,7 @@ fi
 
 total_start="$(date +%s)"
 
-echo "=== [fast_ci 1/11] Working-tree privacy & secret scan ==="
+echo "=== [fast_ci 1/12] Working-tree privacy & secret scan ==="
 privacy_json="${TMP_DIR}/privacy.json"
 privacy_rc=0
 set +e
@@ -146,7 +146,7 @@ if [[ "${privacy_rc}" -ne 0 || "${privacy_violations}" -ne 0 ]]; then
 fi
 echo "[PASS] privacy-history-scan.py --working-tree (0 violations)"
 
-echo "=== [fast_ci 2/11] Decisions ledger parity (scripts/verify-decisions.py) ==="
+echo "=== [fast_ci 2/12] Decisions ledger parity (scripts/verify-decisions.py) ==="
 decisions_checked=false
 decisions_rc=0
 if [[ -f "${REPO_ROOT}/scripts/verify-decisions.py" ]]; then
@@ -168,7 +168,7 @@ else
 fi
 
 # INVARIANT(§6.13): chain multi-statement subshells with explicit `&&` because `|| rc=$?` suppresses `set -e`.
-echo "=== [fast_ci 3/11] UI bundle & reader-return syntax check ==="
+echo "=== [fast_ci 3/12] UI bundle & reader-return syntax check ==="
 ui_bundle_args=(--check)
 if [[ "${IS_REAL_REPO}" -eq 1 && "${NO_RECEIPT}" -eq 0 ]]; then
   ui_bundle_args=(--check --require-tsc)
@@ -193,7 +193,7 @@ if [[ "${IS_REAL_REPO}" -eq 1 && "${NO_RECEIPT}" -eq 0 ]] || grep -q 'OK \[tsc\]
 fi
 echo "[PASS] UI bundle & syntax check (${ui_bundle_args[*]}, ui_tsc_checked=${ui_tsc_checked})"
 
-echo "=== [fast_ci 4/11] Node test suites (scripts/*.test.cjs) ==="
+echo "=== [fast_ci 4/12] Node test suites (scripts/*.test.cjs) ==="
 node_tests_rc=0
 (
   cd "${REPO_ROOT}" \
@@ -208,7 +208,7 @@ if [[ "${node_tests_rc}" -ne 0 ]]; then
 fi
 echo "[PASS] Node test suites"
 
-echo "=== [fast_ci 5/11] Python unit tests (scripts/, scripts/ci/, scripts/heavy-verify/) ==="
+echo "=== [fast_ci 5/12] Python unit tests (scripts/, scripts/ci/, scripts/heavy-verify/) ==="
 py_tests_rc=0
 (
   cd "${REPO_ROOT}" \
@@ -224,7 +224,25 @@ if [[ "${py_tests_rc}" -ne 0 ]]; then
 fi
 echo "[PASS] Python unit tests"
 
-echo "=== [fast_ci 6/11] go vet ./... ==="
+echo "=== [fast_ci 6/12] Cross-language differential parity (scripts/verify-cross-lang-parity.py) ==="
+cross_lang_parity_checked=false
+cross_lang_parity_rc=0
+if [[ -f "${REPO_ROOT}/scripts/verify-cross-lang-parity.py" ]]; then
+  cross_lang_parity_checked=true
+  (
+    cd "${REPO_ROOT}" \
+      && PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/verify-cross-lang-parity.py" --repo "${REPO_ROOT}"
+  ) || cross_lang_parity_rc=$?
+  if [[ "${cross_lang_parity_rc}" -ne 0 ]]; then
+    echo "[FAIL] scripts/verify-cross-lang-parity.py failed (rc=${cross_lang_parity_rc})" >&2
+    exit "${cross_lang_parity_rc}"
+  fi
+  echo "[PASS] scripts/verify-cross-lang-parity.py"
+else
+  echo "[INFO] scripts/verify-cross-lang-parity.py not present in fixture repo; skipping."
+fi
+
+echo "=== [fast_ci 7/12] go vet ./... ==="
 go_vet_rc=0
 (
   cd "${REPO_ROOT}" \
@@ -236,7 +254,7 @@ if [[ "${go_vet_rc}" -ne 0 ]]; then
 fi
 echo "[PASS] go vet ./..."
 
-echo "=== [fast_ci 7/11] GOOS=windows GOARCH=amd64 go vet ./... ==="
+echo "=== [fast_ci 8/12] GOOS=windows GOARCH=amd64 go vet ./... ==="
 go_vet_windows_rc=0
 (
   cd "${REPO_ROOT}" \
@@ -248,7 +266,7 @@ if [[ "${go_vet_windows_rc}" -ne 0 ]]; then
 fi
 echo "[PASS] GOOS=windows GOARCH=amd64 go vet ./..."
 
-echo "=== [fast_ci 8/11] Pure-Go mobile export build (CGO_ENABLED=0 go build ./mobile/...) ==="
+echo "=== [fast_ci 9/12] Pure-Go mobile export build (CGO_ENABLED=0 go build ./mobile/...) ==="
 mobile_build_checked=false
 mobile_build_rc=0
 if [[ -d "${REPO_ROOT}/mobile" ]]; then
@@ -266,7 +284,7 @@ else
   echo "[INFO] mobile/ directory not present in fixture repo; skipping."
 fi
 
-echo "=== [fast_ci 9/11] golangci-lint run --timeout=5m ==="
+echo "=== [fast_ci 10/12] golangci-lint run --timeout=5m ==="
 golangci_lint_checked=false
 golangci_lint_rc=0
 if [[ "${IS_REAL_REPO}" -eq 0 ]]; then
@@ -289,7 +307,7 @@ else
   echo "[WARN] golangci-lint not found on PATH/~/.local/bin/GOPATH; skipping (--no-receipt mode)."
 fi
 
-echo "=== [fast_ci 10/11] govulncheck ./... ==="
+echo "=== [fast_ci 11/12] govulncheck ./... ==="
 govulncheck_checked=false
 govulncheck_rc=0
 if [[ "${IS_REAL_REPO}" -eq 0 ]]; then
@@ -314,7 +332,7 @@ else
   echo "[WARN] govulncheck not found on PATH/~/.local/bin/GOPATH; skipping (--no-receipt mode)."
 fi
 
-echo "=== [fast_ci 11/11] Optional sibling docs drift check ==="
+echo "=== [fast_ci 12/12] Optional sibling docs drift check ==="
 DOCS_REPO="${DOCS_REPO_DIR:-${MA_DOCS_REPO:-$(cd "${REPO_ROOT}/.." && pwd)/MangaAlpha-docs}}"
 docs_drift_checked=false
 docs_drift_rc=0
@@ -358,7 +376,9 @@ fi
 
 metrics_json="$(PYTHONDONTWRITEBYTECODE=1 python3 - \
   "${privacy_rc}" "${privacy_violations}" "${decisions_checked}" "${decisions_rc}" \
-  "${ui_bundle_rc}" "${ui_tsc_checked}" "${node_tests_rc}" "${py_tests_rc}" "${go_vet_rc}" "${go_vet_windows_rc}" \
+  "${ui_bundle_rc}" "${ui_tsc_checked}" "${node_tests_rc}" "${py_tests_rc}" \
+  "${cross_lang_parity_checked}" "${cross_lang_parity_rc}" \
+  "${go_vet_rc}" "${go_vet_windows_rc}" \
   "${mobile_build_checked}" "${mobile_build_rc}" \
   "${golangci_lint_checked}" "${golangci_lint_rc}" \
   "${govulncheck_checked}" "${govulncheck_rc}" \
@@ -375,17 +395,19 @@ print(json.dumps({
     "ui_tsc_checked": sys.argv[6] == "true",
     "node_tests_rc": int(sys.argv[7]),
     "py_tests_rc": int(sys.argv[8]),
-    "go_vet_rc": int(sys.argv[9]),
-    "go_vet_windows_rc": int(sys.argv[10]),
-    "mobile_build_checked": sys.argv[11] == "true",
-    "mobile_build_rc": int(sys.argv[12]),
-    "golangci_lint_checked": sys.argv[13] == "true",
-    "golangci_lint_rc": int(sys.argv[14]),
-    "govulncheck_checked": sys.argv[15] == "true",
-    "govulncheck_rc": int(sys.argv[16]),
-    "docs_drift_checked": sys.argv[17] == "true",
-    "docs_drift_rc": int(sys.argv[18]),
-    "duration_seconds": int(sys.argv[19]),
+    "cross_lang_parity_checked": sys.argv[9] == "true",
+    "cross_lang_parity_rc": int(sys.argv[10]),
+    "go_vet_rc": int(sys.argv[11]),
+    "go_vet_windows_rc": int(sys.argv[12]),
+    "mobile_build_checked": sys.argv[13] == "true",
+    "mobile_build_rc": int(sys.argv[14]),
+    "golangci_lint_checked": sys.argv[15] == "true",
+    "golangci_lint_rc": int(sys.argv[16]),
+    "govulncheck_checked": sys.argv[17] == "true",
+    "govulncheck_rc": int(sys.argv[18]),
+    "docs_drift_checked": sys.argv[19] == "true",
+    "docs_drift_rc": int(sys.argv[20]),
+    "duration_seconds": int(sys.argv[21]),
 }, sort_keys=True))
 PY
 )"

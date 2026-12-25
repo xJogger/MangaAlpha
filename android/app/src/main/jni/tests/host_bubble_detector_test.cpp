@@ -25,6 +25,20 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(__SANITIZE_ADDRESS__)
+#define MA_BUBBLE_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define MA_BUBBLE_HAS_ASAN 1
+#endif
+#endif
+
+#if defined(MA_BUBBLE_HAS_ASAN)
+#include <sanitizer/allocator_interface.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 #if defined(BUBBLE_ENABLE_PTHREAD_POOL)
 #include <pthread.h>
 #endif
@@ -7354,6 +7368,790 @@ static bool testWaveA1ColorPageChromaBarrierAndBwZeroLsb() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// 70. M2-P1-Quality: Bubble Sticker 3D Edge Metrics (RoiBorderClipPixels == 0,
+//     RimDarkBleedRatio <= 0.025, ContourJaggednessTV) + +/-5px 5-point tap
+//     jitter pairwise IoU >= 0.90 across 4 morphologies (round, tall ellipse,
+//     conjoined double bubble with thin neck, spiky burst/explosion).
+// ---------------------------------------------------------------------------
+
+static size_t queryBubbleAllocatedBytes() {
+#if defined(MA_BUBBLE_HAS_ASAN)
+    return __sanitizer_get_current_allocated_bytes();
+#elif defined(__GLIBC__)
+    return mallinfo2().uordblks;
+#else
+    return 0u;
+#endif
+}
+
+struct Bubble3DEdgeMetricsC {
+    int32_t roiBorderClipPixels = 0;
+    double rimDarkBleedRatio = 0.0;
+    double contourJaggednessTv = 0.0;
+    int32_t fgPixels = 0;
+    int32_t rimPixels = 0;
+    int32_t contourLen = 0;
+    double medianInteriorLuma = 0.0;
+};
+
+static Bubble3DEdgeMetricsC measureBubble3DEdgeMetrics(
+    const uint8_t* rgba,
+    int32_t w,
+    int32_t h,
+    int32_t stride,
+    bool touchLeft,
+    bool touchRight,
+    bool touchTop,
+    bool touchBottom,
+    const uint8_t* expectedFgMaskOrNull = nullptr) {
+    Bubble3DEdgeMetricsC m{};
+    if (!rgba || w <= 2 || h <= 2) return m;
+
+    // 1. RoiBorderClipPixels: outer 1px borders that are NOT physical page edges must have 0 pixels with alpha > 4.
+    for (int32_t x = 0; x < w; ++x) {
+        if (!touchTop && rgba[static_cast<size_t>(x) * 4u + 3u] > 4u) ++m.roiBorderClipPixels;
+        if (!touchBottom && rgba[static_cast<size_t>(h - 1) * static_cast<size_t>(stride) + static_cast<size_t>(x) * 4u + 3u] > 4u) {
+            ++m.roiBorderClipPixels;
+        }
+    }
+    for (int32_t y = 1; y < h - 1; ++y) {
+        const uint8_t* row = rgba + static_cast<size_t>(y) * static_cast<size_t>(stride);
+        if (!touchLeft && row[3u] > 4u) ++m.roiBorderClipPixels;
+        if (!touchRight && row[static_cast<size_t>(w - 1) * 4u + 3u] > 4u) ++m.roiBorderClipPixels;
+    }
+
+    const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+    uint8_t* bin = static_cast<uint8_t*>(calloc(n, 1u));
+    uint8_t* luma = static_cast<uint8_t*>(calloc(n, 1u));
+    int32_t hist[256] = {0};
+    for (int32_t y = 0; y < h; ++y) {
+        const uint8_t* row = rgba + static_cast<size_t>(y) * static_cast<size_t>(stride);
+        for (int32_t x = 0; x < w; ++x) {
+            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+            const uint8_t a = row[x * 4 + 3];
+            uint8_t sr = row[x * 4 + 0];
+            uint8_t sg = row[x * 4 + 1];
+            uint8_t sb = row[x * 4 + 2];
+            if (a > 0u && a < 255u) {
+                sr = static_cast<uint8_t>((static_cast<int32_t>(sr) * 255 + a / 2) / a > 255 ? 255 : (static_cast<int32_t>(sr) * 255 + a / 2) / a);
+                sg = static_cast<uint8_t>((static_cast<int32_t>(sg) * 255 + a / 2) / a > 255 ? 255 : (static_cast<int32_t>(sg) * 255 + a / 2) / a);
+                sb = static_cast<uint8_t>((static_cast<int32_t>(sb) * 255 + a / 2) / a > 255 ? 255 : (static_cast<int32_t>(sb) * 255 + a / 2) / a);
+            }
+            const uint8_t lv = static_cast<uint8_t>((54 * sr + 183 * sg + 19 * sb + 128) >> 8);
+            luma[idx] = lv;
+            if (a >= 128u) {
+                bin[idx] = 1u;
+                ++m.fgPixels;
+                ++hist[lv];
+            }
+        }
+    }
+
+    if (m.fgPixels == 0) {
+        free(bin);
+        free(luma);
+        return m;
+    }
+
+    // Median interior luma of alpha >= 128.
+    int32_t cum = 0;
+    const int32_t halfFg = m.fgPixels / 2;
+    for (int32_t v = 0; v < 256; ++v) {
+        cum += hist[v];
+        if (cum >= halfFg) {
+            m.medianInteriorLuma = static_cast<double>(v);
+            break;
+        }
+    }
+
+    // 2. RimDarkBleedRatio: pixels in the 2px inner rim of `alpha >= 128` that are dark
+    //    (< medianInteriorLuma - 45) AND outside the bubble's own ground-truth foreground
+    //    (or, when expectedFgMaskOrNull == nullptr, raw dark pixels in the 2px inner rim).
+    const double darkThresh = m.medianInteriorLuma - 45.0;
+    int32_t rimDarkCount = 0;
+    for (int32_t y = 0; y < h; ++y) {
+        for (int32_t x = 0; x < w; ++x) {
+            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+            if (!bin[idx]) continue;
+            bool nearOutside = false;
+            for (int32_t dy = -2; dy <= 2 && !nearOutside; ++dy) {
+                for (int32_t dx = -2; dx <= 2; ++dx) {
+                    if (abs(dx) + abs(dy) > 2) continue;
+                    const int32_t nx = x + dx;
+                    const int32_t ny = y + dy;
+                    if (nx < 0 || nx >= w || ny < 0 || ny >= h || !bin[static_cast<size_t>(ny) * static_cast<size_t>(w) + static_cast<size_t>(nx)]) {
+                        nearOutside = true;
+                        break;
+                    }
+                }
+            }
+            if (!nearOutside) continue;
+            ++m.rimPixels;
+            if (static_cast<double>(luma[idx]) < darkThresh) {
+                if (!expectedFgMaskOrNull || expectedFgMaskOrNull[idx] == 0u) {
+                    ++rimDarkCount;
+                }
+            }
+        }
+    }
+    m.rimDarkBleedRatio = m.rimPixels > 0 ? static_cast<double>(rimDarkCount) / static_cast<double>(m.rimPixels) : 0.0;
+
+    // 3. ContourJaggednessTV: Moore-neighbor outer contour trace + step-8 tangent turning TV / (2*pi).
+    //    Start from leftmost foreground pixel near mid-height to avoid degree-1 spike tips.
+    int32_t startX = -1, startY = -1;
+    const int32_t midRow = h / 2;
+    for (int32_t dr = 0; dr < h && startY < 0; ++dr) {
+        const int32_t candY[2] = {midRow - dr, midRow + dr};
+        const int32_t nCand = (dr == 0) ? 1 : 2;
+        for (int32_t ci = 0; ci < nCand && startY < 0; ++ci) {
+            const int32_t y = candY[ci];
+            if (y < 0 || y >= h) continue;
+            for (int32_t x = 0; x < w; ++x) {
+                if (bin[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)]) {
+                    startX = x;
+                    startY = y;
+                    break;
+                }
+            }
+        }
+    }
+    if (startX >= 0) {
+        static const int32_t ddx[8] = {1, 1, 0, -1, -1, -1, 0, 1};
+        static const int32_t ddy[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+        const int32_t maxPts = (w + h) * 8 + 64;
+        int32_t* cxArr = static_cast<int32_t*>(malloc(static_cast<size_t>(maxPts) * sizeof(int32_t)));
+        int32_t* cyArr = static_cast<int32_t*>(malloc(static_cast<size_t>(maxPts) * sizeof(int32_t)));
+        int32_t cnt = 0;
+        int32_t curX = startX, curY = startY;
+        int32_t backDir = 4; // came from left (outside)
+        int32_t firstDir = -1;
+        for (int32_t step = 0; step < maxPts; ++step) {
+            cxArr[cnt] = curX;
+            cyArr[cnt] = curY;
+            ++cnt;
+            int32_t foundDir = -1;
+            for (int32_t k = 1; k <= 8; ++k) {
+                const int32_t dir = (backDir + k) & 7;
+                const int32_t nx = curX + ddx[dir];
+                const int32_t ny = curY + ddy[dir];
+                if (nx >= 0 && nx < w && ny >= 0 && ny < h &&
+                    bin[static_cast<size_t>(ny) * static_cast<size_t>(w) + static_cast<size_t>(nx)]) {
+                    foundDir = dir;
+                    break;
+                }
+            }
+            if (foundDir < 0) break;
+            if (cnt == 1) {
+                firstDir = foundDir;
+            } else if (curX == startX && curY == startY && foundDir == firstDir) {
+                --cnt;
+                break;
+            }
+            curX += ddx[foundDir];
+            curY += ddy[foundDir];
+            backDir = (foundDir + 4) & 7;
+        }
+        m.contourLen = cnt;
+        const int32_t strideK = 8;
+        if (cnt >= strideK * 3) {
+            double totalTurn = 0.0;
+            for (int32_t i = 0; i < cnt; ++i) {
+                const int32_t ip = (i - strideK + cnt) % cnt;
+                const int32_t in = (i + strideK) % cnt;
+                const double vx1 = static_cast<double>(cxArr[i] - cxArr[ip]);
+                const double vy1 = static_cast<double>(cyArr[i] - cyArr[ip]);
+                const double vx2 = static_cast<double>(cxArr[in] - cxArr[i]);
+                const double vy2 = static_cast<double>(cyArr[in] - cyArr[i]);
+                const double cross = vx1 * vy2 - vy1 * vx2;
+                const double dot = vx1 * vx2 + vy1 * vy2;
+                totalTurn += fabs(atan2(cross, dot));
+            }
+            // Scale by 1 / (strideK * 2*pi) because each discrete corner is traversed strideK times by the chord window.
+            m.contourJaggednessTv = totalTurn / (static_cast<double>(strideK) * 2.0 * 3.14159265358979323846);
+        }
+        free(cxArr);
+        free(cyArr);
+    }
+
+    free(bin);
+    free(luma);
+    return m;
+}
+
+static bool testM2Bubble3DEdgeMetricsAnd5PointJitterIou() {
+    // Load production .mabm model (prefer App-Pro S=384, fallback Web-Fast S=320).
+    const char* prodPaths[2] = {
+        "android/app/src/standard/assets/bubble_micro_unet_v2.mabm",
+        "web/reader/public/models/bubble_micro_unet_v2.mabm",
+    };
+    BubbleMicroUNetModelC model;
+    bubbleMicroUNetModelInit(&model);
+    for (int pi = 0; pi < 2 && !model.loaded; ++pi) {
+        FILE* fp = fopen(prodPaths[pi], "rb");
+        if (!fp) continue;
+        fseek(fp, 0, SEEK_END);
+        const long fsz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (fsz > 64 && fsz < 16 * 1024 * 1024) {
+            uint8_t* raw = static_cast<uint8_t*>(malloc(static_cast<size_t>(fsz)));
+            if (raw && fread(raw, 1u, static_cast<size_t>(fsz), fp) == static_cast<size_t>(fsz)) {
+                (void)bubbleMicroUNetModelLoad(&model, raw, static_cast<size_t>(fsz));
+            }
+            free(raw);
+        }
+        fclose(fp);
+    }
+    CHECK(model.loaded == 1u, "M2-3D: production .mabm model must load cleanly");
+
+    BubbleMicroUNetArenaC arena;
+    bubbleMicroUNetArenaInit(&arena);
+    CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &model) == BUBBLE_STATUS_OK, "M2-3D: arena ensure failed");
+
+    const int32_t S = static_cast<int32_t>(model.inputSize);
+    const size_t gridN = static_cast<size_t>(S) * static_cast<size_t>(S);
+    const int32_t pageW = 800;
+    const int32_t pageH = 1000;
+    const size_t pageN = static_cast<size_t>(pageW) * static_cast<size_t>(pageH);
+
+    // Non-tautological self-checks for our 3D edge metric probe:
+    // (a) Border-clipped box must report roiBorderClipPixels > 0.
+    // (b) Dark-bleed patch attached to clean white circle must raise rimDarkBleedRatio > 0.08.
+    // (c) Sawtooth staircase circle must produce much higher contourJaggednessTv than smooth circle.
+    {
+        TestImage smoothImg, jaggedImg, bleedImg, clipImg;
+        CHECK(smoothImg.init(160, 160, 0) && jaggedImg.init(160, 160, 0) &&
+                  bleedImg.init(160, 160, 0) && clipImg.init(160, 160, 0),
+              "M2-3D sanity init failed");
+        for (int32_t y = 0; y < 160; ++y) {
+            for (int32_t x = 0; x < 160; ++x) {
+                const double dx = static_cast<double>(x - 80);
+                const double dy = static_cast<double>(y - 80);
+                const double d = hypot(dx, dy);
+                const double ang = atan2(dy, dx);
+                if (d <= 50.0) {
+                    smoothImg.setPixel(x, y, 252, 252, 252, 255);
+                    bleedImg.setPixel(x, y, 252, 252, 252, 255);
+                } else {
+                    smoothImg.setPixel(x, y, 0, 0, 0, 0);
+                    bleedImg.setPixel(x, y, 0, 0, 0, 0);
+                }
+                if (d <= 50.0 && d >= 47.0 && dx > 0.0) {
+                    bleedImg.setPixel(x, y, 20, 20, 20, 255); // dark bleed along half the rim
+                }
+                const double sawR = 50.0 + ((static_cast<int32_t>(floor((ang + 4.0) * 16.0)) & 1) ? 8.0 : -8.0);
+                if (d <= sawR) {
+                    jaggedImg.setPixel(x, y, 252, 252, 252, 255);
+                } else {
+                    jaggedImg.setPixel(x, y, 0, 0, 0, 0);
+                }
+                if (x < 40 && y >= 40 && y < 120) {
+                    clipImg.setPixel(x, y, 252, 252, 252, 255);
+                } else {
+                    clipImg.setPixel(x, y, 0, 0, 0, 0);
+                }
+            }
+        }
+        const Bubble3DEdgeMetricsC mSmooth = measureBubble3DEdgeMetrics(smoothImg.rgba, 160, 160, smoothImg.stride, false, false, false, false);
+        const Bubble3DEdgeMetricsC mJagged = measureBubble3DEdgeMetrics(jaggedImg.rgba, 160, 160, jaggedImg.stride, false, false, false, false);
+        const Bubble3DEdgeMetricsC mBleed = measureBubble3DEdgeMetrics(bleedImg.rgba, 160, 160, bleedImg.stride, false, false, false, false);
+        const Bubble3DEdgeMetricsC mClip = measureBubble3DEdgeMetrics(clipImg.rgba, 160, 160, clipImg.stride, false, false, false, false);
+        CHECK(mSmooth.roiBorderClipPixels == 0 && mClip.roiBorderClipPixels >= 70,
+              "M2-3D sanity clip failed: smooth=%d clip=%d", mSmooth.roiBorderClipPixels, mClip.roiBorderClipPixels);
+        CHECK(mSmooth.rimDarkBleedRatio == 0.0 && mBleed.rimDarkBleedRatio > 0.20,
+              "M2-3D sanity bleed failed: smooth=%.4f bleed=%.4f", mSmooth.rimDarkBleedRatio, mBleed.rimDarkBleedRatio);
+        CHECK(mSmooth.contourJaggednessTv < 1.5 && mJagged.contourJaggednessTv > mSmooth.contourJaggednessTv * 3.0,
+              "M2-3D sanity jagged failed: smooth=%.3f jagged=%.3f", mSmooth.contourJaggednessTv, mJagged.contourJaggednessTv);
+    }
+
+    struct MorphSpec {
+        const char* name;
+        int32_t tapX;
+        int32_t tapY;
+        int32_t roiSpan;
+        double maxTv;
+        bool frameless;
+    };
+    const MorphSpec morphs[5] = {
+        {"round", 400, 480, 380, 2.5, false},
+        {"tall_ellipse", 400, 480, 520, 2.5, false},
+        {"conjoined_double", 395, 420, 480, 4.5, false},
+        {"spiky_burst", 400, 480, 460, 14.0, false},
+        {"frameless_clean", 400, 480, 380, 2.5, true},
+    };
+    const int32_t jitterPts[5][2] = {{0, 0}, {-5, -5}, {5, -5}, {-5, 5}, {5, 5}};
+    bubbleMicroUNetSetThreadCount(4);
+
+    float* inBuf = static_cast<float*>(malloc(static_cast<size_t>(model.inChannels) * gridN * sizeof(float)));
+    float* probSticker = static_cast<float*>(malloc(gridN * sizeof(float)));
+    float* probRim = static_cast<float*>(malloc(gridN * sizeof(float)));
+    float* probNeck = static_cast<float*>(malloc(gridN * sizeof(float)));
+    float* cleanSticker = static_cast<float*>(malloc(gridN * sizeof(float)));
+    float* cleanRim = static_cast<float*>(malloc(gridN * sizeof(float)));
+    uint8_t* pageMasks[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    for (int p = 0; p < 5; ++p) pageMasks[p] = static_cast<uint8_t*>(malloc(pageN));
+    CHECK(inBuf && probSticker && probRim && probNeck && cleanSticker && cleanRim &&
+              pageMasks[0] && pageMasks[1] && pageMasks[2] && pageMasks[3] && pageMasks[4],
+          "M2-3D work alloc failed");
+
+    bool allOk = true;
+    for (int mi = 0; mi < 5; ++mi) {
+        const MorphSpec& ms = morphs[mi];
+        TestImage page;
+        CHECK(page.init(pageW, pageH, ms.frameless ? 220u : 168u), "M2-3D page init failed");
+        // Subtle screentone texture background outside bubble; for frameless bubble, light tone + nearby dark panel bars.
+        for (int32_t y = 0; y < pageH; ++y) {
+            for (int32_t x = 0; x < pageW; ++x) {
+                const uint8_t bg = ms.frameless
+                    ? (((x + y) % 4 == 0) ? 214u : 224u)
+                    : (((x + y) % 4 == 0) ? 142u : 176u);
+                page.setPixel(x, y, bg, bg, bg, 255u);
+            }
+        }
+        if (ms.frameless) {
+            page.fillRect(220, 320, 360, 16, 16u);
+            page.fillRect(220, 624, 360, 16, 16u);
+        }
+        // Build ground-truth interior+outline mask for clean RimDarkBleed separation (bubble outline vs background bleed).
+        uint8_t* gtPageMask = static_cast<uint8_t*>(calloc(pageN, 1u));
+        CHECK(gtPageMask != nullptr, "M2-3D gtPageMask alloc failed");
+
+        auto paintBubbleShape = [&](auto insideFn, auto outlineFn) {
+            for (int32_t y = 80; y < pageH - 80; ++y) {
+                for (int32_t x = 80; x < pageW - 80; ++x) {
+                    const bool inOuter = outlineFn(x, y);
+                    const bool inInner = insideFn(x, y);
+                    if (inOuter) {
+                        gtPageMask[static_cast<size_t>(y) * static_cast<size_t>(pageW) + static_cast<size_t>(x)] = 1u;
+                        const uint8_t v = inInner ? 252u : 16u;
+                        page.setPixel(x, y, v, v, v, 255u);
+                    }
+                }
+            }
+        };
+
+        if (mi == 0) {
+            // Round bubble
+            paintBubbleShape(
+                [](int32_t x, int32_t y) { return (x - 400) * (x - 400) + (y - 480) * (y - 480) <= 116 * 116; },
+                [](int32_t x, int32_t y) { return (x - 400) * (x - 400) + (y - 480) * (y - 480) <= 120 * 120; });
+            page.drawText(400, 480, 4, 4, 14, 14, 14, 7, 7);
+        } else if (mi == 1) {
+            // Tall vertical ellipse
+            paintBubbleShape(
+                [](int32_t x, int32_t y) {
+                    const double dx = static_cast<double>(x - 400) / 86.0;
+                    const double dy = static_cast<double>(y - 480) / 176.0;
+                    return dx * dx + dy * dy <= 1.0;
+                },
+                [](int32_t x, int32_t y) {
+                    const double dx = static_cast<double>(x - 400) / 90.0;
+                    const double dy = static_cast<double>(y - 480) / 180.0;
+                    return dx * dx + dy * dy <= 1.0;
+                });
+            page.drawText(400, 480, 3, 7, 14, 14, 14, 7, 7);
+        } else if (mi == 2) {
+            // Conjoined double bubble with thin open neck connecting upper & lower lobes
+            auto inUnion = [](int32_t x, int32_t y, double shrink) {
+                const double r1x = 94.0 - shrink, r1y = 86.0 - shrink;
+                const double r2x = 94.0 - shrink, r2y = 86.0 - shrink;
+                const double d1 = ((x - 385.0) * (x - 385.0)) / (r1x * r1x) + ((y - 405.0) * (y - 405.0)) / (r1y * r1y);
+                const double d2 = ((x - 420.0) * (x - 420.0)) / (r2x * r2x) + ((y - 555.0) * (y - 555.0)) / (r2y * r2y);
+                const bool inNeck = (y >= 465 && y <= 495 && fabs(static_cast<double>(x) - (385.0 + 35.0 * static_cast<double>(y - 405) / 150.0)) <= (24.0 - shrink));
+                return d1 <= 1.0 || d2 <= 1.0 || inNeck;
+            };
+            paintBubbleShape(
+                [&](int32_t x, int32_t y) { return inUnion(x, y, 4.0); },
+                [&](int32_t x, int32_t y) { return inUnion(x, y, 0.0); });
+            page.drawText(385, 405, 3, 3, 14, 14, 14, 7, 7);
+            page.drawText(420, 555, 3, 3, 14, 14, 14, 7, 7);
+        } else if (mi == 3) {
+            // Spiky burst / explosion shout bubble (12 broad triangular flares with uniform 3px crisp outline).
+            auto inStar = [](int32_t x, int32_t y) {
+                const double dx = static_cast<double>(x - 400);
+                const double dy = static_cast<double>(y - 480);
+                const double d = hypot(dx, dy);
+                double ang = atan2(dy, dx);
+                if (ang < 0.0) ang += 2.0 * 3.14159265358979323846;
+                const double sector = (ang / (2.0 * 3.14159265358979323846)) * 12.0;
+                const double frac = fabs(sector - floor(sector) - 0.5) * 2.0;
+                const double rLim = 104.0 + 44.0 * (1.0 - frac);
+                return d <= rLim;
+            };
+            auto inStarInner = [&](int32_t x, int32_t y) {
+                return inStar(x, y) &&
+                       inStar(x - 3, y) && inStar(x + 3, y) &&
+                       inStar(x, y - 3) && inStar(x, y + 3) &&
+                       inStar(x - 2, y - 2) && inStar(x + 2, y - 2) &&
+                       inStar(x - 2, y + 2) && inStar(x + 2, y + 2);
+            };
+            paintBubbleShape(inStarInner, inStar);
+            page.drawText(400, 480, 3, 4, 14, 14, 14, 7, 7);
+        } else {
+            // Clean frameless white bubble on textured gray background (no ink outline: rawRimDark <= 0.025).
+            paintBubbleShape(
+                [](int32_t x, int32_t y) { return (x - 400) * (x - 400) + (y - 480) * (y - 480) <= 118 * 118; },
+                [](int32_t x, int32_t y) { return (x - 400) * (x - 400) + (y - 480) * (y - 480) <= 118 * 118; });
+            page.drawText(400, 480, 4, 4, 14, 14, 14, 7, 7);
+        }
+
+        // Run all 5 tap points (center + +/-5px corners) through full Stage-2 -> Model -> Stage-3 -> Stage-4.
+        Bubble3DEdgeMetricsC centerMetrics{};
+        double centerRawRimDark = 0.0;
+        for (int pi = 0; pi < 5; ++pi) {
+            const int32_t tx = ms.tapX + jitterPts[pi][0];
+            const int32_t ty = ms.tapY + jitterPts[pi][1];
+            const int32_t roiSpan = ms.roiSpan;
+            const int32_t roiX = tx - roiSpan / 2;
+            const int32_t roiY = ty - roiSpan / 2;
+            const int32_t hdX = roiX < 0 ? 0 : roiX;
+            const int32_t hdY = roiY < 0 ? 0 : roiY;
+            const int32_t hdX1 = (roiX + roiSpan) > pageW ? pageW : (roiX + roiSpan);
+            const int32_t hdY1 = (roiY + roiSpan) > pageH ? pageH : (roiY + roiSpan);
+            const int32_t hdW = hdX1 - hdX;
+            const int32_t hdH = hdY1 - hdY;
+
+            // Sample SxS model crop bilinearly from page (matching Web/Android Stage-2 ROI prep).
+            TestImage modelCrop;
+            CHECK(modelCrop.init(S, S, 255), "M2-3D modelCrop init failed");
+            for (int32_t gy = 0; gy < S; ++gy) {
+                const double sy = static_cast<double>(roiY) + (static_cast<double>(gy) + 0.5) * static_cast<double>(roiSpan) / static_cast<double>(S);
+                const int32_t iy = static_cast<int32_t>(floor(sy));
+                for (int32_t gx = 0; gx < S; ++gx) {
+                    const double sx = static_cast<double>(roiX) + (static_cast<double>(gx) + 0.5) * static_cast<double>(roiSpan) / static_cast<double>(S);
+                    const int32_t ix = static_cast<int32_t>(floor(sx));
+                    if (ix >= 0 && ix < pageW && iy >= 0 && iy < pageH) {
+                        const uint8_t* sp = page.rgba + static_cast<size_t>(iy) * static_cast<size_t>(page.stride) + static_cast<size_t>(ix) * 4u;
+                        modelCrop.setPixel(gx, gy, sp[0], sp[1], sp[2], 255u);
+                    }
+                }
+            }
+            const float tapMx = static_cast<float>(tx - roiX) * static_cast<float>(S) / static_cast<float>(roiSpan);
+            const float tapMy = static_cast<float>(ty - roiY) * static_cast<float>(S) / static_cast<float>(roiSpan);
+
+            CHECK(bubbleBuildMicroUNetInputRgbaV4(
+                      modelCrop.rgba, modelCrop.stride, S, static_cast<int32_t>(model.inChannels),
+                      tapMx, tapMy, 0u, inBuf) == BUBBLE_STATUS_OK,
+                  "M2-3D [%s pt=%d] input build failed", ms.name, pi);
+            CHECK(bubbleMicroUNetForwardV4(
+                      &model, &arena, inBuf, probSticker, probRim, probNeck,
+                      nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+                  "M2-3D [%s pt=%d] forward failed", ms.name, pi);
+
+            BubbleMaskBoundsC bnd{};
+            CHECK(extractTightBubbleBoundsWithBarrierV4(
+                      probSticker, model.outChannels >= 2u ? probRim : nullptr,
+                      model.outChannels >= 3u ? probNeck : nullptr,
+                      modelCrop.rgba, modelCrop.stride, S, 0u, 2u,
+                      tapMx, tapMy, 0.45f, 4, 1u, 0, 0, S, S,
+                      cleanSticker, cleanRim, &bnd) == BUBBLE_STATUS_OK,
+                  "M2-3D [%s pt=%d] Stage-3 failed", ms.name, pi);
+
+            // Stage-4 HD cutout on [hdX, hdY, hdW, hdH] with guardMarginPx = 6 so clean outer border stays 0.
+            TestImage hdGuide, hdFg;
+            CHECK(hdGuide.init(hdW, hdH, 255) && hdFg.init(hdW, hdH, 255), "M2-3D hd init failed");
+            for (int32_t y = 0; y < hdH; ++y) {
+                memcpy(hdGuide.rgba + static_cast<size_t>(y) * static_cast<size_t>(hdGuide.stride),
+                       page.rgba + static_cast<size_t>(hdY + y) * static_cast<size_t>(page.stride) + static_cast<size_t>(hdX) * 4u,
+                       static_cast<size_t>(hdW) * 4u);
+                memcpy(hdFg.rgba + static_cast<size_t>(y) * static_cast<size_t>(hdFg.stride),
+                       hdGuide.rgba + static_cast<size_t>(y) * static_cast<size_t>(hdGuide.stride),
+                       static_cast<size_t>(hdW) * 4u);
+            }
+            const float mLeft = static_cast<float>(hdX - roiX) * static_cast<float>(S) / static_cast<float>(roiSpan);
+            const float mTop = static_cast<float>(hdY - roiY) * static_cast<float>(S) / static_cast<float>(roiSpan);
+            const float mRight = static_cast<float>(hdX + hdW - roiX) * static_cast<float>(S) / static_cast<float>(roiSpan);
+            const float mBot = static_cast<float>(hdY + hdH - roiY) * static_cast<float>(S) / static_cast<float>(roiSpan);
+            CHECK(applyGuidedStickerCutoutRgbaDualClipped(
+                      hdGuide.rgba, hdGuide.stride, hdFg.rgba, hdFg.stride,
+                      nullptr, 0, hdW, hdH,
+                      cleanSticker, model.outChannels >= 2u ? cleanRim : nullptr, S,
+                      mLeft, mTop, mRight, mBot,
+                      4, 0, 0, 0, 0, 0u, bnd.isDarkBubble,
+                      0, 0, hdW, hdH, nullptr, nullptr) == BUBBLE_STATUS_OK,
+                  "M2-3D [%s pt=%d] Stage-4 failed", ms.name, pi);
+
+            // Project binary mask (alpha >= 128) back to natural page coordinates.
+            memset(pageMasks[pi], 0, pageN);
+            for (int32_t y = 0; y < hdH; ++y) {
+                const uint8_t* fRow = hdFg.rgba + static_cast<size_t>(y) * static_cast<size_t>(hdFg.stride);
+                for (int32_t x = 0; x < hdW; ++x) {
+                    if (fRow[x * 4 + 3] >= 128u) {
+                        pageMasks[pi][static_cast<size_t>(hdY + y) * static_cast<size_t>(pageW) + static_cast<size_t>(hdX + x)] = 1u;
+                    }
+                }
+            }
+
+            if (pi == 0) {
+                // Build dilated GT mask (by 1px) so own bubble outline isn't conflated with exterior dark bleed,
+                // and also inspect raw RimDarkBleedRatio on the cutout.
+                uint8_t* hdGt = static_cast<uint8_t*>(calloc(static_cast<size_t>(hdW) * static_cast<size_t>(hdH), 1u));
+                for (int32_t y = 0; y < hdH; ++y) {
+                    for (int32_t x = 0; x < hdW; ++x) {
+                        hdGt[static_cast<size_t>(y) * static_cast<size_t>(hdW) + static_cast<size_t>(x)] =
+                            gtPageMask[static_cast<size_t>(hdY + y) * static_cast<size_t>(pageW) + static_cast<size_t>(hdX + x)];
+                    }
+                }
+                centerMetrics = measureBubble3DEdgeMetrics(
+                    hdFg.rgba, hdW, hdH, hdFg.stride,
+                    hdX <= 0, hdX + hdW >= pageW, hdY <= 0, hdY + hdH >= pageH, hdGt);
+                const Bubble3DEdgeMetricsC rawM = measureBubble3DEdgeMetrics(
+                    hdFg.rgba, hdW, hdH, hdFg.stride,
+                    hdX <= 0, hdX + hdW >= pageW, hdY <= 0, hdY + hdH >= pageH, nullptr);
+                centerRawRimDark = rawM.rimDarkBleedRatio;
+                free(hdGt);
+            }
+        }
+
+        // Compute all 10 pairwise IoUs across the 5 jitter taps.
+        double minPairIoU = 1.0;
+        for (int a = 0; a < 5; ++a) {
+            for (int b = a + 1; b < 5; ++b) {
+                size_t inter = 0u, uni = 0u;
+                for (size_t i = 0u; i < pageN; ++i) {
+                    const uint8_t ma = pageMasks[a][i];
+                    const uint8_t mb = pageMasks[b][i];
+                    if (ma && mb) ++inter;
+                    if (ma || mb) ++uni;
+                }
+                const double pairIoU = uni > 0u ? static_cast<double>(inter) / static_cast<double>(uni) : 0.0;
+                if (pairIoU < minPairIoU) minPairIoU = pairIoU;
+            }
+        }
+
+        printf("  [M2-3D] %-16s: clip=%d (==0) extDarkBleed=%.4f (<=0.025) rawRimDark=%.4f TV=%.3f (<=%.1f) min5ptIoU=%.4f (>=0.90) fg=%d\n",
+               ms.name, centerMetrics.roiBorderClipPixels, centerMetrics.rimDarkBleedRatio,
+               centerRawRimDark, centerMetrics.contourJaggednessTv, ms.maxTv, minPairIoU, centerMetrics.fgPixels);
+
+        if (centerMetrics.roiBorderClipPixels != 0 ||
+            centerMetrics.rimDarkBleedRatio > 0.025 ||
+            (ms.frameless && centerRawRimDark > 0.025) ||
+            centerMetrics.contourJaggednessTv <= 0.5 ||
+            centerMetrics.contourJaggednessTv > ms.maxTv ||
+            minPairIoU < 0.90) {
+            fprintf(stderr, "  [FAIL] M2-3D [%s] threshold breach\n", ms.name);
+            allOk = false;
+        }
+        free(gtPageMask);
+    }
+    bubbleMicroUNetSetThreadCount(1);
+
+    for (int p = 0; p < 5; ++p) free(pageMasks[p]);
+    free(inBuf);
+    free(probSticker);
+    free(probRim);
+    free(probNeck);
+    free(cleanSticker);
+    free(cleanRim);
+    bubbleMicroUNetArenaFree(&arena);
+    bubbleMicroUNetModelFree(&model);
+    return allOk;
+}
+
+// 71. M2-P1-Quality: 50-round large-image mid-flight cancel + immediate re-entry
+//     zero-leak & stable arena capacity probe across Stage-1, MicroUNet v4, and Guided Filter.
+static bool testM2Arena50RoundCancelReentryZeroLeak() {
+    struct LocalCancelCtx {
+        int32_t calls;
+        int32_t triggerAt;
+    };
+    auto cancelFn = [](void* ctx) -> bool {
+        LocalCancelCtx* c = static_cast<LocalCancelCtx*>(ctx);
+        ++c->calls;
+        return c->calls >= c->triggerAt;
+    };
+
+    const int32_t pageW = 1200, pageH = 1600;
+    TestImage page;
+    CHECK(page.init(pageW, pageH, 185), "M2-50R page init failed");
+    page.ellipse(350, 420, 120, 140, 12, 0);
+    page.ellipse(350, 420, 114, 134, 252, 0);
+    page.drawText(350, 420, 4, 4, 14, 14, 14, 7, 7);
+    page.ellipse(860, 1100, 130, 150, 12, 0);
+    page.ellipse(860, 1100, 124, 144, 252, 0);
+    page.drawText(860, 1100, 4, 4, 14, 14, 14, 7, 7);
+
+    // Build compact synthetic arch=4 model (S=256, W8A32, TinyMHSA) for fast 50-round cancel+reentry.
+    uint8_t* rawModel = nullptr;
+    size_t rawSize = 0u;
+    CHECK(buildSyntheticArch4Mabm(256u, 8u, 12u, 16u, 24u, 32u, 2u, 8u, 3u, 5u, 16u, 2u, 1u, &rawModel, &rawSize),
+          "M2-50R synthetic arch4 build failed");
+    BubbleMicroUNetModelC model;
+    bubbleMicroUNetModelInit(&model);
+    CHECK(bubbleMicroUNetModelLoad(&model, rawModel, rawSize) == BUBBLE_STATUS_OK, "M2-50R model load failed");
+    free(rawModel);
+
+    BubbleMicroUNetArenaC arena;
+    bubbleMicroUNetArenaInit(&arena);
+    CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &model) == BUBBLE_STATUS_OK, "M2-50R arena ensure failed");
+
+    const int32_t S = 256;
+    const size_t n256 = static_cast<size_t>(S) * static_cast<size_t>(S);
+    float* in5 = static_cast<float*>(malloc(5u * n256 * sizeof(float)));
+    float* baseS = static_cast<float*>(malloc(n256 * sizeof(float)));
+    float* baseR = static_cast<float*>(malloc(n256 * sizeof(float)));
+    float* baseN = static_cast<float*>(malloc(n256 * sizeof(float)));
+    float* curS = static_cast<float*>(malloc(n256 * sizeof(float)));
+    float* curR = static_cast<float*>(malloc(n256 * sizeof(float)));
+    float* curN = static_cast<float*>(malloc(n256 * sizeof(float)));
+
+    const int32_t gfW = 320, gfH = 320;
+    const size_t gfN = static_cast<size_t>(gfW) * static_cast<size_t>(gfH);
+    float* gfGuide = static_cast<float*>(malloc(gfN * sizeof(float)));
+    float* gfProb = static_cast<float*>(malloc(gfN * sizeof(float)));
+    uint8_t* baseGf = static_cast<uint8_t*>(malloc(gfN));
+    uint8_t* curGf = static_cast<uint8_t*>(malloc(gfN));
+    CHECK(in5 && baseS && baseR && baseN && curS && curR && curN && gfGuide && gfProb && baseGf && curGf,
+          "M2-50R buf alloc failed");
+
+    for (size_t i = 0u; i < 5u * n256; ++i) in5[i] = static_cast<float>((i * 29u) & 255u) / 255.0f;
+    for (int32_t y = 0; y < gfH; ++y) {
+        for (int32_t x = 0; x < gfW; ++x) {
+            const size_t i = static_cast<size_t>(y) * static_cast<size_t>(gfW) + static_cast<size_t>(x);
+            const double d = hypot(static_cast<double>(x - 160), static_cast<double>(y - 160));
+            gfGuide[i] = (d < 100.0) ? 0.98f : 0.45f;
+            gfProb[i] = (d < 104.0) ? 0.92f : 0.05f;
+        }
+    }
+
+    const BubbleDetectConfigC dCfg = bubbleDetectConfigDefault();
+    BubbleCandidateC baseCands[32] = {};
+    BubbleCandidateC curCands[32] = {};
+    int32_t baseCandCount = 0;
+    int32_t curCandCount = 0;
+
+    auto candidatesEqual = [](const BubbleCandidateC* a, const BubbleCandidateC* b, int32_t n) -> bool {
+        for (int32_t i = 0; i < n; ++i) {
+            if (a[i].x != b[i].x || a[i].y != b[i].y || a[i].w != b[i].w ||
+                a[i].h != b[i].h || a[i].score != b[i].score || a[i].kind != b[i].kind) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Warmup full pass across Stage-1, MicroUNet v4, and Guided Filter before recording baseline bytes.
+    bubbleMicroUNetSetThreadCount(1);
+    CHECK(detectBubblesRgba(page.rgba, pageW, pageH, page.stride, static_cast<float>(pageW), static_cast<float>(pageH),
+                            &dCfg, baseCands, 32, &baseCandCount, nullptr, nullptr) == BUBBLE_STATUS_OK &&
+              baseCandCount >= 2,
+          "M2-50R warmup Stage-1 failed (count=%d)", baseCandCount);
+    CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, baseS, baseR, baseN, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "M2-50R warmup forward failed");
+    CHECK(guidedFilterSnapMaskToNativeCrop(gfGuide, gfProb, gfW, gfH, 4, 1.0e-3f, baseGf, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "M2-50R warmup guided filter failed");
+
+    const size_t initSkipCap = arena.skipCap;
+    const size_t initWorkACap = arena.workACap;
+    const size_t initWorkBCap = arena.workBCap;
+    const size_t initUpCap = arena.upCap;
+    const size_t initDwCap = arena.dwCap;
+    const size_t initQkvCap = arena.mhsaQkvCap;
+    const size_t initStripCap = arena.stripCap;
+
+    fflush(stdout);
+    const size_t warmupBytes = queryBubbleAllocatedBytes();
+    size_t peakAfter5 = warmupBytes;
+    bool ok = true;
+
+    for (int32_t round = 0; round < 50; ++round) {
+        // 1. Mid-flight cancel Stage-1 -> immediate re-entry.
+        LocalCancelCtx c1{0, 1 + (round % 9)};
+        const BubbleStatusC s1c = detectBubblesRgba(
+            page.rgba, pageW, pageH, page.stride, static_cast<float>(pageW), static_cast<float>(pageH),
+            &dCfg, curCands, 32, &curCandCount, cancelFn, &c1);
+        if (s1c != BUBBLE_STATUS_CANCELED) {
+            fprintf(stderr, "  [FAIL] M2-50R round %d Stage-1 cancel got %d\n", round, static_cast<int>(s1c));
+            ok = false;
+            break;
+        }
+        const BubbleStatusC s1ok = detectBubblesRgba(
+            page.rgba, pageW, pageH, page.stride, static_cast<float>(pageW), static_cast<float>(pageH),
+            &dCfg, curCands, 32, &curCandCount, nullptr, nullptr);
+        if (s1ok != BUBBLE_STATUS_OK || curCandCount != baseCandCount ||
+            !candidatesEqual(curCands, baseCands, baseCandCount)) {
+            fprintf(stderr, "  [FAIL] M2-50R round %d Stage-1 reentry mismatch\n", round);
+            ok = false;
+            break;
+        }
+
+        // 2. Mid-flight cancel MicroUNet v4 -> immediate re-entry.
+        LocalCancelCtx c2{0, 1 + (round % 13)};
+        const BubbleStatusC s2c = bubbleMicroUNetForwardV4(
+            &model, &arena, in5, curS, curR, curN, cancelFn, &c2, nullptr, 0);
+        if (s2c != BUBBLE_STATUS_CANCELED) {
+            fprintf(stderr, "  [FAIL] M2-50R round %d MicroUNet cancel got %d\n", round, static_cast<int>(s2c));
+            ok = false;
+            break;
+        }
+        const BubbleStatusC s2ok = bubbleMicroUNetForwardV4(
+            &model, &arena, in5, curS, curR, curN, nullptr, nullptr, nullptr, 0);
+        if (s2ok != BUBBLE_STATUS_OK ||
+            memcmp(curS, baseS, n256 * sizeof(float)) != 0 ||
+            memcmp(curR, baseR, n256 * sizeof(float)) != 0 ||
+            memcmp(curN, baseN, n256 * sizeof(float)) != 0) {
+            fprintf(stderr, "  [FAIL] M2-50R round %d MicroUNet reentry mismatch\n", round);
+            ok = false;
+            break;
+        }
+
+        // 3. Mid-flight cancel Guided Filter -> immediate re-entry.
+        LocalCancelCtx c3{0, 1 + (round % 5)};
+        const BubbleStatusC s3c = guidedFilterSnapMaskToNativeCrop(
+            gfGuide, gfProb, gfW, gfH, 4, 1.0e-3f, curGf, cancelFn, &c3);
+        if (s3c != BUBBLE_STATUS_CANCELED) {
+            fprintf(stderr, "  [FAIL] M2-50R round %d GuidedFilter cancel got %d\n", round, static_cast<int>(s3c));
+            ok = false;
+            break;
+        }
+        const BubbleStatusC s3ok = guidedFilterSnapMaskToNativeCrop(
+            gfGuide, gfProb, gfW, gfH, 4, 1.0e-3f, curGf, nullptr, nullptr);
+        if (s3ok != BUBBLE_STATUS_OK || memcmp(curGf, baseGf, gfN) != 0) {
+            fprintf(stderr, "  [FAIL] M2-50R round %d GuidedFilter reentry mismatch\n", round);
+            ok = false;
+            break;
+        }
+
+        // Arena capacities must remain strictly constant across all 50 rounds.
+        if (arena.skipCap != initSkipCap || arena.workACap != initWorkACap ||
+            arena.workBCap != initWorkBCap || arena.upCap != initUpCap ||
+            arena.dwCap != initDwCap || arena.mhsaQkvCap != initQkvCap ||
+            arena.stripCap != initStripCap) {
+            fprintf(stderr, "  [FAIL] M2-50R round %d arena capacity drifted\n", round);
+            ok = false;
+            break;
+        }
+
+        const size_t liveNow = queryBubbleAllocatedBytes();
+        if (round >= 5 && liveNow > peakAfter5) peakAfter5 = liveNow;
+    }
+
+    const size_t endBytes = queryBubbleAllocatedBytes();
+    if (endBytes != warmupBytes || peakAfter5 != warmupBytes) {
+        fprintf(stderr, "  [FAIL] M2-50R leak/growth detected: warmup=%zu end=%zu peak5..50=%zu\n",
+                warmupBytes, endBytes, peakAfter5);
+        ok = false;
+    }
+    printf("  [M2-50R] 50-round cancel+reentry zero-leak: warmup=%zu B end=%zu B peak5..50=%zu B delta=%lld B\n",
+           warmupBytes, endBytes, peakAfter5,
+           static_cast<long long>(endBytes) - static_cast<long long>(warmupBytes));
+
+    free(in5);
+    free(baseS);
+    free(baseR);
+    free(baseN);
+    free(curS);
+    free(curR);
+    free(curN);
+    free(gfGuide);
+    free(gfProb);
+    free(baseGf);
+    free(curGf);
+    bubbleMicroUNetArenaFree(&arena);
+    bubbleMicroUNetModelFree(&model);
+    return ok;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -7436,6 +8234,8 @@ int main() {
     runTest("wave_a1_pw1x1_l1_strip_reg4x8_zero_ulp_parity", testWaveA1Pw1x1L1StripReg4x8ZeroUlpParity);
     runTest("wave_a1_dual_tier_web_fast_and_app_pro_smoke_and_bench", testWaveA1DualTierWebFastAndAppProSmokeAndBench);
     runTest("wave_a1_color_page_chroma_barrier_and_bw_zero_lsb", testWaveA1ColorPageChromaBarrierAndBwZeroLsb);
+    runTest("m2_bubble_3d_edge_metrics_and_5pt_jitter_iou", testM2Bubble3DEdgeMetricsAnd5PointJitterIou);
+    runTest("m2_arena_50round_cancel_reentry_zero_leak", testM2Arena50RoundCancelReentryZeroLeak);
     // MUST remain last: shuts down process-global pthread pool permanently.
     runTest("v452_pthread_pool_concurrent_shutdown_reentrant_serial_and_idempotent", testV452PthreadPoolConcurrentShutdownReentrantSerialAndIdempotent);
 

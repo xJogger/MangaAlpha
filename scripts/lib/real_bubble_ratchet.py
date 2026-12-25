@@ -37,6 +37,8 @@ from typing import Any
 
 HOLLOW_CORE_MIN_OPAQUE_RATIO = 0.60
 CENTER_MAX_ALPHA_THRESHOLD = 200
+RIM_DARK_BLEED_MAX_RATIO = 0.025
+CONTOUR_JAGGEDNESS_TV_MAX = 3.5
 
 ZERO_TOLERANCE_CATEGORIES: frozenset[str] = frozenset({
     "page_error",
@@ -63,6 +65,7 @@ ZERO_TOLERANCE_CATEGORIES: frozenset[str] = frozenset({
     "mode_b_menu",
     "gesture_conflict",
     "drop_shadow_forbidden",
+    "roi_border_clip",
     "stage_missing_report",
 })
 
@@ -84,6 +87,7 @@ ZERO_TOLERANCE_SUBSTRINGS: tuple[str, ...] = (
     "gesture_conflict",
     "circuit_breaker",
     "drop_shadow",
+    "roi_border_clip",
 )
 
 BINARY_INDICATOR_METRICS: frozenset[str] = frozenset({
@@ -531,6 +535,57 @@ def _extract_web_path_observations(
         )
         has_corner_nonzero = True
 
+    has_roi_border_clip = False
+    clip_px = path_metrics.get("roiBorderClipPixels")
+    if _is_finite_number(clip_px) and float(clip_px) > 0.0:
+        obs.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id=case_id,
+                mode=mode,
+                category="roi_border_clip",
+                metrics={"roi_border_clip_pixels": float(clip_px)},
+                zero_tolerance=True,
+                detail=f"roiBorderClipPixels={int(float(clip_px))} > 0 (hard ROI border truncation)",
+            )
+        )
+        has_roi_border_clip = True
+
+    has_rim_dark_bleed = False
+    rim_bleed = path_metrics.get("rimDarkBleedRatio")
+    if _is_finite_number(rim_bleed) and float(rim_bleed) > RIM_DARK_BLEED_MAX_RATIO:
+        obs.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id=case_id,
+                mode=mode,
+                category="rim_dark_bleed",
+                metrics={"rim_dark_bleed_ratio": round(float(rim_bleed), 5)},
+                zero_tolerance=False,
+                detail=f"rimDarkBleedRatio={float(rim_bleed):.4f} > {RIM_DARK_BLEED_MAX_RATIO:.3f}",
+            )
+        )
+        has_rim_dark_bleed = True
+
+    has_contour_jaggedness = False
+    jagged_tv = path_metrics.get("contourJaggednessTv")
+    if _is_finite_number(jagged_tv) and float(jagged_tv) > CONTOUR_JAGGEDNESS_TV_MAX:
+        obs.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id=case_id,
+                mode=mode,
+                category="contour_jaggedness",
+                metrics={"contour_jaggedness_tv": round(float(jagged_tv), 4)},
+                zero_tolerance=False,
+                detail=f"contourJaggednessTv={float(jagged_tv):.3f} > {CONTOUR_JAGGEDNESS_TV_MAX:.1f}",
+            )
+        )
+        has_contour_jaggedness = True
+
     for msg in failures:
         low = msg.lower()
         claimed = False
@@ -604,6 +659,21 @@ def _extract_web_path_observations(
                 )
             )
             claimed = True
+        elif "roi_border_clip" in low or "roi border clip" in low or "roiborderclip" in low:
+            if not has_roi_border_clip:
+                obs.append(
+                    FailureObservation(
+                        platform="web",
+                        browser=browser,
+                        case_id=case_id,
+                        mode=mode,
+                        category="roi_border_clip",
+                        metrics={"roi_border_clip_pixels": 1.0},
+                        zero_tolerance=True,
+                        detail=msg,
+                    )
+                )
+            claimed = True
         elif has_hollow and ("hollowcoreratio" in low or "coreopaqueratio" in low or "hollow core" in low):
             claimed = True
         elif has_area_overflow and ("pagearearatio" in low or "area ratio" in low):
@@ -611,6 +681,10 @@ def _extract_web_path_observations(
         elif has_center_low and ("centermaxalpha" in low or "center max alpha" in low):
             claimed = True
         elif has_corner_nonzero and "corner" in low and ("alpha" in low or "transparent" in low or "not" in low):
+            claimed = True
+        elif has_rim_dark_bleed and ("rimdarkbleed" in low or "rim_dark_bleed" in low or "rim dark bleed" in low):
+            claimed = True
+        elif has_contour_jaggedness and ("contourjaggedness" in low or "contour_jaggedness" in low or "contour jaggedness" in low):
             claimed = True
 
         if not claimed:
