@@ -553,6 +553,10 @@ func TestHeadACrossBracketGuardsAndNoiseSingleRuneFragments(t *testing.T) {
 		if slices.Contains(pParody.Authors, "虚构原作IP") {
 			t.Fatalf("real hybrid trailing standalone paren leaked into Authors: %+v", pParody)
 		}
+		pBilingual := ParseSeriesHybridWithEngine(eng, "Starlight | 星光", "")
+		if len(pBilingual.Authors) != 0 {
+			t.Fatalf("real hybrid bare bilingual pipe title leaked half into Authors: %+v", pBilingual)
+		}
 
 		// End-to-end EvaluateOfflineMatch with real embedded DefaultMicroEngine:
 		// verifies high-confidence matching for catalog prefixes, adjacent paren authors,

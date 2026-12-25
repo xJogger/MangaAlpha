@@ -522,7 +522,7 @@ func TestGalleryCrossLingualConflictAndAntiFalsePositiveGuards(t *testing.T) {
 		}
 	})
 
-	// 5. Magazine issue conflict & anthology cap preserved.
+	// 5. Magazine issue conflict, serialized volume conflict, & anthology cap preserved.
 	t.Run("issue_conflict_and_anthology_cap", func(t *testing.T) {
 		hits := search("COMIC STAR 2024年5月号 (星穹学园)")
 		if got, ok := selectGalleryMatch(hits, false); ok {
@@ -534,6 +534,15 @@ func TestGalleryCrossLingualConflictAndAntiFalsePositiveGuards(t *testing.T) {
 					t.Errorf("magazine issue conflict 7003 expected issueConflict=true score<=0.45, got %+v", h)
 				}
 			}
+		}
+		if v, ok := extractGalleryTrailingVolumeNum("Alster Chronicle Vol.1"); !ok || v != 1 {
+			t.Errorf("extractGalleryTrailingVolumeNum(Vol.1) = (%d,%v), want (1,true)", v, ok)
+		}
+		if v, ok := extractGalleryTrailingVolumeNum("结衣的阿尔斯特战记 9"); !ok || v != 9 {
+			t.Errorf("extractGalleryTrailingVolumeNum(trailing 9) = (%d,%v), want (9,true)", v, ok)
+		}
+		if _, ok := extractGalleryTrailingVolumeNum("Azure Horizon 2024"); ok {
+			t.Errorf("extractGalleryTrailingVolumeNum should ignore 4-digit year 2024")
 		}
 	})
 

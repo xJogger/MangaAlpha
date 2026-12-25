@@ -909,6 +909,7 @@ func applyGalleryCrossLingualRerank(
 	}
 
 	qEnt := extractGalleryQueryEntities(plan, dict)
+	queryVolNum, hasQueryVolNum := extractGalleryTrailingVolumeNum(qEnt.titleCores...)
 	qPhonCores := make([]precomputedPhon, 0, len(qEnt.phonQueryCores))
 	for _, qc := range qEnt.phonQueryCores {
 		if qp, ok := precomputePhonSurface(qc); ok {
@@ -954,8 +955,21 @@ func applyGalleryCrossLingualRerank(
 		}
 
 		parodyMatched, parodyConflict := evaluateGalleryParodyAlignment(plan, qEnt, qParenPhons, parodyPhonCache, ent.parodies, dict)
-		if parodyConflict {
-			g.parodyConflict, g.crossLingualCorroborated, g.crossLingualBoost = true, false, -0.35
+		volConflict := false
+		if hasQueryVolNum {
+			if candVolNum, hasCandVol := extractGalleryTrailingVolumeNum(item.titleCores...); hasCandVol && candVolNum != queryVolNum {
+				volConflict = true
+			}
+		}
+		if parodyConflict || volConflict {
+			if parodyConflict {
+				g.parodyConflict = true
+			}
+			if volConflict {
+				g.issueConflict = true
+				hit.issueConflict = true
+			}
+			g.crossLingualCorroborated, g.crossLingualBoost = false, -0.35
 			penalized := min(max(0.10, baseScore-0.35), 0.45)
 			if !g.active {
 				penalized = max(0.0, penalized-0.01)
@@ -1287,4 +1301,73 @@ func countGalleryCharacterMatches(plan sidecarSearchPlan, qEnt galleryQueryEntit
 		}
 	}
 	return matches
+}
+
+// extractGalleryTrailingVolumeNum parses a standalone trailing part/volume ordinal
+// (1..99, e.g. "Vol.1", "Part 2", "#3", "第2卷", or "Title 9") from gallery title cores
+// so serialized cross-lingual doujinshi parts never auto-bind across mismatched volumes.
+func extractGalleryTrailingVolumeNum(cores ...string) (int, bool) {
+	for _, raw := range cores {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		s = strings.TrimRightFunc(s, func(r rune) bool {
+			return unicode.IsSpace(r) || strings.ContainsRune(".,!?;:：~～-_!！?？", r)
+		})
+		if s == "" {
+			continue
+		}
+		// Optional trailing CJK volume/part unit ("第2卷", "3话").
+		for _, suf := range []string{"卷", "册", "冊", "话", "話", "集", "部", "章"} {
+			if strings.HasSuffix(s, suf) {
+				s = strings.TrimSpace(strings.TrimSuffix(s, suf))
+				break
+			}
+		}
+		end := len(s)
+		start := end
+		for start > 0 && s[start-1] >= '0' && s[start-1] <= '9' {
+			start--
+		}
+		digits := s[start:end]
+		if len(digits) == 0 || len(digits) > 2 {
+			continue
+		}
+		// Require a clean prefix boundary (space, '.', '#', '-', '_', '第', or Vol/Part).
+		if start == 0 {
+			continue
+		}
+		prefix := s[:start]
+		prevRune, _ := utf8.DecodeLastRuneInString(prefix)
+		validBoundary := unicode.IsSpace(prevRune) || prevRune == '.' || prevRune == '#' || prevRune == '-' || prevRune == '_' || prevRune == '第'
+		if !validBoundary {
+			lp := strings.ToLower(prefix)
+			for _, kw := range []string{"vol", "part", "pt", "ch", "ep", "no"} {
+				if strings.HasSuffix(lp, kw) {
+					beforeKw := lp[:len(lp)-len(kw)]
+					if beforeKw == "" {
+						validBoundary = true
+					} else {
+						br, _ := utf8.DecodeLastRuneInString(beforeKw)
+						if !unicode.IsLetter(br) && !unicode.IsDigit(br) {
+							validBoundary = true
+						}
+					}
+					break
+				}
+			}
+		}
+		if !validBoundary {
+			continue
+		}
+		val := 0
+		for i := 0; i < len(digits); i++ {
+			val = val*10 + int(digits[i]-'0')
+		}
+		if val >= 1 && val <= 99 {
+			return val, true
+		}
+	}
+	return 0, false
 }

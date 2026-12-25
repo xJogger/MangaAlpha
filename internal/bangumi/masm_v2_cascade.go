@@ -74,7 +74,7 @@ var (
 	// When a folder carries one of these markers while the candidate is a regular
 	// commercial Bangumi manga entry (without matching doujin/event cues), hard-cap
 	// confidence well below AutoMatchMinConfidence to guarantee 0 OOD misbinds.
-	reDoujinEventOOD = regexp.MustCompile(`(?i)(?:^|[\s\[\]【】()（）_·\-/])(?:c(?:[789]\d|10\d|11\d)|comic\s*1(?:☆\d+)?|comitia\s*\d*|suncre\s*\d*|sc\s*\d{2,3}|例大祭\s*\d*|红楼梦\s*\d*|紅樓夢\s*\d*|秋季例大祭|博丽神社|博麗神社|ff\s*[234]\d|pf\s*[234]\d|cwt\s*[3-7]\d|fanbox|fantia|patreon|pixiv|dlsite|skeb|同人志|同人誌|同人本|cg集|cg包|无修同人|無修同人|c\d{2,3}同人)(?:$|[\s\[\]【】()（）_·\-/])`)
+	reDoujinEventOOD = regexp.MustCompile(`(?i)(?:^|[\s\[\]【】()（）_·\-/])(?:c(?:[789]\d|10\d|11\d)|comic\s*1(?:☆\d+)?|comitia\s*\d*|suncre\s*\d*|sc\s*\d{2,3}|例大祭\s*\d*|红楼梦\s*\d*|紅樓夢\s*\d*|秋季例大祭|博丽神社|博麗神社|ff\s*[234]\d|pf\s*[234]\d|cwt\s*[3-7]\d|fanbox|fantia|patreon|pixiv|dlsite|skeb|同人|同人志|同人誌|同人本|cg集|cg包|无修同人|無修同人|c\d{2,3}同人)(?:$|[\s\[\]【】()（）_·\-/])`)
 	reExplicitYear   = regexp.MustCompile(`(?:^|[^0-9])(19[5-9]\d|20[0-3]\d)(?:[^0-9]|$)`)
 )
 
