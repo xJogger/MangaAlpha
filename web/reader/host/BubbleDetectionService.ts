@@ -11,6 +11,8 @@
 import {
     instantiateBubbleCoreWasmFromBytes,
     isWasmOomError,
+    registerBubbleWorkerWasmDiagReader,
+    untrackBubbleCoreWasmForDiag,
     WasmOomError,
     type BubbleCoreWasm,
 } from './BubbleCoreWasm.ts';
@@ -143,6 +145,7 @@ export function tripBubbleSessionCircuitBreaker(reason = 'runtime-fault'): void 
     sessionCircuitBroken = true;
     sessionCircuitReason = reason;
     if (mainThreadWasm) {
+        untrackBubbleCoreWasmForDiag(mainThreadWasm);
         try {
             mainThreadWasm.freeArena();
             mainThreadWasm.freeModel();
@@ -680,9 +683,22 @@ let cancelEpoch = 0;
 let worker: Worker | null = null;
 let workerWasmSynced = false;
 let workerModelSynced = false;
+let workerWasmMemoryBytes = 0;
 let workerSequence = 0;
 let activeWorkerTask: WorkerTask | null = null;
 const workerQueue: WorkerTask[] = [];
+
+function updateWorkerWasmMemoryBytes(bytes: unknown): void {
+    if (typeof bytes === 'number' && Number.isFinite(bytes) && bytes >= 0) {
+        workerWasmMemoryBytes = Math.floor(bytes);
+    }
+}
+
+function bindWorkerWasmDiagReader(): void {
+    registerBubbleWorkerWasmDiagReader(() => (worker ? workerWasmMemoryBytes : 0));
+}
+
+bindWorkerWasmDiagReader();
 
 const BUILTIN_DETECTOR_ID = 'classic-cv';
 
@@ -807,10 +823,12 @@ function createDetectionWorker(): Worker | null {
 
 function ensureWorker(): Worker | null {
     if (!canUseBubbleMagnifier()) return null;
+    bindWorkerWasmDiagReader();
     if (!worker) {
         worker = createDetectionWorker();
         workerWasmSynced = false;
         workerModelSynced = false;
+        workerWasmMemoryBytes = 0;
     }
     return worker;
 }
@@ -826,6 +844,8 @@ function terminateWorker(): void {
     worker = null;
     workerWasmSynced = false;
     workerModelSynced = false;
+    workerWasmMemoryBytes = 0;
+    bindWorkerWasmDiagReader();
 }
 
 export function releaseBubbleWorkerArena(): void {
@@ -1021,10 +1041,14 @@ function pumpWorkerQueue(): void {
                 error?: string;
                 oom?: boolean;
                 wasmLoadFailed?: boolean;
+                wasmMemoryBytes?: number;
             }>,
         ) => {
-            if (activeWorkerTask?.id !== task.id) return;
             const message = event.data;
+            if (message && currentWorker === worker && message.wasmMemoryBytes !== undefined) {
+                updateWorkerWasmMemoryBytes(message.wasmMemoryBytes);
+            }
+            if (activeWorkerTask?.id !== task.id) return;
             if (!message || message.id !== task.id) return;
             activeWorkerTask = null;
             if (task.isStale()) {

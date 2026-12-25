@@ -31,6 +31,16 @@ from urllib.parse import urlsplit
 from zipfile import ZIP_STORED, ZipFile
 import zlib
 
+_SCRIPTS_LIB_DIR = str(Path(__file__).resolve().parents[2] / "scripts" / "lib")
+if _SCRIPTS_LIB_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_LIB_DIR)
+
+from real_bubble_ratchet import (  # noqa: E402
+    CONTOUR_JAGGEDNESS_TV_MAX,
+    RIM_DARK_BLEED_MAX_RATIO,
+    compute_sticker_3d_edge_metrics,
+)
+
 DEFAULT_CORPUS_DIR = os.path.expanduser("~/.local/share/fake-komga-115/real-bubble-corpus")
 DEFAULT_OUT_DIR = Path("/tmp/real-bubble-report")
 GLOBAL_SETTING = "webui.reader.globalMeta"
@@ -1020,6 +1030,9 @@ def analyze_sticker_png(
                 "opaquePixels": 0,
                 "pageAreaRatio": 0.0,
                 "tightBoxPageAreaRatio": 0.0,
+                "roiBorderClipPixels": 0,
+                "rimDarkBleedRatio": 0.0,
+                "contourJaggednessTv": 0.0,
                 "failures": ["sticker has 0 opaque pixels (alpha >= 64)"],
             },
             sticker_img,
@@ -1047,6 +1060,56 @@ def analyze_sticker_png(
     tight_box_page_ratio = (max(0.0, float(sr["w"])) * max(0.0, float(sr["h"]))) / content_area
     page_area_ratio = tight_box_page_ratio * opaque_fill_ratio
 
+    touch_left = False
+    touch_right = False
+    touch_top = False
+    touch_bottom = False
+    nat_w = _finite_float(capture.get("naturalWidth"))
+    nat_h = _finite_float(capture.get("naturalHeight"))
+    if nat_w is not None and nat_h is not None and nat_w > 0.0 and nat_h > 0.0:
+        tr = capture.get("tightNaturalRect")
+        tx = _finite_float(tr.get("x")) if isinstance(tr, dict) else None
+        ty = _finite_float(tr.get("y")) if isinstance(tr, dict) else None
+        tw = _finite_float(tr.get("w")) if isinstance(tr, dict) else None
+        th = _finite_float(tr.get("h")) if isinstance(tr, dict) else None
+        if tx is None or ty is None or tw is None or th is None or tw <= 0.0 or th <= 0.0:
+            xform = compute_sticker_natural_transform(
+                w,
+                h,
+                tight_natural_rect=tr,
+                pads=capture.get("pads"),
+                source_rect=sr,
+                img_content_x=capture.get("imgContentX"),
+                img_content_y=capture.get("imgContentY"),
+                img_content_w=capture.get("imgContentW"),
+                img_content_h=capture.get("imgContentH"),
+                natural_w=int(nat_w),
+                natural_h=int(nat_h),
+            )
+            if xform is not None:
+                tx = float(xform["tight_x"])
+                ty = float(xform["tight_y"])
+                tw = float(xform["tight_w"])
+                th = float(xform["tight_h"])
+        if tx is not None and ty is not None and tw is not None and th is not None and tw > 0.0 and th > 0.0:
+            touch_left = tx <= 1.5
+            touch_top = ty <= 1.5
+            touch_right = (tx + tw) >= (nat_w - 1.5)
+            touch_bottom = (ty + th) >= (nat_h - 1.5)
+
+    edge_3d = compute_sticker_3d_edge_metrics(
+        sticker_img.tobytes(),
+        w,
+        h,
+        touch_left=touch_left,
+        touch_right=touch_right,
+        touch_top=touch_top,
+        touch_bottom=touch_bottom,
+    )
+    roi_border_clip_pixels = int(edge_3d["roiBorderClipPixels"])
+    rim_dark_bleed_ratio = float(edge_3d["rimDarkBleedRatio"])
+    contour_jaggedness_tv = float(edge_3d["contourJaggednessTv"])
+
     failures: list[str] = []
     if capture.get("style") != "natural_sticker":
         failures.append(f"unexpected popup style {capture.get('style')!r}")
@@ -1062,6 +1125,16 @@ def analyze_sticker_png(
         )
     if corners != [0, 0, 0, 0]:
         failures.append(f"4-corner alpha not strictly 0: {corners}")
+    if roi_border_clip_pixels > 0:
+        failures.append(f"roiBorderClipPixels {roi_border_clip_pixels} > 0")
+    if rim_dark_bleed_ratio > RIM_DARK_BLEED_MAX_RATIO:
+        failures.append(
+            f"rimDarkBleedRatio {rim_dark_bleed_ratio:.4f} > {RIM_DARK_BLEED_MAX_RATIO:.3f}"
+        )
+    if contour_jaggedness_tv > CONTOUR_JAGGEDNESS_TV_MAX:
+        failures.append(
+            f"contourJaggednessTv {contour_jaggedness_tv:.3f} > {CONTOUR_JAGGEDNESS_TV_MAX:.1f}"
+        )
     css_filter = str(capture.get("cssFilter") or "")
     if "drop-shadow" in css_filter.lower():
         failures.append(f"forbidden CSS drop-shadow on sticker canvas: {css_filter!r}")
@@ -1086,6 +1159,9 @@ def analyze_sticker_png(
         "corners": corners,
         "centerMaxAlpha": center_max_alpha,
         "coreOpaqueRatio": round(core_opaque_ratio, 4),
+        "roiBorderClipPixels": roi_border_clip_pixels,
+        "rimDarkBleedRatio": round(rim_dark_bleed_ratio, 5),
+        "contourJaggednessTv": round(contour_jaggedness_tv, 4),
         "sourceRect": {k: round(float(v), 2) for k, v in sr.items()},
         "popupRect": {k: round(float(v), 2) for k, v in capture["popupRect"].items()},
         "failures": failures,

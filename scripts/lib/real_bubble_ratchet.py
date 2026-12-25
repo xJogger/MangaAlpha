@@ -24,6 +24,7 @@ Design invariants:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
@@ -39,6 +40,341 @@ HOLLOW_CORE_MIN_OPAQUE_RATIO = 0.60
 CENTER_MAX_ALPHA_THRESHOLD = 200
 RIM_DARK_BLEED_MAX_RATIO = 0.025
 CONTOUR_JAGGEDNESS_TV_MAX = 3.5
+
+
+def compute_sticker_3d_edge_metrics(
+    rgba_bytes: bytes | bytearray | memoryview,
+    width: int,
+    height: int,
+    *,
+    touch_left: bool = False,
+    touch_right: bool = False,
+    touch_top: bool = False,
+    touch_bottom: bool = False,
+) -> dict[str, Any]:
+    """Compute 3D edge quality metrics on a Straight-Alpha RGBA sticker buffer.
+
+    Metrics returned:
+      - ``roiBorderClipPixels``: non-physical outer 1px border pixels with ``alpha > 4``
+      - ``rimDarkBleedRatio``: fraction of 2px Manhattan inner-rim pixels belonging to
+        external dark bleed/halftone/overhang (exempting dark/inverted bubbles, interior
+        text strokes grazing the rim, and clean thin closed black bubble outlines)
+      - ``contourJaggednessTv``: Moore-neighbor outer contour step-8 chord tangent
+        turning total variation normalized by ``8 * 2 * pi``
+    """
+    if width <= 2 or height <= 2 or len(rgba_bytes) < width * height * 4:
+        return {
+            "roiBorderClipPixels": 0,
+            "rimDarkBleedRatio": 0.0,
+            "contourJaggednessTv": 0.0,
+            "fgPixels": 0,
+            "rimPixels": 0,
+            "medianInteriorLuma": 0.0,
+        }
+
+    mv = memoryview(rgba_bytes)
+    w = int(width)
+    h = int(height)
+    n = w * h
+
+    # 1. RoiBorderClipPixels: outer 1px borders that are NOT physical page edges must have 0 pixels with alpha > 4.
+    roi_border_clip_pixels = 0
+    last_row_off = (h - 1) * w * 4
+    if not touch_top:
+        for x in range(w):
+            if mv[x * 4 + 3] > 4:
+                roi_border_clip_pixels += 1
+    if not touch_bottom:
+        for x in range(w):
+            if mv[last_row_off + x * 4 + 3] > 4:
+                roi_border_clip_pixels += 1
+    if not touch_left:
+        for y in range(1, h - 1):
+            if mv[y * w * 4 + 3] > 4:
+                roi_border_clip_pixels += 1
+    if not touch_right:
+        right_x4 = (w - 1) * 4 + 3
+        for y in range(1, h - 1):
+            if mv[y * w * 4 + right_x4] > 4:
+                roi_border_clip_pixels += 1
+
+    # Build foreground binary mask (alpha >= 128), BT.709 integer luma, fg bbox, and luma histogram.
+    bin_mask = bytearray(n)
+    luma = bytearray(n)
+    hist = [0] * 256
+    fg_pixels = 0
+    min_x = w
+    max_x = -1
+    min_y = h
+    max_y = -1
+
+    for y in range(h):
+        row_idx = y * w
+        row_off = row_idx * 4
+        for x in range(w):
+            off = row_off + x * 4
+            if mv[off + 3] >= 128:
+                lv = (54 * mv[off] + 183 * mv[off + 1] + 19 * mv[off + 2] + 128) >> 8
+                idx = row_idx + x
+                bin_mask[idx] = 1
+                luma[idx] = lv
+                hist[lv] += 1
+                fg_pixels += 1
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+
+    if fg_pixels == 0:
+        return {
+            "roiBorderClipPixels": roi_border_clip_pixels,
+            "rimDarkBleedRatio": 0.0,
+            "contourJaggednessTv": 0.0,
+            "fgPixels": 0,
+            "rimPixels": 0,
+            "medianInteriorLuma": 0.0,
+        }
+
+    # Median interior luma of alpha >= 128.
+    half_fg = fg_pixels // 2
+    cum = 0
+    median_luma = 0
+    for v in range(256):
+        cum += hist[v]
+        if cum >= half_fg:
+            median_luma = v
+            break
+
+    # 2. RimDarkBleedRatio: 2px Manhattan inner rim (dist_out in {1, 2}) inside fg bbox.
+    dist_out = bytearray(n)
+    rim_pixels = 0
+    for y in range(min_y, max_y + 1):
+        row_idx = y * w
+        on_edge_y = (y == 0) or (y == h - 1)
+        for x in range(min_x, max_x + 1):
+            idx = row_idx + x
+            if not bin_mask[idx]:
+                continue
+            if (
+                on_edge_y
+                or x == 0
+                or x == w - 1
+                or not bin_mask[idx - 1]
+                or not bin_mask[idx + 1]
+                or not bin_mask[idx - w]
+                or not bin_mask[idx + w]
+            ):
+                dist_out[idx] = 1
+                rim_pixels += 1
+
+    for y in range(min_y, max_y + 1):
+        row_idx = y * w
+        for x in range(min_x, max_x + 1):
+            idx = row_idx + x
+            if not bin_mask[idx] or dist_out[idx]:
+                continue
+            if (
+                (x > 0 and dist_out[idx - 1] == 1)
+                or (x + 1 < w and dist_out[idx + 1] == 1)
+                or (y > 0 and dist_out[idx - w] == 1)
+                or (y + 1 < h and dist_out[idx + w] == 1)
+            ):
+                dist_out[idx] = 2
+                rim_pixels += 1
+
+    rim_dark_bleed_ratio = 0.0
+    if rim_pixels > 0 and median_luma >= 140:
+        dark_thresh = median_luma - 45
+        rim_dark_seeds: list[int] = []
+        for y in range(min_y, max_y + 1):
+            row_idx = y * w
+            for x in range(min_x, max_x + 1):
+                idx = row_idx + x
+                if dist_out[idx] and luma[idx] < dark_thresh:
+                    rim_dark_seeds.append(idx)
+
+        if rim_dark_seeds:
+            fg_w = max_x - min_x + 1
+            fg_h = max_y - min_y + 1
+            visited = bytearray(n)
+            bright_integral: list[list[int]] | None = None
+            bleed_rim_count = 0
+
+            def _ensure_bright_integral() -> list[list[int]]:
+                nonlocal bright_integral
+                if bright_integral is not None:
+                    return bright_integral
+                sat = [[0] * (fg_w + 1) for _ in range(fg_h + 1)]
+                for yy in range(fg_h):
+                    row_idx = (min_y + yy) * w
+                    prev_row = sat[yy]
+                    cur_row = sat[yy + 1]
+                    acc = 0
+                    for xx in range(fg_w):
+                        idx = row_idx + min_x + xx
+                        if bin_mask[idx] and dist_out[idx] == 0 and luma[idx] >= dark_thresh:
+                            acc += 1
+                        cur_row[xx + 1] = prev_row[xx + 1] + acc
+                bright_integral = sat
+                return sat
+
+            q: deque[int] = deque()
+            for seed in rim_dark_seeds:
+                if visited[seed]:
+                    continue
+                visited[seed] = 1
+                q.append(seed)
+                comp_size = 0
+                comp_rim: list[tuple[int, int]] = []
+                c_min_x = w
+                c_max_x = -1
+                c_min_y = h
+                c_max_y = -1
+                while q:
+                    cur = q.popleft()
+                    comp_size += 1
+                    cy, cx = divmod(cur, w)
+                    if cx < c_min_x:
+                        c_min_x = cx
+                    if cx > c_max_x:
+                        c_max_x = cx
+                    if cy < c_min_y:
+                        c_min_y = cy
+                    if cy > c_max_y:
+                        c_max_y = cy
+                    if dist_out[cur]:
+                        comp_rim.append((cx, cy))
+                    y0 = cy - 1 if cy > min_y else min_y
+                    y1 = cy + 1 if cy < max_y else max_y
+                    x0 = cx - 1 if cx > min_x else min_x
+                    x1 = cx + 1 if cx < max_x else max_x
+                    for ny in range(y0, y1 + 1):
+                        n_row = ny * w
+                        for nx in range(x0, x1 + 1):
+                            n_idx = n_row + nx
+                            if not visited[n_idx] and bin_mask[n_idx] and luma[n_idx] < dark_thresh:
+                                visited[n_idx] = 1
+                                q.append(n_idx)
+
+                comp_rim_len = len(comp_rim)
+                if comp_rim_len == 0:
+                    continue
+                comp_w = c_max_x - c_min_x + 1
+                comp_h = c_max_y - c_min_y + 1
+                is_closed_outline = (
+                    (comp_rim_len / float(rim_pixels)) >= 0.55
+                    and comp_w >= 0.70 * fg_w
+                    and comp_h >= 0.70 * fg_h
+                )
+                if is_closed_outline:
+                    # Own closed black ink frame: keep thin border pixels near bright interior
+                    # (Chebyshev <= 6) exempt; count only thick (>= 7px deep) dark overhangs.
+                    sat = _ensure_bright_integral()
+                    rad = 6
+                    for rx, ry in comp_rim:
+                        lx0 = max(0, (rx - min_x) - rad)
+                        ly0 = max(0, (ry - min_y) - rad)
+                        lx1 = min(fg_w, (rx - min_x) + rad + 1)
+                        ly1 = min(fg_h, (ry - min_y) + rad + 1)
+                        bright_near = (
+                            sat[ly1][lx1]
+                            - sat[ly0][lx1]
+                            - sat[ly1][lx0]
+                            + sat[ly0][lx0]
+                        )
+                        if bright_near == 0:
+                            bleed_rim_count += 1
+                elif (comp_rim_len / float(comp_size)) < 0.35:
+                    # Predominantly interior dark text stroke grazing the 2px rim.
+                    continue
+                else:
+                    # One-sided dark bleed patch or disconnected halftone dots on rim.
+                    bleed_rim_count += comp_rim_len
+
+            rim_dark_bleed_ratio = bleed_rim_count / float(rim_pixels)
+
+    # 3. ContourJaggednessTV: Moore-neighbor outer contour trace + step-8 chord turning TV / (8 * 2*pi).
+    start_x = -1
+    start_y = -1
+    mid_row = h // 2
+    for dr in range(h):
+        cands = (mid_row,) if dr == 0 else (mid_row - dr, mid_row + dr)
+        for cy in cands:
+            if cy < 0 or cy >= h:
+                continue
+            row_idx = cy * w
+            for cx in range(min_x, max_x + 1):
+                if bin_mask[row_idx + cx]:
+                    start_x = cx
+                    start_y = cy
+                    break
+            if start_y >= 0:
+                break
+        if start_y >= 0:
+            break
+
+    contour_jaggedness_tv = 0.0
+    if start_x >= 0:
+        ddx = (1, 1, 0, -1, -1, -1, 0, 1)
+        ddy = (0, 1, 1, 1, 0, -1, -1, -1)
+        max_pts = (w + h) * 8 + 64
+        cx_arr: list[int] = []
+        cy_arr: list[int] = []
+        cur_x = start_x
+        cur_y = start_y
+        back_dir = 4  # entered from outside on the left
+        first_dir = -1
+        for _ in range(max_pts):
+            cx_arr.append(cur_x)
+            cy_arr.append(cur_y)
+            found_dir = -1
+            for k in range(1, 9):
+                d = (back_dir + k) & 7
+                nx = cur_x + ddx[d]
+                ny = cur_y + ddy[d]
+                if 0 <= nx < w and 0 <= ny < h and bin_mask[ny * w + nx]:
+                    found_dir = d
+                    break
+            if found_dir < 0:
+                break
+            if len(cx_arr) == 1:
+                first_dir = found_dir
+            elif cur_x == start_x and cur_y == start_y and found_dir == first_dir:
+                cx_arr.pop()
+                cy_arr.pop()
+                break
+            cur_x += ddx[found_dir]
+            cur_y += ddy[found_dir]
+            back_dir = (found_dir + 4) & 7
+
+        cnt = len(cx_arr)
+        stride_k = 8
+        if cnt >= stride_k * 3:
+            total_turn = 0.0
+            for i in range(cnt):
+                ip = (i - stride_k) % cnt
+                inext = (i + stride_k) % cnt
+                vx1 = float(cx_arr[i] - cx_arr[ip])
+                vy1 = float(cy_arr[i] - cy_arr[ip])
+                vx2 = float(cx_arr[inext] - cx_arr[i])
+                vy2 = float(cy_arr[inext] - cy_arr[i])
+                cross = vx1 * vy2 - vy1 * vx2
+                dot = vx1 * vx2 + vy1 * vy2
+                total_turn += abs(math.atan2(cross, dot))
+            contour_jaggedness_tv = total_turn / (float(stride_k) * 2.0 * math.pi)
+
+    return {
+        "roiBorderClipPixels": roi_border_clip_pixels,
+        "rimDarkBleedRatio": round(rim_dark_bleed_ratio, 5),
+        "contourJaggednessTv": round(contour_jaggedness_tv, 4),
+        "fgPixels": fg_pixels,
+        "rimPixels": rim_pixels,
+        "medianInteriorLuma": float(median_luma),
+    }
 
 ZERO_TOLERANCE_CATEGORIES: frozenset[str] = frozenset({
     "page_error",

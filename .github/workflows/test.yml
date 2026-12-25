@@ -54,6 +54,8 @@ jobs:
         run: node scripts/ui-bundle.cjs --check --require-tsc
       - name: Check UI form & invariant scripts
         run: node --test scripts/*.test.cjs
+      - name: Cross-language differential parity
+        run: python3 scripts/verify-cross-lang-parity.py
       - name: Format check
         run: test -z "$(gofmt -l cmd internal)"
       - name: Vet (Linux & Windows)
@@ -107,7 +109,7 @@ jobs:
           SAN_FLAGS=(-std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined)
 
           echo "=== C++17 ASan/UBSan: host_bubble_detector_test ==="
-          "${CXX}" "${SAN_FLAGS[@]}" \
+          "${CXX}" "${SAN_FLAGS[@]}" -DBUBBLE_ENABLE_PTHREAD_POOL -pthread \
             -Iandroid/app/src/main/jni \
             android/app/src/main/jni/bubble_micro_unet_core.cpp \
             android/app/src/main/jni/bubble_detector_core.cpp \

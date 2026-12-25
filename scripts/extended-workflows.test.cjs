@@ -743,6 +743,7 @@ test('test.yml defines concurrency, fast-gates (with C++17 ASan/UBSan + perfbenc
     'python3 scripts/verify-decisions.py',
     'node scripts/ui-bundle.cjs --check --require-tsc',
     'node --test scripts/*.test.cjs',
+    'python3 scripts/verify-cross-lang-parity.py',
     "python3 -m unittest discover -s scripts/perf -p 'test_*.py' -v",
     'scripts/heavy-verify',
     'bash scripts/build-reader.sh',

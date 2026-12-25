@@ -10930,4 +10930,178 @@ test('M2-P1-Quality: bubble sticker 3D edge metrics and +/-5px 5-point tap jitte
   }
 });
 
+test('P1-1: dedicated Worker postMessage reports wasmMemoryBytes without BroadcastChannel and zeroes on terminateWorker', async () => {
+  const {
+    instantiateBubbleCoreWasmFromBytes,
+    untrackBubbleCoreWasmForDiag,
+  } = await wasmPromise;
+  const {
+    cancelBubbleDetection,
+    clearBubbleDetectionCache,
+    detectForImage,
+    resetBubbleSessionCircuitBreakerForTests,
+    setBubbleMagnifierEnabled,
+    setMainThreadWasmForTests,
+  } = await servicePromise;
+
+  // 1. Source hygiene: zero BroadcastChannel across bubble WASM / Worker / Service modules.
+  for (const fname of ['BubbleCoreWasm.ts', 'BubbleDetectorWorker.ts', 'BubbleDetectionService.ts']) {
+    const src = fs.readFileSync(path.join(hostDir, fname), 'utf8');
+    assert.equal(
+      /\bBroadcastChannel\b/.test(src),
+      false,
+      `${fname} must not use BroadcastChannel for WASM diagnostics`,
+    );
+  }
+  const workerSrc = fs.readFileSync(path.join(hostDir, 'BubbleDetectorWorker.ts'), 'utf8');
+  assert.match(
+    workerSrc,
+    /wasmMemoryBytes:\s*currentWorkerWasmMemoryBytes\(\)/,
+    'BubbleDetectorWorker.ts must attach wasmMemoryBytes to existing postMessage receipts',
+  );
+
+  // 2. Runtime behavior: worker receipt updates window.__MA_READER_DIAG__.wasmMemoryBytes
+  //    without waiting for main-thread BubbleCoreWasm, and terminateWorker zeroes it immediately.
+  const restoreHardware = installMockHardwareGlobals();
+  const originalDocument = globalThis.document;
+  const originalWorker = globalThis.Worker;
+  const originalWindow = globalThis.window;
+  const originalBroadcastChannel = globalThis.BroadcastChannel;
+
+  // Poison BroadcastChannel so any accidental usage would throw immediately.
+  globalThis.BroadcastChannel = class ForbiddenBroadcastChannel {
+    constructor() {
+      throw new Error('BroadcastChannel is forbidden for reader WASM diagnostics');
+    }
+  };
+  globalThis.window = {
+    innerWidth: 800,
+    innerHeight: 1200,
+    location: { origin: 'https://reader.example', href: 'https://reader.example/reader/' },
+  };
+  globalThis.document = {
+    createElement() {
+      const c = { width: 0, height: 0 };
+      c.getContext = () => ({
+        fillStyle: '#ffffff',
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: 'high',
+        fillRect() {},
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(Math.max(1, w) * Math.max(1, h) * 4) }),
+      });
+      return c;
+    },
+  };
+
+  let nextWorkerMemBytes = 12 * 1024 * 1024;
+  let terminateCount = 0;
+  let lastWorkerInstance = null;
+  globalThis.Worker = class MockDiagWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+      this.terminated = false;
+      lastWorkerInstance = this;
+    }
+    postMessage(msg) {
+      if (!msg || typeof msg.id !== 'number') return;
+      const reportedBytes = nextWorkerMemBytes;
+      queueMicrotask(() => {
+        if (this.terminated || !this.onmessage) return;
+        this.onmessage({
+          data: {
+            id: msg.id,
+            bubbles: [],
+            wasmMemoryBytes: reportedBytes,
+          },
+        });
+      });
+    }
+    terminate() {
+      this.terminated = true;
+      terminateCount += 1;
+      this.onmessage = null;
+    }
+  };
+
+  let mainWasm = null;
+  try {
+    clearBubbleDetectionCache();
+    resetBubbleSessionCircuitBreakerForTests();
+    setMainThreadWasmForTests(null);
+    setBubbleMagnifierEnabled(true);
+
+    const makeImg = (tag) => ({
+      complete: true,
+      isConnected: true,
+      naturalWidth: 640,
+      naturalHeight: 900,
+      src: `blob:diag-${tag}`,
+      currentSrc: `blob:diag-${tag}`,
+      dataset: { readerPageSrc: `/pages/diag-${tag}` },
+      getAttribute: (n) => (n === 'src' ? `blob:diag-${tag}` : null),
+    });
+
+    // First worker detection receipt populates wasmMemoryBytes with zero main-thread WASM instances.
+    await detectForImage(makeImg('1'), { priority: 'high' });
+    assert.equal(typeof globalThis.window.__MA_READER_DIAG__, 'function');
+    assert.equal(
+      globalThis.window.__MA_READER_DIAG__().wasmMemoryBytes,
+      12 * 1024 * 1024,
+      'worker postMessage receipt must populate window.__MA_READER_DIAG__.wasmMemoryBytes',
+    );
+
+    // Subsequent receipt updates tracked memory bytes cleanly.
+    nextWorkerMemBytes = 16 * 1024 * 1024;
+    await detectForImage(makeImg('2'), { priority: 'high' });
+    assert.equal(
+      globalThis.window.__MA_READER_DIAG__().wasmMemoryBytes,
+      16 * 1024 * 1024,
+      'subsequent worker receipt must update wasmMemoryBytes',
+    );
+
+    // Main-thread fallback BubbleCoreWasm adds cleanly to total and untracks on disposal.
+    mainWasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
+    const mainMem = mainWasm.memoryBytes();
+    assert.ok(mainMem > 0, 'main-thread BubbleCoreWasm must report positive linear memory');
+    assert.equal(
+      globalThis.window.__MA_READER_DIAG__().wasmMemoryBytes,
+      16 * 1024 * 1024 + mainMem,
+      'diag must sum live main-thread WASM memory and dedicated worker WASM memory',
+    );
+    untrackBubbleCoreWasmForDiag(mainWasm);
+    mainWasm = null;
+    assert.equal(
+      globalThis.window.__MA_READER_DIAG__().wasmMemoryBytes,
+      16 * 1024 * 1024,
+      'untracking main-thread WASM must leave only dedicated worker WASM memory',
+    );
+
+    // cancelBubbleDetection() invokes terminateWorker() and MUST immediately zero wasmMemoryBytes.
+    const oldWorker = lastWorkerInstance;
+    const prevTerminates = terminateCount;
+    cancelBubbleDetection();
+    assert.ok(terminateCount > prevTerminates, 'cancelBubbleDetection must invoke worker.terminate()');
+    assert.equal(
+      globalThis.window.__MA_READER_DIAG__().wasmMemoryBytes,
+      0,
+      'terminateWorker() must immediately reset wasmMemoryBytes to 0',
+    );
+    assert.equal(oldWorker.terminated, true);
+  } finally {
+    if (mainWasm) untrackBubbleCoreWasmForDiag(mainWasm);
+    setBubbleMagnifierEnabled(false);
+    clearBubbleDetectionCache();
+    setMainThreadWasmForTests(null);
+    resetBubbleSessionCircuitBreakerForTests();
+    globalThis.document = originalDocument;
+    globalThis.Worker = originalWorker;
+    globalThis.window = originalWindow;
+    globalThis.BroadcastChannel = originalBroadcastChannel;
+    restoreHardware();
+  }
+});
+
+
 

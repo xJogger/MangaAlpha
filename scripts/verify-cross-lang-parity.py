@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
 """Cross-language differential parity verifier (Go <-> Node.js <-> optional LuaJIT).
 
-Executes a single-process JSONL pipeline over 2,000 deterministic samples covering:
-  1. `natsort.Less` (full/halfwidth digits, ultra-long leading zeros, >uint64,
-     macOS NFD kana dakuten, Romaji/Kanji mixed, empty strings)
-  2. `cjk.CanonicalizeUnicode` (macOS NFD kana, halfwidth katakana + voiced marks,
-     Kangxi & CJK Radicals Supplement, non-NFKC preservation of ①/½/Ⅱ/²/℃, empty)
-  3. `einkimg.ParseQuery` / `Normalize` / `AppliedOps` / `EffectiveFormat` /
-     `CanonicalHash` (presets, aliases, fmt=jpeg dither stripping, golden contract
-     vectors, invalid-parameter rejection)
-  4. `ResolveScaleAdaptiveSpatial` (Go `internal/einkimg` vs real TypeScript
-     `web/reader/host/ReaderFilterTypes.ts`) + direct odd-prime pixel parity
-     (`<= 2 LSB`, Go `einkimg.RenderRegion` vs JS `runSpatialPipeline`)
-  5. Optional read-only LuaJIT cross-check against sibling `../mangaalpha.koplugin`
-     (cleanly prints `SKIP (peer koplugin absent)` when sibling repo is absent).
+Executes a single-process JSONL pipeline over 2,000+ deterministic samples covering:
+  1. `natsort` — Go(prod: internal/natsort.Less) <-> JS(ref-oracle)
+  2. `cjk` — Go(prod: internal/cjk.CanonicalizeUnicode) <-> JS(ref-oracle)
+  3. `spa_nfkc` — Python(unicodedata.NFKC) <-> JS(prod: 25-detail-modals-book.js)
+  4. `eink_params` — Go(prod: internal/einkimg.ParseQuery) <-> JS(ref-oracle)
+     (low-level pixel-crop subrect & strict validation)
+  5. `eink_offload` — Go(prod: internal/httpserver.parseEinkOffloadQuery) <->
+     JS(ref-oracle) <-> optional LuaJIT(prod: reader/offload_client.lua)
+     (preserves normalized float subrect, golden contract cases, presets, loose
+     clamping, and 200+ real LuaJIT buildSlotOffloadPlan/makeRawCacheKey plans)
+  6. `scale_adaptive` — Go(prod: internal/einkimg.ResolveScaleAdaptiveSpatial) <->
+     JS(prod: web/reader/host/ReaderFilterTypes.ts)
+  7. `filter_normalize` — Python(spec-oracle) <->
+     JS(prod: web/reader/host/ReaderFilterTypes.ts sanitizeMangaFilter +
+     computeTargetFilterSize + getMangaFilterSignature)
+  8. `odd_prime_render` — Go(prod: internal/einkimg.RenderRegion) <->
+     JS(prod: scripts/export-filter-golden.cjs runSpatialPipeline), <= 2 LSB
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -28,6 +33,7 @@ import sys
 import tempfile
 import time
 from typing import Any
+import unicodedata
 
 
 class _Lcg:
@@ -42,16 +48,127 @@ class _Lcg:
         return seq[self.next_u32() % len(seq)]
 
 
-def _build_samples(repo_root: Path, total_samples: int) -> list[dict[str, Any]]:
+def _build_full_caps(pipeline_rev: int = 2) -> dict[str, Any]:
+    dithers = ["none", "floyd16", "bayer16"]
+    resamplers = ["catmullrom", "mitchell", "lanczos3", "area"]
+    ops = [
+        "crop", "part", "subrect", "rotate", "descreen", "resample", "usm",
+        "levels", "gamma", "invert", "grayscale", "anti_rainbow", "dither",
+    ]
+    if pipeline_rev >= 2:
+        dithers.append("atkinson16")
+        resamplers.extend(["spline36", "bilinear"])
+        ops.append("descreen_adaptive")
+    return {
+        "koreader_settings": True,
+        "eink_offload_v1": {
+            "enabled": True,
+            "version": 1,
+            "pipeline_rev": pipeline_rev,
+            "presets": ["balanced", "crisp_bw", "fast", "custom"],
+            "ops": ops,
+            "applied_ops_tokens": ["cropped", "rotated", "filtered", "fitted", "dithered"],
+            "resamplers": resamplers,
+            "dithers": dithers,
+            "formats": ["auto", "png", "jpeg"],
+            "max_edge": 3200,
+            "max_pixels": 40000000,
+        },
+    }
+
+
+def _fallback_query_from_lua_case(lc: dict[str, Any]) -> dict[str, str]:
+    """Compute a valid HTTP eink_offload query from a luaCase when peer koplugin is absent."""
+    eff = lc["eff"]
+    slot = lc["slot"]
+    ctx = lc["ctx"]
+    so = eff.get("server_offload")
+    if isinstance(so, dict):
+        mode = str(so.get("mode", "auto"))
+        anti_moire = str(so.get("anti_moire", "auto"))
+        dither = str(so.get("dither", "floyd16"))
+        sharpen = str(so.get("sharpen", "standard"))
+        anti_rainbow = bool(so.get("anti_rainbow", False))
+        custom = so.get("custom") if isinstance(so.get("custom"), dict) else {}
+    elif isinstance(so, str):
+        mode, anti_moire, dither, sharpen, anti_rainbow, custom = so, "auto", "floyd16", "standard", False, {}
+    else:
+        mode, anti_moire, dither, sharpen, anti_rainbow, custom = "off", "auto", "floyd16", "standard", False, {}
+
+    is_color = bool(ctx.get("is_color_screen", False))
+    want_color = is_color and not bool(eff.get("grayscale_mode", False))
+    preset = ("balanced" if want_color else "crisp_bw") if mode in ("auto", "off") else mode
+    sw = int(ctx.get("screen_w", 1404))
+    sh = int(ctx.get("screen_h", 1872))
+    if slot.get("kind") == "dual":
+        sw = sw // 2
+    fit_map = {"fit_width": "width", "fit_height": "height", "original": "original"}
+    q: dict[str, str] = {
+        "eink": "1",
+        "eink_preset": preset,
+        "w": str(max(64, min(3200, sw))),
+        "h": str(max(64, min(3200, sh))),
+        "fit": fit_map.get(str(eff.get("scale_type", "fit_screen")), "contain"),
+        "crop": "1" if eff.get("auto_crop") else "0",
+        "gray": "0" if want_color else "1",
+    }
+    if q["gray"] == "0" and anti_rainbow:
+        q["anti_rainbow"] = "1"
+    if isinstance(slot.get("subrect"), dict):
+        sr = slot["subrect"]
+        q["subrect"] = f"{sr['x']:.6f},{sr['y']:.6f},{sr['w']:.6f},{sr['h']:.6f}"
+    elif isinstance(slot.get("subrect"), str) and slot["subrect"]:
+        q["subrect"] = slot["subrect"]
+    elif slot.get("half_side") in ("left", "right"):
+        q["part"] = str(slot["half_side"])
+    if int(slot.get("rotate_deg", 0) or 0) in (90, 180, 270):
+        q["rotate"] = str(int(slot["rotate_deg"]))
+    if eff.get("level_enabled"):
+        q["levels"] = f"{eff.get('level_black', 12)},{eff.get('level_white', 88)},{eff.get('level_center', 46)}"
+        if eff.get("gamma") and abs(float(eff["gamma"]) - 1.0) > 1e-4:
+            q["gamma"] = f"{float(eff['gamma']):.3g}"
+    if eff.get("invert_colors"):
+        q["invert"] = "1"
+    if anti_moire == "auto":
+        q["resample"] = "mitchell"
+        q["descreen"] = "25"
+        q["descreen_adaptive"] = "1"
+    elif anti_moire == "pure":
+        q["resample"] = "mitchell"
+        q["descreen"] = "0"
+    elif anti_moire == "strong":
+        q["resample"] = "mitchell"
+        q["descreen"] = "45"
+        q["descreen_adaptive"] = "0"
+    elif anti_moire == "off":
+        q["resample"] = "bilinear"
+        q["descreen"] = "0"
+    if sharpen == "soft":
+        q["usm"] = "20"
+    elif sharpen == "strong":
+        q["usm"] = "65"
+    elif sharpen == "off":
+        q["usm"] = "0"
+    if q["gray"] == "1" and dither in ("none", "floyd16", "atkinson16", "bayer16"):
+        q["dither"] = dither
+    if preset == "custom" and custom:
+        for ck in ("descreen", "resample", "usm", "fmt", "dither", "q"):
+            if ck in custom and custom[ck] is not None:
+                q[ck] = str(custom[ck])
+    return q
+
+
+def _build_samples(repo_root: Path, total_samples: int) -> tuple[list[dict[str, Any]], int]:
     rng = _Lcg(0x4D41434C)
 
-    # Scale domain counts proportionally when --samples differs from default 2000.
-    n_natsort = max(40, (total_samples * 35) // 100)
-    n_cjk = max(40, (total_samples * 35) // 100)
-    n_eink = max(30, (total_samples * 20) // 100)
-    n_spatial = max(20, total_samples - n_natsort - n_cjk - n_eink)
-    n_odd_render = min(10, max(4, n_spatial // 20))
-    n_scale = n_spatial - n_odd_render
+    n_natsort = max(40, (total_samples * 28) // 100)
+    n_cjk = max(40, (total_samples * 28) // 100)
+    n_spa_nfkc = max(20, (total_samples * 6) // 100)
+    n_eink_params = max(30, (total_samples * 11) // 100)
+    n_eink_offload = max(40, (total_samples * 14) // 100)
+    n_filter_norm = max(20, (total_samples * 4) // 100)
+    n_odd_render = min(10, max(4, total_samples // 200))
+    n_scale = max(20, total_samples - n_natsort - n_cjk - n_spa_nfkc - n_eink_params - n_eink_offload - n_filter_norm - n_odd_render)
 
     samples: list[dict[str, Any]] = []
     next_id = 1
@@ -63,7 +180,7 @@ def _build_samples(repo_root: Path, total_samples: int) -> list[dict[str, Any]]:
         samples.append(item)
 
     # ------------------------------------------------------------------
-    # 1. natsort samples
+    # 1. natsort samples: Go(prod) <-> JS(ref-oracle)
     # ------------------------------------------------------------------
     fixed_natsort_pairs: list[tuple[str, str]] = [
         ("", ""),
@@ -112,7 +229,8 @@ def _build_samples(repo_root: Path, total_samples: int) -> list[dict[str, Any]]:
         "", "巻", "話", ".cbz", "a", "A", "b", " (raw)", " [JP]",
         "か\u3099", "が", " 001", " 1", " ２", "½",
     ]
-    while len([s for s in samples if s["op"] == "natsort"]) < n_natsort:
+    natsort_count = min(len(fixed_natsort_pairs), n_natsort)
+    while natsort_count < n_natsort:
         p1 = rng.choice(prefixes)
         p2 = p1 if (rng.next_u32() % 3) != 0 else rng.choice(prefixes)
         n1 = rng.choice(num_tokens)
@@ -120,9 +238,10 @@ def _build_samples(repo_root: Path, total_samples: int) -> list[dict[str, Any]]:
         s1 = rng.choice(suffixes)
         s2 = rng.choice(suffixes)
         add({"op": "natsort", "a": f"{p1}{n1}{s1}", "b": f"{p2}{n2}{s2}"})
+        natsort_count += 1
 
     # ------------------------------------------------------------------
-    # 2. cjk Unicode canonicalization samples
+    # 2. cjk Unicode canonicalization samples: Go(prod) <-> JS(ref-oracle)
     # ------------------------------------------------------------------
     fixed_cjk_texts: list[str] = [
         "",
@@ -158,36 +277,39 @@ def _build_samples(repo_root: Path, total_samples: int) -> list[dict[str, Any]]:
         "\u1100\u1161", "\u1102\u1165\u11AB",
         "進撃", "鬼滅", "咒術", "龍珠",
     ]
-    while len([s for s in samples if s["op"] == "cjk"]) < n_cjk:
+    cjk_count = min(len(fixed_cjk_texts), n_cjk)
+    while cjk_count < n_cjk:
         parts = [rng.choice(cjk_frags) for _ in range(1 + (rng.next_u32() % 6))]
         add({"op": "cjk", "text": "".join(parts)})
+        cjk_count += 1
 
     # ------------------------------------------------------------------
-    # 3. eink_params samples (including golden contract queries)
+    # 3. spa_nfkc samples: Python(unicodedata.NFKC) <-> JS(prod: 25-detail-modals-book.js)
     # ------------------------------------------------------------------
-    golden_path = repo_root / "tests" / "contracts" / "eink_offload" / "offload_presets_and_query.golden.json"
-    if golden_path.is_file():
-        gdoc = json.loads(golden_path.read_text(encoding="utf-8"))
-        for gc in gdoc.get("cases", []):
-            raw_q = str(gc.get("query") or "")
-            qmap: dict[str, str] = {}
-            for pair in raw_q.split("&"):
-                if "=" not in pair:
-                    continue
-                k, v = pair.split("=", 1)
-                if k == "eink_preset":
-                    qmap["preset"] = v
-                elif k == "resample":
-                    qmap["kernel"] = v
-                elif k in (
-                    "w", "h", "fit", "crop", "part", "rotate", "gray",
-                    "auto_levels", "levels", "gamma", "invert", "descreen",
-                    "descreen_adaptive", "usm", "usm_r", "usm_t", "anti_rainbow",
-                    "dither", "fmt", "q",
-                ):
-                    qmap[k] = v
-            add({"op": "eink_params", "query": qmap})
+    fixed_nfkc = [
+        "",
+        "   ",
+        "  Ｖｏｌ．０１  ",
+        "ｶﾞﾝﾀﾞﾑ ① Ⅱ ½ ² ℃",
+        "か\u3099き\u3099　ハ\u309aヒ\u309a",
+        "  Cafe\u0301  ＡＢＣ１２３  ",
+        "⿓珠 ⺮林 ㌀ ™ №",
+        "  \t\n第１０巻（特装版）\n ",
+    ]
+    for txt in fixed_nfkc[:n_spa_nfkc]:
+        add({"op": "spa_nfkc", "text": txt})
+    nfkc_count = min(len(fixed_nfkc), n_spa_nfkc)
+    while nfkc_count < n_spa_nfkc:
+        parts = [rng.choice(cjk_frags) for _ in range(1 + (rng.next_u32() % 5))]
+        pad_l = " " * (rng.next_u32() % 3)
+        pad_r = "\t" if (rng.next_u32() % 4) == 0 else ""
+        add({"op": "spa_nfkc", "text": f"{pad_l}{''.join(parts)}{pad_r}"})
+        nfkc_count += 1
 
+    # ------------------------------------------------------------------
+    # 4. eink_params samples: Go(prod: internal/einkimg.ParseQuery) <-> JS(ref-oracle)
+    #    (low-level pixel-crop subrect + strict parameter validation)
+    # ------------------------------------------------------------------
     fixed_eink_queries: list[dict[str, str]] = [
         {"preset": "crisp_bw"},
         {"preset": "crisp_bw", "fmt": "jpeg"},
@@ -219,10 +341,12 @@ def _build_samples(repo_root: Path, total_samples: int) -> list[dict[str, Any]]:
         {"preset": "balanced", "fit": "stretch"},
         {"preset": "balanced", "part": "middle"},
     ]
+    eink_params_count = 0
     for qm in fixed_eink_queries:
-        if len([s for s in samples if s["op"] == "eink_params"]) >= n_eink:
+        if eink_params_count >= n_eink_params:
             break
         add({"op": "eink_params", "query": qm})
+        eink_params_count += 1
 
     presets = ["", "custom", "balanced", "crisp_bw", "fast"]
     kernels = ["catmullrom", "bicubic", "mitchell", "lanczos3", "spline36", "bilinear", "area"]
@@ -232,7 +356,7 @@ def _build_samples(repo_root: Path, total_samples: int) -> list[dict[str, Any]]:
     parts = ["full", "left", "right"]
     rotates = ["0", "90", "180", "270", "-90"]
     bools = ["0", "1", "true", "false"]
-    while len([s for s in samples if s["op"] == "eink_params"]) < n_eink:
+    while eink_params_count < n_eink_params:
         qm = {"preset": rng.choice(presets)}
         if rng.next_u32() % 2 == 0:
             qm["w"] = str(rng.choice([0, 600, 1072, 1264, 1404, 1872]))
@@ -281,9 +405,259 @@ def _build_samples(repo_root: Path, total_samples: int) -> list[dict[str, Any]]:
         if rng.next_u32() % 7 == 0:
             qm["subrect"] = f"{rng.next_u32() % 50},{rng.next_u32() % 50},{100 + rng.next_u32() % 300},{100 + rng.next_u32() % 300}"
         add({"op": "eink_params", "query": qm})
+        eink_params_count += 1
 
     # ------------------------------------------------------------------
-    # 4. scale_adaptive geometry samples (Go einkimg vs real ReaderFilterTypes.ts)
+    # 5. eink_offload samples: Go(prod: internal/httpserver.parseEinkOffloadQuery)
+    #    <-> JS(ref-oracle) <-> optional LuaJIT(prod: reader/offload_client.lua)
+    # ------------------------------------------------------------------
+    eink_offload_count = 0
+    lua_case_count = 0
+    golden_path = repo_root / "tests" / "contracts" / "eink_offload" / "offload_presets_and_query.golden.json"
+    if golden_path.is_file():
+        gdoc = json.loads(golden_path.read_text(encoding="utf-8"))
+        for gc in gdoc.get("cases", []):
+            if eink_offload_count >= n_eink_offload:
+                break
+            hdrs = gc.get("expectedHeaders") or {}
+            ct = str(gc.get("expectedContentType") or "")
+            add({
+                "op": "eink_offload",
+                "source": "golden_case",
+                "name": str(gc.get("name") or ""),
+                "rawQuery": str(gc.get("query") or ""),
+                "expectedPreset": str(hdrs.get("X-MA-Offload-Preset") or ""),
+                "expectedAppliedOpsHeader": str(hdrs.get("X-MA-Applied-Ops") or ""),
+                "expectedFormat": "png" if ct == "image/png" else ("jpeg" if ct == "image/jpeg" else ""),
+            })
+            eink_offload_count += 1
+        for pname, pspec in sorted((gdoc.get("presets") or {}).items()):
+            if eink_offload_count >= n_eink_offload:
+                break
+            add({
+                "op": "eink_offload",
+                "source": "golden_preset",
+                "name": f"preset_{pname}_gray",
+                "rawQuery": f"eink=1&eink_preset={pname}",
+                "expectedPreset": pname,
+                "expectedFormat": "png" if pspec.get("effectiveMimeGray") == "image/png" else "jpeg",
+            })
+            eink_offload_count += 1
+            if eink_offload_count >= n_eink_offload:
+                break
+            add({
+                "op": "eink_offload",
+                "source": "golden_preset",
+                "name": f"preset_{pname}_color",
+                "rawQuery": f"eink=1&eink_preset={pname}&gray=0",
+                "expectedPreset": pname,
+                "expectedFormat": "png" if pspec.get("effectiveMimeColor") == "image/png" else "jpeg",
+            })
+            eink_offload_count += 1
+
+    # Fixed HTTP offload edge cases: normalized float subrects, invalid subrects, loose clamping.
+    fixed_offload_raw: list[str] = [
+        "eink=1&eink_preset=balanced&subrect=0,0.25,1,0.5&part=right&crop=1",
+        "eink=1&eink_preset=crisp_bw&subrect=-0.1,0.1,0.6,0.4&w=1404&h=1872",
+        "eink=1&eink_preset=balanced&subrect=0,0,0,1",
+        "eink=1&eink_preset=balanced&subrect=1.2,0,0.5,0.5",
+        "eink=1&eink_preset=balanced&subrect=0.5,0.5,-0.1,0.2",
+        "eink=1&eink_preset=balanced&subrect=bad,0,1,1",
+        "eink=1&eink_preset=balanced&subrect=0,0.5,1",
+        "eink=1&eink_preset=unknown_fallback&w=99999&h=30&rotate=-90&gamma=9.5&q=20",
+        "eink=1&eink_preset=crisp_bw&fmt=jpeg",
+        "eink=1&eink_preset=crisp_bw&fmt=jpeg&dither=atkinson16",
+        "eink=1&eink_preset=balanced&levels=10,90,45&auto_levels=1",
+        "eink=1&eink_preset=balanced&levels=0,100,50&auto_levels=1",
+        "eink=1&eink_preset=fast&descreen=25",
+        "eink=1&eink_preset=fast&descreen=25&descreen_adaptive=0",
+        "eink=1&eink_preset=custom&descreen=25",
+        "eink=1&eink_preset=balanced&gray=0&dither=floyd16&anti_rainbow=1",
+        "eink=1&eink_preset=crisp_bw&resample=bicubic&rotate=45&fit=stretch",
+    ]
+    for rq in fixed_offload_raw:
+        if eink_offload_count >= n_eink_offload:
+            break
+        add({"op": "eink_offload", "source": "http_edge", "rawQuery": rq})
+        eink_offload_count += 1
+
+    # 200+ deterministic LuaJIT/KOReader slot offload plans (tested directly in LuaJIT
+    # when peer koplugin is present, and via Go parseEinkOffloadQuery + JS in all envs).
+    caps_rev2 = _build_full_caps(2)
+    caps_rev1 = _build_full_caps(1)
+    lua_modes = ["auto", "crisp_bw", "balanced", "fast", "custom"]
+    lua_anti_moire = ["auto", "pure", "strong", "off"]
+    lua_dithers = ["floyd16", "atkinson16", "bayer16", "none", "preset"]
+    lua_sharpen = ["standard", "soft", "strong", "off"]
+    lua_scale_types = ["fit_screen", "fit_width", "fit_height", "original"]
+    lua_slot_kinds = ["single", "dual", "split", "strip"]
+    lua_rotates = [0, 90, 180, 270]
+    lua_custom_resamples = ["catmullrom", "bicubic", "mitchell", "lanczos3", "spline36", "bilinear", "area"]
+    lua_custom_fmts = ["auto", "png", "jpeg"]
+
+    fixed_lua_cases: list[dict[str, Any]] = [
+        # Disabled mode ("off"): LuaJIT must return enabled=false & legacy raw cache key.
+        {
+            "slot": {"kind": "single"},
+            "item": {"page": 1, "width": 1200, "height": 1800},
+            "eff": {"server_offload": {"mode": "off"}, "auto_crop": True},
+            "ctx": {"capabilities": caps_rev2, "screen_w": 1404, "screen_h": 1872, "is_color_screen": False},
+        },
+        # Legacy pipeline_rev=1 server antiblur guard.
+        {
+            "slot": {"kind": "single"},
+            "item": {"page": 2, "width": 1200, "height": 1800},
+            "eff": {
+                "server_offload": {"mode": "auto", "anti_moire": "auto", "dither": "atkinson16", "sharpen": "standard"},
+                "auto_crop": True,
+                "scale_type": "fit_screen",
+            },
+            "ctx": {"capabilities": caps_rev1, "screen_w": 1404, "screen_h": 1872, "is_color_screen": False},
+        },
+        # Strip slot with normalized float subrect.
+        {
+            "slot": {"kind": "strip", "subrect": {"x": 0.0, "y": 0.25, "w": 1.0, "h": 0.5}},
+            "item": {"page": 3, "width": 800, "height": 3600},
+            "eff": {
+                "server_offload": {"mode": "balanced", "anti_moire": "auto", "dither": "preset", "sharpen": "standard"},
+                "auto_crop": True,
+                "scale_type": "fit_width",
+            },
+            "ctx": {"capabilities": caps_rev2, "screen_w": 1264, "screen_h": 1680, "is_color_screen": False},
+        },
+        # Color Kaleido screen with anti_rainbow=true.
+        {
+            "slot": {"kind": "split", "half_side": "left"},
+            "item": {"page": 4, "width": 2400, "height": 1600, "side": "left"},
+            "eff": {
+                "server_offload": {"mode": "auto", "anti_moire": "auto", "dither": "floyd16", "sharpen": "soft", "anti_rainbow": True},
+                "auto_crop": True,
+                "grayscale_mode": False,
+                "scale_type": "fit_screen",
+            },
+            "ctx": {"capabilities": caps_rev2, "screen_w": 1264, "screen_h": 1680, "is_color_screen": True},
+        },
+        # Custom mode with fmt=jpeg stripping implicit dither + manual levels & invert.
+        {
+            "slot": {"kind": "single", "rotate_deg": 90},
+            "item": {"page": 5, "width": 1600, "height": 1200},
+            "eff": {
+                "server_offload": {
+                    "mode": "custom",
+                    "anti_moire": "strong",
+                    "dither": "preset",
+                    "sharpen": "strong",
+                    "custom": {"descreen": 30, "resample": "spline36", "usm": 45, "fmt": "jpeg", "q": 84},
+                },
+                "auto_crop": False,
+                "level_enabled": True,
+                "level_black": 8,
+                "level_white": 92,
+                "level_center": 48,
+                "gamma": 1.25,
+                "invert_colors": True,
+                "scale_type": "fit_screen",
+            },
+            "ctx": {"capabilities": caps_rev2, "screen_w": 1404, "screen_h": 1872, "is_color_screen": False},
+        },
+    ]
+
+    for lc in fixed_lua_cases:
+        if eink_offload_count >= n_eink_offload:
+            break
+        add({
+            "op": "eink_offload",
+            "source": "lua_plan",
+            "luaCase": lc,
+            "query": _fallback_query_from_lua_case(lc),
+        })
+        eink_offload_count += 1
+        lua_case_count += 1
+
+    while eink_offload_count < n_eink_offload:
+        is_off = (rng.next_u32() % 45) == 0
+        mode = "off" if is_off else rng.choice(lua_modes)
+        rev = 1 if (rng.next_u32() % 5) == 0 else 2
+        caps = caps_rev1 if rev == 1 else caps_rev2
+        is_color = (rng.next_u32() % 3) == 0
+        gray_force = (rng.next_u32() % 3) == 0
+        kind = rng.choice(lua_slot_kinds)
+        slot_obj: dict[str, Any] = {"kind": kind}
+        item_obj: dict[str, Any] = {"page": 1 + (rng.next_u32() % 40), "width": 1200, "height": 1800}
+        if kind == "split":
+            side = rng.choice(["left", "right"])
+            slot_obj["half_side"] = side
+            item_obj["side"] = side
+        elif kind == "strip":
+            y0 = round((rng.next_u32() % 60) / 100.0, 2)
+            h0 = round(0.15 + (rng.next_u32() % 35) / 100.0, 2)
+            slot_obj["subrect"] = {"x": 0.0, "y": y0, "w": 1.0, "h": min(1.0 - y0, h0)}
+        rot = rng.choice(lua_rotates) if (rng.next_u32() % 4) == 0 else 0
+        if rot:
+            slot_obj["rotate_deg"] = rot
+
+        so_cfg: dict[str, Any] = {
+            "mode": mode,
+            "anti_moire": rng.choice(lua_anti_moire),
+            "dither": rng.choice(lua_dithers),
+            "sharpen": rng.choice(lua_sharpen),
+            "anti_rainbow": (rng.next_u32() % 2) == 0,
+        }
+        if mode == "custom":
+            custom_obj: dict[str, Any] = {
+                "descreen": rng.choice([0, 15, 25, 45]),
+                "resample": rng.choice(lua_custom_resamples),
+                "usm": rng.choice([0, 25, 45, 70]),
+                "fmt": rng.choice(lua_custom_fmts),
+                "q": rng.choice([72, 82, 85, 92]),
+            }
+            if (rng.next_u32() % 2) == 0:
+                custom_obj["dither"] = rng.choice(dithers)
+            if (rng.next_u32() % 3) == 0:
+                custom_obj["descreen_adaptive"] = (rng.next_u32() % 2) == 0
+            so_cfg["custom"] = custom_obj
+
+        eff_obj: dict[str, Any] = {
+            "server_offload": so_cfg,
+            "auto_crop": (rng.next_u32() % 2) == 0,
+            "grayscale_mode": gray_force,
+            "scale_type": rng.choice(lua_scale_types),
+            "invert_colors": (rng.next_u32() % 5) == 0,
+        }
+        if (rng.next_u32() % 4) == 0:
+            lb = int(rng.next_u32() % 25)
+            lw = int(75 + (rng.next_u32() % 26))
+            lc_mid = int(35 + (rng.next_u32() % 31))
+            eff_obj["level_enabled"] = True
+            eff_obj["level_black"] = lb
+            eff_obj["level_white"] = lw
+            eff_obj["level_center"] = lc_mid
+            if (rng.next_u32() % 2) == 0:
+                eff_obj["gamma"] = rng.choice([0.85, 1.0, 1.2, 1.5])
+
+        lc = {
+            "slot": slot_obj,
+            "item": item_obj,
+            "eff": eff_obj,
+            "ctx": {
+                "capabilities": caps,
+                "screen_w": rng.choice([758, 1072, 1264, 1404, 1872]),
+                "screen_h": rng.choice([1024, 1448, 1680, 1872, 2400]),
+                "is_color_screen": is_color,
+            },
+        }
+        add({
+            "op": "eink_offload",
+            "source": "lua_plan",
+            "luaCase": lc,
+            "query": _fallback_query_from_lua_case(lc),
+        })
+        eink_offload_count += 1
+        lua_case_count += 1
+
+    # ------------------------------------------------------------------
+    # 6. scale_adaptive geometry samples:
+    #    Go(prod: internal/einkimg) <-> JS(prod: web/reader/host/ReaderFilterTypes.ts)
     # ------------------------------------------------------------------
     primes = [
         7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73,
@@ -303,13 +677,15 @@ def _build_samples(repo_root: Path, total_samples: int) -> list[dict[str, Any]]:
         (61, 2053, 37, 1249, 25, 35, True),
         (1200, 1600, 1200, 1600, 25, 40, False),
     ]
+    scale_count = 0
     for sw, sh, dw, dh, ds, usm, adap in fixed_scale[:n_scale]:
         add({
             "op": "scale_adaptive",
             "srcW": sw, "srcH": sh, "dstW": dw, "dstH": dh,
             "descreen": ds, "usm": usm, "adaptive": adap,
         })
-    while len([s for s in samples if s["op"] == "scale_adaptive"]) < n_scale:
+        scale_count += 1
+    while scale_count < n_scale:
         sw = rng.choice(primes)
         sh = rng.choice(primes)
         r = 0.11 + (rng.next_u32() % 2390) / 1000.0
@@ -322,9 +698,65 @@ def _build_samples(repo_root: Path, total_samples: int) -> list[dict[str, Any]]:
             "usm": rng.choice([0, 20, 30, 40, 85, 150]),
             "adaptive": (rng.next_u32() % 5) != 0,
         })
+        scale_count += 1
 
     # ------------------------------------------------------------------
-    # 5. odd_prime_render direct Go <-> JS pixel parity samples (<= 2 LSB)
+    # 7. filter_normalize samples:
+    #    Python(spec-oracle) <-> JS(prod: web/reader/host/ReaderFilterTypes.ts)
+    # ------------------------------------------------------------------
+    interps = ["lanczos3", "spline36", "mitchell", "bicubic", "bilinear", "area", "invalid_interp"]
+    filter_norm_count = 0
+    while filter_norm_count < n_filter_norm:
+        raw_black = int((rng.next_u32() % 130) - 10)
+        raw_white = int((rng.next_u32() % 130) - 10)
+        raw_min = int((rng.next_u32() % 120) - 10)
+        raw_max = int((rng.next_u32() % 120) - 10)
+        add({
+            "op": "filter_normalize",
+            "rawFilter": {
+                "antiMoire": {
+                    "enabled": (rng.next_u32() % 2) == 0,
+                    "interpolation": rng.choice(interps),
+                    "descreen": int((rng.next_u32() % 140) - 15),
+                    "scaleAdaptive": (rng.next_u32() % 3) != 0,
+                    "dotKeep": (rng.next_u32() % 4) == 0,
+                    "sharpenEnabled": (rng.next_u32() % 2) == 0,
+                    "sharpenAmount": int((rng.next_u32() % 250) - 20),
+                    "sharpenRadius": round(((rng.next_u32() % 45) - 2) / 10.0, 2),
+                    "sharpenThreshold": int((rng.next_u32() % 30) - 3),
+                },
+                "level": {
+                    "enabled": (rng.next_u32() % 2) == 0,
+                    "black": raw_black,
+                    "white": raw_white,
+                    "center": int((rng.next_u32() % 120) - 10),
+                    "minimum": raw_min,
+                    "maximum": raw_max,
+                },
+                "monochrome": {
+                    "enabled": (rng.next_u32() % 4) == 0,
+                    "intensity": int((rng.next_u32() % 140) - 10),
+                    "tintColor": rng.choice(["#AABBCC", "#ffffff", "not-a-color"]),
+                },
+            },
+            "dims": {
+                "origW": rng.choice([800, 1200, 2400, 1200]),
+                "origH": rng.choice([1200, 1600, 3200, 40000]),
+                "scaleMode": rng.choice(["WIDTH", "HEIGHT", "SCREEN", "ORIGINAL"]),
+                "readingMode": rng.choice(["SINGLE_PAGE", "DOUBLE_PAGE", "WEBTOON"]),
+                "doublePage": (rng.next_u32() % 4) == 0,
+                "stretch": (rng.next_u32() % 2) == 0,
+                "vpW": rng.choice([390, 820, 1440]),
+                "vpH": rng.choice([844, 1180, 900]),
+                "dpr": rng.choice([1, 2, 3, 4.5]),
+                "dotKeep": (rng.next_u32() % 3) == 0,
+                "antiMoireEnabled": (rng.next_u32() % 3) != 0,
+            },
+        })
+        filter_norm_count += 1
+
+    # ------------------------------------------------------------------
+    # 8. odd_prime_render direct Go <-> JS pixel parity samples (<= 2 LSB)
     # ------------------------------------------------------------------
     odd_render_cases = [
         (19, 1023, 13, 697, "mitchell", 25, 40, True, 1),
@@ -346,13 +778,14 @@ def _build_samples(repo_root: Path, total_samples: int) -> list[dict[str, Any]]:
         })
 
     assert len(samples) == total_samples, f"sample count mismatch: {len(samples)} != {total_samples}"
-    return samples
+    return samples, lua_case_count
 
 
 NODE_EVALUATOR_JS = r"""
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const vm = require('node:vm');
 const { pathToFileURL } = require('node:url');
 
 const repoRoot = process.argv[2];
@@ -363,9 +796,6 @@ const outPath = process.argv[4];
 const RE_ND = /^\p{Nd}$/u;
 
 function parseUint64Go(str) {
-  // Matches Go `strconv.ParseUint(s, 10, 64)` ignoring error:
-  // - Non-ASCII digits return 0n
-  // - Overflow > 2^64-1 clamps to 18446744073709551615n (MaxUint64)
   if (!/^[0-9]+$/.test(str)) return 0n;
   const maxU64 = 18446744073709551615n;
   let acc = 0n;
@@ -401,7 +831,6 @@ function natsortLess(a, b) {
   return ar.length < br.length;
 }
 
-// Halfwidth Katakana table (U+FF61..U+FF9F), 1:1 with internal/cjk/unicode_norm.go.
 const HW_KATAKANA = [
   0x3002, 0x300C, 0x300D, 0x3001, 0x30FB,
   0x30F2, 0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30E3, 0x30E5, 0x30E7, 0x30C3,
@@ -508,7 +937,8 @@ function canonicalizeUnicode(input) {
 const F64_BUF = new ArrayBuffer(8);
 const F64_VIEW = new DataView(F64_BUF);
 function float64BitsStr(v) {
-  F64_VIEW.setFloat64(0, v, false);
+  const norm = v === 0 ? 0 : v;
+  F64_VIEW.setFloat64(0, norm, false);
   return F64_VIEW.getBigUint64(0, false).toString(10);
 }
 
@@ -519,6 +949,13 @@ function parseBoolFlag(raw) {
   throw new Error(`invalid bool ${raw}`);
 }
 
+function parseLooseBoolFlag(raw) {
+  const s = String(raw).trim().toLowerCase();
+  if (s === '1' || s === 'true' || s === 'yes' || s === 'on') return [true, true];
+  if (s === '0' || s === 'false' || s === 'no' || s === 'off') return [false, true];
+  return [false, false];
+}
+
 function parseIntStrict(raw) {
   const s = String(raw).trim();
   if (!/^[+-]?[0-9]+$/.test(s)) throw new Error(`invalid int ${raw}`);
@@ -527,10 +964,30 @@ function parseIntStrict(raw) {
   return v;
 }
 
+function parseLooseInt(raw) {
+  const s = String(raw).trim();
+  if (!/^[+-]?[0-9]+$/.test(s)) return [0, false];
+  const v = Number(s);
+  if (!Number.isSafeInteger(v) || v < -2147483648 || v > 2147483647) return [0, false];
+  return [v, true];
+}
+
 function parseFloatStrict(raw) {
   const s = String(raw).trim();
   if (s === '' || !Number.isFinite(Number(s))) throw new Error(`invalid float ${raw}`);
   return Number(s);
+}
+
+function parseLooseFloat(raw) {
+  const s = String(raw).trim();
+  if (s === '') return [0, false];
+  const v = Number(s);
+  if (!Number.isFinite(v)) return [0, false];
+  return [v, true];
+}
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
 function expandPresetJs(name) {
@@ -553,6 +1010,14 @@ function expandPresetJs(name) {
     return { ...base, preset: 'fast', crop: true, gray: true, autoLevels: true, kernel: 'catmullrom', quality: 82 };
   }
   throw new Error(`unknown preset ${name}`);
+}
+
+function expandHttpOffloadPresetJs(raw) {
+  const n = String(raw || '').trim().toLowerCase();
+  const target = (n === 'balanced' || n === 'crisp_bw' || n === 'fast' || n === 'custom') ? n : 'balanced';
+  const p = expandPresetJs(target);
+  p.gray = true;
+  return p;
 }
 
 function evalEinkParamsJs(query) {
@@ -614,7 +1079,6 @@ function evalEinkParamsJs(query) {
       if (f === 'jpeg' || f === 'jpg') p.dither = 'none';
     }
 
-    // Normalize + validate (1:1 with internal/einkimg/params.go).
     if (p.width < 0 || p.width > 32768 || p.height < 0 || p.height > 32768) throw new Error('bad dims');
     const fitL = p.fit.trim().toLowerCase();
     if (!['', 'contain', 'width', 'height', 'cover', 'original'].includes(fitL)) throw new Error('bad fit');
@@ -641,7 +1105,6 @@ function evalEinkParamsJs(query) {
           p.levels.white < p.levels.black + 5 || p.levels.center < 5 || p.levels.center > 95) {
         throw new Error('bad levels');
       }
-      if (p.levels.black === 0) p.levels.black = 0;
     }
     if (p.gamma === 0) p.gamma = 1.0;
     if (p.gamma < 0.1 || p.gamma > 10.0) throw new Error('bad gamma');
@@ -712,19 +1175,279 @@ function evalEinkParamsJs(query) {
   }
 }
 
+// 1:1 mirror of internal/httpserver/eink_offload.go parseEinkOffloadQuery + CanonicalHash.
+function evalEinkOffloadHttpJs(rawQuery, queryObj) {
+  try {
+    let get;
+    if (typeof rawQuery === 'string' && rawQuery.length > 0) {
+      const usp = new URLSearchParams(rawQuery);
+      get = (k) => {
+        const v = usp.get(k);
+        return v == null ? '' : String(v).trim();
+      };
+    } else {
+      get = (k) => (queryObj && Object.prototype.hasOwnProperty.call(queryObj, k) && queryObj[k] != null ? String(queryObj[k]).trim() : '');
+    }
+
+    const presetRaw = get('eink_preset') || get('preset');
+    const p = expandHttpOffloadPresetJs(presetRaw);
+
+    if (get('w')) {
+      const [v, ok] = parseLooseInt(get('w'));
+      if (ok) p.width = v > 0 ? clamp(v, 64, 3200) : 0;
+    }
+    if (get('h')) {
+      const [v, ok] = parseLooseInt(get('h'));
+      if (ok) p.height = v > 0 ? clamp(v, 64, 3200) : 0;
+    }
+    if (get('fit')) {
+      const f = get('fit').toLowerCase();
+      if (['contain', 'width', 'height', 'original'].includes(f)) p.fit = f;
+    }
+    if (get('crop')) {
+      const [b, ok] = parseLooseBoolFlag(get('crop'));
+      if (ok) p.crop = b;
+    }
+    if (get('part')) {
+      const pt = get('part').toLowerCase();
+      if (['full', 'left', 'right'].includes(pt)) p.part = pt;
+    }
+
+    let subrect = null;
+    if (get('subrect')) {
+      const segs = get('subrect').split(',');
+      if (segs.length !== 4) throw new Error('malformed subrect');
+      const vals = [];
+      for (const seg of segs) {
+        const [v, ok] = parseLooseFloat(seg);
+        if (!ok) throw new Error('non-finite subrect');
+        vals.push(v);
+      }
+      if (vals[2] <= 0 || vals[3] <= 0) throw new Error('empty subrect');
+      const x0 = clamp(vals[0], 0, 1);
+      const y0 = clamp(vals[1], 0, 1);
+      const x1 = clamp(vals[0] + vals[2], 0, 1);
+      const y1 = clamp(vals[1] + vals[3], 0, 1);
+      if (x1 <= x0 || y1 <= y0) throw new Error('empty subrect');
+      subrect = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+      p.part = 'full';
+    }
+
+    if (get('rotate')) {
+      const [v, ok] = parseLooseInt(get('rotate'));
+      if (ok) {
+        if (v === 0 || v === 90 || v === 180 || v === 270) p.rotate = v;
+        else if (v === -90) p.rotate = 270;
+      }
+    }
+
+    let explicitDescreen = false;
+    if (get('descreen')) {
+      const [v, ok] = parseLooseInt(get('descreen'));
+      if (ok) {
+        p.descreen = clamp(v, 0, 100);
+        explicitDescreen = true;
+      }
+    }
+    let explicitAdaptive = false;
+    if (get('descreen_adaptive')) {
+      const [b, ok] = parseLooseBoolFlag(get('descreen_adaptive'));
+      if (ok) {
+        p.descreenAdaptive = b;
+        explicitAdaptive = true;
+      }
+    }
+    if (p.preset !== 'custom' && explicitDescreen && !explicitAdaptive && p.descreen > 0) {
+      p.descreenAdaptive = true;
+    }
+
+    const resampleRaw = (get('resample') || get('kernel')).toLowerCase();
+    if (resampleRaw) {
+      if (resampleRaw === 'catmullrom' || resampleRaw === 'bicubic') p.kernel = 'catmullrom';
+      else if (['mitchell', 'lanczos3', 'spline36', 'bilinear', 'area'].includes(resampleRaw)) p.kernel = resampleRaw;
+    }
+    if (get('usm')) {
+      const [v, ok] = parseLooseInt(get('usm'));
+      if (ok) p.usm = clamp(v, 0, 200);
+    }
+    if (get('usm_r')) {
+      const [v, ok] = parseLooseFloat(get('usm_r'));
+      if (ok) p.usmR = clamp(v, 0.3, 3.0);
+    }
+    if (get('usm_t')) {
+      const [v, ok] = parseLooseInt(get('usm_t'));
+      if (ok) p.usmT = clamp(v, 0, 20);
+    }
+    if (get('gray')) {
+      const [b, ok] = parseLooseBoolFlag(get('gray'));
+      if (ok) p.gray = b;
+    }
+    if (get('auto_levels')) {
+      const [b, ok] = parseLooseBoolFlag(get('auto_levels'));
+      if (ok) p.autoLevels = b;
+    }
+    if (get('levels')) {
+      const parts = get('levels').split(',');
+      if (parts.length === 2 || parts.length === 3) {
+        const [b0, okB] = parseLooseFloat(parts[0]);
+        const [w0, okW] = parseLooseFloat(parts[1]);
+        const [c0, okC] = parts.length === 3 ? parseLooseFloat(parts[2]) : [50.0, true];
+        if (okB && okW && okC) {
+          let b = clamp(b0, 0, 100);
+          let w = clamp(w0, 0, 100);
+          const c = clamp(c0, 5, 95);
+          if (b < w) {
+            b = clamp(b, 0, 95);
+            w = clamp(w, Math.max(5, b + 5), 100);
+            const isId = Math.abs(b) <= 1e-6 && Math.abs(w - 100) <= 1e-6 && Math.abs(c - 50) <= 1e-6;
+            if (!isId) {
+              p.levels = { black: b, white: w, center: c };
+              p.autoLevels = false;
+            }
+          }
+        }
+      }
+    }
+    if (get('gamma')) {
+      const [v0, ok] = parseLooseFloat(get('gamma'));
+      if (ok) {
+        let v = clamp(v0, 0.1, 4.0);
+        if (Math.abs(v - 1.0) <= 1e-6) v = 1.0;
+        p.gamma = v;
+      }
+    }
+    if (get('invert')) {
+      const [b, ok] = parseLooseBoolFlag(get('invert'));
+      if (ok) p.invert = b;
+    }
+    if (get('anti_rainbow')) {
+      const [b, ok] = parseLooseBoolFlag(get('anti_rainbow'));
+      if (ok) p.antiRainbow = b;
+    }
+    let explicitDither = false;
+    if (get('dither')) {
+      const d = get('dither').toLowerCase();
+      if (['none', 'floyd16', 'atkinson16', 'bayer16'].includes(d)) {
+        p.dither = d;
+        explicitDither = true;
+      }
+    }
+    if (get('fmt')) {
+      const f = get('fmt').toLowerCase();
+      if (['auto', 'png', 'jpeg'].includes(f)) p.format = f;
+      else if (f === 'jpg') p.format = 'jpeg';
+    }
+    if (get('q')) {
+      const [v, ok] = parseLooseInt(get('q'));
+      if (ok) p.quality = clamp(v, 50, 95);
+    }
+
+    if (!p.gray) {
+      p.dither = 'none';
+    } else {
+      p.antiRainbow = false;
+      if (p.format === 'jpeg' && !explicitDither) p.dither = 'none';
+    }
+
+    if (p.levels.black === 0 && p.levels.white === 0 && p.levels.center === 0) {
+      p.levels = { black: 0, white: 100, center: 50 };
+    }
+    if (p.gamma === 0 || Math.abs(p.gamma - 1.0) <= 1e-9) p.gamma = 1.0;
+
+    const effFormat = p.format === 'png' ? 'png' : p.format === 'jpeg' ? 'jpeg' : (p.gray && p.dither !== 'none' ? 'png' : 'jpeg');
+    const levelsIdentity = Math.abs(p.levels.black) <= 1e-6 && Math.abs(p.levels.white - 100) <= 1e-6 && Math.abs(p.levels.center - 50) <= 1e-6;
+    const appliedOps = {
+      cropped: p.crop || p.part !== 'full' || subrect !== null,
+      rotated: p.rotate !== 0,
+      filtered: p.gray || p.autoLevels || !levelsIdentity || Math.abs(p.gamma - 1.0) > 1e-6 || p.invert || p.descreen > 0 || p.usm > 0 || p.antiRainbow,
+      fitted: (p.width > 0 || p.height > 0) && p.fit !== 'original',
+      dithered: p.gray && p.dither !== 'none',
+    };
+    const tokens = [];
+    if (appliedOps.cropped) tokens.push('cropped');
+    if (appliedOps.rotated) tokens.push('rotated');
+    if (appliedOps.filtered) tokens.push('filtered');
+    if (appliedOps.fitted) tokens.push('fitted');
+    if (appliedOps.dithered) tokens.push('dithered');
+    const appliedOpsHeader = tokens.length ? tokens.join(',') : 'none';
+
+    const effDither = p.gray ? p.dither : 'none';
+    const effAntiRainbow = !p.gray && p.antiRainbow;
+    const effQuality = effFormat === 'jpeg' ? p.quality : 0;
+    const effUsmRadBits = p.usm > 0 ? float64BitsStr(p.usmR) : '0';
+    const effUsmThresh = p.usm > 0 ? p.usmT : 0;
+    const effW = p.fit === 'original' ? 0 : p.width;
+    const effH = p.fit === 'original' ? 0 : p.height;
+    const srJson = subrect
+      ? `[${float64BitsStr(subrect.x)},${float64BitsStr(subrect.y)},${float64BitsStr(subrect.w)},${float64BitsStr(subrect.h)}]`
+      : 'null';
+    const canonicalJson =
+      `{"V":"einkv2","Preset":${JSON.stringify(p.preset)},"W":${effW},"H":${effH},"Fit":${JSON.stringify(p.fit)},` +
+      `"Crop":${p.crop},"Part":${JSON.stringify(p.part)},"Subrect":${srJson},"Rotate":${p.rotate},` +
+      `"Kernel":${JSON.stringify(p.kernel)},"Gray":${p.gray},"AutoLevels":${p.autoLevels},` +
+      `"LvlB":${float64BitsStr(p.levels.black)},"LvlW":${float64BitsStr(p.levels.white)},"LvlC":${float64BitsStr(p.levels.center)},` +
+      `"Gamma":${float64BitsStr(p.gamma)},"Invert":${p.invert},"Descreen":${p.descreen},"DescreenAdaptive":${p.descreenAdaptive},` +
+      `"USMAmount":${p.usm},"USMRadius":${effUsmRadBits},"USMThreshold":${effUsmThresh},"AntiRainbow":${effAntiRainbow},` +
+      `"Dither":${JSON.stringify(effDither)},"Format":${JSON.stringify(effFormat)},"Quality":${effQuality}}`;
+    const canonicalHash = crypto.createHash('sha256').update(canonicalJson).digest('hex');
+
+    const out = {
+      preset: p.preset,
+      w: p.width,
+      h: p.height,
+      fit: p.fit,
+      crop: p.crop,
+      part: p.part,
+      rotate: p.rotate,
+      kernel: p.kernel,
+      gray: p.gray,
+      autoLevels: p.autoLevels,
+      levels: p.levels,
+      gamma: p.gamma,
+      invert: p.invert,
+      descreen: p.descreen,
+      descreenAdaptive: p.descreenAdaptive,
+      usm: p.usm,
+      usmR: p.usmR,
+      usmT: p.usmT,
+      antiRainbow: p.antiRainbow,
+      dither: p.dither,
+      format: effFormat,
+      quality: p.quality,
+      appliedOps,
+      appliedOpsHeader,
+      canonicalHash,
+    };
+    if (subrect) out.subrect = subrect;
+    return out;
+  } catch (err) {
+    return { error: String(err && err.message ? err.message : err) };
+  }
+}
+
+function loadSpaNfkcNormalizer(repoRootDir) {
+  const modalPath = path.join(repoRootDir, 'internal/httpserver/static/ui/src/25-detail-modals-book.js');
+  const src = fs.readFileSync(modalPath, 'utf8');
+  const m = src.match(/const\s+normalized\s*=\s*(\(value\)\s*=>\s*String\([^;\n]+\));/);
+  if (!m) {
+    throw new Error('failed to extract production NFKC normalizer from 25-detail-modals-book.js');
+  }
+  return vm.runInNewContext(`(${m[1]})`);
+}
+
 function buildOddPrimeRgbaJs(w, h, seed) {
   const buf = new Uint8Array(w * h * 4);
   const denX = Math.max(1, w - 1);
   const denY = Math.max(1, h - 1);
-  const clamp = (v) => (v <= 0 ? 0 : v >= 255 ? 255 : Math.round(v));
+  const clampByte = (v) => (v <= 0 ? 0 : v >= 255 ? 255 : Math.round(v));
   for (let y = 0; y < h; y += 1) {
     const fy = y / denY;
     for (let x = 0; x < w; x += 1) {
       const fx = x / denX;
       const phase = (x * 37 + y * 91 + seed * 131) & 0xff;
-      let r = clamp(30 + 180 * fx + 30 * Math.sin((x + y + seed) * 0.35));
-      let g = clamp(25 + 190 * fy + 25 * Math.cos((x * 2 - y + seed) * 0.27));
-      let b = clamp(40 + 140 * 0.5 * (fx + fy) + (phase % 32));
+      let r = clampByte(30 + 180 * fx + 30 * Math.sin((x + y + seed) * 0.35));
+      let g = clampByte(25 + 190 * fy + 25 * Math.cos((x * 2 - y + seed) * 0.27));
+      let b = clampByte(40 + 140 * 0.5 * (fx + fy) + (phase % 32));
       if ((x + y + seed) % 17 === 0) {
         r = 18;
         g = 22;
@@ -742,8 +1465,14 @@ function buildOddPrimeRgbaJs(w, h, seed) {
 
 (async () => {
   const filterTypesUrl = pathToFileURL(path.join(repoRoot, 'web/reader/host/ReaderFilterTypes.ts')).href;
-  const { resolveScaleAdaptiveSpatial } = await import(filterTypesUrl);
+  const {
+    resolveScaleAdaptiveSpatial,
+    sanitizeMangaFilter,
+    computeTargetFilterSize,
+    getMangaFilterSignature,
+  } = await import(filterTypesUrl);
   const { runSpatialPipeline, rgbaBytesToHex } = require(path.join(repoRoot, 'scripts/export-filter-golden.cjs'));
+  const spaNfkcNormalize = loadSpaNfkcNormalizer(repoRoot);
 
   const lines = fs.readFileSync(inPath, 'utf8').split('\n').filter(Boolean);
   const outLines = [];
@@ -756,13 +1485,33 @@ function buildOddPrimeRgbaJs(w, h, seed) {
     } else if (r.op === 'cjk') {
       resp.canonical = canonicalizeUnicode(r.text);
       resp.idempotent = canonicalizeUnicode(resp.canonical) === resp.canonical;
+    } else if (r.op === 'spa_nfkc') {
+      resp.normalized = spaNfkcNormalize(r.text);
+      resp.idempotent = spaNfkcNormalize(resp.normalized) === resp.normalized;
     } else if (r.op === 'eink_params') {
       Object.assign(resp, evalEinkParamsJs(r.query));
+    } else if (r.op === 'eink_offload') {
+      Object.assign(resp, evalEinkOffloadHttpJs(r.rawQuery, r.query));
     } else if (r.op === 'scale_adaptive') {
       const res = resolveScaleAdaptiveSpatial(r.srcW, r.srcH, r.dstW, r.dstH, r.descreen, r.usm, r.adaptive);
       resp.effSigma = res.effSigma;
       resp.hasDescreen = res.hasDescreen;
       resp.effUSM = res.effUSM;
+    } else if (r.op === 'filter_normalize') {
+      const sanitized = sanitizeMangaFilter(r.rawFilter);
+      const idemp = sanitizeMangaFilter(sanitized);
+      const sig1 = getMangaFilterSignature(sanitized);
+      const sig2 = getMangaFilterSignature(idemp);
+      const d = r.dims;
+      const target = computeTargetFilterSize(
+        d.origW, d.origH, d.scaleMode, d.readingMode, d.doublePage,
+        undefined, d.stretch, 0, 0, { width: d.vpW, height: d.vpH }, d.dpr,
+        { antiMoireEnabled: d.antiMoireEnabled, dotKeep: d.dotKeep },
+      );
+      resp.sanitized = sanitized;
+      resp.idempotent = JSON.stringify(sanitized) === JSON.stringify(idemp) && sig1 === sig2;
+      resp.signature = sig1;
+      resp.target = target;
     } else if (r.op === 'odd_prime_render') {
       const src = buildOddPrimeRgbaJs(r.srcW, r.srcH, r.seed);
       const interp = r.kernel === 'catmullrom' ? 'bicubic' : r.kernel;
@@ -800,8 +1549,13 @@ function buildOddPrimeRgbaJs(w, h, seed) {
 
 
 LUA_KOPLUGIN_CHECK = r"""
-local repo = arg[1]
-package.path = repo .. "/?.lua;" .. repo .. "/?/init.lua;" .. package.path
+local koplugin_repo = arg[1]
+local repo_root = arg[2]
+local samples_path = arg[3]
+local lua_out_path = arg[4]
+local min_expected = tonumber(arg[5]) or 1
+
+package.path = koplugin_repo .. "/?.lua;" .. koplugin_repo .. "/?/init.lua;" .. package.path
 local ok, offload = pcall(require, "reader.offload_client")
 if not ok then
     ok, offload = pcall(require, "offload_client")
@@ -810,31 +1564,314 @@ if not ok then
     io.stderr:write("LuaJIT failed to load offload_client.lua: " .. tostring(offload) .. "\n")
     os.exit(1)
 end
-if type(offload) ~= "table" then
-    io.stderr:write("offload_client.lua did not return a table\n")
-    os.exit(1)
+assert(type(offload) == "table", "offload_client.lua must return a table")
+
+-- Hard assertions: never silently skip missing APIs.
+assert(type(offload.parseCapabilities) == "function", "missing offload.parseCapabilities")
+assert(type(offload.normalizeOffloadConfig) == "function", "missing offload.normalizeOffloadConfig")
+assert(type(offload.buildSlotOffloadPlan) == "function", "missing offload.buildSlotOffloadPlan")
+assert(type(offload.makeRawCacheKey) == "function", "missing offload.makeRawCacheKey")
+
+-- Minimal dependency-free RFC 8259 JSON parser & serializer for stock LuaJIT.
+local json_decode
+do
+    local parse_val
+    local function skip_ws(s, i)
+        local _, e = s:find("^[ \t\r\n]*", i)
+        return e + 1
+    end
+    local function parse_str(s, i)
+        i = i + 1
+        local out = {}
+        local n = #s
+        while i <= n do
+            local b = s:byte(i)
+            if b == 34 then
+                return table.concat(out), i + 1
+            elseif b == 92 then
+                i = i + 1
+                local esc = s:sub(i, i)
+                if esc == '"' or esc == '\\' or esc == '/' then out[#out + 1] = esc
+                elseif esc == 'b' then out[#out + 1] = '\b'
+                elseif esc == 'f' then out[#out + 1] = '\f'
+                elseif esc == 'n' then out[#out + 1] = '\n'
+                elseif esc == 'r' then out[#out + 1] = '\r'
+                elseif esc == 't' then out[#out + 1] = '\t'
+                elseif esc == 'u' then
+                    local hex = s:sub(i + 1, i + 4)
+                    local cp = tonumber(hex, 16)
+                    assert(cp, "invalid \\u escape")
+                    if cp < 0x80 then
+                        out[#out + 1] = string.char(cp)
+                    elseif cp < 0x800 then
+                        out[#out + 1] = string.char(0xC0 + math.floor(cp / 64), 0x80 + (cp % 64))
+                    else
+                        out[#out + 1] = string.char(
+                            0xE0 + math.floor(cp / 4096),
+                            0x80 + (math.floor(cp / 64) % 64),
+                            0x80 + (cp % 64)
+                        )
+                    end
+                    i = i + 4
+                else
+                    error("invalid escape \\" .. esc)
+                end
+                i = i + 1
+            else
+                local j = s:find('[\\"]', i)
+                if not j then error("unterminated string") end
+                out[#out + 1] = s:sub(i, j - 1)
+                i = j
+            end
+        end
+        error("unterminated string")
+    end
+    local function parse_num(s, i)
+        local _, e = s:find("^-?%d+%.?%d*[eE]?[+-]?%d*", i)
+        local v = tonumber(s:sub(i, e))
+        assert(v ~= nil, "invalid number at " .. tostring(i))
+        return v, e + 1
+    end
+    local function parse_arr(s, i)
+        local res = {}
+        i = skip_ws(s, i + 1)
+        if s:byte(i) == 93 then return res, i + 1 end
+        local idx = 1
+        while true do
+            local v
+            v, i = parse_val(s, i)
+            res[idx] = v
+            idx = idx + 1
+            i = skip_ws(s, i)
+            local b = s:byte(i)
+            if b == 93 then return res, i + 1 end
+            assert(b == 44, "expected ',' or ']' in array")
+            i = skip_ws(s, i + 1)
+        end
+    end
+    local function parse_obj(s, i)
+        local res = {}
+        i = skip_ws(s, i + 1)
+        if s:byte(i) == 125 then return res, i + 1 end
+        while true do
+            assert(s:byte(i) == 34, "expected string key in object")
+            local k, v
+            k, i = parse_str(s, i)
+            i = skip_ws(s, i)
+            assert(s:byte(i) == 58, "expected ':' in object")
+            i = skip_ws(s, i + 1)
+            v, i = parse_val(s, i)
+            res[k] = v
+            i = skip_ws(s, i)
+            local b = s:byte(i)
+            if b == 125 then return res, i + 1 end
+            assert(b == 44, "expected ',' or '}' in object")
+            i = skip_ws(s, i + 1)
+        end
+    end
+    parse_val = function(s, i)
+        i = skip_ws(s, i)
+        local b = s:byte(i)
+        if b == 34 then return parse_str(s, i)
+        elseif b == 123 then return parse_obj(s, i)
+        elseif b == 91 then return parse_arr(s, i)
+        elseif s:sub(i, i + 3) == "true" then return true, i + 4
+        elseif s:sub(i, i + 4) == "false" then return false, i + 5
+        elseif s:sub(i, i + 3) == "null" then return nil, i + 4
+        else return parse_num(s, i)
+        end
+    end
+    json_decode = function(s)
+        local v = parse_val(s, 1)
+        return v
+    end
 end
-if type(offload.parseCapabilities) == "function" and type(offload.normalizeOffloadConfig) == "function" then
-    local caps = offload.parseCapabilities({
-        eink_offload_v1 = { enabled = true, version = 1, pipeline_rev = 2, max_edge = 3200, max_pixels = 24000000 }
-    })
-    assert(caps and caps.offload_enabled == true and caps.version == 1 and caps.pipeline_rev == 2, "parseCapabilities mismatch")
-    local cfg = offload.normalizeOffloadConfig({
-        mode = "crisp_bw",
-        anti_moire = "auto",
-        dither = "atkinson16",
-        sharpen = "standard",
-    })
-    assert(cfg and cfg.mode == "crisp_bw" and cfg.dither == "atkinson16", "normalizeOffloadConfig mismatch")
+
+local function json_escape(s)
+    return '"' .. tostring(s):gsub('[\\"\n\r\t]', {
+        ['\\'] = '\\\\', ['"'] = '\\"', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t'
+    }) .. '"'
 end
-print("LUAJIT_KOPLUGIN_OK")
+
+local function json_encode(val)
+    local tv = type(val)
+    if val == nil then return "null"
+    elseif tv == "boolean" then return val and "true" or "false"
+    elseif tv == "number" then return tostring(val)
+    elseif tv == "string" then return json_escape(val)
+    elseif tv == "table" then
+        local keys = {}
+        for k in pairs(val) do keys[#keys + 1] = tostring(k) end
+        table.sort(keys)
+        local parts = {}
+        for i = 1, #keys do
+            local k = keys[i]
+            parts[i] = json_escape(k) .. ":" .. json_encode(val[k])
+        end
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+    error("unsupported json type " .. tv)
+end
+
+-- 1. Cross-check parseCapabilities against auth_status_capabilities.golden.json.
+local auth_fh = assert(io.open(repo_root .. "/tests/contracts/eink_offload/auth_status_capabilities.golden.json", "rb"))
+local auth_doc = json_decode(auth_fh:read("*a"))
+auth_fh:close()
+
+local caps_api = offload.parseCapabilities(auth_doc.authenticatedApiKey)
+assert(caps_api.offload_enabled == true, "authenticatedApiKey offload_enabled must be true")
+assert(caps_api.koreader_settings == true, "authenticatedApiKey koreader_settings must be true")
+assert(caps_api.version == 1 and caps_api.pipeline_rev == 2, "authenticatedApiKey version/pipeline_rev mismatch")
+assert(caps_api.max_edge == 3200 and caps_api.max_pixels == 40000000, "authenticatedApiKey caps limits mismatch")
+assert(caps_api.dithers_set and caps_api.dithers_set.atkinson16 == true, "atkinson16 capability missing")
+assert(caps_api.resamplers_set and caps_api.resamplers_set.spline36 == true and caps_api.resamplers_set.bilinear == true, "rev2 resamplers missing")
+
+local caps_dis = offload.parseCapabilities(auth_doc.authenticatedOffloadDisabled)
+assert(caps_dis.offload_enabled == false and caps_dis.koreader_settings == true, "disabled offload caps mismatch")
+
+local caps_unauth = offload.parseCapabilities(auth_doc.unauthenticated)
+assert(caps_unauth.offload_enabled == false and caps_unauth.koreader_settings == false, "unauthenticated caps mismatch")
+
+-- 2. Cross-check parseResponseHeaders (when exported) on offload_presets_and_query.golden.json.
+if type(offload.parseResponseHeaders) == "function" then
+    local gp_fh = assert(io.open(repo_root .. "/tests/contracts/eink_offload/offload_presets_and_query.golden.json", "rb"))
+    local gp_doc = json_decode(gp_fh:read("*a"))
+    gp_fh:close()
+    for i = 1, #gp_doc.cases do
+        local gc = gp_doc.cases[i]
+        local parsed_hdr = offload.parseResponseHeaders(gc.expectedHeaders)
+        assert(parsed_hdr.fallback == false, "golden case should not be fallback: " .. tostring(gc.name))
+        assert(parsed_hdr.preset == gc.expectedHeaders["X-MA-Offload-Preset"], "golden header preset mismatch: " .. tostring(gc.name))
+    end
+end
+
+-- 3. Evaluate EVERY eink_offload luaCase sample from samples.jsonl through real
+--    normalizeOffloadConfig + buildSlotOffloadPlan + makeRawCacheKey.
+local in_fh = assert(io.open(samples_path, "rb"))
+local out_fh = assert(io.open(lua_out_path, "wb"))
+local processed = 0
+local enabled_count = 0
+local disabled_count = 0
+
+for line in in_fh:lines() do
+    if line ~= "" then
+        local sample = json_decode(line)
+        if sample.op == "eink_offload" and type(sample.luaCase) == "table" then
+            local lc = sample.luaCase
+            local norm_cfg = offload.normalizeOffloadConfig(lc.eff and lc.eff.server_offload or nil)
+            assert(type(norm_cfg) == "table" and type(norm_cfg.mode) == "string", "normalizeOffloadConfig failed")
+            assert(type(norm_cfg.anti_moire) == "string" and type(norm_cfg.dither) == "string", "normalizeOffloadConfig axes missing")
+            assert(type(norm_cfg.sharpen) == "string" and type(norm_cfg.custom) == "table", "normalizeOffloadConfig sharpen/custom missing")
+
+            local caps = offload.parseCapabilities(lc.ctx and lc.ctx.capabilities or nil)
+            local plan_ctx = {
+                capabilities = caps,
+                screen_w = lc.ctx and lc.ctx.screen_w or 1404,
+                screen_h = lc.ctx and lc.ctx.screen_h or 1872,
+                is_color_screen = lc.ctx and lc.ctx.is_color_screen == true or false,
+                offload_cfg = norm_cfg,
+            }
+            local plan = offload.buildSlotOffloadPlan(lc.slot, lc.item, lc.eff, plan_ctx)
+            assert(type(plan) == "table" and type(plan.query) == "table", "buildSlotOffloadPlan must return plan table")
+
+            -- Deterministic makeRawCacheKey check + parameter-sensitivity check.
+            local k1 = offload.makeRawCacheKey("b_parity", 13, plan)
+            local k2 = offload.makeRawCacheKey("b_parity", 13, plan)
+            assert(k1 == k2, "makeRawCacheKey must be deterministic")
+            local k_other_page = offload.makeRawCacheKey("b_parity", 14, plan)
+            assert(k_other_page ~= k1, "makeRawCacheKey must vary by page number")
+
+            if plan.enabled == true then
+                enabled_count = enabled_count + 1
+                assert(k1:find("^b_parity:13:eink:") ~= nil, "enabled makeRawCacheKey missing :eink: prefix")
+                assert(type(plan.cache_sig) == "string" and #plan.cache_sig > 0, "enabled plan must produce non-empty cache_sig")
+
+                -- Toggle invert_colors and verify makeRawCacheKey changes.
+                local eff_mut = {}
+                for ek, ev in pairs(lc.eff) do eff_mut[ek] = ev end
+                eff_mut.invert_colors = not (lc.eff.invert_colors == true)
+                local plan_mut = offload.buildSlotOffloadPlan(lc.slot, lc.item, eff_mut, plan_ctx)
+                local k_mut = offload.makeRawCacheKey("b_parity", 13, plan_mut)
+                assert(k_mut ~= k1, "makeRawCacheKey must be sensitive to invert_colors mutation")
+            else
+                disabled_count = disabled_count + 1
+                assert(k1 == "b_parity:13", "disabled makeRawCacheKey must preserve legacy base key")
+            end
+
+            local q_str = {}
+            for qk, qv in pairs(plan.query) do
+                q_str[tostring(qk)] = tostring(qv)
+            end
+            out_fh:write(json_encode({
+                id = sample.id,
+                enabled = plan.enabled == true,
+                preset = plan.preset or "",
+                cache_sig = plan.cache_sig or "",
+                raw_cache_key = k1,
+                is_sliced = plan.is_sliced == true,
+                compat_antiblur_active = plan.compat_antiblur_active == true,
+                pipeline_rev = plan.pipeline_rev or 0,
+                query = q_str,
+            }) .. "\n")
+            processed = processed + 1
+        end
+    end
+end
+
+in_fh:close()
+out_fh:close()
+
+assert(processed >= min_expected, string.format("LuaJIT processed %d < min_expected %d samples", processed, min_expected))
+assert(enabled_count > 0, "LuaJIT must exercise enabled offload plans")
+assert(disabled_count > 0, "LuaJIT must exercise disabled offload plans")
+print(string.format("LUAJIT_KOPLUGIN_OK %d %d %d", processed, enabled_count, disabled_count))
 """
+
+
+def _check_filter_normalize_py(sample: dict[str, Any], jr: dict[str, Any]) -> str | None:
+    if not jr.get("idempotent"):
+        return "sanitizeMangaFilter/getMangaFilterSignature is not idempotent"
+    san = jr.get("sanitized") or {}
+    am = san.get("antiMoire") or {}
+    lv = san.get("level") or {}
+    mo = san.get("monochrome") or {}
+    if am.get("interpolation") not in ("lanczos3", "spline36", "mitchell", "bicubic", "bilinear", "area"):
+        return f"invalid sanitized interpolation {am.get('interpolation')!r}"
+    if not (0 <= am.get("descreen", -1) <= 100):
+        return f"descreen out of range: {am.get('descreen')}"
+    if not (0 <= am.get("sharpenAmount", -1) <= 200):
+        return f"sharpenAmount out of range: {am.get('sharpenAmount')}"
+    if not (0.3 <= float(am.get("sharpenRadius", 0)) <= 3.0):
+        return f"sharpenRadius out of range: {am.get('sharpenRadius')}"
+    if not (0 <= am.get("sharpenThreshold", -1) <= 20):
+        return f"sharpenThreshold out of range: {am.get('sharpenThreshold')}"
+    if not (0 <= lv.get("black", -1) <= 95 and 5 <= lv.get("white", -1) <= 100 and lv["white"] >= lv["black"] + 5):
+        return f"level black/white invariant broken: {lv}"
+    if not (5 <= lv.get("center", -1) <= 95):
+        return f"level center out of range: {lv}"
+    if not (0 <= lv.get("minimum", -1) <= 95 and 5 <= lv.get("maximum", -1) <= 100 and lv["maximum"] >= lv["minimum"] + 1):
+        return f"level min/max invariant broken: {lv}"
+    if not (0 <= mo.get("intensity", -1) <= 100):
+        return f"monochrome intensity out of range: {mo}"
+    tint = str(mo.get("tintColor") or "")
+    if len(tint) != 7 or not tint.startswith("#") or tint != tint.lower():
+        return f"invalid monochrome tintColor: {tint!r}"
+    tgt = jr.get("target") or {}
+    tw, th = int(tgt.get("width", 0)), int(tgt.get("height", 0))
+    d = sample["dims"]
+    if tw < 1 or th < 1 or tw > 8192 or th > 8192 or tw * th > 32_000_000:
+        return f"target dimensions exceeded hard caps: {tw}x{th}"
+    if (not d["stretch"] or d["dotKeep"]) and (tw > d["origW"] or th > d["origH"]):
+        return f"upscaled despite !stretch/dotKeep: {tw}x{th} > {d['origW']}x{d['origH']}"
+    return None
 
 
 def _compare_results(
     samples: list[dict[str, Any]],
-    go_map: dict[int, dict[str, Any]],
+    go_einkimg_map: dict[int, dict[str, Any]],
+    go_offload_map: dict[int, dict[str, Any]],
     js_map: dict[int, dict[str, Any]],
+    lua_map: dict[int, dict[str, Any]],
 ) -> tuple[dict[str, int], list[str], int]:
     counts: dict[str, int] = {}
     mismatches: list[str] = []
@@ -844,8 +1881,128 @@ def _compare_results(
         sid = int(s["id"])
         op = str(s["op"])
         counts[op] = counts.get(op, 0) + 1
-        gr = go_map.get(sid)
         jr = js_map.get(sid)
+
+        if op == "spa_nfkc":
+            if jr is None:
+                mismatches.append(f"id={sid} (spa_nfkc): missing js output")
+                continue
+            want = unicodedata.normalize("NFKC", str(s["text"])).lower().strip()
+            if jr.get("normalized") != want or not jr.get("idempotent", False):
+                mismatches.append(
+                    f"id={sid} spa_nfkc ({s['text']!r}): py={want!r} js={jr.get('normalized')!r} idemp={jr.get('idempotent')}"
+                )
+            continue
+
+        if op == "filter_normalize":
+            if jr is None:
+                mismatches.append(f"id={sid} (filter_normalize): missing js output")
+                continue
+            err = _check_filter_normalize_py(s, jr)
+            if err:
+                mismatches.append(f"id={sid} filter_normalize: {err}")
+            continue
+
+        if op == "eink_offload":
+            gr = go_offload_map.get(sid)
+            if gr is None or jr is None:
+                mismatches.append(f"id={sid} (eink_offload): missing output (go={gr is not None}, js={jr is not None})")
+                continue
+            g_err = bool(gr.get("error"))
+            j_err = bool(jr.get("error"))
+            if g_err != j_err:
+                mismatches.append(
+                    f"id={sid} eink_offload ({s.get('rawQuery') or s.get('query')}): "
+                    f"go_err={gr.get('error')!r} js_err={jr.get('error')!r}"
+                )
+                continue
+            if not g_err:
+                for key in (
+                    "preset", "w", "h", "fit", "crop", "part", "rotate", "kernel",
+                    "gray", "autoLevels", "invert", "descreen", "descreenAdaptive",
+                    "usm", "usmT", "antiRainbow", "dither", "format", "quality",
+                    "appliedOps", "appliedOpsHeader", "canonicalHash",
+                ):
+                    if gr.get(key) != jr.get(key):
+                        mismatches.append(
+                            f"id={sid} eink_offload.{key} ({s.get('rawQuery') or s.get('query')}): "
+                            f"go={gr.get(key)!r} js={jr.get(key)!r}"
+                        )
+                        break
+                else:
+                    # Check float fields (gamma, usmR, levels, subrect).
+                    if abs(float(gr.get("gamma", 1.0)) - float(jr.get("gamma", 1.0))) > 1e-9:
+                        mismatches.append(f"id={sid} eink_offload.gamma: go={gr.get('gamma')} js={jr.get('gamma')}")
+                    elif abs(float(gr.get("usmR", 1.0)) - float(jr.get("usmR", 1.0))) > 1e-9:
+                        mismatches.append(f"id={sid} eink_offload.usmR: go={gr.get('usmR')} js={jr.get('usmR')}")
+                    else:
+                        gsr, jsr = gr.get("subrect"), jr.get("subrect")
+                        if (gsr is None) != (jsr is None):
+                            mismatches.append(f"id={sid} eink_offload.subrect presence mismatch: go={gsr} js={jsr}")
+                        elif gsr is not None and jsr is not None:
+                            for fk in ("x", "y", "w", "h"):
+                                if abs(float(gsr[fk]) - float(jsr[fk])) > 1e-9:
+                                    mismatches.append(f"id={sid} eink_offload.subrect.{fk}: go={gsr} js={jsr}")
+                                    break
+
+                # Assert golden contract expectations directly against Go parseEinkOffloadQuery.
+                if s.get("expectedPreset") and gr.get("preset") != s["expectedPreset"]:
+                    mismatches.append(
+                        f"id={sid} golden({s.get('name')}) preset: go={gr.get('preset')!r} want={s['expectedPreset']!r}"
+                    )
+                if s.get("expectedAppliedOpsHeader") and gr.get("appliedOpsHeader") != s["expectedAppliedOpsHeader"]:
+                    mismatches.append(
+                        f"id={sid} golden({s.get('name')}) appliedOpsHeader: "
+                        f"go={gr.get('appliedOpsHeader')!r} want={s['expectedAppliedOpsHeader']!r}"
+                    )
+                if s.get("expectedFormat") and gr.get("format") != s["expectedFormat"]:
+                    mismatches.append(
+                        f"id={sid} golden({s.get('name')}) format: go={gr.get('format')!r} want={s['expectedFormat']!r}"
+                    )
+
+            # Assert real LuaJIT plan <-> Go parseEinkOffloadQuery parity when koplugin ran.
+            lr = lua_map.get(sid)
+            if lr is not None and lr.get("enabled"):
+                if g_err:
+                    mismatches.append(f"id={sid} LuaJIT->Go: Go rejected valid LuaJIT plan {lr.get('query')}: {gr.get('error')}")
+                    continue
+                lq = lr.get("query") or {}
+                if gr.get("preset") != lr.get("preset"):
+                    mismatches.append(f"id={sid} LuaJIT->Go preset: lua={lr.get('preset')!r} go={gr.get('preset')!r}")
+                elif gr.get("gray") != (str(lq.get("gray", "1")) == "1"):
+                    mismatches.append(f"id={sid} LuaJIT->Go gray: lua={lq.get('gray')!r} go={gr.get('gray')!r}")
+                elif gr.get("crop") != (str(lq.get("crop", "0")) == "1"):
+                    mismatches.append(f"id={sid} LuaJIT->Go crop: lua={lq.get('crop')!r} go={gr.get('crop')!r}")
+                elif gr.get("fit") != str(lq.get("fit", "contain")):
+                    mismatches.append(f"id={sid} LuaJIT->Go fit: lua={lq.get('fit')!r} go={gr.get('fit')!r}")
+                elif gr.get("invert") != (str(lq.get("invert", "0")) == "1"):
+                    mismatches.append(f"id={sid} LuaJIT->Go invert: lua={lq.get('invert')!r} go={gr.get('invert')!r}")
+                elif gr.get("rotate") != int(lq.get("rotate", "0")):
+                    mismatches.append(f"id={sid} LuaJIT->Go rotate: lua={lq.get('rotate')!r} go={gr.get('rotate')!r}")
+                elif "subrect" in lq:
+                    gsr = gr.get("subrect")
+                    lvals = [float(v) for v in str(lq["subrect"]).split(",")]
+                    if not gsr or gr.get("part") != "full":
+                        mismatches.append(f"id={sid} LuaJIT->Go subrect/part mismatch: lq={lq} go={gr}")
+                    elif any(abs(float(gsr[k]) - lvals[i]) > 1e-4 for i, k in enumerate(("x", "y", "w", "h"))):
+                        mismatches.append(f"id={sid} LuaJIT->Go subrect values mismatch: lua={lvals} go={gsr}")
+                elif "part" in lq and gr.get("part") != str(lq["part"]):
+                    mismatches.append(f"id={sid} LuaJIT->Go part: lua={lq.get('part')!r} go={gr.get('part')!r}")
+                elif "descreen" in lq and gr.get("descreen") != int(lq["descreen"]):
+                    mismatches.append(f"id={sid} LuaJIT->Go descreen: lua={lq.get('descreen')!r} go={gr.get('descreen')!r}")
+                elif "resample" in lq:
+                    want_k = "catmullrom" if lq["resample"] == "bicubic" else lq["resample"]
+                    if gr.get("kernel") != want_k:
+                        mismatches.append(f"id={sid} LuaJIT->Go kernel: lua={lq.get('resample')!r} go={gr.get('kernel')!r}")
+                if "dither" in lq:
+                    want_d = lq["dither"] if gr.get("gray") else "none"
+                    if gr.get("dither") != want_d:
+                        mismatches.append(f"id={sid} LuaJIT->Go dither: lua={lq.get('dither')!r} go={gr.get('dither')!r}")
+                if lr.get("compat_antiblur_active") and lr.get("preset") != "custom" and "descreen_adaptive" in lq:
+                    mismatches.append(f"id={sid} LuaJIT rev1 compat emitted descreen_adaptive unexpectedly: {lq}")
+            continue
+
+        gr = go_einkimg_map.get(sid)
         if gr is None or jr is None:
             mismatches.append(f"id={sid} ({op}): missing output (go={gr is not None}, js={jr is not None})")
             continue
@@ -883,9 +2040,7 @@ def _compare_results(
                 or int(gr.get("effUSM", -1)) != int(jr.get("effUSM", -2))
                 or abs(float(gr.get("effSigma", 0.0)) - float(jr.get("effSigma", 0.0))) > 1e-9
             ):
-                mismatches.append(
-                    f"id={sid} scale_adaptive ({s}): go={gr} js={jr}"
-                )
+                mismatches.append(f"id={sid} scale_adaptive ({s}): go={gr} js={jr}")
         elif op == "odd_prime_render":
             g_hex = str(gr.get("rgbaHex") or "")
             j_hex = str(jr.get("rgbaHex") or "")
@@ -930,58 +2085,23 @@ def main() -> int:
         else (repo_root.parent / "mangaalpha.koplugin")
     )
 
-    samples = _build_samples(repo_root, args.samples)
+    samples, expected_lua_cases = _build_samples(repo_root, args.samples)
 
     with tempfile.TemporaryDirectory(prefix="ma-cross-lang-parity-") as td:
         td_path = Path(td)
-        in_jsonl = td_path / "samples.jsonl"
-        go_out = td_path / "go_out.jsonl"
-        js_out = td_path / "js_out.jsonl"
+        lua_in_jsonl = td_path / "lua_samples.jsonl"
+        lua_out_jsonl = td_path / "lua_out.jsonl"
+        einkimg_in_jsonl = td_path / "einkimg_in.jsonl"
+        einkimg_out_jsonl = td_path / "go_einkimg_out.jsonl"
+        offload_in_jsonl = td_path / "offload_in.jsonl"
+        offload_out_jsonl = td_path / "go_offload_out.jsonl"
+        node_in_jsonl = td_path / "node_in.jsonl"
+        js_out_jsonl = td_path / "js_out.jsonl"
         node_script = td_path / "eval_node.cjs"
 
-        with in_jsonl.open("w", encoding="utf-8") as fh:
-            for item in samples:
-                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
-        node_script.write_text(NODE_EVALUATOR_JS, encoding="utf-8")
-
-        # 1. Single Go process invoking real production internal/natsort, internal/cjk, internal/einkimg.
-        go_env = dict(os.environ)
-        go_env["MA_CROSS_LANG_PARITY_IN"] = str(in_jsonl)
-        go_env["MA_CROSS_LANG_PARITY_OUT"] = str(go_out)
-        go_proc = subprocess.run(
-            ["go", "test", "-count=1", "./internal/einkimg", "-run", "^TestCrossLangParityHelper$"],
-            cwd=str(repo_root),
-            env=go_env,
-            capture_output=True,
-            text=True,
-        )
-        if go_proc.returncode != 0:
-            sys.stderr.write("[FAIL] Go parity evaluator failed:\n")
-            sys.stderr.write(go_proc.stdout + go_proc.stderr)
-            return 1
-
-        # 2. Single Node.js process invoking real web/reader/host/ReaderFilterTypes.ts + JS evaluators.
-        node_proc = subprocess.run(
-            ["node", "--experimental-strip-types", str(node_script), str(repo_root), str(in_jsonl), str(js_out)],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-        )
-        if node_proc.returncode != 0:
-            sys.stderr.write("[FAIL] Node.js parity evaluator failed:\n")
-            sys.stderr.write(node_proc.stdout + node_proc.stderr)
-            return 1
-
-        go_map = {
-            int(row["id"]): row
-            for row in (json.loads(line) for line in go_out.read_text(encoding="utf-8").splitlines() if line.strip())
-        }
-        js_map = {
-            int(row["id"]): row
-            for row in (json.loads(line) for line in js_out.read_text(encoding="utf-8").splitlines() if line.strip())
-        }
-
-        # 3. Optional read-only LuaJIT check when sibling mangaalpha.koplugin exists.
+        # 1. Optional read-only LuaJIT check FIRST so its real buildSlotOffloadPlan queries
+        #    are directly cross-checked by Go `parseEinkOffloadQuery` and Node.js!
+        lua_map: dict[int, dict[str, Any]] = {}
         luajit_status = "SKIP (peer koplugin absent)"
         offload_lua = koplugin_repo / "reader" / "offload_client.lua"
         if not offload_lua.is_file():
@@ -991,10 +2111,22 @@ def main() -> int:
             if not luajit_bin:
                 luajit_status = "SKIP (luajit not installed)"
             else:
+                with lua_in_jsonl.open("w", encoding="utf-8") as fh:
+                    for item in samples:
+                        if item["op"] == "eink_offload" and "luaCase" in item:
+                            fh.write(json.dumps(item, ensure_ascii=False) + "\n")
                 lua_script = td_path / "check_koplugin.lua"
                 lua_script.write_text(LUA_KOPLUGIN_CHECK, encoding="utf-8")
                 lua_proc = subprocess.run(
-                    [luajit_bin, str(lua_script), str(koplugin_repo)],
+                    [
+                        luajit_bin,
+                        str(lua_script),
+                        str(koplugin_repo),
+                        str(repo_root),
+                        str(lua_in_jsonl),
+                        str(lua_out_jsonl),
+                        str(expected_lua_cases),
+                    ],
                     capture_output=True,
                     text=True,
                 )
@@ -1002,13 +2134,106 @@ def main() -> int:
                     sys.stderr.write("[FAIL] LuaJIT koplugin parity failed:\n")
                     sys.stderr.write(lua_proc.stdout + lua_proc.stderr)
                     return 1
+                lua_map = {
+                    int(row["id"]): row
+                    for row in (json.loads(line) for line in lua_out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip())
+                }
+                # Feed real LuaJIT-produced `plan.query` tables directly into Go + Node evaluators.
+                for item in samples:
+                    lr = lua_map.get(int(item["id"]))
+                    if lr and lr.get("enabled") and isinstance(lr.get("query"), dict):
+                        item["query"] = lr["query"]
                 rel_lua = offload_lua.relative_to(koplugin_repo).as_posix()
-                luajit_status = f"PASS ({rel_lua})"
+                enabled_n = sum(1 for v in lua_map.values() if v.get("enabled"))
+                luajit_status = f"PASS ({rel_lua}, {len(lua_map)} plans/{enabled_n} enabled)"
 
-    counts, mismatches, max_pixel_diff = _compare_results(samples, go_map, js_map)
+        # Write domain-routed JSONL files for Go (internal/einkimg + internal/httpserver) & Node.js.
+        einkimg_ops = {"natsort", "cjk", "eink_params", "scale_adaptive", "odd_prime_render"}
+        with (
+            einkimg_in_jsonl.open("w", encoding="utf-8") as fh_einkimg,
+            offload_in_jsonl.open("w", encoding="utf-8") as fh_offload,
+            node_in_jsonl.open("w", encoding="utf-8") as fh_node,
+        ):
+            for item in samples:
+                # Strip bulky luaCase before sending to Go/Node JSONL pipelines.
+                compact = {k: v for k, v in item.items() if k != "luaCase"}
+                line = json.dumps(compact, ensure_ascii=False) + "\n"
+                fh_node.write(line)
+                if item["op"] in einkimg_ops:
+                    fh_einkimg.write(line)
+                elif item["op"] == "eink_offload":
+                    fh_offload.write(line)
+
+        node_script.write_text(NODE_EVALUATOR_JS, encoding="utf-8")
+
+        # 2. Run Go (both internal/einkimg and internal/httpserver in a single `go test` invocation)
+        #    and Node.js concurrently to keep total wall-clock runtime < 5s.
+        go_env = dict(os.environ)
+        go_env["MA_CROSS_LANG_PARITY_IN"] = str(einkimg_in_jsonl)
+        go_env["MA_CROSS_LANG_PARITY_OUT"] = str(einkimg_out_jsonl)
+        go_env["MA_CROSS_LANG_OFFLOAD_IN"] = str(offload_in_jsonl)
+        go_env["MA_CROSS_LANG_OFFLOAD_OUT"] = str(offload_out_jsonl)
+
+        node_proc = subprocess.Popen(
+            ["node", "--experimental-strip-types", str(node_script), str(repo_root), str(node_in_jsonl), str(js_out_jsonl)],
+            cwd=str(repo_root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        go_proc = subprocess.run(
+            [
+                "go", "test", "-count=1",
+                "./internal/einkimg", "./internal/httpserver",
+                "-run", "^(TestCrossLangParityHelper|TestCrossLangEinkOffloadParityDriver)$",
+            ],
+            cwd=str(repo_root),
+            env=go_env,
+            capture_output=True,
+            text=True,
+        )
+        node_stdout, node_stderr = node_proc.communicate()
+
+        if go_proc.returncode != 0:
+            sys.stderr.write("[FAIL] Go parity evaluator failed:\n")
+            sys.stderr.write(go_proc.stdout + go_proc.stderr)
+            return 1
+        if node_proc.returncode != 0:
+            sys.stderr.write("[FAIL] Node.js parity evaluator failed:\n")
+            sys.stderr.write(node_stdout + node_stderr)
+            return 1
+
+        go_einkimg_map = {
+            int(row["id"]): row
+            for row in (json.loads(line) for line in einkimg_out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip())
+        }
+        go_offload_map = {
+            int(row["id"]): row
+            for row in (json.loads(line) for line in offload_out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip())
+        }
+        js_map = {
+            int(row["id"]): row
+            for row in (json.loads(line) for line in js_out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip())
+        }
+
+    counts, mismatches, max_pixel_diff = _compare_results(samples, go_einkimg_map, go_offload_map, js_map, lua_map)
     elapsed = time.monotonic() - t0
 
-    summary_parts = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    provenance = {
+        "natsort": "Go(prod)<->JS(ref-oracle)",
+        "cjk": "Go(prod)<->JS(ref-oracle)",
+        "spa_nfkc": "Py(ref)<->JS(prod:25-detail-modals-book.js)",
+        "eink_params": "Go(prod:einkimg)<->JS(ref-oracle)",
+        "eink_offload": (
+            "Go(prod:httpserver)<->JS(ref-oracle)<->LuaJIT(prod)"
+            if lua_map
+            else "Go(prod:httpserver)<->JS(ref-oracle)"
+        ),
+        "scale_adaptive": "Go(prod:einkimg)<->JS(prod:ReaderFilterTypes.ts)",
+        "filter_normalize": "Py(ref)<->JS(prod:ReaderFilterTypes.ts)",
+        "odd_prime_render": "Go(prod:einkimg)<->JS(prod:export-filter-golden.cjs)",
+    }
+    summary_parts = ", ".join(f"{k}[{provenance.get(k, '?')}]={v}" for k, v in sorted(counts.items()))
     if mismatches:
         sys.stderr.write(
             f"[FAIL] Cross-language parity: {len(mismatches)}/{len(samples)} mismatch(es) "

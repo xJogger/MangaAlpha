@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.util
+import io
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -1235,6 +1238,315 @@ class RealBubbleRatchetTests(unittest.TestCase):
             self.assertEqual(ev_tight.verdict, "VERDICT: PASS")
             self.assertEqual(ev_tight.tightened_count, 2)
             self.assertEqual(len(rbr.load_baseline(bpath)), 0)
+
+    def test_compute_sticker_3d_edge_metrics_and_web_e2e_ratchet_loop(self) -> None:
+        w = h = 160
+
+        def _make_blank() -> bytearray:
+            return bytearray(w * h * 4)
+
+        def _set_px(buf: bytearray, x: int, y: int, r: int, g: int, b: int, a: int) -> None:
+            if 0 <= x < w and 0 <= y < h:
+                off = (y * w + x) * 4
+                buf[off] = r
+                buf[off + 1] = g
+                buf[off + 2] = b
+                buf[off + 3] = a
+
+        # (a) Clean framed round bubble with 3px black outline + interior text strokes (including one grazing rim).
+        framed = _make_blank()
+        for y in range(h):
+            for x in range(w):
+                d = math.hypot(x - 80, y - 80)
+                if d <= 52.0:
+                    if d >= 49.0:
+                        _set_px(framed, x, y, 16, 16, 16, 255)
+                    else:
+                        _set_px(framed, x, y, 252, 252, 252, 255)
+        # Interior text glyphs + vertical text bar grazing the bottom outline.
+        for y in range(62, 98):
+            for x in range(74, 86):
+                if (x + y) % 3 != 0:
+                    _set_px(framed, x, y, 18, 18, 18, 255)
+        for y in range(100, 130):
+            for x in range(77, 83):
+                if math.hypot(x - 80, y - 80) <= 50.0:
+                    _set_px(framed, x, y, 16, 16, 16, 255)
+
+        m_framed = rbr.compute_sticker_3d_edge_metrics(bytes(framed), w, h)
+        self.assertEqual(m_framed["roiBorderClipPixels"], 0)
+        self.assertLessEqual(m_framed["rimDarkBleedRatio"], rbr.RIM_DARK_BLEED_MAX_RATIO)
+        self.assertGreater(m_framed["contourJaggednessTv"], 0.5)
+        self.assertLessEqual(m_framed["contourJaggednessTv"], 2.0)
+
+        # (a2) Dark/inverted thought bubble must never false-trigger rimDarkBleedRatio.
+        dark_bubble = _make_blank()
+        for y in range(h):
+            for x in range(w):
+                if math.hypot(x - 80, y - 80) <= 50.0:
+                    _set_px(dark_bubble, x, y, 22, 22, 22, 255)
+        m_dark = rbr.compute_sticker_3d_edge_metrics(bytes(dark_bubble), w, h)
+        self.assertEqual(m_dark["roiBorderClipPixels"], 0)
+        self.assertEqual(m_dark["rimDarkBleedRatio"], 0.0)
+        self.assertLessEqual(m_dark["contourJaggednessTv"], 2.0)
+
+        # (b) Border-clipped rectangular sticker (touches x=0 while NOT physical page edge).
+        clipped = _make_blank()
+        for y in range(40, 120):
+            for x in range(0, 72):
+                _set_px(clipped, x, y, 252, 252, 252, 255)
+        m_clip = rbr.compute_sticker_3d_edge_metrics(bytes(clipped), w, h)
+        self.assertGreaterEqual(m_clip["roiBorderClipPixels"], 75)
+        # Physical left page edge exemption clears roiBorderClipPixels on left edge.
+        m_clip_phys = rbr.compute_sticker_3d_edge_metrics(bytes(clipped), w, h, touch_left=True)
+        self.assertEqual(m_clip_phys["roiBorderClipPixels"], 0)
+
+        # (c) External dark bleed patch + halftone dots attached to rim of clean white bubble.
+        bleed = _make_blank()
+        for y in range(h):
+            for x in range(w):
+                d = math.hypot(x - 80, y - 80)
+                if d <= 50.0:
+                    if d >= 47.0 and x > 80:
+                        _set_px(bleed, x, y, 18, 18, 18, 255)
+                    else:
+                        _set_px(bleed, x, y, 252, 252, 252, 255)
+        m_bleed = rbr.compute_sticker_3d_edge_metrics(bytes(bleed), w, h)
+        self.assertEqual(m_bleed["roiBorderClipPixels"], 0)
+        self.assertGreater(m_bleed["rimDarkBleedRatio"], 0.25)
+
+        # (c2) Framed bubble with thick (>= 10px) external dark overhang attached outside outline.
+        framed_overhang = bytearray(framed)
+        for y in range(60, 100):
+            for x in range(126, 146):
+                _set_px(framed_overhang, x, y, 16, 16, 16, 255)
+        m_overhang = rbr.compute_sticker_3d_edge_metrics(bytes(framed_overhang), w, h)
+        self.assertEqual(m_overhang["roiBorderClipPixels"], 0)
+        self.assertGreater(m_overhang["rimDarkBleedRatio"], rbr.RIM_DARK_BLEED_MAX_RATIO)
+
+        # (d) Sawtooth staircase jagged contour.
+        jagged = _make_blank()
+        for y in range(h):
+            for x in range(w):
+                dx = float(x - 80)
+                dy = float(y - 80)
+                d = math.hypot(dx, dy)
+                ang = math.atan2(dy, dx)
+                saw_r = 50.0 + (8.0 if (int(math.floor((ang + 4.0) * 16.0)) & 1) else -8.0)
+                if d <= saw_r:
+                    _set_px(jagged, x, y, 252, 252, 252, 255)
+        m_jagged = rbr.compute_sticker_3d_edge_metrics(bytes(jagged), w, h)
+        self.assertEqual(m_jagged["roiBorderClipPixels"], 0)
+        self.assertGreater(m_jagged["contourJaggednessTv"], rbr.CONTOUR_JAGGEDNESS_TV_MAX)
+
+        # (e) End-to-end pipeline: web/reader/real_bubble_visual.e2e.py analyze_sticker_png
+        #     -> real_bubble_ratchet.extract_web_observations -> evaluate_ratchet.
+        #     Works both with Pillow installed and on stdlib-only CI runners.
+        try:
+            from PIL import Image as pil_image_mod
+
+            def _encode_rgba_png(buf: bytearray) -> bytes:
+                img = pil_image_mod.frombytes("RGBA", (w, h), bytes(buf))
+                bio = io.BytesIO()
+                img.save(bio, format="PNG")
+                return bio.getvalue()
+
+        except ImportError:
+            import struct
+            import zlib
+
+            def _png_chunk(tag: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+            def _encode_rgba_png(buf: bytearray) -> bytes:
+                raw_rows = bytearray()
+                stride = w * 4
+                for yy in range(h):
+                    raw_rows.append(0)  # PNG filter type 0 (None)
+                    raw_rows.extend(buf[yy * stride : (yy + 1) * stride])
+                ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+                return (
+                    b"\x89PNG\r\n\x1a\n"
+                    + _png_chunk(b"IHDR", ihdr)
+                    + _png_chunk(b"IDAT", zlib.compress(bytes(raw_rows)))
+                    + _png_chunk(b"IEND", b"")
+                )
+
+            class _StdlibBand:
+                def __init__(self, bw: int, bh: int, data: bytes) -> None:
+                    self.size = (bw, bh)
+                    self._data = data
+
+                def tobytes(self) -> bytes:
+                    return self._data
+
+                def point(self, lut: list[int]) -> "_StdlibBand":
+                    return _StdlibBand(self.size[0], self.size[1], bytes(lut[b] for b in self._data))
+
+                def getbbox(self) -> tuple[int, int, int, int] | None:
+                    bw, bh = self.size
+                    x0, y0, x1, y1 = bw, bh, -1, -1
+                    for yy in range(bh):
+                        off = yy * bw
+                        for xx in range(bw):
+                            if self._data[off + xx]:
+                                if xx < x0:
+                                    x0 = xx
+                                if xx > x1:
+                                    x1 = xx
+                                if yy < y0:
+                                    y0 = yy
+                                if yy > y1:
+                                    y1 = yy
+                    return None if x1 < x0 else (x0, y0, x1 + 1, y1 + 1)
+
+                def histogram(self) -> list[int]:
+                    hist = [0] * 256
+                    for b in self._data:
+                        hist[b] += 1
+                    return hist
+
+                def crop(self, box: tuple[int, int, int, int]) -> "_StdlibBand":
+                    bw, _ = self.size
+                    x0, y0, x1, y1 = box
+                    out = bytearray()
+                    for yy in range(y0, y1):
+                        off = yy * bw
+                        out.extend(self._data[off + x0 : off + x1])
+                    return _StdlibBand(x1 - x0, y1 - y0, bytes(out))
+
+            class _StdlibRgbaImage:
+                def __init__(self, iw: int, ih: int, rgba: bytes) -> None:
+                    self.size = (iw, ih)
+                    self._rgba = rgba
+
+                def convert(self, mode: str) -> "_StdlibRgbaImage":
+                    assert mode == "RGBA"
+                    return self
+
+                def tobytes(self) -> bytes:
+                    return self._rgba
+
+                def getchannel(self, ch: str) -> _StdlibBand:
+                    idx = {"R": 0, "G": 1, "B": 2, "A": 3}[ch]
+                    return _StdlibBand(self.size[0], self.size[1], self._rgba[idx::4])
+
+            class _StdlibPilImageMod:
+                @staticmethod
+                def open(fp: io.BytesIO) -> _StdlibRgbaImage:
+                    raw = fp.read()
+                    assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+                    pos = 8
+                    iw = ih = 0
+                    idat = bytearray()
+                    while pos < len(raw):
+                        length = struct.unpack(">I", raw[pos : pos + 4])[0]
+                        tag = raw[pos + 4 : pos + 8]
+                        payload = raw[pos + 8 : pos + 8 + length]
+                        pos += 12 + length
+                        if tag == b"IHDR":
+                            iw, ih = struct.unpack(">II", payload[:8])
+                        elif tag == b"IDAT":
+                            idat.extend(payload)
+                    decomp = zlib.decompress(bytes(idat))
+                    stride = iw * 4
+                    rgba = bytearray(iw * ih * 4)
+                    for yy in range(ih):
+                        src_off = yy * (stride + 1)
+                        assert decomp[src_off] == 0
+                        rgba[yy * stride : (yy + 1) * stride] = decomp[src_off + 1 : src_off + 1 + stride]
+                    return _StdlibRgbaImage(iw, ih, bytes(rgba))
+
+            pil_image_mod = _StdlibPilImageMod
+
+        e2e_path = REPO_ROOT / "web" / "reader" / "real_bubble_visual.e2e.py"
+        spec = importlib.util.spec_from_file_location("real_bubble_visual_e2e_under_test", e2e_path)
+        assert spec is not None and spec.loader is not None
+        web_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(web_mod)
+
+        def _capture_from_rgba(
+            buf: bytearray,
+            *,
+            tight_natural_rect: dict[str, float] | None = None,
+        ) -> dict:
+            return {
+                "opened": True,
+                "pngBytes": _encode_rgba_png(buf),
+                "style": "natural_sticker",
+                "neural": "1",
+                "cssFilter": "none",
+                "canvasWidth": w,
+                "canvasHeight": h,
+                "dpr": 2.0,
+                "popupRect": {"x": 20.0, "y": 20.0, "w": 160.0, "h": 160.0},
+                "canvasRect": {"x": 20.0, "y": 20.0, "w": 160.0, "h": 160.0},
+                "sourceRect": {"x": 80.0, "y": 80.0, "w": 80.0, "h": 80.0},
+                "tightNaturalRect": tight_natural_rect or {"x": 200.0, "y": 240.0, "w": 160.0, "h": 160.0},
+                "pads": {"left": 18.0, "top": 18.0, "right": 18.0, "bottom": 22.0},
+                "imgContentX": 10.0,
+                "imgContentY": 20.0,
+                "imgContentW": 400.0,
+                "imgContentH": 600.0,
+                "naturalWidth": 800,
+                "naturalHeight": 1200,
+            }
+
+        def _wrap_pos(case_id: str, tap_m: dict, lp_m: dict) -> dict:
+            all_f = [f"tap: {f}" for f in tap_m["failures"]] + [f"lp: {f}" for f in lp_m["failures"]]
+            return {
+                "id": case_id,
+                "archetype": "round",
+                "zone": "center",
+                "maxPageAreaRatio": 0.28,
+                "passed": len(all_f) == 0,
+                "consistencyWarn": False,
+                "consistencyFail": False,
+                "tapVsLongPressAreaDev": 0.0,
+                "tapVsLongPressAspectDev": 0.0,
+                "tap": tap_m,
+                "longPress": lp_m,
+                "failures": all_f,
+            }
+
+        # Clean framed bubble passes end-to-end with populated 3D edge metrics and VERDICT: PASS.
+        tap_clean, _ = web_mod.analyze_sticker_png(_capture_from_rgba(framed), 0.28, pil_image_mod)
+        lp_clean, _ = web_mod.analyze_sticker_png(_capture_from_rgba(framed), 0.28, pil_image_mod)
+        self.assertTrue(tap_clean["passed"], f"clean framed sticker failed: {tap_clean['failures']}")
+        self.assertEqual(tap_clean["roiBorderClipPixels"], 0)
+        self.assertLessEqual(tap_clean["rimDarkBleedRatio"], rbr.RIM_DARK_BLEED_MAX_RATIO)
+        self.assertLessEqual(tap_clean["contourJaggednessTv"], rbr.CONTOUR_JAGGEDNESS_TV_MAX)
+        obs_ok, scopes_ok = rbr.extract_web_observations(_make_web_report(positive_results=[_wrap_pos("e2e_clean", tap_clean, lp_clean)]))
+        ev_ok = rbr.evaluate_ratchet(obs_ok, scopes_ok, [])
+        self.assertEqual(ev_ok.verdict, "VERDICT: PASS")
+
+        # Border-clipped sticker fails analyze_sticker_png and is intercepted as zero-tolerance roi_border_clip.
+        tap_clip, _ = web_mod.analyze_sticker_png(_capture_from_rgba(clipped), 0.28, pil_image_mod)
+        self.assertFalse(tap_clip["passed"])
+        self.assertGreater(tap_clip["roiBorderClipPixels"], 0)
+        obs_clip, scopes_clip = rbr.extract_web_observations(_make_web_report(positive_results=[_wrap_pos("e2e_clip", tap_clip, lp_clean)]))
+        ev_clip = rbr.evaluate_ratchet(obs_clip, scopes_clip, [])
+        self.assertEqual(ev_clip.verdict, "VERDICT: FAIL (REGRESSION)")
+        self.assertIn("roi_border_clip", {v.category for v in ev_clip.zero_tolerance_violations})
+
+        # External dark bleed patch fails analyze_sticker_png and is caught as rim_dark_bleed.
+        tap_bleed, _ = web_mod.analyze_sticker_png(_capture_from_rgba(bleed), 0.28, pil_image_mod)
+        self.assertFalse(tap_bleed["passed"])
+        self.assertGreater(tap_bleed["rimDarkBleedRatio"], rbr.RIM_DARK_BLEED_MAX_RATIO)
+        obs_bleed, scopes_bleed = rbr.extract_web_observations(_make_web_report(positive_results=[_wrap_pos("e2e_bleed", tap_bleed, lp_clean)]))
+        ev_bleed = rbr.evaluate_ratchet(obs_bleed, scopes_bleed, [])
+        self.assertEqual(ev_bleed.verdict, "VERDICT: FAIL (REGRESSION)")
+        self.assertEqual([u.category for u in ev_bleed.unlisted_regressions], ["rim_dark_bleed"])
+
+        # Jagged contour fails analyze_sticker_png and is caught as contour_jaggedness.
+        tap_jag, _ = web_mod.analyze_sticker_png(_capture_from_rgba(jagged), 0.28, pil_image_mod)
+        self.assertFalse(tap_jag["passed"])
+        self.assertGreater(tap_jag["contourJaggednessTv"], rbr.CONTOUR_JAGGEDNESS_TV_MAX)
+        obs_jag, scopes_jag = rbr.extract_web_observations(_make_web_report(positive_results=[_wrap_pos("e2e_jag", tap_jag, lp_clean)]))
+        ev_jag = rbr.evaluate_ratchet(obs_jag, scopes_jag, [])
+        self.assertEqual(ev_jag.verdict, "VERDICT: FAIL (REGRESSION)")
+        self.assertEqual([u.category for u in ev_jag.unlisted_regressions], ["contour_jaggedness"])
 
 
 if __name__ == "__main__":

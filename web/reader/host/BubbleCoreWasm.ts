@@ -39,16 +39,9 @@ interface ReaderDiagProviders {
 }
 
 const READER_DIAG_PROVIDERS_SYM = Symbol.for('mangaalpha.readerDiagProviders');
-const WASM_DIAG_CHANNEL_NAME = '__ma_reader_wasm_diag__';
 
 function isBrowserWindowScope(): boolean {
-    return typeof window !== 'undefined' && typeof document !== 'undefined';
-}
-
-function isDedicatedWorkerScope(): boolean {
-    if (typeof window !== 'undefined') return false;
-    const scope = globalThis as { WorkerGlobalScope?: unknown };
-    return typeof scope.WorkerGlobalScope === 'function';
+    return typeof window !== 'undefined';
 }
 
 function ensureReaderDiagProviders(): ReaderDiagProviders | null {
@@ -107,48 +100,9 @@ function ensureReaderDiagProviders(): ReaderDiagProviders | null {
 
 const mainThreadWasmRefs = new Set<WeakRef<BubbleCoreWasm>>();
 let fallbackMainWasmBytes = 0;
-let latestWorkerWasmBytes = 0;
-let workerDiagChannel: BroadcastChannel | null = null;
-let mainDiagChannelSubscribed = false;
+let workerWasmMemoryBytesReader: (() => number) | null = null;
 
-function ensureMainWasmDiagSubscription(): void {
-    if (mainDiagChannelSubscribed || !isBrowserWindowScope()) return;
-    mainDiagChannelSubscribed = true;
-    if (typeof BroadcastChannel !== 'function') return;
-    try {
-        const channel = new BroadcastChannel(WASM_DIAG_CHANNEL_NAME);
-        (channel as unknown as { unref?: () => void }).unref?.();
-        channel.onmessage = (event: MessageEvent<{ type?: string; bytes?: unknown }>) => {
-            const payload = event.data;
-            if (
-                payload &&
-                payload.type === 'wasm-mem' &&
-                typeof payload.bytes === 'number' &&
-                Number.isFinite(payload.bytes) &&
-                payload.bytes >= 0
-            ) {
-                latestWorkerWasmBytes = payload.bytes;
-            }
-        };
-    } catch {
-        // Ignore BroadcastChannel restriction errors in opaque contexts.
-    }
-}
-
-function publishWorkerWasmMemoryBytes(bytes: number): void {
-    if (!isDedicatedWorkerScope() || typeof BroadcastChannel !== 'function') return;
-    try {
-        if (!workerDiagChannel) {
-            workerDiagChannel = new BroadcastChannel(WASM_DIAG_CHANNEL_NAME);
-            (workerDiagChannel as unknown as { unref?: () => void }).unref?.();
-        }
-        workerDiagChannel.postMessage({ type: 'wasm-mem', bytes });
-    } catch {
-        // Ignore BroadcastChannel transport failures inside workers.
-    }
-}
-
-function readTrackedWasmMemoryBytes(): number {
+function readMainThreadWasmMemoryBytes(): number {
     let mainBytes = 0;
     if (typeof WeakRef === 'function') {
         for (const ref of Array.from(mainThreadWasmRefs)) {
@@ -162,12 +116,60 @@ function readTrackedWasmMemoryBytes(): number {
     } else {
         mainBytes = fallbackMainWasmBytes;
     }
-    return mainBytes + latestWorkerWasmBytes;
+    return mainBytes;
+}
+
+function readTrackedWasmMemoryBytes(): number {
+    let workerBytes = 0;
+    if (workerWasmMemoryBytesReader) {
+        try {
+            const val = workerWasmMemoryBytesReader();
+            if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+                workerBytes = val;
+            }
+        } catch {
+            workerBytes = 0;
+        }
+    }
+    return readMainThreadWasmMemoryBytes() + workerBytes;
+}
+
+/**
+ * Registers the page-local dedicated Worker WASM linear-memory reader onto
+ * `window.__MA_READER_DIAG__` without requiring a main-thread `BubbleCoreWasm`
+ * instance or cross-tab messaging.
+ */
+export function registerBubbleWorkerWasmDiagReader(reader: (() => number) | null): void {
+    workerWasmMemoryBytesReader = reader;
+    if (isBrowserWindowScope()) {
+        const providers = ensureReaderDiagProviders();
+        if (providers) {
+            providers.wasmMemoryBytes = readTrackedWasmMemoryBytes;
+        }
+    }
+}
+
+/** Immediately untracks a torn-down main-thread `BubbleCoreWasm` instance from diagnostic totals. */
+export function untrackBubbleCoreWasmForDiag(instance: BubbleCoreWasm | null | undefined): void {
+    if (!instance) return;
+    if (typeof WeakRef === 'function') {
+        for (const ref of Array.from(mainThreadWasmRefs)) {
+            const inst = ref.deref();
+            if (!inst || inst === instance) {
+                mainThreadWasmRefs.delete(ref);
+            }
+        }
+    } else {
+        fallbackMainWasmBytes = 0;
+    }
+}
+
+export function getTrackedWasmMemoryBytes(): number {
+    return readTrackedWasmMemoryBytes();
 }
 
 function registerBubbleCoreWasmForDiag(instance: BubbleCoreWasm): void {
     if (isBrowserWindowScope()) {
-        ensureMainWasmDiagSubscription();
         if (typeof WeakRef === 'function') {
             mainThreadWasmRefs.add(new WeakRef(instance));
         } else {
@@ -703,13 +705,9 @@ export class BubbleCoreWasm {
         const bytes = this.exports.memory.buffer.byteLength;
         if (bytes === this.lastReportedMemoryBytes) return;
         this.lastReportedMemoryBytes = bytes;
-        if (isBrowserWindowScope()) {
-            if (typeof WeakRef !== 'function') {
-                fallbackMainWasmBytes = bytes;
-            }
-            return;
+        if (isBrowserWindowScope() && typeof WeakRef !== 'function') {
+            fallbackMainWasmBytes = bytes;
         }
-        publishWorkerWasmMemoryBytes(bytes);
     }
 
     public abiVersion(): number {
@@ -1691,7 +1689,6 @@ export async function loadBubbleCoreWasmFromUrl(wasmUrl: string): Promise<Bubble
 }
 
 if (isBrowserWindowScope()) {
-    ensureMainWasmDiagSubscription();
     const diagProviders = ensureReaderDiagProviders();
     if (diagProviders) {
         diagProviders.wasmMemoryBytes = readTrackedWasmMemoryBytes;

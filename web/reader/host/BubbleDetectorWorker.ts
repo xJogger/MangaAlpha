@@ -103,6 +103,7 @@ export type BubbleWorkerRequest =
 export interface BubbleWorkerSuccess {
     id: number;
     bubbles: BubbleCandidate[];
+    wasmMemoryBytes?: number;
 }
 
 export interface BubbleWorkerStickerSuccess {
@@ -123,11 +124,13 @@ export interface BubbleWorkerStickerSuccess {
     stage3EffArea?: number;
     stage3Aspect?: number;
     tightNaturalRect?: BubbleRect;
+    wasmMemoryBytes?: number;
 }
 
 export interface BubbleWorkerStickerRejected {
     id: number;
     rejected: true;
+    wasmMemoryBytes?: number;
 }
 
 export interface BubbleWorkerStickerExpand {
@@ -136,6 +139,7 @@ export interface BubbleWorkerStickerExpand {
     stage3EffArea?: number;
     stage3Aspect?: number;
     tightNaturalRect?: BubbleRect;
+    wasmMemoryBytes?: number;
 }
 
 export interface BubbleWorkerStage3ProbeSuccess {
@@ -145,6 +149,7 @@ export interface BubbleWorkerStage3ProbeSuccess {
     usedNeuralModel: boolean;
     stage3EffArea?: number;
     stage3Aspect?: number;
+    wasmMemoryBytes?: number;
 }
 
 export interface BubbleWorkerFailure {
@@ -152,6 +157,7 @@ export interface BubbleWorkerFailure {
     error: string;
     oom?: boolean;
     wasmLoadFailed?: boolean;
+    wasmMemoryBytes?: number;
 }
 
 interface WorkerScope {
@@ -175,6 +181,14 @@ let wasmInitPromise: Promise<BubbleCoreWasm> | null = null;
 let pendingModelBuffer: ArrayBuffer | null = null;
 let pendingModelOomError: Error | null = null;
 let serialChain: Promise<void> = Promise.resolve();
+
+function currentWorkerWasmMemoryBytes(): number {
+    if (!wasmInstance || typeof wasmInstance.memoryBytes !== 'function') {
+        return 0;
+    }
+    const bytes = wasmInstance.memoryBytes();
+    return typeof bytes === 'number' && bytes >= 0 ? bytes : 0;
+}
 
 interface CachedProbEntry {
     probSticker: Float32Array;
@@ -330,6 +344,7 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
                 id: request.id,
                 error: error instanceof Error ? error.message : 'Failed to initialize bubble_core.wasm',
                 ...(oom ? { oom: true } : { wasmLoadFailed: true }),
+                wasmMemoryBytes: currentWorkerWasmMemoryBytes(),
             });
             return;
         }
@@ -353,7 +368,11 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
                 wasm,
             );
             if (!probed) {
-                workerScope.postMessage({ id: request.id, rejected: true });
+                workerScope.postMessage({
+                    id: request.id,
+                    rejected: true,
+                    wasmMemoryBytes: currentWorkerWasmMemoryBytes(),
+                });
                 return;
             }
             putCachedProb(
@@ -371,12 +390,14 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
                 usedNeuralModel: probed.usedNeuralModel,
                 stage3EffArea: probed.stage3EffArea,
                 stage3Aspect: probed.stage3Aspect,
+                wasmMemoryBytes: currentWorkerWasmMemoryBytes(),
             });
         } catch (error) {
             workerScope.postMessage({
                 id: request.id,
                 error: error instanceof Error ? error.message : 'Bubble Stage-3 probe failed',
                 oom: isWasmOomError(error),
+                wasmMemoryBytes: currentWorkerWasmMemoryBytes(),
             });
         }
         return;
@@ -399,6 +420,7 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
                 id: request.id,
                 error: error instanceof Error ? error.message : 'Failed to initialize bubble_core.wasm',
                 ...(oom ? { oom: true } : { wasmLoadFailed: true }),
+                wasmMemoryBytes: currentWorkerWasmMemoryBytes(),
             });
             return;
         }
@@ -427,7 +449,11 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
                 wasm,
             );
             if (!rendered) {
-                workerScope.postMessage({ id: request.id, rejected: true });
+                workerScope.postMessage({
+                    id: request.id,
+                    rejected: true,
+                    wasmMemoryBytes: currentWorkerWasmMemoryBytes(),
+                });
                 return;
             }
             putCachedProb(
@@ -445,6 +471,7 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
                     stage3EffArea: rendered.stage3EffArea,
                     stage3Aspect: rendered.stage3Aspect,
                     tightNaturalRect: rendered.tightNaturalRect,
+                    wasmMemoryBytes: currentWorkerWasmMemoryBytes(),
                 });
                 return;
             }
@@ -468,6 +495,7 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
                     stage3EffArea: rendered.stage3EffArea,
                     stage3Aspect: rendered.stage3Aspect,
                     tightNaturalRect: rendered.tightNaturalRect,
+                    wasmMemoryBytes: currentWorkerWasmMemoryBytes(),
                 },
                 [rgbaBuffer],
             );
@@ -476,6 +504,7 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
                 id: request.id,
                 error: error instanceof Error ? error.message : 'Bubble sticker rendering failed',
                 oom: isWasmOomError(error),
+                wasmMemoryBytes: currentWorkerWasmMemoryBytes(),
             });
         }
         return;
@@ -499,6 +528,7 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
             id: request.id,
             error: error instanceof Error ? error.message : 'Failed to initialize bubble_core.wasm',
             ...(oom ? { oom: true } : { wasmLoadFailed: true }),
+            wasmMemoryBytes: currentWorkerWasmMemoryBytes(),
         });
         return;
     }
@@ -523,6 +553,7 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
             workerScope.postMessage({
                 id: request.id,
                 bubbles: seed ? [seed] : [],
+                wasmMemoryBytes: currentWorkerWasmMemoryBytes(),
             });
             return;
         }
@@ -544,12 +575,14 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
         workerScope.postMessage({
             id: request.id,
             bubbles,
+            wasmMemoryBytes: currentWorkerWasmMemoryBytes(),
         });
     } catch (error) {
         workerScope.postMessage({
             id: request.id,
             error: error instanceof Error ? error.message : 'Bubble detection failed',
             oom: isWasmOomError(error),
+            wasmMemoryBytes: currentWorkerWasmMemoryBytes(),
         });
     }
 }
