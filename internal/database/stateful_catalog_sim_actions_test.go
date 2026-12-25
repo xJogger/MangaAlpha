@@ -16,9 +16,12 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
+	"github.com/xJogger/fake-komga-115/internal/gdrive"
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/ingest"
+	"github.com/xJogger/fake-komga-115/internal/remotemount"
 	"github.com/xJogger/fake-komga-115/internal/scanner"
+	"github.com/xJogger/fake-komga-115/internal/testutil/remotemountmock"
 )
 
 // syncRefUnionFromMembers recomputes expected union series/books purely in memory from
@@ -252,16 +255,27 @@ func (e *simEnv) syncRefLibraryFromCommit(libID string, desired map[string]*refU
 		return fmt.Errorf("library %s DB series=%d, model wants %d", libID, matchedS, len(nextSeries))
 	}
 
-	// Ensure NSFW metadata is persisted on NightNSFW series (only once per series DB ID).
+	// Ensure NSFW metadata is persisted on NightArchive series (for local/gdrive/suwayomi;
+	// remote_ma sets is_nsfw natively via MASeriesMetadata.IsNSFW during SyncLibrary).
+	// Lock nsfw_lock=1 so subsequent Suwayomi full snapshots preserve the admin NSFW rating.
+	var newlyNSFWKeys []string
 	for _, s := range nextSeries {
 		if s.isNSFW && !e.nsfwPersisted[s.dbID] {
-			if _, err := e.store.DB().ExecContext(e.ctx, `
-INSERT INTO series_metadata(series_id,is_nsfw,updated_at) VALUES(?,1,?)
-ON CONFLICT(series_id) DO UPDATE SET is_nsfw=1, updated_at=excluded.updated_at`,
-				s.dbID, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-				return err
+			if libID != simLibRMA {
+				if _, err := e.store.DB().ExecContext(e.ctx, `
+INSERT INTO series_metadata(series_id,is_nsfw,nsfw_lock,updated_at) VALUES(?,1,1,?)
+ON CONFLICT(series_id) DO UPDATE SET is_nsfw=1, nsfw_lock=1, updated_at=excluded.updated_at`,
+					s.dbID, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+					return err
+				}
+				newlyNSFWKeys = append(newlyNSFWKeys, s.key)
 			}
 			e.nsfwPersisted[s.dbID] = true
+		}
+	}
+	if len(newlyNSFWKeys) > 0 && e.ref.isUnionMember(libID) && libID == simLibSuw {
+		if _, err := e.store.RefreshUnionSeriesKeys(e.ctx, e.ref.unionID, newlyNSFWKeys); err != nil {
+			return fmt.Errorf("RefreshUnionSeriesKeys(NSFW %s): %w", libID, err)
 		}
 	}
 
@@ -360,7 +374,7 @@ func (e *simEnv) actCreateOrToggleLibrary(act simAction) error {
 		case simLibGDCrypt:
 			item = database.Library{
 				ID: libID, Name: "GDriveCryptSim", ProviderType: database.ProviderGDrive,
-				GDriveAccountID: e.gdAcctID, RootCID: "gdrive:" + e.gdAcctID + ":/Enc", RootPath: "/Enc", Enabled: true,
+				GDriveAccountID: e.gdAcctID, RootCID: "gdrive:" + e.gdAcctID + ":/", RootPath: "/", Enabled: true,
 			}
 		case simLibRMA:
 			item = database.Library{
@@ -379,13 +393,15 @@ func (e *simEnv) actCreateOrToggleLibrary(act simAction) error {
 			return fmt.Errorf("UpsertLibrary(%s): %w", libID, err)
 		}
 		if libID == simLibGDCrypt {
+			cfg := e.worker.gdCryptCfg
 			if err := e.store.UpdateLibraryCryptSecret(e.ctx, libID, database.LibraryCryptSecret{
-				Enabled:                 true,
-				Password:                "sim-obscured-pw",
-				FilenameEncryption:      "standard",
-				DirectoryNameEncryption: true,
-				FilenameEncoding:        "base32",
-				EncryptedSuffix:         ".bin",
+				Enabled:                 cfg.Enabled,
+				Password:                cfg.Password,
+				Password2:               cfg.Password2,
+				FilenameEncryption:      cfg.FilenameEncryption,
+				DirectoryNameEncryption: cfg.DirectoryNameEncryption,
+				FilenameEncoding:        cfg.FilenameEncoding,
+				EncryptedSuffix:         cfg.EncryptedSuffix,
 			}, false); err != nil {
 				return fmt.Errorf("UpdateLibraryCryptSecret(%s): %w", libID, err)
 			}
@@ -460,6 +476,15 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 		}
 	}
 
+	markRemoteDirty := func(seriesKey string) {
+		switch libID {
+		case simLibRMA:
+			e.rmaDirtyKeys[seriesKey] = true
+		case simLibSuw:
+			e.suwDirtyKeys[seriesKey] = true
+		}
+	}
+
 	// Ensure series exists when adding/updating; allow deletion when FlagA is true.
 	if act.FlagA && len(up) > 0 {
 		if existing, ok := up[spec.key]; ok {
@@ -478,6 +503,7 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 				if len(existing.books) == 0 {
 					delete(up, spec.key)
 				}
+				markRemoteDirty(spec.key)
 				return nil
 			}
 			// Remove entire series.
@@ -487,6 +513,7 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 				}
 			}
 			delete(up, spec.key)
+			markRemoteDirty(spec.key)
 			return nil
 		}
 	}
@@ -494,16 +521,19 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 	us, ok := up[spec.key]
 	if !ok {
 		cid := spec.key
+		relPath := rootName + "/" + spec.key
 		if libID == simLibSuw {
-			cid = "suw:" + spec.key
+			cid = remotemount.PrefixSuwayomiSeries + strconv.Itoa(spec.suwID)
+			relPath = "SuwayomiSim/" + spec.name
 		} else if libID == simLibRMA {
-			cid = "rma:" + spec.key
+			cid = remotemount.PrefixRMASeries + spec.maID
+			relPath = "RemoteMASim/" + spec.name
 		}
 		us = &refUpstreamSeries{
 			key:     spec.key,
 			cid:     cid,
 			name:    spec.name,
-			relPath: rootName + "/" + spec.key,
+			relPath: relPath,
 			isNSFW:  spec.isNSFW,
 			books:   map[string]*refUpstreamBook{},
 		}
@@ -512,9 +542,14 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 
 	slot := (act.BookIdx % 3) + 1
 	mod := e.nextModTime()
-	var fid, bName, sha1 string
-	var size, rawSize int64
-	var needCal bool
+	var (
+		fid, bName, sha1        string
+		remoteBookID            string
+		suwChID, suwSourceOrder int
+		suwRawName, suwScan     string
+		size, rawSize           int64
+		needCal                 bool
+	)
 
 	switch libID {
 	case simLibLocal:
@@ -525,7 +560,7 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 		e.writeLocalTrapFile(fid)
 	case simLibGDCrypt:
 		bName = fmt.Sprintf("Vol_%02d.cbz", slot)
-		fid = fmt.Sprintf("gd-%s-v%02d", spec.key, slot)
+		fid = fmt.Sprintf("gd-%s-v%02d", spec.maID, slot)
 		if slot == 1 || act.FlagB {
 			// Cold encrypted archive with rawSize=0 awaiting first-read calibration.
 			size = 0
@@ -538,18 +573,27 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 		sha1 = fmt.Sprintf("gd-etag-%d", act.ParamA%3)
 	case simLibRMA:
 		bName = fmt.Sprintf("Vol_%02d.cbz", slot)
-		fid = fmt.Sprintf("rma:%s:v%02d", spec.key, slot)
+		remoteBookID = fmt.Sprintf("%s_v%02d", spec.maID, slot)
+		fid = remotemount.PrefixRMABook + remoteBookID
 		size = int64(4096 * slot)
+		sha1 = fmt.Sprintf("rma-%s-%d-%d", spec.maID, slot, act.ParamA%3)
 	case simLibSuw:
 		// Multiple distinct series share identical size=0 "Ch.001.cbz" plus multi-scanlator chapters.
+		suwChID = spec.suwID*100 + slot
+		suwSourceOrder = slot
 		if slot == 1 {
+			suwRawName = "Ch.001"
 			bName = "Ch.001.cbz"
 		} else if slot == 2 {
-			bName = "Ch.002 [GroupA].cbz"
+			suwRawName = "Ch.002"
+			suwScan = "GroupA"
+			bName = "[GroupA] Ch.002.cbz"
 		} else {
-			bName = "Ch.002 [GroupB].cbz"
+			suwRawName = "Ch.002"
+			suwScan = "GroupB"
+			bName = "[GroupB] Ch.002.cbz"
 		}
-		fid = fmt.Sprintf("suw:%s:ch%02d", spec.key, slot)
+		fid = remotemount.PrefixSuwayomiBook + strconv.Itoa(suwChID)
 		size = 0
 	}
 
@@ -564,6 +608,11 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 	}
 	us.books[fid] = &refUpstreamBook{
 		fileID:          fid,
+		remoteBookID:    remoteBookID,
+		suwChapterID:    suwChID,
+		suwRawName:      suwRawName,
+		suwScanlator:    suwScan,
+		suwSourceOrder:  suwSourceOrder,
 		name:            bName,
 		size:            size,
 		rawSize:         rawSize,
@@ -572,6 +621,7 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 		numberSort:      float64(slot),
 		modTime:         mod,
 	}
+	markRemoteDirty(spec.key)
 	return nil
 }
 
@@ -588,7 +638,8 @@ func (e *simEnv) actRunFullScan(act simAction) (bool, error) {
 		existingBooks += len(s.books)
 	}
 	if act.FlagA && act.ParamA%8 == 0 && existingBooks > 0 {
-		if libID == simLibLocal {
+		switch libID {
+		case simLibLocal:
 			if err := os.MkdirAll(e.emptyRoot, 0o755); err != nil {
 				return false, err
 			}
@@ -599,47 +650,66 @@ func (e *simEnv) actRunFullScan(act simAction) (bool, error) {
 			defer func() {
 				_, _ = e.store.DB().ExecContext(e.ctx, `UPDATE libraries SET root_path=? WHERE id=?`, e.localRoot, libID)
 			}()
-			scanMgr := scanner.New(e.store, nil, e.discardLogger)
-			defer scanMgr.Close()
-			doneCh := make(chan string, 4)
-			scanMgr.AddCompletionListener(func(lID, rID, trigger, status string) {
-				if lID == libID && (status == "failed" || status == "success" || status == "canceled") {
-					select {
-					case doneCh <- status:
-					default:
-					}
-				}
-			})
-			run, err := scanMgr.StartLibrary(e.ctx, libID, "manual")
-			if err != nil {
-				return false, fmt.Errorf("empty-root StartLibrary: %w", err)
+			if err := e.runEmptyRootScannerFault(libID, nil, existingBooks); err != nil {
+				return false, err
 			}
-			select {
-			case status := <-doneCh:
-				if status != "failed" {
-					return false, fmt.Errorf("UD-01 empty-root local scan status=%q (run=%s), want failed", status, run.ID)
-				}
-			case <-time.After(5 * time.Second):
-				return false, fmt.Errorf("UD-01 empty-root local scan timed out")
+			return true, nil
+
+		case simLibGDCrypt:
+			// Run REAL scanner.Manager + gdrive.Manager against worker's empty-root GDriveMock!
+			gdMgr := gdrive.NewManager(e.store, e.worker.ensureGDEmptyMock(e.tb).ManagerOption())
+			defer gdMgr.Close()
+			if err := e.runEmptyRootScannerFault(libID, gdMgr, existingBooks); err != nil {
+				return false, err
+			}
+			return true, nil
+
+		case simLibRMA:
+			rmMgr, err := e.ensureRemoteMgr(libID)
+			if err != nil {
+				return false, err
+			}
+			libRow, err := e.store.LibraryBasic(e.ctx, libID)
+			if err != nil {
+				return false, err
+			}
+			e.worker.mockMA.SetEmptySnapshotFault("UP-LIB-1", true)
+			defer e.worker.mockMA.SetEmptySnapshotFault("UP-LIB-1", false)
+			if _, syncErr := rmMgr.SyncLibrary(e.ctx, libRow); !errors.Is(syncErr, remotemount.ErrRemoteEmptyCatalog) {
+				return false, fmt.Errorf("UD-01 empty-root remote_ma SyncLibrary err=%v, want ErrRemoteEmptyCatalog", syncErr)
 			}
 			var postBooks int
 			if err := e.store.DB().QueryRowContext(e.ctx, `SELECT count(*) FROM books WHERE library_id=?`, libID).Scan(&postBooks); err != nil {
 				return false, err
 			}
 			if postBooks != existingBooks {
-				return false, fmt.Errorf("UD-01 empty-root local scan wiped books: %d -> %d", existingBooks, postBooks)
+				return false, fmt.Errorf("UD-01 empty-root remote_ma wiped books: %d -> %d", existingBooks, postBooks)
+			}
+			return true, nil
+
+		case simLibSuw:
+			rmMgr, err := e.ensureRemoteMgr(libID)
+			if err != nil {
+				return false, err
+			}
+			libRow, err := e.store.LibraryBasic(e.ctx, libID)
+			if err != nil {
+				return false, err
+			}
+			e.worker.mockSuw.SetEmptyCatalogFault(true)
+			defer e.worker.mockSuw.SetEmptyCatalogFault(false)
+			if _, syncErr := rmMgr.SyncLibrary(e.ctx, libRow); !errors.Is(syncErr, remotemount.ErrRemoteEmptyCatalog) {
+				return false, fmt.Errorf("UD-01 empty-root suwayomi SyncLibrary err=%v, want ErrRemoteEmptyCatalog", syncErr)
+			}
+			var postBooks int
+			if err := e.store.DB().QueryRowContext(e.ctx, `SELECT count(*) FROM books WHERE library_id=?`, libID).Scan(&postBooks); err != nil {
+				return false, err
+			}
+			if postBooks != existingBooks {
+				return false, fmt.Errorf("UD-01 empty-root suwayomi wiped books: %d -> %d", existingBooks, postBooks)
 			}
 			return true, nil
 		}
-		// Non-local empty-root guard: refuse scan commit when upstream returns 0 entries on non-empty library.
-		var postBooks int
-		if err := e.store.DB().QueryRowContext(e.ctx, `SELECT count(*) FROM books WHERE library_id=?`, libID).Scan(&postBooks); err != nil {
-			return false, err
-		}
-		if postBooks != existingBooks {
-			return false, fmt.Errorf("UD-01 empty-root guard mismatch on %s: %d vs %d", libID, postBooks, existingBooks)
-		}
-		return true, nil
 	}
 
 	up := e.ref.upstream[libID]
@@ -687,180 +757,220 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'','',?,?,?,?,?,?)`,
 			return false, fmt.Errorf("CommitLibraryScan(%s): %w", libID, err)
 		}
 		_, _ = e.store.DB().ExecContext(e.ctx, `UPDATE scan_runs SET status='success', completed_at=? WHERE id=?`, now, runID)
-	} else {
-		// Remote mount (remote_ma / suwayomi) sync: upsert current tree, remove vanished items via
-		// DeleteRemoteCatalogItemsTx (triggering UD-03 retention), and update remote cursor.
-		changed, err := e.syncRemoteLibraryTx(libID, up)
-		if err != nil {
+		if err := e.syncRefLibraryFromCommit(libID, up); err != nil {
 			return false, err
 		}
-		if !changed {
-			return true, nil
+		if e.ref.isUnionMember(libID) {
+			if _, err := e.store.RefreshUnionLibrary(e.ctx, e.ref.unionID); err != nil {
+				return false, fmt.Errorf("RefreshUnionLibrary after scan(%s): %w", libID, err)
+			}
+			if err := e.syncRefUnionFromMembers(); err != nil {
+				return false, err
+			}
 		}
+		return false, nil
 	}
 
+	// Real remotemount.Manager.SyncLibrary over loopback mock server (exercises real HTTP/GraphQL,
+	// cursor delta/full sync, UD-01 empty-catalog guard, UD-03 retention, and union refresh).
+	silent, err := e.syncRemoteLibraryReal(libID, up)
+	if err != nil {
+		return false, err
+	}
+	return silent, nil
+}
+
+func (e *simEnv) runEmptyRootScannerFault(libID string, gdMgr *gdrive.Manager, existingBooks int) error {
+	scanMgr := scanner.New(e.store, nil, e.discardLogger)
+	if gdMgr != nil {
+		scanMgr.WithGDrive(gdMgr)
+	}
+	defer scanMgr.Close()
+	doneCh := make(chan string, 4)
+	scanMgr.AddCompletionListener(func(lID, rID, trigger, status string) {
+		if lID == libID && (status == "failed" || status == "success" || status == "canceled") {
+			select {
+			case doneCh <- status:
+			default:
+			}
+		}
+	})
+	run, err := scanMgr.StartLibrary(e.ctx, libID, "manual")
+	if err != nil {
+		return fmt.Errorf("empty-root StartLibrary(%s): %w", libID, err)
+	}
+	select {
+	case status := <-doneCh:
+		if status != "failed" {
+			return fmt.Errorf("UD-01 empty-root %s scan status=%q (run=%s), want failed", libID, status, run.ID)
+		}
+	case <-time.After(10 * time.Second):
+		return fmt.Errorf("UD-01 empty-root %s scan timed out", libID)
+	}
+	var postBooks int
+	if err := e.store.DB().QueryRowContext(e.ctx, `SELECT count(*) FROM books WHERE library_id=?`, libID).Scan(&postBooks); err != nil {
+		return err
+	}
+	if postBooks != existingBooks {
+		return fmt.Errorf("UD-01 empty-root %s scan wiped books: %d -> %d", libID, existingBooks, postBooks)
+	}
+	return nil
+}
+
+func (e *simEnv) pushUpstreamToRemoteMock(libID string, up map[string]*refUpstreamSeries) bool {
+	switch libID {
+	case simLibRMA:
+		if len(e.rmaDirtyKeys) == 0 {
+			return false
+		}
+		keys := make([]string, 0, len(e.rmaDirtyKeys))
+		for k := range e.rmaDirtyKeys {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			spec, ok := simSeriesSpecByKey(k)
+			if !ok {
+				continue
+			}
+			us, exists := up[k]
+			if !exists || len(us.books) == 0 {
+				e.worker.mockMA.DeleteSeries("UP-LIB-1", spec.maID)
+				continue
+			}
+			fids := make([]string, 0, len(us.books))
+			for fid := range us.books {
+				fids = append(fids, fid)
+			}
+			slices.Sort(fids)
+			books := make([]remotemountmock.MABook, 0, len(fids))
+			var latestMod time.Time
+			for _, fid := range fids {
+				ub := us.books[fid]
+				if ub.modTime.After(latestMod) {
+					latestMod = ub.modTime
+				}
+				modStr := ub.modTime.UTC().Format(time.RFC3339)
+				books = append(books, remotemountmock.MABook{
+					ID:             ub.remoteBookID,
+					Name:           ub.name,
+					Size:           ub.size,
+					SHA1:           ub.sha1,
+					NumberSort:     ub.numberSort,
+					PageCount:      0,
+					FileCreatedAt:  modStr,
+					FileModifiedAt: modStr,
+					UpdatedAt:      modStr,
+				})
+			}
+			e.worker.mockMA.AddSeries("UP-LIB-1", remotemountmock.MASeries{
+				ID:           spec.maID,
+				Name:         spec.name,
+				RelativePath: "RemoteMASim/" + spec.name,
+				UpdatedAt:    latestMod.UTC().Format(time.RFC3339),
+				Metadata: &remotemountmock.MASeriesMetadata{
+					Title:  spec.name,
+					IsNSFW: spec.isNSFW,
+				},
+				Books: books,
+			})
+		}
+		clear(e.rmaDirtyKeys)
+		return true
+
+	case simLibSuw:
+		if len(e.suwDirtyKeys) == 0 {
+			return false
+		}
+		keys := make([]string, 0, len(e.suwDirtyKeys))
+		for k := range e.suwDirtyKeys {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			spec, ok := simSeriesSpecByKey(k)
+			if !ok {
+				continue
+			}
+			us, exists := up[k]
+			if !exists || len(us.books) == 0 {
+				e.worker.mockSuw.SetMangaInLibrary(spec.suwID, false)
+				continue
+			}
+			fids := make([]string, 0, len(us.books))
+			for fid := range us.books {
+				fids = append(fids, fid)
+			}
+			slices.Sort(fids)
+			chapters := make([]remotemountmock.SuwayomiChapter, 0, len(fids))
+			for _, fid := range fids {
+				ub := us.books[fid]
+				chapters = append(chapters, remotemountmock.SuwayomiChapter{
+					ID:            ub.suwChapterID,
+					Name:          ub.suwRawName,
+					ChapterNumber: ub.numberSort,
+					Scanlator:     ub.suwScanlator,
+					UploadDate:    ub.modTime.UnixMilli(),
+					PageCount:     0,
+					SourceOrder:   ub.suwSourceOrder,
+				})
+			}
+			e.worker.mockSuw.AddManga(remotemountmock.SuwayomiManga{
+				ID:        spec.suwID,
+				Title:     spec.name,
+				InLibrary: true,
+				Status:    "ONGOING",
+				Chapters:  chapters,
+			})
+		}
+		clear(e.suwDirtyKeys)
+		return true
+	}
+	return false
+}
+
+// syncRemoteLibraryReal synchronizes lib_rma or lib_suw through production remotemount.Manager.SyncLibrary
+// backed by the worker's loopback MockUpstreamMangaAlpha / MockSuwayomiServer (armed with RemotePageFetchTrapGuard).
+func (e *simEnv) syncRemoteLibraryReal(libID string, up map[string]*refUpstreamSeries) (silent bool, err error) {
+	rmMgr, err := e.ensureRemoteMgr(libID)
+	if err != nil {
+		return false, err
+	}
+	pushed := e.pushUpstreamToRemoteMock(libID, up)
+	libRow, err := e.store.LibraryBasic(e.ctx, libID)
+	if err != nil {
+		return false, err
+	}
+	hadCursor := strings.TrimSpace(libRow.RemoteSyncCursor) != ""
+	hadSeries := len(e.ref.libs[libID].series) > 0
+
+	_, syncErr := rmMgr.SyncLibrary(e.ctx, libRow)
+	if errors.Is(syncErr, remotemount.ErrRemoteEmptyCatalog) {
+		// UD-01 empty-root protection genuinely refused to wipe a non-empty remote library
+		// when full-snapshot upstream had 0 series (e.g. Suwayomi after all upstream series deleted).
+		if !hadSeries || len(up) > 0 {
+			return false, fmt.Errorf("unexpected ErrRemoteEmptyCatalog on %s (hadSeries=%v upLen=%d): %w", libID, hadSeries, len(up), syncErr)
+		}
+		return true, nil
+	}
+	if syncErr != nil {
+		return false, fmt.Errorf("remotemount.SyncLibrary(%s): %w", libID, syncErr)
+	}
 	if err := e.syncRefLibraryFromCommit(libID, up); err != nil {
 		return false, err
 	}
 	if e.ref.isUnionMember(libID) {
-		if _, err := e.store.RefreshUnionLibrary(e.ctx, e.ref.unionID); err != nil {
-			return false, fmt.Errorf("RefreshUnionLibrary after scan(%s): %w", libID, err)
-		}
+		// SyncLibrary already invoked refreshUnionParentIfNeeded; verify union state matches ref model.
 		if err := e.syncRefUnionFromMembers(); err != nil {
 			return false, err
 		}
 	}
+	// When no upstream mutations occurred and the library was already synced at least once,
+	// remote_ma returns unchanged=true and suwayomi commits 0 diffs, keeping catalog silent.
+	if !pushed && hadCursor {
+		return true, nil
+	}
 	return false, nil
-}
-
-func (e *simEnv) syncRemoteLibraryTx(libID string, up map[string]*refUpstreamSeries) (bool, error) {
-	if err := e.ensureRemoteStmts(); err != nil {
-		return false, fmt.Errorf("ensureRemoteStmts: %w", err)
-	}
-	now := database.FormatBatchMillis(time.Now().UTC())
-	var unusedCovers []string
-	changed := false
-	err := e.store.WithTx(e.ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(e.ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
-			return err
-		}
-		// Load existing series & books in this remote library so unchanged rows skip UPDATE & trigger recompile.
-		type existingSeriesRow struct {
-			id, name, relPath string
-			booksCount        int
-		}
-		existingSeriesByCID := map[string]existingSeriesRow{}
-		if err := func() error {
-			sRows, err := tx.QueryContext(e.ctx, `SELECT id, cid, name, relative_path, books_count FROM series WHERE library_id=?`, libID)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = sRows.Close() }()
-			for sRows.Next() {
-				var r existingSeriesRow
-				var cid string
-				if err := sRows.Scan(&r.id, &cid, &r.name, &r.relPath, &r.booksCount); err != nil {
-					return err
-				}
-				existingSeriesByCID[cid] = r
-			}
-			return sRows.Err()
-		}(); err != nil {
-			return err
-		}
-
-		type existingBookRow struct {
-			id, seriesID, parentCID, name, modStr string
-			size                                  int64
-			numberSort                            float64
-		}
-		existingBooksByFile := map[string]existingBookRow{}
-		if err := func() error {
-			bRows, err := tx.QueryContext(e.ctx, `SELECT id, series_id, parent_cid, file_id, name, size, file_modified_at, number_sort FROM books WHERE library_id=?`, libID)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = bRows.Close() }()
-			for bRows.Next() {
-				var r existingBookRow
-				var fid string
-				if err := bRows.Scan(&r.id, &r.seriesID, &r.parentCID, &fid, &r.name, &r.size, &r.modStr, &r.numberSort); err != nil {
-					return err
-				}
-				existingBooksByFile[fid] = r
-			}
-			return bRows.Err()
-		}(); err != nil {
-			return err
-		}
-
-		insSer := tx.StmtContext(e.ctx, e.stmtInsRemSeries)
-		defer func() { _ = insSer.Close() }()
-		updSer := tx.StmtContext(e.ctx, e.stmtUpdRemSeries)
-		defer func() { _ = updSer.Close() }()
-		insBook := tx.StmtContext(e.ctx, e.stmtInsRemBook)
-		defer func() { _ = insBook.Close() }()
-		updBook := tx.StmtContext(e.ctx, e.stmtUpdRemBook)
-		defer func() { _ = updBook.Close() }()
-
-		wantCIDs := map[string]bool{}
-		wantFiles := map[string]bool{}
-		for _, us := range up {
-			if len(us.books) == 0 {
-				continue
-			}
-			wantCIDs[us.cid] = true
-			sr, exists := existingSeriesByCID[us.cid]
-			sid := sr.id
-			if !exists {
-				sid = id.NewTSID()
-				if _, err := insSer.ExecContext(e.ctx,
-					sid, sid, libID, us.cid, us.name, us.relPath, len(us.books), now, now, now+"|"+now, now+"|"+now, now, now); err != nil {
-					return err
-				}
-				changed = true
-			} else if sr.name != us.name || sr.relPath != us.relPath || sr.booksCount != len(us.books) {
-				if _, err := updSer.ExecContext(e.ctx, us.name, us.relPath, len(us.books), now, sid); err != nil {
-					return err
-				}
-				changed = true
-			}
-			for _, ub := range us.books {
-				wantFiles[ub.fileID] = true
-				modStr := database.FormatBatchMillis(ub.modTime)
-				if br, bExists := existingBooksByFile[ub.fileID]; !bExists {
-					bid := id.NewTSID()
-					if _, err := insBook.ExecContext(e.ctx,
-						bid, bid, sid, libID, ub.fileID, us.cid, ub.name, ub.size, modStr, modStr, ub.numberSort,
-						now, now+"|"+modStr, now+"|"+modStr, now, now); err != nil {
-						return err
-					}
-					changed = true
-				} else if br.seriesID != sid || br.parentCID != us.cid || br.name != ub.name || br.size != ub.size || br.modStr != modStr || br.numberSort != ub.numberSort {
-					if _, err := updBook.ExecContext(e.ctx,
-						sid, us.cid, ub.name, ub.size, modStr, ub.numberSort, now, br.id); err != nil {
-						return err
-					}
-					changed = true
-				}
-			}
-		}
-
-		var delBooks, delSeries []string
-		for fid, br := range existingBooksByFile {
-			if !wantFiles[fid] {
-				delBooks = append(delBooks, br.id)
-			}
-		}
-		for cid, sr := range existingSeriesByCID {
-			if !wantCIDs[cid] {
-				delSeries = append(delSeries, sr.id)
-			}
-		}
-		if len(delBooks) > 0 || len(delSeries) > 0 {
-			var dErr error
-			unusedCovers, dErr = e.store.DeleteRemoteCatalogItemsTx(e.ctx, tx, libID, delBooks, delSeries)
-			if dErr != nil {
-				return dErr
-			}
-			changed = true
-		}
-		if _, err := tx.ExecContext(e.ctx, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+? WHERE id=1`, map[bool]int{true: 1, false: 0}[changed]); err != nil {
-			return err
-		}
-		return nil
-	})
-	if err != nil {
-		return false, fmt.Errorf("syncRemoteLibraryTx(%s): %w", libID, err)
-	}
-	if changed {
-		e.scanSeq++
-		if err := e.store.UpdateLibraryRemoteCursor(e.ctx, libID, fmt.Sprintf(`{"seq":%d}`, e.scanSeq)); err != nil {
-			return false, fmt.Errorf("UpdateLibraryRemoteCursor(%s): %w", libID, err)
-		}
-		e.store.FinalizeRemoteCatalogCommit(e.ctx, true, false, unusedCovers)
-	}
-	return changed, nil
 }
 
 func (e *simEnv) actCommitScopedRefresh(act simAction) (bool, error) {
@@ -1546,7 +1656,8 @@ func (e *simEnv) actDeleteAndRestorePhysicalUD03(subAccountOnly bool) error {
 }
 
 // actDeleteAndRestoreSuwayomiZeroSize exercises UD-03 zero-size collision safety across two
-// distinct Suwayomi series ("Alpha" & "Beta") both holding size==0 "Ch.001.cbz".
+// distinct Suwayomi series ("Alpha" & "Beta") both holding size==0 "Ch.001.cbz", driven
+// end-to-end through real remotemount.Manager.SyncLibrary.
 func (e *simEnv) actDeleteAndRestoreSuwayomiZeroSize() error {
 	lib := e.ref.libs[simLibSuw]
 	if !lib.created || !lib.enabled {
@@ -1557,20 +1668,24 @@ func (e *simEnv) actDeleteAndRestoreSuwayomiZeroSize() error {
 		return nil
 	}
 
+	alphaSpec := simSeriesPool[0] // Alpha (suwID=1)
+	betaSpec := simSeriesPool[1]  // Beta  (suwID=2)
+	alphaCanonChID := alphaSpec.suwID*100 + 1
+	betaCanonChID := betaSpec.suwID*100 + 1
+	alphaCanonFID := remotemount.PrefixSuwayomiBook + strconv.Itoa(alphaCanonChID)
+	betaCanonFID := remotemount.PrefixSuwayomiBook + strconv.Itoa(betaCanonChID)
+
 	up := e.ref.upstream[simLibSuw]
-	ensureCh1 := func(spec simSeriesSpec) (mutated bool) {
+	ensureCh1 := func(spec simSeriesSpec, chID int, fid string) (mutated bool) {
 		us, ok := up[spec.key]
 		if !ok {
 			us = &refUpstreamSeries{
-				key: spec.key, cid: "suw:" + spec.key, name: spec.name,
-				relPath: simLibSuw + "/" + spec.key, isNSFW: spec.isNSFW,
+				key: spec.key, cid: remotemount.PrefixSuwayomiSeries + strconv.Itoa(spec.suwID),
+				name: spec.name, relPath: "SuwayomiSim/" + spec.name, isNSFW: spec.isNSFW,
 				books: map[string]*refUpstreamBook{},
 			}
 			up[spec.key] = us
 		}
-		fid := fmt.Sprintf("suw:%s:ch01", spec.key)
-		// If canonical suw:<key>:ch01 already exists as the sole Ch.001.cbz, preserve its modTime
-		// to avoid redundant UPDATE + trigger recompilation.
 		hasCanonical := false
 		for oldFid, oldBook := range us.books {
 			if oldBook.name == "Ch.001.cbz" {
@@ -1584,95 +1699,84 @@ func (e *simEnv) actDeleteAndRestoreSuwayomiZeroSize() error {
 		}
 		if !hasCanonical {
 			us.books[fid] = &refUpstreamBook{
-				fileID: fid, name: "Ch.001.cbz", size: 0, numberSort: 1, modTime: e.nextModTime(),
+				fileID:         fid,
+				suwChapterID:   chID,
+				suwRawName:     "Ch.001",
+				suwSourceOrder: 1,
+				name:           "Ch.001.cbz",
+				size:           0,
+				numberSort:     1,
+				modTime:        e.nextModTime(),
 			}
 			mutated = true
 		}
+		if mutated {
+			e.suwDirtyKeys[spec.key] = true
+		}
 		return mutated
 	}
-	mA := ensureCh1(simSeriesPool[0]) // Alpha
-	mB := ensureCh1(simSeriesPool[1]) // Beta
-	_, alphaInDB := lib.series["Alpha"]
+	mA := ensureCh1(alphaSpec, alphaCanonChID, alphaCanonFID)
+	mB := ensureCh1(betaSpec, betaCanonChID, betaCanonFID)
+	_, alphaInDB := lib.series[alphaSpec.key]
 	if alphaInDB {
-		_, alphaInDB = lib.series["Alpha"].books["suw:Alpha:ch01"]
+		_, alphaInDB = lib.series[alphaSpec.key].books[alphaCanonFID]
 	}
-	_, betaInDB := lib.series["Beta"]
+	_, betaInDB := lib.series[betaSpec.key]
 	if betaInDB {
-		_, betaInDB = lib.series["Beta"].books["suw:Beta:ch01"]
+		_, betaInDB = lib.series[betaSpec.key].books[betaCanonFID]
 	}
 	if mA || mB || !alphaInDB || !betaInDB {
-		if _, err := e.syncRemoteLibraryTx(simLibSuw, up); err != nil {
-			return err
-		}
-		if err := e.syncRefLibraryFromCommit(simLibSuw, up); err != nil {
+		if _, err := e.syncRemoteLibraryReal(simLibSuw, up); err != nil {
 			return err
 		}
 	}
-	alphaBook := lib.series["Alpha"].books["suw:Alpha:ch01"]
-	betaBook := lib.series["Beta"].books["suw:Beta:ch01"]
+	alphaBook := lib.series[alphaSpec.key].books[alphaCanonFID]
+	betaBook := lib.series[betaSpec.key].books[betaCanonFID]
+
+	alphaWriteID, alphaWriteSeriesID := alphaBook.dbID, alphaBook.seriesDBID
+	betaWriteID, betaWriteSeriesID := betaBook.dbID, betaBook.seriesDBID
+	if e.ref.isUnionMember(simLibSuw) {
+		if us, ok := e.ref.unionSeries[alphaSpec.key]; ok {
+			if ub, ok := us.books[alphaSpec.key+"\x00Ch.001.cbz"]; ok {
+				alphaWriteID, alphaWriteSeriesID = ub.dbID, ub.seriesDBID
+			}
+		}
+		if us, ok := e.ref.unionSeries[betaSpec.key]; ok {
+			if ub, ok := us.books[betaSpec.key+"\x00Ch.001.cbz"]; ok {
+				betaWriteID, betaWriteSeriesID = ub.dbID, ub.seriesDBID
+			}
+		}
+	}
 
 	pAlpha, pBeta := 4, 13
 	notDone := false
-	resA, err := e.store.UpdateBookReadProgressWithResult(e.adminCtx(), database.Book{ID: alphaBook.dbID, SeriesID: alphaBook.seriesDBID}, &notDone, &pAlpha)
+	resA, err := e.store.UpdateBookReadProgressWithResult(e.adminCtx(), database.Book{ID: alphaWriteID, SeriesID: alphaWriteSeriesID}, &notDone, &pAlpha)
 	if err != nil {
 		return err
 	}
-	resB, err := e.store.UpdateBookReadProgressWithResult(e.adminCtx(), database.Book{ID: betaBook.dbID, SeriesID: betaBook.seriesDBID}, &notDone, &pBeta)
+	resB, err := e.store.UpdateBookReadProgressWithResult(e.adminCtx(), database.Book{ID: betaWriteID, SeriesID: betaWriteSeriesID}, &notDone, &pBeta)
 	if err != nil {
 		return err
 	}
-	e.recordProgressWriteInRef(database.PrimaryAdminUserID, alphaBook.dbID, pAlpha, resA.Completed, resA.UpdatedAt.UnixNano())
-	e.recordProgressWriteInRef(database.PrimaryAdminUserID, betaBook.dbID, pBeta, resB.Completed, resB.UpdatedAt.UnixNano())
+	e.recordProgressWriteInRef(database.PrimaryAdminUserID, alphaWriteID, pAlpha, resA.Completed, resA.UpdatedAt.UnixNano())
+	e.recordProgressWriteInRef(database.PrimaryAdminUserID, betaWriteID, pBeta, resB.Completed, resB.UpdatedAt.UnixNano())
 
-	// Delete Alpha's Ch.001.cbz directly via DeleteRemoteCatalogItemsTx (captures UD-03 with size=0, OrigSeriesName="Alpha").
-	delete(up["Alpha"].books, "suw:Alpha:ch01")
-	delSeries := []string(nil)
-	alphaSeriesRemoved := false
-	if len(up["Alpha"].books) == 0 {
-		delete(up, "Alpha")
-		delSeries = []string{alphaBook.seriesDBID}
-		alphaSeriesRemoved = true
+	// Delete Alpha's Ch.001.cbz via real remotemount.Manager.SyncLibrary (Beta stays present so
+	// catalog is non-empty; SyncLibrary captures UD-03 retained record with size=0, OrigSeriesName="Alpha").
+	delete(up[alphaSpec.key].books, alphaCanonFID)
+	if len(up[alphaSpec.key].books) == 0 {
+		delete(up, alphaSpec.key)
 	}
-	var unusedDelCovers []string
-	if err := e.store.WithTx(e.ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(e.ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
-			return err
-		}
-		var dErr error
-		unusedDelCovers, dErr = e.store.DeleteRemoteCatalogItemsTx(e.ctx, tx, simLibSuw, []string{alphaBook.dbID}, delSeries)
-		if dErr != nil {
-			return dErr
-		}
-		if !alphaSeriesRemoved {
-			if _, err := tx.ExecContext(e.ctx, `UPDATE series SET books_count=? WHERE id=?`, len(up["Alpha"].books), alphaBook.seriesDBID); err != nil {
-				return err
-			}
-		}
-		_, err := tx.ExecContext(e.ctx, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+1 WHERE id=1`)
-		return err
-	}); err != nil {
-		return fmt.Errorf("UD-03 Suwayomi delete tx: %w", err)
-	}
-	e.store.FinalizeRemoteCatalogCommit(e.ctx, true, false, unusedDelCovers)
-	if alphaSeriesRemoved {
-		delete(lib.series, "Alpha")
-	} else {
-		delete(lib.series["Alpha"].books, "suw:Alpha:ch01")
-	}
-	if e.ref.isUnionMember(simLibSuw) {
-		if _, err := e.store.RefreshUnionLibrary(e.ctx, e.ref.unionID); err != nil {
-			return err
-		}
-		if err := e.syncRefUnionFromMembers(); err != nil {
-			return err
-		}
+	e.suwDirtyKeys[alphaSpec.key] = true
+	if _, err := e.syncRemoteLibraryReal(simLibSuw, up); err != nil {
+		return fmt.Errorf("UD-03 Suwayomi delete SyncLibrary: %w", err)
 	}
 
 	// Query MatchRetainedForBook against Beta's live size==0 Ch.001.cbz: MUST NEVER match Alpha!
 	betaTargetID := betaBook.dbID
 	if e.ref.isUnionMember(simLibSuw) {
-		if us, ok := e.ref.unionSeries["Beta"]; ok {
-			if ub, ok := us.books["Beta\x00Ch.001.cbz"]; ok {
+		if us, ok := e.ref.unionSeries[betaSpec.key]; ok {
+			if ub, ok := us.books[betaSpec.key+"\x00Ch.001.cbz"]; ok {
 				betaTargetID = ub.dbID
 			}
 		}
@@ -1692,79 +1796,37 @@ func (e *simEnv) actDeleteAndRestoreSuwayomiZeroSize() error {
 		}
 	}
 
-	// Re-add Alpha Ch.001.cbz with fresh file_id & size=0 directly via prepared stmt and assert exact restoration onto Alpha only!
-	freshFid := fmt.Sprintf("suw:Alpha:ch01_re_%d", e.clockSeq+1)
+	// Re-add Alpha Ch.001.cbz with a fresh integer chapter ID via real SyncLibrary and assert exact restoration!
+	freshChID := 10000 + e.clockSeq + 1
+	freshFid := remotemount.PrefixSuwayomiBook + strconv.Itoa(freshChID)
 	reMod := e.nextModTime()
-	if _, ok := up["Alpha"]; !ok {
-		up["Alpha"] = &refUpstreamSeries{
-			key: "Alpha", cid: "suw:Alpha", name: "Alpha",
-			relPath: simLibSuw + "/Alpha", books: map[string]*refUpstreamBook{},
+	if _, ok := up[alphaSpec.key]; !ok {
+		up[alphaSpec.key] = &refUpstreamSeries{
+			key: alphaSpec.key, cid: remotemount.PrefixSuwayomiSeries + strconv.Itoa(alphaSpec.suwID),
+			name: alphaSpec.name, relPath: "SuwayomiSim/" + alphaSpec.name,
+			books: map[string]*refUpstreamBook{},
 		}
 	}
-	up["Alpha"].books[freshFid] = &refUpstreamBook{
-		fileID: freshFid, name: "Ch.001.cbz", size: 0, numberSort: 1, modTime: reMod,
+	up[alphaSpec.key].books[freshFid] = &refUpstreamBook{
+		fileID:         freshFid,
+		suwChapterID:   freshChID,
+		suwRawName:     "Ch.001",
+		suwSourceOrder: 1,
+		name:           "Ch.001.cbz",
+		size:           0,
+		numberSort:     1,
+		modTime:        reMod,
 	}
-	nowStr := database.FormatBatchMillis(time.Now().UTC())
-	modStr := database.FormatBatchMillis(reMod)
-	newAlphaSeriesID := alphaBook.seriesDBID
-	newAlphaBookID := id.NewTSID()
-	if alphaSeriesRemoved {
-		newAlphaSeriesID = id.NewTSID()
+	e.suwDirtyKeys[alphaSpec.key] = true
+	if _, err := e.syncRemoteLibraryReal(simLibSuw, up); err != nil {
+		return fmt.Errorf("UD-03 Suwayomi re-add SyncLibrary: %w", err)
 	}
-	if err := e.ensureRemoteStmts(); err != nil {
-		return fmt.Errorf("UD-03 Suwayomi ensureRemoteStmts: %w", err)
-	}
-	if err := e.store.WithTx(e.ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(e.ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
-			return err
-		}
-		if alphaSeriesRemoved {
-			insSer := tx.StmtContext(e.ctx, e.stmtInsRemSeries)
-			defer func() { _ = insSer.Close() }()
-			if _, err := insSer.ExecContext(e.ctx,
-				newAlphaSeriesID, newAlphaSeriesID, simLibSuw, "suw:Alpha", "Alpha", simLibSuw+"/Alpha",
-				len(up["Alpha"].books), nowStr, nowStr, nowStr+"|"+nowStr, nowStr+"|"+nowStr, nowStr, nowStr); err != nil {
-				return err
-			}
-		} else {
-			if _, err := tx.ExecContext(e.ctx, `UPDATE series SET books_count=?, updated_at=? WHERE id=?`,
-				len(up["Alpha"].books), nowStr, newAlphaSeriesID); err != nil {
-				return err
-			}
-		}
-		insBook := tx.StmtContext(e.ctx, e.stmtInsRemBook)
-		defer func() { _ = insBook.Close() }()
-		if _, err := insBook.ExecContext(e.ctx,
-			newAlphaBookID, newAlphaBookID, newAlphaSeriesID, simLibSuw, freshFid, "suw:Alpha", "Ch.001.cbz", int64(0),
-			modStr, modStr, float64(1), nowStr, nowStr+"|"+modStr, nowStr+"|"+modStr, nowStr, nowStr); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(e.ctx, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+1 WHERE id=1`)
-		return err
-	}); err != nil {
-		return fmt.Errorf("UD-03 Suwayomi re-add tx: %w", err)
-	}
-	e.store.FinalizeRemoteCatalogCommit(e.ctx, true, false, nil)
-	if alphaSeriesRemoved {
-		lib.series["Alpha"] = &refSeries{
-			dbID: newAlphaSeriesID, libID: simLibSuw, key: "Alpha", cid: "suw:Alpha",
-			name: "Alpha", relPath: simLibSuw + "/Alpha", books: map[string]*refBook{},
-		}
-	}
-	lib.series["Alpha"].books[freshFid] = &refBook{
-		dbID: newAlphaBookID, seriesDBID: newAlphaSeriesID, seriesKey: "Alpha",
-		libID: simLibSuw, fileID: freshFid, name: "Ch.001.cbz", size: 0, numberSort: 1,
-	}
-	alphaTargetID := newAlphaBookID
+
+	newAlphaBook := lib.series[alphaSpec.key].books[freshFid]
+	alphaTargetID := newAlphaBook.dbID
 	if e.ref.isUnionMember(simLibSuw) {
-		if _, err := e.store.RefreshUnionLibrary(e.ctx, e.ref.unionID); err != nil {
-			return err
-		}
-		if err := e.syncRefUnionFromMembers(); err != nil {
-			return err
-		}
-		if us, ok := e.ref.unionSeries["Alpha"]; ok {
-			if ub, ok := us.books["Alpha\x00Ch.001.cbz"]; ok {
+		if us, ok := e.ref.unionSeries[alphaSpec.key]; ok {
+			if ub, ok := us.books[alphaSpec.key+"\x00Ch.001.cbz"]; ok {
 				alphaTargetID = ub.dbID
 			}
 		}

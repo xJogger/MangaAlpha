@@ -800,9 +800,10 @@ VALUES
 }
 
 // TestPerfTailAndSteps_ConcurrentWritePressureP99 runs background CommitScopedRefresh +
-// DrainSearchFTSDirty write pressure concurrently with 300 foreground SeriesPage +
-// CalibrateBookSize(WithOptionalCacheWrites) + UpdateBookReadProgress operations,
-// asserting 0 SQLITE_BUSY errors and foreground read P99 <= 40ms (relaxed under -race).
+// DrainSearchFTSDirty write pressure concurrently with dedicated foreground pure-read
+// SeriesPage samplers and concurrent foreground CalibrateBookSize(WithOptionalCacheWrites) +
+// UpdateBookReadProgress writers, asserting 0 SQLITE_BUSY errors and foreground read
+// P99 <= 40ms (relaxed under -race).
 // Intentionally non-parallel so sibling database tests' fsyncs do not skew wall-clock P99.
 func TestPerfTailAndSteps_ConcurrentWritePressureP99(t *testing.T) {
 	ctx := t.Context()
@@ -812,6 +813,12 @@ func TestPerfTailAndSteps_ConcurrentWritePressureP99(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenTestStore: %v", err)
 	}
+	// Stop the built-in background searchFTSWorker so the test's own write-pressure
+	// goroutine is the sole driver of DrainSearchFTSDirty without duplicate FTS contention.
+	store.ftsStopCancel()
+	store.ftsWG.Wait()
+	store.ftsSeriesReady.Store(true)
+	store.ftsBooksReady.Store(true)
 	defer func() { _ = store.Close() }()
 
 	for _, lib := range []Library{
@@ -949,17 +956,24 @@ FROM series s CROSS JOIN v`); err != nil {
 	}
 
 	const (
-		fgWorkers       = 4
-		totalForeground = 300
-		itersPerWorker  = totalForeground / fgWorkers
+		fgReadWorkers    = 4
+		totalReads       = 800
+		readsPerWorker   = totalReads / fgReadWorkers
+		fgWriteWorkers   = 2
+		minFgWriteCycles = 300
 	)
-	readLatencies := make([]time.Duration, totalForeground)
-	calLatencies := make([]time.Duration, totalForeground)
-	progLatencies := make([]time.Duration, totalForeground)
+	readLatencies := make([]time.Duration, totalReads)
 
-	var busyErrors atomic.Int64
-	var fgErrMu sync.Mutex
-	var fgErrors []string
+	var (
+		busyErrors    atomic.Int64
+		fgErrMu       sync.Mutex
+		fgErrors      []string
+		writeLatMu    sync.Mutex
+		calLatencies  []time.Duration
+		progLatencies []time.Duration
+		fgWriteCount  atomic.Int64
+		readsDone     atomic.Bool
+	)
 	recordFgErr := func(op string, err error) {
 		if err == nil {
 			return
@@ -974,20 +988,22 @@ FROM series s CROSS JOIN v`); err != nil {
 		fgErrMu.Unlock()
 	}
 
-	var fgWG sync.WaitGroup
-	for w := range fgWorkers {
-		fgWG.Add(1)
+	// Dedicated foreground write workers apply continuous CalibrateBookSize + UpdateBookReadProgress
+	// load throughout the entire read-sampling window without contaminating pure-read goroutines.
+	var fgWriteWG sync.WaitGroup
+	for w := range fgWriteWorkers {
+		fgWriteWG.Add(1)
 		go func(workerID int) {
-			defer fgWG.Done()
+			defer fgWriteWG.Done()
 			userScope := WithUserScope(ctx, UserScope{
-				UserID:       fmt.Sprintf("fg-user-%d", workerID),
+				UserID:       fmt.Sprintf("fg-writer-%d", workerID),
 				AllLibraries: true,
 				AllowNSFW:    true,
 				ShowNSFW:     false,
 			})
 			optCtx := WithOptionalCacheWrites(userScope, discardLogger)
-			for i := range itersPerWorker {
-				slot := workerID*itersPerWorker + i
+			for i := 0; !readsDone.Load() || fgWriteCount.Load() < minFgWriteCycles; i++ {
+				slot := i*fgWriteWorkers + workerID
 				seriesIdx := (slot % 160) + 1
 				coldBookID := fmt.Sprintf("rs-%03d-v01", seriesIdx)
 				progBook := Book{
@@ -995,6 +1011,44 @@ FROM series s CROSS JOIN v`); err != nil {
 					SeriesID: fmt.Sprintf("rs-%03d", seriesIdx),
 				}
 
+				t1 := time.Now()
+				plainSize := int64(4096 + (slot%17)*256)
+				if err := store.CalibrateBookSize(optCtx, coldBookID, plainSize, plainSize+48, ""); err != nil {
+					recordFgErr("CalibrateBookSize", err)
+				}
+				calDur := time.Since(t1)
+
+				t2 := time.Now()
+				page := (i % 15) + 1
+				done := false
+				if err := store.UpdateBookReadProgress(userScope, progBook, &done, &page); err != nil {
+					recordFgErr("UpdateBookReadProgress", err)
+				}
+				progDur := time.Since(t2)
+
+				writeLatMu.Lock()
+				calLatencies = append(calLatencies, calDur)
+				progLatencies = append(progLatencies, progDur)
+				writeLatMu.Unlock()
+				fgWriteCount.Add(1)
+			}
+		}(w)
+	}
+
+	// Dedicated foreground pure-read sampling workers (4 readers + 2 fg writers + 1 bg writer = 7 <= 8 pool conns).
+	var fgReadWG sync.WaitGroup
+	for w := range fgReadWorkers {
+		fgReadWG.Add(1)
+		go func(workerID int) {
+			defer fgReadWG.Done()
+			userScope := WithUserScope(ctx, UserScope{
+				UserID:       fmt.Sprintf("fg-reader-%d", workerID),
+				AllLibraries: true,
+				AllowNSFW:    true,
+				ShowNSFW:     false,
+			})
+			for i := range readsPerWorker {
+				slot := workerID*readsPerWorker + i
 				t0 := time.Now()
 				items, total, err := store.SeriesPage(userScope, SeriesQuery{
 					Page: i % 3,
@@ -1007,25 +1061,12 @@ FROM series s CROSS JOIN v`); err != nil {
 				} else if len(items) == 0 || total == 0 {
 					recordFgErr("SeriesPage", fmt.Errorf("empty result len=%d total=%d", len(items), total))
 				}
-
-				t1 := time.Now()
-				plainSize := int64(4096 + (slot%17)*256)
-				if err := store.CalibrateBookSize(optCtx, coldBookID, plainSize, plainSize+48, ""); err != nil {
-					recordFgErr("CalibrateBookSize", err)
-				}
-				calLatencies[slot] = time.Since(t1)
-
-				t2 := time.Now()
-				page := (i % 15) + 1
-				done := false
-				if err := store.UpdateBookReadProgress(userScope, progBook, &done, &page); err != nil {
-					recordFgErr("UpdateBookReadProgress", err)
-				}
-				progLatencies[slot] = time.Since(t2)
 			}
 		}(w)
 	}
-	fgWG.Wait()
+	fgReadWG.Wait()
+	readsDone.Store(true)
+	fgWriteWG.Wait()
 	bgCancel()
 	bgWG.Wait()
 
@@ -1036,8 +1077,8 @@ FROM series s CROSS JOIN v`); err != nil {
 	calP99 := percentileDurationMs(calLatencies, 0.99)
 	progP99 := percentileDurationMs(progLatencies, 0.99)
 
-	t.Logf("[WritePressureP99] race=%v bgScoped=%d bgFTS=%d busyErrors=%d | SeriesPage P50=%.2fms P95=%.2fms P99=%.2fms Max=%.2fms | Calibrate P99=%.2fms | SaveProgress P99=%.2fms",
-		raceDetectorEnabled(), scopedCycles.Load(), ftsCycles.Load(), busyErrors.Load(),
+	t.Logf("[WritePressureP99] race=%v reads=%d fgWrites=%d bgScoped=%d bgFTS=%d busyErrors=%d | SeriesPage P50=%.2fms P95=%.2fms P99=%.2fms Max=%.2fms | Calibrate P99=%.2fms | SaveProgress P99=%.2fms",
+		raceDetectorEnabled(), len(readLatencies), fgWriteCount.Load(), scopedCycles.Load(), ftsCycles.Load(), busyErrors.Load(),
 		readP50, readP95, readP99, readMax, calP99, progP99)
 
 	if len(bgErrors) > 0 {

@@ -16,6 +16,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 )
 
@@ -442,7 +443,7 @@ func (m *Manager) worker() {
 }
 
 func (m *Manager) execute(item job) {
-	ctx, cancel := context.WithCancel(m.ctx)
+	ctx, cancel := context.WithCancel(netlimit.WithLowPriority(m.ctx))
 	m.mu.Lock()
 	m.activeRunID = item.runID
 	m.activeStop = cancel

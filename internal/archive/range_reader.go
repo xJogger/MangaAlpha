@@ -17,8 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sync/singleflight"
-
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
@@ -65,7 +63,7 @@ type downURLNegEntry struct {
 // downURLCoordinator serializes 115 download-URL refreshes via singleflight with
 // bounded failure cooldown so concurrent Range reads never storm upstream APIs.
 type downURLCoordinator struct {
-	flight   singleflight.Group
+	flight   sharedFlightGroup
 	mu       sync.Mutex
 	negCache map[string]downURLNegEntry
 	nowFn    func() time.Time
@@ -161,14 +159,15 @@ func isPermanentDownURLError(err error) bool {
 }
 
 type RemoteReaderAt struct {
-	ctx    context.Context
-	book   database.Book
-	store  *database.Store
-	client *oneonefive.Client
-	cache  *cache.Manager
-	http   *http.Client
-	logger *slog.Logger
-	coord  *downURLCoordinator
+	ctx       context.Context
+	book      database.Book
+	store     *database.Store
+	client    *oneonefive.Client
+	cache     *cache.Manager
+	http      *http.Client
+	logger    *slog.Logger
+	coord     *downURLCoordinator
+	lifecycle *serviceLifecycle
 
 	// fetchDownURL optionally overrides client.DownloadURL in tests.
 	fetchDownURL func(ctx context.Context, fileID, pickCode, userAgent string) (oneonefive.Download, error)
@@ -213,6 +212,7 @@ func NewRemoteReaderAtWithBlockSize(
 		http:      &http.Client{Timeout: 90 * time.Second, Transport: shared115RangeTransport()},
 		logger:    logger,
 		coord:     defaultDownURLCoord,
+		lifecycle: serviceLifecycleFromContext(ctx),
 		blockSize: blockSize,
 		maxBytes:  store.Int64Setting(ctx, "range_cache_max_bytes", 10<<30),
 		ua:        oneonefive.UserAgent,
@@ -375,10 +375,7 @@ func (r *RemoteReaderAt) downloadURL(ctx context.Context, failedURL string) (one
 		return oneonefive.Download{}, negErr
 	}
 
-	resCh := coord.flight.DoChan(flightKey, func() (any, error) {
-		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-
+	val, err := coord.flight.do(ctx, r.lifecycle, 30*time.Second, flightKey, func(dlCtx context.Context) (any, error) {
 		// Re-check downurl_cache inside singleflight: another request may already have
 		// refreshed the URL to a fresh link different from failedURL.
 		if item, ok, err := r.lookupCachedDownloadURL(dlCtx, key); err != nil {
@@ -421,15 +418,10 @@ ON CONFLICT(cache_key) DO UPDATE SET
 			now.Add(ttl).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
 		return item, database.OptionalCacheWriteError(dlCtx, "upsert downurl_cache", err)
 	})
-	select {
-	case <-ctx.Done():
-		return oneonefive.Download{}, ctx.Err()
-	case res := <-resCh:
-		if res.Err != nil {
-			return oneonefive.Download{}, res.Err
-		}
-		return res.Val.(oneonefive.Download), nil
+	if err != nil {
+		return oneonefive.Download{}, err
 	}
+	return val.(oneonefive.Download), nil
 }
 
 func (r *RemoteReaderAt) invalidateDownloadURL(ctx context.Context, failedURL string) {

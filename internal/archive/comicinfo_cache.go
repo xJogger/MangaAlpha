@@ -1,5 +1,7 @@
 package archive
 
+// INVARIANT(§4.3)
+
 import (
 	"archive/zip"
 	"bytes"
@@ -276,6 +278,7 @@ func (c *comicInfoCache) claim(ctx context.Context, id string) (func(), error) {
 }
 
 func (s *Service) extractPhysicalComicInfo(ctx context.Context, job comicInfoJob, force bool) (string, bool, error) {
+	ctx = withServiceLifecycle(ctx, s.lifecycle)
 	book := job.book
 	release, err := s.comicInfo.claim(ctx, book.ID)
 	if err != nil {
@@ -295,6 +298,11 @@ func (s *Service) extractPhysicalComicInfo(ctx context.Context, job comicInfoJob
 			return sql.ErrNoRows
 		}
 		return err
+	}
+	if book.Size <= 0 || book.NeedSizeCalibration {
+		if refreshed := s.refreshCalibratedBook(ctx, book); refreshed.Size > 0 && refreshed.FileID == book.FileID && refreshed.SHA1 == book.SHA1 {
+			book = refreshed
+		}
 	}
 	if err := checkVersion(); err != nil {
 		return "", false, err
@@ -357,6 +365,12 @@ func (s *Service) extractPhysicalComicInfo(ctx context.Context, job comicInfoJob
 			case raw == nil:
 				status = ComicInfoAbsent
 			}
+		}
+	}
+	if book.Size <= 0 || book.NeedSizeCalibration {
+		if refreshed := s.refreshCalibratedBook(ctx, book); refreshed.Size > 0 && refreshed.FileID == book.FileID && refreshed.SHA1 == book.SHA1 {
+			book = refreshed
+			version = BookVersion(book)
 		}
 	}
 	if err := checkVersion(); err != nil {

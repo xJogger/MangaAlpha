@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -50,6 +51,12 @@ type Manager struct {
 	inflight     map[flightKey]*flight
 	statsCleanup atomic.Uint64
 
+	closeMu     sync.Mutex
+	closed      bool
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	inflightWG  sync.WaitGroup
+
 	touchMu            sync.Mutex
 	touchLast          map[accessTouchKey]time.Time
 	touchPending       map[accessTouchKey]string
@@ -67,10 +74,12 @@ type flightKey struct {
 }
 
 type flight struct {
-	done chan struct{}
-	data []byte
-	hit  bool
-	err  error
+	done    chan struct{}
+	data    []byte
+	hit     bool
+	err     error
+	lowPrio bool
+	promote func()
 }
 
 func New(store *database.Store, root string) (*Manager, error) {
@@ -79,11 +88,14 @@ func New(store *database.Store, root string) (*Manager, error) {
 			return nil, err
 		}
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &Manager{
 		store:           store,
 		root:            root,
 		rangeWrites:     semaphore.NewWeighted(1),
 		inflight:        make(map[flightKey]*flight),
+		closeCtx:        closeCtx,
+		closeCancel:     closeCancel,
 		touchLast:       make(map[accessTouchKey]time.Time),
 		touchPending:    make(map[accessTouchKey]string),
 		touchThrottle:   accessTouchThrottle,
@@ -92,11 +104,22 @@ func New(store *database.Store, root string) (*Manager, error) {
 	}, nil
 }
 
-// Close stops background access-time batching and flushes pending updates cleanly.
+// Close cancels in-flight async range loads, stops background access-time batching,
+// and waits for all cache goroutines to exit cleanly.
 func (m *Manager) Close() error {
 	if m == nil {
 		return nil
 	}
+	m.closeMu.Lock()
+	if !m.closed {
+		m.closed = true
+		if m.closeCancel != nil {
+			m.closeCancel()
+		}
+	}
+	m.closeMu.Unlock()
+	m.inflightWG.Wait()
+
 	m.touchMu.Lock()
 	if !m.touchClosed {
 		m.touchClosed = true
@@ -107,6 +130,21 @@ func (m *Manager) Close() error {
 	m.touchMu.Unlock()
 	m.touchWG.Wait()
 	return nil
+}
+
+func (m *Manager) startRangeFlight() (context.Context, func(), bool) {
+	m.closeMu.Lock()
+	if m.closed {
+		m.closeMu.Unlock()
+		return nil, nil, false
+	}
+	if m.closeCtx == nil {
+		m.closeCtx, m.closeCancel = context.WithCancel(context.Background())
+	}
+	closeCtx := m.closeCtx
+	m.inflightWG.Add(1)
+	m.closeMu.Unlock()
+	return closeCtx, m.inflightWG.Done, true
 }
 
 func (m *Manager) GetOrLoad(
@@ -133,9 +171,15 @@ func (m *Manager) getOrLoad(
 		return data, ok, false, err
 	}
 	flightKey := flightKey{cacheType, key, database.OptionalCacheWrites(ctx)}
+	callerLow := netlimit.IsLowPriority(ctx)
 	m.mu.Lock()
 	if existing := m.inflight[flightKey]; existing != nil {
+		needPromote := !callerLow && existing.lowPrio
+		promoteFn := existing.promote
 		m.mu.Unlock()
+		if needPromote && promoteFn != nil {
+			promoteFn()
+		}
 		select {
 		case <-ctx.Done():
 			return nil, false, true, ctx.Err()
@@ -146,24 +190,35 @@ func (m *Manager) getOrLoad(
 			return existing.data, false, true, existing.err
 		}
 	}
-	current := &flight{done: make(chan struct{})}
+	loadBaseCtx, loadCancel := context.WithCancel(ctx)
+	loadCtx, promoteFn := netlimit.PropagatePriority(loadBaseCtx, ctx)
+	current := &flight{
+		done:    make(chan struct{}),
+		lowPrio: callerLow,
+		promote: promoteFn,
+	}
 	m.inflight[flightKey] = current
 	m.mu.Unlock()
 
-	load := func() {
+	load := func(runCtx, closeCtx context.Context) {
+		defer loadCancel()
 		// Another loader may have committed between the lookup and registration.
-		data, hit, err := m.Get(ctx, cacheType, key)
+		data, hit, err := m.Get(runCtx, cacheType, key)
 		if err == nil && !hit {
-			data, err = loader(ctx)
+			data, err = loader(runCtx)
 			if err == nil {
-				writeCtx := ctx
+				writeCtx := runCtx
 				if cacheType == TypeRange {
 					var cancel context.CancelFunc
-					writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), rangeWriteGrace)
+					writeCtx, cancel = context.WithTimeout(context.WithoutCancel(runCtx), rangeWriteGrace)
+					if closeCtx != nil {
+						stopWriteClose := context.AfterFunc(closeCtx, cancel)
+						defer stopWriteClose()
+					}
 					defer cancel()
 				}
 				err = m.put(writeCtx, cacheType, key, data, maxBytes, true)
-				if cacheType == TypeRange && database.OptionalCacheWrites(ctx) && errors.Is(err, context.DeadlineExceeded) {
+				if cacheType == TypeRange && database.OptionalCacheWrites(runCtx) && errors.Is(err, context.DeadlineExceeded) {
 					err = nil // The downloaded block can still be used by an active caller.
 				}
 			}
@@ -175,17 +230,36 @@ func (m *Manager) getOrLoad(
 		m.mu.Unlock()
 	}
 	if cacheType == TypeRange {
-		go load()
+		closeCtx, doneRange, ok := m.startRangeFlight()
+		if !ok {
+			loadCancel()
+			m.mu.Lock()
+			current.err = context.Canceled
+			if m.inflight[flightKey] == current {
+				delete(m.inflight, flightKey)
+			}
+			close(current.done)
+			m.mu.Unlock()
+			return nil, false, false, context.Canceled
+		}
+		stopClose := context.AfterFunc(closeCtx, loadCancel)
+		go func() {
+			defer doneRange()
+			defer stopClose()
+			load(loadCtx, closeCtx)
+		}()
 		select {
 		case <-ctx.Done():
 			return nil, false, false, ctx.Err()
+		case <-closeCtx.Done():
+			return nil, false, false, context.Canceled
 		case <-current.done:
 			if err := ctx.Err(); err != nil {
 				return nil, false, false, err
 			}
 		}
 	} else {
-		load()
+		load(loadCtx, nil)
 	}
 	return current.data, current.hit, false, current.err
 }

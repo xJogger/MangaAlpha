@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cryptwrap"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
+	"github.com/xJogger/fake-komga-115/internal/localfs"
 )
 
 type fdSnapshot struct {
@@ -320,11 +322,12 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,raw_size,
 		UserID: database.PrimaryAdminUserID, IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true,
 	})
 	src, err := a.metadata.AddCustomSource(adminCtx, database.MetadataSource{
-		Kind:       extmeta.KindOfflineSQLite,
-		SchemaType: extmeta.SchemaGalleryV1,
-		Name:       "FDProbeGallery",
-		LocalPath:  upstreamDB,
-		Enabled:    true,
+		Kind:           extmeta.KindOfflineSQLite,
+		SchemaType:     extmeta.SchemaGalleryV1,
+		Name:           "FDProbeGallery",
+		LocalPath:      upstreamDB,
+		TagDisplayMode: string(extmeta.ModeRaw),
+		Enabled:        true,
 	})
 	if err != nil {
 		t.Fatalf("AddCustomSource: %v", err)
@@ -356,10 +359,24 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,raw_size,
 			if err != nil || !bytes.Equal(p2.Data, pages[1]) {
 				t.Fatalf("round %d book %s page 2: err=%v", round, book.ID, err)
 			}
-			// Page 3 cancel path: cancel context immediately before/during read.
+			// Page 3 cancel path: trigger cancel() at the exact moment localfs.OpenBook
+			// opens the archive *os.File (returning nil so os.Open acquires a real FD that
+			// mid-read cancellation must 100% release).
 			cancelCtx, cancel := context.WithCancel(archive.WithoutComicInfoCaching(ctx))
-			cancel()
+			var page3Opened atomic.Int32
+			restoreObs := localfs.SetOpenBookObserverForTest(func(_, relPath string) error {
+				if relPath == book.FileID {
+					page3Opened.Add(1)
+					cancel()
+				}
+				return nil
+			})
 			_, p3Err := a.archive.ReadPage(cancelCtx, book, 3)
+			restoreObs()
+			cancel()
+			if page3Opened.Load() == 0 {
+				t.Fatalf("round %d book %s page 3 cancel did not observe localfs.OpenBook", round, book.ID)
+			}
 			if !errors.Is(p3Err, context.Canceled) {
 				t.Fatalf("round %d book %s canceled page 3: got err=%v, want context.Canceled", round, book.ID, p3Err)
 			}

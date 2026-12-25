@@ -26,7 +26,6 @@ import (
 	"unicode"
 
 	"golang.org/x/net/html"
-	"golang.org/x/sync/singleflight"
 
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
@@ -194,7 +193,8 @@ type epubService struct {
 	coverSink     EPUBCoverSink
 	directoriesMu sync.Mutex
 	directories   []epubDirectory
-	indexFlights  singleflight.Group
+	lifecycle     *serviceLifecycle
+	indexFlights  sharedFlightGroup
 }
 
 func (e *epubService) setCoverSink(sink EPUBCoverSink) {
@@ -325,32 +325,28 @@ func (e *epubService) listPages(ctx context.Context, book database.Book) ([]Page
 		meta     *epubMetadata
 		takeHint sync.Once
 	}
-	flight := e.indexFlights.DoChan(flightKey, func() (any, error) {
-		buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-		defer cancel()
+	rawRes, err := e.indexFlights.do(ctx, e.lifecycle, 2*time.Minute, flightKey, func(buildCtx context.Context) (any, error) {
 		buildCtx = withLogicalBookContext(buildCtx, logical)
 		buildCtx = context.WithValue(buildCtx, sharedIndexKey{}, true)
 		rec, meta, err := e.probeAndPersist(buildCtx, book, logical)
 		return &probeFlightResult{rec: rec, meta: meta}, err
 	})
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case res := <-flight:
-		val := res.Val.(*probeFlightResult)
-		if hint, ok := ctx.Value(comicInfoHintKey{}).(*comicInfoHint); ok && val != nil {
-			val.takeHint.Do(func() {
-				hint.format = formatEPUB
-				if val.meta != nil && val.meta.hasAny() {
-					hint.epubMeta = val.meta
-				}
-			})
-		}
-		if res.Err != nil {
-			return nil, sharedIndexError(ctx, res.Err)
-		}
-		return epubRecordResult(val.rec)
+	if rawRes == nil {
+		return nil, sharedIndexError(ctx, err)
 	}
+	val := rawRes.(*probeFlightResult)
+	if hint, ok := ctx.Value(comicInfoHintKey{}).(*comicInfoHint); ok && val != nil {
+		val.takeHint.Do(func() {
+			hint.format = formatEPUB
+			if val.meta != nil && val.meta.hasAny() {
+				hint.epubMeta = val.meta
+			}
+		})
+	}
+	if err != nil {
+		return nil, sharedIndexError(ctx, err)
+	}
+	return epubRecordResult(val.rec)
 }
 
 func (e *epubService) probeAndPersist(

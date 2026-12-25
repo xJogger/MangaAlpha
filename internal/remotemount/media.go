@@ -19,6 +19,111 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
+// beginMediaFlight tracks an active media singleflight goroutine on m.wg under lifeMu
+// so Manager.Close() waits for all in-flight upstream fetches to exit cleanly.
+func (m *Manager) beginMediaFlight() (func(), bool) {
+	m.lifeMu.Lock()
+	if m.closed {
+		m.lifeMu.Unlock()
+		return nil, false
+	}
+	m.wg.Add(1)
+	m.lifeMu.Unlock()
+	return m.wg.Done, true
+}
+
+// doMediaFlight coalesces concurrent callers for key with two guarantees:
+//  1. Reference-counted cancellation: if every waiting caller cancels (e.g. jump preemption),
+//     the upstream HTTP context is canceled immediately to release pageSem and connections,
+//     while surviving callers keep receiving the shared result.
+//  2. Dynamic priority promotion: if a high-priority foreground caller joins a flight that
+//     was initiated by low-priority background work, the in-flight DualChannelLimiter waiter
+//     is atomically promoted from lowQueue to highQueue.
+func (m *Manager) doMediaFlight(
+	ctx context.Context,
+	rt *accountRuntime,
+	baseCtx context.Context,
+	timeout time.Duration,
+	key string,
+	fn func(context.Context) (any, error),
+) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	doneTrack, ok := m.beginMediaFlight()
+	if !ok {
+		return nil, context.Canceled
+	}
+	callerLow := netlimit.IsLowPriority(ctx)
+
+	rt.mediaSFMu.Lock()
+	if existing := rt.mediaFlights[key]; existing != nil {
+		existing.waiters++
+		needPromote := !callerLow && existing.lowPrio
+		promoteFn := existing.promote
+		rt.mediaSFMu.Unlock()
+		doneTrack()
+		if needPromote && promoteFn != nil {
+			promoteFn()
+		}
+		return waitMediaFlight(ctx, rt, key, existing)
+	}
+
+	sfCtx, sfCancel := context.WithTimeout(baseCtx, timeout)
+	sfCtx, promoteFn := netlimit.PropagatePriority(sfCtx, ctx)
+	flight := &mediaFlight{
+		done:    make(chan struct{}),
+		waiters: 1,
+		cancel:  sfCancel,
+		promote: promoteFn,
+		lowPrio: callerLow,
+	}
+	if rt.mediaFlights == nil {
+		rt.mediaFlights = make(map[string]*mediaFlight)
+	}
+	rt.mediaFlights[key] = flight
+	rt.mediaSFMu.Unlock()
+
+	go func() {
+		defer doneTrack()
+		defer sfCancel()
+		val, err := fn(sfCtx)
+		rt.mediaSFMu.Lock()
+		flight.val = val
+		flight.err = err
+		if rt.mediaFlights[key] == flight {
+			delete(rt.mediaFlights, key)
+		}
+		close(flight.done)
+		rt.mediaSFMu.Unlock()
+	}()
+
+	return waitMediaFlight(ctx, rt, key, flight)
+}
+
+func waitMediaFlight(ctx context.Context, rt *accountRuntime, key string, flight *mediaFlight) (any, error) {
+	select {
+	case <-flight.done:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return flight.val, flight.err
+	case <-ctx.Done():
+		rt.mediaSFMu.Lock()
+		flight.waiters--
+		var cancelToRun context.CancelFunc
+		if flight.waiters == 0 && rt.mediaFlights[key] == flight {
+			delete(rt.mediaFlights, key)
+			cancelToRun = flight.cancel
+		}
+		rt.mediaSFMu.Unlock()
+		if cancelToRun != nil {
+			cancelToRun()
+		}
+		return nil, ctx.Err()
+	}
+}
+
 // ListVirtualPages returns the ordered virtual page list for a remote_ma or suwayomi book.
 // On cache miss it singleflights a single upstream /pages (/manifest fallback) or Suwayomi
 // fetchChapterPages call and backfills the lightweight zip_indexes summary row.
@@ -51,16 +156,11 @@ func (m *Manager) ListVirtualPages(ctx context.Context, lib database.Library, bo
 		sfKey += "\x00" + incomingChain
 	}
 
-	ch := rt.sf.DoChan(sfKey, func() (any, error) {
+	val, err := m.doMediaFlight(ctx, rt, WithIncomingMountChain(m.baseContext(), incomingChain), controlHTTPTimeout, sfKey, func(sfCtx context.Context) (any, error) {
 		if incomingChain == "" {
 			if cached, ok := m.getCachedVirtualPages(memKey); ok {
 				return cached, nil
 			}
-		}
-		sfCtx, sfCancel := context.WithTimeout(WithIncomingMountChain(m.baseContext(), incomingChain), controlHTTPTimeout)
-		defer sfCancel()
-		if netlimit.IsLowPriority(ctx) {
-			sfCtx = netlimit.WithLowPriority(sfCtx)
 		}
 
 		started := time.Now()
@@ -134,16 +234,11 @@ func (m *Manager) ListVirtualPages(ctx context.Context, lib database.Library, bo
 		}
 		return cached, nil
 	})
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return nil, res.Err
-		}
-		cached, _ := res.Val.([]cachedVirtualPage)
-		return extractVirtualPages(cached), nil
+	if err != nil {
+		return nil, err
 	}
+	cached, _ := val.([]cachedVirtualPage)
+	return extractVirtualPages(cached), nil
 }
 
 // ReadVirtualPage streams a single 1-based page from local cache.TypeRange or fetches,
@@ -202,13 +297,7 @@ func (m *Manager) ReadVirtualPage(ctx context.Context, lib database.Library, boo
 		sfKey += "\x00" + incomingChain
 	}
 
-	ch := rt.sf.DoChan(sfKey, func() (any, error) {
-		sfCtx, sfCancel := context.WithTimeout(WithIncomingMountChain(m.baseContext(), incomingChain), mediaReadIdleTimeout+controlHTTPTimeout)
-		defer sfCancel()
-		if netlimit.IsLowPriority(ctx) {
-			sfCtx = netlimit.WithLowPriority(sfCtx)
-		}
-
+	val, err := m.doMediaFlight(ctx, rt, WithIncomingMountChain(m.baseContext(), incomingChain), mediaReadIdleTimeout+controlHTTPTimeout, sfKey, func(sfCtx context.Context) (any, error) {
 		if incomingChain == "" && m.cacheMgr != nil {
 			if raw, hit, err := m.cacheMgr.Get(sfCtx, cache.TypeRange, rangeKey); err == nil && hit {
 				if mediaType, vErr := validateRemoteImageData(raw); vErr == nil {
@@ -263,16 +352,11 @@ func (m *Manager) ReadVirtualPage(ctx context.Context, lib database.Library, boo
 			FileName:  fmt.Sprintf("%04d%s", pageNum, extFromMimeType(mediaType)),
 		}, nil
 	})
-	select {
-	case <-ctx.Done():
-		return VirtualPageData{}, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return VirtualPageData{}, res.Err
-		}
-		data, _ := res.Val.(VirtualPageData)
-		return data, nil
+	if err != nil {
+		return VirtualPageData{}, err
 	}
+	data, _ := val.(VirtualPageData)
+	return data, nil
 }
 
 func (m *Manager) readSuwayomiPageBytes(
@@ -400,6 +484,8 @@ func (m *Manager) recordVirtualPageSummary(ctx context.Context, bookID, ver stri
 		return
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	stopClose := context.AfterFunc(m.baseContext(), cancel)
+	defer stopClose()
 	defer cancel()
 	if err := m.store.RecordArchiveIndexBuild(writeCtx, bookID, ver, "[]", pageCount, elapsed); err != nil {
 		if filtered := database.OptionalCacheWriteError(ctx, "record virtual page summary", err); filtered != nil {

@@ -1,5 +1,7 @@
 package archive
 
+// INVARIANT(§3.4)
+
 import (
 	"context"
 	"sync"
@@ -74,22 +76,7 @@ func (p *pagePrefetcher) start(book database.Book, afterPage, count int) bool {
 		delete(p.active, book.ID)
 		existing.cancel()
 	} else if len(p.active) >= maxPagePrefetchWorkers {
-		var (
-			oldestID   string
-			oldestSess *prefetchSession
-		)
-		for id, sess := range p.active {
-			if oldestSess == nil ||
-				sess.startedAt.Before(oldestSess.startedAt) ||
-				(sess.startedAt.Equal(oldestSess.startedAt) && sess.seq < oldestSess.seq) {
-				oldestID = id
-				oldestSess = sess
-			}
-		}
-		if oldestSess != nil {
-			delete(p.active, oldestID)
-			oldestSess.cancel()
-		}
+		p.evictOldestLocked()
 	}
 
 	sessCtx, sessCancel := context.WithTimeout(netlimit.WithLowPriority(p.ctx), pagePrefetchTimeout)
@@ -141,16 +128,40 @@ func (p *pagePrefetcher) start(book database.Book, afterPage, count int) bool {
 	return true
 }
 
+func (p *pagePrefetcher) evictOldestLocked() {
+	var (
+		oldestID   string
+		oldestSess *prefetchSession
+	)
+	for id, sess := range p.active {
+		if oldestSess == nil ||
+			sess.startedAt.Before(oldestSess.startedAt) ||
+			(sess.startedAt.Equal(oldestSess.startedAt) && sess.seq < oldestSess.seq) {
+			oldestID = id
+			oldestSess = sess
+		}
+	}
+	if oldestSess != nil {
+		delete(p.active, oldestID)
+		oldestSess.cancel()
+	}
+}
+
 // preemptIfOutside immediately cancels an active prefetch session for bookID when an
-// interactive foreground read jumps outside [anchorPage, targetEndPage].
+// interactive foreground read jumps outside [anchorPage, targetEndPage], and evicts
+// the oldest session on cross-book reads when all prefetch slots are saturated.
 func (p *pagePrefetcher) preemptIfOutside(bookID string, page int) {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
-	if sess, ok := p.active[bookID]; ok && (page < sess.anchorPage || page > sess.targetEndPage) {
-		delete(p.active, bookID)
-		sess.cancel()
+	if sess, ok := p.active[bookID]; ok {
+		if page < sess.anchorPage || page > sess.targetEndPage {
+			delete(p.active, bookID)
+			sess.cancel()
+		}
+	} else if len(p.active) >= maxPagePrefetchWorkers {
+		p.evictOldestLocked()
 	}
 	p.mu.Unlock()
 }

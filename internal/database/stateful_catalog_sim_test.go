@@ -22,10 +22,12 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/cjk"
+	"github.com/xJogger/fake-komga-115/internal/cryptwrap"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
 	"github.com/xJogger/fake-komga-115/internal/ingest"
 	"github.com/xJogger/fake-komga-115/internal/localfs"
+	"github.com/xJogger/fake-komga-115/internal/remotemount"
 	"github.com/xJogger/fake-komga-115/internal/testutil/remotemountmock"
 	"github.com/xJogger/fake-komga-115/internal/testutil/unpacktrap"
 )
@@ -41,18 +43,29 @@ const (
 var simBaseLibs = []string{simLibLocal, simLibGDCrypt, simLibRMA, simLibSuw}
 
 type simSeriesSpec struct {
-	key    string
+	key    string // matches NormalizeUnionSeriesPath(rootName + "/" + name) across all 4 sources
+	maID   string // stable upstream remote_ma series ID
+	suwID  int    // stable upstream Suwayomi manga ID
 	name   string
 	isNSFW bool
 }
 
 var simSeriesPool = []simSeriesSpec{
-	{key: "Alpha", name: "Alpha", isNSFW: false},
-	{key: "Beta", name: "Beta", isNSFW: false},
-	{key: "StarCJK", name: "星尘航海录", isNSFW: false},
-	{key: "DawnCJK", name: "黎明之刃", isNSFW: false},
-	{key: "NightNSFW", name: "NightArchive", isNSFW: true},
-	{key: "SuwClash", name: "SuwClash", isNSFW: false},
+	{key: "Alpha", maID: "alpha", suwID: 1, name: "Alpha", isNSFW: false},
+	{key: "Beta", maID: "beta", suwID: 2, name: "Beta", isNSFW: false},
+	{key: "星尘航海录", maID: "starcjk", suwID: 3, name: "星尘航海录", isNSFW: false},
+	{key: "黎明之刃", maID: "dawncjk", suwID: 4, name: "黎明之刃", isNSFW: false},
+	{key: "NightArchive", maID: "nightnsfw", suwID: 5, name: "NightArchive", isNSFW: true},
+	{key: "SuwClash", maID: "suwclash", suwID: 6, name: "SuwClash", isNSFW: false},
+}
+
+func simSeriesSpecByKey(key string) (simSeriesSpec, bool) {
+	for _, spec := range simSeriesPool {
+		if spec.key == key {
+			return spec, true
+		}
+	}
+	return simSeriesSpec{}, false
 }
 
 type simActionKind uint8
@@ -187,6 +200,11 @@ func generateSimActions(seed uint64, steps int) []simAction {
 
 type refUpstreamBook struct {
 	fileID          string
+	remoteBookID    string // remote_ma upstream book ID
+	suwChapterID    int    // Suwayomi integer chapter ID
+	suwRawName      string // raw Suwayomi chapter name before formatSuwayomiChapterName
+	suwScanlator    string
+	suwSourceOrder  int
 	name            string
 	size            int64
 	rawSize         int64
@@ -517,10 +535,14 @@ type simWorker struct {
 	baseDir     string
 	unpackGuard *unpacktrap.ZeroUnpackTrapGuard
 	remoteTrap  *remotemountmock.RemotePageFetchTrapGuard
+	mockMA      *remotemountmock.MockUpstreamMangaAlpha
+	mockSuw     *remotemountmock.MockSuwayomiServer
+	gdEmptyMock *unpacktrap.GDriveMock
+	gdCryptCfg  cryptwrap.Config
 	hub         *simObserverHub
 }
 
-func newSimWorker(rootTmp string, hub *simObserverHub) (*simWorker, error) {
+func newSimWorker(tb testing.TB, rootTmp string, hub *simObserverHub) (*simWorker, error) {
 	wDir, err := os.MkdirTemp(rootTmp, "sim-w-*")
 	if err != nil {
 		return nil, err
@@ -531,15 +553,73 @@ func newSimWorker(rootTmp string, hub *simObserverHub) (*simWorker, error) {
 	if hub != nil {
 		hub.register(wDir, guard)
 	}
+
+	cryptCfg, err := cryptwrap.ValidateAndNormalizeConfig(cryptwrap.Config{
+		Enabled:                 true,
+		Password:                "sim-crypt-password",
+		Password2:               "sim-crypt-salt",
+		FilenameEncryption:      cryptwrap.FilenameEncryptionStandard,
+		DirectoryNameEncryption: true,
+		FilenameEncoding:        cryptwrap.FilenameEncodingBase32,
+		EncryptedSuffix:         ".bin",
+	}, false)
+	if err != nil {
+		if hub != nil {
+			hub.unregister(wDir)
+		}
+		_ = os.RemoveAll(wDir)
+		return nil, fmt.Errorf("init sim crypt config: %w", err)
+	}
+
+	mockMA := remotemountmock.NewMockUpstreamMangaAlpha(nil, rTrap)
+	mockMA.SetAPIKey("sim-api-key")
+	mockMA.AddLibrary(remotemountmock.MALibrary{
+		ID:           "UP-LIB-1",
+		Name:         "RemoteMASim",
+		ProviderType: "local",
+	})
+
+	mockSuw := remotemountmock.NewMockSuwayomiServer(nil, rTrap)
+	mockSuw.SetAuthMode("none", "", "")
+
 	return &simWorker{
 		baseDir:     wDir,
 		unpackGuard: guard,
 		remoteTrap:  rTrap,
+		mockMA:      mockMA,
+		mockSuw:     mockSuw,
+		gdCryptCfg:  cryptCfg,
 		hub:         hub,
 	}, nil
 }
 
+func (w *simWorker) ensureGDEmptyMock(tb testing.TB) *unpacktrap.GDriveMock {
+	if w.gdEmptyMock == nil {
+		m := unpacktrap.NewGDriveMock(tb, w.unpackGuard, nil, false)
+		m.SetRootEmpty(true)
+		w.gdEmptyMock = m
+	}
+	return w.gdEmptyMock
+}
+
+func (w *simWorker) resetMocks() {
+	w.unpackGuard.Reset()
+	w.remoteTrap.ResetCounts()
+	w.mockMA.SetEmptySnapshotFault("UP-LIB-1", false)
+	w.mockSuw.SetEmptyCatalogFault(false)
+	for _, spec := range simSeriesPool {
+		w.mockMA.DeleteSeries("UP-LIB-1", spec.maID)
+		w.mockSuw.SetMangaInLibrary(spec.suwID, false)
+	}
+}
+
 func (w *simWorker) close() {
+	if w.mockMA != nil {
+		w.mockMA.Close()
+	}
+	if w.mockSuw != nil {
+		w.mockSuw.Close()
+	}
 	if w.hub != nil {
 		w.hub.unregister(w.baseDir)
 	}
@@ -549,12 +629,14 @@ func (w *simWorker) close() {
 type simEnv struct {
 	tb            testing.TB
 	ctx           context.Context
+	worker        *simWorker
 	seedDir       string
 	localRoot     string
 	emptyRoot     string
 	store         *database.Store
 	ingestCoord   *ingest.Coordinator
 	extMgr        *extmeta.Manager
+	rmMgr         *remotemount.Manager
 	unpackGuard   *unpacktrap.ZeroUnpackTrapGuard
 	remoteTrap    *remotemountmock.RemotePageFetchTrapGuard
 	discardLogger *slog.Logger
@@ -573,6 +655,10 @@ type simEnv struct {
 	ftsCheckedSinceCatalogBump bool
 	cachedReaderCtx            context.Context
 	nsfwPersisted              map[string]bool
+	rmaDirtyKeys               map[string]bool
+	suwDirtyKeys               map[string]bool
+	rmaURLSynced               bool
+	suwURLSynced               bool
 
 	// Prepared read/oracle/sync statements to avoid re-running modernc.org/sqlite's
 	// SQL parser & trigger compiler on identical static SQL 40-80x per seed.
@@ -588,10 +674,6 @@ type simEnv struct {
 	stmtUnionBooks    *sql.Stmt
 	stmtFTSDirty      *sql.Stmt
 	stmtFTSBooks      *sql.Stmt
-	stmtInsRemSeries  *sql.Stmt
-	stmtUpdRemSeries  *sql.Stmt
-	stmtInsRemBook    *sql.Stmt
-	stmtUpdRemBook    *sql.Stmt
 }
 
 func newSimEnv(tb testing.TB, worker *simWorker) (*simEnv, error) {
@@ -641,6 +723,7 @@ func newSimEnv(tb testing.TB, worker *simWorker) (*simEnv, error) {
 	env := &simEnv{
 		tb:            tb,
 		ctx:           ctx,
+		worker:        worker,
 		seedDir:       seedDir,
 		localRoot:     localRoot,
 		emptyRoot:     emptyRoot,
@@ -653,6 +736,8 @@ func newSimEnv(tb testing.TB, worker *simWorker) (*simEnv, error) {
 		suwAcctID:     suwAcctID,
 		ref:           newRefCatalogModel(),
 		nsfwPersisted: map[string]bool{},
+		rmaDirtyKeys:  map[string]bool{},
+		suwDirtyKeys:  map[string]bool{},
 	}
 	if err := env.prepareStmts(); err != nil {
 		env.close()
@@ -708,27 +793,23 @@ WHERE s.library_id=?`)
 	return err
 }
 
-func (e *simEnv) ensureRemoteStmts() error {
-	if e.stmtInsRemSeries != nil {
-		return nil
-	}
-	var err error
-	prep := func(dst **sql.Stmt, q string) bool {
-		if err != nil {
-			return false
+func (e *simEnv) ensureRemoteMgr(libID string) (*remotemount.Manager, error) {
+	if libID == simLibRMA && !e.rmaURLSynced {
+		if _, err := e.store.DB().ExecContext(e.ctx, `UPDATE remote_accounts SET base_url=? WHERE id=?`, e.worker.mockMA.URL(), e.rmaAcctID); err != nil {
+			return nil, err
 		}
-		*dst, err = e.store.DB().PrepareContext(e.ctx, q) //nolint:sqlclosecheck // closed in simEnv.close()
-		return err == nil
+		e.rmaURLSynced = true
 	}
-	prep(&e.stmtInsRemSeries, `
-INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,ingest_batch_at,latest_book_content_updated_at,sort_created_at,sort_modified_at,created_at,updated_at,seen_scan_id)
-VALUES(?,?,?,?,?,?,0,?,?,?,?,?,?,?,'remote-sync')`)
-	prep(&e.stmtUpdRemSeries, `UPDATE series SET name=?, relative_path=?, books_count=?, updated_at=? WHERE id=?`)
-	prep(&e.stmtInsRemBook, `
-INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_created_at,file_modified_at,number_sort,content_updated_at,sort_created_at,sort_modified_at,created_at,updated_at,seen_scan_id)
-VALUES(?,?,?,?,?,?,?,?,'','',?,?,?,?,?,?,?,?,'remote-sync')`)
-	prep(&e.stmtUpdRemBook, `UPDATE books SET series_id=?, parent_cid=?, name=?, size=?, file_modified_at=?, number_sort=?, updated_at=? WHERE id=?`)
-	return err
+	if libID == simLibSuw && !e.suwURLSynced {
+		if _, err := e.store.DB().ExecContext(e.ctx, `UPDATE remote_accounts SET base_url=? WHERE id=?`, e.worker.mockSuw.URL(), e.suwAcctID); err != nil {
+			return nil, err
+		}
+		e.suwURLSynced = true
+	}
+	if e.rmMgr == nil {
+		e.rmMgr = remotemount.New(e.store, nil, e.discardLogger, remotemount.WithAllowLoopbackForTest(true))
+	}
+	return e.rmMgr, nil
 }
 
 func (e *simEnv) close() {
@@ -736,11 +817,13 @@ func (e *simEnv) close() {
 		e.stmtCatalogRev, e.stmtOracle1Stats, e.stmtOracle1Books, e.stmtOracle1Series,
 		e.stmtOracle4Prog, e.stmtFKCheck, e.stmtRefSeriesLib, e.stmtRefBooksLib,
 		e.stmtUnionSeries, e.stmtUnionBooks, e.stmtFTSDirty, e.stmtFTSBooks,
-		e.stmtInsRemSeries, e.stmtUpdRemSeries, e.stmtInsRemBook, e.stmtUpdRemBook,
 	} {
 		if st != nil {
 			_ = st.Close()
 		}
+	}
+	if e.rmMgr != nil {
+		_ = e.rmMgr.Close()
 	}
 	if e.ingestCoord != nil {
 		e.ingestCoord.Close()
@@ -1199,8 +1282,7 @@ WHERE f.books_search_fts MATCH ?`); err != nil {
 }
 
 func runSimTrace(tb testing.TB, worker *simWorker, actions []simAction) error {
-	worker.unpackGuard.Reset()
-	worker.remoteTrap.ResetCounts()
+	worker.resetMocks()
 
 	env, err := newSimEnv(tb, worker)
 	if err != nil {
@@ -1395,7 +1477,7 @@ func runSimChildWorkerLoop(t *testing.T, stepsPerSeed int) {
 	rootTmp := simRootTempDir(t)
 	obsHub := newSimObserverHub()
 	defer obsHub.close()
-	w, err := newSimWorker(rootTmp, obsHub)
+	w, err := newSimWorker(t, rootTmp, obsHub)
 	if err != nil {
 		t.Fatalf("init sim worker: %v", err)
 	}
@@ -1449,14 +1531,14 @@ VALUES('admin','admin','sim-hash','admin',1,1,1,1,?,?),
 		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT OR IGNORE INTO gdrive_accounts(id,name,auth_mode,token_json,rate_per_second,created_at,updated_at)
-VALUES('gd_sim_acct','SimGDrive',?,?,10,?,?)`,
-			database.GDriveAuthModeTokenJSON, `{"access_token":"sim-tok","expiry":"2099-01-01T00:00:00Z"}`, now, now); err != nil {
+VALUES('gd_sim_acct','SimGDrive',?,?,1000,?,?)`,
+			database.GDriveAuthModeTokenJSON, `{"access_token":"mock-gd-access-token","token_type":"Bearer","refresh_token":"mock-ref","expiry":"2099-01-01T00:00:00Z"}`, now, now); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT OR IGNORE INTO remote_accounts(id,name,kind,base_url,auth_mode,secret,rate_per_second,created_at,updated_at)
-VALUES('rma_sim_acct','SimRemoteMA',?,'https://upstream-ma.example.invalid',?,'sim-api-key',10,?,?),
-      ('suw_sim_acct','SimSuwayomi',?,'http://upstream-suw.example.invalid:4567',?,'',10,?,?)`,
+VALUES('rma_sim_acct','SimRemoteMA',?,'http://127.0.0.1:1',?,'sim-api-key',1000,?,?),
+      ('suw_sim_acct','SimSuwayomi',?,'http://127.0.0.1:1',?,'',1000,?,?)`,
 			database.RemoteAccountKindMangaAlpha, database.RemoteAuthModeAPIKey, now, now,
 			database.RemoteAccountKindSuwayomi, database.RemoteAuthModeNone, now, now); err != nil {
 			return err
@@ -1476,11 +1558,11 @@ func runSimShardedPool(t *testing.T, exe string, numSeeds, stepsPerSeed, shards 
 	}
 	close(seedCh)
 
-	// Materialize one cleanly migrated + base-fixture-seeded template DB in parent so child
-	// worker processes skip redundant Open() migrations AND setup transactions per seed.
+	// Materialize one cleanly migrated + base-fixture-seeded template DB in parent directly
+	// via Open() so child worker processes skip redundant Open() migrations AND setup txns.
 	tmplDir := simRootTempDir(t)
 	tmplPath := filepath.Join(tmplDir, "shared-template.db")
-	tmplStore, err := database.OpenTestStore(t, tmplPath)
+	tmplStore, err := database.Open(tmplPath)
 	if err != nil {
 		t.Fatalf("prepare shared template DB: %v", err)
 	}
@@ -1491,11 +1573,12 @@ func runSimShardedPool(t *testing.T, exe string, numSeeds, stepsPerSeed, shards 
 	_, _ = tmplStore.DB().Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	_ = tmplStore.Close()
 
-	baseEnv := make([]string, 0, len(os.Environ())+8)
+	baseEnv := make([]string, 0, len(os.Environ())+9)
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "MA_SIM_CHILD_WORKER=") || strings.HasPrefix(kv, "GOMAXPROCS=") ||
 			strings.HasPrefix(kv, "MA_TEST_TEMPLATE_DB=") || strings.HasPrefix(kv, "MA_TEST_SYNC_OFF=") ||
-			strings.HasPrefix(kv, "MA_TEST_MANUAL_FTS=") || strings.HasPrefix(kv, "MA_SIM_PREBUILT_FIXTURES=") {
+			strings.HasPrefix(kv, "MA_TEST_MANUAL_FTS=") || strings.HasPrefix(kv, "MA_SIM_PREBUILT_FIXTURES=") ||
+			strings.HasPrefix(kv, "MA_SIM_WORK_ROOT=") {
 			continue
 		}
 		baseEnv = append(baseEnv, kv)
@@ -1507,6 +1590,7 @@ func runSimShardedPool(t *testing.T, exe string, numSeeds, stepsPerSeed, shards 
 		"MA_TEST_MANUAL_FTS=1",
 		fmt.Sprintf("MA_SIM_STEPS=%d", stepsPerSeed),
 		"MA_TEST_TEMPLATE_DB="+tmplPath,
+		"MA_SIM_WORK_ROOT="+tmplDir,
 		"GOMAXPROCS=1",
 	)
 
@@ -1606,6 +1690,14 @@ func runSimShardedPool(t *testing.T, exe string, numSeeds, stepsPerSeed, shards 
 
 func simRootTempDir(t *testing.T) string {
 	t.Helper()
+	// Child shard workers place their temp roots under parent's tmplDir so even a
+	// parent CommandContext SIGKILL leaves zero /dev/shm residue after parent t.Cleanup.
+	if parentRoot := strings.TrimSpace(os.Getenv("MA_SIM_WORK_ROOT")); parentRoot != "" {
+		if dir, err := os.MkdirTemp(parentRoot, "worker-*"); err == nil {
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			return dir
+		}
+	}
 	if st, err := os.Stat("/dev/shm"); err == nil && st.IsDir() {
 		if dir, err := os.MkdirTemp("/dev/shm", "fk115-sim-*"); err == nil {
 			t.Cleanup(func() { _ = os.RemoveAll(dir) })
@@ -1644,7 +1736,7 @@ func runSimSeedsInProcess(t *testing.T, seeds []uint64, stepsPerSeed, workerCoun
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			w, err := newSimWorker(rootTmp, obsHub)
+			w, err := newSimWorker(t, rootTmp, obsHub)
 			if err != nil {
 				failMu.Lock()
 				if firstFail == nil {
@@ -1678,7 +1770,7 @@ func runSimSeedsInProcess(t *testing.T, seeds []uint64, stepsPerSeed, workerCoun
 
 	if firstFail != nil {
 		if len(firstFail.actions) > 0 {
-			shrinkWorker, wErr := newSimWorker(rootTmp, obsHub)
+			shrinkWorker, wErr := newSimWorker(t, rootTmp, obsHub)
 			if wErr == nil {
 				defer shrinkWorker.close()
 				var lastErr error

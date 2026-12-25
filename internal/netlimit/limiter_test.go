@@ -62,6 +62,32 @@ func TestContextPriorityTagging(t *testing.T) {
 	if !IsLowPriority(WithLowPriority(nilCtx)) {
 		t.Fatal("WithLowPriority(nil) must return valid low-priority context")
 	}
+	hi := WithHighPriority(low)
+	if IsLowPriority(hi) {
+		t.Fatal("WithHighPriority must override inherited WithLowPriority")
+	}
+	if IsLowPriority(WithHighPriority(nilCtx)) {
+		t.Fatal("WithHighPriority(nil) must not be low priority")
+	}
+	prom, promote := WithPromotableLowPriority(bg)
+	if !IsLowPriority(prom) {
+		t.Fatal("WithPromotableLowPriority must start as low priority")
+	}
+	propCtx, propCancel := context.WithCancel(bg)
+	defer propCancel()
+	child, _ := PropagatePriority(propCtx, prom)
+	if !IsLowPriority(child) {
+		t.Fatal("PropagatePriority from low-priority parent must start low priority")
+	}
+	promote()
+	promote() // idempotent
+	if IsLowPriority(prom) || IsLowPriority(child) {
+		t.Fatal("promoting parent must upgrade both parent and propagated child to high priority")
+	}
+	hiChild, _ := PropagatePriority(WithLowPriority(bg), hi)
+	if IsLowPriority(hiChild) {
+		t.Fatal("PropagatePriority from high-priority src must yield high-priority dst")
+	}
 }
 
 func TestDualChannelLimiter_HighPreemptsAlreadyQueuedLow(t *testing.T) {
@@ -237,5 +263,116 @@ func TestDualChannelLimiter_ConcurrentCancelAndRaceStress(t *testing.T) {
 	}
 	if lim.HighWaiters() != 0 {
 		t.Fatalf("expected 0 remaining HighWaiters, got %d", lim.HighWaiters())
+	}
+}
+
+func TestDualChannelLimiter_DynamicPromoteMovesQueuedLowAheadOfEarlierLow(t *testing.T) {
+	// rps=12 (~83ms/token), burst=1 -> consume initial token immediately.
+	lim := NewDualChannelLimiter(12, 1)
+	if err := lim.WaitHigh(context.Background()); err != nil {
+		t.Fatalf("drain initial token: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var (
+		mu    sync.Mutex
+		order []string
+	)
+	record := func(tag string) {
+		mu.Lock()
+		order = append(order, tag)
+		mu.Unlock()
+	}
+
+	var wg sync.WaitGroup
+	// Enqueue low-A FIRST.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := lim.Wait(WithLowPriority(ctx)); err != nil {
+			t.Errorf("low-A Wait: %v", err)
+			return
+		}
+		record("low-A")
+	}()
+
+	waitLowQueueLen := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			lim.mu.Lock()
+			n := len(lim.lowQueue)
+			lim.mu.Unlock()
+			if n >= want {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for lowQueue len >= %d", want)
+	}
+	waitLowQueueLen(1)
+
+	// Enqueue promotable low-B SECOND (behind low-A in lowQueue).
+	promCtx, promoteB := WithPromotableLowPriority(ctx)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := lim.Wait(promCtx); err != nil {
+			t.Errorf("low-B Wait: %v", err)
+			return
+		}
+		record("promoted-B")
+	}()
+	waitLowQueueLen(2)
+
+	// Promote low-B while still queued -> must jump to highQueue and beat low-A.
+	promoteB()
+	if got := lim.HighWaiters(); got != 1 {
+		t.Fatalf("expected HighWaiters=1 immediately after promoteB, got %d", got)
+	}
+
+	wg.Wait()
+	if len(order) != 2 || order[0] != "promoted-B" || order[1] != "low-A" {
+		t.Fatalf("expected promoted-B to leapfrog earlier low-A, got order=%v", order)
+	}
+	if lim.HighWaiters() != 0 {
+		t.Fatalf("expected HighWaiters=0 after completion, got %d", lim.HighWaiters())
+	}
+}
+
+func TestDualChannelLimiter_ConcurrentPromoteAndCancelRaceStress(t *testing.T) {
+	lim := NewDualChannelLimiter(120, 1)
+	if err := lim.WaitHigh(context.Background()); err != nil {
+		t.Fatalf("drain token: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := range 60 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			base, cancel := context.WithTimeout(context.Background(), time.Duration(3+(idx%7))*time.Millisecond)
+			defer cancel()
+			pCtx, promote := WithPromotableLowPriority(base)
+			go func() {
+				time.Sleep(time.Duration(idx%5) * time.Millisecond)
+				promote()
+			}()
+			_ = lim.Wait(pCtx)
+		}(i)
+	}
+	wg.Wait()
+
+	if lim.HighWaiters() != 0 {
+		t.Fatalf("expected HighWaiters=0 after concurrent promote/cancel stress, got %d", lim.HighWaiters())
+	}
+	lim.mu.Lock()
+	queued := len(lim.highQueue) + len(lim.lowQueue)
+	hasTimer := lim.refillTimer != nil
+	lim.mu.Unlock()
+	if queued != 0 || hasTimer {
+		t.Fatalf("expected clean idle limiter after stress, queued=%d hasTimer=%v", queued, hasTimer)
 	}
 }

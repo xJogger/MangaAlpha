@@ -21,21 +21,127 @@ const (
 
 type priorityKey struct{}
 
+type priorityMode uint8
+
+const (
+	priorityModeHigh priorityMode = 1
+	priorityModeLow  priorityMode = 2
+)
+
+type priorityState struct {
+	promoted atomic.Bool
+	mu       sync.Mutex
+	nextID   uint64
+	hooks    map[uint64]func()
+}
+
+func (s *priorityState) promote() {
+	if s == nil || !s.promoted.CompareAndSwap(false, true) {
+		return
+	}
+	s.mu.Lock()
+	hooks := s.hooks
+	s.hooks = nil
+	s.mu.Unlock()
+	for _, fn := range hooks {
+		fn()
+	}
+}
+
+func (s *priorityState) register(fn func()) (unregister func(), alreadyPromoted bool) {
+	if s == nil || fn == nil {
+		return nil, false
+	}
+	if s.promoted.Load() {
+		return nil, true
+	}
+	s.mu.Lock()
+	if s.promoted.Load() {
+		s.mu.Unlock()
+		return nil, true
+	}
+	if s.hooks == nil {
+		s.hooks = make(map[uint64]func(), 1)
+	}
+	s.nextID++
+	id := s.nextID
+	s.hooks[id] = fn
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		delete(s.hooks, id)
+		s.mu.Unlock()
+	}, false
+}
+
+// WithHighPriority explicitly tags ctx as high-priority, overriding any inherited
+// low-priority tag on parent contexts.
+func WithHighPriority(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, priorityKey{}, priorityModeHigh)
+}
+
 // WithLowPriority tags ctx so DualChannelLimiter.Wait routes through the low-priority channel.
 func WithLowPriority(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, priorityKey{}, true)
+	return context.WithValue(ctx, priorityKey{}, priorityModeLow)
 }
 
-// IsLowPriority reports whether ctx is tagged for background/low-priority pacing.
+// WithPromotableLowPriority tags ctx as low-priority and returns an idempotent promote
+// function that atomically upgrades this context—and any waiter already queued in
+// DualChannelLimiter.lowQueue—into the high-priority channel.
+func WithPromotableLowPriority(ctx context.Context) (context.Context, func()) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	st := &priorityState{}
+	return context.WithValue(ctx, priorityKey{}, st), st.promote
+}
+
+// PropagatePriority copies priority semantics (including dynamic promotion) from src onto dst.
+// When src is low-priority, dst becomes promotable low-priority and promoting either src or the
+// returned promote callback upgrades dst. When src is high-priority, dst is tagged WithHighPriority.
+func PropagatePriority(dst, src context.Context) (context.Context, func()) {
+	if dst == nil {
+		dst = context.Background()
+	}
+	if !IsLowPriority(src) {
+		return WithHighPriority(dst), func() {}
+	}
+	out, promote := WithPromotableLowPriority(dst)
+	if parent, ok := src.Value(priorityKey{}).(*priorityState); ok && parent != nil {
+		unreg, already := parent.register(promote)
+		if already {
+			promote()
+		} else if unreg != nil && dst.Done() != nil {
+			context.AfterFunc(dst, unreg)
+		}
+	}
+	return out, promote
+}
+
+// IsLowPriority reports whether ctx is currently tagged for background/low-priority pacing.
 func IsLowPriority(ctx context.Context) bool {
-	return ctx != nil && ctx.Value(priorityKey{}) == true
+	if ctx == nil {
+		return false
+	}
+	switch v := ctx.Value(priorityKey{}).(type) {
+	case priorityMode:
+		return v == priorityModeLow
+	case *priorityState:
+		return v != nil && !v.promoted.Load()
+	default:
+		return false
+	}
 }
 
 type tokenWaiter struct {
-	ch chan struct{}
+	ch   chan struct{}
+	high bool // guarded by DualChannelLimiter.mu
 }
 
 // DualChannelLimiter implements a strict two-priority token bucket using only the
@@ -94,26 +200,42 @@ func (l *DualChannelLimiter) HighWaiters() int32 {
 	return l.highWaiters.Load()
 }
 
-// Wait acquires a token using WaitLow when ctx carries WithLowPriority, otherwise WaitHigh.
+// Wait acquires a token using WaitLow when ctx carries a low-priority tag (supporting
+// dynamic in-flight promotion for WithPromotableLowPriority), otherwise WaitHigh.
 func (l *DualChannelLimiter) Wait(ctx context.Context) error {
-	if IsLowPriority(ctx) {
-		return l.WaitLow(ctx)
+	if ctx != nil {
+		switch v := ctx.Value(priorityKey{}).(type) {
+		case priorityMode:
+			if v == priorityModeLow {
+				return l.waitPriority(ctx, false, nil)
+			}
+		case *priorityState:
+			if v != nil && !v.promoted.Load() {
+				return l.waitPriority(ctx, false, v)
+			}
+		}
 	}
-	return l.WaitHigh(ctx)
+	return l.waitPriority(ctx, true, nil)
 }
 
 // WaitHigh acquires a token on the interactive high-priority channel.
 func (l *DualChannelLimiter) WaitHigh(ctx context.Context) error {
-	return l.waitPriority(ctx, true)
+	return l.waitPriority(ctx, true, nil)
 }
 
 // WaitLow acquires a token on the background low-priority channel, yielding to all
 // queued high-priority callers.
 func (l *DualChannelLimiter) WaitLow(ctx context.Context) error {
-	return l.waitPriority(ctx, false)
+	var state *priorityState
+	if ctx != nil {
+		if st, ok := ctx.Value(priorityKey{}).(*priorityState); ok {
+			state = st
+		}
+	}
+	return l.waitPriority(ctx, false, state)
 }
 
-func (l *DualChannelLimiter) waitPriority(ctx context.Context, high bool) error {
+func (l *DualChannelLimiter) waitPriority(ctx context.Context, high bool, state *priorityState) error {
 	if l == nil {
 		return nil
 	}
@@ -122,6 +244,10 @@ func (l *DualChannelLimiter) waitPriority(ctx context.Context, high bool) error 
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !high && state != nil && state.promoted.Load() {
+		high = true
+		state = nil
 	}
 
 	now := time.Now()
@@ -142,7 +268,7 @@ func (l *DualChannelLimiter) waitPriority(ctx context.Context, high bool) error 
 		}
 	}
 
-	w := &tokenWaiter{ch: make(chan struct{})}
+	w := &tokenWaiter{ch: make(chan struct{}), high: high}
 	if high {
 		l.highQueue = append(l.highQueue, w)
 		l.highWaiters.Add(1)
@@ -151,6 +277,15 @@ func (l *DualChannelLimiter) waitPriority(ctx context.Context, high bool) error 
 	}
 	l.dispatchLocked(now)
 	l.mu.Unlock()
+
+	if !high && state != nil {
+		unreg, already := state.register(func() { l.promoteWaiter(w) })
+		if already {
+			l.promoteWaiter(w)
+		} else if unreg != nil {
+			defer unreg()
+		}
+	}
 
 	select {
 	case <-w.ch:
@@ -166,7 +301,8 @@ func (l *DualChannelLimiter) waitPriority(ctx context.Context, high bool) error 
 			l.mu.Unlock()
 			return ctx.Err()
 		default:
-			if l.removeWaiterLocked(w, high) && high {
+			isHigh := w.high
+			if l.removeWaiterLocked(w, isHigh) && isHigh {
 				l.highWaiters.Add(-1)
 			}
 			l.dispatchLocked(time.Now())
@@ -174,6 +310,32 @@ func (l *DualChannelLimiter) waitPriority(ctx context.Context, high bool) error 
 			return ctx.Err()
 		}
 	}
+}
+
+// promoteWaiter atomically moves a still-queued waiter from lowQueue to highQueue
+// and re-runs dispatchLocked so foreground callers joining a low-priority flight
+// are never stuck behind background traffic.
+func (l *DualChannelLimiter) promoteWaiter(w *tokenWaiter) {
+	if l == nil || w == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	select {
+	case <-w.ch:
+		return
+	default:
+	}
+	if w.high {
+		return
+	}
+	if !l.removeWaiterLocked(w, false) {
+		return
+	}
+	w.high = true
+	l.highQueue = append(l.highQueue, w)
+	l.highWaiters.Add(1)
+	l.dispatchLocked(time.Now())
 }
 
 func (l *DualChannelLimiter) refillLocked(now time.Time) {

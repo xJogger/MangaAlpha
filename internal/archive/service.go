@@ -22,7 +22,6 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/netlimit"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -70,7 +69,8 @@ type Service struct {
 	volumePrefetch *VolumeIndexPrefetcher
 	loadTracker    *LoadTracker
 	comicInfo      *comicInfoCache
-	indexFlights   singleflight.Group
+	lifecycle      *serviceLifecycle
+	indexFlights   sharedFlightGroup
 	virtualMediaMu sync.RWMutex
 	virtualMedia   VirtualMediaProvider
 }
@@ -100,15 +100,16 @@ func NewServiceWithWebDAV(
 		zip:         NewZIPServiceWithWebDAV(store, client, webdavManager, cacheManager, logger),
 		rar:         NewRARServiceWithWebDAV(store, client, webdavManager, cacheManager, logger),
 		loadTracker: newLoadTracker(),
+		lifecycle:   newServiceLifecycle(),
 	}
 	service.pdf = &pdfService{
-		store: store, cache: cacheManager, renderer: newPDFRenderer(),
+		store: store, cache: cacheManager, renderer: newPDFRenderer(), lifecycle: service.lifecycle,
 		open: func(ctx context.Context, book database.Book) (ReaderAtCloser, int64, error) {
 			return openPDFBook(ctx, book, store, client, webdavManager, service.gdrive, cacheManager, logger)
 		},
 	}
 	service.epub = &epubService{
-		store: store, cache: cacheManager, logger: logger,
+		store: store, cache: cacheManager, logger: logger, lifecycle: service.lifecycle,
 		open: func(ctx context.Context, book database.Book) (ReaderAtCloser, int64, error) {
 			blockSize := store.Int64Setting(ctx, "range_block_size", 1<<20)
 			return openBookReaderAtWithSize(ctx, book, store, client, webdavManager, service.gdrive, cacheManager, logger, blockSize)
@@ -273,7 +274,7 @@ func (s *Service) ReadEPUBCover(ctx context.Context, book database.Book) ([]byte
 	if !IsEPUB(book.Name) {
 		return nil, ErrUnsupportedArchive
 	}
-	ctx = WithPhysicalArchiveOnly(withLogicalBookContext(ctx, book))
+	ctx = withServiceLifecycle(WithPhysicalArchiveOnly(withLogicalBookContext(ctx, book)), s.lifecycle)
 	candidates, _, err := s.resolveCandidates(ctx, book)
 	if err != nil {
 		return nil, err
@@ -295,7 +296,7 @@ func (s *Service) ReadEPUBCover(ctx context.Context, book database.Book) ([]byte
 // OpenBookStream opens the underlying archive file as an io.ReadSeeker suitable for
 // http.ServeContent (supporting HEAD and HTTP Range / 206 Partial Content across all providers).
 func (s *Service) OpenBookStream(ctx context.Context, book database.Book) (io.ReadSeeker, int64, time.Time, io.Closer, error) {
-	ctx = WithPhysicalArchiveOnly(ctx)
+	ctx = withServiceLifecycle(WithPhysicalArchiveOnly(ctx), s.lifecycle)
 	candidates, _, err := s.resolveCandidates(ctx, book)
 	if err != nil {
 		return nil, 0, time.Time{}, nil, err
@@ -446,25 +447,21 @@ func (s *Service) listPagesDirect(ctx context.Context, book database.Book) ([]Pa
 		hint     comicInfoHint
 		takeHint sync.Once
 	}
-	flight := s.indexFlights.DoChan(key, func() (any, error) {
-		buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-		defer cancel()
+	val, err := s.indexFlights.do(ctx, s.lifecycle, 2*time.Minute, key, func(buildCtx context.Context) (any, error) {
 		var hint comicInfoHint
 		buildCtx = context.WithValue(buildCtx, comicInfoHintKey{}, &hint)
 		buildCtx = context.WithValue(buildCtx, sharedIndexKey{}, true)
 		pages, err := s.buildPageIndex(buildCtx, book)
 		return &indexResult{pages: pages, hint: hint}, err
 	})
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case result := <-flight:
-		index := result.Val.(*indexResult)
-		if hint, ok := ctx.Value(comicInfoHintKey{}).(*comicInfoHint); ok {
-			index.takeHint.Do(func() { *hint = index.hint })
-		}
-		return index.pages, sharedIndexError(ctx, result.Err)
+	if val == nil {
+		return nil, sharedIndexError(ctx, err)
 	}
+	index := val.(*indexResult)
+	if hint, ok := ctx.Value(comicInfoHintKey{}).(*comicInfoHint); ok {
+		index.takeHint.Do(func() { *hint = index.hint })
+	}
+	return index.pages, sharedIndexError(ctx, err)
 }
 
 func (s *Service) buildPageIndex(ctx context.Context, book database.Book) ([]PageEntry, error) {
@@ -628,7 +625,7 @@ func (s *Service) LoadStatus(bookID string, pageNumber int) LoadProgress {
 }
 
 func (s *Service) ListPages(ctx context.Context, book database.Book) ([]PageEntry, error) {
-	ctx = withLogicalBookContext(ctx, book)
+	ctx = withServiceLifecycle(withLogicalBookContext(ctx, book), s.lifecycle)
 	candidates, isUnion, err := s.resolveCandidates(ctx, book)
 	if err != nil {
 		return nil, err
@@ -640,10 +637,17 @@ func (s *Service) ListPages(ctx context.Context, book database.Book) ([]PageEntr
 		started := time.Now()
 		var hint comicInfoHint
 		pages, err := s.listPagesDirect(withComicInfoHint(ctx, &hint), cand)
-		s.queueComicInfo(ctx, cand, book, hint, err)
+		cand = s.refreshCalibratedBook(ctx, cand)
+		logicalBook := book
+		if !isUnion && cand.ID == book.ID {
+			logicalBook = cand
+		} else if isUnion {
+			logicalBook = s.syncCalibratedUnionBookSize(ctx, book, cand)
+		}
+		s.queueComicInfo(ctx, cand, logicalBook, hint, err)
 		if err == nil {
 			if isUnion {
-				book = s.syncCalibratedUnionBookSize(ctx, book, cand)
+				book = logicalBook
 				s.syncUnionIndexSummary(ctx, book, effectiveEPUBMode(cand, book), len(pages), time.Since(started))
 			}
 			return pages, nil
@@ -675,7 +679,7 @@ func (s *Service) VerifyAndBindBookPassword(ctx context.Context, book database.B
 	if password == "" {
 		return 0, ErrArchivePasswordRequired
 	}
-	verifyCtx := WithPhysicalArchiveOnly(WithExplicitArchivePassword(withLogicalBookContext(ctx, book), password))
+	verifyCtx := withServiceLifecycle(WithPhysicalArchiveOnly(WithExplicitArchivePassword(withLogicalBookContext(ctx, book), password)), s.lifecycle)
 	candidates, isUnion, err := s.resolveCandidates(ctx, book)
 	if err != nil {
 		return 0, err
@@ -720,7 +724,7 @@ func (s *Service) ReadPage(
 }
 
 func (s *Service) readPage(ctx context.Context, book database.Book, pageNumber int, prefetch bool) (PageData, error) {
-	ctx = withLogicalBookContext(ctx, book)
+	ctx = withServiceLifecycle(withLogicalBookContext(ctx, book), s.lifecycle)
 	candidates, isUnion, err := s.resolveCandidates(ctx, book)
 	if err != nil {
 		return PageData{}, err
@@ -741,10 +745,17 @@ func (s *Service) readPage(ctx context.Context, book database.Book, pageNumber i
 		started := time.Now()
 		var hint comicInfoHint
 		page, err := s.readPageDirect(withComicInfoHint(ctx, &hint), cand, pageNumber)
-		s.queueComicInfo(ctx, cand, book, hint, err)
+		cand = s.refreshCalibratedBook(ctx, cand)
+		logicalBook := book
+		if !isUnion && cand.ID == book.ID {
+			logicalBook = cand
+		} else if isUnion {
+			logicalBook = s.syncCalibratedUnionBookSize(ctx, book, cand)
+		}
+		s.queueComicInfo(ctx, cand, logicalBook, hint, err)
 		if err == nil {
 			if isUnion && page.TotalPages > 0 {
-				book = s.syncCalibratedUnionBookSize(ctx, book, cand)
+				book = logicalBook
 				if ok, _ := s.store.HasArchiveIndexVersion(ctx, book.ID, BookVersion(book)); !ok {
 					s.syncUnionIndexSummary(ctx, book, effectiveEPUBMode(cand, book), page.TotalPages, time.Since(started))
 				}
@@ -779,15 +790,17 @@ func (s *Service) PrefetchNextVolumeIndex(
 }
 
 func (s *Service) Close() {
+	s.lifecycle.cancelOnly()
 	s.pagePrefetch.close()
-	if s.pdf != nil {
-		s.pdf.renderer.close()
-	}
 	s.volumePrefetch.Close()
 	if s.comicInfo != nil {
 		s.comicInfo.cancel()
 		<-s.comicInfo.done
 	}
+	if s.pdf != nil {
+		s.pdf.renderer.close()
+	}
+	s.lifecycle.wait()
 }
 
 func MediaType(name string) string {

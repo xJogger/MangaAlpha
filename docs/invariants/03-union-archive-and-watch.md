@@ -20,9 +20,11 @@
 - **守卫单测**：`internal/database/union_test.go`、`internal/database/epub_test.go`。
 
 ### 4.3 联合库进度合并以较新 `updated_at` 为准且受重置墓碑原子约束
-- **契约红线**：联合书与物理副本双向合并进度（`internal/database/union.go` `inheritUnionProgressTx`/`inheritUnionProgressChunked`）以较新 `updated_at` 获胜；除分块读过滤外，`writeUnionReadProgressTx`/`writeUnionPageProgressTx` 写入事务内必以 `WHERE NOT EXISTS` 原子校验 `book_read_progress_tombstones`，防并发重置后的旧进度复活。
-- **易踩坑与破坏面**：盲取最大页码、`INSERT OR IGNORE` 忽略时间戳或省略写入期原子墓碑守卫，会令重置未读或跨设备回退后的旧进度覆写复活。
-- **守卫单测**：`internal/database/union_test.go`。
+- **契约红线**：
+  - 联合书与物理副本双向合并进度（`internal/database/union_progress_zip.go` `inheritUnionProgressTx`/`inheritUnionProgressChunked` 及 `internal/database/union_scoped.go` `inheritUnionProgressScopedTx`）以较新 `updated_at` 获胜；除分块读过滤外，`writeUnionReadProgressTx`/`writeUnionPageProgressTx` 写入事务内必以 `WHERE NOT EXISTS` 原子校验 `book_read_progress_tombstones`，防并发重置后的旧进度复活。
+  - **物理源墓碑优先继承与清理顺序红线**：全量、分块与局部联合刷新均须先执行 `queryUnionReadProgressTombstonesToInherit`/`queryScopedUnionReadProgressTombstones` 与 `writeUnionProgressTombstonesTx`，将物理源 `book_read_progress_tombstones` 继承至联合层并清除 `updated_at <= deleted_at` 的陈旧联合进度（原子拒绝覆写更晚的并发联合进度），再落盘进度合并；`internal/archive/comicinfo_cache.go` 同步物理/联合卷元数据与状态时须校验校准后的 `BookVersion`。
+- **易踩坑与破坏面**：盲取最大页码、`INSERT OR IGNORE` 忽略时间戳、漏先继承物理源墓碑清除陈旧联合进度或省略写入期原子墓碑守卫，会令重置未读或跨设备回退后的旧进度覆写复活。
+- **守卫单测**：`internal/database/union_test.go`、`internal/database/stateful_catalog_sim_test.go`、`internal/archive/prefetch_and_range_budget_gate_test.go`。
 
 ### 4.4 联合库解绑/停用/删除写回物理源、`imported_file` 封面保护与收藏夹/阅读列表隐身隔离
 - **契约红线**：

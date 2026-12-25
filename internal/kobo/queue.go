@@ -40,15 +40,16 @@ type QueueStatus struct {
 }
 
 type conversionTask struct {
-	job       Job
-	element   *list.Element
-	done      chan struct{}
-	urgent    chan struct{}
-	promoted  bool                             // guarded by Queue.mu
-	explicit  bool                             // guarded by Queue.mu, monotonic false -> true
-	onResults []func(err error, explicit bool) // guarded by Queue.mu
-	path      string
-	err       error
+	job             Job
+	element         *list.Element
+	done            chan struct{}
+	urgent          chan struct{}
+	promoted        bool                             // guarded by Queue.mu
+	explicit        bool                             // guarded by Queue.mu, monotonic false -> true
+	promotePriority func()                           // guarded by Queue.mu; upgrades in-flight runCtx priority
+	onResults       []func(err error, explicit bool) // guarded by Queue.mu
+	path            string
+	err             error
 }
 
 type Queue struct {
@@ -118,6 +119,12 @@ func (q *Queue) EnsureNow(ctx context.Context, job Job) (string, error) {
 }
 
 func (q *Queue) submit(job Job, urgent bool) (*conversionTask, string, error) {
+	var promoteFn func()
+	defer func() {
+		if promoteFn != nil {
+			promoteFn()
+		}
+	}()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.ctx.Err() != nil {
@@ -131,7 +138,7 @@ func (q *Queue) submit(job Job, urgent bool) (*conversionTask, string, error) {
 			task.onResults = append(task.onResults, job.OnResult)
 		}
 		if urgent {
-			task.promote()
+			promoteFn = task.promote()
 			if task.element != nil {
 				if job.Convert != nil {
 					task.job = job
@@ -159,7 +166,7 @@ func (q *Queue) submit(job Job, urgent bool) (*conversionTask, string, error) {
 		task.onResults = append(task.onResults, job.OnResult)
 	}
 	if urgent {
-		task.promote()
+		promoteFn = task.promote()
 		task.element = q.pending.PushFront(task)
 	} else {
 		task.element = q.pending.PushBack(task)
@@ -232,13 +239,13 @@ func (q *Queue) run() {
 		task.element, q.active = nil, task
 		key := task.job.Key
 		convert := task.job.Convert
-		explicit := task.explicit
-		promoted := task.promoted
-		q.mu.Unlock()
 		runCtx := q.ctx
-		if !explicit && !promoted {
-			runCtx = netlimit.WithLowPriority(runCtx)
+		if !task.explicit && !task.promoted {
+			var promoteFn func()
+			runCtx, promoteFn = netlimit.WithPromotableLowPriority(runCtx)
+			task.promotePriority = promoteFn
 		}
+		q.mu.Unlock()
 		path, err := q.cache.Write(runCtx, key, func(out io.Writer) error {
 			return convert(runCtx, out, func(ctx context.Context) error {
 				return q.waitPage(ctx, task)
@@ -248,8 +255,9 @@ func (q *Queue) run() {
 		// coalesce onto this completed task, while keeping q.active set until callbacks
 		// finish so Status() / <-task.done observe post-callback state consistently.
 		q.mu.Lock()
+		task.promotePriority = nil
 		delete(q.tasks, key)
-		explicit = task.explicit
+		explicit := task.explicit
 		callbacks := task.onResults
 		task.onResults = nil
 		q.mu.Unlock()
@@ -268,11 +276,14 @@ func (q *Queue) run() {
 	}
 }
 
-func (t *conversionTask) promote() {
+func (t *conversionTask) promote() func() {
 	if !t.promoted {
 		t.promoted = true
 		close(t.urgent)
 	}
+	fn := t.promotePriority
+	t.promotePriority = nil
+	return fn
 }
 
 func (q *Queue) waitPage(ctx context.Context, task *conversionTask) error {

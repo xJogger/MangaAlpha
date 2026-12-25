@@ -11,7 +11,6 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
-	"golang.org/x/sync/singleflight"
 )
 
 func recordPDFDiagnosticError(ctx context.Context, bookID, stage, action string, pageNumber int, started time.Time, err error) {
@@ -44,7 +43,8 @@ type pdfService struct {
 	cache        *cache.Manager
 	open         func(context.Context, database.Book) (ReaderAtCloser, int64, error)
 	renderer     *pdfRenderer
-	indexFlights singleflight.Group
+	lifecycle    *serviceLifecycle
+	indexFlights sharedFlightGroup
 }
 
 func newPDFPageEntry(number int) PageEntry {
@@ -87,9 +87,7 @@ func (s *pdfService) index(ctx context.Context, book database.Book) (pdfIndex, e
 		return pdfIndex{pages: pages, size: book.Size}, err
 	}
 	flightKey := fmt.Sprintf("%q:%q", book.ID, bookVersion(book))
-	flight := s.indexFlights.DoChan(flightKey, func() (any, error) {
-		buildCtx, timeout := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-		defer timeout()
+	val, err := s.indexFlights.do(ctx, s.lifecycle, 2*time.Minute, flightKey, func(buildCtx context.Context) (any, error) {
 		ctx, cancel := s.readContext(buildCtx)
 		defer cancel()
 		if pages, ok, err := s.cachedIndex(ctx, book); err != nil || ok {
@@ -104,15 +102,13 @@ func (s *pdfService) index(ctx context.Context, book database.Book) (pdfIndex, e
 		defer source.Close()
 		return s.buildAndStore(context.WithValue(ctx, sharedIndexKey{}, true), book, source, size)
 	})
-	select {
-	case <-ctx.Done():
-		return pdfIndex{}, ctx.Err()
-	case result := <-flight:
-		if err := sharedIndexError(ctx, result.Err); err != nil {
-			return pdfIndex{}, err
-		}
-		return result.Val.(pdfIndex), nil
+	if err := sharedIndexError(ctx, err); err != nil {
+		return pdfIndex{}, err
 	}
+	if val == nil {
+		return pdfIndex{}, context.Canceled
+	}
+	return val.(pdfIndex), nil
 }
 
 func (s *pdfService) readContext(ctx context.Context) (context.Context, context.CancelFunc) {

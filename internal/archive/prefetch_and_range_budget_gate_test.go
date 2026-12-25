@@ -15,7 +15,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,8 +26,22 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/cryptwrap"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
+
+func archiveRaceDetectorEnabled() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, s := range info.Settings {
+		if s.Key == "-race" && s.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
 
 func makeBudgetGatePNG(t *testing.T, w, h int, c color.RGBA) []byte {
 	t.Helper()
@@ -589,8 +605,12 @@ VALUES('b_jump','s_jump','lib_jump','S/vol.cbz','c_jump','vol.cbz',?,'',1,?,?,'s
 	t.Logf("burst=1 jump preemption: cancelElapsed=%v arrivalOrder=%v pageReqs(3..5)=[%d,%d,%d]",
 		cancelElapsed, orderCopy, reqsCopy[3], reqsCopy[4], reqsCopy[5])
 
-	if cancelElapsed >= 20*time.Millisecond {
-		t.Fatalf("stale page 2 prefetch cancel took %v, want < 20ms", cancelElapsed)
+	cancelLimit := 20 * time.Millisecond
+	if archiveRaceDetectorEnabled() {
+		cancelLimit = 100 * time.Millisecond
+	}
+	if cancelElapsed >= cancelLimit {
+		t.Fatalf("stale page 2 prefetch cancel took %v, want < %v (race=%v)", cancelElapsed, cancelLimit, archiveRaceDetectorEnabled())
 	}
 	for _, p := range []int{3, 4, 5} {
 		if reqsCopy[p] != 0 {
@@ -664,4 +684,253 @@ VALUES('b_jump','s_jump','lib_jump','S/vol.cbz','c_jump','vol.cbz',?,'',1,?,?,'s
 			}
 		}
 	})
+}
+
+// TestColdZeroSizeCBZFirstReadPersistsComicInfo is a regression gate verifying that
+// when a cold archive initially stored with Size=0 (e.g. virtual/crypt mount before calibration)
+// is first read via ReadPage or ListPages, queueComicInfo receives the post-calibration book
+// rather than the stale Size=0 candidate so ComicInfo.xml persists instead of failing version check.
+func TestColdZeroSizeCBZFirstReadPersistsComicInfo(t *testing.T) {
+	ctx := context.Background()
+	png1 := makeBudgetGatePNG(t, 16, 16, color.RGBA{R: 180, G: 90, B: 40, A: 255})
+	comicXML := []byte(`<ComicInfo><Title>Calibrated Cold Title</Title><Summary>Persisted after size calibration</Summary></ComicInfo>`)
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, ent := range []struct {
+		name string
+		data []byte
+	}{
+		{"001.png", png1},
+		{"ComicInfo.xml", comicXML},
+	} {
+		w, err := zw.Create(ent.name)
+		if err != nil {
+			t.Fatalf("zip.Create(%s): %v", ent.name, err)
+		}
+		if _, err := w.Write(ent.data); err != nil {
+			t.Fatalf("zip.Write(%s): %v", ent.name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip.Close: %v", err)
+	}
+	cbzBytes := buf.Bytes()
+
+	dir := t.TempDir()
+	libRoot := filepath.Join(dir, "comics")
+	if err := os.MkdirAll(filepath.Join(libRoot, "ColdSeries"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(libRoot, "ColdSeries", "Vol01.cbz"), cbzBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "cold_ci.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	cm, err := cache.New(store, filepath.Join(dir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cm.Close() })
+
+	svc := NewService(store, nil, cm, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	t.Cleanup(svc.Close)
+	svc.SetComicInfoParser(func(r io.Reader) (database.BookScrapedMetadata, database.SeriesComicInfoBackfill, error) {
+		raw, rErr := io.ReadAll(r)
+		if rErr != nil {
+			return database.BookScrapedMetadata{}, database.SeriesComicInfoBackfill{}, rErr
+		}
+		if !bytes.Contains(raw, []byte("Calibrated Cold Title")) {
+			return database.BookScrapedMetadata{}, database.SeriesComicInfoBackfill{}, fmt.Errorf("unexpected xml: %s", string(raw))
+		}
+		return database.BookScrapedMetadata{
+			Title:   "Calibrated Cold Title",
+			Summary: "Persisted after size calibration",
+		}, database.SeriesComicInfoBackfill{}, nil
+	})
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib_cold_ci", Name: "ColdCILib", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + libRoot, RootPath: libRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s_cold_ci','lib_cold_ci','ColdSeries','ColdSeries','ColdCILib/ColdSeries',1,?,?,'scan')`, nowStr, nowStr); err != nil {
+		t.Fatal(err)
+	}
+	// Seed book with Size=0 & need_size_calibration=1 to trigger first-read calibration.
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,raw_size,need_size_calibration,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b_cold_ci','s_cold_ci','lib_cold_ci','ColdSeries/Vol01.cbz','ColdSeries','Vol01.cbz',0,0,1,'',1,?,?,'scan')`, nowStr, nowStr); err != nil {
+		t.Fatal(err)
+	}
+
+	book, err := store.BookByID(ctx, "b_cold_ci")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if book.Size != 0 {
+		t.Fatalf("expected initial book size 0, got %d", book.Size)
+	}
+
+	// First ReadPage (WITHOUT WithoutComicInfoCaching) calibrates size and queues async ComicInfo extraction.
+	p1, err := svc.ReadPage(ctx, book, 1)
+	if err != nil || !bytes.Equal(p1.Data, png1) {
+		t.Fatalf("first ReadPage on cold size=0 CBZ: err=%v len=%d", err, len(p1.Data))
+	}
+
+	// Wait for background ComicInfo extraction to persist parsed metadata.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		meta, ok, mErr := store.BookMetadataByID(ctx, "b_cold_ci")
+		if mErr == nil && ok && meta.ComicInfoStatus == ComicInfoParsed && meta.Title == "Calibrated Cold Title" {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	meta, ok, mErr := store.BookMetadataByID(ctx, "b_cold_ci")
+	t.Fatalf("cold size=0 CBZ ComicInfo was not persisted (dropped by stale version?): ok=%v err=%v status=%q title=%q",
+		ok, mErr, meta.ComicInfoStatus, meta.Title)
+}
+
+func TestArchiveSharedFlightForegroundPromotesLowPriority(t *testing.T) {
+	ctx := context.Background()
+	cbz, _ := buildBlockAlignedCBZ(t, 3, 16384)
+
+	var (
+		mu      sync.Mutex
+		arrived []string
+	)
+	record := func(path string) {
+		mu.Lock()
+		arrived = append(arrived, path)
+		mu.Unlock()
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "blocker.cbz") {
+			record("blocker")
+		} else if strings.Contains(r.URL.Path, "target.cbz") {
+			record("target")
+		}
+		start, end, ok := parseRangeHeader(r.Header.Get("Range"), int64(len(cbz)))
+		if !ok {
+			http.Error(w, "range required", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(cbz)))
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(cbz[start : end+1])
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "arch_promote.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.SetSetting(ctx, "range_block_size", strconv.Itoa(len(cbz))); err != nil {
+		t.Fatal(err)
+	}
+
+	cm, err := cache.New(store, filepath.Join(dir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cm.Close() })
+
+	wdMgr := webdav.NewManager()
+	t.Cleanup(wdMgr.Close)
+	svc := NewServiceWithWebDAV(store, nil, wdMgr, cm, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	t.Cleanup(svc.Close)
+
+	// burst=1, rps=4 (250ms/token).
+	if _, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{
+			ID: "wd_prom", Name: "WDProm", BaseURL: srv.URL, RatePerSecond: 1.8, // int(1.8)==1 => burst=1
+		},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib_prom", Name: "PromLib", ProviderType: database.ProviderWebDAV,
+		WebDAVAccountID: "wd_prom", RootCID: "webdav:wd_prom:/", RootPath: "/", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s_prom','lib_prom','c_prom','S','PromLib/S',3,?,?,'scan')`, nowStr, nowStr); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []struct{ id, file string }{
+		{"b_drain", "S/drain.cbz"},
+		{"b_blocker", "S/blocker.cbz"},
+		{"b_target", "S/target.cbz"},
+	} {
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,'s_prom','lib_prom',?,'c_prom',?,?,'',1,?,?,'scan')`,
+			b.id, b.file, filepath.Base(b.file), len(cbz), nowStr, nowStr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	drainBook, _ := store.BookByID(ctx, "b_drain")
+	blockerBook, _ := store.BookByID(ctx, "b_blocker")
+	targetBook, _ := store.BookByID(ctx, "b_target")
+
+	// Consume the single burst=1 token with drainBook.
+	if _, err := svc.ListPages(WithoutComicInfoCaching(ctx), drainBook); err != nil {
+		t.Fatalf("drain ListPages: %v", err)
+	}
+	mu.Lock()
+	arrived = nil
+	mu.Unlock()
+
+	var wg sync.WaitGroup
+	// Enqueue low-priority blockerBook FIRST.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, lErr := svc.ListPages(WithoutComicInfoCaching(netlimit.WithLowPriority(ctx)), blockerBook); lErr != nil {
+			t.Errorf("blocker ListPages: %v", lErr)
+		}
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Enqueue low-priority targetBook SECOND behind blockerBook in lowQueue.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, lErr := svc.ListPages(WithoutComicInfoCaching(netlimit.WithLowPriority(ctx)), targetBook); lErr != nil {
+			t.Errorf("low target ListPages: %v", lErr)
+		}
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Foreground high-priority caller joins targetBook's in-flight shared index build -> MUST promote
+	// targetBook ahead of blockerBook in WebDAV DualChannelLimiter!
+	pages, err := svc.ListPages(WithoutComicInfoCaching(ctx), targetBook)
+	if err != nil || len(pages) != 3 {
+		t.Fatalf("foreground target ListPages: len=%d err=%v", len(pages), err)
+	}
+	wg.Wait()
+
+	mu.Lock()
+	order := append([]string(nil), arrived...)
+	mu.Unlock()
+	if len(order) < 2 || order[0] != "target" {
+		t.Fatalf("expected foreground join to promote target.cbz ahead of blocker.cbz, got arrival order=%v", order)
+	}
 }

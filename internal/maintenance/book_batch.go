@@ -9,6 +9,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 )
 
@@ -165,9 +166,9 @@ func (m *Manager) isVirtualRemoteBook(ctx context.Context, book database.Book) (
 }
 
 func (m *Manager) executeBookBatch(ctx context.Context, run *Run, options JobOptions) {
-	ctx = database.WithUserScope(ctx, database.UserScope{
+	ctx = netlimit.WithLowPriority(database.WithUserScope(ctx, database.UserScope{
 		UserID: database.PrimaryAdminUserID, IsAdmin: true, AllowNSFW: true, ShowNSFW: true,
-	})
+	}))
 	var (
 		err              error
 		pageOneGenerated bool

@@ -103,13 +103,16 @@ func TestAppCloseGoroutineCleanStopUnderFullWorkload(t *testing.T) {
 	dataDir := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	// 1. Slow mock WebDAV server for an in-flight scan (blocks PROPFIND until ctx cancel)
-	//    and an in-flight pagePrefetcher (blocks Range GET until ctx cancel).
+	// 1. Slow mock WebDAV server for an in-flight scan (blocks PROPFIND until ctx cancel),
+	//    an in-flight pagePrefetcher on a hot indexed book, AND an in-flight cold archive
+	//    index build + TypeRange async load (blocks Range GET until ctx cancel).
 	var (
-		scanEnteredOnce     sync.Once
-		scanEntered         = make(chan struct{})
-		prefetchEnteredOnce sync.Once
-		prefetchEntered     = make(chan struct{})
+		scanEnteredOnce      sync.Once
+		scanEntered          = make(chan struct{})
+		prefetchEnteredOnce  sync.Once
+		prefetchEntered      = make(chan struct{})
+		coldIndexEnteredOnce sync.Once
+		coldIndexEntered     = make(chan struct{})
 	)
 	cbzBytes, pageEntries := buildTestStopCBZ(t)
 	slowWebDAV := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -121,7 +124,11 @@ func TestAppCloseGoroutineCleanStopUnderFullWorkload(t *testing.T) {
 			<-r.Context().Done()
 			return
 		case http.MethodGet:
-			prefetchEnteredOnce.Do(func() { close(prefetchEntered) })
+			if strings.Contains(r.URL.Path, "ColdSeries") {
+				coldIndexEnteredOnce.Do(func() { close(coldIndexEntered) })
+			} else {
+				prefetchEnteredOnce.Do(func() { close(prefetchEntered) })
+			}
 			<-r.Context().Done()
 			return
 		default:
@@ -236,19 +243,26 @@ func TestAppCloseGoroutineCleanStopUnderFullWorkload(t *testing.T) {
 	}
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := a.store.DB().ExecContext(ctx, `
-INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
-VALUES('s-stop-pf','lib-stop-prefetch','c-pf','PFSeries','SlowPrefetchLib/PFSeries',1,?,?,'scan')`, nowStr, nowStr); err != nil {
-		t.Fatalf("insert prefetch series: %v", err)
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+  ('s-stop-pf','lib-stop-prefetch','c-pf','PFSeries','SlowPrefetchLib/PFSeries',1,?,?,'scan'),
+  ('s-stop-cold','lib-stop-prefetch','c-cold','ColdSeries','SlowPrefetchLib/ColdSeries',1,?,?,'scan')`,
+		nowStr, nowStr, nowStr, nowStr); err != nil {
+		t.Fatalf("insert prefetch/cold series: %v", err)
 	}
 	if _, err := a.store.DB().ExecContext(ctx, `
-INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
-VALUES('b-stop-pf','s-stop-pf','lib-stop-prefetch','PFSeries/Vol01.cbz','c-pf','Vol01.cbz',?,'',1,?,?,'scan')`,
-		len(cbzBytes), nowStr, nowStr); err != nil {
-		t.Fatalf("insert prefetch book: %v", err)
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+  ('b-stop-pf','s-stop-pf','lib-stop-prefetch','PFSeries/Vol01.cbz','c-pf','Vol01.cbz',?,'',1,?,?,'scan'),
+  ('b-stop-cold','s-stop-cold','lib-stop-prefetch','ColdSeries/Vol01.cbz','c-cold','Vol01.cbz',?,'',1,?,?,'scan')`,
+		len(cbzBytes), nowStr, nowStr, len(cbzBytes), nowStr, nowStr); err != nil {
+		t.Fatalf("insert prefetch/cold books: %v", err)
 	}
 	pfBook, err := a.store.BookByID(ctx, "b-stop-pf")
 	if err != nil {
 		t.Fatalf("BookByID prefetch: %v", err)
+	}
+	coldBook, err := a.store.BookByID(ctx, "b-stop-cold")
+	if err != nil {
+		t.Fatalf("BookByID cold: %v", err)
 	}
 	encodedIdx, _ := json.Marshal(pageEntries)
 	if err := a.store.RecordArchiveIndexBuild(ctx, pfBook.ID, archive.BookVersion(pfBook), string(encodedIdx), len(pageEntries), time.Millisecond); err != nil {
@@ -336,10 +350,19 @@ VALUES('b-stop-pf','s-stop-pf','lib-stop-prefetch','PFSeries/Vol01.cbz','c-pf','
 		}
 	}(sseResp.Body)
 
-	// Activate 3: In-flight slow pagePrefetcher.
+	// Activate 3: In-flight slow pagePrefetcher (hot book).
 	a.archive.Prefetch(pfBook, 1, 3)
 
-	// Wait until all 4 live workloads are genuinely active before triggering App.Close().
+	// Activate 4: In-flight cold archive index build + cache.TypeRange async load
+	// (no pre-populated zip_indexes row, uncanceled caller context so only App.Close()
+	// can abort the detached indexFlights and TypeRange goroutines).
+	coldReadDone := make(chan error, 1)
+	go func() {
+		_, rErr := a.archive.ReadPage(archive.WithoutComicInfoCaching(context.Background()), coldBook, 1)
+		coldReadDone <- rErr
+	}()
+
+	// Wait until all 5 live workloads are genuinely active before triggering App.Close().
 	waitReady := func(name string, ch <-chan struct{}) {
 		t.Helper()
 		select {
@@ -350,6 +373,7 @@ VALUES('b-stop-pf','s-stop-pf','lib-stop-prefetch','PFSeries/Vol01.cbz','c-pf','
 	}
 	waitReady("in-flight scan", scanEntered)
 	waitReady("in-flight pagePrefetcher", prefetchEntered)
+	waitReady("in-flight cold index + TypeRange", coldIndexEntered)
 	waitReady("remote_ma SSE watcher", rmSSEEntered)
 	waitReady("suwayomi poll watcher", suwPollEntered)
 
@@ -363,6 +387,14 @@ VALUES('b-stop-pf','s-stop-pf','lib-stop-prefetch','PFSeries/Vol01.cbz','c-pf','
 	}
 	if err := <-errCh; err != nil {
 		t.Fatalf("App.Start errCh returned error: %v", err)
+	}
+	select {
+	case coldErr := <-coldReadDone:
+		if coldErr == nil {
+			t.Fatal("cold archive ReadPage unexpectedly succeeded after App.Close()")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cold archive ReadPage goroutine did not unblock when App.Close() returned")
 	}
 	select {
 	case <-sseClientDone:

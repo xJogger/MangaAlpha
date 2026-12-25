@@ -524,6 +524,9 @@ func (z *ZIPService) readEntryWithPassword(
 		return nil, err
 	}
 	defer readerAt.Close()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if size > 0 && size != book.Size {
 		book.Size = size
 	}

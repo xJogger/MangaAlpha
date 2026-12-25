@@ -7,9 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 func TestKoboCacheDefaultTenGiBLRU(t *testing.T) {
@@ -438,4 +441,88 @@ func TestKoboQueueCoalesceMonotonicExplicitFlagActiveAndQueued(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestKoboQueueEnsureNowPromotesActiveRunCtxPriority(t *testing.T) {
+	cache, err := NewCache(t.TempDir(), 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := NewQueue(cache, 100)
+	defer queue.Close()
+
+	lim := netlimit.NewDualChannelLimiter(10, 1)
+	if err := lim.WaitHigh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	var (
+		lowBefore  atomic.Bool
+		lowAfter   atomic.Bool
+		orderMu    sync.Mutex
+		tokenOrder []string
+	)
+	record := func(tag string) {
+		orderMu.Lock()
+		tokenOrder = append(tokenOrder, tag)
+		orderMu.Unlock()
+	}
+
+	// Queue an earlier low-priority blocker on lim so only promoted high-priority can leapfrog it.
+	blockerDone := make(chan struct{})
+	go func() {
+		defer close(blockerDone)
+		if err := lim.Wait(netlimit.WithLowPriority(t.Context())); err == nil {
+			record("blocker-low")
+		}
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	key := CacheKey{BookID: "kobo-prom", ProfileHash: "p1", Revision: "r1"}
+	if err := queue.Enqueue(Job{
+		Key:      key,
+		Explicit: false,
+		Convert: func(ctx context.Context, w io.Writer, _ func(context.Context) error) error {
+			lowBefore.Store(netlimit.IsLowPriority(ctx))
+			close(started)
+			if err := lim.Wait(ctx); err != nil {
+				return err
+			}
+			lowAfter.Store(netlimit.IsLowPriority(ctx))
+			record("kobo-promoted")
+			_, err := io.WriteString(w, "kepub")
+			return err
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	time.Sleep(15 * time.Millisecond)
+
+	// Urgent EnsureNow coalesces onto active background task -> must promote runCtx in-flight.
+	path, err := queue.EnsureNow(t.Context(), Job{
+		Key:      key,
+		Explicit: true,
+		Convert: func(context.Context, io.Writer, func(context.Context) error) error {
+			return errors.New("should coalesce")
+		},
+	})
+	if err != nil || path == "" {
+		t.Fatalf("EnsureNow: path=%q err=%v", path, err)
+	}
+	<-blockerDone
+
+	if !lowBefore.Load() {
+		t.Fatal("background Kobo task should start with low priority")
+	}
+	if lowAfter.Load() {
+		t.Fatal("promoted Kobo task runCtx must no longer be low priority")
+	}
+	orderMu.Lock()
+	got := append([]string(nil), tokenOrder...)
+	orderMu.Unlock()
+	if len(got) != 2 || got[0] != "kobo-promoted" || got[1] != "blocker-low" {
+		t.Fatalf("expected EnsureNow-promoted Kobo task to preempt earlier low blocker, got %v", got)
+	}
 }

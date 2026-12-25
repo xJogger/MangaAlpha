@@ -205,4 +205,45 @@ func TestPagePrefetchSlidingWindowPreemptionAndEviction(t *testing.T) {
 			t.Fatalf("expected empty active map after close, got %d", len(p.active))
 		}
 	})
+
+	t.Run("cross-book foreground ReadPage evicts oldest active session without calling Prefetch", func(t *testing.T) {
+		started := make(chan readEvent, 16)
+		canceled := make(chan readEvent, 16)
+		p := newPagePrefetcher(func(ctx context.Context, book database.Book, page int) (PageData, error) {
+			started <- readEvent{book.ID, page}
+			<-ctx.Done()
+			canceled <- readEvent{book.ID, page}
+			return PageData{}, ctx.Err()
+		})
+		t.Cleanup(p.close)
+
+		if !p.start(database.Book{ID: "book-a"}, 1, 2) {
+			t.Fatal("book-a should start")
+		}
+		<-started
+		if !p.start(database.Book{ID: "book-b"}, 1, 2) {
+			t.Fatal("book-b should start")
+		}
+		<-started
+
+		// Foreground ReadPage on a 3rd book (e.g. Android/incognito with updateProgress=false)
+		// calls preemptIfOutside without calling Prefetch -> must evict oldest book-a immediately.
+		p.preemptIfOutside("book-c", 1)
+		select {
+		case ev := <-canceled:
+			if ev.book != "book-a" {
+				t.Fatalf("expected oldest book-a evicted on cross-book ReadPage, got %+v", ev)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("oldest book-a was not evicted on cross-book ReadPage")
+		}
+		p.mu.Lock()
+		activeCount := len(p.active)
+		_, hasA := p.active["book-a"]
+		_, hasB := p.active["book-b"]
+		p.mu.Unlock()
+		if activeCount != 1 || hasA || !hasB {
+			t.Fatalf("unexpected active slots after cross-book ReadPage eviction: count=%d hasA=%v hasB=%v", activeCount, hasA, hasB)
+		}
+	})
 }

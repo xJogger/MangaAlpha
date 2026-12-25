@@ -36,6 +36,16 @@ type accountConnSpec struct {
 	ratePerSecond float64
 }
 
+type mediaFlight struct {
+	done    chan struct{}
+	val     any
+	err     error
+	waiters int
+	cancel  context.CancelFunc
+	promote func()
+	lowPrio bool
+}
+
 type accountRuntime struct {
 	spec          accountConnSpec
 	controlClient *http.Client
@@ -44,6 +54,9 @@ type accountRuntime struct {
 	limiter       *netlimit.DualChannelLimiter
 	pageSem       chan struct{}
 	sf            singleflight.Group
+
+	mediaSFMu    sync.Mutex
+	mediaFlights map[string]*mediaFlight
 
 	authMu        sync.Mutex
 	sessionCookie string
