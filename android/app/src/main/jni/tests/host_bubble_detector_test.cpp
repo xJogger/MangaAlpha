@@ -2191,8 +2191,8 @@ static bool test1ALeftBleedBubbleAndOffPageMaskZeroing() {
     CHECK(bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize) == BUBBLE_STATUS_OK, "1A model load failed");
     CHECK(model.loaded == 1u && model.archId == 4u && model.inputSize == 384u &&
               model.inChannels == 5u && model.outChannels == 3u && model.quantMode == 1u &&
-              model.crc32 == 0xb4be240au,
-          "v4 BubbleMicroUNet arch=4 W8A32 3-head CRC32 must match 0xb4be240a");
+              model.crc32 == 0x600b993eu,
+          "v4-App-Pro BubbleMicroUNet arch=4 W8A32 3-head CRC32 must match 0x600b993e");
     free(mabmBytes);
 
     const int32_t mS = static_cast<int32_t>(model.inputSize);

@@ -2,11 +2,12 @@
 
 MangaAlpha's built-in **Natural In-Place Speech Bubble Sticker Zoom** feature ships an independently trained, compact neural segmentation weight file:
 
-- **Model artifact**: `web/reader/public/models/bubble_micro_unet_v2.mabm` (and standard Android edition asset)
-- **Architecture**: `BubbleMicroUNet v4` (`arch=4`, `384×384×5` input with 8-connected cavity-flood + enclosed-kanji escape + corner-safe geodesic channel `ch4`, asymmetric `S/16` `(20,32,64,128 -> 320)` encoder/decoder with `nBot=3 d=(1,2,4)` dilated bottleneck + `TinyBottleneckMHSA` `dAttn=64 / 4 heads / 2D SinCos PosEmbed`, `cr=24 d=(1,2)` full-res refinement, and 3 heads `outChannels=3`: `probSticker` + `probOwnRim` + `probNeckWall`, distilled from an offline 89M ConvNeXt-V2-Base 512px Teacher via 3-Gate anti-hallucination filtering)
-- **Artifact footprint**: `588,078` bytes (`574.3 KiB`, Brotli `523.3 KiB`, W8A32 per-output-channel symmetric INT8 weights + FP16 scales + FP32 biases, IEEE CRC32 `0xb4be240a`)
+- **Model artifacts (Dual-Tier)**:
+  - **Web Fast (`v4-Web-Fast`)**: `web/reader/public/models/bubble_micro_unet_v2.mabm` (`arch=4`, `320×320×5` input with 8-connected cavity-flood + color-page chroma barrier channel `ch4`, `(20,32,72,160 -> 400)` encoder/decoder, `nBot=4`, `TinyBottleneckMHSA` `dAttn=96 / 4 heads`, `cr=20`, `outChannels=3`, `1,084,926` bytes / `1.03 MiB`, W8A32 symmetric INT8 weights + FP16 scales + FP32 biases)
+  - **Android Standard Pro (`v4-App-Pro`)**: `android/app/src/standard/assets/bubble_micro_unet_v2.mabm` (`arch=4`, `384×384×5` input with color-page chroma barrier channel `ch4`, `(24,44,104,240 -> 592)` encoder/decoder, `nBot=4`, `TinyBottleneckMHSA` `dAttn=128 / 8 heads`, `cr=28`, `outChannels=3`, `2,295,358` bytes / `2.19 MiB`, W8A32 symmetric INT8 + FP16 scales + FP32 biases, IEEE CRC32 `0x600b993e`; omitted completely from the `eink` APK flavor)
+- **Weight License Decoupling**: Pure-numerical `.mabm` weights are independently licensed under **CC-BY-NC-4.0** (see [`models/LICENSE-WEIGHTS`](../../models/LICENSE-WEIGHTS)), cleanly decoupled from MangaAlpha's MIT-licensed C++17 / WASM / Go / TS / Kotlin inference engine source code.
 
-> **Zero Dataset Redistribution Notice**: MangaAlpha distributes **only** the independently trained `574.3 KiB` neural network parameter file (`.mabm`). **No** manga page images, cropped panels, or original dataset annotations are bundled, mirrored, or redistributed in this repository or in any release artifact.
+> **Zero Dataset Redistribution Notice**: MangaAlpha distributes **only** the independently trained compact neural network parameter files (`.mabm`). **No** manga page images, cropped panels, or original dataset annotations are bundled, mirrored, or redistributed in this repository or in any release artifact.
 
 ---
 
