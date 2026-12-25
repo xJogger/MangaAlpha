@@ -78,6 +78,7 @@ type Options struct {
 	InitialAdminPassword string
 	OnPortChanged        func(int)
 	StartupStagger       *StartupStagger
+	RemoteMountOptions   []remotemount.Option
 }
 
 type App struct {
@@ -228,26 +229,29 @@ func New(ctx context.Context, options Options) (*App, error) {
 	}))
 	var httpSrvRef atomic.Pointer[httpserver.Server]
 	var thumbsRef atomic.Pointer[thumbnail.Service]
-	remoteMountMgr := remotemount.New(store, cacheManager, options.Logger, remotemount.WithLocalServerHooks(remotemount.LocalServerHooks{
-		OnLibrarySynced: func(libraryID string, _ remotemount.SyncCounts) {
-			if srv := httpSrvRef.Load(); srv != nil {
-				srv.NotifyRemoteLibrarySynced(libraryID)
-			}
-		},
-		OnUnionRefresh: func(unionLibraryID string) {
-			if srv := httpSrvRef.Load(); srv != nil {
-				srv.NotifyRemoteLibrarySynced(unionLibraryID)
-			}
-		},
-		OnSeriesCoverChanged: func(libraryID, remoteSeriesID string) {
-			if thumbs := thumbsRef.Load(); thumbs != nil {
-				thumbs.InvalidateVirtualCover(libraryID, "series", remoteSeriesID)
-			}
-		},
-		RangeCacheMaxBytes: func(ctx context.Context) int64 {
-			return store.Int64Setting(ctx, "range_cache_max_bytes", remotemount.DefaultRangeCacheMaxBytes)
-		},
-	}))
+	rmOpts := append([]remotemount.Option{
+		remotemount.WithLocalServerHooks(remotemount.LocalServerHooks{
+			OnLibrarySynced: func(libraryID string, _ remotemount.SyncCounts) {
+				if srv := httpSrvRef.Load(); srv != nil {
+					srv.NotifyRemoteLibrarySynced(libraryID)
+				}
+			},
+			OnUnionRefresh: func(unionLibraryID string) {
+				if srv := httpSrvRef.Load(); srv != nil {
+					srv.NotifyRemoteLibrarySynced(unionLibraryID)
+				}
+			},
+			OnSeriesCoverChanged: func(libraryID, remoteSeriesID string) {
+				if thumbs := thumbsRef.Load(); thumbs != nil {
+					thumbs.InvalidateVirtualCover(libraryID, "series", remoteSeriesID)
+				}
+			},
+			RangeCacheMaxBytes: func(ctx context.Context) int64 {
+				return store.Int64Setting(ctx, "range_cache_max_bytes", remotemount.DefaultRangeCacheMaxBytes)
+			},
+		}),
+	}, options.RemoteMountOptions...)
+	remoteMountMgr := remotemount.New(store, cacheManager, options.Logger, rmOpts...)
 	scanManager := scanner.NewWithWebDAV(store, client, webdavManager, options.Logger).WithGDrive(gdriveManager)
 	scanManager.SetRemoteMountSyncer(remoteMountMgr)
 	archiveService := archive.NewServiceWithWebDAV(store, client, webdavManager, cacheManager, options.Logger).WithGDrive(gdriveManager).WithVirtualMediaProvider(&remoteMountArchiveAdapter{mgr: remoteMountMgr})

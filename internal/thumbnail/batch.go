@@ -18,6 +18,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 const (
@@ -488,7 +489,7 @@ func (m *BatchManager) worker() {
 }
 
 func (m *BatchManager) execute(item batchJob) {
-	ctx, cancel := context.WithCancel(m.ctx)
+	ctx, cancel := context.WithCancel(netlimit.WithLowPriority(m.ctx))
 	m.mu.Lock()
 	m.activeRunID = item.runID
 	m.activeStop = cancel

@@ -74,6 +74,7 @@ func (s *Service) visitIndexedConversionPages(ctx context.Context, book database
 	if err != nil {
 		return err
 	}
+	book = s.refreshCalibratedBook(ctx, book)
 	format := archiveFormat(book.Name)
 	if len(pages) != 0 && pages[0].Format != "" {
 		format = pages[0].Format

@@ -95,6 +95,7 @@ VALUES(?, '', 's_gate_1', 'l_gate_legacy', ?, 'cid-1', ?, 1024, '', 'sha', ?, ?,
 		_ = store.Close()
 		t.Fatal(err)
 	}
+	defer stmt.Close()
 	for i := 1; i <= bookCount; i++ {
 		if _, err := stmt.ExecContext(ctx,
 			fmt.Sprintf("b_gate_%05d", i),
@@ -102,13 +103,16 @@ VALUES(?, '', 's_gate_1', 'l_gate_legacy', ?, 'cid-1', ?, 1024, '', 'sha', ?, ?,
 			fmt.Sprintf("Vol %05d.cbz", i),
 			oldTS, oldTS, float64(i), oldTS, oldTS,
 		); err != nil {
-			_ = stmt.Close()
 			_ = tx.Rollback()
 			_ = store.Close()
 			t.Fatal(err)
 		}
 	}
-	_ = stmt.Close()
+	if err := stmt.Close(); err != nil {
+		_ = tx.Rollback()
+		_ = store.Close()
+		t.Fatal(err)
+	}
 	if err := tx.Commit(); err != nil {
 		_ = store.Close()
 		t.Fatal(err)

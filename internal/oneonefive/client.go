@@ -15,9 +15,9 @@ import (
 	"time"
 
 	sdk "github.com/OpenListTeam/115-sdk-go"
-	"golang.org/x/time/rate"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 const (
@@ -255,7 +255,7 @@ type Client struct {
 
 	mu      sync.RWMutex
 	sdk     *sdk.Client
-	limiter *rate.Limiter
+	limiter *netlimit.DualChannelLimiter
 }
 
 // newOneOneFiveTransport clones a dedicated pooled Transport (MaxIdleConnsPerHost >= 16)
@@ -307,11 +307,11 @@ func (c *Client) Reload(ctx context.Context) {
 		}),
 	)
 	client.SetHttpClient(c.http).SetUserAgent(UserAgent)
-	// Default burst=1 on the shared rate.Limiter (configurable via api_rate_burst, clamped to [1, 20])
-	// to prevent unbounded bursts triggering upstream 115 risk-control throttling.
+	// Default burst=1 on the shared DualChannelLimiter (configurable via api_rate_burst, clamped to [1, 20])
+	// to prevent unbounded bursts triggering upstream 115 risk-control throttling while letting foreground reads preempt scans.
 	c.mu.Lock()
 	c.sdk = client
-	c.limiter = rate.NewLimiter(rate.Limit(requestRate), burst)
+	c.limiter = netlimit.NewDualChannelLimiter(requestRate, burst)
 	c.mu.Unlock()
 }
 

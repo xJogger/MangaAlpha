@@ -20,6 +20,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/localfs"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/scanner"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
@@ -956,7 +957,7 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 		return
 	}
 
-	execCtx, cancel := context.WithCancel(c.ctx)
+	execCtx, cancel := context.WithCancel(netlimit.WithLowPriority(c.ctx))
 	c.mu.Lock()
 	c.activeLibID = entry.key.libraryID
 	c.activeStop = cancel
@@ -1597,7 +1598,7 @@ func (c *Coordinator) cached115RootPath(ctx context.Context, lib database.Librar
 	if c.one115 == nil {
 		return cached115Root{}, errors.New("115 client is not configured")
 	}
-	detail, err := c.one115.FolderInfoWithPaths(ctx, lib.RootCID)
+	detail, err := c.one115.FolderInfoWithPaths(netlimit.WithLowPriority(ctx), lib.RootCID)
 	if err != nil {
 		return cached115Root{}, err
 	}

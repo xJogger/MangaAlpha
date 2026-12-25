@@ -19,10 +19,9 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/time/rate"
-
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 const (
@@ -53,7 +52,7 @@ type Manager struct {
 type accountRuntime struct {
 	signature string
 	http      *http.Client
-	limiter   *rate.Limiter
+	limiter   *netlimit.DualChannelLimiter
 }
 
 func NewManager() *Manager {
@@ -944,7 +943,7 @@ func newAccountRuntime(sig string, account database.WebDAVAccountSecret, rps flo
 				return nil
 			},
 		},
-		limiter: rate.NewLimiter(rate.Limit(rps), max(1, int(rps))),
+		limiter: netlimit.NewDualChannelLimiter(rps, max(1, int(rps))),
 	}
 }
 

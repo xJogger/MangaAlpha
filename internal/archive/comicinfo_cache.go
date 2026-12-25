@@ -17,6 +17,7 @@ import (
 	"github.com/nwaples/rardecode/v2"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 const (
@@ -129,10 +130,6 @@ func WithoutComicInfoCaching(ctx context.Context) context.Context {
 	return context.WithValue(ctx, suppressComicInfoKey{}, true)
 }
 
-func withoutComicInfoCachingFromContext(ctx context.Context) bool {
-	return ctx != nil && ctx.Value(suppressComicInfoKey{}) == true
-}
-
 func comicInfoEntry(name string) bool {
 	return strings.EqualFold(path.Base(strings.ReplaceAll(name, "\\", "/")), "ComicInfo.xml")
 }
@@ -158,7 +155,7 @@ func (s *Service) startComicInfoCache() {
 			case <-c.ctx.Done():
 				return
 			case job := <-c.queue:
-				ctx, cancel := context.WithTimeout(c.ctx, 2*time.Minute)
+				ctx, cancel := context.WithTimeout(netlimit.WithLowPriority(c.ctx), 2*time.Minute)
 				ctx = withLogicalBookContext(ctx, job.logical)
 				if job.scoped {
 					ctx = database.WithUserScope(ctx, job.scope)

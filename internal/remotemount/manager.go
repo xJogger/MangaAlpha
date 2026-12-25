@@ -19,11 +19,11 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
-	"golang.org/x/time/rate"
 
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/netguard"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 type accountConnSpec struct {
@@ -41,7 +41,7 @@ type accountRuntime struct {
 	controlClient *http.Client
 	streamClient  *http.Client
 	mediaClient   *http.Client
-	limiter       *rate.Limiter
+	limiter       *netlimit.DualChannelLimiter
 	pageSem       chan struct{}
 	sf            singleflight.Group
 
@@ -434,6 +434,7 @@ func (m *Manager) reconcileWatchers(ctx context.Context) {
 
 func (m *Manager) runRemoteMASSEWatcher(ctx context.Context, accountID string, lib database.Library) {
 	defer m.wg.Done()
+	ctx = netlimit.WithLowPriority(ctx)
 	backoff := m.cfg.sseBackoffMin
 	if backoff <= 0 {
 		backoff = DefaultSSEBackoffMin
@@ -529,6 +530,7 @@ func (m *Manager) runRemoteMASSEOnce(ctx context.Context, accountID string, lib 
 
 func (m *Manager) runSuwayomiPollWatcher(ctx context.Context, accountID string, libs []database.Library) {
 	defer m.wg.Done()
+	ctx = netlimit.WithLowPriority(ctx)
 	interval := m.cfg.suwayomiPollInterval
 	if interval <= 0 {
 		interval = DefaultSuwayomiPollInterval
@@ -756,6 +758,7 @@ func (m *Manager) EnqueueProgressPush(
 
 func (m *Manager) runProgressPushWorker(ctx context.Context) {
 	defer m.wg.Done()
+	ctx = netlimit.WithLowPriority(ctx)
 	delay := m.cfg.progressDebounce
 	if delay <= 0 {
 		delay = DefaultProgressDebounce
@@ -881,7 +884,6 @@ func (m *Manager) runtimeForAccount(acct database.RemoteAccount) (*accountRuntim
 		return nil, err
 	}
 
-	burst := max(2, int(math.Ceil(ratePerSec)))
 	pageConcurrency := m.cfg.maxPageConcurrency
 	if pageConcurrency <= 0 {
 		pageConcurrency = DefaultMaxPageConcurrency
@@ -891,7 +893,7 @@ func (m *Manager) runtimeForAccount(acct database.RemoteAccount) (*accountRuntim
 		controlClient: controlClient,
 		streamClient:  streamClient,
 		mediaClient:   mediaClient,
-		limiter:       rate.NewLimiter(rate.Limit(ratePerSec), burst),
+		limiter:       netlimit.NewDualChannelLimiter(ratePerSec, 0),
 		pageSem:       make(chan struct{}, pageConcurrency),
 	}
 

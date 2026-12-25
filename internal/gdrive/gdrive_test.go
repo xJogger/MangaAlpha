@@ -76,7 +76,7 @@ func TestDualChannelLimiter_HighPriorityPreemptsLow(t *testing.T) {
 	}()
 	// Wait until WaitHigh is actively registered.
 	deadline := time.Now().Add(time.Second)
-	for lim.highWaiters.Load() == 0 && time.Now().Before(deadline) {
+	for lim.HighWaiters() == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	wg.Add(1)

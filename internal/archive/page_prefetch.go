@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 const (
@@ -13,41 +14,126 @@ const (
 	pagePrefetchTimeout    = 15 * time.Second
 )
 
+type prefetchSession struct {
+	anchorPage    int
+	nextPage      int
+	targetEndPage int
+	startedAt     time.Time
+	seq           uint64
+	cancel        context.CancelFunc
+}
+
 type pagePrefetcher struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	read   func(context.Context, database.Book, int) (PageData, error)
 
 	mu      sync.Mutex
-	active  map[string]struct{}
+	nextSeq uint64
+	active  map[string]*prefetchSession
 	workers sync.WaitGroup
 }
 
 func newPagePrefetcher(read func(context.Context, database.Book, int) (PageData, error)) *pagePrefetcher {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &pagePrefetcher{ctx: ctx, cancel: cancel, read: read, active: make(map[string]struct{})}
+	return &pagePrefetcher{
+		ctx:    ctx,
+		cancel: cancel,
+		read:   read,
+		active: make(map[string]*prefetchSession),
+	}
 }
 
+// start schedules or updates a sliding-window background page prefetch for book.
+//   - Sequential reads inside [anchorPage, targetEndPage] extend the window in place without canceling.
+//   - Forward/backward jumps outside [anchorPage, targetEndPage] cancel the stale session immediately
+//     and start a new window at afterPage+1.
+//   - Switching books while all worker slots are occupied evicts and cancels the oldest session.
 func (p *pagePrefetcher) start(book database.Book, afterPage, count int) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if _, active := p.active[book.ID]; active || len(p.active) >= maxPagePrefetchWorkers || p.ctx.Err() != nil {
+	if p == nil || count <= 0 {
 		return false
 	}
-	p.active[book.ID] = struct{}{}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ctx.Err() != nil {
+		return false
+	}
+
+	desiredEnd := afterPage + count
+	if existing, ok := p.active[book.ID]; ok {
+		if afterPage >= existing.anchorPage && afterPage <= existing.targetEndPage {
+			existing.anchorPage = afterPage
+			if desiredEnd > existing.targetEndPage {
+				existing.targetEndPage = desiredEnd
+			}
+			if existing.nextPage <= afterPage {
+				existing.nextPage = afterPage + 1
+			}
+			return false
+		}
+		delete(p.active, book.ID)
+		existing.cancel()
+	} else if len(p.active) >= maxPagePrefetchWorkers {
+		var (
+			oldestID   string
+			oldestSess *prefetchSession
+		)
+		for id, sess := range p.active {
+			if oldestSess == nil ||
+				sess.startedAt.Before(oldestSess.startedAt) ||
+				(sess.startedAt.Equal(oldestSess.startedAt) && sess.seq < oldestSess.seq) {
+				oldestID = id
+				oldestSess = sess
+			}
+		}
+		if oldestSess != nil {
+			delete(p.active, oldestID)
+			oldestSess.cancel()
+		}
+	}
+
+	sessCtx, sessCancel := context.WithTimeout(netlimit.WithLowPriority(p.ctx), pagePrefetchTimeout)
+	p.nextSeq++
+	sess := &prefetchSession{
+		anchorPage:    afterPage,
+		nextPage:      afterPage + 1,
+		targetEndPage: desiredEnd,
+		startedAt:     time.Now(),
+		seq:           p.nextSeq,
+		cancel:        sessCancel,
+	}
+	p.active[book.ID] = sess
 	p.workers.Add(1)
 	go func() {
 		defer p.workers.Done()
+		defer sessCancel()
 		defer func() {
 			p.mu.Lock()
-			delete(p.active, book.ID)
+			if p.active[book.ID] == sess {
+				delete(p.active, book.ID)
+			}
 			p.mu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(p.ctx, pagePrefetchTimeout)
-		defer cancel()
-		for page := afterPage + 1; count > 0 && ctx.Err() == nil; page, count = page+1, count-1 {
-			result, err := p.read(ctx, book, page)
-			if err != nil || page >= result.TotalPages {
+		for {
+			if sessCtx.Err() != nil {
+				return
+			}
+			p.mu.Lock()
+			if p.active[book.ID] != sess {
+				p.mu.Unlock()
+				return
+			}
+			page := sess.nextPage
+			end := sess.targetEndPage
+			if page > end {
+				p.mu.Unlock()
+				return
+			}
+			sess.nextPage = page + 1
+			p.mu.Unlock()
+
+			result, err := p.read(sessCtx, book, page)
+			if err != nil || (result.TotalPages > 0 && page >= result.TotalPages) {
 				return
 			}
 		}
@@ -55,9 +141,30 @@ func (p *pagePrefetcher) start(book database.Book, afterPage, count int) bool {
 	return true
 }
 
+// preemptIfOutside immediately cancels an active prefetch session for bookID when an
+// interactive foreground read jumps outside [anchorPage, targetEndPage].
+func (p *pagePrefetcher) preemptIfOutside(bookID string, page int) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if sess, ok := p.active[bookID]; ok && (page < sess.anchorPage || page > sess.targetEndPage) {
+		delete(p.active, bookID)
+		sess.cancel()
+	}
+	p.mu.Unlock()
+}
+
 func (p *pagePrefetcher) close() {
+	if p == nil {
+		return
+	}
 	p.mu.Lock()
 	p.cancel()
+	for id, sess := range p.active {
+		sess.cancel()
+		delete(p.active, id)
+	}
 	p.mu.Unlock()
 	p.workers.Wait()
 }

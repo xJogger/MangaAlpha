@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 const (
@@ -236,7 +237,7 @@ func (p *VolumeIndexPrefetcher) process(job volumePrefetchJob) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(p.ctx, 10*time.Minute)
+	ctx, cancel := context.WithTimeout(netlimit.WithLowPriority(p.ctx), 10*time.Minute)
 	defer cancel()
 	pages, err := p.buildIndex(ctx, next)
 	if err != nil {

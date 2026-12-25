@@ -14,6 +14,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/fswatch"
 	"github.com/xJogger/fake-komga-115/internal/ingest"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 const (
@@ -216,6 +217,7 @@ func (s *Subscriber) setStatus(fn func(*SubscriberStatus)) {
 }
 
 func (s *Subscriber) runGeneration(ctx context.Context) {
+	ctx = netlimit.WithLowPriority(ctx)
 	cfg, err := s.store.GetCD2WatchConfig(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -501,7 +503,7 @@ func (s *Subscriber) dispatchBatch(ctx context.Context, libraryID string, relDir
 		return
 	}
 	zeroDelay := 0
-	_, err := s.notifier.Notify(ctx, ingest.NotifyRequest{
+	_, err := s.notifier.Notify(netlimit.WithLowPriority(ctx), ingest.NotifyRequest{
 		Source:    "clouddrive2",
 		LibraryID: libraryID,
 		Action:    ingest.ActionRefresh,

@@ -16,6 +16,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 // ListVirtualPages returns the ordered virtual page list for a remote_ma or suwayomi book.
@@ -58,6 +59,9 @@ func (m *Manager) ListVirtualPages(ctx context.Context, lib database.Library, bo
 		}
 		sfCtx, sfCancel := context.WithTimeout(WithIncomingMountChain(m.baseContext(), incomingChain), controlHTTPTimeout)
 		defer sfCancel()
+		if netlimit.IsLowPriority(ctx) {
+			sfCtx = netlimit.WithLowPriority(sfCtx)
+		}
 
 		started := time.Now()
 		var cached []cachedVirtualPage
@@ -201,6 +205,9 @@ func (m *Manager) ReadVirtualPage(ctx context.Context, lib database.Library, boo
 	ch := rt.sf.DoChan(sfKey, func() (any, error) {
 		sfCtx, sfCancel := context.WithTimeout(WithIncomingMountChain(m.baseContext(), incomingChain), mediaReadIdleTimeout+controlHTTPTimeout)
 		defer sfCancel()
+		if netlimit.IsLowPriority(ctx) {
+			sfCtx = netlimit.WithLowPriority(sfCtx)
+		}
 
 		if incomingChain == "" && m.cacheMgr != nil {
 			if raw, hit, err := m.cacheMgr.Get(sfCtx, cache.TypeRange, rangeKey); err == nil && hit {

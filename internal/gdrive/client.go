@@ -29,6 +29,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/netguard"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 const (
@@ -609,7 +610,7 @@ func (m *Manager) StatFileSize(ctx context.Context, accountID, fileID, resourceK
 		return 0, "", errors.New("gdrive: missing fileId")
 	}
 	limiter := m.LimiterFor(account.ID, account.RatePerSecond)
-	if err := limiter.WaitHigh(ctx); err != nil {
+	if err := limiter.Wait(ctx); err != nil {
 		return 0, "", err
 	}
 	endpoint := fmt.Sprintf("%s/files/%s?fields=id,size,resourceKey&supportsAllDrives=true",
@@ -662,7 +663,7 @@ func (m *Manager) OpenRawRangeByFileID(
 		return nil, err
 	}
 	limiter := m.LimiterFor(account.ID, account.RatePerSecond)
-	if highPriority {
+	if highPriority && !netlimit.IsLowPriority(ctx) {
 		if err := limiter.WaitHigh(ctx); err != nil {
 			return nil, err
 		}

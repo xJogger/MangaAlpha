@@ -25,6 +25,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/localfs"
 	"github.com/xJogger/fake-komga-115/internal/natsort"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
@@ -642,6 +643,7 @@ UPDATE libraries SET last_scan_status='running',last_scan_started_at=?,last_scan
 
 	var counts counters
 	stage := "scan"
+	scanCtx := netlimit.WithLowPriority(ctx)
 	if item.trigger == unionRefreshTrigger {
 		stage = unionRefreshTrigger
 		var stats database.UnionRefreshStats
@@ -649,7 +651,7 @@ UPDATE libraries SET last_scan_status='running',last_scan_started_at=?,last_scan
 		counts.series, counts.books = int64(stats.SeriesCount), int64(stats.BooksCount)
 	} else if database.IsRemoteMountProvider(provider) {
 		stage = "remote_sync"
-		counts, err = m.scanRemoteMount(ctx, item)
+		counts, err = m.scanRemoteMount(scanCtx, item)
 		if err == nil {
 			stage = "fts_drain"
 			if drainErr := m.store.DrainSearchFTSDirty(ctx); drainErr != nil && ctx.Err() == nil {
@@ -658,7 +660,7 @@ UPDATE libraries SET last_scan_status='running',last_scan_started_at=?,last_scan
 			}
 		}
 	} else {
-		counts, err = m.scan(ctx, item)
+		counts, err = m.scan(scanCtx, item)
 		if err == nil {
 			stage = "commit"
 			err = database.RetryOnBusyDefault(ctx, func() error {

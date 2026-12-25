@@ -19,6 +19,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/gdrive"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 	"golang.org/x/sync/singleflight"
@@ -528,6 +529,7 @@ func (s *Service) readPageDirect(ctx context.Context, book database.Book, pageNu
 		var pages []PageEntry
 		pages, err = s.listPagesDirect(ctx, book)
 		if err == nil {
+			book = s.refreshCalibratedBook(ctx, book)
 			if pageNumber < 1 || pageNumber > len(pages) {
 				err = sql.ErrNoRows
 			} else {
@@ -575,6 +577,15 @@ func (s *Service) readPageDirect(ctx context.Context, book database.Book, pageNu
 		Meta:          map[string]any{"format": page.Entry.Format, "pageNumber": pageNumber, "sizeBytes": len(page.Data)},
 	})
 	return page, nil
+}
+
+func (s *Service) refreshCalibratedBook(ctx context.Context, book database.Book) database.Book {
+	if (book.Size <= 0 || book.NeedSizeCalibration) && s.store != nil {
+		if refreshed, err := s.store.BookByIDAny(ctx, book.ID); err == nil && refreshed.Size > 0 {
+			return refreshed
+		}
+	}
+	return book
 }
 
 func (s *Service) syncCalibratedUnionBookSize(ctx context.Context, book, cand database.Book) database.Book {
@@ -715,6 +726,9 @@ func (s *Service) readPage(ctx context.Context, book database.Book, pageNumber i
 		return PageData{}, err
 	}
 	if !prefetch {
+		if !netlimit.IsLowPriority(ctx) {
+			s.pagePrefetch.preemptIfOutside(book.ID, pageNumber)
+		}
 		var finish func()
 		ctx, finish = s.loadTracker.begin(ctx, book.ID, pageNumber, "downloading", "正在准备远程页面数据…", 0)
 		defer finish()

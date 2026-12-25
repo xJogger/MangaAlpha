@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"golang.org/x/time/rate"
+
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 const DefaultConversionQPS = 1.0
@@ -230,9 +232,15 @@ func (q *Queue) run() {
 		task.element, q.active = nil, task
 		key := task.job.Key
 		convert := task.job.Convert
+		explicit := task.explicit
+		promoted := task.promoted
 		q.mu.Unlock()
-		path, err := q.cache.Write(q.ctx, key, func(out io.Writer) error {
-			return convert(q.ctx, out, func(ctx context.Context) error {
+		runCtx := q.ctx
+		if !explicit && !promoted {
+			runCtx = netlimit.WithLowPriority(runCtx)
+		}
+		path, err := q.cache.Write(runCtx, key, func(out io.Writer) error {
+			return convert(runCtx, out, func(ctx context.Context) error {
 				return q.waitPage(ctx, task)
 			})
 		})
@@ -241,7 +249,7 @@ func (q *Queue) run() {
 		// finish so Status() / <-task.done observe post-callback state consistently.
 		q.mu.Lock()
 		delete(q.tasks, key)
-		explicit := task.explicit
+		explicit = task.explicit
 		callbacks := task.onResults
 		task.onResults = nil
 		q.mu.Unlock()

@@ -14,6 +14,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/gdrive"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 // GDriveReaderAt implements io.ReaderAt over Google Drive files/{fileId}?alt=media
@@ -116,7 +117,7 @@ func (r *GDriveReaderAt) fetchBlock(ctx context.Context, index int64) ([]byte, e
 	started := time.Now()
 	reportLoadProvider(ctx, database.ProviderGDrive)
 	reportLoadStage(ctx, "", "正在从 Google Drive 流式拉取数据分块…")
-	highPriority := !withoutComicInfoCachingFromContext(ctx)
+	highPriority := !netlimit.IsLowPriority(ctx)
 	data, err := r.gdrive.OpenRawRangeByFileID(
 		ctx, r.library.GDriveAccountID, r.book.FileID, r.book.ResourceKey, start, end, highPriority,
 	)
