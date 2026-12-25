@@ -9972,6 +9972,11 @@ test('Wave A2: sanitizeStage1CandidateForTapRoi clamps bloated boxes with 1:1 An
   assert.ok(Math.abs(seedX - tap.x) < 1e-3, `bloated seedX must lock to exact tap ${tap.x}, got ${seedX}`);
   assert.ok(Math.abs(seedY - tap.y) < 1e-3, `bloated seedY must lock to exact tap ${tap.y}, got ${seedY}`);
   assert.equal(roiBloated.roiSpan, Math.round(260 * 1.48), 'roiSpan must derive from clamped effectiveRect (w=220, h=260)');
+  assert.ok(
+    Math.abs(roiBloated.roiX + roiBloated.roiSpan * 0.5 - tap.x) <= 1 &&
+      Math.abs(roiBloated.roiY + roiBloated.roiSpan * 0.5 - tap.y) <= 1,
+    'bloated Stage-1 ROI center must anchor strictly on tap even when clipped by bloated box edge',
+  );
 
   //    (b) Stale tap outside bloatedBox + margin (Rev441-P1-3 stepping) must NOT clamp to stale tap.
   const staleTap = { x: 960, y: 1360 };
