@@ -5201,7 +5201,7 @@ test('v4.4.3 Wave 2B dynamic .mabm header parser & WASM loader support both arch
   assert.equal(realInfo.outChannels, 3);
   assert.equal(realInfo.quantMode, 1);
   assert.equal(realInfo.expectedBytes, 1084926);
-  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), '78f6ecbc');
+  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), 'c79bdbf9');
 
   // Verify backward-compatible synthetic arch=2 (256, 1-head, 221,508 B) still parses & loads cleanly.
   const synthArch2 = new Uint8Array(221508);
