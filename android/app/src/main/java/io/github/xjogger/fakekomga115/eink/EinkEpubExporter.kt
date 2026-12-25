@@ -112,6 +112,7 @@ internal object EinkEpubExporter {
         userId: String,
         onProgress: (loaded: Long, total: Long) -> Unit,
         httpClient: OkHttpClient = downloadClientOverrideForTest ?: downloadClient,
+        isLocal: Boolean = false,
     ): EinkDownloadedEpub = withContext(Dispatchers.IO) {
         val url = resolveBookDownloadUrl(origin, book)
         if (!origin.contains(url)) {
@@ -130,7 +131,7 @@ internal object EinkEpubExporter {
             .url(url)
             .header("Accept", "$EPUB_MIME_TYPE, application/octet-stream")
             .header("X-FK115-UI", "1")
-        val cookie = ServerHttp.cookies(url, false)
+        val cookie = ServerHttp.cookies(url, isLocal)
         if (cookie.isNotEmpty()) {
             builder.header("Cookie", cookie)
         }
@@ -151,7 +152,7 @@ internal object EinkEpubExporter {
         }
         try {
             call.execute().use { response ->
-                ServerHttp.acceptCookies(url, false, response.headers.toMultimap())
+                ServerHttp.acceptCookies(url, isLocal, response.headers.toMultimap())
                 val status = response.code
                 if (status == 401) {
                     throw EinkUnauthorizedException()

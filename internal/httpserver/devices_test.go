@@ -140,6 +140,8 @@ func TestEinkRoutesAndAccess(t *testing.T) {
 	f.book(t, "hidden", "hidden-series", "hidden-book", false)
 	f.user(t, "reader", false, "visible")
 	f.user(t, "empty", false)
+
+	// Unauthenticated requests to /eink redirect to standard login.
 	path := "/eink/libraries/visible?search=title"
 	for _, target := range []string{path, "/eink", "/eink/assets/eink.js"} {
 		resp := f.request(t, "", "GET", target, "", 307)
@@ -149,44 +151,46 @@ func TestEinkRoutesAndAccess(t *testing.T) {
 			t.Fatalf("unexpected redirect for %s: %q", target, login)
 		}
 	}
+
+	// /login?redirect=/eink serves standard SPA (retired legacy eink-login assets return 404).
 	login := f.request(t, "", "GET", "/login?redirect="+url.QueryEscape(path), "", 200)
-	if !strings.Contains(login.Body.String(), `id="login-form"`) || !strings.Contains(login.Body.String(), "/ui/eink-login.js") {
-		t.Fatal("e-ink login did not render legacy shell")
+	if !strings.Contains(login.Body.String(), `id="app"`) || strings.Contains(login.Body.String(), "/ui/eink-login") {
+		t.Fatal("login?redirect=/eink should serve standard SPA without retired eink-login assets")
 	}
-	f.request(t, "", "GET", "/ui/eink-login.js", "", 200)
-	f.request(t, "empty", "GET", "/eink/libraries/visible", "", 404)
-	f.request(t, "owner", "GET", "/eink/series/hidden-series", "", 404)
-	f.request(t, "reader", "GET", "/eink/series/visible-series", "", 200)
-	visiblePubID, err := f.store.PublicLibraryID(t.Context(), "visible")
-	if err != nil {
-		t.Fatal(err)
-	}
-	canonPath := "/eink/libraries/" + visiblePubID + "?search=title"
-	if redir := f.request(t, "reader", "GET", path, "", 307); redir.Header().Get("Location") != canonPath {
-		t.Fatalf("legacy eink library redirect = %q, want %q", redir.Header().Get("Location"), canonPath)
-	}
-	for _, target := range []string{"/eink", "/eink/", canonPath, "/eink/libraries", "/eink/collections", "/eink/readlists", "/eink/history"} {
+	f.request(t, "", "GET", "/ui/eink-login.js", "", 404)
+	f.request(t, "", "GET", "/ui/eink-login.css", "", 404)
+
+	// Authenticated /eink and /eink/* return the zero-JS static monochrome retirement guide,
+	// while /eink/assets/* return 404.
+	for _, target := range []string{"/eink", "/eink/", "/eink/libraries", "/eink/libraries/visible", "/eink/collections", "/eink/readlists", "/eink/history", "/eink/series/visible-series"} {
 		result := f.request(t, "reader", "GET", target, "", 200)
-		if !strings.Contains(result.Body.String(), `id="grid"`) {
-			t.Fatalf("missing e-ink shell at %s", target)
+		body := result.Body.String()
+		if strings.Contains(strings.ToLower(body), "<script") {
+			t.Fatalf("retired /eink guide at %s must not contain <script", target)
+		}
+		if !strings.Contains(body, `href="/?standard=1"`) {
+			t.Fatalf("retired /eink guide at %s missing return link", target)
 		}
 	}
-	f.request(t, "reader", "GET", "/eink/assets/eink.css", "", 200)
+	f.request(t, "reader", "GET", "/eink/assets/eink.css", "", 404)
+	f.request(t, "reader", "GET", "/eink/assets/eink.js", "", 404)
 	f.request(t, "reader", "GET", "/eink/assets/other.js", "", 404)
+
+	// Registered E-Ink devices are no longer hijacked away from `/` to retired `/eink`.
 	f.request(t, "reader", "POST", devicesAPI+"/register", `{"deviceId":"reader-device","isEink":true}`, 200)
 	for _, sample := range []struct {
-		user, path, mode string
+		user, path string
 	}{
-		{"reader", "/", `data-mode="redirect"`},
-		{"reader", "/?standard=1", `id="app"`},
-		{"empty", "/", `id="app"`},
+		{"reader", "/"},
+		{"reader", "/?standard=1"},
+		{"empty", "/"},
 	} {
 		req := httptest.NewRequest("GET", sample.path, nil)
 		req.SetBasicAuth(sample.user, v33TestPassword)
 		req.AddCookie(&http.Cookie{Name: deviceCookieName, Value: "reader-device"})
 		res := f.serve(t, req, 200)
-		if !strings.Contains(res.Body.String(), sample.mode) {
-			t.Fatalf("GET %s as %s missing %s", sample.path, sample.user, sample.mode)
+		if !strings.Contains(res.Body.String(), `id="app"`) || strings.Contains(res.Body.String(), `data-mode="redirect"`) {
+			t.Fatalf("GET %s as %s did not serve standard SPA directly", sample.path, sample.user)
 		}
 	}
 }

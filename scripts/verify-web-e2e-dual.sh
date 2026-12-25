@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Authoritative dual-browser Web Playwright E2E gate runner (WP3).
-# Auto-discovers all 6 standard Playwright suites under web/reader/*.e2e.py
-# (excluding real_bubble_visual.e2e.py), runs chromium + webkit (12/12 total),
+# Auto-discovers all 5 standard Playwright suites under web/reader/*.e2e.py
+# (excluding real_bubble_visual.e2e.py), runs chromium + webkit (10/10 total),
 # and attests a Schema v2 HMAC `web_e2e_dual: PASS` receipt on a clean worktree.
 set -euo pipefail
 
@@ -26,7 +26,7 @@ usage() {
 Usage: verify-web-e2e-dual.sh [options]
 
 Options:
-  --record-receipt         Require clean worktree & full chromium+webkit 12/12 run, then attest web_e2e_dual PASS
+  --record-receipt         Require clean worktree & full chromium+webkit 10/10 run, then attest web_e2e_dual PASS
   --no-receipt             Skip recording gate receipt
   --browsers <csv>         Comma-separated browsers (default: chromium,webkit; --record-receipt requires both)
   --server-bin <path>      Prebuilt Go server binary (skips build-reader.sh and go build)
@@ -168,8 +168,8 @@ if [[ "${RECORD_RECEIPT}" -eq 1 ]]; then
     echo "[ERROR] Refusing --record-receipt for web_e2e_dual: browsers must be exactly chromium,webkit (got '${BROWSERS_CSV}')" >&2
     exit 1
   fi
-  if [[ "${#SUITES[@]}" -ne 6 ]]; then
-    echo "[ERROR] Refusing --record-receipt for web_e2e_dual: expected 6 web/reader/*.e2e.py suites, discovered ${#SUITES[@]} (${SUITE_BASENAMES[*]})" >&2
+  if [[ "${#SUITES[@]}" -ne 5 ]]; then
+    echo "[ERROR] Refusing --record-receipt for web_e2e_dual: expected 5 web/reader/*.e2e.py suites, discovered ${#SUITES[@]} (${SUITE_BASENAMES[*]})" >&2
     exit 1
   fi
   if ! wt_status="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal 2>/dev/null)" || [[ -n "${wt_status}" ]]; then
@@ -252,7 +252,7 @@ if [[ "${NO_RECEIPT}" -eq 1 ]]; then
   exit 0
 fi
 
-if is_full_dual_browsers && [[ "${suites_passed}" -eq 12 && "${suites_failed}" -eq 0 ]]; then
+if is_full_dual_browsers && [[ "${suites_passed}" -eq 10 && "${suites_failed}" -eq 0 ]]; then
   wt_clean=0
   if wt_status="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal 2>/dev/null)" && [[ -z "${wt_status}" ]]; then
     wt_clean=1
@@ -289,7 +289,7 @@ PY
       --status PASS
       --commit "${START_HEAD_SHA}"
       --runner "scripts/verify-web-e2e-dual.sh"
-      --evidence "scripts/verify-web-e2e-dual.sh (chromium+webkit, ${suites_passed}/12 passed, 0 failed, ${total_elapsed}s)"
+      --evidence "scripts/verify-web-e2e-dual.sh (chromium+webkit, ${suites_passed}/10 passed, 0 failed, ${total_elapsed}s)"
       --metrics-json "${metrics_json}"
     )
     if [[ -n "${RECEIPTS_DIR_ARG}" ]]; then

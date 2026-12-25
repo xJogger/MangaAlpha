@@ -33,11 +33,14 @@ const (
 	KernelCatmullRom = "catmullrom"
 	KernelMitchell   = "mitchell"
 	KernelLanczos3   = "lanczos3"
+	KernelSpline36   = "spline36"
+	KernelBilinear   = "bilinear"
 	KernelArea       = "area"
 
-	DitherNone    = "none"
-	DitherFloyd16 = "floyd16"
-	DitherBayer16 = "bayer16"
+	DitherNone       = "none"
+	DitherFloyd16    = "floyd16"
+	DitherAtkinson16 = "atkinson16"
+	DitherBayer16    = "bayer16"
 
 	FormatAuto = "auto"
 	FormatPNG  = "png"
@@ -136,18 +139,19 @@ type Params struct {
 	Subrect *Rect
 	Rotate  int
 
-	Kernel       string
-	Gray         bool
-	AutoLevels   bool
-	Levels       Levels
-	Gamma        float64
-	Invert       bool
-	Descreen     int
-	USMAmount    int
-	USMRadius    float64
-	USMThreshold int
-	AntiRainbow  bool
-	Dither       string
+	Kernel           string
+	Gray             bool
+	AutoLevels       bool
+	Levels           Levels
+	Gamma            float64
+	Invert           bool
+	Descreen         int
+	DescreenAdaptive bool
+	USMAmount        int
+	USMRadius        float64
+	USMThreshold     int
+	AntiRainbow      bool
+	Dither           string
 
 	Format  string
 	Quality int
@@ -171,7 +175,7 @@ func DefaultParams() Params {
 }
 
 // ExpandPreset expands a named e-ink offload preset into concrete Params
-// matching the frozen eink_offload_v1 contract table (v1.2 §3.3).
+// matching the frozen eink_offload_v1 pipeline_rev=2 contract table.
 func ExpandPreset(name string) (Params, bool) {
 	p := DefaultParams()
 	switch strings.ToLower(strings.TrimSpace(name)) {
@@ -180,6 +184,7 @@ func ExpandPreset(name string) (Params, bool) {
 		p.Fit = FitContain
 		p.Crop = false
 		p.Descreen = 0
+		p.DescreenAdaptive = false
 		p.Kernel = KernelCatmullRom
 		p.USMAmount = 0
 		p.USMRadius = DefaultUSMRadius
@@ -197,10 +202,11 @@ func ExpandPreset(name string) (Params, bool) {
 		p.Gray = true
 		p.AutoLevels = true
 		p.Gamma = 1.0
-		p.Kernel = KernelCatmullRom
+		p.Kernel = KernelMitchell
 		p.Descreen = 20
-		p.USMAmount = 25
-		p.USMRadius = DefaultUSMRadius
+		p.DescreenAdaptive = true
+		p.USMAmount = 30
+		p.USMRadius = 1.10
 		p.USMThreshold = DefaultUSMThreshold
 		p.Dither = DitherNone
 		p.Format = FormatAuto
@@ -213,10 +219,11 @@ func ExpandPreset(name string) (Params, bool) {
 		p.Gray = true
 		p.AutoLevels = true
 		p.Gamma = 1.0
-		p.Kernel = KernelLanczos3
-		p.Descreen = 40
-		p.USMAmount = 35
-		p.USMRadius = DefaultUSMRadius
+		p.Kernel = KernelMitchell
+		p.Descreen = 25
+		p.DescreenAdaptive = true
+		p.USMAmount = 40
+		p.USMRadius = 1.15
 		p.USMThreshold = DefaultUSMThreshold
 		p.Dither = DitherFloyd16
 		p.Format = FormatAuto
@@ -231,6 +238,7 @@ func ExpandPreset(name string) (Params, bool) {
 		p.Gamma = 1.0
 		p.Kernel = KernelCatmullRom
 		p.Descreen = 0
+		p.DescreenAdaptive = false
 		p.USMAmount = 0
 		p.USMRadius = DefaultUSMRadius
 		p.USMThreshold = DefaultUSMThreshold
@@ -379,6 +387,13 @@ func ParseQuery(q url.Values) (Params, error) {
 		}
 		p.Descreen = v
 	}
+	if raw := strings.TrimSpace(q.Get("descreen_adaptive")); raw != "" {
+		v, err := parseBoolFlag(raw)
+		if err != nil {
+			return Params{}, err
+		}
+		p.DescreenAdaptive = v
+	}
 	if raw := strings.TrimSpace(q.Get("usm")); raw != "" {
 		v, err := strconv.Atoi(raw)
 		if err != nil {
@@ -407,8 +422,10 @@ func ParseQuery(q url.Values) (Params, error) {
 		}
 		p.AntiRainbow = v
 	}
+	explicitDither := false
 	if raw := strings.TrimSpace(q.Get("dither")); raw != "" {
 		p.Dither = raw
+		explicitDither = true
 	}
 	if raw := strings.TrimSpace(q.Get("fmt")); raw != "" {
 		p.Format = raw
@@ -419,6 +436,13 @@ func ParseQuery(q url.Values) (Params, error) {
 			return Params{}, fmt.Errorf("%w: invalid q %q", ErrInvalidParams, raw)
 		}
 		p.Quality = v
+	}
+	// Prevent lossy JPEG DCT artifacts from destroying implicit preset dithering
+	// when the caller explicitly requests JPEG without explicitly specifying dither.
+	if !explicitDither {
+		if f := strings.ToLower(strings.TrimSpace(p.Format)); f == FormatJPEG || f == "jpg" {
+			p.Dither = DitherNone
+		}
 	}
 
 	return p.Normalize()
@@ -491,12 +515,16 @@ func (p Params) Normalize() (Params, error) {
 	}
 
 	switch strings.ToLower(strings.TrimSpace(out.Kernel)) {
-	case "", KernelCatmullRom:
+	case "", KernelCatmullRom, "bicubic":
 		out.Kernel = KernelCatmullRom
 	case KernelMitchell:
 		out.Kernel = KernelMitchell
 	case KernelLanczos3:
 		out.Kernel = KernelLanczos3
+	case KernelSpline36:
+		out.Kernel = KernelSpline36
+	case KernelBilinear:
+		out.Kernel = KernelBilinear
 	case KernelArea:
 		out.Kernel = KernelArea
 	default:
@@ -553,6 +581,8 @@ func (p Params) Normalize() (Params, error) {
 		out.Dither = DitherNone
 	case DitherFloyd16:
 		out.Dither = DitherFloyd16
+	case DitherAtkinson16:
+		out.Dither = DitherAtkinson16
 	case DitherBayer16:
 		out.Dither = DitherBayer16
 	default:
@@ -651,55 +681,57 @@ func (p Params) CanonicalHash() string {
 	}
 
 	canonical := struct {
-		V            string
-		Preset       string
-		W, H         int
-		Fit          string
-		Crop         bool
-		Part         string
-		Subrect      *Rect
-		Rotate       int
-		Kernel       string
-		Gray         bool
-		AutoLevels   bool
-		LvlB, LvlW   uint64
-		LvlC         uint64
-		Gamma        uint64
-		Invert       bool
-		Descreen     int
-		USMAmount    int
-		USMRadius    uint64
-		USMThreshold int
-		AntiRainbow  bool
-		Dither       string
-		Format       string
-		Quality      int
+		V                string
+		Preset           string
+		W, H             int
+		Fit              string
+		Crop             bool
+		Part             string
+		Subrect          *Rect
+		Rotate           int
+		Kernel           string
+		Gray             bool
+		AutoLevels       bool
+		LvlB, LvlW       uint64
+		LvlC             uint64
+		Gamma            uint64
+		Invert           bool
+		Descreen         int
+		DescreenAdaptive bool
+		USMAmount        int
+		USMRadius        uint64
+		USMThreshold     int
+		AntiRainbow      bool
+		Dither           string
+		Format           string
+		Quality          int
 	}{
-		V:            "einkimg-v1",
-		Preset:       norm.Preset,
-		W:            effWidth,
-		H:            effHeight,
-		Fit:          norm.Fit,
-		Crop:         norm.Crop,
-		Part:         norm.Part,
-		Subrect:      norm.Subrect,
-		Rotate:       norm.Rotate,
-		Kernel:       norm.Kernel,
-		Gray:         norm.Gray,
-		AutoLevels:   norm.AutoLevels,
-		LvlB:         math.Float64bits(norm.Levels.Black),
-		LvlW:         math.Float64bits(norm.Levels.White),
-		LvlC:         math.Float64bits(norm.Levels.Center),
-		Gamma:        math.Float64bits(norm.Gamma),
-		Invert:       norm.Invert,
-		Descreen:     norm.Descreen,
-		USMAmount:    norm.USMAmount,
-		USMRadius:    effUSMRadius,
-		USMThreshold: effUSMThreshold,
-		AntiRainbow:  effAntiRainbow,
-		Dither:       effDither,
-		Format:       effFormat,
-		Quality:      effQuality,
+		V:                "einkimg-v2",
+		Preset:           norm.Preset,
+		W:                effWidth,
+		H:                effHeight,
+		Fit:              norm.Fit,
+		Crop:             norm.Crop,
+		Part:             norm.Part,
+		Subrect:          norm.Subrect,
+		Rotate:           norm.Rotate,
+		Kernel:           norm.Kernel,
+		Gray:             norm.Gray,
+		AutoLevels:       norm.AutoLevels,
+		LvlB:             math.Float64bits(norm.Levels.Black),
+		LvlW:             math.Float64bits(norm.Levels.White),
+		LvlC:             math.Float64bits(norm.Levels.Center),
+		Gamma:            math.Float64bits(norm.Gamma),
+		Invert:           norm.Invert,
+		Descreen:         norm.Descreen,
+		DescreenAdaptive: norm.DescreenAdaptive,
+		USMAmount:        norm.USMAmount,
+		USMRadius:        effUSMRadius,
+		USMThreshold:     effUSMThreshold,
+		AntiRainbow:      effAntiRainbow,
+		Dither:           effDither,
+		Format:           effFormat,
+		Quality:          effQuality,
 	}
 	raw, _ := json.Marshal(canonical)
 	sum := sha256.Sum256(raw)

@@ -22,7 +22,7 @@
 5. **用户作用域与无痕模式写保护**：
    - 所有进度与客户端设置写请求必须附带 `X-FK115-User-Id` 与同源请求头，本地存储键按用户隔离；无痕阅读（`incognito`）严禁上报进度。
 6. **变更须覆盖 5 套 Playwright E2E 回归**：
-   - 涉及阅读器、详情、电纸书、手势或 Kobo 时须验证 `progress.e2e.py`、`series_detail.e2e.py`、`eink.e2e.py`、`swipe.e2e.py`、`kobo.e2e.py`。
+   - 涉及阅读器、详情、手势、气泡或 Kobo 时须验证 `progress.e2e.py`、`series_detail.e2e.py`、`swipe.e2e.py`、`kobo.e2e.py`、`bubble.e2e.py`（双浏览器 `10/10`）。
 7. **气泡点选放大单一真相源 `bubble_core.wasm`、硬件淘汰红线与零二次拉流**：
    - 全部气泡像素算法（Stage-1/2/3/4、MicroUNet v2/v3 双头推理、Fast Guided Filter、Guardrail-A/B 与 3-pass 阴影）均由单一 C++17 源码编译的同源 `bubble_core.wasm` 承担，**严禁恢复重复 TypeScript 算法（已退役 `BubbleDetectorCore.ts` 与 `BubbleMicroUnetCore.ts`）**；`NaturalBubbleStickerEngine.ts` 仅保留薄几何协调与前景滤镜编排。
    - `ReaderBubbleMagnifier` 只能复用已展示 `<img data-reader-page-image="true">` 的解码像素或 `SpinnerImage.tsx` 经 `window.__mangaalphaUnfilteredPageSources`（`WeakMap`）注册的同页内存未烘焙 `blob:` 原图（`Rev44-P1-2`，并标注 `data-reader-has-invert`），严禁 `fetch(`、`XMLHttpRequest`、`requestManager.requestImage`、`useReaderPageURL` 或 `URL.createObjectURL` 重新拉取页图（仅允许 `BubbleModelAssetLoader.ts` 通过静态常量 `'./models/bubble_micro_unet_v2.mabm'`（动态 `arch=2/3/4` 头校验）与 `'./models/bubble_core.wasm'` 单例加载，以及 `BubbleCoreWasm.ts` 对 `/models/bubble_core.wasm` 执行流式实例化；全模块禁用 CSS `drop-shadow`，贴纸 `<canvas>` 保持 `style.filter = ''` 仅对前景像素应用滤镜）；检测与原位异形贴纸预合成 Worker 必须使用 `new Worker(new URL('./BubbleDetectorWorker.ts', import.meta.url), { type: 'module' })`，禁用 `?worker&inline`。
@@ -35,7 +35,7 @@
 ```bash
 bash scripts/build-reader.sh
 CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server
-for s in progress.e2e.py series_detail.e2e.py eink.e2e.py swipe.e2e.py kobo.e2e.py; do
+for s in progress.e2e.py series_detail.e2e.py swipe.e2e.py kobo.e2e.py bubble.e2e.py; do
   python3 "web/reader/$s" /tmp/mangaalpha
 done
 ```

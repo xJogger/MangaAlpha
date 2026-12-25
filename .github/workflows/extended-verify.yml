@@ -185,7 +185,6 @@ jobs:
           for suite in \
             web/reader/progress.e2e.py \
             web/reader/series_detail.e2e.py \
-            web/reader/eink.e2e.py \
             web/reader/swipe.e2e.py \
             web/reader/kobo.e2e.py; do
             echo "=== Running ${suite} (browser=${FK115_E2E_BROWSER}) ===" | tee -a /tmp/reader-e2e.log

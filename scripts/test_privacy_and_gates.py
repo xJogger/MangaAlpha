@@ -1576,15 +1576,15 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
 
             # web_e2e_dual negative & positive
             for bad_m in (
-                {"browsers": ["chromium"], "suites_passed": 12, "suites_failed": 0},
-                {"browsers": ["chromium", "webkit"], "suites_passed": 10, "suites_failed": 0},
-                {"browsers": ["chromium", "webkit"], "suites_passed": 12, "suites_failed": 1},
+                {"browsers": ["chromium"], "suites_passed": 10, "suites_failed": 0},
+                {"browsers": ["chromium", "webkit"], "suites_passed": 8, "suites_failed": 0},
+                {"browsers": ["chromium", "webkit"], "suites_passed": 10, "suites_failed": 1},
             ):
                 gate_attestation.record_attested_receipt(repo, "web_e2e_dual", "PASS", bad_m, commit=sha, receipts_dir=receipts)
                 ok, _, _, _, _, _ = gate_attestation.verify_receipts(receipts, sha, ["web_e2e_dual"], repo=repo)
                 self.assertFalse(ok, f"expected web_e2e_dual reject for {bad_m}")
             gate_attestation.record_attested_receipt(
-                repo, "web_e2e_dual", "PASS", {"browsers": ["webkit", "chromium"], "suites_passed": 12, "suites_failed": 0},
+                repo, "web_e2e_dual", "PASS", {"browsers": ["webkit", "chromium"], "suites_passed": 10, "suites_failed": 0},
                 commit=sha, receipts_dir=receipts,
             )
             ok, _, _, _, _, _ = gate_attestation.verify_receipts(receipts, sha, ["web_e2e_dual"], repo=repo)
@@ -2395,7 +2395,7 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             r_dirty_ok = _run(["bash", "scripts/verify-fast-ci.sh", "--no-receipt"], cwd=repo, env=env, check=False)
             self.assertEqual(r_dirty_ok.returncode, 0, r_dirty_ok.stdout + r_dirty_ok.stderr)
 
-    def test_verify_fast_ci_runner_does_not_swallow_ui_bundle_failure_when_eink_js_is_valid(self) -> None:
+    def test_verify_fast_ci_runner_does_not_swallow_ui_bundle_failure_when_reader_return_js_is_valid(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-runner-fastci-fail-") as td:
             root = Path(td)
             repo = _init_temp_repo(root)
@@ -2404,16 +2404,16 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             denylist.write_text("# empty\n", encoding="utf-8")
 
             (repo / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
-            (repo / "internal" / "httpserver" / "static" / "eink").mkdir(parents=True, exist_ok=True)
+            (repo / "android" / "app" / "src" / "main" / "assets").mkdir(parents=True, exist_ok=True)
             shutil.copy2(SCRIPTS_DIR / "verify-fast-ci.sh", repo / "scripts" / "verify-fast-ci.sh")
             shutil.copy2(PRIVACY_SCANNER, repo / "scripts" / "privacy-history-scan.py")
             shutil.copy2(ATTEST_TOOL, repo / "scripts" / "lib" / "gate_attestation.py")
             shutil.copy2(GATES_TOOL, repo / "scripts" / "compute-required-gates.py")
             os.chmod(repo / "scripts" / "verify-fast-ci.sh", 0o755)
 
-            # ui-bundle.cjs fails (exit 1) while eink.js is syntactically valid (node --check exits 0)
+            # ui-bundle.cjs fails (exit 1) while reader-return.js is syntactically valid (node --check exits 0)
             (repo / "scripts" / "ui-bundle.cjs").write_text("console.error('bundle drift'); process.exit(1);\n", encoding="utf-8")
-            (repo / "internal" / "httpserver" / "static" / "eink" / "eink.js").write_text("var einkOk = 1;\n", encoding="utf-8")
+            (repo / "android" / "app" / "src" / "main" / "assets" / "reader-return.js").write_text("var returnOk = 1;\n", encoding="utf-8")
             (repo / "scripts" / "sample.test.cjs").write_text(
                 "const test = require('node:test'); test('ok', () => {});\n", encoding="utf-8"
             )
@@ -2434,22 +2434,22 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             })
 
             r_fail = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=env, check=False)
-            self.assertNotEqual(r_fail.returncode, 0, "verify-fast-ci.sh must fail when ui-bundle.cjs exits 1 even if eink.js is valid")
+            self.assertNotEqual(r_fail.returncode, 0, "verify-fast-ci.sh must fail when ui-bundle.cjs exits 1 even if reader-return.js is valid")
             self.assertFalse((receipts / f"{sha1}.json").exists(), "must never attest fast_ci receipt on ui-bundle failure")
 
-            # Conversely, ui-bundle.cjs exits 0 while eink.js has a syntax error -> must fail and write no receipt
+            # Conversely, ui-bundle.cjs exits 0 while reader-return.js has a syntax error -> must fail and write no receipt
             (repo / "scripts" / "ui-bundle.cjs").write_text("process.exit(0);\n", encoding="utf-8")
-            (repo / "internal" / "httpserver" / "static" / "eink" / "eink.js").write_text("function broken( {\n", encoding="utf-8")
+            (repo / "android" / "app" / "src" / "main" / "assets" / "reader-return.js").write_text("function broken( {\n", encoding="utf-8")
             _run(["git", "add", "."], cwd=repo)
-            _run(["git", "commit", "-q", "-m", "chore: broken eink.js fixture"], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: broken reader-return.js fixture"], cwd=repo)
             sha2 = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
 
-            r_eink_fail = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=env, check=False)
-            self.assertNotEqual(r_eink_fail.returncode, 0, "verify-fast-ci.sh must fail on eink.js syntax error")
-            self.assertFalse((receipts / f"{sha2}.json").exists(), "must never attest fast_ci receipt on eink.js syntax error")
+            r_syntax_fail = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=env, check=False)
+            self.assertNotEqual(r_syntax_fail.returncode, 0, "verify-fast-ci.sh must fail on reader-return.js syntax error")
+            self.assertFalse((receipts / f"{sha2}.json").exists(), "must never attest fast_ci receipt on reader-return.js syntax error")
 
             # Mid-run HEAD drift (TOCTOU): test advances HEAD cleanly mid-run -> runner must reject attestation!
-            (repo / "internal" / "httpserver" / "static" / "eink" / "eink.js").write_text("var einkOk = 2;\n", encoding="utf-8")
+            (repo / "android" / "app" / "src" / "main" / "assets" / "reader-return.js").write_text("var returnOk = 2;\n", encoding="utf-8")
             (repo / "scripts" / "test_sample.py").write_text(
                 "import subprocess, unittest\n"
                 "class T(unittest.TestCase):\n"
@@ -2575,7 +2575,7 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             self.assertTrue(rec2["gates"]["fast_ci"]["metrics"]["govulncheck_checked"])
             self.assertTrue(rec2["gates"]["fast_ci"]["metrics"]["ui_tsc_checked"])
 
-    def test_verify_web_e2e_dual_runner_runs_12_of_12_and_attests(self) -> None:
+    def test_verify_web_e2e_dual_runner_runs_10_of_10_and_attests(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-runner-webe2e-") as td:
             root = Path(td)
             repo = _init_temp_repo(root)
@@ -2587,7 +2587,7 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             os.chmod(repo / "scripts" / "verify-web-e2e-dual.sh", 0o755)
 
             log_file = root / "runs.log"
-            for name in ("bubble", "eink", "kobo", "progress", "series_detail", "swipe"):
+            for name in ("bubble", "kobo", "progress", "series_detail", "swipe"):
                 (repo / "web" / "reader" / f"{name}.e2e.py").write_text(
                     "import os, sys\n"
                     f"open({str(log_file)!r}, 'a').write(os.environ['FK115_E2E_BROWSER'] + ':{name}\\n')\n",
@@ -2599,7 +2599,7 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
                 encoding="utf-8",
             )
             _run(["git", "add", "."], cwd=repo)
-            _run(["git", "commit", "-q", "-m", "chore: stub 6 e2e suites"], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: stub 5 e2e suites"], cwd=repo)
             sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
 
             fake_server = root / "fake-server"
@@ -2618,7 +2618,7 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             lines = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 12)
+            self.assertEqual(len(lines), 10)
             ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["web_e2e_dual"], repo=repo)
             self.assertTrue(ok, reasons)
 
@@ -3501,7 +3501,7 @@ class PrePushHookE2ETests(unittest.TestCase):
                 clone,
                 "web_e2e_dual",
                 "PASS",
-                {"browsers": ["chromium", "webkit"], "suites_passed": 12, "suites_failed": 0},
+                {"browsers": ["chromium", "webkit"], "suites_passed": 10, "suites_failed": 0},
                 commit=tag_sha,
                 runner="scripts/verify-web-e2e-dual.sh",
                 receipts_dir=receipts,
@@ -4335,7 +4335,7 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
                     repo,
                     "web_e2e_dual",
                     "PASS",
-                    {"browsers": ["chromium", "webkit"], "suites_passed": 12, "suites_failed": 0},
+                    {"browsers": ["chromium", "webkit"], "suites_passed": 10, "suites_failed": 0},
                     commit=sha,
                     receipts_dir=receipts,
                 )
@@ -4514,7 +4514,7 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
                 repo, "real_bubble_5a", "PARTIAL", _valid_real_bubble_partial_metrics(), commit=bad_anc, receipts_dir=receipts
             )
             gate_attestation.record_attested_receipt(
-                repo, "web_e2e_dual", "PASS", {"browsers": ["chromium", "webkit"], "suites_passed": 12, "suites_failed": 0},
+                repo, "web_e2e_dual", "PASS", {"browsers": ["chromium", "webkit"], "suites_passed": 10, "suites_failed": 0},
                 commit=bad_anc, receipts_dir=receipts,
             )
             # Tamper web_e2e_dual HMAC on ancestor
@@ -6011,7 +6011,7 @@ class TestArchV33TenStagePartialAndRunnersTests(unittest.TestCase):
             "docs/GUIDE.md",
             "README.md",
             "internal/httpserver/static/ui/src/00-core.js",
-            "internal/httpserver/static/eink/eink.js",
+            "internal/httpserver/static/ui/app.css",
             "android/app/src/main/App.kt",
             "web/reader/host/BubbleHost.ts",
             "internal/kobo/service.go",

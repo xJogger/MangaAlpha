@@ -61,7 +61,8 @@ public class MainActivityEinkTest {
     }
 
     @Test public void missingWebViewShowsNativeFallbackWithoutInitializingTheProvider() {
-        einkPreferences();
+        AppBootstrapPrefs prefs = new AppBootstrapPrefs(RuntimeEnvironment.getApplication());
+        prefs.useRemote(SERVER);
         ShadowWebViewProvider.installed = false;
         try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity = controller.get();
@@ -70,14 +71,21 @@ public class MainActivityEinkTest {
             findText(activity.findViewById(android.R.id.content), "在系统浏览器中打开").performClick();
             Intent browser = shadowOf(activity).getNextStartedActivity();
             assertEquals(Intent.ACTION_VIEW, browser.getAction());
-            assertEquals(SERVER + "/eink", browser.getDataString());
+            assertEquals(SERVER + "/", browser.getDataString());
             findText(activity.findViewById(android.R.id.content), "打开手机端设置").performClick();
             assertEquals(SettingsActivity.class.getName(), shadowOf(activity).getNextStartedActivity().getComponent().getClassName());
+            findText(activity.findViewById(android.R.id.content), "切换电纸书原生纯黑白书架（零 WebView 兼容）").performClick();
+            shadowOf(Looper.getMainLooper()).idle();
+            assertTrue(prefs.isEinkMode());
+            assertEquals(EinkBookshelfActivity.class.getName(), shadowOf(activity).getNextStartedActivity().getComponent().getClassName());
+            assertTrue(activity.isFinishing());
+            assertEquals(0, ShadowServiceWorkerController.attempts);
         }
     }
 
     @Test public void brokenProviderCanBeRetried() {
-        einkPreferences();
+        AppBootstrapPrefs prefs = new AppBootstrapPrefs(RuntimeEnvironment.getApplication());
+        prefs.useRemote(SERVER);
         ShadowServiceWorkerController.broken = true;
         try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity = controller.get();
@@ -87,7 +95,40 @@ public class MainActivityEinkTest {
             findText(activity.findViewById(android.R.id.content), "重试").performClick();
             shadowOf(Looper.getMainLooper()).idle();
             assertEquals(2, ShadowServiceWorkerController.attempts);
-            assertEquals(SERVER + "/eink", shadowOf(shelf(activity)).getLastLoadedUrl());
+            assertEquals(SERVER + "/?standard=1", shadowOf(shelf(activity)).getLastLoadedUrl());
+        }
+    }
+
+    @Test public void einkRemoteLaunchesNativeBookshelfDirectlyWithoutTouchingWebView() {
+        einkPreferences();
+        ShadowWebViewProvider.installed = false;
+        ShadowServiceWorkerController.broken = true;
+        try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = controller.get();
+            shadowOf(Looper.getMainLooper()).idle();
+            Intent launched = shadowOf(activity).getNextStartedActivity();
+            assertNotNull("einkMode must launch native EinkBookshelfActivity", launched);
+            assertEquals(EinkBookshelfActivity.class.getName(), launched.getComponent().getClassName());
+            assertTrue(activity.isFinishing());
+            assertEquals("einkMode must never initialize WebView/ServiceWorker", 0, ShadowServiceWorkerController.attempts);
+        }
+    }
+
+    @Test public void einkLocalStartsReaderServiceAndLaunchesNativeBookshelfDirectly() {
+        AppBootstrapPrefs prefs = new AppBootstrapPrefs(RuntimeEnvironment.getApplication());
+        prefs.useLocal(true);
+        ShadowWebViewProvider.installed = false;
+        try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = controller.get();
+            shadowOf(Looper.getMainLooper()).idle();
+            Intent serviceIntent = shadowOf(RuntimeEnvironment.getApplication()).getNextStartedService();
+            assertNotNull("LOCAL + einkMode must start ReaderService", serviceIntent);
+            assertEquals(ReaderService.class.getName(), serviceIntent.getComponent().getClassName());
+            Intent launched = shadowOf(activity).getNextStartedActivity();
+            assertNotNull("LOCAL + einkMode must launch native EinkBookshelfActivity", launched);
+            assertEquals(EinkBookshelfActivity.class.getName(), launched.getComponent().getClassName());
+            assertTrue(activity.isFinishing());
+            assertEquals(0, ShadowServiceWorkerController.attempts);
         }
     }
 
@@ -122,21 +163,26 @@ public class MainActivityEinkTest {
         return null;
     }
 
-    @Test public void switchingModesOnTheSameServerLoadsTheStandardShelfImmediately() {
-        AppBootstrapPrefs prefs = einkPreferences();
+    @Test public void switchingFromStandardRemoteToEinkLaunchesNativeBookshelfImmediately() {
+        AppBootstrapPrefs prefs = new AppBootstrapPrefs(RuntimeEnvironment.getApplication());
+        prefs.useRemote(SERVER);
         try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity = controller.get();
             shadowOf(Looper.getMainLooper()).idle();
-            assertEquals(SERVER + "/eink", shadowOf(shelf(activity)).getLastLoadedUrl());
-
-            prefs.useRemote(SERVER);
-            shadowOf(Looper.getMainLooper()).idle();
             assertEquals(SERVER + "/?standard=1", shadowOf(shelf(activity)).getLastLoadedUrl());
+
+            prefs.useEinkRemote(SERVER);
+            shadowOf(Looper.getMainLooper()).idle();
+            Intent launched = shadowOf(activity).getNextStartedActivity();
+            assertNotNull(launched);
+            assertEquals(EinkBookshelfActivity.class.getName(), launched.getComponent().getClassName());
+            assertTrue(activity.isFinishing());
         }
     }
 
     @Test public void onlyTheSettingsLinkWithAUserGestureOpensNativeSettings() {
-        einkPreferences();
+        AppBootstrapPrefs prefs = new AppBootstrapPrefs(RuntimeEnvironment.getApplication());
+        prefs.useRemote(SERVER);
         try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity = controller.get();
             shadowOf(Looper.getMainLooper()).idle();

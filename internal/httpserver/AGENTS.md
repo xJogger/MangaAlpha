@@ -1,12 +1,12 @@
 # internal/httpserver/AGENTS.md
 
-> 修改本目录路由、中间件、封面/页图响应、Kobo/OPDS 协议或前端 `static/ui/src/` / `static/eink/` 前，必须先查阅 [docs/INVARIANTS.md](../../docs/INVARIANTS.md) 及分片 [01-shelf-http-and-auth.md](../../docs/invariants/01-shelf-http-and-auth.md)、[03-union-archive-and-watch.md](../../docs/invariants/03-union-archive-and-watch.md)、[04-kobo-feedback-and-ops.md](../../docs/invariants/04-kobo-feedback-and-ops.md)、[05-scrape-cjk-extmeta-and-netguard.md](../../docs/invariants/05-scrape-cjk-extmeta-and-netguard.md)、[06-webui-eink-and-android-shell.md](../../docs/invariants/06-webui-eink-and-android-shell.md)。
+> 修改本目录路由、中间件、封面/页图响应、Kobo/OPDS 协议或前端 `static/ui/src/` 前，必须先查阅 [docs/INVARIANTS.md](../../docs/INVARIANTS.md) 及分片 [01-shelf-http-and-auth.md](../../docs/invariants/01-shelf-http-and-auth.md)、[03-union-archive-and-watch.md](../../docs/invariants/03-union-archive-and-watch.md)、[04-kobo-feedback-and-ops.md](../../docs/invariants/04-kobo-feedback-and-ops.md)、[05-scrape-cjk-extmeta-and-netguard.md](../../docs/invariants/05-scrape-cjk-extmeta-and-netguard.md)、[06-webui-eink-and-android-shell.md](../../docs/invariants/06-webui-eink-and-android-shell.md)。
 
 ## 关键文件
 
 - `server.go` / `komga.go` / `admin.go` / `admin_settings_cache.go` / `admin_jobs_metadata.go`：鉴权、CSRF、封面/页图、书库/设置/缓存与任务/元数据管理接口。
-- `kobo.go` / `kobo_sync.go` / `opds.go` / `low_bandwidth.go`：Kobo、OPDS 与省流重采样边界。
-- `static/ui/src/*.js` / `static/ui/app.css` / `static/eink/eink.js`：模块化 SPA、双主题样式与电纸书壳。
+- `kobo.go` / `kobo_sync.go` / `opds.go` / `low_bandwidth.go` / `eink_offload.go` / `eink.go`：Kobo、OPDS、省流重采样、电纸书算力卸载与 `/eink` 零 JS 静态指引页。
+- `static/ui/src/*.js` / `static/ui/app.css`：模块化 SPA 与双主题样式。
 - `invariants_gate*_test.go`（`invariants_gate_test.go` 底座 + `ledger`/`seals_salts`/`http_shelf`/`db_union`/`scrape_ops`/`filesize` 6 分册）/ `v40_w2a_test.go`：架构门禁、行数棘轮与契约回归单测。
 
 ## 硬边界（6 条）
@@ -29,7 +29,7 @@
 ## 本地验证
 
 ```bash
-node scripts/ui-bundle.cjs --check && node --check internal/httpserver/static/eink/eink.js
+node scripts/ui-bundle.cjs --check && node --check android/app/src/main/assets/reader-return.js
 node --test scripts/invariants-gate.test.cjs scripts/ui-series-and-covers.test.cjs
 go test -race ./internal/httpserver -run 'TestInvariant|TestW2A'
 ```

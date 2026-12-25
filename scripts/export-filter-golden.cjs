@@ -91,19 +91,37 @@ function sampleKernel(x, mode) {
 }
 
 function kernelSupport(mode) {
-  if (mode === 'bilinear') return 1.0;
+  if (mode === 'bilinear' || mode === 'area') return 1.0;
   if (mode === 'mitchell' || mode === 'bicubic') return 2.0;
   return 3.0;
 }
 
+function evalAxisWeight(center, srcCoord, scale, ratio, mode) {
+  if (mode === 'area') {
+    const radius = (scale + 1.0) * 0.5;
+    const dist = Math.abs(center - srcCoord);
+    const w = Math.min(Math.min(scale, 1.0), radius - dist);
+    return w > 0.0 ? w : 0.0;
+  }
+  return sampleKernel((center - srcCoord) / ratio, mode);
+}
+
+function computeAxisRadius(scale, mode) {
+  if (mode === 'area') {
+    const r = Math.ceil((scale + 1.0) * 0.5);
+    return Math.max(1, Math.min(MAX_TAPS - 1, r));
+  }
+  const ratio = Math.max(1.0, scale);
+  return Math.max(1, Math.min(MAX_TAPS - 1, Math.floor(kernelSupport(mode) * ratio + 0.5)));
+}
+
 /**
- * Separable premultiplied-alpha Gaussian low-pass descreen matching
- * `DESCREEN_H_FRAGMENT` / `DESCREEN_V_FRAGMENT` in WebGLFilterRenderer.ts.
+ * Separable premultiplied-alpha Gaussian low-pass descreen for an explicit sigma,
+ * matching `DESCREEN_H_FRAGMENT` / `DESCREEN_V_FRAGMENT` in WebGLFilterRenderer.ts.
  */
-function descreenRgba(srcRgba, width, height, descreenStrength) {
+function descreenRgbaBySigma(srcRgba, width, height, sigma) {
   const out = new Uint8Array(srcRgba);
-  if (descreenStrength <= 0 || width <= 0 || height <= 0) return out;
-  const sigma = Math.max(0.3, 0.3 + (descreenStrength / 100) * 2.4);
+  if (!(sigma >= 0.30) || width <= 0 || height <= 0) return out;
   const radius = Math.min(10, Math.max(1, Math.ceil(sigma * 2.5)));
   const kernel = new Float64Array(radius * 2 + 1);
   let kernelSum = 0;
@@ -176,6 +194,16 @@ function descreenRgba(srcRgba, width, height, descreenStrength) {
 }
 
 /**
+ * Separable premultiplied-alpha Gaussian low-pass descreen matching
+ * `DESCREEN_H_FRAGMENT` / `DESCREEN_V_FRAGMENT` in WebGLFilterRenderer.ts.
+ */
+function descreenRgba(srcRgba, width, height, descreenStrength) {
+  if (descreenStrength <= 0 || width <= 0 || height <= 0) return new Uint8Array(srcRgba);
+  const sigma = Math.max(0.3, 0.3 + (descreenStrength / 100) * 2.4);
+  return descreenRgbaBySigma(srcRgba, width, height, sigma);
+}
+
+/**
  * Separable premultiplied-alpha resampling matching `H_RESAMPLE_FRAGMENT`
  * (unclamped floating intermediate) + `V_RESAMPLE_FRAGMENT` in WebGLFilterRenderer.ts.
  */
@@ -186,7 +214,7 @@ function resampleRgba(srcRgba, srcW, srcH, dstW, dstH, mode) {
   const horiz = new Float64Array(dstW * srcH * 4);
   const scaleX = srcW / dstW;
   const ratioX = Math.max(1.0, scaleX);
-  const radiusX = Math.min(MAX_TAPS - 1, Math.floor(kernelSupport(mode) * ratioX + 0.5));
+  const radiusX = computeAxisRadius(scaleX, mode);
 
   for (let y = 0; y < srcH; y += 1) {
     for (let ox = 0; ox < dstW; ox += 1) {
@@ -200,7 +228,7 @@ function resampleRgba(srcRgba, srcW, srcH, dstW, dstH, mode) {
       let weightSum = 0;
       for (let k = -radiusX; k <= radiusX; k += 1) {
         const center = base + k;
-        const weight = sampleKernel((center - srcX) / ratioX, mode);
+        const weight = evalAxisWeight(center, srcX, scaleX, ratioX, mode);
         if (Math.abs(weight) < 1.0e-7) continue;
         const sx = Math.max(0, Math.min(srcW - 1, baseIdx + k));
         const off = (y * srcW + sx) * 4;
@@ -237,7 +265,7 @@ function resampleRgba(srcRgba, srcW, srcH, dstW, dstH, mode) {
   const out = new Uint8Array(dstW * dstH * 4);
   const scaleY = srcH / dstH;
   const ratioY = Math.max(1.0, scaleY);
-  const radiusY = Math.min(MAX_TAPS - 1, Math.floor(kernelSupport(mode) * ratioY + 0.5));
+  const radiusY = computeAxisRadius(scaleY, mode);
 
   for (let oy = 0; oy < dstH; oy += 1) {
     const srcY = (oy + 0.5) * scaleY;
@@ -251,7 +279,7 @@ function resampleRgba(srcRgba, srcW, srcH, dstW, dstH, mode) {
       let weightSum = 0;
       for (let k = -radiusY; k <= radiusY; k += 1) {
         const center = base + k;
-        const weight = sampleKernel((center - srcY) / ratioY, mode);
+        const weight = evalAxisWeight(center, srcY, scaleY, ratioY, mode);
         if (Math.abs(weight) < 1.0e-7) continue;
         const sy = Math.max(0, Math.min(srcH - 1, baseIdx + k));
         const off = (sy * dstW + ox) * 4;
@@ -374,20 +402,35 @@ function usmSharpenRgba(srcRgba, width, height, amount, radius, threshold) {
   return out;
 }
 
-function runSpatialPipeline(srcRgba, srcW, srcH, dstW, dstH, antiMoire) {
+function runSpatialPipeline(srcRgba, srcW, srcH, dstW, dstH, antiMoire, resolveAdaptive) {
   let working = srcRgba;
-  if (antiMoire.enabled && antiMoire.descreen > 0) {
-    working = descreenRgba(working, srcW, srcH, antiMoire.descreen);
+  let effSigma = 0;
+  let hasDescreen = false;
+  let effUSM = 0;
+  if (antiMoire.enabled) {
+    if (antiMoire.scaleAdaptive === false || typeof resolveAdaptive !== 'function') {
+      hasDescreen = antiMoire.descreen > 0;
+      effSigma = hasDescreen ? Math.max(0.3, 0.3 + (antiMoire.descreen / 100) * 2.4) : 0;
+      effUSM = antiMoire.sharpenEnabled && antiMoire.sharpenAmount > 0 ? Math.round(antiMoire.sharpenAmount) : 0;
+    } else {
+      const resolved = resolveAdaptive(srcW, srcH, dstW, dstH, antiMoire);
+      hasDescreen = resolved.hasDescreen;
+      effSigma = resolved.effSigma;
+      effUSM = antiMoire.sharpenEnabled ? resolved.effUSM : 0;
+    }
+  }
+  if (hasDescreen) {
+    working = descreenRgbaBySigma(working, srcW, srcH, effSigma);
   }
   if (srcW !== dstW || srcH !== dstH) {
     working = resampleRgba(working, srcW, srcH, dstW, dstH, antiMoire.interpolation);
   }
-  if (antiMoire.enabled && antiMoire.sharpenEnabled && antiMoire.sharpenAmount > 0) {
+  if (effUSM > 0) {
     working = usmSharpenRgba(
       working,
       dstW,
       dstH,
-      antiMoire.sharpenAmount,
+      effUSM,
       antiMoire.sharpenRadius,
       antiMoire.sharpenThreshold,
     );
@@ -478,6 +521,7 @@ async function buildGoldenDocument() {
     sanitizeMangaFilter,
     computeLevelCurveLUT,
     getMangaFilterSignature,
+    resolveScaleAdaptiveSpatial,
   } = types;
   const { applyColorPipelinePixel } = renderer;
 
@@ -627,6 +671,7 @@ async function buildGoldenDocument() {
         ...DEFAULT_MANGA_FILTER.antiMoire,
         enabled: true,
         descreen: 0,
+        scaleAdaptive: false,
         sharpenEnabled: false,
         ...overrides,
       },
@@ -704,6 +749,7 @@ async function buildGoldenDocument() {
       def.targetWidth,
       def.targetHeight,
       def.antiMoire,
+      resolveScaleAdaptiveSpatial,
     );
     return {
       id: def.id,
@@ -712,6 +758,217 @@ async function buildGoldenDocument() {
       antiMoire: def.antiMoire,
       rgbaHex: rgbaBytesToHex(pixels),
     };
+  });
+
+  const scaleAdaptiveCaseDefs = [
+    // Full-scale parameter parity vectors across all 5 canonical zoom regimes + 0.30.
+    {
+      id: 'adaptive_r100_1200x1600',
+      srcW: 1200,
+      srcH: 1600,
+      dstW: 1200,
+      dstH: 1600,
+      descreen: 25,
+      usmAmount: 40,
+      scaleAdaptive: true,
+      interpolation: 'mitchell',
+    },
+    {
+      id: 'adaptive_r088_1280x1706',
+      srcW: 1280,
+      srcH: 1706,
+      dstW: 1128,
+      dstH: 1504,
+      descreen: 25,
+      usmAmount: 40,
+      scaleAdaptive: true,
+      interpolation: 'mitchell',
+    },
+    {
+      id: 'adaptive_r070_1000x1000',
+      srcW: 1000,
+      srcH: 1000,
+      dstW: 700,
+      dstH: 700,
+      descreen: 25,
+      usmAmount: 40,
+      scaleAdaptive: true,
+      interpolation: 'mitchell',
+    },
+    {
+      id: 'adaptive_r047_2400x3200',
+      srcW: 2400,
+      srcH: 3200,
+      dstW: 1128,
+      dstH: 1504,
+      descreen: 25,
+      usmAmount: 40,
+      scaleAdaptive: true,
+      interpolation: 'mitchell',
+    },
+    {
+      id: 'adaptive_r030_1000x1000',
+      srcW: 1000,
+      srcH: 1000,
+      dstW: 300,
+      dstH: 300,
+      descreen: 25,
+      usmAmount: 40,
+      scaleAdaptive: true,
+      interpolation: 'mitchell',
+    },
+    {
+      id: 'adaptive_r020_2400x3200',
+      srcW: 2400,
+      srcH: 3200,
+      dstW: 480,
+      dstH: 640,
+      descreen: 25,
+      usmAmount: 40,
+      scaleAdaptive: true,
+      interpolation: 'mitchell',
+    },
+    // Compact 32x32 pixel-output parity cases (shared spatialInput) across Go / C++ / TS.
+    {
+      id: 'raster_adaptive_r100_32x32',
+      srcW: 32,
+      srcH: 32,
+      dstW: 32,
+      dstH: 32,
+      descreen: 25,
+      usmAmount: 40,
+      scaleAdaptive: true,
+      interpolation: 'mitchell',
+      withRaster: true,
+    },
+    {
+      id: 'raster_adaptive_r0875_28x28',
+      srcW: 32,
+      srcH: 32,
+      dstW: 28,
+      dstH: 28,
+      descreen: 25,
+      usmAmount: 40,
+      scaleAdaptive: true,
+      interpolation: 'mitchell',
+      withRaster: true,
+    },
+    {
+      id: 'raster_adaptive_r06875_22x22',
+      srcW: 32,
+      srcH: 32,
+      dstW: 22,
+      dstH: 22,
+      descreen: 25,
+      usmAmount: 40,
+      scaleAdaptive: true,
+      interpolation: 'mitchell',
+      withRaster: true,
+    },
+    {
+      id: 'raster_adaptive_r046875_15x15',
+      srcW: 32,
+      srcH: 32,
+      dstW: 15,
+      dstH: 15,
+      descreen: 25,
+      usmAmount: 40,
+      scaleAdaptive: true,
+      interpolation: 'mitchell',
+      withRaster: true,
+    },
+    {
+      id: 'raster_adaptive_r03125_10x10',
+      srcW: 32,
+      srcH: 32,
+      dstW: 10,
+      dstH: 10,
+      descreen: 25,
+      usmAmount: 40,
+      scaleAdaptive: true,
+      interpolation: 'mitchell',
+      withRaster: true,
+    },
+    {
+      id: 'raster_adaptive_area_16x16',
+      srcW: 32,
+      srcH: 32,
+      dstW: 16,
+      dstH: 16,
+      descreen: 25,
+      usmAmount: 40,
+      scaleAdaptive: true,
+      interpolation: 'area',
+      withRaster: true,
+    },
+    {
+      id: 'raster_fixed_r100_32x32',
+      srcW: 32,
+      srcH: 32,
+      dstW: 32,
+      dstH: 32,
+      descreen: 25,
+      usmAmount: 40,
+      scaleAdaptive: false,
+      interpolation: 'mitchell',
+      withRaster: true,
+    },
+  ];
+
+  const scaleAdaptiveCases = scaleAdaptiveCaseDefs.map((def) => {
+    const resolved = resolveScaleAdaptiveSpatial(
+      def.srcW,
+      def.srcH,
+      def.dstW,
+      def.dstH,
+      def.descreen,
+      def.usmAmount,
+      def.scaleAdaptive,
+    );
+    const entry = {
+      id: def.id,
+      srcW: def.srcW,
+      srcH: def.srcH,
+      dstW: def.dstW,
+      dstH: def.dstH,
+      descreen: def.descreen,
+      usmAmount: def.usmAmount,
+      usmRadius: 1.2,
+      usmThreshold: 4,
+      scaleAdaptive: def.scaleAdaptive,
+      interpolation: def.interpolation,
+      expectedScaleRatio: resolved.scaleRatio,
+      expectedAlpha: resolved.alpha,
+      expectedEffSigma: resolved.effSigma,
+      expectedHasDescreen: resolved.hasDescreen,
+      expectedEffUSM: resolved.effUSM,
+    };
+    if (def.withRaster) {
+      const antiMoire = sanitizeMangaFilter({
+        antiMoire: {
+          ...DEFAULT_MANGA_FILTER.antiMoire,
+          enabled: true,
+          interpolation: def.interpolation,
+          descreen: def.descreen,
+          scaleAdaptive: def.scaleAdaptive,
+          sharpenEnabled: def.usmAmount > 0,
+          sharpenAmount: def.usmAmount,
+          sharpenRadius: 1.2,
+          sharpenThreshold: 4,
+        },
+      }).antiMoire;
+      const pixels = runSpatialPipeline(
+        benchmark.rgba,
+        def.srcW,
+        def.srcH,
+        def.dstW,
+        def.dstH,
+        antiMoire,
+        resolveScaleAdaptiveSpatial,
+      );
+      entry.rgbaHex = rgbaBytesToHex(pixels);
+    }
+    return entry;
   });
 
   return {
@@ -737,6 +994,7 @@ async function buildGoldenDocument() {
       rgbaHex: rgbaBytesToHex(benchmark.rgba),
     },
     spatialCases,
+    scaleAdaptiveCases,
   };
 }
 
@@ -776,7 +1034,8 @@ async function main() {
         `${Object.keys(doc.presets).length} presets, ` +
         `${doc.levelLutCases.length} level LUTs, ` +
         `${doc.colorCases.length} color cases x ${doc.colorSamples.length} samples, ` +
-        `${doc.spatialCases.length} spatial cases)`,
+        `${doc.spatialCases.length} spatial cases, ` +
+        `${doc.scaleAdaptiveCases.length} scaleAdaptive cases)`,
     );
     return;
   }
@@ -803,6 +1062,9 @@ module.exports = {
   buildGoldenDocument,
   serializeGoldenDocument,
   buildSpatialBenchmarkImage,
+  evalAxisWeight,
+  computeAxisRadius,
+  descreenRgbaBySigma,
   descreenRgba,
   resampleRgba,
   usmSharpenRgba,

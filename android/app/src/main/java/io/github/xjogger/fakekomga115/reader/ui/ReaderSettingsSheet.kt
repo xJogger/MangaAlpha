@@ -207,36 +207,56 @@ internal fun ReaderSettingsSheet(
         when (selectedTab) {
             0 -> readingModePage(config, effectiveMode, fallbackMode, controls)
             1 -> {
-                if (einkMode && onEinkOffloadChange != null) {
-                    items += einkOffloadSettingBlocks(
-                        config = config.einkOffload,
-                        capabilities = einkOffloadCapabilities,
-                        advancedExpanded = offloadAdvancedExpanded,
-                        onToggleAdvancedExpanded = { offloadAdvancedExpanded = !offloadAdvancedExpanded },
-                        onConfigChange = onEinkOffloadChange,
-                        hasSeriesOverride = controls.perSeries && hasEinkOffloadOverride,
-                        onClearSeriesOverride = onClearSeriesEinkOffload,
+                if (einkMode) {
+                    generalSettingsPage(
+                        config = config,
+                        controls = controls,
+                        showWaterRipple = waterRippleSupported && effectiveMode.isHorizontalPaged,
+                        showLowBandwidth = showLowBandwidth,
+                        lowBandwidthState = lowBandwidthState,
+                        savingLowBandwidth = savingLowBandwidth,
+                        onLowBandwidthChange = onLowBandwidthChange,
+                        onMarkEinkProbeBaseline = onMarkEinkProbeBaseline,
+                        onReportEinkProbe = onReportEinkProbe,
+                        einkProbeBaselineMarked = einkProbeBaselineMarked,
+                        einkProbeBusy = einkProbeBusy,
+                        onBubbleConfigChange = onBubbleConfigChange,
+                        onClearSeriesBubbleConfig = onClearSeriesBubbleConfig,
+                        hasBubbleOverride = hasBubbleOverride,
+                        bubbleUnavailableReason = bubbleUnavailableReason,
+                    )
+                } else {
+                    if (showLowBandwidth) {
+                        lowBandwidthBlocks(lowBandwidthState, savingLowBandwidth, onLowBandwidthChange)
+                    }
+                    generalSettingsPage(
+                        config = config,
+                        controls = controls,
+                        showWaterRipple = waterRippleSupported && effectiveMode.isHorizontalPaged,
+                        onMarkEinkProbeBaseline = onMarkEinkProbeBaseline,
+                        onReportEinkProbe = onReportEinkProbe,
+                        einkProbeBaselineMarked = einkProbeBaselineMarked,
+                        einkProbeBusy = einkProbeBusy,
+                        onBubbleConfigChange = onBubbleConfigChange,
+                        onClearSeriesBubbleConfig = onClearSeriesBubbleConfig,
+                        hasBubbleOverride = hasBubbleOverride,
+                        bubbleUnavailableReason = bubbleUnavailableReason,
                     )
                 }
-                if (showLowBandwidth) {
-                    lowBandwidthBlocks(lowBandwidthState, savingLowBandwidth, onLowBandwidthChange)
-                }
-                generalSettingsPage(
-                    config = config,
-                    controls = controls,
-                    showWaterRipple = waterRippleSupported && effectiveMode.isHorizontalPaged,
-                    onMarkEinkProbeBaseline = onMarkEinkProbeBaseline,
-                    onReportEinkProbe = onReportEinkProbe,
-                    einkProbeBaselineMarked = einkProbeBaselineMarked,
-                    einkProbeBusy = einkProbeBusy,
-                    onBubbleConfigChange = onBubbleConfigChange,
-                    onClearSeriesBubbleConfig = onClearSeriesBubbleConfig,
-                    hasBubbleOverride = hasBubbleOverride,
-                    bubbleUnavailableReason = bubbleUnavailableReason,
-                )
             }
             ReaderColorTab -> {
                 if (einkMode) {
+                    if (onEinkOffloadChange != null) {
+                        items += einkOffloadSettingBlocks(
+                            config = config.einkOffload,
+                            capabilities = einkOffloadCapabilities,
+                            advancedExpanded = offloadAdvancedExpanded,
+                            onToggleAdvancedExpanded = { offloadAdvancedExpanded = !offloadAdvancedExpanded },
+                            onConfigChange = onEinkOffloadChange,
+                            hasSeriesOverride = controls.perSeries && hasEinkOffloadOverride,
+                            onClearSeriesOverride = onClearSeriesEinkOffload,
+                        )
+                    }
                     einkColorFilterPage(
                         config = config,
                         controls = controls,
@@ -503,7 +523,7 @@ private fun SettingBlocks.readingModePage(
             }
             choices("单页并排合并双页", "spreadCombine", config.spreadCombine, SpreadCombineMode.entries, { it.label }, controls)
             if (config.spreadCombine != SpreadCombineMode.NONE) {
-                toggle("双页首页单放偏移", "shiftDoublePages", config.shiftDoublePages, controls)
+                toggle("双页首页单放", "shiftDoublePages", config.shiftDoublePages, controls)
             }
         }
         choices("点击区域方案", "pagerTapLayout", config.pagerTapLayout, TapLayout.entries, { it.label }, controls)
@@ -565,6 +585,10 @@ private fun SettingBlocks.generalSettingsPage(
     config: ReaderConfigSnapshot,
     controls: ReaderSettingControls,
     showWaterRipple: Boolean,
+    showLowBandwidth: Boolean = false,
+    lowBandwidthState: LowBandwidthState? = null,
+    savingLowBandwidth: Boolean = false,
+    onLowBandwidthChange: (Boolean) -> Unit = {},
     onMarkEinkProbeBaseline: (() -> Unit)? = null,
     onReportEinkProbe: (() -> Unit)? = null,
     einkProbeBaselineMarked: Boolean = false,
@@ -574,9 +598,75 @@ private fun SettingBlocks.generalSettingsPage(
     hasBubbleOverride: Boolean = false,
     bubbleUnavailableReason: String? = null,
 ) {
-    if (!einkMode) choices("背景颜色", "background", config.background, ReaderBackground.entries, { it.label }, controls)
+    if (einkMode) {
+        // Common e-ink controls aligned across Android and KOReader (D3).
+        toggle("显示底部页码", "showPageNumber", config.showPageNumber, controls)
+        toggle("始终显示切卷过渡页", "alwaysShowChapterTransition", config.alwaysShowChapterTransition, controls)
+        toggle("显示点击区引导", "showTapZonesOverlay", config.showTapZonesOverlay, controls)
+        toggle("反转音量键", "invertVolumeKeys", config.invertVolumeKeys, controls)
+        toggle("全刷消残影频率", "flashOnPageChange", config.flashOnPageChange, controls)
+        if (config.flashOnPageChange) {
+            numberSetting("全刷间隔", "flashEveryPages", config.flashEveryPages, 1..10, controls, suffix = " 页")
+        } else {
+            add { Text("默认每 $EinkDefaultFlashInterval 次翻页全刷一次。", style = MaterialTheme.typography.bodySmall) }
+        }
+        // Android-specific e-ink controls.
+        if (showLowBandwidth) {
+            lowBandwidthBlocks(lowBandwidthState, savingLowBandwidth, onLowBandwidthChange)
+        }
+        choices("缩放采样", "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { it.label }, controls)
+        if (showWaterRipple) {
+            choices(
+                "水波纹翻页", "waterRippleMode", config.waterRippleMode, WaterRippleMode.entries, { it.label },
+                controls.copy(perSeries = false),
+            )
+        }
+        toggle("全屏沉浸模式", "fullscreen", config.fullscreen, controls)
+        if (config.fullscreen) toggle("延伸至刘海/挖孔区域", "drawUnderCutout", config.drawUnderCutout, controls)
+        toggle("保持屏幕常亮", "keepScreenOn", config.keepScreenOn, controls)
+        choices("页码按钮位置", "navBarMode", config.navBarMode, NavBarMode.entries, { it.label }, controls)
+        if (config.navBarMode != NavBarMode.BOTTOM) {
+            numberSetting("侧栏高度", "verticalNavHeightPercent", config.verticalNavHeightPercent, 65..100, controls, suffix = "%")
+            if (config.navBarMode == NavBarMode.PORTRAIT_VERTICAL || config.navBarMode == NavBarMode.LANDSCAPE_VERTICAL) {
+                toggle("侧栏靠右", "verticalNavSideRight", config.verticalNavSideRight, controls)
+            }
+        }
+        bubbleSettingsBlocks(
+            bubbleConfig = config.bubbleConfig,
+            controls = controls,
+            onBubbleConfigChange = onBubbleConfigChange,
+            onClearSeriesBubbleConfig = onClearSeriesBubbleConfig,
+            hasBubbleOverride = hasBubbleOverride,
+            bubbleUnavailableReason = bubbleUnavailableReason,
+        )
+        if (onMarkEinkProbeBaseline != null && onReportEinkProbe != null) {
+            add { Text("墨水屏硬件探测（免 ADB）", style = MaterialTheme.typography.titleSmall) }
+            add {
+                Text(
+                    when {
+                        einkProbeBusy -> "正在探测并上报硬件信息…"
+                        einkProbeBaselineMarked -> "已记录基线，切换系统阅读器翻页后可切回上报"
+                        else -> "先记录基线，切到系统阅读器翻页后再切回上报"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            add {
+                EinkButton("记录基线（翻页前点）", Modifier.fillMaxWidth(), enabled = !einkProbeBusy) {
+                    onMarkEinkProbeBaseline()
+                }
+            }
+            add {
+                EinkButton("探测并上报硬件信息", Modifier.fillMaxWidth(), enabled = !einkProbeBusy) {
+                    onReportEinkProbe()
+                }
+            }
+        }
+        return
+    }
+    choices("背景颜色", "background", config.background, ReaderBackground.entries, { it.label }, controls)
     choices("缩放采样", "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { it.label }, controls)
-    if (!einkMode) toggle("翻页平滑动画", "pageTransitions", config.pageTransitions, controls)
+    toggle("翻页平滑动画", "pageTransitions", config.pageTransitions, controls)
     if (showWaterRipple) {
         choices(
             "水波纹翻页", "waterRippleMode", config.waterRippleMode, WaterRippleMode.entries, { it.label },
@@ -588,16 +678,16 @@ private fun SettingBlocks.generalSettingsPage(
     if (config.fullscreen) toggle("延伸至刘海/挖孔区域", "drawUnderCutout", config.drawUnderCutout, controls)
     toggle("保持屏幕常亮", "keepScreenOn", config.keepScreenOn, controls)
     toggle("始终显示切卷过渡页", "alwaysShowChapterTransition", config.alwaysShowChapterTransition, controls)
-    toggle(if (einkMode) "显示点击区引导" else "显示点击区彩色引导", "showTapZonesOverlay", config.showTapZonesOverlay, controls)
-    choices(if (einkMode) "页码按钮位置" else "进度滑块位置", "navBarMode", config.navBarMode, NavBarMode.entries, { it.label }, controls)
+    toggle("显示点击区彩色引导", "showTapZonesOverlay", config.showTapZonesOverlay, controls)
+    choices("进度滑块位置", "navBarMode", config.navBarMode, NavBarMode.entries, { it.label }, controls)
     if (config.navBarMode != NavBarMode.BOTTOM) {
-        numberSetting(if (einkMode) "侧栏高度" else "侧面滑块高度", "verticalNavHeightPercent", config.verticalNavHeightPercent, 65..100, controls, suffix = "%")
+        numberSetting("侧面滑块高度", "verticalNavHeightPercent", config.verticalNavHeightPercent, 65..100, controls, suffix = "%")
         if (config.navBarMode == NavBarMode.PORTRAIT_VERTICAL || config.navBarMode == NavBarMode.LANDSCAPE_VERTICAL) {
-            toggle(if (einkMode) "侧栏靠右" else "侧面滑块靠右", "verticalNavSideRight", config.verticalNavSideRight, controls)
+            toggle("侧面滑块靠右", "verticalNavSideRight", config.verticalNavSideRight, controls)
         }
     }
-    if (!einkMode) toggle("音量键翻页", "volumeKeys", config.volumeKeys, controls)
-    if (einkMode || config.volumeKeys) toggle("反转音量键", "invertVolumeKeys", config.invertVolumeKeys, controls)
+    toggle("音量键翻页", "volumeKeys", config.volumeKeys, controls)
+    if (config.volumeKeys) toggle("反转音量键", "invertVolumeKeys", config.invertVolumeKeys, controls)
     bubbleSettingsBlocks(
         bubbleConfig = config.bubbleConfig,
         controls = controls,
@@ -606,40 +696,12 @@ private fun SettingBlocks.generalSettingsPage(
         hasBubbleOverride = hasBubbleOverride,
         bubbleUnavailableReason = bubbleUnavailableReason,
     )
-    toggle(if (einkMode) "自定义全刷间隔" else "墨水屏刷新消残影", "flashOnPageChange", config.flashOnPageChange, controls)
+    toggle("墨水屏刷新消残影", "flashOnPageChange", config.flashOnPageChange, controls)
     if (config.flashOnPageChange) {
-        if (!einkMode) {
-            choices("闪屏颜色", "flashColor", config.flashColor, FlashColor.entries, { it.label }, controls)
-            numberSetting("闪屏时长", "flashDurationMillis", config.flashDurationMillis, 100..1500, controls, step = 50, suffix = " ms")
-        }
-        numberSetting(if (einkMode) "全刷间隔" else "闪屏间隔", "flashEveryPages", config.flashEveryPages, 1..10, controls, suffix = " 页")
-    } else if (einkMode) {
-        add { Text("默认每 $EinkDefaultFlashInterval 次翻页全刷一次。", style = MaterialTheme.typography.bodySmall) }
+        choices("闪屏颜色", "flashColor", config.flashColor, FlashColor.entries, { it.label }, controls)
+        numberSetting("闪屏时长", "flashDurationMillis", config.flashDurationMillis, 100..1500, controls, step = 50, suffix = " ms")
+        numberSetting("闪屏间隔", "flashEveryPages", config.flashEveryPages, 1..10, controls, suffix = " 页")
     }
-    if (einkMode && onMarkEinkProbeBaseline != null && onReportEinkProbe != null) {
-        add { Text("墨水屏硬件探测（免 ADB）", style = MaterialTheme.typography.titleSmall) }
-        add {
-            Text(
-                when {
-                    einkProbeBusy -> "正在探测并上报硬件信息…"
-                    einkProbeBaselineMarked -> "已记录基线，切换系统阅读器翻页后可切回上报"
-                    else -> "先记录基线，切到系统阅读器翻页后再切回上报"
-                },
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-        add {
-            EinkButton("记录基线（翻页前点）", Modifier.fillMaxWidth(), enabled = !einkProbeBusy) {
-                onMarkEinkProbeBaseline()
-            }
-        }
-        add {
-            EinkButton("探测并上报硬件信息", Modifier.fillMaxWidth(), enabled = !einkProbeBusy) {
-                onReportEinkProbe()
-            }
-        }
-    }
-    if (einkMode) return
     add { Text("默认阅读器", style = MaterialTheme.typography.titleSmall) }
     add { DefaultReaderChoices(config, controls) }
 }
@@ -941,6 +1003,7 @@ private fun SettingBlocks.einkColorFilterPage(
         onMangaFilterChange?.invoke(next.sanitize())
     }
     val isCleanContrast = MangaFilterPresetId.match(filter, includeEink = true) == MangaFilterPresetId.EINK_CLEAN_CONTRAST
+    // Group 2: Common local contrast / invert / grayscale controls (D3).
     add {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             EinkButton("原图关闭", Modifier.weight(1f), selected = !filter.hasActiveFilter()) {
@@ -951,6 +1014,40 @@ private fun SettingBlocks.einkColorFilterPage(
             }
         }
     }
+    add {
+        SimpleToggleRow(
+            title = "净底强对比（色阶）",
+            checked = filter.level.enabled,
+            onCheckedChange = { enabled ->
+                val nextLevel = if (enabled && filter.level.black == 0 && filter.level.white == 100 && filter.level.center == 50) {
+                    MangaFilterPresetId.EINK_CLEAN_CONTRAST.filter.level
+                } else {
+                    filter.level.copy(enabled = enabled)
+                }
+                commitFilter(filter.copy(level = nextLevel))
+            },
+        )
+    }
+    if (filter.level.enabled) {
+        add {
+            EinkDirectNumberSetting("输入黑场", filter.level.black, ReaderLevelFilter.MIN_BLACK..ReaderLevelFilter.MAX_BLACK, "%") { next ->
+                commitFilter(filter.copy(level = filter.level.copy(black = next)))
+            }
+        }
+        add {
+            EinkDirectNumberSetting("输入白场", filter.level.white, ReaderLevelFilter.MIN_WHITE..ReaderLevelFilter.MAX_WHITE, "%") { next ->
+                commitFilter(filter.copy(level = filter.level.copy(white = next)))
+            }
+        }
+        add {
+            EinkDirectNumberSetting("伽马中点", filter.level.center, ReaderLevelFilter.MIN_CENTER..ReaderLevelFilter.MAX_CENTER, "%") { next ->
+                commitFilter(filter.copy(level = filter.level.copy(center = next)))
+            }
+        }
+    }
+    toggle("反色模式", "invertedColors", config.invertedColors, controls)
+    toggle("灰度模式", "grayscale", config.grayscale, controls)
+    // Android-only local resampling / brightness / RGBA overlay controls.
     add {
         SimpleToggleRow(
             title = "防撞网重采样",
@@ -991,37 +1088,6 @@ private fun SettingBlocks.einkColorFilterPage(
             }
         }
     }
-    add {
-        SimpleToggleRow(
-            title = "净底强对比（色阶）",
-            checked = filter.level.enabled,
-            onCheckedChange = { enabled ->
-                val nextLevel = if (enabled && filter.level.black == 0 && filter.level.white == 100 && filter.level.center == 50) {
-                    MangaFilterPresetId.EINK_CLEAN_CONTRAST.filter.level
-                } else {
-                    filter.level.copy(enabled = enabled)
-                }
-                commitFilter(filter.copy(level = nextLevel))
-            },
-        )
-    }
-    if (filter.level.enabled) {
-        add {
-            EinkDirectNumberSetting("输入黑场", filter.level.black, ReaderLevelFilter.MIN_BLACK..ReaderLevelFilter.MAX_BLACK, "%") { next ->
-                commitFilter(filter.copy(level = filter.level.copy(black = next)))
-            }
-        }
-        add {
-            EinkDirectNumberSetting("输入白场", filter.level.white, ReaderLevelFilter.MIN_WHITE..ReaderLevelFilter.MAX_WHITE, "%") { next ->
-                commitFilter(filter.copy(level = filter.level.copy(white = next)))
-            }
-        }
-        add {
-            EinkDirectNumberSetting("伽马中点", filter.level.center, ReaderLevelFilter.MIN_CENTER..ReaderLevelFilter.MAX_CENTER, "%") { next ->
-                commitFilter(filter.copy(level = filter.level.copy(center = next)))
-            }
-        }
-    }
     toggle("自定义亮度", "customBrightness", config.customBrightness, controls)
     if (config.customBrightness) {
         numberSetting("亮度", "customBrightnessValue", config.customBrightnessValue, -75..100, controls, suffix = "%", preview = true)
@@ -1034,8 +1100,6 @@ private fun SettingBlocks.einkColorFilterPage(
         numberSetting("不透明度 A", "colorFilterA", config.colorFilterA, 0..255, controls, preview = true)
         choices("滤镜混合模式", "colorFilterBlendMode", config.colorFilterBlendMode, ColorFilterBlendMode.entries, { it.label }, controls)
     }
-    toggle("灰度模式", "grayscale", config.grayscale, controls)
-    toggle("反色模式", "invertedColors", config.invertedColors, controls)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1206,6 +1270,13 @@ private fun ColorFilterAccordionPanel(
                     range = 0..100,
                     onValueChange = { v -> draftSpatialFilter(activeFilter.copy(antiMoire = antiMoire.copy(descreen = v))) },
                     onValueChangeFinished = { commitFilter(activeFilter) },
+                )
+                SimpleToggleRow(
+                    title = "仅大图缩小时自适应生效（推荐）",
+                    checked = antiMoire.scaleAdaptive,
+                    onCheckedChange = { adaptive ->
+                        commitFilter(activeFilter.copy(antiMoire = antiMoire.copy(scaleAdaptive = adaptive)))
+                    },
                 )
                 SimpleToggleRow(
                     title = "1:1 点对点保留（DotKeep）",

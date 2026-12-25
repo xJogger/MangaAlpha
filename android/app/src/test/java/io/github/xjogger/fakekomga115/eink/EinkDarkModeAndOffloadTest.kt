@@ -15,6 +15,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.core.view.WindowCompat
+import io.github.xjogger.fakekomga115.BuildConfig
 import io.github.xjogger.fakekomga115.EinkBookshelfActivity
 import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
@@ -22,6 +23,7 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.data.einkOffloadPageImagePath
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadAntiMoire
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadAppliedOps
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadAvailability
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
@@ -34,6 +36,7 @@ import io.github.xjogger.fakekomga115.reader.model.EinkOffloadPreset
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadRequest
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadResampler
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadResponseMeta
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadSharpen
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadSubrect
 import io.github.xjogger.fakekomga115.reader.model.NativeReaderSettings
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
@@ -81,7 +84,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [23, 34], qualifiers = "zh-rCN-w600dp-h800dp-notnight-mdpi")
+@Config(sdk = [26, 34], qualifiers = "zh-rCN-w600dp-h800dp-notnight-mdpi")
 class EinkDarkModeAndOffloadTest {
     @get:Rule(order = 0)
     val registerTestActivity = object : ExternalResource() {
@@ -764,10 +767,14 @@ class EinkDarkModeAndOffloadTest {
         compose.onNodeWithText("已关闭").assertIsDisplayed().performClick()
         compose.waitForIdle()
         assertTrue(configState.value.enabled)
-        compose.onNodeWithText("均衡清晰").assertIsDisplayed()
-        compose.onNodeWithText("网点极致锐利").assertIsDisplayed().performClick()
+        compose.onNodeWithText("平衡").assertIsDisplayed()
+        compose.onNodeWithText("锐利黑白").assertIsDisplayed().performClick()
         compose.waitForIdle()
         assertEquals(EinkOffloadPreset.CRISP_BW, configState.value.preset)
+        compose.onNodeWithText("极速").assertIsDisplayed()
+        compose.onNodeWithText("抗摩尔纹").assertIsDisplayed()
+        compose.onNodeWithText("服务端抖动").assertIsDisplayed()
+        compose.onNodeWithText("线条锐化").assertIsDisplayed()
     }
 
     @Test
@@ -901,10 +908,87 @@ class EinkDarkModeAndOffloadTest {
         }
         compose.waitForIdle()
         compose.onNodeWithText("服务端实时算力卸载").assertIsDisplayed()
-        compose.onNodeWithText("均衡清晰").assertIsDisplayed()
-        compose.onNodeWithText("网点极致锐利").assertIsDisplayed().performClick()
+        compose.onNodeWithText("平衡").assertIsDisplayed()
+        compose.onNodeWithText("锐利黑白").assertIsDisplayed().performClick()
         compose.waitForIdle()
         assertEquals(EinkOffloadPreset.CRISP_BW, configState.value.preset)
+    }
+
+    @Test
+    fun protocol3ABidirectionalCompatibilityHandlesLegacyV1AndScaleAdaptiveV2Servers() {
+        // 1. Parsing pipeline_rev, spline36/bilinear/bicubic alias, and atkinson16.
+        assertEquals(EinkOffloadResampler.CATMULLROM, EinkOffloadResampler.fromWireOrNull("bicubic"))
+        assertEquals(EinkOffloadResampler.SPLINE36, EinkOffloadResampler.fromWireOrNull("spline36"))
+        assertEquals(EinkOffloadResampler.BILINEAR, EinkOffloadResampler.fromWireOrNull("bilinear"))
+        assertEquals(EinkOffloadDither.ATKINSON16, EinkOffloadDither.fromWireOrNull("atkinson16"))
+
+        val legacyCaps = checkNotNull(
+            EinkOffloadCapabilities.fromJson(
+                JSONObject("""{"enabled":true,"version":1,"dithers":["none","floyd16","bayer16"],"resamplers":["catmullrom","mitchell","lanczos3","area"]}"""),
+            ),
+        )
+        assertEquals(1, legacyCaps.pipelineRev)
+        assertFalse(legacyCaps.supportsScaleAdaptivePipeline)
+        assertFalse(legacyCaps.supportsDither(EinkOffloadDither.ATKINSON16))
+        assertFalse(legacyCaps.supportsResampler(EinkOffloadResampler.BILINEAR))
+
+        val v2Caps = checkNotNull(
+            EinkOffloadCapabilities.fromJson(
+                JSONObject("""{"enabled":true,"version":1,"pipeline_rev":2,"dithers":["none","floyd16","atkinson16","bayer16"],"resamplers":["mitchell","catmullrom","lanczos3","spline36","bilinear","area"]}"""),
+            ),
+        )
+        assertEquals(2, v2Caps.pipelineRev)
+        assertTrue(v2Caps.supportsScaleAdaptivePipeline)
+        assertTrue(v2Caps.supportsDither(EinkOffloadDither.ATKINSON16))
+        assertTrue(v2Caps.supportsResampler(EinkOffloadResampler.SPLINE36))
+        assertTrue(v2Caps.supportsResampler(EinkOffloadResampler.BILINEAR))
+
+        // 2. Legacy server (pipeline_rev=1): 3A guard emits descreen=0, resample=mitchell, usm=0
+        //    and downgrades atkinson16 -> floyd16!
+        val autoAtkinsonCfg = EinkOffloadConfig(
+            enabled = true,
+            preset = EinkOffloadPreset.CRISP_BW,
+            antiMoire = EinkOffloadAntiMoire.AUTO,
+            sharpen = EinkOffloadSharpen.STANDARD,
+            dither = EinkOffloadDither.ATKINSON16.wireValue,
+        )
+        val legacyReq = checkNotNull(
+            EinkOffloadRequest.fromReaderConfig(
+                config = ReaderConfigSnapshot(einkOffload = autoAtkinsonCfg),
+                capabilities = legacyCaps,
+                viewportWidth = 1404,
+                viewportHeight = 1872,
+                cropBorders = true,
+            ),
+        )
+        val legacyParams = legacyReq.toQueryParams().toMap()
+        assertEquals("0", legacyParams["descreen"])
+        assertEquals("mitchell", legacyParams["resample"])
+        assertEquals("0", legacyParams["usm"])
+        assertNull("Legacy server must not receive descreen_adaptive", legacyParams["descreen_adaptive"])
+        assertEquals("floyd16", legacyParams["dither"])
+
+        // 3. Scale-adaptive server (pipeline_rev=2): emits descreen_adaptive=1, descreen=25, usm=40, dither=atkinson16.
+        val v2Req = checkNotNull(
+            EinkOffloadRequest.fromReaderConfig(
+                config = ReaderConfigSnapshot(einkOffload = autoAtkinsonCfg),
+                capabilities = v2Caps,
+                viewportWidth = 1404,
+                viewportHeight = 1872,
+                cropBorders = true,
+            ),
+        )
+        val v2Params = v2Req.toQueryParams().toMap()
+        assertEquals("25", v2Params["descreen"])
+        assertEquals("1", v2Params["descreen_adaptive"])
+        assertEquals("mitchell", v2Params["resample"])
+        assertEquals("40", v2Params["usm"])
+        assertEquals("atkinson16", v2Params["dither"])
+
+        // 4. Semantic JSON round-trip and FlavorEinkHostBridge compile-time edition flag.
+        val roundTripped = EinkOffloadConfig.fromJson(autoAtkinsonCfg.toJson())
+        assertEquals(autoAtkinsonCfg.sanitize(), roundTripped)
+        assertEquals(!BuildConfig.IS_EINK_EDITION, FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH)
     }
 
     // -------------------------------------------------------------------------

@@ -2037,8 +2037,8 @@ def validate_gate_metrics(
         elif sorted(browsers) != ["chromium", "webkit"]:
             errors.append(f"sorted(browsers) must be ['chromium', 'webkit'] (got {sorted(browsers)!r})")
         sp = metrics.get("suites_passed")
-        if not _is_exact_int(sp) or sp != 12:
-            errors.append(f"suites_passed must be 12 (got {sp!r})")
+        if not _is_exact_int(sp) or sp != 10:
+            errors.append(f"suites_passed must be 10 (got {sp!r})")
         sf = metrics.get("suites_failed")
         if not _is_exact_int(sf) or sf != 0:
             errors.append(f"suites_failed must be 0 (got {sf!r})")

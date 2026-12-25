@@ -22,8 +22,8 @@ func FuzzEinkOffloadPipeline(f *testing.F) {
 	_ = png.Encode(&pngBuf, small)
 	seedPNG := pngBuf.Bytes()
 
-	f.Add(seedPNG, "preset=crisp_bw&w=16&h=16&part=right")
-	f.Add(seedPNG, "preset=balanced&rotate=90&descreen=25&usm=60&usm_r=1.0&usm_t=4")
+	f.Add(seedPNG, "preset=crisp_bw&w=16&h=16&part=right&dither=atkinson16&kernel=spline36")
+	f.Add(seedPNG, "preset=balanced&rotate=90&descreen=25&descreen_adaptive=1&usm=60&usm_r=1.15&usm_t=4&kernel=bilinear")
 	f.Add(seedPNG, "preset=fast&subrect=2,2,12,10&crop=1&gray=1&dither=bayer16&fmt=auto")
 	f.Add(seedPNG, "gray=0&anti_rainbow=1&levels=5,95,45&gamma=1.4&invert=1&kernel=mitchell&w=10&h=10")
 	f.Add(seedPNG, "fit=original&w=100&h=100&crop=0")

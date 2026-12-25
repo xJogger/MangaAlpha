@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import io.github.xjogger.fakekomga115.reader.model.ResizeInterpolationMode
 import io.github.xjogger.fakekomga115.reader.model.SpatialFilterSpec
+import io.github.xjogger.fakekomga115.reader.model.resolveScaleAdaptiveSpatial
 import kotlinx.coroutines.CancellationException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -238,6 +239,7 @@ internal object PageResampler {
         jobEpoch: Int = 0,
         maxTargetPixels: Long = MAX_TARGET_PIXELS_MODERN,
         einkMode: Boolean = false,
+        overrideScaleRatio: Double = 0.0,
     ): Bitmap {
         var source = decoded
         var result: Bitmap? = null
@@ -278,7 +280,19 @@ internal object PageResampler {
                 effH = clampedH
             }
 
-            val noOpSpatial = (!sanitized.enabled || (sanitized.descreen <= 0 && (!sanitized.sharpenEnabled || sanitized.sharpenAmount <= 0)))
+            val adaptive = if (sanitized.enabled) {
+                resolveScaleAdaptiveSpatial(
+                    srcW = source.width,
+                    subH = subBottom - subTop,
+                    dstW = effW,
+                    dstH = effH,
+                    spatialSpec = sanitized,
+                    overrideScaleRatio = overrideScaleRatio,
+                )
+            } else {
+                null
+            }
+            val noOpSpatial = adaptive == null || (!adaptive.hasDescreen && !adaptive.hasUsm)
             if (noOpSpatial && effW == source.width && effH == source.height &&
                 subTop == 0.0 && subBottom == source.height.toDouble()
             ) {
@@ -307,6 +321,7 @@ internal object PageResampler {
                 subBottom = subBottom,
                 cancelBuf = cancelBuf,
                 jobEpoch = jobEpoch,
+                overrideScaleRatio = overrideScaleRatio,
             )
             return result
         } finally {
@@ -360,6 +375,7 @@ internal object PageResampler {
         subBottom: Double,
         cancelBuf: ByteBuffer?,
         jobEpoch: Int,
+        overrideScaleRatio: Double = 0.0,
     ): Bitmap {
         val output = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
         try {
@@ -379,6 +395,8 @@ internal object PageResampler {
                     sharpenAmount = spatialSpec.sharpenAmount.toFloat(),
                     sharpenRadius = spatialSpec.sharpenRadius,
                     sharpenThreshold = spatialSpec.sharpenThreshold.toFloat(),
+                    scaleAdaptive = spatialSpec.scaleAdaptive,
+                    overrideScaleRatio = overrideScaleRatio,
                     top = subTop,
                     bottom = subBottom,
                     padTop = padTop,
@@ -405,6 +423,7 @@ internal object PageResampler {
                         bottom = subBottom,
                         cancelBuf = cancelBuf,
                         jobEpoch = jobEpoch,
+                        overrideScaleRatio = overrideScaleRatio,
                     )
                     output.setHasAlpha(source.hasAlpha())
                     return output
@@ -430,6 +449,8 @@ internal object PageResampler {
         sharpenAmount: Float,
         sharpenRadius: Float,
         sharpenThreshold: Float,
+        scaleAdaptive: Boolean,
+        overrideScaleRatio: Double,
         top: Double,
         bottom: Double,
         padTop: Int,
@@ -446,11 +467,20 @@ internal object PageResampler {
         bottom: Double,
         cancelBuf: ByteBuffer?,
         jobEpoch: Int,
+        overrideScaleRatio: Double = 0.0,
     ) {
         val srcW = source.width
         val srcH = source.height
         val dstW = target.width
         val dstH = target.height
+        val adaptive = resolveScaleAdaptiveSpatial(
+            srcW = srcW,
+            subH = bottom - top,
+            dstW = dstW,
+            dstH = dstH,
+            spatialSpec = spatialSpec,
+            overrideScaleRatio = overrideScaleRatio,
+        )
 
         // Unpack source to premultiplied RGBA float [0..255].
         val rawPixels = IntArray(srcW * srcH)
@@ -475,8 +505,8 @@ internal object PageResampler {
         }
 
         // Pass 1: Separable premultiplied Gaussian descreen.
-        if (spatialSpec.descreen > 0) {
-            val sigma = max(0.3, 0.3 + (spatialSpec.descreen / 100.0) * 2.4)
+        if (adaptive.hasDescreen) {
+            val sigma = max(0.3, adaptive.effSigma)
             val radius = ceil(sigma * 2.5).toInt().coerceIn(1, 10)
             val kernel = gaussianKernel(sigma, radius)
             val horiz = FloatArray(srcW * srcH * 4)
@@ -533,7 +563,7 @@ internal object PageResampler {
         }
 
         // Pass 2: Separable 6-kernel resampling with optional USM vertical halo rows.
-        val hasUsm = spatialSpec.sharpenEnabled && spatialSpec.sharpenAmount > 0
+        val hasUsm = adaptive.hasUsm
         val uSigma = max(0.5, spatialSpec.sharpenRadius.coerceIn(0.3f, 3.0f).toDouble())
         val uRadius = if (hasUsm) ceil(uSigma * 2.0).toInt().coerceIn(1, 6) else 0
         val scaleX = srcW.toDouble() / dstW.toDouble()
@@ -662,7 +692,7 @@ internal object PageResampler {
             }
         }
 
-        val gain = spatialSpec.sharpenAmount / 100f
+        val gain = adaptive.effUsmAmount / 100f
         val threshold = spatialSpec.sharpenThreshold.toFloat()
         for (oy in 0 until dstH) {
             if ((oy and CANCEL_ROW_MASK) == 0 && isCancelled(cancelBuf, jobEpoch)) {

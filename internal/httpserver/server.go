@@ -50,7 +50,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
-//go:embed static/web_*.html static/web.css static/ui static/eink static/reader_dist static/mangaalpha-bangumi.user.js
+//go:embed static/web_*.html static/web.css static/ui static/reader_dist static/mangaalpha-bangumi.user.js
 var staticFiles embed.FS
 
 type Server struct {
@@ -424,11 +424,8 @@ func (s *Server) routes() chi.Router {
 	r.Head("/ui/*", s.serveUIAsset)
 	r.Get("/assets/web.css", s.webStyles)
 	r.Head("/assets/web.css", s.webStyles)
-	r.Get("/ui/eink-login.css", s.serveEinkCSS)
-	r.Head("/ui/eink-login.css", s.serveEinkCSS)
-	r.Get("/ui/eink-login.js", s.serveEinkJS)
-	r.Head("/ui/eink-login.js", s.serveEinkJS)
 	r.Get("/eink", s.serveEink)
+	r.Head("/eink", s.serveEink)
 	r.Route("/eink", s.einkRoutes)
 
 	// Built-in Suwayomi Reader routes (/reader/*)
@@ -723,12 +720,6 @@ func loadShelfAssetHashes() map[string]string {
 	if data, err := staticFiles.ReadFile("static/ui/app.css"); err == nil {
 		data = rewriteAppCSS(data, hashes["codename-subset.woff2"])
 		hashes["app.css"] = shortAssetHash(data)
-	}
-	if asset, ok := einkAssets["eink.css"]; ok {
-		hashes["eink-login.css"] = asset.hash
-	}
-	if asset, ok := einkAssets["eink.js"]; ok {
-		hashes["eink-login.js"] = asset.hash
 	}
 	return hashes
 }

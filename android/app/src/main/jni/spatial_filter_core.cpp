@@ -54,10 +54,10 @@ inline int32_t computeAxisRadius(double scale, ResizeKernel kernel) noexcept {
     return clampVal(r, 1, kMaxTaps - 1);
 }
 
-inline int32_t computeDescreenKernel(float descreenStrength, float outKernel[kMaxDescreenWindow]) noexcept {
-    const double sigma = maxVal(0.3, 0.3 + (static_cast<double>(descreenStrength) / 100.0) * 2.4);
-    const int32_t radius = clampVal(static_cast<int32_t>(ceil(sigma * 2.5)), 1, kMaxDescreenRadius);
-    const double invTwoSigma2 = 1.0 / (2.0 * sigma * sigma);
+inline int32_t computeDescreenKernel(double sigma, float outKernel[kMaxDescreenWindow]) noexcept {
+    const double safeSigma = maxVal(0.3, sigma);
+    const int32_t radius = clampVal(static_cast<int32_t>(ceil(safeSigma * 2.5)), 1, kMaxDescreenRadius);
+    const double invTwoSigma2 = 1.0 / (2.0 * safeSigma * safeSigma);
     double sum = 0.0;
     double tmp[kMaxDescreenWindow];
     for (int32_t k = -radius; k <= radius; ++k) {
@@ -111,6 +111,8 @@ struct PipelinePlan {
     double bottom = 0.0;
     double scaleX = 1.0;
     double scaleY = 1.0;
+    double effDescreenSigma = 0.0;
+    float effSharpenAmount = 0.0f;
 
     int32_t dRadius = 0;
     int32_t dWindow = 0;
@@ -262,8 +264,12 @@ inline PipelinePlan buildPipelinePlan(
     plan.scaleX = static_cast<double>(srcW) / static_cast<double>(dstW);
     plan.scaleY = subH / static_cast<double>(dstH);
 
-    plan.hasDescreen = plan.sanitized.descreen > 0.0f;
-    plan.hasUsm = plan.sanitized.sharpenEnabled && plan.sanitized.sharpenAmount > 0.0f;
+    const ScaleAdaptiveSpatialResult adaptive =
+        resolveScaleAdaptiveSpatial(srcW, subH, dstW, dstH, plan.sanitized);
+    plan.hasDescreen = adaptive.hasDescreen;
+    plan.effDescreenSigma = adaptive.effSigma;
+    plan.hasUsm = adaptive.hasUsm;
+    plan.effSharpenAmount = adaptive.effUsmAmount;
 
     plan.identityX = (srcW == dstW);
     plan.identityY = (fabs(plan.top - floor(plan.top)) < 1.0e-9) &&
@@ -280,8 +286,7 @@ inline PipelinePlan buildPipelinePlan(
     }
 
     if (plan.hasDescreen) {
-        const double dSigma = maxVal(0.3, 0.3 + (static_cast<double>(plan.sanitized.descreen) / 100.0) * 2.4);
-        plan.dRadius = clampVal(static_cast<int32_t>(ceil(dSigma * 2.5)), 1, kMaxDescreenRadius);
+        plan.dRadius = clampVal(static_cast<int32_t>(ceil(plan.effDescreenSigma * 2.5)), 1, kMaxDescreenRadius);
         plan.dWindow = plan.dRadius * 2 + 1;
     }
     if (plan.hasUsm) {
@@ -899,6 +904,71 @@ SpatialFilterParams sanitizeSpatialFilterParams(const SpatialFilterParams& in) n
     out.sharpenAmount = isFiniteF(in.sharpenAmount) ? clampF(in.sharpenAmount, 0.0f, 200.0f) : 0.0f;
     out.sharpenRadius = isFiniteF(in.sharpenRadius) ? clampF(in.sharpenRadius, 0.3f, 3.0f) : 1.2f;
     out.sharpenThreshold = isFiniteF(in.sharpenThreshold) ? clampF(in.sharpenThreshold, 0.0f, 20.0f) : 4.0f;
+    out.overrideScaleRatio =
+        (isFiniteD(in.overrideScaleRatio) && in.overrideScaleRatio > 0.0) ? in.overrideScaleRatio : 0.0;
+    return out;
+}
+
+ScaleAdaptiveSpatialResult resolveScaleAdaptiveSpatial(
+    int32_t srcW,
+    double subH,
+    int32_t dstW,
+    int32_t dstH,
+    const SpatialFilterParams& params) noexcept {
+    const SpatialFilterParams sp = sanitizeSpatialFilterParams(params);
+    double r = 1.0;
+    if (sp.overrideScaleRatio > 0.0) {
+        r = sp.overrideScaleRatio;
+    } else {
+        const double rx = (srcW > 0 && dstW > 0) ? (static_cast<double>(dstW) / static_cast<double>(srcW)) : 1.0;
+        const double ry = (subH > 0.0 && dstH > 0) ? (static_cast<double>(dstH) / subH) : 1.0;
+        r = minVal(rx, ry);
+    }
+
+    ScaleAdaptiveSpatialResult out{};
+    out.scaleRatio = r;
+
+    if (!sp.scaleAdaptive) {
+        out.alpha = 1.0;
+        if (sp.descreen > 0.0f) {
+            out.effSigma = maxVal(0.3, 0.3 + (static_cast<double>(sp.descreen) / 100.0) * 2.4);
+            out.hasDescreen = true;
+        }
+        if (sp.sharpenEnabled && sp.sharpenAmount > 0.0f) {
+            out.effUsmAmount = sp.sharpenAmount;
+            out.hasUsm = true;
+        }
+        return out;
+    }
+
+    double alpha = 0.0;
+    if (r >= 0.85) {
+        alpha = 0.0;
+    } else if (r <= 0.55) {
+        alpha = 1.0;
+    } else {
+        alpha = (0.85 - r) / 0.30;
+    }
+    out.alpha = alpha;
+
+    if (sp.descreen > 0.0f && alpha > 0.0) {
+        const double sigmaBase = 0.3 + (static_cast<double>(sp.descreen) / 100.0) * 2.4;
+        const double sigmaDstCap = 0.42 * (sigmaBase / 0.90);
+        const double effSigma = minVal(sigmaBase, (sigmaDstCap * alpha) / maxVal(r, 1.0e-4));
+        if (effSigma >= 0.30) {
+            out.effSigma = effSigma;
+            out.hasDescreen = true;
+        }
+    }
+
+    if (sp.sharpenEnabled && sp.sharpenAmount > 0.0f && alpha > 0.0) {
+        const double rounded = floor(static_cast<double>(sp.sharpenAmount) * alpha + 0.5);
+        if (rounded > 0.0) {
+            out.effUsmAmount = static_cast<float>(rounded);
+            out.hasUsm = true;
+        }
+    }
+
     return out;
 }
 
@@ -1068,7 +1138,7 @@ FilterStatus runSpatialFilter(
     st.plan = plan;
 
     if (plan.hasDescreen) {
-        (void)computeDescreenKernel(plan.sanitized.descreen, st.dKernel);
+        (void)computeDescreenKernel(plan.effDescreenSigma, st.dKernel);
     }
     if (plan.hasUsm) {
         (void)computeUsmKernel(plan.sanitized.sharpenRadius, st.uKernel);
@@ -1134,7 +1204,7 @@ FilterStatus runSpatialFilter(
         }
     }
 
-    const float usmGain = plan.sanitized.sharpenAmount / 100.0f;
+    const float usmGain = plan.effSharpenAmount / 100.0f;
     const float usmCutoff = plan.sanitized.sharpenThreshold;
 
     // Stream column tiles (single tile for all normal widths; multiple seamless tiles for ultra-wide images).

@@ -50,7 +50,7 @@ func TestParseEinkOffloadQueryLooseClampingAndOverrides(t *testing.T) {
 	p := spec.params
 	if p.Preset != einkimg.PresetBalanced || p.Width != 3200 || p.Height != 64 ||
 		p.Fit != einkimg.FitContain || p.Part != einkimg.PartFull || p.Rotate != 0 ||
-		p.Descreen != 100 || p.Kernel != einkimg.KernelCatmullRom || p.USMAmount != 200 ||
+		p.Descreen != 100 || !p.DescreenAdaptive || p.Kernel != einkimg.KernelMitchell || p.USMAmount != 200 ||
 		p.USMRadius != 3.0 || p.USMThreshold != 0 || p.Gamma != 4.0 || p.Quality != 50 ||
 		p.Format != einkimg.FormatAuto || p.Dither != einkimg.DitherNone {
 		t.Fatalf("unexpected clamped params: %+v", p)
@@ -105,22 +105,51 @@ func TestParseEinkOffloadQueryLooseClampingAndOverrides(t *testing.T) {
 	// 4. CanonicalHash matches between implicit preset defaults and explicit identical parameters.
 	hDefault, _ := parseEinkOffloadQuery(url.Values{"eink_preset": {"balanced"}})
 	hExplicit, _ := parseEinkOffloadQuery(url.Values{
-		"eink_preset": {"balanced"},
-		"crop":        {"1"},
-		"descreen":    {"20"},
-		"resample":    {"catmullrom"},
-		"usm":         {"25"},
-		"usm_r":       {"1.0"},
-		"usm_t":       {"4"},
-		"auto_levels": {"1"},
-		"gray":        {"1"},
-		"dither":      {"none"},
-		"fmt":         {"auto"},
-		"q":           {"85"},
+		"eink_preset":       {"balanced"},
+		"crop":              {"1"},
+		"descreen":          {"20"},
+		"descreen_adaptive": {"1"},
+		"resample":          {"mitchell"},
+		"usm":               {"30"},
+		"usm_r":             {"1.1"},
+		"usm_t":             {"4"},
+		"auto_levels":       {"1"},
+		"gray":              {"1"},
+		"dither":            {"none"},
+		"fmt":               {"auto"},
+		"q":                 {"85"},
 	})
 	if hDefault.CanonicalHash() != hExplicit.CanonicalHash() {
 		t.Fatalf("canonical hashes diverged for equivalent balanced params: %s vs %s",
 			hDefault.CanonicalHash(), hExplicit.CanonicalHash())
+	}
+
+	// 5. Pipeline rev=2 parameters: spline36, bilinear, bicubic alias, atkinson16, descreen_adaptive=0, and fmt=jpeg dither suppression.
+	specRev2, err := parseEinkOffloadQuery(url.Values{
+		"eink_preset":       {"crisp_bw"},
+		"resample":          {"spline36"},
+		"dither":            {"atkinson16"},
+		"descreen_adaptive": {"0"},
+	})
+	if err != nil {
+		t.Fatalf("parse rev2 query: %v", err)
+	}
+	if specRev2.params.Kernel != einkimg.KernelSpline36 || specRev2.params.Dither != einkimg.DitherAtkinson16 || specRev2.params.DescreenAdaptive {
+		t.Fatalf("unexpected rev2 params: %+v", specRev2.params)
+	}
+	specBicubic, err := parseEinkOffloadQuery(url.Values{"eink_preset": {"crisp_bw"}, "resample": {"bicubic"}, "fmt": {"jpeg"}})
+	if err != nil {
+		t.Fatalf("parse bicubic+jpeg query: %v", err)
+	}
+	if specBicubic.params.Kernel != einkimg.KernelCatmullRom || specBicubic.params.Dither != einkimg.DitherNone {
+		t.Fatalf("bicubic+jpeg params = %+v, want catmullrom + dither=none", specBicubic.params)
+	}
+	specBilinear, err := parseEinkOffloadQuery(url.Values{"eink_preset": {"fast"}, "resample": {"bilinear"}})
+	if err != nil {
+		t.Fatalf("parse bilinear query: %v", err)
+	}
+	if specBilinear.params.Kernel != einkimg.KernelBilinear {
+		t.Fatalf("bilinear kernel = %q, want %q", specBilinear.params.Kernel, einkimg.KernelBilinear)
 	}
 }
 

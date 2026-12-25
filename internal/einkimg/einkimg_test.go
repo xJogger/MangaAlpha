@@ -232,7 +232,7 @@ func TestDitherFloyd16AndBayer16GrayscaleNonInterlacedPNG(t *testing.T) {
 
 	pngMagic := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
 
-	for _, dither := range []string{DitherFloyd16, DitherBayer16} {
+	for _, dither := range []string{DitherFloyd16, DitherAtkinson16, DitherBayer16} {
 		t.Run(dither, func(t *testing.T) {
 			p, err := ParseQuery(url.Values{
 				"gray":   {"1"},
@@ -457,19 +457,26 @@ func TestStreamingScratchBudgetUnder1MiBAndAllKernelsAndFilters(t *testing.T) {
 		}
 	}
 
-	// Verify 2x and 4x pre-downsampling selection.
+	// Verify pre-downsampling stays disabled (>= 0.13x) for normal reading ratios
+	// and only triggers 2x (< 0.13x) / 4x (< 0.065x) for extreme thumbnail ratios.
 	if f := selectPreDownsampleFactor(1000, 1000, 600, 600); f != 1 {
 		t.Fatalf("scale 0.6 preFactor = %d, want 1", f)
 	}
-	if f := selectPreDownsampleFactor(1000, 1000, 400, 400); f != 2 {
-		t.Fatalf("scale 0.4 preFactor = %d, want 2", f)
+	if f := selectPreDownsampleFactor(1000, 1000, 400, 400); f != 1 {
+		t.Fatalf("scale 0.4 preFactor = %d, want 1", f)
 	}
-	if f := selectPreDownsampleFactor(2000, 2000, 400, 400); f != 4 {
-		t.Fatalf("scale 0.2 preFactor = %d, want 4", f)
+	if f := selectPreDownsampleFactor(1000, 1000, 130, 130); f != 1 {
+		t.Fatalf("scale 0.13 preFactor = %d, want 1", f)
+	}
+	if f := selectPreDownsampleFactor(1000, 1000, 100, 100); f != 2 {
+		t.Fatalf("scale 0.10 preFactor = %d, want 2", f)
+	}
+	if f := selectPreDownsampleFactor(2000, 2000, 100, 100); f != 4 {
+		t.Fatalf("scale 0.05 preFactor = %d, want 4", f)
 	}
 
-	// Build a high-frequency striped test image (320x320) to exercise 4x pre-downsample,
-	// descreen, all 4 kernels, USM, anti-rainbow, manual levels + gamma + invert.
+	// Build a high-frequency striped test image (320x320) to exercise descreen,
+	// all 6 unified kernels (plus bicubic alias), USM, anti-rainbow, manual levels + gamma + invert.
 	src := image.NewRGBA(image.Rect(0, 0, 320, 320))
 	for y := 0; y < 320; y++ {
 		for x := 0; x < 320; x++ {
@@ -481,7 +488,7 @@ func TestStreamingScratchBudgetUnder1MiBAndAllKernelsAndFilters(t *testing.T) {
 		}
 	}
 
-	for _, kernel := range []string{KernelCatmullRom, KernelMitchell, KernelLanczos3, KernelArea} {
+	for _, kernel := range []string{KernelCatmullRom, "bicubic", KernelMitchell, KernelLanczos3, KernelSpline36, KernelBilinear, KernelArea} {
 		p, err := ParseQuery(url.Values{
 			"w":            {"72"},
 			"h":            {"72"},
@@ -548,21 +555,23 @@ func TestPresetsCanonicalHashAndContextCancellation(t *testing.T) {
 			DefaultQuality, DefaultUSMRadius)
 	}
 
-	// Verify ExpandPreset strictly aligns with frozen contract v1.2 §3.3.
+	// Verify ExpandPreset strictly aligns with frozen pipeline_rev=2 contract.
 	wantPresets := map[string]struct {
-		crop       bool
-		descreen   int
-		kernel     string
-		usm        int
-		autoLevels bool
-		gamma      float64
-		dither     string
-		quality    int
+		crop             bool
+		descreen         int
+		descreenAdaptive bool
+		kernel           string
+		usm              int
+		usmR             float64
+		autoLevels       bool
+		gamma            float64
+		dither           string
+		quality          int
 	}{
-		PresetBalanced: {crop: true, descreen: 20, kernel: KernelCatmullRom, usm: 25, autoLevels: true, gamma: 1.0, dither: DitherNone, quality: 85},
-		PresetCrispBW:  {crop: true, descreen: 40, kernel: KernelLanczos3, usm: 35, autoLevels: true, gamma: 1.0, dither: DitherFloyd16, quality: 85},
-		PresetFast:     {crop: true, descreen: 0, kernel: KernelCatmullRom, usm: 0, autoLevels: true, gamma: 1.0, dither: DitherNone, quality: 82},
-		PresetCustom:   {crop: false, descreen: 0, kernel: KernelCatmullRom, usm: 0, autoLevels: false, gamma: 1.0, dither: DitherNone, quality: 85},
+		PresetBalanced: {crop: true, descreen: 20, descreenAdaptive: true, kernel: KernelMitchell, usm: 30, usmR: 1.10, autoLevels: true, gamma: 1.0, dither: DitherNone, quality: 85},
+		PresetCrispBW:  {crop: true, descreen: 25, descreenAdaptive: true, kernel: KernelMitchell, usm: 40, usmR: 1.15, autoLevels: true, gamma: 1.0, dither: DitherFloyd16, quality: 85},
+		PresetFast:     {crop: true, descreen: 0, descreenAdaptive: false, kernel: KernelCatmullRom, usm: 0, usmR: 1.0, autoLevels: true, gamma: 1.0, dither: DitherNone, quality: 82},
+		PresetCustom:   {crop: false, descreen: 0, descreenAdaptive: false, kernel: KernelCatmullRom, usm: 0, usmR: 1.0, autoLevels: false, gamma: 1.0, dither: DitherNone, quality: 85},
 	}
 
 	hashes := make(map[string]string)
@@ -572,11 +581,11 @@ func TestPresetsCanonicalHashAndContextCancellation(t *testing.T) {
 			t.Fatalf("ExpandPreset(%q) failed", preset)
 		}
 		w := wantPresets[preset]
-		if p.Crop != w.crop || p.Descreen != w.descreen || p.Kernel != w.kernel ||
-			p.USMAmount != w.usm || p.USMRadius != 1.0 || p.USMThreshold != 4 ||
+		if p.Crop != w.crop || p.Descreen != w.descreen || p.DescreenAdaptive != w.descreenAdaptive ||
+			p.Kernel != w.kernel || p.USMAmount != w.usm || p.USMRadius != w.usmR || p.USMThreshold != 4 ||
 			p.AutoLevels != w.autoLevels || p.Gamma != w.gamma || p.Dither != w.dither ||
 			p.Format != FormatAuto || p.Quality != w.quality {
-			t.Fatalf("ExpandPreset(%q) = %+v, want v1.2 §3.3 %+v", preset, p, w)
+			t.Fatalf("ExpandPreset(%q) = %+v, want %+v", preset, p, w)
 		}
 		norm, err := p.Normalize()
 		if err != nil {
@@ -592,17 +601,39 @@ func TestPresetsCanonicalHashAndContextCancellation(t *testing.T) {
 		hashes[h] = preset
 	}
 
-	// Equivalent query formats ("jpg" vs "jpeg", "gamma=1" vs "gamma=1.00") must produce identical CanonicalHash.
-	p1, err := ParseQuery(url.Values{"preset": {"fast"}, "fmt": {"jpg"}, "gamma": {"1"}})
+	// Explicit fmt=jpeg without explicit dither must normalize implicit preset dithering to none.
+	pJPEG, err := ParseQuery(url.Values{"preset": {"crisp_bw"}, "fmt": {"jpeg"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p2, err := ParseQuery(url.Values{"preset": {"fast"}, "fmt": {"jpeg"}, "gamma": {"1.00"}})
+	if pJPEG.Dither != DitherNone || pJPEG.EffectiveFormat() != FormatJPEG {
+		t.Fatalf("crisp_bw + fmt=jpeg without dither = %+v, want dither=none jpeg", pJPEG)
+	}
+
+	// Equivalent query formats ("jpg" vs "jpeg", "bicubic" vs "catmullrom", "gamma=1" vs "gamma=1.00") must produce identical CanonicalHash.
+	p1, err := ParseQuery(url.Values{"preset": {"fast"}, "kernel": {"bicubic"}, "fmt": {"jpg"}, "gamma": {"1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := ParseQuery(url.Values{"preset": {"fast"}, "kernel": {"catmullrom"}, "fmt": {"jpeg"}, "gamma": {"1.00"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if p1.CanonicalHash() != p2.CanonicalHash() {
 		t.Fatalf("equivalent queries diverged: %s vs %s", p1.CanonicalHash(), p2.CanonicalHash())
+	}
+
+	// Changing descreen_adaptive must alter CanonicalHash.
+	pAdaptOn, err := ParseQuery(url.Values{"preset": {"crisp_bw"}, "descreen_adaptive": {"1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pAdaptOff, err := ParseQuery(url.Values{"preset": {"crisp_bw"}, "descreen_adaptive": {"0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pAdaptOn.CanonicalHash() == pAdaptOff.CanonicalHash() {
+		t.Fatalf("descreen_adaptive=1 and descreen_adaptive=0 must not share CanonicalHash")
 	}
 
 	// fit=original must NOT set AppliedOps.Fitted even when w/h are non-zero.

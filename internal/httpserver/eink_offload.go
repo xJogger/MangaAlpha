@@ -34,6 +34,7 @@ var einkOffloadQueueTimeout = 3 * time.Second
 type einkOffloadV1Capabilities struct {
 	Enabled          bool     `json:"enabled"`
 	Version          int      `json:"version"`
+	PipelineRev      int      `json:"pipeline_rev"`
 	Endpoints        []string `json:"endpoints"`
 	Presets          []string `json:"presets"`
 	Ops              []string `json:"ops"`
@@ -69,8 +70,9 @@ func (s *Server) buildAuthStatusCapabilities(ctx context.Context) authStatusCapa
 	return authStatusCapabilities{
 		KOReaderSettings: true,
 		EinkOffloadV1: einkOffloadV1Capabilities{
-			Enabled: s.einkServerOffloadEnabled(ctx),
-			Version: 1,
+			Enabled:     s.einkServerOffloadEnabled(ctx),
+			Version:     1,
+			PipelineRev: 2,
 			Endpoints: []string{
 				"/api/v1/books/{bookId}/pages/{pageNumber}",
 				"/opds/v1.2/books/{bookId}/pages/{pageNumber}",
@@ -95,6 +97,7 @@ func (s *Server) buildAuthStatusCapabilities(ctx context.Context) authStatusCapa
 				"grayscale",
 				"anti_rainbow",
 				"dither",
+				"descreen_adaptive",
 			},
 			AppliedOpsTokens: []string{
 				"cropped",
@@ -108,11 +111,14 @@ func (s *Server) buildAuthStatusCapabilities(ctx context.Context) authStatusCapa
 				einkimg.KernelMitchell,
 				einkimg.KernelLanczos3,
 				einkimg.KernelArea,
+				einkimg.KernelSpline36,
+				einkimg.KernelBilinear,
 			},
 			Dithers: []string{
 				einkimg.DitherNone,
 				einkimg.DitherFloyd16,
 				einkimg.DitherBayer16,
+				einkimg.DitherAtkinson16,
 			},
 			Formats: []string{
 				einkimg.FormatAuto,
@@ -286,13 +292,20 @@ func parseEinkOffloadQuery(q url.Values) (einkOffloadSpec, error) {
 			p.Descreen = clampIntRange(v, 0, einkimg.MaxDescreen)
 		}
 	}
+	if raw := strings.TrimSpace(q.Get("descreen_adaptive")); raw != "" {
+		if b, ok := parseLooseBoolFlag(raw); ok {
+			p.DescreenAdaptive = b
+		}
+	}
 	resampleRaw := strings.ToLower(strings.TrimSpace(q.Get("resample")))
 	if resampleRaw == "" {
 		resampleRaw = strings.ToLower(strings.TrimSpace(q.Get("kernel")))
 	}
 	if resampleRaw != "" {
 		switch resampleRaw {
-		case einkimg.KernelCatmullRom, einkimg.KernelMitchell, einkimg.KernelLanczos3, einkimg.KernelArea:
+		case einkimg.KernelCatmullRom, "bicubic":
+			p.Kernel = einkimg.KernelCatmullRom
+		case einkimg.KernelMitchell, einkimg.KernelLanczos3, einkimg.KernelSpline36, einkimg.KernelBilinear, einkimg.KernelArea:
 			p.Kernel = resampleRaw
 		}
 	}
@@ -366,10 +379,12 @@ func parseEinkOffloadQuery(q url.Values) (einkOffloadSpec, error) {
 			p.AntiRainbow = b
 		}
 	}
+	explicitDither := false
 	if raw := strings.ToLower(strings.TrimSpace(q.Get("dither"))); raw != "" {
 		switch raw {
-		case einkimg.DitherNone, einkimg.DitherFloyd16, einkimg.DitherBayer16:
+		case einkimg.DitherNone, einkimg.DitherFloyd16, einkimg.DitherAtkinson16, einkimg.DitherBayer16:
 			p.Dither = raw
+			explicitDither = true
 		}
 	}
 	if raw := strings.ToLower(strings.TrimSpace(q.Get("fmt"))); raw != "" {
@@ -386,11 +401,14 @@ func parseEinkOffloadQuery(q url.Values) (einkOffloadSpec, error) {
 		}
 	}
 
-	// Enforce grayscale / color mutual exclusions per §3.2 and §3.3.
+	// Enforce grayscale / color and JPEG-vs-implicit-dither mutual exclusions.
 	if !p.Gray {
 		p.Dither = einkimg.DitherNone
 	} else {
 		p.AntiRainbow = false
+		if p.Format == einkimg.FormatJPEG && !explicitDither {
+			p.Dither = einkimg.DitherNone
+		}
 	}
 
 	norm, err := p.Normalize()
@@ -434,55 +452,57 @@ func (spec einkOffloadSpec) CanonicalHash() string {
 	}
 
 	canonical := struct {
-		V            string
-		Preset       string
-		W, H         int
-		Fit          string
-		Crop         bool
-		Part         string
-		Subrect      *[4]uint64
-		Rotate       int
-		Kernel       string
-		Gray         bool
-		AutoLevels   bool
-		LvlB, LvlW   uint64
-		LvlC         uint64
-		Gamma        uint64
-		Invert       bool
-		Descreen     int
-		USMAmount    int
-		USMRadius    uint64
-		USMThreshold int
-		AntiRainbow  bool
-		Dither       string
-		Format       string
-		Quality      int
+		V                string
+		Preset           string
+		W, H             int
+		Fit              string
+		Crop             bool
+		Part             string
+		Subrect          *[4]uint64
+		Rotate           int
+		Kernel           string
+		Gray             bool
+		AutoLevels       bool
+		LvlB, LvlW       uint64
+		LvlC             uint64
+		Gamma            uint64
+		Invert           bool
+		Descreen         int
+		DescreenAdaptive bool
+		USMAmount        int
+		USMRadius        uint64
+		USMThreshold     int
+		AntiRainbow      bool
+		Dither           string
+		Format           string
+		Quality          int
 	}{
-		V:            "einkv1",
-		Preset:       norm.Preset,
-		W:            effWidth,
-		H:            effHeight,
-		Fit:          norm.Fit,
-		Crop:         norm.Crop,
-		Part:         norm.Part,
-		Subrect:      srBits,
-		Rotate:       norm.Rotate,
-		Kernel:       norm.Kernel,
-		Gray:         norm.Gray,
-		AutoLevels:   norm.AutoLevels,
-		LvlB:         math.Float64bits(norm.Levels.Black),
-		LvlW:         math.Float64bits(norm.Levels.White),
-		LvlC:         math.Float64bits(norm.Levels.Center),
-		Gamma:        math.Float64bits(norm.Gamma),
-		Invert:       norm.Invert,
-		Descreen:     norm.Descreen,
-		USMAmount:    norm.USMAmount,
-		USMRadius:    effUSMRadius,
-		USMThreshold: effUSMThreshold,
-		AntiRainbow:  effAntiRainbow,
-		Dither:       effDither,
-		Format:       effFormat,
-		Quality:      effQuality,
+		V:                "einkv2",
+		Preset:           norm.Preset,
+		W:                effWidth,
+		H:                effHeight,
+		Fit:              norm.Fit,
+		Crop:             norm.Crop,
+		Part:             norm.Part,
+		Subrect:          srBits,
+		Rotate:           norm.Rotate,
+		Kernel:           norm.Kernel,
+		Gray:             norm.Gray,
+		AutoLevels:       norm.AutoLevels,
+		LvlB:             math.Float64bits(norm.Levels.Black),
+		LvlW:             math.Float64bits(norm.Levels.White),
+		LvlC:             math.Float64bits(norm.Levels.Center),
+		Gamma:            math.Float64bits(norm.Gamma),
+		Invert:           norm.Invert,
+		Descreen:         norm.Descreen,
+		DescreenAdaptive: norm.DescreenAdaptive,
+		USMAmount:        norm.USMAmount,
+		USMRadius:        effUSMRadius,
+		USMThreshold:     effUSMThreshold,
+		AntiRainbow:      effAntiRainbow,
+		Dither:           effDither,
+		Format:           effFormat,
+		Quality:          effQuality,
 	}
 	raw, _ := json.Marshal(canonical)
 	sum := sha256.Sum256(raw)

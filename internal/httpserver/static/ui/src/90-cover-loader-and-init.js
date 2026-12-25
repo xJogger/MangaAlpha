@@ -2012,14 +2012,6 @@
 
     try {
       if (p === '/' || p === '') {
-        if (state.auth.einkDevice && new URLSearchParams(location.search).get('standard') !== '1') {
-          let standard = false;
-          try { standard = sessionStorage.getItem('fk115_standard:' + state.auth.userId) === '1'; } catch (_) {}
-          if (!standard) {
-            location.replace('/eink');
-            return;
-          }
-        }
         await renderHome();
         return;
       }

@@ -116,15 +116,18 @@ func RenderRegion(ctx context.Context, src image.Image, region image.Rectangle, 
 	preFactor := selectPreDownsampleFactor(vw, vh, dstW, dstH)
 	view := newOrientedView(src, clamped, norm.Rotate, preFactor)
 
-	out, err := runDescreenAndResample(ctx, &view, dstW, dstH, norm.Gray, norm.Descreen, norm.Kernel)
+	srcSigma, hasDescreen, effUSM := ResolveScaleAdaptiveSpatial(vw, vh, dstW, dstH, norm.Descreen, norm.USMAmount, norm.DescreenAdaptive)
+	preSigma, hasPreDescreen := resolvePreSpaceDescreenSigma(srcSigma, hasDescreen, preFactor)
+
+	out, err := runDescreenAndResample(ctx, &view, dstW, dstH, norm.Gray, hasPreDescreen, preSigma, norm.Kernel)
 	if err != nil {
 		return nil, err
 	}
 
 	if norm.Gray {
 		grayImg := out.(*image.Gray)
-		if norm.USMAmount > 0 {
-			if err := applyUSMGray(ctx, grayImg, norm.USMAmount, norm.USMRadius, norm.USMThreshold); err != nil {
+		if effUSM > 0 {
+			if err := applyUSMGray(ctx, grayImg, effUSM, norm.USMRadius, norm.USMThreshold); err != nil {
 				return nil, err
 			}
 		}
@@ -134,6 +137,10 @@ func RenderRegion(ctx context.Context, src image.Image, region image.Rectangle, 
 		switch norm.Dither {
 		case DitherFloyd16:
 			if err := applyDitherFloyd16(ctx, grayImg); err != nil {
+				return nil, err
+			}
+		case DitherAtkinson16:
+			if err := applyDitherAtkinson16(ctx, grayImg); err != nil {
 				return nil, err
 			}
 		case DitherBayer16:
@@ -150,8 +157,8 @@ func RenderRegion(ctx context.Context, src image.Image, region image.Rectangle, 
 			return nil, err
 		}
 	}
-	if norm.USMAmount > 0 {
-		if err := applyUSMRGBA(ctx, rgbaImg, norm.USMAmount, norm.USMRadius, norm.USMThreshold); err != nil {
+	if effUSM > 0 {
+		if err := applyUSMRGBA(ctx, rgbaImg, effUSM, norm.USMRadius, norm.USMThreshold); err != nil {
 			return nil, err
 		}
 	}

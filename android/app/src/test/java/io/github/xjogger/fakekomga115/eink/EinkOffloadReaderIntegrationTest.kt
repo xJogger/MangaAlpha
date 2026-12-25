@@ -88,6 +88,7 @@ import io.github.xjogger.fakekomga115.reader.model.writeEinkOffloadConfigPref
 import io.github.xjogger.fakekomga115.reader.ui.EpubUnsupportedUiState
 import io.github.xjogger.fakekomga115.reader.ui.ReaderBottomBar
 import io.github.xjogger.fakekomga115.reader.ui.ReaderBubbleMagnifierOverlay
+import io.github.xjogger.fakekomga115.reader.ui.ReaderColorTab
 import io.github.xjogger.fakekomga115.reader.ui.ReaderEpubUnsupportedCard
 import io.github.xjogger.fakekomga115.reader.ui.ReaderPageJumpOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderSettingControls
@@ -884,7 +885,7 @@ class EinkOffloadReaderIntegrationTest {
                     effectiveMode = ReadingMode.RIGHT_TO_LEFT,
                     fallbackMode = ReadingMode.RIGHT_TO_LEFT,
                     controls = ReaderSettingControls(true, {}, { false }, false, {}, {}, { _, _, _ -> }, { _, _ -> }),
-                    selectedTab = 1,
+                    selectedTab = ReaderColorTab,
                     onTabChange = {},
                     onDismiss = {},
                     einkOffloadCapabilities = enabledCaps,
@@ -1079,7 +1080,7 @@ class EinkOffloadReaderIntegrationTest {
                         effectiveMode = ReadingMode.RIGHT_TO_LEFT,
                         fallbackMode = ReadingMode.RIGHT_TO_LEFT,
                         controls = ReaderSettingControls(true, {}, { false }, false, {}, {}, { _, _, _ -> }, { _, _ -> }),
-                        selectedTab = 1,
+                        selectedTab = ReaderColorTab,
                         onTabChange = {},
                         onDismiss = {},
                         einkOffloadCapabilities = caps,
@@ -1110,13 +1111,37 @@ class EinkOffloadReaderIntegrationTest {
         compose.waitForIdle()
         assertTrue(offloadCfg.enabled)
 
-        compose.onNodeWithText("均衡清晰").assertIsDisplayed()
-        compose.onNodeWithText("网点极致锐利").assertIsDisplayed().performClick()
+        compose.onNodeWithText("平衡").assertIsDisplayed()
+        compose.onNodeWithText("锐利黑白").assertIsDisplayed().performClick()
         compose.waitForIdle()
         assertEquals(EinkOffloadPreset.CRISP_BW, offloadCfg.preset)
-        compose.onNodeWithText("纯省电极速").assertIsDisplayed()
-        compose.onNodeWithText("▶ 高级参数微调（展开）").assertIsDisplayed().performClick()
-        compose.waitForIdle()
+        compose.onNodeWithText("极速").assertIsDisplayed()
+
+        // Paginate through ReaderColorTab (which reserves top viewport for live color preview)
+        // to verify 4-axis semantic controls and collapsible advanced tuning are all reachable.
+        var sawAntiMoire = false
+        var sawDither = false
+        var expandedClicked = false
+        for (attempt in 0 until 6) {
+            if (compose.onAllNodesWithText("抗摩尔纹").fetchSemanticsNodes().isNotEmpty()) sawAntiMoire = true
+            if (compose.onAllNodesWithText("服务端抖动").fetchSemanticsNodes().isNotEmpty()) sawDither = true
+            if (!expandedClicked && compose.onAllNodesWithText("▶ 高级参数微调（展开）").fetchSemanticsNodes().isNotEmpty()) {
+                compose.onNodeWithText("▶ 高级参数微调（展开）").assertIsDisplayed().performClick()
+                compose.waitForIdle()
+                expandedClicked = true
+                break
+            }
+            val nextNodes = compose.onAllNodesWithText("下一页").fetchSemanticsNodes()
+            if (nextNodes.isNotEmpty() && !nextNodes[0].config.contains(SemanticsProperties.Disabled)) {
+                compose.onNodeWithText("下一页").performClick()
+                compose.waitForIdle()
+            } else {
+                break
+            }
+        }
+        assertTrue("Expected 抗摩尔纹 block on ReaderColorTab", sawAntiMoire)
+        assertTrue("Expected 服务端抖动 block on ReaderColorTab", sawDither)
+        assertTrue("Expected collapsible advanced tuning button on ReaderColorTab", expandedClicked)
         compose.onNodeWithText("▼ 高级参数微调（收起）").assertIsDisplayed()
 
         // Zero scrollbars / zero sliders

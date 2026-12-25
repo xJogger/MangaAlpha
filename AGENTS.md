@@ -42,7 +42,7 @@
 
 ```bash
 bash scripts/build-reader.sh
-node scripts/ui-bundle.cjs --check && node --check internal/httpserver/static/eink/eink.js
+node scripts/ui-bundle.cjs --check && node --check android/app/src/main/assets/reader-return.js
 node --test scripts/*.test.cjs
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/perf -p 'test_*.py' -v
 gofmt -w cmd internal
@@ -66,6 +66,6 @@ CGO_ENABLED=0 go build -o /tmp/perfseed ./cmd/perfseed
 - `internal/oneonefive` / `internal/localfs` / `internal/webdav` / `internal/scanner` / `internal/pipeline`：四类存储源遍历、限速、扫库与流水线。
 - `internal/bangumi`（含就近 `AGENTS.md`）/ `internal/extmeta`（含就近 `AGENTS.md`）/ `internal/cjk` / `internal/netguard`：Bangumi 离线/实时检索与追踪、多源元数据市场/Sidecar、OpenCC/Unicode 繁简折叠与 SSRF 安全下载底座。
 - `internal/thumbnail` / `internal/kobo` / `internal/maintenance` / `internal/diagnostics` / `internal/updater`：封面服务与单飞池、Kobo 同步与纯 Go KePub 转换、维护任务、脱敏诊断与自升级。
-- `internal/httpserver`（含就近 `AGENTS.md`）：鉴权与 CSRF、模块化书架 SPA（`static/ui/src/`）、电纸书壳（`static/eink/`）、管理/Agent/Komga/OPDS/Kobo 接口。
+- `internal/httpserver`（含就近 `AGENTS.md`）：鉴权与 CSRF、模块化书架 SPA（`static/ui/src/`）、电纸书静态指引页与算力卸载/探测（`eink*.go`）、管理/Agent/Komga/OPDS/Kobo 接口。
 - `web/reader`（含就近 `AGENTS.md`）：基于 `Suwayomi-WebUI` 的简体中文 `/reader/*` 宿主适配与 5 套 Playwright E2E 脚本。
 - `mobile` + `android`（含就近 `AGENTS.md` 及 `android/app/src/main/jni/AGENTS.md`）：官方 Android 客户端（远端/本机 `gomobile` 双模式、SAF、WebView 代理、Mihon Compose 原生阅读器与零 STL C++17 气泡/滤镜内核）。

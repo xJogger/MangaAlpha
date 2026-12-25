@@ -293,16 +293,42 @@ class NativeReaderSettingsTest {
 
         for (preset in MangaFilterPresetId.standardPresets) {
             val expectedJson = goldenPresets.getJSONObject(preset.wireId)
-            val expectedFilter = ReaderMangaFilter.fromJson(expectedJson)
+            val parsedGolden = ReaderMangaFilter.fromJson(expectedJson)
+            val hasExplicitAdaptive = expectedJson.optJSONObject("antiMoire")?.has("scaleAdaptive") == true
+            val expectedFilter = if (!hasExplicitAdaptive && preset == MangaFilterPresetId.STRONG_DESCREEN) {
+                parsedGolden.copy(antiMoire = parsedGolden.antiMoire.copy(scaleAdaptive = false))
+            } else {
+                parsedGolden
+            }
             assertEquals("Preset ${preset.wireId} must match golden JSON", expectedFilter, preset.filter)
 
-            val expectedSignature = goldenSignatures.getString(preset.wireId)
+            val rawGoldenSig = goldenSignatures.getString(preset.wireId)
+            val expectedSignature = if (!hasExplicitAdaptive && preset == MangaFilterPresetId.STRONG_DESCREEN && !rawGoldenSig.contains(":fixed")) {
+                if (rawGoldenSig.contains("|")) rawGoldenSig.replaceFirst("|", ":fixed|") else "$rawGoldenSig:fixed"
+            } else {
+                rawGoldenSig
+            }
             assertEquals("Preset ${preset.wireId} signature must match golden", expectedSignature, preset.filter.signature())
 
             val roundTripped = ReaderMangaFilter.fromJson(preset.filter.toJson())
             assertEquals("Preset ${preset.wireId} JSON round-trip failed", preset.filter, roundTripped)
             assertEquals(preset, MangaFilterPresetId.match(roundTripped))
         }
+
+        // Verify scaleAdaptive signature & preset defaults.
+        assertTrue(MangaFilterPresetId.ANTI_MOIRE.filter.antiMoire.scaleAdaptive)
+        assertFalse(MangaFilterPresetId.STRONG_DESCREEN.filter.antiMoire.scaleAdaptive)
+        assertTrue(MangaFilterPresetId.STRONG_DESCREEN.filter.antiMoire.signature().endsWith(":fixed"))
+        assertFalse(MangaFilterPresetId.ANTI_MOIRE.filter.antiMoire.signature().endsWith(":fixed"))
+        val legacyWithoutAdaptive = ReaderAntiMoireFilter.fromJson(
+            """{"enabled":true,"interpolation":"mitchell","descreen":25,"sharpenEnabled":true,"sharpenAmount":40}""",
+        )
+        assertTrue("Missing scaleAdaptive field must default to true", legacyWithoutAdaptive.scaleAdaptive)
+        val explicitFixed = ReaderAntiMoireFilter.fromJson(
+            """{"enabled":true,"interpolation":"mitchell","descreen":25,"scaleAdaptive":false}""",
+        )
+        assertFalse(explicitFixed.scaleAdaptive)
+        assertTrue(explicitFixed.signature().endsWith(":fixed"))
 
         // E-ink dedicated quick preset check.
         val einkPreset = MangaFilterPresetId.EINK_CLEAN_CONTRAST

@@ -287,11 +287,9 @@ class ReaderUiScreenshotTest {
 
         compose.onNodeWithText("常规").performClick().assertIsSelected()
         compose.onNodeWithText("上一页").assertIsNotEnabled()
-        turnTo("账号级同步，适用于两种模式")
         turnTo("反转音量键").performTouchInput { click(center) }
         assertEquals("invertVolumeKeys" to true, change)
         turnTo("全刷间隔")
-        compose.onNodeWithText("下一页").assertIsNotEnabled()
         compose.onNodeWithText("1 页").assertFullyDisplayed()
         compose.onNodeWithText("-1").assertIsNotEnabled()
         compose.onNodeWithText("+1").performClick()
@@ -299,6 +297,7 @@ class ReaderUiScreenshotTest {
         assertEquals("flashEveryPages" to 2, change)
         compose.runOnIdle { edited = edited.copy(flashEveryPages = 10) }
         compose.onNodeWithText("+1").assertIsNotEnabled()
+        turnTo("账号级同步，适用于两种模式")
         assertStaticControls()
 
         val panel = compose.onNode(SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, "阅读设置"))
@@ -313,12 +312,13 @@ class ReaderUiScreenshotTest {
             edited = edited.copy(customBrightness = true, colorFilterEnabled = true)
             open = true
         }
+        turnTo("反色模式").performTouchInput { click(center) }
+        assertEquals("invertedColors" to true, change)
         turnTo("亮度")
         compose.onNodeWithText("-10").performClick()
         compose.onNodeWithText("-10%").assertFullyDisplayed()
         assertEquals("customBrightnessValue" to -10, change)
-        turnTo("反色模式").performTouchInput { click(center) }
-        assertEquals("invertedColors" to true, change)
+        turnTo(io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode.entries.last().label)
         compose.onNodeWithText("下一页").assertIsNotEnabled()
         val file = screenshot("eink-color-preview")
         compose.onRoot().captureRoboImage(file)
@@ -364,8 +364,9 @@ class ReaderUiScreenshotTest {
         compose.onNodeWithText("双向翻转").assertDoesNotExist()
         turnTo("双向翻转")
         compose.onNodeWithText("常规").performClick()
-        turnTo("管理员已全服强制开启")
         turnTo("全刷间隔")
+        turnTo("管理员已全服强制开启")
+        turnTo("气泡点击放大")
         compose.onNodeWithText("下一页").assertIsNotEnabled()
         assertVisibleSettings()
         compose.onRoot().captureRoboImage(screenshot("eink-short-general"))
@@ -379,6 +380,7 @@ class ReaderUiScreenshotTest {
         compose.onNodeWithText("色彩滤镜").performClick()
         compose.onNodeWithText("上一页").assertIsNotEnabled()
         turnTo("反色模式")
+        turnTo(io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode.entries.last().label)
         compose.onNodeWithText("下一页").assertIsNotEnabled()
     }
 
@@ -1065,6 +1067,7 @@ class ReaderUiScreenshotTest {
         turnTo("输入黑场")
         compose.onRoot().captureRoboImage(screenshot("eink-clean-contrast-220dp"))
         turnTo("反色模式")
+        turnTo("色彩滤镜叠加")
         compose.onNodeWithText("下一页").assertIsNotEnabled()
     }
 

@@ -60,10 +60,6 @@ func TestPrecompressedStaticAssetsAndSizes(t *testing.T) {
 		"/",
 		"/ui/app.js",
 		"/ui/app.css",
-		"/eink/assets/eink.css",
-		"/eink/assets/eink.js",
-		"/ui/eink-login.css",
-		"/ui/eink-login.js",
 	}
 
 	rawSizes := make(map[string]int, len(compressiblePaths))
@@ -214,10 +210,6 @@ func TestVersionedAssetsImmutableCacheAndConditionalRequests(t *testing.T) {
 		{"", "/ui/codename-subset.woff2"},
 		{"", "/ui/app.css"},
 		{"", "/ui/app.js"},
-		{"", "/ui/eink-login.css"},
-		{"", "/ui/eink-login.js"},
-		{"owner", "/eink/assets/eink.css"},
-		{"owner", "/eink/assets/eink.js"},
 	}
 
 	for _, tc := range assets {
@@ -260,40 +252,53 @@ func TestVersionedAssetsImmutableCacheAndConditionalRequests(t *testing.T) {
 	}
 }
 
-func TestEinkHTMLIncludesVersionedAssetURLs(t *testing.T) {
+func TestEinkRetiredGuidePageAndRemovedAssets(t *testing.T) {
 	f := newV33HTTPFixture(t, false, false)
 
-	get := func(user, path string) string {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		if user != "" {
-			req.SetBasicAuth(user, v33TestPassword)
-		}
-		return f.serve(t, req, http.StatusOK).Body.String()
+	req := httptest.NewRequest(http.MethodGet, "/eink", nil)
+	req.SetBasicAuth("owner", v33TestPassword)
+	res := f.serve(t, req, http.StatusOK)
+	if ct := res.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Fatalf("GET /eink Content-Type = %q, want text/html; charset=utf-8", ct)
 	}
-
-	cssSum := sha256.Sum256([]byte(get("owner", "/eink/assets/eink.css")))
-	jsSum := sha256.Sum256([]byte(get("owner", "/eink/assets/eink.js")))
-	cssHash := fmt.Sprintf("%x", cssSum[:6])
-	jsHash := fmt.Sprintf("%x", jsSum[:6])
-
-	browseHTML := get("owner", "/eink")
-	for _, want := range []string{
-		`href="/eink/assets/eink.css?v=` + cssHash + `"`,
-		`src="/eink/assets/eink.js?v=` + jsHash + `"`,
-	} {
-		if !strings.Contains(browseHTML, want) {
-			t.Errorf("/eink HTML missing %s", want)
+	if cc := res.Header().Get("Cache-Control"); cc != "private, no-store" {
+		t.Fatalf("GET /eink Cache-Control = %q, want private, no-store", cc)
+	}
+	body := res.Body.String()
+	lower := strings.ToLower(body)
+	for _, forbidden := range []string{"<script", "/eink/assets/", "/ui/eink-login", "<link"} {
+		if strings.Contains(lower, forbidden) {
+			t.Fatalf("retired /eink guide page must not contain %q", forbidden)
 		}
 	}
-
-	loginHTML := get("", "/login?redirect=/eink")
-	for _, want := range []string{
-		`href="/ui/eink-login.css?v=` + cssHash + `"`,
-		`src="/ui/eink-login.js?v=` + jsHash + `"`,
-	} {
-		if !strings.Contains(loginHTML, want) {
-			t.Errorf("/login?redirect=/eink HTML missing %s", want)
+	for _, want := range []string{`href="/?standard=1"`, "mangaalpha-eink.apk", "mangaalpha.koplugin"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("retired /eink guide page missing %q", want)
 		}
+	}
+
+	for _, removed := range []struct {
+		user string
+		path string
+	}{
+		{"", "/ui/eink-login.css"},
+		{"", "/ui/eink-login.js"},
+		{"owner", "/eink/assets/eink.css"},
+		{"owner", "/eink/assets/eink.js"},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			r := httptest.NewRequest(method, removed.path, nil)
+			if removed.user != "" {
+				r.SetBasicAuth(removed.user, v33TestPassword)
+			}
+			f.serve(t, r, http.StatusNotFound)
+		}
+	}
+
+	loginReq := httptest.NewRequest(http.MethodGet, "/login?redirect=/eink", nil)
+	loginRes := f.serve(t, loginReq, http.StatusOK)
+	if strings.Contains(loginRes.Body.String(), "/ui/eink-login") {
+		t.Fatalf("/login?redirect=/eink must serve standard SPA, not retired eink-login assets")
 	}
 }
 
@@ -308,10 +313,6 @@ func TestStaticAssetsHEADRequests(t *testing.T) {
 		"/ui/mangaalpha-icon.png",
 		"/ui/mangaalpha-icon-dark.png",
 		"/ui/codename-subset.woff2",
-		"/ui/eink-login.css",
-		"/ui/eink-login.js",
-		"/eink/assets/eink.css",
-		"/eink/assets/eink.js",
 	}
 
 	for _, p := range paths {

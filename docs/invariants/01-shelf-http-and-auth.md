@@ -35,11 +35,11 @@
 
 ### 3.1 封面 URL 唯一入口、禁止 `_r=` 污染与 `Set-Cookie` / `showNSFW` 缓存收紧
 - **契约红线**：
-  - SPA 封面统一经 `coverThumbURL(type, id, ver)` 生成 `?u=<uid>&v=<ver>&defer=1&placeholder=1`（覆盖 `series|books|collections|readlists`），电纸书经 `coverFrame` 生成 `?defer=1&placeholder=0&u=...&v=...`；严禁手拼裸 `/api/v1/.../thumbnail` 或重试追加 `_r=` 污染缓存键。
+  - SPA 封面统一经 `coverThumbURL(type, id, ver)` 生成 `?u=<uid>&v=<ver>&defer=1&placeholder=1`（覆盖 `series|books|collections|readlists`）；严禁手拼裸 `/api/v1/.../thumbnail` 或重试追加 `_r=` 污染缓存键。
   - 真实封面默认 `24h` 私有强缓存 + `ETag`（占位图恒 `private, no-store`，见 05 §5.14）；**响应携带 `Set-Cookie` 必须强制降级 `Cache-Control: private, no-store`**，故 `authMiddleware` Basic 复用会话必检 `!isKomgaMediaPath(p)` 禁对媒体路径下发 `Set-Cookie`；**`showNSFW == true` 封面严禁下发 24h `max-age`**，须维持 `private, no-cache` + `ETag` 每次重验证。
-  - **`eink=1` `MAEINK01` 页缓存信封、`HEAD` 零拆包与降级禁缓存**：`/api/v1/books/{id}/pages/{n}?eink=1` 及 OPDS 对应端点经 `einkOffloadPage`/`writeEinkOffloadPageResponse`（`internal/httpserver/eink_offload.go`）以 `MAEINK01` 二进制信封复用页缓存（总开关关闭优先于热缓存）；`serveKomgaEinkPageHead` 处理 `HEAD ?eink=1` 仅读现有页与信封缓存，未命中严禁拆包且禁伪造 `ETag`/`Content-Length`；任何关闭/参数错/超限/满槽超时/解码降级响应必须返回 `X-MA-Applied-Ops: none` + `X-MA-Offload-Fallback: 1` + `Cache-Control: private, no-store`，严禁输出 `-eink-` `ETag` 或写入缓存。
+  - **`eink=1` `MAEINK01` 页缓存信封、`pipeline_rev=2` 缓存隔离、`HEAD` 零拆包与降级禁缓存**：`/api/v1/books/{id}/pages/{n}?eink=1` 及 OPDS 对应端点经 `einkOffloadPage`/`writeEinkOffloadPageResponse`（`internal/httpserver/eink_offload.go`）广播 `version=1`+`pipeline_rev=2`、倍率自适应抗摩尔纹、`spline36`/`bilinear`/`atkinson16` 并以 `einkv2`/`einkimg-v2` 缓存键隔离旧版 `MAEINK01` 信封（总开关关闭优先于热缓存，显式 `fmt=jpeg` 未指定 `dither` 自动去抖动）；`serveKomgaEinkPageHead` 仅读现有页与信封缓存，未命中禁拆包与伪造 `ETag`/`Content-Length`；降级响应必返 `X-MA-Applied-Ops: none` + `X-MA-Offload-Fallback: 1` + `Cache-Control: private, no-store`，禁输出 `-eink-` `ETag` 或写缓存。
 - **易踩坑与破坏面**：绕过唯一入口或加 `_r=` 会致 `503` 不重试裂图与缓存击穿；`Set-Cookie` 配 `max-age` 或 NSFW 封面 24h 强缓存会在撤权/关闭 NSFW 后残留敏感图；`eink=1` 降级写缓存或伪造 `ETag` 会将未处理原图污染给客户端。
-- **守卫单测**：`scripts/invariants-gate.test.cjs`、`scripts/ui-series-and-covers.test.cjs`、`scripts/eink-ui.test.cjs`、`internal/httpserver/v40_w2a_test.go`、`internal/httpserver/third_party_client_contract_test.go`、`internal/httpserver/eink_offload_test.go`、`internal/httpserver/eink_offload_contract_test.go`。
+- **守卫单测**：`scripts/invariants-gate.test.cjs`、`scripts/ui-series-and-covers.test.cjs`、`internal/einkimg/sharpness_gate_test.go`、`internal/httpserver/v40_w2a_test.go`、`internal/httpserver/third_party_client_contract_test.go`、`internal/httpserver/eink_offload_test.go`、`internal/httpserver/eink_offload_contract_test.go`。
 
 ### 3.2 阅读器页图省流必须显式携带 `low_bw=1` 隔离缓存键
 - **契约红线**：正文页图在 `?u=<uid>` 匹配时启用 `max-age=3600` 私有缓存，省流请求（含移动端自动裁白边经 `useReaderPageURL` 构造）必显式带 `low_bw=1` 隔离原图与压缩图缓存键；关闭省流须立刻清会话临时省流并切回无 `low_bw=1` URL。
@@ -48,10 +48,10 @@
 
 ### 3.3 HTTP/1.1 同源 6 连接下冷封面 `503` 快退与非 `defer` 前台等待预算
 - **契约红线**：
-  - `bgmSlotPool` 满载或超时时对 `defer=1` 快返 `503`（`Retry-After` + `X-FK115-Cover-Status: warming`）；SPA（`90-cover-loader-and-init.js`）与 `eink.js` 以 `<= 4` 并发干净 URL 退避重试并在切页时取消。
+  - `bgmSlotPool` 满载或超时时对 `defer=1` 快返 `503`（`Retry-After` + `X-FK115-Cover-Status: warming`）；SPA（`90-cover-loader-and-init.js`）以 `<= 4` 并发干净 URL 退避重试并在切页时取消。
   - **非 `defer=1` 客户端（Mihon/OPDS/裸 `<img>`）不会退避重试 `503 warming`**，`deferSet && !deferEnabled` 时必禁用 60ms 快退、改走前台等待预算直接出图。
 - **易踩坑与破坏面**：`defer=1` 改为长阻塞或无界 `new Image()` 会占满 HTTP/1.1 同源 6 连接引发队头阻塞；对非 `defer=1` 套用 60ms 快退会令 Mihon/OPDS 书架大面积裂图。
-- **守卫单测**：`internal/thumbnail/pillar1_test.go`、`scripts/ui-series-and-covers.test.cjs`、`scripts/eink-ui.test.cjs`。
+- **守卫单测**：`internal/thumbnail/pillar1_test.go`、`scripts/ui-series-and-covers.test.cjs`。
 
 ### 3.4 出站高频 Transport 复用、Happy Eyeballs、父子超时预算防倒挂、单飞冷却与 Bangumi 追番锁外验权/单向晋升
 - **契约红线**：

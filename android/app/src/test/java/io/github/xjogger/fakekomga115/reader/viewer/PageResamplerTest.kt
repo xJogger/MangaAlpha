@@ -363,6 +363,110 @@ class PageResamplerTest {
         }
     }
 
+    @Test
+    fun scaleAdaptiveProtectsNearOneToOneAndLocksWebtoonStripRatio() {
+        val adaptiveSpec = SpatialFilterSpec(
+            enabled = true,
+            interpolation = ResizeInterpolationMode.MITCHELL,
+            descreen = 25,
+            dotKeep = false,
+            sharpenEnabled = true,
+            sharpenAmount = 40,
+            sharpenRadius = 1.2f,
+            sharpenThreshold = 4,
+            scaleAdaptive = true,
+        )
+
+        // 1. Formula checkpoints matching C++ / Web / Go.
+        val r100 = io.github.xjogger.fakekomga115.reader.model.resolveScaleAdaptiveSpatial(1200, 1600.0, 1200, 1600, adaptiveSpec)
+        assertFalse(r100.hasDescreen)
+        assertFalse(r100.hasUsm)
+        assertEquals(0.0, r100.effSigma, 1e-6)
+        assertEquals(0, r100.effUsmAmount)
+
+        val r088 = io.github.xjogger.fakekomga115.reader.model.resolveScaleAdaptiveSpatial(1200, 1600.0, 1056, 1408, adaptiveSpec)
+        assertFalse(r088.hasDescreen)
+        assertFalse(r088.hasUsm)
+
+        val r070 = io.github.xjogger.fakekomga115.reader.model.resolveScaleAdaptiveSpatial(1000, 1000.0, 700, 700, adaptiveSpec)
+        assertTrue(r070.hasDescreen)
+        assertEquals(0.30, r070.effSigma, 1e-6)
+        assertEquals(20, r070.effUsmAmount)
+
+        val r047 = io.github.xjogger.fakekomga115.reader.model.resolveScaleAdaptiveSpatial(2400, 3200.0, 1128, 1504, adaptiveSpec)
+        assertTrue(r047.hasDescreen)
+        assertEquals(0.42 / 0.47, r047.effSigma, 1e-6)
+        assertEquals(40, r047.effUsmAmount)
+
+        val fixedSpec = adaptiveSpec.copy(scaleAdaptive = false)
+        val rFixed = io.github.xjogger.fakekomga115.reader.model.resolveScaleAdaptiveSpatial(1200, 1600.0, 1200, 1600, fixedSpec)
+        assertTrue(rFixed.hasDescreen)
+        assertEquals(0.90, rFixed.effSigma, 1e-6)
+        assertEquals(40, rFixed.effUsmAmount)
+
+        // 2. r=1.00 hits zero-copy fast path (exact identity bitmap returned).
+        val src100 = bitmap(40, 40) { x, y -> if ((x % 5 == 0) || (y % 5 == 0)) Color.BLACK else Color.WHITE }
+        val out100 = PageResampler.renderSpatialDecoded(src100, 40, 40, adaptiveSpec)
+        try {
+            assertTrue("r=1.00 adaptive must return exact source without blur", out100 === src100)
+        } finally {
+            out100.recycle()
+        }
+
+        // 3. r=0.88 matches pure Mitchell (descreen=0, sharpenEnabled=false) with 0 LSB diff.
+        val src88 = bitmap(50, 50) { x, y -> if ((x % 4 == 0) || (y % 7 == 0)) Color.BLACK else Color.WHITE }
+        val pureMitchell = adaptiveSpec.copy(descreen = 0, sharpenEnabled = false, scaleAdaptive = false)
+        val out88Adapt = PageResampler.renderSpatialDecoded(src88.copy(Bitmap.Config.ARGB_8888, false), 44, 44, adaptiveSpec)
+        val out88Pure = PageResampler.renderSpatialDecoded(src88.copy(Bitmap.Config.ARGB_8888, false), 44, 44, pureMitchell)
+        try {
+            for (y in 0 until 44) {
+                for (x in 0 until 44) {
+                    assertEquals("r=0.88 adaptive must equal pure Mitchell at ($x,$y)", out88Pure.getPixel(x, y), out88Adapt.getPixel(x, y))
+                }
+            }
+        } finally {
+            out88Adapt.recycle()
+            out88Pure.recycle()
+            src88.recycle()
+        }
+
+        // 4. Webtoon transition-zone (r=0.67) uneven trailing strip keeps seamless seam via overrideScaleRatio.
+        val stripSrc = bitmap(48, 72) { x, y ->
+            val v = if ((x + y) % 2 == 0) 224 else 32
+            Color.rgb(v, v, v)
+        }
+        val fullCopy = stripSrc.copy(Bitmap.Config.ARGB_8888, false)
+        val fullOut = PageResampler.renderSpatialDecoded(
+            decoded = fullCopy,
+            targetW = 32,
+            targetH = 48,
+            spatialSpec = adaptiveSpec,
+            overrideScaleRatio = 32.0 / 48.0,
+        )
+        val plan = StripImageView.Plan(width = 32, height = 48, sample = 1, stride = 36, filterRevision = 0, indices = 0..1)
+        val region = StripRegion(Rect(0, 0, 48, 72), rotation = 0)
+        val topStrip = region.decode(plan, 0, adaptiveSpec) { rect, _ ->
+            Bitmap.createBitmap(stripSrc, rect.left, rect.top, rect.width(), rect.height())
+        }
+        val botStrip = region.decode(plan, 1, adaptiveSpec) { rect, _ ->
+            Bitmap.createBitmap(stripSrc, rect.left, rect.top, rect.width(), rect.height())
+        }
+        try {
+            assertEquals(36, topStrip.bitmap.height)
+            assertEquals(12, botStrip.bitmap.height)
+            for (x in 0 until 32) {
+                val topDiff = abs(Color.red(fullOut.getPixel(x, 35)) - Color.red(topStrip.bitmap.getPixel(x, 35)))
+                val botDiff = abs(Color.red(fullOut.getPixel(x, 36)) - Color.red(botStrip.bitmap.getPixel(x, 0)))
+                assertTrue("Webtoon adaptive seam diff too large at x=$x (top=$topDiff bot=$botDiff)", topDiff <= 2 && botDiff <= 2)
+            }
+        } finally {
+            topStrip.releaseOwner()
+            botStrip.releaseOwner()
+            fullOut.recycle()
+            stripSrc.recycle()
+        }
+    }
+
     private fun bitmap(width: Int, height: Int, pixel: (x: Int, y: Int) -> Int): Bitmap =
         Bitmap.createBitmap(
             IntArray(width * height) { pixel(it % width, it / width) }, width, height, Bitmap.Config.ARGB_8888,

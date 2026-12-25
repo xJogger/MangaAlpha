@@ -54,7 +54,7 @@ test('real repository passes `ui-bundle.cjs --check --require-tsc` with 0 blocke
     0,
     `ui-bundle.cjs --check --require-tsc failed:\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
   );
-  assert.match(res.stdout, /OK \[ES5\/ts-ast\]: internal\/httpserver\/static\/eink\/eink\.js \(0 violations\)/);
+  assert.doesNotMatch(res.stdout, /internal\/httpserver\/static\/eink\/eink\.js/);
   assert.match(res.stdout, /OK \[ES5\/ts-ast\]: android\/app\/src\/main\/assets\/reader-return\.js \(0 violations\)/);
   assert.match(res.stdout, /OK \[tsc\]: 0 blocked errors/);
 });
@@ -157,7 +157,7 @@ test('cross-shard tsc catches TS2304/TS2451/TS2554/TS2353/TS2349 with exact src/
 
     // Also verify CLI blocks (exit 1) and prints exact mapped paths on stderr
     // (even when vm.Script sees duplicate `const`, CLI delegates to tsc for shard-mapped diagnostics).
-    const validES5 = path.join(tmpRoot, 'eink-valid.js');
+    const validES5 = path.join(tmpRoot, 'reader-return-valid.js');
     fs.writeFileSync(validES5, '(function () { var a = 1; return a; })();\n', 'utf8');
     const cli = runBundleCLI(['--check', '--require-tsc', '--src-dir', srcDir, '--es5-file', validES5]);
     assert.notEqual(cli.status, 0, 'CLI must exit non-zero on cross-shard TS errors');
@@ -219,7 +219,7 @@ test('TS2339 weak DOM property noise is exempted while host bridge globals & cat
   });
 });
 
-test('strict ES5 AST lock rejects ES6+ syntax in eink.js with exact line numbers and allows valid ES5', { skip: tscRequiredSkip }, () => {
+test('strict ES5 AST lock rejects ES6+ syntax in reader-return.js / --es5-file with exact line numbers and allows valid ES5', { skip: tscRequiredSkip }, () => {
   const tsAPI = loadTypeScriptAPI();
   assert.ok(tsAPI, 'typescript compiler API must be loadable');
 
@@ -244,7 +244,7 @@ test('strict ES5 AST lock rejects ES6+ syntax in eink.js with exact line numbers
     '})();',
   ].join('\n') + '\n';
 
-  const okRes = checkStrictES5Source(validES5, 'eink-valid.js', tsAPI);
+  const okRes = checkStrictES5Source(validES5, 'reader-return-valid.js', tsAPI);
   assert.equal(okRes.mode, 'ts-ast');
   assert.deepEqual(okRes.errors, [], `valid ES5 should produce 0 violations: ${JSON.stringify(okRes.errors)}`);
 
@@ -270,7 +270,7 @@ test('strict ES5 AST lock rejects ES6+ syntax in eink.js with exact line numbers
     '})();',
   ].join('\n') + '\n';
 
-  const badRes = checkStrictES5Source(badES5, 'eink-bad.js', tsAPI);
+  const badRes = checkStrictES5Source(badES5, 'reader-return-bad.js', tsAPI);
   assert.equal(badRes.mode, 'ts-ast');
   const linesHit = new Set(badRes.errors.map((e) => e.line));
   for (let expectedLine = 4; expectedLine <= 16; expectedLine += 1) {
@@ -280,11 +280,11 @@ test('strict ES5 AST lock rejects ES6+ syntax in eink.js with exact line numbers
     );
   }
 
-  // Verify CLI rejects temp eink.js containing `const x = () => 1;` and template literal
-  withTempDir('ma-eink-es5-', (tmpRoot) => {
-    const tmpEink = path.join(tmpRoot, 'eink.js');
+  // Verify CLI rejects temp reader-return.js containing `const x = () => 1;` and template literal
+  withTempDir('ma-reader-return-es5-', (tmpRoot) => {
+    const tmpTarget = path.join(tmpRoot, 'reader-return.js');
     fs.writeFileSync(
-      tmpEink,
+      tmpTarget,
       [
         '(function () {',
         '  var a = 1;',
@@ -294,9 +294,9 @@ test('strict ES5 AST lock rejects ES6+ syntax in eink.js with exact line numbers
       ].join('\n') + '\n',
       'utf8',
     );
-    const cli = runBundleCLI(['--check', '--require-tsc', '--es5-file', tmpEink]);
-    assert.notEqual(cli.status, 0, 'CLI must fail when eink.js contains ES6 syntax');
-    assert.match(cli.stderr, /eink\.js:3:\d+ \[ES5\]/);
+    const cli = runBundleCLI(['--check', '--require-tsc', '--es5-file', tmpTarget]);
+    assert.notEqual(cli.status, 0, 'CLI must fail when ES5 target contains ES6 syntax');
+    assert.match(cli.stderr, /reader-return\.js:3:\d+ \[ES5\]/);
   });
 });
 

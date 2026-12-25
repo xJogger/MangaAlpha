@@ -105,7 +105,7 @@ public class StandardBootstrapFlowTest {
             assertNull("Existing local library hint must be hidden on clean install",
                     findVisibleTextContaining(content, "检测到已有本机书库"));
             assertNull("Legacy WebView emergency button must stay hidden during bootstrap",
-                    findVisibleButton(content, "切换电纸书极简书架（兼容旧机型）"));
+                    findVisibleButton(content, "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
 
             // Secondary bottom entry opens SettingsActivity.
             otherModesBtn.performClick();
@@ -204,18 +204,18 @@ public class StandardBootstrapFlowTest {
             assertEquals(ReaderService.class.getName(), serviceIntent.getComponent().getClassName());
         }
 
-        // 2. Persisted REMOTE + einkMode=true user upgrades without resetting and loads /eink.
+        // 2. Persisted REMOTE + einkMode=true user upgrades without resetting and launches native EinkBookshelfActivity.
         prefs.useEinkRemote(SERVER);
         try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity = controller.get();
             shadowOf(Looper.getMainLooper()).idle();
-            View content = activity.findViewById(android.R.id.content);
 
             assertEquals(AppBootstrapPrefs.Mode.REMOTE, prefs.mode());
             assertTrue(prefs.isEinkMode());
-            assertNull(findVisibleTextContaining(content, "连接远程服务器（网页壳模式）"));
-            assertTrue(collectVisibleEditTexts(content).isEmpty());
-            assertEquals(SERVER + "/eink", shadowOf(shelf(activity)).getLastLoadedUrl());
+            Intent launched = shadowOf(activity).getNextStartedActivity();
+            assertNotNull(launched);
+            assertEquals(EinkBookshelfActivity.class.getName(), launched.getComponent().getClassName());
+            assertTrue(activity.isFinishing());
         }
     }
 
@@ -237,18 +237,21 @@ public class StandardBootstrapFlowTest {
             int webShellIdx = indexOfVisibleButton(ordered, "网页壳模式（连接远程服务器 · 默认）");
             int advancedHeadingIdx = indexOfVisibleText(ordered, "进阶 / 兼容模式");
             int localIdx = indexOfVisibleButton(ordered, "本机内嵌服务端模式（服务器 + 阅读器）");
+            int localEinkIdx = indexOfVisibleButton(ordered, "以电纸书原生纯黑白书架打开本机书库");
             int einkIdx = indexOfVisibleButton(ordered, "电纸书模式（连接远程服务器 · 兼容备用）");
 
             assertTrue("Expected remote URL EditText in mode card", inputIdx >= 0);
             assertTrue("Expected web shell option button", webShellIdx >= 0);
             assertTrue("Expected advanced/compat section heading", advancedHeadingIdx >= 0);
             assertTrue("Expected local embedded server button", localIdx >= 0);
+            assertTrue("Expected local e-ink native bookshelf button", localEinkIdx >= 0);
             assertTrue("Expected e-ink fallback button", einkIdx >= 0);
 
             assertTrue("URL input must precede web-shell option", inputIdx < webShellIdx);
             assertTrue("Web-shell option must precede 进阶 / 兼容模式 heading", webShellIdx < advancedHeadingIdx);
             assertTrue("Local mode must follow 进阶 / 兼容模式 heading", advancedHeadingIdx < localIdx);
-            assertTrue("E-ink fallback must follow local mode under 进阶 / 兼容模式", localIdx < einkIdx);
+            assertTrue("Local e-ink mode must follow local mode", localIdx < localEinkIdx);
+            assertTrue("E-ink fallback must follow local e-ink mode under 进阶 / 兼容模式", localEinkIdx < einkIdx);
 
             TextView einkSummary = findVisibleTextContaining(content, "mangaalpha-eink.apk");
             assertNotNull("E-ink fallback description should recommend standalone mangaalpha-eink.apk", einkSummary);
@@ -305,17 +308,37 @@ public class StandardBootstrapFlowTest {
             assertEquals(SERVER, prefs.remoteUrl());
             Intent next = shadowOf(settings).getNextStartedActivity();
             assertNotNull(next);
-            assertEquals(MainActivity.class.getName(), next.getComponent().getClassName());
+            assertEquals(EinkBookshelfActivity.class.getName(), next.getComponent().getClassName());
             assertTrue(settings.isFinishing());
         }
 
-        // 4. Verify e-ink status text.
+        // 4. Verify e-ink status text and switch to LOCAL + einkMode native bookshelf.
         try (ActivityController<SettingsActivity> controller = Robolectric.buildActivity(SettingsActivity.class).setup()) {
             SettingsActivity settings = controller.get();
             shadowOf(Looper.getMainLooper()).idle();
             View content = settings.findViewById(android.R.id.content);
 
             assertNotNull(findVisibleTextContaining(content, "当前使用电纸书模式"));
+            Button localEinkBtn = findVisibleButton(content, "以电纸书原生纯黑白书架打开本机书库");
+            assertNotNull(localEinkBtn);
+            localEinkBtn.performClick();
+            shadowOf(Looper.getMainLooper()).idle();
+
+            assertEquals(AppBootstrapPrefs.Mode.LOCAL, prefs.mode());
+            assertTrue(prefs.isEinkMode());
+            Intent next = shadowOf(settings).getNextStartedActivity();
+            assertNotNull(next);
+            assertEquals(EinkBookshelfActivity.class.getName(), next.getComponent().getClassName());
+            assertTrue(settings.isFinishing());
+        }
+
+        // 5. Verify LOCAL + einkMode status text.
+        try (ActivityController<SettingsActivity> controller = Robolectric.buildActivity(SettingsActivity.class).setup()) {
+            SettingsActivity settings = controller.get();
+            shadowOf(Looper.getMainLooper()).idle();
+            View content = settings.findViewById(android.R.id.content);
+
+            assertNotNull(findVisibleTextContaining(content, "当前使用本机内嵌服务端模式（原生电纸书书架）"));
         }
     }
 
@@ -337,13 +360,16 @@ public class StandardBootstrapFlowTest {
             assertEquals("mangaalpha-eink.apk hint must appear exactly once",
                     1, countOccurrences(body, "mangaalpha-eink.apk"));
 
-            Button einkFallbackBtn = findVisibleButton(content, "切换电纸书极简书架（兼容旧机型）");
+            Button einkFallbackBtn = findVisibleButton(content, "切换电纸书原生纯黑白书架（零 WebView 兼容）");
             assertNotNull(einkFallbackBtn);
             einkFallbackBtn.performClick();
             shadowOf(Looper.getMainLooper()).idle();
 
             assertTrue(prefs.isEinkMode());
-            assertEquals(SERVER + "/eink", shadowOf(shelf(activity)).getLastLoadedUrl());
+            Intent launched = shadowOf(activity).getNextStartedActivity();
+            assertNotNull(launched);
+            assertEquals(EinkBookshelfActivity.class.getName(), launched.getComponent().getClassName());
+            assertTrue(activity.isFinishing());
         }
     }
 

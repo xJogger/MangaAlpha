@@ -168,10 +168,14 @@ internal data class StripRegion(val bounds: Rect, val rotation: Int) {
                 isColored = activeLut != null,
             )
         }
+        val decodedWidth = if (rotation == 0) decoded.width else decoded.height
         val decodedHeight = if (rotation == 0) decoded.height else decoded.width
         val decodedScale = decodedHeight.toDouble() / (endRow - firstRow)
         val layoutWidth = plan.width.coerceAtMost(PageResampler.MAX_TARGET_EDGE)
         val layoutHeight = ((end - start).toDouble() * layoutWidth / plan.width).roundToInt().coerceAtLeast(1)
+        // Lock all strip tiles (including shorter trailing strips) to the full-page horizontal
+        // downscale ratio so scale-adaptive descreen/USM stays seamless across strip boundaries. INVARIANT(§6.10)
+        val fullPageScaleRatio = if (decodedWidth > 0) layoutWidth.toDouble() / decodedWidth.toDouble() else 0.0
         val filtered = PageResampler.renderSpatialDecoded(
             decoded = decoded,
             targetW = layoutWidth,
@@ -184,6 +188,7 @@ internal data class StripRegion(val bounds: Rect, val rotation: Int) {
             jobEpoch = jobEpoch,
             maxTargetPixels = maxTargetPixels,
             einkMode = einkMode,
+            overrideScaleRatio = fullPageScaleRatio,
         )
         if (activeLut != null) {
             val colored = try {

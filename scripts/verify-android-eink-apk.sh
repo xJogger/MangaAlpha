@@ -100,6 +100,10 @@ if printf '%s\n' "${entries}" | grep -Eq '(^|/)libc\+\+_shared\.so$'; then
   echo "FAIL [Gate 1]: APK must not contain libc++_shared.so" >&2
   exit 1
 fi
+if printf '%s\n' "${entries}" | grep -Eiq '\.(mabm|masm|onnx|tflite)$'; then
+  echo "FAIL [Gate 1]: E-Ink APK must remain zero-neural-weights (found model asset in APK)" >&2
+  exit 1
+fi
 
 libs=$(printf '%s\n' "${entries}" | grep -E '^lib/[^/]+/[^/]+\.so$' || true)
 if [[ -z "${libs}" ]]; then
@@ -175,7 +179,7 @@ if [[ -z "${bitmap_icons}" ]]; then
 fi
 icon_count=$(printf '%s\n' "${bitmap_icons}" | grep -c '\.png$' || true)
 
-echo "PASS [Gate 1]: Native library whitelist (arm64-v8a + armeabi-v7a, zero libgojni/libc++_shared) and ${icon_count} non-v26 bitmap launcher icon(s) verified."
+echo "PASS [Gate 1]: Native library whitelist (arm64-v8a + armeabi-v7a, zero libgojni/libc++_shared/neural-weights) and ${icon_count} non-v26 bitmap launcher icon(s) verified."
 
 # ---------------------------------------------------------------------------
 # Gate 2: ELF LOAD segment alignment (16KB arm64-v8a, 4KB armeabi-v7a) & Cortex-A9 ISA safety

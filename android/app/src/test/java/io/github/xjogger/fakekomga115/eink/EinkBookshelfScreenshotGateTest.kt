@@ -453,8 +453,8 @@ class EinkBookshelfScreenshotGateTest {
                         title = "阅读设置",
                         scrim = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.48f),
                         blocks = listOf(
-                            { EinkButton("均衡清晰", selected = true) {} },
-                            { EinkButton("网点极致锐利", selected = false) {} },
+                            { EinkButton("锐利黑白", selected = true) {} },
+                            { EinkButton("平衡", selected = false) {} },
                         ),
                     )
                 }
@@ -462,8 +462,8 @@ class EinkBookshelfScreenshotGateTest {
         }
         compose.waitForIdle()
         compose.onNodeWithText("阅读设置").assertFullyDisplayed()
-        compose.onNodeWithText("均衡清晰").assertFullyDisplayed()
-        compose.onNodeWithText("网点极致锐利").assertFullyDisplayed()
+        compose.onNodeWithText("锐利黑白").assertFullyDisplayed()
+        compose.onNodeWithText("平衡").assertFullyDisplayed()
 
         val sheetFile = screenshot("eink-reader-modal-dark-600x800")
         compose.onRoot().captureRoboImage(sheetFile)
@@ -983,20 +983,23 @@ class EinkBookshelfScreenshotGateTest {
         compose.onRoot().captureRoboImage(displayFile)
         assertRootScreenshotPurity(displayFile, expectedW, expectedH)
 
-        // Page 3/5: Server Real-Time Compute Offload (collapsed + expanded advanced tuning, zero scroll)
+        // Page 3/5: Server Real-Time Compute Offload (collapsed 4-axis + expanded advanced tuning, zero scroll)
         compose.onNodeWithText("下一页").performClick()
         compose.waitForIdle()
         assertNoScrollableNodes()
         compose.onNodeWithText("服务端实时算力卸载").assertFullyDisplayed()
-        compose.onNodeWithText("均衡清晰").assertFullyDisplayed()
-        compose.onNodeWithText("网点极致锐利").assertFullyDisplayed()
-        compose.onNodeWithText("纯省电极速").assertFullyDisplayed()
+        compose.onNodeWithText("锐利黑白").assertFullyDisplayed()
+        compose.onNodeWithText("平衡").assertFullyDisplayed()
+        compose.onNodeWithText("极速").assertFullyDisplayed()
+        compose.onNodeWithText("抗摩尔纹").assertFullyDisplayed()
+        compose.onNodeWithText("服务端抖动").assertFullyDisplayed()
+        compose.onNodeWithText("线条锐化").assertFullyDisplayed()
         compose.onNodeWithText("▶ 高级参数微调（展开）").assertFullyDisplayed().performClick()
         compose.waitForIdle()
         assertNoScrollableNodes()
-        compose.onNodeWithText("抗摩尔纹").assertFullyDisplayed()
+        compose.onNodeWithText("去网点强度").assertFullyDisplayed()
         compose.onNodeWithText("USM 锐化").assertFullyDisplayed()
-        compose.onNodeWithText("16 级抖动").assertFullyDisplayed()
+        compose.onNodeWithText("抖动").assertFullyDisplayed()
         compose.onNodeWithText("第 3 / 5 页 · 卸载").assertFullyDisplayed()
         if (captureAllPages) {
             val offloadFile = screenshot("eink-settings-offload-$tag")

@@ -219,8 +219,13 @@ public final class SettingsActivity extends Activity {
                     bootstrap.useLocal();
                     openViewer();
                 });
+        addModeOption(modeCard, "以电纸书原生纯黑白书架打开本机书库",
+                "启动本机内嵌服务端并直接进入零 WebView 纯黑白原生书架与墨水屏阅读器。", mutedColor, () -> {
+                    bootstrap.useLocal(true);
+                    openViewer();
+                });
         addModeOption(modeCard, "电纸书模式（连接远程服务器 · 兼容备用）",
-                "黑白分页书架与原生墨水屏阅读，支持全刷、实体键和条漫按屏步进。\n提示：墨水屏设备推荐优先安装独立共存的零 WebView 专版「MangaAlpha 墨水屏（mangaalpha-eink.apk）」。",
+                "内置零 WebView 纯黑白原生书架与墨水屏阅读器，支持全刷、实体键和条漫按屏步进。\n提示：纯墨水屏设备也可选装独立轻量专版「MangaAlpha 墨水屏（mangaalpha-eink.apk）」。",
                 mutedColor, () -> connectRemote(true));
         container.addView(modeCard);
 
@@ -544,8 +549,9 @@ public final class SettingsActivity extends Activity {
         mode = next;
         einkMode = nextEink;
         remoteAddress = address;
-        modeStatus.setText(isLocal() ? "当前使用本机内嵌服务端模式"
-                : einkMode ? "当前使用电纸书模式"
+        modeStatus.setText(isLocal() && einkMode ? "当前使用本机内嵌服务端模式（原生电纸书书架）"
+                : isLocal() ? "当前使用本机内嵌服务端模式"
+                : einkMode ? "当前使用电纸书模式（原生纯黑白书架）"
                 : mode == AppBootstrapPrefs.Mode.REMOTE ? "当前使用网页壳模式（远程服务器）"
                 : "尚未配置服务器地址");
         remoteInput.setText(address);
@@ -561,7 +567,10 @@ public final class SettingsActivity extends Activity {
     }
 
     private void openViewer() {
-        startActivity(new Intent(this, MainActivity.class)
+        Class<?> target = bootstrap != null && bootstrap.isEinkMode()
+                ? EinkBookshelfActivity.class
+                : MainActivity.class;
+        startActivity(new Intent(this, target)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
         finish();
     }

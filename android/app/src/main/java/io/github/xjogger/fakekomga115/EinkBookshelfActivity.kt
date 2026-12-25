@@ -51,6 +51,7 @@ import io.github.xjogger.fakekomga115.eink.EinkEpubExporter
 import io.github.xjogger.fakekomga115.eink.EinkHomeView
 import io.github.xjogger.fakekomga115.eink.EinkHttpException
 import io.github.xjogger.fakekomga115.eink.EinkLibrary
+import io.github.xjogger.fakekomga115.eink.EinkLocalServerSnapshot
 import io.github.xjogger.fakekomga115.eink.EinkLoginScreen
 import io.github.xjogger.fakekomga115.eink.EinkMainTab
 import io.github.xjogger.fakekomga115.eink.EinkMonoButton
@@ -68,6 +69,8 @@ import io.github.xjogger.fakekomga115.eink.EinkShelfPrefs
 import io.github.xjogger.fakekomga115.eink.EinkTileModel
 import io.github.xjogger.fakekomga115.eink.EinkUnauthorizedException
 import io.github.xjogger.fakekomga115.eink.EinkVersionsResponse
+import io.github.xjogger.fakekomga115.eink.FlavorEinkHostBridge
+import java.io.Closeable
 import io.github.xjogger.fakekomga115.eink.currentPage
 import io.github.xjogger.fakekomga115.eink.formatBookBadge
 import io.github.xjogger.fakekomga115.eink.mainTab
@@ -105,6 +108,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
     private lateinit var bootstrapPrefs: AppBootstrapPrefs
     private lateinit var coverLoader: EinkCoverLoader
     private var deviceId: String = ""
+    private var isLocalMode by mutableStateOf(false)
+    private var startedInEinkMode: Boolean = false
+    private var localServerObserver: Closeable? = null
 
     private var currentOrigin by mutableStateOf<ServerOrigin?>(null)
     private var currentApi: EinkBookshelfApi? = null
@@ -202,10 +208,12 @@ class EinkBookshelfActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         bootstrapPrefs = AppBootstrapPrefs(this)
         deviceId = bootstrapPrefs.deviceId()
-        coverLoader = EinkCoverLoader(this, deviceId = deviceId)
+        startedInEinkMode = bootstrapPrefs.isEinkMode()
+        isLocalMode = FlavorEinkHostBridge.isLocalEmbeddedMode(this)
+        coverLoader = EinkCoverLoader(this, deviceId = deviceId, isLocalProvider = { isLocalMode })
         lastConfigSignature = LayoutConfigSignature.from(resources.configuration)
 
-        val savedUrl = bootstrapPrefs.remoteUrl()
+        val savedUrl = if (isLocalMode) "" else bootstrapPrefs.remoteUrl()
         shelfPrefs = EinkShelfPrefs.load(this, savedUrl)
         applyEinkSystemBars(shelfPrefs.darkMode)
         availableUpdateVersion = AutoUpdateChecker.getCachedAvailableVersion(this)
@@ -232,7 +240,12 @@ class EinkBookshelfActivity : AppCompatActivity() {
             }
         }
 
-        if (savedUrl.isBlank()) {
+        if (isLocalMode) {
+            stage = EinkAppStage.Checking(message = "正在启动本机内嵌书库…", allowSwitchServer = false)
+            localServerObserver = FlavorEinkHostBridge.observeLocalServer(this) { snap ->
+                handleLocalServerSnapshot(snap)
+            }
+        } else if (savedUrl.isBlank()) {
             stage = EinkAppStage.ServerSetup()
         } else {
             val parsed = runCatching { ServerOrigin.parse(savedUrl) }.getOrNull()
@@ -241,6 +254,27 @@ class EinkBookshelfActivity : AppCompatActivity() {
             } else {
                 connectAndCheckOrigin(parsed, persistOrigin = false, returnToSetupOnError = true)
             }
+        }
+    }
+
+    private fun handleLocalServerSnapshot(snap: EinkLocalServerSnapshot) {
+        if (isFinishing || isDestroyed || !isLocalMode) return
+        if (snap.active && !snap.originUrl.isNullOrBlank()) {
+            val parsed = runCatching { ServerOrigin.parse(snap.originUrl) }.getOrNull()
+            if (parsed != null) {
+                val needConnect = currentOrigin?.url != parsed.url ||
+                    (stage is EinkAppStage.Checking && authJob?.isActive != true)
+                if (needConnect) {
+                    connectAndCheckOrigin(parsed, persistOrigin = false, returnToSetupOnError = false)
+                }
+                return
+            }
+        }
+        if (stage != EinkAppStage.Shelf) {
+            stage = EinkAppStage.Checking(
+                message = snap.statusMessage.ifBlank { "正在启动本机内嵌书库…" },
+                allowSwitchServer = false,
+            )
         }
     }
 
@@ -275,6 +309,28 @@ class EinkBookshelfActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+            if (startedInEinkMode && !bootstrapPrefs.isEinkMode()) {
+                FlavorEinkHostBridge.switchBackToStandardColorMode(this)
+                return
+            }
+            if (bootstrapPrefs.isEinkMode()) {
+                startedInEinkMode = true
+            }
+            if (FlavorEinkHostBridge.isLocalEmbeddedMode(this) != isLocalMode) {
+                recreate()
+                return
+            }
+            if (!isLocalMode) {
+                val configuredRemote = bootstrapPrefs.remoteUrl()
+                if (configuredRemote.isNotBlank() && configuredRemote != currentOrigin?.url) {
+                    val parsed = runCatching { ServerOrigin.parse(configuredRemote) }.getOrNull()
+                    if (parsed != null) {
+                        connectAndCheckOrigin(parsed, persistOrigin = false, returnToSetupOnError = true)
+                    }
+                }
+            }
+        }
         if ((returnedFromReader || awaitingReaderResult) && stage == EinkAppStage.Shelf) {
             returnedFromReader = false
             awaitingReaderResult = false
@@ -301,6 +357,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        localServerObserver?.close()
+        localServerObserver = null
         loadJob?.cancel()
         authJob?.cancel()
         epubJob?.cancel()
@@ -342,12 +400,14 @@ class EinkBookshelfActivity : AppCompatActivity() {
             is EinkAppStage.Checking -> {
                 CheckingConnectionView(
                     message = activeStage.message,
-                    originUrl = currentOrigin?.url ?: bootstrapPrefs.remoteUrl(),
-                    allowSwitchServer = activeStage.allowSwitchServer,
+                    originUrl = currentOrigin?.url ?: if (isLocalMode) "" else bootstrapPrefs.remoteUrl(),
+                    allowSwitchServer = activeStage.allowSwitchServer && !isLocalMode,
                     onSwitchServer = {
                         authJob?.cancel()
                         stage = EinkAppStage.ServerSetup(initialUrl = currentOrigin?.url ?: bootstrapPrefs.remoteUrl())
                     },
+                    onSwitchToStandardMode = { FlavorEinkHostBridge.switchBackToStandardColorMode(this) },
+                    onOpenPhoneSettings = { FlavorEinkHostBridge.openStandardPhoneSettings(this) },
                 )
             }
             is EinkAppStage.ServerSetup -> {
@@ -412,6 +472,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
                                 offloadCapabilities = offloadCapabilities,
                                 offloadConfig = shelfPrefs.offloadConfig,
                                 onOffloadConfigChange = { updated -> handleOffloadConfigChange(updated) },
+                                isLocalMode = isLocalMode,
+                                onSwitchToStandardMode = { FlavorEinkHostBridge.switchBackToStandardColorMode(this) },
+                                onOpenPhoneSettings = { FlavorEinkHostBridge.openStandardPhoneSettings(this) },
                             )
                         }
                         is EinkRoute.SeriesDetail -> {
@@ -629,6 +692,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
             origin = origin,
             deviceId = deviceId,
             userIdProvider = { shelfPrefs.pinnedUserId },
+            isLocal = isLocalMode,
         )
         currentOrigin = origin
         currentApi = created
@@ -664,10 +728,11 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 origin = origin,
                 deviceId = deviceId,
                 userIdProvider = { loadedPrefs.pinnedUserId },
+                isLocal = isLocalMode,
             )
         }
         if (!persistOrigin) {
-            stage = EinkAppStage.Checking()
+            stage = EinkAppStage.Checking(allowSwitchServer = !isLocalMode)
         }
 
         authJob = lifecycleScope.launch {
@@ -711,7 +776,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                         pinnedUserId = status.userId,
                         pinnedUsername = status.username,
                     )
-                    val session = ReaderPreferences.Session(origin, false)
+                    val session = ReaderPreferences.Session(origin, isLocalMode)
                     ReaderPreferences.noteIdentity(session, status.userId, status.isAdmin, true)
                     lifecycleScope.launch(Dispatchers.IO) {
                         ReaderPreferences.registerDevice(session, deviceId, Build.MODEL ?: "E-Ink", true)
@@ -749,6 +814,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 authError = msg
                 if (returnToSetupOnError) {
                     stage = EinkAppStage.ServerSetup(initialUrl = origin.url, errorMessage = msg)
+                } else {
+                    stage = EinkAppStage.Checking(message = msg, allowSwitchServer = false)
                 }
             }
         }
@@ -777,7 +844,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     pinnedUserId = result.userId,
                     pinnedUsername = result.username,
                 )
-                val session = ReaderPreferences.Session(origin, false)
+                val session = ReaderPreferences.Session(origin, isLocalMode)
                 ReaderPreferences.noteIdentity(session, result.userId, result.isAdmin, true)
                 lifecycleScope.launch(Dispatchers.IO) {
                     ReaderPreferences.registerDevice(session, deviceId, Build.MODEL ?: "E-Ink", true)
@@ -889,10 +956,10 @@ class EinkBookshelfActivity : AppCompatActivity() {
 
     private suspend fun flushProgressBeforeAccountChange(origin: ServerOrigin, userId: String) {
         if (userId.isBlank()) return
-        val session = ReaderPreferences.Session(origin, false)
+        val session = ReaderPreferences.Session(origin, isLocalMode)
         if (!session.current()) return
         val store = SharedPreferencesProgressQueueStore.forContext(this)
-        val key = progressOriginKey(origin, false)
+        val key = progressOriginKey(origin, isLocalMode)
         if (!store.hasPending(key, userId)) return
         withTimeoutOrNull(PROGRESS_FLUSH_TIMEOUT_MS) {
             val job = ReaderProgressReplayer.replayIfPending(
@@ -916,7 +983,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         val origin = currentOrigin ?: return
         val userId = shelfPrefs.pinnedUserId
         if (userId.isBlank()) return
-        val session = ReaderPreferences.Session(origin, false)
+        val session = ReaderPreferences.Session(origin, isLocalMode)
         if (!session.current()) return
         ReaderProgressReplayer.replayIfPending(
             context = this,
@@ -1661,6 +1728,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                                 }
                             }
                         },
+                        isLocal = isLocalMode,
                     ).also { pendingDownloadedEpub = it }
                 }
 
@@ -1723,7 +1791,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         page: Int = 0,
         incognito: Boolean = false,
     ): Boolean {
-        val session = ReaderPreferences.Session(origin, false)
+        val session = ReaderPreferences.Session(origin, isLocalMode)
         if (shelfPrefs.pinnedUserId.isNotBlank() && ReaderPreferences.cachedIdentity(session) == null) {
             ReaderPreferences.noteIdentity(session, shelfPrefs.pinnedUserId, false, false)
         }
@@ -1731,7 +1799,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
             host = this,
             requestCode = REQUEST_NATIVE_READER,
             origin = origin.url,
-            local = false,
+            local = isLocalMode,
             sessionKey = session.key,
             seriesId = seriesId,
             bookId = bookId,
@@ -1781,6 +1849,8 @@ private fun CheckingConnectionView(
     originUrl: String,
     allowSwitchServer: Boolean,
     onSwitchServer: () -> Unit,
+    onSwitchToStandardMode: () -> Unit = {},
+    onOpenPhoneSettings: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     Box(
@@ -1809,6 +1879,11 @@ private fun CheckingConnectionView(
             if (allowSwitchServer) {
                 Spacer(modifier = Modifier.height(8.dp))
                 EinkMonoButton(label = "更换服务器", onClick = onSwitchServer)
+            }
+            if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+                Spacer(modifier = Modifier.height(4.dp))
+                EinkMonoButton(label = "返回标准彩色模式", onClick = onSwitchToStandardMode)
+                EinkMonoButton(label = "打开手机端设置", onClick = onOpenPhoneSettings)
             }
         }
     }

@@ -62,13 +62,13 @@ public final class ReaderService extends Service {
     private volatile String message = "正在启动本机书库…";
     private volatile String lanError = "";
 
-    interface Observer { void changed(Instance instance, String message); }
+    public interface Observer { void changed(Instance instance, String message); }
     interface UpdateStatusCallback { void onResult(String statusJson, String error); }
     interface UpdateProgressListener { void onProgress(long downloaded, long total); }
     interface UpdateDownloadCallback { void onResult(File apkFile, String error); }
 
-    final class LocalBinder extends Binder {
-        void watch(Observer value) {
+    public final class LocalBinder extends Binder {
+        public void watch(Observer value) {
             if (value != null && !observers.contains(value)) {
                 observers.add(value);
             }
@@ -77,14 +77,14 @@ public final class ReaderService extends Service {
             }
         }
 
-        void unwatch(Observer value) {
+        public void unwatch(Observer value) {
             observers.remove(value);
         }
 
-        Instance getInstance() { return stopping ? null : server; }
-        String getMessage() { return message; }
-        boolean isRunning() { return !stopping && server != null; }
-        boolean isStarting() { return starting; }
+        public Instance getInstance() { return stopping ? null : server; }
+        public String getMessage() { return message; }
+        public boolean isRunning() { return !stopping && server != null; }
+        public boolean isStarting() { return starting; }
 
         boolean isLanEnabledPref() {
             return prefs().getBoolean(KEY_LAN_ENABLED, false);
@@ -160,7 +160,7 @@ public final class ReaderService extends Service {
             });
         }
 
-        void startIfStopped() {
+        public void startIfStopped() {
             if (isLocalMode() && server == null && !starting) {
                 stopping = false;
                 startEngine();

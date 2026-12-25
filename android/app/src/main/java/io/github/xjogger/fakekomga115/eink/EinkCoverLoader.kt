@@ -88,12 +88,18 @@ internal class EinkCoverLoader(
     memoryCacheBytes: Int = DEFAULT_MEMORY_CACHE_BYTES,
     private val diskCacheMaxBytes: Long = DEFAULT_DISK_CACHE_MAX_BYTES,
     private val sleepFn: suspend (Long) -> Unit = { delay(it) },
+    private val isLocalProvider: () -> Boolean = { false },
 ) {
-    constructor(context: Context, deviceId: String = "") : this(
+    constructor(
+        context: Context,
+        deviceId: String = "",
+        isLocalProvider: () -> Boolean = { false },
+    ) : this(
         diskCacheDir = File(context.cacheDir, COVER_CACHE_DIR_NAME),
         httpClient = ServerHttp.client(),
         deviceId = deviceId,
         memoryCacheBytes = computeDefaultMemoryBudget(),
+        isLocalProvider = isLocalProvider,
     )
 
     private val semaphore = Semaphore(MAX_CONCURRENCY)
@@ -317,7 +323,8 @@ internal class EinkCoverLoader(
                 .url(url)
                 .header("Accept", "image/*")
                 .header("X-FK115-UI", "1")
-            val cookie = ServerHttp.cookies(url, false)
+            val local = isLocalProvider()
+            val cookie = ServerHttp.cookies(url, local)
             if (cookie.isNotEmpty()) {
                 builder.header("Cookie", cookie)
             }
@@ -336,7 +343,7 @@ internal class EinkCoverLoader(
             }
             try {
                 call.execute().use { response ->
-                    ServerHttp.acceptCookies(url, false, response.headers.toMultimap())
+                    ServerHttp.acceptCookies(url, local, response.headers.toMultimap())
                     val code = response.code
                     if (code == 503) {
                         return@withContext ProbeOutcome.Warming(response.header("Retry-After"))

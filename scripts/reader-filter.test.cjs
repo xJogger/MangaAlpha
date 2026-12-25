@@ -236,12 +236,20 @@ test('reader filter: presets are valid, sanitized and expose the expected values
   assert.equal(strong.antiMoire.enabled, true);
   assert.equal(strong.antiMoire.interpolation, 'mitchell');
   assert.equal(strong.antiMoire.descreen, 55);
+  assert.equal(strong.antiMoire.scaleAdaptive, false);
   assert.equal(strong.antiMoire.sharpenAmount, 35);
   assert.equal(strong.antiMoire.sharpenRadius, 1.4);
   assert.equal(strong.antiMoire.sharpenThreshold, 6);
   assert.equal(strong.level.enabled, true);
   assert.equal(strong.level.black, 4);
   assert.equal(strong.level.white, 96);
+
+  assert.equal(antiMoire.antiMoire.scaleAdaptive, true);
+  assert.equal(pure.antiMoire.scaleAdaptive, true);
+
+  const areaSanitized = sanitizeMangaFilter({ antiMoire: { enabled: true, interpolation: 'area' } });
+  assert.equal(areaSanitized.antiMoire.interpolation, 'area');
+  assert.equal(areaSanitized.antiMoire.scaleAdaptive, true);
 
   const bw = MANGA_FILTER_PRESETS.bwClean.filter;
   assert.equal(bw.antiMoire.enabled, true);
@@ -2231,4 +2239,199 @@ test('reader filter: golden test vectors match ReaderFilterTypes and reference p
       }
     }
   }
+
+  // 5. Scale-adaptive cases cover canonical downscale ratios, area kernel, and fixed control.
+  assert.ok(Array.isArray(doc.scaleAdaptiveCases) && doc.scaleAdaptiveCases.length >= 10);
+  const { resolveScaleAdaptiveSpatial } = await loadFilterTypes();
+  const { runSpatialPipeline } = require('./export-filter-golden.cjs');
+  const adaptiveById = new Map(doc.scaleAdaptiveCases.map((entry) => [entry.id, entry]));
+  for (const requiredId of [
+    'adaptive_r100_1200x1600',
+    'adaptive_r088_1280x1706',
+    'adaptive_r070_1000x1000',
+    'adaptive_r047_2400x3200',
+    'adaptive_r030_1000x1000',
+    'adaptive_r020_2400x3200',
+    'raster_adaptive_r100_32x32',
+    'raster_adaptive_area_16x16',
+    'raster_fixed_r100_32x32',
+  ]) {
+    assert.ok(adaptiveById.has(requiredId), `missing scaleAdaptiveCase ${requiredId}`);
+  }
+  for (const entry of doc.scaleAdaptiveCases) {
+    const actual = resolveScaleAdaptiveSpatial(
+      entry.srcW,
+      entry.srcH,
+      entry.dstW,
+      entry.dstH,
+      entry.descreen,
+      entry.usmAmount,
+      entry.scaleAdaptive,
+    );
+    assert.ok(Math.abs(actual.effSigma - entry.expectedEffSigma) < 1e-6, `${entry.id} effSigma drift`);
+    assert.equal(actual.hasDescreen, entry.expectedHasDescreen, `${entry.id} hasDescreen drift`);
+    assert.equal(actual.effUSM, entry.expectedEffUSM, `${entry.id} effUSM drift`);
+    if (entry.rgbaHex) {
+      const antiMoire = {
+        enabled: true,
+        interpolation: entry.interpolation,
+        descreen: entry.descreen,
+        scaleAdaptive: entry.scaleAdaptive,
+        dotKeep: false,
+        sharpenEnabled: entry.usmAmount > 0,
+        sharpenAmount: entry.usmAmount,
+        sharpenRadius: entry.usmRadius,
+        sharpenThreshold: entry.usmThreshold,
+      };
+      const computed = runSpatialPipeline(
+        srcBytes,
+        entry.srcW,
+        entry.srcH,
+        entry.dstW,
+        entry.dstH,
+        antiMoire,
+        resolveScaleAdaptiveSpatial,
+      );
+      const expectedBytes = hexToRgbaBytes(entry.rgbaHex);
+      assert.deepEqual(computed, expectedBytes, `${entry.id} raster mismatch`);
+    }
+  }
+  // r=1.00 adaptive must produce bit-exact identity against spatialInput.
+  assert.equal(adaptiveById.get('raster_adaptive_r100_32x32').rgbaHex, doc.spatialInput.rgbaHex);
+});
+
+test('reader filter: resolveScaleAdaptiveSpatial, :fixed signature, Area kernel, and Canvas2D target-space sigma', async () => {
+  const fs = require('node:fs');
+  const {
+    resolveScaleAdaptiveSpatial,
+    getMangaFilterSignature,
+    MANGA_FILTER_PRESETS,
+    sanitizeMangaFilter,
+  } = await loadFilterTypes();
+  const { resolveCanvas2DDescreenSigma, WebGLFilterRendererImpl } = await loadRenderer();
+
+  // Signature backward compatibility: adaptive keeps 8-part am:..., fixed appends :fixed.
+  assert.equal(getMangaFilterSignature(MANGA_FILTER_PRESETS.antiMoire.filter), 'am:lanczos3:25:0:1:45:1.2:4');
+  assert.equal(
+    getMangaFilterSignature(MANGA_FILTER_PRESETS.strongDescreen.filter),
+    'am:mitchell:55:0:1:35:1.4:6:fixed|lv:4:96:50:0:100',
+  );
+  const fixedCustom = sanitizeMangaFilter({
+    antiMoire: { enabled: true, interpolation: 'area', descreen: 25, scaleAdaptive: false, sharpenEnabled: true, sharpenAmount: 40 },
+  });
+  assert.match(getMangaFilterSignature(fixedCustom), /^am:area:25:0:1:40:1\.2:4:fixed$/);
+
+  // Both numeric and object overload forms must match identically.
+  const numR047 = resolveScaleAdaptiveSpatial(2400, 3200, 1128, 1504, 25, 40, true);
+  const objR047 = resolveScaleAdaptiveSpatial(2400, 3200, 1128, 1504, {
+    enabled: true,
+    descreen: 25,
+    sharpenEnabled: true,
+    sharpenAmount: 40,
+    scaleAdaptive: true,
+  });
+  assert.deepEqual(numR047, objR047);
+  assert.ok(Math.abs(numR047.effSigma * numR047.scaleRatio - 0.42) < 1e-6);
+  assert.equal(numR047.hasDescreen, true);
+  assert.equal(numR047.effUSM, 40);
+
+  // Near 1:1 (r >= 0.85) completely bypasses descreen & USM.
+  const r100 = resolveScaleAdaptiveSpatial(1200, 1600, 1200, 1600, 25, 40, true);
+  assert.equal(r100.alpha, 0);
+  assert.equal(r100.effSigma, 0);
+  assert.equal(r100.hasDescreen, false);
+  assert.equal(r100.effUSM, 0);
+
+  // Transition point r = 0.80 produces raw effSigma = 0.0875 < 0.30 -> Pass 1 skipped.
+  const r080 = resolveScaleAdaptiveSpatial(1000, 1000, 800, 800, 25, 40, true);
+  assert.equal(r080.hasDescreen, false);
+  assert.equal(r080.effSigma, 0);
+  assert.equal(r080.effUSM, Math.round(40 * ((0.85 - 0.80) / 0.30)));
+
+  // Fixed mode preserves legacy formula even at r = 1.00.
+  const fixedR100 = resolveScaleAdaptiveSpatial(1200, 1600, 1200, 1600, 25, 40, false);
+  assert.equal(fixedR100.hasDescreen, true);
+  assert.ok(Math.abs(fixedR100.effSigma - 0.90) < 1e-9);
+  assert.equal(fixedR100.effUSM, 40);
+
+  // Canvas2D target-space sigma projection (`effSigma * r`, skip when < 0.25).
+  const adaptiveAm = sanitizeMangaFilter({
+    antiMoire: { enabled: true, interpolation: 'mitchell', descreen: 25, scaleAdaptive: true, sharpenEnabled: true, sharpenAmount: 40 },
+  }).antiMoire;
+  assert.equal(resolveCanvas2DDescreenSigma(1200, 1600, 1200, 1600, adaptiveAm), 0);
+  assert.equal(resolveCanvas2DDescreenSigma(1000, 1000, 700, 700, adaptiveAm), 0);
+  const c2d047 = resolveCanvas2DDescreenSigma(2400, 3200, 1128, 1504, adaptiveAm);
+  assert.ok(Math.abs(c2d047 - 0.42) < 1e-6, `expected Canvas2D target sigma 0.42, got ${c2d047}`);
+  assert.equal(resolveCanvas2DDescreenSigma(2400, 3200, 480, 640, adaptiveAm), 0);
+
+  // Verify Canvas2D fallback at r = 1.00 leaves crisp 1px black line untouched (0 LSB drift).
+  const originalOffscreen = globalThis.OffscreenCanvas;
+  const w = 16;
+  const h = 16;
+  const linePixels = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i += 1) {
+    const x = i % w;
+    const v = x === 8 ? 0 : 255;
+    linePixels[i * 4] = v;
+    linePixels[i * 4 + 1] = v;
+    linePixels[i * 4 + 2] = v;
+    linePixels[i * 4 + 3] = 255;
+  }
+  let capturedPixels = null;
+  class MockCanvas2D {
+    constructor(width, height) {
+      this.width = width;
+      this.height = height;
+      this._buf = new Uint8ClampedArray(linePixels);
+    }
+    getContext(kind) {
+      if (kind === 'webgl2') return null;
+      return {
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: 'high',
+        drawImage() {},
+        getImageData: () => ({ data: new Uint8ClampedArray(this._buf) }),
+        putImageData: (imgData) => {
+          capturedPixels = new Uint8ClampedArray(imgData.data);
+        },
+        createImageData: (cw, ch) => ({ data: new Uint8ClampedArray(cw * ch * 4) }),
+      };
+    }
+    convertToBlob() {
+      return Promise.resolve(new Blob([new Uint8Array([1, 2, 3])], { type: 'image/webp' }));
+    }
+  }
+  globalThis.OffscreenCanvas = MockCanvas2D;
+  try {
+    const renderer = new WebGLFilterRendererImpl();
+    const res = await renderer.render({
+      source: { width: w, height: h },
+      sourceWidth: w,
+      sourceHeight: h,
+      targetWidth: w,
+      targetHeight: h,
+      mangaFilter: sanitizeMangaFilter({ antiMoire: adaptiveAm }),
+      customFilter: {},
+    });
+    assert.equal(res.renderer, 'canvas2d');
+    assert.deepEqual(capturedPixels, linePixels, 'Canvas2D r=1.00 adaptive must be 0-LSB identity');
+  } finally {
+    globalThis.OffscreenCanvas = originalOffscreen;
+  }
+
+  // GLSL & UI wiring checks for Area kernel (mode == 5) and scaleAdaptive toggle.
+  const rendererSrc = fs.readFileSync(
+    path.join(__dirname, '..', 'web/reader/host/WebGLFilterRenderer.ts'),
+    'utf8',
+  );
+  assert.match(rendererSrc, /if\s*\(mode\s*==\s*5\)/);
+  assert.match(rendererSrc, /case\s+'area':\s*return\s+5/);
+  assert.match(rendererSrc, /resolveCanvas2DDescreenSigma/);
+
+  const settingsSrc = fs.readFileSync(
+    path.join(__dirname, '..', 'web/reader/host/MangaFilterSettings.tsx'),
+    'utf8',
+  );
+  assert.match(settingsSrc, /value:\s*'area'/);
+  assert.match(settingsSrc, /scaleAdaptive/);
 });

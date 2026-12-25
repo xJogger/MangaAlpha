@@ -168,7 +168,7 @@ else
 fi
 
 # INVARIANT(§6.13): chain multi-statement subshells with explicit `&&` because `|| rc=$?` suppresses `set -e`.
-echo "=== [fast_ci 3/11] UI bundle & e-ink syntax check ==="
+echo "=== [fast_ci 3/11] UI bundle & reader-return syntax check ==="
 ui_bundle_args=(--check)
 if [[ "${IS_REAL_REPO}" -eq 1 && "${NO_RECEIPT}" -eq 0 ]]; then
   ui_bundle_args=(--check --require-tsc)
@@ -178,7 +178,7 @@ ui_bundle_rc=0
 (
   cd "${REPO_ROOT}" \
     && node scripts/ui-bundle.cjs "${ui_bundle_args[@]}" > "${ui_bundle_log}" \
-    && { [[ ! -f "internal/httpserver/static/eink/eink.js" ]] || node --check internal/httpserver/static/eink/eink.js; }
+    && { [[ ! -f "android/app/src/main/assets/reader-return.js" ]] || node --check android/app/src/main/assets/reader-return.js; }
 ) || ui_bundle_rc=$?
 if [[ -s "${ui_bundle_log}" ]]; then
   cat "${ui_bundle_log}"

@@ -13,7 +13,6 @@ const UI_SRC_DIR = path.join(UI_DIR, 'src');
 const LEGACY_APP_JS = path.join(UI_DIR, 'app.js');
 const TSCONFIG_UI_PATH = path.join(ROOT_DIR, 'tsconfig.ui.json');
 const UI_GLOBALS_DTS_PATH = path.join(ROOT_DIR, 'scripts/types/ui-globals.d.ts');
-const EINK_JS_PATH = path.join(ROOT_DIR, 'internal/httpserver/static/eink/eink.js');
 const READER_RETURN_JS_PATH = path.join(ROOT_DIR, 'android/app/src/main/assets/reader-return.js');
 const MAX_MODULE_LINES = 3500;
 
@@ -884,10 +883,10 @@ function runCLI(argv = process.argv.slice(2)) {
     }
   }
 
-  // Strict ES5 dialect check on eink.js and reader-return.js (or explicit --es5-file overrides).
+  // Strict ES5 dialect check on reader-return.js (or explicit --es5-file overrides).
   const es5Targets = opts.es5Files !== null
     ? opts.es5Files
-    : [EINK_JS_PATH, READER_RETURN_JS_PATH].filter((p) => fs.existsSync(p));
+    : [READER_RETURN_JS_PATH].filter((p) => fs.existsSync(p));
 
   const es5Failures = [];
   for (const target of es5Targets) {
@@ -956,7 +955,6 @@ module.exports = {
   LEGACY_APP_JS,
   TSCONFIG_UI_PATH,
   UI_GLOBALS_DTS_PATH,
-  EINK_JS_PATH,
   READER_RETURN_JS_PATH,
   MAX_MODULE_LINES,
   EXEMPT_TSC_CODES,

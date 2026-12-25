@@ -485,6 +485,7 @@ SpatialFilterParams parseSpatialParams(const JsonValue* am) noexcept {
     p.sharpenAmount = static_cast<float>(am->get("sharpenAmount") ? am->get("sharpenAmount")->asNumber(0.0) : 0.0);
     p.sharpenRadius = static_cast<float>(am->get("sharpenRadius") ? am->get("sharpenRadius")->asNumber(1.2) : 1.2);
     p.sharpenThreshold = static_cast<float>(am->get("sharpenThreshold") ? am->get("sharpenThreshold")->asNumber(4.0) : 4.0);
+    p.scaleAdaptive = am->get("scaleAdaptive") ? am->get("scaleAdaptive")->asBool(false) : false;
     return p;
 }
 
@@ -1414,6 +1415,470 @@ int testNonFiniteColorInputs() {
     return failures;
 }
 
+// ---------------------------------------------------------------------------
+// Module B4: Deterministic 3-Zone Synthetic Anti-Moire & Sharpness Gate
+// ---------------------------------------------------------------------------
+
+void buildThreeZoneSharpnessTarget(uint8_t* premul, int32_t w, int32_t h) noexcept {
+    // White canvas (255, 255, 255, 255).
+    memset(premul, 255, static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+
+    const int32_t z1End = h / 3;
+    const int32_t z2End = (h * 2) / 3;
+
+    auto setGray = [&](int32_t x, int32_t y, uint8_t v) noexcept {
+        if (x < 0 || x >= w || y < 0 || y >= h) return;
+        uint8_t* p = premul + (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
+        p[0] = v;
+        p[1] = v;
+        p[2] = v;
+        p[3] = 255u;
+    };
+
+    // Zone A [0, h/3): Crisp black CJK-like character stroke grid on white paper.
+    // Scale physical stroke width gently with page resolution (2px/3px at 1200px, 3px/4px at 2400px).
+    const int32_t resScale = maxVal<int32_t>(1, w / 1200);
+    const int32_t cell = 48 * resScale;
+    const int32_t step = 64 * resScale;
+    const int32_t margin = 24 * resScale;
+    for (int32_t cy = margin; cy + cell <= z1End - margin; cy += step) {
+        for (int32_t cx = margin; cx + cell <= w - margin; cx += step) {
+            const int32_t strokeW = (((cx / step) + (cy / step)) & 1) == 0 ? (2 + resScale) : (1 + resScale);
+            // Outer box + internal cross strokes resembling fine CJK glyphs.
+            for (int32_t t = 0; t < strokeW; ++t) {
+                for (int32_t x = cx; x < cx + cell; ++x) {
+                    setGray(x, cy + t, 0u);
+                    setGray(x, cy + cell / 2 + t, 0u);
+                    setGray(x, cy + cell - strokeW + t, 0u);
+                }
+                for (int32_t y = cy; y < cy + cell; ++y) {
+                    setGray(cx + t, y, 0u);
+                    setGray(cx + cell / 2 + t, y, 0u);
+                    setGray(cx + cell - strokeW + t, y, 0u);
+                }
+            }
+        }
+    }
+
+    // Zone B [h/3, 2h/3): High-frequency 2x2-dot and 3x3-period manga screentone patterns.
+    for (int32_t y = z1End; y < z2End; ++y) {
+        for (int32_t x = 0; x < w; ++x) {
+            uint8_t v = 244u;
+            if (x < w / 2) {
+                // 2x2 pixel halftone checkerboard cells (fundamental f = 0.25 cycles/px).
+                v = ((((x / 2) + (y / 2)) & 1) == 0) ? 16u : 244u;
+            } else {
+                // 3x3 periodic screentone mesh (fundamental f = 1/3 cycles/px).
+                v = (((x % 3) == 0) || ((y % 3) == 0)) ? 16u : 244u;
+            }
+            setGray(x, y, v);
+        }
+    }
+
+    // Zone C [2h/3, h): Smooth horizontal grayscale gradient (0 -> 255).
+    for (int32_t y = z2End; y < h; ++y) {
+        for (int32_t x = 0; x < w; ++x) {
+            const uint8_t v = static_cast<uint8_t>((static_cast<int64_t>(x) * 255) / maxVal<int32_t>(1, w - 1));
+            setGray(x, y, v);
+        }
+    }
+}
+
+struct ZoneAMetrics {
+    double strokeP10Luma = 255.0;
+    double edgeP95Grad = 0.0;
+};
+
+ZoneAMetrics measureZoneAMetrics(const uint8_t* img, int32_t w, int32_t h) noexcept {
+    const int32_t yStart = 8;
+    const int32_t yEnd = maxVal<int32_t>(yStart + 2, h / 3 - 8);
+    const int32_t xStart = 8;
+    const int32_t xEnd = maxVal<int32_t>(xStart + 2, w - 8);
+
+    // Collect stroke pixels (local darkest pixels belonging to rendered ink lines, luma < 200)
+    // and edge gradients (> 16) in deterministic histograms.
+    uint64_t inkHist[256] = {};
+    uint64_t inkCount = 0;
+    uint64_t gradHist[256] = {};
+    uint64_t gradCount = 0;
+
+    auto pxLuma = [&](int32_t x, int32_t y) noexcept -> int32_t {
+        const uint8_t* p = img + (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
+        return static_cast<int32_t>(p[0]);
+    };
+
+    for (int32_t y = yStart; y < yEnd; ++y) {
+        for (int32_t x = xStart; x < xEnd; ++x) {
+            const int32_t c = pxLuma(x, y);
+            if (c < 200) {
+                ++inkHist[c];
+                ++inkCount;
+            }
+            const int32_t gx = abs(pxLuma(x + 1, y) - pxLuma(x - 1, y));
+            const int32_t gy = abs(pxLuma(x, y + 1) - pxLuma(x, y - 1));
+            const int32_t g = clampVal(maxVal(gx, gy), 0, 255);
+            if (g >= 16) {
+                ++gradHist[g];
+                ++gradCount;
+            }
+        }
+    }
+
+    ZoneAMetrics m{};
+    if (inkCount > 0) {
+        const uint64_t target = maxVal<uint64_t>(1u, (inkCount * 10u) / 100u);
+        uint64_t acc = 0;
+        for (int v = 0; v < 256; ++v) {
+            acc += inkHist[v];
+            if (acc >= target) {
+                m.strokeP10Luma = static_cast<double>(v);
+                break;
+            }
+        }
+    }
+    if (gradCount > 0) {
+        const uint64_t target = maxVal<uint64_t>(1u, (gradCount * 95u) / 100u);
+        uint64_t acc = 0;
+        for (int v = 0; v < 256; ++v) {
+            acc += gradHist[v];
+            if (acc >= target) {
+                m.edgeP95Grad = static_cast<double>(v);
+                break;
+            }
+        }
+    }
+    return m;
+}
+
+struct ZoneBMetrics {
+    double block8Std = 0.0;
+    double rightBlock8Std = 0.0;
+    double pixelRippleStd = 0.0;
+};
+
+ZoneBMetrics measureZoneBMetrics(const uint8_t* img, int32_t w, int32_t h) noexcept {
+    // Measure both 8x8 block-mean std (macroscopic low-frequency moire beating) and
+    // per-pixel std inside uniform-mean screentone regions (high-frequency aliasing shimmer).
+    const int32_t yStart = h / 3 + 16;
+    const int32_t yEnd = (h * 2) / 3 - 16;
+    const int32_t midX = w / 2;
+
+    auto halfBlockStd = [&](int32_t xMin, int32_t xMax) noexcept -> double {
+        double sum = 0.0;
+        double sumSq = 0.0;
+        int64_t blocks = 0;
+        for (int32_t by = yStart; by + 8 <= yEnd; by += 8) {
+            for (int32_t bx = xMin; bx + 8 <= xMax; bx += 8) {
+                double bSum = 0.0;
+                for (int32_t dy = 0; dy < 8; ++dy) {
+                    const uint8_t* row = img + static_cast<size_t>(by + dy) * static_cast<size_t>(w) * 4u;
+                    for (int32_t dx = 0; dx < 8; ++dx) {
+                        bSum += static_cast<double>(row[static_cast<size_t>(bx + dx) * 4u]);
+                    }
+                }
+                const double mean = bSum / 64.0;
+                sum += mean;
+                sumSq += mean * mean;
+                ++blocks;
+            }
+        }
+        if (blocks <= 1) return 0.0;
+        const double avg = sum / static_cast<double>(blocks);
+        const double var = maxVal(0.0, (sumSq / static_cast<double>(blocks)) - avg * avg);
+        return sqrt(var);
+    };
+
+    auto halfPixelStd = [&](int32_t xMin, int32_t xMax) noexcept -> double {
+        double sum = 0.0;
+        double sumSq = 0.0;
+        int64_t count = 0;
+        for (int32_t y = yStart; y < yEnd; ++y) {
+            const uint8_t* row = img + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+            for (int32_t x = xMin; x < xMax; ++x) {
+                const double v = static_cast<double>(row[static_cast<size_t>(x) * 4u]);
+                sum += v;
+                sumSq += v * v;
+                ++count;
+            }
+        }
+        if (count <= 1) return 0.0;
+        const double avg = sum / static_cast<double>(count);
+        const double var = maxVal(0.0, (sumSq / static_cast<double>(count)) - avg * avg);
+        return sqrt(var);
+    };
+
+    ZoneBMetrics m{};
+    const double leftBlock = halfBlockStd(16, midX - 16);
+    const double rightBlock = halfBlockStd(midX + 16, w - 16);
+    m.block8Std = 0.5 * (leftBlock + rightBlock);
+    m.rightBlock8Std = rightBlock;
+    m.pixelRippleStd = 0.5 * (halfPixelStd(16, midX - 16) + halfPixelStd(midX + 16, w - 16));
+    return m;
+}
+
+int testScaleAdaptiveAndSharpnessGate(const JsonValue* root) noexcept {
+    printf("[8/8] Testing Module B4 scale-adaptive formula, 3-zone sharpness gate & webtoon ratio lock...\n");
+    int failures = 0;
+
+    // 1. Formula matrix self-test (and optional golden JSON `scaleAdaptiveCases`).
+    struct AdaptiveExpect {
+        int32_t sw, sh, dw, dh;
+        float descreen;
+        float usm;
+        bool adaptive;
+        double expSigma;
+        float expUsm;
+    };
+    const AdaptiveExpect formulaCases[] = {
+        {1200, 1600, 1200, 1600, 25.0f, 40.0f, true, 0.0, 0.0f},
+        {1200, 1600, 1056, 1408, 25.0f, 40.0f, true, 0.0, 0.0f},    // r = 0.88 -> bypass
+        {1200, 1600, 1020, 1360, 25.0f, 40.0f, true, 0.0, 0.0f},    // r = 0.85 -> bypass
+        {1000, 1000, 700, 700, 25.0f, 40.0f, true, 0.30, 20.0f},    // r = 0.70 -> alpha=0.5, effSigma=0.30
+        {1000, 1000, 550, 550, 25.0f, 40.0f, true, 0.42 / 0.55, 40.0f},
+        {2400, 3200, 1128, 1504, 25.0f, 40.0f, true, 0.42 / 0.47, 40.0f},
+        {2400, 3200, 840, 1120, 25.0f, 40.0f, true, 0.90, 40.0f},   // r = 0.35 -> clamped to sigmaBase=0.90
+        {1200, 1600, 1200, 1600, 55.0f, 35.0f, false, 0.3 + 0.55 * 2.4, 35.0f}, // fixed mode
+    };
+    for (size_t i = 0; i < sizeof(formulaCases) / sizeof(formulaCases[0]); ++i) {
+        const AdaptiveExpect& tc = formulaCases[i];
+        SpatialFilterParams p{};
+        p.descreen = tc.descreen;
+        p.sharpenEnabled = tc.usm > 0.0f;
+        p.sharpenAmount = tc.usm;
+        p.scaleAdaptive = tc.adaptive;
+        const ScaleAdaptiveSpatialResult res = resolveScaleAdaptiveSpatial(tc.sw, tc.sh, tc.dw, tc.dh, p);
+        const bool ok = (fabs(res.effSigma - tc.expSigma) < 1.0e-6) &&
+                        (fabsf(res.effUsmAmount - tc.expUsm) < 1.0e-6f) &&
+                        (res.hasDescreen == (tc.expSigma >= 0.30)) &&
+                        (res.hasUsm == (tc.expUsm > 0.0f));
+        if (!ok) {
+            printf("  FAIL formula[%zu]: got sigma=%.6f usm=%.2f, exp sigma=%.6f usm=%.2f\n",
+                   i, res.effSigma, res.effUsmAmount, tc.expSigma, tc.expUsm);
+            ++failures;
+        }
+    }
+
+    // Optional golden JSON `scaleAdaptiveCases` parity (cross-language lock when present in fixture).
+    if (const JsonValue* jsonCases = root ? root->get("scaleAdaptiveCases") : nullptr) {
+        if (jsonCases->type == JSON_ARRAY) {
+            for (size_t i = 0; i < jsonCases->count; ++i) {
+                const JsonValue* tc = jsonCases->at(i);
+                if (!tc) continue;
+                const char* id = tc->get("id") ? tc->get("id")->asString("case") : "case";
+                const int32_t sw = tc->get("srcW") ? static_cast<int32_t>(tc->get("srcW")->asNumber(1000.0)) : 1000;
+                const int32_t sh = tc->get("srcH") ? static_cast<int32_t>(tc->get("srcH")->asNumber(1000.0)) : 1000;
+                const int32_t dw = tc->get("dstW") ? static_cast<int32_t>(tc->get("dstW")->asNumber(1000.0)) : 1000;
+                const int32_t dh = tc->get("dstH") ? static_cast<int32_t>(tc->get("dstH")->asNumber(1000.0)) : 1000;
+                SpatialFilterParams p{};
+                p.descreen = tc->get("descreen") ? static_cast<float>(tc->get("descreen")->asNumber(0.0)) : 0.0f;
+                p.sharpenAmount = tc->get("usmAmount") ? static_cast<float>(tc->get("usmAmount")->asNumber(0.0)) : 0.0f;
+                p.sharpenEnabled = p.sharpenAmount > 0.0f;
+                p.scaleAdaptive = tc->get("scaleAdaptive") ? tc->get("scaleAdaptive")->asBool(true) : true;
+                const double expSigma = tc->get("expectedEffSigma") ? tc->get("expectedEffSigma")->asNumber(0.0) : 0.0;
+                const JsonValue* usmField = tc->get("expectedEffUSM") ? tc->get("expectedEffUSM") : tc->get("expectedEffUsmAmount");
+                const double expUsm = usmField ? usmField->asNumber(0.0) : 0.0;
+                const ScaleAdaptiveSpatialResult res = resolveScaleAdaptiveSpatial(sw, sh, dw, dh, p);
+                const bool ok = (fabs(res.effSigma - expSigma) < 1.0e-6) &&
+                                (fabs(static_cast<double>(res.effUsmAmount) - expUsm) < 1.0e-6);
+                printf("  golden scaleAdaptive %-28s: sigma=%.6f usm=%.1f %s\n",
+                       id, res.effSigma, res.effUsmAmount, ok ? "PASS" : "FAIL");
+                if (!ok) ++failures;
+            }
+        }
+    }
+
+    // 2. B4-1: Mid-res 1200x1600 near-1:1 protection (r=1.00 exact 0 LSB fast copy; r=0.88 == pure Mitchell 0 LSB).
+    {
+        const int32_t w = 1200, h = 1600;
+        const size_t nPix = static_cast<size_t>(w) * static_cast<size_t>(h);
+        UniqueBuf<uint8_t> src = UniqueBuf<uint8_t>::make(nPix * 4u);
+        buildThreeZoneSharpnessTarget(src.data(), w, h);
+
+        SpatialFilterParams adaptiveP{};
+        adaptiveP.kernel = KERNEL_MITCHELL;
+        adaptiveP.descreen = 25.0f;
+        adaptiveP.sharpenEnabled = true;
+        adaptiveP.sharpenAmount = 40.0f;
+        adaptiveP.sharpenRadius = 1.2f;
+        adaptiveP.sharpenThreshold = 4.0f;
+        adaptiveP.scaleAdaptive = true;
+
+        UniqueBuf<uint8_t> out100 = UniqueBuf<uint8_t>::make(nPix * 4u);
+        const FilterStatus s100 = runSpatialFilter(src.data(), w, h, w * 4, out100.data(), w, h, w * 4, adaptiveP);
+        const ImageDiffStats d100 = comparePremulImages(out100.data(), src.data(), nPix);
+        const bool ok100 = (s100 == FILTER_OK && d100.maxAbsDiff == 0);
+
+        const int32_t dw88 = 1056, dh88 = 1408; // r = 0.88
+        const size_t nPix88 = static_cast<size_t>(dw88) * static_cast<size_t>(dh88);
+        UniqueBuf<uint8_t> out88Adapt = UniqueBuf<uint8_t>::make(nPix88 * 4u);
+        UniqueBuf<uint8_t> out88Pure = UniqueBuf<uint8_t>::make(nPix88 * 4u);
+
+        SpatialFilterParams pureMitchell{};
+        pureMitchell.kernel = KERNEL_MITCHELL;
+        pureMitchell.descreen = 0.0f;
+        pureMitchell.sharpenEnabled = false;
+        pureMitchell.scaleAdaptive = false;
+
+        const FilterStatus s88A = runSpatialFilter(src.data(), w, h, w * 4, out88Adapt.data(), dw88, dh88, dw88 * 4, adaptiveP);
+        const FilterStatus s88P = runSpatialFilter(src.data(), w, h, w * 4, out88Pure.data(), dw88, dh88, dw88 * 4, pureMitchell);
+        const ImageDiffStats d88 = comparePremulImages(out88Adapt.data(), out88Pure.data(), nPix88);
+        const bool ok88 = (s88A == FILTER_OK && s88P == FILTER_OK && d88.maxAbsDiff == 0);
+
+        printf("  B4-1 near-1:1 protection (1200x1600)   : r=1.00 diff=%d, r=0.88 vs pureMitchell diff=%d %s\n",
+               d100.maxAbsDiff, d88.maxAbsDiff, (ok100 && ok88) ? "PASS" : "FAIL");
+        if (!ok100 || !ok88) ++failures;
+    }
+
+    // 3. B4-2 & B4-3: High-res 2400x3200 -> 1128x1504 (r=0.47) sharpness & moire suppression gate.
+    {
+        const int32_t sw = 2400, sh = 3200;
+        const int32_t dw = 1128, dh = 1504; // r = 0.47
+        UniqueBuf<uint8_t> src = UniqueBuf<uint8_t>::make(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4u);
+        buildThreeZoneSharpnessTarget(src.data(), sw, sh);
+
+        const size_t dstBytes = static_cast<size_t>(dw) * static_cast<size_t>(dh) * 4u;
+        UniqueBuf<uint8_t> outAdapt = UniqueBuf<uint8_t>::make(dstBytes);
+        UniqueBuf<uint8_t> outPureMitchell = UniqueBuf<uint8_t>::make(dstBytes);
+        UniqueBuf<uint8_t> outCatmull = UniqueBuf<uint8_t>::make(dstBytes);
+        UniqueBuf<uint8_t> outLanczos = UniqueBuf<uint8_t>::make(dstBytes);
+
+        SpatialFilterParams pAdapt{};
+        pAdapt.kernel = KERNEL_MITCHELL;
+        pAdapt.descreen = 25.0f;
+        pAdapt.sharpenEnabled = true;
+        pAdapt.sharpenAmount = 40.0f;
+        pAdapt.sharpenRadius = 1.2f;
+        pAdapt.sharpenThreshold = 4.0f;
+        pAdapt.scaleAdaptive = true;
+
+        SpatialFilterParams pPure{};
+        pPure.kernel = KERNEL_MITCHELL;
+        pPure.scaleAdaptive = false;
+
+        SpatialFilterParams pCatmull{};
+        pCatmull.kernel = KERNEL_BICUBIC;
+        pCatmull.scaleAdaptive = false;
+
+        SpatialFilterParams pLanczos{};
+        pLanczos.kernel = KERNEL_LANCZOS3;
+        pLanczos.scaleAdaptive = false;
+
+        const FilterStatus s1 = runSpatialFilter(src.data(), sw, sh, sw * 4, outAdapt.data(), dw, dh, dw * 4, pAdapt);
+        const FilterStatus s2 = runSpatialFilter(src.data(), sw, sh, sw * 4, outPureMitchell.data(), dw, dh, dw * 4, pPure);
+        const FilterStatus s3 = runSpatialFilter(src.data(), sw, sh, sw * 4, outCatmull.data(), dw, dh, dw * 4, pCatmull);
+        const FilterStatus s4 = runSpatialFilter(src.data(), sw, sh, sw * 4, outLanczos.data(), dw, dh, dw * 4, pLanczos);
+
+        const ZoneAMetrics mAdapt = measureZoneAMetrics(outAdapt.data(), dw, dh);
+        const ZoneAMetrics mPure = measureZoneAMetrics(outPureMitchell.data(), dw, dh);
+
+        const ZoneBMetrics bAdapt = measureZoneBMetrics(outAdapt.data(), dw, dh);
+        const ZoneBMetrics bCatmull = measureZoneBMetrics(outCatmull.data(), dw, dh);
+        const ZoneBMetrics bLanczos = measureZoneBMetrics(outLanczos.data(), dw, dh);
+
+        // Also test r = 0.35 (840x1120) where 3x3 screentone aliases right into low-frequency 8x8 bands.
+        const int32_t dw35 = 840, dh35 = 1120;
+        const size_t dst35Bytes = static_cast<size_t>(dw35) * static_cast<size_t>(dh35) * 4u;
+        UniqueBuf<uint8_t> out35Adapt = UniqueBuf<uint8_t>::make(dst35Bytes);
+        UniqueBuf<uint8_t> out35Catmull = UniqueBuf<uint8_t>::make(dst35Bytes);
+        UniqueBuf<uint8_t> out35Lanczos = UniqueBuf<uint8_t>::make(dst35Bytes);
+        const FilterStatus s35a = runSpatialFilter(src.data(), sw, sh, sw * 4, out35Adapt.data(), dw35, dh35, dw35 * 4, pAdapt);
+        const FilterStatus s35c = runSpatialFilter(src.data(), sw, sh, sw * 4, out35Catmull.data(), dw35, dh35, dw35 * 4, pCatmull);
+        const FilterStatus s35l = runSpatialFilter(src.data(), sw, sh, sw * 4, out35Lanczos.data(), dw35, dh35, dw35 * 4, pLanczos);
+        const ZoneBMetrics b35Adapt = measureZoneBMetrics(out35Adapt.data(), dw35, dh35);
+        const ZoneBMetrics b35Catmull = measureZoneBMetrics(out35Catmull.data(), dw35, dh35);
+        const ZoneBMetrics b35Lanczos = measureZoneBMetrics(out35Lanczos.data(), dw35, dh35);
+
+        // Zone C: Smooth gradient monotonicity check in interior.
+        int32_t maxGradErr = 0;
+        const int32_t gradY = (dh * 5) / 6;
+        const uint8_t* gradRow = outAdapt.data() + static_cast<size_t>(gradY) * static_cast<size_t>(dw) * 4u;
+        for (int32_t x = 16; x < dw - 16; ++x) {
+            const double expected = (static_cast<double>(x) * 255.0) / static_cast<double>(dw - 1);
+            const int32_t err = abs(static_cast<int32_t>(gradRow[static_cast<size_t>(x) * 4u]) -
+                                    static_cast<int32_t>(floor(expected + 0.5)));
+            if (err > maxGradErr) maxGradErr = err;
+        }
+
+        const bool b42Ok = (s1 == FILTER_OK && s2 == FILTER_OK &&
+                            mAdapt.strokeP10Luma <= 18.0 &&
+                            mAdapt.edgeP95Grad >= 0.92 * mPure.edgeP95Grad &&
+                            maxGradErr <= 2);
+        const bool b43Ok = (s3 == FILTER_OK && s4 == FILTER_OK &&
+                            s35a == FILTER_OK && s35c == FILTER_OK && s35l == FILTER_OK &&
+                            bAdapt.pixelRippleStd <= 0.75 * bCatmull.pixelRippleStd &&
+                            bAdapt.pixelRippleStd <= 0.75 * bLanczos.pixelRippleStd &&
+                            b35Adapt.rightBlock8Std <= 0.75 * b35Catmull.rightBlock8Std &&
+                            b35Adapt.rightBlock8Std <= 0.75 * b35Lanczos.rightBlock8Std);
+
+        printf("  B4-2 high-res text sharpness (r=0.47)  : strokeP10=%.1f (<=18) edgeP95=%.1f vs pure=%.1f (ratio=%.3f) gradErr=%d %s\n",
+               mAdapt.strokeP10Luma,
+               mAdapt.edgeP95Grad,
+               mPure.edgeP95Grad,
+               mPure.edgeP95Grad > 0.0 ? mAdapt.edgeP95Grad / mPure.edgeP95Grad : 0.0,
+               maxGradErr,
+               b42Ok ? "PASS" : "FAIL");
+        printf("  B4-3 halftone moire suppression        : r0.47 ripple=%.2f vs cat=%.2f(%.2fx) lan=%.2f(%.2fx) | r0.35 beat8=%.2f vs cat=%.2f(%.2fx) lan=%.2f(%.2fx) %s\n",
+               bAdapt.pixelRippleStd,
+               bCatmull.pixelRippleStd,
+               bCatmull.pixelRippleStd > 0.0 ? bAdapt.pixelRippleStd / bCatmull.pixelRippleStd : 0.0,
+               bLanczos.pixelRippleStd,
+               bLanczos.pixelRippleStd > 0.0 ? bAdapt.pixelRippleStd / bLanczos.pixelRippleStd : 0.0,
+               b35Adapt.rightBlock8Std,
+               b35Catmull.rightBlock8Std,
+               b35Catmull.rightBlock8Std > 0.0 ? b35Adapt.rightBlock8Std / b35Catmull.rightBlock8Std : 0.0,
+               b35Lanczos.rightBlock8Std,
+               b35Lanczos.rightBlock8Std > 0.0 ? b35Adapt.rightBlock8Std / b35Lanczos.rightBlock8Std : 0.0,
+               b43Ok ? "PASS" : "FAIL");
+
+        if (!b42Ok || !b43Ok) ++failures;
+    }
+
+    // 4. Webtoon strip overrideScaleRatio seam lock under scaleAdaptive=true.
+    {
+        const int32_t srcW = 192, srcH = 240, dstW = 128, dstH = 160; // r = 0.6667 (transition zone!)
+        UniqueBuf<uint8_t> src = UniqueBuf<uint8_t>::make(static_cast<size_t>(srcW * srcH * 4));
+        buildSyntheticMangaStrip(src.data(), srcW, srcH);
+
+        SpatialFilterParams p{};
+        p.descreen = 25.0f;
+        p.kernel = KERNEL_MITCHELL;
+        p.sharpenEnabled = true;
+        p.sharpenAmount = 45.0f;
+        p.sharpenRadius = 1.2f;
+        p.sharpenThreshold = 4.0f;
+        p.scaleAdaptive = true;
+        p.overrideScaleRatio = static_cast<double>(dstW) / static_cast<double>(srcW);
+
+        UniqueBuf<uint8_t> fullDst = UniqueBuf<uint8_t>::make(static_cast<size_t>(dstW * dstH * 4));
+        UniqueBuf<uint8_t> stitched = UniqueBuf<uint8_t>::make(static_cast<size_t>(dstW * dstH * 4));
+
+        const FilterStatus sFull = runSpatialFilter(src.data(), srcW, srcH, srcW * 4, fullDst.data(), dstW, dstH, dstW * 4, p);
+
+        SpatialFilterParams pTop = p;
+        pTop.subrectTop = 0.0;
+        pTop.subrectBottom = 180.0;
+        const FilterStatus sTop = runSpatialFilter(src.data(), srcW, srcH, srcW * 4, stitched.data(), dstW, 120, dstW * 4, pTop);
+
+        SpatialFilterParams pBot = p;
+        pBot.subrectTop = 180.0;
+        pBot.subrectBottom = 240.0;
+        const FilterStatus sBot = runSpatialFilter(
+            src.data(), srcW, srcH, srcW * 4,
+            stitched.data() + static_cast<size_t>(120 * dstW * 4), dstW, 40, dstW * 4, pBot);
+
+        const ImageDiffStats seamDiff = comparePremulImages(
+            stitched.data() + static_cast<size_t>(118 * dstW * 4),
+            fullDst.data() + static_cast<size_t>(118 * dstW * 4),
+            static_cast<size_t>(4 * dstW));
+        const bool ok = (sFull == FILTER_OK && sTop == FILTER_OK && sBot == FILTER_OK && seamDiff.maxAbsDiff <= 1);
+        printf("  B4-4 webtoon overrideScaleRatio seam   : seamMaxDiff=%d %s\n",
+               seamDiff.maxAbsDiff, ok ? "PASS" : "FAIL");
+        if (!ok) ++failures;
+    }
+
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1445,6 +1910,7 @@ int main(int argc, char** argv) {
     failures += testCancellation();
     failures += testScratchBudgetAndColumnTiling();
     failures += testNonFiniteColorInputs();
+    failures += testScaleAdaptiveAndSharpnessGate(root);
 
     JsonValue::destroy(root);
 

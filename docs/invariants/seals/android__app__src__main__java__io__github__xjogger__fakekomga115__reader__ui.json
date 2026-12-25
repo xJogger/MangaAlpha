@@ -16,8 +16,8 @@
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderSettingsSheet.kt": {
       "file_count": 1,
       "kind": "file",
-      "prod_sha256": "e316e86709db95da57274e29460cee5f006e49e40363c83309b028ee00b442bc",
-      "reason": "Declarative reader settings sheet with pure monochrome B&W e-ink blocks and zero alpha in e-ink mode"
+      "prod_sha256": "1cf17d038aab0ac931d68e8def122f577e635cd3d73fb5c4ad5e094b0b622217",
+      "reason": "Declarative reader settings sheet with Tab 3 color-filter aligned e-ink offload blocks, pure B&W and zero alpha in e-ink mode"
     }
   }
 }

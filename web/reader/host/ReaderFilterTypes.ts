@@ -15,13 +15,15 @@
 
 // INVARIANT(§6.7)
 
-export type ResizeInterpolationMode = 'lanczos3' | 'spline36' | 'mitchell' | 'bicubic' | 'bilinear';
+export type ResizeInterpolationMode = 'lanczos3' | 'spline36' | 'mitchell' | 'bicubic' | 'bilinear' | 'area';
 
 export interface ReaderAntiMoireFilter {
     enabled: boolean;
     interpolation: ResizeInterpolationMode;
     /** Low-pass descreen strength, 0..100. */
     descreen: number;
+    /** Scale descreen & USM adaptively by downscale ratio (0 when r >= 0.85). */
+    scaleAdaptive?: boolean;
     /** Keep source pixels 1:1 when the display size reaches the source size. */
     dotKeep: boolean;
     sharpenEnabled: boolean;
@@ -128,7 +130,7 @@ export type MangaFilterPresetId =
     | 'warmPaper'
     | 'nightSoft';
 
-const INTERPOLATIONS: ResizeInterpolationMode[] = ['lanczos3', 'spline36', 'mitchell', 'bicubic', 'bilinear'];
+const INTERPOLATIONS: ResizeInterpolationMode[] = ['lanczos3', 'spline36', 'mitchell', 'bicubic', 'bilinear', 'area'];
 
 export const MANGA_FILTER_LIMITS = {
     antiMoire: {
@@ -470,6 +472,7 @@ export const DEFAULT_MANGA_FILTER: ReaderMangaFilter = Object.freeze({
         enabled: false,
         interpolation: 'lanczos3' as ResizeInterpolationMode,
         descreen: 25,
+        scaleAdaptive: true,
         dotKeep: false,
         sharpenEnabled: true,
         sharpenAmount: 45,
@@ -549,6 +552,7 @@ export function sanitizeMangaFilter(raw: unknown): ReaderMangaFilter {
                 limits.antiMoire.descreen.max,
                 DEFAULT_MANGA_FILTER.antiMoire.descreen,
             ),
+            scaleAdaptive: clampBool(anti.scaleAdaptive, true),
             dotKeep: clampBool(anti.dotKeep, false),
             sharpenEnabled: clampBool(anti.sharpenEnabled, true),
             sharpenAmount: clampNumber(
@@ -638,6 +642,146 @@ export function sanitizeMangaFilter(raw: unknown): ReaderMangaFilter {
                 DEFAULT_MANGA_FILTER.colorSelect.curve,
             ),
         },
+    };
+}
+
+export interface ScaleAdaptiveSpatialResult {
+    scaleRatio: number;
+    alpha: number;
+    effSigma: number;
+    hasDescreen: boolean;
+    effUSM: number;
+    effectiveSigma: number;
+    effectiveSharpenAmount: number;
+}
+
+/**
+ * Three-platform unified scale-adaptive anti-moire spatial parameter resolver
+ * (exact mathematical parity with Go `einkimg.ResolveScaleAdaptiveSpatial` and
+ * Android C++ `manga_filter::resolveScaleAdaptiveSpatial`).
+ *
+ * When `scaleAdaptive` is enabled:
+ * - Near-1:1 / upscale (`r >= 0.85`): `alpha = 0`, bypassing descreen & USM completely.
+ * - Transition (`0.55 < r < 0.85`): `alpha = (0.85 - r) / 0.30`.
+ * - Strong downscale (`r <= 0.55`): `alpha = 1.0`, capping screen-projected sigma at
+ *   `0.42 * (sigmaBase / 0.90)` px and skipping Pass 1 whenever `effSigma < 0.30`.
+ * When `scaleAdaptive === false`, preserves the exact legacy fixed-strength formula.
+ */
+export function resolveScaleAdaptiveSpatial(
+    srcW: number,
+    srcH: number,
+    dstW: number,
+    dstH: number,
+    descreen: number,
+    usmAmount: number,
+    scaleAdaptive?: boolean,
+): ScaleAdaptiveSpatialResult;
+export function resolveScaleAdaptiveSpatial(
+    srcW: number,
+    srcH: number,
+    dstW: number,
+    dstH: number,
+    antiMoire: Pick<
+        ReaderAntiMoireFilter,
+        'descreen' | 'sharpenEnabled' | 'sharpenAmount' | 'scaleAdaptive'
+    > & { enabled?: boolean },
+): ScaleAdaptiveSpatialResult;
+export function resolveScaleAdaptiveSpatial(
+    srcW: number,
+    srcH: number,
+    dstW: number,
+    dstH: number,
+    descreenOrFilter:
+        | number
+        | (Pick<
+              ReaderAntiMoireFilter,
+              'descreen' | 'sharpenEnabled' | 'sharpenAmount' | 'scaleAdaptive'
+          > & { enabled?: boolean }),
+    usmAmountArg?: number,
+    scaleAdaptiveArg?: boolean,
+): ScaleAdaptiveSpatialResult {
+    let rawDescreen = 0;
+    let rawUsm = 0;
+    let adaptive = true;
+    if (typeof descreenOrFilter === 'object' && descreenOrFilter !== null) {
+        if (descreenOrFilter.enabled === false) {
+            rawDescreen = 0;
+            rawUsm = 0;
+        } else {
+            rawDescreen = Number.isFinite(descreenOrFilter.descreen) ? descreenOrFilter.descreen : 0;
+            rawUsm =
+                descreenOrFilter.sharpenEnabled === false
+                    ? 0
+                    : Number.isFinite(descreenOrFilter.sharpenAmount)
+                      ? descreenOrFilter.sharpenAmount
+                      : 0;
+        }
+        adaptive = descreenOrFilter.scaleAdaptive !== false;
+    } else {
+        rawDescreen = Number.isFinite(descreenOrFilter) ? descreenOrFilter : 0;
+        rawUsm = Number.isFinite(usmAmountArg) ? (usmAmountArg as number) : 0;
+        adaptive = scaleAdaptiveArg !== false;
+    }
+
+    const d = Math.min(100, Math.max(0, rawDescreen));
+    const usm = Math.min(200, Math.max(0, rawUsm));
+    const validDims =
+        Number.isFinite(srcW) &&
+        Number.isFinite(srcH) &&
+        Number.isFinite(dstW) &&
+        Number.isFinite(dstH) &&
+        srcW > 0 &&
+        srcH > 0 &&
+        dstW > 0 &&
+        dstH > 0;
+    const r = validDims ? Math.min(dstW / srcW, dstH / srcH) : 1;
+
+    if (!adaptive) {
+        const hasDescreen = d > 0;
+        const effSigma = hasDescreen ? Math.max(0.3, 0.3 + (d / 100) * 2.4) : 0;
+        const effUSM = usm > 0 ? Math.round(usm) : 0;
+        return {
+            scaleRatio: r,
+            alpha: 1,
+            effSigma,
+            hasDescreen,
+            effUSM,
+            effectiveSigma: effSigma,
+            effectiveSharpenAmount: effUSM,
+        };
+    }
+
+    let alpha: number;
+    if (r >= 0.85) {
+        alpha = 0;
+    } else if (r <= 0.55) {
+        alpha = 1;
+    } else {
+        alpha = (0.85 - r) / 0.30;
+    }
+
+    const effUSM = usm > 0 && alpha > 0 ? Math.round(usm * alpha) : 0;
+    let effSigma = 0;
+    let hasDescreen = false;
+    if (d > 0 && alpha > 0) {
+        const sigmaBase = 0.3 + (d / 100) * 2.4;
+        const sigmaDstCap = 0.42 * (sigmaBase / 0.90);
+        const sigmaDstTarget = sigmaDstCap * alpha;
+        const cand = Math.min(sigmaBase, sigmaDstTarget / Math.max(r, 1e-4));
+        if (cand >= 0.30) {
+            effSigma = cand;
+            hasDescreen = true;
+        }
+    }
+
+    return {
+        scaleRatio: r,
+        alpha,
+        effSigma,
+        hasDescreen,
+        effUSM,
+        effectiveSigma: effSigma,
+        effectiveSharpenAmount: effUSM,
     };
 }
 
@@ -741,8 +885,12 @@ export function getMangaFilterSignature(customFilter: ReaderMangaFilter | Reader
 
     if (filter?.antiMoire?.enabled) {
         const a = filter.antiMoire;
+        const fixedSuffix =
+            a.scaleAdaptive === false && (a.descreen > 0 || (a.sharpenEnabled && a.sharpenAmount > 0))
+                ? ':fixed'
+                : '';
         parts.push(
-            `am:${a.interpolation}:${a.descreen}:${a.dotKeep ? 1 : 0}:${a.sharpenEnabled ? 1 : 0}:${a.sharpenAmount}:${a.sharpenRadius}:${a.sharpenThreshold}`,
+            `am:${a.interpolation}:${a.descreen}:${a.dotKeep ? 1 : 0}:${a.sharpenEnabled ? 1 : 0}:${a.sharpenAmount}:${a.sharpenRadius}:${a.sharpenThreshold}${fixedSuffix}`,
         );
     }
     if (filter?.level?.enabled) {
@@ -836,6 +984,7 @@ export const MANGA_FILTER_PRESETS: Record<MangaFilterPresetId, MangaFilterPreset
             enabled: true,
             interpolation: 'mitchell',
             descreen: 55,
+            scaleAdaptive: false,
             sharpenEnabled: true,
             sharpenAmount: 35,
             sharpenRadius: 1.4,

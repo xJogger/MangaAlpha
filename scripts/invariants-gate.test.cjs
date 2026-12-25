@@ -10,7 +10,6 @@ const { execFileSync } = require('node:child_process');
 const { UI_SRC_DIR, listAppJSModules } = require('./ui-bundle.cjs');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
-const EINK_JS = path.join(REPO_ROOT, 'internal/httpserver/static/eink/eink.js');
 const READER_RETURN_JS = path.join(REPO_ROOT, 'android/app/src/main/assets/reader-return.js');
 const HOST_DIR = path.join(REPO_ROOT, 'web/reader/host');
 const APPLY_HOST_PATH = path.join(REPO_ROOT, 'web/reader/apply-host.py');
@@ -136,7 +135,7 @@ function listSourceFilesRecursive(dir, exts) {
   return results.sort();
 }
 
-test('invariant: no raw /api/v1/(series|books|collections|readlists)/.../thumbnail URL assembly outside coverThumbURL / coverFrame', () => {
+test('invariant: no raw /api/v1/(series|books|collections|readlists)/.../thumbnail URL assembly outside coverThumbURL', () => {
   const modules = readUIModules();
   let coverThumbDefCount = 0;
 
@@ -159,19 +158,6 @@ test('invariant: no raw /api/v1/(series|books|collections|readlists)/.../thumbna
     }
   }
   assert.equal(coverThumbDefCount, 1, 'coverThumbURL must be defined exactly once across static/ui/src/*.js');
-
-  // Verify eink.js also has no raw /api/v1/(series|books)/.../thumbnail outside coverFrame().
-  const einkContent = fs.readFileSync(EINK_JS, 'utf8');
-  const einkStripped = stripFunctionBody(einkContent, 'coverFrame');
-  assert.equal(einkStripped.found, true, 'eink.js must define coverFrame()');
-  for (const pattern of rawThumbURLPatterns) {
-    const hits = einkStripped.stripped.match(pattern) || [];
-    assert.deepEqual(
-      hits,
-      [],
-      `eink.js must only construct thumbnail URLs inside coverFrame(), found: ${hits.join(', ')}`
-    );
-  }
 });
 
 test('invariant: cover retry logic never pollutes cache keys with _r query parameter', () => {
@@ -189,15 +175,6 @@ test('invariant: cover retry logic never pollutes cache keys with _r query param
         `${mod.name} must not pollute cover cache keys with _r query parameter (${re})`
       );
     }
-  }
-
-  const einkContent = fs.readFileSync(EINK_JS, 'utf8');
-  for (const re of forbiddenRetryPatterns) {
-    assert.equal(
-      re.test(einkContent),
-      false,
-      `eink.js must not pollute cover cache keys with _r query parameter (${re})`
-    );
   }
 });
 
@@ -259,7 +236,7 @@ test('invariant: reader image filter bakes reuse page singleflight and low-bandw
   }
 });
 
-test('invariant: SPA and e-ink sources forbid unpolyfilled Object.hasOwn, Object.groupBy, and AbortSignal.any', () => {
+test('invariant: SPA sources forbid unpolyfilled Object.hasOwn, Object.groupBy, and AbortSignal.any', () => {
   const forbiddenPatterns = [
     /\bObject\.hasOwn\b/,
     /\bObject\.groupBy\b/,
@@ -274,14 +251,6 @@ test('invariant: SPA and e-ink sources forbid unpolyfilled Object.hasOwn, Object
         `${mod.name} must not call unpolyfilled ${pattern}`
       );
     }
-  }
-  const einkContent = fs.readFileSync(EINK_JS, 'utf8');
-  for (const pattern of forbiddenPatterns) {
-    assert.equal(
-      pattern.test(einkContent),
-      false,
-      `eink.js must not call unpolyfilled ${pattern}`
-    );
   }
 });
 
@@ -2068,7 +2037,7 @@ test('invariant: §6.1/§6.2/§6.3/§6.9/§6.12 userscript hash pairing, SPA api
   // 4. EinkBookshelfActivity must evict cover memory for reader, and WebViewCompat must keep Chrome/ UA extraction + null guard.
   const einkActPath = path.join(
     REPO_ROOT,
-    'android/app/src/eink/java/io/github/xjogger/fakekomga115/EinkBookshelfActivity.kt'
+    'android/app/src/main/java/io/github/xjogger/fakekomga115/EinkBookshelfActivity.kt'
   );
   const einkActCode = stripCommentsPreserveLines(fs.readFileSync(einkActPath, 'utf8'));
   assert.equal(

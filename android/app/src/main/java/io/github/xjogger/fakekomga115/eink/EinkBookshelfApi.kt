@@ -29,6 +29,7 @@ internal class EinkBookshelfApi(
     private val deviceId: String = "",
     private val userIdProvider: () -> String = { "" },
     private val httpClient: OkHttpClient = ServerHttp.client(),
+    private val isLocal: Boolean = false,
 ) {
     private val baseHttpUrl: HttpUrl = origin.url.toHttpUrl()
 
@@ -330,7 +331,7 @@ internal class EinkBookshelfApi(
             .header("Accept", "application/json")
             .header("X-FK115-UI", "1")
 
-        val cookie = ServerHttp.cookies(urlString, false)
+        val cookie = ServerHttp.cookies(urlString, isLocal)
         if (cookie.isNotEmpty()) {
             builder.header("Cookie", cookie)
         }
@@ -362,7 +363,7 @@ internal class EinkBookshelfApi(
         }
         try {
             call.execute().use { response ->
-                ServerHttp.acceptCookies(urlString, false, response.headers.toMultimap())
+                ServerHttp.acceptCookies(urlString, isLocal, response.headers.toMultimap())
                 val status = response.code
                 if (status == 204 && allowNoContent) {
                     return@withContext ""

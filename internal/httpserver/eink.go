@@ -1,210 +1,88 @@
 package httpserver
 
+// INVARIANT(§6.1)
+
 import (
-	"database/sql"
-	"errors"
-	"html/template"
+	"io"
 	"net/http"
-	"strings"
+	"strconv"
 
 	"github.com/go-chi/chi/v5"
 )
 
-type einkAsset struct {
-	asset uiAsset
-	hash  string
-}
-
-var (
-	einkTemplate     = template.Must(template.ParseFS(staticFiles, "static/eink/eink.html"))
-	einkAssets       = loadEinkAssets()
-	einkBrowseCSSURL = versionedAssetURL("/eink/assets/eink.css", einkAssets["eink.css"].hash)
-	einkBrowseJSURL  = versionedAssetURL("/eink/assets/eink.js", einkAssets["eink.js"].hash)
-	einkLoginCSSURL  = versionedAssetURL("/ui/eink-login.css", einkAssets["eink.css"].hash)
-	einkLoginJSURL   = versionedAssetURL("/ui/eink-login.js", einkAssets["eink.js"].hash)
-)
-
-func loadEinkAssets() map[string]einkAsset {
-	assets := make(map[string]einkAsset, 2)
-	for _, name := range []string{"eink.css", "eink.js"} {
-		data, err := staticFiles.ReadFile("static/eink/" + name)
-		if err != nil {
-			continue
-		}
-		assets[name] = einkAsset{
-			asset: newUIAsset(data, staticContentType(name)),
-			hash:  shortAssetHash(data),
-		}
-	}
-	return assets
-}
-
-func versionedAssetURL(base, hash string) string {
-	if hash == "" {
-		return base
-	}
-	return base + "?v=" + hash
-}
-
-type einkPageData struct {
-	Mode        string
-	UserID      string
-	Redirect    string
-	LoginCSSURL string
-	LoginJSURL  string
-	EinkCSSURL  string
-	EinkJSURL   string
-}
+const einkRetiredGuideHTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>电纸书客户端指引 · E-Ink Guide · MangaAlpha</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: #ffffff; color: #000000; font-family: sans-serif; line-height: 1.6; }
+    main { max-width: 680px; margin: 24px auto; padding: 0 16px; }
+    .card { border: 2px solid #000000; padding: 20px; background: #ffffff; }
+    .inner { border: 1px solid #000000; padding: 16px; }
+    h1 { margin: 0 0 12px; font-size: 22px; line-height: 1.3; }
+    h2 { margin: 16px 0 8px; font-size: 16px; line-height: 1.4; }
+    p { margin: 0 0 12px; font-size: 15px; }
+    ul { margin: 0 0 16px; padding-left: 20px; }
+    li { margin-bottom: 8px; }
+    hr { border: 0; border-top: 1px solid #000000; margin: 18px 0; }
+    .actions { margin-top: 20px; }
+    .btn { display: inline-block; padding: 10px 16px; border: 2px solid #000000; background: #ffffff; color: #000000; font-weight: 700; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <section class="card">
+      <div class="inner">
+        <h1>网页版电纸书界面已退役 / Web E-Ink Shell Retired</h1>
+        <p>服务端旧版网页 <code>/eink</code> 书架已正式退役。为了在墨水屏设备上获得零残影纯黑白书架与原生翻页体验，请改用以下原生客户端（服务端算力卸载 <code>/api/v1/eink/*</code> 与硬件探测接口继续完整保留）：</p>
+        <ul>
+          <li><strong>MangaAlpha Android 客户端</strong>：支持独立零 WebView 墨水屏专版（<code>mangaalpha-eink.apk</code>）以及标准版内置「电纸书模式」。</li>
+          <li><strong>官方 KOReader 插件</strong>：在 Kobo / Kindle / PocketBook 等设备安装 <code>mangaalpha.koplugin</code> 直连书库并开启服务端算力卸载。</li>
+        </ul>
+        <hr>
+        <h2>English Notice</h2>
+        <p>The legacy server-rendered web <code>/eink</code> bookshelf has been retired. On E-Ink devices, please use one of the native clients below (server-side offload and device probe endpoints remain active):</p>
+        <ul>
+          <li><strong>MangaAlpha Android App</strong>: standalone zero-WebView E-Ink edition (<code>mangaalpha-eink.apk</code>) or built-in E-Ink Mode in the standard edition.</li>
+          <li><strong>Official KOReader Plugin</strong>: install <code>mangaalpha.koplugin</code> for native E-Ink browsing, reading, and server-side image offload.</li>
+        </ul>
+        <div class="actions">
+          <a class="btn" href="/?standard=1">返回标准网页书架 / Back to Web Bookshelf</a>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
+`
 
 func (s *Server) serveHome(w http.ResponseWriter, r *http.Request) {
-	id, query := requestDeviceID(r), r.URL.Query()
-	if id != "" && query.Get("standard") != "1" {
-		principal, _ := s.currentPrincipal(r)
-		device, err := s.store.UserDeviceProfile(r.Context(), principal.UserID, id)
-		if err != nil {
-			s.renderWebError(w, err)
-			return
-		}
-		if device != nil && device.IsEink {
-			query.Set("standard", "1")
-			s.renderEink(w, r, einkPageData{Mode: "redirect", UserID: principal.UserID, Redirect: "/?" + query.Encode()})
-			return
-		}
-	}
 	s.serveSPA(w, r)
 }
 
 func (s *Server) serveLogin(w http.ResponseWriter, r *http.Request) {
-	target := sanitizeRedirectTarget(r.URL.Query().Get("redirect"))
-	if target == "/eink" || strings.HasPrefix(target, "/eink/") || strings.HasPrefix(target, "/eink?") {
-		s.renderEink(w, r, einkPageData{Mode: "login", Redirect: target})
-		return
-	}
 	s.serveSPA(w, r)
 }
 
 func (s *Server) einkRoutes(r chi.Router) {
+	r.Get("/assets/*", http.NotFound)
+	r.Head("/assets/*", http.NotFound)
 	r.Get("/", s.serveEink)
-	r.Get("/libraries", s.serveEink)
-	r.Get("/libraries/{libraryID}", s.serveEink)
-	r.Get("/collections", s.serveEink)
-	r.Get("/collections/{collectionID}", s.serveEink)
-	r.Get("/readlists", s.serveEink)
-	r.Get("/readlists/{readListID}", s.serveEink)
-	r.Get("/history", s.serveEink)
-	r.Get("/series/{seriesID}", s.serveEink)
-	r.Get("/assets/eink.css", s.serveEinkCSS)
-	r.Head("/assets/eink.css", s.serveEinkCSS)
-	r.Get("/assets/eink.js", s.serveEinkJS)
-	r.Head("/assets/eink.js", s.serveEinkJS)
+	r.Head("/", s.serveEink)
+	r.Get("/*", s.serveEink)
+	r.Head("/*", s.serveEink)
 }
 
 func (s *Server) serveEink(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	var (
-		err           error
-		redirectRoute string
-	)
-	switch {
-	case chi.URLParam(r, "libraryID") != "":
-		rawID := chi.URLParam(r, "libraryID")
-		lib, lErr := s.store.LibraryBasic(ctx, rawID)
-		if lErr != nil {
-			err = lErr
-		} else if !s.store.IsLibraryAccessible(ctx, lib.ID) {
-			err = sql.ErrNoRows
-		} else if pub := lib.PublicID(); pub != "" && pub != rawID {
-			redirectRoute = "/eink/libraries/" + pub
-		}
-	case chi.URLParam(r, "collectionID") != "":
-		rawID := chi.URLParam(r, "collectionID")
-		col, cErr := s.store.CollectionByID(ctx, rawID)
-		err = cErr
-		if err == nil {
-			if pub := col.PublicID(); pub != "" && pub != rawID {
-				redirectRoute = "/eink/collections/" + pub
-			}
-		}
-	case chi.URLParam(r, "readListID") != "":
-		rawID := chi.URLParam(r, "readListID")
-		rl, rErr := s.store.ReadListByID(ctx, rawID)
-		err = rErr
-		if err == nil {
-			if pub := rl.PublicID(); pub != "" && pub != rawID {
-				redirectRoute = "/eink/readlists/" + pub
-			}
-		}
-	case chi.URLParam(r, "seriesID") != "":
-		rawID := chi.URLParam(r, "seriesID")
-		series, sErr := s.store.SeriesByID(ctx, rawID)
-		err = sErr
-		if err == nil {
-			if pub := series.PublicID(); pub != "" && pub != rawID {
-				redirectRoute = "/eink/series/" + pub
-			}
-		}
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		s.renderNotFound(w)
-		return
-	}
-	if err != nil {
-		s.renderWebError(w, err)
-		return
-	}
-	if redirectRoute != "" {
-		if r.URL.RawQuery != "" {
-			redirectRoute += "?" + r.URL.RawQuery
-		}
-		http.Redirect(w, r, redirectRoute, http.StatusTemporaryRedirect)
-		return
-	}
-	principal, _ := s.currentPrincipal(r)
-	s.renderEink(w, r, einkPageData{Mode: "browse", UserID: principal.UserID, Redirect: r.URL.RequestURI()})
-}
-
-func (s *Server) renderEink(w http.ResponseWriter, r *http.Request, data einkPageData) {
-	if data.LoginCSSURL == "" {
-		data.LoginCSSURL = einkLoginCSSURL
-	}
-	if data.LoginJSURL == "" {
-		data.LoginJSURL = einkLoginJSURL
-	}
-	if data.EinkCSSURL == "" {
-		data.EinkCSSURL = einkBrowseCSSURL
-	}
-	if data.EinkJSURL == "" {
-		data.EinkJSURL = einkBrowseJSURL
-	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
-	if r != nil && r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(einkRetiredGuideHTML)))
+	w.WriteHeader(http.StatusOK)
+	if r == nil || r.Method != http.MethodHead {
+		_, _ = io.WriteString(w, einkRetiredGuideHTML)
 	}
-	if err := einkTemplate.ExecuteTemplate(w, "eink.html", data); err != nil {
-		s.logger.Error("render e-ink shell", "error", err)
-	}
-}
-
-func (s *Server) serveEinkCSS(w http.ResponseWriter, r *http.Request) {
-	serveEinkAsset(w, r, "eink.css")
-}
-
-func (s *Server) serveEinkJS(w http.ResponseWriter, r *http.Request) {
-	serveEinkAsset(w, r, "eink.js")
-}
-
-func serveEinkAsset(w http.ResponseWriter, r *http.Request, name string) {
-	entry, ok := einkAssets[name]
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	setStaticContentType(w, name)
-	cacheControl := "no-cache"
-	if entry.hash != "" && r.URL.Query().Get("v") == entry.hash {
-		cacheControl = immutableStaticCache
-	}
-	serveValidatedAsset(w, r, entry.asset, cacheControl)
 }

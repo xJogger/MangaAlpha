@@ -23,6 +23,13 @@
             android:label="手机端设置"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|keyboardHidden" />
+        <activity
+            android:name=".EinkBookshelfActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:theme="@style/EinkShelfTheme"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode" />
         <service
             android:name=".ReaderService"
             android:exported="false"

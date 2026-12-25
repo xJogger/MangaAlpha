@@ -30,7 +30,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [23])
+@Config(sdk = [26])
 class EinkCoverLoaderTest {
     private val origin = ServerOrigin.parse("https://covers.example.com")
     private lateinit var tempCacheDir: File

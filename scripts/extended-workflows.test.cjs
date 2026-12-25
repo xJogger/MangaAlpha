@@ -489,7 +489,7 @@ test('extended-verify.yml uses concurrency, smart path filtering, 3-browser Play
     'windows-unit-smoke must run the 5 targeted Go packages with -count=1 -timeout 6m'
   );
 
-  // G1: reader-e2e 3-browser matrix requirements (all 5 Playwright E2E suites)
+  // G1: reader-e2e 3-browser matrix requirements (all 4 cloud Playwright E2E suites)
   assert.match(readerJob, /timeout-minutes:\s*25/);
   assert.match(readerJob, /fail-fast:\s*false/);
   for (const browser of ['chromium', 'webkit', 'firefox']) {
@@ -503,7 +503,6 @@ test('extended-verify.yml uses concurrency, smart path filtering, 3-browser Play
   for (const suite of [
     'web/reader/progress.e2e.py',
     'web/reader/series_detail.e2e.py',
-    'web/reader/eink.e2e.py',
     'web/reader/swipe.e2e.py',
     'web/reader/kobo.e2e.py',
   ]) {
@@ -740,7 +739,7 @@ test('test.yml defines concurrency, fast-gates (with C++17 ASan/UBSan + perfbenc
 
   // fast-gates checks
   for (const required of [
-    'node scripts/ui-bundle.cjs --syntax-only && node --check internal/httpserver/static/eink/eink.js',
+    'node scripts/ui-bundle.cjs --syntax-only && node --check android/app/src/main/assets/reader-return.js',
     'python3 scripts/verify-decisions.py',
     'node scripts/ui-bundle.cjs --check --require-tsc',
     'node --test scripts/*.test.cjs',

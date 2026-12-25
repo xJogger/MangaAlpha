@@ -75,7 +75,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [23, 34], qualifiers = "zh-rCN-w600dp-h800dp-notnight-mdpi")
+@Config(sdk = [26, 34], qualifiers = "zh-rCN-w600dp-h800dp-notnight-mdpi")
 class EinkBookshelfLifecycleTest {
     // StandardTestDispatcher (unlike default UnconfinedTestDispatcher) queues Dispatchers.IO/Default
     // resumptions onto TestCoroutineScheduler so Recomposer/ViewRootImpl always execute on Main.
@@ -1600,7 +1600,7 @@ class EinkBookshelfLifecycleTest {
     // -------------------------------------------------------------------------
 
     @Test
-    @Config(sdk = [23, 34], qualifiers = "zh-rCN-w600dp-h1020dp-notnight-mdpi")
+    @Config(sdk = [26, 34], qualifiers = "zh-rCN-w600dp-h1020dp-notnight-mdpi")
     fun libraryPage5ToSeriesDetailAndBackPreservesExactPageAndZeroCrossSizeRequests() {
         shelfTotalElements.set(90) // 10 pages at size=9, only 8 pages at size=12
         Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
@@ -1679,7 +1679,7 @@ class EinkBookshelfLifecycleTest {
     }
 
     @Test
-    @Config(sdk = [23, 34], qualifiers = "zh-rCN-w600dp-h1020dp-notnight-mdpi")
+    @Config(sdk = [26, 34], qualifiers = "zh-rCN-w600dp-h1020dp-notnight-mdpi")
     fun highPageIndex9Of10SurvivesSeriesDetailRoundTripWithoutPrematureTruncationOrStaleMeasureCrosstalk() {
         shelfTotalElements.set(90) // size=9 => 10 pages (0..9); size=12 => only 8 pages (0..7)
         Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
@@ -1754,7 +1754,7 @@ class EinkBookshelfLifecycleTest {
     }
 
     @Test
-    @Config(sdk = [23, 34], qualifiers = "zh-rCN-w600dp-h1020dp-notnight-mdpi")
+    @Config(sdk = [26, 34], qualifiers = "zh-rCN-w600dp-h1020dp-notnight-mdpi")
     fun multipleRoundTripsAndCollectionsReadListsNavigationNeverDriftPage() {
         shelfTotalElements.set(90)
         Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
@@ -1893,7 +1893,7 @@ class EinkBookshelfLifecycleTest {
     }
 
     @Test
-    @Config(sdk = [23, 34], qualifiers = "zh-rCN-w600dp-h1020dp-notnight-mdpi")
+    @Config(sdk = [26, 34], qualifiers = "zh-rCN-w600dp-h1020dp-notnight-mdpi")
     fun settingsGridDensityChangeRescalesReturnedListPageProportionally() {
         shelfTotalElements.set(144)
         Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
@@ -1973,7 +1973,7 @@ class EinkBookshelfLifecycleTest {
     }
 
     @Test
-    @Config(sdk = [23, 34], qualifiers = "zh-rCN-w600dp-h1020dp-notnight-mdpi")
+    @Config(sdk = [26, 34], qualifiers = "zh-rCN-w600dp-h1020dp-notnight-mdpi")
     fun serverSideDeletionClampsToLatestLastPageAndSlowStaleResponseNeverClampsNewTop() {
         shelfTotalElements.set(90)
         Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
@@ -2049,7 +2049,7 @@ class EinkBookshelfLifecycleTest {
     }
 
     @Test
-    @Config(sdk = [23, 34], qualifiers = "zh-rCN-w600dp-h1020dp-notnight-mdpi")
+    @Config(sdk = [26, 34], qualifiers = "zh-rCN-w600dp-h1020dp-notnight-mdpi")
     fun inFlightLoadWithConfigurationChangedAndSamePageSizeNeverDeadlocksPageLoading() {
         shelfTotalElements.set(90)
         Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->

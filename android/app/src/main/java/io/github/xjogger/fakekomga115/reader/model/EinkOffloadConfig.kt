@@ -49,6 +49,7 @@ internal fun writeEinkOffloadConfigPref(context: Context, config: EinkOffloadCon
 internal data class EinkOffloadCapabilities(
     val enabled: Boolean = false,
     val version: Int = 0,
+    val pipelineRev: Int = 1,
     val endpoints: List<String> = emptyList(),
     val presets: List<String> = emptyList(),
     val ops: List<String> = emptyList(),
@@ -62,14 +63,23 @@ internal data class EinkOffloadCapabilities(
     val isSupportedAndEnabled: Boolean
         get() = enabled && version >= 1
 
+    val supportsScaleAdaptivePipeline: Boolean
+        get() = pipelineRev >= 2 || ops.any { it.equals("descreen_adaptive", ignoreCase = true) }
+
     fun supportsPreset(preset: EinkOffloadPreset): Boolean =
         presets.isEmpty() || presets.any { it.equals(preset.wireValue, ignoreCase = true) }
 
-    fun supportsResampler(resampler: EinkOffloadResampler): Boolean =
-        resamplers.isEmpty() || resamplers.any { it.equals(resampler.wireValue, ignoreCase = true) }
+    fun supportsResampler(resampler: EinkOffloadResampler): Boolean = when {
+        resamplers.isNotEmpty() -> resamplers.any { it.equals(resampler.wireValue, ignoreCase = true) }
+        resampler == EinkOffloadResampler.SPLINE36 || resampler == EinkOffloadResampler.BILINEAR -> pipelineRev >= 2
+        else -> true
+    }
 
-    fun supportsDither(dither: EinkOffloadDither): Boolean =
-        dithers.isEmpty() || dithers.any { it.equals(dither.wireValue, ignoreCase = true) }
+    fun supportsDither(dither: EinkOffloadDither): Boolean = when {
+        dithers.isNotEmpty() -> dithers.any { it.equals(dither.wireValue, ignoreCase = true) }
+        dither == EinkOffloadDither.ATKINSON16 -> pipelineRev >= 2
+        else -> true
+    }
 
     companion object {
         const val MIN_EDGE = 64
@@ -79,11 +89,13 @@ internal data class EinkOffloadCapabilities(
         fun fromJson(obj: JSONObject?): EinkOffloadCapabilities? {
             if (obj == null) return null
             val version = obj.optInt("version", 0)
+            val pipelineRev = obj.optInt("pipeline_rev", 1).coerceAtLeast(1)
             val maxEdge = obj.optInt("max_edge", DEFAULT_MAX_EDGE).coerceIn(MIN_EDGE, DEFAULT_MAX_EDGE)
             val maxPixels = obj.optLong("max_pixels", DEFAULT_MAX_PIXELS).coerceAtLeast(1L)
             return EinkOffloadCapabilities(
                 enabled = obj.optBoolean("enabled", false),
                 version = version,
+                pipelineRev = pipelineRev,
                 endpoints = parseStringArray(obj.optJSONArray("endpoints")),
                 presets = parseStringArray(obj.optJSONArray("presets")),
                 ops = parseStringArray(obj.optJSONArray("ops")),
@@ -135,7 +147,11 @@ internal enum class EinkOffloadAvailability(val canUse: Boolean) {
         AVAILABLE -> {
             val ver = capabilities?.version?.takeIf { it >= 1 } ?: 1
             val edge = capabilities?.maxEdge ?: EinkOffloadCapabilities.DEFAULT_MAX_EDGE
-            "服务端已开启实时算力卸载（v$ver，最大边长 ${edge}px），由服务器完成切白边、抗摩尔纹、色阶与抖动。"
+            if (capabilities != null && !capabilities.supportsScaleAdaptivePipeline) {
+                "服务端已开启算力卸载（v$ver，旧版管线兼容模式，最大边长 ${edge}px），已自动绕过旧版过度去网模糊。"
+            } else {
+                "服务端已开启实时算力卸载（v$ver，自适应抗摩尔纹，最大边长 ${edge}px），由服务器完成切白边、抗撞网、色阶与抖动。"
+            }
         }
         SERVER_UNSUPPORTED ->
             "当前服务器版本不支持实时算力卸载（需 MangaAlpha v4.9.0+），已自动回落本机渲染，不会发送卸载请求。"
@@ -152,9 +168,11 @@ internal fun resolveEinkOffloadAvailability(capabilities: EinkOffloadCapabilitie
     }
 
 internal enum class EinkOffloadResampler(val wireValue: String, val label: String) {
-    CATMULLROM("catmullrom", "Catmull-Rom"),
     MITCHELL("mitchell", "Mitchell"),
+    CATMULLROM("catmullrom", "Catmull-Rom"),
     LANCZOS3("lanczos3", "Lanczos3"),
+    SPLINE36("spline36", "Spline36"),
+    BILINEAR("bilinear", "Bilinear"),
     AREA("area", "区域平均"),
     ;
 
@@ -162,19 +180,53 @@ internal enum class EinkOffloadResampler(val wireValue: String, val label: Strin
         fun fromWireOrNull(raw: String?): EinkOffloadResampler? {
             val normalized = raw?.trim()?.lowercase(Locale.ROOT) ?: return null
             if (normalized.isEmpty()) return null
+            if (normalized == "bicubic") return CATMULLROM
             return entries.firstOrNull { it.wireValue == normalized || it.name.lowercase(Locale.ROOT) == normalized }
         }
     }
 }
 
 internal enum class EinkOffloadDither(val wireValue: String, val label: String) {
-    NONE("none", "关闭"),
-    FLOYD16("floyd16", "Floyd 16 级"),
-    BAYER16("bayer16", "Bayer 16 级"),
+    FLOYD16("floyd16", "Floyd"),
+    ATKINSON16("atkinson16", "Atkinson"),
+    BAYER16("bayer16", "Bayer"),
+    NONE("none", "关"),
     ;
 
     companion object {
         fun fromWireOrNull(raw: String?): EinkOffloadDither? {
+            val normalized = raw?.trim()?.lowercase(Locale.ROOT) ?: return null
+            if (normalized.isEmpty()) return null
+            return entries.firstOrNull { it.wireValue == normalized || it.name.lowercase(Locale.ROOT) == normalized }
+        }
+    }
+}
+
+internal enum class EinkOffloadAntiMoire(val wireValue: String, val label: String) {
+    AUTO("auto", "智能自适应"),
+    PURE("pure", "纯净重采样"),
+    STRONG("strong", "强力去网"),
+    OFF("off", "关"),
+    ;
+
+    companion object {
+        fun fromWireOrNull(raw: String?): EinkOffloadAntiMoire? {
+            val normalized = raw?.trim()?.lowercase(Locale.ROOT) ?: return null
+            if (normalized.isEmpty()) return null
+            return entries.firstOrNull { it.wireValue == normalized || it.name.lowercase(Locale.ROOT) == normalized }
+        }
+    }
+}
+
+internal enum class EinkOffloadSharpen(val wireValue: String, val label: String) {
+    STANDARD("standard", "标准"),
+    SOFT("soft", "柔和"),
+    STRONG("strong", "增强"),
+    OFF("off", "关"),
+    ;
+
+    companion object {
+        fun fromWireOrNull(raw: String?): EinkOffloadSharpen? {
             val normalized = raw?.trim()?.lowercase(Locale.ROOT) ?: return null
             if (normalized.isEmpty()) return null
             return entries.firstOrNull { it.wireValue == normalized || it.name.lowercase(Locale.ROOT) == normalized }
@@ -213,7 +265,8 @@ internal enum class EinkOffloadPart(val wireValue: String) {
 }
 
 /**
- * Three one-click presets + explicit `custom` mode matching Frozen Contract v1.2 §3.3 (Decision Q1A).
+ * Three one-click presets + explicit `custom` mode aligned across Android, KOReader, and Server
+ * (scale-adaptive Mitchell anti-moire defaults for `crisp_bw` & `balanced`).
  */
 internal enum class EinkOffloadPreset(
     val wireValue: String,
@@ -226,35 +279,38 @@ internal enum class EinkOffloadPreset(
     val defaultAutoLevels: Boolean,
     val defaultDither: EinkOffloadDither,
     val defaultQuality: Int,
+    val defaultDescreenAdaptive: Boolean = true,
 ) {
     BALANCED(
         wireValue = "balanced",
-        label = "均衡清晰",
-        description = "黑白/彩墨通用：省流兼顾清晰与轻抗摩尔纹（JPEG q=85）",
+        label = "平衡",
+        description = "黑白/彩墨通用：自适应抗撞网 Mitchell + 省流 JPEG（q=85）",
         defaultCrop = true,
         defaultDescreen = 20,
-        defaultResample = EinkOffloadResampler.CATMULLROM,
-        defaultUsm = 25,
+        defaultResample = EinkOffloadResampler.MITCHELL,
+        defaultUsm = 30,
         defaultAutoLevels = true,
         defaultDither = EinkOffloadDither.NONE,
         defaultQuality = 85,
+        defaultDescreenAdaptive = true,
     ),
     CRISP_BW(
         wireValue = "crisp_bw",
-        label = "网点极致锐利",
-        description = "日漫网点极致抗撞网：Lanczos3 + Floyd 16 级无损灰度 PNG",
+        label = "锐利黑白",
+        description = "日漫黑白首选：自适应抗撞网 Mitchell + Floyd 16 阶无损灰度 PNG",
         defaultCrop = true,
-        defaultDescreen = 40,
-        defaultResample = EinkOffloadResampler.LANCZOS3,
-        defaultUsm = 35,
+        defaultDescreen = 25,
+        defaultResample = EinkOffloadResampler.MITCHELL,
+        defaultUsm = 40,
         defaultAutoLevels = true,
         defaultDither = EinkOffloadDither.FLOYD16,
         defaultQuality = 85,
+        defaultDescreenAdaptive = true,
     ),
     FAST(
         wireValue = "fast",
-        label = "纯省电极速",
-        description = "弱性能 NAS 极速省电模式：仅切白边、缩放与温和自动色阶",
+        label = "极速",
+        description = "弱性能 NAS 极速省电模式：仅切白边、Catmull-Rom 缩放与温和自动色阶",
         defaultCrop = true,
         defaultDescreen = 0,
         defaultResample = EinkOffloadResampler.CATMULLROM,
@@ -262,6 +318,7 @@ internal enum class EinkOffloadPreset(
         defaultAutoLevels = true,
         defaultDither = EinkOffloadDither.NONE,
         defaultQuality = 82,
+        defaultDescreenAdaptive = false,
     ),
     CUSTOM(
         wireValue = "custom",
@@ -274,11 +331,12 @@ internal enum class EinkOffloadPreset(
         defaultAutoLevels = false,
         defaultDither = EinkOffloadDither.NONE,
         defaultQuality = 85,
+        defaultDescreenAdaptive = false,
     ),
     ;
 
     companion object {
-        val quickPresets: List<EinkOffloadPreset> = listOf(BALANCED, CRISP_BW, FAST)
+        val quickPresets: List<EinkOffloadPreset> = listOf(CRISP_BW, BALANCED, FAST)
 
         fun fromWire(raw: String?, fallback: EinkOffloadPreset = BALANCED): EinkOffloadPreset {
             val normalized = raw?.trim()?.lowercase(Locale.ROOT) ?: return fallback
@@ -291,7 +349,7 @@ internal enum class EinkOffloadPreset(
 }
 
 /**
- * Client-side configuration for `eink_offload_v1` (Decision C1 + Q1A).
+ * Client-side configuration for `eink_offload_v1` (Decision C1 + Q1A + 4B semantic controls).
  * Default is strictly `enabled = false` (explicit opt-in).
  */
 internal data class EinkOffloadConfig(
@@ -299,39 +357,118 @@ internal data class EinkOffloadConfig(
     val preset: EinkOffloadPreset = EinkOffloadPreset.BALANCED,
     /** Optional Gaussian descreen override (0..100); null inherits preset default. */
     val descreen: Int? = null,
-    /** Optional resampling kernel override (`catmullrom|mitchell|lanczos3|area`); null inherits preset default. */
+    /** Optional resampling kernel override (`mitchell|catmullrom|lanczos3|spline36|bilinear|area`); null inherits preset default. */
     val resample: String? = null,
     /** Optional USM sharpen strength override (0..200); null inherits preset default. */
     val usm: Int? = null,
-    /** Optional 16-level dither override (`none|floyd16|bayer16`); null inherits preset default. Ignored when `gray == false`. */
+    /** Optional 16-level dither override (`floyd16|atkinson16|bayer16|none`); null inherits preset default. Ignored when `gray == false`. */
     val dither: String? = null,
     /** `true` = 8-bit grayscale B&W e-ink (default); `false` = color Kaleido e-ink. */
     val gray: Boolean = true,
     /** Color Kaleido anti-rainbow filter; effective only when `gray == false`. */
     val antiRainbow: Boolean = false,
+    /** Optional semantic anti-moire mode (`auto|pure|strong|off`); null follows preset/raw overrides. */
+    val antiMoire: EinkOffloadAntiMoire? = null,
+    /** Optional semantic sharpen tier (`standard|soft|strong|off`); null follows preset/raw overrides. */
+    val sharpen: EinkOffloadSharpen? = null,
+    /** Optional explicit scale-adaptive descreen override; null follows semantic anti-moire or preset default. */
+    val descreenAdaptive: Boolean? = null,
 ) {
     val effectiveAntiRainbow: Boolean
         get() = !gray && antiRainbow
 
-    fun effectiveDescreen(): Int = descreen?.coerceIn(MIN_DESCREEN, MAX_DESCREEN) ?: preset.defaultDescreen
+    fun effectiveDescreen(): Int = descreen?.coerceIn(MIN_DESCREEN, MAX_DESCREEN) ?: when (antiMoire) {
+        EinkOffloadAntiMoire.AUTO -> 25
+        EinkOffloadAntiMoire.PURE, EinkOffloadAntiMoire.OFF -> 0
+        EinkOffloadAntiMoire.STRONG -> 45
+        null -> preset.defaultDescreen
+    }
 
     fun effectiveResampler(): EinkOffloadResampler =
-        EinkOffloadResampler.fromWireOrNull(resample) ?: preset.defaultResample
+        EinkOffloadResampler.fromWireOrNull(resample) ?: when (antiMoire) {
+            EinkOffloadAntiMoire.AUTO, EinkOffloadAntiMoire.PURE, EinkOffloadAntiMoire.STRONG ->
+                EinkOffloadResampler.MITCHELL
+            EinkOffloadAntiMoire.OFF -> EinkOffloadResampler.BILINEAR
+            null -> preset.defaultResample
+        }
 
-    fun effectiveUsm(): Int = usm?.coerceIn(MIN_USM, MAX_USM) ?: preset.defaultUsm
+    fun effectiveUsm(): Int = usm?.coerceIn(MIN_USM, MAX_USM) ?: when (sharpen) {
+        EinkOffloadSharpen.STANDARD -> 40
+        EinkOffloadSharpen.SOFT -> 20
+        EinkOffloadSharpen.STRONG -> 65
+        EinkOffloadSharpen.OFF -> 0
+        null -> when (antiMoire) {
+            EinkOffloadAntiMoire.PURE, EinkOffloadAntiMoire.OFF -> 0
+            else -> preset.defaultUsm
+        }
+    }
 
     fun effectiveDither(): EinkOffloadDither =
         if (!gray) EinkOffloadDither.NONE
         else (EinkOffloadDither.fromWireOrNull(dither) ?: preset.defaultDither)
 
+    fun effectiveAntiMoire(): EinkOffloadAntiMoire {
+        if (antiMoire != null) return antiMoire
+        val d = effectiveDescreen()
+        if (d <= 0) {
+            val kernel = effectiveResampler()
+            return if (kernel == EinkOffloadResampler.BILINEAR || (preset == EinkOffloadPreset.FAST && resample == null)) {
+                EinkOffloadAntiMoire.OFF
+            } else {
+                EinkOffloadAntiMoire.PURE
+            }
+        }
+        return if (!effectiveDescreenAdaptive() && d >= 35) {
+            EinkOffloadAntiMoire.STRONG
+        } else {
+            EinkOffloadAntiMoire.AUTO
+        }
+    }
+
+    fun effectiveSharpen(): EinkOffloadSharpen {
+        if (sharpen != null) return sharpen
+        val u = effectiveUsm()
+        return when {
+            u <= 0 -> EinkOffloadSharpen.OFF
+            u <= 25 -> EinkOffloadSharpen.SOFT
+            u <= 50 -> EinkOffloadSharpen.STANDARD
+            else -> EinkOffloadSharpen.STRONG
+        }
+    }
+
+    fun effectiveDescreenAdaptive(): Boolean {
+        if (descreenAdaptive != null) return descreenAdaptive
+        return when (antiMoire) {
+            EinkOffloadAntiMoire.AUTO -> true
+            EinkOffloadAntiMoire.STRONG, EinkOffloadAntiMoire.PURE, EinkOffloadAntiMoire.OFF -> false
+            null -> preset.defaultDescreenAdaptive
+        }
+    }
+
+    fun withAntiMoire(mode: EinkOffloadAntiMoire): EinkOffloadConfig = copy(
+        antiMoire = mode,
+        descreen = null,
+        resample = null,
+        descreenAdaptive = null,
+    )
+
+    fun withSharpen(mode: EinkOffloadSharpen): EinkOffloadConfig = copy(
+        sharpen = mode,
+        usm = null,
+    )
+
     fun hasAdvancedOverrides(): Boolean =
-        descreen != null || resample != null || usm != null || dither != null
+        descreen != null || resample != null || usm != null || dither != null ||
+            antiMoire != null || sharpen != null || descreenAdaptive != null
 
     fun clearAdvancedOverrides(): EinkOffloadConfig = copy(
         descreen = null,
         resample = null,
         usm = null,
         dither = null,
+        antiMoire = null,
+        sharpen = null,
+        descreenAdaptive = null,
     )
 
     fun sanitize(): EinkOffloadConfig {
@@ -348,6 +485,9 @@ internal data class EinkOffloadConfig(
             dither = cleanDither,
             gray = gray,
             antiRainbow = !gray && antiRainbow,
+            antiMoire = antiMoire,
+            sharpen = sharpen,
+            descreenAdaptive = descreenAdaptive,
         )
     }
 
@@ -362,6 +502,9 @@ internal data class EinkOffloadConfig(
             if (s.dither != null) put("dither", s.dither)
             put("gray", s.gray)
             put("antiRainbow", s.antiRainbow)
+            if (s.antiMoire != null) put("antiMoire", s.antiMoire.wireValue)
+            if (s.sharpen != null) put("sharpen", s.sharpen.wireValue)
+            if (s.descreenAdaptive != null) put("descreenAdaptive", s.descreenAdaptive)
         }
     }
 
@@ -394,6 +537,14 @@ internal data class EinkOffloadConfig(
                 ?.toString()
             val grayVal = obj.opt("gray") as? Boolean ?: true
             val antiRainbowVal = obj.opt("antiRainbow") as? Boolean ?: obj.opt("anti_rainbow") as? Boolean ?: false
+            val antiMoireRaw = (obj.opt("antiMoire") ?: obj.opt("anti_moire"))
+                .takeUnless { it == null || it == JSONObject.NULL }
+                ?.toString()
+            val sharpenRaw = obj.opt("sharpen")
+                .takeUnless { it == null || it == JSONObject.NULL }
+                ?.toString()
+            val adaptiveRaw = obj.opt("descreenAdaptive") ?: obj.opt("descreen_adaptive")
+            val descreenAdaptiveVal = adaptiveRaw as? Boolean
 
             return EinkOffloadConfig(
                 enabled = obj.opt("enabled") as? Boolean ?: false,
@@ -404,6 +555,9 @@ internal data class EinkOffloadConfig(
                 dither = ditherVal,
                 gray = grayVal,
                 antiRainbow = antiRainbowVal,
+                antiMoire = EinkOffloadAntiMoire.fromWireOrNull(antiMoireRaw),
+                sharpen = EinkOffloadSharpen.fromWireOrNull(sharpenRaw),
+                descreenAdaptive = descreenAdaptiveVal,
             ).sanitize()
         }
     }
@@ -469,6 +623,12 @@ internal data class EinkOffloadRequest(
     val quality: Int? = null,
     /** Server `max_edge` capability bound (defaults to `3200`). */
     val maxEdge: Int = EinkOffloadCapabilities.DEFAULT_MAX_EDGE,
+    /** Server `pipeline_rev` capability (`>= 2` supports scale-adaptive anti-moire; `< 2` enables 3A legacy guard). */
+    val pipelineRev: Int = 2,
+    /** Whether the connected server advertises `atkinson16` dither support. */
+    val supportsAtkinson16: Boolean = true,
+    /** Whether the connected server advertises `bilinear` resampler support. */
+    val supportsBilinear: Boolean = true,
 ) {
     fun normalizedRotate(): Int {
         val mod = ((rotate % 360) + 360) % 360
@@ -479,12 +639,13 @@ internal data class EinkOffloadRequest(
     }
 
     /**
-     * Builds canonical `eink=1` query parameters strictly obeying Frozen Contract v1.2 §3.2 & §5.3.
+     * Builds canonical `eink=1` query parameters obeying Frozen Contract v1.2 §3.2 / §5.3 and
+     * 3A bidirectional compatibility (`pipeline_rev < 2` legacy anti-blur fallback & dither downgrade).
      */
     fun toQueryParams(): List<Pair<String, String>> {
         val clean = config.sanitize()
         val capEdge = maxEdge.coerceIn(EinkOffloadCapabilities.MIN_EDGE, EinkOffloadCapabilities.DEFAULT_MAX_EDGE)
-        val out = ArrayList<Pair<String, String>>(16)
+        val out = ArrayList<Pair<String, String>>(18)
 
         out.add("eink" to "1")
         out.add("eink_preset" to clean.preset.wireValue)
@@ -517,14 +678,101 @@ internal data class EinkOffloadRequest(
             out.add("rotate" to rot.toString())
         }
 
-        if (clean.descreen != null) {
-            out.add("descreen" to clean.descreen.toString())
+        val isLegacyPipeline = pipelineRev < 2
+        var emitDescreen: Int? = clean.descreen
+        var emitResample: String? = clean.resample
+        var emitUsm: Int? = clean.usm
+        var emitDescreenAdaptive: Boolean? = if (isLegacyPipeline) null else clean.descreenAdaptive
+
+        if (isLegacyPipeline) {
+            // 3A legacy server guard (pipeline_rev < 2, lacking scale-adaptive pipeline): bypass
+            // preFactor descreen defaults unless user explicitly picked strong descreen or raw value.
+            when (clean.antiMoire) {
+                EinkOffloadAntiMoire.AUTO, EinkOffloadAntiMoire.PURE -> {
+                    if (emitDescreen == null) emitDescreen = 0
+                    if (emitResample == null) emitResample = EinkOffloadResampler.MITCHELL.wireValue
+                    if (emitUsm == null && (clean.sharpen == null || clean.sharpen == EinkOffloadSharpen.STANDARD)) {
+                        emitUsm = 0
+                    }
+                }
+                EinkOffloadAntiMoire.STRONG -> {
+                    if (emitDescreen == null) emitDescreen = 20
+                    if (emitResample == null) emitResample = EinkOffloadResampler.MITCHELL.wireValue
+                }
+                EinkOffloadAntiMoire.OFF -> {
+                    if (emitDescreen == null) emitDescreen = 0
+                    if (emitResample == null) emitResample = EinkOffloadResampler.CATMULLROM.wireValue
+                    if (emitUsm == null) emitUsm = 0
+                }
+                null -> {
+                    if (emitDescreen == null &&
+                        (clean.preset == EinkOffloadPreset.CRISP_BW || clean.preset == EinkOffloadPreset.BALANCED)
+                    ) {
+                        emitDescreen = 0
+                        if (emitResample == null) emitResample = EinkOffloadResampler.MITCHELL.wireValue
+                        if (emitUsm == null && clean.sharpen == null) emitUsm = 0
+                    }
+                }
+            }
+            if (emitResample == EinkOffloadResampler.BILINEAR.wireValue && !supportsBilinear) {
+                emitResample = EinkOffloadResampler.CATMULLROM.wireValue
+            } else if (emitResample == EinkOffloadResampler.SPLINE36.wireValue) {
+                emitResample = EinkOffloadResampler.LANCZOS3.wireValue
+            }
+        } else {
+            when (clean.antiMoire) {
+                EinkOffloadAntiMoire.AUTO -> {
+                    if (emitResample == null) emitResample = EinkOffloadResampler.MITCHELL.wireValue
+                    if (emitDescreen == null) emitDescreen = 25
+                    if (emitDescreenAdaptive == null) emitDescreenAdaptive = true
+                }
+                EinkOffloadAntiMoire.PURE -> {
+                    if (emitResample == null) emitResample = EinkOffloadResampler.MITCHELL.wireValue
+                    if (emitDescreen == null) emitDescreen = 0
+                    if (emitDescreenAdaptive == null) emitDescreenAdaptive = false
+                    if (emitUsm == null && clean.sharpen == null) emitUsm = 0
+                }
+                EinkOffloadAntiMoire.STRONG -> {
+                    if (emitResample == null) emitResample = EinkOffloadResampler.MITCHELL.wireValue
+                    if (emitDescreen == null) emitDescreen = 45
+                    if (emitDescreenAdaptive == null) emitDescreenAdaptive = false
+                }
+                EinkOffloadAntiMoire.OFF -> {
+                    if (emitResample == null) {
+                        emitResample = if (supportsBilinear) {
+                            EinkOffloadResampler.BILINEAR.wireValue
+                        } else {
+                            EinkOffloadResampler.CATMULLROM.wireValue
+                        }
+                    }
+                    if (emitDescreen == null) emitDescreen = 0
+                    if (emitDescreenAdaptive == null) emitDescreenAdaptive = false
+                    if (emitUsm == null && clean.sharpen == null) emitUsm = 0
+                }
+                null -> Unit
+            }
         }
-        if (clean.resample != null) {
-            out.add("resample" to clean.resample)
+
+        if (emitUsm == null && clean.sharpen != null) {
+            emitUsm = when (clean.sharpen) {
+                EinkOffloadSharpen.STANDARD -> 40
+                EinkOffloadSharpen.SOFT -> 20
+                EinkOffloadSharpen.STRONG -> 65
+                EinkOffloadSharpen.OFF -> 0
+            }
         }
-        if (clean.usm != null) {
-            out.add("usm" to clean.usm.toString())
+
+        if (emitDescreen != null) {
+            out.add("descreen" to emitDescreen.toString())
+        }
+        if (emitDescreenAdaptive != null) {
+            out.add("descreen_adaptive" to if (emitDescreenAdaptive) "1" else "0")
+        }
+        if (emitResample != null) {
+            out.add("resample" to emitResample)
+        }
+        if (emitUsm != null) {
+            out.add("usm" to emitUsm.toString())
         }
 
         if (!clean.gray) {
@@ -533,7 +781,12 @@ internal data class EinkOffloadRequest(
                 out.add("anti_rainbow" to "1")
             }
         } else if (clean.dither != null) {
-            out.add("dither" to clean.dither)
+            val emitDither = if (clean.dither == EinkOffloadDither.ATKINSON16.wireValue && !supportsAtkinson16) {
+                EinkOffloadDither.FLOYD16.wireValue
+            } else {
+                clean.dither
+            }
+            out.add("dither" to emitDither)
         }
 
         // Contract §5.3: strictly omit `levels` unless local manual levels is explicitly enabled AND non-default.
@@ -631,6 +884,9 @@ internal data class EinkOffloadRequest(
                 gamma = gamma,
                 invert = !compareOriginal && config.invertedColors,
                 maxEdge = capabilities.maxEdge,
+                pipelineRev = capabilities.pipelineRev,
+                supportsAtkinson16 = capabilities.supportsDither(EinkOffloadDither.ATKINSON16),
+                supportsBilinear = capabilities.supportsResampler(EinkOffloadResampler.BILINEAR),
             )
         }
     }

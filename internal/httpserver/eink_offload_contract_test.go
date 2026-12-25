@@ -62,6 +62,7 @@ type einkContractManifest struct {
 	} `json:"koreaderSettings"`
 	EinkOffloadV1 struct {
 		Version          int      `json:"version"`
+		PipelineRev      int      `json:"pipelineRev"`
 		SettingKey       string   `json:"settingKey"`
 		EnvelopeMagic    string   `json:"envelopeMagic"`
 		Endpoints        []string `json:"endpoints"`
@@ -108,6 +109,7 @@ type einkContractAuthStatusGolden struct {
 type einkContractPresetSpec struct {
 	Crop               bool    `json:"crop"`
 	Descreen           int     `json:"descreen"`
+	DescreenAdaptive   bool    `json:"descreenAdaptive"`
 	Resample           string  `json:"resample"`
 	USM                int     `json:"usm"`
 	USMR               float64 `json:"usmR"`
@@ -357,6 +359,9 @@ func TestEinkOffloadContractManifestIntegrityAndZeroPrivacy(t *testing.T) {
 	if manifest.ContractVersion != "v1.2" || manifest.SchemaVersion != "1.2" {
 		t.Fatalf("unexpected contract/schema version: %q / %q", manifest.ContractVersion, manifest.SchemaVersion)
 	}
+	if manifest.EinkOffloadV1.Version != 1 || manifest.EinkOffloadV1.PipelineRev != 2 {
+		t.Fatalf("version/pipelineRev = (%d, %d), want (1, 2)", manifest.EinkOffloadV1.Version, manifest.EinkOffloadV1.PipelineRev)
+	}
 	if manifest.EinkOffloadV1.SettingKey != settingEinkServerOffloadEnabled {
 		t.Fatalf("settingKey = %q, want %q", manifest.EinkOffloadV1.SettingKey, settingEinkServerOffloadEnabled)
 	}
@@ -475,8 +480,8 @@ func TestEinkOffloadContractEndToEndHTTP(t *testing.T) {
 			t.Fatalf("parseEinkOffloadQuery(preset=%s): %v", presetName, err)
 		}
 		p := spec.params
-		if p.Crop != want.Crop || p.Descreen != want.Descreen || p.Kernel != want.Resample ||
-			p.USMAmount != want.USM || p.USMRadius != want.USMR || p.USMThreshold != want.USMT ||
+		if p.Crop != want.Crop || p.Descreen != want.Descreen || p.DescreenAdaptive != want.DescreenAdaptive ||
+			p.Kernel != want.Resample || p.USMAmount != want.USM || p.USMRadius != want.USMR || p.USMThreshold != want.USMT ||
 			p.AutoLevels != want.AutoLevels || p.Gray != want.Gray || p.Gamma != want.Gamma ||
 			p.Invert != want.Invert || p.AntiRainbow != want.AntiRainbow || p.Dither != want.Dither ||
 			p.Format != want.Fmt || p.Quality != want.Q {

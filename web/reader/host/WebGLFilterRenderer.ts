@@ -9,7 +9,11 @@
 // INVARIANT(§6.7, §6.10)
 
 import type { ReaderCustomFilterLike, ReaderMangaFilter } from './ReaderFilterTypes.ts';
-import { computeLevelCurveLUT, evaluateLevelChannel } from './ReaderFilterTypes.ts';
+import {
+    computeLevelCurveLUT,
+    evaluateLevelChannel,
+    resolveScaleAdaptiveSpatial,
+} from './ReaderFilterTypes.ts';
 
 export type FilterRendererKind = 'webgl2' | 'canvas2d';
 
@@ -197,9 +201,28 @@ float sampleKernel(float x, int mode) {
 }
 
 float kernelSupport(int mode) {
-    if (mode == 4) return 1.0;
+    if (mode == 4 || mode == 5) return 1.0;
     if (mode == 2 || mode == 3) return 2.0;
     return 3.0;
+}
+
+float evalAxisWeight(float center, float srcCoord, float scale, float ratio, int mode) {
+    if (mode == 5) {
+        // Area box-coverage integral matching spatial_filter_core.cpp & einkimg/filters.go.
+        float radius = (scale + 1.0) * 0.5;
+        float dist = abs(center - srcCoord);
+        return max(0.0, min(min(scale, 1.0), radius - dist));
+    }
+    return sampleKernel((center - srcCoord) / ratio, mode);
+}
+
+int computeAxisRadius(float scale, int mode) {
+    if (mode == 5) {
+        return int(clamp(ceil((scale + 1.0) * 0.5), 1.0, float(${MAX_TAPS - 1})));
+    }
+    float ratio = max(1.0, scale);
+    float radiusF = kernelSupport(mode) * ratio;
+    return int(min(float(${MAX_TAPS - 1}), floor(radiusF + 0.5)));
 }
 `;
 
@@ -238,15 +261,14 @@ void main() {
     float gx = uTargetOriginX + vUv.x * uOutW;
     float srcX = gx * uScaleX - uSrcOriginX;
     float ratio = max(1.0, uScaleX);
-    float radiusF = kernelSupport(uMode) * ratio;
-    int radius = int(min(float(${MAX_TAPS - 1}), floor(radiusF + 0.5)));
+    int radius = computeAxisRadius(uScaleX, uMode);
     float base = floor(srcX) + 0.5;
     vec4 acc = vec4(0.0);
     float weightSum = 0.0;
     for (int k = -${MAX_TAPS}; k <= ${MAX_TAPS}; ++k) {
         if (k < -radius || k > radius) continue;
         float center = base + float(k);
-        float weight = sampleKernel((center - srcX) / ratio, uMode);
+        float weight = evalAxisWeight(center, srcX, uScaleX, ratio, uMode);
         if (abs(weight) < 1.0e-7) continue;
         acc += samplePremultiplied(uSource, vec2(center / uSrcSize.x, vUv.y)) * weight;
         weightSum += weight;
@@ -276,15 +298,14 @@ void main() {
     float gy = uTargetOriginY + vUv.y * uOutH;
     float srcY = gy * uScaleY - uSrcOriginY;
     float ratio = max(1.0, uScaleY);
-    float radiusF = kernelSupport(uMode) * ratio;
-    int radius = int(min(float(${MAX_TAPS - 1}), floor(radiusF + 0.5)));
+    int radius = computeAxisRadius(uScaleY, uMode);
     float base = floor(srcY) + 0.5;
     vec4 acc = vec4(0.0);
     float weightSum = 0.0;
     for (int k = -${MAX_TAPS}; k <= ${MAX_TAPS}; ++k) {
         if (k < -radius || k > radius) continue;
         float center = base + float(k);
-        float weight = sampleKernel((center - srcY) / ratio, uMode);
+        float weight = evalAxisWeight(center, srcY, uScaleY, ratio, uMode);
         if (abs(weight) < 1.0e-7) continue;
         acc += samplePremultiplied(uSource, vec2(vUv.x, center / uSrcSize.y)) * weight;
         weightSum += weight;
@@ -643,12 +664,14 @@ class WebGLFilterRendererImpl {
         signal: AbortSignal,
     ): Promise<MangaFilterRenderResult> {
         throwIfAborted(signal);
+        const origSourceWidth = Math.max(1, request.sourceWidth);
+        const origSourceHeight = Math.max(1, request.sourceHeight);
         const targetWidth = Math.max(1, Math.round(request.targetWidth));
         const targetHeight = Math.max(1, Math.round(request.targetHeight));
         const prepared = this.prepareSource(
             request.source,
-            Math.max(1, request.sourceWidth),
-            Math.max(1, request.sourceHeight),
+            origSourceWidth,
+            origSourceHeight,
             targetWidth,
             targetHeight,
         );
@@ -659,6 +682,8 @@ class WebGLFilterRendererImpl {
                     prepared.source,
                     prepared.width,
                     prepared.height,
+                    origSourceWidth,
+                    origSourceHeight,
                     targetWidth,
                     targetHeight,
                     request.mangaFilter,
@@ -673,6 +698,8 @@ class WebGLFilterRendererImpl {
                     prepared.source,
                     prepared.width,
                     prepared.height,
+                    origSourceWidth,
+                    origSourceHeight,
                     targetWidth,
                     targetHeight,
                     request.mangaFilter,
@@ -1020,6 +1047,8 @@ class WebGLFilterRendererImpl {
         source: CanvasImageSource,
         sourceWidth: number,
         sourceHeight: number,
+        origSourceWidth: number,
+        origSourceHeight: number,
         targetWidth: number,
         targetHeight: number,
         mangaFilter: ReaderMangaFilter,
@@ -1032,6 +1061,8 @@ class WebGLFilterRendererImpl {
                 source,
                 sourceWidth,
                 sourceHeight,
+                origSourceWidth,
+                origSourceHeight,
                 targetWidth,
                 targetHeight,
                 mangaFilter,
@@ -1048,12 +1079,16 @@ class WebGLFilterRendererImpl {
             targetHeight,
             mangaFilter,
             maxTexture,
+            origSourceWidth,
+            origSourceHeight,
         );
         if (!tilePlan.fitsTileLimit) {
             return this.renderCanvas2D(
                 source,
                 sourceWidth,
                 sourceHeight,
+                origSourceWidth,
+                origSourceHeight,
                 targetWidth,
                 targetHeight,
                 mangaFilter,
@@ -1073,15 +1108,23 @@ class WebGLFilterRendererImpl {
             maxCoreWidth,
             maxCoreHeight,
         } = tilePlan;
-        const descreenEnabled = mangaFilter.antiMoire.enabled && mangaFilter.antiMoire.descreen > 0;
+        const spatial = resolveScaleAdaptiveSpatial(
+            origSourceWidth,
+            origSourceHeight,
+            targetWidth,
+            targetHeight,
+            mangaFilter.antiMoire,
+        );
+        const preFactor = Math.max(1, origSourceWidth / sourceWidth, origSourceHeight / sourceHeight);
+        const sigma = spatial.hasDescreen ? spatial.effSigma / preFactor : 0;
+        const descreenEnabled = mangaFilter.antiMoire.enabled && sigma >= 0.30;
         const sharpenEnabled =
             mangaFilter.antiMoire.enabled &&
             mangaFilter.antiMoire.sharpenEnabled &&
-            mangaFilter.antiMoire.sharpenAmount > 0;
+            spatial.effUSM > 0;
 
         const output = new Uint8ClampedArray(targetWidth * targetHeight * 4);
         const mode = interpolationMode(mangaFilter.antiMoire.interpolation);
-        const sigma = 0.3 + (mangaFilter.antiMoire.descreen / 100) * 2.4;
 
         const renderTile = (
             coreX0: number,
@@ -1210,7 +1253,7 @@ class WebGLFilterRendererImpl {
                     adoptTarget(
                         this.drawPass(gl, 'sharpen', liveTexture!, expandedWidth, expandedHeight, {
                             uSrcSize: [expandedWidth, expandedHeight],
-                            uAmount: mangaFilter.antiMoire.sharpenAmount,
+                            uAmount: spatial.effUSM,
                             uRadius: mangaFilter.antiMoire.sharpenRadius,
                             uThreshold: mangaFilter.antiMoire.sharpenThreshold,
                         }),
@@ -1292,6 +1335,8 @@ class WebGLFilterRendererImpl {
         source: CanvasImageSource,
         sourceWidth: number,
         sourceHeight: number,
+        origSourceWidth: number,
+        origSourceHeight: number,
         targetWidth: number,
         targetHeight: number,
         mangaFilter: ReaderMangaFilter,
@@ -1352,24 +1397,38 @@ class WebGLFilterRendererImpl {
 
             const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
             const antiMoire = mangaFilter.antiMoire;
-            if (antiMoire.enabled && antiMoire.descreen > 0) {
-                // Canvas2D fallback mirrors the GPU's separable Gaussian low-pass.
-                // Applying it after the final scale keeps the temporary buffers at
-                // the (already capped) target resolution.
+            const spatial = resolveScaleAdaptiveSpatial(
+                origSourceWidth,
+                origSourceHeight,
+                targetWidth,
+                targetHeight,
+                antiMoire,
+            );
+            const sigmaCanvas2D = resolveCanvas2DDescreenSigma(
+                origSourceWidth,
+                origSourceHeight,
+                targetWidth,
+                targetHeight,
+                antiMoire,
+            );
+            if (sigmaCanvas2D >= 0.25) {
+                // Canvas2D fallback runs after scaling to target dimensions, so its
+                // Gaussian radius MUST be projected into target space (`effSigma * r`)
+                // and skipped when `< 0.25` to avoid source-space over-blurring.
                 applyCpuDescreen(
                     imageData.data,
                     targetWidth,
                     targetHeight,
-                    0.3 + (antiMoire.descreen / 100) * 2.4,
+                    sigmaCanvas2D,
                     signal,
                 );
             }
-            if (antiMoire.enabled && antiMoire.sharpenEnabled) {
+            if (antiMoire.enabled && antiMoire.sharpenEnabled && spatial.effUSM > 0) {
                 applyCpuUnsharpMask(
                     imageData.data,
                     targetWidth,
                     targetHeight,
-                    antiMoire.sharpenAmount,
+                    spatial.effUSM,
                     antiMoire.sharpenRadius,
                     antiMoire.sharpenThreshold,
                     signal,
@@ -1431,6 +1490,31 @@ function axisFitsTileLimit(
     return true;
 }
 
+/**
+ * Projects source-space `effSigma` into the target canvas coordinate space for
+ * the Canvas2D post-scale descreen fallback (`effSigma * r`), skipping blur
+ * whenever the target-space standard deviation is `< 0.25` px.
+ */
+export function resolveCanvas2DDescreenSigma(
+    sourceWidth: number,
+    sourceHeight: number,
+    targetWidth: number,
+    targetHeight: number,
+    antiMoire: ReaderMangaFilter['antiMoire'],
+): number {
+    if (!antiMoire.enabled) return 0;
+    const spatial = resolveScaleAdaptiveSpatial(
+        sourceWidth,
+        sourceHeight,
+        targetWidth,
+        targetHeight,
+        antiMoire,
+    );
+    if (!spatial.hasDescreen) return 0;
+    const targetSigma = spatial.effSigma * spatial.scaleRatio;
+    return targetSigma >= 0.25 ? targetSigma : 0;
+}
+
 export function computeWebGLTilePlan(
     sourceWidth: number,
     sourceHeight: number,
@@ -1438,6 +1522,8 @@ export function computeWebGLTilePlan(
     targetHeight: number,
     mangaFilter: ReaderMangaFilter,
     maxTextureSize: number = TILE_TEXTURE_CAP,
+    origSourceWidth: number = sourceWidth,
+    origSourceHeight: number = sourceHeight,
 ): WebGLTilePlan {
     const tileLimit = Math.max(
         256,
@@ -1446,11 +1532,22 @@ export function computeWebGLTilePlan(
     const needsResample = targetWidth !== sourceWidth || targetHeight !== sourceHeight;
     const scaleX = needsResample ? sourceWidth / targetWidth : 1;
     const scaleY = needsResample ? sourceHeight / targetHeight : 1;
-    const descreenEnabled = mangaFilter.antiMoire.enabled && mangaFilter.antiMoire.descreen > 0;
+    const spatial = resolveScaleAdaptiveSpatial(
+        origSourceWidth,
+        origSourceHeight,
+        targetWidth,
+        targetHeight,
+        mangaFilter.antiMoire,
+    );
+    const preFactor = Math.max(1, origSourceWidth / sourceWidth, origSourceHeight / sourceHeight);
+    const descreenEnabled =
+        mangaFilter.antiMoire.enabled &&
+        spatial.hasDescreen &&
+        spatial.effSigma / preFactor >= 0.30;
     const sharpenEnabled =
         mangaFilter.antiMoire.enabled &&
         mangaFilter.antiMoire.sharpenEnabled &&
-        mangaFilter.antiMoire.sharpenAmount > 0;
+        spatial.effUSM > 0;
     const supportX = needsResample ? KERNEL_SUPPORT_MAX * Math.max(1, scaleX) : 0;
     const supportY = needsResample ? KERNEL_SUPPORT_MAX * Math.max(1, scaleY) : 0;
     const padSourceX = needsResample ? Math.ceil(supportX) + TILE_OVERLAP : 0;
@@ -1543,6 +1640,8 @@ function interpolationMode(mode: string): number {
             return 3;
         case 'bilinear':
             return 4;
+        case 'area':
+            return 5;
         default:
             return 0;
     }
@@ -1610,7 +1709,7 @@ function applyCpuDescreen(
     sigma: number,
     signal: AbortSignal,
 ): void {
-    if (width <= 0 || height <= 0) return;
+    if (width <= 0 || height <= 0 || !(sigma >= 0.25)) return;
     const radius = Math.min(10, Math.max(1, Math.ceil(Math.max(0.3, sigma) * 2.5)));
     const kernel: number[] = [];
     let kernelSum = 0;

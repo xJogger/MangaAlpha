@@ -50,6 +50,8 @@ internal data class ReaderAntiMoireFilter(
     val sharpenRadius: Float = 1.2f,
     /** USM edge-protection threshold, 0..20 (8-bit BT.709 luma delta). */
     val sharpenThreshold: Int = 4,
+    /** Gate descreen/USM by downscale ratio r = min(dstW/srcW, dstH/srcH) to protect near-1:1 pages. */
+    val scaleAdaptive: Boolean = true,
 ) {
     fun sanitize(): ReaderAntiMoireFilter = ReaderAntiMoireFilter(
         enabled = enabled,
@@ -66,13 +68,15 @@ internal data class ReaderAntiMoireFilter(
             decimals = 2,
         ),
         sharpenThreshold = sharpenThreshold.coerceIn(MIN_SHARPEN_THRESHOLD, MAX_SHARPEN_THRESHOLD),
+        scaleAdaptive = scaleAdaptive,
     )
 
     fun signature(): String {
         val s = sanitize()
         if (!s.enabled) return "none"
+        val fixedSuffix = if (!s.scaleAdaptive && s.descreen > 0) ":fixed" else ""
         return "am:${s.interpolation.wireValue}:${s.descreen}:${if (s.dotKeep) 1 else 0}:" +
-            "${if (s.sharpenEnabled) 1 else 0}:${s.sharpenAmount}:${formatJsDecimal(s.sharpenRadius)}:${s.sharpenThreshold}"
+            "${if (s.sharpenEnabled) 1 else 0}:${s.sharpenAmount}:${formatJsDecimal(s.sharpenRadius)}:${s.sharpenThreshold}$fixedSuffix"
     }
 
     fun toJson(): JSONObject {
@@ -86,6 +90,7 @@ internal data class ReaderAntiMoireFilter(
             .put("sharpenAmount", s.sharpenAmount)
             .put("sharpenRadius", roundedDouble(s.sharpenRadius, 2))
             .put("sharpenThreshold", s.sharpenThreshold)
+            .put("scaleAdaptive", s.scaleAdaptive)
     }
 
     companion object {
@@ -131,6 +136,7 @@ internal data class ReaderAntiMoireFilter(
                     MAX_SHARPEN_THRESHOLD,
                     DEFAULT.sharpenThreshold,
                 ),
+                scaleAdaptive = parseBool(obj.opt("scaleAdaptive"), DEFAULT.scaleAdaptive),
             ).sanitize()
         }
     }
@@ -150,6 +156,7 @@ internal data class SpatialFilterSpec(
     val sharpenAmount: Int = 45,
     val sharpenRadius: Float = 1.2f,
     val sharpenThreshold: Int = 4,
+    val scaleAdaptive: Boolean = true,
 ) {
     val isActive: Boolean get() = enabled
 
@@ -164,6 +171,7 @@ internal data class SpatialFilterSpec(
         sharpenAmount = sharpenAmount,
         sharpenRadius = sharpenRadius,
         sharpenThreshold = sharpenThreshold,
+        scaleAdaptive = scaleAdaptive,
     )
 
     companion object {
@@ -183,12 +191,83 @@ internal data class SpatialFilterSpec(
                     sharpenAmount = s.sharpenAmount,
                     sharpenRadius = s.sharpenRadius,
                     sharpenThreshold = s.sharpenThreshold,
+                    scaleAdaptive = s.scaleAdaptive,
                 )
             }
         }
 
         fun from(filter: ReaderMangaFilter): SpatialFilterSpec = from(filter.antiMoire)
     }
+}
+
+/**
+ * Shared scale-adaptive anti-moire calculation matching C++ `resolveScaleAdaptiveSpatial`
+ * (`spatial_filter_core.cpp`), Web `ReaderFilterTypes.ts`, and Go `internal/einkimg`.
+ */
+internal data class ScaleAdaptiveSpatialResult(
+    val scaleRatio: Double,
+    val alpha: Double,
+    val effSigma: Double,
+    val hasDescreen: Boolean,
+    val effUsmAmount: Int,
+    val hasUsm: Boolean,
+)
+
+internal fun resolveScaleAdaptiveSpatial(
+    srcW: Int,
+    subH: Double,
+    dstW: Int,
+    dstH: Int,
+    spatialSpec: SpatialFilterSpec,
+    overrideScaleRatio: Double = 0.0,
+): ScaleAdaptiveSpatialResult {
+    val descreen = spatialSpec.descreen.coerceIn(ReaderAntiMoireFilter.MIN_DESCREEN, ReaderAntiMoireFilter.MAX_DESCREEN)
+    val sharpenAmount = spatialSpec.sharpenAmount.coerceIn(
+        ReaderAntiMoireFilter.MIN_SHARPEN_AMOUNT,
+        ReaderAntiMoireFilter.MAX_SHARPEN_AMOUNT,
+    )
+    val r = if (overrideScaleRatio.isFinite() && overrideScaleRatio > 0.0) {
+        overrideScaleRatio
+    } else {
+        val rx = if (srcW > 0 && dstW > 0) dstW.toDouble() / srcW.toDouble() else 1.0
+        val ry = if (subH > 0.0 && dstH > 0) dstH.toDouble() / subH else 1.0
+        min(rx, ry)
+    }
+
+    if (!spatialSpec.scaleAdaptive) {
+        val hasDescreen = descreen > 0
+        val effSigma = if (hasDescreen) max(0.3, 0.3 + (descreen / 100.0) * 2.4) else 0.0
+        val hasUsm = spatialSpec.sharpenEnabled && sharpenAmount > 0
+        val effUsm = if (hasUsm) sharpenAmount else 0
+        return ScaleAdaptiveSpatialResult(r, 1.0, effSigma, hasDescreen, effUsm, hasUsm)
+    }
+
+    val alpha = when {
+        r >= 0.85 -> 0.0
+        r <= 0.55 -> 1.0
+        else -> (0.85 - r) / 0.30
+    }
+    var effSigma = 0.0
+    var hasDescreen = false
+    if (descreen > 0 && alpha > 0.0) {
+        val sigmaBase = 0.3 + (descreen / 100.0) * 2.4
+        val sigmaDstCap = 0.42 * (sigmaBase / 0.90)
+        val cand = min(sigmaBase, (sigmaDstCap * alpha) / max(r, 1e-4))
+        if (cand >= 0.30) {
+            effSigma = cand
+            hasDescreen = true
+        }
+    }
+    var effUsm = 0
+    var hasUsm = false
+    if (spatialSpec.sharpenEnabled && sharpenAmount > 0 && alpha > 0.0) {
+        val rounded = kotlin.math.floor(sharpenAmount.toDouble() * alpha + 0.5).toInt()
+        if (rounded > 0) {
+            effUsm = rounded
+            hasUsm = true
+        }
+    }
+    return ScaleAdaptiveSpatialResult(r, alpha, effSigma, hasDescreen, effUsm, hasUsm)
 }
 
 internal data class ReaderLevelFilter(
@@ -676,6 +755,7 @@ internal enum class MangaFilterPresetId(
                 sharpenAmount = 35,
                 sharpenRadius = 1.4f,
                 sharpenThreshold = 6,
+                scaleAdaptive = false,
             ),
             level = ReaderLevelFilter(
                 enabled = true,

@@ -1,9 +1,15 @@
 #pragma once
 
+// INVARIANT(§6.10, §6.11)
 // Zero-STL JNI helpers shared across MangaAlpha native C++17 modules (APP_STL := none).
 // Provides RAII AndroidBitmap RGBA_8888 premultiplied locking and lock-free epoch
 // cancellation over a direct ByteBuffer, compatible with both `manga_filter::CancelCheckFn`
 // and `BubbleCancelFn`.
+// Contract:
+// - `LockedBitmap` rejects unpremultiplied or overflowing strides and guarantees RAII unlock.
+// - Callers holding a `LockedBitmap` across JNI must invoke `unlock()` before blocking on
+//   global native mutexes (e.g. `gMicroUNetMutex`) to avoid stalling UI/GC threads.
+// - `EpochCancelToken` validates buffer bounds and 4-byte alignment before atomic relaxed reads.
 
 #include <android/bitmap.h>
 #include <jni.h>

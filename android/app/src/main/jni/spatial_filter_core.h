@@ -1,5 +1,6 @@
 #pragma once
 
+// INVARIANT(§6.10)
 // Zero-STL 3-pass streaming spatial anti-moire filter pipeline:
 //   Pass 1: Premultiplied 1D separable Gaussian low-pass descreen (sliding ring buffer)
 //   Pass 2: Separable 6-kernel resampling with subrect [top, bottom] & dotKeep support
@@ -45,10 +46,33 @@ struct SpatialFilterParams {
     float sharpenAmount = 0.0f;    // 0..200 (%)
     float sharpenRadius = 1.2f;    // 0.3..3.0 px
     float sharpenThreshold = 4.0f; // 0..20 (8-bit BT.709 luma delta)
+
+    // Scale-adaptive anti-moire gating (default false preserves legacy fixed-strength callers/fixtures).
+    bool scaleAdaptive = false;
+    // Optional explicit scale ratio r = dst/src (> 0) used by webtoon strip tiling so all strips
+    // share the full-page horizontal scale ratio and keep seamless boundaries.
+    double overrideScaleRatio = 0.0;
+};
+
+struct ScaleAdaptiveSpatialResult {
+    double scaleRatio = 1.0;
+    double alpha = 1.0;
+    double effSigma = 0.0;
+    bool hasDescreen = false;
+    float effUsmAmount = 0.0f;
+    bool hasUsm = false;
 };
 
 // Clamps spatial parameters to valid bounds matching ReaderFilterTypes.ts.
 SpatialFilterParams sanitizeSpatialFilterParams(const SpatialFilterParams& params) noexcept;
+
+// Resolves effective descreen sigma and USM amount for the given source/target geometry.
+ScaleAdaptiveSpatialResult resolveScaleAdaptiveSpatial(
+    int32_t srcW,
+    double subH,
+    int32_t dstW,
+    int32_t dstH,
+    const SpatialFilterParams& params) noexcept;
 
 // Evaluates the 1D resampling kernel weight for normalized distance x.
 double evaluateResizeKernel(double x, ResizeKernel kernel) noexcept;

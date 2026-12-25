@@ -9,4 +9,11 @@
         <item name="android:navigationBarColor">#FFF4F6FA</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
+    <style name="EinkShelfTheme" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:statusBarColor">@android:color/white</item>
+        <item name="android:navigationBarColor">@android:color/white</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
 </resources>

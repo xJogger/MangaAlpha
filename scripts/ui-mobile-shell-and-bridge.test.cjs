@@ -2110,7 +2110,7 @@ test('v3.6.0 Review-1 P2-2: detail silent refresh rejects out-of-order stale res
 test('account groups registered devices, browser sessions and API clients with row-specific actions', async () => {
   const { doc, makeContainer } = createFakeDOM();
   const card = makeContainer('devices');
-  card.innerHTML = '<button id="acc-eink-toggle"></button><a id="acc-eink-open"></a><div id="acc-devices"></div>';
+  card.innerHTML = '<div id="acc-devices"></div>';
   const panel = doc.getElementById('acc-devices');
   const calls = [];
   const counts = [];

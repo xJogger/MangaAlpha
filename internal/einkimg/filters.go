@@ -74,19 +74,83 @@ func selectPreDownsampleFactor(srcW, srcH, dstW, dstH int) int {
 	}
 	scaleX := float64(dstW) / float64(srcW)
 	scaleY := float64(dstH) / float64(srcH)
-	if scaleX < 0.25 && scaleY < 0.25 && srcW >= 4 && srcH >= 4 {
+	if scaleX < 0.065 && scaleY < 0.065 && srcW >= 4 && srcH >= 4 {
 		return 4
 	}
-	if scaleX < 0.5 && scaleY < 0.5 && srcW >= 2 && srcH >= 2 {
+	if scaleX < 0.13 && scaleY < 0.13 && srcW >= 2 && srcH >= 2 {
 		return 2
 	}
 	return 1
 }
 
-// computeDescreenKernel builds a normalized 1D Gaussian kernel matching spatial_filter_core.h:
-// sigma = max(0.3, 0.3 + (descreen/100)*2.4), radius = clamp(ceil(sigma*2.5), 1, 10).
-func computeDescreenKernel(descreen int) (radius int, weights [maxDescreenWindow]float32) {
-	sigma := math.Max(0.3, 0.3+(float64(descreen)/100.0)*2.4)
+// ResolveScaleAdaptiveSpatial computes the unified cross-platform effective source-space
+// descreen Gaussian sigma and target-space USM amount from the dominant downscale ratio
+// r = min(dstW/srcW, dstH/srcH). When adaptive is true, near-1:1 / upscaled views (r >= 0.85)
+// completely bypass descreen and USM; downscales in (0.55, 0.85) ramp smoothly; heavy downscales
+// (r <= 0.55) cap projected target-space blur at sigmaDstCap = 0.42 * (sigmaBase / 0.90).
+func ResolveScaleAdaptiveSpatial(srcW, srcH, dstW, dstH, descreen, usmAmount int, adaptive bool) (effSigma float64, hasDescreen bool, effUSM int) {
+	descreen = clampInt(descreen, 0, MaxDescreen)
+	usmAmount = clampInt(usmAmount, 0, MaxUSMAmount)
+
+	if !adaptive {
+		if descreen > 0 {
+			effSigma = math.Max(0.3, 0.3+(float64(descreen)/100.0)*2.4)
+			hasDescreen = true
+		}
+		return effSigma, hasDescreen, usmAmount
+	}
+
+	r := 1.0
+	if srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0 {
+		r = math.Min(float64(dstW)/float64(srcW), float64(dstH)/float64(srcH))
+	}
+	var alpha float64
+	switch {
+	case r >= 0.85:
+		return 0, false, 0
+	case r <= 0.55:
+		alpha = 1.0
+	default:
+		alpha = (0.85 - r) / 0.30
+	}
+
+	effUSM = int(math.Round(float64(usmAmount) * alpha))
+	if descreen > 0 {
+		sigmaBase := 0.3 + (float64(descreen)/100.0)*2.4
+		sigmaDstCap := 0.42 * (sigmaBase / 0.90)
+		sigmaDstTarget := sigmaDstCap * alpha
+		effSigma = math.Min(sigmaBase, sigmaDstTarget/math.Max(r, 1e-4))
+		if effSigma < 0.30 {
+			effSigma = 0
+			hasDescreen = false
+		} else {
+			hasDescreen = true
+		}
+	}
+	return effSigma, hasDescreen, effUSM
+}
+
+// resolvePreSpaceDescreenSigma scales source-space descreen sigma into the pre-downsampled
+// coordinate grid whenever preFactor > 1 so box pre-downsampling never amplifies blur radius.
+func resolvePreSpaceDescreenSigma(srcSigma float64, hasDescreen bool, preFactor int) (float64, bool) {
+	if !hasDescreen || !(srcSigma > 0) {
+		return 0, false
+	}
+	if preFactor > 1 {
+		srcSigma /= float64(preFactor)
+	}
+	if srcSigma <= 0 {
+		return 0, false
+	}
+	return srcSigma, true
+}
+
+// computeDescreenKernelFromSigma builds a normalized 1D Gaussian kernel for an explicit sigma.
+func computeDescreenKernelFromSigma(sigma float64) (radius int, weights [maxDescreenWindow]float32) {
+	if !(sigma > 0) {
+		weights[0] = 1.0
+		return 0, weights
+	}
 	radius = clampInt(int(math.Ceil(sigma*2.5)), 1, maxDescreenRadius)
 	invTwoSigma2 := 1.0 / (2.0 * sigma * sigma)
 	var tmp [maxDescreenWindow]float64
@@ -104,6 +168,13 @@ func computeDescreenKernel(descreen int) (radius int, weights [maxDescreenWindow
 		weights[i] = float32(tmp[i] * invSum)
 	}
 	return radius, weights
+}
+
+// computeDescreenKernel builds a normalized 1D Gaussian kernel matching spatial_filter_core.h:
+// sigma = max(0.3, 0.3 + (descreen/100)*2.4), radius = clamp(ceil(sigma*2.5), 1, 10).
+func computeDescreenKernel(descreen int) (radius int, weights [maxDescreenWindow]float32) {
+	sigma := math.Max(0.3, 0.3+(float64(descreen)/100.0)*2.4)
+	return computeDescreenKernelFromSigma(sigma)
 }
 
 // computeUSMKernel builds a normalized 1D Gaussian kernel matching spatial_filter_core.cpp:
@@ -129,11 +200,15 @@ func computeUSMKernel(usmRadius float64) (radius int, weights [maxUSMWindow]floa
 	return radius, weights
 }
 
+func poly3(x, c0, c1, c2, c3 float64) float64 {
+	return c0 + x*(c1+x*(c2+x*c3))
+}
+
 func resizeKernelSupport(kernel string) float64 {
 	switch kernel {
-	case KernelLanczos3:
+	case KernelLanczos3, KernelSpline36:
 		return 3.0
-	case KernelArea:
+	case KernelBilinear, KernelArea:
 		return 1.0
 	default: // KernelCatmullRom, KernelMitchell
 		return 2.0
@@ -152,12 +227,28 @@ func evaluateResizeKernel(x float64, kernel string) float64 {
 		}
 		a := math.Pi * ax
 		return (math.Sin(a) / a) * (math.Sin(a/3.0) / (a / 3.0))
+	case KernelSpline36:
+		if ax < 1.0 {
+			return poly3(ax, 1.0, -3.0/209.0, -453.0/209.0, 13.0/11.0)
+		}
+		if ax < 2.0 {
+			return poly3(ax-1.0, 0.0, -156.0/209.0, 270.0/209.0, -6.0/11.0)
+		}
+		if ax < 3.0 {
+			return poly3(ax-2.0, 0.0, 26.0/209.0, -45.0/209.0, 1.0/11.0)
+		}
+		return 0
 	case KernelMitchell:
 		if ax < 1.0 {
 			return (7.0*ax*ax*ax - 12.0*ax*ax + 16.0/3.0) / 6.0
 		}
 		if ax < 2.0 {
 			return ((-7.0/3.0)*ax*ax*ax + 12.0*ax*ax - 20.0*ax + 32.0/3.0) / 6.0
+		}
+		return 0
+	case KernelBilinear:
+		if ax < 1.0 {
+			return 1.0 - ax
 		}
 		return 0
 	case KernelArea:
@@ -254,14 +345,14 @@ func computeTileScratchBytes(tileDstW, preW, channels int, p *streamPlan) (bytes
 	return total, maxSrcBandW, maxRawBandW
 }
 
-func buildStreamPlan(preW, preH, dstW, dstH, channels, descreen int, kernel string) streamPlan {
+func buildStreamPlanForSigma(preW, preH, dstW, dstH, channels int, hasDescreen bool, descreenSigma float64, kernel string) streamPlan {
 	p := streamPlan{
 		preW:        preW,
 		preH:        preH,
 		dstW:        dstW,
 		dstH:        dstH,
 		channels:    channels,
-		hasDescreen: descreen > 0,
+		hasDescreen: hasDescreen && descreenSigma > 0,
 		identityX:   preW == dstW,
 		identityY:   preH == dstH,
 		scaleX:      float64(preW) / float64(dstW),
@@ -269,8 +360,7 @@ func buildStreamPlan(preW, preH, dstW, dstH, channels, descreen int, kernel stri
 		kernel:      kernel,
 	}
 	if p.hasDescreen {
-		sigma := math.Max(0.3, 0.3+(float64(descreen)/100.0)*2.4)
-		p.dRadius = clampInt(int(math.Ceil(sigma*2.5)), 1, maxDescreenRadius)
+		p.dRadius = clampInt(int(math.Ceil(descreenSigma*2.5)), 1, maxDescreenRadius)
 		p.dWindow = p.dRadius*2 + 1
 	}
 	if !p.identityX {
@@ -308,6 +398,15 @@ func buildStreamPlan(preW, preH, dstW, dstH, channels, descreen int, kernel stri
 	return p
 }
 
+func buildStreamPlan(preW, preH, dstW, dstH, channels, descreen int, kernel string) streamPlan {
+	hasDescreen := descreen > 0
+	sigma := 0.0
+	if hasDescreen {
+		sigma = math.Max(0.3, 0.3+(float64(descreen)/100.0)*2.4)
+	}
+	return buildStreamPlanForSigma(preW, preH, dstW, dstH, channels, hasDescreen, sigma, kernel)
+}
+
 // EstimatePass12ScratchBytes reports the exact streaming scratch heap bytes used
 // by Pass 1 (descreen) + Pass 2 (resampling) for given dimensions and filter settings.
 func EstimatePass12ScratchBytes(preW, preH, dstW, dstH, channels, descreen int, kernel string) int {
@@ -318,20 +417,21 @@ func EstimatePass12ScratchBytes(preW, preH, dstW, dstH, channels, descreen int, 
 }
 
 // runDescreenAndResample executes Pass 1 (optional 1D Gaussian descreen via 2R+1 ring buffer)
-// and Pass 2 (separable 4-kernel resampling via 2R+1 ring buffer) with < 1 MiB scratch.
+// and Pass 2 (separable 6-kernel resampling via 2R+1 ring buffer) with < 1 MiB scratch.
 func runDescreenAndResample(
 	ctx context.Context,
 	view *orientedView,
 	dstW, dstH int,
 	gray bool,
-	descreen int,
+	hasDescreen bool,
+	descreenSigma float64,
 	kernel string,
 ) (image.Image, error) {
 	channels := 3
 	if gray {
 		channels = 1
 	}
-	plan := buildStreamPlan(view.preW, view.preH, dstW, dstH, channels, descreen, kernel)
+	plan := buildStreamPlanForSigma(view.preW, view.preH, dstW, dstH, channels, hasDescreen, descreenSigma, kernel)
 
 	var grayDst *image.Gray
 	var rgbaDst *image.RGBA
@@ -374,7 +474,7 @@ func runDescreenAndResample(
 
 	var dKernel [maxDescreenWindow]float32
 	if plan.hasDescreen {
-		_, dKernel = computeDescreenKernel(descreen)
+		_, dKernel = computeDescreenKernelFromSigma(descreenSigma)
 	}
 
 	// Allocate streaming ring buffers once for the planned tile width (< 1 MiB).
@@ -1257,6 +1357,11 @@ func applyDitherFloyd16(ctx context.Context, img *image.Gray) error {
 		clear(nextErr)
 		off := img.PixOffset(b.Min.X, b.Min.Y+y)
 		for x := 0; x < w; x++ {
+			orig := img.Pix[off+x]
+			// Keep pure white (255) and pure black (0) paper/ink backgrounds spotless.
+			if orig == 0 || orig == 255 {
+				continue
+			}
 			// Round fixed-point (x16) accumulated error to nearest integer.
 			e := curErr[x+1]
 			var adj int32
@@ -1265,7 +1370,7 @@ func applyDitherFloyd16(ctx context.Context, img *image.Gray) error {
 			} else {
 				adj = -((-e + 8) >> 4)
 			}
-			val := clampInt(int(img.Pix[off+x])+int(adj), 0, 255)
+			val := clampInt(int(orig)+int(adj), 0, 255)
 			q := (val + 8) / 17
 			out := q * 17
 			img.Pix[off+x] = uint8(out)
@@ -1279,6 +1384,59 @@ func applyDitherFloyd16(ctx context.Context, img *image.Gray) error {
 			}
 		}
 		curErr, nextErr = nextErr, curErr
+	}
+	return nil
+}
+
+// applyDitherAtkinson16 quantizes *image.Gray to the 16-level e-ink palette {0,17,...,255}
+// using Bill Atkinson error diffusion (6/8 total error diffused across 6 neighbors via 3
+// lightweight rolling integer rows, < 40 KiB scratch at max edge) while keeping pure 0/255
+// paper and solid ink regions spotless.
+func applyDitherAtkinson16(ctx context.Context, img *image.Gray) error {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	curErr := make([]int32, w+4)
+	nextErr1 := make([]int32, w+4)
+	nextErr2 := make([]int32, w+4)
+
+	for y := 0; y < h; y++ {
+		if err := checkRowCtx(ctx, y); err != nil {
+			return err
+		}
+		clear(nextErr2)
+		off := img.PixOffset(b.Min.X, b.Min.Y+y)
+		for x := 0; x < w; x++ {
+			orig := img.Pix[off+x]
+			if orig == 0 || orig == 255 {
+				continue
+			}
+			// Accumulated error is stored in 1/8 fixed-point units; round symmetrically with >> 3.
+			e := curErr[x+2]
+			var adj int32
+			if e >= 0 {
+				adj = (e + 4) >> 3
+			} else {
+				adj = -((-e + 4) >> 3)
+			}
+			val := clampInt(int(orig)+int(adj), 0, 255)
+			q := (val + 8) / 17
+			out := q * 17
+			img.Pix[off+x] = uint8(out)
+
+			quantErr := int32(val - out)
+			if quantErr != 0 {
+				curErr[x+3] += quantErr   // (x+1, y)
+				curErr[x+4] += quantErr   // (x+2, y)
+				nextErr1[x+1] += quantErr // (x-1, y+1)
+				nextErr1[x+2] += quantErr // (x,   y+1)
+				nextErr1[x+3] += quantErr // (x+1, y+1)
+				nextErr2[x+2] += quantErr // (x,   y+2)
+			}
+		}
+		curErr, nextErr1, nextErr2 = nextErr1, nextErr2, curErr
 	}
 	return nil
 }

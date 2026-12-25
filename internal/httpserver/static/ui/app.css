@@ -4982,7 +4982,6 @@ table.data-table .btn {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
 }
 
-[id="acc-eink-toggle"][hidden],
 [id="acc-low-bandwidth-reset"][hidden] {
   display: none;
 }

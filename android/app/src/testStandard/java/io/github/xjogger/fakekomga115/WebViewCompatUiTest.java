@@ -82,7 +82,7 @@ public class WebViewCompatUiTest {
 
             TextView msg = findVisibleTextContaining(content, "Chromium v74");
             assertNotNull("Expected legacy WebView guidance naming Chromium v74", msg);
-            Button einkBtn = findVisibleButton(content, "切换电纸书极简书架（兼容旧机型）");
+            Button einkBtn = findVisibleButton(content, "切换电纸书原生纯黑白书架（零 WebView 兼容）");
             Button browserBtn = findVisibleButton(content, "用系统浏览器打开");
             Button continueBtn = findVisibleButton(content, "仍尝试继续打开");
             assertNotNull(einkBtn);
@@ -112,13 +112,16 @@ public class WebViewCompatUiTest {
             shadowOf(Looper.getMainLooper()).idle();
             View content = activity.findViewById(android.R.id.content);
 
-            Button einkBtn = findVisibleButton(content, "切换电纸书极简书架（兼容旧机型）");
+            Button einkBtn = findVisibleButton(content, "切换电纸书原生纯黑白书架（零 WebView 兼容）");
             assertNotNull(einkBtn);
             einkBtn.performClick();
             shadowOf(Looper.getMainLooper()).idle();
 
             assertTrue(prefs.isEinkMode());
-            assertEquals(SERVER + "/eink", shadowOf(shelf(activity)).getLastLoadedUrl());
+            Intent launched = shadowOf(activity).getNextStartedActivity();
+            assertNotNull(launched);
+            assertEquals(EinkBookshelfActivity.class.getName(), launched.getComponent().getClassName());
+            assertTrue(activity.isFinishing());
         }
     }
 
@@ -131,13 +134,13 @@ public class WebViewCompatUiTest {
         try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity = controller.get();
             shadowOf(Looper.getMainLooper()).idle();
-            assertNull(findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书极简书架（兼容旧机型）"));
+            assertNull(findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
             assertEquals(SERVER + "/?standard=1", shadowOf(shelf(activity)).getLastLoadedUrl());
         }
     }
 
     @Test
-    public void einkModeNeverBlockedByLegacySpaMinimumAndSkipsReaderReturnInjection() {
+    public void einkModeNeverBlockedByLegacySpaMinimumAndLaunchesNativeBookshelfDirectly() {
         configureWebView("com.google.android.webview", "74.0.3729.185",
                 "Mozilla/5.0 (Linux; Android 9; wv) AppleWebKit/537.36 Chrome/74.0.3729.185 Mobile Safari/537.36");
         AppBootstrapPrefs prefs = new AppBootstrapPrefs(RuntimeEnvironment.getApplication());
@@ -146,23 +149,11 @@ public class WebViewCompatUiTest {
         try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity activity = controller.get();
             shadowOf(Looper.getMainLooper()).idle();
-            WebView view = shelf(activity);
-            String einkUrl = SERVER + "/eink";
-            assertEquals(einkUrl, shadowOf(view).getLastLoadedUrl());
-
-            ShadowConfigurableWebView.evaluatedScripts.clear();
-            view.getWebViewClient().onPageStarted(view, einkUrl, null);
-            view.getWebViewClient().onPageFinished(view, einkUrl);
-            shadowOf(Looper.getMainLooper()).idle();
-
-            boolean injectedBridge = false;
-            boolean injectedReaderReturn = false;
-            for (String script : ShadowConfigurableWebView.evaluatedScripts) {
-                if (script != null && script.contains("__mangaAlphaReaderBridge")) injectedBridge = true;
-                if (script != null && script.contains("__mangaAlphaReaderReturn")) injectedReaderReturn = true;
-            }
-            assertTrue("SPA bridge should still run for native reader interception", injectedBridge);
-            assertFalse("/eink must skip reader-return.js injection", injectedReaderReturn);
+            Intent launched = shadowOf(activity).getNextStartedActivity();
+            assertNotNull("einkMode must launch native EinkBookshelfActivity even on Chromium 74", launched);
+            assertEquals(EinkBookshelfActivity.class.getName(), launched.getComponent().getClassName());
+            assertTrue(activity.isFinishing());
+            assertEquals(0, MainActivityEinkTest.ShadowServiceWorkerController.attempts);
         }
     }
 
@@ -191,13 +182,16 @@ public class WebViewCompatUiTest {
 
             View content = activity.findViewById(android.R.id.content);
             assertNotNull(findVisibleTextContaining(content, "SyntaxError"));
-            Button einkBtn = findVisibleButton(content, "切换电纸书极简书架（兼容旧机型）");
+            Button einkBtn = findVisibleButton(content, "切换电纸书原生纯黑白书架（零 WebView 兼容）");
             assertNotNull(einkBtn);
 
             einkBtn.performClick();
             shadowOf(Looper.getMainLooper()).idle();
             assertTrue(prefs.isEinkMode());
-            assertEquals(SERVER + "/eink", shadowOf(shelf(activity)).getLastLoadedUrl());
+            Intent launched = shadowOf(activity).getNextStartedActivity();
+            assertNotNull(launched);
+            assertEquals(EinkBookshelfActivity.class.getName(), launched.getComponent().getClassName());
+            assertTrue(activity.isFinishing());
         }
     }
 
@@ -218,7 +212,7 @@ public class WebViewCompatUiTest {
             view.getWebViewClient().onPageStarted(view, pageUrl, null);
             view.getWebViewClient().onPageFinished(view, pageUrl);
             shadowOf(Looper.getMainLooper()).idle();
-            assertNull(findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书极简书架（兼容旧机型）"));
+            assertNull(findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
 
             // Page-level SyntaxError + #app unmounted on onPageFinished must show friendly fallback.
             view.getWebViewClient().onPageStarted(view, pageUrl, null);
@@ -232,7 +226,7 @@ public class WebViewCompatUiTest {
 
             View content = activity.findViewById(android.R.id.content);
             assertNotNull(findVisibleTextContaining(content, "SyntaxError"));
-            assertNotNull(findVisibleButton(content, "切换电纸书极简书架（兼容旧机型）"));
+            assertNotNull(findVisibleButton(content, "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
         }
     }
 
@@ -260,7 +254,7 @@ public class WebViewCompatUiTest {
                     ConsoleMessage.MessageLevel.ERROR));
             shadowOf(Looper.getMainLooper()).idle();
             assertNull("Chromium >= 80 must not pop legacy overlay immediately on /ui/app.js SyntaxError",
-                    findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书极简书架（兼容旧机型）"));
+                    findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
 
             view.getWebViewClient().onPageCommitVisible(view, pageUrl);
             view.getWebViewClient().onPageFinished(view, pageUrl);
@@ -269,7 +263,7 @@ public class WebViewCompatUiTest {
                     ShadowConfigurableWebView.evaluatedScripts.stream()
                             .anyMatch(s -> s != null && s.contains("document.getElementById('app')")));
             assertNull("Mounted SPA must not show legacy WebView overlay after runtime SyntaxError",
-                    findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书极简书架（兼容旧机型）"));
+                    findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
 
             // 2. Post-load runtime SyntaxError from /ui/app.js while SPA is mounted also stays silent.
             ShadowConfigurableWebView.evaluatedScripts.clear();
@@ -283,7 +277,7 @@ public class WebViewCompatUiTest {
                     ShadowConfigurableWebView.evaluatedScripts.stream()
                             .anyMatch(s -> s != null && s.contains("document.getElementById('app')")));
             assertNull("Mounted SPA must stay visible after post-load runtime SyntaxError",
-                    findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书极简书架（兼容旧机型）"));
+                    findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
 
             // 3. If #app truly failed to mount after /ui/app.js SyntaxError, guidance is shown.
             ShadowConfigurableWebView.nextAppMountProbeResult = "\"unmounted\"";
@@ -297,7 +291,7 @@ public class WebViewCompatUiTest {
             shadowOf(Looper.getMainLooper()).idle();
             View content = activity.findViewById(android.R.id.content);
             assertNotNull(findVisibleTextContaining(content, "SyntaxError"));
-            assertNotNull(findVisibleButton(content, "切换电纸书极简书架（兼容旧机型）"));
+            assertNotNull(findVisibleButton(content, "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
         }
     }
 
@@ -329,7 +323,7 @@ public class WebViewCompatUiTest {
             view.getWebViewClient().onPageFinished(view, firstUrl);
             shadowOf(Looper.getMainLooper()).idle();
             assertNull("Legacy bypass must suppress immediate /ui/app.js SyntaxError overlay",
-                    findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书极简书架（兼容旧机型）"));
+                    findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
 
             // Navigating to another full page must NOT clear legacyWebViewBypassed.
             String secondUrl = SERVER + "/libraries";
@@ -343,7 +337,7 @@ public class WebViewCompatUiTest {
             view.getWebViewClient().onPageFinished(view, secondUrl);
             shadowOf(Looper.getMainLooper()).idle();
             assertNull("Full-page navigation must keep legacyWebViewBypassed active",
-                    findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书极简书架（兼容旧机型）"));
+                    findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
         }
 
         // 2. Dismissing a SyntaxError overlay via "仍尝试继续打开" also survives subsequent full-page navigations.
@@ -371,7 +365,7 @@ public class WebViewCompatUiTest {
             assertNotNull(continueBtn);
             continueBtn.performClick();
             shadowOf(Looper.getMainLooper()).idle();
-            assertNull(findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书极简书架（兼容旧机型）"));
+            assertNull(findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
 
             String nextUrl = SERVER + "/series/s1";
             ShadowConfigurableWebView.nextAppMountProbeResult = "\"unmounted\"";
@@ -385,7 +379,7 @@ public class WebViewCompatUiTest {
             view.getWebViewClient().onPageFinished(view, nextUrl);
             shadowOf(Looper.getMainLooper()).idle();
             assertNull("Bypassing SyntaxError overlay must persist across regular full-page navigations",
-                    findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书极简书架（兼容旧机型）"));
+                    findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
         }
     }
 
@@ -438,7 +432,7 @@ public class WebViewCompatUiTest {
             assertNull("Restored bypass must not show continue-legacy button again",
                     findVisibleButton(content, "仍尝试继续打开"));
             assertNull("Restored bypass must not show switch-eink button again",
-                    findVisibleButton(content, "切换电纸书极简书架（兼容旧机型）"));
+                    findVisibleButton(content, "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
 
             WebView view = shelf(activity);
             String pageUrl = SERVER + "/?standard=1";
@@ -455,7 +449,7 @@ public class WebViewCompatUiTest {
             view.getWebViewClient().onPageFinished(view, pageUrl);
             shadowOf(Looper.getMainLooper()).idle();
             assertNull("Restored bypass must keep SyntaxError guidance suppressed",
-                    findVisibleButton(content, "切换电纸书极简书架（兼容旧机型）"));
+                    findVisibleButton(content, "切换电纸书原生纯黑白书架（零 WebView 兼容）"));
         }
     }
 

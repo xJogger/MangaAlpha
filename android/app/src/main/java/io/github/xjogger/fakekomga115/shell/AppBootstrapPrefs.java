@@ -31,11 +31,12 @@ public final class AppBootstrapPrefs {
     }
 
     public boolean isEinkMode() {
-        return mode() == Mode.REMOTE && prefs.getBoolean("einkMode", false);
+        Mode m = mode();
+        return (m == Mode.REMOTE || m == Mode.LOCAL) && prefs.getBoolean("einkMode", false);
     }
 
     public void setEinkMode(boolean enabled) {
-        prefs.edit().putBoolean("einkMode", enabled && mode() == Mode.REMOTE).apply();
+        prefs.edit().putBoolean("einkMode", enabled && mode() != Mode.UNSET).apply();
     }
 
     public String deviceId() {
@@ -64,7 +65,11 @@ public final class AppBootstrapPrefs {
     }
 
     public void useLocal() {
-        prefs.edit().putString("mode", Mode.LOCAL.name()).putBoolean("einkMode", false).apply();
+        useLocal(false);
+    }
+
+    public void useLocal(boolean einkMode) {
+        prefs.edit().putString("mode", Mode.LOCAL.name()).putBoolean("einkMode", einkMode).apply();
     }
 
     public void listen(SharedPreferences.OnSharedPreferenceChangeListener listener) {

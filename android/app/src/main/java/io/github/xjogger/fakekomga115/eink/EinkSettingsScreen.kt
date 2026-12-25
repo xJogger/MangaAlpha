@@ -106,6 +106,9 @@ internal fun EinkSettingsScreen(
     offloadCapabilities: EinkOffloadCapabilities? = null,
     offloadConfig: EinkOffloadConfig = prefs.offloadConfig,
     onOffloadConfigChange: ((EinkOffloadConfig) -> Unit)? = null,
+    isLocalMode: Boolean = false,
+    onSwitchToStandardMode: () -> Unit = {},
+    onOpenPhoneSettings: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
@@ -387,7 +390,7 @@ internal fun EinkSettingsScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) 6.dp else 8.dp),
         ) {
             val activePage = pages[currentPageIdx]
             Text(
@@ -406,11 +409,19 @@ internal fun EinkSettingsScreen(
                     } else {
                         null
                     }
+                    val serverLabel = when {
+                        isLocalMode && originUrl.isNotBlank() ->
+                            "本机内嵌服务端（${originUrl.removePrefix("http://")}）"
+                        isLocalMode -> "本机内嵌服务端"
+                        originUrl.isNotBlank() -> originUrl
+                        else -> "尚未配置服务器"
+                    }
+                    val editionTag = if (BuildConfig.IS_EINK_EDITION) "独立墨水屏专版" else "标准版内嵌电纸书模式"
 
                     EinkInfoBox {
                         EinkKeyValueRow(
                             label = "服务器",
-                            value = originUrl.ifBlank { "尚未配置服务器" },
+                            value = serverLabel,
                         )
                         EinkDivider()
                         EinkKeyValueRow(
@@ -420,74 +431,95 @@ internal fun EinkSettingsScreen(
                         EinkDivider()
                         EinkKeyValueRow(
                             label = "当前版本",
-                            value = "v${installedVersion.removePrefix("v")} · 独立墨水屏专版",
+                            value = "v${installedVersion.removePrefix("v")} · $editionTag",
                         )
                     }
 
-                    EinkInfoBox {
-                        Text(
-                            text = "已钉扎自签证书（TOFU）",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            color = colors.onSurface,
-                        )
-                        val certSummary = when {
-                            pinnedCerts.isEmpty() -> "当前无已钉扎的自签证书指纹。"
-                            currentPinnedHash != null ->
-                                "当前服务器已钉扎（共 ${pinnedCerts.size} 条）：${abbreviateFingerprint(currentPinnedHash)}"
-                            else -> "已钉扎 ${pinnedCerts.size} 个服务器的自签证书指纹。"
-                        }
-                        Text(
-                            text = certSummary,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurface,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (pinnedCerts.isNotEmpty()) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                EinkMonoButton(
-                                    label = "管理证书 (${pinnedCerts.size})",
-                                    onClick = {
-                                        certDialogPage = 0
-                                        showCertDialog = true
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (normalizedCurrentOrigin != null && currentPinnedHash != null) {
+                    if (!isLocalMode) {
+                        EinkInfoBox {
+                            Text(
+                                text = "已钉扎自签证书（TOFU）",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = colors.onSurface,
+                            )
+                            val certSummary = when {
+                                pinnedCerts.isEmpty() -> "当前无已钉扎的自签证书指纹。"
+                                currentPinnedHash != null ->
+                                    "当前服务器已钉扎（共 ${pinnedCerts.size} 条）：${abbreviateFingerprint(currentPinnedHash)}"
+                                else -> "已钉扎 ${pinnedCerts.size} 个服务器的自签证书指纹。"
+                            }
+                            Text(
+                                text = certSummary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (pinnedCerts.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
                                     EinkMonoButton(
-                                        label = "撤销当前信任",
+                                        label = "管理证书 (${pinnedCerts.size})",
                                         onClick = {
-                                            TofuCertStore.unpin(normalizedCurrentOrigin)
-                                            pinnedCerts = TofuCertStore.listPinned()
-                                            dialogNotice = EinkDialogNotice(
-                                                title = "已撤销证书信任",
-                                                message = "已移除 $normalizedCurrentOrigin 的自签证书指纹，下次连接将重新校验。",
-                                            )
+                                            certDialogPage = 0
+                                            showCertDialog = true
                                         },
                                         modifier = Modifier.weight(1f),
                                     )
+                                    if (normalizedCurrentOrigin != null && currentPinnedHash != null) {
+                                        EinkMonoButton(
+                                            label = "撤销当前信任",
+                                            onClick = {
+                                                TofuCertStore.unpin(normalizedCurrentOrigin)
+                                                pinnedCerts = TofuCertStore.listPinned()
+                                                dialogNotice = EinkDialogNotice(
+                                                    title = "已撤销证书信任",
+                                                    message = "已移除 $normalizedCurrentOrigin 的自签证书指纹，下次连接将重新校验。",
+                                                )
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
                                 }
                             }
                         }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            EinkMonoButton(
+                                label = "切换服务器",
+                                onClick = onSwitchServer,
+                                modifier = Modifier.weight(1f),
+                            )
+                            EinkMonoButton(
+                                label = "退出登录",
+                                onClick = onLogout,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        EinkMonoButton(
-                            label = "切换服务器",
-                            onClick = onSwitchServer,
-                            modifier = Modifier.weight(1f),
-                        )
-                        EinkMonoButton(
-                            label = "退出登录",
-                            onClick = onLogout,
-                            modifier = Modifier.weight(1f),
-                        )
+                    if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            EinkMonoButton(
+                                label = "返回标准彩色模式",
+                                onClick = onSwitchToStandardMode,
+                                filled = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            EinkMonoButton(
+                                label = "打开手机端设置",
+                                onClick = onOpenPhoneSettings,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
 
@@ -574,6 +606,25 @@ internal fun EinkSettingsScreen(
                                 text = "已清理封面缓存",
                                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
                                 color = colors.onBackground,
+                            )
+                        }
+                    }
+
+                    if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            EinkMonoButton(
+                                label = "返回标准彩色模式",
+                                onClick = onSwitchToStandardMode,
+                                filled = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            EinkMonoButton(
+                                label = "打开手机端设置",
+                                onClick = onOpenPhoneSettings,
+                                modifier = Modifier.weight(1f),
                             )
                         }
                     }
@@ -686,7 +737,7 @@ internal fun EinkSettingsScreen(
                                 scope.launch {
                                     val result = withContext(Dispatchers.IO) {
                                         try {
-                                            val session = ReaderPreferences.Session(parsedOrigin, false)
+                                            val session = ReaderPreferences.Session(parsedOrigin, isLocalMode)
                                             val deviceId = AppBootstrapPrefs(appContext).deviceId()
                                             EinkDeviceProbe.probeAndUpload(appContext, session, knownUid, deviceId)
                                         } catch (t: Throwable) {

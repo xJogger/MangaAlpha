@@ -47,6 +47,7 @@ const INTERPOLATION_OPTIONS: { value: ResizeInterpolationMode; label: string }[]
     { value: 'mitchell', label: 'Mitchell（柔和去网）' },
     { value: 'bicubic', label: 'Bicubic（经典）' },
     { value: 'bilinear', label: 'Bilinear（最快）' },
+    { value: 'area', label: 'Area（区域平均）' },
 ];
 
 const PAPER_SWATCHES: { color: string; label: string }[] = [
@@ -292,6 +293,12 @@ export const MangaFilterSettings = ({
                     format={(value) => `${value}%`}
                     onChange={(value) => patchModule('antiMoire', { descreen: value }, false)}
                     onChangeCommitted={(value) => patchModule('antiMoire', { descreen: value }, true)}
+                />
+                <ToggleRow
+                    label="仅大图缩小时自适应生效（推荐）"
+                    checked={antiMoire.scaleAdaptive !== false}
+                    disabled={!antiMoire.enabled}
+                    onChange={(checked) => patchModule('antiMoire', { scaleAdaptive: checked }, true)}
                 />
                 <ToggleRow
                     label="不放大超过原图分辨率"

@@ -30,7 +30,7 @@ import org.robolectric.annotation.Config
 import javax.net.ssl.SSLHandshakeException
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [23])
+@Config(sdk = [26])
 class EinkBookshelfApiTest {
     private val origin = ServerOrigin.parse("https://eink-test.example.com:25600")
 

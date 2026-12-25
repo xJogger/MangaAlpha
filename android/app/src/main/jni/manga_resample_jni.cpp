@@ -427,6 +427,8 @@ Java_io_github_xjogger_fakekomga115_reader_viewer_PageResampler_runSpatialFilter
         jfloat sharpenAmount,
         jfloat sharpenRadius,
         jfloat sharpenThreshold,
+        jboolean scaleAdaptive,
+        jdouble overrideScaleRatio,
         jdouble top,
         jdouble bottom,
         jint padTop,
@@ -462,6 +464,8 @@ Java_io_github_xjogger_fakekomga115_reader_viewer_PageResampler_runSpatialFilter
     params.sharpenAmount = sharpenAmount;
     params.sharpenRadius = sharpenRadius;
     params.sharpenThreshold = sharpenThreshold;
+    params.scaleAdaptive = (scaleAdaptive == JNI_TRUE);
+    params.overrideScaleRatio = overrideScaleRatio;
 
     const FilterStatus status = manga_filter::runSpatialFilter(
         source.constPixels(),

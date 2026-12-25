@@ -1797,14 +1797,6 @@
     sessions = Array.isArray(sessions) ? sessions : [];
     clientConnections = Array.isArray(clientConnections) ? clientConnections : [];
 
-    const standardKey = 'fk115_standard:' + state.auth.userId;
-    const allowEinkRedirect = () => {
-      try { sessionStorage.removeItem(standardKey); } catch (_) {}
-    };
-    const card = document.getElementById('devices');
-    const toggle = card?.querySelector('#acc-eink-toggle');
-    const einkLink = card?.querySelector('#acc-eink-open');
-    if (einkLink) einkLink.onclick = allowEinkRedirect;
     const protocolLabels = new Map([['komga', 'Komga'], ['opds', 'OPDS'], ['userscript', '油猴脚本'], ['agent', 'Agent'], ['api', 'API']]);
     const sessionID = (session) => session.id || session.tokenPrefix;
     let editing = null;
@@ -1815,12 +1807,6 @@
       const rows = accountConnectionRows(devices, sessions, clientConnections);
       const current = rows.find((row) => row.device && row.current)?.device;
       if (current || !loadFailed) state.auth.einkDevice = Boolean(current?.isEink);
-      if (toggle) {
-        toggle.hidden = !current;
-        toggle.disabled = busy;
-        toggle.textContent = current?.isEink ? '将本设备设为标准版' : '将本设备设为电纸书模式';
-        toggle.onclick = current ? () => updateDevice(current, { isEink: !current.isEink }) : null;
-      }
       onCount(rows.length);
       panel.innerHTML = `
         ${loadFailed ? '<p class="kobo-muted" role="status">部分设备或会话加载失败，请重新打开账号设置。</p>' : ''}
@@ -1923,7 +1909,6 @@
     async function mutate(action) {
       if (!isCurrent() || busy) return;
       busy = true;
-      if (toggle) toggle.disabled = true;
       panel.querySelectorAll('button, input').forEach((control) => { control.disabled = true; });
       try {
         await action();
@@ -1941,7 +1926,6 @@
         if (!isCurrent()) return;
         devices = devices.map((item) => item === device ? updated : item);
         if (body.label !== undefined) editing = null;
-        if (updated.current && body.isEink === true) allowEinkRedirect();
       });
     }
 
@@ -2283,8 +2267,6 @@
           <div class="section-head account-devices-head">
             <h3>我的设备与连接 <span class="badge badge-accent" id="acc-connections-count" role="status">正在加载</span></h3>
             <div class="inline-action-bar">
-              <button type="button" class="btn btn-sm" id="acc-eink-toggle" hidden>将本设备设为电纸书模式</button>
-              <a href="/eink" class="btn btn-sm" id="acc-eink-open">进入电纸书界面</a>
               <a href="/kobo-send" data-nav class="btn btn-sm">发送到 Kobo</a>
             </div>
           </div>

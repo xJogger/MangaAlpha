@@ -45,7 +45,17 @@ public class AppBootstrapPrefsTest {
         prefs.useEinkRemote(SERVER);
         prefs.useLocal();
         assertEquals(AppBootstrapPrefs.Mode.LOCAL, prefs.mode());
+        assertFalse(prefs.isEinkMode());
         prefs.setEinkMode(true);
+        assertTrue(prefs.isEinkMode());
+        assertEquals(AppBootstrapPrefs.Mode.LOCAL, prefs.mode());
+        prefs.setEinkMode(false);
+        assertFalse(prefs.isEinkMode());
+        prefs.useLocal(true);
+        assertEquals(AppBootstrapPrefs.Mode.LOCAL, prefs.mode());
+        assertTrue(prefs.isEinkMode());
+        prefs.useLocal(false);
+        assertEquals(AppBootstrapPrefs.Mode.LOCAL, prefs.mode());
         assertFalse(prefs.isEinkMode());
         AppBootstrapPrefs reopened = new AppBootstrapPrefs(context);
         assertEquals(id, reopened.deviceId());
