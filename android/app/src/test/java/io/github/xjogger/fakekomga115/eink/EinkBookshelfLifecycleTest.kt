@@ -663,6 +663,40 @@ class EinkBookshelfLifecycleTest {
         }
     }
 
+    @Test
+    fun openNativeReaderEvictsCoverMemoryImmediatelyBeforeLaunchingReader() {
+        Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val loader = fieldOf<EinkCoverLoader>(activity, "coverLoader")
+            val memCache = fieldOf<LruCache<String, Bitmap>>(loader, "memoryCache")
+
+            waitUntil {
+                stageOf(activity) == EinkAppStage.Shelf &&
+                    coverRequestCount.get() >= 1 &&
+                    memCache.size() > 0 &&
+                    loader.activeUiBitmapCount() > 0
+            }
+
+            // Calling openNativeReader must evict cover memory immediately (even before onStop fires).
+            val opened = activity.openNativeReader(
+                origin = origin,
+                seriesId = "s-cover-1",
+                bookId = "b-42-0",
+                page = 1,
+                incognito = false,
+            )
+            assertTrue("openNativeReader must succeed", opened)
+            assertTrue("coversReleasedForBackground must flip true before launch", coversReleasedOf(activity))
+            assertEquals("Cover memory LRU must be evicted immediately on openNativeReader", 0, memCache.size())
+            assertTrue("Cover memory snapshot must be empty on openNativeReader", memCache.snapshot().isEmpty())
+            assertEquals("UI cover bitmap slots must be released immediately", 0, loader.activeUiBitmapCount())
+
+            val launched = shadowOf(activity).nextStartedActivity
+            assertNotNull("Expected NativeReaderActivity launch intent", launched)
+            assertEquals(NativeReaderActivity::class.java.name, launched.component?.className)
+        }
+    }
+
     // -------------------------------------------------------------------------
     // 4. Hardware Volume & Page Keys Consume Down/Up, Support Inversion & Auto Full Refresh
     // -------------------------------------------------------------------------

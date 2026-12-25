@@ -287,15 +287,22 @@ func parseEinkOffloadQuery(q url.Values) (einkOffloadSpec, error) {
 			}
 		}
 	}
+	explicitDescreen := false
 	if raw := strings.TrimSpace(q.Get("descreen")); raw != "" {
 		if v, err := strconv.Atoi(raw); err == nil {
 			p.Descreen = clampIntRange(v, 0, einkimg.MaxDescreen)
+			explicitDescreen = true
 		}
 	}
+	explicitAdaptive := false
 	if raw := strings.TrimSpace(q.Get("descreen_adaptive")); raw != "" {
 		if b, ok := parseLooseBoolFlag(raw); ok {
 			p.DescreenAdaptive = b
+			explicitAdaptive = true
 		}
+	}
+	if p.Preset != einkimg.PresetCustom && explicitDescreen && !explicitAdaptive && p.Descreen > 0 {
+		p.DescreenAdaptive = true
 	}
 	resampleRaw := strings.ToLower(strings.TrimSpace(q.Get("resample")))
 	if resampleRaw == "" {

@@ -8,6 +8,7 @@ import android.webkit.WebView;
 
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.LocalTestHttpServer;
+import io.github.xjogger.fakekomga115.shell.PlatformCookieStore;
 
 import org.junit.After;
 import org.junit.Before;
@@ -44,6 +45,7 @@ public class MainActivityStartupTest {
         MainActivityEinkTest.ShadowWebViewProvider.installed = true;
         MainActivityEinkTest.ShadowServiceWorkerController.attempts = 0;
         MainActivityEinkTest.ShadowServiceWorkerController.broken = false;
+        PlatformCookieStore.clearAll();
         CookieManager.getInstance().removeAllCookies(null);
         shadowOf(Looper.getMainLooper()).idle();
 
@@ -73,6 +75,7 @@ public class MainActivityStartupTest {
 
     @After
     public void tearDown() {
+        PlatformCookieStore.clearAll();
         CookieManager.getInstance().removeAllCookies(null);
         shadowOf(Looper.getMainLooper()).idle();
         if (server != null) server.close();

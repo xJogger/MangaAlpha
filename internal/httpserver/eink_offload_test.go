@@ -148,8 +148,32 @@ func TestParseEinkOffloadQueryLooseClampingAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse bilinear query: %v", err)
 	}
-	if specBilinear.params.Kernel != einkimg.KernelBilinear {
-		t.Fatalf("bilinear kernel = %q, want %q", specBilinear.params.Kernel, einkimg.KernelBilinear)
+	if specBilinear.params.Kernel != einkimg.KernelBilinear || specBilinear.params.DescreenAdaptive {
+		t.Fatalf("bilinear fast params = %+v, want kernel=%q DescreenAdaptive=false", specBilinear.params, einkimg.KernelBilinear)
+	}
+
+	// 6. preset=fast + explicit descreen>0 without descreen_adaptive auto-enables scale-adaptive gating,
+	//    while explicit descreen_adaptive=0 and custom preset keep adaptive disabled.
+	specFastDescreen, err := parseEinkOffloadQuery(url.Values{"eink_preset": {"fast"}, "descreen": {"25"}})
+	if err != nil {
+		t.Fatalf("parse fast+descreen query: %v", err)
+	}
+	if specFastDescreen.params.Descreen != 25 || !specFastDescreen.params.DescreenAdaptive {
+		t.Fatalf("eink_preset=fast&descreen=25 = %+v, want Descreen=25 DescreenAdaptive=true", specFastDescreen.params)
+	}
+	specFastDescreenOff, err := parseEinkOffloadQuery(url.Values{"eink_preset": {"fast"}, "descreen": {"25"}, "descreen_adaptive": {"0"}})
+	if err != nil {
+		t.Fatalf("parse fast+descreen+adaptive=0 query: %v", err)
+	}
+	if specFastDescreenOff.params.Descreen != 25 || specFastDescreenOff.params.DescreenAdaptive {
+		t.Fatalf("eink_preset=fast&descreen=25&descreen_adaptive=0 = %+v, want DescreenAdaptive=false", specFastDescreenOff.params)
+	}
+	specCustomDescreen, err := parseEinkOffloadQuery(url.Values{"eink_preset": {"custom"}, "descreen": {"25"}})
+	if err != nil {
+		t.Fatalf("parse custom+descreen query: %v", err)
+	}
+	if specCustomDescreen.params.Descreen != 25 || specCustomDescreen.params.DescreenAdaptive {
+		t.Fatalf("eink_preset=custom&descreen=25 = %+v, want DescreenAdaptive=false", specCustomDescreen.params)
 	}
 }
 

@@ -111,6 +111,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
     private var isLocalMode by mutableStateOf(false)
     private var startedInEinkMode: Boolean = false
     private var localServerObserver: Closeable? = null
+    private var localSnapshot: EinkLocalServerSnapshot? = null
 
     private var currentOrigin by mutableStateOf<ServerOrigin?>(null)
     private var currentApi: EinkBookshelfApi? = null
@@ -259,9 +260,11 @@ class EinkBookshelfActivity : AppCompatActivity() {
 
     private fun handleLocalServerSnapshot(snap: EinkLocalServerSnapshot) {
         if (isFinishing || isDestroyed || !isLocalMode) return
+        localSnapshot = snap
         if (snap.active && !snap.originUrl.isNullOrBlank()) {
             val parsed = runCatching { ServerOrigin.parse(snap.originUrl) }.getOrNull()
             if (parsed != null) {
+                reinjectLocalGuardCookieIfNeeded(parsed)
                 val needConnect = currentOrigin?.url != parsed.url ||
                     (stage is EinkAppStage.Checking && authJob?.isActive != true)
                 if (needConnect) {
@@ -274,6 +277,17 @@ class EinkBookshelfActivity : AppCompatActivity() {
             stage = EinkAppStage.Checking(
                 message = snap.statusMessage.ifBlank { "正在启动本机内嵌书库…" },
                 allowSwitchServer = false,
+            )
+        }
+    }
+
+    private fun reinjectLocalGuardCookieIfNeeded(origin: ServerOrigin) {
+        if (!isLocalMode) return
+        val token = localSnapshot?.guardToken?.trim().orEmpty()
+        if (token.isNotEmpty()) {
+            PlatformCookieStore.setCookie(
+                origin.url,
+                "${ServerHttp.GUARD}=$token; Path=/; HttpOnly; SameSite=Lax",
             )
         }
     }
@@ -417,7 +431,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     errorMessage = authError ?: activeStage.errorMessage,
                     unclaimedHintUrl = activeStage.unclaimedHintUrl,
                     pendingTofuError = pendingTofuError,
-                    canCancel = currentOrigin != null && shelfPrefs.pinnedUserId.isNotBlank(),
+                    canCancel = !isLocalMode && currentOrigin != null && shelfPrefs.pinnedUserId.isNotBlank(),
                     onConnect = { rawUrl -> handleConnectRequest(rawUrl) },
                     onTrustTofu = { certErr -> handleTrustTofuCertificate(certErr) },
                     onDismissTofu = {
@@ -427,6 +441,17 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     onCancel = {
                         authError = null
                         stage = EinkAppStage.Shelf
+                    },
+                    isLocalMode = isLocalMode,
+                    onSwitchToStandardMode = if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+                        { FlavorEinkHostBridge.switchBackToStandardColorMode(this) }
+                    } else {
+                        null
+                    },
+                    onOpenPhoneSettings = if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+                        { FlavorEinkHostBridge.openStandardPhoneSettings(this) }
+                    } else {
+                        null
                     },
                 )
             }
@@ -443,6 +468,17 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     onDismissTofu = {
                         pendingTofuError = null
                         lastTofuRetryAction = null
+                    },
+                    isLocalMode = isLocalMode,
+                    onSwitchToStandardMode = if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+                        { FlavorEinkHostBridge.switchBackToStandardColorMode(this) }
+                    } else {
+                        null
+                    },
+                    onOpenPhoneSettings = if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+                        { FlavorEinkHostBridge.openStandardPhoneSettings(this) }
+                    } else {
+                        null
                     },
                 )
             }
@@ -667,6 +703,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
             return true
         }
         if (currentStage is EinkAppStage.Login) {
+            if (isLocalMode) {
+                return false
+            }
             stage = EinkAppStage.ServerSetup(initialUrl = currentStage.originUrl)
             return true
         }
@@ -700,6 +739,17 @@ class EinkBookshelfActivity : AppCompatActivity() {
     }
 
     private fun handleConnectRequest(rawUrl: String) {
+        if (isLocalMode) {
+            val target = currentOrigin
+                ?: localSnapshot?.originUrl?.takeIf { it.isNotBlank() }?.let { runCatching { ServerOrigin.parse(it) }.getOrNull() }
+                ?: runCatching { normalizeServerOriginInput(rawUrl) }.getOrNull()
+            if (target == null) {
+                authError = "本机内嵌书库尚未就绪，请稍候重试"
+                return
+            }
+            connectAndCheckOrigin(target, persistOrigin = false, returnToSetupOnError = true)
+            return
+        }
         val parsed = try {
             normalizeServerOriginInput(rawUrl)
         } catch (e: IllegalArgumentException) {
@@ -738,7 +788,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         authJob = lifecycleScope.launch {
             try {
                 val status = probeApi.authStatus()
-                if (persistOrigin) {
+                if (persistOrigin && !isLocalMode) {
                     bootstrapPrefs.useEinkRemote(origin.url)
                 }
                 if (originChanged) {
@@ -903,6 +953,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 withTimeoutOrNull(3000L) { ensureApi(origin).logout() }
             }
             PlatformCookieStore.clearOrigin(origin)
+            reinjectLocalGuardCookieIfNeeded(origin)
             EinkShelfPrefs.clearPinnedIdentity(this@EinkBookshelfActivity, origin.url)
             lastAuthenticatedUserId = ""
             offloadCapabilities = null
@@ -938,6 +989,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     withTimeoutOrNull(3000L) { ensureApi(origin).logout() }
                 }
                 PlatformCookieStore.clearOrigin(origin)
+                reinjectLocalGuardCookieIfNeeded(origin)
                 EinkShelfPrefs.clearPinnedIdentity(this@EinkBookshelfActivity, origin.url)
             }
             lastAuthenticatedUserId = ""
@@ -950,7 +1002,15 @@ class EinkBookshelfActivity : AppCompatActivity() {
             routeEntries = listOf(newRouteEntry(EinkRoute.Home()))
             pendingMeasureLoadEntryId = 0L
             authError = null
-            stage = EinkAppStage.ServerSetup(initialUrl = origin?.url ?: bootstrapPrefs.remoteUrl())
+            stage = if (isLocalMode) {
+                if (origin != null) {
+                    EinkAppStage.Login(originUrl = origin.url)
+                } else {
+                    EinkAppStage.Checking(message = "正在启动本机内嵌书库…", allowSwitchServer = false)
+                }
+            } else {
+                EinkAppStage.ServerSetup(initialUrl = origin?.url ?: bootstrapPrefs.remoteUrl())
+            }
         }
     }
 
@@ -1795,7 +1855,10 @@ class EinkBookshelfActivity : AppCompatActivity() {
         if (shelfPrefs.pinnedUserId.isNotBlank() && ReaderPreferences.cachedIdentity(session) == null) {
             ReaderPreferences.noteIdentity(session, shelfPrefs.pinnedUserId, false, false)
         }
-        return NativeReaderActivity.launch(
+        // Evict bookshelf cover LRU before starting NativeReaderActivity to protect 512 MB devices.
+        coversReleasedForBackground = true
+        coverLoader.evictMemoryForReader()
+        val launched = NativeReaderActivity.launch(
             host = this,
             requestCode = REQUEST_NATIVE_READER,
             origin = origin.url,
@@ -1807,6 +1870,11 @@ class EinkBookshelfActivity : AppCompatActivity() {
             incognito = incognito,
             einkMode = true,
         )
+        if (!launched) {
+            coversReleasedForBackground = false
+            coverSessionEpoch++
+        }
+        return launched
     }
 
     private suspend inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {

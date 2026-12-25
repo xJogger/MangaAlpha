@@ -858,6 +858,7 @@ public class OriginWebRequestsTest {
     }
 
     private static void clearCookies() {
+        PlatformCookieStore.clearAll();
         CookieManager.getInstance().removeAllCookies(null);
         shadowOf(Looper.getMainLooper()).idle();
     }

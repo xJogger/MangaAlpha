@@ -380,19 +380,26 @@ func ParseQuery(q url.Values) (Params, error) {
 		}
 		p.Invert = v
 	}
+	explicitDescreen := false
 	if raw := strings.TrimSpace(q.Get("descreen")); raw != "" {
 		v, err := strconv.Atoi(raw)
 		if err != nil {
 			return Params{}, fmt.Errorf("%w: invalid descreen %q", ErrInvalidParams, raw)
 		}
 		p.Descreen = v
+		explicitDescreen = true
 	}
+	explicitAdaptive := false
 	if raw := strings.TrimSpace(q.Get("descreen_adaptive")); raw != "" {
 		v, err := parseBoolFlag(raw)
 		if err != nil {
 			return Params{}, err
 		}
 		p.DescreenAdaptive = v
+		explicitAdaptive = true
+	}
+	if p.Preset != PresetCustom && explicitDescreen && !explicitAdaptive && p.Descreen > 0 {
+		p.DescreenAdaptive = true
 	}
 	if raw := strings.TrimSpace(q.Get("usm")); raw != "" {
 		v, err := strconv.Atoi(raw)

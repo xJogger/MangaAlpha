@@ -422,7 +422,7 @@ ResizeKernel parseKernelName(const char* name) noexcept {
     if (strcmp(name, "lanczos3") == 0) return KERNEL_LANCZOS3;
     if (strcmp(name, "spline36") == 0) return KERNEL_SPLINE36;
     if (strcmp(name, "mitchell") == 0) return KERNEL_MITCHELL;
-    if (strcmp(name, "bicubic") == 0) return KERNEL_BICUBIC;
+    if (strcmp(name, "bicubic") == 0 || strcmp(name, "catmullrom") == 0) return KERNEL_BICUBIC;
     if (strcmp(name, "bilinear") == 0) return KERNEL_BILINEAR;
     if (strcmp(name, "area") == 0) return KERNEL_AREA;
     return KERNEL_LANCZOS3;
@@ -1658,9 +1658,32 @@ int testScaleAdaptiveAndSharpnessGate(const JsonValue* root) noexcept {
         }
     }
 
-    // Optional golden JSON `scaleAdaptiveCases` parity (cross-language lock when present in fixture).
+    // Golden JSON `scaleAdaptiveCases` formula + raster rgbaHex parity (B4-5 cross-language lock).
     if (const JsonValue* jsonCases = root ? root->get("scaleAdaptiveCases") : nullptr) {
         if (jsonCases->type == JSON_ARRAY) {
+            const JsonValue* spIn = root->get("spatialInput");
+            int32_t spInW = 0;
+            int32_t spInH = 0;
+            UniqueBuf<uint8_t> spSrcPremul;
+            if (spIn) {
+                spInW = static_cast<int32_t>(spIn->get("width") ? spIn->get("width")->asNumber(0.0) : 0.0);
+                spInH = static_cast<int32_t>(spIn->get("height") ? spIn->get("height")->asNumber(0.0) : 0.0);
+                const JsonValue* spHex = spIn->get("rgbaHex");
+                UniqueBuf<uint8_t> spStraight;
+                if (spHex && spInW > 0 && spInH > 0 &&
+                    decodeHexBytes(spHex->asString(), spHex->strLen, &spStraight) &&
+                    spStraight.size() == static_cast<size_t>(spInW) * static_cast<size_t>(spInH) * 4u) {
+                    spSrcPremul = UniqueBuf<uint8_t>::make(spStraight.size());
+                    if (spSrcPremul) {
+                        straightToPremulRgba(
+                            spStraight.data(),
+                            spSrcPremul.data(),
+                            static_cast<size_t>(spInW) * static_cast<size_t>(spInH));
+                    }
+                }
+            }
+
+            size_t rasterChecked = 0;
             for (size_t i = 0; i < jsonCases->count; ++i) {
                 const JsonValue* tc = jsonCases->at(i);
                 if (!tc) continue;
@@ -1670,19 +1693,62 @@ int testScaleAdaptiveAndSharpnessGate(const JsonValue* root) noexcept {
                 const int32_t dw = tc->get("dstW") ? static_cast<int32_t>(tc->get("dstW")->asNumber(1000.0)) : 1000;
                 const int32_t dh = tc->get("dstH") ? static_cast<int32_t>(tc->get("dstH")->asNumber(1000.0)) : 1000;
                 SpatialFilterParams p{};
+                p.kernel = parseKernelName(
+                    tc->get("interpolation") ? tc->get("interpolation")->asString("mitchell") : "mitchell");
                 p.descreen = tc->get("descreen") ? static_cast<float>(tc->get("descreen")->asNumber(0.0)) : 0.0f;
                 p.sharpenAmount = tc->get("usmAmount") ? static_cast<float>(tc->get("usmAmount")->asNumber(0.0)) : 0.0f;
                 p.sharpenEnabled = p.sharpenAmount > 0.0f;
+                p.sharpenRadius = tc->get("usmRadius") ? static_cast<float>(tc->get("usmRadius")->asNumber(1.2)) : 1.2f;
+                p.sharpenThreshold = tc->get("usmThreshold") ? static_cast<float>(tc->get("usmThreshold")->asNumber(4.0)) : 4.0f;
                 p.scaleAdaptive = tc->get("scaleAdaptive") ? tc->get("scaleAdaptive")->asBool(true) : true;
                 const double expSigma = tc->get("expectedEffSigma") ? tc->get("expectedEffSigma")->asNumber(0.0) : 0.0;
                 const JsonValue* usmField = tc->get("expectedEffUSM") ? tc->get("expectedEffUSM") : tc->get("expectedEffUsmAmount");
                 const double expUsm = usmField ? usmField->asNumber(0.0) : 0.0;
                 const ScaleAdaptiveSpatialResult res = resolveScaleAdaptiveSpatial(sw, sh, dw, dh, p);
-                const bool ok = (fabs(res.effSigma - expSigma) < 1.0e-6) &&
-                                (fabs(static_cast<double>(res.effUsmAmount) - expUsm) < 1.0e-6);
-                printf("  golden scaleAdaptive %-28s: sigma=%.6f usm=%.1f %s\n",
-                       id, res.effSigma, res.effUsmAmount, ok ? "PASS" : "FAIL");
+                bool ok = (fabs(res.effSigma - expSigma) < 1.0e-6) &&
+                          (fabs(static_cast<double>(res.effUsmAmount) - expUsm) < 1.0e-6);
+                if (const JsonValue* expHasDescreen = tc->get("expectedHasDescreen")) {
+                    ok = ok && (res.hasDescreen == expHasDescreen->asBool(false));
+                }
+
+                const JsonValue* expHex = tc->get("rgbaHex");
+                if (expHex && expHex->type == JSON_STRING) {
+                    ++rasterChecked;
+                    const size_t dstPixels = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+                    UniqueBuf<uint8_t> expStraight;
+                    bool rasterOk = false;
+                    ImageDiffStats stats{};
+                    if (spSrcPremul && sw == spInW && sh == spInH &&
+                        decodeHexBytes(expHex->asString(), expHex->strLen, &expStraight) &&
+                        expStraight.size() == dstPixels * 4u) {
+                        UniqueBuf<uint8_t> expPremul = UniqueBuf<uint8_t>::make(dstPixels * 4u);
+                        UniqueBuf<uint8_t> actual = UniqueBuf<uint8_t>::make(dstPixels * 4u);
+                        if (expPremul && actual) {
+                            straightToPremulRgba(expStraight.data(), expPremul.data(), dstPixels);
+                            const FilterStatus st = runSpatialFilter(
+                                spSrcPremul.data(), sw, sh, sw * 4,
+                                actual.data(), dw, dh, dw * 4,
+                                p);
+                            stats = comparePremulImages(actual.data(), expPremul.data(), dstPixels);
+                            rasterOk = (st == FILTER_OK &&
+                                        stats.maxAbsDiff <= 2 &&
+                                        stats.psnrDb >= 48.0 &&
+                                        stats.premulViolations == 0 &&
+                                        stats.transparentBleedCount == 0);
+                        }
+                    }
+                    ok = ok && rasterOk;
+                    printf("  golden scaleAdaptive %-28s: sigma=%.6f usm=%.1f maxDiff=%d PSNR=%6.2f dB %s\n",
+                           id, res.effSigma, res.effUsmAmount, stats.maxAbsDiff, stats.psnrDb, ok ? "PASS" : "FAIL");
+                } else {
+                    printf("  golden scaleAdaptive %-28s: sigma=%.6f usm=%.1f %s\n",
+                           id, res.effSigma, res.effUsmAmount, ok ? "PASS" : "FAIL");
+                }
                 if (!ok) ++failures;
+            }
+            if (rasterChecked < 7) {
+                printf("  FAIL: expected >= 7 scaleAdaptiveCases with rgbaHex raster parity, got %zu\n", rasterChecked);
+                ++failures;
             }
         }
     }

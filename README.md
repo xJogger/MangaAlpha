@@ -20,7 +20,7 @@
 
 **MangaAlpha**（原名 `fake-komga-115`）是一个 **100% 纯 Go（`CGO_ENABLED=0`）单文件自包含**的 Komga 兼容漫画书库与阅读服务端，并提供支持**远端连接与本机独立运行**的**官方 Android 客户端**，内置原生阅读器。
 
-它把 **115 网盘**、**服务器本地 / SMB 挂载目录** 与 **WebDAV（CloudDrive2 / OpenList / NAS）** 统一汇入同一个书库（支持多源分层叠加联合库），内置 **响应式网页书架与阅读历史时间线**、**零滚动电纸书分页壳（`/eink`）**、**支持自动裁切白边的简体中文双页网页阅读器**、**Kobo 书库同步与发送到 Kobo（`/kobo-send`）**、**多源元数据刮削中心（内置 Bangumi 中文简介增强镜像与声明式元数据市场）**、**跨平台更新检测** 与 **AI Agent 书库治理接口**，并完整兼容 **Koharia（Android）**、**Mihon（Android，Komga 扩展）**、**KMReader（iOS / macOS）** 与 **KOReader（OPDS v1.2 + OPDS-PSE）** 客户端。
+它把 **115 网盘**、**服务器本地 / SMB 挂载目录** 与 **WebDAV（CloudDrive2 / OpenList / NAS）** 统一汇入同一个书库（支持多源分层叠加联合库），内置 **响应式网页书架与阅读历史时间线**、**电纸书服务端算力卸载与双端原生纯黑白电纸书生态（官方 Android 双风味同源原生书架与 KOReader 插件 `mangaalpha.koplugin`；原网页 `/eink` 已退役为纯黑白零 JS 静态指引页）**、**支持自动裁切白边的简体中文双页网页阅读器**、**Kobo 书库同步与发送到 Kobo（`/kobo-send`）**、**多源元数据刮削中心（内置 Bangumi 中文简介增强镜像与声明式元数据市场）**、**跨平台更新检测** 与 **AI Agent 书库治理接口**，并完整兼容 **Koharia（Android）**、**Mihon（Android，Komga 扩展）**、**KMReader（iOS / macOS）** 与 **KOReader（官方插件 + OPDS v1.2 / OPDS-PSE）** 客户端。
 
 <p align="center">
   <picture>
@@ -55,14 +55,14 @@
 
 - **全端自适应书架（`/`）、老旧 WebView（Chrome 80+）兼容与昼夜图标统一**：默认自动跟随系统日/夜模式（可手动固定），顶栏与浏览器标签页（含 `/reader/*` 阅读器）统一按书架主题切换黑底白鱼 / 白底线稿鱼标识；针对 `360px ~ 412px` 手机竖屏与老旧 Android WebView（Chromium 80+）深度适配加固，零挤压裁切，空闲状态零后台轮询。
 - **书库秒开缓存与分页 / 无限滚动浏览体验**：服务端通过 `groupedShelfCache`（`32 MiB` / 最多 `32` 条目 LRU）缓存合并代表 ID 列表（覆盖 5 种常用排序升降序与全部分页尺寸/页码），配合单书库未合并总数缓存、`WITH grouped AS MATERIALIZED` 单次扫描 CTE 及启动/目录变更后自动预热全库与前 16 个已启用顶层书库（自动跳过批量写入期）。网页书架分页模式提供顶部 + 底部双分页栏与页码直跳，翻页或切库时自动滚顶；无限滚动模式追加不跳顶，从作品页浏览器返回时按卡片锚点最多回填 5 页并恢复视口位置（静默刷新保留已加载页范围）。
-- **电纸书模式（`/eink`）**：支持按账号登记当前设备为电纸书并自动从 `/` 进入零动画纯黑白 ES5 分页壳 `/eink`，全列表展示原色等比居中封面（含冷封面自动重试、零隐式拆包），`/eink/libraries` 直接展示漫画网格并支持书库切换、排序、合并同名与多版本切换；按视口尺寸自动计算网格容量并支持页码直跳，官方 Android App 右上角直接进入「模式设置」，普通浏览器可随时切回标准版；配合 Android 电纸书模式提供完整电纸书浏览与阅读链路。
+- **电纸书双端原生生态与退役 `/eink` 静态指引页**：服务端旧版网页 `/eink` 交互壳已正式退役，仅保留纯黑白零 JS 静态客户端指引页，并完整保留 `/api/v1/eink/probe` 与 `eink_offload_v1` 服务端实时算力卸载（倍率自适应抗摩尔纹与 16 阶抖动）；电纸书端浏览与阅读由 **官方 Android 客户端双风味同源原生纯黑白电纸书书架**（标准版支持远端与本机内嵌服务端直连并可一键切回标准彩色模式，独立专版 `mangaalpha-eink.apk` 保持零 WebView / 零 Go / 零 `.mabm`）与 **官方 KOReader 插件（`mangaalpha.koplugin`）** 承接。
 - **阅读历史时间线（`/history`）**：按本机自然日分组（`今天` / `1~6 天前` / `YYYY-MM-DD`）记录阅读中与已读完卷；同一天连读同一部作品的多卷自动折叠并可一键展开「当天另有 N 卷」，支持按书名/卷名检索与分页加载。
 - **收藏夹（`/collections`）与阅读列表（`/readlists`）** 支持手动排序、从作品或单卷页快捷加入，并与官方 Android 客户端、Kobo 书库同步及支持 Komga REST 的客户端同步。
 - **Kobo 书库同步与发送到 Kobo（`/kobo-send`）**：按账号管理 Kobo 设备（内置 19 款黑白/彩墨 KCC 预设机型及自定义分辨率，支持根据请求头自动识别型号一键采用），按收藏夹与阅读列表勾选「同步到 Kobo（`koboSync`）」；库内 `.epub` / `.kepub.epub` 默认原样流式直传 Kobo，漫画归档（ZIP/RAR/PDF）与上传的文字 `.epub`/`.kepub.epub` 由纯 Go 转换为 KePub 推送至 Kobo 原生书架并双向同步阅读进度与未读重置；从「账号设置（`/account`）」页头或「Kobo 书库同步」卡片打开独立的 `/kobo-send` 页面，按配额上传电子书至个人全部或指定 Kobo 设备。
 - **多版本切换与 Bangumi 油猴脚本**。网页书架（含官方 Android 客户端内的书架）支持按 Bangumi 排名排序及「合并相同 Bangumi ID」。无论是从全部书库、单书库入口还是遗留多版本书签进入，作品页均统一展示当前账号有权限访问的全部书库版本并支持一键切换与继续最近阅读；跨库卡片和详情页标注书库及文件来源。可从个人账号页（`/account`）安装 Bangumi 油猴脚本，在浏览 `bgm.tv` 时查询本库收录状态，并通过 `/bgm/{subjectID}` 打开作品。
 - **系列分卷元数据与单篇（One-shot）详情**。Komga `booksMetadata` 汇总各卷标签、作者、最早有效发行日和按卷序首个非空简介。系列简介为空时，书架使用该分卷简介。单册单篇（One-shot）固定显示「单篇」标识，在原有 `/series/{id}` 地址提供系列与单卷一体化详情。管理员可在同一窗口编辑系列与单卷元数据，并在同一事务内保存。
 - **Android 手机和平板首选官方 Android 客户端**。远端连接模式无需手机常驻本机服务，首次启动提供电纸书模式（远程）、阅读器模式（远程）与服务器 + 阅读器模式（本机内嵌服务）三选一引导，内置 Mihon 经典默认浅/深色配色原生阅读器；在移动蜂窝网络下下载 APK 或通过内嵌服务拉取离线元数据包均提供确认/跳过保护。服务端继续兼容 **Koharia（Android）**、**Mihon（Android，Komga 扩展）** 与 **KMReader（iOS / macOS）**，提供联合检索、`relevance` 排序、90 天进度重置墓碑、Komga SSE、分页作者接口与 HTTP `gzip`。
-- **墨水屏与 OPDS**。开放式 Android 墨水屏可在官方 Android 客户端选择「电纸书模式」，优先打开 `/eink`（连接旧版服务端 404 时平滑回退标准书架）并默认使用原生阅读器，支持零动画纯黑白界面、运行时反射硬件 EPD 全刷（失败回退 `250ms` 白黑双闪消残影）、`PageUp`/`PageDown`/方向键/音量键翻页及条漫 `85%` 视口按屏步进；也可使用 Koharia 的无动画模式。支持安装 KOReader 的封闭式墨水屏推荐使用 KOReader 搭配漫画 OPDS 插件，从 `/api/opds/v1.2` 逐章阅读并同步进度。标准 Komga OPDS v1.2（`/opds/v1.2/catalog`）支持 OPDS-PSE 和 `?convert=jpeg` 按需转码。[KOReader](https://koreader.rocks/) · [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)
+- **墨水屏与 OPDS**。开放式 Android 墨水屏推荐使用独立墨水屏专版 `mangaalpha-eink.apk` 或标准版内置「电纸书模式」（支持远端连接与本机内嵌服务端直连），直接提供零 WebView 纯黑白无动画原生书架与原生阅读器、运行时反射硬件 EPD 全刷（失败回退 `250ms` 白黑双闪消残影）、`PageUp`/`PageDown`/方向键/音量键翻页及条漫 `85%` 视口按屏步进；也可使用 Koharia 的无动画模式。支持安装 KOReader 的 Kobo / Kindle / PocketBook 墨水屏推荐使用官方 **`mangaalpha.koplugin`** 插件直连书库并开启服务端算力卸载，或搭配漫画 OPDS 插件从 `/api/opds/v1.2` 逐章阅读并同步进度。标准 Komga OPDS v1.2（`/opds/v1.2/catalog`）支持 OPDS-PSE 和 `?convert=jpeg` 按需转码。[KOReader](https://koreader.rocks/) · [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)
 
 ### 3. 多存储源共存、分层联合库与自动化流水线
 
@@ -156,7 +156,7 @@ make build
 
 官方 Android 客户端按设备形态提供两个独立签名 APK（同证书不同包名，可共存安装）：
 
-- **标准版（`mangaalpha-arm64.apk`）**：面向 Android 8.0+ ARM64 手机与平板。全新安装默认直入远端连接网页书架 + 原生 Mihon 阅读器（无需复杂引导），可在「手机端设置」按需切换至**电纸书模式**或**服务器 + 阅读器模式**（本机内嵌纯 Go 服务，管理手机目录 SAF / 115 / WebDAV 并可选局域网共享）；老版本覆盖升级自动保留原有运行模式。
+- **标准版（`mangaalpha-arm64.apk`）**：面向 Android 8.0+ ARM64 手机与平板。全新安装默认直入远端连接网页书架 + 原生 Mihon 阅读器（无需复杂引导），可在「手机端设置」按需切换至**电纸书模式**（内置与专版同源的零 WebView 原生纯黑白分页书架，远端与本机模式均支持）或**服务器 + 阅读器模式**（本机内嵌纯 Go 服务，管理手机目录 SAF / 115 / WebDAV 并可选局域网共享）；老版本覆盖升级自动保留原有运行模式。
 - **独立墨水屏专版（`mangaalpha-eink.apk`）**：面向开放式 Android 墨水屏设备（向下兼容 **Android 6.0+** 及 **32 位 `armeabi-v7a` / 64 位 `arm64-v8a`**）。**零 WebView、零内嵌 Go 服务**，采用纯黑白（`#000000`/`#FFFFFF`）无动画分页原生书架、独立高对比黑白图标与原生阅读器，内置 Let's Encrypt `ISRG Root X1/X2` 证书与自签证书 TOFU 信任钉扎、多厂商 EPD 硬件全刷与免 ADB 墨水屏硬件探测。
 
 双版本均支持应用内检查更新（蜂窝网络确认 + `SHA256SUMS` 校验 + 专版自动匹配对应 APK）与脱敏诊断日志导出。[APK 下载](https://github.com/xJogger/MangaAlpha/releases/latest) · [使用说明](docs/ANDROID.md)
@@ -195,10 +195,10 @@ make build
 
 ### 连接客户端与 AI Agent
 
-1. **官方 Android 客户端（Android 手机、平板及墨水屏首选）**。下载 `mangaalpha-arm64.apk`，首次打开按设备选择「电纸书模式（连接远程服务器）」或「阅读器模式（连接远程服务器）」，填入服务器地址后登录，即可使用 `/eink` 或完整书架与内置原生阅读器。[Releases](https://github.com/xJogger/MangaAlpha/releases/latest) · [使用说明](docs/ANDROID.md)
+1. **官方 Android 客户端（Android 手机、平板及墨水屏首选）**。手机/平板下载 `mangaalpha-arm64.apk`（支持网页书架、本机内嵌服务与一键切换原生纯黑白电纸书书架），开放式墨水屏可直接使用零 WebView 独立专版 `mangaalpha-eink.apk`；填入服务器地址登录后即可畅读并双向同步阅读进度与设置。[Releases](https://github.com/xJogger/MangaAlpha/releases/latest) · [使用说明](docs/ANDROID.md)
 2. **Koharia（Android）、Mihon（Android）与 KMReader（iOS / macOS）（第三方 Komga 客户端）**。Koharia（Android）与 KMReader（iOS / macOS）新增 Komga 服务器时填入 `http://<服务器IP>:25600` 与账号密码，或使用个人 API Key；Mihon（Android）安装 Komga 扩展后填入同一地址与账号密码。[Koharia](https://github.com/Mister-album/Koharia) · [Mihon](https://mihon.app/)
 3. **Kobo 阅读器（无线书库同步与 `/kobo-send`）**。在网页「账号设置（`/account#kobo`）」添加 Kobo 设备并选择机型或自定义分辨率，将生成的同步链接填入 Kobo 配置文件的 `[OneStoreServices]` `api_endpoint`，即可无线同步勾选了「同步到 Kobo」的收藏夹/阅读列表及 `/kobo-send` 上传的 EPUB；如需屏蔽官方固件联网检测，可参阅官网 [Kobo 离线检测补丁教程](https://malpha.cc/manual/account/kobo-offline-patch)。
-4. **KOReader（封闭式墨水屏推荐）**。安装漫画 OPDS 插件后，在 `OPDS catalog (Comic)` 填入 `http://<服务器IP>:25600/api/opds/v1.2` 与账号密码，支持章节直读、前后章节导航、章末切换下一章和双向进度同步。其他标准 OPDS 客户端可接入 `http://<服务器IP>:25600/opds/v1.2/catalog`，使用 OPDS-PSE 在线页流与 OpenSearch 搜索。[KOReader](https://koreader.rocks/) · [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)
+4. **KOReader（封闭式墨水屏推荐）**。优先推荐使用官方 **`mangaalpha.koplugin`** 原生插件直连 MangaAlpha 书架与服务端算力卸载；亦可安装漫画 OPDS 插件，在 `OPDS catalog (Comic)` 填入 `http://<服务器IP>:25600/api/opds/v1.2` 与账号密码逐章阅读并同步进度。其他标准 OPDS 客户端可接入 `http://<服务器IP>:25600/opds/v1.2/catalog`，使用 OPDS-PSE 在线页流与 OpenSearch 搜索。[KOReader](https://koreader.rocks/) · [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)
 5. **AI Agent 治理、外部增量入库与反馈契约**。携带 `Authorization: Bearer <API_KEY>` 请求 `GET /api/agent/v1/manifest` 可发现管理能力，自动化下载/同步脚本可调用 `POST /api/agent/v1/ingest/notify` 按路径触发防抖增量刷新（无需全库重扫）；遇到 Bug 优先推荐使用管理后台「官方反馈中心」或 [malpha.cc/feedback](https://malpha.cc/feedback) 一键提交（严禁让 Agent 读取或提交 `MAFB-` 反馈码），功能建议与备选 Bug 报告继续支持配套模板（[`bug_report.yml`](.github/ISSUE_TEMPLATE/bug_report.yml) / [`feature_request.yml`](.github/ISSUE_TEMPLATE/feature_request.yml)）的脱敏 Markdown 草稿交由用户审阅发布，疑似安全漏洞遵循 [SECURITY.md](SECURITY.md) 私下报告。[Agent API 参考手册](docs/AGENT_API.md)
 
 ---

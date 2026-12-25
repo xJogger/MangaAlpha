@@ -3,6 +3,7 @@ package httpserver
 import (
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 func TestRetiredEinkStaticGuideHeadAndBilingualContract(t *testing.T) {
 	f := newV33HTTPFixture(t, false, false)
+	reInlineEventAttr := regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)
 
 	for _, target := range []string{"/eink", "/eink/", "/eink/libraries", "/eink/series/any-series"} {
 		getReq := httptest.NewRequest(http.MethodGet, target, nil)
@@ -34,6 +36,9 @@ func TestRetiredEinkStaticGuideHeadAndBilingualContract(t *testing.T) {
 		lower := strings.ToLower(body)
 		if strings.Contains(lower, "<script") || strings.Contains(lower, "<link") {
 			t.Fatalf("GET %s retired guide must contain zero scripts and zero external stylesheets", target)
+		}
+		if reInlineEventAttr.MatchString(body) {
+			t.Fatalf("GET %s retired guide must contain zero inline JS event attributes", target)
 		}
 		for _, needle := range []string{
 			"#ffffff",

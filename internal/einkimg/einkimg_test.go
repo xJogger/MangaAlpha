@@ -636,6 +636,37 @@ func TestPresetsCanonicalHashAndContextCancellation(t *testing.T) {
 		t.Fatalf("descreen_adaptive=1 and descreen_adaptive=0 must not share CanonicalHash")
 	}
 
+	// Non-custom preset=fast + explicit descreen>0 without descreen_adaptive auto-enables adaptive gating,
+	// while bare fast, fast+descreen_adaptive=0, fast+descreen=0, and custom+descreen>0 preserve fixed/off behavior.
+	pFastWithDescreen, err := ParseQuery(url.Values{"preset": {"fast"}, "descreen": {"25"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pFastWithDescreen.Descreen != 25 || !pFastWithDescreen.DescreenAdaptive {
+		t.Fatalf("preset=fast&descreen=25 = %+v, want Descreen=25 DescreenAdaptive=true", pFastWithDescreen)
+	}
+	pFastExplicitOff, err := ParseQuery(url.Values{"preset": {"fast"}, "descreen": {"25"}, "descreen_adaptive": {"0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pFastExplicitOff.Descreen != 25 || pFastExplicitOff.DescreenAdaptive {
+		t.Fatalf("preset=fast&descreen=25&descreen_adaptive=0 = %+v, want DescreenAdaptive=false", pFastExplicitOff)
+	}
+	pFastZeroDescreen, err := ParseQuery(url.Values{"preset": {"fast"}, "descreen": {"0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pFastZeroDescreen.Descreen != 0 || pFastZeroDescreen.DescreenAdaptive {
+		t.Fatalf("preset=fast&descreen=0 = %+v, want DescreenAdaptive=false", pFastZeroDescreen)
+	}
+	pCustomWithDescreen, err := ParseQuery(url.Values{"preset": {"custom"}, "descreen": {"25"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pCustomWithDescreen.Descreen != 25 || pCustomWithDescreen.DescreenAdaptive {
+		t.Fatalf("preset=custom&descreen=25 = %+v, want DescreenAdaptive=false", pCustomWithDescreen)
+	}
+
 	// fit=original must NOT set AppliedOps.Fitted even when w/h are non-zero.
 	pOrig, err := ParseQuery(url.Values{"w": {"800"}, "h": {"1200"}, "fit": {"original"}})
 	if err != nil {

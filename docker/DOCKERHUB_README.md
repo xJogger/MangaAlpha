@@ -16,7 +16,7 @@
 
 - **多存储源与分层联合库**：统一聚合 115 Open API、服务器本地 / SMB 挂载目录与多账号 WebDAV（CloudDrive2 / OpenList / NAS），支持 OverlayFS 风格分层叠加联合库（卷级互补、上层覆盖、故障透明回退）与空挂载点防误删保护。
 - **零隐式拆包与按页流式读取**：扫库、离线元数据刮削与书架浏览阶段绝不读取归档内部字节；仅在实际翻页或显式维护时按需流式读取，支持普通与加密 ZIP / 非固实 RAR4·RAR5、无 DRM 漫画型 `.epub` / `.kepub.epub` 及 PDF（直抽 + PDFium Wasm 渲染）。
-- **全端阅读生态**：内置支持前端自动裁切白边与日漫双页对开的简体中文阅读器（`/reader/*`）、零滚动电纸书分页壳（`/eink`）、官方 Android 客户端、Kobo 无线书库同步与 `/kobo-send`、Mihon / Koharia（Komga REST + SSE）、KOReader OPDS（v1.2 + OPDS-PSE）以及 AI Agent 管理接口（`/api/agent/v1`）。
+- **全端阅读生态**：内置支持前端自动裁切白边与日漫双页对开的简体中文阅读器（`/reader/*`）、电纸书服务端算力卸载与双端原生纯黑白电纸书支持（官方 Android 双风味同源原生电纸书书架与 KOReader 插件 `mangaalpha.koplugin`，原网页 `/eink` 已退役为纯黑白零 JS 静态指引页）、Kobo 无线书库同步与 `/kobo-send`、Mihon / Koharia（Komga REST + SSE）、KOReader OPDS（v1.2 + OPDS-PSE）以及 AI Agent 管理接口（`/api/agent/v1`）。
 - **多源离线元数据与 Bangumi 中文镜像**：默认集成与官方同构的 Bangumi 中文简介增强镜像（`xJogger/bangumi-archive-zh`），支持声明式 `mangaalpha-repo-v1` 元数据市场、只读 Sidecar（FTS5 + SHA-1）索引、标签翻译词典、社区脱敏映射包与基于官方字段的精准 NSFW 分级隔离。
 - **三态省流与多用户分权**：支持全服/个人三态省流重采样（保留 `/raw` 无损原图）、`1` 主管理员 + `N` 普通用户分权隔离（书库白名单、阅读进度、重置墓碑、收藏夹、阅读列表、Bangumi 追踪与 NSFW 可见性按账号严格隔离）。
 

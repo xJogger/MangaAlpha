@@ -147,6 +147,9 @@ internal fun EinkServerSetupScreen(
     onTrustTofu: (TofuCertificateUntrustedException) -> Unit,
     onDismissTofu: () -> Unit,
     onCancel: () -> Unit,
+    isLocalMode: Boolean = false,
+    onSwitchToStandardMode: (() -> Unit)? = null,
+    onOpenPhoneSettings: (() -> Unit)? = null,
 ) {
     var urlInput by remember(initialUrl) { mutableStateOf(initialUrl) }
     val focusManager = LocalFocusManager.current
@@ -177,28 +180,38 @@ internal fun EinkServerSetupScreen(
                 style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                 color = colors.onBackground,
             )
-            if (canCancel) {
+            if (canCancel && !isLocalMode) {
                 EinkMonoButton(label = "返回", onClick = onCancel, enabled = !busy)
             }
         }
         EinkDivider(thickness = 2.dp)
 
         Text(
-            text = "配置远端书库服务器",
+            text = if (isLocalMode) "本机内嵌书库" else "配置远端书库服务器",
             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
             color = colors.onBackground,
         )
 
-        EinkMonoTextField(
-            value = urlInput,
-            onValueChange = { urlInput = it },
-            label = "服务器地址",
-            hint = "示例：http://nas.local:25600 或 https://manga.example.com（省略协议时默认补全 http://）",
-            enabled = !busy,
-            keyboardType = KeyboardType.Uri,
-            imeAction = ImeAction.Done,
-            onImeAction = ::submit,
-        )
+        if (isLocalMode) {
+            if (initialUrl.isNotBlank()) {
+                Text(
+                    text = "本机地址：${initialUrl.removePrefix("http://")}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onBackground,
+                )
+            }
+        } else {
+            EinkMonoTextField(
+                value = urlInput,
+                onValueChange = { urlInput = it },
+                label = "服务器地址",
+                hint = "示例：http://nas.local:25600 或 https://manga.example.com（省略协议时默认补全 http://）",
+                enabled = !busy,
+                keyboardType = KeyboardType.Uri,
+                imeAction = ImeAction.Done,
+                onImeAction = ::submit,
+            )
+        }
 
         if (!unclaimedHintUrl.isNullOrBlank()) {
             Column(
@@ -210,12 +223,16 @@ internal fun EinkServerSetupScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "服务端尚未初始化管理员",
+                    text = if (isLocalMode) "本机书库尚未初始化管理员" else "服务端尚未初始化管理员",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                     color = colors.onSurface,
                 )
                 Text(
-                    text = "请先在电脑或手机浏览器访问 $unclaimedHintUrl/setup 设置主管理员密码，完成后点击下方「连接检测」。",
+                    text = if (isLocalMode) {
+                        "首次使用本机书库需先设置主管理员密码：可点击下方「返回标准彩色模式」在本机完成初始化，或点击「打开手机端设置」开启局域网访问后在电脑或手机浏览器访问 /setup 完成初始化，完成后点击「连接检测」。"
+                    } else {
+                        "请先在电脑或手机浏览器访问 $unclaimedHintUrl/setup 设置主管理员密码，完成后点击下方「连接检测」。"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurface,
                 )
@@ -245,6 +262,12 @@ internal fun EinkServerSetupScreen(
             filled = true,
             modifier = Modifier.fillMaxWidth(),
         )
+
+        EinkStandardModeEscapeBar(
+            busy = busy,
+            onSwitchToStandardMode = onSwitchToStandardMode,
+            onOpenPhoneSettings = onOpenPhoneSettings,
+        )
     }
 
     if (pendingTofuError != null) {
@@ -267,6 +290,9 @@ internal fun EinkLoginScreen(
     onSwitchServer: () -> Unit,
     onTrustTofu: (TofuCertificateUntrustedException) -> Unit,
     onDismissTofu: () -> Unit,
+    isLocalMode: Boolean = false,
+    onSwitchToStandardMode: (() -> Unit)? = null,
+    onOpenPhoneSettings: (() -> Unit)? = null,
 ) {
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -299,20 +325,26 @@ internal fun EinkLoginScreen(
                 style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                 color = colors.onBackground,
             )
-            EinkMonoButton(
-                label = "换服务器",
-                onClick = {
-                    focusManager.clearFocus()
-                    keyboardController?.hide()
-                    onSwitchServer()
-                },
-                enabled = !busy,
-            )
+            if (!isLocalMode) {
+                EinkMonoButton(
+                    label = "换服务器",
+                    onClick = {
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                        onSwitchServer()
+                    },
+                    enabled = !busy,
+                )
+            }
         }
         EinkDivider(thickness = 2.dp)
 
         Text(
-            text = "服务器：$originUrl",
+            text = if (isLocalMode) {
+                "服务器：本机内嵌服务端（${originUrl.removePrefix("http://")}）"
+            } else {
+                "服务器：$originUrl"
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = colors.onBackground,
         )
@@ -388,6 +420,12 @@ internal fun EinkLoginScreen(
             filled = true,
             modifier = Modifier.fillMaxWidth(),
         )
+
+        EinkStandardModeEscapeBar(
+            busy = busy,
+            onSwitchToStandardMode = onSwitchToStandardMode,
+            onOpenPhoneSettings = onOpenPhoneSettings,
+        )
     }
 
     if (pendingTofuError != null) {
@@ -396,6 +434,48 @@ internal fun EinkLoginScreen(
             onTrust = { onTrustTofu(pendingTofuError) },
             onDismiss = onDismissTofu,
         )
+    }
+}
+
+@Composable
+private fun EinkStandardModeEscapeBar(
+    busy: Boolean,
+    onSwitchToStandardMode: (() -> Unit)?,
+    onOpenPhoneSettings: (() -> Unit)?,
+) {
+    if (!FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) return
+    if (onSwitchToStandardMode == null && onOpenPhoneSettings == null) return
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    EinkDivider()
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (onSwitchToStandardMode != null) {
+            EinkMonoButton(
+                label = "返回标准彩色模式",
+                onClick = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    onSwitchToStandardMode()
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        if (onOpenPhoneSettings != null) {
+            EinkMonoButton(
+                label = "打开手机端设置",
+                onClick = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    onOpenPhoneSettings()
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 

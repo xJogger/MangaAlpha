@@ -2,7 +2,7 @@
 
 MangaAlpha 官方 Android 客户端按设备形态拆分为两个独立共存的构建风味（同签名证书、不同包名，可同机并存）：
 
-- **标准版（`standard`）**：包名 `io.github.xjogger.mangaalpha`，发布资产 `mangaalpha-arm64.apk`，支持 Android 8.0+（`minSdk 26`）`arm64-v8a` 手机与平板。全新安装默认直入远端连接阅读器（网页壳 + 原生阅读器），可在「手机端设置」按需切换至**本机内嵌服务模式**或**电纸书模式**；从旧版服务器模式原地升级自动保留原有本机服务模式。
+- **标准版（`standard`）**：包名 `io.github.xjogger.mangaalpha`，发布资产 `mangaalpha-arm64.apk`，支持 Android 8.0+（`minSdk 26`）`arm64-v8a` 手机与平板。全新安装默认直入远端连接阅读器（网页壳 + 原生阅读器），可在「手机端设置」按需切换至**本机内嵌服务模式**或**电纸书模式**（与独立墨水屏专版同源共用零 WebView 原生纯黑白分页书架 `EinkBookshelfActivity`，支持远端与本机内嵌服务端直连）；从旧版服务器模式原地升级自动保留原有本机服务模式。
 - **独立墨水屏专版（`eink`）**：包名 `io.github.xjogger.mangaalpha.eink`（桌面名「MangaAlpha 墨水屏」），发布资产 `mangaalpha-eink.apk`，支持 Android 6.0+（`minSdk 23`）`arm64-v8a` + `armeabi-v7a` 墨水屏设备。**零 WebView、零内嵌 Go 服务、零 AI 模型体积负担**，采用纯黑白（`#000000`/`#FFFFFF`）无动画分页原生书架与设置页，内嵌官方 Let's Encrypt `ISRG Root X1/X2` 证书与按源 TOFU 自签证书钉扎、纯黑白原位异形气泡贴纸及跨服务器切换彻底清理，并支持专版自更新与免 ADB 硬件探测。
 
 ## 下载与安装
@@ -20,13 +20,13 @@ MangaAlpha 官方 Android 客户端按设备形态拆分为两个独立共存的
 
 远端连接不启动手机本地 Go 服务，也不显示常驻前台通知，按设备屏幕与交互特点提供两种入口：
 
-- **电纸书模式（连接远程服务器）**：面向开放式 Android 墨水屏设备。启动后优先加载 `/eink` 黑白零滚动分页书架（若连接的旧版服务端尚未提供 `/eink` 返回 `404`，自动平滑回退至标准书架 `/`），向服务端登记当前设备为电纸书，并始终默认使用原生阅读器（禁止切换网页阅读器）。实体键 `PageUp` / `PageDown`、左右方向键与音量键可直接驱动书架翻页。
+- **电纸书模式（原生纯黑白零 WebView 书架）**：面向开放式 Android 墨水屏设备。服务端旧版网页 `/eink` 已退役为纯黑白零 JS 静态指引页，标准版「电纸书模式」（同时支持远端服务器与本机内嵌服务端直连）与独立墨水屏专版（`mangaalpha-eink.apk`）均直接启动双风味同源的原生纯黑白零滚动分页书架 `EinkBookshelfActivity` 及内置原生阅读器（标准版可在设置页一键「返回标准彩色模式」或「打开手机端设置」）。实体键 `PageUp` / `PageDown`、左右方向键与音量键可直接驱动书架与阅读器翻页，配合服务端 `eink_offload_v1` 提供倍率自适应抗摩尔纹与 16 阶抖动卸载。
 - **阅读器模式（连接远程服务器）**：面向手机与平板。填入家庭 NAS、服务器或反向代理地址（支持局域网 HTTP 如 `http://<服务器IP>:25600` 与公网 HTTPS）即可使用完整全屏 WebView 书架（支持 Bangumi 同名合并、多版本切换、单篇一体化详情与加密包解锁）及内置原生阅读器。管理后台按账号权限开放，个人账号页可配置 Bangumi 追踪器与 Kobo 设备同步。
-- 两种远端入口均通过 Komga REST 与服务端按当前账号同步阅读进度、收藏夹、阅读列表、省流偏好与原生阅读器设置（`android.reader.*` 命名空间）。
+- 两种远端入口均通过 Komga REST 与服务端按当前账号同步阅读进度、收藏夹、阅读列表、省流偏好与原生阅读器设置（`android.reader.*` / `android.reader.eink.*` 命名空间）。
 
 ### 2. 本机内嵌服务架构（服务器 + 阅读器模式）
 
-适合在手机上独立管理书库。应用通过 `gomobile bind` 运行内嵌的纯 Go 服务，无需另行部署服务器。首次使用本机服务时设置管理员，可添加手机目录（SAF）、115 网盘或 WebDAV（如 CloudDrive2 / OpenList）。手机本地书库可以离线阅读。
+适合在手机或无 WebView 国产墨水屏上独立管理书库。应用通过 `gomobile bind` 运行内嵌的纯 Go 服务，无需另行部署服务器。首次使用本机服务时设置管理员，可添加手机目录（SAF）、115 网盘或 WebDAV（如 CloudDrive2 / OpenList）。手机本地书库可以离线阅读，并可在「手机端设置」直接切换为「以电纸书原生纯黑白书架打开本机书库」（保持回环 `127.0.0.1` 本机服务常驻在线，随时可切回标准彩色模式）。
 
 - **手机目录授权**。在「管理后台 → 书库 → 本地」点「选择手机目录」。应用保存系统选择器授予的目录 URI。若权限被撤销，重新选择同一目录即可恢复访问。
 - **局域网服务默认关闭**。内嵌服务默认只监听 `127.0.0.1`，应用通过内部凭据隔离回环访问。完成管理员密码初始化后，可在「手机端设置」开启「局域网访问」，额外监听 `0.0.0.0:<端口>`（默认端口 `25600`）。同局域网的浏览器和兼容客户端可使用有权限的账号访问。
@@ -54,7 +54,7 @@ MangaAlpha 官方 Android 客户端按设备形态拆分为两个独立共存的
 - **老旧系统 WebView（Chromium 80+）兼容加固与分级提示**。
   - 网页书架 SPA 与样式已全面向下兼容至 **Chromium 80+**（移除 ES2021 逻辑赋值、`app.css` 全量提供 `color-mix()` / `:where()` / `:has()` / `aspect-ratio` / `100dvh` 回退），原生注入脚本 `reader-return.js` 保持纯 ES5 语法，避免老旧 Android 8~11 手机及平板启动白屏或错位。
   - 客户端 `WebViewCompat` 优先从 WebView User-Agent 提取真实 `Chrome/<major>` 主版本号，仅对标准 Google/AOSP WebView 包名回退读取 `versionName`（避免将华为 ArkWeb 等厂商自有版本号误判为低版本），无法判定时按 fail-open 放行。
-  - 当检测到系统 WebView 内核 **低于 Chromium 80**（或加载主界面脚本触发致命 `SyntaxError`）时，自动弹出友好降级提示，引导切换电纸书纯 ES5 界面（`/eink`）或升级系统 WebView；当内核 **低于 Chromium 95** 时，在「手机端设置」及网页阅读器入口给出明确兼容提示，推荐继续使用内置 Mihon 原生阅读器或升级系统 WebView。
+  - 当检测到系统 WebView 内核 **低于 Chromium 80**（或加载主界面脚本触发致命 `SyntaxError` / 设备缺失 WebView 组件）时，自动弹出友好降级提示，引导一键切换内置原生纯黑白零 WebView 电纸书书架（远端与本机模式均支持）或升级系统 WebView；当内核 **低于 Chromium 95** 时，在「手机端设置」及网页阅读器入口给出明确兼容提示，推荐继续使用内置 Mihon 原生阅读器或升级系统 WebView。
 
 ## SAF 与 WebDAV 运行约束
 
@@ -64,7 +64,7 @@ MangaAlpha 官方 Android 客户端按设备形态拆分为两个独立共存的
 
 ## 开发、验证与签名
 
-代码按双风味目录组织：`android/app/src/main/` 为双风味共享核心（原生阅读器、TLS/TOFU、硬件全刷与探测、更新安装器，零 WebView / 零 `mobile.*`），`android/app/src/standard/` 承载 WebView 壳与 `gomobile` 本机服务，`android/app/src/eink/` 承载纯黑白零滚动原生书架与设置页。服务端二进制与镜像保持 `CGO_ENABLED=0`，独立于 Android 工具链。打包步骤见 [Android 打包流程](../.github/workflows/android-package.yml)。
+代码按双风味目录组织：`android/app/src/main/` 为双风味共享核心（双风味同源纯黑白零 WebView 原生电纸书书架 `EinkBookshelfActivity` 及 `eink/*.kt`、原生阅读器、TLS/TOFU、硬件全刷与探测、更新安装器，零 WebView / 零 `mobile.*`），`android/app/src/standard/` 承载 WebView 壳、`gomobile` 本机服务、标准版 `FlavorEinkHostBridge` 及 `.mabm` 模型资产，`android/app/src/eink/` 承载独立墨水屏专版入口 Manifest、零 WebView Cookie 存储与 `FlavorEinkHostBridge` 空桩（保持零 WebView / 零 Go / 零 `.mabm`）。服务端二进制与镜像保持 `CGO_ENABLED=0`，独立于 Android 工具链。打包步骤见 [Android 打包流程](../.github/workflows/android-package.yml)。
 
 - **本地双风味单测、Lint 与专版 APK 验核**：
   - 独立墨水屏专版（**无需 `fk115.aar`、Node 或 Go**）：运行 `gradle -p android --no-daemon :app:lintEinkRelease :app:assembleEinkRelease :app:testEinkDebugUnitTest`，并使用 `bash scripts/verify-android-eink-apk.sh android/app/build/outputs/apk/eink/release/app-eink-release-unsigned.apk` 执行 `.so` 白名单、16KB/4KB 对齐与零 `sdiv`/`udiv`/`vfma`、DEX 零 `WebView`/`mobile` 引用及 `minSdk 23` 四重门禁。

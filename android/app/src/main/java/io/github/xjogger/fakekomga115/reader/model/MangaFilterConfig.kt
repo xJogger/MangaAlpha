@@ -74,7 +74,7 @@ internal data class ReaderAntiMoireFilter(
     fun signature(): String {
         val s = sanitize()
         if (!s.enabled) return "none"
-        val fixedSuffix = if (!s.scaleAdaptive && s.descreen > 0) ":fixed" else ""
+        val fixedSuffix = if (!s.scaleAdaptive && (s.descreen > 0 || (s.sharpenEnabled && s.sharpenAmount > 0))) ":fixed" else ""
         return "am:${s.interpolation.wireValue}:${s.descreen}:${if (s.dotKeep) 1 else 0}:" +
             "${if (s.sharpenEnabled) 1 else 0}:${s.sharpenAmount}:${formatJsDecimal(s.sharpenRadius)}:${s.sharpenThreshold}$fixedSuffix"
     }

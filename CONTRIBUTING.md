@@ -29,7 +29,7 @@
 bash scripts/build-reader.sh
 
 # 前端 JS 语法、脚本单测与性能脚手架单测
-node scripts/ui-bundle.cjs --check && node --check internal/httpserver/static/eink/eink.js
+node scripts/ui-bundle.cjs --check && node --check android/app/src/main/assets/reader-return.js
 node --test scripts/*.test.cjs
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/perf -p 'test_*.py' -v
 

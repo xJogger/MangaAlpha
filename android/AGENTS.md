@@ -4,9 +4,9 @@
 
 ## 关键文件
 
-- `app/src/main/`：双风味共享核心（`NativeReaderActivity.kt`、阅读器页流/滤镜/气泡、`EinkRefreshHelper.kt`、`EinkDeviceProbe.kt`、`CompositeX509TrustManager.kt`/`TofuCertStore.kt`、`GitHubApkUpdater.java`/`UpdateInstaller.java`），严禁引入 `android.webkit` 与 `mobile.*`。
-- `app/src/standard/`：标准版（`minSdk 26`，`arm64-v8a`）WebView 壳、`MainActivity.java`、`SettingsActivity.java`、`ReaderService.java` 与 `OriginWebRequests.java`。
-- `app/src/eink/`：独立墨水屏专版（`minSdk 23`，`arm64-v8a` + `armeabi-v7a`，零 WebView/零 Go）纯黑白原生书架与设置页（`EinkBookshelfActivity.kt`、`EinkTheme.kt`、`EinkSettingsScreen.kt`）。
+- `app/src/main/`：双风味共享核心（`NativeReaderActivity.kt`、阅读器页流/滤镜/气泡、纯黑白原生电纸书书架与设置页 `EinkBookshelfActivity.kt`/`eink/EinkTheme.kt`/`eink/EinkSettingsScreen.kt`、`EinkRefreshHelper.kt`、`EinkDeviceProbe.kt`、`CompositeX509TrustManager.kt`/`TofuCertStore.kt`、`GitHubApkUpdater.java`/`UpdateInstaller.java`），严禁引入 `android.webkit` 与 `mobile.*`。
+- `app/src/standard/`：标准版（`minSdk 26`，`arm64-v8a`）WebView 壳、`MainActivity.java`、`SettingsActivity.java`、`ReaderService.java`、`OriginWebRequests.java`、宿主桥 `FlavorEinkHostBridge.java` 与双写 `PlatformCookieStore.java`。
+- `app/src/eink/`：独立墨水屏专版（`minSdk 23`，`arm64-v8a` + `armeabi-v7a`，零 WebView/零 Go/零 `.mabm`）入口 Manifest、5 档纯黑白图标、零 WebView 存根 `FlavorEinkHostBridge.kt` 与纯持久化 `PlatformCookieStore.kt`。
 - `app/src/test*`：共享与分风味 JVM、Robolectric 与 Roborazzi 单元测试。
 
 ## 硬边界（7 条）

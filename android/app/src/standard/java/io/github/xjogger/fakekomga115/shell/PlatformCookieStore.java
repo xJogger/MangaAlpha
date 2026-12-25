@@ -110,6 +110,26 @@ public final class PlatformCookieStore {
         }
     }
 
+    static String buildOriginUrlForCookie(Cookie c) {
+        if (c == null) return null;
+        String path = c.path();
+        if (path == null || path.isEmpty()) {
+            path = "/";
+        } else if (!path.startsWith("/")) {
+            path = "/" + path;
+        }
+        try {
+            return new HttpUrl.Builder()
+                    .scheme(c.secure() ? "https" : "http")
+                    .host(c.domain())
+                    .encodedPath(path)
+                    .build()
+                    .toString();
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
     private static void rehydrateCookieManager(List<StoredCookie> persisted) {
         CookieManager cm = safeCookieManager();
         if (cm == null) return;
@@ -117,8 +137,10 @@ public final class PlatformCookieStore {
             boolean wrote = false;
             for (StoredCookie stored : persisted) {
                 Cookie c = stored.cookie;
-                String scheme = c.secure() ? "https://" : "http://";
-                String originUrl = scheme + c.domain() + c.path();
+                String originUrl = buildOriginUrlForCookie(c);
+                if (originUrl == null) {
+                    continue;
+                }
                 String existing = filterNonEmptyCookies(cm.getCookie(originUrl));
                 if (existing != null && containsCookieName(existing, c.name())) {
                     continue;
@@ -161,23 +183,59 @@ public final class PlatformCookieStore {
 
     public static String getCookieHeader(String url) {
         if (url == null || url.isEmpty()) return null;
+        String cmHeader = null;
         CookieManager cm = safeCookieManager();
         if (cm != null) {
             try {
-                return filterNonEmptyCookies(cm.getCookie(url));
+                cmHeader = filterNonEmptyCookies(cm.getCookie(url));
             } catch (UnsatisfiedLinkError | RuntimeException ignored) {}
         }
 
         HttpUrl httpUrl = HttpUrl.parse(url);
-        if (httpUrl == null) return null;
-        List<Cookie> mirrorMatched = readMirrorMatched(httpUrl);
-        if (mirrorMatched.isEmpty()) return null;
+        List<Cookie> mirrorMatched = (httpUrl != null) ? readMirrorMatched(httpUrl) : Collections.emptyList();
+        String mirrorHeader = formatMirrorCookies(mirrorMatched);
+        if (cmHeader == null || cmHeader.trim().isEmpty()) {
+            return mirrorHeader;
+        }
+        if (mirrorHeader == null || mirrorHeader.trim().isEmpty()) {
+            return cmHeader;
+        }
+        return mergeCookieHeaders(cmHeader, mirrorMatched);
+    }
+
+    private static String formatMirrorCookies(List<Cookie> mirrorMatched) {
+        if (mirrorMatched == null || mirrorMatched.isEmpty()) return null;
         StringBuilder sb = new StringBuilder();
         for (Cookie c : mirrorMatched) {
+            if (c.name().isEmpty() || c.value().isEmpty()) continue;
             if (sb.length() > 0) sb.append("; ");
             sb.append(c.name()).append('=').append(c.value());
         }
-        return sb.toString();
+        return sb.length() == 0 ? null : sb.toString();
+    }
+
+    private static String mergeCookieHeaders(String cmHeader, List<Cookie> mirrorMatched) {
+        Set<String> presentNames = new LinkedHashSet<>();
+        StringBuilder sb = new StringBuilder();
+        for (String pair : cmHeader.split(";")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String name = pair.substring(0, eq).trim();
+            String value = pair.substring(eq + 1).trim();
+            if (name.isEmpty() || value.isEmpty()) continue;
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(name).append('=').append(value);
+            presentNames.add(name);
+        }
+        for (Cookie c : mirrorMatched) {
+            String name = c.name();
+            String value = c.value();
+            if (name.isEmpty() || value.isEmpty() || presentNames.contains(name)) continue;
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(name).append('=').append(value);
+            presentNames.add(name);
+        }
+        return sb.length() == 0 ? null : sb.toString();
     }
 
     public static void setCookie(String url, String setCookieHeader) {

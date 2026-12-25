@@ -1,4 +1,4 @@
-// INVARIANT(§6.8)
+// INVARIANT(§6.8, §6.12)
 
 package io.github.xjogger.fakekomga115.eink
 
@@ -8,6 +8,7 @@ import android.content.ContextWrapper
 import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -30,9 +32,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -417,217 +425,279 @@ internal fun EinkSettingsScreen(
                         else -> "尚未配置服务器"
                     }
                     val editionTag = if (BuildConfig.IS_EINK_EDITION) "独立墨水屏专版" else "标准版内嵌电纸书模式"
-
-                    EinkInfoBox {
-                        EinkKeyValueRow(
-                            label = "服务器",
-                            value = serverLabel,
-                        )
-                        EinkDivider()
-                        EinkKeyValueRow(
-                            label = "当前账号",
-                            value = username.ifBlank { "尚未登录" },
-                        )
-                        EinkDivider()
-                        EinkKeyValueRow(
-                            label = "当前版本",
-                            value = "v${installedVersion.removePrefix("v")} · $editionTag",
-                        )
-                    }
-
-                    if (!isLocalMode) {
-                        EinkInfoBox {
-                            Text(
-                                text = "已钉扎自签证书（TOFU）",
-                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                color = colors.onSurface,
-                            )
-                            val certSummary = when {
-                                pinnedCerts.isEmpty() -> "当前无已钉扎的自签证书指纹。"
-                                currentPinnedHash != null ->
-                                    "当前服务器已钉扎（共 ${pinnedCerts.size} 条）：${abbreviateFingerprint(currentPinnedHash)}"
-                                else -> "已钉扎 ${pinnedCerts.size} 个服务器的自签证书指纹。"
+                    val accountSpacing = if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) 6.dp else 8.dp
+                    val accountBlocks = buildList<@Composable () -> Unit> {
+                        add {
+                            EinkInfoBox {
+                                EinkKeyValueRow(
+                                    label = "服务器",
+                                    value = serverLabel,
+                                )
+                                EinkDivider()
+                                EinkKeyValueRow(
+                                    label = "当前账号",
+                                    value = username.ifBlank { "尚未登录" },
+                                )
+                                EinkDivider()
+                                EinkKeyValueRow(
+                                    label = "当前版本",
+                                    value = "v${installedVersion.removePrefix("v")} · $editionTag",
+                                )
                             }
-                            Text(
-                                text = certSummary,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.onSurface,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (pinnedCerts.isNotEmpty()) {
+                        }
+
+                        if (!isLocalMode) {
+                            add {
+                                EinkInfoBox {
+                                    Text(
+                                        text = "已钉扎自签证书（TOFU）",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                        color = colors.onSurface,
+                                    )
+                                    val certSummary = when {
+                                        pinnedCerts.isEmpty() -> "当前无已钉扎的自签证书指纹。"
+                                        currentPinnedHash != null ->
+                                            "当前服务器已钉扎（共 ${pinnedCerts.size} 条）：${abbreviateFingerprint(currentPinnedHash)}"
+                                        else -> "已钉扎 ${pinnedCerts.size} 个服务器的自签证书指纹。"
+                                    }
+                                    Text(
+                                        text = certSummary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSurface,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (pinnedCerts.isNotEmpty()) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            EinkMonoButton(
+                                                label = "管理证书 (${pinnedCerts.size})",
+                                                onClick = {
+                                                    certDialogPage = 0
+                                                    showCertDialog = true
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            if (normalizedCurrentOrigin != null && currentPinnedHash != null) {
+                                                EinkMonoButton(
+                                                    label = "撤销当前信任",
+                                                    onClick = {
+                                                        TofuCertStore.unpin(normalizedCurrentOrigin)
+                                                        pinnedCerts = TofuCertStore.listPinned()
+                                                        dialogNotice = EinkDialogNotice(
+                                                            title = "已撤销证书信任",
+                                                            message = "已移除 $normalizedCurrentOrigin 的自签证书指纹，下次连接将重新校验。",
+                                                        )
+                                                    },
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            add {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     EinkMonoButton(
-                                        label = "管理证书 (${pinnedCerts.size})",
-                                        onClick = {
-                                            certDialogPage = 0
-                                            showCertDialog = true
-                                        },
+                                        label = "切换服务器",
+                                        onClick = onSwitchServer,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    if (normalizedCurrentOrigin != null && currentPinnedHash != null) {
-                                        EinkMonoButton(
-                                            label = "撤销当前信任",
-                                            onClick = {
-                                                TofuCertStore.unpin(normalizedCurrentOrigin)
-                                                pinnedCerts = TofuCertStore.listPinned()
-                                                dialogNotice = EinkDialogNotice(
-                                                    title = "已撤销证书信任",
-                                                    message = "已移除 $normalizedCurrentOrigin 的自签证书指纹，下次连接将重新校验。",
-                                                )
-                                            },
+                                    EinkMonoButton(
+                                        label = "退出登录",
+                                        onClick = onLogout,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+
+                        if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+                            add {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    EinkMonoButton(
+                                        label = "返回标准彩色模式",
+                                        onClick = onSwitchToStandardMode,
+                                        filled = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    EinkMonoButton(
+                                        label = "打开手机端设置",
+                                        onClick = onOpenPhoneSettings,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    EinkPagedBlockColumn(
+                        blocks = accountBlocks,
+                        pageIndicatorPrefix = "账户",
+                        spacing = accountSpacing,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+                }
+
+                EinkSettingsPage.DISPLAY -> {
+                    val displaySpacing = if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) 6.dp else 8.dp
+                    val displayBlocks = buildList<@Composable () -> Unit> {
+                        // D-1: UI Theme (pure black & white dark mode)
+                        add {
+                            EinkToggleRow(
+                                label = "黑夜模式（纯黑底白字）",
+                                subtitle = "仅改变界面底色与文字，漫画画面是否反色由阅读器内独立控制",
+                                checked = prefs.darkMode,
+                                onToggle = { onPrefsChange(prefs.copy(darkMode = !prefs.darkMode)) },
+                            )
+                        }
+                        // D-6: Grid density
+                        add {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                EinkSettingSectionLabel("书架网格密度")
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    for (density in EinkGridDensity.entries) {
+                                        EinkMonoChip(
+                                            label = density.label,
+                                            selected = prefs.gridDensity == density,
+                                            onClick = { onPrefsChange(prefs.copy(gridDensity = density)) },
                                             modifier = Modifier.weight(1f),
                                         )
                                     }
                                 }
                             }
                         }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            EinkMonoButton(
-                                label = "切换服务器",
-                                onClick = onSwitchServer,
-                                modifier = Modifier.weight(1f),
+                        // D-7: Text scale
+                        add {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                EinkSettingSectionLabel("界面字号缩放")
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    for (scale in EinkTextScale.entries) {
+                                        EinkMonoChip(
+                                            label = scale.label,
+                                            selected = prefs.textScale == scale,
+                                            onClick = { onPrefsChange(prefs.copy(textScale = scale)) },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        // D-8: Shelf auto full refresh interval
+                        add {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                EinkSettingSectionLabel("书架自动全刷间隔")
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    for ((pagesInterval, label) in AUTO_FULL_REFRESH_OPTIONS) {
+                                        EinkMonoChip(
+                                            label = label,
+                                            selected = prefs.autoFullRefreshEveryPages == pagesInterval,
+                                            onClick = { onPrefsChange(prefs.copy(autoFullRefreshEveryPages = pagesInterval)) },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        // D-9: Clear local cover cache
+                        add {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                EinkMonoButton(
+                                    label = "清理本地封面缓存",
+                                    onClick = {
+                                        onClearCoverCache()
+                                        cacheClearedHint = true
+                                    },
+                                )
+                                if (cacheClearedHint) {
+                                    Text(
+                                        text = "已清理封面缓存",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                        color = colors.onBackground,
+                                    )
+                                }
+                            }
+                        }
+                        // Android-specific tail: hardware volume key page turning
+                        add {
+                            EinkToggleRow(
+                                label = "物理音量键翻书架页",
+                                checked = prefs.volumeKeysPageTurn,
+                                onToggle = { onPrefsChange(prefs.copy(volumeKeysPageTurn = !prefs.volumeKeysPageTurn)) },
                             )
-                            EinkMonoButton(
-                                label = "退出登录",
-                                onClick = onLogout,
-                                modifier = Modifier.weight(1f),
+                        }
+                        add {
+                            EinkToggleRow(
+                                label = "反转音量键翻页方向",
+                                checked = prefs.invertVolumeKeys,
+                                enabled = prefs.volumeKeysPageTurn,
+                                onToggle = { onPrefsChange(prefs.copy(invertVolumeKeys = !prefs.invertVolumeKeys)) },
                             )
+                        }
+                        // Standard-edition host bridge escape actions
+                        if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+                            add {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    EinkMonoButton(
+                                        label = "返回标准彩色模式",
+                                        onClick = onSwitchToStandardMode,
+                                        filled = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    EinkMonoButton(
+                                        label = "打开手机端设置",
+                                        onClick = onOpenPhoneSettings,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
                         }
                     }
 
-                    if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            EinkMonoButton(
-                                label = "返回标准彩色模式",
-                                onClick = onSwitchToStandardMode,
-                                filled = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                            EinkMonoButton(
-                                label = "打开手机端设置",
-                                onClick = onOpenPhoneSettings,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-                }
-
-                EinkSettingsPage.DISPLAY -> {
-                    EinkToggleRow(
-                        label = "黑夜模式（纯黑底白字）",
-                        subtitle = "仅改变界面底色与文字，漫画画面是否反色由阅读器内独立控制",
-                        checked = prefs.darkMode,
-                        onToggle = { onPrefsChange(prefs.copy(darkMode = !prefs.darkMode)) },
+                    EinkPagedBlockColumn(
+                        blocks = displayBlocks,
+                        pageIndicatorPrefix = "显示",
+                        spacing = displaySpacing,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
                     )
-
-                    EinkSettingSectionLabel("书架网格密度")
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        for (density in EinkGridDensity.entries) {
-                            EinkMonoChip(
-                                label = density.label,
-                                selected = prefs.gridDensity == density,
-                                onClick = { onPrefsChange(prefs.copy(gridDensity = density)) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-
-                    EinkSettingSectionLabel("界面字号缩放")
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        for (scale in EinkTextScale.entries) {
-                            EinkMonoChip(
-                                label = scale.label,
-                                selected = prefs.textScale == scale,
-                                onClick = { onPrefsChange(prefs.copy(textScale = scale)) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-
-                    EinkToggleRow(
-                        label = "物理音量键翻书架页",
-                        checked = prefs.volumeKeysPageTurn,
-                        onToggle = { onPrefsChange(prefs.copy(volumeKeysPageTurn = !prefs.volumeKeysPageTurn)) },
-                    )
-
-                    EinkToggleRow(
-                        label = "反转音量键翻页方向",
-                        checked = prefs.invertVolumeKeys,
-                        enabled = prefs.volumeKeysPageTurn,
-                        onToggle = { onPrefsChange(prefs.copy(invertVolumeKeys = !prefs.invertVolumeKeys)) },
-                    )
-
-                    EinkSettingSectionLabel("书架自动全刷间隔")
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        for ((pagesInterval, label) in AUTO_FULL_REFRESH_OPTIONS) {
-                            EinkMonoChip(
-                                label = label,
-                                selected = prefs.autoFullRefreshEveryPages == pagesInterval,
-                                onClick = { onPrefsChange(prefs.copy(autoFullRefreshEveryPages = pagesInterval)) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        EinkMonoButton(
-                            label = "清理本地封面缓存",
-                            onClick = {
-                                onClearCoverCache()
-                                cacheClearedHint = true
-                            },
-                        )
-                        if (cacheClearedHint) {
-                            Text(
-                                text = "已清理封面缓存",
-                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                color = colors.onBackground,
-                            )
-                        }
-                    }
-
-                    if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            EinkMonoButton(
-                                label = "返回标准彩色模式",
-                                onClick = onSwitchToStandardMode,
-                                filled = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                            EinkMonoButton(
-                                label = "打开手机端设置",
-                                onClick = onOpenPhoneSettings,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
                 }
 
                 EinkSettingsPage.OFFLOAD -> {
@@ -1187,6 +1257,169 @@ internal fun EinkSettingsScreen(
                 )
             }
         }
+    }
+}
+
+private data class SettingsBlockProbeKey(val index: Int)
+private data class SettingsBlockVisibleKey(val index: Int)
+
+/**
+ * Height-driven automatic sub-pagination container isomorphic to `EinkModalSheet`:
+ * keeps zero vertical scrollbars and prevents bottom clipping at 1.30x font scale,
+ * 6-inch 300 PPI viewports, or landscape orientation.
+ */
+@Composable
+private fun EinkPagedBlockColumn(
+    blocks: List<@Composable () -> Unit>,
+    pageIndicatorPrefix: String,
+    spacing: Dp,
+    modifier: Modifier = Modifier,
+) {
+    var requestedSubPage by remember(pageIndicatorPrefix) { mutableIntStateOf(0) }
+    SubcomposeLayout(modifier = modifier) { constraints ->
+        val width = constraints.maxWidth.coerceAtLeast(0)
+        val maxHeight = constraints.maxHeight.coerceAtLeast(0)
+        val spacingPx = spacing.roundToPx()
+        val rowConstraints = Constraints.fixedWidth(width)
+
+        // Height probes are measured at the same width, never placed, and stripped from semantics.
+        val heights = blocks.mapIndexed { index, block ->
+            subcompose(SettingsBlockProbeKey(index)) {
+                Box(Modifier.fillMaxWidth().clearAndSetSemantics {}) { block() }
+            }.single().measure(rowConstraints).height
+        }
+        val totalWithoutPager = heights.sum() + (heights.size - 1).coerceAtLeast(0) * spacingPx
+        val needsSubPaging = heights.size > 1 && totalWithoutPager > maxHeight
+
+        val subPagerHeight = if (needsSubPaging) {
+            subcompose("sub_pager_probe") {
+                Box(Modifier.fillMaxWidth().clearAndSetSemantics {}) {
+                    EinkSubPagerBar(
+                        prefix = pageIndicatorPrefix,
+                        page = 1,
+                        total = 2,
+                        onPrevious = {},
+                        onNext = {},
+                    )
+                }
+            }.single().measure(rowConstraints).height
+        } else {
+            0
+        }
+
+        val starts = mutableListOf(0)
+        if (needsSubPaging) {
+            val bodyHeight = (maxHeight - subPagerHeight - spacingPx).coerceAtLeast(1)
+            var used = 0
+            for (index in heights.indices) {
+                val gap = if (index > starts.last()) spacingPx else 0
+                if (index > starts.last() && used + gap + heights[index] > bodyHeight) {
+                    starts.add(index)
+                    used = 0
+                }
+                used += (if (index > starts.last()) spacingPx else 0) + heights[index]
+            }
+        }
+
+        val lastSubPage = starts.lastIndex
+        val safePage = requestedSubPage.coerceIn(0, lastSubPage)
+        val sliceStart = starts[safePage]
+        val sliceEnd = starts.getOrNull(safePage + 1) ?: blocks.size
+
+        val visiblePlaceables = (sliceStart until sliceEnd).map { index ->
+            subcompose(SettingsBlockVisibleKey(index)) {
+                Box(Modifier.fillMaxWidth()) { blocks[index]() }
+            }.single().measure(rowConstraints)
+        }
+
+        val subPagerPlaceable = subcompose("sub_pager") {
+            LaunchedEffect(lastSubPage) {
+                if (requestedSubPage > lastSubPage) requestedSubPage = lastSubPage
+            }
+            if (lastSubPage > 0) {
+                EinkSubPagerBar(
+                    prefix = pageIndicatorPrefix,
+                    page = safePage + 1,
+                    total = starts.size,
+                    onPrevious = { if (requestedSubPage > 0) requestedSubPage-- },
+                    onNext = { if (requestedSubPage < lastSubPage) requestedSubPage++ },
+                )
+            }
+        }.singleOrNull()?.measure(rowConstraints)
+
+        layout(width, maxHeight) {
+            var y = 0
+            for (placeable in visiblePlaceables) {
+                placeable.placeRelative(0, y)
+                y += placeable.height + spacingPx
+            }
+            if (subPagerPlaceable != null) {
+                subPagerPlaceable.placeRelative(0, (maxHeight - subPagerPlaceable.height).coerceAtLeast(0))
+            }
+        }
+    }
+}
+
+@Composable
+private fun EinkSubPagerBar(
+    prefix: String,
+    page: Int,
+    total: Int,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(modifier = Modifier.fillMaxWidth()) {
+        EinkDivider()
+        Spacer(modifier = Modifier.height(4.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            EinkCompactPagerButton(
+                label = "上子页",
+                enabled = page > 1,
+                onClick = onPrevious,
+            )
+            Text(
+                text = "$prefix $page/$total",
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                color = colors.onBackground,
+            )
+            EinkCompactPagerButton(
+                label = "下子页",
+                enabled = page < total,
+                onClick = onNext,
+            )
+        }
+    }
+}
+
+@Composable
+private fun EinkCompactPagerButton(
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .heightIn(min = 36.dp)
+            .background(colors.background)
+            .border(if (enabled) 2.dp else 1.dp, colors.outline)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = if (enabled) FontWeight.Bold else FontWeight.Normal,
+            ),
+            color = colors.onBackground,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 

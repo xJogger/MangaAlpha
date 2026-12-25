@@ -332,6 +332,145 @@ class EinkBookshelfScreenshotGateTest {
         verifySettingsAllFivePages(tag = "1404x1872", expectedW = 1404, expectedH = 1872, captureAllPages = false)
     }
 
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH_300PPI)
+    fun settingsDisplay130xScaleCompact6Inch300PpiAutoPaginatesWithoutClippingAndKeepsBottomActionsVisible() {
+        var switchedToStandard = false
+        var openedPhoneSettings = false
+        compose.setContent {
+            EinkMonoTheme(textScale = EinkTextScale.EXTRA_LARGE) {
+                EinkSettingsScreen(
+                    originUrl = "https://manga.example.com",
+                    username = "eink_reader",
+                    prefs = EinkShelfPrefs(
+                        gridDensity = EinkGridDensity.STANDARD,
+                        textScale = EinkTextScale.EXTRA_LARGE,
+                        volumeKeysPageTurn = true,
+                        invertVolumeKeys = false,
+                        autoFullRefreshEveryPages = 5,
+                    ),
+                    onSwitchToStandardMode = { switchedToStandard = true },
+                    onOpenPhoneSettings = { openedPhoneSettings = true },
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("显示").performClick()
+        compose.waitForIdle()
+
+        assertNoScrollableNodes()
+        compose.onNodeWithText("显示与操控").assertFullyDisplayed()
+        compose.onNodeWithText("黑夜模式（纯黑底白字）").assertFullyDisplayed()
+        compose.onNodeWithText("下子页").assertFullyDisplayed()
+
+        val expectedInOrder = buildList {
+            add("黑夜模式（纯黑底白字）")
+            add("书架网格密度")
+            add("界面字号缩放")
+            add("书架自动全刷间隔")
+            add("清理本地封面缓存")
+            add("物理音量键翻书架页")
+            add("反转音量键翻页方向")
+            if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+                add("返回标准彩色模式")
+                add("打开手机端设置")
+            }
+        }
+        val observed = linkedSetOf<String>()
+        var subPagesVisited = 0
+        while (subPagesVisited < 6) {
+            subPagesVisited++
+            assertNoScrollableNodes()
+            for (label in expectedInOrder) {
+                if (compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()) {
+                    compose.onNodeWithText(label).assertFullyDisplayed()
+                    observed.add(label)
+                }
+            }
+            val nextNodes = compose.onAllNodesWithText("下子页").fetchSemanticsNodes()
+            if (nextNodes.isEmpty()) break
+            val isDisabled = nextNodes.single().config.getOrNull(SemanticsProperties.Disabled) != null
+            if (isDisabled) break
+            compose.onNodeWithText("下子页").assertFullyDisplayed().performClick()
+            compose.waitForIdle()
+        }
+
+        assertTrue("1.30x compact 6-inch 300 PPI viewport must engage auto sub-pagination", subPagesVisited >= 2)
+        assertEquals(
+            "Every Display item must appear unclipped in strict D3 order across sub-pages",
+            expectedInOrder,
+            observed.toList(),
+        )
+        if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+            compose.onNodeWithText("打开手机端设置").assertFullyDisplayed().performClick()
+            compose.onNodeWithText("返回标准彩色模式").assertFullyDisplayed().performClick()
+            compose.waitForIdle()
+            assertTrue("Standard-edition phone settings escape button must remain clickable at 1.30x", openedPhoneSettings)
+            assertTrue("Standard-edition color-mode escape button must remain clickable at 1.30x", switchedToStandard)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH)
+    fun settingsDisplay130xScale6Inch600x800ZeroScrollPureMonochromeAndAllItemsReachable() {
+        compose.setContent {
+            EinkMonoTheme(textScale = EinkTextScale.EXTRA_LARGE) {
+                EinkSettingsScreen(
+                    originUrl = "https://manga.example.com",
+                    username = "eink_reader",
+                    prefs = EinkShelfPrefs(
+                        gridDensity = EinkGridDensity.STANDARD,
+                        textScale = EinkTextScale.EXTRA_LARGE,
+                        volumeKeysPageTurn = true,
+                        invertVolumeKeys = false,
+                        autoFullRefreshEveryPages = 5,
+                    ),
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("显示").performClick()
+        compose.waitForIdle()
+
+        val expectedLabels = buildList {
+            add("黑夜模式（纯黑底白字）")
+            add("书架网格密度")
+            add("界面字号缩放")
+            add("书架自动全刷间隔")
+            add("清理本地封面缓存")
+            add("物理音量键翻书架页")
+            add("反转音量键翻页方向")
+            if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+                add("返回标准彩色模式")
+                add("打开手机端设置")
+            }
+        }
+        val seen = linkedSetOf<String>()
+        var pageIdx = 0
+        while (pageIdx < 6) {
+            pageIdx++
+            assertNoScrollableNodes()
+            for (label in expectedLabels) {
+                if (compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()) {
+                    compose.onNodeWithText(label).assertFullyDisplayed()
+                    seen.add(label)
+                }
+            }
+            if (pageIdx == 1) {
+                val file = screenshot("eink-settings-display-130x-600x800")
+                compose.onRoot().captureRoboImage(file)
+                assertRootScreenshotPurity(file, expectedW = 600, expectedH = 800)
+            }
+            val nextNodes = compose.onAllNodesWithText("下子页").fetchSemanticsNodes()
+            if (nextNodes.isEmpty()) break
+            val isDisabled = nextNodes.single().config.getOrNull(SemanticsProperties.Disabled) != null
+            if (isDisabled) break
+            compose.onNodeWithText("下子页").assertFullyDisplayed().performClick()
+            compose.waitForIdle()
+        }
+        assertEquals(expectedLabels, seen.toList())
+    }
+
     // -------------------------------------------------------------------------
     // 4b. Pure Black & White Dark Mode (Decision D1) Purity & Reader Modal Sheet
     // -------------------------------------------------------------------------
@@ -968,20 +1107,32 @@ class EinkBookshelfScreenshotGateTest {
         compose.onRoot().captureRoboImage(accountFile)
         assertRootScreenshotPurity(accountFile, expectedW, expectedH)
 
-        // Page 2/5: Display & Controls (including pure B&W dark mode switch)
+        // Page 2/5: Display & Controls (including pure B&W dark mode switch + D3 item order)
         compose.onNodeWithText("下一页").performClick()
         compose.waitForIdle()
         assertNoScrollableNodes()
         compose.onNodeWithText("显示与操控").assertFullyDisplayed()
-        compose.onNodeWithText("黑夜模式（纯黑底白字）").assertFullyDisplayed()
-        compose.onNodeWithText("书架网格密度").assertFullyDisplayed()
-        compose.onNodeWithText("物理音量键翻书架页").assertFullyDisplayed()
-        compose.onNodeWithText("书架自动全刷间隔").assertFullyDisplayed()
-        compose.onNodeWithText("清理本地封面缓存").assertFullyDisplayed()
+        val darkTop = compose.onNodeWithText("黑夜模式（纯黑底白字）").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
+        val gridTop = compose.onNodeWithText("书架网格密度").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
+        val scaleTop = compose.onNodeWithText("界面字号缩放").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
+        val refreshTop = compose.onNodeWithText("书架自动全刷间隔").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
+        val cacheTop = compose.onNodeWithText("清理本地封面缓存").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
+        val volTop = compose.onNodeWithText("物理音量键翻书架页").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
+        val invVolTop = compose.onNodeWithText("反转音量键翻页方向").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
+        assertTrue("D-1 dark mode must precede D-6 grid density", darkTop < gridTop)
+        assertTrue("D-6 grid density must precede D-7 text scale", gridTop < scaleTop)
+        assertTrue("D-7 text scale must precede D-8 auto full refresh", scaleTop < refreshTop)
+        assertTrue("D-8 auto full refresh must precede D-9 cover cache clear", refreshTop < cacheTop)
+        assertTrue("D-9 cover cache clear must precede Android volume key toggle", cacheTop < volTop)
+        assertTrue("Volume key toggle must precede invert volume key toggle", volTop < invVolTop)
+        if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+            val switchTop = compose.onNodeWithText("返回标准彩色模式").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
+            assertTrue("Android volume key toggles must precede standard-mode switch buttons", invVolTop < switchTop)
+        }
         compose.onNodeWithText("第 2 / 5 页 · 显示").assertFullyDisplayed()
         val displayFile = screenshot("eink-settings-display-$tag")
         compose.onRoot().captureRoboImage(displayFile)
-        assertRootScreenshotPurity(displayFile, expectedW, expectedH)
+        assertRootScreenshotPurity(displayFile, expectedW = expectedW, expectedH = expectedH)
 
         // Page 3/5: Server Real-Time Compute Offload (collapsed 4-axis + expanded advanced tuning, zero scroll)
         compose.onNodeWithText("下一页").performClick()
@@ -1576,6 +1727,7 @@ class EinkBookshelfScreenshotGateTest {
         const val PURE_WHITE = 0xFFFFFFFF.toInt()
         const val TEXT_AA_EXPAND_PX = 2
         const val QUALIFIER_6_INCH = "zh-rCN-w600dp-h800dp-notnight-mdpi"
+        const val QUALIFIER_6_INCH_300PPI = "zh-rCN-w410dp-h548dp-notnight-xhdpi"
         const val QUALIFIER_6_INCH_SHORT_IME = "zh-rCN-w600dp-h420dp-notnight-mdpi"
         // 702x936 dp at xhdpi (320dpi, closest standard density to 300PPI) = exact 1404x1872 px
         const val QUALIFIER_10_3_INCH = "zh-rCN-w702dp-h936dp-notnight-xhdpi"

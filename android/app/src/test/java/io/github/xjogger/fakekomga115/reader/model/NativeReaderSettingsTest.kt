@@ -330,6 +330,32 @@ class NativeReaderSettingsTest {
         assertFalse(explicitFixed.scaleAdaptive)
         assertTrue(explicitFixed.signature().endsWith(":fixed"))
 
+        // Align :fixed boundary with web ReaderFilterTypes.ts: descreen==0 with active sharpen > 0 also appends :fixed.
+        val sharpenOnlyFixed = ReaderAntiMoireFilter(
+            enabled = true,
+            interpolation = ResizeInterpolationMode.MITCHELL,
+            descreen = 0,
+            sharpenEnabled = true,
+            sharpenAmount = 40,
+            scaleAdaptive = false,
+        )
+        assertTrue(
+            "descreen=0, sharpenEnabled=true, sharpenAmount=40, scaleAdaptive=false must append :fixed",
+            sharpenOnlyFixed.signature().endsWith(":fixed"),
+        )
+        assertFalse(
+            "descreen=0 with sharpenEnabled=false must not append :fixed",
+            sharpenOnlyFixed.copy(sharpenEnabled = false).signature().endsWith(":fixed"),
+        )
+        assertFalse(
+            "descreen=0 with sharpenAmount=0 must not append :fixed",
+            sharpenOnlyFixed.copy(sharpenAmount = 0).signature().endsWith(":fixed"),
+        )
+        assertFalse(
+            "scaleAdaptive=true must not append :fixed",
+            sharpenOnlyFixed.copy(scaleAdaptive = true).signature().endsWith(":fixed"),
+        )
+
         // E-ink dedicated quick preset check.
         val einkPreset = MangaFilterPresetId.EINK_CLEAN_CONTRAST
         assertTrue(einkPreset.einkOnly)

@@ -4,8 +4,8 @@
     "android/app/src/main/java/io/github/xjogger/fakekomga115/eink/EinkSetupAndLoginScreen.kt": {
       "file_count": 1,
       "kind": "file",
-      "prod_sha256": "e4437839c2bae4866033dcfd33490bc7c54734ab653bddd92283101477110a4f",
-      "reason": "纯声明式墨水屏首次配置与登录表单 UI（已迁入 src/main 双风味共享，适配黑夜模式 MaterialTheme.colorScheme，认证请求由外层处理）"
+      "prod_sha256": "455caa27f66768bab84eff4c0bbbd6e3af312e76dc44b0a6ca23315fccfd8626",
+      "reason": "纯声明式墨水屏首次配置与登录表单 UI（双风味共享，适配黑夜模式与本机模式逃生按钮，认证与状态转换均由外层处理）"
     }
   }
 }

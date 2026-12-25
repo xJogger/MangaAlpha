@@ -1,12 +1,20 @@
 package einkimg
 
 import (
+	"encoding/hex"
+	"encoding/json"
 	"image"
 	"image/color"
 	"math"
+	"os"
+	"path/filepath"
 	"sort"
 	"testing"
 )
+
+type pointF struct {
+	X, Y float64
+}
 
 // syntheticTargetLayout records exact deterministic zone boundaries and fine stroke
 // center coordinates for the three-zone B4 quantitative quality gate chart.
@@ -15,8 +23,10 @@ type syntheticTargetLayout struct {
 
 	// Zone A (top-left quadrant): high-contrast 1px / 2px / 3px pure-black strokes on pure white.
 	ZoneA image.Rectangle
-	// Recorded stroke sample points in source coordinates, grouped by stroke thickness (1, 2, 3 px).
+	// Recorded 1D single-line stroke sample points in source coordinates, grouped by stroke thickness (1, 2, 3 px).
 	StrokeSamples map[int][]image.Point
+	// Recorded intersecting H+V stroke-core sample points (kanji/glyph crossings), isomorphic to Web B4 chart.
+	IntersectionSamples map[int][]pointF
 
 	// Zone B (top-right quadrant): 45-degree periodic halftone screentones (left half P=3, right half P=4).
 	ZoneB image.Rectangle
@@ -40,12 +50,13 @@ func buildB4SyntheticTarget(w, h int) (*image.Gray, syntheticTargetLayout) {
 	midY := h / 2
 
 	layout := syntheticTargetLayout{
-		W:             w,
-		H:             h,
-		ZoneA:         image.Rect(0, 0, midX, midY),
-		StrokeSamples: map[int][]image.Point{1: nil, 2: nil, 3: nil},
-		ZoneB:         image.Rect(midX, 0, w, midY),
-		ZoneC:         image.Rect(0, midY, w, h),
+		W:                   w,
+		H:                   h,
+		ZoneA:               image.Rect(0, 0, midX, midY),
+		StrokeSamples:       map[int][]image.Point{1: nil, 2: nil, 3: nil},
+		IntersectionSamples: map[int][]pointF{1: nil, 2: nil, 3: nil},
+		ZoneB:               image.Rect(midX, 0, w, midY),
+		ZoneC:               image.Rect(0, midY, w, h),
 	}
 
 	setBlack := func(x, y int) {
@@ -54,21 +65,48 @@ func buildB4SyntheticTarget(w, h int) (*image.Gray, syntheticTargetLayout) {
 		}
 	}
 
-	// Zone A: High-contrast 1px / 2px / 3px horizontal, vertical, and diagonal black strokes
-	// on pure white (uniform pitch 16px >= 6px so neighboring strokes never physically alias
-	// and each thickness band has balanced sample representation).
-	pad := 32
-	blockW := (midX - pad*2) / 3
+	// Zone A: High-contrast 1px / 2px / 3px intersecting H+V stroke grids (kanji/glyph cores)
+	// plus 1D horizontal, vertical, and 45-degree diagonal strokes on pure white
+	// (spacing >= 16px >= 6px so neighboring strokes never physically alias).
+	pad := 24
+	blockW := (midX - pad*2) / 4
 	blockH := (midY - pad*2) / 3
 	thicknesses := []int{1, 2, 3}
 	const strokePitch = 16
+	const gridStep = 24
 	for rowIdx, thickness := range thicknesses {
 		by0 := pad + rowIdx*blockH
-		by1 := by0 + blockH - 16
+		by1 := by0 + blockH - 12
 
-		// Column 0: horizontal strokes
-		hx0 := pad
-		hx1 := hx0 + blockW - 16
+		// Column 0: intersecting horizontal + vertical stroke grid (isomorphic to Web B4 Zone A)
+		ix0 := pad
+		ix1 := ix0 + blockW - 12
+		var gridXs []int
+		for cx := ix0 + 10; cx+thickness < ix1-10; cx += gridStep {
+			gridXs = append(gridXs, cx)
+			for y := by0 + 8; y < by1-8; y++ {
+				for dx := 0; dx < thickness; dx++ {
+					setBlack(cx+dx, y)
+				}
+			}
+		}
+		for cy := by0 + 12; cy+thickness < by1-12; cy += gridStep {
+			for x := ix0 + 8; x < ix1-8; x++ {
+				for dy := 0; dy < thickness; dy++ {
+					setBlack(x, cy+dy)
+				}
+			}
+			for _, cx := range gridXs {
+				layout.IntersectionSamples[thickness] = append(layout.IntersectionSamples[thickness], pointF{
+					X: float64(cx) + float64(thickness-1)*0.5,
+					Y: float64(cy) + float64(thickness-1)*0.5,
+				})
+			}
+		}
+
+		// Column 1: 1D horizontal strokes
+		hx0 := pad + blockW
+		hx1 := hx0 + blockW - 12
 		for y := by0 + 16; y+thickness < by1-16; y += strokePitch {
 			for dy := 0; dy < thickness; dy++ {
 				for x := hx0 + 8; x < hx1-8; x++ {
@@ -81,9 +119,9 @@ func buildB4SyntheticTarget(w, h int) (*image.Gray, syntheticTargetLayout) {
 			}
 		}
 
-		// Column 1: vertical strokes
-		vx0 := pad + blockW
-		vx1 := vx0 + blockW - 16
+		// Column 2: 1D vertical strokes
+		vx0 := pad + 2*blockW
+		vx1 := vx0 + blockW - 12
 		for x := vx0 + 16; x+thickness < vx1-16; x += strokePitch {
 			for dx := 0; dx < thickness; dx++ {
 				for y := by0 + 8; y < by1-8; y++ {
@@ -96,9 +134,9 @@ func buildB4SyntheticTarget(w, h int) (*image.Gray, syntheticTargetLayout) {
 			}
 		}
 
-		// Column 2: 45-degree diagonal strokes with full thickness x thickness brush
-		dx0 := pad + 2*blockW
-		dx1 := dx0 + blockW - 16
+		// Column 3: 45-degree diagonal strokes with full thickness x thickness brush
+		dx0 := pad + 3*blockW
+		dx1 := dx0 + blockW - 12
 		diagSpan := min(dx1-dx0-16, by1-by0-16)
 		const diagPitch = 20
 		for offset := -diagSpan / 2; offset <= diagSpan/2; offset += diagPitch {
@@ -314,29 +352,67 @@ func TestSharpnessGateB4_1_Near1To1PassthroughAndIdentity(t *testing.T) {
 	scaleY := 1504.0 / 1706.0
 	overallMinLuma := 255
 	for _, thickness := range []int{1, 2, 3} {
-		minLuma := 255
-		for _, pt := range layout1280.StrokeSamples[thickness] {
-			dx := clampInt(int(math.Floor((float64(pt.X)+0.5)*scaleX)), 0, 1127)
-			dy := clampInt(int(math.Floor((float64(pt.Y)+0.5)*scaleY)), 0, 1503)
-			// Check 3x3 neighborhood around projected stroke center to account for fractional phase.
+		// Check intersecting H+V stroke cores for ALL thicknesses (1px, 2px, 3px).
+		// Note: Mitchell (B=1/3, C=1/3) is an approximating cubic with h(0)=8/9, so at r=0.88
+		// a 1px cross has an analytical pure-Mitchell floor of ~12 (<=15) while 2px/3px hit 0 (<=5).
+		interMin := 255
+		pureInterMin := 255
+		if len(layout1280.IntersectionSamples[thickness]) == 0 {
+			t.Fatalf("B4-1 r=0.88 missing %dpx intersection samples", thickness)
+		}
+		for _, pt := range layout1280.IntersectionSamples[thickness] {
+			dx := clampInt(int(math.Round((pt.X+0.5)*scaleX-0.5)), 0, 1127)
+			dy := clampInt(int(math.Round((pt.Y+0.5)*scaleY-0.5)), 0, 1503)
 			for oy := max(0, dy-1); oy <= min(1503, dy+1); oy++ {
 				for ox := max(0, dx-1); ox <= min(1127, dx+1); ox++ {
-					if v := int(gray088.GrayAt(ox, oy).Y); v < minLuma {
-						minLuma = v
+					if v := int(gray088.GrayAt(ox, oy).Y); v < interMin {
+						interMin = v
+					}
+					if v := int(grayPure088.GrayAt(ox, oy).Y); v < pureInterMin {
+						pureInterMin = v
 					}
 				}
 			}
 		}
-		if minLuma < overallMinLuma {
-			overallMinLuma = minLuma
+		// Check 1D single-line stroke centers as well (including 1px parity vs pure Mitchell).
+		lineMin := 255
+		pureLineMin := 255
+		for _, pt := range layout1280.StrokeSamples[thickness] {
+			dx := clampInt(int(math.Floor((float64(pt.X)+0.5)*scaleX)), 0, 1127)
+			dy := clampInt(int(math.Floor((float64(pt.Y)+0.5)*scaleY)), 0, 1503)
+			for oy := max(0, dy-1); oy <= min(1503, dy+1); oy++ {
+				for ox := max(0, dx-1); ox <= min(1127, dx+1); ox++ {
+					if v := int(gray088.GrayAt(ox, oy).Y); v < lineMin {
+						lineMin = v
+					}
+					if v := int(grayPure088.GrayAt(ox, oy).Y); v < pureLineMin {
+						pureLineMin = v
+					}
+				}
+			}
 		}
-		t.Logf("B4-1 r=0.88 Zone A %dpx stroke minLuma = %d", thickness, minLuma)
-		if thickness >= 2 && minLuma > 5 {
-			t.Fatalf("B4-1 r=0.88 Zone A %dpx stroke minLuma = %d, want <= 5", thickness, minLuma)
+		if interMin < overallMinLuma {
+			overallMinLuma = interMin
+		}
+		t.Logf("B4-1 r=0.88 Zone A %dpx stroke: intersectionMinLuma=%d (pure=%d), lineMinLuma=%d (pure=%d)",
+			thickness, interMin, pureInterMin, lineMin, pureLineMin)
+		if interMin != pureInterMin || lineMin != pureLineMin {
+			t.Fatalf("B4-1 r=0.88 Zone A %dpx stroke diverged from pure Mitchell: inter %d vs %d, line %d vs %d",
+				thickness, interMin, pureInterMin, lineMin, pureLineMin)
+		}
+		if thickness == 1 {
+			if interMin > 15 {
+				t.Fatalf("B4-1 r=0.88 Zone A 1px stroke intersection minLuma = %d, want <= 15", interMin)
+			}
+		} else {
+			if interMin > 5 || lineMin > 5 {
+				t.Fatalf("B4-1 r=0.88 Zone A %dpx stroke minLuma (inter=%d, line=%d), want <= 5",
+					thickness, interMin, lineMin)
+			}
 		}
 	}
 	if overallMinLuma > 5 {
-		t.Fatalf("B4-1 r=0.88 Zone A stroke minLuma = %d, want <= 5", overallMinLuma)
+		t.Fatalf("B4-1 r=0.88 Zone A overall stroke minLuma = %d, want <= 5", overallMinLuma)
 	}
 }
 
@@ -397,7 +473,32 @@ func TestSharpnessGateB4_2_And_B4_3_DownscaleCrispnessAndMoireSuppression(t *tes
 	gCatmull := imgCatmull.(*image.Gray)
 	gLanczos := imgLanczos.(*image.Gray)
 
-	// B4-2a: Zone A 2px & 3px stroke center P10 brightness <= 18 (deep black ink, no washed-out gray text).
+	// B4-2a: Zone A 2px & 3px stroke intersection cores independently satisfy P10 <= 18
+	// (matching Web B4 kanji/glyph core sampling), while 1D single-line strokes also retain
+	// crisp contrast relative to pure Mitchell.
+	sampleIntersectionCores := func(g *image.Gray, thickness int) []int {
+		pts := layout.IntersectionSamples[thickness]
+		if len(pts) == 0 {
+			t.Fatalf("B4-2 missing %dpx intersection samples", thickness)
+		}
+		samples := make([]int, 0, len(pts))
+		for _, pt := range pts {
+			dx := clampInt(int(math.Round((pt.X+0.5)*r-0.5)), 0, dstW-1)
+			dy := clampInt(int(math.Round((pt.Y+0.5)*r-0.5)), 0, dstH-1)
+			localMin := 255
+			for oy := max(0, dy-1); oy <= min(dstH-1, dy+1); oy++ {
+				for ox := max(0, dx-1); ox <= min(dstW-1, dx+1); ox++ {
+					if v := int(g.GrayAt(ox, oy).Y); v < localMin {
+						localMin = v
+					}
+				}
+			}
+			samples = append(samples, localMin)
+		}
+		sort.Ints(samples)
+		return samples
+	}
+
 	sampleStrokeCenters := func(g *image.Gray, thicknesses ...int) []int {
 		var samples []int
 		for _, thickness := range thicknesses {
@@ -419,6 +520,8 @@ func TestSharpnessGateB4_2_And_B4_3_DownscaleCrispnessAndMoireSuppression(t *tes
 		return samples
 	}
 
+	p10Inter2 := percentileInt(sampleIntersectionCores(gAdaptive, 2), 0.10)
+	p10Inter3 := percentileInt(sampleIntersectionCores(gAdaptive, 3), 0.10)
 	combinedAdaptive := sampleStrokeCenters(gAdaptive, 2, 3)
 	combinedP10 := percentileInt(combinedAdaptive, 0.10)
 	samples3Adaptive := sampleStrokeCenters(gAdaptive, 3)
@@ -428,16 +531,22 @@ func TestSharpnessGateB4_2_And_B4_3_DownscaleCrispnessAndMoireSuppression(t *tes
 	p10_2Adaptive := percentileInt(samples2Adaptive, 0.10)
 	p10_2Pure := percentileInt(samples2Pure, 0.10)
 
-	t.Logf("B4-2 r=0.47 Zone A 2px+3px combined P10=%d (<=18), 3px P10=%d (<=18), 2px P10=%d (pureMitchell=%d)",
-		combinedP10, p10_3, p10_2Adaptive, p10_2Pure)
+	t.Logf("B4-2 r=0.47 Zone A intersections: 2px P10=%d (<=18), 3px P10=%d (<=18); 1D lines: 2px+3px P10=%d, 3px P10=%d, 2px P10=%d (pureMitchell=%d)",
+		p10Inter2, p10Inter3, combinedP10, p10_3, p10_2Adaptive, p10_2Pure)
+	if p10Inter2 > 18 {
+		t.Fatalf("B4-2 r=0.47 Zone A 2px intersection core P10 luma = %d, want <= 18", p10Inter2)
+	}
+	if p10Inter3 > 18 {
+		t.Fatalf("B4-2 r=0.47 Zone A 3px intersection core P10 luma = %d, want <= 18", p10Inter3)
+	}
 	if combinedP10 > 18 {
-		t.Fatalf("B4-2 r=0.47 Zone A 2px+3px stroke center P10 luma = %d, want <= 18", combinedP10)
+		t.Fatalf("B4-2 r=0.47 Zone A 2px+3px 1D stroke center P10 luma = %d, want <= 18", combinedP10)
 	}
 	if p10_3 > 18 {
-		t.Fatalf("B4-2 r=0.47 Zone A 3px stroke center P10 luma = %d, want <= 18", p10_3)
+		t.Fatalf("B4-2 r=0.47 Zone A 3px 1D stroke center P10 luma = %d, want <= 18", p10_3)
 	}
 	if p10_2Adaptive > p10_2Pure+12 {
-		t.Fatalf("B4-2 r=0.47 Zone A 2px stroke P10 degraded excessively vs pure Mitchell: %d vs %d", p10_2Adaptive, p10_2Pure)
+		t.Fatalf("B4-2 r=0.47 Zone A 2px 1D stroke P10 degraded excessively vs pure Mitchell: %d vs %d", p10_2Adaptive, p10_2Pure)
 	}
 
 	// Self-verify chart sensitivity against the legacy preFactor=2 + unscaled descreen=40 bug:
@@ -452,10 +561,13 @@ func TestSharpnessGateB4_2_And_B4_3_DownscaleCrispnessAndMoireSuppression(t *tes
 	if err := applyUSMGray(t.Context(), legacyGray, 35, 1.0, 4); err != nil {
 		t.Fatalf("legacy control applyUSMGray: %v", err)
 	}
+	legacyInter2P10 := percentileInt(sampleIntersectionCores(legacyGray, 2), 0.10)
 	legacyCombinedP10 := percentileInt(sampleStrokeCenters(legacyGray, 2, 3), 0.10)
-	t.Logf("B4-2 legacy preFactor=2+descreen=40 control P10=%d (must exceed 75 to prove chart catches blur regression)", legacyCombinedP10)
-	if legacyCombinedP10 <= 75 {
-		t.Fatalf("B4-2 chart sensitivity check failed: legacy buggy pipeline P10=%d, expected > 75", legacyCombinedP10)
+	t.Logf("B4-2 legacy preFactor=2+descreen=40 control: 2px-intersection P10=%d, 1D-combined P10=%d (both must exceed 75)",
+		legacyInter2P10, legacyCombinedP10)
+	if legacyInter2P10 <= 75 || legacyCombinedP10 <= 75 {
+		t.Fatalf("B4-2 chart sensitivity check failed: legacy buggy pipeline inter2=%d combined=%d, expected > 75",
+			legacyInter2P10, legacyCombinedP10)
 	}
 
 	// B4-2b: Zone A P95 edge gradient retention >= 0.92 relative to pure Mitchell.
@@ -723,5 +835,177 @@ func TestSharpnessGateB4_5_CrossRatioVectorsAnd900KiBMemoryBudget(t *testing.T) 
 	pSmall.Crop = false
 	if _, err := RenderRegion(t.Context(), smallSrc, smallSrc.Bounds(), 40, 40, pSmall); err != nil {
 		t.Fatalf("RenderRegion r=0.10 preFactor=2: %v", err)
+	}
+}
+
+func TestSharpnessGateB4_5_GoldenFixtureScaleAdaptiveParity(t *testing.T) {
+	goldenPath := filepath.Join("..", "..", "tests", "fixtures", "manga-filter-golden.json")
+	raw, err := os.ReadFile(goldenPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", goldenPath, err)
+	}
+
+	var doc struct {
+		SpatialInput struct {
+			Width   int    `json:"width"`
+			Height  int    `json:"height"`
+			RGBAHex string `json:"rgbaHex"`
+		} `json:"spatialInput"`
+		ScaleAdaptiveCases []struct {
+			ID                  string  `json:"id"`
+			SrcW                int     `json:"srcW"`
+			SrcH                int     `json:"srcH"`
+			DstW                int     `json:"dstW"`
+			DstH                int     `json:"dstH"`
+			Descreen            int     `json:"descreen"`
+			USMAmount           int     `json:"usmAmount"`
+			USMRadius           float64 `json:"usmRadius"`
+			USMThreshold        int     `json:"usmThreshold"`
+			ScaleAdaptive       bool    `json:"scaleAdaptive"`
+			Interpolation       string  `json:"interpolation"`
+			ExpectedScaleRatio  float64 `json:"expectedScaleRatio"`
+			ExpectedAlpha       float64 `json:"expectedAlpha"`
+			ExpectedEffSigma    float64 `json:"expectedEffSigma"`
+			ExpectedHasDescreen bool    `json:"expectedHasDescreen"`
+			ExpectedEffUSM      int     `json:"expectedEffUSM"`
+			RGBAHex             string  `json:"rgbaHex"`
+		} `json:"scaleAdaptiveCases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal %s: %v", goldenPath, err)
+	}
+	if len(doc.ScaleAdaptiveCases) < 13 {
+		t.Fatalf("expected at least 13 scaleAdaptiveCases in %s, got %d", goldenPath, len(doc.ScaleAdaptiveCases))
+	}
+
+	srcBytes, err := hex.DecodeString(doc.SpatialInput.RGBAHex)
+	if err != nil {
+		t.Fatalf("decode spatialInput.rgbaHex: %v", err)
+	}
+	if len(srcBytes) != doc.SpatialInput.Width*doc.SpatialInput.Height*4 {
+		t.Fatalf("spatialInput byte len = %d, want %d", len(srcBytes), doc.SpatialInput.Width*doc.SpatialInput.Height*4)
+	}
+	// spatialInput uses RGBA8_STRAIGHT; construct *image.NRGBA so straight alpha is preserved accurately.
+	srcImg := image.NewNRGBA(image.Rect(0, 0, doc.SpatialInput.Width, doc.SpatialInput.Height))
+	copy(srcImg.Pix, srcBytes)
+
+	rasterChecked := 0
+	for _, tc := range doc.ScaleAdaptiveCases {
+		gotSigma, gotHas, gotUSM := ResolveScaleAdaptiveSpatial(
+			tc.SrcW, tc.SrcH, tc.DstW, tc.DstH,
+			tc.Descreen, tc.USMAmount, tc.ScaleAdaptive,
+		)
+		if math.Abs(gotSigma-tc.ExpectedEffSigma) >= 1e-6 ||
+			gotHas != tc.ExpectedHasDescreen ||
+			gotUSM != tc.ExpectedEffUSM {
+			t.Fatalf("golden %s: ResolveScaleAdaptiveSpatial = (sigma=%.9f, has=%v, usm=%d), want (%.9f, %v, %d)",
+				tc.ID, gotSigma, gotHas, gotUSM, tc.ExpectedEffSigma, tc.ExpectedHasDescreen, tc.ExpectedEffUSM)
+		}
+
+		if tc.RGBAHex == "" {
+			continue
+		}
+		rasterChecked++
+		if tc.SrcW != doc.SpatialInput.Width || tc.SrcH != doc.SpatialInput.Height {
+			t.Fatalf("golden %s: unexpected raster source %dx%d != spatialInput %dx%d",
+				tc.ID, tc.SrcW, tc.SrcH, doc.SpatialInput.Width, doc.SpatialInput.Height)
+		}
+
+		expectedBytes, err := hex.DecodeString(tc.RGBAHex)
+		if err != nil {
+			t.Fatalf("golden %s: decode rgbaHex: %v", tc.ID, err)
+		}
+		if len(expectedBytes) != tc.DstW*tc.DstH*4 {
+			t.Fatalf("golden %s: expected rgbaHex len = %d, want %d", tc.ID, len(expectedBytes), tc.DstW*tc.DstH*4)
+		}
+
+		p := DefaultParams()
+		p.Crop = false
+		p.Gray = false
+		p.AutoLevels = false
+		p.Dither = DitherNone
+		p.Kernel = tc.Interpolation
+		p.Descreen = tc.Descreen
+		p.DescreenAdaptive = tc.ScaleAdaptive
+		p.USMAmount = tc.USMAmount
+		p.USMRadius = tc.USMRadius
+		p.USMThreshold = tc.USMThreshold
+
+		rendered, err := RenderRegion(t.Context(), srcImg, srcImg.Bounds(), tc.DstW, tc.DstH, p)
+		if err != nil {
+			t.Fatalf("golden %s: RenderRegion: %v", tc.ID, err)
+		}
+		gotRGBA, ok := rendered.(*image.RGBA)
+		if !ok {
+			t.Fatalf("golden %s: RenderRegion returned %T, want *image.RGBA", tc.ID, rendered)
+		}
+
+		// Compute exact opaque rows whose 3-pass receptive field (Pass 1 descreen + Pass 2
+		// vertical resample + Pass 3 target-space USM) never touches the bottom 3 semi-transparent
+		// rows of spatialInput (y >= 29; einkimg composites alpha over opaque white for e-ink panels).
+		const firstAlphaSrcRow = 29
+		dRad := 0
+		if gotHas {
+			dRad = clampInt(int(math.Ceil(gotSigma*2.5)), 1, maxDescreenRadius)
+		}
+		cleanSrcEnd := firstAlphaSrcRow - dRad
+		pass2CleanEnd := cleanSrcEnd
+		if tc.SrcH != tc.DstH {
+			scaleY := float64(tc.SrcH) / float64(tc.DstH)
+			resRadY := computeAxisRadius(scaleY, p.Kernel)
+			pass2CleanEnd = 0
+			for oy := 0; oy < tc.DstH; oy++ {
+				baseIdx := int(math.Floor((float64(oy) + 0.5) * scaleY))
+				if baseIdx+resRadY < cleanSrcEnd {
+					pass2CleanEnd = oy + 1
+				}
+			}
+		}
+		uRad := 0
+		if gotUSM > 0 {
+			uRad, _ = computeUSMKernel(p.USMRadius)
+		}
+		validRows := pass2CleanEnd - uRad
+		if validRows < 3 {
+			t.Fatalf("golden %s: invalid validRows=%d for dstH=%d (dRad=%d pass2CleanEnd=%d uRad=%d)",
+				tc.ID, validRows, tc.DstH, dRad, pass2CleanEnd, uRad)
+		}
+
+		maxAbsDiff := 0
+		worstX, worstY := -1, -1
+		sumSq := 0.0
+		totalChannels := validRows * tc.DstW * 4
+		for y := 0; y < validRows; y++ {
+			for x := 0; x < tc.DstW; x++ {
+				got := gotRGBA.RGBAAt(x, y)
+				off := (y*tc.DstW + x) * 4
+				want := [4]uint8{expectedBytes[off], expectedBytes[off+1], expectedBytes[off+2], expectedBytes[off+3]}
+				actual := [4]uint8{got.R, got.G, got.B, got.A}
+				for ch := 0; ch < 4; ch++ {
+					d := int(actual[ch]) - int(want[ch])
+					if d < 0 {
+						d = -d
+					}
+					if d > maxAbsDiff {
+						maxAbsDiff = d
+						worstX, worstY = x, y
+					}
+					sumSq += float64(d * d)
+				}
+			}
+		}
+		psnr := 999.0
+		if sumSq > 0 {
+			psnr = 10.0 * math.Log10((255.0*255.0)/(sumSq/float64(totalChannels)))
+		}
+		t.Logf("B4-5 golden %s (%dx%d -> %dx%d, validRows=%d/%d): maxAbsDiff=%d at (%d,%d) (<=2), PSNR=%.2f dB (>=48.0)",
+			tc.ID, tc.SrcW, tc.SrcH, tc.DstW, tc.DstH, validRows, tc.DstH, maxAbsDiff, worstX, worstY, psnr)
+		if maxAbsDiff > 2 || psnr < 48.0 {
+			t.Fatalf("golden %s pixel parity failed: maxAbsDiff=%d at (%d,%d) (want <=2), PSNR=%.2f dB (want >=48.0)",
+				tc.ID, maxAbsDiff, worstX, worstY, psnr)
+		}
+	}
+	if rasterChecked < 7 {
+		t.Fatalf("expected at least 7 raster scaleAdaptiveCases checked, got %d", rasterChecked)
 	}
 }

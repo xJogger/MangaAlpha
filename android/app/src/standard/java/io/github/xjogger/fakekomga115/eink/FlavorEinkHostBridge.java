@@ -59,15 +59,17 @@ public final class FlavorEinkHostBridge {
                 if (originUrl != null && !originUrl.isEmpty() && token != null && !token.isEmpty()) {
                     PlatformCookieStore.setCookie(
                             originUrl,
-                            ServerHttp.GUARD + "=" + token + "; Path=/; HttpOnly");
+                            ServerHttp.GUARD + "=" + token + "; Path=/; HttpOnly; SameSite=Lax");
                 }
                 final String finalOrigin = originUrl;
+                final String finalToken = token;
                 activity.runOnUiThread(() -> {
                     if (!closed.get()) {
                         onUpdate.onUpdate(new EinkLocalServerSnapshot(
                                 finalOrigin != null && !finalOrigin.isEmpty(),
                                 finalOrigin,
-                                safeMsg));
+                                safeMsg,
+                                finalToken));
                     }
                 });
             } else {

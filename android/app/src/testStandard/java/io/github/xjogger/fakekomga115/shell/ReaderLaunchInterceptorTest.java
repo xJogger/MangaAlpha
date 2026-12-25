@@ -32,6 +32,7 @@ public class ReaderLaunchInterceptorTest {
     @Before
     public void setUp() {
         origin = ServerOrigin.parse("https://manga.example.com");
+        PlatformCookieStore.clearAll();
         CookieManager.getInstance().removeAllCookies(null);
         CookieManager.getInstance().setCookie(origin.url, "fk115_session=test-session");
         ReaderLaunchInterceptor.register((host, requestCode, request) -> true);
