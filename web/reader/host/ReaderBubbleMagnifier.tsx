@@ -41,6 +41,7 @@ import {
     preloadBubbleModelAsset,
     prewarmStage3VerdictForImage,
     probeLocalBubbleCandidateSync,
+    probeStage3VerdictForImage,
     probeTapCenteredNeuralBubble,
     releaseBubbleWorkerArena,
     renderNaturalStickerForImage,
@@ -60,6 +61,7 @@ import {
     naturalRectToClient,
 } from '@/host/BubbleGeometry.ts';
 import {
+    buildStage3PrewarmVerdictKey,
     clearStage3PrewarmVerdict,
     getStage3PrewarmVerdict,
     isFreeLoupeActive,
@@ -75,6 +77,7 @@ import {
     suppressBubbleClickFor,
     suppressBubbleSwipeFor,
     type PendingBlankTapIntent,
+    type Stage3PrewarmVerdict,
 } from '@/host/BubbleInteraction.ts';
 import {
     isBubbleZoomHardwareSupported,
@@ -852,6 +855,12 @@ export const ReaderBubbleMagnifier = ({
     const pendingBlankTapRef = useRef<PendingBlankTapIntent | null>(null);
     const pendingBlankTapTargetRef = useRef<HTMLElement | null>(null);
     const pendingBlankTapRouteRef = useRef<string>('');
+    // C6 in-flight stationary prewarm handle shared with openLocalAt so 520ms long-press
+    // awaits a nearly-finished prewarm instead of aborting and restarting the Worker.
+    const inFlightPrewarmRef = useRef<{
+        key: string;
+        promise: Promise<Stage3PrewarmVerdict | null>;
+    } | null>(null);
     const currentRouteKey = `${currentChapter?.id ?? ''}|${currentPageIndex}|${readingMode.value}|${pageScaleMode.value}|${shouldCropBorders.value}|${typeof window !== 'undefined' ? window.location.pathname : ''}`;
     const currentRouteKeyRef = useRef(currentRouteKey);
 
@@ -1267,6 +1276,28 @@ export const ReaderBubbleMagnifier = ({
             const allowFallback = options?.allowFallback === true;
             const reqId = ++localReqSeqRef.current;
             const startToken = getBubbleDetectorSourceToken(img);
+            const verdictKey = buildStage3PrewarmVerdictKey(startToken, point.x, point.y);
+            let verifiedStage3 = false;
+            if (!allowFallback && settingsRef.current.displayStyle === 'natural_sticker') {
+                const cachedVerdict = getStage3PrewarmVerdict(startToken, point.x, point.y);
+                if (cachedVerdict === 'vetoed') {
+                    return;
+                }
+                if (cachedVerdict === 'valid') {
+                    verifiedStage3 = true;
+                } else {
+                    const inflight = inFlightPrewarmRef.current;
+                    if (inflight && verdictKey && inflight.key === verdictKey) {
+                        const settled = await inflight.promise;
+                        if (settled === 'vetoed') {
+                            return;
+                        }
+                        if (settled === 'valid') {
+                            verifiedStage3 = true;
+                        }
+                    }
+                }
+            }
             let bubble = await detectLocalForImage(img, clientX, clientY, {
                 priority: 'high',
                 readingDirection: getBubbleReadingDirection(directionRef.current),
@@ -1279,12 +1310,33 @@ export const ReaderBubbleMagnifier = ({
             ) {
                 if (!allowFallback && settingsRef.current.displayStyle === 'natural_sticker') {
                     bubble = await probeTapCenteredNeuralBubble(img, clientX, clientY);
+                    if (bubble) {
+                        verifiedStage3 = true;
+                    }
                 } else {
                     return;
                 }
             }
             if (!bubble) {
+                if (!allowFallback && settingsRef.current.displayStyle === 'natural_sticker') {
+                    setStage3PrewarmVerdict(startToken, point.x, point.y, 'vetoed');
+                }
                 return;
+            }
+            // Pre-Stage-3 neural gate before mounting popup backdrop: prevents Stage-1 CV false
+            // positives on negative artwork from flashing a ghost popup on long-press or right-click,
+            // while populating the Worker probCache so Stage-4 cutout incurs zero duplicate inference.
+            if (!allowFallback && !verifiedStage3 && settingsRef.current.displayStyle === 'natural_sticker') {
+                const stage3Verdict = await probeStage3VerdictForImage(img, {
+                    bubbleRect: bubble.rect,
+                    tapPoint: point,
+                    bubbleKind: bubble.kind,
+                });
+                if (!stage3Verdict) {
+                    setStage3PrewarmVerdict(startToken, point.x, point.y, 'vetoed');
+                    return;
+                }
+                setStage3PrewarmVerdict(startToken, point.x, point.y, 'valid');
             }
             if (
                 !shouldCommitLocalPopup({
@@ -1350,6 +1402,7 @@ export const ReaderBubbleMagnifier = ({
         if (!settings.enabled) {
             clearPendingBlankTap(true);
             clearStage3PrewarmVerdict();
+            inFlightPrewarmRef.current = null;
             close();
             setOutlines([]);
             setHovered(null);
@@ -1364,17 +1417,25 @@ export const ReaderBubbleMagnifier = ({
         if (!settings.enabled) return () => {};
         const element = scrollElementRef.current;
         if (!element) return () => {};
+        const warmPageImage = (img: HTMLImageElement) => {
+            warmUnfilteredImage(img);
+            // Pre-decode visible page images into the browser bitmap cache (zero network fetch)
+            // so WebKit/Safari first-tap synchronous canvas reads never see an undecoded blank surface.
+            if (typeof img.decode === 'function' && img.complete && img.naturalWidth > 0) {
+                void img.decode().catch(() => {});
+            }
+        };
         const warmVisible = () => {
             const images = Array.from(element.querySelectorAll<HTMLImageElement>('img[data-reader-page-image="true"]'));
             for (const img of images) {
-                if (isVisibleImage(img)) warmUnfilteredImage(img);
+                if (isVisibleImage(img)) warmPageImage(img);
             }
         };
         warmVisible();
         const handleLoad = (event: Event) => {
             const target = event.target;
             if (target instanceof HTMLImageElement && target.dataset.readerPageImage === 'true') {
-                warmUnfilteredImage(target);
+                warmPageImage(target);
             }
         };
         element.addEventListener('load', handleLoad, true);
@@ -1397,6 +1458,7 @@ export const ReaderBubbleMagnifier = ({
             clearSingleClickCloseTimer();
             clearPendingBlankTap(true);
             clearStage3PrewarmVerdict();
+            inFlightPrewarmRef.current = null;
             committedTokenRef.current = '';
             stepDirRef.current = 0;
             lastValidIndexRef.current = -1;
@@ -1428,6 +1490,7 @@ export const ReaderBubbleMagnifier = ({
     useEffect(() => {
         clearPendingBlankTap(true);
         clearStage3PrewarmVerdict();
+        inFlightPrewarmRef.current = null;
     }, [
         clearPendingBlankTap,
         currentPageIndex,
@@ -1471,6 +1534,7 @@ export const ReaderBubbleMagnifier = ({
 
         const cancelPrewarm = () => {
             prewarmCancelled = true;
+            inFlightPrewarmRef.current = null;
             if (prewarmTimer !== undefined) {
                 clearTimeout(prewarmTimer);
                 prewarmTimer = undefined;
@@ -1543,21 +1607,35 @@ export const ReaderBubbleMagnifier = ({
                     }
                     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
                     prewarmAbortController = controller;
-                    void prewarmStage3VerdictForImage(currentImg, touchX, touchY, {
+                    const pPoint = clientToNatural(currentImg, touchX, touchY);
+                    const pKey = pPoint
+                        ? buildStage3PrewarmVerdictKey(getBubbleDetectorSourceToken(currentImg), pPoint.x, pPoint.y)
+                        : '';
+                    const prewarmPromise = prewarmStage3VerdictForImage(currentImg, touchX, touchY, {
                         readingDirection: getBubbleReadingDirection(directionRef.current),
                         displayStyle: settingsRef.current.displayStyle,
-                        signal: controller?.signal,
+                        signal: controller ? controller.signal : undefined,
                         shouldAbort: () => prewarmCancelled,
                     }).finally(() => {
                         if (prewarmAbortController === controller) {
                             prewarmAbortController = null;
                         }
+                        if (inFlightPrewarmRef.current?.promise === prewarmPromise) {
+                            inFlightPrewarmRef.current = null;
+                        }
                     });
+                    if (pKey) {
+                        inFlightPrewarmRef.current = { key: pKey, promise: prewarmPromise };
+                    }
                 }, STAGE3_PREWARM_DELAY_MS);
             }
 
             timer = setTimeout(() => {
                 if (!start) return;
+                if (prewarmTimer !== undefined) {
+                    clearTimeout(prewarmTimer);
+                    prewarmTimer = undefined;
+                }
                 const lpImg = findPageImageAt(start.x, start.y);
                 if (lpImg && !openRef.current) {
                     const lpPoint = clientToNatural(lpImg, start.x, start.y);
@@ -1565,11 +1643,12 @@ export const ReaderBubbleMagnifier = ({
                         lpPoint &&
                         getStage3PrewarmVerdict(getBubbleDetectorSourceToken(lpImg), lpPoint.x, lpPoint.y) === 'vetoed'
                     ) {
-                        cancelPrewarm();
                         return;
                     }
                 }
-                cancelPrewarm();
+                // Keep an already in-flight Stage-3 prewarm alive across the 520ms boundary:
+                // openLocalAt awaits the same promise, and letting it finish ~5-25ms later writes
+                // 'vetoed' before the 540ms contextmenu event instead of killing the Worker early.
                 fired = true;
                 suppressBubbleClickFor(800);
                 suppressBubbleSwipeFor(900);
@@ -1593,11 +1672,22 @@ export const ReaderBubbleMagnifier = ({
         };
         const handleTouchEnd = () => {
             const wasFired = fired;
-            clear();
             if (wasFired) {
+                if (timer !== undefined) {
+                    clearTimeout(timer);
+                    timer = undefined;
+                }
+                if (prewarmTimer !== undefined) {
+                    clearTimeout(prewarmTimer);
+                    prewarmTimer = undefined;
+                }
+                start = null;
+                fired = false;
                 suppressBubbleClickFor(800);
                 suppressBubbleSwipeFor(900);
+                return;
             }
+            clear();
         };
         const handlePrewarmScroll = () => {
             cancelPrewarm();

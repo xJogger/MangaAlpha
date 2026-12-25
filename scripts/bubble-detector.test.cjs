@@ -10475,15 +10475,17 @@ test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, AbortController can
     assert.equal(stage4GuidedCalls, 0, 'stage3Only must execute 0 Stage-4 HD Guided Filter calls');
   }
 
-  // 6. ReaderBubbleMagnifier source wiring for C6 180ms prewarm, per-cycle AbortController cancel, & contextmenu pass-through.
+  // 6. ReaderBubbleMagnifier source wiring for C6 180ms prewarm, per-cycle AbortController cancel, pre-Stage-3 openLocalAt gate, & contextmenu pass-through.
   assert.match(magnifierSrc, /STAGE3_PREWARM_DELAY_MS/);
   assert.match(magnifierSrc, /STAGE3_PREWARM_MOVE_TOLERANCE_PX/);
   assert.match(magnifierSrc, /prewarmAbortController\s*:\s*AbortController\s*\|\s*null/);
   assert.match(magnifierSrc, /prewarmAbortController\.abort\(\)/);
-  assert.match(magnifierSrc, /prewarmStage3VerdictForImage\s*\([\s\S]*?signal:\s*controller\.signal/);
+  assert.match(magnifierSrc, /prewarmStage3VerdictForImage\s*\([\s\S]*?signal:\s*controller\s*\?\s*controller\.signal/);
   assert.match(magnifierSrc, /shouldAllowContextMenuPassThroughFromVerdict\s*\(/);
   assert.match(magnifierSrc, /event\.touches\.length\s*>\s*1/);
   assert.match(magnifierSrc, /addEventListener\(\s*'scroll'\s*,\s*handlePrewarmScroll/);
+  assert.match(magnifierSrc, /probeStage3VerdictForImage\s*\(/);
+  assert.match(magnifierSrc, /inFlightPrewarmRef/);
 });
 
 

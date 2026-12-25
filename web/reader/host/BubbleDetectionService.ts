@@ -2145,6 +2145,65 @@ export function detectClickCandidateSync(
                     return { bubbles: [rescued], index: 0 };
                 }
             }
+            // High-res 768px local-crop Tier-2 retry when 960px full-page downscale blurred out
+            // a small high-contrast bubble (e.g. smooth oval on dark sofa). Strict score >= 0.70
+            // avoids false C4 blank-tap intercepts while matching LP local-crop recall.
+            if (!seed) {
+                const localRegion = readRegion(sourceImg, sx, sy, sw, sh, 768);
+                if (localRegion) {
+                    if (needsUninvert) {
+                        uninvertRgbaInPlace(localRegion.rgba);
+                    }
+                    const localRefMetrics = computeReferencePageMetrics(
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        localRegion.width,
+                        localRegion.height,
+                        sourceDims.width,
+                        sourceDims.height,
+                    );
+                    const tapLocalX = ((origPoint.x - sx) / Math.max(1, sw)) * localRegion.width;
+                    const tapLocalY = ((origPoint.y - sy) / Math.max(1, sh)) * localRegion.height;
+                    const localSeed = mainThreadWasm.detectLocalSeedRgba(
+                        localRegion.rgba,
+                        localRegion.width,
+                        localRegion.height,
+                        tapLocalX,
+                        tapLocalY,
+                        {
+                            allowFallback: false,
+                            scoreThreshold: 0.7,
+                            referencePageArea: localRefMetrics.referencePageArea,
+                            physicalEdgeMask: localRefMetrics.physicalEdgeMask,
+                        },
+                    );
+                    if (localSeed) {
+                        const lScaleX = sw / Math.max(1, localRegion.width);
+                        const lScaleY = sh / Math.max(1, localRegion.height);
+                        const mappedLocalSeed: BubbleCandidate = {
+                            ...localSeed,
+                            rect: {
+                                x: (sx + localSeed.rect.x * lScaleX) / toOrigX,
+                                y: (sy + localSeed.rect.y * lScaleY) / toOrigY,
+                                w: (localSeed.rect.w * lScaleX) / toOrigX,
+                                h: (localSeed.rect.h * lScaleY) / toOrigY,
+                            },
+                        };
+                        const rescuedLocal = evaluateSingleTapTier2RescueCandidate(mappedLocalSeed, point.x, point.y, {
+                            displayStyle,
+                            wasmReady: true,
+                            unetReady,
+                            circuitBroken: sessionCircuitBroken,
+                            toleranceNatural: tolerance,
+                        });
+                        if (rescuedLocal) {
+                            return { bubbles: [rescuedLocal], index: 0 };
+                        }
+                    }
+                }
+            }
         } catch (error) {
             if (isWasmOomError(error)) {
                 tripBubbleSessionCircuitBreaker('wasm-oom');
