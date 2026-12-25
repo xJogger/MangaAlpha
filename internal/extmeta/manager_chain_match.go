@@ -101,7 +101,11 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 		if schema == SchemaMangaAlphaMetaV1 || schema == SchemaMangaAlphaMetaV2 {
 			fileKeysForSource = openMetaFileKeys
 		}
-		detail, err := m.matchSidecarWithHintsDetailed(ctx, src.ID, matchTitles, authors, rawInputs, fileKeysForSource, target.coverSHA1, embedded, komga)
+		var searchDict *TagDictionary
+		if schema == SchemaGalleryV1 {
+			searchDict = plan.dictionaries[src.TagDictSourceID]
+		}
+		detail, err := m.matchSidecarWithHintsAndDictDetailed(ctx, src.ID, matchTitles, authors, rawInputs, fileKeysForSource, target.coverSHA1, embedded, komga, searchDict)
 		if err != nil {
 			return nil, nil, err
 		}

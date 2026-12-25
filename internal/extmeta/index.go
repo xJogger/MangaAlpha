@@ -1061,6 +1061,7 @@ type sidecarSearchOptions struct {
 	autoMatch    bool
 	requireCover bool
 	fileNameKeys []string
+	tagDict      *TagDictionary
 }
 
 func (s *SidecarStore) searchWithPlan(ctx context.Context, titles, authors, explicitRawInputs []string, limit int) ([]SearchMatch, error) {
@@ -1120,7 +1121,7 @@ func (s *SidecarStore) searchWithPlanOpts(ctx context.Context, titles, authors, 
 			}
 		}
 		if hasPotentialExactRaw {
-			if err := s.scoreGalleryMatches(ctx, candidates, plan); err != nil {
+			if err := s.scoreGalleryMatches(ctx, candidates, plan, opts.tagDict, nil); err != nil {
 				return nil, err
 			}
 			if hasConfirmedGalleryTier1(candidates, opts.requireCover) {
@@ -1154,8 +1155,17 @@ func (s *SidecarStore) searchWithPlanOpts(ctx context.Context, titles, authors, 
 		}
 	}
 
+	var bridgedIDs map[string]struct{}
+	if gallery {
+		var bErr error
+		bridgedIDs, bErr = s.recallGalleryTagBridged(ctx, plan, opts.tagDict, seenFTS, candidates)
+		if bErr != nil {
+			return nil, bErr
+		}
+	}
+
 	if gallery && len(candidates) > 0 {
-		if err := s.scoreGalleryMatches(ctx, candidates, plan); err != nil {
+		if err := s.scoreGalleryMatches(ctx, candidates, plan, opts.tagDict, bridgedIDs); err != nil {
 			return nil, err
 		}
 	} else if openMeta && len(candidates) > 0 {
@@ -1552,27 +1562,30 @@ LIMIT ?`, matchExpr, recallBudget)
 }
 
 type galleryMatch struct {
-	gid, rootGID        int64
-	cores, authors      []string
-	rawAuthors          []string
-	artists             []string
-	rawArtists          []string
-	parenContexts       []string
-	issues              []bangumi.MagazineIssue
-	tier                int
-	exactRaw            bool
-	issueMatched        bool
-	issueConflict       bool
-	parenContextMatched bool
-	isAnthology         bool
-	active              bool
-	modifierMatched     int
-	modifierExtra       int
-	authorMatched       bool
-	chinese             bool
-	authorConflict      bool
-	rating              float64
-	hasCover            bool
+	gid, rootGID             int64
+	cores, authors           []string
+	rawAuthors               []string
+	artists                  []string
+	rawArtists               []string
+	parenContexts            []string
+	issues                   []bangumi.MagazineIssue
+	tier                     int
+	exactRaw                 bool
+	issueMatched             bool
+	issueConflict            bool
+	parenContextMatched      bool
+	isAnthology              bool
+	active                   bool
+	modifierMatched          int
+	modifierExtra            int
+	authorMatched            bool
+	chinese                  bool
+	authorConflict           bool
+	parodyConflict           bool
+	crossLingualCorroborated bool
+	crossLingualBoost        float64
+	rating                   float64
+	hasCover                 bool
 }
 
 type galleryTitleParts struct {
@@ -1864,7 +1877,7 @@ func sharesKey(a, b []string) bool {
 	return false
 }
 
-func (s *SidecarStore) scoreGalleryMatches(ctx context.Context, hits map[string]SearchMatch, plan sidecarSearchPlan) error {
+func (s *SidecarStore) scoreGalleryMatches(ctx context.Context, hits map[string]SearchMatch, plan sidecarSearchPlan, dict *TagDictionary, bridgedIDs map[string]struct{}) error {
 	ids := make([]int64, 0, len(hits))
 	for id := range hits {
 		if gid, err := strconv.ParseInt(id, 10, 64); err == nil {
@@ -1885,20 +1898,6 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 		return err
 	}
 	defer rows.Close()
-	type loadedGalleryRow struct {
-		g             galleryMatch
-		id            string
-		title         string
-		titleJPN      string
-		rawTitleKey   string
-		rawAltKey     string
-		primaryHit    bool
-		parenOnlyHit  bool
-		prelimScore   float64
-		candParenRaw  []string
-		candAuthorRaw []string
-		candArtistRaw []string
-	}
 	loaded := make([]loadedGalleryRow, 0, len(ids))
 	primaryKeys := plan.primaryCoreKeys
 	if len(primaryKeys) == 0 {
@@ -1918,6 +1917,7 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 		jpnParts := parseGalleryTitleParts(item.titleJPN)
 		g.chinese = galleryHasChineseMarker(item.title, item.titleJPN) || galleryCoreHasHan(titleParts.primaryCore) || galleryCoreHasHan(jpnParts.primaryCore)
 		primaryAll := append(slices.Clone(titleParts.primaryParts), jpnParts.primaryParts...)
+		item.titleCores = primaryAll
 		g.cores = collectCoreKeys(primaryAll...)
 		item.candParenRaw = append(slices.Clone(titleParts.parenContexts), jpnParts.parenContexts...)
 		g.parenContexts = collectCoreKeys(item.candParenRaw...)
@@ -1949,10 +1949,10 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 	rows.Close()
 
 	// Use cached gid_tid + tag table presence probed once at OpenSidecarStore and
-	// batch-check anthology tags, artist counts, and artist:/group: creator tags
-	// for Top <= 120 candidates (zero sqlite_master re-probing per search).
+	// batch-check anthology tags, artist counts, and artist:/group:/parody:/character:
+	// tags for Top <= 120 candidates (zero sqlite_master re-probing per search).
 	anthologyByGID := make(map[int64]bool)
-	tagCreatorsByGID := make(map[int64]galleryTagCreators)
+	tagEntitiesByGID := make(map[int64]galleryTagEntities)
 	if len(loaded) > 0 && s.hasGalleryTagTables {
 		const maxAnthologyProbe = 120
 		probeIdx := make([]int, len(loaded))
@@ -1965,14 +1965,18 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 				rank := func(r loadedGalleryRow) int {
 					switch {
 					case r.g.exactRaw:
-						return 4
+						return 5
 					case r.primaryHit:
-						return 3
-					case r.parenOnlyHit:
-						return 2
-					default:
-						return 1
+						return 4
+					case len(bridgedIDs) > 0:
+						if _, ok := bridgedIDs[r.id]; ok {
+							return 3
+						}
 					}
+					if r.parenOnlyHit {
+						return 2
+					}
+					return 1
 				}
 				if ra, rb := rank(la), rank(lb); ra != rb {
 					return rb - ra
@@ -2008,7 +2012,7 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 SELECT gt.gid,
        MAX(CASE WHEN lower(trim(t.name)) IN ('other:anthology','other:compilation','other:magazine') THEN 1 ELSE 0 END),
        SUM(CASE WHEN lower(trim(t.name)) LIKE 'artist:%' THEN 1 ELSE 0 END),
-       COALESCE(group_concat(CASE WHEN lower(trim(t.name)) LIKE 'artist:%' OR lower(trim(t.name)) LIKE 'group:%' THEN trim(t.name) END, char(31)), '')
+       COALESCE(group_concat(CASE WHEN lower(trim(t.name)) LIKE 'artist:%' OR lower(trim(t.name)) LIKE 'group:%' OR lower(trim(t.name)) LIKE 'parody:%' OR lower(trim(t.name)) LIKE 'character:%' THEN trim(t.name) END, char(31)), '')
 FROM gid_tid gt
 JOIN tag t ON t.id = gt.tid
 WHERE gt.gid IN (SELECT value FROM json_each(?))
@@ -2020,16 +2024,16 @@ GROUP BY gt.gid`, string(tagBatch))
 			for tagRows.Next() {
 				var gid int64
 				var hasAnthTag, artistCnt int
-				var creatorTagsRaw string
-				if sErr := tagRows.Scan(&gid, &hasAnthTag, &artistCnt, &creatorTagsRaw); sErr != nil {
+				var entityTagsRaw string
+				if sErr := tagRows.Scan(&gid, &hasAnthTag, &artistCnt, &entityTagsRaw); sErr != nil {
 					return sErr
 				}
 				if hasAnthTag != 0 || artistCnt >= 4 {
 					anthologyByGID[gid] = true
 				}
-				if creatorTagsRaw != "" {
-					if tc := parseGalleryCreatorTagList(creatorTagsRaw); len(tc.all) > 0 {
-						tagCreatorsByGID[gid] = tc
+				if entityTagsRaw != "" {
+					if ent := parseGalleryTagEntities(entityTagsRaw); ent.hasAny() {
+						tagEntitiesByGID[gid] = ent
 					}
 				}
 			}
@@ -2044,7 +2048,7 @@ GROUP BY gt.gid`, string(tagBatch))
 		item := &loaded[i]
 		g := &item.g
 		g.isAnthology = anthologyByGID[g.gid] || isGalleryAnthologyTitle(item.title, item.titleJPN, g.authors)
-		evaluateGalleryAuthorMatch(plan, g, item.primaryHit, item.candAuthorRaw, item.candArtistRaw, tagCreatorsByGID[g.gid])
+		evaluateGalleryAuthorMatch(plan, g, item.primaryHit, item.candAuthorRaw, item.candArtistRaw, tagEntitiesByGID[g.gid], dict)
 
 		hit := hits[item.id]
 		switch {
@@ -2111,37 +2115,8 @@ GROUP BY gt.gid`, string(tagBatch))
 		hit.gallery = &gCopy
 		hits[item.id] = hit
 	}
+	applyGalleryCrossLingualRerank(plan, dict, loaded, tagEntitiesByGID, bridgedIDs, queryIsChapterInMagazine, hits)
 	return nil
-}
-
-type galleryTagCreators struct {
-	artists []string
-	groups  []string
-	all     []string
-}
-
-func parseGalleryCreatorTagList(raw string) galleryTagCreators {
-	var out galleryTagCreators
-	for _, item := range strings.Split(raw, "\x1f") {
-		t := strings.TrimSpace(item)
-		if t == "" {
-			continue
-		}
-		lower := strings.ToLower(t)
-		switch {
-		case strings.HasPrefix(lower, "artist:"):
-			if name := strings.TrimSpace(t[len("artist:"):]); name != "" {
-				out.artists = appendUniqueFold(out.artists, name)
-				out.all = appendUniqueFold(out.all, name)
-			}
-		case strings.HasPrefix(lower, "group:"):
-			if name := strings.TrimSpace(t[len("group:"):]); name != "" {
-				out.groups = appendUniqueFold(out.groups, name)
-				out.all = appendUniqueFold(out.all, name)
-			}
-		}
-	}
-	return out
 }
 
 func appendUniqueFold(dst []string, val string) []string {
@@ -2270,20 +2245,21 @@ func evaluateGalleryAuthorMatch(
 	g *galleryMatch,
 	primaryHit bool,
 	candAuthorRaw, candArtistRaw []string,
-	tagCreators galleryTagCreators,
+	tagEntities galleryTagEntities,
+	dict *TagDictionary,
 ) {
 	candKeys := g.authors
 	candRaw := candAuthorRaw
 	candArtistKeys := g.artists
-	if primaryHit && !g.isAnthology && len(tagCreators.all) > 0 {
-		tagAllKeys := titleKeys(tagCreators.all)
+	if !g.isAnthology && len(tagEntities.allCreators) > 0 {
+		tagAllKeys := titleKeys(tagEntities.allCreators)
 		candKeys = mergeUniqueStrings(candKeys, tagAllKeys)
-		candRaw = mergeUniqueStrings(candRaw, tagCreators.all)
+		candRaw = mergeUniqueStrings(candRaw, tagEntities.allCreators)
 		g.authors = candKeys
 		g.rawAuthors = candRaw
-		if len(tagCreators.artists) > 0 {
-			candArtistKeys = mergeUniqueStrings(candArtistKeys, titleKeys(tagCreators.artists))
-			candArtistRaw = mergeUniqueStrings(candArtistRaw, tagCreators.artists)
+		if len(tagEntities.artists) > 0 {
+			candArtistKeys = mergeUniqueStrings(candArtistKeys, titleKeys(tagEntities.artists))
+			candArtistRaw = mergeUniqueStrings(candArtistRaw, tagEntities.artists)
 			g.artists = candArtistKeys
 			g.rawArtists = candArtistRaw
 		}
@@ -2304,31 +2280,36 @@ func evaluateGalleryAuthorMatch(
 		queryArtistRaw = plan.artistKeys
 	}
 
+	var dictSig galleryDictAuthorSignals
+	if dict != nil && !g.isAnthology {
+		dictSig = evaluateGalleryDictAuthorSignals(plan, queryRaw, queryArtistRaw, candKeys, candArtistKeys, candArtistRaw, tagEntities, dict)
+	}
+
 	// Specific inner artist guard: when BOTH sides specify explicit individual artists
 	// (e.g. "[Shared Circle (Artist One)]" vs "[Shared Circle (Artist Two)]"), verify
 	// those artists directly so a shared outer circle cannot mask distinct artists.
 	if len(plan.artistKeys) > 0 && len(candArtistKeys) > 0 {
 		artistLiteral := sharesKey(plan.artistKeys, candArtistKeys)
-		artistPhonetic := !artistLiteral && primaryHit && hasCrossScriptPhoneticAuthorMatch(queryArtistRaw, candArtistRaw)
-		if artistLiteral || artistPhonetic {
+		artistPhonetic := !artistLiteral && !dictSig.artistMatched && hasCrossScriptPhoneticAuthorMatch(queryArtistRaw, candArtistRaw)
+		if artistLiteral || dictSig.artistMatched || artistPhonetic {
 			g.authorMatched = true
 			g.authorConflict = false
 			return
 		}
-		if authorsAreDirectlyComparable(queryArtistRaw, candArtistRaw) {
+		if dictSig.artistConflict || authorsAreDirectlyComparable(queryArtistRaw, candArtistRaw) {
 			g.authorMatched = false
 			g.authorConflict = true
 			return
 		}
 	}
 
-	if sharesKey(plan.authorKeys, candKeys) {
+	if sharesKey(plan.authorKeys, candKeys) || dictSig.authorMatched {
 		g.authorMatched = true
 		g.authorConflict = false
 		return
 	}
 
-	if primaryHit && hasCrossScriptPhoneticAuthorMatch(queryRaw, candRaw) {
+	if hasCrossScriptPhoneticAuthorMatch(queryRaw, candRaw) {
 		g.authorMatched = true
 		g.authorConflict = false
 		return
@@ -2352,6 +2333,11 @@ func compareGalleryVersions(a, b *galleryMatch) int {
 			return -1
 		}
 		return 1
+	case a.parodyConflict != b.parodyConflict:
+		if !a.parodyConflict {
+			return -1
+		}
+		return 1
 	case a.parenContextMatched != b.parenContextMatched:
 		if a.parenContextMatched {
 			return -1
@@ -2369,6 +2355,11 @@ func compareGalleryVersions(a, b *galleryMatch) int {
 		return 1
 	case a.authorMatched != b.authorMatched:
 		if a.authorMatched {
+			return -1
+		}
+		return 1
+	case a.crossLingualBoost != b.crossLingualBoost:
+		if a.crossLingualBoost > b.crossLingualBoost {
 			return -1
 		}
 		return 1

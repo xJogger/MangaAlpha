@@ -839,6 +839,10 @@ func (m *Manager) matchSidecarWithRawDetailed(ctx context.Context, id string, ti
 }
 
 func (m *Manager) matchSidecarWithHintsDetailed(ctx context.Context, id string, titles, authors, rawInputs, openMetaFileKeys []string, sha1 string, embedded *EmbeddedMeta, komga *komgaMatchHints) (sidecarMatchDetail, error) {
+	return m.matchSidecarWithHintsAndDictDetailed(ctx, id, titles, authors, rawInputs, openMetaFileKeys, sha1, embedded, komga, nil)
+}
+
+func (m *Manager) matchSidecarWithHintsAndDictDetailed(ctx context.Context, id string, titles, authors, rawInputs, openMetaFileKeys []string, sha1 string, embedded *EmbeddedMeta, komga *komgaMatchHints, dict *TagDictionary) (sidecarMatchDetail, error) {
 	sidecar, err := m.rlockSidecar(ctx, id)
 	if err != nil {
 		return sidecarMatchDetail{}, err
@@ -883,7 +887,7 @@ func (m *Manager) matchSidecarWithHintsDetailed(ctx context.Context, id string, 
 	if sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != "1" {
 		return sidecar.matchKomgaTitleDetailed(ctx, titles, authors, komga)
 	}
-	return matchSidecarTitleWithHintsDetailed(ctx, sidecar, titles, authors, rawInputs, openMetaFileKeys, false)
+	return matchSidecarTitleWithHintsAndDictDetailed(ctx, sidecar, titles, authors, rawInputs, openMetaFileKeys, false, dict)
 }
 
 func matchSidecarTitle(ctx context.Context, sidecar *SidecarStore, titles, authors []string, requireCover bool) (*Entry, float64, error) {
@@ -900,6 +904,10 @@ func matchSidecarTitleWithRawDetailed(ctx context.Context, sidecar *SidecarStore
 }
 
 func matchSidecarTitleWithHintsDetailed(ctx context.Context, sidecar *SidecarStore, titles, authors, rawInputs, openMetaFileKeys []string, requireCover bool) (sidecarMatchDetail, error) {
+	return matchSidecarTitleWithHintsAndDictDetailed(ctx, sidecar, titles, authors, rawInputs, openMetaFileKeys, requireCover, nil)
+}
+
+func matchSidecarTitleWithHintsAndDictDetailed(ctx context.Context, sidecar *SidecarStore, titles, authors, rawInputs, openMetaFileKeys []string, requireCover bool, dict *TagDictionary) (sidecarMatchDetail, error) {
 	if sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != "1" {
 		detail, err := sidecar.matchKomgaTitleDetailed(ctx, titles, authors, nil)
 		if requireCover && detail.entry != nil && detail.entry.CoverURL == "" {
@@ -908,7 +916,11 @@ func matchSidecarTitleWithHintsDetailed(ctx context.Context, sidecar *SidecarSto
 		return detail, err
 	}
 	if sidecar.Schema() == SchemaGalleryV1 {
-		hits, err := sidecar.searchWithPlanForAutoMatch(ctx, titles, authors, rawInputs, 10, requireCover)
+		hits, err := sidecar.searchWithPlanOpts(ctx, titles, authors, rawInputs, 10, sidecarSearchOptions{
+			autoMatch:    true,
+			requireCover: requireCover,
+			tagDict:      dict,
+		})
 		if err != nil {
 			return sidecarMatchDetail{}, err
 		}
@@ -1077,7 +1089,7 @@ func selectGalleryMatch(hits []SearchMatch, requireCover bool) (best SearchMatch
 		valid = append(valid, hit)
 	}
 	if len(valid) == 0 {
-		return SearchMatch{}, false
+		return selectGalleryCrossLingualMatch(hits, requireCover)
 	}
 	top := valid[0]
 	topTier := galleryHitTier(top)
@@ -1098,6 +1110,48 @@ func selectGalleryMatch(hits []SearchMatch, requireCover bool) (best SearchMatch
 			}
 		}
 		if !found || compareGalleryVersions(gallery, best.gallery) < 0 {
+			best, found = hit, true
+		}
+	}
+	return best, found
+}
+
+// selectGalleryCrossLingualMatch is the Tier 2B fallback in selectGalleryMatch when
+// neither Tier 1 exact nor standard Tier 2 (>= 0.95) matched.
+func selectGalleryCrossLingualMatch(hits []SearchMatch, requireCover bool) (best SearchMatch, found bool) {
+	active := make([]SearchMatch, 0, len(hits))
+	for _, hit := range hits {
+		if g := hit.gallery; g != nil && g.active && !g.issueConflict && (!requireCover || g.hasCover) {
+			active = append(active, hit)
+		}
+	}
+	if len(active) == 0 {
+		return SearchMatch{}, false
+	}
+	top := active[0]
+	tg := top.gallery
+	if tg == nil || !tg.crossLingualCorroborated || tg.authorConflict || tg.parodyConflict || top.Score < galleryCrossLingualAutoMatchMin {
+		return SearchMatch{}, false
+	}
+	for i, hit := range active {
+		if top.Score-hit.Score >= 0.05 {
+			break
+		}
+		g := hit.gallery
+		if g.authorConflict || g.parodyConflict {
+			continue
+		}
+		for _, prev := range active[:i] {
+			other := prev.gallery
+			if other.authorConflict || other.parodyConflict {
+				continue
+			}
+			sameRoot := g.rootGID > 0 && g.rootGID == other.rootGID
+			if galleryPeersAuthorConflict(g, other) || (!sameRoot && !sharesKey(g.cores, other.cores)) {
+				return SearchMatch{}, false
+			}
+		}
+		if !found || compareGalleryVersions(g, best.gallery) < 0 {
 			best, found = hit, true
 		}
 	}
@@ -1148,7 +1202,7 @@ func selectOpenMetaMatch(hits []SearchMatch, requireCover bool) (best SearchMatc
 		valid = append(valid, hit)
 	}
 	if len(valid) == 0 {
-		return SearchMatch{}, false
+		return selectGalleryCrossLingualMatch(hits, requireCover)
 	}
 	topScore := valid[0].Score
 	topFileCount := valid[0].openMeta.fileKeyMatchCount
@@ -1286,7 +1340,13 @@ func (m *Manager) SearchCandidates(ctx context.Context, seriesID, sourceID, quer
 				names = slices.Clone(parsed.Candidates)
 			}
 		}
-		matches, err := sidecar.searchWithPlan(ctx, names, authors, []string{rawInput}, 20)
+		var searchDict *TagDictionary
+		if sidecar.Schema() == SchemaGalleryV1 {
+			searchDict = dict
+		}
+		matches, err := sidecar.searchWithPlanOpts(ctx, names, authors, []string{rawInput}, 20, sidecarSearchOptions{
+			tagDict: searchDict,
+		})
 		if err != nil {
 			return CandidateResult{}, err
 		}
