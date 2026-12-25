@@ -292,6 +292,11 @@ export function computeNaturalStickerRoi(
     let cx = sanity.lockSeedToExactTap && tapPoint ? tapPoint.x : bubbleCenterX;
     let cy = sanity.lockSeedToExactTap && tapPoint ? tapPoint.y : bubbleCenterY;
     let roiSpan = Math.max(64, Math.round(candLongSide * scaleMul));
+    // Align v4 neural (320/384) Stage-1 tap span floor with tap-centered LP framing (0.45*minSide, cap 768).
+    if (gridSize >= 320 && nearBubble) {
+        const neuralMinSpan = Math.min(Math.round(0.42 * pageMinSide), Math.min(768, Math.max(64, Math.max(safeW, safeH))));
+        if (roiSpan < neuralMinSpan) roiSpan = neuralMinSpan;
+    }
 
     const isGiantCandidate = candLongSide > 0.72 * pageMinSide || candArea > 0.28 * pageArea;
     if (isGiantCandidate) {
