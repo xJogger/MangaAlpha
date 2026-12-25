@@ -144,7 +144,8 @@ func isPermanentVolumePrefetchError(err error) bool {
 		errors.Is(err, ErrEncryptedPDF) ||
 		errors.Is(err, ErrEPUBDRMUnsupported) ||
 		errors.Is(err, ErrArchivePasswordRequired) ||
-		errors.Is(err, ErrArchivePasswordInvalid)
+		errors.Is(err, ErrArchivePasswordInvalid) ||
+		errors.Is(err, ErrVirtualRemoteBook)
 }
 
 func (p *VolumeIndexPrefetcher) Trigger(

@@ -767,7 +767,8 @@ func (s *Service) speculativeSkipRemoteMountBookSet(ctx context.Context, books [
 		return skip
 	}
 	libs := make(map[string]database.Library)
-	var mixedUnionBookIDs []string
+	var unionLibIDs []string
+	unionSeen := make(map[string]struct{})
 	for _, b := range books {
 		if b.LibraryID == "" {
 			continue
@@ -789,22 +790,53 @@ func (s *Service) speculativeSkipRemoteMountBookSet(ctx context.Context, books [
 			continue
 		}
 		if lib.EffectiveProvider() == database.ProviderUnion {
-			hasPhysicalLayer := false
-			hasRemoteLayer := false
-			for _, layer := range lib.UnionLayers {
-				lp := (database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()
-				if database.IsPhysicalArchiveProvider(lp) {
-					hasPhysicalLayer = true
-				}
-				if database.IsRemoteMountProvider(lp) {
-					hasRemoteLayer = true
+			if _, ok := unionSeen[lib.ID]; !ok {
+				unionSeen[lib.ID] = struct{}{}
+				unionLibIDs = append(unionLibIDs, lib.ID)
+			}
+		}
+	}
+
+	var mixedUnionBookIDs []string
+	if len(unionLibIDs) > 0 {
+		// Query member provider summaries directly without UserScope member pruning so
+		// restricted sub-accounts (AllLibraries=false) still classify pure/mixed virtual unions.
+		layersByUnion, err := s.store.UnionLibraryLayerProvidersMap(ctx, unionLibIDs)
+		if err != nil {
+			for _, b := range books {
+				if _, isUnion := unionSeen[b.LibraryID]; isUnion {
+					skip[b.ID] = true
 				}
 			}
-			if len(lib.UnionLayers) > 0 && !hasPhysicalLayer {
+			return skip
+		}
+		unionPureVirtual := make(map[string]bool, len(unionLibIDs))
+		unionHasRemote := make(map[string]bool, len(unionLibIDs))
+		for _, uid := range unionLibIDs {
+			layers := layersByUnion[uid]
+			hasEnabledPhysical := false
+			hasRemote := false
+			for _, layer := range layers {
+				if layer.Enabled && database.IsPhysicalArchiveProvider(layer.ProviderType) {
+					hasEnabledPhysical = true
+				}
+				if database.IsRemoteMountProvider(layer.ProviderType) {
+					hasRemote = true
+				}
+			}
+			if len(layers) > 0 && !hasEnabledPhysical {
+				unionPureVirtual[uid] = true
+			}
+			if hasRemote {
+				unionHasRemote[uid] = true
+			}
+		}
+		for _, b := range books {
+			if unionPureVirtual[b.LibraryID] {
 				skip[b.ID] = true
 				continue
 			}
-			if hasRemoteLayer {
+			if unionHasRemote[b.LibraryID] {
 				mixedUnionBookIDs = append(mixedUnionBookIDs, b.ID)
 			}
 		}

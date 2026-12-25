@@ -184,7 +184,7 @@ func (s *Service) SetComicInfoParser(parser ComicInfoParser) {
 
 func (s *Service) queueComicInfo(ctx context.Context, book, logical database.Book, hint comicInfoHint, readErr error) {
 	c := s.comicInfo
-	if c == nil || c.ctx.Err() != nil || ctx.Value(suppressComicInfoKey{}) == true || IsPDF(book.Name) {
+	if c == nil || c.ctx.Err() != nil || ctx.Value(suppressComicInfoKey{}) == true || hint.format == formatVirtual || IsPDF(book.Name) {
 		return
 	}
 	isEPUB := IsEPUB(book.Name)

@@ -248,19 +248,28 @@ func (m *Manager) StartMultiScrape(ctx context.Context, libraryID, mode string, 
 		return ScrapeRun{}, ErrNoReadySources
 	}
 	all := len(selected) == 0 || (len(selected) > 1 && len(selected) == len(eligible))
+	states, err := m.store.ListAllLibraryMetadataChainStates(ctx)
+	if err != nil {
+		return ScrapeRun{}, err
+	}
 	if len(selected) == 0 {
+		var chains map[string][]database.LibraryMetadataSource
+		if mode == bangumi.ScrapeModeForce {
+			chains, err = m.store.ListAllLibraryMetadataChains(ctx)
+			if err != nil {
+				return ScrapeRun{}, err
+			}
+		}
 		for _, lib := range eligible {
 			if (database.Library{ProviderType: lib.providerType}).EffectiveProvider() == database.ProviderRemoteMA {
-				continue
+				if mode != bangumi.ScrapeModeForce || (!states[lib.id].NeedsRematch && len(chains[lib.id]) == 0) {
+					continue
+				}
 			}
 			selected = append(selected, lib.id)
 		}
 	}
 	versions := make(map[string]string, len(selected))
-	states, err := m.store.ListAllLibraryMetadataChainStates(ctx)
-	if err != nil {
-		return ScrapeRun{}, err
-	}
 	for _, id := range selected {
 		versions[id] = states[id].ChainVersion
 	}
@@ -660,7 +669,7 @@ WHERE ` + topLevelLibraryFilter + `
 	komgaIDs, _ := json.Marshal(komgaLibraries)
 	query += " AND s.library_id IN (SELECT value FROM json_each(?))"
 	if mode != bangumi.ScrapeModeForce {
-		query += " AND coalesce(l.provider_type,'')<>'remote_ma'"
+		query += " AND (coalesce(l.provider_type,'')<>'remote_ma' OR EXISTS (SELECT 1 FROM library_metadata_sources lc WHERE lc.library_id=l.id))"
 		query += " AND NOT (coalesce(sm.match_origin,'')='' AND (coalesce(sm.bgm_subject_id,0)>0 OR coalesce(sm.ext_entry_id,'')<>''))"
 	}
 	switch mode {

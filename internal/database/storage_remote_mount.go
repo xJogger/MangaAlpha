@@ -418,3 +418,103 @@ ORDER BY l.name COLLATE NOCASE, l.id`, id)
 		return nil
 	})
 }
+
+// UnionLayerProviderSummary exposes only a union member library's effective provider
+// type and enabled status for internal capability/guard checks without leaking member
+// library IDs or paths and without UserScope member-library pruning.
+type UnionLayerProviderSummary struct {
+	ProviderType string
+	Enabled      bool
+}
+
+// UnionLibraryLayerProviders returns ordered member provider summaries for unionLibID
+// without applying UserScope member-library pruning.
+func (s *Store) UnionLibraryLayerProviders(ctx context.Context, unionLibID string) ([]UnionLayerProviderSummary, error) {
+	unionLibID = strings.TrimSpace(unionLibID)
+	if unionLibID == "" {
+		return nil, nil
+	}
+	out, err := s.unionLibraryLayerProvidersDirect(ctx, unionLibID)
+	if err != nil || len(out) > 0 {
+		return out, err
+	}
+	if resolved, rErr := s.resolveShortIDOnly(ctx, s.db, "libraries", "idx_libraries_short_id", unionLibID); rErr == nil && resolved != unionLibID {
+		return s.unionLibraryLayerProvidersDirect(ctx, resolved)
+	}
+	return out, nil
+}
+
+func (s *Store) unionLibraryLayerProvidersDirect(ctx context.Context, unionLibID string) ([]UnionLayerProviderSummary, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT m.provider_type, m.enabled
+FROM union_layers ul
+JOIN libraries m ON m.id = ul.member_library_id
+WHERE ul.union_library_id = ?
+ORDER BY ul.priority ASC`, unionLibID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UnionLayerProviderSummary
+	for rows.Next() {
+		var (
+			provider string
+			enabled  int
+		)
+		if err := rows.Scan(&provider, &enabled); err != nil {
+			return nil, err
+		}
+		out = append(out, UnionLayerProviderSummary{
+			ProviderType: (Library{ProviderType: provider}).EffectiveProvider(),
+			Enabled:      enabled != 0,
+		})
+	}
+	return out, rows.Err()
+}
+
+// UnionLibraryLayerProvidersMap batch-resolves member provider summaries for the
+// requested union library IDs via chunked IN queries (<= 400 IDs/chunk, zero N+1),
+// ordered by priority ascending per union library and never pruned by UserScope.
+func (s *Store) UnionLibraryLayerProvidersMap(ctx context.Context, unionLibIDs []string) (map[string][]UnionLayerProviderSummary, error) {
+	unique := cleanStringSliceCaseSensitive(unionLibIDs)
+	out := make(map[string][]UnionLayerProviderSummary, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
+		args := make([]any, len(chunk))
+		for i, libID := range chunk {
+			args[i] = libID
+		}
+		if err := func() error {
+			rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
+SELECT ul.union_library_id, m.provider_type, m.enabled
+FROM union_layers ul
+JOIN libraries m ON m.id = ul.member_library_id
+WHERE ul.union_library_id IN (?...)
+ORDER BY ul.union_library_id ASC, ul.priority ASC`, len(chunk)), args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var (
+					unionID  string
+					provider string
+					enabled  int
+				)
+				if err := rows.Scan(&unionID, &provider, &enabled); err != nil {
+					return err
+				}
+				out[unionID] = append(out[unionID], UnionLayerProviderSummary{
+					ProviderType: (Library{ProviderType: provider}).EffectiveProvider(),
+					Enabled:      enabled != 0,
+				})
+			}
+			return rows.Err()
+		}(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}

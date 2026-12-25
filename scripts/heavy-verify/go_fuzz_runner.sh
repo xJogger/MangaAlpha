@@ -114,6 +114,7 @@ mkdir -p "${OUT_DIR}/logs" "${OUT_DIR}/crashes"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ma-go-fuzz.XXXXXX")"
+# shellcheck disable=SC2329 # invoked via trap EXIT
 cleanup() {
   local rc=$?
   rm -rf -- "${TMP_ROOT}" || true
@@ -141,7 +142,8 @@ targets_for_package() {
         "./internal/archive:FuzzRAROpenAndList" \
         "./internal/archive:FuzzPDFSyntaxAndXref" \
         "./internal/archive:FuzzEPUBParseAndDRMProbe" \
-        "./internal/cryptwrap:FuzzCryptWrapDecryptMetaAndSize"
+        "./internal/cryptwrap:FuzzCryptWrapDecryptMetaAndSize" \
+        "./internal/remotemount:FuzzRemoteMountCursorAndManifest"
       ;;
     extmeta)
       printf '%s\n' \

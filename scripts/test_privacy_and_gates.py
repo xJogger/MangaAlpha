@@ -3923,6 +3923,8 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             (["internal/cryptwrap/cryptwrap_test.go"], []),
             (["internal/gdrive/client.go"], ["go-fuzz:archive", "go-fuzz:kobo", "soak", "resource-matrix", "docker"]),
             (["internal/gdrive/gdrive_test.go"], []),
+            (["internal/remotemount/manager.go"], ["go-fuzz:archive", "go-fuzz:kobo", "soak", "resource-matrix", "docker"]),
+            (["internal/remotemount/remotemount_test.go"], []),
             # cpp-fuzz vs jni/tests calibration: fuzz_*.cpp -> cpp-fuzz only; host_*/test_*/*_test.cpp -> []
             (["android/app/src/main/jni/bubble_detector_core.cpp"], ["cpp-fuzz", "apk"]),
             (["android/app/src/main/jni/bubble_core.cpp"], ["cpp-fuzz", "apk"]),
@@ -3997,6 +3999,22 @@ class TestArchV32FiveStageRoutingAutoBaseAndInheritanceTests(unittest.TestCase):
             )
         go_fuzz_runner_src = (SCRIPTS_DIR / "heavy-verify" / "go_fuzz_runner.sh").read_text(encoding="utf-8")
         self.assertIn("./internal/einkimg:FuzzEinkOffloadPipeline", go_fuzz_runner_src)
+        for stage in ("go-fuzz:archive", "go-fuzz:kobo", "resource-matrix"):
+            self.assertIn(
+                "internal/remotemount/**",
+                gate_attestation.GCP_STAGE_PATH_RULES[stage]["include"],
+                f"stage {stage} include list must explicitly contain internal/remotemount/**",
+            )
+            self.assertIn(
+                "internal/remotemount/**/*_test.go",
+                gate_attestation.GCP_STAGE_PATH_RULES[stage]["exclude"],
+                f"stage {stage} exclude list must explicitly contain internal/remotemount/**/*_test.go",
+            )
+        self.assertTrue(
+            any(pat.match("internal/remotemount/manager.go") for pat in gate_attestation.COMPILED_GATE_RULES["go_race"]),
+            "internal/remotemount/manager.go must trigger go_race",
+        )
+        self.assertIn("./internal/remotemount:FuzzRemoteMountCursorAndManifest", go_fuzz_runner_src)
 
         # 2. --include-release-gates (pre-tag) and prerelease tag behavior via CLI
         with tempfile.TemporaryDirectory(prefix="ma-v32-stages-") as td:

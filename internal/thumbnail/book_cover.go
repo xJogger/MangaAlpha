@@ -138,7 +138,13 @@ func (s *Service) ResolveEffectiveBookCover(ctx context.Context, bookID string, 
 	if err != nil {
 		return EffectiveBookCover{}, err
 	}
-	label := map[string]string{"custom": "自定义封面", "ext": "离线库封面", "bangumi": "Bangumi 单卷封面", "book": "归档首页（已缓存）"}[hit.source]
+	label := map[string]string{
+		"custom":  "自定义封面",
+		"ext":     "离线库封面",
+		"bangumi": "Bangumi 单卷封面",
+		"book":    "归档首页（已缓存）",
+		"remote":  "远端书库封面",
+	}[hit.source]
 	if hit.source == "" {
 		return EffectiveBookCover{Source: "placeholder", Label: "默认占位图"}, nil
 	}
@@ -234,6 +240,11 @@ func (s bookCoverResolver) resolve(ctx context.Context, bookID string) (bookCove
 				return s.visibleBookCover(ctx, bookID, bookCoverHit{Data: data, source: "book"})
 			}
 		}
+	}
+	if hit, vErr := s.resolveVirtualBookCover(ctx, candidates, s.cacheOnly); vErr != nil {
+		return bookCoverHit{}, vErr
+	} else if hit.source != "" {
+		return s.visibleBookCover(ctx, bookID, hit)
 	}
 
 	if err := ctx.Err(); err != nil {

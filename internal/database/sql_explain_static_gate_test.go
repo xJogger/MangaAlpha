@@ -1214,6 +1214,41 @@ func TestSQLExplainStaticGate(t *testing.T) {
 		}
 	})
 
+	t.Run("RemoteMount", func(t *testing.T) {
+		calls := extractPackageSQLCalls(t, filepath.Join("..", "remotemount"))
+		var stats sqlExtractStats
+		stats.TotalCalls = len(calls)
+
+		for _, call := range calls {
+			if call.Dynamic {
+				stats.SkippedDyn++
+				continue
+			}
+			for _, stmt := range splitSQLStatements(call.SQL) {
+				kw := leadingSQLKeyword(stmt)
+				if isDDLOrAdminKeyword(kw) || kw == "" {
+					stats.SkippedDDL++
+					continue
+				}
+				if !isExplainableDMLKeyword(kw) {
+					stats.SkippedDyn++
+					continue
+				}
+				if err := explainSQLStatement(mainDB, stmt); err != nil {
+					t.Fatalf("EXPLAIN failed at internal/remotemount/%s:%d (%s): %v\nSQL: %s",
+						call.File, call.Line, call.Method, err, summarizeSQLForError(stmt))
+				}
+				stats.Explained++
+			}
+		}
+
+		t.Logf("RemoteMount EXPLAIN gate: totalCalls=%d explained=%d skippedDDL=%d skippedDynamic=%d",
+			stats.TotalCalls, stats.Explained, stats.SkippedDDL, stats.SkippedDyn)
+		if stats.Explained < 25 {
+			t.Fatalf("RemoteMount EXPLAIN coverage too low: got %d statements, want >= 25", stats.Explained)
+		}
+	})
+
 	t.Run("NegativeSelfTest", func(t *testing.T) {
 		cases := []struct {
 			name    string

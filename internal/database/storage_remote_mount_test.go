@@ -948,3 +948,188 @@ func TestUnionMixedRemoteMountWithOneshotsDirectoryAndSourcesByIDs(t *testing.T)
 		t.Fatalf("remote-only union rules = (oneShot=%v, dir=%q), want (false, \"\")", uRemoteOnly.OneShot, uRemoteOnly.OneshotsDirectory)
 	}
 }
+
+func TestUnionLibraryLayerProvidersIgnoresUserScopeAndKoboSkipsVirtualEPUB(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "union-layer-providers-kobo-epub.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	maAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
+		Name: "MA", Kind: RemoteAccountKindMangaAlpha, BaseURL: "https://ma.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suwAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
+		Name: "Suw", Kind: RemoteAccountKindSuwayomi, BaseURL: "http://suw.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lib := range []Library{
+		{ID: "lib_loc_mix", Name: "LocMix", ProviderType: ProviderLocal, RootCID: "local:/mix", RootPath: "/mix", Enabled: true},
+		{ID: "lib_rma_mix", Name: "RMAMix", ProviderType: ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "L1", RootCID: "remotema:" + maAcct.ID + ":L1", Enabled: true},
+		{ID: "lib_suw_only", Name: "SuwOnly", ProviderType: ProviderSuwayomi, RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true},
+		{ID: "lib_loc_direct", Name: "LocDirect", ProviderType: ProviderLocal, RootCID: "local:/direct", RootPath: "/direct", Enabled: true},
+		{ID: "lib_rma_direct", Name: "RMADirect", ProviderType: ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "L2", RootCID: "remotema:" + maAcct.ID + ":L2", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatalf("UpsertLibrary(%s): %v", lib.ID, err)
+		}
+	}
+
+	now := nowText()
+	for _, stmt := range []string{
+		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id) VALUES
+		 ('s_lmix','SLMIX00000001','lib_loc_mix','c1','MixTitle','LocMix/MixTitle',0,1,'` + now + `','` + now + `','s1'),
+		 ('s_rmix','SRMIX00000001','lib_rma_mix','c1','MixTitle','RMAMix/MixTitle',0,3,'` + now + `','` + now + `','s1'),
+		 ('s_suw','SSUW000000001','lib_suw_only','c2','SuwTitle','SuwOnly/SuwTitle',0,2,'` + now + `','` + now + `','s1'),
+		 ('s_ldir','SLDIR00000001','lib_loc_direct','c3','LocTitle','LocDirect/LocTitle',0,1,'` + now + `','` + now + `','s1'),
+		 ('s_rdir','SRDIR00000001','lib_rma_direct','c4','RMATitle','RMADirect/RMATitle',0,2,'` + now + `','` + now + `','s1')`,
+		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id) VALUES
+		 ('b_lmix_shared','BLMIXS0000001','s_lmix','lib_loc_mix','/MixTitle/Shared.epub','c1','Shared.epub',2048,'','',1,'` + now + `','` + now + `','s1'),
+		 ('b_rmix_shared','BRMIXS0000001','s_rmix','lib_rma_mix','rma:book:shared','c1','Shared.epub',0,'','',1,'` + now + `','` + now + `','s1'),
+		 ('b_rmix_vepub','BRMIXV0000002','s_rmix','lib_rma_mix','rma:book:vepub','c1','OnlyVirtual.EPUB',0,'','',2,'` + now + `','` + now + `','s1'),
+		 ('b_rmix_vcbz','BRMIXC0000003','s_rmix','lib_rma_mix','rma:book:vcbz','c1','OnlyVirtual.cbz',0,'','',3,'` + now + `','` + now + `','s1'),
+		 ('b_suw_epub','BSUWE00000001','s_suw','lib_suw_only','suwayomi:ch:1','c2','SuwNovel.kepub.epub',0,'','',1,'` + now + `','` + now + `','s1'),
+		 ('b_suw_cbz','BSUWC00000002','s_suw','lib_suw_only','suwayomi:ch:2','c2','SuwCh01.cbz',0,'','',2,'` + now + `','` + now + `','s1'),
+		 ('b_ldir_epub','BLDIRE0000001','s_ldir','lib_loc_direct','/LocTitle/Physical.epub','c3','Physical.epub',4096,'','',1,'` + now + `','` + now + `','s1'),
+		 ('b_rdir_epub','BRDIRE0000001','s_rdir','lib_rma_direct','rma:book:de','c4','DirectVirtual.epub',0,'','',1,'` + now + `','` + now + `','s1'),
+		 ('b_rdir_cbz','BRDIRC0000002','s_rdir','lib_rma_direct','rma:book:dc','c4','DirectVirtual.cbz',0,'','',2,'` + now + `','` + now + `','s1')`,
+	} {
+		if _, err := store.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed kobo virtual epub fixture: %v", err)
+		}
+	}
+
+	uMix, _, err := store.CreateUnionLibrary(ctx, "MixedUnion", true, []string{"lib_rma_mix", "lib_loc_mix"})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary(mix): %v", err)
+	}
+	uVirt, _, err := store.CreateUnionLibrary(ctx, "PureVirtUnion", true, []string{"lib_suw_only"})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary(virt): %v", err)
+	}
+
+	// Restricted sub-account authorized ONLY for top-level libraries (NOT member libraries).
+	restricted, err := store.CreateUser(ctx, CreateUserInput{
+		Username:          "restricted-reader",
+		Password:          "restricted-pass-123",
+		AllLibraries:      false,
+		AllowedLibraryIDs: []string{uMix.ID, uVirt.ID, "lib_loc_direct", "lib_rma_direct"},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	rCtx := WithUserScope(ctx, restricted.Scope())
+
+	// Confirm LibraryBasic prunes UnionLayers for restricted users, whereas UnionLibraryLayerProviders* do NOT.
+	basicMix, err := store.LibraryBasic(rCtx, uMix.ID)
+	if err != nil {
+		t.Fatalf("LibraryBasic(restricted): %v", err)
+	}
+	if len(basicMix.UnionLayers) != 0 {
+		t.Fatalf("expected LibraryBasic.UnionLayers to be pruned for restricted user, got %+v", basicMix.UnionLayers)
+	}
+
+	mixProviders, err := store.UnionLibraryLayerProviders(rCtx, uMix.ID)
+	if err != nil {
+		t.Fatalf("UnionLibraryLayerProviders: %v", err)
+	}
+	if len(mixProviders) != 2 ||
+		mixProviders[0] != (UnionLayerProviderSummary{ProviderType: ProviderRemoteMA, Enabled: true}) ||
+		mixProviders[1] != (UnionLayerProviderSummary{ProviderType: ProviderLocal, Enabled: true}) {
+		t.Fatalf("UnionLibraryLayerProviders = %+v, want [remote_ma(enabled), local(enabled)]", mixProviders)
+	}
+	// Short ID resolution works too.
+	if uMix.ShortID != "" {
+		byShort, err := store.UnionLibraryLayerProviders(rCtx, uMix.ShortID)
+		if err != nil || !slices.Equal(byShort, mixProviders) {
+			t.Fatalf("UnionLibraryLayerProviders(shortID) = %+v err=%v", byShort, err)
+		}
+	}
+
+	providerMap, err := store.UnionLibraryLayerProvidersMap(rCtx, []string{uMix.ID, uVirt.ID, uMix.ID})
+	if err != nil {
+		t.Fatalf("UnionLibraryLayerProvidersMap: %v", err)
+	}
+	if !slices.Equal(providerMap[uMix.ID], mixProviders) {
+		t.Fatalf("UnionLibraryLayerProvidersMap[uMix] = %+v, want %+v", providerMap[uMix.ID], mixProviders)
+	}
+	if len(providerMap[uVirt.ID]) != 1 || providerMap[uVirt.ID][0] != (UnionLayerProviderSummary{ProviderType: ProviderSuwayomi, Enabled: true}) {
+		t.Fatalf("UnionLibraryLayerProvidersMap[uVirt] = %+v, want [suwayomi(enabled)]", providerMap[uVirt.ID])
+	}
+
+	// Verify Kobo synced books under restricted sub-account skip ONLY virtual-only .epub files
+	// while retaining physical .epub (including mixed-union shared .epub) and all virtual comics.
+	uMixSeries, _, err := store.SeriesPage(rCtx, SeriesQuery{LibraryIDs: []string{uMix.ID}, Unpaged: true})
+	if err != nil || len(uMixSeries) != 1 {
+		t.Fatalf("SeriesPage(uMix) = %+v err=%v", uMixSeries, err)
+	}
+	uVirtSeries, _, err := store.SeriesPage(rCtx, SeriesQuery{LibraryIDs: []string{uVirt.ID}, Unpaged: true})
+	if err != nil || len(uVirtSeries) != 1 {
+		t.Fatalf("SeriesPage(uVirt) = %+v err=%v", uVirtSeries, err)
+	}
+
+	col, err := store.CreateCollection(rCtx, "KoboRestrictedCol", false, []string{
+		uMixSeries[0].ID, uVirtSeries[0].ID, "s_ldir", "s_rdir",
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	koboOn := true
+	if _, err := store.UpdateCollection(rCtx, col.ID, nil, nil, nil, &koboOn); err != nil {
+		t.Fatalf("UpdateCollection: %v", err)
+	}
+	dev, err := store.CreateKoboDevice(rCtx, "RestrictedKobo", "restricted-kobo-hash", "")
+	if err != nil {
+		t.Fatalf("CreateKoboDevice: %v", err)
+	}
+
+	wantNames := []string{"DirectVirtual.cbz", "OnlyVirtual.cbz", "Physical.epub", "Shared.epub", "SuwCh01.cbz"}
+	for name, loader := range map[string]func() ([]Book, error){
+		"ListKoboSyncedBooksForDevice":              func() ([]Book, error) { return store.ListKoboSyncedBooksForDevice(rCtx, dev.ID) },
+		"ListKoboSyncedBooksOrderedForDevice":       func() ([]Book, error) { return store.ListKoboSyncedBooksOrderedForDevice(rCtx, dev.ID) },
+		"ListKoboSyncedUnreadBooksOrderedForDevice": func() ([]Book, error) { return store.ListKoboSyncedUnreadBooksOrderedForDevice(rCtx, dev.ID) },
+	} {
+		books, err := loader()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got := make([]string, 0, len(books))
+		for _, b := range books {
+			got = append(got, b.Name)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, wantNames) {
+			t.Fatalf("%s names = %v, want %v", name, got, wantNames)
+		}
+	}
+
+	// Single-book KoboSyncedBookForDevice also rejects virtual-only .epub while allowing shared physical .epub.
+	uMixBooks, _, err := store.BooksPage(rCtx, BookQuery{LibraryIDs: []string{uMix.ID}, Unpaged: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onlyVirtEPUBID, sharedEPUBID string
+	for _, b := range uMixBooks {
+		switch b.Name {
+		case "OnlyVirtual.EPUB":
+			onlyVirtEPUBID = b.ID
+		case "Shared.epub":
+			sharedEPUBID = b.ID
+		}
+	}
+	if _, err := store.KoboSyncedBookForDevice(rCtx, dev.ID, onlyVirtEPUBID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("KoboSyncedBookForDevice(virtual-only union epub) = %v, want sql.ErrNoRows", err)
+	}
+	if _, err := store.KoboSyncedBookForDevice(rCtx, dev.ID, "b_rdir_epub"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("KoboSyncedBookForDevice(direct remote_ma epub) = %v, want sql.ErrNoRows", err)
+	}
+	if got, err := store.KoboSyncedBookForDevice(rCtx, dev.ID, sharedEPUBID); err != nil || got.Name != "Shared.epub" {
+		t.Fatalf("KoboSyncedBookForDevice(shared physical epub) = %+v err=%v", got, err)
+	}
+}

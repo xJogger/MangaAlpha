@@ -30,22 +30,37 @@ type ConversionPage struct {
 func (s *Service) VisitConversionPages(ctx context.Context, book database.Book, pdfMaxEdge int,
 	beforePage func(context.Context) error, visit func(ConversionPage) error,
 ) error {
-	if IsPDF(book.Name) {
-		return s.RenderPDFPages(ctx, book, pdfMaxEdge, beforePage, visit)
-	}
 	ctx = withLogicalBookContext(ctx, book)
 	ctx = context.WithValue(WithoutComicInfoCaching(ctx), skipPageCacheKey{}, true)
 	candidates, _, err := s.resolveCandidates(ctx, book)
 	if err != nil {
 		return err
 	}
-	for _, candidate := range candidates {
+	for i, candidate := range candidates {
 		var emitted bool
-		err = s.visitIndexedConversionPages(ctx, candidate, beforePage, func(page ConversionPage) error {
-			emitted = true
-			return visit(page)
-		})
-		if err == nil || emitted || !shouldFallbackReplica(err) {
+		if lib, isVirtual, vErr := s.resolveVirtualLibrary(ctx, candidate); isVirtual {
+			if vErr != nil {
+				err = vErr
+			} else {
+				err = s.visitVirtualConversionPages(ctx, lib, candidate, beforePage, func(page ConversionPage) error {
+					emitted = true
+					return visit(page)
+				})
+			}
+		} else if vErr != nil {
+			err = vErr
+		} else if IsPDF(candidate.Name) {
+			err = s.pdf.renderBatch(ctx, candidate, pdfMaxEdge, beforePage, func(page ConversionPage) error {
+				emitted = true
+				return visit(page)
+			})
+		} else {
+			err = s.visitIndexedConversionPages(ctx, candidate, beforePage, func(page ConversionPage) error {
+				emitted = true
+				return visit(page)
+			})
+		}
+		if err == nil || emitted || i == len(candidates)-1 || !shouldFallbackReplica(err) {
 			return err
 		}
 	}

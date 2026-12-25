@@ -118,12 +118,13 @@ func NewBatchManager(
 		}
 		started := time.Now()
 		var coverData []byte
-		page, err := archiveService.ReadPage(archive.WithoutComicInfoCaching(ctx), book, 1)
+		physCtx := archive.WithPhysicalArchiveOnly(ctx)
+		page, err := archiveService.ReadPage(archive.WithoutComicInfoCaching(physCtx), book, 1)
 		if err != nil {
 			if errors.Is(err, archive.ErrEPUBReflowUnsupported) {
-				coverData, err = archiveService.ReadEPUBCover(ctx, book)
+				coverData, err = archiveService.ReadEPUBCover(physCtx, book)
 				if errors.Is(err, sql.ErrNoRows) || errors.Is(err, archive.ErrEPUBDRMUnsupported) ||
-					errors.Is(err, archive.ErrLocalReplicaUnavailable) {
+					errors.Is(err, archive.ErrLocalReplicaUnavailable) || errors.Is(err, archive.ErrVirtualRemoteBook) {
 					return false, nil
 				}
 				if err != nil {
@@ -134,7 +135,7 @@ func NewBatchManager(
 				errors.Is(err, archive.ErrEncryptedPDF) || errors.Is(err, archive.ErrEPUBDRMUnsupported) ||
 				errors.Is(err, archive.ErrLocalReplicaUnavailable) || errors.Is(err, archive.ErrVirtualRemoteBook) ||
 				errors.Is(err, sql.ErrNoRows) {
-				// Skip locked/unsupported/solid/unavailable-local archives silently during background cover generation.
+				// Skip locked/unsupported/solid/unavailable-local/virtual archives silently during background cover generation.
 				return false, nil
 			} else {
 				return false, err
@@ -629,14 +630,33 @@ WHERE id=?`,
 	}
 }
 
-func librarySkipsPhysicalCoverBatch(lib database.Library) bool {
+const unionFirstBookWinningProviderSQL = `COALESCE((
+  SELECT CASE WHEN trim(coalesce(l.provider_type,''))='' THEN '115' ELSE lower(trim(l.provider_type)) END
+  FROM union_book_sources ubs
+  JOIN libraries l ON l.id=ubs.source_library_id AND l.enabled=1
+  WHERE ubs.union_book_id=(
+   SELECT b.id FROM books b INDEXED BY idx_books_series_eff_number
+   WHERE b.series_id=s.id
+   ORDER BY b.effective_number_sort ASC, b.name COLLATE NOCASE ASC, b.id ASC
+   LIMIT 1
+  )
+  ORDER BY ubs.priority ASC
+  LIMIT 1
+ ), 'none')`
+
+const unionFirstBookHasPhysicalProviderSQL = unionFirstBookWinningProviderSQL + ` IN ('115','local','webdav','gdrive')`
+
+func (m *BatchManager) librarySkipsPhysicalCoverBatch(ctx context.Context, lib database.Library) bool {
 	if lib.IsRemoteMount() {
 		return true
 	}
-	if lib.EffectiveProvider() == database.ProviderUnion && len(lib.UnionLayers) > 0 {
-		for _, layer := range lib.UnionLayers {
-			lp := (database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()
-			if database.IsPhysicalArchiveProvider(lp) {
+	if lib.EffectiveProvider() == database.ProviderUnion {
+		layers, err := m.store.UnionLibraryLayerProviders(ctx, lib.ID)
+		if err != nil || len(layers) == 0 {
+			return false
+		}
+		for _, layer := range layers {
+			if layer.Enabled && database.IsPhysicalArchiveProvider(layer.ProviderType) {
 				return false
 			}
 		}
@@ -651,14 +671,21 @@ func (m *BatchManager) selectedCount(
 	all bool,
 	limit int,
 ) (int, error) {
-	if lib, err := m.store.LibraryBasic(ctx, libraryID); err == nil && librarySkipsPhysicalCoverBatch(lib) {
-		return 0, nil
+	isUnion := false
+	if lib, err := m.store.LibraryBasic(ctx, libraryID); err == nil {
+		if m.librarySkipsPhysicalCoverBatch(ctx, lib) {
+			return 0, nil
+		}
+		isUnion = lib.EffectiveProvider() == database.ProviderUnion
+	}
+	query := `
+SELECT count(*) FROM series s
+WHERE s.library_id=? AND EXISTS (SELECT 1 FROM books b WHERE b.series_id=s.id)`
+	if isUnion {
+		query += ` AND ` + unionFirstBookHasPhysicalProviderSQL
 	}
 	var total int
-	err := m.store.DB().QueryRowContext(ctx, `
-SELECT count(*) FROM series s
-WHERE s.library_id=? AND EXISTS (SELECT 1 FROM books b WHERE b.series_id=s.id)`,
-		libraryID).Scan(&total)
+	err := m.store.DB().QueryRowContext(ctx, query, libraryID).Scan(&total)
 	if !all && total > limit {
 		total = limit
 	}
@@ -671,12 +698,20 @@ func (m *BatchManager) selectSeries(
 	all bool,
 	limit int,
 ) ([]batchSeries, error) {
-	if lib, err := m.store.LibraryBasic(ctx, libraryID); err == nil && librarySkipsPhysicalCoverBatch(lib) {
-		return nil, nil
+	isUnion := false
+	if lib, err := m.store.LibraryBasic(ctx, libraryID); err == nil {
+		if m.librarySkipsPhysicalCoverBatch(ctx, lib) {
+			return nil, nil
+		}
+		isUnion = lib.EffectiveProvider() == database.ProviderUnion
 	}
 	query := `
 SELECT s.id,s.name FROM series s
-WHERE s.library_id=? AND EXISTS (SELECT 1 FROM books existing_book WHERE existing_book.series_id=s.id)
+WHERE s.library_id=? AND EXISTS (SELECT 1 FROM books existing_book WHERE existing_book.series_id=s.id)`
+	if isUnion {
+		query += ` AND ` + unionFirstBookHasPhysicalProviderSQL
+	}
+	query += `
 ORDER BY s.sort_modified_at DESC,s.name COLLATE NOCASE ASC,s.id ASC`
 	args := []any{libraryID}
 	if !all {
@@ -726,15 +761,23 @@ const batchBoundCover = `EXISTS(SELECT 1 FROM series_cover_candidates c WHERE c.
  (coalesce(sm.ext_source_id,'')<>'' AND coalesce(sm.ext_entry_id,'')<>'' AND coalesce(sm.ext_cover_url,'')<>'')`
 
 func (m *BatchManager) selectMissingUnbound(ctx context.Context, libraryID string, all bool, limit int) ([]batchSeries, error) {
-	if lib, err := m.store.LibraryBasic(ctx, libraryID); err == nil && librarySkipsPhysicalCoverBatch(lib) {
-		return nil, nil
+	isUnion := false
+	if lib, err := m.store.LibraryBasic(ctx, libraryID); err == nil {
+		if m.librarySkipsPhysicalCoverBatch(ctx, lib) {
+			return nil, nil
+		}
+		isUnion = lib.EffectiveProvider() == database.ProviderUnion
 	}
 	query := `
 SELECT s.id,s.name,c.series_id IS NOT NULL
 FROM series s LEFT JOIN series_metadata sm ON sm.series_id=s.id
 LEFT JOIN series_thumbnails c ON c.series_id=s.id
 WHERE s.library_id=? AND NOT (` + batchBoundCover + `)
-AND EXISTS (SELECT 1 FROM books existing_book WHERE existing_book.series_id=s.id)
+AND EXISTS (SELECT 1 FROM books existing_book WHERE existing_book.series_id=s.id)`
+	if isUnion {
+		query += ` AND ` + unionFirstBookHasPhysicalProviderSQL
+	}
+	query += `
 ORDER BY s.sort_modified_at DESC,s.name COLLATE NOCASE ASC,s.id ASC`
 	rows, err := m.store.DB().QueryContext(ctx, query, libraryID)
 	if err != nil {
@@ -781,7 +824,7 @@ func (m *BatchManager) selectMissingUnboundFiltered(ctx context.Context, library
 	if err != nil {
 		return nil, err
 	}
-	if librarySkipsPhysicalCoverBatch(lib) {
+	if m.librarySkipsPhysicalCoverBatch(ctx, lib) {
 		return nil, nil
 	}
 	if lib.EffectiveProvider() != database.ProviderUnion {
@@ -803,19 +846,7 @@ func (m *BatchManager) selectMissingUnboundFiltered(ctx context.Context, library
 
 	query := `
 SELECT s.id,s.name,c.series_id IS NOT NULL,
- COALESCE((
-  SELECT CASE WHEN trim(coalesce(l.provider_type,''))='' THEN '115' ELSE lower(trim(l.provider_type)) END
-  FROM union_book_sources ubs
-  JOIN libraries l ON l.id=ubs.source_library_id AND l.enabled=1
-  WHERE ubs.union_book_id=(
-   SELECT b.id FROM books b INDEXED BY idx_books_series_eff_number
-   WHERE b.series_id=s.id
-   ORDER BY b.effective_number_sort ASC, b.name COLLATE NOCASE ASC, b.id ASC
-   LIMIT 1
-  )
-  ORDER BY ubs.priority ASC
-  LIMIT 1
- ), 'none')
+ ` + unionFirstBookWinningProviderSQL + `
 FROM series s LEFT JOIN series_metadata sm ON sm.series_id=s.id
 LEFT JOIN series_thumbnails c ON c.series_id=s.id
 WHERE s.library_id=? AND NOT (` + batchBoundCover + `)

@@ -131,6 +131,14 @@ type Service struct {
 	tankobonMatcher        TankobonMatcher
 	nsfwFallbackFetcher    NSFWFallbackCoverFetcher
 	invalidateNSFWFallback func()
+	virtualCoverFetcher    VirtualCoverFetcher
+
+	remoteCoverDir        string
+	remoteCoverMu         sync.RWMutex
+	remoteCoverFlight     singleflight.Group
+	remoteCoverSem        chan struct{}
+	remoteCoverFailures   map[string]time.Time
+	remoteCoverClearEpoch uint64
 
 	importedCoversDir string
 	bookThumbnailDir  string
@@ -140,6 +148,8 @@ type Service struct {
 	bookCoverMu       sync.RWMutex
 	bookThumbnailMu   sync.RWMutex
 
+	bgCtx         context.Context
+	bgCancel      context.CancelFunc
 	cleanupCancel context.CancelFunc
 	cleanupDone   chan struct{}
 	migrateCancel context.CancelFunc
@@ -167,20 +177,30 @@ func NewWithDataDir(store *database.Store, root, dataDir string, logger *slog.Lo
 	if err := os.MkdirAll(bgmDir, 0o700); err != nil {
 		return nil, err
 	}
+	remoteCoverDir := filepath.Join(filepath.Dir(root), "remote-covers")
+	if err := os.MkdirAll(remoteCoverDir, 0o700); err != nil {
+		return nil, err
+	}
 	legacyBgmDir := filepath.Join(dataDir, "bangumi")
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	service := &Service{
 		store: store, root: root, bgmDir: bgmDir, logger: logger,
-		importedCoversDir: filepath.Join(dataDir, "imported-covers"),
-		bookThumbnailDir:  filepath.Join(dataDir, "book-thumbnails"),
-		bookCoverDir:      filepath.Join(dataDir, "book-covers"),
-		bookBgmDir:        bgmDir,
-		legacyBgmDir:      legacyBgmDir,
-		bgmSlots:          newBgmSlotPool(defaultBgmConcurrency, defaultBgmMaxQueue),
-		importedSem:       make(chan struct{}, max(2, min(4, runtime.NumCPU()))),
-		bgmFailures:       make(map[string]time.Time),
-		bgmNSFWFailures:   make(map[string]bgmNSFWFailure),
-		bgmUserEpoch:      make(map[string]uint64),
-		inflight:          make(map[string]struct{}),
+		remoteCoverDir:      remoteCoverDir,
+		remoteCoverSem:      make(chan struct{}, defaultVirtualCoverConcurrency),
+		remoteCoverFailures: make(map[string]time.Time),
+		importedCoversDir:   filepath.Join(dataDir, "imported-covers"),
+		bookThumbnailDir:    filepath.Join(dataDir, "book-thumbnails"),
+		bookCoverDir:        filepath.Join(dataDir, "book-covers"),
+		bookBgmDir:          bgmDir,
+		legacyBgmDir:        legacyBgmDir,
+		bgmSlots:            newBgmSlotPool(defaultBgmConcurrency, defaultBgmMaxQueue),
+		importedSem:         make(chan struct{}, max(2, min(4, runtime.NumCPU()))),
+		bgmFailures:         make(map[string]time.Time),
+		bgmNSFWFailures:     make(map[string]bgmNSFWFailure),
+		bgmUserEpoch:        make(map[string]uint64),
+		bgCtx:               bgCtx,
+		bgCancel:            bgCancel,
+		inflight:            make(map[string]struct{}),
 	}
 	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
 	service.cleanupCancel = cleanupCancel
@@ -204,6 +224,9 @@ func (s *Service) Close() {
 		s.inflightMu.Lock()
 		s.inflightClosed = true
 		s.inflightMu.Unlock()
+		if s.bgCancel != nil {
+			s.bgCancel()
+		}
 		if s.cleanupCancel != nil {
 			s.cleanupCancel()
 		}
@@ -570,11 +593,23 @@ func (s *Service) Get(ctx context.Context, seriesID string) (Data, bool, error) 
 			return custom, true, nil
 		}
 	}
-	if localChecked {
-		return Data{}, false, nil
+	if !localChecked {
+		data, ok, err := s.getBookCover(ctx, seriesID)
+		if err != nil || ok {
+			return data, ok, err
+		}
 	}
-
-	return s.getBookCover(ctx, seriesID)
+	vdata, ok, err := s.getVirtualSeriesCover(ctx, series)
+	if err != nil {
+		return Data{}, false, err
+	}
+	if ok && len(vdata.Bytes) > 0 {
+		if _, err := s.store.SeriesByID(ctx, seriesID); err != nil {
+			return Data{}, false, err
+		}
+		return vdata, true, nil
+	}
+	return Data{}, false, nil
 }
 
 func (s *Service) getBookCover(ctx context.Context, seriesID string) (Data, bool, error) {
@@ -1558,6 +1593,9 @@ func (s *Service) Clear(ctx context.Context) error {
 		return err
 	}
 	if err := os.MkdirAll(s.root, 0o700); err != nil {
+		return err
+	}
+	if err := s.clearRemoteCoverFiles(); err != nil {
 		return err
 	}
 	err := s.store.WithTx(ctx, func(tx *sql.Tx) error {

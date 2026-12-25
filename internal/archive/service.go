@@ -43,6 +43,8 @@ type PageEntry struct {
 	MimeType         string        `json:"mimeType"`
 	DataOffset       int64         `json:"dataOffset,omitempty"`
 	CRC32            uint32        `json:"crc32,omitempty"`
+	Width            int           `json:"width,omitempty"`
+	Height           int           `json:"height,omitempty"`
 	Encrypted        bool          `json:"encrypted,omitempty"`
 	EncScheme        string        `json:"encScheme,omitempty"`
 	EncCheckByte     byte          `json:"encCheckByte,omitempty"`
@@ -68,6 +70,8 @@ type Service struct {
 	loadTracker    *LoadTracker
 	comicInfo      *comicInfoCache
 	indexFlights   singleflight.Group
+	virtualMediaMu sync.RWMutex
+	virtualMedia   VirtualMediaProvider
 }
 
 func NewService(
@@ -233,8 +237,12 @@ func (s *Service) resolveCandidates(ctx context.Context, book database.Book) ([]
 				return nil, false, ErrVirtualRemoteBook
 			}
 			if eff == database.ProviderUnion {
-				for _, layer := range lib.UnionLayers {
-					if database.IsRemoteMountProvider((database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()) {
+				layers, layerErr := s.store.UnionLibraryLayerProviders(ctx, lib.ID)
+				if layerErr != nil {
+					return nil, false, layerErr
+				}
+				for _, layer := range layers {
+					if database.IsRemoteMountProvider(layer.ProviderType) {
 						return nil, false, ErrVirtualRemoteBook
 					}
 				}
@@ -264,7 +272,7 @@ func (s *Service) ReadEPUBCover(ctx context.Context, book database.Book) ([]byte
 	if !IsEPUB(book.Name) {
 		return nil, ErrUnsupportedArchive
 	}
-	ctx = withLogicalBookContext(ctx, book)
+	ctx = WithPhysicalArchiveOnly(withLogicalBookContext(ctx, book))
 	candidates, _, err := s.resolveCandidates(ctx, book)
 	if err != nil {
 		return nil, err
@@ -409,6 +417,17 @@ func sharedIndexError(ctx context.Context, err error) error {
 }
 
 func (s *Service) listPagesDirect(ctx context.Context, book database.Book) ([]PageEntry, error) {
+	if lib, isVirtual, vErr := s.resolveVirtualLibrary(ctx, book); isVirtual {
+		if hint, ok := ctx.Value(comicInfoHintKey{}).(*comicInfoHint); ok && hint != nil {
+			hint.format = formatVirtual
+		}
+		if vErr != nil {
+			return nil, vErr
+		}
+		return s.listVirtualPages(ctx, lib, book)
+	} else if vErr != nil {
+		return nil, vErr
+	}
 	if IsPDF(book.Name) {
 		return s.pdf.listPages(ctx, book)
 	}
@@ -490,7 +509,20 @@ func (s *Service) readPageDirect(ctx context.Context, book database.Book, pageNu
 	started := time.Now()
 	var page PageData
 	var err error
-	if IsPDF(book.Name) {
+	diagFormat := archiveFormat(book.Name)
+	if lib, isVirtual, vErr := s.resolveVirtualLibrary(ctx, book); isVirtual {
+		diagFormat = formatVirtual
+		if hint, ok := ctx.Value(comicInfoHintKey{}).(*comicInfoHint); ok && hint != nil {
+			hint.format = formatVirtual
+		}
+		if vErr != nil {
+			err = vErr
+		} else {
+			page, err = s.readVirtualPage(ctx, lib, book, pageNumber)
+		}
+	} else if vErr != nil {
+		err = vErr
+	} else if IsPDF(book.Name) {
 		page, err = s.pdf.readPage(ctx, book, pageNumber)
 	} else {
 		var pages []PageEntry
@@ -528,7 +560,7 @@ func (s *Service) readPageDirect(ctx context.Context, book database.Book, pageNu
 				DurationMs:    time.Since(started).Milliseconds(),
 				CorrelationID: book.ID,
 				Detail:        err.Error(),
-				Meta:          map[string]any{"format": archiveFormat(book.Name), "pageNumber": pageNumber},
+				Meta:          map[string]any{"format": diagFormat, "pageNumber": pageNumber},
 			})
 		}
 		return PageData{}, err
@@ -632,7 +664,7 @@ func (s *Service) VerifyAndBindBookPassword(ctx context.Context, book database.B
 	if password == "" {
 		return 0, ErrArchivePasswordRequired
 	}
-	verifyCtx := WithExplicitArchivePassword(withLogicalBookContext(ctx, book), password)
+	verifyCtx := WithPhysicalArchiveOnly(WithExplicitArchivePassword(withLogicalBookContext(ctx, book), password))
 	candidates, isUnion, err := s.resolveCandidates(ctx, book)
 	if err != nil {
 		return 0, err

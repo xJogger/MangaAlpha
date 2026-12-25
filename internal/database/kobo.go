@@ -780,7 +780,22 @@ AND NOT EXISTS (SELECT 1 FROM user_hidden_libraries h WHERE h.user_id=u.id AND h
 AND (u.all_libraries=1 OR u.role='admin' OR EXISTS (
   SELECT 1 FROM user_library_access a WHERE a.user_id=u.id AND a.library_id=l.id))
 AND (u.show_nsfw=1 AND (u.allow_nsfw=1 OR u.role='admin') OR NOT EXISTS (
-  SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1))`
+  SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1))
+AND NOT (
+  lower(trim(b.name)) LIKE '%.epub'
+  AND (
+    lower(trim(coalesce(l.provider_type,''))) IN ('remote_ma','suwayomi')
+    OR (
+      lower(trim(coalesce(l.provider_type,'')))='union'
+      AND NOT EXISTS (
+        SELECT 1 FROM union_book_sources ubs
+        JOIN libraries ml ON ml.id=ubs.source_library_id AND ml.enabled=1
+        WHERE ubs.union_book_id=b.id
+          AND (trim(coalesce(ml.provider_type,''))='' OR lower(trim(ml.provider_type)) IN ('115','local','webdav','gdrive'))
+      )
+    )
+  )
+)`
 	args = append(args, userID)
 	if scoped && !scope.EffectiveShowNSFW() {
 		query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1)`
