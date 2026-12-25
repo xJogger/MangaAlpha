@@ -2,33 +2,35 @@
 
 # MangaAlpha
 
-轻量、纯 Go（`CGO_ENABLED=0`）自包含的 Komga / OPDS 兼容多源漫画服务端，支持 **115 网盘**、**本地 / SMB 挂载目录**、**WebDAV** 与 **分层叠加联合库**，内置简体中文网页书架与阅读器，原生适配 `linux/amd64` 与 `linux/arm64`。
+**English · 简体中文 (scroll down / 见下文)**
 
-- **官网与文档中心**：[https://malpha.cc](https://malpha.cc)
-- **GitHub 开源仓库**：[https://github.com/xJogger/MangaAlpha](https://github.com/xJogger/MangaAlpha)
-- **版本下载与更新日志**：[GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest)
-
-![MangaAlpha 网页书架与移动端实拍](https://raw.githubusercontent.com/xJogger/MangaAlpha/main/docs/images/showcase-bookshelf.jpg)
+- **Website & Docs / 官网与文档**：[https://malpha.cc](https://malpha.cc)
+- **GitHub Repository / 开源仓库**：[https://github.com/xJogger/MangaAlpha](https://github.com/xJogger/MangaAlpha)
+- **Releases & Changelogs / 版本下载**：[GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest)
 
 ---
 
-## 核心特性
+## English
 
-- **多存储源与分层联合库**：统一聚合 115 Open API、服务器本地 / SMB 挂载目录与多账号 WebDAV（CloudDrive2 / OpenList / NAS），支持 OverlayFS 风格分层叠加联合库（卷级互补、上层覆盖、故障透明回退）与空挂载点防误删保护。
-- **零隐式拆包与按页流式读取**：扫库、离线元数据刮削与书架浏览阶段绝不读取归档内部字节；仅在实际翻页或显式维护时按需流式读取，支持普通与加密 ZIP / 非固实 RAR4·RAR5、无 DRM 漫画型 `.epub` / `.kepub.epub` 及 PDF（直抽 + PDFium Wasm 渲染）。
-- **全端阅读生态**：内置支持前端自动裁切白边与日漫双页对开的简体中文阅读器（`/reader/*`）、电纸书服务端算力卸载与双端原生纯黑白电纸书支持（官方 Android 双风味同源原生电纸书书架与 KOReader 插件 `mangaalpha.koplugin`，原网页 `/eink` 已退役为纯黑白零 JS 静态指引页）、Kobo 无线书库同步与 `/kobo-send`、Mihon / Koharia（Komga REST + SSE）、KOReader OPDS（v1.2 + OPDS-PSE）以及 AI Agent 管理接口（`/api/agent/v1`）。
-- **多源离线元数据与 Bangumi 中文镜像**：默认集成与官方同构的 Bangumi 中文简介增强镜像（`xJogger/bangumi-archive-zh`），支持声明式 `mangaalpha-repo-v1` 元数据市场、只读 Sidecar（FTS5 + SHA-1）索引、标签翻译词典、社区脱敏映射包与基于官方字段的精准 NSFW 分级隔离。
-- **三态省流与多用户分权**：支持全服/个人三态省流重采样（保留 `/raw` 无损原图）、`1` 主管理员 + `N` 普通用户分权隔离（书库白名单、阅读进度、重置墓碑、收藏夹、阅读列表、Bangumi 追踪与 NSFW 可见性按账号严格隔离）。
+Lightweight, **100% pure Go (`CGO_ENABLED=0`)**, self-contained Komga / OPDS-compatible multi-source manga server with native `linux/amd64` and `linux/arm64` images (plus lightweight `FK115_MODE=watch-agent` mode).
 
-![MangaAlpha 双页阅读器与移动端自动裁边实拍](https://raw.githubusercontent.com/xJogger/MangaAlpha/main/docs/images/showcase-reader.jpg)
+### Key Highlights
 
----
+- **Multi-Source Storage, Google Drive & Universal `Rclone Crypt`**: Aggregates **Local / SMB mounts**, **115 Open API**, multi-account **WebDAV** (CloudDrive2 / OpenList / NAS), and **Google Drive** (OAuth or `rclone authorize` Token JSON; lazy `ListR` scanning + direct `fileId` `O(1)` HTTP `Range` streaming). Supports universal **`Rclone Crypt` transparent read-only decryption** across every backend (standard `base32`, OpenList `base64` / `base32768`, `1 MiB` ciphertext-only disk cache) and OverlayFS-style layered union libraries with empty-mount protection.
+- **Zero-Implicit-Unpack On-Demand Streaming**: Startup, scanning, offline scraping, and shelf browsing never read archive bytes. Streams ZIP (plain/encrypted), non-solid RAR4/RAR5, DRM-free manga `.epub`/`.kepub.epub`, and PDF (direct extraction + PDFium Wasm) on demand.
+- **Built-In Reader, Unified Anti-Moiré & Native E-Ink Ecosystem**:
+  - Built-in web reader (`/reader/*`) with client-side border auto-crop, RTL two-page spread, three-mode zoom (AI speech-bubble sticker zoom + zero-AI Free Loupe), and unified 6-kernel scale-adaptive anti-moiré (zero blur near 1:1).
+  - **Native Dual-Platform E-Ink**: Official Android dual APKs (`mangaalpha-arm64.apk` standard + `mangaalpha-eink.apk` zero-WebView/zero-Go/zero-`.mabm`) share the same pure B&W native bookshelf; official KOReader plugin **`mangaalpha.koplugin`** connects directly with server-side **`eink_offload_v1` (`pipeline_rev: 2`)** real-time 16-level dithering (`Floyd` / `Atkinson` / `Bayer`) and scale-adaptive anti-moiré. Legacy web `/eink` is retired to a zero-JS static guide page.
+  - Full support for **Kobo wireless sync** (`/kobo-send`), **Koharia**, **Mihon**, **KMReader**, **OPDS v1.2 / OPDS-PSE**, and **AI Agent API (`/api/agent/v1`)**.
+- **Multi-Source Offline Metadata & RBAC**: Built-in Bangumi offline archive (Chinese-synopsis mirror or official upstream), declarative `mangaalpha-repo-v1` market, read-only Sidecar (FTS5 + SHA-1), **`EhTagTranslation` artist/group romaji-to-Japanese translation** (zero intrusion into Bangumi-matched series), 4-tier cover policy, strict NSFW & multi-user RBAC isolation, and 3-mode low-bandwidth resampling (with lossless `/raw`).
 
-## 快速部署
+![MangaAlpha Web Bookshelf & Mobile Timeline](https://raw.githubusercontent.com/xJogger/MangaAlpha/main/docs/images/showcase-bookshelf.jpg)
 
-首次启动后在浏览器访问 `http://<服务器IP>:25600/` 完成管理员账号初始化即可（公网部署请配合 HTTPS 反向代理，或通过 `FK115_ADMIN_USERNAME` / `FK115_ADMIN_PASSWORD` 预设首次启动账号消除抢注窗口）。
+### Quick Start
 
-### `docker run`
+Visit `http://<server-ip>:25600/` on first boot to initialize the admin account (or set `FK115_ADMIN_USERNAME` / `FK115_ADMIN_PASSWORD` for headless initialization).
+
+#### `docker run`
 
 ```bash
 docker run -d \
@@ -41,9 +43,9 @@ docker run -d \
   xjogger/mangaalpha:latest
 ```
 
-> 生产环境推荐将 `:latest` 替换为具体稳定版本标签（如 `xjogger/mangaalpha:v4.5.2`）以按计划升级。
+> For production deployments, pin a specific stable release tag (e.g., `xjogger/mangaalpha:v4.10.0`) instead of `:latest`.
 
-### `docker-compose.yml`
+#### `docker-compose.yml`
 
 ```yaml
 services:
@@ -63,28 +65,47 @@ volumes:
   mangaalpha-data:
 ```
 
----
+### Ports, Volumes & Environment Variables
 
-## 从旧镜像 `blacktal/fake-komga-115` 平滑切换
-
-1. **零丢数据直接切换**：只需将容器镜像从 `blacktal/fake-komga-115` 修改为 `xjogger/mangaalpha`，**保持原有的 `/data` 数据卷挂载不变**，即可完整保留既有 SQLite 数据库、书库 ID、阅读进度、Bangumi/扩展索引、封面缓存与用户配置。
-2. **容器契约完全兼容**：容器内二进制路径（`/usr/local/bin/fake-komga-115`）、`ENTRYPOINT ["fake-komga-115"]`、默认数据目录 `/data` 及所有 `FK115_*` 环境变量保持 100% 不变。
-3. **双仓同步保障**：历史仓库 `blacktal/fake-komga-115` 仍会与本仓库同步推送完全一致的多架构镜像（相同 `sha256` 索引摘要与版本标签）。
-
----
-
-## 端口、数据卷与常用环境变量
-
-| 配置项 | 默认值 | 说明 |
+| Setting | Default | Description |
 | --- | --- | --- |
-| 端口 `25600` | `25600` | HTTP 服务端口（Web UI / 阅读器 / Komga API / OPDS / Kobo） |
-| 数据卷 `/data` | `/data` | SQLite 主库、离线索引、封面与缓存目录 |
-| `FK115_HOST` | `0.0.0.0` | HTTP 监听地址 |
-| `FK115_PORT` | `25600` | HTTP 监听端口 |
-| `FK115_DATA_DIR` | `/data` | 数据目录路径 |
-| `FK115_OPEN_BROWSER` | `false` | 启动时是否尝试打开浏览器 |
-| `FK115_TRUSTED_PROXIES` | 常见回环与私网段 | 可信反向代理 IP/CIDR 或预设（如 Cloudflare 双跳反代可设为 `default,cloudflare`，传 `none` 禁用） |
-| `FK115_ADMIN_USERNAME` / `FK115_ADMIN_PASSWORD` | — | 仅在未初始化时生效，首次启动自动创建管理员 |
-| `TZ` | UTC | 容器时区（如 `Asia/Shanghai`，影响定时流水线与阅读历史日期） |
+| Port `25600` | `25600` | HTTP port (Web UI / Reader / Komga API / OPDS / Kobo / E-Ink Offload) |
+| Volume `/data` | `/data` | Persistent SQLite databases, offline metadata indexes, covers, and caches |
+| `FK115_HOST` | `0.0.0.0` | HTTP bind address |
+| `FK115_PORT` | `25600` | HTTP listen port |
+| `FK115_DATA_DIR` | `/data` | Data directory inside the container |
+| `FK115_OPEN_BROWSER` | `false` | Whether to launch a browser on startup |
+| `FK115_MODE` | *(server)* | Set `watch-agent` to run as a lightweight remote filesystem watcher |
+| `FK115_TRUSTED_PROXIES` | Loopback & private CIDRs | Trusted reverse proxy IPs/CIDRs or presets (e.g., `default,cloudflare`; `none` to disable) |
+| `FK115_ADMIN_USERNAME` / `FK115_ADMIN_PASSWORD` | — | Optional first-boot admin credentials (effective only before initialization) |
+| `TZ` | `UTC` | Container timezone (e.g., `Asia/Shanghai`, affects schedules & reading timeline) |
 
-更多公网 HTTPS 反向代理与详细文档请见 [https://malpha.cc](https://malpha.cc) 与 [REVERSE_PROXY.md](https://github.com/xJogger/MangaAlpha/blob/main/docs/REVERSE_PROXY.md)。
+### Seamless Migration from `blacktal/fake-komga-115`
+
+Replace the image name `blacktal/fake-komga-115` with `xjogger/mangaalpha` while keeping the same `/data` volume mount. All SQLite databases, library IDs, progress, indexes, covers, and `FK115_*` environment variables remain 100% compatible. Both repositories receive identical multi-arch manifests from the same CI release pipeline.
+
+---
+
+## 简体中文
+
+轻量、**100% 纯 Go（`CGO_ENABLED=0`）** 自包含的 Komga / OPDS 兼容多源漫画服务端，原生提供 `linux/amd64` 与 `linux/arm64` 多架构镜像（同镜像亦支持 `FK115_MODE=watch-agent` 轻量文件监听模式）。
+
+### 核心特性
+
+- **多存储源、Google Drive 与通用 `Rclone Crypt` 解密**：统一聚合 **本地 / SMB 挂载目录**、**115 网盘**、多账号 **WebDAV**（CloudDrive2 / OpenList / NAS）与 **Google Drive**（支持 OAuth 与 `rclone authorize` Token JSON，扫库懒加载 `ListR` + 翻页 `fileId` `O(1)` Range 直读）；全源支持 **通用 `Rclone Crypt` 透明只读解密**（兼容原版 `base32` 与 OpenList `base64` / `base32768`，`1 MiB` 缓存盘仅落密文）及 OverlayFS 风格分层联合库与空挂载点防误删保护。
+- **零隐式拆包与按页流式读取**：启动、扫库、离线刮削与书架浏览绝不读取归档内部字节；仅在翻页或显式维护时按需流式读取普通/加密 ZIP、非固实 RAR4/RAR5、无 DRM 漫画型 `.epub`/`.kepub.epub` 及 PDF（直抽 + PDFium Wasm）。
+- **内置阅读器、三端抗摩尔纹与电纸书原生生态**：
+  - 内置网页阅读器（`/reader/*`）支持纯前端自动裁切白边、日漫双页对开、三档放大（AI 气泡点选放大 + 零 AI 普通局部放大镜）与三端同源 6 核倍率自适应抗摩尔纹（近 1:1 零模糊直通）。
+  - **电纸书双端原生支持**：官方 Android 标准版（`mangaalpha-arm64.apk`）与独立墨水屏专版（`mangaalpha-eink.apk`，零 WebView / 零 Go / 零 `.mabm`）共享同一套纯黑白原生书架；官方 KOReader 插件 **`mangaalpha.koplugin`** 直连服务端 **`eink_offload_v1`（`pipeline_rev: 2`）** 实时 16 阶抖动（`Floyd` / `Atkinson` / `Bayer`）与抗摩尔纹算力卸载；旧版网页 `/eink` 已退役为纯黑白零 JS 静态指引页。
+  - 完整支持 **Kobo 无线同步与 `/kobo-send`**、**Koharia**、**Mihon**、**KMReader**、**OPDS v1.2 / OPDS-PSE** 与 **AI Agent 接口（`/api/agent/v1`）**。
+- **多源离线元数据与多用户分权**：默认内置 Bangumi 中文简介增强镜像，支持 `mangaalpha-repo-v1` 元数据市场、只读 Sidecar（FTS5 + SHA-1）索引、**`EhTagTranslation` 画师/社团罗马音自动译日文**（100% 零侵入 Bangumi 已匹配条目）、四级封面优先级、NSFW 精准隔离、多用户 RBAC 及三态省流（保留 `/raw` 原图）。
+
+![MangaAlpha 双页阅读器与移动端自动裁边实拍](https://raw.githubusercontent.com/xJogger/MangaAlpha/main/docs/images/showcase-reader.jpg)
+
+### 快速部署与持久化说明
+
+- **容器启动**：直接复用上方 **`docker run`** 或 **`docker-compose.yml`** 示例即可；请务必持久化挂载 **`mangaalpha-data:/data`** 保存主库、索引、封面与缓存，并将宿主机漫画目录以 `:ro` 只读方式映射进容器。
+- **首次初始化**：启动后访问 `http://<服务器IP>:25600/` 完成管理员设密；公网部署请搭配 HTTPS 反代（如 Cloudflare 双跳反代设置 `FK115_TRUSTED_PROXIES=default,cloudflare`），或使用 `FK115_ADMIN_USERNAME` / `FK115_ADMIN_PASSWORD` 预设首次启动管理员消除抢注窗口。
+- **从旧镜像 `blacktal/fake-komga-115` 平滑切换**：仅需将镜像名替换为 `xjogger/mangaalpha` 并保持原有 `/data` 卷不变即可零丢数据迁移；容器入口（`/usr/local/bin/fake-komga-115`）、`/data` 目录与全部 `FK115_*` 环境变量保持 100% 兼容，双仓持续同步推送完全一致的多架构镜像。
+
+更多公网 HTTPS 反向代理配置、电纸书插件与完整中英文手册请见官方文档站 [https://malpha.cc](https://malpha.cc) 与 [REVERSE_PROXY.md](https://github.com/xJogger/MangaAlpha/blob/main/docs/REVERSE_PROXY.md)。
