@@ -644,3 +644,41 @@ func TestHeadACrossBracketGuardsAndNoiseSingleRuneFragments(t *testing.T) {
 		}
 	})
 }
+
+func TestHeadARoadmap15TightBracketDirectNeuralMatrix(t *testing.T) {
+	t.Parallel()
+	eng := DefaultMicroEngine()
+	if eng == nil || eng.Version() != masmVersionV2 {
+		t.Fatalf("expected embedded MASM v2 engine")
+	}
+	cases := []struct {
+		raw        string
+		wantTitle  string
+		wantAuthor string
+		forbidAuth string
+	}{
+		{raw: "TCA0255[虚构星海][虚构青木][Vol.01末][东立]", wantTitle: "虚构星海", wantAuthor: "虚构青木"},
+		{raw: "CNA0137[虚构风铃](虚构白石)[Vol.01][角川]", wantTitle: "虚构风铃", wantAuthor: "虚构白石"},
+		{raw: "[虚构物语](虚构作者)[Vol.01]", wantTitle: "虚构物语", wantAuthor: "虚构作者"},
+		{raw: "GTO[虚构藤田]", wantTitle: "GTO", wantAuthor: "虚构藤田"},
+		{raw: "AKB0048[虚构森田][角川]", wantTitle: "AKB0048", wantAuthor: "虚构森田"},
+		{raw: "[虚构青木]星海幻想 第01卷", wantTitle: "星海幻想", wantAuthor: "虚构青木"},
+		{raw: "TCA0255[虚构青木]星海幻想", wantTitle: "星海幻想", wantAuthor: "虚构青木"},
+		{raw: "【星光社(虚构白石)】苍穹彼端", wantTitle: "苍穹彼端", wantAuthor: "虚构白石"},
+		{raw: "[星光社 (虚构白石)]苍穹彼端 [中国翻訳]", wantTitle: "苍穹彼端", wantAuthor: "虚构白石"},
+		{raw: "[虚构短篇] (虚构原作IP)", wantTitle: "虚构短篇", forbidAuth: "虚构原作IP"},
+		{raw: "[虚构车田][星辰斗士 冥界神话][16卷+142-223话完]", wantTitle: "星辰斗士 冥界神话", wantAuthor: "虚构车田"},
+	}
+	for _, tc := range cases {
+		got := eng.ParseFilename(tc.raw)
+		if !slices.Contains(got.Titles, tc.wantTitle) {
+			t.Errorf("HeadA(%q) titles=%v, want %q", tc.raw, got.Titles, tc.wantTitle)
+		}
+		if tc.wantAuthor != "" && !slices.Contains(got.Authors, tc.wantAuthor) {
+			t.Errorf("HeadA(%q) authors=%v, want %q", tc.raw, got.Authors, tc.wantAuthor)
+		}
+		if tc.forbidAuth != "" && slices.Contains(got.Authors, tc.forbidAuth) {
+			t.Errorf("HeadA(%q) leaked forbidden author %q: authors=%v", tc.raw, tc.forbidAuth, got.Authors)
+		}
+	}
+}
