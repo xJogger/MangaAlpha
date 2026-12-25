@@ -325,6 +325,15 @@ func enrichGalleryPartsWithMicro(raw string) (microGalleryParts, bool) {
 		}
 		return t, true
 	}
+	var bareBilingualKeys map[string]struct{}
+	if strings.ContainsAny(cleaned, "|｜") && !strings.ContainsAny(cleaned, "[]【】()（）") {
+		bareBilingualKeys = make(map[string]struct{}, 4)
+		for _, part := range splitGalleryBilingualParts(cleaned) {
+			if k := cjk.ExactTitleKey(part); k != "" {
+				bareBilingualKeys[k] = struct{}{}
+			}
+		}
+	}
 	cleanMicroCreator := func(rawCreator string) (string, bool) {
 		if bangumi.HasCrossingBrackets(rawCreator) {
 			return "", false
@@ -332,6 +341,11 @@ func enrichGalleryPartsWithMicro(raw string) (microGalleryParts, bool) {
 		a := stripUnpairedEdgeBrackets(rawCreator)
 		if a == "" || bangumi.HasUnbalancedOrCrossingBrackets(a) || bangumi.IsNoiseBracketFragment(cleaned, a) || isGalleryTwoDigitDate(a) {
 			return "", false
+		}
+		if len(bareBilingualKeys) > 0 {
+			if _, isBilingualHalf := bareBilingualKeys[cjk.ExactTitleKey(a)]; isBilingualHalf {
+				return "", false
+			}
 		}
 		if _, pure := classifyReleaseModifier(a); pure {
 			return "", false

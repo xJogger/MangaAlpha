@@ -46,6 +46,7 @@ static const uint8_t BUBBLE_MABM_CAV_WHITE_LUMA_MIN = 192u;
 
 struct BubbleMicroUNetModelC {
     float* weights;          // length weightCount when loaded
+    float* weightsPacked4;   // length weightCount when loaded (PW 1x1 layers pre-packed [outC/4, inC, 4])
     float* biases;           // length biasCount when loaded
     uint32_t crc32;
     uint32_t archId;         // 2 (v4.4.2 legacy), 3 (v4.4.3 dual-head), or 4 (v4.5.0 5-ch+MHSA+W8A32)
@@ -79,6 +80,7 @@ struct BubbleMicroUNetArenaC {
     float* mhsaQkv;    // [3 * dAttn, (S/16)^2] QKV buffer (allocated only when dAttn > 0)
     float* mhsaOut;    // [dAttn, (S/16)^2] attention output buffer (allocated only when dAttn > 0)
     float* mhsaScores; // [kMaxPoolThreads, (S/16)^2] per-worker softmax scratch (allocated only when dAttn > 0)
+    float* stripBuf;   // [kMaxPoolThreads, 48, maxPwInC] per-worker L1-strip packed input scratch
     size_t skipCap;
     size_t workACap;
     size_t workBCap;
@@ -87,6 +89,7 @@ struct BubbleMicroUNetArenaC {
     size_t mhsaQkvCap;
     size_t mhsaOutCap;
     size_t mhsaScoresCap;
+    size_t stripCap;
     uint8_t allocated;
 };
 
@@ -193,9 +196,39 @@ void bubbleMicroUNetSetThreadCount(int32_t numThreads);
 #ifdef __cplusplus
 void bubbleMicroUNetShutdownThreadPool(void) noexcept;
 float bubbleMicroUNetDotPlaneForTest(const float* a, const float* b, size_t n) noexcept;
+BubbleStatusC bubbleMicroUNetRunPw1x1ForTest(
+    const float* inSeg0,
+    int32_t cSeg0,
+    const float* inSeg1,
+    int32_t cSeg1,
+    const float* inSeg2,
+    int32_t cSeg2,
+    const float* residualX,
+    int32_t outC,
+    size_t planeN,
+    const float* pwW,
+    const float* pwB,
+    int32_t mode,
+    uint8_t usePackedWeights,
+    float* out) noexcept;
 #else
 void bubbleMicroUNetShutdownThreadPool(void);
 float bubbleMicroUNetDotPlaneForTest(const float* a, const float* b, size_t n);
+BubbleStatusC bubbleMicroUNetRunPw1x1ForTest(
+    const float* inSeg0,
+    int32_t cSeg0,
+    const float* inSeg1,
+    int32_t cSeg1,
+    const float* inSeg2,
+    int32_t cSeg2,
+    const float* residualX,
+    int32_t outC,
+    size_t planeN,
+    const float* pwW,
+    const float* pwB,
+    int32_t mode,
+    uint8_t usePackedWeights,
+    float* out);
 #endif
 
 /** Zero-initializes model struct (must be called before first load/free). */
@@ -237,8 +270,10 @@ BubbleStatusC bubbleMicroUNetArenaEnsureForModel(
  * (size in {256, 320, 384}, inChannels in {4, 5}) from premultiplied RGBA_8888 ROI crop
  * composited onto white paper:
  *   - ch0..2: RGB in [0, 1] (inverted when invertLuma != 0)
- *   - ch3   : v3 Hybrid Cavity-Aware Tap Prior (1px pre-eroded whiteCore, R7 8-conn, R8-a kanji escape)
- *   - ch4   : (when inChannels == 5) Corner-Safe Geodesic Distance prior via `bubbleComputeCornerSafeGeodesicCh4`.
+ *   - ch3   : v3 Hybrid Cavity-Aware Tap Prior (1px pre-eroded whiteCore, R7 8-conn, R8-a kanji escape;
+ *             color pages P95(cMag) >= 28 add local (Y, Co, Cg) similarity & chroma-wall awareness)
+ *   - ch4   : (when inChannels == 5) Corner-Safe Geodesic Distance prior via `bubbleComputeCornerSafeGeodesicCh4`
+ *             (bit-exact B&W path when P95(cMag) < 28; chroma-gradient wall fused when P95(cMag) >= 28).
  */
 BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
     const uint8_t* rgba,

@@ -279,4 +279,5 @@ systemctl --user start fake-komga-115
 - Android 原生阅读器中的 Mihon `v0.21.3` Compose 界面和分页、条漫渲染适配，以及 ImageDecoder 与 Subsampling Scale Image View，均遵循 Apache License 2.0。[第三方许可全文与组件来源](docs/licenses/android-reader/)
 - 内嵌的大版本代号字形子集（`internal/httpserver/static/ui/codename-subset.woff2`）源自 [LXGW WenKai](https://github.com/lxgw/LxgwWenKai)，遵循 [SIL Open Font License 1.1](internal/httpserver/static/ui/LICENSE-LXGW-WenKai-OFL.txt)。
 - CJK 繁简与日文异体字折叠字表（`internal/cjk/table_data.go`）源自 [OpenCC](https://github.com/BYVoid/OpenCC) 开源词典，遵循 Apache License 2.0。
-- 气泡分割权重 `BubbleMicroUNet v4`（`web/reader/public/models/bubble_micro_unet_v2.mabm`）仅发布独立训练的参数权重，不二次分发任何学术数据集原图，详见[学术数据集致谢与声明](docs/licenses/BUBBLE_MODEL_DATASETS.md)。
+- 气泡分割权重 `BubbleMicroUNet`（`*.mabm`，如 `web/reader/public/models/bubble_micro_unet_v2.mabm`）仅发布独立训练的纯数值参数权重，不二次分发任何学术数据集原图，详见[学术数据集致谢与声明](docs/licenses/BUBBLE_MODEL_DATASETS.md)。
+- **预训练模型权重独立许可（[models/LICENSE-WEIGHTS](models/LICENSE-WEIGHTS)）**：仓库全部 MangaAlpha 源代码（含 C++17 / WASM / Kotlin / TypeScript 推理引擎）遵循上述 MIT 等开源许可，与随附预训练二进制权重文件（`*.mabm`）显式解耦；预训练权重独立适用 **CC-BY-NC-4.0** 非商业开源许可，商业分发可自由使用 MIT 推理核加载自训权重。

@@ -31,6 +31,7 @@ type sidecarSearchPlan struct {
 	exactRawKeys     map[string]bool
 	queryCoreKeys    []string
 	primaryCoreKeys  []string
+	primaryCoreRaw   []string
 	parenContextKeys []string
 	parenContextRaw  []string
 	allQueryKeys     map[string]string
@@ -192,6 +193,9 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 	}
 
 	addPrimaryCoreKey := func(core string) {
+		if trimmed := strings.TrimSpace(core); trimmed != "" && !slices.Contains(plan.primaryCoreRaw, trimmed) {
+			plan.primaryCoreRaw = append(plan.primaryCoreRaw, trimmed)
+		}
 		for _, k := range collectCoreKeys(core) {
 			if !slices.Contains(plan.primaryCoreKeys, k) {
 				plan.primaryCoreKeys = append(plan.primaryCoreKeys, k)

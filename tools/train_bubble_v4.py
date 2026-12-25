@@ -47,7 +47,7 @@ import sys
 import tempfile
 import time
 import zlib
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -193,8 +193,8 @@ def validate_arch4_spec(
     if not _is_strict_int(input_size) or input_size not in ALLOWED_V4_INPUT_SIZES or (input_size % 16) != 0:
         raise ValueError(f"Invalid arch4 input_size={input_size}; allowed={ALLOWED_V4_INPUT_SIZES}")
     for name, val in (("c0", c0), ("c1", c1), ("c2", c2), ("c3", c3), ("cb", cb)):
-        if not _is_strict_int(val) or val < 8 or val > 512 or (val % 4) != 0:
-            raise ValueError(f"Invalid arch4 channel {name}={val}; must be a multiple of 4 in [8, 512]")
+        if not _is_strict_int(val) or val < 8 or val > 768 or (val % 4) != 0:
+            raise ValueError(f"Invalid arch4 channel {name}={val}; must be a multiple of 4 in [8, 768]")
     if not _is_strict_int(cr) or cr < 8 or cr > 128 or (cr % 4) != 0:
         raise ValueError(f"Invalid arch4 channel cr={cr}; must be a multiple of 4 in [8, 128]")
     if not _is_strict_int(n_bot) or n_bot not in ALLOWED_V4_N_BOT:
@@ -410,11 +410,11 @@ class Arch4Spec:
 def parse_channels_csv_v4(spec_str: str) -> Tuple[int, int, int, int, int]:
     parts = [p.strip() for p in spec_str.split(",") if p.strip()]
     if len(parts) != 5:
-        raise ValueError(f"--channels must have 5 comma-separated multiples of 4 in [8, 512], got: {spec_str!r}")
+        raise ValueError(f"--channels must have 5 comma-separated multiples of 4 in [8, 768], got: {spec_str!r}")
     vals = tuple(int(p) for p in parts)
     for v in vals:
-        if v < 8 or v > 512 or (v % 4) != 0:
-            raise ValueError(f"Every channel in --channels must be a multiple of 4 in [8, 512], got: {vals}")
+        if v < 8 or v > 768 or (v % 4) != 0:
+            raise ValueError(f"Every channel in --channels must be a multiple of 4 in [8, 768], got: {vals}")
     return vals  # type: ignore[return-value]
 
 
@@ -634,20 +634,62 @@ def compute_v4_selection_score(
 
 
 # ------------------------------------------------------------------------------
-# 0b. Channel-4 v4: Corner-Safe Geodesic Transform (Inline C++17 ctypes + Pure-Python)
+# 0b. Channel-0..4 v4 Input Builder + Color-Page Chroma Barrier (`P95(cMag) >= 28`)
+#     (Real C++17 Core / Inline C++17 ctypes + Pure-Python Parity)
 # ------------------------------------------------------------------------------
 
 _GEODESIC_CH4_CPP_SOURCE = r"""
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#else
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace {
 
+constexpr float kPiF = 3.14159265358979323846f;
+constexpr float kTapSigmaNear = 14.0f;
+constexpr float kTapSigmaFar = 56.0f;
+constexpr float kTapWeightNear = 0.28f;
+constexpr float kTapWeightFar = 0.42f;
+constexpr float kTapWeightCav = 0.30f;
+constexpr float kCavPullAlpha = 0.45f;
+constexpr int32_t kCavWhiteLumaMin = 192;
+constexpr int32_t kColorPageP95ChromaMin = 28;
+
 inline int clampIdx(int v, int lo, int hi) noexcept {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
+
+inline float clampF(float v, float lo, float hi) noexcept {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+inline int32_t absI32(int32_t v) noexcept {
+    return (v < 0) ? -v : v;
+}
+
+inline int32_t roundHalfUp(float x) noexcept {
+    if (!std::isfinite(x)) return 0;
+    if (x <= -2147483520.0f) return INT32_MIN;
+    if (x >= 2147483520.0f) return INT32_MAX;
+    return static_cast<int32_t>(std::floor(x + 0.5f));
+}
+
+inline uint32_t packXY(int32_t x, int32_t y) noexcept {
+    return (static_cast<uint32_t>(y) << 16) | static_cast<uint32_t>(x & 0xFFFF);
+}
+inline int32_t unpackX(uint32_t p) noexcept { return static_cast<int32_t>(p & 0xFFFFu); }
+inline int32_t unpackY(uint32_t p) noexcept { return static_cast<int32_t>(p >> 16); }
 
 struct ScratchBuffers {
     std::vector<uint8_t> lumaBuf;
@@ -655,6 +697,17 @@ struct ScratchBuffers {
     std::vector<uint8_t> dilBuf;
     std::vector<uint8_t> closedDark;
     std::vector<float> dist;
+    std::vector<uint8_t> white;
+    std::vector<uint8_t> whiteCore;
+    std::vector<uint8_t> compCore;
+    std::vector<uint8_t> cavHint;
+    std::vector<uint8_t> seen;
+    std::vector<uint8_t> candMask;
+    std::vector<uint32_t> queue;
+    std::vector<int16_t> co;
+    std::vector<int16_t> cg;
+    std::vector<uint8_t> chromaWall;
+    std::vector<uint8_t> rgbaTmp;
 };
 
 static void computeFromLumaImpl(
@@ -732,9 +785,9 @@ static void computeFromLumaImpl(
     }
 
     // Step 2: Init geodesic distance
-    std::fill(dist, dist + n, 1e9f);
-    const int tx = clampIdx(static_cast<int>(std::floor(tapX + 0.5f)), 0, S - 1);
-    const int ty = clampIdx(static_cast<int>(std::floor(tapY + 0.5f)), 0, S - 1);
+    std::fill(dist, dist + n, 1.0e9f);
+    const int tx = clampIdx(roundHalfUp(tapX), 0, S - 1);
+    const int ty = clampIdx(roundHalfUp(tapY), 0, S - 1);
     dist[static_cast<size_t>(ty) * S + tx] = 0.0f;
 
     // Step 3: 2 bidirectional passes (TL->BR then BR->TL) with corner-safe diagonal flanks
@@ -748,29 +801,29 @@ static void computeFromLumaImpl(
             for (int x = 0; x < S; ++x) {
                 const size_t idx = row + x;
                 const float dCur = static_cast<float>(closedDark[idx]);
-                const float wSelf = dCur * dCur * kBarrierScale;
+                const float wOrtho = 1.0f + dCur * dCur * kBarrierScale;
                 float cur = dist[idx];
                 if (x > 0) {
-                    const float c = dist[idx - 1] + 1.0f + wSelf;
+                    const float c = dist[idx - 1] + wOrtho;
                     if (c < cur) cur = c;
                 }
                 if (y > 0) {
-                    const float c = dist[rowUp + x] + 1.0f + wSelf;
+                    const float c = dist[rowUp + x] + wOrtho;
                     if (c < cur) cur = c;
-                }
-                if (x > 0 && y > 0) {
-                    const float flank = static_cast<float>(std::max(closedDark[idx - 1], closedDark[rowUp + x]));
-                    const float m = std::max(dCur, flank);
-                    const float wCorner = std::min(36.0f, m * m * kBarrierScale);
-                    const float c = dist[rowUp + (x - 1)] + kDiag + wCorner;
-                    if (c < cur) cur = c;
-                }
-                if (x + 1 < S && y > 0) {
-                    const float flank = static_cast<float>(std::max(closedDark[idx + 1], closedDark[rowUp + x]));
-                    const float m = std::max(dCur, flank);
-                    const float wCorner = std::min(36.0f, m * m * kBarrierScale);
-                    const float c = dist[rowUp + (x + 1)] + kDiag + wCorner;
-                    if (c < cur) cur = c;
+                    if (x > 0) {
+                        const float flank = static_cast<float>(std::max(closedDark[idx - 1], closedDark[rowUp + x]));
+                        const float m = std::max(dCur, flank);
+                        const float wCorner = std::min(36.0f, m * m * kBarrierScale);
+                        const float c = dist[rowUp + (x - 1)] + kDiag + wCorner;
+                        if (c < cur) cur = c;
+                    }
+                    if (x + 1 < S) {
+                        const float flank = static_cast<float>(std::max(closedDark[idx + 1], closedDark[rowUp + x]));
+                        const float m = std::max(dCur, flank);
+                        const float wCorner = std::min(36.0f, m * m * kBarrierScale);
+                        const float c = dist[rowUp + (x + 1)] + kDiag + wCorner;
+                        if (c < cur) cur = c;
+                    }
                 }
                 dist[idx] = cur;
             }
@@ -782,29 +835,29 @@ static void computeFromLumaImpl(
             for (int x = S - 1; x >= 0; --x) {
                 const size_t idx = row + x;
                 const float dCur = static_cast<float>(closedDark[idx]);
-                const float wSelf = dCur * dCur * kBarrierScale;
+                const float wOrtho = 1.0f + dCur * dCur * kBarrierScale;
                 float cur = dist[idx];
                 if (x + 1 < S) {
-                    const float c = dist[idx + 1] + 1.0f + wSelf;
+                    const float c = dist[idx + 1] + wOrtho;
                     if (c < cur) cur = c;
                 }
                 if (y + 1 < S) {
-                    const float c = dist[rowDn + x] + 1.0f + wSelf;
+                    const float c = dist[rowDn + x] + wOrtho;
                     if (c < cur) cur = c;
-                }
-                if (x + 1 < S && y + 1 < S) {
-                    const float flank = static_cast<float>(std::max(closedDark[idx + 1], closedDark[rowDn + x]));
-                    const float m = std::max(dCur, flank);
-                    const float wCorner = std::min(36.0f, m * m * kBarrierScale);
-                    const float c = dist[rowDn + (x + 1)] + kDiag + wCorner;
-                    if (c < cur) cur = c;
-                }
-                if (x > 0 && y + 1 < S) {
-                    const float flank = static_cast<float>(std::max(closedDark[idx - 1], closedDark[rowDn + x]));
-                    const float m = std::max(dCur, flank);
-                    const float wCorner = std::min(36.0f, m * m * kBarrierScale);
-                    const float c = dist[rowDn + (x - 1)] + kDiag + wCorner;
-                    if (c < cur) cur = c;
+                    if (x + 1 < S) {
+                        const float flank = static_cast<float>(std::max(closedDark[idx + 1], closedDark[rowDn + x]));
+                        const float m = std::max(dCur, flank);
+                        const float wCorner = std::min(36.0f, m * m * kBarrierScale);
+                        const float c = dist[rowDn + (x + 1)] + kDiag + wCorner;
+                        if (c < cur) cur = c;
+                    }
+                    if (x > 0) {
+                        const float flank = static_cast<float>(std::max(closedDark[idx - 1], closedDark[rowDn + x]));
+                        const float m = std::max(dCur, flank);
+                        const float wCorner = std::min(36.0f, m * m * kBarrierScale);
+                        const float c = dist[rowDn + (x - 1)] + kDiag + wCorner;
+                        if (c < cur) cur = c;
+                    }
                 }
                 dist[idx] = cur;
             }
@@ -817,6 +870,577 @@ static void computeFromLumaImpl(
         const float u = std::min(16.0f, dist[i] * invTau);
         outCh4[i] = 1.0f / (1.0f + u + 0.48f * u * u + 0.10f * u * u * u);
     }
+}
+
+static int buildV4InputRgbaImpl(
+    const uint8_t* rgba,
+    int strideBytes,
+    int size,
+    int inChannels,
+    float tapX,
+    float tapY,
+    uint8_t invertLuma,
+    float* outInput,
+    ScratchBuffers& sc) {
+    if (!rgba || !outInput || size < 16 || strideBytes < size * 4 ||
+        (inChannels != 4 && inChannels != 5)) {
+        return -1;
+    }
+    const float halfS = 0.5f * static_cast<float>(size);
+    const float maxCoord = static_cast<float>(size - 1);
+    if (!std::isfinite(tapX) || !std::isfinite(tapY)) {
+        tapX = halfS;
+        tapY = halfS;
+    } else {
+        tapX = clampF(tapX, 0.0f, maxCoord);
+        tapY = clampF(tapY, 0.0f, maxCoord);
+    }
+
+    const size_t w = static_cast<size_t>(size);
+    const size_t planeN = w * w;
+    const float sRatio = static_cast<float>(size) * (1.0f / 256.0f);
+    const float sRatio2 = sRatio * sRatio;
+    const int32_t last = size - 1;
+    const float inv255 = 1.0f / 255.0f;
+
+    float* chR = outInput + 0u * planeN;
+    float* chG = outInput + 1u * planeN;
+    float* chB = outInput + 2u * planeN;
+    float* chT = outInput + 3u * planeN;
+
+    sc.white.resize(planeN);
+    sc.whiteCore.resize(planeN);
+    sc.compCore.assign(planeN, 0u);
+    sc.cavHint.resize(planeN);
+    sc.queue.resize(planeN);
+    sc.lumaBuf.resize(planeN);
+
+    uint8_t* white = sc.white.data();
+    uint8_t* lumaU8 = sc.lumaBuf.data();
+
+    uint32_t cHist[512];
+    std::memset(cHist, 0, sizeof(cHist));
+
+    for (int32_t y = 0; y < size; ++y) {
+        const uint8_t* row = rgba + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
+        const size_t rowOff = static_cast<size_t>(y) * w;
+        for (int32_t x = 0; x < size; ++x) {
+            const uint8_t* px = row + static_cast<size_t>(x) * 4u;
+            const uint8_t a = px[3];
+            int32_t r = 255;
+            int32_t g = 255;
+            int32_t b = 255;
+            if (a == 255u) {
+                r = px[0];
+                g = px[1];
+                b = px[2];
+            } else if (a > 0u) {
+                const int32_t invA = 255 - static_cast<int32_t>(a);
+                r = std::min(255, static_cast<int32_t>(px[0]) + invA);
+                g = std::min(255, static_cast<int32_t>(px[1]) + invA);
+                b = std::min(255, static_cast<int32_t>(px[2]) + invA);
+            }
+            if (invertLuma) {
+                r = 255 - r;
+                g = 255 - g;
+                b = 255 - b;
+            }
+            const size_t idx = rowOff + static_cast<size_t>(x);
+            chR[idx] = static_cast<float>(r) * inv255;
+            chG[idx] = static_cast<float>(g) * inv255;
+            chB[idx] = static_cast<float>(b) * inv255;
+            const int32_t luma = (54 * r + 183 * g + 19 * b + 128) >> 8;
+            white[idx] = (luma >= kCavWhiteLumaMin) ? 1u : 0u;
+            lumaU8[idx] = static_cast<uint8_t>(luma);
+            const int32_t coVal = r - b;
+            const int32_t cgVal = 2 * g - r - b;
+            const int32_t cMag = std::max(absI32(coVal), absI32(cgVal));
+            ++cHist[static_cast<uint32_t>(cMag)];
+        }
+    }
+
+    const uint32_t target95 = static_cast<uint32_t>((planeN * 95u + 99u) / 100u);
+    uint32_t cAcc = 0u;
+    int32_t p95Chroma = 0;
+    for (int32_t bin = 0; bin < 512; ++bin) {
+        cAcc += cHist[bin];
+        if (cAcc >= target95) {
+            p95Chroma = bin;
+            break;
+        }
+    }
+    const bool isColorPage = (p95Chroma >= kColorPageP95ChromaMin);
+
+    const int32_t seedR = roundHalfUp(12.0f * sRatio);
+    const int32_t minValidArea = roundHalfUp(48.0f * sRatio2);
+    const int32_t maxValidArea = roundHalfUp(44000.0f * sRatio2);
+    const int32_t maxEnclosedArea = roundHalfUp(1024.0f * sRatio2);
+    const int32_t maxEnclosedDim = roundHalfUp(56.0f * sRatio);
+    const int32_t minParentArea = roundHalfUp(96.0f * sRatio2);
+    const int32_t escapePad = roundHalfUp(5.0f * sRatio);
+    const int32_t dilR = roundHalfUp(2.0f * sRatio);
+
+    uint8_t* chromaWall = nullptr;
+    if (isColorPage) {
+        sc.co.resize(planeN);
+        sc.cg.resize(planeN);
+        sc.chromaWall.resize(planeN);
+        int16_t* co = sc.co.data();
+        int16_t* cg = sc.cg.data();
+        chromaWall = sc.chromaWall.data();
+
+        for (int32_t y = 0; y < size; ++y) {
+            const uint8_t* row = rgba + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
+            const size_t rowOff = static_cast<size_t>(y) * w;
+            for (int32_t x = 0; x < size; ++x) {
+                const uint8_t* px = row + static_cast<size_t>(x) * 4u;
+                const uint8_t a = px[3];
+                int32_t r = 255;
+                int32_t g = 255;
+                int32_t b = 255;
+                if (a == 255u) {
+                    r = px[0];
+                    g = px[1];
+                    b = px[2];
+                } else if (a > 0u) {
+                    const int32_t invA = 255 - static_cast<int32_t>(a);
+                    r = std::min(255, static_cast<int32_t>(px[0]) + invA);
+                    g = std::min(255, static_cast<int32_t>(px[1]) + invA);
+                    b = std::min(255, static_cast<int32_t>(px[2]) + invA);
+                }
+                if (invertLuma) {
+                    r = 255 - r;
+                    g = 255 - g;
+                    b = 255 - b;
+                }
+                const size_t idx = rowOff + static_cast<size_t>(x);
+                co[idx] = static_cast<int16_t>(r - b);
+                cg[idx] = static_cast<int16_t>(2 * g - r - b);
+            }
+        }
+
+        for (int32_t y = 0; y < size; ++y) {
+            const size_t ym = static_cast<size_t>(y > 0 ? y - 1 : 0) * w;
+            const size_t y0 = static_cast<size_t>(y) * w;
+            const size_t yp = static_cast<size_t>(y < last ? y + 1 : last) * w;
+            for (int32_t x = 0; x < size; ++x) {
+                const size_t xm = static_cast<size_t>(x > 0 ? x - 1 : 0);
+                const size_t x0 = static_cast<size_t>(x);
+                const size_t xp = static_cast<size_t>(x < last ? x + 1 : last);
+                const int32_t gxCo =
+                    (static_cast<int32_t>(co[ym + xp]) + 2 * static_cast<int32_t>(co[y0 + xp]) + static_cast<int32_t>(co[yp + xp])) -
+                    (static_cast<int32_t>(co[ym + xm]) + 2 * static_cast<int32_t>(co[y0 + xm]) + static_cast<int32_t>(co[yp + xm]));
+                const int32_t gyCo =
+                    (static_cast<int32_t>(co[yp + xm]) + 2 * static_cast<int32_t>(co[yp + x0]) + static_cast<int32_t>(co[yp + xp])) -
+                    (static_cast<int32_t>(co[ym + xm]) + 2 * static_cast<int32_t>(co[ym + x0]) + static_cast<int32_t>(co[ym + xp]));
+                const int32_t gxCg =
+                    (static_cast<int32_t>(cg[ym + xp]) + 2 * static_cast<int32_t>(cg[y0 + xp]) + static_cast<int32_t>(cg[yp + xp])) -
+                    (static_cast<int32_t>(cg[ym + xm]) + 2 * static_cast<int32_t>(cg[y0 + xm]) + static_cast<int32_t>(cg[yp + xm]));
+                const int32_t gyCg =
+                    (static_cast<int32_t>(cg[yp + xm]) + 2 * static_cast<int32_t>(cg[yp + x0]) + static_cast<int32_t>(cg[yp + xp])) -
+                    (static_cast<int32_t>(cg[ym + xm]) + 2 * static_cast<int32_t>(cg[ym + x0]) + static_cast<int32_t>(cg[ym + xp]));
+                const int32_t gCo = (absI32(gxCo) + absI32(gyCo)) >> 2;
+                const int32_t gCg = (absI32(gxCg) + absI32(gyCg)) >> 2;
+                const int32_t cGrad = std::max(gCo, gCg);
+                chromaWall[y0 + x0] = (cGrad > 24)
+                    ? static_cast<uint8_t>(std::min(255, 128 + (cGrad - 24) * 5))
+                    : 0u;
+            }
+        }
+
+        const int32_t itx = clampIdx(roundHalfUp(tapX), 0, last);
+        const int32_t ity = clampIdx(roundHalfUp(tapY), 0, last);
+        auto isCleanColorPx = [&](int32_t px, int32_t py) noexcept -> bool {
+            const size_t idx = static_cast<size_t>(py) * w + static_cast<size_t>(px);
+            if (chromaWall[idx] != 0u || lumaU8[idx] < 140u) return false;
+            const size_t xl = static_cast<size_t>(px > 0 ? px - 1 : 0);
+            const size_t xr = static_cast<size_t>(px < last ? px + 1 : last);
+            const size_t yt = static_cast<size_t>(py > 0 ? py - 1 : 0) * w;
+            const size_t yb = static_cast<size_t>(py < last ? py + 1 : last) * w;
+            const size_t yRow = static_cast<size_t>(py) * w;
+            const size_t ux = static_cast<size_t>(px);
+            return chromaWall[yRow + xl] == 0u && lumaU8[yRow + xl] >= 140u &&
+                   chromaWall[yRow + xr] == 0u && lumaU8[yRow + xr] >= 140u &&
+                   chromaWall[yt + ux] == 0u && lumaU8[yt + ux] >= 140u &&
+                   chromaWall[yb + ux] == 0u && lumaU8[yb + ux] >= 140u;
+        };
+
+        int32_t cSx = -1;
+        int32_t cSy = -1;
+        int32_t fbSx = -1;
+        int32_t fbSy = -1;
+        if (isCleanColorPx(itx, ity)) {
+            cSx = itx;
+            cSy = ity;
+        } else {
+            const int32_t py0 = std::max(0, ity - seedR);
+            const int32_t py1 = std::min(last, ity + seedR);
+            const int32_t px0 = std::max(0, itx - seedR);
+            const int32_t px1 = std::min(last, itx + seedR);
+            int32_t bestCleanD2 = INT32_MAX;
+            int32_t bestFbD2 = INT32_MAX;
+            for (int32_t py = py0; py <= py1; ++py) {
+                const size_t rowOff = static_cast<size_t>(py) * w;
+                const int32_t dy = py - ity;
+                const int32_t dy2 = dy * dy;
+                for (int32_t px = px0; px <= px1; ++px) {
+                    const size_t idx = rowOff + static_cast<size_t>(px);
+                    if (chromaWall[idx] != 0u || lumaU8[idx] < 140u) continue;
+                    const int32_t dx = px - itx;
+                    const int32_t d2 = dx * dx + dy2;
+                    if (d2 < bestFbD2) {
+                        bestFbD2 = d2;
+                        fbSx = px;
+                        fbSy = py;
+                    }
+                    if (d2 < bestCleanD2 && isCleanColorPx(px, py)) {
+                        bestCleanD2 = d2;
+                        cSx = px;
+                        cSy = py;
+                    }
+                }
+            }
+            if (cSx < 0 && fbSx >= 0) {
+                cSx = fbSx;
+                cSy = fbSy;
+            }
+        }
+
+        bool usedColorSimilarity = false;
+        if (cSx >= 0) {
+            const size_t sIdx = static_cast<size_t>(cSy) * w + static_cast<size_t>(cSx);
+            const int32_t sY = static_cast<int32_t>(lumaU8[sIdx]);
+            const int32_t sCo = static_cast<int32_t>(co[sIdx]);
+            const int32_t sCg = static_cast<int32_t>(cg[sIdx]);
+            const int32_t sCmag = std::max(absI32(sCo), absI32(sCg));
+            if (sY < kCavWhiteLumaMin || sCmag >= kColorPageP95ChromaMin) {
+                usedColorSimilarity = true;
+                for (size_t i = 0u; i < planeN; ++i) {
+                    const bool sim =
+                        (chromaWall[i] == 0u) &&
+                        (static_cast<int32_t>(lumaU8[i]) >= 140) &&
+                        (absI32(static_cast<int32_t>(lumaU8[i]) - sY) <= 28) &&
+                        (absI32(static_cast<int32_t>(co[i]) - sCo) <= 36) &&
+                        (absI32(static_cast<int32_t>(cg[i]) - sCg) <= 36);
+                    white[i] = sim ? 1u : 0u;
+                }
+            }
+        }
+        if (!usedColorSimilarity) {
+            for (size_t i = 0u; i < planeN; ++i) {
+                if (chromaWall[i] != 0u) {
+                    white[i] = 0u;
+                }
+            }
+        }
+    }
+
+    bool validCavity = false;
+    float cxEff = tapX;
+    float cyEff = tapY;
+    uint8_t* cavHint = nullptr;
+
+    {
+        uint8_t* whiteCore = sc.whiteCore.data();
+        std::memcpy(whiteCore, white, w);
+        std::memcpy(whiteCore + static_cast<size_t>(last) * w, white + static_cast<size_t>(last) * w, w);
+        for (int32_t y = 1; y < last; ++y) {
+            const size_t rowOff = static_cast<size_t>(y) * w;
+            whiteCore[rowOff] = white[rowOff];
+            whiteCore[rowOff + static_cast<size_t>(last)] = white[rowOff + static_cast<size_t>(last)];
+            for (int32_t x = 1; x < last; ++x) {
+                const size_t idx = rowOff + static_cast<size_t>(x);
+                whiteCore[idx] =
+                    (white[idx] && white[idx - 1u] && white[idx + 1u] &&
+                     white[idx - w] && white[idx + w])
+                        ? 1u
+                        : 0u;
+            }
+        }
+
+        const int32_t itx = clampIdx(roundHalfUp(tapX), 0, last);
+        const int32_t ity = clampIdx(roundHalfUp(tapY), 0, last);
+        bool found = false;
+        int32_t sx = itx;
+        int32_t sy = ity;
+        if (whiteCore[static_cast<size_t>(ity) * w + static_cast<size_t>(itx)] == 1u) {
+            found = true;
+        } else {
+            const int32_t py0 = std::max(0, ity - seedR);
+            const int32_t py1 = std::min(last, ity + seedR);
+            const int32_t px0 = std::max(0, itx - seedR);
+            const int32_t px1 = std::min(last, itx + seedR);
+            int32_t bestD2 = INT32_MAX;
+            for (int32_t py = py0; py <= py1; ++py) {
+                const size_t rowOff = static_cast<size_t>(py) * w;
+                const int32_t dy = py - ity;
+                const int32_t dy2 = dy * dy;
+                for (int32_t px = px0; px <= px1; ++px) {
+                    if (whiteCore[rowOff + static_cast<size_t>(px)] == 1u) {
+                        const int32_t dx = px - itx;
+                        const int32_t d2 = dx * dx + dy2;
+                        if (d2 < bestD2) {
+                            bestD2 = d2;
+                            sx = px;
+                            sy = py;
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (found) {
+            uint8_t* compCore = sc.compCore.data();
+            uint32_t* q = sc.queue.data();
+
+            auto runBfs8Stats = [&](int32_t seedX, int32_t seedY, uint8_t* markBuf,
+                                    int32_t* outArea, int32_t* outMinX, int32_t* outMaxX,
+                                    int32_t* outMinY, int32_t* outMaxY,
+                                    int64_t* outSumX, int64_t* outSumY) noexcept {
+                int32_t head = 0;
+                int32_t tail = 0;
+                const size_t sIdx = static_cast<size_t>(seedY) * w + static_cast<size_t>(seedX);
+                markBuf[sIdx] = 1u;
+                q[tail++] = packXY(seedX, seedY);
+
+                int32_t area = 0;
+                int32_t bMinX = last, bMaxX = 0, bMinY = last, bMaxY = 0;
+                int64_t sX = 0, sY = 0;
+                while (head < tail) {
+                    const uint32_t packed = q[head++];
+                    const int32_t cx = unpackX(packed);
+                    const int32_t cy = unpackY(packed);
+                    ++area;
+                    if (cx < bMinX) bMinX = cx;
+                    if (cx > bMaxX) bMaxX = cx;
+                    if (cy < bMinY) bMinY = cy;
+                    if (cy > bMaxY) bMaxY = cy;
+                    sX += static_cast<int64_t>(cx);
+                    sY += static_cast<int64_t>(cy);
+
+                    const int32_t ny0 = cy > 0 ? cy - 1 : 0;
+                    const int32_t ny1 = cy < last ? cy + 1 : last;
+                    const int32_t nx0 = cx > 0 ? cx - 1 : 0;
+                    const int32_t nx1 = cx < last ? cx + 1 : last;
+                    for (int32_t ny = ny0; ny <= ny1; ++ny) {
+                        const size_t rowOff = static_cast<size_t>(ny) * w;
+                        for (int32_t nx = nx0; nx <= nx1; ++nx) {
+                            const size_t ni = rowOff + static_cast<size_t>(nx);
+                            if (whiteCore[ni] && !markBuf[ni]) {
+                                markBuf[ni] = 1u;
+                                q[tail++] = packXY(nx, ny);
+                            }
+                        }
+                    }
+                }
+                *outArea = area;
+                *outMinX = bMinX;
+                *outMaxX = bMaxX;
+                *outMinY = bMinY;
+                *outMaxY = bMaxY;
+                *outSumX = sX;
+                *outSumY = sY;
+            };
+
+            auto isPanelWideCavityLeak = [&](const uint8_t* mask,
+                                             int32_t area,
+                                             int32_t bMinX,
+                                             int32_t bMaxX,
+                                             int32_t bMinY,
+                                             int32_t bMaxY) noexcept -> bool {
+                const int32_t cavBoxW = bMaxX - bMinX + 1;
+                const int32_t cavBoxH = bMaxY - bMinY + 1;
+                const float cavFillRatio =
+                    static_cast<float>(area) / static_cast<float>(std::max(1, cavBoxW * cavBoxH));
+                int32_t cavPerim = 0;
+                for (int32_t y = bMinY; y <= bMaxY; ++y) {
+                    const size_t rowOff = static_cast<size_t>(y) * w;
+                    for (int32_t x = bMinX; x <= bMaxX; ++x) {
+                        const size_t idx = rowOff + static_cast<size_t>(x);
+                        if (!mask[idx]) continue;
+                        const bool isBoundary =
+                            (x == 0 || x == last || y == 0 || y == last) ||
+                            (!mask[idx - 1u] || !mask[idx + 1u] ||
+                             !mask[idx - w] || !mask[idx + w]);
+                        if (isBoundary) ++cavPerim;
+                    }
+                }
+                const float cavCompactness =
+                    (cavPerim > 0)
+                        ? ((4.0f * kPiF * static_cast<float>(area)) /
+                           (static_cast<float>(cavPerim) * static_cast<float>(cavPerim)))
+                        : 0.0f;
+                if (cavBoxW * 100 >= size * 78 && cavBoxH * 100 >= size * 55 && cavFillRatio < 0.52f) {
+                    return true;
+                }
+                if (static_cast<int64_t>(area) * 100 >= static_cast<int64_t>(planeN) * 38 &&
+                    cavCompactness < 0.085f) {
+                    return true;
+                }
+                if (cavCompactness < 0.055f) {
+                    return true;
+                }
+                return false;
+            };
+
+            int32_t areaCore = 0;
+            int32_t minX = last, maxX = 0, minY = last, maxY = 0;
+            int64_t sumX = 0, sumY = 0;
+            runBfs8Stats(sx, sy, compCore, &areaCore, &minX, &maxX, &minY, &maxY, &sumX, &sumY);
+
+            const int32_t boxW = maxX - minX + 1;
+            const int32_t boxH = maxY - minY + 1;
+            if (areaCore >= 1 && areaCore <= maxEnclosedArea &&
+                boxW <= maxEnclosedDim && boxH <= maxEnclosedDim) {
+                sc.seen.resize(planeN);
+                sc.candMask.assign(planeN, 0u);
+                uint8_t* seen = sc.seen.data();
+                uint8_t* candMask = sc.candMask.data();
+                std::memcpy(seen, compCore, planeN);
+                const int32_t wx0 = std::max(0, minX - escapePad);
+                const int32_t wx1 = std::min(last, maxX + escapePad);
+                const int32_t wy0 = std::max(0, minY - escapePad);
+                const int32_t wy1 = std::min(last, maxY + escapePad);
+
+                int32_t bestParentArea = 0;
+                int32_t bestParentSx = -1;
+                int32_t bestParentSy = -1;
+                for (int32_t py = wy0; py <= wy1; ++py) {
+                    const size_t rowOff = static_cast<size_t>(py) * w;
+                    for (int32_t px = wx0; px <= wx1; ++px) {
+                        const size_t idx = rowOff + static_cast<size_t>(px);
+                        if (!whiteCore[idx] || seen[idx]) continue;
+                        int32_t pArea = 0;
+                        int32_t pMinX = last, pMaxX = 0, pMinY = last, pMaxY = 0;
+                        int64_t pSumX = 0, pSumY = 0;
+                        runBfs8Stats(px, py, seen, &pArea, &pMinX, &pMaxX, &pMinY, &pMaxY, &pSumX, &pSumY);
+                        if (pArea <= areaCore * 2) continue;
+                        if (pArea < minParentArea || pArea > maxValidArea) continue;
+                        const bool pSpansLR = (pMinX <= 1 && pMaxX >= size - 2);
+                        const bool pSpansTB = (pMinY <= 1 && pMaxY >= size - 2);
+                        if (pSpansLR || pSpansTB) continue;
+                        const int32_t sides =
+                            (pMinX < minX ? 1 : 0) +
+                            (pMaxX > maxX ? 1 : 0) +
+                            (pMinY < minY ? 1 : 0) +
+                            (pMaxY > maxY ? 1 : 0);
+                        if (sides >= 3 && pArea > bestParentArea) {
+                            for (int32_t k = 0; k < pArea; ++k) {
+                                const uint32_t pk = q[k];
+                                candMask[static_cast<size_t>(unpackY(pk)) * w + static_cast<size_t>(unpackX(pk))] = 1u;
+                            }
+                            const bool pLeaked = isPanelWideCavityLeak(candMask, pArea, pMinX, pMaxX, pMinY, pMaxY);
+                            for (int32_t k = 0; k < pArea; ++k) {
+                                const uint32_t pk = q[k];
+                                candMask[static_cast<size_t>(unpackY(pk)) * w + static_cast<size_t>(unpackX(pk))] = 0u;
+                            }
+                            if (pLeaked) continue;
+                            bestParentArea = pArea;
+                            bestParentSx = px;
+                            bestParentSy = py;
+                        }
+                    }
+                }
+                if (bestParentArea > 0 && bestParentSx >= 0) {
+                    std::memset(compCore, 0, planeN);
+                    runBfs8Stats(bestParentSx, bestParentSy, compCore,
+                                 &areaCore, &minX, &maxX, &minY, &maxY, &sumX, &sumY);
+                }
+            }
+
+            const bool spansLR = (minX <= 1 && maxX >= size - 2);
+            const bool spansTB = (minY <= 1 && maxY >= size - 2);
+            if (areaCore >= minValidArea && areaCore <= maxValidArea &&
+                !spansLR && !spansTB &&
+                !isPanelWideCavityLeak(compCore, areaCore, minX, maxX, minY, maxY)) {
+                validCavity = true;
+                const float meanX = static_cast<float>(static_cast<double>(sumX) / static_cast<double>(areaCore));
+                const float meanY = static_cast<float>(static_cast<double>(sumY) / static_cast<double>(areaCore));
+                cxEff = (1.0f - kCavPullAlpha) * tapX + kCavPullAlpha * meanX;
+                cyEff = (1.0f - kCavPullAlpha) * tapY + kCavPullAlpha * meanY;
+
+                uint8_t* tmpH = sc.white.data();
+                for (int32_t y = 0; y < size; ++y) {
+                    const uint8_t* srcRow = compCore + static_cast<size_t>(y) * w;
+                    uint8_t* dstRow = tmpH + static_cast<size_t>(y) * w;
+                    for (int32_t x = 0; x < size; ++x) {
+                        const int32_t x0 = std::max(0, x - dilR);
+                        const int32_t x1 = std::min(last, x + dilR);
+                        uint8_t hit = 0u;
+                        for (int32_t kx = x0; kx <= x1; ++kx) {
+                            if (srcRow[kx]) {
+                                hit = 1u;
+                                break;
+                            }
+                        }
+                        dstRow[x] = hit;
+                    }
+                }
+                cavHint = sc.cavHint.data();
+                for (int32_t y = 0; y < size; ++y) {
+                    const int32_t y0 = std::max(0, y - dilR);
+                    const int32_t y1 = std::min(last, y + dilR);
+                    uint8_t* dstRow = cavHint + static_cast<size_t>(y) * w;
+                    for (int32_t x = 0; x < size; ++x) {
+                        uint8_t hit = 0u;
+                        for (int32_t ky = y0; ky <= y1; ++ky) {
+                            if (tmpH[static_cast<size_t>(ky) * w + static_cast<size_t>(x)]) {
+                                hit = 1u;
+                                break;
+                            }
+                        }
+                        dstRow[x] = hit;
+                    }
+                }
+            }
+        }
+    }
+
+    const float sigmaNear = kTapSigmaNear * sRatio;
+    const float sigmaFar = kTapSigmaFar * sRatio;
+    const float denomNear = 2.0f * sigmaNear * sigmaNear;
+    const float denomFar = 2.0f * sigmaFar * sigmaFar;
+    for (int32_t y = 0; y < size; ++y) {
+        const float yf = static_cast<float>(y);
+        const float dyTap = yf - tapY;
+        const float dyTap2 = dyTap * dyTap;
+        const float dyEff = yf - cyEff;
+        const float dyEff2 = dyEff * dyEff;
+        const size_t rowOff = static_cast<size_t>(y) * w;
+        for (int32_t x = 0; x < size; ++x) {
+            const float xf = static_cast<float>(x);
+            const float dxTap = xf - tapX;
+            const float d2Tap = dxTap * dxTap + dyTap2;
+            const float dxEff = xf - cxEff;
+            const float d2Eff = dxEff * dxEff + dyEff2;
+            const size_t idx = rowOff + static_cast<size_t>(x);
+            const float cavAdd =
+                (validCavity && cavHint != nullptr && cavHint[idx] != 0u) ? kTapWeightCav : 0.0f;
+            chT[idx] = kTapWeightNear * std::exp(-d2Tap / denomNear) +
+                       kTapWeightFar * std::exp(-d2Eff / denomFar) +
+                       cavAdd;
+        }
+    }
+
+    if (inChannels == 5) {
+        if (isColorPage && chromaWall != nullptr) {
+            for (size_t i = 0u; i < planeN; ++i) {
+                const uint8_t invWall = static_cast<uint8_t>(255u - chromaWall[i]);
+                if (invWall < lumaU8[i]) {
+                    lumaU8[i] = invWall;
+                }
+            }
+        }
+        computeFromLumaImpl(
+            lumaU8,
+            size,
+            static_cast<float>(roundHalfUp(tapX)),
+            static_cast<float>(roundHalfUp(tapY)),
+            outInput + 4u * planeN,
+            sc);
+    }
+    return 0;
 }
 
 }  // namespace
@@ -853,14 +1477,156 @@ extern "C" int ma_compute_corner_safe_geodesic_ch4_rgb(
     computeFromLumaImpl(luma, S, tapX, tapY, outCh4, sc);
     return 0;
 }
+
+extern "C" int ma_build_v4_input_rgba(
+    const uint8_t* rgba,
+    int strideBytes,
+    int size,
+    int inChannels,
+    float tapX,
+    float tapY,
+    uint8_t invertLuma,
+    float* outInput) {
+    thread_local ScratchBuffers sc;
+    return buildV4InputRgbaImpl(rgba, strideBytes, size, inChannels, tapX, tapY, invertLuma, outInput, sc);
+}
+
+extern "C" int ma_build_v4_input_rgb(
+    const uint8_t* rgb,
+    int size,
+    int inChannels,
+    float tapX,
+    float tapY,
+    uint8_t invertLuma,
+    float* outInput) {
+    if (!rgb || !outInput || size < 16) return -1;
+    thread_local ScratchBuffers sc;
+    const size_t n = static_cast<size_t>(size) * static_cast<size_t>(size);
+    sc.rgbaTmp.resize(n * 4u);
+    uint8_t* rgba = sc.rgbaTmp.data();
+    for (size_t i = 0; i < n; ++i) {
+        rgba[i * 4u + 0u] = rgb[i * 3u + 0u];
+        rgba[i * 4u + 1u] = rgb[i * 3u + 1u];
+        rgba[i * 4u + 2u] = rgb[i * 3u + 2u];
+        rgba[i * 4u + 3u] = 255u;
+    }
+    return buildV4InputRgbaImpl(rgba, size * 4, size, inChannels, tapX, tapY, invertLuma, outInput, sc);
+}
 """
 
 _GEODESIC_CPP_LIB: Optional[ctypes.CDLL] = None
 _GEODESIC_CPP_LOAD_TRIED = False
+_BUBBLE_CORE_V4_CPP_LIB: Optional[ctypes.CDLL] = None
+_BUBBLE_CORE_V4_CPP_LOAD_TRIED = False
+
+
+def _load_bubble_core_v4_cpp_lib(cache_dir: Optional[Path] = None, force_rebuild: bool = False) -> Optional[ctypes.CDLL]:
+    """
+    Compile & cache real in-repo C++17 `bubble_micro_unet_core.cpp` + `bubble_detector_core.cpp`
+    so `build_v4_input_5ch` invokes the exact production `bubbleBuildMicroUNetInputRgbaV4` symbol
+    (including `P95(cMag) >= 28` Color-Page Chroma Barrier) whenever the repo JNI sources are present.
+    """
+    global _BUBBLE_CORE_V4_CPP_LIB, _BUBBLE_CORE_V4_CPP_LOAD_TRIED
+    if _BUBBLE_CORE_V4_CPP_LIB is not None and not force_rebuild and cache_dir is None:
+        return _BUBBLE_CORE_V4_CPP_LIB
+    if _BUBBLE_CORE_V4_CPP_LOAD_TRIED and not force_rebuild and cache_dir is None:
+        return None
+
+    jni_dir = _THIS_DIR.parent / "android" / "app" / "src" / "main" / "jni"
+    core_files = [
+        jni_dir / "bubble_micro_unet_core.cpp",
+        jni_dir / "bubble_micro_unet_core.h",
+        jni_dir / "bubble_detector_core.cpp",
+        jni_dir / "bubble_detector_core.h",
+    ]
+    if not all(p.is_file() for p in core_files):
+        if cache_dir is None:
+            _BUBBLE_CORE_V4_CPP_LOAD_TRIED = True
+        return None
+
+    target_dir = cache_dir if cache_dir is not None else TMP_DIR
+    so_path = target_dir / "libma_bubble_core_v4.so"
+    hash_path = target_dir / "libma_bubble_core_v4.sha256"
+    h = hashlib.sha256()
+    for p in core_files:
+        h.update(p.name.encode("utf-8"))
+        h.update(p.read_bytes())
+    src_hash = h.hexdigest()
+
+    if cache_dir is None:
+        _BUBBLE_CORE_V4_CPP_LOAD_TRIED = True
+
+    need_build = force_rebuild or (not so_path.is_file())
+    if not need_build:
+        try:
+            existing_hash = hash_path.read_text(encoding="utf-8").strip() if hash_path.is_file() else ""
+            if existing_hash != src_hash:
+                need_build = True
+        except OSError:
+            need_build = True
+
+    if need_build:
+        compiler = shutil.which("clang++") or shutil.which("g++")
+        if not compiler:
+            return None
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            pid = os.getpid()
+            tid = int(time.time_ns()) & 0xFFFFFF
+            so_tmp = target_dir / f".libma_bubble_core_v4_{pid}_{tid}.so"
+            try:
+                proc = subprocess.run(
+                    [
+                        compiler,
+                        "-O3",
+                        "-std=c++17",
+                        "-ffp-contract=off",
+                        "-shared",
+                        "-fPIC",
+                        f"-I{jni_dir}",
+                        str(jni_dir / "bubble_micro_unet_core.cpp"),
+                        str(jni_dir / "bubble_detector_core.cpp"),
+                        "-o",
+                        str(so_tmp),
+                        "-lm",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if proc.returncode != 0 or not so_tmp.is_file():
+                    return None
+                os.replace(str(so_tmp), str(so_path))
+                hash_tmp = target_dir / f".libma_bubble_core_v4_{pid}_{tid}.sha256"
+                hash_tmp.write_text(src_hash + "\n", encoding="utf-8")
+                os.replace(str(hash_tmp), str(hash_path))
+            finally:
+                so_tmp.unlink(missing_ok=True)
+        except Exception:
+            return None
+
+    try:
+        lib = ctypes.CDLL(str(so_path))
+        lib.bubbleBuildMicroUNetInputRgbaV4.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_uint8,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.bubbleBuildMicroUNetInputRgbaV4.restype = ctypes.c_int
+        if cache_dir is None:
+            _BUBBLE_CORE_V4_CPP_LIB = lib
+        return lib
+    except OSError:
+        return None
 
 
 def _load_geodesic_ch4_cpp_lib(cache_dir: Optional[Path] = None, force_rebuild: bool = False) -> Optional[ctypes.CDLL]:
-    """Auto-compile and cache `TMP_DIR/libma_geodesic_ch4.so` via `g++ -O3 -shared -fPIC`."""
+    """Auto-compile and cache `TMP_DIR/libma_geodesic_ch4.so` via `g++ -O3 -std=c++17 -ffp-contract=off -shared -fPIC`."""
     global _GEODESIC_CPP_LIB, _GEODESIC_CPP_LOAD_TRIED
     if _GEODESIC_CPP_LIB is not None and not force_rebuild and cache_dir is None:
         return _GEODESIC_CPP_LIB
@@ -885,7 +1651,7 @@ def _load_geodesic_ch4_cpp_lib(cache_dir: Optional[Path] = None, force_rebuild: 
             need_build = True
 
     if need_build:
-        gxx = shutil.which("g++")
+        gxx = shutil.which("g++") or shutil.which("clang++")
         if not gxx:
             return None
         try:
@@ -897,7 +1663,7 @@ def _load_geodesic_ch4_cpp_lib(cache_dir: Optional[Path] = None, force_rebuild: 
             cpp_tmp.write_text(_GEODESIC_CH4_CPP_SOURCE, encoding="utf-8")
             try:
                 proc = subprocess.run(
-                    [gxx, "-O3", "-std=c++17", "-shared", "-fPIC", str(cpp_tmp), "-o", str(so_tmp)],
+                    [gxx, "-O3", "-std=c++17", "-ffp-contract=off", "-shared", "-fPIC", str(cpp_tmp), "-o", str(so_tmp)],
                     capture_output=True,
                     text=True,
                     timeout=60,
@@ -932,11 +1698,557 @@ def _load_geodesic_ch4_cpp_lib(cache_dir: Optional[Path] = None, force_rebuild: 
             ctypes.POINTER(ctypes.c_float),
         ]
         lib.ma_compute_corner_safe_geodesic_ch4_rgb.restype = ctypes.c_int
+        lib.ma_build_v4_input_rgba.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_uint8,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.ma_build_v4_input_rgba.restype = ctypes.c_int
+        lib.ma_build_v4_input_rgb.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_uint8,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.ma_build_v4_input_rgb.restype = ctypes.c_int
         if cache_dir is None:
             _GEODESIC_CPP_LIB = lib
         return lib
     except OSError:
         return None
+
+
+def _f32_scalar(x: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def _round_half_up_f32(x: float) -> int:
+    if not math.isfinite(x):
+        return 0
+    return int(math.floor(_f32_scalar(x) + 0.5))
+
+
+def rgb_bytes_to_rgba_bytes(rgb_bytes: bytes, size: int) -> bytes:
+    """Pack opaque `(S, S, 3)` RGB bytes into `(S, S, 4)` RGBA bytes (`A = 255`)."""
+    n = size * size
+    if len(rgb_bytes) != n * 3:
+        raise ValueError(f"Expected {n * 3} RGB bytes for {size}x{size}, got {len(rgb_bytes)}")
+    out = bytearray(n * 4)
+    for i in range(n):
+        so = i * 3
+        do = i * 4
+        out[do] = rgb_bytes[so]
+        out[do + 1] = rgb_bytes[so + 1]
+        out[do + 2] = rgb_bytes[so + 2]
+        out[do + 3] = 255
+    return bytes(out)
+
+
+def build_v4_input_5ch_rgba_py(
+    rgba_bytes: bytes,
+    S: int,
+    tap_x: float,
+    tap_y: float,
+    in_channels: int = DEFAULT_V4_IN_CHANNELS,
+    invert_luma: int = 0,
+) -> List[float]:
+    """
+    Pure-Python bit-exact mirror of C++17 `bubbleBuildMicroUNetInputRgbaV4` (stdlib-only, zero numpy):
+      - `P95(cMag) < 28` (B&W): 0-LSB unchanged vs luma-only ch3/ch4.
+      - `P95(cMag) >= 28` (color page): exact integer 3x3 Sobel `(Co, Cg)` `chromaWall`,
+        local `(Y, Co, Cg)` `ch3` cavity boost (or `chromaWall` masking), and
+        `min(lumaU8, 255 - chromaWall)` fused into corner-safe geodesic `ch4`.
+    Returns flat `[in_channels * S * S]` float list in planar CHW layout.
+    """
+    if S < 16 or in_channels not in (4, 5):
+        raise ValueError(f"Invalid S={S} or in_channels={in_channels}")
+    plane_n = S * S
+    if len(rgba_bytes) != plane_n * 4:
+        raise ValueError(f"Expected {plane_n * 4} RGBA bytes for {S}x{S}, got {len(rgba_bytes)}")
+
+    last = S - 1
+    half_s = _f32_scalar(0.5 * float(S))
+    max_coord = _f32_scalar(float(last))
+    if not math.isfinite(tap_x) or not math.isfinite(tap_y):
+        tx_f = half_s
+        ty_f = half_s
+    else:
+        tx_f = _f32_scalar(min(max_coord, max(0.0, _f32_scalar(float(tap_x)))))
+        ty_f = _f32_scalar(min(max_coord, max(0.0, _f32_scalar(float(tap_y)))))
+
+    s_ratio = _f32_scalar(_f32_scalar(float(S)) * _f32_scalar(1.0 / 256.0))
+    s_ratio2 = _f32_scalar(s_ratio * s_ratio)
+    inv255 = _f32_scalar(1.0 / 255.0)
+    inv_flag = bool(invert_luma)
+
+    ch_r = [0.0] * plane_n
+    ch_g = [0.0] * plane_n
+    ch_b = [0.0] * plane_n
+    white = bytearray(plane_n)
+    luma_u8 = bytearray(plane_n)
+    co_arr = [0] * plane_n
+    cg_arr = [0] * plane_n
+    c_hist = [0] * 512
+
+    for i in range(plane_n):
+        p = i * 4
+        a = rgba_bytes[p + 3]
+        if a == 255:
+            r = rgba_bytes[p]
+            g = rgba_bytes[p + 1]
+            b = rgba_bytes[p + 2]
+        elif a > 0:
+            inv_a = 255 - a
+            r = min(255, rgba_bytes[p] + inv_a)
+            g = min(255, rgba_bytes[p + 1] + inv_a)
+            b = min(255, rgba_bytes[p + 2] + inv_a)
+        else:
+            r = g = b = 255
+        if inv_flag:
+            r = 255 - r
+            g = 255 - g
+            b = 255 - b
+        ch_r[i] = _f32_scalar(_f32_scalar(float(r)) * inv255)
+        ch_g[i] = _f32_scalar(_f32_scalar(float(g)) * inv255)
+        ch_b[i] = _f32_scalar(_f32_scalar(float(b)) * inv255)
+        luma = (54 * r + 183 * g + 19 * b + 128) >> 8
+        luma_u8[i] = luma
+        if luma >= 192:
+            white[i] = 1
+        co_v = r - b
+        cg_v = 2 * g - r - b
+        co_arr[i] = co_v
+        cg_arr[i] = cg_v
+        c_mag = max(abs(co_v), abs(cg_v))
+        c_hist[c_mag] += 1
+
+    target95 = (plane_n * 95 + 99) // 100
+    c_acc = 0
+    p95_chroma = 0
+    for b_idx in range(512):
+        c_acc += c_hist[b_idx]
+        if c_acc >= target95:
+            p95_chroma = b_idx
+            break
+    is_color_page = p95_chroma >= 28
+
+    seed_r = _round_half_up_f32(_f32_scalar(12.0 * s_ratio))
+    min_valid_area = _round_half_up_f32(_f32_scalar(48.0 * s_ratio2))
+    max_valid_area = _round_half_up_f32(_f32_scalar(44000.0 * s_ratio2))
+    max_enclosed_area = _round_half_up_f32(_f32_scalar(1024.0 * s_ratio2))
+    max_enclosed_dim = _round_half_up_f32(_f32_scalar(56.0 * s_ratio))
+    min_parent_area = _round_half_up_f32(_f32_scalar(96.0 * s_ratio2))
+    escape_pad = _round_half_up_f32(_f32_scalar(5.0 * s_ratio))
+    dil_r = _round_half_up_f32(_f32_scalar(2.0 * s_ratio))
+
+    chroma_wall: Optional[bytearray] = None
+    if is_color_page:
+        chroma_wall = bytearray(plane_n)
+        for y in range(S):
+            ym = (y - 1 if y > 0 else 0) * S
+            y0 = y * S
+            yp = (y + 1 if y < last else last) * S
+            for x in range(S):
+                xm = x - 1 if x > 0 else 0
+                xp = x + 1 if x < last else last
+                gx_co = (co_arr[ym + xp] + 2 * co_arr[y0 + xp] + co_arr[yp + xp]) - (
+                    co_arr[ym + xm] + 2 * co_arr[y0 + xm] + co_arr[yp + xm]
+                )
+                gy_co = (co_arr[yp + xm] + 2 * co_arr[yp + x] + co_arr[yp + xp]) - (
+                    co_arr[ym + xm] + 2 * co_arr[ym + x] + co_arr[ym + xp]
+                )
+                gx_cg = (cg_arr[ym + xp] + 2 * cg_arr[y0 + xp] + cg_arr[yp + xp]) - (
+                    cg_arr[ym + xm] + 2 * cg_arr[y0 + xm] + cg_arr[yp + xm]
+                )
+                gy_cg = (cg_arr[yp + xm] + 2 * cg_arr[yp + x] + cg_arr[yp + xp]) - (
+                    cg_arr[ym + xm] + 2 * cg_arr[ym + x] + cg_arr[ym + xp]
+                )
+                g_co = (abs(gx_co) + abs(gy_co)) >> 2
+                g_cg = (abs(gx_cg) + abs(gy_cg)) >> 2
+                c_grad = g_co if g_co >= g_cg else g_cg
+                if c_grad > 24:
+                    chroma_wall[y0 + x] = min(255, 128 + (c_grad - 24) * 5)
+
+        itx_c = max(0, min(last, _round_half_up_f32(tx_f)))
+        ity_c = max(0, min(last, _round_half_up_f32(ty_f)))
+
+        def _is_clean_color_px(px: int, py: int) -> bool:
+            idx = py * S + px
+            if chroma_wall[idx] != 0 or luma_u8[idx] < 140:
+                return False
+            xl = px - 1 if px > 0 else 0
+            xr = px + 1 if px < last else last
+            yt = (py - 1 if py > 0 else 0) * S
+            yb = (py + 1 if py < last else last) * S
+            yr = py * S
+            return (
+                chroma_wall[yr + xl] == 0
+                and luma_u8[yr + xl] >= 140
+                and chroma_wall[yr + xr] == 0
+                and luma_u8[yr + xr] >= 140
+                and chroma_wall[yt + px] == 0
+                and luma_u8[yt + px] >= 140
+                and chroma_wall[yb + px] == 0
+                and luma_u8[yb + px] >= 140
+            )
+
+        c_sx = -1
+        c_sy = -1
+        fb_sx = -1
+        fb_sy = -1
+        if _is_clean_color_px(itx_c, ity_c):
+            c_sx, c_sy = itx_c, ity_c
+        else:
+            py0 = max(0, ity_c - seed_r)
+            py1 = min(last, ity_c + seed_r)
+            px0 = max(0, itx_c - seed_r)
+            px1 = min(last, itx_c + seed_r)
+            best_clean_d2 = 1 << 30
+            best_fb_d2 = 1 << 30
+            for py in range(py0, py1 + 1):
+                r_off = py * S
+                dy = py - ity_c
+                dy2 = dy * dy
+                for px in range(px0, px1 + 1):
+                    idx = r_off + px
+                    if chroma_wall[idx] != 0 or luma_u8[idx] < 140:
+                        continue
+                    dx = px - itx_c
+                    d2 = dx * dx + dy2
+                    if d2 < best_fb_d2:
+                        best_fb_d2 = d2
+                        fb_sx, fb_sy = px, py
+                    if d2 < best_clean_d2 and _is_clean_color_px(px, py):
+                        best_clean_d2 = d2
+                        c_sx, c_sy = px, py
+            if c_sx < 0 and fb_sx >= 0:
+                c_sx, c_sy = fb_sx, fb_sy
+
+        used_color_sim = False
+        if c_sx >= 0:
+            s_idx = c_sy * S + c_sx
+            s_y = luma_u8[s_idx]
+            s_co = co_arr[s_idx]
+            s_cg = cg_arr[s_idx]
+            if s_y < 192 or max(abs(s_co), abs(s_cg)) >= 28:
+                used_color_sim = True
+                for i in range(plane_n):
+                    white[i] = (
+                        1
+                        if (
+                            chroma_wall[i] == 0
+                            and luma_u8[i] >= 140
+                            and abs(luma_u8[i] - s_y) <= 28
+                            and abs(co_arr[i] - s_co) <= 36
+                            and abs(cg_arr[i] - s_cg) <= 36
+                        )
+                        else 0
+                    )
+        if not used_color_sim:
+            for i in range(plane_n):
+                if chroma_wall[i] != 0:
+                    white[i] = 0
+
+    white_core = bytearray(white)
+    for y in range(1, last):
+        r_off = y * S
+        for x in range(1, last):
+            idx = r_off + x
+            white_core[idx] = (
+                1
+                if (white[idx] and white[idx - 1] and white[idx + 1] and white[idx - S] and white[idx + S])
+                else 0
+            )
+
+    itx = max(0, min(last, _round_half_up_f32(tx_f)))
+    ity = max(0, min(last, _round_half_up_f32(ty_f)))
+    found = False
+    sx, sy = itx, ity
+    if white_core[ity * S + itx] == 1:
+        found = True
+    else:
+        best_d2 = 1 << 30
+        for py in range(max(0, ity - seed_r), min(last, ity + seed_r) + 1):
+            r_off = py * S
+            dy = py - ity
+            dy2 = dy * dy
+            for px in range(max(0, itx - seed_r), min(last, itx + seed_r) + 1):
+                if white_core[r_off + px] == 1:
+                    dx = px - itx
+                    d2 = dx * dx + dy2
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        sx, sy = px, py
+                        found = True
+
+    def _run_bfs8(seed_x: int, seed_y: int, mark: bytearray) -> Tuple[List[int], int, int, int, int, int, int]:
+        s_idx = seed_y * S + seed_x
+        mark[s_idx] = 1
+        dq: deque[int] = deque([s_idx])
+        pixels: List[int] = []
+        b_min_x, b_max_x, b_min_y, b_max_y = last, 0, last, 0
+        sum_x = 0
+        sum_y = 0
+        while dq:
+            cur = dq.popleft()
+            pixels.append(cur)
+            cy, cx = divmod(cur, S)
+            if cx < b_min_x:
+                b_min_x = cx
+            if cx > b_max_x:
+                b_max_x = cx
+            if cy < b_min_y:
+                b_min_y = cy
+            if cy > b_max_y:
+                b_max_y = cy
+            sum_x += cx
+            sum_y += cy
+            ny0 = cy - 1 if cy > 0 else 0
+            ny1 = cy + 1 if cy < last else last
+            nx0 = cx - 1 if cx > 0 else 0
+            nx1 = cx + 1 if cx < last else last
+            for ny in range(ny0, ny1 + 1):
+                r_off = ny * S
+                for nx in range(nx0, nx1 + 1):
+                    ni = r_off + nx
+                    if white_core[ni] and not mark[ni]:
+                        mark[ni] = 1
+                        dq.append(ni)
+        return pixels, b_min_x, b_max_x, b_min_y, b_max_y, sum_x, sum_y
+
+    def _is_panel_wide_leak(mask: bytearray, area: int, min_x: int, max_x: int, min_y: int, max_y: int) -> bool:
+        cav_box_w = max_x - min_x + 1
+        cav_box_h = max_y - min_y + 1
+        cav_fill = _f32_scalar(_f32_scalar(float(area)) / _f32_scalar(float(max(1, cav_box_w * cav_box_h))))
+        cav_perim = 0
+        for y in range(min_y, max_y + 1):
+            r_off = y * S
+            for x in range(min_x, max_x + 1):
+                idx = r_off + x
+                if not mask[idx]:
+                    continue
+                if (
+                    x == 0
+                    or x == last
+                    or y == 0
+                    or y == last
+                    or not mask[idx - 1]
+                    or not mask[idx + 1]
+                    or not mask[idx - S]
+                    or not mask[idx + S]
+                ):
+                    cav_perim += 1
+        if cav_perim > 0:
+            pi_f = _f32_scalar(3.14159265358979323846)
+            area_f = _f32_scalar(float(area))
+            perim_f = _f32_scalar(float(cav_perim))
+            cav_compact = _f32_scalar(_f32_scalar(_f32_scalar(4.0) * pi_f * area_f) / _f32_scalar(perim_f * perim_f))
+        else:
+            cav_compact = 0.0
+        if cav_box_w * 100 >= S * 78 and cav_box_h * 100 >= S * 55 and cav_fill < _f32_scalar(0.52):
+            return True
+        if area * 100 >= plane_n * 38 and cav_compact < _f32_scalar(0.085):
+            return True
+        if cav_compact < _f32_scalar(0.055):
+            return True
+        return False
+
+    valid_cavity = False
+    cx_eff = tx_f
+    cy_eff = ty_f
+    cav_hint = bytearray(plane_n)
+
+    if found:
+        comp_core = bytearray(plane_n)
+        pixels, min_x, max_x, min_y, max_y, sum_x, sum_y = _run_bfs8(sx, sy, comp_core)
+        area_core = len(pixels)
+        box_w = max_x - min_x + 1
+        box_h = max_y - min_y + 1
+        if 1 <= area_core <= max_enclosed_area and box_w <= max_enclosed_dim and box_h <= max_enclosed_dim:
+            seen = bytearray(comp_core)
+            cand_mask = bytearray(plane_n)
+            wx0, wx1 = max(0, min_x - escape_pad), min(last, max_x + escape_pad)
+            wy0, wy1 = max(0, min_y - escape_pad), min(last, max_y + escape_pad)
+            best_parent_area = 0
+            best_parent_seed: Optional[Tuple[int, int]] = None
+            for py in range(wy0, wy1 + 1):
+                r_off = py * S
+                for px in range(wx0, wx1 + 1):
+                    idx = r_off + px
+                    if not white_core[idx] or seen[idx]:
+                        continue
+                    p_pix, p_min_x, p_max_x, p_min_y, p_max_y, _psx, _psy = _run_bfs8(px, py, seen)
+                    p_area = len(p_pix)
+                    if p_area <= area_core * 2 or p_area < min_parent_area or p_area > max_valid_area:
+                        continue
+                    if (p_min_x <= 1 and p_max_x >= S - 2) or (p_min_y <= 1 and p_max_y >= S - 2):
+                        continue
+                    sides = (
+                        int(p_min_x < min_x)
+                        + int(p_max_x > max_x)
+                        + int(p_min_y < min_y)
+                        + int(p_max_y > max_y)
+                    )
+                    if sides >= 3 and p_area > best_parent_area:
+                        for pidx in p_pix:
+                            cand_mask[pidx] = 1
+                        p_leaked = _is_panel_wide_leak(cand_mask, p_area, p_min_x, p_max_x, p_min_y, p_max_y)
+                        for pidx in p_pix:
+                            cand_mask[pidx] = 0
+                        if p_leaked:
+                            continue
+                        best_parent_area = p_area
+                        best_parent_seed = (px, py)
+            if best_parent_area > 0 and best_parent_seed is not None:
+                comp_core = bytearray(plane_n)
+                pixels, min_x, max_x, min_y, max_y, sum_x, sum_y = _run_bfs8(
+                    best_parent_seed[0], best_parent_seed[1], comp_core
+                )
+                area_core = len(pixels)
+
+        spans_lr = min_x <= 1 and max_x >= S - 2
+        spans_tb = min_y <= 1 and max_y >= S - 2
+        if (
+            min_valid_area <= area_core <= max_valid_area
+            and not spans_lr
+            and not spans_tb
+            and not _is_panel_wide_leak(comp_core, area_core, min_x, max_x, min_y, max_y)
+        ):
+            valid_cavity = True
+            mean_x = _f32_scalar(float(sum_x) / float(area_core))
+            mean_y = _f32_scalar(float(sum_y) / float(area_core))
+            cx_eff = _f32_scalar(_f32_scalar(_f32_scalar(1.0 - 0.45) * tx_f) + _f32_scalar(_f32_scalar(0.45) * mean_x))
+            cy_eff = _f32_scalar(_f32_scalar(_f32_scalar(1.0 - 0.45) * ty_f) + _f32_scalar(_f32_scalar(0.45) * mean_y))
+            tmp_h = bytearray(plane_n)
+            for y in range(S):
+                r_off = y * S
+                for x in range(S):
+                    x0, x1 = max(0, x - dil_r), min(last, x + dil_r)
+                    for kx in range(x0, x1 + 1):
+                        if comp_core[r_off + kx]:
+                            tmp_h[r_off + x] = 1
+                            break
+            for y in range(S):
+                y0, y1 = max(0, y - dil_r), min(last, y + dil_r)
+                r_off = y * S
+                for x in range(S):
+                    for ky in range(y0, y1 + 1):
+                        if tmp_h[ky * S + x]:
+                            cav_hint[r_off + x] = 1
+                            break
+
+    sigma_near = _f32_scalar(_f32_scalar(14.0) * s_ratio)
+    sigma_far = _f32_scalar(_f32_scalar(56.0) * s_ratio)
+    denom_near = _f32_scalar(_f32_scalar(2.0) * _f32_scalar(sigma_near * sigma_near))
+    denom_far = _f32_scalar(_f32_scalar(2.0) * _f32_scalar(sigma_far * sigma_far))
+    w_near = _f32_scalar(0.28)
+    w_far = _f32_scalar(0.42)
+    w_cav = _f32_scalar(0.30)
+
+    ch_t = [0.0] * plane_n
+    for y in range(S):
+        yf = _f32_scalar(float(y))
+        dy_t = _f32_scalar(yf - ty_f)
+        dy_t2 = _f32_scalar(dy_t * dy_t)
+        dy_e = _f32_scalar(yf - cy_eff)
+        dy_e2 = _f32_scalar(dy_e * dy_e)
+        r_off = y * S
+        for x in range(S):
+            xf = _f32_scalar(float(x))
+            dx_t = _f32_scalar(xf - tx_f)
+            d2_t = _f32_scalar(_f32_scalar(dx_t * dx_t) + dy_t2)
+            dx_e = _f32_scalar(xf - cx_eff)
+            d2_e = _f32_scalar(_f32_scalar(dx_e * dx_e) + dy_e2)
+            idx = r_off + x
+            cav_add = w_cav if (valid_cavity and cav_hint[idx]) else 0.0
+            ch_t[idx] = _f32_scalar(
+                _f32_scalar(w_near * _f32_scalar(math.exp(-d2_t / denom_near)))
+                + _f32_scalar(w_far * _f32_scalar(math.exp(-d2_e / denom_far)))
+                + cav_add
+            )
+
+    out = ch_r + ch_g + ch_b + ch_t
+    if in_channels == 5:
+        if is_color_page and chroma_wall is not None:
+            for i in range(plane_n):
+                inv_w = 255 - chroma_wall[i]
+                if inv_w < luma_u8[i]:
+                    luma_u8[i] = inv_w
+        ch4 = compute_corner_safe_geodesic_ch4_luma_py(
+            bytes(luma_u8),
+            S,
+            float(_round_half_up_f32(tx_f)),
+            float(_round_half_up_f32(ty_f)),
+        )
+        out.extend(ch4)
+    return out
+
+
+def build_v4_input_5ch_rgba_cpp(
+    rgba_bytes: bytes,
+    S: int,
+    tap_x: float,
+    tap_y: float,
+    in_channels: int = DEFAULT_V4_IN_CHANNELS,
+    invert_luma: int = 0,
+    *,
+    prefer_repo_core: bool = True,
+    cache_dir: Optional[Path] = None,
+) -> Optional[List[float]]:
+    """
+    Invoke compiled C++17 `bubbleBuildMicroUNetInputRgbaV4` (preferred when repo JNI sources exist and
+    `S in {256, 320, 384}`) or inline `ma_build_v4_input_rgba` on raw RGBA bytes (works without numpy).
+    """
+    if S < 16 or in_channels not in (4, 5):
+        raise ValueError(f"Invalid S={S} or in_channels={in_channels}")
+    plane_n = S * S
+    if len(rgba_bytes) != plane_n * 4:
+        raise ValueError(f"Expected {plane_n * 4} RGBA bytes for {S}x{S}, got {len(rgba_bytes)}")
+
+    in_buf = (ctypes.c_uint8 * (plane_n * 4)).from_buffer_copy(rgba_bytes)
+    out_buf = (ctypes.c_float * (in_channels * plane_n))()
+
+    if prefer_repo_core and S in (256, 320, 384):
+        core_lib = _load_bubble_core_v4_cpp_lib(cache_dir=cache_dir)
+        if core_lib is not None:
+            rc = core_lib.bubbleBuildMicroUNetInputRgbaV4(
+                in_buf,
+                S * 4,
+                int(S),
+                int(in_channels),
+                ctypes.c_float(float(tap_x)),
+                ctypes.c_float(float(tap_y)),
+                ctypes.c_uint8(1 if invert_luma else 0),
+                out_buf,
+            )
+            if rc != 0:
+                raise RuntimeError(f"C++ bubbleBuildMicroUNetInputRgbaV4 failed with rc={rc}")
+            return list(out_buf)
+
+    inline_lib = _load_geodesic_ch4_cpp_lib(cache_dir=cache_dir)
+    if inline_lib is None:
+        return None
+    rc = inline_lib.ma_build_v4_input_rgba(
+        in_buf,
+        S * 4,
+        int(S),
+        int(in_channels),
+        ctypes.c_float(float(tap_x)),
+        ctypes.c_float(float(tap_y)),
+        ctypes.c_uint8(1 if invert_luma else 0),
+        out_buf,
+    )
+    if rc != 0:
+        raise RuntimeError(f"C++ ma_build_v4_input_rgba failed with rc={rc}")
+    return list(out_buf)
 
 
 def rgb_bytes_to_bt709_luma_bytes(rgb_bytes: bytes, size: int) -> bytes:
@@ -1259,7 +2571,8 @@ def evaluate_three_gate_scalars_py(
 if HAS_ML_DEPS:
 
     # --------------------------------------------------------------------------
-    # 1. Exact 5-Channel Input Builder (ch0..3 identical to v3 + ch4 Geodesic)
+    # 1. Exact 5-Channel Input Builder (C++17 `bubbleBuildMicroUNetInputRgbaV4` parity
+    #    with `P95(cMag) >= 28` Color-Page Chroma Barrier + 0-LSB B&W fidelity)
     # --------------------------------------------------------------------------
 
     def build_v4_input_5ch(
@@ -1270,22 +2583,77 @@ if HAS_ML_DEPS:
         grid_y: Optional[np.ndarray] = None,
         in_channels: int = DEFAULT_V4_IN_CHANNELS,
         force_python_ch4: bool = False,
+        invert_luma: int = 0,
     ) -> np.ndarray:
         """
-        Build exact `[in_channels, S, S]` float32 input:
-          - ch0..2: R/255, G/255, B/255
-          - ch3   : v3 Hybrid Cavity-Aware Tap Map (100% identical to BubbleMicroUNetV3)
-          - ch4   : Corner-Safe Geodesic Transform (when in_channels == 5)
+        Build exact `[in_channels, S, S]` float32 input matching C++17 `bubbleBuildMicroUNetInputRgbaV4`:
+          - ch0..2: R/255, G/255, B/255 (after optional invert_luma)
+          - ch3   : Hybrid Cavity-Aware Tap Map + Color-Page `(Y, Co, Cg)` boost when `P95(cMag) >= 28`
+          - ch4   : Corner-Safe Geodesic Transform with `min(luma, 255 - chromaWall)` when `P95(cMag) >= 28`
+                    (0-LSB identical to B&W luma-only path when `P95(cMag) < 28`).
+        Prefers compiled C++17 `bubbleBuildMicroUNetInputRgbaV4` (in-repo) or inline `ma_build_v4_input_rgb`,
+        with pure-Python fallback `build_v4_input_5ch_rgba_py` matching C++17 within `< 1e-6`.
         """
-        S = int(rgb.shape[0])
-        if grid_x is None or grid_y is None:
-            grid_x, grid_y = v3.get_grid_xy(S)
-        inp = np.empty((in_channels, S, S), dtype=np.float32)
-        inp[0:3] = rgb.transpose(2, 0, 1).astype(np.float32) * np.float32(1.0 / 255.0)
-        inp[3] = v3.compute_hybrid_cavity_tap_map(rgb, tx, ty, grid_x, grid_y)
-        if in_channels >= 5:
-            inp[4] = compute_corner_safe_geodesic_ch4(rgb, tx, ty, force_python=force_python_ch4)
-        return inp
+        arr = np.ascontiguousarray(rgb, dtype=np.uint8)
+        if arr.ndim != 3 or arr.shape[0] != arr.shape[1] or arr.shape[2] not in (3, 4):
+            raise ValueError(f"Expected square RGB/RGBA (S, S, 3|4), got {arr.shape}")
+        S = int(arr.shape[0])
+        is_rgba = arr.shape[2] == 4
+        if not force_python_ch4:
+            if S in (256, 320, 384):
+                core_lib = _load_bubble_core_v4_cpp_lib()
+                if core_lib is not None:
+                    if is_rgba:
+                        rgba_arr = arr
+                    else:
+                        rgba_arr = np.empty((S, S, 4), dtype=np.uint8)
+                        rgba_arr[:, :, :3] = arr
+                        rgba_arr[:, :, 3] = 255
+                    out = np.empty((in_channels, S, S), dtype=np.float32)
+                    rc = core_lib.bubbleBuildMicroUNetInputRgbaV4(
+                        rgba_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                        S * 4,
+                        S,
+                        int(in_channels),
+                        ctypes.c_float(float(tx)),
+                        ctypes.c_float(float(ty)),
+                        ctypes.c_uint8(1 if invert_luma else 0),
+                        out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    )
+                    if rc == 0:
+                        return out
+            inline_lib = _load_geodesic_ch4_cpp_lib()
+            if inline_lib is not None:
+                out = np.empty((in_channels, S, S), dtype=np.float32)
+                if is_rgba:
+                    rc = inline_lib.ma_build_v4_input_rgba(
+                        arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                        S * 4,
+                        S,
+                        int(in_channels),
+                        ctypes.c_float(float(tx)),
+                        ctypes.c_float(float(ty)),
+                        ctypes.c_uint8(1 if invert_luma else 0),
+                        out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    )
+                else:
+                    rc = inline_lib.ma_build_v4_input_rgb(
+                        arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                        S,
+                        int(in_channels),
+                        ctypes.c_float(float(tx)),
+                        ctypes.c_float(float(ty)),
+                        ctypes.c_uint8(1 if invert_luma else 0),
+                        out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    )
+                if rc == 0:
+                    return out
+
+        rgba_bytes = arr.tobytes() if is_rgba else rgb_bytes_to_rgba_bytes(arr.tobytes(), S)
+        flat = build_v4_input_5ch_rgba_py(
+            rgba_bytes, S, float(tx), float(ty), in_channels=in_channels, invert_luma=invert_luma
+        )
+        return np.asarray(flat, dtype=np.float32).reshape(in_channels, S, S)
 
     def build_analytic_golden_input_v4(
         input_size: int = DEFAULT_V4_INPUT_SIZE,
@@ -4406,10 +5774,16 @@ if HAS_ML_DEPS:
             rgb = np.clip(np.round(inp4[0:3].transpose(1, 2, 0) * 255.0), 0, 255).astype(np.uint8)
             if tap_xy is not None:
                 tx, ty = tap_xy
-            else:
-                flat = int(np.argmax(inp4[3]))
-                ty_i, tx_i = divmod(flat, S)
-                tx, ty = float(tx_i), float(ty_i)
+                return torch.from_numpy(build_v4_input_5ch(rgb, tx, ty, in_channels=5))
+            flat = int(np.argmax(inp4[3]))
+            ty_i, tx_i = divmod(flat, S)
+            tx, ty = float(tx_i), float(ty_i)
+            r_i = rgb[:, :, 0].astype(np.int32)
+            g_i = rgb[:, :, 1].astype(np.int32)
+            b_i = rgb[:, :, 2].astype(np.int32)
+            c_mag = np.maximum(np.abs(r_i - b_i), np.abs(2 * g_i - r_i - b_i))
+            if int(np.percentile(c_mag, 95)) >= 28:
+                return torch.from_numpy(build_v4_input_5ch(rgb, tx, ty, in_channels=5))
             inp5 = np.empty((5, S, S), dtype=np.float32)
             inp5[0:4] = inp4
             inp5[4] = compute_corner_safe_geodesic_ch4(rgb, tx, ty)
@@ -5194,7 +6568,24 @@ def run_local_selftest_v4() -> int:
     assert spec.layer_count == 37
     print(f"[SELFTEST] Arch4Spec locked counts OK: W={w:,} B={b:,} SC={sc:,} bytes={fb:,} layers={spec.layer_count}", flush=True)
 
-    # C++ ctypes vs pure-Python ch4 check
+    # Verify dual-tier v4-Web-Fast (cb=416) & v4-App-Pro (cb=624) pass [8, 768] while cb=772 is rejected.
+    web_fast = Arch4Spec(input_size=320, c0=24, c1=36, c2=80, c3=176, cb=416, n_bot=4, cr=24, d_attn=96, num_heads=4, quant_mode=1)
+    app_pro = Arch4Spec(input_size=384, c0=28, c1=48, c2=112, c3=256, cb=624, n_bot=4, cr=32, d_attn=128, num_heads=8, quant_mode=1)
+    wf_w, wf_b, wf_sc, wf_fb = web_fast.param_counts()
+    ap_w, ap_b, ap_sc, ap_fb = app_pro.param_counts()
+    assert wf_fb <= 1572864 and ap_fb <= 3145728, f"Dual-tier size exceeded budget: web_fast={wf_fb} app_pro={ap_fb}"
+    assert parse_channels_csv_v4("28,48,112,256,624") == (28, 48, 112, 256, 624)
+    try:
+        Arch4Spec(input_size=384, c0=28, c1=48, c2=112, c3=256, cb=772, n_bot=4, cr=32, d_attn=128, num_heads=8, quant_mode=1)
+        raise AssertionError("cb=772 (>768) must raise ValueError")
+    except ValueError:
+        pass
+    print(
+        f"[SELFTEST] Dual-tier specs OK: v4-Web-Fast={wf_fb:,} B (W={wf_w:,}), v4-App-Pro={ap_fb:,} B (W={ap_w:,})",
+        flush=True,
+    )
+
+    # C++ ctypes vs pure-Python ch4 + full 5-channel B&W/Color parity check
     S_sm = 48
     rng = random.Random(1234)
     luma_b = bytes([rng.randint(180, 255) if (i % 17 != 0) else rng.randint(0, 30) for i in range(S_sm * S_sm)])
@@ -5204,6 +6595,23 @@ def run_local_selftest_v4() -> int:
         max_d = max(abs(a - b_) for a, b_ in zip(py_out, cpp_out))
         assert max_d < 1e-6, f"ch4 C++ vs Python drift {max_d} >= 1e-6"
         print(f"[SELFTEST] C++17 ctypes ch4 vs pure-Python max_abs_diff={max_d:.2e} (< 1e-6) OK!", flush=True)
+
+    # Color-page Chroma Barrier (P95(cMag) >= 28) 5-channel C++17 vs pure-Python parity check
+    color_rgba = bytearray(S_sm * S_sm * 4)
+    for y in range(S_sm):
+        for x in range(S_sm):
+            p = (y * S_sm + x) * 4
+            dx, dy = x - 24, y - 24
+            if dx * dx + dy * dy <= 14 * 14:
+                color_rgba[p : p + 4] = bytes((255, 224, 236, 255))
+            else:
+                color_rgba[p : p + 4] = bytes((218, 240, 228, 255))
+    py_col = build_v4_input_5ch_rgba_py(bytes(color_rgba), S_sm, 24.0, 24.0, in_channels=5)
+    cpp_col = build_v4_input_5ch_rgba_cpp(bytes(color_rgba), S_sm, 24.0, 24.0, in_channels=5, prefer_repo_core=False)
+    if cpp_col is not None:
+        max_dc = max(abs(a - b_) for a, b_ in zip(py_col, cpp_col))
+        assert max_dc < 1e-6, f"Color-page 5-ch C++ vs Python drift {max_dc} >= 1e-6"
+        print(f"[SELFTEST] Color-page 5-ch Chroma Barrier C++ vs Python max_abs_diff={max_dc:.2e} (< 1e-6) OK!", flush=True)
 
     if HAS_ML_DEPS:
         dev = torch.device("cpu")
@@ -5244,9 +6652,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     v3.WORK_DIR = WORK_DIR
     v3.TMP_DIR = TMP_DIR
 
-    # Pre-compile C++17 ch4 geodesic shared library in parent before DataLoader forks workers
+    # Pre-compile C++17 v4 input & ch4 geodesic shared libs in parent before DataLoader forks workers
+    cpp_core_ready = _load_bubble_core_v4_cpp_lib() is not None
     cpp_ch4_ready = _load_geodesic_ch4_cpp_lib() is not None
-    print(f"==> [INIT] OpenCV threads=0, C++17 ch4 geodesic shared lib ready={cpp_ch4_ready}", flush=True)
+    print(
+        f"==> [INIT] OpenCV threads=0, C++17 bubble_core_v4 ready={cpp_core_ready}, inline ch4 ready={cpp_ch4_ready}",
+        flush=True,
+    )
 
     spec = arch4_spec_from_args(args)
 

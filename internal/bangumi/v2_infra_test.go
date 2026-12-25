@@ -147,6 +147,12 @@ func TestV2FuseOrthogonalLogitsAndDoujinOOD(t *testing.T) {
 	if !HasExplicitDoujinOODMarker("[Fanbox] 虚构画师合集") {
 		t.Fatalf("expected Fanbox to trigger doujin OOD marker")
 	}
+	if !HasExplicitDoujinOODMarker("[虚构漫画]同人【虚构制作组】") {
+		t.Fatalf("expected bracket-delimited standalone 同人 to trigger doujin OOD marker")
+	}
+	if HasExplicitDoujinOODMarker("[虚构作者][同人女的日常][1-3完]") {
+		t.Fatalf("unexpected doujin OOD trigger on commercial title containing 同人女")
+	}
 	if HasExplicitDoujinOODMarker("[虚构作者][虚构漫画][1-12完]") {
 		t.Fatalf("unexpected doujin OOD trigger on ordinary commercial comic")
 	}

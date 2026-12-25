@@ -1,0 +1,33 @@
+# MangaAlpha Pre-Trained Neural Model Weights License (CC-BY-NC-4.0)
+
+## 1. Explicit Decoupling from Source Code License
+
+- **Source Code (`MIT License` / Subdirectory Open-Source Licenses)**:
+  All MangaAlpha source code in this repository — including the Go server, Web frontend,
+  Android shell, and the zero-STL C++17 / WebAssembly / Kotlin / TypeScript neural inference
+  engines — is licensed under the [MIT License](../LICENSE) (except subdirectories that
+  explicitly declare another permissive or weak-copyleft upstream license such as MPL-2.0
+  for `web/reader/` and Apache-2.0 for Mihon / OpenCC components). This repository contains
+  **zero GPL, AGPL, or non-commercial (NC) source code**.
+- **Pre-Trained Binary Model Weights (`*.mabm`) — `CC-BY-NC-4.0`**:
+  Pre-trained neural network binary weight files (`*.mabm`, e.g.,
+  `web/reader/public/models/bubble_micro_unet_v2.mabm` and the Android standard flavor asset)
+  bundled in this repository or release artifacts for convenience are **independently licensed
+  under the Creative Commons Attribution-NonCommercial 4.0 International License
+  ([CC-BY-NC-4.0](https://creativecommons.org/licenses/by-nc/4.0/legalcode))**.
+- **Why Separate Licensing**:
+  These pre-trained weight files are compact pure-numerical parameter tensors derived from
+  offline training and multi-teacher distillation using academic/community manga datasets
+  (see [docs/licenses/BUBBLE_MODEL_DATASETS.md](../docs/licenses/BUBBLE_MODEL_DATASETS.md)).
+  No dataset images, panel crops, or annotations are bundled or redistributed.
+- **Commercial Use Path**:
+  Commercial distributions are fully permitted to use, modify, and redistribute MangaAlpha's
+  MIT-licensed source code and inference runtime by removing the bundled `CC-BY-NC-4.0`
+  weight files and supplying independently trained weights (or operating in zero-weight
+  classic CV / free-loupe modes).
+
+## 2. 中文摘要
+
+- **源码许可与模型权重显式解耦**：本仓库全部 MangaAlpha 源代码（含零第三方依赖的 C++17 / WASM / Go / TS / Kotlin 推理内核，除非子目录另有 MPL-2.0 / Apache-2.0 声明）均遵循 **MIT License**，绝不含任何 GPL / AGPL / 非商业（NC）源代码。
+- **预训练权重独立适用 CC-BY-NC-4.0**：仓库与发行版随附的预训练神经网络二进制权重文件（`*.mabm`）源自学术及社区漫画数据集与离线多教师蒸馏，仅包含纯数值参数（绝不二次分发任何数据集原图或标注），独立遵循 **CC-BY-NC-4.0（署名-非商业性使用 4.0 国际许可协议）**。
+- **商业分发路径**：商业分发方可在保留 MIT 源码与推理引擎的前提下移除随附预训练权重，自行加载独立训练的权重文件或使用零权重模式。

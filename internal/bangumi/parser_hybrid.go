@@ -181,9 +181,19 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 	}
 
 	// Union Authors (splitting co-author notations such as ×/、/原作:作画:),
-	// strictly dropping pure numeric/date brackets (e.g. "[19.09]", "[2020-07]")
-	// and fragments sliced out of noise brackets (e.g. "[無修正]" -> "修正")
+	// strictly dropping pure numeric/date brackets (e.g. "[19.09]", "[2020-07]"),
+	// fragments sliced out of noise brackets (e.g. "[無修正]" -> "修正"),
+	// and bare unbracketed bilingual pipe title halves (e.g. "Starlight | 星光" -> "星光")
 	// so non-creator credits never cause false authorConflict in Bangumi/extmeta matching.
+	var bareBilingualTitleKeys map[string]struct{}
+	if len(base.Authors) == 0 && strings.ContainsAny(cleanRaw, "|｜") && !strings.ContainsAny(cleanRaw, "[]【】()（）") {
+		bareBilingualTitleKeys = make(map[string]struct{}, len(base.Candidates))
+		for _, c := range base.Candidates {
+			if k := NormalizeMatchKey(c); k != "" {
+				bareBilingualTitleKeys[k] = struct{}{}
+			}
+		}
+	}
 	for _, rawAuthor := range micro.Authors {
 		if hasUnbalancedOrCrossingBrackets(rawAuthor) {
 			continue
@@ -192,6 +202,11 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 			trimmedA := trimStrayEdgeSquareBrackets(a)
 			if trimmedA == "" || len([]rune(trimmedA)) < 2 || microPureDateOrNumericAuthorRe.MatchString(trimmedA) || isNoiseBracket(trimmedA) || matchPublisher(trimmedA) != "" {
 				continue
+			}
+			if len(bareBilingualTitleKeys) > 0 {
+				if _, isBilingualHalf := bareBilingualTitleKeys[NormalizeMatchKey(trimmedA)]; isBilingualHalf {
+					continue
+				}
 			}
 			if isFragmentOfNoiseBracket(trimmedA, noiseBracketKeys, nonNoiseSurfaceKey) {
 				continue

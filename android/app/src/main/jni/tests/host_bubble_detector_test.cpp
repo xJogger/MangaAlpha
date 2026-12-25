@@ -4258,13 +4258,16 @@ static bool testV450Arch4ParamCountsW8A32AndMalformedHeaders() {
     writeLe32Host(raw + 24, bubbleComputeCrc32(raw + 64u, rawSize - 64u));
     free(raw);
 
-    // 4i. Reject invalid arch=4 channel bounds & verify arch=3 still strictly rejects S=384
+    // 4i. Verify arch=4 channel cap (<= 768) accepts v4-App-Pro (cb=624) and rejects > 768,
+    //     and verify arch=3 still strictly rejects S=384.
     CHECK(bubbleComputeArch4ParamCounts(4, 32, 64, 128, 320, 3, 24, 3, 5, 64, 4, 1, nullptr, nullptr, nullptr, nullptr) == BUBBLE_STATUS_INVALID_ARG,
           "c0=4 (<8) must fail");
     CHECK(bubbleComputeArch4ParamCounts(22, 32, 64, 128, 320, 3, 24, 3, 5, 64, 4, 1, nullptr, nullptr, nullptr, nullptr) == BUBBLE_STATUS_INVALID_ARG,
           "c0=22 (mod 4 != 0) must fail");
-    CHECK(bubbleComputeArch4ParamCounts(20, 32, 64, 128, 516, 3, 24, 3, 5, 64, 4, 1, nullptr, nullptr, nullptr, nullptr) == BUBBLE_STATUS_INVALID_ARG,
-          "cb=516 (>512) must fail");
+    CHECK(bubbleComputeArch4ParamCounts(28, 48, 112, 256, 624, 4, 32, 3, 5, 128, 8, 1, nullptr, nullptr, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "v4-App-Pro (cb=624 <= 768) must succeed");
+    CHECK(bubbleComputeArch4ParamCounts(20, 32, 64, 128, 772, 3, 24, 3, 5, 64, 4, 1, nullptr, nullptr, nullptr, nullptr) == BUBBLE_STATUS_INVALID_ARG,
+          "cb=772 (>768) must fail");
     CHECK(bubbleComputeArch4ParamCounts(20, 32, 64, 128, 320, 0, 24, 3, 5, 64, 4, 1, nullptr, nullptr, nullptr, nullptr) == BUBBLE_STATUS_INVALID_ARG,
           "nBot=0 must fail");
     CHECK(bubbleComputeArch4ParamCounts(20, 32, 64, 128, 320, 3, 132, 3, 5, 64, 4, 1, nullptr, nullptr, nullptr, nullptr) == BUBBLE_STATUS_INVALID_ARG,
@@ -4893,26 +4896,39 @@ static bool testV450Ch4ColorFixedPointLumaZeroLsbParity() {
     const int32_t S = 256;
     const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
 
+    // Part A: Lightly-tinted near-B&W paper (P95(cMag) < 28) takes the 0-LSB fixed-point luma fast path
+    // while exercising >10,000 pixels where integer ((54*R+183*G+19*B+128)>>8) differs from float BT.709.
+    TestImage warmPaperImg;
+    CHECK(warmPaperImg.init(S, S, 240, 12), "warmPaperImg init failed");
+    for (int32_t y = 0; y < S; ++y) {
+        for (int32_t x = 0; x < S; ++x) {
+            uint8_t r = 244u, g = 242u, b = 238u, a = 255u;
+            if (x >= 32 && x < 224 && y >= 32 && y < 224) {
+                // (214, 202, 188): cMag=26 (< 28), fixed-point luma=203 vs float round=204 (and inv: 52 vs 51).
+                r = 214u;
+                g = 202u;
+                b = 188u;
+            }
+            warmPaperImg.setPixel(x, y, r, g, b, a);
+        }
+    }
+
+    // Part B: High-chroma color tiles (P95(cMag) >= 28) activate the Color Page Chroma Barrier.
     TestImage colorImg;
     CHECK(colorImg.init(S, S, 240, 12), "colorImg init failed");
 
-    // Populate diverse non-grayscale color tiles including RGB=(200,0,0) (int luma=42 vs float round=43),
-    // warm/yellowed paper, saturated manga color blocks, and premultiplied semi-transparent pixels.
     for (int32_t y = 0; y < S; ++y) {
         for (int32_t x = 0; x < S; ++x) {
             uint8_t r = 245u, g = 234u, b = 195u, a = 255u;
             if (x >= 40 && x < 110 && y >= 40 && y < 216) {
-                // Pure red (200, 0, 0): fixed-point=(54*200+128)>>8 = 42, float=round(42.52)=43!
                 r = 200u;
                 g = 0u;
                 b = 0u;
             } else if (x >= 110 && x < 180 && y >= 40 && y < 128) {
-                // Mixed color gradient tile hitting many 1-LSB float-vs-fixed rounding boundaries
                 r = static_cast<uint8_t>((x * 7 + y * 3) & 255);
                 g = static_cast<uint8_t>((x * 5 + y * 11) & 255);
                 b = static_cast<uint8_t>((x * 13 + y * 2) & 255);
             } else if (x >= 180 && x < 236 && y >= 128 && y < 220) {
-                // Premultiplied semi-transparent tint (r, g, b <= a)
                 a = 180u;
                 r = 160u;
                 g = 20u;
@@ -4932,10 +4948,10 @@ static bool testV450Ch4ColorFixedPointLumaZeroLsbParity() {
     CHECK(in5 && lumaFixed && lumaFloat && dilBuf && closedBuf && ch4Fixed && ch4Float,
           "ch4 color parity alloc failed");
 
-    for (uint8_t inv = 0u; inv <= 1u; ++inv) {
-        int32_t lumaDiffPixels = 0;
+    auto computeLumas = [&](const TestImage& src, uint8_t inv) -> int32_t {
+        int32_t diffPixels = 0;
         for (int32_t y = 0; y < S; ++y) {
-            const uint8_t* row = colorImg.rgba + static_cast<size_t>(y) * static_cast<size_t>(colorImg.stride);
+            const uint8_t* row = src.rgba + static_cast<size_t>(y) * static_cast<size_t>(src.stride);
             for (int32_t x = 0; x < S; ++x) {
                 const uint8_t* px = row + static_cast<size_t>(x) * 4u;
                 const uint8_t a = px[3];
@@ -4963,24 +4979,52 @@ static bool testV450Ch4ColorFixedPointLumaZeroLsbParity() {
                 const uint8_t lfl = static_cast<uint8_t>(floorf(l709 + 0.5f));
                 lumaFixed[idx] = lf;
                 lumaFloat[idx] = lfl;
-                if (lf != lfl) ++lumaDiffPixels;
+                if (lf != lfl) ++diffPixels;
             }
         }
-        // Verify test image meaningfully distinguishes fixed-point from legacy float BT.709!
-        CHECK(lumaDiffPixels > 10000, "inv=%u expected >10000 1-LSB color pixels, got %d", inv, lumaDiffPixels);
+        return diffPixels;
+    };
 
+    for (uint8_t inv = 0u; inv <= 1u; ++inv) {
+        // Part A: P95(cMag) < 28 must stay 0-LSB identical to fixed-point luma ch4.
+        const int32_t warmDiff = computeLumas(warmPaperImg, inv);
+        CHECK(warmDiff > 10000, "inv=%u expected >10000 1-LSB warm paper pixels, got %d", inv, warmDiff);
         CHECK(bubbleBuildMicroUNetInputRgbaV4(
-                  colorImg.rgba, colorImg.stride, S, 5, 128.0f, 128.0f, inv, in5) == BUBBLE_STATUS_OK,
-              "inv=%u bubbleBuildMicroUNetInputRgbaV4 failed", inv);
+                  warmPaperImg.rgba, warmPaperImg.stride, S, 5, 128.0f, 128.0f, inv, in5) == BUBBLE_STATUS_OK,
+              "inv=%u warmPaperImg bubbleBuildMicroUNetInputRgbaV4 failed", inv);
         bubbleComputeCornerSafeGeodesicCh4(lumaFixed, dilBuf, closedBuf, ch4Fixed, static_cast<uint32_t>(S), 128, 128);
         bubbleComputeCornerSafeGeodesicCh4(lumaFloat, dilBuf, closedBuf, ch4Float, static_cast<uint32_t>(S), 128, 128);
 
         CHECK(memcmp(in5 + 4u * N, ch4Fixed, N * sizeof(float)) == 0,
-              "inv=%u bubbleBuildMicroUNetInputRgbaV4 ch4 must be 0-LSB identical to fixed-point ((54*R+183*G+19*B+128)>>8)",
+              "inv=%u P95(cMag)<28 ch4 must be 0-LSB identical to fixed-point ((54*R+183*G+19*B+128)>>8)",
               inv);
         CHECK(memcmp(ch4Fixed, ch4Float, N * sizeof(float)) != 0,
-              "inv=%u color test image must measurably diverge between fixed-point and legacy float BT.709 ch4",
+              "inv=%u warm paper test image must measurably diverge between fixed-point and float BT.709 ch4",
               inv);
+
+        // Part B: High-chroma P95(cMag) >= 28 activates chroma barrier (strictly attenuates ch4 across color walls).
+        const int32_t colorDiff = computeLumas(colorImg, inv);
+        CHECK(colorDiff > 10000, "inv=%u expected >10000 1-LSB color pixels, got %d", inv, colorDiff);
+        CHECK(bubbleBuildMicroUNetInputRgbaV4(
+                  colorImg.rgba, colorImg.stride, S, 5, 128.0f, 128.0f, inv, in5) == BUBBLE_STATUS_OK,
+              "inv=%u colorImg bubbleBuildMicroUNetInputRgbaV4 failed", inv);
+        bubbleComputeCornerSafeGeodesicCh4(lumaFixed, dilBuf, closedBuf, ch4Fixed, static_cast<uint32_t>(S), 128, 128);
+
+        const float* ch4Color = in5 + 4u * N;
+        CHECK(ch4Color[128u * static_cast<size_t>(S) + 128u] == 1.0f,
+              "inv=%u colorImg seed ch4 must equal 1.0f", inv);
+        int32_t strictlyLowerPx = 0;
+        for (size_t i = 0u; i < N; ++i) {
+            CHECK(isfinite(ch4Color[i]) && ch4Color[i] > 0.0f && ch4Color[i] <= 1.0f,
+                  "inv=%u colorImg ch4[%zu] out of (0,1]: %f", inv, i, ch4Color[i]);
+            CHECK(ch4Color[i] <= ch4Fixed[i] + 1e-6f,
+                  "inv=%u chroma barrier must never weaken geodesic barrier (idx=%zu: %.6f > %.6f)",
+                  inv, i, ch4Color[i], ch4Fixed[i]);
+            if (ch4Color[i] + 1e-3f < ch4Fixed[i]) ++strictlyLowerPx;
+        }
+        CHECK(strictlyLowerPx > 1000,
+              "inv=%u high-chroma colorImg must activate chroma barrier (>1000 attenuated px), got %d",
+              inv, strictlyLowerPx);
     }
 
     free(in5);
@@ -6829,6 +6873,479 @@ static bool testNegativeBlackHairAndWoodsRejectedByStage1AndTier2() {
     return true;
 }
 
+static inline float refSiluHost(float x) {
+    if (!isfinite(x)) return NAN;
+    if (x <= -80.0f) return 0.0f;
+    if (x >= 80.0f) return 80.0f;
+    return x / (1.0f + expf(-x));
+}
+
+static inline float refSigmoidHost(float x) {
+    if (!isfinite(x)) return NAN;
+    if (x <= -80.0f) return 0.0f;
+    if (x >= 80.0f) return 1.0f;
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static uint32_t floatUlpDiffHost(float a, float b) {
+    uint32_t ua = 0u, ub = 0u;
+    memcpy(&ua, &a, sizeof(ua));
+    memcpy(&ub, &b, sizeof(ub));
+    if (ua == ub) return 0u;
+    const uint32_t ia = (ua & 0x80000000u) ? (0x80000000u - ua) : (ua + 0x80000000u);
+    const uint32_t ib = (ub & 0x80000000u) ? (0x80000000u - ub) : (ub + 0x80000000u);
+    return (ia > ib) ? (ia - ib) : (ib - ia);
+}
+
+// 67. 1x1 pointwise L1-Strip + 4ocx8px register microkernel 0-ULP bitwise parity vs naive scalar reference
+//     across odd/even inC, oc%4 & planeN%8 & planeN%48 tails, large-weight loop order, segmented inputs,
+//     packed/unpacked weights, 1T/4T, and all 5 activation modes (0..4).
+static bool testWaveA1Pw1x1L1StripReg4x8ZeroUlpParity() {
+    struct PwCase {
+        int32_t c0;
+        int32_t c1;
+        int32_t c2;
+        int32_t outC;
+        size_t planeN;
+        int32_t mode;
+    };
+    const PwCase cases[] = {
+        {1, 0, 0, 3, 17u, 0},
+        {5, 0, 0, 3, 64u, 2},
+        {13, 0, 0, 4, 48u, 3},
+        {13, 0, 0, 7, 100u, 1},
+        {32, 0, 0, 20, 144u, 4},
+        {57, 0, 0, 24, 576u, 0},
+        {24, 20, 5, 24, 144u, 0},
+        {16, 11, 5, 32, 97u, 1},
+        {32, 0, 0, 64, 64u, 3},
+        {256, 0, 0, 261, 55u, 4},  // Exercises largeWeights (oc*inC > 65536) + oc%4 & planeN%8 tails
+    };
+
+    uint32_t rng = 0x51A7F00Du;
+    auto nextRandF = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return (static_cast<float>((rng >> 8) & 0xFFFFFFu) / 16777215.0f - 0.5f) * 0.75f;
+    };
+
+    for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const PwCase& tc = cases[ci];
+        const int32_t inC = tc.c0 + tc.c1 + tc.c2;
+        const size_t planeN = tc.planeN;
+        const bool needRes = (tc.mode == 1 || tc.mode == 4);
+
+        float* seg0 = static_cast<float*>(malloc(static_cast<size_t>(tc.c0) * planeN * sizeof(float)));
+        float* seg1 = (tc.c1 > 0) ? static_cast<float*>(malloc(static_cast<size_t>(tc.c1) * planeN * sizeof(float))) : nullptr;
+        float* seg2 = (tc.c2 > 0) ? static_cast<float*>(malloc(static_cast<size_t>(tc.c2) * planeN * sizeof(float))) : nullptr;
+        float* resX = needRes ? static_cast<float*>(malloc(static_cast<size_t>(tc.outC) * planeN * sizeof(float))) : nullptr;
+        float* pwW = static_cast<float*>(malloc(static_cast<size_t>(tc.outC) * static_cast<size_t>(inC) * sizeof(float)));
+        float* pwB = static_cast<float*>(malloc(static_cast<size_t>(tc.outC) * sizeof(float)));
+        float* refOut = static_cast<float*>(malloc(static_cast<size_t>(tc.outC) * planeN * sizeof(float)));
+        float* gotOut = static_cast<float*>(malloc(static_cast<size_t>(tc.outC) * planeN * sizeof(float)));
+        CHECK(seg0 && (tc.c1 == 0 || seg1) && (tc.c2 == 0 || seg2) &&
+                  (!needRes || resX) && pwW && pwB && refOut && gotOut,
+              "pw case %zu alloc failed", ci);
+
+        for (size_t i = 0u; i < static_cast<size_t>(tc.c0) * planeN; ++i) seg0[i] = nextRandF();
+        for (size_t i = 0u; i < static_cast<size_t>(tc.c1) * planeN; ++i) seg1[i] = nextRandF();
+        for (size_t i = 0u; i < static_cast<size_t>(tc.c2) * planeN; ++i) seg2[i] = nextRandF();
+        if (needRes) {
+            for (size_t i = 0u; i < static_cast<size_t>(tc.outC) * planeN; ++i) resX[i] = nextRandF();
+        }
+        for (size_t i = 0u; i < static_cast<size_t>(tc.outC) * static_cast<size_t>(inC); ++i) pwW[i] = nextRandF();
+        for (int32_t oc = 0; oc < tc.outC; ++oc) pwB[oc] = nextRandF();
+
+        // Exact naive scalar reference in strict ic = 0..inC-1 non-FMA order.
+        for (int32_t oc = 0; oc < tc.outC; ++oc) {
+            const float* wRow = pwW + static_cast<size_t>(oc) * static_cast<size_t>(inC);
+            float* rDst = refOut + static_cast<size_t>(oc) * planeN;
+            const float* rRes = needRes ? (resX + static_cast<size_t>(oc) * planeN) : nullptr;
+            const float bias = pwB[oc];
+            for (size_t p = 0u; p < planeN; ++p) {
+                float acc = bias;
+                for (int32_t ic = 0; ic < inC; ++ic) {
+                    float sVal = 0.0f;
+                    if (ic < tc.c0) {
+                        sVal = seg0[static_cast<size_t>(ic) * planeN + p];
+                    } else if (ic < tc.c0 + tc.c1) {
+                        sVal = seg1[static_cast<size_t>(ic - tc.c0) * planeN + p];
+                    } else {
+                        sVal = seg2[static_cast<size_t>(ic - tc.c0 - tc.c1) * planeN + p];
+                    }
+                    const float prod = sVal * wRow[ic];
+                    acc = acc + prod;
+                }
+                if (tc.mode == 1) {
+                    rDst[p] = refSiluHost(rRes[p] + acc);
+                } else if (tc.mode == 2) {
+                    rDst[p] = refSigmoidHost(acc);
+                } else if (tc.mode == 3) {
+                    rDst[p] = acc;
+                } else if (tc.mode == 4) {
+                    rDst[p] = rRes[p] + acc;
+                } else {
+                    rDst[p] = refSiluHost(acc);
+                }
+            }
+        }
+
+        const int32_t threadCounts[2] = {1, 4};
+        for (int32_t ti = 0; ti < 2; ++ti) {
+            bubbleMicroUNetSetThreadCount(threadCounts[ti]);
+            for (uint8_t packed = 0u; packed <= 1u; ++packed) {
+                memset(gotOut, 0xCC, static_cast<size_t>(tc.outC) * planeN * sizeof(float));
+                const BubbleStatusC st = bubbleMicroUNetRunPw1x1ForTest(
+                    seg0, tc.c0, seg1, tc.c1, seg2, tc.c2, resX,
+                    tc.outC, planeN, pwW, pwB, tc.mode, packed, gotOut);
+                CHECK(st == BUBBLE_STATUS_OK,
+                      "pw case %zu (T=%d packed=%u) failed: st=%d",
+                      ci, threadCounts[ti], static_cast<unsigned>(packed), static_cast<int>(st));
+                uint32_t maxUlp = 0u;
+                size_t firstBad = 0u;
+                const size_t total = static_cast<size_t>(tc.outC) * planeN;
+                for (size_t i = 0u; i < total; ++i) {
+                    const uint32_t u = floatUlpDiffHost(gotOut[i], refOut[i]);
+                    if (u > maxUlp) {
+                        maxUlp = u;
+                        firstBad = i;
+                    }
+                }
+                CHECK(maxUlp == 0u,
+                      "pw case %zu (inC=%d outC=%d hw=%zu mode=%d T=%d packed=%u) ULP mismatch=%u at %zu (got=%.9g ref=%.9g)",
+                      ci, inC, tc.outC, planeN, tc.mode, threadCounts[ti],
+                      static_cast<unsigned>(packed), maxUlp, firstBad, gotOut[firstBad], refOut[firstBad]);
+            }
+        }
+
+        free(seg0);
+        free(seg1);
+        free(seg2);
+        free(resX);
+        free(pwW);
+        free(pwB);
+        free(refOut);
+        free(gotOut);
+    }
+
+    bubbleMicroUNetSetThreadCount(1);
+    return true;
+}
+
+// 68. Dual-tier v4-Web-Fast (S=320, cb=416) & v4-App-Pro (S=384, cb=624) header/load/arena/forward
+//     1T vs 4T 0-LSB parity smoke + native 1T/4T micro-benchmark (including production .mabm when present).
+static bool testWaveA1DualTierWebFastAndAppProSmokeAndBench() {
+    struct TierSpec {
+        const char* name;
+        uint32_t S;
+        uint16_t c0, c1, c2, c3, cb, nBot, cr, outCh, inCh, dAttn, numHeads, quantMode;
+    };
+    const TierSpec tiers[2] = {
+        {"v4-Web-Fast", 320u, 24u, 36u, 80u, 176u, 416u, 4u, 24u, 3u, 5u, 96u, 4u, 1u},
+        {"v4-App-Pro", 384u, 28u, 48u, 112u, 256u, 624u, 4u, 32u, 3u, 5u, 128u, 8u, 1u},
+    };
+
+    for (int32_t t = 0; t < 2; ++t) {
+        const TierSpec& sp = tiers[t];
+        uint8_t* raw = nullptr;
+        size_t rawSize = 0u;
+        CHECK(buildSyntheticArch4Mabm(sp.S, sp.c0, sp.c1, sp.c2, sp.c3, sp.cb,
+                                      sp.nBot, sp.cr, sp.outCh, sp.inCh, sp.dAttn, sp.numHeads,
+                                      sp.quantMode, &raw, &rawSize),
+              "%s buildSyntheticArch4Mabm failed", sp.name);
+
+        BubbleMicroUNetModelC model;
+        bubbleMicroUNetModelInit(&model);
+        CHECK(bubbleMicroUNetModelLoad(&model, raw, rawSize) == BUBBLE_STATUS_OK && model.loaded == 1u,
+              "%s model load failed", sp.name);
+        CHECK(model.weightsPacked4 != nullptr, "%s weightsPacked4 must be allocated on load", sp.name);
+        free(raw);
+
+        BubbleMicroUNetArenaC arena;
+        bubbleMicroUNetArenaInit(&arena);
+        CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &model) == BUBBLE_STATUS_OK,
+              "%s arena ensure failed", sp.name);
+        CHECK(arena.stripBuf != nullptr && arena.stripCap > 0u,
+              "%s arena stripBuf must be allocated", sp.name);
+
+        TestImage img;
+        CHECK(img.init(static_cast<int32_t>(sp.S), static_cast<int32_t>(sp.S), 230), "%s img init failed", sp.name);
+        const int32_t mid = static_cast<int32_t>(sp.S) / 2;
+        img.ellipse(mid, mid, mid / 2, mid / 2 - 8, 12, 0);
+        img.ellipse(mid, mid, mid / 2 - 5, mid / 2 - 13, 252, 0);
+        img.drawText(mid, mid, 3, 3, 10, 18);
+
+        const size_t nPix = static_cast<size_t>(sp.S) * static_cast<size_t>(sp.S);
+        float* in5 = static_cast<float*>(malloc(5u * nPix * sizeof(float)));
+        float* s1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* r1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* n1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* s4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* r4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* n4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        CHECK(in5 && s1 && r1 && n1 && s4 && r4 && n4, "%s io alloc failed", sp.name);
+
+        CHECK(bubbleBuildMicroUNetInputRgbaV4(
+                  img.rgba, img.stride, static_cast<int32_t>(sp.S), 5,
+                  static_cast<float>(mid), static_cast<float>(mid), 0u, in5) == BUBBLE_STATUS_OK,
+              "%s input build failed", sp.name);
+
+        bubbleMicroUNetSetThreadCount(1);
+        const double t1Start = nowMs();
+        CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, s1, r1, n1, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "%s 1T forward failed", sp.name);
+        const double t1Ms = nowMs() - t1Start;
+
+        bubbleMicroUNetSetThreadCount(4);
+        const double t4Start = nowMs();
+        CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, s4, r4, n4, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "%s 4T forward failed", sp.name);
+        const double t4Ms = nowMs() - t4Start;
+
+        CHECK(memcmp(s1, s4, nPix * sizeof(float)) == 0 &&
+                  memcmp(r1, r4, nPix * sizeof(float)) == 0 &&
+                  memcmp(n1, n4, nPix * sizeof(float)) == 0,
+              "%s 1T vs 4T output must be 0-LSB identical", sp.name);
+        for (size_t i = 0u; i < nPix; ++i) {
+            CHECK(isfinite(s1[i]) && s1[i] >= 0.0f && s1[i] <= 1.0f &&
+                      isfinite(r1[i]) && r1[i] >= 0.0f && r1[i] <= 1.0f &&
+                      isfinite(n1[i]) && n1[i] >= 0.0f && n1[i] <= 1.0f,
+                  "%s non-finite/out-of-range output at %zu", sp.name, i);
+        }
+        printf("  [TIER-BENCH] %s (S=%u, bytes=%zu, W=%u): 1T=%.2f ms, 4T=%.2f ms\n",
+               sp.name, sp.S, rawSize, model.weightCount, t1Ms, t4Ms);
+
+        free(in5);
+        free(s1);
+        free(r1);
+        free(n1);
+        free(s4);
+        free(r4);
+        free(n4);
+        bubbleMicroUNetArenaFree(&arena);
+        bubbleMicroUNetModelFree(&model);
+    }
+
+    // Optional production .mabm benchmark & 1T/4T 0-LSB parity when run from repo root.
+    FILE* fp = fopen("web/reader/public/models/bubble_micro_unet_v2.mabm", "rb");
+    if (fp) {
+        fseek(fp, 0, SEEK_END);
+        const long fsz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (fsz > 64 && fsz < 16 * 1024 * 1024) {
+            uint8_t* raw = static_cast<uint8_t*>(malloc(static_cast<size_t>(fsz)));
+            if (raw && fread(raw, 1u, static_cast<size_t>(fsz), fp) == static_cast<size_t>(fsz)) {
+                BubbleMicroUNetModelC prod;
+                bubbleMicroUNetModelInit(&prod);
+                CHECK(bubbleMicroUNetModelLoad(&prod, raw, static_cast<size_t>(fsz)) == BUBBLE_STATUS_OK,
+                      "production .mabm load failed");
+                BubbleMicroUNetArenaC arena;
+                bubbleMicroUNetArenaInit(&arena);
+                CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &prod) == BUBBLE_STATUS_OK,
+                      "production .mabm arena failed");
+                const int32_t S = static_cast<int32_t>(prod.inputSize);
+                const size_t nPix = static_cast<size_t>(S) * static_cast<size_t>(S);
+                TestImage img;
+                CHECK(img.init(S, S, 230), "prod img init failed");
+                img.ellipse(S / 2, S / 2, S / 4, S / 4, 12, 0);
+                img.ellipse(S / 2, S / 2, S / 4 - 4, S / 4 - 4, 252, 0);
+                float* inBuf = static_cast<float*>(malloc(static_cast<size_t>(prod.inChannels) * nPix * sizeof(float)));
+                float* o1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+                float* o4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+                CHECK(inBuf && o1 && o4, "prod io alloc failed");
+                CHECK(bubbleBuildMicroUNetInputRgbaV4(
+                          img.rgba, img.stride, S, static_cast<int32_t>(prod.inChannels),
+                          static_cast<float>(S / 2), static_cast<float>(S / 2), 0u, inBuf) == BUBBLE_STATUS_OK,
+                      "prod input build failed");
+
+                bubbleMicroUNetSetThreadCount(1);
+                CHECK(bubbleMicroUNetForwardV4(&prod, &arena, inBuf, o1, nullptr, nullptr, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+                      "prod 1T warmup failed");
+                const double p1Start = nowMs();
+                CHECK(bubbleMicroUNetForwardV4(&prod, &arena, inBuf, o1, nullptr, nullptr, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+                      "prod 1T bench failed");
+                const double p1Ms = nowMs() - p1Start;
+
+                bubbleMicroUNetSetThreadCount(4);
+                CHECK(bubbleMicroUNetForwardV4(&prod, &arena, inBuf, o4, nullptr, nullptr, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+                      "prod 4T warmup failed");
+                const double p4Start = nowMs();
+                CHECK(bubbleMicroUNetForwardV4(&prod, &arena, inBuf, o4, nullptr, nullptr, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+                      "prod 4T bench failed");
+                const double p4Ms = nowMs() - p4Start;
+
+                CHECK(memcmp(o1, o4, nPix * sizeof(float)) == 0, "production .mabm 1T vs 4T must be 0-LSB identical");
+                printf("  [TIER-BENCH] prod-v2.mabm (S=%d, bytes=%ld, W=%u): 1T=%.2f ms, 4T=%.2f ms\n",
+                       S, fsz, prod.weightCount, p1Ms, p4Ms);
+                free(inBuf);
+                free(o1);
+                free(o4);
+                bubbleMicroUNetArenaFree(&arena);
+                bubbleMicroUNetModelFree(&prod);
+            }
+            free(raw);
+        }
+        fclose(fp);
+    }
+
+    bubbleMicroUNetSetThreadCount(1);
+    return true;
+}
+
+// 69. Color Page Chroma Barrier (P95(cMag) >= 28) seals isoluminant color bubbles in ch4 & ch3,
+//     rescues darker colored bubbles (luma < 192) in ch3, and keeps pure B&W pages 0-LSB identical.
+static bool testWaveA1ColorPageChromaBarrierAndBwZeroLsb() {
+    const int32_t S = 256;
+    const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+    float* in5 = static_cast<float*>(malloc(5u * N * sizeof(float)));
+    uint8_t* lumaBuf = static_cast<uint8_t*>(malloc(N));
+    uint8_t* dilBuf = static_cast<uint8_t*>(malloc(N));
+    uint8_t* closedBuf = static_cast<uint8_t*>(malloc(N));
+    float* ch4LumaOnly = static_cast<float*>(malloc(N * sizeof(float)));
+    CHECK(in5 && lumaBuf && dilBuf && closedBuf && ch4LumaOnly, "chroma test alloc failed");
+
+    auto extractLumaFixed = [&](const TestImage& img, uint8_t inv) {
+        for (int32_t y = 0; y < S; ++y) {
+            const uint8_t* row = img.rgba + static_cast<size_t>(y) * static_cast<size_t>(img.stride);
+            for (int32_t x = 0; x < S; ++x) {
+                int32_t r = row[x * 4 + 0];
+                int32_t g = row[x * 4 + 1];
+                int32_t b = row[x * 4 + 2];
+                if (inv) {
+                    r = 255 - r;
+                    g = 255 - g;
+                    b = 255 - b;
+                }
+                lumaBuf[static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x)] =
+                    static_cast<uint8_t>((54 * r + 183 * g + 19 * b + 128) >> 8);
+            }
+        }
+    };
+
+    // Part A: Pure B&W manga page (P95(cMag) == 0 < 28) -> 0-LSB exact parity with luma-only geodesic ch4.
+    {
+        TestImage bw;
+        CHECK(bw.init(S, S, 180), "bw init failed");
+        bw.ellipse(128, 128, 62, 54, 14, 0);
+        bw.ellipse(128, 128, 58, 50, 250, 0);
+        bw.drawText(128, 128, 3, 3, 12, 12);
+        for (uint8_t inv = 0u; inv <= 1u; ++inv) {
+            extractLumaFixed(bw, inv);
+            CHECK(bubbleBuildMicroUNetInputRgbaV4(bw.rgba, bw.stride, S, 5, 128.0f, 128.0f, inv, in5) == BUBBLE_STATUS_OK,
+                  "bw inv=%u input build failed", inv);
+            bubbleComputeCornerSafeGeodesicCh4(lumaBuf, dilBuf, closedBuf, ch4LumaOnly, static_cast<uint32_t>(S), 128, 128);
+            CHECK(memcmp(in5 + 4u * N, ch4LumaOnly, N * sizeof(float)) == 0,
+                  "bw inv=%u ch4 must remain 0-LSB identical on B&W page", inv);
+        }
+    }
+
+    // Part B: Isoluminant pink bubble RGB=(255,224,236) (luma=231 >= 220, cMag=43) on equal-luma sage bg
+    //         RGB=(218,240,228) (luma=234 >= 220, cMag=34, |dCg|=77) with zero black outline.
+    {
+        TestImage iso;
+        CHECK(iso.init(S, S, 232), "iso init failed");
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const int32_t dx = x - 128;
+                const int32_t dy = y - 128;
+                const bool inBubble = (dx * dx + dy * dy <= 64 * 64);
+                if (inBubble) {
+                    iso.setPixel(x, y, 255u, 224u, 236u, 255u);
+                } else {
+                    iso.setPixel(x, y, 218u, 240u, 228u, 255u);
+                }
+            }
+        }
+        extractLumaFixed(iso, 0u);
+        bubbleComputeCornerSafeGeodesicCh4(lumaBuf, dilBuf, closedBuf, ch4LumaOnly, static_cast<uint32_t>(S), 128, 128);
+        CHECK(bubbleBuildMicroUNetInputRgbaV4(iso.rgba, iso.stride, S, 5, 128.0f, 128.0f, 0u, in5) == BUBBLE_STATUS_OK,
+              "isoluminant color bubble input build failed");
+
+        const float* ch3 = in5 + 3u * N;
+        const float* ch4 = in5 + 4u * N;
+        const size_t idxIn = 128u * static_cast<size_t>(S) + 158u;       // 30px from center (inside bubble)
+        const size_t idxJustIn = 128u * static_cast<size_t>(S) + 184u;   // 8px inside r=64 border
+        const size_t idxJustOut = 128u * static_cast<size_t>(S) + 200u;  // 8px outside r=64 border
+        const size_t idxOut = 128u * static_cast<size_t>(S) + 220u;      // 28px outside r=64 border
+
+        // Without chroma barrier, luma-only ch4 decays smoothly with Euclidean distance across the isoluminant border.
+        const float lumaDrop = ch4LumaOnly[idxJustIn] - ch4LumaOnly[idxJustOut];
+        const float chromaDrop = ch4[idxJustIn] - ch4[idxJustOut];
+        CHECK(ch4LumaOnly[idxJustOut] > 0.42f && lumaDrop < 0.12f,
+              "luma-only ch4 baseline should leak smoothly across isoluminant border (out=%.3f, drop=%.3f)",
+              ch4LumaOnly[idxJustOut], lumaDrop);
+        // With chroma barrier, ch4 stays intact inside the pink bubble and drops sharply across the border.
+        CHECK(ch4[idxIn] >= 0.65f && fabsf(ch4[idxIn] - ch4LumaOnly[idxIn]) < 0.01f,
+              "chroma barrier ch4 inside pink bubble must stay intact (got %.3f vs luma %.3f)",
+              ch4[idxIn], ch4LumaOnly[idxIn]);
+        CHECK(chromaDrop > lumaDrop * 2.0f && ch4[idxJustOut] < ch4LumaOnly[idxJustOut] - 0.12f,
+              "chroma barrier ch4 must drop sharply across isoluminant border (chromaOut=%.3f vs lumaOut=%.3f, drop=%.3f vs %.3f)",
+              ch4[idxJustOut], ch4LumaOnly[idxJustOut], chromaDrop, lumaDrop);
+        // ch3 cavity hint fires inside the pink bubble (+BUBBLE_MABM_TAP_WEIGHT_CAV) and stays off outside.
+        const float gNear = 2.0f * BUBBLE_MABM_TAP_SIGMA_NEAR * BUBBLE_MABM_TAP_SIGMA_NEAR;
+        const float gFar = 2.0f * BUBBLE_MABM_TAP_SIGMA_FAR * BUBBLE_MABM_TAP_SIGMA_FAR;
+        const float gaussIn = BUBBLE_MABM_TAP_WEIGHT_NEAR * expf(-(30.0f * 30.0f) / gNear) +
+                              BUBBLE_MABM_TAP_WEIGHT_FAR * expf(-(30.0f * 30.0f) / gFar);
+        const float gaussOut = BUBBLE_MABM_TAP_WEIGHT_NEAR * expf(-(92.0f * 92.0f) / gNear) +
+                               BUBBLE_MABM_TAP_WEIGHT_FAR * expf(-(92.0f * 92.0f) / gFar);
+        CHECK(ch3[idxIn] >= gaussIn + BUBBLE_MABM_TAP_WEIGHT_CAV - 0.02f,
+              "color ch3 inside pink bubble must receive cavity boost (got %.3f, expected >= %.3f)",
+              ch3[idxIn], gaussIn + BUBBLE_MABM_TAP_WEIGHT_CAV - 0.02f);
+        CHECK(ch3[idxOut] <= gaussOut + 0.01f,
+              "color ch3 outside pink bubble must not receive cavity boost (got %.3f vs gauss %.3f)",
+              ch3[idxOut], gaussOut);
+    }
+
+    // Part C: Darker colored bubble RGB=(240,175,120) (luma=185 < 192) on teal bg RGB=(120,185,210)
+    //         (luma=173 < 192): color-page ch3 (luma >= 140) detects the colored bubble cavity cleanly.
+    {
+        TestImage darkColor;
+        CHECK(darkColor.init(S, S, 180), "darkColor init failed");
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const int32_t dx = x - 128;
+                const int32_t dy = y - 128;
+                if (dx * dx + dy * dy <= 58 * 58) {
+                    darkColor.setPixel(x, y, 240u, 175u, 120u, 255u);
+                } else {
+                    darkColor.setPixel(x, y, 120u, 185u, 210u, 255u);
+                }
+            }
+        }
+        CHECK(bubbleBuildMicroUNetInputRgbaV4(darkColor.rgba, darkColor.stride, S, 5, 128.0f, 128.0f, 0u, in5) == BUBBLE_STATUS_OK,
+              "darker colored bubble input build failed");
+        const float* ch3 = in5 + 3u * N;
+        const size_t idxIn = 128u * static_cast<size_t>(S) + 168u;   // 40px from center (inside bubble)
+        const size_t idxOut = 128u * static_cast<size_t>(S) + 216u;  // 88px from center (outside bubble)
+        const float gNear = 2.0f * BUBBLE_MABM_TAP_SIGMA_NEAR * BUBBLE_MABM_TAP_SIGMA_NEAR;
+        const float gFar = 2.0f * BUBBLE_MABM_TAP_SIGMA_FAR * BUBBLE_MABM_TAP_SIGMA_FAR;
+        const float gaussIn = BUBBLE_MABM_TAP_WEIGHT_NEAR * expf(-(40.0f * 40.0f) / gNear) +
+                              BUBBLE_MABM_TAP_WEIGHT_FAR * expf(-(40.0f * 40.0f) / gFar);
+        const float gaussOut = BUBBLE_MABM_TAP_WEIGHT_NEAR * expf(-(88.0f * 88.0f) / gNear) +
+                               BUBBLE_MABM_TAP_WEIGHT_FAR * expf(-(88.0f * 88.0f) / gFar);
+        CHECK(ch3[idxIn] >= gaussIn + BUBBLE_MABM_TAP_WEIGHT_CAV - 0.02f,
+              "darker colored bubble (luma=185) ch3 must get cavity boost (got %.3f, expected >= %.3f)",
+              ch3[idxIn], gaussIn + BUBBLE_MABM_TAP_WEIGHT_CAV - 0.02f);
+        CHECK(ch3[idxOut] <= gaussOut + 0.01f,
+              "outside darker colored bubble ch3 must not get cavity boost (got %.3f vs gauss %.3f)",
+              ch3[idxOut], gaussOut);
+
+        // Also verify invertLuma=1 stays finite in [0, 1] on color pages.
+        CHECK(bubbleBuildMicroUNetInputRgbaV4(darkColor.rgba, darkColor.stride, S, 5, 128.0f, 128.0f, 1u, in5) == BUBBLE_STATUS_OK,
+              "darker colored bubble inv=1 failed");
+        for (size_t i = 0u; i < 5u * N; ++i) {
+            CHECK(isfinite(in5[i]) && in5[i] >= 0.0f && in5[i] <= 1.0f,
+                  "color inv=1 in5[%zu] out of [0,1]: %f", i, in5[i]);
+        }
+    }
+
+    free(in5);
+    free(lumaBuf);
+    free(dilBuf);
+    free(closedBuf);
+    free(ch4LumaOnly);
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -6908,6 +7425,9 @@ int main() {
     runTest("3a_thick_bold_text_polarity_and_interior_alpha_no_hollow_holes", testThickBoldTextPolarityAndInteriorAlphaNoHollowHoles);
     runTest("3a_conjoined_bubble_right_lobe_preserved_at_384_without_overcut", testConjoinedBubbleRightLobePreservedAt384WithoutOvercut);
     runTest("3a_negative_black_hair_and_woods_rejected_by_stage1_and_tier2", testNegativeBlackHairAndWoodsRejectedByStage1AndTier2);
+    runTest("wave_a1_pw1x1_l1_strip_reg4x8_zero_ulp_parity", testWaveA1Pw1x1L1StripReg4x8ZeroUlpParity);
+    runTest("wave_a1_dual_tier_web_fast_and_app_pro_smoke_and_bench", testWaveA1DualTierWebFastAndAppProSmokeAndBench);
+    runTest("wave_a1_color_page_chroma_barrier_and_bw_zero_lsb", testWaveA1ColorPageChromaBarrierAndBwZeroLsb);
     // MUST remain last: shuts down process-global pthread pool permanently.
     runTest("v452_pthread_pool_concurrent_shutdown_reentrant_serial_and_idempotent", testV452PthreadPoolConcurrentShutdownReentrantSerialAndIdempotent);
 

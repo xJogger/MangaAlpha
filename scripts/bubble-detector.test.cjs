@@ -2168,17 +2168,16 @@ test('2A & Rev44-P1-3: black-line barrier cuts and hard-zeros touching neighbor 
   assert.ok(conjoinedRes.cleanedSticker[128 * size + 86] > 0.9, 'left conjoined chamber must remain high');
   assert.ok(conjoinedRes.cleanedSticker[128 * size + 170] > 0.9, 'right conjoined chamber must be preserved');
 
-  // Case 3: Stage-2 R3 giant candidate ROI clamping/re-centering & R6 inner-wall 1.42x anchored auto-expand (wallMargin=3@256).
+  // Case 3: Wave A2 bloated Stage-1 tap clamping (unified with tap-centered long-press) & R6 inner-wall 1.42x anchored auto-expand (wallMargin=3@256).
   const giantRoi = computeNaturalStickerRoi(
     { x: 100, y: 100, w: 600, h: 700 },
     1000,
     1400,
     { x: 250, y: 300 },
   );
-  assert.ok(giantRoi.roiSpan <= Math.ceil(0.74 * 1000) + 1, `giant candidate roiSpan must cap at 0.74*minSide, got ${giantRoi.roiSpan}`);
+  assert.equal(giantRoi.roiSpan, Math.round(280 * 1.48), `bloated candidate roiSpan must frame 280*1.48 local window, got ${giantRoi.roiSpan}`);
   const giantCenterX = giantRoi.roiX + giantRoi.roiSpan / 2;
-  // Center pulls 55% toward tap: 400 * 0.45 + 250 * 0.55 = 317.5
-  assert.ok(Math.abs(giantCenterX - 317.5) <= 2, `giant candidate ROI center must pull 55% toward tap, got ${giantCenterX}`);
+  assert.ok(Math.abs(giantCenterX - 250) <= 2, `bloated candidate ROI center must anchor on tapX=250, got ${giantCenterX}`);
 
   const smallRoi = computeNaturalStickerRoi({ x: 300, y: 400, w: 120, h: 120 }, 1000, 1400, { x: 360, y: 460 });
   assert.equal(detectInnerWallHit({ minX: 40, minY: 40, maxX: 250, maxY: 200 }, smallRoi, 1000, 1400).hit, false);
@@ -6760,11 +6759,18 @@ test('v4.5.0 Wave v4-2BF P0: BubbleDetectionService samples 384x384 ROI (589,824
   }
   view.setUint32(24, wasmFresh.crc32(v4Buf.subarray(MABM_HEADER_BYTES)) >>> 0, true);
 
-  const page = bubbleImage();
-  const bubbleRect = { x: 100, y: 85, w: 200, h: 150 };
-  // Off-center tap near bottom-right inside bubble so 384-space tapModelX (~269.2) > 256!
+  const page = (() => {
+    const width = 640;
+    const height = 520;
+    const rgba = createImage(width, height);
+    ellipse(rgba, width, height, 320, 260, 100, 75, 10, 6);
+    drawText(rgba, width, height, 320, 260);
+    return { width, height, rgba };
+  })();
+  const bubbleRect = { x: 220, y: 185, w: 200, h: 150 };
+  // Off-center interior tap near bottom-right of non-bloated bubble so 384-space tapModelX (~260.1) > 256!
   // Without 256/384 scaling, unscaled coordinates would exceed [0, 255] and miss the bubble interior.
-  const tapPoint = { x: 285, y: 225 };
+  const tapPoint = { x: 395, y: 285 };
   const expectedRoi384 = computeNaturalStickerRoi(bubbleRect, page.width, page.height, tapPoint, 1.48, 384);
   assert.equal(expectedRoi384.modelSize, 384);
   assert.ok(
@@ -9433,7 +9439,10 @@ test('3A unified tap-centered 384px local neural fallback on oversized CV reject
       this.onerror = null;
     }
     postMessage(msg) {
-      if (!msg || msg.type !== 'renderSticker') return;
+      if (!msg || (msg.type !== 'renderSticker' && msg.type !== 'probeStage3')) return;
+      if (msg.type === 'probeStage3') {
+        assert.equal(msg.hdRgbaBuffer, undefined, 'probeStage3 must not transfer HD RGBA buffer');
+      }
       seenStickerRois.push(msg.roi);
       const callIdx = seenStickerRois.length;
       queueMicrotask(() => {
@@ -9458,6 +9467,23 @@ test('3A unified tap-centered 384px local neural fallback on oversized CV reject
           stage3Aspect: Math.max(tightRect.w / tightRect.h, tightRect.h / tightRect.w),
           tightNaturalRect: tightRect,
         });
+        const makeStage3Payload = (tightRect, usedNeuralModel) => ({
+          type: 'stage3ProbeResult',
+          id: msg.id,
+          stage3Valid: true,
+          tightNaturalRect: tightRect,
+          usedNeuralModel,
+          stage3EffArea: tightRect.w * tightRect.h,
+          stage3Aspect: Math.max(tightRect.w / tightRect.h, tightRect.h / tightRect.w),
+        });
+        if (msg.type === 'probeStage3') {
+          if (workerMode === 'direct_neural_hit') {
+            this.onmessage({ data: makeStage3Payload({ x: 435, y: 635, w: 130, h: 135 }, true) });
+          } else {
+            this.onmessage({ data: { type: 'stage3ProbeResult', id: msg.id, stage3Valid: false, rejected: true } });
+          }
+          return;
+        }
         if (workerMode === 'reject_then_rescue') {
           if (callIdx === 1) {
             this.onmessage({ data: { type: 'stickerResult', id: msg.id, sticker: null } });
@@ -9787,4 +9813,645 @@ test('3A WASM post-processing regressions: c02 bold kanji no hollow holes, c41 c
   }
   assert.equal(wasm.heapUsedBytes(), heapBefore, '3A WASM post-processing regressions must leak 0 heap bytes');
 });
+
+test('Wave A2: sanitizeStage1CandidateForTapRoi clamps bloated boxes with 1:1 Android parity and respects Rev441-P1-3 stale-tap guard', async () => {
+  const { sanitizeStage1CandidateForTapRoi, computeNaturalStickerRoi } = await stickerPromise;
+
+  // 1. Normal box (below all bloated thresholds) -> untouched, lockSeedToExactTap === false.
+  const normalRect = { x: 200, y: 300, w: 200, h: 160 };
+  const normalRes = sanitizeStage1CandidateForTapRoi({
+    rect: normalRect,
+    pageWidth: 1000,
+    pageHeight: 1400,
+    tapX: 250,
+    tapY: 350,
+  });
+  assert.equal(normalRes.isBloated, false);
+  assert.equal(normalRes.lockSeedToExactTap, false);
+  assert.deepEqual(normalRes.effectiveRect, normalRect);
+
+  // Exact non-bloated boundary: w = 0.42 * 1000 = 420, h = 460 <= 504, area = 0.138 <= 0.14.
+  const boundaryRect = { x: 200, y: 200, w: 420, h: 460 };
+  const boundaryRes = sanitizeStage1CandidateForTapRoi({
+    rect: boundaryRect,
+    pageWidth: 1000,
+    pageHeight: 1400,
+    tapX: 300,
+    tapY: 300,
+  });
+  assert.equal(boundaryRes.isBloated, false);
+  assert.equal(boundaryRes.lockSeedToExactTap, false);
+
+  // 2. Bloated width (> 0.42 * pageWidth) -> clamped to localSide = 280 around tap, lockSeedToExactTap === true.
+  const wideRes = sanitizeStage1CandidateForTapRoi({
+    rect: { x: 100, y: 300, w: 430, h: 200 },
+    pageWidth: 1000,
+    pageHeight: 1400,
+    tapX: 260,
+    tapY: 400,
+  });
+  assert.equal(wideRes.isBloated, true);
+  assert.equal(wideRes.lockSeedToExactTap, true);
+  assert.deepEqual(wideRes.effectiveRect, { x: 120, y: 300, w: 280, h: 200 });
+
+  // 3. Bloated height (> 0.36 * pageHeight) -> clamped around tap.
+  const tallRes = sanitizeStage1CandidateForTapRoi({
+    rect: { x: 200, y: 100, w: 200, h: 520 },
+    pageWidth: 1000,
+    pageHeight: 1400,
+    tapX: 300,
+    tapY: 350,
+  });
+  assert.equal(tallRes.isBloated, true);
+  assert.equal(tallRes.lockSeedToExactTap, true);
+  assert.deepEqual(tallRes.effectiveRect, { x: 200, y: 210, w: 200, h: 280 });
+
+  // 4. Bloated area (> 0.14) while w <= 0.42*W && h <= 0.36*H (410 * 490 / 1,400,000 = 0.1435).
+  const areaRes = sanitizeStage1CandidateForTapRoi({
+    rect: { x: 200, y: 200, w: 410, h: 490 },
+    pageWidth: 1000,
+    pageHeight: 1400,
+    tapX: 380,
+    tapY: 420,
+  });
+  assert.equal(areaRes.isBloated, true);
+  assert.equal(areaRes.lockSeedToExactTap, true);
+  assert.deepEqual(areaRes.effectiveRect, { x: 240, y: 280, w: 280, h: 280 });
+
+  // 5. Low strokeFillRatio bloated box (areaRatio > 0.055 && strokeFillRatio < 0.14).
+  const sparseRect = { x: 200, y: 200, w: 300, h: 300 }; // areaRatio = 0.0643
+  const sparseBloated = sanitizeStage1CandidateForTapRoi({
+    rect: sparseRect,
+    pageWidth: 1000,
+    pageHeight: 1400,
+    tapX: 350,
+    tapY: 350,
+    strokeFillRatio: 0.09,
+  });
+  assert.equal(sparseBloated.isBloated, true);
+  assert.equal(sparseBloated.lockSeedToExactTap, true);
+  assert.deepEqual(sparseBloated.effectiveRect, { x: 210, y: 210, w: 280, h: 280 });
+
+  const sparseHealthy = sanitizeStage1CandidateForTapRoi({
+    rect: sparseRect,
+    pageWidth: 1000,
+    pageHeight: 1400,
+    tapX: 350,
+    tapY: 350,
+    strokeFillRatio: 0.14,
+  });
+  assert.equal(sparseHealthy.isBloated, false);
+  assert.equal(sparseHealthy.lockSeedToExactTap, false);
+
+  const smallSparse = sanitizeStage1CandidateForTapRoi({
+    rect: { x: 200, y: 200, w: 200, h: 200 }, // areaRatio = 0.0286 <= 0.055
+    pageWidth: 1000,
+    pageHeight: 1400,
+    tapX: 300,
+    tapY: 300,
+    strokeFillRatio: 0.05,
+  });
+  assert.equal(smallSparse.isBloated, false);
+
+  // 6. Edge clamping near page corner & min 64x64 enforcement + localSide floor/cap (240 / 520).
+  const cornerRes = sanitizeStage1CandidateForTapRoi({
+    rect: { x: 0, y: 0, w: 600, h: 700 },
+    pageWidth: 1000,
+    pageHeight: 1400,
+    tapX: 10,
+    tapY: 12,
+  });
+  assert.equal(cornerRes.isBloated, true);
+  assert.ok(cornerRes.effectiveRect.x >= 0 && cornerRes.effectiveRect.y >= 0);
+  assert.ok(cornerRes.effectiveRect.x + cornerRes.effectiveRect.w <= 1000);
+  assert.ok(cornerRes.effectiveRect.y + cornerRes.effectiveRect.h <= 1400);
+  assert.deepEqual(cornerRes.effectiveRect, { x: 0, y: 0, w: 150, h: 152 });
+
+  const thinStripRes = sanitizeStage1CandidateForTapRoi({
+    rect: { x: 10, y: 100, w: 32, h: 600 },
+    pageWidth: 1000,
+    pageHeight: 1400,
+    tapX: 22,
+    tapY: 300,
+  });
+  assert.equal(thinStripRes.isBloated, true);
+  assert.ok(thinStripRes.effectiveRect.w >= 64, `expected min width >= 64, got ${thinStripRes.effectiveRect.w}`);
+  assert.ok(thinStripRes.effectiveRect.x >= 0 && thinStripRes.effectiveRect.x + thinStripRes.effectiveRect.w <= 1000);
+
+  const bigPageRes = sanitizeStage1CandidateForTapRoi({
+    rect: { x: 100, y: 100, w: 1400, h: 1400 },
+    pageWidth: 2400,
+    pageHeight: 3200,
+    tapX: 800,
+    tapY: 800,
+  });
+  assert.equal(bigPageRes.effectiveRect.w, 520, 'localSide must cap at 520 on large pages');
+  assert.equal(bigPageRes.effectiveRect.h, 520);
+
+  const smallPageRes = sanitizeStage1CandidateForTapRoi({
+    rect: { x: 20, y: 20, w: 400, h: 400 },
+    pageWidth: 600,
+    pageHeight: 800,
+    tapX: 220,
+    tapY: 220,
+  });
+  assert.equal(smallPageRes.effectiveRect.w, 240, 'localSide must floor at 240 on small pages');
+  assert.equal(smallPageRes.effectiveRect.h, 240);
+
+  // 7. Integration with computeNaturalStickerRoi:
+  //    (a) Bloated box with tap inside locks seed strictly to exact tap (disabling 0.30*bubbleCenter pull)
+  //        and frames ROI around clamped effectiveRect.
+  const bloatedBox = { x: 100, y: 100, w: 460, h: 520 };
+  const tap = { x: 180, y: 220 };
+  const roiBloated = computeNaturalStickerRoi(bloatedBox, 1000, 1400, tap);
+  const seedX = roiBloated.roiX + (roiBloated.tapModelX / 256) * roiBloated.roiSpan;
+  const seedY = roiBloated.roiY + (roiBloated.tapModelY / 256) * roiBloated.roiSpan;
+  assert.ok(Math.abs(seedX - tap.x) < 1e-3, `bloated seedX must lock to exact tap ${tap.x}, got ${seedX}`);
+  assert.ok(Math.abs(seedY - tap.y) < 1e-3, `bloated seedY must lock to exact tap ${tap.y}, got ${seedY}`);
+  assert.equal(roiBloated.roiSpan, Math.round(260 * 1.48), 'roiSpan must derive from clamped effectiveRect (w=220, h=260)');
+
+  //    (b) Stale tap outside bloatedBox + margin (Rev441-P1-3 stepping) must NOT clamp to stale tap.
+  const staleTap = { x: 960, y: 1360 };
+  const roiStale = computeNaturalStickerRoi(bloatedBox, 1000, 1400, staleTap);
+  const staleCenterX = roiStale.roiX + roiStale.roiSpan * 0.5;
+  const staleCenterY = roiStale.roiY + roiStale.roiSpan * 0.5;
+  assert.ok(Math.abs(staleCenterX - 330) <= 1, `stale tap must preserve bubble centerX=330, got ${staleCenterX}`);
+  assert.ok(Math.abs(staleCenterY - 360) <= 1, `stale tap must preserve bubble centerY=360, got ${staleCenterY}`);
+});
+
+test('Wave A2 C4: maybeReplaySwallowedReaderTapOnStage3Veto guards 420ms, scroll<=6px, generation, wasPopupOpenAtTap & re-entrancy', async () => {
+  const interactionSrc = fs.readFileSync(path.join(hostDir, 'BubbleInteraction.ts'), 'utf8');
+  const magnifierSrc = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+
+  const markJs = extractExportedTsFunction(interactionSrc, 'markSyntheticBlankTapEvent');
+  const isMarkJs = extractExportedTsFunction(interactionSrc, 'isSyntheticBlankTapEvent');
+  const replayJs = extractExportedTsFunction(interactionSrc, 'maybeReplaySwallowedReaderTapOnStage3Veto');
+  const regJs = extractExportedTsFunction(interactionSrc, 'registerBubbleClickHandler');
+  const consumeJs = extractExportedTsFunction(interactionSrc, 'consumeBubbleClick');
+  const suppressJs = extractExportedTsFunction(interactionSrc, 'suppressBubbleClickFor');
+
+  const harness = new Function(`
+    const BLANK_TAP_REPLAY_MAX_AGE_MS = 420;
+    const BLANK_TAP_REPLAY_MAX_SCROLL_DELTA = 6;
+    let clickHandler = null;
+    let suppressClickUntil = 0;
+    let syntheticBlankTapEvents = new WeakSet();
+    ${markJs}
+    ${isMarkJs}
+    ${replayJs}
+    ${regJs}
+    ${consumeJs}
+    ${suppressJs}
+    return {
+      markSyntheticBlankTapEvent,
+      isSyntheticBlankTapEvent,
+      maybeReplaySwallowedReaderTapOnStage3Veto,
+      registerBubbleClickHandler,
+      consumeBubbleClick,
+      suppressBubbleClickFor,
+    };
+  `)();
+
+  const dispatched = [];
+  const dispatch = (x, y) => dispatched.push({ x, y });
+  const baseIntent = {
+    generation: 7,
+    clientX: 312,
+    clientY: 488,
+    scrollX: 100,
+    scrollY: 240,
+    timestampMs: 10_000,
+    wasPopupOpenAtTap: false,
+  };
+
+  // 1. Replays when <= 420ms, stationary (<= 6px), matching generation, !wasPopupOpenAtTap.
+  assert.equal(
+    harness.maybeReplaySwallowedReaderTapOnStage3Veto(baseIntent, 7, 10_420, dispatch, {
+      currentScrollX: 106,
+      currentScrollY: 234,
+      isPopupOpen: false,
+      routeUnchanged: true,
+    }),
+    true,
+  );
+  assert.deepEqual(dispatched, [{ x: 312, y: 488 }]);
+
+  // 2. Refuses when wasPopupOpenAtTap === true (1A deterministic close must NEVER replay).
+  assert.equal(
+    harness.maybeReplaySwallowedReaderTapOnStage3Veto(
+      { ...baseIntent, wasPopupOpenAtTap: true },
+      7,
+      10_120,
+      dispatch,
+      { currentScrollX: 100, currentScrollY: 240 },
+    ),
+    false,
+  );
+
+  // 3. Refuses when > 420ms (421ms).
+  assert.equal(
+    harness.maybeReplaySwallowedReaderTapOnStage3Veto(baseIntent, 7, 10_421, dispatch, {
+      currentScrollX: 100,
+      currentScrollY: 240,
+    }),
+    false,
+  );
+
+  // 4. Refuses when generation mismatches.
+  assert.equal(
+    harness.maybeReplaySwallowedReaderTapOnStage3Veto(baseIntent, 8, 10_100, dispatch, {
+      currentScrollX: 100,
+      currentScrollY: 240,
+    }),
+    false,
+  );
+
+  // 5. Refuses when scroll delta > 6px on either axis.
+  assert.equal(
+    harness.maybeReplaySwallowedReaderTapOnStage3Veto(baseIntent, 7, 10_100, dispatch, {
+      currentScrollX: 107,
+      currentScrollY: 240,
+    }),
+    false,
+  );
+  assert.equal(
+    harness.maybeReplaySwallowedReaderTapOnStage3Veto(baseIntent, 7, 10_100, dispatch, {
+      currentScrollX: 100,
+      currentScrollY: 247,
+    }),
+    false,
+  );
+
+  // 6. Refuses when a popup opened or route changed.
+  assert.equal(
+    harness.maybeReplaySwallowedReaderTapOnStage3Veto(baseIntent, 7, 10_100, dispatch, {
+      currentScrollX: 100,
+      currentScrollY: 240,
+      isPopupOpen: true,
+    }),
+    false,
+  );
+  assert.equal(
+    harness.maybeReplaySwallowedReaderTapOnStage3Veto(baseIntent, 7, 10_100, dispatch, {
+      currentScrollX: 100,
+      currentScrollY: 240,
+      routeUnchanged: false,
+    }),
+    false,
+  );
+  assert.equal(dispatched.length, 1, 'none of the refused cases may dispatch a blank tap');
+
+  // 7. Re-entrancy guard: marked synthetic event passes straight through consumeBubbleClick even with handler & suppression.
+  let handlerCalls = 0;
+  harness.registerBubbleClickHandler(() => {
+    handlerCalls += 1;
+    return true;
+  });
+  harness.suppressBubbleClickFor(5000);
+  const normalEv = { preventDefault() {} };
+  assert.equal(harness.consumeBubbleClick(normalEv), true, 'normal suppressed event is consumed');
+  const syntheticEv = { preventDefault() {} };
+  harness.markSyntheticBlankTapEvent(syntheticEv);
+  assert.equal(harness.isSyntheticBlankTapEvent(syntheticEv), true);
+  assert.equal(harness.consumeBubbleClick(syntheticEv), false, 'marked synthetic replay must pass through consumeBubbleClick');
+  assert.equal(handlerCalls, 0, 'marked synthetic replay must not re-enter clickHandler');
+
+  // 8. Source wiring contract in ReaderBubbleMagnifier.tsx.
+  assert.match(magnifierSrc, /maybeReplaySwallowedReaderTapOnStage3Veto\s*\(/);
+  assert.match(magnifierSrc, /markSyntheticBlankTapEvent\s*\(/);
+  assert.match(magnifierSrc, /wasPopupOpenAtTap:\s*false/);
+});
+
+test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, AbortController cancel, Stage-3-only probe (no Stage-4 HD cutout), and zero activation outside bubble mode', async () => {
+  const {
+    STAGE3_PREWARM_DELAY_MS,
+    STAGE3_PREWARM_MOVE_TOLERANCE_PX,
+    STAGE3_PREWARM_VERDICT_TTL_MS,
+    buildStage3PrewarmVerdictKey,
+    setStage3PrewarmVerdict,
+    getStage3PrewarmVerdict,
+    clearStage3PrewarmVerdict,
+    shouldStartStage3Prewarm,
+    shouldAllowContextMenuPassThroughFromVerdict,
+    prewarmStage3VerdictForImage,
+    setBubbleMagnifierEnabled,
+    clearBubbleDetectionCache,
+    resetBubbleSessionCircuitBreakerForTests,
+    setMainThreadWasmForTests,
+  } = await servicePromise;
+  const { computeNaturalStickerRoi, renderNaturalBubbleSticker } = await stickerPromise;
+  const magnifierSrc = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+
+  assert.equal(STAGE3_PREWARM_DELAY_MS, 180);
+  assert.equal(STAGE3_PREWARM_MOVE_TOLERANCE_PX, 8);
+  assert.equal(STAGE3_PREWARM_VERDICT_TTL_MS, 2500);
+
+  // 1. Coordinate bucketing (Math.round(nat / 8)), single-entry eviction, and 2500ms TTL.
+  clearStage3PrewarmVerdict();
+  assert.equal(buildStage3PrewarmVerdictKey('pageA', 100, 200), 'pageA|13,25');
+  setStage3PrewarmVerdict('pageA', 100, 200, 'vetoed', 5000);
+  // Same 8px bucket (101/8 = 12.625 -> 13; 198/8 = 24.75 -> 25) hits within 2500ms TTL.
+  assert.equal(getStage3PrewarmVerdict('pageA', 101, 198, 7500), 'vetoed');
+  // Distant bucket or different page misses cleanly.
+  assert.equal(getStage3PrewarmVerdict('pageA', 120, 200, 6000), null);
+  assert.equal(getStage3PrewarmVerdict('pageB', 100, 200, 6000), null);
+  // Expired (> 2500ms) evicts and returns null.
+  assert.equal(getStage3PrewarmVerdict('pageA', 100, 200, 7501), null);
+  // Single-entry replacement overwrites previous point.
+  setStage3PrewarmVerdict('pageA', 100, 200, 'vetoed', 8000);
+  setStage3PrewarmVerdict('pageA', 300, 400, 'valid', 8050);
+  assert.equal(getStage3PrewarmVerdict('pageA', 100, 200, 8100), null);
+  assert.equal(getStage3PrewarmVerdict('pageA', 300, 400, 8100), 'valid');
+
+  // 2. Contextmenu pass-through predicate.
+  assert.equal(shouldAllowContextMenuPassThroughFromVerdict('vetoed', false), true);
+  assert.equal(shouldAllowContextMenuPassThroughFromVerdict('vetoed', true), false);
+  assert.equal(shouldAllowContextMenuPassThroughFromVerdict('valid', false), false);
+  assert.equal(shouldAllowContextMenuPassThroughFromVerdict(null, false), false);
+
+  // 3. Prewarm eligibility gate: strictly 0 activation when magnifierMode !== 'bubble' ('off' / 'loupe').
+  const baseState = {
+    magnifierMode: 'bubble',
+    enabled: true,
+    overlayVisible: false,
+    hasBlockingModal: false,
+    hasOpenPopup: false,
+    freeLoupeActive: false,
+    visualViewportScale: 1,
+    touchCount: 1,
+  };
+  assert.equal(shouldStartStage3Prewarm(baseState), true);
+  assert.equal(shouldStartStage3Prewarm({ ...baseState, magnifierMode: 'off', enabled: false }), false);
+  assert.equal(shouldStartStage3Prewarm({ ...baseState, magnifierMode: 'loupe', enabled: false }), false);
+  assert.equal(shouldStartStage3Prewarm({ ...baseState, magnifierMode: 'loupe', enabled: true }), false);
+  assert.equal(shouldStartStage3Prewarm({ ...baseState, overlayVisible: true }), false);
+  assert.equal(shouldStartStage3Prewarm({ ...baseState, hasBlockingModal: true }), false);
+  assert.equal(shouldStartStage3Prewarm({ ...baseState, hasOpenPopup: true }), false);
+  assert.equal(shouldStartStage3Prewarm({ ...baseState, freeLoupeActive: true }), false);
+  assert.equal(shouldStartStage3Prewarm({ ...baseState, visualViewportScale: 1.25 }), false);
+  assert.equal(shouldStartStage3Prewarm({ ...baseState, touchCount: 2 }), false);
+
+  // 4. End-to-end prewarmStage3VerdictForImage behavior:
+  //    (a) Disabled ('off' / 'loupe') -> 0 Worker spawns, returns null.
+  //    (b) Enabled ('bubble') + Worker Stage-3 veto -> dispatches ONLY 'probeStage3' (0 HD buffer, 0 'renderSticker') and caches 'vetoed'.
+  //    (c) Enabled ('bubble') + Worker Stage-3 valid -> dispatches ONLY 'probeStage3' and caches 'valid'.
+  //    (d) Active AbortController abort cancels in-flight Worker prewarm cleanly without polluting cache with 'vetoed'.
+  //    (e) Pre-aborted AbortSignal returns null immediately with 0 Worker messages.
+  const restoreHardware = installMockHardwareGlobals();
+  const originalDocument = globalThis.document;
+  const originalWorker = globalThis.Worker;
+  const originalWindow = globalThis.window;
+  const originalGetComputedStyle = globalThis.getComputedStyle;
+  let workerSpawnCount = 0;
+  let workerTerminateCount = 0;
+  let workerOutcome = 'rejected';
+  const seenMessageTypes = [];
+  const seenHdBuffers = [];
+  let inFlightDispatchCount = 0;
+
+  globalThis.window = {
+    innerWidth: 640,
+    innerHeight: 800,
+    location: { origin: 'https://reader.example', href: 'https://reader.example/reader/' },
+    getComputedStyle: () => ({ objectFit: 'contain', objectPosition: '50% 50%' }),
+  };
+  globalThis.getComputedStyle = globalThis.window.getComputedStyle;
+  globalThis.document = {
+    createElement() {
+      const c = { width: 0, height: 0 };
+      c.getContext = () => ({
+        fillStyle: '#ffffff',
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: 'high',
+        fillRect() {},
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(Math.max(1, w) * Math.max(1, h) * 4) }),
+      });
+      return c;
+    },
+  };
+  globalThis.Worker = class MockPrewarmWorker {
+    constructor() {
+      workerSpawnCount += 1;
+      this.onmessage = null;
+      this.onerror = null;
+    }
+    postMessage(msg) {
+      if (!msg) return;
+      seenMessageTypes.push(msg.type);
+      seenHdBuffers.push(msg.hdRgbaBuffer);
+      if (msg.type !== 'probeStage3') return;
+      inFlightDispatchCount += 1;
+      if (workerOutcome === 'hang_until_abort') {
+        return;
+      }
+      queueMicrotask(() => {
+        if (!this.onmessage) return;
+        if (workerOutcome === 'rejected') {
+          this.onmessage({ data: { type: 'stage3ProbeResult', id: msg.id, stage3Valid: false, rejected: true } });
+        } else {
+          this.onmessage({
+            data: {
+              type: 'stage3ProbeResult',
+              id: msg.id,
+              stage3Valid: true,
+              tightNaturalRect: { x: 260, y: 340, w: 120, h: 120 },
+              usedNeuralModel: true,
+              stage3EffArea: 14400,
+              stage3Aspect: 1,
+            },
+          });
+        }
+      });
+    }
+    terminate() {
+      workerTerminateCount += 1;
+      this.onmessage = null;
+    }
+  };
+
+  try {
+    clearBubbleDetectionCache();
+    resetBubbleSessionCircuitBreakerForTests();
+    const fakeWasm = {
+      detectBubblesRgba: () => [{ rect: { x: 240, y: 320, w: 160, h: 160 }, kind: 'white', score: 0.72, textDensity: 0 }],
+      detectLocalSeedRgba: () => null,
+      freeArena() {},
+      freeModel() {},
+    };
+    setMainThreadWasmForTests(fakeWasm);
+    const fakeImg = {
+      complete: true,
+      isConnected: true,
+      naturalWidth: 640,
+      naturalHeight: 800,
+      src: 'blob:c6-prewarm-test',
+      currentSrc: 'blob:c6-prewarm-test',
+      dataset: { readerPageSrc: '/pages/c6-prewarm-test' },
+      getAttribute: (n) => (n === 'src' ? 'blob:c6-prewarm-test' : null),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 800 }),
+    };
+
+    // (a) Disabled / loupe mode: ZERO Worker spawns.
+    setBubbleMagnifierEnabled(false);
+    const offVerdict = await prewarmStage3VerdictForImage(fakeImg, 320, 400);
+    assert.equal(offVerdict, null);
+    assert.equal(workerSpawnCount, 0, 'prewarm must spawn 0 Workers when bubble magnifier is disabled / loupe mode');
+
+    // (b) Enabled bubble mode + Worker Stage-3 veto -> dispatches ONLY probeStage3 (zero renderSticker / zero HD buffer) & caches 'vetoed'.
+    setBubbleMagnifierEnabled(true);
+    workerOutcome = 'rejected';
+    const vetoed = await prewarmStage3VerdictForImage(fakeImg, 320, 400);
+    assert.equal(vetoed, 'vetoed');
+    assert.equal(workerSpawnCount, 1);
+    assert.ok(seenMessageTypes.includes('probeStage3'), 'prewarm must dispatch Stage-3-only probeStage3');
+    assert.equal(seenMessageTypes.includes('renderSticker'), false, 'prewarm must NEVER invoke full Stage-4 renderSticker');
+    assert.equal(seenHdBuffers.every((buf) => buf === undefined), true, 'prewarm must NEVER transfer hdRgbaBuffer');
+
+    // (c) Enabled bubble mode + Worker Stage-3 valid -> caches 'valid' at new point without invoking renderSticker.
+    workerOutcome = 'valid';
+    const valid = await prewarmStage3VerdictForImage(fakeImg, 360, 440);
+    assert.equal(valid, 'valid');
+    assert.equal(seenMessageTypes.includes('renderSticker'), false, 'valid prewarm must NEVER invoke full Stage-4 renderSticker');
+    assert.equal(seenHdBuffers.every((buf) => buf === undefined), true, 'valid prewarm must NEVER transfer hdRgbaBuffer');
+
+    // (d) Mid-flight AbortController cancellation aborts the Worker task cleanly and does NOT cache 'vetoed'.
+    clearStage3PrewarmVerdict();
+    workerOutcome = 'hang_until_abort';
+    const dispatchesBeforeAbort = inFlightDispatchCount;
+    const terminatesBeforeAbort = workerTerminateCount;
+    const abortController = new AbortController();
+    const pendingPromise = prewarmStage3VerdictForImage(fakeImg, 280, 360, { signal: abortController.signal });
+    for (let i = 0; i < 20 && inFlightDispatchCount === dispatchesBeforeAbort; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    assert.ok(inFlightDispatchCount > dispatchesBeforeAbort, 'expected in-flight probeStage3 dispatch before abort');
+    abortController.abort();
+    const abortedVerdict = await pendingPromise;
+    assert.equal(abortedVerdict, null, 'aborted prewarm must resolve null');
+    assert.ok(workerTerminateCount > terminatesBeforeAbort, 'aborting in-flight prewarm must cancel/terminate the active Worker task');
+    assert.equal(
+      getStage3PrewarmVerdict('page:/pages/c6-prewarm-test|640x800', 280, 360),
+      null,
+      'aborted prewarm must NOT poison prewarm verdict cache with vetoed',
+    );
+
+    // (e) Pre-aborted AbortSignal short-circuits with 0 new Worker messages.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const msgCountBeforePreAbort = seenMessageTypes.length;
+    const preAbortedRes = await prewarmStage3VerdictForImage(fakeImg, 320, 400, { signal: preAborted.signal });
+    assert.equal(preAbortedRes, null);
+    assert.equal(seenMessageTypes.length, msgCountBeforePreAbort, 'pre-aborted signal must dispatch 0 Worker messages');
+  } finally {
+    setBubbleMagnifierEnabled(false);
+    clearBubbleDetectionCache();
+    setMainThreadWasmForTests(null);
+    resetBubbleSessionCircuitBreakerForTests();
+    globalThis.document = originalDocument;
+    globalThis.Worker = originalWorker;
+    globalThis.window = originalWindow;
+    globalThis.getComputedStyle = originalGetComputedStyle;
+    restoreHardware();
+  }
+
+  // 5. Direct NaturalBubbleStickerEngine stage3Only=true proof against REAL bubble_core.wasm:
+  //    executes real Stage-3 extractTightBoundsV4 + text-ink validity with NO hdRgba and ZERO Stage-4 HD Guided Filter calls.
+  {
+    const realWasm = await getWasmWithModel();
+    const modelSize = realWasm.modelInputSize();
+    const rgba = new Uint8ClampedArray(modelSize * modelSize * 4);
+    const synthSticker = new Float32Array(modelSize * modelSize);
+    const synthRim = new Float32Array(modelSize * modelSize);
+    const synthNeck = new Float32Array(modelSize * modelSize);
+    const cx = modelSize * 0.5;
+    const cy = modelSize * 0.5;
+    const rx = modelSize * 0.30;
+    const ry = modelSize * 0.25;
+    for (let y = 0; y < modelSize; y += 1) {
+      for (let x = 0; x < modelSize; x += 1) {
+        const d = Math.hypot((x - cx) / rx, (y - cy) / ry);
+        const idx = y * modelSize + x;
+        const p = idx * 4;
+        let v = 90;
+        if (d <= 0.96) {
+          v = 250;
+          synthSticker[idx] = 0.95;
+          // Draw crisp dark vertical manga kanji columns inside the white speech bubble.
+          const inCol = Math.abs(x - (cx - 24)) < 5 || Math.abs(x - (cx + 24)) < 5 || Math.abs(x - cx) < 5;
+          if (d < 0.62 && inCol && ((y % 12) < 7)) {
+            v = 18;
+          }
+        } else if (d <= 1.04) {
+          v = 16;
+          synthRim[idx] = 0.85;
+        }
+        rgba[p] = rgba[p + 1] = rgba[p + 2] = v;
+        rgba[p + 3] = 255;
+      }
+    }
+    let stage3ExtractCalls = 0;
+    let stage4GuidedCalls = 0;
+    const stage3SpyWasm = new Proxy(realWasm, {
+      get(target, prop) {
+        if (prop === 'forwardV4') {
+          return () => ({
+            sticker: synthSticker,
+            ownRim: synthRim,
+            neckWall: synthNeck,
+            size: modelSize,
+            inChannels: 5,
+            outChannels: 3,
+          });
+        }
+        if (prop === 'extractTightBoundsV4' || prop === 'extractTightBubbleBoundsClipped') {
+          return (...args) => {
+            stage3ExtractCalls += 1;
+            return target[prop](...args);
+          };
+        }
+        if (prop === 'applyGuidedStickerCutoutDualClipped') {
+          return () => {
+            stage4GuidedCalls += 1;
+            throw new Error('Stage-4 HD Guided Filter must NEVER execute during stage3Only prewarm');
+          };
+        }
+        const val = target[prop];
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+    const roi = computeNaturalStickerRoi(
+      { x: 180, y: 240, w: 240, h: 200 },
+      640,
+      800,
+      { x: 300, y: 340 },
+      1.48,
+      modelSize,
+    );
+    const stage3Out = renderNaturalBubbleSticker(
+      {
+        roi,
+        modelRgba: rgba,
+        stage3Only: true,
+        allowManualFallback: false,
+      },
+      stage3SpyWasm,
+    );
+    assert.ok(stage3Out && stage3Out.tightNaturalRect.w > 0 && stage3Out.tightNaturalRect.h > 0, 'stage3Only must return valid Stage-3 bounds');
+    assert.equal(stage3ExtractCalls, 1, 'stage3Only must execute real WASM Stage-3 extraction');
+    assert.equal(stage3Out.rgbaBuffer.byteLength, 0, 'stage3Only must allocate 0 HD sticker cutout pixels');
+    assert.equal(stage4GuidedCalls, 0, 'stage3Only must execute 0 Stage-4 HD Guided Filter calls');
+  }
+
+  // 6. ReaderBubbleMagnifier source wiring for C6 180ms prewarm, per-cycle AbortController cancel, & contextmenu pass-through.
+  assert.match(magnifierSrc, /STAGE3_PREWARM_DELAY_MS/);
+  assert.match(magnifierSrc, /STAGE3_PREWARM_MOVE_TOLERANCE_PX/);
+  assert.match(magnifierSrc, /prewarmAbortController\s*:\s*AbortController\s*\|\s*null/);
+  assert.match(magnifierSrc, /prewarmAbortController\.abort\(\)/);
+  assert.match(magnifierSrc, /prewarmStage3VerdictForImage\s*\([\s\S]*?signal:\s*controller\.signal/);
+  assert.match(magnifierSrc, /shouldAllowContextMenuPassThroughFromVerdict\s*\(/);
+  assert.match(magnifierSrc, /event\.touches\.length\s*>\s*1/);
+  assert.match(magnifierSrc, /addEventListener\(\s*'scroll'\s*,\s*handlePrewarmScroll/);
+});
+
 

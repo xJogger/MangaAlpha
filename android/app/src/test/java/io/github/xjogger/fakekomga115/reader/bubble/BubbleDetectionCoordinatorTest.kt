@@ -2040,16 +2040,39 @@ class BubbleDetectionCoordinatorTest {
         )
         assertEquals(0.45f * oversizedBubble.centerX + 0.55f * tapX, expectedPass1Roi.centerX(), 1e-2f)
         assertEquals(0.45f * oversizedBubble.centerY + 0.55f * tapY, expectedPass1Roi.centerY(), 1e-2f)
+        // Wave A2: coordinator clamps bloated Stage-1 box via sanitizeStage1CandidateForTapRoi
+        // around (tapX, tapY) before framing Pass-1 ROI and dual-wall R6 expansion.
+        val sanity = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = RectF(oversizedBubble.x, oversizedBubble.y, oversizedBubble.x + oversizedBubble.width, oversizedBubble.y + oversizedBubble.height),
+            pageWidth = 1000,
+            pageHeight = 1500,
+            tapX = tapX,
+            tapY = tapY,
+        )
+        assertTrue(sanity.isBloated && sanity.lockSeedToExactTap)
+        val sanitizedBubble = oversizedBubble.copy(
+            x = sanity.effectiveRect.left,
+            y = sanity.effectiveRect.top,
+            width = sanity.effectiveRect.width(),
+            height = sanity.effectiveRect.height(),
+        )
+        val expectedSanitizedPass1Roi = BubbleGeometry.computeAdaptiveStickerRoi(
+            bubble = sanitizedBubble,
+            effectiveW = 1000,
+            effectiveH = 1500,
+            tapX = tapX,
+            tapY = tapY,
+        )
         val expectedPass2Roi = BubbleGeometry.computeExpandedRoiOnWallHit(
-            roiEffective = expectedPass1Roi,
+            roiEffective = expectedSanitizedPass1Roi,
             minX = 3,
             minY = 78,
             maxX = 252,
             maxY = 178,
             effectiveW = 1000,
             effectiveH = 1500,
-            bubbleCenterX = oversizedBubble.centerX,
-            bubbleCenterY = oversizedBubble.centerY,
+            bubbleCenterX = sanitizedBubble.centerX,
+            bubbleCenterY = sanitizedBubble.centerY,
         )!!
 
         BubbleDetectorNative.predictMaskOverrideForTest = { _, tx256, ty256, _, allowModel, _ ->
@@ -2080,13 +2103,13 @@ class BubbleDetectionCoordinatorTest {
             assertNotNull(maskData)
             assertEquals("Dual-wall hit must trigger strictly 1 retry (2 calls total)", 2, seenTaps256.size)
 
-            // Pass-1 tapX256/tapY256 must map the raw tap (NOT 0.70*tap + 0.30*center) inside the 0.45c + 0.55tap ROI.
-            val expTap1X = ((tapX - expectedPass1Roi.left) * 256f / expectedPass1Roi.width()).coerceIn(0f, 255f)
-            val expTap1Y = ((tapY - expectedPass1Roi.top) * 256f / expectedPass1Roi.height()).coerceIn(0f, 255f)
+            // Pass-1 tapX256/tapY256 must map the raw tap (lockSeedToExactTap) inside the sanitized local ROI.
+            val expTap1X = ((tapX - expectedSanitizedPass1Roi.left) * 256f / expectedSanitizedPass1Roi.width()).coerceIn(0f, 255f)
+            val expTap1Y = ((tapY - expectedSanitizedPass1Roi.top) * 256f / expectedSanitizedPass1Roi.height()).coerceIn(0f, 255f)
             assertEquals(expTap1X, seenTaps256[0].first, 1e-2f)
             assertEquals(expTap1Y, seenTaps256[0].second, 1e-2f)
 
-            // Final ROI must match exact 1.52x dual-wall expansion + 40% center pull toward bubble.centerX!
+            // Final ROI must match exact 1.52x dual-wall expansion + 40% center pull toward sanitizedBubble.centerX!
             assertEquals(expectedPass2Roi.width(), maskData!!.roiEffective.width(), 1e-2f)
             assertEquals(expectedPass2Roi.centerX(), maskData.roiEffective.centerX(), 1e-2f)
             assertEquals(expectedPass2Roi.centerY(), maskData.roiEffective.centerY(), 1e-2f)
@@ -2147,10 +2170,17 @@ class BubbleDetectionCoordinatorTest {
                 1e-2f,
             )
 
-            // Case 2: Giant bubble interior tap -> raw tap preserved & ROI center exact 0.45 * center + 0.55 * tap.
+            // Case 2: Bloated/giant bubble interior tap -> raw tap locked & ROI clamped to tap-local effectiveRect.
             val giantBubble = BubbleCandidate(120f, 350f, 760f, 300f, 0.92f, BubbleKind.NORMAL_LIGHT)
             val giantTapX = 220f
             val giantTapY = 440f
+            val giantSanity = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+                rect = RectF(120f, 350f, 880f, 650f),
+                pageWidth = 1000,
+                pageHeight = 1500,
+                tapX = giantTapX,
+                tapY = giantTapY,
+            )
             seenTaps256.clear()
             val giantMask = coordinator.predictNaturalStickerMask(
                 makeHit(giantTapX, giantTapY, display),
@@ -2159,8 +2189,8 @@ class BubbleDetectionCoordinatorTest {
             )
             assertNotNull(giantMask)
             assertEquals(1, seenTaps256.size)
-            assertEquals(0.45f * giantBubble.centerX + 0.55f * giantTapX, giantMask!!.roiEffective.centerX(), 1e-2f)
-            assertEquals(0.45f * giantBubble.centerY + 0.55f * giantTapY, giantMask.roiEffective.centerY(), 1e-2f)
+            assertEquals(giantSanity.effectiveRect.centerX(), giantMask!!.roiEffective.centerX(), 1e-2f)
+            assertEquals(giantSanity.effectiveRect.centerY(), giantMask.roiEffective.centerY(), 1e-2f)
             assertEquals(
                 ((giantTapX - giantMask.roiEffective.left) * 256f / giantMask.roiEffective.width()).coerceIn(0f, 255f),
                 seenTaps256[0].first,
@@ -2719,10 +2749,10 @@ class BubbleDetectionCoordinatorTest {
                 1e-2f,
             )
 
-            // Scenario 2 (Half-panel swallow breaker): Hop 1 keeps area ratio <= 2.35x (1.75x) but
-            // tight bounds exceed 62% effW AND 42% effH (739px > 620px && 657px > 630px)
-            // -> MUST trip breaker and roll back cleanly to Hop 0!
-            val largeBubble = BubbleCandidate(150f, 250f, 500f, 400f, 0.9f, BubbleKind.NORMAL_LIGHT)
+            // Scenario 2 (Half-panel swallow breaker): Non-bloated large bubble (418x500: w<=0.42W, h<=0.36H,
+            // area=0.139<=0.14) expands 1.42x on Hop 1 so tight bounds exceed 62% effW AND 42% effH
+            // (739px > 620px && 657px > 630px) while area ratio stays <= 2.35x -> MUST roll back cleanly to Hop 0!
+            val largeBubble = BubbleCandidate(190f, 200f, 418f, 500f, 0.9f, BubbleKind.NORMAL_LIGHT)
             val largeHit = makeHit(400f, 450f, display)
             val largePass1Roi = BubbleGeometry.computeAdaptiveStickerRoi(
                 largeBubble, 1000, 1500, tapX = 400f, tapY = 450f,
@@ -3113,14 +3143,37 @@ class BubbleDetectionCoordinatorTest {
             assertEquals(192f, seenTapX[1], 1.5f)
             assertEquals(192f, seenTapY[1], 1.5f)
 
-            // Case 2: Initial oversized CV box swallows half a panel (>62% W && >42% H) ->
-            //         retries ONCE at tap-centered 384px ROI and returns clean tight bubble (never swallowed panel!).
+            // Case 2: On compact 500x700 page where sanitized Pass-1 ROI (240*1.48=355.2px) still exceeds
+            // 62% W && 42% H, half-panel swallow retries ONCE at tap-centered 384px ROI (225px) and returns tight bubble!
+            val compactHit = BubbleTapHit(
+                book = testBook,
+                page = ReaderPage(1, PageSize(500, 700)),
+                slotKey = BubblePageSlotKey(
+                    bookId = testBook.id,
+                    pageNumber = 1,
+                    half = PageHalf.FULL,
+                    cropBorders = false,
+                    rotation = 0,
+                    effectiveW = 500,
+                    effectiveH = 700,
+                ),
+                effectiveX = 250f,
+                effectiveY = 350f,
+                contentRectPx = RectF(0f, 0f, 500f, 700f),
+                viewportWidthPx = 540,
+                viewportHeightPx = 960,
+                density = 2f,
+                safeInsetsPx = Rect(0, 32, 0, 24),
+                currentZoomRatio = 1f,
+                displayBitmap = display,
+            )
+            val compactOversized = BubbleCandidate(20f, 40f, 410f, 450f, 0.75f, BubbleKind.NORMAL_LIGHT)
             callCount.set(0)
             BubbleDetectorNative.predictMaskWithValidBoundsOverrideForTest =
                 { _, _, _, _, _, _, _, _, _, _ ->
                     val n = callCount.incrementAndGet()
                     if (n == 1) {
-                        // On 740px giantCap ROI: 340/384 * 740 = 655px > 620px AND > 630px -> half-panel swallow!
+                        // On 355.2px Pass-1 ROI: 340/384 * 355.2 = 314.5px > 310px (62%*500) && > 294px (42%*700).
                         BubbleMaskPrediction(
                             mask256 = mask384.copyOf(),
                             minX = 20,
@@ -3146,10 +3199,10 @@ class BubbleDetectionCoordinatorTest {
                         )
                     }
                 }
-            val rescued2 = coordinator.predictNaturalStickerMask(hit, oversizedPanelBox, BubbleDetectorNative.activeEpoch)
+            val rescued2 = coordinator.predictNaturalStickerMask(compactHit, compactOversized, BubbleDetectorNative.activeEpoch)
             assertNotNull("Oversized half-panel swallow must recover via tap-centered 384px neural fallback", rescued2)
             assertEquals(2, callCount.get())
-            assertTrue("Recovered tight box must be compact, got w=${rescued2!!.tightEffective.width()}", rescued2.tightEffective.width() < 200f)
+            assertTrue("Recovered tight box must be compact, got w=${rescued2!!.tightEffective.width()}", rescued2.tightEffective.width() < 120f)
 
             // Case 3: Half-panel swallow whose neural fallback also returns null -> must return null!
             callCount.set(0)
@@ -3171,9 +3224,193 @@ class BubbleDetectionCoordinatorTest {
                         null
                     }
                 }
-            val rejected3 = coordinator.predictNaturalStickerMask(hit, oversizedPanelBox, BubbleDetectorNative.activeEpoch)
+            val rejected3 = coordinator.predictNaturalStickerMask(compactHit, compactOversized, BubbleDetectorNative.activeEpoch)
             assertNull("Must reject completely when both oversized panel swallow and tap-centered neural rescue fail", rejected3)
             assertEquals(2, callCount.get())
+        } finally {
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun waveA2SanitizeStage1CandidateForTapRoiMatchesWebThresholdsAndUnifiesTapFraming(): Unit = runBlocking {
+        // 1. Normal box untouched (lockSeedToExactTap == false).
+        val normalRect = RectF(200f, 300f, 400f, 460f)
+        val normalRes = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = normalRect,
+            pageWidth = 1000,
+            pageHeight = 1400,
+            tapX = 250f,
+            tapY = 350f,
+        )
+        assertFalse(normalRes.isBloated)
+        assertFalse(normalRes.lockSeedToExactTap)
+        assertEquals(normalRect, normalRes.effectiveRect)
+
+        // Exact boundary (w = 0.42*1000 = 420, h = 460 <= 504, area = 0.138 <= 0.14) untouched.
+        val boundaryRes = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = RectF(200f, 200f, 620f, 660f),
+            pageWidth = 1000,
+            pageHeight = 1400,
+            tapX = 300f,
+            tapY = 300f,
+        )
+        assertFalse(boundaryRes.isBloated)
+        assertFalse(boundaryRes.lockSeedToExactTap)
+
+        // 2. Bloated width (> 0.42 * pageWidth) -> localSide = 280 clamped around tap.
+        val wideRes = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = RectF(100f, 300f, 530f, 500f),
+            pageWidth = 1000,
+            pageHeight = 1400,
+            tapX = 260f,
+            tapY = 400f,
+        )
+        assertTrue(wideRes.isBloated)
+        assertTrue(wideRes.lockSeedToExactTap)
+        assertEquals(RectF(120f, 300f, 400f, 500f), wideRes.effectiveRect)
+
+        // 3. Bloated height (> 0.36 * pageHeight).
+        val tallRes = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = RectF(200f, 100f, 400f, 620f),
+            pageWidth = 1000,
+            pageHeight = 1400,
+            tapX = 300f,
+            tapY = 350f,
+        )
+        assertTrue(tallRes.isBloated)
+        assertTrue(tallRes.lockSeedToExactTap)
+        assertEquals(RectF(200f, 210f, 400f, 490f), tallRes.effectiveRect)
+
+        // 4. Bloated area (> 0.14) while w <= 0.42*W && h <= 0.36*H.
+        val areaRes = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = RectF(200f, 200f, 610f, 690f),
+            pageWidth = 1000,
+            pageHeight = 1400,
+            tapX = 380f,
+            tapY = 420f,
+        )
+        assertTrue(areaRes.isBloated)
+        assertTrue(areaRes.lockSeedToExactTap)
+        assertEquals(RectF(240f, 280f, 520f, 560f), areaRes.effectiveRect)
+
+        // 5. Low strokeFillRatio bloated box (areaRatio > 0.055 && strokeFillRatio < 0.14).
+        val sparseRect = RectF(200f, 200f, 500f, 500f)
+        val sparseBloated = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = sparseRect,
+            pageWidth = 1000,
+            pageHeight = 1400,
+            tapX = 350f,
+            tapY = 350f,
+            strokeFillRatio = 0.09f,
+        )
+        assertTrue(sparseBloated.isBloated)
+        assertTrue(sparseBloated.lockSeedToExactTap)
+        assertEquals(RectF(210f, 210f, 490f, 490f), sparseBloated.effectiveRect)
+
+        val sparseHealthy = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = sparseRect,
+            pageWidth = 1000,
+            pageHeight = 1400,
+            tapX = 350f,
+            tapY = 350f,
+            strokeFillRatio = 0.14f,
+        )
+        assertFalse(sparseHealthy.isBloated)
+
+        // 6. Edge clamping near page corner, 64x64 minimum, and localSide 240..520 bounds.
+        val cornerRes = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = RectF(0f, 0f, 600f, 700f),
+            pageWidth = 1000,
+            pageHeight = 1400,
+            tapX = 10f,
+            tapY = 12f,
+        )
+        assertTrue(cornerRes.isBloated)
+        assertEquals(RectF(0f, 0f, 150f, 152f), cornerRes.effectiveRect)
+
+        val thinStripRes = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = RectF(10f, 100f, 42f, 700f),
+            pageWidth = 1000,
+            pageHeight = 1400,
+            tapX = 22f,
+            tapY = 300f,
+        )
+        assertTrue(thinStripRes.isBloated)
+        assertTrue(thinStripRes.effectiveRect.width() >= 64f)
+        assertTrue(thinStripRes.effectiveRect.left >= 0f && thinStripRes.effectiveRect.right <= 1000f)
+
+        val bigPageRes = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = RectF(100f, 100f, 1500f, 1500f),
+            pageWidth = 2400,
+            pageHeight = 3200,
+            tapX = 800f,
+            tapY = 800f,
+        )
+        assertEquals(520f, bigPageRes.effectiveRect.width(), 1e-3f)
+        assertEquals(520f, bigPageRes.effectiveRect.height(), 1e-3f)
+
+        val smallPageRes = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = RectF(20f, 20f, 420f, 420f),
+            pageWidth = 600,
+            pageHeight = 800,
+            tapX = 220f,
+            tapY = 220f,
+        )
+        assertEquals(240f, smallPageRes.effectiveRect.width(), 1e-3f)
+        assertEquals(240f, smallPageRes.effectiveRect.height(), 1e-3f)
+
+        // 7. Coordinator end-to-end: bloated Stage-1 box locks seed to exact tap (0.30 center pull disabled),
+        //    and stale tap outside bubble+margin preserves bubble center (Rev441-P1-3).
+        val display = makeDisplayBitmap(Color.WHITE)
+        val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
+        val seenTaps = mutableListOf<Pair<Float, Float>>()
+        BubbleDetectorNative.predictMaskOverrideForTest = { _, tx, ty, _, allowModel, _ ->
+            seenTaps.add(tx to ty)
+            BubbleMaskPrediction(
+                mask256 = fakeMask.copyOf(),
+                minX = 48,
+                minY = 48,
+                maxX = 208,
+                maxY = 208,
+                area = 160 * 160,
+                usedMicroUNet = allowModel,
+            )
+        }
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val bloatedCandidate = BubbleCandidate(100f, 100f, 460f, 520f, 0.85f, BubbleKind.NORMAL_LIGHT)
+            val tapX = 180f
+            val tapY = 220f
+            val resTap = coordinator.predictNaturalStickerMask(
+                makeHit(tapX, tapY, display),
+                bloatedCandidate,
+                BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(resTap)
+            assertEquals(260f * 1.48f, resTap!!.roiEffective.width(), 1e-2f)
+            val mappedTapX = ((tapX - resTap.roiEffective.left) * 256f / resTap.roiEffective.width()).coerceIn(0f, 255f)
+            val mappedTapY = ((tapY - resTap.roiEffective.top) * 256f / resTap.roiEffective.height()).coerceIn(0f, 255f)
+            assertEquals(mappedTapX, seenTaps[0].first, 1e-2f)
+            assertEquals(mappedTapY, seenTaps[0].second, 1e-2f)
+
+            // Stale tap far outside bubble+margin must NOT clamp ROI toward stale tap.
+            seenTaps.clear()
+            val resStale = coordinator.predictNaturalStickerMask(
+                makeHit(960f, 1450f, display),
+                bloatedCandidate,
+                BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(resStale)
+            assertEquals(bloatedCandidate.centerX, resStale!!.roiEffective.centerX(), 1e-2f)
+            assertEquals(bloatedCandidate.centerY, resStale.roiEffective.centerY(), 1e-2f)
+            assertEquals(128f, seenTaps[0].first, 1e-2f)
+            assertEquals(128f, seenTaps[0].second, 1e-2f)
         } finally {
             display.releaseOwner()
         }

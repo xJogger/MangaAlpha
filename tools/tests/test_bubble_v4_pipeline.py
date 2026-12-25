@@ -176,14 +176,14 @@ class TestArch4BinaryAndMathContract(unittest.TestCase):
             {"input_size": 240},
             {"input_size": 272},
             {"input_size": 512},
-            # Main channels must be multiples of 4 in [8, 512]
+            # Main channels must be multiples of 4 in [8, 768]
             {"c0": 4},
             {"c0": 10},
             {"c0": 18},
-            {"c0": 516},
+            {"c0": 772},
             {"c1": 6},
             {"c2": 14},
-            {"c3": 520},
+            {"c3": 776},
             {"cb": 1024},
             # cr must be a multiple of 4 in [8, 128]
             {"cr": 4},
@@ -231,7 +231,7 @@ class TestArch4BinaryAndMathContract(unittest.TestCase):
                     v4.Arch4Spec(**bad_kw)
 
         # parse_channels_csv_v4 negative cases
-        for bad_csv in ("4,32,64,128,320", "10,32,64,128,320", "20,32,64,128,516", "20,32,64,128"):
+        for bad_csv in ("4,32,64,128,320", "10,32,64,128,320", "20,32,64,128,772", "20,32,64,128"):
             with self.subTest(bad_csv=bad_csv):
                 with self.assertRaises(ValueError):
                     v4.parse_channels_csv_v4(bad_csv)
@@ -941,6 +941,181 @@ class TestCavHintPanelWideLeakCircuitBreaker(unittest.TestCase):
                 self.assertEqual(cav_rk[far_idx], 0, f"S={S}: distant corridor must have cav_hint == 0 on R8-a tap")
                 max_diff_rk = max(abs(a - b) for a, b in zip(py_rk, cpp_rk))
                 self.assertLess(max_diff_rk, 1e-6, f"S={S} corridor R8-a C++/Py ch3 drift {max_diff_rk}")
+
+
+def _make_color_circle_rgba(
+    S: int,
+    bg_rgb: Tuple[int, int, int],
+    fg_rgb: Tuple[int, int, int],
+    cx: int,
+    cy: int,
+    radius: int,
+) -> bytearray:
+    buf = bytearray(S * S * 4)
+    br, bg, bb = bg_rgb
+    fr, fg, fb = fg_rgb
+    r2 = radius * radius
+    for y in range(S):
+        dy = y - cy
+        dy2 = dy * dy
+        row = y * S * 4
+        for x in range(S):
+            dx = x - cx
+            p = row + x * 4
+            if dx * dx + dy2 <= r2:
+                buf[p] = fr
+                buf[p + 1] = fg
+                buf[p + 2] = fb
+            else:
+                buf[p] = br
+                buf[p + 1] = bg
+                buf[p + 2] = bb
+            buf[p + 3] = 255
+    return buf
+
+
+class TestColorPageChromaBarrierParity(unittest.TestCase):
+    def test_train_v4_wires_color_chroma_barrier_cpp_and_python_fallback(self) -> None:
+        src_path = TOOLS_DIR / "train_bubble_v4.py"
+        src = src_path.read_text(encoding="utf-8")
+        self.assertIn("def _load_bubble_core_v4_cpp_lib(", src)
+        self.assertIn("bubbleBuildMicroUNetInputRgbaV4", src)
+        self.assertIn("def build_v4_input_5ch_rgba_py(", src)
+        self.assertIn("def build_v4_input_5ch_rgba_cpp(", src)
+        # Ensure build_v4_input_5ch calls bubbleBuildMicroUNetInputRgbaV4 and falls back to build_v4_input_5ch_rgba_py
+        m = re.search(r"def build_v4_input_5ch\([\s\S]+?\n    def build_analytic_golden_input_v4\(", src)
+        self.assertIsNotNone(m, "build_v4_input_5ch definition not found")
+        body = m.group(0)
+        self.assertIn("bubbleBuildMicroUNetInputRgbaV4", body)
+        self.assertIn("ma_build_v4_input_rgb", body)
+        self.assertIn("build_v4_input_5ch_rgba_py", body)
+        self.assertNotIn("v3.compute_hybrid_cavity_tap_map", body)
+
+    def test_bw_0_lsb_and_color_page_5ch_cpp_vs_python_parity(self) -> None:
+        S = 256
+        plane_n = S * S
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ref_lib = _compile_bubble_core_shared_lib(td_path)
+
+            def run_ref_cpp(rgba: bytes, tx: float, ty: float, invert_luma: int = 0) -> List[float]:
+                c_rgba = (ctypes.c_uint8 * len(rgba)).from_buffer_copy(rgba)
+                c_out = (ctypes.c_float * (5 * plane_n))()
+                rc = ref_lib.bubbleBuildMicroUNetInputRgbaV4(
+                    c_rgba, S * 4, S, 5, ctypes.c_float(tx), ctypes.c_float(ty), invert_luma, c_out
+                )
+                self.assertEqual(rc, 0, f"bubbleBuildMicroUNetInputRgbaV4 failed: rc={rc}")
+                return list(c_out)
+
+            # 1. B&W page (P95(cMag) == 0 < 28, invert_luma=0 and 1):
+            #    all 5 channels match real C++17 (< 1e-6), AND ch4 is 0-LSB identical to luma-only ch4!
+            bw_rgba = _make_rgba_buf(S, 210)
+            _fill_ellipse_rgba(bw_rgba, S, 128, 128, 60, 52, 12)
+            _fill_ellipse_rgba(bw_rgba, S, 128, 128, 56, 48, 250)
+            bw_bytes = bytes(bw_rgba)
+            for inv in (0, 1):
+                ref_5ch = run_ref_cpp(bw_bytes, 128.0, 128.0, invert_luma=inv)
+                repo_cpp = v4.build_v4_input_5ch_rgba_cpp(
+                    bw_bytes, S, 128.0, 128.0, in_channels=5, invert_luma=inv, prefer_repo_core=True, cache_dir=td_path
+                )
+                inline_cpp = v4.build_v4_input_5ch_rgba_cpp(
+                    bw_bytes, S, 128.0, 128.0, in_channels=5, invert_luma=inv, prefer_repo_core=False, cache_dir=td_path
+                )
+                py_5ch = v4.build_v4_input_5ch_rgba_py(bw_bytes, S, 128.0, 128.0, in_channels=5, invert_luma=inv)
+                self.assertIsNotNone(repo_cpp)
+                self.assertIsNotNone(inline_cpp)
+                assert repo_cpp is not None and inline_cpp is not None
+                self.assertEqual(max(abs(a - b) for a, b in zip(ref_5ch, repo_cpp)), 0.0)
+                self.assertLess(max(abs(a - b) for a, b in zip(ref_5ch, inline_cpp)), 1e-6)
+                self.assertLess(max(abs(a - b) for a, b in zip(ref_5ch, py_5ch)), 1e-6)
+                # Verify 0-LSB unchanged vs luma-only geodesic ch4
+                luma_bw = bytes(
+                    (255 - bw_bytes[i * 4]) if inv else bw_bytes[i * 4]
+                    for i in range(plane_n)
+                )
+                luma_only_ch4 = v4.compute_corner_safe_geodesic_ch4_luma_cpp(
+                    luma_bw, S, 128.0, 128.0, cache_dir=td_path
+                )
+                self.assertIsNotNone(luma_only_ch4)
+                assert luma_only_ch4 is not None
+                self.assertEqual(
+                    ref_5ch[4 * plane_n : 5 * plane_n],
+                    luma_only_ch4,
+                    f"B&W inv={inv} ch4 must be 0-LSB identical to luma-only geodesic",
+                )
+
+            # 2. Isoluminant pastel color page (P95(cMag) >= 28):
+            #    Pink (255,224,236) bubble (r=64) on sage (218,240,228) bg (BT.709 luma ~234 vs ~235, zero dark outline!).
+            iso_bytes = bytes(_make_color_circle_rgba(S, (218, 240, 228), (255, 224, 236), 128, 128, 64))
+            ref_iso = run_ref_cpp(iso_bytes, 128.0, 128.0, invert_luma=0)
+            repo_iso = v4.build_v4_input_5ch_rgba_cpp(
+                iso_bytes, S, 128.0, 128.0, in_channels=5, prefer_repo_core=True, cache_dir=td_path
+            )
+            inline_iso = v4.build_v4_input_5ch_rgba_cpp(
+                iso_bytes, S, 128.0, 128.0, in_channels=5, prefer_repo_core=False, cache_dir=td_path
+            )
+            py_iso = v4.build_v4_input_5ch_rgba_py(iso_bytes, S, 128.0, 128.0, in_channels=5, invert_luma=0)
+            self.assertIsNotNone(repo_iso)
+            self.assertIsNotNone(inline_iso)
+            assert repo_iso is not None and inline_iso is not None
+            self.assertEqual(max(abs(a - b) for a, b in zip(ref_iso, repo_iso)), 0.0)
+            for ch in range(5):
+                sl = slice(ch * plane_n, (ch + 1) * plane_n)
+                d_inline = max(abs(a - b) for a, b in zip(ref_iso[sl], inline_iso[sl]))
+                d_py = max(abs(a - b) for a, b in zip(ref_iso[sl], py_iso[sl]))
+                self.assertLess(d_inline, 1e-6, f"Isoluminant color ch{ch} inline C++ drift {d_inline}")
+                self.assertLess(d_py, 1e-6, f"Isoluminant color ch{ch} pure-Python drift {d_py}")
+
+            # Verify chroma barrier actually activates on isoluminant color page (matches host_bubble_detector_test.cpp):
+            # ch3 boosts inside pink bubble vs outside, and ch4 drops sharply across the r=64 border vs luma-only geodesic!
+            in_idx = 128 * S + 158
+            just_in_idx = 128 * S + 184
+            just_out_idx = 128 * S + 200
+            out_idx = 128 * S + 220
+            ch3_in = py_iso[3 * plane_n + in_idx]
+            ch3_out = py_iso[3 * plane_n + out_idx]
+            self.assertGreater(ch3_in - ch3_out, 0.35, f"Expected color ch3 cavity boost inside pink bubble ({ch3_in} vs {ch3_out})")
+            iso_rgb = bytes(iso_bytes[i * 4 + c] for i in range(plane_n) for c in range(3))
+            iso_luma = v4.rgb_bytes_to_bt709_luma_bytes(iso_rgb, S)
+            iso_luma_ch4 = v4.compute_corner_safe_geodesic_ch4_luma_cpp(iso_luma, S, 128.0, 128.0, cache_dir=td_path)
+            assert iso_luma_ch4 is not None
+            luma_drop = iso_luma_ch4[just_in_idx] - iso_luma_ch4[just_out_idx]
+            chroma_drop = py_iso[4 * plane_n + just_in_idx] - py_iso[4 * plane_n + just_out_idx]
+            self.assertGreater(
+                chroma_drop,
+                luma_drop * 2.0,
+                f"Expected sharp chromaWall geodesic drop across r=64 border (chroma={chroma_drop:.3f} vs luma={luma_drop:.3f})",
+            )
+            self.assertGreater(
+                iso_luma_ch4[just_out_idx] - py_iso[4 * plane_n + just_out_idx],
+                0.12,
+                f"Expected chromaWall geodesic drop outside border (luma={iso_luma_ch4[just_out_idx]:.3f}, color={py_iso[4 * plane_n + just_out_idx]:.3f})",
+            )
+
+            # 3. Darker colored bubble (luma=185 < 192) on teal bg, both invert_luma=0 and 1
+            dark_color = bytes(_make_color_circle_rgba(S, (120, 185, 210), (240, 175, 120), 128, 128, 50))
+            for inv in (0, 1):
+                ref_dc = run_ref_cpp(dark_color, 128.0, 128.0, invert_luma=inv)
+                inline_dc = v4.build_v4_input_5ch_rgba_cpp(
+                    dark_color, S, 128.0, 128.0, in_channels=5, invert_luma=inv, prefer_repo_core=False, cache_dir=td_path
+                )
+                py_dc = v4.build_v4_input_5ch_rgba_py(dark_color, S, 128.0, 128.0, in_channels=5, invert_luma=inv)
+                assert inline_dc is not None
+                self.assertLess(max(abs(a - b) for a, b in zip(ref_dc, inline_dc)), 1e-6)
+                self.assertLess(max(abs(a - b) for a, b in zip(ref_dc, py_dc)), 1e-6)
+
+            # 4. White bubble on bright colorful cyan background (!usedColorSimilarity branch: chromaWall still masks white[] & ch4)
+            white_on_cyan = bytes(_make_color_circle_rgba(S, (80, 245, 245), (252, 252, 252), 128, 128, 50))
+            ref_wc = run_ref_cpp(white_on_cyan, 128.0, 128.0, invert_luma=0)
+            inline_wc = v4.build_v4_input_5ch_rgba_cpp(
+                white_on_cyan, S, 128.0, 128.0, in_channels=5, prefer_repo_core=False, cache_dir=td_path
+            )
+            py_wc = v4.build_v4_input_5ch_rgba_py(white_on_cyan, S, 128.0, 128.0, in_channels=5, invert_luma=0)
+            assert inline_wc is not None
+            self.assertLess(max(abs(a - b) for a, b in zip(ref_wc, inline_wc)), 1e-6)
+            self.assertLess(max(abs(a - b) for a, b in zip(ref_wc, py_wc)), 1e-6)
+            # Inside white bubble gets cavity boost; bright cyan background outside does NOT leak cav_hint!
+            self.assertGreater(py_wc[3 * plane_n + (128 * S + 145)] - py_wc[3 * plane_n + (128 * S + 210)], 0.35)
 
 
 class TestTinyMHSAAndThreeGateAndGoldIsolation(unittest.TestCase):
