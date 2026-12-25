@@ -15,7 +15,24 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cryptwrap"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/gdrive"
+	"github.com/xJogger/fake-komga-115/internal/localfs"
 )
+
+func hasIgnoredSystemPathSegment(relPath string) bool {
+	cleaned := strings.Trim(strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/"), "/")
+	if cleaned == "" || cleaned == "." {
+		return false
+	}
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if localfs.IsIgnoredSystemName(seg) {
+			return true
+		}
+	}
+	return false
+}
 
 type scannedBookFile struct {
 	ID                  string
@@ -104,9 +121,16 @@ func (m *Manager) scanGDrive(ctx context.Context, item job, dec *cryptwrap.Decor
 
 	err := m.gdrive.ListRecursive(ctx, item.library.GDriveAccountID, rootPath, rootFolderID, func(entry gdrive.Entry) error {
 		totalEntries++
-		rawRel := strings.Trim(strings.ReplaceAll(entry.RelPath, "\\", "/"), "/")
+		rawRel := strings.Trim(strings.ReplaceAll(entry.RawRelPath, "\\", "/"), "/")
+		nfcRel := strings.Trim(strings.ReplaceAll(entry.RelPath, "\\", "/"), "/")
+		if rawRel == "" {
+			rawRel = nfcRel
+		}
 		if rawRel == "" {
 			return nil
+		}
+		if nfcRel == "" {
+			nfcRel = rawRel
 		}
 		rawParent := path.Dir(rawRel)
 		if rawParent == "" {
@@ -115,13 +139,16 @@ func (m *Manager) scanGDrive(ctx context.Context, item job, dec *cryptwrap.Decor
 
 		if entry.IsDir {
 			counts.directories++
-			logicalRel := rawRel
+			logicalRel := nfcRel
 			if dec != nil {
 				meta, derr := dec.DecryptEntryMeta(rawRel, 0, true)
 				if derr != nil {
 					return nil
 				}
 				logicalRel = meta.LogicalRelPath
+			}
+			if hasIgnoredSystemPathSegment(logicalRel) {
+				return nil
 			}
 			dirName := path.Base(logicalRel)
 			dirMeta[rawRel] = queueDir{
@@ -134,7 +161,7 @@ func (m *Manager) scanGDrive(ctx context.Context, item job, dec *cryptwrap.Decor
 		}
 
 		counts.files++
-		logicalRel := rawRel
+		logicalRel := nfcRel
 		plainSize := entry.RawSize
 		needCal := false
 		if dec != nil {
@@ -145,6 +172,9 @@ func (m *Manager) scanGDrive(ctx context.Context, item job, dec *cryptwrap.Decor
 			logicalRel = meta.LogicalRelPath
 			plainSize = meta.PlainSize
 			needCal = meta.NeedSizeCalibration
+		}
+		if hasIgnoredSystemPathSegment(logicalRel) {
+			return nil
 		}
 		logicalName := path.Base(logicalRel)
 		if !isComic(logicalName) {

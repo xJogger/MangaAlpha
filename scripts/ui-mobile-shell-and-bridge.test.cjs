@@ -611,6 +611,7 @@ test('v3.6.0 create-library modal replaces permanent form, places sole primary C
   const modalBody = makeContainer('modal-body');
   const modalFoot = makeContainer('modal-foot');
   const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
+  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
 
   let currentLibs = [];
@@ -649,11 +650,12 @@ test('v3.6.0 create-library modal replaces permanent form, places sole primary C
       requests.push([url, opts.method || 'GET', opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
       if (url === '/admin/api/libraries' && !opts.method) return currentLibs;
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url === '/admin/api/schedules') return { timezone: 'Asia/Shanghai', schedules: {} };
       return {};
     },
   });
-  vm.runInContext(actionMenuSlice + '\n' + chainHelper + '\n' + libSlice, ctx);
+  vm.runInContext(actionMenuSlice + '\n' + chainHelper + '\n' + cryptSectionSlice + '\n' + libSlice, ctx);
 
   // 1. 0-library empty state shows primary "+ 新增书库" button and no permanent inline form
   await ctx.renderAdminLibraries(body);

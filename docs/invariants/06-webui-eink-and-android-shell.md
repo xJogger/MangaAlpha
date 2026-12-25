@@ -26,10 +26,12 @@
 - **易踩坑与破坏面**：绕过 `useReaderPageURL` 或误杀展示页致双倍流量/挂起；错退 `'admin'`、无痕落盘或抢发预取致串写进度、泄痕或首图卡顿。
 - **守卫单测**：`scripts/reader-settings.test.cjs`、`web/reader/progress.e2e.py`、`android/app/src/test/java/io/github/xjogger/fakekomga115/reader/data/ReaderPageStoreHttpDeduplicationTest.kt`、`android/app/src/test/java/io/github/xjogger/fakekomga115/reader/data/ReaderPageStoreTest.kt`。
 
-### 6.4 Android `WebResourceResponse` 禁 `300..399` 状态码与条件缓存隔离契约
-- **契约红线**：`WebViewClient.shouldInterceptRequest` 构造 `WebResourceResponse` **严禁传入 `300..399`（含 `304`）**；`OriginWebRequests` 经内存条件缓存发 `If-None-Match` 并将 `304` 透明还原为 `200`；owner 或 `sharedOwnerVersion` 变化（含 `syncRemoteCacheOwner()`）无条件清 `revalidationCache`，收到 `200 no-store` 或无校验头即驱逐旧条目。
-- **易踩坑与破坏面**：透传 `304` 空响应体直接触发 Chromium 白屏/裂图；漏清或漏驱逐缓存致切号后陈旧校验头串读。
-- **守卫单测**：`android/app/src/testStandard/java/io/github/xjogger/fakekomga115/shell/OriginWebRequestsTest.java`。
+### 6.4 Android `WebResourceResponse` 禁 `300..399` 状态码、条件缓存与 Cookie 镜像同步契约
+- **契约红线**：
+  - `WebViewClient.shouldInterceptRequest` 构造 `WebResourceResponse` **严禁传入 `300..399`（含 `304`）**；`OriginWebRequests` 经内存条件缓存发 `If-None-Match` 并将 `304` 透明还原为 `200`；owner 或 `sharedOwnerVersion` 变化（含 `syncRemoteCacheOwner()`）无条件清 `revalidationCache`，收到 `200 no-store` 或无校验头即驱逐旧条目。
+  - 标准版 `PlatformCookieStore.reconcileWithCookieManager` 与 `MainActivity`（`onPause`/`onResume`/`openSettings`/`doUpdateVisitedHistory`/`onPageFinished`）双向同步 Chromium `CookieManager` 登录/登出态至 `eink_cookie_store` 镜像，无 WebView 设备静默 no-op；本地/远端切服须双写 `fk115_mobile_guard`（含 `Max-Age=0` 过期清理）且 `reconcileWithCookieManager` 恒保留 `fk115_mobile_guard` 防误删。
+- **易踩坑与破坏面**：透传 `304` 空响应体直接触发 Chromium 白屏/裂图；漏清或漏驱逐缓存、漏同步 WebView 登出或误清 `fk115_mobile_guard` 致切号陈旧缓存串读、切换电纸书模式掉登录或本地服务鉴权失守。
+- **守卫单测**：`android/app/src/testStandard/java/io/github/xjogger/fakekomga115/shell/OriginWebRequestsTest.java`、`android/app/src/testStandard/java/io/github/xjogger/fakekomga115/shell/StandardEinkBridgeAndCookieStoreTest.java`。
 
 ### 6.5 `NativeReaderActivity` 配置变更保留、`ReaderWrites` 串行写与离线进度隔离契约
 - **契约红线**：`NativeReaderActivity` 的 `android:configChanges` 必留 `uiMode` 与 `smallestScreenSize`（连同屏幕/旋转/键盘项），防暗亮切换或分屏销毁重建丢页流；跨窗口设置与进度写经 `ReaderWrites` 全局 `Mutex` 串行化；`ReaderProgress` 按 `(origin, userId)` 分桶带单调序号，`ReaderProgressReplayer.replayIfPending` 按 `(originKey, userId)` 合并在途重放。

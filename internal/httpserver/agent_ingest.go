@@ -50,6 +50,8 @@ func (s *Server) writeIngestError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "LIBRARY_HIDDEN", err.Error())
 	case errors.Is(err, ingest.ErrUnionNotDirectlyIngestible):
 		writeError(w, http.StatusBadRequest, "UNION_NOT_DIRECTLY_INGESTIBLE", err.Error())
+	case errors.Is(err, ingest.ErrCryptNotDirectlyIngestible):
+		writeError(w, http.StatusBadRequest, "CRYPT_NOT_DIRECTLY_INGESTIBLE", err.Error())
 	case errors.Is(err, ingest.ErrLibraryNotFound), errors.Is(err, ingest.ErrNoMatchingLibrary),
 		errors.Is(err, ingest.ErrNotFound), errors.Is(err, sql.ErrNoRows):
 		writeError(w, http.StatusNotFound, "NOT_FOUND", err.Error())

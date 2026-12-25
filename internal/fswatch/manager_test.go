@@ -330,3 +330,47 @@ func TestManagerConcurrentSyncStopLibraryAndCloseNoLeak(t *testing.T) {
 		t.Fatalf("expected zero active/failed watchers after Close, got %+v", remaining)
 	}
 }
+
+func TestManager_SyncSkipsCryptEnabledLibraries(t *testing.T) {
+	dirPlain := t.TempDir()
+	dirCrypt := t.TempDir()
+	store := &stubLibraryStore{
+		libs: []database.Library{
+			{ID: "lib-plain", Name: "Plain", ProviderType: database.ProviderLocal, RootPath: dirPlain, Enabled: true, WatchEnabled: true, CryptEnabled: false},
+			{ID: "lib-crypt", Name: "Crypt", ProviderType: database.ProviderLocal, RootPath: dirCrypt, Enabled: true, WatchEnabled: true, CryptEnabled: true},
+		},
+	}
+	enableProbe := false
+	mgr := NewManager(store, &stubIngestNotifier{ch: make(chan ingest.NotifyRequest, 4)}, nil, ManagerOptions{
+		EnableStabilityProbe: &enableProbe,
+		ProbeFunc: func(rootPath string) localfs.MountProbeResult {
+			return localfs.MountProbeResult{Kind: localfs.MountKindLocalNative, FSType: "ext4", ResolvedRoot: rootPath, WatchSupported: true}
+		},
+		WatcherFactory: func(_, _, _ string, _ WatcherCallbacks, _ *slog.Logger) (Watcher, error) {
+			return &countingFakeWatcher{}, nil
+		},
+	})
+	defer mgr.Close()
+
+	if err := mgr.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	st := mgr.Statuses()
+	if !st["lib-plain"].Active {
+		t.Fatalf("expected lib-plain watcher active, got %+v", st["lib-plain"])
+	}
+	if _, exists := st["lib-crypt"]; exists {
+		t.Fatalf("encrypted local library must never start fswatch: %+v", st["lib-crypt"])
+	}
+
+	// Toggling CryptEnabled=true on an already watched library must stop its watcher on Sync.
+	store.set([]database.Library{
+		{ID: "lib-plain", Name: "Plain", ProviderType: database.ProviderLocal, RootPath: dirPlain, Enabled: true, WatchEnabled: true, CryptEnabled: true},
+	})
+	if err := mgr.Sync(context.Background()); err != nil {
+		t.Fatalf("second Sync: %v", err)
+	}
+	if len(mgr.Statuses()) != 0 {
+		t.Fatalf("expected watcher stopped after CryptEnabled=true, got %+v", mgr.Statuses())
+	}
+}

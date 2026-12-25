@@ -729,6 +729,9 @@ func (m *Manager) scan115(ctx context.Context, item job, dec *cryptwrap.Decorato
 					}
 					dirName = decName
 				}
+				if hasIgnoredSystemPathSegment(dirName) {
+					continue
+				}
 				queue = append(queue, queueDir{
 					CID:          childCID,
 					Name:         dirName,
@@ -750,9 +753,14 @@ func (m *Manager) scan115(ctx context.Context, item job, dec *cryptwrap.Decorato
 				if derr != nil {
 					continue
 				}
+				if hasIgnoredSystemPathSegment(meta.LogicalRelPath) {
+					continue
+				}
 				logicalName = path.Base(meta.LogicalRelPath)
 				plainSize = meta.PlainSize
 				needCal = meta.NeedSizeCalibration
+			} else if hasIgnoredSystemPathSegment(logicalName) {
+				continue
 			}
 			if isComic(logicalName) {
 				comics = append(comics, scannedBookFile{
@@ -888,8 +896,13 @@ func (m *Manager) scanLocal(ctx context.Context, item job, dec *cryptwrap.Decora
 					if derr != nil {
 						continue
 					}
+					if hasIgnoredSystemPathSegment(meta.LogicalRelPath) {
+						continue
+					}
 					dirName = path.Base(meta.LogicalRelPath)
 					relPath = path.Join(rootName, meta.LogicalRelPath)
+				} else if hasIgnoredSystemPathSegment(entry.RelPath) {
+					continue
 				}
 				queue = append(queue, queueDir{
 					CID:          entry.RelPath,
@@ -909,9 +922,14 @@ func (m *Manager) scanLocal(ctx context.Context, item job, dec *cryptwrap.Decora
 				if derr != nil {
 					continue
 				}
+				if hasIgnoredSystemPathSegment(meta.LogicalRelPath) {
+					continue
+				}
 				logicalName = path.Base(meta.LogicalRelPath)
 				plainSize = meta.PlainSize
 				needCal = meta.NeedSizeCalibration
+			} else if hasIgnoredSystemPathSegment(entry.RelPath) {
+				continue
 			}
 			if isComic(logicalName) {
 				comics = append(comics, scannedBookFile{
@@ -986,8 +1004,13 @@ func (m *Manager) scanWebDAV(ctx context.Context, item job, dec *cryptwrap.Decor
 					if derr != nil {
 						continue
 					}
+					if hasIgnoredSystemPathSegment(meta.LogicalRelPath) {
+						continue
+					}
 					dirName = path.Base(meta.LogicalRelPath)
 					relPath = path.Join(rootName, meta.LogicalRelPath)
+				} else if hasIgnoredSystemPathSegment(entry.RelPath) {
+					continue
 				}
 				queue = append(queue, queueDir{
 					CID:          entry.RelPath,
@@ -1006,9 +1029,14 @@ func (m *Manager) scanWebDAV(ctx context.Context, item job, dec *cryptwrap.Decor
 				if derr != nil {
 					continue
 				}
+				if hasIgnoredSystemPathSegment(meta.LogicalRelPath) {
+					continue
+				}
 				logicalName = path.Base(meta.LogicalRelPath)
 				plainSize = meta.PlainSize
 				needCal = meta.NeedSizeCalibration
+			} else if hasIgnoredSystemPathSegment(entry.RelPath) {
+				continue
 			}
 			if isComic(logicalName) {
 				comics = append(comics, scannedBookFile{

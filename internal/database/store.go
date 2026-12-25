@@ -1098,7 +1098,7 @@ func (s *Store) UpsertLibrary(ctx context.Context, item Library) error {
 	provider := item.EffectiveProvider()
 	webdavAccountID := strings.TrimSpace(item.WebDAVAccountID)
 	gdriveAccountID := strings.TrimSpace(item.GDriveAccountID)
-	watchEnabled := item.WatchEnabled && provider == ProviderLocal
+	watchEnabled := item.WatchEnabled && provider == ProviderLocal && !item.CryptEnabled
 	const upsertSQL = `
 INSERT INTO libraries(
  id,short_id,name,provider_type,root_cid,webdav_account_id,gdrive_account_id,root_path,enabled,watch_enabled,one_shot,oneshots_directory,cover_policy,created_at,updated_at

@@ -63,6 +63,7 @@ var (
 	ErrNoMatchingLibrary          = errors.New("no enabled physical library matches the provided path")
 	ErrLibraryHidden              = errors.New("library is hidden")
 	ErrUnionNotDirectlyIngestible = errors.New("union library cannot be ingested directly; notify a physical member library")
+	ErrCryptNotDirectlyIngestible = errors.New("incremental path ingest is not supported for encrypted (Rclone Crypt) libraries; trigger a full library scan instead")
 	ErrQueueFull                  = errors.New("ingest queue is full")
 	ErrEmptyMountpoint            = errors.New("library root appears empty while books exist in database; refusing to wipe catalog")
 	ErrNotFound                   = errors.New("ingest job not found")
@@ -615,6 +616,9 @@ func (c *Coordinator) Notify(ctx context.Context, req NotifyRequest) (NotifyRece
 		if !lib.Enabled {
 			return NotifyReceipt{}, ErrLibraryHidden
 		}
+		if lib.CryptEnabled {
+			return NotifyReceipt{}, ErrCryptNotDirectlyIngestible
+		}
 		for _, p := range cleanPaths {
 			spec, dirKey, err := c.resolvePathForLibrary(ctx, lib, p)
 			if err != nil {
@@ -956,6 +960,10 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 	}
 	if !lib.Enabled {
 		c.completeEntryForJobs(entry.key, entry.ingestIDs, entryOutcome{status: StatusCanceled, errMsg: ErrLibraryHidden.Error()})
+		return
+	}
+	if lib.CryptEnabled {
+		c.completeEntryForJobs(entry.key, entry.ingestIDs, entryOutcome{status: StatusFailed, errMsg: ErrCryptNotDirectlyIngestible.Error()})
 		return
 	}
 	entry.library = lib
@@ -1466,6 +1474,9 @@ func newIngestID() string {
 }
 
 func (c *Coordinator) resolvePathForLibrary(ctx context.Context, lib database.Library, rawPath string) (targetSpec, string, error) {
+	if lib.CryptEnabled {
+		return targetSpec{}, "", ErrCryptNotDirectlyIngestible
+	}
 	switch lib.EffectiveProvider() {
 	case database.ProviderLocal:
 		return resolveLocalPathForLibrary(lib, rawPath)
@@ -1687,6 +1698,9 @@ func (c *Coordinator) autoMatchLibraryForPath(ctx context.Context, libs []databa
 	}
 
 	if bestEnabled != nil {
+		if bestEnabled.lib.CryptEnabled {
+			return database.Library{}, targetSpec{}, "", ErrCryptNotDirectlyIngestible
+		}
 		return bestEnabled.lib, bestEnabled.spec, bestEnabled.dirKey, nil
 	}
 	if bestHidden != nil {

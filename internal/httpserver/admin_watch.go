@@ -181,6 +181,14 @@ func (s *Server) putCD2Watch(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_CD2_MAPPING", "CD2 映射目标必须是物理书库，不能直接指向联合库。")
 			return
 		}
+		if lib.CryptEnabled {
+			writeError(w, http.StatusBadRequest, "INVALID_CD2_MAPPING", "加密书库不支持实时单目录增量监听，请使用定时或手动全量扫库。")
+			return
+		}
+		if lib.EffectiveProvider() == database.ProviderGDrive {
+			writeError(w, http.StatusBadRequest, "INVALID_CD2_MAPPING", "Google Drive 书库不支持实时单目录增量监听，请使用定时或手动全量扫库。")
+			return
+		}
 		req.Mappings[i].LibraryID = lib.ID
 	}
 

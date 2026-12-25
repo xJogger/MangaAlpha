@@ -364,7 +364,7 @@ func persistCalibratedBookSize(ctx context.Context, store *database.Store, bookI
 	if store == nil || bookID == "" || size <= 0 {
 		return
 	}
-	_, _ = store.DB().ExecContext(ctx, `UPDATE books SET size=? WHERE id=? AND size<>?`, size, bookID, size)
+	_ = store.CalibrateBookSize(ctx, bookID, size, 0, "")
 }
 
 type WebDAVReaderAt struct {

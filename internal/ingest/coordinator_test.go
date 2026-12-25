@@ -2220,3 +2220,132 @@ func TestCoordinatorConcurrentNotifyDuringCloseLeavesZeroZombieQueuedLogs(t *tes
 		_ = store.Close()
 	}
 }
+
+func TestCoordinator_CryptEnabledFailClosed(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+	rootDir := t.TempDir()
+	// Write a ciphertext-like filename on disk that does NOT end with .cbz so naive
+	// incremental refresh would treat Files as nil and wipe existing books if not blocked.
+	seriesDir := filepath.Join(rootDir, "enc_dir_a1b2c3")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seriesDir, "enc_file_x9y8z7"), []byte("ciphertext"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID:           "lib-local-crypt",
+		Name:         "EncryptedLocal",
+		ProviderType: database.ProviderLocal,
+		RootCID:      "local:" + rootDir,
+		RootPath:     rootDir,
+		Enabled:      true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateLibraryCryptSecret(ctx, "lib-local-crypt", database.LibraryCryptSecret{
+		Enabled:                 true,
+		Password:                "obscured-pw",
+		FilenameEncryption:      "standard",
+		DirectoryNameEncryption: true,
+		FilenameEncoding:        "base32",
+		EncryptedSuffix:         ".bin",
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed an existing book in the encrypted local library.
+	t0 := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := store.CommitScopedRefresh(ctx, database.ScopedRefreshRequest{
+		LibraryID: "lib-local-crypt",
+		Dirs: []database.ScopedRefreshDir{{
+			ParentCID:    "enc_dir_a1b2c3",
+			DirName:      "DecryptedSeries",
+			RelativePath: filepath.Base(rootDir) + "/DecryptedSeries",
+			ModifiedAt:   t0,
+			Files: []database.ScopedRefreshFile{{
+				FileID:         "enc_dir_a1b2c3/enc_file_x9y8z7",
+				Name:           "Vol01.cbz",
+				Size:           2048,
+				RawSize:        2100,
+				FileCreatedAt:  t0,
+				FileModifiedAt: t0,
+			}},
+		}},
+	}); err != nil {
+		t.Fatalf("seed book: %v", err)
+	}
+
+	// Also seed an encrypted 115 library to cover CID notify rejection.
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID:           "lib-115-crypt",
+		Name:         "Encrypted115",
+		ProviderType: database.Provider115,
+		RootCID:      "500",
+		Enabled:      true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateLibraryCryptSecret(ctx, "lib-115-crypt", database.LibraryCryptSecret{
+		Enabled:                 true,
+		Password:                "obscured-pw",
+		FilenameEncryption:      "standard",
+		DirectoryNameEncryption: true,
+		FilenameEncoding:        "base32",
+		EncryptedSuffix:         ".bin",
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	coord := NewWithOptions(store, newFake115Client(), nil, nil, nil, Options{DelayUnit: time.Millisecond})
+	defer coord.Close()
+
+	// 1. Explicit libraryId + path on encrypted local library MUST fail-closed.
+	if _, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-local-crypt",
+		Paths:     []string{"enc_dir_a1b2c3"},
+		DelaySec:  intPtr(0),
+	}); !errors.Is(err, ErrCryptNotDirectlyIngestible) {
+		t.Fatalf("explicit local crypt notify err = %v, want ErrCryptNotDirectlyIngestible", err)
+	}
+
+	// 2. Omitted libraryId auto-matching encrypted local library MUST fail-closed.
+	if _, err := coord.Notify(ctx, NotifyRequest{
+		Paths:    []string{seriesDir},
+		DelaySec: intPtr(0),
+	}); !errors.Is(err, ErrCryptNotDirectlyIngestible) {
+		t.Fatalf("auto-match local crypt notify err = %v, want ErrCryptNotDirectlyIngestible", err)
+	}
+
+	// 3. Explicit libraryId + CID on encrypted 115 library MUST fail-closed.
+	if _, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-115-crypt",
+		CIDs:      []string{"501"},
+		DelaySec:  intPtr(0),
+	}); !errors.Is(err, ErrCryptNotDirectlyIngestible) {
+		t.Fatalf("115 crypt CID notify err = %v, want ErrCryptNotDirectlyIngestible", err)
+	}
+
+	// 4. Direct collectScopedDirs defense-in-depth check MUST fail-closed.
+	cryptLib, err := store.LibraryBasic(ctx, "lib-local-crypt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, _, err := coord.collectScopedDirs(ctx, &pendingEntry{
+		library: cryptLib,
+		target:  targetSpec{relPath: "enc_dir_a1b2c3"},
+	}, true); !errors.Is(err, ErrCryptNotDirectlyIngestible) {
+		t.Fatalf("collectScopedDirs on crypt library err = %v, want ErrCryptNotDirectlyIngestible", err)
+	}
+
+	// 5. Verify 0 existing books were wiped.
+	var bookCount int
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id='lib-local-crypt'`).Scan(&bookCount); err != nil {
+		t.Fatal(err)
+	}
+	if bookCount != 1 {
+		t.Fatalf("expected 1 surviving book in encrypted library, got %d", bookCount)
+	}
+}

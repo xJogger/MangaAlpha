@@ -599,6 +599,7 @@ test('library & union modals support coverPolicy, bumpCoverVersion on change, an
       apiCalls.push({ url, method: (opts.method || 'GET').toUpperCase(), body: opts.body ? JSON.parse(JSON.stringify(opts.body)) : null });
       if (url === '/admin/api/libraries' && !opts.method) return libraries;
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
       if (url === '/admin/api/sweep-prefs') return { prefs: {} };
       return {};
@@ -609,6 +610,7 @@ test('library & union modals support coverPolicy, bumpCoverVersion on change, an
     extractSlice('  // --- Action Menus ---', '  // --- Navigation ---'),
     extractSlice('  function extNormalizeChain(', '  function extDeriveRepoPRURL('),
     extractSlice('  function openBatchMaintModal(', '  function pickStartBook('),
+    extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal('),
     extractSlice('  // --- Admin Libraries Tab ---', '  async function browse115Drawer('),
   ].join('\n'), ctx);
 

@@ -580,6 +580,9 @@ func resolveLibraryCryptSecret(
 
 	pw := req.Password
 	pw2 := req.Password2
+	if req.ClearPassword2 {
+		pw2 = ""
+	}
 	passwordsObscured := req.PasswordsObscured
 
 	// When updating an existing library and leaving password(s) blank, keep stored obscured secrets.

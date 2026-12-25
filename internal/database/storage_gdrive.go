@@ -362,9 +362,10 @@ SET crypt_enabled=?,
     crypt_directory_name_encryption=?,
     crypt_filename_encoding=?,
     crypt_encrypted_suffix=?,
+    watch_enabled=CASE WHEN ?<>0 THEN 0 ELSE watch_enabled END,
     updated_at=?
 WHERE id=?`,
-			enabledInt, pw, pw2, fnEnc, dirEncInt, fnEncoding, suffix, nowText(), resolvedID)
+			enabledInt, pw, pw2, fnEnc, dirEncInt, fnEncoding, suffix, enabledInt, nowText(), resolvedID)
 		if err != nil {
 			return err
 		}
@@ -378,35 +379,108 @@ WHERE id=?`,
 // CalibrateBookSize persists calibrated plaintext size, physical ciphertext raw_size,
 // and optional Google Drive resource_key after first-read metadata calibration.
 // None of these columns are in shelfBookUpdateTriggerColumns, so shelf_revision.catalog
-// stays untouched (INVARIANT §1.1).
+// stays untouched (INVARIANT §1.1). When OptionalCacheWrites(ctx) is active (page-read hot path),
+// the write runs on a single bounded 250ms grace attempt and skips SQLITE_BUSY without blocking.
 func (s *Store) CalibrateBookSize(ctx context.Context, bookID string, plainSize, rawSize int64, resourceKey string) error {
 	bookID = strings.TrimSpace(bookID)
 	if bookID == "" {
 		return nil
 	}
 	resourceKey = strings.TrimSpace(resourceKey)
-	return RetryOnBusyDefault(ctx, func() error {
-		return s.WithTx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, `
+	applyTx := func(txCtx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(txCtx, `
 UPDATE books
 SET size=?,
-    raw_size=?,
+    raw_size=CASE WHEN ?>0 THEN ? ELSE raw_size END,
     need_size_calibration=0,
     resource_key=CASE WHEN ?<>'' THEN ? ELSE resource_key END
-WHERE id=?`, plainSize, rawSize, resourceKey, resourceKey, bookID); err != nil {
+WHERE id=?`, plainSize, rawSize, rawSize, resourceKey, resourceKey, bookID); err != nil {
+			return err
+		}
+		if plainSize > 0 {
+			if _, err := tx.ExecContext(txCtx, `
+UPDATE union_book_sources
+SET source_size=?
+WHERE source_book_id=?`, plainSize, bookID); err != nil {
 				return err
 			}
-			// Propagate plaintext size to any backing union book whose size is still 0.
-			if plainSize > 0 {
-				if _, err := tx.ExecContext(ctx, `
-UPDATE books
-SET size=?
-WHERE size=0 AND id IN (SELECT union_book_id FROM union_book_sources WHERE source_book_id=?)`,
-					plainSize, bookID); err != nil {
-					return err
+			type unionTarget struct {
+				unionBookID string
+				isWinner    bool
+			}
+			targets, err := func() ([]unionTarget, error) {
+				rows, qErr := tx.QueryContext(txCtx, `
+SELECT ubs.union_book_id,
+       NOT EXISTS (
+         SELECT 1 FROM union_book_sources w
+         WHERE w.union_book_id=ubs.union_book_id AND w.priority<ubs.priority
+       )
+FROM union_book_sources ubs INDEXED BY idx_union_book_sources_src
+WHERE ubs.source_book_id=?`, bookID)
+				if qErr != nil {
+					return nil, qErr
+				}
+				defer func() { _ = rows.Close() }()
+				var out []unionTarget
+				for rows.Next() {
+					var t unionTarget
+					var winnerInt int
+					if scanErr := rows.Scan(&t.unionBookID, &winnerInt); scanErr != nil {
+						return nil, scanErr
+					}
+					t.isWinner = winnerInt != 0
+					out = append(out, t)
+				}
+				if rowsErr := rows.Err(); rowsErr != nil {
+					return nil, rowsErr
+				}
+				return out, nil
+			}()
+			if err != nil {
+				return err
+			}
+
+			for _, target := range targets {
+				if target.isWinner {
+					if _, err := tx.ExecContext(txCtx, `UPDATE books SET size=? WHERE id=?`, plainSize, target.unionBookID); err != nil {
+						return err
+					}
+				} else {
+					if _, err := tx.ExecContext(txCtx, `UPDATE books SET size=? WHERE id=? AND size=0`, plainSize, target.unionBookID); err != nil {
+						return err
+					}
 				}
 			}
-			return nil
+		}
+		return nil
+	}
+
+	if OptionalCacheWrites(ctx) {
+		writeCtx, cancel := context.WithTimeout(ctx, downloadStatsBusyGrace)
+		defer cancel()
+		conn, release, err := s.connWithBoundedBusy(writeCtx, downloadStatsBusyGrace)
+		if err != nil {
+			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+				return OptionalCacheWriteError(ctx, "calibrate book size", errors.New("sqlite_busy: calibrate book size conn timeout"))
+			}
+			return OptionalCacheWriteError(ctx, "calibrate book size", err)
+		}
+		defer release()
+		err = withConnTx(writeCtx, conn, func(tx *sql.Tx) error {
+			return applyTx(writeCtx, tx)
+		})
+		if err != nil {
+			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+				return OptionalCacheWriteError(ctx, "calibrate book size", errors.New("sqlite_busy: calibrate book size busy grace exceeded"))
+			}
+			return OptionalCacheWriteError(ctx, "calibrate book size", err)
+		}
+		return nil
+	}
+
+	return RetryOnBusyDefault(ctx, func() error {
+		return s.WithTx(ctx, func(tx *sql.Tx) error {
+			return applyTx(ctx, tx)
 		})
 	})
 }

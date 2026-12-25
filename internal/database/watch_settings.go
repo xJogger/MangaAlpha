@@ -17,7 +17,10 @@ const (
 	SettingCD2WatchTokenSecret = "cd2_watch_token_secret" //nolint:gosec // G101: SQLite settings table key name, not a hardcoded secret
 )
 
-var ErrLibraryWatchUnsupportedProvider = errors.New("仅本地目录书库支持开启本地实时监听")
+var (
+	ErrLibraryWatchUnsupportedProvider = errors.New("仅本地目录书库支持开启本地实时监听")
+	ErrLibraryWatchUnsupportedCrypt    = errors.New("加密书库不支持实时单目录监听，请使用定时或手动全量扫库")
+)
 
 // CD2WatchMapping maps a CloudDrive2 POSIX prefix to a target physical MangaAlpha library.
 type CD2WatchMapping struct {
@@ -150,16 +153,20 @@ func (s *Store) SaveCD2WatchConfig(ctx context.Context, cfg CD2WatchConfig, toke
 }
 
 // SetLibraryWatchEnabled toggles watch_enabled on a library inside a transaction.
-// Only provider_type='local' libraries may enable watch_enabled.
+// Only non-encrypted provider_type='local' libraries may enable watch_enabled.
 func (s *Store) SetLibraryWatchEnabled(ctx context.Context, libraryID string, enabled bool) error {
 	now := nowText()
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
 		var provider string
-		if err := tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, libraryID).Scan(&provider); err != nil {
+		var cryptEnabled int
+		if err := tx.QueryRowContext(ctx, `SELECT provider_type, crypt_enabled FROM libraries WHERE id=?`, libraryID).Scan(&provider, &cryptEnabled); err != nil {
 			return err
 		}
 		if enabled && provider != ProviderLocal {
 			return ErrLibraryWatchUnsupportedProvider
+		}
+		if enabled && cryptEnabled != 0 {
+			return ErrLibraryWatchUnsupportedCrypt
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE libraries SET watch_enabled=?, updated_at=? WHERE id=?`, enabled, now, libraryID)
 		return err

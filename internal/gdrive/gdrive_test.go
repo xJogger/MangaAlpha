@@ -330,6 +330,10 @@ func TestManager_ListRecursive_Shortcut_SkipGDocs_RangeAnd401SingleflightRefresh
 	if foundFile.RelPath != wantRel || !norm.NFC.IsNormalString(foundFile.RelPath) {
 		t.Fatalf("expected NFC RelPath=%q, got %q", wantRel, foundFile.RelPath)
 	}
+	wantRaw := nfdSeriesName + "/Vol01.cbz"
+	if foundFile.RawRelPath != wantRaw {
+		t.Fatalf("expected un-normalized RawRelPath=%q, got %q", wantRaw, foundFile.RawRelPath)
+	}
 
 	// 2. Concurrent OpenRawRangeByFileID with expired/revoked access token triggers 401 ->
 	// singleflight ForceRefresh (exactly 1 refresh HTTP call), persists fresh token to SQLite,
@@ -370,5 +374,37 @@ func TestManager_ListRecursive_Shortcut_SkipGDocs_RangeAnd401SingleflightRefresh
 	}
 	if rawSize != int64(len(filePayload)) || rk != "rk-secret-123" {
 		t.Fatalf("StatFileSize=(%d, %q) want=(%d, %q)", rawSize, rk, len(filePayload), "rk-secret-123")
+	}
+
+	// 4. Concurrent TestConnection calls on a persisted expired account must reuse TokenStore
+	// singleflight (exactly 1 refresh HTTP request, never racing refresh_token).
+	expiredToken := `{"access_token":"expired-token","token_type":"Bearer","refresh_token":"mock-refresh","expiry":"2020-01-01T00:00:00Z"}`
+	if err := store.UpdateGDriveAccountToken(ctx, acct.ID, expiredToken, ""); err != nil {
+		t.Fatalf("UpdateGDriveAccountToken(expired): %v", err)
+	}
+	mgr.InvalidateAccount(acct.ID)
+	storedExpired, err := store.GDriveAccountSecret(ctx, acct.ID)
+	if err != nil {
+		t.Fatalf("GDriveAccountSecret: %v", err)
+	}
+	refreshBefore := refreshCalls.Load()
+	var testWG sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		testWG.Add(1)
+		go func() {
+			defer testWG.Done()
+			email, terr := mgr.TestConnection(ctx, storedExpired)
+			if terr != nil {
+				t.Errorf("TestConnection: %v", terr)
+				return
+			}
+			if email != "tester@example.invalid" {
+				t.Errorf("TestConnection email=%q want tester@example.invalid", email)
+			}
+		}()
+	}
+	testWG.Wait()
+	if got := refreshCalls.Load() - refreshBefore; got != 1 {
+		t.Fatalf("expected TestConnection singleflight refresh count=1, got %d", got)
 	}
 }

@@ -435,6 +435,20 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var cryptSecret *database.LibraryCryptSecret
+	if request.Crypt != nil {
+		sec, cErr := resolveLibraryCryptSecret(request.Crypt, nil)
+		if cErr != nil {
+			writeError(w, 400, "INVALID_CRYPT_CONFIG", cErr.Error())
+			return
+		}
+		cryptSecret = &sec
+	}
+	if request.WatchEnabled && cryptSecret != nil && cryptSecret.Enabled {
+		writeError(w, http.StatusBadRequest, "WATCH_UNSUPPORTED_CRYPT", "加密书库不支持实时单目录监听，请使用定时或手动全量扫库。")
+		return
+	}
+
 	var item database.Library
 	var dupQuery string
 	var dupArgs []any
@@ -540,16 +554,6 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, 400, "INVALID_PROVIDER", "Unsupported providerType: "+provider)
 		return
-	}
-
-	var cryptSecret *database.LibraryCryptSecret
-	if request.Crypt != nil {
-		sec, cErr := resolveLibraryCryptSecret(request.Crypt, nil)
-		if cErr != nil {
-			writeError(w, 400, "INVALID_CRYPT_CONFIG", cErr.Error())
-			return
-		}
-		cryptSecret = &sec
 	}
 
 	if request.WatchEnabled && provider != database.ProviderLocal {
@@ -670,7 +674,15 @@ func (s *Server) saveLibraryUpdateWithCrypt(w http.ResponseWriter, r *http.Reque
 		normalized := database.NormalizeLibraryCoverPolicy(*coverPolicy)
 		coverPolicy = &normalized
 	}
+	effectiveCryptEnabled := item.CryptEnabled
+	if cryptSecret != nil {
+		effectiveCryptEnabled = cryptSecret.Enabled
+	}
 	if watchEnabled != nil && *watchEnabled {
+		if effectiveCryptEnabled {
+			writeError(w, http.StatusBadRequest, "WATCH_UNSUPPORTED_CRYPT", "加密书库不支持实时单目录监听，请使用定时或手动全量扫库。")
+			return
+		}
 		if status, code, msg, ok := s.validateLibraryWatchEnabled(item.EffectiveProvider(), item.RootPath, true); !ok {
 			writeError(w, status, code, msg)
 			return
@@ -700,19 +712,23 @@ func (s *Server) saveLibraryUpdateWithCrypt(w http.ResponseWriter, r *http.Reque
 	case err != nil:
 		s.writeDBError(w, r, err)
 	default:
+		if cryptSecret != nil && !isUnion {
+			if cErr := s.store.UpdateLibraryCryptSecret(ctx, updated.ID, *cryptSecret, false); cErr != nil {
+				s.writeDBError(w, r, cErr)
+				return
+			}
+		}
 		if watchEnabled != nil && !isUnion {
 			if wErr := s.store.SetLibraryWatchEnabled(ctx, updated.ID, *watchEnabled); wErr != nil {
 				if errors.Is(wErr, database.ErrLibraryWatchUnsupportedProvider) {
 					writeError(w, http.StatusBadRequest, "WATCH_UNSUPPORTED_PROVIDER", wErr.Error())
 					return
 				}
+				if errors.Is(wErr, database.ErrLibraryWatchUnsupportedCrypt) {
+					writeError(w, http.StatusBadRequest, "WATCH_UNSUPPORTED_CRYPT", wErr.Error())
+					return
+				}
 				s.writeDBError(w, r, wErr)
-				return
-			}
-		}
-		if cryptSecret != nil && !isUnion {
-			if cErr := s.store.UpdateLibraryCryptSecret(ctx, updated.ID, *cryptSecret, true); cErr != nil {
-				s.writeDBError(w, r, cErr)
 				return
 			}
 		}
@@ -729,7 +745,7 @@ func (s *Server) saveLibraryUpdateWithCrypt(w http.ResponseWriter, r *http.Reque
 		} else if !item.Enabled && updated.Enabled && s.metadata != nil {
 			s.metadata.RefreshGalleryTitlesAsync()
 		}
-		if !isUnion && (watchEnabled != nil || item.Enabled != updated.Enabled) {
+		if !isUnion && (watchEnabled != nil || item.Enabled != updated.Enabled || item.WatchEnabled != updated.WatchEnabled) {
 			if !updated.Enabled || !updated.WatchEnabled {
 				s.stopLibraryWatch(updated.ID)
 			} else {

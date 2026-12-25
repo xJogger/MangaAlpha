@@ -42,6 +42,7 @@ const (
 type Entry struct {
 	FileID      string
 	ResourceKey string
+	RawRelPath  string // slash-cleaned remote path before Unicode NFC normalization (for crypt decryption)
 	RelPath     string // NFC-normalized forward-slash path relative to library root
 	Name        string
 	IsDir       bool
@@ -86,8 +87,9 @@ func WithEndpointsForTest(apiBaseURL, authURL, tokenURL, rcloneHTTPProxy string,
 }
 
 type lazyDriveFs struct {
-	sig string
-	f   fs.Fs
+	sig    string
+	f      fs.Fs
+	listMu sync.Mutex // serializes ListR on the same Fs (rclone drive.(*Fs).list mutates f.lastQuery unsafely)
 }
 
 // Manager orchestrates lazy Google Drive ListR scanning, folder browsing, OAuth flows,
@@ -247,12 +249,14 @@ func (m *Manager) rcloneContext(ctx context.Context) context.Context {
 	} else if proxy := m.currentProxyURL(); proxy != "" {
 		ci.HTTPProxy = proxy
 	}
-	ci.Checkers = 4
+	// rclone/backend/drive.(*Fs).list writes f.lastQuery without synchronization across
+	// listRRunner workers; keep Checkers=1 so ListR stays race-free and smoothly rate-limited.
+	ci.Checkers = 1
 	ci.LowLevelRetries = 2
 	return fsCtx
 }
 
-func (m *Manager) lazyDriveFs(ctx context.Context, account database.GDriveAccountSecret, rootPath, rootFolderID string) (fs.Fs, error) {
+func (m *Manager) lazyDriveFs(ctx context.Context, account database.GDriveAccountSecret, rootPath, rootFolderID string) (*lazyDriveFs, error) {
 	cleanRoot := strings.Trim(strings.ReplaceAll(strings.TrimSpace(rootPath), "\\", "/"), "/")
 	rootFolderID = strings.TrimSpace(rootFolderID)
 	if rootFolderID == "root" {
@@ -264,7 +268,7 @@ func (m *Manager) lazyDriveFs(ctx context.Context, account database.GDriveAccoun
 	m.fsMu.Lock()
 	if cached, ok := m.fsCache[cacheKey]; ok && cached.sig == sig {
 		m.fsMu.Unlock()
-		return cached.f, nil
+		return cached, nil
 	}
 	m.fsMu.Unlock()
 
@@ -287,15 +291,16 @@ func (m *Manager) lazyDriveFs(ctx context.Context, account database.GDriveAccoun
 		if err != nil {
 			return nil, fmt.Errorf("gdrive: initialize drive fs: %w", err)
 		}
+		entry := &lazyDriveFs{sig: sig, f: f}
 		m.fsMu.Lock()
-		m.fsCache[cacheKey] = &lazyDriveFs{sig: sig, f: f}
+		m.fsCache[cacheKey] = entry
 		m.fsMu.Unlock()
-		return f, nil
+		return entry, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return v.(fs.Fs), nil
+	return v.(*lazyDriveFs), nil
 }
 
 // DereferenceID extracts the real target Google Drive fileId from rclone's ID string.
@@ -307,10 +312,18 @@ func DereferenceID(rawID string) string {
 	return strings.TrimSpace(rawID)
 }
 
-// NormalizeEntryPath normalizes a Google Drive remote path to forward slashes and Unicode NFC.
-func NormalizeEntryPath(remote string) string {
+func cleanRawEntryPath(remote string) string {
 	cleaned := strings.Trim(strings.ReplaceAll(remote, "\\", "/"), "/")
 	if cleaned == "" || cleaned == "." {
+		return ""
+	}
+	return cleaned
+}
+
+// NormalizeEntryPath normalizes a Google Drive remote path to forward slashes and Unicode NFC.
+func NormalizeEntryPath(remote string) string {
+	cleaned := cleanRawEntryPath(remote)
+	if cleaned == "" {
 		return ""
 	}
 	return norm.NFC.String(cleaned)
@@ -344,17 +357,19 @@ func (m *Manager) ListRecursive(
 		return err
 	}
 
-	f, err := m.lazyDriveFs(ctx, account, rootPath, rootFolderID)
+	fsEntry, err := m.lazyDriveFs(ctx, account, rootPath, rootFolderID)
 	if err != nil {
 		return err
 	}
-	listR := f.Features().ListR
+	listR := fsEntry.f.Features().ListR
 	if listR == nil {
 		return errors.New("gdrive: drive backend ListR not supported")
 	}
 	limiter := m.LimiterFor(account.ID, account.RatePerSecond)
 	fsCtx := m.rcloneContext(ctx)
 
+	fsEntry.listMu.Lock()
+	defer fsEntry.listMu.Unlock()
 	return listR(fsCtx, "", func(entries fs.DirEntries) error {
 		if err := limiter.WaitLow(ctx); err != nil {
 			return err
@@ -363,10 +378,11 @@ func (m *Manager) ListRecursive(
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			relPath := NormalizeEntryPath(entry.Remote())
-			if relPath == "" {
+			rawRelPath := cleanRawEntryPath(entry.Remote())
+			if rawRelPath == "" {
 				continue
 			}
+			relPath := norm.NFC.String(rawRelPath)
 			var fileID string
 			if ider, ok := entry.(fs.IDer); ok {
 				fileID = DereferenceID(ider.ID())
@@ -392,6 +408,7 @@ func (m *Manager) ListRecursive(
 			out := Entry{
 				FileID:      fileID,
 				ResourceKey: resourceKey,
+				RawRelPath:  rawRelPath,
 				RelPath:     relPath,
 				Name:        name,
 				IsDir:       isDir,
@@ -406,42 +423,75 @@ func (m *Manager) ListRecursive(
 	})
 }
 
-// TestConnection verifies credentials via metadata-only /about without reading any file content.
-func (m *Manager) TestConnection(ctx context.Context, account database.GDriveAccountSecret) (string, error) {
-	tok, err := parseTokenJSON(account.TokenJSON)
-	if err != nil {
-		return "", err
+func isSamePersistedCredentials(account, stored database.GDriveAccountSecret) bool {
+	if strings.TrimSpace(account.ClientID) != strings.TrimSpace(stored.ClientID) ||
+		strings.TrimSpace(account.ClientSecret) != strings.TrimSpace(stored.ClientSecret) {
+		return false
 	}
-	accessToken := tok.AccessToken
-	if !isTokenUsable(tok, time.Now()) {
-		if strings.TrimSpace(tok.RefreshToken) != "" && strings.TrimSpace(account.ClientID) != "" {
-			cfg := &oauth2.Config{
-				ClientID:     strings.TrimSpace(account.ClientID),
-				ClientSecret: strings.TrimSpace(account.ClientSecret),
-				Scopes:       []string{DefaultScope},
-				Endpoint: oauth2.Endpoint{
-					AuthURL:  m.authURL,
-					TokenURL: m.tokenURL,
-				},
-			}
-			oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, m.apiHTTPClient())
-			refreshed, rerr := cfg.TokenSource(oauthCtx, &oauth2.Token{
-				RefreshToken: tok.RefreshToken,
-				TokenType:    tok.TokenType,
-				Expiry:       time.Now().Add(-time.Minute),
-			}).Token()
-			if rerr != nil {
-				return "", fmt.Errorf("gdrive: token refresh failed: %w", rerr)
-			}
-			accessToken = refreshed.AccessToken
-			if account.ID != "" && m.store != nil {
-				if strings.TrimSpace(refreshed.RefreshToken) == "" {
-					refreshed.RefreshToken = tok.RefreshToken
+	reqTokRaw := strings.TrimSpace(account.TokenJSON)
+	storedTokRaw := strings.TrimSpace(stored.TokenJSON)
+	if reqTokRaw == "" || reqTokRaw == storedTokRaw {
+		return true
+	}
+	reqTok, err1 := parseTokenJSON(reqTokRaw)
+	storedTok, err2 := parseTokenJSON(storedTokRaw)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	// If another goroutine just refreshed the same persisted account's access token in SQLite,
+	// callers holding the pre-refresh snapshot still share the same refresh_token and an
+	// expired access_token — route them through TokenStore.ValidToken singleflight too.
+	return !isTokenUsable(reqTok, time.Now()) &&
+		strings.TrimSpace(reqTok.RefreshToken) != "" &&
+		strings.TrimSpace(reqTok.RefreshToken) == strings.TrimSpace(storedTok.RefreshToken)
+}
+
+// TestConnection verifies credentials via metadata-only /about without reading any file content.
+// When testing an already-persisted account without credential overrides, it reuses TokenStore.ValidToken
+// singleflight refresh so concurrent refresh_token rotations never race.
+func (m *Manager) TestConnection(ctx context.Context, account database.GDriveAccountSecret) (string, error) {
+	accountID := strings.TrimSpace(account.ID)
+	useStoredSingleflight := false
+	if accountID != "" && m.store != nil {
+		if stored, gerr := m.store.GDriveAccountSecret(ctx, accountID); gerr == nil {
+			useStoredSingleflight = isSamePersistedCredentials(account, stored)
+		}
+	}
+
+	var accessToken string
+	if useStoredSingleflight {
+		tok, err := m.tokens.ValidToken(ctx, accountID)
+		if err != nil {
+			return "", err
+		}
+		accessToken = tok.AccessToken
+	} else {
+		tok, err := parseTokenJSON(account.TokenJSON)
+		if err != nil {
+			return "", err
+		}
+		accessToken = tok.AccessToken
+		if !isTokenUsable(tok, time.Now()) {
+			if strings.TrimSpace(tok.RefreshToken) != "" && strings.TrimSpace(account.ClientID) != "" {
+				cfg := &oauth2.Config{
+					ClientID:     strings.TrimSpace(account.ClientID),
+					ClientSecret: strings.TrimSpace(account.ClientSecret),
+					Scopes:       []string{DefaultScope},
+					Endpoint: oauth2.Endpoint{
+						AuthURL:  m.authURL,
+						TokenURL: m.tokenURL,
+					},
 				}
-				if encoded, merr := marshalTokenJSON(refreshed); merr == nil {
-					_ = m.store.UpdateGDriveAccountToken(ctx, account.ID, encoded, "")
-					m.tokens.setCached(account.ID, refreshed)
+				oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, m.apiHTTPClient())
+				refreshed, rerr := cfg.TokenSource(oauthCtx, &oauth2.Token{
+					RefreshToken: tok.RefreshToken,
+					TokenType:    tok.TokenType,
+					Expiry:       time.Now().Add(-time.Minute),
+				}).Token()
+				if rerr != nil {
+					return "", fmt.Errorf("gdrive: token refresh failed: %w", rerr)
 				}
+				accessToken = refreshed.AccessToken
 			}
 		}
 	}
@@ -449,9 +499,9 @@ func (m *Manager) TestConnection(ctx context.Context, account database.GDriveAcc
 	if err != nil {
 		return "", err
 	}
-	if account.ID != "" && email != "" && m.store != nil {
-		if existing, gerr := m.store.GDriveAccountSecret(ctx, account.ID); gerr == nil && existing.Email != email && existing.TokenJSON != "" {
-			_ = m.store.UpdateGDriveAccountToken(ctx, account.ID, existing.TokenJSON, email)
+	if useStoredSingleflight && email != "" && m.store != nil {
+		if existing, gerr := m.store.GDriveAccountSecret(ctx, accountID); gerr == nil && existing.Email != email && existing.TokenJSON != "" {
+			_ = m.store.UpdateGDriveAccountToken(ctx, accountID, existing.TokenJSON, email)
 		}
 	}
 	return email, nil

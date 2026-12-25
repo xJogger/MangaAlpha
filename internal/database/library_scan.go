@@ -231,6 +231,7 @@ WHERE (series.cid,series.name,series.relative_path,series.one_shot,series.file_m
 	bookNewBatch := `CASE WHEN created_at<>'' THEN ` + sqlNormTS("created_at") + ` ELSE ? END`
 	bookExistingCreated := sqlNormTS("books.created_at")
 	bookExistingContent := sqlNormTS("COALESCE(NULLIF(books.content_updated_at,''), books.created_at)")
+	keepCalibratedPred := `excluded.size=0 AND excluded.need_size_calibration=1 AND books.size>0 AND books.raw_size>32 AND books.need_size_calibration=0 AND books.file_modified_at IS excluded.file_modified_at AND (excluded.sha1='' OR books.sha1=excluded.sha1)`
 	contentChangedPred := `((excluded.size<>books.size AND NOT (excluded.size=0 AND books.size>0)) OR (excluded.sha1<>books.sha1 AND NOT (books.sha1='' AND excluded.sha1<>'')) OR (COALESCE(excluded.file_modified_at,'')<>COALESCE(` + sqlCleanFileTS("books.file_modified_at") + `,'')))`
 	nextBookContent := `CASE WHEN ` + contentChangedPred + ` THEN ? ELSE ` + bookExistingContent + ` END`
 	//nolint:gosec // G202: timestamp/sort expressions are static SQL fragments; values are bound placeholders
@@ -257,9 +258,9 @@ SELECT
 FROM scan_books_staging WHERE run_id=?
 ON CONFLICT(library_id,file_id) DO UPDATE SET
  series_id=excluded.series_id,parent_cid=excluded.parent_cid,name=excluded.name,
- size=CASE WHEN excluded.size=0 AND excluded.need_size_calibration=1 AND books.size>0 AND books.raw_size>32 AND books.need_size_calibration=0 THEN books.size ELSE excluded.size END,
- raw_size=CASE WHEN excluded.size=0 AND excluded.need_size_calibration=1 AND books.size>0 AND books.raw_size>32 AND books.need_size_calibration=0 THEN books.raw_size ELSE excluded.raw_size END,
- need_size_calibration=CASE WHEN excluded.size=0 AND excluded.need_size_calibration=1 AND books.size>0 AND books.raw_size>32 AND books.need_size_calibration=0 THEN 0 ELSE excluded.need_size_calibration END,
+ size=CASE WHEN `+keepCalibratedPred+` THEN books.size ELSE excluded.size END,
+ raw_size=CASE WHEN `+keepCalibratedPred+` THEN books.raw_size ELSE excluded.raw_size END,
+ need_size_calibration=CASE WHEN `+keepCalibratedPred+` THEN 0 ELSE excluded.need_size_calibration END,
  resource_key=CASE WHEN excluded.resource_key<>'' THEN excluded.resource_key ELSE books.resource_key END,
  pick_code=excluded.pick_code,sha1=excluded.sha1,file_created_at=excluded.file_created_at,
  file_modified_at=excluded.file_modified_at,number_sort=excluded.number_sort,
@@ -271,11 +272,11 @@ ON CONFLICT(library_id,file_id) DO UPDATE SET
 WHERE (books.series_id,books.parent_cid,books.name,books.size,books.pick_code,books.sha1,
        books.file_created_at,books.file_modified_at,books.number_sort,books.raw_size,books.need_size_calibration,books.resource_key)
    IS NOT (excluded.series_id,excluded.parent_cid,excluded.name,
-           CASE WHEN excluded.size=0 AND excluded.need_size_calibration=1 AND books.size>0 AND books.raw_size>32 AND books.need_size_calibration=0 THEN books.size ELSE excluded.size END,
+           CASE WHEN `+keepCalibratedPred+` THEN books.size ELSE excluded.size END,
            excluded.pick_code,excluded.sha1,
            excluded.file_created_at,excluded.file_modified_at,excluded.number_sort,
-           CASE WHEN excluded.size=0 AND excluded.need_size_calibration=1 AND books.size>0 AND books.raw_size>32 AND books.need_size_calibration=0 THEN books.raw_size ELSE excluded.raw_size END,
-           CASE WHEN excluded.size=0 AND excluded.need_size_calibration=1 AND books.size>0 AND books.raw_size>32 AND books.need_size_calibration=0 THEN 0 ELSE excluded.need_size_calibration END,
+           CASE WHEN `+keepCalibratedPred+` THEN books.raw_size ELSE excluded.raw_size END,
+           CASE WHEN `+keepCalibratedPred+` THEN 0 ELSE excluded.need_size_calibration END,
            CASE WHEN excluded.resource_key<>'' THEN excluded.resource_key ELSE books.resource_key END)
    OR books.content_updated_at='' OR books.sort_created_at='' OR books.sort_modified_at=''`,
 		batchStr, batchStr, batchStr, batchStr, batchStr, batchStr, batchStr, runID,

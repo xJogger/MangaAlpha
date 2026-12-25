@@ -399,7 +399,7 @@ func sanitizeAndPrepareSandboxMain(
 			{"client_id", ""},
 			{"client_secret", ""},
 			{"token_json", ""},
-			{"account_email", ""},
+			{"email", ""},
 		}, ""); err != nil {
 			return res, fmt.Errorf("sanitize gdrive_accounts: %w", err)
 		}

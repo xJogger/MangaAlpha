@@ -97,53 +97,89 @@ func TestZeroUnpackFiveSourcesAndCryptMatrixContract(t *testing.T) {
 	localPlainTrap := unpacktrap.NewLocalDiskTrap(t, guard, filepath.Join(dir, "local-plain"))
 	localPlainTrap.WriteArchive(nfcTitle+"/Vol.01.cbz", plainLocalCBZ)
 
-	// 2. Encrypted LocalFS (OpenList base64 + ___Obfuscated___)
+	// 2. Encrypted LocalFS (OpenList base64 + ___Obfuscated___) + encrypted ignored system artifacts (P2-3)
 	encLocalFiles, openListNormCfg := unpacktrap.EncryptFixtureTreeWithRcloneCrypt(t, openListCfgInput, false, map[string][]byte{
-		"微风植物志/Vol.01.cbz": cryptLocalCBZ,
+		"微风植物志/Vol.01.cbz":    cryptLocalCBZ,
+		"微风植物志/._Vol.01.cbz":  cryptLocalCBZ,
+		"__MACOSX/Vol.02.cbz": cryptLocalCBZ,
+		"@eaDir/Vol.03.cbz":   cryptLocalCBZ,
 	})
 	localCryptTrap := unpacktrap.NewLocalDiskTrap(t, guard, filepath.Join(dir, "local-crypt"))
 	for encRel, data := range encLocalFiles {
 		localCryptTrap.WriteArchive(encRel, data)
 	}
 
-	// 3. Encrypted WebDAV (base32) with rawSize=0 virtual cold mount on PROPFIND!
+	// 3. Encrypted WebDAV (base32) with rawSize=0 virtual cold mount on PROPFIND + encrypted ignored artifacts!
 	encDAVFiles, base32NormCfg := unpacktrap.EncryptFixtureTreeWithRcloneCrypt(t, rcloneBase32Input, false, map[string][]byte{
-		"青空工坊纪事/Vol.01.cbz": cryptWebDAVCBZ,
+		"青空工坊纪事/Vol.01.cbz":   cryptWebDAVCBZ,
+		"青空工坊纪事/._Vol.01.cbz": cryptWebDAVCBZ,
+		"__MACOSX/Vol.02.cbz": cryptWebDAVCBZ,
 	})
 	var encDAVZeroRel string
+	decBase32Check, err := cryptwrap.NewDecorator(base32NormCfg)
+	if err != nil {
+		t.Fatalf("NewDecorator(base32): %v", err)
+	}
 	for rel := range encDAVFiles {
-		encDAVZeroRel = rel
+		if meta, derr := decBase32Check.DecryptEntryMeta(rel, 128, false); derr == nil && meta.LogicalRelPath == "青空工坊纪事/Vol.01.cbz" {
+			encDAVZeroRel = rel
+			break
+		}
+	}
+	if encDAVZeroRel == "" {
+		t.Fatal("failed to locate encrypted WebDAV Vol.01.cbz fixture")
 	}
 	davTrap := unpacktrap.NewWebDAVServer(t, guard, "/encdav", encDAVFiles)
 	davTrap.SetZeroSizePaths(encDAVZeroRel)
 
-	// 4. Encrypted 115 (OpenList base64 + ___Obfuscated___)
+	// 4. Encrypted 115 (OpenList base64 + ___Obfuscated___) + encrypted ignored artifacts!
 	enc115Files, _ := unpacktrap.EncryptFixtureTreeWithRcloneCrypt(t, openListCfgInput, false, map[string][]byte{
-		"云端天文台/Vol.01.cbz": crypt115CBZ,
+		"云端天文台/Vol.01.cbz":   crypt115CBZ,
+		"云端天文台/._Vol.01.cbz": crypt115CBZ,
+		"@eaDir/Vol.02.cbz":  crypt115CBZ,
 	})
-	var enc115DirName, enc115FileName string
-	var enc115Bytes []byte
-	for rel, data := range enc115Files {
-		enc115DirName = path.Dir(rel)
-		enc115FileName = path.Base(rel)
-		enc115Bytes = data
-	}
 	mock115 := unpacktrap.NewOneOneFiveMock(t, guard, "115-enc-root", "115EncRoot")
-	mock115.AddDir("115-enc-root", "cid-enc-1", enc115DirName)
-	mock115.AddFile("cid-enc-1", "f-enc-1", "pc-enc-1", enc115FileName, "SHA1ENC1", enc115Bytes)
+	added115Dirs := make(map[string]string)
+	dirSeq115 := 0
+	fileSeq115 := 0
+	for rel, data := range enc115Files {
+		encDir := path.Dir(rel)
+		encFile := path.Base(rel)
+		cid, ok := added115Dirs[encDir]
+		if !ok {
+			dirSeq115++
+			cid = "cid-enc-" + string(rune('0'+dirSeq115))
+			added115Dirs[encDir] = cid
+			mock115.AddDir("115-enc-root", cid, encDir)
+		}
+		fileSeq115++
+		fid := "f-enc-" + string(rune('0'+fileSeq115))
+		mock115.AddFile(cid, fid, "pc-"+fid, encFile, "SHA1"+fid, data)
+	}
 	client115 := mock115.NewClient(t, store, logger)
 
-	// 5. Encrypted Google Drive (base32, NFD directory name + shortcut + native GDoc skipped)
+	// 5. Encrypted Google Drive (base32, NFD directory name + shortcut + native GDoc skipped + encrypted ignored artifacts)
 	encGDFiles, _ := unpacktrap.EncryptFixtureTreeWithRcloneCrypt(t, rcloneBase32Input, false, map[string][]byte{
-		nfdTitle + "/Vol.01.cbz": cryptGDriveCBZ,
+		nfdTitle + "/Vol.01.cbz":   cryptGDriveCBZ,
+		nfdTitle + "/._Vol.01.cbz": cryptGDriveCBZ,
+		"__MACOSX/Vol.02.cbz":      cryptGDriveCBZ,
 	})
 	var gdFixtures []unpacktrap.GDriveFileFixture
+	gdIdx := 0
 	for encRel, data := range encGDFiles {
+		meta, derr := decBase32Check.DecryptEntryMeta(encRel, int64(len(data)), false)
+		fid := "gd-ignored-file-" + string(rune('a'+gdIdx))
+		asShortcut := false
+		if derr == nil && meta.LogicalRelPath == nfcTitle+"/Vol.01.cbz" {
+			fid = "gd-real-target-1"
+			asShortcut = true
+		}
+		gdIdx++
 		gdFixtures = append(gdFixtures, unpacktrap.GDriveFileFixture{
 			RelPath:     encRel,
-			FileID:      "gd-real-target-1",
+			FileID:      fid,
 			ResourceKey: "rk-five-source-1",
-			AsShortcut:  true,
+			AsShortcut:  asShortcut,
 			Data:        data,
 		})
 	}
@@ -434,6 +470,25 @@ func TestZeroUnpackFiveSourcesAndCryptMatrixContract(t *testing.T) {
 		t.Fatalf("expected 0 zip_indexes rows during cold stages, got %d", zipIdxCount)
 	}
 
+	// Capture the cold (size=0) encrypted WebDAV union book BEFORE any explicit read/HEAD calibration.
+	var davUnionSeries database.Series
+	for _, s := range unionSeries {
+		if s.Name == "青空工坊纪事" {
+			davUnionSeries = s
+			break
+		}
+	}
+	if davUnionSeries.ID == "" {
+		t.Fatal("missing union series 青空工坊纪事")
+	}
+	davUnionBooks, _, err := store.BooksPage(ctx, database.BookQuery{SeriesID: davUnionSeries.ID, Unpaged: true})
+	if err != nil || len(davUnionBooks) != 1 {
+		t.Fatalf("expected 1 union book for 青空工坊纪事, got %d err=%v", len(davUnionBooks), err)
+	}
+	if davUnionBooks[0].Size != 0 {
+		t.Fatalf("expected cold union book initial size=0 before first read, got %d", davUnionBooks[0].Size)
+	}
+
 	// Armed trap self-proof: explicit ReadPage on GDrive and encrypted WebDAV MUST be blocked!
 	if _, err := archSvc.ReadPage(ctx, gdBooks[0], 1); err == nil {
 		t.Fatal("armed trap failed to block GDrive ReadPage")
@@ -451,6 +506,32 @@ func TestZeroUnpackFiveSourcesAndCryptMatrixContract(t *testing.T) {
 	guard.Reset()
 	localPlainTrap.SyncPermissions()
 	localCryptTrap.SyncPermissions()
+
+	// P1-1: Verify opening the previously cold (size=0 snapshot) encrypted WebDAV book THROUGH THE UNION BOOK
+	// syncs calibrated physical + union_book_sources.source_size + union books.size AND stores zip_indexes.version
+	// matching the calibrated union BookVersion!
+	unionColdPages, err := archSvc.ListPages(ctx, davUnionBooks[0])
+	if err != nil || len(unionColdPages) == 0 {
+		t.Fatalf("ListPages(cold union webdav book): len=%d err=%v", len(unionColdPages), err)
+	}
+	refreshedUnionCold, err := store.BookByID(ctx, davUnionBooks[0].ID)
+	if err != nil {
+		t.Fatalf("BookByID(refreshed union cold): %v", err)
+	}
+	var ubsSourceSize int64
+	if err := store.DB().QueryRowContext(ctx, `SELECT source_size FROM union_book_sources WHERE union_book_id=? AND source_book_id=?`,
+		davUnionBooks[0].ID, davBooks[0].ID).Scan(&ubsSourceSize); err != nil {
+		t.Fatalf("query union_book_sources.source_size: %v", err)
+	}
+	wantPlainSize := int64(len(cryptWebDAVCBZ))
+	if ubsSourceSize != wantPlainSize || refreshedUnionCold.Size != wantPlainSize {
+		t.Fatalf("union cold calibration mismatch: union_book_sources.source_size=%d union.size=%d want=%d",
+			ubsSourceSize, refreshedUnionCold.Size, wantPlainSize)
+	}
+	if ok, err := store.HasArchiveIndexVersion(ctx, refreshedUnionCold.ID, archive.BookVersion(refreshedUnionCold)); err != nil || !ok {
+		t.Fatalf("expected union zip_indexes.version to match calibrated BookVersion %q (ok=%v err=%v)",
+			archive.BookVersion(refreshedUnionCold), ok, err)
+	}
 
 	for _, tc := range []struct {
 		label string
@@ -512,4 +593,107 @@ func TestZeroUnpackFiveSourcesAndCryptMatrixContract(t *testing.T) {
 		t.Fatalf("expected disarmed GDrive traffic to hit trap")
 	}
 	guard.AssertZeroViolations(t, "disarmed-five-source-crypt-reads")
+}
+
+// TestGDriveObfuscateKanaDakutenPreservesRawRelPath verifies P2-1:
+// obfuscate-mode ciphertexts containing combining kana/dakuten characters must pass
+// Entry.RawRelPath (pre-NFC) into DecryptEntryMeta before NFC normalization.
+func TestGDriveObfuscateKanaDakutenPreservesRawRelPath(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "gd-obf.db"))
+	if err != nil {
+		t.Fatalf("OpenTestStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	obfCfgInput := cryptwrap.Config{
+		Enabled:                 true,
+		Password:                "obfuscate-kana-secret",
+		Password2:               "obfuscate-kana-salt",
+		FilenameEncryption:      cryptwrap.FilenameEncryptionObfuscate,
+		DirectoryNameEncryption: true,
+		FilenameEncoding:        cryptwrap.FilenameEncodingBase32,
+		EncryptedSuffix:         ".bin",
+	}
+
+	// Choose a plain title with NFD decomposed kana + dakuten/handakuten (e.g. か + U+3099, は + U+309A)
+	// and verify scanGDrive decrypts via Entry.RawRelPath to NFC without corrupting obfuscated runes.
+	plainCBZ := buildZeroUnpackCBZ(t, 70, 130, 190)
+	plainNFDSeries := norm.NFD.String("がぎぐげごぱぴぷぺぽ")
+	plainNFCSeries := norm.NFC.String("がぎぐげごぱぴぷぺぽ")
+	encFiles, obfNormCfg := unpacktrap.EncryptFixtureTreeWithRcloneCrypt(t, obfCfgInput, false, map[string][]byte{
+		plainNFDSeries + "/Vol.01.cbz": plainCBZ,
+	})
+
+	guard := unpacktrap.New()
+	var gdFixtures []unpacktrap.GDriveFileFixture
+	for encRel, data := range encFiles {
+		gdFixtures = append(gdFixtures, unpacktrap.GDriveFileFixture{
+			RelPath: encRel,
+			FileID:  "gd-obf-file-1",
+			Data:    data,
+		})
+	}
+	gdMock := unpacktrap.NewGDriveMock(t, guard, gdFixtures, false)
+	gdMgr := gdrive.NewManager(store, gdMock.ManagerOption())
+	t.Cleanup(gdMgr.Close)
+
+	gdAcct, err := store.UpsertGDriveAccount(ctx, database.GDriveAccountSecret{
+		GDriveAccount: database.GDriveAccount{
+			Name:          "ObfGDrive",
+			AuthMode:      database.GDriveAuthModeTokenJSON,
+			RatePerSecond: 100,
+		},
+		TokenJSON: `{"access_token":"mock-gd-access-token","token_type":"Bearer","refresh_token":"mock-ref","expiry":"2030-01-01T00:00:00Z"}`,
+	}, false)
+	if err != nil {
+		t.Fatalf("UpsertGDriveAccount: %v", err)
+	}
+	lib := database.Library{
+		ID:              id.NewTSID(),
+		Name:            "GDrive Obfuscate Kana",
+		ProviderType:    database.ProviderGDrive,
+		GDriveAccountID: gdAcct.ID,
+		RootCID:         "gdrive:" + gdAcct.ID + ":/",
+		RootPath:        "/",
+		Enabled:         true,
+	}
+	if err := store.UpsertLibrary(ctx, lib); err != nil {
+		t.Fatalf("UpsertLibrary: %v", err)
+	}
+	if err := store.UpdateLibraryCryptSecret(ctx, lib.ID, database.LibraryCryptSecret{
+		Enabled:                 obfNormCfg.Enabled,
+		Password:                obfNormCfg.Password,
+		Password2:               obfNormCfg.Password2,
+		FilenameEncryption:      obfNormCfg.FilenameEncryption,
+		DirectoryNameEncryption: obfNormCfg.DirectoryNameEncryption,
+		FilenameEncoding:        obfNormCfg.FilenameEncoding,
+		EncryptedSuffix:         obfNormCfg.EncryptedSuffix,
+	}, false); err != nil {
+		t.Fatalf("UpdateLibraryCryptSecret: %v", err)
+	}
+
+	scanMgr := scanner.New(store, nil, logger).WithGDrive(gdMgr)
+	t.Cleanup(scanMgr.Close)
+
+	run, err := scanMgr.StartLibrary(ctx, lib.ID, "manual")
+	if err != nil {
+		t.Fatalf("StartLibrary: %v", err)
+	}
+	done := waitScanRunDone(t, ctx, scanMgr, run.ID)
+	if done.Status != "success" || done.SeriesSeen != 1 || done.BooksSeen != 1 {
+		t.Fatalf("obfuscate kana scan failed: %+v", done)
+	}
+	guard.AssertZeroHits(t, "gdrive-obfuscate-kana-scan")
+
+	seriesList, _, err := store.SeriesPage(ctx, database.SeriesQuery{LibraryIDs: []string{lib.ID}, Size: 10})
+	if err != nil || len(seriesList) != 1 {
+		t.Fatalf("SeriesPage: len=%d err=%v", len(seriesList), err)
+	}
+	if seriesList[0].Name != plainNFCSeries {
+		t.Fatalf("decrypted obfuscate series name = %q, want NFC %q", seriesList[0].Name, plainNFCSeries)
+	}
 }

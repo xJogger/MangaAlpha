@@ -464,6 +464,7 @@ function createV34Harness(options = {}) {
   const seriesDetailSlice = extractSlice('  // --- Series Detail View (/series/:id) ---', '  // --- Metadata Edit Modal ---');
   const bookDetailSlice = extractSlice('  // --- Book Detail View (/book/:id & /books/:id) ---', '  // --- Admin Console (/admin) ---');
   const adminOverviewSlice = options.includeAdminOverview ? extractSlice('  async function renderAdminOverview(', '  let sourcesRenderSeq = 0;') : '';
+  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const adminLibsSlice = extractSlice('  // --- Admin Libraries Tab ---', '  async function browse115Drawer(');
   const scraperSlice = extractSlice('  // --- Admin Bangumi Scraper Center ---', '  // --- Admin Jobs Tab (Adaptive Polling ONLY when active!) ---');
   const adminJobsSlice = extractSlice('  // --- Admin Jobs Tab (Adaptive Polling ONLY when active!) ---', '  // --- Admin Cache & Settings Tab ---');
@@ -648,7 +649,7 @@ function createV34Harness(options = {}) {
   if (options.includeAdminOverview) vm.runInContext(adminOverviewSlice, ctx);
   if (options.includeAdminLibraries) {
     const chainHelper = options.includeScraper ? '' : extractSlice('  function extNormalizeChain(', '  function extDeriveRepoPRURL(');
-    vm.runInContext(chainHelper + '\n' + adminLibsSlice, ctx);
+    vm.runInContext(chainHelper + '\n' + cryptSectionSlice + '\n' + adminLibsSlice, ctx);
   }
   if (options.includeScraper) vm.runInContext(scraperSlice, ctx);
   if (options.includeAdminJobs) vm.runInContext(adminJobsSlice, ctx);
@@ -1746,6 +1747,7 @@ test('admin libraries supports oneshotsDirectory quick-fill, create/edit payload
     apiHandler: async (url) => {
       if (url === '/admin/api/libraries') return libs;
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url === '/admin/api/schedules') return { timezone: 'Asia/Shanghai', schedules: {} };
       return {};
     },
@@ -2301,6 +2303,7 @@ test('union creation checks both One-Shots fields and editing submits the shared
     apiHandler: async (url, opts) => {
       if (url === '/admin/api/libraries' && !opts.method) return libraries;
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url.endsWith('/union') && opts.method === 'PUT') return { regrouped: true, regroupMovedBooks: 3 };
       if (url.endsWith('/standard') && opts.method === 'PUT') return { regroupNeedsRescan: true };
       return {};

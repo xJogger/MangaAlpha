@@ -130,7 +130,7 @@ jobs:
             -ldflags="-s -w${extra_ldflags} -X github.com/xJogger/fake-komga-115/internal/buildinfo.Version=${tag}" \
             -o "dist/${package}/${executable}" \
             ./cmd/server
-          cp README.md LICENSE SECURITY.md AGENTS.md "dist/${package}/"
+          cp README.md README_EN.md LICENSE SECURITY.md AGENTS.md "dist/${package}/"
           cp web/reader/LICENSE "dist/${package}/LICENSE-Suwayomi-MPL-2.0.txt"
           cp internal/httpserver/static/ui/LICENSE-LXGW-WenKai-OFL.txt "dist/${package}/LICENSE-LXGW-WenKai-OFL.txt"
           mkdir -p "dist/${package}/docs/release-notes" "dist/${package}/web/reader"

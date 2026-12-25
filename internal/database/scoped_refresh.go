@@ -581,7 +581,9 @@ FROM series WHERE id IN (?...)`, len(chunk)), args...)
 					candidateEmptySeries[eb.SeriesID] = struct{}{}
 					affectedSeriesSet[db.SeriesID] = struct{}{}
 				}
-				if db.Size == 0 && db.NeedSizeCalibration && eb.Size > 0 && eb.RawSize > 32 && !eb.NeedSizeCalibration {
+				sha1Changed := db.SHA1 != eb.SHA1 && !(eb.SHA1 == "" && db.SHA1 != "")
+				modChanged := db.FileModifiedAt != SanitizeFileTimeString(nullStrVal(eb.FileModifiedAt), batchTime)
+				if !modChanged && !sha1Changed && db.Size == 0 && db.NeedSizeCalibration && eb.Size > 0 && eb.RawSize > 32 && !eb.NeedSizeCalibration {
 					db.Size = eb.Size
 					db.RawSize = eb.RawSize
 					db.NeedSizeCalibration = false
@@ -590,8 +592,6 @@ FROM series WHERE id IN (?...)`, len(chunk)), args...)
 					db.ResourceKey = eb.ResourceKey
 				}
 				sizeChanged := db.Size != eb.Size && !(db.Size == 0 && eb.Size > 0)
-				sha1Changed := db.SHA1 != eb.SHA1 && !(eb.SHA1 == "" && db.SHA1 != "")
-				modChanged := db.FileModifiedAt != SanitizeFileTimeString(nullStrVal(eb.FileModifiedAt), batchTime)
 				existingCreated := NormalizeStoredBatchMillis(eb.CreatedAt, batchTime)
 				existingContent := NormalizeStoredBatchMillis(firstNonEmpty(eb.ContentUpdatedAt, eb.CreatedAt), batchTime)
 				if sizeChanged || sha1Changed || modChanged {

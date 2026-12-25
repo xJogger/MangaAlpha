@@ -1921,6 +1921,7 @@ test('v4.2 Item 10 & 11: hidden libraries are excluded from chain rematch alerts
       }
       if (url === '/admin/api/libraries') return libsPayload;
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url === '/admin/api/schedules') return { schedules: [], serverTimezone: 'UTC' };
       if (url === '/admin/api/metadata/overview') return { sources: [], libraryChains: {}, chainCandidates: [] };
       if (url === '/admin/api/metadata/chain-reminder/dismiss' && opts.method === 'POST') {
@@ -2232,6 +2233,7 @@ function createFakeDOM() {
 
 test('F3: Admin Libraries sweep modal (1A/2A/3A/4A), remembered fast-path, batch sweep, edit sweep prefs, and pipeline trigger badge', async () => {
   const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
+  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
   const jobsSlice = extractSlice('  function paintAdminJobs(', '  // --- Admin Cache & Settings Tab ---');
 
@@ -2315,6 +2317,7 @@ test('F3: Admin Libraries sweep modal (1A/2A/3A/4A), remembered fast-path, batch
       requests.push([url, method, opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
       if (url === '/admin/api/libraries') return libraries;
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url === '/admin/api/schedules') return { timezone: 'Asia/Shanghai', schedules };
       if (url === '/admin/api/sweep-prefs') return { prefs: JSON.parse(JSON.stringify(sweepPrefs)) };
       if (url === '/admin/api/metadata/overview') return { sources: [], libraryChains: {} };
@@ -2344,7 +2347,7 @@ test('F3: Admin Libraries sweep modal (1A/2A/3A/4A), remembered fast-path, batch
     },
   });
 
-  vm.runInNewContext(`${actionMenuSlice}\n${libSlice}\n${jobsSlice}\nthis.renderAdminLibraries = renderAdminLibraries;\nthis.paintAdminJobs = paintAdminJobs;`, ctx);
+  vm.runInNewContext(`${actionMenuSlice}\n${cryptSectionSlice}\n${libSlice}\n${jobsSlice}\nthis.renderAdminLibraries = renderAdminLibraries;\nthis.paintAdminJobs = paintAdminJobs;`, ctx);
   await ctx.renderAdminLibraries(body);
 
   // 1. Top batch bar has disabled 扫库 (0) and 单独操作 ▾ action-menu trigger initially
@@ -2489,6 +2492,7 @@ test('F3: Admin Libraries sweep modal (1A/2A/3A/4A), remembered fast-path, batch
 
 test('R2-P1: 单独操作 ▾ action menu clamps within 360px viewport, handles Escape/outside/mutual-exclusion, keeps online checkbox open & remembers state', async () => {
   const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
+  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
 
   // Part A: 360px viewport clamping, disabled trigger guard, click-outside, Escape, mutual exclusion, and non-item checkbox click staying open
@@ -2643,7 +2647,7 @@ test('R2-P1: 单独操作 ▾ action menu clamps within 360px viewport, handles 
         return {};
       },
     });
-    vm.runInNewContext(`${actionMenuSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
+    vm.runInNewContext(`${actionMenuSlice}\n${cryptSectionSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
     await ctx.renderAdminLibraries(body);
 
     // Check online checkbox for lib-1 and click incremental scrape inside its action menu
@@ -2678,6 +2682,7 @@ test('R2-P1: 单独操作 ▾ action menu clamps within 360px viewport, handles 
 test('v4.5.1 Watch UI: openSweepModal shows checkbox only when supported, saves watchEnabled without remember, and links guide when unsupported', async () => {
   const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
   const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
+  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
 
   const libraries = [
@@ -2735,6 +2740,7 @@ test('v4.5.1 Watch UI: openSweepModal shows checkbox only when supported, saves 
       requests.push([url, method, opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
       if (url === '/admin/api/libraries') return libraries;
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
       if (url === '/admin/api/sweep-prefs') return { prefs: {} };
       if (url === '/admin/api/metadata/overview') return { sources: [], libraryChains: {} };
@@ -2751,7 +2757,7 @@ test('v4.5.1 Watch UI: openSweepModal shows checkbox only when supported, saves 
     },
   });
 
-  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
+  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${cryptSectionSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
   await ctx.renderAdminLibraries(body);
 
   // 1. Supported local library sweep: renders checkbox, defaults unchecked, saves PUT watchEnabled=true EVEN WITHOUT remember!
@@ -2811,6 +2817,7 @@ test('v4.5.1 Watch UI: openSweepModal shows checkbox only when supported, saves 
 test('v4.5.1 Watch UI: create/edit library modals probe mount support, toggle/disable watchEnabled, and show 实时监控 card badge', async () => {
   const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
   const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
+  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
 
   const libraries = [
@@ -2867,6 +2874,7 @@ test('v4.5.1 Watch UI: create/edit library modals probe mount support, toggle/di
       requests.push([url, method, opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
       if (url === '/admin/api/libraries') return libraries;
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
       if (url === '/admin/api/sweep-prefs') return { prefs: {} };
       if (url === '/admin/api/metadata/overview') return { sources: [], libraryChains: {} };
@@ -2883,7 +2891,7 @@ test('v4.5.1 Watch UI: create/edit library modals probe mount support, toggle/di
     },
   });
 
-  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
+  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${cryptSectionSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
   await ctx.renderAdminLibraries(body);
 
   // 1. Both standalone local card and expanded union local sub-library card render 实时监控 badge
@@ -2984,6 +2992,7 @@ test('v4.5.1 Sources Tab CD2 Card: collapsed default, status badges, test connec
       requests.push([url, method, opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
       if (url === '/admin/api/account') return { hasRefreshToken: true, hasAccessToken: true, updatedAt: '2026-12-16T12:00:00Z' };
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url === '/admin/api/cd2-watch' && method === 'GET') return initialCD2;
       if (url === '/admin/api/libraries') return libs;
       if (url === '/admin/api/cd2-watch/test' && method === 'POST') {
@@ -3079,6 +3088,7 @@ test('v4.5.1 Sources Tab CD2 Card: collapsed default, status badges, test connec
 test('v4.5.1 R2-P1-1: bindLocalWatchField flushes in-flight/debounced probe before create/edit submit and restores button on error', async () => {
   const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
   const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
+  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
 
   const libraries = [
@@ -3131,6 +3141,7 @@ test('v4.5.1 R2-P1-1: bindLocalWatchField flushes in-flight/debounced probe befo
       requests.push([url, method, opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
       if (url === '/admin/api/libraries' && method === 'GET') return libraries;
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
       if (url === '/admin/api/sweep-prefs') return { prefs: {} };
       if (url === '/admin/api/metadata/overview') return { sources: [], libraryChains: {} };
@@ -3151,7 +3162,7 @@ test('v4.5.1 R2-P1-1: bindLocalWatchField flushes in-flight/debounced probe befo
     },
   });
 
-  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
+  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${cryptSectionSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
   await ctx.renderAdminLibraries(body);
 
   // 1. Edit modal: clicking #el-save while immediate probe is still in-flight MUST await flush() and preserve watchEnabled=true
@@ -3210,6 +3221,7 @@ test('v4.5.1 R2-P1-1: bindLocalWatchField flushes in-flight/debounced probe befo
 test('v4.5.1 R2-P2-1: openSweepModal refreshes cards after partial watch failure or failed sweep, and data-lib-edit reads live libByID', async () => {
   const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
   const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
+  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
 
   const libraries = [
@@ -3268,6 +3280,7 @@ test('v4.5.1 R2-P2-1: openSweepModal refreshes cards after partial watch failure
         return libraries.map((x) => ({ ...x }));
       }
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
       if (url === '/admin/api/sweep-prefs') return { prefs: {} };
       if (url === '/admin/api/metadata/overview') return { sources: [], libraryChains: {} };
@@ -3291,7 +3304,7 @@ test('v4.5.1 R2-P2-1: openSweepModal refreshes cards after partial watch failure
     },
   });
 
-  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
+  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${cryptSectionSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
   await ctx.renderAdminLibraries(body);
   assert.equal(librariesGetCount, 1);
 
@@ -3374,6 +3387,7 @@ test('v4.5.1 R2-P2-2 & R2-Nit-1: CD2 token/clearToken mutual exclusion and load-
       requests.push([url, method, opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
       if (url === '/admin/api/account') return { hasRefreshToken: true, hasAccessToken: true, updatedAt: '2026-12-16T12:00:00Z' };
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url === '/admin/api/libraries') return [{ id: 'lib-115', name: '115主库', providerType: '115', enabled: true }];
       if (url === '/admin/api/cd2-watch' && method === 'GET') {
         if (failCD2Get) throw new Error('500 internal error');
@@ -3447,6 +3461,7 @@ test('v4.5.1 R2-P2-2 & R2-Nit-1: CD2 token/clearToken mutual exclusion and load-
 test('v4.5.2 2-P2-1 & 2-P2-3: library cards render 3-state watchStatus and edit modal preserves watchEnabled on transient probe error', async () => {
   const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
   const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
+  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
 
   const libraries = [
@@ -3507,6 +3522,7 @@ test('v4.5.2 2-P2-1 & 2-P2-3: library cards render 3-state watchStatus and edit 
       requests.push([url, method, opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
       if (url === '/admin/api/libraries' && method === 'GET') return libraries;
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
       if (url === '/admin/api/sweep-prefs') return { prefs: {} };
       if (url === '/admin/api/metadata/overview') return { sources: [], libraryChains: {} };
@@ -3522,7 +3538,7 @@ test('v4.5.2 2-P2-1 & 2-P2-3: library cards render 3-state watchStatus and edit 
     },
   });
 
-  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
+  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${cryptSectionSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
   await ctx.renderAdminLibraries(body);
 
   // 1. 3-state watchStatus badges + degraded lastError detail line (zero hardcoded colors)
@@ -3567,6 +3583,7 @@ test('v4.5.2 2-P2-1 & 2-P2-3: library cards render 3-state watchStatus and edit 
 test('delete library modal defaults retain_user_records checked and passes ?retain_user_records=0 when unchecked', async () => {
   const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
   const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
+  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
 
   const libraries = [
@@ -3611,6 +3628,7 @@ test('delete library modal defaults retain_user_records checked and passes ?reta
       requests.push([url, method]);
       if (url === '/admin/api/libraries' && method === 'GET') return libraries;
       if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
       if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
       if (url === '/admin/api/sweep-prefs') return { prefs: {} };
       if (url === '/admin/api/metadata/overview') return { sources: [], libraryChains: {} };
@@ -3618,7 +3636,7 @@ test('delete library modal defaults retain_user_records checked and passes ?reta
     },
   });
 
-  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
+  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${cryptSectionSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
   await ctx.renderAdminLibraries(body);
 
   // 1. Clicking delete opens modal with default-checked retention checkbox and sends DELETE without ?retain_user_records=0
@@ -3650,6 +3668,158 @@ test('delete library modal defaults retain_user_records checked and passes ?reta
     requests.some(([u, m]) => u === '/admin/api/libraries/lib-phys?retain_user_records=0' && m === 'DELETE'),
     'unchecked confirmation must call DELETE /admin/api/libraries/lib-phys?retain_user_records=0',
   );
+});
+
+test('P0-1 / P2-2 / P2-4 UI: crypt disables local watch, edit exposes clearPassword2, and openGDriveModal cleans up message listener & updates Client ID label', async () => {
+  const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
+  const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
+  const gdriveModalSlice = extractSlice('  let activeGDriveOAuthMsgCleanup = null;', '  function openWebDAVModal(');
+  const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
+
+  const libraries = [
+    {
+      id: 'lib-crypt-local',
+      name: '加密本地库',
+      providerType: 'local',
+      rootPath: '/data/crypt',
+      enabled: true,
+      watchEnabled: false,
+      cryptEnabled: true,
+      hasCryptPassword: true,
+      hasCryptPassword2: true,
+      cryptFilenameEncryption: 'standard',
+      cryptDirectoryNameEncryption: true,
+      cryptFilenameEncoding: 'base64',
+      cryptEncryptedSuffix: '.bin',
+      seriesCount: 1,
+      bookCount: 2,
+      comicBytes: 100,
+    },
+  ];
+  const requests = [];
+  const winListeners = [];
+  const { doc, makeContainer } = createFakeDOM();
+  const body = makeContainer('admin-body');
+  const modalBody = makeContainer('modal-body');
+  const modalFoot = makeContainer('modal-foot');
+
+  const ctx = vm.createContext({
+    document: doc,
+    window: {
+      location: { origin: 'http://127.0.0.1:25600' },
+      addEventListener(type, fn) { winListeners.push({ type, fn }); },
+      removeEventListener(type, fn) {
+        const idx = winListeners.findIndex((x) => x.type === type && x.fn === fn);
+        if (idx >= 0) winListeners.splice(idx, 1);
+      },
+      open() {},
+    },
+    navigator: { userAgent: 'Mozilla/5.0' },
+    location: { pathname: '/admin', search: '?tab=libraries', origin: 'http://127.0.0.1:25600' },
+    CSS: { escape: (v) => String(v) },
+    routeSeq: 1,
+    state: { routeSeq: 1, auth: { userId: 'u-admin', isAdmin: true }, libraries: [], extMetaBatchSubmitting: false, adminTab: 'libraries' },
+    currentUserId: () => 'u-admin',
+    esc: (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'),
+    fmtBytes: () => '0 B',
+    fmtTime: () => '-',
+    providerLabel: (p) => p,
+    formatScheduleSummary: () => '',
+    extNormalizeChain: () => [],
+    openLibraryChainModal: () => {},
+    openBatchMaintModal: () => {},
+    confirmModal: async () => true,
+    toast: () => {},
+    navigate: () => {},
+    closeModal: () => {
+      modalBody.isConnected = false;
+      modalBody.innerHTML = '';
+      modalFoot.innerHTML = '';
+    },
+    setTimeout: (fn) => { fn(); return 1; },
+    clearTimeout: () => {},
+    openModal: (cfg) => {
+      modalBody.isConnected = true;
+      modalBody.innerHTML = cfg.bodyHTML || '';
+      modalFoot.innerHTML = cfg.footHTML || '';
+      if (cfg.onMount) cfg.onMount(modalBody);
+    },
+    api: async (url, opts = {}) => {
+      const method = (opts.method || 'GET').toUpperCase();
+      requests.push([url, method, opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
+      if (url === '/admin/api/libraries' && method === 'GET') return libraries;
+      if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/gdrive-accounts') return [];
+      if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
+      if (url === '/admin/api/sweep-prefs') return { prefs: {} };
+      if (url === '/admin/api/metadata/overview') return { sources: [], libraryChains: {} };
+      if (url === '/admin/api/localfs/probe' && method === 'POST') {
+        return { kind: 'local_native', fsType: 'ext4', watchSupported: true };
+      }
+      return {};
+    },
+  });
+
+  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${gdriveModalSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;\nthis.openGDriveModal = openGDriveModal;`, ctx);
+  await ctx.renderAdminLibraries(body);
+
+  // 1. Create modal: enabling Crypt automatically unchecks & disables local watch with hint
+  doc.getElementById('lib-create-open-btn').onclick();
+  doc.getElementById('nl-provider').value = 'local';
+  doc.getElementById('nl-provider').onchange();
+  doc.getElementById('nl-local-path').value = '/data/ext4';
+  await doc.getElementById('nl-local-path').onchange();
+  assert.equal(doc.getElementById('nl-watch-enabled').disabled, false);
+  doc.getElementById('nl-watch-enabled').checked = true;
+  doc.getElementById('nl-watch-enabled').onchange();
+
+  const nlCryptCb = doc.getElementById('nl-crypt-enabled');
+  nlCryptCb.checked = true;
+  nlCryptCb.onchange();
+  assert.equal(doc.getElementById('nl-watch-enabled').disabled, true);
+  assert.equal(doc.getElementById('nl-watch-enabled').checked, false);
+  assert.match(doc.getElementById('nl-watch-hint').textContent, /加密书库不支持实时单目录监听/);
+
+  // 2. Edit encrypted library with hasCryptPassword2=true: watch disabled without probing, clearPassword2 checkbox works
+  requests.length = 0;
+  body.querySelector('button[data-lib-edit]').onclick();
+  await flushMicrotasks();
+  assert.equal(requests.some(([u]) => u === '/admin/api/localfs/probe'), false, 'encrypted local edit must not probe watch');
+  assert.equal(doc.getElementById('el-watch-enabled').disabled, true);
+  assert.match(doc.getElementById('el-watch-hint').textContent, /加密书库不支持实时单目录监听/);
+  const clearPw2 = doc.getElementById('el-crypt-clear-pw2');
+  assert.ok(clearPw2, 'expected #el-crypt-clear-pw2 checkbox when hasCryptPassword2 is true');
+  clearPw2.checked = true;
+  clearPw2.onchange();
+  requests.length = 0;
+  await doc.getElementById('el-save').onclick();
+  const putCrypt = requests.find(([u, m]) => u === '/admin/api/libraries/lib-crypt-local' && m === 'PUT');
+  assert.ok(putCrypt);
+  assert.equal(putCrypt[2].watchEnabled, false);
+  assert.equal(putCrypt[2].crypt.clearPassword2, true);
+
+  // 3. openGDriveModal: singleton message listener cleans up on reopen & disconnected self-cleanup + syncMode updates label
+  ctx.openGDriveModal(null, () => {});
+  assert.equal(winListeners.filter((x) => x.type === 'message').length, 1);
+  const modeSel = doc.getElementById('gd-mode');
+  modeSel.value = 'token_json';
+  modeSel.onchange();
+  const gdLabel = modalBody.querySelector('label[for="gd-client-id"]');
+  assert.ok(gdLabel && /可选/.test(gdLabel.textContent), 'syncMode(token_json) must update Client ID label');
+  modeSel.value = 'oauth';
+  modeSel.onchange();
+  assert.equal(gdLabel.textContent, 'Client ID');
+
+  // Reopening replaces previous listener without leaking
+  ctx.openGDriveModal(null, () => {});
+  assert.equal(winListeners.filter((x) => x.type === 'message').length, 1, 'reopening openGDriveModal must not leak window message listeners');
+
+  // Closing modal (modalBody.isConnected=false) causes next message event to self-cleanup
+  ctx.closeModal();
+  const activeListener = winListeners.find((x) => x.type === 'message');
+  assert.ok(activeListener);
+  activeListener.fn({ origin: 'http://127.0.0.1:25600', data: { type: 'mangaalpha-gdrive-oauth', ok: true } });
+  assert.equal(winListeners.filter((x) => x.type === 'message').length, 0, 'disconnected modal must self-cleanup message listener');
 });
 
 

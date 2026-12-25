@@ -45,6 +45,7 @@ var (
 	rePrintfVerbs      = regexp.MustCompile(`%(?:%|[-+# 0]*(?:\[\d+\])?(?:\d+)?(?:\.\d+)?[vTtbcdoqxXUeEfFgGsp])`)
 	reIndexedVerb      = regexp.MustCompile(`^%[-+# 0]*\[(\d+)\]`)
 	reSQLTableRef      = regexp.MustCompile(`(?i)\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:main\.|temp\.)?["` + "`" + `]?([a-zA-Z_][a-zA-Z0-9_]*)["` + "`" + `]?`)
+	reSQLCTEDef        = regexp.MustCompile(`(?i)(?:\bWITH(?:\s+RECURSIVE)?\s+|,\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\(`)
 )
 
 func explainSQLStatement(db *sql.DB, stmt string) error {
@@ -918,10 +919,19 @@ func isDDLOrAdminKeyword(kw string) bool {
 }
 
 func referencedTables(stmt string) map[string]bool {
+	ctes := make(map[string]bool)
+	for _, m := range reSQLCTEDef.FindAllStringSubmatch(stmt, -1) {
+		if len(m) >= 2 {
+			ctes[strings.ToLower(m[1])] = true
+		}
+	}
 	tables := make(map[string]bool)
 	for _, m := range reSQLTableRef.FindAllStringSubmatch(stmt, -1) {
 		if len(m) >= 2 {
-			tables[strings.ToLower(m[1])] = true
+			name := strings.ToLower(m[1])
+			if !ctes[name] {
+				tables[name] = true
+			}
 		}
 	}
 	return tables
@@ -1127,9 +1137,30 @@ func TestSQLExplainStaticGate(t *testing.T) {
 			"books":         true,
 			"book_progress": true,
 		}
+		mainCatalogTables := map[string]bool{
+			"json_each":     true,
+			"sqlite_master": true,
+		}
+		mRows, err := mainDB.Query(`SELECT lower(name) FROM sqlite_master WHERE type IN ('table','view')`)
+		if err != nil {
+			t.Fatalf("list mainDB tables: %v", err)
+		}
+		defer func() { _ = mRows.Close() }()
+		for mRows.Next() {
+			var tbl string
+			if err := mRows.Scan(&tbl); err != nil {
+				t.Fatalf("scan mainDB table: %v", err)
+			}
+			mainCatalogTables[tbl] = true
+		}
+		if err := mRows.Err(); err != nil {
+			t.Fatalf("iterate mainDB tables: %v", err)
+		}
+
 		calls := extractPackageSQLCalls(t, filepath.Join("..", "extmeta"))
 		var stats sqlExtractStats
 		stats.TotalCalls = len(calls)
+		galleryAuthorExplained := 0
 
 		for _, call := range calls {
 			if call.Dynamic {
@@ -1147,15 +1178,18 @@ func TestSQLExplainStaticGate(t *testing.T) {
 					continue
 				}
 				tables := referencedTables(stmt)
+				isMainCatalogFile := call.File != "komga_sqlite.go" && call.File != "komga_index.go" && call.File != "schema.go"
 				var targetDB *sql.DB
 				switch {
 				case allTablesAllowed(tables, sidecarTables):
 					targetDB = sidecarDB
 				case call.File == "library_export.go" && allTablesAllowed(tables, exportTables):
 					targetDB = exportDB
+				case isMainCatalogFile && allTablesAllowed(tables, mainCatalogTables):
+					targetDB = mainDB
 				default:
 					// Queries against dynamic upstream third-party SQLite schemas (gallery/komga)
-					// or main catalog tables are out of scope for sidecar/export schema checks.
+					// are out of scope for sidecar/export/main schema checks.
 					stats.SkippedScoped++
 					continue
 				}
@@ -1164,13 +1198,19 @@ func TestSQLExplainStaticGate(t *testing.T) {
 						call.File, call.Line, call.Method, err, summarizeSQLForError(stmt))
 				}
 				stats.Explained++
+				if call.File == "manager_gallery_authors.go" && targetDB == mainDB {
+					galleryAuthorExplained++
+				}
 			}
 		}
 
-		t.Logf("ExtmetaSidecarAndExport EXPLAIN gate: totalCalls=%d explained=%d skippedDDL=%d skippedDynamic=%d skippedUpstream=%d",
-			stats.TotalCalls, stats.Explained, stats.SkippedDDL, stats.SkippedDyn, stats.SkippedScoped)
+		t.Logf("ExtmetaSidecarAndExport EXPLAIN gate: totalCalls=%d explained=%d galleryAuthorMainExplained=%d skippedDDL=%d skippedDynamic=%d skippedUpstream=%d",
+			stats.TotalCalls, stats.Explained, galleryAuthorExplained, stats.SkippedDDL, stats.SkippedDyn, stats.SkippedScoped)
 		if stats.Explained < 20 {
 			t.Fatalf("ExtmetaSidecarAndExport EXPLAIN coverage too low: got %d statements, want >= 20", stats.Explained)
+		}
+		if galleryAuthorExplained < 7 {
+			t.Fatalf("manager_gallery_authors.go mainDB EXPLAIN coverage too low: got %d statements, want >= 7", galleryAuthorExplained)
 		}
 	})
 

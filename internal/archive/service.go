@@ -489,6 +489,26 @@ func (s *Service) readPageDirect(ctx context.Context, book database.Book, pageNu
 	return page, nil
 }
 
+func (s *Service) syncCalibratedUnionBookSize(ctx context.Context, book, cand database.Book) database.Book {
+	if s.store == nil || book.Size > 0 {
+		return book
+	}
+	if refreshed, err := s.store.BookByID(ctx, book.ID); err == nil && refreshed.Size > 0 {
+		book.Size = refreshed.Size
+		return book
+	}
+	if cand.ID != "" && cand.ID != book.ID {
+		if refreshedCand, err := s.store.BookByID(ctx, cand.ID); err == nil && refreshedCand.Size > 0 {
+			book.Size = refreshedCand.Size
+			return book
+		}
+	}
+	if cand.Size > 0 {
+		book.Size = cand.Size
+	}
+	return book
+}
+
 func (s *Service) syncUnionIndexSummary(ctx context.Context, unionBook database.Book, epubMode string, pageCount int, duration time.Duration) {
 	if s.store == nil || pageCount <= 0 {
 		return
@@ -524,6 +544,7 @@ func (s *Service) ListPages(ctx context.Context, book database.Book) ([]PageEntr
 		s.queueComicInfo(ctx, cand, book, hint, err)
 		if err == nil {
 			if isUnion {
+				book = s.syncCalibratedUnionBookSize(ctx, book, cand)
 				s.syncUnionIndexSummary(ctx, book, effectiveEPUBMode(cand, book), len(pages), time.Since(started))
 			}
 			return pages, nil
@@ -578,6 +599,7 @@ func (s *Service) VerifyAndBindBookPassword(ctx context.Context, book database.B
 				}
 			}
 			if isUnion {
+				book = s.syncCalibratedUnionBookSize(ctx, book, cand)
 				s.syncUnionIndexSummary(ctx, book, "", len(pages), time.Since(started))
 			}
 			return len(pages), nil
@@ -620,6 +642,7 @@ func (s *Service) readPage(ctx context.Context, book database.Book, pageNumber i
 		s.queueComicInfo(ctx, cand, book, hint, err)
 		if err == nil {
 			if isUnion && page.TotalPages > 0 {
+				book = s.syncCalibratedUnionBookSize(ctx, book, cand)
 				if ok, _ := s.store.HasArchiveIndexVersion(ctx, book.ID, BookVersion(book)); !ok {
 					s.syncUnionIndexSummary(ctx, book, effectiveEPUBMode(cand, book), page.TotalPages, time.Since(started))
 				}

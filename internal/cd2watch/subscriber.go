@@ -480,8 +480,8 @@ func (s *Subscriber) lookupPhysicalLibrary(ctx context.Context, libraryID string
 	}
 	cache := make(map[string]database.Library, len(libs))
 	for _, lib := range libs {
-		// Reject hidden libraries and union libraries (must target a physical library).
-		if !lib.Enabled || lib.EffectiveProvider() == database.ProviderUnion {
+		// Reject hidden, union, encrypted, and Google Drive libraries (incremental path ingest unsupported).
+		if !lib.Enabled || lib.EffectiveProvider() == database.ProviderUnion || lib.EffectiveProvider() == database.ProviderGDrive || lib.CryptEnabled {
 			continue
 		}
 		cache[lib.ID] = lib

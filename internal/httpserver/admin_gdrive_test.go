@@ -217,4 +217,110 @@ func TestAdminGDriveAccountsAndLibraryCryptAPI(t *testing.T) {
 	if err != nil || sec.Password != obsPW || sec.Password2 == "" {
 		t.Fatalf("expected preserved obscured crypt passwords, got %+v err=%v", sec, err)
 	}
+
+	// P2-2: Editing encrypted library with clearPassword2:true MUST clear stored password2 while preserving primary password.
+	clearRec := doAdmin(http.MethodPut, "/admin/api/libraries/"+createdLib.ID, map[string]any{
+		"name": "GD Crypt Comics Renamed",
+		"crypt": map[string]any{
+			"enabled":                 true,
+			"clearPassword2":          true,
+			"filenameEncryption":      "standard",
+			"directoryNameEncryption": true,
+			"filenameEncoding":        "base64",
+		},
+	})
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("clearPassword2 update status=%d body=%s", clearRec.Code, clearRec.Body.String())
+	}
+	sec, err = store.LibraryCryptSecret(ctx, createdLib.ID)
+	if err != nil || sec.Password != obsPW || sec.Password2 != "" {
+		t.Fatalf("expected password2 cleared and primary preserved, got %+v err=%v", sec, err)
+	}
+
+	// Re-add password2, then update primary password + clearPassword2:true -> primary updated, password2 stays empty.
+	setPW2Rec := doAdmin(http.MethodPut, "/admin/api/libraries/"+createdLib.ID, map[string]any{
+		"name": "GD Crypt Comics Renamed",
+		"crypt": map[string]any{
+			"enabled":                 true,
+			"password2":               "second-salt-secret",
+			"filenameEncryption":      "standard",
+			"directoryNameEncryption": true,
+			"filenameEncoding":        "base64",
+		},
+	})
+	if setPW2Rec.Code != http.StatusOK {
+		t.Fatalf("re-set password2 status=%d body=%s", setPW2Rec.Code, setPW2Rec.Body.String())
+	}
+	rotRec := doAdmin(http.MethodPut, "/admin/api/libraries/"+createdLib.ID, map[string]any{
+		"name": "GD Crypt Comics Renamed",
+		"crypt": map[string]any{
+			"enabled":                 true,
+			"password":                "rotated-primary-pw",
+			"clearPassword2":          true,
+			"filenameEncryption":      "standard",
+			"directoryNameEncryption": true,
+			"filenameEncoding":        "base64",
+		},
+	})
+	if rotRec.Code != http.StatusOK {
+		t.Fatalf("rotate primary + clearPassword2 status=%d body=%s", rotRec.Code, rotRec.Body.String())
+	}
+	sec, err = store.LibraryCryptSecret(ctx, createdLib.ID)
+	if err != nil || sec.Password == "" || sec.Password == obsPW || sec.Password2 != "" {
+		t.Fatalf("expected primary rotated and password2 cleared, got %+v err=%v", sec, err)
+	}
+
+	// P0-1: Local library with crypt.enabled=true MUST reject watchEnabled=true and auto-clear watch_enabled when enabling crypt.
+	localDir := t.TempDir()
+	badLocalWatch := doAdmin(http.MethodPost, "/admin/api/libraries", map[string]any{
+		"name":         "Bad Local Crypt Watch",
+		"providerType": "local",
+		"rootPath":     localDir,
+		"watchEnabled": true,
+		"crypt": map[string]any{
+			"enabled":  true,
+			"password": "local-crypt-password",
+		},
+	})
+	if badLocalWatch.Code != http.StatusBadRequest || !strings.Contains(badLocalWatch.Body.String(), "WATCH_UNSUPPORTED_CRYPT") {
+		t.Fatalf("expected 400 WATCH_UNSUPPORTED_CRYPT on create, got %d body=%s", badLocalWatch.Code, badLocalWatch.Body.String())
+	}
+
+	okLocal := doAdmin(http.MethodPost, "/admin/api/libraries", map[string]any{
+		"name":         "Local Toggle Crypt",
+		"providerType": "local",
+		"rootPath":     localDir,
+	})
+	if okLocal.Code != http.StatusCreated {
+		t.Fatalf("create local library status=%d body=%s", okLocal.Code, okLocal.Body.String())
+	}
+	var localLib database.Library
+	if err := json.Unmarshal(okLocal.Body.Bytes(), &localLib); err != nil {
+		t.Fatal(err)
+	}
+	// Force watch_enabled=1 in DB (independent of host mount probe) then enable crypt -> must auto-clear watch_enabled=0.
+	if err := store.SetLibraryWatchEnabled(ctx, localLib.ID, true); err != nil {
+		t.Fatalf("SetLibraryWatchEnabled: %v", err)
+	}
+	enCryptRec := doAdmin(http.MethodPut, "/admin/api/libraries/"+localLib.ID, map[string]any{
+		"name": "Local Toggle Crypt",
+		"crypt": map[string]any{
+			"enabled":  true,
+			"password": "local-crypt-password",
+		},
+	})
+	if enCryptRec.Code != http.StatusOK {
+		t.Fatalf("enable crypt on watched local lib status=%d body=%s", enCryptRec.Code, enCryptRec.Body.String())
+	}
+	refLocal, err := store.Library(ctx, localLib.ID)
+	if err != nil || !refLocal.CryptEnabled || refLocal.WatchEnabled {
+		t.Fatalf("expected CryptEnabled=true WatchEnabled=false after enabling crypt, got %+v err=%v", refLocal, err)
+	}
+	reWatchRec := doAdmin(http.MethodPut, "/admin/api/libraries/"+localLib.ID, map[string]any{
+		"name":         "Local Toggle Crypt",
+		"watchEnabled": true,
+	})
+	if reWatchRec.Code != http.StatusBadRequest || !strings.Contains(reWatchRec.Body.String(), "WATCH_UNSUPPORTED_CRYPT") {
+		t.Fatalf("expected 400 WATCH_UNSUPPORTED_CRYPT enabling watch on crypt lib, got %d body=%s", reWatchRec.Code, reWatchRec.Body.String())
+	}
 }

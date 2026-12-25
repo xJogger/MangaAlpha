@@ -3226,6 +3226,7 @@ test('createTaxonomyFilterPicker supports Top 20, 180ms debounced search, IME co
 
 test('bindShelfLibraryContextMenu enforces admin-only desktop right-click/Shift+F10, 1A no-delete, touch ignore, and hide redirect', async () => {
   const ctxSlice = extractSlice('  let activeShelfPopoverCleanup = null;', '  // --- Series Detail View (/series/:id) ---');
+  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const controllerSlice = extractSlice('  function createLibraryActionController(', '  async function browse115Drawer(');
 
   function makeNode(tagName = 'DIV') {
@@ -3323,7 +3324,7 @@ test('bindShelfLibraryContextMenu enforces admin-only desktop right-click/Shift+
       return { ok: true };
     },
   });
-  vm.runInContext(ctxSlice + '\n' + controllerSlice, ctx);
+  vm.runInContext(ctxSlice + '\n' + cryptSectionSlice + '\n' + controllerSlice, ctx);
 
   const strip = makeNode('DIV');
   const allPill = makeNode('A'); // no data-shelf-lib-id
@@ -3561,6 +3562,7 @@ test('bindBackdropDismiss prevents drag-out accidental close and Escape stack un
 });
 
 test('partialResizeUpdate keeps #f-tag picker, publishers, and library pill context menu alive with fresh AbortSignal, while non-resize silent refresh closes open popovers', async () => {
+  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const controllerSlice = extractSlice('  function createLibraryActionController(', '  async function browse115Drawer(');
   const apiLog = [];
   let closeActionMenuCalls = 0;
@@ -3705,7 +3707,7 @@ test('partialResizeUpdate keeps #f-tag picker, publishers, and library pill cont
   h.ctx.openModal = () => { editModalOpened += 1; };
   h.ctx.closeModal = () => {};
   h.ctx.confirmModal = async () => true;
-  vm.runInContext(controllerSlice, h.ctx);
+  vm.runInContext(cryptSectionSlice + '\n' + controllerSlice, h.ctx);
 
   // Patch page-content.querySelector to return our libStrip on full shelf render.
   const origRenderShell = h.ctx.renderShell;

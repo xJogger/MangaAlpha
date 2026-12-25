@@ -2103,7 +2103,7 @@
     const seen = new Set();
     const out = [];
     const addIfLocal = (lib) => {
-      if (!lib || lib.providerType !== 'local' || lib.enabled === false) return;
+      if (!lib || lib.providerType !== 'local' || lib.enabled === false || lib.cryptEnabled) return;
       const root = String(lib.rootPath || '').trim();
       if (!root || seen.has(lib.id)) return;
       seen.add(lib.id);
@@ -2230,12 +2230,13 @@
       </div>`;
   }
 
-  function bindLocalWatchField({ prefix, getPath, initialChecked = false, debounceMs = 400, immediate = false }) {
+  function bindLocalWatchField({ prefix, getPath, initialChecked = false, debounceMs = 400, immediate = false, cryptBlocked = false }) {
     const cb = document.getElementById(`${prefix}-watch-enabled`);
     const hint = document.getElementById(`${prefix}-watch-hint`);
     if (!cb || !hint) {
       return {
         trigger: () => null,
+        setCryptBlocked: () => {},
         read: () => false,
         readPatch: () => undefined,
         cancel: () => {},
@@ -2249,6 +2250,7 @@
     let settled = false;
     let probeError = false;
     let inFlight = null;
+    let isCryptBlocked = Boolean(cryptBlocked);
     cb.onchange = () => {
       userToggled = true;
       preferredChecked = Boolean(cb.checked);
@@ -2259,8 +2261,22 @@
         timer = null;
       }
     };
+    const applyCryptBlockedState = () => {
+      clearTimer();
+      seq += 1;
+      inFlight = null;
+      probeError = false;
+      settled = true;
+      cb.disabled = true;
+      cb.checked = false;
+      hint.textContent = '加密书库不支持实时单目录监听，请使用定时或手动全量扫库。';
+    };
     const runProbe = () => {
       clearTimer();
+      if (isCryptBlocked) {
+        applyCryptBlockedState();
+        return Promise.resolve();
+      }
       const mySeq = ++seq;
       settled = false;
       probeError = false;
@@ -2316,6 +2332,10 @@
     };
     const trigger = (runNow = false) => {
       clearTimer();
+      if (isCryptBlocked) {
+        applyCryptBlockedState();
+        return null;
+      }
       seq += 1;
       settled = false;
       probeError = false;
@@ -2330,7 +2350,9 @@
       }, debounceMs);
       return null;
     };
-    if (immediate) {
+    if (isCryptBlocked) {
+      applyCryptBlockedState();
+    } else if (immediate) {
       void runProbe();
     } else if (!String((typeof getPath === 'function' ? getPath() : '') || '').trim()) {
       cb.disabled = true;
@@ -2341,6 +2363,19 @@
     }
     return {
       trigger,
+      setCryptBlocked: (blocked) => {
+        const next = Boolean(blocked);
+        if (next === isCryptBlocked) {
+          if (next) applyCryptBlockedState();
+          return;
+        }
+        isCryptBlocked = next;
+        if (next) {
+          applyCryptBlockedState();
+        } else {
+          void trigger(true);
+        }
+      },
       cancel: () => {
         clearTimer();
         seq += 1;
@@ -2350,10 +2385,14 @@
       },
       flush: () => {
         clearTimer();
+        if (isCryptBlocked) {
+          applyCryptBlockedState();
+          return Promise.resolve();
+        }
         return settled ? Promise.resolve() : (inFlight || runProbe());
       },
-      read: () => Boolean(!cb.disabled && cb.checked),
-      readPatch: () => ((probeError || !settled) ? undefined : Boolean(!cb.disabled && cb.checked)),
+      read: () => (isCryptBlocked ? false : Boolean(!cb.disabled && cb.checked)),
+      readPatch: () => (isCryptBlocked ? false : ((probeError || !settled) ? undefined : Boolean(!cb.disabled && cb.checked))),
     };
   }
 
@@ -2412,7 +2451,7 @@
     const cfg = (cd2Cfg && typeof cd2Cfg === 'object') ? cd2Cfg : { enabled: false, baseUrl: '', insecureTls: false, hasToken: false, mappings: [], status: { state: 'disabled', eventsReceived: 0 } };
     const st = (cfg.status && typeof cfg.status === 'object') ? cfg.status : {};
     const meta = cd2WatchStatusMeta(cfg);
-    const physicalLibs = (Array.isArray(allLibs) ? allLibs : []).filter((l) => l && l.providerType !== 'union');
+    const physicalLibs = (Array.isArray(allLibs) ? allLibs : []).filter((l) => l && l.providerType !== 'union' && l.providerType !== 'gdrive' && !l.cryptEnabled);
     const lastError = String(st.lastError || '').trim();
     const errorBoxText = loadFailed
       ? '读取 CloudDrive2 配置失败，请刷新页面后重试'
@@ -2479,7 +2518,7 @@
     const card = (body && body.querySelector && body.querySelector('#admin-cd2-watch-card')) || document.getElementById('admin-cd2-watch-card');
     if (!card) return;
     const loadFailed = cd2Cfg === null;
-    const physicalLibs = (Array.isArray(allLibs) ? allLibs : []).filter((l) => l && l.providerType !== 'union');
+    const physicalLibs = (Array.isArray(allLibs) ? allLibs : []).filter((l) => l && l.providerType !== 'union' && l.providerType !== 'gdrive' && !l.cryptEnabled);
     let currentCfg = (cd2Cfg && typeof cd2Cfg === 'object') ? cd2Cfg : { enabled: false, baseUrl: '', insecureTls: false, hasToken: false, mappings: [], status: {} };
     let draftMappings = Array.isArray(currentCfg.mappings)
       ? currentCfg.mappings.map((m) => ({ cd2Prefix: String((m && m.cd2Prefix) || ''), libraryId: String((m && m.libraryId) || '') }))

@@ -24,6 +24,9 @@ func (c *Coordinator) collectScopedDirs(
 	entry *pendingEntry,
 	isFinalAttempt bool,
 ) (dirs []database.ScopedRefreshDir, notReady bool, makingProgress bool, truncated bool, notReadyReason string, err error) {
+	if entry.library.CryptEnabled {
+		return nil, false, false, false, "", ErrCryptNotDirectlyIngestible
+	}
 	switch entry.library.EffectiveProvider() {
 	case database.ProviderLocal:
 		return c.collectLocalDirs(ctx, entry)
