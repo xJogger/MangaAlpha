@@ -289,18 +289,14 @@ export function computeNaturalStickerRoi(
 
     const bubbleCenterX = effectiveRect.x + effectiveRect.w * 0.5;
     const bubbleCenterY = effectiveRect.y + effectiveRect.h * 0.5;
+    let cx = sanity.lockSeedToExactTap && tapPoint ? tapPoint.x : bubbleCenterX;
+    let cy = sanity.lockSeedToExactTap && tapPoint ? tapPoint.y : bubbleCenterY;
     let roiSpan = Math.max(64, Math.round(candLongSide * scaleMul));
-    // Align v4 neural (320/384) small/fragmented Stage-1 tap framing 1:1 with tap-centered LP ROI (cap 768).
-    let lockTapCentered = Boolean(sanity.lockSeedToExactTap && tapPoint);
-    if (gridSize >= 320 && nearBubble && tapPoint) {
+    // Align v4 neural (320/384) Stage-1 tap span floor with tap-centered LP framing (0.45*minSide, cap 768).
+    if (gridSize >= 320 && nearBubble) {
         const neuralMinSpan = Math.min(Math.round(0.42 * pageMinSide), Math.min(768, Math.max(64, Math.max(safeW, safeH))));
-        if (roiSpan < neuralMinSpan) {
-            roiSpan = neuralMinSpan;
-            lockTapCentered = true;
-        }
+        if (roiSpan < neuralMinSpan) roiSpan = neuralMinSpan;
     }
-    let cx = lockTapCentered && tapPoint ? tapPoint.x : bubbleCenterX;
-    let cy = lockTapCentered && tapPoint ? tapPoint.y : bubbleCenterY;
 
     const isGiantCandidate = candLongSide > 0.72 * pageMinSide || candArea > 0.28 * pageArea;
     if (isGiantCandidate) {
@@ -323,7 +319,7 @@ export function computeNaturalStickerRoi(
     let seedX = bubbleCenterX;
     let seedY = bubbleCenterY;
     if (nearBubble && tapPoint) {
-        if (!lockTapCentered && !isGiantCandidate && insideBubble) {
+        if (!sanity.lockSeedToExactTap && !isGiantCandidate && insideBubble) {
             seedX = 0.70 * tapPoint.x + 0.30 * bubbleCenterX;
             seedY = 0.70 * tapPoint.y + 0.30 * bubbleCenterY;
         } else {

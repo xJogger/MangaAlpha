@@ -658,6 +658,30 @@ test('findBubbleAt measures shortest Euclidean distance to rect border for large
   assert.equal(findBubbleAt(bubbles, 360, 440, 24), null, 'corner distance > 24 must miss');
 });
 
+test('findBubbleAt prefers smallest enclosing bubble regardless of array order (1:1 Android parity)', async () => {
+  const { findBubbleAt } = await geometryPromise;
+  const panelBox = { rect: { x: 660, y: 1770, w: 780, h: 870 }, kind: 'white', score: 0.78, textDensity: 0.08 };
+  const tightBubble = { rect: { x: 545, y: 1858, w: 376, h: 391 }, kind: 'white', score: 0.75, textDensity: 0.14 };
+
+  // Tap inside both overlapping boxes must select the smaller enclosing bubble in either order.
+  assert.equal(findBubbleAt([panelBox, tightBubble], 670, 2062, 24), tightBubble);
+  assert.equal(findBubbleAt([tightBubble, panelBox], 670, 2062, 24), tightBubble);
+
+  // Tap inside only the larger box selects the larger box.
+  assert.equal(findBubbleAt([panelBox, tightBubble], 1200, 2400, 24), panelBox);
+
+  // Equal-area inside boxes break ties by higher score.
+  const lowScore = { rect: { x: 100, y: 100, w: 120, h: 120 }, kind: 'white', score: 0.65, textDensity: 0.1 };
+  const highScore = { rect: { x: 100, y: 100, w: 120, h: 120 }, kind: 'white', score: 0.85, textDensity: 0.1 };
+  assert.equal(findBubbleAt([lowScore, highScore], 150, 150, 24), highScore);
+  assert.equal(findBubbleAt([highScore, lowScore], 150, 150, 24), highScore);
+
+  // Equal border distance outside boxes breaks ties by smaller area.
+  const outerBig = { rect: { x: 100, y: 100, w: 400, h: 400 }, kind: 'white', score: 0.9, textDensity: 0.1 };
+  const outerSmall = { rect: { x: 100, y: 200, w: 80, h: 80 }, kind: 'white', score: 0.7, textDensity: 0.1 };
+  assert.equal(findBubbleAt([outerBig, outerSmall], 90, 240, 24), outerSmall);
+});
+
 test('computePopupScale deducts reservedLeft and margin so desktop popups never overflow or clip footer', async () => {
   const { choosePopupPlacement, computePopupScale } = await geometryPromise;
   const insets = { top: 8, right: 8, bottom: 8, left: 8 };
