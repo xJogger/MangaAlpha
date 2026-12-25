@@ -116,6 +116,7 @@ type Entry struct {
 	HasCoverBlob     bool           `json:"hasCoverBlob,omitempty"`
 	RawFields        map[string]any `json:"rawFields,omitempty"`
 	gallery          bool
+	rawGalleryTags   []string
 }
 
 var (
@@ -394,44 +395,9 @@ func IsGalleryCategoryNSFW(category string) bool {
 
 // ParseGalleryTags splits raw gallery_v1 tags into extracted Authors (from artist:/group:)
 // and remaining namespace:tag entries, deduplicated in order.
+// Kept as the dictionary-free compatibility wrapper around ResolveGalleryAuthors.
 func ParseGalleryTags(rawTags []string) (authors []string, tags []string) {
-	seenAuthors := make(map[string]struct{})
-	seenTags := make(map[string]struct{})
-
-	for _, raw := range rawTags {
-		t := strings.TrimSpace(raw)
-		if t == "" {
-			continue
-		}
-		lower := strings.ToLower(t)
-		if strings.HasPrefix(lower, "artist:") {
-			name := strings.TrimSpace(t[len("artist:"):])
-			if name != "" {
-				key := strings.ToLower(name)
-				if _, dup := seenAuthors[key]; !dup {
-					seenAuthors[key] = struct{}{}
-					authors = append(authors, name)
-				}
-			}
-			continue
-		}
-		if strings.HasPrefix(lower, "group:") {
-			name := strings.TrimSpace(t[len("group:"):])
-			if name != "" {
-				key := strings.ToLower(name)
-				if _, dup := seenAuthors[key]; !dup {
-					seenAuthors[key] = struct{}{}
-					authors = append(authors, name)
-				}
-			}
-			continue
-		}
-		if _, dup := seenTags[lower]; !dup {
-			seenTags[lower] = struct{}{}
-			tags = append(tags, t)
-		}
-	}
-	return authors, tags
+	return ResolveGalleryAuthors(rawTags, "", nil)
 }
 
 func getEntryFromUpstream(ctx context.Context, db *sql.DB, sourceID, schema, entryID string) (*Entry, error) {
@@ -923,20 +889,21 @@ ORDER BY gt.tid ASC`, gid)
 	}
 
 	return &Entry{
-		SourceID:  sourceID,
-		EntryID:   strconv.FormatInt(gid, 10),
-		Token:     strings.TrimSpace(token.String),
-		Title:     strings.TrimSpace(title.String),
-		TitleAlt:  strings.TrimSpace(titleJpn.String),
-		Authors:   authors,
-		Category:  catStr,
-		Tags:      tags,
-		CoverURL:  strings.TrimSpace(thumb.String),
-		Rating:    rating.Float64,
-		PostedAt:  posted.Int64,
-		IsNSFW:    IsGalleryCategoryNSFW(catStr),
-		RawFields: rawFields,
-		gallery:   true,
+		SourceID:       sourceID,
+		EntryID:        strconv.FormatInt(gid, 10),
+		Token:          strings.TrimSpace(token.String),
+		Title:          strings.TrimSpace(title.String),
+		TitleAlt:       strings.TrimSpace(titleJpn.String),
+		Authors:        authors,
+		Category:       catStr,
+		Tags:           tags,
+		CoverURL:       strings.TrimSpace(thumb.String),
+		Rating:         rating.Float64,
+		PostedAt:       posted.Int64,
+		IsNSFW:         IsGalleryCategoryNSFW(catStr),
+		RawFields:      rawFields,
+		gallery:        true,
+		rawGalleryTags: rawTags,
 	}, nil
 }
 

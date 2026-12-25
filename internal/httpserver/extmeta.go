@@ -110,6 +110,7 @@ func (s *Server) metadataRoutes(r chi.Router) {
 		r.Delete("/metadata/sources/{sourceID}", s.deleteMetadataSource)
 		r.Post("/metadata/sources/{sourceID}/sync", s.startMetadataSync)
 		r.Post("/metadata/sources/{sourceID}/refresh-titles", s.refreshMetadataTitles)
+		r.Post("/metadata/sources/{sourceID}/refresh-authors", s.refreshMetadataAuthors)
 		r.Post("/metadata/sources/{sourceID}/tag-dict/upload", s.uploadMetadataTagDictionary)
 		r.Post("/metadata/sources/{sourceID}/tag-dict/sync", s.startMetadataTagDictionarySync)
 		r.Get("/metadata/syncs", s.listMetadataSyncs)
@@ -278,6 +279,31 @@ func (s *Server) getMetadataSource(w http.ResponseWriter, r *http.Request) {
 func (s *Server) refreshMetadataTitles(w http.ResponseWriter, r *http.Request) {
 	count, err := s.metadata.RefreshGalleryTitles(r.Context(), extmeta.GalleryTitleRefreshOptions{SourceID: chi.URLParam(r, "sourceID")})
 	s.metadataResult(w, http.StatusOK, map[string]int{"updated": count}, err)
+}
+
+func (s *Server) refreshMetadataAuthors(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DryRun bool `json:"dryRun"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+	if !req.DryRun {
+		if raw := strings.TrimSpace(r.URL.Query().Get("dryRun")); raw != "" {
+			parsed, valid := parseUploadBool(raw)
+			if !valid {
+				writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid dryRun parameter.")
+				return
+			}
+			req.DryRun = parsed
+		}
+	}
+	res, err := s.metadata.RefreshGalleryAuthors(r.Context(), extmeta.GalleryAuthorRefreshOptions{
+		SourceID: chi.URLParam(r, "sourceID"),
+		DryRun:   req.DryRun,
+	})
+	s.metadataResult(w, http.StatusOK, res, err)
 }
 
 func (s *Server) startMetadataTagDictionarySync(w http.ResponseWriter, r *http.Request) {

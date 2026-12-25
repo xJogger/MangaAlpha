@@ -1120,3 +1120,260 @@ VALUES('gallery-series',?,?,'101','now');`, raw, src.ID); err != nil {
 	}
 	t.Log("Gallery refresh, search and binding: Open=0 ReadAt=0 Range=0")
 }
+
+func TestExtMetaRefreshGalleryAuthorsEndpointAndIsolation(t *testing.T) {
+	srv, store, bgm, _ := setupV27TestServer(t, "")
+	ctx := t.Context()
+	if _, err := store.ClaimAdmin(ctx, "fixture-owner", "FixturePassword123!"); err != nil {
+		t.Fatal(err)
+	}
+	adminKey, _, err := store.CreateAPIKey(ctx, "fixture admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.CreateUser(ctx, database.CreateUserInput{
+		Username: "fixture-reader", Password: "FixturePassword123!", AllLibraries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerKey, _, err := store.CreateAPIKeyForUser(ctx, reader.ID, "fixture reader")
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := new(perfArchiveCounters)
+	perfCountArchiveIO(t, srv.archive, counts)
+	if _, err := store.DB().Exec(`INSERT INTO libraries(id,name,provider_type,root_cid,enabled,created_at,updated_at) VALUES('fixture-lib','Fixture Lib','local_fs','/fixture',1,'now','now')`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a minimal gallery_v1 fixture database with dict-matched and title_jpn-fallback entries.
+	galleryFile := filepath.Join(t.TempDir(), "gallery.sqlite")
+	db, err := sql.Open("sqlite", galleryFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+CREATE TABLE gallery (gid INTEGER PRIMARY KEY, token TEXT, title TEXT, title_jpn TEXT, category TEXT, thumb TEXT,
+ uploader TEXT, posted INTEGER, filecount INTEGER, filesize INTEGER, expunged INTEGER, removed INTEGER, replaced INTEGER,
+ rating REAL, root_gid INTEGER);
+CREATE TABLE tag (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE gid_tid (gid INTEGER, tid INTEGER);
+INSERT INTO gallery(gid,title,title_jpn,category) VALUES
+  (301,'[Seikuusha (Hoshino Akari)] Dict Work','[別社] 辞書作品','Non-H'),
+  (302,'(C104) [Unlisted Circle (Unlisted Artist)] Tabiji','(C104) [晴空社 (星野あかり)] 旅路 [DL版]','Non-H');
+INSERT INTO tag VALUES
+  (1,'artist:hoshino akari'),
+  (2,'group:seikuusha'),
+  (3,'artist:unlisted artist'),
+  (4,'group:unlisted circle');
+INSERT INTO gid_tid VALUES (301,1),(301,2),(302,3),(302,4);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	galleryBlob, err := os.ReadFile(galleryFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a non-gallery mangaalpha_meta_v1 database to assert 400 rejection.
+	metaFile := filepath.Join(t.TempDir(), "meta.sqlite")
+	mdb, err := sql.Open("sqlite", metaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mdb.Exec(`
+CREATE TABLE entries (id TEXT PRIMARY KEY, title TEXT, title_alt TEXT, authors TEXT, summary TEXT, tags TEXT, category TEXT, cover_url TEXT, rating REAL, is_nsfw INTEGER, updated_at INTEGER);
+INSERT INTO entries(id,title,title_alt,authors,summary,tags,category,cover_url,rating,is_nsfw,updated_at) VALUES('m1','Meta Work','','[]','','[]','Manga','',0,0,0);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := mdb.Close(); err != nil {
+		t.Fatal(err)
+	}
+	metaBlob, err := os.ReadFile(metaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	offline := &http.Client{Transport: bangumiTestTransport(func(r *http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("fixture metadata network offline")
+	})}
+	manager, err := extmeta.NewManager(store, bgm, nil, srv.runtime.DataDir, nil, extmeta.ManagerOptions{HTTPClient: offline})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	handler := srv.WithMetadata(manager).Handler()
+
+	request := func(key, method, path, contentType string, body io.Reader, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, body)
+		if key != "" {
+			r.Header.Set("X-API-Key", key)
+		}
+		if contentType != "" {
+			r.Header.Set("Content-Type", contentType)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s = %d, want %d: %s", method, path, w.Code, want, w.Body)
+		}
+		return w
+	}
+	upload := func(key, path, filename string, data []byte, fields map[string]string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		for field, value := range fields {
+			if err := form.WriteField(field, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		part, err := form.CreateFormFile("file", filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := form.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return request(key, http.MethodPost, path, form.FormDataContentType(), &body, want)
+	}
+
+	src := decodeMetadataFixture[extmeta.SourceView](t, upload(adminKey, "/admin/api/metadata/sources/upload", "gallery.sqlite", galleryBlob,
+		map[string]string{"titleMode": "zh_clean"}, http.StatusCreated))
+	nonGal := decodeMetadataFixture[extmeta.SourceView](t, upload(adminKey, "/admin/api/metadata/sources/upload", "meta.sqlite", metaBlob,
+		nil, http.StatusCreated))
+	base := "/admin/api/metadata/sources/" + src.ID
+
+	// Upload EhTagTranslation dictionary containing Markdown & HTML wrappers.
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	if _, err := io.WriteString(gz, `{"data":[{"namespace":"artist","data":{"hoshino akari":{"name":"[星野あかり](https://example.test/u/1)"}}},{"namespace":"group","data":{"seikuusha":{"name":"<span>晴空社</span> (社团)"}}}]}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upload(adminKey, base+"/tag-dict/upload", "db.text.json.gz", gzBuf.Bytes(), nil, http.StatusOK)
+
+	// Seed 4 sentinels: A (Bangumi), B (authors_lock=1), C (manual), D (dict), E (title_jpn).
+	seedSQL := `
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id) VALUES
+  ('s-bgm','fixture-lib','c-bgm','Bgm Work','Bgm Work','now','now','scan1'),
+  ('s-lock','fixture-lib','c-lock','Lock Work','Lock Work','now','now','scan1'),
+  ('s-manual','fixture-lib','c-manual','Manual Work','Manual Work','now','now','scan1'),
+  ('s-dict','fixture-lib','c-dict','Dict Work','Dict Work','now','now','scan1'),
+  ('s-jpn','fixture-lib','c-jpn','Jpn Work','Jpn Work','now','now','scan1');
+INSERT INTO series_metadata(series_id,bgm_subject_id,ext_source_id,ext_entry_id,match_origin,title,authors_json,authors_lock,updated_at) VALUES
+  ('s-bgm',900101,?1,'301','auto','Bgm Work','[{"name":"Bangumi 原作者","role":"writer"}]',0,'2026-01-01T00:00:00Z'),
+  ('s-lock',NULL,?1,'301','auto','Lock Work','[{"name":"锁定作者","role":"writer"}]',1,'2026-01-01T00:00:00Z'),
+  ('s-manual',NULL,?1,'301','manual','Manual Work','[{"name":"手动作者","role":"writer"}]',0,'2026-01-01T00:00:00Z'),
+  ('s-dict',NULL,?1,'301','auto','Dict Work','[{"name":"hoshino akari","role":"writer"},{"name":"seikuusha","role":"writer"}]',0,'2026-01-01T00:00:00Z'),
+  ('s-jpn',NULL,?1,'302','auto','Jpn Work','[{"name":"unlisted artist","role":"writer"},{"name":"unlisted circle","role":"writer"}]',0,'2026-01-01T00:00:00Z');
+INSERT INTO series_authors(series_id,name,role) VALUES
+  ('s-bgm','Bangumi 原作者','writer'),
+  ('s-lock','锁定作者','writer'),
+  ('s-manual','手动作者','writer'),
+  ('s-dict','hoshino akari','writer'),
+  ('s-dict','seikuusha','writer'),
+  ('s-jpn','unlisted artist','writer'),
+  ('s-jpn','unlisted circle','writer');
+INSERT INTO series_source_bindings(series_id,source_id,entry_id,match_origin,confidence,source_generation,updated_at) VALUES
+  ('s-bgm',?1,'301','auto',1,'','2026-01-01T00:00:00Z'),
+  ('s-lock',?1,'301','auto',1,'','2026-01-01T00:00:00Z'),
+  ('s-manual',?1,'301','manual',1,'','2026-01-01T00:00:00Z'),
+  ('s-dict',?1,'301','auto',1,'','2026-01-01T00:00:00Z'),
+  ('s-jpn',?1,'302','auto',1,'','2026-01-01T00:00:00Z');`
+	if _, err := store.DB().Exec(seedSQL, src.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. RBAC: non-admin user must get 403.
+	request(readerKey, http.MethodPost, base+"/refresh-authors", "application/json", strings.NewReader(`{}`), http.StatusForbidden)
+
+	// 2. CSRF: cross-origin session POST must get 403.
+	loginReq := httptest.NewRequest(http.MethodPost, "/admin/api/auth/login", strings.NewReader(`{"username":"fixture-owner","password":"FixturePassword123!"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK || len(loginRec.Result().Cookies()) == 0 {
+		t.Fatalf("admin login failed: %d %s", loginRec.Code, loginRec.Body)
+	}
+	csrfReq := httptest.NewRequest(http.MethodPost, base+"/refresh-authors", strings.NewReader(`{}`))
+	csrfReq.Header.Set("Content-Type", "application/json")
+	csrfReq.Header.Set("Origin", "https://evil.example.test")
+	for _, c := range loginRec.Result().Cookies() {
+		csrfReq.AddCookie(c)
+	}
+	csrfRec := httptest.NewRecorder()
+	handler.ServeHTTP(csrfRec, csrfReq)
+	if csrfRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin POST /refresh-authors = %d, want 403: %s", csrfRec.Code, csrfRec.Body)
+	}
+
+	// 3. Invalid / non-gallery / missing source errors.
+	request(adminKey, http.MethodPost, "/admin/api/metadata/sources/"+nonGal.ID+"/refresh-authors", "application/json", strings.NewReader(`{}`), http.StatusBadRequest)
+	request(adminKey, http.MethodPost, "/admin/api/metadata/sources/missing-id/refresh-authors", "application/json", strings.NewReader(`{}`), http.StatusNotFound)
+
+	// 4. Dry-run returns accurate counts without mutating DB.
+	dryRes := decodeMetadataFixture[extmeta.GalleryAuthorRefreshResult](t,
+		request(adminKey, http.MethodPost, base+"/refresh-authors", "application/json", strings.NewReader(`{"dryRun":true}`), http.StatusOK))
+	if !dryRes.DryRun || dryRes.Scanned != 5 || dryRes.Updated != 2 || dryRes.SkippedBangumi != 1 || dryRes.SkippedLockedOrManual != 2 {
+		t.Fatalf("dryRun response = %+v", dryRes)
+	}
+
+	// 5. Real execution updates only s-dict and s-jpn; Bangumi/locked/manual stay 100% untouched.
+	execRes := decodeMetadataFixture[extmeta.GalleryAuthorRefreshResult](t,
+		request(adminKey, http.MethodPost, base+"/refresh-authors", "application/json", strings.NewReader(`{}`), http.StatusOK))
+	if execRes.DryRun || execRes.Scanned != 5 || execRes.Updated != 2 || execRes.SkippedBangumi != 1 || execRes.SkippedLockedOrManual != 2 {
+		t.Fatalf("execute response = %+v", execRes)
+	}
+
+	for _, protected := range []struct {
+		id, wantAuthors string
+	}{
+		{"s-bgm", `[{"name":"Bangumi 原作者","role":"writer"}]`},
+		{"s-lock", `[{"name":"锁定作者","role":"writer"}]`},
+		{"s-manual", `[{"name":"手动作者","role":"writer"}]`},
+	} {
+		var gotAuthors, gotUpdatedAt string
+		if err := store.DB().QueryRow(`SELECT authors_json, updated_at FROM series_metadata WHERE series_id=?`, protected.id).Scan(&gotAuthors, &gotUpdatedAt); err != nil {
+			t.Fatal(err)
+		}
+		if gotAuthors != protected.wantAuthors || gotUpdatedAt != "2026-01-01T00:00:00Z" {
+			t.Errorf("protected %s mutated: authors=%s updated_at=%s", protected.id, gotAuthors, gotUpdatedAt)
+		}
+	}
+
+	// 6. Verify /api/v2/authors reflects updated Japanese names and no orphan romaji.
+	authorsResp := decodeMetadataFixture[struct {
+		Content []struct {
+			Name string `json:"name"`
+			Role string `json:"role"`
+		} `json:"content"`
+	}](t, request(adminKey, http.MethodGet, "/api/v2/authors?unpaged=true", "", nil, http.StatusOK))
+	names := make(map[string]bool, len(authorsResp.Content))
+	for _, a := range authorsResp.Content {
+		names[a.Name] = true
+	}
+	for _, want := range []string{"星野あかり", "晴空社", "Bangumi 原作者", "锁定作者", "手动作者"} {
+		if !names[want] {
+			t.Errorf("/api/v2/authors missing %q: %+v", want, names)
+		}
+	}
+	for _, stale := range []string{"hoshino akari", "seikuusha", "unlisted artist", "unlisted circle"} {
+		if names[stale] {
+			t.Errorf("/api/v2/authors still has stale romaji %q: %+v", stale, names)
+		}
+	}
+
+	if got := counts.snapshot(); got != (perfArchiveIO{}) {
+		t.Fatalf("refresh-authors API opened an archive: %+v", got)
+	}
+}

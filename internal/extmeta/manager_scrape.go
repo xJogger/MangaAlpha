@@ -1310,6 +1310,7 @@ func (m *Manager) SearchCandidates(ctx context.Context, seriesID, sourceID, quer
 		entry.SourceID = sourceID
 		if sidecar.Schema() == SchemaGalleryV1 {
 			entry.DisplayTitle, _ = galleryDisplayTitles(src.TitleMode, "", hit.Title, hit.TitleAlt, galleryHasChineseTag(hit.Tags))
+			entry.Authors = resolveGalleryAuthorsFromEntry(hit, dict)
 		}
 		entry.Tags = slices.Clone(hit.Tags)
 		if dict != nil {
@@ -1396,6 +1397,7 @@ func externalMetadata(src database.MetadataSource, entry *Entry, origin string, 
 		tags = dict.TranslateList(tags, TagDisplayMode(src.TagDisplayMode))
 	}
 
+	isGallery := src.SchemaType == SchemaGalleryV1 || entry.gallery
 	var authors []database.Author
 	if detailed, ok := entry.RawFields["detailedAuthors"].([]KomgaAuthor); ok && len(detailed) > 0 {
 		authors = make([]database.Author, 0, len(detailed))
@@ -1409,6 +1411,14 @@ func externalMetadata(src database.MetadataSource, entry *Entry, origin string, 
 				role = "writer"
 			}
 			authors = append(authors, database.Author{Name: name, Role: role})
+		}
+	} else if isGallery {
+		resolvedAuthors := resolveGalleryAuthorsFromEntry(entry, dict)
+		authors = make([]database.Author, 0, len(resolvedAuthors))
+		for _, name := range resolvedAuthors {
+			if trimmed := strings.TrimSpace(name); trimmed != "" {
+				authors = append(authors, database.Author{Name: trimmed, Role: "writer"})
+			}
 		}
 	} else {
 		authors = make([]database.Author, 0, len(entry.Authors))
@@ -1444,7 +1454,6 @@ func externalMetadata(src database.MetadataSource, entry *Entry, origin string, 
 	}
 
 	title, titleSort := entry.Title, entry.TitleSort
-	isGallery := src.SchemaType == SchemaGalleryV1 || entry.gallery
 	if isGallery {
 		title, altTitles = galleryDisplayTitles(src.TitleMode, localName, entry.Title, entry.TitleAlt, galleryHasChineseTag(entry.Tags))
 		titleSort = title

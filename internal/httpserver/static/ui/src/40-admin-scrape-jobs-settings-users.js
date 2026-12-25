@@ -290,7 +290,8 @@
     const kindInfo = extSourceKindMeta(src.kind);
     const schemaInfo = extSchemaFormatMeta(src);
     const isOfflineSQLite = src.kind === 'offline_sqlite';
-    const isGallery = schemaInfo.raw === 'gallery_v1' && Boolean(src.titleMode);
+    const isGallerySchema = schemaInfo.raw === 'gallery_v1';
+    const isGallery = isGallerySchema && Boolean(src.titleMode);
     const dict = dicts.find((item) => item.id === src.tagDictSourceId);
     const isRepoSource = Boolean(src.repoId);
     const hasOnlineConfig = Boolean((src.onlineApiUrl && String(src.onlineApiUrl).trim()) || src.onlineEnabled);
@@ -359,8 +360,18 @@
           </div>
         </div>
         <div class="field">
-          <button type="button" class="btn btn-sm" id="ems-refresh-titles" ${src.ready ? '' : 'disabled'}>按当前策略刷新已匹配标题</button>
-        </div>` : ''}
+          <div class="inline-action-bar">
+            <button type="button" class="btn btn-sm" id="ems-refresh-titles" ${src.ready ? '' : 'disabled'}>按当前策略刷新已匹配标题</button>
+            <button type="button" class="btn btn-sm" id="ems-refresh-authors" ${src.ready ? '' : 'disabled'}>用标签词典刷新历史画师/社团译名（跳过 Bangumi 与手动锁定）</button>
+          </div>
+          <div class="field-hint" id="ems-refresh-authors-status" aria-live="polite">仅原地更新本外部源已匹配作品的画师/社团为日文原名，自动跳过 Bangumi 已匹配、更高优先级源与手动锁定作品。</div>
+        </div>` : (isGallerySchema ? `
+        <div class="field">
+          <div class="inline-action-bar">
+            <button type="button" class="btn btn-sm" id="ems-refresh-authors" ${src.ready ? '' : 'disabled'}>用标签词典刷新历史画师/社团译名（跳过 Bangumi 与手动锁定）</button>
+          </div>
+          <div class="field-hint" id="ems-refresh-authors-status" aria-live="polite">仅原地更新本外部源已匹配作品的画师/社团为日文原名，自动跳过 Bangumi 已匹配、更高优先级源与手动锁定作品。</div>
+        </div>` : '')}
         <div class="field">
           <label for="ems-auto-update">自动检查更新频率</label>
           <select id="ems-auto-update">
@@ -441,6 +452,45 @@
             toast(`已更新 ${Number(result.updated || 0).toLocaleString()} 个系列的标题字段`);
             if (onSaved) onSaved();
           });
+        }
+        if (isGallerySchema) {
+          const refreshAuthorsBtn = document.getElementById('ems-refresh-authors');
+          const refreshAuthorsStatus = document.getElementById('ems-refresh-authors-status');
+          let authorsRefreshing = false;
+          if (refreshAuthorsBtn) {
+            refreshAuthorsBtn.onclick = async () => {
+              if (authorsRefreshing || refreshAuthorsBtn.disabled) return;
+              authorsRefreshing = true;
+              const prevLabel = refreshAuthorsBtn.textContent;
+              refreshAuthorsBtn.disabled = true;
+              refreshAuthorsBtn.textContent = '正在刷新画师/社团译名...';
+              try {
+                const res = await api(`/admin/api/metadata/sources/${encodeURIComponent(src.id)}/refresh-authors`, {
+                  method: 'POST',
+                  body: {},
+                });
+                const scanned = Number(res && res.scanned || 0);
+                const updated = Number(res && res.updated || 0);
+                const skippedBangumi = Number(res && res.skippedBangumi || 0);
+                const skippedHigher = Number(res && res.skippedHigherMatch || 0);
+                const skippedLocked = Number(res && res.skippedLockedOrManual || 0);
+                const summary = `已扫描 ${scanned.toLocaleString()} 部：更新 ${updated.toLocaleString()} 部，跳过 Bangumi ${skippedBangumi.toLocaleString()} 部 / 更高优先级源 ${skippedHigher.toLocaleString()} 部 / 手动锁定 ${skippedLocked.toLocaleString()} 部`;
+                if (refreshAuthorsStatus && refreshAuthorsStatus.isConnected) {
+                  refreshAuthorsStatus.textContent = summary;
+                }
+                toast(summary);
+                if (onSaved) onSaved();
+              } catch (err) {
+                toast(err.message, 'error');
+              } finally {
+                authorsRefreshing = false;
+                if (refreshAuthorsBtn.isConnected) {
+                  refreshAuthorsBtn.disabled = !src.ready;
+                  refreshAuthorsBtn.textContent = prevLabel;
+                }
+              }
+            };
+          }
         }
         if (isOfflineSQLite) {
           const panePath = document.getElementById('ems-pane-path');

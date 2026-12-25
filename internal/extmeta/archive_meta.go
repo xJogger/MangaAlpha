@@ -325,7 +325,7 @@ func ParseGalleryInfoTXT(r io.Reader) (*EmbeddedMeta, error) {
 		meta.Series = meta.Title
 	}
 
-	parsedAuthors, parsedTags := ParseGalleryTags(rawTags)
+	parsedAuthors, parsedTags := ResolveGalleryAuthors(rawTags, jpnTitle, nil)
 	meta.Authors = dedupeStrings(append(directAuthors, parsedAuthors...))
 	meta.Tags = parsedTags
 

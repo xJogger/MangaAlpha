@@ -66,6 +66,7 @@ type Manager struct {
 	galleryWake             chan struct{}
 	galleryRefreshRequested bool
 	activeTitleRefresh      map[string]bool
+	activeAuthorRefresh     map[string]bool
 	activeSync              map[string]bool
 	sourceSyncWork          map[string]sourceSyncWork
 	syncs                   []SyncRun
@@ -127,6 +128,7 @@ func NewManager(store *database.Store, bgm *bangumi.Service, covers *CoverServic
 		mappings:            make(map[string][]MappingRecord),
 		galleryWake:         make(chan struct{}, 1),
 		activeTitleRefresh:  make(map[string]bool),
+		activeAuthorRefresh: make(map[string]bool),
 		ingestWake:          make(chan struct{}, 1),
 		ingestDebounce:      defaultIngestScrapeDebounce,
 		pendingIngestSeries: make(map[string]struct{}),
