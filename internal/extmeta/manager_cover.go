@@ -140,13 +140,29 @@ func (m *Manager) findFallbackCover(ctx context.Context, series database.Series)
 	for _, author := range meta.Authors {
 		authors = append(authors, author.Name)
 	}
+	var rawInputs []string
+	if cleanName != "" {
+		rawInputs = []string{cleanName}
+	}
 	chain, err := m.store.ListLibraryMetadataSources(ctx, series.LibraryID)
 	if err != nil {
 		return fallbackCoverHint{}, err
 	}
-	sources, err := m.store.ListMetadataSources(ctx, KindOfflineSQLite)
+	allSources, err := m.store.ListMetadataSources(ctx, "")
 	if err != nil {
 		return fallbackCoverHint{}, err
+	}
+	sources := make([]database.MetadataSource, 0, len(allSources))
+	enabledDicts := make(map[string]bool)
+	for _, src := range allSources {
+		switch src.Kind {
+		case KindOfflineSQLite:
+			sources = append(sources, src)
+		case KindTagDictionary:
+			if src.Enabled && src.Ready {
+				enabledDicts[src.ID] = true
+			}
+		}
 	}
 	slices.SortFunc(sources, func(a, b database.MetadataSource) int { return cmp.Compare(a.ID, b.ID) })
 	srcByID := make(map[string]database.MetadataSource, len(sources))
@@ -185,11 +201,27 @@ func (m *Manager) findFallbackCover(ctx context.Context, series database.Series)
 			if sidecar == nil {
 				return nil, false, nil
 			}
-			entry, _, err := matchSidecarTitle(ctx, sidecar, titles, authors, true)
+			matchTitles, matchAuthors, matchRaw := titles, authors, rawInputs
+			var dict *TagDictionary
+			if sidecar.Schema() == SchemaGalleryV1 {
+				if parsed.SubfolderSuffix == "" {
+					galleryAuthors := slices.Clone(parseGalleryTitleParts(cleanName).rawAuthors)
+					for _, author := range meta.Authors {
+						galleryAuthors = append(galleryAuthors, author.Name)
+					}
+					matchAuthors = galleryAuthors
+				} else if len(parsed.Candidates) > 0 {
+					matchRaw = []string{parsed.Candidates[0]}
+				}
+				if src, ok := srcByID[id]; ok && src.TagDictSourceID != "" && enabledDicts[src.TagDictSourceID] {
+					dict = m.dictionaries[src.TagDictSourceID]
+				}
+			}
+			detail, err := matchSidecarTitleWithHintsAndDictDetailed(ctx, sidecar, matchTitles, matchAuthors, matchRaw, nil, true, dict)
 			if err != nil {
 				return nil, false, err
 			}
-			return entry, entry != nil, nil
+			return detail.entry, detail.entry != nil, nil
 		}()
 		if err != nil {
 			if ctx.Err() != nil {

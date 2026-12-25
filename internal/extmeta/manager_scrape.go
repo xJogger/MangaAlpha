@@ -1119,33 +1119,32 @@ func selectGalleryMatch(hits []SearchMatch, requireCover bool) (best SearchMatch
 // selectGalleryCrossLingualMatch is the Tier 2B fallback in selectGalleryMatch when
 // neither Tier 1 exact nor standard Tier 2 (>= 0.95) matched.
 func selectGalleryCrossLingualMatch(hits []SearchMatch, requireCover bool) (best SearchMatch, found bool) {
-	active := make([]SearchMatch, 0, len(hits))
+	valid := make([]SearchMatch, 0, len(hits))
 	for _, hit := range hits {
-		if g := hit.gallery; g != nil && g.active && !g.issueConflict && (!requireCover || g.hasCover) {
-			active = append(active, hit)
+		g := hit.gallery
+		if g == nil || !g.active || !g.crossLingualCorroborated ||
+			hit.issueConflict || g.issueConflict || g.authorConflict || g.parodyConflict ||
+			hit.Score < galleryCrossLingualAutoMatchMin || (requireCover && !g.hasCover) {
+			continue
 		}
+		valid = append(valid, hit)
 	}
-	if len(active) == 0 {
+	if len(valid) == 0 {
 		return SearchMatch{}, false
 	}
-	top := active[0]
-	tg := top.gallery
-	if tg == nil || !tg.crossLingualCorroborated || tg.authorConflict || tg.parodyConflict || top.Score < galleryCrossLingualAutoMatchMin {
-		return SearchMatch{}, false
-	}
-	for i, hit := range active {
-		if top.Score-hit.Score >= 0.05 {
+	top := valid[0]
+	topTier := galleryHitTier(top)
+	topScore := top.Score
+	for i, hit := range valid {
+		if galleryHitTier(hit) < topTier {
+			break
+		}
+		if topScore-hit.Score >= 0.05 {
 			break
 		}
 		g := hit.gallery
-		if g.authorConflict || g.parodyConflict {
-			continue
-		}
-		for _, prev := range active[:i] {
+		for _, prev := range valid[:i] {
 			other := prev.gallery
-			if other.authorConflict || other.parodyConflict {
-				continue
-			}
 			sameRoot := g.rootGID > 0 && g.rootGID == other.rootGID
 			if galleryPeersAuthorConflict(g, other) || (!sameRoot && !sharesKey(g.cores, other.cores)) {
 				return SearchMatch{}, false
@@ -1202,7 +1201,7 @@ func selectOpenMetaMatch(hits []SearchMatch, requireCover bool) (best SearchMatc
 		valid = append(valid, hit)
 	}
 	if len(valid) == 0 {
-		return selectGalleryCrossLingualMatch(hits, requireCover)
+		return SearchMatch{}, false
 	}
 	topScore := valid[0].Score
 	topFileCount := valid[0].openMeta.fileKeyMatchCount

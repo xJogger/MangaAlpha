@@ -4,7 +4,7 @@
 //   - Tag-bridged Phase 2 recall issues at most 4 indexed ext_fts MATCH queries
 //     (LIMIT <= 32 each) and never executes unindexed tag or ext_fts column filters.
 //   - Pure-memory reranking runs on at most Top 24 fuzzy candidates (MASM-CE v2 on
-//     Top <= 16 contenders), preserves issue/author/anthology conflict guards, and
+//     Top <= 4 contenders), preserves issue/author/anthology conflict guards, and
 //     keeps uncorroborated pure-tag guesses strictly below auto-match thresholds.
 package extmeta
 
@@ -155,7 +155,7 @@ type galleryDictAuthorSignals struct {
 func evaluateGalleryDictAuthorSignals(
 	plan sidecarSearchPlan,
 	queryRaw, queryArtistRaw []string,
-	candKeys, candArtistKeys, candArtistRaw []string,
+	candKeys, candRaw, candArtistKeys, candArtistRaw []string,
 	tagEntities galleryTagEntities,
 	dict *TagDictionary,
 ) galleryDictAuthorSignals {
@@ -163,7 +163,7 @@ func evaluateGalleryDictAuthorSignals(
 		return galleryDictAuthorSignals{}
 	}
 	var out galleryDictAuthorSignals
-	var dictArtistRaw, dictArtistKeys, dictAllKeys []string
+	var dictArtistRaw, dictArtistKeys, dictAllRaw, dictAllKeys []string
 	addDictCreator := func(ns, raw string, isArtist bool) {
 		clean, ok := dict.LookupClean(ns, raw)
 		if !ok {
@@ -173,6 +173,7 @@ func evaluateGalleryDictAuthorSignals(
 		if k == "" {
 			return
 		}
+		dictAllRaw = appendUniqueStr(dictAllRaw, clean)
 		dictAllKeys = appendUniqueStr(dictAllKeys, k)
 		if isArtist {
 			dictArtistRaw = appendUniqueStr(dictArtistRaw, clean)
@@ -191,64 +192,79 @@ func evaluateGalleryDictAuthorSignals(
 		}
 	}
 	if len(tagEntities.allCreators) == 0 {
+		for _, c := range candRaw {
+			addDictCreator("artist", c, false)
+			addDictCreator("group", c, false)
+		}
 		for _, c := range candKeys {
 			addDictCreator("artist", c, false)
 			addDictCreator("group", c, false)
 		}
 	}
 
-	collectRevKeys := func(vals []string, allowGroup bool) []string {
-		var keys []string
+	collectRev := func(vals []string, allowGroup bool) (keys, raw []string) {
 		for _, qa := range vals {
 			for _, h := range dict.ReverseLookup(qa) {
 				if h.Namespace == "artist" || (allowGroup && h.Namespace == "group") {
+					raw = appendUniqueFold(raw, h.Raw)
 					keys = appendUniqueStr(keys, cjk.ExactTitleKey(h.Raw))
 				}
 			}
 		}
-		return keys
+		return keys, raw
 	}
-	queryArtistRevKeys := collectRevKeys(queryArtistRaw, false)
-	queryAuthorRevKeys := collectRevKeys(queryRaw, true)
+	queryArtistRevKeys, queryArtistRevRaw := collectRev(queryArtistRaw, false)
+	queryAuthorRevKeys, queryAuthorRevRaw := collectRev(queryRaw, true)
 
 	if len(plan.artistKeys) > 0 && len(candArtistKeys) > 0 {
-		if sharesKey(plan.artistKeys, dictArtistKeys) || sharesKey(queryArtistRevKeys, candArtistKeys) {
+		if sharesKey(plan.artistKeys, dictArtistKeys) || sharesKey(queryArtistRevKeys, candArtistKeys) ||
+			hasCrossScriptPhoneticAuthorMatch(queryArtistRevRaw, candArtistRaw) ||
+			hasCrossScriptPhoneticAuthorMatch(queryArtistRaw, dictArtistRaw) {
 			out.artistMatched, out.authorMatched = true, true
 			return out
 		}
-		if len(queryArtistRevKeys) > 0 || (len(dictArtistRaw) > 0 && authorsAreDirectlyComparable(queryArtistRaw, dictArtistRaw)) {
+		if (len(queryArtistRevRaw) > 0 && authorsAreDirectlyComparable(queryArtistRevRaw, candArtistRaw)) ||
+			(len(dictArtistRaw) > 0 && authorsAreDirectlyComparable(queryArtistRaw, dictArtistRaw)) {
 			out.artistConflict = true
 		}
 	}
-	if sharesKey(plan.authorKeys, dictAllKeys) || sharesKey(queryAuthorRevKeys, candKeys) {
+	if sharesKey(plan.authorKeys, dictAllKeys) || sharesKey(queryAuthorRevKeys, candKeys) ||
+		hasCrossScriptPhoneticAuthorMatch(queryAuthorRevRaw, candRaw) ||
+		hasCrossScriptPhoneticAuthorMatch(queryRaw, dictAllRaw) {
 		out.authorMatched = true
 	}
 	return out
 }
 
 type galleryQueryEntities struct {
-	titleCores          []string
-	phonQueryCores      []string
-	chunkKeys           map[string]struct{}
-	rawCoreKeys         []string
-	creatorTerms        []string
-	parodyTerms         []string
-	charTerms           []string
-	parodyRaws          map[string]struct{}
-	hasOriginalParody   bool
-	characterRaws       map[string]struct{}
-	creatorRevKeys      map[string]struct{}
-	matchedEntitySurfs  []string
-	unbracketedCreators map[string]struct{}
+	titleCores                []string
+	phonQueryCores            []string
+	chunkKeys                 map[string]struct{}
+	parenChunkKeys            map[string]struct{}
+	rawCoreKeys               []string
+	creatorTerms              []string
+	parodyTerms               []string
+	charTerms                 []string
+	explicitParodyRaws        map[string]struct{}
+	explicitHasOriginalParody bool
+	explicitCharacterRaws     map[string]struct{}
+	softParodyRaws            map[string]struct{}
+	softCharacterRaws         map[string]struct{}
+	creatorRevKeys            map[string]struct{}
+	matchedEntitySurfs        []string
+	unbracketedCreators       map[string]struct{}
 }
 
 func extractGalleryQueryEntities(plan sidecarSearchPlan, dict *TagDictionary) galleryQueryEntities {
 	ent := galleryQueryEntities{
-		chunkKeys:           make(map[string]struct{}),
-		parodyRaws:          make(map[string]struct{}),
-		characterRaws:       make(map[string]struct{}),
-		creatorRevKeys:      make(map[string]struct{}),
-		unbracketedCreators: make(map[string]struct{}),
+		chunkKeys:             make(map[string]struct{}),
+		parenChunkKeys:        make(map[string]struct{}),
+		explicitParodyRaws:    make(map[string]struct{}),
+		explicitCharacterRaws: make(map[string]struct{}),
+		softParodyRaws:        make(map[string]struct{}),
+		softCharacterRaws:     make(map[string]struct{}),
+		creatorRevKeys:        make(map[string]struct{}),
+		unbracketedCreators:   make(map[string]struct{}),
 	}
 
 	addTitleCore := func(raw string) {
@@ -279,16 +295,30 @@ func extractGalleryQueryEntities(plan sidecarSearchPlan, dict *TagDictionary) ga
 		}
 	}
 
-	addParody := func(raw string) {
+	addParody := func(raw string, explicit bool) {
 		r := strings.ToLower(strings.TrimSpace(raw))
 		if isOriginalParodyRaw(r) {
-			ent.hasOriginalParody = true
+			if explicit {
+				ent.explicitHasOriginalParody = true
+			}
 		} else if !isGenericParodyRaw(r) {
-			addSetAndList(ent.parodyRaws, &ent.parodyTerms, r)
+			if explicit {
+				addSetAndList(ent.explicitParodyRaws, &ent.parodyTerms, r)
+			} else if !ent.explicitHasOriginalParody && len(ent.explicitParodyRaws) == 0 {
+				addSetAndList(ent.softParodyRaws, &ent.parodyTerms, r)
+			}
 		}
 	}
-	addChar := func(raw string) {
-		addSetAndList(ent.characterRaws, &ent.charTerms, strings.ToLower(strings.TrimSpace(raw)))
+	addChar := func(raw string, explicit bool) {
+		r := strings.ToLower(strings.TrimSpace(raw))
+		if r == "" {
+			return
+		}
+		if explicit {
+			addSetAndList(ent.explicitCharacterRaws, &ent.charTerms, r)
+		} else if _, exists := ent.explicitCharacterRaws[r]; !exists {
+			addSetAndList(ent.softCharacterRaws, &ent.charTerms, r)
+		}
 	}
 	addCreatorTerm := func(raw string) {
 		if r := strings.ToLower(strings.TrimSpace(raw)); r != "" {
@@ -331,13 +361,16 @@ func extractGalleryQueryEntities(plan sidecarSearchPlan, dict *TagDictionary) ga
 			ent.matchedEntitySurfs = appendUniqueStr(ent.matchedEntitySurfs, s)
 		}
 	}
-	lookupTokenEntities := func(tok string, allowCreator bool) bool {
+	lookupTokenEntities := func(tok string, allowCreator, explicit bool) bool {
 		tok = strings.TrimSpace(tok)
 		if utf8.RuneCountInString(tok) < 2 {
 			return false
 		}
 		if tk := cjk.ExactTitleKey(tok); utf8.RuneCountInString(tk) >= 2 {
 			ent.chunkKeys[tk] = struct{}{}
+			if explicit {
+				ent.parenChunkKeys[tk] = struct{}{}
+			}
 		}
 		if dict == nil {
 			return false
@@ -347,11 +380,11 @@ func extractGalleryQueryEntities(plan sidecarSearchPlan, dict *TagDictionary) ga
 			for _, h := range hits {
 				switch h.Namespace {
 				case "parody":
-					addParody(h.Raw)
+					addParody(h.Raw, explicit)
 					recordSurface(tok)
 					hitFound = true
 				case "character":
-					addChar(h.Raw)
+					addChar(h.Raw, explicit)
 					recordSurface(tok)
 					hitFound = true
 				case "artist", "group":
@@ -371,18 +404,22 @@ func extractGalleryQueryEntities(plan sidecarSearchPlan, dict *TagDictionary) ga
 		return hitFound
 	}
 
+	// Only explicit parenthesized context (plan.parenContextRaw) populates hard-veto
+	// parody/character sets; free-text titleCores entities remain soft positive hints.
 	for _, pc := range plan.parenContextRaw {
-		lookupTokenEntities(pc, false)
+		lookupTokenEntities(pc, false, true)
 		for _, chunk := range splitGalleryQueryChunks(pc) {
-			lookupTokenEntities(chunk, false)
+			lookupTokenEntities(chunk, false, true)
 		}
 	}
 	allowUnbracketedCreator := len(plan.authorKeys) == 0
+	addSoftParody := func(raw string) { addParody(raw, false) }
+	addSoftChar := func(raw string) { addChar(raw, false) }
 	for _, core := range ent.titleCores {
-		lookupTokenEntities(core, allowUnbracketedCreator)
+		lookupTokenEntities(core, allowUnbracketedCreator, false)
 		for _, chunk := range splitGalleryQueryChunks(core) {
-			if !lookupTokenEntities(chunk, allowUnbracketedCreator) && dict != nil {
-				scanGalleryChunkNGrams(chunk, dict, addParody, addChar, recordSurface)
+			if !lookupTokenEntities(chunk, allowUnbracketedCreator, false) && dict != nil {
+				scanGalleryChunkNGrams(chunk, dict, addSoftParody, addSoftChar, recordSurface)
 			}
 		}
 	}
@@ -537,12 +574,41 @@ func (s *SidecarStore) recallGalleryTagBridged(
 		}
 	}
 
+	maxScore := 0.0
+	for _, c := range candidates {
+		if !c.issueConflict && c.Score > maxScore {
+			maxScore = c.Score
+		}
+	}
+
 	if dict != nil {
 		qEnt := extractGalleryQueryEntities(plan, dict)
 		creators := slices.Clone(qEnt.creatorTerms)
-		for _, rawC := range append(slices.Clone(plan.artistRaw), plan.authorRaw...) {
+		rawCreators := mergeUniqueStrings(plan.artistRaw, plan.authorRaw)
+		for _, rawC := range rawCreators {
 			if utf8.RuneCountInString(rawC) >= 2 && (detectAuthorScript(rawC)&(scriptLatin|scriptKana)) != 0 {
 				creators = appendUniqueFold(creators, rawC)
+			}
+		}
+		if maxScore < 0.55 {
+			for _, rawC := range rawCreators {
+				if utf8.RuneCountInString(rawC) < 2 {
+					continue
+				}
+				sc := detectAuthorScript(rawC)
+				if (sc&scriptHan) == 0 || (sc&(scriptLatin|scriptKana)) != 0 {
+					continue
+				}
+				hasRev := false
+				for _, h := range dict.ReverseLookup(rawC) {
+					if h.Namespace == "artist" || h.Namespace == "group" {
+						hasRev = true
+						break
+					}
+				}
+				if !hasRev {
+					creators = appendUniqueFold(creators, rawC)
+				}
 			}
 		}
 		for i := 0; i < min(len(creators), 2) && len(qEnt.parodyTerms) > 0; i++ {
@@ -560,16 +626,7 @@ func (s *SidecarStore) recallGalleryTagBridged(
 		if len(creators) > 1 {
 			addExpr(buildBridgedFTSTermExpr(creators[1]))
 		}
-		if len(creators) == 0 && len(qEnt.charTerms) == 0 && len(qEnt.parodyTerms) > 0 {
-			addExpr(buildBridgedFTSTermExpr(qEnt.parodyTerms[0]))
-		}
 	} else {
-		maxScore := 0.0
-		for _, c := range candidates {
-			if !c.issueConflict && c.Score > maxScore {
-				maxScore = c.Score
-			}
-		}
 		if maxScore < 0.55 && len(plan.authorRaw) > 0 {
 			for _, rc := range mergeUniqueStrings(plan.artistRaw, plan.authorRaw) {
 				if utf8.RuneCountInString(rc) >= 2 {
@@ -864,9 +921,19 @@ func applyGalleryCrossLingualRerank(
 			qParenPhons = append(qParenPhons, pp)
 		}
 	}
+	type candidateEntityEval struct {
+		loadedIdx             int
+		baseScore             float64
+		creatorMatched        bool
+		artistAndGroupMatched bool
+		parodyMatched         bool
+		charMatchCount        int
+		characterMatched      bool
+		hasCandChars          bool
+	}
 	parodyPhonCache := make(map[string]precomputedPhon, 8)
-	stage1 := make([]galleryRerankStage1, 0, len(eligible))
-	bestPreScore := 0.0
+	evals := make([]candidateEntityEval, 0, len(eligible))
+	hasPeerCharMatch := false
 	for _, idx := range eligible {
 		item := &loaded[idx]
 		g := &item.g
@@ -902,35 +969,56 @@ func applyGalleryCrossLingualRerank(
 
 		charMatchCount := countGalleryCharacterMatches(plan, qEnt, ent.characters, dict)
 		characterMatched := charMatchCount > 0
-		characterMismatch := !characterMatched && len(qEnt.characterRaws) > 0 && len(ent.characters) > 0
+		if creatorMatched && parodyMatched && characterMatched {
+			hasPeerCharMatch = true
+		}
+		evals = append(evals, candidateEntityEval{
+			loadedIdx:             idx,
+			baseScore:             baseScore,
+			creatorMatched:        creatorMatched,
+			artistAndGroupMatched: artistAndGroupMatched,
+			parodyMatched:         parodyMatched,
+			charMatchCount:        charMatchCount,
+			characterMatched:      characterMatched,
+			hasCandChars:          len(ent.characters) > 0,
+		})
+	}
+
+	stage1 := make([]galleryRerankStage1, 0, len(evals))
+	bestPreScore := 0.0
+	for i := range evals {
+		ev := &evals[i]
+		item := &loaded[ev.loadedIdx]
+		characterMismatch := !ev.characterMatched && ev.hasCandChars &&
+			(len(qEnt.explicitCharacterRaws) > 0 || (hasPeerCharMatch && ev.creatorMatched && ev.parodyMatched))
 
 		phonTitleF1, phonMinSyls := computeCrossScriptPhoneticTitleF1(qPhonCores, item.titleCores)
 		strongPhonTitle := isStrongPhoneticTitleMatch(phonTitleF1, phonMinSyls)
 		moderatePhonTitle := phonMinSyls >= 3 && phonTitleF1 >= 0.55
 
-		if item.parenOnlyHit && !(creatorMatched && (parodyMatched || characterMatched || strongPhonTitle)) {
+		if item.parenOnlyHit && !(ev.creatorMatched && (ev.parodyMatched || ev.characterMatched || strongPhonTitle)) {
 			continue
 		}
 
 		rawTarget, loClamp, hiClamp, corroborated := calibrateCrossLingualScore(
-			baseScore, len(plan.authorKeys) == 0,
-			creatorMatched, artistAndGroupMatched, parodyMatched, characterMatched, characterMismatch,
-			charMatchCount, phonTitleF1, strongPhonTitle, moderatePhonTitle,
+			ev.baseScore, len(plan.authorKeys) == 0,
+			ev.creatorMatched, ev.artistAndGroupMatched, ev.parodyMatched, ev.characterMatched, characterMismatch,
+			ev.charMatchCount, phonTitleF1, strongPhonTitle, moderatePhonTitle,
 		)
-		hasAnyCrossEvidence := creatorMatched || parodyMatched || characterMatched || strongPhonTitle || moderatePhonTitle
+		hasAnyCrossEvidence := ev.creatorMatched || ev.parodyMatched || ev.characterMatched || strongPhonTitle || moderatePhonTitle
 		preTarget := clampUnitScore(rawTarget, loClamp, hiClamp)
-		preScore := baseScore
-		if corroborated && baseScore < 0.95 && preTarget > baseScore {
+		preScore := ev.baseScore
+		if corroborated && ev.baseScore < 0.95 && preTarget > ev.baseScore {
 			preScore = preTarget
-		} else if !corroborated && hasAnyCrossEvidence && baseScore < 0.95 && preTarget > baseScore {
+		} else if !corroborated && hasAnyCrossEvidence && ev.baseScore < 0.95 && preTarget > ev.baseScore {
 			preScore = min(preTarget, 0.71)
 		}
 		bestPreScore = max(bestPreScore, preScore)
 
 		stage1 = append(stage1, galleryRerankStage1{
-			loadedIdx: idx, baseScore: baseScore, preScore: preScore, rawTarget: rawTarget,
+			loadedIdx: ev.loadedIdx, baseScore: ev.baseScore, preScore: preScore, rawTarget: rawTarget,
 			corroborated: corroborated, hasAnyCrossEvidence: hasAnyCrossEvidence,
-			creatorMatched: creatorMatched, parodyMatched: parodyMatched, characterMatched: characterMatched,
+			creatorMatched: ev.creatorMatched, parodyMatched: ev.parodyMatched, characterMatched: ev.characterMatched,
 			phonTitleF1: phonTitleF1, loClamp: loClamp, hiClamp: hiClamp,
 			ceCore: pickGalleryCECore(item.titleCores, item.title, item.titleJPN),
 		})
@@ -1083,6 +1171,17 @@ func queryMatchesEntityKey(plan sidecarSearchPlan, qEnt galleryQueryEntities, ke
 	return false
 }
 
+func queryMatchesParenEntityKey(plan sidecarSearchPlan, qEnt galleryQueryEntities, key string) bool {
+	if key == "" {
+		return false
+	}
+	if slices.Contains(plan.parenContextKeys, key) {
+		return true
+	}
+	_, ok := qEnt.parenChunkKeys[key]
+	return ok
+}
+
 func evaluateGalleryParodyAlignment(
 	plan sidecarSearchPlan,
 	qEnt galleryQueryEntities,
@@ -1105,17 +1204,34 @@ func evaluateGalleryParodyAlignment(
 		}
 	}
 
+	hasExplicitParody := len(qEnt.explicitParodyRaws) > 0 || qEnt.explicitHasOriginalParody
 	for _, cp := range candSpecific {
-		if _, ok := qEnt.parodyRaws[cp]; ok {
+		if _, ok := qEnt.explicitParodyRaws[cp]; ok {
 			return true, false
 		}
-		if queryMatchesEntityKey(plan, qEnt, cjk.ExactTitleKey(cp), false) {
+		if !hasExplicitParody {
+			if _, ok := qEnt.softParodyRaws[cp]; ok {
+				return true, false
+			}
+		}
+		cpKey := cjk.ExactTitleKey(cp)
+		if hasExplicitParody {
+			if queryMatchesParenEntityKey(plan, qEnt, cpKey) {
+				return true, false
+			}
+		} else if queryMatchesEntityKey(plan, qEnt, cpKey, false) {
 			return true, false
 		}
 		if dict != nil {
 			if clean, ok := dict.LookupClean("parody", cp); ok {
-				if dk := cjk.ExactTitleKey(clean); utf8.RuneCountInString(dk) >= 2 && queryMatchesEntityKey(plan, qEnt, dk, true) {
-					return true, false
+				if dk := cjk.ExactTitleKey(clean); utf8.RuneCountInString(dk) >= 2 {
+					if hasExplicitParody {
+						if queryMatchesParenEntityKey(plan, qEnt, dk) {
+							return true, false
+						}
+					} else if queryMatchesEntityKey(plan, qEnt, dk, true) {
+						return true, false
+					}
 				}
 			}
 		}
@@ -1137,7 +1253,7 @@ func evaluateGalleryParodyAlignment(
 		}
 	}
 
-	if (len(qEnt.parodyRaws) > 0 && (len(candSpecific) > 0 || candHasOriginal)) || (qEnt.hasOriginalParody && len(candSpecific) > 0) {
+	if (len(qEnt.explicitParodyRaws) > 0 && (len(candSpecific) > 0 || candHasOriginal)) || (qEnt.explicitHasOriginalParody && len(candSpecific) > 0) {
 		return false, true
 	}
 	return false, false
@@ -1150,7 +1266,11 @@ func countGalleryCharacterMatches(plan sidecarSearchPlan, qEnt galleryQueryEntit
 		if ch == "" {
 			continue
 		}
-		if _, ok := qEnt.characterRaws[ch]; ok {
+		if _, ok := qEnt.explicitCharacterRaws[ch]; ok {
+			matches++
+			continue
+		}
+		if _, ok := qEnt.softCharacterRaws[ch]; ok {
 			matches++
 			continue
 		}

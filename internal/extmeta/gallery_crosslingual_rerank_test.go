@@ -3,7 +3,11 @@ package extmeta
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
+	"net/http"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -479,16 +483,21 @@ func TestGalleryCrossLingualConflictAndAntiFalsePositiveGuards(t *testing.T) {
 		}
 	})
 
-	// 2. Same artist + same parody, explicit wrong character (露娜 vs hina/mika) -> stays <0.72, NEVER binds.
+	// 2. Same artist + same parody, explicit parenthesized wrong character (露娜 vs hina/mika) -> stays <0.72, NEVER binds.
 	t.Run("character_mismatch_guard", func(t *testing.T) {
-		hits := search("[青空] 露娜的假日笔记 (星穹学园)")
+		hits := search("[青空] 假日笔记 (星穹学园) (露娜)")
 		if got, ok := selectGalleryMatch(hits, false); ok {
-			t.Fatalf("wrong character falsely matched %+v", got)
+			t.Fatalf("explicit wrong character falsely matched %+v", got)
 		}
 		for _, h := range hits {
 			if h.Score >= 0.72 {
 				t.Errorf("wrong character candidate %s exceeded 0.72 floor: %+v", h.EntryID, h)
 			}
+		}
+		// Unparenthesized free-text character without peer confirmation still cannot bind when ambiguous.
+		softHits := search("[青空] 露娜的假日笔记 (星穹学园)")
+		if got, ok := selectGalleryMatch(softHits, false); ok {
+			t.Fatalf("ambiguous soft-character query falsely matched %+v", got)
 		}
 	})
 
@@ -896,4 +905,527 @@ func isRaceDetectorBuild() bool {
 		}
 	}
 	return false
+}
+
+func TestSelectGalleryCrossLingualMatchPreFilterGuards(t *testing.T) {
+	t.Run("skips_leading_author_conflict_fuzzy_hit_and_selects_corroborated_winner", func(t *testing.T) {
+		hits := []SearchMatch{
+			{
+				EntryID: "conflict-90",
+				Score:   0.90,
+				tier:    matchTierFuzzy,
+				gallery: &galleryMatch{
+					gid:            1001,
+					tier:           matchTierFuzzy,
+					active:         true,
+					authorConflict: true,
+					hasCover:       true,
+					cores:          []string{"otherwork"},
+				},
+			},
+			{
+				EntryID: "corroborated-84",
+				Score:   0.84,
+				tier:    matchTierFuzzy,
+				gallery: &galleryMatch{
+					gid:                      1002,
+					tier:                     matchTierFuzzy,
+					active:                   true,
+					authorMatched:            true,
+					crossLingualCorroborated: true,
+					crossLingualBoost:        0.55,
+					hasCover:                 true,
+					cores:                    []string{"azurehorizon"},
+				},
+			},
+		}
+		got, ok := selectGalleryMatch(hits, false)
+		if !ok || got.EntryID != "corroborated-84" {
+			t.Fatalf("selectGalleryMatch = (%+v, %v), want corroborated-84", got, ok)
+		}
+	})
+
+	t.Run("uncorroborated_within_window_never_wins_or_false_vetoes_corroborated_winner", func(t *testing.T) {
+		// Case A: uncorroborated 0.76 with SAME core and HIGHER rating must NOT win via compareGalleryVersions.
+		sameCoreHits := []SearchMatch{
+			{
+				EntryID: "corroborated-79",
+				Score:   0.79,
+				tier:    matchTierFuzzy,
+				gallery: &galleryMatch{
+					gid:                      2001,
+					tier:                     matchTierFuzzy,
+					active:                   true,
+					authorMatched:            true,
+					crossLingualCorroborated: true,
+					crossLingualBoost:        0.50,
+					rating:                   3.0,
+					hasCover:                 true,
+					cores:                    []string{"azurehorizon"},
+				},
+			},
+			{
+				EntryID: "uncorroborated-76-high-rating",
+				Score:   0.76,
+				tier:    matchTierFuzzy,
+				gallery: &galleryMatch{
+					gid:                      2002,
+					tier:                     matchTierFuzzy,
+					active:                   true,
+					authorMatched:            true,
+					crossLingualCorroborated: false,
+					crossLingualBoost:        0.51,
+					rating:                   5.0,
+					chinese:                  true,
+					hasCover:                 true,
+					cores:                    []string{"azurehorizon"},
+				},
+			},
+		}
+		got, ok := selectGalleryMatch(sameCoreHits, false)
+		if !ok || got.EntryID != "corroborated-79" {
+			t.Fatalf("same-core uncorroborated hijacked winner: got (%+v, %v), want corroborated-79", got, ok)
+		}
+
+		// Case B: uncorroborated 0.76 with DIFFERENT core within 0.05 must NOT false-veto corroborated 0.79.
+		diffCoreHits := []SearchMatch{
+			sameCoreHits[0],
+			{
+				EntryID: "uncorroborated-76-diff-core",
+				Score:   0.76,
+				tier:    matchTierFuzzy,
+				gallery: &galleryMatch{
+					gid:                      2003,
+					tier:                     matchTierFuzzy,
+					active:                   true,
+					crossLingualCorroborated: false,
+					hasCover:                 true,
+					cores:                    []string{"completelydifferent"},
+				},
+			},
+		}
+		got, ok = selectGalleryMatch(diffCoreHits, false)
+		if !ok || got.EntryID != "corroborated-79" {
+			t.Fatalf("diff-core uncorroborated false-vetoed winner: got (%+v, %v), want corroborated-79", got, ok)
+		}
+
+		// Case C: two genuinely corroborated conflicting hits within 0.05 STILL trigger ambiguity brake.
+		twoCorroborated := []SearchMatch{
+			sameCoreHits[0],
+			{
+				EntryID: "corroborated-78-other-work",
+				Score:   0.78,
+				tier:    matchTierFuzzy,
+				gallery: &galleryMatch{
+					gid:                      2004,
+					tier:                     matchTierFuzzy,
+					active:                   true,
+					authorMatched:            true,
+					crossLingualCorroborated: true,
+					hasCover:                 true,
+					cores:                    []string{"otherwork"},
+				},
+			},
+		}
+		if got, ok := selectGalleryMatch(twoCorroborated, false); ok {
+			t.Fatalf("two conflicting corroborated hits within 0.05 should brake, got %+v", got)
+		}
+	})
+}
+
+func TestGalleryCrossLingualSoftFreeTextNGramsNeverHardVeto(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	upstream := filepath.Join(root, "soft-ngrams.sqlite")
+	sidecarPath := filepath.Join(root, "index.db")
+
+	// Simulate real EhTagTranslation common 2-char parody/character entries alongside specific ones.
+	const fullStyleDictJSON = `{
+  "data": [
+    {
+      "namespace": "artist",
+      "data": {
+        "aoi sora": {"name": "青空"}
+      }
+    },
+    {
+      "namespace": "group",
+      "data": {
+        "starlight circle": {"name": "星光社团"}
+      }
+    },
+    {
+      "namespace": "parody",
+      "data": {
+        "nichijou": {"name": "日常"},
+        "star academy": {"name": "星穹学园"},
+        "conflict saga": {"name": "原创冲突原作"},
+        "original": {"name": "原创"}
+      }
+    },
+    {
+      "namespace": "character",
+      "data": {
+        "hoshizora": {"name": "星空"},
+        "hina": {"name": "阳奈"}
+      }
+    }
+  ]
+}`
+	fixtures := []patchFixtureGalleryRow{
+		{
+			gid:      30001,
+			title:    "[Starlight Circle (Aoi Sora)] Mirabella [Japanese]",
+			titleJPN: "[星光サークル (アオゾラ)] ミラベラ",
+			thumb:    "https://img.example/30001.jpg",
+			category: "Non-H",
+			tags:     []string{"group:starlight circle", "artist:aoi sora", "parody:original", "character:hina"},
+		},
+		{
+			gid:      30002,
+			title:    "(C104) [Starlight Circle (Aoi Sora)] Azure Horizon (Star Academy) [Japanese]",
+			titleJPN: "(C104) [星光サークル (アオゾラ)] アズールホライゾン (スターアカデミー)",
+			thumb:    "https://img.example/30002.jpg",
+			category: "Non-H",
+			tags:     []string{"group:starlight circle", "artist:aoi sora", "parody:star academy", "character:hina"},
+		},
+	}
+	buildCrossLingualTestGalleryDB(t, upstream, fixtures)
+	if err := BuildSidecarIndex(ctx, upstream, sidecarPath, SchemaGalleryV1, nil); err != nil {
+		t.Fatalf("BuildSidecarIndex: %v", err)
+	}
+	sc, err := OpenSidecarStore("soft-ngrams", upstream, sidecarPath, SchemaGalleryV1)
+	if err != nil {
+		t.Fatalf("OpenSidecarStore: %v", err)
+	}
+	defer sc.Close()
+	dict, err := ParseTagDictionary(strings.NewReader(fullStyleDictJSON))
+	if err != nil {
+		t.Fatalf("ParseTagDictionary: %v", err)
+	}
+
+	// 1. Original doujin with common 2-char words "日常" (parody:nichijou) and "星空" (character:hoshizora)
+	// in free-text body (both whole-chunk "日常的星空" and compound n-gram "星空日常") -> ZERO false parodyConflict
+	// and ZERO false characterMismatch.
+	for _, q := range []string{
+		"[星光社团 (青空)] 星空日常米拉贝拉",
+		"[星光社团 (青空)] 日常的星空米拉贝拉 (原创)",
+	} {
+		hits, err := sc.SearchWithOptions(ctx, SearchOptions{
+			Titles:    []string{q},
+			RawInputs: []string{q},
+			Limit:     10,
+			AutoMatch: true,
+			TagDict:   dict,
+		})
+		if err != nil {
+			t.Fatalf("SearchWithOptions(%q): %v", q, err)
+		}
+		var target *SearchMatch
+		for i := range hits {
+			if hits[i].EntryID == "30001" {
+				target = &hits[i]
+				break
+			}
+		}
+		if target == nil || target.gallery == nil {
+			t.Fatalf("query %q did not return 30001: %+v", q, hits)
+		}
+		if target.gallery.parodyConflict {
+			t.Fatalf("query %q triggered false parodyConflict on original doujin 30001: %+v (%+v)", q, *target, *target.gallery)
+		}
+		if target.Score < galleryCrossLingualAutoMatchMin || !target.gallery.crossLingualCorroborated {
+			t.Fatalf("query %q expected corroborated >=%.2f on 30001, got %.3f corroborated=%v",
+				q, galleryCrossLingualAutoMatchMin, target.Score, target.gallery.crossLingualCorroborated)
+		}
+	}
+
+	// 2. Parody doujin with common 2-char words "日常"/"星空" in free-text body -> ZERO false characterMismatch,
+	// creatorMatched + parodyMatched stays >= 0.78 and binds cleanly.
+	for _, q := range []string{
+		"[星光社团 (青空)] 星空日常物语 (星穹学园)",
+		"[星光社团 (青空)] 星空的日常 (星穹学园)",
+	} {
+		hits, err := sc.SearchWithOptions(ctx, SearchOptions{
+			Titles:    []string{q},
+			RawInputs: []string{q},
+			Limit:     10,
+			AutoMatch: true,
+			TagDict:   dict,
+		})
+		if err != nil {
+			t.Fatalf("SearchWithOptions(%q): %v", q, err)
+		}
+		got, ok := selectGalleryMatch(hits, false)
+		if !ok || got.EntryID != "30002" {
+			t.Fatalf("query %q failed to bind 30002 (false characterMismatch/parodyConflict?): got=(%+v, %v) hits=%+v", q, got, ok, hits)
+		}
+		if got.Score < galleryCrossLingualAutoMatchMin || got.gallery == nil || got.gallery.parodyConflict {
+			t.Fatalf("query %q unexpected calibration on 30002: %+v (%+v)", q, got, got.gallery)
+		}
+	}
+
+	// 3. Explicit parenthesized conflicting parody "(原创冲突原作)" STILL enforces parodyConflict <= 0.45.
+	const qExplicitConflict = "[星光社团 (青空)] 米拉贝拉 (原创冲突原作)"
+	conflictHits, err := sc.SearchWithOptions(ctx, SearchOptions{
+		Titles:    []string{qExplicitConflict},
+		RawInputs: []string{qExplicitConflict},
+		Limit:     10,
+		AutoMatch: true,
+		TagDict:   dict,
+	})
+	if err != nil {
+		t.Fatalf("SearchWithOptions(%q): %v", qExplicitConflict, err)
+	}
+	if got, ok := selectGalleryMatch(conflictHits, false); ok {
+		t.Fatalf("explicit conflicting parody falsely bound %+v", got)
+	}
+	for _, h := range conflictHits {
+		if h.EntryID == "30001" || h.EntryID == "30002" {
+			if h.gallery == nil || !h.gallery.parodyConflict || h.Score > 0.45 {
+				t.Fatalf("entry %s expected parodyConflict=true and score<=0.45, got %+v (%+v)", h.EntryID, h, h.gallery)
+			}
+		}
+	}
+
+	// 4. Orphan parody-only FTS recall (no creators, no characters) executes 0 bridged FTS queries.
+	for _, q := range []string{"日常物语", "随便标题 (星穹学园)"} {
+		plan := buildSidecarSearchPlan([]string{q}, nil, true, []string{q})
+		before := sc.ftsQueryCount.Load()
+		bridged, err := sc.recallGalleryTagBridged(ctx, plan, dict, make(map[string]struct{}), make(map[string]SearchMatch))
+		if err != nil {
+			t.Fatalf("recallGalleryTagBridged(%q): %v", q, err)
+		}
+		if len(bridged) != 0 || sc.ftsQueryCount.Load() != before {
+			t.Fatalf("orphan parody-only query %q issued %d bridged FTS queries (bridged=%d), want 0",
+				q, sc.ftsQueryCount.Load()-before, len(bridged))
+		}
+	}
+}
+
+func TestGalleryCrossLingualDictNonRegression(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	upstream := filepath.Join(root, "dict-non-regression.sqlite")
+	sidecarPath := filepath.Join(root, "index.db")
+
+	fixtures := []patchFixtureGalleryRow{
+		{
+			// No artist: tag; kana artist in title_jpn matching reverse Latin "aoi sora".
+			gid:      31001,
+			title:    "[Starlight Circle] Azure Horizon [Japanese]",
+			titleJPN: "[星光サークル (アオイソラ)] Azure Horizon",
+			thumb:    "https://img.example/31001.jpg",
+			category: "Non-H",
+			tags:     nil,
+		},
+		{
+			// Unmapped Han circle [晴空社] with Japanese Katakana title counterpart.
+			gid:      31002,
+			title:    "[Harezorasha] Mirabella [Japanese]",
+			titleJPN: "[晴空社] ミラベラ",
+			thumb:    "https://img.example/31002.jpg",
+			category: "Non-H",
+			tags:     []string{"group:harezorasha"},
+		},
+	}
+	buildCrossLingualTestGalleryDB(t, upstream, fixtures)
+	if err := BuildSidecarIndex(ctx, upstream, sidecarPath, SchemaGalleryV1, nil); err != nil {
+		t.Fatalf("BuildSidecarIndex: %v", err)
+	}
+	sc, err := OpenSidecarStore("dict-nonreg", upstream, sidecarPath, SchemaGalleryV1)
+	if err != nil {
+		t.Fatalf("OpenSidecarStore: %v", err)
+	}
+	defer sc.Close()
+	dict, err := ParseTagDictionary(strings.NewReader(testCrossLingualTagDictJSON))
+	if err != nil {
+		t.Fatalf("ParseTagDictionary: %v", err)
+	}
+
+	// (a) [Starlight Circle (青空)] Azure Horizon vs [星光サークル (アオイソラ)] Azure Horizon (no artist: tag)
+	// must match cleanly at 0.99 with ZERO false artistConflict for BOTH dict==nil and dict!=nil.
+	t.Run("kana_artist_no_false_artist_conflict_with_dict", func(t *testing.T) {
+		const q = "[Starlight Circle (青空)] Azure Horizon"
+		for _, tc := range []struct {
+			name string
+			d    *TagDictionary
+		}{
+			{"nil_dict", nil},
+			{"with_dict", dict},
+		} {
+			hits, err := sc.SearchWithOptions(ctx, SearchOptions{
+				Titles:    []string{q},
+				RawInputs: []string{q},
+				Limit:     10,
+				AutoMatch: true,
+				TagDict:   tc.d,
+			})
+			if err != nil {
+				t.Fatalf("%s SearchWithOptions: %v", tc.name, err)
+			}
+			got, ok := selectGalleryMatch(hits, false)
+			if !ok || got.EntryID != "31001" {
+				t.Fatalf("%s selectGalleryMatch = (%+v, %v), want 31001 (hits=%+v)", tc.name, got, ok, hits)
+			}
+			if got.gallery == nil || got.gallery.authorConflict || !got.gallery.authorMatched || got.Score < 0.99 {
+				t.Fatalf("%s unexpected 31001 match state: score=%.3f gallery=%+v", tc.name, got.Score, got.gallery)
+			}
+		}
+
+		// Negative control: distinct artist (白羽 -> haku vs アオイソラ) MUST still trigger authorConflict.
+		const qWrongArtist = "[Starlight Circle (白羽)] Azure Horizon"
+		wrongHits, err := sc.SearchWithOptions(ctx, SearchOptions{
+			Titles:    []string{qWrongArtist},
+			RawInputs: []string{qWrongArtist},
+			Limit:     10,
+			AutoMatch: true,
+			TagDict:   dict,
+		})
+		if err != nil {
+			t.Fatalf("wrong artist SearchWithOptions: %v", err)
+		}
+		if got, ok := selectGalleryMatch(wrongHits, false); ok {
+			t.Fatalf("distinct artist 白羽 falsely matched %+v", got)
+		}
+		for _, h := range wrongHits {
+			if h.EntryID == "31001" && (h.gallery == nil || !h.gallery.authorConflict) {
+				t.Fatalf("distinct artist 白羽 expected authorConflict=true on 31001, got %+v", h.gallery)
+			}
+		}
+	})
+
+	// (b) Unmapped Han circle [晴空社] with dict!=nil must still recall and match Japanese counterpart via phonetic F1.
+	t.Run("unmapped_han_creator_recall_preserved_with_dict", func(t *testing.T) {
+		const q = "[晴空社] 米拉贝拉"
+		for _, tc := range []struct {
+			name string
+			d    *TagDictionary
+		}{
+			{"nil_dict", nil},
+			{"with_dict", dict},
+		} {
+			hits, err := sc.SearchWithOptions(ctx, SearchOptions{
+				Titles:    []string{q},
+				RawInputs: []string{q},
+				Limit:     10,
+				AutoMatch: true,
+				TagDict:   tc.d,
+			})
+			if err != nil {
+				t.Fatalf("%s SearchWithOptions: %v", tc.name, err)
+			}
+			got, ok := selectGalleryMatch(hits, false)
+			if !ok || got.EntryID != "31002" {
+				t.Fatalf("%s selectGalleryMatch = (%+v, %v), want 31002 (hits=%+v)", tc.name, got, ok, hits)
+			}
+			if got.gallery == nil || !got.gallery.crossLingualCorroborated || !got.gallery.authorMatched {
+				t.Fatalf("%s unexpected 31002 gallery state: %+v", tc.name, got.gallery)
+			}
+		}
+	})
+}
+
+func TestSelectOpenMetaMatchDecoupledAndFallbackCoverUsesTagDict(t *testing.T) {
+	t.Run("selectOpenMetaMatch_never_delegates_to_selectGalleryCrossLingualMatch", func(t *testing.T) {
+		hits := []SearchMatch{
+			{
+				EntryID: "open-fuzzy-86",
+				Score:   0.86,
+				tier:    matchTierFuzzy,
+				openMeta: &openMetaMatch{
+					cores:    []string{"someopenwork"},
+					tier:     matchTierFuzzy,
+					hasCover: true,
+				},
+				// Attach a corroborated gallery payload as a trap proving selectOpenMetaMatch
+				// never delegates into selectGalleryCrossLingualMatch.
+				gallery: &galleryMatch{
+					gid:                      40001,
+					tier:                     matchTierFuzzy,
+					active:                   true,
+					authorMatched:            true,
+					crossLingualCorroborated: true,
+					hasCover:                 true,
+					cores:                    []string{"someopenwork"},
+				},
+			},
+		}
+		if got, ok := selectOpenMetaMatch(hits, false); ok {
+			t.Fatalf("selectOpenMetaMatch must return false when no >=0.95 openMeta hit exists, got %+v", got)
+		}
+	})
+
+	t.Run("findFallbackCover_passes_TagDictionary_for_cross_lingual_doujin", func(t *testing.T) {
+		ctx := t.Context()
+		store, m, root := newTestManager(t, ManagerOptions{})
+		upstream := filepath.Join(root, "fallback-cl.sqlite")
+		buildCrossLingualTestGalleryDB(t, upstream, []patchFixtureGalleryRow{
+			{
+				gid:      41001,
+				title:    "(C104) [Starlight Circle (Aoi Sora)] Azure Horizon (Star Academy) [Japanese]",
+				titleJPN: "(C104) [星光サークル (アオゾラ)] アズールホライゾン (スターアカデミー)",
+				thumb:    "https://covers.example.test/41001.jpg",
+				category: "Doujinshi",
+				tags:     []string{"group:starlight circle", "artist:aoi sora", "parody:star academy", "character:hina"},
+			},
+		})
+
+		var jpegCover bytes.Buffer
+		if err := jpeg.Encode(&jpegCover, image.NewRGBA(image.Rect(0, 0, 12, 9)), nil); err != nil {
+			t.Fatal(err)
+		}
+		var requests []string
+		covers, err := NewCoverService(CoverConfig{
+			DataDir: root, RequestsPerSec: 100, Burst: 10,
+			Client: &http.Client{Transport: managerTransport(func(r *http.Request) (*http.Response, error) {
+				requests = append(requests, r.URL.Path)
+				return managerResponse(r, http.StatusOK, bytes.NewReader(jpegCover.Bytes())), nil
+			})},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.covers = covers
+
+		src := addManagerSource(t, m, database.MetadataSource{
+			Kind: KindOfflineSQLite, Name: "Fallback CrossLingual", LocalPath: upstream, SchemaType: SchemaGalleryV1, TagDisplayMode: "zh",
+		})
+		syncManagerFixture(t, m, src, false, "success")
+		dictSrc, err := m.UploadGalleryDictionary(ctx, src.ID, strings.NewReader(testCrossLingualTagDictJSON))
+		if err != nil {
+			t.Fatalf("UploadGalleryDictionary: %v", err)
+		}
+
+		seedMetadataLibrary(t, store, "lib-fb", true)
+		if _, err := m.SetLibrarySources(ctx, "lib-fb", []string{src.ID}); err != nil {
+			t.Fatal(err)
+		}
+		const folderName = "[星光社团 (青空)] 阳奈的碧蓝地平线 (星穹学园) [汉化]"
+		seedMetadataSeries(t, store, "s-fb-cl", "lib-fb", folderName)
+
+		nsfwCtx := database.WithUserScope(ctx, database.UserScope{
+			UserID: "reader", AllLibraries: true, AllowNSFW: true, ShowNSFW: true,
+		})
+		raw, mediaType, err := m.FetchFallbackNSFWCover(nsfwCtx, "s-fb-cl")
+		if err != nil || mediaType != "image/jpeg" || len(raw) == 0 {
+			t.Fatalf("FetchFallbackNSFWCover cross-lingual failed: len=%d mt=%q err=%v", len(raw), mediaType, err)
+		}
+		m.mu.RLock()
+		hint := m.fallbackCovers["s-fb-cl"].hint
+		m.mu.RUnlock()
+		if hint.sourceID != src.ID || hint.entryID != "41001" || !slices.Equal(requests, []string{"/41001.jpg"}) {
+			t.Fatalf("unexpected fallback cover hint=%+v requests=%v", hint, requests)
+		}
+
+		// Disabling the dictionary source must stop cross-lingual fallback resolution.
+		disabled := false
+		if _, err := m.UpdateSourceConfig(ctx, dictSrc.ID, SourceConfig{Enabled: &disabled}); err != nil {
+			t.Fatalf("disable dict source: %v", err)
+		}
+		m.InvalidateFallbackCoverCache()
+		if _, _, err := m.FetchFallbackNSFWCover(nsfwCtx, "s-fb-cl"); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("expected ErrUnavailable when TagDictionary is disabled, got %v", err)
+		}
+	})
 }

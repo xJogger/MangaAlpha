@@ -2282,7 +2282,7 @@ func evaluateGalleryAuthorMatch(
 
 	var dictSig galleryDictAuthorSignals
 	if dict != nil && !g.isAnthology {
-		dictSig = evaluateGalleryDictAuthorSignals(plan, queryRaw, queryArtistRaw, candKeys, candArtistKeys, candArtistRaw, tagEntities, dict)
+		dictSig = evaluateGalleryDictAuthorSignals(plan, queryRaw, queryArtistRaw, candKeys, candRaw, candArtistKeys, candArtistRaw, tagEntities, dict)
 	}
 
 	// Specific inner artist guard: when BOTH sides specify explicit individual artists
