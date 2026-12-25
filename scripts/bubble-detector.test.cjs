@@ -9439,7 +9439,10 @@ test('3A unified tap-centered 384px local neural fallback on oversized CV reject
       this.onerror = null;
     }
     postMessage(msg) {
-      if (!msg || msg.type !== 'renderSticker') return;
+      if (!msg || (msg.type !== 'renderSticker' && msg.type !== 'probeStage3')) return;
+      if (msg.type === 'probeStage3') {
+        assert.equal(msg.hdRgbaBuffer, undefined, 'probeStage3 must not transfer HD RGBA buffer');
+      }
       seenStickerRois.push(msg.roi);
       const callIdx = seenStickerRois.length;
       queueMicrotask(() => {
@@ -9464,6 +9467,23 @@ test('3A unified tap-centered 384px local neural fallback on oversized CV reject
           stage3Aspect: Math.max(tightRect.w / tightRect.h, tightRect.h / tightRect.w),
           tightNaturalRect: tightRect,
         });
+        const makeStage3Payload = (tightRect, usedNeuralModel) => ({
+          type: 'stage3ProbeResult',
+          id: msg.id,
+          stage3Valid: true,
+          tightNaturalRect: tightRect,
+          usedNeuralModel,
+          stage3EffArea: tightRect.w * tightRect.h,
+          stage3Aspect: Math.max(tightRect.w / tightRect.h, tightRect.h / tightRect.w),
+        });
+        if (msg.type === 'probeStage3') {
+          if (workerMode === 'direct_neural_hit') {
+            this.onmessage({ data: makeStage3Payload({ x: 435, y: 635, w: 130, h: 135 }, true) });
+          } else {
+            this.onmessage({ data: { type: 'stage3ProbeResult', id: msg.id, stage3Valid: false, rejected: true } });
+          }
+          return;
+        }
         if (workerMode === 'reject_then_rescue') {
           if (callIdx === 1) {
             this.onmessage({ data: { type: 'stickerResult', id: msg.id, sticker: null } });
@@ -10102,7 +10122,7 @@ test('Wave A2 C4: maybeReplaySwallowedReaderTapOnStage3Veto guards 420ms, scroll
   assert.match(magnifierSrc, /wasPopupOpenAtTap:\s*false/);
 });
 
-test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, vetoed contextmenu pass-through, and zero activation outside bubble mode', async () => {
+test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, AbortController cancel, Stage-3-only probe (no Stage-4 HD cutout), and zero activation outside bubble mode', async () => {
   const {
     STAGE3_PREWARM_DELAY_MS,
     STAGE3_PREWARM_MOVE_TOLERANCE_PX,
@@ -10119,6 +10139,7 @@ test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, vetoed contextmenu 
     resetBubbleSessionCircuitBreakerForTests,
     setMainThreadWasmForTests,
   } = await servicePromise;
+  const { computeNaturalStickerRoi, renderNaturalBubbleSticker } = await stickerPromise;
   const magnifierSrc = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
 
   assert.equal(STAGE3_PREWARM_DELAY_MS, 180);
@@ -10172,14 +10193,21 @@ test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, vetoed contextmenu 
 
   // 4. End-to-end prewarmStage3VerdictForImage behavior:
   //    (a) Disabled ('off' / 'loupe') -> 0 Worker spawns, returns null.
-  //    (b) Enabled ('bubble') + Worker Stage-3 veto -> caches 'vetoed' so contextmenu passes through.
+  //    (b) Enabled ('bubble') + Worker Stage-3 veto -> dispatches ONLY 'probeStage3' (0 HD buffer, 0 'renderSticker') and caches 'vetoed'.
+  //    (c) Enabled ('bubble') + Worker Stage-3 valid -> dispatches ONLY 'probeStage3' and caches 'valid'.
+  //    (d) Active AbortController abort cancels in-flight Worker prewarm cleanly without polluting cache with 'vetoed'.
+  //    (e) Pre-aborted AbortSignal returns null immediately with 0 Worker messages.
   const restoreHardware = installMockHardwareGlobals();
   const originalDocument = globalThis.document;
   const originalWorker = globalThis.Worker;
   const originalWindow = globalThis.window;
   const originalGetComputedStyle = globalThis.getComputedStyle;
   let workerSpawnCount = 0;
+  let workerTerminateCount = 0;
   let workerOutcome = 'rejected';
+  const seenMessageTypes = [];
+  const seenHdBuffers = [];
+  let inFlightDispatchCount = 0;
 
   globalThis.window = {
     innerWidth: 640,
@@ -10209,38 +10237,37 @@ test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, vetoed contextmenu 
       this.onerror = null;
     }
     postMessage(msg) {
-      if (!msg || msg.type !== 'renderSticker') return;
+      if (!msg) return;
+      seenMessageTypes.push(msg.type);
+      seenHdBuffers.push(msg.hdRgbaBuffer);
+      if (msg.type !== 'probeStage3') return;
+      inFlightDispatchCount += 1;
+      if (workerOutcome === 'hang_until_abort') {
+        return;
+      }
       queueMicrotask(() => {
         if (!this.onmessage) return;
         if (workerOutcome === 'rejected') {
-          this.onmessage({ data: { type: 'stickerResult', id: msg.id, rejected: true } });
+          this.onmessage({ data: { type: 'stage3ProbeResult', id: msg.id, stage3Valid: false, rejected: true } });
         } else {
           this.onmessage({
             data: {
-              type: 'stickerResult',
+              type: 'stage3ProbeResult',
               id: msg.id,
-              sticker: {
-                rgbaBuffer: new ArrayBuffer(16),
-                width: 2,
-                height: 2,
-                tightWidth: 2,
-                tightHeight: 2,
-                padLeft: 0,
-                padTop: 0,
-                padRight: 0,
-                padBottom: 0,
-                tightNaturalRect: { x: 260, y: 340, w: 120, h: 120 },
-                usedNeuralModel: true,
-              },
+              stage3Valid: true,
+              tightNaturalRect: { x: 260, y: 340, w: 120, h: 120 },
+              usedNeuralModel: true,
               stage3EffArea: 14400,
               stage3Aspect: 1,
-              tightNaturalRect: { x: 260, y: 340, w: 120, h: 120 },
             },
           });
         }
       });
     }
-    terminate() {}
+    terminate() {
+      workerTerminateCount += 1;
+      this.onmessage = null;
+    }
   };
 
   try {
@@ -10271,17 +10298,51 @@ test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, vetoed contextmenu 
     assert.equal(offVerdict, null);
     assert.equal(workerSpawnCount, 0, 'prewarm must spawn 0 Workers when bubble magnifier is disabled / loupe mode');
 
-    // (b) Enabled bubble mode + Worker Stage-3 veto -> caches 'vetoed'.
+    // (b) Enabled bubble mode + Worker Stage-3 veto -> dispatches ONLY probeStage3 (zero renderSticker / zero HD buffer) & caches 'vetoed'.
     setBubbleMagnifierEnabled(true);
     workerOutcome = 'rejected';
     const vetoed = await prewarmStage3VerdictForImage(fakeImg, 320, 400);
     assert.equal(vetoed, 'vetoed');
     assert.equal(workerSpawnCount, 1);
+    assert.ok(seenMessageTypes.includes('probeStage3'), 'prewarm must dispatch Stage-3-only probeStage3');
+    assert.equal(seenMessageTypes.includes('renderSticker'), false, 'prewarm must NEVER invoke full Stage-4 renderSticker');
+    assert.equal(seenHdBuffers.every((buf) => buf === undefined), true, 'prewarm must NEVER transfer hdRgbaBuffer');
 
-    // (c) Enabled bubble mode + Worker Stage-3 valid -> caches 'valid' at new point.
-    workerOutcome = 'rendered';
+    // (c) Enabled bubble mode + Worker Stage-3 valid -> caches 'valid' at new point without invoking renderSticker.
+    workerOutcome = 'valid';
     const valid = await prewarmStage3VerdictForImage(fakeImg, 360, 440);
     assert.equal(valid, 'valid');
+    assert.equal(seenMessageTypes.includes('renderSticker'), false, 'valid prewarm must NEVER invoke full Stage-4 renderSticker');
+    assert.equal(seenHdBuffers.every((buf) => buf === undefined), true, 'valid prewarm must NEVER transfer hdRgbaBuffer');
+
+    // (d) Mid-flight AbortController cancellation aborts the Worker task cleanly and does NOT cache 'vetoed'.
+    clearStage3PrewarmVerdict();
+    workerOutcome = 'hang_until_abort';
+    const dispatchesBeforeAbort = inFlightDispatchCount;
+    const terminatesBeforeAbort = workerTerminateCount;
+    const abortController = new AbortController();
+    const pendingPromise = prewarmStage3VerdictForImage(fakeImg, 280, 360, { signal: abortController.signal });
+    for (let i = 0; i < 20 && inFlightDispatchCount === dispatchesBeforeAbort; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    assert.ok(inFlightDispatchCount > dispatchesBeforeAbort, 'expected in-flight probeStage3 dispatch before abort');
+    abortController.abort();
+    const abortedVerdict = await pendingPromise;
+    assert.equal(abortedVerdict, null, 'aborted prewarm must resolve null');
+    assert.ok(workerTerminateCount > terminatesBeforeAbort, 'aborting in-flight prewarm must cancel/terminate the active Worker task');
+    assert.equal(
+      getStage3PrewarmVerdict('page:/pages/c6-prewarm-test|640x800', 280, 360),
+      null,
+      'aborted prewarm must NOT poison prewarm verdict cache with vetoed',
+    );
+
+    // (e) Pre-aborted AbortSignal short-circuits with 0 new Worker messages.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const msgCountBeforePreAbort = seenMessageTypes.length;
+    const preAbortedRes = await prewarmStage3VerdictForImage(fakeImg, 320, 400, { signal: preAborted.signal });
+    assert.equal(preAbortedRes, null);
+    assert.equal(seenMessageTypes.length, msgCountBeforePreAbort, 'pre-aborted signal must dispatch 0 Worker messages');
   } finally {
     setBubbleMagnifierEnabled(false);
     clearBubbleDetectionCache();
@@ -10294,10 +10355,100 @@ test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, vetoed contextmenu 
     restoreHardware();
   }
 
-  // 5. ReaderBubbleMagnifier source wiring for C6 180ms prewarm, move>8px/scroll/multi-touch cancel, & contextmenu pass-through.
+  // 5. Direct NaturalBubbleStickerEngine stage3Only=true proof against REAL bubble_core.wasm:
+  //    executes real Stage-3 extractTightBoundsV4 + text-ink validity with NO hdRgba and ZERO Stage-4 HD Guided Filter calls.
+  {
+    const realWasm = await getWasmWithModel();
+    const modelSize = realWasm.modelInputSize();
+    const rgba = new Uint8ClampedArray(modelSize * modelSize * 4);
+    const synthSticker = new Float32Array(modelSize * modelSize);
+    const synthRim = new Float32Array(modelSize * modelSize);
+    const synthNeck = new Float32Array(modelSize * modelSize);
+    const cx = modelSize * 0.5;
+    const cy = modelSize * 0.5;
+    const rx = modelSize * 0.30;
+    const ry = modelSize * 0.25;
+    for (let y = 0; y < modelSize; y += 1) {
+      for (let x = 0; x < modelSize; x += 1) {
+        const d = Math.hypot((x - cx) / rx, (y - cy) / ry);
+        const idx = y * modelSize + x;
+        const p = idx * 4;
+        let v = 90;
+        if (d <= 0.96) {
+          v = 250;
+          synthSticker[idx] = 0.95;
+          // Draw crisp dark vertical manga kanji columns inside the white speech bubble.
+          const inCol = Math.abs(x - (cx - 24)) < 5 || Math.abs(x - (cx + 24)) < 5 || Math.abs(x - cx) < 5;
+          if (d < 0.62 && inCol && ((y % 12) < 7)) {
+            v = 18;
+          }
+        } else if (d <= 1.04) {
+          v = 16;
+          synthRim[idx] = 0.85;
+        }
+        rgba[p] = rgba[p + 1] = rgba[p + 2] = v;
+        rgba[p + 3] = 255;
+      }
+    }
+    let stage3ExtractCalls = 0;
+    let stage4GuidedCalls = 0;
+    const stage3SpyWasm = new Proxy(realWasm, {
+      get(target, prop) {
+        if (prop === 'forwardV4') {
+          return () => ({
+            sticker: synthSticker,
+            ownRim: synthRim,
+            neckWall: synthNeck,
+            size: modelSize,
+            inChannels: 5,
+            outChannels: 3,
+          });
+        }
+        if (prop === 'extractTightBoundsV4' || prop === 'extractTightBubbleBoundsClipped') {
+          return (...args) => {
+            stage3ExtractCalls += 1;
+            return target[prop](...args);
+          };
+        }
+        if (prop === 'applyGuidedStickerCutoutDualClipped') {
+          return () => {
+            stage4GuidedCalls += 1;
+            throw new Error('Stage-4 HD Guided Filter must NEVER execute during stage3Only prewarm');
+          };
+        }
+        const val = target[prop];
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+    const roi = computeNaturalStickerRoi(
+      { x: 180, y: 240, w: 240, h: 200 },
+      640,
+      800,
+      { x: 300, y: 340 },
+      1.48,
+      modelSize,
+    );
+    const stage3Out = renderNaturalBubbleSticker(
+      {
+        roi,
+        modelRgba: rgba,
+        stage3Only: true,
+        allowManualFallback: false,
+      },
+      stage3SpyWasm,
+    );
+    assert.ok(stage3Out && stage3Out.tightNaturalRect.w > 0 && stage3Out.tightNaturalRect.h > 0, 'stage3Only must return valid Stage-3 bounds');
+    assert.equal(stage3ExtractCalls, 1, 'stage3Only must execute real WASM Stage-3 extraction');
+    assert.equal(stage3Out.rgbaBuffer.byteLength, 0, 'stage3Only must allocate 0 HD sticker cutout pixels');
+    assert.equal(stage4GuidedCalls, 0, 'stage3Only must execute 0 Stage-4 HD Guided Filter calls');
+  }
+
+  // 6. ReaderBubbleMagnifier source wiring for C6 180ms prewarm, per-cycle AbortController cancel, & contextmenu pass-through.
   assert.match(magnifierSrc, /STAGE3_PREWARM_DELAY_MS/);
   assert.match(magnifierSrc, /STAGE3_PREWARM_MOVE_TOLERANCE_PX/);
-  assert.match(magnifierSrc, /prewarmStage3VerdictForImage\s*\(/);
+  assert.match(magnifierSrc, /prewarmAbortController\s*:\s*AbortController\s*\|\s*null/);
+  assert.match(magnifierSrc, /prewarmAbortController\.abort\(\)/);
+  assert.match(magnifierSrc, /prewarmStage3VerdictForImage\s*\([\s\S]*?signal:\s*controller\.signal/);
   assert.match(magnifierSrc, /shouldAllowContextMenuPassThroughFromVerdict\s*\(/);
   assert.match(magnifierSrc, /event\.touches\.length\s*>\s*1/);
   assert.match(magnifierSrc, /addEventListener\(\s*'scroll'\s*,\s*handlePrewarmScroll/);

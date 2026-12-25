@@ -74,10 +74,10 @@ export interface ModelValidPageBounds {
 export interface NaturalStickerRenderInput {
     /** `gridSize x gridSize x 4` RGBA pixels of the framed square ROI (unfiltered original). */
     modelRgba: Uint8ClampedArray | Uint8Array;
-    /** High-resolution RGBA pixels of the clipped HD crop (`hdPixelWidth x hdPixelHeight`, unfiltered original). */
-    hdRgba: Uint8ClampedArray | Uint8Array;
-    hdPixelWidth: number;
-    hdPixelHeight: number;
+    /** High-resolution RGBA pixels of the clipped HD crop (`hdPixelWidth x hdPixelHeight`, unfiltered original). Optional when `stage3Only` is true. */
+    hdRgba?: Uint8ClampedArray | Uint8Array | null;
+    hdPixelWidth?: number;
+    hdPixelHeight?: number;
     roi: NaturalStickerRoi;
     bubbleKind?: BubbleKind;
     /** Optional color filter applied ONLY to sticker foreground pixels (`Rev44-P1-2`). */
@@ -98,6 +98,8 @@ export interface NaturalStickerRenderInput {
     allowManualFallback?: boolean;
     /** True when the input ROI pixels are still baked-inverted (uninvert luma for detection/cutout). */
     invertLuma?: boolean;
+    /** When true, stops right after Stage-3 mask validity & tight bounds, skipping Stage-4 HD Guided Filter synthesis. */
+    stage3Only?: boolean;
 }
 
 export interface NaturalStickerRenderOutput {
@@ -760,6 +762,9 @@ function renderManualRoundedCapsuleSticker(
     probNeckWall: Float32Array | null,
 ): NaturalStickerRenderOutput | null {
     const { roi, hdRgba, hdPixelWidth, hdPixelHeight } = input;
+    if (!hdRgba || !hdPixelWidth || !hdPixelHeight || hdPixelWidth <= 0 || hdPixelHeight <= 0) {
+        return null;
+    }
     const halfSpan = Math.round((92 * gridSize) / 256);
     const minX = clamp(Math.floor(roi.tapModelX - halfSpan), validBounds.validX0, Math.max(validBounds.validX0, validBounds.validX1 - 1));
     const minY = clamp(Math.floor(roi.tapModelY - halfSpan), validBounds.validY0, Math.max(validBounds.validY0, validBounds.validY1 - 1));
@@ -839,7 +844,11 @@ export function renderNaturalBubbleSticker(
     wasm: BubbleCoreWasm | null,
 ): NaturalStickerRenderOutput | null {
     const { roi, hdRgba, hdPixelWidth, hdPixelHeight, modelRgba } = input;
-    if (!wasm || !(roi.hdW > 0) || !(roi.hdH > 0) || hdPixelWidth <= 0 || hdPixelHeight <= 0) {
+    const stage3Only = input.stage3Only === true;
+    if (!wasm || !(roi.hdW > 0) || !(roi.hdH > 0)) {
+        return null;
+    }
+    if (!stage3Only && (!hdRgba || !(hdPixelWidth && hdPixelWidth > 0) || !(hdPixelHeight && hdPixelHeight > 0))) {
         return null;
     }
 
@@ -991,6 +1000,16 @@ export function renderNaturalBubbleSticker(
     const stage3EffArea = stage3.area * scale * scale;
     const stage3Aspect = Math.max(stage3TightW / stage3TightH, stage3TightH / stage3TightW);
 
+    if (stage3Only) {
+        return {
+            rgbaBuffer: new ArrayBuffer(0),
+            width: 0, height: 0, tightWidth: 0, tightHeight: 0,
+            padLeft: 0, padTop: 0, padRight: 0, padBottom: 0,
+            tightNaturalRect, usedNeuralModel, gridSize, probSticker, probRim, probNeckWall,
+            stage3EffArea, stage3Aspect,
+        };
+    }
+
     // Stage-2 (R6): Anchored inner-wall expansion (coordinated up to MAX_WALL_HIT_EXPANSION_HOPS = 2).
     if (input.allowExpand === true) {
         const bubbleCenter =
@@ -1012,6 +1031,9 @@ export function renderNaturalBubbleSticker(
         }
     }
 
+    if (!hdRgba || !(hdPixelWidth && hdPixelWidth > 0) || !(hdPixelHeight && hdPixelHeight > 0)) {
+        return null;
+    }
     const pxScaleX = hdPixelWidth / Math.max(1, roi.hdW);
     const pxScaleY = hdPixelHeight / Math.max(1, roi.hdH);
     const px0 = clamp(Math.floor((natLeft - roi.hdX) * pxScaleX), 0, hdPixelWidth - 1);

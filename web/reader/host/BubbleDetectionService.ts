@@ -553,6 +553,43 @@ interface WorkerStickerRequest {
     wasmUrl: string | null;
 }
 
+export interface Stage3VerdictResult {
+    tightNaturalRect: BubbleRect;
+    usedNeuralModel: boolean;
+}
+
+export interface Stage3VerdictRequestOptions {
+    bubbleRect: BubbleRect;
+    tapPoint?: { x: number; y: number } | null;
+    bubbleKind?: BubbleKind;
+    /** When true, bypasses CV box framing and runs a single bounded tap-centered neural ROI pass. */
+    forceTapCenteredRoi?: boolean;
+    /** When true, rejects classic 256 fallback masks and accepts ONLY neural MicroUNet outputs. */
+    requireNeuralModel?: boolean;
+    signal?: AbortSignal;
+}
+
+interface WorkerStage3ProbeRequest {
+    cacheKey: string;
+    modelRgbaBuffer: ArrayBuffer;
+    roi: NaturalStickerRoi;
+    bubbleKind?: BubbleKind;
+    invertLuma?: boolean;
+    modelBytes: Uint8Array | null;
+    wasmBytes: Uint8Array | null;
+    wasmUrl: string | null;
+}
+
+export type WorkerStage3ProbeOutcome =
+    | {
+          kind: 'valid';
+          tightNaturalRect: BubbleRect;
+          usedNeuralModel: boolean;
+          stage3EffArea?: number;
+          stage3Aspect?: number;
+      }
+    | { kind: 'rejected' };
+
 export type WorkerStickerOutcome =
     | {
           kind: 'rendered';
@@ -600,7 +637,18 @@ interface WorkerStickerTask extends WorkerTaskMeta {
     abortListener?: () => void;
 }
 
-type WorkerTask = WorkerDetectTask | WorkerStickerTask;
+interface WorkerStage3ProbeTask extends WorkerTaskMeta {
+    kind: 'stage3';
+    id: number;
+    request: WorkerStage3ProbeRequest;
+    priority: BubbleDetectionPriority;
+    resolve: (outcome: WorkerStage3ProbeOutcome) => void;
+    reject: (error: Error) => void;
+    timer?: ReturnType<typeof setTimeout>;
+    abortListener?: () => void;
+}
+
+type WorkerTask = WorkerDetectTask | WorkerStickerTask | WorkerStage3ProbeTask;
 
 interface CacheEntry {
     token: string;
@@ -792,7 +840,7 @@ export function releaseBubbleWorkerArena(): void {
 function settleWorkerTask(
     task: WorkerTask,
     ok: boolean,
-    payload: BubbleCandidate[] | WorkerStickerOutcome | Error,
+    payload: BubbleCandidate[] | WorkerStickerOutcome | WorkerStage3ProbeOutcome | Error,
 ): void {
     if (task.timer !== undefined) {
         clearTimeout(task.timer);
@@ -806,6 +854,8 @@ function settleWorkerTask(
         if (task.kind === 'sticker') {
             recordStickerRenderOutcome(false);
             task.resolve(payload as WorkerStickerOutcome);
+        } else if (task.kind === 'stage3') {
+            task.resolve(payload as WorkerStage3ProbeOutcome);
         } else {
             task.resolve(payload as BubbleCandidate[]);
         }
@@ -943,7 +993,8 @@ function pumpWorkerQueue(): void {
             settleWorkerTask(task, false, new Error('Bubble worker unavailable'));
             continue;
         }
-        const timeoutMs = task.kind === 'sticker' ? STICKER_WORKER_TIMEOUT_MS : WORKER_TIMEOUT_MS;
+        const timeoutMs =
+            task.kind === 'sticker' || task.kind === 'stage3' ? STICKER_WORKER_TIMEOUT_MS : WORKER_TIMEOUT_MS;
         task.timer = setTimeout(() => {
             if (activeWorkerTask?.id !== task.id) return;
             activeWorkerTask = null;
@@ -960,6 +1011,8 @@ function pumpWorkerQueue(): void {
                 id: number;
                 bubbles?: BubbleCandidate[];
                 sticker?: NaturalStickerResult;
+                stage3Valid?: boolean;
+                usedNeuralModel?: boolean;
                 expandRoi?: NaturalStickerRoi;
                 stage3EffArea?: number;
                 stage3Aspect?: number;
@@ -1006,6 +1059,20 @@ function pumpWorkerQueue(): void {
                 } else {
                     settleWorkerTask(task, false, new Error('Missing sticker output from worker'));
                 }
+            } else if (task.kind === 'stage3') {
+                if (message.rejected === true) {
+                    settleWorkerTask(task, true, { kind: 'rejected' });
+                } else if (message.stage3Valid === true && message.tightNaturalRect) {
+                    settleWorkerTask(task, true, {
+                        kind: 'valid',
+                        tightNaturalRect: message.tightNaturalRect,
+                        usedNeuralModel: Boolean(message.usedNeuralModel),
+                        stage3EffArea: message.stage3EffArea,
+                        stage3Aspect: message.stage3Aspect,
+                    });
+                } else {
+                    settleWorkerTask(task, false, new Error('Missing stage3 verdict output from worker'));
+                }
             } else {
                 settleWorkerTask(task, true, Array.isArray(message.bubbles) ? message.bubbles : []);
             }
@@ -1042,6 +1109,26 @@ function pumpWorkerQueue(): void {
                         ...stickerPayload,
                     },
                     [stickerPayload.modelRgbaBuffer, stickerPayload.hdRgbaBuffer],
+                );
+            } else if (task.kind === 'stage3') {
+                syncWorkerWasm(currentWorker, task.request.wasmBytes, task.request.wasmUrl);
+                if (task.request.modelBytes && !workerModelSynced) {
+                    const modelCopy = task.request.modelBytes.slice().buffer;
+                    currentWorker.postMessage({ type: 'initModel', modelBuffer: modelCopy }, [modelCopy]);
+                    workerModelSynced = true;
+                }
+                const {
+                    modelBytes: _unusedModelBytes,
+                    wasmBytes: _unusedWasmBytes,
+                    ...probePayload
+                } = task.request;
+                currentWorker.postMessage(
+                    {
+                        type: 'probeStage3',
+                        id: task.id,
+                        ...probePayload,
+                    },
+                    [probePayload.modelRgbaBuffer],
                 );
             } else {
                 syncWorkerWasm(currentWorker, task.request.wasmBytes, task.request.wasmUrl);
@@ -1127,6 +1214,41 @@ function runStickerOnWorker(
         if (meta.signal) {
             task.abortListener = () => {
                 cancelQueuedOrActiveTask(task, new BubbleSupersededError('Bubble sticker aborted'));
+            };
+            meta.signal.addEventListener('abort', task.abortListener, { once: true });
+        }
+        enqueueWorkerTask(task);
+        pumpWorkerQueue();
+    });
+}
+
+function runStage3ProbeOnWorker(
+    request: WorkerStage3ProbeRequest,
+    meta: WorkerTaskMeta,
+): Promise<WorkerStage3ProbeOutcome> {
+    if (meta.isStale()) {
+        return Promise.reject(new BubbleSupersededError('Bubble stage3 probe cancelled'));
+    }
+    if (!canUseBubbleMagnifier() || typeof Worker === 'undefined') {
+        return Promise.reject(new Error('Bubble worker unavailable'));
+    }
+    return new Promise<WorkerStage3ProbeOutcome>((resolve, reject) => {
+        const task: WorkerStage3ProbeTask = {
+            kind: 'stage3',
+            id: ++workerSequence,
+            request,
+            priority: 'high',
+            epoch: meta.epoch,
+            img: meta.img,
+            imgGeneration: meta.imgGeneration,
+            signal: meta.signal,
+            isStale: meta.isStale,
+            resolve,
+            reject,
+        };
+        if (meta.signal) {
+            task.abortListener = () => {
+                cancelQueuedOrActiveTask(task, new BubbleSupersededError('Bubble stage3 probe aborted'));
             };
             meta.signal.addEventListener('abort', task.abortListener, { once: true });
         }
@@ -2805,10 +2927,204 @@ export async function renderNaturalStickerForImage(
 }
 
 /**
+ * Lightweight Stage-3-only verdict probe for C6 `180ms` prewarm & tap-centered neural checks:
+ * reads ONLY the square model ROI (ZERO HD pixel copy) and runs Stage-2/3 neural inference +
+ * mask validity & text ink density gating in `BubbleDetectorWorker` (`type: 'probeStage3'`,
+ * skipping full HD Stage-4 Guided Filter cutout synthesis while still warming `probCache`).
+ */
+export async function probeStage3VerdictForImage(
+    img: HTMLImageElement,
+    options: Stage3VerdictRequestOptions,
+): Promise<Stage3VerdictResult | null> {
+    if (!canUseBubbleMagnifier()) return null;
+    if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0) || !img.complete) return null;
+    const epoch = cancelEpoch;
+    const isStale = () => Boolean(options.signal?.aborted) || epoch !== cancelEpoch || !canUseBubbleMagnifier();
+    if (isStale()) return null;
+
+    const [{ sourceImg, isUnfilteredOverride }, modelBytes, wasmBytes] = await Promise.all([
+        resolveUnfilteredImage(img),
+        resolveModelBytesWithGrace(MODEL_GRACE_MS),
+        resolveWasmBytesWithGrace(MODEL_GRACE_MS),
+    ]);
+    if (isStale()) return null;
+    if (options.requireNeuralModel && !modelBytes) return null;
+
+    const meta = getUnfilteredPageSource(img);
+    const needsUninvert = Boolean(
+        !isUnfilteredOverride &&
+            meta?.hasBakedOverride &&
+            (meta.hasInvert || img.dataset?.readerHasInvert === 'true'),
+    );
+    const modelPadColor = needsUninvert ? '#000000' : '#ffffff';
+
+    const activeModelSize = modelBytes ? (getLoadedBubbleModelHeader()?.inputSize ?? MABM_INPUT_SIZE) : MABM_INPUT_SIZE;
+    const sourceDims = getReadableSourceDims(sourceImg);
+    const toOrigX = sourceDims.width / Math.max(1, img.naturalWidth);
+    const toOrigY = sourceDims.height / Math.max(1, img.naturalHeight);
+    const origBubbleRect = scaleRectBetweenSpaces(options.bubbleRect, toOrigX, toOrigY);
+    const origTapPoint = options.tapPoint
+        ? { x: options.tapPoint.x * toOrigX, y: options.tapPoint.y * toOrigY }
+        : null;
+
+    const tapRoi = origTapPoint
+        ? computeTapCenteredLocalRoi(origTapPoint, sourceDims.width, sourceDims.height, activeModelSize)
+        : null;
+    const roi1 =
+        options.forceTapCenteredRoi && tapRoi
+            ? tapRoi
+            : computeNaturalStickerRoi(
+                  origBubbleRect,
+                  sourceDims.width,
+                  sourceDims.height,
+                  origTapPoint,
+                  1.48,
+                  activeModelSize,
+              );
+    const sourceToken = getBubbleDetectorSourceToken(img);
+
+    const executeStage3Pass = async (roi: NaturalStickerRoi): Promise<WorkerStage3ProbeOutcome | null> => {
+        const gridSize = normalizeModelGridSize(roi.modelSize);
+        const modelRgba = readSquareModelRoi(sourceImg, roi, gridSize, modelPadColor);
+        if (!modelRgba || isStale()) return null;
+
+        const cacheKey = `${sourceToken}|${gridSize}|${roi.roiX},${roi.roiY},${roi.roiSpan}|${Math.round(roi.tapModelX)},${Math.round(roi.tapModelY)}|inv:${needsUninvert ? 1 : 0}`;
+        try {
+            return await runStage3ProbeOnWorker(
+                {
+                    cacheKey,
+                    modelRgbaBuffer: modelRgba.buffer as ArrayBuffer,
+                    roi,
+                    bubbleKind: options.bubbleKind,
+                    invertLuma: needsUninvert,
+                    modelBytes,
+                    wasmBytes,
+                    wasmUrl: resolveSameOriginWasmUrl(),
+                },
+                { epoch, signal: options.signal, isStale },
+            );
+        } catch (error) {
+            if (isSupersededError(error) || isStale()) return null;
+            if (isWasmOomError(error)) {
+                tripBubbleSessionCircuitBreaker('wasm-oom');
+                return null;
+            }
+            if (error instanceof BubbleWorkerTimeoutError || error instanceof BubbleWasmLoadError) {
+                return null;
+            }
+            await yieldToMainThread();
+            if (isStale() || !mainThreadWasm) return null;
+            const fallbackModel = readSquareModelRoi(sourceImg, roi, MABM_INPUT_SIZE, modelPadColor);
+            if (!fallbackModel || isStale()) return null;
+            const fallbackScale = MABM_INPUT_SIZE / gridSize;
+            const fallbackRoi: NaturalStickerRoi =
+                gridSize === MABM_INPUT_SIZE
+                    ? { ...roi, modelSize: MABM_INPUT_SIZE }
+                    : {
+                          ...roi,
+                          modelSize: MABM_INPUT_SIZE,
+                          tapModelX: Math.max(0, Math.min(MABM_INPUT_SIZE - 1, roi.tapModelX * fallbackScale)),
+                          tapModelY: Math.max(0, Math.min(MABM_INPUT_SIZE - 1, roi.tapModelY * fallbackScale)),
+                      };
+            try {
+                const probed = renderNaturalBubbleSticker(
+                    {
+                        modelRgba: fallbackModel,
+                        roi: fallbackRoi,
+                        bubbleKind: options.bubbleKind,
+                        allowExpand: false,
+                        allowManualFallback: false,
+                        invertLuma: needsUninvert,
+                        stage3Only: true,
+                    },
+                    mainThreadWasm,
+                );
+                if (!probed) return { kind: 'rejected' };
+                return {
+                    kind: 'valid',
+                    tightNaturalRect: probed.tightNaturalRect,
+                    usedNeuralModel: probed.usedNeuralModel,
+                    stage3EffArea: probed.stage3EffArea,
+                    stage3Aspect: probed.stage3Aspect,
+                };
+            } catch (err) {
+                if (isWasmOomError(err)) {
+                    tripBubbleSessionCircuitBreaker('wasm-oom');
+                }
+                return null;
+            }
+        }
+    };
+
+    let result: Stage3VerdictResult | null = null;
+    if (options.forceTapCenteredRoi && tapRoi) {
+        const direct = await executeStage3Pass(tapRoi);
+        if (
+            !isStale() &&
+            direct?.kind === 'valid' &&
+            (!options.requireNeuralModel || direct.usedNeuralModel) &&
+            !isHalfPanelSwallowRect(direct.tightNaturalRect, sourceDims.width, sourceDims.height)
+        ) {
+            result = {
+                tightNaturalRect: direct.tightNaturalRect,
+                usedNeuralModel: direct.usedNeuralModel,
+            };
+        }
+    } else {
+        const primary = await executeStage3Pass(roi1);
+        if (isStale()) return null;
+        if (primary?.kind === 'valid') {
+            result = {
+                tightNaturalRect: primary.tightNaturalRect,
+                usedNeuralModel: primary.usedNeuralModel,
+            };
+        }
+        const oversizedHalfPanelSwallow = Boolean(
+            result &&
+                isOversizedBubbleRect(origBubbleRect, sourceDims.width, sourceDims.height) &&
+                isHalfPanelSwallowRect(result.tightNaturalRect, sourceDims.width, sourceDims.height),
+        );
+        if (
+            (!result || oversizedHalfPanelSwallow) &&
+            !isStale() &&
+            modelBytes !== null &&
+            tapRoi !== null &&
+            !isSameNaturalRoi(roi1, tapRoi)
+        ) {
+            const fallbackOutcome = await executeStage3Pass(tapRoi);
+            if (
+                !isStale() &&
+                fallbackOutcome?.kind === 'valid' &&
+                fallbackOutcome.usedNeuralModel &&
+                !isHalfPanelSwallowRect(fallbackOutcome.tightNaturalRect, sourceDims.width, sourceDims.height)
+            ) {
+                result = {
+                    tightNaturalRect: fallbackOutcome.tightNaturalRect,
+                    usedNeuralModel: fallbackOutcome.usedNeuralModel,
+                };
+            } else if (oversizedHalfPanelSwallow) {
+                result = null;
+            }
+        } else if (oversizedHalfPanelSwallow) {
+            result = null;
+        }
+    }
+    if (!result || isStale()) return null;
+    if (options.requireNeuralModel && !result.usedNeuralModel) return null;
+    if (toOrigX === 1 && toOrigY === 1) {
+        return result;
+    }
+    return {
+        ...result,
+        tightNaturalRect: scaleRectBetweenSpaces(result.tightNaturalRect, 1 / toOrigX, 1 / toOrigY),
+    };
+}
+
+/**
  * Unified 384px tap-centered neural fallback probe when full-page/local CV misses on
- * long-press or cold-WASM handoff: executes ONE bounded tap-centered MicroUNet pass
- * (`requireNeuralModel: true`, zero classic fallback) and returns a tight candidate only
- * when Stage-3 neural gating approves it (so blank artwork still releases cleanly).
+ * long-press or cold-WASM handoff: executes ONE bounded tap-centered Stage-3-only
+ * MicroUNet pass (`requireNeuralModel: true`, zero Stage-4 HD cutout, zero classic fallback)
+ * and returns a tight candidate only when Stage-3 neural gating approves it.
  */
 export async function probeTapCenteredNeuralBubble(
     img: HTMLImageElement,
@@ -2837,19 +3153,16 @@ export async function probeTapCenteredNeuralBubble(
         img.naturalHeight,
     );
     if (!syntheticRect) return null;
-    const sticker = await renderNaturalStickerForImage(img, {
+    const stage3Result = await probeStage3VerdictForImage(img, {
         bubbleRect: syntheticRect,
         tapPoint: point,
         bubbleKind: 'local',
-        targetPixelScale: 1,
-        shadowEnabled: false,
-        allowManualFallback: false,
         forceTapCenteredRoi: true,
         requireNeuralModel: true,
         signal: options?.signal,
     });
-    if (!sticker || !sticker.usedNeuralModel || options?.signal?.aborted) return null;
-    const clamped = clampBubbleRect(sticker.tightNaturalRect, img.naturalWidth, img.naturalHeight);
+    if (!stage3Result || !stage3Result.usedNeuralModel || options?.signal?.aborted) return null;
+    const clamped = clampBubbleRect(stage3Result.tightNaturalRect, img.naturalWidth, img.naturalHeight);
     if (!clamped) return null;
     return {
         rect: clamped,
@@ -2956,13 +3269,15 @@ export function shouldAllowContextMenuPassThroughFromVerdict(
 export interface Stage3PrewarmOptions {
     readingDirection?: BubbleReadingDirection;
     displayStyle?: BubbleDisplayStyle;
+    signal?: AbortSignal;
     shouldAbort?: () => boolean;
 }
 
 /**
- * C6 silent stationary touch prewarm (`180ms`): runs Stage-1 + Worker Stage-3
- * verification at `(clientX, clientY)` with zero UI side effects and populates
- * the short-lived single-entry verdict cache (`'valid' | 'vetoed'`) so the
+ * C6 silent stationary touch prewarm (`180ms`): runs Stage-1 + Stage-3-only Worker
+ * verification (`probeStage3VerdictForImage`, zero HD Stage-4 cutout synthesis) at
+ * `(clientX, clientY)` with `AbortSignal` cancellation and zero UI side effects,
+ * populating the short-lived single-entry verdict cache (`'valid' | 'vetoed'`) so
  * subsequent `contextmenu` / `520ms` long-press can pass native menus through
  * synchronously when Stage-3 vetoes a false Stage-1 box.
  *
@@ -2978,6 +3293,7 @@ export async function prewarmStage3VerdictForImage(
     if (!isBubbleMagnifierEnabled() || !canUseBubbleMagnifier()) return null;
     if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0) || !img.complete) return null;
     if (img.isConnected === false) return null;
+    if (options?.signal?.aborted) return null;
     const point = clientToNatural(img, clientX, clientY);
     if (!point) return null;
 
@@ -2992,8 +3308,8 @@ export async function prewarmStage3VerdictForImage(
         canUseBubbleMagnifier() &&
         img.isConnected !== false &&
         getBubbleDetectorSourceToken(img) === startToken;
-    const isAbortedBeforeWork = () => Boolean(options?.shouldAbort?.()) || !isPageStillValid();
-    if (isAbortedBeforeWork()) return null;
+    const isAborted = () => Boolean(options?.signal?.aborted) || Boolean(options?.shouldAbort?.()) || !isPageStillValid();
+    if (isAborted()) return null;
 
     const readingDirection = options?.readingDirection ?? 'rtl';
     const displayStyle = options?.displayStyle ?? 'natural_sticker';
@@ -3004,36 +3320,37 @@ export async function prewarmStage3VerdictForImage(
             priority: 'high',
             readingDirection,
             allowFallback: false,
+            signal: options?.signal,
         });
-        if (!isPageStillValid()) return null;
+        if (isAborted()) return null;
         if (asyncCand && Number.isFinite(asyncCand.score) && asyncCand.score > LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE) {
             candidate = asyncCand;
         }
     }
-    if (isAbortedBeforeWork()) return null;
+    if (isAborted()) return null;
 
     if (candidate) {
         if (displayStyle === 'classic_card') {
             setStage3PrewarmVerdict(startToken, point.x, point.y, 'valid');
             return 'valid';
         }
-        const sticker = await renderNaturalStickerForImage(img, {
+        const stage3Verdict = await probeStage3VerdictForImage(img, {
             bubbleRect: candidate.rect,
             tapPoint: point,
             bubbleKind: candidate.kind,
-            targetPixelScale: 1,
-            shadowEnabled: false,
-            allowManualFallback: false,
+            signal: options?.signal,
         });
-        if (!isPageStillValid()) return null;
-        const verdict: Stage3PrewarmVerdict = sticker ? 'valid' : 'vetoed';
+        if (isAborted()) return null;
+        const verdict: Stage3PrewarmVerdict = stage3Verdict ? 'valid' : 'vetoed';
         setStage3PrewarmVerdict(startToken, point.x, point.y, verdict);
         return verdict;
     }
 
     if (displayStyle === 'natural_sticker') {
-        const neuralCandidate = await probeTapCenteredNeuralBubble(img, clientX, clientY);
-        if (!isPageStillValid()) return null;
+        const neuralCandidate = await probeTapCenteredNeuralBubble(img, clientX, clientY, {
+            signal: options?.signal,
+        });
+        if (isAborted()) return null;
         const verdict: Stage3PrewarmVerdict = neuralCandidate ? 'valid' : 'vetoed';
         setStage3PrewarmVerdict(startToken, point.x, point.y, verdict);
         return verdict;

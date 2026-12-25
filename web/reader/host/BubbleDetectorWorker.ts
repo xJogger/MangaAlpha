@@ -81,12 +81,24 @@ export interface BubbleWorkerRenderStickerRequest {
     invertLuma?: boolean;
 }
 
+export interface BubbleWorkerProbeStage3Request {
+    type: 'probeStage3';
+    id: number;
+    cacheKey?: string;
+    wasmUrl?: string;
+    modelRgbaBuffer: ArrayBuffer;
+    roi: NaturalStickerRoi;
+    bubbleKind?: BubbleKind;
+    invertLuma?: boolean;
+}
+
 export type BubbleWorkerRequest =
     | BubbleWorkerInitWasmRequest
     | BubbleWorkerInitModelRequest
     | BubbleWorkerReleaseArenaRequest
     | BubbleWorkerDetectRequest
-    | BubbleWorkerRenderStickerRequest;
+    | BubbleWorkerRenderStickerRequest
+    | BubbleWorkerProbeStage3Request;
 
 export interface BubbleWorkerSuccess {
     id: number;
@@ -126,6 +138,15 @@ export interface BubbleWorkerStickerExpand {
     tightNaturalRect?: BubbleRect;
 }
 
+export interface BubbleWorkerStage3ProbeSuccess {
+    id: number;
+    stage3Valid: true;
+    tightNaturalRect: BubbleRect;
+    usedNeuralModel: boolean;
+    stage3EffArea?: number;
+    stage3Aspect?: number;
+}
+
 export interface BubbleWorkerFailure {
     id: number;
     error: string;
@@ -139,6 +160,7 @@ interface WorkerScope {
         message:
             | BubbleWorkerSuccess
             | BubbleWorkerStickerSuccess
+            | BubbleWorkerStage3ProbeSuccess
             | BubbleWorkerStickerRejected
             | BubbleWorkerStickerExpand
             | BubbleWorkerFailure,
@@ -291,6 +313,71 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
             wasmInstance?.freeArena();
         } catch {
             // Ignore teardown errors.
+        }
+        return;
+    }
+
+    if (request.type === 'probeStage3') {
+        if (typeof request.id !== 'number' || !(request.modelRgbaBuffer instanceof ArrayBuffer)) {
+            return;
+        }
+        let wasm: BubbleCoreWasm;
+        try {
+            wasm = await ensureWasmReady(undefined, request.wasmUrl);
+        } catch (error) {
+            const oom = isWasmOomError(error);
+            workerScope.postMessage({
+                id: request.id,
+                error: error instanceof Error ? error.message : 'Failed to initialize bubble_core.wasm',
+                ...(oom ? { oom: true } : { wasmLoadFailed: true }),
+            });
+            return;
+        }
+        try {
+            const cached = getCachedProb(request.cacheKey);
+            const probed = renderNaturalBubbleSticker(
+                {
+                    modelRgba: new Uint8ClampedArray(request.modelRgbaBuffer),
+                    roi: request.roi,
+                    bubbleKind: request.bubbleKind,
+                    cachedProbSticker: cached?.probSticker ?? null,
+                    cachedProbRim: cached?.probRim ?? null,
+                    cachedProbNeckWall: cached?.probNeckWall ?? null,
+                    cachedGridSize: cached?.gridSize,
+                    cachedUsedNeural: cached?.usedNeuralModel ?? false,
+                    allowExpand: false,
+                    allowManualFallback: false,
+                    invertLuma: request.invertLuma === true,
+                    stage3Only: true,
+                },
+                wasm,
+            );
+            if (!probed) {
+                workerScope.postMessage({ id: request.id, rejected: true });
+                return;
+            }
+            putCachedProb(
+                request.cacheKey,
+                probed.probSticker,
+                probed.probRim,
+                probed.probNeckWall ?? null,
+                probed.gridSize,
+                probed.usedNeuralModel,
+            );
+            workerScope.postMessage({
+                id: request.id,
+                stage3Valid: true,
+                tightNaturalRect: probed.tightNaturalRect,
+                usedNeuralModel: probed.usedNeuralModel,
+                stage3EffArea: probed.stage3EffArea,
+                stage3Aspect: probed.stage3Aspect,
+            });
+        } catch (error) {
+            workerScope.postMessage({
+                id: request.id,
+                error: error instanceof Error ? error.message : 'Bubble Stage-3 probe failed',
+                oom: isWasmOomError(error),
+            });
         }
         return;
     }

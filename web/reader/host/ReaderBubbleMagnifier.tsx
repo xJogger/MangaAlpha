@@ -1465,6 +1465,7 @@ export const ReaderBubbleMagnifier = ({
         let timer: ReturnType<typeof setTimeout> | undefined;
         let prewarmTimer: ReturnType<typeof setTimeout> | undefined;
         let prewarmCancelled = false;
+        let prewarmAbortController: AbortController | null = null;
         let start: { identifier: number; x: number; y: number } | null = null;
         let fired = false;
 
@@ -1473,6 +1474,10 @@ export const ReaderBubbleMagnifier = ({
             if (prewarmTimer !== undefined) {
                 clearTimeout(prewarmTimer);
                 prewarmTimer = undefined;
+            }
+            if (prewarmAbortController) {
+                prewarmAbortController.abort();
+                prewarmAbortController = null;
             }
         };
 
@@ -1533,10 +1538,20 @@ export const ReaderBubbleMagnifier = ({
                     }
                     const currentImg = findPageImageAt(touchX, touchY);
                     if (!currentImg) return;
+                    if (prewarmAbortController) {
+                        prewarmAbortController.abort();
+                    }
+                    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                    prewarmAbortController = controller;
                     void prewarmStage3VerdictForImage(currentImg, touchX, touchY, {
                         readingDirection: getBubbleReadingDirection(directionRef.current),
                         displayStyle: settingsRef.current.displayStyle,
+                        signal: controller?.signal,
                         shouldAbort: () => prewarmCancelled,
+                    }).finally(() => {
+                        if (prewarmAbortController === controller) {
+                            prewarmAbortController = null;
+                        }
                     });
                 }, STAGE3_PREWARM_DELAY_MS);
             }
@@ -1550,9 +1565,11 @@ export const ReaderBubbleMagnifier = ({
                         lpPoint &&
                         getStage3PrewarmVerdict(getBubbleDetectorSourceToken(lpImg), lpPoint.x, lpPoint.y) === 'vetoed'
                     ) {
+                        cancelPrewarm();
                         return;
                     }
                 }
+                cancelPrewarm();
                 fired = true;
                 suppressBubbleClickFor(800);
                 suppressBubbleSwipeFor(900);
