@@ -97,15 +97,56 @@ WHERE EXISTS (
 		if len(violations) == 0 {
 			t.Fatalf("expected R1 violation on correlated EXISTS without reverse index, got 0; plan:\n%s", tr.Records()[0].PlanTree)
 		}
-		foundR1 := false
+		// SQLite <= 3.51 executes unindexed EXISTS as a CORRELATED SCALAR SUBQUERY (R1);
+		// SQLite >= 3.53 flattens EXISTS into an inner semi-join with a transient
+		// USING AUTOMATIC PARTIAL COVERING INDEX (R2). Both must be caught in < 50ms.
+		found := false
 		for _, v := range violations {
 			t.Logf("caught violation: %s", v.String())
+			if (v.Rule == "R1" || v.Rule == "R2") && v.Table == "bgm_subject_relations" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected R1/R2 violation on bgm_subject_relations, got: %+v", violations)
+		}
+	})
+
+	t.Run("negative_correlated_scalar_subquery_strict_r1", func(t *testing.T) {
+		// Non-flattenable correlated scalar aggregate subquery must strictly trigger R1
+		// even on SQLite >= 3.53 where simple EXISTS is flattened into a semi-join.
+		db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+		db.SetMaxOpenConns(1)
+		seedMinimalBangumiFixture(t, db)
+		tr.Reset()
+
+		rows, err := db.QueryContext(ctx, `
+SELECT s.id
+FROM bgm_subjects s
+WHERE (
+  SELECT count(*) FROM bgm_subject_relations r
+  WHERE r.related_subject_id = s.id
+) > 0`)
+		if err != nil {
+			t.Fatalf("query failed: %v", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		_ = rows.Close()
+
+		violations := tr.Violations()
+		foundR1 := false
+		for _, v := range violations {
 			if v.Rule == "R1" && v.Table == "bgm_subject_relations" {
 				foundR1 = true
 			}
 		}
 		if !foundR1 {
-			t.Fatalf("expected R1 violation on bgm_subject_relations, got: %+v", violations)
+			t.Fatalf("expected strict R1 violation on correlated scalar subquery, got %+v (plan:\n%s)", violations, tr.Records()[0].PlanTree)
 		}
 	})
 
@@ -149,14 +190,14 @@ WHERE EXISTS (
 		_ = rows.Close()
 
 		violations := tr.Violations()
-		foundR1 := false
+		found := false
 		for _, v := range violations {
-			if v.Rule == "R1" && v.Table == "bgm_subject_relations" {
-				foundR1 = true
+			if (v.Rule == "R1" || v.Rule == "R2") && v.Table == "bgm_subject_relations" {
+				found = true
 			}
 		}
-		if !foundR1 {
-			t.Fatalf("expected R1 violation on 4-col covering-index correlated full SCAN, got %+v (plan:\n%s)", violations, tr.Records()[0].PlanTree)
+		if !found {
+			t.Fatalf("expected R1/R2 violation on 4-col covering-index correlated EXISTS, got %+v (plan:\n%s)", violations, tr.Records()[0].PlanTree)
 		}
 	})
 
@@ -446,10 +487,10 @@ func TestAnalyzerR3FilteredWriteScanNegativeAllowlistAndPositive(t *testing.T) {
 		}
 		_ = stmt.Close()
 
-		// 3. PrepareContext + StmtQueryContext (correlated EXISTS -> R1)
+		// 3. PrepareContext + StmtQueryContext (non-flattenable correlated scalar subquery -> R1)
 		qStmt, err := db.PrepareContext(ctx, `
 SELECT s.id FROM bgm_subjects s
-WHERE EXISTS (SELECT 1 FROM bgm_terms t WHERE t.subject_id = s.id)`)
+WHERE (SELECT count(*) FROM bgm_terms t WHERE t.subject_id = s.id) > 0`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -488,7 +529,7 @@ WHERE EXISTS (SELECT 1 FROM bgm_terms t WHERE t.subject_id = s.id)`)
 		}
 		_ = legacyStmt.Close()
 
-		legacyQStmt, err := conn.Prepare(`SELECT s.id FROM bgm_subjects s WHERE EXISTS (SELECT 1 FROM bgm_terms t WHERE t.subject_id = s.id)`)
+		legacyQStmt, err := conn.Prepare(`SELECT s.id FROM bgm_subjects s WHERE (SELECT count(*) FROM bgm_terms t WHERE t.subject_id = s.id) > 0`)
 		if err != nil {
 			t.Fatal(err)
 		}

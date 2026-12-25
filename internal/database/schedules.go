@@ -191,13 +191,14 @@ UPDATE library_schedules SET last_run_at=?,last_slot_key=?,updated_at=? WHERE li
 }
 
 const pipelineRunSelect = `
-SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),coalesce(w.name,''),coalesce(g.name,''),r.trigger_type,r.status,r.stage,
+SELECT r.id,r.library_id,coalesce(l.name,''),coalesce(l.provider_type,''),
+ CASE WHEN coalesce(l.webdav_account_id,'')<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
+ CASE WHEN coalesce(l.gdrive_account_id,'')<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ r.trigger_type,r.status,r.stage,
  r.scan_run_ids_json,r.bangumi_run_id,r.cover_run_id,r.summary,r.error,
  r.cancel_requested,r.started_at,r.completed_at,r.created_at
 FROM pipeline_runs r
-LEFT JOIN libraries l ON l.id=r.library_id
-LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
-LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id`
+LEFT JOIN libraries l ON l.id=r.library_id`
 
 func (s *Store) PipelineRuns(ctx context.Context, limit int) ([]PipelineRun, error) {
 	if limit <= 0 || limit > 200 {

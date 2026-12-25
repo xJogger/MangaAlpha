@@ -709,12 +709,13 @@ func (s *Store) UnionBookSourceBooks(ctx context.Context, unionBookID string) ([
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,coalesce(z.page_count,0),
  b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,b.raw_size,b.need_size_calibration,b.resource_key,
- ubs.priority,l.short_id,l.name,l.provider_type,coalesce(w.name,''),coalesce(g.name,''),ubs.source_size
+ ubs.priority,l.short_id,l.name,l.provider_type,
+ CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
+ CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ ubs.source_size
 FROM union_book_sources ubs
 JOIN books b ON b.id=ubs.source_book_id
 JOIN libraries l ON l.id=ubs.source_library_id
-LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
-LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE ubs.union_book_id=?
   AND l.enabled=1
@@ -791,11 +792,11 @@ func (s *Store) UnionSeriesSourceDetails(
 		var err error
 		seriesSources, err = listMetadataRows(ctx, s.db, `
 SELECT uss.union_series_id,uss.priority,uss.source_series_id,uss.source_library_id,l.short_id,
- l.name,l.provider_type,coalesce(w.name,''),coalesce(g.name,'')
+ l.name,l.provider_type,
+ CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
+ CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END
 FROM union_series_sources uss
 JOIN libraries l ON l.id=uss.source_library_id AND l.enabled=1
-LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
-LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 WHERE uss.union_series_id=?
 ORDER BY uss.priority ASC`, unionSeriesID, func(rows *sql.Rows) (UnionSeriesSource, error) {
 			var item UnionSeriesSource
@@ -859,11 +860,12 @@ ORDER BY uss.priority ASC`, unionSeriesID, func(rows *sql.Rows) (UnionSeriesSour
 		if err := func() error {
 			rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT ubs.union_book_id,ubs.priority,ubs.source_book_id,ubs.source_library_id,l.short_id,
- l.name,l.provider_type,coalesce(w.name,''),coalesce(g.name,''),ubs.source_size
+ l.name,l.provider_type,
+ CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
+ CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ ubs.source_size
 FROM union_book_sources ubs
 JOIN libraries l ON l.id=ubs.source_library_id AND l.enabled=1
-LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
-LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 WHERE ubs.union_book_id IN (?...)
 ORDER BY ubs.union_book_id ASC, ubs.priority ASC`, len(chunk)), args...)
 			if err != nil {

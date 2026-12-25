@@ -736,15 +736,17 @@ func (s *Store) AuthorizedVisibleLibrariesBasic(ctx context.Context) ([]Library,
 
 func (s *Store) librariesBasic(ctx context.Context, enabledOnly, applyPersonalHidden bool) ([]Library, error) {
 	query := `
-SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.gdrive_account_id,coalesce(g.name,''),l.root_path,
+SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,
+ CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
+ l.gdrive_account_id,
+ CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ l.root_path,
  l.crypt_enabled,l.crypt_password<>'',l.crypt_password2<>'',l.crypt_filename_encryption,l.crypt_directory_name_encryption,l.crypt_filename_encoding,l.crypt_encrypted_suffix,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
  ` + metadataChainNeedsRematchSQL + `
 FROM libraries l
-LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
-LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 LEFT JOIN union_layers ul ON ul.member_library_id=l.id
 LEFT JOIN libraries up ON up.id=ul.union_library_id
 LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
@@ -792,15 +794,17 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 
 func (s *Store) Libraries(ctx context.Context, enabledOnly bool) ([]Library, error) {
 	query := `
-SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.gdrive_account_id,coalesce(g.name,''),l.root_path,
+SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,
+ CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
+ l.gdrive_account_id,
+ CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ l.root_path,
  l.crypt_enabled,l.crypt_password<>'',l.crypt_password2<>'',l.crypt_filename_encryption,l.crypt_directory_name_encryption,l.crypt_filename_encoding,l.crypt_encrypted_suffix,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
  ` + metadataChainNeedsRematchSQL + `
 FROM libraries l
-LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
-LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 LEFT JOIN union_layers ul ON ul.member_library_id=l.id
 LEFT JOIN libraries up ON up.id=ul.union_library_id
 LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
@@ -908,11 +912,12 @@ func populateUnionLayers(ctx context.Context, q catalogQuerier, libs []Library) 
 		args[i] = id
 	}
 	rows, err := q.QueryContext(ctx, `
-SELECT ul.union_library_id,ul.member_library_id,ml.short_id,ml.name,ml.provider_type,coalesce(w.name,''),coalesce(g.name,''),ul.priority
+SELECT ul.union_library_id,ul.member_library_id,ml.short_id,ml.name,ml.provider_type,
+ CASE WHEN ml.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=ml.webdav_account_id),'') ELSE '' END,
+ CASE WHEN ml.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=ml.gdrive_account_id),'') ELSE '' END,
+ ul.priority
 FROM union_layers ul
 JOIN libraries ml ON ml.id=ul.member_library_id
-LEFT JOIN webdav_accounts w ON w.id=ml.webdav_account_id
-LEFT JOIN gdrive_accounts g ON g.id=ml.gdrive_account_id
 WHERE ul.union_library_id IN `+Placeholders(len(args))+`
 ORDER BY ul.union_library_id,ul.priority ASC,ul.member_library_id ASC`, args...)
 	if err != nil {
@@ -990,7 +995,11 @@ func (s *Store) Library(ctx context.Context, id string) (Library, error) {
 func (s *Store) libraryDirect(ctx context.Context, id string) (Library, error) {
 	var item Library
 	err := s.db.QueryRowContext(ctx, `
-SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.gdrive_account_id,coalesce(g.name,''),l.root_path,
+SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,
+ CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
+ l.gdrive_account_id,
+ CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ l.root_path,
  l.crypt_enabled,l.crypt_password<>'',l.crypt_password2<>'',l.crypt_filename_encryption,l.crypt_directory_name_encryption,l.crypt_filename_encoding,l.crypt_encrypted_suffix,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
@@ -1000,8 +1009,6 @@ SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coa
  (SELECT count(*) FROM books b WHERE b.library_id=l.id),
  (SELECT coalesce(sum(b.size),0) FROM books b WHERE b.library_id=l.id)
 FROM libraries l
-LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
-LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 LEFT JOIN union_layers ul ON ul.member_library_id=l.id
 LEFT JOIN libraries up ON up.id=ul.union_library_id
 LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id
@@ -1046,15 +1053,17 @@ func (s *Store) libraryBasic(ctx context.Context, q catalogQuerier, id string) (
 func (s *Store) libraryBasicDirect(ctx context.Context, q catalogQuerier, id string) (Library, error) {
 	var item Library
 	err := q.QueryRowContext(ctx, `
-SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.gdrive_account_id,coalesce(g.name,''),l.root_path,
+SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,
+ CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
+ l.gdrive_account_id,
+ CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ l.root_path,
  l.crypt_enabled,l.crypt_password<>'',l.crypt_password2<>'',l.crypt_filename_encryption,l.crypt_directory_name_encryption,l.crypt_filename_encoding,l.crypt_encrypted_suffix,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,l.cover_policy,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
  `+metadataChainNeedsRematchSQL+`
 FROM libraries l
-LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
-LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 LEFT JOIN union_layers ul ON ul.member_library_id=l.id
 LEFT JOIN libraries up ON up.id=ul.union_library_id
 LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id

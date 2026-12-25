@@ -1114,15 +1114,16 @@ func (s *Store) LookupSeriesByBangumiSubject(ctx context.Context, subjectID int6
 	scope, hasScope := UserScopeFromContext(ctx)
 	query := `
 SELECT s.id, COALESCE(NULLIF(sm.title,''), s.name), s.name, s.library_id,
- l.name, l.provider_type, coalesce(w.name,''), coalesce(g.name,''), s.books_count, ` + effectiveOneShotSQL + `,
+ l.name, l.provider_type,
+ CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
+ CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
+ s.books_count, ` + effectiveOneShotSQL + `,
  (SELECT count(*) FROM book_read_progress p INDEXED BY idx_book_read_progress_series
   WHERE p.user_id=? AND p.series_id=s.id AND p.completed=1)
 FROM series_metadata sm
 JOIN series s ON s.id=sm.series_id
 JOIN libraries l ON l.id=s.library_id AND l.enabled=1
 LEFT JOIN union_layers ul ON ul.member_library_id=l.id
-LEFT JOIN webdav_accounts w ON w.id=l.webdav_account_id
-LEFT JOIN gdrive_accounts g ON g.id=l.gdrive_account_id
 WHERE sm.bgm_subject_id=? AND ul.union_library_id IS NULL`
 	if !s.ShowNSFW(ctx) {
 		query += ` AND +sm.is_nsfw=0`
