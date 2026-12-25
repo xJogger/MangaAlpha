@@ -2025,6 +2025,7 @@ func buildKomgaOPDSBookEntry(
 	prog database.BookReadProgress,
 	hasProg bool,
 	includeSeriesTitle bool,
+	hideWholeFileDownload bool,
 ) opdsEntry {
 	title := book.Name
 	if includeSeriesTitle && seriesTitle != "" {
@@ -2067,7 +2068,7 @@ func buildKomgaOPDSBookEntry(
 			})
 		}
 	}
-	if isEPUB {
+	if isEPUB && !hideWholeFileDownload {
 		links = append(links, opdsLink{
 			Rel:   opdsRelAcquisition,
 			Type:  "application/epub+zip",
@@ -2129,13 +2130,14 @@ func (s *Server) renderKomgaBookEntries(
 		return
 	}
 
+	virtualLibs := s.virtualRemoteLibrarySet(r.Context(), books)
 	entries := make([]opdsEntry, 0, len(books))
 	for _, b := range books {
 		sr := seriesMap[b.SeriesID]
 		meta := metaMap[b.SeriesID]
 		prog, hasProg := progMap[b.ID]
 		entries = append(entries, buildKomgaOPDSBookEntry(
-			b, opdsSeriesDisplayTitle(sr, meta), meta, prog, hasProg, includeSeriesTitle,
+			b, opdsSeriesDisplayTitle(sr, meta), meta, prog, hasProg, includeSeriesTitle, virtualLibs[b.LibraryID],
 		))
 	}
 
@@ -2372,7 +2374,7 @@ func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read 
 	}
 	meta, _ := s.store.SeriesMetadataByID(r.Context(), series)
 	prog, hasProg, _ := s.store.BookReadProgress(r.Context(), book.ID)
-	entry := buildKomgaOPDSBookEntry(book, opdsSeriesDisplayTitle(series, meta), meta, prog, hasProg, false)
+	entry := buildKomgaOPDSBookEntry(book, opdsSeriesDisplayTitle(series, meta), meta, prog, hasProg, false, s.isBookVirtualRemote(r.Context(), book))
 	if isColdProtected && book.PageCount == 0 {
 		for idx := range entry.Links {
 			if entry.Links[idx].Rel == opdsRelSubsection {

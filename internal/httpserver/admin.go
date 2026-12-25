@@ -141,6 +141,9 @@ func (s *Server) adminRoutes(r chi.Router) {
 		ar.Post("/gdrive-accounts/oauth/start", s.startGDriveOAuth)
 		ar.Get("/gdrive-accounts/{accountID}/folders", s.listGDriveFolders)
 
+		// Remote mount upstream accounts (MangaAlpha / Suwayomi)
+		s.registerRemoteMountAdminRoutes(ar)
+
 		// Libraries, union refresh, schedules, pipelines, settings, scans, covers, maintenance, cache
 		ar.With(s.withCatalogRevisionHeader).Get("/libraries", s.listLibraries)
 		ar.Post("/libraries", s.createLibrary)
@@ -225,6 +228,7 @@ func (s *Server) adminStatus(w http.ResponseWriter, r *http.Request) {
 	account, _ := s.store.Account(r.Context())
 	webdavAccounts, _ := s.store.WebDAVAccounts(r.Context())
 	gdriveAccounts, _ := s.store.GDriveAccounts(r.Context())
+	remoteAccounts, _ := s.store.RemoteAccounts(r.Context())
 	adminCtx := adminCatalogContext(r.Context())
 	libraries, series, books, comicBytes, err := s.store.Counts(adminCtx)
 	if err != nil {
@@ -242,10 +246,11 @@ func (s *Server) adminStatus(w http.ResponseWriter, r *http.Request) {
 	matched, unmatched, _, _ := s.store.ScrapeSummary(adminCtx)
 	rt := s.RuntimeInfo()
 	writeJSON(w, 200, map[string]any{
-		"configured":      account.RefreshToken != "" || len(webdavAccounts) > 0 || len(gdriveAccounts) > 0 || (libraries+hiddenLibraries) > 0,
+		"configured":      account.RefreshToken != "" || len(webdavAccounts) > 0 || len(gdriveAccounts) > 0 || len(remoteAccounts) > 0 || (libraries+hiddenLibraries) > 0,
 		"configured115":   account.RefreshToken != "",
 		"webdavAccounts":  len(webdavAccounts),
 		"gdriveAccounts":  len(gdriveAccounts),
+		"remoteAccounts":  len(remoteAccounts),
 		"libraries":       libraries,
 		"hiddenLibraries": hiddenLibraries,
 		"series":          series,
@@ -374,6 +379,8 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		RootCID           string               `json:"rootCid"`
 		WebDAVAccountID   string               `json:"webdavAccountId"`
 		GDriveAccountID   string               `json:"gdriveAccountId"`
+		RemoteAccountID   string               `json:"remoteAccountId"`
+		RemoteTargetID    string               `json:"remoteTargetId"`
 		RootFolderID      string               `json:"rootFolderId"`
 		RootPath          string               `json:"rootPath"`
 		Enabled           *bool                `json:"enabled"`
@@ -435,8 +442,23 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if database.IsRemoteMountProvider(provider) {
+		if request.Crypt != nil && request.Crypt.Enabled {
+			writeError(w, http.StatusBadRequest, "CRYPT_UNSUPPORTED_PROVIDER", "远端挂载书库不支持 Rclone Crypt 透明解密。")
+			return
+		}
+		if request.WatchEnabled {
+			writeError(w, http.StatusBadRequest, "WATCH_UNSUPPORTED_PROVIDER", "远端挂载书库不支持本地实时目录监听。")
+			return
+		}
+		if request.OneShot || strings.TrimSpace(request.OneshotsDirectory) != "" {
+			writeError(w, http.StatusBadRequest, "REMOTE_MOUNT_REGROUP_UNSUPPORTED", database.ErrRemoteMountRegroupUnsupported.Error())
+			return
+		}
+	}
+
 	var cryptSecret *database.LibraryCryptSecret
-	if request.Crypt != nil {
+	if request.Crypt != nil && !database.IsRemoteMountProvider(provider) {
 		sec, cErr := resolveLibraryCryptSecret(request.Crypt, nil)
 		if cErr != nil {
 			writeError(w, 400, "INVALID_CRYPT_CONFIG", cErr.Error())
@@ -551,6 +573,47 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		}
 		dupQuery = `SELECT count(*) FROM libraries WHERE provider_type='gdrive' AND root_cid=?`
 		dupArgs = []any{locator}
+	case database.ProviderRemoteMA, database.ProviderSuwayomi:
+		accountID := strings.TrimSpace(request.RemoteAccountID)
+		if accountID == "" {
+			writeError(w, http.StatusBadRequest, "INVALID_REMOTE_ACCOUNT", "remoteAccountId is required for remote mount libraries")
+			return
+		}
+		acct, err := s.store.RemoteAccount(r.Context(), accountID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusBadRequest, "INVALID_REMOTE_ACCOUNT", "Selected remote account does not exist")
+				return
+			}
+			s.writeDBError(w, r, err)
+			return
+		}
+		if !database.RemoteAccountKindMatchesProvider(acct.Kind, provider) {
+			writeError(w, http.StatusBadRequest, "INVALID_REMOTE_ACCOUNT", "Selected remote account kind does not match library providerType")
+			return
+		}
+		targetID := strings.TrimSpace(request.RemoteTargetID)
+		if targetID == "" {
+			writeError(w, http.StatusBadRequest, "INVALID_LIBRARY", "remoteTargetId is required for remote mount libraries")
+			return
+		}
+		prefix := "remotema:"
+		if provider == database.ProviderSuwayomi {
+			prefix = "suwayomi:"
+		}
+		locator := prefix + accountID + ":" + targetID
+		item = database.Library{
+			ID:              newLibID,
+			ShortID:         newLibID,
+			Name:            request.Name,
+			ProviderType:    provider,
+			RootCID:         locator,
+			RemoteAccountID: accountID,
+			RemoteTargetID:  targetID,
+			Enabled:         enabled,
+		}
+		dupQuery = `SELECT count(*) FROM libraries WHERE provider_type=? AND (root_cid=? OR (remote_account_id=? AND remote_target_id=?))`
+		dupArgs = []any{provider, locator, accountID, targetID}
 	default:
 		writeError(w, 400, "INVALID_PROVIDER", "Unsupported providerType: "+provider)
 		return
@@ -576,6 +639,12 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 400, "INVALID_WEBDAV_ACCOUNT", "Selected WebDAV account does not exist")
 		} else if errors.Is(err, database.ErrGDriveAccountNotFound) {
 			writeError(w, 400, "INVALID_GDRIVE_ACCOUNT", "Selected Google Drive account does not exist")
+		} else if errors.Is(err, database.ErrRemoteAccountNotFound) || errors.Is(err, database.ErrRemoteAccountKindMismatch) {
+			writeError(w, 400, "INVALID_REMOTE_ACCOUNT", err.Error())
+		} else if errors.Is(err, database.ErrCryptUnsupportedProvider) {
+			writeError(w, 400, "CRYPT_UNSUPPORTED_PROVIDER", err.Error())
+		} else if errors.Is(err, database.ErrLibraryWatchUnsupportedProvider) {
+			writeError(w, 400, "WATCH_UNSUPPORTED_PROVIDER", err.Error())
 		} else if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			writeError(w, 409, "LIBRARY_EXISTS", "This library root is already configured.")
 		} else {
@@ -585,6 +654,10 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 	if cryptSecret != nil {
 		if err := s.store.UpdateLibraryCryptSecret(r.Context(), item.ID, *cryptSecret, false); err != nil {
+			if errors.Is(err, database.ErrCryptUnsupportedProvider) {
+				writeError(w, 400, "CRYPT_UNSUPPORTED_PROVIDER", err.Error())
+				return
+			}
 			s.writeDBError(w, r, err)
 			return
 		}
@@ -629,13 +702,20 @@ func (s *Server) updateLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 	var cryptSecret *database.LibraryCryptSecret
 	if request.Crypt != nil && item.EffectiveProvider() != database.ProviderUnion {
-		existingSec, _ := s.store.LibraryCryptSecret(ctx, item.ID)
-		sec, cErr := resolveLibraryCryptSecret(request.Crypt, &existingSec)
-		if cErr != nil {
-			writeError(w, 400, "INVALID_CRYPT_CONFIG", cErr.Error())
-			return
+		if database.IsRemoteMountProvider(item.EffectiveProvider()) {
+			if request.Crypt.Enabled {
+				writeError(w, http.StatusBadRequest, "CRYPT_UNSUPPORTED_PROVIDER", "远端挂载书库不支持 Rclone Crypt 透明解密。")
+				return
+			}
+		} else {
+			existingSec, _ := s.store.LibraryCryptSecret(ctx, item.ID)
+			sec, cErr := resolveLibraryCryptSecret(request.Crypt, &existingSec)
+			if cErr != nil {
+				writeError(w, 400, "INVALID_CRYPT_CONFIG", cErr.Error())
+				return
+			}
+			cryptSecret = &sec
 		}
-		cryptSecret = &sec
 	}
 	var memberIDs []string
 	if request.MemberLibraryIDs != nil {
@@ -701,6 +781,8 @@ func (s *Server) saveLibraryUpdateWithCrypt(w http.ResponseWriter, r *http.Reque
 	switch {
 	case errors.Is(err, database.ErrInvalidCoverPolicy):
 		writeError(w, 400, "INVALID_COVER_POLICY", err.Error())
+	case errors.Is(err, database.ErrRemoteMountRegroupUnsupported):
+		writeError(w, 400, "REMOTE_MOUNT_REGROUP_UNSUPPORTED", err.Error())
 	case errors.Is(err, database.ErrLibraryScanActive):
 		writeError(w, 409, "SCAN_ACTIVE", err.Error())
 	case errors.Is(err, sql.ErrNoRows):
@@ -714,6 +796,10 @@ func (s *Server) saveLibraryUpdateWithCrypt(w http.ResponseWriter, r *http.Reque
 	default:
 		if cryptSecret != nil && !isUnion {
 			if cErr := s.store.UpdateLibraryCryptSecret(ctx, updated.ID, *cryptSecret, false); cErr != nil {
+				if errors.Is(cErr, database.ErrCryptUnsupportedProvider) {
+					writeError(w, http.StatusBadRequest, "CRYPT_UNSUPPORTED_PROVIDER", cErr.Error())
+					return
+				}
 				s.writeDBError(w, r, cErr)
 				return
 			}

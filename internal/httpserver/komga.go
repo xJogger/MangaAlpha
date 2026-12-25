@@ -1021,6 +1021,14 @@ func (s *Server) komgaBookFile(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	if s.isBookVirtualRemote(r.Context(), book) {
+		writeError(w, http.StatusBadRequest, "VIRTUAL_BOOK_NO_ARCHIVE_FILE", archive.ErrVirtualRemoteBook.Error())
+		return
+	}
+	if s.archive == nil {
+		writeError(w, http.StatusServiceUnavailable, "REMOTE_READ_FAILED", "Archive service is not initialized.")
+		return
+	}
 	reader, _, modTime, closer, err := s.archive.OpenBookStream(database.WithOptionalCacheWrites(r.Context(), s.logger), book)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, os.ErrNotExist) {

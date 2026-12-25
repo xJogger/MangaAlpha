@@ -23,11 +23,14 @@ func libraryStorageCaps(lib database.Library) (hasLocal, hasRemote bool) {
 	switch lib.EffectiveProvider() {
 	case database.ProviderLocal:
 		return true, false
+	case database.ProviderRemoteMA, database.ProviderSuwayomi:
+		return false, false
 	case database.ProviderUnion:
 		for _, layer := range lib.UnionLayers {
-			if strings.EqualFold(strings.TrimSpace(layer.ProviderType), database.ProviderLocal) {
+			prov := strings.ToLower(strings.TrimSpace(layer.ProviderType))
+			if prov == database.ProviderLocal {
 				hasLocal = true
-			} else {
+			} else if database.IsPhysicalArchiveProvider(prov) {
 				hasRemote = true
 			}
 		}

@@ -29,11 +29,12 @@ func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Username          string   `json:"username"`
-		Password          string   `json:"password"`
-		AllLibraries      *bool    `json:"allLibraries"`
-		AllowedLibraryIDs []string `json:"allowedLibraryIds"`
-		AllowNSFW         bool     `json:"allowNsfw"`
+		Username            string   `json:"username"`
+		Password            string   `json:"password"`
+		AllLibraries        *bool    `json:"allLibraries"`
+		AllowedLibraryIDs   []string `json:"allowedLibraryIds"`
+		MountableLibraryIDs []string `json:"mountableLibraryIds"`
+		AllowNSFW           bool     `json:"allowNsfw"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -43,16 +44,22 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	mountableIDs, err := s.resolveOptionalLibraryIDs(r.Context(), req.MountableLibraryIDs)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	allLibs := false
 	if req.AllLibraries != nil {
 		allLibs = *req.AllLibraries
 	}
 	created, err := s.store.CreateUser(r.Context(), database.CreateUserInput{
-		Username:          req.Username,
-		Password:          req.Password,
-		AllLibraries:      allLibs,
-		AllowedLibraryIDs: allowedIDs,
-		AllowNSFW:         req.AllowNSFW,
+		Username:            req.Username,
+		Password:            req.Password,
+		AllLibraries:        allLibs,
+		AllowedLibraryIDs:   allowedIDs,
+		MountableLibraryIDs: mountableIDs,
+		AllowNSFW:           req.AllowNSFW,
 	})
 	if err != nil {
 		switch {
@@ -71,11 +78,12 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	userID := strings.TrimSpace(chi.URLParam(r, "userID"))
 	var req struct {
-		Username          *string   `json:"username"`
-		Enabled           *bool     `json:"enabled"`
-		AllLibraries      *bool     `json:"allLibraries"`
-		AllowedLibraryIDs *[]string `json:"allowedLibraryIds"`
-		AllowNSFW         *bool     `json:"allowNsfw"`
+		Username            *string   `json:"username"`
+		Enabled             *bool     `json:"enabled"`
+		AllLibraries        *bool     `json:"allLibraries"`
+		AllowedLibraryIDs   *[]string `json:"allowedLibraryIds"`
+		MountableLibraryIDs *[]string `json:"mountableLibraryIds"`
+		AllowNSFW           *bool     `json:"allowNsfw"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -89,12 +97,22 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		allowedIDs = &resolved
 	}
+	var mountableIDs *[]string
+	if req.MountableLibraryIDs != nil {
+		resolved, err := s.resolveOptionalLibraryIDs(r.Context(), *req.MountableLibraryIDs)
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		mountableIDs = &resolved
+	}
 	updated, err := s.store.UpdateUser(r.Context(), userID, database.UpdateUserInput{
-		Username:          req.Username,
-		Enabled:           req.Enabled,
-		AllLibraries:      req.AllLibraries,
-		AllowedLibraryIDs: allowedIDs,
-		AllowNSFW:         req.AllowNSFW,
+		Username:            req.Username,
+		Enabled:             req.Enabled,
+		AllLibraries:        req.AllLibraries,
+		AllowedLibraryIDs:   allowedIDs,
+		MountableLibraryIDs: mountableIDs,
+		AllowNSFW:           req.AllowNSFW,
 	})
 	if err != nil {
 		switch {
@@ -213,6 +231,7 @@ func (s *Server) getMyAccount(w http.ResponseWriter, r *http.Request) {
 			"providerType":      lib.ProviderType,
 			"webdavAccountName": lib.WebDAVAccountName,
 			"gdriveAccountName": lib.GDriveAccountName,
+			"remoteAccountName": lib.RemoteAccountName,
 		}
 		_, hidden := scope.HiddenLibraries[lib.ID]
 		if hidden {

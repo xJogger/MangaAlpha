@@ -38,6 +38,9 @@ func (s *Server) validateLibraryWatchEnabled(provider, rootPath string, watchEna
 	if !watchEnabled {
 		return 0, "", "", true
 	}
+	if database.IsRemoteMountProvider(provider) {
+		return http.StatusBadRequest, "WATCH_UNSUPPORTED_PROVIDER", "远端挂载书库不支持本地实时目录监听。", false
+	}
 	if provider != database.ProviderLocal {
 		return http.StatusBadRequest, "WATCH_UNSUPPORTED_PROVIDER", "仅本地目录书库支持开启本地实时监听。", false
 	}
@@ -187,6 +190,10 @@ func (s *Server) putCD2Watch(w http.ResponseWriter, r *http.Request) {
 		}
 		if lib.EffectiveProvider() == database.ProviderGDrive {
 			writeError(w, http.StatusBadRequest, "INVALID_CD2_MAPPING", "Google Drive 书库不支持实时单目录增量监听，请使用定时或手动全量扫库。")
+			return
+		}
+		if database.IsRemoteMountProvider(lib.EffectiveProvider()) {
+			writeError(w, http.StatusBadRequest, "WATCH_UNSUPPORTED_PROVIDER", "远端挂载书库不支持实时目录监听或 CloudDrive2 增量映射。")
 			return
 		}
 		req.Mappings[i].LibraryID = lib.ID

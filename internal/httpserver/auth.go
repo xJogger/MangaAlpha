@@ -32,21 +32,22 @@ const (
 type authContextKey struct{}
 
 type authPrincipal struct {
-	UserID            string
-	Username          string
-	Role              string
-	IsAdmin           bool
-	AllowNSFW         bool
-	ShowNSFW          bool
-	AllLibraries      bool
-	AllowedLibraryIDs []string
-	HiddenLibraryIDs  []string
-	Method            string // "session", "apikey", "basic"
-	RawSession        string
-	SessionDeviceID   string
-	APIKeyID          string
-	Refreshed         bool
-	BasicPasswordHash string
+	UserID              string
+	Username            string
+	Role                string
+	IsAdmin             bool
+	AllowNSFW           bool
+	ShowNSFW            bool
+	AllLibraries        bool
+	AllowedLibraryIDs   []string
+	MountableLibraryIDs []string
+	HiddenLibraryIDs    []string
+	Method              string // "session", "apikey", "basic"
+	RawSession          string
+	SessionDeviceID     string
+	APIKeyID            string
+	Refreshed           bool
+	BasicPasswordHash   string
 }
 
 func principalFromUser(u database.User, method, rawSession string, refreshed bool) authPrincipal {
@@ -54,32 +55,38 @@ func principalFromUser(u database.User, method, rawSession string, refreshed boo
 	if allowed == nil {
 		allowed = []string{}
 	}
+	mountable := append([]string(nil), u.MountableLibraryIDs...)
+	if mountable == nil {
+		mountable = []string{}
+	}
 	return authPrincipal{
-		UserID:            u.ID,
-		Username:          u.Username,
-		Role:              u.Role,
-		IsAdmin:           u.IsAdmin(),
-		AllowNSFW:         u.AllowNSFW,
-		ShowNSFW:          u.ShowNSFW,
-		AllLibraries:      u.AllLibraries || u.IsAdmin(),
-		AllowedLibraryIDs: allowed,
-		HiddenLibraryIDs:  u.HiddenLibraryIDs,
-		Method:            method,
-		RawSession:        rawSession,
-		Refreshed:         refreshed,
+		UserID:              u.ID,
+		Username:            u.Username,
+		Role:                u.Role,
+		IsAdmin:             u.IsAdmin(),
+		AllowNSFW:           u.AllowNSFW,
+		ShowNSFW:            u.ShowNSFW,
+		AllLibraries:        u.AllLibraries || u.IsAdmin(),
+		AllowedLibraryIDs:   allowed,
+		MountableLibraryIDs: mountable,
+		HiddenLibraryIDs:    u.HiddenLibraryIDs,
+		Method:              method,
+		RawSession:          rawSession,
+		Refreshed:           refreshed,
 	}
 }
 
 func (p authPrincipal) userScope() database.UserScope {
 	return database.User{
-		ID:                p.UserID,
-		Username:          p.Username,
-		Role:              p.Role,
-		AllowNSFW:         p.AllowNSFW,
-		ShowNSFW:          p.ShowNSFW,
-		AllLibraries:      p.AllLibraries,
-		AllowedLibraryIDs: p.AllowedLibraryIDs,
-		HiddenLibraryIDs:  p.HiddenLibraryIDs,
+		ID:                  p.UserID,
+		Username:            p.Username,
+		Role:                p.Role,
+		AllowNSFW:           p.AllowNSFW,
+		ShowNSFW:            p.ShowNSFW,
+		AllLibraries:        p.AllLibraries,
+		AllowedLibraryIDs:   p.AllowedLibraryIDs,
+		MountableLibraryIDs: p.MountableLibraryIDs,
+		HiddenLibraryIDs:    p.HiddenLibraryIDs,
 	}.Scope()
 }
 
@@ -157,7 +164,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			isGDriveOAuthCallbackPath(p, r.Method) ||
 			isPublicAgentDiscoveryPath(p, r.Method) ||
 			(p == "/api/v1/client-settings/global/list" && r.Method == http.MethodGet) ||
-			(p == "/api/v1/oauth2/providers" && r.Method == http.MethodGet) {
+			(p == "/api/v1/oauth2/providers" && r.Method == http.MethodGet) ||
+			(p == "/api/v1/instance-identity" && (r.Method == http.MethodGet || r.Method == http.MethodHead)) {
 			next.ServeHTTP(w, r)
 			return
 		}

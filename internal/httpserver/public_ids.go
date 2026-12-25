@@ -248,6 +248,9 @@ func publicUserWithMap(u database.User, libMap map[string]string) database.User 
 	if u.AllowedLibraryIDs != nil {
 		u.AllowedLibraryIDs = publicIDSlice(libMap, u.AllowedLibraryIDs)
 	}
+	if u.MountableLibraryIDs != nil {
+		u.MountableLibraryIDs = publicIDSlice(libMap, u.MountableLibraryIDs)
+	}
 	if u.HiddenLibraryIDs != nil {
 		u.HiddenLibraryIDs = publicIDSlice(libMap, u.HiddenLibraryIDs)
 	}

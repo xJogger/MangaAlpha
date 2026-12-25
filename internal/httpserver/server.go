@@ -91,20 +91,21 @@ type Server struct {
 	gdriveOAuthStates     *gdriveOAuthStateStore
 	agentAuth             *agentAuthStore
 
-	placeholder          []byte
-	opdsIndexSem         chan struct{}
-	kobo                 *kobo.Service
-	koboSettingsMu       sync.Mutex
-	koboUploadAccounts   sync.Map // user ID -> *koboUploadAccount
-	koboHints            chan struct{}
-	chunkUploads         *chunkUploadStore
-	chunkUploadsOnce     sync.Once
-	clientConnSeenMu     sync.Mutex
-	clientConnSeen       map[string]time.Time
-	clientConnNewWindows map[string]clientConnWindow
-	fsWatch              *fswatch.Manager
-	cd2Watch             *cd2watch.Subscriber
-	upgradeGate          *upgrade.Gate
+	placeholder                     []byte
+	opdsIndexSem                    chan struct{}
+	kobo                            *kobo.Service
+	koboSettingsMu                  sync.Mutex
+	koboUploadAccounts              sync.Map // user ID -> *koboUploadAccount
+	koboHints                       chan struct{}
+	chunkUploads                    *chunkUploadStore
+	chunkUploadsOnce                sync.Once
+	clientConnSeenMu                sync.Mutex
+	clientConnSeen                  map[string]time.Time
+	clientConnNewWindows            map[string]clientConnWindow
+	fsWatch                         *fswatch.Manager
+	cd2Watch                        *cd2watch.Subscriber
+	upgradeGate                     *upgrade.Gate
+	remoteMountAllowLoopbackForTest bool
 }
 
 var (
@@ -464,6 +465,8 @@ func (s *Server) routes() chi.Router {
 	r.Post("/api/logout", s.authLogoutHandler)
 	r.Route("/api/v1", func(r chi.Router) {
 		s.komgaRoutes(r)
+		r.Get("/instance-identity", s.getInstanceIdentity)
+		r.Head("/instance-identity", s.getInstanceIdentity)
 		r.Post("/eink/probe", s.postEinkProbe)
 	})
 	r.Get("/api/v2/users/me", s.komgaMe)
@@ -1646,6 +1649,8 @@ func (s *Server) archiveErrorForBook(w http.ResponseWriter, publicBookID string,
 		writeError(w, http.StatusUnprocessableEntity, "MULTI_VOLUME_RAR_NOT_SUPPORTED", err.Error())
 	case errors.Is(err, archive.ErrInvalidRAR), errors.Is(err, archive.ErrUnsupportedRAR):
 		writeError(w, http.StatusUnprocessableEntity, "INVALID_RAR", err.Error())
+	case errors.Is(err, archive.ErrVirtualRemoteBook):
+		writeError(w, http.StatusBadRequest, "VIRTUAL_BOOK_NO_ARCHIVE_FILE", archive.ErrVirtualRemoteBook.Error())
 	case errors.Is(err, archive.ErrUnsupportedArchive):
 		writeError(w, http.StatusUnsupportedMediaType, "UNSUPPORTED_ARCHIVE", err.Error())
 	default:

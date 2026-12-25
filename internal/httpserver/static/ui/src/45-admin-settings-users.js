@@ -1128,14 +1128,18 @@
     const libNameMap = new Map(topLibs.map((l) => [l.id, l.name]));
 
     const renderLibScopeBadges = (u) => {
+      const mountIds = Array.isArray(u.mountableLibraryIds) ? u.mountableLibraryIds : [];
+      const mountBadge = u.role !== 'admin' && mountIds.length > 0
+        ? ` <span class="badge badge-success" title="允许被下游同族 MangaAlpha 远端挂载的物理书库">可远端挂载 ${mountIds.length} 库</span>`
+        : '';
       if (u.role === 'admin' || u.allLibraries) {
-        return `<span class="badge badge-accent">全部可见书库</span>`;
+        return `<span class="badge badge-accent">全部可见书库</span>${mountBadge}`;
       }
       const ids = Array.isArray(u.allowedLibraryIds) ? u.allowedLibraryIds : [];
       if (ids.length === 0) {
         return `<span class="badge badge-danger">未分配任何书库</span>`;
       }
-      return ids.map((lid) => `<span class="badge">${esc(libNameMap.get(lid) || lid)}</span>`).join(' ');
+      return ids.map((lid) => `<span class="badge">${esc(libNameMap.get(lid) || lid)}</span>`).join(' ') + mountBadge;
     };
 
     body.innerHTML = `
@@ -1323,11 +1327,14 @@
     const isEdit = Boolean(existing);
     const curAllLibs = isEdit ? Boolean(existing.allLibraries) : true;
     const curAllowedSet = new Set(isEdit && Array.isArray(existing.allowedLibraryIds) ? existing.allowedLibraryIds : []);
+    const curMountableSet = new Set(isEdit && Array.isArray(existing.mountableLibraryIds) ? existing.mountableLibraryIds : []);
     const curAllowNSFW = isEdit ? Boolean(existing.allowNsfw) : false;
+    const isPhysMountableLib = (l) => Boolean(l && l.providerType !== 'union' && l.providerType !== 'remote_ma' && l.providerType !== 'suwayomi');
+    const physMountableLibs = topLibs.filter(isPhysMountableLib);
 
     openModal({
       title: isEdit ? `编辑用户「${existing.username}」` : '新建普通用户',
-      maxWidth: '560px',
+      maxWidth: '580px',
       bodyHTML: `
         <form id="usr-form">
           <div class="field">
@@ -1349,16 +1356,40 @@
               <label class="check-row"><input type="radio" name="usr-lib-mode" value="all" ${curAllLibs ? 'checked' : ''}><span>全部可见书库（含未来新建书库）</span></label>
               <label class="check-row"><input type="radio" name="usr-lib-mode" value="custom" ${!curAllLibs ? 'checked' : ''}><span>仅允许指定书库</span></label>
             </div>
+            <div id="usr-all-mount-wrap" style="${curAllLibs && physMountableLibs.length > 0 ? '' : 'display:none'}">
+              <div class="field-hint" style="margin-bottom:6px">允许被下游同族 MangaAlpha 远端挂载的物理书库（默认全部关闭，仅显式勾选的物理书库可导出快照）：</div>
+              <div class="org-picker-list">
+                ${physMountableLibs.map((l) => `
+                  <label class="org-check-item">
+                    <input type="checkbox" name="usr-all-mount" value="${esc(l.id)}" ${curMountableSet.has(l.id) ? 'checked' : ''}>
+                    <span class="org-check-name">${esc(l.name)}</span>
+                    <span class="badge">${esc(providerLabel(l.providerType, l.webdavAccountName || l.gdriveAccountName || ''))}</span>
+                    <span class="badge badge-accent">允许远端挂载</span>
+                  </label>`).join('')}
+              </div>
+            </div>
             <div id="usr-lib-picker" class="org-picker-list" style="${curAllLibs ? 'display:none' : ''}">
               ${topLibs.length === 0
                 ? `<div style="font-size:12px;color:var(--text-muted);padding:8px">当前暂无书库，创建书库后可回来勾选。</div>`
-                : topLibs.map((l) => `
-                  <label class="org-check-item">
-                    <input type="checkbox" name="usr-lib-id" value="${esc(l.id)}" ${curAllowedSet.has(l.id) ? 'checked' : ''}>
-                    <span class="org-check-name">${esc(l.name)}</span>
-                    <span class="badge">${esc(providerLabel(l.providerType, l.webdavAccountName))}</span>
-                    ${l.enabled === false ? `<span class="badge">全局隐藏</span>` : ''}
-                  </label>`).join('')}
+                : topLibs.map((l) => {
+                  const canMountOpt = isPhysMountableLib(l);
+                  const allowedChecked = curAllowedSet.has(l.id);
+                  const mountChecked = allowedChecked && curMountableSet.has(l.id);
+                  return `
+                  <div class="org-check-item" style="justify-content:space-between;gap:8px;flex-wrap:wrap">
+                    <label style="display:flex;align-items:center;gap:8px;flex:1;min-width:160px;cursor:pointer">
+                      <input type="checkbox" name="usr-lib-id" value="${esc(l.id)}" ${allowedChecked ? 'checked' : ''}>
+                      <span class="org-check-name">${esc(l.name)}</span>
+                      <span class="badge">${esc(providerLabel(l.providerType, l.webdavAccountName || l.gdriveAccountName || l.remoteAccountName || ''))}</span>
+                      ${l.enabled === false ? `<span class="badge">全局隐藏</span>` : ''}
+                    </label>
+                    ${canMountOpt ? `
+                      <label class="check-row" style="margin:0;font-size:12px">
+                        <input type="checkbox" name="usr-lib-mount" data-usr-mount-for="${esc(l.id)}" value="${esc(l.id)}" ${mountChecked ? 'checked' : ''} ${allowedChecked ? '' : 'disabled'}>
+                        <span>允许远端挂载</span>
+                      </label>` : ''}
+                  </div>`;
+                }).join('')}
             </div>
           </div>
           <div class="field">
@@ -1376,9 +1407,22 @@
       onMount: () => {
         document.getElementById('usr-f-cancel').onclick = closeModal;
         const picker = document.getElementById('usr-lib-picker');
+        const allMountWrap = document.getElementById('usr-all-mount-wrap');
+        const syncMode = () => {
+          const isCustom = document.querySelector('input[name="usr-lib-mode"]:checked')?.value === 'custom';
+          if (picker) picker.style.display = isCustom ? '' : 'none';
+          if (allMountWrap) allMountWrap.style.display = (!isCustom && physMountableLibs.length > 0) ? '' : 'none';
+        };
         document.querySelectorAll('input[name="usr-lib-mode"]').forEach((r) => {
-          r.onchange = () => {
-            if (picker) picker.style.display = r.value === 'custom' && r.checked ? '' : (document.querySelector('input[name="usr-lib-mode"]:checked')?.value === 'custom' ? '' : 'none');
+          r.onchange = syncMode;
+        });
+        document.querySelectorAll('input[name="usr-lib-id"]').forEach((cb) => {
+          cb.onchange = () => {
+            const mountCb = Array.from(document.querySelectorAll('input[name="usr-lib-mount"]'))
+              .find((m) => m.value === cb.value);
+            if (!mountCb) return;
+            mountCb.disabled = !cb.checked;
+            if (!cb.checked) mountCb.checked = false;
           };
         });
         document.getElementById('usr-form').onsubmit = async (e) => {
@@ -1391,6 +1435,16 @@
             : [];
           const pickedVisible = Array.from(document.querySelectorAll('input[name="usr-lib-id"]:checked')).map((el) => el.value);
           const allowedLibraryIds = allLibraries ? [] : Array.from(new Set([...pickedVisible, ...preservedHiddenGrants]));
+          const allowedVisibleSet = new Set(pickedVisible);
+          const preservedHiddenMountable = isEdit
+            ? Array.from(curMountableSet).filter((lid) => !visibleLibSet.has(lid) && (allLibraries || preservedHiddenGrants.includes(lid)))
+            : [];
+          const pickedMountable = allLibraries
+            ? Array.from(document.querySelectorAll('input[name="usr-all-mount"]:checked')).map((el) => el.value)
+            : Array.from(document.querySelectorAll('input[name="usr-lib-mount"]:checked'))
+              .map((el) => el.value)
+              .filter((lid) => allowedVisibleSet.has(lid));
+          const mountableLibraryIds = Array.from(new Set([...pickedMountable, ...preservedHiddenMountable]));
           const allowNsfw = Boolean(document.getElementById('usr-f-nsfw').checked);
           const btn = document.getElementById('usr-f-submit');
           btn.disabled = true;
@@ -1398,7 +1452,7 @@
             if (isEdit) {
               await api(`/admin/api/users/${encodeURIComponent(existing.id)}`, {
                 method: 'PUT',
-                body: { username, allLibraries, allowedLibraryIds, allowNsfw },
+                body: { username, allLibraries, allowedLibraryIds, mountableLibraryIds, allowNsfw },
               });
               toast(`已更新用户「${username}」`);
             } else {
@@ -1408,7 +1462,7 @@
               if (password !== password2) { toast('两次输入的密码不一致', 'error'); btn.disabled = false; return; }
               await api('/admin/api/users', {
                 method: 'POST',
-                body: { username, password, allLibraries, allowedLibraryIds, allowNsfw },
+                body: { username, password, allLibraries, allowedLibraryIds, mountableLibraryIds, allowNsfw },
               });
               toast(`已创建普通用户「${username}」`);
             }

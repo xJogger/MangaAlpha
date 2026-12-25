@@ -49,6 +49,7 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `COVER_TOO_LARGE` | `httpserver` | 413 | Machine-readable API or subsystem error code. |
 | `COVER_WAIT_TIMEOUT` | `thumbnail` | diagnostics / internal | Cold cover foreground generation exceeded wait budget; client should retry. |
 | `CRYPT_NOT_DIRECTLY_INGESTIBLE` | `httpserver` | 400 | Encrypted libraries do not support incremental path ingest; trigger a full library scan instead. |
+| `CRYPT_UNSUPPORTED_PROVIDER` | `httpserver` | 400 | Rclone Crypt is only supported on physical archive libraries, not virtual remote mount libraries. |
 | `CSRF_REJECTED` | `httpserver` | 403 | Cross-origin browser write request failed same-origin CSRF verification. |
 | `DATABASE_ERROR` | `httpserver` | 500 | Machine-readable API or subsystem error code. |
 | `DB_ERROR` | `diagnostics` | diagnostics / internal | Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError. |
@@ -145,6 +146,7 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `INVALID_PROVIDER` | `httpserver` | 400 | Request parameter, payload, or configuration failed validation. |
 | `INVALID_PROXY_URL` | `diagnostics, feedback, httpserver` | 400 | Request parameter, payload, or configuration failed validation. |
 | `INVALID_RAR` | `httpserver` | 422 | Request parameter, payload, or configuration failed validation. |
+| `INVALID_REMOTE_ACCOUNT` | `httpserver` | 400 | Remote mount upstream account configuration, URL, rate limit, or library provider binding failed validation. |
 | `INVALID_REQUEST` | `httpserver` | 400 | Request parameter, payload, or configuration failed validation. |
 | `INVALID_RESPONSE` | `feedback` | diagnostics / internal | Request parameter, payload, or configuration failed validation. |
 | `INVALID_SCAN_SELECTION` | `httpserver` | 400 | Request parameter, payload, or configuration failed validation. |
@@ -220,7 +222,12 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `RAR_ERROR` | `diagnostics` | diagnostics / internal | Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError. |
 | `RATE_LIMITED` | `diagnostics` | diagnostics / internal | Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError. |
 | `REJECT_FAILED` | `httpserver` | 409 | Machine-readable API or subsystem error code. |
+| `REMOTE_ACCOUNT_IN_USE` | `httpserver` | 409 | Remote mount account is referenced by one or more libraries and cannot be deleted. |
+| `REMOTE_MOUNT_CYCLE_DETECTED` | `httpserver` | 400 | Remote mount chain detected a cycle or exceeded the maximum 3-hop depth limit. |
+| `REMOTE_MOUNT_REGROUP_UNSUPPORTED` | `httpserver` | 400 | One-Shot directory regrouping is not supported for virtual remote mount libraries. |
 | `REMOTE_READ_FAILED` | `httpserver` | 502 | Machine-readable API or subsystem error code. |
+| `REMOTE_SELF_MOUNT_LOOP` | `httpserver` | 400 | Upstream MangaAlpha instance identity matches the local instance; self-mounting is forbidden. |
+| `REMOTE_TEST_FAILED` | `httpserver` | 502 | Remote mount upstream connectivity or authentication probe failed. |
 | `REQUEST_BUILD_FAILED` | `feedback` | diagnostics / internal | Machine-readable API or subsystem error code. |
 | `REQUEST_CANCELED` | `httpserver` | 499 | Machine-readable API or subsystem error code. |
 | `REQUEST_TIMEOUT` | `httpserver` | 504 | Machine-readable API or subsystem error code. |
@@ -271,6 +278,7 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `USER_CONTEXT_MISMATCH` | `httpserver` | 409 | Request X-FK115-User-Id header or query user parameter does not match the authenticated user. |
 | `VALIDATION_ERROR` | `httpserver` | 400 | Machine-readable API or subsystem error code. |
 | `VERSION_MISMATCH` | `httpserver` | 400 | Machine-readable API or subsystem error code. |
+| `VIRTUAL_BOOK_NO_ARCHIVE_FILE` | `archive, httpserver` | 400 | Virtual remote mount books do not have an underlying physical archive file stream for whole-file download. |
 | `WATCH_UNSUPPORTED_CRYPT` | `httpserver` | 400 | Realtime directory watching is not supported on Rclone Crypt libraries; use scheduled or manual full scan. |
 | `WATCH_UNSUPPORTED_MOUNT` | `httpserver` | 400 | Local directory resides on a network/FUSE mount that does not support reliable local fs watch. |
 | `WATCH_UNSUPPORTED_PROVIDER` | `httpserver` | 400 | Local filesystem watch is only supported on local provider libraries. |

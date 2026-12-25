@@ -288,10 +288,11 @@
     const reqSeq = ++sourcesRenderSeq;
     const renderRouteSeq = routeSeq;
     const uid = currentUserId();
-    const [acc115, webdavs, gdrives, cd2WatchCfg, allLibs] = await Promise.all([
+    const [acc115, webdavs, gdrives, remoteAccounts, cd2WatchCfg, allLibs] = await Promise.all([
       api('/admin/api/account'),
       api('/admin/api/webdav-accounts'),
       api('/admin/api/gdrive-accounts').catch(() => []),
+      api('/admin/api/remote-accounts').catch(() => []),
       api('/admin/api/cd2-watch').catch(() => null),
       api('/admin/api/libraries').catch(() => []),
     ]);
@@ -391,6 +392,7 @@
               </tbody>
             </table></div>`}
       </div>
+      ${typeof renderRemoteAccountsCardHTML === 'function' ? renderRemoteAccountsCardHTML(remoteAccounts) : ''}
       ${typeof renderCD2WatchCardHTML === 'function' ? renderCD2WatchCardHTML(cd2WatchCfg, allLibs) : ''}
     `;
 
@@ -399,6 +401,9 @@
       : renderAdminSources(body).catch((err) => {
         if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
       }));
+    if (typeof bindRemoteAccountsCard === 'function') {
+      bindRemoteAccountsCard(body, remoteAccounts, refreshSources);
+    }
     if (typeof bindCD2WatchCard === 'function') {
       bindCD2WatchCard(body, cd2WatchCfg, allLibs);
     }
@@ -875,10 +880,11 @@
     const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
     const reqSeq = (state.adminLibrariesReqSeq = (state.adminLibrariesReqSeq || 0) + 1);
     const uid = state.auth?.userId || '';
-    const [libs, webdavs, gdrives, schedRes, extOverview, sweepPrefRes] = await Promise.all([
+    const [libs, webdavs, gdrives, remoteAccounts, schedRes, extOverview, sweepPrefRes] = await Promise.all([
       api('/admin/api/libraries'),
       api('/admin/api/webdav-accounts'),
       api('/admin/api/gdrive-accounts').catch(() => []),
+      api('/admin/api/remote-accounts').catch(() => []),
       api('/admin/api/schedules').catch(() => ({ timezone: '', schedules: {} })),
       api('/admin/api/metadata/overview').catch((err) => err && err.status === 404
         ? api('/admin/api/ext-meta/overview').catch(() => ({}))
@@ -997,7 +1003,7 @@
               <label class="lib-select-label"><input type="checkbox" data-lib-select="${id}" aria-label="选择书库 ${name}" ${l.enabled ? '' : 'disabled'}></label>
               ${nested ? `<span class="badge badge-accent">#${layerRank + 1}</span>` : ''}
               <strong style="font-size:${nested ? '14.5px' : '15.5px'};overflow-wrap:anywhere">${esc(l.name)}</strong>
-              <span class="badge ${isUnion ? 'badge-accent' : ''}">${esc(providerLabel(l.providerType, l.webdavAccountName || l.gdriveAccountName || ''))}</span>
+              <span class="badge ${isUnion ? 'badge-accent' : ''}">${esc(providerLabel(l.providerType, l.webdavAccountName || l.gdriveAccountName || l.remoteAccountName || ''))}</span>
               ${l.cryptEnabled ? '<span class="badge badge-accent" title="Rclone / OpenList Crypt 透明只读解密">🔒 Crypt</span>' : ''}
               ${l.coverPolicy === 'local_first' ? '<span class="badge">本地封面优先</span>' : (l.coverPolicy === 'metadata_first' ? '<span class="badge">元数据封面优先</span>' : '')}
               ${renderWatchBadgeHTML(l)}
@@ -1008,8 +1014,8 @@
             </div>
             <div style="font-size:12px;color:var(--text-muted);margin-top:6px;overflow-wrap:anywhere;word-break:break-word">
               ${isUnion
-                ? `叠加层级：${(l.unionLayers || []).map((ly, idx) => `#${idx + 1} ${esc(ly.memberLibraryName)} (${esc(providerLabel(ly.providerType, ly.webdavAccountName || ly.gdriveAccountName || ''))})`).join(' → ') || '无'}`
-                : `定位标识：<code>${esc(l.providerType === '115' ? `CID:${l.rootCid}` : l.rootPath || l.rootCid)}</code>`}
+                ? `叠加层级：${(l.unionLayers || []).map((ly, idx) => `#${idx + 1} ${esc(ly.memberLibraryName)} (${esc(providerLabel(ly.providerType, ly.webdavAccountName || ly.gdriveAccountName || ly.remoteAccountName || ''))})`).join(' → ') || '无'}`
+                : `定位标识：<code>${esc(l.providerType === '115' ? `CID:${l.rootCid}` : l.remoteTargetId || l.rootPath || l.rootCid)}</code>`}
               · ${Number(l.seriesCount || 0).toLocaleString()} 系列 · ${Number(l.bookCount ?? l.booksCount ?? 0).toLocaleString()} 册 · ${fmtBytes(l.comicBytes)}
             </div>
             <div style="font-size:12px;color:var(--text-muted);margin-top:2px">
@@ -1141,6 +1147,8 @@
                 <option value="local">服务器本地 / SMB 挂载目录</option>
                 <option value="webdav">WebDAV 远程目录（CloudDrive2 / OpenList / NAS）</option>
                 <option value="gdrive">Google Drive 云盘目录（读写分离）</option>
+                <option value="remote_ma">同族 MangaAlpha 远端挂载</option>
+                <option value="suwayomi">Suwayomi 远端挂载</option>
                 <option value="union">联合库（多物理库按优先级分层叠加）</option>
               </select>
             </div>
@@ -1207,6 +1215,7 @@
               </div>
             </div>
           </div>
+          ${typeof renderCreateLibraryRemoteMountBoxHTML === 'function' ? renderCreateLibraryRemoteMountBoxHTML(remoteAccounts) : ''}
 
           <div id="nl-union-box" style="display:none;margin-bottom:12px">
             <div class="field" style="margin-bottom:6px">
@@ -1310,6 +1319,7 @@
               if (v === 'local') nlWatchCtl.trigger(true);
               else nlWatchCtl.cancel();
             }
+            if (typeof syncCreateLibraryRemoteMountUI === 'function') syncCreateLibraryRemoteMountUI(v, remoteAccounts, nlWatchCtl);
           };
 
           const nlOneshotsFill = document.getElementById('nl-oneshots-fill');
@@ -1390,7 +1400,8 @@
               if (rawNlCoverPolicy === 'metadata_first' || rawNlCoverPolicy === 'local_first') {
                 payload.coverPolicy = rawNlCoverPolicy;
               }
-              if (providerType !== 'union') {
+              const isRM = providerType === 'remote_ma' || providerType === 'suwayomi';
+              if (providerType !== 'union' && !isRM) {
                 payload.oneshotsDirectory = (document.getElementById('nl-oneshots-dir')?.value || '').trim();
               }
               if (providerType === '115') payload.rootCid = document.getElementById('nl-cid').value.trim();
@@ -1405,11 +1416,13 @@
                 payload.rootPath = document.getElementById('nl-gd-path').value.trim() || '/';
                 const gdFolderId = (document.getElementById('nl-gd-folder-id')?.value || '').trim();
                 if (gdFolderId) payload.rootFolderId = gdFolderId;
+              } else if (isRM) {
+                if (typeof applyCreateLibraryRemoteMountPayload === 'function' && !applyCreateLibraryRemoteMountPayload(providerType, payload)) return;
               } else if (providerType === 'union') {
                 Object.assign(payload, oneshotRule(libByID.get(newUnionSelected[0])));
                 payload.memberLibraryIds = newUnionSelected;
               }
-              if (providerType !== 'union') {
+              if (providerType !== 'union' && !isRM) {
                 const cryptCfg = nlCryptCtl.read();
                 if (cryptCfg) payload.crypt = cryptCfg;
               }
@@ -1806,8 +1819,9 @@
     };
     const libHasRemote = (lib, memberIDsOverride = null) => {
       if (!lib) return false;
-      if (lib.providerType === 'union') return libLayerList(lib, memberIDsOverride).some((ly) => ly.providerType !== 'local');
-      return lib.providerType !== 'local';
+      const isRM = (p) => p === 'remote_ma' || p === 'suwayomi';
+      if (lib.providerType === 'union') return libLayerList(lib, memberIDsOverride).some((ly) => ly.providerType !== 'local' && !isRM(ly.providerType));
+      return lib.providerType !== 'local' && !isRM(lib.providerType);
     };
     const defaultSweepMembers = (lib, memberIDsOverride = null) => {
       const layers = libLayerList(lib, memberIDsOverride);
@@ -2437,6 +2451,7 @@
       const l = resolveLib(libOrObj);
       if (!l) return;
       const isTopStandalone = !l.unionParentId;
+      const isRM = l.providerType === 'remote_ma' || l.providerType === 'suwayomi';
       const origCoverPolicy = normalizeCoverPolicy(l.coverPolicy);
       const savedPref = sweepPrefsMap[l.id] || {};
       openModal({
@@ -2448,9 +2463,9 @@
           ${coverPolicyFieldHTML('el', origCoverPolicy, l.unionParentId
             ? '仅在该子库移出联合库独立展示时生效；所属联合库按自身策略生效，不穿透子库设置。'
             : '留空跟随系统默认封面优先级；本地优先时未提取第 1 页仍自动用外源封面兜底。')}
-          ${oneshotFields('el', l)}
+          ${isRM ? '' : oneshotFields('el', l)}
           ${l.providerType === 'local' && typeof renderLocalWatchFieldHTML === 'function' ? renderLocalWatchFieldHTML('el', Boolean(l.watchEnabled)) : ''}
-          ${renderLibraryCryptSectionHTML('el', l)}
+          ${isRM ? '' : renderLibraryCryptSectionHTML('el', l)}
           ${isTopStandalone ? `<section class="modal-form-section" id="el-sweep-pref-section">
             <h4>手动扫库默认选项</h4>
             <div class="field"><label class="check-row"><input type="checkbox" id="el-sweep-remember" ${savedPref.remembered ? 'checked' : ''}><span>记住扫库选择（点击「扫库」直接运行，不再弹窗）</span></label></div>
@@ -2464,11 +2479,11 @@
         footHTML: `<button type="button" class="btn btn-primary" id="el-save">保存</button>`,
         onMount: () => {
           const save = document.getElementById('el-save');
-          const getRule = bindOneshotFields('el', l, save, '保存');
+          const getRule = isRM ? null : bindOneshotFields('el', l, save, '保存');
           const elWatchCtl = l.providerType === 'local' && typeof bindLocalWatchField === 'function'
             ? bindLocalWatchField({ prefix: 'el', getPath: () => l.rootPath || '', initialChecked: Boolean(l.watchEnabled), immediate: true, cryptBlocked: Boolean(l.cryptEnabled) })
             : null;
-          const elCryptCtl = bindLibraryCryptSection('el', l, (enabled) => {
+          const elCryptCtl = isRM ? null : bindLibraryCryptSection('el', l, (enabled) => {
             if (elWatchCtl && typeof elWatchCtl.setCryptBlocked === 'function') elWatchCtl.setCryptBlocked(enabled);
           });
           const sweepCoverCtl = isTopStandalone ? bindSweepCoverFields('el-sweep') : null;
@@ -2503,7 +2518,7 @@
               const nextEnabled = !document.getElementById('el-hidden').checked;
               const nextCoverPolicy = normalizeCoverPolicy(document.getElementById('el-cover-policy')?.value);
               const coverPolicyChanged = nextCoverPolicy !== origCoverPolicy;
-              const cryptCfg = elCryptCtl.read();
+              const cryptCfg = elCryptCtl ? elCryptCtl.read() : null;
               const res = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}`, {
                 method: 'PUT',
                 body: {
@@ -2512,7 +2527,7 @@
                   ...(coverPolicyChanged ? { coverPolicy: nextCoverPolicy } : {}),
                   ...(watchPatch !== undefined ? { watchEnabled: watchPatch } : {}),
                   ...(cryptCfg ? { crypt: cryptCfg } : {}),
-                  ...(!l.unionParentId ? getRule() : {}),
+                  ...(!l.unionParentId && getRule ? getRule() : {}),
                 },
               });
               state.libraries = [];

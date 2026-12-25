@@ -753,11 +753,23 @@
     return '';
   }
 
+  function isRemoteMountProvider(p) {
+    const v = String(p || '').trim().toLowerCase();
+    return v === 'remote_ma' || v === 'suwayomi';
+  }
+
+  function isPhysicalArchiveProvider(p) {
+    const v = String(p || '').trim().toLowerCase();
+    return v === '' || v === '115' || v === 'local' || v === 'webdav' || v === 'gdrive';
+  }
+
   function providerLabel(p, accountName = '') {
     switch ((p || '115').toLowerCase()) {
       case 'local': return '本地 / SMB';
       case 'webdav': return accountName ? `WebDAV · ${accountName}` : 'WebDAV';
       case 'gdrive': return accountName ? `Google Drive · ${accountName}` : 'Google Drive';
+      case 'remote_ma': return accountName ? `MangaAlpha · ${accountName}` : '同族 MangaAlpha';
+      case 'suwayomi': return accountName ? `Suwayomi · ${accountName}` : 'Suwayomi';
       case 'union': return '联合库';
       default: return '115 网盘';
     }
@@ -771,7 +783,7 @@
   function librarySourceText(libraryID) {
     const lib = libraryByID(libraryID);
     if (!lib) return '';
-    return `${lib.name} · ${providerLabel(lib.providerType, lib.webdavAccountName || lib.gdriveAccountName || '')}`;
+    return `${lib.name} · ${providerLabel(lib.providerType, lib.webdavAccountName || lib.gdriveAccountName || lib.remoteAccountName || '')}`;
   }
 
   async function ensureLibrariesLoaded() {
@@ -2451,7 +2463,7 @@
     const cfg = (cd2Cfg && typeof cd2Cfg === 'object') ? cd2Cfg : { enabled: false, baseUrl: '', insecureTls: false, hasToken: false, mappings: [], status: { state: 'disabled', eventsReceived: 0 } };
     const st = (cfg.status && typeof cfg.status === 'object') ? cfg.status : {};
     const meta = cd2WatchStatusMeta(cfg);
-    const physicalLibs = (Array.isArray(allLibs) ? allLibs : []).filter((l) => l && l.providerType !== 'union' && l.providerType !== 'gdrive' && !l.cryptEnabled);
+    const physicalLibs = (Array.isArray(allLibs) ? allLibs : []).filter((l) => l && l.providerType !== 'union' && l.providerType !== 'gdrive' && l.providerType !== 'remote_ma' && l.providerType !== 'suwayomi' && !l.cryptEnabled);
     const lastError = String(st.lastError || '').trim();
     const errorBoxText = loadFailed
       ? '读取 CloudDrive2 配置失败，请刷新页面后重试'
@@ -2518,7 +2530,7 @@
     const card = (body && body.querySelector && body.querySelector('#admin-cd2-watch-card')) || document.getElementById('admin-cd2-watch-card');
     if (!card) return;
     const loadFailed = cd2Cfg === null;
-    const physicalLibs = (Array.isArray(allLibs) ? allLibs : []).filter((l) => l && l.providerType !== 'union' && l.providerType !== 'gdrive' && !l.cryptEnabled);
+    const physicalLibs = (Array.isArray(allLibs) ? allLibs : []).filter((l) => l && l.providerType !== 'union' && l.providerType !== 'gdrive' && l.providerType !== 'remote_ma' && l.providerType !== 'suwayomi' && !l.cryptEnabled);
     let currentCfg = (cd2Cfg && typeof cd2Cfg === 'object') ? cd2Cfg : { enabled: false, baseUrl: '', insecureTls: false, hasToken: false, mappings: [], status: {} };
     let draftMappings = Array.isArray(currentCfg.mappings)
       ? currentCfg.mappings.map((m) => ({ cd2Prefix: String((m && m.cd2Prefix) || ''), libraryId: String((m && m.libraryId) || '') }))
