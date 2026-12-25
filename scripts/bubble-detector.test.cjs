@@ -1171,7 +1171,10 @@ test('BubbleMicroUNet v2 (.mabm) via bubble_core.wasm matches golden 16x16 U-Net
   } = await typesPromise;
   const { hasOnlyFiniteValues, instantiateBubbleCoreWasmFromBytes } = await wasmPromise;
 
-  const goldenPath = path.join(repo, 'tests/fixtures/manga-bubble-mask-golden.json');
+  const webGoldenPath = path.join(repo, 'tests/fixtures/manga-bubble-mask-golden-web.json');
+  const goldenPath = fs.existsSync(webGoldenPath)
+    ? webGoldenPath
+    : path.join(repo, 'tests/fixtures/manga-bubble-mask-golden.json');
   const golden = JSON.parse(fs.readFileSync(goldenPath, 'utf8'));
   const raw = fs.readFileSync(MABM_PATH);
   assert.equal(golden.schemaVersion, 2);
@@ -1667,7 +1670,7 @@ test('BubbleModelAssetLoader loads static ./models/bubble_micro_unet_v2.mabm & b
       );
       assert.ok(a && a === b && b === c && getLoadedBubbleModelBytes() === a);
       assert.equal(getLoadedBubbleModelHeader()?.archId, 4);
-      assert.equal(getLoadedBubbleModelHeader()?.inputSize, 384);
+      assert.equal(getLoadedBubbleModelHeader()?.inputSize, 320);
       assert.equal(getLoadedBubbleModelHeader()?.inChannels, 5);
       assert.equal(getLoadedBubbleModelHeader()?.outChannels, 3);
       assert.equal(getLoadedBubbleModelHeader()?.quantMode, 1);
@@ -5193,12 +5196,12 @@ test('v4.4.3 Wave 2B dynamic .mabm header parser & WASM loader support both arch
   const realInfo = parseMabmHeader(realU8);
   assert.ok(realInfo);
   assert.equal(realInfo.archId, 4);
-  assert.equal(realInfo.inputSize, 384);
+  assert.equal(realInfo.inputSize, 320);
   assert.equal(realInfo.inChannels, 5);
   assert.equal(realInfo.outChannels, 3);
   assert.equal(realInfo.quantMode, 1);
-  assert.equal(realInfo.expectedBytes, 588078);
-  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), 'b4be240a');
+  assert.equal(realInfo.expectedBytes, 1084926);
+  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), 'dedc4756');
 
   // Verify backward-compatible synthetic arch=2 (256, 1-head, 221,508 B) still parses & loads cleanly.
   const synthArch2 = new Uint8Array(221508);
