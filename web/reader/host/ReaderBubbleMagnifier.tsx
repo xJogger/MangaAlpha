@@ -39,6 +39,7 @@ import {
     isMainThreadWasmReady,
     LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE,
     preloadBubbleModelAsset,
+    prewarmStage3VerdictForImage,
     probeLocalBubbleCandidateSync,
     probeTapCenteredNeuralBubble,
     releaseBubbleWorkerArena,
@@ -59,11 +60,21 @@ import {
     naturalRectToClient,
 } from '@/host/BubbleGeometry.ts';
 import {
+    clearStage3PrewarmVerdict,
+    getStage3PrewarmVerdict,
     isFreeLoupeActive,
+    markSyntheticBlankTapEvent,
+    maybeReplaySwallowedReaderTapOnStage3Veto,
     registerBubbleClickHandler,
     registerBubbleController,
+    setStage3PrewarmVerdict,
+    shouldAllowContextMenuPassThroughFromVerdict,
+    shouldStartStage3Prewarm,
+    STAGE3_PREWARM_DELAY_MS,
+    STAGE3_PREWARM_MOVE_TOLERANCE_PX,
     suppressBubbleClickFor,
     suppressBubbleSwipeFor,
+    type PendingBlankTapIntent,
 } from '@/host/BubbleInteraction.ts';
 import {
     isBubbleZoomHardwareSupported,
@@ -836,6 +847,13 @@ export const ReaderBubbleMagnifier = ({
         bubbles: BubbleCandidate[] | null;
         indices: Set<number>;
     }>({ token: '', bubbles: null, indices: new Set<number>() });
+    // C4 blank-tap veto replay refs: track swallowed Stage-1 click intent until Stage-3 settles.
+    const blankTapGenerationRef = useRef(0);
+    const pendingBlankTapRef = useRef<PendingBlankTapIntent | null>(null);
+    const pendingBlankTapTargetRef = useRef<HTMLElement | null>(null);
+    const pendingBlankTapRouteRef = useRef<string>('');
+    const currentRouteKey = `${currentChapter?.id ?? ''}|${currentPageIndex}|${readingMode.value}|${pageScaleMode.value}|${shouldCropBorders.value}|${typeof window !== 'undefined' ? window.location.pathname : ''}`;
+    const currentRouteKeyRef = useRef(currentRouteKey);
 
     popupRef.current = popup;
     settingsRef.current = settings;
@@ -843,6 +861,76 @@ export const ReaderBubbleMagnifier = ({
     openRef.current = !!popup;
     overlayVisibleRef.current = isOverlayVisible;
     committedTokenRef.current = committedToken;
+    currentRouteKeyRef.current = currentRouteKey;
+
+    const getCurrentScrollPos = useCallback(() => {
+        const el = scrollElementRef.current;
+        return {
+            x: (el?.scrollLeft ?? 0) + (typeof window !== 'undefined' ? window.scrollX || 0 : 0),
+            y: (el?.scrollTop ?? 0) + (typeof window !== 'undefined' ? window.scrollY || 0 : 0),
+        };
+    }, [scrollElementRef]);
+
+    const clearPendingBlankTap = useCallback((bumpGeneration = false) => {
+        if (bumpGeneration) {
+            blankTapGenerationRef.current += 1;
+        }
+        pendingBlankTapRef.current = null;
+        pendingBlankTapTargetRef.current = null;
+        pendingBlankTapRouteRef.current = '';
+    }, []);
+
+    const scheduleVetoReplay = useCallback(
+        (activePopup: OpenPopup) => {
+            if (stepDirRef.current === 0) {
+                setStage3PrewarmVerdict(activePopup.token, activePopup.point.x, activePopup.point.y, 'vetoed');
+            }
+            const pendingIntent = pendingBlankTapRef.current;
+            const replayTarget = pendingBlankTapTargetRef.current;
+            const replayRouteKey = pendingBlankTapRouteRef.current;
+            if (!pendingIntent) return;
+            queueMicrotask(() => {
+                const currentScroll = getCurrentScrollPos();
+                const routeUnchanged =
+                    replayRouteKey === currentRouteKeyRef.current &&
+                    (!replayTarget || replayTarget.isConnected) &&
+                    !overlayVisibleRef.current &&
+                    !hasBlockingModal() &&
+                    !isFreeLoupeActive();
+                maybeReplaySwallowedReaderTapOnStage3Veto(
+                    pendingIntent,
+                    blankTapGenerationRef.current,
+                    Date.now(),
+                    (cx, cy) => {
+                        const target =
+                            (replayTarget && replayTarget.isConnected ? replayTarget : null) ??
+                            findPageImageAt(cx, cy) ??
+                            scrollElementRef.current;
+                        if (!target || typeof MouseEvent === 'undefined') return;
+                        const synthetic = new MouseEvent('click', {
+                            bubbles: true,
+                            cancelable: true,
+                            composed: true,
+                            view: typeof window !== 'undefined' ? window : undefined,
+                            button: 0,
+                            buttons: 0,
+                            clientX: cx,
+                            clientY: cy,
+                        });
+                        markSyntheticBlankTapEvent(synthetic);
+                        target.dispatchEvent(synthetic);
+                    },
+                    {
+                        currentScrollX: currentScroll.x,
+                        currentScrollY: currentScroll.y,
+                        isPopupOpen: openRef.current,
+                        routeUnchanged,
+                    },
+                );
+            });
+        },
+        [getCurrentScrollPos, scrollElementRef],
+    );
 
     const clearSingleClickCloseTimer = useCallback(() => {
         if (singleClickCloseTimerRef.current !== undefined) {
@@ -881,12 +969,15 @@ export const ReaderBubbleMagnifier = ({
         localReqSeqRef.current += 1;
         stickerReqSeqRef.current += 1;
         clearSingleClickCloseTimer();
+        clearPendingBlankTap(false);
         resetSessionSteppingState();
+        openRef.current = false;
+        popupRef.current = null;
         setPopup(null);
         setHovered(null);
         setStickerMetrics(null);
         setStickerZoomOverride(null);
-    }, [clearSingleClickCloseTimer, resetSessionSteppingState]);
+    }, [clearPendingBlankTap, clearSingleClickCloseTimer, resetSessionSteppingState]);
 
     const bumpLayout = useCallback(() => setLayoutTick((tick) => tick + 1), []);
 
@@ -947,6 +1038,7 @@ export const ReaderBubbleMagnifier = ({
         (delta: number) => {
             const current = popupRef.current;
             if (!current || current.localOnly) return;
+            clearPendingBlankTap(true);
             const dir: -1 | 1 = delta > 0 ? 1 : -1;
             if (!current.fullPageRefined && current.bubbles.length <= 1) {
                 // Lazy full-page scan on first keyboard/arrow bubble navigation in natural_sticker mode.
@@ -1095,7 +1187,11 @@ export const ReaderBubbleMagnifier = ({
 
     const openFromClick = useCallback(
         (event: MouseEvent): boolean => {
-            if (!settingsRef.current.enabled || openRef.current || overlayVisibleRef.current) return false;
+            if (!settingsRef.current.enabled || overlayVisibleRef.current) return false;
+            if (openRef.current) {
+                clearPendingBlankTap(true);
+                return false;
+            }
             if (hasBlockingModal()) return false;
             if (typeof window !== 'undefined' && window.visualViewport && window.visualViewport.scale > 1.01) {
                 return false;
@@ -1116,6 +1212,23 @@ export const ReaderBubbleMagnifier = ({
             localReqSeqRef.current += 1;
             clearSingleClickCloseTimer();
             setStickerZoomOverride(null);
+            if (settingsRef.current.displayStyle === 'natural_sticker') {
+                const generation = ++blankTapGenerationRef.current;
+                const scroll = getCurrentScrollPos();
+                pendingBlankTapRef.current = {
+                    generation,
+                    clientX: event.clientX,
+                    clientY: event.clientY,
+                    scrollX: scroll.x,
+                    scrollY: scroll.y,
+                    timestampMs: Date.now(),
+                    wasPopupOpenAtTap: false,
+                };
+                pendingBlankTapTargetRef.current = img;
+                pendingBlankTapRouteRef.current = currentRouteKeyRef.current;
+            } else {
+                clearPendingBlankTap(true);
+            }
             const next: OpenPopup = {
                 img,
                 bubbles: candidate.bubbles,
@@ -1127,6 +1240,8 @@ export const ReaderBubbleMagnifier = ({
                 fullPageRefined: alreadyCachedFull,
             };
             resetSessionSteppingState(next.token, next.bubbles);
+            openRef.current = true;
+            popupRef.current = next;
             setPopup(next);
             // Natural sticker mode skips default concurrent full-page scanning on open;
             // full-page scan runs lazily only if the user presses prev/next arrow navigation.
@@ -1135,7 +1250,7 @@ export const ReaderBubbleMagnifier = ({
             }
             return true;
         },
-        [clearSingleClickCloseTimer, refineWithFullPage, resetSessionSteppingState],
+        [clearPendingBlankTap, clearSingleClickCloseTimer, getCurrentScrollPos, refineWithFullPage, resetSessionSteppingState],
     );
 
     const openLocalAt = useCallback(
@@ -1186,6 +1301,7 @@ export const ReaderBubbleMagnifier = ({
                 return;
             }
             clearSingleClickCloseTimer();
+            clearPendingBlankTap(true);
             setStickerZoomOverride(null);
             const nextBubbles = [bubble];
             resetSessionSteppingState(startToken, nextBubbles);
@@ -1199,7 +1315,7 @@ export const ReaderBubbleMagnifier = ({
                 openedByHover: false,
             });
         },
-        [clearSingleClickCloseTimer, resetSessionSteppingState],
+        [clearPendingBlankTap, clearSingleClickCloseTimer, resetSessionSteppingState],
     );
 
     const toggleAtViewportCenter = useCallback(() => {
@@ -1232,6 +1348,8 @@ export const ReaderBubbleMagnifier = ({
     useEffect(() => {
         setBubbleMagnifierEnabled(settings.enabled);
         if (!settings.enabled) {
+            clearPendingBlankTap(true);
+            clearStage3PrewarmVerdict();
             close();
             setOutlines([]);
             setHovered(null);
@@ -1239,7 +1357,7 @@ export const ReaderBubbleMagnifier = ({
             return;
         }
         preloadBubbleModelAsset();
-    }, [close, settings.displayStyle, settings.enabled]);
+    }, [clearPendingBlankTap, close, settings.displayStyle, settings.enabled]);
 
     // Warm offscreen decode of in-memory unfiltered page blob URLs when baked filters (`overrideSrc`) are active.
     useEffect(() => {
@@ -1277,6 +1395,8 @@ export const ReaderBubbleMagnifier = ({
             localReqSeqRef.current += 1;
             stickerReqSeqRef.current += 1;
             clearSingleClickCloseTimer();
+            clearPendingBlankTap(true);
+            clearStage3PrewarmVerdict();
             committedTokenRef.current = '';
             stepDirRef.current = 0;
             lastValidIndexRef.current = -1;
@@ -1285,7 +1405,7 @@ export const ReaderBubbleMagnifier = ({
             setBubbleMagnifierEnabled(false);
             cancelBubbleDetection();
         },
-        [clearSingleClickCloseTimer],
+        [clearPendingBlankTap, clearSingleClickCloseTimer],
     );
 
     // Any navigation, layout or filter change invalidates pending local requests AND open popups.
@@ -1296,6 +1416,20 @@ export const ReaderBubbleMagnifier = ({
         close();
     }, [
         close,
+        currentPageIndex,
+        currentChapter?.id,
+        readingMode.value,
+        pageScaleMode.value,
+        shouldCropBorders.value,
+        customFilter.value,
+        isOverlayVisible,
+    ]);
+
+    useEffect(() => {
+        clearPendingBlankTap(true);
+        clearStage3PrewarmVerdict();
+    }, [
+        clearPendingBlankTap,
         currentPageIndex,
         currentChapter?.id,
         readingMode.value,
@@ -1323,16 +1457,27 @@ export const ReaderBubbleMagnifier = ({
         [close, toggleAtViewportCenter],
     );
 
-    // Long press / right click open a local high-resolution seed.
+    // Long press / right click open a local high-resolution seed, with C6 180ms stationary touch prewarm.
     useEffect(() => {
         const element = scrollElementRef.current;
         if (!element || !settings.enabled) return () => {};
 
         let timer: ReturnType<typeof setTimeout> | undefined;
+        let prewarmTimer: ReturnType<typeof setTimeout> | undefined;
+        let prewarmCancelled = false;
         let start: { identifier: number; x: number; y: number } | null = null;
         let fired = false;
 
+        const cancelPrewarm = () => {
+            prewarmCancelled = true;
+            if (prewarmTimer !== undefined) {
+                clearTimeout(prewarmTimer);
+                prewarmTimer = undefined;
+            }
+        };
+
         const clear = () => {
+            cancelPrewarm();
             if (timer !== undefined) {
                 clearTimeout(timer);
                 timer = undefined;
@@ -1346,8 +1491,68 @@ export const ReaderBubbleMagnifier = ({
             if (event.touches.length !== 1) return;
             const touch = event.touches[0];
             start = { identifier: touch.identifier, x: touch.clientX, y: touch.clientY };
+
+            const touchX = touch.clientX;
+            const touchY = touch.clientY;
+            const pageImg = findPageImageAt(touchX, touchY);
+            if (
+                pageImg &&
+                shouldStartStage3Prewarm({
+                    magnifierMode: settingsRef.current.magnifierMode,
+                    enabled: settingsRef.current.enabled,
+                    overlayVisible: overlayVisibleRef.current,
+                    hasBlockingModal: hasBlockingModal(),
+                    hasOpenPopup: openRef.current,
+                    freeLoupeActive: isFreeLoupeActive(),
+                    visualViewportScale:
+                        typeof window !== 'undefined' && window.visualViewport
+                            ? window.visualViewport.scale
+                            : 1,
+                    touchCount: event.touches.length,
+                })
+            ) {
+                prewarmCancelled = false;
+                prewarmTimer = setTimeout(() => {
+                    prewarmTimer = undefined;
+                    if (prewarmCancelled || !start) return;
+                    if (
+                        !shouldStartStage3Prewarm({
+                            magnifierMode: settingsRef.current.magnifierMode,
+                            enabled: settingsRef.current.enabled,
+                            overlayVisible: overlayVisibleRef.current,
+                            hasBlockingModal: hasBlockingModal(),
+                            hasOpenPopup: openRef.current,
+                            freeLoupeActive: isFreeLoupeActive(),
+                            visualViewportScale:
+                                typeof window !== 'undefined' && window.visualViewport
+                                    ? window.visualViewport.scale
+                                    : 1,
+                        })
+                    ) {
+                        return;
+                    }
+                    const currentImg = findPageImageAt(touchX, touchY);
+                    if (!currentImg) return;
+                    void prewarmStage3VerdictForImage(currentImg, touchX, touchY, {
+                        readingDirection: getBubbleReadingDirection(directionRef.current),
+                        displayStyle: settingsRef.current.displayStyle,
+                        shouldAbort: () => prewarmCancelled,
+                    });
+                }, STAGE3_PREWARM_DELAY_MS);
+            }
+
             timer = setTimeout(() => {
                 if (!start) return;
+                const lpImg = findPageImageAt(start.x, start.y);
+                if (lpImg && !openRef.current) {
+                    const lpPoint = clientToNatural(lpImg, start.x, start.y);
+                    if (
+                        lpPoint &&
+                        getStage3PrewarmVerdict(getBubbleDetectorSourceToken(lpImg), lpPoint.x, lpPoint.y) === 'vetoed'
+                    ) {
+                        return;
+                    }
+                }
                 fired = true;
                 suppressBubbleClickFor(800);
                 suppressBubbleSwipeFor(900);
@@ -1355,13 +1560,19 @@ export const ReaderBubbleMagnifier = ({
             }, 520);
         };
         const handleTouchMove = (event: TouchEvent) => {
+            if (event.touches.length > 1) {
+                clear();
+                return;
+            }
             if (!start) return;
             const touch = Array.from(event.touches).find((item) => item.identifier === start?.identifier);
             if (!touch) {
                 clear();
                 return;
             }
-            if (Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > 10) clear();
+            const moved = Math.hypot(touch.clientX - start.x, touch.clientY - start.y);
+            if (moved > STAGE3_PREWARM_MOVE_TOLERANCE_PX) cancelPrewarm();
+            if (moved > 10) clear();
         };
         const handleTouchEnd = () => {
             const wasFired = fired;
@@ -1370,6 +1581,9 @@ export const ReaderBubbleMagnifier = ({
                 suppressBubbleClickFor(800);
                 suppressBubbleSwipeFor(900);
             }
+        };
+        const handlePrewarmScroll = () => {
+            cancelPrewarm();
         };
         const handlePointerDown = (event: PointerEvent) => {
             if (!settingsRef.current.enabled || isMainThreadWasmReady()) return;
@@ -1381,9 +1595,17 @@ export const ReaderBubbleMagnifier = ({
             if (!settingsRef.current.enabled || overlayVisibleRef.current || hasBlockingModal()) return;
             const img = findPageImageAt(event.clientX, event.clientY);
             if (!img) return;
+            const point = clientToNatural(img, event.clientX, event.clientY);
+            const prewarmVerdict = point
+                ? getStage3PrewarmVerdict(getBubbleDetectorSourceToken(img), point.x, point.y)
+                : null;
+            if (shouldAllowContextMenuPassThroughFromVerdict(prewarmVerdict, openRef.current)) {
+                return;
+            }
             const wasmCold = !isMainThreadWasmReady() && !getCachedBubbles(img);
             const hit =
                 openRef.current ||
+                prewarmVerdict === 'valid' ||
                 Boolean(
                     probeLocalBubbleCandidateSync(
                         img,
@@ -1440,6 +1662,8 @@ export const ReaderBubbleMagnifier = ({
         element.addEventListener('touchmove', handleTouchMove, { passive: true });
         element.addEventListener('touchend', handleTouchEnd, { passive: true });
         element.addEventListener('touchcancel', clear, { passive: true });
+        element.addEventListener('scroll', handlePrewarmScroll, { passive: true });
+        window.addEventListener('scroll', handlePrewarmScroll, { passive: true });
         element.addEventListener('contextmenu', handleContextMenu);
         return () => {
             clear();
@@ -1448,6 +1672,8 @@ export const ReaderBubbleMagnifier = ({
             element.removeEventListener('touchmove', handleTouchMove);
             element.removeEventListener('touchend', handleTouchEnd);
             element.removeEventListener('touchcancel', clear);
+            element.removeEventListener('scroll', handlePrewarmScroll);
+            window.removeEventListener('scroll', handlePrewarmScroll);
             element.removeEventListener('contextmenu', handleContextMenu);
         };
     }, [openLocalAt, scrollElementRef, settings.enabled]);
@@ -1654,11 +1880,13 @@ export const ReaderBubbleMagnifier = ({
                 setPopup: (next) => {
                     localReqSeqRef.current += 1;
                     clearSingleClickCloseTimer();
+                    clearPendingBlankTap(true);
                     setStickerZoomOverride(null);
                     stepDirRef.current = 0;
                     if (committedTokenRef.current !== next.token) {
                         resetSessionSteppingState(next.token, next.bubbles);
                     }
+                    openRef.current = true;
                     popupRef.current = next;
                     setPopup(next);
                 },
@@ -1749,6 +1977,7 @@ export const ReaderBubbleMagnifier = ({
             element.removeEventListener('pointerleave', handleLeave);
         };
     }, [
+        clearPendingBlankTap,
         clearSingleClickCloseTimer,
         close,
         refineWithFullPage,
@@ -2094,8 +2323,13 @@ export const ReaderBubbleMagnifier = ({
             if (cancelled || reqSeq !== stickerReqSeqRef.current) return;
             if (!result) {
                 if (handleStage3NullRejection(popup)) return;
+                scheduleVetoReplay(popup);
                 close();
                 return;
+            }
+            clearPendingBlankTap(false);
+            if (stepDirRef.current === 0) {
+                setStage3PrewarmVerdict(popup.token, popup.point.x, popup.point.y, 'valid');
             }
             const activeCanvas = canvasRef.current;
             if (!activeCanvas) return;
@@ -2158,6 +2392,7 @@ export const ReaderBubbleMagnifier = ({
         };
     }, [
         bubble,
+        clearPendingBlankTap,
         close,
         contentScale,
         crop,
@@ -2173,6 +2408,7 @@ export const ReaderBubbleMagnifier = ({
         rgbaFilter.value.green,
         rgbaFilter.value.red,
         scaleResult,
+        scheduleVetoReplay,
         theme.palette.background.default,
     ]);
 

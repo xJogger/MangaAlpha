@@ -7,22 +7,9 @@
  */
 
 import { hasOnlyFiniteValues, type BubbleCoreWasm } from './BubbleCoreWasm.ts';
-import {
-    MABM_INPUT_SIZE,
-    type BubbleKind,
-    type BubbleRect,
-} from './BubbleDetectorTypes.ts';
-import {
-    computeLevelCurveLUT,
-    sanitizeMangaFilter,
-    type ReaderCustomFilterLike,
-} from './ReaderFilterTypes.ts';
-import {
-    applyBasicHueMatrix,
-    applyColorSelectPixel,
-    applyHsvPixel,
-    createColorPipelineContext,
-} from './WebGLFilterRenderer.ts';
+import { MABM_INPUT_SIZE, type BubbleKind, type BubbleRect } from './BubbleDetectorTypes.ts';
+import { computeLevelCurveLUT, sanitizeMangaFilter, type ReaderCustomFilterLike } from './ReaderFilterTypes.ts';
+import { applyBasicHueMatrix, applyColorSelectPixel, applyHsvPixel, createColorPipelineContext } from './WebGLFilterRenderer.ts';
 
 /**
  * Thin geometric coordinator for natural speech-bubble sticker synthesis.
@@ -156,9 +143,105 @@ function normalizeModelSize(size: number | undefined): number {
     return size === 384 ? 384 : size === 320 ? 320 : MABM_INPUT_SIZE;
 }
 
+export interface Stage1BoxSanityInput {
+    rect: BubbleRect;
+    pageWidth: number;
+    pageHeight: number;
+    tapX: number;
+    tapY: number;
+    strokeFillRatio?: number;
+}
+
+export interface Stage1BoxSanityResult {
+    isBloated: boolean;
+    effectiveRect: BubbleRect;
+    lockSeedToExactTap: boolean;
+}
+
+export const STAGE1_BLOATED_MAX_W_RATIO = 0.42;
+export const STAGE1_BLOATED_MAX_H_RATIO = 0.36;
+export const STAGE1_BLOATED_MAX_AREA_RATIO = 0.14;
+export const STAGE1_SPARSE_MIN_AREA_RATIO = 0.055;
+export const STAGE1_SPARSE_MAX_STROKE_FILL_RATIO = 0.14;
+export const STAGE1_LOCAL_WINDOW_MIN_SIDE = 240;
+export const STAGE1_LOCAL_WINDOW_MAX_SIDE = 520;
+export const STAGE1_LOCAL_WINDOW_PAGE_RATIO = 0.28;
+export const STAGE1_EFFECTIVE_MIN_SIDE = 64;
+
+/**
+ * Pure box-geometry sanity clamp for panel-bloated Stage-1 candidates (1:1 parity
+ * with Android `BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi`).
+ * Keeps single-tap framing unified with tap-centered long-press without touching pixels.
+ */
+export function sanitizeStage1CandidateForTapRoi(input: Stage1BoxSanityInput): Stage1BoxSanityResult {
+    const { rect, pageWidth, pageHeight, tapX, tapY, strokeFillRatio } = input;
+    if (
+        !(pageWidth > 0) || !(pageHeight > 0) ||
+        !Number.isFinite(tapX) || !Number.isFinite(tapY) ||
+        !Number.isFinite(rect.x) || !Number.isFinite(rect.y) ||
+        !Number.isFinite(rect.w) || !Number.isFinite(rect.h)
+    ) {
+        return { isBloated: false, effectiveRect: rect, lockSeedToExactTap: false };
+    }
+    const safeW = Math.max(1, pageWidth);
+    const safeH = Math.max(1, pageHeight);
+    const bw = Math.max(0, rect.w);
+    const bh = Math.max(0, rect.h);
+    const areaRatio = (bw * bh) / (safeW * safeH);
+    const isBloated =
+        bw > STAGE1_BLOATED_MAX_W_RATIO * safeW ||
+        bh > STAGE1_BLOATED_MAX_H_RATIO * safeH ||
+        areaRatio > STAGE1_BLOATED_MAX_AREA_RATIO ||
+        (typeof strokeFillRatio === 'number' &&
+            Number.isFinite(strokeFillRatio) &&
+            areaRatio > STAGE1_SPARSE_MIN_AREA_RATIO &&
+            strokeFillRatio < STAGE1_SPARSE_MAX_STROKE_FILL_RATIO);
+    if (!isBloated) {
+        return { isBloated: false, effectiveRect: rect, lockSeedToExactTap: false };
+    }
+
+    const localSide = Math.min(
+        Math.max(STAGE1_LOCAL_WINDOW_MIN_SIDE, Math.min(safeW, safeH) * STAGE1_LOCAL_WINDOW_PAGE_RATIO),
+        STAGE1_LOCAL_WINDOW_MAX_SIDE,
+    );
+    const half = localSide * 0.5;
+    const clampedTapX = clamp(tapX, 0, safeW);
+    const clampedTapY = clamp(tapY, 0, safeH);
+    const winX0 = clamp(clampedTapX - half, 0, safeW);
+    const winY0 = clamp(clampedTapY - half, 0, safeH);
+    const winX1 = clamp(clampedTapX + half, 0, safeW);
+    const winY1 = clamp(clampedTapY + half, 0, safeH);
+    const rectX0 = clamp(rect.x, 0, safeW);
+    const rectY0 = clamp(rect.y, 0, safeH);
+    const rectX1 = clamp(rect.x + bw, rectX0, safeW);
+    const rectY1 = clamp(rect.y + bh, rectY0, safeH);
+
+    let ix0 = Math.max(winX0, rectX0);
+    let iy0 = Math.max(winY0, rectY0);
+    let ix1 = Math.min(winX1, rectX1);
+    let iy1 = Math.min(winY1, rectY1);
+    const minW = Math.min(STAGE1_EFFECTIVE_MIN_SIDE, safeW);
+    const minH = Math.min(STAGE1_EFFECTIVE_MIN_SIDE, safeH);
+    if (ix1 - ix0 < minW) {
+        const cx = ix1 > ix0 ? (ix0 + ix1) * 0.5 : clampedTapX;
+        ix0 = clamp(cx - minW * 0.5, 0, Math.max(0, safeW - minW));
+        ix1 = Math.min(safeW, ix0 + minW);
+    }
+    if (iy1 - iy0 < minH) {
+        const cy = iy1 > iy0 ? (iy0 + iy1) * 0.5 : clampedTapY;
+        iy0 = clamp(cy - minH * 0.5, 0, Math.max(0, safeH - minH));
+        iy1 = Math.min(safeH, iy0 + minH);
+    }
+    return {
+        isBloated: true,
+        effectiveRect: { x: ix0, y: iy0, w: ix1 - ix0, h: iy1 - iy0 },
+        lockSeedToExactTap: true,
+    };
+}
+
 /**
  * Computes square framing ROI (`scaleMul = 1.48`, `modelSize in {256, 320, 384}`) with
- * Stage-2 R2/R3 rules and `Rev441-P1-3` stale-tap guard (`margin = max(16, min(w, h) * 0.20)`).
+ * Stage-2 R2/R3 rules, bloated Stage-1 box clamping, and `Rev441-P1-3` stale-tap guard.
  */
 export function computeNaturalStickerRoi(
     bubbleRect: BubbleRect,
@@ -167,46 +250,51 @@ export function computeNaturalStickerRoi(
     tapPoint?: { x: number; y: number } | null,
     scaleMul = 1.48,
     modelSize = MABM_INPUT_SIZE,
+    strokeFillRatio?: number,
 ): NaturalStickerRoi {
     const safeW = Math.max(1, naturalWidth);
     const safeH = Math.max(1, naturalHeight);
     const gridSize = normalizeModelSize(modelSize);
     const pageMinSide = Math.min(safeW, safeH);
     const pageArea = safeW * safeH;
-    const candLongSide = Math.max(bubbleRect.w, bubbleRect.h);
-    const candArea = bubbleRect.w * bubbleRect.h;
-
-    const bubbleCenterX = bubbleRect.x + bubbleRect.w * 0.5;
-    const bubbleCenterY = bubbleRect.y + bubbleRect.h * 0.5;
-    let cx = bubbleCenterX;
-    let cy = bubbleCenterY;
-    let roiSpan = Math.max(64, Math.round(candLongSide * scaleMul));
 
     const hasValidTap = Boolean(tapPoint && Number.isFinite(tapPoint.x) && Number.isFinite(tapPoint.y));
     const margin = Math.max(16, Math.min(bubbleRect.w, bubbleRect.h) * 0.2);
     const insideBubble = Boolean(
-        hasValidTap &&
-            tapPoint &&
-            tapPoint.x >= bubbleRect.x &&
-            tapPoint.x <= bubbleRect.x + bubbleRect.w &&
-            tapPoint.y >= bubbleRect.y &&
-            tapPoint.y <= bubbleRect.y + bubbleRect.h,
+        hasValidTap && tapPoint &&
+        tapPoint.x >= bubbleRect.x && tapPoint.x <= bubbleRect.x + bubbleRect.w &&
+        tapPoint.y >= bubbleRect.y && tapPoint.y <= bubbleRect.y + bubbleRect.h,
     );
     const nearBubble = Boolean(
-        hasValidTap &&
-            tapPoint &&
-            tapPoint.x >= bubbleRect.x - margin &&
-            tapPoint.x <= bubbleRect.x + bubbleRect.w + margin &&
-            tapPoint.y >= bubbleRect.y - margin &&
-            tapPoint.y <= bubbleRect.y + bubbleRect.h + margin,
+        hasValidTap && tapPoint &&
+        tapPoint.x >= bubbleRect.x - margin && tapPoint.x <= bubbleRect.x + bubbleRect.w + margin &&
+        tapPoint.y >= bubbleRect.y - margin && tapPoint.y <= bubbleRect.y + bubbleRect.h + margin,
     );
+
+    const sanity = nearBubble && tapPoint
+        ? sanitizeStage1CandidateForTapRoi({
+              rect: bubbleRect,
+              pageWidth: safeW,
+              pageHeight: safeH,
+              tapX: tapPoint.x,
+              tapY: tapPoint.y,
+              strokeFillRatio,
+          })
+        : { isBloated: false, effectiveRect: bubbleRect, lockSeedToExactTap: false };
+    const effectiveRect = sanity.effectiveRect;
+    const candLongSide = Math.max(effectiveRect.w, effectiveRect.h);
+    const candArea = effectiveRect.w * effectiveRect.h;
+
+    const bubbleCenterX = effectiveRect.x + effectiveRect.w * 0.5;
+    const bubbleCenterY = effectiveRect.y + effectiveRect.h * 0.5;
+    let cx = bubbleCenterX;
+    let cy = bubbleCenterY;
+    let roiSpan = Math.max(64, Math.round(candLongSide * scaleMul));
 
     const isGiantCandidate = candLongSide > 0.72 * pageMinSide || candArea > 0.28 * pageArea;
     if (isGiantCandidate) {
         const giantCap = Math.max(64, Math.round(0.74 * pageMinSide));
-        if (roiSpan > giantCap) {
-            roiSpan = giantCap;
-        }
+        if (roiSpan > giantCap) roiSpan = giantCap;
         // Rev441-P1-3: Only pull giant-box center toward tapPoint when tapPoint lies within bubbleRect+margin.
         if (nearBubble && tapPoint) {
             cx = cx * 0.45 + tapPoint.x * 0.55;
@@ -216,18 +304,15 @@ export function computeNaturalStickerRoi(
 
     const roiX = Math.round(cx - roiSpan * 0.5);
     const roiY = Math.round(cy - roiSpan * 0.5);
-
     const hdX = Math.max(0, Math.min(safeW - 1, roiX));
     const hdY = Math.max(0, Math.min(safeH - 1, roiY));
     const hdRight = Math.max(hdX + 1, Math.min(safeW, roiX + roiSpan));
     const hdBottom = Math.max(hdY + 1, Math.min(safeH, roiY + roiSpan));
-    const hdW = hdRight - hdX;
-    const hdH = hdBottom - hdY;
 
     let seedX = bubbleCenterX;
     let seedY = bubbleCenterY;
     if (nearBubble && tapPoint) {
-        if (!isGiantCandidate && insideBubble) {
+        if (!sanity.lockSeedToExactTap && !isGiantCandidate && insideBubble) {
             seedX = 0.70 * tapPoint.x + 0.30 * bubbleCenterX;
             seedY = 0.70 * tapPoint.y + 0.30 * bubbleCenterY;
         } else {
@@ -236,19 +321,11 @@ export function computeNaturalStickerRoi(
         }
     }
 
-    const tapModelX = clamp(((seedX - roiX) / roiSpan) * gridSize, 0, gridSize - 1);
-    const tapModelY = clamp(((seedY - roiY) / roiSpan) * gridSize, 0, gridSize - 1);
-
     return {
-        roiX,
-        roiY,
-        roiSpan,
-        hdX,
-        hdY,
-        hdW,
-        hdH,
-        tapModelX,
-        tapModelY,
+        roiX, roiY, roiSpan,
+        hdX, hdY, hdW: hdRight - hdX, hdH: hdBottom - hdY,
+        tapModelX: clamp(((seedX - roiX) / roiSpan) * gridSize, 0, gridSize - 1),
+        tapModelY: clamp(((seedY - roiY) / roiSpan) * gridSize, 0, gridSize - 1),
         modelSize: gridSize,
         pageWidth: safeW,
         pageHeight: safeH,
@@ -336,10 +413,8 @@ export function computeExpandedNaturalStickerRoi(
     const effectiveCenter =
         bubbleCenter !== undefined
             ? bubbleCenter
-            : typeof roi.bubbleCenterX === 'number' &&
-                Number.isFinite(roi.bubbleCenterX) &&
-                typeof roi.bubbleCenterY === 'number' &&
-                Number.isFinite(roi.bubbleCenterY)
+            : typeof roi.bubbleCenterX === 'number' && Number.isFinite(roi.bubbleCenterX) &&
+                typeof roi.bubbleCenterY === 'number' && Number.isFinite(roi.bubbleCenterY)
               ? { x: roi.bubbleCenterX, y: roi.bubbleCenterY }
               : null;
 
@@ -579,10 +654,7 @@ function zeroFourCorners(rgba: Uint8ClampedArray, width: number, height: number)
     if (width <= 0 || height <= 0) return;
     const zeroAt = (idx: number) => {
         const p = idx * 4;
-        rgba[p] = 0;
-        rgba[p + 1] = 0;
-        rgba[p + 2] = 0;
-        rgba[p + 3] = 0;
+        rgba[p] = rgba[p + 1] = rgba[p + 2] = rgba[p + 3] = 0;
     };
     zeroAt(0);
     zeroAt(width - 1);
@@ -631,15 +703,9 @@ export function downsampleSquareRgba(
             const p11 = (row1 + x1) * 4;
             const dp = (dstRow + dx) * 4;
             out[dp] = Math.round(src[p00] * w00 + src[p10] * w10 + src[p01] * w01 + src[p11] * w11);
-            out[dp + 1] = Math.round(
-                src[p00 + 1] * w00 + src[p10 + 1] * w10 + src[p01 + 1] * w01 + src[p11 + 1] * w11,
-            );
-            out[dp + 2] = Math.round(
-                src[p00 + 2] * w00 + src[p10 + 2] * w10 + src[p01 + 2] * w01 + src[p11 + 2] * w11,
-            );
-            out[dp + 3] = Math.round(
-                src[p00 + 3] * w00 + src[p10 + 3] * w10 + src[p01 + 3] * w01 + src[p11 + 3] * w11,
-            );
+            out[dp + 1] = Math.round(src[p00 + 1] * w00 + src[p10 + 1] * w10 + src[p01 + 1] * w01 + src[p11 + 1] * w11);
+            out[dp + 2] = Math.round(src[p00 + 2] * w00 + src[p10 + 2] * w10 + src[p01 + 2] * w01 + src[p11 + 2] * w11);
+            out[dp + 3] = Math.round(src[p00 + 3] * w00 + src[p10 + 3] * w10 + src[p01 + 3] * w01 + src[p11 + 3] * w11);
         }
     }
     return out;
@@ -676,10 +742,7 @@ function copyCropWindowStraight(
                 }
                 out[dstP + 3] = 255;
             } else {
-                out[dstP] = 255;
-                out[dstP + 1] = 255;
-                out[dstP + 2] = 255;
-                out[dstP + 3] = 255;
+                out[dstP] = out[dstP + 1] = out[dstP + 2] = out[dstP + 3] = 255;
             }
         }
     }
@@ -707,12 +770,7 @@ function renderManualRoundedCapsuleSticker(
     const natTop = clamp(roi.roiY + (minY / gridSize) * roi.roiSpan, roi.hdY, roi.hdY + roi.hdH - 1);
     const natRight = clamp(roi.roiX + (maxX / gridSize) * roi.roiSpan, natLeft + 1, roi.hdX + roi.hdW);
     const natBottom = clamp(roi.roiY + (maxY / gridSize) * roi.roiSpan, natTop + 1, roi.hdY + roi.hdH);
-    const tightNaturalRect: BubbleRect = {
-        x: natLeft,
-        y: natTop,
-        w: natRight - natLeft,
-        h: natBottom - natTop,
-    };
+    const tightNaturalRect: BubbleRect = { x: natLeft, y: natTop, w: natRight - natLeft, h: natBottom - natTop };
 
     const pxScaleX = hdPixelWidth / Math.max(1, roi.hdW);
     const pxScaleY = hdPixelHeight / Math.max(1, roi.hdH);
@@ -759,30 +817,15 @@ function renderManualRoundedCapsuleSticker(
         const p = i * 4;
         const a = alpha[i];
         fgRgba[p + 3] = a;
-        if (a === 0) {
-            fgRgba[p] = 0;
-            fgRgba[p + 1] = 0;
-            fgRgba[p + 2] = 0;
-        }
+        if (a === 0) fgRgba[p] = fgRgba[p + 1] = fgRgba[p + 2] = 0;
     }
     zeroFourCorners(fgRgba, outW, outH);
 
     return {
         rgbaBuffer: fgRgba.buffer as ArrayBuffer,
-        width: outW,
-        height: outH,
-        tightWidth: tightW,
-        tightHeight: tightH,
-        padLeft: pad,
-        padTop: pad,
-        padRight: pad,
-        padBottom: pad,
-        tightNaturalRect,
-        usedNeuralModel,
-        gridSize,
-        probSticker,
-        probRim,
-        probNeckWall,
+        width: outW, height: outH, tightWidth: tightW, tightHeight: tightH,
+        padLeft: pad, padTop: pad, padRight: pad, padBottom: pad,
+        tightNaturalRect, usedNeuralModel, gridSize, probSticker, probRim, probNeckWall,
     };
 }
 
@@ -857,16 +900,8 @@ export function renderNaturalBubbleSticker(
     ) {
         const planeN = gridSize * gridSize;
         probSticker = input.cachedProbSticker;
-        probRim =
-            input.cachedProbRim && input.cachedProbRim.length === planeN && hasOnlyFiniteValues(input.cachedProbRim)
-                ? input.cachedProbRim
-                : null;
-        probNeckWall =
-            input.cachedProbNeckWall &&
-            input.cachedProbNeckWall.length === planeN &&
-            hasOnlyFiniteValues(input.cachedProbNeckWall)
-                ? input.cachedProbNeckWall
-                : null;
+        probRim = input.cachedProbRim?.length === planeN && hasOnlyFiniteValues(input.cachedProbRim) ? input.cachedProbRim : null;
+        probNeckWall = input.cachedProbNeckWall?.length === planeN && hasOnlyFiniteValues(input.cachedProbNeckWall) ? input.cachedProbNeckWall : null;
         usedNeuralModel = Boolean(input.cachedUsedNeural);
     } else if (
         !hasUsableNeuralModel &&
@@ -877,12 +912,7 @@ export function renderNaturalBubbleSticker(
     ) {
         switchToClassic256Grid();
         probSticker = input.cachedProbSticker;
-        probRim =
-            input.cachedProbRim &&
-            input.cachedProbRim.length === MABM_INPUT_SIZE * MABM_INPUT_SIZE &&
-            hasOnlyFiniteValues(input.cachedProbRim)
-                ? input.cachedProbRim
-                : null;
+        probRim = input.cachedProbRim?.length === MABM_INPUT_SIZE * MABM_INPUT_SIZE && hasOnlyFiniteValues(input.cachedProbRim) ? input.cachedProbRim : null;
         usedNeuralModel = Boolean(input.cachedUsedNeural);
     } else if (hasUsableNeuralModel) {
         if (loadedInChannels === 5 || loadedArchId === 4) {
@@ -918,23 +948,11 @@ export function renderNaturalBubbleSticker(
     const stage3Valid = computeModelValidPageBounds(activeRoi, gridSize);
     const stage3Margin = Math.max(2, Math.round((3 * gridSize) / 256));
     const stage3Params = {
-        probSticker,
-        probRim,
-        probOwnRim: probRim,
-        probNeckWall,
-        guideRgba: activeModelRgba,
-        size: gridSize,
-        invertLuma,
+        probSticker, probRim, probOwnRim: probRim, probNeckWall,
+        guideRgba: activeModelRgba, size: gridSize, invertLuma,
         isDarkBubble: (input.bubbleKind === 'dark' ? 1 : 2) as 1 | 2,
-        tapX: activeTapX,
-        tapY: activeTapY,
-        probThreshold: 0.45,
-        marginPx: stage3Margin,
-        suppressForeign: true,
-        validX0: stage3Valid.validX0,
-        validY0: stage3Valid.validY0,
-        validX1: stage3Valid.validX1,
-        validY1: stage3Valid.validY1,
+        tapX: activeTapX, tapY: activeTapY, probThreshold: 0.45, marginPx: stage3Margin, suppressForeign: true,
+        validX0: stage3Valid.validX0, validY0: stage3Valid.validY0, validX1: stage3Valid.validX1, validY1: stage3Valid.validY1,
     };
     const stage3 =
         probNeckWall !== null || (usedNeuralModel && (loadedArchId === 4 || loadedInChannels === 5))
@@ -978,33 +996,18 @@ export function renderNaturalBubbleSticker(
         const bubbleCenter =
             input.bubbleCenter !== undefined
                 ? input.bubbleCenter
-                : typeof activeRoi.bubbleCenterX === 'number' &&
-                    Number.isFinite(activeRoi.bubbleCenterX) &&
-                    typeof activeRoi.bubbleCenterY === 'number' &&
-                    Number.isFinite(activeRoi.bubbleCenterY)
+                : typeof activeRoi.bubbleCenterX === 'number' && Number.isFinite(activeRoi.bubbleCenterX) &&
+                    typeof activeRoi.bubbleCenterY === 'number' && Number.isFinite(activeRoi.bubbleCenterY)
                   ? { x: activeRoi.bubbleCenterX, y: activeRoi.bubbleCenterY }
                   : null;
         const expandRoi = computeExpandedNaturalStickerRoi(activeRoi, stage3, activeRoi.pageWidth, activeRoi.pageHeight, bubbleCenter, gridSize);
         if (expandRoi) {
             return {
                 rgbaBuffer: new ArrayBuffer(0),
-                width: 0,
-                height: 0,
-                tightWidth: 0,
-                tightHeight: 0,
-                padLeft: 0,
-                padTop: 0,
-                padRight: 0,
-                padBottom: 0,
-                tightNaturalRect,
-                usedNeuralModel,
-                gridSize,
-                probSticker,
-                probRim,
-                probNeckWall,
-                stage3EffArea,
-                stage3Aspect,
-                expandRoi,
+                width: 0, height: 0, tightWidth: 0, tightHeight: 0,
+                padLeft: 0, padTop: 0, padRight: 0, padBottom: 0,
+                tightNaturalRect, usedNeuralModel, gridSize, probSticker, probRim, probNeckWall,
+                stage3EffArea, stage3Aspect, expandRoi,
             };
         }
     }
@@ -1037,23 +1040,11 @@ export function renderNaturalBubbleSticker(
     const useTint = Boolean(input.rgbaTint && input.rgbaTint.enabled && input.rgbaTint.alpha > 0);
 
     const baseCutoutParams = {
-        srcRgba: hdRgba,
-        srcW: hdPixelWidth,
-        srcH: hdPixelHeight,
-        probSticker: stage3.cleanedSticker,
-        probRim: stage3.cleanedRim,
-        gridSize,
-        roiX: roiXhd,
-        roiY: roiYhd,
-        roiSpan: roiSpanHd,
-        cropX,
-        cropY,
-        cropW,
-        cropH,
-        validW: hdPixelWidth,
-        validH: hdPixelHeight,
-        isDarkBubble,
-        invertLuma,
+        srcRgba: hdRgba, srcW: hdPixelWidth, srcH: hdPixelHeight,
+        probSticker: stage3.cleanedSticker, probRim: stage3.cleanedRim, gridSize,
+        roiX: roiXhd, roiY: roiYhd, roiSpan: roiSpanHd,
+        cropX, cropY, cropW, cropH, validW: hdPixelWidth, validH: hdPixelHeight,
+        isDarkBubble, invertLuma,
     };
 
     let outRgba: Uint8ClampedArray;
@@ -1096,15 +1087,10 @@ export function renderNaturalBubbleSticker(
             const aF = fgAlpha[i];
             const outA = withShadow ? withShadow[p + 3] : aF;
             if (outA === 0) {
-                outRgba[p] = 0;
-                outRgba[p + 1] = 0;
-                outRgba[p + 2] = 0;
-                outRgba[p + 3] = 0;
+                outRgba[p] = outRgba[p + 1] = outRgba[p + 2] = outRgba[p + 3] = 0;
             } else if (aF === 0) {
                 // Pure shadow pixel: RGB=(0,0,0), strictly untouched by foreground colorFilter/tint.
-                outRgba[p] = 0;
-                outRgba[p + 1] = 0;
-                outRgba[p + 2] = 0;
+                outRgba[p] = outRgba[p + 1] = outRgba[p + 2] = 0;
                 outRgba[p + 3] = outA;
             } else if (aF >= outA) {
                 outRgba[p + 3] = outA;
@@ -1122,22 +1108,9 @@ export function renderNaturalBubbleSticker(
 
     return {
         rgbaBuffer: outRgba.buffer as ArrayBuffer,
-        width: cropW,
-        height: cropH,
-        tightWidth: tightW,
-        tightHeight: tightH,
-        padLeft,
-        padTop,
-        padRight,
-        padBottom,
-        tightNaturalRect,
-        usedNeuralModel,
-        gridSize,
-        probSticker,
-        probRim,
-        probNeckWall,
-        cleanedSticker: stage3.cleanedSticker,
-        stage3EffArea,
-        stage3Aspect,
+        width: cropW, height: cropH, tightWidth: tightW, tightHeight: tightH,
+        padLeft, padTop, padRight, padBottom,
+        tightNaturalRect, usedNeuralModel, gridSize, probSticker, probRim, probNeckWall,
+        cleanedSticker: stage3.cleanedSticker, stage3EffArea, stage3Aspect,
     };
 }

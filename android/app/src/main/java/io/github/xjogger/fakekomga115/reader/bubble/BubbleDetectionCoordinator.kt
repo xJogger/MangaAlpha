@@ -191,6 +191,12 @@ internal data class BubbleTapHit(
     val stripTiles: List<ViewerStripTileSlice> = emptyList(),
 )
 
+internal data class Stage1BoxSanityResult(
+    val isBloated: Boolean,
+    val effectiveRect: RectF,
+    val lockSeedToExactTap: Boolean,
+)
+
 /**
  * Result of dynamic `gridSize x gridSize` (`256`, `320`, or `384`) MicroUNet / classic CV mask prediction
  * over an adaptive square ROI, optionally carrying own-rim probabilities (`rimMask`).
@@ -946,14 +952,47 @@ internal class BubbleDetectionCoordinator(
                 effectiveW = effW,
                 effectiveH = effH,
             )
-            val seed = if (forceTapCenteredRoi && hit.effectiveX.isFinite() && hit.effectiveY.isFinite()) {
+            val hasValidTap = hit.effectiveX.isFinite() && hit.effectiveY.isFinite()
+            val margin = max(16f, min(bubble.width, bubble.height) * 0.20f)
+            val nearBubble = hasValidTap &&
+                hit.effectiveX >= bubble.x - margin &&
+                hit.effectiveX <= bubble.x + bubble.width + margin &&
+                hit.effectiveY >= bubble.y - margin &&
+                hit.effectiveY <= bubble.y + bubble.height + margin
+            val rawBubbleRect = RectF(bubble.x, bubble.y, bubble.x + bubble.width, bubble.y + bubble.height)
+            val sanity = if (!forceTapCenteredRoi && nearBubble) {
+                sanitizeStage1CandidateForTapRoi(
+                    rect = rawBubbleRect,
+                    pageWidth = effW,
+                    pageHeight = effH,
+                    tapX = hit.effectiveX,
+                    tapY = hit.effectiveY,
+                )
+            } else {
+                Stage1BoxSanityResult(
+                    isBloated = false,
+                    effectiveRect = rawBubbleRect,
+                    lockSeedToExactTap = false,
+                )
+            }
+            val effectiveBubble = if (sanity.isBloated) {
+                bubble.copy(
+                    x = sanity.effectiveRect.left,
+                    y = sanity.effectiveRect.top,
+                    width = sanity.effectiveRect.width(),
+                    height = sanity.effectiveRect.height(),
+                )
+            } else {
+                bubble
+            }
+            val seed = if ((forceTapCenteredRoi || sanity.lockSeedToExactTap) && hasValidTap) {
                 PointF(
                     hit.effectiveX.coerceIn(0f, effW.toFloat()),
                     hit.effectiveY.coerceIn(0f, effH.toFloat()),
                 )
             } else {
                 BubbleGeometry.computeStickerSeed(
-                    bubble = bubble,
+                    bubble = effectiveBubble,
                     tapX = hit.effectiveX,
                     tapY = hit.effectiveY,
                     effectiveW = effW,
@@ -964,11 +1003,11 @@ internal class BubbleDetectionCoordinator(
                 tapFallbackRoi
             } else {
                 BubbleGeometry.computeAdaptiveStickerRoi(
-                    bubble = bubble,
+                    bubble = effectiveBubble,
                     effectiveW = effW,
                     effectiveH = effH,
-                    tapX = hit.effectiveX,
-                    tapY = hit.effectiveY,
+                    tapX = if (nearBubble) hit.effectiveX else Float.NaN,
+                    tapY = if (nearBubble) hit.effectiveY else Float.NaN,
                 )
             }
             var runModelSize = activeModelSize
@@ -1046,7 +1085,7 @@ internal class BubbleDetectionCoordinator(
                 }
                 val oversizedHalfPanel = predValid &&
                     !forceTapCenteredRoi &&
-                    BubbleGeometry.isOversizedBubble(bubble, effW, effH) &&
+                    (sanity.isBloated || BubbleGeometry.isOversizedBubble(bubble, effW, effH)) &&
                     isPredictionHalfPanelSwallow(pred!!, roiEffective)
 
                 if (forceTapCenteredRoi) {
@@ -1120,8 +1159,8 @@ internal class BubbleDetectionCoordinator(
                         maxY = activePred.maxY,
                         effectiveW = effW,
                         effectiveH = effH,
-                        bubbleCenterX = bubble.centerX,
-                        bubbleCenterY = bubble.centerY,
+                        bubbleCenterX = effectiveBubble.centerX,
+                        bubbleCenterY = effectiveBubble.centerY,
                         modelSize = curGridSize,
                     ) ?: break
                     if (isCircuitBroken || BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
@@ -1506,7 +1545,89 @@ internal class BubbleDetectionCoordinator(
         const val R6_MAX_AREA_GROWTH_RATIO: Float = 2.35f
         const val R6_PANEL_SWALLOW_MAX_W_RATIO: Float = 0.62f
         const val R6_PANEL_SWALLOW_MAX_H_RATIO: Float = 0.42f
+        const val STAGE1_BLOATED_MAX_W_RATIO: Float = 0.42f
+        const val STAGE1_BLOATED_MAX_H_RATIO: Float = 0.36f
+        const val STAGE1_BLOATED_MAX_AREA_RATIO: Float = 0.14f
+        const val STAGE1_SPARSE_MIN_AREA_RATIO: Float = 0.055f
+        const val STAGE1_SPARSE_MAX_STROKE_FILL_RATIO: Float = 0.14f
+        const val STAGE1_LOCAL_WINDOW_MIN_SIDE: Float = 240f
+        const val STAGE1_LOCAL_WINDOW_MAX_SIDE: Float = 520f
+        const val STAGE1_LOCAL_WINDOW_PAGE_RATIO: Float = 0.28f
+        const val STAGE1_EFFECTIVE_MIN_SIDE: Float = 64f
         private const val MAX_HD_DECODE_PIXELS: Long = 4_000_000L
+
+        /**
+         * Pure box-geometry sanity clamp for panel-bloated Stage-1 candidates (1:1 parity
+         * with Web `NaturalBubbleStickerEngine.ts#sanitizeStage1CandidateForTapRoi`).
+         * Keeps tap framing unified with tap-centered long-press without touching pixels.
+         */
+        internal fun sanitizeStage1CandidateForTapRoi(
+            rect: RectF,
+            pageWidth: Int,
+            pageHeight: Int,
+            tapX: Float,
+            tapY: Float,
+            strokeFillRatio: Float? = null,
+        ): Stage1BoxSanityResult {
+            if (pageWidth <= 0 || pageHeight <= 0 ||
+                !tapX.isFinite() || !tapY.isFinite() ||
+                !rect.left.isFinite() || !rect.top.isFinite() ||
+                !rect.right.isFinite() || !rect.bottom.isFinite()
+            ) {
+                return Stage1BoxSanityResult(false, RectF(rect), false)
+            }
+            val safeW = max(1f, pageWidth.toFloat())
+            val safeH = max(1f, pageHeight.toFloat())
+            val bw = max(0f, rect.width())
+            val bh = max(0f, rect.height())
+            val areaRatio = (bw * bh) / (safeW * safeH)
+            val isBloated = bw > STAGE1_BLOATED_MAX_W_RATIO * safeW ||
+                bh > STAGE1_BLOATED_MAX_H_RATIO * safeH ||
+                areaRatio > STAGE1_BLOATED_MAX_AREA_RATIO ||
+                (strokeFillRatio != null &&
+                    strokeFillRatio.isFinite() &&
+                    areaRatio > STAGE1_SPARSE_MIN_AREA_RATIO &&
+                    strokeFillRatio < STAGE1_SPARSE_MAX_STROKE_FILL_RATIO)
+            if (!isBloated) {
+                return Stage1BoxSanityResult(false, RectF(rect), false)
+            }
+
+            val localSide = (min(safeW, safeH) * STAGE1_LOCAL_WINDOW_PAGE_RATIO)
+                .coerceIn(STAGE1_LOCAL_WINDOW_MIN_SIDE, STAGE1_LOCAL_WINDOW_MAX_SIDE)
+            val half = localSide * 0.5f
+            val clampedTapX = tapX.coerceIn(0f, safeW)
+            val clampedTapY = tapY.coerceIn(0f, safeH)
+            val winX0 = (clampedTapX - half).coerceIn(0f, safeW)
+            val winY0 = (clampedTapY - half).coerceIn(0f, safeH)
+            val winX1 = (clampedTapX + half).coerceIn(0f, safeW)
+            val winY1 = (clampedTapY + half).coerceIn(0f, safeH)
+            val rectX0 = rect.left.coerceIn(0f, safeW)
+            val rectY0 = rect.top.coerceIn(0f, safeH)
+            val rectX1 = rect.right.coerceIn(rectX0, safeW)
+            val rectY1 = rect.bottom.coerceIn(rectY0, safeH)
+
+            var ix0 = max(winX0, rectX0)
+            var iy0 = max(winY0, rectY0)
+            var ix1 = min(winX1, rectX1)
+            var iy1 = min(winY1, rectY1)
+            val minW = min(STAGE1_EFFECTIVE_MIN_SIDE, safeW)
+            val minH = min(STAGE1_EFFECTIVE_MIN_SIDE, safeH)
+            if (ix1 - ix0 < minW) {
+                val cx = if (ix1 > ix0) (ix0 + ix1) * 0.5f else clampedTapX
+                ix0 = (cx - minW * 0.5f).coerceIn(0f, max(0f, safeW - minW))
+                ix1 = min(safeW, ix0 + minW)
+            }
+            if (iy1 - iy0 < minH) {
+                val cy = if (iy1 > iy0) (iy0 + iy1) * 0.5f else clampedTapY
+                iy0 = (cy - minH * 0.5f).coerceIn(0f, max(0f, safeH - minH))
+                iy1 = min(safeH, iy0 + minH)
+            }
+            return Stage1BoxSanityResult(
+                isBloated = true,
+                effectiveRect = RectF(ix0, iy0, ix1, iy1),
+                lockSeedToExactTap = true,
+            )
+        }
 
         /**
          * Stage-2 (R6) Hop-2 slender-strip aspect gate: only elongated speech strips

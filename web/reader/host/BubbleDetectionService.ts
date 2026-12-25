@@ -264,6 +264,7 @@ export function setBubbleMagnifierEnabled(enabled: boolean): void {
     bubbleMagnifierEnabledState = next;
     if (!next) {
         unfilteredDecodeCache.clear();
+        clearStage3PrewarmVerdict();
     }
     if (!changed && (next || !sessionCircuitBroken)) return;
     for (const listener of Array.from(bubbleEnabledListeners)) {
@@ -2252,6 +2253,7 @@ export function cancelBubbleDetection(): void {
 }
 
 export function clearBubbleDetectionCache(img?: HTMLImageElement): void {
+    clearStage3PrewarmVerdict();
     if (img) {
         cache.delete(img);
         return;
@@ -2855,4 +2857,188 @@ export async function probeTapCenteredNeuralBubble(
         kind: 'local',
         textDensity: 0,
     };
+}
+
+export type Stage3PrewarmVerdict = 'valid' | 'vetoed';
+
+export const STAGE3_PREWARM_DELAY_MS = 180;
+export const STAGE3_PREWARM_MOVE_TOLERANCE_PX = 8;
+export const STAGE3_PREWARM_VERDICT_TTL_MS = 2500;
+
+export interface Stage3PrewarmEligibility {
+    magnifierMode?: string;
+    enabled: boolean;
+    overlayVisible: boolean;
+    hasBlockingModal: boolean;
+    hasOpenPopup: boolean;
+    freeLoupeActive?: boolean;
+    visualViewportScale?: number;
+    touchCount?: number;
+}
+
+interface Stage3PrewarmVerdictEntry {
+    key: string;
+    verdict: Stage3PrewarmVerdict;
+    timestampMs: number;
+}
+
+let stage3PrewarmVerdictEntry: Stage3PrewarmVerdictEntry | null = null;
+
+export function buildStage3PrewarmVerdictKey(
+    pageToken: string,
+    natX: number,
+    natY: number,
+): string {
+    if (!pageToken || !Number.isFinite(natX) || !Number.isFinite(natY)) return '';
+    return `${pageToken}|${Math.round(natX / 8)},${Math.round(natY / 8)}`;
+}
+
+export function setStage3PrewarmVerdict(
+    pageToken: string,
+    natX: number,
+    natY: number,
+    verdict: Stage3PrewarmVerdict,
+    nowMs: number = Date.now(),
+): void {
+    const key = buildStage3PrewarmVerdictKey(pageToken, natX, natY);
+    if (!key || !Number.isFinite(nowMs)) return;
+    stage3PrewarmVerdictEntry = { key, verdict, timestampMs: nowMs };
+}
+
+export function getStage3PrewarmVerdict(
+    pageToken: string,
+    natX: number,
+    natY: number,
+    nowMs: number = Date.now(),
+    ttlMs: number = STAGE3_PREWARM_VERDICT_TTL_MS,
+): Stage3PrewarmVerdict | null {
+    const entry = stage3PrewarmVerdictEntry;
+    if (!entry) return null;
+    if (!Number.isFinite(nowMs) || nowMs < entry.timestampMs || nowMs - entry.timestampMs > ttlMs) {
+        stage3PrewarmVerdictEntry = null;
+        return null;
+    }
+    const key = buildStage3PrewarmVerdictKey(pageToken, natX, natY);
+    if (!key || entry.key !== key) return null;
+    return entry.verdict;
+}
+
+export function clearStage3PrewarmVerdict(): void {
+    stage3PrewarmVerdictEntry = null;
+}
+
+/**
+ * Pure C6 prewarm gate: guarantees 0 prewarm/Worker activation when
+ * `magnifierMode !== 'bubble'`, disabled, overlay/modal/popup/loupe active,
+ * zoomed, or multi-touch.
+ */
+export function shouldStartStage3Prewarm(state: Stage3PrewarmEligibility): boolean {
+    if (state.magnifierMode !== undefined && state.magnifierMode !== 'bubble') return false;
+    if (!state.enabled) return false;
+    if (state.overlayVisible || state.hasBlockingModal || state.hasOpenPopup) return false;
+    if (state.freeLoupeActive === true) return false;
+    if (state.visualViewportScale !== undefined && state.visualViewportScale > 1.01) return false;
+    if (state.touchCount !== undefined && state.touchCount !== 1) return false;
+    return true;
+}
+
+/**
+ * Pure C6 synchronous contextmenu pass-through check: when Stage-3 already
+ * vetoed the point and no popup is open, let the native browser menu pass through.
+ */
+export function shouldAllowContextMenuPassThroughFromVerdict(
+    verdict: Stage3PrewarmVerdict | null,
+    isPopupOpen: boolean,
+): boolean {
+    return !isPopupOpen && verdict === 'vetoed';
+}
+
+export interface Stage3PrewarmOptions {
+    readingDirection?: BubbleReadingDirection;
+    displayStyle?: BubbleDisplayStyle;
+    shouldAbort?: () => boolean;
+}
+
+/**
+ * C6 silent stationary touch prewarm (`180ms`): runs Stage-1 + Worker Stage-3
+ * verification at `(clientX, clientY)` with zero UI side effects and populates
+ * the short-lived single-entry verdict cache (`'valid' | 'vetoed'`) so the
+ * subsequent `contextmenu` / `520ms` long-press can pass native menus through
+ * synchronously when Stage-3 vetoes a false Stage-1 box.
+ *
+ * Strictly inactive (0 Worker / 0 WASM) whenever `!isBubbleMagnifierEnabled()`
+ * (i.e. `'off'` or `'loupe'` modes) or hardware/circuit-breaker is unavailable.
+ */
+export async function prewarmStage3VerdictForImage(
+    img: HTMLImageElement,
+    clientX: number,
+    clientY: number,
+    options?: Stage3PrewarmOptions,
+): Promise<Stage3PrewarmVerdict | null> {
+    if (!isBubbleMagnifierEnabled() || !canUseBubbleMagnifier()) return null;
+    if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0) || !img.complete) return null;
+    if (img.isConnected === false) return null;
+    const point = clientToNatural(img, clientX, clientY);
+    if (!point) return null;
+
+    const startToken = getBubbleDetectorSourceToken(img);
+    const existing = getStage3PrewarmVerdict(startToken, point.x, point.y);
+    if (existing) return existing;
+
+    const epoch = cancelEpoch;
+    const isPageStillValid = () =>
+        epoch === cancelEpoch &&
+        isBubbleMagnifierEnabled() &&
+        canUseBubbleMagnifier() &&
+        img.isConnected !== false &&
+        getBubbleDetectorSourceToken(img) === startToken;
+    const isAbortedBeforeWork = () => Boolean(options?.shouldAbort?.()) || !isPageStillValid();
+    if (isAbortedBeforeWork()) return null;
+
+    const readingDirection = options?.readingDirection ?? 'rtl';
+    const displayStyle = options?.displayStyle ?? 'natural_sticker';
+
+    let candidate = probeLocalBubbleCandidateSync(img, clientX, clientY, readingDirection, { displayStyle });
+    if (!candidate && !isMainThreadWasmReady()) {
+        const asyncCand = await detectLocalForImage(img, clientX, clientY, {
+            priority: 'high',
+            readingDirection,
+            allowFallback: false,
+        });
+        if (!isPageStillValid()) return null;
+        if (asyncCand && Number.isFinite(asyncCand.score) && asyncCand.score > LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE) {
+            candidate = asyncCand;
+        }
+    }
+    if (isAbortedBeforeWork()) return null;
+
+    if (candidate) {
+        if (displayStyle === 'classic_card') {
+            setStage3PrewarmVerdict(startToken, point.x, point.y, 'valid');
+            return 'valid';
+        }
+        const sticker = await renderNaturalStickerForImage(img, {
+            bubbleRect: candidate.rect,
+            tapPoint: point,
+            bubbleKind: candidate.kind,
+            targetPixelScale: 1,
+            shadowEnabled: false,
+            allowManualFallback: false,
+        });
+        if (!isPageStillValid()) return null;
+        const verdict: Stage3PrewarmVerdict = sticker ? 'valid' : 'vetoed';
+        setStage3PrewarmVerdict(startToken, point.x, point.y, verdict);
+        return verdict;
+    }
+
+    if (displayStyle === 'natural_sticker') {
+        const neuralCandidate = await probeTapCenteredNeuralBubble(img, clientX, clientY);
+        if (!isPageStillValid()) return null;
+        const verdict: Stage3PrewarmVerdict = neuralCandidate ? 'valid' : 'vetoed';
+        setStage3PrewarmVerdict(startToken, point.x, point.y, verdict);
+        return verdict;
+    }
+
+    setStage3PrewarmVerdict(startToken, point.x, point.y, 'vetoed');
+    return 'vetoed';
 }
