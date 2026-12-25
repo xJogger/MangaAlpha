@@ -74,11 +74,13 @@ class _FakeRoundtripAdb:
         fail_eink_403_ui: bool = False,
         kill_service_on_return: bool = False,
         inject_logcat_403: bool = False,
+        immersive_cling: bool = False,
     ) -> None:
         self.mode = mode
         self.fail_eink_403_ui = fail_eink_403_ui
         self.kill_service_on_return = kill_service_on_return
         self.inject_logcat_403 = inject_logcat_403
+        self.immersive_cling = immersive_cling
 
         self.screen = "reader"
         self.eink_checking_polls = 0
@@ -103,7 +105,7 @@ class _FakeRoundtripAdb:
 
     def keyevent(self, code: str) -> None:
         self.keyevents.append(code)
-        if code == "KEYCODE_BACK" and self.screen == "reader":
+        if code == "KEYCODE_BACK" and self.screen == "reader" and not self.immersive_cling:
             self.screen = "main_series"
 
     def start_activity_action(self, action: str, component: str) -> dict:
@@ -139,7 +141,15 @@ class _FakeRoundtripAdb:
         local_path.write_bytes(make_comic_page_png(1, width=320, height=480))
 
     def dump_ui_xml(self, local_xml: Path, *, retries: int = 5, retry_delay: float = 0.7) -> str:
-        if self.screen == "main_series":
+        if self.screen == "reader":
+            if self.immersive_cling:
+                xml = _xml_doc(
+                    _node("Viewing full screen", "[0,137][1080,327]", pkg="android", clickable=False),
+                    _node("GOT IT", "[744,464][975,590]", pkg="android", cls="android.widget.Button"),
+                )
+            else:
+                xml = _xml_doc(_node("2 / 3", "[480,2300][600,2360]", clickable=False))
+        elif self.screen == "main_series":
             if self.mode == "shortcut_shelf_bypass":
                 xml = _xml_doc(_node("Smoke Manga", "[40,120][400,200]", clickable=False))
             else:
@@ -225,7 +235,9 @@ class _FakeRoundtripAdb:
 
     def tap(self, x: int, y: int) -> None:
         self.taps.append((x, y))
-        if self.screen == "main_series" and x >= 800 and y >= 1700:
+        if self.screen == "reader" and self.immersive_cling and x >= 700 and 450 <= y <= 600:
+            self.immersive_cling = False
+        elif self.screen == "main_series" and x >= 800 and y >= 1700:
             self.screen = "main_admin"
         elif self.screen == "main_admin" and x >= 700 and y <= 200:
             self.screen = "settings"
@@ -491,10 +503,11 @@ class Stage5SmokeRunnerTests(unittest.TestCase):
             work_dir = root / "work"
             out_dir.mkdir()
             work_dir.mkdir()
-            fake_adb = _FakeRoundtripAdb(mode="ui_unclaimed")
+            fake_adb = _FakeRoundtripAdb(mode="ui_unclaimed", immersive_cling=True)
             tracked = {2502}
             live = {2502}
             metrics = drive_standard_local_eink_roundtrip(fake_adb, device, out_dir, work_dir, tracked, live)
+            self.assertFalse(fake_adb.immersive_cling)
             self.assertEqual(metrics["settingsEntryPath"], "ui")
             self.assertEqual(fake_adb.shortcut_calls, [])
             self.assertTrue(metrics["einkActivityObserved"])

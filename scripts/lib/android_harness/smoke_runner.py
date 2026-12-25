@@ -822,11 +822,21 @@ def drive_standard_local_eink_roundtrip(
     log("Stage 5 (standard:local_eink_roundtrip): snapshotting logcat and exiting NativeReaderActivity ...")
     logcat_before = adb.dump_logcat()
 
-    if cfg["reader_activity_token"] in adb.resumed_activity():
+    for _ in range(4):
+        if cfg["reader_activity_token"] not in adb.resumed_activity():
+            break
+        try:
+            dismiss_system_dialog_if_present(
+                adb,
+                parse_ui_nodes(adb.dump_ui_xml(xml_path)),
+                log_fn=log,
+            )
+        except Exception:
+            pass
+        if cfg["reader_activity_token"] not in adb.resumed_activity():
+            break
         adb.keyevent("KEYCODE_BACK")
         time.sleep(0.8)
-        if cfg["reader_activity_token"] in adb.resumed_activity():
-            adb.keyevent("KEYCODE_BACK")
     wait_for_resumed_activity(
         adb,
         xml_path,
