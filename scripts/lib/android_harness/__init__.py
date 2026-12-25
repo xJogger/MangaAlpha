@@ -15,6 +15,8 @@ from .adb import (
 from .logcat_audit import (
     CIRCUIT_BREAKER_MESSAGES,
     analyze_logcat,
+    audit_stage_logcat_no_403,
+    extract_logcat_delta,
     observe_app_pids,
 )
 from .png_io import (
@@ -68,6 +70,7 @@ __all__ = [
     "TerminationSignal",
     "_TerminationSignal",
     "analyze_logcat",
+    "audit_stage_logcat_no_403",
     "build_contact_sheet",
     "choose_temp_base",
     "create_smoke_fixture_library",
@@ -78,6 +81,7 @@ __all__ = [
     "encode_png_rgb",
     "ensure_server_binary",
     "enter_text_in_node",
+    "extract_logcat_delta",
     "fetch_effective_bubble_config",
     "find_editable_nodes",
     "find_field_below_label",

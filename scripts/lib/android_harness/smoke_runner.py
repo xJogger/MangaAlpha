@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -23,7 +24,12 @@ from .adb import (
     resolve_adb_serial,
     resolve_network,
 )
-from .logcat_audit import analyze_logcat, observe_app_pids
+from .logcat_audit import (
+    analyze_logcat,
+    audit_stage_logcat_no_403,
+    extract_logcat_delta,
+    observe_app_pids,
+)
 from .png_io import verify_png_screenshot
 from .server_fixture import (
     choose_temp_base,
@@ -37,6 +43,7 @@ from .server_fixture import (
     wait_server_health,
 )
 from .ui_xml import (
+    dismiss_system_dialog_if_present,
     enter_text_in_node,
     find_editable_nodes,
     find_field_below_label,
@@ -51,6 +58,33 @@ BOOK_TITLE = "Vol 01"
 USERNAME = "smokeadmin"
 REMOTE_SHOT = DEFAULT_REMOTE_SHOT
 REMOTE_UI_XML = DEFAULT_REMOTE_UI_XML
+
+ACTION_OPEN_SETTINGS = "io.github.xjogger.mangaalpha.OPEN_SETTINGS"
+SETTINGS_ACTIVITY_TOKEN = "SettingsActivity"
+EINK_ACTIVITY_TOKEN = "EinkBookshelfActivity"
+MAIN_ACTIVITY_TOKEN = "MainActivity"
+READER_SERVICE_TOKEN = "ReaderService"
+
+_LOCAL_EINK_ERROR_PHRASES: tuple[str, ...] = (
+    "连接失败",
+    "连接服务器失败",
+    "请求失败",
+    "启动失败",
+    "无法连接本机书库",
+    "本机书库已停止",
+    "守卫",
+    "GUARD_COOKIE",
+    "403 Forbidden",
+    "404 Not Found",
+)
+_LOOPBACK_PORT_RE = re.compile(
+    r"(?:https?://)?(?:127\.0\.0\.1|localhost|\[::1\]):\d+",
+    re.IGNORECASE,
+)
+_STANDALONE_HTTP_403_404_RE = re.compile(
+    r"(?:\bHTTP(?:/[0-9.]+)?[\s:_-]*(?:403|404)(?!\d)|(?<!\d)(?:403|404)(?!\d))",
+    re.IGNORECASE,
+)
 
 FLAVOR_CONFIG = {
     "eink": {
@@ -432,13 +466,591 @@ def drive_standard_flow(
     time.sleep(1.5)
     observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:after_page_turn")
 
+    # Stage 5: Local embedded Go server + native E-Ink bookshelf roundtrip (zero 403/404,
+    # ReaderService liveness in E-Ink & after returning to standard color mode).
+    local_eink_roundtrip = drive_standard_local_eink_roundtrip(
+        adb,
+        device,
+        out_dir,
+        work_dir,
+        tracked_app_pids,
+        last_live_pids,
+    )
+
     return {
         "launch": launch_metrics,
-        "screenshots": [shot1_stats, shot2_stats],
+        "screenshots": [shot1_stats, shot2_stats, *local_eink_roundtrip["screenshots"]],
         "finalActivity": adb.resumed_activity(),
         "pageTurnTriggered": True,
         "trackedAppPids": sorted(tracked_app_pids),
         "lastLivePids": sorted(last_live_pids),
+        "localEinkRoundtrip": local_eink_roundtrip,
+    }
+
+
+def parse_reader_service_status(
+    dumpsys_text: str,
+    package: str,
+    service_token: str = READER_SERVICE_TOKEN,
+) -> dict:
+    """Parse `dumpsys activity services <package>` output for ReaderService liveness."""
+    blocks: list[list[str]] = []
+    current: list[str] | None = None
+    for raw_line in (dumpsys_text or "").splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("* ServiceRecord{"):
+            if current is not None:
+                blocks.append(current)
+            current = [raw_line]
+            continue
+        if current is not None:
+            if (
+                stripped.startswith("User ")
+                or stripped.startswith("Connection bindings")
+                or stripped.startswith("Restarting services")
+                or stripped.startswith("Active services")
+            ):
+                blocks.append(current)
+                current = None
+            else:
+                current.append(raw_line)
+    if current is not None:
+        blocks.append(current)
+
+    matched_records: list[dict] = []
+    for blk in blocks:
+        header = blk[0]
+        body = "\n".join(blk)
+        if service_token not in header:
+            continue
+        if package and package not in header and f"packageName={package}" not in body:
+            continue
+        app_is_null = re.search(r"\bapp=null\b", body) is not None
+        destroying = re.search(r"\bdestroying=true\b", body) is not None
+        is_foreground = re.search(r"\bisForeground=true\b", body) is not None
+        m_crash = re.search(r"\bcrashCount=(\d+)\b", body)
+        crash_count = int(m_crash.group(1)) if m_crash else 0
+        m_pid = re.search(r"\bapp=ProcessRecord\{[^\s}]+\s+(\d+):", body)
+        service_pid = int(m_pid.group(1)) if m_pid else None
+        has_process_record = service_pid is not None or (
+            re.search(r"\bapp=ProcessRecord\{", body) is not None
+        )
+        alive = has_process_record and not app_is_null and not destroying and crash_count == 0
+        matched_records.append({
+            "found": True,
+            "alive": alive,
+            "isForeground": is_foreground,
+            "servicePid": service_pid,
+            "crashCount": crash_count,
+            "destroying": destroying,
+            "appIsNull": app_is_null,
+        })
+
+    if not matched_records:
+        return {
+            "found": False,
+            "alive": False,
+            "isForeground": False,
+            "servicePid": None,
+            "crashCount": 0,
+            "destroying": False,
+            "appIsNull": False,
+        }
+    for rec in matched_records:
+        if rec["crashCount"] > 0:
+            return rec
+    for rec in matched_records:
+        if rec["alive"]:
+            return rec
+    return matched_records[0]
+
+
+def find_local_eink_ui_error(nodes: list[dict]) -> str | None:
+    """Return offending UI label if any non-system node shows a 403/404/connection/guard error."""
+    for n in nodes:
+        if n.get("pkg") == "com.android.systemui":
+            continue
+        label = node_label(n)
+        if not label:
+            continue
+        sanitized = _LOOPBACK_PORT_RE.sub("", label)
+        sanitized_low = sanitized.lower()
+        for phrase in _LOCAL_EINK_ERROR_PHRASES:
+            if phrase.lower() in sanitized_low:
+                return label
+        if _STANDALONE_HTTP_403_404_RE.search(sanitized):
+            return label
+    return None
+
+
+def classify_local_eink_ui_state(nodes: list[dict]) -> dict | None:
+    """Classify settled local-mode EinkBookshelfActivity UI; raise immediately on visible error."""
+    err = find_local_eink_ui_error(nodes)
+    if err:
+        raise RuntimeError(f"Local E-Ink screen displayed error: '{err}'")
+
+    return_btn = find_node_by_text(nodes, "返回标准彩色模式")
+    settings_btn = find_node_by_text(nodes, ["设置", "设置·新"], exact=True)
+
+    if find_node_by_text(nodes, "本机书库尚未初始化管理员") or (
+        find_node_by_text(nodes, "本机内嵌书库") and find_node_by_text(nodes, "连接检测")
+    ):
+        return {
+            "stage": "server_setup_unclaimed",
+            "returnButton": return_btn,
+            "settingsButton": settings_btn,
+        }
+
+    if find_node_by_text(nodes, "登录书库") and find_node_by_text(nodes, ["用户名", "登录"]):
+        return {
+            "stage": "login",
+            "returnButton": return_btn,
+            "settingsButton": settings_btn,
+        }
+
+    if (
+        find_node_by_text(nodes, "首页", exact=True)
+        and find_node_by_text(nodes, "书库", exact=True)
+        and settings_btn
+    ):
+        return {
+            "stage": "shelf",
+            "returnButton": return_btn,
+            "settingsButton": settings_btn,
+        }
+
+    return None
+
+
+def classify_standard_return_ui_state(nodes: list[dict]) -> dict | None:
+    """Classify MainActivity UI after returning from native E-Ink to standard color mode."""
+    err = find_local_eink_ui_error(nodes)
+    if err:
+        raise RuntimeError(f"Standard color mode return screen displayed error: '{err}'")
+
+    bypass = find_node_by_text(nodes, "仍尝试继续打开")
+    if bypass:
+        return {"stage": "bypass", "bypassButton": bypass}
+
+    if find_node_by_text(nodes, ["初始化管理员账号", "完成初始化并进入书架"]):
+        return {"stage": "setup"}
+
+    if find_node_by_text(nodes, "登录书架"):
+        return {"stage": "login"}
+
+    if find_node_by_text(nodes, [SERIES_TITLE, "浏览书库"]) or (
+        find_node_by_text(nodes, "书架", exact=True) and find_node_by_text(nodes, "历史", exact=True)
+    ):
+        return {"stage": "shelf"}
+
+    return None
+
+
+def wait_for_resumed_activity(
+    adb: AdbClient,
+    xml_path: Path,
+    expected_token: str,
+    timeout_sec: float = 30.0,
+    *,
+    desc: str = "",
+    log_fn=log,
+) -> str:
+    """Poll resumed_activity until `expected_token` matches, auto-dismissing system dialogs."""
+    deadline = time.monotonic() + timeout_sec
+    last_resumed = ""
+    while time.monotonic() < deadline:
+        last_resumed = adb.resumed_activity()
+        if expected_token in last_resumed:
+            return last_resumed
+        if any(
+            tok in last_resumed.lower()
+            for tok in ("permissioncontroller", "grantpermissions", "systemui", "resolveractivity")
+        ) or not last_resumed:
+            try:
+                nodes = parse_ui_nodes(adb.dump_ui_xml(xml_path, retries=1, retry_delay=0.3))
+                dismiss_system_dialog_if_present(adb, nodes, log_fn=log_fn)
+            except Exception:
+                pass
+        time.sleep(0.6)
+    label = desc or expected_token
+    raise RuntimeError(f"{label} did not become active within {timeout_sec:.1f}s (resumed='{last_resumed}')")
+
+
+def wait_for_reader_service_alive(
+    adb: AdbClient,
+    package: str,
+    timeout_sec: float = 15.0,
+    *,
+    step_label: str = "reader_service",
+) -> dict:
+    """Poll `dumpsys activity services <package>` until ReaderService is live with zero crashes."""
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    last_status = parse_reader_service_status("", package)
+    while True:
+        raw = adb.dumpsys_services(package)
+        last_status = parse_reader_service_status(raw, package)
+        if last_status["crashCount"] > 0:
+            raise RuntimeError(
+                f"[{step_label}] ReaderService recorded crashCount={last_status['crashCount']}"
+            )
+        if last_status["alive"]:
+            return last_status
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.6)
+    raise RuntimeError(f"[{step_label}] ReaderService is not alive in dumpsys: {last_status}")
+
+
+def find_or_scroll_node_by_text(
+    adb: AdbClient,
+    xml_path: Path,
+    targets,
+    screen_w: int,
+    screen_h: int,
+    *,
+    exact: bool = False,
+    max_scrolls: int = 3,
+) -> tuple[dict | None, list[dict]]:
+    """Locate a tappable node on screen, scrolling vertically down if needed."""
+    last_node = None
+    last_nodes: list[dict] = []
+    for attempt in range(max_scrolls + 1):
+        nodes = parse_ui_nodes(adb.dump_ui_xml(xml_path))
+        last_nodes = nodes
+        node = find_node_by_text(nodes, targets, exact=exact)
+        if node is not None:
+            last_node = node
+            if node["bounds"][1] >= 0 and node["bounds"][3] <= screen_h - 24:
+                return node, nodes
+        if attempt < max_scrolls:
+            adb.swipe(
+                screen_w // 2,
+                int(screen_h * 0.72),
+                screen_w // 2,
+                int(screen_h * 0.28),
+                300,
+            )
+            time.sleep(0.6)
+    return last_node, last_nodes
+
+
+def _open_standard_settings_activity(
+    adb: AdbClient,
+    xml_path: Path,
+    cfg: dict,
+    screen_w: int,
+    screen_h: int,
+) -> str:
+    """Open SettingsActivity via pure WebView UI first, falling back to exported OPEN_SETTINGS shortcut."""
+    if SETTINGS_ACTIVITY_TOKEN in adb.resumed_activity():
+        return "already_open"
+
+    ui_opened = False
+    try:
+        def settings_or_nav(ns):
+            direct = find_node_by_text(ns, ["手机端设置", "打开手机端设置"])
+            if direct:
+                return ("settings", direct)
+            nav = find_node_by_text(ns, ["管理", "管理后台", USERNAME, "账号设置", "我的"], exact=True)
+            if nav:
+                return ("nav", nav)
+            return None
+
+        (kind, node), _ = wait_for_ui_condition(
+            adb,
+            xml_path,
+            settings_or_nav,
+            timeout_sec=12.0,
+            desc="Standard WebView settings or admin/account nav entry",
+            log_fn=log,
+        )
+        if kind == "nav":
+            log(f"Opening WebView nav '{node_label(node)}' at ({node['cx']}, {node['cy']}) to reach phone settings ...")
+            adb.tap(node["cx"], node["cy"])
+            settings_btn, _ = wait_for_ui_condition(
+                adb,
+                xml_path,
+                lambda ns: find_node_by_text(ns, ["手机端设置", "打开手机端设置"]),
+                timeout_sec=15.0,
+                desc="WebView '手机端设置' link",
+                log_fn=log,
+            )
+        else:
+            settings_btn = node
+
+        log(f"Tapping '{node_label(settings_btn)}' at ({settings_btn['cx']}, {settings_btn['cy']}) ...")
+        adb.tap(settings_btn["cx"], settings_btn["cy"])
+        wait_for_resumed_activity(
+            adb,
+            xml_path,
+            SETTINGS_ACTIVITY_TOKEN,
+            timeout_sec=12.0,
+            desc="SettingsActivity via WebView UI",
+        )
+        ui_opened = True
+    except Exception as ui_err:
+        log(f"Pure WebView UI settings navigation did not reach SettingsActivity ({ui_err}); trying exported shortcut ...")
+
+    if ui_opened:
+        return "ui"
+
+    adb.start_activity_action(ACTION_OPEN_SETTINGS, cfg["main_activity"])
+    wait_for_resumed_activity(
+        adb,
+        xml_path,
+        SETTINGS_ACTIVITY_TOKEN,
+        timeout_sec=15.0,
+        desc="SettingsActivity via OPEN_SETTINGS shortcut",
+    )
+    return "shortcut"
+
+
+def drive_standard_local_eink_roundtrip(
+    adb: AdbClient,
+    device: dict,
+    out_dir: Path,
+    work_dir: Path,
+    tracked_app_pids: set[int],
+    last_live_pids: set[int],
+) -> dict:
+    """Stage 5 (`standard:local_eink_roundtrip`): LOCAL embedded server + E-Ink bookshelf -> return to standard color."""
+    xml_path = work_dir / "ui.xml"
+    screen_w, screen_h = device["screenWidth"], device["screenHeight"]
+    cfg = FLAVOR_CONFIG["standard"]
+    package = cfg["package"]
+
+    log("Stage 5 (standard:local_eink_roundtrip): snapshotting logcat and exiting NativeReaderActivity ...")
+    logcat_before = adb.dump_logcat()
+
+    if cfg["reader_activity_token"] in adb.resumed_activity():
+        adb.keyevent("KEYCODE_BACK")
+        time.sleep(0.8)
+        if cfg["reader_activity_token"] in adb.resumed_activity():
+            adb.keyevent("KEYCODE_BACK")
+    wait_for_resumed_activity(
+        adb,
+        xml_path,
+        MAIN_ACTIVITY_TOKEN,
+        timeout_sec=15.0,
+        desc="MainActivity after closing NativeReaderActivity",
+    )
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:local_eink_back_to_main")
+
+    settings_entry = _open_standard_settings_activity(adb, xml_path, cfg, screen_w, screen_h)
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:local_eink_settings_opened")
+
+    adb.hide_keyboard_if_shown()
+    local_eink_btn, _ = find_or_scroll_node_by_text(
+        adb,
+        xml_path,
+        "以电纸书原生纯黑白书架打开本机书库",
+        screen_w,
+        screen_h,
+        max_scrolls=3,
+    )
+    if not local_eink_btn:
+        raise RuntimeError("Could not find '以电纸书原生纯黑白书架打开本机书库' button in SettingsActivity")
+    log(
+        f"Tapping '以电纸书原生纯黑白书架打开本机书库' at ({local_eink_btn['cx']}, {local_eink_btn['cy']}) ..."
+    )
+    adb.tap(local_eink_btn["cx"], local_eink_btn["cy"])
+
+    eink_resumed = wait_for_resumed_activity(
+        adb,
+        xml_path,
+        EINK_ACTIVITY_TOKEN,
+        timeout_sec=30.0,
+        desc="EinkBookshelfActivity in LOCAL + einkMode",
+    )
+    log(f"EinkBookshelfActivity active: {eink_resumed}")
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:local_eink_entered")
+
+    svc_in_eink = wait_for_reader_service_alive(
+        adb,
+        package,
+        timeout_sec=20.0,
+        step_label="standard:local_eink_entered",
+    )
+    log(
+        f"ReaderService verified alive in E-Ink mode: pid={svc_in_eink['servicePid']} "
+        f"foreground={svc_in_eink['isForeground']}"
+    )
+
+    log("Waiting for EinkBookshelfActivity to complete first handshake with local 127.0.0.1 Go server ...")
+    eink_ui_state, _ = wait_for_ui_condition(
+        adb,
+        xml_path,
+        classify_local_eink_ui_state,
+        timeout_sec=60.0,
+        desc="EinkBookshelfActivity local 127.0.0.1 handshake",
+        reraise_runtime_error=True,
+        log_fn=log,
+    )
+    log(f"Local E-Ink handshake settled in stage='{eink_ui_state['stage']}' (zero 403/404/guard errors)")
+
+    time.sleep(1.0)
+    eink_resumed_after_handshake = adb.resumed_activity()
+    if EINK_ACTIVITY_TOKEN not in eink_resumed_after_handshake:
+        raise RuntimeError(
+            f"Expected EinkBookshelfActivity to remain foreground after handshake (resumed='{eink_resumed_after_handshake}')"
+        )
+    svc_in_eink = wait_for_reader_service_alive(
+        adb,
+        package,
+        timeout_sec=5.0,
+        step_label="standard:local_eink_handshake_ok",
+    )
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:local_eink_handshake_ok")
+
+    shot3_path = out_dir / "03-standard-local-eink.png"
+    log(f"Capturing local E-Ink screenshot -> {shot3_path}")
+    adb.capture_screenshot(shot3_path)
+    shot3_stats = verify_png_screenshot(shot3_path, "03-standard-local-eink")
+    log(
+        f"Local E-Ink PNG verified: {shot3_stats['width']}x{shot3_stats['height']}, "
+        f"span={shot3_stats['lumaSpan']}, contentSpan={shot3_stats['contentLumaSpan']}"
+    )
+
+    # Return from native E-Ink bookshelf back to standard color mode.
+    if eink_ui_state["stage"] == "shelf":
+        settings_btn = eink_ui_state.get("settingsButton")
+        if not settings_btn:
+            raise RuntimeError("Could not find top-bar '设置' button on E-Ink shelf screen")
+        log(f"Opening E-Ink Settings via '{node_label(settings_btn)}' at ({settings_btn['cx']}, {settings_btn['cy']}) ...")
+        adb.tap(settings_btn["cx"], settings_btn["cy"])
+        _, settings_nodes = wait_for_ui_condition(
+            adb,
+            xml_path,
+            lambda ns: find_node_by_text(ns, ["返回标准彩色模式", "墨水屏设置", "账户与服务器"]),
+            timeout_sec=15.0,
+            desc="E-Ink Settings screen",
+            log_fn=log,
+        )
+        return_btn = find_node_by_text(settings_nodes, "返回标准彩色模式")
+        if not return_btn:
+            next_btn = find_node_by_text(settings_nodes, "下一页")
+            if next_btn:
+                log("Paging E-Ink Settings to locate '返回标准彩色模式' ...")
+                adb.tap(next_btn["cx"], next_btn["cy"])
+                return_btn, _ = wait_for_ui_condition(
+                    adb,
+                    xml_path,
+                    lambda ns: find_node_by_text(ns, "返回标准彩色模式"),
+                    timeout_sec=10.0,
+                    desc="E-Ink Settings '返回标准彩色模式' button",
+                    log_fn=log,
+                )
+    else:
+        return_btn = eink_ui_state.get("returnButton")
+        if not return_btn or return_btn["bounds"][3] > screen_h - 24:
+            return_btn, _ = find_or_scroll_node_by_text(
+                adb,
+                xml_path,
+                "返回标准彩色模式",
+                screen_w,
+                screen_h,
+                max_scrolls=2,
+            )
+    if not return_btn:
+        raise RuntimeError("Could not locate '返回标准彩色模式' button in EinkBookshelfActivity")
+
+    log(f"Tapping '返回标准彩色模式' at ({return_btn['cx']}, {return_btn['cy']}) ...")
+    adb.tap(return_btn["cx"], return_btn["cy"])
+
+    return_resumed = wait_for_resumed_activity(
+        adb,
+        xml_path,
+        MAIN_ACTIVITY_TOKEN,
+        timeout_sec=30.0,
+        desc="MainActivity after returning to standard color mode",
+    )
+    log(f"Returned to MainActivity: {return_resumed}")
+
+    return_ui_state, _ = wait_for_ui_condition(
+        adb,
+        xml_path,
+        classify_standard_return_ui_state,
+        timeout_sec=45.0,
+        desc="Standard color mode UI after returning from local E-Ink",
+        reraise_runtime_error=True,
+        log_fn=log,
+    )
+    if return_ui_state["stage"] == "bypass":
+        bypass_btn = return_ui_state["bypassButton"]
+        log("Dismissing legacy WebView warning via '仍尝试继续打开' ...")
+        adb.tap(bypass_btn["cx"], bypass_btn["cy"])
+
+        def _after_bypass(ns: list[dict]) -> dict | None:
+            st = classify_standard_return_ui_state(ns)
+            return st if (st and st["stage"] != "bypass") else None
+
+        return_ui_state, _ = wait_for_ui_condition(
+            adb,
+            xml_path,
+            _after_bypass,
+            timeout_sec=40.0,
+            desc="Standard color mode UI after legacy WebView bypass",
+            reraise_runtime_error=True,
+            log_fn=log,
+        )
+    log(f"Standard color mode settled in stage='{return_ui_state['stage']}'")
+
+    time.sleep(1.5)
+    return_resumed = wait_for_resumed_activity(
+        adb,
+        xml_path,
+        MAIN_ACTIVITY_TOKEN,
+        timeout_sec=10.0,
+        desc="MainActivity active after standard color mode render",
+    )
+    svc_after_return = wait_for_reader_service_alive(
+        adb,
+        package,
+        timeout_sec=10.0,
+        step_label="standard:local_eink_after_return",
+    )
+    log(
+        f"ReaderService remained alive after return to standard color mode: "
+        f"pid={svc_after_return['servicePid']} foreground={svc_after_return['isForeground']}"
+    )
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:local_eink_returned_color")
+
+    shot4_path = out_dir / "04-standard-return-color.png"
+    log(f"Capturing standard color return screenshot -> {shot4_path}")
+    adb.capture_screenshot(shot4_path)
+    shot4_stats = verify_png_screenshot(shot4_path, "04-standard-return-color")
+    log(
+        f"Standard color return PNG verified: {shot4_stats['width']}x{shot4_stats['height']}, "
+        f"span={shot4_stats['lumaSpan']}, contentSpan={shot4_stats['contentLumaSpan']}"
+    )
+
+    logcat_after = adb.dump_logcat()
+    stage5_delta = extract_logcat_delta(logcat_before, logcat_after)
+    stage5_logcat_stats = audit_stage_logcat_no_403(
+        stage5_delta,
+        package,
+        app_pids=tracked_app_pids,
+        stage_label="standard:local_eink_roundtrip",
+    )
+    log(
+        f"Stage 5 logcat clean ({stage5_logcat_stats['stageLines']} lines, "
+        "0 FATAL EXCEPTION, 0 uncaught exceptions, 0 HTTP 403, 0 guard errors)."
+    )
+
+    return {
+        "settingsEntryPath": settings_entry,
+        "einkActivityObserved": True,
+        "einkResumedActivity": eink_resumed_after_handshake,
+        "einkUiStage": eink_ui_state["stage"],
+        "readerServiceAliveInEink": True,
+        "readerServicePidInEink": svc_in_eink.get("servicePid"),
+        "readerServiceAliveAfterReturn": True,
+        "readerServicePidAfterReturn": svc_after_return.get("servicePid"),
+        "returnedToMainActivity": True,
+        "returnResumedActivity": return_resumed,
+        "returnUiStage": return_ui_state["stage"],
+        "logcatAudit": stage5_logcat_stats,
+        "screenshots": [shot3_stats, shot4_stats],
     }
 
 
@@ -487,7 +1099,7 @@ def run_self_tests() -> int:
     tests_dir = Path(__file__).resolve().parent / "tests"
     suite = unittest.TestSuite()
     loader = unittest.defaultTestLoader
-    for pattern in ("test_logcat_audit.py", "test_png_and_ui.py"):
+    for pattern in ("test_logcat_audit.py", "test_png_and_ui.py", "test_smoke_runner.py"):
         suite.addTests(loader.discover(start_dir=str(tests_dir), pattern=pattern))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
@@ -654,6 +1266,8 @@ def main(argv: list[str] | None = None) -> int:
             "logcat": logcat_stats,
             "durationSeconds": duration,
         }
+        if flow.get("localEinkRoundtrip") is not None:
+            summary["localEinkRoundtrip"] = flow["localEinkRoundtrip"]
         summary_path = out_dir / "smoke-summary.json"
         summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         log(f"ALL SMOKE CHECKS PASSED in {duration}s. Summary: {summary_path}")

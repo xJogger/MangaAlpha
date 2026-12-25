@@ -617,6 +617,85 @@ def verify(context, origin, root, sid, bid, browser_name="chromium"):
     assert fetch_status == 404 and denied_fetch.value.status == 404, (fetch_status, denied_fetch.value.status)
     print("PASS A second account in the same browser could not reuse the first account's fresh cover")
 
+    verify_retired_eink_guide(context, origin)
+
+
+def verify_retired_eink_guide(context, origin):
+    """Verify retired /eink static guidance page (200, 0 JS, 0 errors/CSP violations,
+    retired legacy assets return 404, and return link navigates cleanly back to standard SPA /)."""
+    for retired_asset in ("/eink/assets/eink.js", "/ui/eink-login.js"):
+        asset_resp = context.request.get(retired_asset)
+        assert asset_resp.status == 404, (
+            f"expected retired asset {retired_asset} to return 404, got HTTP {asset_resp.status}"
+        )
+
+    guide_page = context.new_page()
+    page_errors = []
+    console_errors = []
+    guide_page.on("pageerror", lambda err: page_errors.append(str(err)))
+    guide_page.on(
+        "console",
+        lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+    )
+    guide_page.add_init_script(
+        """() => {
+            if (window.__maEinkGuideCspHooked) return;
+            window.__maEinkGuideCspHooked = true;
+            window.__maEinkGuideCspViolations = [];
+            const record = (ev) => {
+                window.__maEinkGuideCspViolations.push({
+                    blockedURI: ev.blockedURI || '',
+                    violatedDirective: ev.violatedDirective || ev.effectiveDirective || '',
+                    sourceFile: ev.sourceFile || '',
+                });
+            };
+            if (typeof document !== 'undefined' && document && document.addEventListener) {
+                document.addEventListener('securitypolicyviolation', record, true);
+            } else {
+                window.addEventListener('securitypolicyviolation', record, true);
+            }
+        }"""
+    )
+    try:
+        resp = guide_page.goto(f"{origin}/eink", wait_until="load")
+        assert resp is not None and resp.status == 200, (
+            f"expected GET /eink to return 200, got {None if resp is None else resp.status}"
+        )
+        script_count = guide_page.locator("script").count()
+        assert script_count == 0, f"retired /eink guide must contain 0 <script> tags, got {script_count}"
+
+        return_link = guide_page.locator('a[href="/?standard=1"], a[href="/"]').first
+        expect(return_link).to_be_visible()
+
+        csp_eink = guide_page.evaluate("() => window.__maEinkGuideCspViolations || []")
+        assert not csp_eink, f"unexpected CSP violations on /eink: {csp_eink}"
+        assert not page_errors, f"unexpected pageerror on /eink: {page_errors}"
+        assert not console_errors, f"unexpected console.error on /eink: {console_errors}"
+
+        return_link.click()
+        expect(guide_page).to_have_url(re.compile(rf"^{re.escape(origin)}/(?:\?.*)?$"))
+        expect(guide_page.locator("#app .topbar, #login-form, #setup-form").first).to_be_visible()
+        guide_page.wait_for_load_state("networkidle")
+        assert urlsplit(guide_page.url).path == "/", (
+            f"expected return link from /eink to land on '/', got {guide_page.url}"
+        )
+
+        csp_home = guide_page.evaluate("() => window.__maEinkGuideCspViolations || []")
+        assert not csp_home, f"unexpected CSP violations after returning to '/': {csp_home}"
+        assert not page_errors, f"unexpected pageerror after returning to '/': {page_errors}"
+        # WebKit logs an error-level notice for the standard SPA's mobile
+        # `interactive-widget=resizes-visual` viewport meta key; `/eink` above stays 0 unfiltered.
+        unexpected_home_console = [
+            msg for msg in console_errors
+            if 'Viewport argument key "interactive-widget" not recognized and ignored' not in msg
+        ]
+        assert not unexpected_home_console, (
+            f"unexpected console.error after returning to '/': {unexpected_home_console}"
+        )
+    finally:
+        guide_page.close()
+    print("PASS Retired /eink static guidance page verified (200, 0 JS, 0 errors, /eink/assets/* 404, return link -> /)")
+
 
 def main():
     parser = argparse.ArgumentParser()

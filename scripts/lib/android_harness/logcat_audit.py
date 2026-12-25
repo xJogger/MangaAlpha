@@ -23,6 +23,26 @@ _THREADTIME_LINE_RE = re.compile(
 _TOMBSTONE_PID_RE = re.compile(r"\bpid\s*:\s*(\d+)\s*,\s*tid\s*:\s*\d+", re.IGNORECASE)
 _EXPLICIT_PID_RE = re.compile(r"\b(?:PID|pid)\s*:\s*(\d+)\b")
 _LIBC_INLINE_PID_RE = re.compile(r",\s*pid\s+(\d+)\b", re.IGNORECASE)
+_HTTP_403_LOG_RE = re.compile(
+    r"(?:\bHTTP(?:/[0-9.]+)?[\s:_-]*403(?!\d)"
+    r"|(?<!\d)403\s+Forbidden\b"
+    r"|\b(?:status|statusCode|code)\s*[:=]\s*403(?!\d)"
+    r"|EinkHttpException[^\r\n]*(?<!\d)403(?!\d))",
+    re.IGNORECASE,
+)
+_GUARD_ERROR_LOG_RE = re.compile(
+    r"(?:\bGUARD_COOKIE\b|EinkHttpException[^\r\n]*(?<!\d)404(?!\d))",
+    re.IGNORECASE,
+)
+_LOCAL_EINK_LOG_MARKERS: tuple[str, ...] = (
+    "127.0.0.1",
+    "fk115_mobile_guard",
+    "einkbookshelf",
+    "originwebrequests",
+    "readerservice",
+    "guard_cookie",
+    "einkhttpexception",
+)
 
 
 def observe_app_pids(
@@ -411,3 +431,136 @@ def analyze_logcat(
     if circuit_breaker_messages:
         stats["circuitBreakerCount"] = 0
     return stats
+
+
+def extract_logcat_delta(before_text: str, after_text: str) -> str:
+    """Return only newly emitted logcat lines between `before_text` and `after_text`."""
+    before_lines = (before_text or "").splitlines()
+    after_lines = (after_text or "").splitlines()
+    if not after_lines:
+        return ""
+    if not before_lines:
+        return "\n".join(after_lines)
+    if len(after_lines) >= len(before_lines) and after_lines[: len(before_lines)] == before_lines:
+        return "\n".join(after_lines[len(before_lines) :])
+
+    # Ring-buffer trim / rotation overlap: search from the end for the longest trailing anchor block.
+    max_anchor = min(20, len(before_lines), len(after_lines))
+    for anchor_len in (max_anchor, min(8, max_anchor), min(3, max_anchor), 1):
+        if anchor_len <= 0:
+            continue
+        anchor = before_lines[-anchor_len:]
+        if anchor_len == 1 and not anchor[0].strip():
+            continue
+        for start in range(len(after_lines) - anchor_len, -1, -1):
+            if after_lines[start : start + anchor_len] == anchor:
+                return "\n".join(after_lines[start + anchor_len :])
+
+    # Complete ring-buffer rotation: fail closed and audit all retained lines.
+    return "\n".join(after_lines)
+
+
+def _is_app_attributed_log_line(
+    line: str,
+    header_pid: int | None,
+    app_pid_set: set[int] | None,
+    app_keywords: tuple[str, ...],
+) -> bool:
+    if app_pid_set is None or not app_pid_set:
+        return True
+    if header_pid is None or header_pid in app_pid_set:
+        return True
+    lower = line.lower()
+    if any(kw in lower for kw in app_keywords):
+        return True
+    return any(marker in lower for marker in _LOCAL_EINK_LOG_MARKERS)
+
+
+def audit_stage_logcat_no_403(
+    logcat_text: str,
+    package: str,
+    app_pids: set[int] | list[int] | None = None,
+    *,
+    stage_label: str = "standard:local_eink_roundtrip",
+) -> dict:
+    """Fail-closed stage logcat audit: zero FATAL/uncaught crashes, zero HTTP 403, zero guard failures."""
+    lines = (logcat_text or "").splitlines()
+    anr_re = re.compile(r"ANR in\s+" + re.escape(package) + r"(?:\b|\s|$)")
+    uncaught_re = re.compile(r"(?:UncaughtException|uncaught\s+exception)", re.IGNORECASE)
+    checks: dict[str, list[str]] = {
+        "fatalExceptions": [],
+        "uncaughtExceptions": [],
+        "unsatisfiedLinkErrors": [],
+        "fatalSignalCount": [],
+        "sigsegvCount": [],
+        "backtraceCount": [],
+        "anrCount": [],
+        "http403Count": [],
+        "guardErrorCount": [],
+    }
+    app_pid_set = {int(p) for p in app_pids if int(p) > 0} if app_pids is not None else None
+    app_keywords = _app_symbol_keywords(package)
+    ignored_external_fatals = 0
+    ignored_external_403 = 0
+
+    for idx, ln in enumerate(lines):
+        if anr_re.search(ln):
+            checks["anrCount"].append(ln)
+
+        crash_cats = []
+        if "FATAL EXCEPTION" in ln:
+            crash_cats.append("fatalExceptions")
+        if uncaught_re.search(ln):
+            crash_cats.append("uncaughtExceptions")
+        if "UnsatisfiedLinkError" in ln:
+            crash_cats.append("unsatisfiedLinkErrors")
+        if "Fatal signal" in ln:
+            crash_cats.append("fatalSignalCount")
+        if "SIGSEGV" in ln:
+            crash_cats.append("sigsegvCount")
+        if "backtrace:" in ln:
+            crash_cats.append("backtraceCount")
+
+        if crash_cats:
+            if app_pid_set is None:
+                for cat in crash_cats:
+                    if cat == "fatalExceptions" and _is_uiautomator_cli_teardown_fatal(lines, idx, package):
+                        ignored_external_fatals += 1
+                    else:
+                        checks[cat].append(ln)
+            else:
+                is_external, _crash_pid = _classify_external_crash(lines, idx, app_pid_set, app_keywords)
+                if is_external:
+                    ignored_external_fatals += 1
+                else:
+                    for cat in crash_cats:
+                        checks[cat].append(ln)
+
+        has_403 = _HTTP_403_LOG_RE.search(ln) is not None
+        has_guard = _GUARD_ERROR_LOG_RE.search(ln) is not None
+        if has_403 or has_guard:
+            header_pid, _tag, _msg = _parse_threadtime_line(ln)
+            if _is_app_attributed_log_line(ln, header_pid, app_pid_set, app_keywords):
+                if has_403:
+                    checks["http403Count"].append(ln)
+                if has_guard:
+                    checks["guardErrorCount"].append(ln)
+            else:
+                ignored_external_403 += 1
+
+    failures = {k: v[:10] for k, v in checks.items() if v}
+    if failures:
+        excerpt = "\n".join(
+            f"  {k} ({len(checks[k])}):\n    " + "\n    ".join(v) for k, v in failures.items()
+        )
+        raise RuntimeError(f"[{stage_label}] Stage logcat audit detected errors:\n{excerpt}")
+
+    return {
+        "stageLines": len(lines),
+        "fatalExceptions": 0,
+        "uncaughtExceptions": 0,
+        "http403Count": 0,
+        "guardErrorCount": 0,
+        "ignoredExternalHttp403": ignored_external_403,
+        "ignoredExternalProcessFatals": ignored_external_fatals,
+    }

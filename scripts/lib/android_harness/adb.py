@@ -273,6 +273,17 @@ class AdbClient:
             raise RuntimeError(f"am start failed for {component}: {out.strip()}")
         return parse_am_start_output(out)
 
+    def start_activity_action(self, action: str, component: str) -> dict:
+        res = self.shell("am", "start", "-W", "-a", action, "-n", component, timeout=30, check=True)
+        out = f"{res.stdout}\n{res.stderr}"
+        if "Error:" in out or "Exception" in out:
+            raise RuntimeError(f"am start -a {action} failed for {component}: {out.strip()}")
+        return parse_am_start_output(out)
+
+    def dumpsys_services(self, package: str) -> str:
+        res = self.shell("dumpsys", "activity", "services", package, timeout=15, check=False)
+        return res.stdout or ""
+
     def tap(self, x: int, y: int) -> None:
         self.shell("input", "tap", str(int(x)), str(int(y)), timeout=15, check=True)
 
