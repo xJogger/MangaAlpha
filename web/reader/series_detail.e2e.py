@@ -428,6 +428,236 @@ def verify_narrow_mobile_dual_theme_layout(page, sid):
     print("PASS 360x800 narrow mobile dual-theme (light/dark) zero-overflow and 5-Tab non-occlusion verified")
 
 
+def _assert_english_layout_and_no_word_breaks(page, label):
+    """Verify zero horizontal overflow, forbid word-break:break-all / overflow-wrap:anywhere,
+    and assert via Range.getClientRects() that no single English word breaks mid-word."""
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    report = page.evaluate(
+        """() => {
+            const innerWidth = window.innerWidth;
+            const docScrollWidth = document.documentElement.scrollWidth;
+            const bodyScrollWidth = document.body ? document.body.scrollWidth : 0;
+            const selector = 'button, a, .tab, .badge, .pill, nav a, nav button, [role="tab"], [role="button"]';
+            const elements = Array.from(document.querySelectorAll(selector));
+            const violations = [];
+            let checkedControls = 0;
+            let checkedWords = 0;
+
+            const isVisibleEl = (el) => {
+                if (!el || !el.isConnected) return false;
+                let cur = el;
+                while (cur && cur.nodeType === 1) {
+                    if (cur.hasAttribute('hidden')) return false;
+                    const cs = getComputedStyle(cur);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+                    if (parseFloat(cs.opacity || '1') <= 0) return false;
+                    cur = cur.parentElement;
+                }
+                const rect = el.getBoundingClientRect();
+                return rect.width >= 2 && rect.height >= 2;
+            };
+
+            const isWordBreakForbidden = (cs, allowAnywhereWrap) => (
+                cs.wordBreak === 'break-all' || (!allowAnywhereWrap && cs.overflowWrap === 'anywhere')
+            );
+
+            for (const el of elements) {
+                if (!isVisibleEl(el)) continue;
+                const fullText = (el.textContent || '').trim();
+                if (!/[A-Za-z]{2,}/.test(fullText)) continue;
+                checkedControls += 1;
+
+                // User-imported media titles (poster cards / library breadcrumb) and connection-table badges
+                // still undergo strict Range.getClientRects() and word-break:break-all checks, while only
+                // exempting their container's overflow-wrap:anywhere for arbitrary long user names.
+                const isUserTitleContainer = (
+                    el.classList.contains('poster-card') ||
+                    el.classList.contains('book-card') ||
+                    (el.tagName === 'A' && !el.className && Boolean(el.closest('div[style*="overflow-wrap"]'))) ||
+                    Boolean(el.closest('.account-connection-badges'))
+                );
+
+                const elStyle = getComputedStyle(el);
+                if (isWordBreakForbidden(elStyle, isUserTitleContainer)) {
+                    violations.push({
+                        kind: 'forbidden-css-wrap',
+                        tag: el.tagName.toLowerCase(),
+                        cls: String(el.className || '').slice(0, 60),
+                        wordBreak: elStyle.wordBreak,
+                        overflowWrap: elStyle.overflowWrap,
+                        text: fullText.slice(0, 80),
+                    });
+                }
+
+                const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                let textNode;
+                while ((textNode = walker.nextNode())) {
+                    const parent = textNode.parentElement;
+                    if (!parent || !isVisibleEl(parent)) continue;
+                    const tagName = parent.tagName ? parent.tagName.toUpperCase() : '';
+                    if (tagName === 'SCRIPT' || tagName === 'STYLE' || tagName === 'SVG') continue;
+                    const raw = textNode.nodeValue || '';
+                    if (!/[A-Za-z]{2,}/.test(raw)) continue;
+                    // Skip raw URLs inside anchor text if any.
+                    if (/https?:\\/\\//i.test(raw)) continue;
+
+                    const parentStyle = getComputedStyle(parent);
+                    const allowChildAnywhere = (
+                        isUserTitleContainer ||
+                        parent.classList.contains('poster-title') ||
+                        parent.classList.contains('poster-sub')
+                    );
+                    if (isWordBreakForbidden(parentStyle, allowChildAnywhere)) {
+                        violations.push({
+                            kind: 'forbidden-css-wrap-child',
+                            tag: parent.tagName.toLowerCase(),
+                            cls: String(parent.className || '').slice(0, 60),
+                            wordBreak: parentStyle.wordBreak,
+                            overflowWrap: parentStyle.overflowWrap,
+                            text: raw.trim().slice(0, 80),
+                        });
+                    }
+
+                    const wordRe = /[A-Za-z]{2,}/g;
+                    let match;
+                    while ((match = wordRe.exec(raw)) !== null) {
+                        const start = match.index;
+                        const end = start + match[0].length;
+                        const prevCh = start > 0 ? raw[start - 1] : '';
+                        const nextCh = end < raw.length ? raw[end] : '';
+                        // Only check standalone or hyphen-free alphabetic words.
+                        if (prevCh === '-' || nextCh === '-') continue;
+                        checkedWords += 1;
+                        const range = document.createRange();
+                        range.setStart(textNode, start);
+                        range.setEnd(textNode, end);
+                        const rects = Array.from(range.getClientRects()).filter(
+                            (r) => r.width >= 0.5 && r.height >= 0.5
+                        );
+                        if (rects.length > 1) {
+                            const tops = rects.map((r) => r.top);
+                            const spread = Math.max(...tops) - Math.min(...tops);
+                            if (spread > 4) {
+                                violations.push({
+                                    kind: 'mid-word-break',
+                                    word: match[0],
+                                    tag: el.tagName.toLowerCase(),
+                                    cls: String(el.className || '').slice(0, 60),
+                                    topSpread: Number(spread.toFixed(1)),
+                                    rectCount: rects.length,
+                                    text: fullText.slice(0, 80),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            return { innerWidth, docScrollWidth, bodyScrollWidth, checkedControls, checkedWords, violations };
+        }"""
+    )
+    assert report["docScrollWidth"] <= report["innerWidth"] + 1, (
+        f"{label}: horizontal overflow docScrollWidth={report['docScrollWidth']} > innerWidth={report['innerWidth']}"
+    )
+    assert report["bodyScrollWidth"] <= report["innerWidth"] + 1, (
+        f"{label}: body overflow bodyScrollWidth={report['bodyScrollWidth']} > innerWidth={report['innerWidth']}"
+    )
+    assert report["checkedWords"] >= 3, f"{label}: expected >= 3 English interactive words checked, got {report}"
+    assert not report["violations"], f"{label}: English typography / mid-word break violations: {report['violations']}"
+
+
+def verify_bilingual_layout_and_no_word_break(page, origin, sid):
+    """Verify deterministic zh-CN default, [data-lang-btn] toggle + persistence, desktop + 360x800
+    dual-theme zero overflow & Range.getClientRects() zero English mid-word breaks, and zh-CN restore."""
+    orig_viewport = page.viewport_size or {"width": 1280, "height": 720}
+    orig_theme_mode = page.evaluate("() => localStorage.getItem('fk115_theme_mode')")
+    try:
+        page.set_viewport_size({"width": 1280, "height": 720})
+        page.goto(f"{origin}/libraries")
+        expect(page.locator("#library-cards a.poster-card").first).to_be_visible()
+        page.wait_for_load_state("networkidle")
+
+        # 1. Deterministic default zh-CN regardless of browser locale.
+        init_lang = page.evaluate("() => document.documentElement.lang")
+        assert init_lang == "zh-CN", f"expected default <html lang='zh-CN'>, got {init_lang!r}"
+
+        # 2. Click [data-lang-btn] to switch to English and verify persistence across reload.
+        lang_btn = page.locator('[data-lang-btn="1"]').first
+        expect(lang_btn).to_be_visible()
+        lang_btn.click()
+        page.wait_for_function("() => document.documentElement.lang === 'en'", timeout=5000)
+        assert page.evaluate("() => localStorage.getItem('fk115_ui_lang')") == "en"
+        expect(page.locator('.topnav a[href="/"]')).to_have_text("Home")
+        expect(page.locator('.topnav a[href="/libraries"]')).to_have_text("Libraries")
+        expect(page.locator('.topnav a[href="/admin"]')).to_have_text("Admin")
+
+        page.reload()
+        expect(page.locator("#library-cards a.poster-card").first).to_be_visible()
+        page.wait_for_load_state("networkidle")
+        assert page.evaluate("() => document.documentElement.lang") == "en"
+        assert page.evaluate("() => localStorage.getItem('fk115_ui_lang')") == "en"
+
+        # 3. Desktop + 360x800 light/dark zero overflow & zero English mid-word break checks.
+        viewports = (("desktop", 1280, 720), ("mobile-360", 360, 800))
+        routes = (
+            ("bookshelf", "/libraries", "#library-cards a.poster-card"),
+            ("series-detail", f"/series/{sid}", "#series-books-body"),
+            ("account", "/account", "#acc-ui-lang-select"),
+        )
+        for vp_label, vw, vh in viewports:
+            page.set_viewport_size({"width": vw, "height": vh})
+            for theme in ("light", "dark"):
+                page.evaluate(
+                    """(mode) => {
+                        localStorage.setItem('fk115_theme_mode', mode);
+                        document.documentElement.setAttribute('data-theme', mode);
+                    }""",
+                    theme,
+                )
+                for route_label, path, wait_sel in routes:
+                    page.goto(f"{origin}{path}")
+                    expect(page.locator(wait_sel).first).to_be_visible()
+                    page.wait_for_load_state("networkidle")
+                    assert page.evaluate("() => document.documentElement.lang") == "en"
+                    if route_label == "account":
+                        assert page.locator("#acc-ui-lang-select").input_value() == "en"
+                    if vp_label == "mobile-360":
+                        tab_texts = [
+                            page.locator("#mobile-tabbar .mobile-tabbar-item").nth(i).inner_text().strip()
+                            for i in range(5)
+                        ]
+                        assert tab_texts == ["Home", "Libraries", "Lists", "History", "Admin"], (
+                            f"unexpected 360px EN 5-Tab labels on {route_label}/{theme}: {tab_texts}"
+                        )
+                    _assert_english_layout_and_no_word_breaks(page, f"SPA {vp_label}/{theme}/{route_label}")
+
+        # 4. Switch back to zh-CN via [data-lang-btn] and verify restore.
+        page.set_viewport_size({"width": 1280, "height": 720})
+        page.goto(f"{origin}/libraries")
+        expect(page.locator('[data-lang-btn="1"]').first).to_be_visible()
+        page.locator('[data-lang-btn="1"]').first.click()
+        page.wait_for_function("() => document.documentElement.lang === 'zh-CN'", timeout=5000)
+        assert page.evaluate("() => localStorage.getItem('fk115_ui_lang')") == "zh-CN"
+        expect(page.locator('.topnav a[href="/"]')).to_have_text("书架")
+    finally:
+        page.set_viewport_size(orig_viewport)
+        page.evaluate(
+            """(mode) => {
+                localStorage.removeItem('fk115_ui_lang');
+                document.documentElement.lang = 'zh-CN';
+                if (mode === null) {
+                    localStorage.removeItem('fk115_theme_mode');
+                } else {
+                    localStorage.setItem('fk115_theme_mode', mode);
+                }
+                const dark = mode === 'dark' || (mode !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+                document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+            }""",
+            orig_theme_mode,
+        )
+    print("PASS Bilingual SPA toggle, persistence, desktop+360x800 dual-theme zero-overflow, and Range.getClientRects() zero mid-word English breaks verified")
+
+
 def verify(context, origin, root, sid, bid, browser_name="chromium"):
     page = context.new_page()
     requests, errors = [], []
@@ -578,6 +808,7 @@ def verify(context, origin, root, sid, bid, browser_name="chromium"):
 
     verify_bookshelf_filters_context_menu_and_modals(context, origin, root, page, sid)
     verify_narrow_mobile_dual_theme_layout(page, sid)
+    verify_bilingual_layout_and_no_word_break(page, origin, sid)
     verify_spa_route_event_listener_zero_slope(context, origin, sid, browser_name=browser_name)
     assert not errors, errors
 

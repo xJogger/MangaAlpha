@@ -9,6 +9,20 @@
 
 // INVARIANT(§3.2, §5.14)
 
+import { rt } from './ReaderHostI18n.ts';
+
+export function translateBridgeMessage(key: string, vars?: Record<string, string | number>): string {
+    if (typeof rt === 'function') {
+        return rt(key, vars);
+    }
+    if (!vars) return key;
+    return key.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, name) =>
+        Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
+            ? String(vars[name])
+            : match,
+    );
+}
+
 export interface KomgaAPIError extends Error {
     code?: string;
     status?: number;
@@ -224,7 +238,7 @@ export class ReaderPageUrlPolicy {
         this.lowBandwidthSaving = true;
         try {
             const id = await this.ctx.ensureUserContext();
-            if (!id || this.ctx.isIdentityMismatch()) throw new Error('请重新打开阅读器后再试');
+            if (!id || this.ctx.isIdentityMismatch()) throw new Error(translateBridgeMessage('请重新打开阅读器后再试'));
             const { preferences } = await komgaFetch<{ preferences: LowBandwidthPreferences }>(
                 '/admin/api/me/preferences',
                 {

@@ -1706,6 +1706,263 @@ def beacon_502_replay_and_cross_device_yield(fixture):
     print("PASS Beacon 502 retains & replays draft, and cross-device newer server progress causes stale draft to yield silently")
 
 
+def _assert_reader_english_typography_and_layout(page, label, scope_selector=None):
+    """Verify zero horizontal overflow, zero word-break:break-all / overflow-wrap:anywhere,
+    and zero mid-word English line breaks via Range.getClientRects() inside the Web Reader."""
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    report = page.evaluate(
+        """(scopeSel) => {
+            const innerWidth = window.innerWidth;
+            const docScrollWidth = document.documentElement.scrollWidth;
+            const scopeRoot = scopeSel ? document.querySelector(scopeSel) : document;
+            const selector = 'button, a, .tab, .badge, .pill, nav a, nav button, [role="tab"], [role="button"], .MuiChip-root, .MuiTab-root';
+            const elements = scopeRoot ? Array.from(scopeRoot.querySelectorAll(selector)) : [];
+            const violations = [];
+            const bareHashes = [];
+            let checkedWords = 0;
+
+            const isVisibleEl = (el) => {
+                if (!el || !el.isConnected) return false;
+                let cur = el;
+                while (cur && cur.nodeType === 1) {
+                    if (cur.hasAttribute('hidden')) return false;
+                    const cs = getComputedStyle(cur);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+                    if (parseFloat(cs.opacity || '1') <= 0) return false;
+                    cur = cur.parentElement;
+                }
+                const rect = el.getBoundingClientRect();
+                return rect.width >= 2 && rect.height >= 2;
+            };
+
+            const isWordBreakForbidden = (cs) => (
+                cs.wordBreak === 'break-all' || cs.overflowWrap === 'anywhere'
+            );
+
+            for (const el of elements) {
+                if (!isVisibleEl(el)) continue;
+                const fullText = (el.textContent || '').trim();
+                // Detect 6-char bare Lingui compile hashes (contains mix of upper+lower/digit/symbol without spaces).
+                if (
+                    /^[A-Za-z0-9+/]{6}$/.test(fullText) &&
+                    /[A-Z]/.test(fullText) &&
+                    /[a-z]/.test(fullText) &&
+                    /[0-9+/]/.test(fullText)
+                ) {
+                    bareHashes.push(fullText);
+                }
+                if (!/[A-Za-z]{2,}/.test(fullText)) continue;
+
+                const elStyle = getComputedStyle(el);
+                if (isWordBreakForbidden(elStyle)) {
+                    violations.push({
+                        kind: 'forbidden-css-wrap',
+                        tag: el.tagName.toLowerCase(),
+                        wordBreak: elStyle.wordBreak,
+                        overflowWrap: elStyle.overflowWrap,
+                        text: fullText.slice(0, 80),
+                    });
+                }
+
+                const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                let textNode;
+                while ((textNode = walker.nextNode())) {
+                    const parent = textNode.parentElement;
+                    if (!parent || !isVisibleEl(parent)) continue;
+                    const tagName = parent.tagName ? parent.tagName.toUpperCase() : '';
+                    if (tagName === 'SCRIPT' || tagName === 'STYLE' || tagName === 'SVG') continue;
+                    const raw = textNode.nodeValue || '';
+                    if (!/[A-Za-z]{2,}/.test(raw)) continue;
+
+                    const parentStyle = getComputedStyle(parent);
+                    if (isWordBreakForbidden(parentStyle)) {
+                        violations.push({
+                            kind: 'forbidden-css-wrap-child',
+                            tag: parent.tagName.toLowerCase(),
+                            wordBreak: parentStyle.wordBreak,
+                            overflowWrap: parentStyle.overflowWrap,
+                            text: raw.trim().slice(0, 80),
+                        });
+                    }
+
+                    const wordRe = /[A-Za-z]{2,}/g;
+                    let match;
+                    while ((match = wordRe.exec(raw)) !== null) {
+                        const start = match.index;
+                        const end = start + match[0].length;
+                        const prevCh = start > 0 ? raw[start - 1] : '';
+                        const nextCh = end < raw.length ? raw[end] : '';
+                        if (prevCh === '-' || nextCh === '-') continue;
+                        checkedWords += 1;
+                        const range = document.createRange();
+                        range.setStart(textNode, start);
+                        range.setEnd(textNode, end);
+                        const rects = Array.from(range.getClientRects()).filter(
+                            (r) => r.width >= 0.5 && r.height >= 0.5
+                        );
+                        if (rects.length > 1) {
+                            const tops = rects.map((r) => r.top);
+                            const spread = Math.max(...tops) - Math.min(...tops);
+                            if (spread > 4) {
+                                violations.push({
+                                    kind: 'mid-word-break',
+                                    word: match[0],
+                                    tag: el.tagName.toLowerCase(),
+                                    topSpread: Number(spread.toFixed(1)),
+                                    rectCount: rects.length,
+                                    text: fullText.slice(0, 80),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            const scopeOverflow =
+                scopeRoot && scopeRoot !== document && scopeRoot.scrollWidth > scopeRoot.clientWidth + 2
+                    ? { scrollWidth: scopeRoot.scrollWidth, clientWidth: scopeRoot.clientWidth }
+                    : null;
+
+            return { innerWidth, docScrollWidth, checkedWords, violations, bareHashes, scopeOverflow };
+        }""",
+        scope_selector,
+    )
+    assert report["docScrollWidth"] <= report["innerWidth"] + 1, (
+        f"{label}: horizontal overflow docScrollWidth={report['docScrollWidth']} > innerWidth={report['innerWidth']}"
+    )
+    assert report["scopeOverflow"] is None, f"{label}: dialog/scope horizontal overflow: {report['scopeOverflow']}"
+    assert not report["bareHashes"], f"{label}: bare 6-char Lingui hash(es) detected: {report['bareHashes']}"
+    assert report["checkedWords"] >= 3, f"{label}: expected >= 3 English words checked, got {report}"
+    assert not report["violations"], f"{label}: English mid-word break / CSS violations: {report['violations']}"
+
+
+def bilingual_reader_english_layout_and_no_word_break(fixture):
+    """Verify Web Reader English catalog loading, RawLocalStorage persistence, full English host
+    settings (Behaviour/General/Filter/Bubble + Global Settings), zero CJK leakage, zero overflow,
+    Range.getClientRects() zero English mid-word breaks, and clean restoration to zh-CN."""
+    book, = fixture.books("Paged")
+    with reader_page(fixture) as page:
+        orig_viewport = page.viewport_size or {"width": 1100, "height": 800}
+        try:
+            # 1. Start on bookshelf, confirm zh-CN default, then switch to 'en'.
+            page.goto(fixture.origin)
+            expect(page.locator('[data-lang-btn="1"]').first).to_be_visible()
+            assert page.evaluate("() => document.documentElement.lang") == "zh-CN"
+            page.locator('[data-lang-btn="1"]').first.click()
+            page.wait_for_function("() => document.documentElement.lang === 'en'", timeout=5000)
+            assert page.evaluate("() => localStorage.getItem('fk115_ui_lang')") == "en"
+
+            # 2. Enter Web Reader and verify en-*.js Lingui catalog loads (NOT zh-Hans-*.js) and
+            # RawLocalStorage preserves fk115_ui_lang === 'en' without deletion.
+            en_catalog_seen = []
+            zh_catalog_seen = []
+
+            def observe_catalog(response):
+                url = urlsplit(response.url)
+                if not url.path.startswith("/reader/assets/"):
+                    return
+                name = Path(url.path).name
+                cl = int(response.headers.get("content-length") or 0)
+                if re.match(r"^en-[^.]+\.js$", name) and (cl == 0 or cl >= 10000):
+                    en_catalog_seen.append((name, cl))
+                elif re.match(r"^zh-Hans-[^.]+\.js$", name):
+                    zh_catalog_seen.append((name, cl))
+
+            page.on("response", observe_catalog)
+            page.goto(fixture.entry("Paged", book) + "?page=1")
+            expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+            assert page.evaluate("() => document.documentElement.lang") == "en"
+            assert page.evaluate("() => localStorage.getItem('fk115_ui_lang')") == "en"
+            assert en_catalog_seen, f"expected en-*.js Lingui catalog chunk to load, saw none"
+            assert not zh_catalog_seen, f"zh-Hans catalog must not load in English mode: {zh_catalog_seen}"
+
+            # 3. Open Reader Settings dialog and audit Behaviour, General, Filter, and Bubble tabs.
+            settings_btn = page.get_by_role("button", name="Settings")
+            ensure_reader_overlay_visible(page, settings_btn, hotkey="m", timeout=10.0)
+            settings_btn.click()
+            dialog = page.locator('[role="dialog"]').first
+            expect(dialog).to_be_visible(timeout=5000)
+            expect(dialog).to_contain_text("Global Reader Settings")
+
+            for tab_name, expected_phrases in (
+                (
+                    "Behaviour",
+                    (
+                        "Low-Bandwidth Mode",
+                        "Show a preview when switching reading modes",
+                        "Show a preview when switching tap zone layouts",
+                        "Works only over HTTPS or when accessing locally.",
+                    ),
+                ),
+                ("General", ("Read in fullscreen", "Show page number")),
+                ("Custom filter", ("Manga Filters & Anti-Moire", "Anti-Moire / Descreen", "Presets", "Pure Anti-Moire")),
+                ("Bubble", ("Magnifier", "Magnifier Mode", "Smart Bubble", "Loupe Magnifier")),
+            ):
+                tab = dialog.get_by_role("tab", name=tab_name, exact=True)
+                expect(tab).to_be_visible(timeout=5000)
+                tab.click()
+                for phrase in expected_phrases:
+                    expect(dialog).to_contain_text(phrase, timeout=5000)
+                if tab_name == "Bubble":
+                    # Also inspect Loupe mode controls and reset back to Off.
+                    dialog.locator('[data-reader-magnifier-setting-mode="loupe"]').click()
+                    expect(dialog).to_contain_text("Default Zoom", timeout=5000)
+                    expect(dialog).to_contain_text("Loupe Size", timeout=5000)
+                    expect(dialog).to_contain_text("Desktop Hold Hotkey", timeout=5000)
+                    dialog.get_by_role("button", name="Reset", exact=True).click()
+                dialog_text = dialog.inner_text()
+                assert not re.search(r"[\u4e00-\u9fff]", dialog_text), (
+                    f"Residual CJK in English reader {tab_name} tab: {dialog_text!r}"
+                )
+                _assert_reader_english_typography_and_layout(
+                    page, f"Reader desktop {tab_name}", scope_selector='[role="dialog"]'
+                )
+
+            # 4. Narrow 360x800 mobile viewport check on Custom filter & Bubble tabs inside the dialog.
+            page.set_viewport_size({"width": 360, "height": 800})
+            for tab_name in ("Custom filter", "Bubble"):
+                tab = dialog.get_by_role("tab", name=tab_name, exact=True)
+                tab.click()
+                _assert_reader_english_typography_and_layout(
+                    page, f"Reader mobile-360 {tab_name}", scope_selector='[role="dialog"]'
+                )
+
+            # 5. Standalone Global Reader Settings page in English on desktop & 360x800.
+            for vp_label, vw, vh in (("desktop", 1100, 800), ("mobile-360", 360, 800)):
+                page.set_viewport_size({"width": vw, "height": vh})
+                page.goto(f"{fixture.origin}/reader/settings/reader")
+                expect(page.get_by_role("heading", name="Global Reader Settings")).to_be_visible(timeout=5000)
+                expect(page.get_by_role("link", name="Back to Bookshelf")).to_be_visible(timeout=5000)
+                main_text = page.locator("main").inner_text()
+                assert not re.search(r"[\u4e00-\u9fff]", main_text), (
+                    f"Residual CJK in English Global Reader Settings ({vp_label}): {main_text!r}"
+                )
+                _assert_reader_english_typography_and_layout(page, f"GlobalReaderSettings {vp_label}")
+
+            # 6. Restore zh-CN and verify reader reloads with <html lang="zh-CN"> and zh-Hans catalog.
+            zh_after_restore = []
+
+            def observe_zh(request):
+                url = urlsplit(request.url)
+                if url.path.startswith("/reader/assets/") and re.match(r"^zh-Hans-[^.]+\.js$", Path(url.path).name):
+                    zh_after_restore.append(Path(url.path).name)
+
+            page.on("request", observe_zh)
+            page.set_viewport_size(orig_viewport)
+            page.evaluate("() => localStorage.setItem('fk115_ui_lang', 'zh-CN')")
+            page.goto(fixture.entry("Paged", book) + "?page=1")
+            expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+            assert page.evaluate("() => document.documentElement.lang") == "zh-CN"
+            assert zh_after_restore, "expected zh-Hans-*.js Lingui catalog after restoring zh-CN"
+        finally:
+            page.set_viewport_size(orig_viewport)
+            try:
+                page.evaluate("() => localStorage.removeItem('fk115_ui_lang')")
+            except PlaywrightError:
+                pass
+    print("PASS Web Reader English catalog, host settings (Behaviour/General/Filter/Bubble/Global), zero CJK leakage, zero overflow, Range.getClientRects() zero mid-word breaks, and zh-CN restore verified")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1770,6 +2027,7 @@ def main():
             bubble_magnifier_baked_levels_invert_override_src(fixture)
             bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch(fixture)
             beacon_502_replay_and_cross_device_yield(fixture)
+            bilingual_reader_english_layout_and_no_word_break(fixture)
             context.close()
             browser.close()
 

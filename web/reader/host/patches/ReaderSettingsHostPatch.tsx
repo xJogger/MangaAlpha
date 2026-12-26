@@ -42,6 +42,7 @@ import {
 import { ReaderFilterQuickControl } from '@/host/ReaderFilterQuickControl.tsx';
 import { ReaderBubbleQuickControl } from '@/host/ReaderBubbleQuickControl.tsx';
 import { ReaderBubbleSettings } from '@/host/ReaderBubbleSettings.tsx';
+import { useReaderHostI18n } from '@/host/useReaderHostI18n.ts';
 
 export const HOST_DEFAULT_READER_SETTINGS_OVERRIDES: Partial<IReaderSettings> = {
     progressBarPosition: ProgressBarPosition.BOTTOM,
@@ -178,15 +179,16 @@ export const OffsetDoubleSpreadsSetting = ({
     onDefault?: ReaderSettingsTypeProps['onDefault'];
 }) => {
     const { t } = useLingui();
+    const { rt } = useReaderHostI18n();
     return (
         <Stack direction="row" sx={{ flexWrap: 'wrap', alignItems: 'center', gap: 1 }}>
             <CheckboxInput
-                primaryText={isDefaultable ? t`Offset double spreads` : '默认调整双页错位'}
+                primaryText={isDefaultable ? t`Offset double spreads` : rt('默认调整双页错位')}
                 secondaryText={
                     isDefaultable
                         ? settings.shouldOffsetDoubleSpreads.isDefault
-                            ? '跟随全局'
-                            : '本漫画单独设置'
+                            ? rt('跟随全局')
+                            : rt('本漫画单独设置')
                         : undefined
                 }
                 checked={settings.shouldOffsetDoubleSpreads.value}
@@ -195,7 +197,7 @@ export const OffsetDoubleSpreadsSetting = ({
             />
             {isDefaultable && !settings.shouldOffsetDoubleSpreads.isDefault && (
                 <Button size="small" onClick={() => onDefault?.('shouldOffsetDoubleSpreads')}>
-                    恢复跟随全局
+                    {rt('恢复跟随全局')}
                 </Button>
             )}
         </Stack>

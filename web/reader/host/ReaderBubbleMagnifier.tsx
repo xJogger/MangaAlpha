@@ -88,6 +88,7 @@ import {
     type BubbleRect,
 } from '@/host/BubbleDetectorTypes.ts';
 import { measureSafeAreaInsets } from '@/host/ReaderImageFilterService.ts';
+import { useReaderHostI18n } from '@/host/useReaderHostI18n.ts';
 
 export interface OpenPopup {
     img: HTMLImageElement;
@@ -788,6 +789,7 @@ export const ReaderBubbleMagnifier = ({
 }: {
     scrollElementRef: React.MutableRefObject<HTMLDivElement | null>;
 }) => {
+    const { rt } = useReaderHostI18n();
     const theme = useTheme();
     const { readerNavBarWidth } = useNavBarContext();
     const bubbleMagnifier = useReaderSettingsStore('bubbleMagnifier');
@@ -2790,7 +2792,7 @@ export const ReaderBubbleMagnifier = ({
                             data-reader-bubble-style="natural_sticker"
                             role="dialog"
                             aria-modal="true"
-                            aria-label="气泡放大"
+                            aria-label={rt('气泡放大')}
                             tabIndex={-1}
                             style={
                                 {
@@ -2861,7 +2863,7 @@ export const ReaderBubbleMagnifier = ({
                                 <canvas
                                     key="natural_sticker"
                                     ref={canvasRef}
-                                    aria-label="放大的气泡"
+                                    aria-label={rt('放大的气泡')}
                                     data-reader-bubble-sticker-canvas="true"
                                     onClick={handleStickerCanvasClick}
                                     onDoubleClick={handleStickerCanvasDoubleClick}
@@ -2900,7 +2902,7 @@ export const ReaderBubbleMagnifier = ({
                                 <Stack direction="row" sx={{ alignItems: 'center', gap: 0.25 }}>
                                     <IconButton
                                         size="small"
-                                        aria-label="上一个气泡"
+                                        aria-label={rt('上一个气泡')}
                                         disabled={popup.localOnly}
                                         onClick={(event) => {
                                             event.stopPropagation();
@@ -2910,11 +2912,11 @@ export const ReaderBubbleMagnifier = ({
                                         <ChevronLeftIcon fontSize="small" />
                                     </IconButton>
                                     <Typography variant="caption" aria-live="polite" sx={{ whiteSpace: 'nowrap' }}>
-                                        {popup.localOnly ? '局部' : `${displayIndex + 1} / ${popup.bubbles.length}`}
+                                        {popup.localOnly ? rt('局部') : `${displayIndex + 1} / ${popup.bubbles.length}`}
                                     </Typography>
                                     <IconButton
                                         size="small"
-                                        aria-label="下一个气泡"
+                                        aria-label={rt('下一个气泡')}
                                         disabled={popup.localOnly}
                                         onClick={(event) => {
                                             event.stopPropagation();
@@ -2926,7 +2928,7 @@ export const ReaderBubbleMagnifier = ({
                                 </Stack>
                                 <IconButton
                                     size="small"
-                                    aria-label="关闭气泡放大"
+                                    aria-label={rt('关闭气泡放大')}
                                     onClick={(event) => {
                                         event.stopPropagation();
                                         close();
@@ -2943,7 +2945,7 @@ export const ReaderBubbleMagnifier = ({
                             data-reader-bubble-style="classic_card"
                             role="dialog"
                             aria-modal="true"
-                            aria-label="气泡放大"
+                            aria-label={rt('气泡放大')}
                             tabIndex={-1}
                             onClick={(event) => event.stopPropagation()}
                             sx={{
@@ -2987,7 +2989,7 @@ export const ReaderBubbleMagnifier = ({
                                 <canvas
                                     key="classic_card"
                                     ref={canvasRef}
-                                    aria-label="放大的气泡"
+                                    aria-label={rt('放大的气泡')}
                                     style={{
                                         display: 'block',
                                         width: '100%',
@@ -3025,7 +3027,7 @@ export const ReaderBubbleMagnifier = ({
                                 <Stack direction="row" sx={{ alignItems: 'center', gap: 0.5 }}>
                                     <IconButton
                                         size="small"
-                                        aria-label="上一个气泡"
+                                        aria-label={rt('上一个气泡')}
                                         disabled={popup.localOnly}
                                         onClick={(event) => {
                                             event.stopPropagation();
@@ -3035,11 +3037,11 @@ export const ReaderBubbleMagnifier = ({
                                         <ChevronLeftIcon />
                                     </IconButton>
                                     <Typography variant="caption" aria-live="polite" sx={{ whiteSpace: 'nowrap' }}>
-                                        {popup.localOnly ? '局部' : `${displayIndex + 1} / ${popup.bubbles.length}`}
+                                        {popup.localOnly ? rt('局部') : `${displayIndex + 1} / ${popup.bubbles.length}`}
                                     </Typography>
                                     <IconButton
                                         size="small"
-                                        aria-label="下一个气泡"
+                                        aria-label={rt('下一个气泡')}
                                         disabled={popup.localOnly}
                                         onClick={(event) => {
                                             event.stopPropagation();
@@ -3051,7 +3053,7 @@ export const ReaderBubbleMagnifier = ({
                                 </Stack>
                                 <IconButton
                                     size="small"
-                                    aria-label="关闭气泡放大"
+                                    aria-label={rt('关闭气泡放大')}
                                     onClick={(event) => {
                                         event.stopPropagation();
                                         close();

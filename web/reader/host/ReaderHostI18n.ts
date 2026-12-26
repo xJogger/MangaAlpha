@@ -134,6 +134,15 @@ export function syncReaderDocumentLang(uiLang?: string): string {
             if (document.documentElement.dataset) {
                 document.documentElement.dataset.readerUiLang = lang;
             }
+            if (typeof document.title === 'string') {
+                const entry = READER_LOCALE_REGISTRY[lang] ?? READER_LOCALE_REGISTRY[DEFAULT_READER_UI_LANG];
+                const isDefaultTitle =
+                    !document.title ||
+                    listReaderLocales().some((item) => item.pageTitle && item.pageTitle === document.title);
+                if (isDefaultTitle && entry?.pageTitle) {
+                    document.title = entry.pageTitle;
+                }
+            }
         }
     } catch {
         // Ignore restricted document environments.

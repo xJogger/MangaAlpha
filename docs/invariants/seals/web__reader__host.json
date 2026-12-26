@@ -4,7 +4,7 @@
     "web/reader/host/MangaFilterSettings.tsx": {
       "file_count": 1,
       "kind": "file",
-      "prod_sha256": "b6a2bee28ee0f3881976e899a742a2d3e0dd8c58e8ccefccdb837fd1bdec9000",
+      "prod_sha256": "8f931eb49d86a50e080f75e6112a4869f95924980c475247fdd4b3f5375b229e",
       "reason": "纯声明式网页端漫画滤镜参数面板 UI，零跨层存储、锁序或网络协议耦合"
     }
   }

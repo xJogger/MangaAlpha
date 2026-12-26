@@ -41,25 +41,34 @@ import {
     type MagnifierMode,
 } from '@/host/BubbleDetectorTypes.ts';
 import { formatFreeLoupeZoom } from '@/host/FreeLoupeGeometry.ts';
+import { useReaderHostI18n } from '@/host/useReaderHostI18n.ts';
 
-const ZOOM_LABELS: Record<BubbleMagnifierZoom, string> = {
-    auto: '自适应',
-    '1.5': '1.5 倍',
-    '2': '2 倍',
-    '2.5': '2.5 倍',
-    '3': '3 倍',
-};
+type HostTranslator = (key: string, vars?: Record<string, string | number>) => string;
 
-const DISPLAY_STYLE_LABELS: Record<BubbleDisplayStyle, string> = {
-    natural_sticker: '原位异形贴纸（推荐）',
-    classic_card: '经典浮窗卡片',
-};
+function getZoomLabels(rt: HostTranslator): Record<BubbleMagnifierZoom, string> {
+    return {
+        auto: rt('自适应'),
+        '1.5': rt('1.5 倍'),
+        '2': rt('2 倍'),
+        '2.5': rt('2.5 倍'),
+        '3': rt('3 倍'),
+    };
+}
 
-const LOUPE_SIZE_LABELS: Record<FreeLoupeSizePreset, string> = {
-    compact: '紧凑',
-    medium: '标准',
-    large: '大窗',
-};
+function getDisplayStyleLabels(rt: HostTranslator): Record<BubbleDisplayStyle, string> {
+    return {
+        natural_sticker: rt('原位异形贴纸（推荐）'),
+        classic_card: rt('经典浮窗卡片'),
+    };
+}
+
+function getLoupeSizeLabels(rt: HostTranslator): Record<FreeLoupeSizePreset, string> {
+    return {
+        compact: rt('紧凑'),
+        medium: rt('标准'),
+        large: rt('大窗'),
+    };
+}
 
 const ToggleRow = ({
     label,
@@ -95,6 +104,10 @@ export const ReaderBubbleSettings = ({
     onDefault,
     isDefaultable,
 }: ReaderSettingsTypeProps) => {
+    const { rt } = useReaderHostI18n();
+    const zoomLabels = getZoomLabels(rt);
+    const displayStyleLabels = getDisplayStyleLabels(rt);
+    const loupeSizeLabels = getLoupeSizeLabels(rt);
     const hardwareSupported = useMemo(() => isBubbleZoomHardwareSupported(), []);
     const current = sanitizeBubbleSettings(settings.bubbleMagnifier.value);
     const activeMode = resolveEffectiveMagnifierMode(current, hardwareSupported);
@@ -162,17 +175,17 @@ export const ReaderBubbleSettings = ({
                 return;
             }
             if (event.ctrlKey || event.metaKey || event.altKey) {
-                setKeyError('请按单个按键，不要搭配 Ctrl / Alt / Meta 组合键');
+                setKeyError(rt('请按单个按键，不要搭配 Ctrl / Alt / Meta 组合键'));
                 return;
             }
             const result = validateFreeLoupeKeyInput(event.code, event.key, conflictingHotkeys);
             if (!result.ok) {
                 setKeyError(
                     result.reason === 'conflict'
-                        ? '该按键已与阅读器快捷键冲突，请更换其他按键'
+                        ? rt('该按键已与阅读器快捷键冲突，请更换其他按键')
                         : result.reason === 'forbidden'
-                          ? '该按键为翻页或系统保留键，请更换其他单键'
-                          : '暂不支持该按键，请选择字母、数字或常用符号键',
+                          ? rt('该按键为翻页或系统保留键，请更换其他单键')
+                          : rt('暂不支持该按键，请选择字母、数字或常用符号键'),
                 );
                 return;
             }
@@ -186,14 +199,14 @@ export const ReaderBubbleSettings = ({
         };
         document.addEventListener('keydown', handleKeyDown, true);
         return () => document.removeEventListener('keydown', handleKeyDown, true);
-    }, [conflictingHotkeys, current, listeningKey, updateSetting]);
+    }, [conflictingHotkeys, current, listeningKey, rt, updateSetting]);
 
     return (
         <Stack sx={{ gap: 2 }}>
             <Box>
-                <Typography variant="subtitle2">放大镜</Typography>
+                <Typography variant="subtitle2">{rt('放大镜')}</Typography>
                 <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                    可选择「智能气泡」自动识别对白框浮起放大，或切换零 AI / 零 WASM 依赖的「局部放大镜」自由查看页面细节。
+                    {rt('可选择「智能气泡」自动识别对白框浮起放大，或切换零 AI / 零 WASM 依赖的「局部放大镜」自由查看页面细节。')}
                 </Typography>
                 {!hardwareSupported && (
                     <Typography
@@ -201,13 +214,15 @@ export const ReaderBubbleSettings = ({
                         data-reader-bubble-unsupported="true"
                         sx={{ display: 'block', mt: 0.75, color: 'warning.main' }}
                     >
-                        {BUBBLE_HARDWARE_UNSUPPORTED_MESSAGE}（智能气泡已灰显，仍可自由切换并使用局部放大镜）
+                        {rt('{message}（智能气泡已灰显，仍可自由切换并使用局部放大镜）', {
+                            message: rt(BUBBLE_HARDWARE_UNSUPPORTED_MESSAGE),
+                        })}
                     </Typography>
                 )}
             </Box>
 
             <Stack sx={{ gap: 0.75 }}>
-                <Typography variant="body2">放大模式</Typography>
+                <Typography variant="body2">{rt('放大模式')}</Typography>
                 <Stack direction="row" data-reader-magnifier-mode-group="true" sx={{ gap: 1, flexWrap: 'wrap' }}>
                     <Button
                         size="small"
@@ -216,7 +231,7 @@ export const ReaderBubbleSettings = ({
                         aria-pressed={activeMode === 'off'}
                         onClick={() => selectMode('off')}
                     >
-                        关闭
+                        {rt('关闭')}
                     </Button>
                     <Button
                         size="small"
@@ -226,7 +241,7 @@ export const ReaderBubbleSettings = ({
                         disabled={!hardwareSupported}
                         onClick={() => selectMode('bubble')}
                     >
-                        智能气泡
+                        {rt('智能气泡')}
                     </Button>
                     <Button
                         size="small"
@@ -235,14 +250,14 @@ export const ReaderBubbleSettings = ({
                         aria-pressed={activeMode === 'loupe'}
                         onClick={() => selectMode('loupe')}
                     >
-                        局部放大镜
+                        {rt('局部放大镜')}
                     </Button>
                 </Stack>
             </Stack>
 
             {activeMode === 'off' && (
                 <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                    已关闭放大功能，不拦截页面点击、右键、长按或快捷键。
+                    {rt('已关闭放大功能，不拦截页面点击、右键、长按或快捷键。')}
                 </Typography>
             )}
 
@@ -259,11 +274,11 @@ export const ReaderBubbleSettings = ({
                             color: 'text.secondary',
                         }}
                     >
-                        PC 端按住 {keyLabel} 键可随时临时启用局部放大镜
+                        {rt('PC 端按住 {keyLabel} 键可随时临时启用局部放大镜', { keyLabel })}
                     </Typography>
 
                     <ToggleRow
-                        label="显示识别轮廓"
+                        label={rt('显示识别轮廓')}
                         checked={hardwareSupported && current.showOutlines}
                         disabled={!hardwareSupported}
                         onChange={(showOutlines) => updateField('showOutlines', showOutlines)}
@@ -272,19 +287,19 @@ export const ReaderBubbleSettings = ({
                     {isFinePointer && (
                         <Stack sx={{ gap: 0.5 }}>
                             <ToggleRow
-                                label="桌面悬停自动放大"
+                                label={rt('桌面悬停自动放大')}
                                 checked={hardwareSupported && current.hoverToZoom}
                                 disabled={!hardwareSupported}
                                 onChange={(hoverToZoom) => updateField('hoverToZoom', hoverToZoom)}
                             />
                             <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                                开启后鼠标悬停气泡 80ms 自动弹出原位贴纸，移出气泡自动收起（默认关闭）。
+                                {rt('开启后鼠标悬停气泡 80ms 自动弹出原位贴纸，移出气泡自动收起（默认关闭）。')}
                             </Typography>
                         </Stack>
                     )}
 
                     <Stack sx={{ gap: 1 }}>
-                        <Typography variant="body2">展示样式</Typography>
+                        <Typography variant="body2">{rt('展示样式')}</Typography>
                         <Select
                             size="small"
                             disabled={!hardwareSupported}
@@ -292,21 +307,21 @@ export const ReaderBubbleSettings = ({
                             onChange={(event) =>
                                 updateField('displayStyle', event.target.value as BubbleDisplayStyle)
                             }
-                            inputProps={{ 'aria-label': '气泡展示样式' }}
+                            inputProps={{ 'aria-label': rt('气泡展示样式') }}
                         >
                             {BUBBLE_DISPLAY_STYLE_VALUES.map((value) => (
                                 <MenuItem key={value} value={value}>
-                                    {DISPLAY_STYLE_LABELS[value]}
+                                    {displayStyleLabels[value]}
                                 </MenuItem>
                             ))}
                         </Select>
                         <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                            原位异形贴纸沿漫画气泡墨线透明抠图浮起，双击贴纸可循环切换倍率；也可切回经典矩形卡片。
+                            {rt('原位异形贴纸沿漫画气泡墨线透明抠图浮起，双击贴纸可循环切换倍率；也可切回经典矩形卡片。')}
                         </Typography>
                     </Stack>
 
                     <Stack sx={{ gap: 1 }}>
-                        <Typography variant="body2">放大倍数</Typography>
+                        <Typography variant="body2">{rt('放大倍数')}</Typography>
                         <Select
                             size="small"
                             disabled={!hardwareSupported}
@@ -314,16 +329,16 @@ export const ReaderBubbleSettings = ({
                             onChange={(event) =>
                                 updateField('zoom', event.target.value as BubbleMagnifierZoom)
                             }
-                            inputProps={{ 'aria-label': '气泡放大倍数' }}
+                            inputProps={{ 'aria-label': rt('气泡放大倍数') }}
                         >
                             {BUBBLE_MAGNIFIER_ZOOM_VALUES.map((value) => (
                                 <MenuItem key={value} value={value}>
-                                    {ZOOM_LABELS[value]}
+                                    {zoomLabels[value]}
                                 </MenuItem>
                             ))}
                         </Select>
                         <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                            自适应会尽量填满可用空间；手动倍数会在不超出屏幕的前提下自动收敛。方向键顺序跟随当前阅读方向。
+                            {rt('自适应会尽量填满可用空间；手动倍数会在不超出屏幕的前提下自动收敛。方向键顺序跟随当前阅读方向。')}
                         </Typography>
                     </Stack>
                 </Stack>
@@ -333,7 +348,7 @@ export const ReaderBubbleSettings = ({
                 <Stack sx={{ gap: 2 }}>
                     <Stack sx={{ gap: 0.5 }}>
                         <Stack direction="row" sx={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                            <Typography variant="body2">默认倍率</Typography>
+                            <Typography variant="body2">{rt('默认倍率')}</Typography>
                             <Typography
                                 variant="caption"
                                 data-reader-loupe-zoom-value="true"
@@ -348,7 +363,7 @@ export const ReaderBubbleSettings = ({
                             max={FREE_LOUPE_ZOOM_MAX}
                             step={0.05}
                             value={current.freeLoupeZoom}
-                            aria-label="局部放大默认倍率"
+                            aria-label={rt('局部放大默认倍率')}
                             onChange={(_event, val) => {
                                 const next = clampFreeLoupeZoom(Array.isArray(val) ? val[0] : val);
                                 updateField('freeLoupeZoom', next, false);
@@ -361,7 +376,7 @@ export const ReaderBubbleSettings = ({
                     </Stack>
 
                     <Stack sx={{ gap: 0.75 }}>
-                        <Typography variant="body2">视窗尺寸</Typography>
+                        <Typography variant="body2">{rt('视窗尺寸')}</Typography>
                         <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap' }}>
                             {FREE_LOUPE_SIZE_VALUES.map((preset) => (
                                 <Button
@@ -372,14 +387,14 @@ export const ReaderBubbleSettings = ({
                                     aria-pressed={current.freeLoupeSize === preset}
                                     onClick={() => updateField('freeLoupeSize', preset, true)}
                                 >
-                                    {LOUPE_SIZE_LABELS[preset]}
+                                    {loupeSizeLabels[preset]}
                                 </Button>
                             ))}
                         </Stack>
                     </Stack>
 
                     <Stack sx={{ gap: 0.75 }}>
-                        <Typography variant="body2">PC 按住快捷键</Typography>
+                        <Typography variant="body2">{rt('PC 按住快捷键')}</Typography>
                         <Stack direction="row" sx={{ gap: 1, alignItems: 'center', flexWrap: 'wrap' }}>
                             <Button
                                 size="small"
@@ -390,7 +405,9 @@ export const ReaderBubbleSettings = ({
                                     setListeningKey((prev) => !prev);
                                 }}
                             >
-                                {listeningKey ? '请按单键（Esc 取消）' : `当前：${keyLabel}（点击修改）`}
+                                {listeningKey
+                                    ? rt('请按单键（Esc 取消）')
+                                    : rt('当前：{keyLabel}（点击修改）', { keyLabel })}
                             </Button>
                             <Button
                                 size="small"
@@ -403,7 +420,7 @@ export const ReaderBubbleSettings = ({
                                     updateField('freeLoupeKey', DEFAULT_FREE_LOUPE_KEY, true);
                                 }}
                             >
-                                重置默认 Z
+                                {rt('重置默认 Z')}
                             </Button>
                         </Stack>
                         {keyError && (
@@ -418,9 +435,11 @@ export const ReaderBubbleSettings = ({
                     </Stack>
 
                     <Typography variant="caption" sx={{ color: 'text.secondary', lineHeight: 1.6 }}>
-                        PC 端：按住 {keyLabel} 键或右键拖动即可跟手放大，滚轮实时调节 1.5x~4.0x 倍率；Shift + 右键保留浏览器原生菜单。
+                        {rt('PC 端：按住 {keyLabel} 键或右键拖动即可跟手放大，滚轮实时调节 1.5x~4.0x 倍率；Shift + 右键保留浏览器原生菜单。', {
+                            keyLabel,
+                        })}
                         <br />
-                        手机端：单指长按漫画页面约 350ms 后拖动即可放大（自动上移避开手指），双指触屏立即取消并让位双指缩放。
+                        {rt('手机端：单指长按漫画页面约 350ms 后拖动即可放大（自动上移避开手指），双指触屏立即取消并让位双指缩放。')}
                     </Typography>
                 </Stack>
             )}
@@ -434,7 +453,7 @@ export const ReaderBubbleSettings = ({
                         disabled={settings.bubbleMagnifier.isDefault}
                         onClick={() => onDefault('bubbleMagnifier')}
                     >
-                        恢复跟随全局
+                        {rt('恢复跟随全局')}
                     </Button>
                 )}
                 {isDefaultable && (
@@ -445,7 +464,7 @@ export const ReaderBubbleSettings = ({
                             updateSetting('bubbleMagnifier', withMagnifierMode(current, activeMode), true, true)
                         }
                     >
-                        设为全局默认
+                        {rt('设为全局默认')}
                     </Button>
                 )}
                 <Button
@@ -457,7 +476,7 @@ export const ReaderBubbleSettings = ({
                         update(DEFAULT_BUBBLE_SETTINGS);
                     }}
                 >
-                    重置
+                    {rt('重置')}
                 </Button>
             </Stack>
         </Stack>

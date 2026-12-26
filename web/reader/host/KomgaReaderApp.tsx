@@ -38,6 +38,12 @@ import { ReactRouter } from '@/lib/react-router/ReactRouter.ts';
 import { requestManager } from '@/lib/requests/RequestManager.ts';
 import { useNavBarContext } from '@/features/navigation-bar/NavbarContext.tsx';
 import { KomgaHostBridge, type ArchivePasswordPromptRequest } from '@/host/KomgaHostBridge.ts';
+import { useReaderHostI18n } from '@/host/useReaderHostI18n.ts';
+
+const RtText = ({ children }: { children: string }) => {
+    const { rt } = useReaderHostI18n();
+    return <>{rt(children)}</>;
+};
 
 const blackLoadingFallback = {
     fallback: (
@@ -148,6 +154,7 @@ const ReaderOverlayHost = () => {
 };
 
 const GlobalReaderSettingsPage = () => {
+    const { rt } = useReaderHostI18n();
     const { state } = useLocation();
     const navigate = useNavigate();
     const [searchParams] = useSearchParams();
@@ -163,7 +170,7 @@ const GlobalReaderSettingsPage = () => {
                         <Stack component="header" direction="row" sx={{ flexWrap: 'wrap', gap: 1, alignItems: 'center', px: 1, py: 0.5 }}>
                             {fromReader ? (
                                 <Button color="inherit" startIcon={<ArrowBackIcon />} onClick={() => navigate(-1)}>
-                                    返回阅读
+                                    {rt('返回阅读')}
                                 </Button>
                             ) : (
                                 <Button color="inherit" href={fromAccount ? '/account' : '/'} startIcon={<ArrowBackIcon />} onClick={(e) => {
@@ -171,11 +178,11 @@ const GlobalReaderSettingsPage = () => {
                                     e.preventDefault();
                                     KomgaHostBridge.exitFromStandaloneSettings(fromAccount ? '/account' : '/');
                                 }}>
-                                    {fromAccount ? '返回账号设置' : '返回书架'}
+                                    <RtText>{fromAccount ? '返回账号设置' : '返回书架'}</RtText>
                                 </Button>
                             )}
                             <Typography component="h1" variant="h6">
-                                全局阅读器设置
+                                {rt('全局阅读器设置')}
                             </Typography>
                         </Stack>
                     }
@@ -190,6 +197,7 @@ const GlobalReaderSettingsPage = () => {
 // Primary W1 reader route gate: mounts <Reader /> directly under /series/:seriesId/book/:bookId
 // without redirecting through transient numeric /manga/:id/chapter/:order paths.
 const KomgaSeriesBookReader: React.FC = () => {
+    const { rt } = useReaderHostI18n();
     const { seriesId = '', bookId = '' } = useParams<{ seriesId: string; bookId: string }>();
     const [searchParams] = useSearchParams();
     const location = useLocation();
@@ -272,12 +280,12 @@ const KomgaSeriesBookReader: React.FC = () => {
                     p: 3,
                 }}
             >
-                <Typography variant="h6">无法打开阅读器</Typography>
+                <Typography variant="h6">{rt('无法打开阅读器')}</Typography>
                 <Typography variant="body2" sx={{ color: 'rgba(255,255,255,0.7)' }}>
-                    {errText}
+                    {rt(errText)}
                 </Typography>
                 <Button variant="contained" onClick={() => void KomgaHostBridge.exitToPrevious(seriesId || undefined)}>
-                    返回书架
+                    {rt('返回书架')}
                 </Button>
             </Stack>
         );
@@ -298,6 +306,7 @@ const KomgaSeriesBookReader: React.FC = () => {
 // transparently replace to canonical /series/.../book/... when present in current tab memory,
 // otherwise show a clear Chinese prompt instead of blanking or opening the wrong manga.
 const LegacyMangaChapterRedirect: React.FC = () => {
+    const { rt } = useReaderHostI18n();
     const { mangaId = '', chapterSourceOrder = '' } = useParams<{ mangaId: string; chapterSourceOrder: string }>();
     const location = useLocation();
     const navigate = useNavigate();
@@ -344,12 +353,12 @@ const LegacyMangaChapterRedirect: React.FC = () => {
                 textAlign: 'center',
             }}
         >
-            <Typography variant="h6">旧版阅读链接已失效</Typography>
+            <Typography variant="h6">{rt('旧版阅读链接已失效')}</Typography>
             <Typography variant="body2" sx={{ color: 'rgba(255,255,255,0.72)', maxWidth: 420, lineHeight: 1.6 }}>
-                该地址使用旧版临时编号，刷新或在新标签页中直接打开无法定位对应漫画卷。请返回书架重新进入。
+                {rt('该地址使用旧版临时编号，刷新或在新标签页中直接打开无法定位对应漫画卷。请返回书架重新进入。')}
             </Typography>
             <Button variant="contained" onClick={() => void KomgaHostBridge.exitToPrevious()}>
-                返回书架
+                {rt('返回书架')}
             </Button>
         </Stack>
     );
@@ -373,6 +382,7 @@ const ExitToHome: React.FC = () => {
 };
 
 const ArchivePasswordPromptHost: React.FC = () => {
+    const { rt } = useReaderHostI18n();
     const [req, setReq] = useState<ArchivePasswordPromptRequest | null>(null);
     const [password, setPassword] = useState('');
     const [showPassword, setShowPassword] = useState(false);
@@ -388,7 +398,7 @@ const ArchivePasswordPromptHost: React.FC = () => {
                     setPassword('');
                     setShowPassword(false);
                     setSubmitting(false);
-                    setErrorText(promptReq.invalid ? '之前保存的密码未能解压此文件，请重新输入密码。' : '');
+                    setErrorText(promptReq.invalid ? rt('之前保存的密码未能解压此文件，请重新输入密码。') : '');
                     setReq(promptReq);
                 }),
         );
@@ -411,7 +421,7 @@ const ArchivePasswordPromptHost: React.FC = () => {
         e.preventDefault();
         if (!req || submitting) return;
         if (!password) {
-            setErrorText('请输入解压密码');
+            setErrorText(rt('请输入解压密码'));
             return;
         }
         setSubmitting(true);
@@ -423,7 +433,7 @@ const ArchivePasswordPromptHost: React.FC = () => {
             setReq(null);
             resolve?.(true);
         } catch (err) {
-            setErrorText(err instanceof Error ? err.message : '解压密码验证失败，请重试');
+            setErrorText(err instanceof Error ? rt(err.message) : rt('解压密码验证失败，请重试'));
         } finally {
             setSubmitting(false);
         }
@@ -448,11 +458,11 @@ const ArchivePasswordPromptHost: React.FC = () => {
         >
             <form onSubmit={handleSubmit}>
                 <DialogTitle sx={{ pb: 1, fontSize: '1.05rem', fontWeight: 600 }}>
-                    压缩包已加密，请输入解压密码
+                    {rt('压缩包已加密，请输入解压密码')}
                 </DialogTitle>
                 <DialogContent sx={{ pt: '6px !important' }}>
                     {req && (
-                        <Typography variant="body2" sx={{ color: 'rgba(226,232,240,0.8)', mb: 1.5, wordBreak: 'break-all' }}>
+                        <Typography variant="body2" sx={{ color: 'rgba(226,232,240,0.8)', mb: 1.5, overflowWrap: 'break-word' }}>
                             {req.seriesTitle ? `${req.seriesTitle} · ` : ''}
                             {req.bookName}
                         </Typography>
@@ -462,13 +472,17 @@ const ArchivePasswordPromptHost: React.FC = () => {
                         fullWidth
                         size="small"
                         type={showPassword ? 'text' : 'password'}
-                        label="解压密码"
-                        placeholder="输入此压缩包的解压密码"
+                        label={rt('解压密码')}
+                        placeholder={rt('输入此压缩包的解压密码')}
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         disabled={submitting}
                         error={Boolean(errorText)}
-                        helperText={errorText || '验证通过后将自动记住并与该漫画绑定，同文件夹其它加密文件会自动尝试复用。'}
+                        helperText={
+                            errorText
+                                ? rt(errorText)
+                                : rt('验证通过后将自动记住并与该漫画绑定，同文件夹其它加密文件会自动尝试复用。')
+                        }
                         slotProps={{
                             input: {
                                 endAdornment: (
@@ -476,7 +490,7 @@ const ArchivePasswordPromptHost: React.FC = () => {
                                         <IconButton
                                             size="small"
                                             edge="end"
-                                            aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                                            aria-label={showPassword ? rt('隐藏密码') : rt('显示密码')}
                                             onClick={() => setShowPassword((v) => !v)}
                                             sx={{ color: 'rgba(226,232,240,0.75)' }}
                                         >
@@ -490,10 +504,10 @@ const ArchivePasswordPromptHost: React.FC = () => {
                 </DialogContent>
                 <DialogActions sx={{ px: 3, pb: 2 }}>
                     <Button onClick={handleCancel} disabled={submitting} color="inherit">
-                        返回书架
+                        {rt('返回书架')}
                     </Button>
                     <Button type="submit" variant="contained" disabled={submitting}>
-                        {submitting ? '正在验证…' : '解锁并记住'}
+                        {submitting ? rt('正在验证…') : rt('解锁并记住')}
                     </Button>
                 </DialogActions>
             </form>

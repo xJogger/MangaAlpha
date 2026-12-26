@@ -15,6 +15,7 @@ import {
     sanitizeMangaFilter,
     type ReaderMangaFilter,
 } from '@/host/ReaderFilterTypes.ts';
+import { useReaderHostI18n } from '@/host/useReaderHostI18n.ts';
 
 export interface ReaderFilterQuickControlProps {
     customFilter: ReaderCustomFilter;
@@ -22,19 +23,22 @@ export interface ReaderFilterQuickControlProps {
     openFilters: () => void;
 }
 
-function summarize(mangaFilter: ReaderMangaFilter): string {
+function summarize(
+    mangaFilter: ReaderMangaFilter,
+    rt: (key: string, vars?: Record<string, string | number>) => string,
+): string {
     const parts: string[] = [];
     if (mangaFilter.antiMoire.enabled) {
-        parts.push(`去网 ${mangaFilter.antiMoire.descreen}%`);
+        parts.push(rt('去网 {amount}%', { amount: mangaFilter.antiMoire.descreen }));
         if (mangaFilter.antiMoire.sharpenEnabled && mangaFilter.antiMoire.sharpenAmount > 0) {
-            parts.push(`锐化 ${mangaFilter.antiMoire.sharpenAmount}%`);
+            parts.push(rt('锐化 {amount}%', { amount: mangaFilter.antiMoire.sharpenAmount }));
         }
     }
-    if (mangaFilter.level.enabled) parts.push('色阶');
-    if (mangaFilter.monochrome.enabled) parts.push('单色');
-    if (mangaFilter.colorTone.enabled) parts.push('色彩基调');
-    if (mangaFilter.hsv.enabled || mangaFilter.colorSelect.enabled) parts.push('色彩调整');
-    return parts.length > 0 ? parts.join(' · ') : '原图';
+    if (mangaFilter.level.enabled) parts.push(rt('色阶'));
+    if (mangaFilter.monochrome.enabled) parts.push(rt('单色'));
+    if (mangaFilter.colorTone.enabled) parts.push(rt('色彩基调'));
+    if (mangaFilter.hsv.enabled || mangaFilter.colorSelect.enabled) parts.push(rt('色彩调整'));
+    return parts.length > 0 ? parts.join(' · ') : rt('原图');
 }
 
 export const ReaderFilterQuickControl = ({
@@ -42,8 +46,10 @@ export const ReaderFilterQuickControl = ({
     update,
     openFilters,
 }: ReaderFilterQuickControlProps) => {
+    const { rt } = useReaderHostI18n();
     const mangaFilter = sanitizeMangaFilter(customFilter.mangaFilter);
     const antiMoireEnabled = mangaFilter.antiMoire.enabled;
+    const summaryText = summarize(mangaFilter, rt);
 
     const toggleAntiMoire = () => {
         const next = sanitizeMangaFilter({
@@ -58,10 +64,10 @@ export const ReaderFilterQuickControl = ({
             <Typography
                 variant="caption"
                 noWrap
-                title={summarize(mangaFilter)}
+                title={summaryText}
                 sx={{ color: 'text.secondary', maxWidth: '100%' }}
             >
-                {summarize(mangaFilter)}
+                {summaryText}
             </Typography>
             <Stack direction="row" sx={{ gap: 0.5, flexWrap: 'wrap' }}>
                 <Button
@@ -70,10 +76,10 @@ export const ReaderFilterQuickControl = ({
                     aria-pressed={antiMoireEnabled}
                     onClick={toggleAntiMoire}
                 >
-                    {antiMoireEnabled ? '抗撞网已开启' : '一键抗撞网清晰'}
+                    {antiMoireEnabled ? rt('抗撞网已开启') : rt('一键抗撞网清晰')}
                 </Button>
                 <Button size="small" variant="text" onClick={openFilters}>
-                    调色与抗撞网
+                    {rt('调色与抗撞网')}
                 </Button>
             </Stack>
         </Box>

@@ -21,6 +21,7 @@ import {
     type MagnifierMode,
 } from '@/host/BubbleDetectorTypes.ts';
 import { formatFreeLoupeZoom } from '@/host/FreeLoupeGeometry.ts';
+import { useReaderHostI18n } from '@/host/useReaderHostI18n.ts';
 
 export interface ReaderBubbleQuickControlProps {
     bubbleMagnifier: BubbleMagnifierSettings;
@@ -28,11 +29,17 @@ export interface ReaderBubbleQuickControlProps {
     openSettings: () => void;
 }
 
-function summarize(settings: BubbleMagnifierSettings, hardwareSupported: boolean): string {
+function summarize(
+    settings: BubbleMagnifierSettings,
+    hardwareSupported: boolean,
+    rt: (key: string, vars?: Record<string, string | number>) => string,
+): string {
     const mode = resolveEffectiveMagnifierMode(settings, hardwareSupported);
-    if (mode === 'off') return '关闭';
-    if (mode === 'loupe') return `局部放大镜 · ${formatFreeLoupeZoom(settings.freeLoupeZoom)}`;
-    return settings.zoom === 'auto' ? '智能气泡 · 自动' : `智能气泡 · ${settings.zoom}x`;
+    if (mode === 'off') return rt('关闭');
+    if (mode === 'loupe') return rt('局部放大镜 · {zoom}', { zoom: formatFreeLoupeZoom(settings.freeLoupeZoom) });
+    return settings.zoom === 'auto'
+        ? rt('智能气泡 · 自动')
+        : rt('智能气泡 · {zoom}x', { zoom: settings.zoom });
 }
 
 /**
@@ -40,13 +47,14 @@ function summarize(settings: BubbleMagnifierSettings, hardwareSupported: boolean
  * hardware-supported (WASM SIMD) and active.
  */
 const SmartBubbleQuickHint = ({ active, keyLabel }: { active: boolean; keyLabel: string }) => {
+    const { rt } = useReaderHostI18n();
     if (!isBubbleZoomHardwareSupported()) {
         return null;
     }
     if (!active) return null;
     return (
         <Typography variant="caption" sx={{ color: 'text.secondary', fontSize: '0.7rem', lineHeight: 1.35 }}>
-            PC 端按住 {keyLabel} 键可临时启用局部放大镜
+            {rt('PC 端按住 {keyLabel} 键可临时启用局部放大镜', { keyLabel })}
         </Typography>
     );
 };
@@ -56,6 +64,7 @@ export const ReaderBubbleQuickControl = ({
     update,
     openSettings,
 }: ReaderBubbleQuickControlProps) => {
+    const { rt } = useReaderHostI18n();
     const hardwareSupported = isBubbleZoomHardwareSupported();
     const settings = sanitizeBubbleSettings(bubbleMagnifier);
     const activeMode = resolveEffectiveMagnifierMode(settings, hardwareSupported);
@@ -75,7 +84,7 @@ export const ReaderBubbleQuickControl = ({
             disabled={!hardwareSupported}
             onClick={() => selectMode('bubble')}
         >
-            智能气泡
+            {rt('智能气泡')}
         </Button>
     );
 
@@ -85,7 +94,7 @@ export const ReaderBubbleQuickControl = ({
             sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, minWidth: 0, maxWidth: '100%' }}
         >
             <Typography variant="caption" noWrap sx={{ color: 'text.secondary', maxWidth: '100%' }}>
-                放大镜 · {summarize(settings, hardwareSupported)}
+                {rt('放大镜 · {summary}', { summary: summarize(settings, hardwareSupported, rt) })}
             </Typography>
             <Stack direction="row" sx={{ gap: 0.5, flexWrap: 'wrap' }}>
                 <Button
@@ -95,12 +104,12 @@ export const ReaderBubbleQuickControl = ({
                     aria-pressed={activeMode === 'off'}
                     onClick={() => selectMode('off')}
                 >
-                    关闭
+                    {rt('关闭')}
                 </Button>
                 {hardwareSupported ? (
                     bubbleButton
                 ) : (
-                    <Tooltip title="智能气泡需要浏览器支持 WASM SIMD">
+                    <Tooltip title={rt('智能气泡需要浏览器支持 WASM SIMD')}>
                         <span>{bubbleButton}</span>
                     </Tooltip>
                 )}
@@ -111,10 +120,10 @@ export const ReaderBubbleQuickControl = ({
                     aria-pressed={activeMode === 'loupe'}
                     onClick={() => selectMode('loupe')}
                 >
-                    局部放大镜
+                    {rt('局部放大镜')}
                 </Button>
                 <Button size="small" variant="text" onClick={openSettings}>
-                    更多
+                    {rt('更多')}
                 </Button>
             </Stack>
             {!hardwareSupported && (
@@ -123,7 +132,7 @@ export const ReaderBubbleQuickControl = ({
                     data-reader-bubble-unsupported-quick="true"
                     sx={{ color: 'warning.main', fontSize: '0.7rem', lineHeight: 1.35 }}
                 >
-                    智能气泡需要浏览器支持 WASM SIMD，可直接使用局部放大镜
+                    {rt('智能气泡需要浏览器支持 WASM SIMD，可直接使用局部放大镜')}
                 </Typography>
             )}
             <SmartBubbleQuickHint active={activeMode === 'bubble'} keyLabel={keyLabel} />

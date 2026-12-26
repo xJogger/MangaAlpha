@@ -10,8 +10,10 @@ import Alert from '@mui/material/Alert';
 import { useState, useSyncExternalStore } from 'react';
 import { CheckboxInput } from '@/base/components/inputs/CheckboxInput.tsx';
 import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';
+import { useReaderHostI18n } from '@/host/useReaderHostI18n.ts';
 
 export const LowBandwidthSetting = () => {
+    const { rt } = useReaderHostI18n();
     const preference = useSyncExternalStore(
         KomgaHostBridge.subscribeLowBandwidth,
         KomgaHostBridge.getLowBandwidthPreferences,
@@ -25,18 +27,18 @@ export const LowBandwidthSetting = () => {
     const locked = preference?.lowBandwidthPolicy === 'force_on';
     const checked = Boolean(preference?.lowBandwidthEffective || temporaryEnabled);
     const secondaryText = locked
-        ? '管理员已全服强制开启省流模式'
+        ? rt('管理员已全服强制开启省流模式')
         : !preference?.lowBandwidthEffective && temporaryEnabled
-            ? '当前卷已临时开启省流模式，取消勾选将关闭并恢复原图。'
-            : '页面最大宽度 1280px，JPEG 75%。';
+            ? rt('当前卷已临时开启省流模式，取消勾选将关闭并恢复原图。')
+            : rt('页面最大宽度 1280px，JPEG 75%。');
 
-    const save = async (checked: boolean) => {
+    const save = async (nextValue: boolean) => {
         setSaving(true);
         setError('');
         try {
-            await KomgaHostBridge.saveLowBandwidth(checked);
+            await KomgaHostBridge.saveLowBandwidth(nextValue);
         } catch (err) {
-            setError(err instanceof Error ? err.message : '保存省流模式失败');
+            setError(err instanceof Error ? rt(err.message) : rt('保存省流模式失败'));
         } finally {
             setSaving(false);
         }
@@ -45,13 +47,13 @@ export const LowBandwidthSetting = () => {
     return (
         <>
             <CheckboxInput
-                primaryText="省流模式"
+                primaryText={rt('省流模式')}
                 secondaryText={secondaryText}
                 checked={checked}
                 disabled={locked || saving || !preference}
                 onChange={(_, nextChecked) => { void save(nextChecked); }}
             />
-            {error && <Alert severity="error">{error}</Alert>}
+            {error && <Alert severity="error">{rt(error)}</Alert>}
         </>
     );
 };

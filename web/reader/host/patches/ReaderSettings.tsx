@@ -19,6 +19,7 @@ import { useDisableAllHotkeysWhileMounted } from '@/features/hotkeys/Hotkeys.uti
 import { applyStyles } from '@/base/utils/ApplyStyles.ts';
 import { useReaderSettingsStore } from '@/features/reader/stores/ReaderStore.ts';
 import { openGlobalSettingsFromReader } from '@/host/patches/ReaderRoutingAndThemePatch.ts';
+import { useReaderHostI18n } from '@/host/useReaderHostI18n.ts';
 
 export const ReaderSettings = ({
     isOpen,
@@ -29,6 +30,7 @@ export const ReaderSettings = ({
     close: () => void;
     initialTab?: number;
 }) => {
+    const { rt } = useReaderHostI18n();
     const settings = useReaderSettingsStore((state) => state);
     const { pathname } = useLocation();
     const navigate = useNavigate();
@@ -69,7 +71,7 @@ export const ReaderSettings = ({
             </DialogContent>
             <DialogActions sx={{ borderTop: 1, borderColor: 'divider', px: 2 }}>
                 <Button variant="outlined" onClick={() => openGlobalSettingsFromReader(pathname, close, navigate)}>
-                    全局阅读器设置
+                    {rt('全局阅读器设置')}
                 </Button>
             </DialogActions>
         </Dialog>

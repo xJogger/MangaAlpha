@@ -36,7 +36,7 @@ HOST_MODULES: tuple[str, ...] = (
     "NaturalBubbleStickerEngine.ts", "BubbleDetectorWorker.ts", "BubbleDetectionService.ts",
     "BubbleGeometry.ts", "FreeLoupeGeometry.ts", "BubbleInteraction.ts",
     "ReaderBubbleMagnifier.tsx", "ReaderFreeLoupe.tsx", "ReaderBubbleSettings.tsx",
-    "ReaderBubbleQuickControl.tsx", "ReaderHostI18n.ts", "ReaderHostI18nEn.ts",
+    "ReaderBubbleQuickControl.tsx", "ReaderHostI18n.ts", "ReaderHostI18nEn.ts", "useReaderHostI18n.ts",
 )
 
 
@@ -403,15 +403,15 @@ def patch_metadata_and_catalogs(session: PatchSession, host_src_dir: Path) -> No
         s = zh_text.index(f'msgid "{old}"\n')
         zh_text = zh_text[:s] + f'msgid "{new}"\nmsgstr "{tr}"' + zh_text[zh_text.index("\n\n", s):]
         session.anchors_checked += 1
-    session.write(zh_rel, zh_text + '\nmsgid "Works only over HTTPS or when accessing locally."\nmsgstr "仅在 HTTPS 或本地访问环境下生效"\n\nmsgid "Read in fullscreen"\nmsgstr "全屏阅读"\n')
-    bubble_tr = {"zh-Hans": (("Bubble", "气泡"), ("Magnify bubble", "气泡放大")), "zh-Hant": (("Bubble", "氣泡"), ("Magnify bubble", "氣泡放大"))}
+    session.write(zh_rel, zh_text)
+    custom_tr = {"zh-Hans": (("Bubble", "气泡"), ("Magnify bubble", "气泡放大"), ("Works only over HTTPS or when accessing locally.", "仅在 HTTPS 或本地访问环境下生效"), ("Read in fullscreen", "全屏阅读")), "zh-Hant": (("Bubble", "氣泡"), ("Magnify bubble", "氣泡放大"), ("Works only over HTTPS or when accessing locally.", "僅在 HTTPS 或本地存取環境下生效"), ("Read in fullscreen", "全螢幕閱讀"))}
     catalogs = session.list_po_files()
     if not catalogs:
         raise SystemExit("no .po catalogs found under src/i18n/locales")
     for rel in catalogs:
-        text, translations = session.read(rel), dict(bubble_tr.get(Path(rel).stem, ()))
+        text, translations = session.read(rel), dict(custom_tr.get(Path(rel).stem, ()))
         text = text if not text or text.endswith("\n") else text + "\n"
-        for msgid in ("Bubble", "Magnify bubble"):
+        for msgid in ("Bubble", "Magnify bubble", "Crop borders", "Show a preview when switching reading modes", "Show a preview when switching tap zone layouts", "Works only over HTTPS or when accessing locally.", "Read in fullscreen"):
             if f'msgid "{msgid}"' not in text:
                 text += f'\nmsgid "{msgid}"\nmsgstr "{translations.get(msgid, msgid)}"\n'
         session.write(rel, text)

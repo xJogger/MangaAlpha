@@ -24,6 +24,9 @@ import {
     useReaderPagesStore,
     useReaderSettingsStore,
 } from '@/features/reader/stores/ReaderStore.ts';
+import { useReaderHostI18n } from '@/host/useReaderHostI18n.ts';
+
+type HostTranslator = (key: string, vars?: Record<string, string | number>) => string;
 
 export interface BookLoadProgress {
     active: boolean;
@@ -71,6 +74,7 @@ export function useReaderPageURL(src: string): string {
 const SlowLoadPrompt: React.FC<{ bookId?: string; page?: number; elapsed: number; observedBytes: number }> = ({
     bookId, page = 0, elapsed, observedBytes,
 }) => {
+    const { rt } = useReaderHostI18n();
     const allowed = useSyncExternalStore(
         KomgaHostBridge.subscribeLowBandwidth,
         () => Boolean(bookId && KomgaHostBridge.allowLowBandwidthPrompt(bookId)),
@@ -84,13 +88,13 @@ const SlowLoadPrompt: React.FC<{ bookId?: string; page?: number; elapsed: number
                 event.stopPropagation();
                 KomgaHostBridge.setLowBandwidthSession(bookId, true);
             }}>
-                页面较大，本次临时开启省流模式
+                {rt('页面较大，本次临时开启省流模式')}
             </Button>
             <Button size="small" color="inherit" onClick={(event) => {
                 event.stopPropagation();
                 KomgaHostBridge.setLowBandwidthSession(bookId, false);
             }}>
-                忽略
+                {rt('忽略')}
             </Button>
         </Stack>
     );
@@ -105,31 +109,37 @@ function formatBytes(bytes?: number): string {
     return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
-function providerLabel(provider?: string): string {
+function providerLabel(provider: string | undefined, rt: HostTranslator): string {
     switch (provider) {
         case '115':
-            return '115 网盘串流';
+            return rt('115 网盘串流');
         case 'webdav':
-            return 'WebDAV 串流';
+            return rt('WebDAV 串流');
+        case 'gdrive':
+            return rt('Google Drive 串流');
+        case 'remote_ma':
+            return rt('远端 MangaAlpha 串流');
+        case 'suwayomi':
+            return rt('Suwayomi 串流');
         case 'local':
-            return '本地归档';
+            return rt('本地归档');
         case 'union':
-            return '联合书库';
+            return rt('联合书库');
         default:
             return '';
     }
 }
 
-function stageFallbackLabel(stage: string | undefined, mode: 'index' | 'page'): string {
+function stageFallbackLabel(stage: string | undefined, mode: 'index' | 'page', rt: HostTranslator): string {
     switch (stage) {
         case 'indexing':
-            return '正在解析归档目录索引…';
+            return rt('正在解析归档目录索引…');
         case 'downloading':
-            return '正在从网络源拉取数据分块…';
+            return rt('正在从网络源拉取数据分块…');
         case 'decompressing':
-            return '正在解压漫画页面…';
+            return rt('正在解压漫画页面…');
         default:
-            return mode === 'index' ? '正在打开漫画章节…' : '正在缓冲图像数据…';
+            return mode === 'index' ? rt('正在打开漫画章节…') : rt('正在缓冲图像数据…');
     }
 }
 
@@ -444,11 +454,12 @@ function useLoadTextColors(): { primary: string; secondary: string; trackBg: str
 }
 
 export const BookIndexProgress: React.FC<{ bookId?: string }> = ({ bookId }) => {
+    const { rt } = useReaderHostI18n();
     const { status, elapsedMs } = useBookLoadStatus(bookId, 0, Boolean(bookId), 120);
     const colors = useLoadTextColors();
     const pct = computeProgressPercent(status);
-    const provText = providerLabel(status?.provider);
-    const stageText = (status?.active && status.message) || stageFallbackLabel(status?.stage, 'index');
+    const provText = providerLabel(status?.provider, rt);
+    const stageText = (status?.active && status.message && rt(status.message)) || stageFallbackLabel(status?.stage, 'index', rt);
     const loaded = Number(status?.bytesLoaded || 0);
     const total = Number(status?.bytesTotal || 0);
     const pagesFound = Number(status?.pagesFound || 0);
@@ -458,13 +469,13 @@ export const BookIndexProgress: React.FC<{ bookId?: string }> = ({ bookId }) => 
     if (loaded > 0 && total > 0 && pct !== null) {
         metaParts.push(`${formatBytes(loaded)} / ${formatBytes(total)} (${pct}%)`);
     } else if (loaded > 0) {
-        metaParts.push(`已读取 ${formatBytes(loaded)}`);
+        metaParts.push(rt('已读取 {size}', { size: formatBytes(loaded) }));
     }
     if (pagesFound > 0) {
-        metaParts.push(`已发现 ${pagesFound} 页`);
+        metaParts.push(rt('已发现 {count} 页', { count: pagesFound }));
     }
     if (shownElapsed >= 1200) {
-        metaParts.push(`已耗时 ${(shownElapsed / 1000).toFixed(1)}s`);
+        metaParts.push(rt('已耗时 {seconds}s', { seconds: (shownElapsed / 1000).toFixed(1) }));
     }
 
     return (
@@ -524,6 +535,7 @@ export const BookIndexProgress: React.FC<{ bookId?: string }> = ({ bookId }) => 
 };
 
 export const PageLoadProgress: React.FC<{ src: string; small?: boolean }> = ({ src, small }) => {
+    const { rt } = useReaderHostI18n();
     const parsed = parseKomgaPageUrl(src);
     const shouldTrack = !small && parsed !== null;
     const colors = useLoadTextColors();
@@ -539,14 +551,17 @@ export const PageLoadProgress: React.FC<{ src: string; small?: boolean }> = ({ s
     }
 
     const pct = computeProgressPercent(status);
-    const provText = providerLabel(status?.provider);
+    const provText = providerLabel(status?.provider, rt);
     const loaded = Number(status?.bytesLoaded || 0);
     const total = Number(status?.bytesTotal || 0);
     const shownElapsed = Math.max(elapsedMs, Number(status?.elapsedMs || 0));
 
-    let label = `第 ${parsed.pageNumber} 页 · 正在接收图像…`;
+    let label = rt('第 {page} 页 · 正在接收图像…', { page: parsed.pageNumber });
     if (status?.active) {
-        label = `第 ${parsed.pageNumber} 页 · ${status.message || stageFallbackLabel(status.stage, 'page')}`;
+        label = rt('第 {page} 页 · {status}', {
+            page: parsed.pageNumber,
+            status: status.message ? rt(status.message) : stageFallbackLabel(status.stage, 'page', rt),
+        });
     }
 
     const subParts: string[] = [];
@@ -554,7 +569,7 @@ export const PageLoadProgress: React.FC<{ src: string; small?: boolean }> = ({ s
     if (loaded > 0 && total > 0 && pct !== null) {
         subParts.push(`${formatBytes(loaded)} / ${formatBytes(total)} (${pct}%)`);
     } else if (loaded > 0) {
-        subParts.push(`已缓冲 ${formatBytes(loaded)}`);
+        subParts.push(rt('已缓冲 {size}', { size: formatBytes(loaded) }));
     }
     if (shownElapsed >= 1200) {
         subParts.push(`${(shownElapsed / 1000).toFixed(1)}s`);
@@ -608,7 +623,7 @@ export const PageLoadProgress: React.FC<{ src: string; small?: boolean }> = ({ s
     );
 };
 
-function epubErrorCopy(code: ChapterEPUBError['code']): {
+function epubErrorCopy(code: ChapterEPUBError['code'], rt: HostTranslator): {
     badge: string;
     title: string;
     description: string;
@@ -617,29 +632,30 @@ function epubErrorCopy(code: ChapterEPUBError['code']): {
     switch (code) {
         case 'EPUB_REFLOW_UNSUPPORTED':
             return {
-                badge: 'EPUB · 文本',
-                title: '该文件为文字排版型 EPUB，不支持漫画按页阅读',
-                description: '可下载原 EPUB 文件至电子书阅读器打开，或通过 Kobo 无线同步原样阅读。',
+                badge: rt('EPUB · 文本'),
+                title: rt('该文件为文字排版型 EPUB，不支持漫画按页阅读'),
+                description: rt('可下载原 EPUB 文件至电子书阅读器打开，或通过 Kobo 无线同步原样阅读。'),
                 canDownload: true,
             };
         case 'EPUB_DRM_UNSUPPORTED':
             return {
-                badge: 'EPUB · DRM',
-                title: '该 EPUB 受 DRM 加密保护，暂不支持在线阅读',
-                description: '受版权加密保护的 EPUB 无法在线解析图片页面，可下载原文件至已授权的阅读器打开。',
+                badge: rt('EPUB · DRM'),
+                title: rt('该 EPUB 受 DRM 加密保护，暂不支持在线阅读'),
+                description: rt('受版权加密保护的 EPUB 无法在线解析图片页面，可下载原文件至已授权的阅读器打开。'),
                 canDownload: true,
             };
         default:
             return {
-                badge: 'EPUB 解析失败',
-                title: 'EPUB 文件结构损坏或无法解析',
-                description: '无法读取该 EPUB 的目录或页面结构，请检查源文件是否完整。',
+                badge: rt('EPUB 解析失败'),
+                title: rt('EPUB 文件结构损坏或无法解析'),
+                description: rt('无法读取该 EPUB 的目录或页面结构，请检查源文件是否完整。'),
                 canDownload: false,
             };
     }
 }
 
 export const EPUBUnsupportedCard: React.FC<{ chapterId: number; error: ChapterEPUBError }> = ({ chapterId, error }) => {
+    const { rt } = useReaderHostI18n();
     const theme = useTheme();
     const backgroundColor = useReaderSettingsStore('backgroundColor');
     const [nextChapter, setNextChapter] = useState<NextReadableChapterTarget | null>(null);
@@ -700,7 +716,7 @@ export const EPUBUnsupportedCard: React.FC<{ chapterId: number; error: ChapterEP
               chipBorder: isReflow ? 'rgba(245, 158, 11, 0.38)' : 'rgba(248, 113, 113, 0.38)',
           };
 
-    const copy = epubErrorCopy(error.code);
+    const copy = epubErrorCopy(error.code, rt);
     const downloadUrl = copy.canDownload ? error.fileDownloadUrl : '';
 
     const handleSkipNext = () => {
@@ -768,7 +784,7 @@ export const EPUBUnsupportedCard: React.FC<{ chapterId: number; error: ChapterEP
             </Typography>
             {error.bookName && (
                 <Typography variant="caption" sx={{ color: surface.muted, wordBreak: 'break-word' }}>
-                    当前分卷：{error.bookName}
+                    {rt('当前分卷：{bookName}', { bookName: error.bookName })}
                 </Typography>
             )}
             <Typography variant="body2" sx={{ color: surface.secondary, lineHeight: 1.6 }}>
@@ -793,20 +809,20 @@ export const EPUBUnsupportedCard: React.FC<{ chapterId: number; error: ChapterEP
                         variant="contained"
                         onClick={(event) => event.stopPropagation()}
                     >
-                        下载原 EPUB
+                        {rt('下载原 EPUB')}
                     </Button>
                 )}
                 {nextChapter && (
                     <Button
                         variant={downloadUrl ? 'outlined' : 'contained'}
                         disabled={skipping}
-                        title={nextChapter.name ? `跳至：${nextChapter.name}` : undefined}
+                        title={nextChapter.name ? rt('跳至：{name}', { name: nextChapter.name }) : undefined}
                         onClick={(event) => {
                             event.stopPropagation();
                             handleSkipNext();
                         }}
                     >
-                        {skipping ? '正在切换…' : '跳过此卷，阅读下一卷'}
+                        {skipping ? rt('正在切换…') : rt('跳过此卷，阅读下一卷')}
                     </Button>
                 )}
                 <Button
@@ -818,12 +834,12 @@ export const EPUBUnsupportedCard: React.FC<{ chapterId: number; error: ChapterEP
                     }}
                     sx={{ borderColor: surface.border, color: surface.primary }}
                 >
-                    返回详情页
+                    {rt('返回详情页')}
                 </Button>
             </Stack>
             {!checkingNext && !nextChapter && (
                 <Typography variant="caption" sx={{ color: surface.muted }}>
-                    当前已是该系列的最后一卷。
+                    {rt('当前已是该系列的最后一卷。')}
                 </Typography>
             )}
         </Stack>

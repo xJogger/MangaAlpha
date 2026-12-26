@@ -21,6 +21,7 @@ import {
 import {
     komgaFetch,
     komgaResponse,
+    translateBridgeMessage,
     type KomgaAPIError,
     type ReaderPageUrlPolicy,
 } from './ReaderPageUrlPolicy.ts';
@@ -575,7 +576,7 @@ export class KomgaGraphqlShim {
             this.progressSync.identityMismatch || !canonicalSeriesId ||
             !initialCanonicalBookId || initialBook.seriesId !== canonicalSeriesId
         ) {
-            throw new Error('未找到该系列下的漫画卷');
+            throw new Error(translateBridgeMessage('未找到该系列下的漫画卷'));
         }
         await this.progressSync.progressReplay;
         const canonicalBookPath = `/api/v1/books/${encodeURIComponent(initialCanonicalBookId)}`;
@@ -803,7 +804,7 @@ export class KomgaGraphqlShim {
         const existing = this.bundles.get(mangaId);
         if (existing) return existing;
         const seriesId = this.mangaIdToSeries.get(mangaId);
-        if (!seriesId) throw new Error('未找到对应的漫画系列上下文，请从书架重新打开');
+        if (!seriesId) throw new Error(translateBridgeMessage('未找到对应的漫画系列上下文，请从书架重新打开'));
         return this.loadSeriesBundle(seriesId);
     }
 
@@ -1013,7 +1014,7 @@ export class KomgaGraphqlShim {
             case 'GET_CHAPTER_PAGES_FETCH': {
                 const chapterId = Number(variables?.input?.chapterId);
                 const chap = this.chaptersById.get(chapterId);
-                if (!chap) throw new Error(`未找到章节缓存 (#${chapterId})`);
+                if (!chap) throw new Error(translateBridgeMessage('未找到章节缓存 (#{chapterId})', { chapterId }));
                 this.pageUrlPolicy.clearWarmPageIfDifferentBook(chap.bookId);
                 this.chapterEPUBErrors.delete(chap.chapterId);
                 const bundle = this.bundles.get(chap.mangaId);
@@ -1057,7 +1058,7 @@ export class KomgaGraphqlShim {
                             bookId: chap.bookId, bookName: chap.name, seriesId: chap.seriesId,
                             seriesTitle, invalid: apiErr.code === 'ARCHIVE_PASSWORD_INVALID',
                         });
-                        if (!unlocked) throw new Error('已取消输入压缩包密码');
+                        if (!unlocked) throw new Error(translateBridgeMessage('已取消输入压缩包密码'));
                     }
                 }
                 await this.pageUrlPolicy.lowBandwidthInitPromise;

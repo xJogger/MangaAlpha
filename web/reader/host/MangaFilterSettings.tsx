@@ -29,6 +29,7 @@ import {
     type ReaderMangaFilter,
     type ResizeInterpolationMode,
 } from '@/host/ReaderFilterTypes.ts';
+import { useReaderHostI18n } from '@/host/useReaderHostI18n.ts';
 
 export interface MangaFilterSettingsProps {
     customFilter: ReaderCustomFilter;
@@ -41,21 +42,27 @@ export interface MangaFilterSettingsProps {
     onMakeGlobal?: () => void;
 }
 
-const INTERPOLATION_OPTIONS: { value: ResizeInterpolationMode; label: string }[] = [
-    { value: 'lanczos3', label: 'Lanczos3（锐利）' },
-    { value: 'spline36', label: 'Spline36（平稳）' },
-    { value: 'mitchell', label: 'Mitchell（柔和去网）' },
-    { value: 'bicubic', label: 'Bicubic（经典）' },
-    { value: 'bilinear', label: 'Bilinear（最快）' },
-    { value: 'area', label: 'Area（区域平均）' },
-];
+type HostTranslator = (key: string, vars?: Record<string, string | number>) => string;
 
-const PAPER_SWATCHES: { color: string; label: string }[] = [
-    { color: '#ffffff', label: '纯白' },
-    { color: '#f3ead8', label: '暖米' },
-    { color: '#e8d9b5', label: '羊皮' },
-    { color: '#dce8d5', label: '浅绿' },
-];
+function getInterpolationOptions(rt: HostTranslator): { value: ResizeInterpolationMode; label: string }[] {
+    return [
+        { value: 'lanczos3', label: rt('Lanczos3（锐利）') },
+        { value: 'spline36', label: rt('Spline36（平稳）') },
+        { value: 'mitchell', label: rt('Mitchell（柔和去网）') },
+        { value: 'bicubic', label: rt('Bicubic（经典）') },
+        { value: 'bilinear', label: rt('Bilinear（最快）') },
+        { value: 'area', label: rt('Area（区域平均）') },
+    ];
+}
+
+function getPaperSwatches(rt: HostTranslator): { color: string; label: string }[] {
+    return [
+        { color: '#ffffff', label: rt('纯白') },
+        { color: '#f3ead8', label: rt('暖米') },
+        { color: '#e8d9b5', label: rt('羊皮') },
+        { color: '#dce8d5', label: rt('浅绿') },
+    ];
+}
 
 interface FilterSliderProps {
     label: string;
@@ -152,7 +159,10 @@ export const MangaFilterSettings = ({
     onFollowGlobal,
     onMakeGlobal,
 }: MangaFilterSettingsProps) => {
+    const { rt } = useReaderHostI18n();
     const mangaFilter = sanitizeMangaFilter(customFilter.mangaFilter);
+    const interpolationOptions = getInterpolationOptions(rt);
+    const paperSwatches = getPaperSwatches(rt);
     const [toneOpen, setToneOpen] = useState(() => mangaFilter.colorTone.enabled);
     const [hsvOpen, setHsvOpen] = useState(
         () => mangaFilter.hsv.enabled || mangaFilter.colorSelect.enabled,
@@ -191,7 +201,10 @@ export const MangaFilterSettings = ({
 
     return (
         <Stack sx={{ gap: 2, minWidth: 0 }}>
-            <SectionTitle title="漫画滤镜与抗撞网" hint="GPU 烘焙：去网纹、缩放、锐化与调色一次完成" />
+            <SectionTitle
+                title={rt('漫画滤镜与抗撞网')}
+                hint={rt('GPU 烘焙：去网纹、缩放、锐化与调色一次完成')}
+            />
 
             <Box
                 sx={{
@@ -205,25 +218,29 @@ export const MangaFilterSettings = ({
                 }}
             >
                 <Typography variant="body2" sx={{ fontWeight: 600 }}>
-                    {isGlobalDefault ? '全局默认滤镜' : isDefault ? '跟随全局默认' : '本漫画单独设置'}
+                    {isGlobalDefault
+                        ? rt('全局默认滤镜')
+                        : isDefault
+                          ? rt('跟随全局默认')
+                          : rt('本漫画单独设置')}
                 </Typography>
                 <Typography variant="caption" sx={{ color: 'text.secondary' }}>
                     {isGlobalDefault
-                        ? '未单独设置滤镜的作品都会使用这里的配置。'
+                        ? rt('未单独设置滤镜的作品都会使用这里的配置。')
                         : isDefault
-                          ? '修改任意选项后会为本漫画创建独立配置。'
-                          : '当前配置只影响本漫画，不会改动全局默认。'}
+                          ? rt('修改任意选项后会为本漫画创建独立配置。')
+                          : rt('当前配置只影响本漫画，不会改动全局默认。')}
                 </Typography>
                 {!isGlobalDefault ? (
                     <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap' }}>
                         {!isDefault && onFollowGlobal ? (
                             <Button size="small" variant="outlined" onClick={onFollowGlobal}>
-                                恢复跟随全局
+                                {rt('恢复跟随全局')}
                             </Button>
                         ) : null}
                         {onMakeGlobal ? (
                             <Button size="small" variant="outlined" onClick={onMakeGlobal}>
-                                设为全局默认
+                                {rt('设为全局默认')}
                             </Button>
                         ) : null}
                     </Stack>
@@ -232,15 +249,15 @@ export const MangaFilterSettings = ({
 
             <Box>
                 <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                    预设
+                    {rt('预设')}
                 </Typography>
                 <Stack direction="row" sx={{ gap: 0.75, flexWrap: 'wrap', mt: 0.5 }}>
                     {MANGA_FILTER_PRESET_LIST.map((preset) => (
                         <Chip
                             key={preset.id}
                             size="small"
-                            label={preset.label}
-                            title={preset.description}
+                            label={rt(preset.label)}
+                            title={preset.description ? rt(preset.description) : undefined}
                             color={activePreset === preset.id ? 'primary' : 'default'}
                             variant={activePreset === preset.id ? 'filled' : 'outlined'}
                             onClick={() => {
@@ -259,14 +276,14 @@ export const MangaFilterSettings = ({
 
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
                 <ToggleRow
-                    label="抗撞网 / 去网纹"
+                    label={rt('抗撞网 / 去网纹')}
                     checked={antiMoire.enabled}
                     onChange={(checked) => patchModule('antiMoire', { enabled: checked }, true)}
                 />
                 <TextField
                     select
                     size="small"
-                    label="缩放插值"
+                    label={rt('缩放插值')}
                     value={antiMoire.interpolation}
                     disabled={!antiMoire.enabled}
                     onChange={(event) =>
@@ -278,14 +295,14 @@ export const MangaFilterSettings = ({
                     }
                     sx={{ width: '100%' }}
                 >
-                    {INTERPOLATION_OPTIONS.map((option) => (
+                    {interpolationOptions.map((option) => (
                         <MenuItem key={option.value} value={option.value}>
                             {option.label}
                         </MenuItem>
                     ))}
                 </TextField>
                 <FilterSlider
-                    label="去网强度"
+                    label={rt('去网强度')}
                     value={antiMoire.descreen}
                     min={MANGA_FILTER_LIMITS.antiMoire.descreen.min}
                     max={MANGA_FILTER_LIMITS.antiMoire.descreen.max}
@@ -295,25 +312,25 @@ export const MangaFilterSettings = ({
                     onChangeCommitted={(value) => patchModule('antiMoire', { descreen: value }, true)}
                 />
                 <ToggleRow
-                    label="仅大图缩小时自适应生效（推荐）"
+                    label={rt('仅大图缩小时自适应生效（推荐）')}
                     checked={antiMoire.scaleAdaptive !== false}
                     disabled={!antiMoire.enabled}
                     onChange={(checked) => patchModule('antiMoire', { scaleAdaptive: checked }, true)}
                 />
                 <ToggleRow
-                    label="不放大超过原图分辨率"
+                    label={rt('不放大超过原图分辨率')}
                     checked={antiMoire.dotKeep}
                     disabled={!antiMoire.enabled}
                     onChange={(checked) => patchModule('antiMoire', { dotKeep: checked }, true)}
                 />
                 <ToggleRow
-                    label="USM 锐化"
+                    label={rt('USM 锐化')}
                     checked={antiMoire.sharpenEnabled}
                     disabled={!antiMoire.enabled}
                     onChange={(checked) => patchModule('antiMoire', { sharpenEnabled: checked }, true)}
                 />
                 <FilterSlider
-                    label="锐化强度"
+                    label={rt('锐化强度')}
                     value={antiMoire.sharpenAmount}
                     min={MANGA_FILTER_LIMITS.antiMoire.sharpenAmount.min}
                     max={MANGA_FILTER_LIMITS.antiMoire.sharpenAmount.max}
@@ -323,7 +340,7 @@ export const MangaFilterSettings = ({
                     onChangeCommitted={(value) => patchModule('antiMoire', { sharpenAmount: value }, true)}
                 />
                 <FilterSlider
-                    label="锐化半径"
+                    label={rt('锐化半径')}
                     value={antiMoire.sharpenRadius}
                     min={MANGA_FILTER_LIMITS.antiMoire.sharpenRadius.min}
                     max={MANGA_FILTER_LIMITS.antiMoire.sharpenRadius.max}
@@ -334,7 +351,7 @@ export const MangaFilterSettings = ({
                     onChangeCommitted={(value) => patchModule('antiMoire', { sharpenRadius: value }, true)}
                 />
                 <FilterSlider
-                    label="锐化阈值"
+                    label={rt('锐化阈值')}
                     value={antiMoire.sharpenThreshold}
                     min={MANGA_FILTER_LIMITS.antiMoire.sharpenThreshold.min}
                     max={MANGA_FILTER_LIMITS.antiMoire.sharpenThreshold.max}
@@ -348,7 +365,7 @@ export const MangaFilterSettings = ({
 
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
                 <ToggleRow
-                    label="色阶（Levels）"
+                    label={rt('色阶（Levels）')}
                     checked={level.enabled}
                     onChange={(checked) => patchModule('level', { enabled: checked }, true)}
                 />
@@ -382,7 +399,7 @@ export const MangaFilterSettings = ({
                     </svg>
                 </Box>
                 <FilterSlider
-                    label="黑场"
+                    label={rt('黑场')}
                     value={level.black}
                     min={MANGA_FILTER_LIMITS.level.black.min}
                     max={MANGA_FILTER_LIMITS.level.black.max}
@@ -392,7 +409,7 @@ export const MangaFilterSettings = ({
                     onChangeCommitted={(value) => patchModule('level', { black: value }, true)}
                 />
                 <FilterSlider
-                    label="白场"
+                    label={rt('白场')}
                     value={level.white}
                     min={MANGA_FILTER_LIMITS.level.white.min}
                     max={MANGA_FILTER_LIMITS.level.white.max}
@@ -402,7 +419,7 @@ export const MangaFilterSettings = ({
                     onChangeCommitted={(value) => patchModule('level', { white: value }, true)}
                 />
                 <FilterSlider
-                    label="中间调"
+                    label={rt('中间调')}
                     value={level.center}
                     min={MANGA_FILTER_LIMITS.level.center.min}
                     max={MANGA_FILTER_LIMITS.level.center.max}
@@ -412,7 +429,7 @@ export const MangaFilterSettings = ({
                     onChangeCommitted={(value) => patchModule('level', { center: value }, true)}
                 />
                 <FilterSlider
-                    label="输出黑场"
+                    label={rt('输出黑场')}
                     value={level.minimum}
                     min={MANGA_FILTER_LIMITS.level.minimum.min}
                     max={MANGA_FILTER_LIMITS.level.minimum.max}
@@ -422,7 +439,7 @@ export const MangaFilterSettings = ({
                     onChangeCommitted={(value) => patchModule('level', { minimum: value }, true)}
                 />
                 <FilterSlider
-                    label="输出白场"
+                    label={rt('输出白场')}
                     value={level.maximum}
                     min={MANGA_FILTER_LIMITS.level.maximum.min}
                     max={MANGA_FILTER_LIMITS.level.maximum.max}
@@ -437,12 +454,12 @@ export const MangaFilterSettings = ({
 
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
                 <ToggleRow
-                    label="单色 / 纸张着色"
+                    label={rt('单色 / 纸张着色')}
                     checked={monochrome.enabled}
                     onChange={(checked) => patchModule('monochrome', { enabled: checked }, true)}
                 />
                 <FilterSlider
-                    label="单色强度"
+                    label={rt('单色强度')}
                     value={monochrome.intensity}
                     min={MANGA_FILTER_LIMITS.monochrome.intensity.min}
                     max={MANGA_FILTER_LIMITS.monochrome.intensity.max}
@@ -453,14 +470,14 @@ export const MangaFilterSettings = ({
                 />
                 <Box>
                     <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                        纸张颜色
+                        {rt('纸张颜色')}
                     </Typography>
                     <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap', mt: 0.5, alignItems: 'center' }}>
-                        {PAPER_SWATCHES.map((swatch) => (
+                        {paperSwatches.map((swatch) => (
                             <Button
                                 key={swatch.color}
                                 size="small"
-                                aria-label={`纸张颜色 ${swatch.label}`}
+                                aria-label={rt('纸张颜色 {label}', { label: swatch.label })}
                                 title={swatch.label}
                                 onClick={() =>
                                     patchModule('monochrome', { tintColor: swatch.color }, true)
@@ -497,11 +514,11 @@ export const MangaFilterSettings = ({
                                 opacity: monochrome.enabled ? 1 : 0.5,
                                 overflow: 'hidden',
                             }}
-                            title="自定义纸张颜色"
+                            title={rt('自定义纸张颜色')}
                         >
                             <input
                                 type="color"
-                                aria-label="自定义纸张颜色"
+                                aria-label={rt('自定义纸张颜色')}
                                 value={monochrome.tintColor}
                                 disabled={!monochrome.enabled}
                                 onChange={(event) =>
@@ -532,24 +549,24 @@ export const MangaFilterSettings = ({
                     onClick={() => setToneOpen((open) => !open)}
                     sx={{ justifyContent: 'space-between' }}
                 >
-                    <span>色彩基调</span>
-                    <span>{toneOpen ? '收起' : '展开'}</span>
+                    <span>{rt('色彩基调')}</span>
+                    <span>{toneOpen ? rt('收起') : rt('展开')}</span>
                 </Button>
                 <Collapse in={toneOpen} unmountOnExit>
                     <Stack sx={{ gap: 1, pt: 1 }}>
                         <ToggleRow
-                            label="启用色彩基调"
+                            label={rt('启用色彩基调')}
                             checked={colorTone.enabled}
                             onChange={(checked) => patchModule('colorTone', { enabled: checked }, true)}
                         />
                         <Stack direction="row" sx={{ gap: 1.5 }}>
                             <Box sx={{ flex: 1, minWidth: 0 }}>
                                 <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                                    暗部颜色
+                                    {rt('暗部颜色')}
                                 </Typography>
                                 <input
                                     type="color"
-                                    aria-label="暗部颜色"
+                                    aria-label={rt('暗部颜色')}
                                     value={colorTone.darkColor}
                                     disabled={!colorTone.enabled}
                                     onChange={(event) =>
@@ -560,11 +577,11 @@ export const MangaFilterSettings = ({
                             </Box>
                             <Box sx={{ flex: 1, minWidth: 0 }}>
                                 <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                                    亮部颜色
+                                    {rt('亮部颜色')}
                                 </Typography>
                                 <input
                                     type="color"
-                                    aria-label="亮部颜色"
+                                    aria-label={rt('亮部颜色')}
                                     value={colorTone.lightColor}
                                     disabled={!colorTone.enabled}
                                     onChange={(event) =>
@@ -575,7 +592,7 @@ export const MangaFilterSettings = ({
                             </Box>
                         </Stack>
                         <FilterSlider
-                            label="基调强度"
+                            label={rt('基调强度')}
                             value={colorTone.toneAmount}
                             min={MANGA_FILTER_LIMITS.colorTone.toneAmount.min}
                             max={MANGA_FILTER_LIMITS.colorTone.toneAmount.max}
@@ -585,7 +602,7 @@ export const MangaFilterSettings = ({
                             onChangeCommitted={(value) => patchModule('colorTone', { toneAmount: value }, true)}
                         />
                         <FilterSlider
-                            label="去色程度"
+                            label={rt('去色程度')}
                             value={colorTone.desaturation}
                             min={MANGA_FILTER_LIMITS.colorTone.desaturation.min}
                             max={MANGA_FILTER_LIMITS.colorTone.desaturation.max}
@@ -607,18 +624,18 @@ export const MangaFilterSettings = ({
                     onClick={() => setHsvOpen((open) => !open)}
                     sx={{ justifyContent: 'space-between' }}
                 >
-                    <span>HSV 与色彩选择</span>
-                    <span>{hsvOpen ? '收起' : '展开'}</span>
+                    <span>{rt('HSV 与色彩选择')}</span>
+                    <span>{hsvOpen ? rt('收起') : rt('展开')}</span>
                 </Button>
                 <Collapse in={hsvOpen} unmountOnExit>
                     <Stack sx={{ gap: 1, pt: 1 }}>
                         <ToggleRow
-                            label="启用 HSV 调整"
+                            label={rt('启用 HSV 调整')}
                             checked={hsv.enabled}
                             onChange={(checked) => patchModule('hsv', { enabled: checked }, true)}
                         />
                         <FilterSlider
-                            label="色相旋转"
+                            label={rt('色相旋转')}
                             value={hsv.hue}
                             min={MANGA_FILTER_LIMITS.hsv.hue.min}
                             max={MANGA_FILTER_LIMITS.hsv.hue.max}
@@ -628,7 +645,7 @@ export const MangaFilterSettings = ({
                             onChangeCommitted={(value) => patchModule('hsv', { hue: value }, true)}
                         />
                         <FilterSlider
-                            label="饱和度调整"
+                            label={rt('饱和度调整')}
                             value={hsv.saturation}
                             min={MANGA_FILTER_LIMITS.hsv.saturation.min}
                             max={MANGA_FILTER_LIMITS.hsv.saturation.max}
@@ -638,7 +655,7 @@ export const MangaFilterSettings = ({
                             onChangeCommitted={(value) => patchModule('hsv', { saturation: value }, true)}
                         />
                         <FilterSlider
-                            label="明度调整"
+                            label={rt('明度调整')}
                             value={hsv.value}
                             min={MANGA_FILTER_LIMITS.hsv.value.min}
                             max={MANGA_FILTER_LIMITS.hsv.value.max}
@@ -649,12 +666,12 @@ export const MangaFilterSettings = ({
                         />
                         <Divider />
                         <ToggleRow
-                            label="启用色彩选择"
+                            label={rt('启用色彩选择')}
                             checked={colorSelect.enabled}
                             onChange={(checked) => patchModule('colorSelect', { enabled: checked }, true)}
                         />
                         <FilterSlider
-                            label="目标色相"
+                            label={rt('目标色相')}
                             value={colorSelect.hue}
                             min={MANGA_FILTER_LIMITS.colorSelect.hue.min}
                             max={MANGA_FILTER_LIMITS.colorSelect.hue.max}
@@ -664,7 +681,7 @@ export const MangaFilterSettings = ({
                             onChangeCommitted={(value) => patchModule('colorSelect', { hue: value }, true)}
                         />
                         <FilterSlider
-                            label="色彩范围"
+                            label={rt('色彩范围')}
                             value={colorSelect.range}
                             min={MANGA_FILTER_LIMITS.colorSelect.range.min}
                             max={MANGA_FILTER_LIMITS.colorSelect.range.max}
@@ -674,7 +691,7 @@ export const MangaFilterSettings = ({
                             onChangeCommitted={(value) => patchModule('colorSelect', { range: value }, true)}
                         />
                         <FilterSlider
-                            label="过渡曲线"
+                            label={rt('过渡曲线')}
                             value={colorSelect.curve}
                             min={MANGA_FILTER_LIMITS.colorSelect.curve.min}
                             max={MANGA_FILTER_LIMITS.colorSelect.curve.max}
