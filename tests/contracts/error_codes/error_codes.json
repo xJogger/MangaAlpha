@@ -1,0 +1,2820 @@
+{
+  "schemaVersion": "1.0",
+  "requiredLocales": [
+    "zh-CN",
+    "en"
+  ],
+  "active": [
+    {
+      "code": "ADMIN_ONLY_LIBRARY_FORBIDDEN",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Admin-only remote mount libraries (remote_ma) cannot be assigned to non-admin users.",
+      "messages": {
+        "zh-CN": "仅管理员可见的远端挂载书库不可授权给普通用户。",
+        "en": "Admin-only remote mount libraries cannot be assigned to non-admin users."
+      }
+    },
+    {
+      "code": "ADMIN_REQUIRED",
+      "layer": "app",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "此操作需要管理员权限。",
+        "en": "Administrator privileges are required for this action."
+      }
+    },
+    {
+      "code": "AGENT_AUTH_CREATE_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "创建 Agent 授权请求失败，请稍后重试。",
+        "en": "Failed to create the agent authorization request. Please try again."
+      }
+    },
+    {
+      "code": "ALREADY_CLAIMED",
+      "layer": "httpserver",
+      "httpOrScope": "400, 409",
+      "description": "Primary administrator setup has already completed and is permanently closed.",
+      "messages": {
+        "zh-CN": "主管理员初始化已完成，初始化入口已永久关闭。",
+        "en": "Primary administrator setup has already completed and is permanently closed."
+      }
+    },
+    {
+      "code": "ALREADY_HANDLED",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "该请求已被处理，无法重复操作。",
+        "en": "This request has already been handled."
+      }
+    },
+    {
+      "code": "APPROVE_CONFLICT",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "批准操作发生状态冲突，请刷新后重试。",
+        "en": "Approval conflicted with the current state. Refresh and try again."
+      }
+    },
+    {
+      "code": "ARCHIVE_PASSWORD_INVALID",
+      "layer": "httpserver",
+      "httpOrScope": "422, 423",
+      "description": "Provided or remembered archive password failed verification.",
+      "messages": {
+        "zh-CN": "压缩包密码不正确，请核对后重新输入。",
+        "en": "Incorrect archive password. Please verify and try again."
+      }
+    },
+    {
+      "code": "ARCHIVE_PASSWORD_REQUIRED",
+      "layer": "httpserver",
+      "httpOrScope": "422",
+      "description": "Encrypted ZIP/RAR archive requires a password to unlock.",
+      "messages": {
+        "zh-CN": "该压缩包已加密，请输入密码解锁。",
+        "en": "This archive is encrypted. Enter a password to unlock it."
+      }
+    },
+    {
+      "code": "ARCHIVE_UPDATE_ACTIVE",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "离线数据库正在更新中，请等待当前任务完成。",
+        "en": "An offline archive update is already in progress. Please wait for it to finish."
+      }
+    },
+    {
+      "code": "AUTH_FAILED",
+      "layer": "diagnostics, webdav",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "身份认证失败，请检查账号凭据或授权状态。",
+        "en": "Authentication failed. Check your credentials or authorization status."
+      }
+    },
+    {
+      "code": "BANGUMI_BIND_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "Bangumi metadata search, binding, scrape, or archive operation error.",
+      "messages": {
+        "zh-CN": "绑定 Bangumi 条目失败，请稍后重试。",
+        "en": "Failed to bind the Bangumi subject. Please try again later."
+      }
+    },
+    {
+      "code": "BANGUMI_CONFIG_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Bangumi metadata search, binding, scrape, or archive operation error.",
+      "messages": {
+        "zh-CN": "保存 Bangumi 配置失败，请检查参数后重试。",
+        "en": "Failed to save Bangumi configuration. Check the settings and try again."
+      }
+    },
+    {
+      "code": "BANGUMI_NSFW_CONFLICT",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Requested Bangumi binding or metadata change conflicts with NSFW lock or policy.",
+      "messages": {
+        "zh-CN": "Bangumi 绑定或分级修改与现有 NSFW 锁定策略冲突。",
+        "en": "The Bangumi binding or rating change conflicts with the current NSFW lock policy."
+      }
+    },
+    {
+      "code": "BANGUMI_RELATIONS_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "Bangumi metadata search, binding, scrape, or archive operation error.",
+      "messages": {
+        "zh-CN": "无法获取 Bangumi 关联条目数据，请检查网络或离线库状态。",
+        "en": "Bangumi relation data is unavailable. Check your network or offline archive."
+      }
+    },
+    {
+      "code": "BANGUMI_SCRAPE_CONFLICT",
+      "layer": "httpserver",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Bangumi metadata search, binding, scrape, or archive operation error.",
+      "messages": {
+        "zh-CN": "Bangumi 刮削任务冲突，已有同类任务在运行。",
+        "en": "A conflicting Bangumi scrape task is already running."
+      }
+    },
+    {
+      "code": "BANGUMI_SCRAPE_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "Bangumi metadata search, binding, scrape, or archive operation error.",
+      "messages": {
+        "zh-CN": "Bangumi 元数据刮削失败，请稍后重试。",
+        "en": "Bangumi metadata scraping failed. Please try again later."
+      }
+    },
+    {
+      "code": "BANGUMI_SEARCH_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "Bangumi metadata search, binding, scrape, or archive operation error.",
+      "messages": {
+        "zh-CN": "Bangumi 条目检索失败，请检查网络或代理设置。",
+        "en": "Bangumi subject search failed. Check your network or proxy settings."
+      }
+    },
+    {
+      "code": "BANGUMI_SERIES_CHANGED",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Bangumi metadata search, binding, scrape, or archive operation error.",
+      "messages": {
+        "zh-CN": "系列状态在操作期间已发生变化，请刷新页面后重试。",
+        "en": "The series changed during the operation. Refresh and try again."
+      }
+    },
+    {
+      "code": "BANGUMI_SERIES_UNBOUND",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Bangumi metadata search, binding, scrape, or archive operation error.",
+      "messages": {
+        "zh-CN": "当前系列尚未绑定 Bangumi 条目。",
+        "en": "This series is not bound to a Bangumi subject yet."
+      }
+    },
+    {
+      "code": "BANGUMI_SUBJECT_UNVERIFIED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "Bangumi metadata search, binding, scrape, or archive operation error.",
+      "messages": {
+        "zh-CN": "无法验证目标 Bangumi 条目是否存在，请核对条目编号。",
+        "en": "Could not verify the target Bangumi subject. Check the subject ID."
+      }
+    },
+    {
+      "code": "BANGUMI_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Bangumi metadata search, binding, scrape, or archive operation error.",
+      "messages": {
+        "zh-CN": "Bangumi 服务当前不可用，请稍后重试。",
+        "en": "The Bangumi service is currently unavailable. Please try again later."
+      }
+    },
+    {
+      "code": "BATCH_TOO_LARGE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "单次批量操作的项目数量超出上限，请分批提交。",
+        "en": "Batch size exceeds the maximum limit. Split the request into smaller batches."
+      }
+    },
+    {
+      "code": "BOOK_COVER_ERROR",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "处理单册封面失败，请检查图片格式后重试。",
+        "en": "Failed to process the book cover. Check the image and try again."
+      }
+    },
+    {
+      "code": "CACHE_CLEAR_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "清理缓存失败，请稍后重试。",
+        "en": "Failed to clear the cache. Please try again later."
+      }
+    },
+    {
+      "code": "CACHE_LIMIT_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "更新缓存容量上限失败，请检查配置值。",
+        "en": "Failed to update the cache size limit. Check the configured value."
+      }
+    },
+    {
+      "code": "CANCELED",
+      "layer": "diagnostics, feedback",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "操作已取消。",
+        "en": "The operation was canceled."
+      }
+    },
+    {
+      "code": "CANNOT_MODIFY_ADMIN",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "无法修改或删除主管理员账号的受保护属性。",
+        "en": "Protected properties of the primary administrator account cannot be modified."
+      }
+    },
+    {
+      "code": "CD2_TEST_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "CloudDrive2 watch subscriber configuration or connectivity error.",
+      "messages": {
+        "zh-CN": "CloudDrive2 连接测试失败，请检查地址与访问令牌。",
+        "en": "CloudDrive2 connectivity test failed. Check the server URL and token."
+      }
+    },
+    {
+      "code": "CELLULAR_CONFIRM_REQUIRED",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Large remote/background transfer requires explicit cellular-network confirmation.",
+      "messages": {
+        "zh-CN": "当前处于移动网络环境，大流量传输需要您明确确认后继续。",
+        "en": "Explicit confirmation is required before large transfers over a cellular connection."
+      }
+    },
+    {
+      "code": "CHECKSUM_MISMATCH",
+      "layer": "diagnostics",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError.",
+      "messages": {
+        "zh-CN": "文件校验和不匹配，下载内容可能已损坏或被篡改。",
+        "en": "File checksum mismatch. The downloaded content may be corrupted or altered."
+      }
+    },
+    {
+      "code": "COMICINFO_REFRESH_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "刷新单册 ComicInfo 元数据失败，请检查归档可访问性。",
+        "en": "Failed to refresh ComicInfo metadata. Check archive accessibility and try again."
+      }
+    },
+    {
+      "code": "CONN_REFUSED",
+      "layer": "diagnostics",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError.",
+      "messages": {
+        "zh-CN": "目标服务器拒绝连接，请检查服务是否启动及端口配置。",
+        "en": "Connection refused by the target server. Verify the service and port."
+      }
+    },
+    {
+      "code": "CONN_RESET",
+      "layer": "diagnostics",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError.",
+      "messages": {
+        "zh-CN": "网络连接被远端重置，请稍后重试。",
+        "en": "The network connection was reset by the remote peer. Please retry."
+      }
+    },
+    {
+      "code": "COVER_JOB_START_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "启动批量封面任务失败，可能已有任务在运行。",
+        "en": "Failed to start the batch cover job. Another job may already be running."
+      }
+    },
+    {
+      "code": "COVER_TOO_LARGE",
+      "layer": "httpserver",
+      "httpOrScope": "413",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "上传的封面图片体积超出限制，请压缩后重试。",
+        "en": "The uploaded cover image exceeds the maximum file size limit."
+      }
+    },
+    {
+      "code": "COVER_WAIT_TIMEOUT",
+      "layer": "thumbnail",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Cold cover foreground generation exceeded wait budget; client should retry.",
+      "messages": {
+        "zh-CN": "封面生成超时，系统将在后台继续处理，请稍后刷新。",
+        "en": "Cover generation timed out in the foreground. Please retry shortly."
+      }
+    },
+    {
+      "code": "CRYPT_NOT_DIRECTLY_INGESTIBLE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Encrypted libraries do not support incremental path ingest; trigger a full library scan instead.",
+      "messages": {
+        "zh-CN": "Rclone Crypt 加密书库不支持局部路径增量入库，请改用全量扫库。",
+        "en": "Encrypted Rclone Crypt libraries do not support incremental path ingest; run a full scan instead."
+      }
+    },
+    {
+      "code": "CRYPT_UNSUPPORTED_PROVIDER",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Rclone Crypt is only supported on physical archive libraries, not virtual remote mount libraries.",
+      "messages": {
+        "zh-CN": "仅物理存储书库支持启用 Rclone Crypt 透明解密。",
+        "en": "Rclone Crypt decryption is only supported on physical storage libraries."
+      }
+    },
+    {
+      "code": "CSRF_REJECTED",
+      "layer": "httpserver",
+      "httpOrScope": "403",
+      "description": "Cross-origin browser write request failed same-origin CSRF verification.",
+      "messages": {
+        "zh-CN": "跨站写请求被拒绝，请刷新页面后重试。",
+        "en": "Cross-origin write request was rejected by CSRF protection. Reload and retry."
+      }
+    },
+    {
+      "code": "DATABASE_ERROR",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "数据库操作失败，请稍后重试或查看诊断日志。",
+        "en": "A database error occurred. Please retry or check the diagnostics log."
+      }
+    },
+    {
+      "code": "DB_ERROR",
+      "layer": "diagnostics",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError.",
+      "messages": {
+        "zh-CN": "数据库读写异常，请稍后重试。",
+        "en": "Database read/write error. Please try again later."
+      }
+    },
+    {
+      "code": "DB_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "数据库服务暂不可用，请稍后重试。",
+        "en": "The database service is temporarily unavailable."
+      }
+    },
+    {
+      "code": "DIAGNOSTICS_CLEAR_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "清空诊断日志失败，请稍后重试。",
+        "en": "Failed to clear diagnostic logs. Please try again."
+      }
+    },
+    {
+      "code": "DIAGNOSTICS_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "诊断服务暂不可用。",
+        "en": "The diagnostics service is currently unavailable."
+      }
+    },
+    {
+      "code": "DNS_ERROR",
+      "layer": "diagnostics",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError.",
+      "messages": {
+        "zh-CN": "域名解析失败，请检查 DNS 或代理配置。",
+        "en": "DNS resolution failed. Check your network or proxy configuration."
+      }
+    },
+    {
+      "code": "DUPLICATE_NAME",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "名称已存在，请更换其他名称。",
+        "en": "That name already exists. Choose a different name."
+      }
+    },
+    {
+      "code": "DUPLICATE_USERNAME",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "该用户名已被占用，请更换用户名。",
+        "en": "That username is already in use. Choose a different username."
+      }
+    },
+    {
+      "code": "EINK_PROBE_SAVE_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "保存墨水屏设备探测信息失败。",
+        "en": "Failed to save E-Ink device probe information."
+      }
+    },
+    {
+      "code": "EMPTY_ARCHIVE",
+      "layer": "httpserver",
+      "httpOrScope": "422",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "该漫画归档内未找到可阅读的图片页面。",
+        "en": "No readable image pages were found inside this archive."
+      }
+    },
+    {
+      "code": "EMPTY_BATCH",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "批量请求不能为空，请至少选择一项。",
+        "en": "Batch request cannot be empty. Select at least one item."
+      }
+    },
+    {
+      "code": "EMPTY_DIAGNOSTICS",
+      "layer": "httpserver",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "当前暂无可导出的诊断日志记录。",
+        "en": "There are no diagnostic records available to export."
+      }
+    },
+    {
+      "code": "EMPTY_OAUTH_CODE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "授权码不能为空，请重新完成 OAuth 授权流程。",
+        "en": "The OAuth authorization code cannot be empty."
+      }
+    },
+    {
+      "code": "EMPTY_PASSWORD",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "密码不能为空。",
+        "en": "Password cannot be empty."
+      }
+    },
+    {
+      "code": "ENCRYPTED_ARCHIVE",
+      "layer": "archive, diagnostics",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "归档已加密，需要提供有效密码才能读取。",
+        "en": "The archive is encrypted and requires a valid password to read."
+      }
+    },
+    {
+      "code": "EPUB_DRM_UNSUPPORTED",
+      "layer": "archive, httpserver",
+      "httpOrScope": "422",
+      "description": "EPUB archive is DRM-protected and cannot be read online; direct download link returned.",
+      "messages": {
+        "zh-CN": "该 EPUB 文件受 DRM 保护，无法在线阅读，请直接下载原文件。",
+        "en": "This EPUB is DRM-protected and cannot be read online. Download the original file instead."
+      }
+    },
+    {
+      "code": "EPUB_REFLOW_UNSUPPORTED",
+      "layer": "archive, httpserver",
+      "httpOrScope": "422",
+      "description": "Reflowable text EPUB is not supported in comic page reader; use direct download or Kobo/OPDS.",
+      "messages": {
+        "zh-CN": "流式文字排版 EPUB 不支持漫画分页阅读器，请下载原文件或使用 Kobo/OPDS 阅读。",
+        "en": "Reflowable text EPUB is not supported in the comic reader. Download the file or use Kobo/OPDS."
+      }
+    },
+    {
+      "code": "ERROR",
+      "layer": "diagnostics",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError.",
+      "messages": {
+        "zh-CN": "发生未知错误，请稍后重试或导出诊断日志排查。",
+        "en": "An unexpected error occurred. Please retry or inspect the diagnostics log."
+      }
+    },
+    {
+      "code": "EXPORT_IN_PROGRESS",
+      "layer": "httpserver",
+      "httpOrScope": "429",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "已有导出任务正在进行，请等待完成后再试。",
+        "en": "An export is already in progress. Please wait for it to finish."
+      }
+    },
+    {
+      "code": "FEEDBACK_ERROR",
+      "layer": "httpserver",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Official feedback submission or binding operation error.",
+      "messages": {
+        "zh-CN": "提交或查询官方反馈时发生错误，请稍后重试。",
+        "en": "An error occurred while communicating with the feedback service."
+      }
+    },
+    {
+      "code": "FEEDBACK_IN_FLIGHT",
+      "layer": "httpserver",
+      "httpOrScope": "429",
+      "description": "Official feedback submission or binding operation error.",
+      "messages": {
+        "zh-CN": "反馈正在提交中，请勿重复点击。",
+        "en": "A feedback submission is already in flight. Please wait."
+      }
+    },
+    {
+      "code": "FEEDBACK_NOT_BOUND",
+      "layer": "httpserver",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Official feedback submission or binding operation error.",
+      "messages": {
+        "zh-CN": "尚未绑定官方反馈码，请先完成绑定。",
+        "en": "No official feedback code is bound yet. Bind a feedback code first."
+      }
+    },
+    {
+      "code": "FEEDBACK_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Official feedback submission or binding operation error.",
+      "messages": {
+        "zh-CN": "官方反馈服务暂不可用，请稍后再试。",
+        "en": "The official feedback service is temporarily unavailable."
+      }
+    },
+    {
+      "code": "FORBIDDEN",
+      "layer": "httpserver",
+      "httpOrScope": "403",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "您没有执行此操作的权限。",
+        "en": "You do not have permission to perform this action."
+      }
+    },
+    {
+      "code": "GDRIVE_IN_USE",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Google Drive account is referenced by one or more libraries and cannot be deleted.",
+      "messages": {
+        "zh-CN": "该 Google Drive 账号仍被书库使用，请先移除关联书库后再删除。",
+        "en": "This Google Drive account is still used by one or more libraries and cannot be deleted."
+      }
+    },
+    {
+      "code": "GDRIVE_LIST_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "Failed to list Google Drive folders; verify account authorization and network proxy settings.",
+      "messages": {
+        "zh-CN": "读取 Google Drive 目录列表失败，请检查账号授权与网络代理。",
+        "en": "Failed to list Google Drive folders. Check account authorization and proxy settings."
+      }
+    },
+    {
+      "code": "GDRIVE_NOT_AUTHORIZED",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Google Drive account has not completed OAuth authorization or token import yet.",
+      "messages": {
+        "zh-CN": "该 Google Drive 账号尚未完成 OAuth 授权或 Token 导入。",
+        "en": "This Google Drive account has not completed OAuth authorization or token import."
+      }
+    },
+    {
+      "code": "GDRIVE_TEST_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "Google Drive connectivity or credential verification failed.",
+      "messages": {
+        "zh-CN": "Google Drive 连接测试失败，请检查授权状态与网络设置。",
+        "en": "Google Drive connectivity test failed. Check credentials and network settings."
+      }
+    },
+    {
+      "code": "IMAGE_INVALID",
+      "layer": "httpserver",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "图片文件无效或格式不受支持。",
+        "en": "The image is invalid or in an unsupported format."
+      }
+    },
+    {
+      "code": "IMAGE_TOO_LARGE",
+      "layer": "httpserver",
+      "httpOrScope": "413",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "图片体积或像素尺寸超出安全上限。",
+        "en": "The image exceeds the maximum allowed size or pixel dimensions."
+      }
+    },
+    {
+      "code": "INGEST_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "局部增量入库执行失败，请检查目录权限或触发全量扫库。",
+        "en": "Incremental path ingest failed. Check directory access or run a full scan."
+      }
+    },
+    {
+      "code": "INGEST_RECURSIVE_TRUNCATED",
+      "layer": "ingest",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Incremental ingest directory traversal hit MaxRecursiveDirs cap and skipped missing-file deletion.",
+      "messages": {
+        "zh-CN": "局部增量入库触发递归目录上限，已跳过缺失文件清理以保护数据。",
+        "en": "Incremental ingest hit the recursive directory cap and skipped missing-file deletion."
+      }
+    },
+    {
+      "code": "INGEST_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "增量入库服务当前不可用。",
+        "en": "The incremental ingest service is currently unavailable."
+      }
+    },
+    {
+      "code": "INOTIFY_ENOSPC",
+      "layer": "fswatch",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Linux inotify watch limit exhausted; increase fs.inotify.max_user_watches.",
+      "messages": {
+        "zh-CN": "系统 inotify 监听数量已耗尽，请调大 fs.inotify.max_user_watches。",
+        "en": "Linux inotify watch limit exhausted. Increase fs.inotify.max_user_watches."
+      }
+    },
+    {
+      "code": "INOTIFY_Q_OVERFLOW",
+      "layer": "fswatch",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Linux inotify event queue overflowed; full reconciliation required.",
+      "messages": {
+        "zh-CN": "系统文件监听事件队列溢出，建议执行一次全量扫库对齐。",
+        "en": "Linux inotify event queue overflowed. Run a full scan to reconcile changes."
+      }
+    },
+    {
+      "code": "INSUFFICIENT_DISK_SPACE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "可用磁盘空间不足，请清理存储空间后重试。",
+        "en": "Insufficient free disk space. Free up space and try again."
+      }
+    },
+    {
+      "code": "INVALID_API_KEY",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "API Key 参数无效或格式不正确。",
+        "en": "Invalid API key parameter or format."
+      }
+    },
+    {
+      "code": "INVALID_ARCHIVE_SCHEDULE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "离线数据库更新计划配置无效。",
+        "en": "Invalid offline archive update schedule configuration."
+      }
+    },
+    {
+      "code": "INVALID_ARCHIVE_SOURCE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "离线数据库来源地址或配置无效。",
+        "en": "Invalid offline archive source configuration."
+      }
+    },
+    {
+      "code": "INVALID_BANGUMI_SUBJECT",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "Bangumi 条目信息无效，请检查条目编号或类型。",
+        "en": "Invalid Bangumi subject. Check the subject ID or type."
+      }
+    },
+    {
+      "code": "INVALID_BGM_TOKEN",
+      "layer": "httpserver",
+      "httpOrScope": "400, 401",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "Bangumi 访问令牌无效或已过期，请重新授权。",
+        "en": "The Bangumi access token is invalid or expired. Please re-authorize."
+      }
+    },
+    {
+      "code": "INVALID_CACHE_TYPE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "指定的缓存类型无效。",
+        "en": "Invalid cache type specified."
+      }
+    },
+    {
+      "code": "INVALID_CD2_MAPPING",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "CloudDrive2 路径映射规则格式无效。",
+        "en": "Invalid CloudDrive2 path mapping rule."
+      }
+    },
+    {
+      "code": "INVALID_CD2_URL",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "CloudDrive2 服务地址格式无效。",
+        "en": "Invalid CloudDrive2 server URL."
+      }
+    },
+    {
+      "code": "INVALID_CHUNK_SIZE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "分片上传大小参数超出允许范围。",
+        "en": "Upload chunk size is out of the allowed range."
+      }
+    },
+    {
+      "code": "INVALID_CLIENT_SETTING",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "客户端配置键名或内容不符合安全白名单规范。",
+        "en": "Client setting key or payload violates the allowed schema or security policy."
+      }
+    },
+    {
+      "code": "INVALID_CODE",
+      "layer": "httpserver",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "输入的校验码或反馈码格式无效。",
+        "en": "The provided code is invalid or malformed."
+      }
+    },
+    {
+      "code": "INVALID_COVER",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "封面文件无效，请上传有效的图片文件。",
+        "en": "Invalid cover image. Upload a valid image file."
+      }
+    },
+    {
+      "code": "INVALID_COVER_POLICY",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "封面策略选项无效。",
+        "en": "Invalid cover policy option."
+      }
+    },
+    {
+      "code": "INVALID_COVER_SOURCE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "封面来源选项无效。",
+        "en": "Invalid cover source option."
+      }
+    },
+    {
+      "code": "INVALID_COVER_URL",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "封面图片链接无效或不受信任。",
+        "en": "The cover image URL is invalid or not allowed."
+      }
+    },
+    {
+      "code": "INVALID_CREDENTIALS",
+      "layer": "httpserver",
+      "httpOrScope": "400, 401",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "用户名或密码不正确。",
+        "en": "Invalid username or password."
+      }
+    },
+    {
+      "code": "INVALID_CRYPT_CONFIG",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Rclone Crypt library configuration or obscured password payload failed validation.",
+      "messages": {
+        "zh-CN": "Rclone Crypt 加密配置或密码参数无效，请核对后重试。",
+        "en": "Invalid Rclone Crypt configuration or password payload."
+      }
+    },
+    {
+      "code": "INVALID_DEVICE_ID",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "设备标识格式无效。",
+        "en": "Invalid device ID."
+      }
+    },
+    {
+      "code": "INVALID_DEVICE_LABEL",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "设备备注名称格式无效或长度超限。",
+        "en": "Invalid device label format or length."
+      }
+    },
+    {
+      "code": "INVALID_EPUB",
+      "layer": "archive, httpserver",
+      "httpOrScope": "422",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "该 EPUB 文件损坏或结构不符合规范，无法解析。",
+        "en": "The EPUB file is malformed or corrupted and cannot be parsed."
+      }
+    },
+    {
+      "code": "INVALID_EPUB_MODE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "无效的 EPUB 排版模式覆盖选项。",
+        "en": "Invalid EPUB layout mode override."
+      }
+    },
+    {
+      "code": "INVALID_EPUB_UPLOAD",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "上传的 EPUB 文件无效或未通过格式校验。",
+        "en": "The uploaded EPUB file failed validation."
+      }
+    },
+    {
+      "code": "INVALID_GDRIVE_ACCOUNT",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Selected Google Drive account does not exist or is invalid.",
+      "messages": {
+        "zh-CN": "所选 Google Drive 账号不存在或配置无效。",
+        "en": "The selected Google Drive account does not exist or is invalid."
+      }
+    },
+    {
+      "code": "INVALID_GDRIVE_CLIENT",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Google Drive OAuth mode requires valid clientId and clientSecret credentials.",
+      "messages": {
+        "zh-CN": "Google Drive OAuth 客户端 ID 或密钥格式无效。",
+        "en": "Google Drive OAuth requires valid client ID and client secret values."
+      }
+    },
+    {
+      "code": "INVALID_GDRIVE_NAME",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Google Drive account display name is required.",
+      "messages": {
+        "zh-CN": "请输入有效的 Google Drive 账号名称。",
+        "en": "A valid Google Drive account display name is required."
+      }
+    },
+    {
+      "code": "INVALID_GDRIVE_TOKEN",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Google Drive OAuth token JSON payload is missing or invalid.",
+      "messages": {
+        "zh-CN": "Google Drive OAuth Token JSON 缺失或格式无效。",
+        "en": "Google Drive OAuth token JSON payload is missing or invalid."
+      }
+    },
+    {
+      "code": "INVALID_JOB_TYPE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "指定的维护任务类型无效。",
+        "en": "Invalid maintenance job type."
+      }
+    },
+    {
+      "code": "INVALID_JSON",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "请求体 JSON 格式错误。",
+        "en": "Malformed JSON request body."
+      }
+    },
+    {
+      "code": "INVALID_KOBOPATCH",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "Kobo 补丁配置参数无效。",
+        "en": "Invalid Kobo patch configuration."
+      }
+    },
+    {
+      "code": "INVALID_KOBO_DEVICE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "Kobo 设备配置参数无效。",
+        "en": "Invalid Kobo device configuration."
+      }
+    },
+    {
+      "code": "INVALID_KOBO_LIST",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "Kobo 同步书单参数无效。",
+        "en": "Invalid Kobo sync list parameter."
+      }
+    },
+    {
+      "code": "INVALID_KOBO_RESTORE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "Kobo 已移除条目恢复参数无效。",
+        "en": "Invalid Kobo dismissed-item restore request."
+      }
+    },
+    {
+      "code": "INVALID_KOBO_STATE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "Kobo 阅读状态参数格式无效。",
+        "en": "Invalid Kobo reading state payload."
+      }
+    },
+    {
+      "code": "INVALID_LIBRARY",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "书库配置参数无效或目标书库不存在。",
+        "en": "Invalid library configuration or target library."
+      }
+    },
+    {
+      "code": "INVALID_LIMIT",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "数量或容量限制参数超出有效范围。",
+        "en": "Limit value is out of the valid range."
+      }
+    },
+    {
+      "code": "INVALID_LOCAL_PATH",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "本地目录路径不存在或无权访问。",
+        "en": "Local directory path is invalid or inaccessible."
+      }
+    },
+    {
+      "code": "INVALID_METADATA_BINDING",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "外部元数据绑定参数无效。",
+        "en": "Invalid external metadata binding parameters."
+      }
+    },
+    {
+      "code": "INVALID_METADATA_CONFIG",
+      "layer": "diagnostics, httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "外部元数据配置参数无效。",
+        "en": "Invalid external metadata configuration."
+      }
+    },
+    {
+      "code": "INVALID_METADATA_FORMAT",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "外部元数据文件格式不受支持或已损坏。",
+        "en": "Unsupported or invalid external metadata format."
+      }
+    },
+    {
+      "code": "INVALID_METADATA_IMAGE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "元数据图片无效或格式不受支持。",
+        "en": "Invalid or unsupported metadata image."
+      }
+    },
+    {
+      "code": "INVALID_METADATA_MANIFEST",
+      "layer": "diagnostics, httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "元数据仓库清单（Manifest）格式无效。",
+        "en": "Invalid external metadata repository manifest."
+      }
+    },
+    {
+      "code": "INVALID_MULTIPART",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "表单上传请求格式无效。",
+        "en": "Invalid multipart form upload request."
+      }
+    },
+    {
+      "code": "INVALID_NAME",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "名称不能为空或包含非法字符。",
+        "en": "Name cannot be empty or contain invalid characters."
+      }
+    },
+    {
+      "code": "INVALID_NSFW_FILTER",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "NSFW 筛选参数无效。",
+        "en": "Invalid NSFW filter parameter."
+      }
+    },
+    {
+      "code": "INVALID_OAUTH_STATE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "OAuth 授权状态参数缺失或无效，请重新发起授权。",
+        "en": "Missing or invalid OAuth state parameter. Restart authorization."
+      }
+    },
+    {
+      "code": "INVALID_ONESHOT_BOOK",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "当前系列不满足单篇作品条件，无法执行该单篇操作。",
+        "en": "This series does not qualify for the requested one-shot book operation."
+      }
+    },
+    {
+      "code": "INVALID_ONESHOT_OVERRIDE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "单篇作品覆写参数无效。",
+        "en": "Invalid one-shot override parameter."
+      }
+    },
+    {
+      "code": "INVALID_OPERATION",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "不支持的操作类型。",
+        "en": "Invalid or unsupported operation."
+      }
+    },
+    {
+      "code": "INVALID_ORIGIN",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "请求来源（Origin）格式无效。",
+        "en": "Invalid request origin."
+      }
+    },
+    {
+      "code": "INVALID_PAGE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "页码无效，页码必须从 1 开始。",
+        "en": "Invalid page number. Page numbers start at 1."
+      }
+    },
+    {
+      "code": "INVALID_PASSWORD",
+      "layer": "httpserver",
+      "httpOrScope": "400, 401",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "密码不正确或不符合格式要求。",
+        "en": "Password is incorrect or does not meet requirements."
+      }
+    },
+    {
+      "code": "INVALID_PATH",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "路径格式无效或包含非法路径段。",
+        "en": "Invalid path format or disallowed path segment."
+      }
+    },
+    {
+      "code": "INVALID_PDF",
+      "layer": "httpserver",
+      "httpOrScope": "422",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "该 PDF 文件损坏或无法解析。",
+        "en": "The PDF file is corrupted or cannot be parsed."
+      }
+    },
+    {
+      "code": "INVALID_POLL_TOKEN",
+      "layer": "httpserver",
+      "httpOrScope": "403",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "轮询令牌无效或已过期。",
+        "en": "Invalid or expired polling token."
+      }
+    },
+    {
+      "code": "INVALID_PORT",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "端口号无效，必须为 1024 到 65535 之间的整数。",
+        "en": "Invalid port number. Port must be between 1024 and 65535."
+      }
+    },
+    {
+      "code": "INVALID_PROGRESS",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "阅读进度参数无效，请检查页码与时间戳格式。",
+        "en": "Invalid reading progress payload, ordering header, or timestamp."
+      }
+    },
+    {
+      "code": "INVALID_PROVIDER",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "不支持的书库存储源类型。",
+        "en": "Unsupported library storage provider type."
+      }
+    },
+    {
+      "code": "INVALID_PROXY_URL",
+      "layer": "diagnostics, feedback, httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "代理地址格式无效，请使用合法的 http/https/socks5 地址。",
+        "en": "Invalid proxy URL format. Use a valid http, https, or socks5 URL."
+      }
+    },
+    {
+      "code": "INVALID_RAR",
+      "layer": "httpserver",
+      "httpOrScope": "422",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "该 RAR 归档已损坏或结构无效，无法解析。",
+        "en": "The RAR archive is corrupted or malformed and cannot be parsed."
+      }
+    },
+    {
+      "code": "INVALID_REMOTE_ACCOUNT",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Remote mount upstream account configuration, URL, rate limit, or library provider binding failed validation.",
+      "messages": {
+        "zh-CN": "远端挂载上游账号配置、地址、限速或类型绑定无效。",
+        "en": "Invalid remote mount account configuration, URL, rate limit, or provider binding."
+      }
+    },
+    {
+      "code": "INVALID_REQUEST",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "请求参数无效，请检查输入内容后重试。",
+        "en": "Invalid request parameters. Check your input and try again."
+      }
+    },
+    {
+      "code": "INVALID_RESPONSE",
+      "layer": "feedback",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "远端服务返回了无法解析的响应。",
+        "en": "The remote service returned an invalid or unexpected response."
+      }
+    },
+    {
+      "code": "INVALID_SCAN_SELECTION",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "所选扫库目标无效或不存在。",
+        "en": "Invalid library scan selection."
+      }
+    },
+    {
+      "code": "INVALID_SCHEDULE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "定时任务计划配置无效。",
+        "en": "Invalid schedule configuration."
+      }
+    },
+    {
+      "code": "INVALID_SEARCH_CONDITION",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "检索条件表达式格式无效。",
+        "en": "Invalid search condition expression."
+      }
+    },
+    {
+      "code": "INVALID_SETTING",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "系统设置项名称或取值无效。",
+        "en": "Invalid system setting key or value."
+      }
+    },
+    {
+      "code": "INVALID_SUBJECT",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "条目数据无效。",
+        "en": "Invalid subject payload."
+      }
+    },
+    {
+      "code": "INVALID_SUBJECT_ID",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "条目 ID 必须为正整数。",
+        "en": "Subject ID must be a positive integer."
+      }
+    },
+    {
+      "code": "INVALID_SWEEP_PREF",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "手动扫库偏好配置无效。",
+        "en": "Invalid manual library sweep preference."
+      }
+    },
+    {
+      "code": "INVALID_TARGET",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "指定的目标对象无效。",
+        "en": "Invalid target specified."
+      }
+    },
+    {
+      "code": "INVALID_TRACKER_CONFIG",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "Bangumi 进度追踪器配置无效。",
+        "en": "Invalid Bangumi progress tracker configuration."
+      }
+    },
+    {
+      "code": "INVALID_UNION_LIBRARY",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "联合书库成员配置无效（仅允许选择物理书库）。",
+        "en": "Invalid union library configuration. Only physical libraries may be members."
+      }
+    },
+    {
+      "code": "INVALID_USERNAME",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "用户名格式无效，请检查长度与允许字符。",
+        "en": "Invalid username format or length."
+      }
+    },
+    {
+      "code": "INVALID_WEBDAV_ACCOUNT",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "所选 WebDAV 账号不存在或配置无效。",
+        "en": "The selected WebDAV account does not exist or is invalid."
+      }
+    },
+    {
+      "code": "INVALID_WEBDAV_NAME",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "请输入有效的 WebDAV 账号名称。",
+        "en": "A valid WebDAV account name is required."
+      }
+    },
+    {
+      "code": "INVALID_WEBDAV_URL",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "WebDAV 服务地址格式无效。",
+        "en": "Invalid WebDAV server URL."
+      }
+    },
+    {
+      "code": "INVALID_ZIP",
+      "layer": "httpserver",
+      "httpOrScope": "422",
+      "description": "Request parameter, payload, or configuration failed validation.",
+      "messages": {
+        "zh-CN": "该 ZIP/CBZ 归档已损坏或格式无效，无法解析。",
+        "en": "The ZIP/CBZ archive is corrupted or malformed and cannot be parsed."
+      }
+    },
+    {
+      "code": "JOB_ALREADY_RUNNING",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "同类后台任务正在运行，请等待当前任务完成。",
+        "en": "A job of this type is already running. Wait for it to finish."
+      }
+    },
+    {
+      "code": "KOBO_BOOK_TOO_LARGE",
+      "layer": "httpserver",
+      "httpOrScope": "413",
+      "description": "Kobo sync, KePub conversion, device queue, or upload error.",
+      "messages": {
+        "zh-CN": "该单册体积超出 Kobo 转换上限。",
+        "en": "This book exceeds the maximum size allowed for Kobo conversion."
+      }
+    },
+    {
+      "code": "KOBO_CONVERSION_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "422, 503",
+      "description": "Kobo sync, KePub conversion, device queue, or upload error.",
+      "messages": {
+        "zh-CN": "Kobo KePub 转换失败，请检查归档完整性或重试。",
+        "en": "Kobo KePub conversion failed. Check archive integrity and try again."
+      }
+    },
+    {
+      "code": "KOBO_DOWNLOAD_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Kobo sync, KePub conversion, device queue, or upload error.",
+      "messages": {
+        "zh-CN": "Kobo 书籍下载准备失败，请稍后重试。",
+        "en": "Failed to prepare the Kobo book download. Please retry."
+      }
+    },
+    {
+      "code": "KOBO_QUEUE_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Kobo sync, KePub conversion, device queue, or upload error.",
+      "messages": {
+        "zh-CN": "提交 Kobo 转换队列失败，请稍后重试。",
+        "en": "Failed to enqueue the Kobo conversion job."
+      }
+    },
+    {
+      "code": "KOBO_QUEUE_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Kobo sync, KePub conversion, device queue, or upload error.",
+      "messages": {
+        "zh-CN": "Kobo 转换队列服务当前不可用。",
+        "en": "The Kobo conversion queue is currently unavailable."
+      }
+    },
+    {
+      "code": "KOBO_QUOTA_EXCEEDED",
+      "layer": "httpserver",
+      "httpOrScope": "413",
+      "description": "Kobo sync, KePub conversion, device queue, or upload error.",
+      "messages": {
+        "zh-CN": "已超出 Kobo 传书或缓存配额上限，请清理旧项目后重试。",
+        "en": "Kobo storage or transfer quota exceeded. Remove old items and retry."
+      }
+    },
+    {
+      "code": "KOBO_SYNC_CONFLICT",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Kobo sync, KePub conversion, device queue, or upload error.",
+      "messages": {
+        "zh-CN": "Kobo 同步状态冲突，请稍后重新同步设备。",
+        "en": "Kobo sync conflict occurred. Retry syncing on your device."
+      }
+    },
+    {
+      "code": "KOBO_UPLOAD_STORAGE",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Kobo sync, KePub conversion, device queue, or upload error.",
+      "messages": {
+        "zh-CN": "保存 Kobo 上传文件失败，请检查磁盘空间与权限。",
+        "en": "Failed to store the Kobo upload file. Check disk space and permissions."
+      }
+    },
+    {
+      "code": "KOBO_UPLOAD_TOO_LARGE",
+      "layer": "httpserver",
+      "httpOrScope": "413",
+      "description": "Kobo sync, KePub conversion, device queue, or upload error.",
+      "messages": {
+        "zh-CN": "上传至 Kobo 的文件体积超出上限。",
+        "en": "The uploaded file exceeds the maximum Kobo upload size."
+      }
+    },
+    {
+      "code": "LIBRARY_EXISTS",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "同路径或同名的书库已存在。",
+        "en": "A library with the same path or name already exists."
+      }
+    },
+    {
+      "code": "LIBRARY_HIDDEN",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "目标书库已被隐藏或停用，无法执行该操作。",
+        "en": "The target library is hidden or disabled and cannot be used for this action."
+      }
+    },
+    {
+      "code": "LIBRARY_IN_UNION",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Physical library belongs to a union library and cannot be removed until detached.",
+      "messages": {
+        "zh-CN": "该物理书库正作为联合书库成员使用，请先从联合书库移出后再删除。",
+        "en": "This physical library belongs to a union library and must be detached before deletion."
+      }
+    },
+    {
+      "code": "LOCAL_BROWSE_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "浏览本地目录失败，请检查路径权限。",
+        "en": "Failed to browse the local directory. Check path permissions."
+      }
+    },
+    {
+      "code": "METADATA_BUSY",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "External metadata repository, source, or scrape operation error.",
+      "messages": {
+        "zh-CN": "外部元数据仓库正忙，请等待当前更新或构建任务完成。",
+        "en": "External metadata service is busy with another update or build task."
+      }
+    },
+    {
+      "code": "METADATA_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "External metadata repository, source, or scrape operation error.",
+      "messages": {
+        "zh-CN": "外部元数据操作失败，请查看诊断日志了解详情。",
+        "en": "External metadata operation failed. Check diagnostics for details."
+      }
+    },
+    {
+      "code": "METADATA_SSRF_BLOCKED",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "External metadata repository or source URL blocked by SSRF policy.",
+      "messages": {
+        "zh-CN": "外部元数据地址命中 SSRF 安全拦截策略，禁止访问内网或受限主机。",
+        "en": "The metadata URL was blocked by SSRF security policy."
+      }
+    },
+    {
+      "code": "METADATA_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "External metadata repository, source, or scrape operation error.",
+      "messages": {
+        "zh-CN": "外部元数据服务当前不可用。",
+        "en": "External metadata service is currently unavailable."
+      }
+    },
+    {
+      "code": "METADATA_UPSTREAM_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "External metadata repository, source, or scrape operation error.",
+      "messages": {
+        "zh-CN": "连接外部元数据上游仓库失败，请检查网络或代理设置。",
+        "en": "Failed to reach the upstream metadata repository. Check network or proxy settings."
+      }
+    },
+    {
+      "code": "METHOD_NOT_ALLOWED",
+      "layer": "httpserver",
+      "httpOrScope": "405",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "当前接口不支持该 HTTP 请求方法。",
+        "en": "HTTP method not allowed for this endpoint."
+      }
+    },
+    {
+      "code": "MISSING_POLL_TOKEN",
+      "layer": "httpserver",
+      "httpOrScope": "401",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "缺少轮询鉴权令牌。",
+        "en": "Missing required polling token."
+      }
+    },
+    {
+      "code": "MOUNT_FORBIDDEN",
+      "layer": "httpserver",
+      "httpOrScope": "403",
+      "description": "User lacks can_mount authorization for the target library or library cannot be exported as a mount target.",
+      "messages": {
+        "zh-CN": "当前账号无权挂载该书库，或目标书库不允许被下游挂载。",
+        "en": "This account lacks mount permission for the target library, or the library cannot be exported."
+      }
+    },
+    {
+      "code": "MOUNT_INVALID_CURSOR",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Remote mount snapshot cursor parameter is malformed.",
+      "messages": {
+        "zh-CN": "远端挂载增量同步游标无效，请重新执行全量同步。",
+        "en": "Malformed remote mount sync cursor. Run a full synchronization."
+      }
+    },
+    {
+      "code": "MULTI_VOLUME_RAR_NOT_SUPPORTED",
+      "layer": "httpserver",
+      "httpOrScope": "422",
+      "description": "Multi-volume RAR archive is unsupported for streaming page reads.",
+      "messages": {
+        "zh-CN": "不支持在线流式读取分卷压缩 RAR 归档，请合并打包为单文件。",
+        "en": "Multi-volume RAR archives are not supported for streaming reads."
+      }
+    },
+    {
+      "code": "NOT_EPUB",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "目标单册不是 EPUB 格式文件。",
+        "en": "The target book is not an EPUB file."
+      }
+    },
+    {
+      "code": "NOT_FOUND",
+      "layer": "diagnostics, httpserver, webdav",
+      "httpOrScope": "404",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "请求的资源不存在或您无权访问。",
+        "en": "The requested resource was not found or is not accessible."
+      }
+    },
+    {
+      "code": "NOT_RUNNING",
+      "layer": "httpserver",
+      "httpOrScope": "404",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "目标任务当前未在运行。",
+        "en": "The target task is not currently running."
+      }
+    },
+    {
+      "code": "NOT_UNION_LIBRARY",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "目标书库不是联合书库。",
+        "en": "The target library is not a union library."
+      }
+    },
+    {
+      "code": "NO_MATCHED_TARGET",
+      "layer": "httpserver",
+      "httpOrScope": "404",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "未找到可匹配恢复的目标漫画或系列。",
+        "en": "No matching target series or book was found."
+      }
+    },
+    {
+      "code": "NO_READY_METADATA_SOURCES",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "尚未启用任何就绪的元数据刮削源，请先下载或启用离线源。",
+        "en": "No ready metadata sources are available. Download or enable a source first."
+      }
+    },
+    {
+      "code": "NO_UPDATE_AVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "当前已是最新版本，无需升级。",
+        "en": "You are already running the latest version."
+      }
+    },
+    {
+      "code": "NSFW_BLOCKED",
+      "layer": "httpserver",
+      "httpOrScope": "422",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "该内容为 NSFW 分级，已被当前分级策略拦截。",
+        "en": "This content is rated NSFW and blocked by the current policy."
+      }
+    },
+    {
+      "code": "NSFW_NOT_ALLOWED",
+      "layer": "httpserver",
+      "httpOrScope": "403",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "当前账号未被授予查看 NSFW 内容的权限。",
+        "en": "This account is not permitted to access NSFW content."
+      }
+    },
+    {
+      "code": "OAUTH_CONFIG_ERROR",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "OAuth authorization, state verification, or token exchange error.",
+      "messages": {
+        "zh-CN": "OAuth 应用配置不完整或有误，请检查客户端凭据。",
+        "en": "OAuth configuration is incomplete or invalid."
+      }
+    },
+    {
+      "code": "OAUTH_EXCHANGE_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "diagnostics / internal",
+      "description": "OAuth authorization, state verification, or token exchange error.",
+      "messages": {
+        "zh-CN": "使用授权码换取 OAuth Token 失败，请重新授权。",
+        "en": "Failed to exchange the OAuth authorization code for a token."
+      }
+    },
+    {
+      "code": "OAUTH_REFRESH_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "diagnostics / internal",
+      "description": "OAuth authorization, state verification, or token exchange error.",
+      "messages": {
+        "zh-CN": "刷新 OAuth 访问令牌失败，请重新完成授权。",
+        "en": "Failed to refresh the OAuth access token. Please re-authorize."
+      }
+    },
+    {
+      "code": "OAUTH_STATE_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "OAuth authorization, state verification, or token exchange error.",
+      "messages": {
+        "zh-CN": "生成或保存 OAuth 状态校验信息失败，请重试。",
+        "en": "Failed to create or store OAuth state. Please try again."
+      }
+    },
+    {
+      "code": "OAUTH_STATE_MISMATCH",
+      "layer": "httpserver",
+      "httpOrScope": "403",
+      "description": "OAuth authorization, state verification, or token exchange error.",
+      "messages": {
+        "zh-CN": "OAuth 状态校验不匹配，可能已过期，请重新发起授权。",
+        "en": "OAuth state mismatch or expired session. Restart the authorization flow."
+      }
+    },
+    {
+      "code": "ONEONEFIVE_AUTH_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "115 cloud storage authentication or directory listing error.",
+      "messages": {
+        "zh-CN": "115 网盘账号认证失败，请更新 Cookie 或重新登录。",
+        "en": "115 cloud storage authentication failed. Update credentials and try again."
+      }
+    },
+    {
+      "code": "ONEONEFIVE_LIST_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "115 cloud storage authentication or directory listing error.",
+      "messages": {
+        "zh-CN": "获取 115 网盘目录列表失败，请稍后重试或检查风控状态。",
+        "en": "Failed to list 115 cloud folders. Check connectivity or rate limits and retry."
+      }
+    },
+    {
+      "code": "PAGE_TOO_LARGE",
+      "layer": "httpserver",
+      "httpOrScope": "413",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "单页图片体积超出服务器安全限制。",
+        "en": "The requested page image exceeds the maximum safe size limit."
+      }
+    },
+    {
+      "code": "PASSWORD_REQUIRED",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "请提供密码后再继续。",
+        "en": "A password is required to continue."
+      }
+    },
+    {
+      "code": "PATH_OUTSIDE_LIBRARY",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "目标路径超出书库根目录范围，已拒绝访问。",
+        "en": "The requested path lies outside the library root directory."
+      }
+    },
+    {
+      "code": "PAYLOAD_TOO_LARGE",
+      "layer": "httpserver",
+      "httpOrScope": "413",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "请求体体积超出服务器限制。",
+        "en": "Request payload exceeds the maximum allowed size."
+      }
+    },
+    {
+      "code": "PDF_ERROR",
+      "layer": "archive",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "解析或渲染 PDF 页面失败。",
+        "en": "Failed to parse or render the PDF page."
+      }
+    },
+    {
+      "code": "PDF_PASSWORD_NOT_SUPPORTED",
+      "layer": "httpserver",
+      "httpOrScope": "422",
+      "description": "Password-protected PDF archive is not supported for online reading.",
+      "messages": {
+        "zh-CN": "暂不支持在线阅读加密 PDF 文件。",
+        "en": "Password-protected PDF files are not supported for online reading."
+      }
+    },
+    {
+      "code": "PIPELINE_ACTIVE",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Library pipeline scheduling or execution error.",
+      "messages": {
+        "zh-CN": "该书库已有流水线任务正在运行，请等待完成。",
+        "en": "A pipeline run is already active for this library."
+      }
+    },
+    {
+      "code": "PIPELINE_START_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Library pipeline scheduling or execution error.",
+      "messages": {
+        "zh-CN": "启动书库流水线任务失败。",
+        "en": "Failed to start the library pipeline run."
+      }
+    },
+    {
+      "code": "PIPELINE_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Library pipeline scheduling or execution error.",
+      "messages": {
+        "zh-CN": "书库流水线服务当前不可用。",
+        "en": "The library pipeline service is currently unavailable."
+      }
+    },
+    {
+      "code": "PORT_IN_USE",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "HTTP listen port validation or hot-switch error.",
+      "messages": {
+        "zh-CN": "目标端口已被其他程序占用，请更换端口。",
+        "en": "The selected port is already in use by another process."
+      }
+    },
+    {
+      "code": "PORT_MANAGED",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "HTTP listen port validation or hot-switch error.",
+      "messages": {
+        "zh-CN": "监听端口由外部容器或运行环境托管，无法在页面中修改。",
+        "en": "The listening port is managed by the container or host environment and cannot be changed here."
+      }
+    },
+    {
+      "code": "PORT_SWITCH_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "HTTP listen port validation or hot-switch error.",
+      "messages": {
+        "zh-CN": "切换监听端口失败，已回滚至原端口。",
+        "en": "Failed to switch the listening port; previous listener remains active."
+      }
+    },
+    {
+      "code": "PORT_SWITCH_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "HTTP listen port validation or hot-switch error.",
+      "messages": {
+        "zh-CN": "当前运行模式不支持在线热切换端口。",
+        "en": "Live port switching is unavailable in this runtime mode."
+      }
+    },
+    {
+      "code": "QUEUE_FULL",
+      "layer": "httpserver",
+      "httpOrScope": "429",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "处理队列已满，请稍后重试。",
+        "en": "The processing queue is full. Please try again shortly."
+      }
+    },
+    {
+      "code": "RANGE_ERROR",
+      "layer": "diagnostics",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError.",
+      "messages": {
+        "zh-CN": "远端 HTTP Range 分块读取失败。",
+        "en": "Remote HTTP Range read failed."
+      }
+    },
+    {
+      "code": "RANGE_NOT_SUPPORTED",
+      "layer": "httpserver, webdav",
+      "httpOrScope": "501",
+      "description": "Upstream storage server does not support HTTP Range requests required for streaming reads.",
+      "messages": {
+        "zh-CN": "上游存储服务器不支持 HTTP Range 断点分块读取，无法在线流式阅读。",
+        "en": "The upstream storage server does not support HTTP Range requests required for streaming reads."
+      }
+    },
+    {
+      "code": "RANGE_SHORT_READ",
+      "layer": "webdav",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "远端分块读取返回的字节数不完整，请重试。",
+        "en": "Remote range read returned fewer bytes than expected. Please retry."
+      }
+    },
+    {
+      "code": "RAR_ERROR",
+      "layer": "diagnostics",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError.",
+      "messages": {
+        "zh-CN": "读取或解压 RAR 归档页面失败。",
+        "en": "Failed to read or extract from the RAR archive."
+      }
+    },
+    {
+      "code": "RATE_LIMITED",
+      "layer": "diagnostics",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError.",
+      "messages": {
+        "zh-CN": "上游服务触发限流，请稍后再试。",
+        "en": "Rate limited by the upstream service. Please try again later."
+      }
+    },
+    {
+      "code": "REJECT_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "拒绝该请求时发生状态冲突，请刷新后重试。",
+        "en": "Failed to reject the request due to a state conflict."
+      }
+    },
+    {
+      "code": "REMOTE_ACCOUNT_IN_USE",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Remote mount account is referenced by one or more libraries and cannot be deleted.",
+      "messages": {
+        "zh-CN": "该远端挂载账号仍被书库引用，请先删除关联书库。",
+        "en": "This remote mount account is referenced by one or more libraries and cannot be deleted."
+      }
+    },
+    {
+      "code": "REMOTE_MOUNT_CYCLE_DETECTED",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Remote mount chain detected a cycle or exceeded the maximum 3-hop depth limit.",
+      "messages": {
+        "zh-CN": "检测到远端挂载环路或超出最大 3 跳级联深度限制。",
+        "en": "Remote mount cycle detected or maximum 3-hop chain depth exceeded."
+      }
+    },
+    {
+      "code": "REMOTE_MOUNT_DISABLED",
+      "layer": "httpserver",
+      "httpOrScope": "403",
+      "description": "Downstream remote mount export is disabled by server setting allow_downstream_mount.",
+      "messages": {
+        "zh-CN": "上游实例未开启远端书库挂载功能。",
+        "en": "Downstream library mounting is disabled on the upstream server."
+      }
+    },
+    {
+      "code": "REMOTE_MOUNT_REGROUP_UNSUPPORTED",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "One-Shot directory regrouping is not supported for virtual remote mount libraries.",
+      "messages": {
+        "zh-CN": "虚拟远端挂载书库不支持单篇目录重分组操作。",
+        "en": "Directory regrouping is not supported for virtual remote mount libraries."
+      }
+    },
+    {
+      "code": "REMOTE_READ_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "从远端存储读取内容失败，请检查网络连接后重试。",
+        "en": "Failed to read data from remote storage. Check connectivity and try again."
+      }
+    },
+    {
+      "code": "REMOTE_SELF_MOUNT_LOOP",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Upstream MangaAlpha instance identity matches the local instance; self-mounting is forbidden.",
+      "messages": {
+        "zh-CN": "目标上游与本机为同一 MangaAlpha 实例，禁止自挂载环路。",
+        "en": "Cannot mount this MangaAlpha instance onto itself."
+      }
+    },
+    {
+      "code": "REMOTE_TEST_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "Remote mount upstream connectivity or authentication probe failed.",
+      "messages": {
+        "zh-CN": "远端挂载上游连通性或鉴权测试失败，请检查地址与凭据。",
+        "en": "Remote mount upstream connectivity or authentication test failed."
+      }
+    },
+    {
+      "code": "REQUEST_BUILD_FAILED",
+      "layer": "feedback",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "构造外部网络请求失败。",
+        "en": "Failed to construct the outbound network request."
+      }
+    },
+    {
+      "code": "REQUEST_CANCELED",
+      "layer": "httpserver",
+      "httpOrScope": "499",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "请求已由客户端取消。",
+        "en": "The request was canceled by the client."
+      }
+    },
+    {
+      "code": "REQUEST_TIMEOUT",
+      "layer": "httpserver",
+      "httpOrScope": "504",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "请求超时，请检查网络或远端存储响应速度后重试。",
+        "en": "The request timed out. Check network or upstream responsiveness and retry."
+      }
+    },
+    {
+      "code": "REQUEST_TOO_LARGE",
+      "layer": "httpserver",
+      "httpOrScope": "413",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "请求内容体积超过服务器允许上限。",
+        "en": "The request body exceeds the maximum allowed size."
+      }
+    },
+    {
+      "code": "RESPONSE_READ_FAILED",
+      "layer": "feedback",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "读取远端响应数据失败。",
+        "en": "Failed to read the remote response body."
+      }
+    },
+    {
+      "code": "RESPONSE_TOO_LARGE",
+      "layer": "feedback",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "远端响应体积超出安全上限，已中止接收。",
+        "en": "The remote response exceeded the maximum safe size limit."
+      }
+    },
+    {
+      "code": "SAF_INVALID_FD",
+      "layer": "localfs",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Android SAF document provider returned a negative or invalid file descriptor.",
+      "messages": {
+        "zh-CN": "Android 存储访问框架返回了无效的文件描述符，请重新授权目录。",
+        "en": "Android SAF returned an invalid file descriptor. Re-grant folder access."
+      }
+    },
+    {
+      "code": "SAF_NON_SEEKABLE",
+      "layer": "diagnostics, localfs",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Android SAF document descriptor does not support random-access seeking.",
+      "messages": {
+        "zh-CN": "Android 存储提供方不支持随机定位读取该文件。",
+        "en": "The Android SAF document descriptor does not support random-access seeking."
+      }
+    },
+    {
+      "code": "SCAN_ACTIVE",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Library scan scheduling or conflict error.",
+      "messages": {
+        "zh-CN": "该书库正在扫库中，请等待当前扫描完成。",
+        "en": "A scan is already active for this library."
+      }
+    },
+    {
+      "code": "SCAN_START_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Library scan scheduling or conflict error.",
+      "messages": {
+        "zh-CN": "启动书库扫描失败，请稍后重试。",
+        "en": "Failed to start the library scan."
+      }
+    },
+    {
+      "code": "SEARCH_INDEX_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "SQLite FTS5 search index is rebuilding; retry shortly.",
+      "messages": {
+        "zh-CN": "全文检索索引正在重建中，请稍后再试。",
+        "en": "The full-text search index is currently rebuilding. Please retry shortly."
+      }
+    },
+    {
+      "code": "SELF_UPDATE_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Application self-updater state or execution error.",
+      "messages": {
+        "zh-CN": "应用自升级执行失败，请查看诊断日志或手动更新。",
+        "en": "Self-update failed. Check the diagnostics log or update manually."
+      }
+    },
+    {
+      "code": "SELF_UPDATE_IN_PROGRESS",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Application self-updater state or execution error.",
+      "messages": {
+        "zh-CN": "已有自升级任务正在进行，请勿重复触发。",
+        "en": "A self-update is already in progress."
+      }
+    },
+    {
+      "code": "SELF_UPDATE_UNSUPPORTED",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Application self-updater state or execution error.",
+      "messages": {
+        "zh-CN": "当前部署环境不支持一键自升级，请手动更新。",
+        "en": "In-app self-update is not supported in this deployment environment."
+      }
+    },
+    {
+      "code": "SERVER_SHUTTING_DOWN",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "服务器正在关闭或重启，请稍后重新连接。",
+        "en": "The server is shutting down or restarting. Please reconnect shortly."
+      }
+    },
+    {
+      "code": "SESSION_ERROR",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "创建或校验登录会话失败，请重新登录。",
+        "en": "Failed to create or verify the login session. Please sign in again."
+      }
+    },
+    {
+      "code": "SETUP_REQUIRED",
+      "layer": "httpserver",
+      "httpOrScope": "401",
+      "description": "Initial primary administrator password has not been claimed yet.",
+      "messages": {
+        "zh-CN": "服务端尚未完成初始化，请先设置主管理员密码。",
+        "en": "Initial setup is required. Set the primary administrator password first."
+      }
+    },
+    {
+      "code": "SOLID_RAR",
+      "layer": "diagnostics",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError.",
+      "messages": {
+        "zh-CN": "检测到固实压缩（Solid）RAR 归档，无法按页流式读取。",
+        "en": "Solid RAR archive detected and cannot be streamed page-by-page."
+      }
+    },
+    {
+      "code": "SOLID_RAR_NOT_SUPPORTED",
+      "layer": "httpserver",
+      "httpOrScope": "422",
+      "description": "Solid RAR archive is unsupported under zero-full-extraction streaming constraints.",
+      "messages": {
+        "zh-CN": "不支持在线流式阅读固实压缩 RAR 归档，请转为非固实 RAR 或 CBZ。",
+        "en": "Solid RAR archives are not supported for streaming reads. Repack as non-solid RAR or CBZ."
+      }
+    },
+    {
+      "code": "SSE_CAPACITY_EXCEEDED",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "实时事件连接数已达上限，请关闭多余标签页后重试。",
+        "en": "Real-time event connection capacity exceeded. Close extra tabs and retry."
+      }
+    },
+    {
+      "code": "SSE_UNSUPPORTED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "当前连接不支持服务器推送事件（SSE）。",
+        "en": "Server-Sent Events (SSE) are not supported on this connection."
+      }
+    },
+    {
+      "code": "SSRF_BLOCKED",
+      "layer": "diagnostics, feedback",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Outbound URL blocked by netguard SSRF policy (private, loopback, link-local, or disallowed IP/host).",
+      "messages": {
+        "zh-CN": "出站请求地址命中 SSRF 安全策略，已阻止访问受限网络地址。",
+        "en": "Outbound URL was blocked by SSRF security policy."
+      }
+    },
+    {
+      "code": "TIMEOUT",
+      "layer": "diagnostics, feedback",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "操作超时，请稍后重试。",
+        "en": "The operation timed out. Please try again."
+      }
+    },
+    {
+      "code": "TLS_ERROR",
+      "layer": "diagnostics",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError.",
+      "messages": {
+        "zh-CN": "TLS/SSL 安全握手失败，请检查证书或系统时间。",
+        "en": "TLS/SSL handshake failed. Verify certificates and system clock."
+      }
+    },
+    {
+      "code": "TOKEN_REQUIRED",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "修改主机或协议后需重新输入访问令牌。",
+        "en": "An access token is required after changing the host or protocol."
+      }
+    },
+    {
+      "code": "TOO_MANY_IMAGES",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request exceeded configured count or rate limit.",
+      "messages": {
+        "zh-CN": "上传的图片数量超出单次允许上限。",
+        "en": "Too many images attached. Reduce the number of images and try again."
+      }
+    },
+    {
+      "code": "TOO_MANY_ITEMS",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request exceeded configured count or rate limit.",
+      "messages": {
+        "zh-CN": "提交的项目数量超出上限。",
+        "en": "Too many items submitted in a single request."
+      }
+    },
+    {
+      "code": "TOO_MANY_PATHS",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Request exceeded configured count or rate limit.",
+      "messages": {
+        "zh-CN": "单次提交的路径数量超出上限。",
+        "en": "Too many paths submitted in a single request."
+      }
+    },
+    {
+      "code": "TOO_MANY_REQUESTS",
+      "layer": "httpserver",
+      "httpOrScope": "429",
+      "description": "Authentication or API rate limit exceeded; honor Retry-After.",
+      "messages": {
+        "zh-CN": "请求过于频繁，请稍后再试。",
+        "en": "Too many requests. Please wait a moment and try again."
+      }
+    },
+    {
+      "code": "TRACKER_NOT_BOUND",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Bangumi reading progress tracker synchronization error.",
+      "messages": {
+        "zh-CN": "尚未绑定 Bangumi 追番账号，请先完成授权。",
+        "en": "Bangumi progress tracker is not bound yet. Authorize first."
+      }
+    },
+    {
+      "code": "TRACKER_SYNC_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Bangumi reading progress tracker synchronization error.",
+      "messages": {
+        "zh-CN": "同步阅读进度到 Bangumi 失败，请稍后重试。",
+        "en": "Failed to sync reading progress to Bangumi. Please retry later."
+      }
+    },
+    {
+      "code": "TRACKER_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Bangumi reading progress tracker synchronization error.",
+      "messages": {
+        "zh-CN": "Bangumi 进度追踪功能当前不可用。",
+        "en": "Bangumi progress tracker is currently unavailable."
+      }
+    },
+    {
+      "code": "UNAUTHORIZED",
+      "layer": "httpserver",
+      "httpOrScope": "401",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "登录状态已失效或未认证，请重新登录。",
+        "en": "Authentication required or session expired. Please sign in."
+      }
+    },
+    {
+      "code": "UNION_NOT_DIRECTLY_INGESTIBLE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Incremental ingest targets must resolve to physical libraries rather than union libraries.",
+      "messages": {
+        "zh-CN": "联合书库不支持直接局部入库，请对底层物理成员库执行增量入库。",
+        "en": "Union libraries cannot be directly ingested; target the underlying physical member library."
+      }
+    },
+    {
+      "code": "UNION_NOT_SCANNABLE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Union libraries cannot be scanned directly; scan member libraries or refresh the union.",
+      "messages": {
+        "zh-CN": "联合书库不能直接扫库，请扫描成员物理库或执行联合刷新。",
+        "en": "Union libraries cannot be scanned directly. Scan member libraries or refresh the union."
+      }
+    },
+    {
+      "code": "UNRELATED_BANGUMI_SUBJECT",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "所选 Bangumi 条目与当前系列无关联关系。",
+        "en": "The selected Bangumi subject is unrelated to the current series."
+      }
+    },
+    {
+      "code": "UNSUPPORTED_ARCHIVE",
+      "layer": "httpserver",
+      "httpOrScope": "415",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "不支持的归档文件格式。",
+        "en": "Unsupported archive format."
+      }
+    },
+    {
+      "code": "UNSUPPORTED_MEDIA_TYPE",
+      "layer": "httpserver",
+      "httpOrScope": "415",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "不支持的请求媒体类型（Content-Type）。",
+        "en": "Unsupported media type."
+      }
+    },
+    {
+      "code": "UPDATER_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "版本更新服务当前不可用。",
+        "en": "The update service is currently unavailable."
+      }
+    },
+    {
+      "code": "UPGRADE_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Startup database major upgrade failed and entered maintenance recovery state.",
+      "messages": {
+        "zh-CN": "数据库大版本升级失败，服务已进入维护恢复模式，请导出诊断日志排查。",
+        "en": "Startup database upgrade failed and entered maintenance recovery mode. Export diagnostics for details."
+      }
+    },
+    {
+      "code": "UPGRADE_MAINTENANCE",
+      "layer": "httpserver",
+      "httpOrScope": "diagnostics / internal",
+      "description": "One-time database major-upgrade maintenance gate is active; retry after upgrade completes.",
+      "messages": {
+        "zh-CN": "正在执行一次性数据库结构升级，请稍候片刻后自动恢复。",
+        "en": "A one-time database upgrade is in progress. Please wait until maintenance completes."
+      }
+    },
+    {
+      "code": "UPLOAD_INCOMPLETE",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Chunked or direct file upload validation or storage error.",
+      "messages": {
+        "zh-CN": "文件分片尚未上传完整，无法合并提交。",
+        "en": "Upload is incomplete; missing chunks before finalization."
+      }
+    },
+    {
+      "code": "UPLOAD_OFFSET_MISMATCH",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Chunked or direct file upload validation or storage error.",
+      "messages": {
+        "zh-CN": "上传分片偏移量不匹配，请重新同步上传进度。",
+        "en": "Upload chunk offset mismatch. Re-sync upload state and retry."
+      }
+    },
+    {
+      "code": "UPLOAD_STORAGE_ERROR",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Chunked or direct file upload validation or storage error.",
+      "messages": {
+        "zh-CN": "写入上传文件失败，请检查服务器磁盘空间与目录权限。",
+        "en": "Failed to persist uploaded data. Check disk space and directory permissions."
+      }
+    },
+    {
+      "code": "UPLOAD_TOO_LARGE",
+      "layer": "httpserver",
+      "httpOrScope": "413",
+      "description": "Chunked or direct file upload validation or storage error.",
+      "messages": {
+        "zh-CN": "上传文件体积超出限制。",
+        "en": "The uploaded file exceeds the maximum allowed size."
+      }
+    },
+    {
+      "code": "UPLOAD_TOO_MANY_SESSIONS",
+      "layer": "httpserver",
+      "httpOrScope": "429",
+      "description": "Chunked or direct file upload validation or storage error.",
+      "messages": {
+        "zh-CN": "并发上传会话数已达上限，请等待现有上传完成。",
+        "en": "Too many concurrent upload sessions. Wait for active uploads to finish."
+      }
+    },
+    {
+      "code": "USERNAME_CHANGE_FORBIDDEN",
+      "layer": "httpserver",
+      "httpOrScope": "403",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "不允许自行修改用户名，请联系管理员。",
+        "en": "Changing your own username is not permitted."
+      }
+    },
+    {
+      "code": "USER_CONTEXT_MISMATCH",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Request X-FK115-User-Id header or query user parameter does not match the authenticated user.",
+      "messages": {
+        "zh-CN": "当前登录账号已切换，请刷新页面后再继续操作。",
+        "en": "Active user context changed. Reload the page and try again."
+      }
+    },
+    {
+      "code": "VALIDATION_ERROR",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "输入内容未通过校验，请检查字段后重试。",
+        "en": "Input validation failed. Review the fields and try again."
+      }
+    },
+    {
+      "code": "VERSION_MISMATCH",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "请求升级的目标版本与最新检查结果不一致，请重新检查更新。",
+        "en": "Target version does not match the latest checked release. Re-check for updates."
+      }
+    },
+    {
+      "code": "VIRTUAL_BOOK_NO_ARCHIVE_FILE",
+      "layer": "archive, httpserver",
+      "httpOrScope": "400",
+      "description": "Virtual remote mount books do not have an underlying physical archive file stream for physical-only archive operations.",
+      "messages": {
+        "zh-CN": "虚拟远端挂载单册不包含底层物理归档文件流，无法执行仅限物理归档的操作。",
+        "en": "Virtual remote mount books do not have an underlying physical archive stream for physical-only operations."
+      }
+    },
+    {
+      "code": "VIRTUAL_UNLOCK_UNSUPPORTED",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Upstream encrypted-archive password proxy unlock is not supported for this virtual library provider.",
+      "messages": {
+        "zh-CN": "当前虚拟远端书库类型不支持代理转发压缩包密码解锁。",
+        "en": "Upstream encrypted archive password proxy unlock is not supported for this virtual library provider."
+      }
+    },
+    {
+      "code": "WATCH_UNSUPPORTED_CRYPT",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Realtime directory watching is not supported on Rclone Crypt libraries; use scheduled or manual full scan.",
+      "messages": {
+        "zh-CN": "Rclone Crypt 加密书库不支持实时目录监听，请使用定时或手动全量扫库。",
+        "en": "Realtime folder watching is not supported on Rclone Crypt libraries. Use scheduled or manual scans."
+      }
+    },
+    {
+      "code": "WATCH_UNSUPPORTED_MOUNT",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Local directory resides on a network/FUSE mount that does not support reliable local fs watch.",
+      "messages": {
+        "zh-CN": "该目录位于网络挂载或 FUSE 文件系统上，不支持可靠的本地实时监听。",
+        "en": "Directory resides on a network or FUSE mount that does not support reliable local watching."
+      }
+    },
+    {
+      "code": "WATCH_UNSUPPORTED_PROVIDER",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Local filesystem watch is only supported on local provider libraries.",
+      "messages": {
+        "zh-CN": "仅本地存储书库支持启用实时目录监听。",
+        "en": "Local filesystem watching is only supported on local storage libraries."
+      }
+    },
+    {
+      "code": "WEAK_PASSWORD",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "密码强度不足，请使用更长且包含多种字符的密码。",
+        "en": "Password is too weak. Choose a stronger password."
+      }
+    },
+    {
+      "code": "WEBDAV_IN_USE",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "WebDAV account validation, listing, or connectivity error.",
+      "messages": {
+        "zh-CN": "该 WebDAV 账号仍被书库使用，请先移除关联书库后再删除。",
+        "en": "This WebDAV account is still referenced by one or more libraries and cannot be deleted."
+      }
+    },
+    {
+      "code": "WEBDAV_LIST_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "WebDAV account validation, listing, or connectivity error.",
+      "messages": {
+        "zh-CN": "获取 WebDAV 目录列表失败，请检查账号配置与服务器连通性。",
+        "en": "Failed to list WebDAV folders. Check credentials and server connectivity."
+      }
+    },
+    {
+      "code": "WEBDAV_TEST_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "502",
+      "description": "WebDAV account validation, listing, or connectivity error.",
+      "messages": {
+        "zh-CN": "WebDAV 连接测试失败，请检查地址、账号密码与路径权限。",
+        "en": "WebDAV connectivity test failed. Verify URL, credentials, and path permissions."
+      }
+    },
+    {
+      "code": "WIN_NOTIFY_OVERFLOW",
+      "layer": "fswatch",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Windows ReadDirectoryChangesW notification buffer overflowed.",
+      "messages": {
+        "zh-CN": "Windows 目录变更通知缓冲区溢出，建议执行一次全量扫库对齐。",
+        "en": "Windows directory change notification buffer overflowed. Run a full scan to reconcile."
+      }
+    },
+    {
+      "code": "XML_PARSE_ERROR",
+      "layer": "webdav",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "解析上游 XML 响应失败。",
+        "en": "Failed to parse upstream XML response."
+      }
+    },
+    {
+      "code": "ZIP_ERROR",
+      "layer": "diagnostics",
+      "httpOrScope": "diagnostics / internal",
+      "description": "Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError.",
+      "messages": {
+        "zh-CN": "读取或解压 ZIP/CBZ 归档失败。",
+        "en": "Failed to read or extract from the ZIP/CBZ archive."
+      }
+    }
+  ],
+  "retired": []
+}

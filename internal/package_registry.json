@@ -1,0 +1,365 @@
+{
+  "schema_version": 1,
+  "packages": {
+    "internal/app": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "resource-matrix",
+        "docker"
+      ]
+    },
+    "internal/archive": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:archive",
+        "go-fuzz:kobo",
+        "soak",
+        "resource-matrix",
+        "docker"
+      ]
+    },
+    "internal/bangumi": {
+      "invariant_shards": [
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md",
+        "docs/invariants/05-scrape-cjk-extmeta-and-netguard.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:extmeta",
+        "soak",
+        "resource-matrix",
+        "docker"
+      ]
+    },
+    "internal/cache": {
+      "invariant_shards": [
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md",
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:kobo",
+        "soak",
+        "resource-matrix",
+        "docker"
+      ]
+    },
+    "internal/cd2watch": {
+      "invariant_shards": [
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md",
+        "docs/invariants/05-scrape-cjk-extmeta-and-netguard.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:cd2watch",
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/cjk": {
+      "invariant_shards": [
+        "docs/invariants/05-scrape-cjk-extmeta-and-netguard.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:archive",
+        "go-fuzz:extmeta",
+        "go-fuzz:kobo",
+        "go-fuzz:cd2watch",
+        "go-fuzz:cjk",
+        "soak",
+        "resource-matrix",
+        "docker"
+      ]
+    },
+    "internal/cryptwrap": {
+      "invariant_shards": [
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:archive",
+        "go-fuzz:kobo",
+        "soak",
+        "resource-matrix",
+        "docker"
+      ]
+    },
+    "internal/database": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md",
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:archive",
+        "go-fuzz:kobo",
+        "soak",
+        "resource-matrix",
+        "docker"
+      ]
+    },
+    "internal/diagnostics": {
+      "invariant_shards": [
+        "docs/invariants/04-kobo-feedback-and-ops.md",
+        "docs/invariants/05-scrape-cjk-extmeta-and-netguard.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/einkimg": {
+      "invariant_shards": [
+        "docs/invariants/04-kobo-feedback-and-ops.md",
+        "docs/invariants/07-bubble-ai-and-filters.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:kobo",
+        "soak",
+        "resource-matrix",
+        "docker"
+      ]
+    },
+    "internal/extmeta": {
+      "invariant_shards": [
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md",
+        "docs/invariants/05-scrape-cjk-extmeta-and-netguard.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:extmeta",
+        "soak",
+        "resource-matrix",
+        "docker"
+      ]
+    },
+    "internal/feedback": {
+      "invariant_shards": [
+        "docs/invariants/04-kobo-feedback-and-ops.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/fswatch": {
+      "invariant_shards": [
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md",
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/gdrive": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:archive",
+        "go-fuzz:kobo",
+        "soak",
+        "resource-matrix",
+        "docker"
+      ]
+    },
+    "internal/httpserver": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/04-kobo-feedback-and-ops.md",
+        "docs/invariants/06-webui-eink-and-android-shell.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:kobo",
+        "soak",
+        "resource-matrix",
+        "docker"
+      ]
+    },
+    "internal/id": {
+      "invariant_shards": [
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:kobo",
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/ingest": {
+      "invariant_shards": [
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md",
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/kobo": {
+      "invariant_shards": [
+        "docs/invariants/03-union-archive-and-watch.md",
+        "docs/invariants/04-kobo-feedback-and-ops.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:kobo",
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/localfs": {
+      "invariant_shards": [
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md",
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:archive",
+        "go-fuzz:kobo",
+        "go-fuzz:cd2watch",
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/maintenance": {
+      "invariant_shards": [
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/netguard": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/05-scrape-cjk-extmeta-and-netguard.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:extmeta",
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/netlimit": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/oneonefive": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/perfbench": {
+      "invariant_shards": [
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md"
+      ],
+      "gcp_stages": []
+    },
+    "internal/pipeline": {
+      "invariant_shards": [
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md",
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/providercap": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/remotemount": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/03-union-archive-and-watch.md",
+        "docs/invariants/05-scrape-cjk-extmeta-and-netguard.md"
+      ],
+      "gcp_stages": [
+        "go-fuzz:archive",
+        "go-fuzz:kobo",
+        "soak",
+        "resource-matrix",
+        "docker"
+      ]
+    },
+    "internal/scanner": {
+      "invariant_shards": [
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md",
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/testsqlplan": {
+      "invariant_shards": [
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md"
+      ],
+      "gcp_stages": []
+    },
+    "internal/thumbnail": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/03-union-archive-and-watch.md",
+        "docs/invariants/05-scrape-cjk-extmeta-and-netguard.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "resource-matrix",
+        "docker"
+      ]
+    },
+    "internal/updater": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/05-scrape-cjk-extmeta-and-netguard.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/upgrade": {
+      "invariant_shards": [
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
+    "internal/webdav": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/03-union-archive-and-watch.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    }
+  }
+}

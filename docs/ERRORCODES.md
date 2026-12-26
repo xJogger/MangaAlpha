@@ -1,13 +1,15 @@
+<!-- GENERATED FROM tests/contracts/error_codes/error_codes.json BY scripts/sync-error-codes.py --write. DO NOT EDIT DIRECTLY. -->
 # Machine Error Codes Registry
 
 This document is the canonical registry of MangaAlpha machine-readable error codes across HTTP API responses (`error` / `code` JSON fields) and structured diagnostics (`diagnostics.Event.Code`).
 
 ## Governance & Tombstone Rules
 
-1. **Format**: Every machine error code MUST be uppercase ASCII snake-case matching `^[A-Z][A-Z0-9_]{1,63}$`.
-2. **Uniqueness**: Each code may appear only once across the entire registry.
-3. **Tombstone Immutability (Never Reuse)**: When an error code is deprecated or removed from production source, move its row from **Active Error Codes** to **Retired Error Codes (Tombstones)** with the retirement reason and replacement code. Retired codes are permanently reserved and MUST NEVER be reused.
-4. **Automated Gate**: `internal/diagnostics/errorcodes_gate_test.go` (`TestErrorCodesRegistryGate`) enforces bidirectional alignment between production source code under `internal/` and this document.
+1. **Single Source of Truth**: Edit `tests/contracts/error_codes/error_codes.json` and run `python3 scripts/sync-error-codes.py --write` to regenerate this document.
+2. **Format**: Every machine error code MUST be uppercase ASCII snake-case matching `^[A-Z][A-Z0-9_]{1,63}$`.
+3. **Uniqueness**: Each code may appear only once across the entire registry.
+4. **Tombstone Immutability (Never Reuse)**: When an error code is deprecated or removed from production source, move its row from **Active Error Codes** to **Retired Error Codes (Tombstones)** with the retirement reason and replacement code. Retired codes are permanently reserved and MUST NEVER be reused.
+5. **Automated Gate**: `internal/diagnostics/errorcodes_gate_test.go` (`TestErrorCodesRegistryGate`) enforces bidirectional alignment between production source code under `internal/` and `cmd/`, `tests/contracts/error_codes/error_codes.json`, and this rendered document.
 
 ## Active Error Codes
 

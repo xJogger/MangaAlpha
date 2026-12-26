@@ -1,0 +1,187 @@
+{
+  "canonicalPreimage": {
+    "allowedRepos": [
+      "xJogger/MangaAlpha",
+      "xJogger/mangaalpha.koplugin"
+    ],
+    "domain": "mangaalpha-release-sig-v1",
+    "encoding": "utf-8",
+    "fields": [
+      "domain",
+      "repo",
+      "tag",
+      "sha256sums_sha256"
+    ],
+    "format": "mangaalpha-release-sig-v1\nrepo=\u003crepo\u003e\ntag=\u003ctag\u003e\nsha256sums_sha256=\u003clower_hex_sha256_of_raw_SHA256SUMS_bytes\u003e\n",
+    "lineEnding": "\n",
+    "tagPattern": "^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+  },
+  "contractVersion": "v1.0",
+  "files": {
+    "ed25519_verification_vectors.golden.json": "b1cc844e0b3757933835e813247dd6c25642abf078c482937b0c24ca5439a717"
+  },
+  "mirrorPolicy": {
+    "allowedAssetPatterns": {
+      "xJogger/MangaAlpha": [
+        "^mangaalpha_v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)_(linux|darwin)_(amd64|arm64)\\.tar\\.gz$",
+        "^mangaalpha_v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)_windows_(amd64|arm64)\\.zip$",
+        "^mangaalpha-arm64\\.apk$",
+        "^mangaalpha-eink\\.apk$",
+        "^SHA256SUMS$",
+        "^SHA256SUMS\\.sig$"
+      ],
+      "xJogger/mangaalpha.koplugin": [
+        "^mangaalpha\\.koplugin-v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.zip$",
+        "^SHA256SUMS$",
+        "^SHA256SUMS\\.sig$"
+      ]
+    },
+    "assetPolicyVectors": {
+      "allowed": [
+        {
+          "asset": "mangaalpha_v4.10.0_linux_amd64.tar.gz",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 35000000
+        },
+        {
+          "asset": "mangaalpha_v4.10.0_darwin_arm64.tar.gz",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 34000000
+        },
+        {
+          "asset": "mangaalpha_v4.10.0_windows_amd64.zip",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 36000000
+        },
+        {
+          "asset": "mangaalpha-arm64.apk",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 42000000
+        },
+        {
+          "asset": "mangaalpha-eink.apk",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 18000000
+        },
+        {
+          "asset": "SHA256SUMS",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 1024
+        },
+        {
+          "asset": "SHA256SUMS.sig",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 128
+        },
+        {
+          "asset": "mangaalpha.koplugin-v1.0.0.zip",
+          "repo": "xJogger/mangaalpha.koplugin",
+          "sizeBytes": 250000
+        }
+      ],
+      "rejected": [
+        {
+          "asset": "bangumi-archive.db",
+          "reason": "forbidden_extension_or_community_db",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 1000000
+        },
+        {
+          "asset": "gallery-index.sqlite",
+          "reason": "forbidden_extension_or_community_db",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 1000000
+        },
+        {
+          "asset": "ehtag-db.sqlite3",
+          "reason": "forbidden_extension_or_community_db",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 1000000
+        },
+        {
+          "asset": "bangumi-archive-2026.tar.zst",
+          "reason": "forbidden_extension_or_community_db",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 1000000
+        },
+        {
+          "asset": "gallery-bundle.7z",
+          "reason": "forbidden_extension_or_community_db",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 1000000
+        },
+        {
+          "asset": "ehtag_v1.0.0.zip",
+          "reason": "forbidden_community_db_substring",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 1000000
+        },
+        {
+          "asset": "../mangaalpha-arm64.apk",
+          "reason": "path_traversal",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 1024
+        },
+        {
+          "asset": "mangaalpha_v4.10.0_linux_amd64.tar.gz",
+          "reason": "exceeds_160mib_limit",
+          "repo": "xJogger/MangaAlpha",
+          "sizeBytes": 167772161
+        },
+        {
+          "asset": "mangaalpha-arm64.apk",
+          "reason": "cross_repo_asset_not_allowed",
+          "repo": "xJogger/mangaalpha.koplugin",
+          "sizeBytes": 1000000
+        }
+      ]
+    },
+    "forbiddenExtensions": [
+      ".db",
+      ".sqlite",
+      ".sqlite3",
+      ".zst",
+      ".7z"
+    ],
+    "forbiddenSubstrings": [
+      "ehtag",
+      "gallery",
+      "bangumi-archive"
+    ],
+    "maxFileBytes": 167772160
+  },
+  "requiredFields": {
+    "ed25519_verification_vectors.golden.json": [
+      "test_only_do_not_use_in_production",
+      "canonicalDomain",
+      "syntheticTestKey.test_only_do_not_use_in_production",
+      "syntheticTestKey.keyId",
+      "syntheticTestKey.algorithm",
+      "syntheticTestKey.seedHex",
+      "syntheticTestKey.publicKeyHex",
+      "cases"
+    ]
+  },
+  "schemaVersion": "1.0",
+  "strictVerificationRules": {
+    "algorithm": "Ed25519",
+    "fieldPrimePBigEndianHex": "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed",
+    "forbiddenLowOrderPointsHex": [
+      "0100000000000000000000000000000000000000000000000000000000000000",
+      "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "0000000000000000000000000000000000000000000000000000000000000000",
+      "0000000000000000000000000000000000000000000000000000000000000080",
+      "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+      "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+      "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+      "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"
+    ],
+    "orderLBigEndianHex": "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed",
+    "publicKeyBytes": 32,
+    "rejectLowOrderPublicKeys": true,
+    "rejectLowOrderSignatureR": true,
+    "rejectMalleableSGeL": true,
+    "rejectNonCanonicalYGeP": true,
+    "signatureBytes": 64
+  }
+}

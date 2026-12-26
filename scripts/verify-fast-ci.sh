@@ -146,7 +146,7 @@ if [[ "${privacy_rc}" -ne 0 || "${privacy_violations}" -ne 0 ]]; then
 fi
 echo "[PASS] privacy-history-scan.py --working-tree (0 violations)"
 
-echo "=== [fast_ci 2/12] Decisions ledger parity (scripts/verify-decisions.py) ==="
+echo "=== [fast_ci 2/12] Decisions ledger & error codes single-source parity ==="
 decisions_checked=false
 decisions_rc=0
 if [[ -f "${REPO_ROOT}/scripts/verify-decisions.py" ]]; then
@@ -165,6 +165,26 @@ elif [[ -f "${REPO_ROOT}/docs/DECISIONS.md" ]]; then
   exit 1
 else
   echo "[INFO] scripts/verify-decisions.py not present in fixture repo; skipping."
+fi
+
+error_codes_checked=false
+error_codes_rc=0
+if [[ -f "${REPO_ROOT}/scripts/sync-error-codes.py" ]]; then
+  error_codes_checked=true
+  (
+    cd "${REPO_ROOT}" \
+      && PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/sync-error-codes.py" --check
+  ) || error_codes_rc=$?
+  if [[ "${error_codes_rc}" -ne 0 ]]; then
+    echo "[FAIL] scripts/sync-error-codes.py --check failed (rc=${error_codes_rc})" >&2
+    exit "${error_codes_rc}"
+  fi
+  echo "[PASS] scripts/sync-error-codes.py --check"
+elif [[ -f "${REPO_ROOT}/tests/contracts/error_codes/error_codes.json" ]]; then
+  echo "[FAIL] tests/contracts/error_codes/error_codes.json exists but scripts/sync-error-codes.py is missing" >&2
+  exit 1
+else
+  echo "[INFO] scripts/sync-error-codes.py not present in fixture repo; skipping."
 fi
 
 # INVARIANT(§6.13): chain multi-statement subshells with explicit `&&` because `|| rc=$?` suppresses `set -e`.
@@ -393,6 +413,7 @@ fi
 
 metrics_json="$(PYTHONDONTWRITEBYTECODE=1 python3 - \
   "${privacy_rc}" "${privacy_violations}" "${decisions_checked}" "${decisions_rc}" \
+  "${error_codes_checked}" "${error_codes_rc}" \
   "${ui_bundle_rc}" "${ui_tsc_checked}" "${node_tests_rc}" "${py_tests_rc}" \
   "${cross_lang_parity_checked}" "${cross_lang_parity_rc}" \
   "${go_vet_rc}" "${go_vet_windows_rc}" \
@@ -408,23 +429,25 @@ print(json.dumps({
     "privacy_violations": int(sys.argv[2]),
     "decisions_checked": sys.argv[3] == "true",
     "decisions_rc": int(sys.argv[4]),
-    "ui_bundle_rc": int(sys.argv[5]),
-    "ui_tsc_checked": sys.argv[6] == "true",
-    "node_tests_rc": int(sys.argv[7]),
-    "py_tests_rc": int(sys.argv[8]),
-    "cross_lang_parity_checked": sys.argv[9] == "true",
-    "cross_lang_parity_rc": int(sys.argv[10]),
-    "go_vet_rc": int(sys.argv[11]),
-    "go_vet_windows_rc": int(sys.argv[12]),
-    "mobile_build_checked": sys.argv[13] == "true",
-    "mobile_build_rc": int(sys.argv[14]),
-    "golangci_lint_checked": sys.argv[15] == "true",
-    "golangci_lint_rc": int(sys.argv[16]),
-    "govulncheck_checked": sys.argv[17] == "true",
-    "govulncheck_rc": int(sys.argv[18]),
-    "docs_drift_checked": sys.argv[19] == "true",
-    "docs_drift_rc": int(sys.argv[20]),
-    "duration_seconds": int(sys.argv[21]),
+    "error_codes_checked": sys.argv[5] == "true",
+    "error_codes_rc": int(sys.argv[6]),
+    "ui_bundle_rc": int(sys.argv[7]),
+    "ui_tsc_checked": sys.argv[8] == "true",
+    "node_tests_rc": int(sys.argv[9]),
+    "py_tests_rc": int(sys.argv[10]),
+    "cross_lang_parity_checked": sys.argv[11] == "true",
+    "cross_lang_parity_rc": int(sys.argv[12]),
+    "go_vet_rc": int(sys.argv[13]),
+    "go_vet_windows_rc": int(sys.argv[14]),
+    "mobile_build_checked": sys.argv[15] == "true",
+    "mobile_build_rc": int(sys.argv[16]),
+    "golangci_lint_checked": sys.argv[17] == "true",
+    "golangci_lint_rc": int(sys.argv[18]),
+    "govulncheck_checked": sys.argv[19] == "true",
+    "govulncheck_rc": int(sys.argv[20]),
+    "docs_drift_checked": sys.argv[21] == "true",
+    "docs_drift_rc": int(sys.argv[22]),
+    "duration_seconds": int(sys.argv[23]),
 }, sort_keys=True))
 PY
 )"
