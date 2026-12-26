@@ -282,11 +282,14 @@
    * @param {any} code
    * @param {any} [fallbackMsg]
    * @param {number} [httpStatus]
+   * @param {string} [defaultTemplate]
    * @returns {string}
    */
-  function translateApiError(code, fallbackMsg, httpStatus) {
+  function translateApiError(code, fallbackMsg, httpStatus, defaultTemplate) {
     const normCode = typeof code === 'string' ? code.trim() : '';
     const fallback = fallbackMsg === null || fallbackMsg === undefined ? '' : String(fallbackMsg);
+    const statusTpl = typeof defaultTemplate === 'string' && defaultTemplate ? defaultTemplate : '请求失败 ({status})';
+    const hasStatus = typeof httpStatus === 'number' && Number.isFinite(httpStatus);
     const meta = getLocaleMeta();
     const errDict = resolveErrorDict(activeLocale);
     if (normCode && Object.prototype.hasOwnProperty.call(errDict, normCode) && errDict[normCode]) {
@@ -294,7 +297,7 @@
     }
     if (meta && meta.isSourceLocale) {
       if (fallback) return fallback;
-      if (httpStatus) return t('请求失败 ({status})', { status: httpStatus });
+      if (hasStatus) return t(statusTpl, { status: httpStatus });
       return normCode;
     }
     if (fallback) {
@@ -302,7 +305,7 @@
       if (Object.prototype.hasOwnProperty.call(dict, fallback)) return dict[fallback];
       if (!/^[A-Z][A-Z0-9_]{1,63}$/.test(fallback)) return fallback;
     }
-    if (httpStatus) return t('请求失败 ({status})', { status: httpStatus });
+    if (hasStatus) return t(statusTpl, { status: httpStatus });
     return fallback || normCode;
   }
 
@@ -326,8 +329,14 @@
     const { menu, btn, panel, reparented } = activeLangMenu;
     activeLangMenu = null;
     panel.hidden = true;
-    if (reparented && menu && typeof menu.appendChild === 'function') {
-      try { menu.appendChild(panel); } catch (_) {}
+    if (reparented) {
+      if (menu && menu.isConnected !== false && typeof menu.appendChild === 'function') {
+        try { menu.appendChild(panel); } catch (_) {}
+      } else if (typeof panel.remove === 'function') {
+        try { panel.remove(); } catch (_) {}
+      } else if (panel.parentNode && typeof panel.parentNode.removeChild === 'function') {
+        try { panel.parentNode.removeChild(panel); } catch (_) {}
+      }
     }
     if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-expanded', 'false');
     if (restoreFocus && btn.isConnected && typeof btn.focus === 'function') {
@@ -378,6 +387,17 @@
       }
       closeLangMenu(false);
     });
+    document.addEventListener('focusin', (ev) => {
+      if (!activeLangMenu) return;
+      const target = /** @type {Node | null} */ (ev && ev.target);
+      if (target && (activeLangMenu.btn === target || (typeof activeLangMenu.btn.contains === 'function' && activeLangMenu.btn.contains(target)))) {
+        return;
+      }
+      if (target && typeof activeLangMenu.panel.contains === 'function' && activeLangMenu.panel.contains(target)) {
+        return;
+      }
+      closeLangMenu(false);
+    });
     document.addEventListener('keydown', (ev) => {
       if (!activeLangMenu || !ev || ev.key !== 'Escape') return;
       if (typeof document.getElementById === 'function' && document.getElementById('confirm-backdrop')) return;
@@ -402,6 +422,9 @@
       closeLangMenu(false);
       return;
     }
+    if (MA && MA.core && typeof MA.core.closeActionMenu === 'function') {
+      MA.core.closeActionMenu(false);
+    }
     closeLangMenu(false);
     ensureGlobalMenuListeners();
     let reparented = false;
@@ -416,6 +439,12 @@
     panel.hidden = false;
     if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-expanded', 'true');
     positionLangMenu();
+    if (activeLangMenu && typeof panel.querySelector === 'function') {
+      const firstOpt = /** @type {HTMLElement | null} */ (panel.querySelector('[aria-checked="true"]') || panel.querySelector('[data-lang-option]'));
+      if (firstOpt && typeof firstOpt.focus === 'function') {
+        try { firstOpt.focus({ preventScroll: true }); } catch (_) { firstOpt.focus(); }
+      }
+    }
   }
 
   /**
@@ -452,6 +481,7 @@
 
   /** @param {any} [root] */
   function bindLangControls(root) {
+    closeLangMenu(false);
     const scope = root && typeof root.querySelectorAll === 'function'
       ? root
       : (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function' ? document : null);
@@ -472,8 +502,7 @@
           ? document.getElementById(panelId)
           : null) || (menu && typeof menu.querySelector === 'function' ? menu.querySelector('[data-lang-menu]') : null);
         if (!panel) return;
-        btn.onclick = (ev) => {
-          if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        btn.onclick = () => {
           toggleLangMenu(menu, btn, panel);
         };
         if (typeof panel.querySelectorAll === 'function') {
@@ -566,6 +595,16 @@
           }
         }
       });
+      window.addEventListener('pageshow', () => {
+        const nativeLang = readNativeUiLang();
+        if (nativeLang && readStoredUiLang() !== nativeLang) {
+          persistUiLang(nativeLang);
+        }
+        const next = nativeLang || readStoredUiLang() || DEFAULT_LOCALE;
+        if (next !== activeLocale) {
+          setUiLang(next, { persist: false, fromNative: true, rerender: true });
+        }
+      });
     }
   }
 
@@ -583,6 +622,7 @@
     t,
     translateApiError,
     formatDate,
+    closeLangMenu,
     renderLangControlHTML,
     bindLangControls,
   });

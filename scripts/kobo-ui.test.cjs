@@ -17,8 +17,13 @@ test('Kobo send is linked from account settings and uses its navigation highligh
   const topnav = app.match(/<nav class="topnav">([\s\S]*?)<\/nav>/)[1];
   assert.doesNotMatch(topnav, /href="\/kobo-send"/);
   assert.doesNotMatch(topnav, /<button\b|kobo|发送到\s*Kobo/i);
+  const unwrapLabel = (raw) => {
+    const t = raw.trim();
+    const m = /^\$\{esc\(_t\('([^']+)'\)\)\}$/.exec(t);
+    return m ? m[1] : t;
+  };
   const topnavLinks = [...topnav.matchAll(/<a\s+href="([^"]+)"[^>]*>([^<]+)<\/a>/g)]
-    .map(([, href, label]) => [href, label.trim()]);
+    .map(([, href, label]) => [href, unwrapLabel(label)]);
   assert.deepEqual(topnavLinks, [
     ['/', '书架'],
     ['/libraries', '浏览书库'],

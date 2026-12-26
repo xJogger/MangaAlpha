@@ -50,6 +50,10 @@ function createInteractiveDom() {
       dataset: {},
       children: [],
       parentElement: null,
+      get parentNode() { return el.parentElement; },
+      offsetWidth: 140,
+      scrollHeight: 90,
+      scrollTop: 0,
       classList: { add() {}, remove() {}, toggle() { return true; } },
       setAttribute(k, v) {
         attrs.set(k, String(v));
@@ -57,21 +61,44 @@ function createInteractiveDom() {
           el.id = String(v);
           byId.set(el.id, el);
         }
+        if (k === 'class') {
+          el.className = String(v);
+        }
       },
       getAttribute(k) {
         if (k === 'id' && el.id) return el.id;
+        if (k === 'class' && el.className) return el.className;
         return attrs.has(k) ? attrs.get(k) : null;
       },
       removeAttribute(k) { attrs.delete(k); },
       hasAttribute(k) { return attrs.has(k); },
       appendChild(child) {
         if (child) {
+          if (child.parentElement && Array.isArray(child.parentElement.children)) {
+            const prevIdx = child.parentElement.children.indexOf(child);
+            if (prevIdx >= 0) child.parentElement.children.splice(prevIdx, 1);
+          }
           child.parentElement = el;
           el.children.push(child);
         }
         return child;
       },
-      remove() {},
+      removeChild(child) {
+        if (child && Array.isArray(el.children)) {
+          const idx = el.children.indexOf(child);
+          if (idx >= 0) el.children.splice(idx, 1);
+          if (child.parentElement === el) child.parentElement = null;
+        }
+        return child;
+      },
+      remove() {
+        if (el.parentElement && typeof el.parentElement.removeChild === 'function') {
+          el.parentElement.removeChild(el);
+        }
+      },
+      getBoundingClientRect() {
+        return { top: 10, bottom: 40, left: 10, right: 100, width: 90, height: 30 };
+      },
       contains(node) {
         if (node === el) return true;
         return el.children.some((c) => c === node || (typeof c.contains === 'function' && c.contains(node)));
@@ -79,7 +106,7 @@ function createInteractiveDom() {
       closest(selector) {
         let cur = el;
         while (cur) {
-          if (selector === '[data-lang-control]' && cur.getAttribute?.('data-lang-control')) return cur;
+          if (matchesSimpleSelector(cur, selector)) return cur;
           cur = cur.parentElement;
         }
         return null;
@@ -107,6 +134,13 @@ function createInteractiveDom() {
 
   function matchesSimpleSelector(el, sel) {
     if (!el || !sel) return false;
+    const clsNotDisabled = /^\.([a-zA-Z0-9_-]+):not\(:disabled\)$/.exec(sel);
+    if (clsNotDisabled) {
+      return !el.disabled && String(el.className || '').split(/\s+/).includes(clsNotDisabled[1]);
+    }
+    if (sel.startsWith('.')) {
+      return String(el.className || '').split(/\s+/).includes(sel.slice(1));
+    }
     const attrMatch = /^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/.exec(sel);
     if (attrMatch) {
       const val = el.getAttribute?.(attrMatch[1]);
@@ -627,4 +661,430 @@ test('Web Reader ReaderHostI18n.ts enforces RawLocalStorage (forbids AppStorage.
   assert.equal(i18nExports.resolveReaderDayJsLocale(), 'zh-tw');
   assert.equal(docEl.lang, 'zh-TW');
   assert.equal(i18nExports.rt('返回书架'), '返回書架');
+});
+
+test('>=3 locale dropdown cleans up reparented body panel on closeActionMenu/bindLangControls/clearProtectedDom, excludes .action-menu, and closes on focusin outside', async () => {
+  const { dom, MA } = await bootFullSpaBundle();
+  MA.i18n.registerLocale(
+    {
+      code: 'zh-TW',
+      autonym: '繁體中文',
+      shortBadge: '繁',
+      dateLocale: 'zh-TW',
+      readerLocale: 'zh-Hant',
+      isSourceLocale: false,
+    },
+    () => ({ '书架': '書架' }),
+  );
+
+  const slot = dom.makeEl('div');
+  dom.appEl.appendChild(slot);
+  dom.parseLangControlInto(slot, MA.i18n.renderLangControlHTML({ id: 'lang-toggle-btn' }));
+  MA.i18n.bindLangControls(slot);
+
+  const langBtn = slot.querySelector('[data-lang-btn]');
+  const langPanel = slot.querySelector('[data-lang-menu]');
+  const langWrap = slot.querySelector('[data-lang-control]');
+  const langOpt = langPanel.querySelector('[data-lang-option="en"]');
+
+  // Opening reparents panel to document.body; closeActionMenu() must close & return it.
+  langBtn.click();
+  dom.doc.dispatchEvent('click', { target: langBtn });
+  assert.equal(langPanel.hidden, false);
+  assert.equal(dom.bodyEl.children.includes(langPanel), true);
+  assert.equal(langBtn.getAttribute('aria-expanded'), 'true');
+
+  MA.core.closeActionMenu(false);
+  assert.equal(langPanel.hidden, true);
+  assert.equal(dom.bodyEl.children.includes(langPanel), false);
+  assert.equal(langBtn.getAttribute('aria-expanded'), 'false');
+
+  // Re-open, then detach original container (simulating route DOM swap) and call bindLangControls():
+  // orphan panel in document.body must be destroyed cleanly.
+  langBtn.click();
+  assert.equal(dom.bodyEl.children.includes(langPanel), true);
+  langWrap.isConnected = false;
+  slot.children = [];
+  MA.i18n.bindLangControls(slot);
+  assert.equal(langPanel.hidden, true);
+  assert.equal(dom.bodyEl.children.includes(langPanel), false);
+
+  // Re-mount fresh lang control + an .action-menu to test mutual exclusion, clearProtectedDom, and focusin.
+  dom.parseLangControlInto(slot, MA.i18n.renderLangControlHTML({ id: 'lang-toggle-btn' }));
+  MA.i18n.bindLangControls(slot);
+  const langBtn2 = slot.querySelector('[data-lang-btn]');
+  const langPanel2 = slot.querySelector('[data-lang-menu]');
+  const langOpt2 = langPanel2.querySelector('[data-lang-option="en"]');
+
+  const actionMenu = dom.makeEl('div');
+  actionMenu.className = 'action-menu';
+  const actionTrigger = dom.makeEl('button');
+  actionTrigger.className = 'btn btn-sm action-menu-trigger';
+  const actionPanel = dom.makeEl('div');
+  actionPanel.className = 'action-menu-panel';
+  actionPanel.hidden = true;
+  const actionItem = dom.makeEl('button');
+  actionItem.className = 'action-menu-item';
+  actionPanel.appendChild(actionItem);
+  actionMenu.appendChild(actionTrigger);
+  actionMenu.appendChild(actionPanel);
+  dom.appEl.appendChild(actionMenu);
+
+  // Open .action-menu -> clicking langBtn2 closes .action-menu and keeps langPanel2 open (no stopPropagation needed).
+  dom.doc.dispatchEvent('click', { target: actionTrigger });
+  assert.equal(actionPanel.hidden, false);
+  assert.equal(dom.bodyEl.children.includes(actionPanel), true);
+
+  langBtn2.click();
+  dom.doc.dispatchEvent('click', { target: langBtn2 });
+  assert.equal(actionPanel.hidden, true);
+  assert.equal(dom.bodyEl.children.includes(actionPanel), false);
+  assert.equal(langPanel2.hidden, false);
+  assert.equal(dom.bodyEl.children.includes(langPanel2), true);
+
+  // Clicking .action-menu trigger closes langPanel2 and opens actionPanel.
+  dom.doc.dispatchEvent('click', { target: actionTrigger });
+  assert.equal(langPanel2.hidden, true);
+  assert.equal(dom.bodyEl.children.includes(langPanel2), false);
+  assert.equal(actionPanel.hidden, false);
+
+  // Open langPanel2 again -> focusin inside panel keeps it open; focusin outside closes it.
+  langBtn2.click();
+  dom.doc.dispatchEvent('click', { target: langBtn2 });
+  assert.equal(langPanel2.hidden, false);
+  dom.doc.dispatchEvent('focusin', { target: langOpt2 });
+  assert.equal(langPanel2.hidden, false);
+  const outsideBtn = dom.makeEl('button');
+  dom.doc.dispatchEvent('focusin', { target: outsideBtn });
+  assert.equal(langPanel2.hidden, true);
+  assert.equal(dom.bodyEl.children.includes(langPanel2), false);
+
+  // clearProtectedDom() must also close and remove reparented lang menu from document.body.
+  langBtn2.click();
+  assert.equal(langPanel2.hidden, false);
+  assert.equal(dom.bodyEl.children.includes(langPanel2), true);
+  MA.core.clearProtectedDom();
+  assert.equal(langPanel2.hidden, true);
+  assert.equal(dom.bodyEl.children.includes(langPanel2), false);
+  assert.ok(langOpt);
+});
+
+test('api(), xhrUploadFormData(), and xhrUploadChunk() translate non-JSON status and network errors cleanly in EN while preserving zh-CN', async () => {
+  const { win, MA } = await bootFullSpaBundle();
+  MA.state.auth = { claimed: true, authenticated: true, userId: 'admin', username: 'admin', isAdmin: true };
+
+  let nextXhrMode = 'status502';
+  class MockXHR {
+    constructor() {
+      this.status = 0;
+      this.responseText = '';
+      this.upload = {};
+    }
+    open() {}
+    setRequestHeader() {}
+    send() {
+      queueMicrotask(() => {
+        if (nextXhrMode === 'status502') {
+          this.status = 502;
+          this.responseText = '<html>502 Bad Gateway</html>';
+          this.onload && this.onload();
+        } else if (nextXhrMode === 'error') {
+          this.onerror && this.onerror();
+        } else if (nextXhrMode === 'abort') {
+          this.onabort && this.onabort();
+        } else if (nextXhrMode === 'timeout') {
+          this.ontimeout && this.ontimeout();
+        }
+      });
+    }
+  }
+  win.XMLHttpRequest = MockXHR;
+
+  // English mode: non-JSON 502 must translate to English template, never leak Chinese.
+  MA.i18n.setUiLang('en', { rerender: false });
+  win.fetch = async (url) => {
+    if (String(url).endsWith('/init')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({ uploadId: 'up-1', chunkBytes: 1024 }),
+        text: async () => JSON.stringify({ uploadId: 'up-1', chunkBytes: 1024 }),
+      };
+    }
+    return {
+      ok: false,
+      status: 502,
+      headers: { get: () => 'text/html' },
+      text: async () => '<html>502 Bad Gateway</html>',
+    };
+  };
+
+  await assert.rejects(() => MA.core.api('/api/v1/series'), (err) => {
+    assert.equal(err.status, 502);
+    assert.equal(err.message, 'Request failed (HTTP 502)');
+    return true;
+  });
+
+  nextXhrMode = 'status502';
+  await assert.rejects(() => MA.core.xhrUploadFormData('/admin/api/upload', {}), (err) => {
+    assert.equal(err.status, 502);
+    assert.equal(err.message, 'Upload failed (HTTP 502)');
+    return true;
+  });
+
+  nextXhrMode = 'error';
+  await assert.rejects(() => MA.core.xhrUploadFormData('/admin/api/upload', {}), (err) => {
+    assert.equal(err.message, 'Network error: upload interrupted');
+    return true;
+  });
+
+  nextXhrMode = 'abort';
+  await assert.rejects(() => MA.core.xhrUploadFormData('/admin/api/upload', {}), (err) => {
+    assert.equal(err.message, 'Upload canceled');
+    return true;
+  });
+
+  nextXhrMode = 'status502';
+  await assert.rejects(
+    () => MA.core.uploadFileInChunks({
+      baseURL: '/admin/api/chunks',
+      file: { name: 'a.cbz', size: 10, slice: () => ({ size: 10 }) },
+      retryDelays: [],
+    }),
+    (err) => {
+      assert.equal(err.status, 502);
+      assert.equal(err.message, 'Chunk upload failed (HTTP 502)');
+      return true;
+    },
+  );
+
+  nextXhrMode = 'error';
+  await assert.rejects(
+    () => MA.core.uploadFileInChunks({
+      baseURL: '/admin/api/chunks',
+      file: { name: 'a.cbz', size: 10, slice: () => ({ size: 10 }) },
+      retryDelays: [],
+    }),
+    (err) => {
+      assert.equal(err.message, 'Network error: chunk upload interrupted');
+      return true;
+    },
+  );
+
+  nextXhrMode = 'timeout';
+  await assert.rejects(
+    () => MA.core.uploadFileInChunks({
+      baseURL: '/admin/api/chunks',
+      file: { name: 'a.cbz', size: 10, slice: () => ({ size: 10 }) },
+      retryDelays: [],
+    }),
+    (err) => {
+      assert.equal(err.message, 'Chunk upload timed out');
+      return true;
+    },
+  );
+
+  // zh-CN mode preserves original Chinese messages 100%.
+  MA.i18n.setUiLang('zh-CN', { rerender: false });
+  await assert.rejects(() => MA.core.api('/api/v1/series'), (err) => {
+    assert.equal(err.message, '请求失败 (502)');
+    return true;
+  });
+  nextXhrMode = 'status502';
+  await assert.rejects(() => MA.core.xhrUploadFormData('/admin/api/upload', {}), (err) => {
+    assert.equal(err.message, '上传失败 (502)');
+    return true;
+  });
+  await assert.rejects(
+    () => MA.core.uploadFileInChunks({
+      baseURL: '/admin/api/chunks',
+      file: { name: 'a.cbz', size: 10, slice: () => ({ size: 10 }) },
+      retryDelays: [],
+    }),
+    (err) => {
+      assert.equal(err.message, '分片上传失败 (502)');
+      return true;
+    },
+  );
+});
+
+test('renderShell() translates all 7 desktop topnav items in EN mode', async () => {
+  const { dom, MA } = await bootFullSpaBundle();
+  MA.i18n.setUiLang('en', { rerender: false });
+
+  MA.state.auth = { claimed: true, authenticated: true, userId: 'admin', username: 'admin', isAdmin: true };
+  MA.core.renderShell('home', '<div id="page-content"></div>');
+  for (const label of ['Home', 'Libraries', 'Collections', 'Read Lists', 'History', 'Admin']) {
+    assert.match(dom.appEl.innerHTML, new RegExp(`>${label}</a>`), `expected desktop topnav item "${label}"`);
+  }
+
+  MA.state.auth = { claimed: true, authenticated: true, userId: 'u1', username: 'reader', isAdmin: false };
+  MA.core.renderShell('account', '<div id="page-content"></div>');
+  assert.match(dom.appEl.innerHTML, />Account<\/a>/, 'expected non-admin desktop topnav item "Account"');
+});
+
+test('SPA pageshow bfcache restore re-syncs language from localStorage and native bridge without recursion', async () => {
+  let nativeLang = '';
+  const nativeSetCalls = [];
+  const { win, dom, storage, MA } = await bootFullSpaBundle({
+    initialStorage: { fk115_ui_lang: 'zh-CN' },
+    androidBridge: {
+      getUiLang: () => nativeLang,
+      setUiLang: (code) => nativeSetCalls.push(code),
+    },
+  });
+
+  assert.equal(MA.i18n.getUiLang(), 'zh-CN');
+  // Simulate another tab/page switching fk115_ui_lang before bfcache restore.
+  storage._map.set('fk115_ui_lang', 'en');
+  let setItemCalls = 0;
+  const origSetItem = storage.setItem;
+  storage.setItem = (k, v) => {
+    setItemCalls += 1;
+    return origSetItem(k, v);
+  };
+
+  win.dispatchWindowEvent('pageshow', { persisted: true });
+  assert.equal(MA.i18n.getUiLang(), 'en');
+  assert.equal(dom.docEl.lang, 'en');
+  assert.deepEqual(nativeSetCalls, []);
+  assert.equal(setItemCalls, 0);
+
+  // Simulate Android native language change before bfcache restore.
+  nativeLang = 'zh-CN';
+  win.dispatchWindowEvent('pageshow', { persisted: true });
+  assert.equal(MA.i18n.getUiLang(), 'zh-CN');
+  assert.equal(dom.docEl.lang, 'zh-CN');
+  assert.equal(storage.getItem('fk115_ui_lang'), 'zh-CN');
+  assert.deepEqual(nativeSetCalls, []);
+});
+
+test('ReaderHostI18n.ts syncs Android native bridge + pageshow + __MA_SET_LANG__ without recursion, Day.js bypasses navigator.language, and reader-theme.js allows BCP-47 3rd locales', () => {
+  const hostI18nSrc = fs.readFileSync(path.join(READER_HOST_DIR, 'ReaderHostI18n.ts'), 'utf8');
+  const hostI18nEnSrc = fs.readFileSync(path.join(READER_HOST_DIR, 'ReaderHostI18nEn.ts'), 'utf8');
+  const themeJsSrc = fs.readFileSync(path.join(READER_HOST_DIR, 'reader-theme.js'), 'utf8');
+  const appThemeSrc = fs.readFileSync(path.join(READER_HOST_DIR, 'patches/AppThemeContext.tsx'), 'utf8');
+  const applyHostSrc = fs.readFileSync(APPLY_HOST_PATH, 'utf8');
+
+  // Verify Day.js patches in apply-host.py and AppThemeContext.tsx.
+  assert.match(applyHostSrc, /src\/lib\/dayjs\/LocaleImporter\.ts/);
+  assert.match(applyHostSrc, /export const getDayJsLocale = \(_locale\?: string\): DayJsLocale/);
+  assert.match(applyHostSrc, /src\/lib\/dayjs\/Setup\.ts/);
+  assert.match(applyHostSrc, /importDayJsLocale\(resolveReaderDayJsLocale\(\)\)/);
+  assert.match(appThemeSrc, /importDayJsLocale\(resolveReaderDayJsLocale\(/);
+  assert.match(appThemeSrc, /dayjs\.locale\(/);
+
+  // Behavioral test: ReaderHostI18n.ts native bridge + pageshow + __MA_SET_LANG__
+  const ts = loadTypeScriptAPI();
+  assert.ok(ts, 'TypeScript compiler API must be available');
+
+  const storage = createStorageMock();
+  const docEl = { lang: 'zh-CN', dataset: {} };
+  const listeners = new Map();
+  let nativeLang = 'en';
+  const nativeSetCalls = [];
+  const dispatchedEvents = [];
+
+  const mockWin = {
+    localStorage: storage,
+    navigator: { language: 'fr-FR', languages: ['fr-FR'] },
+    MangaAlphaAndroid: {
+      getUiLang: () => nativeLang,
+      setUiLang: (code) => nativeSetCalls.push(code),
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(ev) {
+      dispatchedEvents.push(ev.type);
+      for (const fn of (listeners.get(ev.type) || []).slice()) fn(ev);
+      return true;
+    },
+  };
+  const ctx = vm.createContext({
+    window: mockWin,
+    localStorage: storage,
+    document: { documentElement: docEl },
+    Event,
+    exports: {},
+  });
+  const transpile = (src, fileName) => ts.transpileModule(src, {
+    fileName,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+
+  const enExports = {};
+  vm.runInContext(`(function(exports){ ${transpile(hostI18nEnSrc, 'ReaderHostI18nEn.ts')} })`, ctx)(enExports);
+  const i18nExports = {};
+  vm.runInContext(`(function(exports, require){ ${transpile(hostI18nSrc, 'ReaderHostI18n.ts')} })`, ctx)(
+    i18nExports,
+    (spec) => {
+      if (spec === './ReaderHostI18nEn.ts') return enExports;
+      if (spec === './ReaderProgressAndStorageSync.ts') {
+        return {
+          UI_LANG_STORAGE_KEY: 'fk115_ui_lang',
+          RawLocalStorage: {
+            get: (k) => storage.getItem(k),
+            set: (k, v) => { storage.setItem(k, v); return true; },
+          },
+        };
+      }
+      throw new Error(`unexpected require: ${spec}`);
+    },
+  );
+
+  // resolveReaderUiLang prefers native bridge and mirrors into RawLocalStorage.
+  assert.equal(i18nExports.resolveReaderUiLang(), 'en');
+  assert.equal(storage.getItem('fk115_ui_lang'), 'en');
+  assert.deepEqual(nativeSetCalls, []);
+
+  // subscribeReaderUiLang listens to pageshow and re-syncs documentElement.lang.
+  let changeCount = 0;
+  const unsub = i18nExports.subscribeReaderUiLang(() => { changeCount += 1; });
+  nativeLang = 'zh-CN';
+  mockWin.dispatchEvent(new Event('pageshow'));
+  assert.equal(changeCount, 1);
+  assert.equal(docEl.lang, 'zh-CN');
+  assert.equal(storage.getItem('fk115_ui_lang'), 'zh-CN');
+
+  // window.__MA_SET_LANG__ === window.__fk115SetUiLangFromNative updates storage + lang + event without calling native.
+  assert.equal(typeof mockWin.__MA_SET_LANG__, 'function');
+  assert.equal(mockWin.__MA_SET_LANG__, mockWin.__fk115SetUiLangFromNative);
+  nativeLang = 'en';
+  mockWin.__MA_SET_LANG__('en');
+  assert.equal(storage.getItem('fk115_ui_lang'), 'en');
+  assert.equal(docEl.lang, 'en');
+  assert.ok(dispatchedEvents.includes('reader-lang-change'));
+  assert.equal(changeCount, 2);
+  assert.deepEqual(nativeSetCalls, []);
+  unsub();
+
+  // Behavioral test: reader-theme.js passes valid BCP-47 3rd locales (zh-TW / ja) to <html lang>
+  // and rejects invalid strings cleanly.
+  const runReaderTheme = (storedLang, initialTitle = '阅读器 · MangaAlpha') => {
+    const winTarget = new EventTarget();
+    winTarget.location = { pathname: '/reader/series/s1/book/b1' };
+    winTarget.matchMedia = () => Object.assign(new EventTarget(), { matches: false });
+    const themeDoc = {
+      title: initialTitle,
+      documentElement: { lang: 'zh-CN', dataset: {} },
+      getElementById: () => ({ href: '' }),
+    };
+    const themeStorage = createStorageMock(storedLang != null ? { fk115_ui_lang: storedLang } : {});
+    vm.runInNewContext(themeJsSrc, { window: winTarget, document: themeDoc, localStorage: themeStorage, Event });
+    return { lang: themeDoc.documentElement.lang, title: themeDoc.title };
+  };
+
+  assert.deepEqual(runReaderTheme('zh-TW'), { lang: 'zh-TW', title: '阅读器 · MangaAlpha' });
+  assert.deepEqual(runReaderTheme('ja'), { lang: 'ja', title: '阅读器 · MangaAlpha' });
+  assert.deepEqual(runReaderTheme('en'), { lang: 'en', title: 'Reader · MangaAlpha' });
+  assert.deepEqual(runReaderTheme('en', 'Custom Manga Title'), { lang: 'en', title: 'Custom Manga Title' });
+  assert.deepEqual(runReaderTheme('invalid;lang!'), { lang: 'zh-CN', title: '阅读器 · MangaAlpha' });
 });

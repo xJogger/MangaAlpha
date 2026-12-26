@@ -25,12 +25,20 @@ import { createAndSetTheme } from '@/features/theme/services/ThemeCreator.ts';
 import { DIRECTION_TO_CACHE } from '@/features/theme/ThemeDirectionCache.ts';
 import type { TAppThemeContext } from '@/features/theme/AppTheme.types.ts';
 import { ThemeMode } from '@/features/theme/AppTheme.types.ts';
+import dayjs from 'dayjs';
 import { getLanguageReadingDirection } from '@/lib/ISOLanguageUtil.ts';
+import { importDayJsLocale } from '@/lib/dayjs/LocaleImporter.ts';
 import { loadCatalog } from '@/i18n';
 import { defaultPromiseErrorHandler } from '@/lib/DefaultPromiseErrorHandler.ts';
 import { Notifications } from '@/base/notification/Notifications.ts';
 import { getShelfThemeMode, subscribeToShelfTheme } from '@/host/patches/ReaderRoutingAndThemePatch.ts';
-import { resolveReaderSuwayomiLocale, subscribeReaderUiLang, syncReaderDocumentLang } from '@/host/ReaderHostI18n.ts';
+import {
+    resolveReaderDayJsLocale,
+    resolveReaderSuwayomiLocale,
+    resolveReaderUiLang,
+    subscribeReaderUiLang,
+    syncReaderDocumentLang,
+} from '@/host/ReaderHostI18n.ts';
 
 export const AppThemeContext = React.createContext<TAppThemeContext>({
     appTheme: 'default',
@@ -56,7 +64,8 @@ export const AppThemeContextProvider = ({ children }: { children: ReactNode }) =
         getTheme(serverAppTheme, customThemes),
     );
     const themeMode = useSyncExternalStore(subscribeToShelfTheme, getShelfThemeMode);
-    const activeCatalogLocale = useSyncExternalStore(subscribeReaderUiLang, resolveReaderSuwayomiLocale);
+    const activeUiLang = useSyncExternalStore(subscribeReaderUiLang, resolveReaderUiLang);
+    const activeCatalogLocale = resolveReaderSuwayomiLocale(activeUiLang);
 
     const directionRef = useRef<Direction>('ltr');
     const [systemThemeMode, setSystemThemeMode] = useState<ThemeMode>(MediaQuery.getSystemThemeMode());
@@ -105,9 +114,18 @@ export const AppThemeContextProvider = ({ children }: { children: ReactNode }) =
     }, []);
 
     useEffect(() => {
-        syncReaderDocumentLang();
+        let active = true;
+        syncReaderDocumentLang(activeUiLang);
         loadCatalog(activeCatalogLocale).catch(defaultPromiseErrorHandler('AppThemeContextProvider::loadCatalog'));
-    }, [activeCatalogLocale]);
+        importDayJsLocale(resolveReaderDayJsLocale(activeUiLang))
+            .then((l) => {
+                if (active) dayjs.locale(l);
+            })
+            .catch(defaultPromiseErrorHandler('AppThemeContextProvider::importDayJsLocale'));
+        return () => {
+            active = false;
+        };
+    }, [activeUiLang, activeCatalogLocale]);
 
     useEffect(() => {
         if (!areMetadataServerSettingsReady) return;

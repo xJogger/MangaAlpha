@@ -7,31 +7,13 @@
   const pendingI18nOps = [];
   /** @type {MangaAlphaInternal} */
   const MA = (window.__MA_INTERNAL__ = {
-    state: /** @type {any} */ (null),
-    core: /** @type {any} */ ({}),
+    state: /** @type {any} */ (null), core: /** @type {any} */ ({}), shelf: /** @type {any} */ ({}), admin: /** @type {any} */ ({}),
     i18n: /** @type {any} */ ({
-      locales: [],
-      byCode: {},
-      _pending: pendingI18nOps,
-      registerLocale(meta, dictLoader, errorDictLoader) {
-        pendingI18nOps.push({ kind: 'register', meta, dictLoader, errorDictLoader });
-      },
-      extendLocale(code, dictOrLoader, errorDictOrLoader) {
-        pendingI18nOps.push({ kind: 'extend', code, dictOrLoader, errorDictOrLoader });
-      },
-      t: (k, vars) => {
-        if (k == null) return '';
-        let out = String(k);
-        if (vars && typeof vars === 'object') {
-          out = out.replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (
-            Object.prototype.hasOwnProperty.call(vars, n) && vars[n] != null ? String(vars[n]) : m
-          ));
-        }
-        return out;
-      },
+      locales: [], byCode: {}, _pending: pendingI18nOps,
+      registerLocale: (meta, dictLoader, errorDictLoader) => { pendingI18nOps.push({ kind: 'register', meta, dictLoader, errorDictLoader }); },
+      extendLocale: (code, dictOrLoader, errorDictOrLoader) => { pendingI18nOps.push({ kind: 'extend', code, dictOrLoader, errorDictOrLoader }); },
+      t: (k, v) => (k == null ? '' : String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m))),
     }),
-    shelf: /** @type {any} */ ({}),
-    admin: /** @type {any} */ ({}),
   });
 
   // <shard-imports>
@@ -193,20 +175,9 @@
   /** @type {MAState} */
   const state = {
     auth: {
-      claimed: true,
-      authenticated: false,
-      userId: '',
-      username: '',
-      role: '',
-      isAdmin: false,
-      allowNsfw: false,
-      showNsfw: false,
-      allLibraries: false,
-      authorizedLibrariesCount: 0,
-      hasHiddenLibraries: false,
-      version: '',
-      codename: '',
-      codenameQuote: '',
+      claimed: true, authenticated: false, userId: '', username: '', role: '', isAdmin: false,
+      allowNsfw: false, showNsfw: false, allLibraries: false, authorizedLibrariesCount: 0,
+      hasHiddenLibraries: false, version: '', codename: '', codenameQuote: '',
     },
     themeMode: localStorage.getItem(THEME_MODE_KEY) || 'auto',
     theme: 'dark',
@@ -1123,12 +1094,12 @@
     const data = ct.includes('application/json') ? await resp.json() : await resp.text();
     throwIfAborted();
     if (!resp.ok) {
-      const msg = (data && typeof data === 'object' && (data.message || data.error)) || `请求失败 (${resp.status})`;
-      const err = new Error(msg);
+      const rawMsg = (data && typeof data === 'object' && (data.message || data.error)) || '';
+      const err = new Error(rawMsg || `请求失败 (${resp.status})`);
       err.status = resp.status;
       err.code = data && (data.code || data.error);
       if (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.translateApiError === 'function') {
-        err.message = MA.i18n.translateApiError(err.code, msg, resp.status);
+        err.message = MA.i18n.translateApiError(err.code, rawMsg, resp.status);
       }
       throw err;
     }
@@ -1165,11 +1136,7 @@
       clearProtectedDom();
     } else {
       const app = typeof document !== 'undefined' ? document.getElementById('app') : null;
-      if (app) {
-        app.innerHTML = '';
-        if (app.style) app.style.visibility = '';
-        if (typeof app.removeAttribute === 'function') app.removeAttribute('inert');
-      }
+      if (app) { app.innerHTML = ''; if (app.style) app.style.visibility = ''; app.removeAttribute?.('inert'); }
       if (typeof document !== 'undefined') document.title = 'MangaAlpha';
     }
     if (!state.authRecovering) {
@@ -1190,30 +1157,15 @@
     const isSetupRequired = data?.error === 'SETUP_REQUIRED' || data?.code === 'SETUP_REQUIRED';
     state.auth = {
       claimed: isSetupRequired ? false : Boolean(state.auth && state.auth.claimed),
-      authenticated: false,
-      recoveredUnauthorized: !isSetupRequired && Boolean(state.auth && state.auth.claimed),
-      userId: '',
-      username: '',
-      role: '',
-      isAdmin: false,
-      allowNsfw: false,
-      showNsfw: false,
-      allLibraries: false,
-      authorizedLibrariesCount: 0,
-      hasHiddenLibraries: false,
-      version: '',
-      codename: '',
-      codenameQuote: '',
+      authenticated: false, recoveredUnauthorized: !isSetupRequired && Boolean(state.auth && state.auth.claimed),
+      userId: '', username: '', role: '', isAdmin: false, allowNsfw: false, showNsfw: false,
+      allLibraries: false, authorizedLibrariesCount: 0, hasHiddenLibraries: false, version: '', codename: '', codenameQuote: '',
     };
     if (typeof clearProtectedDom === 'function') {
       clearProtectedDom();
     } else {
       const app = typeof document !== 'undefined' ? document.getElementById('app') : null;
-      if (app) {
-        app.innerHTML = '';
-        if (app.style) app.style.visibility = '';
-        if (typeof app.removeAttribute === 'function') app.removeAttribute('inert');
-      }
+      if (app) { app.innerHTML = ''; if (app.style) app.style.visibility = ''; app.removeAttribute?.('inert'); }
       if (typeof document !== 'undefined') document.title = 'MangaAlpha';
     }
     if (isSetupRequired) {
@@ -1501,17 +1453,18 @@
           resolve(data);
           return;
         }
-        const msg = (data && typeof data === 'object' && (data.message || data.error)) || `上传失败 (${xhr.status})`;
-        const err = new Error(msg);
+        const rawMsg = (data && typeof data === 'object' && (data.message || data.error)) || '';
+        const err = new Error(rawMsg || `上传失败 (${xhr.status})`);
         err.status = xhr.status;
         err.code = data && (data.code || data.error);
         if (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.translateApiError === 'function') {
-          err.message = MA.i18n.translateApiError(err.code, msg, xhr.status);
+          err.message = MA.i18n.translateApiError(err.code, rawMsg, xhr.status, '上传失败 ({status})');
         }
         reject(err);
       };
-      xhr.onerror = () => reject(new Error('网络错误，上传中断'));
-      xhr.onabort = () => reject(new Error('上传已取消'));
+      const _t = typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t : (k) => String(k);
+      xhr.onerror = () => reject(new Error(_t('网络错误，上传中断')));
+      xhr.onabort = () => reject(new Error(_t('上传已取消')));
       xhr.send(formData);
     });
   }
@@ -1586,24 +1539,25 @@
           resolve(data);
           return;
         }
-        const msg = (data && typeof data === 'object' && (data.message || data.error)) || `分片上传失败 (${xhr.status})`;
-        const err = new Error(msg);
+        const rawMsg = (data && typeof data === 'object' && (data.message || data.error)) || '';
+        const err = new Error(rawMsg || `分片上传失败 (${xhr.status})`);
         err.status = xhr.status;
         err.code = data && (data.code || data.error);
         if (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.translateApiError === 'function') {
-          err.message = MA.i18n.translateApiError(err.code, msg, xhr.status);
+          err.message = MA.i18n.translateApiError(err.code, rawMsg, xhr.status, '分片上传失败 ({status})');
         }
         if (xhr.status === 0) err.transient = true;
         reject(err);
       };
+      const _t = typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t : (k) => String(k);
       xhr.onerror = () => {
-        const err = new Error('网络错误，分片上传中断');
+        const err = new Error(_t('网络错误，分片上传中断'));
         err.status = 0;
         err.transient = true;
         reject(err);
       };
       xhr.ontimeout = () => {
-        const err = new Error('分片上传超时');
+        const err = new Error(_t('分片上传超时'));
         err.status = 0;
         err.isTimeout = true;
         err.transient = true;
@@ -1749,12 +1703,19 @@
   let activeActionMenu = null;
 
   function closeActionMenu(restoreFocus = false) {
+    if (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.closeLangMenu === 'function') {
+      MA.i18n.closeLangMenu(false);
+    }
     if (!activeActionMenu) return;
     const { menu, trigger, panel } = activeActionMenu;
     activeActionMenu = null;
     if (typeof state === 'object' && state) state.activeActionMenu = null;
     panel.hidden = true;
-    menu.appendChild(panel);
+    if (menu && menu.isConnected !== false && typeof menu.appendChild === 'function') {
+      menu.appendChild(panel);
+    } else if (typeof panel.remove === 'function') {
+      panel.remove();
+    }
     trigger.setAttribute('aria-expanded', 'false');
     if (restoreFocus && trigger.isConnected) trigger.focus({ preventScroll: true });
   }
@@ -1909,14 +1870,14 @@
             <span>MangaAlpha</span>
           </a>
           <nav class="topnav">
-            <a href="/" data-nav class="${activeNav === 'home' ? 'active' : ''}">书架</a>
-            <a href="/libraries" data-nav class="${activeNav === 'libraries' ? 'active' : ''}">浏览书库</a>
-            <a href="/collections" data-nav class="${activeNav === 'collections' ? 'active' : ''}">收藏夹</a>
-            <a href="/readlists" data-nav class="${activeNav === 'readlists' ? 'active' : ''}">阅读列表</a>
-            <a href="/history" data-nav class="${activeNav === 'history' ? 'active' : ''}">历史</a>
+            <a href="/" data-nav class="${activeNav === 'home' ? 'active' : ''}">${esc(_t('书架'))}</a>
+            <a href="/libraries" data-nav class="${activeNav === 'libraries' ? 'active' : ''}">${esc(_t('浏览书库'))}</a>
+            <a href="/collections" data-nav class="${activeNav === 'collections' ? 'active' : ''}">${esc(_t('收藏夹'))}</a>
+            <a href="/readlists" data-nav class="${activeNav === 'readlists' ? 'active' : ''}">${esc(_t('阅读列表'))}</a>
+            <a href="/history" data-nav class="${activeNav === 'history' ? 'active' : ''}">${esc(_t('历史'))}</a>
             ${admin
-              ? `<a href="/admin" data-nav class="${activeNav === 'admin' ? 'active' : ''}">管理后台</a>`
-              : `<a href="/account" data-nav class="${activeNav === 'account' ? 'active' : ''}">账号设置</a>`}
+              ? `<a href="/admin" data-nav class="${activeNav === 'admin' ? 'active' : ''}">${esc(_t('管理后台'))}</a>`
+              : `<a href="/account" data-nav class="${activeNav === 'account' ? 'active' : ''}">${esc(_t('账号设置'))}</a>`}
           </nav>
           <form class="topbar-search" id="global-search-form">
             <span class="search-icon">⌕</span>
@@ -2182,20 +2143,10 @@
           : await callSetup();
         state.authCheckedAt = 0;
         state.auth = {
-          claimed: true,
-          authenticated: true,
-          userId: res.userId || 'admin',
-          username: res.username,
-          role: res.role || 'admin',
-          isAdmin: true,
-          allowNsfw: true,
-          showNsfw: false,
-          allLibraries: true,
-          authorizedLibrariesCount: Number(res.authorizedLibrariesCount || 0),
-          hasHiddenLibraries: Boolean(res.hasHiddenLibraries),
-          version: res.version || '',
-          codename: res.codename || '',
-          codenameQuote: res.codenameQuote || '',
+          claimed: true, authenticated: true, userId: res.userId || 'admin', username: res.username,
+          role: res.role || 'admin', isAdmin: true, allowNsfw: true, showNsfw: false, allLibraries: true,
+          authorizedLibrariesCount: Number(res.authorizedLibrariesCount || 0), hasHiddenLibraries: Boolean(res.hasHiddenLibraries),
+          version: res.version || '', codename: res.codename || '', codenameQuote: res.codenameQuote || '',
         };
         bumpCoverVersion();
         state.libraries = [];
@@ -2265,20 +2216,11 @@
           : await callLogin();
         state.authCheckedAt = 0;
         state.auth = {
-          claimed: true,
-          authenticated: true,
-          userId: res.userId || '',
-          username: res.username,
-          role: res.role || 'user',
-          isAdmin: Boolean(res.isAdmin),
-          allowNsfw: Boolean(res.allowNsfw),
-          showNsfw: Boolean(res.showNsfw),
-          allLibraries: Boolean(res.allLibraries),
-          authorizedLibrariesCount: Number(res.authorizedLibrariesCount || 0),
-          hasHiddenLibraries: Boolean(res.hasHiddenLibraries),
-          version: res.version || '',
-          codename: res.codename || '',
-          codenameQuote: res.codenameQuote || '',
+          claimed: true, authenticated: true, userId: res.userId || '', username: res.username,
+          role: res.role || 'user', isAdmin: Boolean(res.isAdmin), allowNsfw: Boolean(res.allowNsfw),
+          showNsfw: Boolean(res.showNsfw), allLibraries: Boolean(res.allLibraries),
+          authorizedLibrariesCount: Number(res.authorizedLibrariesCount || 0), hasHiddenLibraries: Boolean(res.hasHiddenLibraries),
+          version: res.version || '', codename: res.codename || '', codenameQuote: res.codenameQuote || '',
         };
         bumpCoverVersion();
         state.libraries = [];

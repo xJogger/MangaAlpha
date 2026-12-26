@@ -21,6 +21,13 @@ export interface ReaderLocaleEntry {
     getDict: () => Record<string, string>;
 }
 
+type ReaderHostWindow = Window & {
+    MangaAlphaAndroid?: { getUiLang?: () => string };
+    FK115AndroidBridge?: { getAppLanguage?: () => string };
+    __MA_SET_LANG__?: (code: string) => string;
+    __fk115SetUiLangFromNative?: (code: string) => string;
+};
+
 export const DEFAULT_READER_UI_LANG = 'zh-CN';
 export const DEFAULT_SUWAYOMI_CATALOG_LOCALE = 'zh-Hans';
 export const DEFAULT_READER_DAYJS_LOCALE = 'zh-cn';
@@ -79,9 +86,39 @@ export function listReaderLocales(): ReaderLocaleEntry[] {
     return Object.keys(READER_LOCALE_REGISTRY).map((code) => READER_LOCALE_REGISTRY[code]);
 }
 
+function readNativeReaderUiLang(): string {
+    if (typeof window === 'undefined') return '';
+    const hostWin = window as ReaderHostWindow;
+    try {
+        if (hostWin.MangaAlphaAndroid && typeof hostWin.MangaAlphaAndroid.getUiLang === 'function') {
+            const raw = hostWin.MangaAlphaAndroid.getUiLang();
+            if (isSupportedReaderLocale(raw)) return raw.trim();
+        }
+    } catch {
+        // Ignore restricted bridge contexts.
+    }
+    try {
+        if (hostWin.FK115AndroidBridge && typeof hostWin.FK115AndroidBridge.getAppLanguage === 'function') {
+            const raw = hostWin.FK115AndroidBridge.getAppLanguage();
+            if (isSupportedReaderLocale(raw)) return raw.trim();
+        }
+    } catch {
+        // Ignore restricted bridge contexts.
+    }
+    return '';
+}
+
 // Always read shared shelf language key directly via RawLocalStorage (never AppStorage.local,
-// which auto-deletes unprefixed non-JSON strings). Deterministic default is 'zh-CN'.
+// which auto-deletes unprefixed non-JSON strings). Prefer Android native host bridge when present;
+// deterministic default is 'zh-CN'.
 export function resolveReaderUiLang(): string {
+    const nativeLang = readNativeReaderUiLang();
+    if (nativeLang) {
+        if (RawLocalStorage.get(UI_LANG_STORAGE_KEY) !== nativeLang) {
+            RawLocalStorage.set(UI_LANG_STORAGE_KEY, nativeLang);
+        }
+        return nativeLang;
+    }
     const stored = RawLocalStorage.get(UI_LANG_STORAGE_KEY);
     if (isSupportedReaderLocale(stored)) {
         return stored.trim();
@@ -126,16 +163,41 @@ export function subscribeReaderUiLang(onChange: () => void): () => void {
             onChange();
         }
     };
-    const handleCustom = () => {
+    const handleChange = () => {
         syncReaderDocumentLang();
         onChange();
     };
     window.addEventListener('storage', handleStorage);
-    window.addEventListener('reader-lang-change', handleCustom);
+    window.addEventListener('reader-lang-change', handleChange);
+    window.addEventListener('pageshow', handleChange);
     return () => {
         window.removeEventListener('storage', handleStorage);
-        window.removeEventListener('reader-lang-change', handleCustom);
+        window.removeEventListener('reader-lang-change', handleChange);
+        window.removeEventListener('pageshow', handleChange);
     };
+}
+
+// Native-to-web push hook inside /reader/*: updates local storage + <html lang> and notifies
+// subscribers without ever echoing back to native setUiLang (prevents recursion loops).
+function applyReaderUiLangFromNative(code: string): string {
+    const next = isSupportedReaderLocale(code) ? code.trim() : DEFAULT_READER_UI_LANG;
+    RawLocalStorage.set(UI_LANG_STORAGE_KEY, next);
+    syncReaderDocumentLang(next);
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        try {
+            const ev = typeof Event === 'function' ? new Event('reader-lang-change') : ({ type: 'reader-lang-change' } as Event);
+            window.dispatchEvent(ev);
+        } catch {
+            // Ignore restricted event environments.
+        }
+    }
+    return next;
+}
+
+if (typeof window !== 'undefined') {
+    const hostWin = window as ReaderHostWindow;
+    hostWin.__fk115SetUiLangFromNative = applyReaderUiLangFromNative;
+    hostWin.__MA_SET_LANG__ = hostWin.__fk115SetUiLangFromNative;
 }
 
 function loadDict(code: string): Record<string, string> {

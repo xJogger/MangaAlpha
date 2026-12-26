@@ -1372,6 +1372,9 @@
     if (typeof closeConfirmModal === 'function') {
       try { closeConfirmModal(false); } catch (_) { /* ignore */ }
     }
+    if (typeof closeActionMenu === 'function') {
+      try { closeActionMenu(false); } catch (_) { /* ignore */ }
+    }
     if (typeof stopPolling === 'function') {
       try { stopPolling(); } catch (_) { /* ignore */ }
     }

@@ -171,8 +171,9 @@ interface MAI18nNamespace {
     opts?: { fromNative?: boolean; persist?: boolean; rerender?: boolean; forceRerender?: boolean; notifyNative?: boolean },
   ) => string;
   t: (key: any, vars?: Record<string, any>) => string;
-  translateApiError: (code: any, fallbackMsg?: any, httpStatus?: number) => string;
+  translateApiError: (code: any, fallbackMsg?: any, httpStatus?: number, defaultTemplate?: string) => string;
   formatDate: (ts: any, opts?: Intl.DateTimeFormatOptions) => string;
+  closeLangMenu?: (restoreFocus?: boolean) => void;
   renderLangControlHTML: (opts?: { id?: string }) => string;
   bindLangControls: (root?: any) => void;
 }

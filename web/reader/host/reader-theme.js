@@ -43,21 +43,39 @@
     }
 
     let lastLang = '';
+    const validLangRe = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
 
     function syncLang() {
         let rawLang = '';
         try {
-            rawLang = String(localStorage.getItem(langKey) || '').trim();
+            let nativeLang = '';
+            if (window.MangaAlphaAndroid && typeof window.MangaAlphaAndroid.getUiLang === 'function') {
+                nativeLang = String(window.MangaAlphaAndroid.getUiLang() || '').trim();
+            } else if (window.FK115AndroidBridge && typeof window.FK115AndroidBridge.getAppLanguage === 'function') {
+                nativeLang = String(window.FK115AndroidBridge.getAppLanguage() || '').trim();
+            }
+            if (validLangRe.test(nativeLang)) rawLang = nativeLang;
         } catch {
-            // Storage can be unavailable in restricted browser contexts.
+            // Ignore restricted bridge contexts.
         }
-        const uiLang = Object.prototype.hasOwnProperty.call(langTitles, rawLang) ? rawLang : 'zh-CN';
+        if (!rawLang) {
+            try {
+                rawLang = String(localStorage.getItem(langKey) || '').trim();
+            } catch {
+                // Storage can be unavailable in restricted browser contexts.
+            }
+        }
+        const uiLang = validLangRe.test(rawLang) ? rawLang : 'zh-CN';
         document.documentElement.lang = uiLang;
         if (lastLang !== uiLang) {
             lastLang = uiLang;
             const currentTitle = document.title;
-            if (!currentTitle || currentTitle === langTitles['zh-CN'] || currentTitle === langTitles.en) {
-                document.title = langTitles[uiLang];
+            const isDefaultTitle = !currentTitle || Object.keys(langTitles).some((code) => currentTitle === langTitles[code]);
+            if (isDefaultTitle) {
+                const nextTitle = Object.prototype.hasOwnProperty.call(langTitles, uiLang)
+                    ? langTitles[uiLang]
+                    : langTitles['zh-CN'];
+                if (nextTitle) document.title = nextTitle;
             }
             window.dispatchEvent(new Event('reader-lang-change'));
         }
