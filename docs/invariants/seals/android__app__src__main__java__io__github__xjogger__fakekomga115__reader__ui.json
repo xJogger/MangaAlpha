@@ -4,19 +4,19 @@
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderAppBars.kt": {
       "file_count": 1,
       "kind": "file",
-      "prod_sha256": "8f8e719ebbacbb41a1d95ecfd8fcf652fced51b7142c6b99174a4904277647f5",
+      "prod_sha256": "4e3dd2827c40bfdfb0946fb03135c32c299aa598bca1729b0f88b1fa763a6df3",
       "reason": "Declarative reader chrome bars and chapter navigators using theme tokens only, zero hidden invariants"
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderOverlays.kt": {
       "file_count": 1,
       "kind": "file",
-      "prod_sha256": "ba0ea5863eab06904897cf99b6fd168a8fde31f6448de9e412155d510af71f2c",
+      "prod_sha256": "4ed2d004656610092eb1a04faaf1e253e48b405e4034db6e7c7c11307ec3a5ec",
       "reason": "Declarative reader overlay and EPUB card UI using theme colorScheme tokens, zero cross-layer state coupling"
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderSettingsSheet.kt": {
       "file_count": 1,
       "kind": "file",
-      "prod_sha256": "1cf17d038aab0ac931d68e8def122f577e635cd3d73fb5c4ad5e094b0b622217",
+      "prod_sha256": "f40966a3ae120efbe76eee72c68536d6b6b3908a2385a924f0f03ec07b058072",
       "reason": "Declarative reader settings sheet with Tab 3 color-filter aligned e-ink offload blocks, pure B&W and zero alpha in e-ink mode"
     }
   }

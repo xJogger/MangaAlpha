@@ -1,5 +1,7 @@
 package io.github.xjogger.fakekomga115.eink
 
+import io.github.xjogger.fakekomga115.i18n.AppErrorMessages
+import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
@@ -198,7 +200,7 @@ internal class EinkBookshelfApi(
     suspend fun collection(collectionId: String): EinkCollectionItem {
         val url = urlBuilder("api", "v1", "collections", collectionId).build()
         val body = executeJson("GET", url, jsonBody = null)
-        return parseCollection(JSONObject(body)) ?: throw IOException("收藏夹数据格式无效")
+        return parseCollection(JSONObject(body)) ?: throw IOException(AppStrings.tr("收藏夹数据格式无效"))
     }
 
     suspend fun collectionSeries(
@@ -237,7 +239,7 @@ internal class EinkBookshelfApi(
     suspend fun readList(readListId: String): EinkReadListItem {
         val url = urlBuilder("api", "v1", "readlists", readListId).build()
         val body = executeJson("GET", url, jsonBody = null)
-        return parseReadList(JSONObject(body)) ?: throw IOException("阅读列表数据格式无效")
+        return parseReadList(JSONObject(body)) ?: throw IOException(AppStrings.tr("阅读列表数据格式无效"))
     }
 
     suspend fun readListBooks(
@@ -279,7 +281,7 @@ internal class EinkBookshelfApi(
     suspend fun series(seriesId: String): EinkSeriesItem {
         val url = urlBuilder("api", "v1", "series", seriesId).build()
         val body = executeJson("GET", url, jsonBody = null)
-        return parseSeries(JSONObject(body)) ?: throw IOException("作品数据格式无效")
+        return parseSeries(JSONObject(body)) ?: throw IOException(AppStrings.tr("作品数据格式无效"))
     }
 
     suspend fun seriesVersions(seriesId: String): EinkVersionsResponse {
@@ -325,7 +327,7 @@ internal class EinkBookshelfApi(
     ): String = withContext(Dispatchers.IO) {
         val urlString = url.toString()
         if (!origin.contains(urlString)) {
-            throw IOException("服务器地址与当前连接不一致")
+            throw IOException(AppStrings.tr("服务器地址与当前连接不一致"))
         }
         val builder = Request.Builder()
             .url(url)
@@ -382,7 +384,11 @@ internal class EinkBookshelfApi(
                     throw EinkHttpException(
                         statusCode = 401,
                         errorCode = parsedErr.first,
-                        serverMessage = parsedErr.second.ifBlank { "用户名或密码不正确" },
+                        serverMessage = AppErrorMessages.resolveForApi(
+                            parsedErr.first,
+                            parsedErr.second,
+                            AppStrings.tr("用户名或密码不正确"),
+                        ),
                     )
                 }
                 if (status !in 200..299) {
@@ -395,7 +401,11 @@ internal class EinkBookshelfApi(
                     throw EinkHttpException(
                         statusCode = status,
                         errorCode = parsedErr.first,
-                        serverMessage = parsedErr.second.ifBlank { "请求失败（HTTP $status）" },
+                        serverMessage = AppErrorMessages.resolveForApi(
+                            parsedErr.first,
+                            parsedErr.second,
+                            AppStrings.trf("请求失败（HTTP %d）", status),
+                        ),
                     )
                 }
                 rawBody

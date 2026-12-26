@@ -70,6 +70,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.i18n.AppStrings
+import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
+import io.github.xjogger.fakekomga115.i18n.ctr
+import io.github.xjogger.fakekomga115.i18n.ctrOption
+import io.github.xjogger.fakekomga115.i18n.ctrf
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.model.BubbleDisplayStyle
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
@@ -189,6 +194,8 @@ internal fun ReaderSettingsSheet(
     onClearSeriesEinkOffload: (() -> Unit)? = null,
     hasEinkOffloadOverride: Boolean = false,
 ) {
+    @Suppress("UNUSED_VARIABLE")
+    val activeLang = LocalAppLanguage.current
     val einkMode = LocalReaderEinkMode.current
     val colorPreview = selectedTab == ReaderColorTab
     val scrim = if (colorPreview || einkMode) Color.Transparent else Color.Black.copy(alpha = 0.48f)
@@ -290,7 +297,7 @@ internal fun ReaderSettingsSheet(
         key(selectedTab, controls.perSeries) {
             val scope = einkScopeBlocks(controls)
             EinkModalSheet(
-                onDismiss, "阅读设置", scrim, colorPreview,
+                onDismiss, ctr("阅读设置"), scrim, colorPreview,
                 header = { ReaderSettingsTabs(selectedTab, onTabChange) },
                 blocks = scope + blocks.items,
                 pinnedCount = scope.size,
@@ -325,7 +332,7 @@ private fun ReaderSettingsTabs(
     onTabChange: (Int) -> Unit,
     onDismiss: (() -> Unit)? = null,
 ) {
-    val labels = listOf("阅读模式", "常规", "色彩滤镜")
+    val labels = listOf(ctr("阅读模式"), ctr("常规"), ctr("色彩滤镜"))
     if (LocalReaderEinkMode.current) {
         val colors = MaterialTheme.colorScheme
         Row(
@@ -352,7 +359,7 @@ private fun ReaderSettingsTabs(
                     }
                 }
             }
-            if (onDismiss != null) EinkButton("关闭", onClick = onDismiss)
+            if (onDismiss != null) EinkButton(ctr("关闭"), onClick = onDismiss)
         }
     } else {
         PrimaryTabRow(
@@ -384,20 +391,22 @@ internal fun ReaderQuickSettingsSheet(
     controls: ReaderSettingControls,
     onDismiss: () -> Unit,
 ) {
+    @Suppress("UNUSED_VARIABLE")
+    val activeLang = LocalAppLanguage.current
     val isMode = setting == ReaderQuickSetting.MODE
-    val label = if (isMode) "阅读模式" else "屏幕旋转"
-    val current = if (isMode) effectiveMode.label else effectiveOrientation.label
+    val label = if (isMode) ctr("阅读模式") else ctr("屏幕旋转")
+    val current = if (isMode) ctr(effectiveMode.label) else ctr(effectiveOrientation.label)
     val einkMode = LocalReaderEinkMode.current
     val blocks = SettingBlocks(einkMode).apply {
         if (isMode) {
             choices(null, "mode", config.mode, ReadingMode.entries, { modeLabel(it, fallbackMode) }, controls, onDismiss)
         } else {
-            choices(null, "orientation", config.orientation, ReaderOrientation.entries, { it.label }, controls, onDismiss)
+            choices(null, "orientation", config.orientation, ReaderOrientation.entries, { AppStrings.tr(it.label) }, controls, onDismiss)
         }
     }
     val currentBlock: @Composable () -> Unit = {
         Text(
-            "当前：$current",
+            ctrf("当前：%s", current),
             Modifier.padding(vertical = 4.dp),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.bodySmall,
@@ -448,15 +457,15 @@ internal fun ReaderModalSheet(
 private fun einkScopeBlocks(controls: ReaderSettingControls): List<@Composable () -> Unit> = buildList {
     add {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            EinkButton("当前系列", selected = controls.perSeries) {
+            EinkButton(ctr("当前系列"), selected = controls.perSeries) {
                 if (!controls.perSeries) controls.onScope(true)
             }
-            EinkButton("全局默认", selected = !controls.perSeries) {
+            EinkButton(ctr("全局默认"), selected = !controls.perSeries) {
                 if (controls.perSeries) controls.onScope(false)
             }
         }
     }
-    if (controls.hasAnyOverride) add { EinkButton("重置本系列覆盖", onClick = controls.onReset) }
+    if (controls.hasAnyOverride) add { EinkButton(ctr("重置本系列覆盖"), onClick = controls.onReset) }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -470,15 +479,15 @@ private fun ScopeControls(controls: ReaderSettingControls) {
         ReaderFilterChip(
             selected = controls.perSeries,
             onClick = { if (!controls.perSeries) controls.onScope(true) },
-            label = { Text("当前系列") },
+            label = { Text(ctr("当前系列")) },
         )
         ReaderFilterChip(
             selected = !controls.perSeries,
             onClick = { if (controls.perSeries) controls.onScope(false) },
-            label = { Text("全局默认") },
+            label = { Text(ctr("全局默认")) },
         )
         if (controls.hasAnyOverride) {
-            ReaderTextButton(onClick = controls.onReset) { Text("重置本系列覆盖") }
+            ReaderTextButton(onClick = controls.onReset) { Text(ctr("重置本系列覆盖")) }
         }
     }
 }
@@ -489,45 +498,45 @@ private fun SettingBlocks.readingModePage(
     fallbackMode: ReadingMode,
     controls: ReaderSettingControls,
 ) {
-    choices("阅读模式", "mode", config.mode, ReadingMode.entries, { modeLabel(it, fallbackMode) }, controls)
-    choices("屏幕旋转", "orientation", config.orientation, ReaderOrientation.entries, { it.label }, controls)
+    choices(AppStrings.tr("阅读模式"), "mode", config.mode, ReadingMode.entries, { modeLabel(it, fallbackMode) }, controls)
+    choices(AppStrings.tr("屏幕旋转"), "orientation", config.orientation, ReaderOrientation.entries, { AppStrings.tr(it.label) }, controls)
     if (effectiveMode.isWebtoonType) {
-        numberSetting("侧边留白", "webtoonSidePadding", config.webtoonSidePadding, 0..25, controls, suffix = "%")
-        toggle("双击缩放", "webtoonDoubleTapZoom", config.webtoonDoubleTapZoom, controls)
-        toggle("禁止缩小至原宽以下", "webtoonDisableZoomOut", config.webtoonDisableZoomOut, controls)
-        toggle("自动裁切白边", "cropBordersWebtoon", config.cropBordersWebtoon, controls)
-        toggle("宽幅双页自动拆分", "webtoonDualPageSplit", config.webtoonDualPageSplit, controls)
+        numberSetting(AppStrings.tr("侧边留白"), "webtoonSidePadding", config.webtoonSidePadding, 0..25, controls, suffix = "%")
+        toggle(AppStrings.tr("双击缩放"), "webtoonDoubleTapZoom", config.webtoonDoubleTapZoom, controls)
+        toggle(AppStrings.tr("禁止缩小至原宽以下"), "webtoonDisableZoomOut", config.webtoonDisableZoomOut, controls)
+        toggle(AppStrings.tr("自动裁切白边"), "cropBordersWebtoon", config.cropBordersWebtoon, controls)
+        toggle(AppStrings.tr("宽幅双页自动拆分"), "webtoonDualPageSplit", config.webtoonDualPageSplit, controls)
         if (config.webtoonDualPageSplit) {
-            toggle("反转拆分顺序", "webtoonDualPageInvert", config.webtoonDualPageInvert, controls)
+            toggle(AppStrings.tr("反转拆分顺序"), "webtoonDualPageInvert", config.webtoonDualPageInvert, controls)
         } else {
-            toggle("旋转宽幅双页适配屏幕", "webtoonDualPageRotate", config.webtoonDualPageRotate, controls)
+            toggle(AppStrings.tr("旋转宽幅双页适配屏幕"), "webtoonDualPageRotate", config.webtoonDualPageRotate, controls)
             if (config.webtoonDualPageRotate) {
-                toggle("反向旋转 180°", "webtoonDualPageRotateInvert", config.webtoonDualPageRotateInvert, controls)
+                toggle(AppStrings.tr("反向旋转 180°"), "webtoonDualPageRotateInvert", config.webtoonDualPageRotateInvert, controls)
             }
         }
-        choices("点击区域方案", "webtoonTapLayout", config.webtoonTapLayout, TapLayout.entries, { it.label }, controls)
-        choices("点击区翻转", "webtoonTapInvert", config.webtoonTapInvert, TapInvert.entries, { it.label }, controls)
+        choices(AppStrings.tr("点击区域方案"), "webtoonTapLayout", config.webtoonTapLayout, TapLayout.entries, { AppStrings.tr(it.label) }, controls)
+        choices(AppStrings.tr("点击区翻转"), "webtoonTapInvert", config.webtoonTapInvert, TapInvert.entries, { AppStrings.tr(it.label) }, controls)
     } else {
-        choices("缩放类型", "scaleType", config.scaleType, ScaleType.entries, { it.label }, controls)
-        choices("缩放起始位置", "zoomStart", config.zoomStart, ZoomStart.entries, { it.label }, controls)
-        toggle("横屏自动缩放宽图", "landscapeZoom", config.landscapeZoom, controls)
-        toggle("点击翻页优先平移宽图", "navigateToPan", config.navigateToPan, controls)
-        toggle("自动裁切白边", "cropBordersPager", config.cropBordersPager, controls)
-        toggle("宽幅双页自动拆分", "dualPageSplit", config.dualPageSplit, controls)
+        choices(AppStrings.tr("缩放类型"), "scaleType", config.scaleType, ScaleType.entries, { AppStrings.tr(it.label) }, controls)
+        choices(AppStrings.tr("缩放起始位置"), "zoomStart", config.zoomStart, ZoomStart.entries, { AppStrings.tr(it.label) }, controls)
+        toggle(AppStrings.tr("横屏自动缩放宽图"), "landscapeZoom", config.landscapeZoom, controls)
+        toggle(AppStrings.tr("点击翻页优先平移宽图"), "navigateToPan", config.navigateToPan, controls)
+        toggle(AppStrings.tr("自动裁切白边"), "cropBordersPager", config.cropBordersPager, controls)
+        toggle(AppStrings.tr("宽幅双页自动拆分"), "dualPageSplit", config.dualPageSplit, controls)
         if (config.dualPageSplit) {
-            toggle("反转拆分顺序", "dualPageInvert", config.dualPageInvert, controls)
+            toggle(AppStrings.tr("反转拆分顺序"), "dualPageInvert", config.dualPageInvert, controls)
         } else {
-            toggle("旋转宽幅双页适配屏幕", "dualPageRotateToFit", config.dualPageRotateToFit, controls)
+            toggle(AppStrings.tr("旋转宽幅双页适配屏幕"), "dualPageRotateToFit", config.dualPageRotateToFit, controls)
             if (config.dualPageRotateToFit) {
-                toggle("反向旋转 180°", "dualPageRotateToFitInvert", config.dualPageRotateToFitInvert, controls)
+                toggle(AppStrings.tr("反向旋转 180°"), "dualPageRotateToFitInvert", config.dualPageRotateToFitInvert, controls)
             }
-            choices("单页并排合并双页", "spreadCombine", config.spreadCombine, SpreadCombineMode.entries, { it.label }, controls)
+            choices(AppStrings.tr("单页并排合并双页"), "spreadCombine", config.spreadCombine, SpreadCombineMode.entries, { AppStrings.trContext("opt", it.label) }, controls)
             if (config.spreadCombine != SpreadCombineMode.NONE) {
-                toggle("双页首页单放", "shiftDoublePages", config.shiftDoublePages, controls)
+                toggle(AppStrings.tr("双页首页单放"), "shiftDoublePages", config.shiftDoublePages, controls)
             }
         }
-        choices("点击区域方案", "pagerTapLayout", config.pagerTapLayout, TapLayout.entries, { it.label }, controls)
-        choices("点击区翻转", "pagerTapInvert", config.pagerTapInvert, TapInvert.entries, { it.label }, controls)
+        choices(AppStrings.tr("点击区域方案"), "pagerTapLayout", config.pagerTapLayout, TapLayout.entries, { AppStrings.tr(it.label) }, controls)
+        choices(AppStrings.tr("点击区翻转"), "pagerTapInvert", config.pagerTapInvert, TapInvert.entries, { AppStrings.tr(it.label) }, controls)
     }
 }
 
@@ -538,15 +547,16 @@ private fun SettingBlocks.lowBandwidthBlocks(
     saving: Boolean,
     onChange: (Boolean) -> Unit,
 ) {
+    val scopeText = AppStrings.tr(LowBandwidthScope)
     val detail = when {
-        state?.policy == "force_on" -> "管理员已全服强制开启"
-        state == null -> "当前服务器的省流设置不可用"
+        state?.policy == "force_on" -> AppStrings.tr("管理员已全服强制开启")
+        state == null -> AppStrings.tr("当前服务器的省流设置不可用")
         else -> null
     }
-    val inlineDescriptions = if (einkMode) emptyList() else listOfNotNull(LowBandwidthScope, detail)
+    val inlineDescriptions = if (einkMode) emptyList() else listOfNotNull(scopeText, detail)
     add { LowBandwidthToggle(state, saving, onChange, inlineDescriptions) }
     if (einkMode) {
-        add { LowBandwidthDescription(LowBandwidthScope) }
+        add { LowBandwidthDescription(scopeText) }
         if (detail != null) add { LowBandwidthDescription(detail) }
     }
 }
@@ -569,7 +579,7 @@ private fun LowBandwidthToggle(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text("省流模式（压缩至 1280px）", style = MaterialTheme.typography.bodyMedium)
+            Text(ctr("省流模式（压缩至 1280px）"), style = MaterialTheme.typography.bodyMedium)
             for (description in descriptions) LowBandwidthDescription(description)
         }
         SettingSwitch(checked, enabled)
@@ -600,35 +610,35 @@ private fun SettingBlocks.generalSettingsPage(
 ) {
     if (einkMode) {
         // Common e-ink controls aligned across Android and KOReader (D3).
-        toggle("显示底部页码", "showPageNumber", config.showPageNumber, controls)
-        toggle("始终显示切卷过渡页", "alwaysShowChapterTransition", config.alwaysShowChapterTransition, controls)
-        toggle("显示点击区引导", "showTapZonesOverlay", config.showTapZonesOverlay, controls)
-        toggle("反转音量键", "invertVolumeKeys", config.invertVolumeKeys, controls)
-        toggle("全刷消残影频率", "flashOnPageChange", config.flashOnPageChange, controls)
+        toggle(AppStrings.tr("显示底部页码"), "showPageNumber", config.showPageNumber, controls)
+        toggle(AppStrings.tr("始终显示切卷过渡页"), "alwaysShowChapterTransition", config.alwaysShowChapterTransition, controls)
+        toggle(AppStrings.tr("显示点击区引导"), "showTapZonesOverlay", config.showTapZonesOverlay, controls)
+        toggle(AppStrings.tr("反转音量键"), "invertVolumeKeys", config.invertVolumeKeys, controls)
+        toggle(AppStrings.tr("全刷消残影频率"), "flashOnPageChange", config.flashOnPageChange, controls)
         if (config.flashOnPageChange) {
-            numberSetting("全刷间隔", "flashEveryPages", config.flashEveryPages, 1..10, controls, suffix = " 页")
+            numberSetting(AppStrings.tr("全刷间隔"), "flashEveryPages", config.flashEveryPages, 1..10, controls, suffix = AppStrings.tr(" 页"))
         } else {
-            add { Text("默认每 $EinkDefaultFlashInterval 次翻页全刷一次。", style = MaterialTheme.typography.bodySmall) }
+            add { Text(ctrf("默认每 %d 次翻页全刷一次。", EinkDefaultFlashInterval), style = MaterialTheme.typography.bodySmall) }
         }
         // Android-specific e-ink controls.
         if (showLowBandwidth) {
             lowBandwidthBlocks(lowBandwidthState, savingLowBandwidth, onLowBandwidthChange)
         }
-        choices("缩放采样", "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { it.label }, controls)
+        choices(AppStrings.tr("缩放采样"), "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { AppStrings.tr(it.label) }, controls)
         if (showWaterRipple) {
             choices(
-                "水波纹翻页", "waterRippleMode", config.waterRippleMode, WaterRippleMode.entries, { it.label },
+                AppStrings.tr("水波纹翻页"), "waterRippleMode", config.waterRippleMode, WaterRippleMode.entries, { AppStrings.trContext("opt", it.label) },
                 controls.copy(perSeries = false),
             )
         }
-        toggle("全屏沉浸模式", "fullscreen", config.fullscreen, controls)
-        if (config.fullscreen) toggle("延伸至刘海/挖孔区域", "drawUnderCutout", config.drawUnderCutout, controls)
-        toggle("保持屏幕常亮", "keepScreenOn", config.keepScreenOn, controls)
-        choices("页码按钮位置", "navBarMode", config.navBarMode, NavBarMode.entries, { it.label }, controls)
+        toggle(AppStrings.tr("全屏沉浸模式"), "fullscreen", config.fullscreen, controls)
+        if (config.fullscreen) toggle(AppStrings.tr("延伸至刘海/挖孔区域"), "drawUnderCutout", config.drawUnderCutout, controls)
+        toggle(AppStrings.tr("保持屏幕常亮"), "keepScreenOn", config.keepScreenOn, controls)
+        choices(AppStrings.tr("页码按钮位置"), "navBarMode", config.navBarMode, NavBarMode.entries, { AppStrings.tr(it.label) }, controls)
         if (config.navBarMode != NavBarMode.BOTTOM) {
-            numberSetting("侧栏高度", "verticalNavHeightPercent", config.verticalNavHeightPercent, 65..100, controls, suffix = "%")
+            numberSetting(AppStrings.tr("侧栏高度"), "verticalNavHeightPercent", config.verticalNavHeightPercent, 65..100, controls, suffix = "%")
             if (config.navBarMode == NavBarMode.PORTRAIT_VERTICAL || config.navBarMode == NavBarMode.LANDSCAPE_VERTICAL) {
-                toggle("侧栏靠右", "verticalNavSideRight", config.verticalNavSideRight, controls)
+                toggle(AppStrings.tr("侧栏靠右"), "verticalNavSideRight", config.verticalNavSideRight, controls)
             }
         }
         bubbleSettingsBlocks(
@@ -640,54 +650,54 @@ private fun SettingBlocks.generalSettingsPage(
             bubbleUnavailableReason = bubbleUnavailableReason,
         )
         if (onMarkEinkProbeBaseline != null && onReportEinkProbe != null) {
-            add { Text("墨水屏硬件探测（免 ADB）", style = MaterialTheme.typography.titleSmall) }
+            add { Text(ctr("墨水屏硬件探测（免 ADB）"), style = MaterialTheme.typography.titleSmall) }
             add {
                 Text(
                     when {
-                        einkProbeBusy -> "正在探测并上报硬件信息…"
-                        einkProbeBaselineMarked -> "已记录基线，切换系统阅读器翻页后可切回上报"
-                        else -> "先记录基线，切到系统阅读器翻页后再切回上报"
+                        einkProbeBusy -> ctr("正在探测并上报硬件信息…")
+                        einkProbeBaselineMarked -> ctr("已记录基线，切换系统阅读器翻页后可切回上报")
+                        else -> ctr("先记录基线，切到系统阅读器翻页后再切回上报")
                     },
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
             add {
-                EinkButton("记录基线（翻页前点）", Modifier.fillMaxWidth(), enabled = !einkProbeBusy) {
+                EinkButton(ctr("记录基线（翻页前点）"), Modifier.fillMaxWidth(), enabled = !einkProbeBusy) {
                     onMarkEinkProbeBaseline()
                 }
             }
             add {
-                EinkButton("探测并上报硬件信息", Modifier.fillMaxWidth(), enabled = !einkProbeBusy) {
+                EinkButton(ctr("探测并上报硬件信息"), Modifier.fillMaxWidth(), enabled = !einkProbeBusy) {
                     onReportEinkProbe()
                 }
             }
         }
         return
     }
-    choices("背景颜色", "background", config.background, ReaderBackground.entries, { it.label }, controls)
-    choices("缩放采样", "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { it.label }, controls)
-    toggle("翻页平滑动画", "pageTransitions", config.pageTransitions, controls)
+    choices(AppStrings.tr("背景颜色"), "background", config.background, ReaderBackground.entries, { AppStrings.tr(it.label) }, controls)
+    choices(AppStrings.tr("缩放采样"), "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { AppStrings.tr(it.label) }, controls)
+    toggle(AppStrings.tr("翻页平滑动画"), "pageTransitions", config.pageTransitions, controls)
     if (showWaterRipple) {
         choices(
-            "水波纹翻页", "waterRippleMode", config.waterRippleMode, WaterRippleMode.entries, { it.label },
+            AppStrings.tr("水波纹翻页"), "waterRippleMode", config.waterRippleMode, WaterRippleMode.entries, { AppStrings.trContext("opt", it.label) },
             controls.copy(perSeries = false),
         )
     }
-    toggle("显示底部页码", "showPageNumber", config.showPageNumber, controls)
-    toggle("全屏沉浸模式", "fullscreen", config.fullscreen, controls)
-    if (config.fullscreen) toggle("延伸至刘海/挖孔区域", "drawUnderCutout", config.drawUnderCutout, controls)
-    toggle("保持屏幕常亮", "keepScreenOn", config.keepScreenOn, controls)
-    toggle("始终显示切卷过渡页", "alwaysShowChapterTransition", config.alwaysShowChapterTransition, controls)
-    toggle("显示点击区彩色引导", "showTapZonesOverlay", config.showTapZonesOverlay, controls)
-    choices("进度滑块位置", "navBarMode", config.navBarMode, NavBarMode.entries, { it.label }, controls)
+    toggle(AppStrings.tr("显示底部页码"), "showPageNumber", config.showPageNumber, controls)
+    toggle(AppStrings.tr("全屏沉浸模式"), "fullscreen", config.fullscreen, controls)
+    if (config.fullscreen) toggle(AppStrings.tr("延伸至刘海/挖孔区域"), "drawUnderCutout", config.drawUnderCutout, controls)
+    toggle(AppStrings.tr("保持屏幕常亮"), "keepScreenOn", config.keepScreenOn, controls)
+    toggle(AppStrings.tr("始终显示切卷过渡页"), "alwaysShowChapterTransition", config.alwaysShowChapterTransition, controls)
+    toggle(AppStrings.tr("显示点击区彩色引导"), "showTapZonesOverlay", config.showTapZonesOverlay, controls)
+    choices(AppStrings.tr("进度滑块位置"), "navBarMode", config.navBarMode, NavBarMode.entries, { AppStrings.tr(it.label) }, controls)
     if (config.navBarMode != NavBarMode.BOTTOM) {
-        numberSetting("侧面滑块高度", "verticalNavHeightPercent", config.verticalNavHeightPercent, 65..100, controls, suffix = "%")
+        numberSetting(AppStrings.tr("侧面滑块高度"), "verticalNavHeightPercent", config.verticalNavHeightPercent, 65..100, controls, suffix = "%")
         if (config.navBarMode == NavBarMode.PORTRAIT_VERTICAL || config.navBarMode == NavBarMode.LANDSCAPE_VERTICAL) {
-            toggle("侧面滑块靠右", "verticalNavSideRight", config.verticalNavSideRight, controls)
+            toggle(AppStrings.tr("侧面滑块靠右"), "verticalNavSideRight", config.verticalNavSideRight, controls)
         }
     }
-    toggle("音量键翻页", "volumeKeys", config.volumeKeys, controls)
-    if (config.volumeKeys) toggle("反转音量键", "invertVolumeKeys", config.invertVolumeKeys, controls)
+    toggle(AppStrings.tr("音量键翻页"), "volumeKeys", config.volumeKeys, controls)
+    if (config.volumeKeys) toggle(AppStrings.tr("反转音量键"), "invertVolumeKeys", config.invertVolumeKeys, controls)
     bubbleSettingsBlocks(
         bubbleConfig = config.bubbleConfig,
         controls = controls,
@@ -696,13 +706,13 @@ private fun SettingBlocks.generalSettingsPage(
         hasBubbleOverride = hasBubbleOverride,
         bubbleUnavailableReason = bubbleUnavailableReason,
     )
-    toggle("墨水屏刷新消残影", "flashOnPageChange", config.flashOnPageChange, controls)
+    toggle(AppStrings.tr("墨水屏刷新消残影"), "flashOnPageChange", config.flashOnPageChange, controls)
     if (config.flashOnPageChange) {
-        choices("闪屏颜色", "flashColor", config.flashColor, FlashColor.entries, { it.label }, controls)
-        numberSetting("闪屏时长", "flashDurationMillis", config.flashDurationMillis, 100..1500, controls, step = 50, suffix = " ms")
-        numberSetting("闪屏间隔", "flashEveryPages", config.flashEveryPages, 1..10, controls, suffix = " 页")
+        choices(AppStrings.tr("闪屏颜色"), "flashColor", config.flashColor, FlashColor.entries, { AppStrings.tr(it.label) }, controls)
+        numberSetting(AppStrings.tr("闪屏时长"), "flashDurationMillis", config.flashDurationMillis, 100..1500, controls, step = 50, suffix = " ms")
+        numberSetting(AppStrings.tr("闪屏间隔"), "flashEveryPages", config.flashEveryPages, 1..10, controls, suffix = AppStrings.tr(" 页"))
     }
-    add { Text("默认阅读器", style = MaterialTheme.typography.titleSmall) }
+    add { Text(ctr("默认阅读器"), style = MaterialTheme.typography.titleSmall) }
     add { DefaultReaderChoices(config, controls) }
 }
 
@@ -746,13 +756,13 @@ private fun SettingBlocks.bubbleSettingsBlocks(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            "气泡点击放大",
+                            ctr("气泡点击放大"),
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.onSurface,
                         )
                         if (bubbleUnavailableReason != null) {
                             Text(
-                                bubbleUnavailableReason,
+                                ctr(bubbleUnavailableReason),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurfaceVariant,
                             )
@@ -760,7 +770,7 @@ private fun SettingBlocks.bubbleSettingsBlocks(
                     }
                     if (unavailable) {
                         Text(
-                            "不可用",
+                            ctr("不可用"),
                             Modifier
                                 .background(colors.surface)
                                 .border(1.dp, colors.outline)
@@ -773,42 +783,42 @@ private fun SettingBlocks.bubbleSettingsBlocks(
                     }
                 }
                 if (!unavailable && controls.perSeries && hasBubbleOverride && onClearSeriesBubbleConfig != null) {
-                    EinkButton("沿用全局", onClick = onClearSeriesBubbleConfig)
+                    EinkButton(ctr("沿用全局"), onClick = onClearSeriesBubbleConfig)
                 }
             }
         }
         if (unavailable || !safeBubble.isSmartBubbleActive) return
-        add { Text("气泡展示样式", style = MaterialTheme.typography.titleSmall) }
+        add { Text(ctr("气泡展示样式"), style = MaterialTheme.typography.titleSmall) }
         BubbleDisplayStyle.entries.chunked(2).forEach { row ->
             add {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     row.forEach { style ->
-                        EinkButton(style.label, Modifier.weight(1f), selected = safeBubble.displayStyle == style) {
+                        EinkButton(ctr(style.label), Modifier.weight(1f), selected = safeBubble.displayStyle == style) {
                             update(safeBubble.copy(displayStyle = style))
                         }
                     }
                 }
             }
         }
-        add { Text("气泡触发方式", style = MaterialTheme.typography.titleSmall) }
+        add { Text(ctr("气泡触发方式"), style = MaterialTheme.typography.titleSmall) }
         BubbleTriggerMode.entries.chunked(2).forEach { row ->
             add {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     row.forEach { mode ->
-                        EinkButton(mode.label, Modifier.weight(1f), selected = safeBubble.triggerMode == mode) {
+                        EinkButton(ctr(mode.label), Modifier.weight(1f), selected = safeBubble.triggerMode == mode) {
                             update(safeBubble.copy(triggerMode = mode))
                         }
                     }
                 }
             }
         }
-        add { Text("气泡默认倍率", style = MaterialTheme.typography.titleSmall) }
+        add { Text(ctr("气泡默认倍率"), style = MaterialTheme.typography.titleSmall) }
         BUBBLE_ZOOM_OPTIONS.chunked(2).forEach { row ->
             add {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     row.forEach { (zoomValue, label) ->
                         val selected = isZoomOptionSelected(safeBubble, zoomValue)
-                        EinkButton(label, Modifier.weight(1f), selected = selected) {
+                        EinkButton(ctr(label), Modifier.weight(1f), selected = selected) {
                             update(safeBubble.copy(zoom = zoomValue))
                         }
                     }
@@ -817,7 +827,7 @@ private fun SettingBlocks.bubbleSettingsBlocks(
         }
         add {
             SimpleToggleRow(
-                title = "显示气泡轮廓提示",
+                title = ctr("显示气泡轮廓提示"),
                 checked = safeBubble.showOutlines,
                 onCheckedChange = { update(safeBubble.copy(showOutlines = it)) },
             )
@@ -837,9 +847,9 @@ private fun SettingBlocks.bubbleSettingsBlocks(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("页面局部放大", style = MaterialTheme.typography.titleSmall)
+                Text(ctr("页面局部放大"), style = MaterialTheme.typography.titleSmall)
                 if (controls.perSeries && hasBubbleOverride && onClearSeriesBubbleConfig != null) {
-                    ReaderTextButton(onClick = onClearSeriesBubbleConfig) { Text("沿用全局") }
+                    ReaderTextButton(onClick = onClearSeriesBubbleConfig) { Text(ctr("沿用全局")) }
                 }
             }
             @OptIn(ExperimentalLayoutApi::class)
@@ -856,7 +866,7 @@ private fun SettingBlocks.bubbleSettingsBlocks(
                                 update(safeBubble.withMagnifierMode(mode))
                             }
                         },
-                        label = { Text(mode.label) },
+                        label = { Text(ctrOption(mode.label)) },
                         modifier = Modifier
                             .testTag("magnifier_mode_${mode.wireValue}")
                             .then(if (disabled) Modifier.alpha(0.45f) else Modifier),
@@ -866,7 +876,7 @@ private fun SettingBlocks.bubbleSettingsBlocks(
             }
             if (bubbleUnavailableReason != null) {
                 Text(
-                    "$bubbleUnavailableReason（普通局部放大镜仍可正常使用）",
+                    ctrf("%s（普通局部放大镜仍可正常使用）", ctr(bubbleUnavailableReason)),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -874,53 +884,54 @@ private fun SettingBlocks.bubbleSettingsBlocks(
             when (effectiveMode) {
                 MagnifierMode.OFF -> Unit
                 MagnifierMode.SMART_BUBBLE -> {
-                    Text("气泡展示样式", style = MaterialTheme.typography.titleSmall)
+                    Text(ctr("气泡展示样式"), style = MaterialTheme.typography.titleSmall)
                     @OptIn(ExperimentalLayoutApi::class)
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         for (style in BubbleDisplayStyle.entries) {
                             ReaderFilterChip(
                                 selected = safeBubble.displayStyle == style,
                                 onClick = { update(safeBubble.copy(displayStyle = style)) },
-                                label = { Text(style.label) },
+                                label = { Text(ctr(style.label)) },
                             )
                         }
                     }
-                    Text("气泡触发方式", style = MaterialTheme.typography.titleSmall)
+                    Text(ctr("气泡触发方式"), style = MaterialTheme.typography.titleSmall)
                     @OptIn(ExperimentalLayoutApi::class)
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         for (mode in BubbleTriggerMode.entries) {
                             ReaderFilterChip(
                                 selected = safeBubble.triggerMode == mode,
                                 onClick = { update(safeBubble.copy(triggerMode = mode)) },
-                                label = { Text(mode.label) },
+                                label = { Text(ctrOption(mode.label)) },
                             )
                         }
                     }
-                    Text("气泡默认倍率", style = MaterialTheme.typography.titleSmall)
+                    Text(ctr("气泡默认倍率"), style = MaterialTheme.typography.titleSmall)
                     @OptIn(ExperimentalLayoutApi::class)
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         BUBBLE_ZOOM_OPTIONS.forEach { (zoomValue, label) ->
                             ReaderFilterChip(
                                 selected = isZoomOptionSelected(safeBubble, zoomValue),
                                 onClick = { update(safeBubble.copy(zoom = zoomValue)) },
-                                label = { Text(label) },
+                                label = { Text(ctr(label)) },
                             )
                         }
                     }
                     SimpleToggleRow(
-                        title = "显示气泡轮廓提示",
+                        title = ctr("显示气泡轮廓提示"),
                         checked = safeBubble.showOutlines,
                         onCheckedChange = { update(safeBubble.copy(showOutlines = it)) },
                     )
                 }
                 MagnifierMode.FREE_LOUPE -> {
                     val loupeZoom = safeBubble.effectiveFreeLoupeZoom
+                    val loupeSliderDesc = ctr("局部放大镜倍率")
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("放大倍率", style = MaterialTheme.typography.titleSmall)
+                        Text(ctr("放大倍率"), style = MaterialTheme.typography.titleSmall)
                         Text(
                             text = FreeLoupeGeometry.formatZoomBadge(loupeZoom),
                             style = MaterialTheme.typography.labelLarge,
@@ -944,7 +955,7 @@ private fun SettingBlocks.bubbleSettingsBlocks(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("free_loupe_zoom_slider")
-                            .semantics { contentDescription = "局部放大镜倍率" },
+                            .semantics { contentDescription = loupeSliderDesc },
                     )
                     @OptIn(ExperimentalLayoutApi::class)
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -958,7 +969,7 @@ private fun SettingBlocks.bubbleSettingsBlocks(
                         }
                     }
                     Text(
-                        text = "在漫画页面长按并拖动即可局部放大，双指缩放不受影响；单页保存/设封面请点顶/底栏页面操作",
+                        text = ctr("在漫画页面长按并拖动即可局部放大，双指缩放不受影响；单页保存/设封面请点顶/底栏页面操作"),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.testTag("free_loupe_hint"),
@@ -978,12 +989,12 @@ private fun DefaultReaderChoices(config: ReaderConfigSnapshot, controls: ReaderS
         ReaderFilterChip(
             !config.useWebReader,
             onClick = { controls.onChange("useWebReader", false, false) },
-            label = { Text("原生 Mihon 阅读器") },
+            label = { Text(ctr("原生 Mihon 阅读器")) },
         )
         ReaderFilterChip(
             config.useWebReader,
             onClick = { controls.onChange("useWebReader", true, false) },
-            label = { Text("网页内置阅读器") },
+            label = { Text(ctr("网页内置阅读器")) },
         )
     }
 }
@@ -1006,17 +1017,17 @@ private fun SettingBlocks.einkColorFilterPage(
     // Group 2: Common local contrast / invert / grayscale controls (D3).
     add {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            EinkButton("原图关闭", Modifier.weight(1f), selected = !filter.hasActiveFilter()) {
+            EinkButton(ctr("原图关闭"), Modifier.weight(1f), selected = !filter.hasActiveFilter()) {
                 commitFilter(ReaderMangaFilter.DEFAULT)
             }
-            EinkButton(MangaFilterPresetId.EINK_CLEAN_CONTRAST.label, Modifier.weight(1f), selected = isCleanContrast) {
+            EinkButton(ctr(MangaFilterPresetId.EINK_CLEAN_CONTRAST.label), Modifier.weight(1f), selected = isCleanContrast) {
                 commitFilter(MangaFilterPresetId.EINK_CLEAN_CONTRAST.filter)
             }
         }
     }
     add {
         SimpleToggleRow(
-            title = "净底强对比（色阶）",
+            title = ctr("净底强对比（色阶）"),
             checked = filter.level.enabled,
             onCheckedChange = { enabled ->
                 val nextLevel = if (enabled && filter.level.black == 0 && filter.level.white == 100 && filter.level.center == 50) {
@@ -1030,27 +1041,27 @@ private fun SettingBlocks.einkColorFilterPage(
     }
     if (filter.level.enabled) {
         add {
-            EinkDirectNumberSetting("输入黑场", filter.level.black, ReaderLevelFilter.MIN_BLACK..ReaderLevelFilter.MAX_BLACK, "%") { next ->
+            EinkDirectNumberSetting(ctr("输入黑场"), filter.level.black, ReaderLevelFilter.MIN_BLACK..ReaderLevelFilter.MAX_BLACK, "%") { next ->
                 commitFilter(filter.copy(level = filter.level.copy(black = next)))
             }
         }
         add {
-            EinkDirectNumberSetting("输入白场", filter.level.white, ReaderLevelFilter.MIN_WHITE..ReaderLevelFilter.MAX_WHITE, "%") { next ->
+            EinkDirectNumberSetting(ctr("输入白场"), filter.level.white, ReaderLevelFilter.MIN_WHITE..ReaderLevelFilter.MAX_WHITE, "%") { next ->
                 commitFilter(filter.copy(level = filter.level.copy(white = next)))
             }
         }
         add {
-            EinkDirectNumberSetting("伽马中点", filter.level.center, ReaderLevelFilter.MIN_CENTER..ReaderLevelFilter.MAX_CENTER, "%") { next ->
+            EinkDirectNumberSetting(ctr("伽马中点"), filter.level.center, ReaderLevelFilter.MIN_CENTER..ReaderLevelFilter.MAX_CENTER, "%") { next ->
                 commitFilter(filter.copy(level = filter.level.copy(center = next)))
             }
         }
     }
-    toggle("反色模式", "invertedColors", config.invertedColors, controls)
-    toggle("灰度模式", "grayscale", config.grayscale, controls)
+    toggle(AppStrings.tr("反色模式"), "invertedColors", config.invertedColors, controls)
+    toggle(AppStrings.tr("灰度模式"), "grayscale", config.grayscale, controls)
     // Android-only local resampling / brightness / RGBA overlay controls.
     add {
         SimpleToggleRow(
-            title = "防撞网重采样",
+            title = ctr("防撞网重采样"),
             checked = filter.antiMoire.enabled,
             onCheckedChange = { enabled ->
                 commitFilter(
@@ -1066,12 +1077,12 @@ private fun SettingBlocks.einkColorFilterPage(
         )
     }
     if (filter.antiMoire.enabled) {
-        add { Text("重采样核", style = MaterialTheme.typography.titleSmall) }
+        add { Text(ctr("重采样核"), style = MaterialTheme.typography.titleSmall) }
         ResizeInterpolationMode.entries.chunked(2).forEach { row ->
             add {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     row.forEach { mode ->
-                        EinkButton(mode.label, Modifier.weight(1f), selected = filter.antiMoire.interpolation == mode) {
+                        EinkButton(ctr(mode.label), Modifier.weight(1f), selected = filter.antiMoire.interpolation == mode) {
                             commitFilter(
                                 filter.copy(
                                     antiMoire = filter.antiMoire.copy(
@@ -1088,17 +1099,17 @@ private fun SettingBlocks.einkColorFilterPage(
             }
         }
     }
-    toggle("自定义亮度", "customBrightness", config.customBrightness, controls)
+    toggle(AppStrings.tr("自定义亮度"), "customBrightness", config.customBrightness, controls)
     if (config.customBrightness) {
-        numberSetting("亮度", "customBrightnessValue", config.customBrightnessValue, -75..100, controls, suffix = "%", preview = true)
+        numberSetting(AppStrings.tr("亮度"), "customBrightnessValue", config.customBrightnessValue, -75..100, controls, suffix = "%", preview = true)
     }
-    toggle("色彩滤镜叠加", "colorFilterEnabled", config.colorFilterEnabled, controls)
+    toggle(AppStrings.tr("色彩滤镜叠加"), "colorFilterEnabled", config.colorFilterEnabled, controls)
     if (config.colorFilterEnabled) {
-        numberSetting("红色 R", "colorFilterR", config.colorFilterR, 0..255, controls, preview = true)
-        numberSetting("绿色 G", "colorFilterG", config.colorFilterG, 0..255, controls, preview = true)
-        numberSetting("蓝色 B", "colorFilterB", config.colorFilterB, 0..255, controls, preview = true)
-        numberSetting("不透明度 A", "colorFilterA", config.colorFilterA, 0..255, controls, preview = true)
-        choices("滤镜混合模式", "colorFilterBlendMode", config.colorFilterBlendMode, ColorFilterBlendMode.entries, { it.label }, controls)
+        numberSetting(AppStrings.tr("红色 R"), "colorFilterR", config.colorFilterR, 0..255, controls, preview = true)
+        numberSetting(AppStrings.tr("绿色 G"), "colorFilterG", config.colorFilterG, 0..255, controls, preview = true)
+        numberSetting(AppStrings.tr("蓝色 B"), "colorFilterB", config.colorFilterB, 0..255, controls, preview = true)
+        numberSetting(AppStrings.tr("不透明度 A"), "colorFilterA", config.colorFilterA, 0..255, controls, preview = true)
+        choices(AppStrings.tr("滤镜混合模式"), "colorFilterBlendMode", config.colorFilterBlendMode, ColorFilterBlendMode.entries, { AppStrings.tr(it.label) }, controls)
     }
 }
 
@@ -1157,7 +1168,7 @@ private fun ColorFilterAccordionPanel(
             )
             if (config.webSeriesMangaFilter != null && onImportWebSeriesFilter != null) {
                 FilterActionPill(
-                    label = "复制网页端本系列滤镜",
+                    label = ctr("复制网页端本系列滤镜"),
                     testTag = "filter_import_web_series",
                     highlighted = true,
                     onClick = {
@@ -1168,7 +1179,7 @@ private fun ColorFilterAccordionPanel(
             }
             if (controls.perSeries && onSaveGlobalMangaFilter != null) {
                 FilterActionPill(
-                    label = "设为全局默认",
+                    label = ctr("设为全局默认"),
                     testTag = "filter_save_global",
                     highlighted = false,
                     onClick = { onSaveGlobalMangaFilter(activeFilter) },
@@ -1176,7 +1187,7 @@ private fun ColorFilterAccordionPanel(
             }
             if (controls.perSeries && config.hasSeriesMangaFilter && onClearSeriesMangaFilter != null) {
                 FilterActionPill(
-                    label = "清除本系列覆盖",
+                    label = ctr("清除本系列覆盖"),
                     testTag = "filter_clear_series",
                     highlighted = false,
                     onClick = {
@@ -1200,7 +1211,7 @@ private fun ColorFilterAccordionPanel(
                 ReaderFilterChip(
                     selected = matchedPreset == preset,
                     onClick = { commitFilter(preset.filter) },
-                    label = { Text(preset.label, maxLines = 1, softWrap = false) },
+                    label = { Text(ctr(preset.label), maxLines = 1, softWrap = false) },
                 )
             }
         }
@@ -1208,35 +1219,35 @@ private fun ColorFilterAccordionPanel(
         // Layer 1: Clarity & Anti-Moire.
         val antiMoire = activeFilter.antiMoire
         val layer1Summary = if (!antiMoire.enabled) {
-            "已关闭"
+            ctr("已关闭")
         } else {
             val parts = buildList {
-                add(antiMoire.interpolation.label)
-                if (antiMoire.descreen > 0) add("去网 ${antiMoire.descreen}")
-                if (antiMoire.sharpenEnabled && antiMoire.sharpenAmount > 0) add("锐化 ${antiMoire.sharpenAmount}%")
+                add(ctr(antiMoire.interpolation.label))
+                if (antiMoire.descreen > 0) add(ctrf("去网 %d", antiMoire.descreen))
+                if (antiMoire.sharpenEnabled && antiMoire.sharpenAmount > 0) add(ctrf("锐化 %d%%", antiMoire.sharpenAmount))
             }
             parts.joinToString(" · ")
         }
         FilterAccordionSection(
-            title = "清晰度与防撞网",
+            title = ctr("清晰度与防撞网"),
             summary = layer1Summary,
             expanded = expandedLayer == 1,
             testTag = "filter_accordion_1",
             onToggle = { expandedLayer = if (expandedLayer == 1) null else 1 },
         ) {
             SimpleToggleRow(
-                title = "启用防撞网与锐化",
+                title = ctr("启用防撞网与锐化"),
                 checked = antiMoire.enabled,
                 onCheckedChange = { enabled ->
                     commitFilter(activeFilter.copy(antiMoire = antiMoire.copy(enabled = enabled)))
                 },
             )
-            Text("缩放插值核", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(ctr("缩放插值核"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ReaderFilterChip(
                     selected = !antiMoire.enabled,
                     onClick = { commitFilter(activeFilter.copy(antiMoire = antiMoire.copy(enabled = false))) },
-                    label = { Text("关闭") },
+                    label = { Text(ctrOption("关闭")) },
                 )
                 for (mode in ResizeInterpolationMode.entries) {
                     ReaderFilterChip(
@@ -1248,13 +1259,13 @@ private fun ColorFilterAccordionPanel(
                                 ),
                             )
                         },
-                        label = { Text(mode.label) },
+                        label = { Text(ctrOption(mode.label)) },
                     )
                 }
             }
             if (antiMoire.enabled) {
                 SimpleToggleRow(
-                    title = "去网点降噪",
+                    title = ctr("去网点降噪"),
                     checked = antiMoire.descreen > 0,
                     onCheckedChange = { on ->
                         commitFilter(
@@ -1265,32 +1276,32 @@ private fun ColorFilterAccordionPanel(
                     },
                 )
                 DirectIntSlider(
-                    title = "去网点强度",
+                    title = ctr("去网点强度"),
                     value = antiMoire.descreen,
                     range = 0..100,
                     onValueChange = { v -> draftSpatialFilter(activeFilter.copy(antiMoire = antiMoire.copy(descreen = v))) },
                     onValueChangeFinished = { commitFilter(activeFilter) },
                 )
                 SimpleToggleRow(
-                    title = "仅大图缩小时自适应生效（推荐）",
+                    title = ctr("仅大图缩小时自适应生效（推荐）"),
                     checked = antiMoire.scaleAdaptive,
                     onCheckedChange = { adaptive ->
                         commitFilter(activeFilter.copy(antiMoire = antiMoire.copy(scaleAdaptive = adaptive)))
                     },
                 )
                 SimpleToggleRow(
-                    title = "1:1 点对点保留（DotKeep）",
+                    title = ctr("1:1 点对点保留（DotKeep）"),
                     checked = antiMoire.dotKeep,
                     onCheckedChange = { v -> commitFilter(activeFilter.copy(antiMoire = antiMoire.copy(dotKeep = v))) },
                 )
                 SimpleToggleRow(
-                    title = "USM 锐化",
+                    title = ctr("USM 锐化"),
                     checked = antiMoire.sharpenEnabled,
                     onCheckedChange = { v -> commitFilter(activeFilter.copy(antiMoire = antiMoire.copy(sharpenEnabled = v))) },
                 )
                 if (antiMoire.sharpenEnabled) {
                     DirectIntSlider(
-                        title = "锐化强度",
+                        title = ctr("锐化强度"),
                         value = antiMoire.sharpenAmount,
                         range = 0..200,
                         suffix = "%",
@@ -1298,7 +1309,7 @@ private fun ColorFilterAccordionPanel(
                         onValueChangeFinished = { commitFilter(activeFilter) },
                     )
                     DirectFloatSlider(
-                        title = "锐化半径",
+                        title = ctr("锐化半径"),
                         value = antiMoire.sharpenRadius,
                         min = 0.3f,
                         max = 3.0f,
@@ -1308,7 +1319,7 @@ private fun ColorFilterAccordionPanel(
                         onValueChangeFinished = { commitFilter(activeFilter) },
                     )
                     DirectIntSlider(
-                        title = "边缘阈值",
+                        title = ctr("边缘阈值"),
                         value = antiMoire.sharpenThreshold,
                         range = 0..20,
                         onValueChange = { v -> draftSpatialFilter(activeFilter.copy(antiMoire = antiMoire.copy(sharpenThreshold = v))) },
@@ -1320,29 +1331,29 @@ private fun ColorFilterAccordionPanel(
 
         // Layer 2: Levels & Color Grading (full NeeView suite).
         val layer2Parts = buildList {
-            if (activeFilter.level.enabled) add("色阶")
+            if (activeFilter.level.enabled) add(ctr("色阶"))
             if (activeFilter.hsv.enabled) add("HSV")
-            if (activeFilter.monochrome.enabled) add("单色")
-            if (activeFilter.colorTone.enabled) add("双色调")
-            if (activeFilter.colorSelect.enabled) add("选色")
+            if (activeFilter.monochrome.enabled) add(ctr("单色"))
+            if (activeFilter.colorTone.enabled) add(ctr("双色调"))
+            if (activeFilter.colorSelect.enabled) add(ctr("选色"))
         }
         FilterAccordionSection(
-            title = "色阶与色调",
-            summary = if (layer2Parts.isEmpty()) "未启用" else layer2Parts.joinToString(" · "),
+            title = ctr("色阶与色调"),
+            summary = if (layer2Parts.isEmpty()) ctr("未启用") else layer2Parts.joinToString(" · "),
             expanded = expandedLayer == 2,
             testTag = "filter_accordion_2",
             onToggle = { expandedLayer = if (expandedLayer == 2) null else 2 },
         ) {
             val level = activeFilter.level
             SimpleToggleRow(
-                title = "启用色阶调节",
+                title = ctr("启用色阶调节"),
                 checked = level.enabled,
                 onCheckedChange = { on -> commitFilter(activeFilter.copy(level = level.copy(enabled = on))) },
             )
             LevelCurvePreview(level = level)
             if (level.enabled) {
                 DirectIntSlider(
-                    title = "输入黑场",
+                    title = ctr("输入黑场"),
                     value = level.black,
                     range = ReaderLevelFilter.MIN_BLACK..ReaderLevelFilter.MAX_BLACK,
                     suffix = "%",
@@ -1350,7 +1361,7 @@ private fun ColorFilterAccordionPanel(
                     onValueChangeFinished = { commitFilter(activeFilter) },
                 )
                 DirectIntSlider(
-                    title = "输入白场",
+                    title = ctr("输入白场"),
                     value = level.white,
                     range = ReaderLevelFilter.MIN_WHITE..ReaderLevelFilter.MAX_WHITE,
                     suffix = "%",
@@ -1358,7 +1369,7 @@ private fun ColorFilterAccordionPanel(
                     onValueChangeFinished = { commitFilter(activeFilter) },
                 )
                 DirectIntSlider(
-                    title = "伽马中点",
+                    title = ctr("伽马中点"),
                     value = level.center,
                     range = ReaderLevelFilter.MIN_CENTER..ReaderLevelFilter.MAX_CENTER,
                     suffix = "%",
@@ -1366,7 +1377,7 @@ private fun ColorFilterAccordionPanel(
                     onValueChangeFinished = { commitFilter(activeFilter) },
                 )
                 DirectIntSlider(
-                    title = "输出黑场",
+                    title = ctr("输出黑场"),
                     value = level.minimum,
                     range = ReaderLevelFilter.MIN_OUTPUT..ReaderLevelFilter.MAX_OUTPUT_MIN,
                     suffix = "%",
@@ -1374,7 +1385,7 @@ private fun ColorFilterAccordionPanel(
                     onValueChangeFinished = { commitFilter(activeFilter) },
                 )
                 DirectIntSlider(
-                    title = "输出白场",
+                    title = ctr("输出白场"),
                     value = level.maximum,
                     range = ReaderLevelFilter.MIN_OUTPUT_MAX..ReaderLevelFilter.MAX_OUTPUT,
                     suffix = "%",
@@ -1386,13 +1397,13 @@ private fun ColorFilterAccordionPanel(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             val hsv = activeFilter.hsv
             SimpleToggleRow(
-                title = "启用 HSV 色调",
+                title = ctr("启用 HSV 色调"),
                 checked = hsv.enabled,
                 onCheckedChange = { on -> commitFilter(activeFilter.copy(hsv = hsv.copy(enabled = on))) },
             )
             if (hsv.enabled) {
                 DirectIntSlider(
-                    title = "色相",
+                    title = ctr("色相"),
                     value = hsv.hue,
                     range = -180..180,
                     suffix = "°",
@@ -1400,14 +1411,14 @@ private fun ColorFilterAccordionPanel(
                     onValueChangeFinished = { commitFilter(activeFilter) },
                 )
                 DirectIntSlider(
-                    title = "饱和度",
+                    title = ctr("饱和度"),
                     value = hsv.saturation,
                     range = -100..100,
                     onValueChange = { v -> previewColorFilter(activeFilter.copy(hsv = hsv.copy(saturation = v))) },
                     onValueChangeFinished = { commitFilter(activeFilter) },
                 )
                 DirectIntSlider(
-                    title = "明度",
+                    title = ctr("明度"),
                     value = hsv.value,
                     range = -100..100,
                     onValueChange = { v -> previewColorFilter(activeFilter.copy(hsv = hsv.copy(value = v))) },
@@ -1418,13 +1429,13 @@ private fun ColorFilterAccordionPanel(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             val mono = activeFilter.monochrome
             SimpleToggleRow(
-                title = "启用单色着色",
+                title = ctr("启用单色着色"),
                 checked = mono.enabled,
                 onCheckedChange = { on -> commitFilter(activeFilter.copy(monochrome = mono.copy(enabled = on))) },
             )
             if (mono.enabled) {
                 DirectIntSlider(
-                    title = "单色强度",
+                    title = ctr("单色强度"),
                     value = mono.intensity,
                     range = 0..100,
                     suffix = "%",
@@ -1432,7 +1443,7 @@ private fun ColorFilterAccordionPanel(
                     onValueChangeFinished = { commitFilter(activeFilter) },
                 )
                 HexColorSwatchRow(
-                    title = "着色色调",
+                    title = ctr("着色色调"),
                     selectedHex = mono.tintColor,
                     swatches = MONO_TINT_SWATCHES,
                     onSelect = { hex -> commitFilter(activeFilter.copy(monochrome = mono.copy(tintColor = hex))) },
@@ -1442,25 +1453,25 @@ private fun ColorFilterAccordionPanel(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             val tone = activeFilter.colorTone
             SimpleToggleRow(
-                title = "启用双色调",
+                title = ctr("启用双色调"),
                 checked = tone.enabled,
                 onCheckedChange = { on -> commitFilter(activeFilter.copy(colorTone = tone.copy(enabled = on))) },
             )
             if (tone.enabled) {
                 HexColorSwatchRow(
-                    title = "暗部颜色",
+                    title = ctr("暗部颜色"),
                     selectedHex = tone.darkColor,
                     swatches = TONE_DARK_SWATCHES,
                     onSelect = { hex -> commitFilter(activeFilter.copy(colorTone = tone.copy(darkColor = hex))) },
                 )
                 HexColorSwatchRow(
-                    title = "亮部颜色",
+                    title = ctr("亮部颜色"),
                     selectedHex = tone.lightColor,
                     swatches = TONE_LIGHT_SWATCHES,
                     onSelect = { hex -> commitFilter(activeFilter.copy(colorTone = tone.copy(lightColor = hex))) },
                 )
                 DirectIntSlider(
-                    title = "着色强度",
+                    title = ctr("着色强度"),
                     value = tone.toneAmount,
                     range = 0..100,
                     suffix = "%",
@@ -1468,7 +1479,7 @@ private fun ColorFilterAccordionPanel(
                     onValueChangeFinished = { commitFilter(activeFilter) },
                 )
                 DirectIntSlider(
-                    title = "去饱和度",
+                    title = ctr("去饱和度"),
                     value = tone.desaturation,
                     range = 0..100,
                     suffix = "%",
@@ -1480,13 +1491,13 @@ private fun ColorFilterAccordionPanel(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             val select = activeFilter.colorSelect
             SimpleToggleRow(
-                title = "启用色彩选择",
+                title = ctr("启用色彩选择"),
                 checked = select.enabled,
                 onCheckedChange = { on -> commitFilter(activeFilter.copy(colorSelect = select.copy(enabled = on))) },
             )
             if (select.enabled) {
                 DirectIntSlider(
-                    title = "目标色相",
+                    title = ctr("目标色相"),
                     value = select.hue,
                     range = 0..360,
                     suffix = "°",
@@ -1494,7 +1505,7 @@ private fun ColorFilterAccordionPanel(
                     onValueChangeFinished = { commitFilter(activeFilter) },
                 )
                 DirectIntSlider(
-                    title = "保留范围",
+                    title = ctr("保留范围"),
                     value = select.range,
                     range = 0..100,
                     suffix = "%",
@@ -1502,7 +1513,7 @@ private fun ColorFilterAccordionPanel(
                     onValueChangeFinished = { commitFilter(activeFilter) },
                 )
                 DirectIntSlider(
-                    title = "衰减曲线",
+                    title = ctr("衰减曲线"),
                     value = select.curve,
                     range = 1..20,
                     onValueChange = { v -> previewColorFilter(activeFilter.copy(colorSelect = select.copy(curve = v))) },
@@ -1513,20 +1524,20 @@ private fun ColorFilterAccordionPanel(
 
         // Layer 3: Legacy RGBA Overlay & Custom Brightness.
         val layer3Parts = buildList {
-            if (config.customBrightness) add("亮度 ${config.customBrightnessValue}%")
+            if (config.customBrightness) add(ctrf("亮度 %d%%", config.customBrightnessValue))
             if (config.colorFilterEnabled) add("RGBA")
         }
         FilterAccordionSection(
-            title = "传统叠加与亮度",
-            summary = if (layer3Parts.isEmpty()) "默认" else layer3Parts.joinToString(" · "),
+            title = ctr("传统叠加与亮度"),
+            summary = if (layer3Parts.isEmpty()) ctr("默认") else layer3Parts.joinToString(" · "),
             expanded = expandedLayer == 3,
             testTag = "filter_accordion_3",
             onToggle = { expandedLayer = if (expandedLayer == 3) null else 3 },
         ) {
-            ToggleSetting("自定义亮度", "customBrightness", config.customBrightness, controls)
+            ToggleSetting(ctr("自定义亮度"), "customBrightness", config.customBrightness, controls)
             if (config.customBrightness) {
                 SliderSetting(
-                    title = "亮度",
+                    title = ctr("亮度"),
                     field = "customBrightnessValue",
                     value = config.customBrightnessValue,
                     range = -75..100,
@@ -1536,13 +1547,13 @@ private fun ColorFilterAccordionPanel(
                     onDraggingChange = onDraggingChange,
                 )
             }
-            ToggleSetting("色彩滤镜叠加", "colorFilterEnabled", config.colorFilterEnabled, controls)
+            ToggleSetting(ctr("色彩滤镜叠加"), "colorFilterEnabled", config.colorFilterEnabled, controls)
             if (config.colorFilterEnabled) {
-                SliderSetting("红色 R", "colorFilterR", config.colorFilterR, 0..255, controls, preview = true, onDraggingChange = onDraggingChange)
-                SliderSetting("绿色 G", "colorFilterG", config.colorFilterG, 0..255, controls, preview = true, onDraggingChange = onDraggingChange)
-                SliderSetting("蓝色 B", "colorFilterB", config.colorFilterB, 0..255, controls, preview = true, onDraggingChange = onDraggingChange)
-                SliderSetting("不透明度 A", "colorFilterA", config.colorFilterA, 0..255, controls, preview = true, onDraggingChange = onDraggingChange)
-                ChoiceGroup("滤镜混合模式", "colorFilterBlendMode", config.colorFilterBlendMode, ColorFilterBlendMode.entries, { it.label }, controls)
+                SliderSetting(ctr("红色 R"), "colorFilterR", config.colorFilterR, 0..255, controls, preview = true, onDraggingChange = onDraggingChange)
+                SliderSetting(ctr("绿色 G"), "colorFilterG", config.colorFilterG, 0..255, controls, preview = true, onDraggingChange = onDraggingChange)
+                SliderSetting(ctr("蓝色 B"), "colorFilterB", config.colorFilterB, 0..255, controls, preview = true, onDraggingChange = onDraggingChange)
+                SliderSetting(ctr("不透明度 A"), "colorFilterA", config.colorFilterA, 0..255, controls, preview = true, onDraggingChange = onDraggingChange)
+                ChoiceGroup(ctr("滤镜混合模式"), "colorFilterBlendMode", config.colorFilterBlendMode, ColorFilterBlendMode.entries, { AppStrings.tr(it.label) }, controls)
             }
         }
 
@@ -1553,10 +1564,10 @@ private fun ColorFilterAccordionPanel(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.weight(1f)) {
-                ToggleSetting("灰度模式", "grayscale", config.grayscale, controls)
+                ToggleSetting(ctr("灰度模式"), "grayscale", config.grayscale, controls)
             }
             Box(Modifier.weight(1f)) {
-                ToggleSetting("反色模式", "invertedColors", config.invertedColors, controls)
+                ToggleSetting(ctr("反色模式"), "invertedColors", config.invertedColors, controls)
             }
         }
     }
@@ -1602,7 +1613,7 @@ private fun CompareOriginalButton(
             modifier = Modifier.size(16.dp),
         )
         Text(
-            text = if (active) "对比原图中…" else "按住对比原图",
+            text = if (active) ctr("对比原图中…") else ctr("按住对比原图"),
             style = MaterialTheme.typography.labelMedium,
             color = fg,
             maxLines = 1,
@@ -1661,13 +1672,15 @@ private fun FilterAccordionSection(
             .background(colors.surfaceContainer)
             .border(1.dp, colors.outlineVariant, shape),
     ) {
+        val stateDesc = if (expanded) ctr("已展开") else ctr("已折叠")
+        val toggleIconDesc = if (expanded) ctrf("折叠 %s", title) else ctrf("展开 %s", title)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag(testTag)
                 .heightIn(min = 42.dp)
                 .clickable(role = Role.Button, onClick = onToggle)
-                .semantics { stateDescription = if (expanded) "已展开" else "已折叠" }
+                .semantics { stateDescription = stateDesc }
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1690,7 +1703,7 @@ private fun FilterAccordionSection(
             )
             Icon(
                 imageVector = if (expanded) ReaderIcons.ExpandLess else ReaderIcons.ExpandMore,
-                contentDescription = if (expanded) "折叠 $title" else "展开 $title",
+                contentDescription = toggleIconDesc,
                 tint = colors.onSurfaceVariant,
                 modifier = Modifier.size(20.dp),
             )
@@ -1786,6 +1799,8 @@ private fun HexColorSwatchRow(
             for ((hex, label) in swatches) {
                 val selected = selectedHex.equals(hex, ignoreCase = true)
                 val parsed = parseSwatchColor(hex)
+                val swatchDesc = ctrf("%1\$s：%2\$s", title, ctr(label))
+                val swatchState = if (selected) ctr("已选中") else ctr("未选中")
                 Box(
                     modifier = Modifier
                         .size(28.dp)
@@ -1797,8 +1812,8 @@ private fun HexColorSwatchRow(
                             shape = CircleShape,
                         )
                         .semantics {
-                            contentDescription = "$title：$label"
-                            stateDescription = if (selected) "已选中" else "未选中"
+                            contentDescription = swatchDesc
+                            stateDescription = swatchState
                         }
                         .clickable(role = Role.RadioButton) { onSelect(hex) },
                 )
@@ -1921,7 +1936,7 @@ private fun EinkDirectNumberSetting(
 }
 
 private fun modeLabel(mode: ReadingMode, fallback: ReadingMode): String =
-    if (mode == ReadingMode.DEFAULT) "默认（当前：${fallback.label}）" else mode.label
+    if (mode == ReadingMode.DEFAULT) AppStrings.trf("默认（当前：%s）", AppStrings.tr(fallback.label)) else AppStrings.tr(mode.label)
 
 private class SettingBlocks(val einkMode: Boolean) {
     val items = mutableListOf<@Composable () -> Unit>()
@@ -2033,7 +2048,7 @@ private fun SettingSwitch(checked: Boolean, enabled: Boolean = true) {
     if (LocalReaderEinkMode.current) {
         val colors = MaterialTheme.colorScheme
         Text(
-            if (checked) "开" else "关",
+            if (checked) ctr("开") else ctr("关"),
             Modifier.background(if (checked) colors.primary else colors.surface).border(1.dp, colors.outline)
                 .clearAndSetSemantics {}.padding(horizontal = 12.dp, vertical = 4.dp),
             color = if (checked) colors.onPrimary else colors.onSurface,
@@ -2130,8 +2145,8 @@ private fun FieldHeading(title: String, field: String, controls: ReaderSettingCo
 @Composable
 private fun Inherit(field: String, controls: ReaderSettingControls) {
     if (controls.perSeries && controls.hasOverride(field)) {
-        if (LocalReaderEinkMode.current) EinkButton("沿用全局") { controls.onClear(field) }
-        else ReaderTextButton(onClick = { controls.onClear(field) }) { Text("沿用全局") }
+        if (LocalReaderEinkMode.current) EinkButton(ctr("沿用全局")) { controls.onClear(field) }
+        else ReaderTextButton(onClick = { controls.onClear(field) }) { Text(ctr("沿用全局")) }
     }
 }
 

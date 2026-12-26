@@ -38,6 +38,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.i18n.AppStrings
+import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
+import io.github.xjogger.fakekomga115.i18n.ctr
+import io.github.xjogger.fakekomga115.i18n.ctrf
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import io.github.xjogger.fakekomga115.shell.TofuCertificateUntrustedException
 import java.text.SimpleDateFormat
@@ -48,7 +52,7 @@ import java.util.TimeZone
 internal fun normalizeServerOriginInput(rawInput: String): ServerOrigin {
     val trimmed = rawInput.trim().trimEnd('/')
     if (trimmed.isEmpty()) {
-        throw IllegalArgumentException("请输入服务器地址")
+        throw IllegalArgumentException(AppStrings.tr("请输入服务器地址"))
     }
     val hasScheme = trimmed.contains("://")
     val candidate = if (hasScheme) {
@@ -57,11 +61,17 @@ internal fun normalizeServerOriginInput(rawInput: String): ServerOrigin {
         val scheme = if (trimmed.endsWith(":443")) "https://" else "http://"
         scheme + trimmed
     }
-    return ServerOrigin.parse(candidate)
+    return try {
+        ServerOrigin.parse(candidate)
+    } catch (e: IllegalArgumentException) {
+        throw IllegalArgumentException(
+            AppStrings.tr(e.message ?: "请输入完整的 HTTP 或 HTTPS 服务器地址，可包含端口。"),
+        )
+    }
 }
 
 internal fun formatCertificateDate(epochMs: Long): String {
-    if (epochMs <= 0L) return "未知"
+    if (epochMs <= 0L) return AppStrings.tr("未知")
     val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     fmt.timeZone = TimeZone.getTimeZone("UTC")
     return fmt.format(Date(epochMs))
@@ -176,18 +186,18 @@ internal fun EinkServerSetupScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "MangaAlpha 墨水屏",
+                text = ctr("MangaAlpha 墨水屏"),
                 style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                 color = colors.onBackground,
             )
             if (canCancel && !isLocalMode) {
-                EinkMonoButton(label = "返回", onClick = onCancel, enabled = !busy)
+                EinkMonoButton(label = ctr("返回"), onClick = onCancel, enabled = !busy)
             }
         }
         EinkDivider(thickness = 2.dp)
 
         Text(
-            text = if (isLocalMode) "本机内嵌书库" else "配置远端书库服务器",
+            text = if (isLocalMode) ctr("本机内嵌书库") else ctr("配置远端书库服务器"),
             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
             color = colors.onBackground,
         )
@@ -195,7 +205,7 @@ internal fun EinkServerSetupScreen(
         if (isLocalMode) {
             if (initialUrl.isNotBlank()) {
                 Text(
-                    text = "本机地址：${initialUrl.removePrefix("http://")}",
+                    text = ctrf("本机地址：%s", initialUrl.removePrefix("http://")),
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onBackground,
                 )
@@ -204,8 +214,8 @@ internal fun EinkServerSetupScreen(
             EinkMonoTextField(
                 value = urlInput,
                 onValueChange = { urlInput = it },
-                label = "服务器地址",
-                hint = "示例：http://nas.local:25600 或 https://manga.example.com（省略协议时默认补全 http://）",
+                label = ctr("服务器地址"),
+                hint = ctr("示例：http://nas.local:25600 或 https://manga.example.com（省略协议时默认补全 http://）"),
                 enabled = !busy,
                 keyboardType = KeyboardType.Uri,
                 imeAction = ImeAction.Done,
@@ -223,15 +233,15 @@ internal fun EinkServerSetupScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = if (isLocalMode) "本机书库尚未初始化管理员" else "服务端尚未初始化管理员",
+                    text = if (isLocalMode) ctr("本机书库尚未初始化管理员") else ctr("服务端尚未初始化管理员"),
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                     color = colors.onSurface,
                 )
                 Text(
                     text = if (isLocalMode) {
-                        "首次使用本机书库需先设置主管理员密码：可点击下方「返回标准彩色模式」在本机完成初始化，或点击「打开手机端设置」开启局域网访问后在电脑或手机浏览器访问 /setup 完成初始化，完成后点击「连接检测」。"
+                        ctr("首次使用本机书库需先设置主管理员密码：可点击下方「返回标准彩色模式」在本机完成初始化，或点击「打开手机端设置」开启局域网访问后在电脑或手机浏览器访问 /setup 完成初始化，完成后点击「连接检测」。")
                     } else {
-                        "请先在电脑或手机浏览器访问 $unclaimedHintUrl/setup 设置主管理员密码，完成后点击下方「连接检测」。"
+                        ctrf("请先在电脑或手机浏览器访问 %s/setup 设置主管理员密码，完成后点击下方「连接检测」。", unclaimedHintUrl)
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurface,
@@ -256,7 +266,7 @@ internal fun EinkServerSetupScreen(
         }
 
         EinkMonoButton(
-            label = if (busy) "正在检测连接…" else "连接检测",
+            label = if (busy) ctr("正在检测连接…") else ctr("连接检测"),
             onClick = ::submit,
             enabled = !busy,
             filled = true,
@@ -321,13 +331,13 @@ internal fun EinkLoginScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "登录书库",
+                text = ctr("登录书库"),
                 style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                 color = colors.onBackground,
             )
             if (!isLocalMode) {
                 EinkMonoButton(
-                    label = "换服务器",
+                    label = ctr("换服务器"),
                     onClick = {
                         focusManager.clearFocus()
                         keyboardController?.hide()
@@ -341,9 +351,9 @@ internal fun EinkLoginScreen(
 
         Text(
             text = if (isLocalMode) {
-                "服务器：本机内嵌服务端（${originUrl.removePrefix("http://")}）"
+                ctrf("服务器：本机内嵌服务端（%s）", originUrl.removePrefix("http://"))
             } else {
-                "服务器：$originUrl"
+                ctrf("服务器：%s", originUrl)
             },
             style = MaterialTheme.typography.bodyMedium,
             color = colors.onBackground,
@@ -357,7 +367,7 @@ internal fun EinkLoginScreen(
                     .padding(10.dp),
             ) {
                 Text(
-                    text = reason,
+                    text = ctr(reason),
                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
                     color = colors.onPrimary,
                 )
@@ -367,7 +377,7 @@ internal fun EinkLoginScreen(
         EinkMonoTextField(
             value = username,
             onValueChange = { username = it },
-            label = "用户名",
+            label = ctr("用户名"),
             enabled = !busy,
             keyboardType = KeyboardType.Text,
             imeAction = ImeAction.Next,
@@ -377,7 +387,7 @@ internal fun EinkLoginScreen(
         EinkMonoTextField(
             value = password,
             onValueChange = { password = it },
-            label = "密码",
+            label = ctr("密码"),
             enabled = !busy,
             isPassword = !showPassword,
             keyboardType = KeyboardType.Password,
@@ -390,7 +400,7 @@ internal fun EinkLoginScreen(
             horizontalArrangement = Arrangement.Start,
         ) {
             EinkMonoChip(
-                label = if (showPassword) "[✓] 显示密码" else "[ ] 显示密码",
+                label = if (showPassword) ctr("[✓] 显示密码") else ctr("[ ] 显示密码"),
                 selected = showPassword,
                 onClick = { showPassword = !showPassword },
                 enabled = !busy,
@@ -414,7 +424,7 @@ internal fun EinkLoginScreen(
         }
 
         EinkMonoButton(
-            label = if (busy) "正在登录…" else "登录",
+            label = if (busy) ctr("正在登录…") else ctr("登录"),
             onClick = ::submit,
             enabled = !busy,
             filled = true,
@@ -454,7 +464,7 @@ private fun EinkStandardModeEscapeBar(
     ) {
         if (onSwitchToStandardMode != null) {
             EinkMonoButton(
-                label = "返回标准彩色模式",
+                label = ctr("返回标准彩色模式"),
                 onClick = {
                     focusManager.clearFocus()
                     keyboardController?.hide()
@@ -466,7 +476,7 @@ private fun EinkStandardModeEscapeBar(
         }
         if (onOpenPhoneSettings != null) {
             EinkMonoButton(
-                label = "打开手机端设置",
+                label = ctr("打开手机端设置"),
                 onClick = {
                     focusManager.clearFocus()
                     keyboardController?.hide()
@@ -485,10 +495,11 @@ internal fun EinkTofuCertDialog(
     onTrust: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val activeLang = LocalAppLanguage.current
     val maxBodyHeight = (LocalConfiguration.current.screenHeightDp * 0.55f).dp.coerceAtLeast(160.dp)
     EinkDialog(
         onDismissRequest = onDismiss,
-        title = if (certError.fingerprintChanged) "证书指纹变更警告" else "核对服务器证书",
+        title = if (certError.fingerprintChanged) ctr("证书指纹变更警告") else ctr("核对服务器证书"),
     ) {
         val colors = MaterialTheme.colorScheme
         Column(
@@ -507,21 +518,21 @@ internal fun EinkTofuCertDialog(
                         .padding(10.dp),
                 ) {
                     Text(
-                        text = "证书指纹已变更，请核实是否为本人服务器",
+                        text = ctr("证书指纹已变更，请核实是否为本人服务器"),
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
                         color = colors.onPrimary,
                     )
                 }
             } else {
                 Text(
-                    text = "该服务器使用自签名或私有 CA 证书，请核对以下 SHA-256 指纹后再决定是否信任：",
+                    text = ctr("该服务器使用自签名或私有 CA 证书，请核对以下 SHA-256 指纹后再决定是否信任："),
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurface,
                 )
             }
 
             Text(
-                text = "服务器：${certError.originUrl}",
+                text = ctrf("服务器：%s", certError.originUrl),
                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
                 color = colors.onSurface,
             )
@@ -534,7 +545,7 @@ internal fun EinkTofuCertDialog(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = "SHA-256 指纹",
+                    text = ctr("SHA-256 指纹"),
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                     color = colors.onSurface,
                 )
@@ -549,19 +560,25 @@ internal fun EinkTofuCertDialog(
             }
 
             Text(
-                text = "颁发主体：${certError.subjectDn.ifBlank { "未知" }}",
+                text = ctrf("颁发主体：%s", certError.subjectDn.ifBlank { ctr("未知") }),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurface,
             )
             if (certError.issuerDn.isNotBlank()) {
                 Text(
-                    text = "签发机构：${certError.issuerDn}",
+                    text = ctrf("签发机构：%s", certError.issuerDn),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurface,
                 )
             }
+            val notBeforeLabel = remember(activeLang, certError.notBeforeMs) {
+                formatCertificateDate(certError.notBeforeMs)
+            }
+            val notAfterLabel = remember(activeLang, certError.notAfterMs) {
+                formatCertificateDate(certError.notAfterMs)
+            }
             Text(
-                text = "有效期：${formatCertificateDate(certError.notBeforeMs)} 至 ${formatCertificateDate(certError.notAfterMs)}",
+                text = ctrf("有效期：%1\$s 至 %2\$s", notBeforeLabel, notAfterLabel),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurface,
             )
@@ -573,12 +590,12 @@ internal fun EinkTofuCertDialog(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             EinkMonoButton(
-                label = "取消",
+                label = ctr("取消"),
                 onClick = onDismiss,
                 modifier = Modifier.weight(1f),
             )
             EinkMonoButton(
-                label = "信任此服务器证书",
+                label = ctr("信任此服务器证书"),
                 onClick = onTrust,
                 filled = true,
                 modifier = Modifier.weight(1.4f),

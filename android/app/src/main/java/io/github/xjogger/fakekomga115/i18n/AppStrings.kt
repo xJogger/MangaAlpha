@@ -67,6 +67,22 @@ object AppStrings {
     }
 
     /**
+     * Context-disambiguated translation using GNU gettext `\u0004` separator (`"<context>\u0004<key>"`),
+     * falling back to plain [key] lookup so homographs (e.g. button "关闭" -> "Close" vs option "关闭" -> "Off")
+     * resolve cleanly without changing source-locale text or branching on locale codes.
+     */
+    @JvmStatic
+    fun trContext(context: String, key: String): String = trContext(_languageFlow.value, context, key)
+
+    @JvmStatic
+    fun trContext(lang: String?, context: String, key: String): String {
+        val descriptor = AppLanguageRegistry.descriptorFor(lang)
+        if (descriptor.isSourceLocale) return key
+        val dict = AppLanguageRegistry.dictionaryFor(descriptor.code)
+        return dict["$context\u0004$key"] ?: dict[key] ?: key
+    }
+
+    /**
      * Translates and formats [key] for the currently active language.
      *
      * To pass an explicit language code without colliding with `(String, String)` String-arg calls,
@@ -109,6 +125,9 @@ object AppStrings {
 
 @Composable
 fun ctr(key: String): String = AppStrings.tr(LocalAppLanguage.current, key)
+
+@Composable
+fun ctrOption(key: String): String = AppStrings.trContext(LocalAppLanguage.current, "opt", key)
 
 @Composable
 fun ctrf(key: String, vararg args: Any?): String =

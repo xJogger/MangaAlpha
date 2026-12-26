@@ -110,9 +110,11 @@ public final class MainActivity extends Activity {
     private String mainFrameUrl;
     private int redirects;
     private Button retryButton;
+    private Button settingsButton;
     private Button browserButton;
     private Button switchEinkButton;
     private Button continueLegacyButton;
+    private boolean browserButtonShortLabel;
     private ServerOrigin browserFallback;
     private int detectedChromiumMajor = WebViewCompat.UNKNOWN_CHROMIUM_MAJOR;
     private boolean legacyWebViewBypassed;
@@ -130,6 +132,14 @@ public final class MainActivity extends Activity {
         if (AppBootstrapPrefs.KEY_UI_LANG.equals(key)) {
             runOnUiThread(() -> {
                 AppStrings.init(MainActivity.this);
+                refreshStatusPaneLabels();
+                if (mode == AppBootstrapPrefs.Mode.UNSET) {
+                    showBootstrap();
+                } else if (pendingUpdateBannerVersion != null) {
+                    String ver = pendingUpdateBannerVersion;
+                    pendingUpdateBannerVersion = null;
+                    showUpdateBanner(ver);
+                }
                 if (web != null && mainFramePageFinished) {
                     syncUiLanguageToWeb(web, web.getUrl() != null ? web.getUrl() : mainFrameUrl);
                 }
@@ -149,12 +159,12 @@ public final class MainActivity extends Activity {
 
         @Override
         public void onDisconnected() {
-            if (isLocal()) update(null, "本机书库已停止");
+            if (isLocal()) update(null, AppStrings.tr("本机书库已停止"));
         }
 
         @Override
         public void onBindError(RuntimeException error) {
-            if (isLocal()) showStatus("本机书库启动失败，请重试或打开手机端设置。", true);
+            if (isLocal()) showStatus(AppStrings.tr("本机书库启动失败，请重试或打开手机端设置。"), true);
         }
     };
 
@@ -273,19 +283,20 @@ public final class MainActivity extends Activity {
         status.setGravity(Gravity.CENTER);
         status.setTextColor(sysDark ? 0xFFEEF1F7 : 0xFF141923);
         statusPane.addView(status);
-        switchEinkButton = actionButton("切换电纸书原生纯黑白书架（零 WebView 兼容）", this::switchToEinkShelf);
+        switchEinkButton = actionButton(AppStrings.tr("切换电纸书原生纯黑白书架（零 WebView 兼容）"), this::switchToEinkShelf);
         switchEinkButton.setSingleLine(false);
         switchEinkButton.setVisibility(View.GONE);
         statusPane.addView(switchEinkButton);
-        browserButton = actionButton("在系统浏览器中打开", this::openBrowserFallback);
+        browserButton = actionButton(AppStrings.tr("在系统浏览器中打开"), this::openBrowserFallback);
         browserButton.setVisibility(View.GONE);
         statusPane.addView(browserButton);
-        continueLegacyButton = actionButton("仍尝试继续打开", this::continueWithLegacyWebView);
+        continueLegacyButton = actionButton(AppStrings.tr("仍尝试继续打开"), this::continueWithLegacyWebView);
         continueLegacyButton.setVisibility(View.GONE);
         statusPane.addView(continueLegacyButton);
-        retryButton = actionButton("重试", this::retry);
+        retryButton = actionButton(AppStrings.tr("重试"), this::retry);
         statusPane.addView(retryButton);
-        statusPane.addView(actionButton("打开手机端设置", this::openSettings));
+        settingsButton = actionButton(AppStrings.tr("打开手机端设置"), this::openSettings);
+        statusPane.addView(settingsButton);
 
         frame = new FrameLayout(this);
         if (Build.VERSION.SDK_INT >= 30) {
@@ -330,6 +341,7 @@ public final class MainActivity extends Activity {
         applyMode();
         if (isFinishing()) return;
         AppStrings.init(this);
+        refreshStatusPaneLabels();
         if (web != null && mainFramePageFinished) {
             syncUiLanguageToWeb(web, web.getUrl() != null ? web.getUrl() : mainFrameUrl);
         }
@@ -415,13 +427,13 @@ public final class MainActivity extends Activity {
                 startLocal();
                 break;
             case REMOTE:
-                showStatus("正在连接远端服务器…", false);
+                showStatus(AppStrings.tr("正在连接远端服务器…"), false);
                 try {
                     openWeb(ServerOrigin.parse(remote), null);
                     String cachedVersion = AutoUpdateChecker.getCachedAvailableVersion(this);
                     if (cachedVersion != null) showUpdateBanner(cachedVersion);
                 } catch (IllegalArgumentException ignored) {
-                    showStatus("服务器地址无效，请在手机端设置中修改。", false);
+                    showStatus(AppStrings.tr("服务器地址无效，请在手机端设置中修改。"), false);
                 }
                 break;
         }
@@ -429,7 +441,7 @@ public final class MainActivity extends Activity {
 
     private void startLocal() {
         if (!isLocal()) return;
-        showStatus("正在启动本机书库…", false);
+        showStatus(AppStrings.tr("正在启动本机书库…"), false);
         if (localBinding == null || localBinding.isClosed()) {
             localBinding = EmbeddedServerBinding.startAndBind(this, "start", true, localServerListener);
         } else {
@@ -462,7 +474,7 @@ public final class MainActivity extends Activity {
         if (web != null && origin != null && retryUrl != null && origin.contains(retryUrl)) {
             redirects = 0;
             failedUrl = null;
-            showStatus("正在重新连接…", false);
+            showStatus(AppStrings.tr("正在重新连接…"), false);
             loadMainFrame(web, retryUrl.toString());
         } else if (isLocal()) {
             ReaderService.LocalBinder svc = localService();
@@ -474,9 +486,28 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void refreshStatusPaneLabels() {
+        if (switchEinkButton != null) {
+            switchEinkButton.setText(AppStrings.tr("切换电纸书原生纯黑白书架（零 WebView 兼容）"));
+        }
+        if (browserButton != null) {
+            browserButton.setText(AppStrings.tr(browserButtonShortLabel ? "用系统浏览器打开" : "在系统浏览器中打开"));
+        }
+        if (continueLegacyButton != null) {
+            continueLegacyButton.setText(AppStrings.tr("仍尝试继续打开"));
+        }
+        if (retryButton != null) {
+            retryButton.setText(AppStrings.tr("重试"));
+        }
+        if (settingsButton != null) {
+            settingsButton.setText(AppStrings.tr("打开手机端设置"));
+        }
+    }
+
     private void showStatus(String message, boolean canRetry) {
         browserFallback = null;
-        browserButton.setText("在系统浏览器中打开");
+        browserButtonShortLabel = false;
+        browserButton.setText(AppStrings.tr("在系统浏览器中打开"));
         browserButton.setVisibility(View.GONE);
         switchEinkButton.setVisibility(View.GONE);
         continueLegacyButton.setVisibility(View.GONE);
@@ -491,8 +522,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showWebViewUnavailable(ServerOrigin target) {
-        showStatus("当前设备缺少可用的 Android System WebView。可直接切换内置的「电纸书原生纯黑白书架」（无需 WebView 即可完整阅读），或安装系统 WebView 后重试。"
-                + "\n\n提示：纯墨水屏设备也可选装独立轻量专版「MangaAlpha 墨水屏（mangaalpha-eink.apk）」。", true);
+        showStatus(AppStrings.tr("当前设备缺少可用的 Android System WebView。可直接切换内置的「电纸书原生纯黑白书架」（无需 WebView 即可完整阅读），或安装系统 WebView 后重试。\n\n提示：纯墨水屏设备也可选装独立轻量专版「MangaAlpha 墨水屏（mangaalpha-eink.apk）」。"), true);
         if (mode == AppBootstrapPrefs.Mode.REMOTE || mode == AppBootstrapPrefs.Mode.LOCAL) {
             switchEinkButton.setVisibility(View.VISIBLE);
         }
@@ -513,22 +543,19 @@ public final class MainActivity extends Activity {
         }
         String message;
         if (syntaxError) {
-            String versionHint = chromiumMajor > 0 ? "（检测到 Chromium v" + chromiumMajor + "）" : "";
-            message = local
-                    ? "检测到标准书架脚本解析失败（SyntaxError），当前设备系统 WebView 内核可能过旧" + versionHint
-                            + "，无法正常运行标准书架。\n\n可直接切换内置的「电纸书原生纯黑白书架」（零 WebView 兼容，继续访问本机书库），或升级系统 Android System WebView 后重试。"
-                    : "检测到标准书架脚本解析失败（SyntaxError），当前设备系统 WebView 内核可能过旧" + versionHint
-                            + "，无法正常运行标准书架。\n\n建议切换为「电纸书原生纯黑白书架」（零 WebView 兼容，搭配原生 Mihon 阅读器），或改用系统浏览器打开 / 升级系统 WebView。"
-                            + "\n提示：纯墨水屏设备也可选装独立轻量专版「MangaAlpha 墨水屏（mangaalpha-eink.apk）」。";
+            if (chromiumMajor > 0) {
+                message = local
+                        ? AppStrings.trf("检测到标准书架脚本解析失败（SyntaxError），当前设备系统 WebView 内核可能过旧（检测到 Chromium v%d），无法正常运行标准书架。\n\n可直接切换内置的「电纸书原生纯黑白书架」（零 WebView 兼容，继续访问本机书库），或升级系统 Android System WebView 后重试。", chromiumMajor)
+                        : AppStrings.trf("检测到标准书架脚本解析失败（SyntaxError），当前设备系统 WebView 内核可能过旧（检测到 Chromium v%d），无法正常运行标准书架。\n\n建议切换为「电纸书原生纯黑白书架」（零 WebView 兼容，搭配原生 Mihon 阅读器），或改用系统浏览器打开 / 升级系统 WebView。\n提示：纯墨水屏设备也可选装独立轻量专版「MangaAlpha 墨水屏（mangaalpha-eink.apk）」。", chromiumMajor);
+            } else {
+                message = local
+                        ? AppStrings.tr("检测到标准书架脚本解析失败（SyntaxError），当前设备系统 WebView 内核可能过旧，无法正常运行标准书架。\n\n可直接切换内置的「电纸书原生纯黑白书架」（零 WebView 兼容，继续访问本机书库），或升级系统 Android System WebView 后重试。")
+                        : AppStrings.tr("检测到标准书架脚本解析失败（SyntaxError），当前设备系统 WebView 内核可能过旧，无法正常运行标准书架。\n\n建议切换为「电纸书原生纯黑白书架」（零 WebView 兼容，搭配原生 Mihon 阅读器），或改用系统浏览器打开 / 升级系统 WebView。\n提示：纯墨水屏设备也可选装独立轻量专版「MangaAlpha 墨水屏（mangaalpha-eink.apk）」。");
+            }
         } else {
             message = local
-                    ? "当前设备系统 WebView 内核版本过旧（检测到 Chromium v" + chromiumMajor
-                            + "，标准书架需要 Chromium " + WebViewCompat.MIN_SPA_CHROMIUM_MAJOR
-                            + "+），直接加载可能会白屏或卡在「正在加载书架…」。\n\n可直接切换内置的「电纸书原生纯黑白书架」（零 WebView 兼容，继续访问本机书库），或先尝试继续打开。"
-                    : "当前设备系统 WebView 内核版本过旧（检测到 Chromium v" + chromiumMajor
-                            + "，标准书架需要 Chromium " + WebViewCompat.MIN_SPA_CHROMIUM_MAJOR
-                            + "+），直接加载可能会白屏或卡在「正在加载书架…」。\n\n建议切换为「电纸书原生纯黑白书架」（零 WebView 兼容，搭配原生 Mihon 阅读器），或改用系统浏览器打开 / 升级系统 WebView。"
-                            + "\n提示：纯墨水屏设备也可选装独立轻量专版「MangaAlpha 墨水屏（mangaalpha-eink.apk）」。";
+                    ? AppStrings.trf("当前设备系统 WebView 内核版本过旧（检测到 Chromium v%1$d，标准书架需要 Chromium %2$d+），直接加载可能会白屏或卡在「正在加载书架…」。\n\n可直接切换内置的「电纸书原生纯黑白书架」（零 WebView 兼容，继续访问本机书库），或先尝试继续打开。", chromiumMajor, WebViewCompat.MIN_SPA_CHROMIUM_MAJOR)
+                    : AppStrings.trf("当前设备系统 WebView 内核版本过旧（检测到 Chromium v%1$d，标准书架需要 Chromium %2$d+），直接加载可能会白屏或卡在「正在加载书架…」。\n\n建议切换为「电纸书原生纯黑白书架」（零 WebView 兼容，搭配原生 Mihon 阅读器），或改用系统浏览器打开 / 升级系统 WebView。\n提示：纯墨水屏设备也可选装独立轻量专版「MangaAlpha 墨水屏（mangaalpha-eink.apk）」。", chromiumMajor, WebViewCompat.MIN_SPA_CHROMIUM_MAJOR);
         }
         showStatus(message, false);
         if (mode == AppBootstrapPrefs.Mode.REMOTE || mode == AppBootstrapPrefs.Mode.LOCAL) {
@@ -536,7 +563,8 @@ public final class MainActivity extends Activity {
         }
         if (!local && mode == AppBootstrapPrefs.Mode.REMOTE) {
             browserFallback = target;
-            browserButton.setText("用系统浏览器打开");
+            browserButtonShortLabel = true;
+            browserButton.setText(AppStrings.tr("用系统浏览器打开"));
             browserButton.setVisibility(View.VISIBLE);
         }
         continueLegacyButton.setVisibility(View.VISIBLE);
@@ -574,7 +602,7 @@ public final class MainActivity extends Activity {
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, address));
         } catch (ActivityNotFoundException | SecurityException ignored) {
-            Toast.makeText(this, "当前设备没有可用的系统浏览器。", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, AppStrings.tr("当前设备没有可用的系统浏览器。"), Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -608,7 +636,7 @@ public final class MainActivity extends Activity {
         brand.setTextColor(primaryColor);
         content.addView(brand);
 
-        TextView subtitle = text("连接远程服务器开始阅读", 15, false);
+        TextView subtitle = text(AppStrings.tr("连接远程服务器开始阅读"), 15, false);
         subtitle.setTextColor(mutedColor);
         subtitle.setPadding(0, dp(4), 0, 0);
         content.addView(subtitle);
@@ -622,13 +650,13 @@ public final class MainActivity extends Activity {
         content.addView(secondary, secondaryLp);
 
         if (AppBootstrapPrefs.hasExistingLibrary(this)) {
-            TextView existingHint = text("检测到已有本机书库，可前往「手机端设置」继续启用本机服务端模式。", 13, false);
+            TextView existingHint = text(AppStrings.tr("检测到已有本机书库，可前往「手机端设置」继续启用本机服务端模式。"), 13, false);
             existingHint.setTextColor(mutedColor);
             existingHint.setPadding(dp(4), 0, dp(4), dp(10));
             secondary.addView(existingHint);
         }
 
-        Button otherModesButton = actionButton("其他运行模式（本机服务端 / 电纸书）· 打开手机端设置", this::openSettings);
+        Button otherModesButton = actionButton(AppStrings.tr("其他运行模式（本机服务端 / 电纸书）· 打开手机端设置"), this::openSettings);
         otherModesButton.setSingleLine(false);
         otherModesButton.setTextSize(13.5f);
         otherModesButton.setTextColor(mutedColor);
@@ -646,11 +674,11 @@ public final class MainActivity extends Activity {
 
     private void addRemoteSetupCard(LinearLayout content, int primaryColor, int mutedColor) {
         LinearLayout card = setupCard(content);
-        TextView cardTitle = text("连接远程服务器（网页壳模式）", 18, true);
+        TextView cardTitle = text(AppStrings.tr("连接远程服务器（网页壳模式）"), 18, true);
         cardTitle.setTextColor(primaryColor);
         card.addView(cardTitle);
 
-        TextView cardDesc = text("输入 MangaAlpha 服务器地址即可使用完整书架与原生 Mihon 阅读器。", 14, false);
+        TextView cardDesc = text(AppStrings.tr("输入 MangaAlpha 服务器地址即可使用完整书架与原生 Mihon 阅读器。"), 14, false);
         cardDesc.setTextColor(mutedColor);
         cardDesc.setPadding(0, dp(6), 0, dp(8));
         card.addView(cardDesc);
@@ -662,11 +690,12 @@ public final class MainActivity extends Activity {
         address.setText(configuredRemote);
         card.addView(address);
 
-        Button connectButton = actionButton("连接服务器", () -> {
+        Button connectButton = actionButton(AppStrings.tr("连接服务器"), () -> {
             try {
                 bootstrap.useRemote(address.getText().toString());
             } catch (IllegalArgumentException e) {
-                address.setError(e.getMessage());
+                String msg = e.getMessage();
+                address.setError(msg != null ? AppStrings.tr(msg) : null);
             }
         });
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(-1, -2);
@@ -834,7 +863,7 @@ public final class MainActivity extends Activity {
         boolean night = isSystemNightMode();
         applySystemBarStyle(night ? COLOR_DARK_BG : COLOR_LIGHT_BG, !night);
         attachViewer(view);
-        showStatus(local ? "正在连接本机书库…" : "正在连接远端服务器…", false);
+        showStatus(AppStrings.tr(local ? "正在连接本机书库…" : "正在连接远端服务器…"), false);
         OriginWebRequests requests = new OriginWebRequests(this, target, local, userAgent, bootstrap.deviceId(), new OriginWebRequests.Navigation() {
             @Override public void redirect(Uri from, Uri to) {
                 runOnUiThread(() -> {
@@ -886,9 +915,9 @@ public final class MainActivity extends Activity {
                     if ("/__android/settings".equals(path)) openSettings();
                     else if (local && "/__android/pick-folder".equals(path)) pickFolder();
                     else if (local && "/__android/stop".equals(path)) {
-                        new AlertDialog.Builder(MainActivity.this).setMessage("停止本机书库和后台任务？")
-                            .setNegativeButton("取消", null)
-                            .setPositiveButton("停止", (dialog, action) -> {
+                        new AlertDialog.Builder(MainActivity.this).setMessage(AppStrings.tr("停止本机书库和后台任务？"))
+                            .setNegativeButton(AppStrings.tr("取消"), null)
+                            .setPositiveButton(AppStrings.tr("停止"), (dialog, action) -> {
                                 ReaderService.LocalBinder svc = localService();
                                 if (svc != null) svc.stopNow();
                                 else stopService(new Intent(MainActivity.this, ReaderService.class));
@@ -1044,7 +1073,7 @@ public final class MainActivity extends Activity {
                 };
                 AlertDialog dialog = new AlertDialog.Builder(MainActivity.this)
                         .setMessage(message == null ? "" : message)
-                        .setPositiveButton("确定", (d, which) -> {
+                        .setPositiveButton(AppStrings.tr("确定"), (d, which) -> {
                             if (settled.compareAndSet(false, true)) result.confirm();
                         })
                         .setOnCancelListener(d -> cancelResult.run())
@@ -1074,10 +1103,10 @@ public final class MainActivity extends Activity {
                 };
                 AlertDialog dialog = new AlertDialog.Builder(MainActivity.this)
                         .setMessage(message == null ? "" : message)
-                        .setPositiveButton("确定", (d, which) -> {
+                        .setPositiveButton(AppStrings.tr("确定"), (d, which) -> {
                             if (settled.compareAndSet(false, true)) result.confirm();
                         })
-                        .setNegativeButton("取消", (d, which) -> cancelResult.run())
+                        .setNegativeButton(AppStrings.tr("取消"), (d, which) -> cancelResult.run())
                         .setOnCancelListener(d -> cancelResult.run())
                         .create();
                 dialog.setOnDismissListener(d -> {
@@ -1120,10 +1149,10 @@ public final class MainActivity extends Activity {
                 AlertDialog dialog = new AlertDialog.Builder(MainActivity.this)
                         .setMessage(message == null ? "" : message)
                         .setView(wrapper)
-                        .setPositiveButton("确定", (d, which) -> {
+                        .setPositiveButton(AppStrings.tr("确定"), (d, which) -> {
                             if (settled.compareAndSet(false, true)) result.confirm(input.getText().toString());
                         })
-                        .setNegativeButton("取消", (d, which) -> cancelResult.run())
+                        .setNegativeButton(AppStrings.tr("取消"), (d, which) -> cancelResult.run())
                         .setOnCancelListener(d -> cancelResult.run())
                         .create();
                 dialog.setOnDismissListener(d -> {
@@ -1357,8 +1386,8 @@ public final class MainActivity extends Activity {
         failedUrl = url.toString();
         DiagnosticsLog.append(this, "warn", "android_webview", "main_frame_error", code, "");
         dismissActiveJsDialog();
-        showStatus(isLocal() ? "无法连接本机书库，请重试或检查服务状态。"
-                : "无法连接远端服务器。请检查网络和服务器地址，或在设置中切换模式。", true);
+        showStatus(AppStrings.tr(isLocal() ? "无法连接本机书库，请重试或检查服务状态。"
+                : "无法连接远端服务器。请检查网络和服务器地址，或在设置中切换模式。"), true);
     }
 
     private void openExternal(Uri uri) {
@@ -1457,7 +1486,7 @@ public final class MainActivity extends Activity {
         bar.setBackground(bg);
 
         TextView label = new TextView(this);
-        label.setText("发现新版本 " + cleanVersion);
+        label.setText(AppStrings.trf("发现新版本 %s", cleanVersion));
         label.setTextSize(13.5f);
         label.setTypeface(null, Typeface.BOLD);
         label.setTextColor(textColor);
@@ -1469,10 +1498,10 @@ public final class MainActivity extends Activity {
         labelLp.rightMargin = dp(8);
         bar.addView(label, labelLp);
 
-        TextView updateBtn = makeBannerAction("去更新", accentColor, true, this::openSettings);
+        TextView updateBtn = makeBannerAction(AppStrings.tr("去更新"), accentColor, true, this::openSettings);
         bar.addView(updateBtn);
 
-        TextView dismissBtn = makeBannerAction("忽略", mutedColor, false, () -> {
+        TextView dismissBtn = makeBannerAction(AppStrings.tr("忽略"), mutedColor, false, () -> {
             AutoUpdateChecker.dismissVersion(this, cleanVersion);
             clearUpdateBanner();
         });
@@ -1569,7 +1598,7 @@ public final class MainActivity extends Activity {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         try { startActivityForResult(intent, FOLDER); }
-        catch (ActivityNotFoundException e) { Toast.makeText(this, "系统目录选择器不可用", Toast.LENGTH_LONG).show(); }
+        catch (ActivityNotFoundException e) { Toast.makeText(this, AppStrings.tr("系统目录选择器不可用"), Toast.LENGTH_LONG).show(); }
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -1588,7 +1617,7 @@ public final class MainActivity extends Activity {
             showPickedFolder();
         } catch (SecurityException e) {
             DiagnosticsLog.append(this, "error", "android_saf", "take_permission", "SECURITY_EXCEPTION", e.getMessage());
-            Toast.makeText(this, "未能保存目录读取权限", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, AppStrings.tr("未能保存目录读取权限"), Toast.LENGTH_LONG).show();
         }
     }
 

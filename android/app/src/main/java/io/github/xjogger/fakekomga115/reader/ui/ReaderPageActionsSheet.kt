@@ -26,6 +26,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.i18n.ctr
+import io.github.xjogger.fakekomga115.i18n.ctrf
 import io.github.xjogger.fakekomga115.reader.viewer.LongPressPageTarget
 
 internal enum class ReaderPageAction(val label: String, val icon: ImageVector) {
@@ -49,17 +51,18 @@ internal fun ReaderPageActionsSheet(
     val pageSelection: @Composable () -> Unit = {
         if (secondary == null) {
             Text(
-                "第 ${selected} 页",
+                ctrf("第 %d 页", selected),
                 Modifier.padding(vertical = 8.dp),
                 style = MaterialTheme.typography.titleMedium,
             )
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(target.primaryPage, secondary).forEach { page ->
+                    val pageLabel = ctrf("第 %d 页", page)
                     if (LocalReaderEinkMode.current) {
-                        EinkButton("第 $page 页", selected = selected == page) { selected = page }
+                        EinkButton(pageLabel, selected = selected == page) { selected = page }
                     } else {
-                        ReaderFilterChip(selected == page, onClick = { selected = page }, label = { Text("第 $page 页") })
+                        ReaderFilterChip(selected == page, onClick = { selected = page }, label = { Text(pageLabel) })
                     }
                 }
             }
@@ -67,10 +70,10 @@ internal fun ReaderPageActionsSheet(
     }
     if (LocalReaderEinkMode.current) {
         val blocks = actions.map<ReaderPageAction, @Composable () -> Unit> { action ->
-            { EinkButton(action.label, Modifier.fillMaxWidth()) { onAction(action, selected) } }
+            { EinkButton(ctr(action.label), Modifier.fillMaxWidth()) { onAction(action, selected) } }
         }
         EinkModalSheet(
-            onDismiss, "页面操作",
+            onDismiss, ctr("页面操作"),
             header = { Box(Modifier.padding(horizontal = 12.dp)) { pageSelection() } },
             blocks = blocks,
         )
@@ -80,7 +83,7 @@ internal fun ReaderPageActionsSheet(
                 Row(Modifier.padding(horizontal = 20.dp)) { pageSelection() }
                 actions.forEach { action ->
                     ListItem(
-                        headlineContent = { Text(action.label) },
+                        headlineContent = { Text(ctr(action.label)) },
                         leadingContent = { Icon(action.icon, contentDescription = null) },
                         modifier = Modifier.clickable(role = Role.Button) { onAction(action, selected) },
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),

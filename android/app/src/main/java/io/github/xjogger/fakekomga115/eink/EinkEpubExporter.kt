@@ -28,6 +28,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import io.github.xjogger.fakekomga115.i18n.AppStrings
+import io.github.xjogger.fakekomga115.i18n.ctr
 import io.github.xjogger.fakekomga115.reader.model.EpubExportHelper
 import io.github.xjogger.fakekomga115.shell.EndpointSession
 import io.github.xjogger.fakekomga115.shell.ServerHttp
@@ -117,13 +119,13 @@ internal object EinkEpubExporter {
     ): EinkDownloadedEpub = withContext(Dispatchers.IO) {
         val url = resolveBookDownloadUrl(origin, book)
         if (!origin.contains(url)) {
-            throw IOException("EPUB 下载地址与当前服务器不一致")
+            throw IOException(AppStrings.tr("EPUB 下载地址与当前服务器不一致"))
         }
         val dir = synchronized(this@EinkEpubExporter) {
             pruneSharedEpubs(context.cacheDir, maxFiles = MAX_SHARED_EPUBS - 1)
             File(context.cacheDir, SHARED_EPUBS_SUBDIR).also { target ->
                 if (!target.exists() && !target.mkdirs()) {
-                    throw IOException("无法创建 EPUB 临时目录")
+                    throw IOException(AppStrings.tr("无法创建 EPUB 临时目录"))
                 }
             }
         }
@@ -166,15 +168,15 @@ internal object EinkEpubExporter {
                     if (isUserContextMismatch(rawErr)) {
                         throw EinkUnauthorizedException()
                     }
-                    throw EinkHttpException(status, serverMessage = "下载 EPUB 失败（HTTP $status）")
+                    throw EinkHttpException(status, serverMessage = AppStrings.trf("下载 EPUB 失败（HTTP %d）", status))
                 }
                 if (status !in 200..299) {
-                    throw EinkHttpException(status, serverMessage = "下载 EPUB 失败（HTTP $status）")
+                    throw EinkHttpException(status, serverMessage = AppStrings.trf("下载 EPUB 失败（HTTP %d）", status))
                 }
-                val body = response.body ?: throw IOException("服务端未返回 EPUB 内容")
+                val body = response.body ?: throw IOException(AppStrings.tr("服务端未返回 EPUB 内容"))
                 val totalBytes = body.contentLength()
                 if (totalBytes > MAX_EPUB_BYTES) {
-                    throw IOException("EPUB 文件体积超出限制")
+                    throw IOException(AppStrings.tr("EPUB 文件体积超出限制"))
                 }
                 val disposition = response.header("Content-Disposition")
                 var downloaded = 0L
@@ -190,7 +192,7 @@ internal object EinkEpubExporter {
                             if (count == -1) break
                             downloaded += count
                             if (downloaded > MAX_EPUB_BYTES) {
-                                throw IOException("EPUB 文件体积超出限制")
+                                throw IOException(AppStrings.tr("EPUB 文件体积超出限制"))
                             }
                             output.write(buffer, 0, count)
                             val now = System.nanoTime()
@@ -202,10 +204,10 @@ internal object EinkEpubExporter {
                     }
                 }
                 if (totalBytes >= 0L && downloaded != totalBytes) {
-                    throw IOException("EPUB 下载不完整")
+                    throw IOException(AppStrings.tr("EPUB 下载不完整"))
                 }
                 if (downloaded <= 0L) {
-                    throw IOException("下载的 EPUB 文件为空")
+                    throw IOException(AppStrings.tr("下载的 EPUB 文件为空"))
                 }
                 onProgress(downloaded, totalBytes)
 
@@ -277,20 +279,20 @@ internal object EinkEpubExporter {
             }
         }
         if (externalCount <= 0) {
-            return false to "未找到可用的 EPUB 阅读器，请改用「导出到本机文件」"
+            return false to AppStrings.tr("未找到可用的 EPUB 阅读器，请改用「导出到本机文件」")
         }
         val target = if (externalCount > 1) {
-            Intent.createChooser(viewIntent, "选择 EPUB 阅读器打开")
+            Intent.createChooser(viewIntent, AppStrings.tr("选择 EPUB 阅读器打开"))
         } else {
             viewIntent
         }
         return try {
             activity.startActivity(target)
-            true to "已调用阅读器打开：${downloaded.displayName}"
+            true to AppStrings.trf("已调用阅读器打开：%s", downloaded.displayName)
         } catch (_: ActivityNotFoundException) {
-            false to "无法打开外部 EPUB 阅读器，请改用「导出到本机文件」"
+            false to AppStrings.tr("无法打开外部 EPUB 阅读器，请改用「导出到本机文件」")
         } catch (_: SecurityException) {
-            false to "系统拒绝授权外部阅读器读取，请改用「导出到本机文件」"
+            false to AppStrings.tr("系统拒绝授权外部阅读器读取，请改用「导出到本机文件」")
         }
     }
 
@@ -310,7 +312,7 @@ internal object EinkEpubExporter {
         targetUri: Uri,
     ) = withContext(Dispatchers.IO) {
         val output = context.contentResolver.openOutputStream(targetUri)
-            ?: throw IOException("无法打开目标文件进行写入")
+            ?: throw IOException(AppStrings.tr("无法打开目标文件进行写入"))
         output.use { outStream ->
             sourceFile.inputStream().use { input ->
                 val buffer = ByteArray(32 * 1024)
@@ -337,14 +339,14 @@ internal object EinkEpubExporter {
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IOException("无法在系统下载目录创建 EPUB 文件")
+                ?: throw IOException(AppStrings.tr("无法在系统下载目录创建 EPUB 文件"))
             try {
                 copyToContentUri(context, downloaded.file, uri)
                 val published = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
                 if (resolver.update(uri, published, null, null) != 1) {
-                    throw IOException("无法完成系统下载目录文件发布")
+                    throw IOException(AppStrings.tr("无法完成系统下载目录文件发布"))
                 }
-                "已导出到 Downloads/MangaAlpha/${downloaded.displayName}"
+                AppStrings.trf("已导出到 Downloads/MangaAlpha/%s", downloaded.displayName)
             } catch (error: Throwable) {
                 runCatching { resolver.delete(uri, null, null) }
                 throw error
@@ -354,7 +356,7 @@ internal object EinkEpubExporter {
             val downloadsRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             val targetDir = File(downloadsRoot, "MangaAlpha")
             if (!targetDir.exists() && !targetDir.mkdirs()) {
-                throw IOException("无法创建下载目录 Downloads/MangaAlpha")
+                throw IOException(AppStrings.tr("无法创建下载目录 Downloads/MangaAlpha"))
             }
             val targetFile = uniqueTargetFile(targetDir, downloaded.displayName)
             try {
@@ -381,7 +383,7 @@ internal object EinkEpubExporter {
                     null,
                 )
             }
-            "已导出到 Downloads/MangaAlpha/${targetFile.name}"
+            AppStrings.trf("已导出到 Downloads/MangaAlpha/%s", targetFile.name)
         }
     }
 
@@ -431,7 +433,7 @@ internal fun EinkEpubActionDialog(
 ) {
     EinkDialog(
         onDismissRequest = onDismiss,
-        title = if (book.isDrmEpub) "DRM EPUB 书籍" else "文本 EPUB 书籍",
+        title = if (book.isDrmEpub) ctr("DRM EPUB 书籍") else ctr("文本 EPUB 书籍"),
     ) {
         val colors = MaterialTheme.colorScheme
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -445,33 +447,33 @@ internal fun EinkEpubActionDialog(
                 EinkEpubDialogState.Idle -> {
                     Text(
                         text = if (book.isDrmEpub) {
-                            "该 EPUB 受 DRM 保护，无法直接作为漫画浏览。您可以下载后使用本机授权阅读器打开或导出到本机文件。"
+                            ctr("该 EPUB 受 DRM 保护，无法直接作为漫画浏览。您可以下载后使用本机授权阅读器打开或导出到本机文件。")
                         } else {
-                            "该书籍为文本流式 EPUB，建议调用本机电纸书阅读器打开或导出到本机书架。"
+                            ctr("该书籍为文本流式 EPUB，建议调用本机电纸书阅读器打开或导出到本机书架。")
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.onSurface,
                     )
                     EinkMonoButton(
-                        label = "下载并打开阅读器",
+                        label = ctr("下载并打开阅读器"),
                         onClick = onDownloadAndOpen,
                         filled = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     EinkMonoButton(
-                        label = "导出到本机文件",
+                        label = ctr("导出到本机文件"),
                         onClick = onDownloadAndExport,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     EinkMonoButton(
-                        label = "取消",
+                        label = ctr("取消"),
                         onClick = onDismiss,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
                 is EinkEpubDialogState.Downloading -> {
                     Text(
-                        text = state.statusText,
+                        text = ctr(state.statusText),
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
                         color = colors.onSurface,
                     )
@@ -497,7 +499,7 @@ internal fun EinkEpubActionDialog(
                         }
                     }
                     EinkMonoButton(
-                        label = "取消下载",
+                        label = ctr("取消下载"),
                         onClick = onDismiss,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -509,7 +511,7 @@ internal fun EinkEpubActionDialog(
                         color = colors.onSurface,
                     )
                     EinkMonoButton(
-                        label = "完成",
+                        label = ctr("完成"),
                         onClick = onDismiss,
                         filled = true,
                         modifier = Modifier.fillMaxWidth(),
@@ -529,12 +531,12 @@ internal fun EinkEpubActionDialog(
                         )
                     }
                     EinkMonoButton(
-                        label = "导出到本机文件",
+                        label = ctr("导出到本机文件"),
                         onClick = onDownloadAndExport,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     EinkMonoButton(
-                        label = "关闭",
+                        label = ctr("关闭"),
                         onClick = onDismiss,
                         filled = true,
                         modifier = Modifier.fillMaxWidth(),

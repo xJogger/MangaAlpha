@@ -19,6 +19,7 @@ import android.provider.Settings;
 import androidx.core.content.FileProvider;
 
 import io.github.xjogger.fakekomga115.InstallStatusReceiver;
+import io.github.xjogger.fakekomga115.i18n.AppStrings;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
 
 import java.io.File;
@@ -311,9 +312,10 @@ public final class UpdateInstaller {
     public static String formatCandidateChoiceLabel(InstallerCandidate candidate, boolean recommended) {
         String base = candidate != null && candidate.label != null && !candidate.label.isEmpty()
                 ? candidate.label
-                : (candidate != null ? candidate.packageName : "第三方安装器");
+                : (candidate != null ? candidate.packageName : AppStrings.tr("第三方安装器"));
         if (!recommended) return base;
-        return base.contains("推荐") ? base : base + "（推荐）";
+        String suffix = AppStrings.tr("（推荐）");
+        return (base.contains("推荐") || base.contains(suffix)) ? base : base + suffix;
     }
 
     public static File expectedCachedApkFile(Context context, String version, String assetName) {

@@ -45,6 +45,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.i18n.AppStrings
+import io.github.xjogger.fakekomga115.i18n.ctr
+import io.github.xjogger.fakekomga115.i18n.ctrf
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 
 internal data class EinkGridLayout(
@@ -286,7 +289,7 @@ internal fun EinkCoverImage(
             )
         } else {
             Text(
-                text = fallbackTitle.trim().take(2).ifBlank { "无" },
+                text = fallbackTitle.trim().take(2).ifBlank { ctr("无") },
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                 color = colors.onSurface,
                 textAlign = TextAlign.Center,
@@ -432,7 +435,7 @@ internal fun EinkPagerBar(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             EinkMonoButton(
-                label = "上一页",
+                label = ctr("上一页"),
                 onClick = onPrevious,
                 enabled = !loading && safePage > 0,
             )
@@ -445,14 +448,18 @@ internal fun EinkPagerBar(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "第 ${safePage + 1} / $safeTotalPages 页" + if (safeTotalPages > 1) " [跳页]" else "",
+                    text = if (safeTotalPages > 1) {
+                        ctrf("第 %1\$d / %2\$d 页 [跳页]", safePage + 1, safeTotalPages)
+                    } else {
+                        ctrf("第 %1\$d / %2\$d 页", safePage + 1, safeTotalPages)
+                    },
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                     color = colors.onSurface,
                     maxLines = 1,
                 )
             }
             EinkMonoButton(
-                label = "下一页",
+                label = ctr("下一页"),
                 onClick = onNext,
                 enabled = !loading && safePage + 1 < safeTotalPages,
             )
@@ -481,7 +488,7 @@ internal fun EinkJumpPageDialog(
         focusManager.clearFocus()
         keyboardController?.hide()
         if (targetOneBased == null || targetOneBased !in 1..safeTotal) {
-            error = "请输入 1 到 $safeTotal 之间的整数页码"
+            error = AppStrings.trf("请输入 1 到 %d 之间的整数页码", safeTotal)
             return
         }
         onJump(targetOneBased - 1)
@@ -493,12 +500,12 @@ internal fun EinkJumpPageDialog(
             keyboardController?.hide()
             onDismiss()
         },
-        title = "跳转到指定页",
+        title = ctr("跳转到指定页"),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             val colors = MaterialTheme.colorScheme
             Text(
-                text = "共 $totalElements 项，共 $safeTotal 页",
+                text = ctrf("共 %1\$d 项，共 %2\$d 页", totalElements, safeTotal),
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.onSurface,
             )
@@ -508,7 +515,7 @@ internal fun EinkJumpPageDialog(
                     input = next.filter { it.isDigit() }
                     error = null
                 },
-                label = "页码（1 ~ $safeTotal）",
+                label = ctrf("页码（1 ~ %d）", safeTotal),
                 keyboardType = KeyboardType.Number,
                 imeAction = ImeAction.Go,
                 onImeAction = { submit(input.toIntOrNull()) },
@@ -525,12 +532,12 @@ internal fun EinkJumpPageDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 EinkMonoButton(
-                    label = "首页",
+                    label = ctr("首页"),
                     onClick = { submit(1) },
                     modifier = Modifier.weight(1f),
                 )
                 EinkMonoButton(
-                    label = "末页",
+                    label = ctr("末页"),
                     onClick = { submit(safeTotal) },
                     modifier = Modifier.weight(1f),
                 )
@@ -540,7 +547,7 @@ internal fun EinkJumpPageDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 EinkMonoButton(
-                    label = "取消",
+                    label = ctr("取消"),
                     onClick = {
                         focusManager.clearFocus()
                         keyboardController?.hide()
@@ -549,7 +556,7 @@ internal fun EinkJumpPageDialog(
                     modifier = Modifier.weight(1f),
                 )
                 EinkMonoButton(
-                    label = "跳转",
+                    label = ctr("跳转"),
                     onClick = { submit(input.toIntOrNull()) },
                     filled = true,
                     modifier = Modifier.weight(1f),
@@ -581,13 +588,13 @@ internal fun EinkSearchDialog(
             keyboardController?.hide()
             onDismiss()
         },
-        title = "快速搜索",
+        title = ctr("快速搜索"),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             EinkMonoTextField(
                 value = query,
                 onValueChange = { query = it },
-                label = "关键字",
+                label = ctr("关键字"),
                 keyboardType = KeyboardType.Text,
                 imeAction = ImeAction.Search,
                 onImeAction = { finish(query) },
@@ -597,12 +604,12 @@ internal fun EinkSearchDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 EinkMonoButton(
-                    label = "清除",
+                    label = ctr("清除"),
                     onClick = { finish("") },
                     modifier = Modifier.weight(1f),
                 )
                 EinkMonoButton(
-                    label = "取消",
+                    label = ctr("取消"),
                     onClick = {
                         focusManager.clearFocus()
                         keyboardController?.hide()
@@ -611,7 +618,7 @@ internal fun EinkSearchDialog(
                     modifier = Modifier.weight(1f),
                 )
                 EinkMonoButton(
-                    label = "搜索",
+                    label = ctr("搜索"),
                     onClick = { finish(query) },
                     filled = true,
                     modifier = Modifier.weight(1f),
@@ -628,9 +635,10 @@ internal fun EinkLibraryPickerDialog(
     onSelect: (String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val entries = remember(libraries) {
+    val allLibsLabel = ctr("全部书库")
+    val entries = remember(libraries, allLibsLabel) {
         ArrayList<Pair<String?, String>>(libraries.size + 1).apply {
-            add(null to "全部书库")
+            add(null to allLibsLabel)
             for (lib in libraries) {
                 add(lib.id to lib.name)
             }
@@ -642,7 +650,7 @@ internal fun EinkLibraryPickerDialog(
     val start = dialogPage * pageSize
     val end = minOf(entries.size, start + pageSize)
 
-    EinkDialog(onDismissRequest = onDismiss, title = "选择书库") {
+    EinkDialog(onDismissRequest = onDismiss, title = ctr("选择书库")) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             for (i in start until end) {
                 val (libId, name) = entries[i]
@@ -660,7 +668,7 @@ internal fun EinkLibraryPickerDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     EinkMonoButton(
-                        label = "上一页",
+                        label = ctr("上一页"),
                         onClick = { if (dialogPage > 0) dialogPage-- },
                         enabled = dialogPage > 0,
                     )
@@ -670,14 +678,14 @@ internal fun EinkLibraryPickerDialog(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     EinkMonoButton(
-                        label = "下一页",
+                        label = ctr("下一页"),
                         onClick = { if (dialogPage + 1 < totalPages) dialogPage++ },
                         enabled = dialogPage + 1 < totalPages,
                     )
                 }
             }
             EinkMonoButton(
-                label = "关闭",
+                label = ctr("关闭"),
                 onClick = onDismiss,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -727,7 +735,7 @@ internal fun EinkBottomNavBar(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = tab.label,
+                            text = ctr(tab.label),
                             style = MaterialTheme.typography.labelLarge.copy(
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                             ),
@@ -833,7 +841,7 @@ internal fun EinkShelfGridScreen(
                         is EinkRoute.Home -> {
                             for (homeView in EinkHomeView.entries) {
                                 EinkMonoChip(
-                                    label = homeView.label,
+                                    label = ctr(homeView.label),
                                     selected = route.view == homeView,
                                     onClick = { onSelectHomeView(homeView) },
                                 )
@@ -866,17 +874,17 @@ internal fun EinkShelfGridScreen(
                 ) {
                     if (onToggleDarkMode != null) {
                         EinkMonoButton(
-                            label = if (prefs.darkMode) "日间" else "夜间",
+                            label = if (prefs.darkMode) ctr("日间") else ctr("夜间"),
                             onClick = onToggleDarkMode,
                         )
                     }
                     EinkMonoButton(
-                        label = if (activeSearch.isNotBlank()) "搜索*" else "搜索",
+                        label = if (activeSearch.isNotBlank()) ctr("搜索*") else ctr("搜索"),
                         onClick = onOpenSearchDialog,
                         filled = activeSearch.isNotBlank(),
                     )
                     EinkMonoButton(
-                        label = if (!availableUpdateVersion.isNullOrBlank()) "设置·新" else "设置",
+                        label = if (!availableUpdateVersion.isNullOrBlank()) ctr("设置·新") else ctr("设置"),
                         onClick = onOpenSettings,
                     )
                 }
@@ -886,7 +894,7 @@ internal fun EinkShelfGridScreen(
             if (route is EinkRoute.Libraries) {
                 if (libraries.size <= 6) {
                     val allEntries = ArrayList<Pair<String?, String>>(libraries.size + 1).apply {
-                        add(null to "全部")
+                        add(null to ctr("全部"))
                         for (lib in libraries) {
                             add(lib.id to lib.name)
                         }
@@ -911,9 +919,9 @@ internal fun EinkShelfGridScreen(
                         idx = end
                     }
                 } else {
-                    val selectedName = libraries.firstOrNull { it.id == route.libraryId }?.name ?: "全部书库"
+                    val selectedName = libraries.firstOrNull { it.id == route.libraryId }?.name ?: ctr("全部书库")
                     EinkMonoButton(
-                        label = "书库：$selectedName ▾",
+                        label = ctrf("书库：%s ▾", selectedName),
                         onClick = onOpenLibraryPicker,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -926,7 +934,7 @@ internal fun EinkShelfGridScreen(
                 ) {
                     for (sortOpt in EinkSeriesSort.entries) {
                         EinkMonoChip(
-                            label = sortOpt.label,
+                            label = ctr(sortOpt.label),
                             selected = route.sort == sortOpt,
                             onClick = { onSelectSort(sortOpt) },
                             modifier = Modifier.weight(1f),
@@ -938,7 +946,7 @@ internal fun EinkShelfGridScreen(
                     horizontalArrangement = Arrangement.Start,
                 ) {
                     EinkMonoChip(
-                        label = if (route.mergeBangumi) "[✓] 合并同名" else "[ ] 合并同名",
+                        label = if (route.mergeBangumi) ctr("[✓] 合并同名") else ctr("[ ] 合并同名"),
                         selected = route.mergeBangumi,
                         onClick = { onToggleMerge(!route.mergeBangumi) },
                     )
@@ -955,7 +963,7 @@ internal fun EinkShelfGridScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "筛选：$activeSearch",
+                        text = ctrf("筛选：%s", activeSearch),
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
                         color = colors.onBackground,
                         maxLines = 1,
@@ -963,7 +971,7 @@ internal fun EinkShelfGridScreen(
                         modifier = Modifier.weight(1f),
                     )
                     EinkMonoChip(
-                        label = "清除",
+                        label = ctr("清除"),
                         selected = false,
                         onClick = { onApplySearch("") },
                     )
@@ -1010,7 +1018,7 @@ internal fun EinkShelfGridScreen(
                 loading && tiles.isEmpty() -> {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
-                            text = "正在加载…",
+                            text = ctr("正在加载…"),
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                             color = colors.onBackground,
                         )
@@ -1029,13 +1037,13 @@ internal fun EinkShelfGridScreen(
                             textAlign = TextAlign.Center,
                         )
                         Spacer(modifier = Modifier.height(12.dp))
-                        EinkMonoButton(label = "重试", onClick = onRetry, filled = true)
+                        EinkMonoButton(label = ctr("重试"), onClick = onRetry, filled = true)
                     }
                 }
                 tiles.isEmpty() -> {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
-                            text = if (activeSearch.isNotBlank()) "未找到匹配内容" else "暂无内容",
+                            text = if (activeSearch.isNotBlank()) ctr("未找到匹配内容") else ctr("暂无内容"),
                             style = MaterialTheme.typography.titleMedium,
                             color = colors.onBackground,
                         )

@@ -76,6 +76,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.xjogger.fakekomga115.i18n.ctr
+import io.github.xjogger.fakekomga115.i18n.ctrf
 import io.github.xjogger.fakekomga115.reader.model.MagnifierMode
 import kotlin.math.roundToInt
 
@@ -143,7 +145,7 @@ internal fun ReaderTopBar(
                     modifier = Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    ChromeButton(ReaderIcons.ArrowBack, "返回", onBack)
+                    ChromeButton(ReaderIcons.ArrowBack, ctr("返回"), onBack)
                     Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                         Text(
                             seriesTitle,
@@ -154,7 +156,7 @@ internal fun ReaderTopBar(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            bookTitle + if (incognito) " · 无痕" else "",
+                            bookTitle + if (incognito) ctr(" · 无痕") else "",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -162,7 +164,7 @@ internal fun ReaderTopBar(
                         )
                     }
                     if (!incognito && onWeb != null) {
-                        val label = "在网页阅读器中打开"
+                        val label = ctr("在网页阅读器中打开")
                         TooltipBox(
                             positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
                             tooltip = { PlainTooltip { Text(label) } },
@@ -172,10 +174,10 @@ internal fun ReaderTopBar(
                         }
                     }
                     if (!einkMode && onPageActions != null) {
-                        val pageActionsLabel = "页面操作"
+                        val pageActionsLabel = ctr("页面操作")
                         TooltipBox(
                             positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
-                            tooltip = { PlainTooltip { Text("页面操作（保存 / 分享 / 设为封面）") } },
+                            tooltip = { PlainTooltip { Text(ctr("页面操作（保存 / 分享 / 设为封面）")) } },
                             state = rememberTooltipState(),
                         ) {
                             ChromeButton(
@@ -207,10 +209,10 @@ internal fun ReaderBottomBar(
     val einkMode = LocalReaderEinkMode.current
     val effectiveMagnifierActive = if (magnifierMode != null) magnifierMode != MagnifierMode.OFF else bubbleEnabled
     val magnifierStateDesc = when (magnifierMode) {
-        MagnifierMode.SMART_BUBBLE -> "智能气泡放大"
-        MagnifierMode.FREE_LOUPE -> "普通局部放大镜"
-        MagnifierMode.OFF -> "已关闭"
-        null -> if (bubbleEnabled) "已开启" else "已关闭"
+        MagnifierMode.SMART_BUBBLE -> ctr("智能气泡放大")
+        MagnifierMode.FREE_LOUPE -> ctr("普通局部放大镜")
+        MagnifierMode.OFF -> ctr("已关闭")
+        null -> if (bubbleEnabled) ctr("已开启") else ctr("已关闭")
     }
     val magnifierIcon = when {
         einkMode -> if (effectiveMagnifierActive) ReaderIcons.BubbleZoom else ReaderIcons.BubbleZoomOff
@@ -219,9 +221,9 @@ internal fun ReaderBottomBar(
         else -> ReaderIcons.BubbleZoomOff
     }
     val magnifierContentDesc = if (!einkMode && magnifierMode == MagnifierMode.FREE_LOUPE) {
-        "普通局部放大镜"
+        ctr("普通局部放大镜")
     } else {
-        "气泡放大"
+        ctr("气泡放大")
     }
     Surface(
         color = readerChromeBackgroundColor(),
@@ -241,18 +243,19 @@ internal fun ReaderBottomBar(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                ChromeButton(ReaderIcons.ReadingMode, "阅读模式", onMode)
-                ChromeButton(ReaderIcons.ScreenRotation, "屏幕旋转", onOrientation)
+                ChromeButton(ReaderIcons.ReadingMode, ctr("阅读模式"), onMode)
+                ChromeButton(ReaderIcons.ScreenRotation, ctr("屏幕旋转"), onOrientation)
                 val interactions = rememberEinkControlInteractions()
+                val cropStateDesc = if (cropBorders) ctr("已开启") else ctr("已关闭")
                 IconButton(
                     onClick = onCrop,
                     modifier = Modifier.einkControlIndication(interactions)
-                        .semantics { stateDescription = if (cropBorders) "已开启" else "已关闭" },
+                        .semantics { stateDescription = cropStateDesc },
                     interactionSource = interactions,
                 ) {
                     Icon(
                         if (cropBorders) ReaderIcons.CropBorders else ReaderIcons.CropBordersOff,
-                        contentDescription = "自动裁切白边",
+                        contentDescription = ctr("自动裁切白边"),
                         tint = if (cropBorders) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                     )
                 }
@@ -275,7 +278,7 @@ internal fun ReaderBottomBar(
                             ) {
                                 Icon(
                                     ReaderIcons.BubbleZoom,
-                                    contentDescription = "气泡放大",
+                                    contentDescription = ctr("气泡放大"),
                                     tint = colors.onPrimary,
                                     modifier = Modifier.size(22.dp),
                                 )
@@ -289,7 +292,7 @@ internal fun ReaderBottomBar(
                         }
                     }
                 }
-                ChromeButton(ReaderIcons.Settings, "阅读设置", onSettings)
+                ChromeButton(ReaderIcons.Settings, ctr("阅读设置"), onSettings)
             }
         }
     }
@@ -346,7 +349,7 @@ internal fun ChapterNavigator(
                         ) {
                             if (einkMode) {
                                 EinkPageStep(-1, page, total, onSeek)
-                                EinkButton("第 ${readerPageLabel(page, halfNumber)} / $total 页", Modifier.weight(1f), onClick = onJump)
+                                EinkButton(ctrf("第 %1\$s / %2\$d 页", readerPageLabel(page, halfNumber), total), Modifier.weight(1f), onClick = onJump)
                                 EinkPageStep(1, page, total, onSeek)
                             } else {
                                 NavigatorNumber(shown, total, halfNumber.takeIf { shown == page })
@@ -474,10 +477,11 @@ private fun PageNavigationSlider(
     modifier: Modifier,
 ) {
     val interactions = rememberEinkControlInteractions()
+    val jumpDesc = ctr("跳转页码")
     Slider(
         value = page.toFloat(),
         onValueChange = onChange,
-        modifier = modifier.einkControlIndication(interactions).semantics { contentDescription = "跳转页码" },
+        modifier = modifier.einkControlIndication(interactions).semantics { contentDescription = jumpDesc },
         interactionSource = interactions ?: remember { MutableInteractionSource() },
         enabled = total > 1,
         valueRange = 1f..total.coerceAtLeast(2).toFloat(),
@@ -524,6 +528,6 @@ private fun VolumeButton(
             disabledContentColor = colors.onSurfaceVariant,
         ),
     ) {
-        Icon(if (pointsForward) ReaderIcons.SkipNext else ReaderIcons.SkipPrevious, if (next) "下一卷" else "上一卷")
+        Icon(if (pointsForward) ReaderIcons.SkipNext else ReaderIcons.SkipPrevious, if (next) ctr("下一卷") else ctr("上一卷"))
     }
 }

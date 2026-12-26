@@ -77,12 +77,13 @@ import io.github.xjogger.fakekomga115.eink.mainTab
 import io.github.xjogger.fakekomga115.eink.normalizeServerOriginInput
 import io.github.xjogger.fakekomga115.eink.withPage
 import io.github.xjogger.fakekomga115.i18n.AppStrings
+import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
+import io.github.xjogger.fakekomga115.i18n.ctr
 import io.github.xjogger.fakekomga115.reader.data.ReaderProgressReplayer
 import io.github.xjogger.fakekomga115.reader.data.SharedPreferencesProgressQueueStore
 import io.github.xjogger.fakekomga115.reader.data.progressOriginKey
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
-import io.github.xjogger.fakekomga115.reader.model.EpubExportHelper
 import io.github.xjogger.fakekomga115.reader.ui.EinkRefreshHelper
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
@@ -176,14 +177,14 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 val targetUri = result.data!!.data!!
                 epubJob?.cancel()
                 epubJob = lifecycleScope.launch {
-                    epubDialogState = EinkEpubDialogState.Downloading(1L, 1L, "正在写入导出文件…")
+                    epubDialogState = EinkEpubDialogState.Downloading(1L, 1L, AppStrings.tr("正在写入导出文件…"))
                     try {
                         EinkEpubExporter.copyToContentUri(this@EinkBookshelfActivity, downloaded.file, targetUri)
-                        epubDialogState = EinkEpubDialogState.Done("已导出：${downloaded.displayName}")
+                        epubDialogState = EinkEpubDialogState.Done(AppStrings.trf("已导出：%s", downloaded.displayName))
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (error: Throwable) {
-                        epubDialogState = EinkEpubDialogState.Error(error.message ?: "导出 EPUB 失败")
+                        epubDialogState = EinkEpubDialogState.Error(error.message ?: AppStrings.tr("导出 EPUB 失败"))
                     }
                 }
             } else if (epubDialogBook != null && epubDialogState is EinkEpubDialogState.Downloading) {
@@ -196,7 +197,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
             val downloaded = pendingDownloadedEpub
             if (!granted) {
                 if (epubDialogBook != null) {
-                    epubDialogState = EinkEpubDialogState.Error("未授予存储写入权限，无法导出到 Downloads/MangaAlpha/")
+                    epubDialogState = EinkEpubDialogState.Error(AppStrings.tr("未授予存储写入权限，无法导出到 Downloads/MangaAlpha/"))
                 }
                 return@registerForActivityResult
             }
@@ -244,7 +245,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         }
 
         if (isLocalMode) {
-            stage = EinkAppStage.Checking(message = "正在启动本机内嵌书库…", allowSwitchServer = false)
+            stage = EinkAppStage.Checking(message = AppStrings.tr("正在启动本机内嵌书库…"), allowSwitchServer = false)
             localServerObserver = FlavorEinkHostBridge.observeLocalServer(this) { snap ->
                 handleLocalServerSnapshot(snap)
             }
@@ -253,7 +254,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         } else {
             val parsed = runCatching { ServerOrigin.parse(savedUrl) }.getOrNull()
             if (parsed == null) {
-                stage = EinkAppStage.ServerSetup(initialUrl = savedUrl, errorMessage = "已保存的服务器地址无效，请重新配置")
+                stage = EinkAppStage.ServerSetup(initialUrl = savedUrl, errorMessage = AppStrings.tr("已保存的服务器地址无效，请重新配置"))
             } else {
                 connectAndCheckOrigin(parsed, persistOrigin = false, returnToSetupOnError = true)
             }
@@ -277,7 +278,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         }
         if (stage != EinkAppStage.Shelf) {
             stage = EinkAppStage.Checking(
-                message = snap.statusMessage.ifBlank { "正在启动本机内嵌书库…" },
+                message = snap.statusMessage.ifBlank { AppStrings.tr("正在启动本机内嵌书库…") },
                 allowSwitchServer = false,
             )
         }
@@ -412,6 +413,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
 
     @Composable
     private fun RenderRootContent() {
+        @Suppress("UNUSED_VARIABLE")
+        val activeLang = LocalAppLanguage.current
         when (val activeStage = stage) {
             is EinkAppStage.Checking -> {
                 CheckingConnectionView(
@@ -571,7 +574,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                                 coverVersion = coverVersion,
                                 prefs = shelfPrefs,
                                 libraries = libraries,
-                                headerTitle = shelfHeaderTitle,
+                                headerTitle = ctr(shelfHeaderTitle),
                                 tiles = buildShelfTiles(route, origin),
                                 totalElements = totalElements,
                                 totalPages = totalPages,
@@ -746,7 +749,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 ?: localSnapshot?.originUrl?.takeIf { it.isNotBlank() }?.let { runCatching { ServerOrigin.parse(it) }.getOrNull() }
                 ?: runCatching { normalizeServerOriginInput(rawUrl) }.getOrNull()
             if (target == null) {
-                authError = "本机内嵌书库尚未就绪，请稍候重试"
+                authError = AppStrings.tr("本机内嵌书库尚未就绪，请稍候重试")
                 return
             }
             connectAndCheckOrigin(target, persistOrigin = false, returnToSetupOnError = true)
@@ -755,7 +758,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         val parsed = try {
             normalizeServerOriginInput(rawUrl)
         } catch (e: IllegalArgumentException) {
-            authError = e.message ?: "服务器地址格式无效"
+            authError = e.message ?: AppStrings.tr("服务器地址格式无效")
             return
         }
         connectAndCheckOrigin(parsed, persistOrigin = true, returnToSetupOnError = true)
@@ -862,7 +865,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 }
             } catch (error: Throwable) {
                 authBusy = false
-                val msg = error.message?.takeIf { it.isNotBlank() } ?: "连接服务器失败，请检查地址与网络"
+                val msg = error.message?.takeIf { it.isNotBlank() } ?: AppStrings.tr("连接服务器失败，请检查地址与网络")
                 authError = msg
                 if (returnToSetupOnError) {
                     stage = EinkAppStage.ServerSetup(initialUrl = origin.url, errorMessage = msg)
@@ -877,7 +880,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         val origin = currentOrigin ?: return
         val cleanUser = username.trim()
         if (cleanUser.isEmpty() || password.isEmpty()) {
-            authError = "请输入用户名和密码"
+            authError = AppStrings.tr("请输入用户名和密码")
             return
         }
         val api = ensureApi(origin)
@@ -920,10 +923,10 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 lastTofuRetryAction = { handleLoginRequest(username, password) }
             } catch (httpErr: EinkHttpException) {
                 authBusy = false
-                authError = httpErr.serverMessage.ifBlank { "登录失败（HTTP ${httpErr.statusCode}）" }
+                authError = httpErr.serverMessage.ifBlank { AppStrings.trf("登录失败（HTTP %d）", httpErr.statusCode) }
             } catch (error: Throwable) {
                 authBusy = false
-                authError = error.message?.takeIf { it.isNotBlank() } ?: "登录失败，请检查网络连接"
+                authError = error.message?.takeIf { it.isNotBlank() } ?: AppStrings.tr("登录失败，请检查网络连接")
             }
         }
     }
@@ -948,7 +951,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         epubDialogBook = null
         pendingTofuError = null
         lastTofuRetryAction = null
-        stage = EinkAppStage.Checking(message = "正在退出登录…", allowSwitchServer = false)
+        stage = EinkAppStage.Checking(message = AppStrings.tr("正在退出登录…"), allowSwitchServer = false)
         authJob = lifecycleScope.launch {
             flushProgressBeforeAccountChange(origin, userId)
             runCatchingCancellable {
@@ -983,7 +986,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         epubDialogBook = null
         pendingTofuError = null
         lastTofuRetryAction = null
-        stage = EinkAppStage.Checking(message = "正在切换服务器…", allowSwitchServer = false)
+        stage = EinkAppStage.Checking(message = AppStrings.tr("正在切换服务器…"), allowSwitchServer = false)
         authJob = lifecycleScope.launch {
             if (origin != null) {
                 flushProgressBeforeAccountChange(origin, userId)
@@ -1008,7 +1011,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 if (origin != null) {
                     EinkAppStage.Login(originUrl = origin.url)
                 } else {
-                    EinkAppStage.Checking(message = "正在启动本机内嵌书库…", allowSwitchServer = false)
+                    EinkAppStage.Checking(message = AppStrings.tr("正在启动本机内嵌书库…"), allowSwitchServer = false)
                 }
             } else {
                 EinkAppStage.ServerSetup(initialUrl = origin?.url ?: bootstrapPrefs.remoteUrl())
@@ -1084,7 +1087,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         // Preserve offline progress queue and routeEntries so re-login restores exact route!
         stage = EinkAppStage.Login(
             originUrl = origin.url,
-            reason = "登录会话已失效，请重新登录（重新登录后自动恢复原页面）",
+            reason = AppStrings.tr("登录会话已失效，请重新登录（重新登录后自动恢复原页面）"),
         )
     }
 
@@ -1591,7 +1594,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 if (!isRequestStillActive()) return@launch
                 pageLoading = false
                 if (!silent) {
-                    pageError = error.message?.takeIf { it.isNotBlank() } ?: "加载失败，请重试"
+                    pageError = error.message?.takeIf { it.isNotBlank() } ?: AppStrings.tr("加载失败，请重试")
                 }
             }
         }
@@ -1638,7 +1641,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                         EinkTileModel(
                             id = item.id,
                             title = item.name,
-                            badge = "${item.seriesIds.size}部",
+                            badge = AppStrings.trf("%d部", item.seriesIds.size),
                             invertedBadge = false,
                             coverResource = EinkCoverResource.COLLECTIONS,
                             coverItemId = item.id,
@@ -1657,7 +1660,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                         EinkTileModel(
                             id = item.id,
                             title = item.name,
-                            badge = "${item.bookIds.size}册",
+                            badge = AppStrings.trf("%d册", item.bookIds.size),
                             invertedBadge = false,
                             coverResource = EinkCoverResource.READLISTS,
                             coverItemId = item.id,
@@ -1676,7 +1679,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         val out = ArrayList<EinkTileModel>(items.size)
         for (series in items) {
             val allRead = series.booksCount > 0 && series.booksReadCount >= series.booksCount
-            val baseBadge = if (allRead) "✓ ${series.booksCount}卷" else "${series.booksCount}卷"
+            val baseBadge = if (allRead) AppStrings.trf("✓ %d卷", series.booksCount) else AppStrings.trf("%d卷", series.booksCount)
             out.add(
                 EinkTileModel(
                     id = series.id,
@@ -1775,7 +1778,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 val downloaded = if (existing != null && existing.file.isFile) {
                     existing
                 } else {
-                    epubDialogState = EinkEpubDialogState.Downloading(0L, -1L, "正在连接下载 EPUB…")
+                    epubDialogState = EinkEpubDialogState.Downloading(0L, -1L, AppStrings.tr("正在连接下载 EPUB…"))
                     EinkEpubExporter.downloadEpub(
                         context = this@EinkBookshelfActivity,
                         origin = origin,
@@ -1783,7 +1786,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                         deviceId = deviceId,
                         userId = shelfPrefs.pinnedUserId,
                         onProgress = { loaded, total ->
-                            val text = EpubExportHelper.formatDownloadProgress(loaded, total)
+                            val text = formatEpubDownloadProgressLocalized(loaded, total)
                             runOnUiThread {
                                 if (epubDialogBook?.id == book.id) {
                                     epubDialogState = EinkEpubDialogState.Downloading(loaded, total, text)
@@ -1803,7 +1806,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     }
                 } else {
                     if (EinkEpubExporter.hasSafDocumentPicker(this@EinkBookshelfActivity, downloaded.displayName)) {
-                        epubDialogState = EinkEpubDialogState.Downloading(1L, 1L, "请在系统选择器中选择保存位置…")
+                        epubDialogState = EinkEpubDialogState.Downloading(1L, 1L, AppStrings.tr("请在系统选择器中选择保存位置…"))
                         safCreateDocumentLauncher.launch(EinkEpubExporter.createSafDocumentIntent(downloaded.displayName))
                     } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
                         ContextCompat.checkSelfPermission(
@@ -1811,7 +1814,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                             Manifest.permission.WRITE_EXTERNAL_STORAGE,
                         ) != PackageManager.PERMISSION_GRANTED
                     ) {
-                        epubDialogState = EinkEpubDialogState.Downloading(1L, 1L, "请授予存储写入权限以导出到 Downloads/MangaAlpha/…")
+                        epubDialogState = EinkEpubDialogState.Downloading(1L, 1L, AppStrings.tr("请授予存储写入权限以导出到 Downloads/MangaAlpha/…"))
                         writeStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                     } else {
                         exportDownloadedToPublicDownloads(downloaded)
@@ -1826,22 +1829,34 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 pendingTofuError = tofu
                 lastTofuRetryAction = { startEpubAction(book, exportToFile) }
             } catch (error: Throwable) {
-                epubDialogState = EinkEpubDialogState.Error(error.message ?: "处理 EPUB 失败")
+                epubDialogState = EinkEpubDialogState.Error(error.message ?: AppStrings.tr("处理 EPUB 失败"))
             }
         }
+    }
+
+    private fun formatEpubDownloadProgressLocalized(loaded: Long, total: Long): String = when {
+        total > 0L -> {
+            val pct = ((loaded.coerceAtLeast(0L) * 100L) / total).toInt().coerceIn(0, 100)
+            AppStrings.trf("正在下载 EPUB… %d%%", pct)
+        }
+        loaded > 0L -> {
+            val mb = (loaded / (1024.0 * 1024.0)).coerceAtLeast(0.1)
+            AppStrings.trf("正在下载 EPUB… %.1f MiB", mb)
+        }
+        else -> AppStrings.tr("正在下载 EPUB…")
     }
 
     private fun exportDownloadedToPublicDownloads(downloaded: EinkDownloadedEpub) {
         epubJob?.cancel()
         epubJob = lifecycleScope.launch {
-            epubDialogState = EinkEpubDialogState.Downloading(1L, 1L, "正在导出到 Downloads/MangaAlpha/…")
+            epubDialogState = EinkEpubDialogState.Downloading(1L, 1L, AppStrings.tr("正在导出到 Downloads/MangaAlpha/…"))
             try {
                 val message = EinkEpubExporter.exportToPublicDownloads(this@EinkBookshelfActivity, downloaded)
                 epubDialogState = EinkEpubDialogState.Done(message)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (error: Throwable) {
-                epubDialogState = EinkEpubDialogState.Error(error.message ?: "导出 EPUB 失败")
+                epubDialogState = EinkEpubDialogState.Error(error.message ?: AppStrings.tr("导出 EPUB 失败"))
             }
         }
     }
@@ -1935,7 +1950,7 @@ private fun CheckingConnectionView(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = message,
+                text = ctr(message),
                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                 color = colors.onBackground,
             )
@@ -1948,12 +1963,12 @@ private fun CheckingConnectionView(
             }
             if (allowSwitchServer) {
                 Spacer(modifier = Modifier.height(8.dp))
-                EinkMonoButton(label = "更换服务器", onClick = onSwitchServer)
+                EinkMonoButton(label = ctr("更换服务器"), onClick = onSwitchServer)
             }
             if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
                 Spacer(modifier = Modifier.height(4.dp))
-                EinkMonoButton(label = "返回标准彩色模式", onClick = onSwitchToStandardMode)
-                EinkMonoButton(label = "打开手机端设置", onClick = onOpenPhoneSettings)
+                EinkMonoButton(label = ctr("返回标准彩色模式"), onClick = onSwitchToStandardMode)
+                EinkMonoButton(label = ctr("打开手机端设置"), onClick = onOpenPhoneSettings)
             }
         }
     }

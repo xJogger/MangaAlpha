@@ -63,6 +63,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.xjogger.fakekomga115.i18n.ctr
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupState
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
 import java.util.Locale
@@ -230,7 +231,7 @@ internal fun ReaderBubbleMagnifierOverlay(
                             val imageBitmap = remember(cropBitmap) { cropBitmap.asImageBitmap() }
                             Image(
                                 bitmap = imageBitmap,
-                                contentDescription = "放大的漫画气泡",
+                                contentDescription = ctr("放大的漫画气泡"),
                                 contentScale = ContentScale.Fit,
                                 filterQuality = FilterQuality.High,
                                 colorFilter = imageColorFilter,
@@ -295,7 +296,7 @@ private fun BubbleMagnifierFooter(
         ) {
             if (state.localOnly) {
                 Text(
-                    text = "局部",
+                    text = ctr("局部"),
                     fontSize = 11.sp,
                     maxLines = 1,
                     softWrap = false,
@@ -312,7 +313,7 @@ private fun BubbleMagnifierFooter(
                 ) {
                     CompactMagnifierIconButton(
                         icon = BubbleMagnifierIcons.ChevronLeft,
-                        contentDescription = "上一个气泡",
+                        contentDescription = ctr("上一个气泡"),
                         enabled = state.canStepPrevious,
                         einkMode = einkMode,
                         onClick = onStepPrevious,
@@ -330,7 +331,7 @@ private fun BubbleMagnifierFooter(
                     )
                     CompactMagnifierIconButton(
                         icon = BubbleMagnifierIcons.ChevronRight,
-                        contentDescription = "下一个气泡",
+                        contentDescription = ctr("下一个气泡"),
                         enabled = state.canStepNext,
                         einkMode = einkMode,
                         onClick = onStepNext,
@@ -351,7 +352,7 @@ private fun BubbleMagnifierFooter(
                 if (showPageMenu) {
                     CompactMagnifierIconButton(
                         icon = BubbleMagnifierIcons.MoreHoriz,
-                        contentDescription = "页面菜单",
+                        contentDescription = ctr("页面菜单"),
                         enabled = true,
                         einkMode = einkMode,
                         onClick = onOpenPageMenu!!,
@@ -360,7 +361,7 @@ private fun BubbleMagnifierFooter(
                 }
                 CompactMagnifierIconButton(
                     icon = BubbleMagnifierIcons.Close,
-                    contentDescription = "关闭气泡放大",
+                    contentDescription = ctr("关闭气泡放大"),
                     enabled = true,
                     einkMode = einkMode,
                     onClick = onDismiss,
@@ -431,7 +432,7 @@ private fun BubbleZoomChip(
             .then(borderMod)
             .clickable(
                 role = Role.Button,
-                onClickLabel = "切换放大倍率",
+                onClickLabel = ctr("切换放大倍率"),
                 onClick = onClick,
             )
             .padding(horizontal = 6.dp),

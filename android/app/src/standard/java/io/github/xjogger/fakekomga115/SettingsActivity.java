@@ -28,6 +28,7 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import io.github.xjogger.fakekomga115.i18n.AppErrorMessages;
 import io.github.xjogger.fakekomga115.i18n.AppLanguageRegistry;
 import io.github.xjogger.fakekomga115.i18n.AppLocaleDescriptor;
 import io.github.xjogger.fakekomga115.i18n.AppStrings;
@@ -232,7 +233,7 @@ public final class SettingsActivity extends Activity {
         container.addView(languageCard);
 
         LinearLayout modeCard = makeCard(cardColor);
-        modeCard.addView(makeSectionTitle("运行模式与服务器", textColor));
+        modeCard.addView(makeSectionTitle(AppStrings.tr("运行模式与服务器"), textColor));
         modeStatus = new TextView(this);
         modeStatus.setTextColor(mutedColor);
         modeStatus.setPadding(0, dp(6), 0, dp(4));
@@ -243,8 +244,8 @@ public final class SettingsActivity extends Activity {
         remoteInput.setHint("https://manga.example.com");
         modeCard.addView(remoteInput);
 
-        addModeOption(modeCard, "网页壳模式（连接远程服务器 · 默认）",
-                "常规网页书架与原生 Mihon 阅读器，无需启动本机服务。",
+        addModeOption(modeCard, AppStrings.tr("网页壳模式（连接远程服务器 · 默认）"),
+                AppStrings.tr("常规网页书架与原生 Mihon 阅读器，无需启动本机服务。"),
                 mutedColor, () -> connectRemote(false));
 
         View modeDivider = new View(this);
@@ -256,32 +257,32 @@ public final class SettingsActivity extends Activity {
         modeCard.addView(modeDivider, modeDividerLp);
 
         TextView advancedModeHeading = new TextView(this);
-        advancedModeHeading.setText("进阶 / 兼容模式");
+        advancedModeHeading.setText(AppStrings.tr("进阶 / 兼容模式"));
         advancedModeHeading.setTextSize(13.5f);
         advancedModeHeading.setTypeface(null, Typeface.BOLD);
         advancedModeHeading.setTextColor(mutedColor);
         advancedModeHeading.setPadding(0, 0, 0, dp(6));
         modeCard.addView(advancedModeHeading);
 
-        addModeOption(modeCard, "本机内嵌服务端模式（服务器 + 阅读器）",
-                "管理本机目录（SAF）、115 和 WebDAV 书库，可向局域网共享。", mutedColor, () -> {
+        addModeOption(modeCard, AppStrings.tr("本机内嵌服务端模式（服务器 + 阅读器）"),
+                AppStrings.tr("管理本机目录（SAF）、115 和 WebDAV 书库，可向局域网共享。"), mutedColor, () -> {
                     bootstrap.useLocal();
                     openViewer();
                 });
-        addModeOption(modeCard, "以电纸书原生纯黑白书架打开本机书库",
-                "启动本机内嵌服务端并直接进入零 WebView 纯黑白原生书架与墨水屏阅读器。", mutedColor, () -> {
+        addModeOption(modeCard, AppStrings.tr("以电纸书原生纯黑白书架打开本机书库"),
+                AppStrings.tr("启动本机内嵌服务端并直接进入零 WebView 纯黑白原生书架与墨水屏阅读器。"), mutedColor, () -> {
                     bootstrap.useLocal(true);
                     openViewer();
                 });
-        addModeOption(modeCard, "电纸书模式（连接远程服务器 · 兼容备用）",
-                "内置零 WebView 纯黑白原生书架与墨水屏阅读器，支持全刷、实体键和条漫按屏步进。\n提示：纯墨水屏设备也可选装独立轻量专版「MangaAlpha 墨水屏（mangaalpha-eink.apk）」。",
+        addModeOption(modeCard, AppStrings.tr("电纸书模式（连接远程服务器 · 兼容备用）"),
+                AppStrings.tr("内置零 WebView 纯黑白原生书架与墨水屏阅读器，支持全刷、实体键和条漫按屏步进。\n提示：纯墨水屏设备也可选装独立轻量专版「MangaAlpha 墨水屏（mangaalpha-eink.apk）」。"),
                 mutedColor, () -> connectRemote(true));
         container.addView(modeCard);
 
         LinearLayout preferenceCard = makeCard(cardColor);
-        preferenceCard.addView(makeSectionTitle("阅读器偏好", textColor));
+        preferenceCard.addView(makeSectionTitle(AppStrings.tr("阅读器偏好"), textColor));
         webReaderSwitch = new Switch(this);
-        webReaderSwitch.setText("使用网页内置阅读器（备用开关）");
+        webReaderSwitch.setText(AppStrings.tr("使用网页内置阅读器（备用开关）"));
         webReaderSwitch.setTextColor(textColor);
         webReaderSwitch.setEnabled(false);
         webReaderSwitch.setOnCheckedChangeListener((view, checked) -> {
@@ -303,9 +304,9 @@ public final class SettingsActivity extends Activity {
 
         // Card 1.25: E-Ink Hardware Probe (no ADB / no Root, visible only in e-ink mode)
         einkProbeCard = makeCard(cardColor);
-        einkProbeCard.addView(makeSectionTitle("墨水屏硬件探测（免 ADB）", textColor));
+        einkProbeCard.addView(makeSectionTitle(AppStrings.tr("墨水屏硬件探测（免 ADB）"), textColor));
         TextView einkProbeDesc = new TextView(this);
-        einkProbeDesc.setText("用于排查或适配水波纹翻页与硬件全刷。可先点击「记录基线」，切到系统内置阅读器开启水波纹翻页后再切回上报；严格过滤设备名、序列号、账号等隐私。");
+        einkProbeDesc.setText(AppStrings.tr("用于排查或适配水波纹翻页与硬件全刷。可先点击「记录基线」，切到系统内置阅读器开启水波纹翻页后再切回上报；严格过滤设备名、序列号、账号等隐私。"));
         einkProbeDesc.setTextSize(12.5f);
         einkProbeDesc.setTextColor(mutedColor);
         einkProbeDesc.setPadding(0, dp(4), 0, dp(8));
@@ -317,7 +318,7 @@ public final class SettingsActivity extends Activity {
         einkProbeStatusView.setPadding(0, 0, 0, dp(8));
         einkProbeCard.addView(einkProbeStatusView);
 
-        markEinkBaselineBtn = makeRowButton("记录基线（翻页前点）");
+        markEinkBaselineBtn = makeRowButton(AppStrings.tr("记录基线（翻页前点）"));
         markEinkBaselineBtn.setSingleLine(false);
         markEinkBaselineBtn.setOnClickListener(v -> markEinkProbeBaseline());
         LinearLayout.LayoutParams baselineLp = new LinearLayout.LayoutParams(
@@ -325,7 +326,7 @@ public final class SettingsActivity extends Activity {
         baselineLp.bottomMargin = dp(6);
         einkProbeCard.addView(markEinkBaselineBtn, baselineLp);
 
-        reportEinkProbeBtn = makeRowButton("探测并上报硬件信息");
+        reportEinkProbeBtn = makeRowButton(AppStrings.tr("探测并上报硬件信息"));
         reportEinkProbeBtn.setSingleLine(false);
         reportEinkProbeBtn.setOnClickListener(v -> reportEinkProbe());
         einkProbeCard.addView(reportEinkProbeBtn, new LinearLayout.LayoutParams(
@@ -334,7 +335,7 @@ public final class SettingsActivity extends Activity {
         container.addView(einkProbeCard);
 
         serviceCard = makeCard(cardColor);
-        serviceCard.addView(makeSectionTitle("本机服务状态", textColor));
+        serviceCard.addView(makeSectionTitle(AppStrings.tr("本机服务状态"), textColor));
         serviceStatusView = new TextView(this);
         serviceStatusView.setTextSize(13.5f);
         serviceStatusView.setTextColor(mutedColor);
@@ -342,9 +343,9 @@ public final class SettingsActivity extends Activity {
         serviceCard.addView(serviceStatusView);
 
         LinearLayout serviceActions = makeButtonRow();
-        Button backBtn = makeRowButton("返回书架");
+        Button backBtn = makeRowButton(AppStrings.tr("返回书架"));
         backBtn.setOnClickListener(v -> openViewer());
-        Button startBtn = makeRowButton("启动服务");
+        Button startBtn = makeRowButton(AppStrings.tr("启动服务"));
         startBtn.setOnClickListener(v -> {
             if (!isLocal()) return;
             try {
@@ -357,11 +358,11 @@ public final class SettingsActivity extends Activity {
             } catch (Throwable t) {
                 DiagnosticsLog.append(this, "error", "android_service", "manual_start",
                         t.getClass().getSimpleName(), t.getMessage());
-                Toast.makeText(this, "启动服务失败，请查看诊断日志", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, AppStrings.tr("启动服务失败，请查看诊断日志"), Toast.LENGTH_LONG).show();
             }
             refreshUi();
         });
-        Button stopBtn = makeRowButton("停止服务");
+        Button stopBtn = makeRowButton(AppStrings.tr("停止服务"));
         stopBtn.setOnClickListener(v -> {
             if (!isLocal()) return;
             try {
@@ -380,12 +381,12 @@ public final class SettingsActivity extends Activity {
 
         // Card 1.5: App Update (verified SHA256SUMS + PackageInstaller)
         LinearLayout updateCard = makeCard(cardColor);
-        updateCard.addView(makeSectionTitle("应用版本与更新", textColor));
+        updateCard.addView(makeSectionTitle(AppStrings.tr("应用版本与更新"), textColor));
         updateStatusView = new TextView(this);
         updateStatusView.setTextSize(13f);
         updateStatusView.setTextColor(mutedColor);
         updateStatusView.setPadding(0, dp(6), 0, dp(6));
-        updateStatusView.setText("正在读取版本信息…");
+        updateStatusView.setText(AppStrings.tr("正在读取版本信息…"));
         updateCard.addView(updateStatusView);
 
         updateNotesView = new TextView(this);
@@ -414,9 +415,9 @@ public final class SettingsActivity extends Activity {
         updateCard.addView(updateProgressText);
 
         LinearLayout updateActions = makeButtonRow();
-        checkUpdateBtn = makeRowButton("检查更新");
+        checkUpdateBtn = makeRowButton(AppStrings.tr("检查更新"));
         checkUpdateBtn.setOnClickListener(v -> requestUpdateStatus(true));
-        installUpdateBtn = makeRowButton("下载并安装更新");
+        installUpdateBtn = makeRowButton(AppStrings.tr("下载并安装更新"));
         installUpdateBtn.setVisibility(View.GONE);
         installUpdateBtn.setOnClickListener(v -> startDownloadAndInstallUpdate());
         addRowButtons(updateActions, checkUpdateBtn, installUpdateBtn);
@@ -425,16 +426,16 @@ public final class SettingsActivity extends Activity {
 
         // Card 2: LAN Server
         lanCard = makeCard(cardColor);
-        lanCard.addView(makeSectionTitle("手机充当局域网服务器（默认关闭）", textColor));
+        lanCard.addView(makeSectionTitle(AppStrings.tr("手机充当局域网服务器（默认关闭）"), textColor));
         TextView lanDesc = new TextView(this);
-        lanDesc.setText("开启后额外监听 0.0.0.0:<端口>，局域网浏览器及 Komga / Mihon / Koharia 客户端可按账号密码或 API Key 访问。本机 WebView 仍独立走回环地址保护；重启应用会记住此开关与端口。");
+        lanDesc.setText(AppStrings.tr("开启后额外监听 0.0.0.0:<端口>，局域网浏览器及 Komga / Mihon / Koharia 客户端可按账号密码或 API Key 访问。本机 WebView 仍独立走回环地址保护；重启应用会记住此开关与端口。"));
         lanDesc.setTextSize(12.5f);
         lanDesc.setTextColor(mutedColor);
         lanDesc.setPadding(0, dp(4), 0, dp(10));
         lanCard.addView(lanDesc);
 
         lanSwitch = new Switch(this);
-        lanSwitch.setText("开启局域网访问");
+        lanSwitch.setText(AppStrings.tr("开启局域网访问"));
         lanSwitch.setTextColor(textColor);
         lanSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (updatingUi) return;
@@ -447,7 +448,7 @@ public final class SettingsActivity extends Activity {
         portRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
         portRow.setPadding(0, dp(8), 0, dp(6));
         TextView portLabel = new TextView(this);
-        portLabel.setText("监听端口：");
+        portLabel.setText(AppStrings.tr("监听端口："));
         portLabel.setTextColor(textColor);
         lanPortInput = new EditText(this);
         lanPortInput.setInputType(InputType.TYPE_CLASS_NUMBER);
@@ -458,7 +459,7 @@ public final class SettingsActivity extends Activity {
         portInputLp.leftMargin = dp(4);
         portInputLp.rightMargin = dp(8);
         lanPortInput.setLayoutParams(portInputLp);
-        Button applyPortBtn = makeRowButton("应用端口");
+        Button applyPortBtn = makeRowButton(AppStrings.tr("应用端口"));
         applyPortBtn.setOnClickListener(v -> applyLanFromControls(lanSwitch.isChecked()));
         portRow.addView(portLabel);
         portRow.addView(lanPortInput);
@@ -479,13 +480,13 @@ public final class SettingsActivity extends Activity {
         lanCard.addView(lanAddressesView);
 
         copyLanBtn = new Button(this);
-        copyLanBtn.setText("复制局域网地址");
+        copyLanBtn.setText(AppStrings.tr("复制局域网地址"));
         copyLanBtn.setOnClickListener(v -> {
             if (primaryLanUrl.isEmpty()) return;
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
                 cm.setPrimaryClip(ClipData.newPlainText("MangaAlpha LAN URL", primaryLanUrl));
-                Toast.makeText(this, "已复制：" + primaryLanUrl, Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, AppStrings.trf("已复制：%s", primaryLanUrl), Toast.LENGTH_SHORT).show();
             }
         });
         lanCard.addView(copyLanBtn);
@@ -493,16 +494,16 @@ public final class SettingsActivity extends Activity {
 
         // Card 3: Sanitized Diagnostics
         LinearLayout diagCard = makeCard(cardColor);
-        diagCard.addView(makeSectionTitle("脱敏诊断日志与导出", textColor));
+        diagCard.addView(makeSectionTitle(AppStrings.tr("脱敏诊断日志与导出"), textColor));
         TextView diagDesc = new TextView(this);
-        diagDesc.setText("默认精简记录关键阶段与错误，排障时可临时开启详细模式。仅记录脱敏后的版本、阶段、耗时与错误类别，绝不包含密码、Token、Cookie、完整 URL 或私人路径。");
+        diagDesc.setText(AppStrings.tr("默认精简记录关键阶段与错误，排障时可临时开启详细模式。仅记录脱敏后的版本、阶段、耗时与错误类别，绝不包含密码、Token、Cookie、完整 URL 或私人路径。"));
         diagDesc.setTextSize(12.5f);
         diagDesc.setTextColor(mutedColor);
         diagDesc.setPadding(0, dp(4), 0, dp(10));
         diagCard.addView(diagDesc);
 
         verboseSwitch = new Switch(this);
-        verboseSwitch.setText("详细排障模式");
+        verboseSwitch.setText(AppStrings.tr("详细排障模式"));
         verboseSwitch.setTextColor(textColor);
         verboseSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (updatingUi) return;
@@ -510,7 +511,7 @@ public final class SettingsActivity extends Activity {
             if (svc != null) {
                 svc.setDiagnosticsVerbose(isChecked, this::refreshDiagnosticsPreview);
             } else {
-                Toast.makeText(this, "服务未运行，启动后可切换详细模式", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, AppStrings.tr("服务未运行，启动后可切换详细模式"), Toast.LENGTH_SHORT).show();
                 updatingUi = true;
                 verboseSwitch.setChecked(false);
                 updatingUi = false;
@@ -520,17 +521,17 @@ public final class SettingsActivity extends Activity {
 
         LinearLayout diagActionsRow1 = makeButtonRow();
         LinearLayout diagActionsRow2 = makeButtonRow();
-        Button refreshDiagBtn = makeRowButton("刷新预览");
+        Button refreshDiagBtn = makeRowButton(AppStrings.tr("刷新预览"));
         refreshDiagBtn.setOnClickListener(v -> refreshDiagnosticsPreview());
-        Button saveDiagBtn = makeRowButton("保存文件");
+        Button saveDiagBtn = makeRowButton(AppStrings.tr("保存文件"));
         saveDiagBtn.setOnClickListener(v -> startSaveDiagnosticsDocument());
-        Button shareDiagBtn = makeRowButton("分享日志");
+        Button shareDiagBtn = makeRowButton(AppStrings.tr("分享日志"));
         shareDiagBtn.setOnClickListener(v -> shareDiagnosticsText());
-        Button clearDiagBtn = makeRowButton("清空日志");
+        Button clearDiagBtn = makeRowButton(AppStrings.tr("清空日志"));
         clearDiagBtn.setOnClickListener(v -> {
             ReaderService.LocalBinder svc = localService();
             StandardDiagnosticsLog.clearAll(this, svc != null ? svc.getInstance() : null);
-            Toast.makeText(this, "诊断日志已清空", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, AppStrings.tr("诊断日志已清空"), Toast.LENGTH_SHORT).show();
             refreshDiagnosticsPreview();
         });
         addRowButtons(diagActionsRow1, refreshDiagBtn, clearDiagBtn);
@@ -617,7 +618,8 @@ public final class SettingsActivity extends Activity {
             remoteInput.setText(bootstrap.remoteUrl());
             openViewer();
         } catch (IllegalArgumentException e) {
-            remoteInput.setError(e.getMessage());
+            String msg = e.getMessage();
+            remoteInput.setError(msg != null ? AppStrings.tr(msg) : null);
         }
     }
 
@@ -639,11 +641,11 @@ public final class SettingsActivity extends Activity {
         mode = next;
         einkMode = nextEink;
         remoteAddress = address;
-        modeStatus.setText(isLocal() && einkMode ? "当前使用本机内嵌服务端模式（原生电纸书书架）"
+        modeStatus.setText(AppStrings.tr(isLocal() && einkMode ? "当前使用本机内嵌服务端模式（原生电纸书书架）"
                 : isLocal() ? "当前使用本机内嵌服务端模式"
                 : einkMode ? "当前使用电纸书模式（原生纯黑白书架）"
                 : mode == AppBootstrapPrefs.Mode.REMOTE ? "当前使用网页壳模式（远程服务器）"
-                : "尚未配置服务器地址");
+                : "尚未配置服务器地址"));
         remoteInput.setText(address);
         serviceCard.setVisibility(isLocal() ? View.VISIBLE : View.GONE);
         lanCard.setVisibility(isLocal() ? View.VISIBLE : View.GONE);
@@ -702,10 +704,10 @@ public final class SettingsActivity extends Activity {
             updatingUi = true;
             webReaderSwitch.setChecked(false);
             updatingUi = false;
-            readerStatus.setText("电纸书模式始终使用原生阅读器。");
+            readerStatus.setText(AppStrings.tr("电纸书模式始终使用原生阅读器。"));
             return;
         }
-        readerStatus.setText("正在读取阅读器偏好…");
+        readerStatus.setText(AppStrings.tr("正在读取阅读器偏好…"));
         preferenceExecutor.execute(() -> {
             ReaderPreferences.State state = ReaderPreferences.load(session);
             runOnUiThread(() -> applyReaderPreference(sequence, session, state));
@@ -721,7 +723,7 @@ public final class SettingsActivity extends Activity {
         if (session == null) return;
         String userId = preferenceUserId;
         int sequence = ++preferenceSequence;
-        readerStatus.setText("正在保存…");
+        readerStatus.setText(AppStrings.tr("正在保存…"));
         webReaderSwitch.setEnabled(false);
         preferenceExecutor.execute(() -> {
             ReaderPreferences.State state = ReaderPreferences.save(session, userId, value);
@@ -740,19 +742,20 @@ public final class SettingsActivity extends Activity {
         webReaderSwitch.setChecked(state.useWebReader);
         webReaderSwitch.setEnabled(true);
         updatingUi = false;
-        readerStatus.setText(state.synced ? "与当前账号同步"
-                : "仅在本次运行中生效。请检查登录状态、网络或服务端版本。");
+        readerStatus.setText(AppStrings.tr(state.synced ? "与当前账号同步"
+                : "仅在本次运行中生效。请检查登录状态、网络或服务端版本。"));
     }
 
     private void refreshWebReaderCompatHint() {
         if (webReaderCompatHint == null) return;
         int chromiumMajor = WebViewCompat.detectChromiumMajor(this);
-        String hint = WebViewCompat.formatWebReaderCompatHint(chromiumMajor);
-        if (hint.isEmpty()) {
+        if (!WebViewCompat.isBelowWebReaderMinimum(chromiumMajor)) {
             webReaderCompatHint.setText("");
             webReaderCompatHint.setVisibility(View.GONE);
         } else {
-            webReaderCompatHint.setText(hint);
+            webReaderCompatHint.setText(AppStrings.trf(
+                    "当前系统 WebView 内核为 Chromium v%1$d，内置网页阅读器需要 Chromium %2$d+，建议继续使用原生阅读器或升级系统 WebView。",
+                    chromiumMajor, WebViewCompat.MIN_WEB_READER_CHROMIUM_MAJOR));
             webReaderCompatHint.setVisibility(View.VISIBLE);
         }
     }
@@ -795,7 +798,7 @@ public final class SettingsActivity extends Activity {
             port = Integer.parseInt(lanPortInput.getText().toString().trim());
         } catch (NumberFormatException ignored) {}
         if (port < 1024 || port > 65535) {
-            Toast.makeText(this, "端口号须在 1024 到 65535 之间", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, AppStrings.tr("端口号须在 1024 到 65535 之间"), Toast.LENGTH_SHORT).show();
             refreshUi();
             return;
         }
@@ -807,7 +810,7 @@ public final class SettingsActivity extends Activity {
                     .putBoolean(ReaderService.KEY_LAN_ENABLED, enabled)
                     .putInt(ReaderService.KEY_LAN_PORT, port)
                     .apply();
-            Toast.makeText(this, "已保存设置，将在服务启动后生效", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, AppStrings.tr("已保存设置，将在服务启动后生效"), Toast.LENGTH_SHORT).show();
             refreshUi();
         }
     }
@@ -827,11 +830,11 @@ public final class SettingsActivity extends Activity {
 
             if (svc != null && svc.isRunning()) {
                 Instance inst = svc.getInstance();
-                serviceStatusView.setText("运行中（本机回环：" + (inst != null ? inst.origin() : "-") + "）");
+                serviceStatusView.setText(AppStrings.trf("运行中（本机回环：%s）", inst != null ? inst.origin() : "-"));
             } else if (svc != null && svc.isStarting()) {
-                serviceStatusView.setText("正在启动本机书库…");
+                serviceStatusView.setText(AppStrings.tr("正在启动本机书库…"));
             } else {
-                serviceStatusView.setText(svc != null ? svc.getMessage() : "未连接到后台服务");
+                serviceStatusView.setText(svc != null ? AppStrings.tr(svc.getMessage()) : AppStrings.tr("未连接到后台服务"));
             }
 
             lanSwitch.setChecked(lanPref);
@@ -844,11 +847,11 @@ public final class SettingsActivity extends Activity {
             String lanErr = svc != null ? svc.getLanError() : "";
 
             if (lanActive) {
-                lanStatusView.setText("状态：已开启局域网监听（0.0.0.0:" + activePort + "）");
+                lanStatusView.setText(AppStrings.trf("状态：已开启局域网监听（0.0.0.0:%d）", activePort));
                 List<String> urls = listLanUrls(activePort);
                 primaryLanUrl = urls.isEmpty() ? "" : urls.get(0);
                 if (urls.isEmpty()) {
-                    lanAddressesView.setText("未检测到活跃的局域网 Wi-Fi/以太网 IPv4 地址");
+                    lanAddressesView.setText(AppStrings.tr("未检测到活跃的局域网 Wi-Fi/以太网 IPv4 地址"));
                     copyLanBtn.setVisibility(View.GONE);
                 } else {
                     StringBuilder sb = new StringBuilder();
@@ -864,11 +867,11 @@ public final class SettingsActivity extends Activity {
                 copyLanBtn.setVisibility(View.GONE);
                 lanAddressesView.setText("");
                 if (lanErr != null && !lanErr.isEmpty()) {
-                    lanStatusView.setText("状态：未开启（原因：" + lanErr + "）");
+                    lanStatusView.setText(AppStrings.trf("状态：未开启（原因：%s）", AppStrings.tr(lanErr)));
                 } else if (lanPref) {
-                    lanStatusView.setText("状态：已配置开启，等待本机服务就绪");
+                    lanStatusView.setText(AppStrings.tr("状态：已配置开启，等待本机服务就绪"));
                 } else {
-                    lanStatusView.setText("状态：已关闭（仅本机回环可访问）");
+                    lanStatusView.setText(AppStrings.tr("状态：已关闭（仅本机回环可访问）"));
                 }
             }
 
@@ -897,7 +900,7 @@ public final class SettingsActivity extends Activity {
                 } catch (Throwable t) {
                     DiagnosticsLog.append(appCtx, "error", "android_diag", "preview",
                             t.getClass().getSimpleName(), t.getMessage());
-                    text = "# 诊断日志加载失败\n" + t.getClass().getSimpleName();
+                    text = AppStrings.trf("# 诊断日志加载失败\n%s", t.getClass().getSimpleName());
                 }
                 final String shown = text.length() > 8000 ? text.substring(text.length() - 8000) : text;
                 runOnUiThread(() -> {
@@ -943,7 +946,7 @@ public final class SettingsActivity extends Activity {
             diagExecutor.execute(() -> {
                 String text = StandardDiagnosticsLog.buildExportText(appCtx, inst);
                 if (text.length() > MAX_SHARE_CHARS) {
-                    text = "# 提示：日志较长，分享仅包含末尾 " + MAX_SHARE_CHARS + " 字符，完整内容请使用「保存文件」。\n\n"
+                    text = AppStrings.trf("# 提示：日志较长，分享仅包含末尾 %d 字符，完整内容请使用「保存文件」。\n\n", MAX_SHARE_CHARS)
                             + text.substring(text.length() - MAX_SHARE_CHARS);
                 }
                 final String shareBody = text;
@@ -954,11 +957,11 @@ public final class SettingsActivity extends Activity {
                     send.putExtra(Intent.EXTRA_SUBJECT, "MangaAlpha Android Diagnostics");
                     send.putExtra(Intent.EXTRA_TEXT, shareBody);
                     try {
-                        startActivity(Intent.createChooser(send, "分享脱敏诊断日志"));
+                        startActivity(Intent.createChooser(send, AppStrings.tr("分享脱敏诊断日志")));
                     } catch (Throwable e) {
                         DiagnosticsLog.append(this, "error", "android_diag", "share",
                                 e.getClass().getSimpleName(), e.getMessage());
-                        Toast.makeText(this, "无法打开分享面板，请改用「保存文件」", Toast.LENGTH_LONG).show();
+                        Toast.makeText(this, AppStrings.tr("无法打开分享面板，请改用「保存文件」"), Toast.LENGTH_LONG).show();
                     }
                 });
             });
@@ -972,10 +975,10 @@ public final class SettingsActivity extends Activity {
             try (OutputStream out = getContentResolver().openOutputStream(uri)) {
                 if (out != null) {
                     out.write(pendingExportText.getBytes(StandardCharsets.UTF_8));
-                    Toast.makeText(this, "诊断日志已保存", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, AppStrings.tr("诊断日志已保存"), Toast.LENGTH_SHORT).show();
                 }
             } catch (Exception e) {
-                Toast.makeText(this, "保存失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                Toast.makeText(this, AppStrings.trf("保存失败：%s", e.getMessage()), Toast.LENGTH_LONG).show();
             } finally {
                 pendingExportText = null;
             }
@@ -1117,7 +1120,7 @@ public final class SettingsActivity extends Activity {
         updateProgressBar.setVisibility(View.GONE);
         updateProgressText.setVisibility(View.GONE);
         String current = GitHubApkUpdater.currentVersion(this);
-        updateStatusView.setText("当前版本：" + (current.isEmpty() ? "未知" : current));
+        updateStatusView.setText(AppStrings.trf("当前版本：%s", current.isEmpty() ? AppStrings.tr("未知") : current));
         if (!isLocal()) {
             applyCachedRemoteUpdateIfAvailable();
         }
@@ -1135,17 +1138,20 @@ public final class SettingsActivity extends Activity {
         updateHasNew = GitHubApkUpdater.newer(release.version, installed);
         updateLatestVersion = release.version;
         boolean installable = updateHasNew && release.apk != null && release.checksums != null;
-        String detail = updateHasNew ? "发现新版本 " + release.version : "最新版本 " + release.version;
-        if (updateHasNew && !installable) detail += "（缺少 ARM64 APK 或校验文件）";
+        String detail = updateHasNew
+                ? AppStrings.trf("发现新版本 %s", release.version)
+                : AppStrings.trf("最新版本 %s", release.version);
+        if (updateHasNew && !installable) detail += AppStrings.tr("（缺少 ARM64 APK 或校验文件）");
         else if (installable && release.apkSize > 0) detail += " · " + formatMiB(release.apkSize);
-        updateStatusView.setText("当前版本：" + (installed.isEmpty() ? "未知" : installed) + "\n" + detail);
+        updateStatusView.setText(AppStrings.trf("当前版本：%s", installed.isEmpty() ? AppStrings.tr("未知") : installed)
+                + "\n" + detail);
         if (updateHasNew && !release.notes.isEmpty()) {
             updateNotesView.setText(release.notes.substring(0, Math.min(600, release.notes.length())));
             updateNotesView.setVisibility(View.VISIBLE);
         } else {
             updateNotesView.setVisibility(View.GONE);
         }
-        installUpdateBtn.setText("下载并安装 " + release.version);
+        installUpdateBtn.setText(AppStrings.trf("下载并安装 %s", release.version));
         installUpdateBtn.setVisibility(installable ? View.VISIBLE : View.GONE);
     }
 
@@ -1156,7 +1162,7 @@ public final class SettingsActivity extends Activity {
         installUpdateBtn.setVisibility(View.GONE);
         updateNotesView.setVisibility(View.GONE);
         String installed = GitHubApkUpdater.currentVersion(this);
-        updateStatusView.setText("正在检查 GitHub 最新版本…");
+        updateStatusView.setText(AppStrings.tr("正在检查 GitHub 最新版本…"));
         final Context appCtx = getApplicationContext();
         updateExecutor.execute(() -> {
             try {
@@ -1174,7 +1180,7 @@ public final class SettingsActivity extends Activity {
                     if (!updateIsCurrent(sequence)) return;
                     updateBusy = false;
                     checkUpdateBtn.setEnabled(true);
-                    updateStatusView.setText("无法检查 GitHub 更新，请稍后重试。");
+                    updateStatusView.setText(AppStrings.tr("无法检查 GitHub 更新，请稍后重试。"));
                 });
             }
         });
@@ -1197,14 +1203,16 @@ public final class SettingsActivity extends Activity {
         ReaderService.LocalBinder svc = localService();
         if (svc == null || !svc.isRunning()) {
             String cur = svc != null ? svc.getAppVersionName() : "";
-            updateStatusView.setText((cur.isEmpty() ? "" : "当前版本：" + cur + " · ") + "本机服务启动后可检查更新");
+            updateStatusView.setText(cur.isEmpty()
+                    ? AppStrings.tr("本机服务启动后可检查更新")
+                    : AppStrings.trf("当前版本：%s · 本机服务启动后可检查更新", cur));
             return;
         }
         updateBusy = true;
         checkUpdateBtn.setEnabled(false);
         installUpdateBtn.setEnabled(false);
         if (force) {
-            updateStatusView.setText("正在检查 GitHub 最新版本（自动复用 Bangumi 网络代理配置）…");
+            updateStatusView.setText(AppStrings.tr("正在检查 GitHub 最新版本（自动复用 Bangumi 网络代理配置）…"));
         }
         int sequence = ++updateSequence;
         svc.checkUpdate(force, (json, error) -> {
@@ -1213,7 +1221,8 @@ public final class SettingsActivity extends Activity {
             checkUpdateBtn.setEnabled(true);
             installUpdateBtn.setEnabled(true);
             if (error != null || json == null) {
-                updateStatusView.setText("检查更新失败：" + (error != null ? error : "未知错误"));
+                updateStatusView.setText(AppStrings.trf("检查更新失败：%s",
+                        error != null ? AppStrings.tr(error) : AppStrings.tr("未知错误")));
                 return;
             }
             applyUpdateStatusJson(json, force);
@@ -1241,15 +1250,20 @@ public final class SettingsActivity extends Activity {
             updateAssetUrl = assetUrl;
 
             if (!lastErr.isEmpty() && manual) {
-                updateStatusView.setText("当前版本：" + cur + "\n检查失败：" + lastErr);
+                updateStatusView.setText(AppStrings.trf("当前版本：%1$s\n检查失败：%2$s", cur, AppStrings.tr(lastErr)));
             } else if (hasUpdate && !latest.isEmpty()) {
-                String sizeHint = assetSize > 0 ? (" · 安装包约 " + formatMiB(assetSize)) : "";
-                updateStatusView.setText("当前版本：" + cur + " → 发现新版本：" + latest + sizeHint + "\n下载时自动校验 SHA256SUMS 完整性。");
+                String sizeHint = assetSize > 0 ? AppStrings.trf(" · 安装包约 %s", formatMiB(assetSize)) : "";
+                updateStatusView.setText(AppStrings.trf(
+                        "当前版本：%1$s → 发现新版本：%2$s%3$s\n下载时自动校验 SHA256SUMS 完整性。",
+                        cur, latest, sizeHint));
             } else if (!latest.isEmpty()) {
-                updateStatusView.setText("当前版本：" + cur + "（已是最新版本 " + latest + "）"
-                        + (checkedAt.isEmpty() ? "" : "\n最近检查：" + checkedAt.replace("T", " ").replace("Z", " UTC")));
+                String checkedSuffix = checkedAt.isEmpty()
+                        ? ""
+                        : AppStrings.trf("\n最近检查：%s", checkedAt.replace("T", " ").replace("Z", " UTC"));
+                updateStatusView.setText(AppStrings.trf("当前版本：%1$s（已是最新版本 %2$s）%3$s",
+                        cur, latest, checkedSuffix));
             } else {
-                updateStatusView.setText("当前版本：" + (cur.isEmpty() ? "-" : cur) + " · 尚未检查更新");
+                updateStatusView.setText(AppStrings.trf("当前版本：%s · 尚未检查更新", cur.isEmpty() ? "-" : cur));
             }
 
             if (hasUpdate && !notes.isEmpty()) {
@@ -1260,13 +1274,13 @@ public final class SettingsActivity extends Activity {
             }
 
             if (hasUpdate && !assetUrl.isEmpty()) {
-                installUpdateBtn.setText("下载并安装 " + latest);
+                installUpdateBtn.setText(AppStrings.trf("下载并安装 %s", latest));
                 installUpdateBtn.setVisibility(View.VISIBLE);
             } else {
                 installUpdateBtn.setVisibility(View.GONE);
             }
         } catch (Throwable t) {
-            updateStatusView.setText("解析更新状态失败：" + t.getMessage());
+            updateStatusView.setText(AppStrings.trf("解析更新状态失败：%s", t.getMessage()));
         }
     }
 
@@ -1282,17 +1296,17 @@ public final class SettingsActivity extends Activity {
         if (!local && (release == null || release.apk == null || release.checksums == null)) return;
         final ReaderService.LocalBinder svc = localService();
         if (local && (svc == null || !svc.isRunning())) {
-            Toast.makeText(this, "请先启动本机书库服务", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, AppStrings.tr("请先启动本机书库服务"), Toast.LENGTH_SHORT).show();
             return;
         }
         if (!UpdateInstaller.shouldSkipUnknownSourcesPrecheck(this) && !UpdateInstaller.canInstallPackages(this)) {
             pendingDownloadAfterPerm = true;
-            Toast.makeText(this, "请先开启「允许安装未知应用」，返回后将自动继续下载更新", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, AppStrings.tr("请先开启「允许安装未知应用」，返回后将自动继续下载更新"), Toast.LENGTH_LONG).show();
             try {
                 UpdateInstaller.openInstallPermissionSettings(this);
             } catch (Throwable t) {
                 pendingDownloadAfterPerm = false;
-                Toast.makeText(this, "无法打开安装权限设置：" + t.getMessage(), Toast.LENGTH_LONG).show();
+                Toast.makeText(this, AppStrings.trf("无法打开安装权限设置：%s", t.getMessage()), Toast.LENGTH_LONG).show();
             }
             return;
         }
@@ -1300,11 +1314,11 @@ public final class SettingsActivity extends Activity {
         if (!meteredApproved && CellularNetworkGuard.isMetered(this)) {
             int sequence = updateSequence;
             new AlertDialog.Builder(this)
-                    .setMessage("当前正使用移动蜂窝网络，下载安装包可能消耗较多流量，是否继续？")
-                    .setPositiveButton("继续下载", (dialog, which) -> {
+                    .setMessage(AppStrings.tr("当前正使用移动蜂窝网络，下载安装包可能消耗较多流量，是否继续？"))
+                    .setPositiveButton(AppStrings.tr("继续下载"), (dialog, which) -> {
                         if (updateIsCurrent(sequence)) startDownloadAndInstallUpdate(true);
                     })
-                    .setNegativeButton("取消", null)
+                    .setNegativeButton(AppStrings.tr("取消"), null)
                     .show();
             return;
         }
@@ -1315,7 +1329,7 @@ public final class SettingsActivity extends Activity {
         updateProgressBar.setVisibility(View.VISIBLE);
         updateProgressBar.setIndeterminate(true);
         updateProgressText.setVisibility(View.VISIBLE);
-        updateProgressText.setText("正在获取 SHA256SUMS 并准备下载 " + updateLatestVersion + "…");
+        updateProgressText.setText(AppStrings.trf("正在获取 SHA256SUMS 并准备下载 %s…", updateLatestVersion));
 
         int sequence = ++updateSequence;
         ReaderService.UpdateProgressListener onProgress = (downloaded, total) -> {
@@ -1324,10 +1338,11 @@ public final class SettingsActivity extends Activity {
                 int pct = (int) Math.min(100, Math.max(0, (downloaded * 100L) / total));
                 updateProgressBar.setIndeterminate(false);
                 updateProgressBar.setProgress(pct);
-                updateProgressText.setText("正在下载更新包：" + formatMiB(downloaded) + " / " + formatMiB(total) + " (" + pct + "%)");
+                updateProgressText.setText(AppStrings.trf("正在下载更新包：%1$s / %2$s (%3$d%%)",
+                        formatMiB(downloaded), formatMiB(total), pct));
             } else {
                 updateProgressBar.setIndeterminate(true);
-                updateProgressText.setText("正在下载更新包：已接收 " + formatMiB(downloaded));
+                updateProgressText.setText(AppStrings.trf("正在下载更新包：已接收 %s", formatMiB(downloaded)));
             }
         };
         ReaderService.UpdateDownloadCallback onComplete = (apkFile, error) -> {
@@ -1339,13 +1354,14 @@ public final class SettingsActivity extends Activity {
             installUpdateBtn.setEnabled(true);
             if (error != null || apkFile == null) {
                 updateProgressBar.setVisibility(View.GONE);
-                updateProgressText.setText("下载或 SHA256 校验失败：" + (error != null ? error : "未知错误"));
-                Toast.makeText(this, "更新失败：" + (error != null ? error : "未知错误"), Toast.LENGTH_LONG).show();
+                String resolvedErr = error != null ? AppStrings.tr(error) : AppStrings.tr("未知错误");
+                updateProgressText.setText(AppStrings.trf("下载或 SHA256 校验失败：%s", resolvedErr));
+                Toast.makeText(this, AppStrings.trf("更新失败：%s", resolvedErr), Toast.LENGTH_LONG).show();
                 return;
             }
             updateProgressBar.setIndeterminate(false);
             updateProgressBar.setProgress(100);
-            updateProgressText.setText("SHA256 校验通过，正在调用安装器…");
+            updateProgressText.setText(AppStrings.tr("SHA256 校验通过，正在调用安装器…"));
             launchApkInstaller(apkFile);
         };
         if (local) {
@@ -1356,7 +1372,7 @@ public final class SettingsActivity extends Activity {
                     if (!meteredApproved && CellularNetworkGuard.isMetered(this)) {
                         DiagnosticsLog.append(this, "info", "android_update", "metered_skip",
                                 "", "已跳过未经确认的计费网络更新下载");
-                        runOnUiThread(() -> onComplete.onResult(null, "网络已切换，请重新确认下载"));
+                        runOnUiThread(() -> onComplete.onResult(null, AppStrings.tr("网络已切换，请重新确认下载")));
                         return;
                     }
                     File apk = GitHubApkUpdater.download(this, release,
@@ -1364,7 +1380,7 @@ public final class SettingsActivity extends Activity {
                     runOnUiThread(() -> onComplete.onResult(apk, null));
                 } catch (Exception e) {
                     String error = e instanceof java.io.IOException
-                            ? DiagnosticsLog.sanitize(e.getMessage()) : "无法获取 GitHub 安装包";
+                            ? DiagnosticsLog.sanitize(e.getMessage()) : AppStrings.tr("无法获取 GitHub 安装包");
                     runOnUiThread(() -> onComplete.onResult(null, error));
                 }
             });
@@ -1379,7 +1395,7 @@ public final class SettingsActivity extends Activity {
         updateProgressBar.setIndeterminate(false);
         updateProgressBar.setProgress(100);
         updateProgressText.setVisibility(View.VISIBLE);
-        updateProgressText.setText("更新包已就绪，回到前台继续安装");
+        updateProgressText.setText(AppStrings.tr("更新包已就绪，回到前台继续安装"));
     }
 
     private void launchApkInstaller(File apkFile) {
@@ -1392,7 +1408,7 @@ public final class SettingsActivity extends Activity {
         }
         UpdateInstaller.RoutePlan plan = UpdateInstaller.resolveRoute(this, apkFile);
         if (plan.action == UpdateInstaller.RouteAction.DIRECT_THIRD_PARTY && plan.defaultThirdParty != null) {
-            updateProgressText.setText("正在调用安装器…");
+            updateProgressText.setText(AppStrings.tr("正在调用安装器…"));
             if (UpdateInstaller.launchExplicitInstaller(
                     this, plan.viewIntent, plan.contentUri, plan.defaultThirdParty.component)) {
                 return;
@@ -1419,9 +1435,9 @@ public final class SettingsActivity extends Activity {
         for (int i = 0; i < candidates.size(); i++) {
             items[i] = UpdateInstaller.formatCandidateChoiceLabel(candidates.get(i));
         }
-        items[candidates.size()] = "系统默认安装器";
+        items[candidates.size()] = AppStrings.tr("系统默认安装器");
         new AlertDialog.Builder(this)
-                .setTitle("选择安装方式")
+                .setTitle(AppStrings.tr("选择安装方式"))
                 .setItems(items, (dialog, which) -> {
                     if (isFinishing() || isDestroyed()) return;
                     if (!activityResumed) {
@@ -1431,7 +1447,7 @@ public final class SettingsActivity extends Activity {
                     if (which >= 0 && which < candidates.size()) {
                         UpdateInstaller.InstallerCandidate chosen = candidates.get(which);
                         UpdateInstaller.markProtectedApk(SettingsActivity.this, apkFile);
-                        updateProgressText.setText("正在调用安装器…");
+                        updateProgressText.setText(AppStrings.tr("正在调用安装器…"));
                         if (!UpdateInstaller.launchExplicitInstaller(
                                 SettingsActivity.this, plan.viewIntent, plan.contentUri, chosen.component)) {
                             installWithSystemSession(apkFile);
@@ -1440,8 +1456,8 @@ public final class SettingsActivity extends Activity {
                         installWithSystemSession(apkFile);
                     }
                 })
-                .setNegativeButton("取消", (dialog, which) -> updateProgressText.setText("已取消选择安装器"))
-                .setOnCancelListener(dialog -> updateProgressText.setText("已取消选择安装器"))
+                .setNegativeButton(AppStrings.tr("取消"), (dialog, which) -> updateProgressText.setText(AppStrings.tr("已取消选择安装器")))
+                .setOnCancelListener(dialog -> updateProgressText.setText(AppStrings.tr("已取消选择安装器")))
                 .show();
     }
 
@@ -1451,7 +1467,7 @@ public final class SettingsActivity extends Activity {
         if (!UpdateInstaller.canInstallPackages(this)) {
             pendingInstallApk = apkFile;
             pendingSystemSessionOnly = true;
-            Toast.makeText(this, "请授予安装未知应用权限后返回继续安装", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, AppStrings.tr("请授予安装未知应用权限后返回继续安装"), Toast.LENGTH_LONG).show();
             try { UpdateInstaller.openInstallPermissionSettings(this); } catch (Throwable ignored) {}
             return;
         }
@@ -1459,7 +1475,7 @@ public final class SettingsActivity extends Activity {
         updateBusy = true;
         checkUpdateBtn.setEnabled(false);
         installUpdateBtn.setEnabled(false);
-        updateProgressText.setText("正在调用安装器…");
+        updateProgressText.setText(AppStrings.tr("正在调用安装器…"));
         updateExecutor.execute(() -> {
             String error = null;
             try {
@@ -1477,7 +1493,7 @@ public final class SettingsActivity extends Activity {
                 updateBusy = false;
                 checkUpdateBtn.setEnabled(true);
                 installUpdateBtn.setEnabled(true);
-                if (failure != null) updateProgressText.setText("启动系统安装失败：" + failure);
+                if (failure != null) updateProgressText.setText(AppStrings.trf("启动系统安装失败：%s", failure));
             });
         });
     }
@@ -1488,9 +1504,9 @@ public final class SettingsActivity extends Activity {
         reportEinkProbeBtn.setEnabled(!probeBusy);
         if (probeBusy) return;
         if (EinkDeviceProbe.hasBaseline()) {
-            einkProbeStatusView.setText("基线状态：已记录，请切到系统内置阅读器翻页后切回点击上报");
+            einkProbeStatusView.setText(AppStrings.tr("基线状态：已记录，请切到系统内置阅读器翻页后切回点击上报"));
         } else {
-            einkProbeStatusView.setText("基线状态：未记录（可先记录基线对比变化，或直接上报）");
+            einkProbeStatusView.setText(AppStrings.tr("基线状态：未记录（可先记录基线对比变化，或直接上报）"));
         }
     }
 
@@ -1498,7 +1514,7 @@ public final class SettingsActivity extends Activity {
         if (!einkMode || probeBusy || probeExecutor.isShutdown()) return;
         probeBusy = true;
         refreshEinkProbeUi();
-        einkProbeStatusView.setText("正在记录硬件基线…");
+        einkProbeStatusView.setText(AppStrings.tr("正在记录硬件基线…"));
         final Context appCtx = getApplicationContext();
         try {
             probeExecutor.execute(() -> {
@@ -1516,7 +1532,7 @@ public final class SettingsActivity extends Activity {
                     refreshEinkProbeUi();
                     Toast.makeText(
                             this,
-                            succeeded ? "已记录硬件基线，请切到系统阅读器翻页后切回上报" : "记录硬件基线失败，请重试",
+                            AppStrings.tr(succeeded ? "已记录硬件基线，请切到系统阅读器翻页后切回上报" : "记录硬件基线失败，请重试"),
                             Toast.LENGTH_LONG
                     ).show();
                 });
@@ -1531,7 +1547,7 @@ public final class SettingsActivity extends Activity {
         if (!einkMode || probeBusy || probeExecutor.isShutdown()) return;
         probeBusy = true;
         refreshEinkProbeUi();
-        einkProbeStatusView.setText("正在探测并上报硬件信息…");
+        einkProbeStatusView.setText(AppStrings.tr("正在探测并上报硬件信息…"));
         final Context appCtx = getApplicationContext();
         final ReaderPreferences.Session session = readerSession();
         final String knownUid = preferenceUserId;
@@ -1544,17 +1560,19 @@ public final class SettingsActivity extends Activity {
                 } catch (Throwable t) {
                     DiagnosticsLog.append(appCtx, "error", "android_eink_probe", "upload",
                             t.getClass().getSimpleName(), t.getMessage());
-                    result = new ReaderPreferences.ProbeUploadResult(false, 0, "硬件探测上报失败，请重试");
+                    result = new ReaderPreferences.ProbeUploadResult(false, 0, AppStrings.tr("硬件探测上报失败，请重试"));
                 }
                 final ReaderPreferences.ProbeUploadResult finalResult = result;
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     probeBusy = false;
                     refreshEinkProbeUi();
-                    einkProbeStatusView.setText(finalResult.message);
+                    String localizedMessage = AppErrorMessages.localizeProbeUploadMessage(
+                            finalResult.statusCode, finalResult.message);
+                    einkProbeStatusView.setText(localizedMessage);
                     Toast.makeText(
                             this,
-                            finalResult.message,
+                            localizedMessage,
                             finalResult.ok ? Toast.LENGTH_SHORT : Toast.LENGTH_LONG
                     ).show();
                 });

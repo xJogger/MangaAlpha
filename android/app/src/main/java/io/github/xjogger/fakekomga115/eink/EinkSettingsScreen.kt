@@ -46,9 +46,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.xjogger.fakekomga115.BuildConfig
+import io.github.xjogger.fakekomga115.i18n.AppErrorMessages
 import io.github.xjogger.fakekomga115.i18n.AppLanguageRegistry
 import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
+import io.github.xjogger.fakekomga115.i18n.ctr
+import io.github.xjogger.fakekomga115.i18n.ctrOption
+import io.github.xjogger.fakekomga115.i18n.ctrf
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
 import io.github.xjogger.fakekomga115.reader.ui.EinkOffloadSettingsPanel
@@ -153,19 +157,22 @@ internal fun EinkSettingsScreen(
     val cachedRelease = remember(appContext, installedVersion) {
         AutoUpdateChecker.getCachedAvailableRelease(appContext, true)
     }
+    val activeLang = LocalAppLanguage.current
     var updateBusy by remember { mutableStateOf(false) }
     var updateRelease by remember { mutableStateOf<GitHubApkUpdater.Release?>(cachedRelease) }
     var updateHasNew by remember { mutableStateOf(cachedRelease != null) }
-    var updateStatusText by remember(installedVersion, cachedRelease) {
+    var updateStatusText by remember(installedVersion, cachedRelease, activeLang) {
+        val cleanVer = installedVersion.removePrefix("v")
         val initialText = if (cachedRelease != null) {
             val sizePart = if (cachedRelease.apkSize > 0L) {
                 " · ${formatByteSize(cachedRelease.apkSize)}"
             } else {
                 ""
             }
-            "当前版本：v${installedVersion.removePrefix("v")}\n发现新版本 ${cachedRelease.version}$sizePart（自动校验 SHA256SUMS）"
+            AppStrings.trfFor(activeLang, "当前版本：v%s", cleanVer) + "\n" +
+                AppStrings.trfFor(activeLang, "发现新版本 %1\$s%2\$s（自动校验 SHA256SUMS）", cachedRelease.version, sizePart)
         } else {
-            "当前版本：v${installedVersion.removePrefix("v")}（${BuildConfig.UPDATER_APK_ASSET}）"
+            AppStrings.trfFor(activeLang, "当前版本：v%1\$s（%2\$s）", cleanVer, BuildConfig.UPDATER_APK_ASSET)
         }
         mutableStateOf(initialText)
     }
@@ -186,11 +193,11 @@ internal fun EinkSettingsScreen(
     fun installWithSystemSession(apkFile: File) {
         UpdateInstaller.markProtectedApk(appContext, apkFile)
         if (!UpdateInstaller.canInstallPackages(context)) {
-            permissionPromptMessage = "请先授予「允许安装未知应用」权限，授权后再次点击安装即可继续。"
+            permissionPromptMessage = AppStrings.tr("请先授予「允许安装未知应用」权限，授权后再次点击安装即可继续。")
             return
         }
         updateBusy = true
-        updateProgressText = "正在提交系统安装会话…"
+        updateProgressText = AppStrings.tr("正在提交系统安装会话…")
         scope.launch {
             val error = withContext(Dispatchers.IO) {
                 try {
@@ -211,10 +218,13 @@ internal fun EinkSettingsScreen(
             }
             updateBusy = false
             if (error != null) {
-                updateProgressText = "启动系统安装失败：$error"
-                dialogNotice = EinkDialogNotice("安装失败", "无法启动系统安装会话：$error")
+                updateProgressText = AppStrings.trf("启动系统安装失败：%s", error)
+                dialogNotice = EinkDialogNotice(
+                    AppStrings.tr("安装失败"),
+                    AppStrings.trf("无法启动系统安装会话：%s", error),
+                )
             } else {
-                updateProgressText = "已提交系统安装器，请按系统弹窗确认覆盖安装。"
+                updateProgressText = AppStrings.tr("已提交系统安装器，请按系统弹窗确认覆盖安装。")
             }
         }
     }
@@ -223,12 +233,12 @@ internal fun EinkSettingsScreen(
     fun deferInstallUntilForeground(apkFile: File) {
         UpdateInstaller.markProtectedApk(appContext, apkFile)
         pendingInstallApk = apkFile
-        updateProgressText = "更新包已就绪，回到前台自动继续安装"
+        updateProgressText = AppStrings.tr("更新包已就绪，回到前台自动继续安装")
     }
 
     fun launchDownloadedApk(apkFile: File) {
         if (!apkFile.isFile) {
-            dialogNotice = EinkDialogNotice("安装失败", "未找到已下载的安装包文件，请重新下载。")
+            dialogNotice = EinkDialogNotice(AppStrings.tr("安装失败"), AppStrings.tr("未找到已下载的安装包文件，请重新下载。"))
             return
         }
         if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
@@ -243,7 +253,7 @@ internal fun EinkSettingsScreen(
                 if (activity != null && target != null &&
                     UpdateInstaller.launchExplicitInstaller(activity, plan.viewIntent, plan.contentUri, target.component)
                 ) {
-                    updateProgressText = "已调用外部安装器：${UpdateInstaller.formatCandidateChoiceLabel(target, false)}"
+                    updateProgressText = AppStrings.trf("已调用外部安装器：%s", UpdateInstaller.formatCandidateChoiceLabel(target, false))
                 } else {
                     installWithSystemSession(apkFile)
                 }
@@ -268,7 +278,7 @@ internal fun EinkSettingsScreen(
                 val apk = pendingInstallApk
                 if (apk != null) {
                     pendingInstallApk = null
-                    updateProgressText = "SHA-256 校验通过，正在调起安装器…"
+                    updateProgressText = AppStrings.tr("SHA-256 校验通过，正在调起安装器…")
                     launchDownloadedApk(apk)
                 }
             }
@@ -286,7 +296,7 @@ internal fun EinkSettingsScreen(
         if (!UpdateInstaller.shouldSkipUnknownSourcesPrecheck(context) &&
             !UpdateInstaller.canInstallPackages(context)
         ) {
-            permissionPromptMessage = "首次从应用内更新需开启「允许安装未知应用」权限，授权后返回重新点击即可下载。"
+            permissionPromptMessage = AppStrings.tr("首次从应用内更新需开启「允许安装未知应用」权限，授权后返回重新点击即可下载。")
             return
         }
 
@@ -297,14 +307,14 @@ internal fun EinkSettingsScreen(
 
         pendingInstallApk = null
         updateBusy = true
-        updateProgressText = "正在校验 SHA256SUMS 并准备下载 ${release.version}…"
+        updateProgressText = AppStrings.trf("正在校验 SHA256SUMS 并准备下载 %s…", release.version)
         scope.launch {
             var lastUiUpdateMs = 0L
             var lastReportedPct = -1
             val outcome = withContext(Dispatchers.IO) {
                 try {
                     if (!meteredApproved && CellularNetworkGuard.isMetered(appContext)) {
-                        throw IOException("网络已切换为计费网络，请重新确认下载")
+                        throw IOException(AppStrings.tr("网络已切换为计费网络，请重新确认下载"))
                     }
                     val downloadedFile = GitHubApkUpdater.download(appContext, release) { done, total ->
                         val now = SystemClock.elapsedRealtime()
@@ -320,9 +330,9 @@ internal fun EinkSettingsScreen(
                             lastUiUpdateMs = now
                             if (pct >= 0) lastReportedPct = pct
                             val text = if (total > 0L) {
-                                "正在下载：${formatByteSize(done)} / ${formatByteSize(total)} ($pct%)"
+                                AppStrings.trf("正在下载：%1\$s / %2\$s (%3\$d%%)", formatByteSize(done), formatByteSize(total), pct)
                             } else {
-                                "正在下载：已接收 ${formatByteSize(done)}"
+                                AppStrings.trf("正在下载：已接收 %s", formatByteSize(done))
                             }
                             scope.launch {
                                 updateProgressText = text
@@ -332,9 +342,9 @@ internal fun EinkSettingsScreen(
                     Result.success(downloadedFile)
                 } catch (e: Exception) {
                     val msg = if (e is IOException) {
-                        DiagnosticsLog.sanitize(e.message).ifBlank { "下载或 SHA-256 校验失败" }
+                        DiagnosticsLog.sanitize(e.message).ifBlank { AppStrings.tr("下载或 SHA-256 校验失败") }
                     } else {
-                        "无法获取 GitHub 安装包（${e.javaClass.simpleName}）"
+                        AppStrings.trf("无法获取 GitHub 安装包（%s）", e.javaClass.simpleName)
                     }
                     Result.failure(IOException(msg, e))
                 }
@@ -344,13 +354,13 @@ internal fun EinkSettingsScreen(
                 if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                     deferInstallUntilForeground(apkFile)
                 } else {
-                    updateProgressText = "SHA-256 校验通过，正在调起安装器…"
+                    updateProgressText = AppStrings.tr("SHA-256 校验通过，正在调起安装器…")
                     launchDownloadedApk(apkFile)
                 }
             }.onFailure { err ->
-                val reason = err.message ?: "下载或校验失败"
-                updateProgressText = "更新失败：$reason"
-                dialogNotice = EinkDialogNotice("下载更新失败", reason)
+                val reason = err.message ?: AppStrings.tr("下载或校验失败")
+                updateProgressText = AppStrings.trf("更新失败：%s", reason)
+                dialogNotice = EinkDialogNotice(AppStrings.tr("下载更新失败"), reason)
             }
         }
     }
@@ -369,13 +379,13 @@ internal fun EinkSettingsScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "墨水屏设置",
+                text = ctr("墨水屏设置"),
                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                 color = colors.onBackground,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            EinkMonoButton(label = "返回", onClick = onBack)
+            EinkMonoButton(label = ctr("返回"), onClick = onBack)
         }
 
         // 5 segmented monochrome tabs (zero scroll)
@@ -386,7 +396,7 @@ internal fun EinkSettingsScreen(
             for (idx in pages.indices) {
                 val page = pages[idx]
                 EinkMonoChip(
-                    label = page.shortLabel,
+                    label = ctr(page.shortLabel),
                     selected = currentPageIdx == idx,
                     onClick = { currentPageIdx = idx },
                     modifier = Modifier.weight(1f),
@@ -405,7 +415,7 @@ internal fun EinkSettingsScreen(
         ) {
             val activePage = pages[currentPageIdx]
             Text(
-                text = activePage.fullTitle,
+                text = ctr(activePage.fullTitle),
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                 color = colors.onBackground,
                 maxLines = 1,
@@ -422,28 +432,28 @@ internal fun EinkSettingsScreen(
                     }
                     val serverLabel = when {
                         isLocalMode && originUrl.isNotBlank() ->
-                            "本机内嵌服务端（${originUrl.removePrefix("http://")}）"
-                        isLocalMode -> "本机内嵌服务端"
+                            ctrf("本机内嵌服务端（%s）", originUrl.removePrefix("http://"))
+                        isLocalMode -> ctr("本机内嵌服务端")
                         originUrl.isNotBlank() -> originUrl
-                        else -> "尚未配置服务器"
+                        else -> ctr("尚未配置服务器")
                     }
-                    val editionTag = if (BuildConfig.IS_EINK_EDITION) "独立墨水屏专版" else "标准版内嵌电纸书模式"
+                    val editionTag = if (BuildConfig.IS_EINK_EDITION) ctr("独立墨水屏专版") else ctr("标准版内嵌电纸书模式")
                     val accountSpacing = if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) 6.dp else 8.dp
                     val accountBlocks = buildList<@Composable () -> Unit> {
                         add {
                             EinkInfoBox {
                                 EinkKeyValueRow(
-                                    label = "服务器",
+                                    label = ctr("服务器"),
                                     value = serverLabel,
                                 )
                                 EinkDivider()
                                 EinkKeyValueRow(
-                                    label = "当前账号",
-                                    value = username.ifBlank { "尚未登录" },
+                                    label = ctr("当前账号"),
+                                    value = username.ifBlank { ctr("尚未登录") },
                                 )
                                 EinkDivider()
                                 EinkKeyValueRow(
-                                    label = "当前版本",
+                                    label = ctr("当前版本"),
                                     value = "v${installedVersion.removePrefix("v")} · $editionTag",
                                 )
                             }
@@ -453,15 +463,15 @@ internal fun EinkSettingsScreen(
                             add {
                                 EinkInfoBox {
                                     Text(
-                                        text = "已钉扎自签证书（TOFU）",
+                                        text = ctr("已钉扎自签证书（TOFU）"),
                                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                                         color = colors.onSurface,
                                     )
                                     val certSummary = when {
-                                        pinnedCerts.isEmpty() -> "当前无已钉扎的自签证书指纹。"
+                                        pinnedCerts.isEmpty() -> ctr("当前无已钉扎的自签证书指纹。")
                                         currentPinnedHash != null ->
-                                            "当前服务器已钉扎（共 ${pinnedCerts.size} 条）：${abbreviateFingerprint(currentPinnedHash)}"
-                                        else -> "已钉扎 ${pinnedCerts.size} 个服务器的自签证书指纹。"
+                                            ctrf("当前服务器已钉扎（共 %1\$d 条）：%2\$s", pinnedCerts.size, abbreviateFingerprint(currentPinnedHash))
+                                        else -> ctrf("已钉扎 %d 个服务器的自签证书指纹。", pinnedCerts.size)
                                     }
                                     Text(
                                         text = certSummary,
@@ -476,7 +486,7 @@ internal fun EinkSettingsScreen(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
                                             EinkMonoButton(
-                                                label = "管理证书 (${pinnedCerts.size})",
+                                                label = ctrf("管理证书 (%d)", pinnedCerts.size),
                                                 onClick = {
                                                     certDialogPage = 0
                                                     showCertDialog = true
@@ -485,13 +495,13 @@ internal fun EinkSettingsScreen(
                                             )
                                             if (normalizedCurrentOrigin != null && currentPinnedHash != null) {
                                                 EinkMonoButton(
-                                                    label = "撤销当前信任",
+                                                    label = ctr("撤销当前信任"),
                                                     onClick = {
                                                         TofuCertStore.unpin(normalizedCurrentOrigin)
                                                         pinnedCerts = TofuCertStore.listPinned()
                                                         dialogNotice = EinkDialogNotice(
-                                                            title = "已撤销证书信任",
-                                                            message = "已移除 $normalizedCurrentOrigin 的自签证书指纹，下次连接将重新校验。",
+                                                            title = AppStrings.tr("已撤销证书信任"),
+                                                            message = AppStrings.trf("已移除 %s 的自签证书指纹，下次连接将重新校验。", normalizedCurrentOrigin),
                                                         )
                                                     },
                                                     modifier = Modifier.weight(1f),
@@ -508,12 +518,12 @@ internal fun EinkSettingsScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     EinkMonoButton(
-                                        label = "切换服务器",
+                                        label = ctr("切换服务器"),
                                         onClick = onSwitchServer,
                                         modifier = Modifier.weight(1f),
                                     )
                                     EinkMonoButton(
-                                        label = "退出登录",
+                                        label = ctr("退出登录"),
                                         onClick = onLogout,
                                         modifier = Modifier.weight(1f),
                                     )
@@ -528,13 +538,13 @@ internal fun EinkSettingsScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     EinkMonoButton(
-                                        label = "返回标准彩色模式",
+                                        label = ctr("返回标准彩色模式"),
                                         onClick = onSwitchToStandardMode,
                                         filled = true,
                                         modifier = Modifier.weight(1f),
                                     )
                                     EinkMonoButton(
-                                        label = "打开手机端设置",
+                                        label = ctr("打开手机端设置"),
                                         onClick = onOpenPhoneSettings,
                                         modifier = Modifier.weight(1f),
                                     )
@@ -545,7 +555,8 @@ internal fun EinkSettingsScreen(
 
                     EinkPagedBlockColumn(
                         blocks = accountBlocks,
-                        pageIndicatorPrefix = "账户",
+                        pageIndicatorPrefix = ctr("账户"),
+                        pageKey = activePage,
                         spacing = accountSpacing,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -559,8 +570,8 @@ internal fun EinkSettingsScreen(
                         // D-1: UI Theme (pure black & white dark mode)
                         add {
                             EinkToggleRow(
-                                label = "黑夜模式（纯黑底白字）",
-                                subtitle = "仅改变界面底色与文字，漫画画面是否反色由阅读器内独立控制",
+                                label = ctr("黑夜模式（纯黑底白字）"),
+                                subtitle = ctr("仅改变界面底色与文字，漫画画面是否反色由阅读器内独立控制"),
                                 checked = prefs.darkMode,
                                 onToggle = { onPrefsChange(prefs.copy(darkMode = !prefs.darkMode)) },
                             )
@@ -571,14 +582,14 @@ internal fun EinkSettingsScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                EinkSettingSectionLabel("书架网格密度")
+                                EinkSettingSectionLabel(ctr("书架网格密度"))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     for (density in EinkGridDensity.entries) {
                                         EinkMonoChip(
-                                            label = density.label,
+                                            label = ctr(density.label),
                                             selected = prefs.gridDensity == density,
                                             onClick = { onPrefsChange(prefs.copy(gridDensity = density)) },
                                             modifier = Modifier.weight(1f),
@@ -593,14 +604,14 @@ internal fun EinkSettingsScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                EinkSettingSectionLabel("界面字号缩放")
+                                EinkSettingSectionLabel(ctr("界面字号缩放"))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     for (scale in EinkTextScale.entries) {
                                         EinkMonoChip(
-                                            label = scale.label,
+                                            label = ctr(scale.label),
                                             selected = prefs.textScale == scale,
                                             onClick = { onPrefsChange(prefs.copy(textScale = scale)) },
                                             modifier = Modifier.weight(1f),
@@ -615,14 +626,14 @@ internal fun EinkSettingsScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                EinkSettingSectionLabel("书架自动全刷间隔")
+                                EinkSettingSectionLabel(ctr("书架自动全刷间隔"))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     for ((pagesInterval, label) in AUTO_FULL_REFRESH_OPTIONS) {
                                         EinkMonoChip(
-                                            label = label,
+                                            label = ctrOption(label),
                                             selected = prefs.autoFullRefreshEveryPages == pagesInterval,
                                             onClick = { onPrefsChange(prefs.copy(autoFullRefreshEveryPages = pagesInterval)) },
                                             modifier = Modifier.weight(1f),
@@ -639,7 +650,7 @@ internal fun EinkSettingsScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 EinkMonoButton(
-                                    label = "清理本地封面缓存",
+                                    label = ctr("清理本地封面缓存"),
                                     onClick = {
                                         onClearCoverCache()
                                         cacheClearedHint = true
@@ -647,7 +658,7 @@ internal fun EinkSettingsScreen(
                                 )
                                 if (cacheClearedHint) {
                                     Text(
-                                        text = "已清理封面缓存",
+                                        text = ctr("已清理封面缓存"),
                                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
                                         color = colors.onBackground,
                                     )
@@ -656,13 +667,12 @@ internal fun EinkSettingsScreen(
                         }
                         // D-10: Pluggable UI language selector driven by AppLanguageRegistry
                         add {
-                            val activeLang = LocalAppLanguage.current
                             val locales = AppLanguageRegistry.supportedLocales()
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                EinkSettingSectionLabel("语言 / Language")
+                                EinkSettingSectionLabel(ctr("语言 / Language"))
                                 for (rowLocales in locales.chunked(3)) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -683,14 +693,14 @@ internal fun EinkSettingsScreen(
                         // Android-specific tail: hardware volume key page turning
                         add {
                             EinkToggleRow(
-                                label = "物理音量键翻书架页",
+                                label = ctr("物理音量键翻书架页"),
                                 checked = prefs.volumeKeysPageTurn,
                                 onToggle = { onPrefsChange(prefs.copy(volumeKeysPageTurn = !prefs.volumeKeysPageTurn)) },
                             )
                         }
                         add {
                             EinkToggleRow(
-                                label = "反转音量键翻页方向",
+                                label = ctr("反转音量键翻页方向"),
                                 checked = prefs.invertVolumeKeys,
                                 enabled = prefs.volumeKeysPageTurn,
                                 onToggle = { onPrefsChange(prefs.copy(invertVolumeKeys = !prefs.invertVolumeKeys)) },
@@ -704,13 +714,13 @@ internal fun EinkSettingsScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     EinkMonoButton(
-                                        label = "返回标准彩色模式",
+                                        label = ctr("返回标准彩色模式"),
                                         onClick = onSwitchToStandardMode,
                                         filled = true,
                                         modifier = Modifier.weight(1f),
                                     )
                                     EinkMonoButton(
-                                        label = "打开手机端设置",
+                                        label = ctr("打开手机端设置"),
                                         onClick = onOpenPhoneSettings,
                                         modifier = Modifier.weight(1f),
                                     )
@@ -721,7 +731,8 @@ internal fun EinkSettingsScreen(
 
                     EinkPagedBlockColumn(
                         blocks = displayBlocks,
-                        pageIndicatorPrefix = "显示",
+                        pageIndicatorPrefix = ctr("显示"),
+                        pageKey = activePage,
                         spacing = displaySpacing,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -746,11 +757,11 @@ internal fun EinkSettingsScreen(
                 EinkSettingsPage.HARDWARE -> {
                     EinkInfoBox {
                         EinkKeyValueRow(
-                            label = "刷新驱动",
-                            value = refreshStrategy?.label ?: "尚未探测（点击下方测试）",
+                            label = ctr("刷新驱动"),
+                            value = refreshStrategy?.label?.let { ctr(it) } ?: ctr("尚未探测（点击下方测试）"),
                         )
                         EinkMonoButton(
-                            label = "立即全刷清残影",
+                            label = ctr("立即全刷清残影"),
                             onClick = {
                                 onTriggerFullRefresh()
                                 refreshStrategy = EinkRefreshHelper.process.currentStrategy()
@@ -761,18 +772,18 @@ internal fun EinkSettingsScreen(
 
                     EinkInfoBox {
                         Text(
-                            text = "免 ADB 硬件探测",
+                            text = ctr("免 ADB 硬件探测"),
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                             color = colors.onSurface,
                         )
                         Text(
-                            text = "只读采集脱敏后的墨水屏属性与驱动符号（严格过滤隐私）。可先记录基线，切到系统阅读器翻页后再上报对比。",
+                            text = ctr("只读采集脱敏后的墨水屏属性与驱动符号（严格过滤隐私）。可先记录基线，切到系统阅读器翻页后再上报对比。"),
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurface,
                         )
                         EinkKeyValueRow(
-                            label = "基线状态",
-                            value = if (hasBaseline) "已记录（可直接上报对比变化）" else "未记录",
+                            label = ctr("基线状态"),
+                            value = if (hasBaseline) ctr("已记录（可直接上报对比变化）") else ctr("未记录"),
                         )
                         if (probeStatusLine.isNotBlank()) {
                             Text(
@@ -784,25 +795,25 @@ internal fun EinkSettingsScreen(
                             )
                         }
                         EinkMonoButton(
-                            label = if (probeBusy) "探测执行中…" else "记录探测基线（换页前）",
+                            label = if (probeBusy) ctr("探测执行中…") else ctr("记录探测基线（换页前）"),
                             enabled = !probeBusy,
                             onClick = {
                                 if (probeBusy) return@EinkMonoButton
                                 probeBusy = true
-                                probeStatusLine = "正在采集硬件基线…"
+                                probeStatusLine = AppStrings.tr("正在采集硬件基线…")
                                 scope.launch {
                                     val ok = withContext(Dispatchers.IO) {
                                         runCatching { EinkDeviceProbe.markBaseline(appContext) }.getOrDefault(false)
                                     }
                                     probeBusy = false
                                     hasBaseline = EinkDeviceProbe.hasBaseline()
-                                    probeStatusLine = if (ok) "已记录基线，请翻页后切回上报" else "记录基线失败"
+                                    probeStatusLine = if (ok) AppStrings.tr("已记录基线，请翻页后切回上报") else AppStrings.tr("记录基线失败")
                                     dialogNotice = EinkDialogNotice(
-                                        title = if (ok) "探测基线已记录" else "记录基线失败",
+                                        title = if (ok) AppStrings.tr("探测基线已记录") else AppStrings.tr("记录基线失败"),
                                         message = if (ok) {
-                                            "已完成基线快照采集。可切至系统阅读器执行翻页或刷新模式切换，再返回点击「上报硬件探测结果」。"
+                                            AppStrings.tr("已完成基线快照采集。可切至系统阅读器执行翻页或刷新模式切换，再返回点击「上报硬件探测结果」。")
                                         } else {
-                                            "记录硬件基线失败，请稍后重试。"
+                                            AppStrings.tr("记录硬件基线失败，请稍后重试。")
                                         },
                                     )
                                 }
@@ -810,28 +821,28 @@ internal fun EinkSettingsScreen(
                             modifier = Modifier.fillMaxWidth(),
                         )
                         EinkMonoButton(
-                            label = if (probeBusy) "正在采集并上报…" else "上报硬件探测结果（免 ADB）",
+                            label = if (probeBusy) ctr("正在采集并上报…") else ctr("上报硬件探测结果（免 ADB）"),
                             enabled = !probeBusy,
                             filled = true,
                             onClick = {
                                 if (probeBusy) return@EinkMonoButton
                                 if (originUrl.isBlank()) {
                                     dialogNotice = EinkDialogNotice(
-                                        title = "无法上报硬件探测",
-                                        message = "尚未配置服务器地址，请先连接服务器并登录后再上报。",
+                                        title = AppStrings.tr("无法上报硬件探测"),
+                                        message = AppStrings.tr("尚未配置服务器地址，请先连接服务器并登录后再上报。"),
                                     )
                                     return@EinkMonoButton
                                 }
                                 val parsedOrigin = runCatching { ServerOrigin.parse(originUrl) }.getOrNull()
                                 if (parsedOrigin == null) {
                                     dialogNotice = EinkDialogNotice(
-                                        title = "无法上报硬件探测",
-                                        message = "当前服务器地址无效，请在账户页重新配置服务器。",
+                                        title = AppStrings.tr("无法上报硬件探测"),
+                                        message = AppStrings.tr("当前服务器地址无效，请在账户页重新配置服务器。"),
                                     )
                                     return@EinkMonoButton
                                 }
                                 probeBusy = true
-                                probeStatusLine = "正在采集并上报硬件信息…"
+                                probeStatusLine = AppStrings.tr("正在采集并上报硬件信息…")
                                 val knownUid = prefs.pinnedUserId.ifBlank { null }
                                 scope.launch {
                                     val result = withContext(Dispatchers.IO) {
@@ -852,16 +863,20 @@ internal fun EinkSettingsScreen(
                                             ReaderPreferences.ProbeUploadResult(
                                                 false,
                                                 0,
-                                                "硬件探测上报失败：${clean.ifBlank { t.javaClass.simpleName }}",
+                                                AppStrings.trf("硬件探测上报失败：%s", clean.ifBlank { t.javaClass.simpleName }),
                                             )
                                         }
                                     }
                                     probeBusy = false
                                     hasBaseline = EinkDeviceProbe.hasBaseline()
-                                    probeStatusLine = result.message
+                                    val localizedMessage = AppErrorMessages.localizeProbeUploadMessage(
+                                        result.statusCode,
+                                        result.message,
+                                    )
+                                    probeStatusLine = localizedMessage
                                     dialogNotice = EinkDialogNotice(
-                                        title = if (result.ok) "硬件探测上报成功" else "硬件探测上报失败",
-                                        message = result.message,
+                                        title = if (result.ok) AppStrings.tr("硬件探测上报成功") else AppStrings.tr("硬件探测上报失败"),
+                                        message = localizedMessage,
                                     )
                                 }
                             },
@@ -876,7 +891,7 @@ internal fun EinkSettingsScreen(
 
                     EinkInfoBox {
                         EinkKeyValueRow(
-                            label = "专版安装包",
+                            label = ctr("专版安装包"),
                             value = BuildConfig.UPDATER_APK_ASSET,
                         )
                         EinkDivider()
@@ -896,7 +911,7 @@ internal fun EinkSettingsScreen(
                             )
                             if (release.notes.length > 180) {
                                 EinkMonoButton(
-                                    label = "查看完整更新摘要",
+                                    label = ctr("查看完整更新摘要"),
                                     onClick = { showNotesDialog = true },
                                 )
                             }
@@ -918,14 +933,14 @@ internal fun EinkSettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         EinkMonoButton(
-                            label = if (updateBusy) "处理中…" else "检查更新",
+                            label = if (updateBusy) ctr("处理中…") else ctr("检查更新"),
                             enabled = !updateBusy,
                             onClick = {
                                 if (updateBusy) return@EinkMonoButton
                                 pendingInstallApk = null
                                 updateBusy = true
                                 updateProgressText = ""
-                                updateStatusText = "正在从 GitHub 检查 ${BuildConfig.UPDATER_APK_ASSET} 最新版本…"
+                                updateStatusText = AppStrings.trf("正在从 GitHub 检查 %s 最新版本…", BuildConfig.UPDATER_APK_ASSET)
                                 scope.launch {
                                     val result = withContext(Dispatchers.IO) {
                                         runCatching {
@@ -950,15 +965,15 @@ internal fun EinkSettingsScreen(
                                                 } else {
                                                     ""
                                                 }
-                                                "发现新版本 ${latest.version}$sizePart（自动校验 SHA256SUMS）"
+                                                AppStrings.trf("发现新版本 %1\$s%2\$s（自动校验 SHA256SUMS）", latest.version, sizePart)
                                             }
-                                            newer -> "发现新版本 ${latest.version}，但缺少 ${BuildConfig.UPDATER_APK_ASSET} 或校验文件"
-                                            else -> "当前已是最新版本（最新：${latest.version}）"
+                                            newer -> AppStrings.trf("发现新版本 %1\$s，但缺少 %2\$s 或校验文件", latest.version, BuildConfig.UPDATER_APK_ASSET)
+                                            else -> AppStrings.trf("当前已是最新版本（最新：%s）", latest.version)
                                         }
-                                        updateStatusText = "当前版本：v${installedVersion.removePrefix("v")}\n$detail"
+                                        updateStatusText = AppStrings.trf("当前版本：v%s", installedVersion.removePrefix("v")) + "\n" + detail
                                     }.onFailure { err ->
                                         val clean = DiagnosticsLog.sanitize(err.message)
-                                        updateStatusText = "检查更新失败：${clean.ifBlank { "无法连接 GitHub，请稍后重试" }}"
+                                        updateStatusText = AppStrings.trf("检查更新失败：%s", clean.ifBlank { AppStrings.tr("无法连接 GitHub，请稍后重试") })
                                     }
                                 }
                             },
@@ -966,7 +981,7 @@ internal fun EinkSettingsScreen(
                         )
                         if (installable) {
                             EinkMonoButton(
-                                label = "下载并安装",
+                                label = ctr("下载并安装"),
                                 enabled = !updateBusy,
                                 filled = true,
                                 onClick = { startUpdateDownload(meteredApproved = false) },
@@ -986,17 +1001,17 @@ internal fun EinkSettingsScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             EinkMonoButton(
-                label = "上一页",
+                label = ctr("上一页"),
                 enabled = currentPageIdx > 0,
                 onClick = { if (currentPageIdx > 0) currentPageIdx-- },
             )
             Text(
-                text = "第 ${currentPageIdx + 1} / ${pages.size} 页 · ${pages[currentPageIdx].shortLabel}",
+                text = ctrf("第 %1\$d / %2\$d 页 · %3\$s", currentPageIdx + 1, pages.size, ctr(pages[currentPageIdx].shortLabel)),
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                 color = colors.onBackground,
             )
             EinkMonoButton(
-                label = "下一页",
+                label = ctr("下一页"),
                 enabled = currentPageIdx < pages.lastIndex,
                 onClick = { if (currentPageIdx < pages.lastIndex) currentPageIdx++ },
             )
@@ -1021,7 +1036,7 @@ internal fun EinkSettingsScreen(
                 horizontalArrangement = Arrangement.End,
             ) {
                 EinkMonoButton(
-                    label = "知道了",
+                    label = ctr("知道了"),
                     filled = true,
                     onClick = { dialogNotice = null },
                 )
@@ -1038,11 +1053,11 @@ internal fun EinkSettingsScreen(
 
         EinkDialog(
             onDismissRequest = { showCertDialog = false },
-            title = "已钉扎自签证书 (${entries.size})",
+            title = ctrf("已钉扎自签证书 (%d)", entries.size),
         ) {
             if (entries.isEmpty()) {
                 Text(
-                    text = "暂无已钉扎的自签证书指纹。",
+                    text = ctr("暂无已钉扎的自签证书指纹。"),
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurface,
                 )
@@ -1072,7 +1087,7 @@ internal fun EinkSettingsScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             EinkMonoButton(
-                                label = "撤销信任",
+                                label = ctr("撤销信任"),
                                 onClick = {
                                     TofuCertStore.unpin(pinnedOrigin)
                                     val updated = TofuCertStore.listPinned()
@@ -1100,12 +1115,12 @@ internal fun EinkSettingsScreen(
                 if (totalPages > 1) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         EinkMonoButton(
-                            label = "上页",
+                            label = ctr("上页"),
                             enabled = safePage > 0,
                             onClick = { certDialogPage = (safePage - 1).coerceAtLeast(0) },
                         )
                         EinkMonoButton(
-                            label = "下页",
+                            label = ctr("下页"),
                             enabled = safePage < totalPages - 1,
                             onClick = { certDialogPage = (safePage + 1).coerceAtMost(totalPages - 1) },
                         )
@@ -1114,7 +1129,7 @@ internal fun EinkSettingsScreen(
                     Spacer(modifier = Modifier.height(1.dp))
                 }
                 EinkMonoButton(
-                    label = "关闭",
+                    label = ctr("关闭"),
                     filled = true,
                     onClick = { showCertDialog = false },
                 )
@@ -1126,7 +1141,7 @@ internal fun EinkSettingsScreen(
         val notes = updateRelease!!.notes
         EinkDialog(
             onDismissRequest = { showNotesDialog = false },
-            title = "更新摘要（${updateRelease!!.version}）",
+            title = ctrf("更新摘要（%s）", updateRelease!!.version),
         ) {
             Text(
                 text = notes.take(600) + if (notes.length > 600) "…" else "",
@@ -1141,7 +1156,7 @@ internal fun EinkSettingsScreen(
                 horizontalArrangement = Arrangement.End,
             ) {
                 EinkMonoButton(
-                    label = "关闭",
+                    label = ctr("关闭"),
                     filled = true,
                     onClick = { showNotesDialog = false },
                 )
@@ -1152,10 +1167,10 @@ internal fun EinkSettingsScreen(
     if (showMeteredConfirmDialog) {
         EinkDialog(
             onDismissRequest = { showMeteredConfirmDialog = false },
-            title = "计费网络下载确认",
+            title = ctr("计费网络下载确认"),
         ) {
             Text(
-                text = "当前正使用移动蜂窝或计费网络，下载 ${BuildConfig.UPDATER_APK_ASSET} 可能消耗较多流量，是否继续？",
+                text = ctrf("当前正使用移动蜂窝或计费网络，下载 %s 可能消耗较多流量，是否继续？", BuildConfig.UPDATER_APK_ASSET),
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.onSurface,
             )
@@ -1165,12 +1180,12 @@ internal fun EinkSettingsScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 EinkMonoButton(
-                    label = "取消",
+                    label = ctr("取消"),
                     onClick = { showMeteredConfirmDialog = false },
                     modifier = Modifier.weight(1f),
                 )
                 EinkMonoButton(
-                    label = "继续下载",
+                    label = ctr("继续下载"),
                     filled = true,
                     onClick = {
                         showMeteredConfirmDialog = false
@@ -1186,7 +1201,7 @@ internal fun EinkSettingsScreen(
     if (permMsg != null) {
         EinkDialog(
             onDismissRequest = { permissionPromptMessage = null },
-            title = "需要安装未知应用权限",
+            title = ctr("需要安装未知应用权限"),
         ) {
             Text(
                 text = permMsg,
@@ -1199,20 +1214,20 @@ internal fun EinkSettingsScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 EinkMonoButton(
-                    label = "取消",
+                    label = ctr("取消"),
                     onClick = { permissionPromptMessage = null },
                     modifier = Modifier.weight(1f),
                 )
                 EinkMonoButton(
-                    label = "前往授权",
+                    label = ctr("前往授权"),
                     filled = true,
                     onClick = {
                         permissionPromptMessage = null
                         val host = activity
                         if (host == null) {
                             dialogNotice = EinkDialogNotice(
-                                title = "无法打开系统设置",
-                                message = "请在系统设置中手动为「MangaAlpha 墨水屏」开启允许安装未知应用权限。",
+                                title = AppStrings.tr("无法打开系统设置"),
+                                message = AppStrings.tr("请在系统设置中手动为「MangaAlpha 墨水屏」开启允许安装未知应用权限。"),
                             )
                         } else {
                             val opened = runCatching {
@@ -1221,8 +1236,8 @@ internal fun EinkSettingsScreen(
                             }.getOrDefault(false)
                             if (!opened) {
                                 dialogNotice = EinkDialogNotice(
-                                    title = "无法打开系统设置",
-                                    message = "当前设备不支持直接跳转授权页，请在系统安全设置中开启未知来源安装权限后重试。",
+                                    title = AppStrings.tr("无法打开系统设置"),
+                                    message = AppStrings.tr("当前设备不支持直接跳转授权页，请在系统安全设置中开启未知来源安装权限后重试。"),
                                 )
                             }
                         }
@@ -1238,9 +1253,9 @@ internal fun EinkSettingsScreen(
         EinkDialog(
             onDismissRequest = {
                 pendingChooser = null
-                updateProgressText = "已取消选择安装器"
+                updateProgressText = AppStrings.tr("已取消选择安装器")
             },
-            title = "选择安装方式",
+            title = ctr("选择安装方式"),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val maxShown = minOf(chooser.plan.thirdPartyCandidates.size, 4)
@@ -1260,7 +1275,7 @@ internal fun EinkSettingsScreen(
                                     candidate.component,
                                 )
                             ) {
-                                updateProgressText = "已调用外部安装器：${UpdateInstaller.formatCandidateChoiceLabel(candidate, false)}"
+                                updateProgressText = AppStrings.trf("已调用外部安装器：%s", UpdateInstaller.formatCandidateChoiceLabel(candidate, false))
                             } else {
                                 installWithSystemSession(chooser.apkFile)
                             }
@@ -1269,7 +1284,7 @@ internal fun EinkSettingsScreen(
                     )
                 }
                 EinkMonoButton(
-                    label = "系统默认安装器",
+                    label = ctr("系统默认安装器"),
                     onClick = {
                         pendingChooser = null
                         installWithSystemSession(chooser.apkFile)
@@ -1277,10 +1292,10 @@ internal fun EinkSettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 EinkMonoButton(
-                    label = "取消",
+                    label = ctr("取消"),
                     onClick = {
                         pendingChooser = null
-                        updateProgressText = "已取消选择安装器"
+                        updateProgressText = AppStrings.tr("已取消选择安装器")
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1303,8 +1318,9 @@ private fun EinkPagedBlockColumn(
     pageIndicatorPrefix: String,
     spacing: Dp,
     modifier: Modifier = Modifier,
+    pageKey: Any = pageIndicatorPrefix,
 ) {
-    var requestedSubPage by remember(pageIndicatorPrefix) { mutableIntStateOf(0) }
+    var requestedSubPage by remember(pageKey) { mutableIntStateOf(0) }
     SubcomposeLayout(modifier = modifier) { constraints ->
         val width = constraints.maxWidth.coerceAtLeast(0)
         val maxHeight = constraints.maxHeight.coerceAtLeast(0)
@@ -1407,7 +1423,7 @@ private fun EinkSubPagerBar(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             EinkCompactPagerButton(
-                label = "上子页",
+                label = ctr("上子页"),
                 enabled = page > 1,
                 onClick = onPrevious,
             )
@@ -1417,7 +1433,7 @@ private fun EinkSubPagerBar(
                 color = colors.onBackground,
             )
             EinkCompactPagerButton(
-                label = "下子页",
+                label = ctr("下子页"),
                 enabled = page < total,
                 onClick = onNext,
             )
@@ -1490,7 +1506,7 @@ private fun EinkKeyValueRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = "$label：",
+            text = ctrf("%s：", label),
             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
             color = colors.onSurface,
         )
@@ -1545,7 +1561,7 @@ private fun EinkToggleRow(
         }
         Box(modifier = Modifier.padding(start = 8.dp)) {
             EinkMonoChip(
-                label = if (checked) "已开启" else "已关闭",
+                label = if (checked) ctr("已开启") else ctr("已关闭"),
                 selected = checked && enabled,
                 enabled = enabled,
                 onClick = onToggle,

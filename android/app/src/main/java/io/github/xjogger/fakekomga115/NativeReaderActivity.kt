@@ -64,6 +64,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import io.github.xjogger.fakekomga115.i18n.AppErrorMessages
 import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleBudgetTier
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleDetectionCoordinator
@@ -232,7 +233,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private val galleryPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val save = pendingGallerySave ?: return@registerForActivityResult
         pendingGallerySave = null
-        if (granted) save() else toast("需要存储权限才能保存到相册")
+        if (granted) save() else toast(AppStrings.tr("需要存储权限才能保存到相册"))
     }
     private val epubStoragePermission: ActivityResultLauncher<String> =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted: Boolean ->
@@ -490,7 +491,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         try {
             store = ReaderPageStore(cacheDir, api)
         } catch (_: IOException) {
-            showError("无法创建临时图片缓存。")
+            showError(AppStrings.tr("无法创建临时图片缓存。"))
             return
         }
         if (einkMode) {
@@ -926,7 +927,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         neighbors?.cancel()
         stopFlash()
         viewport.visibility = View.INVISIBLE
-        status = ReaderStatus("正在打开漫画…", loading = true)
+        status = ReaderStatus(AppStrings.tr("正在打开漫画…"), loading = true)
         applyAppearance()
         val retry = { openBook(id, requestedPage, requestedHalf) }
         opening = readerScope.launch {
@@ -1005,7 +1006,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 }
                 val loadedPages = pagesResponse.pages
                 if (loadedPages.isEmpty()) {
-                    showError("此卷没有可阅读的页面。", retry)
+                    showError(AppStrings.tr("此卷没有可阅读的页面。"), retry)
                     return@launch
                 }
                 if (loadedBook.epubLayout == "unknown") {
@@ -1044,13 +1045,13 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     epubController.showEpubUnsupported(targetBook, epubInfo)
                 } else if (error.archiveLocked) {
                     val retryUnlock = { requestUnlock(id, error.code == "ARCHIVE_PASSWORD_INVALID", retry) }
-                    showError("此卷需要解压密码。", retryUnlock)
+                    showError(AppStrings.tr("此卷需要解压密码。"), retryUnlock)
                     retryUnlock()
                 } else {
                     showError(errorText(error), if (error.status in SESSION_ERRORS) null else retry)
                 }
             } catch (_: Exception) {
-                showError("无法打开此卷，请检查连接后重试。", retry)
+                showError(AppStrings.tr("无法打开此卷，请检查连接后重试。"), retry)
             }
         }
     }
@@ -1086,7 +1087,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                toast("无法保存省流设置，请重试。")
+                toast(AppStrings.tr("无法保存省流设置，请重试。"))
             } finally {
                 savingLowBandwidth = false
             }
@@ -1164,9 +1165,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     override fun transitionInfo(forward: Boolean): ChapterTransitionInfo {
         val adjacentTitle = if (forward) {
-            if (nextKnown) next?.title else "下一卷"
+            if (nextKnown) next?.title else AppStrings.tr("下一卷")
         } else {
-            if (previousKnown) previous?.title else "上一卷"
+            if (previousKnown) previous?.title else AppStrings.tr("上一卷")
         }
         return ChapterTransitionInfo(book?.title.orEmpty(), adjacentTitle, forward)
     }
@@ -1181,7 +1182,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 val sibling = if (known) (if (forward) next else previous) else api.sibling(current, forward)
                 setNeighbor(forward, sibling)
                 if (sibling == null) {
-                    toast(if (forward) "已到最后一卷" else "已到第一卷")
+                    toast(if (forward) AppStrings.tr("已到最后一卷") else AppStrings.tr("已到第一卷"))
                     return@launch
                 }
                 openBook(sibling.id, if (forward) 1 else Int.MAX_VALUE)
@@ -1501,7 +1502,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             try {
                 if (action == ReaderPageAction.COVER) {
                     PageActionsHelper.setAsBookCover(api, store, current, entry, half, crop)
-                    toast("已设为本卷封面")
+                    toast(AppStrings.tr("已设为本卷封面"))
                     return@launch
                 }
                 val exported = store.exportImage(current, entry, half, crop)
@@ -1510,21 +1511,21 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 when (action) {
                     ReaderPageAction.SAVE -> {
                         PageActionsHelper.saveToGallery(this@NativeReaderActivity, exported, name)
-                        toast("已保存到系统相册")
+                        toast(AppStrings.tr("已保存到系统相册"))
                     }
                     ReaderPageAction.SHARE -> {
                         startActivity(PageActionsHelper.shareImage(this@NativeReaderActivity, exported, name))
                     }
                     ReaderPageAction.COPY -> {
                         PageActionsHelper.copyToClipboard(this@NativeReaderActivity, exported, name)
-                        toast("已复制图片到剪贴板")
+                        toast(AppStrings.tr("已复制图片到剪贴板"))
                     }
                     ReaderPageAction.COVER -> Unit
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
-                toast(if (error is ReaderHttpError) errorText(error) else "${action.label}失败，请重试。")
+                toast(if (error is ReaderHttpError) errorText(error) else AppStrings.trf("%s失败，请重试。", AppStrings.tr(action.label)))
             }
         }
     }
@@ -1547,7 +1548,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             val retryUnlock = {
                 requestUnlock(current.id, error.code == "ARCHIVE_PASSWORD_INVALID") { recoverViewer() }
             }
-            showError("此卷需要解压密码。", retryUnlock)
+            showError(AppStrings.tr("此卷需要解压密码。"), retryUnlock)
             retryUnlock()
         } else if (error is ReaderHttpError && error.status in SESSION_ERRORS) {
             removeViewer()
@@ -1580,7 +1581,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private fun requestUnlock(id: String, invalid: Boolean, retry: () -> Unit) {
         if (pendingUnlock != null || closing) return
         pendingUnlock = PendingUnlock(id, retry)
-        unlockError = if (invalid) "密码不正确，请重试" else null
+        unlockError = if (invalid) AppStrings.tr("密码不正确，请重试") else null
     }
 
     private fun unlock(password: String) {
@@ -1597,7 +1598,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
-                unlockError = if (error is ReaderHttpError && error.archiveLocked) "密码不正确，请重试" else errorText(error)
+                unlockError = if (error is ReaderHttpError && error.archiveLocked) AppStrings.tr("密码不正确，请重试") else errorText(error)
             } finally {
                 verifyingUnlock = false
             }
@@ -1616,16 +1617,16 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val httpError = error as? ReaderHttpError
         httpError?.epubUnsupported?.let { info ->
             return when (info.code) {
-                EpubUnsupportedCode.REFLOW -> "该文件为文字排版型 EPUB，不支持按漫画页面阅读。"
-                EpubUnsupportedCode.DRM -> "该 EPUB 文件受 DRM 加密保护，暂不支持解析阅读。"
-                EpubUnsupportedCode.INVALID -> "无法解析该 EPUB 文件。"
+                EpubUnsupportedCode.REFLOW -> AppStrings.tr("该文件为文字排版型 EPUB，不支持按漫画页面阅读。")
+                EpubUnsupportedCode.DRM -> AppStrings.tr("该 EPUB 文件受 DRM 加密保护，暂不支持解析阅读。")
+                EpubUnsupportedCode.INVALID -> AppStrings.tr("无法解析该 EPUB 文件。")
             }
         }
         return when (httpError?.status) {
-            401, 409 -> "登录账号已更改或会话已过期，请返回书架重新打开。"
-            403 -> "当前账号没有操作权限。"
-            404 -> "此卷不存在或当前账号无法访问。"
-            else -> "请求失败，请检查连接后重试。"
+            401, 409 -> AppStrings.tr("登录账号已更改或会话已过期，请返回书架重新打开。")
+            403 -> AppStrings.tr("当前账号没有操作权限。")
+            404 -> AppStrings.tr("此卷不存在或当前账号无法访问。")
+            else -> AppStrings.tr("请求失败，请检查连接后重试。")
         }
     }
 
@@ -1998,7 +1999,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         readerScope.launch {
             withTimeoutOrNull(6_500) { progress?.flush()?.join() }
             if (api.session.current()) {
-                if (progress?.hasPending == true) toast("阅读进度暂未同步", duringExit = true)
+                if (progress?.hasPending == true) toast(AppStrings.tr("阅读进度暂未同步"), duringExit = true)
                 deliverResult()
             }
             finishActivity()
@@ -2036,7 +2037,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     }
 
     private fun toast(message: String, duringExit: Boolean = false) {
-        if ((!closing || duringExit) && !isDestroyed) Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        if ((!closing || duringExit) && !isDestroyed) {
+            Toast.makeText(this, AppErrorMessages.localizeProbeUploadMessage(0, message), Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun finishActivity() {

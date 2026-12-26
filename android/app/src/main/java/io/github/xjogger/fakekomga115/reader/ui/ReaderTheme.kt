@@ -61,6 +61,7 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
+import io.github.xjogger.fakekomga115.i18n.ctr
 import io.github.xjogger.fakekomga115.reader.model.EINK_SHELF_KEY_DARK_MODE
 import io.github.xjogger.fakekomga115.reader.model.EINK_SHELF_PREFS_NAME
 import io.github.xjogger.fakekomga115.reader.model.readEinkDarkModePref
@@ -389,7 +390,7 @@ internal fun IncognitoBanner() {
         modifier = Modifier.fillMaxWidth(),
     ) {
         Text(
-            text = "无痕阅读模式",
+            text = ctr("无痕阅读模式"),
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

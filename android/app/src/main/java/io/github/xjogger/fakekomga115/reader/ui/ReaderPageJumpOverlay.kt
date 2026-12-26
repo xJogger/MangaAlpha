@@ -37,6 +37,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.i18n.ctr
+import io.github.xjogger.fakekomga115.i18n.ctrf
 
 @Composable
 internal fun ReaderPageJumpOverlay(
@@ -54,11 +56,14 @@ internal fun ReaderPageJumpOverlay(
         }
     }
     val colors = MaterialTheme.colorScheme
+    val jumpTitle = ctr("跳转页码")
+    val closeJumpLabel = ctr("关闭跳页")
+    val pageFieldDesc = ctr("页码")
     BackHandler(onBack = onDismiss)
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier.matchParentSize().background(colors.background)
-                .clickable(interactionSource = null, indication = null, onClickLabel = "关闭跳页", onClick = onDismiss),
+                .clickable(interactionSource = null, indication = null, onClickLabel = closeJumpLabel, onClick = onDismiss),
         )
         Box(
             Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.ime)).padding(12.dp),
@@ -66,18 +71,18 @@ internal fun ReaderPageJumpOverlay(
         ) {
             Surface(
                 modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().border(1.dp, colors.outline)
-                    .semantics { paneTitle = "跳转页码" },
+                    .semantics { paneTitle = jumpTitle },
                 color = colors.surface,
                 contentColor = colors.onSurface,
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("跳转页码", style = MaterialTheme.typography.titleMedium)
-                    Text("请输入 1–$total 页", style = MaterialTheme.typography.labelMedium)
+                    Text(jumpTitle, style = MaterialTheme.typography.titleMedium)
+                    Text(ctrf("请输入 1–%d 页", total), style = MaterialTheme.typography.labelMedium)
                     BasicTextField(
                         value = input,
                         onValueChange = { input = it.filter { digit -> digit in '0'..'9' }.take(10) },
                         modifier = Modifier.fillMaxWidth().border(1.dp, colors.outline).padding(6.dp)
-                            .semantics { contentDescription = "页码" },
+                            .semantics { contentDescription = pageFieldDesc },
                         textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
                         singleLine = true,
                         cursorBrush = SolidColor(colors.onSurface),
@@ -85,8 +90,8 @@ internal fun ReaderPageJumpOverlay(
                         keyboardActions = KeyboardActions(onDone = { confirm() }),
                     )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)) {
-                        EinkButton("取消", onClick = onDismiss)
-                        EinkButton("确认", enabled = target != null, onClick = confirm)
+                        EinkButton(ctr("取消"), onClick = onDismiss)
+                        EinkButton(ctr("确认"), enabled = target != null, onClick = confirm)
                     }
                 }
             }

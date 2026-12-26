@@ -1,5 +1,6 @@
 package io.github.xjogger.fakekomga115.eink
 
+import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
 import java.io.IOException
 import java.util.Locale
@@ -36,7 +37,7 @@ internal enum class EinkSeriesSort(val queryParam: String, val label: String) {
 
 internal sealed interface EinkAppStage {
     data class Checking(
-        val message: String = "正在连接服务器…",
+        val message: String = AppStrings.tr("正在连接服务器…"),
         val allowSwitchServer: Boolean = true,
     ) : EinkAppStage
     data class ServerSetup(
@@ -288,7 +289,7 @@ internal data class EinkVersionsResponse(
 )
 
 internal class EinkUnauthorizedException(
-    message: String = "登录会话已失效，请重新登录",
+    message: String = AppStrings.tr("登录会话已失效，请重新登录"),
 ) : IOException(message)
 
 internal class EinkHttpException(

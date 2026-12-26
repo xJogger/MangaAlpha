@@ -65,7 +65,6 @@ import androidx.compose.ui.graphics.ColorMatrix as ComposeColorMatrix
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -82,7 +81,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
-import io.github.xjogger.fakekomga115.R
+import io.github.xjogger.fakekomga115.i18n.ctr
+import io.github.xjogger.fakekomga115.i18n.ctrf
 import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedCode
 import io.github.xjogger.fakekomga115.reader.data.LoadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
@@ -205,9 +205,13 @@ internal fun ReaderTapZonesOverlay(
     ReaderChromeVisibility(visible, modifier, enter = fadeIn(), exit = fadeOut()) {
         val regions = remember(layout, invert, rtl) { layout.normalizedRegions(invert, rtl) }
         val measurer = rememberTextMeasurer()
+        val closeLabel = ctr("关闭点击区示意")
+        val nextLabel = ctr("下一页")
+        val prevLabel = ctr("上一页")
+        val menuLabel = ctr("菜单")
         Box(
             Modifier.fillMaxSize().clickable(
-                onClickLabel = "关闭点击区示意",
+                onClickLabel = closeLabel,
                 onClick = onDismiss,
             ),
         ) {
@@ -219,9 +223,9 @@ internal fun ReaderTapZonesOverlay(
                         else -> action
                     }
                     val (label, color) = when (pageAction) {
-                        TapAction.NEXT -> "下一页" to Color(0xFF167A5C)
-                        TapAction.PREVIOUS -> "上一页" to Color(0xFFB45038)
-                        else -> "菜单" to Color(0xFF292B32)
+                        TapAction.NEXT -> nextLabel to Color(0xFF167A5C)
+                        TapAction.PREVIOUS -> prevLabel to Color(0xFFB45038)
+                        else -> menuLabel to Color(0xFF292B32)
                     }
                     val left = rect.left * size.width
                     val top = rect.top * size.height
@@ -252,7 +256,7 @@ internal fun ReaderTapZonesOverlay(
                     .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top))
                     .padding(top = 12.dp),
             ) {
-                Text("关闭点击区示意")
+                Text(closeLabel)
             }
         }
     }
@@ -329,7 +333,7 @@ internal fun ReaderStatusOverlay(
             val progress = status.progress
             if (progress == null) {
                 if (status.loading) CircularProgressIndicator()
-                Text(status.message, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
+                Text(ctr(status.message), textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
             } else {
                 progress.provider?.let { provider ->
                     Surface(
@@ -337,27 +341,27 @@ internal fun ReaderStatusOverlay(
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                     ) {
-                        Text(provider, Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+                        Text(ctr(provider), Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
                     }
                 }
-                Text(progress.message, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
+                Text(ctr(progress.message), textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
                 val track = Modifier.widthIn(max = 260.dp).fillMaxWidth()
                 if (progress.fraction != null) LinearProgressIndicator(progress = { progress.fraction }, modifier = track)
                 else LinearProgressIndicator(modifier = track)
                 progress.bytes?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
-                Text(progress.context, style = MaterialTheme.typography.labelMedium)
+                Text(localizeLoadContext(progress.context), style = MaterialTheme.typography.labelMedium)
             }
             if (onEnableLowBandwidth != null) {
                 FilledTonalButton(onClick = onEnableLowBandwidth) {
-                    Text(stringResource(R.string.reader_try_low_bandwidth), textAlign = TextAlign.Center)
+                    Text(ctr("页面较大，本次临时开启省流模式"), textAlign = TextAlign.Center)
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (onIgnoreLowBandwidth != null) {
-                    TextButton(onClick = onIgnoreLowBandwidth) { Text(stringResource(R.string.reader_ignore_low_bandwidth)) }
+                    TextButton(onClick = onIgnoreLowBandwidth) { Text(ctr("忽略")) }
                 }
-                TextButton(onClick = onBack) { Text("返回书架") }
-                if (status.retry != null) Button(onClick = status.retry) { Text("重试") }
+                TextButton(onClick = onBack) { Text(ctr("返回书架")) }
+                if (status.retry != null) Button(onClick = status.retry) { Text(ctr("重试")) }
             }
         }
     }
@@ -400,7 +404,7 @@ internal fun ReaderEpubUnsupportedCard(
                 tint = colors.primary,
             )
             Text(
-                text = notice.title,
+                text = ctr(notice.title),
                 textAlign = TextAlign.Center,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
@@ -416,7 +420,7 @@ internal fun ReaderEpubUnsupportedCard(
                 )
             }
             Text(
-                text = notice.body,
+                text = ctr(notice.body),
                 textAlign = TextAlign.Center,
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.onSurface,
@@ -443,14 +447,14 @@ internal fun ReaderEpubUnsupportedCard(
                         border = if (einkMode && notice.downloading) BorderStroke(1.dp, colors.outline) else null,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("跳过此卷，阅读下一卷", textAlign = TextAlign.Center)
+                        Text(ctr("跳过此卷，阅读下一卷"), textAlign = TextAlign.Center)
                     }
                 }
                 if (hasDownload) {
                     val downloadLabel = if (notice.downloading) {
-                        notice.downloadProgress ?: "正在下载 EPUB…"
+                        localizeEpubDownloadProgress(notice.downloadProgress)
                     } else {
-                        "下载 / 外部打开 EPUB"
+                        ctr("下载 / 外部打开 EPUB")
                     }
                     when {
                         !hasSkip -> Button(
@@ -507,14 +511,14 @@ internal fun ReaderEpubUnsupportedCard(
                         ),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("返回详情页", textAlign = TextAlign.Center)
+                        Text(ctr("返回详情页"), textAlign = TextAlign.Center)
                     }
                 } else {
                     TextButton(
                         onClick = onBack,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("返回详情页", textAlign = TextAlign.Center)
+                        Text(ctr("返回详情页"), textAlign = TextAlign.Center)
                     }
                 }
             }
@@ -545,16 +549,16 @@ internal fun ReaderUnlockDialog(
         textContentColor = MaterialTheme.colorScheme.onSurface,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         icon = { Icon(ReaderIcons.Lock, contentDescription = null) },
-        title = { Text("解锁加密归档") },
+        title = { Text(ctr("解锁加密归档")) },
         text = {
             OutlinedTextField(
                 value = password,
                 onValueChange = { password = it },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("解压密码") },
+                label = { Text(ctr("解压密码")) },
                 enabled = !verifying,
                 isError = error != null,
-                supportingText = error?.let { message -> { Text(message) } },
+                supportingText = error?.let { message -> { Text(ctr(message)) } },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
@@ -563,9 +567,41 @@ internal fun ReaderUnlockDialog(
         },
         confirmButton = {
             TextButton(onClick = submit, enabled = !verifying && password.isNotEmpty()) {
-                Text(if (verifying) "正在解锁…" else "解锁")
+                Text(if (verifying) ctr("正在解锁…") else ctr("解锁"))
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(ctr("取消")) } },
     )
+}
+
+@Composable
+private fun localizeLoadContext(raw: String): String {
+    if (raw.startsWith("已发现 ") && raw.endsWith(" 秒")) {
+        val midIdx = raw.indexOf(" 页 · ")
+        if (midIdx > 4) {
+            val pages = raw.substring(4, midIdx).toIntOrNull()
+            val secs = raw.substring(midIdx + 5, raw.length - 2).toLongOrNull()
+            if (pages != null && secs != null) {
+                return ctrf("已发现 %1\$d 页 · %2\$d 秒", pages, secs)
+            }
+        }
+    }
+    if (raw.endsWith(" 秒")) {
+        val secs = raw.substring(0, raw.length - 2).toLongOrNull()
+        if (secs != null) {
+            return ctrf("%d 秒", secs)
+        }
+    }
+    return ctr(raw)
+}
+
+@Composable
+private fun localizeEpubDownloadProgress(raw: String?): String {
+    if (raw.isNullOrBlank()) return ctr("正在下载 EPUB…")
+    val prefix = "正在下载 EPUB… "
+    if (raw.startsWith(prefix)) {
+        val suffix = raw.substring(prefix.length)
+        return ctrf("正在下载 EPUB… %s", suffix)
+    }
+    return ctr(raw)
 }

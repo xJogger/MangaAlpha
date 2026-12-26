@@ -39,6 +39,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.i18n.ctr
+import io.github.xjogger.fakekomga115.i18n.ctrf
 import kotlin.math.roundToInt
 
 @Composable
@@ -60,7 +62,7 @@ internal fun EinkModalSheet(
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier.matchParentSize().background(effectiveScrim)
-                .clickable(interactionSource = null, indication = null, onClickLabel = "关闭菜单", onClick = onDismiss),
+                .clickable(interactionSource = null, indication = null, onClickLabel = ctr("关闭菜单"), onClick = onDismiss),
         )
         BoxWithConstraints(
             Modifier.fillMaxSize().windowInsetsPadding(
@@ -95,7 +97,7 @@ internal fun EinkModalSheet(
                                         style = MaterialTheme.typography.titleSmall,
                                         color = colors.onSurface,
                                     )
-                                    EinkButton("关闭", onClick = onDismiss)
+                                    EinkButton(ctr("关闭"), onClick = onDismiss)
                                 }
                                 header()
                             }
@@ -191,13 +193,13 @@ private fun EinkSheetFooter(page: Int, total: Int, onPage: (Int) -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            EinkButton("上一页", enabled = page > 1) { onPage(page - 1) }
+            EinkButton(ctr("上一页"), enabled = page > 1) { onPage(page - 1) }
             Text(
-                "第 $page / $total 页", Modifier.weight(1f),
+                ctrf("第 %1\$d / %2\$d 页", page, total), Modifier.weight(1f),
                 style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
                 color = colors.onSurface,
             )
-            EinkButton("下一页", enabled = page < total) { onPage(page + 1) }
+            EinkButton(ctr("下一页"), enabled = page < total) { onPage(page + 1) }
         }
     }
 }

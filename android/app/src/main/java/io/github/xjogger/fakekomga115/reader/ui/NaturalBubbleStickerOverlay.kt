@@ -44,6 +44,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.i18n.ctr
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleGeometry
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupState
 import kotlin.math.roundToInt
@@ -209,7 +210,7 @@ internal fun NaturalBubbleStickerOverlay(
                     ) {
                         Image(
                             bitmap = fgImageBitmap,
-                            contentDescription = "原位放大的漫画气泡",
+                            contentDescription = ctr("原位放大的漫画气泡"),
                             contentScale = ContentScale.FillBounds,
                             filterQuality = FilterQuality.High,
                             colorFilter = imageColorFilter,
@@ -231,7 +232,7 @@ internal fun NaturalBubbleStickerOverlay(
                 } else {
                     Image(
                         bitmap = fgImageBitmap,
-                        contentDescription = "原位放大的漫画气泡",
+                        contentDescription = ctr("原位放大的漫画气泡"),
                         contentScale = ContentScale.FillBounds,
                         filterQuality = FilterQuality.High,
                         colorFilter = imageColorFilter,
@@ -263,7 +264,7 @@ internal fun NaturalBubbleStickerOverlay(
                 ) {
                     Image(
                         bitmap = fallbackImage,
-                        contentDescription = "原位放大的漫画气泡",
+                        contentDescription = ctr("原位放大的漫画气泡"),
                         contentScale = ContentScale.Fit,
                         filterQuality = FilterQuality.High,
                         colorFilter = imageColorFilter,

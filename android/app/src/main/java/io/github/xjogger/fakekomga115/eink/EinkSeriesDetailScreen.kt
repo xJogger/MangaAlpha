@@ -27,6 +27,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.i18n.AppStrings
+import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
+import io.github.xjogger.fakekomga115.i18n.ctr
+import io.github.xjogger.fakekomga115.i18n.ctrf
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 
 internal data class EinkSeriesReadAction(
@@ -47,7 +51,7 @@ internal fun resolveSeriesPrimaryAction(
         val page = lastRead.page.coerceAtLeast(1)
         val crossVersion = lastRead.seriesId != seriesId
         return EinkSeriesReadAction(
-            label = if (crossVersion) "继续最近阅读（切换版本）" else "继续阅读（第 $page 页）",
+            label = if (crossVersion) AppStrings.tr("继续最近阅读（切换版本）") else AppStrings.trf("继续阅读（第 %d 页）", page),
             seriesId = lastRead.seriesId,
             bookId = lastRead.bookId,
             page = page,
@@ -72,7 +76,7 @@ internal fun resolveSeriesPrimaryAction(
     if (firstInProgress != null) {
         val page = firstInProgress.resumePage
         return EinkSeriesReadAction(
-            label = "继续阅读（第 $page 页）",
+            label = AppStrings.trf("继续阅读（第 %d 页）", page),
             seriesId = firstInProgress.seriesId.ifBlank { seriesId },
             bookId = firstInProgress.id,
             page = page,
@@ -80,7 +84,7 @@ internal fun resolveSeriesPrimaryAction(
     }
     if (firstUnread != null) {
         return EinkSeriesReadAction(
-            label = "开始阅读",
+            label = AppStrings.tr("开始阅读"),
             seriesId = firstUnread.seriesId.ifBlank { seriesId },
             bookId = firstUnread.id,
             page = 1,
@@ -88,7 +92,7 @@ internal fun resolveSeriesPrimaryAction(
     }
     if (firstComic != null) {
         return EinkSeriesReadAction(
-            label = "重新阅读",
+            label = AppStrings.tr("重新阅读"),
             seriesId = firstComic.seriesId.ifBlank { seriesId },
             bookId = firstComic.id,
             page = 1,
@@ -105,12 +109,12 @@ internal fun buildVersionDisplayLabels(versions: List<EinkSeriesVersion>): List<
     }
     val out = ArrayList<Pair<EinkSeriesVersion, String>>(versions.size)
     for (v in versions) {
-        val libName = v.library.ifBlank { v.provider.ifBlank { "书库" } }
+        val libName = v.library.ifBlank { v.provider.ifBlank { AppStrings.tr("书库") } }
         val duplicateLib = (libraryCounts[v.library] ?: 0) > 1
         val label = if (duplicateLib && v.name.isNotBlank()) {
-            "$libName · ${v.booksCount}卷 · ${v.name}"
+            AppStrings.trf("%1\$s · %2\$d卷 · %3\$s", libName, v.booksCount, v.name)
         } else {
-            "$libName · ${v.booksCount}卷"
+            AppStrings.trf("%1\$s · %2\$d卷", libName, v.booksCount)
         }
         out.add(v to label)
     }
@@ -123,17 +127,17 @@ internal fun formatBookBadge(book: EinkBookItem): Pair<String, Boolean> {
     }
     val progress = book.readProgress
     if (progress != null && progress.completed) {
-        return "✓ 已读" to true
+        return AppStrings.tr("✓ 已读") to true
     }
     if (progress != null) {
         val label = if (book.pagesCount > 0) {
-            "第 ${progress.page}/${book.pagesCount} 页"
+            AppStrings.trf("第 %1\$d/%2\$d 页", progress.page, book.pagesCount)
         } else {
-            "第 ${progress.page} 页"
+            AppStrings.trf("第 %d 页", progress.page)
         }
         return label to false
     }
-    return (if (book.pagesCount > 0) "${book.pagesCount}页" else "未读") to false
+    return (if (book.pagesCount > 0) AppStrings.trf("%d页", book.pagesCount) else AppStrings.tr("未读")) to false
 }
 
 @Composable
@@ -168,14 +172,15 @@ internal fun EinkSeriesDetailScreen(
     coverSessionEpoch: Int = 0,
     measureKey: Any = seriesId,
 ) {
+    val activeLang = LocalAppLanguage.current
     var showVersionDialog by remember { mutableStateOf(false) }
     val versions = versionsResponse?.versions.orEmpty()
-    val versionLabels = remember(versions) { buildVersionDisplayLabels(versions) }
-    val primaryAction = remember(seriesId, versionsResponse, books) {
+    val versionLabels = remember(activeLang, versions) { buildVersionDisplayLabels(versions) }
+    val primaryAction = remember(activeLang, seriesId, versionsResponse, books) {
         resolveSeriesPrimaryAction(seriesId, versionsResponse, books)
     }
 
-    val tiles = remember(books) {
+    val tiles = remember(activeLang, books) {
         ArrayList<EinkTileModel>(books.size).apply {
             for (book in books) {
                 val (badge, inverted) = formatBookBadge(book)
@@ -219,9 +224,9 @@ internal fun EinkSeriesDetailScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                EinkMonoButton(label = "← 返回", onClick = onBack)
+                EinkMonoButton(label = ctr("← 返回"), onClick = onBack)
                 Text(
-                    text = series?.title ?: "作品详情",
+                    text = series?.title ?: ctr("作品详情"),
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     color = colors.onBackground,
                     maxLines = 2,
@@ -242,7 +247,7 @@ internal fun EinkSeriesDetailScreen(
                     ) {
                         if (series != null) {
                             Text(
-                                text = "共 ${series.booksCount} 卷 · 已读 ${series.booksReadCount} 卷",
+                                text = ctrf("共 %1\$d 卷 · 已读 %2\$d 卷", series.booksCount, series.booksReadCount),
                                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
                                 color = colors.onBackground,
                                 maxLines = 1,
@@ -299,9 +304,9 @@ internal fun EinkSeriesDetailScreen(
                     }
                 } else {
                     val currentLabel = versionLabels.firstOrNull { it.first.id == seriesId }?.second
-                        ?: "当前版本"
+                        ?: ctr("当前版本")
                     EinkMonoButton(
-                        label = "版本：$currentLabel（共 ${versions.size} 版）▾",
+                        label = ctrf("版本：%1\$s（共 %2\$d 版）▾", currentLabel, versions.size),
                         onClick = { showVersionDialog = true },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -348,7 +353,7 @@ internal fun EinkSeriesDetailScreen(
                 loading && tiles.isEmpty() -> {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
-                            text = "正在加载分卷…",
+                            text = ctr("正在加载分卷…"),
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                             color = colors.onBackground,
                         )
@@ -367,13 +372,13 @@ internal fun EinkSeriesDetailScreen(
                             textAlign = TextAlign.Center,
                         )
                         Spacer(modifier = Modifier.height(12.dp))
-                        EinkMonoButton(label = "重试", onClick = onRetry, filled = true)
+                        EinkMonoButton(label = ctr("重试"), onClick = onRetry, filled = true)
                     }
                 }
                 tiles.isEmpty() -> {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
-                            text = "暂无分卷",
+                            text = ctr("暂无分卷"),
                             style = MaterialTheme.typography.titleMedium,
                             color = colors.onBackground,
                         )
@@ -445,7 +450,7 @@ private fun EinkVersionPickerDialog(
     val start = page * pageSize
     val end = minOf(versionLabels.size, start + pageSize)
 
-    EinkDialog(onDismissRequest = onDismiss, title = "切换版本") {
+    EinkDialog(onDismissRequest = onDismiss, title = ctr("切换版本")) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             for (i in start until end) {
                 val (version, label) = versionLabels[i]
@@ -463,7 +468,7 @@ private fun EinkVersionPickerDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     EinkMonoButton(
-                        label = "上一页",
+                        label = ctr("上一页"),
                         onClick = { if (page > 0) page-- },
                         enabled = page > 0,
                     )
@@ -473,14 +478,14 @@ private fun EinkVersionPickerDialog(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     EinkMonoButton(
-                        label = "下一页",
+                        label = ctr("下一页"),
                         onClick = { if (page + 1 < totalPages) page++ },
                         enabled = page + 1 < totalPages,
                     )
                 }
             }
             EinkMonoButton(
-                label = "关闭",
+                label = ctr("关闭"),
                 onClick = onDismiss,
                 modifier = Modifier.fillMaxWidth(),
             )
