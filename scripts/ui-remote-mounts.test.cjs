@@ -840,7 +840,7 @@ test('R3-5 L1: renderAdminSettings renders allow_downstream_mount master switch,
         };
       }
       if (url === '/admin/api/diagnostics?limit=80') return { status: {}, events: [] };
-      if (url === '/admin/api/update/status') return { currentVersion: 'v4.10.0' };
+      if (url === '/admin/api/update/status') return { currentVersion: 'v1.0.0' };
       if (url === '/admin/api/archive-passwords') return { groups: [] };
       return {};
     },
@@ -938,7 +938,7 @@ test('R3-5 L1 compat guard: omits allow_downstream_mount when older backend omit
         };
       }
       if (url === '/admin/api/diagnostics?limit=80') return { status: {}, events: [] };
-      if (url === '/admin/api/update/status') return { currentVersion: 'v4.10.0' };
+      if (url === '/admin/api/update/status') return { currentVersion: 'v1.0.0' };
       if (url === '/admin/api/archive-passwords') return { groups: [] };
       return {};
     },

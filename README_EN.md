@@ -69,7 +69,7 @@ It unifies **Local / SMB directories**, **115 Cloud Drive**, **WebDAV (CloudDriv
 
 - **Client-Side Auto-Crop & Manga-First Defaults**: Pure REST adaptation of `Suwayomi-WebUI` with browser-side `OffscreenCanvas` border cropping (zero server CPU), RTL two-page spreads on desktop, single-page fit on mobile, webtoon vertical strip mode, streaming load-progress indicator, three-mode low-bandwidth resampling (`1280px` JPEG 75%), and lossless `/raw` endpoints.
 - **Unified Cross-Platform Scale-Adaptive Anti-Moiré (Web · Android C++17 · Server Go)**: All three platforms share 6 separable resampling kernels (`Mitchell`, `Lanczos3`, `Spline36`, `Catmull-Rom`, `Area`, `Bilinear`) and the identical scale-adaptive anti-moiré formula—automatically bypassing descreen and sharpening near 1:1 or zoom-in (`r >= 0.85`, exact `0 LSB` identity at `1.0x`) while suppressing halftone moiré beats under strong downscaling without blurring fine kanji strokes.
-- **Three-Mode Magnifier (Off / AI Speech-Bubble Sticker Zoom / Zero-AI Free Loupe)**: Reuses already-decoded page bitmaps with zero redundant fetches. AI speech-bubble zoom runs from a single C++17 source compiled to `bubble_core.wasm` and Android JNI with `BubbleMicroUNet v4` (`574.3 KiB`), popping bubbles cleanly along ink lines; Free Loupe requires zero AI/WASM/models (desktop hotkey `Z` or right-drag + scroll zoom; mobile single-finger long-press with offset and instant pinch-zoom yield).
+- **Three-Mode Magnifier (Off / AI Speech-Bubble Sticker Zoom / Zero-AI Free Loupe)**: Reuses already-decoded page bitmaps with zero redundant fetches. AI speech-bubble zoom runs from a single C++17 source compiled to `bubble_core.wasm` and Android JNI with dual-tier `BubbleMicroUNet v4` weights (Web `v4-Web-Fast` `1.03 MiB` / Android Standard `v4-App-Pro` `2.19 MiB` / E-Ink Edition `0 B` isolated), popping bubbles cleanly along ink lines; Free Loupe requires zero AI/WASM/models (desktop hotkey `Z` or right-drag + scroll zoom; mobile single-finger long-press with offset and instant pinch-zoom yield).
 
 ### 4. Dual Android APKs, Native E-Ink Ecosystem, KOReader Plugin & Kobo / OPDS / Komga Clients
 - **Official Android Dual-Flavor APKs (Co-Installable)**:
@@ -121,7 +121,7 @@ volumes:
   mangaalpha-data:
 ```
 
-Or with `docker run` (pinning a specific release tag such as `v4.9.0` is recommended for production):
+Or with `docker run` (pinning a specific release tag such as `v4.10.0` is recommended for production):
 
 ```bash
 docker run -d \
@@ -131,14 +131,14 @@ docker run -d \
   -v mangaalpha-data:/data \
   -v /path/to/manga:/manga:ro \
   -e TZ=Asia/Shanghai \
-  xjogger/mangaalpha:v4.9.0
+  xjogger/mangaalpha:v4.10.0
 ```
 
 > Official multi-arch (`linux/amd64`, `linux/arm64`) images are published to `xjogger/mangaalpha` (since `v3.8.0`) and mirrored identically to legacy `blacktal/fake-komga-115`. Open `http://<host>:25600/` to initialize the administrator account (or pre-seed `FK115_ADMIN_USERNAME` / `FK115_ADMIN_PASSWORD` for headless deployments).
 
 ### Option 2: Standalone Binary (Windows / Linux / macOS)
 
-- **Windows**: Download `_windows_amd64.zip` (e.g., `mangaalpha_v4.9.0_windows_amd64.zip`) from [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest) or the official accelerated mirror `dl.malpha.cc` (check the latest manifest [`SHA256SUMS`](https://dl.malpha.cc/releases/latest/SHA256SUMS) and offline `Ed25519` signature [`SHA256SUMS.sig`](https://dl.malpha.cc/releases/latest/SHA256SUMS.sig), then download the exact filename from `https://dl.malpha.cc/releases/latest/<filename>`), extract, and run `mangaalpha.exe` (runs in the system tray and opens `http://127.0.0.1:25600/`; pass `--no-tray` for headless/service mode). Fresh installs default to a portable `data` folder next to `mangaalpha.exe` (falling back to `%LOCALAPPDATA%\fake-komga-115\data` if unwritable).
+- **Windows**: Download `_windows_amd64.zip` (e.g., `mangaalpha_v4.10.0_windows_amd64.zip`) from [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest) or the official accelerated mirror `dl.malpha.cc` (check the latest manifest [`SHA256SUMS`](https://dl.malpha.cc/releases/latest/SHA256SUMS) and offline `Ed25519` signature [`SHA256SUMS.sig`](https://dl.malpha.cc/releases/latest/SHA256SUMS.sig), then download the exact filename from `https://dl.malpha.cc/releases/latest/<filename>`), extract, and run `mangaalpha.exe` (runs in the system tray and opens `http://127.0.0.1:25600/`; pass `--no-tray` for headless/service mode). Fresh installs default to a portable `data` folder next to `mangaalpha.exe` (falling back to `%LOCALAPPDATA%\fake-komga-115\data` if unwritable).
 - **Linux / macOS**:
 
 ```bash
@@ -230,7 +230,7 @@ MangaAlpha builds upon many outstanding open-source projects and communities:
 - **[Mihon](https://github.com/mihonapp/mihon)** (`v0.21.3`), **[ImageDecoder](https://github.com/mihonapp/image-decoder)**, and **[Subsampling Scale Image View](https://github.com/tachiyomiorg/subsampling-scale-image-view)** (Apache-2.0) — Android native Compose reader foundation ([notices](docs/licenses/android-reader/))
 - **[Koharia](https://github.com/Mister-album/Koharia)**, **[KOReader](https://koreader.rocks/)**, and **[`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin)** — Cross-platform client & E-Ink reading ecosystem
 - **Pure-Go & Rendering Libraries**: [`modernc.org/sqlite`](https://gitlab.com/cznic/sqlite), [`klauspost/compress`](https://github.com/klauspost/compress), [`nwaples/rardecode`](https://github.com/nwaples/rardecode), [`go-chi/chi`](https://github.com/go-chi/chi), [go-pdfium](https://github.com/klippa-app/go-pdfium) / [wazero](https://github.com/tetratelabs/wazero) / [PDFium](https://pdfium.googlesource.com/pdfium/) ([notices](docs/licenses/pdf/)), [LXGW WenKai](https://github.com/lxgw/LxgwWenKai) (SIL OFL 1.1), and [OpenCC](https://github.com/BYVoid/OpenCC) (Apache-2.0)
-- **Speech-Bubble Segmentation Model Academic Acknowledgements**: `BubbleMicroUNet v4` (`574.3 KiB` independently trained W8A32 weights; zero dataset images redistributed) acknowledges **`Manga109-s`** (Aizawa-Yamasaki-Matsui Lab, The University of Tokyo) and **`MS92 / MangaSegmentation`** (`"Copyrighted by Minshan Xie"`, CVPR 2025). See [docs/licenses/BUBBLE_MODEL_DATASETS.md](docs/licenses/BUBBLE_MODEL_DATASETS.md).
+- **Speech-Bubble Segmentation Model Academic Acknowledgements**: Dual-tier `BubbleMicroUNet v4` (Web `v4-Web-Fast` `1.03 MiB` / Android Standard `v4-App-Pro` `2.19 MiB` / E-Ink Edition `0 B`; independently trained W8A32 weights with zero dataset images redistributed) acknowledges **`Manga109-s`** (Aizawa-Yamasaki-Matsui Lab, The University of Tokyo) and **`MS92 / MangaSegmentation`** (`"Copyrighted by Minshan Xie"`, CVPR 2025). See [docs/licenses/BUBBLE_MODEL_DATASETS.md](docs/licenses/BUBBLE_MODEL_DATASETS.md).
 
 <p align="center">
   <img src="docs/images/mangaalpha-stamp.png" alt="MangaAlpha Stamp" width="96">

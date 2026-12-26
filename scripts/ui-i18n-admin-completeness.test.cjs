@@ -641,7 +641,7 @@ test('EN runtime rendering: renderAdminSettings and renderAdminUsers render zero
       if (url === '/admin/api/cache') return { entries: [], archiveIndexes: 12 };
       if (url === '/admin/api/settings') return { low_bandwidth_policy: 'off', listenPort: 25600, portEditable: true, allow_downstream_mount: 'false' };
       if (url.startsWith('/admin/api/diagnostics')) return { status: { verbose: false, eventsCount: 0, totalBytes: 0 }, events: [] };
-      if (url === '/admin/api/update/status') return { currentVersion: 'v4.10.0', latestVersion: 'v4.10.0', hasUpdate: false, selfUpdateLayout: 'standalone' };
+      if (url === '/admin/api/update/status') return { currentVersion: 'v1.0.0', latestVersion: 'v1.0.0', hasUpdate: false, selfUpdateLayout: 'standalone' };
       if (url === '/admin/api/archive-passwords') return { groups: [], totalPasswords: 0, totalBindings: 0 };
       if (url === '/admin/api/feedback/status') return { bound: false, portalUrl: 'https://malpha.cc/feedback' };
       if (url === '/admin/api/users') {
