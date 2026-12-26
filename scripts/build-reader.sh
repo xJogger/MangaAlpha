@@ -94,7 +94,7 @@ data = model_path.read_bytes()
 if len(data) < 64 or data[:4] != b"MABM":
     raise SystemExit(f"ERROR: invalid MABM header in {model_path} ({len(data)} bytes)")
 version, arch_id, input_size, weight_count, bias_count, expected_crc = struct.unpack_from("<6I", data, 4)
-if version != 2 or arch_id not in (2, 3, 4):
+if version != 2 or arch_id not in (2, 3, 4, 5):
     raise SystemExit(f"ERROR: unsupported MABM version={version} arch={arch_id}")
 if arch_id == 2:
     if (input_size, weight_count, bias_count, len(data)) != (256, 106512, 2105, 221508):
@@ -146,30 +146,40 @@ else:
     (scale_count,) = struct.unpack_from("<I", data, 52)
     if any(b != 0 for b in data[56:64]):
         raise SystemExit("ERROR: arch=4 MABM reserved header bytes [56..63] must be zero")
-    if any(ch < 8 or ch > 768 or (ch & 3) != 0 for ch in (c0, c1, c2, c3, cb)):
-        raise SystemExit("ERROR: arch=4 MABM invalid channel spec")
-    if n_bot < 1 or n_bot > 4 or cr < 8 or cr > 128 or (cr & 3) != 0:
-        raise SystemExit(f"ERROR: arch=4 MABM invalid n_bot={n_bot} cr={cr}")
+    if arch_id == 4:
+        if any(ch < 8 or ch > 768 or (ch & 3) != 0 for ch in (c0, c1, c2, c3, cb)):
+            raise SystemExit("ERROR: arch=4 MABM invalid channel spec")
+        if n_bot < 1 or n_bot > 4 or cr < 8 or cr > 128 or (cr & 3) != 0:
+            raise SystemExit(f"ERROR: arch=4 MABM invalid n_bot={n_bot} cr={cr}")
+    else:
+        if any(ch < 8 or ch > 768 or (ch & 1) != 0 for ch in (c0, c1, c2, c3, cb)):
+            raise SystemExit("ERROR: arch=5 MABM invalid channel spec")
+        if n_bot < 1 or n_bot > 4 or cr < 8 or cr > 128 or (cr & 1) != 0:
+            raise SystemExit(f"ERROR: arch=5 MABM invalid n_bot={n_bot} cr={cr}")
     if out_ch < 1 or out_ch > 3 or in_ch != 5:
-        raise SystemExit(f"ERROR: arch=4 MABM invalid in_ch={in_ch} out_ch={out_ch}")
+        raise SystemExit(f"ERROR: arch={arch_id} MABM invalid in_ch={in_ch} out_ch={out_ch}")
     if d_attn == 0:
         if num_heads != 0:
-            raise SystemExit(f"ERROR: arch=4 MABM d_attn=0 requires num_heads=0, got {num_heads}")
+            raise SystemExit(f"ERROR: arch={arch_id} MABM d_attn=0 requires num_heads=0, got {num_heads}")
     else:
         if d_attn < 16 or d_attn > 128 or (d_attn & 3) != 0 or num_heads not in (1, 2, 4, 8) or (d_attn % num_heads) != 0:
-            raise SystemExit(f"ERROR: arch=4 MABM invalid MHSA d_attn={d_attn} num_heads={num_heads}")
-    if quant_mode not in (0, 1):
-        raise SystemExit(f"ERROR: arch=4 MABM invalid quant_mode={quant_mode}")
+            raise SystemExit(f"ERROR: arch={arch_id} MABM invalid MHSA d_attn={d_attn} num_heads={num_heads}")
+    if (arch_id == 4 and quant_mode not in (0, 1)) or (arch_id == 5 and quant_mode not in (1, 2)):
+        raise SystemExit(f"ERROR: arch={arch_id} MABM invalid quant_mode={quant_mode}")
     w = in_ch * c0 * 9
     b = c0
     def ds_conv(ic, oc):
         return ic * (9 + oc), ic + oc
     def ds_res(ch):
         return ch * (9 + ch), 2 * ch
+    def ds_res_strip(ch):
+        return ch * (9 + 15 + 15 + ch), 4 * ch
+    enc1_res = ds_res_strip(c1) if arch_id == 5 else ds_res(c1)
+    enc2_res = ds_res_strip(c2) if arch_id == 5 else ds_res(c2)
     layers = [
         ds_res(c0),
-        ds_conv(c0, c1), ds_res(c1),
-        ds_conv(c1, c2), ds_res(c2),
+        ds_conv(c0, c1), enc1_res,
+        ds_conv(c1, c2), enc2_res,
         ds_conv(c2, c3), ds_res(c3),
         ds_conv(c3, cb),
         *(ds_res(cb) for _ in range(n_bot)),
@@ -188,12 +198,13 @@ else:
     for dw, db in layers:
         w += dw
         b += db
-    exp_scales = b if quant_mode == 1 else 0
-    bytes_per_w = 1 if quant_mode == 1 else 2
+    is_int8_w = quant_mode in (1, 2)
+    exp_scales = b if is_int8_w else 0
+    bytes_per_w = 1 if is_int8_w else 2
     expected_bytes = 64 + exp_scales * 2 + w * bytes_per_w + b * 4
     if (weight_count, bias_count, scale_count, len(data)) != (w, b, exp_scales, expected_bytes):
         raise SystemExit(
-            f"ERROR: arch=4 MABM size mismatch: header=({weight_count},{bias_count},{scale_count},{len(data)}) expected=({w},{b},{exp_scales},{expected_bytes})"
+            f"ERROR: arch={arch_id} MABM size mismatch: header=({weight_count},{bias_count},{scale_count},{len(data)}) expected=({w},{b},{exp_scales},{expected_bytes})"
         )
 actual_crc = zlib.crc32(data[64:]) & 0xFFFFFFFF
 if actual_crc != expected_crc:

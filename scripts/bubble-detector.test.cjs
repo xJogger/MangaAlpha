@@ -1693,11 +1693,11 @@ test('BubbleModelAssetLoader loads static ./models/bubble_micro_unet_v2.mabm & b
         'P1-2: loadBubbleCoreWasmFromUrl must use cache: "default" instead of force-cache',
       );
       assert.ok(a && a === b && b === c && getLoadedBubbleModelBytes() === a);
-      assert.equal(getLoadedBubbleModelHeader()?.archId, 4);
-      assert.equal(getLoadedBubbleModelHeader()?.inputSize, 320);
+      assert.equal(getLoadedBubbleModelHeader()?.archId, 5);
+      assert.equal(getLoadedBubbleModelHeader()?.inputSize, 384);
       assert.equal(getLoadedBubbleModelHeader()?.inChannels, 5);
       assert.equal(getLoadedBubbleModelHeader()?.outChannels, 3);
-      assert.equal(getLoadedBubbleModelHeader()?.quantMode, 1);
+      assert.equal(getLoadedBubbleModelHeader()?.quantMode, 2);
       assert.ok(wa && wa === wb && getLoadedBubbleWasmBytes() === wa);
       assert.equal(a.byteLength, validBuf.byteLength);
 
@@ -2075,9 +2075,9 @@ test('Rev44-P2-5: WASM rejects NaN/Infinity weights & biases, pre-composites alp
   assert.equal(wasm.loadModel(nanWeight).loaded, false, 'WASM must reject FP16 NaN weight/scale');
   assert.equal(wasm.loadModel(infWeight).loaded, false, 'WASM must reject FP16 Infinity weight/scale');
 
-  // 2. FP32 NaN & -Infinity in bias section must fail even with valid CRC32 (works for both FP16 and W8A32 layouts).
+  // 2. FP32 NaN & -Infinity in bias section must fail even with valid CRC32 (works for FP16, W8A32, and W8A8 layouts).
   const biasOffset =
-    rawHeader.quantMode === 1
+    rawHeader.quantMode === 1 || rawHeader.quantMode === 2
       ? MABM_HEADER_BYTES + rawHeader.scaleCount * 2 + rawHeader.weightCount
       : MABM_HEADER_BYTES + rawHeader.weightCount * 2;
   const nanBias = patchAndReSign((v) => v.setFloat32(biasOffset + 8, Number.NaN, true));
@@ -5214,18 +5214,18 @@ test('v4.4.3 Wave 2B dynamic .mabm header parser & WASM loader support both arch
 
   const wasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
 
-  // Verify real shipped arch=4 3-head W8A32 BubbleMicroUNet v4 model parses & loads cleanly.
+  // Verify real shipped arch=5 3-head W8A8 BubbleMicroUNet v5-Unified-22 model parses & loads cleanly.
   const realModel = fs.readFileSync(MABM_PATH);
   const realU8 = new Uint8Array(realModel.buffer, realModel.byteOffset, realModel.byteLength);
   const realInfo = parseMabmHeader(realU8);
   assert.ok(realInfo);
-  assert.equal(realInfo.archId, 4);
-  assert.equal(realInfo.inputSize, 320);
+  assert.equal(realInfo.archId, 5);
+  assert.equal(realInfo.inputSize, 384);
   assert.equal(realInfo.inChannels, 5);
   assert.equal(realInfo.outChannels, 3);
-  assert.equal(realInfo.quantMode, 1);
-  assert.equal(realInfo.expectedBytes, 1084926);
-  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), '78f6ecbc');
+  assert.equal(realInfo.quantMode, 2);
+  assert.equal(realInfo.expectedBytes, 1551704);
+  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), '44e353a8');
 
   // Verify backward-compatible synthetic arch=2 (256, 1-head, 221,508 B) still parses & loads cleanly.
   const synthArch2 = new Uint8Array(221508);
@@ -10862,7 +10862,16 @@ test('v5-1: BubbleCoreWasm arch=5 W8A8 zero-bloat loader, -128 rejection, >=70% 
   const rows = [];
   const prodModelPath = path.join(path.dirname(WASM_PATH), 'bubble_micro_unet_v2.mabm');
   if (fs.existsSync(prodModelPath)) {
-    rows.push(benchModel('prod-v4-Web-Fast (S=320 W8A32)', fs.readFileSync(prodModelPath), 320));
+    const { parseMabmHeader: parseProdHdr } = await typesPromise;
+    const prodBytes = fs.readFileSync(prodModelPath);
+    const prodHdr = parseProdHdr(new Uint8Array(prodBytes.buffer, prodBytes.byteOffset, prodBytes.byteLength));
+    rows.push(
+      benchModel(
+        `prod-shipped (arch=${prodHdr.archId} S=${prodHdr.inputSize} q=${prodHdr.quantMode})`,
+        prodBytes,
+        prodHdr.inputSize,
+      ),
+    );
   }
   const benchSpecs = [
     ['v5-Fast (S=320 20,32,72,160,400 cr=20 W8A8)', { S: 320, c0: 20, c1: 32, c2: 72, c3: 160, cb: 400, nBot: 4, cr: 20, dAttn: 96, numHeads: 4, quantMode: 2 }],

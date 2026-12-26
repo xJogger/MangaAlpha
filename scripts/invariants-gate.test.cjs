@@ -499,11 +499,11 @@ test('invariant: §6.9 bubble_core.wasm single source, retired TS cores, Android
     'android/app/src/main/jni/Android.mk must never include bubble_wasm_exports.cpp'
   );
 
-  // scripts/build-reader.sh must validate arch=2/3/4 MABM header + CRC32 and bubble_core.wasm \x00asm magic.
+  // scripts/build-reader.sh must validate arch=2/3/4/5 MABM header + CRC32 and bubble_core.wasm \x00asm magic.
   const buildReaderSh = fs.readFileSync(path.join(REPO_ROOT, 'scripts/build-reader.sh'), 'utf8');
   assertTokensInOrder(
     buildReaderSh,
-    ['bubble_micro_unet_v2.mabm', 'arch_id not in (2, 3, 4)', 'zlib.crc32'],
+    ['bubble_micro_unet_v2.mabm', 'arch_id not in (2, 3, 4, 5)', 'zlib.crc32'],
     'scripts/build-reader.sh MABM validator'
   );
   assertTokensInOrder(

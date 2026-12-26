@@ -2189,10 +2189,10 @@ static bool test1ALeftBleedBubbleAndOffPageMaskZeroing() {
     BubbleMicroUNetModelC model;
     bubbleMicroUNetModelInit(&model);
     CHECK(bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize) == BUBBLE_STATUS_OK, "1A model load failed");
-    CHECK(model.loaded == 1u && model.archId == 4u && model.inputSize == 384u &&
-              model.inChannels == 5u && model.outChannels == 3u && model.quantMode == 1u &&
-              model.crc32 == 0x7b59792au,
-          "v4-App-Pro BubbleMicroUNet arch=4 W8A32 3-head CRC32 must match 0x7b59792a");
+    CHECK(model.loaded == 1u && model.archId == 5u && model.inputSize == 384u &&
+              model.inChannels == 5u && model.outChannels == 3u && model.quantMode == 2u &&
+              model.crc32 == 0x44e353a8u,
+          "v5-Unified-22 BubbleMicroUNet arch=5 W8A8 3-head CRC32 must match 0x44e353a8");
     free(mabmBytes);
 
     const int32_t mS = static_cast<int32_t>(model.inputSize);
@@ -6873,18 +6873,36 @@ static bool testNegativeBlackHairAndWoodsRejectedByStage1AndTier2() {
     return true;
 }
 
+static inline float refExpfCw6Host(float x) {
+    constexpr float kInvLn2 = 1.4426950408889634f;
+    constexpr float kLn2Hi = 0.693145751953125f;
+    constexpr float kLn2Lo = 1.4286068203094172e-6f;
+    const float kf = floorf(x * kInvLn2 + 0.5f);
+    const float r = (x - kf * kLn2Hi) - kf * kLn2Lo;
+    const float r2 = r * r;
+    const float p01 = 1.0f + r;
+    const float p23 = 0.5f + 0.166664720f * r;
+    const float p45 = 0.0416666418f + 0.0083755255f * r;
+    const float p456 = p45 + 0.0013888949f * r2;
+    const float p = p01 + r2 * (p23 + r2 * p456);
+    const uint32_t scaleBits = static_cast<uint32_t>(static_cast<int32_t>(kf) + 127) << 23;
+    float scale = 0.0f;
+    memcpy(&scale, &scaleBits, sizeof(scale));
+    return p * scale;
+}
+
 static inline float refSiluHost(float x) {
     if (!isfinite(x)) return NAN;
     if (x <= -80.0f) return 0.0f;
     if (x >= 80.0f) return 80.0f;
-    return x / (1.0f + expf(-x));
+    return x / (1.0f + refExpfCw6Host(-x));
 }
 
 static inline float refSigmoidHost(float x) {
     if (!isfinite(x)) return NAN;
     if (x <= -80.0f) return 0.0f;
     if (x >= 80.0f) return 1.0f;
-    return 1.0f / (1.0f + expf(-x));
+    return 1.0f / (1.0f + refExpfCw6Host(-x));
 }
 
 static uint32_t floatUlpDiffHost(float a, float b) {

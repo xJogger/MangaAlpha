@@ -491,9 +491,9 @@ inline float quietNanF() noexcept {
     return __builtin_nanf("");
 }
 
-#if defined(__wasm_simd128__)
-// Scalar twin of expf4Wasm (exact same 2-step Cody-Waite f32 Estrin op sequence)
-// so WASM border/tail lanes match interior SIMD128 lanes to 0 ULP.
+// Cross-platform scalar twin of expf4Wasm (exact same 2-step Cody-Waite f32 Estrin op sequence)
+// so WASM SIMD128, Android ARM64, and host x86 C++17 match to 0 ULP across every W8A8 layer
+// (prevents 1-ULP libm expf drift from flipping +/-0.5 int8 activation quantization ties).
 static inline float expfFastCw6WasmScalar(float x) noexcept {
     constexpr float kInvLn2 = 1.4426950408889634f;
     constexpr float kLn2Hi = 0.693145751953125f;
@@ -511,28 +511,19 @@ static inline float expfFastCw6WasmScalar(float x) noexcept {
     memcpy(&scale, &scaleBits, sizeof(scale));
     return p * scale;
 }
-#endif
 
 inline float siluScalar(float x) noexcept {
     if (!isfinite(x)) return quietNanF();
     if (x <= -80.0f) return 0.0f;
     if (x >= 80.0f) return 80.0f;
-#if defined(__wasm_simd128__)
     return x / (1.0f + expfFastCw6WasmScalar(-x));
-#else
-    return x / (1.0f + expf(-x));
-#endif
 }
 
 inline float sigmoidScalar(float x) noexcept {
     if (!isfinite(x)) return quietNanF();
     if (x <= -80.0f) return 0.0f;
     if (x >= 80.0f) return 1.0f;
-#if defined(__wasm_simd128__)
     return 1.0f / (1.0f + expfFastCw6WasmScalar(-x));
-#else
-    return 1.0f / (1.0f + expf(-x));
-#endif
 }
 
 #if defined(__wasm_simd128__)
