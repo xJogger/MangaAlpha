@@ -224,3 +224,47 @@ func TestDecorator_EnsurePlainSizeAndDecryptedReaderAt_MultiBlockRandomAccess(t 
 	}
 	wg.Wait()
 }
+
+func TestValidateDecryptedRelPath_BlocksTraversalAndNUL(t *testing.T) {
+	cfg, err := ValidateAndNormalizeConfig(Config{
+		Enabled:                 true,
+		Password:                "traversal-pass",
+		Password2:               "traversal-salt",
+		FilenameEncryption:      FilenameEncryptionOff,
+		DirectoryNameEncryption: false,
+		FilenameEncoding:        FilenameEncodingBase32,
+		EncryptedSuffix:         ".bin",
+	}, false)
+	if err != nil {
+		t.Fatalf("ValidateAndNormalizeConfig: %v", err)
+	}
+	dec, err := NewDecorator(cfg)
+	if err != nil {
+		t.Fatalf("NewDecorator: %v", err)
+	}
+
+	rawSize := dec.Cipher().EncryptedSize(1024)
+	for _, bad := range []string{
+		"../escape.cbz",
+		"series/../../secret.cbz",
+		"series/../other.cbz",
+		"series/bad\x00name.cbz",
+		"..",
+		".",
+		"",
+	} {
+		if got, err := validateDecryptedRelPath(bad); !errors.Is(err, ErrNotEncrypted) {
+			t.Fatalf("validateDecryptedRelPath(%q) = (%q, %v), want ErrNotEncrypted", bad, got, err)
+		}
+	}
+
+	for _, badOffPath := range []string{
+		"../escape.cbz.bin",
+		"series/../../secret.cbz.bin",
+		"series/bad\x00name.cbz.bin",
+	} {
+		if meta, err := dec.DecryptEntryMeta(badOffPath, rawSize, false); !errors.Is(err, ErrNotEncrypted) {
+			t.Fatalf("DecryptEntryMeta(%q) = (%+v, %v), want ErrNotEncrypted", badOffPath, meta, err)
+		}
+	}
+}
