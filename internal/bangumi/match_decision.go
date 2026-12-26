@@ -1317,10 +1317,10 @@ func computeHeadBCandidateMetrics(
 					prefixAuthorFloor = pf
 				}
 			}
-			// Verified Tier 2E Phonetic floor (3A boundary: >=4 syllables): requires BOTH
-			// author match + high phonetic skeleton F1 (>=0.75) + Slow MASM-CE v2 cross-agreement
-			// with low unaligned-tail/OOD penalty and zero structural/volume/edition vetoes.
-			if m.hit.RecallTier == RecallTierPhonetic && m.authorMatched && float64(m.feats40[35]) >= 0.75 &&
+			// Verified Tier 2E/2F Phonetic & Bi-Encoder floor: requires BOTH author match
+			// + high phonetic skeleton F1 (>=0.75) + Slow MASM-CE v2 cross-agreement with
+			// low unaligned-tail/OOD penalty and zero structural/volume/edition vetoes.
+			if (m.hit.RecallTier == RecallTierPhonetic || m.hit.RecallTier == RecallTierBiEncoder) && m.authorMatched && float64(m.feats40[35]) >= 0.75 &&
 				m.usedSlowCE && m.ceCrossDelta > 0.25 && m.ceUnalignedTail < 0.85 && m.ceOODPen < 0.85 {
 				pf := 0.78
 				if m.volFullMatch {
@@ -1615,6 +1615,7 @@ func EvaluateOfflineMatch(
 	queryFamilies := extractEditionFamiliesFromHints(query.EditionHints)
 	qStructuralFams, _ := splitEditionFamilies(queryFamilies)
 
+	homonymTieBroken := false
 	if len(qualifiedHomonyms) >= 2 {
 		top1 := qualifiedHomonyms[0]
 		top2 := qualifiedHomonyms[1]
@@ -1676,7 +1677,9 @@ func EvaluateOfflineMatch(
 			}) &&
 			top1.platCompat >= top2.platCompat
 
-		if !uniqueAuthor && !uniqueCoAuthor && !uniquePrimaryOverAlias && !uniquePublisher && !uniqueVolFull && !uniqueEdition && !nationalGap {
+		if uniqueAuthor || uniqueCoAuthor || uniquePrimaryOverAlias || uniquePublisher || uniqueVolFull || uniqueEdition || nationalGap {
+			homonymTieBroken = true
+		} else {
 			// Check whether the top-2 exact homonyms are genuinely competitive.
 			// If both are viable and lack decisive author/volume/edition/gap separation,
 			// brake to MatchDecisionAmbiguous instead of blind-binding.
@@ -1702,7 +1705,7 @@ func EvaluateOfflineMatch(
 		best = qualifiedHomonyms[0]
 	}
 	if engine != nil && engine.HasConformal() {
-		return applyMondrianConformalDecision(seriesName, query, best, metrics, qualifiedHomonyms, topCands, hasCleanExact, engine)
+		return applyMondrianConformalDecision(seriesName, query, best, metrics, qualifiedHomonyms, homonymTieBroken, topCands, hasCleanExact, engine)
 	}
 	if candidatePassesMatchThreshold(best, hasCleanExact, engine) {
 		outcome.Decision = MatchDecisionMatched

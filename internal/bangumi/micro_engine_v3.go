@@ -1,5 +1,7 @@
 package bangumi
 
+// INVARIANT(§5.10)
+
 import (
 	"encoding/binary"
 	"errors"

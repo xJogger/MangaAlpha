@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"math"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -998,6 +1000,8 @@ func TestBiEncoderDynamicIndexPopcntSpeedAndStartupNonBlocking(t *testing.T) {
 	}
 
 	// Verify background bi-encoder SQLite scan triggers zero query-plan violations.
+	// Remove the local cache file first so planIdx exercises the live SQLite scan.
+	_ = os.Remove(filepath.Join(dir, biEncoderCacheFilename))
 	restoreDriver := SetTestSQLiteDriver(testsqlplan.Register())
 	planSession := testsqlplan.NewSession(t, bangumiPlanGateConfig(dir))
 	planIdx, err := NewArchiveIndex(dir, nil)
@@ -1176,5 +1180,564 @@ func BenchmarkBiEncoderQueryTopK150k(b *testing.B) {
 		if len(hits) == 0 {
 			b.Fatal("empty hits")
 		}
+	}
+}
+
+func TestConformalV3NoThresholdBypassAndP2Filtering(t *testing.T) {
+	// 1. Even with ultra-loose conformal quantiles (matchQ=0.99), a candidate below
+	//    candidatePassesMatchThreshold (finalConf=0.65: pure author fallback, authorless
+	//    phonetic recall, or wrong-author candidate) must NEVER be promoted to matched.
+	looseSpec := defaultSyntheticV3Spec()
+	for i := range looseSpec.confMatchQ {
+		looseSpec.confMatchQ[i] = 0.99
+		looseSpec.confAmbigQ[i] = 0.99
+	}
+	looseBlob, _ := buildSyntheticMasmV3(t, looseSpec)
+	looseEng, err := LoadMicroEngine(looseBlob)
+	if err != nil {
+		t.Fatalf("LoadMicroEngine(loose): %v", err)
+	}
+
+	baseCand := SubjectCandidate{
+		ID:       91001,
+		Platform: PlatformComic,
+		IsSeries: true,
+		Name:     "星穹物语",
+		NameCN:   "星穹物语",
+		Authors:  []database.Author{{Name: "虚构作者甲", Role: "writer"}},
+	}
+	query := ParseSeriesName("[虚构作者甲] 星穹物语")
+
+	for _, tc := range []struct {
+		name string
+		best headBCandidateMetrics
+	}{
+		{
+			name: "author_fallback_065",
+			best: headBCandidateMetrics{
+				hit:           SearchHit{Candidate: baseCand, RecallTier: RecallTierAuthor},
+				finalConf:     0.65,
+				probB:         0.60,
+				authorMatched: true,
+			},
+		},
+		{
+			name: "authorless_phonetic_065",
+			best: headBCandidateMetrics{
+				hit:       SearchHit{Candidate: baseCand, RecallTier: RecallTierPhonetic},
+				finalConf: 0.65,
+				probB:     0.60,
+			},
+		},
+		{
+			name: "wrong_author_065",
+			best: headBCandidateMetrics{
+				hit:            SearchHit{Candidate: baseCand, RecallTier: RecallTierExact},
+				finalConf:      0.65,
+				probB:          0.60,
+				isExact:        true,
+				matchedQKLen:   4,
+				authorMismatch: true,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := applyMondrianConformalDecision(
+				query.Raw, query, tc.best, []headBCandidateMetrics{tc.best}, nil, false,
+				[]SubjectCandidate{tc.best.hit.Candidate}, false, looseEng,
+			)
+			if out.Decision == MatchDecisionMatched {
+				t.Fatalf("%s: conformal gate bypassed < 0.72 floor and returned matched (conf=%.3f)", tc.name, out.BestConfidence)
+			}
+		})
+	}
+
+	// 2. Main exact hit (edCompat >= 0) next to a high-score unrequested structural
+	//    re-edition (edCompat < 0) must ignore the re-edition when computing p2 so
+	//    it is not falsely demoted to ambiguous.
+	tightSpec := defaultSyntheticV3Spec()
+	tightSpec.confBeta = 2.0
+	for i := range tightSpec.confMatchQ {
+		tightSpec.confMatchQ[i] = 0.18 // p1=0.88, p2=0 -> s=0.12 <= 0.18 (matched); if p2=0.84 -> s=0.12+2*0.11=0.34 -> ambiguous
+		tightSpec.confAmbigQ[i] = 0.45
+	}
+	tightBlob, _ := buildSyntheticMasmV3(t, tightSpec)
+	tightEng, err := LoadMicroEngine(tightBlob)
+	if err != nil {
+		t.Fatalf("LoadMicroEngine(tight): %v", err)
+	}
+
+	mainHit := headBCandidateMetrics{
+		hit:           SearchHit{Candidate: baseCand, RecallTier: RecallTierExact},
+		finalConf:     0.88,
+		probB:         0.86,
+		isExact:       true,
+		edCompat:      0.0,
+		authorMatched: true,
+		matchedQKLen:  4,
+	}
+	reEditionCand := baseCand
+	reEditionCand.ID = 91002
+	reEditionCand.Name = "星穹物语 完全版"
+	reEditionCand.NameCN = "星穹物语 完全版"
+	reEditionHit := headBCandidateMetrics{
+		hit:           SearchHit{Candidate: reEditionCand, RecallTier: RecallTierExact},
+		finalConf:     0.84,
+		probB:         0.82,
+		isExact:       true,
+		edCompat:      -0.45,
+		authorMatched: true,
+		matchedQKLen:  4,
+	}
+	outEdition := applyMondrianConformalDecision(
+		query.Raw, query, mainHit,
+		[]headBCandidateMetrics{mainHit, reEditionHit},
+		[]headBCandidateMetrics{mainHit, reEditionHit},
+		false, []SubjectCandidate{baseCand, reEditionCand}, true, tightEng,
+	)
+	if outEdition.Decision != MatchDecisionMatched {
+		t.Fatalf("unrequested re-edition (edCompat<0) polluted p2 and demoted main hit to %s", outEdition.Decision)
+	}
+
+	// 3. Hard-vetoed competitor must not pollute p2.
+	vetoedCand := baseCand
+	vetoedCand.ID = 91003
+	vetoedHit := headBCandidateMetrics{
+		hit:               SearchHit{Candidate: vetoedCand, RecallTier: RecallTierExact},
+		finalConf:         0.86,
+		probB:             0.85,
+		isExact:           true,
+		sequelGenConflict: true,
+	}
+	outVeto := applyMondrianConformalDecision(
+		query.Raw, query, mainHit,
+		[]headBCandidateMetrics{mainHit, vetoedHit},
+		[]headBCandidateMetrics{mainHit},
+		false, []SubjectCandidate{baseCand, vetoedCand}, true, tightEng,
+	)
+	if outVeto.Decision != MatchDecisionMatched {
+		t.Fatalf("hard-vetoed competitor polluted p2 and demoted main hit to %s", outVeto.Decision)
+	}
+
+	// 4. 2A tie-broken homonym winner (homonymTieBroken=true) must not let the
+	//    defeated homonym competitor pollute p2 into a false ambiguous decision.
+	defeatedCand := baseCand
+	defeatedCand.ID = 91004
+	defeatedCand.Authors = []database.Author{{Name: "虚构作者乙", Role: "writer"}}
+	defeatedHit := headBCandidateMetrics{
+		hit:       SearchHit{Candidate: defeatedCand, RecallTier: RecallTierExact},
+		finalConf: 0.84,
+		probB:     0.82,
+		isExact:   true,
+	}
+	out2AWin := applyMondrianConformalDecision(
+		query.Raw, query, mainHit,
+		[]headBCandidateMetrics{mainHit, defeatedHit},
+		[]headBCandidateMetrics{mainHit, defeatedHit},
+		true, []SubjectCandidate{baseCand, defeatedCand}, true, tightEng,
+	)
+	if out2AWin.Decision != MatchDecisionMatched {
+		t.Fatalf("defeated 2A homonym polluted p2 and demoted winner to %s", out2AWin.Decision)
+	}
+
+	// Control: when NOT 2A tie-broken (e.g. two non-exact competitors), genuine close
+	// runner-up MUST still contribute to p2 and brake to ambiguous.
+	fuzzyA := mainHit
+	fuzzyA.isExact = false
+	fuzzyA.hit.RecallTier = RecallTierFTS
+	fuzzyB := defeatedHit
+	fuzzyB.isExact = false
+	fuzzyB.hit.RecallTier = RecallTierFTS
+	outFuzzyTie := applyMondrianConformalDecision(
+		query.Raw, query, fuzzyA,
+		[]headBCandidateMetrics{fuzzyA, fuzzyB},
+		nil, false, []SubjectCandidate{baseCand, defeatedCand}, false, tightEng,
+	)
+	if outFuzzyTie.Decision != MatchDecisionAmbiguous {
+		t.Fatalf("genuine close non-exact competitor should brake to ambiguous via p2, got %s", outFuzzyTie.Decision)
+	}
+}
+
+func TestBiEncoderDiskCacheLifecycleAndWaitDecoupling(t *testing.T) {
+	ctx := context.Background()
+	spec1 := defaultSyntheticV3Spec()
+	blob1, _ := buildSyntheticMasmV3(t, spec1)
+	eng1, err := LoadMicroEngine(blob1)
+	if err != nil {
+		t.Fatalf("LoadMicroEngine(v3 #1): %v", err)
+	}
+	restoreEng := SetDefaultMicroEngineForTest(eng1)
+	defer restoreEng()
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "bangumi-archive.db")
+	cachePath := filepath.Join(dir, biEncoderCacheFilename)
+	seedV3BiEncoderTestArchive(t, dbPath, 60)
+
+	// Add an alias on subject #80001 to verify both background and sync builders extract aliases_json identically.
+	editDB, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := editDB.ExecContext(ctx, `UPDATE bgm_subjects SET aliases_json=? WHERE id=80001`,
+		`[{"title":"星穹别称阿尔法","language":"zh"}]`); err != nil {
+		_ = editDB.Close()
+		t.Fatal(err)
+	}
+	_ = editDB.Close()
+
+	if err := BuildFTSCompanionStandalone(ctx, dbPath, filepath.Join(dir, ftsCompanionFilename)); err != nil {
+		t.Fatalf("BuildFTSCompanionStandalone: %v", err)
+	}
+
+	// 1. First open builds dynamically and persists bangumi-archive.bienc.bin atomically.
+	idx1, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatalf("NewArchiveIndex #1: %v", err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := idx1.WaitBiEncoderReady(waitCtx); err != nil {
+		_ = idx1.Close()
+		t.Fatalf("WaitBiEncoderReady #1: %v", err)
+	}
+	fi, err := os.Stat(cachePath)
+	if err != nil {
+		_ = idx1.Close()
+		t.Fatalf("expected derived cache %s to exist: %v", cachePath, err)
+	}
+	if fi.Size() < biEncoderCacheHeaderSize+4 {
+		_ = idx1.Close()
+		t.Fatalf("derived cache size too small: %d", fi.Size())
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		_ = idx1.Close()
+		t.Fatalf("derived cache perm = %o, want 0600", fi.Mode().Perm())
+	}
+	if leftovers, _ := filepath.Glob(cachePath + ".tmp.*"); len(leftovers) != 0 {
+		_ = idx1.Close()
+		t.Fatalf("unexpected stale temp files: %v", leftovers)
+	}
+
+	idx1.biEncMu.RLock()
+	built1 := *idx1.biEnc
+	idx1.biEncMu.RUnlock()
+
+	// Verify buildBiEncoderIndexSync matches background build 100% (including aliases_json).
+	roDB, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, "mode=ro&_pragma=query_only(1)"))
+	if err != nil {
+		_ = idx1.Close()
+		t.Fatal(err)
+	}
+	syncBuilt, err := buildBiEncoderIndexSync(ctx, roDB, eng1, built1.dbFingerprint)
+	_ = roDB.Close()
+	if err != nil {
+		_ = idx1.Close()
+		t.Fatalf("buildBiEncoderIndexSync: %v", err)
+	}
+	if !slices.Equal(syncBuilt.subjectIDs, built1.subjectIDs) || !slices.Equal(syncBuilt.sigs, built1.sigs) || !slices.Equal(syncBuilt.vecs, built1.vecs) {
+		_ = idx1.Close()
+		t.Fatalf("buildBiEncoderIndexSync diverged from background build: sync=%d bg=%d", len(syncBuilt.sigs), len(built1.sigs))
+	}
+	// Verify the alias on #80001 actually produced a 3rd entry for #80001.
+	cnt80001 := 0
+	for _, sid := range built1.subjectIDs {
+		if sid == 80001 {
+			cnt80001++
+		}
+	}
+	if cnt80001 != 3 {
+		_ = idx1.Close()
+		t.Fatalf("expected 3 bi-encoder vectors for #80001 (nameCN + name + alias), got %d", cnt80001)
+	}
+	if err := idx1.Close(); err != nil {
+		t.Fatalf("idx1.Close: %v", err)
+	}
+
+	// 2. Warm reopen loads directly from bangumi-archive.bienc.bin (< 20ms) with identical contents.
+	startWarm := time.Now()
+	idx2, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatalf("NewArchiveIndex #2: %v", err)
+	}
+	if err := idx2.WaitBiEncoderReady(waitCtx); err != nil {
+		_ = idx2.Close()
+		t.Fatalf("WaitBiEncoderReady #2: %v", err)
+	}
+	warmDur := time.Since(startWarm)
+	idx2.biEncMu.RLock()
+	built2 := *idx2.biEnc
+	idx2.biEncMu.RUnlock()
+	if !slices.Equal(built2.subjectIDs, built1.subjectIDs) || !slices.Equal(built2.sigs, built1.sigs) || !slices.Equal(built2.vecs, built1.vecs) {
+		_ = idx2.Close()
+		t.Fatal("cache-loaded biEncoderIndex differs from freshly built index")
+	}
+	if !v3RaceEnabled && warmDur >= 20*time.Millisecond {
+		t.Logf("warm cache reload duration=%v (note: includes SQLite snapshot open)", warmDur)
+	}
+	// Direct cache file load micro-check must be strictly < 20ms.
+	tLoad := time.Now()
+	directLoaded, err := loadBiEncoderCacheFile(ctx, cachePath, eng1.CRC32(), built1.dbFingerprint)
+	directDur := time.Since(tLoad)
+	if err != nil || !slices.Equal(directLoaded.sigs, built1.sigs) {
+		_ = idx2.Close()
+		t.Fatalf("loadBiEncoderCacheFile direct failed: err=%v", err)
+	}
+	loadBudget := 20 * time.Millisecond
+	if v3RaceEnabled {
+		loadBudget = 100 * time.Millisecond
+	}
+	if directDur >= loadBudget {
+		_ = idx2.Close()
+		t.Fatalf("loadBiEncoderCacheFile too slow: %v >= %v", directDur, loadBudget)
+	}
+	if err := idx2.Close(); err != nil {
+		t.Fatalf("idx2.Close: %v", err)
+	}
+
+	// 3. Corrupted cache (flipped CRC32 byte) falls back to live rebuild and repairs cache on disk.
+	rawCache, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupted := append([]byte(nil), rawCache...)
+	corrupted[len(corrupted)-1] ^= 0xFF
+	if err := os.WriteFile(cachePath, corrupted, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadBiEncoderCacheFile(ctx, cachePath, eng1.CRC32(), built1.dbFingerprint); err == nil {
+		t.Fatal("expected corrupted CRC32 cache to fail verification")
+	}
+	idx3, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatalf("NewArchiveIndex #3: %v", err)
+	}
+	if err := idx3.WaitBiEncoderReady(waitCtx); err != nil {
+		_ = idx3.Close()
+		t.Fatalf("WaitBiEncoderReady #3: %v", err)
+	}
+	if !idx3.BiEncoderReady() {
+		_ = idx3.Close()
+		t.Fatal("expected fallback rebuild after corrupted cache")
+	}
+	if err := idx3.Close(); err != nil {
+		t.Fatalf("idx3.Close: %v", err)
+	}
+	if _, err := loadBiEncoderCacheFile(ctx, cachePath, eng1.CRC32(), built1.dbFingerprint); err != nil {
+		t.Fatalf("expected repaired cache to verify cleanly after rebuild: %v", err)
+	}
+
+	// 4. Model CRC32 change invalidates old cache and rebuilds with new model CRC.
+	spec2 := defaultSyntheticV3Spec()
+	spec2.seed = 20261299
+	blob2, _ := buildSyntheticMasmV3(t, spec2)
+	eng2, err := LoadMicroEngine(blob2)
+	if err != nil {
+		t.Fatalf("LoadMicroEngine(v3 #2): %v", err)
+	}
+	if eng2.CRC32() == eng1.CRC32() {
+		t.Fatal("expected distinct CRC32 for distinct model seed")
+	}
+	restoreEng2 := SetDefaultMicroEngineForTest(eng2)
+	defer restoreEng2()
+
+	idx4, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatalf("NewArchiveIndex #4: %v", err)
+	}
+	if err := idx4.WaitBiEncoderReady(waitCtx); err != nil {
+		_ = idx4.Close()
+		t.Fatalf("WaitBiEncoderReady #4: %v", err)
+	}
+	idx4.biEncMu.RLock()
+	gotCRC4 := idx4.biEnc.modelCRC32
+	gotFP4 := idx4.biEnc.dbFingerprint
+	idx4.biEncMu.RUnlock()
+	if gotCRC4 != eng2.CRC32() {
+		_ = idx4.Close()
+		t.Fatalf("rebuilt biEncoder modelCRC32 = 0x%08x, want 0x%08x", gotCRC4, eng2.CRC32())
+	}
+	if _, err := loadBiEncoderCacheFile(ctx, cachePath, eng2.CRC32(), gotFP4); err != nil {
+		_ = idx4.Close()
+		t.Fatalf("expected cache overwritten with new model CRC: %v", err)
+	}
+
+	// 5. WaitStartupUpgrade, WaitFTSReady, and BuildFTSCompanionSync must NEVER block on biEncDoneCh,
+	//    while WaitBiEncoderReady and WaitForBackgroundTasks DO wait on biEncDoneCh.
+	openBiCh := make(chan struct{})
+	idx4.mu.Lock()
+	origBiCh := idx4.biEncDoneCh
+	idx4.upgradeDoneCh = nil
+	idx4.ftsDoneCh = nil
+	idx4.biEncDoneCh = openBiCh
+	idx4.mu.Unlock()
+
+	shortCtx, shortCancel := context.WithTimeout(ctx, 60*time.Millisecond)
+	defer shortCancel()
+	if err := idx4.WaitStartupUpgrade(shortCtx); err != nil {
+		_ = idx4.Close()
+		t.Fatalf("WaitStartupUpgrade blocked on open biEncDoneCh: %v", err)
+	}
+	if err := idx4.WaitFTSReady(shortCtx); err != nil {
+		_ = idx4.Close()
+		t.Fatalf("WaitFTSReady blocked on open biEncDoneCh: %v", err)
+	}
+	if err := idx4.WaitBiEncoderReady(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		_ = idx4.Close()
+		t.Fatalf("WaitBiEncoderReady with open biEncDoneCh = %v, want DeadlineExceeded", err)
+	}
+	shortCtx2, shortCancel2 := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer shortCancel2()
+	if err := idx4.WaitForBackgroundTasks(shortCtx2); !errors.Is(err, context.DeadlineExceeded) {
+		_ = idx4.Close()
+		t.Fatalf("WaitForBackgroundTasks with open biEncDoneCh = %v, want DeadlineExceeded", err)
+	}
+	ftsSyncCtx, ftsSyncCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer ftsSyncCancel()
+	if err := idx4.BuildFTSCompanionSync(ftsSyncCtx); err != nil {
+		_ = idx4.Close()
+		t.Fatalf("BuildFTSCompanionSync blocked on open biEncDoneCh: %v", err)
+	}
+
+	idx4.mu.Lock()
+	idx4.biEncDoneCh = origBiCh
+	idx4.mu.Unlock()
+	close(openBiCh)
+
+	// 6. Concurrent/repeated syncBiEncoderAsync re-triggers safely drain old goroutine under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(k int) {
+			defer wg.Done()
+			idx4.syncBiEncoderAsync(fmt.Sprintf("retrigger-fp-%d", k))
+		}(g)
+	}
+	wg.Wait()
+	if err := idx4.WaitBiEncoderReady(waitCtx); err != nil {
+		_ = idx4.Close()
+		t.Fatalf("WaitBiEncoderReady after re-trigger: %v", err)
+	}
+	if err := idx4.Close(); err != nil {
+		t.Fatalf("idx4.Close: %v", err)
+	}
+}
+
+func TestPhoneticV3TwoPassTrieAndKokujiF1(t *testing.T) {
+	// P2-1: Entry 0 "葉月" (simplifies to "叶月") must NOT hijack native Entry 1 "叶月",
+	// while Entry 2 "藥屋" (no native "药屋" collision) still populates simplified "药屋".
+	// P2-2: Pure kokuji rune with zero Mandarin entry (e.g. '辻' + '凪') must NOT early-exit
+	// PhoneticSkeletonF1 with 0 when PHON v3 provides JP readings.
+	runeMap := map[rune]uint32{
+		'辻': packPhonV3Entry(0, 0, 0, 0, 0, PhonZ, PhonU),
+		'凪': packPhonV3Entry(0, 0, 0, 0, 0, PhonN, PhonA),
+	}
+	trie := []syntheticPhonV3TrieItem{
+		{key: "葉月", tokens: []uint8{PhonH, PhonA, PhonZ, PhonU, PhonK, PhonI}},
+		{key: "叶月", tokens: []uint8{PhonK, PhonA, PhonN, PhonA, PhonZ, PhonU, PhonK, PhonI}},
+		{key: "藥屋", tokens: []uint8{PhonK, PhonU, PhonS, PhonU, PhonR, PhonI, PhonY, PhonA}},
+		{key: "辻凪", tokens: []uint8{PhonZ, PhonU, PhonJ, PhonI, PhonN, PhonA, PhonK, PhonI}},
+	}
+	gz := buildSyntheticPhonV3GZ(t, runeMap, trie)
+	phonV3, err := loadCJKPhoneticFromBytes(gz)
+	if err != nil {
+		t.Fatalf("loadCJKPhoneticFromBytes: %v", err)
+	}
+	restore := SetDefaultCJKPhoneticForTest(phonV3)
+	defer restore()
+
+	// P2-1 assertions
+	if got := EncodePhoneticTokensJP("葉月", 64, true); !slices.Equal(got, trie[0].tokens) {
+		t.Fatalf("EncodePhoneticTokensJP(葉月) = %v, want %v", got, trie[0].tokens)
+	}
+	if got := EncodePhoneticTokensJP("叶月", 64, true); !slices.Equal(got, trie[1].tokens) {
+		t.Fatalf("EncodePhoneticTokensJP(叶月) = %v, want native %v (hijacked by 葉月->叶月)", got, trie[1].tokens)
+	}
+	if got := EncodePhoneticTokensJP("药屋", 64, true); !slices.Equal(got, trie[2].tokens) {
+		t.Fatalf("EncodePhoneticTokensJP(药屋) = %v, want simplified alias %v", got, trie[2].tokens)
+	}
+
+	// P2-2 assertions: confirm Mandarin skeleton is empty for kokuji "辻凪"
+	if mand := PhoneticSkeletonTokens("辻凪", false); len(mand) != 0 {
+		t.Fatalf("precondition failed: expected empty Mandarin skeleton for kokuji 辻凪, got %v", mand)
+	}
+	if f1 := PhoneticSkeletonF1("辻凪", "Tsujinagi"); f1 < 0.99 {
+		t.Fatalf("PhoneticSkeletonF1(辻凪, Tsujinagi) = %.4f, want >= 0.99", f1)
+	}
+	if f1 := PhoneticSkeletonF1("Tsujinagi", "辻凪"); f1 < 0.99 {
+		t.Fatalf("PhoneticSkeletonF1(Tsujinagi, 辻凪) = %.4f, want >= 0.99", f1)
+	}
+	if f1 := PhoneticSkeletonF1("辻凪", "つじなぎ"); f1 < 0.99 {
+		t.Fatalf("PhoneticSkeletonF1(辻凪, つじなぎ) = %.4f, want >= 0.99", f1)
+	}
+	if syls := PhoneticSyllableCount("辻凪"); syls < 4 {
+		t.Fatalf("PhoneticSyllableCount(辻凪) = %d, want >= 4 via PHON v3 fallback", syls)
+	}
+}
+
+func TestRecallTierBiEncoderFloorSymmetryWithPhonetic(t *testing.T) {
+	// P2-3: Verify RecallTierBiEncoder receives the exact same verified cross-script
+	// floor (0.78 / 0.82 with volFullMatch) as RecallTierPhonetic when author + phonetic
+	// F1 >= 0.75 + slow MASM-CE cross-agreement hold, and stays < 0.72 without author.
+	phonV3GZ := buildSyntheticPhonV3GZ(t, nil, []syntheticPhonV3TrieItem{
+		{key: "薬屋", tokens: []uint8{PhonK, PhonU, PhonS, PhonU, PhonR, PhonI, PhonY, PhonA}},
+	})
+	phonV3, err := loadCJKPhoneticFromBytes(phonV3GZ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restorePhon := SetDefaultCJKPhoneticForTest(phonV3)
+	defer restorePhon()
+
+	spec := defaultSyntheticV3Spec()
+	blob, _ := buildSyntheticMasmV3(t, spec)
+	eng, err := LoadMicroEngine(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make slow CE deterministically pass crossDelta > 0.25 with low tail/OOD penalties,
+	// while keeping fast Head B below threshold so the verified floor is exercised directly.
+	clear(eng.v2CE.fuseL3W)
+	eng.v2CE.fuseL3B = []float32{2.0, -4.0, -4.0}
+	clear(eng.hbL3W)
+	eng.hbL3B = []float32{-1.0, -1.0}
+
+	vols12 := 12
+	cand := SubjectCandidate{
+		ID:           92001,
+		Platform:     PlatformComic,
+		IsSeries:     true,
+		Name:         "薬屋のひとりごと",
+		NameCN:       "",
+		TotalVolumes: &vols12,
+		Authors:      []database.Author{{Name: "虚构作者丙", Role: "writer"}},
+		Confidence:   0.64,
+		Breakdown:    &ScoreBreakdown{Final: 0.64, TitleScore: 0.55, AuthorDelta: 0.14},
+	}
+
+	qWithAuthor := ParseSeriesName("[虚构作者丙] Kusuriya no Hitorigoto")
+	mPhon := computeHeadBCandidateMetrics(qWithAuthor, []SearchHit{{Candidate: cand, RecallTier: RecallTierPhonetic}}, false, SeriesVolumeProbe{NetVolumeCount: 6}, nil, eng)
+	mBi := computeHeadBCandidateMetrics(qWithAuthor, []SearchHit{{Candidate: cand, RecallTier: RecallTierBiEncoder}}, false, SeriesVolumeProbe{NetVolumeCount: 6}, nil, eng)
+	if len(mPhon) != 1 || len(mBi) != 1 {
+		t.Fatalf("unexpected metrics lengths: phon=%d bi=%d", len(mPhon), len(mBi))
+	}
+	if mBi[0].finalConf < 0.78 || math.Abs(mBi[0].finalConf-mPhon[0].finalConf) > 0.02 {
+		t.Fatalf("RecallTierBiEncoder floor mismatch vs Phonetic: bi=%.3f phon=%.3f (want >= 0.78)", mBi[0].finalConf, mPhon[0].finalConf)
+	}
+
+	// With volFullMatch (12 == 12), floor elevates to 0.82 symmetrically.
+	mBiFull := computeHeadBCandidateMetrics(qWithAuthor, []SearchHit{{Candidate: cand, RecallTier: RecallTierBiEncoder}}, false, SeriesVolumeProbe{NetVolumeCount: 12}, nil, eng)
+	if mBiFull[0].finalConf < 0.82 {
+		t.Fatalf("RecallTierBiEncoder + volFullMatch finalConf = %.3f, want >= 0.82", mBiFull[0].finalConf)
+	}
+
+	// Without author corroboration, RecallTierBiEncoder must NOT get the floor.
+	qNoAuthor := ParseSeriesName("Kusuriya no Hitorigoto")
+	candNoAuth := cand
+	candNoAuth.Confidence = 0.58
+	candNoAuth.Breakdown = &ScoreBreakdown{Final: 0.58, TitleScore: 0.52}
+	mBiNoAuth := computeHeadBCandidateMetrics(qNoAuthor, []SearchHit{{Candidate: candNoAuth, RecallTier: RecallTierBiEncoder}}, false, SeriesVolumeProbe{NetVolumeCount: 6}, nil, eng)
+	if mBiNoAuth[0].finalConf >= AutoMatchMinConfidence {
+		t.Fatalf("uncorroborated RecallTierBiEncoder exceeded AutoMatchMinConfidence: %.3f", mBiNoAuth[0].finalConf)
 	}
 }

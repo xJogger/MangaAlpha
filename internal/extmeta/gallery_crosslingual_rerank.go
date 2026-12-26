@@ -683,12 +683,16 @@ func hasCrossScriptPair(sa, sb authorScript) bool {
 	return sa != scriptUnknown && sb != scriptUnknown && ((sa&sb) == 0 || ((sa^sb)&(scriptKana|scriptLatin)) != 0)
 }
 
+type phonVariantBag struct {
+	tokLen int
+	cnt    map[string]int
+}
+
 type precomputedPhon struct {
-	script  authorScript
-	mandLen int
-	mandCnt map[string]int
-	cantLen int
-	cantCnt map[string]int
+	script   authorScript
+	maxLen   int
+	numVars  int
+	variants [4]phonVariantBag
 }
 
 func precomputePhonSurface(raw string) (precomputedPhon, bool) {
@@ -696,16 +700,38 @@ func precomputePhonSurface(raw string) (precomputedPhon, bool) {
 	if sc == scriptUnknown {
 		return precomputedPhon{}, false
 	}
-	mand := bangumi.PhoneticSkeletonTokens(raw, false)
-	if len(mand) < 2 {
+	var (
+		out   precomputedPhon
+		seen  [4][]string
+		nSeen int
+	)
+	out.script = sc
+	addVariant := func(toks []string) {
+		if len(toks) < 2 || nSeen >= len(out.variants) {
+			return
+		}
+		for i := 0; i < nSeen; i++ {
+			if slices.Equal(seen[i], toks) {
+				return
+			}
+		}
+		seen[nSeen] = toks
+		out.variants[nSeen] = phonVariantBag{tokLen: len(toks), cnt: countTokenBag(toks)}
+		if len(toks) > out.maxLen {
+			out.maxLen = len(toks)
+		}
+		nSeen++
+	}
+	addVariant(bangumi.PhoneticSkeletonTokens(raw, false))
+	if (sc & scriptHan) != 0 {
+		addVariant(bangumi.PhoneticSkeletonTokens(raw, true))
+		addVariant(bangumi.PhoneticSkeletonTokensJP(raw, false))
+		addVariant(bangumi.PhoneticSkeletonTokensJP(raw, true))
+	}
+	if nSeen == 0 {
 		return precomputedPhon{}, false
 	}
-	out := precomputedPhon{script: sc, mandLen: len(mand), mandCnt: countTokenBag(mand)}
-	if (sc & scriptHan) != 0 {
-		if cant := bangumi.PhoneticSkeletonTokens(raw, true); len(cant) > 0 && !slices.Equal(mand, cant) {
-			out.cantLen, out.cantCnt = len(cant), countTokenBag(cant)
-		}
-	}
+	out.numVars = nSeen
 	return out, true
 }
 
@@ -736,21 +762,24 @@ func multisetBagF1(a map[string]int, lenA int, b map[string]int, lenB int) float
 	return float64(2*inter) / float64(lenA+lenB)
 }
 
-func precomputedPhonF1(a, b precomputedPhon) float64 {
-	best := multisetBagF1(a.mandCnt, a.mandLen, b.mandCnt, b.mandLen)
-	if best >= 0.999 {
-		return best
-	}
-	if a.cantLen > 0 {
-		best = max(best, multisetBagF1(a.cantCnt, a.cantLen, b.mandCnt, b.mandLen))
-	}
-	if b.cantLen > 0 {
-		best = max(best, multisetBagF1(a.mandCnt, a.mandLen, b.cantCnt, b.cantLen))
-		if a.cantLen > 0 {
-			best = max(best, multisetBagF1(a.cantCnt, a.cantLen, b.cantCnt, b.cantLen))
+func precomputedPhonF1WithMinSyls(a, b precomputedPhon) (bestF1 float64, bestMinSyls int) {
+	for i := 0; i < a.numVars; i++ {
+		va := a.variants[i]
+		for j := 0; j < b.numVars; j++ {
+			vb := b.variants[j]
+			f1 := multisetBagF1(va.cnt, va.tokLen, vb.cnt, vb.tokLen)
+			ms := min(va.tokLen, vb.tokLen)
+			if f1 > bestF1 || (f1 == bestF1 && ms > bestMinSyls) {
+				bestF1, bestMinSyls = f1, ms
+			}
 		}
 	}
-	return best
+	return bestF1, bestMinSyls
+}
+
+func precomputedPhonF1(a, b precomputedPhon) float64 {
+	f1, _ := precomputedPhonF1WithMinSyls(a, b)
+	return f1
 }
 
 func computeCrossScriptPhoneticTitleF1(qCores []precomputedPhon, candCores []string) (bestF1 float64, bestMinSyls int) {
@@ -774,8 +803,7 @@ func computeCrossScriptPhoneticTitleF1(qCores []precomputedPhon, candCores []str
 			if !hasCrossScriptPair(qCores[i].script, cp.script) {
 				continue
 			}
-			f1 := precomputedPhonF1(qCores[i], cp)
-			ms := min(qCores[i].mandLen, cp.mandLen)
+			f1, ms := precomputedPhonF1WithMinSyls(qCores[i], cp)
 			if f1 > bestF1 || (f1 == bestF1 && ms > bestMinSyls) {
 				bestF1, bestMinSyls = f1, ms
 			}
@@ -918,7 +946,7 @@ func applyGalleryCrossLingualRerank(
 	}
 	qParenPhons := make([]precomputedPhon, 0, len(plan.parenContextRaw))
 	for _, pc := range plan.parenContextRaw {
-		if pp, ok := precomputePhonSurface(pc); ok && pp.mandLen >= 3 {
+		if pp, ok := precomputePhonSurface(pc); ok && pp.maxLen >= 3 {
 			qParenPhons = append(qParenPhons, pp)
 		}
 	}
@@ -1252,12 +1280,12 @@ func evaluateGalleryParodyAlignment(
 		if len(qParenPhons) > 0 {
 			cpPhon, cached := parodyPhonCache[cp]
 			if !cached {
-				if p, ok := precomputePhonSurface(cp); ok && p.mandLen >= 3 {
+				if p, ok := precomputePhonSurface(cp); ok && p.maxLen >= 3 {
 					cpPhon = p
 				}
 				parodyPhonCache[cp] = cpPhon
 			}
-			if cpPhon.mandLen >= 3 {
+			if cpPhon.maxLen >= 3 {
 				for i := range qParenPhons {
 					if hasCrossScriptPair(qParenPhons[i].script, cpPhon.script) && precomputedPhonF1(qParenPhons[i], cpPhon) >= 0.85 {
 						return true, false

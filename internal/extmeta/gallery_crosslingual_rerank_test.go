@@ -3,8 +3,11 @@ package extmeta
 import (
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/jpeg"
 	"net/http"
@@ -1437,4 +1440,127 @@ func TestSelectOpenMetaMatchDecoupledAndFallbackCoverUsesTagDict(t *testing.T) {
 			t.Fatalf("expected ErrUnavailable when TagDictionary is disabled, got %v", err)
 		}
 	})
+}
+
+func buildTestPhonV3PayloadForExtmeta(t *testing.T, trie []struct {
+	key    string
+	tokens []uint8
+}) []byte {
+	t.Helper()
+	const (
+		phonBaseRune  = 0x4E00
+		phonRuneCount = 0x9FFF - 0x4E00 + 1
+	)
+	var raw bytes.Buffer
+	raw.WriteString("PHON")
+	_ = binary.Write(&raw, binary.LittleEndian, uint32(3))
+	_ = binary.Write(&raw, binary.LittleEndian, uint32(phonBaseRune))
+	_ = binary.Write(&raw, binary.LittleEndian, uint32(phonRuneCount))
+	_ = binary.Write(&raw, binary.LittleEndian, uint32(len(trie)))
+	zeroTbl := make([]byte, phonRuneCount*4)
+	raw.Write(zeroTbl)
+	for _, item := range trie {
+		kb := []byte(item.key)
+		raw.WriteByte(byte(len(kb)))
+		raw.Write(kb)
+		raw.WriteByte(byte(len(item.tokens)))
+		raw.Write(item.tokens)
+	}
+	_ = binary.Write(&raw, binary.LittleEndian, crc32.ChecksumIEEE(raw.Bytes()))
+
+	var gz bytes.Buffer
+	gw := gzip.NewWriter(&gz)
+	if _, err := gw.Write(raw.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return gz.Bytes()
+}
+
+func TestExtmetaPhonV3JapaneseReadings(t *testing.T) {
+	// P2-4: Verify extmeta sibling phonetic helpers (phoneticAuthorMatches and
+	// precomputePhonSurface / computeCrossScriptPhoneticTitleF1) integrate PHON v3
+	// Japanese readings for gallery_v1 artists ([星野] <-> artist:hoshino) and titles.
+	gz := buildTestPhonV3PayloadForExtmeta(t, []struct {
+		key    string
+		tokens []uint8
+	}{
+		{key: "星野", tokens: []uint8{bangumi.PhonH, bangumi.PhonO, bangumi.PhonS, bangumi.PhonI, bangumi.PhonN, bangumi.PhonO}},
+		{key: "黒田", tokens: []uint8{bangumi.PhonK, bangumi.PhonU, bangumi.PhonR, bangumi.PhonO, bangumi.PhonT, bangumi.PhonA}},
+		{key: "薬屋", tokens: []uint8{bangumi.PhonK, bangumi.PhonU, bangumi.PhonS, bangumi.PhonU, bangumi.PhonR, bangumi.PhonI, bangumi.PhonY, bangumi.PhonA}},
+	})
+	restore, err := bangumi.SetDefaultCJKPhoneticBytesForTest(gz)
+	if err != nil {
+		t.Fatalf("SetDefaultCJKPhoneticBytesForTest: %v", err)
+	}
+	defer restore()
+
+	// 1. phoneticAuthorMatches matches Japanese Kanji author <-> Romaji artist tag.
+	if !phoneticAuthorMatches("星野", "hoshino") {
+		t.Fatal("expected phoneticAuthorMatches(\"星野\", \"hoshino\") == true under PHON v3")
+	}
+	if !phoneticAuthorMatches("星野", "Hoshino") {
+		t.Fatal("expected phoneticAuthorMatches(\"星野\", \"Hoshino\") == true under PHON v3")
+	}
+	if phoneticAuthorMatches("星野", "kuroda") {
+		t.Fatal("expected phoneticAuthorMatches(\"星野\", \"kuroda\") == false")
+	}
+
+	// 2. precomputePhonSurface + computeCrossScriptPhoneticTitleF1 aligns JP Kanji+Kana <-> Romaji.
+	qPhon, ok := precomputePhonSurface("Kusuriya no Hitorigoto")
+	if !ok {
+		t.Fatal("precomputePhonSurface(Kusuriya no Hitorigoto) returned ok=false")
+	}
+	f1, minSyls := computeCrossScriptPhoneticTitleF1([]precomputedPhon{qPhon}, []string{"薬屋のひとりごと"})
+	if f1 < 0.75 || minSyls < 4 {
+		t.Fatalf("computeCrossScriptPhoneticTitleF1(Kusuriya no Hitorigoto, 薬屋のひとりごと) = (%.4f, %d), want (>=0.75, >=4)", f1, minSyls)
+	}
+
+	// 3. End-to-end gallery_v1 scrape matches [星野] against tag artist:hoshino and rejects [黒田].
+	ctx := t.Context()
+	store, m, root := newTestManager(t, ManagerOptions{})
+	upstream := filepath.Join(root, "phon-v3-gallery.sqlite")
+	buildCrossLingualTestGalleryDB(t, upstream, []patchFixtureGalleryRow{
+		{
+			gid:      52001,
+			title:    "[Hoshino] Starlight Sketchbook [Digital]",
+			titleJPN: "",
+			category: "Non-H",
+			tags:     []string{"artist:hoshino"},
+		},
+		{
+			gid:      52002,
+			title:    "[Circle Starlight] Moonlit Sketchbook [Digital]",
+			titleJPN: "",
+			category: "Non-H",
+			tags:     []string{"artist:hoshino", "group:circle starlight"},
+		},
+	})
+	src := addManagerSource(t, m, database.MetadataSource{
+		Kind: KindOfflineSQLite, Name: "PHON v3 Gallery", LocalPath: upstream, SchemaType: SchemaGalleryV1, TagDisplayMode: "raw",
+	})
+	syncManagerFixture(t, m, src, false, "success")
+	seedMetadataLibrary(t, store, "lib-phon-v3", true)
+	if _, err := m.SetLibrarySources(ctx, "lib-phon-v3", []string{src.ID}); err != nil {
+		t.Fatal(err)
+	}
+	seedMetadataSeries(t, store, "s-hoshino-match", "lib-phon-v3", "[星野] Starlight Sketchbook")
+	seedMetadataSeries(t, store, "s-hoshino-tag-only", "lib-phon-v3", "[星野] Moonlit Sketchbook")
+	seedMetadataSeries(t, store, "s-kuroda-reject", "lib-phon-v3", "[黒田] Starlight Sketchbook")
+
+	run := runChainFixture(t, m, "lib-phon-v3", bangumi.ScrapeModeForce, nil)
+	if run.Status != "success" || run.Matched != 2 || run.Unmatched != 1 {
+		t.Fatalf("PHON v3 gallery_v1 scrape = %+v, want matched=2 unmatched=1", run)
+	}
+	if got := readMetadata(t, store, "s-hoshino-match").ExtEntryID; got != "52001" {
+		t.Fatalf("s-hoshino-match bound %q, want 52001", got)
+	}
+	if got := readMetadata(t, store, "s-hoshino-tag-only").ExtEntryID; got != "52002" {
+		t.Fatalf("s-hoshino-tag-only bound %q, want 52002", got)
+	}
+	if got := readMetadata(t, store, "s-kuroda-reject").ExtEntryID; got != "" {
+		t.Fatalf("s-kuroda-reject unexpectedly bound %q, want empty", got)
+	}
 }

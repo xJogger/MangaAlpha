@@ -126,6 +126,8 @@ type ArchiveIndex struct {
 	ftsCancel                context.CancelFunc
 	ftsDoneCh                chan struct{}
 	ftsWg                    sync.WaitGroup
+	biEncOpMu                sync.Mutex
+	biEncWg                  sync.WaitGroup
 	biEncMu                  sync.RWMutex
 	biEnc                    *biEncoderIndex
 	biEncSig                 string
@@ -256,6 +258,7 @@ func (a *ArchiveIndex) Close() error {
 	}
 
 	a.upgradeWg.Wait()
+	a.biEncWg.Wait()
 	a.updateWg.Wait()
 	a.ftsWg.Wait()
 

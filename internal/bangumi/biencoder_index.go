@@ -1,12 +1,25 @@
 package bangumi
 
+// INVARIANT(§5.10, §5.16)
+
 import (
+	"bufio"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
 	"math"
 	"math/bits"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -18,6 +31,15 @@ const (
 	biEncoderShortlistSize = 32
 	biEncoderMaxTopK       = 8
 	biEncoderMinCosine     = 0.35
+
+	biEncoderCacheFilename   = "bangumi-archive.bienc.bin"
+	biEncoderCacheMagic      = "BENC"
+	biEncoderCacheVersion    = 1
+	biEncoderCacheHeaderSize = 18 // 4B magic + 4B ver + 4B modelCRC32 + 4B count + 2B fpLen
+	biEncoderCacheRecordSize = 8 + 8 + masmV3BiEncDim
+	biEncoderMaxCacheEntries = 2_000_000
+	biEncoderMaxFPLen        = 512
+	biEncoderGoschedStride   = 256
 )
 
 // biEncoderIndex holds dynamically generated per-subject 64-bit sign fingerprints
@@ -90,16 +112,47 @@ func (a *ArchiveIndex) clearBiEncoder() {
 	a.biEncMu.Unlock()
 }
 
-// syncBiEncoderAsync launches a non-blocking background goroutine tracked by
-// upgradeWg to compute per-subject 64-bit/64d bi-encoder fingerprints from the
-// currently mounted bangumi-archive.db when the active MicroEngine supports v3
-// bi-encoder projection.
+func (a *ArchiveIndex) biEncCachePath() string {
+	if a == nil || strings.TrimSpace(a.dbPath) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(a.dbPath), biEncoderCacheFilename)
+}
+
+// cancelAndWaitBiEncoder cancels any in-flight bi-encoder build and waits for
+// biEncWg to drain outside ftsReadMu/mu/biEncMu.
+func (a *ArchiveIndex) cancelAndWaitBiEncoder() {
+	if a == nil {
+		return
+	}
+	a.biEncOpMu.Lock()
+	defer a.biEncOpMu.Unlock()
+
+	a.mu.Lock()
+	cancel := a.biEncCancel
+	a.biEncCancel = nil
+	a.biEncGen++
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	a.biEncWg.Wait()
+}
+
+// syncBiEncoderAsync launches a single-flight background goroutine tracked by
+// biEncWg to load or dynamically compute per-subject 64-bit/64d bi-encoder
+// fingerprints for the currently mounted bangumi-archive.db. Any previous
+// in-flight build is canceled and drained via biEncWg.Wait() outside locks
+// before overwriting biEncDoneCh and spawning a replacement worker.
 func (a *ArchiveIndex) syncBiEncoderAsync(dbFingerprint string) {
 	eng := DefaultMicroEngine()
 	if a == nil || eng == nil || !eng.HasBiEncoder() {
 		return
 	}
 	modelCRC := eng.CRC32()
+
+	a.biEncOpMu.Lock()
+	defer a.biEncOpMu.Unlock()
 
 	a.mu.Lock()
 	if a.closed || !a.status.Ready || a.db == nil {
@@ -114,6 +167,27 @@ func (a *ArchiveIndex) syncBiEncoderAsync(dbFingerprint string) {
 		return
 	}
 	prevCancel := a.biEncCancel
+	a.biEncCancel = nil
+	a.biEncGen++
+	a.mu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+	a.biEncWg.Wait()
+
+	a.mu.Lock()
+	if a.closed || !a.status.Ready || a.db == nil {
+		a.mu.Unlock()
+		return
+	}
+	a.biEncMu.RLock()
+	alreadyUpToDate = a.biEnc != nil && a.biEnc.modelCRC32 == modelCRC && a.biEnc.dbFingerprint == dbFingerprint
+	a.biEncMu.RUnlock()
+	if alreadyUpToDate {
+		a.mu.Unlock()
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.biEncCancel = cancel
 	a.biEncGen++
@@ -121,14 +195,275 @@ func (a *ArchiveIndex) syncBiEncoderAsync(dbFingerprint string) {
 	startEpoch := a.archiveEpoch
 	doneCh := make(chan struct{})
 	a.biEncDoneCh = doneCh
-	a.upgradeWg.Add(1)
+	a.biEncWg.Add(1)
 	a.mu.Unlock()
 
-	if prevCancel != nil {
-		prevCancel()
+	go a.runBackgroundBiEncoderBuild(ctx, cancel, doneCh, eng, modelCRC, dbFingerprint, gen, startEpoch)
+}
+
+func extractBiEncoderSubjectTitles(
+	name, nameCN, aliasesJSON string,
+	aliasesBuf *[]database.AlternateTitle,
+	outBuf []string,
+) []string {
+	outBuf = outBuf[:0]
+	cn := strings.TrimSpace(nameCN)
+	if cn != "" {
+		outBuf = append(outBuf, cn)
+	}
+	if jp := strings.TrimSpace(name); jp != "" && jp != cn {
+		outBuf = append(outBuf, jp)
+	}
+	if len(outBuf) < 3 && aliasesJSON != "" && aliasesJSON != "[]" {
+		*aliasesBuf = (*aliasesBuf)[:0]
+		if json.Unmarshal([]byte(aliasesJSON), aliasesBuf) == nil {
+			for _, alt := range *aliasesBuf {
+				if len(outBuf) >= 3 {
+					break
+				}
+				for _, part := range SplitSafeAliases(strings.TrimSpace(alt.Title)) {
+					if len(outBuf) >= 3 {
+						break
+					}
+					if part = strings.TrimSpace(part); part != "" {
+						outBuf = appendUniqueText(outBuf, part)
+					}
+				}
+			}
+		}
+	}
+	return outBuf
+}
+
+func loadBiEncoderCacheFile(
+	ctx context.Context,
+	cachePath string,
+	expectedModelCRC uint32,
+	expectedFingerprint string,
+) (*biEncoderIndex, error) {
+	if strings.TrimSpace(cachePath) == "" {
+		return nil, errors.New("bienc cache: empty path")
+	}
+	f, err := os.Open(cachePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	maxSize := int64(biEncoderCacheHeaderSize+biEncoderMaxFPLen+4) + int64(biEncoderMaxCacheEntries)*int64(biEncoderCacheRecordSize)
+	if !fi.Mode().IsRegular() || fi.Size() < biEncoderCacheHeaderSize+4 || fi.Size() > maxSize {
+		return nil, fmt.Errorf("bienc cache: invalid file size %d", fi.Size())
 	}
 
-	go a.runBackgroundBiEncoderBuild(ctx, cancel, doneCh, eng, modelCRC, dbFingerprint, gen, startEpoch)
+	br := bufio.NewReaderSize(f, 64<<10)
+	hasher := crc32.NewIEEE()
+	tr := io.TeeReader(br, hasher)
+
+	var hdr [biEncoderCacheHeaderSize]byte
+	if _, err := io.ReadFull(tr, hdr[:]); err != nil {
+		return nil, fmt.Errorf("bienc cache: read header: %w", err)
+	}
+	if string(hdr[0:4]) != biEncoderCacheMagic {
+		return nil, errors.New("bienc cache: invalid magic")
+	}
+	ver := binary.LittleEndian.Uint32(hdr[4:8])
+	if ver != biEncoderCacheVersion {
+		return nil, fmt.Errorf("bienc cache: unsupported version %d", ver)
+	}
+	gotModelCRC := binary.LittleEndian.Uint32(hdr[8:12])
+	if gotModelCRC != expectedModelCRC {
+		return nil, fmt.Errorf("bienc cache: model crc mismatch got=0x%08x want=0x%08x", gotModelCRC, expectedModelCRC)
+	}
+	count := binary.LittleEndian.Uint32(hdr[12:16])
+	if count > biEncoderMaxCacheEntries {
+		return nil, fmt.Errorf("bienc cache: entry count %d exceeds cap %d", count, biEncoderMaxCacheEntries)
+	}
+	fpLen := int(binary.LittleEndian.Uint16(hdr[16:18]))
+	if fpLen > biEncoderMaxFPLen {
+		return nil, fmt.Errorf("bienc cache: fingerprint len %d exceeds cap %d", fpLen, biEncoderMaxFPLen)
+	}
+	wantSize := int64(biEncoderCacheHeaderSize) + int64(fpLen) + int64(count)*int64(biEncoderCacheRecordSize) + 4
+	if fi.Size() != wantSize {
+		return nil, fmt.Errorf("bienc cache: size mismatch got=%d want=%d", fi.Size(), wantSize)
+	}
+
+	fpBuf := make([]byte, fpLen)
+	if fpLen > 0 {
+		if _, err := io.ReadFull(tr, fpBuf); err != nil {
+			return nil, fmt.Errorf("bienc cache: read fingerprint: %w", err)
+		}
+	}
+	if string(fpBuf) != expectedFingerprint {
+		return nil, errors.New("bienc cache: db fingerprint mismatch")
+	}
+
+	n := int(count)
+	sigs := make([]uint64, n)
+	vecs := make([][masmV3BiEncDim]int8, n)
+	subjectIDs := make([]int64, n)
+
+	const batchRecs = 512
+	recBuf := make([]byte, batchRecs*biEncoderCacheRecordSize)
+	for pos := 0; pos < n; {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		take := min(batchRecs, n-pos)
+		chunk := recBuf[:take*biEncoderCacheRecordSize]
+		if _, err := io.ReadFull(tr, chunk); err != nil {
+			return nil, fmt.Errorf("bienc cache: read records at %d: %w", pos, err)
+		}
+		for j := 0; j < take; j++ {
+			off := j * biEncoderCacheRecordSize
+			sid := int64(binary.LittleEndian.Uint64(chunk[off : off+8]))
+			if sid <= 0 {
+				return nil, fmt.Errorf("bienc cache: invalid subject_id %d at %d", sid, pos+j)
+			}
+			sig := binary.LittleEndian.Uint64(chunk[off+8 : off+16])
+			dstVec := &vecs[pos+j]
+			vecBytes := chunk[off+16 : off+16+masmV3BiEncDim]
+			for d := 0; d < masmV3BiEncDim; d++ {
+				v := int8(vecBytes[d])
+				if v == -128 {
+					return nil, fmt.Errorf("bienc cache: forbidden int8(-128) at %d[%d]", pos+j, d)
+				}
+				dstVec[d] = v
+			}
+			subjectIDs[pos+j] = sid
+			sigs[pos+j] = sig
+		}
+		pos += take
+	}
+
+	var crcBuf [4]byte
+	if _, err := io.ReadFull(br, crcBuf[:]); err != nil {
+		return nil, fmt.Errorf("bienc cache: read crc32: %w", err)
+	}
+	wantCRC := binary.LittleEndian.Uint32(crcBuf[:])
+	gotCRC := hasher.Sum32()
+	if gotCRC != wantCRC {
+		return nil, fmt.Errorf("bienc cache: crc32 mismatch got=0x%08x want=0x%08x", gotCRC, wantCRC)
+	}
+
+	return &biEncoderIndex{
+		modelCRC32:    gotModelCRC,
+		dbFingerprint: expectedFingerprint,
+		sigs:          sigs,
+		vecs:          vecs,
+		subjectIDs:    subjectIDs,
+	}, nil
+}
+
+func saveBiEncoderCacheFile(ctx context.Context, cachePath string, idx *biEncoderIndex) error {
+	if strings.TrimSpace(cachePath) == "" || idx == nil {
+		return errors.New("bienc cache: invalid save arguments")
+	}
+	n := len(idx.sigs)
+	if n != len(idx.vecs) || n != len(idx.subjectIDs) {
+		return errors.New("bienc cache: mismatched slice lengths")
+	}
+	if n > biEncoderMaxCacheEntries {
+		return fmt.Errorf("bienc cache: entry count %d exceeds cap %d", n, biEncoderMaxCacheEntries)
+	}
+	fpBytes := []byte(idx.dbFingerprint)
+	if len(fpBytes) > biEncoderMaxFPLen {
+		return fmt.Errorf("bienc cache: fingerprint len %d exceeds cap %d", len(fpBytes), biEncoderMaxFPLen)
+	}
+
+	var randBuf [6]byte
+	_, _ = rand.Read(randBuf[:])
+	tmpPath := fmt.Sprintf("%s.tmp.%d.%s", cachePath, os.Getpid(), hex.EncodeToString(randBuf[:]))
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	cleanupTmp := true
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	bw := bufio.NewWriterSize(f, 64<<10)
+	hasher := crc32.NewIEEE()
+	mw := io.MultiWriter(bw, hasher)
+
+	var hdr [biEncoderCacheHeaderSize]byte
+	copy(hdr[0:4], biEncoderCacheMagic)
+	binary.LittleEndian.PutUint32(hdr[4:8], biEncoderCacheVersion)
+	binary.LittleEndian.PutUint32(hdr[8:12], idx.modelCRC32)
+	binary.LittleEndian.PutUint32(hdr[12:16], uint32(n))
+	binary.LittleEndian.PutUint16(hdr[16:18], uint16(len(fpBytes)))
+	if _, err := mw.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(fpBytes) > 0 {
+		if _, err := mw.Write(fpBytes); err != nil {
+			return err
+		}
+	}
+
+	var rec [biEncoderCacheRecordSize]byte
+	for i := 0; i < n; i++ {
+		if i%1024 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		binary.LittleEndian.PutUint64(rec[0:8], uint64(idx.subjectIDs[i]))
+		binary.LittleEndian.PutUint64(rec[8:16], idx.sigs[i])
+		srcVec := &idx.vecs[i]
+		for d := 0; d < masmV3BiEncDim; d++ {
+			rec[16+d] = byte(srcVec[d])
+		}
+		if _, err := mw.Write(rec[:]); err != nil {
+			return err
+		}
+	}
+
+	var crcBuf [4]byte
+	binary.LittleEndian.PutUint32(crcBuf[:], hasher.Sum32())
+	if _, err := bw.Write(crcBuf[:]); err != nil {
+		return err
+	}
+	if err := bw.Flush(); err != nil {
+		return err
+	}
+	closed = true
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := os.Rename(tmpPath, cachePath); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
+}
+
+func (a *ArchiveIndex) publishBiEncoder(built *biEncoderIndex, dbFingerprint string, gen, startEpoch uint64) bool {
+	a.mu.Lock()
+	published := false
+	if !a.closed && a.archiveEpoch == startEpoch && a.biEncGen == gen {
+		a.biEncMu.Lock()
+		a.biEnc = built
+		a.biEncMu.Unlock()
+		a.biEncSig = dbFingerprint
+		published = true
+	}
+	if a.biEncGen == gen {
+		a.biEncCancel = nil
+	}
+	a.mu.Unlock()
+	return published
 }
 
 func (a *ArchiveIndex) runBackgroundBiEncoderBuild(
@@ -141,13 +476,32 @@ func (a *ArchiveIndex) runBackgroundBiEncoderBuild(
 	gen uint64,
 	startEpoch uint64,
 ) {
+	// Defer LIFO order: cancel() -> biEncWg.Done() -> close(doneCh), so observing
+	// <-doneCh guarantees biEncWg has already decremented.
 	defer close(doneCh)
-	defer a.upgradeWg.Done()
+	defer a.biEncWg.Done()
 	defer cancel()
 
 	started := time.Now()
 	if ctx.Err() != nil {
 		return
+	}
+
+	// Fast path: load locally derived bangumi-archive.bienc.bin if modelCRC32,
+	// dbFingerprint, and IEEE CRC32 all match (< 20ms, zero re-encoding).
+	cachePath := a.biEncCachePath()
+	if cachePath != "" {
+		if cached, err := loadBiEncoderCacheFile(ctx, cachePath, modelCRC, dbFingerprint); err == nil {
+			if a.publishBiEncoder(cached, dbFingerprint, gen, startEpoch) && a.logger != nil {
+				a.logger.Info("Bangumi dynamic bi-encoder index loaded from local cache",
+					"entries", len(cached.sigs),
+					"duration_ms", time.Since(started).Milliseconds())
+			}
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
 	}
 
 	// Preload child tankobons under a short read-fenced query so single volumes
@@ -236,34 +590,15 @@ func (a *ArchiveIndex) runBackgroundBiEncoderBuild(
 		}
 
 		for idx, item := range batch {
-			if idx%128 == 0 && ctx.Err() != nil {
-				return
-			}
-			titlesBuf = titlesBuf[:0]
-			if cn := strings.TrimSpace(item.nameCN); cn != "" {
-				titlesBuf = append(titlesBuf, cn)
-			}
-			if jp := strings.TrimSpace(item.name); jp != "" && jp != strings.TrimSpace(item.nameCN) {
-				titlesBuf = append(titlesBuf, jp)
-			}
-			if len(titlesBuf) < 3 && item.aliasesJSON != "" && item.aliasesJSON != "[]" {
-				aliases = aliases[:0]
-				if json.Unmarshal([]byte(item.aliasesJSON), &aliases) == nil {
-					for _, alt := range aliases {
-						if len(titlesBuf) >= 3 {
-							break
-						}
-						for _, part := range SplitSafeAliases(strings.TrimSpace(alt.Title)) {
-							if len(titlesBuf) >= 3 {
-								break
-							}
-							if part = strings.TrimSpace(part); part != "" {
-								titlesBuf = appendUniqueText(titlesBuf, part)
-							}
-						}
-					}
+			if idx%biEncoderGoschedStride == 0 {
+				if ctx.Err() != nil {
+					return
+				}
+				if idx > 0 {
+					runtime.Gosched()
 				}
 			}
+			titlesBuf = extractBiEncoderSubjectTitles(item.name, item.nameCN, item.aliasesJSON, &aliases, titlesBuf)
 			if len(titlesBuf) == 0 {
 				continue
 			}
@@ -277,6 +612,7 @@ func (a *ArchiveIndex) runBackgroundBiEncoderBuild(
 				subjectIDs = append(subjectIDs, item.id)
 			}
 		}
+		runtime.Gosched()
 	}
 
 	if ctx.Err() != nil {
@@ -291,21 +627,18 @@ func (a *ArchiveIndex) runBackgroundBiEncoderBuild(
 		subjectIDs:    subjectIDs,
 	}
 
-	a.mu.Lock()
-	published := false
-	if !a.closed && a.archiveEpoch == startEpoch && a.biEncGen == gen {
-		a.biEncMu.Lock()
-		a.biEnc = built
-		a.biEncMu.Unlock()
-		a.biEncSig = dbFingerprint
-		published = true
+	published := a.publishBiEncoder(built, dbFingerprint, gen, startEpoch)
+	if !published {
+		return
 	}
-	if a.biEncGen == gen {
-		a.biEncCancel = nil
-	}
-	a.mu.Unlock()
 
-	if published && a.logger != nil {
+	if cachePath != "" && ctx.Err() == nil {
+		if err := saveBiEncoderCacheFile(ctx, cachePath, built); err != nil && ctx.Err() == nil && a.logger != nil {
+			a.logger.Warn("save Bangumi bi-encoder local cache failed", "error", err)
+		}
+	}
+
+	if a.logger != nil {
 		a.logger.Info("Bangumi dynamic bi-encoder index mounted",
 			"entries", len(sigs),
 			"duration_ms", time.Since(started).Milliseconds())
@@ -447,7 +780,8 @@ func (idx *biEncoderIndex) queryTopK(qSig uint64, qVec [masmV3BiEncDim]int8, top
 }
 
 // buildBiEncoderIndexSync is a helper for deterministic tests and offline benchmarks
-// that builds a biEncoderIndex from an open read-only SQLite handle.
+// that builds a biEncoderIndex from an open read-only SQLite handle, matching
+// runBackgroundBiEncoderBuild's title & alias extraction identically.
 func buildBiEncoderIndexSync(ctx context.Context, db *sql.DB, eng *MicroEngine, dbFingerprint string) (*biEncoderIndex, error) {
 	if db == nil || eng == nil || !eng.HasBiEncoder() {
 		return nil, nil
@@ -456,13 +790,15 @@ func buildBiEncoderIndexSync(ctx context.Context, db *sql.DB, eng *MicroEngine, 
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT id, coalesce(is_series, 0), name, name_cn FROM bgm_subjects ORDER BY id ASC`)
+	rows, err := db.QueryContext(ctx, `SELECT id, coalesce(is_series, 0), name, name_cn, aliases_json FROM bgm_subjects ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
 	var (
+		aliases    []database.AlternateTitle
+		titlesBuf  = make([]string, 0, 3)
 		sigs       []uint64
 		vecs       [][masmV3BiEncDim]int8
 		subjectIDs []int64
@@ -470,8 +806,8 @@ func buildBiEncoderIndexSync(ctx context.Context, db *sql.DB, eng *MicroEngine, 
 	for rows.Next() {
 		var id int64
 		var isSeries int
-		var name, nameCN string
-		if err := rows.Scan(&id, &isSeries, &name, &nameCN); err != nil {
+		var name, nameCN, aliasesJSON string
+		if err := rows.Scan(&id, &isSeries, &name, &nameCN, &aliasesJSON); err != nil {
 			return nil, err
 		}
 		if isSeries == 0 {
@@ -479,14 +815,11 @@ func buildBiEncoderIndexSync(ctx context.Context, db *sql.DB, eng *MicroEngine, 
 				continue
 			}
 		}
-		var titles []string
-		if cn := strings.TrimSpace(nameCN); cn != "" {
-			titles = append(titles, cn)
+		titlesBuf = extractBiEncoderSubjectTitles(name, nameCN, aliasesJSON, &aliases, titlesBuf)
+		if len(titlesBuf) == 0 {
+			continue
 		}
-		if jp := strings.TrimSpace(name); jp != "" && jp != strings.TrimSpace(nameCN) {
-			titles = append(titles, jp)
-		}
-		if encoded, ok := eng.EncodeBiEncoderMultiTitle(titles); ok {
+		if encoded, ok := eng.EncodeBiEncoderMultiTitle(titlesBuf); ok {
 			for _, sig := range encoded {
 				sigs = append(sigs, sig.Sig64)
 				vecs = append(vecs, sig.Vec64)

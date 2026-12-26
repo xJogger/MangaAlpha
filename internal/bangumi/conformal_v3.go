@@ -1,5 +1,7 @@
 package bangumi
 
+// INVARIANT(§5.10)
+
 import "strings"
 
 const (
@@ -111,6 +113,7 @@ func applyMondrianConformalDecision(
 	best headBCandidateMetrics,
 	metrics []headBCandidateMetrics,
 	qualifiedHomonyms []headBCandidateMetrics,
+	homonymTieBroken bool,
 	topCands []SubjectCandidate,
 	hasCleanExact bool,
 	engine *MicroEngine,
@@ -124,14 +127,36 @@ func applyMondrianConformalDecision(
 		return outcome
 	}
 
+	qualifiedIDs := make(map[int64]bool, len(qualifiedHomonyms))
+	for i := range qualifiedHomonyms {
+		qualifiedIDs[qualifiedHomonyms[i].hit.Candidate.ID] = true
+	}
+	bestIsSoleQualified := len(qualifiedHomonyms) == 1 && qualifiedHomonyms[0].hit.Candidate.ID == best.hit.Candidate.ID
+	bestWon2ATiebreak := homonymTieBroken && len(qualifiedHomonyms) >= 2 && qualifiedHomonyms[0].hit.Candidate.ID == best.hit.Candidate.ID
+	bestIsCleanMainExact := best.isExact && best.edCompat >= 0
+
 	p1 := best.finalConf
 	p2 := 0.0
 	for i := range metrics {
-		if metrics[i].hit.Candidate.ID == best.hit.Candidate.ID || metrics[i].volOverflowElim {
+		cand := metrics[i]
+		cid := cand.hit.Candidate.ID
+		if cid == best.hit.Candidate.ID {
 			continue
 		}
-		if metrics[i].finalConf > p2 {
-			p2 = metrics[i].finalConf
+		if candidateHasHardVeto(cand, hasCleanExact) {
+			continue
+		}
+		if bestIsCleanMainExact && cand.edCompat < 0 {
+			continue
+		}
+		if bestIsSoleQualified && !qualifiedIDs[cid] {
+			continue
+		}
+		if bestWon2ATiebreak && (qualifiedIDs[cid] || !cand.isExact) {
+			continue
+		}
+		if cand.finalConf > p2 {
+			p2 = cand.finalConf
 		}
 	}
 
@@ -147,7 +172,9 @@ func applyMondrianConformalDecision(
 
 	switch confDec {
 	case MatchDecisionMatched:
-		if candidatePassesMatchThreshold(best, hasCleanExact, engine) || best.finalConf >= 0.62 {
+		// Conformal quantiles may only tighten or corroborate decisions and must
+		// never bypass candidatePassesMatchThreshold (< 0.72 anti-misbind floor).
+		if candidatePassesMatchThreshold(best, hasCleanExact, engine) {
 			outcome.Decision = MatchDecisionMatched
 			outcome.Metadata = ToScrapedMetadataWithQuery(seriesName, query, best.hit.Candidate)
 		}

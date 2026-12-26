@@ -228,6 +228,10 @@ func loadCJKPhoneticFromBytes(rawGZ []byte) (*cjkPhoneticData, error) {
 			}
 		}
 
+		// Two-pass Trie insertion: Pass 1 inserts all native origRunes keys so a
+		// traditional->simplified alias (e.g. 葉->叶) can never hijack a distinct
+		// native Japanese entry; Pass 2 fills non-colliding simplified aliases.
+		var pendingSimp []jpPhonTrieEntry
 		for i := uint32(0); i < trieCount; i++ {
 			if off >= payloadLen {
 				return nil, fmt.Errorf("phonetic v3: truncated trie entry %d", i)
@@ -266,11 +270,17 @@ func loadCJKPhoneticFromBytes(rawGZ []byte) (*cjkPhoneticData, error) {
 			kSimp := ToSimplified(kOrig)
 			simpRunes := []rune(kSimp)
 			if !slices.Equal(simpRunes, origRunes) {
-				insertTrie(simpRunes, toks)
+				pendingSimp = append(pendingSimp, jpPhonTrieEntry{
+					keyRunes: simpRunes,
+					tokens:   toks,
+				})
 			}
 		}
 		if off != payloadLen {
 			return nil, fmt.Errorf("phonetic v3: unexpected %d trailing payload bytes", payloadLen-off)
+		}
+		for _, simp := range pendingSimp {
+			insertTrie(simp.keyRunes, simp.tokens)
 		}
 		for first, bucket := range jpTrie {
 			if len(bucket) > 1 {
@@ -331,6 +341,16 @@ func SetDefaultCJKPhoneticForTest(d *cjkPhoneticData) func() {
 		cjkPhonOverride = prevVal
 		cjkPhonOverrideMu.Unlock()
 	}
+}
+
+// SetDefaultCJKPhoneticBytesForTest parses a gzipped PHON v2/v3 payload and swaps
+// the active CJK phonetic table for cross-package unit tests.
+func SetDefaultCJKPhoneticBytesForTest(rawGZ []byte) (func(), error) {
+	d, err := loadCJKPhoneticFromBytes(rawGZ)
+	if err != nil {
+		return nil, err
+	}
+	return SetDefaultCJKPhoneticForTest(d), nil
 }
 
 func hasCJKPhoneticV3() bool {
@@ -868,7 +888,13 @@ func PhoneticSkeletonTokensJP(raw string, preferKun bool) []string {
 // Tier 2E bgm_phonetic_fts ONLY triggers when PhoneticSyllableCount >= 4 (3A rule)
 // to prevent short 1-3 syllable homophone collisions.
 func PhoneticSyllableCount(raw string) int {
-	return len(PhoneticSkeletonTokens(raw, false))
+	if n := len(PhoneticSkeletonTokens(raw, false)); n > 0 {
+		return n
+	}
+	if hasCJKPhoneticV3() && hasHanRune(raw) {
+		return max(len(PhoneticSkeletonTokensJP(raw, false)), len(PhoneticSkeletonTokensJP(raw, true)))
+	}
+	return 0
 }
 
 func phoneticBigramsFromSkeleton(syls []string) []string {
@@ -919,24 +945,31 @@ func BuildPhoneticFTSIndexStrings(raw string) []string {
 
 // PhoneticSkeletonF1 computes the maximum coarse syllable multiset F1 between
 // two title strings across Mandarin, Cantonese, and (when PHON v3 is active on
-// cross-script or Kana-bearing Han surfaces) Japanese On'yomi & Kun'yomi readings.
+// cross-script, kokuji/Mandarin-empty, or Kana-bearing Han surfaces) Japanese
+// On'yomi & Kun'yomi readings.
 func PhoneticSkeletonF1(a, b string) float64 {
 	qa0 := PhoneticSkeletonTokens(a, false)
-	if len(qa0) == 0 {
-		return 0
-	}
 	qb0 := PhoneticSkeletonTokens(b, false)
-	if len(qb0) == 0 {
+	v3 := hasCJKPhoneticV3()
+	if len(qa0) == 0 && (!v3 || !hasHanRune(a)) {
 		return 0
 	}
-	best := stringSliceMultisetF1(qa0, qb0)
-	if best >= 0.999 {
-		return best
+	if len(qb0) == 0 && (!v3 || !hasHanRune(b)) {
+		return 0
+	}
+
+	best := 0.0
+	computedBase := false
+	if len(qa0) > 0 && len(qb0) > 0 {
+		best = stringSliceMultisetF1(qa0, qb0)
+		computedBase = true
+		if best >= 0.999 {
+			return best
+		}
 	}
 
 	var qaList [4][]string
-	nA := 1
-	qaList[0] = qa0
+	nA := 0
 	appendUniqueQA := func(s []string) {
 		if len(s) == 0 || nA >= len(qaList) {
 			return
@@ -949,10 +982,10 @@ func PhoneticSkeletonF1(a, b string) float64 {
 		qaList[nA] = s
 		nA++
 	}
+	appendUniqueQA(qa0)
 
 	var qbList [4][]string
-	nB := 1
-	qbList[0] = qb0
+	nB := 0
 	appendUniqueQB := func(s []string) {
 		if len(s) == 0 || nB >= len(qbList) {
 			return
@@ -965,26 +998,30 @@ func PhoneticSkeletonF1(a, b string) float64 {
 		qbList[nB] = s
 		nB++
 	}
+	appendUniqueQB(qb0)
 
 	appendUniqueQA(PhoneticSkeletonTokens(a, true))
 	appendUniqueQB(PhoneticSkeletonTokens(b, true))
 
-	if hasCJKPhoneticV3() {
+	if v3 {
 		aHan, aKana, aLatin := detectPhoneticScripts(a)
 		bHan, bKana, bLatin := detectPhoneticScripts(b)
-		if aHan && (bKana || bLatin || aKana) {
+		if aHan && (len(qa0) == 0 || bKana || bLatin || aKana) {
 			appendUniqueQA(PhoneticSkeletonTokensJP(a, false))
 			appendUniqueQA(PhoneticSkeletonTokensJP(a, true))
 		}
-		if bHan && (aKana || aLatin || bKana) {
+		if bHan && (len(qb0) == 0 || aKana || aLatin || bKana) {
 			appendUniqueQB(PhoneticSkeletonTokensJP(b, false))
 			appendUniqueQB(PhoneticSkeletonTokensJP(b, true))
 		}
 	}
 
+	if nA == 0 || nB == 0 {
+		return 0
+	}
 	for i := 0; i < nA; i++ {
 		for j := 0; j < nB; j++ {
-			if i == 0 && j == 0 {
+			if computedBase && i == 0 && j == 0 {
 				continue
 			}
 			if f := stringSliceMultisetF1(qaList[i], qbList[j]); f > best {

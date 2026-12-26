@@ -74,6 +74,7 @@ func cleanupStaleFTSTempFiles(dir string) {
 	for _, pat := range []string{
 		filepath.Join(dir, ftsCompanionFilename+".tmp.*"),
 		filepath.Join(dir, ".bangumi-archive.fts.staging.db*"),
+		filepath.Join(dir, biEncoderCacheFilename+".tmp.*"),
 	} {
 		matches, err := filepath.Glob(pat)
 		if err != nil {
@@ -133,7 +134,7 @@ func (a *ArchiveIndex) FTSReady() bool {
 // WaitFTSReady waits until any active background local upgrade and companion FTS
 // build complete (or ctx is canceled). Returns nil immediately if no build is running.
 func (a *ArchiveIndex) WaitFTSReady(ctx context.Context) error {
-	return a.WaitForBackgroundTasks(ctx)
+	return a.waitUpgradeAndFTS(ctx)
 }
 
 // BuildFTSCompanionSync synchronously builds and mounts the companion FTS DB
@@ -148,10 +149,10 @@ func (a *ArchiveIndex) BuildFTSCompanionSync(ctx context.Context) error {
 	// Preserve global lock order (WaitGroup.Wait() -> ftsReadMu -> mu):
 	// wait for any active background local upgrade/FTS build to finish first so
 	// we build against the latest upgraded archive without file races. INVARIANT(§2.8, §5.16)
-	if err := a.WaitForBackgroundTasks(ctx); err != nil {
+	if err := a.waitUpgradeAndFTS(ctx); err != nil {
 		return err
 	}
-	a.cancelAndWaitLocalUpgrade()
+	a.cancelAndWaitLocalUpgradeOnly()
 
 	var (
 		gen         uint64

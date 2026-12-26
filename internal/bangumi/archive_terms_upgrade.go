@@ -93,28 +93,66 @@ func (a *ArchiveIndex) HasPendingStartupUpgrade() bool {
 	return false
 }
 
-// WaitStartupUpgrade waits until any startup-mounted local archive upgrade
-// and companion FTS build complete (or ctx is canceled). Returns nil
-// immediately if none is pending.
-func (a *ArchiveIndex) WaitStartupUpgrade(ctx context.Context) error {
-	return a.WaitForBackgroundTasks(ctx)
+// waitUpgradeAndFTS waits strictly for local archive schema/terms upgrades and
+// companion FTS builds without blocking on the pure-memory bi-encoder build.
+func (a *ArchiveIndex) waitUpgradeAndFTS(ctx context.Context) error {
+	if a == nil {
+		return nil
+	}
+	for {
+		a.mu.RLock()
+		upCh := a.upgradeDoneCh
+		ftsCh := a.ftsDoneCh
+		a.mu.RUnlock()
+
+		if upCh != nil {
+			select {
+			case <-upCh:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if ftsCh != nil {
+			select {
+			case <-ftsCh:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+
+		// Re-check in case a completed local upgrade scheduled a companion FTS build.
+		a.mu.RLock()
+		nextUp := a.upgradeDoneCh
+		nextFTS := a.ftsDoneCh
+		a.mu.RUnlock()
+		if nextUp == upCh && nextFTS == ftsCh {
+			return nil
+		}
+	}
 }
 
-func (a *ArchiveIndex) cancelAndWaitLocalUpgrade() {
+// WaitStartupUpgrade waits until any startup-mounted local archive upgrade
+// and companion FTS build complete (or ctx is canceled). It intentionally does
+// not wait on biEncDoneCh so UpgradeMaintenanceGate (HTTP 503) is never delayed
+// by background bi-encoder indexing.
+func (a *ArchiveIndex) WaitStartupUpgrade(ctx context.Context) error {
+	return a.waitUpgradeAndFTS(ctx)
+}
+
+func (a *ArchiveIndex) cancelAndWaitLocalUpgradeOnly() {
 	a.mu.Lock()
 	cancel := a.upgradeCancel
 	a.upgradeCancel = nil
-	cancelBiEnc := a.biEncCancel
-	a.biEncCancel = nil
-	a.biEncGen++
 	a.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if cancelBiEnc != nil {
-		cancelBiEnc()
-	}
 	a.upgradeWg.Wait()
+}
+
+func (a *ArchiveIndex) cancelAndWaitLocalUpgrade() {
+	a.cancelAndWaitLocalUpgradeOnly()
+	a.cancelAndWaitBiEncoder()
 }
 
 func insertSubjectTerms(
@@ -666,7 +704,8 @@ func (a *ArchiveIndex) executeLocalUpgradeTwoPhase(
 		return "", "", false
 	}
 
-	// Phase 2: Stop any in-flight companion FTS build (no locks held during ftsWg.Wait).
+	// Phase 2: Stop any in-flight companion FTS or bi-encoder build (no locks held during Wait).
+	a.cancelAndWaitBiEncoder()
 	a.mu.Lock()
 	if a.closed || ctx.Err() != nil || a.status.Updating {
 		a.mu.Unlock()
