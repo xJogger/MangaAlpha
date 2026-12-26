@@ -30,7 +30,7 @@ import (
 const (
 	biEncoderShortlistSize = 32
 	biEncoderMaxTopK       = 8
-	biEncoderMinCosine     = 0.35
+	biEncoderMinCosine     = 0.55
 
 	biEncoderCacheFilename   = "bangumi-archive.bienc.bin"
 	biEncoderCacheMagic      = "BENC"

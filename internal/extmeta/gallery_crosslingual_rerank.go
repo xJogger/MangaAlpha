@@ -685,7 +685,7 @@ func hasCrossScriptPair(sa, sb authorScript) bool {
 
 type phonVariantBag struct {
 	tokLen int
-	cnt    map[string]int
+	sorted []string
 }
 
 type precomputedPhon struct {
@@ -716,7 +716,9 @@ func precomputePhonSurface(raw string) (precomputedPhon, bool) {
 			}
 		}
 		seen[nSeen] = toks
-		out.variants[nSeen] = phonVariantBag{tokLen: len(toks), cnt: countTokenBag(toks)}
+		sorted := slices.Clone(toks)
+		slices.Sort(sorted)
+		out.variants[nSeen] = phonVariantBag{tokLen: len(toks), sorted: sorted}
 		if len(toks) > out.maxLen {
 			out.maxLen = len(toks)
 		}
@@ -735,25 +737,21 @@ func precomputePhonSurface(raw string) (precomputedPhon, bool) {
 	return out, true
 }
 
-func countTokenBag(toks []string) map[string]int {
-	m := make(map[string]int, len(toks))
-	for _, t := range toks {
-		m[t]++
-	}
-	return m
-}
-
-func multisetBagF1(a map[string]int, lenA int, b map[string]int, lenB int) float64 {
+func multisetSortedF1(a, b []string) float64 {
+	lenA, lenB := len(a), len(b)
 	if lenA == 0 || lenB == 0 {
 		return 0
 	}
-	if len(a) > len(b) {
-		a, b = b, a
-	}
-	inter := 0
-	for k, va := range a {
-		if vb := b[k]; vb > 0 {
-			inter += min(va, vb)
+	i, j, inter := 0, 0, 0
+	for i < lenA && j < lenB {
+		if a[i] == b[j] {
+			inter++
+			i++
+			j++
+		} else if a[i] < b[j] {
+			i++
+		} else {
+			j++
 		}
 	}
 	if inter == 0 {
@@ -762,12 +760,20 @@ func multisetBagF1(a map[string]int, lenA int, b map[string]int, lenB int) float
 	return float64(2*inter) / float64(lenA+lenB)
 }
 
+func multisetUnsortedF1(a, b []string) float64 {
+	ca := slices.Clone(a)
+	cb := slices.Clone(b)
+	slices.Sort(ca)
+	slices.Sort(cb)
+	return multisetSortedF1(ca, cb)
+}
+
 func precomputedPhonF1WithMinSyls(a, b precomputedPhon) (bestF1 float64, bestMinSyls int) {
 	for i := 0; i < a.numVars; i++ {
 		va := a.variants[i]
 		for j := 0; j < b.numVars; j++ {
 			vb := b.variants[j]
-			f1 := multisetBagF1(va.cnt, va.tokLen, vb.cnt, vb.tokLen)
+			f1 := multisetSortedF1(va.sorted, vb.sorted)
 			ms := min(va.tokLen, vb.tokLen)
 			if f1 > bestF1 || (f1 == bestF1 && ms > bestMinSyls) {
 				bestF1, bestMinSyls = f1, ms

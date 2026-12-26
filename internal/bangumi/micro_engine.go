@@ -15,7 +15,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cjk"
 )
 
-//go:embed assets/scrape_micro_v2.masm
+//go:embed assets/scrape_micro_v3.masm
 var embeddedScrapeMicroModel []byte
 
 // BIO / span tag indices for Head A (FilenameMicroTCN + linear-chain CRF).

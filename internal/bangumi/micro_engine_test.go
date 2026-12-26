@@ -951,12 +951,13 @@ func TestExtractHeadAStructuralFeatures(t *testing.T) {
 func TestMicroEngineEmbeddedGoldenParity(t *testing.T) {
 	eng := DefaultMicroEngine()
 	if eng == nil {
-		t.Fatalf("DefaultMicroEngine() = nil, want embedded MASM v2 model")
+		t.Fatalf("DefaultMicroEngine() = nil, want embedded MASM v3 model")
 	}
-	if !eng.HasCrossEncoder() {
-		t.Fatalf("DefaultMicroEngine().HasCrossEncoder() = false, want true for embedded MASM v2")
+	if !eng.HasCrossEncoder() || !eng.HasGateScan() || !eng.HasBiEncoder() {
+		t.Fatalf("DefaultMicroEngine() missing v3 capabilities: ce=%v gateScan=%v biEnc=%v",
+			eng.HasCrossEncoder(), eng.HasGateScan(), eng.HasBiEncoder())
 	}
-	verifyMASMV2GoldenParity(t, filepath.Join("assets", "scrape_micro_v2.masm"), filepath.Join("testdata", "micro_v2_golden.json"))
+	verifyMASMV2GoldenParity(t, filepath.Join("assets", "scrape_micro_v3.masm"), filepath.Join("testdata", "micro_v3_golden.json"))
 }
 
 func TestMicroEngineLongTitleHeadTailWindowRetainsTailTags(t *testing.T) {
@@ -1033,7 +1034,11 @@ func TestLoadMicroEngineRejectsCorruptedNonFiniteAndNegativeScaleTensors(t *test
 	channels := readU32(8)
 	dIn := dChar + dBi + dStruct
 
-	eCharSOff := masmV2HeaderSize + numBlocks*4 + vocabSize*4 + vocabSize*dChar
+	hdrSize := masmV2HeaderSize
+	if readU32(4) >= masmVersionV3 {
+		hdrSize = masmV3HeaderSize
+	}
+	eCharSOff := hdrSize + numBlocks*4 + vocabSize*4 + vocabSize*dChar
 	stemWSOff := eCharSOff + vocabSize*2 +
 		uniBuckets*dChar + uniBuckets*2 +
 		biBuckets*dBi + biBuckets*2 +

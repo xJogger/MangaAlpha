@@ -27,4 +27,4 @@
 - **AT-10** 扫库FTS(02§2.8):`internal/database/search_fts.go: searchFTSSyncInlineLimit = 500`,`internal/database/search_fts.go:searchFTSDrainBatchSize=2000`
 - **AT-11** gallery重排(05§5.10/12):`internal/extmeta/gallery_crosslingual_rerank.go:galleryBridgedMaxFTSQueries=4`,`internal/extmeta/gallery_crosslingual_rerank.go:galleryBridgedFTSLimit=32`,`internal/extmeta/gallery_crosslingual_rerank.go:galleryCrossLingualMaxCandidates=24`,`internal/extmeta/gallery_crosslingual_rerank.go:galleryCrossLingualMaxCE=4`
 - **AT-12** 气泡(07§6.9):`web/reader/host/BubbleDetectionService.ts:STAGE3_PREWARM_DELAY_MS=180`,`web/reader/host/BubbleDetectionService.ts:STAGE3_PREWARM_VERDICT_TTL_MS=2500`,`web/reader/host/BubbleInteraction.ts:BLANK_TAP_REPLAY_MAX_AGE_MS=420`
-- **AT-13** 双塔/保形(05§5.10):`internal/bangumi/biencoder_index.go:biEncoderMinCosine=0.35`,`internal/bangumi/conformal_v3.go:conformalMarginRef=0.15`
+- **AT-13** 双塔/保形(05§5.10):`internal/bangumi/biencoder_index.go:biEncoderMinCosine=0.55`,`internal/bangumi/conformal_v3.go:conformalMarginRef=0.15`

@@ -409,6 +409,7 @@ func (a *ArchiveIndex) mountAndScheduleUpgradeIfNeeded() {
 	}
 
 	a.cancelAndWaitLocalUpgrade()
+	a.cancelAndWaitBiEncoder()
 
 	db, meta, caps, count, tankobons, backfill, ok := openArchiveReadOnlySnapshot(a.dbPath, a.logger)
 	if !ok {
@@ -760,7 +761,8 @@ func (a *ArchiveIndex) SearchDetailed(
 					breakdown.Final = score
 				} else if tier == RecallTierBiEncoder {
 					cos := biEncScores[cand.ID]
-					if cos >= biEncoderMinCosine || bestPhonF1 >= 0.60 || bestF1 >= 0.60 {
+					authorConflict := !authorHit && len(parsed.Authors) > 0 && len(cand.Authors) > 0
+					if !authorConflict && cos >= biEncoderMinCosine && (bestPhonF1 >= 0.60 || bestF1 >= 0.55 || authorHit || cos >= 0.72) {
 						sig := max(cos, max(bestPhonF1, bestF1))
 						base := 0.34 + 0.24*sig
 						if authorHit {

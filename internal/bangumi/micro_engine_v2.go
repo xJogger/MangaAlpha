@@ -855,8 +855,20 @@ func (e *MicroEngine) encodeCEPhonSeq(toks []uint8) (emb []float32, meanPool []f
 
 func runCEConv1DK3(in []float32, L, inC, outC int, wQ []int8, wS, bias []float32, stride int, residual bool) []float32 {
 	out := make([]float32, L*outC)
-	win := make([]float32, 3*inC)
-	qBuf := make([]int8, stride)
+	var winStack [256]float32
+	var win []float32
+	if 3*inC <= len(winStack) {
+		win = winStack[:3*inC]
+	} else {
+		win = make([]float32, 3*inC)
+	}
+	var qStack [256]int8
+	var qBuf []int8
+	if stride <= len(qStack) {
+		qBuf = qStack[:stride]
+	} else {
+		qBuf = make([]int8, stride)
+	}
 	for t := 0; t < L; t++ {
 		if t > 0 {
 			copy(win[:inC], in[(t-1)*inC:t*inC])

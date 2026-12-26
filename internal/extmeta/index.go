@@ -2235,7 +2235,7 @@ func phoneticAuthorMatches(a, b string) bool {
 			if slices.Equal(sa, sb) {
 				return true
 			}
-			if min(len(sa), len(sb)) >= 4 && multisetBagF1(countTokenBag(sa), len(sa), countTokenBag(sb), len(sb)) >= 0.80 {
+			if min(len(sa), len(sb)) >= 4 && multisetUnsortedF1(sa, sb) >= 0.80 {
 				return true
 			}
 		}

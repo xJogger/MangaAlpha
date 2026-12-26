@@ -20,7 +20,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cjk"
 )
 
-//go:embed assets/cjk_phonetic_v2.bin.gz
+//go:embed assets/cjk_phonetic_v3.bin.gz
 var embeddedCJKPhoneticGZ []byte
 
 // 48-token Unified Coarse Phonetic Alphabet shared identically across Go

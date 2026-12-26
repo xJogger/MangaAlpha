@@ -652,8 +652,8 @@ func TestHeadACrossBracketGuardsAndNoiseSingleRuneFragments(t *testing.T) {
 func TestHeadARoadmap15TightBracketDirectNeuralMatrix(t *testing.T) {
 	t.Parallel()
 	eng := DefaultMicroEngine()
-	if eng == nil || eng.Version() != masmVersionV2 {
-		t.Fatalf("expected embedded MASM v2 engine")
+	if eng == nil || eng.Version() < masmVersionV2 {
+		t.Fatalf("expected embedded MASM v2+ engine")
 	}
 	cases := []struct {
 		raw        string
