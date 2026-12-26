@@ -27,7 +27,8 @@
   // --- Home View (/) ---
 
   function renderHome() {
-    document.title = '书架 · MangaAlpha';
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
+    document.title = _t('书架 · MangaAlpha');
     const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     teardownHomeGridObserver();
     const continueSize = displayPref('homeContinueSize');
@@ -39,7 +40,7 @@
       <section id="home-continue" aria-live="polite"></section>
       <section id="home-updated" aria-live="polite">${updatedSize > 0 ? `
         <div class="section-block">
-          <div class="section-head"><h2>最近更新</h2></div>
+          <div class="section-head"><h2>${esc(_t('最近更新'))}</h2></div>
           ${posterSkeletonGridHTML(skeletonCount)}
         </div>` : ''}</section>
       <section id="home-added" aria-live="polite"></section>
@@ -56,7 +57,7 @@
         if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return;
         const target = document.getElementById(slot);
         if (!target) return;
-        target.innerHTML = `<div class="empty-box">${esc(err.message)} <button type="button" class="btn btn-sm">重试</button></div>`;
+        target.innerHTML = `<div class="empty-box">${esc(err.message)} <button type="button" class="btn btn-sm">${esc(_t('重试'))}</button></div>`;
         target.querySelector('button').onclick = () => load(slot, fetchData, render, afterRender);
       });
     }
@@ -91,39 +92,41 @@
         if (allAuthorizedHidden) {
           html += `
             <div class="card" style="text-align:center;padding:38px 20px">
-              <h2>当前已隐藏全部已授权书库</h2>
+              <h2>${esc(_t('当前已隐藏全部已授权书库'))}</h2>
               <p style="color:var(--text-secondary);max-width:540px;margin:8px auto 18px">
-                你在「账号设置」中已将全部已授权书库设为隐藏，因此书架、历史与外部客户端暂不展示任何书库。可前往账号设置恢复显示。
+                ${esc(_t('你在「账号设置」中已将全部已授权书库设为隐藏，因此书架、历史与外部客户端暂不展示任何书库。可前往账号设置恢复显示。'))}
               </p>
-              <a href="/account" data-nav class="btn btn-primary">前往账号设置恢复显示</a>
+              <a href="/account" data-nav class="btn btn-primary">${esc(_t('前往账号设置恢复显示'))}</a>
             </div>`;
         } else {
+          const welcomeAdminHTML = esc(_t('当前暂无可展示的书库（尚未创建书库，或所有书库均已设为隐藏）。支持挂载 {s1}、{s2} 与 {s3}，并支持 Bangumi 中文元数据刮削与内置简体中文双页阅读器。', { s1: '__S1__', s2: '__S2__', s3: '__S3__' }))
+            .replace('__S1__', `<strong>${esc(_t('115 网盘目录'))}</strong>`)
+            .replace('__S2__', `<strong>${esc(_t('本地 / SMB 挂载目录'))}</strong>`)
+            .replace('__S3__', `<strong>${esc(_t('WebDAV 远程目录（CloudDrive2 / OpenList / NAS）'))}</strong>`);
           html += isAdminUser() ? `
             <div class="card" style="text-align:center;padding:38px 20px">
-              <h2>欢迎来到 MangaAlpha 书架</h2>
-              <p style="color:var(--text-secondary);max-width:540px;margin:8px auto 18px">
-                当前暂无可展示的书库（尚未创建书库，或所有书库均已设为隐藏）。支持挂载 <strong>115 网盘目录</strong>、<strong>本地 / SMB 挂载目录</strong> 与 <strong>WebDAV 远程目录（CloudDrive2 / OpenList / NAS）</strong>，并支持 Bangumi 中文元数据刮削与内置简体中文双页阅读器。
-              </p>
-              <a href="/admin?tab=libraries" data-nav class="btn btn-primary">前往管理后台管理书库</a>
+              <h2>${esc(_t('欢迎来到 MangaAlpha 书架'))}</h2>
+              <p style="color:var(--text-secondary);max-width:540px;margin:8px auto 18px">${welcomeAdminHTML}</p>
+              <a href="/admin?tab=libraries" data-nav class="btn btn-primary">${esc(_t('前往管理后台管理书库'))}</a>
             </div>` : `
             <div class="card" style="text-align:center;padding:38px 20px">
-              <h2>欢迎来到 MangaAlpha 书架</h2>
+              <h2>${esc(_t('欢迎来到 MangaAlpha 书架'))}</h2>
               <p style="color:var(--text-secondary);max-width:540px;margin:8px auto 18px">
-                当前账号暂无可访问的书库。请联系管理员在「用户管理」中为你分配书库访问权限。
+                ${esc(_t('当前账号暂无可访问的书库。请联系管理员在「用户管理」中为你分配书库访问权限。'))}
               </p>
-              <a href="/account" data-nav class="btn btn-primary">查看账号设置</a>
+              <a href="/account" data-nav class="btn btn-primary">${esc(_t('查看账号设置'))}</a>
             </div>`;
         }
       } else if (emptyEl) {
         emptyEl.innerHTML = allDisabled ? `
           <div class="card" style="text-align:center;padding:38px 20px;max-width:560px;margin:18px auto 0">
-            <h2>首页展示板块已全部关闭</h2>
+            <h2>${esc(_t('首页展示板块已全部关闭'))}</h2>
             <p style="color:var(--text-secondary);max-width:460px;margin:8px auto 18px">
-              「继续阅读」「最近更新」「最新入库」当前均已关闭，可在账号设置中随时重新开启。
+              ${esc(_t('「继续阅读」「最近更新」「最新入库」当前均已关闭，可在账号设置中随时重新开启。'))}
             </p>
             <div style="display:flex;justify-content:center;flex-wrap:wrap;gap:10px">
-              <a href="/libraries" data-nav class="btn btn-primary">浏览书库</a>
-              <a href="/account" data-nav class="btn">账号设置</a>
+              <a href="/libraries" data-nav class="btn btn-primary">${esc(_t('浏览书库'))}</a>
+              <a href="/account" data-nav class="btn">${esc(_t('账号设置'))}</a>
             </div>
           </div>` : '';
       }
@@ -148,8 +151,8 @@
           html += `
             <section class="section-block">
               <div class="section-head">
-                <h2>最近更新</h2>
-                <a href="/libraries?sort=lastModifiedDate,desc" data-nav class="more-link">更多 →</a>
+                <h2>${esc(_t('最近更新'))}</h2>
+                <a href="/libraries?sort=lastModifiedDate,desc" data-nav class="more-link">${esc(_t('更多 →'))}</a>
               </div>
               <div class="poster-grid" data-home-grid="poster" data-home-target="${esc(String(updatedSize))}">${updatedList.map((x) => seriesCardHTML(x)).join('')}</div>
             </section>`;
@@ -167,8 +170,8 @@
           html += `
             <section class="section-block">
               <div class="section-head">
-                <h2>最新入库</h2>
-                <a href="/libraries?sort=createdDate,desc" data-nav class="more-link">更多 →</a>
+                <h2>${esc(_t('最新入库'))}</h2>
+                <a href="/libraries?sort=createdDate,desc" data-nav class="more-link">${esc(_t('更多 →'))}</a>
               </div>
               <div class="poster-grid" data-home-grid="poster" data-home-target="${esc(String(addedSize))}">${addedList.map((x) => seriesCardHTML(x)).join('')}</div>
             </section>`;
@@ -180,6 +183,7 @@
   }
 
   function renderHomeContinueHTML(res, targetSize = null) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const validGroups = (res?.content || []).filter((g) => {
       const rawBook = (g && g.primary) || g;
       return Boolean(rawBook && rawBook.id);
@@ -192,7 +196,7 @@
     return `
       <section class="section-block">
         <div class="section-head">
-          <h2>继续阅读</h2>
+          <h2>${esc(_t('继续阅读'))}</h2>
         </div>
         <div class="continue-grid" data-home-grid="continue" data-home-target="${esc(String(resolvedTarget))}" data-home-total="${esc(String(totalInProgress))}">
           ${validGroups.map((g) => {
@@ -204,14 +208,14 @@
             const totalPg = (b.media && b.media.pagesCount) || 0;
             const readerURL = `/reader/series/${encodeURIComponent(b.seriesId)}/book/${encodeURIComponent(b.id)}?page=${completed ? 1 : pg}`;
             const seriesURL = `/series/${encodeURIComponent(b.seriesId)}${g && g.mergedByBangumi && g.bgmSubjectId ? '?versions=1' : ''}`;
-            const seriesTitle = b.seriesTitle || b.name || '未命名';
+            const seriesTitle = b.seriesTitle || b.name || _t('未命名');
             const bookTitle = (b.metadata && b.metadata.title) ? b.metadata.title : b.name;
             const otherInProgress = Number((g && g.otherInProgressCount) || 0);
             const statusBadge = completed
-              ? '<span class="badge badge-success">已读完</span>'
+              ? `<span class="badge badge-success">${esc(_t('已读完'))}</span>`
               : (rp && rp.page > 0)
-                ? `<span class="badge badge-accent">第 ${pg}${totalPg > 0 ? ` / ${totalPg}` : ''} 页</span>`
-                : '<span class="badge">未读</span>';
+                ? `<span class="badge badge-accent">${esc(totalPg > 0 ? _t('第 {page} / {total} 页', { page: pg, total: totalPg }) : _t('第 {page} 页', { page: pg }))}</span>`
+                : `<span class="badge">${esc(_t('未读'))}</span>`;
             return `
               <div class="continue-card">
                 <a href="${seriesURL}" data-nav>
@@ -222,11 +226,11 @@
                   <div class="continue-book" title="${esc(bookTitle)}">${esc(bookTitle)}</div>
                   <div class="continue-badges">
                     ${statusBadge}
-                    ${b._pendingSync ? `<span class="badge badge-warn" data-pending-sync-book="${esc(b.id)}">待同步</span>` : ''}
-                    ${otherInProgress > 0 ? `<span class="badge" title="同作品还有 ${otherInProgress} 卷正在阅读，点击系列名查看全部卷">另有 ${otherInProgress} 卷在读</span>` : ''}
+                    ${b._pendingSync ? `<span class="badge badge-warn" data-pending-sync-book="${esc(b.id)}">${esc(_t('待同步'))}</span>` : ''}
+                    ${otherInProgress > 0 ? `<span class="badge" title="${esc(_t('同作品还有 {n} 卷正在阅读，点击系列名查看全部卷', { n: otherInProgress }))}">${esc(_t('另有 {n} 卷在读', { n: otherInProgress }))}</span>` : ''}
                   </div>
                 </div>
-                <a href="${readerURL}" class="btn btn-primary btn-sm">${completed ? '重读' : '继续读'}</a>
+                <a href="${readerURL}" class="btn btn-primary btn-sm">${esc(completed ? _t('重读') : _t('继续读'))}</a>
               </div>`;
           }).join('')}
         </div>
@@ -494,6 +498,7 @@
   // --- Libraries Browse View ---
 
   async function renderLibraries(libraryID, { silent = false, scrollTop = false, shelfAnchor = null, resize = false, throwOnAccessError = false, throwOnError = false, signal = null } = {}) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const reqSeq = (state.shelfReqSeq = (state.shelfReqSeq || 0) + 1);
     const startPathname = location.pathname || '';
@@ -593,7 +598,7 @@
       return qs ? `${base}?${qs}` : base;
     };
 
-    document.title = '浏览书库 · MangaAlpha';
+    document.title = _t('浏览书库 · MangaAlpha');
     if (!silent) {
       // Cards already in the DOM were rendered for one specific account. A sibling
       // tab can switch users, so reuse them only for that same user and fall back
@@ -607,8 +612,8 @@
         ? (oldList?.innerHTML || staleList?.innerHTML || '')
         : '';
       renderShell('libraries', currentCards
-        ? `<p id="library-list-status" class="list-status" role="status">正在更新列表…</p><div id="library-updating" class="poster-grid poster-grid-stale" data-user-id="${esc(shelfUserId)}" inert>${currentCards}</div>`
-        : `<p id="library-list-status" class="visually-hidden" role="status">正在加载漫画列表…</p><div id="library-skeleton" class="poster-grid" aria-hidden="true">${posterSkeletonHTML(12)}</div>`, q);
+        ? `<p id="library-list-status" class="list-status" role="status">${esc(_t('正在更新列表…'))}</p><div id="library-updating" class="poster-grid poster-grid-stale" data-user-id="${esc(shelfUserId)}" inert>${currentCards}</div>`
+        : `<p id="library-list-status" class="visually-hidden" role="status">${esc(_t('正在加载漫画列表…'))}</p><div id="library-skeleton" class="poster-grid" aria-hidden="true">${posterSkeletonHTML(12)}</div>`, q);
     }
 
     const gridColumns = () => pageGridColumns(document.getElementById('library-cards')
@@ -783,17 +788,21 @@
       const tagSummary = taxonomyTriggerSummary(includeTags, excludeTags);
       const outOfRangePage = !infinite && items.length === 0 && totalElements > 0 && page > 0;
       const showPager = !infinite && items.length > 0 && totalPages > 1;
-      const libraryTitle = activeLib ? activeLib.name : '浏览书库';
+      const libraryTitle = activeLib ? activeLib.name : _t('浏览书库');
       const modeLabel = infinite
-        ? '无限滚动'
-        : (isRandomSort && infiniteEnabled ? '随机漫游 · 分页浏览' : '分页浏览');
+        ? _t('无限滚动')
+        : (isRandomSort && infiniteEnabled ? _t('随机漫游 · 分页浏览') : _t('分页浏览'));
       const resizeAnchor = resize && infinite && matchingView(previousView) ? captureShelfAnchor(previousView) : null;
       const prevScrollX = silent ? window.scrollX : 0;
       const prevScrollY = silent ? window.scrollY : 0;
-      const browseSubText = `${chipsHTML ? (activeLib ? '当前书库筛选结果' : '全部书库筛选结果') : (activeLib ? '当前书库内的全部作品' : '全部已启用书库')} · 每页 ${size} 部 · ${modeLabel}`;
+      const browseScopeLabel = chipsHTML
+        ? (activeLib ? _t('当前书库筛选结果') : _t('全部书库筛选结果'))
+        : (activeLib ? _t('当前书库内的全部作品') : _t('全部已启用书库'));
+      const browseSubText = _t('{scope} · 每页 {size} 部 · {mode}', { scope: browseScopeLabel, size, mode: modeLabel });
+      const shelfCountHTML = (count) => esc(_t('共 {n} 部作品', { n: '__N__' })).replace('__N__', `<strong>${count.toLocaleString()}</strong>`);
       const resultsHTML = `
         <div class="shelf-toolbar">
-          <span class="browse-count" id="shelf-count">共 <strong>${totalElements.toLocaleString()}</strong> 部作品</span>
+          <span class="browse-count" id="shelf-count">${shelfCountHTML(totalElements)}</span>
           ${showPager ? shelfPagerHTML(page, totalPages, true) : ''}
         </div>
         ${items.length > 0
@@ -803,24 +812,24 @@
                : (showPager ? shelfPagerHTML(page, totalPages) : '')}`
           : (allAuthorizedHidden && !outOfRangePage
               ? `<div class="card" style="text-align:center;padding:38px 20px">
-                  <h2>当前已隐藏全部已授权书库</h2>
+                  <h2>${esc(_t('当前已隐藏全部已授权书库'))}</h2>
                   <p style="color:var(--text-secondary);max-width:540px;margin:8px auto 18px">
-                    你在「账号设置」中已将全部已授权书库设为隐藏，因此书架暂不展示任何作品。可前往账号设置恢复显示。
+                    ${esc(_t('你在「账号设置」中已将全部已授权书库设为隐藏，因此书架暂不展示任何作品。可前往账号设置恢复显示。'))}
                   </p>
                   <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
-                    <a href="/account" data-nav class="btn btn-primary">前往账号设置恢复显示</a>
-                    ${chipsHTML ? '<button type="button" class="btn" id="empty-reset">清除筛选条件</button>' : ''}
+                    <a href="/account" data-nav class="btn btn-primary">${esc(_t('前往账号设置恢复显示'))}</a>
+                    ${chipsHTML ? `<button type="button" class="btn" id="empty-reset">${esc(_t('清除筛选条件'))}</button>` : ''}
                   </div>
                 </div>`
               : `<div class="empty-box shelf-empty-box">
                   <p>${outOfRangePage
-                    ? '当前页码超出范围，可返回第一页查看作品。'
+                    ? esc(_t('当前页码超出范围，可返回第一页查看作品。'))
                     : chipsHTML
-                      ? '没有找到符合筛选条件的漫画作品，试试放宽筛选条件。'
-                      : (activeLib ? `「${esc(activeLib.name)}」暂无可展示的漫画作品。` : '当前书架暂无可展示的漫画作品。')}</p>
+                      ? esc(_t('没有找到符合筛选条件的漫画作品，试试放宽筛选条件。'))
+                      : (activeLib ? esc(_t('「{name}」暂无可展示的漫画作品。', { name: activeLib.name })) : esc(_t('当前书架暂无可展示的漫画作品。')))}</p>
                   ${outOfRangePage
-                    ? '<button type="button" class="btn btn-sm btn-primary" id="empty-reset">返回第一页</button>'
-                    : (chipsHTML ? '<button type="button" class="btn btn-sm" id="empty-reset">清除筛选条件</button>' : '')}
+                    ? `<button type="button" class="btn btn-sm btn-primary" id="empty-reset">${esc(_t('返回第一页'))}</button>`
+                    : (chipsHTML ? `<button type="button" class="btn btn-sm" id="empty-reset">${esc(_t('清除筛选条件'))}</button>` : '')}
                 </div>`)}`;
       const existingFilterForm = document.getElementById('filter-form');
       const existingResultsRegion = document.getElementById('shelf-results-region');
@@ -832,16 +841,19 @@
       } else {
         closeActiveShelfPopover(false);
         if (typeof closeActionMenu === 'function') closeActionMenu(false);
+        const advToggleLabel = (open) => (advActiveCount > 0
+          ? `${_t('高级筛选 ({n})', { n: advActiveCount })} ${open ? '▴' : '▾'}`
+          : `${_t('高级筛选')} ${open ? '▴' : '▾'}`);
         content.innerHTML = `
           <div class="browse-head">
             <div class="browse-heading">
               <div class="browse-title-row">
                 <h1 class="browse-title">${esc(libraryTitle)}</h1>
               </div>
-              <p class="browse-sub" id="shelf-browse-sub">${browseSubText}</p>
+              <p class="browse-sub" id="shelf-browse-sub">${esc(browseSubText)}</p>
             </div>
-            <div class="lib-strip" role="navigation" aria-label="书库切换">
-              <a href="${esc(buildURL({ libraryID: '' }))}" data-nav class="lib-pill ${!libraryID ? 'active' : ''}">全部书库</a>
+            <div class="lib-strip" role="navigation" aria-label="${esc(_t('书库切换'))}">
+              <a href="${esc(buildURL({ libraryID: '' }))}" data-nav class="lib-pill ${!libraryID ? 'active' : ''}">${esc(_t('全部书库'))}</a>
               ${state.libraries.map((l) => `
                 <a href="${esc(buildURL({ libraryID: l.id }))}" data-nav class="lib-pill ${libraryID === l.id ? 'active' : ''}" data-shelf-lib-id="${esc(l.id)}">
                   <span>${esc(l.name)}</span>
@@ -857,40 +869,40 @@
                 <span class="filter-search-icon" aria-hidden="true">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
                 </span>
-                <input type="search" id="f-q" class="filter-search-input" aria-label="搜索书名、原文件夹名、别名或作者" placeholder="搜索书名、原文件夹名、别名或作者…" value="${esc(q)}" autocomplete="off">
+                <input type="search" id="f-q" class="filter-search-input" aria-label="${esc(_t('搜索书名、原文件夹名、别名或作者'))}" placeholder="${esc(_t('搜索书名、原文件夹名、别名或作者…'))}" value="${esc(q)}" autocomplete="off">
               </label>
               <label class="filter-field filter-field-sort">
-                <span class="visually-hidden">排序</span>
-                <select id="f-sort" aria-label="排序方式">
-                  <option value="lastModifiedDate,desc" ${sort === 'lastModifiedDate,desc' ? 'selected' : ''}>最近更新</option>
-                  <option value="createdDate,desc" ${sort === 'createdDate,desc' ? 'selected' : ''}>最新入库</option>
-                  <option value="metadata.titleSort,asc" ${sort === 'metadata.titleSort,asc' ? 'selected' : ''}>标题 A-Z</option>
-                  <option value="metadata.titleSort,desc" ${sort === 'metadata.titleSort,desc' ? 'selected' : ''}>标题 Z-A</option>
-                  <option value="bgmRank,asc" ${sort === 'bgmRank,asc' ? 'selected' : ''}>Bangumi 排名</option>
-                  <option value="bgmScore,desc" ${sort === 'bgmScore,desc' ? 'selected' : ''}>Bangumi 评分</option>
-                  <option value="random" ${isRandomSort ? 'selected' : ''}>随机漫游</option>
+                <span class="visually-hidden">${esc(_t('排序'))}</span>
+                <select id="f-sort" aria-label="${esc(_t('排序方式'))}">
+                  <option value="lastModifiedDate,desc" ${sort === 'lastModifiedDate,desc' ? 'selected' : ''}>${esc(_t('最近更新'))}</option>
+                  <option value="createdDate,desc" ${sort === 'createdDate,desc' ? 'selected' : ''}>${esc(_t('最新入库'))}</option>
+                  <option value="metadata.titleSort,asc" ${sort === 'metadata.titleSort,asc' ? 'selected' : ''}>${esc(_t('标题 A-Z'))}</option>
+                  <option value="metadata.titleSort,desc" ${sort === 'metadata.titleSort,desc' ? 'selected' : ''}>${esc(_t('标题 Z-A'))}</option>
+                  <option value="bgmRank,asc" ${sort === 'bgmRank,asc' ? 'selected' : ''}>${esc(_t('Bangumi 排名'))}</option>
+                  <option value="bgmScore,desc" ${sort === 'bgmScore,desc' ? 'selected' : ''}>${esc(_t('Bangumi 评分'))}</option>
+                  <option value="random" ${isRandomSort ? 'selected' : ''}>${esc(_t('随机漫游'))}</option>
                 </select>
               </label>
               <label class="filter-field filter-field-size">
-                <span class="visually-hidden">卡片大小</span>
-                <select id="f-card-size" aria-label="封面卡片大小" data-card-size-select title="封面卡片大小（仅当前浏览器）">
-                  <option value="compact" ${currentCardSize === 'compact' ? 'selected' : ''}>紧凑卡片</option>
-                  <option value="standard" ${currentCardSize === 'standard' ? 'selected' : ''}>标准卡片</option>
-                  <option value="large" ${currentCardSize === 'large' ? 'selected' : ''}>宽松卡片</option>
+                <span class="visually-hidden">${esc(_t('卡片大小'))}</span>
+                <select id="f-card-size" aria-label="${esc(_t('封面卡片大小'))}" data-card-size-select title="${esc(_t('封面卡片大小（仅当前浏览器）'))}">
+                  <option value="compact" ${currentCardSize === 'compact' ? 'selected' : ''}>${esc(_t('紧凑卡片'))}</option>
+                  <option value="standard" ${currentCardSize === 'standard' ? 'selected' : ''}>${esc(_t('标准卡片'))}</option>
+                  <option value="large" ${currentCardSize === 'large' ? 'selected' : ''}>${esc(_t('宽松卡片'))}</option>
                 </select>
               </label>
-              <button type="button" class="btn filter-adv-toggle${advActiveCount > 0 ? ' filter-adv-active' : ''}" id="f-adv-toggle" aria-expanded="${shouldOpenAdv ? 'true' : 'false'}" aria-controls="filter-advanced-panel">${advActiveCount > 0 ? `高级筛选 (${advActiveCount}) ${shouldOpenAdv ? '▴' : '▾'}` : `高级筛选 ${shouldOpenAdv ? '▴' : '▾'}`}</button>
+              <button type="button" class="btn filter-adv-toggle${advActiveCount > 0 ? ' filter-adv-active' : ''}" id="f-adv-toggle" aria-expanded="${shouldOpenAdv ? 'true' : 'false'}" aria-controls="filter-advanced-panel">${esc(advToggleLabel(shouldOpenAdv))}</button>
               <div class="filter-actions">
-                <button type="submit" class="btn btn-primary" id="f-apply">筛选</button>
-                <button type="button" class="btn" id="f-reset">重置</button>
+                <button type="submit" class="btn btn-primary" id="f-apply">${esc(_t('筛选'))}</button>
+                <button type="button" class="btn" id="f-reset">${esc(_t('重置'))}</button>
               </div>
-              <label class="pref-toggle pref-toggle-inline filter-merge-toggle" for="f-merge-bgm" title="仅网页书架生效，第三方客户端仍独立展示，不改卷列表与阅读进度">
+              <label class="pref-toggle pref-toggle-inline filter-merge-toggle" for="f-merge-bgm" ${'title="仅网页书架生效，第三方客户端仍独立展示，不改卷列表与阅读进度"'.replace('仅网页书架生效，第三方客户端仍独立展示，不改卷列表与阅读进度', () => esc(_t('仅网页书架生效，第三方客户端仍独立展示，不改卷列表与阅读进度')))}>
                 <span class="pref-toggle-text">
-                  <strong class="filter-merge-label-full">合并相同 Bangumi ID</strong>
-                  <strong class="filter-merge-label-short" aria-hidden="true">合并同条目</strong>
+                  <strong class="filter-merge-label-full">${esc(_t('合并相同 Bangumi ID'))}</strong>
+                  <strong class="filter-merge-label-short" aria-hidden="true">${esc(_t('合并同条目'))}</strong>
                 </span>
                 <span class="switch">
-                  <input type="checkbox" id="f-merge-bgm" aria-label="合并相同 Bangumi ID" ${mergedWorks() ? 'checked' : ''}>
+                  <input type="checkbox" id="f-merge-bgm" aria-label="${esc(_t('合并相同 Bangumi ID'))}" ${mergedWorks() ? 'checked' : ''}>
                   <span class="switch-track" aria-hidden="true"></span>
                 </span>
               </label>
@@ -898,75 +910,75 @@
             <div class="filter-advanced" id="filter-advanced-panel"${shouldOpenAdv ? '' : ' hidden'}>
               <div class="filter-grid">
                 <label class="filter-field">
-                  <span class="filter-label">阅读</span>
+                  <span class="filter-label">${esc(_t('阅读'))}</span>
                   <select id="f-read">
-                    <option value="">全部</option>
-                    <option value="UNREAD" ${readStatus === 'UNREAD' ? 'selected' : ''}>未读</option>
-                    <option value="IN_PROGRESS" ${readStatus === 'IN_PROGRESS' ? 'selected' : ''}>阅读中</option>
-                    <option value="READ" ${readStatus === 'READ' ? 'selected' : ''}>已读完</option>
+                    <option value="">${esc(_t('全部'))}</option>
+                    <option value="UNREAD" ${readStatus === 'UNREAD' ? 'selected' : ''}>${esc(_t('未读'))}</option>
+                    <option value="IN_PROGRESS" ${readStatus === 'IN_PROGRESS' ? 'selected' : ''}>${esc(_t('阅读中'))}</option>
+                    <option value="READ" ${readStatus === 'READ' ? 'selected' : ''}>${esc(_t('已读完'))}</option>
                   </select>
                 </label>
                 <label class="filter-field">
-                  <span class="filter-label">匹配</span>
+                  <span class="filter-label">${esc(_t('匹配'))}</span>
                   <select id="f-scrape">
-                    <option value="">全部</option>
-                    <option value="matched" ${scrapeStatus === 'matched' ? 'selected' : ''}>已匹配</option>
-                    <option value="manual" ${scrapeStatus === 'manual' ? 'selected' : ''}>手动指定</option>
-                    <option value="ambiguous" ${scrapeStatus === 'ambiguous' ? 'selected' : ''}>同名待确认</option>
-                    <option value="unmatched" ${scrapeStatus === 'unmatched' ? 'selected' : ''}>未匹配</option>
-                    <option value="none" ${(scrapeStatus === 'none' || scrapeStatus === 'pending') ? 'selected' : ''}>尚未刮削</option>
+                    <option value="">${esc(_t('全部'))}</option>
+                    ${`<option value="matched" ${scrapeStatus === 'matched' ? 'selected' : ''}>已匹配</option>`.replace('>已匹配<', () => `>${esc(_t('已匹配'))}<`)}
+                    <option value="manual" ${scrapeStatus === 'manual' ? 'selected' : ''}>${esc(_t('手动指定'))}</option>
+                    ${`<option value="ambiguous" ${scrapeStatus === 'ambiguous' ? 'selected' : ''}>同名待确认</option>`.replace('>同名待确认<', () => `>${esc(_t('同名待确认'))}<`)}
+                    ${`<option value="unmatched" ${scrapeStatus === 'unmatched' ? 'selected' : ''}>未匹配</option>`.replace('>未匹配<', () => `>${esc(_t('未匹配'))}<`)}
+                    <option value="none" ${(scrapeStatus === 'none' || scrapeStatus === 'pending') ? 'selected' : ''}>${esc(_t('尚未刮削'))}</option>
                   </select>
                 </label>
                 <label class="filter-field">
-                  <span class="filter-label">形态</span>
+                  <span class="filter-label">${esc(_t('形态'))}</span>
                   <select id="f-oneshot">
-                    <option value="">全部</option>
-                    <option value="false" ${oneshot === 'false' ? 'selected' : ''}>多卷系列</option>
-                    <option value="true" ${oneshot === 'true' ? 'selected' : ''}>单本 One-Shot</option>
+                    <option value="">${esc(_t('全部'))}</option>
+                    <option value="false" ${oneshot === 'false' ? 'selected' : ''}>${esc(_t('多卷系列'))}</option>
+                    <option value="true" ${oneshot === 'true' ? 'selected' : ''}>${esc(_t('单本 One-Shot'))}</option>
                   </select>
                 </label>
                 <label class="filter-field">
-                  <span class="filter-label">连载</span>
+                  <span class="filter-label">${esc(_t('连载'))}</span>
                   <select id="f-status">
-                    <option value="">全部</option>
-                    <option value="ONGOING" ${seriesStatus === 'ONGOING' ? 'selected' : ''}>连载中</option>
-                    <option value="ENDED" ${seriesStatus === 'ENDED' ? 'selected' : ''}>已完结</option>
-                    <option value="HIATUS" ${seriesStatus === 'HIATUS' ? 'selected' : ''}>休刊</option>
-                    <option value="ABANDONED" ${seriesStatus === 'ABANDONED' ? 'selected' : ''}>中止</option>
+                    <option value="">${esc(_t('全部'))}</option>
+                    <option value="ONGOING" ${seriesStatus === 'ONGOING' ? 'selected' : ''}>${esc(_t('连载中'))}</option>
+                    <option value="ENDED" ${seriesStatus === 'ENDED' ? 'selected' : ''}>${esc(_t('已完结'))}</option>
+                    <option value="HIATUS" ${seriesStatus === 'HIATUS' ? 'selected' : ''}>${esc(_t('休刊'))}</option>
+                    <option value="ABANDONED" ${seriesStatus === 'ABANDONED' ? 'selected' : ''}>${esc(_t('中止'))}</option>
                   </select>
                 </label>
                 ${canViewNSFW ? `<label class="filter-field">
-                  <span class="filter-label">分级</span>
-                  <select id="f-nsfw" aria-label="分级筛选">
-                    <option value="" ${!nsfw ? 'selected' : ''}>全部</option>
-                    <option value="exclude" ${nsfw === 'exclude' ? 'selected' : ''}>排除 NSFW</option>
-                    <option value="only" ${nsfw === 'only' ? 'selected' : ''}>仅看 NSFW</option>
+                  <span class="filter-label">${esc(_t('分级'))}</span>
+                  <select id="f-nsfw" aria-label="${esc(_t('分级筛选'))}">
+                    <option value="" ${!nsfw ? 'selected' : ''}>${esc(_t('全部'))}</option>
+                    <option value="exclude" ${nsfw === 'exclude' ? 'selected' : ''}>${esc(_t('排除 NSFW'))}</option>
+                    <option value="only" ${nsfw === 'only' ? 'selected' : ''}>${esc(_t('仅看 NSFW'))}</option>
                   </select>
                 </label>` : ''}
                 <div class="filter-field">
-                  <span class="filter-label" id="f-genre-label">类型</span>
+                  <span class="filter-label" id="f-genre-label">${esc(_t('类型'))}</span>
                   <button type="button" id="f-genre" class="tax-picker-trigger${genreSummary.hasSelection ? ' tax-picker-trigger-active' : ''}${genreSummary.hasExclude ? ' tax-picker-trigger-has-exclude' : ''}" aria-labelledby="f-genre-label f-genre" aria-haspopup="dialog" aria-expanded="false" title="${esc(genreSummary.title)}">
                     <span class="tax-picker-trigger-text">${esc(genreSummary.text)}</span>
                     <span class="tax-picker-caret" aria-hidden="true">▾</span>
                   </button>
                 </div>
                 <div class="filter-field">
-                  <span class="filter-label" id="f-tag-label">标签</span>
+                  <span class="filter-label" id="f-tag-label">${esc(_t('标签'))}</span>
                   <button type="button" id="f-tag" class="tax-picker-trigger${tagSummary.hasSelection ? ' tax-picker-trigger-active' : ''}${tagSummary.hasExclude ? ' tax-picker-trigger-has-exclude' : ''}" aria-labelledby="f-tag-label f-tag" aria-haspopup="dialog" aria-expanded="false" title="${esc(tagSummary.title)}">
                     <span class="tax-picker-trigger-text">${esc(tagSummary.text)}</span>
                     <span class="tax-picker-caret" aria-hidden="true">▾</span>
                   </button>
                 </div>
                 <label class="filter-field">
-                  <span class="filter-label">出版社</span>
+                  <span class="filter-label">${esc(_t('出版社'))}</span>
                   <select id="f-pub" disabled>
-                    <option value="">全部</option>
+                    <option value="">${esc(_t('全部'))}</option>
                     ${publisher ? `<option value="${esc(publisher)}" selected>${esc(publisher)}</option>` : ''}
                   </select>
                 </label>
                 <label class="filter-field">
-                  <span class="filter-label">作者</span>
-                  <input type="text" id="f-author" class="filter-author-input" placeholder="全部作者" value="${esc(author)}" autocomplete="off">
+                  <span class="filter-label">${esc(_t('作者'))}</span>
+                  <input type="text" id="f-author" class="filter-author-input" placeholder="${esc(_t('全部作者'))}" value="${esc(author)}" autocomplete="off">
                 </label>
               </div>
             </div>
@@ -1038,7 +1050,7 @@
           if (!select) return;
           const choices = (Array.isArray(values) ? values : []).slice(0, 150);
           if (selected && !choices.includes(selected)) choices.unshift(selected);
-          select.innerHTML = `<option value="">${failed ? '加载失败' : '全部'}</option>` +
+          select.innerHTML = `<option value="">${esc(failed ? _t('加载失败') : _t('全部'))}</option>` +
             choices.map((v) => `<option value="${esc(v)}" ${v === selected ? 'selected' : ''}>${esc(v)}</option>`).join('');
           select.disabled = Boolean(failed && !selected);
         };
@@ -1108,15 +1120,13 @@
           if (shouldOpenAdv) {
             advPanel.hidden = false;
             advToggle.setAttribute('aria-expanded', 'true');
-            advToggle.textContent = advActiveCount > 0 ? `高级筛选 (${advActiveCount}) ▴` : '高级筛选 ▴';
+            advToggle.textContent = advToggleLabel(true);
           }
           advToggle.onclick = () => {
             const nextOpen = Boolean(advPanel.hidden);
             advPanel.hidden = !nextOpen;
             advToggle.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
-            advToggle.textContent = advActiveCount > 0
-              ? `高级筛选 (${advActiveCount}) ${nextOpen ? '▴' : '▾'}`
-              : `高级筛选 ${nextOpen ? '▴' : '▾'}`;
+            advToggle.textContent = advToggleLabel(nextOpen);
             if (nextOpen) void loadPublishers();
           };
         }
@@ -1137,7 +1147,7 @@
         if (genreTrigger) {
           createTaxonomyFilterPicker({
             kind: 'genres',
-            label: '类型',
+            label: _t('类型'),
             trigger: genreTrigger,
             include: includeGenres,
             exclude: excludeGenres,
@@ -1152,7 +1162,7 @@
         if (tagTrigger) {
           createTaxonomyFilterPicker({
             kind: 'tags',
-            label: '标签',
+            label: _t('标签'),
             trigger: tagTrigger,
             include: includeTags,
             exclude: excludeTags,
@@ -1266,7 +1276,7 @@
             event.preventDefault();
             const target = shelfJumpPage(input.value, totalPages);
             if (target === null) {
-              input.setCustomValidity('请输入正整数页码。');
+              input.setCustomValidity(_t('请输入正整数页码。'));
               input.reportValidity();
               return;
             }
@@ -1309,7 +1319,7 @@
 
         const updateCountChip = () => {
           if (countChip) {
-            countChip.innerHTML = `共 <strong>${currentTotal.toLocaleString()}</strong> 部作品`;
+            countChip.innerHTML = shelfCountHTML(currentTotal);
           }
         };
 
@@ -1346,14 +1356,17 @@
         const showLoaded = () => {
           if (!status) return;
           const topBtn = nextPage > 1
-            ? '<button type="button" class="btn btn-sm shelf-top-btn" id="shelf-back-top">↑ 回到顶部</button>'
+            ? `<button type="button" class="btn btn-sm shelf-top-btn" id="shelf-back-top">${esc(_t('↑ 回到顶部'))}</button>`
             : '';
           if (done) {
-            status.innerHTML = `<span class="shelf-status-pill">已加载全部 <strong>${loadedCount.toLocaleString()}</strong> 部作品</span>${topBtn}`;
+            const doneText = esc(_t('已加载全部 {n} 部作品', { n: '__N__' })).replace('__N__', `<strong>${loadedCount.toLocaleString()}</strong>`);
+            status.innerHTML = `<span class="shelf-status-pill">${doneText}</span>${topBtn}`;
           } else if (useObserver) {
-            status.innerHTML = `<span class="shelf-status-pill">已加载 <strong>${loadedCount.toLocaleString()}</strong> / ${currentTotal.toLocaleString()} 部作品 · 继续下滑自动加载</span>${topBtn}`;
+            const obsText = esc(_t('已加载 {loaded} / {total} 部作品 · 继续下滑自动加载', { loaded: '__L__', total: currentTotal.toLocaleString() })).replace('__L__', `<strong>${loadedCount.toLocaleString()}</strong>`);
+            status.innerHTML = `<span class="shelf-status-pill">${obsText}</span>${topBtn}`;
           } else {
-            status.innerHTML = `<span class="shelf-status-pill">已加载 <strong>${loadedCount.toLocaleString()}</strong> / ${currentTotal.toLocaleString()} 部作品</span><button type="button" class="btn btn-sm" id="shelf-load-more">加载更多</button>${topBtn}`;
+            const manText = esc(_t('已加载 {loaded} / {total} 部作品', { loaded: '__L__', total: currentTotal.toLocaleString() })).replace('__L__', `<strong>${loadedCount.toLocaleString()}</strong>`);
+            status.innerHTML = `<span class="shelf-status-pill">${manText}</span><button type="button" class="btn btn-sm" id="shelf-load-more">${esc(_t('加载更多'))}</button>${topBtn}`;
             const moreBtn = document.getElementById('shelf-load-more');
             if (moreBtn) moreBtn.onclick = loadMore;
           }
@@ -1372,7 +1385,7 @@
           paused = false;
           let shouldContinue = false;
           if (status) {
-            status.innerHTML = '<span class="shelf-status-pill shelf-status-loading"><span class="spinner spinner-sm" aria-hidden="true"></span> 正在加载更多…</span>';
+            status.innerHTML = `<span class="shelf-status-pill shelf-status-loading"><span class="spinner spinner-sm" aria-hidden="true"></span> ${esc(_t('正在加载更多…'))}</span>`;
           }
           try {
             const more = await readPage(nextPage);
@@ -1402,7 +1415,7 @@
           } catch (err) {
             if (!isStillCurrent() || (typeof isAbortError === 'function' && isAbortError(err))) return;
             if (status) {
-              status.innerHTML = `<span class="shelf-status-error">加载失败：${esc(err.message)}</span><button type="button" class="btn btn-sm">重试</button>`;
+              status.innerHTML = `<span class="shelf-status-error">${esc(_t('加载失败：{msg}', { msg: err.message }))}</span><button type="button" class="btn btn-sm">${esc(_t('重试'))}</button>`;
               const retry = status.querySelector('button');
               if (retry) {
                 retry.onclick = () => {
@@ -1489,7 +1502,7 @@
       if (status) {
         const isInitial = !document.getElementById('library-updating');
         status.className = isInitial ? 'empty-box shelf-empty-box' : 'list-status list-status-error';
-        status.innerHTML = `<p>列表加载失败：${esc(err.message)}</p><button type="button" class="btn btn-sm btn-primary">重试</button>`;
+        status.innerHTML = `<p>${esc(_t('列表加载失败：{msg}', { msg: err.message }))}</p><button type="button" class="btn btn-sm btn-primary">${esc(_t('重试'))}</button>`;
         status.querySelector('button').onclick = () => renderLibraries(libraryID, { scrollTop, shelfAnchor });
       }
       if (scrollTop) window.scrollTo({ top: 0, behavior: 'auto' });
@@ -1503,19 +1516,20 @@
   }
 
   function shelfPagerHTML(page, totalPages, top = false) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const suffix = top ? '-top' : '';
     const btn = top ? 'btn btn-sm' : 'btn';
     return `
-      <nav class="${top ? 'shelf-pager-top' : 'pagination'}" aria-label="${top ? '顶部分页' : '底部分页'}">
-        <button type="button" class="${btn}" id="pg-prev${suffix}" aria-label="上一页" ${page <= 0 ? 'disabled' : ''}>← <span class="shelf-pager-label">上一页</span></button>
+      <nav class="${top ? 'shelf-pager-top' : 'pagination'}" aria-label="${esc(top ? _t('顶部分页') : _t('底部分页'))}">
+        <button type="button" class="${btn}" id="pg-prev${suffix}" aria-label="${esc(_t('上一页'))}" ${page <= 0 ? 'disabled' : ''}>← <span class="shelf-pager-label">${esc(_t('上一页'))}</span></button>
         <form class="shelf-page-jump" id="pg-jump${suffix}">
-          ${top ? '' : '<label class="pagination-info" for="pg-input">第</label>'}
-          <input type="text" inputmode="numeric" id="pg-input${suffix}" aria-label="页码" value="${page + 1}">
-          <span class="pagination-info">/ ${top ? '共 ' : ''}${totalPages} 页</span>
-          <button type="submit" class="${btn}">跳转</button>
+          ${top ? '' : `<label class="pagination-info" for="pg-input">${esc(_t('第'))}</label>`}
+          <input type="text" inputmode="numeric" id="pg-input${suffix}" aria-label="${esc(_t('页码'))}" value="${page + 1}">
+          <span class="pagination-info">${esc(top ? _t('/ 共 {total} 页', { total: totalPages }) : _t('/ {total} 页', { total: totalPages }))}</span>
+          <button type="submit" class="${btn}">${esc(_t('跳转'))}</button>
         </form>
-        ${top ? `<span class="pagination-info shelf-pager-position" aria-label="第 ${page + 1} 页，共 ${totalPages} 页">${page + 1} / ${totalPages}</span>` : ''}
-        <button type="button" class="${btn}" id="pg-next${suffix}" aria-label="下一页" ${page + 1 >= totalPages ? 'disabled' : ''}><span class="shelf-pager-label">下一页</span> →</button>
+        ${top ? `<span class="pagination-info shelf-pager-position" aria-label="${esc(_t('第 {page} 页，共 {total} 页', { page: page + 1, total: totalPages }))}">${page + 1} / ${totalPages}</span>` : ''}
+        <button type="button" class="${btn}" id="pg-next${suffix}" aria-label="${esc(_t('下一页'))}" ${page + 1 >= totalPages ? 'disabled' : ''}><span class="shelf-pager-label">${esc(_t('下一页'))}</span> →</button>
       </nav>`;
   }
 
@@ -1567,22 +1581,25 @@
   }
 
   function taxonomyTriggerSummary(includeList, excludeList) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const inc = Array.isArray(includeList) ? includeList : [];
     const exc = Array.isArray(excludeList) ? excludeList : [];
     if (inc.length === 0 && exc.length === 0) {
-      return { text: '全部', title: '全部', hasSelection: false, hasExclude: false };
+      const all = _t('全部');
+      return { text: all, title: all, hasSelection: false, hasExclude: false };
     }
     const parts = [];
-    if (inc.length === 1) parts.push(`含 ${inc[0]}`);
-    else if (inc.length > 1) parts.push(`含 ${inc.length} 项`);
-    if (exc.length === 1) parts.push(`排 ${exc[0]}`);
-    else if (exc.length > 1) parts.push(`排 ${exc.length} 项`);
+    if (inc.length === 1) parts.push(_t('含 {val}', { val: inc[0] }));
+    else if (inc.length > 1) parts.push(_t('含 {n} 项', { n: inc.length }));
+    if (exc.length === 1) parts.push(_t('排 {val}', { val: exc[0] }));
+    else if (exc.length > 1) parts.push(_t('排 {n} 项', { n: exc.length }));
+    const sep = _t('、');
     const titleParts = [];
-    if (inc.length) titleParts.push(`包含：${inc.join('、')}`);
-    if (exc.length) titleParts.push(`排除：${exc.join('、')}`);
+    if (inc.length) titleParts.push(_t('包含：{items}', { items: inc.join(sep) }));
+    if (exc.length) titleParts.push(_t('排除：{items}', { items: exc.join(sep) }));
     return {
       text: parts.join(' · '),
-      title: titleParts.join('；'),
+      title: titleParts.join(_t('；')),
       hasSelection: true,
       hasExclude: exc.length > 0,
     };
@@ -1613,6 +1630,7 @@
   // debounced full-library search, IME composition guard, and mid-tier Escape capture
   // (yields to confirmModal and stops propagation before openModal).
   function createTaxonomyFilterPicker({ kind, label, trigger, include = [], exclude = [], fetchStats, isStillCurrent, onChange }) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (!trigger) return null;
     let isOpen = false;
     let panel = null;
@@ -1686,18 +1704,18 @@
       panel = document.createElement('div');
       panel.className = 'tax-picker-popover';
       panel.setAttribute('role', 'dialog');
-      panel.setAttribute('aria-label', `${label}筛选（支持包含与排除）`);
+      panel.setAttribute('aria-label', _t('{label}筛选（支持包含与排除）', { label }));
       panel.setAttribute('data-tax-picker', kind);
       panel.innerHTML = `
         <div class="tax-picker-search-wrap">
-          <input type="search" class="tax-picker-search" placeholder="搜索${esc(label)}（支持繁简/全库检索）…" aria-label="搜索${esc(label)}" autocomplete="off">
+          <input type="search" class="tax-picker-search" placeholder="${esc(_t('搜索{label}（支持繁简/全库检索）…', { label }))}" aria-label="${esc(_t('搜索{label}', { label }))}" autocomplete="off">
         </div>
-        <div class="tax-picker-list" role="listbox" aria-label="${esc(label)}列表">
-          <div class="tax-picker-empty">正在加载热门${esc(label)}…</div>
+        <div class="tax-picker-list" role="listbox" aria-label="${esc(_t('{label}列表', { label }))}">
+          <div class="tax-picker-empty">${esc(_t('正在加载热门{label}…', { label }))}</div>
         </div>
         <div class="tax-picker-foot">
-          <span class="tax-picker-meta">正在统计…</span>
-          ${include.length + exclude.length > 0 ? '<button type="button" class="btn btn-sm tax-picker-clear-btn">清空</button>' : ''}
+          <span class="tax-picker-meta">${esc(_t('正在统计…'))}</span>
+          ${include.length + exclude.length > 0 ? `<button type="button" class="btn btn-sm tax-picker-clear-btn">${esc(_t('清空'))}</button>` : ''}
         </div>`;
 
       const host = (document.body && typeof document.body.appendChild === 'function') ? document.body : null;
@@ -1754,7 +1772,7 @@
         activeIndex = rows.length > 0 ? 0 : -1;
 
         if (rows.length === 0) {
-          listEl.innerHTML = `<div class="tax-picker-empty">${term ? `未找到匹配「${esc(term)}」的${esc(label)}` : `暂无可用${esc(label)}`}</div>`;
+          listEl.innerHTML = `<div class="tax-picker-empty">${esc(term ? _t('未找到匹配「{term}」的{label}', { term, label }) : _t('暂无可用{label}', { label }))}</div>`;
         } else {
           listEl.innerHTML = rows.map((item, idx) => {
             const isInc = include.includes(item.name);
@@ -1763,15 +1781,15 @@
             const activeCls = idx === activeIndex ? ' tax-picker-item-active' : '';
             const countBadge = item.count !== null
               ? `<span class="tax-picker-count">${item.count.toLocaleString()}</span>`
-              : '<span class="tax-picker-count">已选</span>';
+              : `<span class="tax-picker-count">${esc(_t('已选'))}</span>`;
             return `<div class="tax-picker-item${stateCls}${activeCls}" role="option" data-tax-idx="${idx}" data-tax-name="${esc(item.name)}">
               <button type="button" class="tax-picker-name-btn" data-tax-act="include" data-tax-val="${esc(item.name)}" title="${esc(item.name)}">
                 <span class="tax-picker-name">${esc(item.name)}</span>
                 ${countBadge}
               </button>
               <div class="tax-picker-btns">
-                <button type="button" class="tax-picker-act tax-picker-inc${isInc ? ' active' : ''}" data-tax-act="include" data-tax-val="${esc(item.name)}" aria-pressed="${isInc ? 'true' : 'false'}" title="包含「${esc(item.name)}」">+ 含</button>
-                <button type="button" class="tax-picker-act tax-picker-exc${isExc ? ' active' : ''}" data-tax-act="exclude" data-tax-val="${esc(item.name)}" aria-pressed="${isExc ? 'true' : 'false'}" title="排除「${esc(item.name)}」">− 排</button>
+                <button type="button" class="tax-picker-act tax-picker-inc${isInc ? ' active' : ''}" data-tax-act="include" data-tax-val="${esc(item.name)}" aria-pressed="${isInc ? 'true' : 'false'}" title="${esc(_t('包含「{name}」', { name: item.name }))}">${esc(_t('+ 含'))}</button>
+                <button type="button" class="tax-picker-act tax-picker-exc${isExc ? ' active' : ''}" data-tax-act="exclude" data-tax-val="${esc(item.name)}" aria-pressed="${isExc ? 'true' : 'false'}" title="${esc(_t('排除「{name}」', { name: item.name }))}">${esc(_t('− 排'))}</button>
               </div>
             </div>`;
           }).join('');
@@ -1787,11 +1805,13 @@
         }
         if (metaEl) {
           if (term) {
-            metaEl.textContent = `匹配 ${apiItems.length} 项${truncated ? '（前 ' + apiItems.length + ' 项）' : ''} · 全库共 ${totalUnique.toLocaleString()} 个${label}`;
+            metaEl.textContent = truncated
+              ? _t('匹配 {n} 项（前 {n} 项） · 全库共 {total} 个{label}', { n: apiItems.length, total: totalUnique.toLocaleString(), label })
+              : _t('匹配 {n} 项 · 全库共 {total} 个{label}', { n: apiItems.length, total: totalUnique.toLocaleString(), label });
           } else if (truncated) {
-            metaEl.textContent = `热门前 ${apiItems.length} · 共 ${totalUnique.toLocaleString()} 个${label}，可搜索全库`;
+            metaEl.textContent = _t('热门前 {n} · 共 {total} 个{label}，可搜索全库', { n: apiItems.length, total: totalUnique.toLocaleString(), label });
           } else {
-            metaEl.textContent = `共 ${totalUnique.toLocaleString()} 个${label}`;
+            metaEl.textContent = _t('共 {total} 个{label}', { total: totalUnique.toLocaleString(), label });
           }
         }
         positionPanel();
@@ -1800,7 +1820,7 @@
       const runFetch = async (term) => {
         const mySeq = ++fetchSeq;
         if (listEl && term) {
-          listEl.innerHTML = `<div class="tax-picker-empty">正在搜索「${esc(term)}」…</div>`;
+          listEl.innerHTML = `<div class="tax-picker-empty">${esc(_t('正在搜索「{term}」…', { term }))}</div>`;
         }
         try {
           const stats = await fetchStats(term);
@@ -1809,8 +1829,8 @@
         } catch (err) {
           if (!isOpen || mySeq !== fetchSeq) return;
           if (typeof isAbortError === 'function' && isAbortError(err)) return;
-          if (listEl) listEl.innerHTML = `<div class="tax-picker-empty tax-picker-error">加载失败：${esc((err && err.message) || '请重试')}</div>`;
-          if (metaEl) metaEl.textContent = '加载失败';
+          if (listEl) listEl.innerHTML = `<div class="tax-picker-empty tax-picker-error">${esc(_t('加载失败：{msg}', { msg: (err && err.message) || _t('请重试') }))}</div>`;
+          if (metaEl) metaEl.textContent = _t('加载失败');
         }
       };
 
@@ -1929,6 +1949,7 @@
   // library pills (excludes "全部书库", excludes destructive Delete per 1A, ignores
   // touch long-press, and reuses createLibraryActionController with navigateOnTaskStart:false).
   function bindShelfLibraryContextMenu({ stripEl, activeLibraryID, libraries = [], isStillCurrent, onMutated }) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (!stripEl || typeof stripEl.addEventListener !== 'function') return;
     const libMap = new Map((libraries || []).map((l) => [l.id, l]));
     let lastPointerType = '';
@@ -1962,7 +1983,7 @@
           const { ctl, adminLib } = await loadFullController(lib.id);
           if (typeof isStillCurrent === 'function' && !isStillCurrent()) return;
           if (!adminLib) {
-            if (typeof toast === 'function') toast('未找到该书库或书库已被删除', 'error');
+            if (typeof toast === 'function') toast(_t('未找到该书库或书库已被删除'), 'error');
             return;
           }
           if (act === 'sweep') {
@@ -1994,7 +2015,7 @@
           await ctl.toggleHideLibrary(quickLib, false);
         }
       } catch (err) {
-        if (typeof toast === 'function') toast((err && err.message) || '书库操作失败', 'error');
+        if (typeof toast === 'function') toast((err && err.message) || _t('书库操作失败'), 'error');
       }
     };
 
@@ -2011,17 +2032,17 @@
       menu.id = 'shelf-lib-context-menu';
       menu.className = 'action-menu-panel shelf-lib-ctx-menu';
       menu.setAttribute('role', 'menu');
-      menu.setAttribute('aria-label', `书库 ${lib.name} 快捷管理`);
+      menu.setAttribute('aria-label', _t('书库 {name} 快捷管理', { name: lib.name }));
       menu.setAttribute('data-lib-id', lib.id);
       menu.innerHTML = `
         <div class="action-menu-group-label">${esc(lib.name)}</div>
-        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="sweep">一键全流程</button>
-        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="scan">${isUnion ? '重建联合书库' : '扫描书库'}</button>
-        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="scrape">元数据刮削</button>
-        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="cover">同步封面</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="sweep">${esc(_t('一键全流程'))}</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="scan">${esc(isUnion ? _t('重建联合书库') : _t('扫描书库'))}</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="scrape">${esc(_t('元数据刮削'))}</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="cover">${esc(_t('同步封面'))}</button>
         <div class="action-menu-divider"></div>
-        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="edit">编辑配置</button>
-        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="hide">隐藏此书库</button>`;
+        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="edit">${esc(_t('编辑配置'))}</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="hide">${esc(_t('隐藏此书库'))}</button>`;
 
       const host = (document.body && typeof document.body.appendChild === 'function') ? document.body : null;
       if (host) host.appendChild(menu);

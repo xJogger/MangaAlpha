@@ -25,6 +25,7 @@
   // --- AI Agent One-Click Authorization Page (/agent-auth/:requestID) ---
 
   async function renderAgentAuthPage(requestID) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
     const reqSeq = (state.agentAuthReqSeq = (state.agentAuthReqSeq || 0) + 1);
     const uid = state.auth?.userId || '';
@@ -33,17 +34,17 @@
       return curSeq === seq && reqSeq === state.agentAuthReqSeq && (state.auth?.userId || '') === uid && (!el || el.isConnected !== false);
     };
     if (!isAdminUser()) {
-      document.title = '权限不足 · MangaAlpha';
+      document.title = _t('权限不足 · MangaAlpha');
       renderShell('account', `
         <div class="card" style="max-width:520px;margin:24px auto;text-align:center">
-          <h2 style="margin:0 0 8px">需要管理员权限</h2>
-          <p style="font-size:13px;color:var(--text-secondary);margin:0 0 16px">AI Agent 管理授权仅限管理员账号批准。请切换为管理员账号后再访问此链接。</p>
-          <a href="/" data-nav class="btn btn-primary">返回书架首页</a>
+          <h2 style="margin:0 0 8px">${esc(_t('需要管理员权限'))}</h2>
+          <p style="font-size:13px;color:var(--text-secondary);margin:0 0 16px">${esc(_t('AI Agent 管理授权仅限管理员账号批准。请切换为管理员账号后再访问此链接。'))}</p>
+          <a href="/" data-nav class="btn btn-primary">${esc(_t('返回书架首页'))}</a>
         </div>`);
       return;
     }
-    document.title = 'AI Agent 授权确认 · MangaAlpha';
-    renderShell('admin', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载授权请求…</p></div>`);
+    document.title = _t('AI Agent 授权确认 · MangaAlpha');
+    renderShell('admin', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>${esc(_t('正在加载授权请求…'))}</p></div>`);
     const content = document.getElementById('page-content');
     if (!content) return;
 
@@ -69,41 +70,41 @@
       if (!isAgentAuthCurrent(content)) return;
       const isPending = req.status === 'pending';
       const defaultKeyName = `AI Agent · ${req.clientName || 'Assistant'}`;
+      const accountKeyLink = `<a href="/account" data-nav style="color:var(--accent)">${esc(_t('「账号设置 → 我的 API Key」'))}</a>`;
       content.innerHTML = `
         <div class="card" style="max-width:560px;margin:24px auto">
           <div class="section-head" style="margin-bottom:10px">
-            <h2 style="margin:0;font-size:20px">AI Agent 授权确认</h2>
+            <h2 style="margin:0;font-size:20px">${esc(_t('AI Agent 授权确认'))}</h2>
             <span id="agent-auth-status-badge" class="badge ${req.status === 'approved' || req.status === 'consumed' ? 'badge-success' : req.status === 'rejected' ? 'badge-danger' : 'badge-accent'}">
-              ${req.status === 'pending' ? '等待批准' : req.status === 'approved' ? '已批准（等待 Agent 领取）' : req.status === 'consumed' ? '已批准并已被领取' : '已拒绝'}
+              ${esc(req.status === 'pending' ? _t('等待批准') : req.status === 'approved' ? _t('已批准（等待 Agent 领取）') : req.status === 'consumed' ? _t('已批准并已被领取') : _t('已拒绝'))}
             </span>
           </div>
           <div style="padding:14px 16px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border);text-align:center;margin-bottom:14px">
-            <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px">安全核对码（请确认与 AI Agent 对话中展示的完全一致）</div>
+            <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px">${esc(_t('安全核对码（请确认与 AI Agent 对话中展示的完全一致）'))}</div>
             <div style="font-size:28px;font-weight:800;letter-spacing:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--accent)">${esc(req.verificationCode)}</div>
           </div>
           <div style="display:grid;gap:6px;font-size:13px;color:var(--text-secondary);margin-bottom:14px">
-            <div>申请客户端：<strong style="color:var(--text)">${esc(req.clientName)}</strong></div>
-            <div>申请用途：<strong style="color:var(--text)">${esc(req.purpose)}</strong></div>
-            <div>请求来源 IP：<code>${esc(req.clientIp || '—')}</code> · 过期时间：${esc(fmtTime(req.expiresAt))}</div>
+            <div>${esc(_t('申请客户端：'))}<strong style="color:var(--text)">${esc(req.clientName)}</strong></div>
+            <div>${esc(_t('申请用途：'))}<strong style="color:var(--text)">${esc(req.purpose)}</strong></div>
+            <div>${_t('请求来源 IP：{ip} · 过期时间：{expires}', { ip: `<code>${esc(req.clientIp || '—')}</code>`, expires: esc(fmtTime(req.expiresAt)) })}</div>
           </div>
           <div style="font-size:12px;color:var(--text-muted);line-height:1.6;padding:8px 10px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border);margin-bottom:14px">
-            批准后将自动签发一个专属 API Key 并一次性交付给该 AI Agent（不暴露你的登录密码）。你随时可以在
-            <a href="/account" data-nav style="color:var(--accent)">「账号设置 → 我的 API Key」</a> 查看或吊销。
+            ${_t('批准后将自动签发一个专属 API Key 并一次性交付给该 AI Agent（不暴露你的登录密码）。你随时可以在 {link} 查看或吊销。', { link: accountKeyLink })}
           </div>
           ${isPending ? `
             <div class="field" style="margin-bottom:14px">
-              <label>API Key 备注名称（方便后续在「账号设置」识别与吊销）</label>
+              <label>${esc(_t('API Key 备注名称（方便后续在「账号设置」识别与吊销）'))}</label>
               <input type="text" id="agent-auth-key-name" value="${esc(defaultKeyName)}" maxlength="80">
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
-              <button type="button" class="btn btn-primary" id="agent-auth-approve">批准授权并签发 API Key</button>
-              <button type="button" class="btn" id="agent-auth-reject">拒绝请求</button>
-              <a href="/admin?tab=bangumi" data-nav class="btn">返回管理后台</a>
+              <button type="button" class="btn btn-primary" id="agent-auth-approve">${esc(_t('批准授权并签发 API Key'))}</button>
+              <button type="button" class="btn" id="agent-auth-reject">${esc(_t('拒绝请求'))}</button>
+              <a href="/admin?tab=bangumi" data-nav class="btn">${esc(_t('返回管理后台'))}</a>
             </div>
           ` : `
             <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
-              <a href="/account" data-nav class="btn btn-primary">查看 / 管理 API Key</a>
-              <a href="/admin?tab=bangumi" data-nav class="btn">返回元数据刮削</a>
+              <a href="/account" data-nav class="btn btn-primary">${esc(_t('查看 / 管理 API Key'))}</a>
+              <a href="/admin?tab=bangumi" data-nav class="btn">${esc(_t('返回元数据刮削'))}</a>
             </div>
           `}
           <div id="agent-auth-result" style="margin-top:14px"></div>
@@ -124,36 +125,36 @@
               body: { keyName },
             });
             if (!isAgentAuthCurrent(content)) return;
-            toast('已批准授权并签发 API Key');
+            toast(_t('已批准授权并签发 API Key'));
             const stBadge = document.getElementById('agent-auth-status-badge');
             if (stBadge) {
               stBadge.className = 'badge badge-success';
-              stBadge.textContent = '已批准（等待 Agent 领取）';
+              stBadge.textContent = _t('已批准（等待 Agent 领取）');
             }
             if (resultBox) {
               resultBox.innerHTML = `
                 <div style="padding:12px 14px;border-radius:10px;background:var(--success-soft);border:1px solid var(--success)">
-                  <div style="font-size:13px;font-weight:700;color:var(--success);margin-bottom:6px">✅ 授权已批准！支持自动轮询的 AI Agent 正在自动领取密钥并开始匹配。</div>
-                  <div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px">如果你的 Agent 处于纯网页对话环境不支持自动轮询，也可点击下方按钮手动复制密钥发回对话（此完整密钥仅显示一次）：</div>
+                  <div style="font-size:13px;font-weight:700;color:var(--success);margin-bottom:6px">${esc(_t('✅ 授权已批准！支持自动轮询的 AI Agent 正在自动领取密钥并开始匹配。'))}</div>
+                  <div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px">${esc(_t('如果你的 Agent 处于纯网页对话环境不支持自动轮询，也可点击下方按钮手动复制密钥发回对话（此完整密钥仅显示一次）：'))}</div>
                   <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
                     <code class="code-box" style="flex:1;min-width:200px;margin:0;user-select:all">${esc(res.key)}</code>
-                    <button type="button" class="btn btn-sm btn-primary" id="agent-auth-copy-key">复制密钥</button>
+                    <button type="button" class="btn btn-sm btn-primary" id="agent-auth-copy-key">${esc(_t('复制密钥'))}</button>
                   </div>
                   <div style="margin-top:10px;font-size:12px">
-                    <a href="/account" data-nav style="color:var(--accent)">前往「账号设置」查看 / 随时吊销 →</a>
+                    <a href="/account" data-nav style="color:var(--accent)">${esc(_t('前往「账号设置」查看 / 随时吊销 →'))}</a>
                   </div>
                 </div>`;
               const copyBtn = document.getElementById('agent-auth-copy-key');
               if (copyBtn) {
                 copyBtn.onclick = async () => {
                   const ok = await copySafe(res.key);
-                  toast(ok ? '已复制 API Key' : '请手动选中复制', ok ? 'info' : 'error');
+                  toast(ok ? _t('已复制 API Key') : _t('请手动选中复制'), ok ? 'info' : 'error');
                 };
               }
             }
           } catch (err) {
             if (!isAgentAuthCurrent(content)) return;
-            toast(err.message || '批准失败', 'error');
+            toast(err.message || _t('批准失败'), 'error');
             approveBtn.disabled = false;
             rejectBtn.disabled = false;
           }
@@ -164,11 +165,11 @@
           try {
             await api(`/admin/api/agent/auth-requests/${encodeURIComponent(requestID)}/reject`, { method: 'POST' });
             if (!isAgentAuthCurrent(content)) return;
-            toast('已拒绝该授权请求');
+            toast(_t('已拒绝该授权请求'));
             renderAgentAuthPage(requestID);
           } catch (err) {
             if (!isAgentAuthCurrent(content)) return;
-            toast(err.message || '操作失败', 'error');
+            toast(err.message || _t('操作失败'), 'error');
             approveBtn.disabled = false;
             rejectBtn.disabled = false;
           }
@@ -178,28 +179,29 @@
       if (!isAgentAuthCurrent(content)) return;
       content.innerHTML = `
         <div class="card" style="max-width:520px;margin:24px auto;text-align:center">
-          <h2 style="margin:0 0 8px">授权请求不可用</h2>
-          <p style="font-size:13px;color:var(--text-secondary);margin:0 0 16px">${esc(err.message || '授权请求不存在或已过期，请让 AI Agent 重新发起申请。')}</p>
-          <a href="/account" data-nav class="btn btn-primary">前往「账号设置」</a>
-          <a href="/admin?tab=bangumi" data-nav class="btn" style="margin-left:8px">返回元数据刮削</a>
+          <h2 style="margin:0 0 8px">${esc(_t('授权请求不可用'))}</h2>
+          <p style="font-size:13px;color:var(--text-secondary);margin:0 0 16px">${esc(err.message || _t('授权请求不存在或已过期，请让 AI Agent 重新发起申请。'))}</p>
+          <a href="/account" data-nav class="btn btn-primary">${esc(_t('前往「账号设置」'))}</a>
+          <a href="/admin?tab=bangumi" data-nav class="btn" style="margin-left:8px">${esc(_t('返回元数据刮削'))}</a>
         </div>`;
     }
   }
 
   window.addEventListener('message', (event) => {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (event.origin !== location.origin) return;
     const data = event.data;
     if (!data) return;
     if (data.type === 'MANGAALPHA_USERSCRIPT_PAIRED' && data.ok) {
-      toast('油猴脚本已自动接收并保存专属 Key');
+      toast(_t('油猴脚本已自动接收并保存专属 Key'));
       const stEl = document.getElementById('bgm-us-status');
       if (stEl) {
-        stEl.innerHTML = `<span style="color:var(--success)">✅ 油猴脚本已成功保存服务器地址与专属 Key，现在打开任意 Bangumi 条目页即可生效。</span>`;
+        stEl.innerHTML = `<span style="color:var(--success)">${esc(_t('✅ 油猴脚本已成功保存服务器地址与专属 Key，现在打开任意 Bangumi 条目页即可生效。'))}</span>`;
       }
       return;
     }
     if (data.type !== 'MANGAALPHA_BGM_OAUTH_DONE') return;
-    toast(data.message || (data.ok ? 'Bangumi OAuth 授权成功' : 'Bangumi OAuth 授权失败'), data.ok ? 'ok' : 'error');
+    toast(data.message || (data.ok ? _t('Bangumi OAuth 授权成功') : _t('Bangumi OAuth 授权失败')), data.ok ? 'ok' : 'error');
     if (location.pathname === '/account' || location.pathname === '/account/') {
       renderAccountPage();
       return;
@@ -210,7 +212,7 @@
         void runAdminSubRender('bangumi', target, () => renderAdminBangumi(target));
       } else {
         renderAdminBangumi(target).catch((err) => {
-          if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
+          if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || _t('刷新失败'), 'error');
         });
       }
     }
@@ -934,6 +936,7 @@
   }
 
   function patchSeriesCardProgress(cardEl, seriesObj) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (!cardEl || !seriesObj) return;
     const thumb = cardEl.querySelector('.poster-thumb');
     if (!thumb) return;
@@ -960,7 +963,7 @@
         thumb.appendChild(unreadBadge);
       }
       unreadBadge.textContent = String(unread);
-      unreadBadge.setAttribute('title', `${unread} 册未读`);
+      unreadBadge.setAttribute('title', _t('{count} 册未读', { count: unread }));
     } else if (unreadBadge) {
       removeEl(unreadBadge);
     }
@@ -971,7 +974,7 @@
         pendingBadge = document.createElement('span');
         pendingBadge.className = 'poster-badge-bottom-right';
         pendingBadge.setAttribute('data-pending-sync-series', String(seriesObj.id || ''));
-        pendingBadge.textContent = '待同步';
+        pendingBadge.textContent = _t('待同步');
         thumb.appendChild(pendingBadge);
       }
     } else if (pendingBadge) {
@@ -987,7 +990,7 @@
         progressBar.appendChild(fill);
         thumb.appendChild(progressBar);
       }
-      progressBar.setAttribute('title', `已读 ${read} / ${total} 册`);
+      progressBar.setAttribute('title', _t('已读 {read} / {total} 册', { read, total }));
       let fill = progressBar.querySelector('span');
       if (!fill) {
         fill = document.createElement('span');
@@ -1000,6 +1003,7 @@
   }
 
   function applyOptimisticOneShotProgress(detail) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const hero = document.querySelector('.detail-hero[data-oneshot-detail="1"]');
     if (!hero) return;
     const bookId = hero.getAttribute('data-oneshot-book-id') || '';
@@ -1012,7 +1016,7 @@
     const completed = entry.completed ?? (total > 0 && page >= total);
     const link = hero.querySelector('[data-oneshot-read-link]');
     if (link) {
-      const label = completed ? '重新阅读' : `继续阅读（第 ${page} 页）`;
+      const label = completed ? _t('重新阅读') : _t('继续阅读（第 {page} 页）', { page });
       link.setAttribute('title', label);
       link.innerHTML = `<span class="btn-part-fixed">▶\u00a0${esc(label)}</span>`;
       const href = link.getAttribute('href') || '';
@@ -1023,11 +1027,12 @@
     const badge = hero.querySelector('[data-oneshot-read-badge]');
     if (badge) {
       badge.className = completed ? 'badge badge-success' : 'badge badge-accent';
-      badge.textContent = completed ? '已读完' : `阅读中 · 第 ${page}${total > 0 ? ` / ${total}` : ''} 页`;
+      badge.textContent = completed ? _t('已读完') : (total > 0 ? _t('阅读中 · 第 {page} / {total} 页', { page, total }) : _t('阅读中 · 第 {page} 页', { page }));
     }
   }
 
   async function handleReaderReturn(detail, { failOnAccessError = false, timeoutMs = 0, skipReplay = false } = {}) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const uid = currentUserId();
     if (!uid) return;
     const payload = detail && typeof detail === 'object' ? detail : {};
@@ -1233,7 +1238,7 @@
         }
         const countChip = document.getElementById('shelf-count');
         if (countChip && res && typeof res.totalElements === 'number') {
-          countChip.innerHTML = `共 <strong>${res.totalElements.toLocaleString()}</strong> 部作品`;
+          countChip.innerHTML = _t('共 {count} 部作品', { count: `<strong>${res.totalElements.toLocaleString()}</strong>` });
         }
         restoreScroll();
         return;
@@ -1297,7 +1302,7 @@
           timeoutMs: explicitTimeoutMs,
           controller: timeoutController,
           code: 'BFCACHE_REFRESH_TIMEOUT',
-          message: '连接超时，无法刷新页面内容',
+          message: _t('连接超时，无法刷新页面内容'),
         });
       } else {
         await runReaderReturnTasks();
@@ -1411,8 +1416,9 @@
     return 8000;
   }
 
-  function createTimeoutError(code = 'REQUEST_TIMEOUT', message = '连接超时，请稍后重试') {
-    const err = new Error(message || '连接超时，请稍后重试');
+  function createTimeoutError(code = 'REQUEST_TIMEOUT', message = '') {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
+    const err = new Error(message || _t('连接超时，请稍后重试'));
     err.code = code || 'REQUEST_TIMEOUT';
     err.isTimeout = true;
     return err;
@@ -1422,8 +1428,10 @@
     timeoutMs = 8000,
     controller = null,
     code = 'REQUEST_TIMEOUT',
-    message = '连接超时，请稍后重试',
+    message = '',
   } = {}) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
+    const msg = message || _t('连接超时，请稍后重试');
     const ms = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
     const activeController = controller || (ms > 0 && typeof AbortController === 'function' ? new AbortController() : null);
     const signal = activeController ? activeController.signal : undefined;
@@ -1442,7 +1450,7 @@
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => {
         timedOut = true;
-        const timeoutErr = createTimeoutError(code, message);
+        const timeoutErr = createTimeoutError(code, msg);
         if (activeController && typeof activeController.abort === 'function') {
           try { activeController.abort(); } catch (_) { /* ignore */ }
         }
@@ -1451,7 +1459,7 @@
     });
     const taskPromise = runTask().catch((err) => {
       if (timedOut) {
-        throw createTimeoutError(code, message);
+        throw createTimeoutError(code, msg);
       }
       throw err;
     });
@@ -1493,46 +1501,49 @@
   }
 
   function renderRetryActionsLock(retryBtn, run) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (!retryBtn) return;
     let busy = false;
     retryBtn.disabled = false;
-    retryBtn.textContent = '重试';
+    retryBtn.textContent = _t('重试');
     retryBtn.onclick = () => {
       if (busy || retryBtn.disabled) return;
       busy = true;
       retryBtn.disabled = true;
-      retryBtn.textContent = '重试中…';
+      retryBtn.textContent = _t('重试中…');
       return Promise.resolve(run()).finally(() => {
         busy = false;
         if (retryBtn.isConnected !== false) {
           retryBtn.disabled = false;
-          retryBtn.textContent = '重试';
+          retryBtn.textContent = _t('重试');
         }
       });
     };
   }
 
   async function fetchBfcacheAuthStatus(authTimeoutMs) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const hasExplicit = Number(authTimeoutMs) > 0 || (typeof state !== 'undefined' && Number(state?.authTimeoutMs) > 0);
     const ms = hasExplicit ? resolveAuthTimeoutMs(authTimeoutMs) : (typeof AbortController === 'function' ? resolveAuthTimeoutMs() : 0);
     if (ms <= 0) return api('/admin/api/auth/status', { allow401: true });
     return withRequestTimeout(
       (signal) => api('/admin/api/auth/status', signal ? { allow401: true, signal } : { allow401: true }),
-      { timeoutMs: ms, code: 'AUTH_STATUS_TIMEOUT', message: '登录状态复核超时，请稍后重试。' },
+      { timeoutMs: ms, code: 'AUTH_STATUS_TIMEOUT', message: _t('登录状态复核超时，请稍后重试。') },
     );
   }
 
   function renderBfcacheVisibilityRetry(err, authTimeoutMs) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const isTimeout = Boolean(err && (err.isTimeout || err.code === 'BFCACHE_REFRESH_TIMEOUT' || err.code === 'REQUEST_TIMEOUT'));
-    const rawMsg = isTimeout ? '连接超时，请稍后重试' : (err?.message ? String(err.message) : '网络异常');
+    const rawMsg = isTimeout ? _t('连接超时，请稍后重试') : (err?.message ? String(err.message) : _t('网络异常'));
     const safeMsg = typeof esc === 'function' ? esc(rawMsg) : rawMsg;
     const body = `
       <section class="section">
         <div class="empty-box">
-          <p style="margin:0 0 12px">暂时无法验证当前页面的最新内容与访问权限：${safeMsg}</p>
+          <p style="margin:0 0 12px">${typeof esc === 'function' ? esc(_t('暂时无法验证当前页面的最新内容与访问权限：{error}', { error: rawMsg })) : _t('暂时无法验证当前页面的最新内容与访问权限：{error}', { error: safeMsg })}</p>
           <div style="display:flex;justify-content:center;flex-wrap:wrap;gap:8px">
-            <button type="button" class="btn btn-primary btn-sm" id="btn-bfcache-retry">重试</button>
-            <a href="/" data-nav class="btn btn-sm">返回书架首页</a>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-bfcache-retry">${typeof esc === 'function' ? esc(_t('重试')) : _t('重试')}</button>
+            <a href="/" data-nav class="btn btn-sm">${typeof esc === 'function' ? esc(_t('返回书架首页')) : _t('返回书架首页')}</a>
           </div>
         </div>
       </section>`;
@@ -1564,21 +1575,22 @@
   }
 
   function renderBfcacheAuthRetry(err, authTimeoutMs, expectedSeq) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const isTimeout = Boolean(err && (err.isTimeout || err.code === 'AUTH_STATUS_TIMEOUT' || err.code === 'REQUEST_TIMEOUT'));
     const msg = isTimeout
-      ? '登录状态复核超时，请稍后重试。'
-      : '暂时无法验证登录状态，请检查网络或稍后重试。';
+      ? _t('登录状态复核超时，请稍后重试。')
+      : _t('暂时无法验证登录状态，请检查网络或稍后重试。');
     const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
     if (appEl) {
       appEl.innerHTML = `
         <div class="auth-screen">
           <div class="auth-card">
-            <h2 style="margin:0 0 8px">登录状态复核失败</h2>
-            <p style="margin:0 0 16px;color:var(--text-secondary)">${msg}</p>
+            <h2 style="margin:0 0 8px">${typeof esc === 'function' ? esc(_t('登录状态复核失败')) : _t('登录状态复核失败')}</h2>
+            <p style="margin:0 0 16px;color:var(--text-secondary)">${typeof esc === 'function' ? esc(msg) : msg}</p>
             <div style="display:flex;flex-wrap:wrap;gap:8px">
-              <button type="button" class="btn btn-primary" id="btn-bfcache-retry">重试</button>
-              <a href="/" data-nav class="btn">返回首页</a>
-              <a href="/login" data-nav class="btn">前往登录</a>
+              <button type="button" class="btn btn-primary" id="btn-bfcache-retry">${typeof esc === 'function' ? esc(_t('重试')) : _t('重试')}</button>
+              <a href="/" data-nav class="btn">${typeof esc === 'function' ? esc(_t('返回首页')) : _t('返回首页')}</a>
+              <a href="/login" data-nav class="btn">${typeof esc === 'function' ? esc(_t('前往登录')) : _t('前往登录')}</a>
             </div>
           </div>
         </div>`;
@@ -1589,12 +1601,12 @@
     if (retryBtn) {
       let busy = false;
       retryBtn.disabled = false;
-      retryBtn.textContent = '重试';
+      retryBtn.textContent = _t('重试');
       retryBtn.onclick = async () => {
         if (busy || retryBtn.disabled) return;
         busy = true;
         retryBtn.disabled = true;
-        retryBtn.textContent = '复核中…';
+        retryBtn.textContent = _t('复核中…');
         try {
           const st = await fetchBfcacheAuthStatus(authTimeoutMs);
           if (expectedSeq !== routeSeq) return;
@@ -1830,6 +1842,7 @@
 
   let routeSeq = 0;
   async function route({ reuseAuth = false, scrollTop = false, shelfAnchor = undefined, authTimeoutMs = undefined } = {}) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (shelfAnchor === undefined) {
       try {
         shelfAnchor = (typeof history !== 'undefined' && history.state) ? (history.state.shelfAnchor ?? null) : null;
@@ -1879,7 +1892,7 @@
           const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
           let timer = null;
           let timedOut = false;
-          const mkTimeout = () => Object.assign(new Error('登录状态复核超时，请稍后重试。'), { code: 'AUTH_STATUS_TIMEOUT', isTimeout: true });
+          const mkTimeout = () => Object.assign(new Error(_t('登录状态复核超时，请稍后重试。')), { code: 'AUTH_STATUS_TIMEOUT', isTimeout: true });
           const tp = new Promise((_, rej) => {
             timer = setTimeout(() => {
               timedOut = true;
@@ -1924,11 +1937,11 @@
           renderBfcacheAuthRetry(authErr, ms || 8000, seq);
         } else {
           const msg = (authErr.isTimeout || authErr.code === 'AUTH_STATUS_TIMEOUT' || authErr.code === 'REQUEST_TIMEOUT')
-            ? '连接超时，请稍后重试。'
-            : '暂时无法验证登录状态，请检查网络或稍后重试。';
+            ? _t('连接超时，请稍后重试。')
+            : _t('暂时无法验证登录状态，请检查网络或稍后重试。');
           const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
           if (appEl) {
-            appEl.innerHTML = `<div class="auth-screen"><div class="auth-card"><h2>登录状态复核失败</h2><p>${msg}</p><button type="button" class="btn btn-primary" id="btn-bfcache-retry">重试</button><a href="/" data-nav class="btn">返回首页</a></div></div>`;
+            appEl.innerHTML = `<div class="auth-screen"><div class="auth-card"><h2>${typeof esc === 'function' ? esc(_t('登录状态复核失败')) : _t('登录状态复核失败')}</h2><p>${typeof esc === 'function' ? esc(msg) : msg}</p><button type="button" class="btn btn-primary" id="btn-bfcache-retry">${typeof esc === 'function' ? esc(_t('重试')) : _t('重试')}</button><a href="/" data-nav class="btn">${typeof esc === 'function' ? esc(_t('返回首页')) : _t('返回首页')}</a></div></div>`;
             if (appEl.style) appEl.style.visibility = '';
             appEl.removeAttribute?.('inert');
           }
@@ -1941,7 +1954,7 @@
               if (!busy && !btn.disabled) {
                 busy = true;
                 btn.disabled = true;
-                btn.textContent = '复核中…';
+                btn.textContent = _t('复核中…');
                 return Promise.resolve(route({ reuseAuth: false, scrollTop, shelfAnchor, authTimeoutMs })).finally(() => {
                   busy = false;
                 });
@@ -2128,15 +2141,15 @@
         return;
       }
 
-      renderShell('', `<div class="empty-box">页面不存在（404） · <a href="/" data-nav style="color:var(--accent)">返回书架首页</a></div>`);
+      renderShell('', `<div class="empty-box">${esc(_t('页面不存在（404）'))} · <a href="/" data-nav style="color:var(--accent)">${esc(_t('返回书架首页'))}</a></div>`);
     } catch (err) {
       if (err && (err.name === 'AbortError' || err.recovered)) return;
       if (seq !== routeSeq) return;
-      const msg = (err && err.message) ? String(err.message) : '页面加载失败，请稍后重试。';
+      const msg = (err && err.message) ? String(err.message) : _t('页面加载失败，请稍后重试。');
       if (typeof toast === 'function') toast(msg, 'error');
       const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
       if (appEl && typeof renderShell === 'function') {
-        renderShell('', html`<div class="card"><h3>页面加载失败</h3><p style="color:var(--text-secondary);font-size:13px;margin:8px 0 14px">${msg}</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-primary" id="route-retry-btn">重新加载</button></div></div>`);
+        renderShell('', html`<div class="card"><h3>${_t('页面加载失败')}</h3><p style="color:var(--text-secondary);font-size:13px;margin:8px 0 14px">${msg}</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-primary" id="route-retry-btn">${_t('重新加载')}</button></div></div>`);
         const retryBtn = document.getElementById('route-retry-btn');
         if (retryBtn) {
           retryBtn.onclick = () => {

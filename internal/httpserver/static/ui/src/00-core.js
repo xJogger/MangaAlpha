@@ -260,6 +260,7 @@
   }
 
   function setCardSize(raw, { persist = true, silent = false } = {}) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const next = applyCardSize(raw);
     if (persist) {
       try { localStorage.setItem(CARD_SIZE_KEY, next); } catch (_) {}
@@ -269,7 +270,7 @@
       document.querySelectorAll('[data-home-grid="poster"]').forEach((grid) => alignHomeGridElement(grid));
     }
     if (!silent && typeof toast === 'function') {
-      toast(`封面卡片大小已切换为：${CARD_SIZE_LABELS[next] || next}`);
+      toast(_t('封面卡片大小已切换为：{size}', { size: CARD_SIZE_LABELS[next] ? _t(CARD_SIZE_LABELS[next]) : next }));
     }
     return next;
   }
@@ -393,7 +394,8 @@
     coverFit: { cover: '裁剪铺满', contain: '完整显示不裁切' },
   };
 
-  function displayPrefSelectHTML(name, label, values, unit = '项') {
+  function displayPrefSelectHTML(name, label, values, unit = '') {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const spec = DISPLAY_PREFS[name];
     const current = displayPref(name);
     const id = `disp-pref-${name}`;
@@ -405,7 +407,8 @@
         <select id="${esc(id)}" data-display-pref="${esc(name)}">
           ${entries.map((entry) => {
             const val = (entry && typeof entry === 'object') ? entry.value : entry;
-            const text = (entry && typeof entry === 'object') ? entry.label : (labelsMap[val] || String(val));
+            const rawText = (entry && typeof entry === 'object') ? entry.label : (labelsMap[val] || String(val));
+            const text = (entry && typeof entry === 'object') || labelsMap[val] ? _t(rawText) : rawText;
             return `<option value="${esc(val)}" ${val === current ? 'selected' : ''}>${esc(text)}</option>`;
           }).join('')}
         </select>
@@ -418,7 +421,9 @@
       <label for="${esc(id)}">${esc(label)}</label>
       <select id="${esc(id)}" data-display-pref="${esc(name)}">
         ${options.map((value) => {
-          const text = (spec && spec.allowZero && value === 0) ? '关闭' : `${value} ${unit}`;
+          const text = (spec && spec.allowZero && value === 0)
+            ? _t('关闭')
+            : (!unit ? _t('{n} 项', { n: value }) : `${value} ${_t(unit)}`);
           return `<option value="${value}" ${value === current ? 'selected' : ''}>${esc(text)}</option>`;
         }).join('')}
       </select>
@@ -440,6 +445,7 @@
   }
 
   function bindDisplayPrefControls(root) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     root.querySelectorAll('[data-display-pref]').forEach((control) => {
       control.onchange = async () => {
         const name = control.getAttribute('data-display-pref');
@@ -450,14 +456,14 @@
         try {
           const saved = await saveDisplayPref(name, raw);
           if (spec.type === 'bool') {
-            toast(saved ? (spec.toastOn || '已开启该显示偏好') : (spec.toastOff || '已关闭该显示偏好'));
+            toast(saved ? (spec.toastOn ? _t(spec.toastOn) : _t('已开启该显示偏好')) : (spec.toastOff ? _t(spec.toastOff) : _t('已关闭该显示偏好')));
           } else if (spec.type === 'enum') {
             const labelsMap = DISPLAY_PREF_ENUM_LABELS[name] || {};
-            toast(`已保存显示偏好：${labelsMap[saved] || saved}`);
+            toast(_t('已保存显示偏好：{val}', { val: labelsMap[saved] ? _t(labelsMap[saved]) : String(saved) }));
           } else if (spec.type === 'int' && spec.allowZero && saved === 0) {
-            toast('已保存显示偏好：关闭');
+            toast(_t('已保存显示偏好：关闭'));
           } else {
-            toast(`已保存显示偏好：${saved} 项`);
+            toast(_t('已保存显示偏好：{n} 项', { n: saved }));
           }
         } catch (err) {
           if (control.type === 'checkbox') control.checked = Boolean(previous);
@@ -476,34 +482,35 @@
   }
 
   function displayPrefCardHTML() {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const currentCardSize = getCardSize();
+    const prefCardHint = esc(_t('这些偏好会保存到当前账号（Komga client settings 的 {ns} 命名空间），换设备登录同样生效；浏览器只保留一份本地缓存用于首屏加速。', { ns: '__NS__' }))
+      .replace('__NS__', '<code>webui.*</code>');
     return `<div class="card">
-      <h3>网页显示偏好（仅当前账号）</h3>
-      <p class="card-hint" style="margin-top:0">
-        这些偏好会保存到当前账号（Komga client settings 的 <code>webui.*</code> 命名空间），换设备登录同样生效；浏览器只保留一份本地缓存用于首屏加速。
-      </p>
+      <h3>${esc(_t('网页显示偏好（仅当前账号）'))}</h3>
+      <p class="card-hint" style="margin-top:0">${prefCardHint}</p>
       <div class="pref-grid">
-        ${displayPrefSelectHTML('shelfPageSize', '书架每页数量', [24, 36, 48, 60, 96])}
-        ${displayPrefSelectHTML('homeContinueSize', '首页「继续阅读」', [0, 4, 8, 12, 18, 24])}
-        ${displayPrefSelectHTML('homeUpdatedSize', '首页「最近更新」', [0, 8, 12, 18, 24, 36])}
-        ${displayPrefSelectHTML('homeAddedSize', '首页「最新入库」', [0, 8, 12, 18, 24, 36])}
-        ${displayPrefSelectHTML('seriesBooksView', '系列默认卷视图', [
-          { value: 'list', label: '列表模式' },
-          { value: 'cover', label: '封面模式' },
+        ${displayPrefSelectHTML('shelfPageSize', _t('书架每页数量'), [24, 36, 48, 60, 96])}
+        ${displayPrefSelectHTML('homeContinueSize', _t('首页「继续阅读」'), [0, 4, 8, 12, 18, 24])}
+        ${displayPrefSelectHTML('homeUpdatedSize', _t('首页「最近更新」'), [0, 8, 12, 18, 24, 36])}
+        ${displayPrefSelectHTML('homeAddedSize', _t('首页「最新入库」'), [0, 8, 12, 18, 24, 36])}
+        ${displayPrefSelectHTML('seriesBooksView', _t('系列默认卷视图'), [
+          { value: 'list', label: _t('列表模式') },
+          { value: 'cover', label: _t('封面模式') },
         ])}
-        ${displayPrefSelectHTML('coverFit', '书架封面显示', [
-          { value: 'cover', label: '裁剪铺满' },
-          { value: 'contain', label: '完整显示不裁切' },
+        ${displayPrefSelectHTML('coverFit', _t('书架封面显示'), [
+          { value: 'cover', label: _t('裁剪铺满') },
+          { value: 'contain', label: _t('完整显示不裁切') },
         ])}
         <div class="pref-field">
-          <label for="disp-pref-cardSize">封面卡片大小（仅当前浏览器）</label>
+          <label for="disp-pref-cardSize">${esc(_t('封面卡片大小（仅当前浏览器）'))}</label>
           <select id="disp-pref-cardSize" data-card-size-select>
-            ${CARD_SIZE_VALUES.map((val) => `<option value="${esc(val)}" ${val === currentCardSize ? 'selected' : ''}>${esc(CARD_SIZE_LABELS[val])}</option>`).join('')}
+            ${CARD_SIZE_VALUES.map((val) => `<option value="${esc(val)}" ${val === currentCardSize ? 'selected' : ''}>${esc(_t(CARD_SIZE_LABELS[val]))}</option>`).join('')}
           </select>
         </div>
       </div>
-      ${displayPrefSwitchHTML('shelfInfiniteScroll', '书架无限滚动', '不显示分页按钮，滚动到列表底部时自动加载下一页；仅影响网页端的书架与浏览书库。')}
-      ${displayPrefSwitchHTML('shelfExpandAdvanced', '宽屏默认展开书架高级筛选', '桌面/平板宽屏（> 780px）默认展开书架高级筛选面板，手机竖屏仍自动折叠。')}
+      ${displayPrefSwitchHTML('shelfInfiniteScroll', _t('书架无限滚动'), _t('不显示分页按钮，滚动到列表底部时自动加载下一页；仅影响网页端的书架与浏览书库。'))}
+      ${displayPrefSwitchHTML('shelfExpandAdvanced', _t('宽屏默认展开书架高级筛选'), _t('桌面/平板宽屏（> 780px）默认展开书架高级筛选面板，手机竖屏仍自动折叠。'))}
     </div>`;
   }
 
@@ -838,34 +845,36 @@
   }
 
   function fmtBgmCollectionType(t) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     switch (Number(t)) {
-      case 1: return '想读';
-      case 2: return '读过';
-      case 3: return '在读';
-      case 4: return '搁置';
-      case 5: return '抛弃';
+      case 1: return _t('想读');
+      case 2: return _t('读过');
+      case 3: return _t('在读');
+      case 4: return _t('搁置');
+      case 5: return _t('抛弃');
       default: return '';
     }
   }
 
   function renderSeriesTrackerBadge(tr) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (!tr || !tr.status || tr.status === 'idle') return '';
     if (tr.status === 'synced') {
       const parts = [];
       const typeLabel = fmtBgmCollectionType(tr.remoteType);
       if (typeLabel) parts.push(typeLabel);
-      if (Number(tr.remoteVolStatus) > 0) parts.push(`第 ${Number(tr.remoteVolStatus)} 卷`);
-      if (Number(tr.remoteEpStatus) > 0) parts.push(`第 ${Number(tr.remoteEpStatus)} 话`);
-      if (tr.remotePrivate) parts.push('私密');
-      const summary = parts.length ? parts.join(' · ') : '已同步';
-      const tip = tr.lastSyncedAt ? `最近同步：${fmtTime(tr.lastSyncedAt)}` : '已单向同步至 Bangumi';
-      return `<span class="badge badge-success" title="${esc(tip)}">BGM 追踪：${esc(summary)}</span>`;
+      if (Number(tr.remoteVolStatus) > 0) parts.push(_t('第 {n} 卷', { n: Number(tr.remoteVolStatus) }));
+      if (Number(tr.remoteEpStatus) > 0) parts.push(_t('第 {n} 话', { n: Number(tr.remoteEpStatus) }));
+      if (tr.remotePrivate) parts.push(_t('私密'));
+      const summary = parts.length ? parts.join(' · ') : _t('已同步');
+      const tip = tr.lastSyncedAt ? _t('最近同步：{time}', { time: fmtTime(tr.lastSyncedAt) }) : _t('已单向同步至 Bangumi');
+      return `<span class="badge badge-success" title="${esc(tip)}">${esc(_t('BGM 追踪：{summary}', { summary }))}</span>`;
     }
     if (tr.status === 'skipped') {
-      return `<span class="badge" title="${esc(tr.lastError || '已按设置跳过')}">BGM 追踪：已跳过 (NSFW)</span>`;
+      return `<span class="badge" title="${esc(tr.lastError || _t('已按设置跳过'))}">${esc(_t('BGM 追踪：已跳过 (NSFW)'))}</span>`;
     }
     if (tr.status === 'failed') {
-      return `<span class="badge badge-danger" title="${esc(tr.lastError || '同步失败')}">BGM 追踪失败</span>`;
+      return `<span class="badge badge-danger" title="${esc(tr.lastError || _t('同步失败'))}">${esc(_t('BGM 追踪失败'))}</span>`;
     }
     return '';
   }
@@ -881,14 +890,15 @@
   }
 
   function providerLabel(p, accountName = '') {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     switch ((p || '115').toLowerCase()) {
-      case 'local': return '本地 / SMB';
+      case 'local': return _t('本地 / SMB');
       case 'webdav': return accountName ? `WebDAV · ${accountName}` : 'WebDAV';
       case 'gdrive': return accountName ? `Google Drive · ${accountName}` : 'Google Drive';
-      case 'remote_ma': return accountName ? `MangaAlpha · ${accountName}` : '同族 MangaAlpha';
+      case 'remote_ma': return accountName ? `MangaAlpha · ${accountName}` : _t('同族 MangaAlpha');
       case 'suwayomi': return accountName ? `Suwayomi · ${accountName}` : 'Suwayomi';
-      case 'union': return '联合库';
-      default: return '115 网盘';
+      case 'union': return _t('联合库');
+      default: return _t('115 网盘');
     }
   }
 
@@ -916,25 +926,27 @@
   const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
   function formatScheduleSummary(sched) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (!sched || !sched.enabled) return '';
     const when = sched.frequency === 'weekly'
-      ? `每${WEEKDAY_NAMES[Number(sched.weekday) || 0]} ${sched.timeOfDay || '03:00'}`
-      : `每日 ${sched.timeOfDay || '03:00'}`;
+      ? _t('每{weekday} {time}', { weekday: _t(WEEKDAY_NAMES[Number(sched.weekday) || 0]), time: sched.timeOfDay || '03:00' })
+      : _t('每日 {time}', { time: sched.timeOfDay || '03:00' });
     const parts = [when];
     if (sched.autoBangumi) parts.push('Bangumi');
-    if (sched.autoCoverLimit === -1) parts.push('补封面不限');
-    else if (Number(sched.autoCoverLimit) > 0) parts.push(`补封面≤${sched.autoCoverLimit}`);
+    if (sched.autoCoverLimit === -1) parts.push(_t('补封面不限'));
+    else if (Number(sched.autoCoverLimit) > 0) parts.push(_t('补封面≤{n}', { n: sched.autoCoverLimit }));
     return parts.join(' · ');
   }
 
   function pipelineStageLabel(stage) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     switch (stage) {
-      case 'queued': return '排队中';
-      case 'scan': return '扫描目录';
-      case 'union_refresh': return '合并联合库';
-      case 'bangumi': return '元数据刮削';
-      case 'cover': return '补齐封面';
-      case 'done': return '已完成';
+      case 'queued': return _t('排队中');
+      case 'scan': return _t('扫描目录');
+      case 'union_refresh': return _t('合并联合库');
+      case 'bangumi': return _t('元数据刮削');
+      case 'cover': return _t('补齐封面');
+      case 'done': return _t('已完成');
       default: return stage || '—';
     }
   }
@@ -1114,6 +1126,7 @@
   }
 
   async function startOfflineDownload(url, body) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const userId = state.auth.userId;
     const isCurrent = () => state.auth.userId === userId;
     try {
@@ -1121,7 +1134,7 @@
     } catch (err) {
       if (err.status !== 409 || err.code !== 'CELLULAR_CONFIRM_REQUIRED') throw err;
       const confirmed = await confirmModal(err.message, {
-        title: '移动蜂窝网络', confirmText: '继续下载',
+        title: _t('移动蜂窝网络'), confirmText: _t('继续下载'),
       });
       if (!confirmed || !isCurrent()) return false;
       await api(url, { method: 'POST', body: { ...body, allowCellular: true }, isCurrent });
@@ -1265,6 +1278,7 @@
   }
 
   function openModal({ title, subheadHTML = '', bodyHTML, footHTML = '', maxWidth = '760px', anchored = false, stable = false, onMount }) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const modalSignal = typeof resetModalAbortController === 'function' ? resetModalAbortController() : undefined;
     const root = document.getElementById('modal-root');
     if (!modalScroll) modalScroll = { x: window.scrollX, y: window.scrollY };
@@ -1276,7 +1290,7 @@
         <div class="${dialogCls}" style="max-width:${maxWidth}">
           <div class="modal-head">
             <h3>${title}</h3>
-            <button type="button" class="btn btn-sm" style="flex-shrink:0" id="modal-close-btn">关闭</button>
+            <button type="button" class="btn btn-sm" style="flex-shrink:0" id="modal-close-btn">${_t('关闭')}</button>
           </div>
           ${subheadHTML ? rawHtml(`<div class="modal-subhead" id="modal-subhead">${subheadHTML}</div>`) : ''}
           <div class="modal-body" id="modal-body">${rawHtml(bodyHTML)}</div>
@@ -1310,10 +1324,11 @@
   }
 
   function confirmModal(message, opts = {}) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const {
-      title = '请确认操作',
-      confirmText = '确认',
-      cancelText = '取消',
+      title = _t('请确认操作'),
+      confirmText = _t('确认'),
+      cancelText = _t('取消'),
       danger = true,
       checkboxLabel = '',
       checkboxId = 'confirm-remember-cb',
@@ -1391,7 +1406,7 @@
           <div class="modal-dialog" style="max-width:440px">
             <div class="modal-head">
               <h3 id="confirm-modal-title">${title}</h3>
-              <button type="button" class="btn btn-sm" style="flex-shrink:0" id="confirm-close-btn">关闭</button>
+              <button type="button" class="btn btn-sm" style="flex-shrink:0" id="confirm-close-btn">${_t('关闭')}</button>
             </div>
             <div class="modal-body">
               <p class="confirm-message">${message}</p>
@@ -1415,11 +1430,12 @@
 
   function xhrUploadFormData(url, formData, { onProgress } = {}) {
     return new Promise((resolve, reject) => {
+      const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
       const XHR = typeof XMLHttpRequest === 'function'
         ? XMLHttpRequest
         : (typeof window !== 'undefined' && typeof window.XMLHttpRequest === 'function' ? window.XMLHttpRequest : null);
       if (!XHR) {
-        reject(new Error('当前环境不支持文件上传'));
+        reject(new Error(_t('当前环境不支持文件上传')));
         return;
       }
       const xhr = new XHR();
@@ -1462,7 +1478,6 @@
         }
         reject(err);
       };
-      const _t = typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t : (k) => String(k);
       xhr.onerror = () => reject(new Error(_t('网络错误，上传中断')));
       xhr.onabort = () => reject(new Error(_t('上传已取消')));
       xhr.send(formData);
@@ -1493,11 +1508,12 @@
         reject(makeUploadAbortError());
         return;
       }
+      const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
       const XHR = typeof XMLHttpRequest === 'function'
         ? XMLHttpRequest
         : (typeof window !== 'undefined' && typeof window.XMLHttpRequest === 'function' ? window.XMLHttpRequest : null);
       if (!XHR) {
-        reject(new Error('当前环境不支持文件上传'));
+        reject(new Error(_t('当前环境不支持文件上传')));
         return;
       }
       const xhr = new XHR();
@@ -1549,7 +1565,6 @@
         if (xhr.status === 0) err.transient = true;
         reject(err);
       };
-      const _t = typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t : (k) => String(k);
       xhr.onerror = () => {
         const err = new Error(_t('网络错误，分片上传中断'));
         err.status = 0;
@@ -1598,7 +1613,8 @@
     });
     const uploadId = String((initRes && initRes.uploadId) || '').trim();
     if (!uploadId) {
-      throw new Error('分片上传初始化失败：缺少 uploadId');
+      const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
+      throw new Error(_t('分片上传初始化失败：缺少 uploadId'));
     }
     const encodedId = encodeURIComponent(uploadId);
     const cleanup = () => {
@@ -1965,8 +1981,9 @@
   }
 
   function seriesCardHTML(s, libraryID = '') {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const meta = s.metadata || {};
-    const title = meta.title || s.name || '未命名';
+    const title = meta.title || s.name || _t('未命名');
     const origDiff = s.name && s.name !== title ? s.name : '';
     const isOneShot = Boolean(s.oneshot);
     const pendingOverlay = typeof pendingSeriesCardOverlay === 'function' ? pendingSeriesCardOverlay(s) : null;
@@ -1978,11 +1995,11 @@
     const score = typeof s.bgmScore === 'number' && s.bgmScore > 0 ? s.bgmScore.toFixed(1) : '';
     const sourceText = !libraryID ? librarySourceText(s.libraryId) : '';
     const subText = isOneShot
-      ? (origDiff ? `单篇 · ${origDiff}` : '单篇')
-      : (origDiff || `共 ${total} 册`);
+      ? (origDiff ? _t('单篇 · {orig}', { orig: origDiff }) : _t('单篇'))
+      : (origDiff || _t('共 {n} 册', { n: total }));
     const subTooltip = isOneShot
       ? subText
-      : (origDiff && total > 0 ? `${origDiff} · 共 ${total} 册` : subText);
+      : (origDiff && total > 0 ? _t('{orig} · 共 {n} 册', { orig: origDiff, n: total }) : subText);
     const href = mergedWorks() && s.bgmSubjectId && !isOneShot
       ? seriesVersionURL(s.id)
       : `/series/${encodeURIComponent(s.id)}`;
@@ -1990,11 +2007,11 @@
       <a href="${rawHtml(href)}" data-nav class="poster-card" data-series-id="${s.id}"${rawHtml(isOneShot ? ' data-oneshot="1"' : '')}>
         <div class="poster-thumb">
           <img loading="lazy" src="${rawHtml(coverThumbURL('series', s.id))}" alt="${title}">
-          ${score ? rawHtml(html`<span class="poster-badge-top-left" title="Bangumi 评分 ${score}">★ ${score}</span>`) : ''}
-          ${unread > 0 ? rawHtml(html`<span class="poster-badge-top-right" title="${unread} 册未读">${unread}</span>`) : ''}
-          ${isOneShot ? rawHtml('<span class="poster-badge-bottom-left" title="单篇 (One-shot)">单篇</span>') : ''}
-          ${hasPendingSync ? rawHtml(html`<span class="poster-badge-bottom-right" data-pending-sync-series="${s.id}">待同步</span>`) : ''}
-          ${read > 0 ? rawHtml(html`<div class="poster-progress-bar" title="已读 ${read} / ${total} 册"><span style="width:${pct}%"></span></div>`) : ''}
+          ${score ? rawHtml(html`<span class="poster-badge-top-left" title="${_t('Bangumi 评分 {score}', { score })}">★ ${score}</span>`) : ''}
+          ${unread > 0 ? rawHtml(html`<span class="poster-badge-top-right" title="${_t('{n} 册未读', { n: unread })}">${unread}</span>`) : ''}
+          ${isOneShot ? rawHtml(html`<span class="poster-badge-bottom-left" title="${_t('单篇 (One-shot)')}">${_t('单篇')}</span>`) : ''}
+          ${hasPendingSync ? rawHtml(html`<span class="poster-badge-bottom-right" data-pending-sync-series="${s.id}">${_t('待同步')}</span>`) : ''}
+          ${read > 0 ? rawHtml(html`<div class="poster-progress-bar" title="${_t('已读 {read} / {total} 册', { read, total })}"><span style="width:${pct}%"></span></div>`) : ''}
         </div>
         <div class="poster-body">
           <div class="poster-title" title="${title}">${title}</div>
@@ -2046,6 +2063,7 @@
   ];
 
   function filterChipsHTML(sp) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const chips = [];
     const readMulti = (key) => {
       if (!sp) return [];
@@ -2060,7 +2078,7 @@
           if (seen.has(val)) continue;
           seen.add(val);
           const extraCls = def.exclude ? ' filter-chip-exclude' : '';
-          chips.push(`<button type="button" class="chip chip-removable${extraCls}" data-filter-clear="${esc(def.key)}" data-filter-value="${esc(val)}" title="移除该筛选条件">${esc(def.label)}<strong>${esc(val)}</strong><span class="chip-x" aria-hidden="true">×</span></button>`);
+          chips.push(`<button type="button" class="chip chip-removable${extraCls}" data-filter-clear="${esc(def.key)}" data-filter-value="${esc(val)}" title="${esc(_t('移除该筛选条件'))}">${esc(_t(def.label))}<strong>${esc(val)}</strong><span class="chip-x" aria-hidden="true">×</span></button>`);
         }
         continue;
       }
@@ -2070,13 +2088,13 @@
       // Own-property lookup only: values such as `constructor`/`toString` must
       // render as the raw filter value, never as inherited function source.
       const text = def.values && Object.prototype.hasOwnProperty.call(def.values, raw)
-        ? def.values[raw]
+        ? _t(def.values[raw])
         : raw;
       const isExclude = Boolean(def.exclude || (def.excludeValues && Object.prototype.hasOwnProperty.call(def.excludeValues, raw.toLowerCase())));
       const extraCls = isExclude ? ' filter-chip-exclude' : '';
-      chips.push(`<button type="button" class="chip chip-removable${extraCls}" data-filter-clear="${esc(def.key)}" title="移除该筛选条件">${esc(def.label)}<strong>${esc(text)}</strong><span class="chip-x" aria-hidden="true">×</span></button>`);
+      chips.push(`<button type="button" class="chip chip-removable${extraCls}" data-filter-clear="${esc(def.key)}" title="${esc(_t('移除该筛选条件'))}">${esc(_t(def.label))}<strong>${esc(text)}</strong><span class="chip-x" aria-hidden="true">×</span></button>`);
     }
-    if (chips.length > 1) chips.push('<button type="button" class="chip chip-clear" id="f-clear-all">清除全部</button>');
+    if (chips.length > 1) chips.push(`<button type="button" class="chip chip-clear" id="f-clear-all">${esc(_t('清除全部'))}</button>`);
     return chips.join('');
   }
 
@@ -2239,8 +2257,10 @@
   const REALTIME_WATCH_GUIDE_URL = 'https://malpha.cc/guide/realtime-watch';
   const REALTIME_WATCH_CD2_GUIDE_URL = 'https://malpha.cc/guide/realtime-watch#clouddrive2';
 
-  function realtimeWatchGuideLinkHTML(label = '查看跨机 watch-agent 与 CD2 实时监控指南 ↗', url = REALTIME_WATCH_GUIDE_URL) {
-    return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${esc(label)}</a>`;
+  function realtimeWatchGuideLinkHTML(label = '', url = REALTIME_WATCH_GUIDE_URL) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
+    const text = label ? _t(label) : _t('查看跨机 watch-agent 与 CD2 实时监控指南 ↗');
+    return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${esc(text)}</a>`;
   }
 
   function collectSweepLocalLibraries(targetLibs, libByID) {
@@ -2269,6 +2289,7 @@
   }
 
   function mountSweepWatchProbe({ slot, targetLibs, libByID }) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const localTargets = collectSweepLocalLibraries(targetLibs, libByID);
     const watchState = {
       ready: false,
@@ -2296,13 +2317,13 @@
         watchState.supportedLibs = supportedLibs;
         watchState.initialChecked = allEnabled;
         const scopeNote = hasUnionOrMixed || partialLocal
-          ? `<div class="field-hint" style="margin:4px 0 0 24px">作用于本地书库${partialLocal ? '（仅受支持的本地目录）' : ''}，可在书库「编辑」中随时调整。</div>`
+          ? `<div class="field-hint" style="margin:4px 0 0 24px">${esc(partialLocal ? _t('作用于本地书库（仅受支持的本地目录），可在书库「编辑」中随时调整。') : _t('作用于本地书库，可在书库「编辑」中随时调整。'))}</div>`
           : '';
         slot.innerHTML = `
           <div class="field" id="sweep-watch-field">
             <label class="check-row">
               <input type="checkbox" id="sweep-watch-enabled" ${allEnabled ? 'checked' : ''}>
-              <span>同时开启文件实时监控（发现新书自动增量入库并纯离线刮削）</span>
+              <span>${esc(_t('同时开启文件实时监控（发现新书自动增量入库并纯离线刮削）'))}</span>
             </label>
             ${scopeNote}
           </div>`;
@@ -2317,7 +2338,7 @@
         watchState.supportedLibs = [];
         slot.innerHTML = `
           <div class="field-hint" id="sweep-watch-unsupported-hint" style="margin:0 0 12px">
-            当前本地目录挂载类型不支持原生实时监控 · ${realtimeWatchGuideLinkHTML('跨机实时监控 / CD2 配置指南 ↗', REALTIME_WATCH_GUIDE_URL)}
+            ${esc(_t('当前本地目录挂载类型不支持原生实时监控'))} · ${realtimeWatchGuideLinkHTML(_t('跨机实时监控 / CD2 配置指南 ↗'), REALTIME_WATCH_GUIDE_URL)}
           </div>`;
       }
     });
@@ -2364,17 +2385,19 @@
   }
 
   function renderLocalWatchFieldHTML(prefix, initialChecked = false) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     return `
       <div class="field" id="${esc(prefix)}-watch-field">
         <label class="check-row">
           <input type="checkbox" id="${esc(prefix)}-watch-enabled" ${initialChecked ? 'checked' : ''} disabled>
-          <span>启用本地文件实时监控（发现新书自动增量入库并纯离线刮削）</span>
+          <span>${esc(_t('启用本地文件实时监控（发现新书自动增量入库并纯离线刮削）'))}</span>
         </label>
-        <div class="field-hint" id="${esc(prefix)}-watch-hint">正在检测目录挂载类型…</div>
+        <div class="field-hint" id="${esc(prefix)}-watch-hint">${esc(_t('正在检测目录挂载类型…'))}</div>
       </div>`;
   }
 
   function bindLocalWatchField({ prefix, getPath, initialChecked = false, debounceMs = 400, immediate = false, cryptBlocked = false }) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const cb = document.getElementById(`${prefix}-watch-enabled`);
     const hint = document.getElementById(`${prefix}-watch-hint`);
     if (!cb || !hint) {
@@ -2413,7 +2436,7 @@
       settled = true;
       cb.disabled = true;
       cb.checked = false;
-      hint.textContent = '加密书库不支持实时单目录监听，请使用定时或手动全量扫库。';
+      hint.textContent = _t('加密书库不支持实时单目录监听，请使用定时或手动全量扫库。');
     };
     const runProbe = () => {
       clearTimer();
@@ -2428,14 +2451,14 @@
       if (!rawPath) {
         cb.disabled = true;
         cb.checked = false;
-        hint.innerHTML = '填写本地目录路径后将自动检测是否支持实时监控。';
+        hint.innerHTML = esc(_t('填写本地目录路径后将自动检测是否支持实时监控。'));
         probeError = false;
         settled = true;
         inFlight = null;
         return Promise.resolve();
       }
       cb.disabled = true;
-      hint.innerHTML = '正在检测目录挂载类型…';
+      hint.innerHTML = esc(_t('正在检测目录挂载类型…'));
       const p = (async () => {
         let res = null;
         let failedErr = null;
@@ -2448,8 +2471,9 @@
         if (failedErr) {
           probeError = true;
           cb.disabled = true;
-          const detail = (failedErr && failedErr.message) ? `（${esc(String(failedErr.message))}）` : '';
-          hint.innerHTML = `检测目录挂载类型失败，本次保存将保留原有实时监控设置${detail}。`;
+          hint.innerHTML = failedErr && failedErr.message
+            ? esc(_t('检测目录挂载类型失败，本次保存将保留原有实时监控设置（{detail}）。', { detail: String(failedErr.message) }))
+            : esc(_t('检测目录挂载类型失败，本次保存将保留原有实时监控设置。'));
         } else if (res && res.watchSupported === true) {
           probeError = false;
           cb.disabled = false;
@@ -2458,15 +2482,15 @@
             hint.innerHTML = esc(res.watchCaveat);
           } else {
             hint.innerHTML = res.fsType
-              ? `已检测到本地文件系统（<code>${esc(res.fsType)}</code>），支持原生文件实时监控。`
-              : '当前目录支持原生文件实时监控。';
+              ? esc(_t('已检测到本地文件系统（{fsType}），支持原生文件实时监控。', { fsType: '__FS__' })).replace('__FS__', `<code>${esc(res.fsType)}</code>`)
+              : esc(_t('当前目录支持原生文件实时监控。'));
           }
         } else {
           probeError = false;
           cb.disabled = true;
           cb.checked = false;
-          const reason = (res && res.reason) ? String(res.reason) : '当前目录挂载类型不支持本地实时监听。';
-          hint.innerHTML = `${esc(reason)} ${realtimeWatchGuideLinkHTML('查看跨机 watch-agent 与 CD2 实时监控指南 ↗', REALTIME_WATCH_GUIDE_URL)}`;
+          const reason = (res && res.reason) ? String(res.reason) : _t('当前目录挂载类型不支持本地实时监听。');
+          hint.innerHTML = `${esc(reason)} ${realtimeWatchGuideLinkHTML(_t('查看跨机 watch-agent 与 CD2 实时监控指南 ↗'), REALTIME_WATCH_GUIDE_URL)}`;
         }
         settled = true;
         inFlight = null;
@@ -2501,7 +2525,7 @@
     } else if (!String((typeof getPath === 'function' ? getPath() : '') || '').trim()) {
       cb.disabled = true;
       cb.checked = false;
-      hint.innerHTML = '填写本地目录路径后将自动检测是否支持实时监控。';
+      hint.innerHTML = esc(_t('填写本地目录路径后将自动检测是否支持实时监控。'));
       probeError = false;
       settled = true;
     }
@@ -2541,56 +2565,59 @@
   }
 
   function cd2WatchStatusMeta(cd2Cfg) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const cfg = (cd2Cfg && typeof cd2Cfg === 'object') ? cd2Cfg : {};
     const st = (cfg.status && typeof cfg.status === 'object') ? cfg.status : {};
     const rawState = String(st.state || '').toLowerCase();
     const eventsCount = Number(st.eventsReceived || 0);
     if (!cfg.enabled && (!rawState || rawState === 'disabled')) {
-      return { label: '未启用', cls: '', eventsCount };
+      return { label: _t('未启用'), cls: '', eventsCount };
     }
     if (rawState === 'connected' || st.connected === true) {
-      return { label: '已连接', cls: 'badge-success', eventsCount };
+      return { label: _t('已连接'), cls: 'badge-success', eventsCount };
     }
     if (rawState === 'connecting') {
-      return { label: '连接中', cls: 'badge-accent', eventsCount };
+      return { label: _t('连接中'), cls: 'badge-accent', eventsCount };
     }
     if (rawState === 'reconnecting' || rawState === 'error') {
-      return { label: '连接异常', cls: 'badge-warn', eventsCount };
+      return { label: _t('连接异常'), cls: 'badge-warn', eventsCount };
     }
     return cfg.enabled
-      ? { label: '连接中', cls: 'badge-accent', eventsCount }
-      : { label: '未启用', cls: '', eventsCount };
+      ? { label: _t('连接中'), cls: 'badge-accent', eventsCount }
+      : { label: _t('未启用'), cls: '', eventsCount };
   }
 
   function renderCD2MappingRowsHTML(mappings, physicalLibs) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const rows = Array.isArray(mappings) ? mappings : [];
     const libs = Array.isArray(physicalLibs) ? physicalLibs : [];
     if (rows.length === 0) {
-      return `<div class="empty-box" style="padding:10px;font-size:12.5px">尚未配置路径映射，点击下方「+ 添加路径映射」添加 CD2 路径前缀与物理书库对应关系。</div>`;
+      return `<div class="empty-box" style="padding:10px;font-size:12.5px">${esc(_t('尚未配置路径映射，点击下方「+ 添加路径映射」添加 CD2 路径前缀与物理书库对应关系。'))}</div>`;
     }
     return rows.map((m, idx) => {
       const prefix = String((m && m.cd2Prefix) || '');
       const libID = String((m && m.libraryId) || '');
       const hasLib = libID && libs.some((l) => l.id === libID);
       const optionsHTML = [
-        `<option value="">选择目标物理书库…</option>`,
+        `<option value="">${esc(_t('选择目标物理书库…'))}</option>`,
         ...libs.map((l) => {
           const pLabel = typeof providerLabel === 'function' ? providerLabel(l.providerType, l.webdavAccountName) : String(l.providerType || '');
-          const subTag = l.unionParentName ? ` · 联合子库` : '';
+          const subTag = l.unionParentName ? ` · ${_t('联合子库')}` : '';
           return `<option value="${esc(l.id)}" ${l.id === libID ? 'selected' : ''}>${esc(l.name)}（${esc(pLabel)}${esc(subTag)}）</option>`;
         }),
-        ...(libID && !hasLib ? [`<option value="${esc(libID)}" selected>${esc(libID)}（未知书库）</option>`] : []),
+        ...(libID && !hasLib ? [`<option value="${esc(libID)}" selected>${esc(_t('{id}（未知书库）', { id: libID }))}</option>`] : []),
       ].join('');
       return `
         <div class="cd2-mapping-row" data-cd2-row-idx="${idx}">
-          <input type="text" class="cd2-map-prefix" data-cd2-prefix-idx="${idx}" value="${esc(prefix)}" placeholder="/115open/漫画" aria-label="CD2 路径前缀">
-          <select class="cd2-map-library" data-cd2-lib-idx="${idx}" aria-label="目标物理书库">${optionsHTML}</select>
-          <button type="button" class="btn btn-sm cd2-map-del" data-cd2-del-idx="${idx}">删除</button>
+          <input type="text" class="cd2-map-prefix" data-cd2-prefix-idx="${idx}" value="${esc(prefix)}" placeholder="${esc(_t('/115open/漫画'))}" aria-label="${esc(_t('CD2 路径前缀'))}">
+          <select class="cd2-map-library" data-cd2-lib-idx="${idx}" aria-label="${esc(_t('目标物理书库'))}">${optionsHTML}</select>
+          <button type="button" class="btn btn-sm cd2-map-del" data-cd2-del-idx="${idx}">${esc(_t('删除'))}</button>
         </div>`;
     }).join('');
   }
 
   function renderCD2WatchCardHTML(cd2Cfg, allLibs) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const loadFailed = cd2Cfg === null;
     const cfg = (cd2Cfg && typeof cd2Cfg === 'object') ? cd2Cfg : { enabled: false, baseUrl: '', insecureTls: false, hasToken: false, mappings: [], status: { state: 'disabled', eventsReceived: 0 } };
     const st = (cfg.status && typeof cfg.status === 'object') ? cfg.status : {};
@@ -2598,67 +2625,72 @@
     const physicalLibs = (Array.isArray(allLibs) ? allLibs : []).filter((l) => l && l.providerType !== 'union' && l.providerType !== 'gdrive' && l.providerType !== 'remote_ma' && l.providerType !== 'suwayomi' && !l.cryptEnabled);
     const lastError = String(st.lastError || '').trim();
     const errorBoxText = loadFailed
-      ? '读取 CloudDrive2 配置失败，请刷新页面后重试'
-      : (lastError ? `最近连接错误：${lastError}` : '');
+      ? _t('读取 CloudDrive2 配置失败，请刷新页面后重试')
+      : (lastError ? _t('最近连接错误：{err}', { err: lastError }) : '');
+    const cd2DescHTML = esc(_t('直接订阅 CloudDrive2 的 gRPC-Web {proto} 文件变动流，自动触发对应物理书库的增量入库与纯离线刮削（115 / 本地 CD2 挂载 / WebDAV 物理书库均适用）。', { proto: '__PROTO__' }))
+      .replace('__PROTO__', '<code>PushMessage</code>');
+    const cd2MapHintHTML = esc(_t('填写 CloudDrive2 内的云盘源路径前缀（如 {example}），并选择对应的目标物理书库（联合库请映射至其物理子库）。', { example: '__EX__' }))
+      .replace('__EX__', `<code>${esc(_t('/115open/漫画'))}</code>`);
     return `
       <details class="card cd2-watch-card" id="admin-cd2-watch-card">
         <summary class="cd2-card-summary">
-          <span class="cd2-card-title">CloudDrive2 实时变动订阅</span>
+          <span class="cd2-card-title">${esc(_t('CloudDrive2 实时变动订阅'))}</span>
           <span class="cd2-card-badges">
             <span class="badge ${meta.cls}" id="cd2-status-badge">${esc(meta.label)}</span>
-            <span class="badge" id="cd2-events-badge">累计事件 ${meta.eventsCount.toLocaleString()}</span>
+            <span class="badge" id="cd2-events-badge">${esc(_t('累计事件 {n}', { n: meta.eventsCount.toLocaleString() }))}</span>
           </span>
         </summary>
         <div class="cd2-card-body" id="cd2-card-body">
           <p class="field-hint" style="margin:10px 0 12px;line-height:1.6">
-            直接订阅 CloudDrive2 的 gRPC-Web <code>PushMessage</code> 文件变动流，自动触发对应物理书库的增量入库与纯离线刮削（115 / 本地 CD2 挂载 / WebDAV 物理书库均适用）。
-            ${realtimeWatchGuideLinkHTML('配置步骤与 Token 权限说明 ↗', REALTIME_WATCH_CD2_GUIDE_URL)}
+            ${cd2DescHTML}
+            ${realtimeWatchGuideLinkHTML(_t('配置步骤与 Token 权限说明 ↗'), REALTIME_WATCH_CD2_GUIDE_URL)}
           </p>
           <div id="cd2-last-error" class="cd2-error-box" role="alert"${errorBoxText ? '' : ' hidden'}>${errorBoxText ? esc(errorBoxText) : ''}</div>
           <div class="field">
             <label class="check-row">
               <input type="checkbox" id="cd2-enabled" ${cfg.enabled ? 'checked' : ''}>
-              <span>启用 CloudDrive2 实时变动订阅（gRPC-Web PushMessage）</span>
+              <span>${esc(_t('启用 CloudDrive2 实时变动订阅（gRPC-Web PushMessage）'))}</span>
             </label>
           </div>
           <div class="grid-2">
             <div class="field">
-              <label for="cd2-base-url">CloudDrive2 服务器地址</label>
+              <label for="cd2-base-url">${esc(_t('CloudDrive2 服务器地址'))}</label>
               <input type="url" id="cd2-base-url" value="${esc(cfg.baseUrl || '')}" placeholder="http://127.0.0.1:19798">
             </div>
             <div class="field">
               <label for="cd2-token">API Token</label>
-              <input type="password" id="cd2-token" autocomplete="off" value="" placeholder="${cfg.hasToken ? '已保存，留空保留现有' : '输入 CloudDrive2 API Token'}">
+              <input type="password" id="cd2-token" autocomplete="off" value="" placeholder="${esc(cfg.hasToken ? _t('已保存，留空保留现有') : _t('输入 CloudDrive2 API Token'))}">
               <label class="check-row" id="cd2-clear-token-wrap" style="margin-top:6px;${cfg.hasToken ? '' : 'display:none'}">
                 <input type="checkbox" id="cd2-clear-token">
-                <span>清空已保存 Token</span>
+                <span>${esc(_t('清空已保存 Token'))}</span>
               </label>
             </div>
           </div>
           <div class="field">
             <label class="check-row">
               <input type="checkbox" id="cd2-insecure-tls" ${cfg.insecureTls ? 'checked' : ''}>
-              <span>跳过 TLS 证书校验（局域网自签名 HTTPS 可选）</span>
+              <span>${esc(_t('跳过 TLS 证书校验（局域网自签名 HTTPS 可选）'))}</span>
             </label>
           </div>
           <div class="field">
             <div class="field-label-row">
-              <label>路径前缀 → 物理书库映射表</label>
-              <button type="button" class="btn btn-sm" id="cd2-add-mapping-btn">+ 添加路径映射</button>
+              <label>${esc(_t('路径前缀 → 物理书库映射表'))}</label>
+              <button type="button" class="btn btn-sm" id="cd2-add-mapping-btn">${esc(_t('+ 添加路径映射'))}</button>
             </div>
-            <div class="field-hint" style="margin-bottom:8px">填写 CloudDrive2 内的云盘源路径前缀（如 <code>/115open/漫画</code>），并选择对应的目标物理书库（联合库请映射至其物理子库）。</div>
+            <div class="field-hint" style="margin-bottom:8px">${cd2MapHintHTML}</div>
             <div id="cd2-mappings-list" class="cd2-mappings-list">${renderCD2MappingRowsHTML(cfg.mappings || [], physicalLibs)}</div>
           </div>
           <div id="cd2-test-result" class="cd2-test-result" hidden></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
-            <button type="button" class="btn" id="cd2-test-btn">测试连接</button>
-            <button type="button" class="btn btn-primary" id="cd2-save-btn"${loadFailed ? ' disabled' : ''}>保存并应用</button>
+            <button type="button" class="btn" id="cd2-test-btn">${esc(_t('测试连接'))}</button>
+            <button type="button" class="btn btn-primary" id="cd2-save-btn"${loadFailed ? ' disabled' : ''}>${esc(_t('保存并应用'))}</button>
           </div>
         </div>
       </details>`;
   }
 
   function bindCD2WatchCard(body, cd2Cfg, allLibs) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const card = (body && body.querySelector && body.querySelector('#admin-cd2-watch-card')) || document.getElementById('admin-cd2-watch-card');
     if (!card) return;
     const loadFailed = cd2Cfg === null;
@@ -2682,7 +2714,7 @@
 
     if (loadFailed) {
       if (lastErrorEl) {
-        lastErrorEl.textContent = '读取 CloudDrive2 配置失败，请刷新页面后重试';
+        lastErrorEl.textContent = _t('读取 CloudDrive2 配置失败，请刷新页面后重试');
         lastErrorEl.hidden = false;
       }
       if (saveBtn) {
@@ -2744,11 +2776,11 @@
         statusBadgeEl.className = `badge${meta.cls ? ` ${meta.cls}` : ''}`;
       }
       if (eventsBadgeEl) {
-        eventsBadgeEl.textContent = `累计事件 ${meta.eventsCount.toLocaleString()}`;
+        eventsBadgeEl.textContent = _t('累计事件 {n}', { n: meta.eventsCount.toLocaleString() });
       }
       const errText = String((currentCfg.status && currentCfg.status.lastError) || '').trim();
       if (lastErrorEl) {
-        lastErrorEl.textContent = errText ? `最近连接错误：${errText}` : '';
+        lastErrorEl.textContent = errText ? _t('最近连接错误：{err}', { err: errText }) : '';
         lastErrorEl.hidden = !errText;
       }
       const tokenInput = bySel('cd2-token');
@@ -2756,7 +2788,7 @@
       const clearCb = bySel('cd2-clear-token');
       if (tokenInput) {
         tokenInput.value = '';
-        tokenInput.placeholder = currentCfg.hasToken ? '已保存，留空保留现有' : '输入 CloudDrive2 API Token';
+        tokenInput.placeholder = currentCfg.hasToken ? _t('已保存，留空保留现有') : _t('输入 CloudDrive2 API Token');
       }
       if (clearWrap && clearWrap.style) {
         clearWrap.style.display = currentCfg.hasToken ? '' : 'none';
@@ -2785,7 +2817,7 @@
           : Boolean(bySel('cd2-clear-token') && bySel('cd2-clear-token').checked);
         const origText = testBtn.textContent;
         testBtn.disabled = true;
-        testBtn.textContent = '测试中…';
+        testBtn.textContent = _t('测试中…');
         try {
           const res = await api('/admin/api/cd2-watch/test', {
             method: 'POST',
@@ -2796,22 +2828,22 @@
           const mounts = Array.isArray(res && res.mountPoints) ? res.mountPoints : [];
           const mountErr = String((res && res.mountPointsError) || '').trim();
           const userLabel = info.isLogin
-            ? `已登录用户：<strong>${esc(info.userName || '(未返回用户名)')}</strong>`
-            : '当前 CloudDrive2 尚未登录账号';
+            ? `${esc(_t('已登录用户：'))}<strong>${esc(info.userName || _t('(未返回用户名)'))}</strong>`
+            : esc(_t('当前 CloudDrive2 尚未登录账号'));
           const mountsHTML = mounts.length > 0
             ? `<div class="cd2-mount-list">${mounts.map((mp, idx) => `
                 <div class="cd2-mount-item">
-                  <span><code>${esc(mp.sourceDir || '/')}</code> → <code>${esc(mp.mountPoint || '-')}</code>${mp.isMounted ? ' <span class="badge badge-success">已挂载</span>' : ' <span class="badge">未挂载</span>'}</span>
-                  <button type="button" class="btn btn-sm" data-cd2-fill-prefix="${esc(mp.sourceDir || '/')}" data-cd2-mount-idx="${idx}">填入前缀</button>
+                  <span><code>${esc(mp.sourceDir || '/')}</code> → <code>${esc(mp.mountPoint || '-')}</code>${mp.isMounted ? ` <span class="badge badge-success">${esc(_t('已挂载'))}</span>` : ` <span class="badge">${esc(_t('未挂载'))}</span>`}</span>
+                  <button type="button" class="btn btn-sm" data-cd2-fill-prefix="${esc(mp.sourceDir || '/')}" data-cd2-mount-idx="${idx}">${esc(_t('填入前缀'))}</button>
                 </div>`).join('')}</div>`
-            : `<div class="field-hint" style="margin-top:4px">${mountErr ? `获取挂载点失败：${esc(mountErr)}` : '未检测到 CloudDrive2 挂载点（仍可手动填写 CD2 路径前缀）。'}</div>`;
+            : `<div class="field-hint" style="margin-top:4px">${mountErr ? esc(_t('获取挂载点失败：{err}', { err: mountErr })) : esc(_t('未检测到 CloudDrive2 挂载点（仍可手动填写 CD2 路径前缀）。'))}</div>`;
           if (testResultEl) {
             testResultEl.hidden = false;
             testResultEl.innerHTML = `
               <div style="font-size:12.5px;margin-bottom:6px">
-                <span class="badge badge-success">连接正常</span> ${userLabel}${info.systemReady ? ' · 系统就绪' : ''}
+                <span class="badge badge-success">${esc(_t('连接正常'))}</span> ${userLabel}${info.systemReady ? ` · ${esc(_t('系统就绪'))}` : ''}
               </div>
-              <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">检测到的 CD2 挂载点（<code>sourceDir</code> → <code>mountPoint</code>）：</div>
+              <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">${esc(_t('检测到的 CD2 挂载点（{pair}）：', { pair: '__PAIR__' })).replace('__PAIR__', '<code>sourceDir</code> → <code>mountPoint</code>')}</div>
               ${mountsHTML}`;
             testResultEl.querySelectorAll('button[data-cd2-fill-prefix]').forEach((fillBtn) => {
               fillBtn.onclick = () => {
@@ -2821,18 +2853,18 @@
                 if (emptyRow) emptyRow.cd2Prefix = prefix;
                 else draftMappings.push({ cd2Prefix: prefix, libraryId: '' });
                 repaintMappings();
-                toast(`已填入 CD2 前缀：${prefix}`);
+                toast(_t('已填入 CD2 前缀：{prefix}', { prefix }));
               };
             });
           }
-          toast('CloudDrive2 连接测试通过');
+          toast(_t('CloudDrive2 连接测试通过'));
         } catch (err) {
           if (card.isConnected !== false) {
             if (testResultEl) {
               testResultEl.hidden = false;
-              testResultEl.innerHTML = `<div style="font-size:12.5px;color:var(--danger)">连接测试失败：${esc((err && err.message) || '未知错误')}</div>`;
+              testResultEl.innerHTML = `<div style="font-size:12.5px;color:var(--danger)">${esc(_t('连接测试失败：{err}', { err: (err && err.message) || _t('未知错误') }))}</div>`;
             }
-            toast((err && err.message) || 'CloudDrive2 连接测试失败', 'error');
+            toast((err && err.message) || _t('CloudDrive2 连接测试失败'), 'error');
           }
         } finally {
           if (testBtn.isConnected !== false) {
@@ -2860,7 +2892,7 @@
           const lid = String((row && row.libraryId) || '').trim();
           if (!p && !lid) continue;
           if (!p || !lid) {
-            toast('每条映射必须同时填写 CD2 路径前缀与目标物理书库', 'error');
+            toast(_t('每条映射必须同时填写 CD2 路径前缀与目标物理书库'), 'error');
             return;
           }
           cleanedMappings.push({ cd2Prefix: p, libraryId: lid });
@@ -2877,7 +2909,7 @@
         }
         const origText = saveBtn.textContent;
         saveBtn.disabled = true;
-        saveBtn.textContent = '保存中…';
+        saveBtn.textContent = _t('保存中…');
         try {
           const saved = await api('/admin/api/cd2-watch', {
             method: 'PUT',
@@ -2889,10 +2921,10 @@
             : cleanedMappings;
           repaintMappings();
           syncHeaderAndStatus(saved || { ...currentCfg, ...payload });
-          toast('CloudDrive2 实时变动订阅已保存并应用');
+          toast(_t('CloudDrive2 实时变动订阅已保存并应用'));
         } catch (err) {
           if (card.isConnected !== false) {
-            toast((err && err.message) || '保存 CloudDrive2 配置失败', 'error');
+            toast((err && err.message) || _t('保存 CloudDrive2 配置失败'), 'error');
           }
         } finally {
           if (saveBtn.isConnected !== false) {
