@@ -8,7 +8,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
@@ -32,11 +34,22 @@ type VirtualPageContent struct {
 	FileName  string
 }
 
+// VirtualBookStream carries an on-demand download stream for a virtual remote book.
+type VirtualBookStream struct {
+	Body        io.ReadCloser
+	ContentType string
+	FileName    string
+	Size        int64
+	ModTime     time.Time
+}
+
 // VirtualMediaProvider bridges remote virtual book backends into archive.Service
 // via a narrow interface so internal/archive never imports internal/remotemount.
 type VirtualMediaProvider interface {
 	ListVirtualPages(ctx context.Context, lib database.Library, book database.Book) ([]VirtualPageMeta, error)
 	ReadVirtualPage(ctx context.Context, lib database.Library, book database.Book, pageNum int) (VirtualPageContent, error)
+	UnlockVirtualBook(ctx context.Context, lib database.Library, book database.Book, password string) (int, error)
+	OpenVirtualBookStream(ctx context.Context, lib database.Library, book database.Book) (VirtualBookStream, error)
 }
 
 // WithVirtualMediaProvider attaches a remote virtual media provider for on-demand
@@ -80,8 +93,7 @@ func (s *Service) resolveVirtualLibrary(ctx context.Context, book database.Book)
 		}
 		return database.Library{}, false, err
 	}
-	eff := lib.EffectiveProvider()
-	if !database.IsRemoteMountProvider(eff) {
+	if !lib.Caps().IsVirtualRemoteMount {
 		return database.Library{}, false, nil
 	}
 	if !lib.Enabled {
@@ -230,4 +242,25 @@ func (s *Service) visitVirtualConversionPages(
 		}
 	}
 	return ctx.Err()
+}
+
+// OpenVirtualBookStream opens a streaming download body for a virtual remote book
+// (remote_ma pass-through or suwayomi on-the-fly store-mode CBZ).
+func (s *Service) OpenVirtualBookStream(ctx context.Context, book database.Book) (VirtualBookStream, error) {
+	lib, isVirtual, err := s.resolveVirtualLibrary(ctx, book)
+	if err != nil {
+		return VirtualBookStream{}, err
+	}
+	if !isVirtual {
+		return VirtualBookStream{}, ErrUnsupportedProvider
+	}
+	vp := s.virtualMediaProvider()
+	if vp == nil {
+		return VirtualBookStream{}, ErrVirtualRemoteBook
+	}
+	stream, err := vp.OpenVirtualBookStream(ctx, lib, book)
+	if err != nil {
+		return VirtualBookStream{}, normalizeVirtualPageError(err)
+	}
+	return stream, nil
 }

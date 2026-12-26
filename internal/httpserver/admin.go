@@ -340,7 +340,8 @@ func isVirtualInterface(name string) bool {
 
 type adminLibraryResponse struct {
 	database.Library
-	WatchStatus *fswatch.LibraryWatchStatus `json:"watchStatus,omitempty"`
+	WatchStatus        *fswatch.LibraryWatchStatus         `json:"watchStatus,omitempty"`
+	MountAccessSummary *database.LibraryMountAccessSummary `json:"mountAccessSummary,omitempty"`
 }
 
 func (s *Server) listLibraries(w http.ResponseWriter, r *http.Request) {
@@ -352,6 +353,11 @@ func (s *Server) listLibraries(w http.ResponseWriter, r *http.Request) {
 	var statuses map[string]fswatch.LibraryWatchStatus
 	if s.fsWatch != nil {
 		statuses = s.fsWatch.Statuses()
+	}
+	accessSummaries, err := s.store.LibraryMountAccessSummaries(r.Context(), items)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
 	}
 	libMap := s.libraryPublicIDMap(r.Context())
 	resp := make([]adminLibraryResponse, len(items))
@@ -366,6 +372,10 @@ func (s *Server) listLibraries(w http.ResponseWriter, r *http.Request) {
 				}
 				row.WatchStatus = &stCopy
 			}
+		}
+		if summary, ok := accessSummaries[item.ID]; ok {
+			sumCopy := summary
+			row.MountAccessSummary = &sumCopy
 		}
 		resp[i] = row
 	}
@@ -793,7 +803,7 @@ func (s *Server) saveLibraryUpdateWithCrypt(w http.ResponseWriter, r *http.Reque
 		writeError(w, 404, "NOT_FOUND", "Library not found.")
 	case errors.Is(err, database.ErrUnionMemberOneShot), errors.Is(err, database.ErrInvalidUnionMembers),
 		errors.Is(err, database.ErrUnionNestedMember), errors.Is(err, database.ErrUnionMemberOwned),
-		errors.Is(err, database.ErrUnionOneShotMismatch):
+		errors.Is(err, database.ErrUnionOneShotMismatch), errors.Is(err, database.ErrUnionVirtualMember):
 		writeError(w, 400, invalidCode, err.Error())
 	case err != nil:
 		s.writeDBError(w, r, err)

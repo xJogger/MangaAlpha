@@ -625,9 +625,6 @@ func (s *Server) komgaReadListBookSibling(w http.ResponseWriter, r *http.Request
 		return
 	}
 	dto := bookDTOWithLibraryPublicID(sibling, series, s.publicLibraryID(ctx, sibling.LibraryID), seriesMeta, progress, ok, bookMeta)
-	if bookEPUBFileDownloadURL(sibling) != "" && s.isBookVirtualRemote(ctx, sibling) {
-		dto["fileDownloadUrl"] = ""
-	}
 	writeJSON(w, http.StatusOK, dto)
 }
 

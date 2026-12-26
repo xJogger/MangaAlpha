@@ -11,6 +11,7 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"math"
 	"net/url"
 	"path"
@@ -35,13 +36,13 @@ const (
 	PrefixSuwayomiSeries = "suwayomi:manga:"
 	PrefixSuwayomiBook   = "suwayomi:ch:"
 
-	DefaultStartupDelay         = 5 * time.Second
-	DefaultSuwayomiPollInterval = 3 * time.Minute
-	DefaultProgressDebounce     = 3 * time.Second
-	DefaultSSEBackoffMin        = 2 * time.Second
-	DefaultSSEBackoffMax        = 60 * time.Second
-	DefaultMaxPageConcurrency   = 4
-	DefaultRangeCacheMaxBytes   = 512 << 20
+	DefaultStartupDelay             = 5 * time.Second
+	DefaultSuwayomiPollInterval     = 3 * time.Minute
+	DefaultSSEBackoffMin            = 2 * time.Second
+	DefaultSSEBackoffMax            = 60 * time.Second
+	DefaultMaxPageConcurrency       = 4
+	DefaultRangeCacheMaxBytes       = 512 << 20
+	DefaultUnlockRateLimitPerMinute = 10
 
 	controlHTTPTimeout     = 30 * time.Second
 	mediaReadIdleTimeout   = 45 * time.Second
@@ -72,6 +73,18 @@ var (
 	ErrRemoteNotFound error = remoteNotFoundError("remote resource not found")
 	// ErrAccountNotConfigured is returned when a remote library lacks an account or target binding.
 	ErrAccountNotConfigured = errors.New("remote mount library is missing account or target configuration")
+	// ErrUpstreamUnlockUnsupported is returned when a provider does not support upstream password proxy unlock.
+	ErrUpstreamUnlockUnsupported = errors.New("upstream password proxy unlock is not supported for this provider")
+	// ErrUpstreamUnlockRateLimited is returned when per-account unlock proxy rate limit is exceeded.
+	ErrUpstreamUnlockRateLimited = errors.New("upstream unlock rate limit exceeded")
+	// ErrUpstreamPasswordRequired is returned when an upstream encrypted archive requires a password.
+	ErrUpstreamPasswordRequired = errors.New("upstream encrypted archive requires a password")
+	// ErrUpstreamPasswordInvalid is returned when an upstream MangaAlpha instance rejects the supplied archive password.
+	ErrUpstreamPasswordInvalid = errors.New("upstream rejected archive password")
+	// ErrUpstreamAuthFailed is returned when an upstream remote account fails authentication or authorization.
+	ErrUpstreamAuthFailed = errors.New("upstream authentication failed")
+	// ErrUpstreamEPUBUnsupported is returned when attempting password proxy unlock against an EPUB virtual book.
+	ErrUpstreamEPUBUnsupported = errors.New("upstream EPUB does not support archive password unlock")
 )
 
 type remoteNotFoundError string
@@ -129,6 +142,15 @@ type VirtualCoverData struct {
 	NotModified bool
 }
 
+// VirtualBookStream carries a streaming download payload for a remote virtual book.
+type VirtualBookStream struct {
+	Body        io.ReadCloser
+	ContentType string
+	FileName    string
+	Size        int64
+	ModTime     time.Time
+}
+
 // RemoteTarget describes a mountable upstream library or Suwayomi category.
 type RemoteTarget struct {
 	ID          string `json:"id"`
@@ -148,21 +170,20 @@ type SyncCounts struct {
 type LocalServerHooks struct {
 	OnLibrarySynced      func(libraryID string, counts SyncCounts)
 	OnBookPagesIndexed   func(bookID string, pageCount int)
-	OnUnionRefresh       func(unionLibraryID string)
 	OnSeriesCoverChanged func(libraryID, remoteSeriesID string)
 	RangeCacheMaxBytes   func(ctx context.Context) int64
 }
 
 type managerConfig struct {
-	allowLoopbackForTest bool
-	startupDelay         time.Duration
-	suwayomiPollInterval time.Duration
-	progressDebounce     time.Duration
-	sseBackoffMin        time.Duration
-	sseBackoffMax        time.Duration
-	sseEventDebounce     time.Duration
-	maxPageConcurrency   int
-	hooks                LocalServerHooks
+	allowLoopbackForTest     bool
+	startupDelay             time.Duration
+	suwayomiPollInterval     time.Duration
+	sseBackoffMin            time.Duration
+	sseBackoffMax            time.Duration
+	sseEventDebounce         time.Duration
+	maxPageConcurrency       int
+	unlockRateLimitPerMinute int
+	hooks                    LocalServerHooks
 }
 
 // Option configures a Manager instance.
@@ -170,13 +191,13 @@ type Option func(*managerConfig)
 
 func defaultManagerConfig() managerConfig {
 	return managerConfig{
-		startupDelay:         DefaultStartupDelay,
-		suwayomiPollInterval: DefaultSuwayomiPollInterval,
-		progressDebounce:     DefaultProgressDebounce,
-		sseBackoffMin:        DefaultSSEBackoffMin,
-		sseBackoffMax:        DefaultSSEBackoffMax,
-		sseEventDebounce:     sseEventSyncDebounce,
-		maxPageConcurrency:   DefaultMaxPageConcurrency,
+		startupDelay:             DefaultStartupDelay,
+		suwayomiPollInterval:     DefaultSuwayomiPollInterval,
+		sseBackoffMin:            DefaultSSEBackoffMin,
+		sseBackoffMax:            DefaultSSEBackoffMax,
+		sseEventDebounce:         sseEventSyncDebounce,
+		maxPageConcurrency:       DefaultMaxPageConcurrency,
+		unlockRateLimitPerMinute: DefaultUnlockRateLimitPerMinute,
 	}
 }
 
@@ -205,11 +226,11 @@ func WithSuwayomiPollInterval(d time.Duration) Option {
 	}
 }
 
-// WithProgressDebounce configures the debounce window for outbound remote_ma reading progress pushes.
-func WithProgressDebounce(d time.Duration) Option {
+// WithUnlockRateLimit configures the per-account sliding-window unlock proxy limit per minute.
+func WithUnlockRateLimit(maxPerMinute int) Option {
 	return func(c *managerConfig) {
-		if d > 0 {
-			c.progressDebounce = d
+		if maxPerMinute > 0 {
+			c.unlockRateLimitPerMinute = maxPerMinute
 		}
 	}
 }

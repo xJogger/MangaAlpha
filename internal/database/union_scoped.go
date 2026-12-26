@@ -203,7 +203,7 @@ func (s *Store) refreshUnionSeriesKeysLocked(
 	if err != nil {
 		return UnionScopedRefreshResult{}, err
 	}
-	if unionLib.EffectiveProvider() != ProviderUnion {
+	if !unionLib.IsUnion() {
 		return UnionScopedRefreshResult{}, errors.New("library is not a union library")
 	}
 

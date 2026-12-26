@@ -66,7 +66,6 @@ type remoteCatalogCommitResult struct {
 	Counts            SyncCounts
 	Changed           bool
 	ZipSummaryChanged bool
-	AffectedUnionKeys []string
 }
 
 type existingSeriesRow struct {
@@ -212,7 +211,6 @@ func (m *Manager) commitRemoteCatalog(
 				return nil
 			}
 
-			affectedUnionKeysSet := make(map[string]struct{})
 			catalogChanged := false
 			zipSummaryChanged := false
 			desiredSeriesCIDs := make(map[string]struct{}, len(batch.Series))
@@ -265,7 +263,6 @@ INSERT INTO series(
 					}
 					existingSeriesByCID[cid] = exSeries
 					catalogChanged = true
-					affectedUnionKeysSet[database.NormalizeUnionSeriesPath(ds.RelativePath)] = struct{}{}
 					touchedSeriesIDs[seriesID] = struct{}{}
 				} else {
 					seriesID = exSeries.ID
@@ -276,9 +273,6 @@ INSERT INTO series(
 					if needSeriesUpdate {
 						if err := enterBulk(); err != nil {
 							return err
-						}
-						if exSeries.RelativePath != ds.RelativePath {
-							affectedUnionKeysSet[database.NormalizeUnionSeriesPath(exSeries.RelativePath)] = struct{}{}
 						}
 						if _, err := tx.ExecContext(ctx, `
 UPDATE series SET name=?,relative_path=?,one_shot=?,file_modified_at=?,updated_at=?,seen_scan_id=?
@@ -292,7 +286,6 @@ WHERE id=?`,
 						exSeries.FileModifiedAt = nullableText(sMod)
 						existingSeriesByCID[cid] = exSeries
 						catalogChanged = true
-						affectedUnionKeysSet[database.NormalizeUnionSeriesPath(ds.RelativePath)] = struct{}{}
 						touchedSeriesIDs[seriesID] = struct{}{}
 					}
 				}
@@ -306,7 +299,6 @@ WHERE id=?`,
 							}
 							catalogChanged = true
 							changedCoverCIDs = append(changedCoverCIDs, cid)
-							affectedUnionKeysSet[database.NormalizeUnionSeriesPath(ds.RelativePath)] = struct{}{}
 						} else if !seen {
 							changedCoverCIDs = append(changedCoverCIDs, cid)
 						}
@@ -354,7 +346,6 @@ INSERT INTO books(
 						}
 						catalogChanged = true
 						touchedSeriesIDs[seriesID] = struct{}{}
-						affectedUnionKeysSet[database.NormalizeUnionSeriesPath(ds.RelativePath)] = struct{}{}
 						liveBook = database.Book{
 							ID:        bookID,
 							SeriesID:  seriesID,
@@ -439,7 +430,6 @@ WHERE id=?`,
 							}
 							catalogChanged = true
 							touchedSeriesIDs[seriesID] = struct{}{}
-							affectedUnionKeysSet[database.NormalizeUnionSeriesPath(ds.RelativePath)] = struct{}{}
 						}
 						liveBook = database.Book{
 							ID:        bookID,
@@ -479,7 +469,6 @@ ON CONFLICT(book_id) DO UPDATE SET
 							}
 							existingZipByBook[bookID] = existingZipSummary{Version: ver, PageCount: dbBook.PageCount}
 							zipSummaryChanged = true
-							affectedUnionKeysSet[database.NormalizeUnionSeriesPath(ds.RelativePath)] = struct{}{}
 						}
 					}
 
@@ -491,7 +480,6 @@ ON CONFLICT(book_id) DO UPDATE SET
 					}
 					if titleChanged {
 						catalogChanged = true
-						affectedUnionKeysSet[database.NormalizeUnionSeriesPath(ds.RelativePath)] = struct{}{}
 					}
 				}
 
@@ -508,7 +496,6 @@ ON CONFLICT(book_id) DO UPDATE SET
 						delete(existingBooksByFile, fid)
 						catalogChanged = true
 						touchedSeriesIDs[seriesID] = struct{}{}
-						affectedUnionKeysSet[database.NormalizeUnionSeriesPath(ds.RelativePath)] = struct{}{}
 					}
 				}
 
@@ -521,7 +508,6 @@ ON CONFLICT(book_id) DO UPDATE SET
 					}
 					if metaChanged {
 						catalogChanged = true
-						affectedUnionKeysSet[database.NormalizeUnionSeriesPath(ds.RelativePath)] = struct{}{}
 					}
 				}
 			}
@@ -538,7 +524,6 @@ ON CONFLICT(book_id) DO UPDATE SET
 					if _, keep := desiredSeriesCIDs[cid]; !keep {
 						deleteSeriesIDs = append(deleteSeriesIDs, es.ID)
 						deletedCoverCIDs = append(deletedCoverCIDs, cid)
-						affectedUnionKeysSet[database.NormalizeUnionSeriesPath(es.RelativePath)] = struct{}{}
 						delete(touchedSeriesIDs, es.ID)
 					}
 				}
@@ -551,7 +536,6 @@ ON CONFLICT(book_id) DO UPDATE SET
 					if es, ok := existingSeriesByCID[cid]; ok {
 						deleteSeriesIDs = append(deleteSeriesIDs, es.ID)
 						deletedCoverCIDs = append(deletedCoverCIDs, cid)
-						affectedUnionKeysSet[database.NormalizeUnionSeriesPath(es.RelativePath)] = struct{}{}
 						delete(touchedSeriesIDs, es.ID)
 					}
 				}
@@ -609,18 +593,10 @@ ON CONFLICT(book_id) DO UPDATE SET
 				return err
 			}
 
-			keys := make([]string, 0, len(affectedUnionKeysSet))
-			for k := range affectedUnionKeysSet {
-				if k != "" && k != "." {
-					keys = append(keys, k)
-				}
-			}
-			slices.Sort(keys)
 			result = remoteCatalogCommitResult{
 				Counts:            SyncCounts{Series: seriesCount, Books: bookCount},
 				Changed:           catalogChanged,
 				ZipSummaryChanged: zipSummaryChanged,
-				AffectedUnionKeys: keys,
 			}
 			return nil
 		})
@@ -650,32 +626,11 @@ ON CONFLICT(book_id) DO UPDATE SET
 
 	m.store.FinalizeRemoteCatalogCommit(ctx, result.Changed, result.ZipSummaryChanged, unusedCovers)
 	if result.Changed || result.ZipSummaryChanged {
-		m.refreshUnionParentIfNeeded(ctx, lib.ID, result.AffectedUnionKeys)
 		if m.cfg.hooks.OnLibrarySynced != nil {
 			m.cfg.hooks.OnLibrarySynced(lib.ID, result.Counts)
 		}
 	}
 	return result, nil
-}
-
-func (m *Manager) refreshUnionParentIfNeeded(ctx context.Context, memberLibID string, affectedKeys []string) {
-	unionID, ok, err := m.store.UnionParentLibraryID(ctx, memberLibID)
-	if err != nil || !ok || unionID == "" {
-		return
-	}
-	var refreshErr error
-	if len(affectedKeys) > 0 && len(affectedKeys) <= 200 {
-		if _, refreshErr = m.store.RefreshUnionSeriesKeys(ctx, unionID, affectedKeys); refreshErr != nil && ctx.Err() == nil {
-			m.logger.Warn("incremental union refresh after remote sync failed", "union", unionID, "member", memberLibID, "error", refreshErr)
-		}
-	} else {
-		if _, refreshErr = m.store.RefreshUnionLibrary(ctx, unionID); refreshErr != nil && ctx.Err() == nil {
-			m.logger.Warn("full union refresh after remote sync failed", "union", unionID, "member", memberLibID, "error", refreshErr)
-		}
-	}
-	if refreshErr == nil && m.cfg.hooks.OnUnionRefresh != nil {
-		m.cfg.hooks.OnUnionRefresh(unionID)
-	}
 }
 
 func loadExistingRemoteSeriesTx(ctx context.Context, tx *sql.Tx, libraryID string) (map[string]existingSeriesRow, error) {

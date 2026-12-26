@@ -39,6 +39,17 @@ func TestMountExportLibrariesSnapshotPermissionsAndPagination(t *testing.T) {
 		t.Fatalf("CreateAPIKey(admin): %v", err)
 	}
 
+	// Default allow_downstream_mount=false must fail closed with 403 REMOTE_MOUNT_DISABLED on all /api/v1/mount/* routes.
+	for _, ep := range []string{"/api/v1/mount/libraries", "/api/v1/mount/libraries/any/snapshot", "/api/v1/mount/libraries/any/events"} {
+		disabledRec := doMountAPIReq(srv, http.MethodGet, ep, adminKey, nil)
+		if disabledRec.Code != http.StatusForbidden || errorCode(t, disabledRec) != "REMOTE_MOUNT_DISABLED" {
+			t.Fatalf("default-off %s = %d %s, want 403 REMOTE_MOUNT_DISABLED", ep, disabledRec.Code, disabledRec.Body.String())
+		}
+	}
+	if err := store.SetSetting(ctx, database.AllowDownstreamMountKey, "true"); err != nil {
+		t.Fatalf("enable allow_downstream_mount: %v", err)
+	}
+
 	// Normal user with AllLibraries=true, AllowNSFW=false, can_mount initially false on all libraries.
 	readerUser, _, err := store.UserByUsername(ctx, "reader")
 	if err != nil {
@@ -727,6 +738,9 @@ func TestMountExportSSEEventsFilterEnrichAndCancelCleanup(t *testing.T) {
 
 	srv, store, cookies := newRemoteMountTestServer(t, true)
 	ctx := t.Context()
+	if err := store.SetSetting(ctx, database.AllowDownstreamMountKey, "true"); err != nil {
+		t.Fatalf("enable allow_downstream_mount: %v", err)
+	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for _, lib := range []database.Library{
@@ -936,6 +950,9 @@ func TestMountExportSSELibraryChangedAndKeepaliveRevisionFallback(t *testing.T) 
 
 	srv, store, _ := newRemoteMountTestServer(t, true)
 	ctx := t.Context()
+	if err := store.SetSetting(ctx, database.AllowDownstreamMountKey, "true"); err != nil {
+		t.Fatalf("enable allow_downstream_mount: %v", err)
+	}
 
 	for _, lib := range []database.Library{
 		{ID: "sse-lc-a", Name: "SSE LC Alpha", ProviderType: database.ProviderLocal, RootCID: "local:sse-lc-a", Enabled: true},

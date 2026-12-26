@@ -58,11 +58,35 @@ type accountRuntime struct {
 	mediaSFMu    sync.Mutex
 	mediaFlights map[string]*mediaFlight
 
+	unlockMu         sync.Mutex
+	unlockTimestamps []time.Time
+
 	authMu        sync.Mutex
 	sessionCookie string
 	bearerToken   string
 	refreshToken  string
 	bearerExpiry  time.Time
+}
+
+func (rt *accountRuntime) allowUnlockAttempt(now time.Time, maxPerMinute int) bool {
+	if maxPerMinute <= 0 {
+		maxPerMinute = DefaultUnlockRateLimitPerMinute
+	}
+	cutoff := now.Add(-time.Minute)
+	rt.unlockMu.Lock()
+	defer rt.unlockMu.Unlock()
+	kept := rt.unlockTimestamps[:0]
+	for _, ts := range rt.unlockTimestamps {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= maxPerMinute {
+		rt.unlockTimestamps = kept
+		return false
+	}
+	rt.unlockTimestamps = append(kept, now)
+	return true
 }
 
 func (rt *accountRuntime) closeIdle() {
@@ -123,26 +147,13 @@ func accountConnSpecForAccount(acct database.RemoteAccount) accountConnSpec {
 	}
 }
 
-type progressPushKey struct {
-	accountID    string
-	remoteBookID string
-}
-
-type progressPushItem struct {
-	accountID    string
-	remoteBookID string
-	page         int
-	completed    bool
-	updatedAt    time.Time
-}
-
 type cachedVirtualPage struct {
 	page       VirtualPage
 	remotePath string
 }
 
 // Manager coordinates remote_ma and suwayomi catalog synchronization, background watchers,
-// on-demand virtual page/cover retrieval, and optional debounced progress pushback.
+// and on-demand virtual page/cover/stream retrieval.
 type Manager struct {
 	store    *database.Store
 	cacheMgr *cache.Manager
@@ -169,11 +180,6 @@ type Manager struct {
 	pageListCache   map[string][]cachedVirtualPage
 	suwThumbCache   map[string]string
 	seriesCoverRevs map[string]string
-
-	progressMu      sync.Mutex
-	progressPending map[progressPushKey]progressPushItem
-	progressWake    chan struct{}
-	progressRunning bool
 }
 
 // New constructs a Manager without performing any network I/O or spawning background goroutines.
@@ -203,8 +209,6 @@ func New(store *database.Store, cacheMgr *cache.Manager, logger *slog.Logger, op
 		pageListCache:   make(map[string][]cachedVirtualPage),
 		suwThumbCache:   make(map[string]string),
 		seriesCoverRevs: make(map[string]string),
-		progressPending: make(map[progressPushKey]progressPushItem),
-		progressWake:    make(chan struct{}, 1),
 	}
 }
 
@@ -251,7 +255,7 @@ func (m *Manager) RefreshWatchers() {
 	}
 }
 
-// Close cancels all active watchers, SSE connections, pollers, and debounced progress push workers,
+// Close cancels all active watchers, SSE connections, pollers, and in-flight streams,
 // waiting until every background goroutine exits cleanly.
 func (m *Manager) Close() error {
 	if m == nil {
@@ -689,144 +693,6 @@ func (m *Manager) SyncRemoteLibrary(ctx context.Context, lib database.Library) (
 	return counts.Series, counts.Books, nil
 }
 
-// EnqueueProgressPush coalesces and asynchronously pushes reading progress back to an upstream
-// MangaAlpha instance when PushProgress is enabled on the remote account.
-func (m *Manager) EnqueueProgressPush(
-	_ string,
-	lib database.Library,
-	book database.Book,
-	page int,
-	completed bool,
-	updatedAt time.Time,
-) {
-	if m == nil || m.store == nil || lib.EffectiveProvider() != database.ProviderRemoteMA {
-		return
-	}
-	acctID := strings.TrimSpace(lib.RemoteAccountID)
-	if acctID == "" {
-		return
-	}
-	remoteBookID, ok := ExtractRemoteBookID(book.FileID)
-	if !ok || !strings.HasPrefix(strings.TrimSpace(book.FileID), PrefixRMABook) {
-		return
-	}
-
-	m.lifeMu.Lock()
-	if m.closed {
-		m.lifeMu.Unlock()
-		return
-	}
-	rootCtx := m.rootCtx
-	m.lifeMu.Unlock()
-
-	checkCtx, cancel := context.WithTimeout(rootCtx, 2*time.Second)
-	acct, err := m.store.RemoteAccount(checkCtx, acctID)
-	cancel()
-	if err != nil || !acct.PushProgress || acct.Kind != database.RemoteAccountKindMangaAlpha {
-		return
-	}
-
-	if updatedAt.IsZero() {
-		updatedAt = time.Now().UTC()
-	} else {
-		updatedAt = updatedAt.UTC()
-	}
-	key := progressPushKey{accountID: acctID, remoteBookID: remoteBookID}
-	item := progressPushItem{
-		accountID:    acctID,
-		remoteBookID: remoteBookID,
-		page:         page,
-		completed:    completed,
-		updatedAt:    updatedAt,
-	}
-
-	// Fixed lock order: lifeMu -> progressMu (guards wg.Add against Close()'s wg.Wait). INVARIANT(§5.1)
-	m.lifeMu.Lock()
-	if m.closed || m.rootCtx.Err() != nil {
-		m.lifeMu.Unlock()
-		return
-	}
-	m.progressMu.Lock()
-	if existing, exists := m.progressPending[key]; !exists || !item.updatedAt.Before(existing.updatedAt) {
-		m.progressPending[key] = item
-	}
-	spawnWorker := false
-	if !m.progressRunning {
-		m.progressRunning = true
-		m.wg.Add(1)
-		spawnWorker = true
-	}
-	m.progressMu.Unlock()
-	m.lifeMu.Unlock()
-
-	if spawnWorker {
-		go m.runProgressPushWorker(rootCtx)
-	}
-
-	select {
-	case m.progressWake <- struct{}{}:
-	default:
-	}
-}
-
-func (m *Manager) runProgressPushWorker(ctx context.Context) {
-	defer m.wg.Done()
-	ctx = netlimit.WithLowPriority(ctx)
-	delay := m.cfg.progressDebounce
-	if delay <= 0 {
-		delay = DefaultProgressDebounce
-	}
-	for {
-		timer := time.NewTimer(delay)
-		waiting := true
-		for waiting {
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				m.progressMu.Lock()
-				m.progressRunning = false
-				m.progressMu.Unlock()
-				return
-			case <-m.progressWake:
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(delay)
-			case <-timer.C:
-				waiting = false
-			}
-		}
-
-		m.progressMu.Lock()
-		batch := m.progressPending
-		m.progressPending = make(map[progressPushKey]progressPushItem)
-		m.progressMu.Unlock()
-
-		for _, item := range batch {
-			if ctx.Err() != nil {
-				break
-			}
-			pushCtx, cancel := context.WithTimeout(ctx, controlHTTPTimeout)
-			err := m.pushRemoteMAProgress(pushCtx, item)
-			cancel()
-			if err != nil && ctx.Err() == nil {
-				m.logger.Warn("remote_ma progress push failed", "account", item.accountID, "book", item.remoteBookID, "error", err)
-			}
-		}
-
-		m.progressMu.Lock()
-		if len(m.progressPending) == 0 || ctx.Err() != nil {
-			m.progressRunning = false
-			m.progressMu.Unlock()
-			return
-		}
-		m.progressMu.Unlock()
-	}
-}
-
 func (m *Manager) librarySyncLock(libraryID string) *sync.Mutex {
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
@@ -960,6 +826,12 @@ func (m *Manager) putCachedVirtualPages(key string, items []cachedVirtualPage) {
 		clear(m.pageListCache)
 	}
 	m.pageListCache[key] = slices.Clone(items)
+	m.metaCacheMu.Unlock()
+}
+
+func (m *Manager) deleteCachedVirtualPages(key string) {
+	m.metaCacheMu.Lock()
+	delete(m.pageListCache, key)
 	m.metaCacheMu.Unlock()
 }
 

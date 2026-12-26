@@ -7,6 +7,8 @@ import (
 	"errors"
 	"path"
 	"strings"
+
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 const (
@@ -162,7 +164,7 @@ func (s *Store) SetLibraryWatchEnabled(ctx context.Context, libraryID string, en
 		if err := tx.QueryRowContext(ctx, `SELECT provider_type, crypt_enabled FROM libraries WHERE id=?`, libraryID).Scan(&provider, &cryptEnabled); err != nil {
 			return err
 		}
-		if enabled && provider != ProviderLocal {
+		if enabled && !providercap.Spec(provider).SupportsLocalFSWatch {
 			return ErrLibraryWatchUnsupportedProvider
 		}
 		if enabled && cryptEnabled != 0 {

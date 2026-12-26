@@ -34,13 +34,16 @@ import (
 
 const (
 	simLibLocal   = "lib_local"
+	simLibLocal2  = "lib_local2"
 	simLibGDCrypt = "lib_gd_crypt"
 	simLibRMA     = "lib_rma"
 	simLibSuw     = "lib_suw"
 	simReaderID   = "reader_sub"
 )
 
-var simBaseLibs = []string{simLibLocal, simLibGDCrypt, simLibRMA, simLibSuw}
+var simBaseLibs = []string{simLibLocal, simLibLocal2, simLibGDCrypt, simLibRMA, simLibSuw}
+var simPhysicalBaseLibs = []string{simLibLocal, simLibLocal2, simLibGDCrypt}
+var simVirtualBaseLibs = []string{simLibRMA, simLibSuw}
 
 type simSeriesSpec struct {
 	key    string // matches NormalizeUnionSeriesPath(rootName + "/" + name) across all 4 sources
@@ -163,20 +166,20 @@ func generateSimActions(seed uint64, steps int) []simAction {
 		// Ensure early steps bootstrap multiple libraries & union quickly while staying
 		// fully driven by the seed RNG.
 		switch {
-		case i < 4:
+		case i < len(simBaseLibs):
 			kind = ActCreateOrToggleLibrary
-		case i == 4:
+		case i == len(simBaseLibs):
 			kind = ActMutateSourceTree
-		case i == 5:
+		case i == len(simBaseLibs)+1:
 			kind = ActRunFullScan
 		default:
 			kind = simWeightedActions[rng.IntN(len(simWeightedActions))]
 		}
 		libIdx := rng.IntN(len(simBaseLibs))
-		if i < 4 {
+		if i < len(simBaseLibs) {
 			libIdx = i
-		} else if i == 5 {
-			libIdx = out[4].LibIdx
+		} else if i == len(simBaseLibs)+1 {
+			libIdx = out[len(simBaseLibs)].LibIdx
 		}
 		out[i] = simAction{
 			Kind:    kind,
@@ -282,6 +285,9 @@ type refReaderACL struct {
 func (a refReaderACL) effectiveShowNSFW() bool { return a.allowNSFW && a.showNSFW }
 
 func (a refReaderACL) allowsLibrary(libID string) bool {
+	if libID == simLibRMA {
+		return false
+	}
 	if a.allLibraries {
 		return true
 	}
@@ -336,6 +342,7 @@ func newRefCatalogModel() *refCatalogModel {
 		upstream: map[string]map[string]*refUpstreamSeries{},
 		libs: map[string]*refLibrary{
 			simLibLocal:   {id: simLibLocal, provider: database.ProviderLocal, series: map[string]*refSeries{}},
+			simLibLocal2:  {id: simLibLocal2, provider: database.ProviderLocal, series: map[string]*refSeries{}},
 			simLibGDCrypt: {id: simLibGDCrypt, provider: database.ProviderGDrive, cryptEnabled: true, series: map[string]*refSeries{}},
 			simLibRMA:     {id: simLibRMA, provider: database.ProviderRemoteMA, series: map[string]*refSeries{}},
 			simLibSuw:     {id: simLibSuw, provider: database.ProviderSuwayomi, series: map[string]*refSeries{}},
@@ -632,6 +639,7 @@ type simEnv struct {
 	worker        *simWorker
 	seedDir       string
 	localRoot     string
+	localRoot2    string
 	emptyRoot     string
 	store         *database.Store
 	ingestCoord   *ingest.Coordinator
@@ -683,8 +691,13 @@ func newSimEnv(tb testing.TB, worker *simWorker) (*simEnv, error) {
 		return nil, err
 	}
 	localRoot := filepath.Join(seedDir, "local_comics")
+	localRoot2 := filepath.Join(seedDir, "local_comics_2")
 	emptyRoot := filepath.Join(seedDir, "empty_root")
 	if err := os.MkdirAll(localRoot, 0o755); err != nil {
+		_ = os.RemoveAll(seedDir)
+		return nil, err
+	}
+	if err := os.MkdirAll(localRoot2, 0o755); err != nil {
 		_ = os.RemoveAll(seedDir)
 		return nil, err
 	}
@@ -726,6 +739,7 @@ func newSimEnv(tb testing.TB, worker *simWorker) (*simEnv, error) {
 		worker:        worker,
 		seedDir:       seedDir,
 		localRoot:     localRoot,
+		localRoot2:    localRoot2,
 		emptyRoot:     emptyRoot,
 		store:         store,
 		unpackGuard:   worker.unpackGuard,
@@ -834,14 +848,16 @@ func (e *simEnv) close() {
 	if e.store != nil {
 		_ = e.store.Close()
 	}
-	// Restore file permissions in localRoot before removal (POSIX chmod 0o000 trap files).
+	// Restore file permissions in local roots before removal (POSIX chmod 0o000 trap files).
 	if e.wroteLocalFiles {
-		_ = filepath.WalkDir(e.localRoot, func(p string, d os.DirEntry, err error) error {
-			if err == nil && !d.IsDir() {
-				_ = os.Chmod(p, 0o644)
-			}
-			return nil
-		})
+		for _, root := range []string{e.localRoot, e.localRoot2} {
+			_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+				if err == nil && !d.IsDir() {
+					_ = os.Chmod(p, 0o644)
+				}
+				return nil
+			})
+		}
 	}
 	_ = os.RemoveAll(e.seedDir)
 }
@@ -904,8 +920,15 @@ func (e *simEnv) ensureExtMgr() (*extmeta.Manager, error) {
 	return e.extMgr, nil
 }
 
-func (e *simEnv) writeLocalTrapFile(relFile string) {
-	abs := filepath.Join(e.localRoot, filepath.FromSlash(relFile))
+func (e *simEnv) localRootFor(libID string) string {
+	if libID == simLibLocal2 {
+		return e.localRoot2
+	}
+	return e.localRoot
+}
+
+func (e *simEnv) writeLocalTrapFileFor(libID, relFile string) {
+	abs := filepath.Join(e.localRootFor(libID), filepath.FromSlash(relFile))
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return
 	}
@@ -917,10 +940,18 @@ func (e *simEnv) writeLocalTrapFile(relFile string) {
 	e.wroteLocalFiles = true
 }
 
-func (e *simEnv) removeLocalTrapFile(relFile string) {
-	abs := filepath.Join(e.localRoot, filepath.FromSlash(relFile))
+func (e *simEnv) removeLocalTrapFileFor(libID, relFile string) {
+	abs := filepath.Join(e.localRootFor(libID), filepath.FromSlash(relFile))
 	_ = os.Chmod(abs, 0o644)
 	_ = os.Remove(abs)
+}
+
+func (e *simEnv) writeLocalTrapFile(relFile string) {
+	e.writeLocalTrapFileFor(simLibLocal, relFile)
+}
+
+func (e *simEnv) removeLocalTrapFile(relFile string) {
+	e.removeLocalTrapFileFor(simLibLocal, relFile)
 }
 
 // ---------------------------------------------------------------------------

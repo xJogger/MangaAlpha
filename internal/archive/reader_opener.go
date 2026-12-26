@@ -63,6 +63,161 @@ func isRemoteReaderAt(r ReaderAtCloser) bool {
 	return false
 }
 
+type physicalOpenerDeps struct {
+	store  *database.Store
+	client *oneonefive.Client
+	webdav *webdav.Manager
+	gdrive *gdrive.Manager
+	cache  *cache.Manager
+	logger *slog.Logger
+}
+
+type physicalRawHandle struct {
+	reader       ReaderAtCloser
+	rawSize      int64
+	calibrated   bool
+	discoveredRK string
+	isRemote     bool
+}
+
+// openPhysicalRawHandle dispatches exclusively across the four physical archive
+// providers (local, webdav, gdrive, 115). Virtual remote providers fail with
+// ErrVirtualRemoteBook and unknown providers fail closed with ErrUnsupportedProvider
+// (zero default-to-115 fallback). Both plain and Rclone Crypt paths reuse this
+// helper so cache/range/ holds ciphertext-only blocks and cold stat stays <= 1.
+// INVARIANT(§5.1, §5.13)
+func openPhysicalRawHandle(
+	ctx context.Context,
+	book database.Book,
+	library database.Library,
+	deps physicalOpenerDeps,
+	blockSize int64,
+	rawSizeHint int64,
+	needStat bool,
+	requireStat bool,
+) (physicalRawHandle, error) {
+	provider := library.EffectiveProvider()
+	switch provider {
+	case database.ProviderLocal:
+		reportLoadProvider(ctx, database.ProviderLocal)
+		file, err := localfs.OpenBook(library.RootPath, book.FileID)
+		if err != nil {
+			return physicalRawHandle{}, err
+		}
+		rawSize := rawSizeHint
+		calibrated := false
+		if detected := detectFileSize(file); detected > 0 {
+			if rawSize != detected {
+				calibrated = true
+			}
+			rawSize = detected
+		}
+		return physicalRawHandle{
+			reader:     file,
+			rawSize:    rawSize,
+			calibrated: calibrated,
+			isRemote:   false,
+		}, nil
+
+	case database.ProviderWebDAV:
+		reportLoadProvider(ctx, database.ProviderWebDAV)
+		webdavMgr := deps.webdav
+		if webdavMgr == nil {
+			webdavMgr = webdav.NewManager()
+		}
+		account, err := deps.store.WebDAVAccountSecret(ctx, library.WebDAVAccountID)
+		if err != nil {
+			return physicalRawHandle{}, fmt.Errorf("load WebDAV account: %w", err)
+		}
+		rawSize := rawSizeHint
+		calibrated := false
+		if needStat {
+			detected, statErr := webdavMgr.StatFileSize(ctx, account, library.RootPath, book.FileID)
+			if statErr != nil {
+				if requireStat {
+					return physicalRawHandle{}, statErr
+				}
+			} else if detected > 0 {
+				rawSize = detected
+				calibrated = true
+			}
+		}
+		rawBook := book
+		if rawSize > 0 {
+			rawBook.Size = rawSize
+		}
+		return physicalRawHandle{
+			reader: noopCloseReaderAt{NewWebDAVReaderAt(
+				ctx, rawBook, library, account, deps.store, webdavMgr, deps.cache, deps.logger, blockSize,
+			)},
+			rawSize:    rawSize,
+			calibrated: calibrated,
+			isRemote:   true,
+		}, nil
+
+	case database.ProviderGDrive:
+		reportLoadProvider(ctx, database.ProviderGDrive)
+		gdriveMgr := deps.gdrive
+		if gdriveMgr == nil {
+			gdriveMgr = gdrive.NewManager(deps.store)
+		}
+		rawSize := rawSizeHint
+		discoveredRK := book.ResourceKey
+		calibrated := false
+		if needStat {
+			detected, rk, statErr := gdriveMgr.StatFileSize(ctx, library.GDriveAccountID, book.FileID, book.ResourceKey)
+			if rk != "" {
+				discoveredRK = rk
+			}
+			if statErr != nil {
+				if requireStat {
+					return physicalRawHandle{}, statErr
+				}
+			} else if detected > 0 {
+				rawSize = detected
+				calibrated = true
+			}
+		}
+		rawBook := book
+		if rawSize > 0 {
+			rawBook.Size = rawSize
+		}
+		rawBook.ResourceKey = discoveredRK
+		return physicalRawHandle{
+			reader: noopCloseReaderAt{NewGDriveReaderAt(
+				ctx, rawBook, library, deps.store, gdriveMgr, deps.cache, deps.logger, blockSize,
+			)},
+			rawSize:      rawSize,
+			calibrated:   calibrated,
+			discoveredRK: discoveredRK,
+			isRemote:     true,
+		}, nil
+
+	case database.Provider115:
+		reportLoadProvider(ctx, database.Provider115)
+		rawBook := book
+		if rawSizeHint > 0 {
+			rawBook.Size = rawSizeHint
+		}
+		return physicalRawHandle{
+			reader: noopCloseReaderAt{NewRemoteReaderAtWithBlockSize(
+				ctx, rawBook, deps.store, deps.client, deps.cache, deps.logger, blockSize,
+			)},
+			rawSize:  rawSizeHint,
+			isRemote: true,
+		}, nil
+
+	case database.ProviderRemoteMA, database.ProviderSuwayomi:
+		return physicalRawHandle{}, ErrVirtualRemoteBook
+
+	case database.ProviderUnion:
+		return physicalRawHandle{}, sql.ErrNoRows
+
+	default:
+		return physicalRawHandle{}, fmt.Errorf("%w: %q", ErrUnsupportedProvider, library.ProviderType)
+	}
+}
+
 func openBookReaderAtWithSize(
 	ctx context.Context,
 	book database.Book,
@@ -81,138 +236,86 @@ func openBookReaderAtWithSize(
 	if !library.Enabled {
 		return nil, 0, sql.ErrNoRows
 	}
-	provider := library.EffectiveProvider()
-	if localReplicaOnlyFromContext(ctx) && provider != database.ProviderLocal {
+	caps := library.Caps()
+	if localReplicaOnlyFromContext(ctx) && !caps.SupportsLocalDirectFD {
 		return nil, 0, ErrLocalReplicaUnavailable
 	}
-	if database.IsRemoteMountProvider(provider) {
+	if caps.IsVirtualRemoteMount {
 		return nil, 0, ErrVirtualRemoteBook
 	}
-	if provider == database.ProviderUnion {
+	if caps.IsUnion {
 		return nil, 0, sql.ErrNoRows
 	}
-	if physicalArchiveOnlyFromContext(ctx) && !database.IsPhysicalArchiveProvider(provider) {
-		return nil, 0, ErrVirtualRemoteBook
+	if !caps.HasPhysicalArchiveBytes {
+		return nil, 0, fmt.Errorf("%w: %q", ErrUnsupportedProvider, library.ProviderType)
 	}
 
+	deps := physicalOpenerDeps{
+		store:  store,
+		client: client115,
+		webdav: webdavMgr,
+		gdrive: gdriveMgr,
+		cache:  cacheManager,
+		logger: logger,
+	}
 	if library.CryptEnabled {
-		return openEncryptedBookReaderAtWithSize(ctx, book, library, store, client115, webdavMgr, gdriveMgr, cacheManager, logger, blockSize)
+		return openEncryptedBookReaderAtWithSize(ctx, book, library, deps, blockSize)
 	}
 
-	actualSize := book.Size
-	// Local/SMB archives read directly via *os.File skipping Range disk cache, while
-	// localReplicaOnly contexts strictly reject non-local failover to prevent implicit cloud unpacking.
-	// INVARIANT(§5.1, §5.13)
-	switch provider {
-	case database.ProviderLocal:
-		reportLoadProvider(ctx, database.ProviderLocal)
-		file, err := localfs.OpenBook(library.RootPath, book.FileID)
-		if err != nil {
-			return nil, 0, err
-		}
-		if detected := detectFileSize(file); detected > 0 {
-			if actualSize != detected {
-				diagnostics.Default().Record(diagnostics.Event{
-					Level:         diagnostics.LevelWarn,
-					Component:     "archive",
-					Stage:         "size_calibrate",
-					Action:        "local_fd",
-					CorrelationID: book.ID,
-					Detail:        "calibrated local/SAF archive size from file descriptor",
-					Meta: map[string]any{
-						"provider":    database.ProviderLocal,
-						"sizeBytes":   actualSize,
-						"actualBytes": detected,
-					},
-				})
-				actualSize = detected
-				persistCalibratedBookSize(ctx, store, book.ID, detected)
-			}
-		}
-		return file, actualSize, nil
-
-	case database.ProviderWebDAV:
-		reportLoadProvider(ctx, database.ProviderWebDAV)
-		if webdavMgr == nil {
-			webdavMgr = webdav.NewManager()
-		}
-		account, err := store.WebDAVAccountSecret(ctx, library.WebDAVAccountID)
-		if err != nil {
-			return nil, 0, fmt.Errorf("load WebDAV account: %w", err)
-		}
-		if actualSize <= 0 {
-			if detected, statErr := webdavMgr.StatFileSize(ctx, account, library.RootPath, book.FileID); statErr == nil && detected > 0 {
-				diagnostics.Default().Record(diagnostics.Event{
-					Level:         diagnostics.LevelWarn,
-					Component:     "archive",
-					Stage:         "size_calibrate",
-					Action:        "webdav_stat",
-					CorrelationID: book.ID,
-					Detail:        "calibrated missing WebDAV archive size",
-					Meta: map[string]any{
-						"provider":    database.ProviderWebDAV,
-						"sizeBytes":   actualSize,
-						"actualBytes": detected,
-					},
-				})
-				actualSize = detected
-				book.Size = detected
-				persistCalibratedBookSize(ctx, store, book.ID, detected)
-			}
-		}
-		return noopCloseReaderAt{NewWebDAVReaderAt(
-			ctx, book, library, account, store, webdavMgr, cacheManager, logger, blockSize,
-		)}, actualSize, nil
-
-	case database.ProviderGDrive:
-		reportLoadProvider(ctx, database.ProviderGDrive)
-		if gdriveMgr == nil {
-			gdriveMgr = gdrive.NewManager(store)
-		}
-		if actualSize <= 0 {
-			if detected, rk, statErr := gdriveMgr.StatFileSize(ctx, library.GDriveAccountID, book.FileID, book.ResourceKey); statErr == nil && detected > 0 {
-				actualSize = detected
-				book.Size = detected
-				if rk != "" {
-					book.ResourceKey = rk
-				}
-				_ = store.CalibrateBookSize(ctx, book.ID, detected, detected, rk)
-			}
-		}
-		return noopCloseReaderAt{NewGDriveReaderAt(
-			ctx, book, library, store, gdriveMgr, cacheManager, logger, blockSize,
-		)}, actualSize, nil
-
-	case database.Provider115:
-		reportLoadProvider(ctx, database.Provider115)
-		return noopCloseReaderAt{NewRemoteReaderAtWithBlockSize(
-			ctx, book, store, client115, cacheManager, logger, blockSize,
-		)}, actualSize, nil
-
-	case database.ProviderRemoteMA, database.ProviderSuwayomi:
-		return nil, 0, ErrVirtualRemoteBook
-
-	default:
-		return nil, 0, fmt.Errorf("%w: unsupported archive provider %q", ErrUnsupportedArchive, provider)
+	handle, err := openPhysicalRawHandle(ctx, book, library, deps, blockSize, book.Size, book.Size <= 0, false)
+	if err != nil {
+		return nil, 0, err
 	}
+	if handle.calibrated && handle.rawSize > 0 {
+		switch library.EffectiveProvider() {
+		case database.ProviderLocal:
+			diagnostics.Default().Record(diagnostics.Event{
+				Level:         diagnostics.LevelWarn,
+				Component:     "archive",
+				Stage:         "size_calibrate",
+				Action:        "local_fd",
+				CorrelationID: book.ID,
+				Detail:        "calibrated local/SAF archive size from file descriptor",
+				Meta: map[string]any{
+					"provider":    database.ProviderLocal,
+					"sizeBytes":   book.Size,
+					"actualBytes": handle.rawSize,
+				},
+			})
+			persistCalibratedBookSize(ctx, store, book.ID, handle.rawSize)
+		case database.ProviderWebDAV:
+			diagnostics.Default().Record(diagnostics.Event{
+				Level:         diagnostics.LevelWarn,
+				Component:     "archive",
+				Stage:         "size_calibrate",
+				Action:        "webdav_stat",
+				CorrelationID: book.ID,
+				Detail:        "calibrated missing WebDAV archive size",
+				Meta: map[string]any{
+					"provider":    database.ProviderWebDAV,
+					"sizeBytes":   book.Size,
+					"actualBytes": handle.rawSize,
+				},
+			})
+			persistCalibratedBookSize(ctx, store, book.ID, handle.rawSize)
+		case database.ProviderGDrive:
+			_ = store.CalibrateBookSize(ctx, book.ID, handle.rawSize, handle.rawSize, handle.discoveredRK)
+		}
+	}
+	return handle.reader, handle.rawSize, nil
 }
 
 // openEncryptedBookReaderAtWithSize enforces the strict layering order:
 // archive parser -> cryptwrap.DecryptedReaderAt (pure memory) -> 1 MiB ciphertext Range disk cache -> physical backend.
-// When rawSize <= 32 or need_size_calibration is set, CalibrateRawSize runs before DecryptedSize.
+// When rawSize <= 32 or need_size_calibration is set, openPhysicalRawHandle calibrates the raw ciphertext size once before DecryptedSize.
 func openEncryptedBookReaderAtWithSize(
 	ctx context.Context,
 	book database.Book,
 	library database.Library,
-	store *database.Store,
-	client115 *oneonefive.Client,
-	webdavMgr *webdav.Manager,
-	gdriveMgr *gdrive.Manager,
-	cacheManager *cache.Manager,
-	logger *slog.Logger,
+	deps physicalOpenerDeps,
 	blockSize int64,
 ) (ReaderAtCloser, int64, error) {
-	sec, err := store.LibraryCryptSecret(ctx, library.ID)
+	sec, err := deps.store.LibraryCryptSecret(ctx, library.ID)
 	if err != nil {
 		return nil, 0, fmt.Errorf("load library crypt secret: %w", err)
 	}
@@ -234,129 +337,25 @@ func openEncryptedBookReaderAtWithSize(
 		rawSize = dec.Cipher().EncryptedSize(book.Size)
 	}
 	needCal := book.NeedSizeCalibration || rawSize <= cryptwrap.RcloneCryptHeaderBytes
-	provider := library.EffectiveProvider()
-	discoveredRK := book.ResourceKey
 
-	var (
-		rawReader ReaderAtCloser
-		isRemote  bool
-	)
-	switch provider {
-	case database.ProviderLocal:
-		reportLoadProvider(ctx, database.ProviderLocal)
-		file, err := localfs.OpenBook(library.RootPath, book.FileID)
-		if err != nil {
-			return nil, 0, err
-		}
-		if detected := detectFileSize(file); detected > 0 && detected != rawSize {
-			rawSize = detected
-			needCal = false
-		}
-		plainSize, resolvedRaw, calibrated, err := dec.EnsurePlainSize(ctx, rawSize, needCal, func(context.Context) (int64, error) {
-			return detectFileSize(file), nil
-		})
-		if err != nil {
-			_ = file.Close()
-			return nil, 0, err
-		}
-		if calibrated || book.Size != plainSize || book.RawSize != resolvedRaw {
-			_ = store.CalibrateBookSize(ctx, book.ID, plainSize, resolvedRaw, "")
-		}
-		decReader, err := dec.NewDecryptedReaderAt(ctx, file, resolvedRaw)
-		if err != nil {
-			_ = file.Close()
-			return nil, 0, err
-		}
-		return &cryptReaderAtCloser{dec: decReader, raw: file, remote: false}, plainSize, nil
-
-	case database.ProviderWebDAV:
-		reportLoadProvider(ctx, database.ProviderWebDAV)
-		if webdavMgr == nil {
-			webdavMgr = webdav.NewManager()
-		}
-		account, err := store.WebDAVAccountSecret(ctx, library.WebDAVAccountID)
-		if err != nil {
-			return nil, 0, fmt.Errorf("load WebDAV account: %w", err)
-		}
-		plainSize, resolvedRaw, calibrated, err := dec.EnsurePlainSize(ctx, rawSize, needCal, func(calCtx context.Context) (int64, error) {
-			return webdavMgr.StatFileSize(calCtx, account, library.RootPath, book.FileID)
-		})
-		if err != nil {
-			return nil, 0, err
-		}
-		if calibrated || book.Size != plainSize || book.RawSize != resolvedRaw {
-			_ = store.CalibrateBookSize(ctx, book.ID, plainSize, resolvedRaw, "")
-		}
-		rawBook := book
-		rawBook.Size = resolvedRaw
-		rawReader = noopCloseReaderAt{NewWebDAVReaderAt(
-			ctx, rawBook, library, account, store, webdavMgr, cacheManager, logger, blockSize,
-		)}
-		isRemote = true
-		decReader, err := dec.NewDecryptedReaderAt(ctx, rawReader, resolvedRaw)
-		if err != nil {
-			return nil, 0, err
-		}
-		return &cryptReaderAtCloser{dec: decReader, raw: rawReader, remote: isRemote}, plainSize, nil
-
-	case database.ProviderGDrive:
-		reportLoadProvider(ctx, database.ProviderGDrive)
-		if gdriveMgr == nil {
-			gdriveMgr = gdrive.NewManager(store)
-		}
-		plainSize, resolvedRaw, calibrated, err := dec.EnsurePlainSize(ctx, rawSize, needCal, func(calCtx context.Context) (int64, error) {
-			sz, rk, statErr := gdriveMgr.StatFileSize(calCtx, library.GDriveAccountID, book.FileID, book.ResourceKey)
-			if rk != "" {
-				discoveredRK = rk
-			}
-			return sz, statErr
-		})
-		if err != nil {
-			return nil, 0, err
-		}
-		if calibrated || book.Size != plainSize || book.RawSize != resolvedRaw || discoveredRK != book.ResourceKey {
-			_ = store.CalibrateBookSize(ctx, book.ID, plainSize, resolvedRaw, discoveredRK)
-		}
-		rawBook := book
-		rawBook.Size = resolvedRaw
-		rawBook.ResourceKey = discoveredRK
-		rawReader = noopCloseReaderAt{NewGDriveReaderAt(
-			ctx, rawBook, library, store, gdriveMgr, cacheManager, logger, blockSize,
-		)}
-		isRemote = true
-		decReader, err := dec.NewDecryptedReaderAt(ctx, rawReader, resolvedRaw)
-		if err != nil {
-			return nil, 0, err
-		}
-		return &cryptReaderAtCloser{dec: decReader, raw: rawReader, remote: isRemote}, plainSize, nil
-
-	case database.Provider115:
-		reportLoadProvider(ctx, database.Provider115)
-		plainSize, resolvedRaw, calibrated, err := dec.EnsurePlainSize(ctx, rawSize, needCal, nil)
-		if err != nil {
-			return nil, 0, err
-		}
-		if calibrated || book.Size != plainSize || book.RawSize != resolvedRaw {
-			_ = store.CalibrateBookSize(ctx, book.ID, plainSize, resolvedRaw, "")
-		}
-		rawBook := book
-		rawBook.Size = resolvedRaw
-		rawReader = noopCloseReaderAt{NewRemoteReaderAtWithBlockSize(
-			ctx, rawBook, store, client115, cacheManager, logger, blockSize,
-		)}
-		isRemote = true
-		decReader, err := dec.NewDecryptedReaderAt(ctx, rawReader, resolvedRaw)
-		if err != nil {
-			return nil, 0, err
-		}
-		return &cryptReaderAtCloser{dec: decReader, raw: rawReader, remote: isRemote}, plainSize, nil
-
-	case database.ProviderRemoteMA, database.ProviderSuwayomi:
-		return nil, 0, ErrVirtualRemoteBook
-
-	default:
-		return nil, 0, fmt.Errorf("%w: unsupported archive provider %q", ErrUnsupportedArchive, provider)
+	handle, err := openPhysicalRawHandle(ctx, book, library, deps, blockSize, rawSize, needCal, true)
+	if err != nil {
+		return nil, 0, err
 	}
+	plainSize, resolvedRaw, _, err := dec.EnsurePlainSize(ctx, handle.rawSize, false, nil)
+	if err != nil {
+		_ = handle.reader.Close()
+		return nil, 0, err
+	}
+	if handle.calibrated || book.Size != plainSize || book.RawSize != resolvedRaw || handle.discoveredRK != book.ResourceKey {
+		_ = deps.store.CalibrateBookSize(ctx, book.ID, plainSize, resolvedRaw, handle.discoveredRK)
+	}
+	decReader, err := dec.NewDecryptedReaderAt(ctx, handle.reader, resolvedRaw)
+	if err != nil {
+		_ = handle.reader.Close()
+		return nil, 0, err
+	}
+	return &cryptReaderAtCloser{dec: decReader, raw: handle.reader, remote: handle.isRemote}, plainSize, nil
 }
 
 func detectFileSize(file *os.File) int64 {

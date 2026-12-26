@@ -763,9 +763,9 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 	}
 	defer rows.Close()
 	scope, hasScope := UserScopeFromContext(ctx)
-	include := scope.AllowsLibrary
+	include := scope.AllowsLibraryWithProvider
 	if applyPersonalHidden {
-		include = scope.DisplaysLibrary
+		include = scope.DisplaysLibraryWithProvider
 	}
 	out := make([]Library, 0)
 	for rows.Next() {
@@ -781,10 +781,10 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 		); err != nil {
 			return nil, err
 		}
-		if enabledOnly && hasScope && !include(item.ID) {
+		item.ProviderType = normalizeScannedProvider(item.ProviderType)
+		if enabledOnly && hasScope && !include(item.ID, item.ProviderType) {
 			continue
 		}
-		item.ProviderType = item.EffectiveProvider()
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -839,10 +839,10 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 		); err != nil {
 			return nil, err
 		}
-		if enabledOnly && hasScope && !scope.DisplaysLibrary(item.ID) {
+		item.ProviderType = normalizeScannedProvider(item.ProviderType)
+		if enabledOnly && hasScope && !scope.DisplaysLibraryWithProvider(item.ID, item.ProviderType) {
 			continue
 		}
-		item.ProviderType = item.EffectiveProvider()
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -942,7 +942,7 @@ ORDER BY ul.union_library_id,ul.priority ASC,ul.member_library_id ASC`, args...)
 		); err != nil {
 			return err
 		}
-		layer.ProviderType = (Library{ProviderType: layer.ProviderType}).EffectiveProvider()
+		layer.ProviderType = normalizeScannedProvider(layer.ProviderType)
 		if hasScope && !scope.IsAdmin && !scope.AllowsLibrary(layer.MemberLibraryID) {
 			continue
 		}
@@ -964,7 +964,7 @@ func (s *Store) enabledLibraryIDs(ctx context.Context) ([]string, error) {
 // Explicit library filters select from the authorized top-level libraries.
 func (s *Store) catalogLibraryIDs(ctx context.Context, requested []string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT l.id FROM libraries l
+SELECT l.id, l.provider_type FROM libraries l
 LEFT JOIN union_layers ul ON ul.member_library_id=l.id
 WHERE l.enabled=1 AND ul.union_library_id IS NULL
 ORDER BY l.id`)
@@ -973,17 +973,17 @@ ORDER BY l.id`)
 	}
 	defer rows.Close()
 	scope, hasScope := UserScopeFromContext(ctx)
-	include := scope.DisplaysLibrary
+	include := scope.DisplaysLibraryWithProvider
 	if len(requested) > 0 {
-		include = scope.AllowsLibrary
+		include = scope.AllowsLibraryWithProvider
 	}
 	out := make([]string, 0, 8)
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var id, providerType string
+		if err := rows.Scan(&id, &providerType); err != nil {
 			return nil, err
 		}
-		if hasScope && !include(id) {
+		if hasScope && !include(id, providerType) {
 			continue
 		}
 		out = append(out, id)
@@ -1037,7 +1037,7 @@ WHERE l.id=?`, id).Scan(
 	if err != nil {
 		return Library{}, err
 	}
-	item.ProviderType = item.EffectiveProvider()
+	item.ProviderType = normalizeScannedProvider(item.ProviderType)
 	if item.ProviderType == ProviderUnion {
 		list := []Library{item}
 		if err := s.populateUnionLayers(ctx, list); err != nil {
@@ -1095,7 +1095,7 @@ WHERE l.id=?`, id).Scan(
 	if err != nil {
 		return Library{}, err
 	}
-	item.ProviderType = item.EffectiveProvider()
+	item.ProviderType = normalizeScannedProvider(item.ProviderType)
 	if item.ProviderType == ProviderUnion {
 		list := []Library{item}
 		if err := populateUnionLayers(ctx, q, list); err != nil {
@@ -1122,6 +1122,9 @@ func (s *Store) UpsertLibrary(ctx context.Context, item Library) error {
 		}
 	}
 	provider := item.EffectiveProvider()
+	if provider == "" {
+		return fmt.Errorf("unsupported library provider %q", item.ProviderType)
+	}
 	webdavAccountID := strings.TrimSpace(item.WebDAVAccountID)
 	gdriveAccountID := strings.TrimSpace(item.GDriveAccountID)
 	remoteAccountID := strings.TrimSpace(item.RemoteAccountID)
@@ -1167,7 +1170,7 @@ ON CONFLICT(id) DO UPDATE SET
  cover_policy=excluded.cover_policy,
  updated_at=excluded.updated_at`
 	if provider == ProviderWebDAV {
-		return s.WithTx(ctx, func(tx *sql.Tx) error {
+		err := s.WithTx(ctx, func(tx *sql.Tx) error {
 			var exists int
 			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM webdav_accounts WHERE id=?`, webdavAccountID).Scan(&exists); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
@@ -1181,9 +1184,13 @@ ON CONFLICT(id) DO UPDATE SET
 				item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
 			return err
 		})
+		if err == nil {
+			s.clearBasicAuthCache()
+		}
+		return err
 	}
 	if provider == ProviderGDrive {
-		return s.WithTx(ctx, func(tx *sql.Tx) error {
+		err := s.WithTx(ctx, func(tx *sql.Tx) error {
 			var exists int
 			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM gdrive_accounts WHERE id=?`, gdriveAccountID).Scan(&exists); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
@@ -1197,9 +1204,13 @@ ON CONFLICT(id) DO UPDATE SET
 				item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
 			return err
 		})
+		if err == nil {
+			s.clearBasicAuthCache()
+		}
+		return err
 	}
 	if IsRemoteMountProvider(provider) {
-		return s.WithTx(ctx, func(tx *sql.Tx) error {
+		err := s.WithTx(ctx, func(tx *sql.Tx) error {
 			var acctKind string
 			if err := tx.QueryRowContext(ctx, `SELECT kind FROM remote_accounts WHERE id=?`, remoteAccountID).Scan(&acctKind); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
@@ -1216,11 +1227,18 @@ ON CONFLICT(id) DO UPDATE SET
 				item.Enabled, false, false, "", NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
 			return err
 		})
+		if err == nil {
+			s.clearBasicAuthCache()
+		}
+		return err
 	}
 	_, err := s.db.ExecContext(ctx, upsertSQL,
 		item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
 		webdavAccountID, gdriveAccountID, "", "", "", strings.TrimSpace(item.RootPath),
 		item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
+	if err == nil {
+		s.clearBasicAuthCache()
+	}
 	return err
 }
 
@@ -1351,6 +1369,7 @@ WHERE union_series_id IN (SELECT id FROM series WHERE library_id=?)`, id); err !
 	if len(coverRefs) > 0 && cleanup != nil {
 		cleanup(ctx, coverRefs)
 	}
+	s.clearBasicAuthCache()
 	return nil
 }
 
@@ -1384,17 +1403,21 @@ func (s *Store) IsLibraryVisible(ctx context.Context, id string) bool {
 // IsLibraryAccessible reports whether the enabled, authorized top-level library can be opened directly.
 // Personal display preferences do not affect direct access.
 func (s *Store) IsLibraryAccessible(ctx context.Context, id string) bool {
-	if scope, ok := UserScopeFromContext(ctx); ok && !scope.AllowsLibrary(id) {
+	scope, hasScope := UserScopeFromContext(ctx)
+	if hasScope && !scope.AllowsLibrary(id) {
 		return false
 	}
-	var count int
+	var providerType string
 	if err := s.db.QueryRowContext(ctx, `
-SELECT count(*) FROM libraries l
+SELECT l.provider_type FROM libraries l
 LEFT JOIN union_layers ul ON ul.member_library_id=l.id
-WHERE l.id=? AND l.enabled=1 AND ul.union_library_id IS NULL`, id).Scan(&count); err != nil {
+WHERE l.id=? AND l.enabled=1 AND ul.union_library_id IS NULL`, id).Scan(&providerType); err != nil {
 		return false
 	}
-	return count > 0
+	if hasScope && !scope.AllowsLibraryWithProvider(id, providerType) {
+		return false
+	}
+	return true
 }
 
 func (s *Store) ShowNSFW(ctx context.Context) bool {

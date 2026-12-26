@@ -24,6 +24,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/importedcover"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 // ErrLibraryExportInProgress is returned when a concurrent library metadata export
@@ -892,7 +893,7 @@ ORDER BY l.id ASC`, database.Provider115, database.ProviderLocal, database.Provi
 			if err := rows.Scan(&libID, &providerType); err != nil {
 				return nil, err
 			}
-			if !database.IsPhysicalArchiveProvider((database.Library{ProviderType: providerType}).EffectiveProvider()) {
+			if !providercap.Spec(providerType).AllowedInDownstreamMountExport {
 				continue
 			}
 			out = append(out, libID)
@@ -922,8 +923,7 @@ WHERE l.id=?`, libID).Scan(&providerType, &enabled, &parentEnabled)
 		if err != nil {
 			return nil, err
 		}
-		effProvider := (database.Library{ProviderType: providerType}).EffectiveProvider()
-		if !database.IsPhysicalArchiveProvider(effProvider) {
+		if !providercap.Spec(providerType).AllowedInDownstreamMountExport {
 			// Strictly exclude virtual union and remote mount libraries to prevent duplicate/recursive export.
 			continue
 		}

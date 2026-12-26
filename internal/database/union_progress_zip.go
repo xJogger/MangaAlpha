@@ -866,7 +866,7 @@ ORDER BY ubs.priority ASC`, unionBookID)
 		src.SourceBookID = b.ID
 		src.SourceBookShortID = b.ShortID
 		src.SourceLibraryID = b.LibraryID
-		src.ProviderType = (Library{ProviderType: src.ProviderType}).EffectiveProvider()
+		src.ProviderType = normalizeScannedProvider(src.ProviderType)
 		src.Active = len(sources) == 0
 		books = append(books, b)
 		sources = append(sources, src)
@@ -929,7 +929,7 @@ ORDER BY ubs.union_book_id ASC, ubs.priority ASC`, len(chunk)), args...)
 				); err != nil {
 					return err
 				}
-				item.ProviderType = (Library{ProviderType: item.ProviderType}).EffectiveProvider()
+				item.ProviderType = normalizeScannedProvider(item.ProviderType)
 				item.Active = len(out[item.UnionBookID]) == 0
 				out[item.UnionBookID] = append(out[item.UnionBookID], item)
 			}
@@ -965,7 +965,7 @@ ORDER BY uss.priority ASC`, unionSeriesID, func(rows *sql.Rows) (UnionSeriesSour
 			var item UnionSeriesSource
 			err := rows.Scan(&item.UnionSeriesID, &item.Priority, &item.SourceSeriesID, &item.SourceLibraryID, &item.SourceLibraryShortID,
 				&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.GDriveAccountName, &item.RemoteAccountName)
-			item.ProviderType = (Library{ProviderType: item.ProviderType}).EffectiveProvider()
+			item.ProviderType = normalizeScannedProvider(item.ProviderType)
 			return item, err
 		})
 		if err != nil {
@@ -1043,7 +1043,7 @@ ORDER BY ubs.union_book_id ASC, ubs.priority ASC`, len(chunk)), args...)
 					&item.SourceLibraryName, &item.ProviderType, &item.WebDAVAccountName, &item.GDriveAccountName, &item.RemoteAccountName, &item.SourceSize); err != nil {
 					return err
 				}
-				item.ProviderType = (Library{ProviderType: item.ProviderType}).EffectiveProvider()
+				item.ProviderType = normalizeScannedProvider(item.ProviderType)
 				item.Active = lastBookID != item.UnionBookID
 				lastBookID = item.UnionBookID
 				if hasScope && !scope.IsAdmin && !scope.AllowsLibrary(item.SourceLibraryID) {

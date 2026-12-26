@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -66,25 +65,16 @@ func TestRemoteCatalogDeleteRetainsUserRecordsAndDrainsFTS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Wrap in a union library to verify OnUnionRefresh fires AFTER union refresh completes.
-	unionLib, _, err := store.CreateUnionLibrary(ctx, "SuwUnion", true, []string{lib.ID})
-	if err != nil {
-		t.Fatal(err)
+	// Virtual libraries cannot join Union libraries.
+	if _, _, err := store.CreateUnionLibrary(ctx, "SuwUnion", true, []string{lib.ID}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary(suwayomi) = %v, want ErrUnionVirtualMember", err)
 	}
-	var unionRefreshCalls atomic.Int32
-	var lastRefreshedUnion atomic.Value
 	mgr := New(store, cacheMgr, slog.New(slog.NewTextHandler(io.Discard, nil)),
 		WithAllowLoopbackForTest(true),
-		WithLocalServerHooks(LocalServerHooks{
-			OnUnionRefresh: func(unionLibraryID string) {
-				unionRefreshCalls.Add(1)
-				lastRefreshedUnion.Store(unionLibraryID)
-			},
-		}),
 	)
 	defer mgr.Close()
 
-	// 1. Initial sync -> FTS drained synchronously, union refreshed + OnUnionRefresh invoked!
+	// 1. Initial sync -> FTS drained synchronously.
 	if _, err := mgr.SyncLibrary(ctx, lib); err != nil {
 		t.Fatalf("initial SyncLibrary: %v", err)
 	}
@@ -95,13 +85,6 @@ func TestRemoteCatalogDeleteRetainsUserRecordsAndDrainsFTS(t *testing.T) {
 	foundSeries, _, err := store.SeriesPage(ctx, database.SeriesQuery{Search: "Retainable", Unpaged: true})
 	if err != nil || len(foundSeries) == 0 {
 		t.Fatalf("FTS search immediately after SyncLibrary failed: len=%d err=%v", len(foundSeries), err)
-	}
-	if unionRefreshCalls.Load() < 1 || lastRefreshedUnion.Load() != unionLib.ID {
-		t.Fatalf("OnUnionRefresh not invoked for union %q: calls=%d last=%v", unionLib.ID, unionRefreshCalls.Load(), lastRefreshedUnion.Load())
-	}
-	var unionSeriesCnt int
-	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM series WHERE library_id=?`, unionLib.ID).Scan(&unionSeriesCnt); err != nil || unionSeriesCnt != 2 {
-		t.Fatalf("union library was not refreshed before OnUnionRefresh: count=%d err=%v", unionSeriesCnt, err)
 	}
 
 	// 2. Attach user reading progress on size=0 Suwayomi chapter Ch.001 + manual series metadata + imported covers.
@@ -177,11 +160,11 @@ VALUES(?,'manual','imported_file',?,?),
 		t.Fatalf("re-sync manga 101: %v", err)
 	}
 
-	var restoredUnionSeriesID, restoredUnionBookID string
-	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=? AND name='Retainable Suwayomi Saga'`, unionLib.ID).Scan(&restoredUnionSeriesID); err != nil {
+	var restoredSeriesID, restoredBookID string
+	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=? AND name='Retainable Suwayomi Saga'`, lib.ID).Scan(&restoredSeriesID); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE series_id=? AND name='[ScanA] Ch.001.cbz'`, restoredUnionSeriesID).Scan(&restoredUnionBookID); err != nil {
+	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE series_id=? AND name='[ScanA] Ch.001.cbz'`, restoredSeriesID).Scan(&restoredBookID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -206,16 +189,16 @@ VALUES(?,'manual','imported_file',?,?),
 	}
 
 	var restoredTitle string
-	if err := store.DB().QueryRowContext(ctx, `SELECT title FROM series_metadata WHERE series_id=?`, restoredUnionSeriesID).Scan(&restoredTitle); err != nil || restoredTitle != "My Manual Suwayomi Title" {
+	if err := store.DB().QueryRowContext(ctx, `SELECT title FROM series_metadata WHERE series_id=?`, restoredSeriesID).Scan(&restoredTitle); err != nil || restoredTitle != "My Manual Suwayomi Title" {
 		t.Fatalf("restored manual series title = %q (err=%v), want 'My Manual Suwayomi Title'", restoredTitle, err)
 	}
-	prog, ok, err := store.BookReadProgress(ctx, restoredUnionBookID)
+	prog, ok, err := store.BookReadProgress(ctx, restoredBookID)
 	if err != nil || !ok || !prog.Completed || prog.Page == nil || *prog.Page != 9 {
 		t.Fatalf("restored size=0 chapter progress = (%+v, ok=%v, err=%v), want completed page=9", prog, ok, err)
 	}
 }
 
-func TestManagerStartEnqueueRefreshCloseRaceStress(t *testing.T) {
+func TestManagerStartRefreshCloseRaceStress(t *testing.T) {
 	ctx := context.Background()
 	store, cacheMgr := openTestEnv(t)
 
@@ -236,7 +219,7 @@ func TestManagerStartEnqueueRefreshCloseRaceStress(t *testing.T) {
 
 	acct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
 		Name: "RaceMA", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: up.URL,
-		AuthMode: database.RemoteAuthModeNone, PushProgress: true,
+		AuthMode: database.RemoteAuthModeNone,
 	}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -253,22 +236,17 @@ func TestManagerStartEnqueueRefreshCloseRaceStress(t *testing.T) {
 		mgr := New(store, cacheMgr, slog.New(slog.NewTextHandler(io.Discard, nil)),
 			WithAllowLoopbackForTest(true),
 			WithStartupDelay(0),
-			WithProgressDebounce(5*time.Millisecond),
 		)
 		var wg sync.WaitGroup
 		for g := range 6 {
 			wg.Add(1)
 			go func(id int) {
 				defer wg.Done()
-				switch id % 3 {
+				switch id % 2 {
 				case 0:
 					mgr.Start(ctx)
 				case 1:
 					mgr.RefreshWatchers()
-				case 2:
-					mgr.EnqueueProgressPush("admin", lib, database.Book{
-						ID: fmt.Sprintf("b-%d-%d", iter, id), LibraryID: lib.ID, FileID: PrefixRMABook + "BK1",
-					}, id+1, false, time.Now().UTC())
 				}
 			}(g)
 		}
@@ -799,40 +777,23 @@ func TestRemoteCatalogZipSummaryOnlyUpdateBumpsProgressAndSyncsUnion(t *testing.
 	if err := store.UpsertLibrary(ctx, rmaLib); err != nil {
 		t.Fatal(err)
 	}
-	unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionZip", true, []string{rmaLib.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var unionRefreshCalls atomic.Int32
 	mgr := New(store, cacheMgr, slog.New(slog.NewTextHandler(io.Discard, nil)),
 		WithAllowLoopbackForTest(true),
-		WithLocalServerHooks(LocalServerHooks{
-			OnUnionRefresh: func(unionLibraryID string) {
-				if unionLibraryID == unionLib.ID {
-					unionRefreshCalls.Add(1)
-				}
-			},
-		}),
 	)
 	defer mgr.Close()
 
-	// 1. Initial sync: page_count=0 -> member & union books both unindexed in zip_indexes.
+	// 1. Initial sync: page_count=0 -> book unindexed in zip_indexes.
 	if counts, err := mgr.SyncLibrary(ctx, rmaLib); err != nil || counts.Series != 1 || counts.Books != 1 {
 		t.Fatalf("initial sync = %+v err=%v", counts, err)
 	}
-	var memberBookID, unionBookID string
+	var memberBookID string
 	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE library_id=?`, rmaLib.ID).Scan(&memberBookID); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE library_id=?`, unionLib.ID).Scan(&unionBookID); err != nil {
-		t.Fatal(err)
-	}
-	var cntMember, cntUnion int
+	var cntMember int
 	_ = store.DB().QueryRowContext(ctx, `SELECT count(*) FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id=?`, memberBookID).Scan(&cntMember)
-	_ = store.DB().QueryRowContext(ctx, `SELECT count(*) FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id=?`, unionBookID).Scan(&cntUnion)
-	if cntMember != 0 || cntUnion != 0 {
-		t.Fatalf("expected 0 zip_indexes rows initially, got member=%d union=%d", cntMember, cntUnion)
+	if cntMember != 0 {
+		t.Fatalf("expected 0 zip_indexes rows initially, got member=%d", cntMember)
 	}
 
 	// Capture shelf_revision right before the page_count-only update.
@@ -840,7 +801,6 @@ func TestRemoteCatalogZipSummaryOnlyUpdateBumpsProgressAndSyncsUnion(t *testing.
 	if err := store.DB().QueryRowContext(ctx, `SELECT catalog, progress FROM shelf_revision WHERE id=1`).Scan(&catBefore, &progBefore); err != nil {
 		t.Fatal(err)
 	}
-	refreshesBefore := unionRefreshCalls.Load()
 
 	// 2. Upstream updates ONLY page_count (0 -> 24); name/size/sha1/mtime/metadata/coverRevision are identical.
 	mockMA.AddSeries("lib-z", remotemountmock.MASeries{
@@ -882,16 +842,10 @@ func TestRemoteCatalogZipSummaryOnlyUpdateBumpsProgressAndSyncsUnion(t *testing.
 	if progAfter <= progBefore {
 		t.Fatalf("zip_indexes-only sync must bump shelf_revision.progress: %d -> %d", progBefore, progAfter)
 	}
-	if unionRefreshCalls.Load() <= refreshesBefore {
-		t.Fatalf("expected parent union refresh after zip_indexes-only sync (before=%d after=%d)", refreshesBefore, unionRefreshCalls.Load())
-	}
 
-	var memberPages, unionPages int
+	var memberPages int
 	if err := store.DB().QueryRowContext(ctx, `SELECT page_count FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id=?`, memberBookID).Scan(&memberPages); err != nil || memberPages != 24 {
 		t.Fatalf("member zip_indexes.page_count = %d (err=%v), want 24", memberPages, err)
-	}
-	if err := store.DB().QueryRowContext(ctx, `SELECT page_count FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id=?`, unionBookID).Scan(&unionPages); err != nil || unionPages != 24 {
-		t.Fatalf("union zip_indexes.page_count = %d (err=%v), want 24", unionPages, err)
 	}
 
 	// 3. Third sync with identical page_count=24 and cleared cursor (forces full diff) MUST NOT bump catalog OR progress!

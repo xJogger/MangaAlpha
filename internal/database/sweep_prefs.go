@@ -123,7 +123,8 @@ func (s *Store) UpsertLibrarySweepPref(ctx context.Context, item LibrarySweepPre
 	if lib.UnionParentID != "" {
 		return LibrarySweepPref{}, errors.New("sweep preferences are only supported for top-level libraries")
 	}
-	if lib.IsRemoteMount() {
+	caps := lib.Caps()
+	if caps.IsVirtualRemoteMount {
 		item.ExtractLocalCover = false
 		item.ExtractRemoteCover = false
 	}
@@ -135,7 +136,7 @@ func (s *Store) UpsertLibrarySweepPref(ctx context.Context, item LibrarySweepPre
 	if cleanMembers == nil {
 		cleanMembers = []string{}
 	}
-	if lib.EffectiveProvider() == ProviderUnion && len(cleanMembers) > 0 {
+	if caps.IsUnion && len(cleanMembers) > 0 {
 		allowed := make(map[string]bool, len(lib.UnionLayers))
 		for _, layer := range lib.UnionLayers {
 			allowed[layer.MemberLibraryID] = true
@@ -147,7 +148,7 @@ func (s *Store) UpsertLibrarySweepPref(ctx context.Context, item LibrarySweepPre
 			}
 		}
 		cleanMembers = filtered
-	} else if lib.EffectiveProvider() != ProviderUnion {
+	} else if !caps.IsUnion {
 		cleanMembers = []string{}
 	}
 	membersBytes, _ := json.Marshal(cleanMembers)

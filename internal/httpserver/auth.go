@@ -42,6 +42,7 @@ type authPrincipal struct {
 	AllowedLibraryIDs   []string
 	MountableLibraryIDs []string
 	HiddenLibraryIDs    []string
+	AdminOnlyLibraryIDs []string
 	Method              string // "session", "apikey", "basic"
 	RawSession          string
 	SessionDeviceID     string
@@ -59,6 +60,7 @@ func principalFromUser(u database.User, method, rawSession string, refreshed boo
 	if mountable == nil {
 		mountable = []string{}
 	}
+	adminOnly := append([]string(nil), u.AdminOnlyLibraryIDs...)
 	return authPrincipal{
 		UserID:              u.ID,
 		Username:            u.Username,
@@ -70,6 +72,7 @@ func principalFromUser(u database.User, method, rawSession string, refreshed boo
 		AllowedLibraryIDs:   allowed,
 		MountableLibraryIDs: mountable,
 		HiddenLibraryIDs:    u.HiddenLibraryIDs,
+		AdminOnlyLibraryIDs: adminOnly,
 		Method:              method,
 		RawSession:          rawSession,
 		Refreshed:           refreshed,
@@ -87,6 +90,7 @@ func (p authPrincipal) userScope() database.UserScope {
 		AllowedLibraryIDs:   p.AllowedLibraryIDs,
 		MountableLibraryIDs: p.MountableLibraryIDs,
 		HiddenLibraryIDs:    p.HiddenLibraryIDs,
+		AdminOnlyLibraryIDs: p.AdminOnlyLibraryIDs,
 	}.Scope()
 }
 

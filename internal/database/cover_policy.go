@@ -12,6 +12,7 @@ const (
 	CoverPolicyMetadataFirst    = "metadata_first"
 	CoverPolicyLocalFirst       = "local_first"
 	EinkServerOffloadEnabledKey = "eink_server_offload_enabled"
+	AllowDownstreamMountKey     = "allow_downstream_mount"
 )
 
 var ErrInvalidCoverPolicy = errors.New("cover policy must be empty, metadata_first, or local_first")
@@ -90,6 +91,14 @@ func NormalizeEinkServerOffloadEnabled(raw string) bool {
 	return true
 }
 
+// NormalizeAllowDownstreamMount normalizes the upstream downstream mount gate (default false).
+func NormalizeAllowDownstreamMount(raw string) bool {
+	if parsed, ok := ParseStrictBoolSetting(raw); ok {
+		return parsed
+	}
+	return false
+}
+
 // DefaultCoverPolicy returns the normalized global default cover policy.
 func (s *Store) DefaultCoverPolicy(ctx context.Context) (string, error) {
 	raw, err := s.GetSetting(ctx, DefaultCoverPolicyKey)
@@ -112,6 +121,18 @@ func (s *Store) EinkServerOffloadEnabled(ctx context.Context) (bool, error) {
 		return true, err
 	}
 	return NormalizeEinkServerOffloadEnabled(raw), nil
+}
+
+// AllowDownstreamMount reports whether upstream /api/v1/mount/* endpoints are enabled (default false).
+func (s *Store) AllowDownstreamMount(ctx context.Context) (bool, error) {
+	raw, err := s.GetSetting(ctx, AllowDownstreamMountKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return NormalizeAllowDownstreamMount(raw), nil
 }
 
 // EffectiveLibraryCoverPolicy resolves the active cover policy for libraryID alone

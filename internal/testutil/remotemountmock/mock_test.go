@@ -646,7 +646,6 @@ func TestMockSSEPollProgressPushAndManagerCloseZeroLeak(t *testing.T) {
 		BaseURL:       maMock.URL(),
 		AuthMode:      database.RemoteAuthModeNone,
 		RatePerSecond: 60,
-		PushProgress:  true,
 	}, false)
 	if err != nil {
 		t.Fatalf("UpsertRemoteAccount(MA): %v", err)
@@ -682,7 +681,6 @@ func TestMockSSEPollProgressPushAndManagerCloseZeroLeak(t *testing.T) {
 		remotemount.WithAllowLoopbackForTest(true),
 		remotemount.WithStartupDelay(10*time.Millisecond),
 		remotemount.WithSuwayomiPollInterval(35*time.Millisecond),
-		remotemount.WithProgressDebounce(50*time.Millisecond),
 		remotemount.WithSSEBackoff(20*time.Millisecond, 100*time.Millisecond),
 		remotemount.WithLocalServerHooks(remotemount.LocalServerHooks{
 			OnLibrarySynced: func(libID string, counts remotemount.SyncCounts) {
@@ -753,23 +751,7 @@ func TestMockSSEPollProgressPushAndManagerCloseZeroLeak(t *testing.T) {
 		t.Fatal("timed out waiting for poll-triggered Suwayomi sync")
 	}
 
-	// Verify debounced progress push capture.
-	mgr.EnqueueProgressPush("admin", libMA, database.Book{
-		ID:        "local-bk-1",
-		LibraryID: libMA.ID,
-		FileID:    remotemount.PrefixRMABook + "LIVE_B1",
-	}, 9, false, time.Now().UTC())
-
-	pushDeadline := time.Now().Add(2 * time.Second)
-	for len(maMock.ProgressPushes()) == 0 && time.Now().Before(pushDeadline) {
-		time.Sleep(15 * time.Millisecond)
-	}
-	pushes := maMock.ProgressPushes()
-	if len(pushes) != 1 || pushes[0].BookID != "LIVE_B1" || pushes[0].Page != 9 || pushes[0].Completed {
-		t.Fatalf("unexpected progress pushes: %+v", pushes)
-	}
-
-	// Even after SSE sync, poll sync, and progress push, zero page fetches occurred.
+	// Even after SSE sync and poll sync, zero page fetches occurred.
 	trap.AssertZeroPageFetches(t)
 
 	// Manager.Close() must exit < 1s with zero goroutine leaks.

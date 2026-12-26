@@ -507,7 +507,7 @@ SELECT 1 FROM libraries l WHERE l.id=? AND l.enabled=1
 		scope, scoped := UserScopeFromContext(ctx)
 		if legacySort && dateIndex != "" && dir == "DESC" && !q.IncludeHidden && len(q.LibraryIDs) == 0 && len(enabledLibs) > 1 &&
 			q.NSFWMode != "only" &&
-			(!scoped || ((scope.IsAdmin || scope.AllLibraries) && len(scope.HiddenLibraries) == 0)) {
+			(!scoped || ((scope.IsAdmin || (scope.AllLibraries && len(scope.AdminOnlyLibraryIDs) == 0)) && len(scope.HiddenLibraries) == 0)) {
 			// The global date index can stop at LIMIT across all visible
 			// libraries. Restricted scopes and NSFW-only queries keep narrower seeks.
 			pageFrom = seriesSource + " INDEXED BY " + dateIndex
@@ -845,13 +845,16 @@ func (s *Store) seriesByID(ctx context.Context, id string, includeHidden, exclud
 
 func (s *Store) seriesByIDDirect(ctx context.Context, id string, includeHidden, excludeNSFW bool) (Series, error) {
 	var item Series
+	var providerType string
 	var modified sql.NullString
 	var created, updated string
 	query := `
-SELECT s.id,s.short_id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count
+SELECT s.id,s.short_id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count,coalesce(l.provider_type,'')
 FROM series s`
 	if !includeHidden {
 		query += ` JOIN libraries l ON l.id=s.library_id AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)`
+	} else {
+		query += ` LEFT JOIN libraries l ON l.id=s.library_id`
 	}
 	query += ` WHERE s.id=?`
 	if excludeNSFW {
@@ -859,13 +862,13 @@ FROM series s`
 	}
 	err := s.db.QueryRowContext(ctx, query, id).Scan(
 		&item.ID, &item.ShortID, &item.LibraryID, &item.CID, &item.Name, &item.RelativePath, &item.OneShot, &item.OneShotOverride,
-		&modified, &created, &updated, &item.BooksCount,
+		&modified, &created, &updated, &item.BooksCount, &providerType,
 	)
 	if err != nil {
 		return Series{}, err
 	}
 	if !includeHidden {
-		if scope, ok := UserScopeFromContext(ctx); ok && !scope.AllowsLibrary(item.LibraryID) {
+		if scope, ok := UserScopeFromContext(ctx); ok && !scope.AllowsLibraryWithProvider(item.LibraryID, providerType) {
 			return Series{}, sql.ErrNoRows
 		}
 	}
@@ -1208,7 +1211,7 @@ WHERE sm.is_nsfw=1 AND s.library_id IN ` + ph + `))`
 		case len(libs) == 1:
 			pageSource = " FROM books b INDEXED BY " + bookDateLibIndex
 		case len(libs) > 1 && len(q.LibraryIDs) == 0 &&
-			(!scoped || ((scope.IsAdmin || scope.AllLibraries) && len(scope.HiddenLibraries) == 0)):
+			(!scoped || ((scope.IsAdmin || (scope.AllLibraries && len(scope.AdminOnlyLibraryIDs) == 0)) && len(scope.HiddenLibraries) == 0)):
 			pageSource = " FROM books b INDEXED BY " + bookDateGlobalIndex
 		}
 	}
@@ -1416,15 +1419,18 @@ func (s *Store) bookByID(ctx context.Context, id string, includeHidden, excludeN
 
 func (s *Store) bookByIDDirect(ctx context.Context, id string, includeHidden, excludeNSFW bool) (Book, error) {
 	var item Book
+	var providerType string
 	var fileCreated, fileModified sql.NullString
 	var created, updated string
 	query := `
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
- coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,b.raw_size,b.need_size_calibration,b.resource_key
+ coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,b.raw_size,b.need_size_calibration,b.resource_key,coalesce(l.provider_type,'')
 FROM books b`
 	if !includeHidden {
 		query += ` JOIN libraries l ON l.id=b.library_id AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)`
+	} else {
+		query += ` LEFT JOIN libraries l ON l.id=b.library_id`
 	}
 	query += `
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
@@ -1436,13 +1442,13 @@ WHERE b.id=?`
 		&item.ID, &item.ShortID, &item.SeriesID, &item.LibraryID, &item.FileID, &item.ParentCID,
 		&item.Name, &item.Size, &item.PickCode, &item.SHA1, &fileCreated, &fileModified,
 		&item.NumberSort, &created, &updated, &item.PageCount,
-		&item.EPUBModeOverride, &item.EPUBLayout, &item.EPUBLayoutVersion, &item.ReadingDirHint, &item.RawSize, &item.NeedSizeCalibration, &item.ResourceKey,
+		&item.EPUBModeOverride, &item.EPUBLayout, &item.EPUBLayoutVersion, &item.ReadingDirHint, &item.RawSize, &item.NeedSizeCalibration, &item.ResourceKey, &providerType,
 	)
 	if err != nil {
 		return Book{}, err
 	}
 	if !includeHidden {
-		if scope, ok := UserScopeFromContext(ctx); ok && !scope.AllowsLibrary(item.LibraryID) {
+		if scope, ok := UserScopeFromContext(ctx); ok && !scope.AllowsLibraryWithProvider(item.LibraryID, providerType) {
 			return Book{}, sql.ErrNoRows
 		}
 	}
@@ -1474,6 +1480,9 @@ FROM books b
 JOIN libraries l ON l.id=b.library_id AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE b.id IN (?...)`, len(args))
+		if hasScope && !scope.IsAdmin {
+			query += ` AND lower(trim(coalesce(l.provider_type,'')))<>'remote_ma'`
+		}
 		if excludeNSFW {
 			query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm_nsfw WHERE sm_nsfw.series_id=b.series_id AND sm_nsfw.is_nsfw=1)`
 		}
@@ -1516,6 +1525,9 @@ SELECT s.id,s.short_id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.on
 FROM series s
 JOIN libraries l ON l.id=s.library_id AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
 WHERE s.id IN (?...)`, len(args))
+		if hasScope && !scope.IsAdmin {
+			query += ` AND lower(trim(coalesce(l.provider_type,'')))<>'remote_ma'`
+		}
 		if excludeNSFW {
 			query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm_nsfw WHERE sm_nsfw.series_id=s.id AND sm_nsfw.is_nsfw=1)`
 		}

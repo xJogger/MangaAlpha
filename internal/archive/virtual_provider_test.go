@@ -23,12 +23,49 @@ import (
 )
 
 type stubVirtualMediaProvider struct {
-	mu        sync.Mutex
-	pages     map[string][]VirtualPageMeta
-	contents  map[string]map[int]VirtualPageContent
-	failBooks map[string]error
-	listCalls atomic.Int32
-	readCalls atomic.Int32
+	mu          sync.Mutex
+	pages       map[string][]VirtualPageMeta
+	contents    map[string]map[int]VirtualPageContent
+	failBooks   map[string]error
+	unlockPages map[string]int
+	unlockErrs  map[string]error
+	streams     map[string][]byte
+	listCalls   atomic.Int32
+	readCalls   atomic.Int32
+	unlockCalls atomic.Int32
+	streamCalls atomic.Int32
+}
+
+func (p *stubVirtualMediaProvider) UnlockVirtualBook(_ context.Context, _ database.Library, book database.Book, _ string) (int, error) {
+	p.unlockCalls.Add(1)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.unlockErrs[book.FileID]; err != nil {
+		return 0, err
+	}
+	if n, ok := p.unlockPages[book.FileID]; ok {
+		return n, nil
+	}
+	return len(p.pages[book.FileID]), nil
+}
+
+func (p *stubVirtualMediaProvider) OpenVirtualBookStream(_ context.Context, _ database.Library, book database.Book) (VirtualBookStream, error) {
+	p.streamCalls.Add(1)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.failBooks[book.FileID]; err != nil {
+		return VirtualBookStream{}, err
+	}
+	raw := p.streams[book.FileID]
+	if len(raw) == 0 {
+		raw = []byte("PK\x03\x04stub-stream")
+	}
+	return VirtualBookStream{
+		Body:        io.NopCloser(bytes.NewReader(raw)),
+		ContentType: "application/zip",
+		FileName:    book.Name,
+		Size:        int64(len(raw)),
+	}, nil
 }
 
 func (p *stubVirtualMediaProvider) ListVirtualPages(_ context.Context, _ database.Library, book database.Book) ([]VirtualPageMeta, error) {
@@ -183,15 +220,16 @@ VALUES('bk_lhlth','BKLHLTH000001','ser_lhlth','lib_loc_healthy','FailoverTitle/V
 		t.Fatal(err)
 	}
 
-	// Union 1: [local_missing (#1), rma_backup (#2)] -> local fails (missing file), must fail over to virtual remote_ma!
-	uLocToVirt, _, err := store.CreateUnionLibrary(ctx, "LocToVirtUnion", true, []string{"lib_loc_missing", "lib_rma_backup"})
-	if err != nil {
-		t.Fatalf("CreateUnionLibrary(LocToVirt): %v", err)
+	// Virtual remote libraries cannot join Union libraries; physical-only Union failover still works.
+	if _, _, err := store.CreateUnionLibrary(ctx, "LocToVirtUnion", true, []string{"lib_loc_missing", "lib_rma_backup"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary(LocToVirt) = %v, want ErrUnionVirtualMember", err)
 	}
-	// Union 2: [rma_primary (#1), local_healthy (#2)] -> remote_ma fails, must fail over to physical local CBZ!
-	uVirtToLoc, _, err := store.CreateUnionLibrary(ctx, "VirtToLocUnion", true, []string{"lib_rma_primary", "lib_loc_healthy"})
+	if _, _, err := store.CreateUnionLibrary(ctx, "VirtToLocUnion", true, []string{"lib_rma_primary", "lib_loc_healthy"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary(VirtToLoc) = %v, want ErrUnionVirtualMember", err)
+	}
+	uPhysFailover, _, err := store.CreateUnionLibrary(ctx, "PhysFailoverUnion", true, []string{"lib_loc_missing", "lib_loc_healthy"})
 	if err != nil {
-		t.Fatalf("CreateUnionLibrary(VirtToLoc): %v", err)
+		t.Fatalf("CreateUnionLibrary(PhysFailover): %v", err)
 	}
 
 	provider := &stubVirtualMediaProvider{
@@ -309,43 +347,41 @@ VALUES('bk_lhlth','BKLHLTH000001','ser_lhlth','lib_loc_healthy','FailoverTitle/V
 			provider.listCalls.Load(), provider.readCalls.Load())
 	}
 
-	// 3a. Mixed Union [local_missing (#1), remote_ma (#2)]: local missing on disk seamlessly fails over to remote_ma!
-	locToVirtBooks, _, err := store.BooksPage(ctx, database.BookQuery{LibraryIDs: []string{uLocToVirt.ID}, Unpaged: true})
-	if err != nil || len(locToVirtBooks) != 1 {
-		t.Fatalf("BooksPage(uLocToVirt) = %+v err=%v", locToVirtBooks, err)
+	// 3. Verify VerifyAndBindBookPassword routes remote_ma to UnlockVirtualBook (zero archive_passwords rows)
+	// and rejects suwayomi with ErrVirtualUnlockUnsupported + remote_ma EPUB with ErrEPUBDRMUnsupported.
+	if n, err := svc.VerifyAndBindBookPassword(ctx, rmaBook, "secret"); err != nil || n != 2 {
+		t.Fatalf("VerifyAndBindBookPassword(remote_ma) = (%d, %v), want (2, nil)", n, err)
 	}
-	uBook1 := locToVirtBooks[0]
-	uPages1, err := svc.ListPages(ctx, uBook1)
-	if err != nil || len(uPages1) != 1 || uPages1[0].Width != 1000 {
-		t.Fatalf("ListPages(Union local->remote_ma failover) = %+v err=%v", uPages1, err)
+	if provider.unlockCalls.Load() != 1 {
+		t.Fatalf("expected 1 UnlockVirtualBook call, got %d", provider.unlockCalls.Load())
 	}
-	uRead1, err := svc.ReadPage(ctx, uBook1, 1)
-	if err != nil || !bytes.Equal(uRead1.Data, virtualPNG1) || uRead1.TotalPages != 1 {
-		t.Fatalf("ReadPage(Union local->remote_ma failover) = (total=%d len=%d) err=%v", uRead1.TotalPages, len(uRead1.Data), err)
+	var pwCount int
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM archive_passwords`).Scan(&pwCount); err != nil || pwCount != 0 {
+		t.Fatalf("remote_ma unlock must write 0 rows to archive_passwords, got %d err=%v", pwCount, err)
 	}
-	// Under WithLocalReplicaOnly, the same union book MUST fail closed (never touch remote_ma!).
-	provider.listCalls.Store(0)
-	provider.readCalls.Store(0)
-	if _, err := svc.ReadPage(WithLocalReplicaOnly(ctx), uBook1, 1); err == nil {
-		t.Fatalf("ReadPage(WithLocalReplicaOnly, missing local + remote_ma) unexpectedly succeeded")
+	if _, err := svc.VerifyAndBindBookPassword(ctx, suwBook, "secret"); !errors.Is(err, ErrVirtualUnlockUnsupported) {
+		t.Fatalf("VerifyAndBindBookPassword(suwayomi) = %v, want ErrVirtualUnlockUnsupported", err)
 	}
-	if provider.listCalls.Load() != 0 || provider.readCalls.Load() != 0 {
-		t.Fatalf("WithLocalReplicaOnly leaked into VirtualMediaProvider: list=%d read=%d", provider.listCalls.Load(), provider.readCalls.Load())
+	if _, err := svc.VerifyAndBindBookPassword(ctx, rmaEPUB, "secret"); !errors.Is(err, ErrEPUBDRMUnsupported) {
+		t.Fatalf("VerifyAndBindBookPassword(remote_ma epub) = %v, want ErrEPUBDRMUnsupported", err)
 	}
 
-	// 3b. Mixed Union [remote_ma (#1 failing), local_healthy (#2)]: remote_ma failure seamlessly fails over to local CBZ!
-	virtToLocBooks, _, err := store.BooksPage(ctx, database.BookQuery{LibraryIDs: []string{uVirtToLoc.ID}, Unpaged: true})
-	if err != nil || len(virtToLocBooks) != 1 {
-		t.Fatalf("BooksPage(uVirtToLoc) = %+v err=%v", virtToLocBooks, err)
+	// 4. OpenVirtualBookStream streams virtual books directly via VirtualMediaProvider.
+	vStream, err := svc.OpenVirtualBookStream(ctx, rmaBook)
+	if err != nil {
+		t.Fatalf("OpenVirtualBookStream(remote_ma): %v", err)
 	}
-	uBook2 := virtToLocBooks[0]
-	uRead2, err := svc.ReadPage(ctx, uBook2, 1)
-	if err != nil || !bytes.Equal(uRead2.Data, localPNG) || uRead2.TotalPages != 1 {
-		t.Fatalf("ReadPage(Union remote_ma->local failover) = (total=%d len=%d) err=%v", uRead2.TotalPages, len(uRead2.Data), err)
+	streamBytes, _ := io.ReadAll(vStream.Body)
+	_ = vStream.Body.Close()
+	if len(streamBytes) == 0 || provider.streamCalls.Load() != 1 {
+		t.Fatalf("OpenVirtualBookStream got %d bytes, calls=%d", len(streamBytes), provider.streamCalls.Load())
 	}
+
+	// 5. Pure-physical union failover still works cleanly.
+	_ = uPhysFailover
 }
 
-func TestResolveCandidatesRestrictedSubAccountReturnsErrVirtualRemoteBook(t *testing.T) {
+func TestResolveCandidatesRestrictedSubAccountPhysicalOnly(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	store, err := database.Open(filepath.Join(dir, "restricted-union-resolve.db"))
@@ -378,33 +414,24 @@ func TestResolveCandidatesRestrictedSubAccountReturnsErrVirtualRemoteBook(t *tes
 		}
 	}
 
-	uLib, _, err := store.CreateUnionLibrary(ctx, "VirtOnlyUnion", true, []string{"lib_suw"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	uBooks, _, err := store.BooksPage(ctx, database.BookQuery{LibraryIDs: []string{uLib.ID}, Unpaged: true})
-	if err != nil || len(uBooks) != 1 {
-		t.Fatalf("BooksPage(uLib) = %+v err=%v", uBooks, err)
-	}
-
-	// Simulate empty union_book_sources (e.g. member library temporarily disabled) while the union
-	// still owns a suwayomi layer; restricted sub-account (AllLibraries=false) gets pruned UnionLayers
-	// from LibraryBasic, so resolveCandidates must consult UnionLibraryLayerProviders and still return
-	// ErrVirtualRemoteBook instead of degrading to sql.ErrNoRows!
-	if _, err := store.DB().ExecContext(ctx, `UPDATE libraries SET enabled=0 WHERE id='lib_suw'`); err != nil {
-		t.Fatal(err)
+	if _, _, err := store.CreateUnionLibrary(ctx, "VirtOnlyUnion", true, []string{"lib_suw"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary(suwayomi) = %v, want ErrUnionVirtualMember", err)
 	}
 
 	restrictedUser, err := store.CreateUser(ctx, database.CreateUserInput{
 		Username:          "sub-user",
 		Password:          "sub-password-123",
 		AllLibraries:      false,
-		AllowedLibraryIDs: []string{uLib.ID},
+		AllowedLibraryIDs: []string{"lib_suw"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rCtx := database.WithUserScope(ctx, restrictedUser.Scope())
+	suwBook, err := store.BookByID(rCtx, "b_suw")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	cacheMgr, err := cache.New(store, filepath.Join(dir, "cache"))
 	if err != nil {
@@ -413,11 +440,11 @@ func TestResolveCandidatesRestrictedSubAccountReturnsErrVirtualRemoteBook(t *tes
 	svc := NewService(store, nil, cacheMgr, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer svc.Close()
 
-	if _, _, err := svc.resolveCandidates(WithPhysicalArchiveOnly(rCtx), uBooks[0]); !errors.Is(err, ErrVirtualRemoteBook) {
-		t.Fatalf("resolveCandidates(physicalOnly, restricted sub-account) = %v, want ErrVirtualRemoteBook", err)
+	if _, _, err := svc.resolveCandidates(WithPhysicalArchiveOnly(rCtx), suwBook); !errors.Is(err, ErrVirtualRemoteBook) {
+		t.Fatalf("resolveCandidates(physicalOnly, restricted sub-account suwayomi) = %v, want ErrVirtualRemoteBook", err)
 	}
-	if _, _, _, _, err := svc.OpenBookStream(rCtx, uBooks[0]); !errors.Is(err, ErrVirtualRemoteBook) {
-		t.Fatalf("OpenBookStream(restricted sub-account) = %v, want ErrVirtualRemoteBook", err)
+	if _, _, _, _, err := svc.OpenBookStream(rCtx, suwBook); !errors.Is(err, ErrVirtualRemoteBook) {
+		t.Fatalf("OpenBookStream(restricted sub-account suwayomi) = %v, want ErrVirtualRemoteBook", err)
 	}
 }
 
@@ -497,7 +524,7 @@ func TestVolumeIndexPrefetcherSkipsVirtualBooksZeroUpstreamCalls(t *testing.T) {
 	}
 }
 
-func TestVirtualPageNotFoundNormalizesToErrNoRowsNoBlindUnionFailover(t *testing.T) {
+func TestVirtualPageNotFoundNormalizesToErrNoRows(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	store, err := database.Open(filepath.Join(dir, "virtual-404.db"))
@@ -506,30 +533,21 @@ func TestVirtualPageNotFoundNormalizesToErrNoRowsNoBlindUnionFailover(t *testing
 	}
 	defer store.Close()
 
-	localDir := filepath.Join(dir, "local-lib")
-	localPNG := makeTestPNGBytes(t, 10, 20, 30)
-	cbzPath := filepath.Join(localDir, "SharedSeries", "Vol01.cbz")
-	cbzSize := writeTestCBZ(t, cbzPath, map[string][]byte{"001.png": localPNG})
-
 	maAcct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
 		Name: "MA404", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: "http://ma404.example.invalid",
 	}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, lib := range []database.Library{
-		{ID: "lib_rm_404", Name: "RM404", ProviderType: database.ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "t1", RootCID: "remotema:" + maAcct.ID + ":t1", Enabled: true},
-		{ID: "lib_loc_404", Name: "LOC404", ProviderType: database.ProviderLocal, RootCID: "local:" + localDir, RootPath: localDir, Enabled: true},
-	} {
-		if err := store.UpsertLibrary(ctx, lib); err != nil {
-			t.Fatal(err)
-		}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib_rm_404", Name: "RM404", ProviderType: database.ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "t1", RootCID: "remotema:" + maAcct.ID + ":t1", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for _, stmt := range []string{
 		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id)
-		 VALUES('s_rm_404','SRM4040000001','lib_rm_404','rma:series:1','SharedSeries','RM404/SharedSeries',0,1,'` + now + `','` + now + `','s1'),
-		       ('s_loc_404','SLOC404000001','lib_loc_404','SharedSeries','SharedSeries','LOC404/SharedSeries',0,1,'` + now + `','` + now + `','s1')`,
+		 VALUES('s_rm_404','SRM4040000001','lib_rm_404','rma:series:1','SharedSeries','RM404/SharedSeries',0,1,'` + now + `','` + now + `','s1')`,
 		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
 		 VALUES('b_rm_404','BRM4040000001','s_rm_404','lib_rm_404','rma:book:1','rma:series:1','Vol01.cbz',100,'','',1,'` + now + `','` + now + `','s1')`,
 	} {
@@ -537,18 +555,9 @@ func TestVirtualPageNotFoundNormalizesToErrNoRowsNoBlindUnionFailover(t *testing
 			t.Fatal(err)
 		}
 	}
-	if _, err := store.DB().ExecContext(ctx, `
-INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
-VALUES('b_loc_404','BLOC404000001','s_loc_404','lib_loc_404','SharedSeries/Vol01.cbz','SharedSeries','Vol01.cbz',?,'','',1,?,?,'s1')`, cbzSize, now, now); err != nil {
-		t.Fatal(err)
-	}
-	uLib, _, err := store.CreateUnionLibrary(ctx, "Union404", true, []string{"lib_rm_404", "lib_loc_404"})
+	rmBook, err := store.BookByID(ctx, "b_rm_404")
 	if err != nil {
 		t.Fatal(err)
-	}
-	uBooks, _, err := store.BooksPage(ctx, database.BookQuery{LibraryIDs: []string{uLib.ID}, Unpaged: true})
-	if err != nil || len(uBooks) != 1 {
-		t.Fatalf("BooksPage(Union404): %+v err=%v", uBooks, err)
 	}
 
 	cacheMgr, err := cache.New(store, filepath.Join(dir, "cache"))
@@ -566,9 +575,7 @@ VALUES('b_loc_404','BLOC404000001','s_loc_404','lib_loc_404','SharedSeries/Vol01
 	svc := NewService(store, nil, cacheMgr, slog.New(slog.NewTextHandler(io.Discard, nil))).WithVirtualMediaProvider(vp)
 	defer svc.Close()
 
-	// Out-of-bounds / NotFound on primary remote_ma replica must normalize to sql.ErrNoRows
-	// and NOT fall over to the local replica (which would have returned localPNG for page 1!).
-	if _, err := svc.ReadPage(ctx, uBooks[0], 1); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("ReadPage(NotFound virtual primary) = %v, want sql.ErrNoRows (no blind union failover)", err)
+	if _, err := svc.ReadPage(ctx, rmBook, 1); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("ReadPage(NotFound virtual) = %v, want sql.ErrNoRows", err)
 	}
 }

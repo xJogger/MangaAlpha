@@ -20,6 +20,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cjk"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 var ErrNoReadySources = errors.New("目标书库暂无已就绪的离线数据源，请先一键下载 Bangumi 离线索引库或同步扩展离线源")
@@ -261,7 +262,7 @@ func (m *Manager) StartMultiScrape(ctx context.Context, libraryID, mode string, 
 			}
 		}
 		for _, lib := range eligible {
-			if (database.Library{ProviderType: lib.providerType}).EffectiveProvider() == database.ProviderRemoteMA {
+			if !providercap.Spec(lib.providerType).DefaultAutoScrapeEnabled {
 				if mode != bangumi.ScrapeModeForce || (!states[lib.id].NeedsRematch && len(chains[lib.id]) == 0) {
 					continue
 				}

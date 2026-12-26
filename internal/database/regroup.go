@@ -66,7 +66,7 @@ func (s *Store) UpdatePhysicalLibraryWithCoverPolicy(ctx context.Context, librar
 		if err != nil {
 			return err
 		}
-		if lib.EffectiveProvider() == ProviderUnion {
+		if lib.IsUnion() {
 			return ErrInvalidUnionMembers
 		}
 		if name != nil {
@@ -88,6 +88,9 @@ func (s *Store) UpdatePhysicalLibraryWithCoverPolicy(ctx context.Context, librar
 		changed := updateOneShotRule(&lib, oneShot, oneshotsDirectory)
 		if changed {
 			if lib.IsRemoteMount() {
+				return ErrRemoteMountRegroupUnsupported
+			}
+			if !lib.Caps().SupportsDirectoryRegroup {
 				return ErrRemoteMountRegroupUnsupported
 			}
 			if lib.UnionParentID != "" {
@@ -197,10 +200,10 @@ func (s *Store) RegroupLibraryOneShot(ctx context.Context, libraryID string) (Re
 		if err != nil {
 			return RegroupResult{}, err
 		}
-		if lib.EffectiveProvider() == ProviderUnion {
+		if lib.IsUnion() {
 			return RegroupResult{}, ErrInvalidUnionMembers
 		}
-		if lib.IsRemoteMount() {
+		if !lib.Caps().SupportsDirectoryRegroup {
 			return RegroupResult{}, ErrRemoteMountRegroupUnsupported
 		}
 		if err := checkRegroupScans(ctx, tx, []string{lib.ID}); err != nil {

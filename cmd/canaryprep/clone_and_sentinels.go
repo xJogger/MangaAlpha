@@ -415,7 +415,6 @@ func sanitizeAndPrepareSandboxMain(
 			{"base_url", "http://127.0.0.1:1/disabled"},
 			{"username", ""},
 			{"secret", ""},
-			{"push_progress", 0},
 		}, ""); err != nil {
 			return res, fmt.Errorf("sanitize remote_accounts: %w", err)
 		}

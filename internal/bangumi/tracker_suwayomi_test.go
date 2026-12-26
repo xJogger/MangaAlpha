@@ -3,6 +3,7 @@ package bangumi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -330,103 +331,58 @@ VALUES('b-suw-1','s-suw-direct','lib-suw-direct','suwayomi:ch:1','suwayomi:manga
 		t.Fatalf("direct suwayomi sync = %+v POST=%#v, want ep=150 vol=nil", recDirect, post2001)
 	}
 
-	// Seed member libraries for Union:
-	// - "OnlySuwayomi": present ONLY in lib-suw-member (bare chapter 142)
-	// - "MixedSeries": present in BOTH lib-phys-member (Vol.02.cbz) AND lib-suw-member ([A组] 142)
+	// Seed member libraries: virtual Suwayomi libraries cannot join a Union library,
+	// while a pure physical union tracks volumes normally with TreatBareNumbersAsChapters=false.
 	if _, err := store.DB().ExecContext(ctx, `
 INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
-VALUES('s-mem-suw-only','lib-suw-member','suwayomi:manga:20','OnlySuwayomi','Suwayomi Member/OnlySuwayomi',1,?,?,'scan'),
-      ('s-mem-mix-phys','lib-phys-member','dir-mix','MixedSeries','Local Tankobon/MixedSeries',1,?,?,'scan'),
-      ('s-mem-mix-suw','lib-suw-member','suwayomi:manga:30','MixedSeries','Suwayomi Member/MixedSeries',1,?,?,'scan')`,
-		now, now, now, now, now, now); err != nil {
+VALUES('s-mem-mix-phys','lib-phys-member','dir-mix','PhysSeries','Local Tankobon/PhysSeries',1,?,?,'scan')`,
+		now, now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.DB().ExecContext(ctx, `
 INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
-VALUES('b-mem-suw-142','s-mem-suw-only','lib-suw-member','suwayomi:ch:142','suwayomi:manga:20','[A组] 142',0,'',142,?,?,'scan'),
-      ('b-mem-mix-vol2','s-mem-mix-phys','lib-phys-member','/MixedSeries/Vol.02.cbz','dir-mix','Vol.02.cbz',4096,'',2,?,?,'scan'),
-      ('b-mem-mix-142','s-mem-mix-suw','lib-suw-member','suwayomi:ch:30142','suwayomi:manga:30','[A组] 142',0,'',142,?,?,'scan')`,
-		now, now, now, now, now, now); err != nil {
+VALUES('b-mem-mix-vol2','s-mem-mix-phys','lib-phys-member','/PhysSeries/Vol.02.cbz','dir-mix','Vol.02.cbz',4096,'',2,?,?,'scan')`,
+		now, now); err != nil {
 		t.Fatal(err)
 	}
 
-	unionLib, _, err := store.CreateUnionLibrary(ctx, "Hybrid Union", true, []string{"lib-phys-member", "lib-suw-member"})
+	if _, _, err := store.CreateUnionLibrary(ctx, "Hybrid Union", true, []string{"lib-phys-member", "lib-suw-member"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary with suwayomi err = %v, want ErrUnionVirtualMember", err)
+	}
+
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "Physical Union", true, []string{"lib-phys-member"})
 	if err != nil {
-		t.Fatalf("CreateUnionLibrary: %v", err)
+		t.Fatalf("CreateUnionLibrary(physical): %v", err)
 	}
 
-	var unionSuwOnlyID, unionMixedID string
-	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=? AND name='OnlySuwayomi'`, unionLib.ID).Scan(&unionSuwOnlyID); err != nil {
-		t.Fatalf("locate OnlySuwayomi in union: %v", err)
-	}
-	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=? AND name='MixedSeries'`, unionLib.ID).Scan(&unionMixedID); err != nil {
-		t.Fatalf("locate MixedSeries in union: %v", err)
+	var unionPhysID string
+	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=? AND name='PhysSeries'`, unionLib.ID).Scan(&unionPhysID); err != nil {
+		t.Fatalf("locate PhysSeries in union: %v", err)
 	}
 
-	// Bind both union series to Bangumi subjects & mark all books completed.
 	if _, err := store.DB().ExecContext(ctx, `
 INSERT INTO series_metadata(series_id,bgm_subject_id,scrape_status,status,title,total_book_count,updated_at)
-VALUES(?,2002,'matched','ONGOING','纯Suwayomi联合',15,?),
-      (?,2003,'matched','ONGOING','物理+Suwayomi混合联合',15,?)
+VALUES(?,2003,'matched','ONGOING','物理联合',15,?)
 ON CONFLICT(series_id) DO UPDATE SET bgm_subject_id=excluded.bgm_subject_id,total_book_count=excluded.total_book_count`,
-		unionSuwOnlyID, now, unionMixedID, now); err != nil {
+		unionPhysID, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MarkSeriesCompleted(ctx, unionSuwOnlyID); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.MarkSeriesCompleted(ctx, unionMixedID); err != nil {
+	if err := store.MarkSeriesCompleted(ctx, unionPhysID); err != nil {
 		t.Fatal(err)
 	}
 
-	// Verify Suwayomi-only series inside Union has TreatBareNumbersAsChapters == true -> ep=142, vol=0.
-	snapUnionSuwOnly, ok, err := store.BangumiTrackerSeriesSnapshot(ctx, unionSuwOnlyID)
+	snapUnionPhys, ok, err := store.BangumiTrackerSeriesSnapshot(ctx, unionPhysID)
 	if err != nil || !ok {
-		t.Fatalf("BangumiTrackerSeriesSnapshot(OnlySuwayomi) ok=%v err=%v", ok, err)
+		t.Fatalf("BangumiTrackerSeriesSnapshot(PhysSeries) ok=%v err=%v", ok, err)
 	}
-	if snapUnionSuwOnly.ProviderType != database.ProviderUnion || !snapUnionSuwOnly.TreatBareNumbersAsChapters {
-		t.Fatalf("union suwayomi-only snapshot = provider:%q treatBare:%v, want union/true", snapUnionSuwOnly.ProviderType, snapUnionSuwOnly.TreatBareNumbersAsChapters)
+	if snapUnionPhys.ProviderType != database.ProviderUnion || snapUnionPhys.TreatBareNumbersAsChapters {
+		t.Fatalf("physical union snapshot = provider:%q treatBare:%v, want union/false", snapUnionPhys.ProviderType, snapUnionPhys.TreatBareNumbersAsChapters)
 	}
-	recUnionSuwOnly, err := svc.SyncSeriesTrackerNow(ctx, unionSuwOnlyID)
+	recUnionPhys, err := svc.SyncSeriesTrackerNow(ctx, unionPhysID)
 	if err != nil {
-		t.Fatalf("SyncSeriesTrackerNow(OnlySuwayomi): %v", err)
+		t.Fatalf("SyncSeriesTrackerNow(PhysSeries): %v", err)
 	}
-	if recUnionSuwOnly.RemoteVolStatus != 0 || recUnionSuwOnly.RemoteEpStatus != 142 {
-		t.Fatalf("union suwayomi-only sync = vol:%d ep:%d, want vol:0 ep:142", recUnionSuwOnly.RemoteVolStatus, recUnionSuwOnly.RemoteEpStatus)
-	}
-
-	// Verify mixed physical + Suwayomi series inside Union -> Vol.02.cbz gives vol=2, [A组] 142 gives ep=142!
-	snapUnionMixed, ok, err := store.BangumiTrackerSeriesSnapshot(ctx, unionMixedID)
-	if err != nil || !ok {
-		t.Fatalf("BangumiTrackerSeriesSnapshot(MixedSeries) ok=%v err=%v", ok, err)
-	}
-	if snapUnionMixed.ProviderType != database.ProviderUnion || snapUnionMixed.TreatBareNumbersAsChapters {
-		t.Fatalf("mixed union snapshot = provider:%q treatBare:%v, want union/false (has physical archive volume)", snapUnionMixed.ProviderType, snapUnionMixed.TreatBareNumbersAsChapters)
-	}
-	recUnionMixed, err := svc.SyncSeriesTrackerNow(ctx, unionMixedID)
-	if err != nil {
-		t.Fatalf("SyncSeriesTrackerNow(MixedSeries): %v", err)
-	}
-	if recUnionMixed.RemoteVolStatus != 2 || recUnionMixed.RemoteEpStatus != 142 {
-		t.Fatalf("mixed union sync = vol:%d ep:%d, want vol:2 ep:142", recUnionMixed.RemoteVolStatus, recUnionMixed.RemoteEpStatus)
-	}
-
-	// Synthetic union series with direct file_id="suwayomi:ch:*" (without union_book_sources) also triggers TreatBareNumbersAsChapters=true.
-	if _, err := store.DB().ExecContext(ctx, `
-INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
-VALUES('s-union-direct-fid',?,'cid-direct-fid','DirectFID','Hybrid Union/DirectFID',1,?,?,'scan')`, unionLib.ID, now, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.DB().ExecContext(ctx, `
-INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
-VALUES('b-union-direct-fid','s-union-direct-fid',?,'suwayomi:ch:999','cid-direct-fid','150',0,'',150,?,?,'scan')`, unionLib.ID, now, now); err != nil {
-		t.Fatal(err)
-	}
-	snapSynth, ok, err := store.BangumiTrackerSeriesSnapshot(ctx, "s-union-direct-fid")
-	if err != nil || !ok {
-		t.Fatalf("BangumiTrackerSeriesSnapshot(s-union-direct-fid) ok=%v err=%v", ok, err)
-	}
-	if !snapSynth.TreatBareNumbersAsChapters {
-		t.Fatalf("synthetic union suwayomi:ch: series expected TreatBareNumbersAsChapters=true, got false")
+	if recUnionPhys.RemoteVolStatus != 2 || recUnionPhys.RemoteEpStatus != 0 {
+		t.Fatalf("physical union sync = vol:%d ep:%d, want vol:2 ep:0", recUnionPhys.RemoteVolStatus, recUnionPhys.RemoteEpStatus)
 	}
 }

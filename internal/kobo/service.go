@@ -399,8 +399,11 @@ func (s *Service) deviceContext(ctx context.Context, deviceID string) (context.C
 
 // Build a scope with fresh library lookup state when restricting a whitelist.
 func intersectedScope(scope database.UserScope, libraries []string) database.UserScope {
-	return database.UserScope{UserID: scope.UserID, Username: scope.Username, AllowNSFW: scope.AllowNSFW,
-		ShowNSFW: scope.ShowNSFW, AllowedLibraryIDs: libraries, HiddenLibraries: scope.HiddenLibraries}
+	return database.UserScope{
+		UserID: scope.UserID, Username: scope.Username, AllowNSFW: scope.AllowNSFW,
+		ShowNSFW: scope.ShowNSFW, AllowedLibraryIDs: libraries, HiddenLibraries: scope.HiddenLibraries,
+		AdminOnlyLibraryIDs: scope.AdminOnlyLibraryIDs,
+	}
 }
 
 func comicTitle(book database.Book) string {
@@ -766,106 +769,27 @@ func (s *Service) speculativeSkipRemoteMountBookSet(ctx context.Context, books [
 	if s == nil || s.store == nil || len(books) == 0 {
 		return skip
 	}
-	libs := make(map[string]database.Library)
-	var unionLibIDs []string
-	unionSeen := make(map[string]struct{})
+	skipLib := make(map[string]bool)
 	for _, b := range books {
 		if b.LibraryID == "" {
 			continue
 		}
-		lib, seen := libs[b.LibraryID]
+		shouldSkip, seen := skipLib[b.LibraryID]
 		if !seen {
 			loaded, err := s.store.LibraryBasic(ctx, b.LibraryID)
 			if err != nil {
 				// Fail closed on library lookup error for speculative preconvert.
-				libs[b.LibraryID] = database.Library{ProviderType: database.ProviderRemoteMA}
-				skip[b.ID] = true
-				continue
+				shouldSkip = true
+			} else {
+				// Union libraries only contain physical layers; skip standalone virtual remote mounts
+				// and any unknown fail-closed providers.
+				caps := loaded.Caps()
+				shouldSkip = caps.IsVirtualRemoteMount || (!caps.HasPhysicalArchiveBytes && !caps.IsUnion)
 			}
-			lib = loaded
-			libs[b.LibraryID] = lib
+			skipLib[b.LibraryID] = shouldSkip
 		}
-		if lib.IsRemoteMount() {
+		if shouldSkip {
 			skip[b.ID] = true
-			continue
-		}
-		if lib.EffectiveProvider() == database.ProviderUnion {
-			if _, ok := unionSeen[lib.ID]; !ok {
-				unionSeen[lib.ID] = struct{}{}
-				unionLibIDs = append(unionLibIDs, lib.ID)
-			}
-		}
-	}
-
-	var mixedUnionBookIDs []string
-	if len(unionLibIDs) > 0 {
-		// Query member provider summaries directly without UserScope member pruning so
-		// restricted sub-accounts (AllLibraries=false) still classify pure/mixed virtual unions.
-		layersByUnion, err := s.store.UnionLibraryLayerProvidersMap(ctx, unionLibIDs)
-		if err != nil {
-			for _, b := range books {
-				if _, isUnion := unionSeen[b.LibraryID]; isUnion {
-					skip[b.ID] = true
-				}
-			}
-			return skip
-		}
-		unionPureVirtual := make(map[string]bool, len(unionLibIDs))
-		unionHasRemote := make(map[string]bool, len(unionLibIDs))
-		for _, uid := range unionLibIDs {
-			layers := layersByUnion[uid]
-			hasEnabledPhysical := false
-			hasRemote := false
-			for _, layer := range layers {
-				if layer.Enabled && database.IsPhysicalArchiveProvider(layer.ProviderType) {
-					hasEnabledPhysical = true
-				}
-				if database.IsRemoteMountProvider(layer.ProviderType) {
-					hasRemote = true
-				}
-			}
-			if len(layers) > 0 && !hasEnabledPhysical {
-				unionPureVirtual[uid] = true
-			}
-			if hasRemote {
-				unionHasRemote[uid] = true
-			}
-		}
-		for _, b := range books {
-			if unionPureVirtual[b.LibraryID] {
-				skip[b.ID] = true
-				continue
-			}
-			if unionHasRemote[b.LibraryID] {
-				mixedUnionBookIDs = append(mixedUnionBookIDs, b.ID)
-			}
-		}
-	}
-	if len(mixedUnionBookIDs) == 0 {
-		return skip
-	}
-	byBook, err := s.store.UnionBookSourcesByIDs(ctx, mixedUnionBookIDs)
-	if err != nil {
-		for _, id := range mixedUnionBookIDs {
-			skip[id] = true
-		}
-		return skip
-	}
-	for _, id := range mixedUnionBookIDs {
-		srcs := byBook[id]
-		if len(srcs) == 0 || database.IsRemoteMountProvider(srcs[0].ProviderType) {
-			skip[id] = true
-			continue
-		}
-		hasPhysical := false
-		for _, src := range srcs {
-			if database.IsPhysicalArchiveProvider(src.ProviderType) {
-				hasPhysical = true
-				break
-			}
-		}
-		if !hasPhysical {
-			skip[id] = true
 		}
 	}
 	return skip

@@ -475,3 +475,120 @@ func TestExternalIngestLogsCancelActiveTransitionsOnlyActiveAndSanitizesReason(t
 		t.Fatalf("second CancelActiveExternalIngestLogs = (%d, %v), want (0, nil)", n2, err)
 	}
 }
+
+func TestCommitScopedRefreshCrossDirectoryMoveEmitsBothOldAndNewUnionKeys(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+
+	if err := store.UpsertLibrary(ctx, Library{
+		ID: "phys_move", Name: "PhysMove", ProviderType: ProviderLocal,
+		RootCID: "local:/mnt/phys", RootPath: "/mnt/phys", Enabled: true,
+	}); err != nil {
+		t.Fatalf("UpsertLibrary: %v", err)
+	}
+	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	if _, err := store.CommitScopedRefresh(ctx, ScopedRefreshRequest{
+		LibraryID: "phys_move",
+		Dirs: []ScopedRefreshDir{
+			{
+				ParentCID: "cid_old", DirName: "OldDir", RelativePath: "PhysMove/OldDir", ModifiedAt: t0,
+				Files: []ScopedRefreshFile{{FileID: "fid_moved", Name: "Vol01.cbz", Size: 4096, FileModifiedAt: t0}},
+			},
+			{
+				ParentCID: "cid_new", DirName: "NewDir", RelativePath: "PhysMove/NewDir", ModifiedAt: t0,
+				Files: []ScopedRefreshFile{{FileID: "fid_stay", Name: "Vol02.cbz", Size: 4096, FileModifiedAt: t0}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("seed CommitScopedRefresh: %v", err)
+	}
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionMove", true, []string{"phys_move"})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary: %v", err)
+	}
+
+	// Single-sided scoped refresh targeting ONLY NewDir (OldDir is NOT in targetParentCIDs):
+	// fid_moved moves from OldDir -> NewDir, leaving OldDir empty.
+	res, err := store.CommitScopedRefresh(ctx, ScopedRefreshRequest{
+		LibraryID: "phys_move",
+		Dirs: []ScopedRefreshDir{
+			{
+				ParentCID: "cid_new", DirName: "NewDir", RelativePath: "PhysMove/NewDir", ModifiedAt: t0.Add(time.Minute),
+				Files: []ScopedRefreshFile{
+					{FileID: "fid_moved", Name: "Vol01.cbz", Size: 4096, FileModifiedAt: t0},
+					{FileID: "fid_stay", Name: "Vol02.cbz", Size: 4096, FileModifiedAt: t0},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("single-sided move CommitScopedRefresh: %v", err)
+	}
+	if !res.Changed || res.BooksMoved != 1 || res.SeriesRemoved != 1 {
+		t.Fatalf("unexpected move result: %+v", res)
+	}
+	wantOld := NormalizeUnionSeriesPath("PhysMove/OldDir")
+	wantNew := NormalizeUnionSeriesPath("PhysMove/NewDir")
+	if !slices.Contains(res.AffectedUnionKeys, wantOld) || !slices.Contains(res.AffectedUnionKeys, wantNew) {
+		t.Fatalf("AffectedUnionKeys = %v, must contain both old=%q and new=%q", res.AffectedUnionKeys, wantOld, wantNew)
+	}
+
+	if _, err := store.RefreshUnionSeriesKeys(ctx, unionLib.ID, res.AffectedUnionKeys); err != nil {
+		t.Fatalf("RefreshUnionSeriesKeys: %v", err)
+	}
+	uSeries, _, err := store.SeriesPage(ctx, SeriesQuery{LibraryIDs: []string{unionLib.ID}, Unpaged: true})
+	if err != nil {
+		t.Fatalf("SeriesPage(union): %v", err)
+	}
+	if len(uSeries) != 1 || uSeries[0].Name != "NewDir" || uSeries[0].BooksCount != 2 {
+		t.Fatalf("union series after scoped refresh = %+v, want single NewDir(books=2) with zero zombie OldDir", uSeries)
+	}
+}
+
+func TestCommitScopedRefreshRejectsUnsupportedProvidersFailClosed(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+
+	gdAcct, err := store.UpsertGDriveAccount(ctx, GDriveAccountSecret{
+		GDriveAccount: GDriveAccount{Name: "GD", AuthMode: GDriveAuthModeTokenJSON},
+		TokenJSON:     `{"access_token":"tok"}`,
+	}, false)
+	if err != nil {
+		t.Fatalf("UpsertGDriveAccount: %v", err)
+	}
+	rmAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
+		Name: "MA", Kind: RemoteAccountKindMangaAlpha, BaseURL: "https://ma.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatalf("UpsertRemoteAccount(ma): %v", err)
+	}
+	suwAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
+		Name: "SUW", Kind: RemoteAccountKindSuwayomi, BaseURL: "https://suw.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatalf("UpsertRemoteAccount(suw): %v", err)
+	}
+
+	for _, lib := range []Library{
+		{ID: "loc_crypt", Name: "CryptLoc", ProviderType: ProviderLocal, RootCID: "local:/c", RootPath: "/c", Enabled: true},
+		{ID: "gd_lib", Name: "GDLib", ProviderType: ProviderGDrive, GDriveAccountID: gdAcct.ID, RootCID: "gdrive:" + gdAcct.ID + ":/", RootPath: "/", Enabled: true},
+		{ID: "rma_lib", Name: "RMALib", ProviderType: ProviderRemoteMA, RemoteAccountID: rmAcct.ID, RemoteTargetID: "L1", RootCID: "remotema:" + rmAcct.ID + ":L1", Enabled: true},
+		{ID: "suw_lib", Name: "SuwLib", ProviderType: ProviderSuwayomi, RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatalf("UpsertLibrary(%s): %v", lib.ID, err)
+		}
+	}
+	if err := store.UpdateLibraryCryptSecret(ctx, "loc_crypt", LibraryCryptSecret{Enabled: true, Password: "pw"}, false); err != nil {
+		t.Fatalf("UpdateLibraryCryptSecret: %v", err)
+	}
+
+	dir := []ScopedRefreshDir{{ParentCID: "p1", DirName: "S1", RelativePath: "Root/S1"}}
+	for _, libID := range []string{"loc_crypt", "gd_lib", "rma_lib", "suw_lib"} {
+		if _, err := store.CommitScopedRefresh(ctx, ScopedRefreshRequest{LibraryID: libID, Dirs: dir}); !errors.Is(err, ErrScopedRefreshUnsupportedProvider) {
+			t.Fatalf("CommitScopedRefresh(%s) err = %v, want ErrScopedRefreshUnsupportedProvider", libID, err)
+		}
+	}
+}

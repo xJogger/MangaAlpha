@@ -15,7 +15,6 @@ CREATE TABLE IF NOT EXISTS remote_accounts (
   remote_instance_id TEXT NOT NULL DEFAULT '',
   insecure_tls INTEGER NOT NULL DEFAULT 0,
   rate_per_second REAL NOT NULL DEFAULT 6,
-  push_progress INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 )`); err != nil {
@@ -34,6 +33,16 @@ CREATE TABLE IF NOT EXISTS remote_accounts (
 	}
 	for _, c := range cols {
 		if err := addColumnIfMissing(db, c.table, c.column, c.definition); err != nil {
+			return err
+		}
+	}
+
+	// Idempotently drop removed push_progress column if present in an older schema.
+	// INVARIANT(§2.8)
+	if hasPush, err := columnExists(db, "remote_accounts", "push_progress"); err != nil {
+		return err
+	} else if hasPush {
+		if _, err := db.Exec(`ALTER TABLE remote_accounts DROP COLUMN push_progress`); err != nil {
 			return err
 		}
 	}

@@ -1062,6 +1062,9 @@ func (s *Store) ListSeriesForMappingExport(ctx context.Context, filter MappingEx
 	if !includeNSFW {
 		clauses = append(clauses, `sm.is_nsfw = 0`)
 	}
+	if scope, hasScope := UserScopeFromContext(ctx); hasScope && !scope.IsAdmin {
+		clauses = append(clauses, `lower(coalesce(l.provider_type, '')) <> 'remote_ma'`)
+	}
 	if defaultLibraries {
 		clauses = append(clauses, `l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)`)
 	}

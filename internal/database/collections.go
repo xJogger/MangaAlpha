@@ -195,7 +195,7 @@ func (s *Store) populateCollectionMembers(ctx context.Context, items []Collectio
 			args[i] = id
 		}
 		query := ExpandInPlaceholders(`
-SELECT cs.collection_id, cs.series_id, s.library_id, l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id), COALESCE(sm.is_nsfw, 0)
+SELECT cs.collection_id, cs.series_id, s.library_id, l.provider_type, l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id), COALESCE(sm.is_nsfw, 0)
 FROM collection_series cs
 JOIN series s ON s.id=cs.series_id
 JOIN libraries l ON l.id=s.library_id
@@ -209,13 +209,13 @@ ORDER BY cs.collection_id ASC, cs.position ASC, cs.series_id ASC`, len(chunk))
 			}
 			defer rows.Close()
 			for rows.Next() {
-				var cid, sid, lid string
+				var cid, sid, lid, providerType string
 				var enabled, isNSFW int
-				if err := rows.Scan(&cid, &sid, &lid, &enabled, &isNSFW); err != nil {
+				if err := rows.Scan(&cid, &sid, &lid, &providerType, &enabled, &isNSFW); err != nil {
 					return err
 				}
 				idx := idxByID[cid]
-				if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
+				if enabled == 0 || (hasScope && !scope.DisplaysLibraryWithProvider(lid, providerType)) || (excludeNSFW && isNSFW != 0) {
 					items[idx].Filtered = true
 					continue
 				}
@@ -376,7 +376,7 @@ func (s *Store) replaceCollectionSeriesTx(ctx context.Context, tx *sql.Tx, colle
 
 	var existingVisible, preservedInvisible []string
 	rows, err := tx.QueryContext(ctx, `
-SELECT cs.series_id, s.library_id,
+SELECT cs.series_id, s.library_id, l.provider_type,
        l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id),
        COALESCE(sm.is_nsfw, 0)
 FROM collection_series cs
@@ -390,12 +390,12 @@ ORDER BY cs.position ASC, cs.series_id ASC`, collectionID)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var sid, lid string
+		var sid, lid, providerType string
 		var enabled, isNSFW int
-		if err := rows.Scan(&sid, &lid, &enabled, &isNSFW); err != nil {
+		if err := rows.Scan(&sid, &lid, &providerType, &enabled, &isNSFW); err != nil {
 			return nil, err
 		}
-		if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
+		if enabled == 0 || (hasScope && !scope.DisplaysLibraryWithProvider(lid, providerType)) || (excludeNSFW && isNSFW != 0) {
 			preservedInvisible = append(preservedInvisible, sid)
 		} else {
 			existingVisible = append(existingVisible, sid)
@@ -419,23 +419,23 @@ ORDER BY cs.position ASC, cs.series_id ASC`, collectionID)
 	var addedSeriesIDs []string
 	pos := 0
 	for _, sid := range unique {
-		var libID string
+		var libID, providerType string
 		var enabled, isNSFW int
 		err := tx.QueryRowContext(ctx, `
-SELECT s.library_id,
+SELECT s.library_id, l.provider_type,
        l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id),
        COALESCE(sm.is_nsfw, 0)
 FROM series s
 JOIN libraries l ON l.id=s.library_id
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
-WHERE s.id=?`, sid).Scan(&libID, &enabled, &isNSFW)
+WHERE s.id=?`, sid).Scan(&libID, &providerType, &enabled, &isNSFW)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		if hasScope && !scope.IsAdmin && (enabled == 0 || !scope.AllowsLibrary(libID) || (excludeNSFW && isNSFW != 0)) {
+		if hasScope && !scope.IsAdmin && (enabled == 0 || !scope.AllowsLibraryWithProvider(libID, providerType) || (excludeNSFW && isNSFW != 0)) {
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -787,7 +787,7 @@ func (s *Store) populateReadListMembers(ctx context.Context, items []ReadList) e
 			args[i] = id
 		}
 		query := ExpandInPlaceholders(`
-SELECT rb.readlist_id, rb.book_id, b.library_id, l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id), COALESCE(sm.is_nsfw, 0)
+SELECT rb.readlist_id, rb.book_id, b.library_id, l.provider_type, l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id), COALESCE(sm.is_nsfw, 0)
 FROM readlist_books rb
 JOIN books b ON b.id=rb.book_id
 JOIN libraries l ON l.id=b.library_id
@@ -801,13 +801,13 @@ ORDER BY rb.readlist_id ASC, rb.position ASC, rb.book_id ASC`, len(chunk))
 			}
 			defer rows.Close()
 			for rows.Next() {
-				var rid, bid, lid string
+				var rid, bid, lid, providerType string
 				var enabled, isNSFW int
-				if err := rows.Scan(&rid, &bid, &lid, &enabled, &isNSFW); err != nil {
+				if err := rows.Scan(&rid, &bid, &lid, &providerType, &enabled, &isNSFW); err != nil {
 					return err
 				}
 				idx := idxByID[rid]
-				if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
+				if enabled == 0 || (hasScope && !scope.DisplaysLibraryWithProvider(lid, providerType)) || (excludeNSFW && isNSFW != 0) {
 					items[idx].Filtered = true
 					continue
 				}
@@ -1017,7 +1017,7 @@ func (s *Store) AppendBooksToReadLists(ctx context.Context, readlistIDs, bookIDs
 		}
 	}
 	rows, err := tx.QueryContext(ctx, `
-SELECT b.library_id
+SELECT b.library_id, l.provider_type
 FROM json_each(?) requested
 JOIN books b ON b.id=requested.value
 JOIN libraries l ON l.id=b.library_id AND l.enabled=1
@@ -1030,11 +1030,11 @@ WHERE NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
 	defer rows.Close()
 	visible := 0
 	for rows.Next() {
-		var libraryID string
-		if err := rows.Scan(&libraryID); err != nil {
+		var libraryID, providerType string
+		if err := rows.Scan(&libraryID, &providerType); err != nil {
 			return nil, err
 		}
-		if !scoped || scope.DisplaysLibrary(libraryID) {
+		if !scoped || scope.DisplaysLibraryWithProvider(libraryID, providerType) {
 			visible++
 		}
 	}
@@ -1097,25 +1097,25 @@ RETURNING book_id`,
 		}
 	}
 	totals, err := tx.QueryContext(ctx, `
-SELECT requested.key,b.library_id,count(*)
+SELECT requested.key,b.library_id,l.provider_type,count(*)
 FROM json_each(?) requested
 JOIN readlist_books rb ON rb.readlist_id=requested.value
 JOIN books b ON b.id=rb.book_id
 JOIN libraries l ON l.id=b.library_id AND l.enabled=1
 WHERE NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
   AND (? OR NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1))
-GROUP BY requested.key,b.library_id`, string(readlistJSON), showNSFW)
+GROUP BY requested.key,b.library_id,l.provider_type`, string(readlistJSON), showNSFW)
 	if err != nil {
 		return nil, err
 	}
 	defer totals.Close()
 	for totals.Next() {
 		var index, count int
-		var libraryID string
-		if err := totals.Scan(&index, &libraryID, &count); err != nil {
+		var libraryID, providerType string
+		if err := totals.Scan(&index, &libraryID, &providerType, &count); err != nil {
 			return nil, err
 		}
-		if !scoped || scope.DisplaysLibrary(libraryID) {
+		if !scoped || scope.DisplaysLibraryWithProvider(libraryID, providerType) {
 			updated[index].TotalBooks += count
 		}
 	}
@@ -1134,7 +1134,7 @@ func (s *Store) replaceReadListBooksTx(ctx context.Context, tx *sql.Tx, readList
 
 	var existingVisible, preservedInvisible []string
 	rows, err := tx.QueryContext(ctx, `
-SELECT rb.book_id, b.library_id,
+SELECT rb.book_id, b.library_id, l.provider_type,
        l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id),
        COALESCE(sm.is_nsfw, 0)
 FROM readlist_books rb
@@ -1148,12 +1148,12 @@ ORDER BY rb.position ASC, rb.book_id ASC`, readListID)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var bid, lid string
+		var bid, lid, providerType string
 		var enabled, isNSFW int
-		if err := rows.Scan(&bid, &lid, &enabled, &isNSFW); err != nil {
+		if err := rows.Scan(&bid, &lid, &providerType, &enabled, &isNSFW); err != nil {
 			return nil, err
 		}
-		if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
+		if enabled == 0 || (hasScope && !scope.DisplaysLibraryWithProvider(lid, providerType)) || (excludeNSFW && isNSFW != 0) {
 			preservedInvisible = append(preservedInvisible, bid)
 		} else {
 			existingVisible = append(existingVisible, bid)
@@ -1177,23 +1177,23 @@ ORDER BY rb.position ASC, rb.book_id ASC`, readListID)
 	var addedBookIDs []string
 	pos := 0
 	for _, bid := range unique {
-		var libID string
+		var libID, providerType string
 		var enabled, isNSFW int
 		err := tx.QueryRowContext(ctx, `
-SELECT b.library_id,
+SELECT b.library_id, l.provider_type,
        l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id),
        COALESCE(sm.is_nsfw, 0)
 FROM books b
 JOIN libraries l ON l.id=b.library_id
 LEFT JOIN series_metadata sm ON sm.series_id=b.series_id
-WHERE b.id=?`, bid).Scan(&libID, &enabled, &isNSFW)
+WHERE b.id=?`, bid).Scan(&libID, &providerType, &enabled, &isNSFW)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		if hasScope && !scope.IsAdmin && (enabled == 0 || !scope.AllowsLibrary(libID) || (excludeNSFW && isNSFW != 0)) {
+		if hasScope && !scope.IsAdmin && (enabled == 0 || !scope.AllowsLibraryWithProvider(libID, providerType) || (excludeNSFW && isNSFW != 0)) {
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `

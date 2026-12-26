@@ -48,7 +48,7 @@ func makeStubCoverPNG(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
-func TestUnionVirtualSeriesCoverBlocksNSFWMemberWhenShowNSFWFalse(t *testing.T) {
+func TestVirtualSeriesCoverBlocksNSFWWhenShowNSFWFalse(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	store, err := database.Open(filepath.Join(dir, "vcover-nsfw.db"))
@@ -85,22 +85,11 @@ func TestUnionVirtualSeriesCoverBlocksNSFWMemberWhenShowNSFWFalse(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	uLib, _, err := store.CreateUnionLibrary(ctx, "MixCoverUnion", true, []string{"lib_phys_sf", "lib_rm_nsfw"})
-	if err != nil {
-		t.Fatal(err)
+	// Virtual remote libraries cannot be enrolled into union libraries.
+	if _, _, err := store.CreateUnionLibrary(ctx, "MixCoverUnion", true, []string{"lib_phys_sf", "lib_rm_nsfw"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary with virtual remote_ma err = %v, want ErrUnionVirtualMember", err)
 	}
-	// Explicitly lock the union series as non-NSFW (nsfw_lock=1, is_nsfw=0) while the fallback
-	// remote member series remains is_nsfw=1, simulating a union cover fallback attempt.
-	var unionSeriesID string
-	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=?`, uLib.ID).Scan(&unionSeriesID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.DB().ExecContext(ctx, `
-INSERT INTO series_metadata(series_id,title,is_nsfw,nsfw_lock,updated_at) VALUES(?,'Shared',0,1,?)
-ON CONFLICT(series_id) DO UPDATE SET is_nsfw=0,nsfw_lock=1`, unionSeriesID, now); err != nil {
-		t.Fatal(err)
-	}
-	unionSeries, err := store.SeriesByIDAny(ctx, unionSeriesID, true)
+	rmSeries, err := store.SeriesByIDAny(ctx, "s_rm_nsfw", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,22 +101,22 @@ ON CONFLICT(series_id) DO UPDATE SET is_nsfw=0,nsfw_lock=1`, unionSeriesID, now)
 	}
 	svc.WithVirtualCoverFetcher(fetcher)
 
-	// 1. User with ShowNSFW=false MUST NOT receive the NSFW member's virtual cover!
+	// 1. User with ShowNSFW=false MUST NOT receive the NSFW virtual series cover!
 	safeCtx := database.WithUserScope(ctx, database.UserScope{
 		UserID: "u-safe", AllLibraries: true, AllowNSFW: false, ShowNSFW: false,
 	})
-	if data, ok, err := svc.getVirtualSeriesCover(safeCtx, unionSeries); err != nil || ok || len(data.Bytes) > 0 {
+	if data, ok, err := svc.getVirtualSeriesCover(safeCtx, rmSeries); err != nil || ok || len(data.Bytes) > 0 {
 		t.Fatalf("getVirtualSeriesCover(ShowNSFW=false) = (ok=%v len=%d err=%v), want blocked", ok, len(data.Bytes), err)
 	}
 	if fetcher.hits.Load() != 0 {
-		t.Fatalf("NSFW member virtual cover must not even be fetched when ShowNSFW=false, hits=%d", fetcher.hits.Load())
+		t.Fatalf("NSFW virtual cover must not even be fetched when ShowNSFW=false, hits=%d", fetcher.hits.Load())
 	}
 
-	// 2. User with AllowNSFW=true && ShowNSFW=true receives the cover cleanly.
+	// 2. Admin with AllowNSFW=true && ShowNSFW=true receives the cover cleanly.
 	nsfwCtx := database.WithUserScope(ctx, database.UserScope{
 		UserID: "admin", IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true,
 	})
-	data, ok, err := svc.getVirtualSeriesCover(nsfwCtx, unionSeries)
+	data, ok, err := svc.getVirtualSeriesCover(nsfwCtx, rmSeries)
 	if err != nil || !ok || len(data.Bytes) == 0 {
 		t.Fatalf("getVirtualSeriesCover(ShowNSFW=true) = (ok=%v len=%d err=%v), want cover bytes", ok, len(data.Bytes), err)
 	}

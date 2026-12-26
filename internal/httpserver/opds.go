@@ -524,12 +524,10 @@ func (s *Server) recordOPDSReadProgress(ctx context.Context, book database.Book,
 		}
 	}
 	pageVal := page1
-	res, err := s.store.UpdateBookReadProgressWithResult(ctx, book, &completed, &pageVal)
-	if err != nil {
+	if _, err := s.store.UpdateBookReadProgressWithResult(ctx, book, &completed, &pageVal); err != nil {
 		s.logger.Warn("record opds read progress", "error", err, "sqlite_code", database.SQLiteErrorCode(err), "book_id", book.ID)
 		return
 	}
-	s.enqueueRemoteProgressPush(ctx, book, &pageVal, res.Completed, res.UpdatedAt)
 	userID := database.UserIDFromContext(ctx)
 	s.sse.PublishForUser(userID, "ReadProgressChanged", map[string]any{
 		"bookId": book.PublicID(),
@@ -2027,7 +2025,6 @@ func buildKomgaOPDSBookEntry(
 	prog database.BookReadProgress,
 	hasProg bool,
 	includeSeriesTitle bool,
-	hideWholeFileDownload bool,
 ) opdsEntry {
 	title := book.Name
 	if includeSeriesTitle && seriesTitle != "" {
@@ -2070,7 +2067,7 @@ func buildKomgaOPDSBookEntry(
 			})
 		}
 	}
-	if isEPUB && !hideWholeFileDownload {
+	if isEPUB {
 		links = append(links, opdsLink{
 			Rel:   opdsRelAcquisition,
 			Type:  "application/epub+zip",
@@ -2132,14 +2129,13 @@ func (s *Server) renderKomgaBookEntries(
 		return
 	}
 
-	virtualBooks := s.virtualRemoteBookSet(r.Context(), books)
 	entries := make([]opdsEntry, 0, len(books))
 	for _, b := range books {
 		sr := seriesMap[b.SeriesID]
 		meta := metaMap[b.SeriesID]
 		prog, hasProg := progMap[b.ID]
 		entries = append(entries, buildKomgaOPDSBookEntry(
-			b, opdsSeriesDisplayTitle(sr, meta), meta, prog, hasProg, includeSeriesTitle, virtualBooks[b.ID],
+			b, opdsSeriesDisplayTitle(sr, meta), meta, prog, hasProg, includeSeriesTitle,
 		))
 	}
 
@@ -2292,10 +2288,11 @@ func (s *Server) isRemoteBook(ctx context.Context, book database.Book) (bool, er
 	if err != nil {
 		return false, err
 	}
-	switch lib.EffectiveProvider() {
-	case database.ProviderLocal:
+	caps := lib.Caps()
+	if caps.SupportsLocalDirectFD {
 		return false, nil
-	case database.ProviderUnion:
+	}
+	if caps.IsUnion {
 		sources, _, err := s.store.UnionBookSourceBooks(ctx, book.ID)
 		if err != nil {
 			return false, err
@@ -2307,10 +2304,9 @@ func (s *Server) isRemoteBook(ctx context.Context, book database.Book) (bool, er
 		if err != nil {
 			return false, err
 		}
-		return srcLib.EffectiveProvider() != database.ProviderLocal, nil
-	default:
-		return true, nil
+		return !srcLib.Caps().SupportsLocalDirectFD, nil
 	}
+	return true, nil
 }
 
 func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read bool) {
@@ -2376,7 +2372,7 @@ func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read 
 	}
 	meta, _ := s.store.SeriesMetadataByID(r.Context(), series)
 	prog, hasProg, _ := s.store.BookReadProgress(r.Context(), book.ID)
-	entry := buildKomgaOPDSBookEntry(book, opdsSeriesDisplayTitle(series, meta), meta, prog, hasProg, false, s.isBookVirtualRemote(r.Context(), book))
+	entry := buildKomgaOPDSBookEntry(book, opdsSeriesDisplayTitle(series, meta), meta, prog, hasProg, false)
 	if isColdProtected && book.PageCount == 0 {
 		for idx := range entry.Links {
 			if entry.Links[idx].Rel == opdsRelSubsection {

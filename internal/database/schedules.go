@@ -128,16 +128,17 @@ func (s *Store) UpsertLibrarySchedule(ctx context.Context, item LibrarySchedule)
 	if item.AutoCoverLimit < -1 || item.AutoCoverLimit > 10000 {
 		return LibrarySchedule{}, errors.New("autoCoverLimit must be -1 (unlimited), 0 (disabled), or 1..10000")
 	}
-	if lib.IsRemoteMount() {
+	caps := lib.Caps()
+	if caps.IsVirtualRemoteMount {
 		item.AutoCoverLimit = 0
-	} else if item.AutoCoverLimit == -1 && lib.EffectiveProvider() != ProviderLocal && lib.EffectiveProvider() != ProviderUnion {
+	} else if item.AutoCoverLimit == -1 && !caps.SupportsUnlimitedAutoCover {
 		return LibrarySchedule{}, errors.New("unlimited auto-cover is only supported for local/SMB or union libraries")
 	}
 	cleanMembers := cleanStringSliceCaseSensitive(item.ScanMemberLibraryIDs)
 	if cleanMembers == nil {
 		cleanMembers = []string{}
 	}
-	if lib.EffectiveProvider() == ProviderUnion && len(cleanMembers) > 0 {
+	if caps.IsUnion && len(cleanMembers) > 0 {
 		allowed := make(map[string]bool, len(lib.UnionLayers))
 		for _, layer := range lib.UnionLayers {
 			allowed[layer.MemberLibraryID] = true
@@ -149,7 +150,7 @@ func (s *Store) UpsertLibrarySchedule(ctx context.Context, item LibrarySchedule)
 			}
 		}
 		cleanMembers = filtered
-	} else if lib.EffectiveProvider() != ProviderUnion {
+	} else if !caps.IsUnion {
 		cleanMembers = []string{}
 	}
 	membersBytes, _ := json.Marshal(cleanMembers)

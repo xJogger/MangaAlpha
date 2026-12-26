@@ -20,6 +20,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 	"github.com/xJogger/fake-komga-115/internal/scanner"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 )
@@ -468,7 +469,7 @@ func (m *Manager) execute(item pipelineJob) {
 	)
 
 	// Stage 1: Scan (physical library or selected sub-libraries of a union library)
-	if lib.EffectiveProvider() == database.ProviderUnion {
+	if lib.IsUnion() {
 		selected := scanMemberIDs
 		validMember := map[string]bool{}
 		for _, layer := range lib.UnionLayers {
@@ -562,8 +563,8 @@ func (m *Manager) execute(item pipelineJob) {
 	}
 
 	// Stage 3: Offline incremental scrape (never early-returns or blocks Stage 4 cover extraction when offline index is absent).
-	// ProviderRemoteMA mirrors upstream MangaAlpha metadata and skips local batch scrape by default; ProviderSuwayomi stays eligible.
-	if autoScrape && lib.EffectiveProvider() == database.ProviderRemoteMA {
+	// Same-family remote_ma libraries mirror upstream metadata and skip local batch scrape by default; suwayomi stays eligible.
+	if autoScrape && !lib.Caps().DefaultAutoScrapeEnabled {
 		summaryParts = append(summaryParts, "同族远端书库已跳过本地刮削")
 	} else if autoScrape {
 		metadata := m.metadata.Load()
@@ -631,7 +632,7 @@ func (m *Manager) execute(item pipelineJob) {
 
 	// Stage 4: Missing-unbound cover extraction (runs even when Stage 3 skipped due to no offline index;
 	// skipped for virtual remote mount libraries whose covers come from upstream proxy cache).
-	if m.covers != nil && !lib.IsRemoteMount() {
+	if m.covers != nil && (lib.Caps().SupportsBatchArchiveCoverSweep || lib.IsUnion()) {
 		var (
 			cRun     thumbnail.BatchRun
 			cErr     error
@@ -639,7 +640,7 @@ func (m *Manager) execute(item pipelineJob) {
 		)
 		if item.sweep != nil {
 			var layerProviders []database.UnionLayerProviderSummary
-			if lib.EffectiveProvider() == database.ProviderUnion {
+			if lib.IsUnion() {
 				layerProviders, _ = m.store.UnionLibraryLayerProviders(ctx, lib.ID)
 			}
 			incLocal, incRemote := sweepCoverApplicability(lib, item.sweep.ExtractLocalCover, item.sweep.ExtractRemoteCover, layerProviders...)
@@ -846,38 +847,38 @@ func (m *Manager) runAndWaitMetadata(ctx context.Context, libraryID string) (ext
 }
 
 func sweepCoverApplicability(lib database.Library, wantLocal, wantRemote bool, layerProviders ...database.UnionLayerProviderSummary) (includeLocal, includeRemote bool) {
-	prov := lib.EffectiveProvider()
+	caps := lib.Caps()
 	switch {
-	case prov == database.ProviderLocal:
+	case caps.SupportsLocalDirectFD:
 		return wantLocal, false
-	case database.IsRemoteMountProvider(prov):
+	case caps.IsVirtualRemoteMount:
 		return false, false
-	case prov == database.ProviderUnion:
+	case caps.IsUnion:
 		var hasLocal, hasRemote bool
 		if len(layerProviders) > 0 {
 			for _, layer := range layerProviders {
 				if !layer.Enabled {
 					continue
 				}
-				lp := (database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()
-				if lp == database.ProviderLocal {
+				lc := providercap.Spec(layer.ProviderType)
+				if lc.SupportsLocalDirectFD {
 					hasLocal = true
-				} else if database.IsPhysicalArchiveProvider(lp) {
+				} else if lc.SupportsBatchArchiveCoverSweep {
 					hasRemote = true
 				}
 			}
 		} else {
 			for _, layer := range lib.UnionLayers {
-				lp := (database.Library{ProviderType: layer.ProviderType}).EffectiveProvider()
-				if lp == database.ProviderLocal {
+				lc := providercap.Spec(layer.ProviderType)
+				if lc.SupportsLocalDirectFD {
 					hasLocal = true
-				} else if database.IsPhysicalArchiveProvider(lp) {
+				} else if lc.SupportsBatchArchiveCoverSweep {
 					hasRemote = true
 				}
 			}
 		}
 		return wantLocal && hasLocal, wantRemote && hasRemote
-	case database.IsPhysicalArchiveProvider(prov):
+	case caps.SupportsBatchArchiveCoverSweep:
 		return false, wantRemote
 	default:
 		return false, false

@@ -151,7 +151,7 @@ INSERT OR IGNORE INTO settings(key,value,updated_at) VALUES(?,?,?)`,
 func (s *Store) RemoteAccounts(ctx context.Context) ([]RemoteAccount, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id,name,kind,base_url,auth_mode,username,secret,remote_instance_id,
-       insecure_tls,rate_per_second,push_progress,created_at,updated_at
+       insecure_tls,rate_per_second,created_at,updated_at
 FROM remote_accounts ORDER BY name COLLATE NOCASE,id`)
 	if err != nil {
 		return nil, err
@@ -163,11 +163,10 @@ FROM remote_accounts ORDER BY name COLLATE NOCASE,id`)
 			item        RemoteAccount
 			secret      string
 			insecureInt int
-			pushProgInt int
 		)
 		if err := rows.Scan(
 			&item.ID, &item.Name, &item.Kind, &item.BaseURL, &item.AuthMode, &item.Username,
-			&secret, &item.RemoteInstanceID, &insecureInt, &item.RatePerSecond, &pushProgInt,
+			&secret, &item.RemoteInstanceID, &insecureInt, &item.RatePerSecond,
 			&item.CreatedAt, &item.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -178,7 +177,6 @@ FROM remote_accounts ORDER BY name COLLATE NOCASE,id`)
 		item.HasSecret = strings.TrimSpace(secret) != ""
 		item.Secret = ""
 		item.InsecureTLS = insecureInt != 0
-		item.PushProgress = pushProgInt != 0
 		if item.RatePerSecond <= 0 {
 			item.RatePerSecond = 6
 		}
@@ -200,14 +198,13 @@ func (s *Store) RemoteAccountSecret(ctx context.Context, id string) (RemoteAccou
 	var (
 		item        RemoteAccount
 		insecureInt int
-		pushProgInt int
 	)
 	err := s.db.QueryRowContext(ctx, `
 SELECT id,name,kind,base_url,auth_mode,username,secret,remote_instance_id,
-       insecure_tls,rate_per_second,push_progress,created_at,updated_at
+       insecure_tls,rate_per_second,created_at,updated_at
 FROM remote_accounts WHERE id=?`, strings.TrimSpace(id)).Scan(
 		&item.ID, &item.Name, &item.Kind, &item.BaseURL, &item.AuthMode, &item.Username,
-		&item.Secret, &item.RemoteInstanceID, &insecureInt, &item.RatePerSecond, &pushProgInt,
+		&item.Secret, &item.RemoteInstanceID, &insecureInt, &item.RatePerSecond,
 		&item.CreatedAt, &item.UpdatedAt,
 	)
 	if err != nil {
@@ -218,7 +215,6 @@ FROM remote_accounts WHERE id=?`, strings.TrimSpace(id)).Scan(
 	}
 	item.HasSecret = strings.TrimSpace(item.Secret) != ""
 	item.InsecureTLS = insecureInt != 0
-	item.PushProgress = pushProgInt != 0
 	if item.RatePerSecond <= 0 {
 		item.RatePerSecond = 6
 	}
@@ -269,17 +265,13 @@ func (s *Store) UpsertRemoteAccount(
 	if item.InsecureTLS {
 		insecureInt = 1
 	}
-	pushProgInt := 0
-	if item.PushProgress && kind == RemoteAccountKindMangaAlpha {
-		pushProgInt = 1
-	}
 	now := nowText()
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
 INSERT INTO remote_accounts(
  id,name,kind,base_url,auth_mode,username,secret,remote_instance_id,
- insecure_tls,rate_per_second,push_progress,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+ insecure_tls,rate_per_second,created_at,updated_at
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
  name=excluded.name,
  kind=excluded.kind,
@@ -290,7 +282,6 @@ ON CONFLICT(id) DO UPDATE SET
  remote_instance_id=excluded.remote_instance_id,
  insecure_tls=excluded.insecure_tls,
  rate_per_second=excluded.rate_per_second,
- push_progress=excluded.push_progress,
  updated_at=excluded.updated_at`,
 			id,
 			strings.TrimSpace(item.Name),
@@ -302,7 +293,6 @@ ON CONFLICT(id) DO UPDATE SET
 			instanceID,
 			insecureInt,
 			rate,
-			pushProgInt,
 			now,
 			now,
 		)
@@ -468,7 +458,7 @@ ORDER BY ul.priority ASC`, unionLibID)
 			return nil, err
 		}
 		out = append(out, UnionLayerProviderSummary{
-			ProviderType: (Library{ProviderType: provider}).EffectiveProvider(),
+			ProviderType: NormalizeProviderString(provider),
 			Enabled:      enabled != 0,
 		})
 	}
@@ -510,7 +500,7 @@ ORDER BY ul.union_library_id ASC, ul.priority ASC`, len(chunk)), args...)
 					return err
 				}
 				out[unionID] = append(out[unionID], UnionLayerProviderSummary{
-					ProviderType: (Library{ProviderType: provider}).EffectiveProvider(),
+					ProviderType: NormalizeProviderString(provider),
 					Enabled:      enabled != 0,
 				})
 			}

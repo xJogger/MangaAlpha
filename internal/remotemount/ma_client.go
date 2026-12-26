@@ -149,12 +149,25 @@ func verifyMAInstanceID(localID, headerID, bodyID string) (string, error) {
 func classifyMAHTTPError(statusCode int, body []byte) error {
 	var env maErrorEnvelope
 	if len(body) > 0 && json.Unmarshal(body, &env) == nil {
-		if env.Code == "REMOTE_MOUNT_CYCLE_DETECTED" || env.Error == "REMOTE_MOUNT_CYCLE_DETECTED" {
+		code := env.Code
+		if code == "" {
+			code = env.Error
+		}
+		switch code {
+		case "REMOTE_MOUNT_CYCLE_DETECTED":
 			return ErrMountCycleDetected
-		}
-		if env.Code == "REMOTE_SELF_MOUNT_LOOP" || env.Error == "REMOTE_SELF_MOUNT_LOOP" {
+		case "REMOTE_SELF_MOUNT_LOOP":
 			return ErrSelfMountLoop
+		case "ARCHIVE_PASSWORD_REQUIRED":
+			return ErrUpstreamPasswordRequired
+		case "ARCHIVE_PASSWORD_INVALID":
+			return ErrUpstreamPasswordInvalid
+		case "EPUB_DRM_UNSUPPORTED", "EPUB_REFLOW_UNSUPPORTED":
+			return ErrUpstreamEPUBUnsupported
 		}
+	}
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+		return fmt.Errorf("%w: remote_ma upstream HTTP %d", ErrUpstreamAuthFailed, statusCode)
 	}
 	if statusCode == http.StatusNotFound {
 		return fmt.Errorf("%w: remote_ma upstream HTTP 404", ErrRemoteNotFound)
@@ -582,57 +595,156 @@ func (m *Manager) maFetchCoverBytes(
 	}, nil
 }
 
-func (m *Manager) pushRemoteMAProgress(ctx context.Context, item progressPushItem) error {
-	acct, rt, err := m.loadAccountRuntime(ctx, item.accountID)
-	if err != nil {
-		return err
-	}
-	if !acct.PushProgress || acct.Kind != database.RemoteAccountKindMangaAlpha {
-		return nil
-	}
+func (m *Manager) maUnlockBook(
+	ctx context.Context,
+	acct database.RemoteAccount,
+	rt *accountRuntime,
+	remoteBookID, password string,
+) (int, error) {
 	localID, err := m.localInstanceID(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if err := rt.waitRate(ctx); err != nil {
-		return err
+		return 0, err
 	}
-
-	payload := map[string]any{
-		"completed": item.completed,
-	}
-	if item.page > 0 {
-		payload["page"] = item.page
-	}
-	rawBody, err := json.Marshal(payload)
+	rawBody, err := json.Marshal(map[string]string{"password": password})
 	if err != nil {
-		return err
+		return 0, err
 	}
-
 	endpoint := strings.TrimRight(acct.BaseURL, "/") + "/api/v1/books/" +
-		url.PathEscape(strings.TrimSpace(item.remoteBookID)) + "/read-progress"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewReader(rawBody))
+		url.PathEscape(strings.TrimSpace(remoteBookID)) + "/unlock"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-FK115-Progress-Client-Updated-At", item.updatedAt.UTC().Format(time.RFC3339Nano))
+	req.Header.Set("Accept", "application/json")
 	applyMAAuthHeaders(req, acct, localID)
 
 	resp, err := rt.controlClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+		return 0, fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if readErr != nil {
+		return 0, fmt.Errorf("%w: %v", ErrTransientUpstream, readErr)
+	}
 	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
-		return loopErr
+		return 0, loopErr
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return 0, ErrUpstreamUnlockRateLimited
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return classifyMAHTTPError(resp.StatusCode, body)
+		return 0, classifyMAHTTPError(resp.StatusCode, body)
 	}
-	return nil
+	var result struct {
+		OK        bool `json:"ok"`
+		PageCount int  `json:"pageCount"`
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		_ = json.Unmarshal(body, &result)
+	}
+	return result.PageCount, nil
+}
+
+type idleStreamCloser struct {
+	idle      io.ReadCloser
+	respBody  io.Closer
+	stopClose func() bool
+	cancel    context.CancelFunc
+}
+
+func (c *idleStreamCloser) Read(p []byte) (int, error) {
+	return c.idle.Read(p)
+}
+
+func (c *idleStreamCloser) Close() error {
+	c.cancel()
+	if c.stopClose != nil {
+		c.stopClose()
+	}
+	err1 := c.idle.Close()
+	err2 := c.respBody.Close()
+	if err1 != nil {
+		return err1
+	}
+	return err2
+}
+
+func (m *Manager) maOpenBookFileStream(
+	ctx context.Context,
+	acct database.RemoteAccount,
+	rt *accountRuntime,
+	remoteBookID, fallbackName string,
+) (VirtualBookStream, error) {
+	localID, err := m.localInstanceID(ctx)
+	if err != nil {
+		return VirtualBookStream{}, err
+	}
+	if err := rt.waitRate(ctx); err != nil {
+		return VirtualBookStream{}, err
+	}
+
+	endpoint := strings.TrimRight(acct.BaseURL, "/") + "/api/v1/books/" +
+		url.PathEscape(strings.TrimSpace(remoteBookID)) + "/file"
+	reqCtx, cancel := context.WithCancel(ctx)
+	stopClose := context.AfterFunc(m.baseContext(), cancel)
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		stopClose()
+		cancel()
+		return VirtualBookStream{}, err
+	}
+	applyMAAuthHeaders(req, acct, localID)
+
+	resp, err := rt.mediaClient.Do(req)
+	if err != nil {
+		stopClose()
+		cancel()
+		return VirtualBookStream{}, fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+	}
+	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
+		_ = resp.Body.Close()
+		stopClose()
+		cancel()
+		return VirtualBookStream{}, loopErr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+		stopClose()
+		cancel()
+		return VirtualBookStream{}, classifyMAHTTPError(resp.StatusCode, errBody)
+	}
+
+	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	var modTime time.Time
+	if lm := strings.TrimSpace(resp.Header.Get("Last-Modified")); lm != "" {
+		if parsed, pErr := http.ParseTime(lm); pErr == nil {
+			modTime = parsed.UTC()
+		}
+	}
+	idleReader := netguard.NewIdleTimeoutReader(resp.Body, mediaReadIdleTimeout, cancel)
+	return VirtualBookStream{
+		Body: &idleStreamCloser{
+			idle:      idleReader,
+			respBody:  resp.Body,
+			stopClose: stopClose,
+			cancel:    cancel,
+		},
+		ContentType: contentType,
+		FileName:    strings.TrimSpace(fallbackName),
+		Size:        resp.ContentLength,
+		ModTime:     modTime,
+	}, nil
 }
 
 func (m *Manager) streamRemoteMAEvents(

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 type BangumiTrackerRecord struct {
@@ -192,7 +194,7 @@ func (s *Store) BangumiTrackerSeriesSnapshot(ctx context.Context, seriesID strin
 	if err := s.db.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, series.LibraryID).Scan(&rawProvider); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return BangumiTrackerSeriesSnapshot{}, false, err
 	}
-	providerType := (Library{ProviderType: rawProvider}).EffectiveProvider()
+	providerType := NormalizeProviderString(rawProvider)
 
 	snap := BangumiTrackerSeriesSnapshot{
 		SeriesID:           series.ID,
@@ -222,10 +224,6 @@ ORDER BY b.effective_number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, userID
 	}
 	defer rows.Close()
 
-	var (
-		bookFileIDs []string
-		bookSizes   []int64
-	)
 	for rows.Next() {
 		var (
 			book        BangumiTrackerBookEntry
@@ -241,8 +239,6 @@ ORDER BY b.effective_number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, userID
 		}
 		book.Completed = hasProgress && completed != 0
 		snap.Books = append(snap.Books, book)
-		bookFileIDs = append(bookFileIDs, fileID)
-		bookSizes = append(bookSizes, size)
 		if hasProgress && (book.Completed || book.Page > 0) {
 			snap.HasAnyProgress = true
 		}
@@ -257,70 +253,10 @@ ORDER BY b.effective_number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, userID
 	}
 	snap.AllCompleted = snap.TotalBooks > 0 && snap.CompletedCount == snap.TotalBooks
 
-	const suwayomiChapterPrefix = "suwayomi:ch:"
-	switch providerType {
-	case ProviderSuwayomi:
+	if providercap.Spec(providerType).BareNumberChapterAsEpisode {
 		snap.TreatBareNumbersAsChapters = true
 		for i := range snap.Books {
 			snap.Books[i].IsSuwayomiChapter = true
-		}
-	case ProviderUnion:
-		if len(snap.Books) > 0 {
-			srcRows, err := s.db.QueryContext(ctx, `
-SELECT b.id, coalesce(sl.provider_type, ''), coalesce(sb.file_id, '')
-FROM books b
-JOIN union_book_sources ubs ON ubs.union_book_id = b.id
-LEFT JOIN libraries sl ON sl.id = ubs.source_library_id
-LEFT JOIN books sb ON sb.id = ubs.source_book_id
-WHERE b.series_id = ?`, series.ID)
-			if err != nil {
-				return BangumiTrackerSeriesSnapshot{}, false, err
-			}
-			defer srcRows.Close()
-
-			hasMapped := make(map[string]bool, len(snap.Books))
-			bookHasSuwayomi := make(map[string]bool)
-			bookHasPhysical := make(map[string]bool)
-			for srcRows.Next() {
-				var bid, srcProvider, srcFileID string
-				if err := srcRows.Scan(&bid, &srcProvider, &srcFileID); err != nil {
-					return BangumiTrackerSeriesSnapshot{}, false, err
-				}
-				hasMapped[bid] = true
-				effSrcProvider := (Library{ProviderType: srcProvider}).EffectiveProvider()
-				if effSrcProvider == ProviderSuwayomi || strings.HasPrefix(srcFileID, suwayomiChapterPrefix) {
-					bookHasSuwayomi[bid] = true
-				}
-				if IsPhysicalArchiveProvider(effSrcProvider) {
-					bookHasPhysical[bid] = true
-				}
-			}
-			if err := srcRows.Err(); err != nil {
-				return BangumiTrackerSeriesSnapshot{}, false, err
-			}
-
-			seriesHasSuwayomi := false
-			seriesHasPhysical := false
-			for i := range snap.Books {
-				bid := snap.Books[i].BookID
-				if hasMapped[bid] {
-					if bookHasSuwayomi[bid] {
-						seriesHasSuwayomi = true
-					}
-					if bookHasPhysical[bid] {
-						seriesHasPhysical = true
-					}
-					if bookHasSuwayomi[bid] && !bookHasPhysical[bid] {
-						snap.Books[i].IsSuwayomiChapter = true
-					}
-				} else if strings.HasPrefix(bookFileIDs[i], suwayomiChapterPrefix) {
-					seriesHasSuwayomi = true
-					snap.Books[i].IsSuwayomiChapter = true
-				} else if bookSizes[i] > 0 || bookFileIDs[i] != "" {
-					seriesHasPhysical = true
-				}
-			}
-			snap.TreatBareNumbersAsChapters = seriesHasSuwayomi && !seriesHasPhysical
 		}
 	}
 	return snap, true, nil

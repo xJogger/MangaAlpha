@@ -1149,10 +1149,10 @@ ORDER BY s.books_count DESC,
 		); err != nil {
 			return nil, err
 		}
-		if hasScope && !scope.DisplaysLibrary(item.LibraryID) {
+		item.ProviderType = normalizeScannedProvider(item.ProviderType)
+		if hasScope && !scope.DisplaysLibraryWithProvider(item.LibraryID, item.ProviderType) {
 			continue
 		}
-		item.ProviderType = (Library{ProviderType: item.ProviderType}).EffectiveProvider()
 		item.OneShot = oneShotInt != 0
 		item.URL = "/series/" + item.SeriesID
 		out = append(out, item)

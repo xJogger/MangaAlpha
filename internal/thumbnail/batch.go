@@ -19,6 +19,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/netlimit"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 const (
@@ -317,7 +318,7 @@ func (m *BatchManager) start(ctx context.Context, libraryID string, all bool, li
 		if limit <= 0 {
 			limit = defaultBatchLimit
 			if missingUnbound {
-				if lib.EffectiveProvider() == database.ProviderLocal {
+				if lib.Caps().SupportsLocalDirectFD {
 					all = true
 					limit = 0
 				} else {
@@ -647,23 +648,9 @@ const unionFirstBookWinningProviderSQL = `COALESCE((
 
 const unionFirstBookHasPhysicalProviderSQL = unionFirstBookWinningProviderSQL + ` IN ('115','local','webdav','gdrive')`
 
-func (m *BatchManager) librarySkipsPhysicalCoverBatch(ctx context.Context, lib database.Library) bool {
-	if lib.IsRemoteMount() {
-		return true
-	}
-	if lib.EffectiveProvider() == database.ProviderUnion {
-		layers, err := m.store.UnionLibraryLayerProviders(ctx, lib.ID)
-		if err != nil || len(layers) == 0 {
-			return false
-		}
-		for _, layer := range layers {
-			if layer.Enabled && database.IsPhysicalArchiveProvider(layer.ProviderType) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
+func (m *BatchManager) librarySkipsPhysicalCoverBatch(_ context.Context, lib database.Library) bool {
+	caps := lib.Caps()
+	return !caps.SupportsBatchArchiveCoverSweep && !caps.IsUnion
 }
 
 func (m *BatchManager) selectedCount(
@@ -677,7 +664,7 @@ func (m *BatchManager) selectedCount(
 		if m.librarySkipsPhysicalCoverBatch(ctx, lib) {
 			return 0, nil
 		}
-		isUnion = lib.EffectiveProvider() == database.ProviderUnion
+		isUnion = lib.IsUnion()
 	}
 	query := `
 SELECT count(*) FROM series s
@@ -704,7 +691,7 @@ func (m *BatchManager) selectSeries(
 		if m.librarySkipsPhysicalCoverBatch(ctx, lib) {
 			return nil, nil
 		}
-		isUnion = lib.EffectiveProvider() == database.ProviderUnion
+		isUnion = lib.IsUnion()
 	}
 	query := `
 SELECT s.id,s.name FROM series s
@@ -767,7 +754,7 @@ func (m *BatchManager) selectMissingUnbound(ctx context.Context, libraryID strin
 		if m.librarySkipsPhysicalCoverBatch(ctx, lib) {
 			return nil, nil
 		}
-		isUnion = lib.EffectiveProvider() == database.ProviderUnion
+		isUnion = lib.IsUnion()
 	}
 	query := `
 SELECT s.id,s.name,c.series_id IS NOT NULL
@@ -828,8 +815,8 @@ func (m *BatchManager) selectMissingUnboundFiltered(ctx context.Context, library
 	if m.librarySkipsPhysicalCoverBatch(ctx, lib) {
 		return nil, nil
 	}
-	if lib.EffectiveProvider() != database.ProviderUnion {
-		if lib.EffectiveProvider() == database.ProviderLocal {
+	if !lib.IsUnion() {
+		if lib.Caps().SupportsLocalDirectFD {
 			if !opts.IncludeLocal {
 				return nil, nil
 			}
@@ -883,10 +870,14 @@ ORDER BY s.sort_modified_at DESC,s.name COLLATE NOCASE ASC,s.id ASC`
 			return nil, err
 		}
 		provider := strings.ToLower(strings.TrimSpace(c.firstProvider))
-		if provider == "" || provider == "none" || !database.IsPhysicalArchiveProvider(provider) {
+		if provider == "" || provider == "none" {
 			continue
 		}
-		isLocal := provider == database.ProviderLocal
+		pcaps := providercap.Spec(provider)
+		if !pcaps.SupportsBatchArchiveCoverSweep {
+			continue
+		}
+		isLocal := pcaps.SupportsLocalDirectFD
 		if isLocal {
 			if !opts.IncludeLocal {
 				continue

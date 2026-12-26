@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -53,9 +54,46 @@ func (a *contractArchiveAdapter) ListVirtualPages(ctx context.Context, lib datab
 func (a *contractArchiveAdapter) ReadVirtualPage(ctx context.Context, lib database.Library, book database.Book, pageNum int) (archive.VirtualPageContent, error) {
 	data, err := a.mgr.ReadVirtualPage(ctx, lib, book, pageNum)
 	if err != nil {
-		return archive.VirtualPageContent{}, err
+		return archive.VirtualPageContent{}, mapContractRemoteErr(err)
 	}
 	return archive.VirtualPageContent{Data: data.Data, MediaType: data.MediaType, FileName: data.FileName}, nil
+}
+
+func (a *contractArchiveAdapter) UnlockVirtualBook(ctx context.Context, lib database.Library, book database.Book, password string) (int, error) {
+	n, err := a.mgr.UnlockVirtualBook(ctx, lib, book, password)
+	if err != nil {
+		return 0, mapContractRemoteErr(err)
+	}
+	return n, nil
+}
+
+func (a *contractArchiveAdapter) OpenVirtualBookStream(ctx context.Context, lib database.Library, book database.Book) (archive.VirtualBookStream, error) {
+	stream, err := a.mgr.OpenVirtualBookStream(ctx, lib, book)
+	if err != nil {
+		return archive.VirtualBookStream{}, mapContractRemoteErr(err)
+	}
+	return archive.VirtualBookStream{
+		Body:        stream.Body,
+		ContentType: stream.ContentType,
+		FileName:    stream.FileName,
+		Size:        stream.Size,
+		ModTime:     stream.ModTime,
+	}, nil
+}
+
+func mapContractRemoteErr(err error) error {
+	switch {
+	case errors.Is(err, remotemount.ErrUpstreamPasswordRequired):
+		return archive.ErrArchivePasswordRequired
+	case errors.Is(err, remotemount.ErrUpstreamPasswordInvalid):
+		return archive.ErrArchivePasswordInvalid
+	case errors.Is(err, remotemount.ErrUpstreamEPUBUnsupported):
+		return archive.ErrEPUBDRMUnsupported
+	case errors.Is(err, remotemount.ErrUpstreamUnlockUnsupported):
+		return archive.ErrVirtualUnlockUnsupported
+	default:
+		return err
+	}
 }
 
 type contractThumbAdapter struct {
@@ -165,7 +203,7 @@ func TestRemoteMountZeroPageFetchAndUnionFailoverContract(t *testing.T) {
 		remotemount.WithAllowLoopbackForTest(true),
 		remotemount.WithStartupDelay(10*time.Millisecond),
 		remotemount.WithSuwayomiPollInterval(time.Hour),
-		remotemount.WithProgressDebounce(30*time.Millisecond),
+		remotemount.WithUnlockRateLimit(10),
 	)
 	t.Cleanup(func() { _ = remoteMountMgr.Close() })
 
@@ -269,7 +307,7 @@ func TestRemoteMountZeroPageFetchAndUnionFailoverContract(t *testing.T) {
 	maAcct, err := store.UpsertRemoteAccount(adminCtx, database.RemoteAccount{
 		Name: "UpstreamMA", Kind: database.RemoteAccountKindMangaAlpha,
 		BaseURL: mockMA.URL(), AuthMode: database.RemoteAuthModeAPIKey, Secret: "contract-ma-api-key",
-		RatePerSecond: 30, PushProgress: true,
+		RatePerSecond: 30,
 	}, false)
 	if err != nil {
 		t.Fatalf("UpsertRemoteAccount MA: %v", err)
@@ -370,37 +408,42 @@ func TestRemoteMountZeroPageFetchAndUnionFailoverContract(t *testing.T) {
 	mockMA.SetEmptySnapshotFault("up-lib-1", false)
 	mockSuw.SetEmptyCatalogFault(false)
 
-	// Stage 3: Build 4-layer mixed Union [local, gdrive, remote_ma, suwayomi].
-	unionLib, _, err := store.CreateUnionLibrary(adminCtx, "FourLayerMixedUnion", true, []string{
-		localLib.ID, gdriveLib.ID, rmaLib.ID, suwLib.ID,
+	// Stage 3: Verify virtual sources are 100% rejected from Union, and build pure-physical Union [local, gdrive].
+	for _, badMembers := range [][]string{
+		{localLib.ID, gdriveLib.ID, rmaLib.ID, suwLib.ID},
+		{localLib.ID, rmaLib.ID},
+		{suwLib.ID},
+	} {
+		if _, _, err := store.CreateUnionLibrary(adminCtx, "RejectedVirtUnion", true, badMembers); !errors.Is(err, database.ErrUnionVirtualMember) {
+			t.Fatalf("CreateUnionLibrary(%v) = %v, want ErrUnionVirtualMember", badMembers, err)
+		}
+	}
+	unionLib, _, err := store.CreateUnionLibrary(adminCtx, "PhysicalOnlyUnion", true, []string{
+		localLib.ID, gdriveLib.ID,
 	})
 	if err != nil {
-		t.Fatalf("CreateUnionLibrary(4-layer): %v", err)
-	}
-	unionSeriesList, _, err := store.SeriesPage(adminCtx, database.SeriesQuery{LibraryIDs: []string{unionLib.ID}, Unpaged: true})
-	if err != nil {
-		t.Fatalf("SeriesPage(union): %v", err)
-	}
-	seriesByName := make(map[string]database.Series, len(unionSeriesList))
-	for _, sr := range unionSeriesList {
-		seriesByName[sr.Name] = sr
-	}
-	sharedSeries := seriesByName["SharedManga"]
-	virtSeries := seriesByName["VirtualOnlySeries"]
-	suwSeries := seriesByName["WeeklyAdventure"]
-	if sharedSeries.ID == "" || virtSeries.ID == "" || suwSeries.ID == "" {
-		t.Fatalf("missing expected union series: got keys %+v", seriesByName)
+		t.Fatalf("CreateUnionLibrary(phys): %v", err)
 	}
 
-	sharedBooks, _, err := store.BooksPage(adminCtx, database.BookQuery{SeriesID: sharedSeries.ID, Unpaged: true})
-	if err != nil || len(sharedBooks) != 1 {
-		t.Fatalf("expected 1 merged book in SharedManga, got %d err=%v", len(sharedBooks), err)
+	rmaSeriesList, _, err := store.SeriesPage(adminCtx, database.SeriesQuery{LibraryIDs: []string{rmaLib.ID}, Unpaged: true})
+	if err != nil {
+		t.Fatalf("SeriesPage(rma): %v", err)
 	}
-	sharedBook := sharedBooks[0]
-	sharedSources, err := store.UnionBookSourcesByIDs(adminCtx, []string{sharedBook.ID})
-	if err != nil || len(sharedSources[sharedBook.ID]) != 2 {
-		t.Fatalf("expected SharedManga Vol01.cbz to have 2 union sources (local+remote_ma), got %+v err=%v", sharedSources[sharedBook.ID], err)
+	rmaByName := make(map[string]database.Series, len(rmaSeriesList))
+	for _, sr := range rmaSeriesList {
+		rmaByName[sr.Name] = sr
 	}
+	virtSeries := rmaByName["VirtualOnlySeries"]
+	incSeries := rmaByName["IncrementalSeries"]
+	if virtSeries.ID == "" || incSeries.ID == "" {
+		t.Fatalf("missing expected remote_ma series: got keys %+v", rmaByName)
+	}
+
+	suwSeriesList, _, err := store.SeriesPage(adminCtx, database.SeriesQuery{LibraryIDs: []string{suwLib.ID}, Unpaged: true})
+	if err != nil || len(suwSeriesList) != 1 {
+		t.Fatalf("SeriesPage(suw) = %+v err=%v", suwSeriesList, err)
+	}
+	suwSeries := suwSeriesList[0]
 
 	virtBooks, _, err := store.BooksPage(adminCtx, database.BookQuery{SeriesID: virtSeries.ID, Unpaged: true})
 	if err != nil || len(virtBooks) != 2 {
@@ -435,112 +478,100 @@ func TestRemoteMountZeroPageFetchAndUnionFailoverContract(t *testing.T) {
 		t.Fatalf("expected [ScanA] cold chapter in WeeklyAdventure, got %+v", suwBooks)
 	}
 
-	// Create restricted sub-account (AllLibraries=false, ONLY authorized on unionLib).
+	// Create restricted sub-account (unionLib + suwLib) and AllLibraries=true sub-account.
+	// Neither sub-account may EVER see admin-only remote_ma; both CAN see suwayomi!
 	subUser, err := store.CreateUser(adminCtx, database.CreateUserInput{
 		Username:          "subreader",
 		Password:          "SubReaderPass123!",
 		AllLibraries:      false,
-		AllowedLibraryIDs: []string{unionLib.ID},
+		AllowedLibraryIDs: []string{unionLib.ID, suwLib.ID},
 		AllowNSFW:         true,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser subreader: %v", err)
 	}
+	subAllUser, err := store.CreateUser(adminCtx, database.CreateUserInput{
+		Username:     "suball",
+		Password:     "SubAllPass123!",
+		AllLibraries: true,
+		AllowNSFW:    true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser suball: %v", err)
+	}
 
-	// Stage 4: Shelf, series/book detail, and Komga book/sibling endpoints (admin + restricted sub-account).
-	for _, actor := range []struct {
-		name, pass, uid string
-	}{
-		{"admin", "ContractAdminPass123!", database.PrimaryAdminUserID},
+	// Stage 4: Shelf, detail, HEAD /file (0 upstream fetches), and R3-4 admin-only remote_ma isolation!
+	for _, sub := range []struct{ name, pass, uid string }{
 		{"subreader", "SubReaderPass123!", subUser.ID},
+		{"suball", "SubAllPass123!", subAllUser.ID},
 	} {
-		// Shelf series list
-		rec := doBasicAuthReq(srv, actor.name, actor.pass, actor.uid, http.MethodGet, "/api/v1/series?library_id="+unionLib.PublicID(), nil)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("[%s] GET /api/v1/series status=%d body=%s", actor.name, rec.Code, rec.Body.String())
+		// Direct remote_ma series/books/OPDS MUST be hidden (404 / empty) from sub-accounts!
+		if rec := doBasicAuthReq(srv, sub.name, sub.pass, sub.uid, http.MethodGet, "/api/v1/series?library_id="+rmaLib.PublicID(), nil); rec.Code != http.StatusOK || decodeJSONMap(t, rec)["totalElements"].(float64) != 0 {
+			t.Fatalf("[%s] remote_ma series query leaked rows: status=%d body=%s", sub.name, rec.Code, rec.Body.String())
 		}
-		// Series rich detail -> virtual EPUB fileDownloadUrl must be empty even for restricted sub-account!
-		rec = doBasicAuthReq(srv, actor.name, actor.pass, actor.uid, http.MethodGet, "/admin/api/series/"+virtSeries.PublicID()+"/detail", nil)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("[%s] GET series detail status=%d body=%s", actor.name, rec.Code, rec.Body.String())
+		if rec := doBasicAuthReq(srv, sub.name, sub.pass, sub.uid, http.MethodGet, "/api/v1/books/"+virtCBZ.PublicID(), nil); rec.Code != http.StatusNotFound {
+			t.Fatalf("[%s] GET remote_ma book = %d, want 404", sub.name, rec.Code)
 		}
-		serDet := decodeJSONMap(t, rec)
-		for _, rawBk := range serDet["books"].([]any) {
-			bm := rawBk.(map[string]any)
-			if bm["id"] == virtEPUB.PublicID() && bm["fileDownloadUrl"] != "" {
-				t.Fatalf("[%s] series detail virtual EPUB fileDownloadUrl=%q, want empty", actor.name, bm["fileDownloadUrl"])
-			}
+		if rec := doBasicAuthReq(srv, sub.name, sub.pass, sub.uid, http.MethodGet, "/opds/v1.2/series/"+virtSeries.PublicID(), nil); rec.Code != http.StatusNotFound {
+			t.Fatalf("[%s] OPDS remote_ma series = %d, want 404", sub.name, rec.Code)
 		}
-		// Book rich detail
-		rec = doBasicAuthReq(srv, actor.name, actor.pass, actor.uid, http.MethodGet, "/admin/api/books/"+virtEPUB.PublicID()+"/detail", nil)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("[%s] GET book detail status=%d body=%s", actor.name, rec.Code, rec.Body.String())
-		}
-		bkDet := decodeJSONMap(t, rec)
-		if bkDet["fileDownloadUrl"] != "" {
-			t.Fatalf("[%s] book detail virtual EPUB fileDownloadUrl=%q, want empty", actor.name, bkDet["fileDownloadUrl"])
-		}
-		// Komga /api/v1/series/{id}/books
-		rec = doBasicAuthReq(srv, actor.name, actor.pass, actor.uid, http.MethodGet, "/api/v1/series/"+virtSeries.PublicID()+"/books", nil)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("[%s] GET komga series books status=%d body=%s", actor.name, rec.Code, rec.Body.String())
-		}
-		booksPage := decodeJSONMap(t, rec)
-		for _, rawBk := range booksPage["content"].([]any) {
-			bm := rawBk.(map[string]any)
-			if bm["id"] == virtEPUB.PublicID() && bm["fileDownloadUrl"] != "" {
-				t.Fatalf("[%s] komga series books virtual EPUB fileDownloadUrl=%q, want empty", actor.name, bm["fileDownloadUrl"])
-			}
-		}
-		// Komga /api/v1/books/{id}
-		rec = doBasicAuthReq(srv, actor.name, actor.pass, actor.uid, http.MethodGet, "/api/v1/books/"+virtEPUB.PublicID(), nil)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("[%s] GET komga book status=%d body=%s", actor.name, rec.Code, rec.Body.String())
-		}
-		if got := decodeJSONMap(t, rec)["fileDownloadUrl"]; got != "" {
-			t.Fatalf("[%s] komgaBookByID virtual EPUB fileDownloadUrl=%q, want empty", actor.name, got)
-		}
-		// Komga /api/v1/books/{id}/next (sibling returning virtEPUB)
-		rec = doBasicAuthReq(srv, actor.name, actor.pass, actor.uid, http.MethodGet, "/api/v1/books/"+virtCBZ.PublicID()+"/next", nil)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("[%s] GET komga next sibling status=%d body=%s", actor.name, rec.Code, rec.Body.String())
-		}
-		if got := decodeJSONMap(t, rec)["fileDownloadUrl"]; got != "" {
-			t.Fatalf("[%s] komgaBookSibling virtual EPUB fileDownloadUrl=%q, want empty", actor.name, got)
+		// Suwayomi series MUST remain accessible to sub-accounts!
+		if rec := doBasicAuthReq(srv, sub.name, sub.pass, sub.uid, http.MethodGet, "/api/v1/series?library_id="+suwLib.PublicID(), nil); rec.Code != http.StatusOK || decodeJSONMap(t, rec)["totalElements"].(float64) != 1 {
+			t.Fatalf("[%s] suwayomi series query = %d body=%s, want 1", sub.name, rec.Code, rec.Body.String())
 		}
 	}
 
-	// Stage 5: OPDS catalog + Kobo library/sync & HEAD/GET download (as restricted sub-account).
+	// Admin shelf, detail, Komga endpoints, and HEAD /file on virtual books (armed -> 0 upstream fetches!).
+	for _, bk := range []database.Book{virtCBZ, virtEPUB, suwColdCh} {
+		headRec := doBasicAuthReq(srv, "admin", "ContractAdminPass123!", database.PrimaryAdminUserID, http.MethodHead, "/api/v1/books/"+bk.PublicID()+"/file", nil)
+		if headRec.Code != http.StatusOK {
+			t.Fatalf("HEAD /file(%s) = %d body=%s, want 200", bk.Name, headRec.Code, headRec.Body.String())
+		}
+	}
+	if mockMA.FileFetchCount("up-bk-virt-cbz") != 0 || mockMA.FileFetchCount("up-bk-virt-epub") != 0 {
+		t.Fatalf("HEAD /file triggered upstream file fetch: cbz=%d epub=%d", mockMA.FileFetchCount("up-bk-virt-cbz"), mockMA.FileFetchCount("up-bk-virt-epub"))
+	}
+	for _, ep := range []string{
+		"/api/v1/series?library_id=" + rmaLib.PublicID(),
+		"/admin/api/series/" + virtSeries.PublicID() + "/detail",
+		"/admin/api/books/" + virtEPUB.PublicID() + "/detail",
+		"/api/v1/series/" + virtSeries.PublicID() + "/books",
+		"/api/v1/books/" + virtEPUB.PublicID(),
+		"/api/v1/books/" + virtCBZ.PublicID() + "/next",
+	} {
+		rec := doBasicAuthReq(srv, "admin", "ContractAdminPass123!", database.PrimaryAdminUserID, http.MethodGet, ep, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("admin GET %s status=%d body=%s", ep, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Stage 5: OPDS catalog + Kobo library/sync & HEAD/GET download.
 	for _, opdsPath := range []string{
 		"/opds/v1.2/libraries/" + unionLib.PublicID(),
-		"/opds/v1.2/series/" + virtSeries.PublicID(),
-		"/opds/v1.2/books/" + virtEPUB.PublicID(),
+		"/opds/v1.2/series/" + suwSeries.PublicID(),
+		"/opds/v1.2/books/" + suwColdCh.PublicID(),
 	} {
 		rec := doBasicAuthReq(srv, "subreader", "SubReaderPass123!", subUser.ID, http.MethodGet, opdsPath, nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("subreader OPDS %s status=%d body=%s", opdsPath, rec.Code, rec.Body.String())
 		}
-		if strings.Contains(rec.Body.String(), "/api/v1/books/"+virtEPUB.PublicID()+"/file") ||
-			strings.Contains(rec.Body.String(), "/api/v1/books/"+virtCBZ.PublicID()+"/file") {
-			t.Fatalf("subreader OPDS %s leaked whole-file acquisition link for virtual book: %s", opdsPath, rec.Body.String())
-		}
 	}
 
-	// Create Kobo device + opt-in collection for restricted sub-account and exercise sync + HEAD + virtual EPUB 404.
-	devRec := doBasicAuthReq(srv, "subreader", "SubReaderPass123!", subUser.ID, http.MethodPost, "/admin/api/me/kobo/devices", map[string]any{
-		"name": "SubKobo",
+	// Create Kobo device + opt-in collection for admin on remote_ma (virtual CBZ + virtual EPUB).
+	devRec := doBasicAuthReq(srv, "admin", "ContractAdminPass123!", database.PrimaryAdminUserID, http.MethodPost, "/admin/api/me/kobo/devices", map[string]any{
+		"name": "AdminKobo",
 	})
 	if devRec.Code != http.StatusCreated {
-		t.Fatalf("create subreader kobo device status=%d body=%s", devRec.Code, devRec.Body.String())
+		t.Fatalf("create admin kobo device status=%d body=%s", devRec.Code, devRec.Body.String())
 	}
-	collRec := doBasicAuthReq(srv, "subreader", "SubReaderPass123!", subUser.ID, http.MethodPost, "/api/v1/collections", map[string]any{
-		"name": "SubKoboSync", "seriesIds": []string{virtSeries.PublicID()},
+	collRec := doBasicAuthReq(srv, "admin", "ContractAdminPass123!", database.PrimaryAdminUserID, http.MethodPost, "/api/v1/collections", map[string]any{
+		"name": "AdminKoboSync", "seriesIds": []string{virtSeries.PublicID()},
 	})
 	if collRec.Code != http.StatusOK {
-		t.Fatalf("create subreader collection status=%d body=%s", collRec.Code, collRec.Body.String())
+		t.Fatalf("create admin collection status=%d body=%s", collRec.Code, collRec.Body.String())
 	}
 	collID, _ := decodeJSONMap(t, collRec)["id"].(string)
-	if pRec := doBasicAuthReq(srv, "subreader", "SubReaderPass123!", subUser.ID, http.MethodPatch, "/api/v1/collections/"+collID, map[string]any{
+	if pRec := doBasicAuthReq(srv, "admin", "ContractAdminPass123!", database.PrimaryAdminUserID, http.MethodPatch, "/api/v1/collections/"+collID, map[string]any{
 		"koboSync": true,
 	}); pRec.Code != http.StatusNoContent {
 		t.Fatalf("enable collection koboSync status=%d body=%s", pRec.Code, pRec.Body.String())
@@ -637,21 +668,49 @@ func TestRemoteMountZeroPageFetchAndUnionFailoverContract(t *testing.T) {
 		t.Fatalf("decode e-ink offloaded virtual page image: %v", err)
 	}
 
-	// 4. Mixed Union([local, remote_ma]) failover: delete local CBZ on disk -> seamless fallback to remote_ma!
-	if err := os.Remove(localCBZPath); err != nil {
-		t.Fatalf("remove local CBZ for failover test: %v", err)
+	// 4. R3-7 GET /api/v1/books/{id}/file streams remote_ma pass-through and suwayomi valid .cbz.
+	wantRMAFile := []byte("PK\x03\x04remote-ma-stream-payload")
+	mockMA.SetBookFile("up-bk-virt-cbz", "application/zip", wantRMAFile)
+	rmaFileRec := doBasicAuthReq(srv, "admin", "ContractAdminPass123!", database.PrimaryAdminUserID,
+		http.MethodGet, "/api/v1/books/"+virtCBZ.PublicID()+"/file", nil)
+	if rmaFileRec.Code != http.StatusOK || !bytes.Equal(rmaFileRec.Body.Bytes(), wantRMAFile) {
+		t.Fatalf("GET remote_ma /file = %d len=%d, want 200 len=%d", rmaFileRec.Code, rmaFileRec.Body.Len(), len(wantRMAFile))
 	}
-	hitsBeforeFailover := trap.PageFetchHits()
-	failoverRec := doBasicAuthReq(srv, "admin", "ContractAdminPass123!", database.PrimaryAdminUserID,
-		http.MethodGet, "/api/v1/books/"+sharedBook.PublicID()+"/pages/1", nil)
-	if failoverRec.Code != http.StatusOK {
-		t.Fatalf("mixed union failover read page 1 status=%d body=%s", failoverRec.Code, failoverRec.Body.String())
+	suwFileRec := doBasicAuthReq(srv, "admin", "ContractAdminPass123!", database.PrimaryAdminUserID,
+		http.MethodGet, "/api/v1/books/"+suwColdCh.PublicID()+"/file", nil)
+	if suwFileRec.Code != http.StatusOK {
+		t.Fatalf("GET suwayomi /file = %d body=%s, want 200", suwFileRec.Code, suwFileRec.Body.String())
 	}
-	if _, err := png.Decode(bytes.NewReader(failoverRec.Body.Bytes())); err != nil {
-		t.Fatalf("decode failover PNG: %v", err)
+	suwZR, zErr := zip.NewReader(bytes.NewReader(suwFileRec.Body.Bytes()), int64(suwFileRec.Body.Len()))
+	if zErr != nil || len(suwZR.File) != 2 {
+		t.Fatalf("GET suwayomi /file did not stream valid 2-page CBZ: err=%v files=%d", zErr, len(suwZR.File))
 	}
-	if trap.PageFetchHits() <= hitsBeforeFailover {
-		t.Fatalf("expected union failover to fetch from remote_ma upstream (before=%d after=%d)", hitsBeforeFailover, trap.PageFetchHits())
+
+	// 4b. R3-2 POST /api/v1/books/{id}/unlock proxies password to upstream remote_ma with 0 local archive_passwords writes.
+	mockMA.SetBookPassword("up-bk-virt-cbz", "pw-secret-99", 5)
+	wrongUnlock := doBasicAuthReq(srv, "admin", "ContractAdminPass123!", database.PrimaryAdminUserID,
+		http.MethodPost, "/api/v1/books/"+virtCBZ.PublicID()+"/unlock", map[string]any{"password": "wrong"})
+	if wrongUnlock.Code != http.StatusUnprocessableEntity || errorCode(t, wrongUnlock) != "ARCHIVE_PASSWORD_INVALID" {
+		t.Fatalf("wrong unlock = %d %s, want 422 ARCHIVE_PASSWORD_INVALID", wrongUnlock.Code, wrongUnlock.Body.String())
+	}
+	okUnlock := doBasicAuthReq(srv, "admin", "ContractAdminPass123!", database.PrimaryAdminUserID,
+		http.MethodPost, "/api/v1/books/"+virtCBZ.PublicID()+"/unlock", map[string]any{"password": "pw-secret-99"})
+	if okUnlock.Code != http.StatusOK || decodeJSONMap(t, okUnlock)["pageCount"].(float64) != 5 {
+		t.Fatalf("valid unlock = %d %s, want 200 pageCount=5", okUnlock.Code, okUnlock.Body.String())
+	}
+	var localPWCount int
+	if err := store.DB().QueryRowContext(adminCtx, `SELECT count(*) FROM archive_passwords`).Scan(&localPWCount); err != nil || localPWCount != 0 {
+		t.Fatalf("downstream archive_passwords count = %d (err=%v), want 0", localPWCount, err)
+	}
+	suwUnlock := doBasicAuthReq(srv, "admin", "ContractAdminPass123!", database.PrimaryAdminUserID,
+		http.MethodPost, "/api/v1/books/"+suwColdCh.PublicID()+"/unlock", map[string]any{"password": "any"})
+	if suwUnlock.Code != http.StatusBadRequest || errorCode(t, suwUnlock) != "VIRTUAL_UNLOCK_UNSUPPORTED" {
+		t.Fatalf("suwayomi unlock = %d %s, want 400 VIRTUAL_UNLOCK_UNSUPPORTED", suwUnlock.Code, suwUnlock.Body.String())
+	}
+	epubUnlock := doBasicAuthReq(srv, "admin", "ContractAdminPass123!", database.PrimaryAdminUserID,
+		http.MethodPost, "/api/v1/books/"+virtEPUB.PublicID()+"/unlock", map[string]any{"password": "any"})
+	if epubUnlock.Code != http.StatusUnprocessableEntity || errorCode(t, epubUnlock) != "EPUB_DRM_UNSUPPORTED" {
+		t.Fatalf("remote_ma EPUB unlock = %d %s, want 422 EPUB_DRM_UNSUPPORTED", epubUnlock.Code, epubUnlock.Body.String())
 	}
 
 	// 5. Self-mount loop (X-MA-Instance-ID == local) & A <-> B mount-chain cycle (X-MA-Mount-Chain) -> 400!
@@ -689,11 +748,6 @@ func TestRemoteMountZeroPageFetchAndUnionFailoverContract(t *testing.T) {
 	}
 
 	// 6. Cross-origin 302 redirect on media endpoint strips Authorization / X-API-Key / Cookie!
-	// Use IncrementalSeries's untouched book so range-cache prefetch from page 1 never masks the 302.
-	incSeries := seriesByName["IncrementalSeries"]
-	if incSeries.ID == "" {
-		t.Fatal("missing IncrementalSeries in union")
-	}
 	incBooks, _, err := store.BooksPage(adminCtx, database.BookQuery{SeriesID: incSeries.ID, Unpaged: true})
 	if err != nil || len(incBooks) != 1 {
 		t.Fatalf("IncrementalSeries books = %+v err=%v", incBooks, err)
@@ -750,32 +804,7 @@ func TestRemoteMountZeroPageFetchAndUnionFailoverContract(t *testing.T) {
 		t.Fatalf("unexpected Suwayomi targets: %+v", suwTargetsPayload.Targets)
 	}
 
-	// 8. Admin progress pushback (PushProgress=true) pushes to upstream MA; restricted sub-account does NOT!
-	subProgRec := doBasicAuthReq(srv, "subreader", "SubReaderPass123!", subUser.ID,
-		http.MethodPatch, "/api/v1/books/"+sharedBook.PublicID()+"/read-progress", map[string]any{"page": 1, "completed": false})
-	if subProgRec.Code != http.StatusNoContent {
-		t.Fatalf("subreader PATCH read-progress status=%d body=%s", subProgRec.Code, subProgRec.Body.String())
-	}
-	time.Sleep(100 * time.Millisecond)
-	if pushes := mockMA.ProgressPushes(); len(pushes) != 0 {
-		t.Fatalf("non-admin subreader must NOT push reading progress upstream, got %+v", pushes)
-	}
-
-	admProgRec := doBasicAuthReq(srv, "admin", "ContractAdminPass123!", database.PrimaryAdminUserID,
-		http.MethodPatch, "/api/v1/books/"+sharedBook.PublicID()+"/read-progress", map[string]any{"page": 2, "completed": true})
-	if admProgRec.Code != http.StatusNoContent {
-		t.Fatalf("admin PATCH read-progress status=%d body=%s", admProgRec.Code, admProgRec.Body.String())
-	}
-	pushDeadline := time.Now().Add(3 * time.Second)
-	for len(mockMA.ProgressPushes()) == 0 && time.Now().Before(pushDeadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	pushes := mockMA.ProgressPushes()
-	if len(pushes) == 0 || pushes[len(pushes)-1].BookID != "up-bk-shared-1" || !pushes[len(pushes)-1].Completed {
-		t.Fatalf("expected admin progress push to up-bk-shared-1 completed=true, got %+v", pushes)
-	}
-
-	// 9. Lifecycle hygiene: Start + Close exits in < 1s with zero goroutine leak.
+	// 8. Lifecycle hygiene: Start + Close exits in < 1s with zero goroutine leak.
 	thumbSvc.Close()
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	defer bgCancel()
@@ -885,10 +914,9 @@ func TestAdminRemoteAccountP2URLValidationAndSubpathPinning(t *testing.T) {
 	}
 }
 
-// TestArchiveErrorForBookModelSuppressesVirtualEPUBDownloadURL verifies P2-1:
-// 422 EPUB archive errors never emit fileDownloadUrl for virtual remote books,
-// while physical EPUB books continue emitting their public /file download URL.
-func TestArchiveErrorForBookModelSuppressesVirtualEPUBDownloadURL(t *testing.T) {
+// TestArchiveErrorForBookModelEmitsPublicEPUBDownloadURL verifies 422 EPUB archive errors
+// emit public /file download URLs for both virtual (R3-7 restored) and physical EPUB books.
+func TestArchiveErrorForBookModelEmitsPublicEPUBDownloadURL(t *testing.T) {
 	srv, store, _ := newRemoteMountTestServer(t, true)
 	ctx := t.Context()
 
@@ -918,23 +946,16 @@ func TestArchiveErrorForBookModelSuppressesVirtualEPUBDownloadURL(t *testing.T) 
 	physBook := database.Book{ID: "bk-phys-e", ShortID: "000000000BPE1", LibraryID: locLib.ID, Name: "Reflow.epub"}
 
 	for _, epubErr := range []error{archive.ErrEPUBReflowUnsupported, archive.ErrEPUBDRMUnsupported, archive.ErrInvalidEPUB} {
-		recVirt := httptest.NewRecorder()
-		srv.archiveErrorForBookModel(ctx, recVirt, virtBook, epubErr)
-		if recVirt.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("virtual EPUB error %v status=%d, want 422", epubErr, recVirt.Code)
-		}
-		if _, hasURL := decodeJSONMap(t, recVirt)["fileDownloadUrl"]; hasURL {
-			t.Fatalf("virtual EPUB error %v must omit fileDownloadUrl: %s", epubErr, recVirt.Body.String())
-		}
-
-		recPhys := httptest.NewRecorder()
-		srv.archiveErrorForBookModel(ctx, recPhys, physBook, epubErr)
-		if recPhys.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("physical EPUB error %v status=%d, want 422", epubErr, recPhys.Code)
-		}
-		wantURL := fmt.Sprintf("/api/v1/books/%s/file", physBook.ShortID)
-		if got := decodeJSONMap(t, recPhys)["fileDownloadUrl"]; got != wantURL {
-			t.Fatalf("physical EPUB error %v fileDownloadUrl=%q, want %q", epubErr, got, wantURL)
+		for _, bk := range []database.Book{virtBook, physBook} {
+			rec := httptest.NewRecorder()
+			srv.archiveErrorForBookModel(ctx, rec, bk, epubErr)
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("EPUB error %v (%s) status=%d, want 422", epubErr, bk.ID, rec.Code)
+			}
+			wantURL := fmt.Sprintf("/api/v1/books/%s/file", bk.ShortID)
+			if got := decodeJSONMap(t, rec)["fileDownloadUrl"]; got != wantURL {
+				t.Fatalf("EPUB error %v (%s) fileDownloadUrl=%q, want %q", epubErr, bk.ID, got, wantURL)
+			}
 		}
 	}
 }
@@ -971,6 +992,9 @@ func TestDualRealServersNSFWConsistencyZeroUpstreamPageProgressAndMutualUnionCyc
 		t.Cleanup(func() { _ = store.Close() })
 		if _, err := store.ClaimAdmin(ctx, "admin", "AdminPass123!"); err != nil {
 			t.Fatalf("claim %s admin: %v", name, err)
+		}
+		if err := store.SetSetting(ctx, database.AllowDownstreamMountKey, "true"); err != nil {
+			t.Fatalf("enable allow_downstream_mount on %s: %v", name, err)
 		}
 		adminKey, _, err := store.CreateAPIKey(ctx, name+"-key")
 		if err != nil {
@@ -1057,13 +1081,13 @@ ON CONFLICT(series_id) DO UPDATE SET title=excluded.title,is_nsfw=1`, bSeriesID,
 		t.Fatal(err)
 	}
 
-	// Node A mounts Node B via remote_ma (push_progress=false initially) and enables show_nsfw=1 for admin A.
+	// Node A mounts Node B via remote_ma and enables show_nsfw=1 for admin A.
 	if _, err := nodeA.store.DB().ExecContext(ctx, `UPDATE users SET allow_nsfw=1, show_nsfw=1 WHERE id='admin'`); err != nil {
 		t.Fatal(err)
 	}
 	acctAtoB, err := nodeA.store.UpsertRemoteAccount(ctx, database.RemoteAccount{
 		Name: "MountB", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: nodeB.ts.URL,
-		AuthMode: database.RemoteAuthModeAPIKey, Secret: nodeB.adminKey, PushProgress: false,
+		AuthMode: database.RemoteAuthModeAPIKey, Secret: nodeB.adminKey,
 	}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -1125,15 +1149,10 @@ ON CONFLICT(series_id) DO UPDATE SET title=excluded.title,is_nsfw=1`, bSeriesID,
 		t.Fatalf("nodeA /pages/99 = %d body=%s, want 404", p99Rec.Code, p99Rec.Body.String())
 	}
 
-	// 1f. Progress pushback to Node B (with X-MA-Mount-Chain on NSFW book while nodeB show_nsfw=0) returns 204!
-	patchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/books/"+bBookModel.PublicID()+"/read-progress", strings.NewReader(`{"page":1,"completed":true}`))
-	patchReq.Header.Set("Content-Type", "application/json")
-	patchReq.Header.Set("X-API-Key", nodeB.adminKey)
-	patchReq.Header.Set(HeaderMAMountChain, "downstream-node-a")
-	patchRec := httptest.NewRecorder()
-	nodeB.srv.Handler().ServeHTTP(patchRec, patchReq)
-	if patchRec.Code != http.StatusNoContent {
-		t.Fatalf("nodeB mount-chained NSFW progress pushback = %d body=%s, want 204", patchRec.Code, patchRec.Body.String())
+	// 1f. Mount-chained GET /file on NSFW book while nodeB show_nsfw=0 returns 200 OK!
+	fileRec := doMountAPIReq(nodeA.srv, http.MethodGet, "/api/v1/books/"+aBookShort+"/file", nodeA.adminKey, nil)
+	if fileRec.Code != http.StatusOK || fileRec.Body.Len() == 0 {
+		t.Fatalf("nodeA NSFW /file proxy = %d len=%d, want 200 non-empty", fileRec.Code, fileRec.Body.Len())
 	}
 
 	// 1g. Non-AllowNSFW user on Node B (even with can_mount=1 & X-MA-Mount-Chain) MUST still get 404 on NSFW cover/page!
@@ -1163,7 +1182,7 @@ ON CONFLICT(series_id) DO UPDATE SET title=excluded.title,is_nsfw=1`, bSeriesID,
 		t.Fatalf("non-AllowNSFW user got %d on NSFW page with X-MA-Mount-Chain, want 404", safePageRec.Code)
 	}
 
-	// 2. Real mutual A(Union -> B) <-> B(Union -> A) cycle detection: zero deadlock, HTTP 400 REMOTE_MOUNT_CYCLE_DETECTED!
+	// 2. Real mutual A(remote_ma -> B) <-> B(remote_ma -> A) cycle detection: zero deadlock, HTTP 400 REMOTE_MOUNT_CYCLE_DETECTED!
 	acctBtoA, err := nodeB.store.UpsertRemoteAccount(ctx, database.RemoteAccount{
 		Name: "MountA", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: nodeA.ts.URL,
 		AuthMode: database.RemoteAuthModeAPIKey, Secret: nodeA.adminKey,
@@ -1171,84 +1190,54 @@ ON CONFLICT(series_id) DO UPDATE SET title=excluded.title,is_nsfw=1`, bSeriesID,
 	if err != nil {
 		t.Fatal(err)
 	}
-	libAMember := database.Library{
+	libACyc := database.Library{
 		ID: "lib_a_cyc_mem", Name: "ACycMem", ProviderType: database.ProviderRemoteMA,
-		RemoteAccountID: acctAtoB.ID, RemoteTargetID: "union_b",
-		RootCID: "remotema:" + acctAtoB.ID + ":union_b", Enabled: true,
+		RemoteAccountID: acctAtoB.ID, RemoteTargetID: "target_b",
+		RootCID: "remotema:" + acctAtoB.ID + ":target_b", Enabled: true,
 	}
-	libBMember := database.Library{
+	libBCyc := database.Library{
 		ID: "lib_b_cyc_mem", Name: "BCycMem", ProviderType: database.ProviderRemoteMA,
-		RemoteAccountID: acctBtoA.ID, RemoteTargetID: "union_a",
-		RootCID: "remotema:" + acctBtoA.ID + ":union_a", Enabled: true,
+		RemoteAccountID: acctBtoA.ID, RemoteTargetID: "target_a",
+		RootCID: "remotema:" + acctBtoA.ID + ":target_a", Enabled: true,
 	}
-	if err := nodeA.store.UpsertLibrary(ctx, libAMember); err != nil {
+	if err := nodeA.store.UpsertLibrary(ctx, libACyc); err != nil {
 		t.Fatal(err)
 	}
-	if err := nodeB.store.UpsertLibrary(ctx, libBMember); err != nil {
-		t.Fatal(err)
-	}
-	unionA, _, err := nodeA.store.CreateUnionLibrary(ctx, "UnionA", true, []string{libAMember.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	unionB, _, err := nodeB.store.CreateUnionLibrary(ctx, "UnionB", true, []string{libBMember.ID})
-	if err != nil {
+	if err := nodeB.store.UpsertLibrary(ctx, libBCyc); err != nil {
 		t.Fatal(err)
 	}
 
-	// Seed mutual virtual books inside each member library and refresh both unions so:
-	// UnionA book (pubID = 0BKCYCA000001) -> remote_ma points to UnionB book (0BKCYCB000001) -> remote_ma points back to UnionA book (0BKCYCA000001)!
+	// Seed mutual virtual books pointing to each other across nodes A and B.
 	for _, seed := range []struct {
 		st        *database.Store
-		memLibID  string
+		libID     string
 		seriesID  string
 		seriesSID string
 		bookID    string
 		bookSID   string
 		targetBK  string
 	}{
-		{nodeA.store, libAMember.ID, "s_cyc_a", "0SRCYCA000001", "b_cyc_a", "0BKMEMA000001", "0BKCYCB000001"},
-		{nodeB.store, libBMember.ID, "s_cyc_b", "0SRCYCB000001", "b_cyc_b", "0BKMEMB000001", "0BKCYCA000001"},
+		{nodeA.store, libACyc.ID, "s_cyc_a", "0SRCYCA000001", "b_cyc_a", "0BKCYCA000001", "0BKCYCB000001"},
+		{nodeB.store, libBCyc.ID, "s_cyc_b", "0SRCYCB000001", "b_cyc_b", "0BKCYCB000001", "0BKCYCA000001"},
 	} {
 		if _, err := seed.st.DB().ExecContext(ctx, `
 INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
 VALUES(?,?,?,?,?,?,1,?,?,'cyc')`,
-			seed.seriesID, seed.seriesSID, seed.memLibID, "rma:series:cyc", "CycleSeries", "Mem/CycleSeries", now, now); err != nil {
+			seed.seriesID, seed.seriesSID, seed.libID, "rma:series:cyc", "CycleSeries", "Mem/CycleSeries", now, now); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := seed.st.DB().ExecContext(ctx, `
 INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
 VALUES(?,?,?,?,?,?,?,100,?,'sha',1,?,?,'cyc')`,
-			seed.bookID, seed.bookSID, seed.seriesID, seed.memLibID,
+			seed.bookID, seed.bookSID, seed.seriesID, seed.libID,
 			remotemount.PrefixRMABook+seed.targetBK, "rma:series:cyc", "01.cbz", seed.targetBK, now, now); err != nil {
 			t.Fatal(err)
 		}
-		// Pre-seed page_count=1 so ReadPage goes straight into /pages/1 proxy chain!
 		if _, err := seed.st.DB().ExecContext(ctx, `
 INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at)
 VALUES(?,'v1',1,'[]',?,?)`, seed.bookID, now, now); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if _, err := nodeA.store.RefreshUnionLibrary(ctx, unionA.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := nodeB.store.RefreshUnionLibrary(ctx, unionB.ID); err != nil {
-		t.Fatal(err)
-	}
-	// Pin union book short_ids to match the cross-node targets cleanly.
-	var unionABookID, unionBBookID string
-	if err := nodeA.store.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE library_id=?`, unionA.ID).Scan(&unionABookID); err != nil {
-		t.Fatal(err)
-	}
-	if err := nodeB.store.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE library_id=?`, unionB.ID).Scan(&unionBBookID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := nodeA.store.DB().ExecContext(ctx, `UPDATE books SET short_id='0BKCYCA000001' WHERE id=?`, unionABookID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := nodeB.store.DB().ExecContext(ctx, `UPDATE books SET short_id='0BKCYCB000001' WHERE id=?`, unionBBookID); err != nil {
-		t.Fatal(err)
 	}
 
 	// Read page 1 from Node A over real HTTP with a tight 5s timeout -> MUST return 400 REMOTE_MOUNT_CYCLE_DETECTED!
@@ -1306,6 +1295,9 @@ func TestDualRealServersRealTimeSSESyncOnScannerAndUnionRefresh(t *testing.T) {
 		t.Cleanup(func() { _ = store.Close() })
 		if _, err := store.ClaimAdmin(ctx, "admin", "AdminPass123!"); err != nil {
 			t.Fatalf("claim %s admin: %v", name, err)
+		}
+		if err := store.SetSetting(ctx, database.AllowDownstreamMountKey, "true"); err != nil {
+			t.Fatalf("enable allow_downstream_mount on %s: %v", name, err)
 		}
 		adminKey, _, err := store.CreateAPIKey(ctx, name+"-key")
 		if err != nil {

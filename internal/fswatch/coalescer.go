@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/localfs"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 const (
@@ -432,7 +432,7 @@ func (c *EventCoalescer) Close() {
 }
 
 func (c *EventCoalescer) windowsForProvider(providerType string) (quiet, maxWin time.Duration) {
-	if strings.EqualFold(strings.TrimSpace(providerType), database.Provider115) {
+	if providercap.Spec(providerType).UsesExtendedCoalesceWindow {
 		return c.oneOneFiveQuietWindow, c.oneOneFiveMaxWindow
 	}
 	return c.quietWindow, c.maxWindow

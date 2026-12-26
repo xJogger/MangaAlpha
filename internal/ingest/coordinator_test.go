@@ -2256,7 +2256,8 @@ func TestCoordinator_CryptEnabledFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Seed an existing book in the encrypted local library.
+	// Verify CommitScopedRefresh itself fails closed on crypt-enabled libraries,
+	// and seed an existing book in the encrypted local library directly.
 	t0 := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	if _, err := store.CommitScopedRefresh(ctx, database.ScopedRefreshRequest{
 		LibraryID: "lib-local-crypt",
@@ -2265,17 +2266,22 @@ func TestCoordinator_CryptEnabledFailClosed(t *testing.T) {
 			DirName:      "DecryptedSeries",
 			RelativePath: filepath.Base(rootDir) + "/DecryptedSeries",
 			ModifiedAt:   t0,
-			Files: []database.ScopedRefreshFile{{
-				FileID:         "enc_dir_a1b2c3/enc_file_x9y8z7",
-				Name:           "Vol01.cbz",
-				Size:           2048,
-				RawSize:        2100,
-				FileCreatedAt:  t0,
-				FileModifiedAt: t0,
-			}},
 		}},
-	}); err != nil {
-		t.Fatalf("seed book: %v", err)
+	}); !errors.Is(err, database.ErrScopedRefreshUnsupportedProvider) {
+		t.Fatalf("CommitScopedRefresh on crypt library err = %v, want ErrScopedRefreshUnsupportedProvider", err)
+	}
+	nowStr := t0.Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id)
+VALUES('ser_crypt_1','SCRYPT0000001','lib-local-crypt','enc_dir_a1b2c3','DecryptedSeries',?,0,1,?,?,'s1')`,
+		filepath.Base(rootDir)+"/DecryptedSeries", nowStr, nowStr); err != nil {
+		t.Fatalf("seed crypt series: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,raw_size,pick_code,sha1,number_sort,file_created_at,file_modified_at,created_at,updated_at,seen_scan_id)
+VALUES('bk_crypt_1','BCRYPT0000001','ser_crypt_1','lib-local-crypt','enc_dir_a1b2c3/enc_file_x9y8z7','enc_dir_a1b2c3','Vol01.cbz',2048,2100,'','',1,?,?,?,?,'s1')`,
+		nowStr, nowStr, nowStr, nowStr); err != nil {
+		t.Fatalf("seed crypt book: %v", err)
 	}
 
 	// Also seed an encrypted 115 library to cover CID notify rejection.

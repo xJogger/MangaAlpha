@@ -94,9 +94,7 @@ func TestRemoteMountGuard_OpenBookRejectsVirtualProviders(t *testing.T) {
 		}
 	}
 
-	// Mixed union library [remote_ma (#1), local (#2)]:
-	// - virtual-only book returns ErrVirtualRemoteBook under WithPhysicalArchiveOnly and ComicInfoSkippedUnsupported
-	// - book with physical replica skips remote_ma layer under WithPhysicalArchiveOnly and resolves local replica
+	// Virtual remote mount libraries are strictly forbidden from joining Union libraries.
 	localRoot := t.TempDir()
 	if err := store.UpsertLibrary(ctx, database.Library{
 		ID: "lib_loc_mix", Name: "LocalMix", ProviderType: database.ProviderLocal,
@@ -104,42 +102,34 @@ func TestRemoteMountGuard_OpenBookRejectsVirtualProviders(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, stmt := range []string{
-		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id) VALUES
-		 ('ser_rma_mix','SERRMAMIX0001','lib_rma','cmix','MixS','RMA/MixS',0,2,'` + now + `','` + now + `','s1'),
-		 ('ser_loc_mix','SERLOCMIX0001','lib_loc_mix','cmix','MixS','LocalMix/MixS',0,1,'` + now + `','` + now + `','s1')`,
-		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id) VALUES
-		 ('bk_rma_only','BKRMAONLY0001','ser_rma_mix','lib_rma','rma:only','cmix','OnlyVirtual.epub',0,'','',1,'` + now + `','` + now + `','s1'),
-		 ('bk_rma_both','BKRMABOTH0001','ser_rma_mix','lib_rma','rma:both','cmix','Both.cbz',0,'','',2,'` + now + `','` + now + `','s1'),
-		 ('bk_loc_both','BKLOCBOTH0001','ser_loc_mix','lib_loc_mix','/MixS/Both.cbz','cmix','Both.cbz',1024,'','',2,'` + now + `','` + now + `','s1')`,
-	} {
-		if _, err := store.DB().ExecContext(ctx, stmt); err != nil {
-			t.Fatal(err)
-		}
+	if _, _, err := store.CreateUnionLibrary(ctx, "RejectedVirtualUnion", true, []string{"lib_rma", "lib_loc_mix"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary(remote_ma+local) = %v, want ErrUnionVirtualMember", err)
 	}
-	uLib, _, err := store.CreateUnionLibrary(ctx, "MixedArchiveUnion", true, []string{"lib_rma", "lib_loc_mix"})
-	if err != nil {
-		t.Fatalf("CreateUnionLibrary: %v", err)
+	if _, _, err := store.CreateUnionLibrary(ctx, "RejectedSuwUnion", true, []string{"lib_suw"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary(suwayomi) = %v, want ErrUnionVirtualMember", err)
 	}
-	uBooks, _, err := store.BooksPage(ctx, database.BookQuery{LibraryIDs: []string{uLib.ID}, Unpaged: true})
+
+	// Unknown storage provider must fail closed with ErrUnsupportedProvider (zero default-to-115 fallback).
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO libraries(id,short_id,name,provider_type,root_cid,root_path,enabled,created_at,updated_at)
+VALUES('lib_unknown','LIBUNK0000001','UnknownProv','future_s3','s3:/bucket','',1,?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id)
+VALUES('ser_unk','SERUNK0000001','lib_unknown','c1','UnkS','UnknownProv/UnkS',0,1,?,?,'s1')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('bk_unk','BKUNK00000001','ser_unk','lib_unknown','f1','c1','Vol01.cbz',1024,'','',1,?,?,'s1')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	unkBook, err := store.BookByID(ctx, "bk_unk")
 	if err != nil {
 		t.Fatal(err)
 	}
-	byName := make(map[string]database.Book, len(uBooks))
-	for _, b := range uBooks {
-		byName[b.Name] = b
-	}
-	onlyVirt := byName["OnlyVirtual.epub"]
-	if _, _, err := svc.resolveCandidates(WithPhysicalArchiveOnly(ctx), onlyVirt); !errors.Is(err, ErrVirtualRemoteBook) {
-		t.Fatalf("resolveCandidates(physicalOnly, virtual-only union book) = %v, want ErrVirtualRemoteBook", err)
-	}
-	if status, parsed, err := svc.ExtractBookComicInfoWithOptions(ctx, onlyVirt, true); err != nil || parsed || status != ComicInfoSkippedUnsupported {
-		t.Fatalf("ExtractBookComicInfoWithOptions(virtual-only union epub) = (%q,%v,%v), want (%q,false,nil)",
-			status, parsed, err, ComicInfoSkippedUnsupported)
-	}
-	bothBook := byName["Both.cbz"]
-	cands, isUnion, err := svc.resolveCandidates(WithPhysicalArchiveOnly(ctx), bothBook)
-	if err != nil || !isUnion || len(cands) != 1 || cands[0].LibraryID != "lib_loc_mix" {
-		t.Fatalf("resolveCandidates(physicalOnly, mixed union book) = (cands=%+v, isUnion=%v, err=%v), want [lib_loc_mix]", cands, isUnion, err)
+	if _, _, err := openBookReaderAtWithSize(ctx, unkBook, store, nil, nil, nil, cacheMgr, logger, 64<<10); !errors.Is(err, ErrUnsupportedProvider) {
+		t.Fatalf("openBookReaderAtWithSize(unknown provider) = %v, want ErrUnsupportedProvider", err)
 	}
 }

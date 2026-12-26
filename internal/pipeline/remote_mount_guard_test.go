@@ -47,7 +47,6 @@ func TestSweepCoverApplicability_RemoteMountGuard(t *testing.T) {
 		true, true,
 		database.UnionLayerProviderSummary{ProviderType: database.ProviderLocal, Enabled: false},
 		database.UnionLayerProviderSummary{ProviderType: database.ProviderGDrive, Enabled: false},
-		database.UnionLayerProviderSummary{ProviderType: database.ProviderRemoteMA, Enabled: true},
 	)
 	if incLocal || incRemote {
 		t.Fatalf("disabled physical layers must yield (false,false), got (%v,%v)", incLocal, incRemote)

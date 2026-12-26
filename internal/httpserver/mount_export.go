@@ -1,6 +1,6 @@
-// Upstream MangaAlpha mount export protocol: UserScope+can_mount, mount-chain anti-loop,
-// and summary-only zip_indexes reads without overflow index_json scans.
-// INVARIANT(§2.8, §5.1, §5.15)
+// Upstream MangaAlpha mount export protocol: allow_downstream_mount gate,
+// UserScope+can_mount, mount-chain anti-loop, and summary-only zip_indexes reads.
+// INVARIANT(§1.3, §2.8, §3.4, §5.1, §5.15)
 
 package httpserver
 
@@ -191,7 +191,11 @@ func (s *Server) shouldAllowMountNSFWForRequest(ctx context.Context, r *http.Req
 			isDataPlane = true
 		case len(parts) == 3 && (parts[2] == "pages" || parts[2] == "manifest") && method == http.MethodGet:
 			isDataPlane = true
-		case len(parts) == 3 && parts[2] == "read-progress" && (method == http.MethodGet || method == http.MethodPatch):
+		case len(parts) == 3 && parts[2] == "file" && (method == http.MethodGet || method == http.MethodHead):
+			isDataPlane = true
+		case len(parts) == 3 && parts[2] == "unlock" && method == http.MethodPost:
+			isDataPlane = true
+		case len(parts) == 3 && parts[2] == "read-progress" && method == http.MethodGet:
 			isDataPlane = true
 		case len(parts) == 4 && parts[2] == "pages" && (method == http.MethodGet || method == http.MethodHead):
 			isDataPlane = true
@@ -292,6 +296,15 @@ func (s *Server) prepareMountExportRequest(w http.ResponseWriter, r *http.Reques
 	if _, ok := s.validateRequestMountChain(w, r, localID); !ok {
 		return "", database.UserScope{}, false
 	}
+	allowed, err := s.store.AllowDownstreamMount(r.Context())
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return "", database.UserScope{}, false
+	}
+	if !allowed {
+		writeError(w, http.StatusForbidden, "REMOTE_MOUNT_DISABLED", "该服务器未开启允许下级挂载，请在后台管理中启用后重试。")
+		return "", database.UserScope{}, false
+	}
 	return localID, scope, true
 }
 
@@ -315,11 +328,12 @@ func (s *Server) resolveMountTargetLibrary(
 		s.writeDBError(w, r, err)
 		return database.Library{}, false
 	}
-	if !lib.Enabled || lib.UnionParentID != "" || !scope.AllowsLibrary(lib.ID) {
+	if !lib.Enabled || lib.UnionParentID != "" || !scope.AllowsLibraryWithProvider(lib.ID, lib.ProviderType) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
 		return database.Library{}, false
 	}
-	if lib.IsRemoteMount() {
+	caps := lib.Caps()
+	if !caps.AllowedInDownstreamMountExport && !caps.IsUnion {
 		writeError(w, http.StatusForbidden, "MOUNT_FORBIDDEN", "Virtual remote mount libraries cannot be exported as mount targets.")
 		return database.Library{}, false
 	}
@@ -349,10 +363,11 @@ func (s *Server) mountExportLibraries(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]mountLibraryDTO, 0, len(libs))
 	for _, lib := range libs {
-		if !lib.Enabled || lib.UnionParentID != "" || lib.IsRemoteMount() {
+		caps := lib.Caps()
+		if !lib.Enabled || lib.UnionParentID != "" || (!caps.AllowedInDownstreamMountExport && !caps.IsUnion) {
 			continue
 		}
-		if !scope.AllowsLibrary(lib.ID) || !scope.CanMountLibrary(lib.ID) {
+		if !scope.AllowsLibraryWithProvider(lib.ID, lib.ProviderType) || !scope.CanMountLibrary(lib.ID) {
 			continue
 		}
 		out = append(out, mountLibraryDTO{

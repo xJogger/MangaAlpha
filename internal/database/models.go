@@ -4,16 +4,18 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 const (
-	Provider115      = "115"
-	ProviderLocal    = "local"
-	ProviderWebDAV   = "webdav"
-	ProviderGDrive   = "gdrive"
-	ProviderRemoteMA = "remote_ma"
-	ProviderSuwayomi = "suwayomi"
-	ProviderUnion    = "union"
+	Provider115      = string(providercap.Provider115)
+	ProviderLocal    = string(providercap.ProviderLocal)
+	ProviderWebDAV   = string(providercap.ProviderWebDAV)
+	ProviderGDrive   = string(providercap.ProviderGDrive)
+	ProviderRemoteMA = string(providercap.ProviderRemoteMA)
+	ProviderSuwayomi = string(providercap.ProviderSuwayomi)
+	ProviderUnion    = string(providercap.ProviderUnion)
 
 	GDriveAuthModeOAuth     = "oauth"
 	GDriveAuthModeTokenJSON = "token_json"
@@ -200,7 +202,6 @@ type RemoteAccount struct {
 	RemoteInstanceID string  `json:"remoteInstanceId,omitempty"`
 	InsecureTLS      bool    `json:"insecureTls"`
 	RatePerSecond    float64 `json:"ratePerSecond"`
-	PushProgress     bool    `json:"pushProgress"`
 	CreatedAt        string  `json:"createdAt"`
 	UpdatedAt        string  `json:"updatedAt"`
 }
@@ -326,42 +327,60 @@ func (l Library) PublicID() string {
 	return l.ID
 }
 
-// IsPhysicalArchiveProvider reports whether provider backs byte-level physical archive files.
-func IsPhysicalArchiveProvider(provider string) bool {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case Provider115, ProviderLocal, ProviderWebDAV, ProviderGDrive:
-		return true
-	default:
-		return false
-	}
+// NormalizeProviderString normalizes a raw provider string via providercap.NormalizeProvider.
+// Legacy empty "" and "115" normalize to Provider115; unrecognized strings fail closed to "".
+func NormalizeProviderString(raw string) string {
+	kind, _ := providercap.NormalizeProvider(raw)
+	return string(kind)
 }
 
-// IsRemoteMountProvider reports whether provider is a virtual remote mount source
-// without underlying physical archive files.
-func IsRemoteMountProvider(provider string) bool {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case ProviderRemoteMA, ProviderSuwayomi:
-		return true
-	default:
+// normalizeScannedProvider canonicalizes known provider strings (including legacy "" -> "115")
+// while preserving unrecognized raw strings intact so subsequent Caps()/EffectiveProvider()
+// calls remain idempotently fail-closed instead of misinterpreting "" as legacy Provider115.
+func normalizeScannedProvider(raw string) string {
+	if kind, ok := providercap.NormalizeProvider(raw); ok {
+		return string(kind)
+	}
+	return strings.TrimSpace(raw)
+}
+
+// IsPhysicalArchiveProvider reports whether a non-empty provider identifier backs
+// byte-level physical archive files (115, local, webdav, gdrive).
+func IsPhysicalArchiveProvider(provider string) bool {
+	if strings.TrimSpace(provider) == "" {
 		return false
 	}
+	return providercap.Spec(provider).HasPhysicalArchiveBytes
+}
+
+// IsRemoteMountProvider reports whether a non-empty provider identifier is a virtual
+// remote mount source (remote_ma, suwayomi) without underlying physical archive files.
+func IsRemoteMountProvider(provider string) bool {
+	if strings.TrimSpace(provider) == "" {
+		return false
+	}
+	return providercap.Spec(provider).IsVirtualRemoteMount
 }
 
 func (l Library) EffectiveProvider() string {
-	switch strings.ToLower(strings.TrimSpace(l.ProviderType)) {
-	case ProviderLocal, ProviderWebDAV, ProviderGDrive, ProviderRemoteMA, ProviderSuwayomi, ProviderUnion:
-		return strings.ToLower(strings.TrimSpace(l.ProviderType))
-	default:
-		return Provider115
-	}
+	return NormalizeProviderString(l.ProviderType)
+}
+
+// Caps returns the fail-closed capability matrix for this library (respecting CryptEnabled).
+func (l Library) Caps() providercap.Capabilities {
+	return providercap.EffectiveCaps(l.ProviderType, l.CryptEnabled)
 }
 
 func (l Library) IsPhysicalArchive() bool {
-	return IsPhysicalArchiveProvider(l.EffectiveProvider())
+	return l.Caps().HasPhysicalArchiveBytes
 }
 
 func (l Library) IsRemoteMount() bool {
-	return IsRemoteMountProvider(l.EffectiveProvider())
+	return l.Caps().IsVirtualRemoteMount
+}
+
+func (l Library) IsUnion() bool {
+	return l.Caps().IsUnion
 }
 
 type Series struct {

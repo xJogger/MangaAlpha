@@ -89,28 +89,9 @@ func (m *Manager) batchLibrary(ctx context.Context, id string) (database.Library
 	return library, nil
 }
 
-func isLibraryVirtualRemoteOnly(ctx context.Context, store *database.Store, lib database.Library) (bool, error) {
-	if lib.IsRemoteMount() {
-		return true, nil
-	}
-	if lib.EffectiveProvider() != database.ProviderUnion || store == nil {
-		return false, nil
-	}
-	layers, err := store.UnionLibraryLayerProviders(ctx, lib.ID)
-	if err != nil {
-		return false, err
-	}
-	hasEnabledLayer := false
-	for _, layer := range layers {
-		if !layer.Enabled {
-			continue
-		}
-		hasEnabledLayer = true
-		if database.IsPhysicalArchiveProvider(layer.ProviderType) {
-			return false, nil
-		}
-	}
-	return hasEnabledLayer, nil
+func isLibraryVirtualRemoteOnly(_ context.Context, _ *database.Store, lib database.Library) (bool, error) {
+	caps := lib.Caps()
+	return caps.IsVirtualRemoteMount || (!caps.HasPhysicalArchiveBytes && !caps.IsUnion), nil
 }
 
 func isVirtualRemoteBook(ctx context.Context, store *database.Store, book database.Book) (bool, error) {
@@ -121,44 +102,8 @@ func isVirtualRemoteBook(ctx context.Context, store *database.Store, book databa
 	if err != nil {
 		return false, err
 	}
-	if lib.IsRemoteMount() {
-		return true, nil
-	}
-	if lib.EffectiveProvider() != database.ProviderUnion {
-		return false, nil
-	}
-	layers, err := store.UnionLibraryLayerProviders(ctx, lib.ID)
-	if err != nil {
-		return false, err
-	}
-	hasEnabledPhysical := false
-	hasEnabledRemote := false
-	for _, layer := range layers {
-		if !layer.Enabled {
-			continue
-		}
-		if database.IsPhysicalArchiveProvider(layer.ProviderType) {
-			hasEnabledPhysical = true
-		} else if database.IsRemoteMountProvider(layer.ProviderType) {
-			hasEnabledRemote = true
-		}
-	}
-	if !hasEnabledRemote {
-		return false, nil
-	}
-	if !hasEnabledPhysical {
-		return true, nil
-	}
-	byBook, err := store.UnionBookSourcesByIDs(ctx, []string{book.ID})
-	if err != nil {
-		return false, err
-	}
-	for _, src := range byBook[book.ID] {
-		if database.IsPhysicalArchiveProvider(src.ProviderType) {
-			return false, nil
-		}
-	}
-	return true, nil
+	caps := lib.Caps()
+	return caps.IsVirtualRemoteMount || (!caps.HasPhysicalArchiveBytes && !caps.IsUnion), nil
 }
 
 func (m *Manager) isVirtualRemoteBook(ctx context.Context, book database.Book) (bool, error) {

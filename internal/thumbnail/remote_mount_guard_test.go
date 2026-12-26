@@ -91,17 +91,9 @@ func TestRemoteMountSkipsBatchCoverExtraction(t *testing.T) {
 		}
 	}
 
-	// Mixed union (remote_ma + local): selectMissingUnboundFiltered must skip the remote_ma-only series and keep only the local series.
-	unionLib, _, err := store.CreateUnionLibrary(ctx, "MixUnion", true, []string{"lib_rma", "lib_loc"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	list, err := mgr.selectMissingUnboundFiltered(ctx, unionLib.ID, MissingUnboundOptions{IncludeLocal: true, IncludeRemote: true, RemoteAll: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(list) != 1 || list[0].Name != "LocSeries" {
-		t.Fatalf("union selectMissingUnboundFiltered = %+v, want only LocSeries", list)
+	// Virtual libraries cannot be combined into a Union library.
+	if _, _, err := store.CreateUnionLibrary(ctx, "MixUnion", true, []string{"lib_rma", "lib_loc"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary(remote_ma+local) = %v, want ErrUnionVirtualMember", err)
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("unexpected ensure calls = %d", calls.Load())
@@ -121,6 +113,14 @@ func (p *trapVirtualMediaProvider) ListVirtualPages(context.Context, database.Li
 func (p *trapVirtualMediaProvider) ReadVirtualPage(context.Context, database.Library, database.Book, int) (archive.VirtualPageContent, error) {
 	p.readCalls.Add(1)
 	return archive.VirtualPageContent{}, errors.New("unexpected ReadVirtualPage during physical cover batch")
+}
+
+func (p *trapVirtualMediaProvider) UnlockVirtualBook(context.Context, database.Library, database.Book, string) (int, error) {
+	return 0, errors.New("unexpected UnlockVirtualBook during physical cover batch")
+}
+
+func (p *trapVirtualMediaProvider) OpenVirtualBookStream(context.Context, database.Library, database.Book) (archive.VirtualBookStream, error) {
+	return archive.VirtualBookStream{}, errors.New("unexpected OpenVirtualBookStream during physical cover batch")
 }
 
 type stubVirtualCoverFetcher struct {
@@ -221,10 +221,10 @@ func waitBatchRunDone(t *testing.T, ctx context.Context, mgr *BatchManager, runI
 	return BatchRun{}
 }
 
-func TestMixedUnionBatchLimitExcludesVirtualSeriesAndNeverCallsVirtualMedia(t *testing.T) {
+func TestPhysicalUnionBatchExcludesVirtualAndNeverCallsVirtualMedia(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	store, err := database.Open(filepath.Join(dir, "batch-mixed-union.db"))
+	store, err := database.Open(filepath.Join(dir, "batch-phys-union.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,8 +248,6 @@ func TestMixedUnionBatchLimitExcludesVirtualSeriesAndNeverCallsVirtualMedia(t *t
 		}
 	}
 
-	// Give the Suwayomi virtual series a NEWER sort_modified_at so any unfiltered LIMIT 1 query
-	// would wrongly pick it ahead of LocalPhysical and starve the physical quota!
 	older := time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339Nano)
 	newer := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := store.DB().ExecContext(ctx, `
@@ -267,12 +265,11 @@ INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,
 		t.Fatal(err)
 	}
 
-	unionLib, _, err := store.CreateUnionLibrary(ctx, "LocPlusSuw", true, []string{"lib_loc", "lib_suw"})
-	if err != nil {
-		t.Fatal(err)
+	if _, _, err := store.CreateUnionLibrary(ctx, "LocPlusSuw", true, []string{"lib_loc", "lib_suw"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary(local+suw) = %v, want ErrUnionVirtualMember", err)
 	}
-	// Ensure SuwayomiNewer stays strictly newer in sort_modified_at on the materialized union series too.
-	if _, err := store.DB().ExecContext(ctx, `UPDATE series SET sort_modified_at='9999-12-31T00:00:00Z' WHERE library_id=? AND name='SuwayomiNewer'`, unionLib.ID); err != nil {
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "PurePhysUnion", true, []string{"lib_loc"})
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -294,18 +291,9 @@ INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,
 	mgr := NewBatchManager(store, archSvc, thumbSvc, logger)
 	defer mgr.Close()
 
-	// selectedCount, selectSeries(limit=1), and selectMissingUnbound(limit=1) must exclude SuwayomiNewer!
 	if cnt, err := mgr.selectedCount(ctx, unionLib.ID, true, 0); err != nil || cnt != 1 {
 		t.Fatalf("selectedCount(union) = %d err=%v, want 1", cnt, err)
 	}
-	if list, err := mgr.selectSeries(ctx, unionLib.ID, false, 1); err != nil || len(list) != 1 || list[0].Name != "LocalPhysical" {
-		t.Fatalf("selectSeries(union, limit=1) = %+v err=%v, want [LocalPhysical]", list, err)
-	}
-	if list, err := mgr.selectMissingUnbound(ctx, unionLib.ID, false, 1); err != nil || len(list) != 1 || list[0].Name != "LocalPhysical" {
-		t.Fatalf("selectMissingUnbound(union, limit=1) = %+v err=%v, want [LocalPhysical]", list, err)
-	}
-
-	// StartMissingUnbound(limit=1) extracts LocalPhysical cleanly with zero VirtualMediaProvider calls.
 	run1, err := mgr.StartMissingUnbound(ctx, unionLib.ID, false, 1)
 	if err != nil {
 		t.Fatalf("StartMissingUnbound: %v", err)
@@ -313,19 +301,6 @@ INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,
 	done1 := waitBatchRunDone(t, ctx, mgr, run1.ID)
 	if done1.Status != "success" || done1.TotalSeries != 1 || done1.GeneratedCount != 1 {
 		t.Fatalf("StartMissingUnbound result = %+v, want status=success total=1 generated=1", done1)
-	}
-
-	// Clear thumbnails and verify Start(limit=1) also targets ONLY LocalPhysical.
-	if err := thumbSvc.Clear(ctx); err != nil {
-		t.Fatal(err)
-	}
-	run2, err := mgr.Start(ctx, unionLib.ID, false, 1)
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	done2 := waitBatchRunDone(t, ctx, mgr, run2.ID)
-	if done2.Status != "success" || done2.TotalSeries != 1 || done2.GeneratedCount != 1 {
-		t.Fatalf("Start(limit=1) result = %+v, want status=success total=1 generated=1", done2)
 	}
 	if trap.listCalls.Load() != 0 || trap.readCalls.Load() != 0 {
 		t.Fatalf("batch cover extraction called VirtualMediaProvider: list=%d read=%d, want 0/0",
@@ -385,9 +360,8 @@ func TestVirtualCoverFetcherDeferFastBailAndDiskCache(t *testing.T) {
 		}
 	}
 
-	uLib, _, err := store.CreateUnionLibrary(ctx, "HybridCoverUnion", true, []string{"lib_loc", "lib_suw_mix"})
-	if err != nil {
-		t.Fatal(err)
+	if _, _, err := store.CreateUnionLibrary(ctx, "HybridCoverUnion", true, []string{"lib_loc", "lib_suw_mix"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary(local+suw) = %v, want ErrUnionVirtualMember", err)
 	}
 
 	pngBytes := makeCoverPNG(t, 210, 60, 40)
@@ -475,17 +449,7 @@ func TestVirtualCoverFetcherDeferFastBailAndDiskCache(t *testing.T) {
 		t.Fatalf("suwayomi chapter and series should share cached manga cover (expected 1 fetch, got %d)", fetcher.calls.Load()-callsBefore)
 	}
 
-	// 5. Mixed Union([local (no cached thumb), suwayomi]): proxies suwayomi backing series cover cleanly!
-	uSeries, _, err := store.SeriesPage(ctx, database.SeriesQuery{LibraryIDs: []string{uLib.ID}, Unpaged: true})
-	if err != nil || len(uSeries) != 1 {
-		t.Fatalf("SeriesPage(uLib) = %+v err=%v", uSeries, err)
-	}
-	uData, ok, err := thumbSvc.GetForThumbnail(WithThumbnailDefer(ctx, false), uSeries[0].ID)
-	if err != nil || !ok || len(uData.Bytes) == 0 {
-		t.Fatalf("GetForThumbnail(mixed union fallback to suwayomi) = (ok=%v len=%d err=%v)", ok, len(uData.Bytes), err)
-	}
-
-	// 6. Transient upstream error returns (false, nil) without poisoning disk cache.
+	// 5. Transient upstream error returns (false, nil) without poisoning disk cache.
 	if failData, ok, err := thumbSvc.GetForThumbnail(WithThumbnailDefer(ctx, false), "s_suw_fail"); err != nil || ok || len(failData.Bytes) != 0 {
 		t.Fatalf("GetForThumbnail(upstream failure) = (ok=%v len=%d err=%v), want (false, 0, nil)", ok, len(failData.Bytes), err)
 	}

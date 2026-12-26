@@ -13,6 +13,7 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 
 | Code | Layer | HTTP / Scope | Description |
 | --- | --- | --- | --- |
+| `ADMIN_ONLY_LIBRARY_FORBIDDEN` | `httpserver` | 400 | Admin-only remote mount libraries (remote_ma) cannot be assigned to non-admin users. |
 | `ADMIN_REQUIRED` | `app` | diagnostics / internal | Machine-readable API or subsystem error code. |
 | `AGENT_AUTH_CREATE_FAILED` | `httpserver` | 500 | Machine-readable API or subsystem error code. |
 | `ALREADY_CLAIMED` | `httpserver` | 400, 409 | Primary administrator setup has already completed and is permanently closed. |
@@ -226,6 +227,7 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `REJECT_FAILED` | `httpserver` | 409 | Machine-readable API or subsystem error code. |
 | `REMOTE_ACCOUNT_IN_USE` | `httpserver` | 409 | Remote mount account is referenced by one or more libraries and cannot be deleted. |
 | `REMOTE_MOUNT_CYCLE_DETECTED` | `httpserver` | 400 | Remote mount chain detected a cycle or exceeded the maximum 3-hop depth limit. |
+| `REMOTE_MOUNT_DISABLED` | `httpserver` | 403 | Downstream remote mount export is disabled by server setting allow_downstream_mount. |
 | `REMOTE_MOUNT_REGROUP_UNSUPPORTED` | `httpserver` | 400 | One-Shot directory regrouping is not supported for virtual remote mount libraries. |
 | `REMOTE_READ_FAILED` | `httpserver` | 502 | Machine-readable API or subsystem error code. |
 | `REMOTE_SELF_MOUNT_LOOP` | `httpserver` | 400 | Upstream MangaAlpha instance identity matches the local instance; self-mounting is forbidden. |
@@ -280,7 +282,8 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `USER_CONTEXT_MISMATCH` | `httpserver` | 409 | Request X-FK115-User-Id header or query user parameter does not match the authenticated user. |
 | `VALIDATION_ERROR` | `httpserver` | 400 | Machine-readable API or subsystem error code. |
 | `VERSION_MISMATCH` | `httpserver` | 400 | Machine-readable API or subsystem error code. |
-| `VIRTUAL_BOOK_NO_ARCHIVE_FILE` | `archive, httpserver` | 400 | Virtual remote mount books do not have an underlying physical archive file stream for whole-file download. |
+| `VIRTUAL_BOOK_NO_ARCHIVE_FILE` | `archive, httpserver` | 400 | Virtual remote mount books do not have an underlying physical archive file stream for physical-only archive operations. |
+| `VIRTUAL_UNLOCK_UNSUPPORTED` | `httpserver` | 400 | Upstream encrypted-archive password proxy unlock is not supported for this virtual library provider. |
 | `WATCH_UNSUPPORTED_CRYPT` | `httpserver` | 400 | Realtime directory watching is not supported on Rclone Crypt libraries; use scheduled or manual full scan. |
 | `WATCH_UNSUPPORTED_MOUNT` | `httpserver` | 400 | Local directory resides on a network/FUSE mount that does not support reliable local fs watch. |
 | `WATCH_UNSUPPORTED_PROVIDER` | `httpserver` | 400 | Local filesystem watch is only supported on local provider libraries. |

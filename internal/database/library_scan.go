@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/id"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 func sqlTruncateOrNormTS(col string) string {
@@ -303,7 +304,7 @@ WHERE c.cover_kind='imported_file' AND s.library_id=?
 			return err
 		}
 	}
-	if libProvider != ProviderUnion {
+	if !providercap.Spec(libProvider).IsUnion {
 		deleteBookIDs, err := queryStringColumnTx(ctx, tx, `
 SELECT b.id FROM books b WHERE b.library_id=?
  AND NOT EXISTS (SELECT 1 FROM scan_books_staging t WHERE t.run_id=? AND t.library_id=b.library_id AND t.file_id=b.file_id)`,
@@ -325,7 +326,7 @@ DELETE FROM books WHERE library_id=?
 		libraryID, runID); err != nil {
 		return err
 	}
-	if libProvider != ProviderUnion {
+	if !providercap.Spec(libProvider).IsUnion {
 		deleteSeriesIDs, err := queryStringColumnTx(ctx, tx, `
 SELECT s.id FROM series s WHERE s.library_id=?
  AND NOT EXISTS (SELECT 1 FROM scan_series_staging t WHERE t.run_id=? AND t.id=s.id)

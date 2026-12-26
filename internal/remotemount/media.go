@@ -1,12 +1,15 @@
 // On-demand virtual page/cover proxy with range-cache validation and zero cold-phase fetches.
-// INVARIANT(§5.1, §5.15)
 
 package remotemount
 
+// INVARIANT(§3.4, §5.1, §5.15)
+
 import (
+	"archive/zip"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"path"
@@ -504,4 +507,216 @@ func extractVirtualPages(items []cachedVirtualPage) []VirtualPage {
 		out[i] = item.page
 	}
 	return out
+}
+
+// UnlockVirtualBook proxies an encrypted-archive password verification request to an
+// upstream MangaAlpha server under a per-account sliding-window rate limit (default 10/min),
+// refreshing downstream zip_indexes.page_count without ever persisting passwords locally.
+func (m *Manager) UnlockVirtualBook(
+	ctx context.Context,
+	lib database.Library,
+	book database.Book,
+	password string,
+) (int, error) {
+	if m == nil || m.store == nil {
+		return 0, errors.New("remote mount manager is not initialized")
+	}
+	if !lib.Caps().SupportsUpstreamPasswordProxy {
+		return 0, ErrUpstreamUnlockUnsupported
+	}
+	if database.IsEPUBFileName(book.Name) {
+		return 0, ErrUpstreamEPUBUnsupported
+	}
+	if password == "" {
+		return 0, ErrUpstreamPasswordRequired
+	}
+	if strings.TrimSpace(lib.RemoteAccountID) == "" {
+		return 0, ErrAccountNotConfigured
+	}
+	if !strings.HasPrefix(strings.TrimSpace(book.FileID), PrefixRMABook) {
+		return 0, ErrUpstreamUnlockUnsupported
+	}
+	remoteBookID, ok := ExtractRemoteBookID(book.FileID)
+	if !ok {
+		return 0, fmt.Errorf("invalid remote_ma book file_id %q", book.FileID)
+	}
+
+	acct, rt, err := m.loadAccountRuntime(ctx, lib.RemoteAccountID)
+	if err != nil {
+		return 0, err
+	}
+	if !rt.allowUnlockAttempt(time.Now(), m.cfg.unlockRateLimitPerMinute) {
+		return 0, ErrUpstreamUnlockRateLimited
+	}
+
+	started := time.Now()
+	pageCount, err := m.maUnlockBook(ctx, acct, rt, remoteBookID, password)
+	if err != nil {
+		return 0, err
+	}
+
+	ver := virtualBookVersion(book)
+	m.deleteCachedVirtualPages(book.ID + "\x00" + ver)
+	if pageCount <= 0 {
+		if pages, listErr := m.ListVirtualPages(ctx, lib, book); listErr == nil && len(pages) > 0 {
+			pageCount = len(pages)
+		}
+	}
+	if pageCount > 0 {
+		m.recordVirtualPageSummary(ctx, book.ID, ver, pageCount, time.Since(started))
+		if m.cfg.hooks.OnBookPagesIndexed != nil {
+			m.cfg.hooks.OnBookPagesIndexed(book.ID, pageCount)
+		}
+	}
+	return pageCount, nil
+}
+
+type cancelOnClosePipeReader struct {
+	r      *io.PipeReader
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnClosePipeReader) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+
+func (c *cancelOnClosePipeReader) Close() error {
+	c.cancel()
+	return c.r.Close()
+}
+
+// OpenVirtualBookStream streams the downloadable archive for a virtual remote book:
+//   - remote_ma: streams upstream /api/v1/books/{id}/file via PinnedOriginClient + idle timeout.
+//   - suwayomi: streams a zip.Store CBZ via io.Pipe at low priority with cancellation cleanup.
+//
+func (m *Manager) OpenVirtualBookStream(
+	ctx context.Context,
+	lib database.Library,
+	book database.Book,
+) (VirtualBookStream, error) {
+	if m == nil || m.store == nil {
+		return VirtualBookStream{}, errors.New("remote mount manager is not initialized")
+	}
+	provider := lib.EffectiveProvider()
+	if !lib.Caps().IsVirtualRemoteMount {
+		return VirtualBookStream{}, fmt.Errorf("%w: %s", ErrUnsupportedProvider, provider)
+	}
+	if strings.TrimSpace(lib.RemoteAccountID) == "" {
+		return VirtualBookStream{}, ErrAccountNotConfigured
+	}
+
+	switch provider {
+	case database.ProviderRemoteMA:
+		remoteBookID, ok := ExtractRemoteBookID(book.FileID)
+		if !ok {
+			return VirtualBookStream{}, fmt.Errorf("invalid remote_ma book file_id %q", book.FileID)
+		}
+		acct, rt, err := m.loadAccountRuntime(ctx, lib.RemoteAccountID)
+		if err != nil {
+			return VirtualBookStream{}, err
+		}
+		stream, err := m.maOpenBookFileStream(ctx, acct, rt, remoteBookID, book.Name)
+		if err != nil {
+			return VirtualBookStream{}, err
+		}
+		if stream.ModTime.IsZero() {
+			if book.FileModifiedAt != nil && !book.FileModifiedAt.IsZero() {
+				stream.ModTime = book.FileModifiedAt.UTC()
+			} else {
+				stream.ModTime = book.UpdatedAt.UTC()
+			}
+		}
+		return stream, nil
+
+	case database.ProviderSuwayomi:
+		return m.suwayomiOpenBookCBZStream(ctx, lib, book)
+
+	default:
+		return VirtualBookStream{}, fmt.Errorf("%w: %s", ErrUnsupportedProvider, provider)
+	}
+}
+
+func (m *Manager) suwayomiOpenBookCBZStream(
+	ctx context.Context,
+	lib database.Library,
+	book database.Book,
+) (VirtualBookStream, error) {
+	lowCtx := netlimit.WithLowPriority(ctx)
+	pages, err := m.ListVirtualPages(lowCtx, lib, book)
+	if err != nil {
+		return VirtualBookStream{}, err
+	}
+	if len(pages) == 0 {
+		return VirtualBookStream{}, ErrRemoteNotFound
+	}
+	doneTrack, ok := m.beginMediaFlight()
+	if !ok {
+		return VirtualBookStream{}, context.Canceled
+	}
+
+	streamCtx, streamCancel := context.WithCancel(lowCtx)
+	stopClose := context.AfterFunc(m.baseContext(), streamCancel)
+	pr, pw := io.Pipe()
+
+	modTime := book.UpdatedAt.UTC()
+	if book.FileModifiedAt != nil && !book.FileModifiedAt.IsZero() {
+		modTime = book.FileModifiedAt.UTC()
+	}
+
+	go func() {
+		defer doneTrack()
+		defer stopClose()
+		defer streamCancel()
+
+		zw := zip.NewWriter(pw)
+		for i := range pages {
+			if err := streamCtx.Err(); err != nil {
+				_ = zw.Close()
+				_ = pw.CloseWithError(err)
+				return
+			}
+			pageNum := i + 1
+			pageData, readErr := m.ReadVirtualPage(streamCtx, lib, book, pageNum)
+			if readErr != nil {
+				_ = zw.Close()
+				_ = pw.CloseWithError(readErr)
+				return
+			}
+			hdr := &zip.FileHeader{
+				Name:     fmt.Sprintf("%04d%s", pageNum, extFromMimeType(pageData.MediaType)),
+				Method:   zip.Store,
+				Modified: modTime,
+			}
+			entryWriter, wErr := zw.CreateHeader(hdr)
+			if wErr != nil {
+				_ = zw.Close()
+				_ = pw.CloseWithError(wErr)
+				return
+			}
+			if _, wErr = entryWriter.Write(pageData.Data); wErr != nil {
+				_ = zw.Close()
+				_ = pw.CloseWithError(wErr)
+				return
+			}
+		}
+		if err := zw.Close(); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		_ = pw.Close()
+	}()
+
+	fileName := strings.TrimSpace(book.Name)
+	if fileName == "" {
+		fileName = "chapter.cbz"
+	} else if !strings.HasSuffix(strings.ToLower(fileName), ".cbz") {
+		fileName += ".cbz"
+	}
+	return VirtualBookStream{
+		Body:        &cancelOnClosePipeReader{r: pr, cancel: streamCancel},
+		ContentType: "application/vnd.comicbook+zip",
+		FileName:    fileName,
+		Size:        -1,
+		ModTime:     modTime,
+	}, nil
 }

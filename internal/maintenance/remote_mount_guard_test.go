@@ -32,7 +32,15 @@ func (p *trapVirtualMediaProvider) ReadVirtualPage(_ context.Context, _ database
 	return archive.VirtualPageContent{}, errors.New("virtual media provider must not be called by maintenance indexing")
 }
 
-func TestMaintenanceIndexSkipsVirtualBooksAndDisabledPhysicalUnionLayers(t *testing.T) {
+func (p *trapVirtualMediaProvider) UnlockVirtualBook(_ context.Context, _ database.Library, _ database.Book, _ string) (int, error) {
+	return 0, errors.New("virtual media provider must not be called by maintenance indexing")
+}
+
+func (p *trapVirtualMediaProvider) OpenVirtualBookStream(_ context.Context, _ database.Library, _ database.Book) (archive.VirtualBookStream, error) {
+	return archive.VirtualBookStream{}, errors.New("virtual media provider must not be called by maintenance indexing")
+}
+
+func TestMaintenanceIndexSkipsVirtualBooksAndRejectsVirtualUnion(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	store, err := database.Open(filepath.Join(dir, "maint-virt.db"))
@@ -60,11 +68,9 @@ func TestMaintenanceIndexSkipsVirtualBooksAndDisabledPhysicalUnionLayers(t *test
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for _, stmt := range []string{
 		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id)
-		 VALUES('s_suw_d','SSUWD00000001','lib_suw_direct','suwayomi:manga:1','SuwSeries','SuwDirect/SuwSeries',0,1,'` + now + `','` + now + `','s1'),
-		       ('s_suw_m','SSUWM00000001','lib_suw_mem','suwayomi:manga:2','UnionSuwOnly','SuwMem/UnionSuwOnly',0,1,'` + now + `','` + now + `','s1')`,
+		 VALUES('s_suw_d','SSUWD00000001','lib_suw_direct','suwayomi:manga:1','SuwSeries','SuwDirect/SuwSeries',0,1,'` + now + `','` + now + `','s1')`,
 		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
-		 VALUES('b_suw_d','BSUWD00000001','s_suw_d','lib_suw_direct','suwayomi:ch:1','suwayomi:manga:1','Ch01.cbz',0,'','',1,'` + now + `','` + now + `','s1'),
-		       ('b_suw_m','BSUWM00000001','s_suw_m','lib_suw_mem','suwayomi:ch:2','suwayomi:manga:2','Ch02.cbz',0,'','',1,'` + now + `','` + now + `','s1')`,
+		 VALUES('b_suw_d','BSUWD00000001','s_suw_d','lib_suw_direct','suwayomi:ch:1','suwayomi:manga:1','Ch01.cbz',0,'','',1,'` + now + `','` + now + `','s1')`,
 		`INSERT INTO zip_indexes(book_id,version,page_count,index_json,created_at,updated_at)
 		 VALUES('b_suw_d','suwayomi:ch:1:zip:0::',24,'[]','` + now + `','` + now + `')`,
 	} {
@@ -73,13 +79,9 @@ func TestMaintenanceIndexSkipsVirtualBooksAndDisabledPhysicalUnionLayers(t *test
 		}
 	}
 
-	unionLib, _, err := store.CreateUnionLibrary(ctx, "MixedUnionMaint", true, []string{"lib_phys_mem", "lib_suw_mem"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var unionSeriesID string
-	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=?`, unionLib.ID).Scan(&unionSeriesID); err != nil {
-		t.Fatal(err)
+	// Virtual members are strictly rejected from Union libraries.
+	if _, _, err := store.CreateUnionLibrary(ctx, "MixedUnionMaint", true, []string{"lib_phys_mem", "lib_suw_mem"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary(phys+suw) = %v, want ErrUnionVirtualMember", err)
 	}
 
 	cm, err := cache.New(store, filepath.Join(dir, "cache"))
@@ -111,25 +113,22 @@ func TestMaintenanceIndexSkipsVirtualBooksAndDisabledPhysicalUnionLayers(t *test
 		t.Fatalf("force index on virtual book wiped zip_indexes summary: pages=%d err=%v", keptPages, err)
 	}
 
-	// 2. OperationSeriesIndex (force=true) on mixed union series containing virtual-only book: skipped cleanly, 0 virtual calls.
-	runSeries, err := mgr.StartSeriesIndex(ctx, unionSeriesID, true)
+	// 2. OperationSeriesIndex (force=true) on direct Suwayomi series: skipped cleanly, 0 virtual calls.
+	runSeries, err := mgr.StartSeriesIndex(ctx, "s_suw_d", true)
 	if err != nil {
-		t.Fatalf("StartSeriesIndex(mixed union virtual): %v", err)
+		t.Fatalf("StartSeriesIndex(virtual): %v", err)
 	}
 	finSeries := waitRun(t, mgr, runSeries.ID)
 	if finSeries.Status != "success" || finSeries.SkippedCount != 1 || finSeries.FailedCount != 0 || finSeries.GeneratedCount != 0 {
-		t.Fatalf("OperationSeriesIndex(mixed union virtual) = %+v, want success skipped=1 failed=0", finSeries)
+		t.Fatalf("OperationSeriesIndex(virtual) = %+v, want success skipped=1 failed=0", finSeries)
 	}
 	if trap.listCalls.Load() != 0 || trap.readCalls.Load() != 0 {
 		t.Fatalf("maintenance indexing called VirtualMediaProvider: list=%d read=%d, want 0/0",
 			trap.listCalls.Load(), trap.readCalls.Load())
 	}
 
-	// 3. Disabling the physical member layer makes MixedUnionMaint virtual-only, so batchLibrary must reject it!
-	if _, err := store.DB().ExecContext(ctx, `UPDATE libraries SET enabled=0 WHERE id='lib_phys_mem'`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mgr.batchLibrary(ctx, unionLib.ID); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("batchLibrary(union with disabled physical layer + enabled suwayomi layer) = %v, want sql.ErrNoRows", err)
+	// 3. batchLibrary rejects direct virtual library fail-closed.
+	if _, err := mgr.batchLibrary(ctx, "lib_suw_direct"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("batchLibrary(suwayomi) = %v, want sql.ErrNoRows", err)
 	}
 }

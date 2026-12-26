@@ -797,7 +797,7 @@ func (s *Server) agentPatchSettings(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "default_cover_policy must be metadata_first or local_first")
 				return
 			}
-			if k == database.EinkServerOffloadEnabledKey {
+			if k == database.EinkServerOffloadEnabledKey || k == database.AllowDownstreamMountKey {
 				writeError(w, http.StatusBadRequest, "INVALID_SETTING", k+" must be true or false")
 				return
 			}
@@ -829,7 +829,7 @@ func (s *Server) agentPatchSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			converted[k] = database.NormalizeDefaultCoverPolicy(v)
-		case k == database.EinkServerOffloadEnabledKey:
+		case k == database.EinkServerOffloadEnabledKey || k == database.AllowDownstreamMountKey:
 			parsed, ok := database.ParseStrictBoolSetting(v)
 			if !ok {
 				writeError(w, http.StatusBadRequest, "INVALID_SETTING", k+" must be true or false")

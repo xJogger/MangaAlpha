@@ -203,12 +203,13 @@ func (s *Server) NotifyRemoteLibrarySynced(libraryID string) {
 	if rev, err := s.store.CatalogRevision(ctx); err == nil && rev > 0 {
 		payload["catalogRevision"] = rev
 	}
+	lib, _ := s.store.LibraryBasic(ctx, libraryID)
 	s.sse.PublishMatching("LibraryChanged", payload, func(uid string) bool {
 		u, err := s.store.UserByID(ctx, uid)
 		if err != nil || !u.Enabled {
 			return false
 		}
-		return u.Scope().AllowsLibrary(libraryID)
+		return u.Scope().AllowsLibraryWithProvider(libraryID, lib.ProviderType)
 	})
 }
 
@@ -1633,16 +1634,8 @@ func (s *Server) archiveError(w http.ResponseWriter, err error) {
 	s.archiveErrorForBook(w, "", err)
 }
 
-func (s *Server) archiveErrorForBookModel(ctx context.Context, w http.ResponseWriter, book database.Book, err error) {
-	publicBookID := book.PublicID()
-	if publicBookID != "" &&
-		(errors.Is(err, archive.ErrEPUBReflowUnsupported) ||
-			errors.Is(err, archive.ErrEPUBDRMUnsupported) ||
-			errors.Is(err, archive.ErrInvalidEPUB)) &&
-		s.isBookVirtualRemote(ctx, book) {
-		publicBookID = ""
-	}
-	s.archiveErrorForBook(w, publicBookID, err)
+func (s *Server) archiveErrorForBookModel(_ context.Context, w http.ResponseWriter, book database.Book, err error) {
+	s.archiveErrorForBook(w, book.PublicID(), err)
 }
 
 // archiveErrorForBook writes an archive-reading error response. Callers must
@@ -1699,6 +1692,15 @@ func (s *Server) archiveErrorForBook(w http.ResponseWriter, publicBookID string,
 		writeError(w, http.StatusBadRequest, "REMOTE_SELF_MOUNT_LOOP", "禁止将本机 MangaAlpha 实例挂载为自身的远端源。")
 	case errors.Is(err, remotemount.ErrMountCycleDetected):
 		writeError(w, http.StatusBadRequest, "REMOTE_MOUNT_CYCLE_DETECTED", "检测到远端套娃挂载环路或超过最大跳数限制（最多 3 跳）。")
+	case errors.Is(err, remotemount.ErrUpstreamUnlockRateLimited):
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "TOO_MANY_REQUESTS", "远端解压密码验证过于频繁，请稍后再试。")
+	case errors.Is(err, archive.ErrVirtualUnlockUnsupported), errors.Is(err, remotemount.ErrUpstreamUnlockUnsupported):
+		writeError(w, http.StatusBadRequest, "VIRTUAL_UNLOCK_UNSUPPORTED", "该远端挂载源不支持代理校验归档密码。")
+	case errors.Is(err, remotemount.ErrUpstreamAuthFailed):
+		writeError(w, http.StatusBadGateway, "REMOTE_READ_FAILED", "上游远端书库鉴权失败，请检查远端账号凭据。")
+	case errors.Is(err, archive.ErrUnsupportedProvider):
+		writeError(w, http.StatusBadRequest, "INVALID_PROVIDER", err.Error())
 	case errors.Is(err, archive.ErrVirtualRemoteBook):
 		writeError(w, http.StatusBadRequest, "VIRTUAL_BOOK_NO_ARCHIVE_FILE", archive.ErrVirtualRemoteBook.Error())
 	case errors.Is(err, archive.ErrUnsupportedArchive):

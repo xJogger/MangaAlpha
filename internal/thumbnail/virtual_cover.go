@@ -171,48 +171,17 @@ func (s *Service) getVirtualSeriesCover(ctx context.Context, series database.Ser
 		return Data{}, false, nil
 	}
 	lib, err := s.store.LibraryBasic(ctx, series.LibraryID)
-	if err != nil || !lib.Enabled {
+	if err != nil || !lib.Enabled || !lib.Caps().IsVirtualRemoteMount {
 		return Data{}, false, nil
 	}
-	if lib.IsRemoteMount() {
-		remoteID := strings.TrimSpace(series.CID)
-		if remoteID == "" {
-			return Data{}, false, nil
-		}
-		return s.getVirtualCover(ctx, lib, "series", remoteID, false)
+	if !s.store.ShowNSFW(ctx) && s.isSeriesNSFWFailClosed(ctx, series.ID) {
+		return Data{}, false, nil
 	}
-	if lib.EffectiveProvider() == database.ProviderUnion {
-		fallbackIDs, err := s.store.UnionSeriesCoverFallback(ctx, series.ID)
-		if err != nil || len(fallbackIDs) == 0 {
-			return Data{}, false, nil
-		}
-		showNSFW := s.store.ShowNSFW(ctx)
-		for _, srcSeriesID := range fallbackIDs {
-			srcSeries, sErr := s.store.SeriesByIDAny(ctx, srcSeriesID, true)
-			if sErr != nil {
-				continue
-			}
-			if !showNSFW && s.isSeriesNSFWFailClosed(ctx, srcSeries.ID) {
-				continue
-			}
-			remoteID := strings.TrimSpace(srcSeries.CID)
-			if remoteID == "" {
-				continue
-			}
-			srcLib, lErr := s.store.LibraryBasic(ctx, srcSeries.LibraryID)
-			if lErr != nil || !srcLib.Enabled || !srcLib.IsRemoteMount() {
-				continue
-			}
-			data, ok, vErr := s.getVirtualCover(ctx, srcLib, "series", remoteID, false)
-			if errors.Is(vErr, ErrCoverWarming) || errors.Is(vErr, context.Canceled) || errors.Is(vErr, context.DeadlineExceeded) {
-				return Data{}, false, vErr
-			}
-			if ok && len(data.Bytes) > 0 {
-				return data, true, nil
-			}
-		}
+	remoteID := strings.TrimSpace(series.CID)
+	if remoteID == "" {
+		return Data{}, false, nil
 	}
-	return Data{}, false, nil
+	return s.getVirtualCover(ctx, lib, "series", remoteID, false)
 }
 
 func (s *Service) resolveSuwayomiBookSeriesCID(ctx context.Context, book database.Book) string {
@@ -240,23 +209,20 @@ func (s *Service) resolveVirtualBookCover(ctx context.Context, candidates []book
 			continue
 		}
 		lib, err := s.store.LibraryBasic(ctx, item.book.LibraryID)
-		if err != nil || !lib.Enabled || !lib.IsRemoteMount() {
+		if err != nil || !lib.Enabled || !lib.Caps().IsVirtualRemoteMount {
 			continue
 		}
 		var (
 			kind     string
 			remoteID string
 		)
-		switch lib.EffectiveProvider() {
-		case database.ProviderRemoteMA:
+		if lib.Caps().SupportsVirtualBookCover {
 			kind = "book"
 			remoteID = strings.TrimSpace(item.book.FileID)
-		case database.ProviderSuwayomi:
+		} else {
 			// Suwayomi chapters have no independent chapter cover; fall back to the parent manga cover.
 			kind = "series"
 			remoteID = s.resolveSuwayomiBookSeriesCID(ctx, item.book)
-		default:
-			continue
 		}
 		if remoteID == "" {
 			continue

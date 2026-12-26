@@ -879,7 +879,7 @@ func TestBatchMaintenanceSkipsRemoteMountAndVirtualUnionBooks(t *testing.T) {
 		}
 	}
 
-	// 1. batchLibrary / StartJob(TargetLibrary) MUST reject remote_ma, suwayomi, and remote-only union libraries.
+	// 1. batchLibrary / StartJob(TargetLibrary) MUST reject standalone remote_ma and suwayomi libraries.
 	for _, libID := range []string{"lib_rma", "lib_suw"} {
 		for _, op := range []string{OperationBatchBookCovers, OperationBatchComicInfo} {
 			if _, err := manager.StartJob(ctx, op, TargetLibrary, libID, JobOptions{FallbackPage1: true}); !errors.Is(err, sql.ErrNoRows) {
@@ -887,12 +887,12 @@ func TestBatchMaintenanceSkipsRemoteMountAndVirtualUnionBooks(t *testing.T) {
 			}
 		}
 	}
-	remoteOnlyUnion, _, err := store.CreateUnionLibrary(ctx, "RemoteOnlyUnion", true, []string{"lib_suw"})
-	if err != nil {
-		t.Fatal(err)
+	// Virtual remote mount libraries are rejected from union composition fail-closed.
+	if _, _, err := store.CreateUnionLibrary(ctx, "RemoteOnlyUnion", true, []string{"lib_suw"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary(suwayomi) = %v, want ErrUnionVirtualMember", err)
 	}
-	if _, err := manager.StartJob(ctx, OperationBatchBookCovers, TargetLibrary, remoteOnlyUnion.ID, JobOptions{FallbackPage1: true}); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("StartJob(remote-only union) = %v, want sql.ErrNoRows", err)
+	if _, _, err := store.CreateUnionLibrary(ctx, "MixedBatchUnion", true, []string{"lib_rma", "library"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary(remote_ma + local) = %v, want ErrUnionVirtualMember", err)
 	}
 
 	// 2. Direct batchPageOne / batchBookComicInfo on standalone remote_ma book cleanly skips with zero error.
@@ -907,27 +907,25 @@ func TestBatchMaintenanceSkipsRemoteMountAndVirtualUnionBooks(t *testing.T) {
 		t.Fatalf("batchBookComicInfo(remote_ma) = (%v,%v,%v), want (false,false,nil)", parsed, coverGen, err)
 	}
 
-	// 3. Mixed union [lib_rma (#1), library (local #2)]:
-	//    - VirtualOnly.cbz (only in lib_rma) is skipped with 0 errors
-	//    - book-1 & book-2 (physical in local) succeed for BOTH batchPageOne and batchBookComicInfo!
-	mixedUnion, _, err := store.CreateUnionLibrary(ctx, "MixedBatchUnion", true, []string{"lib_rma", "library"})
+	// 3. Physical-only union wrapping [library (local)] succeeds for both batchPageOne and batchBookComicInfo.
+	physUnion, _, err := store.CreateUnionLibrary(ctx, "PhysBatchUnion", true, []string{"library"})
 	if err != nil {
-		t.Fatalf("CreateUnionLibrary(mixed): %v", err)
+		t.Fatalf("CreateUnionLibrary(physical): %v", err)
 	}
-	covStarted, err := manager.StartJob(ctx, OperationBatchBookCovers, TargetLibrary, mixedUnion.ID, JobOptions{FallbackPage1: true})
+	covStarted, err := manager.StartJob(ctx, OperationBatchBookCovers, TargetLibrary, physUnion.ID, JobOptions{FallbackPage1: true})
 	if err != nil {
-		t.Fatalf("StartJob(mixed covers): %v", err)
+		t.Fatalf("StartJob(physical union covers): %v", err)
 	}
 	covRun := waitRun(t, manager, covStarted.ID)
-	if covRun.Status != "success" || covRun.ProcessedItems != 3 || covRun.FailedCount != 0 || covRun.GeneratedCount != 2 || covRun.SkippedCount != 1 {
-		t.Fatalf("mixed union page-1 batch = %+v, want status=success processed=3 generated=2 skipped=1 failed=0", covRun)
+	if covRun.Status != "success" || covRun.ProcessedItems != 2 || covRun.FailedCount != 0 || covRun.GeneratedCount != 2 {
+		t.Fatalf("physical union page-1 batch = %+v, want status=success processed=2 generated=2 failed=0", covRun)
 	}
-	ciStarted, err := manager.StartJob(ctx, OperationBatchComicInfo, TargetLibrary, mixedUnion.ID, JobOptions{ExtractPage1: true})
+	ciStarted, err := manager.StartJob(ctx, OperationBatchComicInfo, TargetLibrary, physUnion.ID, JobOptions{ExtractPage1: true})
 	if err != nil {
-		t.Fatalf("StartJob(mixed comicinfo): %v", err)
+		t.Fatalf("StartJob(physical union comicinfo): %v", err)
 	}
 	ciRun := waitRun(t, manager, ciStarted.ID)
-	if ciRun.Status != "success" || ciRun.ProcessedItems != 3 || ciRun.FailedCount != 0 || ciRun.GeneratedCount != 2 || ciRun.SkippedCount != 1 {
-		t.Fatalf("mixed union ComicInfo batch = %+v, want status=success processed=3 generated=2 skipped=1 failed=0", ciRun)
+	if ciRun.Status != "success" || ciRun.ProcessedItems != 2 || ciRun.FailedCount != 0 || ciRun.GeneratedCount != 2 {
+		t.Fatalf("physical union ComicInfo batch = %+v, want status=success processed=2 generated=2 failed=0", ciRun)
 	}
 }

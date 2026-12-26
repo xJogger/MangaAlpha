@@ -105,6 +105,17 @@ type maCoverAsset struct {
 	data []byte
 }
 
+type maBookPassword struct {
+	password  string
+	pageCount int
+	unlocked  bool
+}
+
+type maBookFile struct {
+	contentType string
+	data        []byte
+}
+
 type maSSESubscriber struct {
 	libID string
 	ch    chan maSSEMessage
@@ -141,10 +152,14 @@ type MockUpstreamMangaAlpha struct {
 	pageWidth             int
 	pageHeight            int
 
-	libOrder     []string
-	libraries    map[string]*maLibraryState
-	seriesCovers map[string]maCoverAsset
-	bookCovers   map[string]maCoverAsset
+	libOrder      []string
+	libraries     map[string]*maLibraryState
+	seriesCovers  map[string]maCoverAsset
+	bookCovers    map[string]maCoverAsset
+	bookPasswords map[string]maBookPassword
+	bookFiles     map[string]maBookFile
+	unlockCounts  map[string]int
+	fileFetches   map[string]int
 
 	nextSubID      uint64
 	sseSubscribers map[uint64]*maSSESubscriber
@@ -170,6 +185,10 @@ func NewMockUpstreamMangaAlpha(t testing.TB, trap *RemotePageFetchTrapGuard) *Mo
 		libraries:      make(map[string]*maLibraryState),
 		seriesCovers:   make(map[string]maCoverAsset),
 		bookCovers:     make(map[string]maCoverAsset),
+		bookPasswords:  make(map[string]maBookPassword),
+		bookFiles:      make(map[string]maBookFile),
+		unlockCounts:   make(map[string]int),
+		fileFetches:    make(map[string]int),
 		sseSubscribers: make(map[uint64]*maSSESubscriber),
 	}
 
@@ -437,6 +456,41 @@ func (m *MockUpstreamMangaAlpha) SetBookCover(bookID, etag string, pngData []byt
 		data: slices.Clone(pngData),
 	}
 	m.mu.Unlock()
+}
+
+// SetBookPassword locks bookID behind password until POST /api/v1/books/{bookID}/unlock succeeds.
+func (m *MockUpstreamMangaAlpha) SetBookPassword(bookID, password string, pageCount int) {
+	m.mu.Lock()
+	m.bookPasswords[strings.TrimSpace(bookID)] = maBookPassword{
+		password:  password,
+		pageCount: pageCount,
+		unlocked:  false,
+	}
+	m.mu.Unlock()
+}
+
+// UnlockAttempts returns how many POST /api/v1/books/{bookID}/unlock calls reached the mock.
+func (m *MockUpstreamMangaAlpha) UnlockAttempts(bookID string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.unlockCounts[strings.TrimSpace(bookID)]
+}
+
+// SetBookFile configures the raw payload returned by GET /api/v1/books/{bookID}/file.
+func (m *MockUpstreamMangaAlpha) SetBookFile(bookID, contentType string, data []byte) {
+	m.mu.Lock()
+	m.bookFiles[strings.TrimSpace(bookID)] = maBookFile{
+		contentType: contentType,
+		data:        slices.Clone(data),
+	}
+	m.mu.Unlock()
+}
+
+// FileFetchCount returns how many GET/HEAD /api/v1/books/{bookID}/file calls reached the mock.
+func (m *MockUpstreamMangaAlpha) FileFetchCount(bookID string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.fileFetches[strings.TrimSpace(bookID)]
 }
 
 // EmitSSEEvent pushes an SSE event to all active subscribers of libID and returns the count notified.
@@ -1069,6 +1123,10 @@ func (m *MockUpstreamMangaAlpha) handleBookSubroute(w http.ResponseWriter, r *ht
 		m.handleBookPagesList(w, r, bookID)
 	case sub == "manifest":
 		m.handleBookManifest(w, r, bookID)
+	case sub == "unlock":
+		m.handleBookUnlock(w, r, bookID)
+	case sub == "file":
+		m.handleBookFile(w, r, bookID)
 	case strings.HasPrefix(sub, "pages/"):
 		pageStr := strings.TrimPrefix(sub, "pages/")
 		m.handleBookPageImage(w, r, bookID, pageStr)
@@ -1077,6 +1135,84 @@ func (m *MockUpstreamMangaAlpha) handleBookSubroute(w http.ResponseWriter, r *ht
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (m *MockUpstreamMangaAlpha) handleBookUnlock(w http.ResponseWriter, r *http.Request, bookID string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": "INVALID_JSON", "error": "INVALID_JSON"})
+		return
+	}
+	m.mu.Lock()
+	m.unlockCounts[bookID]++
+	pw, locked := m.bookPasswords[bookID]
+	pageCount, found := m.resolveBookPageCountLocked(bookID)
+	if !found {
+		m.mu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
+	if locked && req.Password != pw.password {
+		m.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": "ARCHIVE_PASSWORD_INVALID", "error": "ARCHIVE_PASSWORD_INVALID"})
+		return
+	}
+	if locked {
+		pw.unlocked = true
+		m.bookPasswords[bookID] = pw
+		if pw.pageCount > 0 {
+			pageCount = pw.pageCount
+		}
+	}
+	m.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":        true,
+		"bookId":    bookID,
+		"pageCount": pageCount,
+	})
+}
+
+func (m *MockUpstreamMangaAlpha) handleBookFile(w http.ResponseWriter, r *http.Request, bookID string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	m.mu.Lock()
+	m.fileFetches[bookID]++
+	fileAsset, hasCustom := m.bookFiles[bookID]
+	_, found := m.resolveBookPageCountLocked(bookID)
+	m.mu.Unlock()
+	if !found && !hasCustom {
+		http.NotFound(w, r)
+		return
+	}
+	data := fileAsset.data
+	ct := fileAsset.contentType
+	if len(data) == 0 {
+		data = []byte("PK\x03\x04mock-archive-bytes-" + bookID)
+	}
+	if ct == "" {
+		ct = "application/zip"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (m *MockUpstreamMangaAlpha) resolveBookPageCountLocked(bookID string) (int, bool) {
@@ -1104,6 +1240,7 @@ func (m *MockUpstreamMangaAlpha) handleBookPagesList(w http.ResponseWriter, r *h
 	}
 	m.mu.Lock()
 	overrideStatus := m.pagesEndpointStatus
+	pwCfg, hasPW := m.bookPasswords[bookID]
 	pageCount, found := m.resolveBookPageCountLocked(bookID)
 	pw, ph := m.pageWidth, m.pageHeight
 	m.mu.Unlock()
@@ -1115,6 +1252,15 @@ func (m *MockUpstreamMangaAlpha) handleBookPagesList(w http.ResponseWriter, r *h
 	if !found {
 		http.NotFound(w, r)
 		return
+	}
+	if hasPW && !pwCfg.unlocked {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": "ARCHIVE_PASSWORD_REQUIRED", "error": "ARCHIVE_PASSWORD_REQUIRED"})
+		return
+	}
+	if hasPW && pwCfg.pageCount > 0 {
+		pageCount = pwCfg.pageCount
 	}
 	pages := make([]map[string]any, 0, pageCount)
 	for i := 1; i <= pageCount; i++ {

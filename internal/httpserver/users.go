@@ -67,6 +67,8 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "DUPLICATE_USERNAME", "该用户名已存在")
 		case errors.Is(err, database.ErrInvalidUsername), errors.Is(err, database.ErrWeakPassword):
 			writeError(w, http.StatusBadRequest, "INVALID_CREDENTIALS", err.Error())
+		case errors.Is(err, database.ErrAdminOnlyLibraryForbidden):
+			writeError(w, http.StatusBadRequest, "ADMIN_ONLY_LIBRARY_FORBIDDEN", "远端挂载的 MangaAlpha 书库仅对管理员可见，不可分配给普通子账号。")
 		default:
 			s.writeDBError(w, r, err)
 		}
@@ -124,6 +126,8 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "DUPLICATE_USERNAME", "该用户名已存在")
 		case errors.Is(err, database.ErrInvalidUsername):
 			writeError(w, http.StatusBadRequest, "INVALID_USERNAME", err.Error())
+		case errors.Is(err, database.ErrAdminOnlyLibraryForbidden):
+			writeError(w, http.StatusBadRequest, "ADMIN_ONLY_LIBRARY_FORBIDDEN", "远端挂载的 MangaAlpha 书库仅对管理员可见，不可分配给普通子账号。")
 		default:
 			s.writeDBError(w, r, err)
 		}

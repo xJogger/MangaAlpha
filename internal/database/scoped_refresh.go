@@ -15,13 +15,15 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/natsort"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 var (
-	ErrScopedRefreshLibraryHidden   = errors.New("library is hidden")
-	ErrScopedRefreshUnionNotAllowed = errors.New("union library cannot be refreshed directly")
-	ErrScopedRefreshRuleChanged     = errors.New("One-Shot rule changed during scoped refresh")
-	ErrScopedRefreshScanActive      = errors.New("a full library scan is active or queued")
+	ErrScopedRefreshLibraryHidden       = errors.New("library is hidden")
+	ErrScopedRefreshUnionNotAllowed     = errors.New("union library cannot be refreshed directly")
+	ErrScopedRefreshUnsupportedProvider = errors.New("library provider or encryption mode does not support scoped incremental refresh")
+	ErrScopedRefreshRuleChanged         = errors.New("One-Shot rule changed during scoped refresh")
+	ErrScopedRefreshScanActive          = errors.New("a full library scan is active or queued")
 )
 
 type ScopedRefreshFile struct {
@@ -198,20 +200,25 @@ func (s *Store) CommitScopedRefresh(ctx context.Context, req ScopedRefreshReques
 			var (
 				enabled      bool
 				providerType string
+				cryptEnabled bool
 				libName      string
 				libOneShot   bool
 				libOneshots  string
 			)
 			if err := tx.QueryRowContext(ctx, `
-SELECT enabled,provider_type,name,one_shot,oneshots_directory
-FROM libraries WHERE id=?`, libraryID).Scan(&enabled, &providerType, &libName, &libOneShot, &libOneshots); err != nil {
+SELECT enabled,provider_type,crypt_enabled,name,one_shot,oneshots_directory
+FROM libraries WHERE id=?`, libraryID).Scan(&enabled, &providerType, &cryptEnabled, &libName, &libOneShot, &libOneshots); err != nil {
 				return err
 			}
 			if !enabled {
 				return ErrScopedRefreshLibraryHidden
 			}
-			if providerType == ProviderUnion {
+			caps := providercap.EffectiveCaps(providerType, cryptEnabled)
+			if caps.IsUnion {
 				return ErrScopedRefreshUnionNotAllowed
+			}
+			if !caps.SupportsIncrementalPathIngest {
+				return ErrScopedRefreshUnsupportedProvider
 			}
 			expectedDir := strings.TrimSpace(req.ExpectedOneshotsDir)
 			actualDir := strings.TrimSpace(libOneshots)
@@ -758,6 +765,49 @@ WHERE cover_kind='imported_file' AND book_id IN `+Placeholders(len(chunk)), args
 				coverRefs = filterExcludedCoverRefs(coverRefs, retainedBookRefs)
 				if err := execChunkedDelete(ctx, tx, `DELETE FROM books WHERE id IN `, deleteBookIDs); err != nil {
 					return err
+				}
+			}
+
+			// Ensure every touched old series (e.g. a book moved out of a directory outside targetParentCIDs)
+			// has its relative_path recorded in unionKeysSet before empty series deletion so parent unions
+			// never retain zombie books or series on scoped refresh.
+			var missingOldSeriesIDs []string
+			for sid := range touchedOldSeries {
+				if es, ok := existingSeries[sid]; ok {
+					if strings.TrimSpace(es.RelativePath) != "" {
+						unionKeysSet[NormalizeUnionSeriesPath(es.RelativePath)] = struct{}{}
+					}
+					continue
+				}
+				missingOldSeriesIDs = append(missingOldSeriesIDs, sid)
+			}
+			if len(missingOldSeriesIDs) > 0 {
+				slices.Sort(missingOldSeriesIDs)
+				for _, chunk := range chunkStrings(missingOldSeriesIDs, sqlInChunkSize) {
+					args := make([]any, len(chunk))
+					for i, sid := range chunk {
+						args[i] = sid
+					}
+					if err := func() error {
+						rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`
+SELECT relative_path FROM series WHERE id IN (?...)`, len(chunk)), args...)
+						if err != nil {
+							return err
+						}
+						defer rows.Close()
+						for rows.Next() {
+							var relPath string
+							if err := rows.Scan(&relPath); err != nil {
+								return err
+							}
+							if strings.TrimSpace(relPath) != "" {
+								unionKeysSet[NormalizeUnionSeriesPath(relPath)] = struct{}{}
+							}
+						}
+						return rows.Err()
+					}(); err != nil {
+						return err
+					}
 				}
 			}
 

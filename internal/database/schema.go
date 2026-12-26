@@ -157,7 +157,6 @@ CREATE TABLE IF NOT EXISTS remote_accounts (
   remote_instance_id TEXT NOT NULL DEFAULT '',
   insecure_tls INTEGER NOT NULL DEFAULT 0,
   rate_per_second REAL NOT NULL DEFAULT 6,
-  push_progress INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );

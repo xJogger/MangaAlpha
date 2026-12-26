@@ -1,7 +1,6 @@
 package httpserver
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -75,7 +74,7 @@ func (s *Server) bookshelfVersions(w http.ResponseWriter, r *http.Request) {
 			s.writeDBErrorMessage(w, r, err, "Could not read versions.")
 			return
 		}
-		v.Provider = (database.Library{ProviderType: v.Provider}).EffectiveProvider()
+		v.Provider = database.NormalizeProviderString(v.Provider)
 		v.ID = internalID
 		if shortID != "" {
 			v.ID = shortID
@@ -167,14 +166,13 @@ func (s *Server) bookshelfContinueReading(w http.ResponseWriter, r *http.Request
 		return
 	}
 	libMap := s.libraryPublicIDMap(r.Context())
-	virtualEPUBs := s.virtualRemoteEPUBBooksInActivity(r.Context(), result.Groups)
 	type entry struct {
 		bookshelfActivityGroup
 		OtherInProgressCount int `json:"otherInProgressCount"`
 	}
 	content := make([]entry, 0, len(result.Groups))
 	for _, group := range result.Groups {
-		content = append(content, entry{bookshelfActivityGroupDTO(group, libMap, virtualEPUBs), len(group.Books) - 1})
+		content = append(content, entry{bookshelfActivityGroupDTO(group, libMap), len(group.Books) - 1})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"content": content, "totalElements": result.TotalElements,
@@ -196,7 +194,6 @@ func (s *Server) bookshelfHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	libMap := s.libraryPublicIDMap(r.Context())
-	virtualEPUBs := s.virtualRemoteEPUBBooksInActivity(r.Context(), result.Groups)
 	type entry struct {
 		bookshelfActivityGroup
 		DayKey      string `json:"dayKey"`
@@ -204,7 +201,7 @@ func (s *Server) bookshelfHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	content := make([]entry, 0, len(result.Groups))
 	for _, group := range result.Groups {
-		dto := bookshelfActivityGroupDTO(group, libMap, virtualEPUBs)
+		dto := bookshelfActivityGroupDTO(group, libMap)
 		content = append(content, entry{dto, group.DayKey, dto.Primary["seriesTitle"]})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -316,27 +313,9 @@ type bookshelfActivityGroup struct {
 	Others          []map[string]any `json:"others"`
 }
 
-func (s *Server) virtualRemoteEPUBBooksInActivity(ctx context.Context, groups []database.ReadingActivityGroup) map[string]bool {
-	var epubBooks []database.Book
-	for _, g := range groups {
-		for _, item := range g.Books {
-			if bookEPUBFileDownloadURL(item.Book) != "" {
-				epubBooks = append(epubBooks, item.Book)
-			}
-		}
-	}
-	if len(epubBooks) == 0 {
-		return nil
-	}
-	return s.virtualRemoteBookSet(ctx, epubBooks)
-}
-
-func bookshelfActivityGroupDTO(group database.ReadingActivityGroup, libMap map[string]string, virtualEPUBs map[string]bool) bookshelfActivityGroup {
+func bookshelfActivityGroupDTO(group database.ReadingActivityGroup, libMap map[string]string) bookshelfActivityGroup {
 	bookDTO := func(item database.ReadingActivityBook) map[string]any {
 		dto := bookDTOWithLibraryPublicID(item.Book, item.Series, publicIDOr(libMap, item.Book.LibraryID), item.Metadata, item.Progress, true, item.BookMetadata)
-		if virtualEPUBs[item.Book.ID] {
-			dto["fileDownloadUrl"] = ""
-		}
 		if item.Metadata.BgmSubjectID != nil {
 			dto["bgmSubjectId"] = *item.Metadata.BgmSubjectID
 		}

@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 // ErrGDriveAccountInUse indicates that one or more libraries still reference a Google Drive account.
@@ -357,7 +359,7 @@ func (s *Store) UpdateLibraryCryptSecret(
 		if err := tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, resolvedID).Scan(&provider); err != nil {
 			return err
 		}
-		if IsRemoteMountProvider((Library{ProviderType: provider}).EffectiveProvider()) {
+		if !providercap.Spec(provider).SupportsRcloneCrypt {
 			return ErrCryptUnsupportedProvider
 		}
 		res, err := tx.ExecContext(ctx, `

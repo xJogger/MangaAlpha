@@ -10,6 +10,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/pipeline"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 type sweepOptionRequest struct {
@@ -20,37 +21,38 @@ type sweepOptionRequest struct {
 }
 
 func libraryStorageCaps(lib database.Library, layerProviders ...database.UnionLayerProviderSummary) (hasLocal, hasRemote bool) {
-	switch lib.EffectiveProvider() {
-	case database.ProviderLocal:
+	caps := lib.Caps()
+	switch {
+	case caps.SupportsLocalDirectFD:
 		return true, false
-	case database.ProviderRemoteMA, database.ProviderSuwayomi:
+	case caps.IsVirtualRemoteMount:
 		return false, false
-	case database.ProviderUnion:
+	case caps.IsUnion:
 		if len(layerProviders) > 0 {
 			for _, layer := range layerProviders {
 				if !layer.Enabled {
 					continue
 				}
-				prov := strings.ToLower(strings.TrimSpace(layer.ProviderType))
-				if prov == database.ProviderLocal {
+				lc := providercap.Spec(layer.ProviderType)
+				if lc.SupportsLocalDirectFD {
 					hasLocal = true
-				} else if database.IsPhysicalArchiveProvider(prov) {
+				} else if lc.HasPhysicalArchiveBytes {
 					hasRemote = true
 				}
 			}
 		} else {
 			for _, layer := range lib.UnionLayers {
-				prov := strings.ToLower(strings.TrimSpace(layer.ProviderType))
-				if prov == database.ProviderLocal {
+				lc := providercap.Spec(layer.ProviderType)
+				if lc.SupportsLocalDirectFD {
 					hasLocal = true
-				} else if database.IsPhysicalArchiveProvider(prov) {
+				} else if lc.HasPhysicalArchiveBytes {
 					hasRemote = true
 				}
 			}
 		}
 		return hasLocal, hasRemote
 	default:
-		return false, true
+		return false, caps.HasPhysicalArchiveBytes
 	}
 }
 

@@ -346,6 +346,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	settings[database.LowBandwidthPolicyKey] = database.NormalizeLowBandwidthPolicy(settings[database.LowBandwidthPolicyKey])
 	settings[database.DefaultCoverPolicyKey] = database.NormalizeDefaultCoverPolicy(settings[database.DefaultCoverPolicyKey])
 	settings[database.EinkServerOffloadEnabledKey] = strconv.FormatBool(database.NormalizeEinkServerOffloadEnabled(settings[database.EinkServerOffloadEnabledKey]))
+	settings[database.AllowDownstreamMountKey] = strconv.FormatBool(database.NormalizeAllowDownstreamMount(settings[database.AllowDownstreamMountKey]))
 	for key, fallback := range koboSettingDefaults {
 		if _, ok := settings[key]; !ok {
 			settings[key] = fallback
@@ -453,7 +454,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "api_rate_burst must be an integer between 1 and 20")
 				return
 			}
-			if (key != "show_nsfw" && key != database.EinkServerOffloadEnabledKey) || json.Unmarshal(value, &flag) != nil {
+			if (key != "show_nsfw" && key != database.EinkServerOffloadEnabledKey && key != database.AllowDownstreamMountKey) || json.Unmarshal(value, &flag) != nil {
 				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "Invalid value for "+key)
 				return
 			}
@@ -478,6 +479,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		database.LowBandwidthPolicyKey:          true,
 		database.DefaultCoverPolicyKey:          true,
 		database.EinkServerOffloadEnabledKey:    true,
+		database.AllowDownstreamMountKey:        true,
 	}
 	nonNegativeIntegers := map[string]bool{
 		"range_block_size": true, "range_cache_max_bytes": true,
@@ -515,7 +517,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			request[key] = database.NormalizeDefaultCoverPolicy(value)
 			continue
 		}
-		if key == database.EinkServerOffloadEnabledKey {
+		if key == database.EinkServerOffloadEnabledKey || key == database.AllowDownstreamMountKey {
 			parsed, ok := database.ParseStrictBoolSetting(value)
 			if !ok {
 				writeError(w, http.StatusBadRequest, "INVALID_SETTING", key+" must be true or false")

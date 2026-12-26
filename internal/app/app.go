@@ -236,11 +236,6 @@ func New(ctx context.Context, options Options) (*App, error) {
 					srv.NotifyRemoteLibrarySynced(libraryID)
 				}
 			},
-			OnUnionRefresh: func(unionLibraryID string) {
-				if srv := httpSrvRef.Load(); srv != nil {
-					srv.NotifyRemoteLibrarySynced(unionLibraryID)
-				}
-			},
 			OnSeriesCoverChanged: func(libraryID, remoteSeriesID string) {
 				if thumbs := thumbsRef.Load(); thumbs != nil {
 					thumbs.InvalidateVirtualCover(libraryID, "series", remoteSeriesID)
@@ -1420,7 +1415,7 @@ type remoteMountArchiveAdapter struct {
 func (a *remoteMountArchiveAdapter) ListVirtualPages(ctx context.Context, lib database.Library, book database.Book) ([]archive.VirtualPageMeta, error) {
 	pages, err := a.mgr.ListVirtualPages(ctx, lib, book)
 	if err != nil {
-		return nil, err
+		return nil, mapRemoteMountArchiveErr(err)
 	}
 	out := make([]archive.VirtualPageMeta, len(pages))
 	for i, p := range pages {
@@ -1438,13 +1433,53 @@ func (a *remoteMountArchiveAdapter) ListVirtualPages(ctx context.Context, lib da
 func (a *remoteMountArchiveAdapter) ReadVirtualPage(ctx context.Context, lib database.Library, book database.Book, pageNum int) (archive.VirtualPageContent, error) {
 	data, err := a.mgr.ReadVirtualPage(ctx, lib, book, pageNum)
 	if err != nil {
-		return archive.VirtualPageContent{}, err
+		return archive.VirtualPageContent{}, mapRemoteMountArchiveErr(err)
 	}
 	return archive.VirtualPageContent{
 		Data:      data.Data,
 		MediaType: data.MediaType,
 		FileName:  data.FileName,
 	}, nil
+}
+
+func (a *remoteMountArchiveAdapter) UnlockVirtualBook(ctx context.Context, lib database.Library, book database.Book, password string) (int, error) {
+	n, err := a.mgr.UnlockVirtualBook(ctx, lib, book, password)
+	if err != nil {
+		return 0, mapRemoteMountArchiveErr(err)
+	}
+	return n, nil
+}
+
+func (a *remoteMountArchiveAdapter) OpenVirtualBookStream(ctx context.Context, lib database.Library, book database.Book) (archive.VirtualBookStream, error) {
+	stream, err := a.mgr.OpenVirtualBookStream(ctx, lib, book)
+	if err != nil {
+		return archive.VirtualBookStream{}, mapRemoteMountArchiveErr(err)
+	}
+	return archive.VirtualBookStream{
+		Body:        stream.Body,
+		ContentType: stream.ContentType,
+		FileName:    stream.FileName,
+		Size:        stream.Size,
+		ModTime:     stream.ModTime,
+	}, nil
+}
+
+func mapRemoteMountArchiveErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, remotemount.ErrUpstreamPasswordRequired):
+		return archive.ErrArchivePasswordRequired
+	case errors.Is(err, remotemount.ErrUpstreamPasswordInvalid):
+		return archive.ErrArchivePasswordInvalid
+	case errors.Is(err, remotemount.ErrUpstreamEPUBUnsupported):
+		return archive.ErrEPUBDRMUnsupported
+	case errors.Is(err, remotemount.ErrUpstreamUnlockUnsupported):
+		return archive.ErrVirtualUnlockUnsupported
+	default:
+		return err
+	}
 }
 
 type remoteMountThumbnailAdapter struct {

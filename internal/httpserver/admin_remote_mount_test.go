@@ -324,7 +324,6 @@ func TestAdminRemoteAccountCRUDAndProbes(t *testing.T) {
 		"authMode":      "api_key",
 		"secret":        "TOP_SECRET_MA_KEY",
 		"ratePerSecond": 8,
-		"pushProgress":  true,
 	})
 	if createRec.Code != http.StatusCreated {
 		t.Fatalf("create MA remote account status=%d body=%s", createRec.Code, createRec.Body.String())
@@ -336,7 +335,7 @@ func TestAdminRemoteAccountCRUDAndProbes(t *testing.T) {
 	if err := json.Unmarshal(createRec.Body.Bytes(), &createdMA); err != nil {
 		t.Fatalf("decode created MA: %v", err)
 	}
-	if !createdMA.HasSecret || !createdMA.PushProgress || createdMA.BaseURL != mockUpstreamMA.URL {
+	if !createdMA.HasSecret || createdMA.BaseURL != mockUpstreamMA.URL {
 		t.Fatalf("unexpected created MA account: %+v", createdMA)
 	}
 
@@ -692,25 +691,23 @@ VALUES('bk-rma','bk-rma','ser-rma',?,'rma:b1','rma:s1','','Vol01.epub',0,1,'comi
 		t.Fatalf("RecordArchiveIndexBuild loc: %v", err)
 	}
 
-	// GET and HEAD /api/v1/books/{id}/file on virtual book must return 400 VIRTUAL_BOOK_NO_ARCHIVE_FILE.
-	for _, method := range []string{http.MethodGet, http.MethodHead} {
-		rec := doRemoteMountAdminReq(srv, cookies, method, "/api/v1/books/bk-rma/file", nil)
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("%s /api/v1/books/bk-rma/file expected 400, got %d body=%s", method, rec.Code, rec.Body.String())
-		}
-		if method == http.MethodGet && errorCode(t, rec) != "VIRTUAL_BOOK_NO_ARCHIVE_FILE" {
-			t.Fatalf("GET /file code=%q, want VIRTUAL_BOOK_NO_ARCHIVE_FILE", errorCode(t, rec))
-		}
+	// HEAD /api/v1/books/{id}/file on virtual book returns 200 OK metadata with zero upstream fetches.
+	headRec := doRemoteMountAdminReq(srv, cookies, http.MethodHead, "/api/v1/books/bk-rma/file", nil)
+	if headRec.Code != http.StatusOK {
+		t.Fatalf("HEAD /api/v1/books/bk-rma/file expected 200, got %d body=%s", headRec.Code, headRec.Body.String())
+	}
+	if ct := headRec.Header().Get("Content-Type"); ct == "" {
+		t.Fatalf("HEAD /api/v1/books/bk-rma/file missing Content-Type")
 	}
 
-	// OPDS: remote_ma hides whole-file acquisition link while retaining OPDS-PSE stream; local keeps acquisition link.
+	// OPDS: remote_ma retains both PSE page stream link and whole-file download link (R3-7); local keeps acquisition link.
 	opdsRMA := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/opds/v1.2/series/ser-rma", nil)
 	if opdsRMA.Code != http.StatusOK {
 		t.Fatalf("OPDS remote_ma series status=%d body=%s", opdsRMA.Code, opdsRMA.Body.String())
 	}
 	opdsRMABody := opdsRMA.Body.String()
-	if strings.Contains(opdsRMABody, `rel="http://opds-spec.org/acquisition"`) || strings.Contains(opdsRMABody, `/api/v1/books/bk-rma/file`) {
-		t.Fatalf("OPDS for remote_ma must hide whole-file download link: %s", opdsRMABody)
+	if !strings.Contains(opdsRMABody, `/api/v1/books/bk-rma/file`) {
+		t.Fatalf("OPDS for remote_ma EPUB should expose /file acquisition link: %s", opdsRMABody)
 	}
 	if !strings.Contains(opdsRMABody, `rel="http://vaemendis.net/opds-pse/stream"`) || !strings.Contains(opdsRMABody, `pse:count="12"`) {
 		t.Fatalf("OPDS for remote_ma must keep PSE page stream link: %s", opdsRMABody)
@@ -721,7 +718,7 @@ VALUES('bk-rma','bk-rma','ser-rma',?,'rma:b1','rma:s1','','Vol01.epub',0,1,'comi
 		t.Fatalf("OPDS for local EPUB must retain acquisition link: status=%d body=%s", opdsLoc.Code, opdsLoc.Body.String())
 	}
 
-	// 3b. [P2-B3] seriesRichDetail and bookRichDetail include remoteAccountName and suppress fileDownloadUrl for virtual books!
+	// 3b. seriesRichDetail and bookRichDetail include remoteAccountName and expose restored fileDownloadUrl.
 	serDetRec := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/admin/api/series/ser-rma/detail", nil)
 	if serDetRec.Code != http.StatusOK {
 		t.Fatalf("seriesRichDetail(ser-rma) status=%d body=%s", serDetRec.Code, serDetRec.Body.String())
@@ -733,8 +730,8 @@ VALUES('bk-rma','bk-rma','ser-rma',?,'rma:b1','rma:s1','','Vol01.epub',0,1,'comi
 	}
 	if booksAny, ok := serDet["books"].([]any); !ok || len(booksAny) != 1 {
 		t.Fatalf("seriesRichDetail books unexpected: %+v", serDet["books"])
-	} else if b0, _ := booksAny[0].(map[string]any); b0["fileDownloadUrl"] != "" {
-		t.Fatalf("seriesRichDetail virtual EPUB book fileDownloadUrl = %q, want empty", b0["fileDownloadUrl"])
+	} else if b0, _ := booksAny[0].(map[string]any); b0["fileDownloadUrl"] != "/api/v1/books/bk-rma/file" {
+		t.Fatalf("seriesRichDetail virtual EPUB book fileDownloadUrl = %q, want /api/v1/books/bk-rma/file", b0["fileDownloadUrl"])
 	}
 
 	bkDetRec := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/admin/api/books/bk-rma/detail", nil)
@@ -745,124 +742,66 @@ VALUES('bk-rma','bk-rma','ser-rma',?,'rma:b1','rma:s1','','Vol01.epub',0,1,'comi
 	if bkDet["remoteAccountName"] != "MA Upstream" {
 		t.Fatalf("bookRichDetail remoteAccountName = %v, want MA Upstream", bkDet["remoteAccountName"])
 	}
-	if bkDet["fileDownloadUrl"] != "" {
-		t.Fatalf("bookRichDetail virtual EPUB fileDownloadUrl = %q, want empty", bkDet["fileDownloadUrl"])
-	}
-	if embBook, _ := bkDet["book"].(map[string]any); embBook["fileDownloadUrl"] != "" {
-		t.Fatalf("bookRichDetail embedded book.fileDownloadUrl = %q, want empty", embBook["fileDownloadUrl"])
+	if bkDet["fileDownloadUrl"] != "/api/v1/books/bk-rma/file" {
+		t.Fatalf("bookRichDetail virtual EPUB fileDownloadUrl = %q, want /api/v1/books/bk-rma/file", bkDet["fileDownloadUrl"])
 	}
 
-	// 3c. [P1-3] Mixed Union library [remote_ma (#1), local (#2)]:
-	//     - VirtualOnly.epub (only in remote_ma) hides OPDS acquisition, clears fileDownloadUrl, and rejects /file with 400
-	//     - Both.epub (remote_ma + local) retains OPDS acquisition and fileDownloadUrl!
-	_, err = store.DB().ExecContext(ctx, `
-INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
-VALUES('ser-rma-u','ser-rma-u',?,'rma:su','SharedSeries','Remote MA Lib/SharedSeries',2,?,?,'s'),
-      ('ser-loc-u','ser-loc-u','lib-phys-opds','loc:su','SharedSeries','Local Shelf/SharedSeries',1,?,?,'s')`,
-		maLib.ID, now, now, now, now)
-	if err != nil {
-		t.Fatalf("insert mixed union series: %v", err)
-	}
-	_, err = store.DB().ExecContext(ctx, `
-INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,epub_layout,created_at,updated_at,seen_scan_id)
-VALUES('bk-rma-u1','bk-rma-u1','ser-rma-u',?,'rma:u1','rma:su','','VirtualOnly.epub',0,1,'comic',?,?,'s'),
-      ('bk-rma-u2','bk-rma-u2','ser-rma-u',?,'rma:u2','rma:su','','Both.epub',0,2,'comic',?,?,'s'),
-      ('bk-loc-u2','bk-loc-u2','ser-loc-u','lib-phys-opds','/SharedSeries/Both.epub','loc:su','','Both.epub',4096,2,'comic',?,?,'s')`,
-		maLib.ID, now, now, maLib.ID, now, now, now, now)
-	if err != nil {
-		t.Fatalf("insert mixed union books: %v", err)
-	}
-	mixedUnion, _, err := store.CreateUnionLibrary(ctx, "Mixed OPDS Union", true, []string{maLib.ID, localLib.ID})
-	if err != nil {
-		t.Fatalf("CreateUnionLibrary(mixed OPDS): %v", err)
-	}
-	mixedSeriesList, _, err := store.SeriesPage(ctx, database.SeriesQuery{LibraryIDs: []string{mixedUnion.ID}, Unpaged: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var sharedSeries database.Series
-	for _, sr := range mixedSeriesList {
-		if sr.Name == "SharedSeries" {
-			sharedSeries = sr
-			break
-		}
-	}
-	if sharedSeries.ID == "" {
-		t.Fatalf("SharedSeries not materialized in mixed union: %+v", mixedSeriesList)
-	}
-	mixedBooks, _, err := store.BooksPage(ctx, database.BookQuery{SeriesID: sharedSeries.ID, Unpaged: true})
-	if err != nil || len(mixedBooks) != 2 {
-		t.Fatalf("mixed union books = %+v err=%v", mixedBooks, err)
-	}
-	var virtUnionBook, bothUnionBook database.Book
-	for _, b := range mixedBooks {
-		if err := store.RecordArchiveIndexBuild(ctx, b.ID, archive.BookVersion(b), `[]`, 10, time.Millisecond); err != nil {
-			t.Fatal(err)
-		}
-		if b.Name == "VirtualOnly.epub" {
-			virtUnionBook = b
-		} else if b.Name == "Both.epub" {
-			bothUnionBook = b
-		}
+	// 3c. Virtual members cannot join Union libraries (400 INVALID_UNION_LIBRARY).
+	unionBadRec := doRemoteMountAdminReq(srv, cookies, http.MethodPost, "/admin/api/libraries", map[string]any{
+		"name":             "Rejected Virtual Union",
+		"providerType":     database.ProviderUnion,
+		"memberLibraryIds": []string{maLib.ID, localLib.ID},
+	})
+	if unionBadRec.Code != http.StatusBadRequest || errorCode(t, unionBadRec) != "INVALID_UNION_LIBRARY" {
+		t.Fatalf("POST virtual union = %d %s, want 400 INVALID_UNION_LIBRARY", unionBadRec.Code, unionBadRec.Body.String())
 	}
 
-	opdsMixed := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/opds/v1.2/series/"+sharedSeries.PublicID(), nil)
-	if opdsMixed.Code != http.StatusOK {
-		t.Fatalf("OPDS mixed union series status=%d body=%s", opdsMixed.Code, opdsMixed.Body.String())
-	}
-	opdsMixedBody := opdsMixed.Body.String()
-	if strings.Contains(opdsMixedBody, "/api/v1/books/"+virtUnionBook.PublicID()+"/file") {
-		t.Fatalf("OPDS mixed union must hide acquisition link for virtual-only book %s: %s", virtUnionBook.PublicID(), opdsMixedBody)
-	}
-	if !strings.Contains(opdsMixedBody, "/api/v1/books/"+bothUnionBook.PublicID()+"/file") {
-		t.Fatalf("OPDS mixed union must retain acquisition link for physical-backed book %s: %s", bothUnionBook.PublicID(), opdsMixedBody)
-	}
-	if !strings.Contains(opdsMixedBody, "/opds/v1.2/books/"+virtUnionBook.PublicID()+"/pages/{pageNumber}") {
-		t.Fatalf("OPDS mixed union must retain PSE stream for virtual-only book %s: %s", virtUnionBook.PublicID(), opdsMixedBody)
+	// 3d. AdminOnlyVisibility: assigning remote_ma to a sub-user returns 400 ADMIN_ONLY_LIBRARY_FORBIDDEN.
+	badUserRec := doRemoteMountAdminReq(srv, cookies, http.MethodPost, "/admin/api/users", map[string]any{
+		"username":          "sub-rma-denied",
+		"password":          "ValidPass123!",
+		"allLibraries":      false,
+		"allowedLibraryIds": []string{maLib.ID},
+	})
+	if badUserRec.Code != http.StatusBadRequest || errorCode(t, badUserRec) != "ADMIN_ONLY_LIBRARY_FORBIDDEN" {
+		t.Fatalf("POST user with remote_ma = %d %s, want 400 ADMIN_ONLY_LIBRARY_FORBIDDEN", badUserRec.Code, badUserRec.Body.String())
 	}
 
-	// Single-book OPDS & /file & bookRichDetail on virtual-only union book
-	virtFileRec := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/api/v1/books/"+virtUnionBook.PublicID()+"/file", nil)
-	if virtFileRec.Code != http.StatusBadRequest || errorCode(t, virtFileRec) != "VIRTUAL_BOOK_NO_ARCHIVE_FILE" {
-		t.Fatalf("GET /file on virtual-only union book = %d %s, want 400 VIRTUAL_BOOK_NO_ARCHIVE_FILE", virtFileRec.Code, virtFileRec.Body.String())
+	// 3e. Admin library list includes mountAccessSummary {viewers, mounters}.
+	libsRec := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/admin/api/libraries", nil)
+	if libsRec.Code != http.StatusOK {
+		t.Fatalf("GET /admin/api/libraries status=%d body=%s", libsRec.Code, libsRec.Body.String())
 	}
-	virtDetRec := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/admin/api/books/"+virtUnionBook.PublicID()+"/detail", nil)
-	if virtDetRec.Code != http.StatusOK {
-		t.Fatalf("bookRichDetail(virtual-only union) status=%d body=%s", virtDetRec.Code, virtDetRec.Body.String())
+	var adminLibs []map[string]any
+	if err := json.Unmarshal(libsRec.Body.Bytes(), &adminLibs); err != nil {
+		t.Fatalf("decode admin libraries: %v", err)
 	}
-	virtDet := decodeJSONMap(t, virtDetRec)
-	if virtDet["fileDownloadUrl"] != "" {
-		t.Fatalf("bookRichDetail virtual-only union book fileDownloadUrl = %q, want empty", virtDet["fileDownloadUrl"])
+	foundSummary := false
+	for _, row := range adminLibs {
+		if row["id"] == localLib.PublicID() {
+			if summary, ok := row["mountAccessSummary"].(map[string]any); ok {
+				if _, hasViewers := summary["viewers"]; hasViewers {
+					if _, hasMounters := summary["mounters"]; hasMounters {
+						foundSummary = true
+					}
+				}
+			}
+		}
 	}
-	bothDetRec := doRemoteMountAdminReq(srv, cookies, http.MethodGet, "/admin/api/books/"+bothUnionBook.PublicID()+"/detail", nil)
-	if bothDetRec.Code != http.StatusOK {
-		t.Fatalf("bookRichDetail(both union) status=%d body=%s", bothDetRec.Code, bothDetRec.Body.String())
-	}
-	bothDet := decodeJSONMap(t, bothDetRec)
-	if bothDet["fileDownloadUrl"] != "/api/v1/books/"+bothUnionBook.PublicID()+"/file" {
-		t.Fatalf("bookRichDetail physical-backed union book fileDownloadUrl = %q, want /api/v1/books/%s/file", bothDet["fileDownloadUrl"], bothUnionBook.PublicID())
+	if !foundSummary {
+		t.Fatalf("GET /admin/api/libraries missing mountAccessSummary on localLib: %s", libsRec.Body.String())
 	}
 
 	// 4. libraryStorageCaps skips remote mount cover extraction.
 	if hasL, hasR := libraryStorageCaps(maLib); hasL || hasR {
 		t.Fatalf("libraryStorageCaps(remote_ma) = (%v, %v), want (false, false)", hasL, hasR)
 	}
-	if hasL, hasR := libraryStorageCaps(database.Library{
-		ProviderType: database.ProviderUnion,
-		UnionLayers: []database.UnionLayer{
-			{ProviderType: database.ProviderLocal},
-			{ProviderType: database.ProviderRemoteMA},
-		},
-	}); !hasL || hasR {
-		t.Fatalf("libraryStorageCaps(union[local+remote_ma]) = (%v, %v), want (true, false)", hasL, hasR)
-	}
 	if hasL, hasR := libraryStorageCaps(
 		database.Library{ProviderType: database.ProviderUnion},
 		database.UnionLayerProviderSummary{ProviderType: database.ProviderLocal, Enabled: false},
 		database.UnionLayerProviderSummary{ProviderType: database.ProviderWebDAV, Enabled: false},
-		database.UnionLayerProviderSummary{ProviderType: database.ProviderRemoteMA, Enabled: true},
 	); hasL || hasR {
-		t.Fatalf("libraryStorageCaps(disabled physical + enabled remote_ma) = (%v, %v), want (false, false)", hasL, hasR)
+		t.Fatalf("libraryStorageCaps(disabled physical layers) = (%v, %v), want (false, false)", hasL, hasR)
 	}
 
 	// 5. Agent manifest includes remote_ma and suwayomi in providers.

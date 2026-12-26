@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 var duplicateAuditTempFileConnCount atomic.Int64 // observability counter for tests
@@ -182,7 +184,7 @@ ORDER BY name COLLATE NOCASE ASC, id ASC`, Provider115, ProviderLocal, ProviderW
 		if err := rows.Scan(&lib.ID, &lib.ShortID, &lib.Name, &lib.ProviderType); err != nil {
 			return nil, err
 		}
-		if !IsPhysicalArchiveProvider((Library{ProviderType: lib.ProviderType}).EffectiveProvider()) {
+		if !providercap.Spec(lib.ProviderType).SupportsDuplicateAudit {
 			continue
 		}
 		if requested != nil {

@@ -490,12 +490,7 @@ func TestRemoteMASSEAndDebouncedProgressPush(t *testing.T) {
 	var (
 		mu             sync.Mutex
 		bookCountState = 1
-		progressCalls  int
-		lastPage       int
-		lastCompleted  bool
-		lastClientTS   string
 	)
-	progressDone := make(chan struct{}, 4)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(HeaderMAInstanceID, "upstream-sse-inst")
@@ -554,27 +549,6 @@ func TestRemoteMASSEAndDebouncedProgressPush(t *testing.T) {
 					},
 				},
 			})
-		case "/api/v1/books/BK1/read-progress":
-			if r.Method != http.MethodPatch {
-				http.Error(w, "method", http.StatusMethodNotAllowed)
-				return
-			}
-			var body struct {
-				Page      int  `json:"page"`
-				Completed bool `json:"completed"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			mu.Lock()
-			progressCalls++
-			lastPage = body.Page
-			lastCompleted = body.Completed
-			lastClientTS = r.Header.Get("X-FK115-Progress-Client-Updated-At")
-			mu.Unlock()
-			w.WriteHeader(http.StatusNoContent)
-			select {
-			case progressDone <- struct{}{}:
-			default:
-			}
 		default:
 			http.NotFound(w, r)
 		}
@@ -585,7 +559,6 @@ func TestRemoteMASSEAndDebouncedProgressPush(t *testing.T) {
 	mgr := New(store, cacheMgr, slog.Default(),
 		WithAllowLoopbackForTest(true),
 		WithStartupDelay(10*time.Millisecond),
-		WithProgressDebounce(60*time.Millisecond),
 		WithSSEBackoff(20*time.Millisecond, 100*time.Millisecond),
 		WithLocalServerHooks(LocalServerHooks{
 			OnLibrarySynced: func(_ string, counts SyncCounts) {
@@ -605,7 +578,6 @@ func TestRemoteMASSEAndDebouncedProgressPush(t *testing.T) {
 		AuthMode:      database.RemoteAuthModeAPIKey,
 		Secret:        "sse-key",
 		RatePerSecond: 30,
-		PushProgress:  false,
 	}, false)
 	if err != nil {
 		t.Fatalf("UpsertRemoteAccount: %v", err)
@@ -658,43 +630,6 @@ func TestRemoteMASSEAndDebouncedProgressPush(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for SSE-triggered sync")
 	}
-
-	// Progress push disabled by default -> 0 upstream calls.
-	book := database.Book{ID: "bk1", LibraryID: lib.ID, FileID: PrefixRMABook + "BK1"}
-	mgr.EnqueueProgressPush("admin", lib, book, 5, false, time.Now().UTC())
-	time.Sleep(120 * time.Millisecond)
-	mu.Lock()
-	if progressCalls != 0 {
-		t.Fatalf("expected 0 progress pushes when push_progress=false, got %d", progressCalls)
-	}
-	mu.Unlock()
-
-	// Enable PushProgress -> burst of 4 updates coalesces into 1 PATCH carrying latest page & RFC3339Nano timestamp.
-	acct.PushProgress = true
-	if _, err := store.UpsertRemoteAccount(ctx, acct, true); err != nil {
-		t.Fatalf("enable PushProgress: %v", err)
-	}
-	t0 := time.Now().UTC()
-	mgr.EnqueueProgressPush("admin", lib, book, 3, false, t0)
-	mgr.EnqueueProgressPush("admin", lib, book, 7, false, t0.Add(10*time.Millisecond))
-	mgr.EnqueueProgressPush("admin", lib, book, 12, true, t0.Add(20*time.Millisecond))
-	// Out-of-order older timestamp must not clobber newer pending state.
-	mgr.EnqueueProgressPush("admin", lib, book, 2, false, t0.Add(-5*time.Second))
-
-	select {
-	case <-progressDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for debounced progress push")
-	}
-	time.Sleep(100 * time.Millisecond)
-	mu.Lock()
-	if progressCalls != 1 || lastPage != 12 || !lastCompleted {
-		t.Fatalf("coalesced progress push = calls:%d page:%d completed:%v, want (1, 12, true)", progressCalls, lastPage, lastCompleted)
-	}
-	if _, parseErr := time.Parse(time.RFC3339Nano, lastClientTS); parseErr != nil {
-		t.Fatalf("invalid X-FK115-Progress-Client-Updated-At %q: %v", lastClientTS, parseErr)
-	}
-	mu.Unlock()
 }
 
 func TestSuwayomiSyncMultiScanlatorLazyFetchAndCorruptImageGuard(t *testing.T) {
@@ -1178,11 +1113,10 @@ func TestManagerCloseFastWithZeroGoroutineLeaks(t *testing.T) {
 	defer suwServer.Close()
 
 	acctMA, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
-		Name:         "Hang MA",
-		Kind:         database.RemoteAccountKindMangaAlpha,
-		BaseURL:      sseServer.URL,
-		AuthMode:     database.RemoteAuthModeNone,
-		PushProgress: true,
+		Name:     "Hang MA",
+		Kind:     database.RemoteAccountKindMangaAlpha,
+		BaseURL:  sseServer.URL,
+		AuthMode: database.RemoteAuthModeNone,
 	}, false)
 	if err != nil {
 		t.Fatalf("UpsertRemoteAccount(MA): %v", err)
@@ -1214,7 +1148,6 @@ func TestManagerCloseFastWithZeroGoroutineLeaks(t *testing.T) {
 		WithAllowLoopbackForTest(true),
 		WithStartupDelay(5*time.Millisecond),
 		WithSuwayomiPollInterval(30*time.Millisecond),
-		WithProgressDebounce(5*time.Second),
 	)
 	// New must not spawn any background goroutines.
 	if got := runtime.NumGoroutine(); got > baseGoroutines+1 {
@@ -1227,10 +1160,6 @@ func TestManagerCloseFastWithZeroGoroutineLeaks(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for SSE watcher to connect")
 	}
-
-	// Queue a pending progress push with a long 5s debounce to verify Close aborts it immediately.
-	libMA, _ := store.LibraryBasic(ctx, "lib_hang_ma")
-	mgr.EnqueueProgressPush("admin", libMA, database.Book{ID: "b1", LibraryID: libMA.ID, FileID: PrefixRMABook + "BK1"}, 1, false, time.Now().UTC())
 
 	closeStart := time.Now()
 	if err := mgr.Close(); err != nil {
@@ -1399,7 +1328,7 @@ func TestSuwayomiBearerAuthRefreshAndWatcherAutoSleep(t *testing.T) {
 	}
 }
 
-func TestRemoteMountUnionMergeCompatibility(t *testing.T) {
+func TestRemoteMountUnionRejectedFailClosed(t *testing.T) {
 	ctx := context.Background()
 	store, cacheMgr := openTestEnv(t)
 
@@ -1447,44 +1376,20 @@ func TestRemoteMountUnionMergeCompatibility(t *testing.T) {
 		t.Fatalf("UpsertLibrary(rma): %v", err)
 	}
 
-	// Seed 1 overlapping volume in local library.
-	now := database.FormatBatchMillis(time.Now().UTC())
-	if err := store.WithTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
-VALUES('ser_loc_1','ser_loc_1','lib_local_u','local:Shared Series','Shared Series','LocalRoot/Shared Series',1,?,?,'s')`, now, now); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `
-INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
-VALUES('bk_loc_1','bk_loc_1','ser_loc_1','lib_local_u','Shared Series/Vol.01.cbz','local:Shared Series','Vol.01.cbz',500,'','l-sha1',1,?,?,'s')`, now, now)
-		return err
-	}); err != nil {
-		t.Fatalf("seed local book: %v", err)
+	if _, _, err := store.CreateUnionLibrary(ctx, "Merged Union", true, []string{"lib_local_u", "lib_rma_u"}); !errors.Is(err, database.ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary with virtual remote_ma err = %v, want ErrUnionVirtualMember", err)
 	}
 
-	unionLib, _, err := store.CreateUnionLibrary(ctx, "Merged Union", true, []string{"lib_local_u", "lib_rma_u"})
-	if err != nil {
-		t.Fatalf("CreateUnionLibrary: %v", err)
-	}
-
+	// Standalone remote_ma library still syncs normally.
 	libRMA, err := store.LibraryBasic(ctx, "lib_rma_u")
 	if err != nil {
 		t.Fatalf("LibraryBasic: %v", err)
 	}
-	if _, err := mgr.SyncLibrary(ctx, libRMA); err != nil {
+	counts, err := mgr.SyncLibrary(ctx, libRMA)
+	if err != nil {
 		t.Fatalf("SyncLibrary(rma): %v", err)
 	}
-
-	// Verify union library automatically refreshed and merged Local Vol.01 + Remote Vol.01/Vol.02 into 1 series with 2 books!
-	var unionSeriesCnt, unionBookCnt int
-	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM series WHERE library_id=?`, unionLib.ID).Scan(&unionSeriesCnt); err != nil {
-		t.Fatalf("query union series: %v", err)
-	}
-	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, unionLib.ID).Scan(&unionBookCnt); err != nil {
-		t.Fatalf("query union books: %v", err)
-	}
-	if unionSeriesCnt != 1 || unionBookCnt != 2 {
-		t.Fatalf("merged union counts = (series:%d, books:%d), want (1, 2)", unionSeriesCnt, unionBookCnt)
+	if counts.Series != 1 || counts.Books != 2 {
+		t.Fatalf("standalone rma counts = %+v, want series=1 books=2", counts)
 	}
 }

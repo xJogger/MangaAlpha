@@ -21,6 +21,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/gdrive"
 	"github.com/xJogger/fake-komga-115/internal/netlimit"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
@@ -189,14 +190,14 @@ func (s *Service) resolveCandidates(ctx context.Context, book database.Book) ([]
 				if i < len(srcMeta) {
 					provider = srcMeta[i].ProviderType
 				}
-				eff := (database.Library{ProviderType: provider}).EffectiveProvider()
+				caps := providercap.Spec(provider)
 				if localOnly {
-					if eff == database.ProviderLocal {
+					if caps.SupportsLocalDirectFD {
 						filtered = append(filtered, cand)
 					}
 					continue
 				}
-				if database.IsPhysicalArchiveProvider(eff) {
+				if caps.HasPhysicalArchiveBytes {
 					filtered = append(filtered, cand)
 				}
 			}
@@ -228,29 +229,20 @@ func (s *Service) resolveCandidates(ctx context.Context, book database.Book) ([]
 				}
 				return nil, false, sql.ErrNoRows
 			}
-			eff := lib.EffectiveProvider()
+			caps := lib.Caps()
 			if localOnly {
-				if eff != database.ProviderLocal {
+				if !caps.SupportsLocalDirectFD {
 					return nil, false, ErrLocalReplicaUnavailable
 				}
 				return []database.Book{book}, false, nil
 			}
-			if database.IsRemoteMountProvider(eff) {
+			if caps.IsVirtualRemoteMount {
 				return nil, false, ErrVirtualRemoteBook
 			}
-			if eff == database.ProviderUnion {
-				layers, layerErr := s.store.UnionLibraryLayerProviders(ctx, lib.ID)
-				if layerErr != nil {
-					return nil, false, layerErr
-				}
-				for _, layer := range layers {
-					if database.IsRemoteMountProvider(layer.ProviderType) {
-						return nil, false, ErrVirtualRemoteBook
-					}
-				}
+			if caps.IsUnion {
 				return nil, false, sql.ErrNoRows
 			}
-			if !database.IsPhysicalArchiveProvider(eff) {
+			if !caps.HasPhysicalArchiveBytes {
 				return nil, false, ErrVirtualRemoteBook
 			}
 			return []database.Book{book}, false, nil
@@ -678,6 +670,23 @@ func (s *Service) VerifyAndBindBookPassword(ctx context.Context, book database.B
 	}
 	if password == "" {
 		return 0, ErrArchivePasswordRequired
+	}
+	// Virtual remote books never write to downstream archive_passwords; remote_ma
+	// proxies verification to upstream while suwayomi fails closed.
+	if lib, isVirtual, vErr := s.resolveVirtualLibrary(ctx, book); isVirtual {
+		if vErr != nil {
+			return 0, vErr
+		}
+		if !lib.Caps().SupportsUpstreamPasswordProxy {
+			return 0, ErrVirtualUnlockUnsupported
+		}
+		vp := s.virtualMediaProvider()
+		if vp == nil {
+			return 0, ErrVirtualUnlockUnsupported
+		}
+		return vp.UnlockVirtualBook(ctx, lib, book, password)
+	} else if vErr != nil {
+		return 0, vErr
 	}
 	verifyCtx := withServiceLifecycle(WithPhysicalArchiveOnly(WithExplicitArchivePassword(withLogicalBookContext(ctx, book), password)), s.lifecycle)
 	candidates, isUnion, err := s.resolveCandidates(ctx, book)

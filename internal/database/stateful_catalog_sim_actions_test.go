@@ -371,6 +371,11 @@ func (e *simEnv) actCreateOrToggleLibrary(act simAction) error {
 				ID: libID, Name: "LocalSim", ProviderType: database.ProviderLocal,
 				RootCID: "local:" + e.localRoot, RootPath: e.localRoot, Enabled: true,
 			}
+		case simLibLocal2:
+			item = database.Library{
+				ID: libID, Name: "LocalSim2", ProviderType: database.ProviderLocal,
+				RootCID: "local:" + e.localRoot2, RootPath: e.localRoot2, Enabled: true,
+			}
 		case simLibGDCrypt:
 			item = database.Library{
 				ID: libID, Name: "GDriveCryptSim", ProviderType: database.ProviderGDrive,
@@ -428,13 +433,14 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 	libID := simBaseLibs[act.LibIdx%len(simBaseLibs)]
 	spec := simSeriesPool[act.SerIdx%len(simSeriesPool)]
 	up := e.ref.upstream[libID]
-	rootName := path.Base(e.localRoot)
-	if libID != simLibLocal {
-		rootName = libID
+	isLocal := libID == simLibLocal || libID == simLibLocal2
+	rootName := libID
+	if isLocal {
+		rootName = path.Base(e.localRootFor(libID))
 	}
 
 	// Occasionally move a book across directories in local plaintext source.
-	if libID == simLibLocal && !act.FlagA && act.FlagB && act.ParamA%5 == 0 {
+	if isLocal && !act.FlagA && act.FlagB && act.ParamA%5 == 0 {
 		if srcSer, ok := up[spec.key]; ok && len(srcSer.books) > 0 {
 			dstSpec := simSeriesPool[(act.SerIdx+1)%len(simSeriesPool)]
 			if dstSpec.key != spec.key {
@@ -446,7 +452,7 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 				srcFid := fids[act.BookIdx%len(fids)]
 				moved := srcSer.books[srcFid]
 				delete(srcSer.books, srcFid)
-				e.removeLocalTrapFile(srcFid)
+				e.removeLocalTrapFileFor(libID, srcFid)
 				if len(srcSer.books) == 0 {
 					delete(up, spec.key)
 				}
@@ -463,10 +469,10 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 				for oldFid, oldBook := range dstSer.books {
 					if oldFid != dstFid && oldBook.name == moved.name {
 						delete(dstSer.books, oldFid)
-						e.removeLocalTrapFile(oldFid)
+						e.removeLocalTrapFileFor(libID, oldFid)
 					}
 				}
-				e.writeLocalTrapFile(dstFid)
+				e.writeLocalTrapFileFor(libID, dstFid)
 				dstSer.books[dstFid] = &refUpstreamBook{
 					fileID: dstFid, name: moved.name, size: moved.size,
 					sha1: moved.sha1, numberSort: moved.numberSort, modTime: e.nextModTime(),
@@ -497,8 +503,8 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 				slices.Sort(fids)
 				victim := fids[act.BookIdx%len(fids)]
 				delete(existing.books, victim)
-				if libID == simLibLocal {
-					e.removeLocalTrapFile(victim)
+				if isLocal {
+					e.removeLocalTrapFileFor(libID, victim)
 				}
 				if len(existing.books) == 0 {
 					delete(up, spec.key)
@@ -507,9 +513,9 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 				return nil
 			}
 			// Remove entire series.
-			if libID == simLibLocal {
+			if isLocal {
 				for fid := range existing.books {
-					e.removeLocalTrapFile(fid)
+					e.removeLocalTrapFileFor(libID, fid)
 				}
 			}
 			delete(up, spec.key)
@@ -552,12 +558,12 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 	)
 
 	switch libID {
-	case simLibLocal:
+	case simLibLocal, simLibLocal2:
 		bName = fmt.Sprintf("Vol_%02d.cbz", slot)
 		fid = spec.key + "/" + bName
 		size = int64(4096 * slot)
-		sha1 = fmt.Sprintf("loc-%s-%d-%d", spec.key, slot, act.ParamA%4)
-		e.writeLocalTrapFile(fid)
+		sha1 = fmt.Sprintf("%s-%s-%d-%d", libID, spec.key, slot, act.ParamA%4)
+		e.writeLocalTrapFileFor(libID, fid)
 	case simLibGDCrypt:
 		bName = fmt.Sprintf("Vol_%02d.cbz", slot)
 		fid = fmt.Sprintf("gd-%s-v%02d", spec.maID, slot)
@@ -601,8 +607,8 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 	for oldFid, oldBook := range us.books {
 		if oldFid != fid && oldBook.name == bName {
 			delete(us.books, oldFid)
-			if libID == simLibLocal {
-				e.removeLocalTrapFile(oldFid)
+			if isLocal {
+				e.removeLocalTrapFileFor(libID, oldFid)
 			}
 		}
 	}
@@ -639,16 +645,16 @@ func (e *simEnv) actRunFullScan(act simAction) (bool, error) {
 	}
 	if act.FlagA && act.ParamA%8 == 0 && existingBooks > 0 {
 		switch libID {
-		case simLibLocal:
+		case simLibLocal, simLibLocal2:
 			if err := os.MkdirAll(e.emptyRoot, 0o755); err != nil {
 				return false, err
 			}
-			// Temporarily point lib_local to emptyRoot and run REAL scanner.Manager!
+			origRoot := e.localRootFor(libID)
 			if _, err := e.store.DB().ExecContext(e.ctx, `UPDATE libraries SET root_path=? WHERE id=?`, e.emptyRoot, libID); err != nil {
 				return false, err
 			}
 			defer func() {
-				_, _ = e.store.DB().ExecContext(e.ctx, `UPDATE libraries SET root_path=? WHERE id=?`, e.localRoot, libID)
+				_, _ = e.store.DB().ExecContext(e.ctx, `UPDATE libraries SET root_path=? WHERE id=?`, origRoot, libID)
 			}()
 			if err := e.runEmptyRootScannerFault(libID, nil, existingBooks); err != nil {
 				return false, err
@@ -713,7 +719,7 @@ func (e *simEnv) actRunFullScan(act simAction) (bool, error) {
 	}
 
 	up := e.ref.upstream[libID]
-	if libID == simLibLocal || libID == simLibGDCrypt {
+	if libID == simLibLocal || libID == simLibLocal2 || libID == simLibGDCrypt {
 		if len(up) == 0 && len(lib.series) == 0 && !act.FlagB {
 			return true, nil
 		}
@@ -1017,8 +1023,8 @@ func (e *simEnv) actCommitScopedRefresh(act simAction) (bool, error) {
 
 	// Local plaintext library: execute real CommitScopedRefresh on one directory.
 	spec := simSeriesPool[act.SerIdx%len(simSeriesPool)]
-	up := e.ref.upstream[simLibLocal]
-	rootName := path.Base(e.localRoot)
+	up := e.ref.upstream[libID]
+	rootName := path.Base(e.localRootFor(libID))
 	var files []database.ScopedRefreshFile
 	if us, ok := up[spec.key]; ok {
 		for _, ub := range us.books {
@@ -1033,7 +1039,7 @@ func (e *simEnv) actCommitScopedRefresh(act simAction) (bool, error) {
 		}
 	}
 	res, err := e.store.CommitScopedRefresh(e.ctx, database.ScopedRefreshRequest{
-		LibraryID: simLibLocal,
+		LibraryID: libID,
 		Dirs: []database.ScopedRefreshDir{{
 			ParentCID:    spec.key,
 			DirName:      spec.name,
@@ -1043,12 +1049,12 @@ func (e *simEnv) actCommitScopedRefresh(act simAction) (bool, error) {
 		}},
 	})
 	if err != nil {
-		return false, fmt.Errorf("CommitScopedRefresh(local, %s): %w", spec.key, err)
+		return false, fmt.Errorf("CommitScopedRefresh(%s, %s): %w", libID, spec.key, err)
 	}
 	if !res.Changed {
 		return true, nil
 	}
-	// Update only spec.key in refCatalogModel for lib_local!
+	// Update only spec.key in refCatalogModel for libID!
 	desired := make(map[string]*refUpstreamSeries, len(lib.series)+1)
 	for k, s := range lib.series {
 		if k == spec.key {
@@ -1069,11 +1075,15 @@ func (e *simEnv) actCommitScopedRefresh(act simAction) (bool, error) {
 	if us, ok := up[spec.key]; ok && len(us.books) > 0 {
 		desired[spec.key] = us
 	}
-	if err := e.syncRefLibraryFromCommit(simLibLocal, desired); err != nil {
+	if err := e.syncRefLibraryFromCommit(libID, desired); err != nil {
 		return false, err
 	}
-	if e.ref.isUnionMember(simLibLocal) {
-		if _, err := e.store.RefreshUnionSeriesKeys(e.ctx, e.ref.unionID, []string{spec.key}); err != nil {
+	if e.ref.isUnionMember(libID) {
+		refreshKeys := res.AffectedUnionKeys
+		if len(refreshKeys) == 0 {
+			refreshKeys = []string{spec.key}
+		}
+		if _, err := e.store.RefreshUnionSeriesKeys(e.ctx, e.ref.unionID, refreshKeys); err != nil {
 			return false, fmt.Errorf("RefreshUnionSeriesKeys after scoped refresh: %w", err)
 		}
 		if err := e.syncRefUnionFromMembers(); err != nil {
@@ -1084,27 +1094,51 @@ func (e *simEnv) actCommitScopedRefresh(act simAction) (bool, error) {
 }
 
 func (e *simEnv) actMutateUnionLayers(act simAction) error {
-	var created []string
-	for _, lid := range simBaseLibs {
+	var physCreated []string
+	for _, lid := range simPhysicalBaseLibs {
 		if e.ref.libs[lid].created {
-			created = append(created, lid)
+			physCreated = append(physCreated, lid)
 		}
 	}
-	if len(created) == 0 {
+	var virtCreated []string
+	for _, lid := range simVirtualBaseLibs {
+		if e.ref.libs[lid].created {
+			virtCreated = append(virtCreated, lid)
+		}
+	}
+
+	// Verify 100% rejection whenever a virtual library (remote_ma / suwayomi) attempts to enter a Union.
+	if len(virtCreated) > 0 {
+		virtID := virtCreated[act.ParamA%len(virtCreated)]
+		badMembers := []string{virtID}
+		if len(physCreated) > 0 {
+			badMembers = append([]string{physCreated[0]}, virtID)
+		}
+		if !e.ref.unionCreated {
+			if _, _, err := e.store.CreateUnionLibrary(e.ctx, "RejectedVirtUnion", true, badMembers); !errors.Is(err, database.ErrUnionVirtualMember) {
+				return fmt.Errorf("CreateUnionLibrary(%v) = %v, want ErrUnionVirtualMember", badMembers, err)
+			}
+		} else {
+			if _, _, err := e.store.UpdateUnionLibrary(e.ctx, e.ref.unionID, nil, nil, badMembers); !errors.Is(err, database.ErrUnionVirtualMember) {
+				return fmt.Errorf("UpdateUnionLibrary(%v) = %v, want ErrUnionVirtualMember", badMembers, err)
+			}
+		}
+	}
+
+	if len(physCreated) == 0 {
 		return nil
 	}
 
-	// Deterministic subset & priority permutation from act.Mask and act.ParamA.
-	members := make([]string, 0, len(created))
-	for i, lid := range created {
+	// Deterministic physical subset & priority permutation from act.Mask and act.ParamA (up to 3 physical layers).
+	members := make([]string, 0, len(physCreated))
+	for i, lid := range physCreated {
 		if (act.Mask>>uint(i))&1 == 1 {
 			members = append(members, lid)
 		}
 	}
 	if len(members) == 0 {
-		members = append(members, created[act.ParamA%len(created)])
+		members = append(members, physCreated[act.ParamA%len(physCreated)])
 	}
-	// Rotate priority order deterministically.
 	shift := act.ParamB % len(members)
 	members = append(members[shift:], members[:shift]...)
 
@@ -1146,7 +1180,7 @@ func (e *simEnv) actMutateUnionLayers(act simAction) error {
 func (e *simEnv) actCalibrateColdBookSize(act simAction) error {
 	// Prefer a cold book (needCalibration or size==0) in gdrive+crypt, else any physical book.
 	var target *refBook
-	for _, lid := range []string{simLibGDCrypt, simLibLocal} {
+	for _, lid := range []string{simLibGDCrypt, simLibLocal, simLibLocal2} {
 		for _, s := range e.ref.libs[lid].series {
 			for _, b := range s.books {
 				if b.needCalibration || b.size == 0 {
@@ -1890,8 +1924,26 @@ func (e *simEnv) actDeleteAndRestoreSuwayomiZeroSize() error {
 }
 
 func (e *simEnv) actMutateUserACL(act simAction) error {
+	// AdminOnlyVisibility guardrail: remote_ma must ALWAYS be rejected for non-admin users.
+	if e.ref.libs[simLibRMA].created {
+		badAllowed := []string{simLibRMA}
+		falseVal := false
+		if _, err := e.store.UpdateUser(e.ctx, simReaderID, database.UpdateUserInput{
+			AllLibraries:      &falseVal,
+			AllowedLibraryIDs: &badAllowed,
+		}); !errors.Is(err, database.ErrAdminOnlyLibraryForbidden) {
+			return fmt.Errorf("UpdateUser(assign remote_ma) = %v, want ErrAdminOnlyLibraryForbidden", err)
+		}
+		if err := e.store.SetUserLibraryCanMount(e.ctx, simReaderID, simLibRMA, true); !errors.Is(err, database.ErrAdminOnlyLibraryForbidden) {
+			return fmt.Errorf("SetUserLibraryCanMount(remote_ma) = %v, want ErrAdminOnlyLibraryForbidden", err)
+		}
+	}
+
 	var allLibIDs []string
 	for _, lid := range simBaseLibs {
+		if lid == simLibRMA {
+			continue
+		}
 		if e.ref.libs[lid].created {
 			allLibIDs = append(allLibIDs, lid)
 		}

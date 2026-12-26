@@ -416,31 +416,6 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		unionBookSources = s.publicUnionBookSourcesMap(ctx, unionBookSources, nil)
 	}
 
-	var virtualBooks map[string]bool
-	var epubBookIDs []string
-	for _, b := range books {
-		if bookEPUBFileDownloadURL(b) != "" {
-			epubBookIDs = append(epubBookIDs, b.ID)
-		}
-	}
-	if len(epubBookIDs) > 0 {
-		if s.isLibraryVirtualRemoteOnly(ctx, library) {
-			virtualBooks = make(map[string]bool, len(epubBookIDs))
-			for _, id := range epubBookIDs {
-				virtualBooks[id] = true
-			}
-		} else if library.EffectiveProvider() == database.ProviderUnion && s.libraryHasRemoteMountLayer(ctx, library) {
-			if byBook, vErr := s.store.UnionBookSourcesByIDs(ctx, epubBookIDs); vErr == nil {
-				virtualBooks = make(map[string]bool, len(epubBookIDs))
-				for _, id := range epubBookIDs {
-					if !unionBookHasPhysicalSource(byBook[id]) {
-						virtualBooks[id] = true
-					}
-				}
-			}
-		}
-	}
-
 	bookDTOList := make([]any, 0, len(books))
 	bookExtras := make(map[string]any, len(books))
 	libPubID := library.PublicID()
@@ -448,9 +423,6 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		bm := bookMetas[b.ID]
 		bookProgress, hasProgress := bookProgresses[b.ID]
 		dto := bookDTOWithLibraryPublicID(b, series, libPubID, meta, bookProgress, hasProgress, bm)
-		if virtualBooks[b.ID] {
-			dto["fileDownloadUrl"] = ""
-		}
 		if hasProgress {
 			progressDTO := dto["readProgress"].(map[string]any)
 			// Match julianday's millisecond rounding, which caps the fraction at .999.
@@ -893,10 +865,6 @@ func (s *Server) buildBookRichDetail(
 	libPubID := library.PublicID()
 	bookDTO := bookDTOWithLibraryPublicID(book, series, libPubID, seriesMeta, progress, hasProgress, bookMeta)
 	fileDownloadURL := bookEPUBFileDownloadURL(book)
-	if fileDownloadURL != "" && s.isBookVirtualRemoteWithLibrary(ctx, book, library) {
-		fileDownloadURL = ""
-		bookDTO["fileDownloadUrl"] = ""
-	}
 	return map[string]any{
 		"book":                 bookDTO,
 		"rawBookMeta":          rawBookMeta,
@@ -1018,9 +986,6 @@ func (s *Server) postBookEPUBMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	epubDownloadURL := bookEPUBFileDownloadURL(book)
-	if s.isBookVirtualRemote(ctx, book) {
-		epubDownloadURL = ""
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                   true,
 		"bookId":               book.PublicID(),

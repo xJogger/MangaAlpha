@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 const trackerNumber = `\d+(?:\.\d+)?`
@@ -67,7 +68,7 @@ func desiredTrackerProgress(snap database.BangumiTrackerSeriesSnapshot, explicit
 
 	seriesText := normalizeVolumeText(strings.TrimSpace(snap.SeriesName + " " + snap.SeriesRelativePath))
 	suwayomiBareChapters := snap.TreatBareNumbersAsChapters ||
-		(database.Library{ProviderType: snap.ProviderType}).EffectiveProvider() == database.ProviderSuwayomi
+		providercap.Spec(snap.ProviderType).BareNumberChapterAsEpisode
 
 	books := make([]trackerBookProgress, len(snap.Books))
 	bareCount, maxBare, lowerPart := 0, 0, 2.0

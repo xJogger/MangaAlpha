@@ -777,24 +777,14 @@ JOIN users u ON u.id=? AND u.enabled=1
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
 AND NOT EXISTS (SELECT 1 FROM user_hidden_libraries h WHERE h.user_id=u.id AND h.library_id=l.id)
+AND (u.role='admin' OR lower(trim(coalesce(l.provider_type,'')))<>'remote_ma')
 AND (u.all_libraries=1 OR u.role='admin' OR EXISTS (
   SELECT 1 FROM user_library_access a WHERE a.user_id=u.id AND a.library_id=l.id))
 AND (u.show_nsfw=1 AND (u.allow_nsfw=1 OR u.role='admin') OR NOT EXISTS (
   SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1))
 AND NOT (
   lower(trim(b.name)) LIKE '%.epub'
-  AND (
-    lower(trim(coalesce(l.provider_type,''))) IN ('remote_ma','suwayomi')
-    OR (
-      lower(trim(coalesce(l.provider_type,'')))='union'
-      AND NOT EXISTS (
-        SELECT 1 FROM union_book_sources ubs
-        JOIN libraries ml ON ml.id=ubs.source_library_id AND ml.enabled=1
-        WHERE ubs.union_book_id=b.id
-          AND (trim(coalesce(ml.provider_type,''))='' OR lower(trim(ml.provider_type)) IN ('115','local','webdav','gdrive'))
-      )
-    )
-  )
+  AND lower(trim(coalesce(l.provider_type,''))) IN ('remote_ma','suwayomi')
 )`
 	args = append(args, userID)
 	if scoped && !scope.EffectiveShowNSFW() {
@@ -1072,26 +1062,29 @@ func (s *Store) ResolveKoboDeletableComic(ctx context.Context, deviceID, rawBook
 	}
 
 	var (
-		targetBookID string
-		targetLibID  string
-		isNSFW       int
-		isMember     int
+		targetBookID   string
+		targetLibID    string
+		targetProvider string
+		isNSFW         int
+		isMember       int
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT b.id, b.library_id,
+SELECT b.id, b.library_id, coalesce(l.provider_type,''),
        COALESCE((SELECT sm.is_nsfw FROM series_metadata sm WHERE sm.series_id=b.series_id), 0),
        EXISTS(SELECT 1 FROM union_layers ul WHERE ul.member_library_id=b.library_id)
 FROM books b
-WHERE b.id=?`, rawBookID).Scan(&targetBookID, &targetLibID, &isNSFW, &isMember)
+LEFT JOIN libraries l ON l.id=b.library_id
+WHERE b.id=?`, rawBookID).Scan(&targetBookID, &targetLibID, &targetProvider, &isNSFW, &isMember)
 	if errors.Is(err, sql.ErrNoRows) {
 		if resolved, rErr := s.resolveShortIDOnly(ctx, s.db, "books", "idx_books_short_id", rawBookID); rErr == nil && resolved != rawBookID {
 			rawBookID = resolved
 			err = s.db.QueryRowContext(ctx, `
-SELECT b.id, b.library_id,
+SELECT b.id, b.library_id, coalesce(l.provider_type,''),
        COALESCE((SELECT sm.is_nsfw FROM series_metadata sm WHERE sm.series_id=b.series_id), 0),
        EXISTS(SELECT 1 FROM union_layers ul WHERE ul.member_library_id=b.library_id)
 FROM books b
-WHERE b.id=?`, rawBookID).Scan(&targetBookID, &targetLibID, &isNSFW, &isMember)
+LEFT JOIN libraries l ON l.id=b.library_id
+WHERE b.id=?`, rawBookID).Scan(&targetBookID, &targetLibID, &targetProvider, &isNSFW, &isMember)
 		}
 	}
 	if err != nil {
@@ -1101,26 +1094,28 @@ WHERE b.id=?`, rawBookID).Scan(&targetBookID, &targetLibID, &isNSFW, &isMember)
 	// Physical member libraries are hidden behind their owning union library on Kobo sync.
 	// Map via union_book_sources without requiring the union library to be enabled=1.
 	if isMember != 0 {
-		var unionBookID, unionLibID string
+		var unionBookID, unionLibID, unionProvider string
 		var unionNSFW int
 		uErr := s.db.QueryRowContext(ctx, `
-SELECT ub.id, ub.library_id,
+SELECT ub.id, ub.library_id, coalesce(ul.provider_type,''),
        COALESCE((SELECT sm.is_nsfw FROM series_metadata sm WHERE sm.series_id=ub.series_id), 0)
 FROM union_book_sources ubs
 JOIN books ub ON ub.id=ubs.union_book_id
+LEFT JOIN libraries ul ON ul.id=ub.library_id
 WHERE ubs.source_book_id=?
 ORDER BY ub.id ASC
-LIMIT 1`, rawBookID).Scan(&unionBookID, &unionLibID, &unionNSFW)
+LIMIT 1`, rawBookID).Scan(&unionBookID, &unionLibID, &unionProvider, &unionNSFW)
 		if uErr == nil && unionBookID != "" {
 			targetBookID = unionBookID
 			targetLibID = unionLibID
+			targetProvider = unionProvider
 			isNSFW = unionNSFW
 		} else if uErr != nil && !errors.Is(uErr, sql.ErrNoRows) {
 			return "", uErr
 		}
 	}
 
-	if !scoped || (scope.AllowsLibrary(targetLibID) && (isNSFW == 0 || scope.AllowNSFW)) {
+	if !scoped || (scope.AllowsLibraryWithProvider(targetLibID, targetProvider) && (isNSFW == 0 || scope.AllowNSFW)) {
 		return targetBookID, nil
 	}
 
@@ -1226,6 +1221,7 @@ SELECT dm.item_type, dm.item_id,
              AND l.enabled=1
              AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
              AND NOT EXISTS (SELECT 1 FROM user_hidden_libraries h WHERE h.user_id=u.id AND h.library_id=l.id)
+             AND (u.role='admin' OR lower(trim(coalesce(l.provider_type,'')))<>'remote_ma')
              AND (u.all_libraries=1 OR u.role='admin' OR EXISTS (
                SELECT 1 FROM user_library_access a WHERE a.user_id=u.id AND a.library_id=l.id))
              AND (u.show_nsfw=1 AND (u.allow_nsfw=1 OR u.role='admin') OR COALESCE(sm.is_nsfw,0)=0)
@@ -1344,6 +1340,7 @@ JOIN libraries l ON l.id=b.library_id AND l.enabled=1
 WHERE d.user_id=?
   AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
   AND NOT EXISTS (SELECT 1 FROM user_hidden_libraries h WHERE h.user_id=u.id AND h.library_id=l.id)
+  AND (u.role='admin' OR lower(trim(coalesce(l.provider_type,'')))<>'remote_ma')
   AND (u.all_libraries=1 OR u.role='admin' OR EXISTS (
     SELECT 1 FROM user_library_access a WHERE a.user_id=u.id AND a.library_id=l.id))
   AND (u.show_nsfw=1 AND (u.allow_nsfw=1 OR u.role='admin') OR NOT EXISTS (
@@ -1409,6 +1406,7 @@ func (s *Store) ListKoboDeviceDismissedItems(ctx context.Context, userID, device
 	comicWhere := `
   AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
   AND NOT EXISTS (SELECT 1 FROM user_hidden_libraries h WHERE h.user_id=u.id AND h.library_id=l.id)
+  AND (u.role='admin' OR lower(trim(coalesce(l.provider_type,'')))<>'remote_ma')
   AND (u.all_libraries=1 OR u.role='admin' OR EXISTS (
     SELECT 1 FROM user_library_access a WHERE a.user_id=u.id AND a.library_id=l.id))
   AND (u.show_nsfw=1 AND (u.allow_nsfw=1 OR u.role='admin') OR COALESCE(sm.is_nsfw,0)=0)`

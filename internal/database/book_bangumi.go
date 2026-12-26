@@ -41,19 +41,19 @@ func (s *Store) SetBookBangumiBinding(ctx context.Context, book Book, expectedPa
 	}
 	defer mtx.Rollback()
 	tx := mtx.tx
-	var libraryID, seriesID string
+	var libraryID, providerType, seriesID string
 	var parent int64
 	var nsfw, nsfwLock bool
 	err = tx.QueryRowContext(ctx, `
-SELECT b.library_id,b.series_id,coalesce(m.bgm_subject_id,0),coalesce(m.is_nsfw,0),coalesce(m.nsfw_lock,0)
+SELECT b.library_id,l.provider_type,b.series_id,coalesce(m.bgm_subject_id,0),coalesce(m.is_nsfw,0),coalesce(m.nsfw_lock,0)
 FROM books b JOIN libraries l ON l.id=b.library_id
 LEFT JOIN series_metadata m ON m.series_id=b.series_id
 WHERE b.id=? AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers WHERE member_library_id=l.id)`, book.ID).
-		Scan(&libraryID, &seriesID, &parent, &nsfw, &nsfwLock)
+		Scan(&libraryID, &providerType, &seriesID, &parent, &nsfw, &nsfwLock)
 	if err != nil {
 		return err
 	}
-	if scope, ok := UserScopeFromContext(ctx); ok && (!scope.AllowsLibrary(libraryID) || (nsfw && !scope.EffectiveShowNSFW())) {
+	if scope, ok := UserScopeFromContext(ctx); ok && (!scope.AllowsLibraryWithProvider(libraryID, providerType) || (nsfw && !scope.EffectiveShowNSFW())) {
 		return sql.ErrNoRows
 	}
 	bind := incoming.BgmSubjectID > 0

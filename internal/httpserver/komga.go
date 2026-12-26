@@ -1,5 +1,7 @@
 package httpserver
 
+// INVARIANT(§3.1, §3.6, §5.1, §5.14)
+
 import (
 	"context"
 	"crypto/sha256"
@@ -8,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -64,6 +67,7 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.With(s.withCatalogRevisionHeader).Get("/books/{bookID}", s.komgaBookByID)
 	r.Get("/books/{bookID}/file", s.komgaBookFile)
 	r.Head("/books/{bookID}/file", s.komgaBookFile)
+	r.Post("/books/{bookID}/unlock", s.unlockBookArchiveHandler)
 	r.With(s.withCatalogRevisionHeader).Get("/books/{bookID}/readlists", s.komgaBookReadLists)
 	r.With(s.withCatalogRevisionHeader).Get("/books/{bookID}/next", s.komgaBookNext)
 	r.With(s.withCatalogRevisionHeader).Get("/books/{bookID}/previous", s.komgaBookPrevious)
@@ -641,9 +645,6 @@ func (s *Server) komgaBookByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dto := bookDTOWithLibraryPublicID(book, series, s.publicLibraryID(r.Context(), book.LibraryID), seriesMeta, progress, ok, bookMeta)
-	if bookEPUBFileDownloadURL(book) != "" && s.isBookVirtualRemote(r.Context(), book) {
-		dto["fileDownloadUrl"] = ""
-	}
 	if dir := bookReadingDirectionHint(book); dir != "" {
 		w.Header().Set("X-FK115-Reading-Direction", dir)
 	}
@@ -739,15 +740,11 @@ func (s *Server) bookDTOs(r *http.Request, items []database.Book) ([]any, error)
 		return nil, err
 	}
 	libMap := s.libraryPublicIDMap(r.Context())
-	virtualEPUBs := s.virtualRemoteEPUBBookSet(r.Context(), items)
 	for _, item := range items {
 		series := seriesMap[item.SeriesID]
 		meta := metaMap[series.ID]
 		progress, hasProg := progresses[item.ID]
 		dto := bookDTOWithLibraryPublicID(item, series, publicIDOr(libMap, item.LibraryID), meta, progress, hasProg, bookMetas[item.ID])
-		if virtualEPUBs[item.ID] {
-			dto["fileDownloadUrl"] = ""
-		}
 		out = append(out, dto)
 	}
 	return out, nil
@@ -798,9 +795,6 @@ func (s *Server) komgaBookSibling(w http.ResponseWriter, r *http.Request, next b
 		return
 	}
 	dto := bookDTOWithLibraryPublicID(sibling, series, s.publicLibraryID(r.Context(), sibling.LibraryID), seriesMeta, progress, ok, bookMeta)
-	if bookEPUBFileDownloadURL(sibling) != "" && s.isBookVirtualRemote(r.Context(), sibling) {
-		dto["fileDownloadUrl"] = ""
-	}
 	writeJSON(w, http.StatusOK, dto)
 }
 
@@ -958,9 +952,6 @@ func (s *Server) applyKomgaBookReadProgress(ctx context.Context, w http.Response
 	if s.kobo != nil && res.NewlyCompleted {
 		s.triggerKoboAutoPreconvertForUser(userID)
 	}
-	if strings.TrimSpace(r.Header.Get(HeaderMAMountChain)) == "" {
-		s.enqueueRemoteProgressPush(ctx, book, page, res.Completed, res.UpdatedAt)
-	}
 	if !res.UpdatedAt.IsZero() {
 		w.Header().Set("X-FK115-Progress-Updated-At", res.UpdatedAt.UTC().Format(time.RFC3339Nano))
 	}
@@ -1038,8 +1029,66 @@ func (s *Server) komgaBookFile(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	if s.isBookVirtualRemote(r.Context(), book) {
-		writeError(w, http.StatusBadRequest, "VIRTUAL_BOOK_NO_ARCHIVE_FILE", archive.ErrVirtualRemoteBook.Error())
+	if lib, lErr := s.store.LibraryBasic(r.Context(), book.LibraryID); lErr == nil && lib.Caps().IsVirtualRemoteMount {
+		downloadName := strings.TrimSpace(book.Name)
+		contentType := archive.FileMediaType(downloadName)
+		if !lib.Caps().SupportsUpstreamPasswordProxy {
+			if downloadName == "" {
+				downloadName = "chapter.cbz"
+			} else if !strings.HasSuffix(strings.ToLower(downloadName), ".cbz") {
+				downloadName += ".cbz"
+			}
+			contentType = "application/vnd.comicbook+zip"
+		}
+		if r.Method == http.MethodHead {
+			// HEAD /file on virtual books returns metadata headers with zero upstream page fetches.
+			w.Header().Set("Cache-Control", "private, no-store")
+			w.Header().Set("Content-Type", contentType)
+			w.Header().Set("Content-Disposition", formatAttachmentDisposition(downloadName))
+			if lib.Caps().SupportsUpstreamPasswordProxy && book.Size > 0 {
+				w.Header().Set("Content-Length", strconv.FormatInt(book.Size, 10))
+			}
+			modTime := book.UpdatedAt.UTC()
+			if book.FileModifiedAt != nil && !book.FileModifiedAt.IsZero() {
+				modTime = book.FileModifiedAt.UTC()
+			}
+			if !modTime.IsZero() {
+				w.Header().Set("Last-Modified", modTime.Format(http.TimeFormat))
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if s.archive == nil {
+			writeError(w, http.StatusServiceUnavailable, "REMOTE_READ_FAILED", "Archive service is not initialized.")
+			return
+		}
+		stream, sErr := s.archive.OpenVirtualBookStream(database.WithOptionalCacheWrites(r.Context(), s.logger), book)
+		if sErr != nil {
+			if errors.Is(sErr, sql.ErrNoRows) || errors.Is(sErr, os.ErrNotExist) {
+				writeError(w, http.StatusNotFound, "NOT_FOUND", "Book file not found.")
+				return
+			}
+			s.archiveErrorForBookModel(r.Context(), w, book, sErr)
+			return
+		}
+		defer stream.Body.Close()
+		if stream.FileName != "" {
+			downloadName = stream.FileName
+		}
+		if stream.ContentType != "" {
+			contentType = stream.ContentType
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Disposition", formatAttachmentDisposition(downloadName))
+		if stream.Size >= 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(stream.Size, 10))
+		}
+		if !stream.ModTime.IsZero() {
+			w.Header().Set("Last-Modified", stream.ModTime.UTC().Format(http.TimeFormat))
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.Copy(w, stream.Body)
 		return
 	}
 	if s.archive == nil {
@@ -1076,7 +1125,7 @@ func (s *Server) komgaPages(w http.ResponseWriter, r *http.Request) {
 	}
 	if wasCold && len(pages) > 0 {
 		// Emit lightweight BookChanged SSE only after explicit /pages lazy indexing succeeds
-		// (never on browse/list/HEAD paths, preserving zero-implicit-unpack). INVARIANT(§5.1,§5.14)
+		// (never on browse/list/HEAD paths, preserving zero-implicit-unpack).
 		s.publishBookChangedForBook(r.Context(), book)
 	}
 	if archive.IsEPUB(book.Name) {
@@ -1285,7 +1334,7 @@ func writePrivateAuthVary(w http.ResponseWriter, r *http.Request, principal auth
 	// that never send Authorization. Because session cookies / X-Auth-Token take
 	// precedence over Authorization in authenticateRequest and cacheable image
 	// URLs are user-scoped via ?u=<principal.UserID>, omit Authorization from
-	// Vary when authenticated by session without an Authorization header. INVARIANT(§3.6)
+	// Vary when authenticated by session without an Authorization header.
 	if principal.Method == "session" && strings.TrimSpace(r.Header.Get("Authorization")) == "" {
 		w.Header().Add("Vary", "Cookie, X-Auth-Token, X-API-Key, X-FK115-User-Id")
 		return
@@ -1309,7 +1358,7 @@ func (s *Server) writeKomgaCover(w http.ResponseWriter, r *http.Request, data th
 
 	cacheControl := "private, no-cache"
 	// An NSFW-enabled account can lose permission while its credentials stay the same.
-	// Never pair Set-Cookie with max-age caching on cover responses. INVARIANT(§3.1)
+	// Never pair Set-Cookie with max-age caching on cover responses.
 	if len(w.Header().Values("Set-Cookie")) > 0 {
 		cacheControl = "private, no-store"
 	} else if uid != "" && q.Get("v") != "" && !showNSFW {

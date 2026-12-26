@@ -82,12 +82,11 @@ func TestRemoteMountProviderPredicatesAndAccountCRUD(t *testing.T) {
 		RemoteInstanceID: "upstream-uuid-1",
 		InsecureTLS:      true,
 		RatePerSecond:    10,
-		PushProgress:     true,
 	}, false)
 	if err != nil {
 		t.Fatalf("UpsertRemoteAccount(ma): %v", err)
 	}
-	if !strings.HasPrefix(maAcct.ID, "rm_") || !maAcct.HasSecret || maAcct.Secret != "" || maAcct.BaseURL != "https://nas.example.invalid" || !maAcct.PushProgress {
+	if !strings.HasPrefix(maAcct.ID, "rm_") || !maAcct.HasSecret || maAcct.Secret != "" || maAcct.BaseURL != "https://nas.example.invalid" {
 		t.Fatalf("unexpected sanitized maAcct: %+v", maAcct)
 	}
 	rawJSON, err := json.Marshal(maAcct)
@@ -120,7 +119,6 @@ func TestRemoteMountProviderPredicatesAndAccountCRUD(t *testing.T) {
 		AuthMode:      RemoteAuthModeAPIKey,
 		Username:      "sync-bot",
 		RatePerSecond: 0, // defaults to 6
-		PushProgress:  true,
 	}, true)
 	if err != nil {
 		t.Fatalf("UpsertRemoteAccount(keepExistingSecret): %v", err)
@@ -328,6 +326,7 @@ func TestRemoteMountUnionAndUserCanMountPermissions(t *testing.T) {
 
 	for _, lib := range []Library{
 		{ID: "lib_loc", Name: "LocalLib", ProviderType: ProviderLocal, RootCID: "local:/comics", RootPath: "/comics", Enabled: true},
+		{ID: "lib_loc2", Name: "LocalLib2", ProviderType: ProviderLocal, RootCID: "local:/comics2", RootPath: "/comics2", Enabled: true},
 		{ID: "lib_rma", Name: "RemoteMALib", ProviderType: ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "T1", RootCID: "remotema:" + maAcct.ID + ":T1", Enabled: true},
 		{ID: "lib_suw", Name: "SuwayomiLib", ProviderType: ProviderSuwayomi, RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true},
 	} {
@@ -340,56 +339,33 @@ func TestRemoteMountUnionAndUserCanMountPermissions(t *testing.T) {
 	for _, stmt := range []string{
 		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,created_at,updated_at,seen_scan_id)
 		 VALUES('ser_loc','SERLOC0000001','lib_loc','s1','SharedManga','LocalLib/SharedManga',0,'` + now + `','` + now + `','s1'),
-		       ('ser_rma','SERRMA0000001','lib_rma','rma:1','SharedManga','RemoteMALib/SharedManga',0,'` + now + `','` + now + `','s1')`,
+		       ('ser_loc2','SERLOC2000001','lib_loc2','s1','SharedManga','LocalLib2/SharedManga',0,'` + now + `','` + now + `','s1')`,
 		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id)
 		 VALUES('bk_loc','BKLOC00000001','ser_loc','lib_loc','SharedManga/Vol01.cbz','s1','Vol01.cbz',1024,'','',1,'` + now + `','` + now + `','s1'),
-		       ('bk_rma','BKRMA00000001','ser_rma','lib_rma','rma:b1','rma:1','Vol01.cbz',2048,'','',1,'` + now + `','` + now + `','s1')`,
+		       ('bk_loc2','BKLOC20000001','ser_loc2','lib_loc2','SharedManga/Vol01.cbz','s1','Vol01.cbz',2048,'','',1,'` + now + `','` + now + `','s1')`,
 	} {
 		if _, err := store.db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("seed union members: %v", err)
 		}
 	}
 
-	// Union library mixing physical local + remote_ma + suwayomi must succeed and expose RemoteAccountName.
-	unionLib, stats, err := store.CreateUnionLibrary(ctx, "HybridUnion", true, []string{"lib_loc", "lib_rma", "lib_suw"})
+	// Virtual remote mount libraries are strictly forbidden from joining Union libraries.
+	if _, _, err := store.CreateUnionLibrary(ctx, "HybridUnion", true, []string{"lib_loc", "lib_rma", "lib_suw"}); !errors.Is(err, ErrUnionVirtualMember) {
+		t.Fatalf("CreateUnionLibrary(with remote_ma/suwayomi) = %v, want ErrUnionVirtualMember", err)
+	}
+	// Pure physical union succeeds cleanly.
+	unionLib, stats, err := store.CreateUnionLibrary(ctx, "PhysicalUnion", true, []string{"lib_loc", "lib_loc2"})
 	if err != nil {
 		t.Fatalf("CreateUnionLibrary: %v", err)
 	}
 	if stats.SeriesCount != 1 || stats.BooksCount != 1 {
 		t.Fatalf("unexpected union refresh stats: %+v", stats)
 	}
-	if len(unionLib.UnionLayers) != 3 ||
-		unionLib.UnionLayers[1].RemoteAccountName != "Upstream MA" ||
-		unionLib.UnionLayers[2].RemoteAccountName != "Upstream Suwayomi" {
-		t.Fatalf("unexpected union layers: %+v", unionLib.UnionLayers)
-	}
-	// Changing One-Shot rule on a union containing remote mount members must be rejected.
-	oneShotTrue := true
-	if _, _, _, err := store.UpdateUnionLibraryWithOneShot(ctx, unionLib.ID, nil, nil, nil, &oneShotTrue, nil); !errors.Is(err, ErrRemoteMountRegroupUnsupported) {
-		t.Fatalf("UpdateUnionLibraryWithOneShot with remote member = %v, want ErrRemoteMountRegroupUnsupported", err)
-	}
-	// Deleting remote account referenced by a union member must report the owning union name.
+	// Deleting remote account referenced by a direct remote library must return RemoteAccountInUseError.
 	delErr := store.DeleteRemoteAccount(ctx, maAcct.ID)
 	var inUse *RemoteAccountInUseError
-	if !errors.As(delErr, &inUse) || len(inUse.Libraries) != 1 || !strings.Contains(inUse.Libraries[0], "HybridUnion") {
-		t.Fatalf("DeleteRemoteAccount for union member: err=%v", delErr)
-	}
-
-	// Verify UnionSeriesSourceDetails populates RemoteAccountName without unconditional LEFT JOIN.
-	unionSeries, _, err := store.SeriesPage(ctx, SeriesQuery{LibraryIDs: []string{unionLib.ID}, Page: 0, Size: 10})
-	if err != nil || len(unionSeries) != 1 {
-		t.Fatalf("union SeriesPage: len=%d err=%v", len(unionSeries), err)
-	}
-	unionBooks, _, err := store.BooksPage(ctx, BookQuery{SeriesID: unionSeries[0].ID, Unpaged: true})
-	if err != nil || len(unionBooks) != 1 {
-		t.Fatalf("union BooksPage: len=%d err=%v", len(unionBooks), err)
-	}
-	sSrc, bSrc, err := store.UnionSeriesSourceDetails(ctx, unionSeries[0].ID, []string{unionBooks[0].ID}, true)
-	if err != nil || len(sSrc) != 2 || sSrc[1].RemoteAccountName != "Upstream MA" {
-		t.Fatalf("UnionSeriesSourceDetails series: %+v err=%v", sSrc, err)
-	}
-	if len(bSrc[unionBooks[0].ID]) != 2 || bSrc[unionBooks[0].ID][1].RemoteAccountName != "Upstream MA" {
-		t.Fatalf("UnionSeriesSourceDetails books: %+v", bSrc)
+	if !errors.As(delErr, &inUse) || len(inUse.Libraries) != 1 || !strings.Contains(inUse.Libraries[0], "RemoteMALib") {
+		t.Fatalf("DeleteRemoteAccount for direct remote lib: err=%v", delErr)
 	}
 
 	// --- User can_mount & UserScope.CanMountLibrary ---
@@ -838,21 +814,44 @@ func TestMetadataChainStateExcludesUncustomizedRemoteMA(t *testing.T) {
 	}
 }
 
-func TestUnionMixedRemoteMountWithOneshotsDirectoryAndSourcesByIDs(t *testing.T) {
+func TestRemoteMountDropPushProgressMigrationAndUnionAndAdminOnlyGuards(t *testing.T) {
 	ctx := context.Background()
-	store, err := Open(filepath.Join(t.TempDir(), "union-mixed-remote.db"))
+	dbPath := filepath.Join(t.TempDir(), "drop-push-progress.db")
+	store, err := Open(dbPath)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer store.Close()
 
-	maAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
+	// Simulate a legacy M1 database that still has remote_accounts.push_progress,
+	// then close and reopen to verify idempotent ALTER TABLE DROP COLUMN migration.
+	if _, err := store.db.ExecContext(ctx, `ALTER TABLE remote_accounts ADD COLUMN push_progress INTEGER NOT NULL DEFAULT 0`); err != nil {
+		t.Fatalf("inject legacy push_progress column: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen after legacy push_progress injection: %v", err)
+	}
+	defer reopened.Close()
+	hasCol, err := columnExists(reopened.db, "remote_accounts", "push_progress")
+	if err != nil || hasCol {
+		t.Fatalf("expected push_progress dropped on reopen, hasCol=%v err=%v", hasCol, err)
+	}
+
+	// Second reopen must also be idempotent.
+	if err := ensureV410RemoteMountSchema(reopened.db); err != nil {
+		t.Fatalf("idempotent ensureV410RemoteMountSchema: %v", err)
+	}
+
+	maAcct, err := reopened.UpsertRemoteAccount(ctx, RemoteAccount{
 		Name: "MA", Kind: RemoteAccountKindMangaAlpha, BaseURL: "https://ma.example.invalid",
 	}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	suwAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
+	suwAcct, err := reopened.UpsertRemoteAccount(ctx, RemoteAccount{
 		Name: "Suw", Kind: RemoteAccountKindSuwayomi, BaseURL: "http://suw.example.invalid",
 	}, false)
 	if err != nil {
@@ -860,276 +859,90 @@ func TestUnionMixedRemoteMountWithOneshotsDirectoryAndSourcesByIDs(t *testing.T)
 	}
 
 	for _, lib := range []Library{
-		{ID: "lib_loc_osdir", Name: "LocalDir", ProviderType: ProviderLocal, RootCID: "local:/a", RootPath: "/a", Enabled: true, OneShot: false, OneshotsDirectory: "_oneshots"},
-		{ID: "lib_loc_osdir2", Name: "LocalDirOther", ProviderType: ProviderLocal, RootCID: "local:/b", RootPath: "/b", Enabled: true, OneShot: false, OneshotsDirectory: "_shorts"},
-		{ID: "lib_loc_oneshot", Name: "LocalOneShot", ProviderType: ProviderLocal, RootCID: "local:/c", RootPath: "/c", Enabled: true, OneShot: true},
+		{ID: "lib_loc_1", Name: "Local1", ProviderType: ProviderLocal, RootCID: "local:/a", RootPath: "/a", Enabled: true},
+		{ID: "lib_loc_2", Name: "Local2", ProviderType: ProviderLocal, RootCID: "local:/b", RootPath: "/b", Enabled: true},
 		{ID: "lib_rma", Name: "RemoteMA", ProviderType: ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "L1", RootCID: "remotema:" + maAcct.ID + ":L1", Enabled: true},
 		{ID: "lib_suw", Name: "Suwayomi", ProviderType: ProviderSuwayomi, RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true},
 	} {
-		if err := store.UpsertLibrary(ctx, lib); err != nil {
+		if err := reopened.UpsertLibrary(ctx, lib); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// 1. Remote mount + physical OneShot=true MUST fail with ErrUnionOneShotMismatch (both orders).
-	if _, _, err := store.CreateUnionLibrary(ctx, "Bad1", true, []string{"lib_rma", "lib_loc_oneshot"}); !errors.Is(err, ErrUnionOneShotMismatch) {
-		t.Fatalf("[remote_ma, oneshot] err = %v, want ErrUnionOneShotMismatch", err)
-	}
-	if _, _, err := store.CreateUnionLibrary(ctx, "Bad2", true, []string{"lib_loc_oneshot", "lib_rma"}); !errors.Is(err, ErrUnionOneShotMismatch) {
-		t.Fatalf("[oneshot, remote_ma] err = %v, want ErrUnionOneShotMismatch", err)
-	}
-
-	// 2. Remote mount + two physical serial libraries with DIFFERENT oneshots_directory MUST still fail.
-	if _, _, err := store.CreateUnionLibrary(ctx, "Bad3", true, []string{"lib_rma", "lib_loc_osdir", "lib_loc_osdir2"}); !errors.Is(err, ErrUnionOneShotMismatch) {
-		t.Fatalf("[remote_ma, _oneshots, _shorts] err = %v, want ErrUnionOneShotMismatch", err)
-	}
-
-	// 3. Remote mount FIRST + physical serial library with oneshots_directory="_oneshots" MUST succeed
-	//    and inherit OneshotsDirectory="_oneshots" from the first physical member!
-	now := nowText()
-	for _, stmt := range []string{
-		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id) VALUES
-		 ('s_rma','SRMA000000010','lib_rma','c1','MixedSeries','RemoteMA/MixedSeries',0,2,'` + now + `','` + now + `','s1'),
-		 ('s_loc','SLOC000000010','lib_loc_osdir','c1','MixedSeries','LocalDir/MixedSeries',0,1,'` + now + `','` + now + `','s1')`,
-		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id) VALUES
-		 ('b_rma_1','BRMA100000010','s_rma','lib_rma','rma:1','c1','Vol01.cbz',0,'','',1,'` + now + `','` + now + `','s1'),
-		 ('b_rma_2','BRMA200000010','s_rma','lib_rma','rma:2','c1','Vol02.cbz',0,'','',2,'` + now + `','` + now + `','s1'),
-		 ('b_loc_1','BLOC100000010','s_loc','lib_loc_osdir','/MixedSeries/Vol01.cbz','c1','Vol01.cbz',2048,'','',1,'` + now + `','` + now + `','s1')`,
+	// 1. Virtual libraries (remote_ma / suwayomi) are 100% rejected from CreateUnionLibrary and UpdateUnionLibrary.
+	for _, members := range [][]string{
+		{"lib_rma", "lib_loc_1"},
+		{"lib_loc_1", "lib_suw"},
+		{"lib_suw"},
+		{"lib_rma"},
 	} {
-		if _, err := store.db.ExecContext(ctx, stmt); err != nil {
-			t.Fatal(err)
+		if _, _, err := reopened.CreateUnionLibrary(ctx, "BadVirtUnion", true, members); !errors.Is(err, ErrUnionVirtualMember) {
+			t.Fatalf("CreateUnionLibrary(%v) = %v, want ErrUnionVirtualMember", members, err)
 		}
 	}
-
-	uLib, _, err := store.CreateUnionLibrary(ctx, "Mixed Union", true, []string{"lib_rma", "lib_loc_osdir"})
+	uPhys, _, err := reopened.CreateUnionLibrary(ctx, "PhysUnion", true, []string{"lib_loc_1", "lib_loc_2"})
 	if err != nil {
-		t.Fatalf("CreateUnionLibrary([remote_ma, local(_oneshots)]): %v", err)
+		t.Fatalf("CreateUnionLibrary(phys): %v", err)
 	}
-	if uLib.OneShot || uLib.OneshotsDirectory != "_oneshots" {
-		t.Fatalf("mixed union rules = (oneShot=%v, dir=%q), want (false, \"_oneshots\")", uLib.OneShot, uLib.OneshotsDirectory)
-	}
-
-	// Updating with explicit same rule (oneShot=false, dir="_oneshots") must NOT falsely trigger regroup error!
-	keepOneShot := false
-	keepDir := "_oneshots"
-	if _, _, _, err := store.UpdateUnionLibraryWithOneShot(ctx, uLib.ID, nil, nil, nil, &keepOneShot, &keepDir); err != nil {
-		t.Fatalf("UpdateUnionLibraryWithOneShot unchanged rule on mixed union: %v", err)
+	if _, _, err := reopened.UpdateUnionLibrary(ctx, uPhys.ID, nil, nil, []string{"lib_loc_1", "lib_rma"}); !errors.Is(err, ErrUnionVirtualMember) {
+		t.Fatalf("UpdateUnionLibrary(add remote_ma) = %v, want ErrUnionVirtualMember", err)
 	}
 
-	// Verify UnionBookSourcesByIDs returns ordered enabled sources for both books in batch!
-	uBooks, _, err := store.BooksPage(ctx, BookQuery{LibraryIDs: []string{uLib.ID}, Unpaged: true})
-	if err != nil || len(uBooks) != 2 {
-		t.Fatalf("BooksPage(union) len=%d err=%v", len(uBooks), err)
+	// 2. AdminOnlyVisibility: remote_ma cannot be assigned to non-admin users, while suwayomi CAN.
+	if _, err := reopened.CreateUser(ctx, CreateUserInput{
+		Username: "sub-bad-rma", Password: "password-1234", AllLibraries: false, AllowedLibraryIDs: []string{"lib_rma"},
+	}); !errors.Is(err, ErrAdminOnlyLibraryForbidden) {
+		t.Fatalf("CreateUser(allowed remote_ma) = %v, want ErrAdminOnlyLibraryForbidden", err)
 	}
-	bookIDs := []string{uBooks[0].ID, uBooks[1].ID}
-	byBook, err := store.UnionBookSourcesByIDs(ctx, bookIDs)
-	if err != nil {
-		t.Fatalf("UnionBookSourcesByIDs: %v", err)
-	}
-	byName := make(map[string]Book, len(uBooks))
-	for _, b := range uBooks {
-		byName[b.Name] = b
-	}
-	v1Srcs := byBook[byName["Vol01.cbz"].ID]
-	if len(v1Srcs) != 2 || v1Srcs[0].ProviderType != ProviderRemoteMA || !v1Srcs[0].Active || v1Srcs[1].ProviderType != ProviderLocal || v1Srcs[1].Active {
-		t.Fatalf("Vol01.cbz UnionBookSourcesByIDs = %+v, want [remote_ma(active), local]", v1Srcs)
-	}
-	v2Srcs := byBook[byName["Vol02.cbz"].ID]
-	if len(v2Srcs) != 1 || v2Srcs[0].ProviderType != ProviderRemoteMA || !v2Srcs[0].Active {
-		t.Fatalf("Vol02.cbz UnionBookSourcesByIDs = %+v, want [remote_ma(active)]", v2Srcs)
-	}
-
-	// All-remote-mount union succeeds with empty OneshotsDirectory.
-	uRemoteOnly, _, err := store.CreateUnionLibrary(ctx, "Remote Only Union", true, []string{"lib_suw"})
-	if err != nil {
-		t.Fatalf("CreateUnionLibrary([suwayomi]): %v", err)
-	}
-	if uRemoteOnly.OneShot || uRemoteOnly.OneshotsDirectory != "" {
-		t.Fatalf("remote-only union rules = (oneShot=%v, dir=%q), want (false, \"\")", uRemoteOnly.OneShot, uRemoteOnly.OneshotsDirectory)
-	}
-}
-
-func TestUnionLibraryLayerProvidersIgnoresUserScopeAndKoboSkipsVirtualEPUB(t *testing.T) {
-	ctx := context.Background()
-	store, err := Open(filepath.Join(t.TempDir(), "union-layer-providers-kobo-epub.db"))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer store.Close()
-
-	maAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
-		Name: "MA", Kind: RemoteAccountKindMangaAlpha, BaseURL: "https://ma.example.invalid",
-	}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	suwAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
-		Name: "Suw", Kind: RemoteAccountKindSuwayomi, BaseURL: "http://suw.example.invalid",
-	}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, lib := range []Library{
-		{ID: "lib_loc_mix", Name: "LocMix", ProviderType: ProviderLocal, RootCID: "local:/mix", RootPath: "/mix", Enabled: true},
-		{ID: "lib_rma_mix", Name: "RMAMix", ProviderType: ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "L1", RootCID: "remotema:" + maAcct.ID + ":L1", Enabled: true},
-		{ID: "lib_suw_only", Name: "SuwOnly", ProviderType: ProviderSuwayomi, RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true},
-		{ID: "lib_loc_direct", Name: "LocDirect", ProviderType: ProviderLocal, RootCID: "local:/direct", RootPath: "/direct", Enabled: true},
-		{ID: "lib_rma_direct", Name: "RMADirect", ProviderType: ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "L2", RootCID: "remotema:" + maAcct.ID + ":L2", Enabled: true},
-	} {
-		if err := store.UpsertLibrary(ctx, lib); err != nil {
-			t.Fatalf("UpsertLibrary(%s): %v", lib.ID, err)
-		}
-	}
-
-	now := nowText()
-	for _, stmt := range []string{
-		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id) VALUES
-		 ('s_lmix','SLMIX00000001','lib_loc_mix','c1','MixTitle','LocMix/MixTitle',0,1,'` + now + `','` + now + `','s1'),
-		 ('s_rmix','SRMIX00000001','lib_rma_mix','c1','MixTitle','RMAMix/MixTitle',0,3,'` + now + `','` + now + `','s1'),
-		 ('s_suw','SSUW000000001','lib_suw_only','c2','SuwTitle','SuwOnly/SuwTitle',0,2,'` + now + `','` + now + `','s1'),
-		 ('s_ldir','SLDIR00000001','lib_loc_direct','c3','LocTitle','LocDirect/LocTitle',0,1,'` + now + `','` + now + `','s1'),
-		 ('s_rdir','SRDIR00000001','lib_rma_direct','c4','RMATitle','RMADirect/RMATitle',0,2,'` + now + `','` + now + `','s1')`,
-		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id) VALUES
-		 ('b_lmix_shared','BLMIXS0000001','s_lmix','lib_loc_mix','/MixTitle/Shared.epub','c1','Shared.epub',2048,'','',1,'` + now + `','` + now + `','s1'),
-		 ('b_rmix_shared','BRMIXS0000001','s_rmix','lib_rma_mix','rma:book:shared','c1','Shared.epub',0,'','',1,'` + now + `','` + now + `','s1'),
-		 ('b_rmix_vepub','BRMIXV0000002','s_rmix','lib_rma_mix','rma:book:vepub','c1','OnlyVirtual.EPUB',0,'','',2,'` + now + `','` + now + `','s1'),
-		 ('b_rmix_vcbz','BRMIXC0000003','s_rmix','lib_rma_mix','rma:book:vcbz','c1','OnlyVirtual.cbz',0,'','',3,'` + now + `','` + now + `','s1'),
-		 ('b_suw_epub','BSUWE00000001','s_suw','lib_suw_only','suwayomi:ch:1','c2','SuwNovel.kepub.epub',0,'','',1,'` + now + `','` + now + `','s1'),
-		 ('b_suw_cbz','BSUWC00000002','s_suw','lib_suw_only','suwayomi:ch:2','c2','SuwCh01.cbz',0,'','',2,'` + now + `','` + now + `','s1'),
-		 ('b_ldir_epub','BLDIRE0000001','s_ldir','lib_loc_direct','/LocTitle/Physical.epub','c3','Physical.epub',4096,'','',1,'` + now + `','` + now + `','s1'),
-		 ('b_rdir_epub','BRDIRE0000001','s_rdir','lib_rma_direct','rma:book:de','c4','DirectVirtual.epub',0,'','',1,'` + now + `','` + now + `','s1'),
-		 ('b_rdir_cbz','BRDIRC0000002','s_rdir','lib_rma_direct','rma:book:dc','c4','DirectVirtual.cbz',0,'','',2,'` + now + `','` + now + `','s1')`,
-	} {
-		if _, err := store.db.ExecContext(ctx, stmt); err != nil {
-			t.Fatalf("seed kobo virtual epub fixture: %v", err)
-		}
-	}
-
-	uMix, _, err := store.CreateUnionLibrary(ctx, "MixedUnion", true, []string{"lib_rma_mix", "lib_loc_mix"})
-	if err != nil {
-		t.Fatalf("CreateUnionLibrary(mix): %v", err)
-	}
-	uVirt, _, err := store.CreateUnionLibrary(ctx, "PureVirtUnion", true, []string{"lib_suw_only"})
-	if err != nil {
-		t.Fatalf("CreateUnionLibrary(virt): %v", err)
-	}
-
-	// Restricted sub-account authorized ONLY for top-level libraries (NOT member libraries).
-	restricted, err := store.CreateUser(ctx, CreateUserInput{
-		Username:          "restricted-reader",
-		Password:          "restricted-pass-123",
-		AllLibraries:      false,
-		AllowedLibraryIDs: []string{uMix.ID, uVirt.ID, "lib_loc_direct", "lib_rma_direct"},
+	sub, err := reopened.CreateUser(ctx, CreateUserInput{
+		Username:            "sub-ok",
+		Password:            "password-1234",
+		AllLibraries:        false,
+		AllowedLibraryIDs:   []string{uPhys.ID, "lib_suw"},
+		MountableLibraryIDs: []string{uPhys.ID},
 	})
 	if err != nil {
-		t.Fatalf("CreateUser: %v", err)
+		t.Fatalf("CreateUser(suwayomi+union): %v", err)
 	}
-	rCtx := WithUserScope(ctx, restricted.Scope())
-
-	// Confirm LibraryBasic prunes UnionLayers for restricted users, whereas UnionLibraryLayerProviders* do NOT.
-	basicMix, err := store.LibraryBasic(rCtx, uMix.ID)
-	if err != nil {
-		t.Fatalf("LibraryBasic(restricted): %v", err)
-	}
-	if len(basicMix.UnionLayers) != 0 {
-		t.Fatalf("expected LibraryBasic.UnionLayers to be pruned for restricted user, got %+v", basicMix.UnionLayers)
+	if err := reopened.SetUserLibraryCanMount(ctx, sub.ID, "lib_rma", true); !errors.Is(err, ErrAdminOnlyLibraryForbidden) {
+		t.Fatalf("SetUserLibraryCanMount(remote_ma) = %v, want ErrAdminOnlyLibraryForbidden", err)
 	}
 
-	mixProviders, err := store.UnionLibraryLayerProviders(rCtx, uMix.ID)
-	if err != nil {
-		t.Fatalf("UnionLibraryLayerProviders: %v", err)
-	}
-	if len(mixProviders) != 2 ||
-		mixProviders[0] != (UnionLayerProviderSummary{ProviderType: ProviderRemoteMA, Enabled: true}) ||
-		mixProviders[1] != (UnionLayerProviderSummary{ProviderType: ProviderLocal, Enabled: true}) {
-		t.Fatalf("UnionLibraryLayerProviders = %+v, want [remote_ma(enabled), local(enabled)]", mixProviders)
-	}
-	// Short ID resolution works too.
-	if uMix.ShortID != "" {
-		byShort, err := store.UnionLibraryLayerProviders(rCtx, uMix.ShortID)
-		if err != nil || !slices.Equal(byShort, mixProviders) {
-			t.Fatalf("UnionLibraryLayerProviders(shortID) = %+v err=%v", byShort, err)
-		}
-	}
-
-	providerMap, err := store.UnionLibraryLayerProvidersMap(rCtx, []string{uMix.ID, uVirt.ID, uMix.ID})
-	if err != nil {
-		t.Fatalf("UnionLibraryLayerProvidersMap: %v", err)
-	}
-	if !slices.Equal(providerMap[uMix.ID], mixProviders) {
-		t.Fatalf("UnionLibraryLayerProvidersMap[uMix] = %+v, want %+v", providerMap[uMix.ID], mixProviders)
-	}
-	if len(providerMap[uVirt.ID]) != 1 || providerMap[uVirt.ID][0] != (UnionLayerProviderSummary{ProviderType: ProviderSuwayomi, Enabled: true}) {
-		t.Fatalf("UnionLibraryLayerProvidersMap[uVirt] = %+v, want [suwayomi(enabled)]", providerMap[uVirt.ID])
-	}
-
-	// Verify Kobo synced books under restricted sub-account skip ONLY virtual-only .epub files
-	// while retaining physical .epub (including mixed-union shared .epub) and all virtual comics.
-	uMixSeries, _, err := store.SeriesPage(rCtx, SeriesQuery{LibraryIDs: []string{uMix.ID}, Unpaged: true})
-	if err != nil || len(uMixSeries) != 1 {
-		t.Fatalf("SeriesPage(uMix) = %+v err=%v", uMixSeries, err)
-	}
-	uVirtSeries, _, err := store.SeriesPage(rCtx, SeriesQuery{LibraryIDs: []string{uVirt.ID}, Unpaged: true})
-	if err != nil || len(uVirtSeries) != 1 {
-		t.Fatalf("SeriesPage(uVirt) = %+v err=%v", uVirtSeries, err)
-	}
-
-	col, err := store.CreateCollection(rCtx, "KoboRestrictedCol", false, []string{
-		uMixSeries[0].ID, uVirtSeries[0].ID, "s_ldir", "s_rdir",
+	// 3. Even an all_libraries=true sub-user cannot see remote_ma!
+	subAll, err := reopened.CreateUser(ctx, CreateUserInput{
+		Username: "sub-all", Password: "password-1234", AllLibraries: true,
 	})
 	if err != nil {
-		t.Fatalf("CreateCollection: %v", err)
+		t.Fatalf("CreateUser(all_libraries): %v", err)
 	}
-	koboOn := true
-	if _, err := store.UpdateCollection(rCtx, col.ID, nil, nil, nil, &koboOn); err != nil {
-		t.Fatalf("UpdateCollection: %v", err)
+	if subAll.Scope().AllowsLibraryWithProvider("lib_rma", ProviderRemoteMA) {
+		t.Fatal("non-admin AllLibraries=true scope must reject remote_ma")
 	}
-	dev, err := store.CreateKoboDevice(rCtx, "RestrictedKobo", "restricted-kobo-hash", "")
-	if err != nil {
-		t.Fatalf("CreateKoboDevice: %v", err)
+	if !subAll.Scope().AllowsLibraryWithProvider("lib_suw", ProviderSuwayomi) {
+		t.Fatal("non-admin AllLibraries=true scope must allow suwayomi")
 	}
 
-	wantNames := []string{"DirectVirtual.cbz", "OnlyVirtual.cbz", "Physical.epub", "Shared.epub", "SuwCh01.cbz"}
-	for name, loader := range map[string]func() ([]Book, error){
-		"ListKoboSyncedBooksForDevice":              func() ([]Book, error) { return store.ListKoboSyncedBooksForDevice(rCtx, dev.ID) },
-		"ListKoboSyncedBooksOrderedForDevice":       func() ([]Book, error) { return store.ListKoboSyncedBooksOrderedForDevice(rCtx, dev.ID) },
-		"ListKoboSyncedUnreadBooksOrderedForDevice": func() ([]Book, error) { return store.ListKoboSyncedUnreadBooksOrderedForDevice(rCtx, dev.ID) },
-	} {
-		books, err := loader()
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		got := make([]string, 0, len(books))
-		for _, b := range books {
-			got = append(got, b.Name)
-		}
-		slices.Sort(got)
-		if !slices.Equal(got, wantNames) {
-			t.Fatalf("%s names = %v, want %v", name, got, wantNames)
-		}
-	}
-
-	// Single-book KoboSyncedBookForDevice also rejects virtual-only .epub while allowing shared physical .epub.
-	uMixBooks, _, err := store.BooksPage(rCtx, BookQuery{LibraryIDs: []string{uMix.ID}, Unpaged: true})
+	// 4. LibraryMountAccessSummaries returns viewers/mounters in a single query.
+	allLibs, err := reopened.Libraries(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var onlyVirtEPUBID, sharedEPUBID string
-	for _, b := range uMixBooks {
-		switch b.Name {
-		case "OnlyVirtual.EPUB":
-			onlyVirtEPUBID = b.ID
-		case "Shared.epub":
-			sharedEPUBID = b.ID
-		}
+	summaries, err := reopened.LibraryMountAccessSummaries(ctx, allLibs)
+	if err != nil {
+		t.Fatalf("LibraryMountAccessSummaries: %v", err)
 	}
-	if _, err := store.KoboSyncedBookForDevice(rCtx, dev.ID, onlyVirtEPUBID); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("KoboSyncedBookForDevice(virtual-only union epub) = %v, want sql.ErrNoRows", err)
+	if sum := summaries["lib_rma"]; len(sum.Viewers) != 0 || len(sum.Mounters) != 0 {
+		t.Fatalf("remote_ma MountAccessSummary = %+v, want empty viewers/mounters", sum)
 	}
-	if _, err := store.KoboSyncedBookForDevice(rCtx, dev.ID, "b_rdir_epub"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("KoboSyncedBookForDevice(direct remote_ma epub) = %v, want sql.ErrNoRows", err)
+	if sum := summaries[uPhys.ID]; !slices.Contains(sum.Viewers, "sub-ok") || !slices.Contains(sum.Viewers, "sub-all") || !slices.Contains(sum.Mounters, "sub-ok") {
+		t.Fatalf("union MountAccessSummary = %+v, want viewers=[sub-all,sub-ok] mounters=[sub-ok]", sum)
 	}
-	if got, err := store.KoboSyncedBookForDevice(rCtx, dev.ID, sharedEPUBID); err != nil || got.Name != "Shared.epub" {
-		t.Fatalf("KoboSyncedBookForDevice(shared physical epub) = %+v err=%v", got, err)
+	if sum := summaries["lib_suw"]; !slices.Contains(sum.Viewers, "sub-ok") || !slices.Contains(sum.Viewers, "sub-all") || len(sum.Mounters) != 0 {
+		t.Fatalf("suwayomi MountAccessSummary = %+v, want viewers=[sub-all,sub-ok] mounters=[]", sum)
+	}
+
+	// 5. allow_downstream_mount defaults to false.
+	if allow, err := reopened.AllowDownstreamMount(ctx); err != nil || allow {
+		t.Fatalf("default AllowDownstreamMount = (%v, %v), want (false, nil)", allow, err)
 	}
 }
