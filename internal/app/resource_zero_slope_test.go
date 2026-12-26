@@ -416,14 +416,25 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,raw_size,
 		a.fsWatch.StopLibrary("fd-watch-lib")
 	}
 
+	// Drain idle pooled sql.DB connections symmetrically before baseline and final snapshots so
+	// database/sql's lazy idle pool warmup (2 -> 3 <= MaxIdleConns=4 under concurrent load) cannot
+	// create a false +1 FD delta, while any genuinely leaked rows/tx/conn/archive/sidecar/inotify
+	// FD remains open and immediately triggers netDelta > 0.
+	drainIdleMainDBPool := func() {
+		a.store.DB().SetMaxIdleConns(0)
+		a.store.DB().SetMaxIdleConns(4)
+	}
+
 	var baselineSnap fdSnapshot
 	for round := 1; round <= totalRounds; round++ {
 		runCycle(round)
 		if round == warmupRounds {
+			drainIdleMainDBPool()
 			baselineSnap = snapshotProcFDs(t, testRoot, archivePaths)
 		}
 	}
 
+	drainIdleMainDBPool()
 	finalSnap := snapshotProcFDs(t, testRoot, archivePaths)
 	netDelta := finalSnap.total - baselineSnap.total
 	t.Logf("FD zero-slope probe (K=%d, N=%d): baseline=%d final=%d netDelta=%d archiveFDs=%d danglingFDs=%d inotifyFDs=%d",

@@ -713,7 +713,7 @@ test('extended-verify.yml Classify changed paths script accurately filters reade
   }
 });
 
-test('test.yml defines concurrency, fast-gates (with C++17 ASan/UBSan + perfbench), 4 disjoint/complete go-race shards, and required test aggregator job', () => {
+test('test.yml defines concurrency, fast-gates (with C++17 ASan/UBSan + perfbench), 5 disjoint/complete go-race shards, and required test aggregator job', () => {
   const testYml = readRepoFile('.github/workflows/test.yml');
   assertBasicYamlStructure('.github/workflows/test.yml', testYml);
 
@@ -779,14 +779,39 @@ test('test.yml defines concurrency, fast-gates (with C++17 ASan/UBSan + perfbenc
     'fast-gates must run `scripts/*.test.cjs` (including ui-bundle-tsc.test.cjs) after `build-reader.sh`'
   );
 
-  // go-race 4 shards must partition (go list ./... \ {internal/perfbench}) completely with zero overlap,
-  // and checkout full git history (fetch-depth: 0) so diff-based invariant gates resolve merge-base in CI.
+  // go-race 5 shards (database split cleanly into complementary A-P / ^A-P regex halves) must
+  // partition (go list ./... \ {internal/perfbench}) completely with zero overlap, and checkout
+  // full git history (fetch-depth: 0) so diff-based invariant gates resolve merge-base in CI.
   assert.match(goRace, /fetch-depth:\s*0/);
-  const shards = ['database', 'httpserver', 'archive-extmeta', 'core-rest'];
+  const shards = ['database-a', 'database-b', 'httpserver', 'archive-extmeta', 'core-rest'];
   for (const shard of shards) {
     assert.match(goRace, new RegExp(`^\\s+- ${shard}$`, 'm'), `go-race matrix must include shard "${shard}"`);
   }
+  assert.match(goRace, /test_args=\(-run '\^Test\[A-P\]'\)/);
+  assert.match(goRace, /test_args=\(-run '\^Test\[\^A-P\]'\)/);
   assert.match(goRace, /go test -count=1 -race -timeout 15m/);
+
+  // Verify database-a and database-b regexes partition 100% of internal/database Test* functions cleanly.
+  const dbDir = path.join(repoRoot, 'internal', 'database');
+  const dbTestNames = [];
+  for (const name of fs.readdirSync(dbDir)) {
+    if (!name.endsWith('_test.go')) continue;
+    const src = fs.readFileSync(path.join(dbDir, name), 'utf8');
+    for (const m of src.matchAll(/^func (Test[A-Za-z0-9_]+)\s*\(/gm)) {
+      dbTestNames.push(m[1]);
+    }
+  }
+  assert.ok(dbTestNames.length > 0, 'internal/database must contain Test* functions');
+  let dbACount = 0;
+  let dbBCount = 0;
+  for (const fn of dbTestNames) {
+    const inA = /^Test[A-P]/.test(fn);
+    const inB = /^Test[^A-P]/.test(fn);
+    assert.equal(inA !== inB, true, `database test ${fn} must match exactly one of database-a / database-b`);
+    if (inA) dbACount += 1;
+    if (inB) dbBCount += 1;
+  }
+  assert.ok(dbACount >= 50 && dbBCount >= 50, `database shards must stay balanced (got ${dbACount} vs ${dbBCount})`);
 
   const allRepoPkgs = execFileSync('go', ['list', './...'], { cwd: repoRoot, encoding: 'utf8' })
     .trim()
@@ -815,6 +840,10 @@ test('test.yml defines concurrency, fast-gates (with C++17 ASan/UBSan + perfbenc
     assert.ok(expanded.length > 0, `shard "${shard}" must resolve to at least 1 package`);
     for (const pkg of expanded) {
       assert.equal(pkg.endsWith('/internal/perfbench'), false, `shard "${shard}" must exclude internal/perfbench`);
+      if (shard === 'database-b' && pkg.endsWith('/internal/database')) {
+        assert.equal(seen.has(pkg), true, 'database-b must share internal/database with database-a via disjoint -run');
+        continue;
+      }
       assert.equal(seen.has(pkg), false, `package ${pkg} duplicated across go-race shards`);
       seen.add(pkg);
       covered.push(pkg);

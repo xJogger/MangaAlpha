@@ -148,7 +148,8 @@ jobs:
       fail-fast: false
       matrix:
         shard:
-          - database
+          - database-a
+          - database-b
           - httpserver
           - archive-extmeta
           - core-rest
@@ -174,9 +175,15 @@ jobs:
             all_pkgs+=("${pkg}")
           done <<< "${raw_pkgs}"
           pkgs=()
+          test_args=()
           case "${SHARD}" in
-            database)
+            database-a)
               pkgs=("./internal/database")
+              test_args=(-run '^Test[A-P]')
+              ;;
+            database-b)
+              pkgs=("./internal/database")
+              test_args=(-run '^Test[^A-P]')
               ;;
             httpserver)
               pkgs=("./internal/httpserver")
@@ -204,8 +211,8 @@ jobs:
             echo "Shard ${SHARD} resolved to 0 packages" >&2
             exit 1
           fi
-          echo "Running go-race shard=${SHARD} (${#pkgs[@]} packages): ${pkgs[*]}"
-          go test -count=1 -race -timeout 15m "${pkgs[@]}"
+          echo "Running go-race shard=${SHARD} (${#pkgs[@]} packages): ${pkgs[*]} ${test_args[*]}"
+          go test -count=1 -race -timeout 15m ${test_args[@]+"${test_args[@]}"} "${pkgs[@]}"
 
   test:
     name: test
