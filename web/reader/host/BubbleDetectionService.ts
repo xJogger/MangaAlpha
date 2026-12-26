@@ -235,6 +235,36 @@ function ensureMainThreadWasm(): Promise<BubbleCoreWasm | null> {
 }
 
 /**
+ * Ensures `mainThreadWasm` is instantiated from already-fetched `.wasm` bytes in real
+ * browsers (zero extra network fetch) so 1:1 `<canvas>` pixel extraction can immediately
+ * delegate deterministic resampling into C++17/WASM without tripping mock Node tests.
+ */
+async function ensureMainThreadWasmFromBytes(wasmBytes: Uint8Array | null): Promise<BubbleCoreWasm | null> {
+    if (mainThreadWasm) return mainThreadWasm;
+    if (!wasmBytes || wasmBytes.byteLength < 8 || !canUseBubbleMagnifier()) return null;
+    if (typeof HTMLCanvasElement === 'undefined') return null;
+    if (mainThreadWasmInitPromise) return mainThreadWasmInitPromise;
+    try {
+        const instance = await instantiateBubbleCoreWasmFromBytes(wasmBytes);
+        if (!canUseBubbleMagnifier()) {
+            try {
+                instance.freeArena();
+                instance.freeModel();
+            } catch {
+                // Ignore teardown failures.
+            }
+            return null;
+        }
+        if (!mainThreadWasm) {
+            mainThreadWasm = instance;
+        }
+        return mainThreadWasm;
+    } catch {
+        return null;
+    }
+}
+
+/**
  * Non-blocking warmup of `bubble_core.wasm` + `bubble_micro_unet_v2.mabm` + lightweight
  * main-thread WASM instance once the user enables bubble magnification on supported hardware.
  * Guaranteed 0 network requests when `!canUseBubbleMagnifier()`.
@@ -1354,105 +1384,210 @@ export function isImageDrawableSync(img: HTMLImageElement): boolean {
     }
 }
 
-export interface DownscaleStep {
-    width: number;
-    height: number;
+export interface ResampleStripPlan {
+    dstY0: number;
+    dstY1: number;
+    srcY0: number;
+    srcY1: number;
+}
+
+const MAX_WASM_RESAMPLE_STRIP_PIXELS = 2_000_000;
+
+function resampleAxisNeededSpanJs(dstIdx: number, srcDim: number, dstDim: number): [number, number] {
+    if (dstDim < srcDim) {
+        const start = Math.floor((dstIdx * srcDim) / dstDim);
+        const end = Math.floor(((dstIdx + 1) * srcDim - 1) / dstDim);
+        return [start, end];
+    }
+    if (dstDim === srcDim) {
+        return [dstIdx, dstIdx];
+    }
+    const d2 = 2 * dstDim;
+    const num = (2 * dstIdx + 1) * srcDim - dstDim;
+    const maxNum = (srcDim - 1) * d2;
+    if (num <= 0) return [0, 0];
+    if (num >= maxNum) return [srcDim - 1, srcDim - 1];
+    const s0 = Math.floor(num / d2);
+    return [s0, num % d2 === 0 ? s0 : s0 + 1];
 }
 
 /**
- * Computes intermediate `<= 2x` halving steps so Canvas 2D backends without
- * automatic mipmap prefiltering (e.g. WebKit GTK / Cairo) satisfy Nyquist sampling
- * and preserve 1px manga panel borders and narrow double-lobe bridges when shrinking > 2x.
+ * Plans horizontal 1:1 source strips covering `[0, fullDstH)` while keeping each
+ * browser `<canvas>` extraction under `maxSrcStripPixels` (default 2M px = 8 MB)
+ * and guaranteeing exact `0 LSB` invariance against single-shot full-image resampling.
  */
-export function computeProgressiveDownscaleSteps(
+export function planResampleStrips(
     srcWidth: number,
-    srcHeight: number,
-    dstWidth: number,
-    dstHeight: number,
-): DownscaleStep[] {
-    const steps: DownscaleStep[] = [];
-    if (!(srcWidth > 0) || !(srcHeight > 0) || !(dstWidth > 0) || !(dstHeight > 0)) {
-        return steps;
+    fullSrcHeight: number,
+    fullDstHeight: number,
+    maxSrcStripPixels = MAX_WASM_RESAMPLE_STRIP_PIXELS,
+): ResampleStripPlan[] {
+    if (!(srcWidth > 0) || !(fullSrcHeight > 0) || !(fullDstHeight > 0)) return [];
+    const maxStripRows = Math.max(1, Math.floor(Math.max(1, maxSrcStripPixels) / Math.max(1, srcWidth)));
+    if (fullSrcHeight <= maxStripRows) {
+        return [{ dstY0: 0, dstY1: fullDstHeight, srcY0: 0, srcY1: fullSrcHeight }];
     }
-    let curW = srcWidth;
-    let curH = srcHeight;
-    const minW = Math.max(1, Math.ceil(dstWidth));
-    const minH = Math.max(1, Math.ceil(dstHeight));
-    while (curW > dstWidth * 2 || curH > dstHeight * 2) {
-        const nextW = Math.max(minW, Math.ceil(curW * 0.5));
-        const nextH = Math.max(minH, Math.ceil(curH * 0.5));
-        if (nextW >= curW && nextH >= curH) break;
-        steps.push({ width: nextW, height: nextH });
-        curW = nextW;
-        curH = nextH;
+    const plans: ResampleStripPlan[] = [];
+    let dy0 = 0;
+    while (dy0 < fullDstHeight) {
+        const [firstSy] = resampleAxisNeededSpanJs(dy0, fullSrcHeight, fullDstHeight);
+        let dy1 = dy0 + 1;
+        let lastSy = resampleAxisNeededSpanJs(dy0, fullSrcHeight, fullDstHeight)[1];
+        while (dy1 < fullDstHeight) {
+            const [, nextEnd] = resampleAxisNeededSpanJs(dy1, fullSrcHeight, fullDstHeight);
+            if (nextEnd - firstSy + 1 > maxStripRows) break;
+            lastSy = nextEnd;
+            dy1 += 1;
+        }
+        plans.push({
+            dstY0: dy0,
+            dstY1: dy1,
+            srcY0: firstSy,
+            srcY1: lastSy + 1,
+        });
+        dy0 = dy1;
     }
-    return steps;
+    return plans;
+}
+
+/**
+ * Plans horizontal 1:1 source strips for square-ROI resampling (`[roiY, roiY + roiSpan)`
+ * intersecting `[hdY, hdY + hdH)`), returning a single pass for normal ROIs (`<= 2M` px)
+ * and bounded strips for oversized 4K ROIs with exact `0 LSB` parity.
+ */
+export function planSquareRoiResampleStrips(
+    roiY: number,
+    roiSpan: number,
+    hdY: number,
+    hdH: number,
+    hdW: number,
+    dstSize: number,
+    maxSrcStripPixels = MAX_WASM_RESAMPLE_STRIP_PIXELS,
+): ResampleStripPlan[] {
+    if (!(roiSpan > 0) || !(dstSize > 0)) return [];
+    if (!(hdW > 0) || !(hdH > 0)) {
+        return [{ dstY0: 0, dstY1: dstSize, srcY0: 0, srcY1: 0 }];
+    }
+    const maxStripRows = Math.max(1, Math.floor(Math.max(1, maxSrcStripPixels) / Math.max(1, hdW)));
+    if (hdH <= maxStripRows) {
+        return [{ dstY0: 0, dstY1: dstSize, srcY0: 0, srcY1: hdH }];
+    }
+    const inY0 = hdY - roiY;
+    const visY0 = Math.max(0, inY0);
+    const visY1 = Math.min(roiSpan, inY0 + hdH);
+    const plans: ResampleStripPlan[] = [];
+    let dy0 = 0;
+    while (dy0 < dstSize) {
+        let dy1 = dy0;
+        let minSrcY = hdH;
+        let maxSrcY = -1;
+        while (dy1 < dstSize) {
+            const [vy0, vy1] = resampleAxisNeededSpanJs(dy1, roiSpan, dstSize);
+            let nextMin = minSrcY;
+            let nextMax = maxSrcY;
+            if (visY0 < visY1 && vy1 >= visY0 && vy0 < visY1) {
+                const s0 = Math.max(vy0, visY0) - inY0;
+                const s1 = Math.min(vy1, visY1 - 1) - inY0;
+                if (s0 < nextMin) nextMin = s0;
+                if (s1 > nextMax) nextMax = s1;
+            }
+            if (dy1 > dy0 && nextMax >= nextMin && nextMax - nextMin + 1 > maxStripRows) {
+                break;
+            }
+            minSrcY = nextMin;
+            maxSrcY = nextMax;
+            dy1 += 1;
+        }
+        if (maxSrcY >= minSrcY) {
+            plans.push({ dstY0: dy0, dstY1: dy1, srcY0: minSrcY, srcY1: maxSrcY + 1 });
+        } else {
+            plans.push({ dstY0: dy0, dstY1: dy1, srcY0: 0, srcY1: 0 });
+        }
+        dy0 = dy1;
+    }
+    return plans;
 }
 
 function isRealHtmlCanvas(el: unknown): el is HTMLCanvasElement {
     return typeof HTMLCanvasElement !== 'undefined' && el instanceof HTMLCanvasElement;
 }
 
-function drawRegionProgressive(
-    targetCanvas: HTMLCanvasElement,
-    targetCtx: CanvasRenderingContext2D,
+function parseHexPadColor(padColor: string): [number, number, number] {
+    if (padColor === '#000000' || padColor === '#000') return [0, 0, 0];
+    if (padColor === '#ffffff' || padColor === '#fff') return [255, 255, 255];
+    const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(padColor.trim());
+    if (!m) return [255, 255, 255];
+    return [Number.parseInt(m[1], 16), Number.parseInt(m[2], 16), Number.parseInt(m[3], 16)];
+}
+
+/**
+ * Extracts raw 1:1 native pixels from `img` via `<canvas>` (ZERO cross-size browser
+ * scaling — bit-exact `0 LSB` identical between Chromium Skia and WebKit Cairo).
+ */
+function readCanvasSlice1To1(
+    canvas: HTMLCanvasElement,
     img: ReadableImageSource,
     sx: number,
     sy: number,
     sw: number,
     sh: number,
-    dx: number,
-    dy: number,
-    dw: number,
-    dh: number,
     padColor: string,
-    smoothingQuality: ImageSmoothingQuality = 'medium',
-): void {
-    const steps = isRealHtmlCanvas(targetCanvas)
-        ? computeProgressiveDownscaleSteps(sw, sh, dw, dh)
-        : [];
-    let curSrc: ReadableImageSource | HTMLCanvasElement = img;
-    let curX = sx;
-    let curY = sy;
-    let curW = sw;
-    let curH = sh;
-    let tempCanvas: HTMLCanvasElement | null = null;
-    try {
-        for (const step of steps) {
-            const nextCanvas = document.createElement('canvas');
-            nextCanvas.width = step.width;
-            nextCanvas.height = step.height;
-            const nextCtx = nextCanvas.getContext('2d', { alpha: false });
-            if (!nextCtx) {
-                nextCanvas.width = 0;
-                nextCanvas.height = 0;
-                break;
-            }
-            nextCtx.fillStyle = padColor;
-            nextCtx.fillRect(0, 0, step.width, step.height);
-            nextCtx.imageSmoothingEnabled = true;
-            nextCtx.imageSmoothingQuality = smoothingQuality;
-            nextCtx.drawImage(curSrc, curX, curY, curW, curH, 0, 0, step.width, step.height);
-            if (tempCanvas) {
-                tempCanvas.width = 0;
-                tempCanvas.height = 0;
-            }
-            tempCanvas = nextCanvas;
-            curSrc = nextCanvas;
-            curX = 0;
-            curY = 0;
-            curW = step.width;
-            curH = step.height;
-        }
-        targetCtx.imageSmoothingEnabled = true;
-        targetCtx.imageSmoothingQuality = smoothingQuality;
-        targetCtx.drawImage(curSrc, curX, curY, curW, curH, dx, dy, dw, dh);
-    } finally {
-        if (tempCanvas) {
-            tempCanvas.width = 0;
-            tempCanvas.height = 0;
-        }
+): Uint8ClampedArray | null {
+    const intW = Math.max(1, Math.round(sw));
+    const intH = Math.max(1, Math.round(sh));
+    canvas.width = intW;
+    canvas.height = intH;
+    const context = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+    if (!context) {
+        canvas.width = 0;
+        canvas.height = 0;
+        return null;
     }
+    context.fillStyle = padColor;
+    context.fillRect(0, 0, intW, intH);
+    context.imageSmoothingEnabled = false;
+    context.drawImage(img, sx, sy, intW, intH, 0, 0, intW, intH);
+    return context.getImageData(0, 0, intW, intH).data;
+}
+
+function resampleImageRegionWithWasm(
+    canvas: HTMLCanvasElement,
+    wasm: BubbleCoreWasm,
+    img: ReadableImageSource,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    dstW: number,
+    dstH: number,
+    padColor: string,
+): Uint8ClampedArray | null {
+    const intSw = Math.max(1, Math.round(sw));
+    const intSh = Math.max(1, Math.round(sh));
+    if (dstW === intSw && dstH === intSh) {
+        return readCanvasSlice1To1(canvas, img, sx, sy, intSw, intSh, padColor);
+    }
+    const strips = planResampleStrips(intSw, intSh, dstH);
+    if (strips.length === 0) return null;
+    const out = new Uint8ClampedArray(dstW * dstH * 4);
+    for (const strip of strips) {
+        const stripH = strip.srcY1 - strip.srcY0;
+        const raw = readCanvasSlice1To1(canvas, img, sx, sy + strip.srcY0, intSw, stripH, padColor);
+        if (!raw) return null;
+        wasm.resampleAreaRgbaStrip({
+            srcRgba: raw,
+            srcW: intSw,
+            srcH: stripH,
+            srcYOffset: strip.srcY0,
+            fullSrcH: intSh,
+            dstW,
+            fullDstH: dstH,
+            dstY0: strip.dstY0,
+            dstY1: strip.dstY1,
+            outDst: out,
+        });
+    }
+    return out;
 }
 
 function readRegion(
@@ -1469,21 +1604,37 @@ function readRegion(
     const height = Math.max(1, Math.round(sh * scale));
     if (typeof document === 'undefined') return null;
     const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const context = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
-    if (!context) {
-        canvas.width = 0;
-        canvas.height = 0;
-        return null;
-    }
     try {
+        if (isRealHtmlCanvas(canvas) && mainThreadWasm && mainThreadWasm.supportsAreaResample()) {
+            const rgba = resampleImageRegionWithWasm(
+                canvas,
+                mainThreadWasm,
+                img,
+                sx,
+                sy,
+                sw,
+                sh,
+                width,
+                height,
+                '#ffffff',
+            );
+            return rgba ? { width, height, rgba, scale } : null;
+        }
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+        if (!context) return null;
         context.fillStyle = '#ffffff';
         context.fillRect(0, 0, width, height);
-        drawRegionProgressive(canvas, context, img, sx, sy, sw, sh, 0, 0, width, height, '#ffffff', 'medium');
+        context.imageSmoothingEnabled = true;
+        context.imageSmoothingQuality = 'medium';
+        context.drawImage(img, sx, sy, sw, sh, 0, 0, width, height);
         const imageData = context.getImageData(0, 0, width, height);
         return { width, height, rgba: imageData.data, scale };
-    } catch {
+    } catch (error) {
+        if (isWasmOomError(error)) {
+            tripBubbleSessionCircuitBreaker('wasm-oom');
+        }
         return null;
     } finally {
         canvas.width = 0;
@@ -1773,6 +1924,9 @@ async function runFullPageDetection(
     } else if (needsAsyncWasm) {
         wasmBytes = await resolveWasmBytesWithGrace(MODEL_GRACE_MS);
     }
+    if (wasmBytes && !mainThreadWasm) {
+        await ensureMainThreadWasmFromBytes(wasmBytes);
+    }
     if (isStale()) return [];
     const needsUninvert = Boolean(
         !isUnfilteredOverride &&
@@ -1933,6 +2087,9 @@ export async function detectLocalForImage(
         resolveUnfilteredImage(img),
         resolveWasmBytesWithGrace(MODEL_GRACE_MS),
     ]);
+    if (wasmBytes && !mainThreadWasm) {
+        await ensureMainThreadWasmFromBytes(wasmBytes);
+    }
     if (isStale()) return null;
     const meta = getUnfilteredPageSource(img);
     const needsUninvert = Boolean(
@@ -2600,24 +2757,67 @@ function readSquareModelRoi(
     if (typeof document === 'undefined') return null;
     const size = normalizeModelGridSize(modelSize);
     const canvas = document.createElement('canvas');
-    canvas.width = size;
-    canvas.height = size;
-    const context = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
-    if (!context) {
-        canvas.width = 0;
-        canvas.height = 0;
-        return null;
-    }
     try {
+        if (isRealHtmlCanvas(canvas) && mainThreadWasm && mainThreadWasm.supportsAreaResample()) {
+            const [padR, padG, padB] = parseHexPadColor(padColor);
+            const intHdW = Math.max(0, Math.round(roi.hdW));
+            const intHdH = Math.max(0, Math.round(roi.hdH));
+            const intSpan = Math.max(1, Math.round(roi.roiSpan));
+            const intRoiX = Math.round(roi.roiX);
+            const intRoiY = Math.round(roi.roiY);
+            const intHdX = Math.round(roi.hdX);
+            const intHdY = Math.round(roi.hdY);
+            const strips = planSquareRoiResampleStrips(intRoiY, intSpan, intHdY, intHdH, intHdW, size);
+            if (strips.length === 0) return null;
+            const out = new Uint8ClampedArray(size * size * 4);
+            for (const strip of strips) {
+                const stripH = strip.srcY1 - strip.srcY0;
+                const raw =
+                    stripH > 0 && intHdW > 0
+                        ? readCanvasSlice1To1(canvas, img, intHdX, intHdY + strip.srcY0, intHdW, stripH, padColor)
+                        : null;
+                if (stripH > 0 && intHdW > 0 && !raw) return null;
+                mainThreadWasm.resampleAreaRgbaSquareRoi({
+                    srcRgba: raw,
+                    srcW: raw ? intHdW : 0,
+                    srcH: raw ? stripH : 0,
+                    srcYOffset: strip.srcY0,
+                    roiX: intRoiX,
+                    roiY: intRoiY,
+                    roiSpan: intSpan,
+                    hdX: intHdX,
+                    hdY: intHdY,
+                    hdW: intHdW,
+                    hdH: intHdH,
+                    dstSize: size,
+                    dstY0: strip.dstY0,
+                    dstY1: strip.dstY1,
+                    padR,
+                    padG,
+                    padB,
+                    outDst: out,
+                });
+            }
+            return out;
+        }
+        canvas.width = size;
+        canvas.height = size;
+        const context = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+        if (!context) return null;
         context.fillStyle = padColor;
         context.fillRect(0, 0, size, size);
         const dstX = ((roi.hdX - roi.roiX) / roi.roiSpan) * size;
         const dstY = ((roi.hdY - roi.roiY) / roi.roiSpan) * size;
         const dstW = (roi.hdW / roi.roiSpan) * size;
         const dstH = (roi.hdH / roi.roiSpan) * size;
-        drawRegionProgressive(canvas, context, img, roi.hdX, roi.hdY, roi.hdW, roi.hdH, dstX, dstY, dstW, dstH, padColor, 'medium');
+        context.imageSmoothingEnabled = true;
+        context.imageSmoothingQuality = 'medium';
+        context.drawImage(img, roi.hdX, roi.hdY, roi.hdW, roi.hdH, dstX, dstY, dstW, dstH);
         return context.getImageData(0, 0, size, size).data;
-    } catch {
+    } catch (error) {
+        if (isWasmOomError(error)) {
+            tripBubbleSessionCircuitBreaker('wasm-oom');
+        }
         return null;
     } finally {
         canvas.width = 0;
@@ -2646,20 +2846,36 @@ function readHdStickerRegion(
         height = Math.max(1, Math.floor(height * clampScale));
     }
     const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const context = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
-    if (!context) {
-        canvas.width = 0;
-        canvas.height = 0;
-        return null;
-    }
     try {
+        if (isRealHtmlCanvas(canvas) && mainThreadWasm && mainThreadWasm.supportsAreaResample()) {
+            const rgba = resampleImageRegionWithWasm(
+                canvas,
+                mainThreadWasm,
+                img,
+                roi.hdX,
+                roi.hdY,
+                roi.hdW,
+                roi.hdH,
+                width,
+                height,
+                '#ffffff',
+            );
+            return rgba ? { width, height, rgba } : null;
+        }
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+        if (!context) return null;
         context.fillStyle = '#ffffff';
         context.fillRect(0, 0, width, height);
-        drawRegionProgressive(canvas, context, img, roi.hdX, roi.hdY, roi.hdW, roi.hdH, 0, 0, width, height, '#ffffff', 'high');
+        context.imageSmoothingEnabled = true;
+        context.imageSmoothingQuality = 'high';
+        context.drawImage(img, roi.hdX, roi.hdY, roi.hdW, roi.hdH, 0, 0, width, height);
         return { width, height, rgba: context.getImageData(0, 0, width, height).data };
-    } catch {
+    } catch (error) {
+        if (isWasmOomError(error)) {
+            tripBubbleSessionCircuitBreaker('wasm-oom');
+        }
         return null;
     } finally {
         canvas.width = 0;
@@ -2901,6 +3117,9 @@ export async function renderNaturalStickerForImage(
         resolveModelBytesWithGrace(MODEL_GRACE_MS),
         resolveWasmBytesWithGrace(MODEL_GRACE_MS),
     ]);
+    if (wasmBytes && !mainThreadWasm) {
+        await ensureMainThreadWasmFromBytes(wasmBytes);
+    }
     if (isStale()) return null;
     if (options.requireNeuralModel && !modelBytes) return null;
 
@@ -3139,6 +3358,9 @@ export async function probeStage3VerdictForImage(
         resolveModelBytesWithGrace(MODEL_GRACE_MS),
         resolveWasmBytesWithGrace(MODEL_GRACE_MS),
     ]);
+    if (wasmBytes && !mainThreadWasm) {
+        await ensureMainThreadWasmFromBytes(wasmBytes);
+    }
     if (isStale()) return null;
     if (options.requireNeuralModel && !modelBytes) return null;
 

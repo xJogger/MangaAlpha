@@ -545,5 +545,32 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             0, 0, cropW, cropH, nullptr, nullptr);
     }
 
+    // 9. Fuzz deterministic 64-bit integer RGBA strip & square-ROI area resamplers.
+    {
+        const int32_t rDstW = static_cast<int32_t>((cur.u8() % 96u) + 1u);
+        const int32_t rDstH = static_cast<int32_t>((cur.u8() % 96u) + 1u);
+        const int32_t rDy0 = static_cast<int32_t>(cur.u8() % static_cast<uint32_t>(rDstH));
+        const int32_t rDy1 = rDy0 + static_cast<int32_t>((cur.u8() % static_cast<uint32_t>(rDstH - rDy0)) + 1u);
+        std::vector<uint8_t> rOut(static_cast<size_t>(rDstW) * static_cast<size_t>(rDy1 - rDy0) * 4u, 0xEEu);
+        const int32_t rSrcOff = (flags & 0x01u) ? static_cast<int32_t>(cur.u8() % 16u) : 0;
+        const int32_t rFullSrcH = height + rSrcOff;
+        (void)bubbleResampleAreaRgbaStrip(
+            rgba.data(), width, height, strideBytes, rSrcOff, rFullSrcH,
+            rDstW, rDstH, rDy0, rDy1, rOut.data(), rDstW * 4);
+
+        const int32_t sqSize = static_cast<int32_t>((cur.u8() % 64u) + 1u);
+        const int32_t sqDy0 = static_cast<int32_t>(cur.u8() % static_cast<uint32_t>(sqSize));
+        const int32_t sqDy1 = sqDy0 + static_cast<int32_t>((cur.u8() % static_cast<uint32_t>(sqSize - sqDy0)) + 1u);
+        const int32_t sqSpan = static_cast<int32_t>((cur.u16() % 256u) + 1u);
+        const int32_t sqRoiX = static_cast<int32_t>(cur.u8()) - 128;
+        const int32_t sqRoiY = static_cast<int32_t>(cur.u8()) - 128;
+        std::vector<uint8_t> sqOut(static_cast<size_t>(sqSize) * static_cast<size_t>(sqDy1 - sqDy0) * 4u, 0xDDu);
+        (void)bubbleResampleAreaRgbaSquareRoi(
+            rgba.data(), width, height, strideBytes, rSrcOff,
+            sqRoiX, sqRoiY, sqSpan, 0, 0, width, rFullSrcH,
+            sqSize, sqDy0, sqDy1, cur.u8(), cur.u8(), cur.u8(),
+            sqOut.data(), sqSize * 4);
+    }
+
     return 0;
 }

@@ -2716,3 +2716,637 @@ uint8_t bubbleStage1PassesWhiteTextGate(
 }
 
 }  // extern "C"
+
+namespace {
+
+constexpr int32_t kResampleMaxSrcW = 32768;
+constexpr int32_t kResampleMaxSrcH = 65536;
+constexpr int32_t kResampleMaxDstW = 16384;
+constexpr int32_t kResampleMaxDstH = 32768;
+
+inline void resampleAxisNeededSpan(
+    int32_t dstIdx,
+    int32_t srcDim,
+    int32_t dstDim,
+    int32_t* outStart,
+    int32_t* outEnd) noexcept {
+    if (dstDim < srcDim) {
+        const int64_t x0 = static_cast<int64_t>(dstIdx) * static_cast<int64_t>(srcDim);
+        const int64_t x1 = x0 + static_cast<int64_t>(srcDim);
+        *outStart = static_cast<int32_t>(x0 / static_cast<int64_t>(dstDim));
+        *outEnd = static_cast<int32_t>((x1 - 1LL) / static_cast<int64_t>(dstDim));
+    } else if (dstDim == srcDim) {
+        *outStart = dstIdx;
+        *outEnd = dstIdx;
+    } else {
+        const int64_t d2 = 2LL * static_cast<int64_t>(dstDim);
+        const int64_t num =
+            (2LL * static_cast<int64_t>(dstIdx) + 1LL) * static_cast<int64_t>(srcDim) -
+            static_cast<int64_t>(dstDim);
+        const int64_t maxNum = static_cast<int64_t>(srcDim - 1) * d2;
+        if (num <= 0LL) {
+            *outStart = 0;
+            *outEnd = 0;
+        } else if (num >= maxNum) {
+            *outStart = srcDim - 1;
+            *outEnd = srcDim - 1;
+        } else {
+            const int32_t s0 = static_cast<int32_t>(num / d2);
+            const int64_t rem = num % d2;
+            *outStart = s0;
+            *outEnd = (rem == 0LL) ? s0 : (s0 + 1);
+        }
+    }
+}
+
+inline uint64_t resampleAxisDenom(int32_t srcDim, int32_t dstDim) noexcept {
+    if (dstDim < srcDim) return static_cast<uint64_t>(srcDim);
+    if (dstDim == srcDim) return 1ULL;
+    return static_cast<uint64_t>(2LL * static_cast<int64_t>(dstDim));
+}
+
+struct ResampleHorizTap {
+    int32_t s0;
+    int32_t s1;
+    uint32_t w0;
+    uint32_t w1;
+};
+
+inline void buildResampleHorizTaps(
+    int32_t virtW,
+    int32_t dstW,
+    ResampleHorizTap* taps) noexcept {
+    if (dstW < virtW) {
+        const int64_t virtW64 = static_cast<int64_t>(virtW);
+        const int64_t dstW64 = static_cast<int64_t>(dstW);
+        for (int32_t dx = 0; dx < dstW; ++dx) {
+            const int64_t x0 = static_cast<int64_t>(dx) * virtW64;
+            const int64_t x1 = x0 + virtW64;
+            const int32_t sxStart = static_cast<int32_t>(x0 / dstW64);
+            const int32_t sxEnd = static_cast<int32_t>((x1 - 1LL) / dstW64);
+            taps[dx].s0 = sxStart;
+            taps[dx].s1 = sxEnd;
+            if (sxStart == sxEnd) {
+                taps[dx].w0 = static_cast<uint32_t>(virtW);
+                taps[dx].w1 = 0u;
+            } else {
+                taps[dx].w0 = static_cast<uint32_t>((static_cast<int64_t>(sxStart) + 1LL) * dstW64 - x0);
+                taps[dx].w1 = static_cast<uint32_t>(x1 - static_cast<int64_t>(sxEnd) * dstW64);
+            }
+        }
+    } else if (dstW == virtW) {
+        for (int32_t dx = 0; dx < dstW; ++dx) {
+            taps[dx].s0 = dx;
+            taps[dx].s1 = dx;
+            taps[dx].w0 = 1u;
+            taps[dx].w1 = 0u;
+        }
+    } else {
+        const int64_t d2 = 2LL * static_cast<int64_t>(dstW);
+        const int64_t maxNum = static_cast<int64_t>(virtW - 1) * d2;
+        const uint32_t hDen = static_cast<uint32_t>(d2);
+        for (int32_t dx = 0; dx < dstW; ++dx) {
+            const int64_t num =
+                (2LL * static_cast<int64_t>(dx) + 1LL) * static_cast<int64_t>(virtW) -
+                static_cast<int64_t>(dstW);
+            if (num <= 0LL) {
+                taps[dx].s0 = 0;
+                taps[dx].s1 = 0;
+                taps[dx].w0 = hDen;
+                taps[dx].w1 = 0u;
+            } else if (num >= maxNum) {
+                taps[dx].s0 = virtW - 1;
+                taps[dx].s1 = virtW - 1;
+                taps[dx].w0 = hDen;
+                taps[dx].w1 = 0u;
+            } else {
+                const int32_t s0 = static_cast<int32_t>(num / d2);
+                const uint32_t w1 = static_cast<uint32_t>(num % d2);
+                taps[dx].s0 = s0;
+                taps[dx].s1 = (w1 == 0u) ? s0 : (s0 + 1);
+                taps[dx].w0 = hDen - w1;
+                taps[dx].w1 = w1;
+            }
+        }
+    }
+}
+
+template <typename AccT>
+inline void resampleHorizontalRowFast(
+    const uint8_t* srcRow,
+    int32_t srcW,
+    int32_t virtW,
+    int64_t inX0,
+    int32_t visX0,
+    int32_t visX1,
+    int32_t dstW,
+    const ResampleHorizTap* taps,
+    uint8_t padR,
+    uint8_t padG,
+    uint8_t padB,
+    AccT* outRow) noexcept {
+    const AccT hDen = static_cast<AccT>(resampleAxisDenom(virtW, dstW));
+    if (srcRow == nullptr || visX0 >= visX1) {
+        const AccT pr = static_cast<AccT>(padR) * hDen;
+        const AccT pg = static_cast<AccT>(padG) * hDen;
+        const AccT pb = static_cast<AccT>(padB) * hDen;
+        const AccT pa = static_cast<AccT>(255u) * hDen;
+        for (int32_t dx = 0; dx < dstW; ++dx) {
+            AccT* dst = outRow + static_cast<size_t>(dx) * 4u;
+            dst[0] = pr;
+            dst[1] = pg;
+            dst[2] = pb;
+            dst[3] = pa;
+        }
+        return;
+    }
+
+    auto readVirtPx = [&](int32_t vx, AccT& r, AccT& g, AccT& b, AccT& a) noexcept {
+        if (vx >= visX0 && vx < visX1) {
+            const int32_t sx = static_cast<int32_t>(static_cast<int64_t>(vx) - inX0);
+            const uint8_t* p = srcRow + static_cast<size_t>(sx) * 4u;
+            r = p[0];
+            g = p[1];
+            b = p[2];
+            a = p[3];
+        } else {
+            r = padR;
+            g = padG;
+            b = padB;
+            a = 255u;
+        }
+    };
+
+    const bool fullRowInBounds = (visX0 == 0 && visX1 == virtW && inX0 == 0 && srcW == virtW);
+
+    if (dstW < virtW) {
+        const AccT dstWAcc = static_cast<AccT>(dstW);
+        for (int32_t dx = 0; dx < dstW; ++dx) {
+            const int32_t sxStart = taps[dx].s0;
+            const int32_t sxEnd = taps[dx].s1;
+            const AccT wFirst = static_cast<AccT>(taps[dx].w0);
+            const AccT wLast = static_cast<AccT>(taps[dx].w1);
+            AccT* dst = outRow + static_cast<size_t>(dx) * 4u;
+
+            if (sxStart == sxEnd) {
+                AccT r = 0, g = 0, b = 0, a = 0;
+                readVirtPx(sxStart, r, g, b, a);
+                dst[0] = r * wFirst;
+                dst[1] = g * wFirst;
+                dst[2] = b * wFirst;
+                dst[3] = a * wFirst;
+                continue;
+            }
+
+            if (fullRowInBounds || (sxStart >= visX0 && sxEnd < visX1)) {
+                const int32_t baseOff = fullRowInBounds ? sxStart : static_cast<int32_t>(static_cast<int64_t>(sxStart) - inX0);
+                const uint8_t* pFirst = srcRow + static_cast<size_t>(baseOff) * 4u;
+                AccT accR = static_cast<AccT>(pFirst[0]) * wFirst;
+                AccT accG = static_cast<AccT>(pFirst[1]) * wFirst;
+                AccT accB = static_cast<AccT>(pFirst[2]) * wFirst;
+                AccT accA = static_cast<AccT>(pFirst[3]) * wFirst;
+
+                const int32_t midCount = sxEnd - sxStart - 1;
+                if (midCount > 0) {
+                    uint32_t midR = 0u, midG = 0u, midB = 0u, midA = 0u;
+                    const uint8_t* pMid = pFirst + 4u;
+                    for (int32_t k = 0; k < midCount; ++k) {
+                        midR += pMid[0];
+                        midG += pMid[1];
+                        midB += pMid[2];
+                        midA += pMid[3];
+                        pMid += 4u;
+                    }
+                    accR += static_cast<AccT>(midR) * dstWAcc;
+                    accG += static_cast<AccT>(midG) * dstWAcc;
+                    accB += static_cast<AccT>(midB) * dstWAcc;
+                    accA += static_cast<AccT>(midA) * dstWAcc;
+                }
+
+                const uint8_t* pLast = pFirst + static_cast<size_t>(sxEnd - sxStart) * 4u;
+                dst[0] = accR + static_cast<AccT>(pLast[0]) * wLast;
+                dst[1] = accG + static_cast<AccT>(pLast[1]) * wLast;
+                dst[2] = accB + static_cast<AccT>(pLast[2]) * wLast;
+                dst[3] = accA + static_cast<AccT>(pLast[3]) * wLast;
+            } else {
+                AccT r0 = 0, g0 = 0, b0 = 0, a0 = 0;
+                readVirtPx(sxStart, r0, g0, b0, a0);
+                AccT accR = r0 * wFirst;
+                AccT accG = g0 * wFirst;
+                AccT accB = b0 * wFirst;
+                AccT accA = a0 * wFirst;
+
+                if (sxEnd > sxStart + 1) {
+                    uint32_t midR = 0u, midG = 0u, midB = 0u, midA = 0u;
+                    for (int32_t vx = sxStart + 1; vx < sxEnd; ++vx) {
+                        AccT rm = 0, gm = 0, bm = 0, am = 0;
+                        readVirtPx(vx, rm, gm, bm, am);
+                        midR += static_cast<uint32_t>(rm);
+                        midG += static_cast<uint32_t>(gm);
+                        midB += static_cast<uint32_t>(bm);
+                        midA += static_cast<uint32_t>(am);
+                    }
+                    accR += static_cast<AccT>(midR) * dstWAcc;
+                    accG += static_cast<AccT>(midG) * dstWAcc;
+                    accB += static_cast<AccT>(midB) * dstWAcc;
+                    accA += static_cast<AccT>(midA) * dstWAcc;
+                }
+
+                AccT r1 = 0, g1 = 0, b1 = 0, a1 = 0;
+                readVirtPx(sxEnd, r1, g1, b1, a1);
+                dst[0] = accR + r1 * wLast;
+                dst[1] = accG + g1 * wLast;
+                dst[2] = accB + b1 * wLast;
+                dst[3] = accA + a1 * wLast;
+            }
+        }
+    } else if (dstW == virtW) {
+        if (fullRowInBounds) {
+            for (int32_t dx = 0; dx < dstW; ++dx) {
+                const uint8_t* p = srcRow + static_cast<size_t>(dx) * 4u;
+                AccT* dst = outRow + static_cast<size_t>(dx) * 4u;
+                dst[0] = p[0];
+                dst[1] = p[1];
+                dst[2] = p[2];
+                dst[3] = p[3];
+            }
+        } else {
+            for (int32_t dx = 0; dx < dstW; ++dx) {
+                AccT r = 0, g = 0, b = 0, a = 0;
+                readVirtPx(dx, r, g, b, a);
+                AccT* dst = outRow + static_cast<size_t>(dx) * 4u;
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+                dst[3] = a;
+            }
+        }
+    } else {
+        for (int32_t dx = 0; dx < dstW; ++dx) {
+            const int32_t s0 = taps[dx].s0;
+            const int32_t s1 = taps[dx].s1;
+            const AccT w0 = static_cast<AccT>(taps[dx].w0);
+            const AccT w1 = static_cast<AccT>(taps[dx].w1);
+            AccT* dst = outRow + static_cast<size_t>(dx) * 4u;
+            AccT r0 = 0, g0 = 0, b0 = 0, a0 = 0;
+            readVirtPx(s0, r0, g0, b0, a0);
+            if (w1 == 0) {
+                dst[0] = r0 * hDen;
+                dst[1] = g0 * hDen;
+                dst[2] = b0 * hDen;
+                dst[3] = a0 * hDen;
+            } else {
+                AccT r1 = 0, g1 = 0, b1 = 0, a1 = 0;
+                readVirtPx(s1, r1, g1, b1, a1);
+                dst[0] = r0 * w0 + r1 * w1;
+                dst[1] = g0 * w0 + g1 * w1;
+                dst[2] = b0 * w0 + b1 * w1;
+                dst[3] = a0 * w0 + a1 * w1;
+            }
+        }
+    }
+}
+
+template <typename AccT>
+BubbleStatusC resampleWindowedLoop(
+    const uint8_t* srcRgba,
+    int32_t srcW,
+    int32_t srcStrideBytes,
+    int32_t srcYOffset,
+    int32_t virtW,
+    int32_t virtH,
+    int64_t inX0,
+    int64_t inY0,
+    int32_t visX0,
+    int32_t visX1,
+    int32_t visY0,
+    int32_t visY1,
+    int32_t dstW,
+    int32_t fullDstH,
+    int32_t dstY0,
+    int32_t dstY1,
+    uint8_t padR,
+    uint8_t padG,
+    uint8_t padB,
+    const ResampleHorizTap* taps,
+    uint8_t* dstRgba,
+    int32_t dstStrideBytes) noexcept {
+    const size_t rowElems = static_cast<size_t>(dstW) * 4u;
+    const size_t totalScratchBytes = rowElems * 3u * sizeof(AccT);
+    AccT* scratch = static_cast<AccT*>(malloc(totalScratchBytes));
+    if (!scratch) {
+        return BUBBLE_STATUS_OOM;
+    }
+    AccT* cacheRows[2] = {scratch, scratch + rowElems};
+    AccT* vAcc = scratch + rowElems * 2u;
+    int32_t cacheVy[2] = {-1, -1};
+    int32_t nextSlot = 0;
+
+    auto getHorizontalRow = [&](int32_t vy) noexcept -> const AccT* {
+        if (cacheVy[0] == vy) return cacheRows[0];
+        if (cacheVy[1] == vy) return cacheRows[1];
+        const int32_t slot = nextSlot;
+        nextSlot ^= 1;
+        const uint8_t* srcRow = nullptr;
+        if (vy >= visY0 && vy < visY1 && visX0 < visX1) {
+            const int64_t localSy = (static_cast<int64_t>(vy) - inY0) - static_cast<int64_t>(srcYOffset);
+            srcRow = srcRgba + static_cast<size_t>(localSy) * static_cast<size_t>(srcStrideBytes);
+        }
+        resampleHorizontalRowFast<AccT>(
+            srcRow, srcW, virtW, inX0, visX0, visX1, dstW, taps, padR, padG, padB, cacheRows[slot]);
+        cacheVy[slot] = vy;
+        return cacheRows[slot];
+    };
+
+    const AccT hDen = static_cast<AccT>(resampleAxisDenom(virtW, dstW));
+    const AccT vDen = static_cast<AccT>(resampleAxisDenom(virtH, fullDstH));
+    const AccT totalDen = hDen * vDen;
+    const AccT halfDen = totalDen >> 1;
+
+    // Exact division-free reciprocal multiply-shift for totalDen <= 8,388,607 (s <= 22):
+    // Since n <= 255.5 * totalDen < 2^(s+9) and M = ceil(2^(32+s) / totalDen),
+    // n * M < 2^63 (no overflow) and 0 <= n*M/2^(32+s) - n/totalDen < 2^-23 < 1/totalDen,
+    // guaranteeing 0-LSB mathematical identity with `(n) / totalDen`.
+    bool useExactRecip = false;
+    uint64_t recipMul = 0ULL;
+    uint32_t recipShift = 0u;
+    if (totalDen > static_cast<AccT>(1) && static_cast<uint64_t>(totalDen) <= 8388607ULL) {
+        const uint64_t d64 = static_cast<uint64_t>(totalDen);
+        uint32_t s = 0u;
+        while ((1ULL << (s + 1u)) <= d64) ++s;
+        recipShift = 32u + s;
+        recipMul = ((1ULL << recipShift) + d64 - 1ULL) / d64;
+        useExactRecip = true;
+    }
+
+    auto divRoundToU8 = [&](AccT acc) noexcept -> uint8_t {
+        const AccT num = acc + halfDen;
+        if (useExactRecip) {
+            return static_cast<uint8_t>((static_cast<uint64_t>(num) * recipMul) >> recipShift);
+        }
+        return static_cast<uint8_t>(num / totalDen);
+    };
+
+    for (int32_t dy = dstY0; dy < dstY1; ++dy) {
+        uint8_t* outRow = dstRgba + static_cast<size_t>(dy - dstY0) * static_cast<size_t>(dstStrideBytes);
+
+        if (fullDstH < virtH) {
+            const int64_t y0 = static_cast<int64_t>(dy) * static_cast<int64_t>(virtH);
+            const int64_t y1 = y0 + static_cast<int64_t>(virtH);
+            const int32_t syStart = static_cast<int32_t>(y0 / static_cast<int64_t>(fullDstH));
+            const int32_t syEnd = static_cast<int32_t>((y1 - 1LL) / static_cast<int64_t>(fullDstH));
+
+            if (syStart == syEnd) {
+                const AccT* hRow = getHorizontalRow(syStart);
+                const AccT w = static_cast<AccT>(virtH);
+                for (size_t i = 0u; i < rowElems; ++i) {
+                    outRow[i] = divRoundToU8(hRow[i] * w);
+                }
+            } else {
+                const int64_t fullDstH64 = static_cast<int64_t>(fullDstH);
+                const AccT wFirst = static_cast<AccT>((static_cast<int64_t>(syStart) + 1LL) * fullDstH64 - y0);
+                const AccT* hFirst = getHorizontalRow(syStart);
+                for (size_t i = 0u; i < rowElems; ++i) {
+                    vAcc[i] = hFirst[i] * wFirst;
+                }
+                const AccT wMid = static_cast<AccT>(fullDstH);
+                for (int32_t sy = syStart + 1; sy < syEnd; ++sy) {
+                    const AccT* hMid = getHorizontalRow(sy);
+                    for (size_t i = 0u; i < rowElems; ++i) {
+                        vAcc[i] += hMid[i] * wMid;
+                    }
+                }
+                const AccT wLast = static_cast<AccT>(y1 - static_cast<int64_t>(syEnd) * fullDstH64);
+                const AccT* hLast = getHorizontalRow(syEnd);
+                if (useExactRecip) {
+                    for (size_t i = 0u; i < rowElems; ++i) {
+                        const uint64_t num = static_cast<uint64_t>(vAcc[i] + hLast[i] * wLast + halfDen);
+                        outRow[i] = static_cast<uint8_t>((num * recipMul) >> recipShift);
+                    }
+                } else {
+                    for (size_t i = 0u; i < rowElems; ++i) {
+                        outRow[i] = static_cast<uint8_t>((vAcc[i] + hLast[i] * wLast + halfDen) / totalDen);
+                    }
+                }
+            }
+        } else if (fullDstH == virtH) {
+            const AccT* hRow = getHorizontalRow(dy);
+            if (totalDen == static_cast<AccT>(1)) {
+                for (size_t i = 0u; i < rowElems; ++i) {
+                    outRow[i] = static_cast<uint8_t>(hRow[i]);
+                }
+            } else {
+                for (size_t i = 0u; i < rowElems; ++i) {
+                    outRow[i] = divRoundToU8(hRow[i]);
+                }
+            }
+        } else {
+            const int64_t d2 = 2LL * static_cast<int64_t>(fullDstH);
+            const int64_t num =
+                (2LL * static_cast<int64_t>(dy) + 1LL) * static_cast<int64_t>(virtH) -
+                static_cast<int64_t>(fullDstH);
+            const int64_t maxNum = static_cast<int64_t>(virtH - 1) * d2;
+            if (num <= 0LL) {
+                const AccT* hRow = getHorizontalRow(0);
+                for (size_t i = 0u; i < rowElems; ++i) {
+                    outRow[i] = divRoundToU8(hRow[i] * vDen);
+                }
+            } else if (num >= maxNum) {
+                const AccT* hRow = getHorizontalRow(virtH - 1);
+                for (size_t i = 0u; i < rowElems; ++i) {
+                    outRow[i] = divRoundToU8(hRow[i] * vDen);
+                }
+            } else {
+                const int32_t s0 = static_cast<int32_t>(num / d2);
+                const AccT w1 = static_cast<AccT>(num % d2);
+                const AccT w0 = vDen - w1;
+                const AccT* h0 = getHorizontalRow(s0);
+                if (w1 == 0) {
+                    for (size_t i = 0u; i < rowElems; ++i) {
+                        outRow[i] = divRoundToU8(h0[i] * vDen);
+                    }
+                } else {
+                    const AccT* h1 = getHorizontalRow(s0 + 1);
+                    for (size_t i = 0u; i < rowElems; ++i) {
+                        outRow[i] = divRoundToU8(h0[i] * w0 + h1[i] * w1);
+                    }
+                }
+            }
+        }
+    }
+
+    free(scratch);
+    return BUBBLE_STATUS_OK;
+}
+
+BubbleStatusC resampleWindowedCore(
+    const uint8_t* srcRgba,
+    int32_t srcW,
+    int32_t srcH,
+    int32_t srcStrideBytes,
+    int32_t srcYOffset,
+    int32_t virtW,
+    int32_t virtH,
+    int64_t inX0,
+    int64_t inY0,
+    int32_t visX0,
+    int32_t visX1,
+    int32_t visY0,
+    int32_t visY1,
+    int32_t dstW,
+    int32_t fullDstH,
+    int32_t dstY0,
+    int32_t dstY1,
+    uint8_t padR,
+    uint8_t padG,
+    uint8_t padB,
+    uint8_t* dstRgba,
+    int32_t dstStrideBytes) noexcept {
+    if (!dstRgba || virtW <= 0 || virtH <= 0 || dstW <= 0 || fullDstH <= 0 ||
+        virtW > kResampleMaxSrcW || virtH > kResampleMaxSrcH ||
+        dstW > kResampleMaxDstW || fullDstH > kResampleMaxDstH ||
+        dstY0 < 0 || dstY1 <= dstY0 || dstY1 > fullDstH ||
+        dstStrideBytes <= 0 || static_cast<int64_t>(dstStrideBytes) < static_cast<int64_t>(dstW) * 4LL) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+
+    int32_t reqVyMin = 0, tmpEnd = 0, tmpStart = 0, reqVyMax = 0;
+    resampleAxisNeededSpan(dstY0, virtH, fullDstH, &reqVyMin, &tmpEnd);
+    resampleAxisNeededSpan(dstY1 - 1, virtH, fullDstH, &tmpStart, &reqVyMax);
+
+    const bool touchesSource =
+        (visX0 < visX1) && (visY0 < visY1) && (reqVyMax >= visY0) && (reqVyMin < visY1);
+    if (touchesSource) {
+        if (!srcRgba || srcW <= 0 || srcH <= 0 || srcYOffset < 0 ||
+            srcW > kResampleMaxSrcW || srcH > kResampleMaxSrcH ||
+            srcStrideBytes <= 0 || static_cast<int64_t>(srcStrideBytes) < static_cast<int64_t>(srcW) * 4LL) {
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+        const int64_t firstVisVy = reqVyMin > visY0 ? static_cast<int64_t>(reqVyMin) : static_cast<int64_t>(visY0);
+        const int64_t lastVisVy = reqVyMax < (visY1 - 1) ? static_cast<int64_t>(reqVyMax) : static_cast<int64_t>(visY1 - 1);
+        const int64_t needSrcY0 = firstVisVy - inY0;
+        const int64_t needSrcY1 = lastVisVy - inY0;
+        if (needSrcY0 < static_cast<int64_t>(srcYOffset) ||
+            needSrcY1 >= static_cast<int64_t>(srcYOffset) + static_cast<int64_t>(srcH)) {
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+    }
+
+    ResampleHorizTap* taps = static_cast<ResampleHorizTap*>(
+        malloc(static_cast<size_t>(dstW) * sizeof(ResampleHorizTap)));
+    if (!taps) {
+        return BUBBLE_STATUS_OOM;
+    }
+    buildResampleHorizTaps(virtW, dstW, taps);
+
+    const uint64_t hDen64 = resampleAxisDenom(virtW, dstW);
+    const uint64_t vDen64 = resampleAxisDenom(virtH, fullDstH);
+    const uint64_t totalDen64 = hDen64 * vDen64;
+    // Exact uint32_t fast path when 255 * totalDen + totalDen/2 < 2^32 (all images up to ~4096x4096).
+    const BubbleStatusC st =
+        (totalDen64 <= 16777215ULL)
+            ? resampleWindowedLoop<uint32_t>(
+                  srcRgba, srcW, srcStrideBytes, srcYOffset,
+                  virtW, virtH, inX0, inY0, visX0, visX1, visY0, visY1,
+                  dstW, fullDstH, dstY0, dstY1, padR, padG, padB, taps, dstRgba, dstStrideBytes)
+            : resampleWindowedLoop<uint64_t>(
+                  srcRgba, srcW, srcStrideBytes, srcYOffset,
+                  virtW, virtH, inX0, inY0, visX0, visX1, visY0, visY1,
+                  dstW, fullDstH, dstY0, dstY1, padR, padG, padB, taps, dstRgba, dstStrideBytes);
+
+    free(taps);
+    return st;
+}
+
+}  // namespace
+
+extern "C" {
+
+BubbleStatusC bubbleResampleAreaRgbaStrip(
+    const uint8_t* srcRgba,
+    int32_t srcW,
+    int32_t srcH,
+    int32_t srcStrideBytes,
+    int32_t srcYOffset,
+    int32_t fullSrcH,
+    int32_t dstW,
+    int32_t fullDstH,
+    int32_t dstY0,
+    int32_t dstY1,
+    uint8_t* dstRgba,
+    int32_t dstStrideBytes) {
+    if (!srcRgba || srcW <= 0 || srcH <= 0 || fullSrcH <= 0 ||
+        srcYOffset < 0 || static_cast<int64_t>(srcYOffset) + static_cast<int64_t>(srcH) > static_cast<int64_t>(fullSrcH)) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+    return resampleWindowedCore(
+        srcRgba, srcW, srcH, srcStrideBytes, srcYOffset,
+        srcW, fullSrcH,
+        /*inX0=*/0LL, /*inY0=*/0LL,
+        /*visX0=*/0, /*visX1=*/srcW,
+        /*visY0=*/0, /*visY1=*/fullSrcH,
+        dstW, fullDstH, dstY0, dstY1,
+        255u, 255u, 255u,
+        dstRgba, dstStrideBytes);
+}
+
+BubbleStatusC bubbleResampleAreaRgbaSquareRoi(
+    const uint8_t* srcRgba,
+    int32_t srcW,
+    int32_t srcH,
+    int32_t srcStrideBytes,
+    int32_t srcYOffset,
+    int32_t roiX,
+    int32_t roiY,
+    int32_t roiSpan,
+    int32_t hdX,
+    int32_t hdY,
+    int32_t hdW,
+    int32_t hdH,
+    int32_t dstSize,
+    int32_t dstY0,
+    int32_t dstY1,
+    uint8_t padR,
+    uint8_t padG,
+    uint8_t padB,
+    uint8_t* dstRgba,
+    int32_t dstStrideBytes) {
+    if (roiSpan <= 0 || roiSpan > kResampleMaxSrcW ||
+        dstSize <= 0 || dstSize > kResampleMaxDstW ||
+        hdW < 0 || hdH < 0 || hdW > kResampleMaxSrcW || hdH > kResampleMaxSrcH) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+    if (hdW > 0 && hdH > 0) {
+        if (!srcRgba || srcW != hdW || srcH <= 0 || srcYOffset < 0 ||
+            static_cast<int64_t>(srcYOffset) + static_cast<int64_t>(srcH) > static_cast<int64_t>(hdH)) {
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+    }
+
+    const int64_t inX0 = static_cast<int64_t>(hdX) - static_cast<int64_t>(roiX);
+    const int64_t inX1 = inX0 + static_cast<int64_t>(hdW);
+    const int64_t inY0 = static_cast<int64_t>(hdY) - static_cast<int64_t>(roiY);
+    const int64_t inY1 = inY0 + static_cast<int64_t>(hdH);
+
+    auto clampToSpan = [&](int64_t v) noexcept -> int32_t {
+        if (v < 0LL) return 0;
+        if (v > static_cast<int64_t>(roiSpan)) return roiSpan;
+        return static_cast<int32_t>(v);
+    };
+    const int32_t visX0 = clampToSpan(inX0);
+    const int32_t visX1 = clampToSpan(inX1);
+    const int32_t visY0 = clampToSpan(inY0);
+    const int32_t visY1 = clampToSpan(inY1);
+
+    return resampleWindowedCore(
+        srcRgba, srcW, srcH, srcStrideBytes, srcYOffset,
+        roiSpan, roiSpan,
+        inX0, inY0,
+        visX0, visX1,
+        visY0, visY1,
+        dstSize, dstSize, dstY0, dstY1,
+        padR, padG, padB,
+        dstRgba, dstStrideBytes);
+}
+
+}  // extern "C"

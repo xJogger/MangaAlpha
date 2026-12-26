@@ -8097,6 +8097,152 @@ static bool testV5Arch5UnifiedS384AndFastS320DeterminismAndBench() {
     return true;
 }
 
+static bool testV5ExactAreaResamplerZeroLsbStripAndRoiInvariance() {
+    // 1. Non-integer area downscale (317x421 -> 109x145): full-image vs 5 horizontal strips MUST be 0-LSB identical.
+    constexpr int32_t kSrcW = 317;
+    constexpr int32_t kSrcH = 421;
+    constexpr int32_t kDstW = 109;
+    constexpr int32_t kDstH = 145;
+    const size_t srcBytes = static_cast<size_t>(kSrcW) * kSrcH * 4u;
+    const size_t dstBytes = static_cast<size_t>(kDstW) * kDstH * 4u;
+    uint8_t* src = static_cast<uint8_t*>(malloc(srcBytes));
+    uint8_t* fullDst = static_cast<uint8_t*>(malloc(dstBytes));
+    uint8_t* stripDst = static_cast<uint8_t*>(malloc(dstBytes));
+    CHECK(src != nullptr && fullDst != nullptr && stripDst != nullptr, "resampler test alloc failed");
+    for (int32_t y = 0; y < kSrcH; ++y) {
+        for (int32_t x = 0; x < kSrcW; ++x) {
+            uint8_t* px = src + (static_cast<size_t>(y) * kSrcW + static_cast<size_t>(x)) * 4u;
+            const bool border = (x == 111) || (y == 203);
+            px[0] = border ? 0u : static_cast<uint8_t>((x * 7 + y * 3) & 255);
+            px[1] = border ? 0u : static_cast<uint8_t>((x * 5 + y * 11) & 255);
+            px[2] = border ? 0u : static_cast<uint8_t>((x * 13 + y * 2) & 255);
+            px[3] = 255u;
+        }
+    }
+
+    memset(fullDst, 0xCC, dstBytes);
+    CHECK(bubbleResampleAreaRgbaStrip(
+              src, kSrcW, kSrcH, kSrcW * 4, 0, kSrcH,
+              kDstW, kDstH, 0, kDstH,
+              fullDst, kDstW * 4) == BUBBLE_STATUS_OK,
+          "full area strip resample failed");
+
+    const int32_t expectedLineDx = static_cast<int32_t>((111LL * kDstW) / kSrcW);
+    int32_t darkHits = 0;
+    for (int32_t dy = 10; dy < kDstH - 10; ++dy) {
+        const uint8_t* p = fullDst + (static_cast<size_t>(dy) * kDstW + static_cast<size_t>(expectedLineDx)) * 4u;
+        const uint8_t* pL = fullDst + (static_cast<size_t>(dy) * kDstW + static_cast<size_t>(expectedLineDx - 1)) * 4u;
+        if (p[0] < 180u || pL[0] < 180u) ++darkHits;
+    }
+    CHECK(darkHits > (kDstH - 20) / 2, "1px vertical border must survive >2x area downscale (darkHits=%d)", darkHits);
+
+    memset(stripDst, 0x33, dstBytes);
+    const int32_t bandRows = 29;
+    for (int32_t dy0 = 0; dy0 < kDstH; dy0 += bandRows) {
+        const int32_t dy1 = (dy0 + bandRows < kDstH) ? (dy0 + bandRows) : kDstH;
+        const int32_t sy0 = static_cast<int32_t>((static_cast<int64_t>(dy0) * kSrcH) / kDstH);
+        const int32_t sy1 = static_cast<int32_t>(((static_cast<int64_t>(dy1) * kSrcH) - 1LL) / kDstH) + 1;
+        CHECK(bubbleResampleAreaRgbaStrip(
+                  src + static_cast<size_t>(sy0) * kSrcW * 4u,
+                  kSrcW, sy1 - sy0, kSrcW * 4, sy0, kSrcH,
+                  kDstW, kDstH, dy0, dy1,
+                  stripDst + static_cast<size_t>(dy0) * kDstW * 4u, kDstW * 4) == BUBBLE_STATUS_OK,
+              "strip area resample failed at dy0=%d", dy0);
+    }
+    CHECK(memcmp(fullDst, stripDst, dstBytes) == 0,
+          "area downscale full vs 5-strip MUST be 0-LSB identical");
+
+    // 2. Bilinear upscale (97x83 -> 211x199): full vs 4-strip MUST be 0-LSB identical.
+    constexpr int32_t kUpW = 211;
+    constexpr int32_t kUpH = 199;
+    const size_t upBytes = static_cast<size_t>(kUpW) * kUpH * 4u;
+    uint8_t* upFull = static_cast<uint8_t*>(malloc(upBytes));
+    uint8_t* upStrip = static_cast<uint8_t*>(malloc(upBytes));
+    CHECK(upFull != nullptr && upStrip != nullptr, "upscale test alloc failed");
+    CHECK(bubbleResampleAreaRgbaStrip(
+              src, 97, 83, kSrcW * 4, 0, 83,
+              kUpW, kUpH, 0, kUpH,
+              upFull, kUpW * 4) == BUBBLE_STATUS_OK,
+          "full upscale resample failed");
+    for (int32_t dy0 = 0; dy0 < kUpH; dy0 += 50) {
+        const int32_t dy1 = (dy0 + 50 < kUpH) ? (dy0 + 50) : kUpH;
+        CHECK(bubbleResampleAreaRgbaStrip(
+                  src, 97, 83, kSrcW * 4, 0, 83,
+                  kUpW, kUpH, dy0, dy1,
+                  upStrip + static_cast<size_t>(dy0) * kUpW * 4u, kUpW * 4) == BUBBLE_STATUS_OK,
+              "strip upscale resample failed");
+    }
+    CHECK(memcmp(upFull, upStrip, upBytes) == 0,
+          "upscale full vs strip MUST be 0-LSB identical");
+
+    // 3. Square ROI resampler with off-page padding on left & top -> 320x320.
+    constexpr int32_t kRoiSpan = 400;
+    constexpr int32_t kDstSize = 320;
+    constexpr int32_t kHdW = 317;
+    constexpr int32_t kHdH = 367;
+    const size_t roiBytes = static_cast<size_t>(kDstSize) * kDstSize * 4u;
+    uint8_t* roiFull = static_cast<uint8_t*>(malloc(roiBytes));
+    uint8_t* roiStrip = static_cast<uint8_t*>(malloc(roiBytes));
+    CHECK(roiFull != nullptr && roiStrip != nullptr, "roi test alloc failed");
+    CHECK(bubbleResampleAreaRgbaSquareRoi(
+              src, kHdW, kHdH, kSrcW * 4, 0,
+              -45, -33, kRoiSpan, 0, 0, kHdW, kHdH,
+              kDstSize, 0, kDstSize,
+              250u, 240u, 230u,
+              roiFull, kDstSize * 4) == BUBBLE_STATUS_OK,
+          "full square ROI resample failed");
+    CHECK(roiFull[0] == 250u && roiFull[1] == 240u && roiFull[2] == 230u && roiFull[3] == 255u,
+          "square ROI padding corner mismatch: (%u,%u,%u,%u)",
+          roiFull[0], roiFull[1], roiFull[2], roiFull[3]);
+
+    for (int32_t dy0 = 0; dy0 < kDstSize; dy0 += 80) {
+        const int32_t dy1 = dy0 + 80;
+        const int32_t vy0 = static_cast<int32_t>((static_cast<int64_t>(dy0) * kRoiSpan) / kDstSize);
+        const int32_t vy1 = static_cast<int32_t>(((static_cast<int64_t>(dy1) * kRoiSpan) - 1LL) / kDstSize);
+        int32_t sy0 = vy0 - 33;
+        int32_t sy1 = vy1 - 33;
+        if (sy0 < 0) sy0 = 0;
+        if (sy1 >= kHdH) sy1 = kHdH - 1;
+        if (sy0 > sy1) {
+            sy0 = 0;
+            sy1 = 0;
+        }
+        CHECK(bubbleResampleAreaRgbaSquareRoi(
+                  src + static_cast<size_t>(sy0) * kSrcW * 4u,
+                  kHdW, sy1 - sy0 + 1, kSrcW * 4, sy0,
+                  -45, -33, kRoiSpan, 0, 0, kHdW, kHdH,
+                  kDstSize, dy0, dy1,
+                  250u, 240u, 230u,
+                  roiStrip + static_cast<size_t>(dy0) * kDstSize * 4u, kDstSize * 4) == BUBBLE_STATUS_OK,
+              "strip square ROI resample failed at dy0=%d", dy0);
+    }
+    CHECK(memcmp(roiFull, roiStrip, roiBytes) == 0,
+          "square ROI full vs 4-strip MUST be 0-LSB identical");
+
+    // 4. Invalid-arg defenses.
+    CHECK(bubbleResampleAreaRgbaStrip(
+              src, kSrcW, 10, kSrcW * 4, 0, kSrcH,
+              kDstW, kDstH, 50, 60,
+              fullDst, kDstW * 4) == BUBBLE_STATUS_INVALID_ARG,
+          "uncovered strip rows must return INVALID_ARG");
+    CHECK(bubbleResampleAreaRgbaSquareRoi(
+              src, kHdW, 10, kSrcW * 4, 0,
+              0, 0, kRoiSpan, 0, 0, kHdW, kHdH,
+              kDstSize, 100, 120,
+              255u, 255u, 255u,
+              roiFull, kDstSize * 4) == BUBBLE_STATUS_INVALID_ARG,
+          "uncovered ROI strip rows must return INVALID_ARG");
+
+    free(roiStrip);
+    free(roiFull);
+    free(upStrip);
+    free(upFull);
+    free(stripDst);
+    free(fullDst);
+    free(src);
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -8183,6 +8329,7 @@ int main() {
     runTest("v5_w8a8_pw1x1_zero_lsb_and_qnan_passthrough", testV5W8A8Pw1x1ZeroLsbAndQnanPassthrough);
     runTest("v5_strip_dw_15x1_1x15_zero_ulp_parity", testV5StripDw15x1And1x15ZeroUlpParity);
     runTest("v5_arch5_unified_s384_and_fast_s320_determinism_and_bench", testV5Arch5UnifiedS384AndFastS320DeterminismAndBench);
+    runTest("v5_exact_area_resampler_zero_lsb_strip_and_roi_invariance", testV5ExactAreaResamplerZeroLsbStripAndRoiInvariance);
     // MUST remain last: shuts down process-global pthread pool permanently.
     runTest("v452_pthread_pool_concurrent_shutdown_reentrant_serial_and_idempotent", testV452PthreadPoolConcurrentShutdownReentrantSerialAndIdempotent);
 

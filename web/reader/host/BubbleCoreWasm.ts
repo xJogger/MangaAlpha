@@ -298,6 +298,42 @@ export interface BubbleWasmExports {
         eps: number,
         outAlphaU8Ptr: number,
     ): number;
+    ma_bubble_resample_area_rgba_strip?(
+        srcRgbaPtr: number,
+        srcW: number,
+        srcH: number,
+        srcStride: number,
+        srcYOffset: number,
+        fullSrcH: number,
+        dstW: number,
+        fullDstH: number,
+        dstY0: number,
+        dstY1: number,
+        dstRgbaPtr: number,
+        dstStride: number,
+    ): number;
+    ma_bubble_resample_area_rgba_square_roi?(
+        srcRgbaPtr: number,
+        srcW: number,
+        srcH: number,
+        srcStride: number,
+        srcYOffset: number,
+        roiX: number,
+        roiY: number,
+        roiSpan: number,
+        hdX: number,
+        hdY: number,
+        hdW: number,
+        hdH: number,
+        dstSize: number,
+        dstY0: number,
+        dstY1: number,
+        padR: number,
+        padG: number,
+        padB: number,
+        dstRgbaPtr: number,
+        dstStride: number,
+    ): number;
     ma_unet_crc32(dataPtr: number, len: number): number;
 }
 
@@ -414,6 +450,42 @@ export interface WasmValidBounds {
     validY0: number;
     validX1: number;
     validY1: number;
+}
+
+export interface WasmResampleAreaStripParams {
+    srcRgba: Uint8Array | Uint8ClampedArray;
+    srcW: number;
+    srcH: number;
+    srcYOffset?: number;
+    fullSrcH?: number;
+    dstW: number;
+    fullDstH: number;
+    dstY0?: number;
+    dstY1?: number;
+    /** Optional destination buffer (`dstW * fullDstH * 4`) to receive rows `[dstY0, dstY1)` in place. */
+    outDst?: Uint8ClampedArray;
+}
+
+export interface WasmResampleSquareRoiParams {
+    srcRgba: Uint8Array | Uint8ClampedArray | null;
+    srcW: number;
+    srcH: number;
+    srcYOffset?: number;
+    roiX: number;
+    roiY: number;
+    roiSpan: number;
+    hdX: number;
+    hdY: number;
+    hdW: number;
+    hdH: number;
+    dstSize: number;
+    dstY0?: number;
+    dstY1?: number;
+    padR?: number;
+    padG?: number;
+    padB?: number;
+    /** Optional destination buffer (`dstSize * dstSize * 4`) to receive rows `[dstY0, dstY1)` in place. */
+    outDst?: Uint8ClampedArray;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -1394,6 +1466,148 @@ export class BubbleCoreWasm {
                 throw new Error(`ma_unet_guided_filter_snap failed with status ${status}`);
             }
             return this.copyOutU8(outPtr, n);
+        });
+    }
+
+    public supportsAreaResample(): boolean {
+        return (
+            typeof this.exports.ma_bubble_resample_area_rgba_strip === 'function' &&
+            typeof this.exports.ma_bubble_resample_area_rgba_square_roi === 'function'
+        );
+    }
+
+    /**
+     * Deterministic 64-bit integer box/area (downscale) / identity / bilinear (upscale)
+     * RGBA strip resampler in WASM (`0 LSB` bit-identical across Chromium, WebKit, Node, and Native C++17).
+     */
+    public resampleAreaRgbaStrip(params: WasmResampleAreaStripParams): Uint8ClampedArray {
+        const fn = this.exports.ma_bubble_resample_area_rgba_strip;
+        if (typeof fn !== 'function') {
+            throw new Error('bubble_core.wasm does not export ma_bubble_resample_area_rgba_strip');
+        }
+        const srcW = Math.floor(params.srcW);
+        const srcH = Math.floor(params.srcH);
+        const srcYOffset = Math.floor(params.srcYOffset ?? 0);
+        const fullSrcH = Math.floor(params.fullSrcH ?? srcH);
+        const dstW = Math.floor(params.dstW);
+        const fullDstH = Math.floor(params.fullDstH);
+        const dstY0 = Math.floor(params.dstY0 ?? 0);
+        const dstY1 = Math.floor(params.dstY1 ?? fullDstH);
+        const sliceH = dstY1 - dstY0;
+        const srcBytes = srcW * srcH * 4;
+        const outBytes = dstW * sliceH * 4;
+        if (
+            srcW <= 0 ||
+            srcH <= 0 ||
+            dstW <= 0 ||
+            fullDstH <= 0 ||
+            sliceH <= 0 ||
+            params.srcRgba.byteLength < srcBytes
+        ) {
+            throw new Error('Invalid arguments to resampleAreaRgbaStrip');
+        }
+        return this.withAlloc([srcBytes, outBytes], ([srcPtr, outPtr]) => {
+            this.writeU8(srcPtr, params.srcRgba, srcBytes);
+            const status = this.checkStatus(
+                fn(
+                    srcPtr,
+                    srcW,
+                    srcH,
+                    srcW * 4,
+                    srcYOffset,
+                    fullSrcH,
+                    dstW,
+                    fullDstH,
+                    dstY0,
+                    dstY1,
+                    outPtr,
+                    dstW * 4,
+                ),
+                'ma_bubble_resample_area_rgba_strip',
+            );
+            if (status !== BUBBLE_STATUS_OK) {
+                throw new Error(`ma_bubble_resample_area_rgba_strip failed with status ${status}`);
+            }
+            if (params.outDst) {
+                const view = new Uint8ClampedArray(this.exports.memory.buffer, outPtr, outBytes);
+                params.outDst.set(view, dstY0 * dstW * 4);
+                return params.outDst;
+            }
+            return this.copyOutU8Clamped(outPtr, outBytes);
+        });
+    }
+
+    /**
+     * Deterministic 64-bit integer square-ROI RGBA resampler with exact off-page padding
+     * (`0 LSB` bit-identical across Chromium, WebKit, Node, and Native C++17).
+     */
+    public resampleAreaRgbaSquareRoi(params: WasmResampleSquareRoiParams): Uint8ClampedArray {
+        const fn = this.exports.ma_bubble_resample_area_rgba_square_roi;
+        if (typeof fn !== 'function') {
+            throw new Error('bubble_core.wasm does not export ma_bubble_resample_area_rgba_square_roi');
+        }
+        const srcW = Math.floor(params.srcW);
+        const srcH = Math.floor(params.srcH);
+        const srcYOffset = Math.floor(params.srcYOffset ?? 0);
+        const roiX = Math.floor(params.roiX);
+        const roiY = Math.floor(params.roiY);
+        const roiSpan = Math.floor(params.roiSpan);
+        const hdX = Math.floor(params.hdX);
+        const hdY = Math.floor(params.hdY);
+        const hdW = Math.floor(params.hdW);
+        const hdH = Math.floor(params.hdH);
+        const dstSize = Math.floor(params.dstSize);
+        const dstY0 = Math.floor(params.dstY0 ?? 0);
+        const dstY1 = Math.floor(params.dstY1 ?? dstSize);
+        const sliceH = dstY1 - dstY0;
+        const hasSrc = Boolean(params.srcRgba && srcW > 0 && srcH > 0 && hdW > 0 && hdH > 0);
+        const srcBytes = hasSrc ? srcW * srcH * 4 : 0;
+        const outBytes = dstSize * sliceH * 4;
+        if (dstSize <= 0 || roiSpan <= 0 || sliceH <= 0 || (hasSrc && params.srcRgba!.byteLength < srcBytes)) {
+            throw new Error('Invalid arguments to resampleAreaRgbaSquareRoi');
+        }
+        const padR = (params.padR ?? 255) & 0xff;
+        const padG = (params.padG ?? 255) & 0xff;
+        const padB = (params.padB ?? 255) & 0xff;
+
+        return this.withAlloc([srcBytes, outBytes], ([srcPtr, outPtr]) => {
+            if (hasSrc && srcPtr !== 0 && params.srcRgba) {
+                this.writeU8(srcPtr, params.srcRgba, srcBytes);
+            }
+            const status = this.checkStatus(
+                fn(
+                    srcPtr,
+                    hasSrc ? srcW : 0,
+                    hasSrc ? srcH : 0,
+                    hasSrc ? srcW * 4 : 0,
+                    srcYOffset,
+                    roiX,
+                    roiY,
+                    roiSpan,
+                    hdX,
+                    hdY,
+                    hasSrc ? hdW : 0,
+                    hasSrc ? hdH : 0,
+                    dstSize,
+                    dstY0,
+                    dstY1,
+                    padR,
+                    padG,
+                    padB,
+                    outPtr,
+                    dstSize * 4,
+                ),
+                'ma_bubble_resample_area_rgba_square_roi',
+            );
+            if (status !== BUBBLE_STATUS_OK) {
+                throw new Error(`ma_bubble_resample_area_rgba_square_roi failed with status ${status}`);
+            }
+            if (params.outDst) {
+                const view = new Uint8ClampedArray(this.exports.memory.buffer, outPtr, outBytes);
+                params.outDst.set(view, dstY0 * dstSize * 4);
+                return params.outDst;
+            }
+            return this.copyOutU8Clamped(outPtr, outBytes);
         });
     }
 }

@@ -1694,7 +1694,7 @@ test('BubbleModelAssetLoader loads static ./models/bubble_micro_unet_v2.mabm & b
       );
       assert.ok(a && a === b && b === c && getLoadedBubbleModelBytes() === a);
       assert.equal(getLoadedBubbleModelHeader()?.archId, 5);
-      assert.equal(getLoadedBubbleModelHeader()?.inputSize, 384);
+      assert.equal(getLoadedBubbleModelHeader()?.inputSize, 320);
       assert.equal(getLoadedBubbleModelHeader()?.inChannels, 5);
       assert.equal(getLoadedBubbleModelHeader()?.outChannels, 3);
       assert.equal(getLoadedBubbleModelHeader()?.quantMode, 2);
@@ -5214,18 +5214,31 @@ test('v4.4.3 Wave 2B dynamic .mabm header parser & WASM loader support both arch
 
   const wasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
 
-  // Verify real shipped arch=5 3-head W8A8 BubbleMicroUNet v5-Unified-22 model parses & loads cleanly.
+  // Verify real shipped arch=5 3-head W8A8 dual-tier models: Web v5-Fast-320 v3 (1.04 MiB) & Android v5-Unified-22 (1.48 MiB).
   const realModel = fs.readFileSync(MABM_PATH);
   const realU8 = new Uint8Array(realModel.buffer, realModel.byteOffset, realModel.byteLength);
   const realInfo = parseMabmHeader(realU8);
   assert.ok(realInfo);
   assert.equal(realInfo.archId, 5);
-  assert.equal(realInfo.inputSize, 384);
+  assert.equal(realInfo.inputSize, 320);
   assert.equal(realInfo.inChannels, 5);
   assert.equal(realInfo.outChannels, 3);
   assert.equal(realInfo.quantMode, 2);
-  assert.equal(realInfo.expectedBytes, 1551704);
-  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), '44e353a8');
+  assert.equal(realInfo.expectedBytes, 1089294);
+  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), '891f4b08');
+
+  const androidMabmPath = path.join(repo, 'android/app/src/standard/assets/bubble_micro_unet_v2.mabm');
+  const androidModel = fs.readFileSync(androidMabmPath);
+  const androidU8 = new Uint8Array(androidModel.buffer, androidModel.byteOffset, androidModel.byteLength);
+  const androidInfo = parseMabmHeader(androidU8);
+  assert.ok(androidInfo);
+  assert.equal(androidInfo.archId, 5);
+  assert.equal(androidInfo.inputSize, 384);
+  assert.equal(androidInfo.inChannels, 5);
+  assert.equal(androidInfo.outChannels, 3);
+  assert.equal(androidInfo.quantMode, 2);
+  assert.equal(androidInfo.expectedBytes, 1551704);
+  assert.equal(androidInfo.crc32.toString(16).padStart(8, '0'), '44e353a8');
 
   // Verify backward-compatible synthetic arch=2 (256, 1-head, 221,508 B) still parses & loads cleanly.
   const synthArch2 = new Uint8Array(221508);
@@ -11725,22 +11738,116 @@ test('v5-1c: pure JS reference forward matches bubble_core.wasm ma_unet_forward_
   }
 });
 
-test('progressive Nyquist-safe <=2x downscaling helper & off-center panel-bloated Stage-1 guard preserve cross-browser parity', async () => {
-  const { computeProgressiveDownscaleSteps } = await servicePromise;
+test('WASM 0-LSB deterministic area resampler (strip & square-ROI invariance) + off-center panel-bloated Stage-1 guard', async () => {
+  const { planResampleStrips, planSquareRoiResampleStrips } = await servicePromise;
   const { sanitizeStage1CandidateForTapRoi, computeNaturalStickerRoi } = await stickerPromise;
+  const { instantiateBubbleCoreWasmFromBytes } = await wasmPromise;
 
-  // 1. Progressive downscale steps: <= 2x needs 0 intermediate canvases; > 2x halves until <= 2x.
-  assert.deepEqual(computeProgressiveDownscaleSteps(768, 768, 384, 384), []);
-  assert.deepEqual(computeProgressiveDownscaleSteps(1440, 1440, 768, 768), []);
-  assert.deepEqual(computeProgressiveDownscaleSteps(2000, 2844, 675, 960), [{ width: 1000, height: 1422 }]);
-  assert.deepEqual(computeProgressiveDownscaleSteps(795, 835, 365.6, 384), [{ width: 398, height: 418 }]);
-  assert.deepEqual(computeProgressiveDownscaleSteps(4000, 5688, 675, 960), [
-    { width: 2000, height: 2844 },
-    { width: 1000, height: 1422 },
-  ]);
-  assert.deepEqual(computeProgressiveDownscaleSteps(0, 100, 50, 50), []);
+  const wasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
+  assert.equal(wasm.supportsAreaResample(), true, 'bubble_core.wasm must export deterministic area resamplers');
 
-  // 2. Off-center panel-bloated Stage-1 box (area > 0.09, min(w,h) > 520, tapOffset > 0.30) is clamped
+  // 1. Non-integer >2x area downscale (317x421 -> 109x145): 1-shot vs multi-strip MUST be 0-LSB identical
+  //    and MUST preserve 1px black vertical/horizontal panel borders (no Nyquist drop like Cairo).
+  const srcW = 317;
+  const srcH = 421;
+  const dstW = 109;
+  const dstH = 145;
+  const src = new Uint8ClampedArray(srcW * srcH * 4);
+  for (let y = 0; y < srcH; y += 1) {
+    for (let x = 0; x < srcW; x += 1) {
+      const p = (y * srcW + x) * 4;
+      const border = x === 111 || y === 203;
+      src[p] = border ? 0 : (x * 7 + y * 3) & 255;
+      src[p + 1] = border ? 0 : (x * 5 + y * 11) & 255;
+      src[p + 2] = border ? 0 : (x * 13 + y * 2) & 255;
+      src[p + 3] = 255;
+    }
+  }
+  const heapBefore = wasm.heapUsedBytes();
+  const fullOut = wasm.resampleAreaRgbaStrip({
+    srcRgba: src,
+    srcW,
+    srcH,
+    srcYOffset: 0,
+    fullSrcH: srcH,
+    dstW,
+    fullDstH: dstH,
+  });
+  const strips = planResampleStrips(srcW, srcH, dstH, 35_000);
+  assert.ok(strips.length >= 3, `expected >= 3 strips with 35K budget, got ${strips.length}`);
+  const stripOut = new Uint8ClampedArray(dstW * dstH * 4);
+  for (const s of strips) {
+    const sliceH = s.srcY1 - s.srcY0;
+    const slice = src.subarray(s.srcY0 * srcW * 4, s.srcY1 * srcW * 4);
+    wasm.resampleAreaRgbaStrip({
+      srcRgba: slice,
+      srcW,
+      srcH: sliceH,
+      srcYOffset: s.srcY0,
+      fullSrcH: srcH,
+      dstW,
+      fullDstH: dstH,
+      dstY0: s.dstY0,
+      dstY1: s.dstY1,
+      outDst: stripOut,
+    });
+  }
+  assert.deepEqual(stripOut, fullOut, 'WASM strip resample must be 0-LSB identical to full-image resample');
+
+  // 2. Square ROI resample with left/top off-page padding -> 320x320: full vs multi-strip MUST be 0-LSB identical.
+  const roiSpan = 400;
+  const dstSize = 320;
+  const hdW = 317;
+  const hdH = 367;
+  const fullRoi = wasm.resampleAreaRgbaSquareRoi({
+    srcRgba: src.subarray(0, hdW * hdH * 4),
+    srcW: hdW,
+    srcH: hdH,
+    srcYOffset: 0,
+    roiX: -45,
+    roiY: -33,
+    roiSpan,
+    hdX: 0,
+    hdY: 0,
+    hdW,
+    hdH,
+    dstSize,
+    padR: 250,
+    padG: 240,
+    padB: 230,
+  });
+  assert.deepEqual(Array.from(fullRoi.subarray(0, 4)), [250, 240, 230, 255]);
+  const roiStrips = planSquareRoiResampleStrips(-33, roiSpan, 0, hdH, hdW, dstSize, 35_000);
+  assert.ok(roiStrips.length >= 3, `expected >= 3 square ROI strips, got ${roiStrips.length}`);
+  const stripRoi = new Uint8ClampedArray(dstSize * dstSize * 4);
+  for (const s of roiStrips) {
+    const sliceH = s.srcY1 - s.srcY0;
+    const slice = sliceH > 0 ? src.subarray(s.srcY0 * hdW * 4, s.srcY1 * hdW * 4) : null;
+    wasm.resampleAreaRgbaSquareRoi({
+      srcRgba: slice,
+      srcW: slice ? hdW : 0,
+      srcH: slice ? sliceH : 0,
+      srcYOffset: s.srcY0,
+      roiX: -45,
+      roiY: -33,
+      roiSpan,
+      hdX: 0,
+      hdY: 0,
+      hdW,
+      hdH,
+      dstSize,
+      dstY0: s.dstY0,
+      dstY1: s.dstY1,
+      padR: 250,
+      padG: 240,
+      padB: 230,
+      outDst: stripRoi,
+    });
+  }
+  assert.deepEqual(stripRoi, fullRoi, 'WASM square ROI strip resample must be 0-LSB identical to 1-shot resample');
+  assert.equal(wasm.heapUsedBytes(), heapBefore, 'WASM area resamplers must leak 0 bytes');
+
+  // 3. Off-center panel-bloated Stage-1 box (area > 0.09, min(w,h) > 520, tapOffset > 0.30) is clamped
   //    to a tap-centered local window with exact tap seed lock, while large centered double-lobe boxes remain untouched.
   const panelLeakBox = { x: 1014, y: 986, w: 791, h: 761 }; // 2000x2844 -> area=0.106, minSide=0.38, dxRatio=0.38
   const offCenterRes = sanitizeStage1CandidateForTapRoi({
@@ -11752,9 +11859,9 @@ test('progressive Nyquist-safe <=2x downscaling helper & off-center panel-bloate
   });
   assert.equal(offCenterRes.isBloated, true);
   assert.equal(offCenterRes.lockSeedToExactTap, true);
-  const roiSanitized = computeNaturalStickerRoi(panelLeakBox, 2000, 2844, { x: 1710, y: 1578 }, 1.48, 384);
+  const roiSanitized = computeNaturalStickerRoi(panelLeakBox, 2000, 2844, { x: 1710, y: 1578 }, 1.48, 320);
   assert.equal(roiSanitized.roiSpan, 768);
-  assert.ok(Math.abs(roiSanitized.tapModelX - 192) <= 1 && Math.abs(roiSanitized.tapModelY - 192) <= 1);
+  assert.ok(Math.abs(roiSanitized.tapModelX - 160) <= 1 && Math.abs(roiSanitized.tapModelY - 160) <= 1);
 
   // Genuine large double-lobe bubble (area=0.053 <= 0.09, offset=0.24 <= 0.30) must stay untouched.
   const doubleLobeBox = { x: 96, y: 206, w: 565, h: 536 };
