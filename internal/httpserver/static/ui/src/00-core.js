@@ -12,7 +12,7 @@
       locales: [], byCode: {}, _pending: pendingI18nOps,
       registerLocale: (meta, dictLoader, errorDictLoader) => { pendingI18nOps.push({ kind: 'register', meta, dictLoader, errorDictLoader }); },
       extendLocale: (code, dictOrLoader, errorDictOrLoader) => { pendingI18nOps.push({ kind: 'extend', code, dictOrLoader, errorDictOrLoader }); },
-      t: (k, v) => (k == null ? '' : String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m))),
+      t: (k, v) => (k == null ? '' : String(k).replace(/^[^\u0004]*\u0004/, '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m))),
     }),
   });
 

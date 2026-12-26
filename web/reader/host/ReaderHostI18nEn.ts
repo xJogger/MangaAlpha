@@ -52,6 +52,7 @@ export const READER_HOST_EN_DICT: Record<string, string> = {
     '未找到章节缓存 (#{chapterId})': 'Chapter cache not found (#{chapterId})',
     '已取消输入压缩包密码': 'Archive password entry canceled',
     '请重新打开阅读器后再试': 'Please reopen the reader and try again',
+    '请求失败': 'Request failed',
 
     // Low-Bandwidth Setting
     '省流模式': 'Low-Bandwidth Mode',
@@ -273,4 +274,72 @@ export const READER_HOST_EN_DICT: Record<string, string> = {
     '正在切换…': 'Switching…',
     '跳过此卷，阅读下一卷': 'Skip to Next Volume',
     '当前已是该系列的最后一卷。': 'This is the last volume in the series.',
+};
+
+export const READER_HOST_EN_ERROR_CODES: Record<string, string> = {
+    // Archive encryption & password unlock
+    ARCHIVE_PASSWORD_REQUIRED: 'This archive is encrypted. Enter a password to unlock it.',
+    ARCHIVE_PASSWORD_INVALID: 'Incorrect archive password. Please verify and try again.',
+    EMPTY_PASSWORD: 'Password cannot be empty.',
+    PASSWORD_REQUIRED: 'A password is required to continue.',
+    INVALID_PASSWORD: 'Password is incorrect or does not meet requirements.',
+    ENCRYPTED_ARCHIVE: 'The archive is encrypted and requires a valid password to read.',
+    VIRTUAL_UNLOCK_UNSUPPORTED:
+        'Upstream encrypted archive password proxy unlock is not supported for this virtual library provider.',
+    VIRTUAL_BOOK_NO_ARCHIVE_FILE:
+        'Virtual remote mount books do not have an underlying physical archive stream for physical-only operations.',
+
+    // Rate limiting, auth & permissions
+    TOO_MANY_REQUESTS: 'Too many requests. Please wait a moment and try again.',
+    RATE_LIMITED: 'Rate limited by the upstream service. Please try again later.',
+    NOT_FOUND: 'The requested resource was not found or is not accessible.',
+    FORBIDDEN: 'You do not have permission to perform this action.',
+    UNAUTHORIZED: 'Authentication required or session expired. Please sign in.',
+    CSRF_REJECTED: 'Cross-origin write request was rejected by CSRF protection. Reload and retry.',
+    USER_CONTEXT_MISMATCH: 'Active user context changed. Reload the page and try again.',
+    NSFW_BLOCKED: 'This content is rated NSFW and blocked by the current policy.',
+    LIBRARY_HIDDEN: 'The target library is hidden or disabled and cannot be used for this action.',
+    SESSION_ERROR: 'Failed to create or verify the login session. Please sign in again.',
+
+    // Request validation & archive/page errors
+    INVALID_REQUEST: 'Invalid request parameters. Check your input and try again.',
+    INVALID_JSON: 'Malformed JSON request body.',
+    INVALID_PAGE: 'Invalid page number. Page numbers start at 1.',
+    INVALID_PROGRESS: 'Invalid reading progress payload, ordering header, or timestamp.',
+    INVALID_PROVIDER: 'Unsupported library storage provider type.',
+    INVALID_ARCHIVE: 'The archive is corrupted or malformed and cannot be parsed.',
+    EMPTY_ARCHIVE: 'No readable image pages were found inside this archive.',
+    UNSUPPORTED_ARCHIVE: 'Unsupported archive format.',
+    UNSUPPORTED_MEDIA_TYPE: 'Unsupported media type.',
+    INVALID_ZIP: 'The ZIP/CBZ archive is corrupted or malformed and cannot be parsed.',
+    INVALID_RAR: 'The RAR archive is corrupted or malformed and cannot be parsed.',
+    SOLID_RAR_NOT_SUPPORTED: 'Solid RAR archives are not supported for streaming reads. Repack as non-solid RAR or CBZ.',
+    MULTI_VOLUME_RAR_NOT_SUPPORTED: 'Multi-volume RAR archives are not supported for streaming reads.',
+    INVALID_PDF: 'The PDF file is corrupted or cannot be parsed.',
+    PDF_PASSWORD_NOT_SUPPORTED: 'Password-protected PDF files are not supported for online reading.',
+    INVALID_EPUB: 'The EPUB file is malformed or corrupted and cannot be parsed.',
+    EPUB_REFLOW_UNSUPPORTED: 'Reflowable text EPUB is not supported in the comic reader. Download the file or use Kobo/OPDS.',
+    EPUB_DRM_UNSUPPORTED: 'This EPUB is DRM-protected and cannot be read online. Download the original file instead.',
+    PAGE_TOO_LARGE: 'The requested page image exceeds the maximum safe size limit.',
+    PAYLOAD_TOO_LARGE: 'Request payload exceeds the maximum allowed size.',
+    REQUEST_TOO_LARGE: 'The request body exceeds the maximum allowed size.',
+    RANGE_NOT_SUPPORTED: 'The upstream storage server does not support HTTP Range requests required for streaming reads.',
+
+    // Remote mount & upstream/server status
+    REMOTE_MOUNT_DISABLED: 'Downstream library mounting is disabled on the upstream server.',
+    MOUNT_FORBIDDEN: 'This account lacks mount permission for the target library, or the library cannot be exported.',
+    REMOTE_SELF_MOUNT_LOOP: 'Cannot mount this MangaAlpha instance onto itself.',
+    REMOTE_MOUNT_CYCLE_DETECTED: 'Remote mount cycle detected or maximum 3-hop chain depth exceeded.',
+    REMOTE_READ_FAILED: 'Failed to read data from remote storage. Check connectivity and try again.',
+    UPSTREAM_UNAVAILABLE: 'The upstream server is temporarily unavailable. Please try again later.',
+    REQUEST_CANCELED: 'The request was canceled by the client.',
+    REQUEST_TIMEOUT: 'The request timed out. Check network or upstream responsiveness and retry.',
+    SEARCH_INDEX_UNAVAILABLE: 'The full-text search index is currently rebuilding. Please retry shortly.',
+    DATABASE_ERROR: 'A database error occurred. Please retry or check the diagnostics log.',
+    DB_UNAVAILABLE: 'The database service is temporarily unavailable.',
+    METHOD_NOT_ALLOWED: 'HTTP method not allowed for this endpoint.',
+    BAD_GATEWAY: 'Bad gateway while contacting the upstream service. Please try again later.',
+    GATEWAY_TIMEOUT: 'Gateway timed out while waiting for the upstream service.',
+    INTERNAL_ERROR: 'An internal server error occurred. Please try again later.',
+    SERVICE_UNAVAILABLE: 'The service is temporarily unavailable. Please try again later.',
 };

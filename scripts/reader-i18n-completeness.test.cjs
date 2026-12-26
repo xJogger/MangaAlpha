@@ -363,3 +363,156 @@ test('built reader en and zh-Hans Lingui catalogs include all custom host msgids
     assert.ok(zhContent.includes(expectedZh), `zh-Hans catalog (${zhFile}) missing ${JSON.stringify(expectedZh)}`);
   }
 });
+
+test('translateReaderApiError and komgaResponse localize reader API error codes in EN, support pluggable 3rd locales, and pass through Chinese in zh-CN', async () => {
+  const ts = loadTypeScriptAPI();
+  assert.ok(ts, 'TypeScript compiler API must be available');
+
+  const errorCatalog = JSON.parse(
+    fs.readFileSync(path.join(ROOT_DIR, 'tests/contracts/error_codes/error_codes.json'), 'utf8'),
+  );
+  const catalogByCode = new Map(errorCatalog.active.map((item) => [item.code, item]));
+
+  const transpile = (fileName) => {
+    const src = fs.readFileSync(path.join(HOST_DIR, fileName), 'utf8');
+    return ts.transpileModule(src, {
+      fileName,
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    }).outputText;
+  };
+
+  let storedLang = 'en';
+  let mockResp = null;
+  const sandbox = {
+    window: {
+      location: { pathname: '/reader/series/s1/book/b1', search: '', origin: 'http://127.0.0.1:25600', assign() {} },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    document: { documentElement: { lang: 'en', dataset: {} } },
+    Headers,
+    URL,
+    fetch: async () => mockResp,
+    exports: {},
+  };
+  const ctx = vm.createContext(sandbox);
+
+  const enExports = {};
+  vm.runInContext(`(function(exports){ ${transpile('ReaderHostI18nEn.ts')} })`, ctx)(enExports);
+  assert.ok(
+    enExports.READER_HOST_EN_ERROR_CODES && typeof enExports.READER_HOST_EN_ERROR_CODES === 'object',
+    'ReaderHostI18nEn.ts must export READER_HOST_EN_ERROR_CODES',
+  );
+
+  // Verify zero CJK / empty entries and catalog parity for every shared code in READER_HOST_EN_ERROR_CODES.
+  for (const [code, msg] of Object.entries(enExports.READER_HOST_EN_ERROR_CODES)) {
+    assert.equal(typeof msg, 'string', `non-string error message for ${code}`);
+    assert.ok(msg.trim().length > 0, `empty error message for ${code}`);
+    assert.equal(CJK_RE.test(msg), false, `residual CJK in READER_HOST_EN_ERROR_CODES[${code}]: ${msg}`);
+    if (catalogByCode.has(code)) {
+      assert.equal(
+        msg,
+        catalogByCode.get(code).messages.en,
+        `READER_HOST_EN_ERROR_CODES[${code}] drifted from error_codes.json`,
+      );
+    }
+  }
+
+  const i18nExports = {};
+  vm.runInContext(`(function(exports, require){ ${transpile('ReaderHostI18n.ts')} })`, ctx)(
+    i18nExports,
+    (spec) => {
+      if (spec === './ReaderHostI18nEn.ts') return enExports;
+      if (spec === './ReaderProgressAndStorageSync.ts') {
+        return {
+          UI_LANG_STORAGE_KEY: 'fk115_ui_lang',
+          RawLocalStorage: {
+            get: () => storedLang,
+            set: (_k, v) => { storedLang = v; return true; },
+          },
+        };
+      }
+      throw new Error(`unexpected require: ${spec}`);
+    },
+  );
+
+  const policyExports = {};
+  vm.runInContext(`(function(exports, require){ ${transpile('ReaderPageUrlPolicy.ts')} })`, ctx)(
+    policyExports,
+    (spec) => {
+      if (spec === './ReaderHostI18n.ts') return i18nExports;
+      throw new Error(`unexpected require: ${spec}`);
+    },
+  );
+
+  // 1. Direct translateReaderApiError coverage in EN
+  storedLang = 'en';
+  const enCases = [
+    ['ARCHIVE_PASSWORD_INVALID', '解压密码不正确，请重新输入。', 422, catalogByCode.get('ARCHIVE_PASSWORD_INVALID').messages.en],
+    ['ARCHIVE_PASSWORD_REQUIRED', '此压缩包已加密，请输入解压密码。', 422, catalogByCode.get('ARCHIVE_PASSWORD_REQUIRED').messages.en],
+    ['TOO_MANY_REQUESTS', '远端解压密码验证过于频繁，请稍后再试。', 429, catalogByCode.get('TOO_MANY_REQUESTS').messages.en],
+    ['VIRTUAL_UNLOCK_UNSUPPORTED', '该远端挂载源不支持代理校验归档密码。', 400, catalogByCode.get('VIRTUAL_UNLOCK_UNSUPPORTED').messages.en],
+    ['NOT_FOUND', '未找到对应漫画卷', 404, catalogByCode.get('NOT_FOUND').messages.en],
+    ['FORBIDDEN', '无权访问该书库', 403, catalogByCode.get('FORBIDDEN').messages.en],
+    ['REMOTE_MOUNT_DISABLED', '该服务器未开启允许下级挂载', 403, catalogByCode.get('REMOTE_MOUNT_DISABLED').messages.en],
+    ['UNLISTED_READER_ERR', '未登记的后端中文提示', 502, 'HTTP 502'],
+    ['UNLISTED_READER_ERR', '保存省流模式失败', 500, 'Failed to save low-bandwidth setting'],
+  ];
+  for (const [code, rawMsg, status, expected] of enCases) {
+    const got = i18nExports.translateReaderApiError(code, rawMsg, status);
+    assert.equal(got, expected, `EN translateReaderApiError(${code}) mismatch`);
+    assert.equal(CJK_RE.test(got), false, `EN translateReaderApiError(${code}) leaked CJK: ${got}`);
+  }
+
+  // 2. zh-CN passthrough preserves tailored backend Chinese messages verbatim
+  storedLang = 'zh-CN';
+  assert.equal(
+    i18nExports.translateReaderApiError('ARCHIVE_PASSWORD_INVALID', '解压密码不正确，请重新输入。', 422),
+    '解压密码不正确，请重新输入。',
+  );
+  assert.equal(
+    i18nExports.translateReaderApiError('TOO_MANY_REQUESTS', '远端解压密码验证过于频繁，请稍后再试。', 429),
+    '远端解压密码验证过于频繁，请稍后再试。',
+  );
+  assert.equal(i18nExports.translateReaderApiError('NOT_FOUND', '', 404), 'HTTP 404');
+
+  // 3. Pluggable 3rd locale (zh-TW) uses its registered errorCodes (zero hardcoded binary branch)
+  i18nExports.registerReaderLocale({
+    code: 'zh-TW',
+    autonym: '繁體中文',
+    suwayomiCatalogCode: 'zh-Hant',
+    fallbackCode: 'zh-CN',
+    isSourceLocale: false,
+    getDict: () => ({}),
+    errorCodes: { ARCHIVE_PASSWORD_INVALID: '壓縮包密碼不正確，請重新輸入。' },
+  });
+  storedLang = 'zh-TW';
+  assert.equal(
+    i18nExports.translateReaderApiError('ARCHIVE_PASSWORD_INVALID', '解压密码不正确，请重新输入。', 422),
+    '壓縮包密碼不正確，請重新輸入。',
+  );
+
+  // 4. End-to-end komgaResponse() preserves err.code / err.status / err.fileDownloadUrl while translating err.message
+  storedLang = 'en';
+  mockResp = {
+    ok: false,
+    status: 422,
+    headers: new Headers(),
+    json: async () => ({
+      code: 'ARCHIVE_PASSWORD_INVALID',
+      message: '解压密码不正确，请重新输入。',
+      fileDownloadUrl: '/api/v1/books/b1/file',
+    }),
+  };
+  await assert.rejects(
+    () => policyExports.komgaResponse('/admin/api/books/b1/unlock', { method: 'POST', body: '{}' }),
+    (err) => {
+      assert.equal(err.code, 'ARCHIVE_PASSWORD_INVALID');
+      assert.equal(err.status, 422);
+      assert.equal(err.fileDownloadUrl, '/api/v1/books/b1/file');
+      assert.equal(err.message, catalogByCode.get('ARCHIVE_PASSWORD_INVALID').messages.en);
+      assert.equal(CJK_RE.test(err.message), false);
+      return true;
+    },
+  );
+});

@@ -201,7 +201,11 @@
       return;
     }
     if (data.type !== 'MANGAALPHA_BGM_OAUTH_DONE') return;
-    toast(data.message || (data.ok ? _t('Bangumi OAuth 授权成功') : _t('Bangumi OAuth 授权失败')), data.ok ? 'ok' : 'error');
+    const fallbackToast = data.ok ? _t('Bangumi OAuth 授权成功') : _t('Bangumi OAuth 授权失败');
+    const oauthToast = typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.localizeCallbackMessage === 'function'
+      ? MA.i18n.localizeCallbackMessage(data, fallbackToast)
+      : (data.message || fallbackToast);
+    toast(oauthToast, data.ok ? 'ok' : 'error');
     if (location.pathname === '/account' || location.pathname === '/account/') {
       renderAccountPage();
       return;

@@ -30,7 +30,7 @@
   }
 
   function renderRemoteAccountsCardHTML(remoteAccounts) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/^[^\u0004]*\u0004/, '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k).replace(/^[^\u0004]*\u0004/, '')));
     const list = Array.isArray(remoteAccounts) ? remoteAccounts : [];
     return `
       <div class="card" id="admin-remote-accounts-card">
@@ -41,7 +41,7 @@
         ${list.length === 0
           ? `<div class="empty-box">${esc(_t('暂未添加远端挂载源账号。支持挂载另一台同族 MangaAlpha 服务器或 Suwayomi 服务器（内置防自挂载与防环路校验）。'))}</div>`
           : `<div class="table-wrap"><table class="data-table">
-              <thead><tr><th>${esc(_t('名称'))}</th><th>${esc(_t('类型'))}</th><th>${esc(_t('服务器地址'))}</th><th>${esc(_t('认证方式'))}</th><th>${esc(_t('实例 ID / 特性'))}</th><th>${esc(_t('限速 (req/s)'))}</th><th>${esc(_t('操作'))}</th></tr></thead>
+              <thead><tr><th>${esc(_t('名称'))}</th><th>${esc(_t('remote_account\u0004类型'))}</th><th>${esc(_t('服务器地址'))}</th><th>${esc(_t('认证方式'))}</th><th>${esc(_t('实例 ID / 特性'))}</th><th>${esc(_t('限速 (req/s)'))}</th><th>${esc(_t('操作'))}</th></tr></thead>
               <tbody>
                 ${list.map((rm) => {
                   const instID = String(rm.remoteInstanceId || '').trim();

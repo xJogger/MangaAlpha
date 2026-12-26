@@ -9,7 +9,7 @@
 // INVARIANT(§6.16)
 
 import { RawLocalStorage, UI_LANG_STORAGE_KEY } from './ReaderProgressAndStorageSync.ts';
-import { READER_HOST_EN_DICT } from './ReaderHostI18nEn.ts';
+import { READER_HOST_EN_DICT, READER_HOST_EN_ERROR_CODES } from './ReaderHostI18nEn.ts';
 
 export interface ReaderLocaleEntry {
     code: string;
@@ -18,7 +18,9 @@ export interface ReaderLocaleEntry {
     fallbackCode: string;
     dayjsLocale?: string;
     pageTitle?: string;
+    isSourceLocale?: boolean;
     getDict: () => Record<string, string>;
+    errorCodes?: Record<string, string>;
 }
 
 type ReaderHostWindow = Window & {
@@ -42,6 +44,7 @@ export const READER_LOCALE_REGISTRY: Record<string, ReaderLocaleEntry> = {
         fallbackCode: 'zh-CN',
         dayjsLocale: 'zh-cn',
         pageTitle: '阅读器 · MangaAlpha',
+        isSourceLocale: true,
         getDict: () => EMPTY_DICT,
     },
     en: {
@@ -51,7 +54,9 @@ export const READER_LOCALE_REGISTRY: Record<string, ReaderLocaleEntry> = {
         fallbackCode: 'zh-CN',
         dayjsLocale: 'en',
         pageTitle: 'Reader · MangaAlpha',
+        isSourceLocale: false,
         getDict: () => READER_HOST_EN_DICT,
+        errorCodes: READER_HOST_EN_ERROR_CODES,
     },
 };
 
@@ -75,7 +80,9 @@ export function registerReaderLocale(entry: ReaderLocaleEntry): ReaderLocaleEntr
         fallbackCode: String(entry.fallbackCode || DEFAULT_READER_UI_LANG).trim() || DEFAULT_READER_UI_LANG,
         dayjsLocale: entry.dayjsLocale ? String(entry.dayjsLocale).trim() : undefined,
         pageTitle: entry.pageTitle ? String(entry.pageTitle).trim() : undefined,
+        isSourceLocale: Boolean(entry.isSourceLocale),
         getDict: typeof entry.getDict === 'function' ? entry.getDict : () => EMPTY_DICT,
+        errorCodes: entry.errorCodes && typeof entry.errorCodes === 'object' ? entry.errorCodes : undefined,
     };
     READER_LOCALE_REGISTRY[code] = normalized;
     dictCache.delete(code);
@@ -246,4 +253,58 @@ export function rt(key: string, vars?: Record<string, string | number>, uiLang?:
         ));
     }
     return out;
+}
+
+const READER_CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+const READER_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+export function translateReaderApiError(
+    code?: string | null,
+    rawMessage?: string | null,
+    status?: number,
+    uiLang?: string,
+): string {
+    const lang = isSupportedReaderLocale(uiLang) ? uiLang.trim() : resolveReaderUiLang();
+    const entry = READER_LOCALE_REGISTRY[lang] ?? READER_LOCALE_REGISTRY[DEFAULT_READER_UI_LANG];
+    const normCode = typeof code === 'string' ? code.trim() : '';
+    const raw = typeof rawMessage === 'string' ? rawMessage.trim() : '';
+    const hasStatus = typeof status === 'number' && Number.isFinite(status) && status > 0;
+
+    if (normCode) {
+        const primaryCodes = entry?.errorCodes;
+        if (primaryCodes && Object.prototype.hasOwnProperty.call(primaryCodes, normCode) && primaryCodes[normCode]) {
+            return primaryCodes[normCode];
+        }
+        if (entry?.fallbackCode && entry.fallbackCode !== lang) {
+            const fbEntry = READER_LOCALE_REGISTRY[entry.fallbackCode];
+            const fbCodes = fbEntry?.errorCodes;
+            if (fbCodes && Object.prototype.hasOwnProperty.call(fbCodes, normCode) && fbCodes[normCode]) {
+                return fbCodes[normCode];
+            }
+        }
+    }
+
+    if (entry?.isSourceLocale) {
+        if (raw) return raw;
+        if (hasStatus) return `HTTP ${status}`;
+        return normCode;
+    }
+
+    if (raw) {
+        const translated = rt(raw, undefined, lang);
+        if (translated !== raw) {
+            return translated;
+        }
+        if (!READER_CJK_RE.test(raw) && !READER_ERROR_CODE_RE.test(raw)) {
+            return raw;
+        }
+    }
+
+    if (hasStatus) {
+        return `HTTP ${status}`;
+    }
+    if (raw && !READER_CJK_RE.test(raw)) {
+        return raw;
+    }
+    return normCode || rt('请求失败', undefined, lang);
 }

@@ -656,7 +656,7 @@
       "开始执行": "Run",
       "开始提取": "Extract",
       "开始阅读": "Start Reading",
-      "强制下线": "Sign Out",
+      "强制下线": "Force Sign Out",
       "强制开启": "Forced On",
       "强制按图片页提取": "Force Image-Page Mode",
       "强制重建全部索引": "Force Rebuild All Indexes",

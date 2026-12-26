@@ -38,6 +38,8 @@ import { ReactRouter } from '@/lib/react-router/ReactRouter.ts';
 import { requestManager } from '@/lib/requests/RequestManager.ts';
 import { useNavBarContext } from '@/features/navigation-bar/NavbarContext.tsx';
 import { KomgaHostBridge, type ArchivePasswordPromptRequest } from '@/host/KomgaHostBridge.ts';
+import type { KomgaAPIError } from '@/host/ReaderPageUrlPolicy.ts';
+import { rt as translateReaderHost, translateReaderApiError } from '@/host/ReaderHostI18n.ts';
 import { useReaderHostI18n } from '@/host/useReaderHostI18n.ts';
 
 const RtText = ({ children }: { children: string }) => {
@@ -258,7 +260,12 @@ const KomgaSeriesBookReader: React.FC = () => {
             })
             .catch((e) => {
                 if (!cancelled) {
-                    setErrText(e instanceof Error ? e.message : String(e));
+                    const apiErr = e instanceof Error ? (e as KomgaAPIError) : null;
+                    setErrText(
+                        apiErr
+                            ? translateReaderApiError(apiErr.code, apiErr.message, apiErr.status)
+                            : translateReaderApiError(undefined, String(e)),
+                    );
                 }
             });
         return () => {
@@ -398,7 +405,7 @@ const ArchivePasswordPromptHost: React.FC = () => {
                     setPassword('');
                     setShowPassword(false);
                     setSubmitting(false);
-                    setErrorText(promptReq.invalid ? rt('之前保存的密码未能解压此文件，请重新输入密码。') : '');
+                    setErrorText(promptReq.invalid ? translateReaderHost('之前保存的密码未能解压此文件，请重新输入密码。') : '');
                     setReq(promptReq);
                 }),
         );
@@ -433,7 +440,12 @@ const ArchivePasswordPromptHost: React.FC = () => {
             setReq(null);
             resolve?.(true);
         } catch (err) {
-            setErrorText(err instanceof Error ? rt(err.message) : rt('解压密码验证失败，请重试'));
+            const apiErr = err instanceof Error ? (err as KomgaAPIError) : null;
+            setErrorText(
+                apiErr && (apiErr.code || apiErr.message)
+                    ? translateReaderApiError(apiErr.code, apiErr.message, apiErr.status)
+                    : rt('解压密码验证失败，请重试'),
+            );
         } finally {
             setSubmitting(false);
         }

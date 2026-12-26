@@ -172,6 +172,7 @@ interface MAI18nNamespace {
   ) => string;
   t: (key: any, vars?: Record<string, any>) => string;
   translateApiError: (code: any, fallbackMsg?: any, httpStatus?: number, defaultTemplate?: string) => string;
+  localizeCallbackMessage: (data: { code?: any; message?: any } | null | undefined, fallbackMsg: string) => string;
   formatDate: (ts: any, opts?: Intl.DateTimeFormatOptions) => string;
   closeLangMenu?: (restoreFocus?: boolean) => void;
   renderLangControlHTML: (opts?: { id?: string }) => string;

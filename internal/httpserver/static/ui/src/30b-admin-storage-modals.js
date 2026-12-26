@@ -28,7 +28,7 @@
     onMutated = (_info) => {},
     onBusyChange = () => {},
   } = {}) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/^[^\u0004]*\u0004/, '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k).replace(/^[^\u0004]*\u0004/, '')));
     const enabledLibs = allLibs.filter((l) => l.enabled);
     const isRMProvider = (p) => (typeof isRemoteMountProvider === 'function' ? isRemoteMountProvider(p) : (p === 'remote_ma' || p === 'suwayomi'));
     const eligibleForNewUnion = allLibs.filter((l) => l.providerType !== 'union' && !l.unionParentId && !isRMProvider(l.providerType));
@@ -709,7 +709,7 @@
               if (sweepChanged) {
                 sweepPrefsMap[libID] = await api(`/admin/api/libraries/${encodeURIComponent(libID)}/sweep-pref`, { method: 'PUT', body: nextSweep });
               }
-              reportLibraryUpdate(res, _t('联合库'), _t('联合库已更新并完成重新合并'));
+              reportLibraryUpdate(res, _t('union_toast\u0004联合库'), _t('联合库已更新并完成重新合并'));
               closeModal();
               onMutated({ kind: 'edit', libraryId: libID, hiddenLibraryId: nextEnabled ? '' : libID, enabled: nextEnabled });
             } catch (err) {
@@ -992,7 +992,7 @@
   }
 
   async function browse115Drawer(cid, stack) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/^[^\u0004]*\u0004/, '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k).replace(/^[^\u0004]*\u0004/, '')));
     const drawer = document.getElementById('nl-browser-drawer');
     if (!drawer) return;
     const reqSeq = (drawer._browseSeq = (Number(drawer._browseSeq) || 0) + 1);
@@ -1083,7 +1083,7 @@
   }
 
   async function browseLocalDrawer(dirPath) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/^[^\u0004]*\u0004/, '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k).replace(/^[^\u0004]*\u0004/, '')));
     const drawer = document.getElementById('nl-browser-drawer');
     if (!drawer) return;
     const reqSeq = (drawer._browseSeq = (Number(drawer._browseSeq) || 0) + 1);
@@ -1140,7 +1140,7 @@
   }
 
   async function browseWebDAVDrawer(accountID, remotePath) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/^[^\u0004]*\u0004/, '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k).replace(/^[^\u0004]*\u0004/, '')));
     const drawer = document.getElementById('nl-browser-drawer');
     if (!drawer) return;
     const reqSeq = (drawer._browseSeq = (Number(drawer._browseSeq) || 0) + 1);
@@ -1192,7 +1192,7 @@
   }
 
   async function browseGDriveDrawer(accountID, parentID, crumbs) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/^[^\u0004]*\u0004/, '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k).replace(/^[^\u0004]*\u0004/, '')));
     const drawer = document.getElementById('nl-browser-drawer');
     if (!drawer) return;
     const reqSeq = (drawer._browseSeq = (Number(drawer._browseSeq) || 0) + 1);
@@ -1262,7 +1262,7 @@
   let activeGDriveOAuthMsgCleanup = null;
 
   function openGDriveModal(existing, onSaved) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/^[^\u0004]*\u0004/, '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k).replace(/^[^\u0004]*\u0004/, '')));
     if (activeGDriveOAuthMsgCleanup) activeGDriveOAuthMsgCleanup();
     const isEdit = Boolean(existing && existing.id);
     const initialMode = (existing && existing.authMode === 'token_json') ? 'token_json' : 'oauth';
@@ -1391,12 +1391,17 @@
           const data = ev.data;
           if (!data || data.type !== 'mangaalpha-gdrive-oauth') return;
           if (activeGDriveOAuthMsgCleanup) activeGDriveOAuthMsgCleanup();
+          const resolveOAuthToast = (fallback) => (
+            typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.localizeCallbackMessage === 'function'
+              ? MA.i18n.localizeCallbackMessage(data, fallback)
+              : (data.message || fallback)
+          );
           if (data.ok) {
-            toast(data.message || _t('Google Drive 授权成功'));
+            toast(resolveOAuthToast(_t('Google Drive 授权成功')));
             closeModal();
             if (onSaved) onSaved();
           } else {
-            toast(data.message || _t('Google Drive 授权失败'), 'error');
+            toast(resolveOAuthToast(_t('Google Drive 授权失败')), 'error');
           }
         };
         const modalSig = typeof getModalSignal === 'function' ? getModalSignal() : undefined;
@@ -1465,7 +1470,7 @@
   }
 
   function renderLibraryCryptSectionHTML(prefix, existingLib = null) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/^[^\u0004]*\u0004/, '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k).replace(/^[^\u0004]*\u0004/, '')));
     const enabled = Boolean(existingLib && existingLib.cryptEnabled);
     const hasPw = Boolean(existingLib && existingLib.hasCryptPassword);
     const hasPw2 = Boolean(existingLib && existingLib.hasCryptPassword2);
@@ -1582,7 +1587,7 @@
   }
 
   function openWebDAVModal(existing, onSaved) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/^[^\u0004]*\u0004/, '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k).replace(/^[^\u0004]*\u0004/, '')));
     const isEdit = Boolean(existing && existing.id);
     openModal({
       title: isEdit ? _t('编辑 WebDAV 账号 · {name}', { name: existing.name }) : _t('新增 WebDAV 账号'),

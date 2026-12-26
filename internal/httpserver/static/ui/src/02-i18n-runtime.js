@@ -5,6 +5,8 @@
 
   const UI_LANG_KEY = 'fk115_ui_lang';
   const DEFAULT_LOCALE = 'zh-CN';
+  const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+  const UPPER_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
   /** @type {MALocaleMeta[]} */
   const locales = [];
@@ -258,6 +260,12 @@
     return activeLocale;
   }
 
+  /** @param {string} str @returns {string} */
+  function stripI18nContext(str) {
+    const sep = str.indexOf('\u0004');
+    return sep >= 0 ? str.slice(sep + 1) : str;
+  }
+
   /**
    * @param {any} key
    * @param {Record<string, any>} [vars]
@@ -267,7 +275,7 @@
     if (key === null || key === undefined) return '';
     const strKey = String(key);
     const dict = resolveDict(activeLocale);
-    let out = Object.prototype.hasOwnProperty.call(dict, strKey) ? dict[strKey] : strKey;
+    let out = Object.prototype.hasOwnProperty.call(dict, strKey) ? dict[strKey] : stripI18nContext(strKey);
     if (vars && typeof vars === 'object') {
       out = out.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, name) => (
         Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== null && vars[name] !== undefined
@@ -276,6 +284,42 @@
       ));
     }
     return out;
+  }
+
+  /**
+   * Localizes server-originated postMessage payloads ({ code, message }) without leaking
+   * untranslated source-locale CJK text in non-source locales.
+   * @param {{ code?: any, message?: any } | null | undefined} data
+   * @param {string} fallbackMsg
+   * @returns {string}
+   */
+  function localizeCallbackMessage(data, fallbackMsg) {
+    const rawMsg = data && typeof data.message === 'string' ? data.message.trim() : '';
+    const errCode = data && typeof data.code === 'string' ? data.code.trim() : '';
+    const meta = getLocaleMeta();
+    if (!meta || meta.isSourceLocale) {
+      return rawMsg || fallbackMsg;
+    }
+    if (errCode) {
+      const errDict = resolveErrorDict(activeLocale);
+      if (Object.prototype.hasOwnProperty.call(errDict, errCode) && errDict[errCode]) {
+        return errDict[errCode];
+      }
+      const fromApi = translateApiError(errCode, '', undefined);
+      if (fromApi && fromApi !== errCode && !CJK_RE.test(fromApi)) {
+        return fromApi;
+      }
+    }
+    if (rawMsg) {
+      const dict = resolveDict(activeLocale);
+      if (Object.prototype.hasOwnProperty.call(dict, rawMsg) && dict[rawMsg]) {
+        return dict[rawMsg];
+      }
+      if (!CJK_RE.test(rawMsg) && !UPPER_CODE_RE.test(rawMsg)) {
+        return rawMsg;
+      }
+    }
+    return fallbackMsg;
   }
 
   /**
@@ -621,6 +665,7 @@
     setUiLang,
     t,
     translateApiError,
+    localizeCallbackMessage,
     formatDate,
     closeLangMenu,
     renderLangControlHTML,

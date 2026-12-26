@@ -1088,3 +1088,61 @@ test('ReaderHostI18n.ts syncs Android native bridge + pageshow + __MA_SET_LANG__
   assert.deepEqual(runReaderTheme('en', 'Custom Manga Title'), { lang: 'en', title: 'Custom Manga Title' });
   assert.deepEqual(runReaderTheme('invalid;lang!'), { lang: 'zh-CN', title: '阅读器 · MangaAlpha' });
 });
+
+test('MA.i18n.t supports \\u0004 context disambiguation and localizeCallbackMessage prevents CJK leakage across locales', async () => {
+  const { MA } = await bootFullSpaBundle();
+
+  // zh-CN strips context prefix cleanly on fallback (never exposes \u0004).
+  assert.equal(MA.i18n.getUiLang(), 'zh-CN');
+  assert.equal(MA.i18n.t('remote_account\u0004类型'), '类型');
+  assert.equal(MA.i18n.t('admin_tab\u0004元数据刮削'), '元数据刮削');
+  assert.equal(MA.i18n.t('union_toast\u0004联合库'), '联合库');
+  assert.equal(MA.i18n.t('custom_ctx\u0004共 {n} 项', { n: 5 }), '共 5 项');
+
+  // EN distinguishes context-disambiguated keys from core keys cleanly.
+  MA.i18n.setUiLang('en', { rerender: false });
+  assert.equal(MA.i18n.t('类型'), 'Genres');
+  assert.equal(MA.i18n.t('remote_account\u0004类型'), 'Type');
+  assert.equal(MA.i18n.t('元数据刮削'), 'Metadata Scraping');
+  assert.equal(MA.i18n.t('admin_tab\u0004元数据刮削'), 'Metadata');
+  assert.equal(MA.i18n.t('联合库'), 'Union');
+  assert.equal(MA.i18n.t('union_toast\u0004联合库'), 'Union library');
+  assert.equal(MA.i18n.t('untranslated_ctx\u0004示例'), '示例');
+
+  // Dynamic 3rd locale (zh-TW) falls back without exposing \u0004.
+  MA.i18n.registerLocale(
+    {
+      code: 'zh-TW',
+      autonym: '繁體中文',
+      shortBadge: '繁',
+      dateLocale: 'zh-TW',
+      readerLocale: 'zh-Hant',
+      isSourceLocale: false,
+    },
+    () => ({ 'remote_account\u0004类型': '類型' }),
+  );
+  MA.i18n.setUiLang('zh-TW', { rerender: false });
+  assert.equal(MA.i18n.t('remote_account\u0004类型'), '類型');
+  assert.equal(MA.i18n.t('other_ctx\u0004测试'), '测试');
+
+  // localizeCallbackMessage behavior across EN and zh-CN.
+  MA.i18n.setUiLang('en', { rerender: false });
+  assert.equal(
+    MA.i18n.localizeCallbackMessage({ message: '已成功绑定 Google Drive 账号（a@b.com）' }, 'Google Drive authorized'),
+    'Google Drive authorized',
+  );
+  assert.equal(
+    MA.i18n.localizeCallbackMessage({ code: 'BANGUMI_UNAVAILABLE', message: '后端中文' }, 'Fallback'),
+    'The Bangumi service is currently unavailable. Please try again later.',
+  );
+  assert.equal(
+    MA.i18n.localizeCallbackMessage({ message: 'oauth2: invalid_grant' }, 'Fallback'),
+    'oauth2: invalid_grant',
+  );
+
+  MA.i18n.setUiLang('zh-CN', { rerender: false });
+  assert.equal(
+    MA.i18n.localizeCallbackMessage({ message: '已成功绑定 Google Drive 账号（a@b.com）' }, 'Google Drive 授权成功'),
+    '已成功绑定 Google Drive 账号（a@b.com）',
+  );
+});

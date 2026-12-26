@@ -10,6 +10,8 @@ import Alert from '@mui/material/Alert';
 import { useState, useSyncExternalStore } from 'react';
 import { CheckboxInput } from '@/base/components/inputs/CheckboxInput.tsx';
 import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';
+import type { KomgaAPIError } from '@/host/ReaderPageUrlPolicy.ts';
+import { translateReaderApiError } from '@/host/ReaderHostI18n.ts';
 import { useReaderHostI18n } from '@/host/useReaderHostI18n.ts';
 
 export const LowBandwidthSetting = () => {
@@ -38,7 +40,12 @@ export const LowBandwidthSetting = () => {
         try {
             await KomgaHostBridge.saveLowBandwidth(nextValue);
         } catch (err) {
-            setError(err instanceof Error ? rt(err.message) : rt('保存省流模式失败'));
+            const apiErr = err instanceof Error ? (err as KomgaAPIError) : null;
+            setError(
+                apiErr && (apiErr.code || apiErr.message)
+                    ? translateReaderApiError(apiErr.code, apiErr.message, apiErr.status)
+                    : rt('保存省流模式失败'),
+            );
         } finally {
             setSaving(false);
         }

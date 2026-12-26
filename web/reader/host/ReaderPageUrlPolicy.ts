@@ -9,7 +9,7 @@
 
 // INVARIANT(§3.2, §5.14)
 
-import { rt } from './ReaderHostI18n.ts';
+import { rt, translateReaderApiError } from './ReaderHostI18n.ts';
 
 export function translateBridgeMessage(key: string, vars?: Record<string, string | number>): string {
     if (typeof rt === 'function') {
@@ -53,12 +53,12 @@ export async function komgaResponse(
         }
     }
     if (!resp.ok) {
-        let msg = `HTTP ${resp.status}`;
+        let rawMsg = '';
         let code: string | undefined;
         let fileDownloadUrl: string | undefined;
         try {
             const errJson = await resp.json();
-            if (errJson?.message) msg = errJson.message;
+            if (typeof errJson?.message === 'string' && errJson.message.trim()) rawMsg = errJson.message.trim();
             if (typeof errJson?.code === 'string') code = errJson.code;
             else if (typeof errJson?.error === 'string') code = errJson.error;
             if (typeof errJson?.fileDownloadUrl === 'string' && errJson.fileDownloadUrl.trim()) {
@@ -67,6 +67,10 @@ export async function komgaResponse(
         } catch {
             // ignore
         }
+        const msg =
+            typeof translateReaderApiError === 'function'
+                ? translateReaderApiError(code, rawMsg, resp.status)
+                : rawMsg || `HTTP ${resp.status}`;
         const err = new Error(msg) as KomgaAPIError;
         err.code = code;
         err.status = resp.status;

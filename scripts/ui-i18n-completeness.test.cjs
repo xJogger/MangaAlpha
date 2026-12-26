@@ -281,14 +281,26 @@ async function bootSpaWithApi(apiHandler) {
   const source = readAppJSSource();
   const storage = createStorageMock();
   const dom = createRenderDom();
+  const winListeners = new Map();
   let capturedMA = null;
 
   const win = {
     innerWidth: 1280,
     innerHeight: 800,
     matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchWindowEvent(type, ev) {
+      for (const fn of (winListeners.get(type) || []).slice()) fn(ev);
+    },
     scrollTo() {},
     scrollX: 0,
     scrollY: 0,
@@ -729,4 +741,69 @@ test('simulated DOM switch zh-CN -> en renders setup, login, shell, home, librar
   assert.match(dom.appEl.innerHTML, /浏览书库/);
   assert.match(dom.appEl.innerHTML, /收藏夹/);
   assert.match(dom.appEl.innerHTML, /阅读列表/);
+});
+
+test('Bangumi OAuth postMessage callback never leaks Chinese backend data.message in EN mode while preserving full Chinese detail in zh-CN', async () => {
+  const { win, dom, MA } = await bootSpaWithApi(async () => ({
+    claimed: true,
+    authenticated: true,
+    userId: 'u1',
+    username: 'alice',
+    isAdmin: false,
+  }));
+  const toastRoot = dom.doc.getElementById('toast-root');
+  const lastToastText = () => {
+    const items = toastRoot.children;
+    return items.length ? items[items.length - 1].textContent : '';
+  };
+
+  // 1. EN mode: success with Chinese backend message -> clean English fallback (zero CJK)
+  MA.i18n.setUiLang('en', { rerender: false });
+  win.dispatchWindowEvent('message', {
+    origin: win.location.origin,
+    data: {
+      type: 'MANGAALPHA_BGM_OAUTH_DONE',
+      ok: true,
+      message: '已成功绑定 Bangumi 账号「Alice」并开启自动续期',
+    },
+  });
+  assert.equal(lastToastText(), 'Bangumi OAuth authorization succeeded');
+  assert.equal(CJK_RE.test(lastToastText()), false);
+
+  // 2. EN mode: failure with Chinese backend message -> clean English fallback (zero CJK)
+  win.dispatchWindowEvent('message', {
+    origin: win.location.origin,
+    data: {
+      type: 'MANGAALPHA_BGM_OAUTH_DONE',
+      ok: false,
+      message: '授权状态已过期或无效，请回到页面重新点击「Bangumi OAuth 一键授权」。',
+    },
+  });
+  assert.equal(lastToastText(), 'Bangumi OAuth authorization failed');
+  assert.equal(CJK_RE.test(lastToastText()), false);
+
+  // 3. EN mode: failure with structured error code -> translates via error_codes.json
+  win.dispatchWindowEvent('message', {
+    origin: win.location.origin,
+    data: {
+      type: 'MANGAALPHA_BGM_OAUTH_DONE',
+      ok: false,
+      code: 'OAUTH_STATE_MISMATCH',
+      message: '该授权状态属于其他账号，请使用当前账号重新发起授权。',
+    },
+  });
+  assert.equal(CJK_RE.test(lastToastText()), false);
+  assert.ok(lastToastText().length > 10 && !/^[A-Z0-9_]+$/.test(lastToastText()));
+
+  // 4. zh-CN mode: preserves full backend Chinese message verbatim
+  MA.i18n.setUiLang('zh-CN', { rerender: false });
+  win.dispatchWindowEvent('message', {
+    origin: win.location.origin,
+    data: {
+      type: 'MANGAALPHA_BGM_OAUTH_DONE',
+      ok: true,
+      message: '已成功绑定 Bangumi 账号「Alice」并开启自动续期',
+    },
+  });
+  assert.equal(lastToastText(), '已成功绑定 Bangumi 账号「Alice」并开启自动续期');
 });

@@ -63,7 +63,7 @@
   // --- Admin Console (/admin) ---
 
   async function renderAdmin() {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/^[^\u0004]*\u0004/, '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k).replace(/^[^\u0004]*\u0004/, '')));
     if (!isAdminUser()) {
       navigate('/account', true);
       return;
@@ -83,7 +83,7 @@
       ['overview', _t('概览与连接')],
       ['sources', _t('存储源')],
       ['libraries', _t('书库管理')],
-      ['bangumi', _t('元数据刮削')],
+      ['bangumi', _t('admin_tab\u0004元数据刮削')],
       ['jobs', _t('后台任务')],
       ['settings', _t('缓存与设置')],
       ['users', _t('用户管理')],

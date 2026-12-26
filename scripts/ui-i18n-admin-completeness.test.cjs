@@ -126,6 +126,14 @@ test('admin i18n completeness: 100% of _t() keys across all 5 admin shards exist
   assert.ok(adminDict.map.size >= 1200, `expected full admin EN dictionary, got ${adminDict.map.size} entries`);
 
   const coreDict = parseDictEntries(ts, CORE_EN_DICT_FILE, readShard(CORE_EN_DICT_FILE));
+  // Hard gate: core and admin EN dictionaries must have strictly zero overlapping keys
+  // so extendLocale() can never silently overwrite user-facing translations (e.g. Genres vs Type).
+  const overlappingKeys = [...adminDict.map.keys()].filter((k) => coreDict.map.has(k));
+  assert.deepEqual(
+    overlappingKeys,
+    [],
+    `01-i18n-dict-admin-en.js and 01-i18n-dict-en.js must have 0 overlapping keys (${overlappingKeys.length} found): ${overlappingKeys.slice(0, 15).join(' | ')}`,
+  );
   const mergedKeys = new Map([...coreDict.map, ...adminDict.map]);
 
   const extractedKeys = new Set(DYNAMIC_TABLE_KEYS);
@@ -183,6 +191,19 @@ test('admin i18n completeness: 100% of _t() keys across all 5 admin shards exist
   }
   assert.deepEqual(phMismatches, [], `placeholder mismatches: ${JSON.stringify(phMismatches.slice(0, 5))}`);
   assert.deepEqual(cjkLeaks, [], `CJK characters leaked into EN values: ${JSON.stringify(cjkLeaks.slice(0, 5))}`);
+
+  // Verify context-disambiguated homonyms resolve distinctly in EN and strip \u0004 cleanly in zh-CN.
+  assert.equal(MA.i18n.t('类型'), 'Genres');
+  assert.equal(MA.i18n.t('remote_account\u0004类型'), 'Type');
+  assert.equal(MA.i18n.t('元数据刮削'), 'Metadata Scraping');
+  assert.equal(MA.i18n.t('admin_tab\u0004元数据刮削'), 'Metadata');
+  assert.equal(MA.i18n.t('联合库'), 'Union');
+  assert.equal(MA.i18n.t('union_toast\u0004联合库'), 'Union library');
+
+  MA.i18n.setUiLang('zh-CN', { persist: false, rerender: false });
+  assert.equal(MA.i18n.t('remote_account\u0004类型'), '类型');
+  assert.equal(MA.i18n.t('admin_tab\u0004元数据刮削'), '元数据刮削');
+  assert.equal(MA.i18n.t('union_toast\u0004联合库'), '联合库');
 });
 
 test('admin shards contain zero unwrapped user-visible CJK literals, zero hardcoded 2-locale branches, zero ES2021 logical assignments, and respect line ceilings', () => {
@@ -399,6 +420,11 @@ function createGDriveModalHarness({ locale = 'zh-CN', bangumiStatusImpl = null, 
     calls,
     toasts,
     openedWindows,
+    dispatchMessage: (ev) => {
+      for (const l of winListeners.slice()) {
+        if (l.ev === 'message') l.fn(ev);
+      }
+    },
     getModal: () => modalCfg,
     getClosedCount: () => closedCount,
   };
@@ -663,4 +689,71 @@ test('EN runtime rendering: renderAdminSettings and renderAdminUsers render zero
   assert.match(usersBody.innerHTML, /Primary Admin/);
   assert.match(usersBody.innerHTML, /Mountable: 1/);
   assert.equal(CJK_RE.test(usersBody.innerHTML), false, `EN renderAdminUsers leaked CJK: ${usersBody.innerHTML.match(/[\u4e00-\u9fff]+/g)}`);
+});
+
+test('GDrive OAuth postMessage callback never leaks Chinese backend data.message in EN mode while preserving full Chinese detail in zh-CN', async () => {
+  // 1. EN mode: success with Chinese backend message -> clean English fallback (zero CJK)
+  const hEnOk = createGDriveModalHarness({ locale: 'en' });
+  let savedCount = 0;
+  hEnOk.ctx.openGDriveModal(null, () => { savedCount += 1; });
+  hEnOk.dispatchMessage({
+    origin: 'http://127.0.0.1:25600',
+    data: {
+      type: 'mangaalpha-gdrive-oauth',
+      ok: true,
+      message: '已成功绑定 Google Drive 账号（reader@example.com）',
+    },
+  });
+  assert.equal(savedCount, 1);
+  assert.equal(hEnOk.toasts.length, 1);
+  assert.equal(hEnOk.toasts[0].msg, 'Google Drive authorized');
+  assert.equal(hEnOk.toasts[0].kind, 'ok');
+  assert.equal(CJK_RE.test(hEnOk.toasts[0].msg), false);
+
+  // 2. EN mode: failure with Chinese backend message -> clean English fallback (zero CJK)
+  const hEnFail = createGDriveModalHarness({ locale: 'en' });
+  hEnFail.ctx.openGDriveModal(null, () => {});
+  hEnFail.dispatchMessage({
+    origin: 'http://127.0.0.1:25600',
+    data: {
+      type: 'mangaalpha-gdrive-oauth',
+      ok: false,
+      message: '换取 Google Drive OAuth Token 失败，请核对回调地址与代理配置。',
+    },
+  });
+  assert.equal(hEnFail.toasts.length, 1);
+  assert.equal(hEnFail.toasts[0].msg, 'Google Drive authorization failed');
+  assert.equal(hEnFail.toasts[0].kind, 'error');
+  assert.equal(CJK_RE.test(hEnFail.toasts[0].msg), false);
+
+  // 3. EN mode: failure with structured error code -> translates via error_codes.json
+  const hEnCode = createGDriveModalHarness({ locale: 'en' });
+  hEnCode.ctx.openGDriveModal(null, () => {});
+  hEnCode.dispatchMessage({
+    origin: 'http://127.0.0.1:25600',
+    data: {
+      type: 'mangaalpha-gdrive-oauth',
+      ok: false,
+      code: 'GDRIVE_TEST_FAILED',
+      message: '后端中文提示',
+    },
+  });
+  assert.equal(hEnCode.toasts.length, 1);
+  assert.equal(hEnCode.toasts[0].msg, 'Google Drive connectivity test failed. Check credentials and network settings.');
+  assert.equal(hEnCode.toasts[0].kind, 'error');
+  assert.equal(CJK_RE.test(hEnCode.toasts[0].msg), false);
+
+  // 4. zh-CN mode: preserves exact Chinese detail from backend callback
+  const hZh = createGDriveModalHarness({ locale: 'zh-CN' });
+  hZh.ctx.openGDriveModal(null, () => {});
+  hZh.dispatchMessage({
+    origin: 'http://127.0.0.1:25600',
+    data: {
+      type: 'mangaalpha-gdrive-oauth',
+      ok: true,
+      message: '已成功绑定 Google Drive 账号（reader@example.com）',
+    },
+  });
+  assert.equal(hZh.toasts.length, 1);
+  assert.equal(hZh.toasts[0].msg, '已成功绑定 Google Drive 账号（reader@example.com）');
 });
