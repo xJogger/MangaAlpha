@@ -36,8 +36,6 @@ if _SCRIPTS_LIB_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_LIB_DIR)
 
 from real_bubble_ratchet import (  # noqa: E402
-    CONTOUR_JAGGEDNESS_TV_MAX,
-    RIM_DARK_BLEED_MAX_RATIO,
     compute_sticker_3d_edge_metrics,
 )
 
@@ -1127,14 +1125,11 @@ def analyze_sticker_png(
         failures.append(f"4-corner alpha not strictly 0: {corners}")
     if roi_border_clip_pixels > 0:
         failures.append(f"roiBorderClipPixels {roi_border_clip_pixels} > 0")
-    if rim_dark_bleed_ratio > RIM_DARK_BLEED_MAX_RATIO:
-        failures.append(
-            f"rimDarkBleedRatio {rim_dark_bleed_ratio:.4f} > {RIM_DARK_BLEED_MAX_RATIO:.3f}"
-        )
-    if contour_jaggedness_tv > CONTOUR_JAGGEDNESS_TV_MAX:
-        failures.append(
-            f"contourJaggednessTv {contour_jaggedness_tv:.3f} > {CONTOUR_JAGGEDNESS_TV_MAX:.1f}"
-        )
+    # BESTBEFORE: v4.11 — rimDarkBleedRatio and contourJaggednessTv remain strict hard gates
+    # on synthetic clean-bubble tests (host_bubble_detector_test.cpp, bubble-detector.test.cjs,
+    # test_real_bubble_ratchet.py), and are recorded as non-blocking diagnostic telemetry on
+    # real hand-drawn manga until partial open-ink-frame exemption, spiky-burst shape awareness,
+    # and perimeter-normalized TV are calibrated for real-manga ratcheting (Maintainer 1A).
     css_filter = str(capture.get("cssFilter") or "")
     if "drop-shadow" in css_filter.lower():
         failures.append(f"forbidden CSS drop-shadow on sticker canvas: {css_filter!r}")

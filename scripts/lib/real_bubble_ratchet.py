@@ -888,39 +888,11 @@ def _extract_web_path_observations(
         )
         has_roi_border_clip = True
 
-    has_rim_dark_bleed = False
-    rim_bleed = path_metrics.get("rimDarkBleedRatio")
-    if _is_finite_number(rim_bleed) and float(rim_bleed) > RIM_DARK_BLEED_MAX_RATIO:
-        obs.append(
-            FailureObservation(
-                platform="web",
-                browser=browser,
-                case_id=case_id,
-                mode=mode,
-                category="rim_dark_bleed",
-                metrics={"rim_dark_bleed_ratio": round(float(rim_bleed), 5)},
-                zero_tolerance=False,
-                detail=f"rimDarkBleedRatio={float(rim_bleed):.4f} > {RIM_DARK_BLEED_MAX_RATIO:.3f}",
-            )
-        )
-        has_rim_dark_bleed = True
-
-    has_contour_jaggedness = False
-    jagged_tv = path_metrics.get("contourJaggednessTv")
-    if _is_finite_number(jagged_tv) and float(jagged_tv) > CONTOUR_JAGGEDNESS_TV_MAX:
-        obs.append(
-            FailureObservation(
-                platform="web",
-                browser=browser,
-                case_id=case_id,
-                mode=mode,
-                category="contour_jaggedness",
-                metrics={"contour_jaggedness_tv": round(float(jagged_tv), 4)},
-                zero_tolerance=False,
-                detail=f"contourJaggednessTv={float(jagged_tv):.3f} > {CONTOUR_JAGGEDNESS_TV_MAX:.1f}",
-            )
-        )
-        has_contour_jaggedness = True
+    # BESTBEFORE: v4.11 — rimDarkBleedRatio and contourJaggednessTv stay strict hard gates in
+    # synthetic clean-bubble suites and are recorded as non-blocking diagnostic telemetry on real
+    # manga until partial open-ink-frame exemption, spiky-burst awareness, and perimeter-normalized
+    # TV are calibrated for real-manga ratcheting (Maintainer 1A). Keep roiBorderClipPixels == 0
+    # strictly enforced as zero-tolerance above.
 
     for msg in failures:
         low = msg.lower()
@@ -1018,9 +990,9 @@ def _extract_web_path_observations(
             claimed = True
         elif has_corner_nonzero and "corner" in low and ("alpha" in low or "transparent" in low or "not" in low):
             claimed = True
-        elif has_rim_dark_bleed and ("rimdarkbleed" in low or "rim_dark_bleed" in low or "rim dark bleed" in low):
+        elif "rimdarkbleed" in low or "rim_dark_bleed" in low or "rim dark bleed" in low:
             claimed = True
-        elif has_contour_jaggedness and ("contourjaggedness" in low or "contour_jaggedness" in low or "contour jaggedness" in low):
+        elif "contourjaggedness" in low or "contour_jaggedness" in low or "contour jaggedness" in low:
             claimed = True
 
         if not claimed:

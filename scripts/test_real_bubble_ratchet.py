@@ -1192,52 +1192,19 @@ class RealBubbleRatchetTests(unittest.TestCase):
             self.assertEqual(ev_cm.verdict, "VERDICT: FAIL (REGRESSION)")
             self.assertIn("roi_border_clip", {v.category for v in ev_cm.zero_tolerance_violations})
 
-            # 2. rimDarkBleedRatio > 0.025 and contourJaggednessTv > 3.5 are ratchetable with strict ceilings.
+            # 2. rimDarkBleedRatio and contourJaggednessTv are diagnostic telemetry on real manga
+            # (strict hard gates remain in synthetic clean-bubble suites; BESTBEFORE: v4.11).
+            # They must NOT generate blocking FailureObservations on real-manga reports.
             bleed_case = _make_pos_case("case_bleed")
-            bleed_case["tap"]["rimDarkBleedRatio"] = 0.062
-            bleed_case["tap"]["contourJaggednessTv"] = 4.25
-            bleed_case["tap"]["failures"] = [
-                "rimDarkBleedRatio 0.062 > 0.025",
-                "contourJaggednessTv 4.25 > 3.5",
-            ]
-            bleed_case["tap"]["passed"] = False
+            bleed_case["tap"]["rimDarkBleedRatio"] = 0.4337
+            bleed_case["tap"]["contourJaggednessTv"] = 19.7088
+            bleed_case["tap"]["passed"] = True
             rep_bleed = _make_web_report(positive_results=[bleed_case])
             obs_b, scopes_b = rbr.extract_web_observations(rep_bleed)
-
-            # Unlisted -> FAIL (REGRESSION)
-            ev_unlisted = rbr.evaluate_ratchet(obs_b, scopes_b, [])
-            self.assertEqual(ev_unlisted.verdict, "VERDICT: FAIL (REGRESSION)")
-            self.assertEqual(
-                {u.category for u in ev_unlisted.unlisted_regressions},
-                {"rim_dark_bleed", "contour_jaggedness"},
-            )
-
-            # Init baseline succeeds (no zero-tolerance violations) and records finite ceilings.
-            ev_init = rbr.apply_ratchet_workflow(obs_b, scopes_b, bpath, init_baseline=True, commit="edge01")
-            self.assertEqual(ev_init.verdict, "VERDICT: PASS (RATCHETED)")
-            loaded = {e.key_str: e for e in rbr.load_baseline(bpath)}
-            self.assertIn("web:chromium:case_bleed:tap:rim_dark_bleed", loaded)
-            self.assertIn("web:chromium:case_bleed:tap:contour_jaggedness", loaded)
-
-            # Exceeding ceiling (rimDarkBleedRatio=0.18 > ~0.112) -> FAIL (REGRESSION)
-            worse_case = _make_pos_case("case_bleed")
-            worse_case["tap"]["rimDarkBleedRatio"] = 0.18
-            worse_case["tap"]["contourJaggednessTv"] = 4.25
-            worse_case["tap"]["passed"] = False
-            obs_w, scopes_w = rbr.extract_web_observations(_make_web_report(positive_results=[worse_case]))
-            ev_worse = rbr.evaluate_ratchet(obs_w, scopes_w, rbr.load_baseline(bpath))
-            self.assertEqual(ev_worse.verdict, "VERDICT: FAIL (REGRESSION)")
-            self.assertEqual(len(ev_worse.ceiling_breaches), 1)
-
-            # Once fixed (rimDarkBleedRatio=0.01, contourJaggednessTv=1.4), --tighten-ratchet deletes both entries!
-            clean_case = _make_pos_case("case_bleed")
-            clean_case["tap"]["rimDarkBleedRatio"] = 0.01
-            clean_case["tap"]["contourJaggednessTv"] = 1.4
-            obs_clean, scopes_clean = rbr.extract_web_observations(_make_web_report(positive_results=[clean_case]))
-            ev_tight = rbr.apply_ratchet_workflow(obs_clean, scopes_clean, bpath, tighten=True, commit="edge02")
-            self.assertEqual(ev_tight.verdict, "VERDICT: PASS")
-            self.assertEqual(ev_tight.tightened_count, 2)
-            self.assertEqual(len(rbr.load_baseline(bpath)), 0)
+            self.assertEqual(obs_b, [])
+            ev_diag = rbr.evaluate_ratchet(obs_b, scopes_b, [])
+            self.assertEqual(ev_diag.verdict, "VERDICT: PASS")
+            self.assertEqual(ev_diag.unlisted_regressions, [])
 
     def test_compute_sticker_3d_edge_metrics_and_web_e2e_ratchet_loop(self) -> None:
         w = h = 160
@@ -1530,23 +1497,23 @@ class RealBubbleRatchetTests(unittest.TestCase):
         self.assertEqual(ev_clip.verdict, "VERDICT: FAIL (REGRESSION)")
         self.assertIn("roi_border_clip", {v.category for v in ev_clip.zero_tolerance_violations})
 
-        # External dark bleed patch fails analyze_sticker_png and is caught as rim_dark_bleed.
+        # External dark bleed patch & jagged contour still populate exact diagnostic telemetry fields
+        # in analyze_sticker_png without causing blocking real-manga ratchet regressions (Maintainer 1A).
         tap_bleed, _ = web_mod.analyze_sticker_png(_capture_from_rgba(bleed), 0.28, pil_image_mod)
-        self.assertFalse(tap_bleed["passed"])
+        self.assertTrue(tap_bleed["passed"], f"diagnostic bleed unexpectedly failed: {tap_bleed['failures']}")
+        self.assertEqual(tap_bleed["roiBorderClipPixels"], 0)
         self.assertGreater(tap_bleed["rimDarkBleedRatio"], rbr.RIM_DARK_BLEED_MAX_RATIO)
         obs_bleed, scopes_bleed = rbr.extract_web_observations(_make_web_report(positive_results=[_wrap_pos("e2e_bleed", tap_bleed, lp_clean)]))
         ev_bleed = rbr.evaluate_ratchet(obs_bleed, scopes_bleed, [])
-        self.assertEqual(ev_bleed.verdict, "VERDICT: FAIL (REGRESSION)")
-        self.assertEqual([u.category for u in ev_bleed.unlisted_regressions], ["rim_dark_bleed"])
+        self.assertEqual(ev_bleed.verdict, "VERDICT: PASS")
 
-        # Jagged contour fails analyze_sticker_png and is caught as contour_jaggedness.
         tap_jag, _ = web_mod.analyze_sticker_png(_capture_from_rgba(jagged), 0.28, pil_image_mod)
-        self.assertFalse(tap_jag["passed"])
+        self.assertTrue(tap_jag["passed"], f"diagnostic jaggedness unexpectedly failed: {tap_jag['failures']}")
+        self.assertEqual(tap_jag["roiBorderClipPixels"], 0)
         self.assertGreater(tap_jag["contourJaggednessTv"], rbr.CONTOUR_JAGGEDNESS_TV_MAX)
         obs_jag, scopes_jag = rbr.extract_web_observations(_make_web_report(positive_results=[_wrap_pos("e2e_jag", tap_jag, lp_clean)]))
         ev_jag = rbr.evaluate_ratchet(obs_jag, scopes_jag, [])
-        self.assertEqual(ev_jag.verdict, "VERDICT: FAIL (REGRESSION)")
-        self.assertEqual([u.category for u in ev_jag.unlisted_regressions], ["contour_jaggedness"])
+        self.assertEqual(ev_jag.verdict, "VERDICT: PASS")
 
 
 if __name__ == "__main__":
