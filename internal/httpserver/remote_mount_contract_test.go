@@ -1240,7 +1240,10 @@ VALUES(?,'v1',1,'[]',?,?)`, seed.bookID, now, now); err != nil {
 		}
 	}
 
-	// Read page 1 from Node A over real HTTP with a tight 5s timeout -> MUST return 400 REMOTE_MOUNT_CYCLE_DETECTED!
+	// Read page 1 from Node A over real HTTP with a tight 5s timeout:
+	// Node B's mountChainMiddleware enforces 1-Hop physical-only on the data plane and rejects
+	// re-exporting a remote_ma book with 403 MOUNT_FORBIDDEN BEFORE any 2nd hop back to Node A
+	// (zero recursion, zero deadlock; Node A fails closed promptly with 502 REMOTE_READ_FAILED).
 	cycCtx, cycCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cycCancel()
 	cycReq, err := http.NewRequestWithContext(cycCtx, http.MethodGet, nodeA.ts.URL+"/api/v1/books/0BKCYCA000001/pages/1", nil)
@@ -1254,12 +1257,38 @@ VALUES(?,'v1',1,'[]',?,?)`, seed.bookID, now, now); err != nil {
 	}
 	defer cycResp.Body.Close()
 	cycBody, _ := io.ReadAll(cycResp.Body)
-	if cycResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("mutual A<->B cycle status = %d body=%s, want 400 REMOTE_MOUNT_CYCLE_DETECTED", cycResp.StatusCode, string(cycBody))
+	if cycResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("mutual A<->B re-export guard status = %d body=%s, want 502 REMOTE_READ_FAILED (stopped at hop-1 403 MOUNT_FORBIDDEN)", cycResp.StatusCode, string(cycBody))
 	}
 	var cycErr map[string]any
-	if err := json.Unmarshal(cycBody, &cycErr); err != nil || cycErr["error"] != "REMOTE_MOUNT_CYCLE_DETECTED" {
-		t.Fatalf("mutual A<->B cycle body = %s, want error=REMOTE_MOUNT_CYCLE_DETECTED", string(cycBody))
+	if err := json.Unmarshal(cycBody, &cycErr); err != nil || cycErr["error"] != "REMOTE_READ_FAILED" {
+		t.Fatalf("mutual A<->B re-export guard body = %s, want error=REMOTE_READ_FAILED", string(cycBody))
+	}
+
+	// Verify directly on Node B's data plane that:
+	//   (a) X-MA-Mount-Chain cycle & >3-hop validation runs FIRST -> 400 REMOTE_MOUNT_CYCLE_DETECTED;
+	//   (b) valid 1-hop chain targeting a remote_ma book is blocked -> 403 MOUNT_FORBIDDEN.
+	nodeBInstID, err := nodeB.store.InstanceIdentityID(ctx)
+	if err != nil || nodeBInstID == "" {
+		t.Fatalf("nodeB InstanceIdentityID: %q err=%v", nodeBInstID, err)
+	}
+	for _, tc := range []struct {
+		name     string
+		path     string
+		chain    string
+		wantCode int
+		wantErr  string
+	}{
+		{"self_cycle_on_remote_ma_data_plane", "/api/v1/books/0BKCYCB000001/pages/1", nodeBInstID, http.StatusBadRequest, "REMOTE_MOUNT_CYCLE_DETECTED"},
+		{"hop_limit_on_physical_data_plane", "/api/v1/books/" + bBookModel.PublicID() + "/pages/1", "hop1,hop2,hop3,hop4", http.StatusBadRequest, "REMOTE_MOUNT_CYCLE_DETECTED"},
+		{"one_hop_reexport_remote_ma_forbidden", "/api/v1/books/0BKCYCB000001/pages/1", "peer-a", http.StatusForbidden, "MOUNT_FORBIDDEN"},
+	} {
+		rec := doMountAPIReq(nodeB.srv, http.MethodGet, tc.path, nodeB.adminKey, map[string]string{
+			HeaderMAMountChain: tc.chain,
+		})
+		if rec.Code != tc.wantCode || errorCode(t, rec) != tc.wantErr {
+			t.Fatalf("%s: got %d/%s (body=%s), want %d/%s", tc.name, rec.Code, errorCode(t, rec), rec.Body.String(), tc.wantCode, tc.wantErr)
+		}
 	}
 }
 

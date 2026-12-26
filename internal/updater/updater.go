@@ -27,6 +27,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/buildinfo"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/releasesig"
 )
 
 const (
@@ -55,7 +56,6 @@ const (
 	StagingDirPrefix = ".mangaalpha-update-"
 
 	maxSelfUpdateArchiveBytes = 256 << 20 // 256 MiB
-	maxFallbackChecksumsBytes = 64 << 10  // 64 KiB
 	maxMirrorJSONBytes        = 16 << 10  // 16 KiB
 	backupExtraBufferBytes    = 64 << 20  // 64 MiB
 )
@@ -1149,7 +1149,7 @@ func (s *Service) fetchChecksumsForTag(
 	if err != nil {
 		return cachedRelease{}, err
 	}
-	sumBody, sumReadErr := io.ReadAll(io.LimitReader(sumResp.Body, maxFallbackChecksumsBytes))
+	sumBody, sumReadErr := io.ReadAll(io.LimitReader(sumResp.Body, releasesig.MaxManifestBytes+1))
 	sumResp.Body.Close()
 	if sumReadErr != nil {
 		return cachedRelease{}, sumReadErr
@@ -1159,6 +1159,9 @@ func (s *Service) fetchChecksumsForTag(
 	}
 	if sumResp.StatusCode != http.StatusOK {
 		return cachedRelease{}, newGitHubHTTPStatusError("GitHub SHA256SUMS fallback", sumResp, sumBody)
+	}
+	if len(sumBody) > releasesig.MaxManifestBytes {
+		return cachedRelease{}, fmt.Errorf("%w: SHA256SUMS exceeds %d bytes", releasesig.ErrMalformedManifest, releasesig.MaxManifestBytes)
 	}
 
 	wantAsset := expectedAssetFilename(tag, goos, goarch)

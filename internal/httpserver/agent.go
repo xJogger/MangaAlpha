@@ -874,6 +874,9 @@ func (s *Server) agentPatchSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if val, ok := converted[database.AllowDownstreamMountKey]; ok && !database.NormalizeAllowDownstreamMount(val) {
+		s.sse.DisconnectMountSubscribers()
+	}
 	if s.client != nil {
 		s.client.Reload(r.Context())
 	}

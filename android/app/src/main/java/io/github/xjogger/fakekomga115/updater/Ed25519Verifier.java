@@ -101,7 +101,7 @@ public final class Ed25519Verifier {
                 Pattern.compile("^SHA256SUMS\\.sig$")
         )));
         patterns.put(KOPLUGIN_REPO, Collections.unmodifiableList(Arrays.asList(
-                Pattern.compile("^mangaalpha\\.koplugin-v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.zip$"),
+                Pattern.compile("^mangaalpha\\.koplugin(?:-v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))?\\.zip$"),
                 Pattern.compile("^SHA256SUMS$"),
                 Pattern.compile("^SHA256SUMS\\.sig$")
         )));

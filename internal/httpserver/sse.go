@@ -1,5 +1,7 @@
 package httpserver
 
+// INVARIANT(§1.3)
+
 import (
 	"encoding/json"
 	"fmt"
@@ -14,6 +16,19 @@ import (
 
 const maxSSEClients = 64
 
+type sseChannelKind uint8
+
+const (
+	sseChannelKomga sseChannelKind = iota
+	sseChannelMount
+)
+
+type sseSubscriber struct {
+	userID    string
+	kind      sseChannelKind
+	libraryID string
+}
+
 type sseEvent struct {
 	Event string
 	Data  string
@@ -22,26 +37,66 @@ type sseEvent struct {
 type sseHub struct {
 	mu      sync.Mutex
 	closed  bool
-	clients map[chan sseEvent]string
+	clients map[chan sseEvent]sseSubscriber
 }
 
 func newSSEHub() *sseHub {
 	return &sseHub{
-		clients: make(map[chan sseEvent]string),
+		clients: make(map[chan sseEvent]sseSubscriber),
 	}
+}
+
+// marshalSSEEvents encodes payload for mount streams while stripping internal
+// "isNsfw" hints from payloads delivered over normal /sse/v1/events streams.
+func marshalSSEEvents(eventType string, payload any) (komgaEvt sseEvent, mountEvt sseEvent, ok bool) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return sseEvent{}, sseEvent{}, false
+	}
+	mountEvt = sseEvent{Event: eventType, Data: string(raw)}
+	komgaData := string(raw)
+	if m, isMap := payload.(map[string]any); isMap {
+		if _, has := m["isNsfw"]; has {
+			cleanedMap := make(map[string]any, len(m)-1)
+			for k, v := range m {
+				if k == "isNsfw" {
+					continue
+				}
+				cleanedMap[k] = v
+			}
+			if cleaned, cErr := json.Marshal(cleanedMap); cErr == nil {
+				komgaData = string(cleaned)
+			}
+		}
+	} else if strings.Contains(komgaData, `"isNsfw"`) {
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) == nil && obj != nil {
+			if _, has := obj["isNsfw"]; has {
+				delete(obj, "isNsfw")
+				if cleaned, cErr := json.Marshal(obj); cErr == nil {
+					komgaData = string(cleaned)
+				}
+			}
+		}
+	}
+	komgaEvt = sseEvent{Event: eventType, Data: komgaData}
+	return komgaEvt, mountEvt, true
 }
 
 func (h *sseHub) Publish(eventType string, payload any) {
 	if h == nil || eventType == "" {
 		return
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
+	komgaEvt, mountEvt, ok := marshalSSEEvents(eventType, payload)
+	if !ok {
 		return
 	}
-	evt := sseEvent{Event: eventType, Data: string(raw)}
 	h.mu.Lock()
-	for ch := range h.clients {
+	for ch, sub := range h.clients {
+		evt := komgaEvt
+		if sub.kind == sseChannelMount {
+			evt = mountEvt
+		}
 		select {
 		case ch <- evt:
 		default:
@@ -51,8 +106,9 @@ func (h *sseHub) Publish(eventType string, payload any) {
 }
 
 func (h *sseHub) PublishForUser(userID, eventType string, payload any) {
-	h.PublishMatching(eventType, payload, func(uid string) bool {
-		return uid == normalizeSSEUserID(userID)
+	targetUID := normalizeSSEUserID(userID)
+	h.PublishMatchingSubscriber(eventType, payload, func(sub sseSubscriber) bool {
+		return sub.userID == targetUID
 	})
 }
 
@@ -65,30 +121,43 @@ func normalizeSSEUserID(userID string) string {
 }
 
 func (h *sseHub) PublishMatching(eventType string, payload any, allow func(userID string) bool) {
+	if allow == nil {
+		h.PublishMatchingSubscriber(eventType, payload, nil)
+		return
+	}
+	h.PublishMatchingSubscriber(eventType, payload, func(sub sseSubscriber) bool {
+		return allow(sub.userID)
+	})
+}
+
+func (h *sseHub) PublishMatchingSubscriber(eventType string, payload any, allow func(sub sseSubscriber) bool) {
 	if h == nil || eventType == "" {
 		return
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
+	komgaEvt, mountEvt, ok := marshalSSEEvents(eventType, payload)
+	if !ok {
 		return
 	}
-	evt := sseEvent{Event: eventType, Data: string(raw)}
 	// Visibility checks may query SQLite. Do not hold the hub mutex while
 	// checking permissions or shutdown can block behind an in-flight publish. INVARIANT(§3.5)
 	h.mu.Lock()
 	clients := maps.Clone(h.clients)
 	h.mu.Unlock()
-	allowed := make(map[string]bool)
-	for _, uid := range clients {
-		if _, checked := allowed[uid]; !checked {
-			allowed[uid] = allow == nil || allow(uid)
+	allowed := make(map[sseSubscriber]bool)
+	for _, sub := range clients {
+		if _, checked := allowed[sub]; !checked {
+			allowed[sub] = allow == nil || allow(sub)
 		}
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for ch, uid := range clients {
-		if !allowed[uid] || h.clients[ch] != uid {
+	for ch, sub := range clients {
+		if !allowed[sub] || h.clients[ch] != sub {
 			continue
+		}
+		evt := komgaEvt
+		if sub.kind == sseChannelMount {
+			evt = mountEvt
 		}
 		select {
 		case ch <- evt:
@@ -106,10 +175,53 @@ func (h *sseHub) DisconnectUser(userID string) {
 		return
 	}
 	h.mu.Lock()
-	for ch, uid := range h.clients {
-		if uid == userID {
+	for ch, sub := range h.clients {
+		if sub.userID == userID {
 			delete(h.clients, ch)
 			close(ch)
+		}
+	}
+	h.mu.Unlock()
+}
+
+// DisconnectMountSubscribers closes all active upstream mount SSE streams immediately
+// (e.g., when allow_downstream_mount is disabled).
+func (h *sseHub) DisconnectMountSubscribers() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	for ch, sub := range h.clients {
+		if sub.kind == sseChannelMount {
+			delete(h.clients, ch)
+			close(ch)
+		}
+	}
+	h.mu.Unlock()
+}
+
+// DisconnectLibraryMountSubscribers closes active upstream mount SSE streams bound to
+// any of libraryIDs (e.g., when a library is disabled, deleted, or enrolled into a union).
+func (h *sseHub) DisconnectLibraryMountSubscribers(libraryIDs ...string) {
+	if h == nil || len(libraryIDs) == 0 {
+		return
+	}
+	targets := make(map[string]struct{}, len(libraryIDs))
+	for _, id := range libraryIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			targets[trimmed] = struct{}{}
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	h.mu.Lock()
+	for ch, sub := range h.clients {
+		if sub.kind == sseChannelMount {
+			if _, ok := targets[sub.libraryID]; ok {
+				delete(h.clients, ch)
+				close(ch)
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -130,17 +242,26 @@ func (h *sseHub) DisconnectAll() {
 }
 
 func (h *sseHub) subscribe(userID string) (chan sseEvent, func(), bool) {
-	userID = strings.TrimSpace(userID)
-	if userID == "" {
-		userID = database.PrimaryAdminUserID
-	}
+	return h.subscribeWithMeta(userID, sseChannelKomga, "")
+}
+
+func (h *sseHub) subscribeMount(userID, libraryID string) (chan sseEvent, func(), bool) {
+	return h.subscribeWithMeta(userID, sseChannelMount, strings.TrimSpace(libraryID))
+}
+
+func (h *sseHub) subscribeWithMeta(userID string, kind sseChannelKind, libraryID string) (chan sseEvent, func(), bool) {
+	userID = normalizeSSEUserID(userID)
 	h.mu.Lock()
 	if h.closed || len(h.clients) >= maxSSEClients {
 		h.mu.Unlock()
 		return nil, nil, false
 	}
 	ch := make(chan sseEvent, 64)
-	h.clients[ch] = userID
+	h.clients[ch] = sseSubscriber{
+		userID:    userID,
+		kind:      kind,
+		libraryID: libraryID,
+	}
 	h.mu.Unlock()
 	unsubscribe := func() {
 		h.mu.Lock()

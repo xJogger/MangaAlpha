@@ -297,13 +297,16 @@ func (s *Service) fetchGitHubExpectedSHA256(
 	if err != nil {
 		return "", err
 	}
-	rawSums, readErr := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	rawSums, readErr := io.ReadAll(io.LimitReader(resp.Body, releasesig.MaxManifestBytes+1))
 	resp.Body.Close()
 	if readErr != nil {
 		return "", readErr
 	}
 	if resp.StatusCode != http.StatusOK {
 		return "", newGitHubHTTPStatusError("SHA256SUMS", resp, rawSums)
+	}
+	if len(rawSums) > releasesig.MaxManifestBytes {
+		return "", fmt.Errorf("%w: SHA256SUMS exceeds %d bytes", releasesig.ErrMalformedManifest, releasesig.MaxManifestBytes)
 	}
 
 	// Opportunistic fail-closed verification when GitHub release also ships SHA256SUMS.sig.
@@ -385,7 +388,7 @@ func (s *Service) fetchSignedMirrorVerifiedAsset(
 	if err != nil {
 		return "", "", err
 	}
-	sumsBody, sumsReadErr := io.ReadAll(io.LimitReader(sumsResp.Body, maxFallbackChecksumsBytes+1))
+	sumsBody, sumsReadErr := io.ReadAll(io.LimitReader(sumsResp.Body, releasesig.MaxManifestBytes+1))
 	sumsResp.Body.Close()
 	if sumsReadErr != nil {
 		return "", "", sumsReadErr
@@ -393,8 +396,8 @@ func (s *Service) fetchSignedMirrorVerifiedAsset(
 	if sumsResp.StatusCode != http.StatusOK {
 		return "", "", newGitHubHTTPStatusError("signed mirror SHA256SUMS", sumsResp, sumsBody)
 	}
-	if len(sumsBody) > maxFallbackChecksumsBytes {
-		return "", "", fmt.Errorf("%w: signed mirror SHA256SUMS exceeds size limit", errReleaseSignatureInvalid)
+	if len(sumsBody) > releasesig.MaxManifestBytes {
+		return "", "", fmt.Errorf("%w: signed mirror SHA256SUMS exceeds %d bytes", errReleaseSignatureInvalid, releasesig.MaxManifestBytes)
 	}
 
 	// 2. Download mandatory SHA256SUMS.sig from Domain 3 (never skip or degrade on 404).
@@ -758,7 +761,7 @@ func (s *Service) downloadVerifiedAssetWithFallback(
 			stage2Ctx, mirrorClient, mirrorBase, st.LatestVersion, st.AssetName, allowLoopback,
 		)
 		if mErr != nil {
-			return "", mErr
+			return "", wrapSanitizedDownloadError("fetch signed mirror manifest", mErr, mirrorProxyRaw)
 		}
 		if existingHex, hErr := sha256File(finalPath); hErr == nil && existingHex == mirrorHex {
 			if onProgress != nil {

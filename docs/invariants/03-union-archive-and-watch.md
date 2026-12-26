@@ -9,9 +9,9 @@
   - 物理源的 `series_metadata_bindings`、`series_cover_candidates` 与 `book_cover_candidates` 按优先级同步至联合层；封面回退成员源候选时同样校验 `UserScope` 与 NSFW 规则。
   - 联合库 NSFW 保守传播写表前必先 `SELECT EXISTS(...)` 探测并按需 `enableBulk()` 启用 `bulk_mode`，保证单次刷新对 `shelf_revision.catalog` 至多递增 `+1`（无变化 `+0`）。
   - 成员物理库局部入库经 `RefreshUnionSeriesKeys` 走主键/选择性索引 `O(log N)` 增量物化（超阈值回退全量，禁热路径全表扫）；全量与局部刷新一律按自然键 `series.cid`（含消歧键）与 `books.file_id` 锚定复用 `(id, short_id)`，联合单册继承胜出源（`MIN(priority)`）时间与两级排序键、联合系列继承 `MIN(ingest_batch_at)` 与 `MAX(content_updated_at)` 防零变动漂移排序；批量维护入口 `internal/maintenance/book_batch.go` 必拒停用库与 `UnionParentID != ""` 物理成员库。
-  - **联合库纯物理成员禁令**：联合库成员层严格限定 `providercap.AllowedInUnionLayer`（仅 `115`/`local`/`webdav`/`gdrive` 物理源），`CreateUnionLibrary`/`UpdateUnionLibrary` 对虚拟源（`remote_ma`/`suwayomi`）一律 fail-closed 拒返 `ErrUnionVirtualMember`（HTTP `400 INVALID_UNION_LIBRARY`），消除一切混合虚拟联合特判。
+  - **联合库纯物理成员禁令与存量清理**：联合库成员层严格限定 `providercap.AllowedInUnionLayer`（仅 `115`/`local`/`webdav`/`gdrive` 物理源），`CreateUnionLibrary`/`UpdateUnionLibrary` 拒虚拟源返 `ErrUnionVirtualMember`（`400 INVALID_UNION_LIBRARY`）；`ensureV410RemoteMountSchema` 启动幂等剥离存量非物理 `union_layers` 及关联虚拟源/孤立联合行，`refreshUnionLibrary`/`refreshUnionSeriesKeysLocked`/`syncUnionOneShotRule` 同步 fail-closed 过滤 `AllowedInUnionLayer`。
 - **易踩坑与破坏面**：漏同步绑定/候选或封面回退跳 NSFW 会丢数据或越权泄密；NSFW 传播漏开 `bulk_mode` 引发 `shelf_revision` 雪崩；按旧哈希反查消歧联合系列会误删元数据/收藏；局部变更无条件全量刷新会拖垮大库写锁。
-- **守卫单测**：`internal/database/union_test.go`、`internal/database/union_scoped_test.go`、`internal/database/cp1_regression_test.go`、`internal/ingest/coordinator_test.go`、`internal/thumbnail/pillar1_test.go`、`internal/httpserver/invariants_gate_test.go`。
+- **守卫单测**：`internal/database/union_test.go`、`internal/database/union_scoped_test.go`、`internal/database/storage_remote_mount_test.go`、`internal/database/cp1_regression_test.go`、`internal/ingest/coordinator_test.go`、`internal/thumbnail/pillar1_test.go`、`internal/httpserver/invariants_gate_test.go`。
 
 ### 4.2 `syncUnionZipIndexesTx` 生成联合书 `BookVersion` 且严禁跨副本拷贝 EPUB 索引
 - **契约红线**：

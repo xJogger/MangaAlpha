@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/bangumi"
+	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/releasesig"
 )
 
@@ -1021,4 +1024,157 @@ func TestDownloadStage1TimeoutFallsBackToSignedMirrorWithinParentBudget(t *testi
 			t.Fatalf("canceled parent context must never trigger Stage 2 fallback, mirrorHits=%d", mirrorHits.Load())
 		}
 	})
+}
+
+func TestDownloadVerifiedAssetStage2SanitizesProxyCredentials(t *testing.T) {
+	ctx := context.Background()
+	store, err := database.Open(filepath.Join(t.TempDir(), "updater-proxy-sanitize.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	defer store.Close()
+
+	// Bind an ephemeral loopback port and immediately close it so the authenticated proxy
+	// URL produces a real transport error containing the raw proxy credentials unless sanitized.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	deadProxyAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	const proxyUser = "secretproxyuser"
+	const proxyPass = "UltraSecretProxyPass999"
+	proxyURL := fmt.Sprintf("http://%s:%s@%s", proxyUser, proxyPass, deadProxyAddr)
+	if err := store.SetSetting(ctx, bangumi.SettingProxyURL, proxyURL); err != nil {
+		t.Fatalf("SetSetting proxy: %v", err)
+	}
+
+	_, _, _, testKeyring := syntheticUpdaterTestKey(t)
+	svc := NewService(store, nil)
+	defer svc.Close()
+	svc.SetCurrentVersion("v4.9.0")
+	svc.SetSignedDownloadMirrorBaseURL("http://127.0.0.1:1")
+	svc.releaseSigTrustedKeys = testKeyring
+	svc.allowLoopbackTest = true
+
+	st := Status{
+		LatestVersion: "v4.10.0",
+		AssetName:     "mangaalpha-arm64.apk",
+		AssetURL:      "http://127.0.0.1:1/gh/v4.10.0/mangaalpha-arm64.apk",
+		ChecksumsURL:  "http://127.0.0.1:1/gh/v4.10.0/SHA256SUMS",
+	}
+	_, dlErr := svc.downloadVerifiedAssetWithFallback(ctx, st, t.TempDir(), nil)
+	if dlErr == nil {
+		t.Fatal("expected Stage 2 proxy error when proxy port is closed")
+	}
+	errText := dlErr.Error()
+	if !strings.Contains(errText, "fetch signed mirror manifest") {
+		t.Fatalf("expected Stage 2 wrapped prefix in error, got: %q", errText)
+	}
+	if strings.Contains(errText, proxyUser) || strings.Contains(errText, proxyPass) {
+		t.Fatalf("Stage 2 error leaked proxy credentials: %q", errText)
+	}
+}
+
+func TestSHA256SUMSUnifiedMaxManifestBytesBoundary(t *testing.T) {
+	ctx := context.Background()
+	const targetTag = "v4.10.0"
+	targetAsset := expectedAssetFilename(targetTag, "linux", "amd64")
+	targetDigest := strings.Repeat("a", 64)
+
+	// Build a valid SHA256SUMS payload strictly in (64 KiB, 512 KiB] with the target asset
+	// placed at the very end so a legacy 64 KiB cap would truncate and fail to find it.
+	var largeBuf strings.Builder
+	fillerDigest := strings.Repeat("b", 64)
+	for i := 0; largeBuf.Len() < 96<<10; i++ {
+		fmt.Fprintf(&largeBuf, "%s  filler_%06d.tar.gz\n", fillerDigest, i)
+	}
+	fmt.Fprintf(&largeBuf, "%s  %s\n", targetDigest, targetAsset)
+	largeValidSums := []byte(largeBuf.String())
+	if len(largeValidSums) <= 64<<10 || len(largeValidSums) > releasesig.MaxManifestBytes {
+		t.Fatalf("largeValidSums size=%d not in (64KiB, 512KiB]", len(largeValidSums))
+	}
+
+	keyID, seed, _, testKeyring := syntheticUpdaterTestKey(t)
+	largeValidSig, _, err := releasesig.Sign(releasesig.DefaultRepo, targetTag, keyID, seed, largeValidSums)
+	if err != nil {
+		t.Fatalf("sign largeValidSums: %v", err)
+	}
+
+	// Build an oversized SHA256SUMS payload of exactly MaxManifestBytes + 1 bytes with
+	// targetAsset on line 1 so any silent truncation would falsely succeed.
+	var overBuf strings.Builder
+	fmt.Fprintf(&overBuf, "%s  %s\n", targetDigest, targetAsset)
+	for i := 0; overBuf.Len() <= releasesig.MaxManifestBytes; i++ {
+		fmt.Fprintf(&overBuf, "%s  pad_%06d.tar.gz\n", fillerDigest, i)
+	}
+	oversizedSums := []byte(overBuf.String())[:releasesig.MaxManifestBytes+1]
+
+	var serveOversized atomic.Bool
+	var serveSig atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/gh/" + targetTag + "/SHA256SUMS", "/releases/" + targetTag + "/SHA256SUMS":
+			if serveOversized.Load() {
+				_, _ = w.Write(oversizedSums)
+			} else {
+				_, _ = w.Write(largeValidSums)
+			}
+		case "/gh/" + targetTag + "/SHA256SUMS.sig":
+			if !serveSig.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(largeValidSig)
+		case "/releases/" + targetTag + "/SHA256SUMS.sig":
+			_, _ = w.Write(largeValidSig)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	svc := NewService(nil, nil)
+	defer svc.Close()
+	svc.allowLoopbackTest = true
+	svc.releaseSigTrustedKeys = testKeyring
+	client, _ := svc.httpClient(ctx, 5*time.Second)
+	defer client.CloseIdleConnections()
+	mirrorClient, _ := svc.signedMirrorHTTPClient(ctx, 5*time.Second)
+	defer mirrorClient.CloseIdleConnections()
+
+	// 1. (64 KiB, 512 KiB] accepted across all 3 readers.
+	serveOversized.Store(false)
+	serveSig.Store(false)
+	gotGHUnsigned, err := svc.fetchGitHubExpectedSHA256(ctx, client, ts.URL+"/gh/"+targetTag+"/SHA256SUMS", targetTag, targetAsset, true)
+	if err != nil || gotGHUnsigned != targetDigest {
+		t.Fatalf("fetchGitHubExpectedSHA256(unsigned 96KiB) = (%q, %v), want %q", gotGHUnsigned, err, targetDigest)
+	}
+	serveSig.Store(true)
+	gotGHSigned, err := svc.fetchGitHubExpectedSHA256(ctx, client, ts.URL+"/gh/"+targetTag+"/SHA256SUMS", targetTag, targetAsset, true)
+	if err != nil || gotGHSigned != targetDigest {
+		t.Fatalf("fetchGitHubExpectedSHA256(signed 96KiB) = (%q, %v), want %q", gotGHSigned, err, targetDigest)
+	}
+	gotMirror, _, err := svc.fetchSignedMirrorVerifiedAsset(ctx, mirrorClient, ts.URL, targetTag, targetAsset, true)
+	if err != nil || gotMirror != targetDigest {
+		t.Fatalf("fetchSignedMirrorVerifiedAsset(96KiB) = (%q, %v), want %q", gotMirror, err, targetDigest)
+	}
+	gotTagRel, err := svc.fetchChecksumsForTag(ctx, client, targetTag, "https://github.com/xJogger/MangaAlpha/releases/tag/"+targetTag, "", "", "linux", "amd64", ts.URL+"/gh", true)
+	if err != nil || gotTagRel.AssetName != targetAsset {
+		t.Fatalf("fetchChecksumsForTag(96KiB) = (%+v, %v), want asset=%q", gotTagRel, err, targetAsset)
+	}
+
+	// 2. 512 KiB + 1 MUST fail closed across all 3 readers (zero silent truncation!).
+	serveOversized.Store(true)
+	serveSig.Store(false)
+	if _, err := svc.fetchGitHubExpectedSHA256(ctx, client, ts.URL+"/gh/"+targetTag+"/SHA256SUMS", targetTag, targetAsset, true); !errors.Is(err, releasesig.ErrMalformedManifest) {
+		t.Fatalf("fetchGitHubExpectedSHA256(512KiB+1) err = %v, want ErrMalformedManifest", err)
+	}
+	if _, _, err := svc.fetchSignedMirrorVerifiedAsset(ctx, mirrorClient, ts.URL, targetTag, targetAsset, true); !errors.Is(err, errReleaseSignatureInvalid) {
+		t.Fatalf("fetchSignedMirrorVerifiedAsset(512KiB+1) err = %v, want errReleaseSignatureInvalid", err)
+	}
+	if _, err := svc.fetchChecksumsForTag(ctx, client, targetTag, "https://github.com/xJogger/MangaAlpha/releases/tag/"+targetTag, "", "", "linux", "amd64", ts.URL+"/gh", true); !errors.Is(err, releasesig.ErrMalformedManifest) {
+		t.Fatalf("fetchChecksumsForTag(512KiB+1) err = %v, want ErrMalformedManifest", err)
+	}
 }

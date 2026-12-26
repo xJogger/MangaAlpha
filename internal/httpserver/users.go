@@ -137,7 +137,7 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if !updated.Enabled {
+	if !updated.Enabled || req.AllLibraries != nil || req.AllowedLibraryIDs != nil || req.MountableLibraryIDs != nil || req.AllowNSFW != nil {
 		s.sse.DisconnectUser(updated.ID)
 	}
 	writeJSON(w, http.StatusOK, publicUserWithMap(updated, s.libraryPublicIDMap(r.Context())))

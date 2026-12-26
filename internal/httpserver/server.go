@@ -204,12 +204,8 @@ func (s *Server) NotifyRemoteLibrarySynced(libraryID string) {
 		payload["catalogRevision"] = rev
 	}
 	lib, _ := s.store.LibraryBasic(ctx, libraryID)
-	s.sse.PublishMatching("LibraryChanged", payload, func(uid string) bool {
-		u, err := s.store.UserByID(ctx, uid)
-		if err != nil || !u.Enabled {
-			return false
-		}
-		return u.Scope().AllowsLibraryWithProvider(libraryID, lib.ProviderType)
+	s.sse.PublishMatchingSubscriber("LibraryChanged", payload, func(sub sseSubscriber) bool {
+		return s.allowCatalogSSEEvent(ctx, sub, libraryID, lib.ProviderType, false)
 	})
 }
 

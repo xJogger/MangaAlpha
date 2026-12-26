@@ -126,6 +126,43 @@ type parsedMountCursor struct {
 	rev      int64
 }
 
+type mountDataPlaneKind uint8
+
+const (
+	mountDataPlaneNone mountDataPlaneKind = iota
+	mountDataPlaneSeries
+	mountDataPlaneBook
+)
+
+func parseMountDataPlaneTarget(urlPath string) (mountDataPlaneKind, string) {
+	rel, ok := strings.CutPrefix(urlPath, "/api/v1/")
+	if !ok {
+		return mountDataPlaneNone, ""
+	}
+	parts := strings.Split(strings.Trim(rel, "/"), "/")
+	switch {
+	case len(parts) == 3 && parts[0] == "series" && parts[1] != "" && parts[2] == "thumbnail":
+		return mountDataPlaneSeries, parts[1]
+	case len(parts) >= 3 && parts[0] == "books" && parts[1] != "":
+		switch parts[2] {
+		case "thumbnail", "manifest", "file", "unlock":
+			if len(parts) == 3 {
+				return mountDataPlaneBook, parts[1]
+			}
+		case "read-progress":
+			if len(parts) == 3 || (len(parts) == 4 && parts[3] == "beacon") {
+				return mountDataPlaneBook, parts[1]
+			}
+		case "pages":
+			if len(parts) == 3 || len(parts) == 4 ||
+				(len(parts) == 5 && (parts[4] == "raw" || parts[4] == "thumbnail")) {
+				return mountDataPlaneBook, parts[1]
+			}
+		}
+	}
+	return mountDataPlaneNone, ""
+}
+
 func (s *Server) mountChainMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rawChain := strings.TrimSpace(strings.Join(r.Header.Values(HeaderMAMountChain), ","))
@@ -144,11 +181,17 @@ func (s *Server) mountChainMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		ctx := remotemount.WithIncomingMountChain(r.Context(), strings.Join(hops, ","))
-		if scope, hasScope := database.UserScopeFromContext(ctx); hasScope && scope.AllowNSFW && !scope.ShowNSFW {
-			if s.shouldAllowMountNSFWForRequest(ctx, r, scope) {
+		if kind, targetID := parseMountDataPlaneTarget(r.URL.Path); kind != mountDataPlaneNone {
+			scope, allowed := s.enforceMountDataPlaneAccess(w, r, ctx, kind, targetID)
+			if !allowed {
+				return
+			}
+			// Align authorized mount data-plane NSFW visibility with the mount control plane
+			// (AllowNSFW + CanMountLibrary) without mutating persisted user show_nsfw settings.
+			if scope.AllowNSFW && !scope.ShowNSFW {
 				scope.ShowNSFW = true
 				ctx = database.WithUserScope(ctx, scope)
-				if principal, ok := s.currentPrincipal(r); ok {
+				if principal, hasPrincipal := s.currentPrincipal(r); hasPrincipal {
 					principal.ShowNSFW = true
 					ctx = context.WithValue(ctx, authContextKey{}, principal)
 				}
@@ -158,79 +201,100 @@ func (s *Server) mountChainMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// shouldAllowMountNSFWForRequest aligns data-plane NSFW visibility with the mount control plane
-// (which filters by AllowNSFW + CanMountLibrary) for authenticated mount-chained requests without
-// mutating persisted user show_nsfw preferences.
-func (s *Server) shouldAllowMountNSFWForRequest(ctx context.Context, r *http.Request, scope database.UserScope) bool {
-	if s == nil || s.store == nil || !scope.AllowNSFW {
-		return false
+// enforceMountDataPlaneAccess enforces L1 (allow_downstream_mount) and L2 (enabled physical
+// exportable library + UserScope + can_mount) fail-closed gates on every X-MA-Mount-Chain
+// data-plane request while keeping /api/v1/instance-identity and GET /api/v1/series?size=1 intact.
+func (s *Server) enforceMountDataPlaneAccess(
+	w http.ResponseWriter,
+	r *http.Request,
+	ctx context.Context,
+	kind mountDataPlaneKind,
+	targetID string,
+) (database.UserScope, bool) {
+	if s == nil || s.store == nil {
+		writeError(w, http.StatusForbidden, "REMOTE_MOUNT_DISABLED", "该服务器未开启允许下级挂载，请在后台管理中启用后重试。")
+		return database.UserScope{}, false
 	}
 	allowed, err := s.store.AllowDownstreamMount(ctx)
-	if err != nil || !allowed {
-		return false
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return database.UserScope{}, false
 	}
-	rel, ok := strings.CutPrefix(r.URL.Path, "/api/v1/")
-	if !ok {
-		return false
+	if !allowed {
+		writeError(w, http.StatusForbidden, "REMOTE_MOUNT_DISABLED", "该服务器未开启允许下级挂载，请在后台管理中启用后重试。")
+		return database.UserScope{}, false
 	}
-	canMountTargetLibrary := func(libID string) bool {
-		lib, err := s.store.LibraryBasic(ctx, libID)
-		if err != nil {
-			return false
+	scope, hasScope := database.UserScopeFromContext(ctx)
+	if !hasScope {
+		if principal, ok := s.currentPrincipal(r); ok {
+			scope = principal.userScope()
+			hasScope = true
 		}
-		if !lib.Enabled || lib.UnionParentID != "" || !lib.Caps().AllowedInDownstreamMountExport {
-			return false
-		}
-		return scope.AllowsLibraryWithProvider(lib.ID, lib.ProviderType) && scope.CanMountLibrary(lib.ID)
 	}
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	method := r.Method
-	switch {
-	case len(parts) == 3 && parts[0] == "series" && parts[2] == "thumbnail" &&
-		(method == http.MethodGet || method == http.MethodHead):
-		internalID, err := s.store.ResolveSeriesID(ctx, parts[1])
-		if err != nil {
-			return false
-		}
-		var libID string
-		if err := s.store.DB().QueryRowContext(ctx, `SELECT library_id FROM series WHERE id=?`, internalID).Scan(&libID); err != nil {
-			return false
-		}
-		return canMountTargetLibrary(libID)
+	if !hasScope {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return database.UserScope{}, false
+	}
 
-	case len(parts) >= 3 && parts[0] == "books":
-		isDataPlane := false
-		switch {
-		case len(parts) == 3 && parts[2] == "thumbnail" && (method == http.MethodGet || method == http.MethodHead):
-			isDataPlane = true
-		case len(parts) == 3 && (parts[2] == "pages" || parts[2] == "manifest") && method == http.MethodGet:
-			isDataPlane = true
-		case len(parts) == 3 && parts[2] == "file" && (method == http.MethodGet || method == http.MethodHead):
-			isDataPlane = true
-		case len(parts) == 3 && parts[2] == "unlock" && method == http.MethodPost:
-			isDataPlane = true
-		case len(parts) == 3 && parts[2] == "read-progress" && method == http.MethodGet:
-			isDataPlane = true
-		case len(parts) == 4 && parts[2] == "pages" && (method == http.MethodGet || method == http.MethodHead):
-			isDataPlane = true
-		case len(parts) == 5 && parts[2] == "pages" && parts[4] == "raw" && method == http.MethodGet:
-			isDataPlane = true
-		}
-		if !isDataPlane {
-			return false
-		}
-		internalID, err := s.store.ResolveBookID(ctx, parts[1])
+	var libID string
+	switch kind {
+	case mountDataPlaneSeries:
+		internalID, err := s.store.ResolveSeriesID(ctx, targetID)
 		if err != nil {
-			return false
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "NOT_FOUND", "Series not found.")
+				return database.UserScope{}, false
+			}
+			s.writeDBError(w, r, err)
+			return database.UserScope{}, false
 		}
-		var libID string
+		if err := s.store.DB().QueryRowContext(ctx, `SELECT library_id FROM series WHERE id=?`, internalID).Scan(&libID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "NOT_FOUND", "Series not found.")
+				return database.UserScope{}, false
+			}
+			s.writeDBError(w, r, err)
+			return database.UserScope{}, false
+		}
+	case mountDataPlaneBook:
+		internalID, err := s.store.ResolveBookID(ctx, targetID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
+				return database.UserScope{}, false
+			}
+			s.writeDBError(w, r, err)
+			return database.UserScope{}, false
+		}
 		if err := s.store.DB().QueryRowContext(ctx, `SELECT library_id FROM books WHERE id=?`, internalID).Scan(&libID); err != nil {
-			return false
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
+				return database.UserScope{}, false
+			}
+			s.writeDBError(w, r, err)
+			return database.UserScope{}, false
 		}
-		return canMountTargetLibrary(libID)
 	default:
-		return false
+		return scope, true
 	}
+
+	lib, err := s.store.LibraryBasic(ctx, libID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+			return database.UserScope{}, false
+		}
+		s.writeDBError(w, r, err)
+		return database.UserScope{}, false
+	}
+	if !lib.Enabled || lib.UnionParentID != "" ||
+		!lib.Caps().AllowedInDownstreamMountExport ||
+		!scope.AllowsLibraryWithProvider(lib.ID, lib.ProviderType) ||
+		!scope.CanMountLibrary(lib.ID) {
+		writeError(w, http.StatusForbidden, "MOUNT_FORBIDDEN", "Current user is not authorized to mount this library.")
+		return database.UserScope{}, false
+	}
+	return scope, true
 }
 
 func encodeMountCIDCursor(lastCID string, rev int64) string {
@@ -939,6 +1003,29 @@ func buildMountCoverRevision(coverPolicy, thumbUpdatedAt, thumbSourceVer string,
 	return hex.EncodeToString(sum[:8])
 }
 
+func (s *Server) revalidateMountStreamAccess(ctx context.Context, userID, libraryID string) (database.Library, database.UserScope, bool) {
+	if s == nil || s.store == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(libraryID) == "" {
+		return database.Library{}, database.UserScope{}, false
+	}
+	allowed, err := s.store.AllowDownstreamMount(ctx)
+	if err != nil || !allowed {
+		return database.Library{}, database.UserScope{}, false
+	}
+	lib, err := s.store.LibraryBasic(ctx, libraryID)
+	if err != nil || !lib.Enabled || lib.UnionParentID != "" || !lib.Caps().AllowedInDownstreamMountExport {
+		return database.Library{}, database.UserScope{}, false
+	}
+	u, err := s.store.UserByID(ctx, userID)
+	if err != nil || !u.Enabled {
+		return database.Library{}, database.UserScope{}, false
+	}
+	scope := u.Scope()
+	if !scope.AllowsLibraryWithProvider(lib.ID, lib.ProviderType) || !scope.CanMountLibrary(lib.ID) {
+		return database.Library{}, database.UserScope{}, false
+	}
+	return lib, scope, true
+}
+
 func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request) {
 	localID, scope, ok := s.prepareMountExportRequest(w, r)
 	if !ok {
@@ -960,7 +1047,7 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 	lastSentCatalogRev, _ := s.store.CatalogRevision(r.Context())
 
 	// Subscribe before writing the initial SSE prelude so immediately published events are never lost.
-	ch, unsubscribe, ok := s.sse.subscribe(userID)
+	ch, unsubscribe, ok := s.sse.subscribeMount(userID, lib.ID)
 	if !ok {
 		writeError(w, http.StatusServiceUnavailable, "SSE_CAPACITY_EXCEEDED", "Event streams are unavailable or at capacity.")
 		return
@@ -984,7 +1071,12 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 	defer ticker.Stop()
 
 	sendEvent := func(evt sseEvent) (wrote bool, alive bool) {
-		data, rev, matched := s.filterAndEnrichMountEvent(r.Context(), lib, scope, evt)
+		freshLib, freshScope, stillAllowed := s.revalidateMountStreamAccess(r.Context(), userID, lib.ID)
+		if !stillAllowed {
+			return false, false
+		}
+		lib = freshLib
+		data, rev, matched := s.filterAndEnrichMountEvent(r.Context(), freshLib, freshScope, evt)
 		if !matched {
 			return false, true
 		}
@@ -1010,6 +1102,11 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 				return
 			}
 		case <-ticker.C:
+			freshLib, _, stillAllowed := s.revalidateMountStreamAccess(r.Context(), userID, lib.ID)
+			if !stillAllowed {
+				return
+			}
+			lib = freshLib
 			// Drain any already-queued live event first so specific events advance
 			// lastSentCatalogRev before the keepalive catalog-revision fallback runs.
 			select {
@@ -1184,11 +1281,51 @@ WHERE b.id = ?`, resolved).Scan(&seriesNSFW, &bookNSFW)
 	return false
 }
 
+// allowCatalogSSEEvent enforces channel-isolated SSE visibility:
+//   - komga channel (/sse/v1/events): enforces UI EffectiveShowNSFW() for NSFW events.
+//   - mount channel (/api/v1/mount/.../events): enforces target library match, CanMountLibrary,
+//     and AllowNSFW (decoupled from upstream personal UI ShowNSFW).
+func (s *Server) allowCatalogSSEEvent(ctx context.Context, sub sseSubscriber, libraryID, providerType string, isNSFW bool) bool {
+	if s == nil || s.store == nil {
+		return false
+	}
+	u, err := s.store.UserByID(ctx, sub.userID)
+	if err != nil || !u.Enabled {
+		return false
+	}
+	scope := u.Scope()
+	if !scope.AllowsLibraryWithProvider(libraryID, providerType) {
+		return false
+	}
+	if sub.kind == sseChannelMount {
+		if sub.libraryID != "" && sub.libraryID != libraryID {
+			return false
+		}
+		if !scope.CanMountLibrary(libraryID) {
+			return false
+		}
+		if isNSFW && !scope.AllowNSFW {
+			return false
+		}
+		return true
+	}
+	if isNSFW && !scope.EffectiveShowNSFW() {
+		return false
+	}
+	return true
+}
+
 func (s *Server) publishMetadataChangedEvent(ctx context.Context, libraryID, seriesID, bookID string, isNSFW bool) {
 	if s == nil || s.sse == nil || libraryID == "" {
 		return
 	}
 	rev, _ := s.store.CatalogRevision(ctx)
+	libProvider := ""
+	if s.store != nil {
+		if lib, err := s.store.LibraryBasic(ctx, libraryID); err == nil {
+			libProvider = lib.ProviderType
+		}
+	}
 	payload := map[string]any{
 		"libraryId":       s.publicLibraryID(ctx, libraryID),
 		"catalogRevision": rev,
@@ -1202,21 +1339,7 @@ func (s *Server) publishMetadataChangedEvent(ctx context.Context, libraryID, ser
 	if isNSFW {
 		payload["isNsfw"] = true
 	}
-	s.sse.PublishMatching("MetadataChanged", payload, func(uid string) bool {
-		if s.store == nil {
-			return false
-		}
-		u, err := s.store.UserByID(ctx, uid)
-		if err != nil || !u.Enabled {
-			return false
-		}
-		scope := u.Scope()
-		if !scope.AllowsLibrary(libraryID) {
-			return false
-		}
-		if isNSFW && !scope.AllowNSFW {
-			return false
-		}
-		return true
+	s.sse.PublishMatchingSubscriber("MetadataChanged", payload, func(sub sseSubscriber) bool {
+		return s.allowCatalogSSEEvent(ctx, sub, libraryID, libProvider, isNSFW)
 	})
 }

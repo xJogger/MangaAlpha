@@ -14,6 +14,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/natsort"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 const (
@@ -222,7 +223,7 @@ func (s *Store) refreshUnionSeriesKeysLocked(
 	physicalPriorities := make(map[string]int, len(unionLib.UnionLayers))
 	if len(unionLib.UnionLayers) > 0 {
 		lRows, err := s.db.QueryContext(ctx, `
-SELECT ul.member_library_id, ul.priority
+SELECT ul.member_library_id, ul.priority, l.provider_type
 FROM union_layers ul
 JOIN libraries l ON l.id=ul.member_library_id AND l.enabled=1
 WHERE ul.union_library_id=?
@@ -233,8 +234,12 @@ ORDER BY ul.priority ASC, ul.member_library_id ASC`, unionLibraryID)
 		defer lRows.Close()
 		for lRows.Next() {
 			var el enabledLayer
-			if err := lRows.Scan(&el.memberID, &el.priority); err != nil {
+			var memberProvider string
+			if err := lRows.Scan(&el.memberID, &el.priority, &memberProvider); err != nil {
 				return UnionScopedRefreshResult{}, err
+			}
+			if !providercap.Spec(memberProvider).AllowedInUnionLayer {
+				continue
 			}
 			layers = append(layers, el)
 			physicalPriorities[el.memberID] = el.priority

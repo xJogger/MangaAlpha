@@ -1227,21 +1227,37 @@ func TestMountExportDataPlaneNSFWAndUnlockGates(t *testing.T) {
 
 	mountHdr := map[string]string{HeaderMAMountChain: "downstream-peer-1"}
 
-	// 1. Default allow_downstream_mount=false + X-MA-Mount-Chain MUST NOT bypass admin's ShowNSFW=false
-	//    on /books/{id}/{pages,file,thumbnail,unlock} or /series/{id}/thumbnail.
+	// 1. Default allow_downstream_mount=false + X-MA-Mount-Chain MUST fail closed with
+	//    403 REMOTE_MOUNT_DISABLED on ALL data-plane routes (both NSFW and safe books/series),
+	//    while keeping /api/v1/instance-identity and GET /api/v1/series?size=1 probe-compatible.
 	for _, tc := range []struct {
 		method string
 		path   string
 	}{
 		{http.MethodGet, "/api/v1/books/0BKNSFW000001/pages"},
+		{http.MethodGet, "/api/v1/books/0BKNSFW000001/pages/1"},
+		{http.MethodGet, "/api/v1/books/0BKNSFW000001/pages/1/raw"},
 		{http.MethodGet, "/api/v1/books/0BKNSFW000001/file"},
 		{http.MethodGet, "/api/v1/books/0BKNSFW000001/thumbnail"},
+		{http.MethodGet, "/api/v1/books/0BKNSFW000001/read-progress"},
 		{http.MethodGet, "/api/v1/series/0SRNSFW000001/thumbnail"},
+		{http.MethodGet, "/api/v1/books/0BKSAFE000001/pages"},
+		{http.MethodGet, "/api/v1/books/0BKSAFE000001/file"},
+		{http.MethodGet, "/api/v1/books/0BKSAFE000001/thumbnail"},
+		{http.MethodGet, "/api/v1/books/0BKSAFE000001/read-progress"},
+		{http.MethodGet, "/api/v1/series/0SRSAFE000001/thumbnail"},
 	} {
 		rec := doMountAPIReq(srv, tc.method, tc.path, adminKey, mountHdr)
-		if rec.Code != http.StatusNotFound {
-			t.Fatalf("allow_downstream_mount=false %s %s = %d body=%s, want 404 (ShowNSFW=false must not be bypassed)",
-				tc.method, tc.path, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusForbidden || errorCode(t, rec) != "REMOTE_MOUNT_DISABLED" {
+			t.Fatalf("allow_downstream_mount=false %s %s = %d/%s body=%s, want 403/REMOTE_MOUNT_DISABLED",
+				tc.method, tc.path, rec.Code, errorCode(t, rec), rec.Body.String())
+		}
+	}
+	for _, probePath := range []string{"/api/v1/instance-identity", "/api/v1/series?size=1"} {
+		probeRec := doMountAPIReq(srv, http.MethodGet, probePath, adminKey, mountHdr)
+		if probeRec.Code != http.StatusOK {
+			t.Fatalf("probeRemoteMangaAlpha %s with allow_downstream_mount=false + X-MA-Mount-Chain = %d body=%s, want 200",
+				probePath, probeRec.Code, probeRec.Body.String())
 		}
 	}
 
@@ -1263,19 +1279,33 @@ func TestMountExportDataPlaneNSFWAndUnlockGates(t *testing.T) {
 	}
 
 	// 3. Enable allow_downstream_mount=true:
-	//    - non-mountable union library + X-MA-Mount-Chain MUST NOT elevate NSFW and MUST return 403 MOUNT_FORBIDDEN on /unlock;
-	//    - sub-user without can_mount + X-MA-Mount-Chain MUST return 403 MOUNT_FORBIDDEN on /unlock;
-	//    - authorized mounter & admin + X-MA-Mount-Chain MUST succeed (200) on physical library /unlock & NSFW data-plane.
+	//    - non-existent book/series returns 404 NOT_FOUND;
+	//    - non-mountable union library or union member + X-MA-Mount-Chain MUST return 403 MOUNT_FORBIDDEN;
+	//    - sub-user without can_mount + X-MA-Mount-Chain MUST return 403 MOUNT_FORBIDDEN on ALL data-plane routes;
+	//    - authorized mounter & admin + X-MA-Mount-Chain MUST succeed (200) on physical library data-plane & /unlock.
 	if err := store.SetSetting(ctx, database.AllowDownstreamMountKey, "true"); err != nil {
 		t.Fatalf("enable allow_downstream_mount: %v", err)
 	}
 
-	// Union NSFW book must still be hidden (404) when admin has ShowNSFW=false.
-	unionPagesRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/books/"+unionBookShort+"/pages", adminKey, mountHdr)
-	if unionPagesRec.Code != http.StatusNotFound {
-		t.Fatalf("union NSFW /pages with X-MA-Mount-Chain = %d, want 404", unionPagesRec.Code)
+	for _, missingPath := range []string{"/api/v1/books/nonexistent-book/pages", "/api/v1/series/nonexistent-series/thumbnail"} {
+		missRec := doMountAPIReq(srv, http.MethodGet, missingPath, adminKey, mountHdr)
+		if missRec.Code != http.StatusNotFound {
+			t.Fatalf("missing target %s with X-MA-Mount-Chain = %d, want 404", missingPath, missRec.Code)
+		}
 	}
-	// Make union series safe so BookByID succeeds and unlock handler's MOUNT_FORBIDDEN guard is exercised directly.
+
+	// Union book (NSFW or safe) and union member book MUST be rejected with 403 MOUNT_FORBIDDEN.
+	for _, blockedPath := range []string{
+		"/api/v1/books/" + unionBookShort + "/pages",
+		"/api/v1/books/" + unionBookShort + "/file",
+		"/api/v1/books/bk-umem-enc/pages",
+	} {
+		rec := doMountAPIReq(srv, http.MethodGet, blockedPath, adminKey, mountHdr)
+		if rec.Code != http.StatusForbidden || errorCode(t, rec) != "MOUNT_FORBIDDEN" {
+			t.Fatalf("non-exportable %s with X-MA-Mount-Chain = %d/%s, want 403/MOUNT_FORBIDDEN",
+				blockedPath, rec.Code, errorCode(t, rec))
+		}
+	}
 	if _, err := store.DB().ExecContext(ctx, `UPDATE series_metadata SET is_nsfw=0 WHERE series_id IN (SELECT id FROM series WHERE library_id=?)`, unionLib.ID); err != nil {
 		t.Fatalf("clear union nsfw: %v", err)
 	}
@@ -1285,6 +1315,22 @@ func TestMountExportDataPlaneNSFWAndUnlockGates(t *testing.T) {
 		t.Fatalf("union /unlock with X-MA-Mount-Chain = %d/%s, want 403/MOUNT_FORBIDDEN", unionUnlockRec.Code, errorCode(t, unionUnlockRec))
 	}
 
+	// Sub-user allowed to browse lib-phys (can_mount=0) MUST be blocked with 403 MOUNT_FORBIDDEN on ALL data-plane routes.
+	for _, dpPath := range []string{
+		"/api/v1/books/0BKSAFE000001/pages",
+		"/api/v1/books/0BKSAFE000001/pages/1",
+		"/api/v1/books/0BKSAFE000001/pages/1/raw",
+		"/api/v1/books/0BKSAFE000001/file",
+		"/api/v1/books/0BKSAFE000001/thumbnail",
+		"/api/v1/books/0BKSAFE000001/read-progress",
+		"/api/v1/series/0SRSAFE000001/thumbnail",
+	} {
+		rec := doMountAPIReq(srv, http.MethodGet, dpPath, noMountKey, mountHdr)
+		if rec.Code != http.StatusForbidden || errorCode(t, rec) != "MOUNT_FORBIDDEN" {
+			t.Fatalf("sub-user without can_mount %s = %d/%s, want 403/MOUNT_FORBIDDEN",
+				dpPath, rec.Code, errorCode(t, rec))
+		}
+	}
 	noMountUnlockRec := doMountAPIJSONReq(srv, http.MethodPost, "/api/v1/books/0BKSAFE000001/unlock", noMountKey,
 		map[string]any{"password": "pw-mount-123"}, mountHdr)
 	if noMountUnlockRec.Code != http.StatusForbidden || errorCode(t, noMountUnlockRec) != "MOUNT_FORBIDDEN" {
@@ -1296,6 +1342,10 @@ func TestMountExportDataPlaneNSFWAndUnlockGates(t *testing.T) {
 		map[string]any{"password": "pw-mount-123"}, mountHdr)
 	if mounterUnlockRec.Code != http.StatusOK {
 		t.Fatalf("authorized mounter /unlock = %d body=%s, want 200", mounterUnlockRec.Code, mounterUnlockRec.Body.String())
+	}
+	mounterPagesRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/books/0BKSAFE000001/pages", mounterKey, mountHdr)
+	if mounterPagesRec.Code != http.StatusOK {
+		t.Fatalf("authorized mounter /pages = %d body=%s, want 200", mounterPagesRec.Code, mounterPagesRec.Body.String())
 	}
 
 	// Authorized physical NSFW book now succeeds for admin (AllowNSFW=true, ShowNSFW=false) with X-MA-Mount-Chain!
@@ -1442,5 +1492,367 @@ func TestMountableLibraryAPIRejectsNonPhysicalAndHiddenPreferencesBlocksRemoteMA
 	}
 	if reloadedReader.Scope().VisibilityKey() != visKeyBefore {
 		t.Fatalf("VisibilityCacheKey mutated by remote_ma probe: before=%q after=%q", visKeyBefore, reloadedReader.Scope().VisibilityKey())
+	}
+}
+
+func TestMountExportSSERevocationAndActiveDisconnect(t *testing.T) {
+	origInterval := mountSSEKeepaliveInterval
+	mountSSEKeepaliveInterval = 40 * time.Millisecond
+	t.Cleanup(func() { mountSSEKeepaliveInterval = origInterval })
+
+	srv, store, cookies := newRemoteMountTestServer(t, true)
+	ctx := t.Context()
+	if err := store.SetSetting(ctx, database.AllowDownstreamMountKey, "true"); err != nil {
+		t.Fatalf("enable allow_downstream_mount: %v", err)
+	}
+
+	for _, lib := range []database.Library{
+		{ID: "sse-rev-a", Name: "RevAlpha", ProviderType: database.ProviderLocal, RootCID: "local:rev-a", Enabled: true},
+		{ID: "sse-rev-b", Name: "RevBeta", ProviderType: database.ProviderLocal, RootCID: "local:rev-b", Enabled: true},
+		{ID: "sse-rev-c", Name: "RevGamma", ProviderType: database.ProviderLocal, RootCID: "local:rev-c", Enabled: true},
+		{ID: "sse-rev-d", Name: "RevDelta", ProviderType: database.ProviderLocal, RootCID: "local:rev-d", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatalf("UpsertLibrary(%s): %v", lib.ID, err)
+		}
+	}
+	adminKey, _, err := store.CreateAPIKey(ctx, "admin-sse-rev")
+	if err != nil {
+		t.Fatalf("CreateAPIKey(admin): %v", err)
+	}
+	subUser, err := store.CreateUser(ctx, database.CreateUserInput{
+		Username:            "sub-sse-rev",
+		Password:            "SubRevPass123!",
+		AllLibraries:        false,
+		AllowedLibraryIDs:   []string{"sse-rev-a", "sse-rev-b", "sse-rev-c", "sse-rev-d"},
+		MountableLibraryIDs: []string{"sse-rev-a", "sse-rev-b", "sse-rev-c", "sse-rev-d"},
+		AllowNSFW:           true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	subKey, _, err := store.CreateAPIKey(database.WithUserScope(ctx, subUser.Scope()), "sub-sse-rev-key")
+	if err != nil {
+		t.Fatalf("CreateAPIKey(sub): %v", err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	openSSE := func(path, apiKey string) (*http.Response, *bufio.Reader, context.CancelFunc) {
+		t.Helper()
+		sCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		req, rErr := http.NewRequestWithContext(sCtx, http.MethodGet, ts.URL+path, nil)
+		if rErr != nil {
+			cancel()
+			t.Fatal(rErr)
+		}
+		req.Header.Set("X-API-Key", apiKey)
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			cancel()
+			t.Fatalf("connect %s: %v", path, dErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			cancel()
+			t.Fatalf("connect %s status=%d, want 200", path, resp.StatusCode)
+		}
+		rd := bufio.NewReader(resp.Body)
+		first, fErr := rd.ReadString('\n')
+		if fErr != nil || !strings.HasPrefix(first, ": connected") {
+			resp.Body.Close()
+			cancel()
+			t.Fatalf("connect %s expected ': connected', got %q err=%v", path, first, fErr)
+		}
+		_, _ = rd.ReadString('\n')
+		return resp, rd, cancel
+	}
+
+	assertStreamClosed := func(label string, rd *bufio.Reader) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			for {
+				_, rErr := rd.ReadString('\n')
+				if rErr != nil {
+					done <- rErr
+					return
+				}
+			}
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatalf("%s: expected EOF/close error", label)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: mount SSE stream stayed open after revocation", label)
+		}
+	}
+
+	// 1. PUT /admin/api/settings allow_downstream_mount=false disconnects mount SSE while Komga SSE stays alive.
+	mountResp1, mountRd1, cancelMount1 := openSSE("/api/v1/mount/libraries/sse-rev-a/events", subKey)
+	defer func() { _ = mountResp1.Body.Close(); cancelMount1() }()
+	komgaResp1, komgaRd1, cancelKomga1 := openSSE("/sse/v1/events", adminKey)
+	defer func() { _ = komgaResp1.Body.Close(); cancelKomga1() }()
+
+	putRec := doRemoteMountAdminReq(srv, cookies, http.MethodPut, "/admin/api/settings", map[string]any{
+		database.AllowDownstreamMountKey: false,
+	})
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT /admin/api/settings = %d body=%s", putRec.Code, putRec.Body.String())
+	}
+	assertStreamClosed("PUT /admin/api/settings allow_downstream_mount=false", mountRd1)
+	// Komga SSE stream must remain alive and receive events.
+	srv.sse.PublishForUser(database.PrimaryAdminUserID, "ReadProgressChanged", map[string]any{"bookId": "alive-1"})
+	evLine, err := komgaRd1.ReadString('\n')
+	if err != nil || strings.TrimSpace(evLine) != "event: ReadProgressChanged" {
+		t.Fatalf("Komga SSE should remain open after allow_downstream_mount=false, got %q err=%v", evLine, err)
+	}
+
+	// 2. PATCH /api/agent/v1/settings allow_downstream_mount=false disconnects mount SSE immediately.
+	if err := store.SetSetting(ctx, database.AllowDownstreamMountKey, "true"); err != nil {
+		t.Fatal(err)
+	}
+	mountResp2, mountRd2, cancelMount2 := openSSE("/api/v1/mount/libraries/sse-rev-a/events", subKey)
+	defer func() { _ = mountResp2.Body.Close(); cancelMount2() }()
+	agentPatchRec := doMountAPIJSONReq(srv, http.MethodPatch, "/api/agent/v1/settings", adminKey, map[string]any{
+		database.AllowDownstreamMountKey: false,
+	}, nil)
+	if agentPatchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/agent/v1/settings = %d body=%s", agentPatchRec.Code, agentPatchRec.Body.String())
+	}
+	assertStreamClosed("PATCH /api/agent/v1/settings allow_downstream_mount=false", mountRd2)
+
+	// 3. PUT /admin/api/users/{id} revoking can_mount disconnects user's active mount SSE immediately.
+	if err := store.SetSetting(ctx, database.AllowDownstreamMountKey, "true"); err != nil {
+		t.Fatal(err)
+	}
+	mountResp3, mountRd3, cancelMount3 := openSSE("/api/v1/mount/libraries/sse-rev-a/events", subKey)
+	defer func() { _ = mountResp3.Body.Close(); cancelMount3() }()
+	updUserRec := doRemoteMountAdminReq(srv, cookies, http.MethodPut, "/admin/api/users/"+subUser.ID, map[string]any{
+		"mountableLibraryIds": []string{"sse-rev-b"},
+	})
+	if updUserRec.Code != http.StatusOK {
+		t.Fatalf("PUT /admin/api/users = %d body=%s", updUserRec.Code, updUserRec.Body.String())
+	}
+	assertStreamClosed("PUT /admin/api/users revoke can_mount", mountRd3)
+
+	// 4. Disabling, enrolling into a Union, or deleting a library disconnects ONLY that library's mount SSE.
+	mountRespA, mountRdA, cancelMountA := openSSE("/api/v1/mount/libraries/sse-rev-a/events", adminKey)
+	defer func() { _ = mountRespA.Body.Close(); cancelMountA() }()
+	mountRespB, mountRdB, cancelMountB := openSSE("/api/v1/mount/libraries/sse-rev-b/events", adminKey)
+	defer func() { _ = mountRespB.Body.Close(); cancelMountB() }()
+	mountRespC, mountRdC, cancelMountC := openSSE("/api/v1/mount/libraries/sse-rev-c/events", adminKey)
+	defer func() { _ = mountRespC.Body.Close(); cancelMountC() }()
+	mountRespD, mountRdD, cancelMountD := openSSE("/api/v1/mount/libraries/sse-rev-d/events", adminKey)
+	defer func() { _ = mountRespD.Body.Close(); cancelMountD() }()
+
+	// 4a. Disable sse-rev-a -> disconnects mountRespA.
+	disRec := doRemoteMountAdminReq(srv, cookies, http.MethodPut, "/admin/api/libraries/sse-rev-a", map[string]any{
+		"enabled": false,
+	})
+	if disRec.Code != http.StatusOK {
+		t.Fatalf("disable sse-rev-a = %d body=%s", disRec.Code, disRec.Body.String())
+	}
+	assertStreamClosed("disable library sse-rev-a", mountRdA)
+
+	// 4b. Enroll sse-rev-b into a new Union library -> disconnects mountRespB.
+	unionRec := doRemoteMountAdminReq(srv, cookies, http.MethodPost, "/admin/api/libraries", map[string]any{
+		"name":             "RevUnion",
+		"providerType":     database.ProviderUnion,
+		"memberLibraryIds": []string{"sse-rev-b"},
+	})
+	if unionRec.Code != http.StatusCreated {
+		t.Fatalf("create union over sse-rev-b = %d body=%s", unionRec.Code, unionRec.Body.String())
+	}
+	assertStreamClosed("enroll library sse-rev-b into union", mountRdB)
+
+	// 4c. Delete sse-rev-c -> disconnects mountRespC.
+	delRec := doRemoteMountAdminReq(srv, cookies, http.MethodDelete, "/admin/api/libraries/sse-rev-c", nil)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("delete sse-rev-c = %d body=%s", delRec.Code, delRec.Body.String())
+	}
+	assertStreamClosed("delete library sse-rev-c", mountRdC)
+
+	// 4d. Out-of-band DB revocation on sse-rev-d (bypassing HTTP disconnect hooks) is caught by
+	//     revalidateMountStreamAccess on the next keepalive tick!
+	if err := store.SetSetting(ctx, database.AllowDownstreamMountKey, "false"); err != nil {
+		t.Fatal(err)
+	}
+	assertStreamClosed("out-of-band DB revocation via revalidateMountStreamAccess", mountRdD)
+}
+
+func TestSSEChannelNSFWIsolationAndBookMetadataNSFW(t *testing.T) {
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	store, err := database.Open(filepath.Join(tmpDir, "sse-nsfw-isolation.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if _, err := store.ClaimAdmin(ctx, "admin", "AdminPass123!"); err != nil {
+		t.Fatalf("ClaimAdmin: %v", err)
+	}
+	if err := store.SetSetting(ctx, database.AllowDownstreamMountKey, "true"); err != nil {
+		t.Fatalf("enable allow_downstream_mount: %v", err)
+	}
+	// Ensure admin has AllowNSFW=1, ShowNSFW=0 in DB.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE users SET allow_nsfw=1, show_nsfw=0 WHERE id='admin'`); err != nil {
+		t.Fatal(err)
+	}
+
+	cacheMgr, err := cache.New(store, filepath.Join(tmpDir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cacheMgr.Close() })
+	archSvc := archive.NewService(store, nil, cacheMgr, logger)
+	t.Cleanup(archSvc.Close)
+	srv := New(store, nil, nil, cacheMgr, archSvc, nil, nil, nil, RuntimeInfo{DataDir: tmpDir}, logger)
+	t.Cleanup(srv.Close)
+
+	physRoot := filepath.Join(tmpDir, "phys")
+	writeContractCBZ(t, filepath.Join(physRoot, "MixedSeries", "NSFWBook.cbz"), 0x22)
+	writeContractCBZ(t, filepath.Join(physRoot, "MixedSeries", "SafeBook.cbz"), 0x11)
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-sse-nsfw", Name: "SSENSFW", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + physRoot, RootPath: physRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, stmt := range []string{
+		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id) VALUES
+		 ('ser-mixed','0SRMIXED00001','lib-sse-nsfw','MixedSeries','MixedSeries','SSENSFW/MixedSeries',0,2,'` + now + `','` + now + `','s1'),
+		 ('ser-adult','0SRADULT00001','lib-sse-nsfw','AdultSeries','AdultSeries','SSENSFW/AdultSeries',0,1,'` + now + `','` + now + `','s1')`,
+		`INSERT INTO series_metadata(series_id,title,is_nsfw,updated_at) VALUES
+		 ('ser-mixed','MixedSeries',0,'` + now + `'),
+		 ('ser-adult','AdultSeries',1,'` + now + `')`,
+		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id) VALUES
+		 ('bk-nsfw-vol','0BKNSFWV00001','ser-mixed','lib-sse-nsfw','MixedSeries/NSFWBook.cbz','MixedSeries','NSFWBook.cbz',1024,'','',1,'` + now + `','` + now + `','s1'),
+		 ('bk-safe-vol','0BKSAFEV00001','ser-mixed','lib-sse-nsfw','MixedSeries/SafeBook.cbz','MixedSeries','SafeBook.cbz',1024,'','',2,'` + now + `','` + now + `','s1')`,
+		`INSERT INTO book_metadata(book_id,title,bgm_is_nsfw,updated_at) VALUES
+		 ('bk-nsfw-vol','NSFW Volume',1,'` + now + `'),
+		 ('bk-safe-vol','Safe Volume',0,'` + now + `')`,
+	} {
+		if _, err := store.DB().ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed nsfw sse data: %v", err)
+		}
+	}
+
+	// viewerShow: AllowNSFW=true, ShowNSFW=true (normal Komga SSE viewer).
+	viewerShow, err := store.CreateUser(ctx, database.CreateUserInput{
+		Username: "viewer-show", Password: "ViewerShowPass123!",
+		AllLibraries: false, AllowedLibraryIDs: []string{"lib-sse-nsfw"}, AllowNSFW: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `UPDATE users SET show_nsfw=1 WHERE id=?`, viewerShow.ID); err != nil {
+		t.Fatal(err)
+	}
+	// safeMounter: AllowNSFW=false, can_mount=1 (mount SSE without NSFW permission).
+	safeMounter, err := store.CreateUser(ctx, database.CreateUserInput{
+		Username: "safe-mounter-sse", Password: "SafeMountPass123!",
+		AllLibraries: false, AllowedLibraryIDs: []string{"lib-sse-nsfw"}, MountableLibraryIDs: []string{"lib-sse-nsfw"}, AllowNSFW: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adminKomgaCh, unsubAdminKomga, ok := srv.sse.subscribe(database.PrimaryAdminUserID)
+	if !ok {
+		t.Fatal("subscribe admin komga")
+	}
+	defer unsubAdminKomga()
+	adminMountCh, unsubAdminMount, ok := srv.sse.subscribeMount(database.PrimaryAdminUserID, "lib-sse-nsfw")
+	if !ok {
+		t.Fatal("subscribe admin mount")
+	}
+	defer unsubAdminMount()
+	viewerShowKomgaCh, unsubViewerShow, ok := srv.sse.subscribe(viewerShow.ID)
+	if !ok {
+		t.Fatal("subscribe viewerShow komga")
+	}
+	defer unsubViewerShow()
+	safeMountCh, unsubSafeMount, ok := srv.sse.subscribeMount(safeMounter.ID, "lib-sse-nsfw")
+	if !ok {
+		t.Fatal("subscribe safeMounter mount")
+	}
+	defer unsubSafeMount()
+
+	expectNoEvent := func(label string, ch <-chan sseEvent) {
+		t.Helper()
+		select {
+		case ev := <-ch:
+			t.Fatalf("%s unexpectedly received SSE event: %+v", label, ev)
+		default:
+		}
+	}
+	expectEvent := func(label string, ch <-chan sseEvent, wantEvent string, forbidIsNSFWField bool) map[string]any {
+		t.Helper()
+		select {
+		case ev := <-ch:
+			if ev.Event != wantEvent {
+				t.Fatalf("%s event=%q, want %q (data=%s)", label, ev.Event, wantEvent, ev.Data)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(ev.Data), &payload); err != nil {
+				t.Fatalf("%s unmarshal %q: %v", label, ev.Data, err)
+			}
+			if forbidIsNSFWField {
+				if _, leaked := payload["isNsfw"]; leaked {
+					t.Fatalf("%s leaked internal isNsfw field on /sse/v1/events: %s", label, ev.Data)
+				}
+			}
+			return payload
+		case <-time.After(time.Second):
+			t.Fatalf("%s did not receive expected %s event", label, wantEvent)
+			return nil
+		}
+	}
+
+	// 1. MetadataChanged on NSFW series:
+	//    - admin Komga (ShowNSFW=false) MUST NOT receive it;
+	//    - admin Mount (AllowNSFW=true, ShowNSFW=false) MUST receive it;
+	//    - viewerShow Komga (ShowNSFW=true) MUST receive it WITHOUT internal "isNsfw" field;
+	//    - safeMounter Mount (AllowNSFW=false) MUST NOT receive it.
+	srv.publishMetadataChangedEvent(ctx, "lib-sse-nsfw", "ser-adult", "", true)
+	expectNoEvent("admin komga (ShowNSFW=false) on NSFW MetadataChanged", adminKomgaCh)
+	expectNoEvent("safeMounter mount (AllowNSFW=false) on NSFW MetadataChanged", safeMountCh)
+	expectEvent("admin mount (AllowNSFW=true, ShowNSFW=false) on NSFW MetadataChanged", adminMountCh, "MetadataChanged", false)
+	expectEvent("viewerShow komga (ShowNSFW=true) on NSFW MetadataChanged", viewerShowKomgaCh, "MetadataChanged", true)
+
+	// 2. Cold open /pages on NSFW single volume (bk-nsfw-vol: bm.bgm_is_nsfw=1 inside NON-NSFW series ser-mixed):
+	//    Triggered via mount-chained admin request (ShowNSFW=false in DB, elevated only for request!).
+	adminKey, _, err := store.CreateAPIKey(ctx, "admin-sse-nsfw-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pagesRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/books/0BKNSFWV00001/pages", adminKey, map[string]string{
+		HeaderMAMountChain: "downstream-peer-nsfw",
+	})
+	if pagesRec.Code != http.StatusOK {
+		t.Fatalf("cold /pages on bk-nsfw-vol = %d body=%s, want 200", pagesRec.Code, pagesRec.Body.String())
+	}
+	// admin Komga (ShowNSFW=false) MUST NOT receive BookChanged for bgm_is_nsfw=1 volume!
+	expectNoEvent("admin komga (ShowNSFW=false) on bgm_is_nsfw=1 BookChanged", adminKomgaCh)
+	// safeMounter Mount (AllowNSFW=false) MUST NOT receive BookChanged!
+	expectNoEvent("safeMounter mount (AllowNSFW=false) on bgm_is_nsfw=1 BookChanged", safeMountCh)
+	// admin Mount (AllowNSFW=true, ShowNSFW=false) MUST receive BookChanged!
+	bmPayload := expectEvent("admin mount (AllowNSFW=true, ShowNSFW=false) on bgm_is_nsfw=1 BookChanged", adminMountCh, "BookChanged", false)
+	if bmPayload["bookId"] != "0BKNSFWV00001" {
+		t.Fatalf("admin mount BookChanged bookId=%v, want 0BKNSFWV00001", bmPayload["bookId"])
+	}
+	// viewerShow Komga (ShowNSFW=true) MUST receive BookChanged WITHOUT internal "isNsfw" field!
+	vkPayload := expectEvent("viewerShow komga (ShowNSFW=true) on bgm_is_nsfw=1 BookChanged", viewerShowKomgaCh, "BookChanged", true)
+	if vkPayload["bookId"] != "0BKNSFWV00001" {
+		t.Fatalf("viewerShow komga BookChanged bookId=%v, want 0BKNSFWV00001", vkPayload["bookId"])
 	}
 }

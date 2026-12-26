@@ -1149,3 +1149,147 @@ func TestReplaceUserHiddenLibrariesAndOPDSRowIDAdminOnlyIsolation(t *testing.T) 
 		t.Fatalf("LibraryByRowID(admin, remote_ma) = %+v err=%v", gotRMA, err)
 	}
 }
+
+func TestLegacyM1VirtualUnionLayersMigrationAndRefreshFilter(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-m1-virtual-union.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	maAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
+		Name: "LegacyMA", Kind: RemoteAccountKindMangaAlpha, BaseURL: "https://ma.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suwAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
+		Name: "LegacySuw", Kind: RemoteAccountKindSuwayomi, BaseURL: "http://suw.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, lib := range []Library{
+		{ID: "lib_phys", Name: "Phys", ProviderType: ProviderLocal, RootCID: "local:/phys", RootPath: "/phys", Enabled: true},
+		{ID: "lib_rma", Name: "LegacyRMA", ProviderType: ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "L1", RootCID: "remotema:" + maAcct.ID + ":L1", Enabled: true},
+		{ID: "lib_suw", Name: "LegacySuw", ProviderType: ProviderSuwayomi, RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := nowText()
+	// Seed physical series/book and virtual series/books.
+	for _, stmt := range []string{
+		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+		 ('ser_phys','0SRPHYS000001','lib_phys','SharedSeries','SharedSeries','Phys/SharedSeries',1,'` + now + `','` + now + `','s1'),
+		 ('ser_rma_only','0SRRMA0000001','lib_rma','RMASeries','RMASeries','LegacyRMA/RMASeries',1,'` + now + `','` + now + `','s1'),
+		 ('ser_rma_shared','0SRRMAS000001','lib_rma','SharedSeries','SharedSeries','LegacyRMA/SharedSeries',1,'` + now + `','` + now + `','s1'),
+		 ('ser_suw_only','0SRSUW0000001','lib_suw','SuwSeries','SuwSeries','LegacySuw/SuwSeries',1,'` + now + `','` + now + `','s1')`,
+		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+		 ('bk_phys','0BKPHYS000001','ser_phys','lib_phys','SharedSeries/Vol01.cbz','SharedSeries','Vol01.cbz',1000,'',1,'` + now + `','` + now + `','s1'),
+		 ('bk_rma_only','0BKRMA0000001','ser_rma_only','lib_rma','RMASeries/Vol01.cbz','RMASeries','Vol01.cbz',1000,'',1,'` + now + `','` + now + `','s1'),
+		 ('bk_rma_shared','0BKRMAS000001','ser_rma_shared','lib_rma','SharedSeries/Vol01.cbz','SharedSeries','Vol01.cbz',1000,'',1,'` + now + `','` + now + `','s1'),
+		 ('bk_suw_only','0BKSUW0000001','ser_suw_only','lib_suw','SuwSeries/Ch01.cbz','SuwSeries','Ch01.cbz',0,'',1,'` + now + `','` + now + `','s1')`,
+	} {
+		if _, err := store.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed catalog: %v", err)
+		}
+	}
+
+	uMix, _, err := store.CreateUnionLibrary(ctx, "LegacyMixedUnion", true, []string{"lib_phys"})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary: %v", err)
+	}
+	var sharedUnionSeriesID, sharedUnionBookID string
+	if err := store.db.QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=?`, uMix.ID).Scan(&sharedUnionSeriesID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT id FROM books WHERE library_id=?`, uMix.ID).Scan(&sharedUnionBookID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate legacy M1 DB state: virtual members enrolled in union_layers + materialized virtual union rows.
+	for _, stmt := range []string{
+		`INSERT INTO union_layers(union_library_id,member_library_id,priority,created_at) VALUES
+		 ('` + uMix.ID + `','lib_rma',1,'` + now + `'),
+		 ('` + uMix.ID + `','lib_suw',2,'` + now + `')`,
+		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+		 ('u_ser_rma','0USRRMA000001','` + uMix.ID + `','RMASeries','RMASeries','LegacyMixedUnion/RMASeries',1,'` + now + `','` + now + `','u1'),
+		 ('u_ser_suw','0USRSUW000001','` + uMix.ID + `','SuwSeries','SuwSeries','LegacyMixedUnion/SuwSeries',1,'` + now + `','` + now + `','u1')`,
+		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+		 ('u_bk_rma','0UBKRMA000001','u_ser_rma','` + uMix.ID + `','RMASeries'||char(0)||'Vol01.cbz','RMASeries','Vol01.cbz',1000,'',1,'` + now + `','` + now + `','u1'),
+		 ('u_bk_suw','0UBKSUW000001','u_ser_suw','` + uMix.ID + `','SuwSeries'||char(0)||'Ch01.cbz','SuwSeries','Ch01.cbz',0,'',1,'` + now + `','` + now + `','u1')`,
+		`INSERT INTO union_series_sources(union_series_id,priority,source_series_id,source_library_id) VALUES
+		 ('u_ser_rma',1,'ser_rma_only','lib_rma'),
+		 ('u_ser_suw',2,'ser_suw_only','lib_suw'),
+		 ('` + sharedUnionSeriesID + `',1,'ser_rma_shared','lib_rma')`,
+		`INSERT INTO union_book_sources(union_book_id,priority,source_book_id,source_library_id,source_size) VALUES
+		 ('u_bk_rma',1,'bk_rma_only','lib_rma',1000),
+		 ('u_bk_suw',2,'bk_suw_only','lib_suw',0),
+		 ('` + sharedUnionBookID + `',1,'bk_rma_shared','lib_rma',1000)`,
+	} {
+		if _, err := store.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("inject legacy M1 union state: %v", err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen DB: ensureV410RemoteMountSchema MUST strip virtual union_layers + virtual sources + purely-virtual union rows!
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen DB: %v", err)
+	}
+	defer reopened.Close()
+
+	var layerCount int
+	if err := reopened.db.QueryRowContext(ctx, `SELECT count(*) FROM union_layers WHERE union_library_id=?`, uMix.ID).Scan(&layerCount); err != nil || layerCount != 1 {
+		t.Fatalf("union_layers count after migration = %d (err=%v), want 1 (only lib_phys)", layerCount, err)
+	}
+	var virtSrcBooks, virtSrcSeries int
+	_ = reopened.db.QueryRowContext(ctx, `SELECT count(*) FROM union_book_sources WHERE source_library_id IN ('lib_rma','lib_suw')`).Scan(&virtSrcBooks)
+	_ = reopened.db.QueryRowContext(ctx, `SELECT count(*) FROM union_series_sources WHERE source_library_id IN ('lib_rma','lib_suw')`).Scan(&virtSrcSeries)
+	if virtSrcBooks != 0 || virtSrcSeries != 0 {
+		t.Fatalf("expected 0 virtual union source rows after migration, got books=%d series=%d", virtSrcBooks, virtSrcSeries)
+	}
+	var uSeriesCount, uBookCount int
+	_ = reopened.db.QueryRowContext(ctx, `SELECT count(*) FROM series WHERE library_id=?`, uMix.ID).Scan(&uSeriesCount)
+	_ = reopened.db.QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, uMix.ID).Scan(&uBookCount)
+	if uSeriesCount != 1 || uBookCount != 1 {
+		t.Fatalf("expected only physical union series/book surviving after migration, got series=%d books=%d", uSeriesCount, uBookCount)
+	}
+
+	// Idempotent re-run must keep physical union intact.
+	if err := ensureV410RemoteMountSchema(reopened.db); err != nil {
+		t.Fatalf("idempotent ensureV410RemoteMountSchema: %v", err)
+	}
+
+	// Runtime Fail-Closed filter check: even if a non-physical row exists in union_layers,
+	// both RefreshUnionLibrary and RefreshUnionSeriesKeys MUST ignore it completely.
+	if _, err := reopened.db.ExecContext(ctx, `
+INSERT INTO union_layers(union_library_id,member_library_id,priority,created_at)
+VALUES(?,'lib_rma',1,?), (?,'lib_suw',2,?)`, uMix.ID, now, uMix.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reopened.RefreshUnionLibrary(ctx, uMix.ID); err != nil {
+		t.Fatalf("RefreshUnionLibrary with stale virtual layers: %v", err)
+	}
+	_ = reopened.db.QueryRowContext(ctx, `SELECT count(*) FROM series WHERE library_id=?`, uMix.ID).Scan(&uSeriesCount)
+	_ = reopened.db.QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, uMix.ID).Scan(&uBookCount)
+	if uSeriesCount != 1 || uBookCount != 1 {
+		t.Fatalf("RefreshUnionLibrary materialized virtual layers: series=%d books=%d, want 1/1", uSeriesCount, uBookCount)
+	}
+	if _, err := reopened.RefreshUnionSeriesKeys(ctx, uMix.ID, []string{"RMASeries", "SuwSeries", "SharedSeries"}); err != nil {
+		t.Fatalf("RefreshUnionSeriesKeys with stale virtual layers: %v", err)
+	}
+	_ = reopened.db.QueryRowContext(ctx, `SELECT count(*) FROM series WHERE library_id=?`, uMix.ID).Scan(&uSeriesCount)
+	_ = reopened.db.QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, uMix.ID).Scan(&uBookCount)
+	if uSeriesCount != 1 || uBookCount != 1 {
+		t.Fatalf("RefreshUnionSeriesKeys materialized virtual layers: series=%d books=%d, want 1/1", uSeriesCount, uBookCount)
+	}
+}

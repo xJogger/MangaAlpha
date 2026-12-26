@@ -602,6 +602,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if val, ok := request[database.AllowDownstreamMountKey]; ok && !database.NormalizeAllowDownstreamMount(val) {
+		s.sse.DisconnectMountSubscribers()
+	}
 	if s.client != nil {
 		s.client.Reload(r.Context())
 	}

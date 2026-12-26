@@ -438,6 +438,7 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		stats.UnionLibraryID = pubLib.ID
 		s.refreshRemoteMountWatchers()
 		if s.sse != nil {
+			s.sse.DisconnectLibraryMountSubscribers(memberIDs...)
 			s.sse.PublishMatching("LibraryAdded", map[string]any{"libraryId": pubLib.ID}, func(uid string) bool {
 				u, uErr := s.store.UserByID(r.Context(), uid)
 				if uErr != nil || !u.Enabled {
@@ -839,11 +840,21 @@ func (s *Server) saveLibraryUpdateWithCrypt(w http.ResponseWriter, r *http.Reque
 		}
 		if item.Enabled && !updated.Enabled {
 			s.cancelLibraryJobs(ctx, updated.ID)
+			s.sse.DisconnectLibraryMountSubscribers(updated.ID)
 			if isUnion {
 				s.cancelUnionMemberPipelines(ctx, item.UnionLayers, updated.UnionLayers)
 			}
 		} else if !item.Enabled && updated.Enabled && s.metadata != nil {
 			s.metadata.RefreshGalleryTitlesAsync()
+		}
+		if isUnion && len(updated.UnionLayers) > 0 {
+			enrolledIDs := make([]string, 0, len(updated.UnionLayers))
+			for _, layer := range updated.UnionLayers {
+				if layer.MemberLibraryID != "" {
+					enrolledIDs = append(enrolledIDs, layer.MemberLibraryID)
+				}
+			}
+			s.sse.DisconnectLibraryMountSubscribers(enrolledIDs...)
 		}
 		if !isUnion && (watchEnabled != nil || item.Enabled != updated.Enabled || item.WatchEnabled != updated.WatchEnabled) {
 			if !updated.Enabled || !updated.WatchEnabled {
@@ -965,6 +976,7 @@ SELECT count(*) FROM union_layers WHERE member_library_id=?`,
 		return
 	}
 	s.cancelLibraryJobs(ctx, libraryID)
+	s.sse.DisconnectLibraryMountSubscribers(libraryID)
 	if len(unionLayers) > 0 {
 		s.cancelUnionMemberPipelines(ctx, unionLayers)
 	}

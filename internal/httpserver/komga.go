@@ -1456,49 +1456,34 @@ func (s *Server) publishBookChangedForBook(ctx context.Context, book database.Bo
 	if s == nil || s.sse == nil || book.ID == "" {
 		return
 	}
-	callerUID := database.UserIDFromContext(ctx)
-	var (
-		nsfwChecked bool
-		seriesNSFW  bool
-	)
-	checkSeriesNSFW := func() bool {
-		if nsfwChecked {
-			return seriesNSFW
+	var isNSFW bool
+	var libProvider string
+	if s.store != nil {
+		var seriesNSFW, bookNSFW int
+		if err := s.store.DB().QueryRowContext(ctx, `
+SELECT coalesce(sm.is_nsfw, 0), coalesce(bm.bgm_is_nsfw, 0)
+FROM books b
+LEFT JOIN series_metadata sm ON sm.series_id = b.series_id
+LEFT JOIN book_metadata bm ON bm.book_id = b.id
+WHERE b.id = ?`, book.ID).Scan(&seriesNSFW, &bookNSFW); err == nil {
+			isNSFW = seriesNSFW != 0 || bookNSFW != 0
 		}
-		nsfwChecked = true
-		if s.store == nil || book.SeriesID == "" {
-			return false
+		if book.LibraryID != "" {
+			if lib, err := s.store.LibraryBasic(ctx, book.LibraryID); err == nil {
+				libProvider = lib.ProviderType
+			}
 		}
-		var flag int
-		if err := s.store.DB().QueryRowContext(ctx, `SELECT is_nsfw FROM series_metadata WHERE series_id=?`, book.SeriesID).Scan(&flag); err == nil {
-			seriesNSFW = flag != 0
-		}
-		return seriesNSFW
 	}
 	payload := map[string]any{
 		"bookId":    book.PublicID(),
 		"seriesId":  s.publicSeriesID(ctx, book.SeriesID),
 		"libraryId": s.publicLibraryID(ctx, book.LibraryID),
 	}
-	s.sse.PublishMatching("BookChanged", payload, func(uid string) bool {
-		if uid == callerUID {
-			return true
-		}
-		if s.store == nil {
-			return false
-		}
-		u, err := s.store.UserByID(ctx, uid)
-		if err != nil || !u.Enabled {
-			return false
-		}
-		scope := u.Scope()
-		if !scope.AllowsLibrary(book.LibraryID) {
-			return false
-		}
-		if !scope.EffectiveShowNSFW() && checkSeriesNSFW() {
-			return false
-		}
-		return true
+	if isNSFW {
+		payload["isNsfw"] = true
+	}
+	s.sse.PublishMatchingSubscriber("BookChanged", payload, func(sub sseSubscriber) bool {
+		return s.allowCatalogSSEEvent(ctx, sub, book.LibraryID, libProvider, isNSFW)
 	})
 }
 

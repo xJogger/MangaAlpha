@@ -14,6 +14,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/natsort"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 var (
@@ -658,7 +659,7 @@ func (s *Store) refreshUnionLibrary(ctx context.Context, unionLibraryID string, 
 	if len(unionLib.UnionLayers) > 0 {
 		if err := func() error {
 			sRows, err := q.QueryContext(ctx, `
-SELECT s.id,s.library_id,ul.priority,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.books_count,
+SELECT s.id,s.library_id,l.provider_type,ul.priority,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.books_count,
  s.file_modified_at,s.ingest_batch_at,s.latest_book_content_updated_at,s.created_at
 FROM series s
 JOIN union_layers ul ON ul.member_library_id=s.library_id
@@ -671,12 +672,16 @@ ORDER BY ul.priority ASC,s.id ASC`, unionLibraryID)
 			defer sRows.Close()
 			for sRows.Next() {
 				var ps unionPhysSeries
+				var memberProvider string
 				if err := sRows.Scan(
-					&ps.ID, &ps.LibraryID, &ps.Priority, &ps.Name, &ps.RelativePath,
+					&ps.ID, &ps.LibraryID, &memberProvider, &ps.Priority, &ps.Name, &ps.RelativePath,
 					&ps.Shape.OneShot, &ps.Shape.OneShotOverride, &ps.Shape.BooksCount,
 					&ps.FileModifiedAt, &ps.IngestBatchAt, &ps.LatestBookContentUpdatedAt, &ps.CreatedAt,
 				); err != nil {
 					return err
+				}
+				if !providercap.Spec(memberProvider).AllowedInUnionLayer {
+					continue
 				}
 				if _, seen := physicalPriorities[ps.LibraryID]; !seen {
 					physicalPriorities[ps.LibraryID] = ps.Priority
@@ -1708,7 +1713,7 @@ WHERE id=?`, now, now, unionLibraryID); err != nil {
 
 func syncUnionOneShotRule(ctx context.Context, tx *sql.Tx, union Library) (bool, error) {
 	rows, err := tx.QueryContext(ctx, `
-SELECT m.one_shot,m.oneshots_directory
+SELECT m.one_shot,m.oneshots_directory,m.provider_type
 FROM union_layers ul JOIN libraries m ON m.id=ul.member_library_id
 WHERE ul.union_library_id=? ORDER BY ul.priority`, union.ID)
 	if err != nil {
@@ -1719,8 +1724,11 @@ WHERE ul.union_library_id=? ORDER BY ul.priority`, union.ID)
 	haveFirst, mixedRule := false, false
 	for rows.Next() {
 		var member Library
-		if err := rows.Scan(&member.OneShot, &member.OneshotsDirectory); err != nil {
+		if err := rows.Scan(&member.OneShot, &member.OneshotsDirectory, &member.ProviderType); err != nil {
 			return false, err
+		}
+		if !member.Caps().AllowedInUnionLayer {
+			continue
 		}
 		if !haveFirst {
 			first, haveFirst = member, true

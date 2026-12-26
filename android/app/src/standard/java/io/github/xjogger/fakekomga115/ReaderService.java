@@ -206,8 +206,11 @@ public final class ReaderService extends Service {
                     String json = s.checkUpdateJSON(force);
                     main.post(() -> callback.onResult(json, null));
                 } catch (Throwable t) {
-                    String err = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
-                    main.post(() -> callback.onResult(null, err));
+                    String rawErr = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                    String err = DiagnosticsLog.sanitize(rawErr);
+                    if (err.isEmpty()) err = t.getClass().getSimpleName();
+                    final String safeErr = err;
+                    main.post(() -> callback.onResult(null, safeErr));
                 }
             });
         }
@@ -256,10 +259,13 @@ public final class ReaderService extends Service {
                     }
                     main.post(() -> callback.onResult(apk, null));
                 } catch (Throwable t) {
-                    String err = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                    String rawErr = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                    String err = DiagnosticsLog.sanitize(rawErr);
+                    if (err.isEmpty()) err = t.getClass().getSimpleName();
                     DiagnosticsLog.append(ReaderService.this, "error", "android_update", "download",
                             t.getClass().getSimpleName(), err);
-                    main.post(() -> callback.onResult(null, err));
+                    final String safeErr = err;
+                    main.post(() -> callback.onResult(null, safeErr));
                 }
             });
         }
