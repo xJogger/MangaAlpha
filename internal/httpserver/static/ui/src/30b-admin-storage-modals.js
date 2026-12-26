@@ -28,6 +28,7 @@
     onMutated = (_info) => {},
     onBusyChange = () => {},
   } = {}) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const enabledLibs = allLibs.filter((l) => l.enabled);
     const isRMProvider = (p) => (typeof isRemoteMountProvider === 'function' ? isRemoteMountProvider(p) : (p === 'remote_ma' || p === 'suwayomi'));
     const eligibleForNewUnion = allLibs.filter((l) => l.providerType !== 'union' && !l.unionParentId && !isRMProvider(l.providerType));
@@ -52,7 +53,7 @@
     const extSources = Array.isArray(extOverview?.sources) ? extOverview.sources : [];
     const libraryChains = extOverview?.libraryChains || {};
     const chainCandidates = extOverview?.chainCandidates || [
-      { id: 'bangumi', name: '内置 Bangumi 源', kind: 'bangumi_archive', ready: Boolean(extOverview?.archive?.ready), enabled: true },
+      { id: 'bangumi', name: _t('内置 Bangumi 源'), kind: 'bangumi_archive', ready: Boolean(extOverview?.archive?.ready), enabled: true },
       ...extSources.filter((source) => source.kind === 'offline_sqlite'),
     ];
     const hasOnlineCapable = extOverview?.hasOnlineCapable
@@ -101,13 +102,13 @@
       const isUnlim = Number(remoteLimit) === -1;
       const numLimit = Number(remoteLimit) > 0 ? Number(remoteLimit) : 5;
       return `
-        ${hasLocal ? `<div class="field"><label class="check-row"><input type="checkbox" id="${prefix}-local" ${extractLocal ? 'checked' : ''}><span>本地库未匹配提取封面（全量处理，零网盘风控）</span></label></div>` : ''}
+        ${hasLocal ? `<div class="field"><label class="check-row"><input type="checkbox" id="${prefix}-local" ${extractLocal ? 'checked' : ''}><span>${esc(_t('本地库未匹配提取封面（全量处理，零网盘风控）'))}</span></label></div>` : ''}
         ${hasRemote ? `<div class="field">
-          <label class="check-row"><input type="checkbox" id="${prefix}-remote" ${extractRemote ? 'checked' : ''}><span>网络库未匹配提取封面</span></label>
+          <label class="check-row"><input type="checkbox" id="${prefix}-remote" ${extractRemote ? 'checked' : ''}><span>${esc(_t('网络库未匹配提取封面'))}</span></label>
           <div id="${prefix}-remote-limit-wrap" style="margin:6px 0 0 24px;display:${extractRemote ? 'flex' : 'none'};align-items:center;gap:10px;flex-wrap:wrap">
-            <label for="${prefix}-remote-limit" style="font-size:12.5px;color:var(--text-secondary);margin:0">单次上限</label>
+            <label for="${prefix}-remote-limit" style="font-size:12.5px;color:var(--text-secondary);margin:0">${esc(_t('单次上限'))}</label>
             <input type="number" id="${prefix}-remote-limit" min="1" max="10000" value="${numLimit}" style="max-width:120px" ${isUnlim ? 'disabled' : ''}>
-            <label class="check-row" style="margin:0"><input type="checkbox" id="${prefix}-remote-unlimited" ${isUnlim ? 'checked' : ''}><span>不限数量（大库远程拆包可能触发网盘风控）</span></label>
+            <label class="check-row" style="margin:0"><input type="checkbox" id="${prefix}-remote-unlimited" ${isUnlim ? 'checked' : ''}><span>${esc(_t('不限数量（大库远程拆包可能触发网盘风控）'))}</span></label>
           </div>
         </div>` : ''}`;
     };
@@ -130,7 +131,7 @@
           const n = Number(limitInput && limitInput.value);
           if (!Number.isInteger(n) || n < 1 || n > 10000) {
             if (limitInput && typeof limitInput.reportValidity === 'function') limitInput.reportValidity();
-            toast('网络库提取封面上限需为 1 ~ 10000 的整数', 'error');
+            toast(_t('网络库提取封面上限需为 1 ~ 10000 的整数'), 'error');
             return false;
           }
           return true;
@@ -164,23 +165,23 @@
     const sameOneshotFields = (a, b) => a.oneShot === b.oneShot && a.oneshotsDirectory === b.oneshotsDirectory;
     const oneshotBadges = (lib, showStandard = false) => {
       const { oneShot, oneshotsDirectory } = oneshotRule(lib);
-      return `${oneShot ? '<span class="badge badge-accent">全库单篇</span>' : ''}
-        ${oneshotsDirectory ? `<span class="badge badge-accent">单篇目录：${esc(oneshotsDirectory)}</span>` : ''}
-        ${showStandard && !oneShot && !oneshotsDirectory ? '<span class="badge">标准连载</span>' : ''}`;
+      return `${oneShot ? `<span class="badge badge-accent">${esc(_t('全库单篇'))}</span>` : ''}
+        ${oneshotsDirectory ? `<span class="badge badge-accent">${esc(_t('单篇目录：{dir}', { dir: oneshotsDirectory }))}</span>` : ''}
+        ${showStandard && !oneShot && !oneshotsDirectory ? `<span class="badge">${esc(_t('标准连载'))}</span>` : ''}`;
     };
     const oneshotFields = (prefix, lib) => {
       const disabled = lib.unionParentId ? 'disabled' : '';
       return `
         <div class="field"><label class="check-row">
           <input type="checkbox" id="${prefix}-oneshot" ${lib.oneShot ? 'checked' : ''} ${disabled}>
-          <span>One-Shots 单本漫画库模式</span>
+          <span>${esc(_t('One-Shots 单本漫画库模式'))}</span>
         </label></div>
         <div class="field">
           <div class="field-label-row">
-            <label for="${prefix}-oneshots-dir">单篇目录名 (oneshotsDirectory，可选)</label>
-            <button type="button" class="btn btn-sm" id="${prefix}-oneshots-fill" ${disabled}>填入 _oneshots</button>
+            <label for="${prefix}-oneshots-dir">${esc(_t('单篇目录名 (oneshotsDirectory，可选)'))}</label>
+            <button type="button" class="btn btn-sm" id="${prefix}-oneshots-fill" ${disabled}>${esc(_t('填入 _oneshots'))}</button>
           </div>
-          <input type="text" id="${prefix}-oneshots-dir" value="${esc(lib.oneshotsDirectory || '')}" placeholder="留空表示不启用；例如：_oneshots" ${disabled}>
+          <input type="text" id="${prefix}-oneshots-dir" value="${esc(lib.oneshotsDirectory || '')}" placeholder="${esc(_t('留空表示不启用；例如：_oneshots'))}" ${disabled}>
           <div class="field-hint" id="${prefix}-oneshots-dir-hint"></div>
         </div>`;
     };
@@ -191,13 +192,12 @@
       const original = oneshotRule(lib);
       const getRule = () => oneshotRule({ oneShot: checkbox.checked, oneshotsDirectory: directory.value });
       const sync = () => {
-        if (!save.disabled) save.textContent = sameOneshotFields(original, getRule()) ? defaultLabel : '保存并重新分组…';
-        const ruleHint = checkbox.checked
-          ? '全库所有压缩包已作为单篇处理，单篇目录名可留空。'
-          : '该子目录下的漫画文件将独立识别为单篇。';
+        if (!save.disabled) save.textContent = sameOneshotFields(original, getRule()) ? defaultLabel : _t('保存并重新分组…');
         hint.textContent = lib.unionParentId
-          ? '由所属联合库统一管理，请在联合库编辑中修改'
-          : `${ruleHint}修改后将自动在本地重新分组（无需重扫存储源）。`;
+          ? _t('由所属联合库统一管理，请在联合库编辑中修改')
+          : (checkbox.checked
+            ? _t('全库所有压缩包已作为单篇处理，单篇目录名可留空。修改后将自动在本地重新分组（无需重扫存储源）。')
+            : _t('该子目录下的漫画文件将独立识别为单篇。修改后将自动在本地重新分组（无需重扫存储源）。'));
       };
       document.getElementById(`${prefix}-oneshots-fill`).onclick = () => {
         if (directory.disabled) return;
@@ -210,10 +210,12 @@
     };
     const reportLibraryUpdate = (res, label, defaultMessage) => {
       if (res?.regroupNeedsRescan) {
-        toast(`${label}已更新，历史数据需要手动扫描一次以完成重新分组`);
+        toast(_t('{label}已更新，历史数据需要手动扫描一次以完成重新分组', { label }));
       } else if (res?.regrouped) {
         const moved = Number(res.regroupMovedBooks || 0);
-        toast(`${label}已更新并在本地完成重新分组${moved > 0 ? `（移动 ${moved} 册）` : ''}，无需重扫存储源`);
+        toast(moved > 0
+          ? _t('{label}已更新并在本地完成重新分组（移动 {moved} 册），无需重扫存储源', { label, moved })
+          : _t('{label}已更新并在本地完成重新分组，无需重扫存储源', { label }));
       } else {
         toast(defaultMessage);
       }
@@ -271,7 +273,7 @@
     };
 
     let sweeping = false;
-    const submitSweep = async (payload, okPrefix) => {
+    const submitSweep = async (payload, useSavedPrefix = false) => {
       const userId = state.auth?.userId;
       if (!userId || sweeping) return false;
       const headers = { 'X-FK115-User-Id': userId };
@@ -289,15 +291,19 @@
         const failed = Number((res && res.failed) || 0);
         if (started > 0 || queued > 0) {
           const parts = [];
-          if (started > 0) parts.push(`${okPrefix || '已启动'} ${started} 个书库扫库`);
-          if (queued > 0) parts.push(`${queued} 个已在队列或运行中`);
-          if (failed > 0) parts.push(`失败 ${failed} 个`);
-          toast(parts.join('，'), failed > 0 ? 'error' : 'ok');
+          if (started > 0) {
+            parts.push(useSavedPrefix
+              ? _t('已按记住的偏好启动 {count} 个书库扫库', { count: started })
+              : _t('已启动 {count} 个书库扫库', { count: started }));
+          }
+          if (queued > 0) parts.push(_t('{count} 个已在队列或运行中', { count: queued }));
+          if (failed > 0) parts.push(_t('失败 {count} 个', { count: failed }));
+          toast(parts.join(_t('，')), failed > 0 ? 'error' : 'ok');
           if (navigateOnTaskStart) navigate('/admin?tab=jobs&section=pipelines');
           else onMutated({ kind: 'sweep', res });
           return true;
         }
-        toast(`扫库启动失败${failed > 0 ? `（${failed} 个）` : ''}`, 'error');
+        toast(failed > 0 ? _t('扫库启动失败（{failed} 个）', { failed }) : _t('扫库启动失败'), 'error');
         return false;
       } catch (err) {
         if (active() && err.code !== 'USER_CONTEXT_MISMATCH') toast(err.message, 'error');
@@ -317,18 +323,18 @@
       const anyLocal = topTargets.some((l) => libHasLocal(l));
       const anyRemote = topTargets.some((l) => libHasRemote(l));
       openModal({
-        title: isSingle ? `扫库选项 · ${singleLib.name}` : `批量扫库选项（已选 ${targetLibs.length} 个书库）`,
+        title: isSingle ? _t('扫库选项 · {name}', { name: singleLib.name }) : _t('批量扫库选项（已选 {count} 个书库）', { count: targetLibs.length }),
         maxWidth: unionTargets.length > 0 ? '580px' : '520px',
         bodyHTML: `
           <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.6">
-            依次执行：扫描书库 → 纯离线增量刮削 → 按下方勾选补提取未匹配封面。
-            ${subTargets.length > 0 ? `<br>其中 ${subTargets.length} 个联合子库将直接扫描并自动刷新所属联合库。` : ''}
+            ${esc(_t('依次执行：扫描书库 → 纯离线增量刮削 → 按下方勾选补提取未匹配封面。'))}
+            ${subTargets.length > 0 ? `<br>${esc(_t('其中 {count} 个联合子库将直接扫描并自动刷新所属联合库。', { count: subTargets.length }))}` : ''}
           </p>
           ${unionTargets.map((uLib) => {
             const defMembers = defaultSweepMembers(uLib);
             return `
               <div class="field" data-sweep-union-box="${esc(uLib.id)}">
-                <label>${unionTargets.length > 1 ? `联合库「${esc(uLib.name)}」需扫描的物理子库` : '本次扫库需要扫描的物理子库（未勾选时将直接刷新联合库）'}</label>
+                <label>${esc(unionTargets.length > 1 ? _t('联合库「{name}」需扫描的物理子库', { name: uLib.name }) : _t('本次扫库需要扫描的物理子库（未勾选时将直接刷新联合库）'))}</label>
                 <div class="union-layer-list">
                   ${(uLib.unionLayers || []).map((ly, idx) => `
                     <label class="union-layer-item" style="cursor:pointer;justify-content:flex-start">
@@ -350,11 +356,11 @@
           <div class="field" style="margin-bottom:0">
             <label class="check-row">
               <input type="checkbox" id="sweep-remember">
-              <span>记住选择（下次点「扫库」直接按此配置执行，可在书库「${isSingle && singleLib.providerType === 'union' ? '编辑层级' : '编辑'}」中随时修改）</span>
+              <span>${esc(_t('记住选择（下次点「扫库」直接按此配置执行，可在书库「{action}」中随时修改）', { action: isSingle && singleLib.providerType === 'union' ? _t('编辑层级') : _t('编辑') }))}</span>
             </label>
           </div>
         `,
-        footHTML: `<button type="button" class="btn btn-primary" id="sweep-start-btn">开始扫库</button>`,
+        footHTML: `<button type="button" class="btn btn-primary" id="sweep-start-btn">${esc(_t('开始扫库'))}</button>`,
         onMount: (modalBody) => {
           const coverCtl = bindSweepCoverFields('sweep');
           const watchSlot = (modalBody && modalBody.querySelector && modalBody.querySelector('#sweep-watch-slot')) || document.getElementById('sweep-watch-slot');
@@ -391,7 +397,7 @@
               } catch (err) {
                 const partialUpdated = Number((err && err.updatedCount) || 0);
                 if (partialUpdated > 0) onMutated({ kind: 'watch-partial' });
-                toast((err && err.message) || '保存文件实时监控设置失败', 'error');
+                toast((err && err.message) || _t('保存文件实时监控设置失败'), 'error');
                 if (startBtn.isConnected) startBtn.disabled = false;
                 return;
               }
@@ -406,7 +412,7 @@
                 remoteCoverLimit: cov.remoteCoverLimit,
               },
               remember: Boolean(remCb && remCb.checked),
-            }, '已启动');
+            }, false);
             if (ok) {
               closeModal();
             } else {
@@ -423,8 +429,7 @@
       const topTargets = enabledTargets.filter((l) => !l.unionParentId);
       const allRemembered = topTargets.every((l) => Boolean(sweepPrefsMap[l.id] && sweepPrefsMap[l.id].remembered));
       if (allRemembered) {
-        const prefix = topTargets.length > 0 ? '已按记住的偏好启动' : '已启动';
-        await submitSweep({ libraryIds: enabledTargets.map((l) => l.id), useSaved: true }, prefix);
+        await submitSweep({ libraryIds: enabledTargets.map((l) => l.id), useSaved: true }, topTargets.length > 0);
         return;
       }
       openSweepModal(enabledTargets);
@@ -441,41 +446,43 @@
       const isVirtualOnly = isRMProvider(lib.providerType) || (isUnion && (lib.unionLayers || []).length > 0 && (lib.unionLayers || []).every((ly) => isRMProvider(ly.providerType)));
       const allowUnlimitedCover = !isVirtualOnly && (lib.providerType === 'local' || isUnion);
       openModal({
-        title: `定时任务 · ${lib.name}`,
+        title: _t('定时任务 · {name}', { name: lib.name }),
         maxWidth: '520px',
         bodyHTML: `
           <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-muted)">
-            按服务器本机时区（${esc(serverTZ || 'Local')}）触发。${isSub ? '该库为联合库子库：定时扫库成功后自动刷新所属联合库。' : '若未准备可用的离线元数据索引库，将自动跳过元数据刮削；任一扫库失败则中止后续步骤。'}
+            ${esc(isSub
+              ? _t('按服务器本机时区（{tz}）触发。该库为联合库子库：定时扫库成功后自动刷新所属联合库。', { tz: serverTZ || 'Local' })
+              : _t('按服务器本机时区（{tz}）触发。若未准备可用的离线元数据索引库，将自动跳过元数据刮削；任一扫库失败则中止后续步骤。', { tz: serverTZ || 'Local' }))}
           </p>
-          <div class="field"><label class="check-row"><input type="checkbox" id="sch-enabled" ${existing.enabled ? 'checked' : ''}><span>启用定时任务</span></label></div>
+          <div class="field"><label class="check-row"><input type="checkbox" id="sch-enabled" ${existing.enabled ? 'checked' : ''}><span>${esc(_t('启用定时任务'))}</span></label></div>
           <div class="grid-2">
-            <div class="field"><label>执行频率</label><select id="sch-freq">
-              <option value="daily" ${existing.frequency !== 'weekly' ? 'selected' : ''}>每日固定时间</option>
-              <option value="weekly" ${existing.frequency === 'weekly' ? 'selected' : ''}>每周固定时间</option>
+            <div class="field"><label>${esc(_t('执行频率'))}</label><select id="sch-freq">
+              <option value="daily" ${existing.frequency !== 'weekly' ? 'selected' : ''}>${esc(_t('每日固定时间'))}</option>
+              <option value="weekly" ${existing.frequency === 'weekly' ? 'selected' : ''}>${esc(_t('每周固定时间'))}</option>
             </select></div>
-            <div class="field"><label>触发时间（24 小时制）</label><input type="time" id="sch-time" value="${esc(existing.timeOfDay || '03:00')}" required></div>
+            <div class="field"><label>${esc(_t('触发时间（24 小时制）'))}</label><input type="time" id="sch-time" value="${esc(existing.timeOfDay || '03:00')}" required></div>
           </div>
           <div class="field" id="sch-weekday-wrap" style="${existing.frequency === 'weekly' ? '' : 'display:none'}">
-            <label>每周触发星期</label><select id="sch-weekday">
-              ${WEEKDAY_NAMES.map((name, idx) => `<option value="${idx}" ${Number(existing.weekday) === idx ? 'selected' : ''}>${name}</option>`).join('')}
+            <label>${esc(_t('每周触发星期'))}</label><select id="sch-weekday">
+              ${WEEKDAY_NAMES.map((name, idx) => `<option value="${idx}" ${Number(existing.weekday) === idx ? 'selected' : ''}>${esc(_t(name))}</option>`).join('')}
             </select>
           </div>
-          ${isUnion ? `<div class="field"><label>定时触发前需要扫描的子库（可只勾选最上层本地/SMB 库）</label><div class="union-layer-list">
+          ${isUnion ? `<div class="field"><label>${esc(_t('定时触发前需要扫描的子库（可只勾选最上层本地/SMB 库）'))}</label><div class="union-layer-list">
             ${(lib.unionLayers || []).map((ly, idx) => `<label class="union-layer-item" style="cursor:pointer;justify-content:flex-start">
               <input type="checkbox" class="sch-member-cb" value="${esc(ly.memberLibraryId)}" ${(existing.scanMemberLibraryIds || []).includes(ly.memberLibraryId) ? 'checked' : ''}>
               <span><strong>#${idx + 1}</strong> ${esc(ly.memberLibraryName)}</span>
               <span class="badge">${esc(providerLabel(ly.providerType, ly.webdavAccountName || ly.gdriveAccountName || ly.remoteAccountName || ''))}</span>
             </label>`).join('')}
           </div></div>` : ''}
-          ${!isSub ? `<div class="field"><label class="check-row"><input type="checkbox" id="sch-bgm" ${existing.autoBangumi !== false ? 'checked' : ''}><span>扫库成功后自动执行元数据刮削（增量匹配新作品）</span></label></div>
-            ${!isVirtualOnly ? `<div class="field"><label>未匹配元数据且缺封面作品的自动补封面上限（默认 0 = 不自动补封面）</label>
+          ${!isSub ? `<div class="field"><label class="check-row"><input type="checkbox" id="sch-bgm" ${existing.autoBangumi !== false ? 'checked' : ''}><span>${esc(_t('扫库成功后自动执行元数据刮削（增量匹配新作品）'))}</span></label></div>
+            ${!isVirtualOnly ? `<div class="field"><label>${esc(_t('未匹配元数据且缺封面作品的自动补封面上限（默认 0 = 不自动补封面）'))}</label>
               <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
                 <input type="number" id="sch-cover-limit" min="0" max="10000" value="${existing.autoCoverLimit < 0 ? 0 : Number(existing.autoCoverLimit || 0)}" style="max-width:140px" ${existing.autoCoverLimit === -1 ? 'disabled' : ''}>
-                ${allowUnlimitedCover ? `<label class="check-row" style="margin:0"><input type="checkbox" id="sch-cover-unlimited" ${existing.autoCoverLimit === -1 ? 'checked' : ''}><span>不限数量</span></label>` : ''}
+                ${allowUnlimitedCover ? `<label class="check-row" style="margin:0"><input type="checkbox" id="sch-cover-unlimited" ${existing.autoCoverLimit === -1 ? 'checked' : ''}><span>${esc(_t('不限数量'))}</span></label>` : ''}
               </div>
             </div>` : ''}` : ''}
         `,
-        footHTML: `${!isSub ? '<button type="button" class="btn" id="sch-run">手动运行</button>' : ''}<button type="button" class="btn btn-primary" id="sch-save">保存定时配置</button>`,
+        footHTML: `${!isSub ? `<button type="button" class="btn" id="sch-run">${esc(_t('手动运行'))}</button>` : ''}<button type="button" class="btn btn-primary" id="sch-save">${esc(_t('保存定时配置'))}</button>`,
         onMount: (modalBody) => {
           const freqSel = document.getElementById('sch-freq');
           const wdWrap = document.getElementById('sch-weekday-wrap');
@@ -513,12 +520,12 @@
                 if (!isCurrent()) return;
                 schedulesMap[libID] = saved;
                 savedSchedule = snapshot;
-                toast('定时任务配置已保存');
+                toast(_t('定时任务配置已保存'));
               }
               if (run) {
                 await api('/admin/api/pipelines', { method: 'POST', body: { libraryId: libID }, headers });
                 if (!isCurrent()) return;
-                toast('任务已启动');
+                toast(_t('任务已启动'));
                 closeModal();
                 if (navigateOnTaskStart) navigate('/admin?tab=jobs&section=pipelines');
                 else onMutated({ kind: 'schedule-run', libraryId: libID });
@@ -545,11 +552,11 @@
     const coverPolicyFieldHTML = (prefix, currentPolicy, hint) => {
       const val = normalizeCoverPolicy(currentPolicy);
       return `<div class="field">
-        <label for="${prefix}-cover-policy">封面优先级</label>
+        <label for="${prefix}-cover-policy">${esc(_t('封面优先级'))}</label>
         <select id="${prefix}-cover-policy">
-          <option value="" ${val === '' ? 'selected' : ''}>跟随全局默认</option>
-          <option value="metadata_first" ${val === 'metadata_first' ? 'selected' : ''}>元数据封面优先</option>
-          <option value="local_first" ${val === 'local_first' ? 'selected' : ''}>本地封面优先</option>
+          <option value="" ${val === '' ? 'selected' : ''}>${esc(_t('跟随全局默认'))}</option>
+          <option value="metadata_first" ${val === 'metadata_first' ? 'selected' : ''}>${esc(_t('元数据封面优先'))}</option>
+          <option value="local_first" ${val === 'local_first' ? 'selected' : ''}>${esc(_t('本地封面优先'))}</option>
         </select>
         <div class="field-hint">${esc(hint)}</div>
       </div>`;
@@ -595,22 +602,22 @@
         scanMemberLibraryIds: defaultSweepMembers(lib, selected),
       };
       openModal({
-        title: `编辑联合库 · ${lib.name}`,
+        title: _t('编辑联合库 · {name}', { name: lib.name }),
         maxWidth: '540px',
         bodyHTML: `
-          <div class="field"><label>联合库名称</label><input type="text" id="eu-name" value="${esc(lib.name)}"></div>
-          <div class="field"><label class="check-row"><input type="checkbox" id="eu-hidden" ${!lib.enabled ? 'checked' : ''}><span>隐藏此联合库</span></label></div>
-          ${coverPolicyFieldHTML('eu', origCoverPolicy, '联合库按自身策略生效，不穿透子库设置。')}
+          <div class="field"><label>${esc(_t('联合库名称'))}</label><input type="text" id="eu-name" value="${esc(lib.name)}"></div>
+          <div class="field"><label class="check-row"><input type="checkbox" id="eu-hidden" ${!lib.enabled ? 'checked' : ''}><span>${esc(_t('隐藏此联合库'))}</span></label></div>
+          ${coverPolicyFieldHTML('eu', origCoverPolicy, _t('联合库按自身策略生效，不穿透子库设置。'))}
           ${oneshotFields('eu', lib)}
-          ${mixedRules ? '<div class="field"><label class="check-row"><input type="checkbox" id="eu-unify-rule">将以上 One-shot 规则应用到全部成员</label></div>' : ''}
-          <div class="field"><label>成员物理库与层优先级（#1 最高；移出后原物理库自动恢复独立显示）</label><div id="eu-picker" class="union-layer-list"></div></div>
+          ${mixedRules ? `<div class="field"><label class="check-row"><input type="checkbox" id="eu-unify-rule">${esc(_t('将以上 One-shot 规则应用到全部成员'))}</label></div>` : ''}
+          <div class="field"><label>${esc(_t('成员物理库与层优先级（#1 最高；移出后原物理库自动恢复独立显示）'))}</label><div id="eu-picker" class="union-layer-list"></div></div>
           <section class="modal-form-section" id="eu-sweep-pref-section">
-            <h4>手动扫库默认选项</h4>
-            <div class="field"><label class="check-row"><input type="checkbox" id="eu-sweep-remember" ${sweepDraft.remembered ? 'checked' : ''}><span>记住扫库选择（点击「扫库」直接运行，不再弹窗）</span></label></div>
+            <h4>${esc(_t('手动扫库默认选项'))}</h4>
+            <div class="field"><label class="check-row"><input type="checkbox" id="eu-sweep-remember" ${sweepDraft.remembered ? 'checked' : ''}><span>${esc(_t('记住扫库选择（点击「扫库」直接运行，不再弹窗）'))}</span></label></div>
             <div id="eu-sweep-dynamic-wrap"></div>
           </section>
         `,
-        footHTML: `<button type="button" class="btn btn-primary" id="eu-save">保存并重新合并</button>`,
+        footHTML: `<button type="button" class="btn btn-primary" id="eu-save">${esc(_t('保存并重新合并'))}</button>`,
         onMount: () => {
           let sweepCoverCtl = null;
           const syncDraftFromDOM = () => {
@@ -636,7 +643,7 @@
             const layers = libLayerList(lib, selected);
             const validSet = new Set(layers.map((ly) => ly.memberLibraryId));
             sweepDraft.scanMemberLibraryIds = sweepDraft.scanMemberLibraryIds.filter((id) => validSet.has(id));
-            dyn.innerHTML = `${layers.length > 0 ? `<div class="field"><label>手动扫库默认扫描的物理子库</label><div class="union-layer-list">
+            dyn.innerHTML = `${layers.length > 0 ? `<div class="field"><label>${esc(_t('手动扫库默认扫描的物理子库'))}</label><div class="union-layer-list">
               ${layers.map((ly, idx) => `<label class="union-layer-item" style="cursor:pointer;justify-content:flex-start">
                 <input type="checkbox" class="eu-sweep-member-cb" value="${esc(ly.memberLibraryId)}" ${sweepDraft.scanMemberLibraryIds.includes(ly.memberLibraryId) ? 'checked' : ''}>
                 <span><strong>#${idx + 1}</strong> ${esc(ly.memberLibraryName)}</span>
@@ -669,17 +676,17 @@
           paint();
           const initialSweepSnap = JSON.stringify(readUnionSweepPref());
           const saveBtn = document.getElementById('eu-save');
-          const defaultLabel = '保存并重新合并';
+          const defaultLabel = _t('保存并重新合并');
           const getRule = bindOneshotFields('eu', lib, saveBtn, defaultLabel);
           saveBtn.onclick = async () => {
             if (saveBtn.disabled) return;
-            if (selected.length === 0) { toast('联合库至少需要保留一个物理子库', 'error'); return; }
+            if (selected.length === 0) { toast(_t('联合库至少需要保留一个物理子库'), 'error'); return; }
             const nextSweep = readUnionSweepPref();
             const sweepChanged = JSON.stringify(nextSweep) !== initialSweepSnap;
             if (sweepChanged && sweepCoverCtl && !sweepCoverCtl.validate()) return;
             const origText = saveBtn.textContent;
             saveBtn.disabled = true;
-            saveBtn.textContent = origText === defaultLabel ? '保存并合并中…' : '正在重新分组…';
+            saveBtn.textContent = origText === defaultLabel ? _t('保存并合并中…') : _t('正在重新分组…');
             try {
               const rule = getRule();
               const applyRule = !sameOneshotFields(originalRule, rule) || document.getElementById('eu-unify-rule')?.checked;
@@ -702,7 +709,7 @@
               if (sweepChanged) {
                 sweepPrefsMap[libID] = await api(`/admin/api/libraries/${encodeURIComponent(libID)}/sweep-pref`, { method: 'PUT', body: nextSweep });
               }
-              reportLibraryUpdate(res, '联合库', '联合库已更新并完成重新合并');
+              reportLibraryUpdate(res, _t('联合库'), _t('联合库已更新并完成重新合并'));
               closeModal();
               onMutated({ kind: 'edit', libraryId: libID, hiddenLibraryId: nextEnabled ? '' : libID, enabled: nextEnabled });
             } catch (err) {
@@ -721,21 +728,22 @@
       const isRM = l.providerType === 'remote_ma' || l.providerType === 'suwayomi';
       const origCoverPolicy = normalizeCoverPolicy(l.coverPolicy);
       const savedPref = sweepPrefsMap[l.id] || {};
+      const defaultSaveLabel = _t('保存');
       openModal({
-        title: `编辑书库 · ${l.name}`,
+        title: _t('编辑书库 · {name}', { name: l.name }),
         maxWidth: '500px',
         bodyHTML: `
-          <div class="field"><label>书库名称</label><input type="text" id="el-name" value="${esc(l.name)}"></div>
-          <div class="field"><label class="check-row"><input type="checkbox" id="el-hidden" ${!l.enabled ? 'checked' : ''}><span>隐藏此书库（保留全部数据，不参与展示、客户端、扫描与刮削等其余操作）</span></label></div>
+          <div class="field"><label>${esc(_t('书库名称'))}</label><input type="text" id="el-name" value="${esc(l.name)}"></div>
+          <div class="field"><label class="check-row"><input type="checkbox" id="el-hidden" ${!l.enabled ? 'checked' : ''}><span>${esc(_t('隐藏此书库（保留全部数据，不参与展示、客户端、扫描与刮削等其余操作）'))}</span></label></div>
           ${coverPolicyFieldHTML('el', origCoverPolicy, l.unionParentId
-            ? '仅在该子库移出联合库独立展示时生效；所属联合库按自身策略生效，不穿透子库设置。'
-            : '留空跟随系统默认封面优先级；本地优先时未提取第 1 页仍自动用外源封面兜底。')}
+            ? _t('仅在该子库移出联合库独立展示时生效；所属联合库按自身策略生效，不穿透子库设置。')
+            : _t('留空跟随系统默认封面优先级；本地优先时未提取第 1 页仍自动用外源封面兜底。'))}
           ${isRM ? '' : oneshotFields('el', l)}
           ${l.providerType === 'local' && typeof renderLocalWatchFieldHTML === 'function' ? renderLocalWatchFieldHTML('el', Boolean(l.watchEnabled)) : ''}
           ${isRM ? '' : renderLibraryCryptSectionHTML('el', l)}
           ${isTopStandalone ? `<section class="modal-form-section" id="el-sweep-pref-section">
-            <h4>手动扫库默认选项</h4>
-            <div class="field"><label class="check-row"><input type="checkbox" id="el-sweep-remember" ${savedPref.remembered ? 'checked' : ''}><span>记住扫库选择（点击「扫库」直接运行，不再弹窗）</span></label></div>
+            <h4>${esc(_t('手动扫库默认选项'))}</h4>
+            <div class="field"><label class="check-row"><input type="checkbox" id="el-sweep-remember" ${savedPref.remembered ? 'checked' : ''}><span>${esc(_t('记住扫库选择（点击「扫库」直接运行，不再弹窗）'))}</span></label></div>
             ${buildSweepCoverFieldsHTML('el-sweep', {
               hasLocal: libHasLocal(l), hasRemote: libHasRemote(l),
               extractLocal: Boolean(savedPref.extractLocalCover), extractRemote: Boolean(savedPref.extractRemoteCover),
@@ -743,10 +751,10 @@
             })}
           </section>` : ''}
         `,
-        footHTML: `<button type="button" class="btn btn-primary" id="el-save">保存</button>`,
+        footHTML: `<button type="button" class="btn btn-primary" id="el-save">${esc(defaultSaveLabel)}</button>`,
         onMount: () => {
           const save = document.getElementById('el-save');
-          const getRule = isRM ? null : bindOneshotFields('el', l, save, '保存');
+          const getRule = isRM ? null : bindOneshotFields('el', l, save, defaultSaveLabel);
           const elWatchCtl = l.providerType === 'local' && typeof bindLocalWatchField === 'function'
             ? bindLocalWatchField({ prefix: 'el', getPath: () => l.rootPath || '', initialChecked: Boolean(l.watchEnabled), immediate: true, cryptBlocked: Boolean(l.cryptEnabled) })
             : null;
@@ -772,7 +780,7 @@
             if (sweepChanged && sweepCoverCtl && !sweepCoverCtl.validate()) return;
             const origText = save.textContent;
             save.disabled = true;
-            save.textContent = origText === '保存' ? '保存中…' : '正在重新分组…';
+            save.textContent = origText === defaultSaveLabel ? _t('保存中…') : _t('正在重新分组…');
             let closed = false;
             try {
               if (elWatchCtl && typeof elWatchCtl.flush === 'function') {
@@ -803,12 +811,12 @@
               if (sweepChanged) {
                 sweepPrefsMap[l.id] = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}/sweep-pref`, { method: 'PUT', body: nextSweep });
               }
-              reportLibraryUpdate(res, '书库', '书库配置已更新');
+              reportLibraryUpdate(res, _t('书库'), _t('书库配置已更新'));
               closed = true;
               closeModal();
               onMutated({ kind: 'edit', libraryId: l.id, hiddenLibraryId: nextEnabled ? '' : l.id, enabled: nextEnabled });
             } catch (err) {
-              toast((err && err.message) || '保存书库配置失败', 'error');
+              toast((err && err.message) || _t('保存书库配置失败'), 'error');
             } finally {
               if (!closed && save.isConnected !== false) {
                 save.disabled = false;
@@ -830,8 +838,8 @@
         state.libraries = [];
         if (state.taxonomies) state.taxonomies.loaded = false;
         toast(nextEnabled
-          ? `已恢复显示书库「${libName}」`
-          : `已隐藏书库「${libName}」（数据完整保留，相关运行中任务已自动中止）`);
+          ? _t('已恢复显示书库「{name}」', { name: libName })
+          : _t('已隐藏书库「{name}」（数据完整保留，相关运行中任务已自动中止）', { name: libName }));
         onMutated({ kind: 'hide', libraryId: libID, hiddenLibraryId: nextEnabled ? '' : libID, enabled: nextEnabled });
         return true;
       } catch (err) {
@@ -850,7 +858,7 @@
       try {
         await api('/admin/api/scans', { method: 'POST', headers, body: { libraryId: lib.id } });
         if (!active()) return false;
-        toast('扫描任务已启动');
+        toast(_t('扫描任务已启动'));
         if (navigateOnTaskStart) navigate('/admin?tab=jobs&section=scans');
         else onMutated({ kind: 'scan', libraryId: lib.id });
         return true;
@@ -870,7 +878,7 @@
       try {
         await refreshUnion(lib.id, headers);
         if (!active()) return false;
-        toast(`已重建联合书库「${lib.name}」合并视图`);
+        toast(_t('已重建联合书库「{name}」合并视图', { name: lib.name }));
         onMutated({ kind: 'union-refresh', libraryId: lib.id });
         return true;
       } catch (err) {
@@ -886,8 +894,8 @@
       onBusyChange();
       try {
         if (mode === 'force' && !(await confirmModal(
-          `按当前顺延链重新匹配所选 ${libraryIds.length} 个书库的全部作品？大库全量重匹配耗时较长，日常新增请直接点「扫库」或「增量匹配」；手动绑定与锁定字段将保留。`,
-          { title: '全量重匹配', confirmText: '开始全量重匹配' },
+          _t('按当前顺延链重新匹配所选 {count} 个书库的全部作品？大库全量重匹配耗时较长，日常新增请直接点「扫库」或「增量匹配」；手动绑定与锁定字段将保留。', { count: libraryIds.length }),
+          { title: _t('全量重匹配'), confirmText: _t('开始全量重匹配') },
         ))) return false;
         if (!active()) return false;
         await api('/admin/api/metadata/scrape', {
@@ -896,7 +904,7 @@
           body: { libraryIds, ...(libraryId ? { libraryId } : {}), mode, allowOnline },
         });
         if (active()) {
-          toast(`已启动 ${libraryIds.length} 个书库的元数据刮削`);
+          toast(_t('已启动 {count} 个书库的元数据刮削', { count: libraryIds.length }));
           if (navigateOnTaskStart) navigate('/admin?tab=jobs&section=scrapes');
           else onMutated({ kind: 'scrape', libraryIds });
         }
@@ -916,14 +924,14 @@
       const isRemote = hasRemoteCoverSource(lib, providerOverride);
       const local = !isRemote;
       openModal({
-        title: '提取首卷作为系列封面',
+        title: _t('提取首卷作为系列封面'),
         maxWidth: '520px',
-        bodyHTML: `<p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);line-height:1.6">显式读取系列首卷归档第 1 页生成系列缩略图，默认跳过已有数据库封面或缓存的系列（供书架与第 1 卷展示，并同步缓存第 1 卷单卷封面；如需逐卷补提未匹配分卷，请使用「提取归档卷封面」）；不改变元数据绑定或封面显示偏好。</p>
-          <label class="check-row"><input id="cover-unbound" type="checkbox" checked><span>仅提取未匹配元数据且缺有效封面的系列（跳过已有数据库封面或缓存）</span></label>
-          <label class="check-row"><input id="cover-all" type="checkbox" ${local ? 'checked' : ''}><span>全库处理</span></label>
-          <div class="field"><label for="cover-limit">最多处理最近更新的系列数</label>
+        bodyHTML: `<p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);line-height:1.6">${esc(_t('显式读取系列首卷归档第 1 页生成系列缩略图，默认跳过已有数据库封面或缓存的系列（供书架与第 1 卷展示，并同步缓存第 1 卷单卷封面；如需逐卷补提未匹配分卷，请使用「提取归档卷封面」）；不改变元数据绑定或封面显示偏好。'))}</p>
+          <label class="check-row"><input id="cover-unbound" type="checkbox" checked><span>${esc(_t('仅提取未匹配元数据且缺有效封面的系列（跳过已有数据库封面或缓存）'))}</span></label>
+          <label class="check-row"><input id="cover-all" type="checkbox" ${local ? 'checked' : ''}><span>${esc(_t('全库处理'))}</span></label>
+          <div class="field"><label for="cover-limit">${esc(_t('最多处理最近更新的系列数'))}</label>
             <input id="cover-limit" type="number" min="1" max="10000" value="${local ? 50 : 5}" ${local ? 'disabled' : ''}></div>`,
-        footHTML: '<button type="button" class="btn btn-primary" id="cover-start">开始提取</button>',
+        footHTML: `<button type="button" class="btn btn-primary" id="cover-start">${esc(_t('开始提取'))}</button>`,
         onMount: () => {
           const all = document.getElementById('cover-all');
           const limit = document.getElementById('cover-limit');
@@ -938,9 +946,9 @@
               return;
             }
             if (isRemote) {
-              const confirmed = await confirmModal('网盘库批量提取第 1 页需要按需拉取归档分片，可能消耗网盘流量或触发限速，确认继续？', {
-                title: '确认网盘库提取封面',
-                confirmText: '确认继续',
+              const confirmed = await confirmModal(_t('网盘库批量提取第 1 页需要按需拉取归档分片，可能消耗网盘流量或触发限速，确认继续？'), {
+                title: _t('确认网盘库提取封面'),
+                confirmText: _t('确认继续'),
               });
               if (!confirmed || !start.isConnected || start.disabled) return;
             }
@@ -954,7 +962,7 @@
                 all: all.checked,
                 limit: all.checked ? 0 : Number(limit.value),
               } });
-              toast('首卷封面提取任务已启动');
+              toast(_t('首卷封面提取任务已启动'));
               if (navigateOnTaskStart) {
                 navigate('/admin?tab=jobs&section=covers');
               } else {
@@ -984,20 +992,21 @@
   }
 
   async function browse115Drawer(cid, stack) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const drawer = document.getElementById('nl-browser-drawer');
     if (!drawer) return;
     const reqSeq = (drawer._browseSeq = (Number(drawer._browseSeq) || 0) + 1);
     const targetCID = String(cid || '').trim() || '0';
     const trail = Array.isArray(stack) && stack.length > 0
-      ? stack.map((item) => (typeof item === 'string' ? { cid: item || '0', name: item === '0' ? '115 根目录' : item } : item))
-      : [{ cid: targetCID, name: targetCID === '0' ? '115 根目录' : targetCID }];
+      ? stack.map((item) => (typeof item === 'string' ? { cid: item || '0', name: item === '0' ? _t('115 根目录') : item } : item))
+      : [{ cid: targetCID, name: targetCID === '0' ? _t('115 根目录') : targetCID }];
     drawer.style.display = '';
-    drawer.innerHTML = `<div class="folder-browser">正在读取 115 目录…</div>`;
+    drawer.innerHTML = `<div class="folder-browser">${esc(_t('正在读取 115 目录…'))}</div>`;
     try {
       const res = await api(`/admin/api/115/folders?cid=${encodeURIComponent(targetCID)}`);
       if (reqSeq !== drawer._browseSeq || drawer.isConnected === false) return;
       const currentCID = String((res && res.cid) || targetCID).trim() || '0';
-      const currentNode = trail[trail.length - 1] || { cid: currentCID, name: currentCID === '0' ? '115 根目录' : currentCID };
+      const currentNode = trail[trail.length - 1] || { cid: currentCID, name: currentCID === '0' ? _t('115 根目录') : currentCID };
       const breadcrumb = trail.map((n) => n.name || n.cid).join(' / ');
       const folders = (res && Array.isArray(res.folders)) ? res.folders : [];
       drawer.innerHTML = `
@@ -1005,8 +1014,8 @@
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px 8px;padding:4px 8px;border-bottom:1px solid var(--border)">
             <span style="font-size:12px;color:var(--text-muted);word-break:break-all;min-width:0">${esc(breadcrumb)} <code style="font-size:11.5px">(CID: ${esc(currentCID)})</code></span>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              ${trail.length > 1 ? `<button type="button" class="btn btn-sm" id="b115-up">返回上级</button>` : ''}
-              <button type="button" class="btn btn-sm btn-primary" id="b115-pick-cur">选用当前目录</button>
+              ${trail.length > 1 ? `<button type="button" class="btn btn-sm" id="b115-up">${esc(_t('返回上级'))}</button>` : ''}
+              <button type="button" class="btn btn-sm btn-primary" id="b115-pick-cur">${esc(_t('选用当前目录'))}</button>
             </div>
           </div>
           ${folders.map((f) => {
@@ -1015,15 +1024,15 @@
             return `
               <div class="folder-item">
                 <span data-b115-open="${esc(fid)}" data-b115-name="${esc(f.name)}" style="flex:1;cursor:pointer">📁 ${esc(f.name)} <small style="color:var(--text-muted)">(${esc(fid)})</small></span>
-                <button type="button" class="btn btn-sm" data-b115-pick="${esc(fid)}" data-b115-name="${esc(f.name)}">选用</button>
+                <button type="button" class="btn btn-sm" data-b115-pick="${esc(fid)}" data-b115-name="${esc(f.name)}">${esc(_t('选用'))}</button>
               </div>`;
-          }).join('') || `<div style="padding:12px;color:var(--text-muted)">此目录下没有子文件夹</div>`}
+          }).join('') || `<div style="padding:12px;color:var(--text-muted)">${esc(_t('此目录下没有子文件夹'))}</div>`}
         </div>`;
       const up = document.getElementById('b115-up');
       if (up) {
         up.onclick = () => {
           const prevTrail = trail.slice(0, -1);
-          const prev = prevTrail[prevTrail.length - 1] || { cid: '0', name: '115 根目录' };
+          const prev = prevTrail[prevTrail.length - 1] || { cid: '0', name: _t('115 根目录') };
           return browse115Drawer(prev.cid, prevTrail);
         };
       }
@@ -1060,13 +1069,13 @@
       if (reqSeq !== drawer._browseSeq || drawer.isConnected === false) return;
       drawer.innerHTML = `<div class="folder-browser" style="padding:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
         <span style="color:var(--danger)">${esc(err.message)}</span>
-        ${trail.length > 1 ? `<button type="button" class="btn btn-sm" id="b115-err-up">返回上级</button>` : ''}
+        ${trail.length > 1 ? `<button type="button" class="btn btn-sm" id="b115-err-up">${esc(_t('返回上级'))}</button>` : ''}
       </div>`;
       const errUp = document.getElementById('b115-err-up');
       if (errUp) {
         errUp.onclick = () => {
           const prevTrail = trail.slice(0, -1);
-          const prev = prevTrail[prevTrail.length - 1] || { cid: '0', name: '115 根目录' };
+          const prev = prevTrail[prevTrail.length - 1] || { cid: '0', name: _t('115 根目录') };
           return browse115Drawer(prev.cid, prevTrail);
         };
       }
@@ -1074,11 +1083,12 @@
   }
 
   async function browseLocalDrawer(dirPath) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const drawer = document.getElementById('nl-browser-drawer');
     if (!drawer) return;
     const reqSeq = (drawer._browseSeq = (Number(drawer._browseSeq) || 0) + 1);
     drawer.style.display = '';
-    drawer.innerHTML = `<div class="folder-browser">正在读取本地目录…</div>`;
+    drawer.innerHTML = `<div class="folder-browser">${esc(_t('正在读取本地目录…'))}</div>`;
     try {
       const res = await api(`/admin/api/local/folders?path=${encodeURIComponent(dirPath)}`);
       if (reqSeq !== drawer._browseSeq || drawer.isConnected === false) return;
@@ -1088,15 +1098,15 @@
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;padding:4px 8px;border-bottom:1px solid var(--border);gap:6px 8px">
             <code style="font-size:12px;word-break:break-all;min-width:0">${esc(res.current)}</code>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              ${res.parent && res.parent !== res.current ? `<button type="button" class="btn btn-sm" id="bloc-up">上级目录</button>` : ''}
-              <button type="button" class="btn btn-sm btn-primary" id="bloc-pick-cur">选用当前目录</button>
+              ${res.parent && res.parent !== res.current ? `<button type="button" class="btn btn-sm" id="bloc-up">${esc(_t('上级目录'))}</button>` : ''}
+              <button type="button" class="btn btn-sm btn-primary" id="bloc-pick-cur">${esc(_t('选用当前目录'))}</button>
             </div>
           </div>
           ${folders.map((f) => `
             <div class="folder-item">
               <span data-bloc-open="${esc(f.path)}" style="flex:1">📁 ${esc(f.name)}</span>
-              <button type="button" class="btn btn-sm" data-bloc-pick="${esc(f.path)}" data-bloc-name="${esc(f.name)}">选用</button>
-            </div>`).join('') || `<div style="padding:12px;color:var(--text-muted)">无子目录</div>`}
+              <button type="button" class="btn btn-sm" data-bloc-pick="${esc(f.path)}" data-bloc-name="${esc(f.name)}">${esc(_t('选用'))}</button>
+            </div>`).join('') || `<div style="padding:12px;color:var(--text-muted)">${esc(_t('无子目录'))}</div>`}
         </div>`;
       const up = document.getElementById('bloc-up');
       if (up) up.onclick = () => browseLocalDrawer(res.parent);
@@ -1130,11 +1140,12 @@
   }
 
   async function browseWebDAVDrawer(accountID, remotePath) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const drawer = document.getElementById('nl-browser-drawer');
     if (!drawer) return;
     const reqSeq = (drawer._browseSeq = (Number(drawer._browseSeq) || 0) + 1);
     drawer.style.display = '';
-    drawer.innerHTML = `<div class="folder-browser">正在通过 PROPFIND 读取远程目录…</div>`;
+    drawer.innerHTML = `<div class="folder-browser">${esc(_t('正在通过 PROPFIND 读取远程目录…'))}</div>`;
     try {
       const res = await api(`/admin/api/webdav-accounts/${encodeURIComponent(accountID)}/folders?path=${encodeURIComponent(remotePath)}`);
       if (reqSeq !== drawer._browseSeq || drawer.isConnected === false) return;
@@ -1147,15 +1158,15 @@
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;padding:4px 8px;border-bottom:1px solid var(--border);gap:6px 8px">
             <code style="font-size:12px;word-break:break-all;min-width:0">${esc(res.current)}</code>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              ${res.parent && res.parent !== res.current ? `<button type="button" class="btn btn-sm" id="bwd-up">上级目录</button>` : ''}
-              <button type="button" class="btn btn-sm btn-primary" id="bwd-pick-cur">选用当前路径</button>
+              ${res.parent && res.parent !== res.current ? `<button type="button" class="btn btn-sm" id="bwd-up">${esc(_t('上级目录'))}</button>` : ''}
+              <button type="button" class="btn btn-sm btn-primary" id="bwd-pick-cur">${esc(_t('选用当前路径'))}</button>
             </div>
           </div>
           ${folders.map((f) => `
             <div class="folder-item">
               <span data-bwd-open="${esc(f.relPath)}" style="flex:1">📁 ${esc(f.name)}</span>
-              <button type="button" class="btn btn-sm" data-bwd-pick="${esc(f.relPath)}" data-bwd-name="${esc(f.name)}">选用</button>
-            </div>`).join('') || `<div style="padding:12px;color:var(--text-muted)">无子目录</div>`}
+              <button type="button" class="btn btn-sm" data-bwd-pick="${esc(f.relPath)}" data-bwd-name="${esc(f.name)}">${esc(_t('选用'))}</button>
+            </div>`).join('') || `<div style="padding:12px;color:var(--text-muted)">${esc(_t('无子目录'))}</div>`}
         </div>`;
       const up = document.getElementById('bwd-up');
       if (up) up.onclick = () => browseWebDAVDrawer(accountID, res.parent);
@@ -1181,11 +1192,12 @@
   }
 
   async function browseGDriveDrawer(accountID, parentID, crumbs) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const drawer = document.getElementById('nl-browser-drawer');
     if (!drawer) return;
     const reqSeq = (drawer._browseSeq = (Number(drawer._browseSeq) || 0) + 1);
     drawer.style.display = '';
-    drawer.innerHTML = `<div class="folder-browser">正在读取 Google Drive 目录…</div>`;
+    drawer.innerHTML = `<div class="folder-browser">${esc(_t('正在读取 Google Drive 目录…'))}</div>`;
     try {
       const res = await api(`/admin/api/gdrive-accounts/${encodeURIComponent(accountID)}/folders?parentId=${encodeURIComponent(parentID)}`);
       if (reqSeq !== drawer._browseSeq || drawer.isConnected === false) return;
@@ -1196,15 +1208,15 @@
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;padding:4px 8px;border-bottom:1px solid var(--border);gap:6px 8px">
             <code style="font-size:12px;word-break:break-all;min-width:0">${esc(curPath)}</code>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              ${crumbs.length > 1 ? `<button type="button" class="btn btn-sm" id="bgd-up">上级目录</button>` : ''}
-              <button type="button" class="btn btn-sm btn-primary" id="bgd-pick-cur">选用当前目录</button>
+              ${crumbs.length > 1 ? `<button type="button" class="btn btn-sm" id="bgd-up">${esc(_t('上级目录'))}</button>` : ''}
+              <button type="button" class="btn btn-sm btn-primary" id="bgd-pick-cur">${esc(_t('选用当前目录'))}</button>
             </div>
           </div>
           ${folders.map((f) => `
             <div class="folder-item">
               <span data-bgd-open="${esc(f.id)}" data-bgd-name="${esc(f.name)}" style="flex:1">📁 ${esc(f.name)}</span>
-              <button type="button" class="btn btn-sm" data-bgd-pick="${esc(f.id)}" data-bgd-name="${esc(f.name)}">选用</button>
-            </div>`).join('') || `<div style="padding:12px;color:var(--text-muted)">无子目录</div>`}
+              <button type="button" class="btn btn-sm" data-bgd-pick="${esc(f.id)}" data-bgd-name="${esc(f.name)}">${esc(_t('选用'))}</button>
+            </div>`).join('') || `<div style="padding:12px;color:var(--text-muted)">${esc(_t('无子目录'))}</div>`}
         </div>`;
       const up = document.getElementById('bgd-up');
       if (up && crumbs.length > 1) {
@@ -1250,74 +1262,86 @@
   let activeGDriveOAuthMsgCleanup = null;
 
   function openGDriveModal(existing, onSaved) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     if (activeGDriveOAuthMsgCleanup) activeGDriveOAuthMsgCleanup();
     const isEdit = Boolean(existing && existing.id);
     const initialMode = (existing && existing.authMode === 'token_json') ? 'token_json' : 'oauth';
+    const initialUseProxy = !(existing && existing.useProxy === false);
     const callbackHint = `${window.location.origin}/admin/api/gdrive-accounts/oauth/callback`;
     openModal({
-      title: isEdit ? `编辑 Google Drive 账号 · ${existing.name}` : '新增 Google Drive 账号',
+      title: isEdit ? _t('编辑 Google Drive 账号 · {name}', { name: existing.name }) : _t('新增 Google Drive 账号'),
       maxWidth: '580px',
       bodyHTML: `
         <div class="grid-2">
           <div class="field">
-            <label for="gd-name">账号备注名称</label>
-            <input type="text" id="gd-name" placeholder="例如：个人 Google Drive / 共享漫画盘" value="${esc(existing ? existing.name : '')}">
+            <label for="gd-name">${esc(_t('账号备注名称'))}</label>
+            <input type="text" id="gd-name" placeholder="${esc(_t('例如：个人 Google Drive / 共享漫画盘'))}" value="${esc(existing ? existing.name : '')}">
           </div>
           <div class="field">
-            <label for="gd-mode">授权接入模式</label>
+            <label for="gd-mode">${esc(_t('授权接入模式'))}</label>
             <select id="gd-mode">
-              <option value="oauth"${initialMode === 'oauth' ? ' selected' : ''}>模式 A：自建 Google Cloud OAuth 网页授权</option>
-              <option value="token_json"${initialMode === 'token_json' ? ' selected' : ''}>模式 B：直接粘贴 rclone authorize Token JSON</option>
+              <option value="oauth"${initialMode === 'oauth' ? ' selected' : ''}>${esc(_t('模式 A：自建 Google Cloud OAuth 网页授权'))}</option>
+              <option value="token_json"${initialMode === 'token_json' ? ' selected' : ''}>${esc(_t('模式 B：直接粘贴 rclone authorize Token JSON'))}</option>
             </select>
           </div>
         </div>
 
         <div id="gd-oauth-guide" class="field" style="${initialMode === 'oauth' ? '' : 'display:none'}">
           <div class="field-hint">
-            仅申请最小只读权限 <code>drive.readonly</code>。请在 Google Cloud Console OAuth 客户端的「已获授权的重定向 URI」添加：
+            ${_t('仅申请最小只读权限 {scope}。请在 Google Cloud Console OAuth 客户端的「已获授权的重定向 URI」添加：', { scope: '<code>drive.readonly</code>' })}
             <br><code>${esc(callbackHint)}</code>
           </div>
         </div>
 
         <div class="grid-2">
           <div class="field">
-            <label for="gd-client-id">Client ID${initialMode === 'token_json' ? '（可选，填后支持自动续期）' : ''}</label>
+            <label for="gd-client-id">${esc(initialMode === 'token_json' ? _t('Client ID（可选，填后支持自动续期）') : 'Client ID')}</label>
             <input type="text" id="gd-client-id" placeholder="xxx.apps.googleusercontent.com" value="${esc(existing ? (existing.clientId || '') : '')}">
           </div>
           <div class="field">
-            <label for="gd-client-secret">Client Secret${isEdit && existing.hasClientSecret ? '（已保存，留空保持不变）' : ''}</label>
-            <input type="password" id="gd-client-secret" placeholder="${isEdit && existing.hasClientSecret ? '留空不修改' : 'Google OAuth Client Secret'}">
+            <label for="gd-client-secret">${esc(isEdit && existing.hasClientSecret ? _t('Client Secret（已保存，留空保持不变）') : 'Client Secret')}</label>
+            <input type="password" id="gd-client-secret" placeholder="${esc(isEdit && existing.hasClientSecret ? _t('留空不修改') : 'Google OAuth Client Secret')}">
           </div>
         </div>
 
         <div id="gd-token-box" class="field" style="${initialMode === 'token_json' ? '' : 'display:none'}">
-          <label for="gd-token-json">rclone Token JSON${isEdit && existing.hasToken ? '（已保存，留空保持不变）' : ''}</label>
-          <textarea id="gd-token-json" rows="4" placeholder='直接粘贴 rclone authorize "drive" 输出的 {"access_token":...,"refresh_token":...,"expiry":...}'></textarea>
-          <div class="field-hint">凭据仅落库于 SQLite 单一 TokenStore，API 响应与诊断日志绝不回显明文 Token。</div>
+          <label for="gd-token-json">${esc(isEdit && existing.hasToken ? _t('rclone Token JSON（已保存，留空保持不变）') : 'rclone Token JSON')}</label>
+          <textarea id="gd-token-json" rows="4" placeholder='${esc(_t('直接粘贴 rclone authorize "drive" 输出的 {"access_token":...,"refresh_token":...,"expiry":...}'))}'></textarea>
+          <div class="field-hint">${esc(_t('凭据仅落库于 SQLite 单一 TokenStore，API 响应与诊断日志绝不回显明文 Token。'))}</div>
         </div>
 
         <div class="grid-2">
           <div class="field">
-            <label for="gd-team-drive">共享云盘 ID (Shared Drive / Team Drive，可选)</label>
-            <input type="text" id="gd-team-drive" placeholder="留空表示“我的云端硬盘”" value="${esc(existing ? (existing.teamDriveId || '') : '')}">
+            <label for="gd-team-drive">${esc(_t('共享云盘 ID (Shared Drive / Team Drive，可选)'))}</label>
+            <input type="text" id="gd-team-drive" placeholder="${esc(_t('留空表示“我的云端硬盘”'))}" value="${esc(existing ? (existing.teamDriveId || '') : '')}">
           </div>
           <div class="field">
-            <label for="gd-rate">双通道限速上限 (req/s，默认 8)</label>
+            <label for="gd-rate">${esc(_t('双通道限速上限 (req/s，默认 8)'))}</label>
             <input type="number" step="0.5" min="0.5" max="100" id="gd-rate" value="${existing && existing.ratePerSecond ? existing.ratePerSecond : 8}">
-            <div class="field-hint">前台翻页读取自动优先插队，后台扫库/封面自动让位。</div>
+            <div class="field-hint">${esc(_t('前台翻页读取自动优先插队，后台扫库/封面自动让位。'))}</div>
           </div>
+        </div>
+
+        <div class="field">
+          <label class="check-row">
+            <input type="checkbox" id="gd-use-proxy"${initialUseProxy ? ' checked' : ''}>
+            <span>${esc(_t('使用「元数据刮削」页面配置的出站代理'))}</span>
+          </label>
+          <div class="field-hint">${esc(_t('默认开启；若元数据刮削页未配置代理则自动直连。海外服务器或透明网关环境可取消勾选以直连。'))}</div>
+          <div class="field-hint" id="gd-proxy-status-hint" style="display:none;margin-top:4px"></div>
         </div>
       `,
       footHTML: `
-        <button type="button" class="btn" id="gd-modal-oauth" style="${initialMode === 'oauth' ? '' : 'display:none'}">打开 Google 网页授权</button>
-        <button type="button" class="btn" id="gd-modal-test">测试连接</button>
-        <button type="button" class="btn btn-primary" id="gd-modal-save">保存</button>
+        <button type="button" class="btn" id="gd-modal-oauth" style="${initialMode === 'oauth' ? '' : 'display:none'}">${esc(_t('打开 Google 网页授权'))}</button>
+        <button type="button" class="btn" id="gd-modal-test">${esc(_t('测试连接'))}</button>
+        <button type="button" class="btn btn-primary" id="gd-modal-save">${esc(_t('保存'))}</button>
       `,
       onMount: (modalBody) => {
         const modeSel = document.getElementById('gd-mode');
         const oauthGuide = document.getElementById('gd-oauth-guide');
         const tokenBox = document.getElementById('gd-token-box');
         const oauthBtn = document.getElementById('gd-modal-oauth');
+        const proxyStatusHint = document.getElementById('gd-proxy-status-hint');
         const clientIdLabel = (modalBody && typeof modalBody.querySelector === 'function'
           && modalBody.querySelector('label[for="gd-client-id"]'))
           || (typeof document.querySelector === 'function' ? document.querySelector('label[for="gd-client-id"]') : null);
@@ -1326,19 +1350,37 @@
           if (oauthGuide) oauthGuide.style.display = isOAuth ? '' : 'none';
           if (tokenBox) tokenBox.style.display = isOAuth ? 'none' : '';
           if (oauthBtn) oauthBtn.style.display = isOAuth ? '' : 'none';
-          if (clientIdLabel) clientIdLabel.textContent = isOAuth ? 'Client ID' : 'Client ID（可选，填后支持自动续期）';
+          if (clientIdLabel) clientIdLabel.textContent = isOAuth ? 'Client ID' : _t('Client ID（可选，填后支持自动续期）');
         };
         modeSel.onchange = syncMode;
 
-        const readPayload = () => ({
-          name: document.getElementById('gd-name').value.trim(),
-          authMode: modeSel.value,
-          clientId: document.getElementById('gd-client-id').value.trim(),
-          clientSecret: document.getElementById('gd-client-secret').value.trim(),
-          tokenJson: document.getElementById('gd-token-json').value.trim(),
-          teamDriveId: document.getElementById('gd-team-drive').value.trim(),
-          ratePerSecond: parseFloat(document.getElementById('gd-rate').value) || 8,
-        });
+        if (proxyStatusHint && typeof api === 'function') {
+          try {
+            Promise.resolve(api('/admin/api/bangumi/status')).then((st) => {
+              if (!proxyStatusHint || proxyStatusHint.isConnected === false || (modalBody && modalBody.isConnected === false)) return;
+              if (!st || typeof st.proxyUrl !== 'string') return;
+              const trimmed = st.proxyUrl.trim();
+              proxyStatusHint.style.display = '';
+              proxyStatusHint.textContent = trimmed
+                ? _t('当前刮削代理：已配置（{proxy}）', { proxy: trimmed })
+                : _t('当前刮削代理：未配置（自动直连）');
+            }).catch(() => {});
+          } catch (_) {}
+        }
+
+        const readPayload = () => {
+          const useProxyEl = document.getElementById('gd-use-proxy');
+          return {
+            name: document.getElementById('gd-name').value.trim(),
+            authMode: modeSel.value,
+            clientId: document.getElementById('gd-client-id').value.trim(),
+            clientSecret: document.getElementById('gd-client-secret').value.trim(),
+            tokenJson: document.getElementById('gd-token-json').value.trim(),
+            teamDriveId: document.getElementById('gd-team-drive').value.trim(),
+            ratePerSecond: parseFloat(document.getElementById('gd-rate').value) || 8,
+            useProxy: Boolean(useProxyEl ? useProxyEl.checked : initialUseProxy),
+          };
+        };
 
         const onOAuthMessage = (ev) => {
           if (!modalBody || modalBody.isConnected === false) {
@@ -1350,11 +1392,11 @@
           if (!data || data.type !== 'mangaalpha-gdrive-oauth') return;
           if (activeGDriveOAuthMsgCleanup) activeGDriveOAuthMsgCleanup();
           if (data.ok) {
-            toast(data.message || 'Google Drive 授权成功');
+            toast(data.message || _t('Google Drive 授权成功'));
             closeModal();
             if (onSaved) onSaved();
           } else {
-            toast(data.message || 'Google Drive 授权失败', 'error');
+            toast(data.message || _t('Google Drive 授权失败'), 'error');
           }
         };
         const modalSig = typeof getModalSignal === 'function' ? getModalSignal() : undefined;
@@ -1377,6 +1419,7 @@
                   clientSecret: p.clientSecret,
                   teamDriveId: p.teamDriveId,
                   ratePerSecond: p.ratePerSecond,
+                  useProxy: p.useProxy,
                 },
               });
               if (res && res.authorizeUrl) {
@@ -1396,9 +1439,10 @@
               tokenJson: p.tokenJson,
               teamDriveId: p.teamDriveId,
               ratePerSecond: p.ratePerSecond,
+              useProxy: p.useProxy,
             };
             const res = await api('/admin/api/gdrive-accounts/test', { method: 'POST', body });
-            toast(res && res.email ? `Google Drive 连接正常（${res.email}）` : 'Google Drive 连接测试通过');
+            toast(res && res.email ? _t('Google Drive 连接正常（{email}）', { email: res.email }) : _t('Google Drive 连接测试通过'));
           } catch (err) { toast(err.message, 'error'); }
         };
 
@@ -1411,7 +1455,7 @@
               await api('/admin/api/gdrive-accounts', { method: 'POST', body: payload });
             }
             if (activeGDriveOAuthMsgCleanup) activeGDriveOAuthMsgCleanup();
-            toast('Google Drive 账号已保存');
+            toast(_t('Google Drive 账号已保存'));
             closeModal();
             if (onSaved) onSaved();
           } catch (err) { toast(err.message, 'error'); }
@@ -1421,6 +1465,7 @@
   }
 
   function renderLibraryCryptSectionHTML(prefix, existingLib = null) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const enabled = Boolean(existingLib && existingLib.cryptEnabled);
     const hasPw = Boolean(existingLib && existingLib.hasCryptPassword);
     const hasPw2 = Boolean(existingLib && existingLib.hasCryptPassword2);
@@ -1431,61 +1476,61 @@
     return `
       <details id="${prefix}-crypt-details" style="margin-top:12px;border:1px solid var(--border);border-radius:var(--radius-sm,8px);padding:8px 10px">
         <summary style="cursor:pointer;font-weight:600;font-size:13px">
-          透明解密（Rclone / OpenList Crypt，可选）${enabled ? ' <span class="badge badge-accent">已启用</span>' : ''}
+          ${esc(_t('透明解密（Rclone / OpenList Crypt，可选）'))}${enabled ? ` <span class="badge badge-accent">${esc(_t('已启用'))}</span>` : ''}
         </summary>
         <div style="margin-top:10px">
           <div class="field">
             <label class="check-row">
               <input type="checkbox" id="${prefix}-crypt-enabled"${enabled ? ' checked' : ''}>
-              <span>启用 Rclone / OpenList Crypt 透明只读解密（磁盘缓存仅存密文块，零明文落盘）</span>
+              <span>${esc(_t('启用 Rclone / OpenList Crypt 透明只读解密（磁盘缓存仅存密文块，零明文落盘）'))}</span>
             </label>
           </div>
           <div id="${prefix}-crypt-fields" style="${enabled ? '' : 'display:none'}">
             <div class="grid-2">
               <div class="field">
-                <label for="${prefix}-crypt-pw">主密码 (password)${hasPw ? '（已保存，留空不变）' : ''}</label>
-                <input type="password" id="${prefix}-crypt-pw" placeholder="${hasPw ? '留空保持已存密码' : '输入明文、rclone obscure 或 ___Obfuscated___ 串'}">
+                <label for="${prefix}-crypt-pw">${esc(hasPw ? _t('主密码 (password)（已保存，留空不变）') : _t('主密码 (password)'))}</label>
+                <input type="password" id="${prefix}-crypt-pw" placeholder="${esc(hasPw ? _t('留空保持已存密码') : _t('输入明文、rclone obscure 或 ___Obfuscated___ 串'))}">
               </div>
               <div class="field">
-                <label for="${prefix}-crypt-pw2">盐密码 (password2，可选)${hasPw2 ? '（已保存，留空不变）' : ''}</label>
-                <input type="password" id="${prefix}-crypt-pw2" placeholder="${hasPw2 ? '留空保持已存盐值' : '可选，与 rclone crypt 配置一致'}">
-                ${hasPw2 ? `<label class="check-row" style="margin-top:4px"><input type="checkbox" id="${prefix}-crypt-clear-pw2"><span>清空盐密码</span></label>` : ''}
+                <label for="${prefix}-crypt-pw2">${esc(hasPw2 ? _t('盐密码 (password2，可选)（已保存，留空不变）') : _t('盐密码 (password2，可选)'))}</label>
+                <input type="password" id="${prefix}-crypt-pw2" placeholder="${esc(hasPw2 ? _t('留空保持已存盐值') : _t('可选，与 rclone crypt 配置一致'))}">
+                ${hasPw2 ? `<label class="check-row" style="margin-top:4px"><input type="checkbox" id="${prefix}-crypt-clear-pw2"><span>${esc(_t('清空盐密码'))}</span></label>` : ''}
               </div>
             </div>
             <div class="field">
               <label class="check-row">
                 <input type="checkbox" id="${prefix}-crypt-obscured">
-                <span>上方输入的是已混淆密码（<code>rclone obscure</code> 密文；OpenList 导出的 <code>___Obfuscated___</code> 前缀会自动识别）</span>
+                <span>${_t('上方输入的是已混淆密码（{cmd} 密文；OpenList 导出的 {prefix} 前缀会自动识别）', { cmd: '<code>rclone obscure</code>', prefix: '<code>___Obfuscated___</code>' })}</span>
               </label>
             </div>
             <div class="grid-2">
               <div class="field">
-                <label for="${prefix}-crypt-fn-enc">文件名加密模式 (filename_encryption)</label>
+                <label for="${prefix}-crypt-fn-enc">${esc(_t('文件名加密模式 (filename_encryption)'))}</label>
                 <select id="${prefix}-crypt-fn-enc">
-                  <option value="standard"${fnEnc === 'standard' ? ' selected' : ''}>standard（标准加密，默认）</option>
-                  <option value="obfuscate"${fnEnc === 'obfuscate' ? ' selected' : ''}>obfuscate（简单混淆）</option>
-                  <option value="off"${fnEnc === 'off' ? ' selected' : ''}>off（仅加密内容，不加密文件名）</option>
+                  <option value="standard"${fnEnc === 'standard' ? ' selected' : ''}>${esc(_t('standard（标准加密，默认）'))}</option>
+                  <option value="obfuscate"${fnEnc === 'obfuscate' ? ' selected' : ''}>${esc(_t('obfuscate（简单混淆）'))}</option>
+                  <option value="off"${fnEnc === 'off' ? ' selected' : ''}>${esc(_t('off（仅加密内容，不加密文件名）'))}</option>
                 </select>
               </div>
               <div class="field">
-                <label for="${prefix}-crypt-fn-encoding">文件名编码 (filename_encoding)</label>
+                <label for="${prefix}-crypt-fn-encoding">${esc(_t('文件名编码 (filename_encoding)'))}</label>
                 <select id="${prefix}-crypt-fn-encoding">
-                  <option value="base32"${fnEncoding === 'base32' ? ' selected' : ''}>base32（原版 Rclone 默认）</option>
-                  <option value="base64"${fnEncoding === 'base64' ? ' selected' : ''}>base64（OpenList Crypt 默认）</option>
+                  <option value="base32"${fnEncoding === 'base32' ? ' selected' : ''}>${esc(_t('base32（原版 Rclone 默认）'))}</option>
+                  <option value="base64"${fnEncoding === 'base64' ? ' selected' : ''}>${esc(_t('base64（OpenList Crypt 默认）'))}</option>
                   <option value="base32768"${fnEncoding === 'base32768' ? ' selected' : ''}>base32768</option>
                 </select>
-                <div class="field-hint">注意：OpenList Crypt 默认使用 <code>base64</code>，原版 Rclone 默认使用 <code>base32</code>，选错将无法解密目录与文件名。</div>
+                <div class="field-hint">${_t('注意：OpenList Crypt 默认使用 {b64}，原版 Rclone 默认使用 {b32}，选错将无法解密目录与文件名。', { b64: '<code>base64</code>', b32: '<code>base32</code>' })}</div>
               </div>
             </div>
             <div class="grid-2">
               <div class="field">
                 <label class="check-row">
                   <input type="checkbox" id="${prefix}-crypt-dir-enc"${dirEnc ? ' checked' : ''}>
-                  <span>加密目录名 (directory_name_encryption)</span>
+                  <span>${esc(_t('加密目录名 (directory_name_encryption)'))}</span>
                 </label>
               </div>
               <div class="field" id="${prefix}-crypt-suffix-wrap" style="${fnEnc === 'off' ? '' : 'display:none'}">
-                <label for="${prefix}-crypt-suffix">密文后缀 (suffix)</label>
+                <label for="${prefix}-crypt-suffix">${esc(_t('密文后缀 (suffix)'))}</label>
                 <input type="text" id="${prefix}-crypt-suffix" value="${esc(suffix)}" placeholder=".bin">
               </div>
             </div>
@@ -1537,45 +1582,46 @@
   }
 
   function openWebDAVModal(existing, onSaved) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const isEdit = Boolean(existing && existing.id);
     openModal({
-      title: isEdit ? `编辑 WebDAV 账号 · ${existing.name}` : '新增 WebDAV 账号',
+      title: isEdit ? _t('编辑 WebDAV 账号 · {name}', { name: existing.name }) : _t('新增 WebDAV 账号'),
       maxWidth: '540px',
       bodyHTML: `
         <div class="field">
-          <label>账号备注名称</label>
-          <input type="text" id="wd-name" placeholder="例如：CloudDrive2 / OpenList / 群晖 NAS" value="${esc(existing ? existing.name : '')}">
+          <label>${esc(_t('账号备注名称'))}</label>
+          <input type="text" id="wd-name" placeholder="${esc(_t('例如：CloudDrive2 / OpenList / 群晖 NAS'))}" value="${esc(existing ? existing.name : '')}">
         </div>
         <div class="field">
-          <label>WebDAV 根地址 (Base URL)</label>
-          <input type="url" id="wd-url" placeholder="http://127.0.0.1:19798/dav 或 https://nas.example.com:5006/dav" value="${esc(existing ? existing.baseUrl : '')}">
-          <div class="field-hint">CloudDrive2 桌面/NAS 默认 <code>http://&lt;IP&gt;:19798/dav</code>；若 CloudDrive2 App 与 MangaAlpha 在同一台手机上，可用 <code>http://127.0.0.1:29798/dav</code>。OpenList 默认通常为 <code>http://&lt;IP&gt;:5244/dav</code>。</div>
+          <label>${esc(_t('WebDAV 根地址 (Base URL)'))}</label>
+          <input type="url" id="wd-url" placeholder="${esc(_t('http://127.0.0.1:19798/dav 或 https://nas.example.com:5006/dav'))}" value="${esc(existing ? existing.baseUrl : '')}">
+          <div class="field-hint">${_t('CloudDrive2 桌面/NAS 默认 {cd2}；若 CloudDrive2 App 与 MangaAlpha 在同一台手机上，可用 {cd2Mobile}。OpenList 默认通常为 {openlist}。', { cd2: '<code>http://&lt;IP&gt;:19798/dav</code>', cd2Mobile: '<code>http://127.0.0.1:29798/dav</code>', openlist: '<code>http://&lt;IP&gt;:5244/dav</code>' })}</div>
         </div>
         <div class="grid-2">
           <div class="field">
-            <label>用户名</label>
+            <label>${esc(_t('用户名'))}</label>
             <input type="text" id="wd-user" value="${esc(existing ? existing.username : '')}">
           </div>
           <div class="field">
-            <label>密码${isEdit ? '（留空保持不变）' : ''}</label>
-            <input type="password" id="wd-pass" placeholder="${isEdit ? '留空不修改' : '登录密码'}">
+            <label>${esc(isEdit ? _t('密码（留空保持不变）') : _t('密码'))}</label>
+            <input type="password" id="wd-pass" placeholder="${esc(isEdit ? _t('留空不修改') : _t('登录密码'))}">
           </div>
         </div>
         <div class="field">
-          <label>请求限速（每秒最大请求数，同时限制目录扫描与 Range 读取，默认 8）</label>
+          <label>${esc(_t('请求限速（每秒最大请求数，同时限制目录扫描与 Range 读取，默认 8）'))}</label>
           <input type="number" step="0.5" min="0.5" max="100" id="wd-rate" value="${existing && existing.ratePerSecond ? existing.ratePerSecond : 8}">
-          <div class="field-hint">若后端通过 CloudDrive2 / OpenList 挂载 115 等网盘，建议设为 <code>2 ~ 4</code> 以避免触发上游风控。</div>
+          <div class="field-hint">${_t('若后端通过 CloudDrive2 / OpenList 挂载 115 等网盘，建议设为 {range} 以避免触发上游风控。', { range: '<code>2 ~ 4</code>' })}</div>
         </div>
         <div class="field">
           <label class="check-row">
             <input type="checkbox" id="wd-insecure" ${existing && existing.insecureTls ? 'checked' : ''}>
-            <span>允许局域网自签名 HTTPS 证书（跳过 TLS 校验）</span>
+            <span>${esc(_t('允许局域网自签名 HTTPS 证书（跳过 TLS 校验）'))}</span>
           </label>
         </div>
       `,
       footHTML: `
-        <button type="button" class="btn" id="wd-modal-test">测试连接</button>
-        <button type="button" class="btn btn-primary" id="wd-modal-save">保存</button>
+        <button type="button" class="btn" id="wd-modal-test">${esc(_t('测试连接'))}</button>
+        <button type="button" class="btn btn-primary" id="wd-modal-save">${esc(_t('保存'))}</button>
       `,
       onMount: () => {
         const readConnection = () => ({
@@ -1590,7 +1636,7 @@
             const payload = readConnection();
             if (isEdit) payload.id = existing.id;
             await api('/admin/api/webdav-accounts/test', { method: 'POST', body: payload });
-            toast('WebDAV 连接验证成功！');
+            toast(_t('WebDAV 连接验证成功！'));
           } catch (err) { toast(err.message, 'error'); }
         };
         document.getElementById('wd-modal-save').onclick = async () => {
@@ -1601,7 +1647,7 @@
             } else {
               await api('/admin/api/webdav-accounts', { method: 'POST', body: payload });
             }
-            toast('WebDAV 账号已保存');
+            toast(_t('WebDAV 账号已保存'));
             closeModal();
             if (onSaved) onSaved();
           } catch (err) { toast(err.message, 'error'); }

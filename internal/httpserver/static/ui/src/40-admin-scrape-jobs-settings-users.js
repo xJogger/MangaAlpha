@@ -27,57 +27,64 @@
   }
 
   function extSourceKindMeta(kind) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     switch (kind) {
-      case 'offline_sqlite': return { label: '离线图库', cls: 'badge-accent' };
-      case 'tag_dictionary': return { label: '标签词典', cls: 'badge-success' };
-      case 'mapping_pack': return { label: '映射包', cls: 'badge-warn' };
-      case 'bangumi_archive': return { label: 'Bangumi 源', cls: 'badge-bgm' };
-      default: return { label: kind || '扩展源', cls: '' };
+      case 'offline_sqlite': return { label: _t('离线图库'), cls: 'badge-accent' };
+      case 'tag_dictionary': return { label: _t('标签词典'), cls: 'badge-success' };
+      case 'mapping_pack': return { label: _t('映射包'), cls: 'badge-warn' };
+      case 'bangumi_archive': return { label: _t('Bangumi 源'), cls: 'badge-bgm' };
+      default: return { label: kind || _t('扩展源'), cls: '' };
     }
   }
 
   const EXT_LOCAL_WAL_HINT = '若挂载 Komga database.sqlite，请先停止 Komga 或执行 WAL Checkpoint，勿遗漏 -wal';
 
   function extSchemaFormatMeta(src) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const raw = String((src && (src.schemaFormat || src.schemaType)) || '').trim();
     const key = raw.toLowerCase();
     switch (key) {
       case 'komga_sqlite_v1':
         return { label: 'Komga DB', cls: 'badge-accent', raw };
       case 'mangaalpha_meta_v2':
-        return { label: '开放规范 v2', cls: 'badge-accent', raw };
+        return { label: _t('开放规范 v2'), cls: 'badge-accent', raw };
       case 'mangaalpha_meta_v1':
-        return { label: '开放规范 v1', cls: '', raw };
+        return { label: _t('开放规范 v1'), cls: '', raw };
       case 'gallery_v1':
-        return { label: '图库 v1', cls: '', raw };
+        return { label: _t('图库 v1'), cls: '', raw };
       case 'tag_translation_text_v1':
-        return { label: '词典 v1', cls: '', raw };
+        return { label: _t('词典 v1'), cls: '', raw };
       case 'mangaalpha_mapping_v1':
-        return { label: '映射 v1', cls: '', raw };
+        return { label: _t('映射 v1'), cls: '', raw };
       default:
         return { label: raw, cls: '', raw };
     }
   }
 
   function extWalWarningHTML(src) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     if (!src || !src.walWarning) return '';
-    const bytesText = Number(src.walWarningBytes || 0) > 0 ? `（${fmtBytes(src.walWarningBytes)}）` : '';
-    const msg = src.walWarningMessage || '检测到同目录存在未 Checkpoint 的 -wal 日志，可能缺少最新增量数据；请先停止 Komga 或执行 Checkpoint 后再同步';
-    return `<div class="extmeta-wal-warning" role="alert"><strong>⚠ 未 Checkpoint 的 -wal 日志告警${bytesText}：</strong><span>${esc(msg)}</span></div>`;
+    const hasBytes = Number(src.walWarningBytes || 0) > 0;
+    const msg = src.walWarningMessage || _t('检测到同目录存在未 Checkpoint 的 -wal 日志，可能缺少最新增量数据；请先停止 Komga 或执行 Checkpoint 后再同步');
+    const titleText = hasBytes
+      ? _t('⚠ 未 Checkpoint 的 -wal 日志告警（{bytes}）：', { bytes: fmtBytes(src.walWarningBytes) })
+      : _t('⚠ 未 Checkpoint 的 -wal 日志告警：');
+    return `<div class="extmeta-wal-warning" role="alert"><strong>${esc(titleText)}</strong><span>${esc(msg)}</span></div>`;
   }
 
   function extUploadPaneHTML(prefix) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     return `
       <div class="extmeta-upload-notice">
-        <strong>大文件与反向代理提示：</strong>超过 20 MiB 的文件将自动按 20 MiB 分片流式上传（兼容 Cloudflare 及常见反向代理 <code>client_max_body_size</code> 限制，单分片支持失败自动重试）；若服务端与离线库位于同一主机，也可切换至「本机路径 / 远程 URL」直接挂载 (<code>localPath</code>)。
+        <strong>${esc(_t('大文件与反向代理提示：'))}</strong>${_t('超过 20 MiB 的文件将自动按 20 MiB 分片流式上传（兼容 Cloudflare 及常见反向代理 {directive} 限制，单分片支持失败自动重试）；若服务端与离线库位于同一主机，也可切换至「本机路径 / 远程 URL」直接挂载 ({field})。', { directive: '<code>client_max_body_size</code>', field: '<code>localPath</code>' })}
       </div>
       <div class="field" style="margin-bottom:0">
-        <label for="${esc(prefix)}-upload-file">选择离线包或数据库文件（支持 <code>.sqlite</code> / <code>.sqlite3</code> / <code>.db</code> / <code>.zip</code> / <code>.gz</code> / <code>.zst</code>）</label>
+        <label for="${esc(prefix)}-upload-file">${_t('选择离线包或数据库文件（支持 {exts}）', { exts: '<code>.sqlite</code> / <code>.sqlite3</code> / <code>.db</code> / <code>.zip</code> / <code>.gz</code> / <code>.zst</code>' })}</label>
         <input type="file" id="${esc(prefix)}-upload-file" accept=".sqlite,.sqlite3,.db,.zip,.gz,.gzip,.zst,.zstd">
-        <div class="extmeta-file-meta" id="${esc(prefix)}-upload-file-meta">支持流式直传与自动格式探测（<code>komga_sqlite_v1</code> / 开放规范 v1 &amp; v2 / <code>gallery_v1</code>）。</div>
+        <div class="extmeta-file-meta" id="${esc(prefix)}-upload-file-meta">${_t('支持流式直传与自动格式探测（{komga} / {openSpec} / {gallery}）。', { komga: '<code>komga_sqlite_v1</code>', openSpec: esc(_t('开放规范 v1 & v2')), gallery: '<code>gallery_v1</code>' })}</div>
       </div>
       <div class="extmeta-upload-progress" id="${esc(prefix)}-upload-progress-wrap" style="display:none">
-        <div style="font-size:12px;color:var(--accent);margin-bottom:5px" id="${esc(prefix)}-upload-status">正在准备上传…</div>
+        <div style="font-size:12px;color:var(--accent);margin-bottom:5px" id="${esc(prefix)}-upload-status">${esc(_t('正在准备上传…'))}</div>
         <div class="progress-track"><span id="${esc(prefix)}-upload-bar" style="width:0%"></span></div>
       </div>
     `;
@@ -110,6 +117,7 @@
   }
 
   function bindExtUploadPane({ prefix, uploadBtnId, getOrderedFields, onSuccess }) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const fileInput = document.getElementById(`${prefix}-upload-file`);
     const fileMeta = document.getElementById(`${prefix}-upload-file-meta`);
     const progWrap = document.getElementById(`${prefix}-upload-progress-wrap`);
@@ -121,8 +129,8 @@
       fileInput.onchange = () => {
         const file = fileInput.files && fileInput.files[0];
         fileMeta.textContent = file
-          ? `已选择：${file.name}（${fmtBytes(file.size || 0)}）`
-          : '支持流式直传与自动格式探测（komga_sqlite_v1 / 开放规范 v1 & v2 / gallery_v1）。';
+          ? _t('已选择：{name}（{bytes}）', { name: file.name, bytes: fmtBytes(file.size || 0) })
+          : _t('支持流式直传与自动格式探测（komga_sqlite_v1 / 开放规范 v1 & v2 / gallery_v1）。');
       };
     }
 
@@ -131,7 +139,7 @@
         if (uploadBtn.disabled) return;
         const file = fileInput && fileInput.files && fileInput.files[0];
         if (!file) {
-          toast('请先选择要上传的 SQLite 或离线压缩包文件', 'error');
+          toast(_t('请先选择要上传的 SQLite 或离线压缩包文件'), 'error');
           return;
         }
         const orderedFields = typeof getOrderedFields === 'function' ? getOrderedFields(file) : [];
@@ -140,7 +148,7 @@
         uploadBtn.disabled = true;
         if (progWrap) progWrap.style.display = '';
         if (progBar) progBar.style.width = '0%';
-        if (progStatus) progStatus.textContent = `准备上传 ${file.name}…`;
+        if (progStatus) progStatus.textContent = _t('准备上传 {name}…', { name: file.name });
 
         try {
           let res;
@@ -154,14 +162,14 @@
                 if (!uploadBtn.isConnected) return;
                 if (progBar) progBar.style.width = `${pct}%`;
                 if (progStatus) {
-                  const partSuffix = totalParts > 1 ? ` · 分片 ${partIndex + 1}/${totalParts}` : '';
-                  progStatus.textContent = `正在分片上传：${pct}%（${fmtBytes(loaded)} / ${fmtBytes(total)}${partSuffix}）`;
+                  const partSuffix = totalParts > 1 ? _t(' · 分片 {cur}/{total}', { cur: partIndex + 1, total: totalParts }) : '';
+                  progStatus.textContent = _t('正在分片上传：{pct}%（{loaded} / {total}{part}）', { pct, loaded: fmtBytes(loaded), total: fmtBytes(total), part: partSuffix });
                 }
               },
               onCompleting: () => {
                 if (!uploadBtn.isConnected) return;
                 if (progBar) progBar.style.width = '100%';
-                if (progStatus) progStatus.textContent = '已上传 100%，服务端正在合并校验并建立索引…';
+                if (progStatus) progStatus.textContent = _t('已上传 100%，服务端正在合并校验并建立索引…');
               },
             });
           } else {
@@ -178,11 +186,11 @@
                 if (progBar) progBar.style.width = `${computable ? pct : 35}%`;
                 if (progStatus) {
                   if (computable && loaded >= total) {
-                    progStatus.textContent = `已上传 100%（${fmtBytes(total)}），服务端正在探测格式并建立索引…`;
+                    progStatus.textContent = _t('已上传 100%（{total}），服务端正在探测格式并建立索引…', { total: fmtBytes(total) });
                   } else if (computable) {
-                    progStatus.textContent = `正在上传：${pct}%（${fmtBytes(loaded)} / ${fmtBytes(total)}）`;
+                    progStatus.textContent = _t('正在上传：{pct}%（{loaded} / {total}）', { pct, loaded: fmtBytes(loaded), total: fmtBytes(total) });
                   } else {
-                    progStatus.textContent = `正在上传：${fmtBytes(loaded)}…`;
+                    progStatus.textContent = _t('正在上传：{loaded}…', { loaded: fmtBytes(loaded) });
                   }
                 }
               },
@@ -190,13 +198,13 @@
           }
           if (!uploadBtn.isConnected) return;
           const sf = extSchemaFormatMeta(res);
-          toast(`离线数据源已上传并导入${sf.label ? ` (${sf.label})` : ''}`);
+          toast(sf.label ? _t('离线数据源已上传并导入 ({format})', { format: sf.label }) : _t('离线数据源已上传并导入'));
           closeModal();
           if (onSuccess) onSuccess(res);
         } catch (err) {
           if (err && err.name === 'AbortError') return;
           if (uploadBtn.isConnected) uploadBtn.disabled = false;
-          if (progStatus) progStatus.textContent = `上传失败：${err.message}`;
+          if (progStatus) progStatus.textContent = _t('上传失败：{msg}', { msg: err.message });
           toast(err.message, 'error');
         }
       };
@@ -204,10 +212,11 @@
   }
 
   function extTagDisplayModeLabel(mode) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     switch ((mode || 'zh').toLowerCase()) {
-      case 'bilingual': return '中英双语';
-      case 'raw': return '原始标签';
-      default: return '仅中文';
+      case 'bilingual': return _t('中英双语');
+      case 'raw': return _t('原始标签');
+      default: return _t('仅中文');
     }
   }
 
@@ -218,28 +227,31 @@
   };
 
   function extGalleryTitleField(prefix, value) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     return `<div class="field" id="${prefix}-title-mode-field">
-      <label for="${prefix}-title-mode">标题展示策略</label>
+      <label for="${prefix}-title-mode">${esc(_t('标题展示策略'))}</label>
       <select id="${prefix}-title-mode">
         ${Object.entries(EXT_GALLERY_TITLE_MODES).map(([mode, [, label]]) =>
-          `<option value="${mode}" ${(value || 'zh_clean') === mode ? 'selected' : ''}>${esc(label)}</option>`).join('')}
+          `<option value="${mode}" ${(value || 'zh_clean') === mode ? 'selected' : ''}>${esc(_t(label))}</option>`).join('')}
       </select>
     </div>`;
   }
 
   function extGalleryDictionaryStatus(dict, syncing) {
-    if (syncing) return '词典更新中';
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    if (syncing) return _t('词典更新中');
     if (dict?.ready) {
-      return `${dict.enabled ? '词典已就绪' : '词典已停用'} · 上次更新 ${fmtTime(dict.lastUpdatedAt)}`;
+      return _t('{state} · 上次更新 {time}', { state: dict.enabled ? _t('词典已就绪') : _t('词典已停用'), time: fmtTime(dict.lastUpdatedAt) });
     }
-    return dict?.lastError ? '词典未就绪（可重试下载或本地上传）' : '词典待下载（也可本地上传）';
+    return dict?.lastError ? _t('词典未就绪（可重试下载或本地上传）') : _t('词典待下载（也可本地上传）');
   }
 
   function extAutoUpdateLabel(mode) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     switch ((mode || 'manual').toLowerCase()) {
-      case 'weekly': return '每周自动';
-      case 'monthly': return '每月自动';
-      default: return '手动更新';
+      case 'weekly': return _t('每周自动');
+      case 'monthly': return _t('每月自动');
+      default: return _t('手动更新');
     }
   }
 
@@ -282,25 +294,27 @@
   }
 
   function extOnlineApiDetailsHTML({ detailsId, inputId, value = '', open = false, includeToggle = false, enabled = false, marginBottom = '0' }) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     return `
         <details id="${esc(detailsId)}" style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;background:var(--bg-input);margin-bottom:${esc(marginBottom)}"${open ? ' open' : ''}>
-          <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-secondary)">高级选项（可选：自定义在线 API）</summary>
-          <div class="field-hint" style="margin-top:8px;margin-bottom:10px">高级可选：仅用于接入自建或第三方兼容 GET ?q= 协议的查询服务；日常离线图库刮削与封面加载无需填写。</div>
+          <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-secondary)">${esc(_t('高级选项（可选：自定义在线 API）'))}</summary>
+          <div class="field-hint" style="margin-top:8px;margin-bottom:10px">${esc(_t('高级可选：仅用于接入自建或第三方兼容 GET ?q= 协议的查询服务；日常离线图库刮削与封面加载无需填写。'))}</div>
           <div class="field" style="${includeToggle ? '' : 'margin-bottom:0'}">
-            <label for="${esc(inputId)}">在线 API 补全地址（可选${includeToggle ? '，受防封限速与熔断器保护' : ''}）</label>
+            <label for="${esc(inputId)}">${esc(includeToggle ? _t('在线 API 补全地址（可选，受防封限速与熔断器保护）') : _t('在线 API 补全地址（可选）'))}</label>
             <input type="url" id="${esc(inputId)}" value="${esc(value)}" placeholder="https://api.example.invalid/...">
           </div>
           ${includeToggle ? `
           <div class="field" style="margin-bottom:0">
             <label class="check-row">
               <input type="checkbox" id="ems-online-enabled" ${enabled ? 'checked' : ''}>
-              <span>允许在显式开启在线补全时使用该源的在线 API</span>
+              <span>${esc(_t('允许在显式开启在线补全时使用该源的在线 API'))}</span>
             </label>
           </div>` : ''}
         </details>`;
   }
 
   function openExtMetaSourceModal(src, tagDictSources, onSaved) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const dicts = (tagDictSources || []).slice();
     if (src.tagDictSourceId && !dicts.some((d) => d.id === src.tagDictSourceId)) {
       dicts.push({ id: src.tagDictSourceId, name: src.tagDictSourceId });
@@ -314,98 +328,98 @@
     const isRepoSource = Boolean(src.repoId);
     const hasOnlineConfig = Boolean((src.onlineApiUrl && String(src.onlineApiUrl).trim()) || src.onlineEnabled);
     openModal({
-      title: `配置数据源 · ${src.name}`,
+      title: _t('配置数据源 · {name}', { name: src.name }),
       maxWidth: '580px',
       bodyHTML: `
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px">
           <span class="badge ${kindInfo.cls}">${esc(kindInfo.label)}</span>
           ${schemaInfo.label ? `<span class="badge ${schemaInfo.cls}" title="${esc(schemaInfo.raw)}">${esc(schemaInfo.label)}</span>` : ''}
-          <span class="badge">${src.ready ? '已就绪' : '尚未就绪'}</span>
+          <span class="badge">${esc(src.ready ? _t('已就绪') : _t('尚未就绪'))}</span>
         </div>
         ${extWalWarningHTML(src)}
         ${isOfflineSQLite ? `
         <div class="segmented extmeta-modal-tabs" role="tablist">
-          <button type="button" data-ems-tab="path" class="active">本机路径 / 远程 URL</button>
-          <button type="button" data-ems-tab="upload">Web 流式上传更新</button>
+          <button type="button" data-ems-tab="path" class="active">${esc(_t('本机路径 / 远程 URL'))}</button>
+          <button type="button" data-ems-tab="upload">${esc(_t('Web 流式上传更新'))}</button>
         </div>` : ''}
         <div class="field">
           <label class="check-row">
             <input type="checkbox" id="ems-enabled" ${src.enabled ? 'checked' : ''}>
-            <span>启用此数据源</span>
+            <span>${esc(_t('启用此数据源'))}</span>
           </label>
         </div>
         <div id="ems-pane-path">
           <div class="field">
-            <label for="ems-download-url">离线包下载地址 (Download URL)</label>
+            <label for="ems-download-url">${esc(_t('离线包下载地址 (Download URL)'))}</label>
             <input type="url" id="ems-download-url" value="${esc(src.downloadUrl || '')}" placeholder="https://... (.sqlite / .zst / .gz / .zip / .ndjson.gz)">
           </div>
           <div class="field">
-            <label for="ems-local-path">服务器本地文件路径（可选，留空由同步下载管理）</label>
+            <label for="ems-local-path">${esc(_t('服务器本地文件路径（可选，留空由同步下载管理）'))}</label>
             <input type="text" id="ems-local-path" value="${esc(src.localPath || '')}" placeholder="/data/metadata/custom.sqlite">
-            <div class="field-hint extmeta-local-wal-hint">${EXT_LOCAL_WAL_HINT}</div>
+            <div class="field-hint extmeta-local-wal-hint">${esc(_t(EXT_LOCAL_WAL_HINT))}</div>
           </div>
         </div>
         ${isOfflineSQLite ? `
         <div id="ems-pane-upload" style="display:none;margin-bottom:14px">
-          ${isRepoSource ? '<p class="field-hint">此源由仓库订阅管理。覆盖上传保留名称、说明、下载地址、启用状态、关联标签词典、标签展示模式及自动更新频率。可在「本机路径 / 远程 URL」标签保存可编辑的设置。</p>' : ''}
+          ${isRepoSource ? `<p class="field-hint">${esc(_t('此源由仓库订阅管理。覆盖上传保留名称、说明、下载地址、启用状态、关联标签词典、标签展示模式及自动更新频率。可在「本机路径 / 远程 URL」标签保存可编辑的设置。'))}</p>` : ''}
           ${extUploadPaneHTML('ems')}
         </div>` : ''}
         <div class="grid-2">
           ${isGallery ? extGalleryTitleField('ems', src.titleMode) : `<div class="field">
-            <label for="ems-tag-dict">关联标签词典</label>
+            <label for="ems-tag-dict">${esc(_t('关联标签词典'))}</label>
             <select id="ems-tag-dict">
-              <option value="">不使用翻译词典</option>
-              ${dicts.map((d) => `<option value="${esc(d.id)}" ${src.tagDictSourceId === d.id ? 'selected' : ''}>${esc(d.name)}${d.ready === false ? ' (未就绪)' : ''}</option>`).join('')}
+              <option value="">${esc(_t('不使用翻译词典'))}</option>
+              ${dicts.map((d) => `<option value="${esc(d.id)}" ${src.tagDictSourceId === d.id ? 'selected' : ''}>${esc(d.name)}${d.ready === false ? esc(_t(' (未就绪)')) : ''}</option>`).join('')}
             </select>
           </div>`}
           <div class="field">
-            <label for="ems-tag-mode">标签翻译模式</label>
+            <label for="ems-tag-mode">${esc(_t('标签翻译模式'))}</label>
             <select id="ems-tag-mode">
-              <option value="zh" ${(src.tagDisplayMode || 'zh') === 'zh' ? 'selected' : ''}>中文标签（默认）</option>
-              <option value="bilingual" ${src.tagDisplayMode === 'bilingual' ? 'selected' : ''}>中英双语标签</option>
-              <option value="raw" ${src.tagDisplayMode === 'raw' ? 'selected' : ''}>英文原始标签（不翻译）</option>
+              <option value="zh" ${(src.tagDisplayMode || 'zh') === 'zh' ? 'selected' : ''}>${esc(_t('中文标签（默认）'))}</option>
+              <option value="bilingual" ${src.tagDisplayMode === 'bilingual' ? 'selected' : ''}>${esc(_t('中英双语标签'))}</option>
+              <option value="raw" ${src.tagDisplayMode === 'raw' ? 'selected' : ''}>${esc(_t('英文原始标签（不翻译）'))}</option>
             </select>
           </div>
         </div>
         ${isGallery ? `
         <div class="field">
-          <label for="ems-dict-file">附属中文标签词典</label>
+          <label for="ems-dict-file">${esc(_t('附属中文标签词典'))}</label>
           <div class="field-hint" id="ems-dict-status" data-gallery-source="${esc(src.id)}" aria-live="polite">${esc(extGalleryDictionaryStatus(dict))}</div>
           <input id="ems-dict-file" type="file" accept=".json,.json.gz">
           <div class="inline-action-bar">
-            <button type="button" class="btn btn-sm" id="ems-dict-sync">单独更新词典（1.3 MB）</button>
-            <button type="button" class="btn btn-sm" id="ems-dict-upload">上传本地词典文件</button>
+            <button type="button" class="btn btn-sm" id="ems-dict-sync">${esc(_t('单独更新词典（1.3 MB）'))}</button>
+            <button type="button" class="btn btn-sm" id="ems-dict-upload">${esc(_t('上传本地词典文件'))}</button>
           </div>
         </div>
         <div class="field">
           <div class="inline-action-bar">
-            <button type="button" class="btn btn-sm" id="ems-refresh-titles" ${src.ready ? '' : 'disabled'}>按当前策略刷新已匹配标题</button>
-            <button type="button" class="btn btn-sm" id="ems-refresh-authors" ${src.ready ? '' : 'disabled'}>用标签词典刷新历史画师/社团译名（跳过 Bangumi 与手动锁定）</button>
+            <button type="button" class="btn btn-sm" id="ems-refresh-titles" ${src.ready ? '' : 'disabled'}>${esc(_t('按当前策略刷新已匹配标题'))}</button>
+            <button type="button" class="btn btn-sm" id="ems-refresh-authors" ${src.ready ? '' : 'disabled'}>${esc(_t('用标签词典刷新历史画师/社团译名（跳过 Bangumi 与手动锁定）'))}</button>
           </div>
-          <div class="field-hint" id="ems-refresh-authors-status" aria-live="polite">仅原地更新本外部源已匹配作品的画师/社团为日文原名，自动跳过 Bangumi 已匹配、更高优先级源与手动锁定作品。</div>
+          <div class="field-hint" id="ems-refresh-authors-status" aria-live="polite">${esc(_t('仅原地更新本外部源已匹配作品的画师/社团为日文原名，自动跳过 Bangumi 已匹配、更高优先级源与手动锁定作品。'))}</div>
         </div>` : (isGallerySchema ? `
         <div class="field">
           <div class="inline-action-bar">
-            <button type="button" class="btn btn-sm" id="ems-refresh-authors" ${src.ready ? '' : 'disabled'}>用标签词典刷新历史画师/社团译名（跳过 Bangumi 与手动锁定）</button>
+            <button type="button" class="btn btn-sm" id="ems-refresh-authors" ${src.ready ? '' : 'disabled'}>${esc(_t('用标签词典刷新历史画师/社团译名（跳过 Bangumi 与手动锁定）'))}</button>
           </div>
-          <div class="field-hint" id="ems-refresh-authors-status" aria-live="polite">仅原地更新本外部源已匹配作品的画师/社团为日文原名，自动跳过 Bangumi 已匹配、更高优先级源与手动锁定作品。</div>
+          <div class="field-hint" id="ems-refresh-authors-status" aria-live="polite">${esc(_t('仅原地更新本外部源已匹配作品的画师/社团为日文原名，自动跳过 Bangumi 已匹配、更高优先级源与手动锁定作品。'))}</div>
         </div>` : '')}
         <div class="field">
-          <label for="ems-auto-update">自动检查更新频率</label>
+          <label for="ems-auto-update">${esc(_t('自动检查更新频率'))}</label>
           <select id="ems-auto-update">
-            <option value="manual" ${(src.autoUpdate || 'manual') === 'manual' ? 'selected' : ''}>手动更新 (manual)</option>
-            <option value="weekly" ${src.autoUpdate === 'weekly' ? 'selected' : ''}>每周自动更新 (weekly)</option>
-            <option value="monthly" ${src.autoUpdate === 'monthly' ? 'selected' : ''}>每月自动更新 (monthly)</option>
+            <option value="manual" ${(src.autoUpdate || 'manual') === 'manual' ? 'selected' : ''}>${esc(_t('手动更新 (manual)'))}</option>
+            <option value="weekly" ${src.autoUpdate === 'weekly' ? 'selected' : ''}>${esc(_t('每周自动更新 (weekly)'))}</option>
+            <option value="monthly" ${src.autoUpdate === 'monthly' ? 'selected' : ''}>${esc(_t('每月自动更新 (monthly)'))}</option>
           </select>
         </div>
         ${isOfflineSQLite ? `
         <div class="field" id="ems-import-covers-wrap">
           <label class="check-row">
             <input type="checkbox" id="ems-import-covers" ${src.importCovers || src.importCoversAuto ? 'checked' : ''}>
-            <span>匹配时同时导入内嵌封面到本地</span>
+            <span>${esc(_t('匹配时同时导入内嵌封面到本地'))}</span>
           </label>
-          <div class="field-hint">开启后将命中作品的内嵌封面复制到本地缓存，后续删除或替换源库不影响已导入封面。</div>
-          ${src.importCoversAuto ? '<div class="field-hint">自动探测时，Komga 数据库默认导入封面。</div>' : ''}
+          <div class="field-hint">${esc(_t('开启后将命中作品的内嵌封面复制到本地缓存，后续删除或替换源库不影响已导入封面。'))}</div>
+          ${src.importCoversAuto ? `<div class="field-hint">${esc(_t('自动探测时，Komga 数据库默认导入封面。'))}</div>` : ''}
         </div>` : ''}
         <div id="ems-online-wrap">
           ${extOnlineApiDetailsHTML({
@@ -419,8 +433,8 @@
         </div>
       `,
       footHTML: `
-        <button type="button" class="btn btn-primary" id="ems-save-btn">保存配置</button>
-        ${isOfflineSQLite ? `<button type="button" class="btn btn-primary" id="ems-upload-btn" style="display:none">开始流式上传更新</button>` : ''}
+        <button type="button" class="btn btn-primary" id="ems-save-btn">${esc(_t('保存配置'))}</button>
+        ${isOfflineSQLite ? `<button type="button" class="btn btn-primary" id="ems-upload-btn" style="display:none">${esc(_t('开始流式上传更新'))}</button>` : ''}
       `,
       onMount: () => {
         const importCovers = document.getElementById('ems-import-covers');
@@ -447,27 +461,27 @@
           };
           run('ems-dict-sync', async () => {
             if (await startOfflineDownload(`${base}/tag-dict/sync`, { force: false })) {
-              dictStatus.textContent = '词典更新中';
-              toast('已开始更新标签词典');
+              dictStatus.textContent = _t('词典更新中');
+              toast(_t('已开始更新标签词典'));
               if (onSaved) onSaved();
             }
           });
           run('ems-dict-upload', async () => {
             const file = document.getElementById('ems-dict-file').files[0];
             if (!file) {
-              toast('请选择 .json 或 .json.gz 词典文件', 'error');
+              toast(_t('请选择 .json 或 .json.gz 词典文件'), 'error');
               return;
             }
             const form = new FormData();
             form.append('file', file);
             const upload = await api(`${base}/tag-dict/upload`, { method: 'POST', body: form });
             dictStatus.textContent = extGalleryDictionaryStatus(upload);
-            toast('词典已上传并生效');
+            toast(_t('词典已上传并生效'));
             if (onSaved) onSaved();
           });
           run('ems-refresh-titles', async () => {
             const result = await api(`${base}/refresh-titles`, { method: 'POST' });
-            toast(`已更新 ${Number(result.updated || 0).toLocaleString()} 个系列的标题字段`);
+            toast(_t('已更新 {count} 个系列的标题字段', { count: Number(result.updated || 0).toLocaleString() }));
             if (onSaved) onSaved();
           });
         }
@@ -481,7 +495,7 @@
               authorsRefreshing = true;
               const prevLabel = refreshAuthorsBtn.textContent;
               refreshAuthorsBtn.disabled = true;
-              refreshAuthorsBtn.textContent = '正在刷新画师/社团译名...';
+              refreshAuthorsBtn.textContent = _t('正在刷新画师/社团译名...');
               try {
                 const res = await api(`/admin/api/metadata/sources/${encodeURIComponent(src.id)}/refresh-authors`, {
                   method: 'POST',
@@ -492,7 +506,13 @@
                 const skippedBangumi = Number(res && res.skippedBangumi || 0);
                 const skippedHigher = Number(res && res.skippedHigherMatch || 0);
                 const skippedLocked = Number(res && res.skippedLockedOrManual || 0);
-                const summary = `已扫描 ${scanned.toLocaleString()} 部：更新 ${updated.toLocaleString()} 部，跳过 Bangumi ${skippedBangumi.toLocaleString()} 部 / 更高优先级源 ${skippedHigher.toLocaleString()} 部 / 手动锁定 ${skippedLocked.toLocaleString()} 部`;
+                const summary = _t('已扫描 {scanned} 部：更新 {updated} 部，跳过 Bangumi {skippedBangumi} 部 / 更高优先级源 {skippedHigher} 部 / 手动锁定 {skippedLocked} 部', {
+                  scanned: scanned.toLocaleString(),
+                  updated: updated.toLocaleString(),
+                  skippedBangumi: skippedBangumi.toLocaleString(),
+                  skippedHigher: skippedHigher.toLocaleString(),
+                  skippedLocked: skippedLocked.toLocaleString(),
+                });
                 if (refreshAuthorsStatus && refreshAuthorsStatus.isConnected) {
                   refreshAuthorsStatus.textContent = summary;
                 }
@@ -567,7 +587,7 @@
                 ...(!importCoversAuto && { importCovers: Boolean(importCovers?.checked) }),
               },
             });
-            toast('数据源配置已更新');
+            toast(_t('数据源配置已更新'));
             closeModal();
             if (onSaved) onSaved();
           } catch (err) {
@@ -590,7 +610,8 @@
   }
 
   function extRenderPhysLibChecks(pfx, pLibs, d) {
-    return `<div class="extmeta-export-checks"><label class="check-row"><input type="checkbox" id="extmeta-${pfx}-all-libs" ${d.allLibs ? 'checked' : ''}><span><strong>全部物理书库</strong></span></label>${pLibs.map((l) => `<label class="check-row"><input type="checkbox" data-extmeta-${pfx}-lib="${esc(l.id)}" value="${esc(l.id)}" ${!d.allLibs && d.libraryIds.includes(l.id) ? 'checked' : ''}><span>${esc(l.name)}${l.enabled === false ? ' <span class="badge badge-warn">已隐藏</span>' : ''}</span></label>`).join('')}</div>`;
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    return `<div class="extmeta-export-checks"><label class="check-row"><input type="checkbox" id="extmeta-${pfx}-all-libs" ${d.allLibs ? 'checked' : ''}><span><strong>${esc(_t('全部物理书库'))}</strong></span></label>${pLibs.map((l) => `<label class="check-row"><input type="checkbox" data-extmeta-${pfx}-lib="${esc(l.id)}" value="${esc(l.id)}" ${!d.allLibs && d.libraryIds.includes(l.id) ? 'checked' : ''}><span>${esc(l.name)}${l.enabled === false ? ` <span class="badge badge-warn">${esc(_t('已隐藏'))}</span>` : ''}</span></label>`).join('')}</div>`;
   }
 
   function extBindPhysLibChecks(body, pfx, key, extraFn) {
@@ -608,20 +629,22 @@
   }
 
   async function extPostBlobDownload(url, payload, fallback, okMsg, setBusy) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     if (setBusy) setBusy(true);
     try {
       const uid = (typeof currentUserId === 'function' ? currentUserId() : '') || (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
       const headers = { 'Content-Type': 'application/json', 'X-FK115-UI': '1', ...(uid ? { 'X-FK115-User-Id': uid } : {}) };
       const resp = await fetch(url, { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify(payload) });
-      if (!resp.ok) { let msg = `导出失败 (${resp.status})`; try { const j = await resp.json(); if (j && j.message) msg = j.message; } catch (_) {} throw new Error(msg); }
+      if (!resp.ok) { let msg = _t('导出失败 ({status})', { status: resp.status }); try { const j = await resp.json(); if (j && j.message) msg = j.message; } catch (_) {} throw new Error(msg); }
       const cd = resp.headers && typeof resp.headers.get === 'function' ? (resp.headers.get('Content-Disposition') || '') : '';
       const m = cd.match(/filename="([^"]+)"/i);
-      if (!extTriggerBlobDownload(m ? m[1] : fallback, await resp.blob())) throw new Error('当前环境不支持浏览器 Blob 下载');
+      if (!extTriggerBlobDownload(m ? m[1] : fallback, await resp.blob())) throw new Error(_t('当前环境不支持浏览器 Blob 下载'));
       toast(okMsg);
-    } catch (err) { toast((err && err.message) || '导出失败', 'error'); } finally { if (setBusy) setBusy(false); }
+    } catch (err) { toast((err && err.message) || _t('导出失败'), 'error'); } finally { if (setBusy) setBusy(false); }
   }
 
   function renderLibrarySourceExportCardHTML(libs) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const pLibs = (Array.isArray(libs) ? libs : []).filter((l) => Boolean(l && (typeof isPhysicalArchiveProvider === 'function' ? isPhysicalArchiveProvider(l.providerType) : (l.providerType !== 'union' && l.providerType !== 'remote_ma' && l.providerType !== 'suwayomi'))));
     const prevCover = document.getElementById('extmeta-libexp-cover-mode');
     const prevProg = document.getElementById('extmeta-libexp-progress');
@@ -637,84 +660,85 @@
     };
     const dis = pLibs.length === 0 ? 'disabled' : '';
     return `<div class="card" id="extmeta-lib-export-card">
-      <div class="section-head" style="margin-bottom:8px"><h3>书库刮削成果导出 / 转为离线源</h3><span class="badge">mangaalpha_meta_v2 · 零拆包</span></div>
-      <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px">将物理书库的刮削结果与磁盘已缓存封面打包为独立 <code>.sqlite</code> 离线源（自动排除虚拟联合库与空白未刮削作品，全程零拆包、零外网请求；对外分享不勾选阅读进度时零隐私信息）。</p>
-      <div class="field"><label>导出物理书库范围</label>${extRenderPhysLibChecks('libexp', pLibs, libD)}</div>
+      <div class="section-head" style="margin-bottom:8px"><h3>${esc(_t('书库刮削成果导出 / 转为离线源'))}</h3><span class="badge">${esc(_t('mangaalpha_meta_v2 · 零拆包'))}</span></div>
+      <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px">${_t('将物理书库的刮削结果与磁盘已缓存封面打包为独立 {ext} 离线源（自动排除虚拟联合库与空白未刮削作品，全程零拆包、零外网请求；对外分享不勾选阅读进度时零隐私信息）。', { ext: '<code>.sqlite</code>' })}</p>
+      <div class="field"><label>${esc(_t('导出物理书库范围'))}</label>${extRenderPhysLibChecks('libexp', pLibs, libD)}</div>
       <div class="grid-2" style="gap:10px;margin-bottom:10px">
-        <div class="field" style="margin:0"><label for="extmeta-libexp-cover-mode">封面打包策略（仅读磁盘缓存）</label>
+        <div class="field" style="margin:0"><label for="extmeta-libexp-cover-mode">${esc(_t('封面打包策略（仅读磁盘缓存）'))}</label>
           <select id="extmeta-libexp-cover-mode">
-            <option value="all_covers" ${draft.coverMode === 'all_covers' ? 'selected' : ''}>全部已缓存封面（系列+单卷）</option>
-            <option value="series_only" ${draft.coverMode === 'series_only' ? 'selected' : ''}>仅系列封面</option>
-            <option value="none" ${draft.coverMode === 'none' ? 'selected' : ''}>不含封面</option>
+            <option value="all_covers" ${draft.coverMode === 'all_covers' ? 'selected' : ''}>${esc(_t('全部已缓存封面（系列+单卷）'))}</option>
+            <option value="series_only" ${draft.coverMode === 'series_only' ? 'selected' : ''}>${esc(_t('仅系列封面'))}</option>
+            <option value="none" ${draft.coverMode === 'none' ? 'selected' : ''}>${esc(_t('不含封面'))}</option>
           </select>
         </div>
-        <div class="field" style="margin:0"><label for="extmeta-libexp-name">离线源名称（可选）</label><input type="text" id="extmeta-libexp-name" value="${esc(draft.sourceName)}" placeholder="留空自动按日期命名"></div>
+        <div class="field" style="margin:0"><label for="extmeta-libexp-name">${esc(_t('离线源名称（可选）'))}</label><input type="text" id="extmeta-libexp-name" value="${esc(draft.sourceName)}" placeholder="${esc(_t('留空自动按日期命名'))}"></div>
       </div>
-      <div class="field" style="margin-bottom:6px"><label class="check-row"><input type="checkbox" id="extmeta-libexp-progress" ${draft.includeReadingProgress ? 'checked' : ''}><span>包含阅读进度记忆（自用迁移勾选；对外分享请保持不勾选）</span></label></div>
-      <div class="field" style="margin-bottom:12px"><label class="check-row"><input type="checkbox" id="extmeta-libexp-pin" ${draft.pinToTop ? 'checked' : ''}><span>转为本机源后自动置顶为刮削顺延链第 1 优先级</span></label></div>
+      <div class="field" style="margin-bottom:6px"><label class="check-row"><input type="checkbox" id="extmeta-libexp-progress" ${draft.includeReadingProgress ? 'checked' : ''}><span>${esc(_t('包含阅读进度记忆（自用迁移勾选；对外分享请保持不勾选）'))}</span></label></div>
+      <div class="field" style="margin-bottom:12px"><label class="check-row"><input type="checkbox" id="extmeta-libexp-pin" ${draft.pinToTop ? 'checked' : ''}><span>${esc(_t('转为本机源后自动置顶为刮削顺延链第 1 优先级'))}</span></label></div>
       <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-        <button type="button" class="btn btn-primary" id="extmeta-libexp-convert-btn" ${dis}>一键转为本机刮削源</button>
-        <button type="button" class="btn" id="extmeta-libexp-download-btn" ${dis}>导出下载 .sqlite 文件</button>
+        <button type="button" class="btn btn-primary" id="extmeta-libexp-convert-btn" ${dis}>${esc(_t('一键转为本机刮削源'))}</button>
+        <button type="button" class="btn" id="extmeta-libexp-download-btn" ${dis}>${esc(_t('导出下载 .sqlite 文件'))}</button>
       </div>
     </div>`;
   }
 
   function openExtMetaAddSourceModal(tagDictSources, onSaved) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const dicts = (tagDictSources || []).slice();
     openModal({
-      title: '手动添加自定义数据源',
+      title: _t('手动添加自定义数据源'),
       maxWidth: '580px',
       bodyHTML: `
         <div class="segmented extmeta-modal-tabs" role="tablist">
-          <button type="button" data-emas-tab="path" class="active">本机路径 / 远程 URL</button>
-          <button type="button" data-emas-tab="upload">Web 流式上传</button>
+          <button type="button" data-emas-tab="path" class="active">${esc(_t('本机路径 / 远程 URL'))}</button>
+          <button type="button" data-emas-tab="upload">${esc(_t('Web 流式上传'))}</button>
         </div>
         <div class="grid-2">
           <div class="field">
-            <label for="emas-name">数据源名称</label>
-            <input type="text" id="emas-name" placeholder="例如：本地社区离线图库">
+            <label for="emas-name">${esc(_t('数据源名称'))}</label>
+            <input type="text" id="emas-name" placeholder="${esc(_t('例如：本地社区离线图库'))}">
           </div>
           <div class="field" id="emas-kind-field">
-            <label for="emas-kind">数据源类型 (kind)</label>
+            <label for="emas-kind">${esc(_t('数据源类型 (kind)'))}</label>
             <select id="emas-kind">
-              <option value="offline_sqlite">离线图库 (offline_sqlite)</option>
-              <option value="tag_dictionary">标签词典 (tag_dictionary)</option>
-              <option value="mapping_pack">映射包 (mapping_pack)</option>
-              <option value="bangumi_archive">Bangumi 源 (bangumi_archive)</option>
+              <option value="offline_sqlite">${esc(_t('离线图库 (offline_sqlite)'))}</option>
+              <option value="tag_dictionary">${esc(_t('标签词典 (tag_dictionary)'))}</option>
+              <option value="mapping_pack">${esc(_t('映射包 (mapping_pack)'))}</option>
+              <option value="bangumi_archive">${esc(_t('Bangumi 源 (bangumi_archive)'))}</option>
             </select>
           </div>
         </div>
         <div class="grid-2">
           <div class="field" id="emas-schema-field">
-            <label for="emas-schema" id="emas-schema-label">数据结构规范 (schemaType)</label>
+            <label for="emas-schema" id="emas-schema-label">${esc(_t('数据结构规范 (schemaType)'))}</label>
             <select id="emas-schema">
-              <option value="">自动探测（推荐）</option>
-              <option value="komga_sqlite_v1">komga_sqlite_v1（Komga database.sqlite）</option>
-              <option value="mangaalpha_meta_v2">mangaalpha_meta_v2（开放规范 v2）</option>
-              <option value="mangaalpha_meta_v1">mangaalpha_meta_v1（单表标准）</option>
-              <option value="gallery_v1">gallery_v1（四表图库兼容）</option>
-              <option value="tag_translation_text_v1">tag_translation_text_v1（标签词典）</option>
-              <option value="mangaalpha_mapping_v1">mangaalpha_mapping_v1（NDJSON 映射包）</option>
+              <option value="">${esc(_t('自动探测（推荐）'))}</option>
+              <option value="komga_sqlite_v1">${esc(_t('komga_sqlite_v1（Komga database.sqlite）'))}</option>
+              <option value="mangaalpha_meta_v2">${esc(_t('mangaalpha_meta_v2（开放规范 v2）'))}</option>
+              <option value="mangaalpha_meta_v1">${esc(_t('mangaalpha_meta_v1（单表标准）'))}</option>
+              <option value="gallery_v1">${esc(_t('gallery_v1（四表图库兼容）'))}</option>
+              <option value="tag_translation_text_v1">${esc(_t('tag_translation_text_v1（标签词典）'))}</option>
+              <option value="mangaalpha_mapping_v1">${esc(_t('mangaalpha_mapping_v1（NDJSON 映射包）'))}</option>
             </select>
           </div>
           <div class="field">
-            <label for="emas-auto-update">自动更新频率</label>
+            <label for="emas-auto-update">${esc(_t('自动更新频率'))}</label>
             <select id="emas-auto-update">
-              <option value="manual" selected>手动更新 (manual)</option>
-              <option value="weekly">每周自动更新 (weekly)</option>
-              <option value="monthly">每月自动更新 (monthly)</option>
+              <option value="manual" selected>${esc(_t('手动更新 (manual)'))}</option>
+              <option value="weekly">${esc(_t('每周自动更新 (weekly)'))}</option>
+              <option value="monthly">${esc(_t('每月自动更新 (monthly)'))}</option>
             </select>
           </div>
         </div>
         <div id="emas-pane-path">
           <div class="field">
-            <label for="emas-download-url">离线包下载链接（可选）</label>
+            <label for="emas-download-url">${esc(_t('离线包下载链接（可选）'))}</label>
             <input type="url" id="emas-download-url" placeholder="https://... (.sqlite / .zst / .gz / .zip / .ndjson.gz)">
           </div>
           <div class="field">
-            <label for="emas-local-path">服务器本地文件路径（可选）</label>
+            <label for="emas-local-path">${esc(_t('服务器本地文件路径（可选）'))}</label>
             <input type="text" id="emas-local-path" placeholder="/data/metadata/my-meta.sqlite">
-            <div class="field-hint extmeta-local-wal-hint">${EXT_LOCAL_WAL_HINT}</div>
+            <div class="field-hint extmeta-local-wal-hint">${esc(_t(EXT_LOCAL_WAL_HINT))}</div>
           </div>
           ${extOnlineApiDetailsHTML({
             detailsId: 'emas-online-details',
@@ -728,39 +752,39 @@
         <div class="grid-2">
           ${extGalleryTitleField('emas')}
           <div class="field" id="emas-tag-dict-field">
-            <label for="emas-tag-dict">关联标签词典</label>
+            <label for="emas-tag-dict">${esc(_t('关联标签词典'))}</label>
             <select id="emas-tag-dict">
-              <option value="">不使用翻译词典</option>
+              <option value="">${esc(_t('不使用翻译词典'))}</option>
               ${dicts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}
             </select>
           </div>
           <div class="field">
-            <label for="emas-tag-mode">标签翻译模式</label>
+            <label for="emas-tag-mode">${esc(_t('标签翻译模式'))}</label>
             <select id="emas-tag-mode">
-              <option value="zh" selected>中文标签（默认）</option>
-              <option value="bilingual">中英双语标签</option>
-              <option value="raw">英文原始标签（不翻译）</option>
+              <option value="zh" selected>${esc(_t('中文标签（默认）'))}</option>
+              <option value="bilingual">${esc(_t('中英双语标签'))}</option>
+              <option value="raw">${esc(_t('英文原始标签（不翻译）'))}</option>
             </select>
           </div>
         </div>
-        <div class="field-hint" id="emas-gallery-dict-hint">图库自动关联中文标签词典。导入后可在源配置中更新或上传词典。</div>
+        <div class="field-hint" id="emas-gallery-dict-hint">${esc(_t('图库自动关联中文标签词典。导入后可在源配置中更新或上传词典。'))}</div>
         <div class="field" id="emas-import-covers-wrap">
           <label class="check-row">
             <input type="checkbox" id="emas-import-covers">
-            <span>匹配时同时导入内嵌封面到本地</span>
+            <span>${esc(_t('匹配时同时导入内嵌封面到本地'))}</span>
           </label>
-          <div class="field-hint">自动探测时，Komga 数据库默认导入封面。已导入的封面会保留在本地缓存。</div>
+          <div class="field-hint">${esc(_t('自动探测时，Komga 数据库默认导入封面。已导入的封面会保留在本地缓存。'))}</div>
         </div>
         <div class="field" style="margin-bottom:0">
           <label class="check-row">
             <input type="checkbox" id="emas-enabled" checked>
-            <span>创建后立即启用</span>
+            <span>${esc(_t('创建后立即启用'))}</span>
           </label>
         </div>
       `,
       footHTML: `
-        <button type="button" class="btn btn-primary" id="emas-create-btn">添加数据源</button>
-        <button type="button" class="btn btn-primary" id="emas-upload-btn" style="display:none">开始流式上传并导入</button>
+        <button type="button" class="btn btn-primary" id="emas-create-btn">${esc(_t('添加数据源'))}</button>
+        <button type="button" class="btn btn-primary" id="emas-upload-btn" style="display:none">${esc(_t('开始流式上传并导入'))}</button>
       `,
       onMount: () => {
         const panePath = document.getElementById('emas-pane-path');
@@ -820,9 +844,9 @@
                 }
               }
             }
-            schemaLabel.textContent = isUpload ? '参考格式（用于封面导入默认值）' : '数据结构规范 (schemaType)';
+            schemaLabel.textContent = isUpload ? _t('参考格式（用于封面导入默认值）') : _t('数据结构规范 (schemaType)');
             if (nameInput) {
-              nameInput.placeholder = isUpload ? '可选，留空则自动使用上传文件名' : '例如：本地社区离线图库';
+              nameInput.placeholder = isUpload ? _t('可选，留空则自动使用上传文件名') : _t('例如：本地社区离线图库');
             }
             syncImportCovers();
           };
@@ -846,7 +870,7 @@
         document.getElementById('emas-create-btn').onclick = async () => {
           const name = document.getElementById('emas-name').value.trim();
           if (!name) {
-            toast('请输入数据源名称', 'error');
+            toast(_t('请输入数据源名称'), 'error');
             return;
           }
           const btn = document.getElementById('emas-create-btn');
@@ -870,7 +894,7 @@
                 ...(kind === 'offline_sqlite' && coversManuallySet ? { importCovers: importCovers.checked } : {}),
               },
             });
-            toast('自定义数据源已添加');
+            toast(_t('自定义数据源已添加'));
             closeModal();
             if (onSaved) onSaved();
           } catch (err) {
@@ -883,30 +907,31 @@
   }
 
   function openLibraryChainModal(lib, chainCandidates, currentChainIDs, onSaved) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const candidateMap = new Map((chainCandidates || []).map((s) => [s.id, s]));
     let selected = extNormalizeChain(currentChainIDs);
     const itemsList = (chainCandidates || []).slice();
     selected.forEach((id) => {
       if (!candidateMap.has(id)) {
-        const placeholder = { id, name: id === 'bangumi' ? '内置 Bangumi 源' : id, kind: id === 'bangumi' ? 'bangumi_archive' : 'offline_sqlite', ready: true, enabled: true };
+        const placeholder = { id, name: id === 'bangumi' ? _t('内置 Bangumi 源') : id, kind: id === 'bangumi' ? 'bangumi_archive' : 'offline_sqlite', ready: true, enabled: true };
         candidateMap.set(id, placeholder);
         itemsList.push(placeholder);
       }
     });
 
     openModal({
-      title: `调整书库多源顺延链 · ${lib.name}`,
+      title: _t('调整书库多源顺延链 · {name}', { name: lib.name }),
       maxWidth: '580px',
       bodyHTML: `
         <p style="margin:0 0 10px;font-size:12.5px;color:var(--text-secondary);line-height:1.6">
-          勾选参与该书库刮削的离线元数据/Bangumi 源，并通过上下按钮调整优先级（<strong>#1 → #2 → ...</strong>）。
-          <br>离线源全部未命中时自动由已启用的社区映射包兜底；若全部取消勾选则恢复默认使用内置 Bangumi 源。
+          ${_t('勾选参与该书库刮削的离线元数据/Bangumi 源，并通过上下按钮调整优先级（{order}）。', { order: '<strong>#1 → #2 → ...</strong>' })}
+          <br>${esc(_t('离线源全部未命中时自动由已启用的社区映射包兜底；若全部取消勾选则恢复默认使用内置 Bangumi 源。'))}
         </p>
         ${itemsList.length === 0
-          ? `<div class="empty-box">暂无可用的离线源或 Bangumi 源，请先在上方市场订阅或手动添加。</div>`
+          ? `<div class="empty-box">${esc(_t('暂无可用的离线源或 Bangumi 源，请先在上方市场订阅或手动添加。'))}</div>`
           : `<div id="mchain-picker" class="union-layer-list"></div>`}
       `,
-      footHTML: `<button type="button" class="btn btn-primary" id="mchain-save">保存顺延链</button>`,
+      footHTML: `<button type="button" class="btn btn-primary" id="mchain-save">${esc(_t('保存顺延链'))}</button>`,
       onMount: () => {
         const picker = document.getElementById('mchain-picker');
         const paint = () => {
@@ -924,8 +949,8 @@
                   <input type="checkbox" data-mchain-id="${esc(src.id)}" ${checked ? 'checked' : ''}>
                   <span style="min-width:0;overflow-wrap:anywhere">${checked ? `<strong>#${idx + 1}</strong> ` : ''}${esc(src.name)}</span>
                   <span class="badge ${km.cls}">${esc(km.label)}</span>
-                  ${src.ready === false ? `<span class="badge badge-warn">未就绪</span>` : ''}
-                  ${src.enabled === false ? `<span class="badge badge-warn">已停用（不生效）</span>` : ''}
+                  ${src.ready === false ? `<span class="badge badge-warn">${esc(_t('未就绪'))}</span>` : ''}
+                  ${src.enabled === false ? `<span class="badge badge-warn">${esc(_t('已停用（不生效）'))}</span>` : ''}
                 </label>
                 ${checked ? `
                   <div style="display:flex;gap:4px">
@@ -970,8 +995,8 @@
             });
             const needsRematch = Boolean(res && res.chainState && res.chainState.needsRematch);
             toast(needsRematch
-              ? '顺延链已保存，请通过「单独操作 ▾ → 全量重匹配」应用新优先级'
-              : '顺延链已保存');
+              ? _t('顺延链已保存，请通过「单独操作 ▾ → 全量重匹配」应用新优先级')
+              : _t('顺延链已保存'));
             closeModal();
             if (onSaved) onSaved();
           } catch (err) {
@@ -984,6 +1009,7 @@
   }
 
   function openMappingExportPreviewModal(exportPayload, previewRes, repoPRUrl) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const res = previewRes || {};
     const count = Number(res.count || 0);
     const excludedNsfw = Number(res.excludedNsfw || 0);
@@ -1002,23 +1028,23 @@
       : parsedSample.map((r) => JSON.stringify(r)).join('\n');
 
     openModal({
-      title: '脱敏映射包导出预览（mangaalpha_mapping_v1）',
+      title: _t('脱敏映射包导出预览（mangaalpha_mapping_v1）'),
       maxWidth: '820px',
       bodyHTML: `
         <div class="extmeta-export-preview-meta">
-          <span class="badge badge-success">可导出脱敏条数：${count.toLocaleString()}</span>
-          <span class="badge">已排除 NSFW：${excludedNsfw.toLocaleString()}</span>
-          <span class="badge ${skippedPrivacy > 0 ? 'badge-warn' : ''}">隐私规则拦截：${skippedPrivacy.toLocaleString()}</span>
+          <span class="badge badge-success">${esc(_t('可导出脱敏条数：{count}', { count: count.toLocaleString() }))}</span>
+          <span class="badge">${esc(_t('已排除 NSFW：{count}', { count: excludedNsfw.toLocaleString() }))}</span>
+          <span class="badge ${skippedPrivacy > 0 ? 'badge-warn' : ''}">${esc(_t('隐私规则拦截：{count}', { count: skippedPrivacy.toLocaleString() }))}</span>
         </div>
         <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.6">
-          导出引擎已自动剔除本地磁盘路径、私有 IP、凭据与 URL；请抽检下方前 ${parsedSample.length} 条样本，确认不包含私人目录名或敏感信息后再下载提交 PR。
+          ${esc(_t('导出引擎已自动剔除本地磁盘路径、私有 IP、凭据与 URL；请抽检下方前 {count} 条样本，确认不包含私人目录名或敏感信息后再下载提交 PR。', { count: parsedSample.length }))}
         </p>
         ${parsedSample.length === 0
-          ? `<div class="empty-box">暂无符合筛选条件的可导出脱敏映射记录。</div>`
+          ? `<div class="empty-box">${esc(_t('暂无符合筛选条件的可导出脱敏映射记录。'))}</div>`
           : `
             <div class="table-wrap" style="margin-bottom:12px">
               <table class="data-table">
-                <thead><tr><th>主键 (key)</th><th>原始键 (rawKey)</th><th>作者</th><th>目标源</th><th>目标 ID</th><th>来源</th><th>分级</th></tr></thead>
+                <thead><tr><th>${esc(_t('主键 (key)'))}</th><th>${esc(_t('原始键 (rawKey)'))}</th><th>${esc(_t('作者'))}</th><th>${esc(_t('目标源'))}</th><th>${esc(_t('目标 ID'))}</th><th>${esc(_t('来源'))}</th><th>${esc(_t('分级'))}</th></tr></thead>
                 <tbody>
                   ${parsedSample.map((r) => `
                     <tr>
@@ -1028,23 +1054,23 @@
                       <td><span class="badge">${esc(r.targetSource || '')}</span></td>
                       <td><code>${esc(r.targetId || '')}</code></td>
                       <td><span class="badge">${esc(r.origin || '—')}</span></td>
-                      <td>${r.isNsfw ? `<span class="badge badge-danger">NSFW</span>` : `<span class="badge">常规</span>`}</td>
+                      <td>${r.isNsfw ? `<span class="badge badge-danger">NSFW</span>` : `<span class="badge">${esc(_t('常规'))}</span>`}</td>
                     </tr>`).join('')}
                 </tbody>
               </table>
             </div>
             <details>
-              <summary style="cursor:pointer;font-size:12.5px;color:var(--text-secondary);margin-bottom:6px">查看原始 NDJSON 文本（前 30 行）</summary>
+              <summary style="cursor:pointer;font-size:12.5px;color:var(--text-secondary);margin-bottom:6px">${esc(_t('查看原始 NDJSON 文本（前 30 行）'))}</summary>
               <pre class="extmeta-ndjson-preview">${esc(rawPreviewLines)}</pre>
             </details>
           `}
         <div style="margin-top:12px;font-size:12px;color:var(--text-muted)">
-          共享方式：下载 <code>.ndjson</code> 后，前往社区元数据仓库提交 Pull Request（详见 <code>docs/METADATA_SOURCES.md</code>）。
+          ${_t('共享方式：下载 {ext} 后，前往社区元数据仓库提交 Pull Request（详见 {doc}）。', { ext: '<code>.ndjson</code>', doc: '<code>docs/METADATA_SOURCES.md</code>' })}
         </div>
       `,
       footHTML: `
-        <a href="${esc(extSafeHttpURL(repoPRUrl) || 'https://github.com/BlackMuseCode/mangaalpha-metadata-repo')}" target="_blank" rel="noopener noreferrer" class="btn">前往社区仓库提 PR ↗</a>
-        <button type="button" class="btn btn-primary" id="extmeta-export-download-btn" ${count <= 0 && !ndjsonText ? 'disabled' : ''}>下载 .ndjson</button>
+        <a href="${esc(extSafeHttpURL(repoPRUrl) || 'https://github.com/BlackMuseCode/mangaalpha-metadata-repo')}" target="_blank" rel="noopener noreferrer" class="btn">${esc(_t('前往社区仓库提 PR ↗'))}</a>
+        <button type="button" class="btn btn-primary" id="extmeta-export-download-btn" ${count <= 0 && !ndjsonText ? 'disabled' : ''}>${esc(_t('下载 .ndjson'))}</button>
       `,
       onMount: () => {
         const dlBtn = document.getElementById('extmeta-export-download-btn');
@@ -1054,9 +1080,9 @@
           try {
             if (ndjsonText) {
               if (!extTriggerBlobDownload('mangaalpha-mappings.ndjson', ndjsonText)) {
-                throw new Error('当前环境不支持浏览器 Blob 下载');
+                throw new Error(_t('当前环境不支持浏览器 Blob 下载'));
               }
-              toast(`已导出 ${count} 条脱敏映射 (.ndjson)`);
+              toast(_t('已导出 {count} 条脱敏映射 (.ndjson)', { count }));
               return;
             }
             const uid = (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
@@ -1068,12 +1094,12 @@
               headers,
               body: JSON.stringify(Object.assign({}, exportPayload, { preview: false })),
             });
-            if (!resp.ok) throw new Error(`导出下载失败 (${resp.status})`);
+            if (!resp.ok) throw new Error(_t('导出下载失败 ({status})', { status: resp.status }));
             const blob = await resp.blob();
             if (!extTriggerBlobDownload('mangaalpha-mappings.ndjson', blob)) {
-              throw new Error('当前环境不支持浏览器 Blob 下载');
+              throw new Error(_t('当前环境不支持浏览器 Blob 下载'));
             }
-            toast('脱敏映射包已开始下载');
+            toast(_t('脱敏映射包已开始下载'));
           } catch (err) {
             toast(err.message, 'error');
           } finally {
@@ -1085,6 +1111,7 @@
   }
 
   function bindLibrarySourceExportCard(body, onConverted) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const coverEl = document.getElementById('extmeta-libexp-cover-mode');
     const progEl = document.getElementById('extmeta-libexp-progress');
     const pinEl = document.getElementById('extmeta-libexp-pin');
@@ -1106,14 +1133,21 @@
       setBusy(true);
       try {
         const res = await api('/admin/api/metadata/convert-library-source', { method: 'POST', body: { libraryIds: d.libraryIds, coverMode: d.coverMode, includeReadingProgress: d.includeReadingProgress, pinToTop: d.pinToTop, sourceName: d.sourceName } });
-        const progPart = Number(res.progressCount || 0) > 0 ? ` · ${Number(res.progressCount).toLocaleString()} 条阅读进度` : '';
-        toast(`已转为离线源「${res.sourceName || d.sourceName || '书库离线源'}」：${Number(res.seriesCount || 0).toLocaleString()} 部作品 · ${Number(res.coverCount || 0).toLocaleString()} 张封面${progPart}${res.pinnedToTop ? '（已置顶第 1 优先级）' : ''}`);
+        const progPart = Number(res.progressCount || 0) > 0 ? _t(' · {count} 条阅读进度', { count: Number(res.progressCount).toLocaleString() }) : '';
+        const pinPart = res.pinnedToTop ? _t('（已置顶第 1 优先级）') : '';
+        toast(_t('已转为离线源「{name}」：{series} 部作品 · {covers} 张封面{progress}{pinned}', {
+          name: res.sourceName || d.sourceName || _t('书库离线源'),
+          series: Number(res.seriesCount || 0).toLocaleString(),
+          covers: Number(res.coverCount || 0).toLocaleString(),
+          progress: progPart,
+          pinned: pinPart,
+        }));
         if (onConverted) onConverted();
       } catch (err) { toast(err.message, 'error'); } finally { setBusy(false); }
     };
     if (downloadBtn) downloadBtn.onclick = () => {
       const d = readDraft();
-      return extPostBlobDownload('/admin/api/metadata/export-library-source', { libraryIds: d.libraryIds, coverMode: d.coverMode, includeReadingProgress: d.includeReadingProgress, sourceName: d.sourceName }, 'mangaalpha-library-meta.sqlite', '离线元数据 .sqlite 文件已开始下载', setBusy);
+      return extPostBlobDownload('/admin/api/metadata/export-library-source', { libraryIds: d.libraryIds, coverMode: d.coverMode, includeReadingProgress: d.includeReadingProgress, sourceName: d.sourceName }, 'mangaalpha-library-meta.sqlite', _t('离线元数据 .sqlite 文件已开始下载'), setBusy);
     };
   }
 
@@ -1133,10 +1167,11 @@
   }
 
   function paintAdminBangumi(body, st, libs = [], tracker = {}, extOverview = {}, pollSeq = ((typeof state === 'object' && state ? (state.routeSeq || 0) : 0))) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const refreshBangumi = () => (typeof runAdminSubRender === 'function'
       ? runAdminSubRender('bangumi', body, () => renderAdminBangumi(body))
       : renderAdminBangumi(body).catch((err) => {
-        if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
+        if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || _t('刷新失败'), 'error');
       }));
     const arch = st.archive || {};
     const archSrc = st.archiveSource || { source: 'zh_cn', customUrl: '', metaUrl: '' };
@@ -1249,9 +1284,13 @@
       const base = location.origin;
       const guideUrl = `${base}/api/agent/v1/guide`;
       const nsfwNote = includeNsfw
-        ? '本次请同时包含 NSFW 作品（使用 nsfw=all）。'
-        : '本次仅处理非 NSFW 作品（默认 nsfw=exclude）。';
-      return `请帮我把 MangaAlpha（${base}）中规则未命中的漫画精确匹配并绑定 Bangumi 条目。\n请先读取公开内置指引：${guideUrl}\n然后严格按指引完成两步：\n1. 如尚未授权，先发起一键授权请求并把「授权确认链接」和「核对码」发给我，待我点击批准后自动领取 API Key；\n2. 领取授权后按内置防幻觉 SOP 逐条核实候选并批量绑定。${nsfwNote}\n补充能力：如用于自动化上传/下载后通知增量刷新，可调用 POST /api/agent/v1/ingest/notify（或 /libraries/{libraryID}/ingest）局部入库，无需全库重扫。\n遇到疑似 Bug 请优先整理脱敏说明，引导我通过后台「官方反馈中心」或 https://malpha.cc/feedback 提交（严禁读取、索要或提交用户的 MAFB- 反馈码，严禁代发或泄露隐私）；功能需求可生成脱敏 Markdown 草稿与 GitHub 模板链接交由我自行提交。`;
+        ? _t('本次请同时包含 NSFW 作品（使用 nsfw=all）。')
+        : _t('本次仅处理非 NSFW 作品（默认 nsfw=exclude）。');
+      return _t('请帮我把 MangaAlpha（{base}）中规则未命中的漫画精确匹配并绑定 Bangumi 条目。\n请先读取公开内置指引：{guideUrl}\n然后严格按指引完成两步：\n1. 如尚未授权，先发起一键授权请求并把「授权确认链接」和「核对码」发给我，待我点击批准后自动领取 API Key；\n2. 领取授权后按内置防幻觉 SOP 逐条核实候选并批量绑定。{nsfwNote}\n补充能力：如用于自动化上传/下载后通知增量刷新，可调用 POST /api/agent/v1/ingest/notify（或 /libraries/{libraryID}/ingest）局部入库，无需全库重扫。\n遇到疑似 Bug 请优先整理脱敏说明，引导我通过后台「官方反馈中心」或 https://malpha.cc/feedback 提交（严禁读取、索要或提交用户的 MAFB- 反馈码，严禁代发或泄露隐私）；功能需求可生成脱敏 Markdown 草稿与 GitHub 模板链接交由我自行提交。', {
+        base,
+        guideUrl,
+        nsfwNote,
+      });
     };
     const agentPromptText = buildAgentPrompt(agentIncludeNsfw);
     const srcForm = document.getElementById('bgm-arch-source-form');
@@ -1278,54 +1317,58 @@
       dayOfMonth: Number(sched.dayOfMonth ?? 1),
       timeOfDay: sched.timeOfDay || '06:00',
     };
-    const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    const weekdays = [_t('周日'), _t('周一'), _t('周二'), _t('周三'), _t('周四'), _t('周五'), _t('周六')];
     const checkResultLabel = (r) => ({
-      up_to_date: '已是最新（已跳过下载）',
-      updated: '已下载并更新离线库',
-      failed: '检查或更新失败',
-      canceled: '已取消',
+      up_to_date: _t('已是最新（已跳过下载）'),
+      updated: _t('已下载并更新离线库'),
+      failed: _t('检查或更新失败'),
+      canceled: _t('已取消'),
     }[r] || r || '');
 
     body.innerHTML = `
       <div class="stat-grid stat-grid-4">
-        <div class="stat-box"><div class="k">总系列数</div><div class="v">${Number(st.totalSeries || 0).toLocaleString()}${(!st.showNsfw && st.nsfwCount > 0) ? `<span class="stat-note">已隐藏 NSFW ${Number(st.nsfwCount).toLocaleString()} 部</span>` : ''}</div></div>
-        <div class="stat-box"><div class="k">已匹配</div><div class="v" style="color:var(--success)">${Number(st.matchedCount || 0).toLocaleString()}</div></div>
-        <div class="stat-box"><div class="k">待刮削</div><div class="v">${Number(st.pendingCount || 0).toLocaleString()}</div></div>
-        <div class="stat-box"><div class="k">未匹配</div><div class="v" style="color:var(--warn)">${Number(st.unmatchedCount || 0).toLocaleString()}</div></div>
+        <div class="stat-box"><div class="k">${esc(_t('总系列数'))}</div><div class="v">${Number(st.totalSeries || 0).toLocaleString()}${(!st.showNsfw && st.nsfwCount > 0) ? `<span class="stat-note">${esc(_t('已隐藏 NSFW {count} 部', { count: Number(st.nsfwCount).toLocaleString() }))}</span>` : ''}</div></div>
+        <div class="stat-box"><div class="k">${esc(_t('已匹配'))}</div><div class="v" style="color:var(--success)">${Number(st.matchedCount || 0).toLocaleString()}</div></div>
+        <div class="stat-box"><div class="k">${esc(_t('待刮削'))}</div><div class="v">${Number(st.pendingCount || 0).toLocaleString()}</div></div>
+        <div class="stat-box"><div class="k">${esc(_t('未匹配'))}</div><div class="v" style="color:var(--warn)">${Number(st.unmatchedCount || 0).toLocaleString()}</div></div>
       </div>
 
       <details class="card extmeta-guide-card" id="extmeta-guide-details" ${guideOpen ? 'open' : ''}>
         <summary class="extmeta-guide-summary">
           <span class="extmeta-guide-title">
             <span class="extmeta-guide-caret">▶</span>
-            <span>新手引导：多源元数据刮削、市场订阅与顺延链配置说明</span>
+            <span>${esc(_t('新手引导：多源元数据刮削、市场订阅与顺延链配置说明'))}</span>
           </span>
-          <span class="badge">快速上手</span>
+          <span class="badge">${esc(_t('快速上手'))}</span>
         </summary>
         <div class="extmeta-guide-body">
           <ol class="extmeta-guide-list">
-            <li><strong>内置 Bangumi 离线索引库</strong>：在下方「Bangumi 离线索引库」拉取中文简介增强镜像或官方原版快照，即可本地毫秒级完成常规漫画匹配，并支持 <code>api.bgm.tv</code> 实时搜索与 AI Agent 协助。</li>
-            <li><strong>元数据市场与源管理</strong>。订阅仓库 <code>repo.json</code>，按需启用并下载扩展离线 SQLite 图库、标签翻译词典或社区脱敏映射包。</li>
-            <li><strong>在书库管理刮削并配置顺延链</strong>。可在书库卡片或多选工具栏启动刮削，通过「顺延链」为每个顶层书库设置 <code>#1 → #2 → ...</code>。默认使用内置 Bangumi 源，所有离线源均未命中时由已启用的社区映射包兜底。 <a href="/admin?tab=libraries" data-nav style="color:var(--accent);font-weight:600">前往书库管理 →</a></li>
+            <li>${_t('{title}：在下方「Bangumi 离线索引库」拉取中文简介增强镜像或官方原版快照，即可本地毫秒级完成常规漫画匹配，并支持 {api} 实时搜索与 AI Agent 协助。', { title: `<strong>${esc(_t('内置 Bangumi 离线索引库'))}</strong>`, api: '<code>api.bgm.tv</code>' })}</li>
+            <li>${_t('{title}。订阅仓库 {repo}，按需启用并下载扩展离线 SQLite 图库、标签翻译词典或社区脱敏映射包。', { title: `<strong>${esc(_t('元数据市场与源管理'))}</strong>`, repo: '<code>repo.json</code>' })}</li>
+            <li>${_t('{title}。可在书库卡片或多选工具栏启动刮削，通过「顺延链」为每个顶层书库设置 {order}。默认使用内置 Bangumi 源，所有离线源均未命中时由已启用的社区映射包兜底。 {link}', {
+              title: `<strong>${esc(_t('在书库管理刮削并配置顺延链'))}</strong>`,
+              order: '<code>#1 → #2 → ...</code>',
+              link: `<a href="/admin?tab=libraries" data-nav style="color:var(--accent);font-weight:600">${esc(_t('前往书库管理 →'))}</a>`,
+            })}</li>
           </ol>
         </div>
       </details>
 
       <div class="card" id="extmeta-agent-card">
         <div class="section-head" style="margin-bottom:8px">
-          <h3>使用 AI Agent 协助匹配未命中作品</h3>
-          <span class="badge ${Number(st.unmatchedCount || 0) > 0 ? 'badge-accent' : 'badge-success'}">未命中 ${Number(st.unmatchedCount || 0).toLocaleString()} 部 · 待刮削 ${Number(st.pendingCount || 0).toLocaleString()} 部</span>
+          <h3>${esc(_t('使用 AI Agent 协助匹配未命中作品'))}</h3>
+          <span class="badge ${Number(st.unmatchedCount || 0) > 0 ? 'badge-accent' : 'badge-success'}">${esc(_t('未命中 {unmatched} 部 · 待刮削 {pending} 部', { unmatched: Number(st.unmatchedCount || 0).toLocaleString(), pending: Number(st.pendingCount || 0).toLocaleString() }))}</span>
         </div>
         <p style="margin:0 0 10px;font-size:12.5px;color:var(--text-secondary);line-height:1.65">
-          无需在服务器配置大模型 Key：直接将下方提示词复制给你手头的 <strong>Claude Code / Codex / Cursor / Antigravity / OpenClaw</strong> 等 AI Agent。
-          Agent 会自动读取公开内置指引（不含任何私密书库数据），发给你一个带<strong>核对码</strong>的一键授权链接；你点击批准后，Agent 自动按防幻觉 SOP 核实候选并批量绑定。
+          ${_t('无需在服务器配置大模型 Key：直接将下方提示词复制给你手头的 {agents} 等 AI Agent。', { agents: '<strong>Claude Code / Codex / Cursor / Antigravity / OpenClaw</strong>' })}
+          ${_t('Agent 会自动读取公开内置指引（不含任何私密书库数据），发给你一个带{code}的一键授权链接；你点击批准后，Agent 自动按防幻觉 SOP 核实候选并批量绑定。', { code: `<strong>${esc(_t('核对码'))}</strong>` })}
         </p>
         <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:10px">
-          <button type="button" class="btn btn-primary btn-sm" id="bgm-agent-copy-btn">复制给 AI Agent</button>
-          <a class="btn btn-sm" href="/api/agent/v1/guide" target="_blank" rel="noopener noreferrer">查看内置匹配指引 ↗</a>
+          <button type="button" class="btn btn-primary btn-sm" id="bgm-agent-copy-btn">${esc(_t('复制给 AI Agent'))}</button>
+          <a class="btn btn-sm" href="/api/agent/v1/guide" target="_blank" rel="noopener noreferrer">${esc(_t('查看内置匹配指引 ↗'))}</a>
           <label class="check-row" style="font-size:12.5px;color:var(--text-secondary)">
             <input type="checkbox" id="bgm-agent-include-nsfw" ${agentIncludeNsfw ? 'checked' : ''}>
-            <span>本次包含 NSFW 作品（默认排除）</span>
+            <span>${esc(_t('本次包含 NSFW 作品（默认排除）'))}</span>
           </label>
         </div>
         <pre id="bgm-agent-prompt-box" class="code-box" style="margin:0;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6;user-select:all">${esc(agentPromptText)}</pre>
@@ -1335,108 +1378,120 @@
         <div class="card" id="bgm-nsfw-info-card">
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
             <div>
-              <h3 style="margin:0 0 4px">NSFW 分级识别与按账号隔离</h3>
+              <h3 style="margin:0 0 4px">${esc(_t('NSFW 分级识别与按账号隔离'))}</h3>
               <div style="font-size:12.5px;color:var(--text-secondary);overflow-wrap:anywhere">
-                系统自动识别 Bangumi <code>nsfw: true</code> 条目、扩展源 NSFW 条目及含成人目录特征的作品（非 <code>nsfw: true</code> 的普通受限标签作品不受影响），当前未隐藏书库中共识别 <strong>${Number(st.nsfwCount || 0).toLocaleString()}</strong> 部 NSFW 作品。默认对前台书架、Komga 客户端与 OPDS 隐藏；账号授权在「<a href="/admin?tab=users" data-nav style="color:var(--accent)">用户管理</a>」配置，个人显示开关在「<a href="/account" data-nav style="color:var(--accent)">账号设置</a>」调整。
+                ${_t('系统自动识别 Bangumi {flag} 条目、扩展源 NSFW 条目及含成人目录特征的作品（非 {flag} 的普通受限标签作品不受影响），当前未隐藏书库中共识别 {count} 部 NSFW 作品。默认对前台书架、Komga 客户端与 OPDS 隐藏；账号授权在「{usersLink}」配置，个人显示开关在「{accountLink}」调整。', {
+                  flag: '<code>nsfw: true</code>',
+                  count: `<strong>${Number(st.nsfwCount || 0).toLocaleString()}</strong>`,
+                  usersLink: `<a href="/admin?tab=users" data-nav style="color:var(--accent)">${esc(_t('用户管理'))}</a>`,
+                  accountLink: `<a href="/account" data-nav style="color:var(--accent)">${esc(_t('账号设置'))}</a>`,
+                })}
               </div>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:8px">
-              <a href="/admin?tab=users" data-nav class="btn btn-sm">前往用户管理</a>
-              <a href="/account" data-nav class="btn btn-sm">前往账号设置</a>
+              <a href="/admin?tab=users" data-nav class="btn btn-sm">${esc(_t('前往用户管理'))}</a>
+              <a href="/account" data-nav class="btn btn-sm">${esc(_t('前往账号设置'))}</a>
             </div>
           </div>
         </div>
 
         <div class="card">
           <div class="section-head" style="margin-bottom:8px">
-            <h3>网络代理设置（Bangumi 与扩展元数据通用）</h3>
-            <span class="badge ${st.proxyUrl ? 'badge-success' : ''}">${st.proxyUrl ? '已启用代理' : '当前为直连'}</span>
+            <h3>${esc(_t('网络代理设置（Bangumi 与扩展元数据通用）'))}</h3>
+            <span class="badge ${st.proxyUrl ? 'badge-success' : ''}">${esc(st.proxyUrl ? _t('已启用代理') : _t('当前为直连'))}</span>
           </div>
           <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px">
-            统一加速 GitHub 离线快照与元数据市场下载（中文简介增强版 / <code>bangumi/Archive</code> / 扩展源仓库）、软件版本更新检测与下载、<code>api.bgm.tv</code> 检索与封面抓取。<strong>仅作用于元数据与 GitHub 相关请求，绝不影响 115 网盘与 WebDAV 流量。</strong>
+            ${_t('统一加速 GitHub 离线快照与元数据市场下载（中文简介增强版 / {archive} / 扩展源仓库）、软件版本更新检测与下载、{api} 检索与封面抓取。{note}', {
+              archive: '<code>bangumi/Archive</code>',
+              api: '<code>api.bgm.tv</code>',
+              note: `<strong>${esc(_t('仅作用于元数据与 GitHub 相关请求，绝不影响 115 网盘与 WebDAV 流量。'))}</strong>`,
+            })}
           </p>
           <div class="inline-action-bar">
-            <input type="text" id="bgm-proxy-url" value="${esc(proxyInputVal)}" placeholder="留空直连；支持 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" style="height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
-            <button type="button" class="btn btn-primary" id="bgm-proxy-save">保存代理</button>
-            <button type="button" class="btn" id="bgm-proxy-test">测试连通性与延迟</button>
-            ${st.proxyUrl ? `<button type="button" class="btn" id="bgm-proxy-clear">清空改回直连</button>` : ''}
+            <input type="text" id="bgm-proxy-url" value="${esc(proxyInputVal)}" placeholder="${esc(_t('留空直连；支持 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080'))}" style="height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
+            <button type="button" class="btn btn-primary" id="bgm-proxy-save">${esc(_t('保存代理'))}</button>
+            <button type="button" class="btn" id="bgm-proxy-test">${esc(_t('测试连通性与延迟'))}</button>
+            ${st.proxyUrl ? `<button type="button" class="btn" id="bgm-proxy-clear">${esc(_t('清空改回直连'))}</button>` : ''}
           </div>
           <div id="bgm-proxy-probe-result" style="margin-top:10px;font-size:12.5px">${state.bgmProxyProbeHTML || ''}</div>
         </div>
       </div>
 
       <div class="card">
-        <h3>Bangumi 离线索引库</h3>
+        <h3>${esc(_t('Bangumi 离线索引库'))}</h3>
         <p style="font-size:12.5px;color:var(--text-secondary)">
-          支持默认<strong>中文简介增强镜像</strong>（全站非 NSFW 外文简介 AI 翻译为简体中文，与官方 100% 同构）或切换回 <code>bangumi/Archive</code> 官方原版 / 自定义源。拉取快照并校验 SHA256 后流式导入全量书籍主条目，几万部漫画可在本地 SQLite 毫秒级完成匹配，零 API 限流风险。
+          ${_t('支持默认{mirror}（全站非 NSFW 外文简介 AI 翻译为简体中文，与官方 100% 同构）或切换回 {archive} 官方原版 / 自定义源。拉取快照并校验 SHA256 后流式导入全量书籍主条目，几万部漫画可在本地 SQLite 毫秒级完成匹配，零 API 限流风险。', {
+            mirror: `<strong>${esc(_t('中文简介增强镜像'))}</strong>`,
+            archive: '<code>bangumi/Archive</code>',
+          })}
         </p>
         <form id="bgm-arch-source-form" style="margin:10px 0 12px;padding:10px 12px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border)">
-          <div style="font-size:12.5px;font-weight:600;margin-bottom:6px">离线快照数据源</div>
+          <div style="font-size:12.5px;font-weight:600;margin-bottom:6px">${esc(_t('离线快照数据源'))}</div>
           <div class="inline-action-bar">
             <select id="bgm-arch-source" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
-              <option value="zh_cn" ${srcState.source === 'zh_cn' ? 'selected' : ''}>中文简介增强镜像（默认 · xJogger/bangumi-archive-zh）</option>
-              <option value="official" ${srcState.source === 'official' ? 'selected' : ''}>Bangumi 官方原版（bangumi/Archive）</option>
-              <option value="custom" ${srcState.source === 'custom' ? 'selected' : ''}>自定义兼容源（aux/latest.json）</option>
+              <option value="zh_cn" ${srcState.source === 'zh_cn' ? 'selected' : ''}>${esc(_t('中文简介增强镜像（默认 · xJogger/bangumi-archive-zh）'))}</option>
+              <option value="official" ${srcState.source === 'official' ? 'selected' : ''}>${esc(_t('Bangumi 官方原版（bangumi/Archive）'))}</option>
+              <option value="custom" ${srcState.source === 'custom' ? 'selected' : ''}>${esc(_t('自定义兼容源（aux/latest.json）'))}</option>
             </select>
-            <button type="submit" class="btn btn-sm" ${arch.updating ? 'disabled' : ''}>保存源</button>
+            <button type="submit" class="btn btn-sm" ${arch.updating ? 'disabled' : ''}>${esc(_t('保存源'))}</button>
           </div>
           <div id="bgm-arch-custom-wrap" style="margin-top:8px;display:${srcState.source === 'custom' ? '' : 'none'}">
             <input type="url" id="bgm-arch-custom-url" value="${esc(srcState.customUrl)}" placeholder="https://raw.githubusercontent.com/.../aux/latest.json" style="width:100%;height:30px;padding:0 10px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
           </div>
-          ${archSrc.metaUrl ? `<div style="margin-top:6px;font-size:11.5px;color:var(--text-muted);word-break:break-all">当前元数据地址：<code>${esc(archSrc.metaUrl)}</code></div>` : ''}
+          ${archSrc.metaUrl ? `<div style="margin-top:6px;font-size:11.5px;color:var(--text-muted);word-break:break-all">${esc(_t('当前元数据地址：'))}<code>${esc(archSrc.metaUrl)}</code></div>` : ''}
         </form>
         <div style="font-size:13px;margin:12px 0;display:grid;gap:4px">
-          <div>状态：${archReady ? `<span class="badge badge-success">已就绪 · ${Number(arch.subjectCount || 0).toLocaleString()} 条书籍条目</span>` : `<span class="badge badge-warn">尚未建立离线索引</span>`}</div>
-          ${arch.dumpName ? `<div style="color:var(--text-muted);font-size:12px">快照版本：${esc(arch.dumpName)} · 导入于 ${fmtTime(arch.importedAt)}</div>` : ''}
-          ${(arch.lastCheckAt || sched.lastCheckedAt) ? `<div style="color:var(--text-muted);font-size:12px">最近检查：${fmtTime(arch.lastCheckAt || sched.lastCheckedAt)}${checkResultLabel(arch.lastCheckResult || sched.lastResult) ? ` · ${esc(checkResultLabel(arch.lastCheckResult || sched.lastResult))}` : ''}</div>` : ''}
-          ${arch.lastSyncAt ? `<div style="color:var(--text-muted);font-size:12px">最近元数据自动同步：${fmtTime(arch.lastSyncAt)} · 增量更新 ${Number(arch.lastSyncUpdatedSeries || 0).toLocaleString()} 部作品</div>` : ''}
+          <div>${esc(_t('状态：'))}${archReady ? `<span class="badge badge-success">${esc(_t('已就绪 · {count} 条书籍条目', { count: Number(arch.subjectCount || 0).toLocaleString() }))}</span>` : `<span class="badge badge-warn">${esc(_t('尚未建立离线索引'))}</span>`}</div>
+          ${arch.dumpName ? `<div style="color:var(--text-muted);font-size:12px">${esc(_t('快照版本：{name} · 导入于 {time}', { name: arch.dumpName, time: fmtTime(arch.importedAt) }))}</div>` : ''}
+          ${(arch.lastCheckAt || sched.lastCheckedAt) ? `<div style="color:var(--text-muted);font-size:12px">${esc(_t('最近检查：{time}', { time: fmtTime(arch.lastCheckAt || sched.lastCheckedAt) }))}${checkResultLabel(arch.lastCheckResult || sched.lastResult) ? ` · ${esc(checkResultLabel(arch.lastCheckResult || sched.lastResult))}` : ''}</div>` : ''}
+          ${arch.lastSyncAt ? `<div style="color:var(--text-muted);font-size:12px">${esc(_t('最近元数据自动同步：{time} · 增量更新 {count} 部作品', { time: fmtTime(arch.lastSyncAt), count: Number(arch.lastSyncUpdatedSeries || 0).toLocaleString() }))}</div>` : ''}
           ${arch.updating ? `
             <div style="margin-top:6px">
-              <div style="font-size:12px;color:var(--accent);margin-bottom:4px">正在更新：${esc(arch.phase || '下载/解析中')} ${arch.totalBytes > 0 ? `(${fmtBytes(arch.downloadedBytes)} / ${fmtBytes(arch.totalBytes)} · ${dlPct}%)` : ''}</div>
+              <div style="font-size:12px;color:var(--accent);margin-bottom:4px">${esc(_t('正在更新：{phase}', { phase: arch.phase || _t('下载/解析中') }))} ${arch.totalBytes > 0 ? `(${fmtBytes(arch.downloadedBytes)} / ${fmtBytes(arch.totalBytes)} · ${dlPct}%)` : ''}</div>
               <div class="progress-track"><span style="width:${dlPct || 35}%"></span></div>
             </div>` : ''}
-          ${arch.lastError ? `<div style="color:var(--danger);font-size:12px">最近错误：${esc(arch.lastError)}</div>` : ''}
-          ${arch.lastSyncError ? `<div style="color:var(--danger);font-size:12px">最近同步错误：${esc(arch.lastSyncError)}</div>` : ''}
+          ${arch.lastError ? `<div style="color:var(--danger);font-size:12px">${esc(_t('最近错误：{error}', { error: arch.lastError }))}</div>` : ''}
+          ${arch.lastSyncError ? `<div style="color:var(--danger);font-size:12px">${esc(_t('最近同步错误：{error}', { error: arch.lastSyncError }))}</div>` : ''}
         </div>
         ${archNeedsTankobonReimport ? `
         <div class="extmeta-warn-banner" id="bgm-arch-tankobon-banner" role="alert">
           <div class="extmeta-warn-banner-body">
-            <strong>⚠ 需要重新导入：</strong>
-            <span>当前 Bangumi 离线库版本早于 v6。重新导入后即可使用完整书籍关联，并自动补匹配番外、画集和第 0 卷。</span>
+            <strong>${esc(_t('⚠ 需要重新导入：'))}</strong>
+            <span>${esc(_t('当前 Bangumi 离线库版本早于 v6。重新导入后即可使用完整书籍关联，并自动补匹配番外、画集和第 0 卷。'))}</span>
           </div>
-          <button type="button" class="btn btn-sm" id="bgm-arch-reimport-tankobon-btn" ${arch.updating ? 'disabled' : ''}>重新导入离线库</button>
+          <button type="button" class="btn btn-sm" id="bgm-arch-reimport-tankobon-btn" ${arch.updating ? 'disabled' : ''}>${esc(_t('重新导入离线库'))}</button>
         </div>` : ''}
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn btn-primary" id="bgm-arch-update" ${arch.updating ? 'disabled' : ''}>${archReady ? '检查并更新离线索引库' : '一键下载并构建离线索引库'}</button>
-          ${arch.updating ? `<button type="button" class="btn" id="bgm-arch-cancel">取消下载</button>` : ''}
+          <button type="button" class="btn btn-primary" id="bgm-arch-update" ${arch.updating ? 'disabled' : ''}>${esc(archReady ? _t('检查并更新离线索引库') : _t('一键下载并构建离线索引库'))}</button>
+          ${arch.updating ? `<button type="button" class="btn" id="bgm-arch-cancel">${esc(_t('取消下载'))}</button>` : ''}
         </div>
 
         <form id="bgm-arch-sched-form" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
-            <strong style="font-size:13px">定时检查更新（服务器本机时区）</strong>
+            <strong style="font-size:13px">${esc(_t('定时检查更新（服务器本机时区）'))}</strong>
             <label class="check-row" style="font-size:12.5px">
               <input type="checkbox" id="bgm-arch-sched-enabled" ${schedState.enabled ? 'checked' : ''}>
-              <span>启用定时更新</span>
+              <span>${esc(_t('启用定时更新'))}</span>
             </label>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <select id="bgm-arch-sched-freq" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
-              <option value="weekly" ${schedState.frequency === 'weekly' ? 'selected' : ''}>每周</option>
-              <option value="monthly" ${schedState.frequency === 'monthly' ? 'selected' : ''}>每月</option>
+              <option value="weekly" ${schedState.frequency === 'weekly' ? 'selected' : ''}>${esc(_t('每周'))}</option>
+              <option value="monthly" ${schedState.frequency === 'monthly' ? 'selected' : ''}>${esc(_t('每月'))}</option>
             </select>
             <select id="bgm-arch-sched-dow" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);display:${schedState.frequency === 'weekly' ? '' : 'none'}">
-              ${weekdays.map((lbl, idx) => `<option value="${idx}" ${schedState.dayOfWeek === idx ? 'selected' : ''}>${lbl}</option>`).join('')}
+              ${weekdays.map((lbl, idx) => `<option value="${idx}" ${schedState.dayOfWeek === idx ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}
             </select>
             <select id="bgm-arch-sched-dom" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text);display:${schedState.frequency === 'monthly' ? '' : 'none'}">
-              ${Array.from({ length: 28 }, (_, i) => i + 1).map((d) => `<option value="${d}" ${schedState.dayOfMonth === d ? 'selected' : ''}>每月 ${d} 日</option>`).join('')}
+              ${Array.from({ length: 28 }, (_, i) => i + 1).map((d) => `<option value="${d}" ${schedState.dayOfMonth === d ? 'selected' : ''}>${esc(_t('每月 {day} 日', { day: d }))}</option>`).join('')}
             </select>
             <input type="time" id="bgm-arch-sched-time" value="${esc(schedState.timeOfDay)}" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
-            <button type="submit" class="btn btn-sm">保存定时</button>
+            <button type="submit" class="btn btn-sm">${esc(_t('保存定时'))}</button>
           </div>
           <div style="margin-top:6px;font-size:11.5px;color:var(--text-muted);line-height:1.5">
-            ${sched.enabled && sched.nextRunAt ? `下次计划检查：<strong>${fmtTime(sched.nextRunAt)}</strong> · ` : ''}${archSrc.source === 'official'
-              ? '官方原版每周三约 05:04 发布新快照（默认推荐周三 06:00）；'
-              : '上游每周三约 05:04 发布，中文增强镜像于周三上午完成增量翻译发布（默认推荐周四 06:00，切换数据源时若未自定义时间会自动同步对应默认日）；'}快照未更新自动跳过下载，导入新版后自动本地增量同步已匹配作品的未锁定元数据（不重下封面、不覆盖手动锁定字段）。
+            ${sched.enabled && sched.nextRunAt ? `${_t('下次计划检查：{time} · ', { time: `<strong>${fmtTime(sched.nextRunAt)}</strong>` })}` : ''}${esc(archSrc.source === 'official'
+              ? _t('官方原版每周三约 05:04 发布新快照（默认推荐周三 06:00）；快照未更新自动跳过下载，导入新版后自动本地增量同步已匹配作品的未锁定元数据（不重下封面、不覆盖手动锁定字段）。')
+              : _t('上游每周三约 05:04 发布，中文增强镜像于周三上午完成增量翻译发布（默认推荐周四 06:00，切换数据源时若未自定义时间会自动同步对应默认日）；快照未更新自动跳过下载，导入新版后自动本地增量同步已匹配作品的未锁定元数据（不重下封面、不覆盖手动锁定字段）。'))}
           </div>
         </form>
       </div>
@@ -1444,35 +1499,35 @@
       ${showOnlineEnrichBanner ? `
             <div class="extmeta-enrich-banner">
               <span class="badge ${onlineEnrichCooldown ? 'badge-danger' : onlineEnrichRunning ? 'badge-accent' : ''}">
-                ${onlineEnrichCooldown ? '在线补全已熔断保护' : onlineEnrichRunning ? '在线补全运行中' : onlineEnrich.status === 'canceled' ? '在线补全已取消' : onlineEnrich.status === 'success' ? '在线补全已完成' : '在线补全状态'}
+                ${esc(onlineEnrichCooldown ? _t('在线补全已熔断保护') : onlineEnrichRunning ? _t('在线补全运行中') : onlineEnrich.status === 'canceled' ? _t('在线补全已取消') : onlineEnrich.status === 'success' ? _t('在线补全已完成') : _t('在线补全状态'))}
               </span>
-              <span>已处理 ${onlineProcessed}${onlineTotal > 0 ? ` / ${onlineTotal}` : ''}${(onlineEnrich.matched != null || onlineEnrich.failed != null) ? ` · 命中 ${onlineMatched} · 失败 ${onlineFailed}` : ''}</span>
+              <span>${esc(_t('已处理 {processed}', { processed: onlineProcessed }))}${onlineTotal > 0 ? ` / ${onlineTotal}` : ''}${(onlineEnrich.matched != null || onlineEnrich.failed != null) ? esc(_t(' · 命中 {matched} · 失败 {failed}', { matched: onlineMatched, failed: onlineFailed })) : ''}</span>
               ${onlineHTTPStatus > 0 ? `<span class="badge badge-warn">HTTP ${onlineHTTPStatus}</span>` : ''}
-              ${onlineEnrich.cooldownUntil ? `<span class="badge badge-warn">冷却至：${fmtTime(onlineEnrich.cooldownUntil)}</span>` : ''}
+              ${onlineEnrich.cooldownUntil ? `<span class="badge badge-warn">${esc(_t('冷却至：{time}', { time: fmtTime(onlineEnrich.cooldownUntil) }))}</span>` : ''}
               ${onlineEnrich.lastError ? `<span style="color:var(--danger)">${esc(onlineEnrich.lastError)}</span>` : ''}
             </div>` : ''}
 
       <div class="card" id="extmeta-market-card">
         <div class="section-head" style="margin-bottom:8px">
-          <h3>元数据市场与源管理</h3>
-          <button type="button" class="btn btn-sm" id="extmeta-source-add-btn">+ 手动添加自定义源</button>
+          <h3>${esc(_t('元数据市场与源管理'))}</h3>
+          <button type="button" class="btn btn-sm" id="extmeta-source-add-btn">${esc(_t('+ 手动添加自定义源'))}</button>
         </div>
         <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 10px">
-          通过标准 <code>mangaalpha-repo-v1</code> 仓库清单订阅社区离线图库、标签翻译词典与脱敏映射包，也可手动接入服务器本地 SQLite 文件或兼容在线 API。
+          ${_t('通过标准 {spec} 仓库清单订阅社区离线图库、标签翻译词典与脱敏映射包，也可手动接入服务器本地 SQLite 文件或兼容在线 API。', { spec: '<code>mangaalpha-repo-v1</code>' })}
         </p>
         <div class="inline-action-bar">
-          <input type="url" id="extmeta-repo-url" value="${esc(repoDraftVal)}" placeholder="输入元数据仓库 repo.json 地址（https://.../repo.json）" style="height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
-          <button type="button" class="btn btn-primary" id="extmeta-repo-subscribe-btn">订阅仓库</button>
+          <input type="url" id="extmeta-repo-url" value="${esc(repoDraftVal)}" placeholder="${esc(_t('输入元数据仓库 repo.json 地址（https://.../repo.json）'))}" style="height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
+          <button type="button" class="btn btn-primary" id="extmeta-repo-subscribe-btn">${esc(_t('订阅仓库'))}</button>
         </div>
         <div class="extmeta-rec-row">
-          <button type="button" class="btn btn-sm btn-rec-fill" id="extmeta-repo-fill-rec">填入社区推荐仓库地址</button>
-          <span class="field-hint">点击仅预填地址，确认无误后再点击「订阅仓库」（不自动发起请求）。</span>
+          <button type="button" class="btn btn-sm btn-rec-fill" id="extmeta-repo-fill-rec">${esc(_t('填入社区推荐仓库地址'))}</button>
+          <span class="field-hint">${esc(_t('点击仅预填地址，确认无误后再点击「订阅仓库」（不自动发起请求）。'))}</span>
         </div>
 
         <div class="extmeta-subdivider">
-          <div style="font-size:13px;font-weight:600;margin-bottom:8px">已订阅仓库（${repos.length}）</div>
+          <div style="font-size:13px;font-weight:600;margin-bottom:8px">${esc(_t('已订阅仓库（{count}）', { count: repos.length }))}</div>
           ${repos.length === 0
-            ? `<div class="empty-box" style="padding:18px">暂未订阅外部元数据仓库。</div>`
+            ? `<div class="empty-box" style="padding:18px">${esc(_t('暂未订阅外部元数据仓库。'))}</div>`
             : `<div class="extmeta-repo-list">
                 ${repos.map((r) => {
                   const safeHome = extSafeHttpURL(r.homepage);
@@ -1482,19 +1537,19 @@
                         <div class="extmeta-source-title-row">
                           <strong>${esc(r.name || r.url)}</strong>
                           ${r.repoVersion ? `<span class="badge badge-accent">${esc(r.repoVersion)}</span>` : ''}
-                          ${r.enabled === false ? `<span class="badge badge-warn">已停用</span>` : ''}
+                          ${r.enabled === false ? `<span class="badge badge-warn">${esc(_t('已停用'))}</span>` : ''}
                         </div>
                         ${r.description ? `<div style="font-size:12px;color:var(--text-secondary);margin-top:3px">${esc(r.description)}</div>` : ''}
                         <div class="extmeta-repo-url"><code>${esc(r.url)}</code></div>
                         <div class="extmeta-source-meta">
-                          <span>上次同步：${fmtTime(r.lastSyncedAt)}</span>
-                          ${safeHome ? `<a href="${esc(safeHome)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">仓库主页 ↗</a>` : ''}
+                          <span>${esc(_t('上次同步：{time}', { time: fmtTime(r.lastSyncedAt) }))}</span>
+                          ${safeHome ? `<a href="${esc(safeHome)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${esc(_t('仓库主页 ↗'))}</a>` : ''}
                         </div>
-                        ${r.lastError ? `<div class="extmeta-source-err">同步错误：${esc(r.lastError)}</div>` : ''}
+                        ${r.lastError ? `<div class="extmeta-source-err">${esc(_t('同步错误：{error}', { error: r.lastError }))}</div>` : ''}
                       </div>
                       <div class="extmeta-repo-actions">
-                        <button type="button" class="btn btn-sm" data-extmeta-repo-refresh="${esc(r.id)}">刷新</button>
-                        <button type="button" class="btn btn-sm" data-extmeta-repo-del="${esc(r.id)}" data-extmeta-repo-name="${esc(r.name || r.url)}">删除</button>
+                        <button type="button" class="btn btn-sm" data-extmeta-repo-refresh="${esc(r.id)}">${esc(_t('刷新'))}</button>
+                        <button type="button" class="btn btn-sm" data-extmeta-repo-del="${esc(r.id)}" data-extmeta-repo-name="${esc(r.name || r.url)}">${esc(_t('删除'))}</button>
                       </div>
                     </div>`;
                 }).join('')}
@@ -1503,11 +1558,11 @@
 
         <div class="extmeta-subdivider" style="margin-bottom:0">
           <div class="section-head" style="margin-bottom:8px">
-            <span style="font-size:13px;font-weight:600">已配置扩展数据源（${visibleMarketSources.length}）</span>
-            <span class="badge">${visibleMarketSources.filter((s) => s.ready).length} 个已就绪</span>
+            <span style="font-size:13px;font-weight:600">${esc(_t('已配置扩展数据源（{count}）', { count: visibleMarketSources.length }))}</span>
+            <span class="badge">${esc(_t('{count} 个已就绪', { count: visibleMarketSources.filter((s) => s.ready).length }))}</span>
           </div>
           ${visibleMarketSources.length === 0
-            ? `<div class="empty-box" style="padding:18px">暂无扩展数据源，请订阅仓库或点击右上角「+ 手动添加自定义源」。</div>`
+            ? `<div class="empty-box" style="padding:18px">${esc(_t('暂无扩展数据源，请订阅仓库或点击右上角「+ 手动添加自定义源」。'))}</div>`
             : `<div class="extmeta-source-list">
                 ${visibleMarketSources.map((s) => {
                   const km = extSourceKindMeta(s.kind);
@@ -1519,11 +1574,11 @@
                   const indexedCount = Number((syncJob && (syncJob.indexedEntries ?? syncJob.indexed)) || 0);
                   const rawPhase = syncJob ? String(syncJob.phase || syncJob.status || '').trim() : '';
                   const syncPhaseLabel = ({
-                    downloading: '下载中',
-                    indexing: '建索引中',
-                    syncing: '同步中',
-                    running: '同步中',
-                  }[rawPhase] || rawPhase || '同步中');
+                    downloading: _t('下载中'),
+                    indexing: _t('建索引中'),
+                    syncing: _t('同步中'),
+                    running: _t('同步中'),
+                  }[rawPhase] || rawPhase || _t('同步中'));
                   const dict = sourceByID.get(s.tagDictSourceId);
                   const isGallery = sf.raw === 'gallery_v1';
                   const dictStatus = extGalleryDictionaryStatus(dict, activeSyncBySource.has(s.tagDictSourceId));
@@ -1535,48 +1590,48 @@
                             <strong>${esc(s.name)}</strong>
                             <span class="badge ${km.cls}">${esc(km.label)}</span>
                             ${sf.label ? `<span class="badge ${sf.cls}" title="${esc(sf.raw)}">${esc(sf.label)}</span>` : ''}
-                            <span class="badge ${s.ready ? 'badge-success' : 'badge-warn'}">${s.ready ? '已就绪' : '未就绪'}</span>
-                            <span class="badge ${s.enabled ? 'badge-accent' : ''}">${s.enabled ? '已启用' : '已停用'}</span>
-                            ${s.kind === 'offline_sqlite' && s.importCovers ? `<span class="badge badge-accent">匹配时导入内嵌封面</span>` : ''}
-                            ${s.onlineEnabled ? `<span class="badge badge-warn">在线补全已开</span>` : ''}
+                            <span class="badge ${s.ready ? 'badge-success' : 'badge-warn'}">${esc(s.ready ? _t('已就绪') : _t('未就绪'))}</span>
+                            <span class="badge ${s.enabled ? 'badge-accent' : ''}">${esc(s.enabled ? _t('已启用') : _t('已停用'))}</span>
+                            ${s.kind === 'offline_sqlite' && s.importCovers ? `<span class="badge badge-accent">${esc(_t('匹配时导入内嵌封面'))}</span>` : ''}
+                            ${s.onlineEnabled ? `<span class="badge badge-warn">${esc(_t('在线补全已开'))}</span>` : ''}
                           </div>
                           ${s.description ? `<div style="font-size:12px;color:var(--text-secondary);margin-top:4px">${esc(s.description)}</div>` : ''}
                           ${extWalWarningHTML(s)}
                           <div class="extmeta-source-meta">
-                            <span>条目数：<strong>${Number(s.entryCount || 0).toLocaleString()}</strong></span>
-                            ${Number(s.fileSize || 0) > 0 ? `<span>体积：${fmtBytes(s.fileSize)}</span>` : ''}
-                            <span>更新频率：${esc(extAutoUpdateLabel(s.autoUpdate))}</span>
-                            <span>上次更新：${fmtTime(s.lastUpdatedAt)}</span>
-                            ${isGallery ? `<span>标题策略：${esc((EXT_GALLERY_TITLE_MODES[s.titleMode] || EXT_GALLERY_TITLE_MODES.zh_clean)[0])}</span>
-                              <span>标签翻译：${esc(extTagDisplayModeLabel(s.tagDisplayMode))}${s.tagDisplayMode === 'raw' ? '' : `（${esc(dictStatus)}）`}</span>`
-                              : dict ? `<span>词典：${esc(dict.name)}（${esc(extTagDisplayModeLabel(s.tagDisplayMode))}）</span>` : ''}
+                            <span>${_t('条目数：{count}', { count: `<strong>${Number(s.entryCount || 0).toLocaleString()}</strong>` })}</span>
+                            ${Number(s.fileSize || 0) > 0 ? `<span>${esc(_t('体积：{bytes}', { bytes: fmtBytes(s.fileSize) }))}</span>` : ''}
+                            <span>${esc(_t('更新频率：{freq}', { freq: extAutoUpdateLabel(s.autoUpdate) }))}</span>
+                            <span>${esc(_t('上次更新：{time}', { time: fmtTime(s.lastUpdatedAt) }))}</span>
+                            ${isGallery ? `<span>${esc(_t('标题策略：{mode}', { mode: _t((EXT_GALLERY_TITLE_MODES[s.titleMode] || EXT_GALLERY_TITLE_MODES.zh_clean)[0]) }))}</span>
+                              <span>${esc(_t('标签翻译：{mode}', { mode: extTagDisplayModeLabel(s.tagDisplayMode) }))}${s.tagDisplayMode === 'raw' ? '' : esc(_t('（{status}）', { status: dictStatus }))}</span>`
+                              : dict ? `<span>${esc(_t('词典：{name}（{mode}）', { name: dict.name, mode: extTagDisplayModeLabel(s.tagDisplayMode) }))}</span>` : ''}
                           </div>
                           ${(s.localPath || s.downloadUrl || s.onlineApiUrl) ? `
                             <div class="extmeta-source-meta">
-                              ${s.localPath ? `<span>本地路径：<code>${esc(s.localPath)}</code></span>` : ''}
-                              ${s.downloadUrl ? `<span>下载地址：<code>${esc(s.downloadUrl)}</code></span>` : ''}
-                              ${s.onlineApiUrl ? `<span>在线 API：<code>${esc(s.onlineApiUrl)}</code></span>` : ''}
+                              ${s.localPath ? `<span>${esc(_t('本地路径：'))}<code>${esc(s.localPath)}</code></span>` : ''}
+                              ${s.downloadUrl ? `<span>${esc(_t('下载地址：'))}<code>${esc(s.downloadUrl)}</code></span>` : ''}
+                              ${s.onlineApiUrl ? `<span>${esc(_t('在线 API：'))}<code>${esc(s.onlineApiUrl)}</code></span>` : ''}
                             </div>` : ''}
                           ${syncJob ? `
                             <div class="extmeta-sync-box">
                               <div style="font-size:12px;color:var(--accent);margin-bottom:4px">
-                                同步状态：${esc(syncPhaseLabel)}
+                                ${esc(_t('同步状态：{phase}', { phase: syncPhaseLabel }))}
                                 ${syncJob.totalBytes > 0 ? ` · ${fmtBytes(syncJob.downloadedBytes)} / ${fmtBytes(syncJob.totalBytes)} (${syncPct}%)` : ''}
-                                ${indexedCount > 0 ? ` · 已建索引 ${indexedCount.toLocaleString()} 条` : ''}
+                                ${indexedCount > 0 ? esc(_t(' · 已建索引 {count} 条', { count: indexedCount.toLocaleString() })) : ''}
                               </div>
                               <div class="progress-track"><span style="width:${syncPct}%"></span></div>
                             </div>` : ''}
-                          ${s.lastError ? `<div class="extmeta-source-err">最近错误：${esc(s.lastError)}</div>` : ''}
+                          ${s.lastError ? `<div class="extmeta-source-err">${esc(_t('最近错误：{error}', { error: s.lastError }))}</div>` : ''}
                         </div>
                         <div class="extmeta-source-actions">
                           <label class="check-row" style="margin-right:4px">
                             <input type="checkbox" data-extmeta-src-toggle="${esc(s.id)}" ${s.enabled ? 'checked' : ''}>
-                            <span>启用</span>
+                            <span>${esc(_t('启用'))}</span>
                           </label>
-                          <button type="button" class="btn btn-sm" data-extmeta-src-sync="${esc(s.id)}" data-force="false" ${syncJob ? 'disabled' : ''}>${s.ready ? '检查更新' : '立即下载'}</button>
-                          <button type="button" class="btn btn-sm" data-extmeta-src-sync="${esc(s.id)}" data-force="true" ${syncJob ? 'disabled' : ''}>强制重下</button>
-                          <button type="button" class="btn btn-sm" data-extmeta-src-edit="${esc(s.id)}">配置</button>
-                          <button type="button" class="btn btn-sm" data-extmeta-src-del="${esc(s.id)}" data-extmeta-src-name="${esc(s.name)}">删除</button>
+                          <button type="button" class="btn btn-sm" data-extmeta-src-sync="${esc(s.id)}" data-force="false" ${syncJob ? 'disabled' : ''}>${esc(s.ready ? _t('检查更新') : _t('立即下载'))}</button>
+                          <button type="button" class="btn btn-sm" data-extmeta-src-sync="${esc(s.id)}" data-force="true" ${syncJob ? 'disabled' : ''}>${esc(_t('强制重下'))}</button>
+                          <button type="button" class="btn btn-sm" data-extmeta-src-edit="${esc(s.id)}">${esc(_t('配置'))}</button>
+                          <button type="button" class="btn btn-sm" data-extmeta-src-del="${esc(s.id)}" data-extmeta-src-name="${esc(s.name)}">${esc(_t('删除'))}</button>
                         </div>
                       </div>
                     </div>`;
@@ -1590,46 +1645,46 @@
 
       <details class="card" id="extmeta-export-card">
         <summary>
-          <strong>社区脱敏映射包导出（mangaalpha_mapping_v1）</strong>
-          <span class="field-hint">展开可按书库脱敏导出 .ndjson 映射包或向社区提 PR</span>
+          <strong>${esc(_t('社区脱敏映射包导出（mangaalpha_mapping_v1）'))}</strong>
+          <span class="field-hint">${esc(_t('展开可按书库脱敏导出 .ndjson 映射包或向社区提 PR'))}</span>
         </summary>
         <div class="extmeta-export-body">
           <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px">
-            将手动校对或 AI Agent 确认的高质量作品绑定导出为脱敏 <code>.ndjson</code> 映射包（仅含清洗标题、作者、目标源与条目 ID，自动过滤本地路径、IP、Token 与 URL），供自己备份或向社区仓库提 PR 共建共享。
+            ${_t('将手动校对或 AI Agent 确认的高质量作品绑定导出为脱敏 {ext} 映射包（仅含清洗标题、作者、目标源与条目 ID，自动过滤本地路径、IP、Token 与 URL），供自己备份或向社区仓库提 PR 共建共享。', { ext: '<code>.ndjson</code>' })}
           </p>
           <div class="field">
-            <label>导出书库范围</label>
+            <label>${esc(_t('导出书库范围'))}</label>
             <div class="extmeta-export-checks">
               <label class="check-row">
                 <input type="checkbox" id="extmeta-export-all-libs" ${exportDraft.allLibs ? 'checked' : ''}>
-                <span><strong>全部书库</strong></span>
+                <span><strong>${esc(_t('全部书库'))}</strong></span>
               </label>
               ${topLevelLibs.map((l) => `
                 <label class="check-row">
                   <input type="checkbox" data-extmeta-export-lib="${esc(l.id)}" value="${esc(l.id)}" ${!exportDraft.allLibs && exportDraft.libraryIds.includes(l.id) ? 'checked' : ''}>
-                  <span>${esc(l.name)}${l.enabled === false ? ' <span class="badge badge-warn">已隐藏</span>' : ''}</span>
+                  <span>${esc(l.name)}${l.enabled === false ? ` <span class="badge badge-warn">${esc(_t('已隐藏'))}</span>` : ''}</span>
                 </label>`).join('')}
             </div>
           </div>
           <div class="field">
-            <label>包含的绑定来源</label>
+            <label>${esc(_t('包含的绑定来源'))}</label>
             <div class="extmeta-export-checks">
-              <label class="check-row"><input type="checkbox" data-extmeta-export-origin="manual" value="manual" ${exportDraft.origins.includes('manual') ? 'checked' : ''}><span>手动绑定 (manual)</span></label>
-              <label class="check-row"><input type="checkbox" data-extmeta-export-origin="agent" value="agent" ${exportDraft.origins.includes('agent') ? 'checked' : ''}><span>AI Agent 绑定 (agent)</span></label>
-              <label class="check-row"><input type="checkbox" data-extmeta-export-origin="auto" value="auto" ${exportDraft.origins.includes('auto') ? 'checked' : ''}><span>自动刮削命中 (auto)</span></label>
-              <label class="check-row"><input type="checkbox" data-extmeta-export-origin="mapping" value="mapping" ${exportDraft.origins.includes('mapping') ? 'checked' : ''}><span>社区映射命中 (mapping)</span></label>
+              <label class="check-row"><input type="checkbox" data-extmeta-export-origin="manual" value="manual" ${exportDraft.origins.includes('manual') ? 'checked' : ''}><span>${esc(_t('手动绑定 (manual)'))}</span></label>
+              <label class="check-row"><input type="checkbox" data-extmeta-export-origin="agent" value="agent" ${exportDraft.origins.includes('agent') ? 'checked' : ''}><span>${esc(_t('AI Agent 绑定 (agent)'))}</span></label>
+              <label class="check-row"><input type="checkbox" data-extmeta-export-origin="auto" value="auto" ${exportDraft.origins.includes('auto') ? 'checked' : ''}><span>${esc(_t('自动刮削命中 (auto)'))}</span></label>
+              <label class="check-row"><input type="checkbox" data-extmeta-export-origin="mapping" value="mapping" ${exportDraft.origins.includes('mapping') ? 'checked' : ''}><span>${esc(_t('社区映射命中 (mapping)'))}</span></label>
             </div>
           </div>
           <div class="field">
             <label class="check-row">
               <input type="checkbox" id="extmeta-export-include-nsfw" ${exportDraft.includeNsfw ? 'checked' : ''}>
-              <span>包含 NSFW 条目（默认严格排除；公开共享前请先核对社区仓库收录规范）</span>
+              <span>${esc(_t('包含 NSFW 条目（默认严格排除；公开共享前请先核对社区仓库收录规范）'))}</span>
             </label>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-            <button type="button" class="btn btn-primary" id="extmeta-export-preview-btn">预览脱敏结果</button>
-            <a href="${esc(extSafeHttpURL(extDeriveRepoPRURL(recommendedRepoUrl)))}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">前往社区仓库提 PR ↗</a>
-            <span class="field-hint">将先在弹窗展示脱敏条数、已排除 NSFW 数与前 30 条样本，确认无误后再下载 <code>.ndjson</code>。</span>
+            <button type="button" class="btn btn-primary" id="extmeta-export-preview-btn">${esc(_t('预览脱敏结果'))}</button>
+            <a href="${esc(extSafeHttpURL(extDeriveRepoPRURL(recommendedRepoUrl)))}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">${esc(_t('前往社区仓库提 PR ↗'))}</a>
+            <span class="field-hint">${_t('将先在弹窗展示脱敏条数、已排除 NSFW 数与前 30 条样本，确认无误后再下载 {ext}。', { ext: '<code>.ndjson</code>' })}</span>
           </div>
         </div>
       </details>
@@ -1637,28 +1692,28 @@
       <div class="card" id="bgm-oauth-app-box">
         <div class="section-head" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
           <div>
-            <h3 style="margin:0 0 4px">Bangumi 进度追踪器（全局 OAuth 应用配置）</h3>
+            <h3 style="margin:0 0 4px">${esc(_t('Bangumi 进度追踪器（全局 OAuth 应用配置）'))}</h3>
             <div style="font-size:12.5px;color:var(--text-secondary)">
-              每个账号独立绑定自己的 Bangumi 进度同步；管理员和普通用户均可在个人「账号设置」中管理自己的授权、开关与同步记录。
+              ${esc(_t('每个账号独立绑定自己的 Bangumi 进度同步；管理员和普通用户均可在个人「账号设置」中管理自己的授权、开关与同步记录。'))}
             </div>
           </div>
-          <a href="/account" data-nav class="btn btn-sm btn-primary">前往「账号设置」管理我的同步 →</a>
+          <a href="/account" data-nav class="btn btn-sm btn-primary">${esc(_t('前往「账号设置」管理我的同步 →'))}</a>
         </div>
         <div style="margin-top:10px;padding:10px 12px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border)">
           <div style="font-size:12.5px;font-weight:600;color:var(--text-secondary);margin-bottom:6px">
-            全局自定义 Bangumi OAuth App（可选，默认使用官方内置应用${tr.usingCustomOAuthApp ? ' · 当前已启用自定义 App' : ''}）
+            ${esc(tr.usingCustomOAuthApp ? _t('全局自定义 Bangumi OAuth App（可选，默认使用官方内置应用 · 当前已启用自定义 App）') : _t('全局自定义 Bangumi OAuth App（可选，默认使用官方内置应用）'))}
           </div>
           <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">
-            如需覆盖全服 OAuth 应用，可在 <a href="https://bgm.tv/dev/app" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">bgm.tv/dev/app ↗</a> 自建应用（回调地址留空即可）并填入下方，对全站所有用户生效。
+            ${_t('如需覆盖全服 OAuth 应用，可在 {link} 自建应用（回调地址留空即可）并填入下方，对全站所有用户生效。', { link: '<a href="https://bgm.tv/dev/app" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">bgm.tv/dev/app ↗</a>' })}
           </div>
           <div class="inline-action-bar">
-            <input type="text" id="bgm-tracker-oauth-cid" value="${esc(trackerCustomIDDraft)}" placeholder="自定义 App ID（例如 bgm...）"
+            <input type="text" id="bgm-tracker-oauth-cid" value="${esc(trackerCustomIDDraft)}" placeholder="${esc(_t('自定义 App ID（例如 bgm...）'))}"
               style="height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
             <input type="password" id="bgm-tracker-oauth-csec" autocomplete="off" value="${esc(trackerCustomSecDraft)}"
-              placeholder="${tr.hasCustomOAuthSecret ? '已保存自定义 App Secret（留空保持不变）' : '自定义 App Secret'}"
+              placeholder="${esc(tr.hasCustomOAuthSecret ? _t('已保存自定义 App Secret（留空保持不变）') : _t('自定义 App Secret'))}"
               style="height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-card);color:var(--text)">
-            <button type="button" class="btn btn-sm" id="bgm-tracker-oauth-app-save">保存自定义 App</button>
-            ${tr.usingCustomOAuthApp ? `<button type="button" class="btn btn-sm" id="bgm-tracker-oauth-app-reset">恢复默认内置 App</button>` : ''}
+            <button type="button" class="btn btn-sm" id="bgm-tracker-oauth-app-save">${esc(_t('保存自定义 App'))}</button>
+            ${tr.usingCustomOAuthApp ? `<button type="button" class="btn btn-sm" id="bgm-tracker-oauth-app-reset">${esc(_t('恢复默认内置 App'))}</button>` : ''}
           </div>
         </div>
       </div>
@@ -1701,7 +1756,7 @@
       fillRecBtn.onclick = () => {
         repoInputEl.value = recommendedRepoUrl;
         if (typeof state === 'object' && state) state.extMetaRepoDraft = recommendedRepoUrl;
-        toast('已填入社区推荐仓库地址，请确认后点击「订阅仓库」');
+        toast(_t('已填入社区推荐仓库地址，请确认后点击「订阅仓库」'));
       };
     }
     const repoSubBtn = document.getElementById('extmeta-repo-subscribe-btn');
@@ -1709,14 +1764,14 @@
       repoSubBtn.onclick = async () => {
         const url = repoInputEl.value.trim();
         if (!url) {
-          toast('请输入元数据仓库 repo.json 地址', 'error');
+          toast(_t('请输入元数据仓库 repo.json 地址'), 'error');
           return;
         }
         repoSubBtn.disabled = true;
         try {
           await api('/admin/api/metadata/repos', { method: 'POST', body: { url } });
           if (typeof state === 'object' && state) state.extMetaRepoDraft = '';
-          toast('仓库订阅成功');
+          toast(_t('仓库订阅成功'));
           void refreshBangumi();
         } catch (err) {
           repoSubBtn.disabled = false;
@@ -1731,7 +1786,7 @@
         btn.disabled = true;
         try {
           await api(`/admin/api/metadata/repos/${encodeURIComponent(id)}/refresh`, { method: 'POST' });
-          toast('仓库已刷新');
+          toast(_t('仓库已刷新'));
           void refreshBangumi();
         } catch (err) {
           btn.disabled = false;
@@ -1743,12 +1798,12 @@
       btn.onclick = async () => {
         const id = btn.getAttribute('data-extmeta-repo-del');
         const name = btn.getAttribute('data-extmeta-repo-name') || id;
-        if (!(await confirmModal(`确认删除订阅仓库「${name}」？该仓库下的订阅源及书库链引用将一并移除。`, { title: '删除元数据仓库', confirmText: '确认删除' }))) return;
+        if (!(await confirmModal(_t('确认删除订阅仓库「{name}」？该仓库下的订阅源及书库链引用将一并移除。', { name }), { title: _t('删除元数据仓库'), confirmText: _t('确认删除') }))) return;
         if (!btn.isConnected) return;
         btn.disabled = true;
         try {
           await api(`/admin/api/metadata/repos/${encodeURIComponent(id)}`, { method: 'DELETE' });
-          toast('已删除订阅仓库');
+          toast(_t('已删除订阅仓库'));
           void refreshBangumi();
         } catch (err) {
           btn.disabled = false;
@@ -1777,7 +1832,7 @@
               ...(!src.importCoversAuto && { importCovers: src.kind === 'offline_sqlite' ? Boolean(src.importCovers) : false }),
             },
           });
-          toast(nextEnabled ? `已启用数据源「${src.name}」` : `已停用数据源「${src.name}」`);
+          toast(nextEnabled ? _t('已启用数据源「{name}」', { name: src.name }) : _t('已停用数据源「{name}」', { name: src.name }));
           void refreshBangumi();
         } catch (err) {
           cb.checked = !nextEnabled;
@@ -1797,7 +1852,7 @@
             btn.disabled = false;
             return;
           }
-          toast(force ? '已开始强制重下并重建索引' : '已开始检查并同步数据源');
+          toast(force ? _t('已开始强制重下并重建索引') : _t('已开始检查并同步数据源'));
           void refreshBangumi();
         } catch (err) {
           btn.disabled = false;
@@ -1817,12 +1872,12 @@
       btn.onclick = async () => {
         const id = btn.getAttribute('data-extmeta-src-del');
         const name = btn.getAttribute('data-extmeta-src-name') || id;
-        if (!(await confirmModal(`确认删除数据源「${name}」？`, { title: '删除数据源', confirmText: '确认删除' }))) return;
+        if (!(await confirmModal(_t('确认删除数据源「{name}」？', { name }), { title: _t('删除数据源'), confirmText: _t('确认删除') }))) return;
         if (!btn.isConnected) return;
         btn.disabled = true;
         try {
           await api(`/admin/api/metadata/sources/${encodeURIComponent(id)}`, { method: 'DELETE' });
-          toast('数据源已删除');
+          toast(_t('数据源已删除'));
           void refreshBangumi();
         } catch (err) {
           btn.disabled = false;
@@ -1874,7 +1929,7 @@
         const origins = expOriginCbs.filter((c) => c.checked).map((c) => c.value);
         const includeNsfw = expIncludeNsfwEl ? Boolean(expIncludeNsfwEl.checked) : false;
         if (origins.length === 0) {
-          toast('请至少勾选一种绑定来源', 'error');
+          toast(_t('请至少勾选一种绑定来源'), 'error');
           return;
         }
         const payload = { libraryIds, origins, includeNsfw, preview: true };
@@ -1894,7 +1949,7 @@
       const proxyUrl = document.getElementById('bgm-proxy-url').value.trim();
       try {
         await api('/admin/api/bangumi/config', { method: 'PUT', body: { proxyUrl } });
-        toast(proxyUrl ? '代理已保存并立即生效' : '已切换为直连模式');
+        toast(proxyUrl ? _t('代理已保存并立即生效') : _t('已切换为直连模式'));
         void refreshBangumi();
       } catch (err) { toast(err.message, 'error'); }
     };
@@ -1904,7 +1959,7 @@
         try {
           state.bgmProxyProbeHTML = '';
           await api('/admin/api/bangumi/config', { method: 'PUT', body: { proxyUrl: '' } });
-          toast('已清空代理并恢复直连');
+          toast(_t('已清空代理并恢复直连'));
           void refreshBangumi();
         } catch (err) { toast(err.message, 'error'); }
       };
@@ -1914,14 +1969,14 @@
       const probeBox = document.getElementById('bgm-proxy-probe-result');
       const proxyUrl = document.getElementById('bgm-proxy-url').value.trim();
       btn.disabled = true;
-      if (probeBox) probeBox.innerHTML = `<span style="color:var(--text-secondary)">正在测试 GitHub 与 api.bgm.tv 连通性…</span>`;
+      if (probeBox) probeBox.innerHTML = `<span style="color:var(--text-secondary)">${esc(_t('正在测试 GitHub 与 api.bgm.tv 连通性…'))}</span>`;
       try {
         const rep = await api('/admin/api/bangumi/proxy/test', { method: 'POST', body: { proxyUrl } });
         const fmtItem = (label, p) => p && p.ok
-          ? `<span style="color:var(--success)">✅ ${label}：连通 (${p.latencyMs} ms${p.detail ? ` · ${esc(p.detail)}` : ''})</span>`
-          : `<span style="color:var(--danger)">❌ ${label}：失败 (${esc((p && p.error) || '超时')})</span>`;
+          ? `<span style="color:var(--success)">${esc(_t('✅ {label}：连通 ({ms} ms{detail})', { label: _t(label), ms: p.latencyMs, detail: p.detail ? ` · ${p.detail}` : '' }))}</span>`
+          : `<span style="color:var(--danger)">${esc(_t('❌ {label}：失败 ({error})', { label: _t(label), error: (p && p.error) || _t('超时') }))}</span>`;
         state.bgmProxyProbeHTML = `<div style="display:flex;flex-wrap:wrap;gap:16px;padding:8px 11px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border)">
-          <span>模式：<strong>${rep.direct ? '直连' : esc(rep.proxyUrl)}</strong></span>
+          <span>${_t('模式：{mode}', { mode: `<strong>${esc(rep.direct ? _t('直连') : rep.proxyUrl)}</strong>` })}</span>
           ${fmtItem('api.bgm.tv', rep.api)}
           ${fmtItem('GitHub 离线库源', rep.archive)}
           ${rep.githubRelease ? fmtItem('GitHub 发布页', rep.githubRelease) : ''}
@@ -1953,7 +2008,7 @@
             method: 'PUT',
             body: { source, customUrl },
           });
-          toast('离线索引数据源已保存；点击「检查并更新离线索引库」即可拉取对应源');
+          toast(_t('离线索引数据源已保存；点击「检查并更新离线索引库」即可拉取对应源'));
           void refreshBangumi();
         } catch (err) { toast(err.message, 'error'); }
       };
@@ -1962,7 +2017,7 @@
     document.getElementById('bgm-arch-update').onclick = async () => {
       try {
         if (!(await startOfflineDownload('/admin/api/bangumi/archive/update', { force: false }))) return;
-        toast('已开始检查并更新离线索引库');
+        toast(_t('已开始检查并更新离线索引库'));
         void refreshBangumi();
       } catch (err) { toast(err.message, 'error'); }
     };
@@ -1976,7 +2031,7 @@
             archReimportBtn.disabled = false;
             return;
           }
-          toast('已开始重新导入 Bangumi 离线索引库');
+          toast(_t('已开始重新导入 Bangumi 离线索引库'));
           void refreshBangumi();
         } catch (err) {
           if (archReimportBtn.isConnected) archReimportBtn.disabled = false;
@@ -2009,7 +2064,7 @@
               timeOfDay: document.getElementById('bgm-arch-sched-time')?.value || '06:00',
             },
           });
-          toast('Bangumi 离线库定时更新配置已保存');
+          toast(_t('Bangumi 离线库定时更新配置已保存'));
           void refreshBangumi();
         } catch (err) { toast(err.message, 'error'); }
       };
@@ -2051,7 +2106,7 @@
       agentCopyBtn.onclick = async () => {
         const txt = buildAgentPrompt(!!state.bgmAgentIncludeNsfw);
         const ok = await copyTextSafe(txt);
-        toast(ok ? '已复制提示词，直接粘贴给你的 AI Agent 即可' : '浏览器阻止自动复制，请手动全选下方文本框复制', ok ? 'info' : 'error');
+        toast(ok ? _t('已复制提示词，直接粘贴给你的 AI Agent 即可') : _t('浏览器阻止自动复制，请手动全选下方文本框复制'), ok ? 'info' : 'error');
       };
     }
 
@@ -2065,10 +2120,10 @@
           const payload = { customOAuthClientId: cid };
           if (csec) payload.customOAuthClientSecret = csec;
           await api('/admin/api/bangumi/tracker/config', { method: 'PUT', body: payload });
-          toast('全局自定义 Bangumi OAuth App 配置已保存');
+          toast(_t('全局自定义 Bangumi OAuth App 配置已保存'));
           void refreshBangumi();
         } catch (err) {
-          toast(err.message || '保存自定义 OAuth App 失败', 'error');
+          toast(err.message || _t('保存自定义 OAuth App 失败'), 'error');
         } finally {
           oauthAppSaveBtn.disabled = false;
         }
@@ -2077,11 +2132,11 @@
     const oauthAppResetBtn = document.getElementById('bgm-tracker-oauth-app-reset');
     if (oauthAppResetBtn) {
       oauthAppResetBtn.onclick = async () => {
-        if (!(await confirmModal('确认清除自定义 App 配置并恢复官方内置 MangaAlpha 应用？', { title: '恢复内置 OAuth 应用', confirmText: '确认恢复' }))) return;
+        if (!(await confirmModal(_t('确认清除自定义 App 配置并恢复官方内置 MangaAlpha 应用？'), { title: _t('恢复内置 OAuth 应用'), confirmText: _t('确认恢复') }))) return;
         if (!oauthAppResetBtn.isConnected) return;
         try {
           await api('/admin/api/bangumi/tracker/config', { method: 'PUT', body: { clearCustomOAuthApp: true } });
-          toast('已恢复默认内置 Bangumi OAuth 应用');
+          toast(_t('已恢复默认内置 Bangumi OAuth 应用'));
           void refreshBangumi();
         } catch (err) { toast(err.message, 'error'); }
       };
@@ -2176,6 +2231,7 @@
   }
 
   function paintAdminJobs(body, pipelines = [], scans = [], covers = [], maints = [], bgmRuns = [], extScrapeRuns = [], libs = [], koboQueue = null, pollSeq = ((typeof state === 'object' && state ? (state.routeSeq || 0) : 0)), ingestLogs = []) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const pipelineList = Array.isArray(pipelines) ? pipelines : [];
     const scanList = Array.isArray(scans) ? scans : [];
     const coverList = Array.isArray(covers) ? covers : [];
@@ -2241,77 +2297,78 @@
       const singleLibID = !isMulti ? String(r.libraryId || (ids.length === 1 ? ids[0] : '') || '').trim() : '';
       const isSingle = Boolean(singleLibID);
       const libObj = isSingle ? libMap.get(singleLibID) : null;
+      const sep = _t('、');
       const targetName = r.libraryName
-        || (ids.length > 0 ? ids.map((id) => (libMap.get(id) && libMap.get(id).name) || id).join('、') : '')
+        || (ids.length > 0 ? ids.map((id) => (libMap.get(id) && libMap.get(id).name) || id).join(sep) : '')
         || (libObj && libObj.name)
         || singleLibID
-        || '全部未隐藏书库';
+        || _t('全部未隐藏书库');
       const provType = isSingle ? (r.providerType || (libObj && libObj.providerType) || '') : '';
       const wdName = isSingle ? (r.webdavAccountName || (r.providerType ? '' : (libObj && libObj.webdavAccountName)) || '') : '';
       return `<strong>${esc(targetName)}</strong>${provType ? ` <span class="badge">${esc(providerLabel(provType, wdName))}</span>` : ''}`;
     };
 
     const jobSections = [
-      ['kobo', 'Kobo 书库转换', Number(koboQueue?.queuedCount || 0) + Number(Boolean(koboQueue?.activeJob)), 0],
-      ['pipelines', '自动化流水线', pipelineList.filter(isActive).length, pipelineList.length],
-      ['scans', '书库扫描', scanList.filter(isActive).length, scanList.length],
-      ['scrapes', '元数据刮削', mergedScrapes.filter(isActive).length, mergedScrapes.length],
-      ['covers', '批量封面', coverJobs.filter(isActive).length, coverJobs.length],
-      ['maint', '归档维护', archiveMaintJobs.filter(isActive).length, archiveMaintJobs.length],
+      ['kobo', _t('Kobo 书库转换'), Number(koboQueue?.queuedCount || 0) + Number(Boolean(koboQueue?.activeJob)), 0],
+      ['pipelines', _t('自动化流水线'), pipelineList.filter(isActive).length, pipelineList.length],
+      ['scans', _t('书库扫描'), scanList.filter(isActive).length, scanList.length],
+      ['scrapes', _t('元数据刮削'), mergedScrapes.filter(isActive).length, mergedScrapes.length],
+      ['covers', _t('批量封面'), coverJobs.filter(isActive).length, coverJobs.length],
+      ['maint', _t('归档维护'), archiveMaintJobs.filter(isActive).length, archiveMaintJobs.length],
     ];
     if (ingestList.length > 0) {
-      jobSections.push(['ingest', '外部入库', ingestList.filter(isIngestActive).length, ingestList.length]);
+      jobSections.push(['ingest', _t('外部入库'), ingestList.filter(isIngestActive).length, ingestList.length]);
     }
     const ingestStatusMeta = (status) => ({
-      queued: { label: '排队中', cls: 'badge-accent' },
-      running: { label: '执行中', cls: 'badge-accent' },
-      retrying: { label: '重试中', cls: 'badge-warn' },
-      waiting_scan: { label: '等待全量扫描', cls: 'badge-warn' },
-      success: { label: '成功', cls: 'badge-success' },
-      partial: { label: '部分完成', cls: 'badge-warn' },
-      failed: { label: '失败', cls: 'badge-danger' },
-      canceled: { label: '已取消', cls: '' },
+      queued: { label: _t('排队中'), cls: 'badge-accent' },
+      running: { label: _t('执行中'), cls: 'badge-accent' },
+      retrying: { label: _t('重试中'), cls: 'badge-warn' },
+      waiting_scan: { label: _t('等待全量扫描'), cls: 'badge-warn' },
+      success: { label: _t('成功'), cls: 'badge-success' },
+      partial: { label: _t('部分完成'), cls: 'badge-warn' },
+      failed: { label: _t('失败'), cls: 'badge-danger' },
+      canceled: { label: _t('已取消'), cls: '' },
     }[status] || { label: status || '-', cls: '' });
     const ingestActionLabel = (action) => ({
-      refresh: '增量刷新',
-      delete: '删除移除',
+      refresh: _t('增量刷新'),
+      delete: _t('删除移除'),
     }[action] || action || 'refresh');
     const requestedSection = new URLSearchParams(location.search).get('section');
 
     body.innerHTML = `
-      <nav class="jobs-subnav" aria-label="后台任务分类">
+      <nav class="jobs-subnav" aria-label="${esc(_t('后台任务分类'))}">
         ${jobSections.map(([key, label, activeCount, total]) => `
           <button type="button" class="lib-pill${requestedSection === key ? ' active' : ''}" data-job-jump="${key}"
             ${requestedSection === key ? 'aria-current="location"' : ''}>
-            ${label} <span class="badge${activeCount ? ' badge-accent' : ''}">${activeCount ? `运行中 ${activeCount}` : total}</span>
+            ${esc(label)} <span class="badge${activeCount ? ' badge-accent' : ''}">${activeCount ? esc(_t('运行中 {count}', { count: activeCount })) : total}</span>
           </button>`).join('')}
       </nav>
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px">
         <span style="font-size:13px;color:var(--text-secondary)">
-          ${anyActive ? '⚡ 检测到运行中任务，正在自动同步进度…' : '当前无运行中任务（空闲时不会后台轮询刷屏）'}
+          ${esc(anyActive ? _t('⚡ 检测到运行中任务，正在自动同步进度…') : _t('当前无运行中任务（空闲时不会后台轮询刷屏）'))}
         </span>
-        <button type="button" class="btn btn-sm" id="jobs-refresh-btn">手动刷新</button>
+        <button type="button" class="btn btn-sm" id="jobs-refresh-btn">${esc(_t('手动刷新'))}</button>
       </div>
 
       <div class="card" id="job-sec-kobo" data-job-section="kobo">
-        <h3>Kobo 书库转换</h3>
+        <h3>${esc(_t('Kobo 书库转换'))}</h3>
         ${koboQueue ? `<dl class="kobo-actions">
-          <div><dt>正在转换</dt><dd>${esc(koboQueue.activeJob?.displayTitle || koboQueue.activeJob?.bookTitle || koboQueue.activeJob?.bookId || '空闲')}</dd></div>
-          <div><dt>排队</dt><dd>${koboQueue.queuedCount}</dd></div>
+          <div><dt>${esc(_t('正在转换'))}</dt><dd>${esc(koboQueue.activeJob?.displayTitle || koboQueue.activeJob?.bookTitle || koboQueue.activeJob?.bookId || _t('空闲'))}</dd></div>
+          <div><dt>${esc(_t('排队'))}</dt><dd>${koboQueue.queuedCount}</dd></div>
           <div><dt>QPS</dt><dd>${koboQueue.qps}</dd></div>
-        </dl>` : '<div class="empty-box">暂无 Kobo 转换任务。</div>'}
+        </dl>` : `<div class="empty-box">${esc(_t('暂无 Kobo 转换任务。'))}</div>`}
       </div>
 
       <div class="card" id="job-sec-pipelines" data-job-section="pipelines">
-        <h3>自动化流水线记录</h3>
-        ${pipelineList.length === 0 ? `<div class="empty-box">暂无流水线运行记录。</div>` : `
+        <h3>${esc(_t('自动化流水线记录'))}</h3>
+        ${pipelineList.length === 0 ? `<div class="empty-box">${esc(_t('暂无流水线运行记录。'))}</div>` : `
           <div class="table-wrap"><table class="data-table">
-            <thead><tr><th>书库</th><th>触发</th><th>阶段</th><th>状态</th><th>摘要 / 错误</th><th>开始时间</th><th>操作</th></tr></thead>
+            <thead><tr><th>${esc(_t('书库'))}</th><th>${esc(_t('触发'))}</th><th>${esc(_t('阶段'))}</th><th>${esc(_t('状态'))}</th><th>${esc(_t('摘要 / 错误'))}</th><th>${esc(_t('开始时间'))}</th><th>${esc(_t('操作'))}</th></tr></thead>
             <tbody>
               ${pipelineList.map((p) => `
                 <tr>
                   <td>${jobLibrary(p)}</td>
-                  <td><span class="badge">${esc(p.triggerType === 'scheduled' ? '定时' : (p.triggerType === 'sweep' ? '扫库' : '手动'))}</span></td>
+                  <td><span class="badge">${esc(p.triggerType === 'scheduled' ? _t('定时') : (p.triggerType === 'sweep' ? _t('扫库') : _t('手动')))}</span></td>
                   <td><span class="badge">${esc(pipelineStageLabel(p.stage))}</span></td>
                   <td><span class="badge ${p.status === 'success' ? 'badge-success' : p.status === 'failed' ? 'badge-danger' : 'badge-accent'}">${esc(p.status)}</span></td>
                   <td class="cell-wrap" style="font-size:12px">
@@ -2319,38 +2376,38 @@
                     ${p.error ? `<div style="color:var(--danger)">${esc(p.error)}</div>` : ''}
                   </td>
                   <td>${fmtTime(p.startedAt || p.createdAt)}</td>
-                  <td>${isActive(p) ? `<button type="button" class="btn btn-sm" data-cancel-pipeline="${esc(p.id)}">取消</button>` : ''}</td>
+                  <td>${isActive(p) ? `<button type="button" class="btn btn-sm" data-cancel-pipeline="${esc(p.id)}">${esc(_t('取消'))}</button>` : ''}</td>
                 </tr>`).join('')}
             </tbody>
           </table></div>`}
       </div>
 
       <div class="card" id="job-sec-scans" data-job-section="scans">
-        <h3>书库扫描记录</h3>
-        ${scanList.length === 0 ? `<div class="empty-box">暂无扫描记录。</div>` : `
+        <h3>${esc(_t('书库扫描记录'))}</h3>
+        ${scanList.length === 0 ? `<div class="empty-box">${esc(_t('暂无扫描记录。'))}</div>` : `
           <div class="table-wrap"><table class="data-table">
-            <thead><tr><th>书库</th><th>状态</th><th>统计</th><th>开始时间</th><th>错误信息</th><th>操作</th></tr></thead>
+            <thead><tr><th>${esc(_t('书库'))}</th><th>${esc(_t('状态'))}</th><th>${esc(_t('统计'))}</th><th>${esc(_t('开始时间'))}</th><th>${esc(_t('错误信息'))}</th><th>${esc(_t('操作'))}</th></tr></thead>
             <tbody>
               ${scanList.map((s) => `
                 <tr>
-                  <td>${jobLibrary(s)} ${s.triggerType === 'union_refresh' ? '<span class="badge badge-accent">合并刷新</span>' : ''}</td>
+                  <td>${jobLibrary(s)} ${s.triggerType === 'union_refresh' ? `<span class="badge badge-accent">${esc(_t('合并刷新'))}</span>` : ''}</td>
                   <td><span class="badge ${(s.status === 'completed' || s.status === 'success') ? 'badge-success' : s.status === 'failed' ? 'badge-danger' : 'badge-accent'}">${esc(s.status)}</span></td>
-                  <td>${s.triggerType === 'union_refresh'
-                    ? `合并系列 ${s.seriesSeen ?? 0} · 单册 ${s.booksSeen ?? 0}`
-                    : `目录 ${s.directoriesSeen ?? s.directoriesScanned ?? 0} · 系列 ${s.seriesSeen ?? s.seriesFound ?? 0} · 单册 ${s.booksSeen ?? s.booksFound ?? 0}`}</td>
+                  <td>${esc(s.triggerType === 'union_refresh'
+                    ? _t('合并系列 {series} · 单册 {books}', { series: s.seriesSeen ?? 0, books: s.booksSeen ?? 0 })
+                    : _t('目录 {dirs} · 系列 {series} · 单册 {books}', { dirs: s.directoriesSeen ?? s.directoriesScanned ?? 0, series: s.seriesSeen ?? s.seriesFound ?? 0, books: s.booksSeen ?? s.booksFound ?? 0 }))}</td>
                   <td>${fmtTime(s.startedAt)}</td>
                   <td class="cell-wrap" style="color:var(--danger);font-size:12px">${esc(s.error || '')}</td>
-                  <td>${isActive(s) ? `<button type="button" class="btn btn-sm" data-cancel-scan="${esc(s.id)}">取消</button>` : ''}</td>
+                  <td>${isActive(s) ? `<button type="button" class="btn btn-sm" data-cancel-scan="${esc(s.id)}">${esc(_t('取消'))}</button>` : ''}</td>
                 </tr>`).join('')}
             </tbody>
           </table></div>`}
       </div>
 
       <div class="card" id="job-sec-scrapes" data-job-section="scrapes">
-        <h3>元数据刮削记录</h3>
-        ${mergedScrapes.length === 0 ? `<div class="empty-box">暂无元数据刮削任务记录。</div>` : `
+        <h3>${esc(_t('元数据刮削记录'))}</h3>
+        ${mergedScrapes.length === 0 ? `<div class="empty-box">${esc(_t('暂无元数据刮削任务记录。'))}</div>` : `
           <div class="table-wrap"><table class="data-table">
-            <thead><tr><th>目标</th><th>模式 / 引擎</th><th>状态</th><th>进度</th><th>命中 / 未匹配 / 跳过</th><th>当前处理 / 开始时间</th><th>操作</th></tr></thead>
+            <thead><tr><th>${esc(_t('目标'))}</th><th>${esc(_t('模式 / 引擎'))}</th><th>${esc(_t('状态'))}</th><th>${esc(_t('进度'))}</th><th>${esc(_t('命中 / 未匹配 / 跳过'))}</th><th>${esc(_t('当前处理 / 开始时间'))}</th><th>${esc(_t('操作'))}</th></tr></thead>
             <tbody>
               ${mergedScrapes.map((r) => {
                 const rid = r.id || r.runId || '';
@@ -2362,8 +2419,8 @@
                 const engineBadge = r._engine === 'bangumi'
                   ? `<span class="badge badge-bgm">Bangumi</span>`
                   : (r.allowOnline
-                    ? `<span class="badge badge-warn">多源 · 含在线补全</span>`
-                    : `<span class="badge">多源 · 纯离线</span>`);
+                    ? `<span class="badge badge-warn">${esc(_t('多源 · 含在线补全'))}</span>`
+                    : `<span class="badge">${esc(_t('多源 · 纯离线'))}</span>`);
                 const cancelAttr = r._engine === 'bangumi' ? 'data-cancel-bgm-run' : 'data-cancel-extmeta-run';
                 return `
                   <tr>
@@ -2382,7 +2439,7 @@
                       <div>${esc(r.currentSeries || fmtTime(r.startedAt || r.createdAt))}</div>
                       ${errText ? `<div style="color:var(--danger)">${esc(errText)}</div>` : ''}
                     </td>
-                    <td>${active && rid ? `<button type="button" class="btn btn-sm" ${cancelAttr}="${esc(rid)}">取消</button>` : ''}</td>
+                    <td>${active && rid ? `<button type="button" class="btn btn-sm" ${cancelAttr}="${esc(rid)}">${esc(_t('取消'))}</button>` : ''}</td>
                   </tr>`;
               }).join('')}
             </tbody>
@@ -2390,11 +2447,11 @@
       </div>
 
       <div class="card" id="job-sec-covers" data-job-section="covers">
-        <h3>批量首卷封面任务</h3>
+        <h3>${esc(_t('批量首卷封面任务'))}</h3>
         ${coverList.length === 0
-          ? (archiveCoverJobs.length ? '' : '<div class="empty-box">暂无批量封面任务记录。</div>') : `
+          ? (archiveCoverJobs.length ? '' : `<div class="empty-box">${esc(_t('暂无批量封面任务记录。'))}</div>`) : `
           <div class="table-wrap"><table class="data-table">
-            <thead><tr><th>书库</th><th>状态</th><th>进度</th><th>生成 / 跳过 / 失败</th><th>当前处理</th><th>操作</th></tr></thead>
+            <thead><tr><th>${esc(_t('书库'))}</th><th>${esc(_t('状态'))}</th><th>${esc(_t('进度'))}</th><th>${esc(_t('生成 / 跳过 / 失败'))}</th><th>${esc(_t('当前处理'))}</th><th>${esc(_t('操作'))}</th></tr></thead>
             <tbody>
               ${coverList.map((c) => `
                 <tr>
@@ -2403,7 +2460,7 @@
                   <td>${c.processedSeries || 0} / ${c.totalSeries || 0}</td>
                   <td>${c.generatedCount || 0} / ${c.skippedCount || 0} / ${c.failedCount || 0}</td>
                   <td class="cell-wrap" style="font-size:12px;color:var(--text-muted)">${esc(c.currentSeries || fmtTime(c.startedAt))}</td>
-                  <td>${isActive(c) ? `<button type="button" class="btn btn-sm" data-cancel-cover="${esc(c.id)}">取消</button>` : ''}</td>
+                  <td>${isActive(c) ? `<button type="button" class="btn btn-sm" data-cancel-cover="${esc(c.id)}">${esc(_t('取消'))}</button>` : ''}</td>
                 </tr>`).join('')}
             </tbody>
           </table></div>`}
@@ -2411,23 +2468,23 @@
       </div>
 
       <div class="card" id="job-sec-maint" data-job-section="maint">
-        <h3>归档健康检查与维护</h3>
-        ${archiveMaintJobs.length === 0 ? `<div class="empty-box">暂无维护任务记录。</div>` : renderMaintJobRows(archiveMaintJobs)}
+        <h3>${esc(_t('归档健康检查与维护'))}</h3>
+        ${archiveMaintJobs.length === 0 ? `<div class="empty-box">${esc(_t('暂无维护任务记录。'))}</div>` : renderMaintJobRows(archiveMaintJobs)}
       </div>
 
       ${ingestList.length > 0 ? `
       <div class="card" id="job-sec-ingest" data-job-section="ingest">
-        <h3>外部入库日志（${ingestList.length}）</h3>
+        <h3>${esc(_t('外部入库日志（{count}）', { count: ingestList.length }))}</h3>
         <div class="table-wrap"><table class="data-table">
-          <thead><tr><th>来源</th><th>目标书库</th><th>操作</th><th>状态</th><th>路径摘要</th><th>增量统计</th><th>错误摘要</th><th>时间</th></tr></thead>
+          <thead><tr><th>${esc(_t('来源'))}</th><th>${esc(_t('目标书库'))}</th><th>${esc(_t('操作'))}</th><th>${esc(_t('状态'))}</th><th>${esc(_t('路径摘要'))}</th><th>${esc(_t('增量统计'))}</th><th>${esc(_t('错误摘要'))}</th><th>${esc(_t('时间'))}</th></tr></thead>
           <tbody>
             ${ingestList.map((r) => {
               const stMeta = ingestStatusMeta(r.status);
               const statsParts = [
-                `+系列 ${Number(r.seriesAdded || 0)}`,
-                `+单册 ${Number(r.booksAdded || 0)}`,
+                _t('+系列 {count}', { count: Number(r.seriesAdded || 0) }),
+                _t('+单册 {count}', { count: Number(r.booksAdded || 0) }),
               ];
-              if (Number(r.booksRemoved || 0) > 0) statsParts.push(`-单册 ${Number(r.booksRemoved)}`);
+              if (Number(r.booksRemoved || 0) > 0) statsParts.push(_t('-单册 {count}', { count: Number(r.booksRemoved) }));
               return `
                 <tr>
                   <td><span class="badge">${esc(r.source || 'external')}</span></td>
@@ -2437,7 +2494,7 @@
                   <td class="cell-wrap" style="font-size:12px">${esc(r.pathsSummary || '—')}</td>
                   <td style="font-size:12px">
                     <div>${esc(statsParts.join(' · '))}</div>
-                    ${r.scrapeTriggered ? '<span class="badge badge-accent" style="margin-top:3px">已触发离线刮削</span>' : ''}
+                    ${r.scrapeTriggered ? `<span class="badge badge-accent" style="margin-top:3px">${esc(_t('已触发离线刮削'))}</span>` : ''}
                   </td>
                   <td class="cell-wrap" style="color:var(--danger);font-size:12px">${esc(r.error || '')}</td>
                   <td style="font-size:12px;color:var(--text-muted)">${fmtTime(r.completedAt || r.createdAt)}</td>
@@ -2473,7 +2530,7 @@
     const refreshJobs = () => (typeof runAdminSubRender === 'function'
       ? runAdminSubRender('jobs', body, () => renderAdminJobs(body))
       : renderAdminJobs(body).catch((err) => {
-        if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
+        if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || _t('刷新失败'), 'error');
       }));
 
     document.getElementById('jobs-refresh-btn').onclick = () => refreshJobs();
@@ -2495,7 +2552,7 @@
         btn.disabled = true;
         try {
           await api(`/admin/api/metadata/scrape-runs/${encodeURIComponent(rid)}/cancel`, { method: 'POST' });
-          toast('已发送取消请求');
+          toast(_t('已发送取消请求'));
           void refreshJobs();
         } catch (err) {
           btn.disabled = false;
@@ -2509,7 +2566,7 @@
         btn.disabled = true;
         try {
           await api(`/admin/api/bangumi/runs/${encodeURIComponent(rid)}/cancel`, { method: 'POST' });
-          toast('已发送取消请求');
+          toast(_t('已发送取消请求'));
           void refreshJobs();
         } catch (err) {
           btn.disabled = false;
