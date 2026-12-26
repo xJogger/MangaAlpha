@@ -1550,6 +1550,8 @@ internal class BubbleDetectionCoordinator(
         const val STAGE1_BLOATED_MAX_AREA_RATIO: Float = 0.14f
         const val STAGE1_SPARSE_MIN_AREA_RATIO: Float = 0.055f
         const val STAGE1_SPARSE_MAX_STROKE_FILL_RATIO: Float = 0.14f
+        const val STAGE1_OFFCENTER_MIN_AREA_RATIO: Float = 0.09f
+        const val STAGE1_OFFCENTER_MAX_OFFSET_RATIO: Float = 0.30f
         const val STAGE1_LOCAL_WINDOW_MIN_SIDE: Float = 240f
         const val STAGE1_LOCAL_WINDOW_MAX_SIDE: Float = 520f
         const val STAGE1_LOCAL_WINDOW_PAGE_RATIO: Float = 0.28f
@@ -1581,9 +1583,16 @@ internal class BubbleDetectionCoordinator(
             val bw = max(0f, rect.width())
             val bh = max(0f, rect.height())
             val areaRatio = (bw * bh) / (safeW * safeH)
+            val tapOffsetRatio = max(
+                abs(tapX - (rect.left + bw * 0.5f)) / max(1f, bw),
+                abs(tapY - (rect.top + bh * 0.5f)) / max(1f, bh),
+            )
             val isBloated = bw > STAGE1_BLOATED_MAX_W_RATIO * safeW ||
                 bh > STAGE1_BLOATED_MAX_H_RATIO * safeH ||
                 areaRatio > STAGE1_BLOATED_MAX_AREA_RATIO ||
+                (areaRatio > STAGE1_OFFCENTER_MIN_AREA_RATIO &&
+                    min(bw, bh) > STAGE1_LOCAL_WINDOW_MAX_SIDE &&
+                    tapOffsetRatio > STAGE1_OFFCENTER_MAX_OFFSET_RATIO) ||
                 (strokeFillRatio != null &&
                     strokeFillRatio.isFinite() &&
                     areaRatio > STAGE1_SPARSE_MIN_AREA_RATIO &&

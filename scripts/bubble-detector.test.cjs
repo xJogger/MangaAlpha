@@ -11725,6 +11725,52 @@ test('v5-1c: pure JS reference forward matches bubble_core.wasm ma_unet_forward_
   }
 });
 
+test('progressive Nyquist-safe <=2x downscaling helper & off-center panel-bloated Stage-1 guard preserve cross-browser parity', async () => {
+  const { computeProgressiveDownscaleSteps } = await servicePromise;
+  const { sanitizeStage1CandidateForTapRoi, computeNaturalStickerRoi } = await stickerPromise;
+
+  // 1. Progressive downscale steps: <= 2x needs 0 intermediate canvases; > 2x halves until <= 2x.
+  assert.deepEqual(computeProgressiveDownscaleSteps(768, 768, 384, 384), []);
+  assert.deepEqual(computeProgressiveDownscaleSteps(1440, 1440, 768, 768), []);
+  assert.deepEqual(computeProgressiveDownscaleSteps(2000, 2844, 675, 960), [{ width: 1000, height: 1422 }]);
+  assert.deepEqual(computeProgressiveDownscaleSteps(795, 835, 365.6, 384), [{ width: 398, height: 418 }]);
+  assert.deepEqual(computeProgressiveDownscaleSteps(4000, 5688, 675, 960), [
+    { width: 2000, height: 2844 },
+    { width: 1000, height: 1422 },
+  ]);
+  assert.deepEqual(computeProgressiveDownscaleSteps(0, 100, 50, 50), []);
+
+  // 2. Off-center panel-bloated Stage-1 box (area > 0.09, min(w,h) > 520, tapOffset > 0.30) is clamped
+  //    to a tap-centered local window with exact tap seed lock, while large centered double-lobe boxes remain untouched.
+  const panelLeakBox = { x: 1014, y: 986, w: 791, h: 761 }; // 2000x2844 -> area=0.106, minSide=0.38, dxRatio=0.38
+  const offCenterRes = sanitizeStage1CandidateForTapRoi({
+    rect: panelLeakBox,
+    pageWidth: 2000,
+    pageHeight: 2844,
+    tapX: 1710,
+    tapY: 1578,
+  });
+  assert.equal(offCenterRes.isBloated, true);
+  assert.equal(offCenterRes.lockSeedToExactTap, true);
+  const roiSanitized = computeNaturalStickerRoi(panelLeakBox, 2000, 2844, { x: 1710, y: 1578 }, 1.48, 384);
+  assert.equal(roiSanitized.roiSpan, 768);
+  assert.ok(Math.abs(roiSanitized.tapModelX - 192) <= 1 && Math.abs(roiSanitized.tapModelY - 192) <= 1);
+
+  // Genuine large double-lobe bubble (area=0.053 <= 0.09, offset=0.24 <= 0.30) must stay untouched.
+  const doubleLobeBox = { x: 96, y: 206, w: 565, h: 536 };
+  const doubleLobeRes = sanitizeStage1CandidateForTapRoi({
+    rect: doubleLobeBox,
+    pageWidth: 2000,
+    pageHeight: 2872,
+    tapX: 240,
+    tapY: 503,
+  });
+  assert.equal(doubleLobeRes.isBloated, false);
+  assert.equal(doubleLobeRes.lockSeedToExactTap, false);
+  assert.deepEqual(doubleLobeRes.effectiveRect, doubleLobeBox);
+});
+
+
 
 
 

@@ -1354,6 +1354,107 @@ export function isImageDrawableSync(img: HTMLImageElement): boolean {
     }
 }
 
+export interface DownscaleStep {
+    width: number;
+    height: number;
+}
+
+/**
+ * Computes intermediate `<= 2x` halving steps so Canvas 2D backends without
+ * automatic mipmap prefiltering (e.g. WebKit GTK / Cairo) satisfy Nyquist sampling
+ * and preserve 1px manga panel borders and narrow double-lobe bridges when shrinking > 2x.
+ */
+export function computeProgressiveDownscaleSteps(
+    srcWidth: number,
+    srcHeight: number,
+    dstWidth: number,
+    dstHeight: number,
+): DownscaleStep[] {
+    const steps: DownscaleStep[] = [];
+    if (!(srcWidth > 0) || !(srcHeight > 0) || !(dstWidth > 0) || !(dstHeight > 0)) {
+        return steps;
+    }
+    let curW = srcWidth;
+    let curH = srcHeight;
+    const minW = Math.max(1, Math.ceil(dstWidth));
+    const minH = Math.max(1, Math.ceil(dstHeight));
+    while (curW > dstWidth * 2 || curH > dstHeight * 2) {
+        const nextW = Math.max(minW, Math.ceil(curW * 0.5));
+        const nextH = Math.max(minH, Math.ceil(curH * 0.5));
+        if (nextW >= curW && nextH >= curH) break;
+        steps.push({ width: nextW, height: nextH });
+        curW = nextW;
+        curH = nextH;
+    }
+    return steps;
+}
+
+function isRealHtmlCanvas(el: unknown): el is HTMLCanvasElement {
+    return typeof HTMLCanvasElement !== 'undefined' && el instanceof HTMLCanvasElement;
+}
+
+function drawRegionProgressive(
+    targetCanvas: HTMLCanvasElement,
+    targetCtx: CanvasRenderingContext2D,
+    img: ReadableImageSource,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+    padColor: string,
+    smoothingQuality: ImageSmoothingQuality = 'medium',
+): void {
+    const steps = isRealHtmlCanvas(targetCanvas)
+        ? computeProgressiveDownscaleSteps(sw, sh, dw, dh)
+        : [];
+    let curSrc: ReadableImageSource | HTMLCanvasElement = img;
+    let curX = sx;
+    let curY = sy;
+    let curW = sw;
+    let curH = sh;
+    let tempCanvas: HTMLCanvasElement | null = null;
+    try {
+        for (const step of steps) {
+            const nextCanvas = document.createElement('canvas');
+            nextCanvas.width = step.width;
+            nextCanvas.height = step.height;
+            const nextCtx = nextCanvas.getContext('2d', { alpha: false });
+            if (!nextCtx) {
+                nextCanvas.width = 0;
+                nextCanvas.height = 0;
+                break;
+            }
+            nextCtx.fillStyle = padColor;
+            nextCtx.fillRect(0, 0, step.width, step.height);
+            nextCtx.imageSmoothingEnabled = true;
+            nextCtx.imageSmoothingQuality = smoothingQuality;
+            nextCtx.drawImage(curSrc, curX, curY, curW, curH, 0, 0, step.width, step.height);
+            if (tempCanvas) {
+                tempCanvas.width = 0;
+                tempCanvas.height = 0;
+            }
+            tempCanvas = nextCanvas;
+            curSrc = nextCanvas;
+            curX = 0;
+            curY = 0;
+            curW = step.width;
+            curH = step.height;
+        }
+        targetCtx.imageSmoothingEnabled = true;
+        targetCtx.imageSmoothingQuality = smoothingQuality;
+        targetCtx.drawImage(curSrc, curX, curY, curW, curH, dx, dy, dw, dh);
+    } finally {
+        if (tempCanvas) {
+            tempCanvas.width = 0;
+            tempCanvas.height = 0;
+        }
+    }
+}
+
 function readRegion(
     img: ReadableImageSource,
     sx: number,
@@ -1379,9 +1480,7 @@ function readRegion(
     try {
         context.fillStyle = '#ffffff';
         context.fillRect(0, 0, width, height);
-        context.imageSmoothingEnabled = true;
-        context.imageSmoothingQuality = 'high';
-        context.drawImage(img, sx, sy, sw, sh, 0, 0, width, height);
+        drawRegionProgressive(canvas, context, img, sx, sy, sw, sh, 0, 0, width, height, '#ffffff', 'medium');
         const imageData = context.getImageData(0, 0, width, height);
         return { width, height, rgba: imageData.data, scale };
     } catch {
@@ -2512,13 +2611,11 @@ function readSquareModelRoi(
     try {
         context.fillStyle = padColor;
         context.fillRect(0, 0, size, size);
-        context.imageSmoothingEnabled = true;
-        context.imageSmoothingQuality = 'high';
         const dstX = ((roi.hdX - roi.roiX) / roi.roiSpan) * size;
         const dstY = ((roi.hdY - roi.roiY) / roi.roiSpan) * size;
         const dstW = (roi.hdW / roi.roiSpan) * size;
         const dstH = (roi.hdH / roi.roiSpan) * size;
-        context.drawImage(img, roi.hdX, roi.hdY, roi.hdW, roi.hdH, dstX, dstY, dstW, dstH);
+        drawRegionProgressive(canvas, context, img, roi.hdX, roi.hdY, roi.hdW, roi.hdH, dstX, dstY, dstW, dstH, padColor, 'medium');
         return context.getImageData(0, 0, size, size).data;
     } catch {
         return null;
@@ -2560,9 +2657,7 @@ function readHdStickerRegion(
     try {
         context.fillStyle = '#ffffff';
         context.fillRect(0, 0, width, height);
-        context.imageSmoothingEnabled = true;
-        context.imageSmoothingQuality = 'high';
-        context.drawImage(img, roi.hdX, roi.hdY, roi.hdW, roi.hdH, 0, 0, width, height);
+        drawRegionProgressive(canvas, context, img, roi.hdX, roi.hdY, roi.hdW, roi.hdH, 0, 0, width, height, '#ffffff', 'high');
         return { width, height, rgba: context.getImageData(0, 0, width, height).data };
     } catch {
         return null;
