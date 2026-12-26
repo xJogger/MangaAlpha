@@ -24,6 +24,8 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/gdrive"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
@@ -164,6 +166,7 @@ func classifyPreconvertHardError(err error) (hard bool, passwordErr bool) {
 		errors.Is(err, ErrQueueClosed) ||
 		errors.Is(err, ErrCacheCleared) ||
 		errors.Is(err, archive.ErrRangeNotSupported) ||
+		errors.Is(err, gdrive.ErrRangeNotSupported) ||
 		errors.Is(err, webdav.ErrRangeNotSupported) ||
 		errors.Is(err, webdav.ErrAuthFailed) ||
 		errors.Is(err, webdav.ErrNotFound) {
@@ -821,6 +824,15 @@ func (s *Service) enqueueComics(ctx context.Context, device database.KoboDevice,
 		if explicit {
 			s.ClearBookCooldown(book.ID)
 		}
+		if (book.Size <= 0 || book.NeedSizeCalibration) && s.archive != nil {
+			calCtx := ctx
+			if !explicit {
+				calCtx = netlimit.WithLowPriority(ctx)
+			}
+			if calibrated, calErr := s.archive.EnsureCalibratedBook(calCtx, book); calErr == nil {
+				book = calibrated
+			}
+		}
 		if err := s.Queue.Enqueue(s.comicJob(ctx, device, book, explicit)); err != nil {
 			return count, err
 		}
@@ -842,6 +854,13 @@ func (s *Service) EnsureComic(ctx context.Context, deviceID, bookID string) (str
 	}
 	if scope, _ := database.UserScopeFromContext(ctx); !scope.DisplaysLibrary(book.LibraryID) {
 		return "", sql.ErrNoRows
+	}
+	if (book.Size <= 0 || book.NeedSizeCalibration) && s.archive != nil {
+		calibrated, calErr := s.archive.EnsureCalibratedBook(ctx, book)
+		if calErr != nil {
+			return "", calErr
+		}
+		book = calibrated
 	}
 	job := s.comicJob(ctx, device, book, true)
 	convert := job.Convert
@@ -941,6 +960,11 @@ func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book
 			if s.firstPageHook() != nil {
 				onFirstPage = func(page1 []byte) {
 					capturedBook = currentBook
+					if (capturedBook.Size <= 0 || capturedBook.NeedSizeCalibration) && s.store != nil {
+						if refreshed, rErr := s.store.BookByIDAny(ctx, currentBook.ID); rErr == nil && refreshed.Size > 0 {
+							capturedBook = refreshed
+						}
+					}
 					capturedFirstPage = page1
 				}
 			}

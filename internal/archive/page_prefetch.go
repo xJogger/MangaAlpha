@@ -4,6 +4,7 @@ package archive
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -28,6 +29,7 @@ type prefetchSession struct {
 type pagePrefetcher struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+	logger *slog.Logger
 	read   func(context.Context, database.Book, int) (PageData, error)
 
 	mu      sync.Mutex
@@ -79,7 +81,10 @@ func (p *pagePrefetcher) start(book database.Book, afterPage, count int) bool {
 		p.evictOldestLocked()
 	}
 
-	sessCtx, sessCancel := context.WithTimeout(netlimit.WithLowPriority(p.ctx), pagePrefetchTimeout)
+	sessCtx, sessCancel := context.WithTimeout(
+		database.WithOptionalCacheWrites(netlimit.WithLowPriority(p.ctx), p.logger),
+		pagePrefetchTimeout,
+	)
 	p.nextSeq++
 	sess := &prefetchSession{
 		anchorPage:    afterPage,

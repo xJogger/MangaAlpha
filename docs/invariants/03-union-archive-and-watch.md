@@ -57,9 +57,9 @@
 - **守卫单测**：`internal/httpserver/v40_w2a_test.go`。
 
 ### 5.3 网络/超时/取消错误严禁误判为 `422` 格式错或密码错，取消不写占位图与 `ERROR` 日志
-- **契约红线**：归档读取经 `trackingReaderAt` 与 `isTransportOrContextError` 保留传输/超时/取消错，严禁包装成 `ErrInvalidZIP`/`ErrInvalidRAR`/`ErrInvalidEPUB` 或 `ErrArchivePasswordInvalid`；`ctx` 已取消时缩略图与归档接口直接终止，不写 `200` 占位图也不打 `ERROR` 日志。
-- **易踩坑与破坏面**：网络抖动或快速滑页取消会被误判为归档损坏/密码错、缓存脏占位图或刷爆诊断 `ERROR` 日志。
-- **守卫单测**：`internal/archive/pillar3_test.go`、`internal/httpserver/v40_w2a_test.go`、`internal/webdav/client_test.go`。
+- **契约红线**：归档读取（`internal/archive/zip.go`、`rar.go`、`gdrive_reader.go`、`range_reader.go`、`reader_opener.go`）经 `trackingReaderAt`/`rarReadTracker`、`wrapRemoteIOError` 与 `isTransportOrContextError` 保留传输/超时/取消错，严禁包装成 `ErrInvalidZIP`/`ErrInvalidRAR`/`ErrInvalidEPUB` 或 `ErrArchivePasswordInvalid`；`gdrive.Manager.OpenRawRangeByFileID` 对齐 `115`/`webdav` 限读 `io.LimitReader(expected+1)`、拒收越界/偏移 `200 OK`（返 `ErrRangeNotSupported`）与残缺 `206`（防毒化 `cache/range/`）；`internal/remotemount` 经 `wrapRemoteDoError` 脱敏同时保留 `context.Canceled`/`DeadlineExceeded` 错误链；`ctx` 已取消时缩略图与归档接口直接终止，不写 `200` 占位图也不打 `ERROR` 日志。
+- **易踩坑与破坏面**：网络抖动、残缺 `206` 短读或快速滑页取消会被误判为归档损坏/密码错、污染磁盘分块缓存、缓存脏占位图或刷爆诊断 `ERROR` 日志。
+- **守卫单测**：`internal/archive/pillar3_test.go`、`internal/gdrive/gdrive_test.go`、`internal/remotemount/review_regression_test.go`、`internal/httpserver/v40_w2a_test.go`、`internal/webdav/client_test.go`。
 
 ### 5.8 PDFium WASM 缓存与句柄归还、`watch-agent` 顶层早分流与全仓零重型 `func init()`
 - **契约红线**：

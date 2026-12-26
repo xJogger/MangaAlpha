@@ -453,6 +453,7 @@ func (s *Server) serveOPDSPageImage(w http.ResponseWriter, r *http.Request, book
 		s.archiveErrorForBookModel(r.Context(), w, book, err)
 		return
 	}
+	book = s.refreshCalibratedBook(r.Context(), book)
 
 	if isEinkOffloadRequest(r) {
 		outcome := s.einkOffloadPage(r, book.ID, page1, page.Data)

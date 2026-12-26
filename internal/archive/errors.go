@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sync"
 
+	"github.com/xJogger/fake-komga-115/internal/gdrive"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
@@ -49,6 +50,7 @@ func isTransportOrContextError(err error) bool {
 	if errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, ErrRangeNotSupported) ||
+		errors.Is(err, gdrive.ErrRangeNotSupported) ||
 		errors.Is(err, webdav.ErrRangeNotSupported) ||
 		errors.Is(err, webdav.ErrAuthFailed) ||
 		errors.Is(err, webdav.ErrNotFound) {

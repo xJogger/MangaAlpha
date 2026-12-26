@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 type nsfwStubVirtualCoverFetcher struct {
@@ -229,5 +230,60 @@ func TestInvalidateVirtualCoverRemovesDiskFileAndClearsCooldown(t *testing.T) {
 	}
 	if bytes.Equal(d1.Bytes, d2.Bytes) {
 		t.Fatal("expected refreshed cover bytes to differ from invalidated v1 bytes")
+	}
+}
+
+type priorityCaptureVirtualCoverFetcher struct {
+	data    []byte
+	called  chan bool
+	lowPrio atomic.Bool
+}
+
+func (f *priorityCaptureVirtualCoverFetcher) FetchVirtualCover(ctx context.Context, _ database.Library, _, _, _ string) (VirtualCoverResult, error) {
+	isLow := netlimit.IsLowPriority(ctx)
+	f.lowPrio.Store(isLow)
+	select {
+	case f.called <- isLow:
+	default:
+	}
+	return VirtualCoverResult{
+		Data:        f.data,
+		ContentType: "image/png",
+	}, nil
+}
+
+func TestScheduleVirtualCoverWarmMarksLowPriority(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := database.Open(filepath.Join(dir, "vcover-prio.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	svc, err := NewWithDataDir(store, filepath.Join(dir, "thumbs"), dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	fetcher := &priorityCaptureVirtualCoverFetcher{
+		data:   makeStubCoverPNG(t),
+		called: make(chan bool, 1),
+	}
+	svc.WithVirtualCoverFetcher(fetcher)
+
+	lib := database.Library{ID: "lib_vc_prio", ProviderType: database.ProviderRemoteMA, Enabled: true}
+	// WithThumbnailDefer(ctx, true) schedules background warming via scheduleVirtualCoverWarm and returns ErrCoverWarming.
+	if _, ok, err := svc.getVirtualCover(WithThumbnailDefer(ctx, true), lib, "series", "rma:series:prio-1", false); !errors.Is(err, ErrCoverWarming) || ok {
+		t.Fatalf("expected ErrCoverWarming for deferred virtual cover miss, got ok=%v err=%v", ok, err)
+	}
+	select {
+	case isLow := <-fetcher.called:
+		if !isLow {
+			t.Fatal("scheduleVirtualCoverWarm did not mark warmCtx with netlimit.WithLowPriority")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for background virtual cover warm fetch")
 	}
 }

@@ -1065,3 +1065,133 @@ func TestEPUBConcurrentModeSwitchDuringProbeDoesNotOverwriteState(t *testing.T) 
 		t.Fatalf("expected comic layout with 8 pages, got %+v", finalBook)
 	}
 }
+
+func TestUnionZeroSizeEPUBProbeCalibratesLogicalBookCoverAndLayout(t *testing.T) {
+	ctx := t.Context()
+	store, svc, dir := newTestEPUBEnv(t)
+
+	coverJPG := makeTestJPEG(t, 40, 60, color.RGBA{R: 200, G: 60, B: 40, A: 255})
+	page1JPG := makeTestJPEG(t, 40, 60, color.RGBA{R: 40, G: 160, B: 200, A: 255})
+	opf := `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Union Calibrated EPUB</dc:title>
+    <meta property="rendition:layout">pre-paginated</meta>
+  </metadata>
+  <manifest>
+    <item id="cov" href="images/cover.jpg" media-type="image/jpeg" properties="cover-image"/>
+    <item id="p1" href="text/p1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="img1" href="images/001.jpg" media-type="image/jpeg"/>
+  </manifest>
+  <spine page-progression-direction="rtl">
+    <itemref idref="p1"/>
+  </spine>
+</package>`
+	p1HTML := `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><img src="../images/001.jpg"/></body></html>`
+	raw := buildEPUBBytes(t, []epubZipEntry{
+		{name: "mimetype", data: []byte("application/epub+zip")},
+		{name: "META-INF/container.xml", data: []byte(stdContainerXML)},
+		{name: "OEBPS/content.opf", data: []byte(opf)},
+		{name: "OEBPS/images/cover.jpg", data: coverJPG},
+		{name: "OEBPS/images/001.jpg", data: page1JPG},
+		{name: "OEBPS/text/p1.xhtml", data: []byte(p1HTML)},
+	})
+
+	physRoot := filepath.Join(dir, "phys_epub")
+	physRel := filepath.Join("UnionEPUBSeries", "Vol01.epub")
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(physRoot, physRel)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(physRoot, physRel), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib_phys_ue", Name: "PhysUE", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + physRoot, RootPath: physRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s_phys_ue','lib_phys_ue','UnionEPUBSeries','UnionEPUBSeries','PhysUE/UnionEPUBSeries',1,?,?,'scan')`,
+		now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,raw_size,need_size_calibration,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b_phys_ue','s_phys_ue','lib_phys_ue',?,'UnionEPUBSeries','Vol01.epub',0,0,1,'',1,?,?,'scan')`,
+		filepath.ToSlash(physRel), now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionEPUB", true, []string{"lib_phys_ue"})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary: %v", err)
+	}
+	var unionBookID string
+	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM books WHERE library_id=?`, unionLib.ID).Scan(&unionBookID); err != nil {
+		t.Fatalf("query union book: %v", err)
+	}
+	unionBook, err := store.BookByIDAny(ctx, unionBookID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unionBook.Size != 0 {
+		t.Fatalf("expected initial union book size 0, got %d", unionBook.Size)
+	}
+
+	// Track exact database.Book snapshots passed to SaveEPUBCover.
+	var (
+		sinkMu    sync.Mutex
+		savedBook = make(map[string]database.Book)
+	)
+	sink := &recordingEPUBCoverSink{
+		onSave: func(book database.Book, data []byte) {
+			sinkMu.Lock()
+			savedBook[book.ID] = book
+			sinkMu.Unlock()
+		},
+	}
+	svc.SetEPUBCoverSink(sink)
+
+	pages, err := svc.ListPages(WithoutComicInfoCaching(ctx), unionBook)
+	if err != nil || len(pages) != 1 {
+		t.Fatalf("ListPages(unionBook) = (len=%d, err=%v), want 1 page", len(pages), err)
+	}
+
+	afterUnion, err := store.BookByIDAny(ctx, unionBookID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterUnion.Size != int64(len(raw)) || afterUnion.NeedSizeCalibration {
+		t.Fatalf("union book not calibrated: size=%d want=%d needCal=%v", afterUnion.Size, len(raw), afterUnion.NeedSizeCalibration)
+	}
+	if afterUnion.EPUBLayout != database.EPUBLayoutComic || afterUnion.EPUBLayoutVersion != BookVersion(afterUnion) {
+		t.Fatalf("union EPUB layout/version mismatch: layout=%q version=%q want=%q",
+			afterUnion.EPUBLayout, afterUnion.EPUBLayoutVersion, BookVersion(afterUnion))
+	}
+
+	sinkMu.Lock()
+	gotLogical, okLogical := savedBook[unionBookID]
+	sinkMu.Unlock()
+	if !okLogical {
+		t.Fatal("expected SaveEPUBCover to be invoked for union logical book")
+	}
+	if gotLogical.Size != int64(len(raw)) || BookVersion(gotLogical) != BookVersion(afterUnion) {
+		t.Fatalf("SaveEPUBCover received stale logical book version: got size=%d (%q), want size=%d (%q)",
+			gotLogical.Size, BookVersion(gotLogical), afterUnion.Size, BookVersion(afterUnion))
+	}
+}
+
+type recordingEPUBCoverSink struct {
+	onSave func(database.Book, []byte)
+}
+
+func (s *recordingEPUBCoverSink) NeedsEPUBCover(context.Context, database.Book) bool { return true }
+func (s *recordingEPUBCoverSink) SaveEPUBCover(_ context.Context, book database.Book, data []byte) error {
+	if s.onSave != nil {
+		s.onSave(book, data)
+	}
+	return nil
+}

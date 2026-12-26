@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
 const (
@@ -296,7 +297,7 @@ func (s *Service) scheduleVirtualCoverWarm(
 		if baseCtx == nil {
 			baseCtx = context.Background()
 		}
-		warmCtx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
+		warmCtx, cancel := context.WithTimeout(netlimit.WithLowPriority(baseCtx), 20*time.Second)
 		defer cancel()
 		_, _ = s.fetchAndCacheVirtualCover(warmCtx, lib, seriesOrBook, remoteID, diskName, diskPath, fetcher)
 	}()

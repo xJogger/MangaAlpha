@@ -1215,6 +1215,7 @@ func (s *Server) serveKomgaPageImage(w http.ResponseWriter, r *http.Request, raw
 		s.archiveErrorForBookModel(r.Context(), w, book, err)
 		return
 	}
+	book = s.refreshCalibratedBook(r.Context(), book)
 	if !raw && isEinkOffloadRequest(r) {
 		outcome := s.einkOffloadPage(r, book.ID, pageNumber, page.Data)
 		if outcome.canceled {
@@ -1249,6 +1250,15 @@ func (s *Server) serveKomgaPageImage(w http.ResponseWriter, r *http.Request, raw
 	}
 	s.archive.Prefetch(book, pageNumber, int(s.store.Int64Setting(r.Context(), "page_prefetch_count", 2)))
 	s.archive.PrefetchNextVolumeIndex(book, pageNumber, page.TotalPages)
+}
+
+func (s *Server) refreshCalibratedBook(ctx context.Context, book database.Book) database.Book {
+	if book.Size <= 0 || book.NeedSizeCalibration {
+		if refreshed, err := s.store.BookByIDAny(ctx, book.ID); err == nil && refreshed.Size > 0 {
+			return refreshed
+		}
+	}
+	return book
 }
 
 func (s *Server) writeKomgaPageImage(w http.ResponseWriter, r *http.Request, raw bool, data []byte, mimeType string, lowBandwidth bool) error {

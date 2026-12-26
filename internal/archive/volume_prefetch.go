@@ -237,7 +237,10 @@ func (p *VolumeIndexPrefetcher) process(job volumePrefetchJob) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(netlimit.WithLowPriority(p.ctx), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(
+		database.WithOptionalCacheWrites(netlimit.WithLowPriority(p.ctx), p.logger),
+		10*time.Minute,
+	)
 	defer cancel()
 	pages, err := p.buildIndex(ctx, next)
 	if err != nil {

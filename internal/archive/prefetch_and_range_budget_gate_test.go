@@ -934,3 +934,159 @@ VALUES(?,'s_prom','lib_prom',?,'c_prom',?,?,'',1,?,?,'scan')`,
 		t.Fatalf("expected foreground join to promote target.cbz ahead of blocker.cbz, got arrival order=%v", order)
 	}
 }
+
+func TestSequentialReadPageWithOptionalCacheWritesCoalescesAndPromotesPrefetch(t *testing.T) {
+	ctx := t.Context()
+	const (
+		totalPages = 6
+		blockSize  = 16384
+	)
+	cbz, payloads := buildBlockAlignedCBZ(t, totalPages, blockSize)
+
+	var (
+		mu       sync.Mutex
+		arrived  []string
+		page2Req atomic.Int32
+	)
+	record := func(tag string) {
+		mu.Lock()
+		arrived = append(arrived, tag)
+		mu.Unlock()
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start, end, ok := parseRangeHeader(r.Header.Get("Range"), int64(len(cbz)))
+		if !ok {
+			http.Error(w, "range required", http.StatusBadRequest)
+			return
+		}
+		if strings.Contains(r.URL.Path, "blocker.cbz") {
+			record("blocker")
+		} else if strings.Contains(r.URL.Path, "main.cbz") && start == blockSize {
+			page2Req.Add(1)
+			record("page2")
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(cbz)))
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(cbz[start : end+1])
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "seq_coalesce.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.SetSetting(ctx, "range_block_size", strconv.Itoa(blockSize)); err != nil {
+		t.Fatal(err)
+	}
+	cm, err := cache.New(store, filepath.Join(dir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cm.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	wdMgr := webdav.NewManager()
+	defer wdMgr.Close()
+	svc := NewServiceWithWebDAV(store, nil, wdMgr, cm, logger)
+	defer svc.Close()
+
+	if _, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{
+			ID: "wd_seq", Name: "WDSeq", BaseURL: srv.URL, RatePerSecond: 100,
+		},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib_seq", Name: "SeqLib", ProviderType: database.ProviderWebDAV,
+		WebDAVAccountID: "wd_seq", RootCID: "webdav:wd_seq:/", RootPath: "/", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s_seq','lib_seq','c_seq','S','SeqLib/S',2,?,?,'scan')`, nowStr, nowStr); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []struct{ id, file string }{
+		{"b_main", "S/main.cbz"},
+		{"b_blocker", "S/blocker.cbz"},
+	} {
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,'s_seq','lib_seq',?,'c_seq',?,?,'',1,?,?,'scan')`,
+			b.id, b.file, filepath.Base(b.file), len(cbz), nowStr, nowStr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mainBook, _ := store.BookByID(ctx, "b_main")
+	blockerBook, _ := store.BookByID(ctx, "b_blocker")
+
+	// Pre-build both ZIP indexes and clear range cache so only page block fetches compete on burst=1.
+	if _, err := svc.ListPages(WithoutComicInfoCaching(ctx), mainBook); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ListPages(WithoutComicInfoCaching(ctx), blockerBook); err != nil {
+		t.Fatal(err)
+	}
+	if err := cm.Clear(ctx, cache.TypeRange); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch WebDAV account to burst=1 (1.8 rps => 1 token every ~556ms).
+	wdMgr.RemoveAccount("wd_seq")
+	if _, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{
+			ID: "wd_seq", Name: "WDSeq", BaseURL: srv.URL, RatePerSecond: 1.8,
+		},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Consume the single burst=1 token with page 1 using real HTTP-path WithOptionalCacheWrites.
+	fgCtx := database.WithOptionalCacheWrites(WithoutComicInfoCaching(ctx), logger)
+	if p1, err := svc.ReadPage(fgCtx, mainBook, 1); err != nil || !bytes.Equal(p1.Data, payloads[0]) {
+		t.Fatalf("ReadPage(1): err=%v len=%d", err, len(p1.Data))
+	}
+	mu.Lock()
+	arrived = nil
+	mu.Unlock()
+	page2Req.Store(0)
+
+	// 1. Enqueue low-priority blocker FIRST into lowQueue.
+	var blockerWG sync.WaitGroup
+	blockerWG.Add(1)
+	go func() {
+		defer blockerWG.Done()
+		lowCtx := database.WithOptionalCacheWrites(netlimit.WithLowPriority(WithoutComicInfoCaching(ctx)), logger)
+		_, _ = svc.ReadPage(lowCtx, blockerBook, 1)
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// 2. Start pagePrefetcher for page 2 (queued SECOND behind blocker in lowQueue, with WithOptionalCacheWrites).
+	svc.Prefetch(mainBook, 1, 1)
+	time.Sleep(35 * time.Millisecond)
+
+	// 3. Foreground sequential ReadPage(2) with WithOptionalCacheWrites MUST coalesce onto
+	// pagePrefetcher's in-flight cache slot (exactly 1 remote Range fetch) AND promote it ahead of blocker!
+	p2, err := svc.ReadPage(fgCtx, mainBook, 2)
+	if err != nil || !bytes.Equal(p2.Data, payloads[1]) {
+		t.Fatalf("foreground ReadPage(2): err=%v len=%d", err, len(p2.Data))
+	}
+	blockerWG.Wait()
+
+	if gotReqs := page2Req.Load(); gotReqs != 1 {
+		t.Fatalf("expected exactly 1 remote Range request for coalesced page 2, got %d", gotReqs)
+	}
+	mu.Lock()
+	order := append([]string(nil), arrived...)
+	mu.Unlock()
+	if len(order) < 2 || order[0] != "page2" {
+		t.Fatalf("expected coalesced foreground ReadPage(2) to promote ahead of blocker, got order=%v", order)
+	}
+}

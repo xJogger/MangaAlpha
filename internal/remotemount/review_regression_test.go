@@ -863,3 +863,104 @@ func TestRemoteCatalogZipSummaryOnlyUpdateBumpsProgressAndSyncsUnion(t *testing.
 		t.Fatalf("idempotent re-sync mutated shelf_revision: (%d,%d) -> (%d,%d)", catAfter, progAfter, catThird, progThird)
 	}
 }
+
+func TestRemoteClientsPreserveContextErrorsAndSanitize(t *testing.T) {
+	ctx := t.Context()
+	store, cacheMgr := openTestEnv(t)
+
+	// Blocking upstream server that holds requests until client disconnects or test ends.
+	unblock := make(chan struct{})
+	blockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-unblock:
+		}
+	}))
+	defer blockSrv.Close()
+	defer close(unblock)
+
+	mgr := New(store, cacheMgr, slog.New(slog.NewTextHandler(io.Discard, nil)),
+		WithAllowLoopbackForTest(true),
+	)
+	defer mgr.Close()
+
+	// 1. Unit check wrapRemoteDoError preserves both ErrTransientUpstream and ctx sentinels while sanitizing secrets.
+	rawSecretErr := errors.New(`Get "https://up.example.invalid/api?token=SUPER_SECRET_TOK&api_key=MYKEY123" (/Users/alice/private.db): ` + context.Canceled.Error())
+	wrappedCancel := wrapRemoteDoError(errors.Join(rawSecretErr, context.Canceled))
+	if !errors.Is(wrappedCancel, ErrTransientUpstream) || !errors.Is(wrappedCancel, context.Canceled) {
+		t.Fatalf("wrapRemoteDoError(canceled) lost error chain: %v", wrappedCancel)
+	}
+	if strings.Contains(wrappedCancel.Error(), "SUPER_SECRET_TOK") || strings.Contains(wrappedCancel.Error(), "MYKEY123") || strings.Contains(wrappedCancel.Error(), "/Users/alice") {
+		t.Fatalf("wrapRemoteDoError leaked sensitive data: %q", wrappedCancel.Error())
+	}
+
+	wrappedDeadline := wrapRemoteDoError(errors.Join(errors.New("timeout token=SECRET999"), context.DeadlineExceeded))
+	if !errors.Is(wrappedDeadline, ErrTransientUpstream) || !errors.Is(wrappedDeadline, context.DeadlineExceeded) {
+		t.Fatalf("wrapRemoteDoError(deadline) lost error chain: %v", wrappedDeadline)
+	}
+	if strings.Contains(wrappedDeadline.Error(), "SECRET999") {
+		t.Fatalf("wrapRemoteDoError(deadline) leaked secret: %q", wrappedDeadline.Error())
+	}
+
+	// 2. Live remote_ma client paths preserve context.Canceled and context.DeadlineExceeded.
+	maAcct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "BlockMA", Kind: database.RemoteAccountKindMangaAlpha,
+		BaseURL: blockSrv.URL, AuthMode: database.RemoteAuthModeAPIKey, Secret: "ma-secret-key", RatePerSecond: 100,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, maRT, err := mgr.loadAccountRuntime(ctx, maAcct.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cancelCtx, cancelFn := context.WithCancel(ctx)
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		cancelFn()
+	}()
+	if _, err := mgr.maListLibraries(cancelCtx, maAcct, maRT); !errors.Is(err, context.Canceled) || !errors.Is(err, ErrTransientUpstream) {
+		t.Fatalf("maListLibraries canceled err = %v, want ErrTransientUpstream + context.Canceled", err)
+	}
+
+	dlCtx, dlCancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer dlCancel()
+	if _, _, err := mgr.maFetchBookPageBytes(dlCtx, maAcct, maRT, "bk-1", 1); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrTransientUpstream) {
+		t.Fatalf("maFetchBookPageBytes timeout err = %v, want ErrTransientUpstream + context.DeadlineExceeded", err)
+	}
+
+	dlCtx2, dlCancel2 := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer dlCancel2()
+	if _, err := mgr.maFetchCoverBytes(dlCtx2, maAcct, maRT, "series", "ser-1", ""); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrTransientUpstream) {
+		t.Fatalf("maFetchCoverBytes timeout err = %v, want ErrTransientUpstream + context.DeadlineExceeded", err)
+	}
+
+	// 3. Live suwayomi client paths preserve context.Canceled and context.DeadlineExceeded.
+	suwAcct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "BlockSuw", Kind: database.RemoteAccountKindSuwayomi,
+		BaseURL: blockSrv.URL, AuthMode: database.RemoteAuthModeNone, RatePerSecond: 100,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, suwRT, err := mgr.loadAccountRuntime(ctx, suwAcct.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	suwCancelCtx, suwCancelFn := context.WithCancel(ctx)
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		suwCancelFn()
+	}()
+	if _, err := mgr.suwayomiListTargets(suwCancelCtx, suwAcct, suwRT); !errors.Is(err, context.Canceled) || !errors.Is(err, ErrTransientUpstream) {
+		t.Fatalf("suwayomiListTargets canceled err = %v, want ErrTransientUpstream + context.Canceled", err)
+	}
+
+	suwDLCtx, suwDLCancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer suwDLCancel()
+	if _, _, _, _, _, err := mgr.suwayomiFetchMediaBytes(suwDLCtx, suwAcct, suwRT, "/api/v1/manga/1/thumbnail", ""); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrTransientUpstream) {
+		t.Fatalf("suwayomiFetchMediaBytes timeout err = %v, want ErrTransientUpstream + context.DeadlineExceeded", err)
+	}
+}

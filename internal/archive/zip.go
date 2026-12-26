@@ -1,3 +1,6 @@
+// Streaming ZIP/CBZ reader enforcing transport/context error isolation so network
+// or cancellation failures never map to 422 ErrInvalidZIP / ErrArchivePasswordInvalid.
+// INVARIANT(§5.3)
 package archive
 
 import (

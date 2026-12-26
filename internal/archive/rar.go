@@ -1,3 +1,6 @@
+// Streaming non-solid RAR4/RAR5 reader enforcing transport/context error isolation so
+// network or cancellation failures never map to 422 ErrInvalidRAR / ErrArchivePasswordInvalid.
+// INVARIANT(§5.3)
 package archive
 
 import (

@@ -351,6 +351,23 @@ func (s *Service) Generate(ctx context.Context, book database.Book, page []byte)
 	return s.GenerateWithOptions(ctx, book, page, false)
 }
 
+// calibratedBookMatches reports whether current matches candidate's file identity,
+// allowing a post-first-read size calibration transition (Size<=0 or NeedSizeCalibration
+// -> calibrated Size>0) without dropping the generated cover.
+func calibratedBookMatches(candidate, current database.Book) bool {
+	if candidate.ID == "" || candidate.ID != current.ID {
+		return false
+	}
+	if archive.BookVersion(candidate) == archive.BookVersion(current) {
+		return true
+	}
+	if (candidate.Size <= 0 || candidate.NeedSizeCalibration) && current.Size > 0 && !current.NeedSizeCalibration {
+		candidate.Size = current.Size
+		return archive.BookVersion(candidate) == archive.BookVersion(current)
+	}
+	return false
+}
+
 func (s *Service) GenerateWithOptions(
 	ctx context.Context,
 	book database.Book,
@@ -365,7 +382,7 @@ func (s *Service) GenerateWithOptions(
 	if err != nil {
 		return err
 	}
-	if first.ID != book.ID || archive.BookVersion(first) != archive.BookVersion(book) {
+	if !calibratedBookMatches(book, first) {
 		return nil
 	}
 	version := archive.BookVersion(first)

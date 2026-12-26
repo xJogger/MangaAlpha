@@ -454,7 +454,10 @@ func (r *WebDAVReaderAt) ReadAt(p []byte, off int64) (int, error) {
 			return written, err
 		}
 		if blockOffset >= int64(len(block)) {
-			return written, io.ErrUnexpectedEOF
+			return written, wrapRemoteIOError(fmt.Errorf(
+				"webdav: short range block %d: got %d bytes, need offset %d: %w",
+				blockIndex, len(block), blockOffset, io.ErrUnexpectedEOF,
+			))
 		}
 		n := copy(p[written:], block[blockOffset:])
 		written += n

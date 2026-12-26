@@ -146,6 +146,35 @@ func verifyMAInstanceID(localID, headerID, bodyID string) (string, error) {
 	return upstreamID, nil
 }
 
+type sanitizedTransientError struct {
+	msg    string
+	causes []error
+}
+
+func (e *sanitizedTransientError) Error() string   { return e.msg }
+func (e *sanitizedTransientError) Unwrap() []error { return e.causes }
+
+// wrapRemoteDoError wraps transport/stream errors with ErrTransientUpstream and
+// sanitizes the error text while preserving context.Canceled / context.DeadlineExceeded
+// in the unwrap chain so callers never log canceled reads as 502 ERRORs. INVARIANT(§5.3)
+func wrapRemoteDoError(err error) error {
+	if err == nil {
+		return nil
+	}
+	causes := make([]error, 1, 3)
+	causes[0] = ErrTransientUpstream
+	if errors.Is(err, context.Canceled) {
+		causes = append(causes, context.Canceled)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		causes = append(causes, context.DeadlineExceeded)
+	}
+	return &sanitizedTransientError{
+		msg:    ErrTransientUpstream.Error() + ": " + diagnostics.SanitizeText(err.Error()),
+		causes: causes,
+	}
+}
+
 func classifyMAHTTPError(statusCode int, body []byte) error {
 	var env maErrorEnvelope
 	if len(body) > 0 && json.Unmarshal(body, &env) == nil {
@@ -196,13 +225,13 @@ func (m *Manager) maListLibraries(ctx context.Context, acct database.RemoteAccou
 
 	resp, err := rt.controlClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+		return nil, wrapRemoteDoError(err)
 	}
 	defer resp.Body.Close()
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxControlResponseSize))
 	if readErr != nil {
-		return nil, fmt.Errorf("%w: %v", ErrTransientUpstream, readErr)
+		return nil, wrapRemoteDoError(readErr)
 	}
 	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
 		return nil, loopErr
@@ -272,13 +301,13 @@ func (m *Manager) maFetchSnapshotPage(
 
 	resp, err := rt.controlClient.Do(req)
 	if err != nil {
-		return maSnapshotResponse{}, "", fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+		return maSnapshotResponse{}, "", wrapRemoteDoError(err)
 	}
 	defer resp.Body.Close()
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxControlResponseSize))
 	if readErr != nil {
-		return maSnapshotResponse{}, "", fmt.Errorf("%w: %v", ErrTransientUpstream, readErr)
+		return maSnapshotResponse{}, "", wrapRemoteDoError(readErr)
 	}
 	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
 		return maSnapshotResponse{}, "", loopErr
@@ -357,13 +386,13 @@ func (m *Manager) maFetchPagesEndpoint(
 
 	resp, err := rt.controlClient.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+		return nil, 0, wrapRemoteDoError(err)
 	}
 	defer resp.Body.Close()
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxControlResponseSize))
 	if readErr != nil {
-		return nil, resp.StatusCode, fmt.Errorf("%w: %v", ErrTransientUpstream, readErr)
+		return nil, resp.StatusCode, wrapRemoteDoError(readErr)
 	}
 	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
 		return nil, resp.StatusCode, loopErr
@@ -489,7 +518,7 @@ func (m *Manager) maFetchBookPageBytes(
 
 	resp, err := rt.mediaClient.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+		return nil, "", wrapRemoteDoError(err)
 	}
 	defer resp.Body.Close()
 
@@ -506,7 +535,7 @@ func (m *Manager) maFetchBookPageBytes(
 
 	data, err := io.ReadAll(io.LimitReader(idleReader, maxRemoteImageBytes+1))
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: %v", ErrTransientUpstream, err)
+		return nil, "", wrapRemoteDoError(err)
 	}
 	if len(data) > maxRemoteImageBytes {
 		return nil, "", fmt.Errorf("%w: page exceeds max bytes", ErrInvalidRemoteImage)
@@ -558,7 +587,7 @@ func (m *Manager) maFetchCoverBytes(
 
 	resp, err := rt.mediaClient.Do(req)
 	if err != nil {
-		return VirtualCoverData{}, fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+		return VirtualCoverData{}, wrapRemoteDoError(err)
 	}
 	defer resp.Body.Close()
 
@@ -579,7 +608,7 @@ func (m *Manager) maFetchCoverBytes(
 
 	data, err := io.ReadAll(io.LimitReader(idleReader, maxRemoteImageBytes+1))
 	if err != nil {
-		return VirtualCoverData{}, fmt.Errorf("%w: %v", ErrTransientUpstream, err)
+		return VirtualCoverData{}, wrapRemoteDoError(err)
 	}
 	if len(data) > maxRemoteImageBytes {
 		return VirtualCoverData{}, fmt.Errorf("%w: cover exceeds max bytes", ErrInvalidRemoteImage)
@@ -624,13 +653,13 @@ func (m *Manager) maUnlockBook(
 
 	resp, err := rt.controlClient.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+		return 0, wrapRemoteDoError(err)
 	}
 	defer resp.Body.Close()
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if readErr != nil {
-		return 0, fmt.Errorf("%w: %v", ErrTransientUpstream, readErr)
+		return 0, wrapRemoteDoError(readErr)
 	}
 	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
 		return 0, loopErr
@@ -706,7 +735,7 @@ func (m *Manager) maOpenBookFileStream(
 	if err != nil {
 		stopClose()
 		cancel()
-		return VirtualBookStream{}, fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+		return VirtualBookStream{}, wrapRemoteDoError(err)
 	}
 	if _, loopErr := verifyMAInstanceID(localID, resp.Header.Get(HeaderMAInstanceID), ""); loopErr != nil {
 		_ = resp.Body.Close()

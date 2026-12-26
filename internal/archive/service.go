@@ -119,6 +119,7 @@ func NewServiceWithWebDAV(
 	service.pagePrefetch = newPagePrefetcher(func(ctx context.Context, book database.Book, page int) (PageData, error) {
 		return service.readPage(WithoutComicInfoCaching(ctx), book, page, true)
 	})
+	service.pagePrefetch.logger = logger
 	service.volumePrefetch = newVolumeIndexPrefetcher(
 		store, func(ctx context.Context, book database.Book) ([]PageEntry, error) {
 			return service.ListPages(WithPhysicalArchiveOnly(WithoutComicInfoCaching(ctx)), book)
@@ -422,6 +423,7 @@ func (s *Service) listPagesDirect(ctx context.Context, book database.Book) ([]Pa
 	} else if vErr != nil {
 		return nil, vErr
 	}
+	book = s.refreshCalibratedBook(ctx, book)
 	if IsPDF(book.Name) {
 		return s.pdf.listPages(ctx, book)
 	}
@@ -512,30 +514,33 @@ func (s *Service) readPageDirect(ctx context.Context, book database.Book, pageNu
 		}
 	} else if vErr != nil {
 		err = vErr
-	} else if IsPDF(book.Name) {
-		page, err = s.pdf.readPage(ctx, book, pageNumber)
 	} else {
-		var pages []PageEntry
-		pages, err = s.listPagesDirect(ctx, book)
-		if err == nil {
-			book = s.refreshCalibratedBook(ctx, book)
-			if pageNumber < 1 || pageNumber > len(pages) {
-				err = sql.ErrNoRows
-			} else {
-				entry := pages[pageNumber-1]
-				format := entry.Format
-				if format == "" {
-					format = archiveFormat(book.Name)
-				}
-				switch format {
-				case formatZIP:
-					page, err = s.zip.readIndexedPage(ctx, book, entry, pageNumber, len(pages))
-				case formatRAR:
-					page, err = s.rar.readIndexedPage(ctx, book, entry, pageNumber, len(pages))
-				case formatEPUB:
-					page, err = s.epub.readIndexedPage(ctx, book, entry, pageNumber, len(pages))
-				default:
-					err = ErrUnsupportedArchive
+		book = s.refreshCalibratedBook(ctx, book)
+		if IsPDF(book.Name) {
+			page, err = s.pdf.readPage(ctx, book, pageNumber)
+		} else {
+			var pages []PageEntry
+			pages, err = s.listPagesDirect(ctx, book)
+			if err == nil {
+				book = s.refreshCalibratedBook(ctx, book)
+				if pageNumber < 1 || pageNumber > len(pages) {
+					err = sql.ErrNoRows
+				} else {
+					entry := pages[pageNumber-1]
+					format := entry.Format
+					if format == "" {
+						format = archiveFormat(book.Name)
+					}
+					switch format {
+					case formatZIP:
+						page, err = s.zip.readIndexedPage(ctx, book, entry, pageNumber, len(pages))
+					case formatRAR:
+						page, err = s.rar.readIndexedPage(ctx, book, entry, pageNumber, len(pages))
+					case formatEPUB:
+						page, err = s.epub.readIndexedPage(ctx, book, entry, pageNumber, len(pages))
+					default:
+						err = ErrUnsupportedArchive
+					}
 				}
 			}
 		}
@@ -578,23 +583,85 @@ func (s *Service) refreshCalibratedBook(ctx context.Context, book database.Book)
 }
 
 func (s *Service) syncCalibratedUnionBookSize(ctx context.Context, book, cand database.Book) database.Book {
-	if s.store == nil || book.Size > 0 {
+	if s.store == nil || (book.Size > 0 && !book.NeedSizeCalibration) {
 		return book
 	}
-	if refreshed, err := s.store.BookByID(ctx, book.ID); err == nil && refreshed.Size > 0 {
-		book.Size = refreshed.Size
-		return book
+	if refreshed, err := s.store.BookByIDAny(ctx, book.ID); err == nil && refreshed.Size > 0 {
+		return refreshed
 	}
 	if cand.ID != "" && cand.ID != book.ID {
-		if refreshedCand, err := s.store.BookByID(ctx, cand.ID); err == nil && refreshedCand.Size > 0 {
+		if refreshedCand, err := s.store.BookByIDAny(ctx, cand.ID); err == nil && refreshedCand.Size > 0 {
 			book.Size = refreshedCand.Size
+			book.NeedSizeCalibration = false
 			return book
 		}
 	}
 	if cand.Size > 0 {
 		book.Size = cand.Size
+		book.NeedSizeCalibration = false
 	}
 	return book
+}
+
+// EnsureCalibratedBook resolves and persists physical size metadata for books
+// stored with Size<=0 or NeedSizeCalibration=true without reading archive bytes
+// (metadata-only StatFileSize / file Stat). Virtual remote books are returned as-is.
+func (s *Service) EnsureCalibratedBook(ctx context.Context, book database.Book) (database.Book, error) {
+	if s == nil || (book.Size > 0 && !book.NeedSizeCalibration) {
+		return book, nil
+	}
+	if refreshed := s.refreshCalibratedBook(ctx, book); refreshed.Size > 0 && !refreshed.NeedSizeCalibration {
+		return refreshed, nil
+	}
+	if _, isVirtual, vErr := s.resolveVirtualLibrary(ctx, book); isVirtual {
+		if vErr != nil {
+			return book, vErr
+		}
+		return book, nil
+	} else if vErr != nil {
+		return book, vErr
+	}
+	ctx = withServiceLifecycle(WithPhysicalArchiveOnly(withLogicalBookContext(ctx, book)), s.lifecycle)
+	candidates, isUnion, err := s.resolveCandidates(ctx, book)
+	if err != nil {
+		if errors.Is(err, ErrVirtualRemoteBook) {
+			return book, nil
+		}
+		return book, err
+	}
+	blockSize := int64(1 << 20)
+	if s.store != nil {
+		blockSize = s.store.Int64Setting(ctx, "range_block_size", 1<<20)
+	}
+	var lastErr error
+	for idx, cand := range candidates {
+		readerAt, actualSize, oErr := openBookReaderAtWithSize(
+			ctx, cand, s.store, s.zip.client, s.zip.webdav, s.gdrive, s.zip.cache, s.logger, blockSize,
+		)
+		if oErr == nil {
+			_ = readerAt.Close()
+			if isUnion {
+				cand = s.refreshCalibratedBook(ctx, cand)
+				book = s.syncCalibratedUnionBookSize(ctx, book, cand)
+				if book.Size <= 0 && actualSize > 0 {
+					book.Size = actualSize
+				}
+				book.NeedSizeCalibration = false
+				return book, nil
+			}
+			refreshed := s.refreshCalibratedBook(ctx, book)
+			if refreshed.Size <= 0 && actualSize > 0 {
+				refreshed.Size = actualSize
+				refreshed.NeedSizeCalibration = false
+			}
+			return refreshed, nil
+		}
+		lastErr = oErr
+		if !shouldFallbackReplica(oErr) || idx+1 >= len(candidates) {
+			return book, oErr
+		}
+	}
+	return book, lastErr
 }
 
 func (s *Service) syncUnionIndexSummary(ctx context.Context, unionBook database.Book, epubMode string, pageCount int, duration time.Duration) {
@@ -787,6 +854,9 @@ func (s *Service) readPage(ctx context.Context, book database.Book, pageNumber i
 
 func (s *Service) Prefetch(book database.Book, afterPage, count int) {
 	if count > 0 && !IsPDF(book.Name) {
+		if book.Size <= 0 || book.NeedSizeCalibration {
+			book = s.refreshCalibratedBook(context.Background(), book)
+		}
 		s.pagePrefetch.start(book, afterPage, count)
 	}
 }

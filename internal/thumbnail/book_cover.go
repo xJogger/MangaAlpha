@@ -791,10 +791,11 @@ func (s *Service) GenerateBookThumbnailWithOptions(ctx context.Context, book dat
 	if err != nil {
 		return err
 	}
-	version := archive.BookVersion(book)
-	if version != archive.BookVersion(current) {
+	if !calibratedBookMatches(book, current) {
 		return nil
 	}
+	book = current
+	version := archive.BookVersion(current)
 	if item, ok, err := s.bookThumbnail(ctx, book); err != nil {
 		return err
 	} else if ok && !force {

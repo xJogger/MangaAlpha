@@ -184,7 +184,7 @@ func (m *Manager) suwayomiEnsureSimpleLogin(
 
 		resp, err := rt.controlClient.Do(req)
 		if err != nil {
-			return "", fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+			return "", wrapRemoteDoError(err)
 		}
 		defer resp.Body.Close()
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
@@ -300,13 +300,13 @@ func (m *Manager) suwayomiEnsureBearerToken(
 
 		resp, err := rt.controlClient.Do(req)
 		if err != nil {
-			return "", fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+			return "", wrapRemoteDoError(err)
 		}
 		defer resp.Body.Close()
 
 		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		if readErr != nil {
-			return "", fmt.Errorf("%w: %v", ErrTransientUpstream, readErr)
+			return "", wrapRemoteDoError(readErr)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			if isTransientHTTPStatus(resp.StatusCode) {
@@ -467,12 +467,12 @@ func (m *Manager) suwayomiDoGraphQL(
 
 		resp, err := rt.controlClient.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+			return nil, wrapRemoteDoError(err)
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxControlResponseSize))
 		_ = resp.Body.Close()
 		if readErr != nil {
-			return nil, fmt.Errorf("%w: %v", ErrTransientUpstream, readErr)
+			return nil, wrapRemoteDoError(readErr)
 		}
 
 		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && attempt == 0 && canRelogin {
@@ -748,7 +748,7 @@ func (m *Manager) suwayomiFetchMediaBytes(
 		resp, err := rt.mediaClient.Do(req)
 		if err != nil {
 			cancel()
-			return nil, "", "", false, 0, fmt.Errorf("%w: %s", ErrTransientUpstream, diagnostics.SanitizeText(err.Error()))
+			return nil, "", "", false, 0, wrapRemoteDoError(err)
 		}
 
 		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && attempt == 0 && canRelogin {
@@ -786,7 +786,7 @@ func (m *Manager) suwayomiFetchMediaBytes(
 		_ = resp.Body.Close()
 		cancel()
 		if readErr != nil {
-			return nil, "", "", false, resp.StatusCode, fmt.Errorf("%w: %v", ErrTransientUpstream, readErr)
+			return nil, "", "", false, resp.StatusCode, wrapRemoteDoError(readErr)
 		}
 		if len(raw) > maxRemoteImageBytes {
 			return nil, "", "", false, resp.StatusCode, fmt.Errorf("%w: media exceeds max bytes", ErrInvalidRemoteImage)

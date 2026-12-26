@@ -375,9 +375,21 @@ func (e *epubService) probeAndPersist(
 		return epubIndexRecord{}, nil, err
 	}
 	defer readerAt.Close()
-	if actualSize > 0 && actualSize != book.Size {
+	if actualSize > 0 && (actualSize != book.Size || book.NeedSizeCalibration) {
 		book.Size = actualSize
+		book.NeedSizeCalibration = false
 		version = bookVersion(book)
+	}
+	if logical.ID != "" && logical.ID != book.ID && (logical.Size <= 0 || logical.NeedSizeCalibration) {
+		if e.store != nil {
+			if refreshed, rErr := e.store.BookByIDAny(ctx, logical.ID); rErr == nil && refreshed.Size > 0 {
+				logical = refreshed
+			}
+		}
+		if logical.Size <= 0 && actualSize > 0 {
+			logical.Size = actualSize
+			logical.NeedSizeCalibration = false
+		}
 	}
 
 	dir, err := loadEPUBDirectory(comicInfoKey{book.ID, version}, readerAt, actualSize)

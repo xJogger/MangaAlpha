@@ -463,11 +463,11 @@ WHERE ubs.source_book_id=?`, bookID)
 
 			for _, target := range targets {
 				if target.isWinner {
-					if _, err := tx.ExecContext(txCtx, `UPDATE books SET size=? WHERE id=?`, plainSize, target.unionBookID); err != nil {
+					if _, err := tx.ExecContext(txCtx, `UPDATE books SET size=?,need_size_calibration=0 WHERE id=?`, plainSize, target.unionBookID); err != nil {
 						return err
 					}
 				} else {
-					if _, err := tx.ExecContext(txCtx, `UPDATE books SET size=? WHERE id=? AND size=0`, plainSize, target.unionBookID); err != nil {
+					if _, err := tx.ExecContext(txCtx, `UPDATE books SET size=?,need_size_calibration=0 WHERE id=? AND size=0`, plainSize, target.unionBookID); err != nil {
 						return err
 					}
 				}

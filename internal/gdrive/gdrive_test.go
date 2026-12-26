@@ -1,8 +1,10 @@
 package gdrive
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -740,8 +742,9 @@ func TestManager_PerAccountUseProxySplitAndDynamicToggle(t *testing.T) {
 	}
 	rejectToken.Store("")
 
-	if fsCfg := fs.GetConfig(mgr.rcloneContext(ctx, false)); fsCfg.HTTPProxy != "" {
-		t.Fatalf("expected empty rclone HTTPProxy when useProxy=false, got %q", fsCfg.HTTPProxy)
+	if fsCfg := fs.GetConfig(mgr.rcloneContext(ctx, false)); fsCfg.HTTPProxy == "" ||
+		fsCfg.HTTPProxy == proxy1.URL || !strings.Contains(fsCfg.HTTPProxy, "@127.0.0.1:") {
+		t.Fatalf("expected loopback direct-bypass relay in rclone HTTPProxy when useProxy=false, got %q", fsCfg.HTTPProxy)
 	}
 	if connectHits1.Load() != connectSnap || httpHits1.Load() != httpSnap {
 		t.Fatalf("direct account leaked requests to proxy1: connect %d->%d http %d->%d",
@@ -761,8 +764,9 @@ func TestManager_PerAccountUseProxySplitAndDynamicToggle(t *testing.T) {
 	if got := mgrWithTestProxy.effectiveProxy(true); got != proxy2.URL {
 		t.Fatalf("effectiveProxy(true) expected rcloneTestProxy %q, got %q", proxy2.URL, got)
 	}
-	if fsCfg := fs.GetConfig(mgrWithTestProxy.rcloneContext(ctx, false)); fsCfg.HTTPProxy != "" {
-		t.Fatalf("rcloneContext(false) must ignore rcloneTestProxy, got %q", fsCfg.HTTPProxy)
+	if fsCfg := fs.GetConfig(mgrWithTestProxy.rcloneContext(ctx, false)); fsCfg.HTTPProxy == "" ||
+		fsCfg.HTTPProxy == proxy1.URL || fsCfg.HTTPProxy == proxy2.URL || !strings.Contains(fsCfg.HTTPProxy, "@127.0.0.1:") {
+		t.Fatalf("rcloneContext(false) must use loopback direct relay instead of rcloneTestProxy/proxy1, got %q", fsCfg.HTTPProxy)
 	}
 
 	// 3. Dynamic toggle on the same account: true -> false -> true (with proxy1 -> proxy2)
@@ -833,77 +837,6 @@ func TestManager_PerAccountUseProxySplitAndDynamicToggle(t *testing.T) {
 	}
 }
 
-var (
-	sharedDirectHarnessOnce        sync.Once
-	sharedDirectHarnessURL         string
-	sharedDirectHarnessTarget      atomic.Value // string
-	sharedDirectHarnessConnectHits atomic.Int32
-	sharedDirectHarnessHTTPHits    atomic.Int32
-)
-
-// ensureSharedDirectConnectHarness provides a process-lived local CONNECT tunnel for
-// Go's http.ProxyFromEnvironment (which caches HTTPS_PROXY once per process via sync.Once),
-// so repeated test runs (-count=N) with useProxy=false always reach the active mock TLS server.
-func ensureSharedDirectConnectHarness(t *testing.T, tlsTargetAddr string) (string, *atomic.Int32, *atomic.Int32) {
-	t.Helper()
-	sharedDirectHarnessTarget.Store(tlsTargetAddr)
-	sharedDirectHarnessConnectHits.Store(0)
-	sharedDirectHarnessHTTPHits.Store(0)
-
-	sharedDirectHarnessOnce.Do(func() {
-		forwardTransport := &http.Transport{Proxy: nil}
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodConnect {
-				sharedDirectHarnessConnectHits.Add(1)
-				target, _ := sharedDirectHarnessTarget.Load().(string)
-				hj, ok := w.(http.Hijacker)
-				if !ok || target == "" {
-					http.Error(w, "connect target unavailable", http.StatusBadGateway)
-					return
-				}
-				up, err := net.DialTimeout("tcp", target, 5*time.Second)
-				if err != nil {
-					http.Error(w, err.Error(), http.StatusBadGateway)
-					return
-				}
-				clientConn, _, err := hj.Hijack()
-				if err != nil {
-					_ = up.Close()
-					return
-				}
-				_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-				go func() {
-					_, _ = io.Copy(up, clientConn)
-					_ = up.Close()
-				}()
-				go func() {
-					_, _ = io.Copy(clientConn, up)
-					_ = clientConn.Close()
-				}()
-				return
-			}
-			sharedDirectHarnessHTTPHits.Add(1)
-			outReq := r.Clone(r.Context())
-			outReq.RequestURI = ""
-			resp, err := forwardTransport.RoundTrip(outReq)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadGateway)
-				return
-			}
-			defer resp.Body.Close()
-			for k, vals := range resp.Header {
-				for _, v := range vals {
-					w.Header().Add(k, v)
-				}
-			}
-			w.WriteHeader(resp.StatusCode)
-			_, _ = io.Copy(w, resp.Body)
-		}))
-		sharedDirectHarnessURL = srv.URL
-	})
-	return sharedDirectHarnessURL, &sharedDirectHarnessConnectHits, &sharedDirectHarnessHTTPHits
-}
-
 func TestManager_LazyDriveFsDetachedContextSurvivesCancelAndRefreshesToken(t *testing.T) {
 	origMargin := tokenExpirySafetyMargin
 	tokenExpirySafetyMargin = 10 * time.Second
@@ -970,9 +903,6 @@ func TestManager_LazyDriveFsDetachedContextSurvivesCancelAndRefreshesToken(t *te
 				if strings.HasSuffix(r.URL.Path, "/files") {
 					q := r.URL.Query().Get("q")
 					if strings.Contains(q, "'root-id' in parents") || strings.Contains(q, "'root' in parents") {
-						// On Round 2, wait until initialExpiry crosses oauth2's 10s expiryDelta
-						// before returning the first directory so the child-folder ListR call
-						// forces rclone's internal oauthutil.TokenSource to refresh using fsCtx.
 						if scanRound.Load() == 2 {
 							if wait := time.Until(initialExpiry.Add(-9800 * time.Millisecond)); wait > 0 {
 								time.Sleep(wait)
@@ -1023,13 +953,11 @@ func TestManager_LazyDriveFsDetachedContextSurvivesCancelAndRefreshesToken(t *te
 
 			// scrapingProxy models the Metadata Scraping outbound proxy configured in settings.
 			scrapingProxy, scrapingConnectHits, scrapingHTTPHits := startCountingProxy(t, tlsSrv.Listener.Addr().String())
-			// directHarnessURL intercepts rclone's hardcoded https://www.googleapis.com:443 ONLY
-			// via process HTTPS_PROXY when account.UseProxy=false (ci.HTTPProxy == ""), while
-			// NO_PROXY keeps http://127.0.0.1 token refreshes 100% direct with zero proxy hits.
-			directHarnessURL, directConnectHits, directHTTPHits := ensureSharedDirectConnectHarness(t, tlsSrv.Listener.Addr().String())
-			t.Setenv("HTTPS_PROXY", directHarnessURL)
-			t.Setenv("HTTP_PROXY", "")
-			t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+			// envPoisonProxy models host environment proxy vars that useProxy=false MUST ignore.
+			envPoisonProxy, envConnectHits, envHTTPHits := startCountingProxy(t, tlsSrv.Listener.Addr().String())
+			t.Setenv("HTTPS_PROXY", envPoisonProxy.URL)
+			t.Setenv("HTTP_PROXY", envPoisonProxy.URL)
+			t.Setenv("RCLONE_HTTP_PROXY", envPoisonProxy.URL)
 
 			mgr := NewManager(
 				store,
@@ -1041,6 +969,7 @@ func TestManager_LazyDriveFsDetachedContextSurvivesCancelAndRefreshesToken(t *te
 					"",
 					true,
 				),
+				WithDirectDialTargetForTest(tlsSrv.Listener.Addr().String()),
 			)
 			defer mgr.Close()
 
@@ -1131,27 +1060,319 @@ func TestManager_LazyDriveFsDetachedContextSurvivesCancelAndRefreshesToken(t *te
 				t.Fatalf("expected rclone refreshed token persisted in SQLite, got err=%v token=%q", err, sec.TokenJSON)
 			}
 
+			if envConnectHits.Load() != 0 || envHTTPHits.Load() != 0 {
+				t.Fatalf("env proxy leaked traffic: connect=%d http=%d (want 0/0)", envConnectHits.Load(), envHTTPHits.Load())
+			}
 			if tc.useProxy {
 				if scrapingConnectHits.Load() == 0 || scrapingHTTPHits.Load() == 0 {
 					t.Fatalf("useProxy=true must route Drive API & rclone token refresh through scrapingProxy: connect=%d http=%d",
 						scrapingConnectHits.Load(), scrapingHTTPHits.Load())
-				}
-				if directConnectHits.Load() != 0 || directHTTPHits.Load() != 0 {
-					t.Fatalf("useProxy=true unexpectedly hit direct harness: connect=%d http=%d",
-						directConnectHits.Load(), directHTTPHits.Load())
 				}
 			} else {
 				if scrapingConnectHits.Load() != 0 || scrapingHTTPHits.Load() != 0 {
 					t.Fatalf("useProxy=false leaked traffic to scrapingProxy: connect=%d http=%d",
 						scrapingConnectHits.Load(), scrapingHTTPHits.Load())
 				}
-				if directConnectHits.Load() == 0 {
-					t.Fatalf("expected useProxy=false Drive API to traverse offline TLS harness, got connectHits=0")
-				}
-				if directHTTPHits.Load() != 0 {
-					t.Fatalf("expected useProxy=false rclone token refresh to go 100%% direct, got proxy httpHits=%d", directHTTPHits.Load())
-				}
 			}
 		})
+	}
+}
+
+func TestManager_UseProxyFalseIsolatesEnvProxyAndCancelsHangingNewFs(t *testing.T) {
+	t.Run("isolates_host_env_proxies", func(t *testing.T) {
+		store, err := database.Open(filepath.Join(t.TempDir(), "gd-env-iso.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		apiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/files/root") {
+				_, _ = w.Write([]byte(`{"id":"root-id","name":"My Drive","mimeType":"application/vnd.google-apps.folder"}`))
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/files") {
+				q := r.URL.Query().Get("q")
+				if strings.Contains(q, "'root-id' in parents") {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"files": []map[string]any{{
+							"id":           "f1",
+							"name":         "Vol01.cbz",
+							"mimeType":     "application/zip",
+							"size":         "1024",
+							"md5Checksum":  "d41d8cd98f00b204e9800998ecf8427e",
+							"parents":      []string{"root-id"},
+							"modifiedTime": "2026-06-01T12:00:00Z",
+						}},
+					})
+					return
+				}
+				_, _ = w.Write([]byte(`{"files":[]}`))
+				return
+			}
+			http.NotFound(w, r)
+		})
+		tlsSrv := httptest.NewTLSServer(apiHandler)
+		defer tlsSrv.Close()
+		httpSrv := httptest.NewServer(apiHandler)
+		defer httpSrv.Close()
+
+		envProxy, envConnectHits, envHTTPHits := startCountingProxy(t, tlsSrv.Listener.Addr().String())
+		t.Setenv("HTTPS_PROXY", envProxy.URL)
+		t.Setenv("HTTP_PROXY", envProxy.URL)
+		t.Setenv("RCLONE_HTTP_PROXY", envProxy.URL)
+
+		mgr := NewManager(
+			store,
+			WithEndpointsForTest(httpSrv.URL+"/drive/v3", httpSrv.URL+"/oauth2/auth", httpSrv.URL+"/oauth2/v4/token", "", true),
+			WithDirectDialTargetForTest(tlsSrv.Listener.Addr().String()),
+		)
+		defer mgr.Close()
+
+		acct, err := store.UpsertGDriveAccount(t.Context(), database.GDriveAccountSecret{
+			GDriveAccount: database.GDriveAccount{
+				Name: "EnvIsoDirect", AuthMode: database.GDriveAuthModeOAuth, ClientID: "cid", RatePerSecond: 50, UseProxy: false,
+			},
+			ClientSecret: "sec",
+			TokenJSON:    `{"access_token":"tok-direct","token_type":"Bearer","refresh_token":"ref","expiry":"2030-01-01T00:00:00Z"}`,
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seen int
+		if err := mgr.ListRecursive(t.Context(), acct.ID, "/", "", func(e Entry) error {
+			if !e.IsDir {
+				seen++
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("ListRecursive(useProxy=false): %v", err)
+		}
+		if seen != 1 {
+			t.Fatalf("expected 1 file, got %d", seen)
+		}
+		if envConnectHits.Load() != 0 || envHTTPHits.Load() != 0 {
+			t.Fatalf("useProxy=false leaked to host env proxy: connect=%d http=%d", envConnectHits.Load(), envHTTPHits.Load())
+		}
+	})
+
+	for _, mode := range []string{"caller_cancel", "manager_close"} {
+		t.Run("hanging_newfs_"+mode, func(t *testing.T) {
+			store, err := database.Open(filepath.Join(t.TempDir(), "gd-hang-"+mode+".db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+
+			reqArrived := make(chan struct{}, 1)
+			reqCanceled := make(chan struct{}, 1)
+			unblock := make(chan struct{})
+			defer close(unblock)
+
+			hangSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case reqArrived <- struct{}{}:
+				default:
+				}
+				select {
+				case <-r.Context().Done():
+					select {
+					case reqCanceled <- struct{}{}:
+					default:
+					}
+				case <-unblock:
+				}
+			}))
+			defer hangSrv.Close()
+
+			mgr := NewManager(
+				store,
+				WithEndpointsForTest(hangSrv.URL+"/drive/v3", hangSrv.URL+"/oauth2/auth", hangSrv.URL+"/oauth2/v4/token", "", true),
+				WithDirectDialTargetForTest(hangSrv.Listener.Addr().String()),
+			)
+			defer mgr.Close()
+
+			acct, err := store.UpsertGDriveAccount(t.Context(), database.GDriveAccountSecret{
+				GDriveAccount: database.GDriveAccount{
+					Name: "HangAcct", AuthMode: database.GDriveAuthModeOAuth, ClientID: "cid", RatePerSecond: 50, UseProxy: false,
+				},
+				ClientSecret: "sec",
+				TokenJSON:    `{"access_token":"tok-hang","token_type":"Bearer","refresh_token":"ref","expiry":"2030-01-01T00:00:00Z"}`,
+			}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			scanCtx, scanCancel := context.WithCancel(t.Context())
+			defer scanCancel()
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- mgr.ListRecursive(scanCtx, acct.ID, "/", "", func(Entry) error { return nil })
+			}()
+
+			select {
+			case <-reqArrived:
+			case <-time.After(3 * time.Second):
+				t.Fatal("hanging NewFs never reached mock server")
+			}
+
+			started := time.Now()
+			if mode == "caller_cancel" {
+				scanCancel()
+			} else {
+				mgr.Close()
+			}
+
+			select {
+			case gotErr := <-errCh:
+				if !errors.Is(gotErr, context.Canceled) {
+					t.Fatalf("expected context.Canceled on %s, got %v", mode, gotErr)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Fatalf("ListRecursive did not abort within 500ms on %s", mode)
+			}
+			if elapsed := time.Since(started); elapsed >= 500*time.Millisecond {
+				t.Fatalf("%s took %v, want < 500ms", mode, elapsed)
+			}
+			select {
+			case <-reqCanceled:
+			case <-time.After(500 * time.Millisecond):
+				t.Fatalf("underlying NewFs HTTP request was not canceled on %s (goroutine leak risk)", mode)
+			}
+			// Manager.Close must also complete promptly with zero leaked init goroutines.
+			closeStart := time.Now()
+			mgr.Close()
+			if elapsed := time.Since(closeStart); elapsed >= 500*time.Millisecond {
+				t.Fatalf("Manager.Close() after %s took %v, want < 500ms", mode, elapsed)
+			}
+		})
+	}
+}
+
+func TestManager_OpenRawRangeByFileID_Rejects200OOMAndTruncated206(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(filepath.Join(t.TempDir(), "gd-range-guard.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	var (
+		mode         atomic.Value
+		bytesWritten atomic.Int64
+	)
+	mode.Store("200_oversized")
+	bigBody := bytes.Repeat([]byte("A"), 512<<10)
+	const oversizedStreamBytes int64 = 64 << 20 // exceeds any loopback TCP socket buffer so Write must see RST/EPIPE
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load().(string) {
+		case "200_oversized":
+			// Omit Content-Length (chunked) and stream up to 64 MiB so even with large
+			// kernel loopback buffers the client MUST enforce io.LimitReader(expected+1)
+			// and close early instead of draining the stream into memory.
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			chunk := bytes.Repeat([]byte("X"), 64<<10)
+			for sent := int64(0); sent < oversizedStreamBytes; {
+				if r.Context().Err() != nil {
+					return
+				}
+				n, wErr := w.Write(chunk)
+				bytesWritten.Add(int64(n))
+				sent += int64(n)
+				if flusher != nil {
+					flusher.Flush()
+				}
+				if wErr != nil {
+					return
+				}
+			}
+		case "200_with_cl":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(bigBody)))
+			w.WriteHeader(http.StatusOK)
+			n, _ := w.Write(bigBody)
+			bytesWritten.Add(int64(n))
+		case "206_truncated_known_total":
+			// Claim 16-byte range of 100-byte file, but hijack and drop connection after 8 bytes.
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, rw, hErr := hj.Hijack()
+			if hErr != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-15/100\r\nContent-Length: 16\r\n\r\n12345678")
+			_ = rw.Flush()
+		case "206_truncated_unknown_total":
+			// Valid HTTP framing (Content-Length matches short body), but body is shorter than requested 16 bytes with total=*.
+			w.Header().Set("Content-Range", "bytes 0-7/*")
+			w.Header().Set("Content-Length", "8")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("12345678"))
+		case "206_clean_tail":
+			// Request [90, 105] on a 100-byte file: clean 10-byte tail read MUST succeed.
+			w.Header().Set("Content-Range", "bytes 90-99/100")
+			w.Header().Set("Content-Length", "10")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("0123456789"))
+		}
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(
+		store,
+		WithEndpointsForTest(srv.URL+"/drive/v3", srv.URL+"/oauth2/auth", srv.URL+"/oauth2/v4/token", "", true),
+	)
+	defer mgr.Close()
+
+	acct, err := store.UpsertGDriveAccount(ctx, database.GDriveAccountSecret{
+		GDriveAccount: database.GDriveAccount{
+			Name: "RangeGuard", AuthMode: database.GDriveAuthModeOAuth, ClientID: "cid", RatePerSecond: 100, UseProxy: false,
+		},
+		ClientSecret: "sec",
+		TokenJSON:    `{"access_token":"tok-range","token_type":"Bearer","refresh_token":"ref","expiry":"2030-01-01T00:00:00Z"}`,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Oversized chunked 200 OK at start=0 -> MUST fail with ErrRangeNotSupported without draining 64 MiB.
+	bytesWritten.Store(0)
+	mode.Store("200_oversized")
+	if _, err := mgr.OpenRawRangeByFileID(ctx, acct.ID, "file-1", "", 0, 15, true); !errors.Is(err, ErrRangeNotSupported) {
+		t.Fatalf("oversized chunked 200 OK err = %v, want ErrRangeNotSupported", err)
+	}
+	if w := bytesWritten.Load(); w >= oversizedStreamBytes {
+		t.Fatalf("client drained full %d-byte 200 OK body instead of stopping at LimitReader(expected+1)", w)
+	}
+
+	// 2. 200 OK at start > 0 -> MUST fail immediately with ErrRangeNotSupported.
+	mode.Store("200_with_cl")
+	if _, err := mgr.OpenRawRangeByFileID(ctx, acct.ID, "file-1", "", 16, 31, true); !errors.Is(err, ErrRangeNotSupported) {
+		t.Fatalf("offset 200 OK err = %v, want ErrRangeNotSupported", err)
+	}
+
+	// 3. 206 truncated mid-body (dropped TCP) -> MUST fail, never return partial bytes with nil err.
+	mode.Store("206_truncated_known_total")
+	if got, err := mgr.OpenRawRangeByFileID(ctx, acct.ID, "file-1", "", 0, 15, true); err == nil {
+		t.Fatalf("truncated 206 unexpectedly succeeded with %d bytes", len(got))
+	}
+
+	// 4. 206 short body with unknown total (*) -> MUST fail, never poison cache.
+	mode.Store("206_truncated_unknown_total")
+	if got, err := mgr.OpenRawRangeByFileID(ctx, acct.ID, "file-1", "", 0, 15, true); err == nil {
+		t.Fatalf("short 206 with unknown total unexpectedly succeeded with %d bytes", len(got))
+	}
+
+	// 5. 206 clean tail read (start+len == total) -> MUST succeed.
+	mode.Store("206_clean_tail")
+	got, err := mgr.OpenRawRangeByFileID(ctx, acct.ID, "file-1", "", 90, 105, true)
+	if err != nil || string(got) != "0123456789" {
+		t.Fatalf("clean tail 206 = (%q, %v), want (%q, nil)", string(got), err, "0123456789")
 	}
 }

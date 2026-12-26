@@ -6,6 +6,7 @@ package archive
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -88,7 +89,10 @@ func (r *GDriveReaderAt) ReadAt(p []byte, off int64) (int, error) {
 			return written, err
 		}
 		if blockOffset >= int64(len(block)) {
-			return written, io.ErrUnexpectedEOF
+			return written, wrapRemoteIOError(fmt.Errorf(
+				"gdrive: short range block %d: got %d bytes, need offset %d: %w",
+				blockIndex, len(block), blockOffset, io.ErrUnexpectedEOF,
+			))
 		}
 		n := copy(p[written:], block[blockOffset:])
 		written += n
@@ -122,7 +126,13 @@ func (r *GDriveReaderAt) fetchBlock(ctx context.Context, index int64) ([]byte, e
 		ctx, r.library.GDriveAccountID, r.book.FileID, r.book.ResourceKey, start, end, highPriority,
 	)
 	if err != nil {
+		if errors.Is(err, gdrive.ErrRangeNotSupported) {
+			return nil, ErrRangeNotSupported
+		}
 		return nil, wrapRemoteIOError(err)
+	}
+	if int64(len(data)) != expected {
+		return nil, wrapRemoteIOError(fmt.Errorf("gdrive: range block %d returned %d bytes, expected %d", index, len(data), expected))
 	}
 	reportLoadBytes(ctx, int64(len(data)), 0)
 	if err := r.store.RecordBookDownload(ctx, r.book, expected, time.Since(started)); err != nil && r.logger != nil {
