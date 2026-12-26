@@ -334,6 +334,24 @@ func TestAppWiresScanCompletionToMountSSELibraryChanged(t *testing.T) {
 	ts := httptest.NewServer(a.rawHandler)
 	t.Cleanup(ts.Close)
 
+	// R3-5: upstream allow_downstream_mount defaults to false and must reject /mount/*/events with 403.
+	disabledReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/mount/libraries/"+lib.PublicID()+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledReq.Header.Set("X-API-Key", apiKey)
+	disabledResp, err := http.DefaultClient.Do(disabledReq)
+	if err != nil {
+		t.Fatalf("connect disabled /events: %v", err)
+	}
+	_ = disabledResp.Body.Close()
+	if disabledResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("default disabled /events status = %d, want 403", disabledResp.StatusCode)
+	}
+	if err := a.store.SetSetting(ctx, database.AllowDownstreamMountKey, "true"); err != nil {
+		t.Fatalf("enable allow_downstream_mount: %v", err)
+	}
+
 	streamCtx, cancelStream := context.WithTimeout(ctx, 8*time.Second)
 	defer cancelStream()
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, ts.URL+"/api/v1/mount/libraries/"+lib.PublicID()+"/events", nil)

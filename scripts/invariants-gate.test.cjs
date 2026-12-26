@@ -4538,6 +4538,11 @@ test('invariant: web/reader apply-host.py line budget, 4-module bridge split, fi
   );
   const applyHost = fs.readFileSync(APPLY_HOST_PATH, 'utf8');
   assert.match(applyHost, /--verify-anchors-only/, 'apply-host.py must support --verify-anchors-only dry-run mode');
+  assert.equal(
+    applyHost.includes('navigateToReaderChapterPreserveSearch(ReactRouter.navigate,'),
+    false,
+    'apply-host.py must not pass unbound ReactRouter.navigate (detaches `this.navigateFn`)',
+  );
 
   const splitBridgeFiles = [
     'KomgaHostBridge.ts',

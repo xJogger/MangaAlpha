@@ -1389,7 +1389,9 @@ func TestDualRealServersRealTimeSSESyncOnScannerAndUnionRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Downstream configures remote account pointing at upstream and mounts BOTH upPhysLib and upUnionLib.
+	// Downstream configures remote account pointing at upstream:
+	// - mounting physical library (upPhysLib) MUST succeed and sync via real-time SSE;
+	// - mounting upstream union library (upUnionLib) MUST fail with HTTP 403 (1-Hop physical-only invariant).
 	acct, err := downstream.store.UpsertRemoteAccount(ctx, database.RemoteAccount{
 		Name: "UpReal", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: upstream.ts.URL,
 		AuthMode: database.RemoteAuthModeAPIKey, Secret: upstream.adminKey, RatePerSecond: 50,
@@ -1407,16 +1409,17 @@ func TestDualRealServersRealTimeSSESyncOnScannerAndUnionRefresh(t *testing.T) {
 		RemoteAccountID: acct.ID, RemoteTargetID: upUnionFresh.PublicID(),
 		RootCID: "remotema:" + acct.ID + ":" + upUnionFresh.PublicID(), Enabled: true,
 	}
-	for _, lib := range []database.Library{downDirectLib, downUnionLib} {
-		if err := downstream.store.UpsertLibrary(ctx, lib); err != nil {
-			t.Fatal(err)
-		}
-		if counts, err := downstream.rmMgr.SyncLibrary(ctx, lib); err != nil || counts.Series != 1 || counts.Books != 1 {
-			t.Fatalf("initial downstream SyncLibrary(%s) = %+v err=%v", lib.ID, counts, err)
-		}
+	if err := downstream.store.UpsertLibrary(ctx, downDirectLib); err != nil {
+		t.Fatal(err)
+	}
+	if counts, err := downstream.rmMgr.SyncLibrary(ctx, downDirectLib); err != nil || counts.Series != 1 || counts.Books != 1 {
+		t.Fatalf("initial downstream SyncLibrary(%s) = %+v err=%v", downDirectLib.ID, counts, err)
+	}
+	if _, err := downstream.rmMgr.SyncLibrary(ctx, downUnionLib); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected SyncLibrary(upstream union) to be rejected with HTTP 403 (1-Hop physical-only), got err=%v", err)
 	}
 
-	// Start downstream SSE watchers and wait until BOTH SSE subscriptions are live on upstream.
+	// Start downstream SSE watcher and wait until SSE subscription is live on upstream.
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	t.Cleanup(bgCancel)
 	downstream.rmMgr.Start(bgCtx)
@@ -1426,7 +1429,7 @@ func TestDualRealServersRealTimeSSESyncOnScannerAndUnionRefresh(t *testing.T) {
 		upstream.srv.sse.mu.Lock()
 		n := len(upstream.srv.sse.clients)
 		upstream.srv.sse.mu.Unlock()
-		if n >= 2 {
+		if n >= 1 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -1434,8 +1437,8 @@ func TestDualRealServersRealTimeSSESyncOnScannerAndUnionRefresh(t *testing.T) {
 	upstream.srv.sse.mu.Lock()
 	liveClients := len(upstream.srv.sse.clients)
 	upstream.srv.sse.mu.Unlock()
-	if liveClients < 2 {
-		t.Fatalf("expected 2 live downstream SSE clients on upstream, got %d", liveClients)
+	if liveClients < 1 {
+		t.Fatalf("expected >=1 live downstream SSE client on upstream, got %d", liveClients)
 	}
 
 	// 1. Add a new book to upstream physical library and run real scanner.Manager scan.
@@ -1448,7 +1451,7 @@ func TestDualRealServersRealTimeSSESyncOnScannerAndUnionRefresh(t *testing.T) {
 		t.Fatalf("upPhysLib scan status=%s err=%s", fin.Status, fin.Error)
 	}
 
-	// 2. Add a new book to upstream union member library and scan it (scanner auto-schedules union_refresh!).
+	// 2. Add a new book to upstream union member library and scan it (scanner auto-schedules local union_refresh).
 	writeContractCBZ(t, filepath.Join(memberRoot, "UnionSeriesB", "Vol01.cbz"), 0x44)
 	runMember, err := upstream.scanMgr.StartLibrary(ctx, upMemberLib.ID, "manual")
 	if err != nil {
@@ -1458,24 +1461,24 @@ func TestDualRealServersRealTimeSSESyncOnScannerAndUnionRefresh(t *testing.T) {
 		t.Fatalf("upMemberLib scan status=%s err=%s", fin.Status, fin.Error)
 	}
 
-	// Assert downstream automatically receives BOTH LibraryChanged SSE events and persists
-	// the newly scanned books for both the direct mount AND the union mount without manual sync!
-	waitDownstreamBooks := func(libID string, wantBooks int) {
+	// Assert downstream automatically receives LibraryChanged SSE event and persists the newly scanned book
+	// for the physical direct mount, and upstream union refreshes locally.
+	waitBooks := func(store *database.Store, libID string, wantBooks int) {
 		t.Helper()
 		deadline := time.Now().Add(8 * time.Second)
 		for time.Now().Before(deadline) {
 			var cnt int
-			if err := downstream.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, libID).Scan(&cnt); err == nil && cnt == wantBooks {
+			if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, libID).Scan(&cnt); err == nil && cnt == wantBooks {
 				return
 			}
 			time.Sleep(30 * time.Millisecond)
 		}
 		var got int
-		_ = downstream.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, libID).Scan(&got)
-		t.Fatalf("downstream library %s timed out waiting for %d books via real SSE sync (got %d)", libID, wantBooks, got)
+		_ = store.DB().QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, libID).Scan(&got)
+		t.Fatalf("library %s timed out waiting for %d books (got %d)", libID, wantBooks, got)
 	}
-	waitDownstreamBooks(downDirectLib.ID, 2)
-	waitDownstreamBooks(downUnionLib.ID, 2)
+	waitBooks(downstream.store, downDirectLib.ID, 2)
+	waitBooks(upstream.store, upUnionLib.ID, 2)
 }
 
 func makeSolidColorPNG(t *testing.T, width, height int, c color.RGBA) []byte {
