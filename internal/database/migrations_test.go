@@ -221,8 +221,8 @@ func TestOpenClearsLegacyBangumiBookTitlesOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = s.Close() })
-		s.ftsStopCancel()
-		s.ftsWG.Wait()
+		s.fts.stopCancel()
+		s.fts.wg.Wait()
 		return s
 	}
 	s := openStore()

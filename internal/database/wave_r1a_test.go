@@ -938,10 +938,10 @@ END;`)
 	if err != nil || after == before {
 		t.Fatalf("visible change failed to advance catalog revision: %+v -> %+v, %v", before, after, err)
 	}
-	wakeup := &Store{ftsWake: make(chan struct{}, 1)}
+	wakeup := &Store{fts: storeFTSState{wake: make(chan struct{}, 1)}}
 	wakeup.NotifyBookSearchDirty()
 	wakeup.NotifyBookSearchDirty()
-	if len(wakeup.ftsWake) != 1 {
+	if len(wakeup.fts.wake) != 1 {
 		t.Fatal("non-blocking FTS worker signal was missing")
 	}
 }

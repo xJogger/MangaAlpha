@@ -197,16 +197,17 @@ func (s *Store) NeedsStartupUpgrade(ctx context.Context) (bool, error) {
 // goroutine bound to Store.Close() when an upgrade is pending. It returns true
 // if a goroutine was launched.
 func (s *Store) StartStartupUpgradeIfNeeded(gate *upgrade.Gate) bool {
-	if s == nil || !s.startupUpgradePending.Load() {
+	if s == nil || !s.upgrade.pending.Load() {
 		return false
 	}
 	if gate != nil {
 		gate.RegisterTask(startupUpgradeTaskName, startupUpgradeTaskLabel)
 	}
-	s.upgradeWG.Add(1)
+	s.upgrade.wg.Add(1)
 	go func() {
-		defer s.upgradeWG.Done()
-		if err := s.RunStartupUpgrade(s.ftsStopCtx, gate); err != nil && s.ftsStopCtx.Err() == nil && gate != nil {
+		defer s.upgrade.wg.Done()
+		stopCtx := s.ftsLifecycleContext()
+		if err := s.RunStartupUpgrade(stopCtx, gate); err != nil && stopCtx.Err() == nil && gate != nil {
 			gate.MarkFailed(err)
 		}
 	}()
@@ -246,16 +247,16 @@ func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error
 	if s == nil || s.db == nil {
 		return nil
 	}
-	s.upgradeWG.Add(1)
-	defer s.upgradeWG.Done()
+	s.upgrade.wg.Add(1)
+	defer s.upgrade.wg.Done()
 
-	s.upgradeMu.Lock()
-	defer s.upgradeMu.Unlock()
+	s.upgrade.mu.Lock()
+	defer s.upgrade.mu.Unlock()
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if s.ftsStopCtx != nil {
-		stop := context.AfterFunc(s.ftsStopCtx, cancel)
+	if stopCtx := s.ftsLifecycleContext(); stopCtx != nil {
+		stop := context.AfterFunc(stopCtx, cancel)
 		defer stop()
 	}
 
@@ -264,15 +265,15 @@ func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error
 		return err
 	}
 	if !needsFused && !needsBookVerV2 && !needSeriesFTS && !needBooksFTS {
-		s.ftsSeriesReady.Store(true)
-		s.ftsBooksReady.Store(true)
+		s.setSeriesFTSReady(true)
+		s.setBooksFTSReady(true)
 		if err := s.DrainSearchFTSDirty(runCtx); err != nil {
 			if gate != nil {
 				gate.FinishTask(startupUpgradeTaskName, err)
 			}
 			return err
 		}
-		s.startupUpgradePending.Store(false)
+		s.upgrade.pending.Store(false)
 		if gate != nil {
 			gate.FinishTask(startupUpgradeTaskName, nil)
 		}
@@ -363,10 +364,10 @@ func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error
 			}
 			return err
 		}
-		s.ftsSeriesReady.Store(true)
+		s.setSeriesFTSReady(true)
 		doneBase += maxSeriesRowID
 	} else {
-		s.ftsSeriesReady.Store(true)
+		s.setSeriesFTSReady(true)
 	}
 
 	if needBooksFTS {
@@ -383,10 +384,10 @@ func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error
 			}
 			return err
 		}
-		s.ftsBooksReady.Store(true)
+		s.setBooksFTSReady(true)
 		doneBase += maxBookRowID
 	} else {
-		s.ftsBooksReady.Store(true)
+		s.setBooksFTSReady(true)
 	}
 
 	if gate != nil {
@@ -402,7 +403,7 @@ func (s *Store) RunStartupUpgrade(ctx context.Context, gate *upgrade.Gate) error
 	if gate != nil {
 		gate.FinishTask(startupUpgradeTaskName, nil)
 	}
-	s.startupUpgradePending.Store(false)
+	s.upgrade.pending.Store(false)
 	return s.SeedTSIDFloor(runCtx)
 }
 
@@ -1623,18 +1624,18 @@ func (s *Store) SetBookVersionMigrationHook(fn func(ctx context.Context, oldVers
 	if s == nil {
 		return
 	}
-	s.bookVerHookMu.Lock()
-	s.bookVerHook = fn
-	s.bookVerHookMu.Unlock()
+	s.upgrade.bookVerHookMu.Lock()
+	s.upgrade.bookVerHook = fn
+	s.upgrade.bookVerHookMu.Unlock()
 }
 
 func (s *Store) bookVersionMigrationHook() func(context.Context, map[string]string) error {
 	if s == nil {
 		return nil
 	}
-	s.bookVerHookMu.RLock()
-	fn := s.bookVerHook
-	s.bookVerHookMu.RUnlock()
+	s.upgrade.bookVerHookMu.RLock()
+	fn := s.upgrade.bookVerHook
+	s.upgrade.bookVerHookMu.RUnlock()
 	return fn
 }
 

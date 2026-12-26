@@ -338,7 +338,7 @@ func TestGlobalPerformanceDegradesToPreviousSnapshotOnLockTimeout(t *testing.T) 
 
 func TestShelfCachePinnedImmunityAgainst300OrdinaryWrites(t *testing.T) {
 	t.Parallel()
-	c := &shelfCache{}
+	c := &storeShelfState{}
 	rev1 := shelfRevision{catalog: 10, progress: 0}
 	pinnedKeys := []struct {
 		key string

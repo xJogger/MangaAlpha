@@ -1204,7 +1204,7 @@ WHERE sm.is_nsfw=1 AND s.library_id IN ` + ph + `))`
 		return []Book{}, 0, nil
 	}
 	pageSource := source
-	if pageSource == " FROM books b" && cacheCount && q.OneShot == nil && !q.Unpaged && bookDateGlobalIndex != "" && !s.startupUpgradePending.Load() {
+	if pageSource == " FROM books b" && cacheCount && q.OneShot == nil && !q.Unpaged && bookDateGlobalIndex != "" && !s.isStartupUpgradePending() {
 		libs, _ := intersectLibraryIDs(q.LibraryIDs, enabledLibs)
 		scope, scoped := UserScopeFromContext(ctx)
 		switch {

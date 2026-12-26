@@ -8,6 +8,8 @@ import (
 	"database/sql/driver"
 	"strings"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/txguard"
 )
 
 func isNoActiveTxError(err error) bool {
@@ -63,31 +65,41 @@ func beginDBTx(ctx context.Context, db *sql.DB) (*managedTx, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	txCtx := txguard.MarkMainDBTx(ctx)
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	tx, err := conn.BeginTx(ctx, nil)
+	tx, err := conn.BeginTx(txCtx, nil)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	return &managedTx{tx: tx, conn: conn, ctx: ctx, ownConn: true}, nil
+	return &managedTx{tx: tx, conn: conn, ctx: txCtx, ownConn: true}, nil
 }
 
 func beginConnTx(ctx context.Context, conn *sql.Conn) (*managedTx, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	tx, err := conn.BeginTx(ctx, nil)
+	txCtx := txguard.MarkMainDBTx(ctx)
+	tx, err := conn.BeginTx(txCtx, nil)
 	if err != nil {
 		return nil, err
 	}
-	return &managedTx{tx: tx, conn: conn, ctx: ctx, ownConn: false}, nil
+	return &managedTx{tx: tx, conn: conn, ctx: txCtx, ownConn: false}, nil
 }
 
 func (s *Store) beginTx(ctx context.Context) (*managedTx, error) {
 	return beginDBTx(ctx, s.db)
+}
+
+// Context returns the transaction-scoped context marked via txguard.MarkMainDBTx.
+func (m *managedTx) Context() context.Context {
+	if m == nil || m.ctx == nil {
+		return context.Background()
+	}
+	return m.ctx
 }
 
 func (m *managedTx) Rollback() {
@@ -118,24 +130,36 @@ func (m *managedTx) Commit() error {
 }
 
 func withConnTx(ctx context.Context, conn *sql.Conn, fn func(*sql.Tx) error) error {
+	return withConnTxCtx(ctx, conn, func(_ context.Context, tx *sql.Tx) error {
+		return fn(tx)
+	})
+}
+
+func withConnTxCtx(ctx context.Context, conn *sql.Conn, fn func(context.Context, *sql.Tx) error) error {
 	mtx, err := beginConnTx(ctx, conn)
 	if err != nil {
 		return err
 	}
 	defer mtx.Rollback()
-	if err := fn(mtx.tx); err != nil {
+	if err := fn(mtx.Context(), mtx.tx); err != nil {
 		return err
 	}
 	return mtx.Commit()
 }
 
 func withDBTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
+	return withDBTxCtx(ctx, db, func(_ context.Context, tx *sql.Tx) error {
+		return fn(tx)
+	})
+}
+
+func withDBTxCtx(ctx context.Context, db *sql.DB, fn func(context.Context, *sql.Tx) error) error {
 	mtx, err := beginDBTx(ctx, db)
 	if err != nil {
 		return err
 	}
 	defer mtx.Rollback()
-	if err := fn(mtx.tx); err != nil {
+	if err := fn(mtx.Context(), mtx.tx); err != nil {
 		return err
 	}
 	return mtx.Commit()
@@ -145,4 +169,11 @@ func withDBTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
 // any failed commit or rollback never returns a dirty transaction connection to the pool.
 func (s *Store) WithTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	return withDBTx(ctx, s.db, fn)
+}
+
+// WithTxCtx executes fn inside a SQLite transaction on a pinned connection,
+// passing a transaction-tainted context (via txguard.MarkMainDBTx) to fn so
+// deadlock-prone or blocking operations fail fast if invoked under an active tx.
+func (s *Store) WithTxCtx(ctx context.Context, fn func(context.Context, *sql.Tx) error) error {
+	return withDBTxCtx(ctx, s.db, fn)
 }

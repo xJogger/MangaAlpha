@@ -130,7 +130,7 @@ ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`, len(libIDs)),
 			}
 		}
 		// 2c. CJK variant match via FTS5 series_search_fts (when ready) + Go NormalizeMatchKey verification.
-		if rec.NormTitle != "" && rec.OrigName != "" && s.ftsSeriesReady.Load() {
+		if seriesReady, _ := s.SearchIndexReady(); rec.NormTitle != "" && rec.OrigName != "" && seriesReady {
 			if phrase := cjk.FTSQueryPhrase(rec.OrigName); phrase != "" {
 				rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT s.id, s.short_id, s.name, s.library_id, COALESCE(sm.title,'')
@@ -419,7 +419,7 @@ LIMIT 5`, len(libIDs)), append(append([]any{}, libArgs...), payload.OrigSeriesNa
 		}
 	}
 	// 3b. FTS5 books_search_fts fallback (when ready) + Go NormalizeMatchKey & parent-series verification.
-	if rec.NormTitle != "" && s.ftsBooksReady.Load() {
+	if _, booksReady := s.SearchIndexReady(); rec.NormTitle != "" && booksReady {
 		qSeed := strings.TrimSpace(StripArchiveExt(rec.OrigFileName))
 		if qSeed == "" {
 			qSeed = strings.TrimSpace(rec.OrigName)

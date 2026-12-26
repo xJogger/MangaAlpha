@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/txguard"
 )
 
 type stubIPResolver struct {
@@ -548,4 +550,83 @@ func TestIdleTimeoutReaderSlowStreamStallAndZeroLeak(t *testing.T) {
 			t.Fatalf("unexpected goroutine growth: baseline=%d current=%d", baseline, runtime.NumGoroutine())
 		}
 	})
+}
+
+func TestNetguardRoundTripBlocksMainDBTxAndStripsMountChainOnCrossHostRedirect(t *testing.T) {
+	t.Parallel()
+
+	var seenMu sync.Mutex
+	var seenMountChain, seenAPIKey string
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenMu.Lock()
+		seenMountChain = r.Header.Get("X-MA-Mount-Chain")
+		seenAPIKey = r.Header.Get("X-API-Key")
+		seenMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redir" {
+			http.Redirect(w, r, targetSrv.URL+"/dest", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer originSrv.Close()
+
+	safeClient := NewSafeHTTPClientWithOptions("", 5*time.Second, WithAllowLoopbackForTest(true))
+	defer safeClient.CloseIdleConnections()
+
+	pinnedClient, err := NewPinnedOriginClient(originSrv.URL, 5*time.Second, WithAllowLoopbackForTest(true))
+	if err != nil {
+		t.Fatalf("NewPinnedOriginClient: %v", err)
+	}
+	defer pinnedClient.CloseIdleConnections()
+
+	// 1. Both SafeRoundTripper and pinnedOriginRoundTripper panic under txguard.MarkMainDBTx.
+	markedCtx := txguard.MarkMainDBTx(context.Background())
+	for _, tc := range []struct {
+		name   string
+		client *http.Client
+		want   string
+	}{
+		{"SafeRoundTripper", safeClient, "txguard violation: netguard.SafeRoundTripper.RoundTrip"},
+		{"pinnedOriginRoundTripper", pinnedClient, "txguard violation: netguard.pinnedOriginRoundTripper.RoundTrip"},
+	} {
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			req, reqErr := http.NewRequestWithContext(markedCtx, http.MethodGet, originSrv.URL+"/ok", nil)
+			if reqErr != nil {
+				t.Fatalf("%s: NewRequestWithContext: %v", tc.name, reqErr)
+			}
+			resp, _ := tc.client.Do(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+		}()
+		msg, ok := recovered.(string)
+		if !ok || !bytes.Contains([]byte(msg), []byte(tc.want)) {
+			t.Fatalf("%s: recovered = %T(%v), want panic containing %q", tc.name, recovered, recovered, tc.want)
+		}
+	}
+
+	// 2. Cross-host redirect through SafeHTTPClient strips X-MA-Mount-Chain and X-API-Key too.
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, originSrv.URL+"/redir", nil)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext: %v", err)
+	}
+	req.Header.Set("X-MA-Mount-Chain", "node-a,node-b")
+	req.Header.Set("X-API-Key", "secret-key")
+	resp, err := safeClient.Do(req)
+	if err != nil {
+		t.Fatalf("safeClient cross-host redirect: %v", err)
+	}
+	_ = resp.Body.Close()
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	if seenMountChain != "" || seenAPIKey != "" {
+		t.Fatalf("SafeHTTPClient cross-host redirect leaked headers: mountChain=%q apiKey=%q", seenMountChain, seenAPIKey)
+	}
 }

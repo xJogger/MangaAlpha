@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/cjk"
+	"github.com/xJogger/fake-komga-115/internal/txguard"
 	"modernc.org/sqlite"
 )
 
@@ -487,26 +488,26 @@ func (s *Store) startSearchFTSWorker() {
 	_ = s.markEmptySearchFTSVersionsReady(ctx)
 	needSeries, needBooks, err := s.searchFTSUpgradeState(ctx)
 	if err != nil {
-		needSeries, needBooks = !s.ftsSeriesReady.Load(), !s.ftsBooksReady.Load()
+		needSeries, needBooks = !s.fts.seriesReady.Load(), !s.fts.booksReady.Load()
 	}
 
 	if !needSeries {
-		s.ftsSeriesReady.Store(true)
+		s.fts.seriesReady.Store(true)
 	}
 	if !needBooks {
-		s.ftsBooksReady.Store(true)
+		s.fts.booksReady.Store(true)
 	}
 
-	s.ftsWG.Add(1)
+	s.fts.wg.Add(1)
 	go s.runSearchFTSWorker(needSeries, needBooks)
 }
 
 func (s *Store) wakeSearchFTSWorker() {
-	if s.ftsWake == nil {
+	if s.fts.wake == nil {
 		return
 	}
 	select {
-	case s.ftsWake <- struct{}{}:
+	case s.fts.wake <- struct{}{}:
 	default:
 	}
 }
@@ -516,14 +517,14 @@ func (s *Store) triggerSearchFTSSelfHeal(kind string, cause error) {
 		return
 	}
 	if kind == "s" || kind == "all" {
-		s.ftsSeriesReady.Store(false)
-		if s.ftsNeedHealSeries.CompareAndSwap(false, true) {
+		s.fts.seriesReady.Store(false)
+		if s.fts.needHealSeries.CompareAndSwap(false, true) {
 			slog.Warn("series FTS5 index unavailable; scheduling async self-heal rebuild", "error", cause)
 		}
 	}
 	if kind == "b" || kind == "all" {
-		s.ftsBooksReady.Store(false)
-		if s.ftsNeedHealBooks.CompareAndSwap(false, true) {
+		s.fts.booksReady.Store(false)
+		if s.fts.needHealBooks.CompareAndSwap(false, true) {
 			slog.Warn("books FTS5 index unavailable; scheduling async self-heal rebuild", "error", cause)
 		}
 	}
@@ -561,10 +562,10 @@ func (s *Store) handleSearchFTSQueryError(usedSeries, usedBooks bool, err error)
 }
 
 func (s *Store) runSearchFTSWorker(needSeries, needBooks bool) {
-	defer s.ftsWG.Done()
-	ctx := s.ftsStopCtx
-	if s.upgradeGate != nil && !s.upgradeGate.Ready() {
-		if err := s.upgradeGate.WaitReady(ctx); err != nil {
+	defer s.fts.wg.Done()
+	ctx := s.fts.stopCtx
+	if gate := s.activeUpgradeGate(); gate != nil && !gate.Ready() {
+		if err := gate.WaitReady(ctx); err != nil {
 			return
 		}
 	}
@@ -581,7 +582,7 @@ func (s *Store) runSearchFTSWorker(needSeries, needBooks bool) {
 					slog.Warn("rebuild series FTS5 index failed; will retry", "error", err, "backoff", retryBackoff)
 					failed = true
 				} else {
-					s.ftsSeriesReady.Store(true)
+					s.fts.seriesReady.Store(true)
 					wantSeries = false
 				}
 			}
@@ -596,7 +597,7 @@ func (s *Store) runSearchFTSWorker(needSeries, needBooks bool) {
 					slog.Warn("rebuild books FTS5 index failed; will retry", "error", err, "backoff", retryBackoff)
 					failed = true
 				} else {
-					s.ftsBooksReady.Store(true)
+					s.fts.booksReady.Store(true)
 					wantBooks = false
 				}
 			}
@@ -606,7 +607,7 @@ func (s *Store) runSearchFTSWorker(needSeries, needBooks bool) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-s.ftsWake:
+			case <-s.fts.wake:
 			case <-time.After(retryBackoff):
 			}
 			if retryBackoff < 30*time.Second {
@@ -616,13 +617,13 @@ func (s *Store) runSearchFTSWorker(needSeries, needBooks bool) {
 	}
 
 	// Re-check readiness after WaitReady in case RunStartupUpgrade already built FTS.
-	if needSeries && s.ftsSeriesReady.Load() {
+	if needSeries && s.fts.seriesReady.Load() {
 		needSeries = false
 	}
-	if needBooks && s.ftsBooksReady.Load() {
+	if needBooks && s.fts.booksReady.Load() {
 		needBooks = false
 	}
-	rebuildPending(needSeries || s.ftsNeedHealSeries.Swap(false), needBooks || s.ftsNeedHealBooks.Swap(false))
+	rebuildPending(needSeries || s.fts.needHealSeries.Swap(false), needBooks || s.fts.needHealBooks.Swap(false))
 	if ctx.Err() != nil {
 		return
 	}
@@ -633,9 +634,9 @@ func (s *Store) runSearchFTSWorker(needSeries, needBooks bool) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-s.ftsWake:
-			healS := s.ftsNeedHealSeries.Swap(false)
-			healB := s.ftsNeedHealBooks.Swap(false)
+		case <-s.fts.wake:
+			healS := s.fts.needHealSeries.Swap(false)
+			healB := s.fts.needHealBooks.Swap(false)
 			if healS || healB {
 				rebuildPending(healS, healB)
 				if ctx.Err() != nil {
@@ -652,7 +653,7 @@ func (s *Store) drainDirtyLoop(ctx context.Context) {
 		moreS := false
 		moreB := false
 		busy := false
-		if s.ftsSeriesReady.Load() {
+		if s.fts.seriesReady.Load() {
 			n, err := s.syncDirtySearchFTSKind(ctx, "s", searchFTSSeriesBatchSize)
 			moreS = err == nil && n >= searchFTSSeriesBatchSize
 			busy = IsBusyError(err)
@@ -660,7 +661,7 @@ func (s *Store) drainDirtyLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if s.ftsBooksReady.Load() {
+		if s.fts.booksReady.Load() {
 			n, err := s.syncDirtySearchFTSKind(ctx, "b", searchFTSBooksBatchSize)
 			moreB = err == nil && n >= searchFTSBooksBatchSize
 			busy = busy || IsBusyError(err)
@@ -684,7 +685,7 @@ func (s *Store) drainDirtyLoop(ctx context.Context) {
 // completed initial build and drained pending dirty rows.
 func (s *Store) WaitSearchIndexReady(ctx context.Context) error {
 	for {
-		if s.ftsSeriesReady.Load() && s.ftsBooksReady.Load() {
+		if s.fts.seriesReady.Load() && s.fts.booksReady.Load() {
 			for {
 				ns, err := s.syncDirtySearchFTSKind(ctx, "s", searchFTSSeriesBatchSize)
 				if err != nil {
@@ -702,8 +703,8 @@ func (s *Store) WaitSearchIndexReady(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-s.ftsStopCtx.Done():
-			return s.ftsStopCtx.Err()
+		case <-s.fts.stopCtx.Done():
+			return s.fts.stopCtx.Err()
 		case <-time.After(15 * time.Millisecond):
 		}
 	}
@@ -713,10 +714,11 @@ func (s *Store) WaitSearchIndexReady(ctx context.Context) error {
 // (clamped to [1, searchFTSDrainBatchSize]) for kind ("s" or "b") inside a
 // single independent short transaction.
 //
-// Lock-order red line: internal lock order is strictly s.ftsMu -> s.beginTx.
+// Lock-order red line: internal lock order is strictly s.fts.mu -> s.beginTx.
 // Callers MUST NOT hold Store.WithTx or any outer mutex (e.g., Store.unionMu
 // or extmeta.Manager.mu) when calling this method.
 func (s *Store) FlushSearchFTSDirtyBatch(ctx context.Context, kind string, limit int) (int, error) {
+	txguard.AssertNoMainDBTx(ctx, "database.Store.FlushSearchFTSDirtyBatch")
 	if s == nil || s.db == nil {
 		return 0, nil
 	}
@@ -737,10 +739,11 @@ func (s *Store) FlushSearchFTSDirtyBatch(ctx context.Context, kind string, limit
 // per short transaction) so concurrent readers are never starved. Returns in
 // O(1) when the dirty queue is empty and stops promptly on ctx cancellation.
 //
-// Lock-order red line: internal lock order is strictly s.ftsMu -> s.beginTx.
+// Lock-order red line: internal lock order is strictly s.fts.mu -> s.beginTx.
 // Callers MUST NOT invoke DrainSearchFTSDirty inside Store.WithTx or while
 // holding any outer mutex (e.g., Store.unionMu or extmeta.Manager.mu).
 func (s *Store) DrainSearchFTSDirty(ctx context.Context) error {
+	txguard.AssertNoMainDBTx(ctx, "database.Store.DrainSearchFTSDirty")
 	if s == nil || s.db == nil {
 		return nil
 	}
@@ -800,7 +803,7 @@ func waitDrainRetry(ctx context.Context, d time.Duration) bool {
 
 // SearchIndexReady reports whether series and books FTS5 indexes are ready.
 func (s *Store) SearchIndexReady() (seriesReady, booksReady bool) {
-	return s.ftsSeriesReady.Load(), s.ftsBooksReady.Load()
+	return s.fts.seriesReady.Load(), s.fts.booksReady.Load()
 }
 
 // requireSearchFTSFresh guarantees the requested FTS5 index ("s" or "b") is
@@ -810,11 +813,11 @@ func (s *Store) SearchIndexReady() (seriesReady, booksReady bool) {
 // it wakes/schedules async self-heal and returns ErrSearchIndexUnavailable
 // rather than falling back to an unindexed full-table scan.
 func (s *Store) requireSearchFTSFresh(ctx context.Context, kind string) error {
-	if kind == "s" && !s.ftsSeriesReady.Load() {
+	if kind == "s" && !s.fts.seriesReady.Load() {
 		s.triggerSearchFTSSelfHeal("s", errors.New("series FTS5 index not ready"))
 		return ErrSearchIndexUnavailable
 	}
-	if kind == "b" && !s.ftsBooksReady.Load() {
+	if kind == "b" && !s.fts.booksReady.Load() {
 		s.triggerSearchFTSSelfHeal("b", errors.New("books FTS5 index not ready"))
 		return ErrSearchIndexUnavailable
 	}
@@ -921,7 +924,7 @@ func (s *Store) rebuildSeriesFTSWithProgress(ctx context.Context, onBatch func(l
 	// Full FTS5 rebuild runs on an isolated ephemeral heavy-task connection with
 	// dynamic cache_size on large DBs (>= 4 MiB) and physically releases memory on exit.
 	if err := s.withHeavyTaskConnIfLarge(ctx, heavyTaskConnOptions{}, func(conn *sql.Conn) error {
-		s.ftsMu.Lock()
+		s.fts.mu.Lock()
 		err := withConnTx(ctx, conn, func(tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO series_search_fts(series_search_fts) VALUES('delete-all')`); err != nil {
 				return err
@@ -931,7 +934,7 @@ func (s *Store) rebuildSeriesFTSWithProgress(ctx context.Context, onBatch func(l
 			}
 			return nil
 		})
-		s.ftsMu.Unlock()
+		s.fts.mu.Unlock()
 		if err != nil {
 			return err
 		}
@@ -949,9 +952,9 @@ func (s *Store) rebuildSeriesFTSWithProgress(ctx context.Context, onBatch func(l
 				break
 			}
 			lastRowID = batch[len(batch)-1].rowID
-			s.ftsMu.Lock()
+			s.fts.mu.Lock()
 			err = upsertSeriesFTSRowsOn(ctx, beginOnConn, batch, nil, nil, false)
-			s.ftsMu.Unlock()
+			s.fts.mu.Unlock()
 			if err != nil {
 				return err
 			}
@@ -977,9 +980,9 @@ func (s *Store) rebuildSeriesFTSWithProgress(ctx context.Context, onBatch func(l
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		s.ftsMu.Lock()
+		s.fts.mu.Lock()
 		_, _ = conn.ExecContext(ctx, `INSERT INTO series_search_fts(series_search_fts) VALUES('optimize')`)
-		s.ftsMu.Unlock()
+		s.fts.mu.Unlock()
 		return nil
 	}); err != nil {
 		return err
@@ -1188,7 +1191,7 @@ func (s *Store) rebuildBooksFTSWithProgress(ctx context.Context, onBatch func(la
 	// Full FTS5 rebuild runs on an isolated ephemeral heavy-task connection with
 	// dynamic cache_size on large DBs (>= 4 MiB) and physically releases memory on exit.
 	if err := s.withHeavyTaskConnIfLarge(ctx, heavyTaskConnOptions{}, func(conn *sql.Conn) error {
-		s.ftsMu.Lock()
+		s.fts.mu.Lock()
 		err := withConnTx(ctx, conn, func(tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO books_search_fts(books_search_fts) VALUES('delete-all')`); err != nil {
 				return err
@@ -1198,7 +1201,7 @@ func (s *Store) rebuildBooksFTSWithProgress(ctx context.Context, onBatch func(la
 			}
 			return nil
 		})
-		s.ftsMu.Unlock()
+		s.fts.mu.Unlock()
 		if err != nil {
 			return err
 		}
@@ -1236,9 +1239,9 @@ LIMIT ?`, lastRowID, searchFTSBooksBatchSize)
 				break
 			}
 			lastRowID = batch[len(batch)-1].rowID
-			s.ftsMu.Lock()
+			s.fts.mu.Lock()
 			err = upsertBookFTSRowsOn(ctx, beginOnConn, batch, nil, nil, false)
-			s.ftsMu.Unlock()
+			s.fts.mu.Unlock()
 			if err != nil {
 				return err
 			}
@@ -1264,9 +1267,9 @@ LIMIT ?`, lastRowID, searchFTSBooksBatchSize)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		s.ftsMu.Lock()
+		s.fts.mu.Lock()
 		_, _ = conn.ExecContext(ctx, `INSERT INTO books_search_fts(books_search_fts) VALUES('optimize')`)
-		s.ftsMu.Unlock()
+		s.fts.mu.Unlock()
 		return nil
 	}); err != nil {
 		return err
@@ -1326,8 +1329,8 @@ func (s *Store) syncDirtySearchFTSKindOn(
 	kind string,
 	limit int,
 ) (int, error) {
-	s.ftsMu.Lock()
-	defer s.ftsMu.Unlock()
+	s.fts.mu.Lock()
+	defer s.fts.mu.Unlock()
 
 	rows, err := q.QueryContext(ctx,
 		`SELECT row_id, gen FROM search_fts_dirty WHERE kind=? ORDER BY row_id ASC LIMIT ?`, kind, limit)

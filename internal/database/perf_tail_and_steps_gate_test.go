@@ -309,8 +309,8 @@ func TestPerfTailAndSteps_BTreeStepCeiling20k(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenTestStore: %v", err)
 	}
-	store.ftsStopCancel()
-	store.ftsWG.Wait()
+	store.fts.stopCancel()
+	store.fts.wg.Wait()
 	defer func() { _ = store.Close() }()
 
 	for _, lib := range []Library{
@@ -815,10 +815,10 @@ func TestPerfTailAndSteps_ConcurrentWritePressureP99(t *testing.T) {
 	}
 	// Stop the built-in background searchFTSWorker so the test's own write-pressure
 	// goroutine is the sole driver of DrainSearchFTSDirty without duplicate FTS contention.
-	store.ftsStopCancel()
-	store.ftsWG.Wait()
-	store.ftsSeriesReady.Store(true)
-	store.ftsBooksReady.Store(true)
+	store.fts.stopCancel()
+	store.fts.wg.Wait()
+	store.fts.seriesReady.Store(true)
+	store.fts.booksReady.Store(true)
 	defer func() { _ = store.Close() }()
 
 	for _, lib := range []Library{

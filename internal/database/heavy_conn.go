@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/txguard"
 )
 
 const (
@@ -201,6 +203,7 @@ func resolveHeavyTaskParams(opts heavyTaskConnOptions) (fkVal int, syncMode stri
 // modernc.org/sqlite virtual C-heap pages are physically released to the OS on
 // exit (PRAGMA shrink_memory + Close + debug.FreeOSMemory).
 func withHeavyTaskConn(ctx context.Context, dbPath string, opts heavyTaskConnOptions, fn func(conn *sql.Conn) error) error {
+	txguard.AssertNoMainDBTx(ctx, "database.withHeavyTaskConn")
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -274,7 +277,8 @@ func withHeavyTaskConn(ctx context.Context, dbPath string, opts heavyTaskConnOpt
 // single-connection *sql.DB (closed and physically purged via PRAGMA shrink_memory
 // + debug.FreeOSMemory before the resident 8-connection Store.db pool is opened)
 // so pooled connections never elevate PRAGMA cache_size.
-func withHeavyTaskDB(_ context.Context, dbPath string, opts heavyTaskConnOptions, fn func(db *sql.DB) error) error {
+func withHeavyTaskDB(ctx context.Context, dbPath string, opts heavyTaskConnOptions, fn func(db *sql.DB) error) error {
+	txguard.AssertNoMainDBTx(ctx, "database.withHeavyTaskDB")
 	fkVal, syncMode, cacheKB, releaseBudget := resolveHeavyTaskParams(opts)
 	defer releaseBudget()
 	dsn := SQLiteFileURI(dbPath, fmt.Sprintf(
@@ -316,6 +320,7 @@ func withHeavyTaskDB(_ context.Context, dbPath string, opts heavyTaskConnOptions
 // or synthetic test stores without a file path, it safely degrades to a pooled
 // Store.db connection without mutating PRAGMA cache_size (keeps -16384).
 func (s *Store) withHeavyTaskConn(ctx context.Context, opts heavyTaskConnOptions, fn func(conn *sql.Conn) error) error {
+	txguard.AssertNoMainDBTx(ctx, "database.Store.withHeavyTaskConn")
 	if s == nil || s.db == nil {
 		return errors.New("database store is not open")
 	}
@@ -354,6 +359,7 @@ func isLargeSQLiteFile(dbPath string) bool {
 // standard -16384 KiB pooled connection without elevating cache_size or triggering
 // unnecessary STW debug.FreeOSMemory pauses.
 func (s *Store) withHeavyTaskConnIfLarge(ctx context.Context, opts heavyTaskConnOptions, fn func(conn *sql.Conn) error) error {
+	txguard.AssertNoMainDBTx(ctx, "database.Store.withHeavyTaskConnIfLarge")
 	if s == nil || s.db == nil {
 		return errors.New("database store is not open")
 	}

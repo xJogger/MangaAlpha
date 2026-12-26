@@ -108,8 +108,8 @@ func progressWALStore(t *testing.T, connections int) *Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	store.ftsStopCancel()
-	store.ftsWG.Wait()
+	store.fts.stopCancel()
+	store.fts.wg.Wait()
 	ctx := t.Context()
 	if _, err := store.ClaimAdmin(ctx, "owner", "test-password"); err != nil {
 		t.Fatal(err)
@@ -390,8 +390,8 @@ func TestRecordBookDownloadOptionalCoalescingUnderWriteLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.ftsStopCancel()
-	store.ftsWG.Wait()
+	store.fts.stopCancel()
+	store.fts.wg.Wait()
 	if err := store.UpsertLibrary(ctx, Library{ID: "lib", Name: "Lib", RootCID: "lib", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -440,8 +440,8 @@ func TestRecordBookDownloadOptionalCoalescingUnderWriteLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	reopened.ftsStopCancel()
-	reopened.ftsWG.Wait()
+	reopened.fts.stopCancel()
+	reopened.fts.wg.Wait()
 	persisted, ok, err := reopened.BookDownloadStats(ctx, "bk")
 	if err != nil || !ok || persisted.Bytes != 5*1024 || persisted.Samples != 5 || persisted.Duration != 10*time.Millisecond {
 		t.Fatalf("persisted BookDownloadStats after Close = %+v, ok=%v, err=%v", persisted, ok, err)
@@ -456,8 +456,8 @@ func TestRecordBookDownloadNonOptionalRequeueStartsWorkerAndPreservesQueuedOnNon
 		t.Fatal(err)
 	}
 	defer store.Close()
-	store.ftsStopCancel()
-	store.ftsWG.Wait()
+	store.fts.stopCancel()
+	store.fts.wg.Wait()
 	if err := store.UpsertLibrary(ctx, Library{ID: "lib", Name: "Lib", RootCID: "lib", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -480,9 +480,9 @@ func TestRecordBookDownloadNonOptionalRequeueStartsWorkerAndPreservesQueuedOnNon
 		_ = lockTx.Rollback()
 		t.Fatalf("expected SQLITE_BUSY on locked non-optional write, got %v", err)
 	}
-	store.downloadMu.Lock()
-	running := store.downloadWorkerRunning
-	store.downloadMu.Unlock()
+	store.downloadStats.mu.Lock()
+	running := store.downloadStats.workerRunning
+	store.downloadStats.mu.Unlock()
 	if !running {
 		_ = lockTx.Rollback()
 		t.Fatal("requeued non-optional download stat did not start background worker")

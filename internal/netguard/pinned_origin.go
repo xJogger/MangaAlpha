@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/txguard"
 )
 
 const maxPinnedOriginRedirects = 3
@@ -73,8 +75,9 @@ func WithInsecureSkipVerify(skip bool) ClientOption {
 
 // WithAllowCrossOriginMediaRedirect permits NewPinnedOriginClient (for media/cover
 // streams) to follow up to 3 cross-origin redirects while stripping sensitive auth
-// headers (Authorization, X-API-Key, Cookie, Proxy-Authorization) and switching
-// off-origin hops to strict public SSRF and TLS validation.
+// and topology headers (Authorization, X-API-Key, Cookie, Proxy-Authorization,
+// X-MA-Mount-Chain) and switching off-origin hops to strict public SSRF and TLS
+// validation.
 // When false (default), any redirect leaving baseOrigin fails with ErrCrossOriginRedirectBlocked.
 func WithAllowCrossOriginMediaRedirect(allow bool) ClientOption {
 	return func(o *safeClientOptions) {
@@ -323,6 +326,7 @@ func (p *pinnedOriginRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 	if req == nil || req.URL == nil {
 		return nil, ErrInvalidURL
 	}
+	txguard.AssertNoMainDBTx(req.Context(), "netguard.pinnedOriginRoundTripper.RoundTrip")
 	scheme := strings.ToLower(req.URL.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return nil, fmt.Errorf("%w: unsupported scheme %q", ErrSSRFBlocked, req.URL.Scheme)
@@ -408,7 +412,8 @@ func isSensitiveRedirectHeaderName(k string) bool {
 	return strings.EqualFold(k, "Authorization") ||
 		strings.EqualFold(k, "X-API-Key") ||
 		strings.EqualFold(k, "Cookie") ||
-		strings.EqualFold(k, "Proxy-Authorization")
+		strings.EqualFold(k, "Proxy-Authorization") ||
+		strings.EqualFold(k, "X-MA-Mount-Chain")
 }
 
 func hasSensitiveRedirectHeader(h http.Header) bool {
@@ -428,6 +433,7 @@ func stripSensitiveRedirectHeaders(h http.Header) {
 	h.Del("X-API-Key")
 	h.Del("Cookie")
 	h.Del("Proxy-Authorization")
+	h.Del("X-MA-Mount-Chain")
 	for k := range h {
 		if isSensitiveRedirectHeaderName(k) {
 			delete(h, k)

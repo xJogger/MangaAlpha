@@ -65,7 +65,7 @@ type groupedShelfEntry struct {
 	bytes    int64
 }
 
-// groupedShelfCache is protected by shelfCache.mu. Callers treat IDs as immutable.
+// groupedShelfCache is protected by storeShelfState.mu. Callers treat IDs as immutable.
 type groupedShelfCache struct {
 	items map[string]*list.Element
 	order list.List
@@ -132,7 +132,7 @@ type shelfFlight struct {
 	err     error
 }
 
-type shelfCache struct {
+type storeShelfState struct {
 	mu        sync.Mutex
 	items     map[string]shelfCacheEntry
 	itemSeq   map[string]uint64
@@ -340,7 +340,7 @@ func shelfCachedByKey[T any](ctx context.Context, s *Store, key string, progress
 }
 
 // The caller holds the shelf cache lock.
-func (c *shelfCache) clear() {
+func (c *storeShelfState) clear() {
 	clear(c.items)
 	clear(c.itemSeq)
 	clear(c.pinned)
@@ -349,7 +349,7 @@ func (c *shelfCache) clear() {
 }
 
 // The caller holds the shelf cache lock.
-func (c *shelfCache) getItem(key string, rev shelfRevision) (any, bool) {
+func (c *storeShelfState) getItem(key string, rev shelfRevision) (any, bool) {
 	if isPinnedShelfCacheKey(key) {
 		if hit, ok := c.pinned[key]; ok && hit.revision == rev {
 			if c.pinnedSeq == nil {
@@ -373,7 +373,7 @@ func (c *shelfCache) getItem(key string, rev shelfRevision) (any, bool) {
 }
 
 // The caller holds the shelf cache lock.
-func (c *shelfCache) putItem(key string, rev shelfRevision, value any) {
+func (c *storeShelfState) putItem(key string, rev shelfRevision, value any) {
 	if isPinnedShelfCacheKey(key) {
 		if c.pinned == nil {
 			c.pinned = make(map[string]shelfCacheEntry)

@@ -571,7 +571,7 @@ VALUES('a-safe',23,0,''),('b-safe',23,0,''),('a-adult',24,1,''),('b-adult',25,1,
 			t.Fatalf("unmerged scope %s len/total %d/%d (%v), want total %d", UserIDFromContext(tc.ctx), len(rows), total, err, tc.want)
 		}
 	}
-	key := `library-series-count:["all:0","a","exclude"]`
+	key := `library-series-count:["user_all:0","a","exclude"]`
 	entry, ok := s.shelf.items[key]
 	if !ok || entry.value != int64(1) {
 		t.Fatalf("single-library count cache entry = %+v, exists=%v", entry, ok)
@@ -935,7 +935,7 @@ func TestLoadShelfCachedNoDiscardSnowballAndCancel(t *testing.T) {
 
 func TestShelfCachePutItemEvictsStaleBeforeHotAndWarmOrder(t *testing.T) {
 	// 1. Stale-revision entries are evicted before current-revision entries.
-	var c shelfCache
+	var c storeShelfState
 	staleRev := shelfRevision{catalog: 1}
 	curRev := shelfRevision{catalog: 2}
 	for i := range 200 {
@@ -954,7 +954,7 @@ func TestShelfCachePutItemEvictsStaleBeforeHotAndWarmOrder(t *testing.T) {
 
 	// 2. When full with current-revision items only, partial LRU eviction preserves recently accessed items
 	// and never clears the entire map.
-	c = shelfCache{}
+	c = storeShelfState{}
 	for i := range shelfCacheMaxItems {
 		c.putItem(fmt.Sprintf("k-%03d", i), curRev, i)
 	}

@@ -5,9 +5,11 @@
 ## 2. SQLite 事务锁、物理页布局与五大库索引红线
 
 ### 2.1 主库写事务统一经 `WithTx` / `beginTx` 保证失败必同连接 `ROLLBACK`
-- **契约红线**：`modernc.org/sqlite` 在 `tx.Commit()` 因 `SQLITE_BUSY` 或取消失败后底层连接可能残留活跃事务；主库写事务必经固定 `*sql.Conn` 的 `Store.WithTx`/`beginTx` 执行并在 `Commit` 失败时同连接显式 `ROLLBACK`（失败标 `driver.ErrBadConn` 丢弃），生产代码严禁直调 `s.db.BeginTx` 或 `.DB().BeginTx(`。
-- **易踩坑与破坏面**：脏连接回池后下次事务报 `cannot start a transaction within a transaction`，并长持 WAL 写锁阻塞全服。
-- **守卫单测**：`internal/database/busy_retry_test.go`、`internal/httpserver/invariants_gate_test.go`。
+- **契约红线**：
+  - `modernc.org/sqlite` 在 `tx.Commit()` 因 `SQLITE_BUSY` 或取消失败后底层连接可能残留活跃事务；主库写事务必经固定 `*sql.Conn` 的 `Store.WithTx`/`WithTxCtx`/`beginTx` 执行并在 `Commit` 失败时同连接显式 `ROLLBACK`（失败标 `driver.ErrBadConn` 丢弃），生产代码严禁直调 `s.db.BeginTx` 或 `.DB().BeginTx(`。
+  - **`Store` 五子结构体锁隔离与 `WithTx` 静态/运行期防死锁双闸**：`database.Store` 并发锁按职责收拢至 5 个私有子结构体（`storeFTSState`/`storeAuthCacheState`/`storeUpgradeState`/`storeDownloadStatsState`/`storeShelfState`，`store_encapsulation_gate_test.go` 禁跨归属文件直锁）；`WithTxCtx`/`withDBTxCtx`/`withConnTxCtx`/`beginTx` 经 `internal/txguard.MarkMainDBTx` 染色上下文，配合 `DrainSearchFTSDirty`/`FlushSearchFTSDirtyBatch`/`withHeavyTask*` 与 `netguard`（`SafeRoundTripper`/`pinnedOriginRoundTripper`）入口 `txguard.AssertNoMainDBTx`（测试与 `-race` 构建即 `panic`，生产仅记诊断告警）及 `internal/txguard_ast_gate_test.go` 2 跳 AST 门禁，严禁持主库事务期间调用 FTS 排空、重任务连接、网络 I/O 或 `localfs.OpenBook`/`os.Open`。
+- **易踩坑与破坏面**：脏连接回池后下次事务报 `cannot start a transaction within a transaction` 并长持 WAL 写锁阻塞全服；持主库事务内调 FTS 排空/重任务连接/网络/盘 I/O 会诱发 WAL 单写者自锁或长锁拖垮前台。
+- **守卫单测**：`internal/database/busy_retry_test.go`、`internal/database/store_encapsulation_gate_test.go`、`internal/database/txguard_integration_test.go`、`internal/txguard/txguard_test.go`、`internal/txguard_ast_gate_test.go`、`internal/httpserver/invariants_gate_test.go`。
 
 ### 2.2 读页/流式热路径必须包裹 `WithOptionalCacheWrites` 且禁止同步阻塞写库
 - **契约红线**：读页（含 `lowBandwidthPage` 与 `einkOffloadPage` 写页缓存）、Range 缓存命中与下载统计必包裹 `database.WithOptionalCacheWrites`（短超时降级）；`internal/cache/cache.go` 分离严格写与可选写的 `singleflight` 键，并经 `rangeWriteConnection` 将连接级 `PRAGMA busy_timeout` 夹紧至剩余截止时间（退出恢复池默认）；`cache.GetFresh` 的 `last_access_at` 仅异步节流合并落盘（`App.Close()` 排空）；`RecordBookDownload` 遇写锁经 `enqueueDownloadStat` 退回增量且非 `BUSY` 错误保留旧累计值。

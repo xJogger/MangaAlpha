@@ -622,8 +622,8 @@ func TestDrainSearchFTSRetriesBusyWithoutAnotherWake(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Drive one drain directly so another worker wake cannot mask a premature exit.
-	store.ftsStopCancel()
-	store.ftsWG.Wait()
+	store.fts.stopCancel()
+	store.fts.wg.Wait()
 	r1aExec(t, store, `
 INSERT INTO search_fts_dirty(kind,row_id,gen) VALUES('b',999,1);
 CREATE TRIGGER fixture_busy_search BEFORE DELETE ON search_fts_dirty

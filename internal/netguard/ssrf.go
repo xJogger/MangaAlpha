@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/txguard"
 )
 
 const (
@@ -145,8 +147,8 @@ func resolveStrictFakeIP(override *bool) bool {
 // allowed http/https scheme and safe host/literal IP.
 //
 // Redirects are limited to at most 5 hops, validated at each hop, and strip
-// Authorization, Proxy-Authorization, and Cookie headers when crossing hosts
-// or downgrading from HTTPS to HTTP.
+// Authorization, X-API-Key, Cookie, Proxy-Authorization, and X-MA-Mount-Chain
+// headers when crossing hosts or downgrading from HTTPS to HTTP.
 func NewSafeHTTPClient(proxyURL string, timeout time.Duration) *http.Client {
 	return newSafeHTTPClient(proxyURL, timeout, safeClientOptions{})
 }
@@ -257,9 +259,7 @@ func safeCheckRedirect(allowLoopback bool) func(req *http.Request, via []*http.R
 		if len(via) > 0 {
 			prev := via[len(via)-1]
 			if !sameHostOrigin(prev.URL, req.URL) || (strings.EqualFold(prev.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http")) {
-				req.Header.Del("Authorization")
-				req.Header.Del("Proxy-Authorization")
-				req.Header.Del("Cookie")
+				stripSensitiveRedirectHeaders(req.Header)
 			}
 		}
 		return nil
@@ -286,6 +286,7 @@ func (s *SafeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 	if req == nil || req.URL == nil {
 		return nil, ErrInvalidURL
 	}
+	txguard.AssertNoMainDBTx(req.Context(), "netguard.SafeRoundTripper.RoundTrip")
 	if err := validateTargetURL(req.URL, s.allowLoopbackForTest); err != nil {
 		return nil, err
 	}

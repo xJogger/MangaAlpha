@@ -493,6 +493,7 @@ func TestPinnedOriginClientControlPlaneRedirects(t *testing.T) {
 		case "/final":
 			w.Header().Set("X-Seen-Auth", r.Header.Get("Authorization"))
 			w.Header().Set("X-Seen-Key", r.Header.Get("X-API-Key"))
+			w.Header().Set("X-Seen-Chain", r.Header.Get("X-MA-Mount-Chain"))
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("same-origin-ok"))
 		case "/cross-port":
@@ -526,6 +527,7 @@ func TestPinnedOriginClientControlPlaneRedirects(t *testing.T) {
 	}
 	req.Header.Set("Authorization", "Bearer same-origin-token")
 	req.Header.Set("X-API-Key", "same-origin-key")
+	req.Header.Set("X-MA-Mount-Chain", "inst-a,inst-b")
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("same-origin redirect failed: %v", err)
@@ -535,9 +537,11 @@ func TestPinnedOriginClientControlPlaneRedirects(t *testing.T) {
 	if string(body) != "same-origin-ok" {
 		t.Fatalf("body = %q, want same-origin-ok", string(body))
 	}
-	if resp.Header.Get("X-Seen-Auth") != "Bearer same-origin-token" || resp.Header.Get("X-Seen-Key") != "same-origin-key" {
-		t.Fatalf("same-origin redirect unexpectedly altered headers: auth=%q key=%q",
-			resp.Header.Get("X-Seen-Auth"), resp.Header.Get("X-Seen-Key"))
+	if resp.Header.Get("X-Seen-Auth") != "Bearer same-origin-token" ||
+		resp.Header.Get("X-Seen-Key") != "same-origin-key" ||
+		resp.Header.Get("X-Seen-Chain") != "inst-a,inst-b" {
+		t.Fatalf("same-origin redirect unexpectedly altered headers: auth=%q key=%q chain=%q",
+			resp.Header.Get("X-Seen-Auth"), resp.Header.Get("X-Seen-Key"), resp.Header.Get("X-Seen-Chain"))
 	}
 
 	// 2. Same-origin up to 3 redirects succeeds; 4 redirects returns ErrTooManyRedirects.
@@ -618,10 +622,11 @@ func TestPinnedOriginClientCrossOriginMediaRedirects(t *testing.T) {
 	t.Parallel()
 
 	type seenHeaders struct {
-		auth      string
-		apiKey    string
-		cookie    string
-		proxyAuth string
+		auth       string
+		apiKey     string
+		cookie     string
+		proxyAuth  string
+		mountChain string
 	}
 	var (
 		mu       sync.Mutex
@@ -633,10 +638,11 @@ func TestPinnedOriginClientCrossOriginMediaRedirects(t *testing.T) {
 	cdn2 = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		hop2Seen = seenHeaders{
-			auth:      r.Header.Get("Authorization"),
-			apiKey:    r.Header.Get("X-API-Key"),
-			cookie:    r.Header.Get("Cookie"),
-			proxyAuth: r.Header.Get("Proxy-Authorization"),
+			auth:       r.Header.Get("Authorization"),
+			apiKey:     r.Header.Get("X-API-Key"),
+			cookie:     r.Header.Get("Cookie"),
+			proxyAuth:  r.Header.Get("Proxy-Authorization"),
+			mountChain: r.Header.Get("X-MA-Mount-Chain"),
 		}
 		mu.Unlock()
 
@@ -663,10 +669,11 @@ func TestPinnedOriginClientCrossOriginMediaRedirects(t *testing.T) {
 	cdn1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		hop1Seen = seenHeaders{
-			auth:      r.Header.Get("Authorization"),
-			apiKey:    r.Header.Get("X-API-Key"),
-			cookie:    r.Header.Get("Cookie"),
-			proxyAuth: r.Header.Get("Proxy-Authorization"),
+			auth:       r.Header.Get("Authorization"),
+			apiKey:     r.Header.Get("X-API-Key"),
+			cookie:     r.Header.Get("Cookie"),
+			proxyAuth:  r.Header.Get("Proxy-Authorization"),
+			mountChain: r.Header.Get("X-MA-Mount-Chain"),
 		}
 		mu.Unlock()
 		http.Redirect(w, r, cdn2.URL+r.URL.RequestURI(), http.StatusFound)
@@ -728,6 +735,7 @@ func TestPinnedOriginClientCrossOriginMediaRedirects(t *testing.T) {
 	req.Header.Set("X-API-Key", "secret-api-key")
 	req.Header.Set("Cookie", "session=secret-cookie")
 	req.Header.Set("Proxy-Authorization", "Basic c2VjcmV0")
+	req.Header.Set("X-MA-Mount-Chain", "uuid-node-1,uuid-node-2")
 
 	resp, err := mediaClient.Do(req)
 	if err != nil {
@@ -742,7 +750,7 @@ func TestPinnedOriginClientCrossOriginMediaRedirects(t *testing.T) {
 	h1, h2 := hop1Seen, hop2Seen
 	mu.Unlock()
 	for label, seen := range map[string]seenHeaders{"hop1": h1, "hop2": h2} {
-		if seen.auth != "" || seen.apiKey != "" || seen.cookie != "" || seen.proxyAuth != "" {
+		if seen.auth != "" || seen.apiKey != "" || seen.cookie != "" || seen.proxyAuth != "" || seen.mountChain != "" {
 			t.Fatalf("%s leaked sensitive headers: %+v", label, seen)
 		}
 	}
@@ -966,7 +974,7 @@ func TestPinnedOriginClientMediaModeBlocksDirectOffOriginHop0(t *testing.T) {
 
 	var externalHits atomic.Int32
 	var seenHeadersMu sync.Mutex
-	var seenAuth, seenKey, seenCookie, seenProxyAuth string
+	var seenAuth, seenKey, seenCookie, seenProxyAuth, seenMountChain string
 
 	externalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		externalHits.Add(1)
@@ -975,6 +983,7 @@ func TestPinnedOriginClientMediaModeBlocksDirectOffOriginHop0(t *testing.T) {
 		seenKey = r.Header.Get("X-API-Key")
 		seenCookie = r.Header.Get("Cookie")
 		seenProxyAuth = r.Header.Get("Proxy-Authorization")
+		seenMountChain = r.Header.Get("X-MA-Mount-Chain")
 		seenHeadersMu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("external-media"))
@@ -1024,7 +1033,7 @@ func TestPinnedOriginClientMediaModeBlocksDirectOffOriginHop0(t *testing.T) {
 		t.Fatalf("external server received %d requests on blocked direct Hop-0 call, want 0", got)
 	}
 
-	// 2. Legitimate 302 redirect originating from baseOrigin MUST succeed and strip all 4 sensitive headers.
+	// 2. Legitimate 302 redirect originating from baseOrigin MUST succeed and strip all 5 sensitive headers.
 	redirReq, err := http.NewRequest(http.MethodGet, originSrv.URL+"/redirect-media", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1033,6 +1042,7 @@ func TestPinnedOriginClientMediaModeBlocksDirectOffOriginHop0(t *testing.T) {
 	redirReq.Header.Set("X-API-Key", "api-key-secret")
 	redirReq.Header.Set("Cookie", "sid=cookie-secret")
 	redirReq.Header.Set("Proxy-Authorization", "Basic cHJveHk=")
+	redirReq.Header.Set("X-MA-Mount-Chain", "inst-root,inst-leaf")
 
 	respRedir, err := mediaClient.Do(redirReq)
 	if err != nil {
@@ -1047,9 +1057,9 @@ func TestPinnedOriginClientMediaModeBlocksDirectOffOriginHop0(t *testing.T) {
 		t.Fatalf("external server hits = %d, want 1", got)
 	}
 	seenHeadersMu.Lock()
-	if seenAuth != "" || seenKey != "" || seenCookie != "" || seenProxyAuth != "" {
-		t.Fatalf("redirect leaked sensitive headers: auth=%q key=%q cookie=%q proxyAuth=%q",
-			seenAuth, seenKey, seenCookie, seenProxyAuth)
+	if seenAuth != "" || seenKey != "" || seenCookie != "" || seenProxyAuth != "" || seenMountChain != "" {
+		t.Fatalf("redirect leaked sensitive headers: auth=%q key=%q cookie=%q proxyAuth=%q mountChain=%q",
+			seenAuth, seenKey, seenCookie, seenProxyAuth, seenMountChain)
 	}
 	seenHeadersMu.Unlock()
 
@@ -1065,18 +1075,19 @@ func TestPinnedOriginClientMediaModeBlocksDirectOffOriginHop0(t *testing.T) {
 	rtReq.Header.Set("X-API-Key", "rt-key")
 	rtReq.Header.Set("Cookie", "sid=rt-cookie")
 	rtReq.Header.Set("Proxy-Authorization", "Basic cnQ=")
+	rtReq.Header.Set("X-MA-Mount-Chain", "inst-rt-1,inst-rt-2")
 	respRT, err := rt.RoundTrip(rtReq)
 	if err != nil {
 		t.Fatalf("RoundTrip with approved context: %v", err)
 	}
 	_ = respRT.Body.Close()
 	seenHeadersMu.Lock()
-	if seenAuth != "" || seenKey != "" || seenCookie != "" || seenProxyAuth != "" {
-		t.Fatalf("RoundTrip defense-in-depth leaked sensitive headers: auth=%q key=%q cookie=%q proxyAuth=%q",
-			seenAuth, seenKey, seenCookie, seenProxyAuth)
+	if seenAuth != "" || seenKey != "" || seenCookie != "" || seenProxyAuth != "" || seenMountChain != "" {
+		t.Fatalf("RoundTrip defense-in-depth leaked sensitive headers: auth=%q key=%q cookie=%q proxyAuth=%q mountChain=%q",
+			seenAuth, seenKey, seenCookie, seenProxyAuth, seenMountChain)
 	}
 	seenHeadersMu.Unlock()
-	if rtReq.Header.Get("Authorization") != "Bearer rt-secret" {
+	if rtReq.Header.Get("Authorization") != "Bearer rt-secret" || rtReq.Header.Get("X-MA-Mount-Chain") != "inst-rt-1,inst-rt-2" {
 		t.Fatalf("RoundTrip unexpectedly mutated caller request headers")
 	}
 }

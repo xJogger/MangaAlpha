@@ -159,8 +159,8 @@ func perfPlanSource() string {
 func perfPlanFixture(t *testing.T, statsMode string) (*Store, string, string, []string) {
 	t.Helper()
 	store := openR1AStore(t)
-	store.ftsStopCancel()
-	store.ftsWG.Wait()
+	store.fts.stopCancel()
+	store.fts.wg.Wait()
 	for _, lib := range []string{"left", "right", "layer-a", "layer-b", "hidden"} {
 		r1aLibrary(t, store, lib, lib != "hidden")
 	}
@@ -1476,8 +1476,8 @@ func TestPerfRollupScalingRatioGate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open(%d): %v", rows, err)
 		}
-		store.ftsStopCancel()
-		store.ftsWG.Wait()
+		store.fts.stopCancel()
+		store.fts.wg.Wait()
 		if err := store.UpsertLibrary(ctx, Library{ID: "lib1", Name: "Lib 1", RootCID: "lib1", Enabled: true}); err != nil {
 			store.Close()
 			t.Fatalf("UpsertLibrary: %v", err)
@@ -2114,7 +2114,7 @@ FROM books WHERE series_id=?`, sid)
 	if err := store.rebuildSeriesFTS(ctx); err != nil {
 		t.Fatalf("rebuildSeriesFTS: %v", err)
 	}
-	store.ftsSeriesReady.Store(true)
+	store.fts.seriesReady.Store(true)
 	gotSeriesVer, err := store.GetSetting(ctx, searchFTSSeriesVersionKey)
 	if err != nil || gotSeriesVer != currentSearchFTSVersion {
 		t.Fatalf("search_fts_series_version = %q (err=%v), want %q", gotSeriesVer, err, currentSearchFTSVersion)
@@ -2124,7 +2124,7 @@ FROM books WHERE series_id=?`, sid)
 	if err := store.rebuildBooksFTS(ctx); err != nil {
 		t.Fatalf("rebuildBooksFTS: %v", err)
 	}
-	store.ftsBooksReady.Store(true)
+	store.fts.booksReady.Store(true)
 	gotBooksVer, err := store.GetSetting(ctx, searchFTSBooksVersionKey)
 	if err != nil || gotBooksVer != currentSearchFTSVersion {
 		t.Fatalf("search_fts_books_version = %q (err=%v), want %q", gotBooksVer, err, currentSearchFTSVersion)

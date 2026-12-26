@@ -25,50 +25,64 @@ import (
 
 var ErrLibraryInUnion = errors.New("library is enrolled in a union library; remove it from the union library first")
 
+type storeFTSState struct {
+	mu             sync.Mutex
+	started        atomic.Bool
+	seriesReady    atomic.Bool
+	booksReady     atomic.Bool
+	needHealSeries atomic.Bool
+	needHealBooks  atomic.Bool
+	stopCtx        context.Context
+	stopCancel     context.CancelFunc
+	wake           chan struct{}
+	wg             sync.WaitGroup
+}
+
+type storeAuthCacheState struct {
+	mu             sync.RWMutex
+	cache          map[string]time.Time
+	epoch          uint64
+	flight         singleflight.Group
+	issuedSessions map[string]basicIssuedSessionEntry
+	issuedFlight   singleflight.Group
+}
+
+type storeUpgradeState struct {
+	mu            sync.Mutex
+	wg            sync.WaitGroup
+	gate          *upgrade.Gate
+	pending       atomic.Bool
+	bookVerHookMu sync.RWMutex
+	bookVerHook   func(context.Context, map[string]string) error
+}
+
+type storeDownloadStatsState struct {
+	mu            sync.Mutex
+	pending       map[string]pendingDownloadStat
+	stop          chan struct{}
+	closed        bool
+	workerRunning bool
+	wg            sync.WaitGroup
+}
+
 type Store struct {
 	db                   *sql.DB
 	path                 string
 	logger               *slog.Logger
-	shelf                shelfCache
 	unpagedBookThreshold int64
 	performance          globalPerformanceCache
 	archiveIndexCleanup  atomic.Uint64
 
-	unionMu             sync.Mutex
-	coverCleanupMu      sync.RWMutex
-	coverCleanup        func(context.Context, []string)
-	bookCoverCleanup    func(context.Context, []string)
-	basicAuthMu         sync.RWMutex
-	basicAuthCache      map[string]time.Time
-	basicAuthEpoch      uint64
-	basicAuthFlight     singleflight.Group
-	basicIssuedSessions map[string]basicIssuedSessionEntry
-	basicIssuedFlight   singleflight.Group
+	unionMu          sync.Mutex
+	coverCleanupMu   sync.RWMutex
+	coverCleanup     func(context.Context, []string)
+	bookCoverCleanup func(context.Context, []string)
 
-	ftsMu             sync.Mutex
-	ftsStarted        atomic.Bool
-	ftsSeriesReady    atomic.Bool
-	ftsBooksReady     atomic.Bool
-	ftsNeedHealSeries atomic.Bool
-	ftsNeedHealBooks  atomic.Bool
-	ftsStopCtx        context.Context
-	ftsStopCancel     context.CancelFunc
-	ftsWake           chan struct{}
-	ftsWG             sync.WaitGroup
-
-	upgradeMu             sync.Mutex
-	upgradeWG             sync.WaitGroup
-	upgradeGate           *upgrade.Gate
-	startupUpgradePending atomic.Bool
-	bookVerHookMu         sync.RWMutex
-	bookVerHook           func(context.Context, map[string]string) error
-
-	downloadMu            sync.Mutex
-	downloadPending       map[string]pendingDownloadStat
-	downloadStop          chan struct{}
-	downloadClosed        bool
-	downloadWorkerRunning bool
-	downloadWG            sync.WaitGroup
+	shelf         storeShelfState
+	authCache     storeAuthCacheState
+	fts           storeFTSState
+	upgrade       storeUpgradeState
+	downloadStats storeDownloadStatsState
 
 	roAuthMu     sync.Mutex
 	roAuthDB     *sql.DB
@@ -323,14 +337,20 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 		absPath = filepath.Clean(resolved)
 	}
 	s := &Store{
-		db:             db,
-		path:           absPath,
-		logger:         logger,
-		basicAuthCache: make(map[string]time.Time),
-		ftsStopCtx:     ftsCtx,
-		ftsStopCancel:  ftsCancel,
-		ftsWake:        make(chan struct{}, 1),
-		upgradeGate:    opts.UpgradeGate,
+		db:     db,
+		path:   absPath,
+		logger: logger,
+		authCache: storeAuthCacheState{
+			cache: make(map[string]time.Time),
+		},
+		fts: storeFTSState{
+			stopCtx:    ftsCtx,
+			stopCancel: ftsCancel,
+			wake:       make(chan struct{}, 1),
+		},
+		upgrade: storeUpgradeState{
+			gate: opts.UpgradeGate,
+		},
 	}
 	if err := s.ensureDefaults(context.Background()); err != nil {
 		ftsCancel()
@@ -349,13 +369,13 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 		return nil, fmt.Errorf("check startup upgrade: %w", err)
 	}
 	if !needSeriesFTS {
-		s.ftsSeriesReady.Store(true)
+		s.fts.seriesReady.Store(true)
 	}
 	if !needBooksFTS {
-		s.ftsBooksReady.Store(true)
+		s.fts.booksReady.Store(true)
 	}
 	if needsFused || needsBookVerV2 || needSeriesFTS || needBooksFTS {
-		s.startupUpgradePending.Store(true)
+		s.upgrade.pending.Store(true)
 		if !opts.DeferUpgradeToGate {
 			if err := s.RunStartupUpgrade(context.Background(), opts.UpgradeGate); err != nil {
 				ftsCancel()
@@ -390,18 +410,18 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 // StartSearchFTSWorker launches the background FTS5 backfill/sync worker once,
 // gating startup behind UpgradeMaintenanceGate (when configured) and delay.
 func (s *Store) StartSearchFTSWorker(delay time.Duration) {
-	if s == nil || !s.ftsStarted.CompareAndSwap(false, true) {
+	if s == nil || !s.fts.started.CompareAndSwap(false, true) {
 		return
 	}
-	if delay <= 0 && (s.upgradeGate == nil || s.upgradeGate.Ready()) {
+	if delay <= 0 && (s.upgrade.gate == nil || s.upgrade.gate.Ready()) {
 		s.startSearchFTSWorker()
 		return
 	}
-	s.ftsWG.Add(1)
+	s.fts.wg.Add(1)
 	go func() {
-		defer s.ftsWG.Done()
-		if s.upgradeGate != nil {
-			if err := s.upgradeGate.WaitReady(s.ftsStopCtx); err != nil {
+		defer s.fts.wg.Done()
+		if s.upgrade.gate != nil {
+			if err := s.upgrade.gate.WaitReady(s.fts.stopCtx); err != nil {
 				return
 			}
 		}
@@ -409,16 +429,46 @@ func (s *Store) StartSearchFTSWorker(delay time.Duration) {
 			timer := time.NewTimer(delay)
 			defer timer.Stop()
 			select {
-			case <-s.ftsStopCtx.Done():
+			case <-s.fts.stopCtx.Done():
 				return
 			case <-timer.C:
 			}
 		}
-		if s.ftsStopCtx.Err() != nil {
+		if s.fts.stopCtx.Err() != nil {
 			return
 		}
 		s.startSearchFTSWorker()
 	}()
+}
+
+func (s *Store) isStartupUpgradePending() bool {
+	return s != nil && s.upgrade.pending.Load()
+}
+
+func (s *Store) activeUpgradeGate() *upgrade.Gate {
+	if s == nil {
+		return nil
+	}
+	return s.upgrade.gate
+}
+
+func (s *Store) ftsLifecycleContext() context.Context {
+	if s == nil {
+		return nil
+	}
+	return s.fts.stopCtx
+}
+
+func (s *Store) setSeriesFTSReady(ready bool) {
+	if s != nil {
+		s.fts.seriesReady.Store(ready)
+	}
+}
+
+func (s *Store) setBooksFTSReady(ready bool) {
+	if s != nil {
+		s.fts.booksReady.Store(ready)
+	}
 }
 
 // ReadOnlyAuthDB returns a dedicated read-only SQLite connection pool
@@ -454,11 +504,11 @@ func (s *Store) ReadOnlyAuthDB() (*sql.DB, error) {
 
 func (s *Store) Close() error {
 	s.stopDownloadStatsWorker()
-	if s.ftsStopCancel != nil {
-		s.ftsStopCancel()
+	if s.fts.stopCancel != nil {
+		s.fts.stopCancel()
 	}
-	s.upgradeWG.Wait()
-	s.ftsWG.Wait()
+	s.upgrade.wg.Wait()
+	s.fts.wg.Wait()
 	var roErr error
 	s.roAuthMu.Lock()
 	s.roAuthClosed = true

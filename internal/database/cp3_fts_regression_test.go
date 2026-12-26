@@ -351,8 +351,8 @@ func TestCP3FTSUnavailableReturnsRetryableErrorAndSelfHeals(t *testing.T) {
 	}
 
 	// Simulate unexpected runtime FTS unready state (e.g. after virtual table fault).
-	store.ftsSeriesReady.Store(false)
-	store.ftsBooksReady.Store(false)
+	store.fts.seriesReady.Store(false)
+	store.fts.booksReady.Store(false)
 
 	_, _, sErr := store.SeriesPage(ctx, SeriesQuery{Search: "自动修复", Size: 10})
 	if !errors.Is(sErr, ErrSearchIndexUnavailable) {
@@ -398,8 +398,8 @@ func TestCP3DrainSearchFTSDirtyMicroBatchAndWritePathsLockOrder(t *testing.T) {
 	defer store.Close()
 
 	// Stop background FTS worker so ONLY synchronous DrainSearchFTSDirty clears search_fts_dirty!
-	store.ftsStopCancel()
-	store.ftsWG.Wait()
+	store.fts.stopCancel()
+	store.fts.wg.Wait()
 
 	// O(1) no-op when empty, plus canceled context check.
 	if err := store.DrainSearchFTSDirty(ctx); err != nil {

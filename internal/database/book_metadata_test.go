@@ -106,7 +106,7 @@ func TestBookMetadataLocksBindingsSearchAndOrder(t *testing.T) {
 		}
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for !store.ftsBooksReady.Load() {
+	for !store.fts.booksReady.Load() {
 		if time.Now().After(deadline) {
 			t.Fatal("book FTS did not become ready")
 		}

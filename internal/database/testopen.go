@@ -117,17 +117,21 @@ func OpenTestStore(tb testing.TB, path string) (*Store, error) {
 		absPath = filepath.Clean(resolved)
 	}
 	s := &Store{
-		db:             db,
-		path:           absPath,
-		basicAuthCache: make(map[string]time.Time),
-		ftsStopCtx:     ftsCtx,
-		ftsStopCancel:  ftsCancel,
-		ftsWake:        make(chan struct{}, 1),
+		db:   db,
+		path: absPath,
+		authCache: storeAuthCacheState{
+			cache: make(map[string]time.Time),
+		},
+		fts: storeFTSState{
+			stopCtx:    ftsCtx,
+			stopCancel: ftsCancel,
+			wake:       make(chan struct{}, 1),
+		},
 	}
 	if os.Getenv("MA_TEST_MANUAL_FTS") == "1" {
 		// Template DB already ran Open() & marked FTS5 versions ready; caller drains FTS explicitly.
-		s.ftsSeriesReady.Store(true)
-		s.ftsBooksReady.Store(true)
+		s.fts.seriesReady.Store(true)
+		s.fts.booksReady.Store(true)
 	} else {
 		s.startSearchFTSWorker()
 	}

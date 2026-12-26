@@ -128,7 +128,7 @@ func (s *Store) resolveShortIDOnly(ctx context.Context, q catalogQuerier, table,
 		return "", sql.ErrNoRows
 	}
 	var internalID string
-	if !s.startupUpgradePending.Load() {
+	if !s.isStartupUpgradePending() {
 		// Always pair `short_id <> ''` with `INDEXED BY idx_<table>_short_id` so SQLite uses
 		// the partial unique index even without sqlite_stat1 (testsqlplan R1/R2/R3).
 		err := q.QueryRowContext(ctx,

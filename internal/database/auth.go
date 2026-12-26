@@ -260,7 +260,7 @@ func (s *Store) VerifyUserPasswordReadOnly(ctx context.Context, username, passwo
 	}
 	epoch := s.currentBasicAuthEpoch()
 	flightKey := fmt.Sprintf("%d:%s", epoch, cacheKey)
-	ch := s.basicAuthFlight.DoChan(flightKey, func() (any, error) {
+	ch := s.authCache.flight.DoChan(flightKey, func() (any, error) {
 		if s.checkBasicAuthCache(cacheKey) {
 			return true, nil
 		}
@@ -392,7 +392,7 @@ func (s *Store) VerifyUserPasswordWithHash(ctx context.Context, username, passwo
 	}
 	epoch := s.currentBasicAuthEpoch()
 	flightKey := fmt.Sprintf("%d:%s", epoch, cacheKey)
-	ch := s.basicAuthFlight.DoChan(flightKey, func() (any, error) {
+	ch := s.authCache.flight.DoChan(flightKey, func() (any, error) {
 		if s.checkBasicAuthCache(cacheKey) {
 			return true, nil
 		}
@@ -1142,49 +1142,49 @@ func basicCacheKey(username, password, storedHash string) string {
 }
 
 func (s *Store) currentBasicAuthEpoch() uint64 {
-	s.basicAuthMu.RLock()
-	epoch := s.basicAuthEpoch
-	s.basicAuthMu.RUnlock()
+	s.authCache.mu.RLock()
+	epoch := s.authCache.epoch
+	s.authCache.mu.RUnlock()
 	return epoch
 }
 
 func (s *Store) checkBasicAuthCache(key string) bool {
-	s.basicAuthMu.RLock()
-	exp, ok := s.basicAuthCache[key]
-	s.basicAuthMu.RUnlock()
+	s.authCache.mu.RLock()
+	exp, ok := s.authCache.cache[key]
+	s.authCache.mu.RUnlock()
 	if !ok {
 		return false
 	}
 	if time.Now().After(exp) {
-		s.basicAuthMu.Lock()
-		if cur, exists := s.basicAuthCache[key]; exists && time.Now().After(cur) {
-			delete(s.basicAuthCache, key)
+		s.authCache.mu.Lock()
+		if cur, exists := s.authCache.cache[key]; exists && time.Now().After(cur) {
+			delete(s.authCache.cache, key)
 		}
-		s.basicAuthMu.Unlock()
+		s.authCache.mu.Unlock()
 		return false
 	}
 	return true
 }
 
 func (s *Store) putBasicAuthCacheIfEpoch(key string, epoch uint64) {
-	s.basicAuthMu.Lock()
-	if s.basicAuthEpoch != epoch {
-		s.basicAuthMu.Unlock()
+	s.authCache.mu.Lock()
+	if s.authCache.epoch != epoch {
+		s.authCache.mu.Unlock()
 		return
 	}
-	if s.basicAuthCache == nil || len(s.basicAuthCache) > 256 {
-		s.basicAuthCache = make(map[string]time.Time)
+	if s.authCache.cache == nil || len(s.authCache.cache) > 256 {
+		s.authCache.cache = make(map[string]time.Time)
 	}
-	s.basicAuthCache[key] = time.Now().Add(basicAuthCacheDuration)
-	s.basicAuthMu.Unlock()
+	s.authCache.cache[key] = time.Now().Add(basicAuthCacheDuration)
+	s.authCache.mu.Unlock()
 }
 
 func (s *Store) clearBasicAuthCache() {
-	s.basicAuthMu.Lock()
-	s.basicAuthEpoch++
-	s.basicAuthCache = make(map[string]time.Time)
-	s.basicIssuedSessions = nil
-	s.basicAuthMu.Unlock()
+	s.authCache.mu.Lock()
+	s.authCache.epoch++
+	s.authCache.cache = make(map[string]time.Time)
+	s.authCache.issuedSessions = nil
+	s.authCache.mu.Unlock()
 }
 
 func basicIssuedSessionCacheKey(userID, password, storedHash, clientScopeKey string) string {
@@ -1193,18 +1193,18 @@ func basicIssuedSessionCacheKey(userID, password, storedHash, clientScopeKey str
 
 func (s *Store) getBasicIssuedSession(key string, requireRemember bool) (basicIssuedSessionEntry, bool) {
 	now := time.Now()
-	s.basicAuthMu.RLock()
-	entry, ok := s.basicIssuedSessions[key]
-	s.basicAuthMu.RUnlock()
+	s.authCache.mu.RLock()
+	entry, ok := s.authCache.issuedSessions[key]
+	s.authCache.mu.RUnlock()
 	if !ok {
 		return basicIssuedSessionEntry{}, false
 	}
 	if now.After(entry.expiresAt) {
-		s.basicAuthMu.Lock()
-		if cur, exists := s.basicIssuedSessions[key]; exists && now.After(cur.expiresAt) {
-			delete(s.basicIssuedSessions, key)
+		s.authCache.mu.Lock()
+		if cur, exists := s.authCache.issuedSessions[key]; exists && now.After(cur.expiresAt) {
+			delete(s.authCache.issuedSessions, key)
 		}
-		s.basicAuthMu.Unlock()
+		s.authCache.mu.Unlock()
 		return basicIssuedSessionEntry{}, false
 	}
 	if requireRemember && !entry.remember {
@@ -1215,25 +1215,25 @@ func (s *Store) getBasicIssuedSession(key string, requireRemember bool) (basicIs
 
 func (s *Store) putBasicIssuedSessionIfEpoch(key string, entry basicIssuedSessionEntry, epoch uint64) {
 	now := time.Now()
-	s.basicAuthMu.Lock()
-	defer s.basicAuthMu.Unlock()
-	if s.basicAuthEpoch != epoch {
+	s.authCache.mu.Lock()
+	defer s.authCache.mu.Unlock()
+	if s.authCache.epoch != epoch {
 		return
 	}
-	if s.basicIssuedSessions == nil {
-		s.basicIssuedSessions = make(map[string]basicIssuedSessionEntry)
+	if s.authCache.issuedSessions == nil {
+		s.authCache.issuedSessions = make(map[string]basicIssuedSessionEntry)
 	}
-	if _, exists := s.basicIssuedSessions[key]; !exists && len(s.basicIssuedSessions) >= basicIssuedSessionMaxItems {
-		for k, v := range s.basicIssuedSessions {
+	if _, exists := s.authCache.issuedSessions[key]; !exists && len(s.authCache.issuedSessions) >= basicIssuedSessionMaxItems {
+		for k, v := range s.authCache.issuedSessions {
 			if now.After(v.expiresAt) {
-				delete(s.basicIssuedSessions, k)
+				delete(s.authCache.issuedSessions, k)
 			}
 		}
-		for len(s.basicIssuedSessions) >= basicIssuedSessionMaxItems {
+		for len(s.authCache.issuedSessions) >= basicIssuedSessionMaxItems {
 			var oldestKey string
 			var oldestExp time.Time
 			first := true
-			for k, v := range s.basicIssuedSessions {
+			for k, v := range s.authCache.issuedSessions {
 				if first || v.expiresAt.Before(oldestExp) {
 					oldestKey, oldestExp, first = k, v.expiresAt, false
 				}
@@ -1241,54 +1241,54 @@ func (s *Store) putBasicIssuedSessionIfEpoch(key string, entry basicIssuedSessio
 			if first {
 				break
 			}
-			delete(s.basicIssuedSessions, oldestKey)
+			delete(s.authCache.issuedSessions, oldestKey)
 		}
 	}
-	s.basicIssuedSessions[key] = entry
+	s.authCache.issuedSessions[key] = entry
 }
 
 func (s *Store) clearBasicIssuedSessionsForUser(userID string) {
 	norm := normalizeUserID(userID)
-	s.basicAuthMu.Lock()
-	s.basicAuthEpoch++
-	for k, v := range s.basicIssuedSessions {
+	s.authCache.mu.Lock()
+	s.authCache.epoch++
+	for k, v := range s.authCache.issuedSessions {
 		if v.userID == norm {
-			delete(s.basicIssuedSessions, k)
+			delete(s.authCache.issuedSessions, k)
 		}
 	}
-	s.basicAuthMu.Unlock()
+	s.authCache.mu.Unlock()
 }
 
 func (s *Store) evictBasicIssuedSessionByHash(tokenHash string) {
 	if tokenHash == "" {
 		return
 	}
-	s.basicAuthMu.Lock()
-	for k, v := range s.basicIssuedSessions {
+	s.authCache.mu.Lock()
+	for k, v := range s.authCache.issuedSessions {
 		if v.tokenHash == tokenHash {
-			delete(s.basicIssuedSessions, k)
+			delete(s.authCache.issuedSessions, k)
 		}
 	}
-	s.basicAuthMu.Unlock()
+	s.authCache.mu.Unlock()
 }
 
 func (s *Store) evictBasicIssuedSessionByPrefix(userID, prefix string) {
 	norm := normalizeUserID(userID)
-	s.basicAuthMu.Lock()
-	for k, v := range s.basicIssuedSessions {
+	s.authCache.mu.Lock()
+	for k, v := range s.authCache.issuedSessions {
 		if v.userID == norm && strings.HasPrefix(v.tokenHash, prefix) {
-			delete(s.basicIssuedSessions, k)
+			delete(s.authCache.issuedSessions, k)
 		}
 	}
-	s.basicAuthMu.Unlock()
+	s.authCache.mu.Unlock()
 }
 
 func (s *Store) evictBasicIssuedSessionKey(key, tokenHash string) {
-	s.basicAuthMu.Lock()
-	if cur, ok := s.basicIssuedSessions[key]; ok && cur.tokenHash == tokenHash {
-		delete(s.basicIssuedSessions, key)
+	s.authCache.mu.Lock()
+	if cur, ok := s.authCache.issuedSessions[key]; ok && cur.tokenHash == tokenHash {
+		delete(s.authCache.issuedSessions, key)
 	}
-	s.basicAuthMu.Unlock()
+	s.authCache.mu.Unlock()
 }
 
 func (s *Store) isSessionHashActive(ctx context.Context, userID, tokenHash string) (bool, error) {
@@ -1346,7 +1346,7 @@ func (s *Store) GetOrIssueBasicSession(
 		token  string
 		reused bool
 	}
-	ch := s.basicIssuedFlight.DoChan(flightKey, func() (any, error) {
+	ch := s.authCache.issuedFlight.DoChan(flightKey, func() (any, error) {
 		flightCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if tok, ok, cErr := checkCached(flightCtx); cErr != nil || ok {

@@ -472,50 +472,50 @@ func mergePendingDownloadStat(a, b pendingDownloadStat) pendingDownloadStat {
 }
 
 func (s *Store) enqueueDownloadStat(bookID string, delta pendingDownloadStat) {
-	s.downloadMu.Lock()
-	if s.downloadClosed {
-		s.downloadMu.Unlock()
+	s.downloadStats.mu.Lock()
+	if s.downloadStats.closed {
+		s.downloadStats.mu.Unlock()
 		return
 	}
-	if s.downloadPending == nil {
-		s.downloadPending = make(map[string]pendingDownloadStat)
+	if s.downloadStats.pending == nil {
+		s.downloadStats.pending = make(map[string]pendingDownloadStat)
 	}
-	if s.downloadStop == nil {
-		s.downloadStop = make(chan struct{})
+	if s.downloadStats.stop == nil {
+		s.downloadStats.stop = make(chan struct{})
 	}
-	if cur, exists := s.downloadPending[bookID]; exists {
-		s.downloadPending[bookID] = mergePendingDownloadStat(cur, delta)
-	} else if len(s.downloadPending) < downloadStatsMaxPending {
-		s.downloadPending[bookID] = delta
+	if cur, exists := s.downloadStats.pending[bookID]; exists {
+		s.downloadStats.pending[bookID] = mergePendingDownloadStat(cur, delta)
+	} else if len(s.downloadStats.pending) < downloadStatsMaxPending {
+		s.downloadStats.pending[bookID] = delta
 	}
-	if !s.downloadWorkerRunning {
-		s.downloadWorkerRunning = true
-		s.downloadWG.Add(1)
+	if !s.downloadStats.workerRunning {
+		s.downloadStats.workerRunning = true
+		s.downloadStats.wg.Add(1)
 		go s.runDownloadStatsWorker()
 	}
-	s.downloadMu.Unlock()
+	s.downloadStats.mu.Unlock()
 }
 
 func (s *Store) takePendingDownloadStat(bookID string) (pendingDownloadStat, bool) {
-	s.downloadMu.Lock()
-	defer s.downloadMu.Unlock()
-	if len(s.downloadPending) == 0 {
+	s.downloadStats.mu.Lock()
+	defer s.downloadStats.mu.Unlock()
+	if len(s.downloadStats.pending) == 0 {
 		return pendingDownloadStat{}, false
 	}
-	delta, ok := s.downloadPending[bookID]
+	delta, ok := s.downloadStats.pending[bookID]
 	if ok {
-		delete(s.downloadPending, bookID)
+		delete(s.downloadStats.pending, bookID)
 	}
 	return delta, ok
 }
 
 func (s *Store) peekPendingDownloadStat(bookID string) (pendingDownloadStat, bool) {
-	s.downloadMu.Lock()
-	defer s.downloadMu.Unlock()
-	if len(s.downloadPending) == 0 {
+	s.downloadStats.mu.Lock()
+	defer s.downloadStats.mu.Unlock()
+	if len(s.downloadStats.pending) == 0 {
 		return pendingDownloadStat{}, false
 	}
-	delta, ok := s.downloadPending[bookID]
+	delta, ok := s.downloadStats.pending[bookID]
 	return delta, ok
 }
 
@@ -523,21 +523,21 @@ func (s *Store) stopDownloadStatsWorker() {
 	if s == nil {
 		return
 	}
-	s.downloadMu.Lock()
-	if !s.downloadClosed {
-		s.downloadClosed = true
-		if s.downloadStop != nil {
-			close(s.downloadStop)
+	s.downloadStats.mu.Lock()
+	if !s.downloadStats.closed {
+		s.downloadStats.closed = true
+		if s.downloadStats.stop != nil {
+			close(s.downloadStats.stop)
 		}
 	}
-	s.downloadMu.Unlock()
-	s.downloadWG.Wait()
+	s.downloadStats.mu.Unlock()
+	s.downloadStats.wg.Wait()
 	// Flush any remaining pending entries synchronously before closing s.db.
 	_ = s.flushDownloadStatsOnce()
 }
 
 func (s *Store) runDownloadStatsWorker() {
-	defer s.downloadWG.Done()
+	defer s.downloadStats.wg.Done()
 	retries := 0
 	for {
 		delay := downloadStatsFlushDelay
@@ -546,36 +546,36 @@ func (s *Store) runDownloadStatsWorker() {
 		}
 		timer := time.NewTimer(delay)
 		select {
-		case <-s.downloadStop:
+		case <-s.downloadStats.stop:
 			timer.Stop()
 		case <-timer.C:
 		}
 		err := s.flushDownloadStatsOnce()
-		s.downloadMu.Lock()
-		if err != nil && IsBusyError(err) && !s.downloadClosed && retries < downloadStatsMaxRetries {
+		s.downloadStats.mu.Lock()
+		if err != nil && IsBusyError(err) && !s.downloadStats.closed && retries < downloadStatsMaxRetries {
 			retries++
-			s.downloadMu.Unlock()
+			s.downloadStats.mu.Unlock()
 			continue
 		}
 		retries = 0
-		if s.downloadClosed || len(s.downloadPending) == 0 {
-			s.downloadWorkerRunning = false
-			s.downloadMu.Unlock()
+		if s.downloadStats.closed || len(s.downloadStats.pending) == 0 {
+			s.downloadStats.workerRunning = false
+			s.downloadStats.mu.Unlock()
 			return
 		}
-		s.downloadMu.Unlock()
+		s.downloadStats.mu.Unlock()
 	}
 }
 
 func (s *Store) flushDownloadStatsOnce() error {
-	s.downloadMu.Lock()
-	if len(s.downloadPending) == 0 {
-		s.downloadMu.Unlock()
+	s.downloadStats.mu.Lock()
+	if len(s.downloadStats.pending) == 0 {
+		s.downloadStats.mu.Unlock()
 		return nil
 	}
-	batch := s.downloadPending
-	s.downloadPending = make(map[string]pendingDownloadStat)
-	s.downloadMu.Unlock()
+	batch := s.downloadStats.pending
+	s.downloadStats.pending = make(map[string]pendingDownloadStat)
+	s.downloadStats.mu.Unlock()
 
 	if s.db == nil {
 		return nil
@@ -585,17 +585,17 @@ func (s *Store) flushDownloadStatsOnce() error {
 	err := s.writeDownloadStatsBatch(writeCtx, batch, downloadStatsBusyGrace)
 	if err != nil {
 		if IsBusyError(err) {
-			s.downloadMu.Lock()
-			if !s.downloadClosed {
+			s.downloadStats.mu.Lock()
+			if !s.downloadStats.closed {
 				for bookID, delta := range batch {
-					if cur, exists := s.downloadPending[bookID]; exists {
-						s.downloadPending[bookID] = mergePendingDownloadStat(cur, delta)
-					} else if len(s.downloadPending) < downloadStatsMaxPending {
-						s.downloadPending[bookID] = delta
+					if cur, exists := s.downloadStats.pending[bookID]; exists {
+						s.downloadStats.pending[bookID] = mergePendingDownloadStat(cur, delta)
+					} else if len(s.downloadStats.pending) < downloadStatsMaxPending {
+						s.downloadStats.pending[bookID] = delta
 					}
 				}
 			}
-			s.downloadMu.Unlock()
+			s.downloadStats.mu.Unlock()
 		}
 		return err
 	}
