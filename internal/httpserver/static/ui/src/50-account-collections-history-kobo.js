@@ -1905,7 +1905,8 @@
   }
 
   function androidSettingsLink() {
-    return '<a class="btn btn-sm" href="/__android/settings">手机端设置</a>';
+    const _t = typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t : (k) => String(k);
+    return `<a class="btn btn-sm" href="/__android/settings">${esc(_t('手机端设置'))}</a>`;
   }
 
   function friendlyUALabel(ua = '') {
@@ -2122,6 +2123,27 @@
     render();
   }
 
+  function renderAccountLangCardHTML() {
+    const _i18n = typeof MA === 'object' && MA && MA.i18n ? MA.i18n : null;
+    if (!_i18n || typeof _i18n.listLocales !== 'function') return '';
+    const locales = _i18n.listLocales();
+    if (!Array.isArray(locales) || locales.length === 0) return '';
+    const active = typeof _i18n.getUiLang === 'function' ? _i18n.getUiLang() : 'zh-CN';
+    const _t = typeof _i18n.t === 'function' ? _i18n.t : (k) => String(k == null ? '' : k);
+    return `<div class="card" id="acc-lang-card">
+      <h3>语言 / Language</h3>
+      <p class="card-hint" style="margin-top:0">${esc(_t('切换网页书架与内置阅读器的界面语言（仅保存在当前浏览器）。'))}</p>
+      <div class="pref-grid">
+        <div class="pref-field">
+          <label for="acc-ui-lang-select">语言 / Language</label>
+          <select id="acc-ui-lang-select" data-ui-lang-select>
+            ${locales.map((loc) => `<option value="${esc(loc.code)}" ${loc.code === active ? 'selected' : ''}>${esc(loc.autonym)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+    </div>`;
+  }
+
   function lowBandwidthPolicyLabel(policy) {
     if (policy === 'force_on') return '强制开启';
     if (policy === 'default_on') return '默认开启';
@@ -2261,6 +2283,8 @@
             <button type="submit" class="btn btn-primary">${isAdmin ? '更新凭据（自动注销其他设备会话）' : '保存新密码（自动注销其他设备会话）'}</button>
           </form>
         </div>
+
+        ${renderAccountLangCardHTML()}
 
         ${displayPrefCardHTML()}
 
@@ -2648,6 +2672,9 @@
       }
 
       bindDisplayPrefControls(content);
+      if (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.bindLangControls === 'function') {
+        MA.i18n.bindLangControls(content);
+      }
 
       document.getElementById('acc-pw-form').onsubmit = async (e) => {
         e.preventDefault();

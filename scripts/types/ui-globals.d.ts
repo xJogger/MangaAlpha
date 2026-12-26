@@ -6,11 +6,15 @@
 interface FK115AndroidBridge {
   isLocalMode?: () => boolean;
   setSystemBarTheme?: (bgHex: string, lightIcons: boolean) => void;
+  getAppLanguage?: () => string;
+  setAppLanguage?: (lang: string) => void;
 }
 
 interface MangaAlphaAndroidBridge {
   isApp?: () => boolean;
   isEinkMode?: () => boolean;
+  getUiLang?: () => string;
+  setUiLang?: (lang: string) => void;
 }
 
 interface MARawHtml {
@@ -125,8 +129,52 @@ interface MAState {
   activeActionMenu?: any;
 }
 
+interface MALocaleMeta {
+  code: string;
+  autonym: string;
+  shortBadge: string;
+  dateLocale: string;
+  readerLocale: string;
+  isSourceLocale: boolean;
+}
+
+interface MAI18nPendingOp {
+  kind: 'register' | 'extend';
+  meta?: MALocaleMeta;
+  code?: string;
+  dictLoader?: Record<string, string> | (() => Record<string, string>);
+  errorDictLoader?: Record<string, any> | (() => Record<string, any>);
+  dictOrLoader?: Record<string, string> | (() => Record<string, string>);
+  errorDictOrLoader?: Record<string, any> | (() => Record<string, any>);
+}
+
 interface MAI18nNamespace {
-  t: (key: any) => string;
+  locales: MALocaleMeta[];
+  byCode: Record<string, MALocaleMeta>;
+  _pending: MAI18nPendingOp[];
+  registerLocale: (
+    meta: MALocaleMeta,
+    dictLoader?: Record<string, string> | (() => Record<string, string>),
+    errorDictLoader?: Record<string, any> | (() => Record<string, any>),
+  ) => MALocaleMeta | void;
+  extendLocale: (
+    code: string,
+    dictOrLoader?: Record<string, string> | (() => Record<string, string>),
+    errorDictOrLoader?: Record<string, any> | (() => Record<string, any>),
+  ) => void;
+  listLocales: () => MALocaleMeta[];
+  getLocaleMeta: (code?: string) => MALocaleMeta | null;
+  isSupported: (code?: any) => boolean;
+  getUiLang: () => string;
+  setUiLang: (
+    code: string,
+    opts?: { fromNative?: boolean; persist?: boolean; rerender?: boolean; forceRerender?: boolean; notifyNative?: boolean },
+  ) => string;
+  t: (key: any, vars?: Record<string, any>) => string;
+  translateApiError: (code: any, fallbackMsg?: any, httpStatus?: number) => string;
+  formatDate: (ts: any, opts?: Intl.DateTimeFormatOptions) => string;
+  renderLangControlHTML: (opts?: { id?: string }) => string;
+  bindLangControls: (root?: any) => void;
 }
 
 interface MACoreNamespace {
@@ -346,5 +394,7 @@ interface Window {
   FK115AndroidBridge?: FK115AndroidBridge;
   MangaAlphaAndroid?: MangaAlphaAndroidBridge;
   __mangaalphaOnReaderReturn?: (detail?: Record<string, any>) => any;
+  __MA_SET_LANG__?: (code: string) => string;
+  __fk115SetUiLangFromNative?: (code: string) => string;
   __MA_INTERNAL__?: MangaAlphaInternal;
 }

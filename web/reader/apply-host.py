@@ -36,7 +36,7 @@ HOST_MODULES: tuple[str, ...] = (
     "NaturalBubbleStickerEngine.ts", "BubbleDetectorWorker.ts", "BubbleDetectionService.ts",
     "BubbleGeometry.ts", "FreeLoupeGeometry.ts", "BubbleInteraction.ts",
     "ReaderBubbleMagnifier.tsx", "ReaderFreeLoupe.tsx", "ReaderBubbleSettings.tsx",
-    "ReaderBubbleQuickControl.tsx",
+    "ReaderBubbleQuickControl.tsx", "ReaderHostI18n.ts", "ReaderHostI18nEn.ts",
 )
 
 
@@ -120,12 +120,13 @@ class PatchSession:
 # Minimal hook-only patch table: 2-tuple = exact(old, new), 3-tuple = section(start, end, repl).
 # All multi-line TS/TSX host logic lives in web/reader/host/patches/*.
 PATCHES: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
-    ("src/i18n/index.ts", (("const DEFAULT_LOCALE = 'en';", "const DEFAULT_LOCALE = 'zh-Hans';"),)),
+    ("src/i18n/index.ts", (("import { detectLocale, SELECTED_LANGUAGE_CODE_KEY } from '@/lib/ISOLanguageUtil.ts';\nimport { AppStorage } from '@/lib/storage/AppStorage.ts';", "import { detectLocale } from '@/lib/ISOLanguageUtil.ts';"), ("const DEFAULT_LOCALE = 'en';", "const DEFAULT_LOCALE = 'zh-Hans';"), ("\n    AppStorage.local.setItem(SELECTED_LANGUAGE_CODE_KEY, localeToLoad);", ""))),
     ("src/lib/ISOLanguageUtil.ts", (
+        ("import { AppStorage } from '@/lib/storage/AppStorage.ts';", "import { resolveReaderSuwayomiLocale } from '@/host/ReaderHostI18n.ts';"),
         ("export const DEFAULT_LANGUAGE = 'en';\n\nexport const SELECTED_LANGUAGE_CODE_KEY = 'i18n:selected-language';", "export const DEFAULT_LANGUAGE = 'zh-Hans';\n\nexport const SELECTED_LANGUAGE_CODE_KEY = 'fk115:reader:language';"),
-        ("export function detectLocale(): string {\n    const storedLanguage = AppStorage.local.getItem(SELECTED_LANGUAGE_CODE_KEY);\n    const preferredLanguages = getPreferredISOLanguageCodes();\n    const languageCodes = [storedLanguage, ...preferredLanguages];\n\n    const normalizedLanguageCodes = languageCodes\n        .filter((code) => code !== null)\n        .filter((code) => getISOLanguage(code))\n        .filter((code) => i18nResources.includes(code as (typeof i18nResources)[number]));\n\n    return normalizedLanguageCodes[0] ?? DEFAULT_LANGUAGE;\n}", "export function detectLocale(): string {\n    const s = AppStorage.local.getItem(SELECTED_LANGUAGE_CODE_KEY);\n    return s && i18nResources.includes(s as (typeof i18nResources)[number]) ? s : DEFAULT_LANGUAGE;\n}"),
+        ("export function detectLocale(): string {\n    const storedLanguage = AppStorage.local.getItem(SELECTED_LANGUAGE_CODE_KEY);\n    const preferredLanguages = getPreferredISOLanguageCodes();\n    const languageCodes = [storedLanguage, ...preferredLanguages];\n\n    const normalizedLanguageCodes = languageCodes\n        .filter((code) => code !== null)\n        .filter((code) => getISOLanguage(code))\n        .filter((code) => i18nResources.includes(code as (typeof i18nResources)[number]));\n\n    return normalizedLanguageCodes[0] ?? DEFAULT_LANGUAGE;\n}", "export function detectLocale(): string {\n    const s = resolveReaderSuwayomiLocale();\n    return i18nResources.includes(s as (typeof i18nResources)[number]) ? s : DEFAULT_LANGUAGE;\n}"),
     )),
-    ("src/lib/dayjs/LocaleImporter.ts", (("import { DEFAULT_LANGUAGE } from '@/lib/ISOLanguageUtil.ts';\n", ""), ("    return DEFAULT_LANGUAGE;", "    return 'zh-cn';"))),
+    ("src/lib/dayjs/LocaleImporter.ts", (("import { DEFAULT_LANGUAGE } from '@/lib/ISOLanguageUtil.ts';", "import { resolveReaderDayJsLocale } from '@/host/ReaderHostI18n.ts';"), ("    return DEFAULT_LANGUAGE;", "    return resolveReaderDayJsLocale() as DayJsLocale;"))),
     ("src/index.tsx", (
         ("import { App } from '@/App';", "import { App, preloadReaderEntry } from '@/App';"),
         ("initializeLocalization().catch(defaultPromiseErrorHandler('i18n', true));\n\nconst container = document.getElementById('root');\nconst root = createRoot(container!);\nroot.render(\n    <StrictMode>\n        <App />\n    </StrictMode>,\n);", "const container = document.getElementById('root');\nconst root = createRoot(container!);\npreloadReaderEntry();\ninitializeLocalization().catch(defaultPromiseErrorHandler('i18n', true)).finally(() => root.render(<StrictMode><App /></StrictMode>));"),

@@ -14,6 +14,15 @@
         document.documentElement.setAttribute('data-theme',dark?'dark':'light');
         var l=document.getElementById('app-favicon');
         if(l)l.href=dark?'/ui/mangaalpha-icon-dark.png':'/ui/mangaalpha-icon.png';
+        var rawLang='';
+        if(window.MangaAlphaAndroid&&typeof window.MangaAlphaAndroid.getUiLang==='function'){
+          rawLang=String(window.MangaAlphaAndroid.getUiLang()||'').trim();
+        }else if(window.FK115AndroidBridge&&typeof window.FK115AndroidBridge.getAppLanguage==='function'){
+          rawLang=String(window.FK115AndroidBridge.getAppLanguage()||'').trim();
+        }
+        if(!rawLang)rawLang=String(localStorage.getItem('fk115_ui_lang')||'').trim();
+        if(/^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(rawLang))document.documentElement.lang=rawLang;
+        else document.documentElement.lang='zh-CN';
       }catch(e){}
     })();
   </script>
@@ -23,9 +32,10 @@
   <div id="app" class="app-root">
     <div class="boot-splash">
       <div class="spinner"></div>
-      <p>正在加载书架…</p>
+      <p id="boot-splash-text">正在加载书架…</p>
     </div>
   </div>
+  <script>(function(){try{var s={'zh-CN':'正在加载书架…',en:'Loading bookshelf…'};var el=document.getElementById('boot-splash-text');var k=document.documentElement.lang;if(el&&Object.prototype.hasOwnProperty.call(s,k))el.textContent=s[k];}catch(e){}})();</script>
   <footer class="site-footer">
     <a class="site-footer-brand" href="https://github.com/xJogger/MangaAlpha" target="_blank" rel="noopener noreferrer">MangaAlpha</a>
     <span id="site-footer-sep" class="site-footer-sep" hidden aria-hidden="true"></span>

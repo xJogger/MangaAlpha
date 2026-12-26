@@ -30,6 +30,7 @@ import { loadCatalog } from '@/i18n';
 import { defaultPromiseErrorHandler } from '@/lib/DefaultPromiseErrorHandler.ts';
 import { Notifications } from '@/base/notification/Notifications.ts';
 import { getShelfThemeMode, subscribeToShelfTheme } from '@/host/patches/ReaderRoutingAndThemePatch.ts';
+import { resolveReaderSuwayomiLocale, subscribeReaderUiLang, syncReaderDocumentLang } from '@/host/ReaderHostI18n.ts';
 
 export const AppThemeContext = React.createContext<TAppThemeContext>({
     appTheme: 'default',
@@ -48,13 +49,14 @@ export const AppThemeContextProvider = ({ children }: { children: ReactNode }) =
     const { t } = useLingui();
     const {
         request: metadataServerSettingsRequest,
-        settings: { appTheme: serverAppTheme, shouldUsePureBlackMode, customThemes, locale },
+        settings: { appTheme: serverAppTheme, shouldUsePureBlackMode, customThemes },
     } = useMetadataServerSettings();
     const [localAppTheme, setLocalAppTheme] = useLocalStorage<AppTheme>(
         'appTheme',
         getTheme(serverAppTheme, customThemes),
     );
     const themeMode = useSyncExternalStore(subscribeToShelfTheme, getShelfThemeMode);
+    const activeCatalogLocale = useSyncExternalStore(subscribeReaderUiLang, resolveReaderSuwayomiLocale);
 
     const directionRef = useRef<Direction>('ltr');
     const [systemThemeMode, setSystemThemeMode] = useState<ThemeMode>(MediaQuery.getSystemThemeMode());
@@ -64,7 +66,7 @@ export const AppThemeContextProvider = ({ children }: { children: ReactNode }) =
         !metadataServerSettingsRequest.loading && !metadataServerSettingsRequest.error;
 
     const appTheme = areMetadataServerSettingsReady ? serverAppTheme : localAppTheme.id;
-    const currentDirection = getLanguageReadingDirection(locale);
+    const currentDirection = getLanguageReadingDirection(activeCatalogLocale);
 
     const updateSetting = createUpdateMetadataServerSettings<'appTheme' | 'shouldUsePureBlackMode'>((e) =>
         Notifications.error(t`Failed to save changes`, getErrorMessage(e)),
@@ -103,9 +105,9 @@ export const AppThemeContextProvider = ({ children }: { children: ReactNode }) =
     }, []);
 
     useEffect(() => {
-        if (!areMetadataServerSettingsReady) return;
-        loadCatalog(locale).catch(defaultPromiseErrorHandler('AppThemeContextProvider::loadCatalog'));
-    }, [areMetadataServerSettingsReady]);
+        syncReaderDocumentLang();
+        loadCatalog(activeCatalogLocale).catch(defaultPromiseErrorHandler('AppThemeContextProvider::loadCatalog'));
+    }, [activeCatalogLocale]);
 
     useEffect(() => {
         if (!areMetadataServerSettingsReady) return;

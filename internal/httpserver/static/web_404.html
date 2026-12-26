@@ -9,7 +9,11 @@
   <script>
     (function(){
       var mq=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)');
-      function sync(){
+      var copy={
+        'zh-CN':{title:'页面不存在 · MangaAlpha',h1:'没有找到这个页面',p:'漫画条目可能已被重新扫描、移动或删除。',btn:'返回书架'},
+        en:{title:'Page Not Found · MangaAlpha',h1:'Page Not Found',p:'This comic entry may have been rescanned, moved, or deleted.',btn:'Back to Bookshelf'}
+      };
+      function syncTheme(){
         try{
           var m=localStorage.getItem('fk115_theme_mode')||'auto';
           var dark=(m==='dark')||(m!=='light'&&mq&&mq.matches);
@@ -17,9 +21,29 @@
           if(l)l.href=dark?'/ui/mangaalpha-icon-dark.png':'/ui/mangaalpha-icon.png';
         }catch(e){}
       }
-      sync();
-      if(mq&&mq.addEventListener)mq.addEventListener('change',sync);
-      window.addEventListener('storage',function(ev){if(!ev.key||ev.key==='fk115_theme_mode')sync();});
+      function syncLang(){
+        try{
+          var raw=String(localStorage.getItem('fk115_ui_lang')||'').trim();
+          var lang=Object.prototype.hasOwnProperty.call(copy,raw)?raw:'zh-CN';
+          var c=copy[lang];
+          document.documentElement.lang=lang;
+          document.title=c.title;
+          var h1=document.getElementById('err-heading');
+          var p=document.getElementById('err-desc');
+          var btn=document.getElementById('err-home-btn');
+          if(h1)h1.textContent=c.h1;
+          if(p)p.textContent=c.p;
+          if(btn)btn.textContent=c.btn;
+        }catch(e){}
+      }
+      syncTheme();
+      syncLang();
+      if(mq&&mq.addEventListener)mq.addEventListener('change',syncTheme);
+      document.addEventListener('DOMContentLoaded',syncLang);
+      window.addEventListener('storage',function(ev){
+        if(!ev.key||ev.key==='fk115_theme_mode')syncTheme();
+        if(!ev.key||ev.key==='fk115_ui_lang')syncLang();
+      });
     })();
   </script>
   <link rel="stylesheet" href="/assets/web.css">
@@ -28,9 +52,9 @@
 <main class="shell">
   <article class="card error-card">
     <div class="error-code">404</div>
-    <h1>没有找到这个页面</h1>
-    <p>漫画条目可能已被重新扫描、移动或删除。</p>
-    <a class="button" href="/">返回书架</a>
+    <h1 id="err-heading">没有找到这个页面</h1>
+    <p id="err-desc">漫画条目可能已被重新扫描、移动或删除。</p>
+    <a class="button" id="err-home-btn" href="/">返回书架</a>
   </article>
 </main>
 </body>

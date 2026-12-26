@@ -3,11 +3,33 @@
 (function () {
   'use strict';
 
+  /** @type {MAI18nPendingOp[]} */
+  const pendingI18nOps = [];
   /** @type {MangaAlphaInternal} */
   const MA = (window.__MA_INTERNAL__ = {
     state: /** @type {any} */ (null),
     core: /** @type {any} */ ({}),
-    i18n: { t: (k) => String(k == null ? '' : k) },
+    i18n: /** @type {any} */ ({
+      locales: [],
+      byCode: {},
+      _pending: pendingI18nOps,
+      registerLocale(meta, dictLoader, errorDictLoader) {
+        pendingI18nOps.push({ kind: 'register', meta, dictLoader, errorDictLoader });
+      },
+      extendLocale(code, dictOrLoader, errorDictOrLoader) {
+        pendingI18nOps.push({ kind: 'extend', code, dictOrLoader, errorDictOrLoader });
+      },
+      t: (k, vars) => {
+        if (k == null) return '';
+        let out = String(k);
+        if (vars && typeof vars === 'object') {
+          out = out.replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (
+            Object.prototype.hasOwnProperty.call(vars, n) && vars[n] != null ? String(vars[n]) : m
+          ));
+        }
+        return out;
+      },
+    }),
     shelf: /** @type {any} */ ({}),
     admin: /** @type {any} */ ({}),
   });
@@ -537,15 +559,17 @@
   }
 
   function themeButtonLabel(mode) {
-    if (mode === 'light') return '☀ 日间';
-    if (mode === 'dark') return '☾ 夜间';
-    return '◐ 自动';
+    const _t = typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t : (k) => String(k);
+    if (mode === 'light') return _t('☀ 日间');
+    if (mode === 'dark') return _t('☾ 夜间');
+    return _t('◐ 自动');
   }
 
   function themeButtonTitle(mode) {
-    if (mode === 'light') return '当前：固定日间模式（点击切换为夜间）';
-    if (mode === 'dark') return '当前：固定夜间模式（点击切换为自动跟随系统）';
-    return '当前：自动跟随系统日夜模式（点击切换为日间）';
+    const _t = typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t : (k) => String(k);
+    if (mode === 'light') return _t('当前：固定日间模式（点击切换为夜间）');
+    if (mode === 'dark') return _t('当前：固定夜间模式（点击切换为自动跟随系统）');
+    return _t('当前：自动跟随系统日夜模式（点击切换为日间）');
   }
 
   function nextThemeMode(mode) {
@@ -833,6 +857,9 @@
   }
 
   function fmtTime(iso) {
+    if (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.formatDate === 'function') {
+      return MA.i18n.formatDate(iso);
+    }
     if (!iso) return '—';
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return String(iso);
@@ -1100,6 +1127,9 @@
       const err = new Error(msg);
       err.status = resp.status;
       err.code = data && (data.code || data.error);
+      if (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.translateApiError === 'function') {
+        err.message = MA.i18n.translateApiError(err.code, msg, resp.status);
+      }
       throw err;
     }
     if (typeof syncCatalogRevision === 'function') {
@@ -1146,7 +1176,8 @@
       state.authRecovering = true;
       void Promise.resolve(route()).catch(() => {}).finally(() => { state.authRecovering = false; });
     }
-    const err = new Error('登录账号已切换，页面已刷新，请重试');
+    const _t = typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t : (k) => String(k);
+    const err = new Error(_t('登录账号已切换，页面已刷新，请重试'));
     err.status = 409;
     err.code = 'USER_CONTEXT_MISMATCH';
     err.recovered = true;
@@ -1193,9 +1224,14 @@
     } else if (typeof route === 'function') {
       void route({ reuseAuth: false });
     }
-    const err = new Error(data?.message || '请先登录');
+    const rawMsg = data?.message || '请先登录';
+    const code = data?.error || data?.code;
+    const msg = (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.translateApiError === 'function')
+      ? MA.i18n.translateApiError(code, rawMsg, 401)
+      : rawMsg;
+    const err = new Error(msg);
     err.status = 401;
-    err.code = data?.error || data?.code;
+    err.code = code;
     err.recovered = true;
     return err;
   }
@@ -1468,7 +1504,10 @@
         const msg = (data && typeof data === 'object' && (data.message || data.error)) || `上传失败 (${xhr.status})`;
         const err = new Error(msg);
         err.status = xhr.status;
-        err.code = data && data.error;
+        err.code = data && (data.code || data.error);
+        if (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.translateApiError === 'function') {
+          err.message = MA.i18n.translateApiError(err.code, msg, xhr.status);
+        }
         reject(err);
       };
       xhr.onerror = () => reject(new Error('网络错误，上传中断'));
@@ -1551,6 +1590,9 @@
         const err = new Error(msg);
         err.status = xhr.status;
         err.code = data && (data.code || data.error);
+        if (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.translateApiError === 'function') {
+          err.message = MA.i18n.translateApiError(err.code, msg, xhr.status);
+        }
         if (xhr.status === 0) err.transient = true;
         reject(err);
       };
@@ -1844,6 +1886,8 @@
   function renderShell(activeNav, innerHTML, searchVal = '') {
     const app = document.getElementById('app');
     if (typeof unmaskApp === 'function') unmaskApp();
+    const _i18n = typeof MA === 'object' && MA && MA.i18n ? MA.i18n : null;
+    const _t = _i18n && typeof _i18n.t === 'function' ? _i18n.t : (k) => String(k == null ? '' : k);
     const admin = isAdminUser();
     const accountLink = '/account';
     const booklistsActive = activeNav === 'collections' || activeNav === 'readlists';
@@ -1856,6 +1900,7 @@
       admin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>',
       account: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-4 4.5-6 8-6s6.5 2 8 6"/></svg>',
     };
+    const langControlHTML = _i18n && typeof _i18n.renderLangControlHTML === 'function' ? _i18n.renderLangControlHTML({ id: 'lang-toggle-btn' }) : '';
     app.innerHTML = `
       <header class="topbar${hasSearchVal ? ' mobile-search-open' : ''}">
         <div class="topbar-inner">
@@ -1875,44 +1920,45 @@
           </nav>
           <form class="topbar-search" id="global-search-form">
             <span class="search-icon">⌕</span>
-            <input type="text" id="global-search-input" placeholder="搜索书名、原目录名、作者…" value="${esc(searchVal)}">
+            <input type="text" id="global-search-input" placeholder="${esc(_t('搜索书名、原目录名、作者…'))}" value="${esc(searchVal)}">
           </form>
           <div class="topbar-actions">
-            <button type="button" class="btn btn-sm mobile-search-btn" id="mobile-search-toggle-btn" aria-label="搜索" aria-expanded="${hasSearchVal ? 'true' : 'false'}" aria-controls="global-search-form" title="搜索书名、原目录名、作者">⌕</button>
+            <button type="button" class="btn btn-sm mobile-search-btn" id="mobile-search-toggle-btn" aria-label="${esc(_t('搜索'))}" aria-expanded="${hasSearchVal ? 'true' : 'false'}" aria-controls="global-search-form" title="${esc(_t('搜索书名、原目录名、作者'))}">⌕</button>
             <button type="button" class="btn btn-sm" id="theme-toggle-btn" data-theme-btn title="${esc(themeButtonTitle(state.themeMode))}">${esc(themeButtonLabel(state.themeMode))}</button>
-            ${state.auth.username ? `<a href="${accountLink}" data-nav class="user-pill${activeNav === 'account' ? ' active' : ''}" title="个人账号设置、显示偏好与 API Key">${esc(state.auth.username)}</a>` : ''}
+            ${langControlHTML}
+            ${state.auth.username ? `<a href="${accountLink}" data-nav class="user-pill${activeNav === 'account' ? ' active' : ''}" title="${esc(_t('个人账号设置、显示偏好与 API Key'))}">${esc(state.auth.username)}</a>` : ''}
             ${isAndroidClient() && (activeNav === 'admin' || activeNav === 'account') ? androidSettingsLink() : ''}
-            ${admin && activeNav === 'admin' && isAndroidLocalClient() ? '<a class="btn btn-sm" href="/__android/stop">停止服务</a>' : ''}
-            <button type="button" class="btn btn-sm topbar-logout-btn" id="logout-btn">退出</button>
+            ${admin && activeNav === 'admin' && isAndroidLocalClient() ? `<a class="btn btn-sm" href="/__android/stop">${esc(_t('停止服务'))}</a>` : ''}
+            <button type="button" class="btn btn-sm topbar-logout-btn" id="logout-btn">${esc(_t('退出'))}</button>
           </div>
         </div>
       </header>
       <main class="page-shell" id="page-content">${innerHTML}</main>
-      <nav class="mobile-tabbar" id="mobile-tabbar" aria-label="移动端主导航">
+      <nav class="mobile-tabbar" id="mobile-tabbar" aria-label="${esc(_t('移动端主导航'))}">
         <a href="/" data-nav class="mobile-tabbar-item${activeNav === 'home' ? ' active' : ''}" data-mobile-tab="home"${activeNav === 'home' ? ' aria-current="page"' : ''}>
           <span class="mobile-tabbar-icon" aria-hidden="true">${tabIcon.home}</span>
-          <span class="mobile-tabbar-label">书架</span>
+          <span class="mobile-tabbar-label">${esc(_t('书架'))}</span>
         </a>
         <a href="/libraries" data-nav class="mobile-tabbar-item${activeNav === 'libraries' ? ' active' : ''}" data-mobile-tab="libraries"${activeNav === 'libraries' ? ' aria-current="page"' : ''}>
           <span class="mobile-tabbar-icon" aria-hidden="true">${tabIcon.libraries}</span>
-          <span class="mobile-tabbar-label">书库</span>
+          <span class="mobile-tabbar-label">${esc(_t('书库'))}</span>
         </a>
         <a href="/collections" data-nav class="mobile-tabbar-item${booklistsActive ? ' active' : ''}" data-mobile-tab="booklists"${booklistsActive ? ' aria-current="page"' : ''}>
           <span class="mobile-tabbar-icon" aria-hidden="true">${tabIcon.booklists}</span>
-          <span class="mobile-tabbar-label">书单</span>
+          <span class="mobile-tabbar-label">${esc(_t('书单'))}</span>
         </a>
         <a href="/history" data-nav class="mobile-tabbar-item${activeNav === 'history' ? ' active' : ''}" data-mobile-tab="history"${activeNav === 'history' ? ' aria-current="page"' : ''}>
           <span class="mobile-tabbar-icon" aria-hidden="true">${tabIcon.history}</span>
-          <span class="mobile-tabbar-label">历史</span>
+          <span class="mobile-tabbar-label">${esc(_t('历史'))}</span>
         </a>
         ${admin
           ? `<a href="/admin" data-nav class="mobile-tabbar-item${activeNav === 'admin' ? ' active' : ''}" data-mobile-tab="admin"${activeNav === 'admin' ? ' aria-current="page"' : ''}>
                <span class="mobile-tabbar-icon" aria-hidden="true">${tabIcon.admin}</span>
-               <span class="mobile-tabbar-label">管理</span>
+               <span class="mobile-tabbar-label">${esc(_t('管理'))}</span>
              </a>`
           : `<a href="/account" data-nav class="mobile-tabbar-item${activeNav === 'account' ? ' active' : ''}" data-mobile-tab="account"${activeNav === 'account' ? ' aria-current="page"' : ''}>
                <span class="mobile-tabbar-icon" aria-hidden="true">${tabIcon.account}</span>
-               <span class="mobile-tabbar-label">我的</span>
+               <span class="mobile-tabbar-label">${esc(_t('我的'))}</span>
              </a>`}
       </nav>
     `;
@@ -1932,6 +1978,7 @@
     document.getElementById('theme-toggle-btn').onclick = () => {
       setThemeMode(nextThemeMode(state.themeMode));
     };
+    if (_i18n && typeof _i18n.bindLangControls === 'function') _i18n.bindLangControls(app);
     document.getElementById('logout-btn').onclick = async () => {
       try { await api('/admin/api/auth/logout', { method: 'POST', allow401: true }); } catch (_) {}
       state.authCheckedAt = 0;
@@ -2075,9 +2122,12 @@
   // --- Setup & Login Views ---
 
   function renderSetup() {
-    document.title = '初始化管理员 · MangaAlpha';
+    const _i18n = typeof MA === 'object' && MA && MA.i18n ? MA.i18n : null;
+    const _t = _i18n && typeof _i18n.t === 'function' ? _i18n.t : (k) => String(k == null ? '' : k);
+    document.title = _t('初始化管理员 · MangaAlpha');
     const app = document.getElementById('app');
     if (typeof unmaskApp === 'function') unmaskApp();
+    const langControlHTML = _i18n && typeof _i18n.renderLangControlHTML === 'function' ? _i18n.renderLangControlHTML({ id: 'setup-lang-btn' }) : '';
     app.innerHTML = `
       <div class="auth-screen">
         <form class="auth-card" id="setup-form">
@@ -2085,36 +2135,38 @@
             <div class="brand"><img class="brand-mark" src="${brandIconURL(state.theme)}" alt=""><span>MangaAlpha</span></div>
             <div style="display:flex;flex-wrap:wrap;gap:8px">
               <button type="button" class="btn btn-sm" id="setup-theme-btn" data-theme-btn title="${esc(themeButtonTitle(state.themeMode))}">${esc(themeButtonLabel(state.themeMode))}</button>
+              ${langControlHTML}
               ${isAndroidClient() ? androidSettingsLink() : ''}
             </div>
           </div>
-          <h1>初始化管理员账号</h1>
-          <p class="lead">欢迎使用 MangaAlpha。首次启用后请设置管理员用户名与登录密码，设置完成后书架、Komga 与 OPDS 接口均受鉴权保护。</p>
+          <h1>${esc(_t('初始化管理员账号'))}</h1>
+          <p class="lead">${esc(_t('欢迎使用 MangaAlpha。首次启用后请设置管理员用户名与登录密码，设置完成后书架、Komga 与 OPDS 接口均受鉴权保护。'))}</p>
           <div class="field">
-            <label for="setup-user">管理员用户名</label>
-            <input id="setup-user" type="text" autocomplete="username" placeholder="请自定义用户名（2-64 个字符）" required>
+            <label for="setup-user">${esc(_t('管理员用户名'))}</label>
+            <input id="setup-user" type="text" autocomplete="username" placeholder="${esc(_t('请自定义用户名（2-64 个字符）'))}" required>
           </div>
           <div class="field">
-            <label for="setup-pass">登录密码</label>
-            <input id="setup-pass" type="password" autocomplete="new-password" placeholder="至少 8 位字符" required>
+            <label for="setup-pass">${esc(_t('登录密码'))}</label>
+            <input id="setup-pass" type="password" autocomplete="new-password" placeholder="${esc(_t('至少 8 位字符'))}" required>
           </div>
           <div class="field">
-            <label for="setup-pass2">确认登录密码</label>
-            <input id="setup-pass2" type="password" autocomplete="new-password" placeholder="再次输入登录密码" required>
+            <label for="setup-pass2">${esc(_t('确认登录密码'))}</label>
+            <input id="setup-pass2" type="password" autocomplete="new-password" placeholder="${esc(_t('再次输入登录密码'))}" required>
           </div>
-          <button type="submit" class="btn btn-primary btn-lg" style="width:100%;margin-top:6px" id="setup-submit">完成初始化并进入书架</button>
+          <button type="submit" class="btn btn-primary btn-lg" style="width:100%;margin-top:6px" id="setup-submit">${esc(_t('完成初始化并进入书架'))}</button>
         </form>
       </div>`;
     document.getElementById('setup-theme-btn').onclick = () => setThemeMode(nextThemeMode(state.themeMode));
+    if (_i18n && typeof _i18n.bindLangControls === 'function') _i18n.bindLangControls(app);
     focusIfDesktop(document.getElementById('setup-user'));
     document.getElementById('setup-form').onsubmit = async (e) => {
       e.preventDefault();
       const username = document.getElementById('setup-user').value.trim();
       const password = document.getElementById('setup-pass').value;
       const password2 = document.getElementById('setup-pass2').value;
-      if (username.length < 2) { toast('用户名至少需要 2 个字符', 'error'); return; }
-      if (password.length < 8) { toast('密码至少需要 8 位字符', 'error'); return; }
-      if (password !== password2) { toast('两次输入的密码不一致', 'error'); return; }
+      if (username.length < 2) { toast(_t('用户名至少需要 2 个字符'), 'error'); return; }
+      if (password.length < 8) { toast(_t('密码至少需要 8 位字符'), 'error'); return; }
+      if (password !== password2) { toast(_t('两次输入的密码不一致'), 'error'); return; }
       const btn = document.getElementById('setup-submit');
       btn.disabled = true;
       try {
@@ -2126,7 +2178,7 @@
           ...(signal ? { signal } : {}),
         });
         const res = typeof withRequestTimeout === 'function'
-          ? await withRequestTimeout(callSetup, { timeoutMs, code: 'AUTH_SETUP_TIMEOUT', message: '初始化请求超时，请检查网络后重试' })
+          ? await withRequestTimeout(callSetup, { timeoutMs, code: 'AUTH_SETUP_TIMEOUT', message: _t('初始化请求超时，请检查网络后重试') })
           : await callSetup();
         state.authCheckedAt = 0;
         state.auth = {
@@ -2149,7 +2201,7 @@
         state.libraries = [];
         state.taxonomies = { loaded: false, key: '', genres: [], tags: [], publishers: [] };
         resetDisplayPrefs();
-        toast('管理员账号设置成功');
+        toast(_t('管理员账号设置成功'));
         navigate('/', true);
       } catch (err) {
         toast(err.message, 'error');
@@ -2159,11 +2211,14 @@
   }
 
   function renderLogin() {
-    document.title = '登录 · MangaAlpha';
+    const _i18n = typeof MA === 'object' && MA && MA.i18n ? MA.i18n : null;
+    const _t = _i18n && typeof _i18n.t === 'function' ? _i18n.t : (k) => String(k == null ? '' : k);
+    document.title = _t('登录 · MangaAlpha');
     const params = new URLSearchParams(location.search);
     const redirect = params.get('redirect') || '/';
     const app = document.getElementById('app');
     if (typeof unmaskApp === 'function') unmaskApp();
+    const langControlHTML = _i18n && typeof _i18n.renderLangControlHTML === 'function' ? _i18n.renderLangControlHTML({ id: 'login-lang-btn' }) : '';
     app.innerHTML = `
       <div class="auth-screen">
         <form class="auth-card" id="login-form">
@@ -2171,23 +2226,25 @@
             <div class="brand"><img class="brand-mark" src="${brandIconURL(state.theme)}" alt=""><span>MangaAlpha</span></div>
             <div style="display:flex;flex-wrap:wrap;gap:8px">
               <button type="button" class="btn btn-sm" id="login-theme-btn" data-theme-btn title="${esc(themeButtonTitle(state.themeMode))}">${esc(themeButtonLabel(state.themeMode))}</button>
+              ${langControlHTML}
               ${isAndroidClient() ? androidSettingsLink() : ''}
             </div>
           </div>
-          <h1>登录书架</h1>
-          <p class="lead">请输入用户名与密码访问漫画书库与内置阅读器。</p>
+          <h1>${esc(_t('登录书架'))}</h1>
+          <p class="lead">${esc(_t('请输入用户名与密码访问漫画书库与内置阅读器。'))}</p>
           <div class="field">
-            <label for="login-user">用户名</label>
-            <input id="login-user" type="text" autocomplete="username" placeholder="请输入用户名" required>
+            <label for="login-user">${esc(_t('用户名'))}</label>
+            <input id="login-user" type="text" autocomplete="username" placeholder="${esc(_t('请输入用户名'))}" required>
           </div>
           <div class="field">
-            <label for="login-pass">密码</label>
-            <input id="login-pass" type="password" autocomplete="current-password" placeholder="登录密码" required>
+            <label for="login-pass">${esc(_t('密码'))}</label>
+            <input id="login-pass" type="password" autocomplete="current-password" placeholder="${esc(_t('登录密码'))}" required>
           </div>
-          <button type="submit" class="btn btn-primary btn-lg" style="width:100%;margin-top:6px" id="login-submit">登录</button>
+          <button type="submit" class="btn btn-primary btn-lg" style="width:100%;margin-top:6px" id="login-submit">${esc(_t('登录'))}</button>
         </form>
       </div>`;
     document.getElementById('login-theme-btn').onclick = () => setThemeMode(nextThemeMode(state.themeMode));
+    if (_i18n && typeof _i18n.bindLangControls === 'function') _i18n.bindLangControls(app);
     focusIfDesktop(document.getElementById('login-user'));
     document.getElementById('login-form').onsubmit = async (e) => {
       e.preventDefault();
@@ -2204,7 +2261,7 @@
           ...(signal ? { signal } : {}),
         });
         const res = typeof withRequestTimeout === 'function'
-          ? await withRequestTimeout(callLogin, { timeoutMs, code: 'AUTH_LOGIN_TIMEOUT', message: '登录请求超时，请检查网络后重试' })
+          ? await withRequestTimeout(callLogin, { timeoutMs, code: 'AUTH_LOGIN_TIMEOUT', message: _t('登录请求超时，请检查网络后重试') })
           : await callLogin();
         state.authCheckedAt = 0;
         state.auth = {
@@ -2229,7 +2286,7 @@
         resetDisplayPrefs();
         navigate(safeRedirectTarget(redirect), true);
       } catch (err) {
-        toast(err.message || '用户名或密码错误', 'error');
+        toast(err.message || _t('用户名或密码错误'), 'error');
         btn.disabled = false;
       }
     };

@@ -1,0 +1,630 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const {
+  ROOT_DIR,
+  STRICT_TYPED_SHARDS,
+  readAppJSSource,
+  loadTypeScriptAPI,
+} = require('./ui-bundle.cjs');
+
+const ERROR_CODES_PATH = path.join(ROOT_DIR, 'tests/contracts/error_codes/error_codes.json');
+const READER_HOST_DIR = path.join(ROOT_DIR, 'web/reader/host');
+const APPLY_HOST_PATH = path.join(ROOT_DIR, 'web/reader/apply-host.py');
+const STATIC_DIR = path.join(ROOT_DIR, 'internal/httpserver/static');
+
+function createStorageMock(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  return {
+    get length() { return map.size; },
+    key: (i) => Array.from(map.keys())[i] ?? null,
+    getItem: (k) => (map.has(String(k)) ? map.get(String(k)) : null),
+    setItem: (k, v) => { map.set(String(k), String(v)); },
+    removeItem: (k) => { map.delete(String(k)); },
+    _map: map,
+  };
+}
+
+function createInteractiveDom() {
+  const docListeners = new Map();
+  const byId = new Map();
+
+  function makeEl(tagName = 'DIV') {
+    const attrs = new Map();
+    const el = {
+      tagName: String(tagName).toUpperCase(),
+      id: '',
+      className: '',
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      hidden: false,
+      disabled: false,
+      isConnected: true,
+      style: {},
+      dataset: {},
+      children: [],
+      parentElement: null,
+      classList: { add() {}, remove() {}, toggle() { return true; } },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === 'id') {
+          el.id = String(v);
+          byId.set(el.id, el);
+        }
+      },
+      getAttribute(k) {
+        if (k === 'id' && el.id) return el.id;
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      appendChild(child) {
+        if (child) {
+          child.parentElement = el;
+          el.children.push(child);
+        }
+        return child;
+      },
+      remove() {},
+      contains(node) {
+        if (node === el) return true;
+        return el.children.some((c) => c === node || (typeof c.contains === 'function' && c.contains(node)));
+      },
+      closest(selector) {
+        let cur = el;
+        while (cur) {
+          if (selector === '[data-lang-control]' && cur.getAttribute?.('data-lang-control')) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      focus() {},
+      blur() {},
+      click() { if (typeof el.onclick === 'function') el.onclick({ target: el, stopPropagation() {}, preventDefault() {} }); },
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const child of node.children || []) {
+            if (matchesSimpleSelector(child, sel)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(el);
+        return out;
+      },
+    };
+    return el;
+  }
+
+  function matchesSimpleSelector(el, sel) {
+    if (!el || !sel) return false;
+    const attrMatch = /^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/.exec(sel);
+    if (attrMatch) {
+      const val = el.getAttribute?.(attrMatch[1]);
+      if (attrMatch[2] !== undefined) return val === attrMatch[2];
+      return val !== null && val !== undefined;
+    }
+    if (sel.startsWith('#')) return el.id === sel.slice(1);
+    return false;
+  }
+
+  function parseLangControlInto(container, htmlStr) {
+    container.innerHTML = htmlStr;
+    container.children = [];
+    const btnMatch = /<button\b([^>]*)>([\s\S]*?)<\/button>/.exec(htmlStr);
+    if (!btnMatch) return;
+    const parseAttrs = (rawAttrs, target) => {
+      for (const m of rawAttrs.matchAll(/([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g)) {
+        if (m[1] === 'hidden') target.hidden = true;
+        else target.setAttribute(m[1], m[2] !== undefined ? m[2] : '');
+      }
+    };
+
+    const isMenu = htmlStr.includes('data-lang-mode="menu"');
+    if (!isMenu) {
+      const btn = makeEl('button');
+      parseAttrs(btnMatch[1], btn);
+      btn.textContent = btnMatch[2];
+      container.appendChild(btn);
+      return;
+    }
+
+    const wrap = makeEl('div');
+    wrap.setAttribute('data-lang-control', '1');
+    const btn = makeEl('button');
+    parseAttrs(btnMatch[1], btn);
+    btn.textContent = btnMatch[2];
+    wrap.appendChild(btn);
+
+    const panelMatch = /<div\b([^>]*data-lang-menu="1"[^>]*)>([\s\S]*?)<\/div>/.exec(htmlStr);
+    if (panelMatch) {
+      const panel = makeEl('div');
+      parseAttrs(panelMatch[1], panel);
+      for (const om of panelMatch[2].matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)) {
+        const opt = makeEl('button');
+        parseAttrs(om[1], opt);
+        opt.textContent = om[2];
+        panel.appendChild(opt);
+      }
+      wrap.appendChild(panel);
+    }
+    container.appendChild(wrap);
+  }
+
+  const appEl = makeEl('div');
+  appEl.id = 'app';
+  byId.set('app', appEl);
+  for (const id of [
+    'login-theme-btn', 'login-form', 'login-user', 'login-pass', 'login-submit',
+    'setup-theme-btn', 'setup-form', 'setup-user', 'setup-pass', 'setup-pass2', 'setup-submit',
+    'theme-toggle-btn', 'logout-btn', 'global-search-form', 'global-search-input',
+    'site-footer-version', 'site-footer-sep',
+  ]) {
+    const e = makeEl('div');
+    e.id = id;
+    byId.set(id, e);
+  }
+  const bodyEl = makeEl('body');
+  const docEl = {
+    lang: 'zh-CN',
+    dataset: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    style: { setProperty() {} },
+    setAttribute(k, v) { if (k === 'lang') docEl.lang = String(v); },
+    removeAttribute() {},
+    clientWidth: 1280,
+    clientHeight: 800,
+  };
+  const doc = {
+    title: '',
+    hidden: false,
+    visibilityState: 'visible',
+    activeElement: null,
+    documentElement: docEl,
+    body: bodyEl,
+    getElementById: (id) => byId.get(id) || null,
+    querySelector: (sel) => appEl.querySelector(sel) || bodyEl.querySelector(sel),
+    querySelectorAll: (sel) => [...appEl.querySelectorAll(sel), ...bodyEl.querySelectorAll(sel)],
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type) || [];
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(type, ev) {
+      for (const fn of (docListeners.get(type) || []).slice()) fn(ev);
+    },
+    createElement: makeEl,
+  };
+
+  return { doc, docEl, appEl, bodyEl, byId, makeEl, parseLangControlInto };
+}
+
+async function bootFullSpaBundle({
+  initialStorage = {},
+  navigatorLanguage = 'en-US',
+  navigatorLanguages = ['en-US', 'en'],
+  androidBridge = undefined,
+  pathname = '/login',
+  authResponse = { claimed: true, authenticated: false, username: '' },
+} = {}) {
+  const source = readAppJSSource();
+  const storage = createStorageMock(initialStorage);
+  const dom = createInteractiveDom();
+  const winListeners = new Map();
+  let capturedMA = null;
+
+  const win = {
+    matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener() {},
+    dispatchWindowEvent(type, ev) {
+      for (const fn of (winListeners.get(type) || []).slice()) fn(ev);
+    },
+    scrollTo() {},
+    scrollX: 0,
+    scrollY: 0,
+    location: { pathname, search: '', hash: '', origin: 'http://127.0.0.1:25600', href: `http://127.0.0.1:25600${pathname}` },
+    history: {
+      state: null,
+      replaceState(_s, _t, nextUrl) {
+        if (typeof nextUrl === 'string') {
+          const parsed = new URL(nextUrl, 'http://127.0.0.1:25600');
+          win.location.pathname = parsed.pathname;
+          win.location.search = parsed.search;
+          win.location.hash = parsed.hash;
+          win.location.href = parsed.href;
+        }
+      },
+      pushState(_s, _t, nextUrl) {
+        win.history.replaceState(_s, _t, nextUrl);
+      },
+    },
+    navigator: {
+      userAgent: 'Mozilla/5.0',
+      language: navigatorLanguage,
+      languages: navigatorLanguages,
+    },
+    localStorage: storage,
+    sessionStorage: createStorageMock(),
+    requestAnimationFrame: () => 0,
+    URLSearchParams,
+    URL,
+    AbortController,
+    Set, Map, WeakMap, Promise, Error, Object, Array, Number, String, Boolean, Date, JSON, RegExp, Symbol, Math,
+    encodeURIComponent, decodeURIComponent, parseFloat, parseInt,
+    setTimeout: (fn, ms, ...args) => {
+      const handle = setTimeout(fn, ms, ...args);
+      if (handle && typeof handle.unref === 'function') handle.unref();
+      return handle;
+    },
+    clearTimeout,
+    document: dom.doc,
+  };
+  if (androidBridge) {
+    win.MangaAlphaAndroid = androidBridge;
+  }
+  win.window = win;
+  win.self = win;
+  win.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => 'application/json' },
+    json: async () => authResponse,
+    text: async () => JSON.stringify(authResponse),
+  });
+
+  let internalRef = undefined;
+  Object.defineProperty(win, '__MA_INTERNAL__', {
+    configurable: true,
+    enumerable: true,
+    get() { return internalRef; },
+    set(v) { internalRef = v; if (v) capturedMA = v; },
+  });
+
+  vm.runInContext(source, vm.createContext(win), { filename: 'app.js' });
+  await new Promise((r) => setImmediate(r));
+  return { win, dom, storage, MA: capturedMA };
+}
+
+test('MA.i18n defaults deterministically to zh-CN even when navigator.language is en-US, syncs <html lang>, and rejects unknown codes cleanly', async () => {
+  const { dom, storage, MA } = await bootFullSpaBundle({
+    navigatorLanguage: 'en-US',
+    navigatorLanguages: ['en-US', 'en'],
+    initialStorage: {},
+  });
+
+  assert.equal(MA.i18n.getUiLang(), 'zh-CN');
+  assert.equal(dom.docEl.lang, 'zh-CN');
+  assert.equal(storage.getItem('fk115_ui_lang'), null);
+  assert.deepEqual(
+    Array.from(MA.i18n.listLocales(), (l) => l.code),
+    ['zh-CN', 'en'],
+  );
+  assert.equal(MA.i18n.isSupported('zh-CN'), true);
+  assert.equal(MA.i18n.isSupported('en'), true);
+  assert.equal(MA.i18n.isSupported('fr'), false);
+
+  // Lexicographically earlier 01-i18n-dict-admin-en.js must merge cleanly into 'en'.
+  MA.i18n.setUiLang('en', { rerender: false });
+  assert.equal(MA.i18n.getUiLang(), 'en');
+  assert.equal(dom.docEl.lang, 'en');
+  assert.equal(storage.getItem('fk115_ui_lang'), 'en');
+  assert.equal(MA.i18n.t('书架'), 'Home');
+  assert.equal(MA.i18n.t('远端挂载'), 'Remote Mounts');
+  assert.equal(MA.i18n.t('请求失败 ({status})', { status: 503 }), 'Request failed (HTTP 503)');
+
+  // Unknown locale falls back deterministically to zh-CN.
+  assert.equal(MA.i18n.setUiLang('xx-UNKNOWN', { rerender: false }), 'zh-CN');
+  assert.equal(MA.i18n.getUiLang(), 'zh-CN');
+  assert.equal(dom.docEl.lang, 'zh-CN');
+  assert.equal(MA.i18n.t('请求失败 ({status})', { status: 503 }), '请求失败 (503)');
+  assert.equal(MA.i18n.formatDate(''), '—');
+  assert.notEqual(MA.i18n.formatDate('2026-12-26T10:00:00Z'), '—');
+});
+
+test('MA.i18n strict shards include all three new i18n modules', () => {
+  for (const mod of ['01-i18n-dict-en.js', '01-i18n-dict-admin-en.js', '02-i18n-runtime.js']) {
+    assert.equal(STRICT_TYPED_SHARDS.has(mod), true, `expected ${mod} in STRICT_TYPED_SHARDS`);
+  }
+});
+
+test('MA.i18n topbar control switches from 2-locale one-click toggle to 3-locale dropdown menu after runtime registerLocale(zh-TW)', async () => {
+  const { dom, storage, MA } = await bootFullSpaBundle();
+
+  // 2 locales: one-click toggle showing target locale's shortBadge.
+  const htmlZh = MA.i18n.renderLangControlHTML({ id: 'lang-toggle-btn' });
+  assert.match(htmlZh, /data-lang-btn="1"/);
+  assert.match(htmlZh, /data-lang-mode="toggle"/);
+  assert.match(htmlZh, /data-lang-next="en"/);
+  assert.match(htmlZh, />EN<\/button>/);
+
+  const slot = dom.makeEl('div');
+  dom.parseLangControlInto(slot, htmlZh);
+  MA.i18n.bindLangControls(slot);
+  slot.querySelector('[data-lang-btn]').click();
+  assert.equal(MA.i18n.getUiLang(), 'en');
+  assert.equal(dom.docEl.lang, 'en');
+  assert.equal(storage.getItem('fk115_ui_lang'), 'en');
+
+  const htmlEn = MA.i18n.renderLangControlHTML({ id: 'lang-toggle-btn' });
+  assert.match(htmlEn, /data-lang-mode="toggle"/);
+  assert.match(htmlEn, /data-lang-next="zh-CN"/);
+  assert.match(htmlEn, />中<\/button>/);
+
+  // Dynamically register a 3rd locale (zh-TW) after boot + Object.freeze(MA.i18n).
+  MA.i18n.registerLocale(
+    {
+      code: 'zh-TW',
+      autonym: '繁體中文',
+      shortBadge: '繁',
+      dateLocale: 'zh-TW',
+      readerLocale: 'zh-Hant',
+      isSourceLocale: false,
+    },
+    () => ({ '书架': '書架', '登录': '登入' }),
+  );
+  assert.deepEqual(
+    Array.from(MA.i18n.listLocales(), (l) => l.code),
+    ['zh-CN', 'en', 'zh-TW'],
+  );
+
+  // >= 3 locales: control automatically becomes a compact dropdown menu listing all autonyms.
+  const htmlMenu = MA.i18n.renderLangControlHTML({ id: 'lang-toggle-btn' });
+  assert.match(htmlMenu, /data-lang-mode="menu"/);
+  assert.match(htmlMenu, /data-lang-menu="1"/);
+  assert.match(htmlMenu, /简体中文/);
+  assert.match(htmlMenu, /English/);
+  assert.match(htmlMenu, /繁體中文/);
+
+  dom.parseLangControlInto(slot, htmlMenu);
+  MA.i18n.bindLangControls(slot);
+  const triggerBtn = slot.querySelector('[data-lang-btn]');
+  const menuPanel = slot.querySelector('[data-lang-menu]');
+  assert.equal(menuPanel.hidden, true);
+  triggerBtn.click();
+  assert.equal(menuPanel.hidden, false);
+  assert.equal(triggerBtn.getAttribute('aria-expanded'), 'true');
+
+  const twOpt = menuPanel.querySelector('[data-lang-option="zh-TW"]');
+  assert.ok(twOpt, 'expected zh-TW option inside dropdown menu');
+  twOpt.click();
+  assert.equal(menuPanel.hidden, true);
+  assert.equal(MA.i18n.getUiLang(), 'zh-TW');
+  assert.equal(dom.docEl.lang, 'zh-TW');
+  assert.equal(storage.getItem('fk115_ui_lang'), 'zh-TW');
+  assert.equal(MA.i18n.t('书架'), '書架');
+  assert.equal(MA.i18n.t('登录'), '登入');
+
+  // Verify shell renders 3-locale menu control when >= 3 locales registered.
+  const shellTarget = dom.appEl;
+  MA.state.auth = { claimed: true, authenticated: true, userId: 'admin', username: 'admin', isAdmin: true };
+  MA.core.renderShell('home', '<div id="page-content"></div>');
+  assert.match(shellTarget.innerHTML, /data-lang-mode="menu"/);
+  assert.match(shellTarget.innerHTML, /繁體中文/);
+});
+
+test('/account language card dynamically renders all registered locales from MA.i18n.listLocales()', async () => {
+  const { win, dom, MA } = await bootFullSpaBundle({ pathname: '/login' });
+  const pageContent = dom.makeEl('main');
+  pageContent.id = 'page-content';
+  dom.byId.set('page-content', pageContent);
+  for (const id of [
+    'acc-low-bandwidth', 'acc-low-bandwidth-hint', 'acc-low-bandwidth-reset', 'acc-low-bandwidth-policy',
+    'acc-pw-form', 'acc-ak-create', 'kobo', 'acc-devices', 'acc-connections-count', 'acc-logout-btn',
+    'theme-toggle-btn', 'logout-btn', 'global-search-form', 'global-search-input',
+  ]) {
+    const e = dom.makeEl('div');
+    e.id = id;
+    dom.byId.set(id, e);
+  }
+  win.fetch = async (url) => {
+    const body = String(url).includes('/admin/api/me')
+      ? { user: { username: 'reader' }, preferences: { lowBandwidthPolicy: 'default_off' }, visibleLibraries: [], authorizedLibraries: [], isAdmin: false }
+      : [];
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+    };
+  };
+  MA.i18n.registerLocale({
+    code: 'zh-TW',
+    autonym: '繁體中文',
+    shortBadge: '繁',
+    dateLocale: 'zh-TW',
+    readerLocale: 'zh-Hant',
+    isSourceLocale: false,
+  });
+  MA.state.auth = { claimed: true, authenticated: true, userId: 'u1', username: 'reader', isAdmin: false };
+  await MA.shelf.renderAccountPage();
+  assert.match(pageContent.innerHTML, /id="acc-lang-card"/);
+  assert.match(pageContent.innerHTML, /id="acc-ui-lang-select"/);
+  assert.match(pageContent.innerHTML, /<option value="zh-CN"[^>]*>简体中文<\/option>/);
+  assert.match(pageContent.innerHTML, /<option value="en"[^>]*>English<\/option>/);
+  assert.match(pageContent.innerHTML, /<option value="zh-TW"[^>]*>繁體中文<\/option>/);
+});
+
+test('Android WebView bridge syncs language bidirectionally without recursion loops', async () => {
+  const nativeSetCalls = [];
+  const { win, dom, storage, MA } = await bootFullSpaBundle({
+    initialStorage: {},
+    androidBridge: {
+      getUiLang: () => 'en',
+      setUiLang: (code) => { nativeSetCalls.push(code); },
+    },
+  });
+
+  // Boot honors native bridge language and does not echo back to setUiLang.
+  assert.equal(MA.i18n.getUiLang(), 'en');
+  assert.equal(dom.docEl.lang, 'en');
+  assert.equal(storage.getItem('fk115_ui_lang'), 'en');
+  assert.deepEqual(nativeSetCalls, []);
+
+  // User-initiated switch calls MangaAlphaAndroid.setUiLang once.
+  MA.i18n.setUiLang('zh-CN', { rerender: false });
+  assert.equal(MA.i18n.getUiLang(), 'zh-CN');
+  assert.equal(dom.docEl.lang, 'zh-CN');
+  assert.deepEqual(nativeSetCalls, ['zh-CN']);
+
+  // Native-initiated callback via window.__MA_SET_LANG__ must NOT call setUiLang back.
+  assert.equal(typeof win.__MA_SET_LANG__, 'function');
+  win.__MA_SET_LANG__('en');
+  assert.equal(MA.i18n.getUiLang(), 'en');
+  assert.equal(dom.docEl.lang, 'en');
+  assert.deepEqual(nativeSetCalls, ['zh-CN']);
+});
+
+test('translateApiError covers 100% of active error_codes.json en messages and falls back cleanly', async () => {
+  const { MA } = await bootFullSpaBundle();
+  const catalog = JSON.parse(fs.readFileSync(ERROR_CODES_PATH, 'utf8'));
+  assert.ok(Array.isArray(catalog.active) && catalog.active.length > 0);
+
+  MA.i18n.setUiLang('en', { rerender: false });
+  const missing = [];
+  const mismatched = [];
+  for (const item of catalog.active) {
+    const got = MA.i18n.translateApiError(item.code, '中文回退');
+    if (!got || got === '中文回退') {
+      missing.push(item.code);
+    } else if (got !== item.messages.en) {
+      mismatched.push({ code: item.code, expected: item.messages.en, actual: got });
+    }
+  }
+  assert.deepEqual(missing, [], `missing EN error translations: ${missing.join(', ')}`);
+  assert.deepEqual(mismatched, [], `mismatched EN error translations: ${JSON.stringify(mismatched.slice(0, 5))}`);
+
+  // Unlisted error codes fall back cleanly to fallback message or HTTP status.
+  assert.equal(MA.i18n.translateApiError('UNLISTED_ERROR_XYZ', 'Custom fallback'), 'Custom fallback');
+  assert.equal(MA.i18n.translateApiError('UNLISTED_ERROR_XYZ', 'UNLISTED_ERROR_XYZ', 502), 'Request failed (HTTP 502)');
+
+  // Source locale preserves tailored backend Chinese messages.
+  MA.i18n.setUiLang('zh-CN', { rerender: false });
+  assert.equal(MA.i18n.translateApiError('REMOTE_MOUNT_DISABLED', '后端定制中文说明'), '后端定制中文说明');
+});
+
+test('static HTML pages (app.html, web_404.html, web_error.html) sync fk115_ui_lang with zh-CN default', () => {
+  for (const rel of ['ui/app.html', 'web_404.html', 'web_error.html']) {
+    const html = fs.readFileSync(path.join(STATIC_DIR, rel), 'utf8');
+    assert.match(html, /<html lang="zh-CN">/, `${rel} must default to lang="zh-CN"`);
+    assert.match(html, /fk115_ui_lang/, `${rel} must read fk115_ui_lang`);
+    assert.match(html, /documentElement\.lang/, `${rel} must sync document.documentElement.lang`);
+  }
+});
+
+test('Web Reader ReaderHostI18n.ts enforces RawLocalStorage (forbids AppStorage.local), registry lookup, and apply-host.py <= 450 lines', () => {
+  const hostI18nPath = path.join(READER_HOST_DIR, 'ReaderHostI18n.ts');
+  const hostI18nEnPath = path.join(READER_HOST_DIR, 'ReaderHostI18nEn.ts');
+  const themeJsPath = path.join(READER_HOST_DIR, 'reader-theme.js');
+
+  const hostI18nSrc = fs.readFileSync(hostI18nPath, 'utf8');
+  const hostI18nEnSrc = fs.readFileSync(hostI18nEnPath, 'utf8');
+  const themeJsSrc = fs.readFileSync(themeJsPath, 'utf8');
+  const applyHostSrc = fs.readFileSync(APPLY_HOST_PATH, 'utf8');
+
+  // Source contracts
+  assert.match(hostI18nSrc, /RawLocalStorage\.get\(\s*UI_LANG_STORAGE_KEY\s*\)/);
+  assert.equal(/\bAppStorage\.local\b/.test(hostI18nSrc.replace(/\/\/[^\n]*/g, '')), false, 'ReaderHostI18n.ts must NEVER touch AppStorage.local');
+  assert.match(themeJsSrc, /fk115_ui_lang/);
+  assert.match(themeJsSrc, /document\.documentElement\.lang/);
+  assert.match(applyHostSrc, /"ReaderHostI18n\.ts"/);
+  assert.match(applyHostSrc, /"ReaderHostI18nEn\.ts"/);
+  assert.match(applyHostSrc, /resolveReaderSuwayomiLocale/);
+  const applyHostLines = applyHostSrc.replace(/\r\n/g, '\n').trimEnd().split('\n').length;
+  assert.ok(applyHostLines <= 450, `apply-host.py must stay <= 450 lines, got ${applyHostLines}`);
+
+  // Behavioral test of ReaderHostI18n.ts transpiled via TypeScript API
+  const ts = loadTypeScriptAPI();
+  assert.ok(ts, 'TypeScript compiler API must be available to execute ReaderHostI18n.ts tests');
+
+  const storage = createStorageMock();
+  const docEl = { lang: 'zh-CN', dataset: {} };
+  const sandbox = {
+    window: {
+      localStorage: storage,
+      navigator: { language: 'en-US', languages: ['en-US', 'en'] },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    localStorage: storage,
+    document: { documentElement: docEl },
+    exports: {},
+  };
+  const ctx = vm.createContext(sandbox);
+
+  const transpile = (src, fileName) => ts.transpileModule(src, {
+    fileName,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+
+  const enExports = {};
+  vm.runInContext(
+    `(function(exports){ ${transpile(hostI18nEnSrc, 'ReaderHostI18nEn.ts')} })`,
+    ctx,
+  )(enExports);
+
+  const i18nExports = {};
+  const requireShim = (spec) => {
+    if (spec === './ReaderHostI18nEn.ts') return enExports;
+    if (spec === './ReaderProgressAndStorageSync.ts') {
+      return {
+        UI_LANG_STORAGE_KEY: 'fk115_ui_lang',
+        RawLocalStorage: {
+          get: (k) => storage.getItem(k),
+          set: (k, v) => { storage.setItem(k, v); return true; },
+        },
+      };
+    }
+    throw new Error(`unexpected require in ReaderHostI18n test: ${spec}`);
+  };
+  vm.runInContext(
+    `(function(exports, require){ ${transpile(hostI18nSrc, 'ReaderHostI18n.ts')} })`,
+    ctx,
+  )(i18nExports, requireShim);
+
+  // Default with en-US browser & empty storage -> zh-CN / zh-Hans
+  assert.equal(i18nExports.resolveReaderUiLang(), 'zh-CN');
+  assert.equal(i18nExports.resolveReaderSuwayomiLocale(), 'zh-Hans');
+  assert.equal(docEl.lang, 'zh-CN');
+
+  // Switch storage to raw 'en' string -> must not delete key, resolves to 'en'
+  storage.setItem('fk115_ui_lang', 'en');
+  assert.equal(i18nExports.resolveReaderUiLang(), 'en');
+  assert.equal(i18nExports.resolveReaderSuwayomiLocale(), 'en');
+  assert.equal(docEl.lang, 'en');
+  assert.equal(storage.getItem('fk115_ui_lang'), 'en');
+  assert.equal(i18nExports.rt('返回书架'), 'Back to Bookshelf');
+
+  // Dynamic pluggable 3rd locale (zh-TW -> zh-Hant)
+  i18nExports.registerReaderLocale({
+    code: 'zh-TW',
+    autonym: '繁體中文',
+    suwayomiCatalogCode: 'zh-Hant',
+    fallbackCode: 'zh-CN',
+    dayjsLocale: 'zh-tw',
+    getDict: () => ({ '返回书架': '返回書架' }),
+  });
+  storage.setItem('fk115_ui_lang', 'zh-TW');
+  assert.equal(i18nExports.resolveReaderUiLang(), 'zh-TW');
+  assert.equal(i18nExports.resolveReaderSuwayomiLocale(), 'zh-Hant');
+  assert.equal(i18nExports.resolveReaderDayJsLocale(), 'zh-tw');
+  assert.equal(docEl.lang, 'zh-TW');
+  assert.equal(i18nExports.rt('返回书架'), '返回書架');
+});

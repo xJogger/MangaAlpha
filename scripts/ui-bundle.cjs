@@ -46,6 +46,9 @@ const BLOCKED_TSC_CODES = new Set([
 // zero TS2345 (argument type mismatch) and TS2322 (assignment type mismatch).
 const STRICT_TYPED_SHARDS = new Set([
   '00-core.js',
+  '01-i18n-dict-admin-en.js',
+  '01-i18n-dict-en.js',
+  '02-i18n-runtime.js',
   '31-admin-remote-mounts.js',
   '90-cover-loader-and-init.js',
 ]);
