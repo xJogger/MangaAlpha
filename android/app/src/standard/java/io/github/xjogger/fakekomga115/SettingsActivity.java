@@ -1146,7 +1146,8 @@ public final class SettingsActivity extends Activity {
         updateStatusView.setText(AppStrings.trf("当前版本：%s", installed.isEmpty() ? AppStrings.tr("未知") : installed)
                 + "\n" + detail);
         if (updateHasNew && !release.notes.isEmpty()) {
-            updateNotesView.setText(release.notes.substring(0, Math.min(600, release.notes.length())));
+            String localizedNotes = AppStrings.tr(release.notes);
+            updateNotesView.setText(localizedNotes.substring(0, Math.min(600, localizedNotes.length())));
             updateNotesView.setVisibility(View.VISIBLE);
         } else {
             updateNotesView.setVisibility(View.GONE);
@@ -1267,7 +1268,8 @@ public final class SettingsActivity extends Activity {
             }
 
             if (hasUpdate && !notes.isEmpty()) {
-                updateNotesView.setText(notes.length() > 600 ? notes.substring(0, 600) + "…" : notes);
+                String localizedNotes = AppStrings.tr(notes);
+                updateNotesView.setText(localizedNotes.length() > 600 ? localizedNotes.substring(0, 600) + "…" : localizedNotes);
                 updateNotesView.setVisibility(View.VISIBLE);
             } else {
                 updateNotesView.setVisibility(View.GONE);

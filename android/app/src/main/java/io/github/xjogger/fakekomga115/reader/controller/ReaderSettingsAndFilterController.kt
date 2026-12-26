@@ -8,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import io.github.xjogger.fakekomga115.i18n.AppErrorMessages
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
@@ -424,7 +425,7 @@ internal class ReaderSettingsAndFilterController(
                 if (!host.isClosing && !host.isDestroyed) {
                     Toast.makeText(
                         host.activity,
-                        result.message,
+                        AppErrorMessages.localizeProbeUploadMessage(result.statusCode, result.message),
                         if (result.ok) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
                     ).show()
                 }

@@ -14,13 +14,14 @@ object AppStringsEn {
     val entries: Map<String, String> = buildEntries()
 
     private fun buildEntries(): Map<String, String> {
-        val map = LinkedHashMap<String, String>(1706)
+        val map = LinkedHashMap<String, String>(1800)
         putChunk1(map)
         putChunk2(map)
         putChunk3(map)
         putChunk4(map)
         putChunk5(map)
         putChunk6(map)
+        putChunk7(map)
         return Collections.unmodifiableMap(map)
     }
 
@@ -893,5 +894,41 @@ object AppStringsEn {
         m["默认（当前：%s）"] = "Default (%s)"
         m["（推荐）"] = " (Recommended)"
         m["（缺少 ARM64 APK 或校验文件）"] = " (missing ARM64 APK or checksums)"
+    }
+
+    private fun putChunk7(m: MutableMap<String, String>) {
+        // Native reader traditional View layer (chapter transitions, page error, loading view) & backend load-status messages
+        m["ℹ 已是最后一卷"] = "ℹ Last Volume"
+        m["ℹ 已是第一卷"] = "ℹ First Volume"
+        m["上一卷："] = "Previous Volume:"
+        m["下一卷："] = "Next Volume:"
+        m["已完成："] = "Finished:"
+        m["阅读上一卷"] = "Read Previous Volume"
+        m["阅读下一卷"] = "Read Next Volume"
+        m["无法加载此页，点击重试"] = "Failed to load page. Tap to retry"
+        m["正在加载漫画页面…"] = "Loading comic page…"
+        m["远端 MangaAlpha"] = "Remote MangaAlpha"
+        m["正在读取归档目录索引…"] = "Reading archive index…"
+        m["当前存储层读取失败，正在自动切换备用层…"] = "Primary storage failed; switching to backup layer…"
+        m["正在准备远程页面数据…"] = "Preparing remote page data…"
+        m["当前存储层读取失败，正在切换备用层重试…"] = "Primary storage failed; retrying backup layer…"
+        m["正在解压页面图像…"] = "Extracting page image…"
+        m["正在渲染 PDF 页面…"] = "Rendering PDF page…"
+        m["正在从 Google Drive 流式拉取数据分块…"] = "Streaming chunks from Google Drive…"
+        m["正在向 115 网盘请求直链并拉取数据分块…"] = "Requesting 115 link & streaming chunks…"
+        m["正在从 WebDAV 流式拉取数据分块…"] = "Streaming chunks from WebDAV…"
+        m["正在获取远端书库页面目录…"] = "Fetching remote library page list…"
+        m["正在从远端书库拉取页面图像…"] = "Streaming page image from remote library…"
+
+        // InstallStatusReceiver, FlavorEinkHostBridge, and GitHubApkUpdater fallback release notes
+        m["无法拉起系统安装界面：%s"] = "Failed to launch system installer: %s"
+        m["MangaAlpha 更新安装完成"] = "MangaAlpha update installed"
+        m["已取消更新安装"] = "Update installation cancelled"
+        m["安装包签名冲突或版本不兼容（请确认当前安装的为官方正式签名包）"] = "Signature conflict or incompatible package (verify you have the official signed APK)"
+        m["设备存储空间不足，无法安装更新"] = "Insufficient storage space to install update"
+        m["安装失败：%s"] = "Install failed: %s"
+        m["安装失败（状态码 %d）"] = "Install failed (status %d)"
+        m["本机书库启动失败，请打开手机端设置检查服务状态"] = "Failed to start local library. Open Phone Settings to check service status."
+        m["已通过官方版本通道发现新版本，完整更新日志请前往 GitHub Release 查看。"] = "New version found via the official release channel. View full release notes on GitHub Releases."
     }
 }

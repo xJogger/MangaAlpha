@@ -7,6 +7,7 @@ import android.content.pm.PackageInstaller;
 import android.os.Build;
 import android.widget.Toast;
 
+import io.github.xjogger.fakekomga115.i18n.AppStrings;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
 
 public final class InstallStatusReceiver extends BroadcastReceiver {
@@ -14,6 +15,7 @@ public final class InstallStatusReceiver extends BroadcastReceiver {
     @SuppressWarnings("deprecation")
     public void onReceive(Context context, Intent intent) {
         if (context == null || intent == null) return;
+        AppStrings.init(context);
         int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         String msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
 
@@ -31,7 +33,10 @@ public final class InstallStatusReceiver extends BroadcastReceiver {
                 } catch (Throwable t) {
                     DiagnosticsLog.append(context, "error", "android_update", "launch_installer",
                             t.getClass().getSimpleName(), t.getMessage());
-                    Toast.makeText(context, "无法拉起系统安装界面：" + t.getMessage(), Toast.LENGTH_LONG).show();
+                    String detail = t.getMessage() != null && !t.getMessage().isEmpty()
+                            ? t.getMessage()
+                            : t.getClass().getSimpleName();
+                    Toast.makeText(context, AppStrings.trf("无法拉起系统安装界面：%s", detail), Toast.LENGTH_LONG).show();
                 }
             }
             return;
@@ -39,25 +44,25 @@ public final class InstallStatusReceiver extends BroadcastReceiver {
 
         if (status == PackageInstaller.STATUS_SUCCESS) {
             DiagnosticsLog.append(context, "info", "android_update", "install", "OK", "APK install succeeded");
-            Toast.makeText(context, "MangaAlpha 更新安装完成", Toast.LENGTH_SHORT).show();
+            Toast.makeText(context, AppStrings.tr("MangaAlpha 更新安装完成"), Toast.LENGTH_SHORT).show();
             return;
         }
 
         if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
             DiagnosticsLog.append(context, "info", "android_update", "install", "ABORTED", "User canceled install");
-            Toast.makeText(context, "已取消更新安装", Toast.LENGTH_SHORT).show();
+            Toast.makeText(context, AppStrings.tr("已取消更新安装"), Toast.LENGTH_SHORT).show();
             return;
         }
 
         String hint;
         if (status == PackageInstaller.STATUS_FAILURE_CONFLICT || status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE) {
-            hint = "安装包签名冲突或版本不兼容（请确认当前安装的为官方正式签名包）";
+            hint = AppStrings.tr("安装包签名冲突或版本不兼容（请确认当前安装的为官方正式签名包）");
         } else if (status == PackageInstaller.STATUS_FAILURE_STORAGE) {
-            hint = "设备存储空间不足，无法安装更新";
+            hint = AppStrings.tr("设备存储空间不足，无法安装更新");
         } else if (msg != null && !msg.isEmpty()) {
-            hint = "安装失败：" + msg;
+            hint = AppStrings.trf("安装失败：%s", msg);
         } else {
-            hint = "安装失败（状态码 " + status + "）";
+            hint = AppStrings.trf("安装失败（状态码 %d）", status);
         }
         DiagnosticsLog.append(context, "error", "android_update", "install", "STATUS_" + status,
                 msg != null ? msg : hint);

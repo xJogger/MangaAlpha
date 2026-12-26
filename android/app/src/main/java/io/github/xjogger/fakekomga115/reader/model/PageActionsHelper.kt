@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.reader.data.ExportedPageImage
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
@@ -63,7 +64,7 @@ internal object PageActionsHelper {
             putExtra(Intent.EXTRA_STREAM, uri)
             clipData = ClipData.newUri(context.contentResolver, displayName, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }, "分享图片")
+        }, AppStrings.tr("分享图片"))
     }
 
     suspend fun copyToClipboard(context: Context, exported: ExportedPageImage, displayName: String) {

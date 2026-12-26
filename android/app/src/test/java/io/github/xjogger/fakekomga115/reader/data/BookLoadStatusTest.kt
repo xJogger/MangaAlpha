@@ -86,6 +86,19 @@ class BookLoadStatusTest {
         assertEquals(.5f, display.fraction)
         assertEquals("50% · 512.0 KiB / 1.0 MiB", display.bytes)
         assertEquals("已发现 6 页 · 2 秒", display.context)
+
+        val localizedEn = display.localized("en")
+        assertEquals("WebDAV Stream", localizedEn.provider)
+        assertEquals("Fetching remote chunks…", localizedEn.message)
+        assertEquals("6 pages found · 2s", localizedEn.context)
+
+        assertEquals("Google Drive", loadProviderLabel("gdrive"))
+        assertEquals("远端 MangaAlpha", loadProviderLabel("remote_ma"))
+        assertEquals("Suwayomi", loadProviderLabel("suwayomi"))
+        assertEquals(
+            "Remote MangaAlpha",
+            loadProgressDisplay("正在加载漫画页面…", status.copy(provider = "remote_ma"), 2000).localized("en").provider,
+        )
     }
 
     @Test

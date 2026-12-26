@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
 import io.github.xjogger.fakekomga115.reader.data.withByteProgress
@@ -125,7 +126,7 @@ internal object EpubExportHelper {
         val viewIntent = createViewIntent(context, downloaded)
         val count = externalViewerCount(context, viewIntent)
         if (count <= 0) return false
-        val target = if (count > 1) Intent.createChooser(viewIntent, "选择电子书阅读器打开") else viewIntent
+        val target = if (count > 1) Intent.createChooser(viewIntent, AppStrings.tr("选择电子书阅读器打开")) else viewIntent
         if (context !is Activity) target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
             context.startActivity(target)

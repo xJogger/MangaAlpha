@@ -901,15 +901,16 @@ internal fun EinkSettingsScreen(
                             color = colors.onSurface,
                         )
                         if (release != null && release.notes.isNotBlank()) {
+                            val localizedNotes = ctr(release.notes)
                             EinkDivider()
                             Text(
-                                text = release.notes.take(180) + if (release.notes.length > 180) "…" else "",
+                                text = localizedNotes.take(180) + if (localizedNotes.length > 180) "…" else "",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurface,
                                 maxLines = 4,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            if (release.notes.length > 180) {
+                            if (localizedNotes.length > 180) {
                                 EinkMonoButton(
                                     label = ctr("查看完整更新摘要"),
                                     onClick = { showNotesDialog = true },
@@ -1138,7 +1139,7 @@ internal fun EinkSettingsScreen(
     }
 
     if (showNotesDialog && updateRelease != null) {
-        val notes = updateRelease!!.notes
+        val notes = ctr(updateRelease!!.notes)
         EinkDialog(
             onDismissRequest = { showNotesDialog = false },
             title = ctrf("更新摘要（%s）", updateRelease!!.version),

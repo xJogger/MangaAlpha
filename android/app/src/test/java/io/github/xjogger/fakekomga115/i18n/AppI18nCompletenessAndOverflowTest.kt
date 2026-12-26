@@ -2,6 +2,12 @@ package io.github.xjogger.fakekomga115.i18n
 
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.graphics.Color
+import android.view.View
+import android.widget.Button
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -13,6 +19,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import io.github.xjogger.fakekomga115.InstallStatusReceiver
 import io.github.xjogger.fakekomga115.eink.EinkGridDensity
 import io.github.xjogger.fakekomga115.eink.EinkHomeView
 import io.github.xjogger.fakekomga115.eink.EinkMainTab
@@ -21,7 +28,12 @@ import io.github.xjogger.fakekomga115.eink.EinkSeriesSort
 import io.github.xjogger.fakekomga115.eink.EinkSettingsScreen
 import io.github.xjogger.fakekomga115.eink.EinkShelfPrefs
 import io.github.xjogger.fakekomga115.eink.EinkTextScale
+import io.github.xjogger.fakekomga115.reader.data.BookLoadStatus
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
+import io.github.xjogger.fakekomga115.reader.data.ReaderBook
+import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
+import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
+import io.github.xjogger.fakekomga115.reader.data.localized
 import io.github.xjogger.fakekomga115.reader.model.BubbleDisplayStyle
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
@@ -52,7 +64,18 @@ import io.github.xjogger.fakekomga115.reader.ui.ReaderSettingControls
 import io.github.xjogger.fakekomga115.reader.ui.ReaderSettingsSheet
 import io.github.xjogger.fakekomga115.reader.ui.ReaderTheme
 import io.github.xjogger.fakekomga115.reader.ui.WaterRippleMode
+import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionAppearance
+import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionInfo
 import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
+import io.github.xjogger.fakekomga115.reader.viewer.LongPressPageTarget
+import io.github.xjogger.fakekomga115.reader.viewer.PageLoadingView
+import io.github.xjogger.fakekomga115.reader.viewer.ReaderTransitionView
+import io.github.xjogger.fakekomga115.reader.viewer.ViewerEvents
+import io.github.xjogger.fakekomga115.updater.GitHubApkUpdater
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -67,6 +90,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowToast
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -538,6 +562,203 @@ class AppI18nCompletenessAndOverflowTest {
         compose.onNodeWithText("原图关闭").assertIsDisplayed()
     }
 
+    @Test
+    fun noUnlocalizedRawCjkLiteralsInAndroidUiRenderingCalls() {
+        val repoRoot = resolveRepoRoot()
+        val sourceRoots = listOf(
+            File(repoRoot, "android/app/src/main/java"),
+            File(repoRoot, "android/app/src/standard/java"),
+            File(repoRoot, "android/app/src/eink/java"),
+        )
+        val skippedFiles = setOf(
+            "AppStringsEn.kt",
+            "AppErrorMessages.kt",
+            "AppLanguageRegistry.kt",
+            "AppStrings.kt",
+            "BookLoadStatus.kt",
+        )
+        val strictSkipFiles = setOf("PageResampler.kt")
+
+        val violations = mutableListOf<String>()
+        var scannedCount = 0
+        for (root in sourceRoots) {
+            assertTrue("Expected source root: ${root.path}", root.isDirectory)
+            root.walkTopDown()
+                .filter { it.isFile && (it.name.endsWith(".kt") || it.name.endsWith(".java")) }
+                .filter { it.name !in skippedFiles }
+                .forEach { file ->
+                    scannedCount++
+                    val rel = file.relativeTo(repoRoot).path.replace('\\', '/')
+                    val clean = stripComments(file.readText(StandardCharsets.UTF_8))
+                    val strictFile = file.name !in strictSkipFiles && (
+                        file.name.endsWith("Receiver.java") ||
+                            file.name.endsWith("Receiver.kt") ||
+                            file.name.endsWith("HostBridge.java") ||
+                            file.name.endsWith("HostBridge.kt") ||
+                            rel.contains("/reader/viewer/")
+                        )
+                    if (strictFile) {
+                        for ((ln, lit) in scanRegionForUnwrappedCjk(clean, 0, clean.length)) {
+                            violations.add("$rel:$ln: [strict UI/View/Receiver/Bridge] raw CJK literal \"$lit\"")
+                        }
+                    }
+                    violations.addAll(scanUiSinksForRawCjk(rel, clean))
+                }
+        }
+        assertTrue("Expected >= 70 scanned Android source files, found $scannedCount", scannedCount >= 70)
+        assertTrue(
+            "Found ${violations.size} unlocalized raw CJK UI rendering calls:\n${violations.joinToString("\n")}",
+            violations.isEmpty(),
+        )
+    }
+
+    @Test
+    fun readerTransitionViewPageLoadingViewAndLoadProgressLocalizeInEnglishWithoutCjk() {
+        val app = RuntimeEnvironment.getApplication()
+        AppStrings.setLanguage(app, "en")
+
+        // 1. ReaderTransitionView (forward/backward with & without adjacent chapter)
+        var nextTitle: String? = "Vol. 2"
+        val stubEvents = object : ViewerEvents {
+            override val transitionAppearance = ChapterTransitionAppearance(Color.BLACK, false)
+            override fun viewed(page: Int, pageFinished: Boolean, half: io.github.xjogger.fakekomga115.reader.data.PageHalf) = Unit
+            override fun tap(x: Float, y: Float) = Unit
+            override fun longPress(target: LongPressPageTarget) = Unit
+            override fun toggleControls() = Unit
+            override fun pageError(error: Throwable) = Unit
+            override fun transition(forward: Boolean) = Unit
+            override fun transitionInfo(forward: Boolean) = ChapterTransitionInfo("Vol. 1", nextTitle, forward)
+            override fun pageBackgroundDetected(color: Int) = Unit
+        }
+        val transition = ReaderTransitionView(app, stubEvents)
+        for (forward in listOf(true, false)) {
+            for (adj in listOf("Vol. 2", null)) {
+                nextTitle = adj
+                transition.bind(forward = forward, alwaysShow = true)
+                val visibleTexts = (0 until transition.childCount)
+                    .map(transition::getChildAt)
+                    .filter { it.visibility == View.VISIBLE }
+                    .filterIsInstance<TextView>()
+                    .map { it.text.toString() }
+                assertTrue("Expected visible texts for forward=$forward adj=$adj", visibleTexts.isNotEmpty())
+                for (t in visibleTexts) {
+                    assertFalse("Residual CJK in ReaderTransitionView ($forward, $adj): '$t'", containsCjk(t))
+                }
+                val actionBtn = (0 until transition.childCount)
+                    .map(transition::getChildAt)
+                    .filterIsInstance<Button>()
+                    .single()
+                assertEquals(
+                    if (forward) "Read Next Volume" else "Read Previous Volume",
+                    actionBtn.text.toString(),
+                )
+            }
+        }
+
+        // 2. BookLoadStatus providers (including v4.10 gdrive/remote_ma/suwayomi) & localized display
+        val providerExpected = mapOf(
+            "115" to "115 Cloud Stream",
+            "webdav" to "WebDAV Stream",
+            "gdrive" to "Google Drive",
+            "remote_ma" to "Remote MangaAlpha",
+            "suwayomi" to "Suwayomi",
+            "local" to "Local Archive",
+            "union" to "Union Library",
+        )
+        for ((wireProvider, expectedLabel) in providerExpected) {
+            val status = BookLoadStatus(
+                active = true,
+                stage = "downloading",
+                provider = wireProvider,
+                message = "正在从远端书库拉取页面图像…",
+                bytesLoaded = 524_288L,
+                bytesTotal = 1_048_576L,
+                pagesFound = 20,
+                elapsedMs = 3_200L,
+            )
+            val localized = loadProgressDisplay("正在加载漫画页面…", status, 3_200L).localized("en")
+            assertEquals("Provider label mismatch for $wireProvider", expectedLabel, localized.provider)
+            assertFalse("Residual CJK in provider: ${localized.provider}", containsCjk(localized.provider.orEmpty()))
+            assertFalse("Residual CJK in message: ${localized.message}", containsCjk(localized.message))
+            assertEquals("20 pages found · 3s", localized.context)
+            assertFalse("Residual CJK in context: ${localized.context}", containsCjk(localized.context))
+        }
+        val fallbackLocalized = loadProgressDisplay("正在加载漫画页面…", null, 4_100L).localized("en")
+        assertEquals("Loading comic page…", fallbackLocalized.message)
+        assertEquals("4s", fallbackLocalized.context)
+
+        // 3. PageLoadingView buttons do not fall back to Chinese R.string.*
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val book = ReaderBook(
+                id = "b1",
+                seriesId = "s1",
+                title = "Vol. 1",
+                numberLabel = "1",
+                resumePage = 1,
+                sizeBytes = 20_000_000L,
+                fileName = "v1.cbz",
+            )
+            val store = ReaderPageStore(
+                cacheDir = app.cacheDir,
+                sessionCurrent = { true },
+                fetchPage = { _, _, _ -> error("unused") },
+            )
+            val loadingView = PageLoadingView(app, scope, store, book, 10, stubEvents)
+            val details = loadingView.getChildAt(1) as android.view.ViewGroup
+            val buttons = (0 until details.childCount)
+                .map(details::getChildAt)
+                .filterIsInstance<Button>()
+            assertEquals(2, buttons.size)
+            for (btn in buttons) {
+                val label = btn.text.toString()
+                assertTrue("Expected non-blank button text", label.isNotBlank())
+                assertFalse("Residual CJK in PageLoadingView button: '$label'", containsCjk(label))
+            }
+            assertEquals("Large page: temporarily enable Low-Bandwidth mode", buttons[0].text.toString())
+            assertEquals("Dismiss", buttons[1].text.toString())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun installStatusReceiverFallbackNotesAndBridgeMessagesLocalizeInEnglish() {
+        val app = RuntimeEnvironment.getApplication()
+        AppStrings.setLanguage(app, "en")
+        // Simulate cold BroadcastReceiver wakeup where in-memory language resets to default before onReceive.
+        AppStrings.resetForTest()
+
+        val receiver = InstallStatusReceiver()
+        val statuses = listOf(
+            Intent().putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_SUCCESS),
+            Intent().putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE_ABORTED),
+            Intent().putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE_CONFLICT),
+            Intent().putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE_STORAGE),
+            Intent().putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+                .putExtra(PackageInstaller.EXTRA_STATUS_MESSAGE, "INSTALL_FAILED_TEST"),
+            Intent().putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE),
+        )
+        for (intent in statuses) {
+            receiver.onReceive(app, intent)
+            val toast = ShadowToast.getTextOfLatestToast()
+            assertTrue("Expected non-blank toast for status=${intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -99)}", !toast.isNullOrBlank())
+            assertFalse("Residual CJK in InstallStatusReceiver toast: '$toast'", containsCjk(toast!!))
+        }
+
+        // Verify GitHubApkUpdater.FALLBACK_NOTES_NOTICE & FlavorEinkHostBridge status strings translate cleanly.
+        val noticeField = GitHubApkUpdater::class.java.getDeclaredField("FALLBACK_NOTES_NOTICE").apply {
+            isAccessible = true
+        }
+        val fallbackNotice = noticeField.get(null) as String
+        val translatedNotice = AppStrings.tr("en", fallbackNotice)
+        assertTrue(translatedNotice.isNotBlank())
+        assertFalse("FALLBACK_NOTES_NOTICE was not translated: '$translatedNotice'", containsCjk(translatedNotice))
+
+        val bridgeFail = AppStrings.tr("en", "本机书库启动失败，请打开手机端设置检查服务状态")
+        assertFalse("Bridge failure message was not translated: '$bridgeFail'", containsCjk(bridgeFail))
+    }
+
     private companion object {
         private val TRANSLATION_CALL_PREFIXES = listOf(
             "AppStrings.trfFor",
@@ -548,6 +769,222 @@ class AppI18nCompletenessAndOverflowTest {
             "ctrf",
             "ctr",
         )
+
+        private val LOCALIZED_OR_LOG_WRAPPERS = listOf(
+            "AppStrings.trfFor",
+            "AppStrings.trContext",
+            "AppStrings.trf",
+            "AppStrings.tr",
+            "AppErrorMessages.resolveForApi",
+            "AppErrorMessages.resolve",
+            "AppErrorMessages.localizeProbeUploadMessage",
+            "ctrOption",
+            "ctrf",
+            "ctr",
+            "DiagnosticsLog.append",
+            "Log.d",
+            "Log.i",
+            "Log.w",
+            "Log.e",
+            "Log.v",
+        )
+
+        private val UI_RENDERING_SINKS = listOf(
+            "Toast.makeText",
+            "Intent.createChooser",
+            "EinkLocalServerSnapshot",
+            "EinkAppStage.Checking",
+            "EinkDialogNotice",
+            "EinkMonoButton",
+            "EinkMonoChip",
+            "EinkDialog",
+            "setPositiveButton",
+            "setNegativeButton",
+            "setNeutralButton",
+            "setContentTitle",
+            "setContentText",
+            "setText",
+            "setTitle",
+            "setMessage",
+            "setHint",
+            "Text",
+        )
+
+        private val ALLOWED_BILINGUAL_AUTONYMS = setOf(
+            "语言 / Language",
+            "简体中文",
+        )
+
+        private val TEXT_DECLARATION_PREFIXES = setOf("String", "CharSequence", "val", "var")
+
+        private fun lineNumberAt(text: String, pos: Int): Int {
+            var line = 1
+            for (idx in 0 until pos.coerceAtMost(text.length)) {
+                if (text[idx] == '\n') line++
+            }
+            return line
+        }
+
+        private fun matchPrefixFrom(
+            text: String,
+            pos: Int,
+            prefixes: List<String>,
+            allowDotBefore: Boolean,
+        ): String? {
+            if (pos > 0 && isIdentifierChar(text[pos - 1])) return null
+            if (!allowDotBefore && pos > 0 && text[pos - 1] == '.') return null
+            for (prefix in prefixes) {
+                if (text.regionMatches(pos, prefix, 0, prefix.length, ignoreCase = false)) {
+                    val after = pos + prefix.length
+                    if (after < text.length && isIdentifierChar(text[after])) continue
+                    return prefix
+                }
+            }
+            return null
+        }
+
+        private fun previousWord(text: String, pos: Int): String {
+            var j = pos - 1
+            while (j >= 0 && (text[j] == ' ' || text[j] == '\t')) j--
+            val end = j + 1
+            while (j >= 0 && isIdentifierChar(text[j])) j--
+            return text.substring(j + 1, end)
+        }
+
+        private fun scanRegionForUnwrappedCjk(clean: String, start: Int, end: Int): List<Pair<Int, String>> {
+            val hits = mutableListOf<Pair<Int, String>>()
+            var i = start
+            while (i < end) {
+                val c = clean[i]
+                if (c == '"') {
+                    val literalEnd = skipStringLiteral(clean, i)
+                    val raw = clean.substring(i + 1, (literalEnd - 1).coerceAtLeast(i + 1))
+                    if (containsCjk(raw) && raw !in ALLOWED_BILINGUAL_AUTONYMS) {
+                        hits.add(lineNumberAt(clean, i) to raw)
+                    }
+                    i = literalEnd
+                    continue
+                }
+                val wrapper = matchPrefixFrom(clean, i, LOCALIZED_OR_LOG_WRAPPERS, allowDotBefore = false)
+                if (wrapper != null) {
+                    var p = i + wrapper.length
+                    while (p < end && clean[p].isWhitespace()) p++
+                    if (p < end && clean[p] == '(') {
+                        var depth = 1
+                        p++
+                        while (p < end && depth > 0) {
+                            if (clean[p] == '"') {
+                                p = skipStringLiteral(clean, p)
+                                continue
+                            }
+                            when (clean[p]) {
+                                '(' -> depth++
+                                ')' -> depth--
+                            }
+                            p++
+                        }
+                        i = p
+                        continue
+                    }
+                }
+                i++
+            }
+            return hits
+        }
+
+        private fun scanUiSinksForRawCjk(relPath: String, clean: String): List<String> {
+            val out = mutableListOf<String>()
+            val n = clean.length
+            var i = 0
+            while (i < n) {
+                if (clean[i] == '"') {
+                    i = skipStringLiteral(clean, i)
+                    continue
+                }
+                val sink = matchPrefixFrom(clean, i, UI_RENDERING_SINKS, allowDotBefore = true)
+                if (sink != null) {
+                    if (sink == "Text" && i > 0 && clean[i - 1] == '.') {
+                        i += sink.length
+                        continue
+                    }
+                    var p = i + sink.length
+                    while (p < n && clean[p].isWhitespace()) p++
+                    if (p < n && clean[p] == '(') {
+                        val argStart = p + 1
+                        var depth = 1
+                        p++
+                        while (p < n && depth > 0) {
+                            if (clean[p] == '"') {
+                                p = skipStringLiteral(clean, p)
+                                continue
+                            }
+                            when (clean[p]) {
+                                '(' -> depth++
+                                ')' -> depth--
+                            }
+                            p++
+                        }
+                        val argEnd = (p - 1).coerceAtLeast(argStart)
+                        if (sink == "setText" && clean.substring(argStart, argEnd).contains("R.string.")) {
+                            out.add("$relPath:${lineNumberAt(clean, i)}: setText(R.string.*) bypasses AppStrings")
+                        }
+                        for ((ln, lit) in scanRegionForUnwrappedCjk(clean, argStart, argEnd)) {
+                            out.add("$relPath:$ln: $sink(...) raw CJK \"$lit\"")
+                        }
+                        i = p
+                        continue
+                    }
+                }
+                if (clean.regionMatches(i, "text", 0, 4, ignoreCase = false) &&
+                    (i == 0 || !isIdentifierChar(clean[i - 1])) &&
+                    (i + 4 >= n || !isIdentifierChar(clean[i + 4])) &&
+                    previousWord(clean, i) !in TEXT_DECLARATION_PREFIXES
+                ) {
+                    var p = i + 4
+                    while (p < n && (clean[p] == ' ' || clean[p] == '\t')) p++
+                    if (p < n && clean[p] == '=' && (p + 1 >= n || clean[p + 1] != '=')) {
+                        val rhsStart = p + 1
+                        p++
+                        var dp = 0
+                        var db = 0
+                        var dk = 0
+                        while (p < n) {
+                            val ch = clean[p]
+                            if (ch == '"') {
+                                p = skipStringLiteral(clean, p)
+                                continue
+                            }
+                            when (ch) {
+                                '(' -> dp++
+                                ')' -> if (dp == 0) break else dp--
+                                '{' -> db++
+                                '}' -> if (db == 0) break else db--
+                                '[' -> dk++
+                                ']' -> if (dk == 0) break else dk--
+                                ',', ';' -> if (dp == 0 && db == 0 && dk == 0) break
+                                '\n' -> if (dp == 0 && db == 0 && dk == 0) {
+                                    val soFar = clean.substring(rhsStart, p).trimEnd()
+                                    val continues = soFar.isEmpty() ||
+                                        soFar.endsWith("=") || soFar.endsWith("?") ||
+                                        soFar.endsWith(":") || soFar.endsWith("+") ||
+                                        soFar.endsWith("->") || soFar.endsWith("else") ||
+                                        soFar.endsWith("when") || soFar.endsWith("{")
+                                    if (!continues) break
+                                }
+                            }
+                            p++
+                        }
+                        for ((ln, lit) in scanRegionForUnwrappedCjk(clean, rhsStart, p)) {
+                            out.add("$relPath:$ln: text = ... raw CJK \"$lit\"")
+                        }
+                        i = p
+                        continue
+                    }
+                }
+                i++
+            }
+            return out
+        }
 
         private fun resolveRepoRoot(): File {
             var dir = File(System.getProperty("user.dir") ?: ".").canonicalFile

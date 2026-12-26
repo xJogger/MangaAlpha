@@ -29,7 +29,7 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = {23})
+@Config(sdk = {26})
 public class Ed25519VerifierTest {
 
     @Test

@@ -12,13 +12,14 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.compose.ui.graphics.toArgb
-import io.github.xjogger.fakekomga115.R
+import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.reader.data.BookLoadStatus
 import io.github.xjogger.fakekomga115.reader.data.PageTransfer
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
+import io.github.xjogger.fakekomga115.reader.data.localized
 import io.github.xjogger.fakekomga115.reader.data.pollLoadStatus
 import io.github.xjogger.fakekomga115.reader.ui.ReaderMihonDarkColors
 import io.github.xjogger.fakekomga115.reader.ui.ReaderMihonLightColors
@@ -60,7 +61,7 @@ internal class PageLoadingView(
     private var polling: Job? = null
     private var visible = false
     private val enableLowBandwidth = Button(context).apply {
-        setText(R.string.reader_try_low_bandwidth)
+        text = AppStrings.tr("页面较大，本次临时开启省流模式")
         isAllCaps = false
         textSize = 12f
         maxWidth = context.dp(216)
@@ -68,7 +69,7 @@ internal class PageLoadingView(
         setOnClickListener { page?.let { events.enableLowBandwidth(book.id, it.number) } }
     }
     private val ignoreLowBandwidth = Button(context, null, android.R.attr.borderlessButtonStyle).apply {
-        setText(R.string.reader_ignore_low_bandwidth)
+        text = AppStrings.tr("忽略")
         isAllCaps = false
         textSize = 12f
         visibility = GONE
@@ -143,7 +144,12 @@ internal class PageLoadingView(
                 fun display() {
                     current.transfer.value?.let { transfer = it }
                     val elapsed = SystemClock.elapsedRealtime() - started
-                    val progress = loadProgressDisplay("正在加载漫画页面…", server, elapsed, transfer)
+                    val progress = loadProgressDisplay(
+                        AppStrings.tr("正在加载漫画页面…"),
+                        server,
+                        elapsed,
+                        transfer,
+                    ).localized()
                     val bytesHint = maxOf(
                         current.sizeBytes, averagePageBytes, transfer?.bytesTotal ?: 0,
                         transfer?.bytesLoaded ?: 0, server?.bytesTotal ?: 0,
@@ -172,6 +178,10 @@ internal class PageLoadingView(
         enableLowBandwidth.containsTouch(parent, x, y) || ignoreLowBandwidth.containsTouch(parent, x, y)
 
     private fun showBandwidthPrompt(show: Boolean) {
+        if (show) {
+            enableLowBandwidth.text = AppStrings.tr("页面较大，本次临时开启省流模式")
+            ignoreLowBandwidth.text = AppStrings.tr("忽略")
+        }
         val visibility = if (show) VISIBLE else GONE
         enableLowBandwidth.visibility = visibility
         ignoreLowBandwidth.visibility = visibility

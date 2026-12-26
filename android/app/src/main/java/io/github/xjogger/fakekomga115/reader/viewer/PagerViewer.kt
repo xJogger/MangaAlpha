@@ -34,6 +34,7 @@ import androidx.viewpager2.widget.ViewPager2
 import com.davemorrissey.labs.subscaleview.ImageRotation
 import com.davemorrissey.labs.subscaleview.ImageSource
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
+import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.reader.data.OpenedPageStream
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.PageSize
@@ -801,7 +802,7 @@ internal class PagerViewer(
         private val error = TextView(context).apply {
             gravity = Gravity.CENTER
             setPadding(context.dp(16), context.dp(16), context.dp(16), context.dp(16))
-            text = "无法加载此页，点击重试"
+            text = AppStrings.tr("无法加载此页，点击重试")
             setTextColor(Color.WHITE)
             setBackgroundColor(0xDD202020.toInt())
             setOnClickListener {
@@ -1110,6 +1111,7 @@ internal class PagerViewer(
             failedPage = page
             loading.observe(null)
             loading.visibility = View.GONE
+            error.text = AppStrings.tr("无法加载此页，点击重试")
             error.visibility = View.VISIBLE
             publishPosition()
         }

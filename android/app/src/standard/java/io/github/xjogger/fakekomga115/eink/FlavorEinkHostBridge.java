@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.xjogger.fakekomga115.MainActivity;
 import io.github.xjogger.fakekomga115.SettingsActivity;
+import io.github.xjogger.fakekomga115.i18n.AppStrings;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.EmbeddedServerBinding;
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore;
@@ -49,8 +50,8 @@ public final class FlavorEinkHostBridge {
                     public void onStateChanged(Instance instance, String message) {
                         if (closed.get()) return;
                         final String safeMsg = (message != null && !message.isEmpty())
-                                ? message
-                                : "正在启动本机内嵌书库…";
+                                ? AppStrings.tr(message)
+                                : AppStrings.tr("正在启动本机内嵌书库…");
                         if (instance != null) {
                             String originUrl = null;
                             String token = null;
@@ -88,7 +89,8 @@ public final class FlavorEinkHostBridge {
                     public void onDisconnected() {
                         activity.runOnUiThread(() -> {
                             if (!closed.get()) {
-                                onUpdate.onUpdate(new EinkLocalServerSnapshot(false, null, "本机书库已停止"));
+                                onUpdate.onUpdate(new EinkLocalServerSnapshot(
+                                        false, null, AppStrings.tr("本机书库已停止")));
                             }
                         });
                     }
@@ -98,7 +100,7 @@ public final class FlavorEinkHostBridge {
                         activity.runOnUiThread(() -> {
                             if (!closed.get()) {
                                 onUpdate.onUpdate(new EinkLocalServerSnapshot(
-                                        false, null, "本机书库启动失败，请打开手机端设置检查服务状态"));
+                                        false, null, AppStrings.tr("本机书库启动失败，请打开手机端设置检查服务状态")));
                             }
                         });
                     }

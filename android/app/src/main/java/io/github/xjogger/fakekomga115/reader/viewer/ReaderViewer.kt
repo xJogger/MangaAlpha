@@ -20,6 +20,7 @@ import android.widget.TextView
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.children
 import androidx.recyclerview.widget.RecyclerView
+import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
@@ -452,19 +453,19 @@ internal class ReaderTransitionView(context: Context, private val events: Viewer
         this.forward = forward
         val info = events.transitionInfo(forward)
         val show = alwaysShow || info.adjacentTitle == null
-        currentHeading.text = "已完成："
+        currentHeading.text = AppStrings.tr("已完成：")
         currentTitle.text = info.currentTitle
         adjacentHeading.text = when {
-            info.adjacentTitle == null -> if (info.forward) "ℹ 已是最后一卷" else "ℹ 已是第一卷"
-            info.forward -> "下一卷："
-            else -> "上一卷："
+            info.adjacentTitle == null -> if (info.forward) AppStrings.tr("ℹ 已是最后一卷") else AppStrings.tr("ℹ 已是第一卷")
+            info.forward -> AppStrings.tr("下一卷：")
+            else -> AppStrings.tr("上一卷：")
         }
         adjacentTitle.text = info.adjacentTitle
         currentHeading.visibility = if (show) VISIBLE else INVISIBLE
         currentTitle.visibility = if (show) VISIBLE else INVISIBLE
         adjacentHeading.visibility = if (show) VISIBLE else INVISIBLE
         adjacentTitle.visibility = if (info.adjacentTitle == null) GONE else currentTitle.visibility
-        action.text = if (forward) "阅读下一卷" else "阅读上一卷"
+        action.text = if (forward) AppStrings.tr("阅读下一卷") else AppStrings.tr("阅读上一卷")
         action.visibility = if (show && info.adjacentTitle != null) VISIBLE else GONE
     }
 

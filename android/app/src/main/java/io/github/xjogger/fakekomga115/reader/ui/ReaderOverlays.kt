@@ -81,10 +81,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
 import io.github.xjogger.fakekomga115.i18n.ctr
 import io.github.xjogger.fakekomga115.i18n.ctrf
 import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedCode
 import io.github.xjogger.fakekomga115.reader.data.LoadProgressDisplay
+import io.github.xjogger.fakekomga115.reader.data.localized
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
 import io.github.xjogger.fakekomga115.reader.model.TapAction
@@ -335,21 +337,22 @@ internal fun ReaderStatusOverlay(
                 if (status.loading) CircularProgressIndicator()
                 Text(ctr(status.message), textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
             } else {
-                progress.provider?.let { provider ->
+                val localized = progress.localized(LocalAppLanguage.current)
+                localized.provider?.let { provider ->
                     Surface(
                         shape = RoundedCornerShape(50),
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                     ) {
-                        Text(ctr(provider), Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+                        Text(provider, Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
                     }
                 }
-                Text(ctr(progress.message), textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
+                Text(localized.message, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
                 val track = Modifier.widthIn(max = 260.dp).fillMaxWidth()
-                if (progress.fraction != null) LinearProgressIndicator(progress = { progress.fraction }, modifier = track)
+                if (localized.fraction != null) LinearProgressIndicator(progress = { localized.fraction }, modifier = track)
                 else LinearProgressIndicator(modifier = track)
-                progress.bytes?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
-                Text(localizeLoadContext(progress.context), style = MaterialTheme.typography.labelMedium)
+                localized.bytes?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
+                Text(localized.context, style = MaterialTheme.typography.labelMedium)
             }
             if (onEnableLowBandwidth != null) {
                 FilledTonalButton(onClick = onEnableLowBandwidth) {
@@ -572,27 +575,6 @@ internal fun ReaderUnlockDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(ctr("取消")) } },
     )
-}
-
-@Composable
-private fun localizeLoadContext(raw: String): String {
-    if (raw.startsWith("已发现 ") && raw.endsWith(" 秒")) {
-        val midIdx = raw.indexOf(" 页 · ")
-        if (midIdx > 4) {
-            val pages = raw.substring(4, midIdx).toIntOrNull()
-            val secs = raw.substring(midIdx + 5, raw.length - 2).toLongOrNull()
-            if (pages != null && secs != null) {
-                return ctrf("已发现 %1\$d 页 · %2\$d 秒", pages, secs)
-            }
-        }
-    }
-    if (raw.endsWith(" 秒")) {
-        val secs = raw.substring(0, raw.length - 2).toLongOrNull()
-        if (secs != null) {
-            return ctrf("%d 秒", secs)
-        }
-    }
-    return ctr(raw)
 }
 
 @Composable

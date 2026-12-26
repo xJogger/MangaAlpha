@@ -66,7 +66,7 @@ public class StandardWebViewLanguageSyncTest {
         AutoUpdateChecker.resetForTest(app);
         AutoUpdateChecker.setConnectedOverrideForTest(false);
         WebViewCompat.resetCacheForTesting();
-        ShadowLanguageSyncWebView.reset();
+        ShadowLanguageSyncWebView.resetState();
         PackageInfo info = new PackageInfo();
         info.packageName = "com.google.android.webview";
         info.versionName = "120.0.6099.144";
@@ -82,7 +82,7 @@ public class StandardWebViewLanguageSyncTest {
         clearState();
         AutoUpdateChecker.resetForTest(app);
         WebViewCompat.resetCacheForTesting();
-        ShadowLanguageSyncWebView.reset();
+        ShadowLanguageSyncWebView.resetState();
         WebViewCompatUiTest.ShadowConfigurableWebSettings.defaultUserAgent = "";
     }
 
@@ -309,7 +309,7 @@ public class StandardWebViewLanguageSyncTest {
         static final List<String> evaluatedScripts = new ArrayList<>();
         static final Map<String, Object> jsInterfaces = new LinkedHashMap<>();
 
-        static void reset() {
+        static void resetState() {
             currentPackage = new PackageInfo();
             initialUserAgent = "";
             forcedUrl = null;

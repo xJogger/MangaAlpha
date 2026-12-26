@@ -10,7 +10,7 @@
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderOverlays.kt": {
       "file_count": 1,
       "kind": "file",
-      "prod_sha256": "4ed2d004656610092eb1a04faaf1e253e48b405e4034db6e7c7c11307ec3a5ec",
+      "prod_sha256": "86ea0dbf8f97663c0c6645b55bc493c8137475b5408e7f159f5afff7dbe1ddb6",
       "reason": "Declarative reader overlay and EPUB card UI using theme colorScheme tokens, zero cross-layer state coupling"
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderSettingsSheet.kt": {

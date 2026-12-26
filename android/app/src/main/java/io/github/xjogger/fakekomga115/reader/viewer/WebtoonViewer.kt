@@ -24,6 +24,7 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
@@ -697,7 +698,7 @@ internal class WebtoonViewer(
         private val loading = PageLoadingView(context, scope, store, book, pages.size, events)
         private val error = TextView(context).apply {
             gravity = Gravity.CENTER
-            text = "无法加载此页，点击重试"
+            text = AppStrings.tr("无法加载此页，点击重试")
             setTextColor(Color.WHITE)
             setBackgroundColor(0xDD202020.toInt())
             setPadding(context.dp(16), context.dp(16), context.dp(16), context.dp(16))
@@ -939,7 +940,12 @@ internal class WebtoonViewer(
         fun showRegion(visible: Rect?) {
             image.showRegion(visible)
             loading.visibility = if (visible != null && failure == null && !ready) View.VISIBLE else View.INVISIBLE
-            error.visibility = if (visible != null && failure != null) View.VISIBLE else View.INVISIBLE
+            if (visible != null && failure != null) {
+                error.text = AppStrings.tr("无法加载此页，点击重试")
+                error.visibility = View.VISIBLE
+            } else {
+                error.visibility = View.INVISIBLE
+            }
             if (visible != null) {
                 val overlay = if (failure == null) loading else error
                 overlay.translationX = viewportOverlayOffset(visible.left, visible.right, overlay.width, frame.width)

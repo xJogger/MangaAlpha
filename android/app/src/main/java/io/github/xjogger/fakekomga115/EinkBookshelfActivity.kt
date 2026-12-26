@@ -277,8 +277,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
             }
         }
         if (stage != EinkAppStage.Shelf) {
+            val rawStatus = snap.statusMessage.trim()
             stage = EinkAppStage.Checking(
-                message = snap.statusMessage.ifBlank { AppStrings.tr("正在启动本机内嵌书库…") },
+                message = if (rawStatus.isNotEmpty()) AppStrings.tr(rawStatus) else AppStrings.tr("正在启动本机内嵌书库…"),
                 allowSwitchServer = false,
             )
         }
