@@ -26,11 +26,12 @@ const (
 	ftsCompanionFilename = "bangumi-archive.fts.db"
 	ftsSchemaVersion     = "4"
 
-	RecallTierExact    = 1 // Tier 2A: bgm_terms + bgm_extra_terms exact
-	RecallTierPrefix   = 2 // Tier 2B: B-Tree prefix
-	RecallTierFTS      = 3 // Tier 2C: bgm_fts FTS5 character BM25
-	RecallTierAuthor   = 4 // Tier 2D: bgm_author_works author-anchored fallback
-	RecallTierPhonetic = 5 // Tier 2E: bgm_phonetic_fts coarse phonetic skeleton recall (>=4 syllables, 3A)
+	RecallTierExact     = 1 // Tier 2A: bgm_terms + bgm_extra_terms exact
+	RecallTierPrefix    = 2 // Tier 2B: B-Tree prefix
+	RecallTierFTS       = 3 // Tier 2C: bgm_fts FTS5 character BM25
+	RecallTierAuthor    = 4 // Tier 2D: bgm_author_works author-anchored fallback
+	RecallTierPhonetic  = 5 // Tier 2E: bgm_phonetic_fts coarse phonetic skeleton recall (>=4 syllables, 3A)
+	RecallTierBiEncoder = 6 // Tier 2F: dynamic in-memory 64-bit POPCNT + 64d int8 bi-encoder recall
 )
 
 // SearchHit pairs a retrieved SubjectCandidate with the best (lowest) recall tier
@@ -49,7 +50,11 @@ func archiveFTSSignature(st ArchiveStatus) string {
 	if dict := DefaultCrossLingualDict(); dict != nil {
 		dictCRC = dict.CRC32()
 	}
-	return fmt.Sprintf("%s|t%s|d%08x", base, currentTermsSchemaVersion, dictCRC)
+	sig := fmt.Sprintf("%s|t%s|d%08x", base, currentTermsSchemaVersion, dictCRC)
+	if pd := loadCJKPhoneticTable(); pd != nil && pd.version >= phonVersionV3 {
+		sig = fmt.Sprintf("%s|p%08x", sig, pd.crc32)
+	}
+	return sig
 }
 
 func (a *ArchiveIndex) closeDetachedFTS(db *sql.DB) {
@@ -1156,14 +1161,26 @@ func queryCompanionPhonetic(ctx context.Context, ftsDB *sql.DB, parsed ParsedQue
 
 	for i := 0; i < maxTitles && len(out) < limit; i++ {
 		pBi := PhoneticBigramTokens(titles[i], false)
-		if len(pBi) < 3 {
-			continue // strictly >= 4 syllables
+		if len(pBi) >= 3 {
+			runVariant(pBi)
 		}
-		runVariant(pBi)
+		var cBi []string
 		if len(out) < 2 {
-			cBi := PhoneticBigramTokens(titles[i], true)
+			cBi = PhoneticBigramTokens(titles[i], true)
 			if len(cBi) >= 3 && !equalStringSlices(pBi, cBi) {
 				runVariant(cBi)
+			}
+		}
+		if len(out) < 2 && hasCJKPhoneticV3() && hasHanRune(titles[i]) {
+			jpKun := PhoneticBigramTokensJP(titles[i], true)
+			if len(jpKun) >= 3 && !equalStringSlices(jpKun, pBi) && !equalStringSlices(jpKun, cBi) {
+				runVariant(jpKun)
+			}
+			if len(out) < 2 {
+				jpOn := PhoneticBigramTokensJP(titles[i], false)
+				if len(jpOn) >= 3 && !equalStringSlices(jpOn, pBi) && !equalStringSlices(jpOn, cBi) && !equalStringSlices(jpOn, jpKun) {
+					runVariant(jpOn)
+				}
 			}
 		}
 	}

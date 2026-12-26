@@ -71,6 +71,12 @@ type microV2CrossEncoder struct {
 	fuseL3B []float32 // [3]
 }
 
+type cePhonStream struct {
+	emb    []float32
+	mean   []float32
+	seqLen int
+}
+
 // CrossEncoderQueryCache holds the pre-encoded Stream 1 & Stream 2 representations
 // of a query title so evaluating Top-16 candidates computes the query encoder ONCE.
 type CrossEncoderQueryCache struct {
@@ -88,6 +94,7 @@ type CrossEncoderQueryCache struct {
 	qPhonLenMand  int
 	qPhonLenCant  int
 	hasCantDiffer bool
+	phonExtra     []cePhonStream // additional distinct reading streams (JP-On / JP-Kun under PHON v3)
 }
 
 // CrossEncoderScore holds the orthogonal outputs of MASM-CE v2 on one (Query, Candidate) pair.
@@ -124,7 +131,7 @@ func softplus64(v float64) float64 {
 	return math.Log1p(math.Exp(v))
 }
 
-// Version returns the loaded MASM binary version (1 or 2).
+// Version returns the loaded MASM binary version (1, 2, or 3).
 func (e *MicroEngine) Version() int {
 	if e == nil {
 		return 0
@@ -132,24 +139,44 @@ func (e *MicroEngine) Version() int {
 	return e.version
 }
 
-// HasCrossEncoder reports whether the loaded engine includes MASM-CE v2.
+// HasCrossEncoder reports whether the loaded engine includes MASM-CE (v2/v3).
 func (e *MicroEngine) HasCrossEncoder() bool {
-	return e != nil && e.version == masmVersionV2 && e.v2CE != nil
+	return e != nil && e.version >= masmVersionV2 && e.v2CE != nil
 }
 
-// CETemperature returns the calibrated MASM-CE v2 fusion temperature (0 for v1).
+// CETemperature returns the calibrated MASM-CE fusion temperature (0 for v1).
 func (e *MicroEngine) CETemperature() float32 {
-	if e == nil || e.version != masmVersionV2 {
+	if e == nil || e.version < masmVersionV2 {
 		return 0
 	}
 	return e.ceTemp
 }
 
-func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
+func loadMicroEngineV2(data []byte, actualCRC uint32) (*MicroEngine, error) {
 	if len(data) < masmV2HeaderSize+4 {
 		return nil, fmt.Errorf("masm v2: payload too short (%d bytes)", len(data))
 	}
-	payloadLen := len(data) - 4
+	eng, off, err := loadMicroEngineV2Core(data, masmVersionV2, masmV2HeaderSize, 0, false, actualCRC)
+	if err != nil {
+		return nil, err
+	}
+	if off != len(data)-4 {
+		return nil, errors.New("masm v2: internal parser offset mismatch")
+	}
+	return eng, nil
+}
+
+func loadMicroEngineV2Core(
+	data []byte,
+	version int,
+	headerSize int,
+	extraTailBytes int64,
+	rejectMinus128 bool,
+	actualCRC uint32,
+) (*MicroEngine, int, error) {
+	if len(data) < headerSize+4 {
+		return nil, 0, fmt.Errorf("masm v%d: payload too short (%d bytes)", version, len(data))
+	}
 	readU32At := func(off int) uint32 {
 		return binary.LittleEndian.Uint32(data[off : off+4])
 	}
@@ -177,47 +204,47 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 	flags := readU32At(92)
 
 	if channels == 0 || channels > masmMaxChannels {
-		return nil, fmt.Errorf("masm v2: invalid channels %d", channels)
+		return nil, 0, fmt.Errorf("masm v%d: invalid channels %d", version, channels)
 	}
 	if numBlocks == 0 || numBlocks > masmMaxBlocks {
-		return nil, fmt.Errorf("masm v2: invalid num_blocks %d", numBlocks)
+		return nil, 0, fmt.Errorf("masm v%d: invalid num_blocks %d", version, numBlocks)
 	}
 	if kernelSize == 0 || kernelSize > masmMaxKernelSize || kernelSize%2 == 0 {
-		return nil, fmt.Errorf("masm v2: invalid kernel_size %d", kernelSize)
+		return nil, 0, fmt.Errorf("masm v%d: invalid kernel_size %d", version, kernelSize)
 	}
 	if windowMax == 0 || windowMax > masmMaxWindow || windowHead == 0 || windowTail == 0 || windowHead+windowTail > windowMax {
-		return nil, fmt.Errorf("masm v2: invalid window max=%d head=%d tail=%d", windowMax, windowHead, windowTail)
+		return nil, 0, fmt.Errorf("masm v%d: invalid window max=%d head=%d tail=%d", version, windowMax, windowHead, windowTail)
 	}
 	if vocabSize == 0 || vocabSize > masmMaxVocabSize {
-		return nil, fmt.Errorf("masm v2: invalid vocab_size %d", vocabSize)
+		return nil, 0, fmt.Errorf("masm v%d: invalid vocab_size %d", version, vocabSize)
 	}
 	if uniBuckets == 0 || uniBuckets > masmMaxHashBuckets || (uniBuckets&(uniBuckets-1)) != 0 {
-		return nil, fmt.Errorf("masm v2: invalid uni_buckets %d", uniBuckets)
+		return nil, 0, fmt.Errorf("masm v%d: invalid uni_buckets %d", version, uniBuckets)
 	}
 	if biBuckets == 0 || biBuckets > masmMaxBiBuckets || (biBuckets&(biBuckets-1)) != 0 {
-		return nil, fmt.Errorf("masm v2: invalid bi_buckets %d", biBuckets)
+		return nil, 0, fmt.Errorf("masm v%d: invalid bi_buckets %d", version, biBuckets)
 	}
 	if dChar == 0 || dChar > masmMaxEmbDim || dBi == 0 || dBi > masmMaxEmbDim {
-		return nil, fmt.Errorf("masm v2: invalid dims d_char=%d d_bi=%d", dChar, dBi)
+		return nil, 0, fmt.Errorf("masm v%d: invalid dims d_char=%d d_bi=%d", version, dChar, dBi)
 	}
 	if dStruct != masmDStruct || numTags != MicroNumTags || structDim != masmV2StructDim {
-		return nil, fmt.Errorf("masm v2: unsupported d_struct=%d num_tags=%d struct_dim=%d", dStruct, numTags, structDim)
+		return nil, 0, fmt.Errorf("masm v%d: unsupported d_struct=%d num_tags=%d struct_dim=%d", version, dStruct, numTags, structDim)
 	}
 	if math.IsNaN(float64(headBTemp)) || math.IsInf(float64(headBTemp), 0) || headBTemp <= 0 {
-		return nil, fmt.Errorf("masm v2: invalid head_b_temp %v", headBTemp)
+		return nil, 0, fmt.Errorf("masm v%d: invalid head_b_temp %v", version, headBTemp)
 	}
 	hasGlobalCtx := (flags & masmV2FlagGlobalCtx) != 0
 	hasCE := (flags & masmV2FlagCrossEncoder) != 0
 	if hasCE {
 		if ceCharC == 0 || ceCharC > masmMaxChannels || cePhonC == 0 || cePhonC > masmMaxChannels || cePhonVocab != PhonVocabSize {
-			return nil, fmt.Errorf("masm v2: invalid CE dims charC=%d phonC=%d phonVocab=%d", ceCharC, cePhonC, cePhonVocab)
+			return nil, 0, fmt.Errorf("masm v%d: invalid CE dims charC=%d phonC=%d phonVocab=%d", version, ceCharC, cePhonC, cePhonVocab)
 		}
 		if math.IsNaN(float64(ceTemp)) || math.IsInf(float64(ceTemp), 0) || ceTemp <= 0 {
-			return nil, fmt.Errorf("masm v2: invalid ce_temp %v", ceTemp)
+			return nil, 0, fmt.Errorf("masm v%d: invalid ce_temp %v", version, ceTemp)
 		}
 		if math.IsNaN(float64(ceOODBias)) || math.IsInf(float64(ceOODBias), 0) ||
 			math.IsNaN(float64(ceTailScale)) || math.IsInf(float64(ceTailScale), 0) || ceTailScale < 0 {
-			return nil, fmt.Errorf("masm v2: invalid ce_ood_bias=%v ce_tail_scale=%v", ceOODBias, ceTailScale)
+			return nil, 0, fmt.Errorf("masm v%d: invalid ce_ood_bias=%v ce_tail_scale=%v", version, ceOODBias, ceTailScale)
 		}
 	}
 
@@ -234,7 +261,7 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 	t64 := int64(numTags)
 	sd64 := int64(structDim)
 
-	expected := int64(masmV2HeaderSize) +
+	expected := int64(headerSize) +
 		b64*4 + // dilations
 		v64*4 + // vocab
 		v64*dc64 + v64*2 + // eCharQ + eCharS(f16)
@@ -247,6 +274,7 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 		masmHeadBH1*sd64*4 + masmHeadBH1*4 + // hbL1
 		masmHeadBH2*masmHeadBH1*4 + masmHeadBH2*4 + // hbL2
 		2*masmHeadBH2*4 + 2*4 + // hbL3 (2 outputs: structLogit, compatRaw)
+		extraTailBytes +
 		4 // CRC32
 	if hasGlobalCtx {
 		expected += c64*(2*c64) + c64*4 + c64*4
@@ -266,10 +294,10 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 			3*masmV2CEFuseH2*4 + 3*4
 	}
 	if int64(len(data)) != expected {
-		return nil, fmt.Errorf("masm v2: size mismatch got=%d want=%d", len(data), expected)
+		return nil, 0, fmt.Errorf("masm v%d: size mismatch got=%d want=%d", version, len(data), expected)
 	}
 
-	off := masmV2HeaderSize
+	off := headerSize
 	var tensorErr error
 	readU32Slice := func(n int) []uint32 {
 		out := make([]uint32, n)
@@ -279,7 +307,7 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 		}
 		return out
 	}
-	readI8Slice := func(n int) []int8 {
+	readI8Slice := func(name string, n int) []int8 {
 		if tensorErr != nil {
 			return nil
 		}
@@ -287,6 +315,10 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 		for i := 0; i < n; i++ {
 			v := int8(data[off])
 			if v == -128 {
+				if rejectMinus128 {
+					tensorErr = fmt.Errorf("masm v%d: forbidden int8(-128) weight in %s[%d]", version, name, i)
+					return nil
+				}
 				v = -127
 			}
 			out[i] = v
@@ -294,7 +326,7 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 		}
 		return out
 	}
-	readI8PaddedMatrix := func(rows, cols int) ([]int8, int) {
+	readI8PaddedMatrix := func(name string, rows, cols int) ([]int8, int) {
 		if tensorErr != nil {
 			return nil, 0
 		}
@@ -305,6 +337,10 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 			for c := 0; c < cols; c++ {
 				v := int8(data[off])
 				if v == -128 {
+					if rejectMinus128 {
+						tensorErr = fmt.Errorf("masm v%d: forbidden int8(-128) weight in %s[%d,%d]", version, name, r, c)
+						return nil, 0
+					}
 					v = -127
 				}
 				dst[c] = v
@@ -321,11 +357,11 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 		for i := 0; i < n; i++ {
 			v := float16ToFloat32(binary.LittleEndian.Uint16(data[off : off+2]))
 			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-				tensorErr = fmt.Errorf("masm v2: non-finite f16 value in %s[%d]", name, i)
+				tensorErr = fmt.Errorf("masm v%d: non-finite f16 value in %s[%d]", version, name, i)
 				return nil
 			}
 			if nonNegative && v < 0 {
-				tensorErr = fmt.Errorf("masm v2: negative scale in %s[%d]: %v", name, i, v)
+				tensorErr = fmt.Errorf("masm v%d: negative scale in %s[%d]: %v", version, name, i, v)
 				return nil
 			}
 			out[i] = v
@@ -341,11 +377,11 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 		for i := 0; i < n; i++ {
 			v := math.Float32frombits(binary.LittleEndian.Uint32(data[off : off+4]))
 			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-				tensorErr = fmt.Errorf("masm v2: non-finite f32 value in %s[%d]", name, i)
+				tensorErr = fmt.Errorf("masm v%d: non-finite f32 value in %s[%d]", version, name, i)
 				return nil
 			}
 			if nonNegative && v < 0 {
-				tensorErr = fmt.Errorf("masm v2: negative scale in %s[%d]: %v", name, i, v)
+				tensorErr = fmt.Errorf("masm v%d: negative scale in %s[%d]: %v", version, name, i, v)
 				return nil
 			}
 			out[i] = v
@@ -358,7 +394,7 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 	dilations := make([]int, int(numBlocks))
 	for i, d := range rawDilations {
 		if d == 0 || d > masmMaxDilation {
-			return nil, fmt.Errorf("masm v2: invalid dilation[%d]=%d", i, d)
+			return nil, 0, fmt.Errorf("masm v%d: invalid dilation[%d]=%d", version, i, d)
 		}
 		dilations[i] = int(d)
 	}
@@ -377,7 +413,8 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 	nt := int(numTags)
 
 	eng := &MicroEngine{
-		version:     masmVersionV2,
+		version:     version,
+		crc32:       actualCRC,
 		channels:    c,
 		numBlocks:   nb,
 		kernelSize:  ks,
@@ -401,14 +438,14 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 		vocabMap:    vocabMap,
 	}
 
-	eng.v2ECharQ = readI8Slice(int(vocabSize) * int(dChar))
+	eng.v2ECharQ = readI8Slice("v2ECharQ", int(vocabSize)*int(dChar))
 	eng.v2ECharS = readF16AsF32("v2ECharS", int(vocabSize), true)
-	eng.v2EUniQ = readI8Slice(int(uniBuckets) * int(dChar))
+	eng.v2EUniQ = readI8Slice("v2EUniQ", int(uniBuckets)*int(dChar))
 	eng.v2EUniS = readF16AsF32("v2EUniS", int(uniBuckets), true)
-	eng.v2EBiQ = readI8Slice(int(biBuckets) * int(dBi))
+	eng.v2EBiQ = readI8Slice("v2EBiQ", int(biBuckets)*int(dBi))
 	eng.v2EBiS = readF16AsF32("v2EBiS", int(biBuckets), true)
 
-	eng.v2StemWQ, eng.v2StemStride = readI8PaddedMatrix(c, dIn)
+	eng.v2StemWQ, eng.v2StemStride = readI8PaddedMatrix("v2StemWQ", c, dIn)
 	eng.v2StemWS = readF32Slice("v2StemWS", c, true)
 	eng.stemB = readF32Slice("stemB", c, false)
 
@@ -417,7 +454,7 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 	for i := 0; i < nb; i++ {
 		dwW := readF16AsF32("v2Block.dwW", c*ks, false)
 		if tensorErr != nil {
-			return nil, tensorErr
+			return nil, 0, tensorErr
 		}
 		dwWT := make([]float32, ks*c)
 		for ch := 0; ch < c; ch++ {
@@ -426,7 +463,7 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 			}
 		}
 		dwB := readF32Slice("v2Block.dwB", c, false)
-		pwWQ, _ := readI8PaddedMatrix(2*c, c)
+		pwWQ, _ := readI8PaddedMatrix("v2Block.pwWQ", 2*c, c)
 		pwWS := readF32Slice("v2Block.pwWS", 2*c, true)
 		pwB := readF32Slice("v2Block.pwB", 2*c, false)
 		eng.v2Blocks[i] = microV2TCNBlock{
@@ -439,7 +476,7 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 	}
 	if hasGlobalCtx {
 		eng.v2HasGlobalCtx = true
-		eng.v2GCtxWQ, eng.v2GCtxStride = readI8PaddedMatrix(c, 2*c)
+		eng.v2GCtxWQ, eng.v2GCtxStride = readI8PaddedMatrix("v2GCtxWQ", c, 2*c)
 		eng.v2GCtxWS = readF32Slice("v2GCtxWS", c, true)
 		eng.v2GCtxB = readF32Slice("v2GCtxB", c, false)
 	}
@@ -466,18 +503,18 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 			phonC:     c2,
 			phonVocab: pv,
 		}
-		ce.s1L1WQ, ce.s1L1Stride = readI8PaddedMatrix(c1, 3*int(dChar))
+		ce.s1L1WQ, ce.s1L1Stride = readI8PaddedMatrix("ce.s1L1WQ", c1, 3*int(dChar))
 		ce.s1L1WS = readF32Slice("ce.s1L1WS", c1, true)
 		ce.s1L1B = readF32Slice("ce.s1L1B", c1, false)
-		ce.s1L2WQ, ce.s1L2Stride = readI8PaddedMatrix(c1, 3*c1)
+		ce.s1L2WQ, ce.s1L2Stride = readI8PaddedMatrix("ce.s1L2WQ", c1, 3*c1)
 		ce.s1L2WS = readF32Slice("ce.s1L2WS", c1, true)
 		ce.s1L2B = readF32Slice("ce.s1L2B", c1, false)
 
 		ce.phonEmb = readF16AsF32("ce.phonEmb", pv*masmV2CEPhonEmbDim, false)
-		ce.s2L1WQ, ce.s2L1Stride = readI8PaddedMatrix(c2, 3*masmV2CEPhonEmbDim)
+		ce.s2L1WQ, ce.s2L1Stride = readI8PaddedMatrix("ce.s2L1WQ", c2, 3*masmV2CEPhonEmbDim)
 		ce.s2L1WS = readF32Slice("ce.s2L1WS", c2, true)
 		ce.s2L1B = readF32Slice("ce.s2L1B", c2, false)
-		ce.s2L2WQ, ce.s2L2Stride = readI8PaddedMatrix(c2, 3*c2)
+		ce.s2L2WQ, ce.s2L2Stride = readI8PaddedMatrix("ce.s2L2WQ", c2, 3*c2)
 		ce.s2L2WS = readF32Slice("ce.s2L2WS", c2, true)
 		ce.s2L2B = readF32Slice("ce.s2L2B", c2, false)
 
@@ -491,12 +528,9 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 	}
 
 	if tensorErr != nil {
-		return nil, tensorErr
+		return nil, 0, tensorErr
 	}
-	if off != payloadLen {
-		return nil, errors.New("masm v2: internal parser offset mismatch")
-	}
-	return eng, nil
+	return eng, off, nil
 }
 
 func (e *MicroEngine) lookupV2CharEmb(ch rune, dst []float32) {
@@ -537,7 +571,11 @@ func (e *MicroEngine) inferHeadAV2Window(win []rune) ([]float32, []int) {
 	sc.bufA = ensureFloat32Slice(sc.bufA, L*c)
 	sc.bufB = ensureFloat32Slice(sc.bufB, L*c)
 	sc.bufH = ensureFloat32Slice(sc.bufH, L*c)
-	sc.qRow = ensureInt8Slice(sc.qRow, max(e.v2StemStride, max(e.v2CStride, e.v2GCtxStride)))
+	qMax := max(e.v2StemStride, max(e.v2CStride, e.v2GCtxStride))
+	if e.v3GateScan != nil && e.v3GateScan.mergeStride > qMax {
+		qMax = e.v3GateScan.mergeStride
+	}
+	sc.qRow = ensureInt8Slice(sc.qRow, qMax)
 	sc.pwOut = ensureFloat32Slice(sc.pwOut, 2*c)
 
 	// 1. Dequantize sparse char (exact 16K + 2K fallback) + 64K bigram + 16-dim struct features
@@ -630,6 +668,11 @@ func (e *MicroEngine) inferHeadAV2Window(win []rune) ([]float32, []int) {
 		xCur, xNext = xNext, xCur
 	}
 
+	// 3b. Optional v3 bidirectional diagonal Micro-GateScan between GLU-TCN and CRF emissions.
+	if e.v3GateScan != nil {
+		e.applyGateScanV3(xCur, L, sc)
+	}
+
 	// 4. Optional Global Mean+Max Pool Residual (1 matvec per filename!)
 	if e.v2HasGlobalCtx {
 		sc.gPool = ensureFloat32Slice(sc.gPool, 2*c)
@@ -687,7 +730,7 @@ func (e *MicroEngine) ScoreHeadBV2(features [masmV2StructDim]float32) (structLog
 	if e == nil {
 		return 0, 0.5, 1.0
 	}
-	if e.version != masmVersionV2 {
+	if e.version < masmVersionV2 {
 		var f32 [32]float32
 		copy(f32[:], features[:32])
 		l, p := e.ScoreHeadB(f32)
@@ -884,10 +927,41 @@ func (e *MicroEngine) PrepareCrossEncoderQuery(queryTitle string) *CrossEncoderQ
 		cache.qPhonLenCant = pLenC
 		cache.hasCantDiffer = true
 	}
+	if hasCJKPhoneticV3() && hasHanRune(queryTitle) {
+		seen := [][]uint8{mandToks}
+		if cache.hasCantDiffer {
+			seen = append(seen, cantToks)
+		}
+		for _, preferKun := range []bool{false, true} {
+			jpToks := EncodePhoneticTokensJP(queryTitle, masmV2CEMaxPhonLen, preferKun)
+			if len(jpToks) == 0 {
+				continue
+			}
+			dup := false
+			for _, prev := range seen {
+				if equalUint8Slices(prev, jpToks) {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			seen = append(seen, jpToks)
+			pEmb, pMean, pLen := e.encodeCEPhonSeq(jpToks)
+			if pLen > 0 {
+				cache.phonExtra = append(cache.phonExtra, cePhonStream{
+					emb:    pEmb,
+					mean:   pMean,
+					seqLen: pLen,
+				})
+			}
+		}
+	}
 	return cache
 }
 
-// ScoreCrossEncoderV2 runs the Slow Path three-stream MASM-CE v2 on one candidate title
+// ScoreCrossEncoderV2 runs the Slow Path three-stream MASM-CE v2/v3 on one candidate title
 // paired with a pre-encoded query cache and fuses with Stream 3 via FuseOrthogonalLogits.
 func (e *MicroEngine) ScoreCrossEncoderV2(
 	qCache *CrossEncoderQueryCache,
@@ -916,22 +990,80 @@ func (e *MicroEngine) ScoreCrossEncoderV2(
 	}
 	_ = cEmb
 
-	// Stream 2: Cross-lingual phonetic alignment stats (8 stats, max over Mandarin/Cantonese)
+	// Stream 2: Cross-lingual phonetic alignment stats (8 stats, max over Mandarin/Cantonese/JP-On/JP-Kun)
+	var qStreams [4]cePhonStream
+	nq := 0
+	if qCache.qPhonLenMand > 0 {
+		qStreams[nq] = cePhonStream{emb: qCache.phonEmbMand, mean: qCache.phonMeanMand, seqLen: qCache.qPhonLenMand}
+		nq++
+	}
+	if qCache.hasCantDiffer && qCache.qPhonLenCant > 0 && nq < len(qStreams) {
+		qStreams[nq] = cePhonStream{emb: qCache.phonEmbCant, mean: qCache.phonMeanCant, seqLen: qCache.qPhonLenCant}
+		nq++
+	}
+	for _, ex := range qCache.phonExtra {
+		if ex.seqLen > 0 && nq < len(qStreams) {
+			qStreams[nq] = ex
+			nq++
+		}
+	}
+
 	cPhonToks := EncodePhoneticTokens(candTitle, masmV2CEMaxPhonLen, false)
 	cPEmb, cPMean, cPLen := e.encodeCEPhonSeq(cPhonToks)
-	if qCache.qPhonLenMand > 0 && cPLen > 0 {
-		var sMand [8]float32
-		computeStream2PhonStats(qCache.phonEmbMand, qCache.phonMeanMand, qCache.qPhonLenMand, cPEmb, cPMean, cPLen, ce.phonC, sMand[:])
-		if qCache.hasCantDiffer && qCache.qPhonLenCant > 0 {
-			var sCant [8]float32
-			computeStream2PhonStats(qCache.phonEmbCant, qCache.phonMeanCant, qCache.qPhonLenCant, cPEmb, cPMean, cPLen, ce.phonC, sCant[:])
-			if sCant[0]+sCant[1] > sMand[0]+sMand[1] {
-				copy(stats[16:24], sCant[:])
-			} else {
-				copy(stats[16:24], sMand[:])
+	var cStreams [3]cePhonStream
+	nc := 0
+	if cPLen > 0 {
+		cStreams[nc] = cePhonStream{emb: cPEmb, mean: cPMean, seqLen: cPLen}
+		nc++
+	}
+	if hasCJKPhoneticV3() && hasHanRune(candTitle) {
+		seenC := [][]uint8{cPhonToks}
+		for _, preferKun := range []bool{false, true} {
+			if nc >= len(cStreams) {
+				break
 			}
-		} else {
-			copy(stats[16:24], sMand[:])
+			jpToks := EncodePhoneticTokensJP(candTitle, masmV2CEMaxPhonLen, preferKun)
+			if len(jpToks) == 0 {
+				continue
+			}
+			dup := false
+			for _, prev := range seenC {
+				if equalUint8Slices(prev, jpToks) {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			seenC = append(seenC, jpToks)
+			emb, mean, seqLen := e.encodeCEPhonSeq(jpToks)
+			if seqLen > 0 {
+				cStreams[nc] = cePhonStream{emb: emb, mean: mean, seqLen: seqLen}
+				nc++
+			}
+		}
+	}
+
+	if nq > 0 && nc > 0 {
+		hasBest := false
+		var bestS [8]float32
+		for qi := 0; qi < nq; qi++ {
+			for ci := 0; ci < nc; ci++ {
+				var cur [8]float32
+				computeStream2PhonStats(
+					qStreams[qi].emb, qStreams[qi].mean, qStreams[qi].seqLen,
+					cStreams[ci].emb, cStreams[ci].mean, cStreams[ci].seqLen,
+					ce.phonC, cur[:],
+				)
+				if !hasBest || cur[0]+cur[1] > bestS[0]+bestS[1] {
+					bestS = cur
+					hasBest = true
+				}
+			}
+		}
+		if hasBest {
+			copy(stats[16:24], bestS[:])
 		}
 	}
 

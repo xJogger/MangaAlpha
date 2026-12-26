@@ -1038,6 +1038,7 @@ PRAGMA journal_mode = DELETE;
 		return errors.New("Bangumi archive index is closed")
 	}
 	a.archiveEpoch++
+	a.biEncGen++
 	oldDB := a.db
 	a.db = nil
 	a.primaryTitleOwners = nil
@@ -1045,7 +1046,9 @@ PRAGMA journal_mode = DELETE;
 	oldFTS := a.ftsDB
 	a.ftsDB = nil
 	a.ftsSig = ""
+	a.biEncSig = ""
 	a.mu.Unlock()
+	a.clearBiEncoder()
 	if oldFTS != nil {
 		_ = oldFTS.Close()
 	}

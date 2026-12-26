@@ -85,10 +85,12 @@ type microTCNBlock struct {
 }
 
 // MicroEngine is the pure-Go, read-only, concurrency-safe inference engine for
-// the MASM v1 dual-head ScrapeMicroEngine (Head A: FilenameMicroTCN + CRF,
-// Head B: calibrated 32->64->32->1 pairwise MLP).
+// the MASM v1/v2/v3 dual-head ScrapeMicroEngine (Head A: FilenameMicroTCN + CRF,
+// optional v3 Micro-GateScan, Head B: calibrated pairwise MLP, optional MASM-CE,
+// Matryoshka 64d Bi-Encoder, and Mondrian 12-bucket conformal risk control).
 type MicroEngine struct {
 	version     int
+	crc32       uint32
 	channels    int
 	numBlocks   int
 	kernelSize  int
@@ -144,7 +146,12 @@ type MicroEngine struct {
 	v2GCtxStride   int
 	v2CE           *microV2CrossEncoder
 
-	// Head B weights (float32: 32->64->32->1 for v1; 40->64->32->2 for v2)
+	// Head A v3 Micro-GateScan + Bi-Encoder + Mondrian Conformal (populated when version == 3)
+	v3GateScan *microV3GateScan
+	v3BiEnc    *microV3BiEncoder
+	v3Conf     *microV3Conformal
+
+	// Head B weights (float32: 32->64->32->1 for v1; 40->64->32->2 for v2/v3)
 	hbL1W []float32
 	hbL1B []float32
 	hbL2W []float32
@@ -172,9 +179,20 @@ type microScratch struct {
 	pwOut   []float32
 	gPool   []float32
 	gProj   []float32
+	gsBi    []float32
+	gsState []float32
+	gsMerge []float32
 	dp      []float32
 	nextDP  []float32
 	back    []int
+}
+
+// CRC32 returns the verified IEEE CRC32 of the loaded MASM payload (0 when nil).
+func (e *MicroEngine) CRC32() uint32 {
+	if e == nil {
+		return 0
+	}
+	return e.crc32
 }
 
 // Channels returns the hidden channel width (e.g. 64 or 96) of Head A.
@@ -269,10 +287,13 @@ func LoadMicroEngine(data []byte) (*MicroEngine, error) {
 	}
 	version := readU32At(4)
 	if version == masmVersionV2 {
-		return loadMicroEngineV2(data)
+		return loadMicroEngineV2(data, actualCRC)
+	}
+	if version == masmVersionV3 {
+		return loadMicroEngineV3(data, actualCRC)
 	}
 	if version != masmVersion {
-		return nil, fmt.Errorf("masm: unsupported version %d (want %d or %d)", version, masmVersion, masmVersionV2)
+		return nil, fmt.Errorf("masm: unsupported version %d (want %d, %d, or %d)", version, masmVersion, masmVersionV2, masmVersionV3)
 	}
 	channels := readU32At(8)
 	numBlocks := readU32At(12)
@@ -431,6 +452,7 @@ func LoadMicroEngine(data []byte) (*MicroEngine, error) {
 
 	eng := &MicroEngine{
 		version:     int(version),
+		crc32:       actualCRC,
 		channels:    c,
 		numBlocks:   nb,
 		kernelSize:  ks,
@@ -786,7 +808,7 @@ func (e *MicroEngine) extractHeadAFeaturesInto(win []rune, sc *microScratch) int
 	denom := float32(max(1, L-1))
 	uniMask := uint32(e.hashBuckets - 1)
 	biMask := uniMask
-	if e.version == masmVersionV2 && e.biBuckets > 0 {
+	if e.version >= masmVersionV2 && e.biBuckets > 0 {
 		biMask = uint32(e.biBuckets - 1)
 	}
 
@@ -839,7 +861,7 @@ func (e *MicroEngine) extractHeadAFeaturesInto(win []rune, sc *microScratch) int
 		sf[11] = boolFloat32(isLatinLetter(ch))
 		sf[12] = boolFloat32(isDigitChar(ch))
 		sf[13] = boolFloat32(dSq == 0 && dPar == 0)
-		if e.version == masmVersionV2 {
+		if e.version >= masmVersionV2 {
 			sf[14] = boolFloat32(isFancyConfusablePunct(ch))
 		} else {
 			sf[14] = boolFloat32(dSq > 0 && dPar > 0)
@@ -876,7 +898,7 @@ func (e *MicroEngine) InferHeadARaw(text string) (emissions []float32, tags []in
 }
 
 func (e *MicroEngine) inferHeadAWindow(win []rune) ([]float32, []int) {
-	if e.version == masmVersionV2 {
+	if e.version >= masmVersionV2 {
 		return e.inferHeadAV2Window(win)
 	}
 	sc := e.acquireScratch()

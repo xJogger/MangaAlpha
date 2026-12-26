@@ -1157,10 +1157,12 @@ func computeHeadBCandidateMetrics(
 		top1Conflict := top1.volOverflowElim || top1.partConflict || top1.sequelGenConflict ||
 			top1.completeTooSmallForCand || top1.spinoffParentSwallow || top1.subtitleParentHijack ||
 			top1.lcpUnverifiedCap || top1.authorMismatch || top1.doujinOODVeto || top1.platCompat < 0 || top1.edCompat < 0
-		deadOODNoHope := top1.probB < 0.05 && top1.ruleScore < 0.42 && !top1.authorMatched && top1.hit.RecallTier != RecallTierPhonetic
+		deadOODNoHope := top1.probB < 0.05 && top1.ruleScore < 0.42 && !top1.authorMatched &&
+			top1.hit.RecallTier != RecallTierPhonetic && top1.hit.RecallTier != RecallTierBiEncoder
 		if deadOODNoHope {
 			for i := range metrics {
-				if metrics[i].hit.RecallTier == RecallTierPhonetic || metrics[i].authorMatched || metrics[i].feats40[35] >= 0.65 {
+				if metrics[i].hit.RecallTier == RecallTierPhonetic || metrics[i].hit.RecallTier == RecallTierBiEncoder ||
+					metrics[i].authorMatched || metrics[i].feats40[35] >= 0.65 {
 					deadOODNoHope = false
 					break
 				}
@@ -1699,6 +1701,9 @@ func EvaluateOfflineMatch(
 	if !candidatePassesMatchThreshold(best, hasCleanExact, engine) && len(qualifiedHomonyms) >= 1 {
 		best = qualifiedHomonyms[0]
 	}
+	if engine != nil && engine.HasConformal() {
+		return applyMondrianConformalDecision(seriesName, query, best, metrics, qualifiedHomonyms, topCands, hasCleanExact, engine)
+	}
 	if candidatePassesMatchThreshold(best, hasCleanExact, engine) {
 		outcome.Decision = MatchDecisionMatched
 		outcome.BestConfidence = best.finalConf
@@ -1709,20 +1714,27 @@ func EvaluateOfflineMatch(
 	return outcome
 }
 
-func candidatePassesMatchThreshold(m headBCandidateMetrics, hasCleanExact bool, engine *MicroEngine) bool {
+func candidateHasHardVeto(m headBCandidateMetrics, hasCleanExact bool) bool {
 	if m.platCompat < 0 || m.sameScriptAuthorConflict {
-		return false
+		return true
 	}
 	if m.incompleteEndedTooSmall && (hasCleanExact || m.incompleteEndedStrictlySmaller) {
-		return false
+		return true
 	}
 	if m.volOverflowElim || m.partConflict || m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.lcpUnverifiedCap || m.doujinOODVeto || m.authorlessShortFTSCap {
-		return false
+		return true
 	}
 	if m.matchedViaWeakSplitAlias && !m.authorMatched {
-		return false
+		return true
 	}
 	if m.authorMismatch && (m.matchedQKLen <= 3 || !m.isExact || m.matchedViaSplitAlias) {
+		return true
+	}
+	return false
+}
+
+func candidatePassesMatchThreshold(m headBCandidateMetrics, hasCleanExact bool, engine *MicroEngine) bool {
+	if candidateHasHardVeto(m, hasCleanExact) {
 		return false
 	}
 	if m.finalConf >= AutoMatchMinConfidence {
@@ -1867,6 +1879,8 @@ func recallTierNorm(tier int) float64 {
 		return 0.25
 	case RecallTierPhonetic:
 		return 0.15
+	case RecallTierBiEncoder:
+		return 0.12
 	default:
 		return 1.0
 	}

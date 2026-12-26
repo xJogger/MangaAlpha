@@ -28,6 +28,7 @@ func (a *ArchiveIndex) WaitForBackgroundTasks(ctx context.Context) error {
 		a.mu.RLock()
 		upCh := a.upgradeDoneCh
 		ftsCh := a.ftsDoneCh
+		biCh := a.biEncDoneCh
 		a.mu.RUnlock()
 
 		if upCh != nil {
@@ -44,13 +45,21 @@ func (a *ArchiveIndex) WaitForBackgroundTasks(ctx context.Context) error {
 				return ctx.Err()
 			}
 		}
+		if biCh != nil {
+			select {
+			case <-biCh:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 
-		// Re-check in case a completed local upgrade scheduled a companion FTS build.
+		// Re-check in case a completed local upgrade scheduled a companion FTS or bi-encoder build.
 		a.mu.RLock()
 		nextUp := a.upgradeDoneCh
 		nextFTS := a.ftsDoneCh
+		nextBi := a.biEncDoneCh
 		a.mu.RUnlock()
-		if nextUp == upCh && nextFTS == ftsCh {
+		if nextUp == upCh && nextFTS == ftsCh && nextBi == biCh {
 			return nil
 		}
 	}
@@ -95,9 +104,15 @@ func (a *ArchiveIndex) cancelAndWaitLocalUpgrade() {
 	a.mu.Lock()
 	cancel := a.upgradeCancel
 	a.upgradeCancel = nil
+	cancelBiEnc := a.biEncCancel
+	a.biEncCancel = nil
+	a.biEncGen++
 	a.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if cancelBiEnc != nil {
+		cancelBiEnc()
 	}
 	a.upgradeWg.Wait()
 }
@@ -342,6 +357,7 @@ func (a *ArchiveIndex) upgradeExistingIndexIfNeeded() {
 	sig, dumpDigest, isReady := a.executeLocalUpgradeTwoPhase(context.Background(), schemaVer, caps, backfill)
 	if isReady {
 		a.syncCompanionFTSAsync(sig, dumpDigest)
+		a.syncBiEncoderAsync(sig)
 	}
 }
 
@@ -591,6 +607,7 @@ func (a *ArchiveIndex) runBackgroundLocalUpgrade(
 	}
 	if isReady {
 		a.syncCompanionFTSAsync(sig, dumpDigest)
+		a.syncBiEncoderAsync(sig)
 	}
 }
 
