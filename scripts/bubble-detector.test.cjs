@@ -10525,4 +10525,360 @@ test('WebKit undecoded img guard: isImageDrawableSync distinguishes alpha=0 unde
   }
 });
 
+test('v5-1: BubbleCoreWasm arch=5 W8A8 zero-bloat loader, -128 rejection, >=70% heap savings, zero-StripDW parity, qNaN pass-through, and single-thread WASM benchmark', async () => {
+  const { instantiateBubbleCoreWasmFromBytes } = await wasmPromise;
+  const wasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
+
+  const computeArch5Counts = (c0, c1, c2, c3, cb, nBot, cr, dAttn, numHeads, inCh = 5, outCh = 3) => {
+    let w = 0;
+    let b = 0;
+    let s = 0;
+    const addC = (oc, ic, k) => {
+      w += oc * ic * k;
+      b += oc;
+      s += oc;
+    };
+    const addDW = (ch, k) => {
+      w += ch * k;
+      b += ch;
+      s += ch;
+    };
+    const addPW = (oc, ic) => {
+      w += oc * ic;
+      b += oc;
+      s += oc;
+    };
+    const addDS = (ic, oc) => {
+      addDW(ic, 9);
+      addPW(oc, ic);
+    };
+    const addDSRes = (ch) => {
+      addDW(ch, 9);
+      addPW(ch, ch);
+    };
+    const addDSResStrip = (ch) => {
+      addDW(ch, 9);
+      addDW(ch, 15);
+      addDW(ch, 15);
+      addPW(ch, ch);
+    };
+    addC(c0, inCh, 9);
+    addDSRes(c0);
+    addDS(c0, c1);
+    addDSResStrip(c1);
+    addDS(c1, c2);
+    addDSResStrip(c2);
+    addDS(c2, c3);
+    addDSRes(c3);
+    addDS(c3, cb);
+    for (let i = 0; i < nBot; i += 1) addDSRes(cb);
+    if (dAttn > 0) {
+      addPW(3 * dAttn, cb);
+      addPW(cb, dAttn);
+    }
+    addDS(cb + c3, c3);
+    addDS(c3 + c2, c2);
+    addDS(c2 + c1, c1);
+    addPW(cr, c1 + c0 + inCh);
+    addDSRes(cr);
+    addDSRes(cr);
+    addPW(outCh, cr);
+    return { w, b, s, totalBytes: 64 + s * 2 + w + b * 4 };
+  };
+
+  const f32ToF16 = (val) => {
+    const f = new Float32Array([val]);
+    const u = new Uint32Array(f.buffer)[0];
+    const sign = (u >>> 16) & 0x8000;
+    const exp = ((u >>> 23) & 0xff) - 127 + 15;
+    const mant = (u & 0x7fffff) >>> 13;
+    if (exp <= 0) return sign;
+    if (exp >= 31) return sign | 0x7c00;
+    return sign | (exp << 10) | mant;
+  };
+
+  const buildSyntheticArch5 = ({
+    S,
+    c0,
+    c1,
+    c2,
+    c3,
+    cb,
+    nBot,
+    cr,
+    dAttn,
+    numHeads,
+    quantMode = 2,
+    injectMinus128At = -1,
+    zeroStripWeights = false,
+  }) => {
+    const inCh = 5;
+    const outCh = 3;
+    const { w, b, s, totalBytes } = computeArch5Counts(c0, c1, c2, c3, cb, nBot, cr, dAttn, numHeads, inCh, outCh);
+    const buf = new Uint8Array(totalBytes);
+    const dv = new DataView(buf.buffer);
+    buf[0] = 0x4d;
+    buf[1] = 0x41;
+    buf[2] = 0x42;
+    buf[3] = 0x4d;
+    dv.setUint32(4, 2, true);
+    dv.setUint32(8, 5, true);
+    dv.setUint32(12, S, true);
+    dv.setUint32(16, w, true);
+    dv.setUint32(20, b, true);
+    dv.setUint16(28, c0, true);
+    dv.setUint16(30, c1, true);
+    dv.setUint16(32, c2, true);
+    dv.setUint16(34, c3, true);
+    dv.setUint16(36, cb, true);
+    dv.setUint16(38, nBot, true);
+    dv.setUint16(40, cr, true);
+    dv.setUint16(42, outCh, true);
+    dv.setUint16(44, inCh, true);
+    dv.setUint16(46, dAttn, true);
+    dv.setUint16(48, numHeads, true);
+    dv.setUint16(50, quantMode, true);
+    dv.setUint32(52, s, true);
+
+    let off = 64;
+    let rng = (0x51a7beef ^ (c0 << 12) ^ (cb << 3) ^ S) >>> 0;
+    for (let i = 0; i < s; i += 1) {
+      rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+      const sc = 0.0005 + (((rng >>> 16) & 0xffff) / 65535.0) * 0.0018;
+      dv.setUint16(off, f32ToF16(sc), true);
+      off += 2;
+    }
+    const wStart = off;
+    for (let i = 0; i < w; i += 1) {
+      rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+      const q = ((rng >>> 24) % 255) - 127;
+      buf[off + i] = q & 0xff;
+    }
+    if (injectMinus128At >= 0 && injectMinus128At < w) {
+      buf[wStart + injectMinus128At] = 0x80; // -128 (INT8_MIN)
+    }
+    off += w;
+    for (let i = 0; i < b; i += 1) {
+      rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+      const val = (((rng >>> 16) & 0xffff) / 65535.0 - 0.5) * 0.12;
+      dv.setFloat32(off, val, true);
+      off += 4;
+    }
+    if (zeroStripWeights) {
+      // Zero out enc1_strip_v, enc1_strip_h, enc2_strip_v, enc2_strip_h weights & biases.
+      const strip1WOff = c0 * inCh * 9 + c0 * 9 + c0 * c0 + c0 * 9 + c1 * c0 + c1 * 9;
+      const strip1WLen = c1 * 30;
+      buf.fill(0, wStart + strip1WOff, wStart + strip1WOff + strip1WLen);
+      const strip2WOff = strip1WOff + strip1WLen + c1 * c1 + c1 * 9 + c2 * c1 + c2 * 9;
+      const strip2WLen = c2 * 30;
+      buf.fill(0, wStart + strip2WOff, wStart + strip2WOff + strip2WLen);
+    }
+    const crc = wasm.crc32(buf.subarray(64));
+    dv.setUint32(24, crc >>> 0, true);
+    return buf;
+  };
+
+  // Helper to build matching arch=4 quantMode=1 payload using the exact same RNG sequence as arch=5 minus StripDW.
+  const buildMatchingArch4ForZeroStripCheck = ({ S, c0, c1, c2, c3, cb, nBot, cr, dAttn, numHeads }) => {
+    const inCh = 5;
+    const outCh = 3;
+    const a5 = buildSyntheticArch5({ S, c0, c1, c2, c3, cb, nBot, cr, dAttn, numHeads, quantMode: 1, zeroStripWeights: true });
+    const a5Dv = new DataView(a5.buffer);
+    const w5 = a5Dv.getUint32(16, true);
+    const b5 = a5Dv.getUint32(20, true);
+    const s5 = a5Dv.getUint32(52, true);
+    const stripW = 30 * (c1 + c2);
+    const stripB = 2 * (c1 + c2);
+    const w4 = w5 - stripW;
+    const b4 = b5 - stripB;
+    const s4 = s5 - stripB;
+    const total4 = 64 + s4 * 2 + w4 + b4 * 4;
+    const out = new Uint8Array(total4);
+    const dv = new DataView(out.buffer);
+    out.set(a5.subarray(0, 64), 0);
+    dv.setUint32(8, 4, true);
+    dv.setUint32(16, w4, true);
+    dv.setUint32(20, b4, true);
+    dv.setUint32(52, s4, true);
+
+    const copySkippingStrips = (srcOff, dstOff, elemBytes, counts) => {
+      let sCur = srcOff;
+      let dCur = dstOff;
+      const copy = (n) => {
+        out.set(a5.subarray(sCur, sCur + n * elemBytes), dCur);
+        sCur += n * elemBytes;
+        dCur += n * elemBytes;
+      };
+      const skip = (n) => {
+        sCur += n * elemBytes;
+      };
+      copy(counts.beforeStrip1);
+      skip(counts.strip1);
+      copy(counts.betweenStrips);
+      skip(counts.strip2);
+      copy(counts.afterStrip2);
+    };
+
+    const sBefore1 = c0 + c0 * 2 + (c0 + c1) + c1;
+    const sStrip1 = 2 * c1;
+    const sBetween = c1 + (c1 + c2) + c2;
+    const sStrip2 = 2 * c2;
+    const sAfter2 = s5 - sBefore1 - sStrip1 - sBetween - sStrip2;
+    copySkippingStrips(64, 64, 2, { beforeStrip1: sBefore1, strip1: sStrip1, betweenStrips: sBetween, strip2: sStrip2, afterStrip2: sAfter2 });
+
+    const wBefore1 = c0 * inCh * 9 + c0 * 9 + c0 * c0 + c0 * 9 + c1 * c0 + c1 * 9;
+    const wStrip1 = 30 * c1;
+    const wBetween = c1 * c1 + c1 * 9 + c2 * c1 + c2 * 9;
+    const wStrip2 = 30 * c2;
+    const wAfter2 = w5 - wBefore1 - wStrip1 - wBetween - wStrip2;
+    copySkippingStrips(64 + s5 * 2, 64 + s4 * 2, 1, { beforeStrip1: wBefore1, strip1: wStrip1, betweenStrips: wBetween, strip2: wStrip2, afterStrip2: wAfter2 });
+
+    // Also zero strip biases in a5 and copy matching biases into a4.
+    const b5Start = 64 + s5 * 2 + w5;
+    a5.fill(0, b5Start + sBefore1 * 4, b5Start + (sBefore1 + sStrip1) * 4);
+    a5.fill(0, b5Start + (sBefore1 + sStrip1 + sBetween) * 4, b5Start + (sBefore1 + sStrip1 + sBetween + sStrip2) * 4);
+    a5Dv.setUint32(24, wasm.crc32(a5.subarray(64)) >>> 0, true);
+
+    copySkippingStrips(b5Start, 64 + s4 * 2 + w4, 4, { beforeStrip1: sBefore1, strip1: sStrip1, betweenStrips: sBetween, strip2: sStrip2, afterStrip2: sAfter2 });
+    dv.setUint32(24, wasm.crc32(out.subarray(64)) >>> 0, true);
+    return { a5ZeroStrip: a5, a4Ref: out };
+  };
+
+  // 1. Load arch=5 quantMode=2 (W8A8) small test model -> succeeds, rejects -128, saves >=70% heap vs quantMode=1.
+  const unifiedCfg = { S: 384, c0: 20, c1: 36, c2: 80, c3: 176, cb: 400, nBot: 4, cr: 24, dAttn: 96, numHeads: 4 };
+  const heapBase = wasm.heapUsedBytes();
+
+  const w8a32Bytes = buildSyntheticArch5({ ...unifiedCfg, quantMode: 1 });
+  const infoQ1 = wasm.loadModel(w8a32Bytes);
+  assert.equal(infoQ1.loaded, true);
+  assert.equal(infoQ1.archId, 5);
+  assert.equal(infoQ1.inputSize, 384);
+  assert.equal(infoQ1.inChannels, 5);
+  assert.equal(infoQ1.outChannels, 3);
+  const heapQ1 = wasm.heapUsedBytes() - heapBase;
+  wasm.freeModel();
+  assert.equal(wasm.heapUsedBytes(), heapBase, 'arch=5 quantMode=1 freeModel must leak 0 bytes');
+
+  const w8a8Bytes = buildSyntheticArch5({ ...unifiedCfg, quantMode: 2 });
+  const infoQ2 = wasm.loadModel(w8a8Bytes);
+  assert.equal(infoQ2.loaded, true);
+  assert.equal(infoQ2.archId, 5);
+  const heapQ2 = wasm.heapUsedBytes() - heapBase;
+  const savingsPct = ((heapQ1 - heapQ2) / heapQ1) * 100;
+  assert.ok(
+    savingsPct >= 70.0,
+    `arch=5 W8A8 resident WASM heap must save >=70% vs W8A32 (got ${savingsPct.toFixed(1)}%: ${heapQ1} -> ${heapQ2})`,
+  );
+
+  // 2. Strict INT8_MIN (-128 / 0x80) rejection in quantMode=2 on both an FP32 layer (byte 0) and a W8A8 PW layer.
+  wasm.freeModel();
+  const pwByteIdx = unifiedCfg.c0 * 5 * 9 + unifiedCfg.c0 * 9 + 3; // inside enc0_res.pw (W8A8)
+  for (const badIdx of [0, pwByteIdx]) {
+    const badBytes = buildSyntheticArch5({ ...unifiedCfg, quantMode: 2, injectMinus128At: badIdx });
+    const badInfo = wasm.loadModel(badBytes);
+    assert.equal(badInfo.loaded, false, `arch=5 quantMode=2 must reject INT8_MIN (-128) weight at byte offset ${badIdx}`);
+    assert.equal(wasm.getModelInfo().loaded, false);
+    assert.equal(wasm.heapUsedBytes(), heapBase, 'rejected -128 load must leak 0 WASM heap bytes');
+  }
+
+  // 3. Zero-StripDW arch=5 (quantMode=1) vs arch=4 (quantMode=1) bit-exact 0-ULP parity in WASM.
+  const smallCfg = { S: 256, c0: 16, c1: 24, c2: 48, c3: 96, cb: 128, nBot: 2, cr: 16, dAttn: 32, numHeads: 4, quantMode: 2 };
+  const nPixSmall = smallCfg.S * smallCfg.S;
+  const inpSmall = new Float32Array(5 * nPixSmall);
+  for (let i = 0; i < inpSmall.length; i += 1) inpSmall[i] = ((i * 73) % 255) / 255.0;
+  {
+    const { a5ZeroStrip, a4Ref } = buildMatchingArch4ForZeroStripCheck(smallCfg);
+    wasm.loadModel(a4Ref);
+    const out4 = wasm.forwardV4(inpSmall);
+    const out4S = new Float32Array(out4.sticker);
+    const out4R = new Float32Array(out4.ownRim);
+    const out4N = new Float32Array(out4.neckWall);
+    wasm.freeArena();
+    wasm.freeModel();
+    wasm.loadModel(a5ZeroStrip);
+    const out5 = wasm.forwardV4(inpSmall);
+    for (let i = 0; i < nPixSmall; i += 1) {
+      assert.equal(out5.sticker[i], out4S[i], 'zero-StripDW arch=5 sticker must be 0-ULP identical to arch=4');
+      assert.equal(out5.ownRim[i], out4R[i], 'zero-StripDW arch=5 ownRim must be 0-ULP identical to arch=4');
+      assert.equal(out5.neckWall[i], out4N[i], 'zero-StripDW arch=5 neckWall must be 0-ULP identical to arch=4');
+    }
+    wasm.freeArena();
+    wasm.freeModel();
+    assert.equal(wasm.heapUsedBytes(), heapBase, 'zero-StripDW parity check must leak 0 WASM heap bytes');
+  }
+
+  // 4. Forward determinism (0 LSB across repeated runs) + qNaN explicit pass-through on non-finite input.
+  wasm.loadModel(buildSyntheticArch5(smallCfg));
+  const run1 = wasm.forwardV4(inpSmall);
+  const run2 = wasm.forwardV4(inpSmall);
+  assert.equal(run1.sticker.length, nPixSmall);
+  assert.equal(run1.ownRim.length, nPixSmall);
+  assert.equal(run1.neckWall.length, nPixSmall);
+  for (let i = 0; i < nPixSmall; i += 1) {
+    assert.ok(Number.isFinite(run1.sticker[i]) && run1.sticker[i] >= 0 && run1.sticker[i] <= 1);
+    assert.ok(Number.isFinite(run1.ownRim[i]) && run1.ownRim[i] >= 0 && run1.ownRim[i] <= 1);
+    assert.ok(Number.isFinite(run1.neckWall[i]) && run1.neckWall[i] >= 0 && run1.neckWall[i] <= 1);
+    assert.equal(run1.sticker[i], run2.sticker[i], 'arch=5 W8A8 repeated forward must be 0-ULP deterministic');
+    assert.equal(run1.ownRim[i], run2.ownRim[i]);
+    assert.equal(run1.neckWall[i], run2.neckWall[i]);
+  }
+  const nanInp = new Float32Array(inpSmall);
+  nanInp[42] = Number.NaN;
+  const nanOut = wasm.forwardV4(nanInp);
+  let foundNaN = false;
+  for (let i = 0; i < nPixSmall; i += 1) {
+    if (Number.isNaN(nanOut.sticker[i])) {
+      foundNaN = true;
+      break;
+    }
+  }
+  assert.equal(foundNaN, true, 'arch=5 W8A8 must propagate qNaN on non-finite input (never scrub to 0)');
+  wasm.freeArena();
+  wasm.freeModel();
+  assert.equal(wasm.heapUsedBytes(), heapBase, 'arch=5 small forward + free must leak 0 WASM heap bytes');
+
+  // 4. Single-thread Node WASM latency comparison table (1 warmup + 2 timed runs for fast CI).
+  const benchModel = (label, bytes, S) => {
+    const info = wasm.loadModel(bytes);
+    assert.equal(info.loaded, true, `benchmark load failed: ${label}`);
+    const modelHeap = wasm.heapUsedBytes() - heapBase;
+    const nPix = S * S;
+    const inp = new Float32Array(5 * nPix);
+    for (let i = 0; i < inp.length; i += 1) inp[i] = ((i * 73) % 255) / 255.0;
+    wasm.forwardV4(inp);
+    const t0 = performance.now();
+    wasm.forwardV4(inp);
+    const dt1 = performance.now() - t0;
+    const t1 = performance.now();
+    wasm.forwardV4(inp);
+    const dt2 = performance.now() - t1;
+    const bestMs = Math.min(dt1, dt2);
+    wasm.freeArena();
+    wasm.freeModel();
+    assert.equal(wasm.heapUsedBytes(), heapBase, `benchmark cleanup leaked heap: ${label}`);
+    return { label, fileKiB: bytes.byteLength / 1024, heapKiB: modelHeap / 1024, bestMs };
+  };
+
+  const rows = [];
+  const prodModelPath = path.join(path.dirname(WASM_PATH), 'bubble_micro_unet_v2.mabm');
+  if (fs.existsSync(prodModelPath)) {
+    rows.push(benchModel('prod-v4-Web-Fast (S=320 W8A32)', fs.readFileSync(prodModelPath), 320));
+  }
+  const benchSpecs = [
+    ['v5-Fast (S=320 20,32,72,160,400 cr=20 W8A8)', { S: 320, c0: 20, c1: 32, c2: 72, c3: 160, cb: 400, nBot: 4, cr: 20, dAttn: 96, numHeads: 4, quantMode: 2 }],
+    ['v5-Unified (S=384 20,36,80,176,400 cr=24 W8A8)', { ...unifiedCfg, quantMode: 2 }],
+    ['v5-Unified-22 (S=384 22,40,92,208,480 cr=24)', { S: 384, c0: 22, c1: 40, c2: 92, c3: 208, cb: 480, nBot: 4, cr: 24, dAttn: 96, numHeads: 4, quantMode: 2 }],
+    ['v5-Unified-Wide (S=384 24,40,92,208,480 cr=24)', { S: 384, c0: 24, c1: 40, c2: 92, c3: 208, cb: 480, nBot: 4, cr: 24, dAttn: 96, numHeads: 4, quantMode: 2 }],
+  ];
+  for (const [label, spec] of benchSpecs) {
+    rows.push(benchModel(label, buildSyntheticArch5(spec), spec.S));
+  }
+  for (const r of rows) {
+    console.log(
+      `  [WASM-V5-BENCH] ${r.label.padEnd(46)} | file=${r.fileKiB.toFixed(0).padStart(4)} KiB | heap=${r.heapKiB.toFixed(0).padStart(4)} KiB | min=${r.bestMs.toFixed(1).padStart(5)} ms`,
+    );
+  }
+});
+
+
 

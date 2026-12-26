@@ -336,18 +336,26 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         (void)bubbleComputeArch4ParamCounts(
             fc0, fc1, fc2, fc3, fcb, fnBot, fcr, fOutCh, fInCh, fdAttn, fHeads, fQuant,
             &fW, &fB, &fSc, &fBytes);
+        (void)bubbleComputeArch5ParamCounts(
+            fc0, fc1, fc2, fc3, fcb, fnBot, fcr, fOutCh, fInCh, fdAttn, fHeads, fQuant,
+            &fW, &fB, &fSc, &fBytes);
 
         if ((flags & 0x03u) == 1u && size >= BUBBLE_MABM_HEADER_BYTES) {
-            // Craft a minimal valid-size or mutated arch=4 header (c=8..16) to exercise W8A32/FP16 unpack paths.
-            const uint16_t sQ = (flags & 0x04u) ? 1u : 0u;
+            // Craft a minimal valid-size or mutated arch=4/5 header (c=8..16) to exercise FP16/W8A32/W8A8 unpack paths.
+            const bool fuzzArch5 = (flags & 0x40u) != 0u;
+            const uint16_t sQ = fuzzArch5 ? ((flags & 0x04u) ? 2u : 1u) : ((flags & 0x04u) ? 1u : 0u);
             const uint16_t sDAttn = (flags & 0x08u) ? 16u : 0u;
             const uint16_t sHeads = (sDAttn > 0u) ? 4u : 0u;
             const uint16_t sOut = static_cast<uint16_t>((geomMode % 3u) + 1u);
             uint32_t a4W = 0u, a4B = 0u, a4S = 0u;
             size_t a4Bytes = 0u;
-            if (bubbleComputeArch4ParamCounts(8u, 8u, 8u, 8u, 8u, 1u, 8u, sOut, 5u, sDAttn, sHeads, sQ,
-                                              &a4W, &a4B, &a4S, &a4Bytes) == BUBBLE_STATUS_OK &&
-                a4Bytes <= (256u << 10)) {
+            const BubbleStatusC paramSt =
+                fuzzArch5
+                    ? bubbleComputeArch5ParamCounts(8u, 8u, 8u, 8u, 8u, 1u, 8u, sOut, 5u, sDAttn, sHeads, sQ,
+                                                    &a4W, &a4B, &a4S, &a4Bytes)
+                    : bubbleComputeArch4ParamCounts(8u, 8u, 8u, 8u, 8u, 1u, 8u, sOut, 5u, sDAttn, sHeads, sQ,
+                                                    &a4W, &a4B, &a4S, &a4Bytes);
+            if (paramSt == BUBBLE_STATUS_OK && a4Bytes <= (256u << 10)) {
                 std::vector<uint8_t> a4Buf(a4Bytes, 0u);
                 for (size_t i = 64u; i < a4Bytes; ++i) {
                     a4Buf[i] = payloadLen > 0 ? payload[i % payloadLen] : 0u;
@@ -368,7 +376,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 };
                 static const uint32_t kArch4Sizes[3] = {256u, 320u, 384u};
                 put32(4u, 2u);
-                put32(8u, 4u);
+                put32(8u, fuzzArch5 ? BUBBLE_MABM_ARCH_V5_ID : BUBBLE_MABM_ARCH_V4_ID);
                 put32(12u, kArch4Sizes[strideMode % 3u]);
                 put32(16u, a4W);
                 put32(20u, a4B);
