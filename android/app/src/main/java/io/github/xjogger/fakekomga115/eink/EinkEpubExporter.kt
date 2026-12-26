@@ -29,6 +29,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import io.github.xjogger.fakekomga115.reader.model.EpubExportHelper
+import io.github.xjogger.fakekomga115.shell.EndpointSession
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import io.github.xjogger.fakekomga115.shell.TofuCertificateUntrustedException
@@ -131,7 +132,8 @@ internal object EinkEpubExporter {
             .url(url)
             .header("Accept", "$EPUB_MIME_TYPE, application/octet-stream")
             .header("X-FK115-UI", "1")
-        val cookie = ServerHttp.cookies(url, isLocal)
+        val endpoint = EndpointSession(origin, isLocal)
+        val cookie = ServerHttp.cookies(endpoint, url)
         if (cookie.isNotEmpty()) {
             builder.header("Cookie", cookie)
         }
@@ -152,7 +154,7 @@ internal object EinkEpubExporter {
         }
         try {
             call.execute().use { response ->
-                ServerHttp.acceptCookies(url, isLocal, response.headers.toMultimap())
+                ServerHttp.acceptCookies(endpoint, url, response.headers.toMultimap())
                 val status = response.code
                 if (status == 401) {
                     throw EinkUnauthorizedException()

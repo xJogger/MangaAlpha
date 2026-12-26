@@ -7,7 +7,6 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -77,11 +76,13 @@ public final class ReaderPreferences {
     public static final class Session {
         public final ServerOrigin origin;
         public final boolean local;
+        public final EndpointSession endpoint;
         public final String key;
 
         public Session(ServerOrigin origin, boolean local) {
             this.origin = origin;
             this.local = local;
+            this.endpoint = origin == null ? null : new EndpointSession(origin, local);
             String sessions = cookie(SETTINGS);
             StringBuilder identity = new StringBuilder();
             for (String item : sessions.split(";")) {
@@ -95,7 +96,7 @@ public final class ReaderPreferences {
         }
 
         public String cookie(String path) {
-            return origin == null ? "" : ServerHttp.cookies(origin.url + path, local);
+            return endpoint == null ? "" : ServerHttp.cookies(endpoint, endpoint.resolveUrl(path));
         }
 
         public boolean current() {
@@ -402,9 +403,9 @@ public final class ReaderPreferences {
             if (status == 401 || status == 403) {
                 evictUserId(session.key);
             }
-            if (status == HttpURLConnection.HTTP_NO_CONTENT) return "";
+            if (status == 204) return "";
             if (REGISTER_DEVICE.equals(path) && ((status >= 200 && status < 300) || status == 404)) return "";
-            if (status != HttpURLConnection.HTTP_OK) throw new IOException("HTTP " + status);
+            if (status != 200) throw new IOException("HTTP " + status);
             ResponseBody responseBody = response.body();
             if (responseBody == null) throw new IOException("服务器响应为空");
             if (LIST.equals(path)) return readGlobal(responseBody.byteStream());

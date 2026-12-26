@@ -19,7 +19,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
-import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -310,7 +309,7 @@ public final class GitHubApkUpdater {
         }
         if (e instanceof HttpStatusException) {
             int code = ((HttpStatusException) e).statusCode;
-            return code == HttpURLConnection.HTTP_FORBIDDEN
+            return code == 403
                     || code == 429
                     || (code >= 500 && code <= 599);
         }
@@ -413,7 +412,7 @@ public final class GitHubApkUpdater {
                     .build();
             try (Response response = discoveryHttpClient().newCall(req).execute()) {
                 int status = response.code();
-                if (status == HttpURLConnection.HTTP_OK) {
+                if (status == 200) {
                     ResponseBody body = response.body();
                     if (body == null) throw new IOException("官方版本通道响应为空");
                     String raw = ServerHttp.readText(body.byteStream(), MAX_MIRROR_JSON_BYTES);
@@ -518,7 +517,7 @@ public final class GitHubApkUpdater {
                     current = next;
                     continue;
                 }
-                if (status == HttpURLConnection.HTTP_OK) {
+                if (status == 200) {
                     String tag = extractReleaseTagFromPath(current.getPath());
                     if (tag != null && isOfficialReleaseTag(tag)) {
                         return tag;
@@ -711,7 +710,7 @@ public final class GitHubApkUpdater {
             boolean keep = false;
             try {
                 int status = response.code();
-                if (status == HttpURLConnection.HTTP_OK) {
+                if (status == 200) {
                     keep = true;
                     return response;
                 }
@@ -766,6 +765,6 @@ public final class GitHubApkUpdater {
 
     private static void requireSuccess(Response response) throws IOException {
         int status = response.code();
-        if (status != HttpURLConnection.HTTP_OK) throw new HttpStatusException(status, "GitHub HTTP " + status);
+        if (status != 200) throw new HttpStatusException(status, "GitHub HTTP " + status);
     }
 }

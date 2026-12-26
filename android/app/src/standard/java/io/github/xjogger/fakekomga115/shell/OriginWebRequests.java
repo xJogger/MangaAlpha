@@ -126,6 +126,7 @@ public final class OriginWebRequests {
 
     private final ServerOrigin origin;
     private final boolean local;
+    private final EndpointSession endpoint;
     private final String userAgent;
     private final String deviceId;
     private final Navigation navigation;
@@ -148,6 +149,7 @@ public final class OriginWebRequests {
             String userAgent, String deviceId, Navigation navigation) {
         this.origin = origin;
         this.local = local;
+        this.endpoint = origin == null ? null : new EndpointSession(origin, local);
         this.userAgent = userAgent;
         this.deviceId = deviceId;
         this.navigation = navigation;
@@ -175,6 +177,7 @@ public final class OriginWebRequests {
             LongSupplier clockNanos, long ownerSyncIntervalNanos) {
         this.origin = origin;
         this.local = local;
+        this.endpoint = origin == null ? null : new EndpointSession(origin, local);
         this.userAgent = userAgent;
         this.deviceId = deviceId;
         this.navigation = navigation;
@@ -249,7 +252,7 @@ public final class OriginWebRequests {
         if (local) return false;
         String identity = preReadSessionIdentity != null
                 ? preReadSessionIdentity
-                : extractSessionIdentity(origin == null ? "" : ServerHttp.cookies(origin.url + "/", false));
+                : extractSessionIdentity(endpoint == null ? "" : ServerHttp.cookies(endpoint, origin.url + "/"));
         String nextOwner = computeOwnerFromIdentity(origin, false, identity);
         synchronized (ownerLock) {
             String prevOwner = ownerStore.get();
@@ -325,7 +328,7 @@ public final class OriginWebRequests {
         for (int hop = 0; hop <= 5 && !closed; hop++) {
             Response response = null;
             try {
-                String cookies = ServerHttp.cookies(address, local);
+                String cookies = ServerHttp.cookies(endpoint, address);
                 boolean ownerSwitched = false;
                 if (!local) {
                     long nowNanos = clockNanos.getAsLong();
@@ -394,7 +397,7 @@ public final class OriginWebRequests {
                 Response networkResponse = response.networkResponse();
                 if (networkResponse != null) {
                     Map<String, List<String>> netHeaders = networkResponse.headers().toMultimap();
-                    ServerHttp.acceptCookies(address, local, netHeaders);
+                    ServerHttp.acceptCookies(endpoint, address, netHeaders);
                     if (!local && (hasSetCookie(netHeaders) || networkResponse.code() == 401)) {
                         syncCacheOwner();
                     }
@@ -726,7 +729,7 @@ public final class OriginWebRequests {
 
     static String computeOwner(ServerOrigin origin, boolean local) {
         if (local || origin == null) return "";
-        String cookies = ServerHttp.cookies(origin.url + "/", false);
+        String cookies = ServerHttp.cookies(EndpointSession.remote(origin), origin.url + "/");
         return computeOwnerFromIdentity(origin, false, extractSessionIdentity(cookies));
     }
 

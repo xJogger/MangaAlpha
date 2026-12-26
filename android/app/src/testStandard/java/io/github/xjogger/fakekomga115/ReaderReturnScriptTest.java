@@ -28,14 +28,9 @@ import static org.junit.Assert.assertTrue;
 @Config(sdk = 34)
 public class ReaderReturnScriptTest {
     @Test
-    public void mainActivitySkipsLegacyInjectionInLocalModeReaderAndEinkPages() {
+    public void mainActivitySkipsLegacyInjectionInLocalModeAndWebReaderPages() {
         assertFalse(MainActivity.shouldInjectLegacyReaderReturn(true, "http://127.0.0.1:8080/"));
         assertFalse(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/reader/series/s1/book/b1"));
-        assertFalse(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/eink"));
-        assertFalse(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/eink/"));
-        assertFalse(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/eink/series/s1"));
-        assertFalse(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/eink?tab=books"));
-        assertFalse(MainActivity.shouldInjectLegacyReaderReturn(false, true, "https://manga.example.com/"));
         assertTrue(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/"));
         assertTrue(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/series/s1"));
     }

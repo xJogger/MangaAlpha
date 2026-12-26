@@ -667,6 +667,43 @@ class AndroidInvariantsGateTest {
         )
     }
 
+    @Test
+    fun productionSourcesForbidHttpUrlConnectionAndOpenConnection() {
+        val androidRoot = locateAndroidDir()
+        val prodRoots = listOf(
+            File(androidRoot, "app/src/main/java"),
+            File(androidRoot, "app/src/standard/java"),
+            File(androidRoot, "app/src/eink/java"),
+        )
+        val httpUrlConnRegex = Regex("""\bHttpURLConnection\b""")
+        val openConnRegex = Regex("""\.openConnection\s*\(""")
+        val violations = mutableListOf<String>()
+        var scannedCount = 0
+
+        for (root in prodRoots) {
+            assertTrue("Missing Android production source root: ${root.absolutePath}", root.isDirectory)
+            root.walkTopDown()
+                .filter { it.isFile && (it.name.endsWith(".java") || it.name.endsWith(".kt")) }
+                .forEach { file ->
+                    scannedCount++
+                    val rel = file.relativeTo(androidRoot).path.replace('\\', '/')
+                    val codeOnly = stripCLikeComments(file.readText(Charsets.UTF_8))
+                    if (httpUrlConnRegex.containsMatchIn(codeOnly)) {
+                        violations.add("$rel: forbidden HttpURLConnection reference")
+                    }
+                    if (openConnRegex.containsMatchIn(codeOnly)) {
+                        violations.add("$rel: forbidden URL.openConnection() call")
+                    }
+                }
+        }
+
+        assertTrue("Expected production Android sources to be scanned", scannedCount >= 30)
+        assertTrue(
+            "All Android production networking must use OkHttpClient via ServerHttp:\n${violations.joinToString("\n")}",
+            violations.isEmpty(),
+        )
+    }
+
     private fun validateMabmAssetHeaderAndCrc(bytes: ByteArray, label: String) {
         assertTrue("$label must be at least 64 bytes", bytes.size >= 64)
         assertEquals("$label magic[0] must be 'M'", 'M'.code.toByte(), bytes[0])

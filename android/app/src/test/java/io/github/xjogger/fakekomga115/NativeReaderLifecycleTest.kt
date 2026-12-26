@@ -31,6 +31,7 @@ import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupPlacementResult
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupScaleResult
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupState
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleSessionController
+import io.github.xjogger.fakekomga115.reader.controller.ReaderMagnifierSessionController
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
 import kotlinx.coroutines.CoroutineScope
@@ -235,7 +236,8 @@ class NativeReaderLifecycleTest {
             val activity = controller.setup().get()
             waitUntil { viewerSpecOf(activity) != null }
 
-            val bubbleController = checkNotNull(fieldOf<BubbleSessionController?>(activity, "bubbleController"))
+            val magnifierController = fieldOf<ReaderMagnifierSessionController>(activity, "magnifierController")
+            val bubbleController = checkNotNull(magnifierController.bubbleController)
             val popupFlow = fieldOf<MutableStateFlow<BubblePopupState?>>(bubbleController, "_popupState")
             val viewport = fieldOf<FrameLayout>(activity, "viewport")
 
@@ -325,16 +327,14 @@ class NativeReaderLifecycleTest {
         val workerPool = Executors.newFixedThreadPool(4)
         val workerFailure = AtomicReference<Throwable?>(null)
         val tracked = ArrayList<Triple<String, RetainedBitmap, Bitmap>>(rounds * 2)
-        val releaseFreeLoupeHdMethod = NativeReaderActivity::class.java
-            .getDeclaredMethod("releaseFreeLoupeHdBitmap")
-            .apply { isAccessible = true }
 
         try {
             Robolectric.buildActivity(NativeReaderActivity::class.java, launchIntent("b1")).use { controller ->
                 val activity = controller.setup().get()
                 waitUntil { viewerSpecOf(activity) != null }
 
-                val bubbleController = checkNotNull(fieldOf<BubbleSessionController?>(activity, "bubbleController"))
+                val magnifierController = fieldOf<ReaderMagnifierSessionController>(activity, "magnifierController")
+                val bubbleController = checkNotNull(magnifierController.bubbleController)
                 val popupFlow = fieldOf<MutableStateFlow<BubblePopupState?>>(bubbleController, "_popupState")
                 val readerScope = fieldOf<CoroutineScope>(activity, "readerScope")
 
@@ -352,10 +352,10 @@ class NativeReaderLifecycleTest {
                     val loupeRetained = RetainedBitmap(loupeBmp)
                     tracked.add(Triple("round-$round-freeLoupeHd", loupeRetained, loupeBmp))
 
-                    // Swap freeLoupeHdBitmap via the activity's real owner-release helper, mirroring cached HD decode.
-                    releaseFreeLoupeHdMethod.invoke(activity)
-                    setField(activity, "freeLoupeHdBitmap", loupeRetained)
-                    setField(activity, "activeFallbackBubbleBitmap", bubbleRetained)
+                    // Swap freeLoupeHdBitmap via the magnifier controller's real owner-release helper.
+                    magnifierController.releaseFreeLoupeHdBitmap()
+                    magnifierController.freeLoupeHdBitmap = loupeRetained
+                    magnifierController.activeFallbackBubbleBitmap = bubbleRetained
 
                     val slotKey = BubblePageSlotKey(
                         bookId = "b1",
@@ -426,8 +426,8 @@ class NativeReaderLifecycleTest {
                             awaitCancellation()
                         }
                     }
-                    setField(activity, "bubbleGestureJob", bubbleJob)
-                    setField(activity, "freeLoupeDecodeJob", loupeJob)
+                    magnifierController.bubbleGestureJob = bubbleJob
+                    magnifierController.freeLoupeDecodeJob = loupeJob
 
                     workerPool.execute {
                         try {
@@ -470,7 +470,7 @@ class NativeReaderLifecycleTest {
                     assertFalse("Round $round rotation must dismiss open bubble popup", bubbleController.isOpen)
                     assertNull(
                         "Round $round activeFallbackBubbleBitmap reference must be cleared on rotation",
-                        fieldOf<RetainedBitmap?>(activity, "activeFallbackBubbleBitmap"),
+                        magnifierController.activeFallbackBubbleBitmap,
                     )
                     assertTrue("Round $round fallback bubble owner must be released", bubbleRetained.isOwnerReleased)
                     assertFalse("Round $round bitmap must wait for active bg lease before recycle", bubbleBmp.isRecycled)
@@ -488,7 +488,7 @@ class NativeReaderLifecycleTest {
                         @Suppress("DEPRECATION")
                         activity.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
                         shadowOf(Looper.getMainLooper()).idle()
-                        assertNull(fieldOf<RetainedBitmap?>(activity, "freeLoupeHdBitmap"))
+                        assertNull(magnifierController.freeLoupeHdBitmap)
                         assertTrue("Round $round trimMemory must release freeLoupeHdBitmap", loupeRetained.isOwnerReleased)
                         assertTrue("Round $round trimMemory must recycle freeLoupeHdBitmap", loupeBmp.isRecycled)
                     }
@@ -500,11 +500,11 @@ class NativeReaderLifecycleTest {
 
                 assertNull(
                     "onDestroy must clear activeFallbackBubbleBitmap",
-                    fieldOf<RetainedBitmap?>(activity, "activeFallbackBubbleBitmap"),
+                    magnifierController.activeFallbackBubbleBitmap,
                 )
                 assertNull(
                     "onDestroy must clear freeLoupeHdBitmap",
-                    fieldOf<RetainedBitmap?>(activity, "freeLoupeHdBitmap"),
+                    magnifierController.freeLoupeHdBitmap,
                 )
             }
 
@@ -662,12 +662,6 @@ class NativeReaderLifecycleTest {
         val field = target.javaClass.getDeclaredField(name)
         field.isAccessible = true
         return field.get(target) as T
-    }
-
-    private fun setField(target: Any, name: String, value: Any?) {
-        val field = target.javaClass.getDeclaredField(name)
-        field.isAccessible = true
-        field.set(target, value)
     }
 
     private fun waitUntil(timeoutSeconds: Long = 8, condition: () -> Boolean) {

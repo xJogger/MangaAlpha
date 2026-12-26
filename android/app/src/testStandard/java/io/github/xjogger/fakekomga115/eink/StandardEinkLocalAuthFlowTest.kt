@@ -16,6 +16,7 @@ import io.github.xjogger.fakekomga115.EinkBookshelfActivity
 import io.github.xjogger.fakekomga115.MainActivity
 import io.github.xjogger.fakekomga115.SettingsActivity
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs
+import io.github.xjogger.fakekomga115.shell.EndpointSession
 import io.github.xjogger.fakekomga115.shell.LocalTestHttpServer
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.shell.ServerHttp
@@ -187,7 +188,8 @@ class StandardEinkLocalAuthFlowTest {
             invokePrivate(activity, "handleLogout")
             waitUntil { stageOf(activity) is EinkAppStage.Login }
 
-            val cookiesAfterLogout = ServerHttp.cookies(origin.url + "/admin/api/auth/login", true)
+            val localEndpoint = EndpointSession.localEmbedded(origin)
+            val cookiesAfterLogout = ServerHttp.cookies(localEndpoint, origin.url + "/admin/api/auth/login")
             assertTrue(
                 "Logout in LOCAL mode must preserve fk115_mobile_guard; got=$cookiesAfterLogout",
                 cookiesAfterLogout.contains("${ServerHttp.GUARD}=$GUARD_TOKEN"),
@@ -225,7 +227,7 @@ class StandardEinkLocalAuthFlowTest {
             val prefs = AppBootstrapPrefs(app)
             assertEquals(AppBootstrapPrefs.Mode.LOCAL, prefs.mode())
             assertTrue(prefs.isEinkMode())
-            val cookiesAfterSwitch = ServerHttp.cookies(origin.url + "/admin/api/auth/login", true)
+            val cookiesAfterSwitch = ServerHttp.cookies(localEndpoint, origin.url + "/admin/api/auth/login")
             assertTrue(
                 "handleSwitchServer in LOCAL mode must retain fk115_mobile_guard; got=$cookiesAfterSwitch",
                 cookiesAfterSwitch.contains("${ServerHttp.GUARD}=$GUARD_TOKEN"),

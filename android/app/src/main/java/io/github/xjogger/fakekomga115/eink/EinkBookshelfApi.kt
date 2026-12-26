@@ -3,6 +3,7 @@ package io.github.xjogger.fakekomga115.eink
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
+import io.github.xjogger.fakekomga115.shell.EndpointSession
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import io.github.xjogger.fakekomga115.shell.TofuCertificateUntrustedException
@@ -31,6 +32,7 @@ internal class EinkBookshelfApi(
     private val httpClient: OkHttpClient = ServerHttp.client(),
     private val isLocal: Boolean = false,
 ) {
+    private val endpoint = EndpointSession(origin, isLocal)
     private val baseHttpUrl: HttpUrl = origin.url.toHttpUrl()
 
     suspend fun authStatus(): EinkAuthStatus {
@@ -331,7 +333,7 @@ internal class EinkBookshelfApi(
             .header("Accept", "application/json")
             .header("X-FK115-UI", "1")
 
-        val cookie = ServerHttp.cookies(urlString, isLocal)
+        val cookie = ServerHttp.cookies(endpoint, urlString)
         if (cookie.isNotEmpty()) {
             builder.header("Cookie", cookie)
         }
@@ -363,7 +365,7 @@ internal class EinkBookshelfApi(
         }
         try {
             call.execute().use { response ->
-                ServerHttp.acceptCookies(urlString, isLocal, response.headers.toMultimap())
+                ServerHttp.acceptCookies(endpoint, urlString, response.headers.toMultimap())
                 val status = response.code
                 if (status == 204 && allowNoContent) {
                     return@withContext ""

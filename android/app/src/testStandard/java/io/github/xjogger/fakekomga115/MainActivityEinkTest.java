@@ -136,7 +136,8 @@ public class MainActivityEinkTest {
         String script = ReaderLaunchInterceptor.SPA_SCRIPT;
         Pattern newerSyntax = Pattern.compile("\\?\\.|\\?\\?|=>|\\.\\.\\.|\\b(?:const|let)\\s|`|\\s+of\\s+");
         assertFalse(newerSyntax.matcher(script).find());
-        assertTrue(script.contains("bridge && bridge.isEinkMode()"));
+        assertTrue(script.contains("var canonical ="));
+        assertFalse("Retired short /reader/book/ e-ink link hook must stay removed", script.contains("shortEink"));
         assertTrue(script.contains("intercept('pushState')"));
         assertTrue(script.contains("intercept('replaceState')"));
     }

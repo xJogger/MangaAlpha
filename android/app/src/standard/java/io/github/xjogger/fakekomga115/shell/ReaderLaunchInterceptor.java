@@ -66,12 +66,6 @@ public final class ReaderLaunchInterceptor {
         }
     }
 
-    public static boolean isShortBookLink(Uri uri) {
-        List<String> parts = uri.getPathSegments();
-        return parts.size() == 3 && "reader".equals(parts.get(0)) && "book".equals(parts.get(1))
-                && parts.get(2).matches("[A-Za-z0-9_-]+");
-    }
-
     private static Request parse(ReaderPreferences.Session session, Uri uri, boolean einkMode) {
         List<String> parts = uri.getPathSegments();
         if (parts.size() != 5 || !"reader".equals(parts.get(0)) || !"series".equals(parts.get(1))
@@ -137,10 +131,7 @@ public final class ReaderLaunchInterceptor {
             try {
               var url = new URL(target, location.href);
               var canonical = /^\\/reader\\/series\\/[^/]+\\/book\\/[^/]+\\/?$/.test(url.pathname);
-              var bridge = window.MangaAlphaAndroid;
-              var shortEink = bridge && bridge.isEinkMode() &&
-                /^\\/reader\\/book\\/[^/]+\\/?$/.test(url.pathname);
-              return url.origin === location.origin && (canonical || shortEink) &&
+              return url.origin === location.origin && canonical &&
                 window.prompt('mangaalpha:open-reader', url.href) === 'handled';
             } catch (_) { return false; }
           }

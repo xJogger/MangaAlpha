@@ -4,10 +4,8 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Insets;
@@ -15,7 +13,6 @@ import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.IBinder;
 import android.text.InputType;
 import android.view.View;
 import android.view.Window;
@@ -34,6 +31,7 @@ import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.CellularNetworkGuard;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
 import io.github.xjogger.fakekomga115.shell.EinkDeviceProbe;
+import io.github.xjogger.fakekomga115.shell.EmbeddedServerBinding;
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
 import io.github.xjogger.fakekomga115.shell.ServerOrigin;
 import io.github.xjogger.fakekomga115.shell.StandardDiagnosticsLog;
@@ -111,8 +109,7 @@ public final class SettingsActivity extends Activity {
     private final ExecutorService probeExecutor = Executors.newSingleThreadExecutor();
     private final SharedPreferences.OnSharedPreferenceChangeListener bootstrapListener = (prefs, key) -> applyMode();
 
-    private ReaderService.LocalBinder service;
-    private boolean bound;
+    private EmbeddedServerBinding localBinding;
     private boolean updatingUi;
     private String pendingExportText;
     private String primaryLanUrl = "";
@@ -129,26 +126,27 @@ public final class SettingsActivity extends Activity {
     private boolean pendingDownloadAfterPerm;
     private boolean probeBusy;
 
-    private final ReaderService.Observer observer = (instance, message) -> {
-        refreshUi();
-        refreshReaderPreference(false);
-        if (instance != null && !updateCheckedOnConnect) {
-            updateCheckedOnConnect = true;
-            requestUpdateStatus(false);
+    private final EmbeddedServerBinding.Listener localServerListener = new EmbeddedServerBinding.Listener() {
+        @Override
+        public void onStateChanged(Instance instance, String message) {
+            refreshUi();
+            refreshReaderPreference(false);
+            if (instance != null && !updateCheckedOnConnect) {
+                updateCheckedOnConnect = true;
+                requestUpdateStatus(false);
+            }
         }
-    };
-    private final ServiceConnection connection = new ServiceConnection() {
-        @Override public void onServiceConnected(ComponentName name, IBinder binder) {
-            if (!isLocal() || !bound || !(binder instanceof ReaderService.LocalBinder)) return;
-            service = (ReaderService.LocalBinder) binder;
-            service.watch(observer);
-        }
-        @Override public void onServiceDisconnected(ComponentName name) {
-            service = null;
+
+        @Override
+        public void onDisconnected() {
             refreshUi();
             refreshReaderPreference(false);
         }
     };
+
+    private ReaderService.LocalBinder localService() {
+        return localBinding != null ? localBinding.getBinder() : null;
+    }
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -299,9 +297,12 @@ public final class SettingsActivity extends Activity {
         startBtn.setOnClickListener(v -> {
             if (!isLocal()) return;
             try {
-                startForegroundService(new Intent(this, ReaderService.class));
-                if (!bound) connectLocal();
-                if (service != null) service.startIfStopped();
+                if (localBinding == null || localBinding.isClosed()) {
+                    localBinding = EmbeddedServerBinding.startAndBind(
+                            this, "manual_start", true, localServerListener);
+                } else {
+                    localBinding.startServiceAndEnsureRunning();
+                }
             } catch (Throwable t) {
                 DiagnosticsLog.append(this, "error", "android_service", "manual_start",
                         t.getClass().getSimpleName(), t.getMessage());
@@ -313,7 +314,8 @@ public final class SettingsActivity extends Activity {
         stopBtn.setOnClickListener(v -> {
             if (!isLocal()) return;
             try {
-                if (service != null) service.stopNow();
+                ReaderService.LocalBinder svc = localService();
+                if (svc != null) svc.stopNow();
                 else stopService(new Intent(this, ReaderService.class));
             } catch (Throwable t) {
                 DiagnosticsLog.append(this, "error", "android_service", "manual_stop",
@@ -453,8 +455,9 @@ public final class SettingsActivity extends Activity {
         verboseSwitch.setTextColor(textColor);
         verboseSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (updatingUi) return;
-            if (service != null) {
-                service.setDiagnosticsVerbose(isChecked, this::refreshDiagnosticsPreview);
+            ReaderService.LocalBinder svc = localService();
+            if (svc != null) {
+                svc.setDiagnosticsVerbose(isChecked, this::refreshDiagnosticsPreview);
             } else {
                 Toast.makeText(this, "服务未运行，启动后可切换详细模式", Toast.LENGTH_SHORT).show();
                 updatingUi = true;
@@ -474,7 +477,8 @@ public final class SettingsActivity extends Activity {
         shareDiagBtn.setOnClickListener(v -> shareDiagnosticsText());
         Button clearDiagBtn = makeRowButton("清空日志");
         clearDiagBtn.setOnClickListener(v -> {
-            StandardDiagnosticsLog.clearAll(this, service != null ? service.getInstance() : null);
+            ReaderService.LocalBinder svc = localService();
+            StandardDiagnosticsLog.clearAll(this, svc != null ? svc.getInstance() : null);
             Toast.makeText(this, "诊断日志已清空", Toast.LENGTH_SHORT).show();
             refreshDiagnosticsPreview();
         });
@@ -542,7 +546,8 @@ public final class SettingsActivity extends Activity {
         boolean nextEink = bootstrap.isEinkMode();
         if (mode == next && address.equals(remoteAddress) && einkMode == nextEink) return;
         if (isLocal() && next != AppBootstrapPrefs.Mode.LOCAL) {
-            if (service != null) service.stopNow();
+            ReaderService.LocalBinder svc = localService();
+            if (svc != null) svc.stopNow();
             else stopService(new Intent(this, ReaderService.class));
             disconnectLocal();
         }
@@ -576,24 +581,25 @@ public final class SettingsActivity extends Activity {
     }
 
     private void connectLocal() {
-        if (isLocal() && !bound) {
-            bound = bindService(new Intent(this, ReaderService.class), connection, 0);
+        if (isLocal() && (localBinding == null || localBinding.isClosed())) {
+            localBinding = EmbeddedServerBinding.bindExisting(this, "settings_bind", localServerListener);
         }
     }
 
     private void disconnectLocal() {
-        if (service != null) service.unwatch(observer);
-        service = null;
-        if (bound) unbindService(connection);
-        bound = false;
+        if (localBinding != null) {
+            localBinding.close();
+            localBinding = null;
+        }
     }
 
     private ReaderPreferences.Session readerSession() {
         ServerOrigin target = null;
         try {
+            ReaderService.LocalBinder svc = localService();
             if (mode == AppBootstrapPrefs.Mode.REMOTE) target = ServerOrigin.parse(remoteAddress);
-            else if (isLocal() && service != null && service.getInstance() != null) {
-                target = ServerOrigin.parse(service.getInstance().origin());
+            else if (isLocal() && svc != null && svc.getInstance() != null) {
+                target = ServerOrigin.parse(svc.getInstance().origin());
             }
         } catch (IllegalArgumentException ignored) {}
         return new ReaderPreferences.Session(target, isLocal());
@@ -708,8 +714,9 @@ public final class SettingsActivity extends Activity {
             refreshUi();
             return;
         }
-        if (service != null) {
-            service.applyLanConfig(enabled, port, this::refreshUi);
+        ReaderService.LocalBinder svc = localService();
+        if (svc != null) {
+            svc.applyLanConfig(enabled, port, this::refreshUi);
         } else {
             getSharedPreferences(ReaderService.PREFS, MODE_PRIVATE).edit()
                     .putBoolean(ReaderService.KEY_LAN_ENABLED, enabled)
@@ -728,17 +735,18 @@ public final class SettingsActivity extends Activity {
         }
         updatingUi = true;
         try {
+            ReaderService.LocalBinder svc = localService();
             SharedPreferences prefs = getSharedPreferences(ReaderService.PREFS, MODE_PRIVATE);
-            boolean lanPref = service != null ? service.isLanEnabledPref() : prefs.getBoolean(ReaderService.KEY_LAN_ENABLED, false);
-            int lanPort = service != null ? service.getLanPortPref() : prefs.getInt(ReaderService.KEY_LAN_PORT, ReaderService.DEFAULT_LAN_PORT);
+            boolean lanPref = svc != null ? svc.isLanEnabledPref() : prefs.getBoolean(ReaderService.KEY_LAN_ENABLED, false);
+            int lanPort = svc != null ? svc.getLanPortPref() : prefs.getInt(ReaderService.KEY_LAN_PORT, ReaderService.DEFAULT_LAN_PORT);
 
-            if (service != null && service.isRunning()) {
-                Instance inst = service.getInstance();
+            if (svc != null && svc.isRunning()) {
+                Instance inst = svc.getInstance();
                 serviceStatusView.setText("运行中（本机回环：" + (inst != null ? inst.origin() : "-") + "）");
-            } else if (service != null && service.isStarting()) {
+            } else if (svc != null && svc.isStarting()) {
                 serviceStatusView.setText("正在启动本机书库…");
             } else {
-                serviceStatusView.setText(service != null ? service.getMessage() : "未连接到后台服务");
+                serviceStatusView.setText(svc != null ? svc.getMessage() : "未连接到后台服务");
             }
 
             lanSwitch.setChecked(lanPref);
@@ -746,9 +754,9 @@ public final class SettingsActivity extends Activity {
                 lanPortInput.setText(String.valueOf(lanPort));
             }
 
-            boolean lanActive = service != null && service.isLanActive();
-            int activePort = service != null ? service.getLanActivePort() : 0;
-            String lanErr = service != null ? service.getLanError() : "";
+            boolean lanActive = svc != null && svc.isLanActive();
+            int activePort = svc != null ? svc.getLanActivePort() : 0;
+            String lanErr = svc != null ? svc.getLanError() : "";
 
             if (lanActive) {
                 lanStatusView.setText("状态：已开启局域网监听（0.0.0.0:" + activePort + "）");
@@ -779,7 +787,7 @@ public final class SettingsActivity extends Activity {
                 }
             }
 
-            Instance inst = service != null ? service.getInstance() : null;
+            Instance inst = svc != null ? svc.getInstance() : null;
             verboseSwitch.setChecked(inst != null && inst.diagnosticsVerbose());
         } catch (Throwable t) {
             DiagnosticsLog.append(this, "error", "android_ui", "refresh_settings",
@@ -793,7 +801,8 @@ public final class SettingsActivity extends Activity {
     private void refreshDiagnosticsPreview() {
         if (isFinishing() || isDestroyed() || diagExecutor.isShutdown()) return;
         final int seq = diagSeq.incrementAndGet();
-        final Instance inst = service != null ? service.getInstance() : null;
+        final ReaderService.LocalBinder svc = localService();
+        final Instance inst = svc != null ? svc.getInstance() : null;
         final Context appCtx = getApplicationContext();
         try {
             diagExecutor.execute(() -> {
@@ -816,7 +825,8 @@ public final class SettingsActivity extends Activity {
 
     private void startSaveDiagnosticsDocument() {
         if (isFinishing() || isDestroyed() || diagExecutor.isShutdown()) return;
-        final Instance inst = service != null ? service.getInstance() : null;
+        final ReaderService.LocalBinder svc = localService();
+        final Instance inst = svc != null ? svc.getInstance() : null;
         final Context appCtx = getApplicationContext();
         try {
             diagExecutor.execute(() -> {
@@ -841,7 +851,8 @@ public final class SettingsActivity extends Activity {
 
     private void shareDiagnosticsText() {
         if (isFinishing() || isDestroyed() || diagExecutor.isShutdown()) return;
-        final Instance inst = service != null ? service.getInstance() : null;
+        final ReaderService.LocalBinder svc = localService();
+        final Instance inst = svc != null ? svc.getInstance() : null;
         final Context appCtx = getApplicationContext();
         try {
             diagExecutor.execute(() -> {
@@ -1092,8 +1103,9 @@ public final class SettingsActivity extends Activity {
             checkGitHub();
             return;
         }
-        if (service == null || !service.isRunning()) {
-            String cur = service != null ? service.getAppVersionName() : "";
+        ReaderService.LocalBinder svc = localService();
+        if (svc == null || !svc.isRunning()) {
+            String cur = svc != null ? svc.getAppVersionName() : "";
             updateStatusView.setText((cur.isEmpty() ? "" : "当前版本：" + cur + " · ") + "本机服务启动后可检查更新");
             return;
         }
@@ -1104,7 +1116,7 @@ public final class SettingsActivity extends Activity {
             updateStatusView.setText("正在检查 GitHub 最新版本（自动复用 Bangumi 网络代理配置）…");
         }
         int sequence = ++updateSequence;
-        service.checkUpdate(force, (json, error) -> {
+        svc.checkUpdate(force, (json, error) -> {
             if (!updateIsCurrent(sequence)) return;
             updateBusy = false;
             checkUpdateBtn.setEnabled(true);
@@ -1119,9 +1131,10 @@ public final class SettingsActivity extends Activity {
 
     private void applyUpdateStatusJson(String json, boolean manual) {
         try {
+            ReaderService.LocalBinder svc = localService();
             JSONObject obj = new JSONObject(json);
             String cur = obj.optString("currentVersion", "");
-            if (cur.isEmpty() && service != null) cur = service.getAppVersionName();
+            if (cur.isEmpty() && svc != null) cur = svc.getAppVersionName();
             String latest = obj.optString("latestVersion", "");
             boolean hasUpdate = obj.optBoolean("hasUpdate", false);
             String assetName = obj.optString("assetName", "");
@@ -1176,7 +1189,8 @@ public final class SettingsActivity extends Activity {
         final GitHubApkUpdater.Release release = remoteRelease;
         if (local && updateAssetUrl.isEmpty()) return;
         if (!local && (release == null || release.apk == null || release.checksums == null)) return;
-        if (local && (service == null || !service.isRunning())) {
+        final ReaderService.LocalBinder svc = localService();
+        if (local && (svc == null || !svc.isRunning())) {
             Toast.makeText(this, "请先启动本机书库服务", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -1244,7 +1258,7 @@ public final class SettingsActivity extends Activity {
             launchApkInstaller(apkFile);
         };
         if (local) {
-            service.downloadVerifiedUpdate(meteredApproved, updateLatestVersion, updateAssetName, onProgress, onComplete);
+            svc.downloadVerifiedUpdate(meteredApproved, updateLatestVersion, updateAssetName, onProgress, onComplete);
         } else {
             updateExecutor.execute(() -> {
                 try {

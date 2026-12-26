@@ -6,10 +6,8 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -23,11 +21,9 @@ import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.IBinder;
 import android.os.SystemClock;
 import android.text.InputType;
 import android.view.Gravity;
-import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -57,6 +53,7 @@ import io.github.xjogger.fakekomga115.reader.data.PersistedProgressEntry;
 import io.github.xjogger.fakekomga115.reader.data.ReaderProgressReplayer;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
+import io.github.xjogger.fakekomga115.shell.EmbeddedServerBinding;
 import io.github.xjogger.fakekomga115.shell.OriginWebRequests;
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore;
 import io.github.xjogger.fakekomga115.shell.ReaderLaunchInterceptor;
@@ -71,8 +68,6 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import java.util.Collections;
-import java.util.HashSet;
-import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -96,21 +91,18 @@ public final class MainActivity extends Activity {
     private LinearLayout viewerPane;
     private LinearLayout updateBanner;
     private String pendingUpdateBannerVersion;
-    private ReaderService.LocalBinder service;
-    private boolean bound;
+    private EmbeddedServerBinding localBinding;
     private ServerOrigin origin;
     private OriginWebRequests webRequests;
     private AppBootstrapPrefs bootstrap;
     private volatile AppBootstrapPrefs.Mode mode;
     private String configuredRemote;
     private boolean einkMode;
-    private boolean legacyShelf;
     private String registeredSession;
     private String registeringSession;
     private String loadingPreferenceSession;
     private String loadedPreferenceSession;
     private long loadedPreferenceAtMs;
-    private final Set<Integer> shelfKeys = new HashSet<>();
     private Uri retryUrl;
     private String failedUrl;
     private String mainFrameUrl;
@@ -135,18 +127,26 @@ public final class MainActivity extends Activity {
     private String pendingFolder;
     private ConnectivityManager.NetworkCallback networkCallback;
 
-    private final ReaderService.Observer observer = this::update;
-    private final ServiceConnection connection = new ServiceConnection() {
-        @Override public void onServiceConnected(ComponentName name, IBinder binder) {
-            if (!isLocal() || !bound || !(binder instanceof ReaderService.LocalBinder)) return;
-            service = (ReaderService.LocalBinder) binder;
-            service.watch(observer);
+    private final EmbeddedServerBinding.Listener localServerListener = new EmbeddedServerBinding.Listener() {
+        @Override
+        public void onStateChanged(Instance instance, String message) {
+            update(instance, message);
         }
-        @Override public void onServiceDisconnected(ComponentName name) {
-            service = null;
+
+        @Override
+        public void onDisconnected() {
             if (isLocal()) update(null, "本机书库已停止");
         }
+
+        @Override
+        public void onBindError(RuntimeException error) {
+            if (isLocal()) showStatus("本机书库启动失败，请重试或打开手机端设置。", true);
+        }
     };
+
+    private ReaderService.LocalBinder localService() {
+        return localBinding != null ? localBinding.getBinder() : null;
+    }
 
     private final class AndroidBridge {
         @JavascriptInterface
@@ -281,14 +281,9 @@ public final class MainActivity extends Activity {
         boolean nextEink = bootstrap.isEinkMode();
         if (mode == next && einkMode == nextEink
                 && (next != AppBootstrapPrefs.Mode.REMOTE || remote.equals(configuredRemote))) return;
-        if (einkMode && origin != null
-                && (next != AppBootstrapPrefs.Mode.REMOTE || !remote.equals(configuredRemote))) {
-            ReaderPreferences.Session previous = new ReaderPreferences.Session(origin, false);
-            String deviceId = bootstrap.deviceId();
-            preferencesIO.execute(() -> ReaderPreferences.registerDevice(previous, deviceId, deviceLabel(), false));
-        }
         if (isLocal() && next != AppBootstrapPrefs.Mode.LOCAL) {
-            if (service != null) service.stopNow();
+            ReaderService.LocalBinder svc = localService();
+            if (svc != null) svc.stopNow();
             else stopService(new Intent(this, ReaderService.class));
             disconnectLocal();
         }
@@ -357,22 +352,18 @@ public final class MainActivity extends Activity {
     private void startLocal() {
         if (!isLocal()) return;
         showStatus("正在启动本机书库…", false);
-        try {
-            Intent intent = new Intent(this, ReaderService.class);
-            startForegroundService(intent);
-            if (!bound) bound = bindService(intent, connection, Context.BIND_AUTO_CREATE);
-            if (service != null) service.startIfStopped();
-        } catch (RuntimeException e) {
-            DiagnosticsLog.append(this, "error", "android_service", "start", e.getClass().getSimpleName(), "");
-            showStatus("本机书库启动失败，请重试或打开手机端设置。", true);
+        if (localBinding == null || localBinding.isClosed()) {
+            localBinding = EmbeddedServerBinding.startAndBind(this, "start", false, localServerListener);
+        } else {
+            localBinding.startServiceAndEnsureRunning();
         }
     }
 
     private void disconnectLocal() {
-        if (service != null) service.unwatch(observer);
-        service = null;
-        if (bound) unbindService(connection);
-        bound = false;
+        if (localBinding != null) {
+            localBinding.close();
+            localBinding = null;
+        }
     }
 
     private void openSettings() {
@@ -396,7 +387,8 @@ public final class MainActivity extends Activity {
             showStatus("正在重新连接…", false);
             loadMainFrame(web, retryUrl.toString());
         } else if (isLocal()) {
-            Instance instance = service == null ? null : service.getInstance();
+            ReaderService.LocalBinder svc = localService();
+            Instance instance = svc == null ? null : svc.getInstance();
             if (instance != null) openWeb(ServerOrigin.parse(instance.origin()), instance.token());
             else startLocal();
         } else if (mode == AppBootstrapPrefs.Mode.REMOTE) {
@@ -500,7 +492,7 @@ public final class MainActivity extends Activity {
 
     private void openBrowserFallback() {
         if (browserFallback == null) return;
-        Uri address = Uri.parse(browserFallback.url + (einkMode ? "/eink" : "/"));
+        Uri address = Uri.parse(browserFallback.url + "/");
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, address));
         } catch (ActivityNotFoundException | SecurityException ignored) {
@@ -672,10 +664,6 @@ public final class MainActivity extends Activity {
         Uri uri = Uri.parse(url);
         if (!inside(uri)) return;
         String path = uri.getPath();
-        if (einkMode && "/eink".equals(path)) {
-            applySystemBarStyle(Color.WHITE, true);
-            return;
-        }
         if (path != null && path.startsWith("/reader")) {
             applySystemBarStyle(COLOR_READER_BG, false);
             return;
@@ -698,7 +686,8 @@ public final class MainActivity extends Activity {
         if (!isLocal()) return;
         if (instance == null) {
             destroyWeb();
-            showStatus(message, service == null || !service.isStarting());
+            ReaderService.LocalBinder svc = localService();
+            showStatus(message, svc == null || !svc.isStarting());
             return;
         }
         ServerOrigin target = ServerOrigin.parse(instance.origin());
@@ -737,7 +726,7 @@ public final class MainActivity extends Activity {
             String rawUserAgent = settings.getUserAgentString();
             int chromiumMajor = WebViewCompat.detectChromiumMajor(rawUserAgent, webViewPackage);
             detectedChromiumMajor = chromiumMajor;
-            if (!einkMode && !legacyWebViewBypassed && WebViewCompat.isBelowSpaMinimum(chromiumMajor)) {
+            if (!legacyWebViewBypassed && WebViewCompat.isBelowSpaMinimum(chromiumMajor)) {
                 try { initializing.destroy(); } catch (UnsatisfiedLinkError | RuntimeException ignored) {}
                 DiagnosticsLog.append(this, "warn", "android_webview", "legacy_kernel_prompt",
                         "CHROMIUM_" + chromiumMajor, "below_spa_min=" + WebViewCompat.MIN_SPA_CHROMIUM_MAJOR);
@@ -764,13 +753,8 @@ public final class MainActivity extends Activity {
         origin = target;
         redirects = 0;
         web = view;
-        if (einkMode) {
-            view.setBackgroundColor(Color.WHITE);
-            applySystemBarStyle(Color.WHITE, true);
-        } else {
-            boolean night = isSystemNightMode();
-            applySystemBarStyle(night ? COLOR_DARK_BG : COLOR_LIGHT_BG, !night);
-        }
+        boolean night = isSystemNightMode();
+        applySystemBarStyle(night ? COLOR_DARK_BG : COLOR_LIGHT_BG, !night);
         attachViewer(view);
         showStatus(local ? "正在连接本机书库…" : "正在连接远端服务器…", false);
         OriginWebRequests requests = new OriginWebRequests(this, target, local, userAgent, bootstrap.deviceId(), new OriginWebRequests.Navigation() {
@@ -792,8 +776,8 @@ public final class MainActivity extends Activity {
                     } else if (++redirects > 5) {
                         mainFrameUrl = from.toString();
                         connectionFailed(view, from, "REDIRECT_LOOP");
-                    } else if ((!einkMode && isWebReaderPage(from.toString()))
-                            || !reader.open(MainActivity.this, target, to, local, einkMode)) {
+                    } else if (isWebReaderPage(from.toString())
+                            || !reader.open(MainActivity.this, target, to, local, false)) {
                         loadMainFrame(view, to.toString());
                     } else {
                         String currentUrl = view.getUrl();
@@ -827,7 +811,8 @@ public final class MainActivity extends Activity {
                         new AlertDialog.Builder(MainActivity.this).setMessage("停止本机书库和后台任务？")
                             .setNegativeButton("取消", null)
                             .setPositiveButton("停止", (dialog, action) -> {
-                                if (service != null) service.stopNow();
+                                ReaderService.LocalBinder svc = localService();
+                                if (svc != null) svc.stopNow();
                                 else stopService(new Intent(MainActivity.this, ReaderService.class));
                                 finish();
                             }).show();
@@ -838,8 +823,8 @@ public final class MainActivity extends Activity {
                     redirects = 0;
                     failedUrl = null;
                 }
-                if ((einkMode || !isWebReaderPage(current.getUrl()))
-                        && reader.open(MainActivity.this, target, uri, local, einkMode)) {
+                if (!isWebReaderPage(current.getUrl())
+                        && reader.open(MainActivity.this, target, uri, local, false)) {
                     return true;
                 }
                 mainFrameUrl = uri.toString();
@@ -875,14 +860,6 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 if (url.equals(mainFrameUrl)) return;
-                String path = Uri.parse(url).getPath();
-                // The login SPA replaces history in place, so /eink needs a document load after login.
-                if (einkMode && !legacyShelf && isAuthPage(mainFrameUrl) && ("/eink".equals(path) || "/".equals(path))) {
-                    redirects = 0;
-                    failedUrl = null;
-                    loadMainFrame(current, "/eink".equals(path) ? url : target.url + "/eink");
-                    return;
-                }
                 registerDevice(current, target, local);
                 if (ReaderLaunchInterceptor.available() && !isWebReaderPage(url)) {
                     refreshReaderPreference();
@@ -904,7 +881,7 @@ public final class MainActivity extends Activity {
                     mainFramePageFinished = true;
                     if (!uiScriptSyntaxError || syntaxErrorOverlayDismissed || legacyWebViewBypassed) {
                         frame.removeView(statusPane);
-                    } else if (!einkMode && !isWebReaderPage(url) && !isEinkPage(url)) {
+                    } else if (!isWebReaderPage(url)) {
                         showLegacyWebViewGuidance(target, guard, local, detectedChromiumMajor, true);
                     }
                     syncUpdateBannerAttachment();
@@ -922,12 +899,12 @@ public final class MainActivity extends Activity {
                             replayPendingProgress(null);
                         }
                         current.evaluateJavascript(ReaderLaunchInterceptor.SPA_SCRIPT, null);
-                        if (shouldInjectLegacyReaderReturn(local, einkMode && !legacyShelf, url) && readerReturnScript != null) {
+                        if (shouldInjectLegacyReaderReturn(local, url) && readerReturnScript != null) {
                             current.evaluateJavascript(readerReturnScript, null);
                         }
                     }
-                    if (!einkMode && !legacyWebViewBypassed && pageConsoleSyntaxError && !uiScriptSyntaxError
-                            && !syntaxErrorOverlayDismissed && !isWebReaderPage(url) && !isEinkPage(url)) {
+                    if (!legacyWebViewBypassed && pageConsoleSyntaxError && !uiScriptSyntaxError
+                            && !syntaxErrorOverlayDismissed && !isWebReaderPage(url)) {
                         verifySpaAppMountedAfterSyntaxError(current, target, guard, local, url);
                     }
                 }
@@ -943,7 +920,7 @@ public final class MainActivity extends Activity {
         });
         web.setWebChromeClient(new WebChromeClient() {
             @Override public boolean onConsoleMessage(ConsoleMessage consoleMessage) {
-                if (consoleMessage != null && web == view && !einkMode && !legacyWebViewBypassed
+                if (consoleMessage != null && web == view && !legacyWebViewBypassed
                         && consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
                     String msg = consoleMessage.message();
                     String sourceId = consoleMessage.sourceId();
@@ -951,8 +928,7 @@ public final class MainActivity extends Activity {
                     boolean knownModernChromium = detectedChromiumMajor >= WebViewCompat.MIN_SPA_CHROMIUM_MAJOR;
                     if (sameOriginSource && WebViewCompat.isFatalUiSyntaxError(sourceId, msg)) {
                         pageConsoleSyntaxError = true;
-                        if (!syntaxErrorOverlayDismissed
-                                && !isWebReaderPage(mainFrameUrl) && !isEinkPage(mainFrameUrl)) {
+                        if (!syntaxErrorOverlayDismissed && !isWebReaderPage(mainFrameUrl)) {
                             if (knownModernChromium) {
                                 if (mainFramePageFinished && mainFrameUrl != null) {
                                     verifySpaAppMountedAfterSyntaxError(view, target, guard, local, mainFrameUrl);
@@ -966,7 +942,7 @@ public final class MainActivity extends Activity {
                         }
                     } else if (WebViewCompat.isSyntaxErrorMessage(msg)
                             && (sourceId == null || sourceId.isEmpty() || sameOriginSource)
-                            && !isWebReaderPage(mainFrameUrl) && !isEinkPage(mainFrameUrl)) {
+                            && !isWebReaderPage(mainFrameUrl)) {
                         pageConsoleSyntaxError = true;
                         if (mainFramePageFinished && !syntaxErrorOverlayDismissed && mainFrameUrl != null) {
                             verifySpaAppMountedAfterSyntaxError(view, target, guard, local, mainFrameUrl);
@@ -1042,17 +1018,8 @@ public final class MainActivity extends Activity {
                     Uri destination = defaultValue == null ? null : Uri.parse(defaultValue);
                     boolean sameOrigin = web == view && target.contains(url) && target.contains(view.getUrl())
                             && destination != null && target.contains(destination);
-                    boolean shortLink = sameOrigin && einkMode && ReaderLaunchInterceptor.isShortBookLink(destination);
-                    boolean handled = shortLink
-                            || (sameOrigin && reader.open(MainActivity.this, target, destination, local, einkMode));
+                    boolean handled = sameOrigin && reader.open(MainActivity.this, target, destination, local, false);
                     result.confirm(handled ? "handled" : "");
-                    if (shortLink) view.post(() -> {
-                        if (web == view) {
-                            redirects = 0;
-                            failedUrl = null;
-                            loadMainFrame(view, destination.toString());
-                        }
-                    });
                     return true;
                 }
                 if (!isInsideUrl(url) || isFinishing() || isDestroyed()) {
@@ -1095,7 +1062,7 @@ public final class MainActivity extends Activity {
         Runnable load = () -> {
             if (web == view) {
                 // The previous remote device registration may still mark this device as e-ink.
-                loadMainFrame(view, target.url + (local ? "/" : einkMode ? "/eink" : "/?standard=1"));
+                loadMainFrame(view, target.url + (local ? "/" : "/?standard=1"));
             }
         };
         if (local) {
@@ -1132,37 +1099,14 @@ public final class MainActivity extends Activity {
         if (session.key.equals(registeredSession) || session.key.equals(registeringSession)) return;
         registeringSession = session.key;
         String deviceId = bootstrap.deviceId();
-        boolean eink = einkMode;
         preferencesIO.execute(() -> {
-            boolean registered = ReaderPreferences.registerDevice(session, deviceId, deviceLabel(), eink);
+            boolean registered = ReaderPreferences.registerDevice(session, deviceId, deviceLabel(), false);
             runOnUiThread(() -> {
                 if (web != current || !session.key.equals(registeringSession)) return;
                 registeringSession = null;
                 if (registered) registeredSession = session.key;
             });
         });
-    }
-
-    @Override public boolean dispatchKeyEvent(KeyEvent event) {
-        int code = event.getKeyCode();
-        if (event.getAction() == KeyEvent.ACTION_UP && shelfKeys.remove(code)) return true;
-        if (einkMode && web != null && origin != null && web.isShown() && statusPane.getParent() != frame
-                && isEinkShelf(web.getUrl())
-                && event.getAction() == KeyEvent.ACTION_DOWN) {
-            String direction = switch (code) {
-                case KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_VOLUME_UP -> "prev";
-                case KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_VOLUME_DOWN -> "next";
-                default -> null;
-            };
-            if (direction != null) {
-                if (event.getRepeatCount() == 0) {
-                    shelfKeys.add(code);
-                    web.evaluateJavascript("window.__fk115EinkKey && window.__fk115EinkKey('" + direction + "')", null);
-                }
-                return true;
-            }
-        }
-        return super.dispatchKeyEvent(event);
     }
 
     private void attachViewer(WebView current) {
@@ -1289,7 +1233,7 @@ public final class MainActivity extends Activity {
                         + "if(c.length===1&&c[0].className&&c[0].className.indexOf('boot-splash')!==-1)return 'unmounted';"
                         + "return 'mounted';})()",
                 result -> {
-                    if (web != current || einkMode || legacyWebViewBypassed || syntaxErrorOverlayDismissed
+                    if (web != current || legacyWebViewBypassed || syntaxErrorOverlayDismissed
                             || !url.equals(mainFrameUrl)) return;
                     String state = result == null ? "" : result.replace("\"", "").trim();
                     if ("unmounted".equals(state)) {
@@ -1302,21 +1246,7 @@ public final class MainActivity extends Activity {
     }
 
     static boolean shouldInjectLegacyReaderReturn(boolean local, String url) {
-        return shouldInjectLegacyReaderReturn(local, false, url);
-    }
-
-    static boolean shouldInjectLegacyReaderReturn(boolean local, boolean einkMode, String url) {
-        return !local && !einkMode && !isWebReaderPage(url) && !isEinkPage(url);
-    }
-
-    static boolean isEinkPage(String address) {
-        if (address == null) return false;
-        String path = Uri.parse(address).getPath();
-        return "/eink".equals(path) || (path != null && path.startsWith("/eink/"));
-    }
-
-    private static boolean isEinkShelf(String address) {
-        return address != null && "/eink".equals(Uri.parse(address).getPath());
+        return !local && !isWebReaderPage(url);
     }
 
     private static boolean isAuthPage(String address) {
@@ -1342,11 +1272,6 @@ public final class MainActivity extends Activity {
 
     private void connectionFailed(WebView current, Uri url, String code) {
         if (web != current || !inside(url) || !url.toString().equals(mainFrameUrl)) return;
-        if (einkMode && !legacyShelf && "HTTP_404".equals(code) && "/eink".equals(url.getPath())) {
-            legacyShelf = true;
-            loadMainFrame(current, origin.url + "/");
-            return;
-        }
         retryUrl = "GUARD_COOKIE".equals(code) ? null : url;
         if (url.toString().equals(failedUrl)) return;
         failedUrl = url.toString();
@@ -1364,7 +1289,6 @@ public final class MainActivity extends Activity {
     private void destroyWeb() {
         dismissActiveJsDialog();
         reader.clear();
-        legacyShelf = false;
         registeredSession = null;
         registeringSession = null;
         loadingPreferenceSession = null;
@@ -1432,13 +1356,12 @@ public final class MainActivity extends Activity {
         }
         pendingUpdateBannerVersion = cleanVersion;
         hideUpdateBannerView();
-        boolean mono = einkMode;
-        boolean dark = !mono && isSystemNightMode();
-        int bgColor = mono ? Color.WHITE : (dark ? 0xFF232938 : 0xFFFFFFFF);
-        int borderColor = mono ? Color.BLACK : (dark ? 0xFF3A445C : 0xFFD0D7E2);
-        int textColor = mono ? Color.BLACK : (dark ? 0xFFEEF1F7 : 0xFF141923);
-        int accentColor = mono ? Color.BLACK : (dark ? 0xFF7CB4FF : 0xFF1B5FCC);
-        int mutedColor = mono ? Color.BLACK : (dark ? 0xFF9AA4B8 : 0xFF4E5A6E);
+        boolean dark = isSystemNightMode();
+        int bgColor = dark ? 0xFF232938 : 0xFFFFFFFF;
+        int borderColor = dark ? 0xFF3A445C : 0xFFD0D7E2;
+        int textColor = dark ? 0xFFEEF1F7 : 0xFF141923;
+        int accentColor = dark ? 0xFF7CB4FF : 0xFF1B5FCC;
+        int mutedColor = dark ? 0xFF9AA4B8 : 0xFF4E5A6E;
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -1448,8 +1371,8 @@ public final class MainActivity extends Activity {
         bar.setPadding(dp(12), dp(8), dp(8), dp(8));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(bgColor);
-        bg.setCornerRadius(mono ? 0f : dp(12));
-        bg.setStroke(Math.max(1, dp(mono ? 2 : 1)), borderColor);
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(Math.max(1, dp(1)), borderColor);
         bar.setBackground(bg);
 
         TextView label = new TextView(this);

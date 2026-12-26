@@ -94,11 +94,22 @@ public class StandardEinkBridgeAndCookieStoreTest {
         assertNotNull(remoteCookie);
         assertTrue(remoteCookie.contains("fk115_session=mirror-sess-1"));
 
-        // Verify ServerHttp.cookies preserves fk115_mobile_guard ONLY when isLocal=true.
-        String localWithGuard = ServerHttp.cookies(LOCAL_URL + "/api/v1/series", true);
-        assertTrue("isLocal=true must retain fk115_mobile_guard", localWithGuard.contains(ServerHttp.GUARD + "=local-guard-token"));
-        String localWithoutGuard = ServerHttp.cookies(LOCAL_URL + "/api/v1/series", false);
-        assertFalse("isLocal=false must strip fk115_mobile_guard", localWithoutGuard.contains(ServerHttp.GUARD));
+        // Verify ServerHttp.cookies preserves fk115_mobile_guard ONLY when isLocalEmbedded=true and same-origin.
+        EndpointSession localEndpoint = EndpointSession.localEmbedded(ServerOrigin.parse(LOCAL_URL));
+        EndpointSession remoteEndpoint = EndpointSession.remote(ServerOrigin.parse(LOCAL_URL));
+        String localWithGuard = ServerHttp.cookies(localEndpoint, LOCAL_URL + "/api/v1/series");
+        assertTrue("isLocalEmbedded=true must retain fk115_mobile_guard", localWithGuard.contains(ServerHttp.GUARD + "=local-guard-token"));
+        String localWithoutGuard = ServerHttp.cookies(remoteEndpoint, LOCAL_URL + "/api/v1/series");
+        assertFalse("isLocalEmbedded=false must strip fk115_mobile_guard", localWithoutGuard.contains(ServerHttp.GUARD));
+
+        // Cross-origin URL passed with a local EndpointSession must still strip fk115_mobile_guard.
+        PlatformCookieStore.setCookie(REMOTE_URL, ServerHttp.GUARD + "=forged-remote-guard; Path=/; HttpOnly");
+        String crossOriginStripped = ServerHttp.cookies(localEndpoint, REMOTE_URL + "/api/v1/series");
+        assertFalse("local EndpointSession must strip fk115_mobile_guard on cross-origin URL",
+                crossOriginStripped.contains(ServerHttp.GUARD));
+        assertTrue("cross-origin session cookie stays intact while guard is stripped",
+                crossOriginStripped.contains("fk115_session=mirror-sess-1"));
+        PlatformCookieStore.setCookie(REMOTE_URL, ServerHttp.GUARD + "=; Path=/; Max-Age=0");
 
         // Re-initializing from SharedPreferences mirror without WebView recovers persisted cookies.
         PlatformCookieStore.resetMemoryForTest();
@@ -111,7 +122,7 @@ public class StandardEinkBridgeAndCookieStoreTest {
         // clearOrigin removes only matching origin cookies.
         PlatformCookieStore.clearOrigin(ServerOrigin.parse(REMOTE_URL));
         assertNull(PlatformCookieStore.getCookieHeader(REMOTE_URL + "/api/v1/series"));
-        assertTrue(ServerHttp.cookies(LOCAL_URL + "/api/v1/series", true).contains(ServerHttp.GUARD + "=local-guard-token"));
+        assertTrue(ServerHttp.cookies(localEndpoint, LOCAL_URL + "/api/v1/series").contains(ServerHttp.GUARD + "=local-guard-token"));
     }
 
     @Test
@@ -334,7 +345,9 @@ public class StandardEinkBridgeAndCookieStoreTest {
         shadowOf(Looper.getMainLooper()).idle();
         PlatformCookieStore.reconcileWithCookieManager(LOCAL_URL);
 
-        String afterReconcile = ServerHttp.cookies(LOCAL_URL + "/api/v1/series", true);
+        EndpointSession localEndpoint = EndpointSession.localEmbedded(ServerOrigin.parse(LOCAL_URL));
+        EndpointSession remoteAsLocalEndpoint = EndpointSession.localEmbedded(ServerOrigin.parse(REMOTE_URL));
+        String afterReconcile = ServerHttp.cookies(localEndpoint, LOCAL_URL + "/api/v1/series");
         assertTrue("reconcileWithCookieManager must preserve fk115_mobile_guard",
                 afterReconcile.contains(ServerHttp.GUARD + "=guard-keep"));
         assertFalse("reconcileWithCookieManager must clear deleted fk115_session",
@@ -355,7 +368,7 @@ public class StandardEinkBridgeAndCookieStoreTest {
 
             // Verify mirror holds guard even with WebView unavailable.
             PlatformCookieStore.simulateWebViewUnavailableForTest = true;
-            String mirroredGuard = ServerHttp.cookies(LOCAL_URL + "/api/v1/series", true);
+            String mirroredGuard = ServerHttp.cookies(localEndpoint, LOCAL_URL + "/api/v1/series");
             assertTrue("LOCAL openWeb must dual-write fk115_mobile_guard to mirror",
                     mirroredGuard.contains(ServerHttp.GUARD + "=guard-from-openweb"));
             PlatformCookieStore.simulateWebViewUnavailableForTest = false;
@@ -368,9 +381,9 @@ public class StandardEinkBridgeAndCookieStoreTest {
 
             PlatformCookieStore.simulateWebViewUnavailableForTest = true;
             assertFalse("REMOTE openWeb must clear loopback fk115_mobile_guard from mirror",
-                    ServerHttp.cookies(LOCAL_URL + "/api/v1/series", true).contains(ServerHttp.GUARD));
+                    ServerHttp.cookies(localEndpoint, LOCAL_URL + "/api/v1/series").contains(ServerHttp.GUARD));
             assertFalse("REMOTE openWeb must clear remote fk115_mobile_guard from mirror",
-                    ServerHttp.cookies(REMOTE_URL + "/api/v1/series", true).contains(ServerHttp.GUARD));
+                    ServerHttp.cookies(remoteAsLocalEndpoint, REMOTE_URL + "/api/v1/series").contains(ServerHttp.GUARD));
             PlatformCookieStore.simulateWebViewUnavailableForTest = false;
         }
     }

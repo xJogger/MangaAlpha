@@ -1,3 +1,5 @@
+// INVARIANT(§6.4, §6.12)
+
 package io.github.xjogger.fakekomga115.shell;
 
 import android.content.Context;
@@ -5,8 +7,6 @@ import android.content.Context;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
@@ -76,24 +76,18 @@ public final class ServerHttp {
         }
     }
 
-    public static HttpURLConnection open(String address) throws IOException {
-        HttpURLConnection conn = (HttpURLConnection) new URL(address).openConnection();
-        conn.setInstanceFollowRedirects(false);
-        conn.setUseCaches(false);
-        conn.setConnectTimeout(10_000);
-        conn.setReadTimeout(20_000);
-        return conn;
-    }
-
-    public static HttpURLConnection open(ServerOrigin origin, String address) throws IOException {
-        if (!origin.contains(address)) throw new IOException("服务器地址与当前连接不一致");
-        return open(address);
-    }
-
-    public static String cookies(String address, boolean local) {
-        String header = PlatformCookieStore.getCookieHeader(address);
+    /**
+     * Returns the Cookie header for [requestUrl] scoped by [endpoint].
+     * `fk115_mobile_guard` is retained only when [endpoint.isLocalEmbedded] is true and
+     * [requestUrl] stays strictly within [endpoint.origin].
+     */
+    public static String cookies(EndpointSession endpoint, String requestUrl) {
+        if (endpoint == null || requestUrl == null || requestUrl.isEmpty()) return "";
+        String header = PlatformCookieStore.getCookieHeader(requestUrl);
         if (header == null) return "";
-        if (local) return header;
+        if (endpoint.isLocalEmbedded && endpoint.origin.contains(requestUrl)) {
+            return header;
+        }
         StringBuilder filtered = new StringBuilder();
         for (String item : header.split(";")) {
             String cookie = item.trim();
@@ -104,14 +98,22 @@ public final class ServerHttp {
         return filtered.toString();
     }
 
-    public static void acceptCookies(String address, boolean local, Map<String, List<String>> headers) {
+    /**
+     * Stores `Set-Cookie` headers for [requestUrl] scoped by [endpoint].
+     * `fk115_mobile_guard` is accepted only when [endpoint.isLocalEmbedded] is true and
+     * [requestUrl] stays strictly within [endpoint.origin].
+     */
+    public static void acceptCookies(
+            EndpointSession endpoint, String requestUrl, Map<String, List<String>> headers) {
+        if (endpoint == null || requestUrl == null || requestUrl.isEmpty() || headers == null) return;
+        boolean allowGuard = endpoint.isLocalEmbedded && endpoint.origin.contains(requestUrl);
         for (Map.Entry<String, List<String>> header : headers.entrySet()) {
             if (!"Set-Cookie".equalsIgnoreCase(header.getKey())) continue;
             List<String> values = header.getValue();
             for (int i = values.size() - 1; i >= 0; i--) {
                 String value = values.get(i);
-                if (local || !value.trim().startsWith(GUARD + "=")) {
-                    PlatformCookieStore.setCookie(address, value);
+                if (allowGuard || !value.trim().startsWith(GUARD + "=")) {
+                    PlatformCookieStore.setCookie(requestUrl, value);
                 }
             }
         }

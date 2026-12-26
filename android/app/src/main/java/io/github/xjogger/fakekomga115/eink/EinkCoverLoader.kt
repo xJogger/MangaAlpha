@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.util.LruCache
+import io.github.xjogger.fakekomga115.shell.EndpointSession
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import kotlinx.coroutines.CancellationException
@@ -323,8 +324,8 @@ internal class EinkCoverLoader(
                 .url(url)
                 .header("Accept", "image/*")
                 .header("X-FK115-UI", "1")
-            val local = isLocalProvider()
-            val cookie = ServerHttp.cookies(url, local)
+            val endpoint = EndpointSession(origin, isLocalProvider())
+            val cookie = ServerHttp.cookies(endpoint, url)
             if (cookie.isNotEmpty()) {
                 builder.header("Cookie", cookie)
             }
@@ -343,7 +344,7 @@ internal class EinkCoverLoader(
             }
             try {
                 call.execute().use { response ->
-                    ServerHttp.acceptCookies(url, local, response.headers.toMultimap())
+                    ServerHttp.acceptCookies(endpoint, url, response.headers.toMultimap())
                     val code = response.code
                     if (code == 503) {
                         return@withContext ProbeOutcome.Warming(response.header("Retry-After"))
