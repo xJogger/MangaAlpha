@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 var uuidV4RE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -327,6 +329,7 @@ func TestRemoteMountUnionAndUserCanMountPermissions(t *testing.T) {
 	for _, lib := range []Library{
 		{ID: "lib_loc", Name: "LocalLib", ProviderType: ProviderLocal, RootCID: "local:/comics", RootPath: "/comics", Enabled: true},
 		{ID: "lib_loc2", Name: "LocalLib2", ProviderType: ProviderLocal, RootCID: "local:/comics2", RootPath: "/comics2", Enabled: true},
+		{ID: "lib_phys", Name: "StandaloneLocal", ProviderType: ProviderLocal, RootCID: "local:/standalone", RootPath: "/standalone", Enabled: true},
 		{ID: "lib_rma", Name: "RemoteMALib", ProviderType: ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "T1", RootCID: "remotema:" + maAcct.ID + ":T1", Enabled: true},
 		{ID: "lib_suw", Name: "SuwayomiLib", ProviderType: ProviderSuwayomi, RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true},
 	} {
@@ -368,35 +371,59 @@ func TestRemoteMountUnionAndUserCanMountPermissions(t *testing.T) {
 		t.Fatalf("DeleteRemoteAccount for direct remote lib: err=%v", delErr)
 	}
 
-	// --- User can_mount & UserScope.CanMountLibrary ---
+	// --- User can_mount & UserScope.CanMountLibrary (strictly 1-Hop physical libraries only) ---
 	admin, err := store.UserByID(ctx, PrimaryAdminUserID)
 	if err != nil {
 		t.Fatalf("UserByID(admin): %v", err)
 	}
-	if !admin.Scope().CanMountLibrary(unionLib.ID) || admin.Scope().CanMountLibrary("") {
+	if !admin.Scope().CanMountLibrary("lib_phys") || admin.Scope().CanMountLibrary("") {
 		t.Fatalf("admin CanMountLibrary invariant failed")
 	}
 
-	// Restricted user: default fail-closed even for allowed libraries; unallowed library in MountableLibraryIDs is ignored.
+	// Non-physical libraries (union / suwayomi) MUST be rejected from MountableLibraryIDs while still allowed in AllowedLibraryIDs.
+	for _, nonPhysID := range []string{unionLib.ID, "lib_suw"} {
+		if _, err := store.CreateUser(ctx, CreateUserInput{
+			Username:            "badmount-" + nonPhysID,
+			Password:            "badmountpass123",
+			AllLibraries:        false,
+			AllowedLibraryIDs:   []string{nonPhysID},
+			MountableLibraryIDs: []string{nonPhysID},
+		}); !errors.Is(err, ErrLibraryNotMountable) {
+			t.Fatalf("CreateUser(mountable=%s) = %v, want ErrLibraryNotMountable", nonPhysID, err)
+		}
+	}
+
+	// Restricted user: default fail-closed even for allowed libraries; unallowed physical library in MountableLibraryIDs is ignored;
+	// union and suwayomi remain valid in AllowedLibraryIDs for normal browsing.
 	restricted, err := store.CreateUser(ctx, CreateUserInput{
 		Username:            "alice",
 		Password:            "alicepass123",
 		AllLibraries:        false,
-		AllowedLibraryIDs:   []string{unionLib.ID},
-		MountableLibraryIDs: []string{"lib_loc"}, // NOT in AllowedLibraryIDs -> must be ignored!
+		AllowedLibraryIDs:   []string{"lib_phys", unionLib.ID, "lib_suw"},
+		MountableLibraryIDs: []string{"lib_loc"}, // physical lib NOT in AllowedLibraryIDs -> must be ignored!
 	})
 	if err != nil {
 		t.Fatalf("CreateUser(alice): %v", err)
 	}
-	if len(restricted.MountableLibraryIDs) != 0 || restricted.Scope().CanMountLibrary(unionLib.ID) || restricted.Scope().CanMountLibrary("lib_loc") {
+	if len(restricted.MountableLibraryIDs) != 0 || restricted.Scope().CanMountLibrary("lib_phys") || restricted.Scope().CanMountLibrary("lib_loc") {
 		t.Fatalf("restricted user should fail closed on mount: %+v", restricted)
 	}
-
-	// Grant can_mount on authorized unionLib via SetUserLibraryCanMount.
-	if err := store.SetUserLibraryCanMount(ctx, restricted.ID, unionLib.ID, true); err != nil {
-		t.Fatalf("SetUserLibraryCanMount(allowed): %v", err)
+	// Granting can_mount=true on union or suwayomi MUST return ErrLibraryNotMountable.
+	for _, nonPhysID := range []string{unionLib.ID, "lib_suw"} {
+		if err := store.SetUserLibraryCanMount(ctx, restricted.ID, nonPhysID, true); !errors.Is(err, ErrLibraryNotMountable) {
+			t.Fatalf("SetUserLibraryCanMount(%s, true) = %v, want ErrLibraryNotMountable", nonPhysID, err)
+		}
+		badMount := []string{nonPhysID}
+		if _, err := store.UpdateUser(ctx, restricted.ID, UpdateUserInput{MountableLibraryIDs: &badMount}); !errors.Is(err, ErrLibraryNotMountable) {
+			t.Fatalf("UpdateUser(mountable=%s) = %v, want ErrLibraryNotMountable", nonPhysID, err)
+		}
 	}
-	// Granting can_mount on unauthorized library must fail closed.
+
+	// Grant can_mount on authorized physical lib_phys via SetUserLibraryCanMount.
+	if err := store.SetUserLibraryCanMount(ctx, restricted.ID, "lib_phys", true); err != nil {
+		t.Fatalf("SetUserLibraryCanMount(allowed physical): %v", err)
+	}
+	// Granting can_mount on unauthorized physical library must fail closed.
 	if err := store.SetUserLibraryCanMount(ctx, restricted.ID, "lib_loc", true); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("SetUserLibraryCanMount(unauthorized) = %v, want sql.ErrNoRows", err)
 	}
@@ -404,17 +431,31 @@ func TestRemoteMountUnionAndUserCanMountPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(reloaded.MountableLibraryIDs, []string{unionLib.ID}) || !reloaded.Scope().CanMountLibrary(unionLib.ID) || reloaded.Scope().CanMountLibrary("lib_loc") {
+	if !slices.Equal(reloaded.MountableLibraryIDs, []string{"lib_phys"}) || !reloaded.Scope().CanMountLibrary("lib_phys") || reloaded.Scope().CanMountLibrary("lib_loc") {
 		t.Fatalf("unexpected restricted user mount perms: %+v", reloaded)
 	}
 
-	// Updating AllowedLibraryIDs without MountableLibraryIDs preserves existing can_mount on surviving libraries.
-	newAllowed := []string{unionLib.ID, "lib_loc"}
+	// Defensive read-path filtering: if a legacy DB row has can_mount=1 on a union library,
+	// UserByID and ListUsers MUST filter it out of MountableLibraryIDs.
+	if _, err := store.db.ExecContext(ctx, `UPDATE user_library_access SET can_mount=1 WHERE user_id=? AND library_id=?`, restricted.ID, unionLib.ID); err != nil {
+		t.Fatalf("inject legacy union can_mount=1: %v", err)
+	}
+	reloadedLegacy, err := store.UserByID(ctx, restricted.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(reloadedLegacy.MountableLibraryIDs, []string{"lib_phys"}) {
+		t.Fatalf("UserByID leaked legacy non-physical can_mount=1: %v", reloadedLegacy.MountableLibraryIDs)
+	}
+
+	// Updating AllowedLibraryIDs without MountableLibraryIDs preserves existing physical can_mount
+	// and cleanly scrubs any legacy non-physical can_mount=1 row.
+	newAllowed := []string{"lib_phys", unionLib.ID, "lib_suw", "lib_loc"}
 	preserved, err := store.UpdateUser(ctx, restricted.ID, UpdateUserInput{AllowedLibraryIDs: &newAllowed})
 	if err != nil {
 		t.Fatalf("UpdateUser preserve can_mount: %v", err)
 	}
-	if !slices.Equal(preserved.MountableLibraryIDs, []string{unionLib.ID}) {
+	if !slices.Equal(preserved.MountableLibraryIDs, []string{"lib_phys"}) {
 		t.Fatalf("UpdateUser lost existing can_mount: %+v", preserved.MountableLibraryIDs)
 	}
 
@@ -427,23 +468,26 @@ func TestRemoteMountUnionAndUserCanMountPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser(bob): %v", err)
 	}
-	if allUser.Scope().CanMountLibrary(unionLib.ID) {
+	if allUser.Scope().CanMountLibrary("lib_phys") {
 		t.Fatalf("all_libraries normal user must still fail closed on CanMountLibrary by default")
 	}
-	if err := store.SetUserLibraryCanMount(ctx, allUser.ID, unionLib.ID, true); err != nil {
-		t.Fatalf("SetUserLibraryCanMount(allUser): %v", err)
+	if err := store.SetUserLibraryCanMount(ctx, allUser.ID, unionLib.ID, true); !errors.Is(err, ErrLibraryNotMountable) {
+		t.Fatalf("SetUserLibraryCanMount(allUser, union) = %v, want ErrLibraryNotMountable", err)
+	}
+	if err := store.SetUserLibraryCanMount(ctx, allUser.ID, "lib_phys", true); err != nil {
+		t.Fatalf("SetUserLibraryCanMount(allUser, physical): %v", err)
 	}
 	bobByName, _, err := store.UserByUsername(ctx, "bob")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bobByName.Scope().CanMountLibrary(unionLib.ID) || bobByName.Scope().CanMountLibrary("lib_loc") {
+	if !bobByName.Scope().CanMountLibrary("lib_phys") || bobByName.Scope().CanMountLibrary("lib_loc") {
 		t.Fatalf("unexpected all_libraries mount perms: %+v", bobByName)
 	}
 	// Editing unrelated field on all_libraries user preserves can_mount=1.
 	allowNSFW := true
 	bobAfterEdit, err := store.UpdateUser(ctx, allUser.ID, UpdateUserInput{AllowNSFW: &allowNSFW})
-	if err != nil || !bobAfterEdit.Scope().CanMountLibrary(unionLib.ID) {
+	if err != nil || !bobAfterEdit.Scope().CanMountLibrary("lib_phys") {
 		t.Fatalf("UpdateUser on all_libraries user dropped can_mount: %+v err=%v", bobAfterEdit, err)
 	}
 	// Switching all_libraries true -> false without AllowedLibraryIDs clears stale rows fail-closed.
@@ -452,7 +496,7 @@ func TestRemoteMountUnionAndUserCanMountPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateUser all_libraries=false: %v", err)
 	}
-	if len(bobRestricted.AllowedLibraryIDs) != 0 || len(bobRestricted.MountableLibraryIDs) != 0 || bobRestricted.Scope().CanMountLibrary(unionLib.ID) {
+	if len(bobRestricted.AllowedLibraryIDs) != 0 || len(bobRestricted.MountableLibraryIDs) != 0 || bobRestricted.Scope().CanMountLibrary("lib_phys") {
 		t.Fatalf("switching all_libraries false without allowed list must fail closed: %+v", bobRestricted)
 	}
 	// ListUsers reflects mountableLibraryIds accurately.
@@ -464,8 +508,8 @@ func TestRemoteMountUnionAndUserCanMountPermissions(t *testing.T) {
 	for _, u := range users {
 		if u.ID == restricted.ID {
 			foundAlice = true
-			if !slices.Equal(u.MountableLibraryIDs, []string{unionLib.ID}) {
-				t.Fatalf("ListUsers alice mountableLibraryIds = %v, want [%s]", u.MountableLibraryIDs, unionLib.ID)
+			if !slices.Equal(u.MountableLibraryIDs, []string{"lib_phys"}) {
+				t.Fatalf("ListUsers alice mountableLibraryIds = %v, want [lib_phys]", u.MountableLibraryIDs)
 			}
 		}
 	}
@@ -861,6 +905,7 @@ func TestRemoteMountDropPushProgressMigrationAndUnionAndAdminOnlyGuards(t *testi
 	for _, lib := range []Library{
 		{ID: "lib_loc_1", Name: "Local1", ProviderType: ProviderLocal, RootCID: "local:/a", RootPath: "/a", Enabled: true},
 		{ID: "lib_loc_2", Name: "Local2", ProviderType: ProviderLocal, RootCID: "local:/b", RootPath: "/b", Enabled: true},
+		{ID: "lib_loc_3", Name: "LocalStandalone", ProviderType: ProviderLocal, RootCID: "local:/c", RootPath: "/c", Enabled: true},
 		{ID: "lib_rma", Name: "RemoteMA", ProviderType: ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "L1", RootCID: "remotema:" + maAcct.ID + ":L1", Enabled: true},
 		{ID: "lib_suw", Name: "Suwayomi", ProviderType: ProviderSuwayomi, RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true},
 	} {
@@ -888,24 +933,37 @@ func TestRemoteMountDropPushProgressMigrationAndUnionAndAdminOnlyGuards(t *testi
 		t.Fatalf("UpdateUnionLibrary(add remote_ma) = %v, want ErrUnionVirtualMember", err)
 	}
 
-	// 2. AdminOnlyVisibility: remote_ma cannot be assigned to non-admin users, while suwayomi CAN.
+	// 2. AdminOnlyVisibility: remote_ma cannot be assigned to non-admin users, while suwayomi & union CAN be browsed
+	//    but CANNOT be granted can_mount=1 (strictly physical libraries only).
 	if _, err := reopened.CreateUser(ctx, CreateUserInput{
 		Username: "sub-bad-rma", Password: "password-1234", AllLibraries: false, AllowedLibraryIDs: []string{"lib_rma"},
 	}); !errors.Is(err, ErrAdminOnlyLibraryForbidden) {
 		t.Fatalf("CreateUser(allowed remote_ma) = %v, want ErrAdminOnlyLibraryForbidden", err)
 	}
+	if _, err := reopened.CreateUser(ctx, CreateUserInput{
+		Username: "sub-bad-union-mount", Password: "password-1234", AllLibraries: false,
+		AllowedLibraryIDs: []string{uPhys.ID}, MountableLibraryIDs: []string{uPhys.ID},
+	}); !errors.Is(err, ErrLibraryNotMountable) {
+		t.Fatalf("CreateUser(mountable union) = %v, want ErrLibraryNotMountable", err)
+	}
 	sub, err := reopened.CreateUser(ctx, CreateUserInput{
 		Username:            "sub-ok",
 		Password:            "password-1234",
 		AllLibraries:        false,
-		AllowedLibraryIDs:   []string{uPhys.ID, "lib_suw"},
-		MountableLibraryIDs: []string{uPhys.ID},
+		AllowedLibraryIDs:   []string{"lib_loc_3", uPhys.ID, "lib_suw"},
+		MountableLibraryIDs: []string{"lib_loc_3"},
 	})
 	if err != nil {
-		t.Fatalf("CreateUser(suwayomi+union): %v", err)
+		t.Fatalf("CreateUser(physical+suwayomi+union): %v", err)
 	}
 	if err := reopened.SetUserLibraryCanMount(ctx, sub.ID, "lib_rma", true); !errors.Is(err, ErrAdminOnlyLibraryForbidden) {
 		t.Fatalf("SetUserLibraryCanMount(remote_ma) = %v, want ErrAdminOnlyLibraryForbidden", err)
+	}
+	if err := reopened.SetUserLibraryCanMount(ctx, sub.ID, uPhys.ID, true); !errors.Is(err, ErrLibraryNotMountable) {
+		t.Fatalf("SetUserLibraryCanMount(union) = %v, want ErrLibraryNotMountable", err)
+	}
+	if err := reopened.SetUserLibraryCanMount(ctx, sub.ID, "lib_suw", true); !errors.Is(err, ErrLibraryNotMountable) {
+		t.Fatalf("SetUserLibraryCanMount(suwayomi) = %v, want ErrLibraryNotMountable", err)
 	}
 
 	// 3. Even an all_libraries=true sub-user cannot see remote_ma!
@@ -922,7 +980,7 @@ func TestRemoteMountDropPushProgressMigrationAndUnionAndAdminOnlyGuards(t *testi
 		t.Fatal("non-admin AllLibraries=true scope must allow suwayomi")
 	}
 
-	// 4. LibraryMountAccessSummaries returns viewers/mounters in a single query.
+	// 4. LibraryMountAccessSummaries returns viewers/mounters in a single query; only physical libraries list mounters.
 	allLibs, err := reopened.Libraries(ctx, false)
 	if err != nil {
 		t.Fatal(err)
@@ -934,8 +992,11 @@ func TestRemoteMountDropPushProgressMigrationAndUnionAndAdminOnlyGuards(t *testi
 	if sum := summaries["lib_rma"]; len(sum.Viewers) != 0 || len(sum.Mounters) != 0 {
 		t.Fatalf("remote_ma MountAccessSummary = %+v, want empty viewers/mounters", sum)
 	}
-	if sum := summaries[uPhys.ID]; !slices.Contains(sum.Viewers, "sub-ok") || !slices.Contains(sum.Viewers, "sub-all") || !slices.Contains(sum.Mounters, "sub-ok") {
-		t.Fatalf("union MountAccessSummary = %+v, want viewers=[sub-all,sub-ok] mounters=[sub-ok]", sum)
+	if sum := summaries["lib_loc_3"]; !slices.Contains(sum.Viewers, "sub-ok") || !slices.Contains(sum.Viewers, "sub-all") || !slices.Contains(sum.Mounters, "sub-ok") {
+		t.Fatalf("physical MountAccessSummary = %+v, want viewers=[sub-all,sub-ok] mounters=[sub-ok]", sum)
+	}
+	if sum := summaries[uPhys.ID]; !slices.Contains(sum.Viewers, "sub-ok") || !slices.Contains(sum.Viewers, "sub-all") || len(sum.Mounters) != 0 {
+		t.Fatalf("union MountAccessSummary = %+v, want viewers=[sub-all,sub-ok] mounters=[]", sum)
 	}
 	if sum := summaries["lib_suw"]; !slices.Contains(sum.Viewers, "sub-ok") || !slices.Contains(sum.Viewers, "sub-all") || len(sum.Mounters) != 0 {
 		t.Fatalf("suwayomi MountAccessSummary = %+v, want viewers=[sub-all,sub-ok] mounters=[]", sum)
@@ -944,5 +1005,147 @@ func TestRemoteMountDropPushProgressMigrationAndUnionAndAdminOnlyGuards(t *testi
 	// 5. allow_downstream_mount defaults to false.
 	if allow, err := reopened.AllowDownstreamMount(ctx); err != nil || allow {
 		t.Fatalf("default AllowDownstreamMount = (%v, %v), want (false, nil)", allow, err)
+	}
+}
+
+func TestUnknownScannedProviderFailClosed(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "unknown-provider-fail-closed.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	now := nowText()
+	// Insert a library with an unrecognized future provider_type directly into SQLite
+	// along with a union layer referencing it and a series for BangumiTrackerSeriesSnapshot.
+	for _, stmt := range []string{
+		`INSERT INTO libraries(id,short_id,name,provider_type,root_cid,enabled,created_at,updated_at) VALUES
+		 ('lib_bogus','LBOGUS0000001','FutureSource','bogus_future','bogus:1',1,'` + now + `','` + now + `'),
+		 ('lib_bogus_top','LBOGUST000001','FutureSourceTop','bogus_future','bogus:2',1,'` + now + `','` + now + `'),
+		 ('lib_union_b','LUNIONB000001','UnionBogus','union','union:b',1,'` + now + `','` + now + `')`,
+		`INSERT INTO union_layers(union_library_id,member_library_id,priority,created_at) VALUES('lib_union_b','lib_bogus',0,'` + now + `')`,
+		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id) VALUES
+		 ('ser_bogus','SBOGUS0000001','lib_bogus_top','c1','BogusSeries','FutureSourceTop/BogusSeries',0,1,'` + now + `','` + now + `','s1')`,
+	} {
+		if _, err := store.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed bogus provider: %v", err)
+		}
+	}
+
+	// 1. UnionLibraryLayerProviders must preserve "bogus_future" (never collapse to "" -> Provider115!).
+	layers, err := store.UnionLibraryLayerProviders(ctx, "lib_union_b")
+	if err != nil || len(layers) != 1 {
+		t.Fatalf("UnionLibraryLayerProviders = %+v err=%v, want 1 layer", layers, err)
+	}
+	if layers[0].ProviderType != "bogus_future" || providercap.Spec(layers[0].ProviderType).HasPhysicalArchiveBytes {
+		t.Fatalf("UnionLibraryLayerProviders failed open: %+v caps=%+v", layers[0], providercap.Spec(layers[0].ProviderType))
+	}
+
+	// 2. UnionLibraryLayerProvidersMap must also preserve "bogus_future" fail-closed.
+	layersMap, err := store.UnionLibraryLayerProvidersMap(ctx, []string{"lib_union_b"})
+	if err != nil || len(layersMap["lib_union_b"]) != 1 {
+		t.Fatalf("UnionLibraryLayerProvidersMap = %+v err=%v", layersMap, err)
+	}
+	gotMapProv := layersMap["lib_union_b"][0].ProviderType
+	if gotMapProv != "bogus_future" || providercap.Spec(gotMapProv).HasPhysicalArchiveBytes {
+		t.Fatalf("UnionLibraryLayerProvidersMap failed open: prov=%q caps=%+v", gotMapProv, providercap.Spec(gotMapProv))
+	}
+
+	// 3. BangumiTrackerSeriesSnapshot must also preserve "bogus_future" fail-closed.
+	snap, found, err := store.BangumiTrackerSeriesSnapshot(ctx, "ser_bogus")
+	if err != nil || !found {
+		t.Fatalf("BangumiTrackerSeriesSnapshot = (%+v, %v, %v)", snap, found, err)
+	}
+	if snap.ProviderType != "bogus_future" || providercap.Spec(snap.ProviderType).HasPhysicalArchiveBytes {
+		t.Fatalf("BangumiTrackerSeriesSnapshot failed open: prov=%q caps=%+v", snap.ProviderType, providercap.Spec(snap.ProviderType))
+	}
+}
+
+func TestReplaceUserHiddenLibrariesAndOPDSRowIDAdminOnlyIsolation(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "hidden-and-opds-admin-only.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	if _, err := store.ClaimAdmin(ctx, "owner", "OwnerPass1234!"); err != nil {
+		t.Fatal(err)
+	}
+	maAcct, err := store.UpsertRemoteAccount(ctx, RemoteAccount{
+		Name: "UpMA", Kind: RemoteAccountKindMangaAlpha, BaseURL: "https://ma.example.invalid",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lib := range []Library{
+		{ID: "lib_phys_vis", Name: "VisibleLocal", ProviderType: ProviderLocal, RootCID: "local:/vis", RootPath: "/vis", Enabled: true},
+		{ID: "lib_rma_secret", Name: "SecretRemoteMA", ProviderType: ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "T1", RootCID: "remotema:" + maAcct.ID + ":T1", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	subAll, err := store.CreateUser(ctx, CreateUserInput{
+		Username:     "sub-probe",
+		Password:     "ProbePass1234!",
+		AllLibraries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Sub-user with all_libraries=1 attempting to hide a guessed remote_ma library ID
+	//    must neither persist it nor echo it nor alter VisibilityCacheKey.
+	keyBefore := subAll.Scope().VisibilityKey()
+	hiddenGot, err := store.SetUserHiddenLibraries(ctx, subAll.ID, []string{"lib_rma_secret"})
+	if err != nil {
+		t.Fatalf("SetUserHiddenLibraries: %v", err)
+	}
+	if len(hiddenGot) != 0 {
+		t.Fatalf("remote_ma library ID echoed in hiddenLibraryIds: %v", hiddenGot)
+	}
+	var dbRows int
+	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM user_hidden_libraries WHERE user_id=?`, subAll.ID).Scan(&dbRows); err != nil || dbRows != 0 {
+		t.Fatalf("user_hidden_libraries persisted remote_ma probe: count=%d err=%v", dbRows, err)
+	}
+	reloadedSub, err := store.UserByID(ctx, subAll.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloadedSub.Scope().VisibilityKey() != keyBefore {
+		t.Fatalf("VisibilityCacheKey mutated by remote_ma probe: before=%q after=%q", keyBefore, reloadedSub.Scope().VisibilityKey())
+	}
+
+	// Legitimate physical library hiding still works while filtering out remote_ma in the same request.
+	hiddenMixed, err := store.SetUserHiddenLibraries(ctx, subAll.ID, []string{"lib_rma_secret", "lib_phys_vis"})
+	if err != nil {
+		t.Fatalf("SetUserHiddenLibraries(mixed): %v", err)
+	}
+	if !slices.Equal(hiddenMixed, []string{"lib_phys_vis"}) {
+		t.Fatalf("mixed hiddenLibraryIds = %v, want [lib_phys_vis]", hiddenMixed)
+	}
+
+	// 2. OPDS LibraryByRowID must block remote_ma for non-admin even when UserScope lacks AdminOnlyLibraryIDs!
+	rowIDs, err := store.LibraryRowIDs(ctx, []string{"lib_rma_secret", "lib_phys_vis"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bareNonAdminCtx := WithUserScope(ctx, UserScope{
+		UserID:       subAll.ID,
+		IsAdmin:      false,
+		AllLibraries: true,
+	})
+	if _, err := store.LibraryByRowID(bareNonAdminCtx, rowIDs["lib_rma_secret"]); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("LibraryByRowID(non-admin, remote_ma) = %v, want sql.ErrNoRows", err)
+	}
+	if gotPhys, err := store.LibraryByRowID(bareNonAdminCtx, rowIDs["lib_phys_vis"]); err != nil || gotPhys.ID != "lib_phys_vis" {
+		t.Fatalf("LibraryByRowID(non-admin, physical) = %+v err=%v", gotPhys, err)
+	}
+	adminCtx := WithUserScope(ctx, UserScope{UserID: PrimaryAdminUserID, IsAdmin: true, AllLibraries: true})
+	if gotRMA, err := store.LibraryByRowID(adminCtx, rowIDs["lib_rma_secret"]); err != nil || gotRMA.ID != "lib_rma_secret" {
+		t.Fatalf("LibraryByRowID(admin, remote_ma) = %+v err=%v", gotRMA, err)
 	}
 }

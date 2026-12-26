@@ -446,16 +446,11 @@ func (m *refCatalogModel) expectedMountableLibIDs(isAdmin bool) map[string]bool 
 		if !lib.created || !lib.enabled || m.isUnionMember(lid) {
 			continue
 		}
-		if database.IsRemoteMountProvider(lib.provider) {
+		if !database.IsPhysicalArchiveProvider(lib.provider) {
 			continue
 		}
 		if isAdmin || (m.acl.allowsLibrary(lid) && m.acl.canMountLibrary(lid)) {
 			out[lid] = true
-		}
-	}
-	if m.unionCreated && m.unionEnabled {
-		if isAdmin || (m.acl.allowsLibrary(m.unionID) && m.acl.canMountLibrary(m.unionID)) {
-			out[m.unionID] = true
 		}
 	}
 	return out

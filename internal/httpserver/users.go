@@ -69,6 +69,8 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_CREDENTIALS", err.Error())
 		case errors.Is(err, database.ErrAdminOnlyLibraryForbidden):
 			writeError(w, http.StatusBadRequest, "ADMIN_ONLY_LIBRARY_FORBIDDEN", "远端挂载的 MangaAlpha 书库仅对管理员可见，不可分配给普通子账号。")
+		case errors.Is(err, database.ErrLibraryNotMountable):
+			writeError(w, http.StatusBadRequest, "MOUNT_FORBIDDEN", "仅实体物理书库允许开放下级挂载（联合库与远端挂载库不支持）。")
 		default:
 			s.writeDBError(w, r, err)
 		}
@@ -128,6 +130,8 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_USERNAME", err.Error())
 		case errors.Is(err, database.ErrAdminOnlyLibraryForbidden):
 			writeError(w, http.StatusBadRequest, "ADMIN_ONLY_LIBRARY_FORBIDDEN", "远端挂载的 MangaAlpha 书库仅对管理员可见，不可分配给普通子账号。")
+		case errors.Is(err, database.ErrLibraryNotMountable):
+			writeError(w, http.StatusBadRequest, "MOUNT_FORBIDDEN", "仅实体物理书库允许开放下级挂载（联合库与远端挂载库不支持）。")
 		default:
 			s.writeDBError(w, r, err)
 		}

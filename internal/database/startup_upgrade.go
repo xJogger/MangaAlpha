@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/id"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 	"github.com/xJogger/fake-komga-115/internal/upgrade"
 )
 
@@ -562,7 +563,7 @@ func runFusedStartupUpgradeOnConn(ctx context.Context, conn *sql.Conn, now time.
 			if err := rows.Scan(&libID, &prov); err != nil {
 				return err
 			}
-			if prov == ProviderUnion {
+			if providercap.Spec(normalizeScannedProvider(prov)).IsUnion {
 				isUnionLib[libID] = true
 			}
 		}

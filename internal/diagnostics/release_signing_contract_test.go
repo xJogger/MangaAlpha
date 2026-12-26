@@ -43,16 +43,18 @@ type releaseSigningManifest struct {
 		TagPattern   string   `json:"tagPattern"`
 	} `json:"canonicalPreimage"`
 	StrictVerificationRules struct {
-		Algorithm                  string   `json:"algorithm"`
-		PublicKeyBytes             int      `json:"publicKeyBytes"`
-		SignatureBytes             int      `json:"signatureBytes"`
-		RejectMalleableSGeL        bool     `json:"rejectMalleableSGeL"`
-		RejectNonCanonicalYGeP     bool     `json:"rejectNonCanonicalYGeP"`
-		RejectLowOrderPublicKeys   bool     `json:"rejectLowOrderPublicKeys"`
-		RejectLowOrderSignatureR   bool     `json:"rejectLowOrderSignatureR"`
-		OrderLBigEndianHex         string   `json:"orderLBigEndianHex"`
-		FieldPrimePBigEndianHex    string   `json:"fieldPrimePBigEndianHex"`
-		ForbiddenLowOrderPointsHex []string `json:"forbiddenLowOrderPointsHex"`
+		Algorithm                            string   `json:"algorithm"`
+		PublicKeyBytes                       int      `json:"publicKeyBytes"`
+		SignatureBytes                       int      `json:"signatureBytes"`
+		RejectMalleableSGeL                  bool     `json:"rejectMalleableSGeL"`
+		RejectNonCanonicalYGeP               bool     `json:"rejectNonCanonicalYGeP"`
+		RejectNonCanonicalNegativeZeroX      bool     `json:"rejectNonCanonicalNegativeZeroX"`
+		RejectLowOrderPublicKeys             bool     `json:"rejectLowOrderPublicKeys"`
+		RejectLowOrderSignatureR             bool     `json:"rejectLowOrderSignatureR"`
+		OrderLBigEndianHex                   string   `json:"orderLBigEndianHex"`
+		FieldPrimePBigEndianHex              string   `json:"fieldPrimePBigEndianHex"`
+		ForbiddenLowOrderPointsHex           []string `json:"forbiddenLowOrderPointsHex"`
+		ForbiddenNonCanonicalNegativeZeroHex []string `json:"forbiddenNonCanonicalNegativeZeroPointsHex"`
 	} `json:"strictVerificationRules"`
 	MirrorPolicy struct {
 		MaxFileBytes         int64               `json:"maxFileBytes"`
@@ -166,6 +168,20 @@ func encodedPointY(encoded []byte) *big.Int {
 	cp := append([]byte(nil), encoded...)
 	cp[31] &= 0x7f // strip sign bit of x
 	return le32ToBigInt(cp)
+}
+
+// isNonCanonicalNegativeZeroX reports whether encoded is an RFC 8032 §5.1.3
+// non-canonical point encoding with x == 0 and xSign == 1 (y == 1 or y == p - 1).
+func isNonCanonicalNegativeZeroX(encoded []byte, fieldP *big.Int) bool {
+	if len(encoded) != 32 || (encoded[31]&0x80) == 0 {
+		return false
+	}
+	y := encodedPointY(encoded)
+	if y.Cmp(big.NewInt(1)) == 0 {
+		return true
+	}
+	pMinus1 := new(big.Int).Sub(fieldP, big.NewInt(1))
+	return y.Cmp(pMinus1) == 0
 }
 
 // verifyEd25519LowOrderPoint checks mathematically that the 32-byte compressed point
@@ -332,7 +348,10 @@ func verifyReleaseVectorStrict(
 	if encodedPointY(pubBytes).Cmp(fieldP) >= 0 {
 		return "", "non_canonical_point_y_ge_p"
 	}
-	if lowOrderSet[strings.ToLower(vec.PublicKeyHex)] {
+	if manifest.StrictVerificationRules.RejectNonCanonicalNegativeZeroX && isNonCanonicalNegativeZeroX(pubBytes, fieldP) {
+		return "", "non_canonical_negative_zero_x"
+	}
+	if manifest.StrictVerificationRules.RejectLowOrderPublicKeys && lowOrderSet[strings.ToLower(vec.PublicKeyHex)] {
 		return "", "low_order_point"
 	}
 
@@ -345,10 +364,13 @@ func verifyReleaseVectorStrict(
 	if encodedPointY(rBytes).Cmp(fieldP) >= 0 {
 		return "", "non_canonical_point_y_ge_p"
 	}
-	if lowOrderSet[hex.EncodeToString(rBytes)] {
-		return "", "low_order_point"
+	if manifest.StrictVerificationRules.RejectNonCanonicalNegativeZeroX && isNonCanonicalNegativeZeroX(rBytes, fieldP) {
+		return "", "non_canonical_negative_zero_x"
 	}
-	if le32ToBigInt(sBytes).Cmp(orderL) >= 0 {
+	if manifest.StrictVerificationRules.RejectLowOrderSignatureR && lowOrderSet[hex.EncodeToString(rBytes)] {
+		return "", "low_order_signature_r"
+	}
+	if manifest.StrictVerificationRules.RejectMalleableSGeL && le32ToBigInt(sBytes).Cmp(orderL) >= 0 {
 		return "", "malleable_s_ge_l"
 	}
 
@@ -445,6 +467,18 @@ func TestReleaseSigningContractManifestIntegrityAndZeroPrivacy(t *testing.T) {
 	for _, ptHex := range manifest.StrictVerificationRules.ForbiddenLowOrderPointsHex {
 		verifyEd25519LowOrderPoint(t, ptHex, fieldP)
 	}
+	if !manifest.StrictVerificationRules.RejectNonCanonicalNegativeZeroX {
+		t.Fatalf("strictVerificationRules.rejectNonCanonicalNegativeZeroX must be true")
+	}
+	if len(manifest.StrictVerificationRules.ForbiddenNonCanonicalNegativeZeroHex) != 2 {
+		t.Fatalf("expected 2 Ed25519 non-canonical negative-zero encodings, got %d", len(manifest.StrictVerificationRules.ForbiddenNonCanonicalNegativeZeroHex))
+	}
+	for _, ptHex := range manifest.StrictVerificationRules.ForbiddenNonCanonicalNegativeZeroHex {
+		raw, err := hex.DecodeString(ptHex)
+		if err != nil || len(raw) != 32 || !isNonCanonicalNegativeZeroX(raw, fieldP) {
+			t.Fatalf("invalid non-canonical negative-zero point %q", ptHex)
+		}
+	}
 
 	// Verify DL-1 mirror allowlist & forbidden community DB vectors.
 	if len(manifest.MirrorPolicy.AssetPolicyVectors.Allowed) == 0 || len(manifest.MirrorPolicy.AssetPolicyVectors.Rejected) == 0 {
@@ -506,14 +540,18 @@ func TestReleaseSigningContractEd25519AndWycheproofVectors(t *testing.T) {
 	tagRe := regexp.MustCompile(manifest.CanonicalPreimage.TagPattern)
 
 	seenNames := make(map[string]bool)
+	rejectCounts := make(map[string]int)
 	for _, vec := range golden.Cases {
 		if seenNames[vec.Name] {
 			t.Fatalf("duplicate vector case name %q", vec.Name)
 		}
 		seenNames[vec.Name] = true
 
+		gotHash, rejectReason := verifyReleaseVectorStrict(manifest, orderL, fieldP, lowOrderSet, tagRe, vec)
+		if rejectReason != "" {
+			rejectCounts[rejectReason]++
+		}
 		t.Run(vec.Name, func(t *testing.T) {
-			gotHash, rejectReason := verifyReleaseVectorStrict(manifest, orderL, fieldP, lowOrderSet, tagRe, vec)
 			if vec.ExpectedValid {
 				if rejectReason != "" {
 					t.Fatalf("expected valid vector, rejected with %q", rejectReason)
@@ -554,7 +592,32 @@ func TestReleaseSigningContractEd25519AndWycheproofVectors(t *testing.T) {
 					t.Fatalf("rejectReason = %q, want %q", rejectReason, vec.ExpectedRejectReason)
 				}
 			}
+
+			// Extra live-vector assertions for M3 Android Java BigInteger traps:
+			if vec.Name == "wycheproof_low_order_signature_r" {
+				pubBytes, _ := hex.DecodeString(vec.PublicKeyHex)
+				sigBytes, _ := hex.DecodeString(vec.SignatureHex)
+				preimage := buildReleaseCanonicalPreimage(manifest.CanonicalPreimage.Domain, vec.Repo, vec.Tag, vec.SHA256SUMS)
+				if !ed25519.Verify(ed25519.PublicKey(pubBytes), preimage, sigBytes) {
+					t.Fatalf("wycheproof_low_order_signature_r must satisfy standard S*B == R + k*A so it genuinely proves rejectLowOrderSignatureR")
+				}
+			}
+			if vec.Name == "wycheproof_non_canonical_negative_zero_x" {
+				pubBytes, _ := hex.DecodeString(vec.PublicKeyHex)
+				sigBytes, _ := hex.DecodeString(vec.SignatureHex)
+				preimage := buildReleaseCanonicalPreimage(manifest.CanonicalPreimage.Domain, vec.Repo, vec.Tag, vec.SHA256SUMS)
+				if ed25519.Verify(ed25519.PublicKey(pubBytes), preimage, sigBytes) {
+					t.Fatalf("crypto/ed25519.Verify must also reject non-canonical negative-zero R")
+				}
+			}
 		})
+	}
+
+	if rejectCounts["low_order_signature_r"] == 0 {
+		t.Fatal("rejectLowOrderSignatureR branch was never exercised (0 vectors rejected with low_order_signature_r)")
+	}
+	if rejectCounts["non_canonical_negative_zero_x"] == 0 {
+		t.Fatal("rejectNonCanonicalNegativeZeroX branch was never exercised (0 vectors rejected with non_canonical_negative_zero_x)")
 	}
 
 	// Ensure all required contract scenarios are present.
@@ -573,6 +636,8 @@ func TestReleaseSigningContractEd25519AndWycheproofVectors(t *testing.T) {
 		"wycheproof_non_canonical_pubkey_y_ge_p",
 		"wycheproof_low_order_torsion_identity_pubkey",
 		"wycheproof_low_order_torsion_order8_pubkey",
+		"wycheproof_low_order_signature_r",
+		"wycheproof_non_canonical_negative_zero_x",
 		"wycheproof_signature_length_63",
 		"wycheproof_signature_length_65",
 	} {

@@ -2,18 +2,25 @@ package httpserver
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/archive"
+	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 )
 
 func doMountAPIReq(srv *Server, method, target, apiKey string, headers map[string]string) *httptest.ResponseRecorder {
@@ -88,18 +95,28 @@ func TestMountExportLibrariesSnapshotPermissionsAndPagination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertRemoteAccount: %v", err)
 	}
+	suwAcct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name:    "UpstreamSuw",
+		Kind:    database.RemoteAccountKindSuwayomi,
+		BaseURL: "http://198.51.100.11:4567",
+	}, false)
+	if err != nil {
+		t.Fatalf("UpsertRemoteAccount(suwayomi): %v", err)
+	}
 
 	// Seed libraries:
 	// - lib-a: enabled WebDAV library (backed by trapSrv to prove zero archive opens!)
 	// - lib-b: enabled local library
 	// - lib-hidden: disabled library (must be hidden / 404)
 	// - lib-remote: remote_ma library (must be excluded from /libraries & 403 on snapshot)
-	// - lib-member + lib-union: union library wrapping lib-member (lib-member hidden / 404, lib-union allowed)
+	// - lib-suw: suwayomi library (must be excluded from /libraries & 403 on snapshot)
+	// - lib-member + lib-union: union library wrapping lib-member (lib-member hidden / 404, lib-union excluded & 403 on snapshot)
 	for _, lib := range []database.Library{
 		{ID: "lib-a", Name: "Alpha WebDAV", ProviderType: database.ProviderWebDAV, WebDAVAccountID: wdAcct.ID, RootCID: "webdav:lib-a", RootPath: "/alpha", Enabled: true},
 		{ID: "lib-b", Name: "Beta Local", ProviderType: database.ProviderLocal, RootCID: "local:lib-b", RootPath: "/beta", Enabled: true},
 		{ID: "lib-hidden", Name: "Hidden Lib", ProviderType: database.ProviderLocal, RootCID: "local:lib-hidden", RootPath: "/hidden", Enabled: false},
 		{ID: "lib-remote", Name: "Nested Remote", ProviderType: database.ProviderRemoteMA, RemoteAccountID: rmAcct.ID, RemoteTargetID: "up-1", RootCID: "remotema:" + rmAcct.ID + ":up-1", Enabled: true},
+		{ID: "lib-suw", Name: "Nested Suwayomi", ProviderType: database.ProviderSuwayomi, RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true},
 		{ID: "lib-member", Name: "Union Member", ProviderType: database.ProviderLocal, RootCID: "local:lib-member", RootPath: "/member", Enabled: true},
 	} {
 		if err := store.UpsertLibrary(ctx, lib); err != nil {
@@ -263,7 +280,8 @@ VALUES('s1','b1','v1','thumb_s1.jpg','image/jpeg',300,420,1024,?,?)`, now, now);
 		t.Fatalf("unauthenticated /mount/libraries status=%d, want 401", unauthRec.Code)
 	}
 
-	// 2. Admin /mount/libraries returns lib-a, lib-b, lib-union; excludes hidden, union member, remote_ma.
+	// 2. Admin /mount/libraries returns strictly physical libraries (lib-a, lib-b);
+	//    excludes hidden, union member, union, suwayomi, and remote_ma.
 	adminLibsRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries", adminKey, nil)
 	if adminLibsRec.Code != http.StatusOK {
 		t.Fatalf("admin /mount/libraries status=%d body=%s", adminLibsRec.Code, adminLibsRec.Body.String())
@@ -285,8 +303,8 @@ VALUES('s1','b1','v1','thumb_s1.jpg','image/jpeg',300,420,1024,?,?)`, now, now);
 	for _, item := range adminLibsResp.Libraries {
 		gotLibIDs[item.ID] = item
 	}
-	if len(gotLibIDs) != 3 {
-		t.Fatalf("admin mountable libraries count = %d (%+v), want 3 (lib-a, lib-b, union)", len(gotLibIDs), adminLibsResp.Libraries)
+	if len(gotLibIDs) != 2 {
+		t.Fatalf("admin mountable libraries count = %d (%+v), want 2 (lib-a, lib-b only)", len(gotLibIDs), adminLibsResp.Libraries)
 	}
 	libADTO, ok := gotLibIDs[libA.PublicID()]
 	if !ok || libADTO.Name != "Alpha WebDAV" || libADTO.ProviderType != database.ProviderWebDAV || libADTO.SeriesCount != 5 || libADTO.BookCount != 7 || libADTO.CatalogRevision != revBefore {
@@ -295,8 +313,8 @@ VALUES('s1','b1','v1','thumb_s1.jpg','image/jpeg',300,420,1024,?,?)`, now, now);
 	if _, ok := gotLibIDs[libB.PublicID()]; !ok {
 		t.Fatalf("expected lib-b %q in admin mount libraries", libB.PublicID())
 	}
-	if _, ok := gotLibIDs[unionLib.PublicID()]; !ok {
-		t.Fatalf("expected union lib %q in admin mount libraries", unionLib.PublicID())
+	if _, ok := gotLibIDs[unionLib.PublicID()]; ok {
+		t.Fatalf("union lib %q must be excluded from /mount/libraries", unionLib.PublicID())
 	}
 
 	// 3. Normal user with can_mount=0 gets empty libraries list and 403 MOUNT_FORBIDDEN on snapshot.
@@ -344,6 +362,8 @@ VALUES('s1','b1','v1','thumb_s1.jpg','image/jpeg',300,420,1024,?,?)`, now, now);
 		{"hidden library", "lib-hidden", adminKey, http.StatusNotFound, "NOT_FOUND"},
 		{"union member library", "lib-member", adminKey, http.StatusNotFound, "NOT_FOUND"},
 		{"remote_ma export forbidden", "lib-remote", adminKey, http.StatusForbidden, "MOUNT_FORBIDDEN"},
+		{"suwayomi export forbidden", "lib-suw", adminKey, http.StatusForbidden, "MOUNT_FORBIDDEN"},
+		{"union export forbidden", unionLib.PublicID(), adminKey, http.StatusForbidden, "MOUNT_FORBIDDEN"},
 	} {
 		rec := doMountAPIReq(srv, http.MethodGet, "/api/v1/mount/libraries/"+tc.target+"/snapshot", tc.key, nil)
 		if rec.Code != tc.wantCode || errorCode(t, rec) != tc.wantErr {
@@ -1065,4 +1085,362 @@ func TestMountExportSSELibraryChangedAndKeepaliveRevisionFallback(t *testing.T) 
 		}
 	}
 	t.Fatal("expected ': keepalive' after fallback LibraryChanged advanced lastSentCatalogRev")
+}
+
+func doMountAPIJSONReq(srv *Server, method, target, apiKey string, body any, headers map[string]string) *httptest.ResponseRecorder {
+	var rdr io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rdr = bytes.NewReader(b)
+	}
+	req := httptest.NewRequest(method, target, rdr)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if apiKey != "" {
+		req.Header.Set("X-API-Key", apiKey)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestMountExportDataPlaneNSFWAndUnlockGates(t *testing.T) {
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	store, err := database.Open(filepath.Join(tmpDir, "mount-dataplane-gates.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if _, err := store.ClaimAdmin(ctx, "admin", "AdminPass123!"); err != nil {
+		t.Fatalf("ClaimAdmin: %v", err)
+	}
+	cacheMgr, err := cache.New(store, filepath.Join(tmpDir, "cache"))
+	if err != nil {
+		t.Fatalf("cache.New: %v", err)
+	}
+	t.Cleanup(func() { _ = cacheMgr.Close() })
+
+	archSvc := archive.NewService(store, nil, cacheMgr, logger)
+	t.Cleanup(archSvc.Close)
+
+	thumbSvc, err := thumbnail.NewWithDataDir(store, filepath.Join(tmpDir, "thumbs"), tmpDir, logger)
+	if err != nil {
+		t.Fatalf("thumbnail.NewWithDataDir: %v", err)
+	}
+	t.Cleanup(thumbSvc.Close)
+
+	srv := New(store, nil, nil, cacheMgr, archSvc, thumbSvc, nil, nil, RuntimeInfo{DataDir: tmpDir}, logger)
+	t.Cleanup(srv.Close)
+
+	// Prepare physical library with a plain NSFW CBZ and an encrypted safe CBZ, plus a union library.
+	physRoot := filepath.Join(tmpDir, "phys")
+	nsfwCBZ := filepath.Join(physRoot, "AdultSeries", "Vol01.cbz")
+	safeEncCBZ := filepath.Join(physRoot, "SafeSeries", "Locked01.cbz")
+	writeContractCBZ(t, nsfwCBZ, 1)
+	writeEncryptedCBZForHTTPTest(t, safeEncCBZ, "pw-mount-123", 2, true)
+
+	unionMemberRoot := filepath.Join(tmpDir, "union-member")
+	unionEncCBZ := filepath.Join(unionMemberRoot, "UnionSeries", "UnionLocked.cbz")
+	writeEncryptedCBZForHTTPTest(t, unionEncCBZ, "pw-union-123", 2, true)
+
+	for _, lib := range []database.Library{
+		{ID: "lib-phys", Name: "Physical", ProviderType: database.ProviderLocal, RootCID: "local:" + physRoot, RootPath: physRoot, Enabled: true},
+		{ID: "lib-umem", Name: "UnionMember", ProviderType: database.ProviderLocal, RootCID: "local:" + unionMemberRoot, RootPath: unionMemberRoot, Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatalf("UpsertLibrary(%s): %v", lib.ID, err)
+		}
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, stmt := range []string{
+		`INSERT INTO series(id,short_id,library_id,cid,name,relative_path,one_shot,books_count,created_at,updated_at,seen_scan_id) VALUES
+		 ('ser-nsfw','0SRNSFW000001','lib-phys','AdultSeries','AdultSeries','Physical/AdultSeries',0,1,'` + now + `','` + now + `','s1'),
+		 ('ser-safe','0SRSAFE000001','lib-phys','SafeSeries','SafeSeries','Physical/SafeSeries',0,1,'` + now + `','` + now + `','s1'),
+		 ('ser-umem','0SRUMEM000001','lib-umem','UnionSeries','UnionSeries','UnionMember/UnionSeries',0,1,'` + now + `','` + now + `','s1')`,
+		`INSERT INTO series_metadata(series_id,title,is_nsfw,updated_at) VALUES
+		 ('ser-nsfw','AdultSeries',1,'` + now + `'),
+		 ('ser-safe','SafeSeries',0,'` + now + `'),
+		 ('ser-umem','UnionSeries',1,'` + now + `')`,
+		`INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at,seen_scan_id) VALUES
+		 ('bk-nsfw','0BKNSFW000001','ser-nsfw','lib-phys','AdultSeries/Vol01.cbz','AdultSeries','Vol01.cbz',1024,'','',1,'` + now + `','` + now + `','s1'),
+		 ('bk-safe-enc','0BKSAFE000001','ser-safe','lib-phys','SafeSeries/Locked01.cbz','SafeSeries','Locked01.cbz',2048,'','',1,'` + now + `','` + now + `','s1'),
+		 ('bk-umem-enc','0BKUMEM000001','ser-umem','lib-umem','UnionSeries/UnionLocked.cbz','UnionSeries','UnionLocked.cbz',2048,'','',1,'` + now + `','` + now + `','s1')`,
+	} {
+		if _, err := store.DB().ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed books: %v", err)
+		}
+	}
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionLocked", true, []string{"lib-umem"})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary: %v", err)
+	}
+	var unionBookID, unionBookShort string
+	if err := store.DB().QueryRowContext(ctx, `SELECT id, short_id FROM books WHERE library_id=? LIMIT 1`, unionLib.ID).Scan(&unionBookID, &unionBookShort); err != nil {
+		t.Fatalf("query union book: %v", err)
+	}
+	if unionBookShort == "" {
+		unionBookShort = unionBookID
+	}
+
+	adminKey, _, err := store.CreateAPIKey(ctx, "admin-dp")
+	if err != nil {
+		t.Fatalf("CreateAPIKey(admin): %v", err)
+	}
+	// Sub-user allowed to browse lib-phys (can_mount=0).
+	noMountUser, err := store.CreateUser(ctx, database.CreateUserInput{
+		Username:          "sub-nomount",
+		Password:          "NoMountPass123!",
+		AllLibraries:      false,
+		AllowedLibraryIDs: []string{"lib-phys"},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(sub-nomount): %v", err)
+	}
+	noMountKey, _, err := store.CreateAPIKey(database.WithUserScope(ctx, noMountUser.Scope()), "nomount-dp")
+	if err != nil {
+		t.Fatalf("CreateAPIKey(nomount): %v", err)
+	}
+	// Sub-user with can_mount=1 on lib-phys.
+	mounterUser, err := store.CreateUser(ctx, database.CreateUserInput{
+		Username:            "sub-mounter",
+		Password:            "MounterPass123!",
+		AllLibraries:        false,
+		AllowedLibraryIDs:   []string{"lib-phys"},
+		MountableLibraryIDs: []string{"lib-phys"},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(sub-mounter): %v", err)
+	}
+	mounterKey, _, err := store.CreateAPIKey(database.WithUserScope(ctx, mounterUser.Scope()), "mounter-dp")
+	if err != nil {
+		t.Fatalf("CreateAPIKey(mounter): %v", err)
+	}
+
+	mountHdr := map[string]string{HeaderMAMountChain: "downstream-peer-1"}
+
+	// 1. Default allow_downstream_mount=false + X-MA-Mount-Chain MUST NOT bypass admin's ShowNSFW=false
+	//    on /books/{id}/{pages,file,thumbnail,unlock} or /series/{id}/thumbnail.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/books/0BKNSFW000001/pages"},
+		{http.MethodGet, "/api/v1/books/0BKNSFW000001/file"},
+		{http.MethodGet, "/api/v1/books/0BKNSFW000001/thumbnail"},
+		{http.MethodGet, "/api/v1/series/0SRNSFW000001/thumbnail"},
+	} {
+		rec := doMountAPIReq(srv, tc.method, tc.path, adminKey, mountHdr)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("allow_downstream_mount=false %s %s = %d body=%s, want 404 (ShowNSFW=false must not be bypassed)",
+				tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. allow_downstream_mount=false + X-MA-Mount-Chain on POST /api/v1/books/{id}/unlock
+	//    (both NSFW and non-NSFW books) MUST fail closed with 403 REMOTE_MOUNT_DISABLED.
+	for _, bk := range []string{"0BKNSFW000001", "0BKSAFE000001"} {
+		rec := doMountAPIJSONReq(srv, http.MethodPost, "/api/v1/books/"+bk+"/unlock", adminKey,
+			map[string]any{"password": "pw-mount-123"}, mountHdr)
+		if rec.Code != http.StatusForbidden || errorCode(t, rec) != "REMOTE_MOUNT_DISABLED" {
+			t.Fatalf("allow_downstream_mount=false unlock %s = %d/%s, want 403/REMOTE_MOUNT_DISABLED", bk, rec.Code, errorCode(t, rec))
+		}
+	}
+
+	// Regular local unlock WITHOUT X-MA-Mount-Chain MUST remain unaffected when allow_downstream_mount=false!
+	localUnlockRec := doMountAPIJSONReq(srv, http.MethodPost, "/api/v1/books/0BKSAFE000001/unlock", adminKey,
+		map[string]any{"password": "pw-mount-123"}, nil)
+	if localUnlockRec.Code != http.StatusOK {
+		t.Fatalf("local unlock without X-MA-Mount-Chain = %d body=%s, want 200", localUnlockRec.Code, localUnlockRec.Body.String())
+	}
+
+	// 3. Enable allow_downstream_mount=true:
+	//    - non-mountable union library + X-MA-Mount-Chain MUST NOT elevate NSFW and MUST return 403 MOUNT_FORBIDDEN on /unlock;
+	//    - sub-user without can_mount + X-MA-Mount-Chain MUST return 403 MOUNT_FORBIDDEN on /unlock;
+	//    - authorized mounter & admin + X-MA-Mount-Chain MUST succeed (200) on physical library /unlock & NSFW data-plane.
+	if err := store.SetSetting(ctx, database.AllowDownstreamMountKey, "true"); err != nil {
+		t.Fatalf("enable allow_downstream_mount: %v", err)
+	}
+
+	// Union NSFW book must still be hidden (404) when admin has ShowNSFW=false.
+	unionPagesRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/books/"+unionBookShort+"/pages", adminKey, mountHdr)
+	if unionPagesRec.Code != http.StatusNotFound {
+		t.Fatalf("union NSFW /pages with X-MA-Mount-Chain = %d, want 404", unionPagesRec.Code)
+	}
+	// Make union series safe so BookByID succeeds and unlock handler's MOUNT_FORBIDDEN guard is exercised directly.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE series_metadata SET is_nsfw=0 WHERE series_id IN (SELECT id FROM series WHERE library_id=?)`, unionLib.ID); err != nil {
+		t.Fatalf("clear union nsfw: %v", err)
+	}
+	unionUnlockRec := doMountAPIJSONReq(srv, http.MethodPost, "/api/v1/books/"+unionBookShort+"/unlock", adminKey,
+		map[string]any{"password": "pw-union-123"}, mountHdr)
+	if unionUnlockRec.Code != http.StatusForbidden || errorCode(t, unionUnlockRec) != "MOUNT_FORBIDDEN" {
+		t.Fatalf("union /unlock with X-MA-Mount-Chain = %d/%s, want 403/MOUNT_FORBIDDEN", unionUnlockRec.Code, errorCode(t, unionUnlockRec))
+	}
+
+	noMountUnlockRec := doMountAPIJSONReq(srv, http.MethodPost, "/api/v1/books/0BKSAFE000001/unlock", noMountKey,
+		map[string]any{"password": "pw-mount-123"}, mountHdr)
+	if noMountUnlockRec.Code != http.StatusForbidden || errorCode(t, noMountUnlockRec) != "MOUNT_FORBIDDEN" {
+		t.Fatalf("sub-user without can_mount /unlock = %d/%s, want 403/MOUNT_FORBIDDEN", noMountUnlockRec.Code, errorCode(t, noMountUnlockRec))
+	}
+
+	// Authorized physical library + can_mount=1 sub-user succeeds!
+	mounterUnlockRec := doMountAPIJSONReq(srv, http.MethodPost, "/api/v1/books/0BKSAFE000001/unlock", mounterKey,
+		map[string]any{"password": "pw-mount-123"}, mountHdr)
+	if mounterUnlockRec.Code != http.StatusOK {
+		t.Fatalf("authorized mounter /unlock = %d body=%s, want 200", mounterUnlockRec.Code, mounterUnlockRec.Body.String())
+	}
+
+	// Authorized physical NSFW book now succeeds for admin (AllowNSFW=true, ShowNSFW=false) with X-MA-Mount-Chain!
+	physNSFWPagesRec := doMountAPIReq(srv, http.MethodGet, "/api/v1/books/0BKNSFW000001/pages", adminKey, mountHdr)
+	if physNSFWPagesRec.Code != http.StatusOK {
+		t.Fatalf("authorized physical NSFW /pages with allow_downstream_mount=true = %d body=%s, want 200",
+			physNSFWPagesRec.Code, physNSFWPagesRec.Body.String())
+	}
+}
+
+func TestMountableLibraryAPIRejectsNonPhysicalAndHiddenPreferencesBlocksRemoteMA(t *testing.T) {
+	srv, store, cookies := newRemoteMountTestServer(t, true)
+	ctx := t.Context()
+
+	maAcct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "UpMA", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: "http://198.51.100.20:8080",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suwAcct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "UpSuw", Kind: database.RemoteAccountKindSuwayomi, BaseURL: "http://198.51.100.21:4567",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lib := range []database.Library{
+		{ID: "lib-phys-1", Name: "Phys1", ProviderType: database.ProviderLocal, RootCID: "local:/p1", RootPath: "/p1", Enabled: true},
+		{ID: "lib-umem-1", Name: "UMem1", ProviderType: database.ProviderLocal, RootCID: "local:/m1", RootPath: "/m1", Enabled: true},
+		{ID: "lib-rma-1", Name: "SecretRMA", ProviderType: database.ProviderRemoteMA, RemoteAccountID: maAcct.ID, RemoteTargetID: "T1", RootCID: "remotema:" + maAcct.ID + ":T1", Enabled: true},
+		{ID: "lib-suw-1", Name: "Suwayomi1", ProviderType: database.ProviderSuwayomi, RemoteAccountID: suwAcct.ID, RemoteTargetID: "all", RootCID: "suwayomi:" + suwAcct.ID + ":all", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatalf("UpsertLibrary(%s): %v", lib.ID, err)
+		}
+	}
+	physLib, err := store.LibraryBasic(ctx, "lib-phys-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmaLib, err := store.LibraryBasic(ctx, "lib-rma-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	suwLib, err := store.LibraryBasic(ctx, "lib-suw-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "Union1", true, []string{"lib-umem-1"})
+	if err != nil {
+		t.Fatalf("CreateUnionLibrary: %v", err)
+	}
+
+	// 1. POST /admin/api/users rejects union or suwayomi in mountableLibraryIds with 400 MOUNT_FORBIDDEN.
+	for _, badID := range []string{unionLib.PublicID(), suwLib.PublicID()} {
+		rec := doRemoteMountAdminReq(srv, cookies, http.MethodPost, "/admin/api/users", map[string]any{
+			"username":            "bad-mount-" + badID,
+			"password":            "ValidPass123!",
+			"allLibraries":        false,
+			"allowedLibraryIds":   []string{badID},
+			"mountableLibraryIds": []string{badID},
+		})
+		if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "MOUNT_FORBIDDEN" {
+			t.Fatalf("CreateUser(mountable=%s) = %d/%s, want 400/MOUNT_FORBIDDEN (body=%s)", badID, rec.Code, errorCode(t, rec), rec.Body.String())
+		}
+	}
+
+	// 2. POST /admin/api/users allows union & suwayomi in allowedLibraryIds (without mountableLibraryIds),
+	//    and PUT /admin/api/users/{id} rejects adding them to mountableLibraryIds with 400 MOUNT_FORBIDDEN.
+	createRec := doRemoteMountAdminReq(srv, cookies, http.MethodPost, "/admin/api/users", map[string]any{
+		"username":            "good-browse",
+		"password":            "ValidPass123!",
+		"allLibraries":        false,
+		"allowedLibraryIds":   []string{physLib.PublicID(), unionLib.PublicID(), suwLib.PublicID()},
+		"mountableLibraryIds": []string{physLib.PublicID()},
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("CreateUser(browse union+suw, mount phys) = %d body=%s", createRec.Code, createRec.Body.String())
+	}
+	var created database.User
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if len(created.AllowedLibraryIDs) != 3 || len(created.MountableLibraryIDs) != 1 || created.MountableLibraryIDs[0] != physLib.PublicID() {
+		t.Fatalf("unexpected created user libs: allowed=%v mountable=%v", created.AllowedLibraryIDs, created.MountableLibraryIDs)
+	}
+	for _, badID := range []string{unionLib.PublicID(), suwLib.PublicID()} {
+		updRec := doRemoteMountAdminReq(srv, cookies, http.MethodPut, "/admin/api/users/"+created.ID, map[string]any{
+			"mountableLibraryIds": []string{badID},
+		})
+		if updRec.Code != http.StatusBadRequest || errorCode(t, updRec) != "MOUNT_FORBIDDEN" {
+			t.Fatalf("UpdateUser(mountable=%s) = %d/%s, want 400/MOUNT_FORBIDDEN (body=%s)", badID, updRec.Code, errorCode(t, updRec), updRec.Body.String())
+		}
+	}
+
+	// 3. PUT /admin/api/me/preferences by all_libraries=1 sub-user probing a guessed remote_ma ID
+	//    must NOT persist it, must NOT echo it in hiddenLibraryIds, and must NOT split VisibilityCacheKey.
+	readerUser, _, err := store.UserByUsername(ctx, "reader")
+	if err != nil {
+		t.Fatal(err)
+	}
+	visKeyBefore := readerUser.Scope().VisibilityKey()
+	readerLoginReq := httptest.NewRequest(http.MethodPost, "/admin/api/auth/login", strings.NewReader(`{"username":"reader","password":"ReaderPass123!"}`))
+	readerLoginReq.Host = "example.test"
+	readerLoginReq.Header.Set("Origin", "http://example.test")
+	readerLoginReq.Header.Set("Content-Type", "application/json")
+	readerLoginRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(readerLoginRec, readerLoginReq)
+	if readerLoginRec.Code != http.StatusOK {
+		t.Fatalf("reader login = %d body=%s", readerLoginRec.Code, readerLoginRec.Body.String())
+	}
+	readerCookies := readerLoginRec.Result().Cookies()
+
+	prefBody, _ := json.Marshal(map[string]any{"hiddenLibraryIds": []string{rmaLib.PublicID(), rmaLib.ID}})
+	prefReq := httptest.NewRequest(http.MethodPut, "/admin/api/me/preferences", bytes.NewReader(prefBody))
+	prefReq.Host = "example.test"
+	prefReq.Header.Set("Origin", "http://example.test")
+	prefReq.Header.Set("Content-Type", "application/json")
+	prefReq.Header.Set("X-FK115-User-Id", readerUser.ID)
+	for _, c := range readerCookies {
+		prefReq.AddCookie(c)
+	}
+	prefRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(prefRec, prefReq)
+	if prefRec.Code != http.StatusOK {
+		t.Fatalf("PUT /admin/api/me/preferences = %d body=%s", prefRec.Code, prefRec.Body.String())
+	}
+	var prefResp struct {
+		HiddenLibraryIDs []string `json:"hiddenLibraryIds"`
+	}
+	if err := json.Unmarshal(prefRec.Body.Bytes(), &prefResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(prefResp.HiddenLibraryIDs) != 0 {
+		t.Fatalf("remote_ma ID leaked in /me/preferences response: %v", prefResp.HiddenLibraryIDs)
+	}
+	var persistedCount int
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM user_hidden_libraries WHERE user_id=?`, readerUser.ID).Scan(&persistedCount); err != nil || persistedCount != 0 {
+		t.Fatalf("user_hidden_libraries persisted remote_ma ID: count=%d err=%v", persistedCount, err)
+	}
+	reloadedReader, err := store.UserByID(ctx, readerUser.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloadedReader.Scope().VisibilityKey() != visKeyBefore {
+		t.Fatalf("VisibilityCacheKey mutated by remote_ma probe: before=%q after=%q", visKeyBefore, reloadedReader.Scope().VisibilityKey())
+	}
 }

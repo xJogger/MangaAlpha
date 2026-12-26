@@ -165,9 +165,23 @@ func (s *Server) shouldAllowMountNSFWForRequest(ctx context.Context, r *http.Req
 	if s == nil || s.store == nil || !scope.AllowNSFW {
 		return false
 	}
+	allowed, err := s.store.AllowDownstreamMount(ctx)
+	if err != nil || !allowed {
+		return false
+	}
 	rel, ok := strings.CutPrefix(r.URL.Path, "/api/v1/")
 	if !ok {
 		return false
+	}
+	canMountTargetLibrary := func(libID string) bool {
+		lib, err := s.store.LibraryBasic(ctx, libID)
+		if err != nil {
+			return false
+		}
+		if !lib.Enabled || lib.UnionParentID != "" || !lib.Caps().AllowedInDownstreamMountExport {
+			return false
+		}
+		return scope.AllowsLibraryWithProvider(lib.ID, lib.ProviderType) && scope.CanMountLibrary(lib.ID)
 	}
 	parts := strings.Split(strings.Trim(rel, "/"), "/")
 	method := r.Method
@@ -182,7 +196,7 @@ func (s *Server) shouldAllowMountNSFWForRequest(ctx context.Context, r *http.Req
 		if err := s.store.DB().QueryRowContext(ctx, `SELECT library_id FROM series WHERE id=?`, internalID).Scan(&libID); err != nil {
 			return false
 		}
-		return scope.CanMountLibrary(libID)
+		return canMountTargetLibrary(libID)
 
 	case len(parts) >= 3 && parts[0] == "books":
 		isDataPlane := false
@@ -213,7 +227,7 @@ func (s *Server) shouldAllowMountNSFWForRequest(ctx context.Context, r *http.Req
 		if err := s.store.DB().QueryRowContext(ctx, `SELECT library_id FROM books WHERE id=?`, internalID).Scan(&libID); err != nil {
 			return false
 		}
-		return scope.CanMountLibrary(libID)
+		return canMountTargetLibrary(libID)
 	default:
 		return false
 	}
@@ -333,8 +347,8 @@ func (s *Server) resolveMountTargetLibrary(
 		return database.Library{}, false
 	}
 	caps := lib.Caps()
-	if !caps.AllowedInDownstreamMountExport && !caps.IsUnion {
-		writeError(w, http.StatusForbidden, "MOUNT_FORBIDDEN", "Virtual remote mount libraries cannot be exported as mount targets.")
+	if !caps.AllowedInDownstreamMountExport {
+		writeError(w, http.StatusForbidden, "MOUNT_FORBIDDEN", "Only physical libraries can be exported as mount targets.")
 		return database.Library{}, false
 	}
 	if !scope.CanMountLibrary(lib.ID) {
@@ -364,7 +378,7 @@ func (s *Server) mountExportLibraries(w http.ResponseWriter, r *http.Request) {
 	out := make([]mountLibraryDTO, 0, len(libs))
 	for _, lib := range libs {
 		caps := lib.Caps()
-		if !lib.Enabled || lib.UnionParentID != "" || (!caps.AllowedInDownstreamMountExport && !caps.IsUnion) {
+		if !lib.Enabled || lib.UnionParentID != "" || !caps.AllowedInDownstreamMountExport {
 			continue
 		}
 		if !scope.AllowsLibraryWithProvider(lib.ID, lib.ProviderType) || !scope.CanMountLibrary(lib.ID) {

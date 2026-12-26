@@ -1938,6 +1938,17 @@ func (e *simEnv) actMutateUserACL(act simAction) error {
 			return fmt.Errorf("SetUserLibraryCanMount(remote_ma) = %v, want ErrAdminOnlyLibraryForbidden", err)
 		}
 	}
+	// Non-physical libraries (suwayomi / union) must be rejected from can_mount=1.
+	if e.ref.libs[simLibSuw].created {
+		if err := e.store.SetUserLibraryCanMount(e.ctx, simReaderID, simLibSuw, true); !errors.Is(err, database.ErrLibraryNotMountable) {
+			return fmt.Errorf("SetUserLibraryCanMount(suwayomi) = %v, want ErrLibraryNotMountable", err)
+		}
+	}
+	if e.ref.unionCreated {
+		if err := e.store.SetUserLibraryCanMount(e.ctx, simReaderID, e.ref.unionID, true); !errors.Is(err, database.ErrLibraryNotMountable) {
+			return fmt.Errorf("SetUserLibraryCanMount(union) = %v, want ErrLibraryNotMountable", err)
+		}
+	}
 
 	var allLibIDs []string
 	for _, lid := range simBaseLibs {
@@ -1957,13 +1968,15 @@ func (e *simEnv) actMutateUserACL(act simAction) error {
 	showNSFW := act.ParamA%2 == 1 && allowNSFW
 
 	var allowed []string
-	var unallowed string
+	var unallowedPhys string
 	if !allLibs {
 		for i, lid := range allLibIDs {
 			if (act.Mask>>uint(i%4))&1 == 1 {
 				allowed = append(allowed, lid)
-			} else if unallowed == "" {
-				unallowed = lid
+			} else if unallowedPhys == "" {
+				if lib, ok := e.ref.libs[lid]; ok && database.IsPhysicalArchiveProvider(lib.provider) {
+					unallowedPhys = lid
+				}
 			}
 		}
 	}
@@ -1973,6 +1986,10 @@ func (e *simEnv) actMutateUserACL(act simAction) error {
 		candidates = allLibIDs
 	}
 	for i, lid := range candidates {
+		lib, ok := e.ref.libs[lid]
+		if !ok || !database.IsPhysicalArchiveProvider(lib.provider) {
+			continue
+		}
 		if ((act.ParamB >> uint(i%4)) & 1) == 1 {
 			mountable = append(mountable, lid)
 		}
@@ -2003,10 +2020,10 @@ func (e *simEnv) actMutateUserACL(act simAction) error {
 		}
 		updated.ShowNSFW = prefs.ShowNSFW
 	}
-	// Verify SetUserLibraryCanMount fails closed on an unauthorized library when !AllLibraries.
-	if !allLibs && unallowed != "" {
-		if mErr := e.store.SetUserLibraryCanMount(e.ctx, simReaderID, unallowed, true); !errors.Is(mErr, sql.ErrNoRows) {
-			return fmt.Errorf("SetUserLibraryCanMount on unauthorized %s = %v, want sql.ErrNoRows", unallowed, mErr)
+	// Verify SetUserLibraryCanMount fails closed on an unauthorized physical library when !AllLibraries.
+	if !allLibs && unallowedPhys != "" {
+		if mErr := e.store.SetUserLibraryCanMount(e.ctx, simReaderID, unallowedPhys, true); !errors.Is(mErr, sql.ErrNoRows) {
+			return fmt.Errorf("SetUserLibraryCanMount on unauthorized %s = %v, want sql.ErrNoRows", unallowedPhys, mErr)
 		}
 	}
 
@@ -2090,7 +2107,7 @@ func (e *simEnv) actQueryCatalogAndMountSnapshot(act simAction) error {
 		}
 		gotMount := map[string]bool{}
 		for _, l := range libs {
-			if !l.Enabled || l.UnionParentID != "" || l.IsRemoteMount() {
+			if !l.Enabled || l.UnionParentID != "" || !l.Caps().AllowedInDownstreamMountExport {
 				continue
 			}
 			if !scope.AllowsLibrary(l.ID) || !scope.CanMountLibrary(l.ID) {

@@ -774,7 +774,8 @@ var providerEnumIdentifiers = map[string]bool{
 }
 
 func isProviderDisciplineCheckedFile(relFile string) bool {
-	// Explicit driver / schema routing allowlist permitted to switch on raw Provider* enums.
+	// Opt-out allowlist: all production files are enforced by default except explicit
+	// low-level driver / schema / admin-validation routers permitted to switch on raw Provider* enums.
 	if matchesPkgPrefix(relFile, "internal/providercap") ||
 		matchesPkgPrefix(relFile, "internal/scanner") ||
 		matchesPkgPrefix(relFile, "internal/remotemount") ||
@@ -784,39 +785,11 @@ func isProviderDisciplineCheckedFile(relFile string) bool {
 		relFile == "internal/database/models.go" ||
 		relFile == "internal/database/store.go" ||
 		strings.HasPrefix(relFile, "internal/database/storage_") ||
+		strings.HasPrefix(relFile, "internal/database/migrations") ||
 		strings.HasPrefix(relFile, "internal/httpserver/admin") {
 		return false
 	}
-	// Enforced upper business packages and database business files.
-	for _, prefix := range []string{
-		"internal/pipeline/",
-		"internal/thumbnail/",
-		"internal/extmeta/",
-		"internal/kobo/",
-		"internal/fswatch/",
-		"internal/cd2watch/",
-		"internal/bangumi/",
-		"internal/maintenance/",
-	} {
-		if strings.HasPrefix(relFile, prefix) {
-			return true
-		}
-	}
-	if strings.HasPrefix(relFile, "internal/database/") {
-		base := filepath.Base(relFile)
-		if strings.HasPrefix(base, "retained_") ||
-			strings.HasPrefix(base, "union") ||
-			base == "duplicates_export.go" ||
-			base == "regroup.go" ||
-			base == "tracker.go" ||
-			base == "schedules.go" ||
-			base == "sweep_prefs.go" ||
-			base == "watch_settings.go" ||
-			base == "scoped_refresh.go" {
-			return true
-		}
-	}
-	return false
+	return true
 }
 
 func isProviderEnumExpr(expr ast.Expr) (string, bool) {
@@ -1002,6 +975,16 @@ func ok(p string) bool {
 	return false
 }`,
 				wantCount: 0,
+			},
+			{
+				name:    "any newly introduced package or ingest coordinator comparing Provider* fails by default (opt-out)",
+				relFile: "internal/ingest/coordinator.go",
+				src: `package ingest
+import "github.com/xJogger/fake-komga-115/internal/database"
+func bad(lib database.Library) bool {
+	return lib.EffectiveProvider() == database.ProviderUnion
+}`,
+				wantCount: 1,
 			},
 			{
 				name:    "upper business package using Caps() is allowed",

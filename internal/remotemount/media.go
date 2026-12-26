@@ -588,7 +588,6 @@ func (c *cancelOnClosePipeReader) Close() error {
 // OpenVirtualBookStream streams the downloadable archive for a virtual remote book:
 //   - remote_ma: streams upstream /api/v1/books/{id}/file via PinnedOriginClient + idle timeout.
 //   - suwayomi: streams a zip.Store CBZ via io.Pipe at low priority with cancellation cleanup.
-//
 func (m *Manager) OpenVirtualBookStream(
 	ctx context.Context,
 	lib database.Library,

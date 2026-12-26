@@ -10,8 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -633,10 +631,11 @@ func (c *Coordinator) Notify(ctx context.Context, req NotifyRequest) (NotifyRece
 			}
 			return NotifyReceipt{}, err
 		}
-		if lib.EffectiveProvider() == database.ProviderUnion {
+		caps := lib.Caps()
+		if caps.IsUnion {
 			return NotifyReceipt{}, ErrUnionNotDirectlyIngestible
 		}
-		if lib.IsRemoteMount() {
+		if caps.IsVirtualRemoteMount {
 			return NotifyReceipt{}, ErrRemoteMountNotDirectlyIngestible
 		}
 		if !lib.Enabled {
@@ -657,7 +656,7 @@ func (c *Coordinator) Notify(ctx context.Context, req NotifyRequest) (NotifyRece
 			})
 		}
 		for _, cid := range cleanCIDs {
-			if lib.EffectiveProvider() != database.Provider115 {
+			if !supportsIngestCIDs(lib) {
 				return NotifyReceipt{}, fmt.Errorf("%w: cids are only supported for 115 libraries", ErrInvalidRequest)
 			}
 			spec := targetSpec{isCID: true, cid: cid, displayRel: "cid:" + cid}
@@ -1504,282 +1503,4 @@ func newIngestID() string {
 		return fmt.Sprintf("ing_%d", time.Now().UnixNano())
 	}
 	return "ing_" + hex.EncodeToString(b[:])
-}
-
-func (c *Coordinator) resolvePathForLibrary(ctx context.Context, lib database.Library, rawPath string) (targetSpec, string, error) {
-	if lib.CryptEnabled {
-		return targetSpec{}, "", ErrCryptNotDirectlyIngestible
-	}
-	switch lib.EffectiveProvider() {
-	case database.ProviderLocal:
-		return resolveLocalPathForLibrary(lib, rawPath)
-	case database.ProviderWebDAV:
-		return resolveWebDAVPathForLibrary(lib, rawPath)
-	case database.ProviderGDrive:
-		return targetSpec{}, "", errors.New("incremental path ingest is not supported for Google Drive libraries; trigger a library scan instead")
-	case database.ProviderRemoteMA, database.ProviderSuwayomi:
-		return targetSpec{}, "", ErrRemoteMountNotDirectlyIngestible
-	case database.Provider115:
-		return c.resolve115PathForLibrary(ctx, lib, rawPath)
-	default:
-		return targetSpec{}, "", fmt.Errorf("%w: unsupported provider %q", ErrInvalidRequest, lib.EffectiveProvider())
-	}
-}
-
-func isAbsoluteInputPath(raw string) bool {
-	if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "\\") {
-		return true
-	}
-	if len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':' {
-		return true
-	}
-	return false
-}
-
-func resolveLocalPathForLibrary(lib database.Library, rawPath string) (targetSpec, string, error) {
-	rootSlash := cleanSlashPath(lib.RootPath)
-	if rootSlash == "" {
-		return targetSpec{}, "", ErrPathOutsideLibrary
-	}
-	if isAbsoluteInputPath(rawPath) {
-		inSlash := cleanSlashPath(rawPath)
-		rel, ok := stripPathPrefix(inSlash, rootSlash)
-		if !ok {
-			return targetSpec{}, "", ErrPathOutsideLibrary
-		}
-		if rel == "" {
-			rel = "."
-		}
-		return targetSpec{relPath: rel, displayRel: rel}, "local:" + rel, nil
-	}
-	rel := strings.Trim(path.Clean("/"+strings.ReplaceAll(rawPath, "\\", "/")), "/")
-	if rel == "" || rel == "." {
-		rel = "."
-	}
-	if _, err := localfs.ResolveSafePath(lib.RootPath, rel); err != nil {
-		return targetSpec{}, "", ErrPathOutsideLibrary
-	}
-	return targetSpec{relPath: rel, displayRel: rel}, "local:" + rel, nil
-}
-
-func resolveWebDAVPathForLibrary(lib database.Library, rawPath string) (targetSpec, string, error) {
-	rootRemote := webdav.CleanRemotePath(lib.RootPath)
-	if isAbsoluteInputPath(rawPath) {
-		inClean := webdav.CleanRemotePath(rawPath)
-		rel, ok := stripPathPrefix(inClean, rootRemote)
-		if !ok {
-			return targetSpec{}, "", ErrPathOutsideLibrary
-		}
-		if rel == "" {
-			rel = "."
-		}
-		return targetSpec{relPath: rel, displayRel: rel}, "webdav:" + rel, nil
-	}
-	rel := strings.Trim(path.Clean("/"+strings.ReplaceAll(rawPath, "\\", "/")), "/")
-	if rel == "" || rel == "." {
-		rel = "."
-	}
-	return targetSpec{relPath: rel, displayRel: rel}, "webdav:" + rel, nil
-}
-
-func (c *Coordinator) cached115RootPath(ctx context.Context, lib database.Library, forceRefresh bool) (cached115Root, error) {
-	if lib.RootCID == "" || lib.RootCID == "0" {
-		return cached115Root{absPath: "/", rootName: lib.Name, fetchedAt: c.nowFn()}, nil
-	}
-	now := c.nowFn()
-	if !forceRefresh {
-		c.rootCacheMu.Lock()
-		cached, ok := c.root115[lib.ID]
-		c.rootCacheMu.Unlock()
-		if ok && now.Sub(cached.fetchedAt) < c.root115TTL {
-			return cached, nil
-		}
-	}
-	if c.one115 == nil {
-		return cached115Root{}, errors.New("115 client is not configured")
-	}
-	detail, err := c.one115.FolderInfoWithPaths(netlimit.WithLowPriority(ctx), lib.RootCID)
-	if err != nil {
-		return cached115Root{}, err
-	}
-	rootName := strings.TrimSpace(detail.Name)
-	if rootName == "" {
-		rootName = lib.Name
-	}
-	entry := cached115Root{
-		absPath:   detail.FullAbsPath(),
-		rootName:  rootName,
-		fetchedAt: now,
-	}
-	c.rootCacheMu.Lock()
-	c.root115[lib.ID] = entry
-	c.rootCacheMu.Unlock()
-	return entry, nil
-}
-
-func (c *Coordinator) resolve115PathForLibrary(ctx context.Context, lib database.Library, rawPath string) (targetSpec, string, error) {
-	rootInfo, err := c.cached115RootPath(ctx, lib, false)
-	if err != nil {
-		return targetSpec{}, "", err
-	}
-	if isAbsoluteInputPath(rawPath) {
-		inClean := oneonefive.NormalizeAbsPath(rawPath)
-		rel, ok := stripPathPrefix(inClean, rootInfo.absPath)
-		if !ok {
-			// Refresh cached 115 root path once in case the root folder was renamed/moved.
-			if refreshed, rErr := c.cached115RootPath(ctx, lib, true); rErr == nil {
-				rootInfo = refreshed
-				rel, ok = stripPathPrefix(inClean, rootInfo.absPath)
-			}
-		}
-		if !ok {
-			return targetSpec{}, "", ErrPathOutsideLibrary
-		}
-		if rel == "" {
-			rel = "."
-		}
-		return targetSpec{
-			relPath:    rel,
-			abs115Path: inClean,
-			displayRel: rel,
-		}, "115:" + inClean, nil
-	}
-	rel := strings.Trim(path.Clean("/"+strings.ReplaceAll(rawPath, "\\", "/")), "/")
-	if rel == "" || rel == "." {
-		rel = "."
-	}
-	absPath := rootInfo.absPath
-	if rel != "." {
-		absPath = oneonefive.NormalizeAbsPath(path.Join(rootInfo.absPath, rel))
-	}
-	return targetSpec{
-		relPath:    rel,
-		abs115Path: absPath,
-		displayRel: rel,
-	}, "115:" + absPath, nil
-}
-
-func (c *Coordinator) autoMatchLibraryForPath(ctx context.Context, libs []database.Library, rawPath string) (database.Library, targetSpec, string, error) {
-	if !isAbsoluteInputPath(rawPath) {
-		return database.Library{}, targetSpec{}, "", fmt.Errorf("%w: absolute path is required when libraryId is omitted", ErrInvalidRequest)
-	}
-	inLocal := cleanSlashPath(rawPath)
-	inRemote := oneonefive.NormalizeAbsPath(rawPath)
-
-	type candidate struct {
-		lib       database.Library
-		prefixLen int
-		spec      targetSpec
-		dirKey    string
-	}
-	var bestEnabled *candidate
-	var bestHidden *candidate
-
-	consider := func(lib database.Library, rootStr, inStr, keyPrefix string, abs115 bool) {
-		rel, ok := stripPathPrefix(inStr, rootStr)
-		if !ok {
-			return
-		}
-		if rel == "" {
-			rel = "."
-		}
-		pLen := len(rootStr)
-		if rootStr == "/" {
-			pLen = 1
-		}
-		spec := targetSpec{relPath: rel, displayRel: rel}
-		dirKey := keyPrefix + rel
-		if abs115 {
-			spec.abs115Path = inStr
-			dirKey = keyPrefix + inStr
-		}
-		cand := &candidate{lib: lib, prefixLen: pLen, spec: spec, dirKey: dirKey}
-		if lib.Enabled {
-			if bestEnabled == nil || cand.prefixLen > bestEnabled.prefixLen {
-				bestEnabled = cand
-			}
-		} else {
-			if bestHidden == nil || cand.prefixLen > bestHidden.prefixLen {
-				bestHidden = cand
-			}
-		}
-	}
-
-	for _, lib := range libs {
-		prov := lib.EffectiveProvider()
-		if !database.IsPhysicalArchiveProvider(prov) {
-			continue
-		}
-		switch prov {
-		case database.ProviderLocal:
-			rootSlash := cleanSlashPath(lib.RootPath)
-			if rootSlash != "" {
-				consider(lib, rootSlash, inLocal, "local:", false)
-			}
-		case database.ProviderWebDAV:
-			rootRemote := webdav.CleanRemotePath(lib.RootPath)
-			consider(lib, rootRemote, inRemote, "webdav:", false)
-		case database.Provider115:
-			// Never let a root-level 115 library (cid=0, absPath="/") participate in
-			// cross-provider auto-matching when libraryId is omitted; otherwise unmatched
-			// or hidden local/WebDAV paths would be swallowed as 115 ingest tasks.
-			if lib.RootCID == "" || lib.RootCID == "0" {
-				continue
-			}
-			rootInfo, err := c.cached115RootPath(ctx, lib, false)
-			if err != nil || rootInfo.absPath == "" || rootInfo.absPath == "/" {
-				continue
-			}
-			consider(lib, rootInfo.absPath, inRemote, "115:", true)
-		}
-	}
-
-	if bestEnabled != nil {
-		if bestEnabled.lib.CryptEnabled {
-			return database.Library{}, targetSpec{}, "", ErrCryptNotDirectlyIngestible
-		}
-		return bestEnabled.lib, bestEnabled.spec, bestEnabled.dirKey, nil
-	}
-	if bestHidden != nil {
-		return database.Library{}, targetSpec{}, "", ErrLibraryHidden
-	}
-	return database.Library{}, targetSpec{}, "", ErrNoMatchingLibrary
-}
-
-func cleanSlashPath(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	if localfs.IsDocumentRoot(trimmed) {
-		return trimmed
-	}
-	cleaned := strings.ReplaceAll(filepath.Clean(trimmed), "\\", "/")
-	if len(cleaned) > 1 {
-		cleaned = strings.TrimRight(cleaned, "/")
-	}
-	return cleaned
-}
-
-func stripPathPrefix(target, root string) (string, bool) {
-	if root == "" {
-		return "", false
-	}
-	if root == "/" {
-		if !strings.HasPrefix(target, "/") {
-			return "", false
-		}
-		rel := strings.TrimPrefix(target, "/")
-		if rel == "" {
-			return ".", true
-		}
-		return rel, true
-	}
-	if target == root {
-		return ".", true
-	}
-	if strings.HasPrefix(target, root+"/") {
-		return strings.TrimPrefix(target, root+"/"), true
-	}
-	return "", false
 }

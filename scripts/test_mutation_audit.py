@@ -131,8 +131,35 @@ class VerifyMutationAuditTests(unittest.TestCase):
         )
         self.assertEqual(status, "BUILD_ERROR")
 
+        status, _ = mod.classify_go_test_outcome(
+            1,
+            "testing: invalid regexp for -test.run: error parsing regexp: missing closing ): `^TestBroken(`\n",
+            "",
+            False,
+        )
+        self.assertEqual(status, "ERROR")
+
         status, _ = mod.classify_go_test_outcome(-1, "", "", True)
         self.assertEqual(status, "TIMEOUT")
+
+    def test_validate_catalog_anchors_rejects_invalid_test_regex(self) -> None:
+        mod = _load_auditor_module()
+        with tempfile.TemporaryDirectory(prefix="ma-mut-re-") as td:
+            root = Path(td)
+            repo = _make_synthetic_go_repo(root)
+            bad_spec = mod.MutantSpec(
+                id="T_BAD_REGEX",
+                category="test",
+                description="malformed regex must be rejected upfront",
+                file="guard/gate.go",
+                anchor="\treturn n > 0",
+                mutated="\treturn n >= 0",
+                package="./guard",
+                test_regex="^TestUnclosed(",
+            )
+            errors = mod.validate_catalog_anchors(repo, (bad_spec,))
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("invalid test_regex", errors[0])
 
     def test_isolated_worktree_kill_survive_missing_build_error_and_zero_pollution(self) -> None:
         mod = _load_auditor_module()

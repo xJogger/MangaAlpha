@@ -18,7 +18,7 @@
   },
   "contractVersion": "v1.0",
   "files": {
-    "ed25519_verification_vectors.golden.json": "b1cc844e0b3757933835e813247dd6c25642abf078c482937b0c24ca5439a717"
+    "ed25519_verification_vectors.golden.json": "27c7af30667cc9bb9144e5a792e37fad5e5505439b779db82f6923f378614a81"
   },
   "mirrorPolicy": {
     "allowedAssetPatterns": {
@@ -176,11 +176,16 @@
       "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
       "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"
     ],
+    "forbiddenNonCanonicalNegativeZeroPointsHex": [
+      "0100000000000000000000000000000000000000000000000000000000000080",
+      "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    ],
     "orderLBigEndianHex": "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed",
     "publicKeyBytes": 32,
     "rejectLowOrderPublicKeys": true,
     "rejectLowOrderSignatureR": true,
     "rejectMalleableSGeL": true,
+    "rejectNonCanonicalNegativeZeroX": true,
     "rejectNonCanonicalYGeP": true,
     "signatureBytes": 64
   }

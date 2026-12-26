@@ -1013,20 +1013,20 @@ func (s *Store) patchSeriesMetadata(
 }
 
 func validateOneShotBookPatch(ctx context.Context, tx *sql.Tx, seriesID, bookID string) error {
-	var libraryID string
+	var libraryID, providerType string
 	var nsfw, valid bool
 	err := tx.QueryRowContext(ctx, `
-SELECT s.library_id,coalesce(m.is_nsfw,0),`+effectiveOneShotSQL+`
+SELECT s.library_id,coalesce(l.provider_type,''),coalesce(m.is_nsfw,0),`+effectiveOneShotSQL+`
  AND EXISTS (SELECT 1 FROM books WHERE series_id=s.id AND id=?)
  AND NOT EXISTS (SELECT 1 FROM books WHERE series_id=s.id AND id<>?)
 FROM series s JOIN libraries l ON l.id=s.library_id AND l.enabled=1
 LEFT JOIN series_metadata m ON m.series_id=s.id
 WHERE s.id=? AND NOT EXISTS (SELECT 1 FROM union_layers WHERE member_library_id=l.id)`, bookID, bookID, seriesID).
-		Scan(&libraryID, &nsfw, &valid)
+		Scan(&libraryID, &providerType, &nsfw, &valid)
 	if err != nil {
 		return err
 	}
-	if scope, ok := UserScopeFromContext(ctx); ok && (!scope.AllowsLibrary(libraryID) || (nsfw && !scope.EffectiveShowNSFW())) {
+	if scope, ok := UserScopeFromContext(ctx); ok && (!scope.AllowsLibraryWithProvider(libraryID, providerType) || (nsfw && !scope.EffectiveShowNSFW())) {
 		return sql.ErrNoRows
 	}
 	if !valid {

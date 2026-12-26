@@ -458,7 +458,7 @@ ORDER BY ul.priority ASC`, unionLibID)
 			return nil, err
 		}
 		out = append(out, UnionLayerProviderSummary{
-			ProviderType: NormalizeProviderString(provider),
+			ProviderType: normalizeScannedProvider(provider),
 			Enabled:      enabled != 0,
 		})
 	}
@@ -500,7 +500,7 @@ ORDER BY ul.union_library_id ASC, ul.priority ASC`, len(chunk)), args...)
 					return err
 				}
 				out[unionID] = append(out[unionID], UnionLayerProviderSummary{
-					ProviderType: NormalizeProviderString(provider),
+					ProviderType: normalizeScannedProvider(provider),
 					Enabled:      enabled != 0,
 				})
 			}

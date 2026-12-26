@@ -19,11 +19,13 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Sequence
 
@@ -88,7 +90,8 @@ MUTANT_CATALOG: tuple[MutantSpec, ...] = (
             "\t\tif err := tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, resolvedLibID).Scan(&providerType); err != nil {\n"
             "\t\t\treturn err\n"
             "\t\t}\n"
-            "\t\tif providercap.Spec(providerType).AdminOnlyVisibility {\n"
+            "\t\tcaps := providercap.Spec(normalizeScannedProvider(providerType))\n"
+            "\t\tif caps.AdminOnlyVisibility {\n"
             "\t\t\treturn ErrAdminOnlyLibraryForbidden\n"
             "\t\t}"
         ),
@@ -97,7 +100,8 @@ MUTANT_CATALOG: tuple[MutantSpec, ...] = (
             "\t\tif err := tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, resolvedLibID).Scan(&providerType); err != nil {\n"
             "\t\t\treturn err\n"
             "\t\t}\n"
-            "\t\tif false && providercap.Spec(providerType).AdminOnlyVisibility {\n"
+            "\t\tcaps := providercap.Spec(normalizeScannedProvider(providerType))\n"
+            "\t\tif false && caps.AdminOnlyVisibility {\n"
             "\t\t\treturn ErrAdminOnlyLibraryForbidden\n"
             "\t\t}"
         ),
@@ -522,7 +526,7 @@ def apply_anchor_mutation(content: str, anchor: str, mutated: str) -> tuple[str,
 
 
 def validate_catalog_anchors(repo_root: Path, catalog: Sequence[MutantSpec]) -> list[str]:
-    """Validate that every mutant spec has a unique ID and exact single-occurrence anchor."""
+    """Validate that every mutant spec has a unique ID, valid test_regex, and exact single-occurrence anchor."""
     errors: list[str] = []
     seen_ids: set[str] = set()
     for spec in catalog:
@@ -531,6 +535,11 @@ def validate_catalog_anchors(repo_root: Path, catalog: Sequence[MutantSpec]) -> 
         seen_ids.add(spec.id)
         if not spec.package or not spec.test_regex:
             errors.append(f"{spec.id}: missing package or test_regex")
+        else:
+            try:
+                re.compile(spec.test_regex)
+            except re.error as exc:
+                errors.append(f"{spec.id}: invalid test_regex {spec.test_regex!r}: {exc}")
         target = repo_root / spec.file
         if not target.is_file():
             errors.append(f"{spec.id}: target file missing: {spec.file}")
@@ -551,6 +560,10 @@ def classify_go_test_outcome(returncode: int, stdout: str, stderr: str, timed_ou
         lines = [line.strip() for line in combined.splitlines() if line.strip()]
         snippet = " | ".join(lines[:6])
         return "BUILD_ERROR", snippet[:400]
+    if "testing: invalid regexp" in combined:
+        lines = [line.strip() for line in combined.splitlines() if "testing: invalid regexp" in line]
+        snippet = lines[0] if lines else "testing: invalid regexp"
+        return "ERROR", snippet[:400]
     if returncode == 0:
         if "testing: warning: no tests to run" in combined:
             return "NO_TESTS_MATCHED", "test regex matched zero tests"
@@ -786,11 +799,17 @@ PACKAGE_SCHEDULE_PRIORITY: dict[str, int] = {
 
 
 def order_mutants_for_scheduling(mutants: Sequence[MutantSpec]) -> list[MutantSpec]:
-    """Schedule heavy-compile packages first so parallel worktrees overlap link latency."""
-    return sorted(
-        mutants,
-        key=lambda m: (PACKAGE_SCHEDULE_PRIORITY.get(m.package, 50), m.package, m.id),
-    )
+    """Interleave packages round-robin (heaviest packages first) so parallel workers avoid concurrent heavy-link contention."""
+    by_pkg: dict[str, list[MutantSpec]] = {}
+    for spec in sorted(mutants, key=lambda m: (PACKAGE_SCHEDULE_PRIORITY.get(m.package, 50), m.package, m.id)):
+        by_pkg.setdefault(spec.package, []).append(spec)
+    pkg_order = sorted(by_pkg.keys(), key=lambda p: (PACKAGE_SCHEDULE_PRIORITY.get(p, 50), p))
+    interleaved: list[MutantSpec] = []
+    while any(by_pkg[p] for p in pkg_order):
+        for p in pkg_order:
+            if by_pkg[p]:
+                interleaved.append(by_pkg[p].pop(0))
+    return interleaved
 
 
 def run_mutation_audit(
@@ -847,13 +866,24 @@ def run_mutation_audit(
             wt_pool: queue.Queue[Path] = queue.Queue()
             for wt in worktrees:
                 wt_pool.put(wt)
+            pkg_sems: dict[str, threading.Semaphore] = {
+                "./internal/httpserver": threading.Semaphore(1),
+                "./internal/database": threading.Semaphore(2),
+            }
 
             def _run_one(spec: MutantSpec) -> MutantResult:
-                wt = wt_pool.get()
+                sem = pkg_sems.get(spec.package)
+                if sem is not None:
+                    sem.acquire()
                 try:
-                    return _execute_mutant_in_worktree(wt, spec, timeout_seconds, worker_go_env, build_parallelism)
+                    wt = wt_pool.get()
+                    try:
+                        return _execute_mutant_in_worktree(wt, spec, timeout_seconds, worker_go_env, build_parallelism)
+                    finally:
+                        wt_pool.put(wt)
                 finally:
-                    wt_pool.put(wt)
+                    if sem is not None:
+                        sem.release()
 
             with ThreadPoolExecutor(max_workers=effective_workers) as pool:
                 futs = [pool.submit(_run_one, spec) for spec in scheduled]

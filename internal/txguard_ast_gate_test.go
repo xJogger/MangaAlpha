@@ -31,6 +31,12 @@ var txGuardEntryNames = map[string]bool{
 	"withDBTxCtx":   true,
 }
 
+var txGuardImperativeBeginNames = map[string]bool{
+	"beginTx":     true,
+	"beginDBTx":   true,
+	"beginConnTx": true,
+}
+
 var txGuardForbiddenMethodOrFuncNames = map[string]string{
 	"DrainSearchFTSDirty":      "DrainSearchFTSDirty (acquires fts.mu -> beginTx; deadlocks under main DB tx)",
 	"FlushSearchFTSDirtyBatch": "FlushSearchFTSDirtyBatch (acquires fts.mu -> beginTx; deadlocks under main DB tx)",
@@ -541,11 +547,11 @@ func (e *txGuardLocalEnv) matchForbiddenCall(call *ast.CallExpr) (string, bool) 
 				return "", false
 			}
 		}
-		// Method call (*http.Client).Do(...).
-		if fn.Sel.Name == "Do" {
+		// Method calls (*http.Client).(Do|Get|Head|Post|PostForm)(...).
+		if fn.Sel.Name == "Do" || txGuardForbiddenNetHTTPFuncs[fn.Sel.Name] {
 			recvTag := e.inferExprType(fn.X)
 			if recvTag == "net/http.Client" {
-				return "(*http.Client).Do (outbound HTTP I/O forbidden inside main DB tx)", true
+				return "(*http.Client)." + fn.Sel.Name + " (outbound HTTP I/O forbidden inside main DB tx)", true
 			}
 		}
 		return "", false
@@ -588,6 +594,83 @@ func (e *txGuardLocalEnv) resolveSamePkgCallees(call *ast.CallExpr) ([]*txGuardF
 		}
 	}
 	return nil, nil
+}
+
+func txGuardImperativeBeginAssign(stmt ast.Stmt) (txVar string, beginName string, pos token.Pos, ok bool) {
+	asg, isAsg := stmt.(*ast.AssignStmt)
+	if !isAsg || len(asg.Rhs) != 1 || len(asg.Lhs) == 0 {
+		return "", "", token.NoPos, false
+	}
+	call, isCall := asg.Rhs[0].(*ast.CallExpr)
+	if !isCall {
+		return "", "", token.NoPos, false
+	}
+	name := txGuardDirectCallName(call.Fun)
+	if !txGuardImperativeBeginNames[name] {
+		return "", "", token.NoPos, false
+	}
+	lhsIdent, isIdent := asg.Lhs[0].(*ast.Ident)
+	if !isIdent || lhsIdent.Name == "_" {
+		return "", "", token.NoPos, false
+	}
+	return lhsIdent.Name, name, call.Pos(), true
+}
+
+func txGuardExprCallsMethod(expr ast.Expr, recvName, methodName string) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != methodName {
+			return true
+		}
+		if ident, ok := sel.X.(*ast.Ident); ok && ident.Name == recvName {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func txGuardStmtCommitsTx(stmt ast.Stmt, txVar string) bool {
+	if stmt == nil {
+		return false
+	}
+	switch s := stmt.(type) {
+	case *ast.ExprStmt:
+		return txGuardExprCallsMethod(s.X, txVar, "Commit")
+	case *ast.AssignStmt:
+		for _, rhs := range s.Rhs {
+			if txGuardExprCallsMethod(rhs, txVar, "Commit") {
+				return true
+			}
+		}
+		return false
+	case *ast.ReturnStmt:
+		for _, res := range s.Results {
+			if txGuardExprCallsMethod(res, txVar, "Commit") {
+				return true
+			}
+		}
+		return false
+	case *ast.IfStmt:
+		return txGuardStmtCommitsTx(s.Init, txVar) || txGuardExprCallsMethod(s.Cond, txVar, "Commit")
+	default:
+		return false
+	}
 }
 
 func scanTxGuardPackageViolations(fset *token.FileSet, files []*txGuardParsedFile) []string {
@@ -714,6 +797,59 @@ func scanTxGuardPackageViolations(fset *token.FileSet, files []*txGuardParsedFil
 				}
 				return true
 			})
+
+			// Scan imperative beginTx/beginDBTx/beginConnTx statement ranges up to their
+			// matching Commit() (or end of block) across all nested blocks and closures.
+			scanImperativeStmtList := func(stmts []ast.Stmt, curEnv *txGuardLocalEnv) {
+				for i := range stmts {
+					txVar, beginName, beginPos, ok := txGuardImperativeBeginAssign(stmts[i])
+					if !ok {
+						continue
+					}
+					end := len(stmts)
+					for j := i + 1; j < len(stmts); j++ {
+						if txGuardStmtCommitsTx(stmts[j], txVar) {
+							end = j
+							break
+						}
+					}
+					if end <= i+1 {
+						continue
+					}
+					txPos := fset.Position(beginPos)
+					txSite := fmt.Sprintf("%s:%d (%s)", pf.relPath, txPos.Line, beginName)
+					inspectBody(txSite, &ast.BlockStmt{List: stmts[i+1 : end]}, curEnv, 1, "")
+				}
+			}
+			var walkImperative func(root ast.Node, curEnv *txGuardLocalEnv)
+			walkImperative = func(root ast.Node, curEnv *txGuardLocalEnv) {
+				if root == nil {
+					return
+				}
+				ast.Inspect(root, func(child ast.Node) bool {
+					if child == nil {
+						return false
+					}
+					if child != root {
+						if lit, ok := child.(*ast.FuncLit); ok {
+							if lit.Body != nil {
+								walkImperative(lit.Body, curEnv.cloneWithFuncLit(lit))
+							}
+							return false
+						}
+					}
+					switch node := child.(type) {
+					case *ast.BlockStmt:
+						scanImperativeStmtList(node.List, curEnv)
+					case *ast.CaseClause:
+						scanImperativeStmtList(node.Body, curEnv)
+					case *ast.CommClause:
+						scanImperativeStmtList(node.Body, curEnv)
+					}
+					return true
+				})
+			}
+			walkImperative(fn.Body, env)
 		}
 	}
 
@@ -935,6 +1071,97 @@ func openFiles() error {
 				},
 				wantCount: 2,
 				wantSub:   "localfs.OpenBook",
+			},
+			{
+				name: "imperative beginTx -> DrainSearchFTSDirty -> Commit blocked while post-Commit allowed",
+				sources: map[string]string{
+					"internal/sample/a.go": `package sample
+import "context"
+type managedTx struct{}
+func (m *managedTx) Commit() error { return nil }
+func (m *managedTx) Rollback() {}
+type Store struct{}
+func (s *Store) beginTx(ctx context.Context) (*managedTx, error) { return &managedTx{}, nil }
+func (s *Store) DrainSearchFTSDirty(ctx context.Context) error { return nil }
+func (s *Store) badImperative(ctx context.Context) error {
+	mtx, err := s.beginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer mtx.Rollback()
+	if err := s.DrainSearchFTSDirty(ctx); err != nil {
+		return err
+	}
+	if err := mtx.Commit(); err != nil {
+		return err
+	}
+	return s.DrainSearchFTSDirty(ctx)
+}
+func (s *Store) goodImperative(ctx context.Context) error {
+	mtx, err := s.beginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer mtx.Rollback()
+	if err := mtx.Commit(); err != nil {
+		return err
+	}
+	return s.DrainSearchFTSDirty(ctx)
+}`,
+				},
+				wantCount: 1,
+				wantSub:   "DrainSearchFTSDirty",
+			},
+			{
+				name: "hop2 imperative beginConnTx calling helper with withHeavyTaskDB blocked",
+				sources: map[string]string{
+					"internal/sample/a.go": `package sample
+import (
+	"context"
+	"database/sql"
+)
+type managedTx struct{}
+func (m *managedTx) Commit() error { return nil }
+func beginConnTx(ctx context.Context, conn *sql.Conn) (*managedTx, error) { return &managedTx{}, nil }
+func withHeavyTaskDB(ctx context.Context, fn func(*sql.DB) error) error { return nil }
+func helper(ctx context.Context) error { return withHeavyTaskDB(ctx, nil) }
+func bad(ctx context.Context, conn *sql.Conn) error {
+	mtx, err := beginConnTx(ctx, conn)
+	if err != nil {
+		return err
+	}
+	_ = helper(ctx)
+	return mtx.Commit()
+}`,
+				},
+				wantCount: 1,
+				wantSub:   "withHeavyTaskDB",
+			},
+			{
+				name: "WithTx calling (*http.Client).(Get|Head|Post|PostForm) blocked",
+				sources: map[string]string{
+					"internal/sample/a.go": `package sample
+import (
+	"context"
+	"database/sql"
+	"net/http"
+)
+type Service struct {
+	httpClient *http.Client
+}
+func (s *Service) WithTx(ctx context.Context, fn func(*sql.Tx) error) error { return nil }
+func (s *Service) bad(ctx context.Context) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		_, _ = s.httpClient.Get("https://example.invalid")
+		_, _ = s.httpClient.Head("https://example.invalid")
+		_, _ = s.httpClient.Post("https://example.invalid", "", nil)
+		_, _ = s.httpClient.PostForm("https://example.invalid", nil)
+		return nil
+	})
+}`,
+				},
+				wantCount: 4,
+				wantSub:   "(*http.Client).Get",
 			},
 			{
 				name: "non-HTTP Do (sync.Once.Do) and post-tx DrainSearchFTSDirty allowed",

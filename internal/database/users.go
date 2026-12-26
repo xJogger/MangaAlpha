@@ -28,6 +28,7 @@ var (
 	ErrUserDisabled              = errors.New("user account is disabled")
 	ErrNSFWNotAllowed            = errors.New("NSFW access is not granted for this user")
 	ErrAdminOnlyLibraryForbidden = errors.New("admin-only remote mount libraries cannot be assigned to non-admin users")
+	ErrLibraryNotMountable       = errors.New("only physical libraries can be granted downstream mount access")
 )
 
 type User struct {
@@ -332,7 +333,7 @@ func (s *Store) loadAdminOnlyLibraryIDs(ctx context.Context) ([]string, error) {
 		if err := rows.Scan(&lid, &provider); err != nil {
 			return nil, err
 		}
-		if providercap.Spec(provider).AdminOnlyVisibility {
+		if providercap.Spec(normalizeScannedProvider(provider)).AdminOnlyVisibility {
 			out = append(out, lid)
 		}
 	}
@@ -361,13 +362,14 @@ ORDER BY a.library_id ASC`, userID)
 		if err := rows.Scan(&lid, &canMount, &providerType); err != nil {
 			return nil, nil, err
 		}
-		if providercap.Spec(providerType).AdminOnlyVisibility {
+		caps := providercap.Spec(normalizeScannedProvider(providerType))
+		if caps.AdminOnlyVisibility {
 			continue
 		}
 		if !allLibraries {
 			allowed = append(allowed, lid)
 		}
-		if canMount != 0 {
+		if canMount != 0 && caps.AllowedInDownstreamMountExport {
 			mountable = append(mountable, lid)
 		}
 	}
@@ -378,16 +380,24 @@ func loadUserHiddenLibraryIDs(ctx context.Context, db interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }, userID string) ([]string, error) {
 	rows, err := db.QueryContext(ctx, `
-SELECT library_id FROM user_hidden_libraries WHERE user_id=? ORDER BY library_id`, userID)
+SELECT h.library_id, coalesce(u.role, ''), coalesce(l.provider_type, '')
+FROM user_hidden_libraries h
+LEFT JOIN users u ON u.id = h.user_id
+LEFT JOIN libraries l ON l.id = h.library_id
+WHERE h.user_id=?
+ORDER BY h.library_id`, userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := make([]string, 0)
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var id, role, providerType string
+		if err := rows.Scan(&id, &role, &providerType); err != nil {
 			return nil, err
+		}
+		if !strings.EqualFold(role, RoleAdmin) && providercap.Spec(normalizeScannedProvider(providerType)).AdminOnlyVisibility {
+			continue
 		}
 		out = append(out, id)
 	}
@@ -526,8 +536,9 @@ SELECT a.user_id, a.library_id, a.can_mount, 0 AS hidden, coalesce(l.provider_ty
 FROM user_library_access a
 LEFT JOIN libraries l ON l.id = a.library_id
 UNION ALL
-SELECT h.user_id, h.library_id, 0, 1, ''
+SELECT h.user_id, h.library_id, 0, 1, coalesce(l.provider_type, '')
 FROM user_hidden_libraries h
+LEFT JOIN libraries l ON l.id = h.library_id
 ORDER BY 1, 2`)
 	if err != nil {
 		return nil, err
@@ -541,16 +552,20 @@ ORDER BY 1, 2`)
 			return nil, err
 		}
 		if idx, ok := byID[uid]; ok {
+			caps := providercap.Spec(normalizeScannedProvider(providerType))
 			if hidden {
+				if !out[idx].IsAdmin() && caps.AdminOnlyVisibility {
+					continue
+				}
 				out[idx].HiddenLibraryIDs = append(out[idx].HiddenLibraryIDs, lid)
 			} else {
-				if providercap.Spec(providerType).AdminOnlyVisibility {
+				if caps.AdminOnlyVisibility {
 					continue
 				}
 				if !out[idx].AllLibraries {
 					out[idx].AllowedLibraryIDs = append(out[idx].AllowedLibraryIDs, lid)
 				}
-				if canMount != 0 && !out[idx].IsAdmin() {
+				if canMount != 0 && !out[idx].IsAdmin() && caps.AllowedInDownstreamMountExport {
 					out[idx].MountableLibraryIDs = append(out[idx].MountableLibraryIDs, lid)
 				}
 			}
@@ -912,13 +927,29 @@ func setUserShowNSFWTx(ctx context.Context, tx *sql.Tx, userID string, show bool
 }
 
 func replaceUserHiddenLibrariesTx(ctx context.Context, tx *sql.Tx, userID string, hiddenIDs []string, now string) error {
-	current, err := loadUserHiddenLibraryIDs(ctx, tx, userID)
+	current, err := func() ([]string, error) {
+		rawCurrentRows, err := tx.QueryContext(ctx, `SELECT library_id FROM user_hidden_libraries WHERE user_id=? ORDER BY library_id`, userID)
+		if err != nil {
+			return nil, err
+		}
+		defer rawCurrentRows.Close()
+		out := make([]string, 0)
+		for rawCurrentRows.Next() {
+			var lid string
+			if err := rawCurrentRows.Scan(&lid); err != nil {
+				return nil, err
+			}
+			out = append(out, lid)
+		}
+		return out, rawCurrentRows.Err()
+	}()
 	if err != nil {
 		return err
 	}
+
 	ids, _ := json.Marshal(cleanStringSliceCaseSensitive(hiddenIDs))
 	rows, err := tx.QueryContext(ctx, `
-SELECT l.id
+SELECT u.role, l.id, coalesce(l.provider_type, '')
 FROM users u
 CROSS JOIN json_each(?) ids
 CROSS JOIN libraries l ON l.id=ids.value
@@ -932,9 +963,12 @@ ORDER BY l.id`, string(ids), userID, RoleAdmin)
 	defer rows.Close()
 	target := make([]string, 0)
 	for rows.Next() {
-		var lid string
-		if err := rows.Scan(&lid); err != nil {
+		var role, lid, prov string
+		if err := rows.Scan(&role, &lid, &prov); err != nil {
 			return err
+		}
+		if !strings.EqualFold(role, RoleAdmin) && providercap.Spec(normalizeScannedProvider(prov)).AdminOnlyVisibility {
+			continue
 		}
 		target = append(target, lid)
 	}
@@ -1080,8 +1114,12 @@ func (s *Store) SetUserLibraryCanMount(ctx context.Context, userID, libraryID st
 		if err := tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, resolvedLibID).Scan(&providerType); err != nil {
 			return err
 		}
-		if providercap.Spec(providerType).AdminOnlyVisibility {
+		caps := providercap.Spec(normalizeScannedProvider(providerType))
+		if caps.AdminOnlyVisibility {
 			return ErrAdminOnlyLibraryForbidden
+		}
+		if canMount && !caps.AllowedInDownstreamMountExport {
+			return ErrLibraryNotMountable
 		}
 		if allLibsInt != 0 {
 			if canMount {
@@ -1110,16 +1148,23 @@ ON CONFLICT(user_id,library_id) DO UPDATE SET can_mount=1`, userID, resolvedLibI
 }
 
 func loadUserMountableLibraryIDsTx(ctx context.Context, tx *sql.Tx, userID string) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT library_id FROM user_library_access WHERE user_id=? AND can_mount<>0`, userID)
+	rows, err := tx.QueryContext(ctx, `
+SELECT a.library_id, coalesce(l.provider_type, '')
+FROM user_library_access a
+JOIN libraries l ON l.id = a.library_id
+WHERE a.user_id=? AND a.can_mount<>0`, userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []string
 	for rows.Next() {
-		var lid string
-		if err := rows.Scan(&lid); err != nil {
+		var lid, prov string
+		if err := rows.Scan(&lid, &prov); err != nil {
 			return nil, err
+		}
+		if !providercap.Spec(normalizeScannedProvider(prov)).AllowedInDownstreamMountExport {
+			continue
 		}
 		out = append(out, lid)
 	}
@@ -1134,8 +1179,12 @@ func replaceUserLibraryAccessWithMountTx(ctx context.Context, tx *sql.Tx, userID
 		mountSet[lid] = true
 		var prov string
 		if err := tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, lid).Scan(&prov); err == nil {
-			if providercap.Spec(prov).AdminOnlyVisibility {
+			caps := providercap.Spec(normalizeScannedProvider(prov))
+			if caps.AdminOnlyVisibility {
 				return ErrAdminOnlyLibraryForbidden
+			}
+			if !caps.AllowedInDownstreamMountExport {
+				return ErrLibraryNotMountable
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
@@ -1150,7 +1199,7 @@ func replaceUserLibraryAccessWithMountTx(ctx context.Context, tx *sql.Tx, userID
 			}
 			return err
 		}
-		if providercap.Spec(prov).AdminOnlyVisibility {
+		if providercap.Spec(normalizeScannedProvider(prov)).AdminOnlyVisibility {
 			return ErrAdminOnlyLibraryForbidden
 		}
 		validAllowed = append(validAllowed, lid)
@@ -1178,8 +1227,12 @@ func replaceUserMountableLibrariesForAllTx(ctx context.Context, tx *sql.Tx, user
 			}
 			return err
 		}
-		if providercap.Spec(prov).AdminOnlyVisibility {
+		caps := providercap.Spec(normalizeScannedProvider(prov))
+		if caps.AdminOnlyVisibility {
 			return ErrAdminOnlyLibraryForbidden
+		}
+		if !caps.AllowedInDownstreamMountExport {
+			return ErrLibraryNotMountable
 		}
 		validMount = append(validMount, lid)
 	}
@@ -1200,8 +1253,12 @@ func updateUserExistingLibraryMountFlagsTx(ctx context.Context, tx *sql.Tx, user
 	for _, lid := range cleanMount {
 		var prov string
 		if err := tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, lid).Scan(&prov); err == nil {
-			if providercap.Spec(prov).AdminOnlyVisibility {
+			caps := providercap.Spec(normalizeScannedProvider(prov))
+			if caps.AdminOnlyVisibility {
 				return ErrAdminOnlyLibraryForbidden
+			}
+			if !caps.AllowedInDownstreamMountExport {
+				return ErrLibraryNotMountable
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
@@ -1240,7 +1297,7 @@ func (s *Store) LibraryMountAccessSummaries(ctx context.Context, libs []Library)
 			continue
 		}
 		eligible = append(eligible, lib.ID)
-		mountable[lib.ID] = caps.AllowedInDownstreamMountExport || caps.IsUnion
+		mountable[lib.ID] = caps.AllowedInDownstreamMountExport
 		out[lib.ID] = LibraryMountAccessSummary{
 			Viewers:  []string{},
 			Mounters: []string{},

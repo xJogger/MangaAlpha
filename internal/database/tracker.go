@@ -194,7 +194,7 @@ func (s *Store) BangumiTrackerSeriesSnapshot(ctx context.Context, seriesID strin
 	if err := s.db.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, series.LibraryID).Scan(&rawProvider); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return BangumiTrackerSeriesSnapshot{}, false, err
 	}
-	providerType := NormalizeProviderString(rawProvider)
+	providerType := normalizeScannedProvider(rawProvider)
 
 	snap := BangumiTrackerSeriesSnapshot{
 		SeriesID:           series.ID,
@@ -211,7 +211,7 @@ func (s *Store) BangumiTrackerSeriesSnapshot(ctx context.Context, seriesID strin
 	}
 	userID := UserIDFromContext(ctx)
 	rows, err := s.db.QueryContext(ctx, `
-SELECT b.id, b.file_id, b.name, b.size, b.effective_number_sort,
+SELECT b.id, b.name, b.effective_number_sort,
  coalesce(bm.title,''), coalesce(bm.number,''), coalesce(bm.bgm_subject_id,0),
  p.book_id IS NOT NULL, coalesce(p.completed,0), coalesce(p.page,0)
 FROM books b
@@ -227,12 +227,10 @@ ORDER BY b.effective_number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, userID
 	for rows.Next() {
 		var (
 			book        BangumiTrackerBookEntry
-			fileID      string
-			size        int64
 			hasProgress bool
 			completed   int
 		)
-		if err := rows.Scan(&book.BookID, &fileID, &book.Name, &size, &book.EffectiveNumberSort,
+		if err := rows.Scan(&book.BookID, &book.Name, &book.EffectiveNumberSort,
 			&book.MetaTitle, &book.MetaNumber, &book.BgmSubjectID,
 			&hasProgress, &completed, &book.Page); err != nil {
 			return BangumiTrackerSeriesSnapshot{}, false, err

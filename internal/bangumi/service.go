@@ -19,6 +19,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/netguard"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 var (
@@ -1430,6 +1431,7 @@ func shouldSkipByMode(mode string, scrapeStatus string) bool {
 func (s *Service) loadTargetSeries(ctx context.Context, libraryID, mode string) ([]scrapeTarget, error) {
 	query := `
 SELECT s.id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.books_count,
+       coalesce(l.provider_type,''),
        coalesce(sm.scrape_status,'none'),coalesce(sm.match_origin,''),
        (coalesce(sm.bgm_subject_id,0)>0 OR coalesce(sm.ext_entry_id,'')<>'')
 FROM series s
@@ -1438,12 +1440,9 @@ LEFT JOIN series_metadata sm ON sm.series_id=s.id`
 	var args []any
 	if libraryID != "" {
 		query += ` WHERE s.library_id=? AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)`
-		if mode != ScrapeModeForce {
-			query += ` AND coalesce(l.provider_type,'')<>'remote_ma'`
-		}
 		args = append(args, libraryID)
 	} else {
-		query += ` WHERE l.enabled=1 AND coalesce(l.provider_type,'')<>'remote_ma' AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)`
+		query += ` WHERE l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)`
 	}
 	query += ` ORDER BY s.updated_at DESC,s.id ASC`
 	rows, err := s.store.DB().QueryContext(ctx, query, args...)
@@ -1451,15 +1450,21 @@ LEFT JOIN series_metadata sm ON sm.series_id=s.id`
 		return nil, err
 	}
 	defer rows.Close()
+	skipNonDefaultAutoScrape := libraryID == "" || mode != ScrapeModeForce
 	var out []scrapeTarget
 	for rows.Next() {
 		var t scrapeTarget
+		var rawProviderType string
 		if err := rows.Scan(
 			&t.series.ID, &t.series.LibraryID, &t.series.CID, &t.series.Name,
 			&t.series.RelativePath, &t.series.OneShot, &t.series.OneShotOverride, &t.series.BooksCount,
+			&rawProviderType,
 			&t.scrapeStatus, &t.matchOrigin, &t.bound,
 		); err != nil {
 			return nil, err
+		}
+		if skipNonDefaultAutoScrape && !providercap.Spec(rawProviderType).DefaultAutoScrapeEnabled {
+			continue
 		}
 		out = append(out, t)
 	}

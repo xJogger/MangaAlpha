@@ -5,11 +5,28 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/remotemount"
 )
 
 func (s *Server) unlockBookArchiveHandler(w http.ResponseWriter, r *http.Request) {
+	hasMountChain := strings.TrimSpace(remotemount.IncomingMountChainFromContext(r.Context())) != "" ||
+		strings.TrimSpace(strings.Join(r.Header.Values(HeaderMAMountChain), ",")) != ""
+	if hasMountChain {
+		allowed, err := s.store.AllowDownstreamMount(r.Context())
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		if !allowed {
+			writeError(w, http.StatusForbidden, "REMOTE_MOUNT_DISABLED", "该服务器未开启允许下级挂载，请在后台管理中启用后重试。")
+			return
+		}
+	}
 	bookID := chi.URLParam(r, "bookID")
 	book, err := s.store.BookByID(r.Context(), bookID)
 	if err != nil {
@@ -19,6 +36,31 @@ func (s *Server) unlockBookArchiveHandler(w http.ResponseWriter, r *http.Request
 		}
 		s.writeDBError(w, r, err)
 		return
+	}
+	if hasMountChain {
+		lib, err := s.store.LibraryBasic(r.Context(), book.LibraryID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
+				return
+			}
+			s.writeDBError(w, r, err)
+			return
+		}
+		scope, hasScope := database.UserScopeFromContext(r.Context())
+		if !hasScope {
+			if principal, ok := s.currentPrincipal(r); ok {
+				scope = principal.userScope()
+				hasScope = true
+			}
+		}
+		if !hasScope || !lib.Enabled || lib.UnionParentID != "" ||
+			!lib.Caps().AllowedInDownstreamMountExport ||
+			!scope.AllowsLibraryWithProvider(lib.ID, lib.ProviderType) ||
+			!scope.CanMountLibrary(lib.ID) {
+			writeError(w, http.StatusForbidden, "MOUNT_FORBIDDEN", "Current user is not authorized to mount this library.")
+			return
+		}
 	}
 	var req struct {
 		Password string `json:"password"`
