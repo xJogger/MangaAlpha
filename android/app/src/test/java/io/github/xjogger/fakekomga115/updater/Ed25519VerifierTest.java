@@ -216,31 +216,83 @@ public class Ed25519VerifierTest {
         String sigHex = Ed25519Verifier.toLowerHex(sigBytes);
         String sigBase64 = encodeBase64(sigBytes);
 
-        // 1. MA-REL-SIG-V1 text envelope with hex sig (without optional repo line)
-        String textEnvHex = "MA-REL-SIG-V1\n"
-                + "key_id=" + Ed25519Verifier.PRODUCTION_KEY_ID + "\n"
-                + "tag=v4.10.0\n"
-                + "file=SHA256SUMS\n"
-                + "sha256=" + sumsSha256 + "\n"
-                + "sig=" + sigHex + "\n";
+        // 1. Exact Go releasesig.FormatEnvelope MA-REL-SIG-V1 text format (colon-delimited with Repo)
+        String textEnvGoCanonical = "MA-REL-SIG-V1\n"
+                + "KeyID: " + Ed25519Verifier.PRODUCTION_KEY_ID + "\n"
+                + "Repo: " + Ed25519Verifier.DEFAULT_REPO + "\n"
+                + "Tag: v4.10.0\n"
+                + "File: SHA256SUMS\n"
+                + "SHA256: " + sumsSha256 + "\n"
+                + "Sig: " + sigHex + "\n";
+        Ed25519Verifier.SignatureEnvelope parsedCanonical =
+                Ed25519Verifier.parseSignatureEnvelope(textEnvGoCanonical.getBytes(StandardCharsets.UTF_8));
+        assertEquals(Ed25519Verifier.PRODUCTION_KEY_ID, parsedCanonical.keyId);
+        assertEquals(Ed25519Verifier.DEFAULT_REPO, parsedCanonical.repo);
+        assertEquals("v4.10.0", parsedCanonical.tag);
+        assertEquals("SHA256SUMS", parsedCanonical.file);
         assertEquals(apkDigest, Ed25519Verifier.verifyReleaseManifestWithKeys(
-                sumsBytes, textEnvHex.getBytes(StandardCharsets.UTF_8),
+                sumsBytes, textEnvGoCanonical.getBytes(StandardCharsets.UTF_8),
                 Ed25519Verifier.DEFAULT_REPO, "v4.10.0", asset, testKeys));
 
-        // 2. MA-REL-SIG-V1 text envelope with base64 sig and explicit repo + signed_at
+        // 1b. Cross-language Go golden vector (valid_mangaalpha_v4100_apk_arm64) in exact FormatEnvelope layout
+        JSONObject goldenCase1 = golden.getJSONArray("cases").getJSONObject(1);
+        byte[] goldenSumsBytes = goldenCase1.getString("sha256sums").getBytes(StandardCharsets.UTF_8);
+        String goldenGoEnv = "MA-REL-SIG-V1\n"
+                + "KeyID: " + syntheticKey.getString("keyId") + "\n"
+                + "Repo: " + goldenCase1.getString("repo") + "\n"
+                + "Tag: " + goldenCase1.getString("tag") + "\n"
+                + "File: SHA256SUMS\n"
+                + "SHA256: " + Ed25519Verifier.sha256Hex(goldenSumsBytes) + "\n"
+                + "Sig: " + goldenCase1.getString("signatureHex") + "\n";
+        assertEquals(goldenCase1.getString("expectedAssetSha256"), Ed25519Verifier.verifyReleaseManifestWithKeys(
+                goldenSumsBytes, goldenGoEnv.getBytes(StandardCharsets.UTF_8),
+                goldenCase1.getString("repo"), goldenCase1.getString("tag"),
+                goldenCase1.getString("targetAsset"),
+                Collections.singletonMap(syntheticKey.getString("keyId"), pubHex)));
+
+        // 2. MA-REL-SIG-V1 text envelope omitting optional Repo defaults to DEFAULT_REPO (never null)
+        String textEnvOmittedRepo = "MA-REL-SIG-V1\n"
+                + "KeyID: " + Ed25519Verifier.PRODUCTION_KEY_ID + "\n"
+                + "Tag: v4.10.0\n"
+                + "File: SHA256SUMS\n"
+                + "SHA256: " + sumsSha256 + "\n"
+                + "Sig: " + sigHex + "\n";
+        Ed25519Verifier.SignatureEnvelope parsedOmittedRepo =
+                Ed25519Verifier.parseSignatureEnvelope(textEnvOmittedRepo.getBytes(StandardCharsets.UTF_8));
+        assertEquals(Ed25519Verifier.DEFAULT_REPO, parsedOmittedRepo.repo);
+        assertEquals(apkDigest, Ed25519Verifier.verifyReleaseManifestWithKeys(
+                sumsBytes, textEnvOmittedRepo.getBytes(StandardCharsets.UTF_8),
+                Ed25519Verifier.DEFAULT_REPO, "v4.10.0", asset, testKeys));
+
+        // Omitting Repo on a koplugin-signed manifest MUST NOT bypass repo_mismatch via null repo!
+        String koAsset = "mangaalpha.koplugin-v1.0.0.zip";
+        byte[] koSumsBytes = (apkDigest + "  " + koAsset + "\n").getBytes(StandardCharsets.UTF_8);
+        byte[] koPreimage = Ed25519Verifier.buildCanonicalPreimage(
+                Ed25519Verifier.KOPLUGIN_REPO, "v1.0.0", koSumsBytes);
+        String koSigHex = Ed25519Verifier.toLowerHex(signWithSeed(seed, koPreimage));
+        String koEnvOmittedRepo = "MA-REL-SIG-V1\n"
+                + "KeyID: " + Ed25519Verifier.PRODUCTION_KEY_ID + "\n"
+                + "Tag: v1.0.0\n"
+                + "File: SHA256SUMS\n"
+                + "SHA256: " + Ed25519Verifier.sha256Hex(koSumsBytes) + "\n"
+                + "Sig: " + koSigHex + "\n";
+        assertManifestRejectsForRepo("repo_mismatch", Ed25519Verifier.KOPLUGIN_REPO,
+                koSumsBytes, koEnvOmittedRepo, "v1.0.0", koAsset, testKeys);
+
+        // 3. MA-REL-SIG-V1 text envelope with Base64 Sig (ending in '==') and ISO-8601 SignedAt (containing ':')
         String textEnvB64 = "MA-REL-SIG-V1\n"
-                + "key_id=" + Ed25519Verifier.PRODUCTION_KEY_ID + "\n"
-                + "repo=" + Ed25519Verifier.DEFAULT_REPO + "\n"
-                + "tag=v4.10.0\n"
-                + "file=SHA256SUMS\n"
-                + "sha256=" + sumsSha256 + "\n"
-                + "signed_at=2026-12-26T10:00:00Z\n"
-                + "sig=" + sigBase64 + "\n";
+                + "KeyID: " + Ed25519Verifier.PRODUCTION_KEY_ID + "\n"
+                + "Repo: " + Ed25519Verifier.DEFAULT_REPO + "\n"
+                + "Tag: v4.10.0\n"
+                + "File: SHA256SUMS\n"
+                + "SHA256: " + sumsSha256 + "\n"
+                + "SignedAt: 2026-12-26T10:00:00Z\n"
+                + "Sig: " + sigBase64 + "\n";
         assertEquals(apkDigest, Ed25519Verifier.verifyReleaseManifestWithKeys(
                 sumsBytes, textEnvB64.getBytes(StandardCharsets.UTF_8),
                 Ed25519Verifier.DEFAULT_REPO, "v4.10.0", asset, testKeys));
 
-        // 3. Contract #5 JSON envelope with base64 signature
+        // 4. Contract #5 JSON envelope with Base64 signature and 128-hex signature
         String jsonEnv = new JSONObject()
                 .put("schema", Ed25519Verifier.CANONICAL_DOMAIN)
                 .put("repo", Ed25519Verifier.DEFAULT_REPO)
@@ -253,24 +305,52 @@ public class Ed25519VerifierTest {
         assertEquals(apkDigest, Ed25519Verifier.verifyReleaseManifestWithKeys(
                 sumsBytes, jsonEnv.getBytes(StandardCharsets.UTF_8),
                 Ed25519Verifier.DEFAULT_REPO, "v4.10.0", asset, testKeys));
+        String jsonEnvHex = new JSONObject(jsonEnv).put("signature", sigHex).toString();
+        assertEquals(apkDigest, Ed25519Verifier.verifyReleaseManifestWithKeys(
+                sumsBytes, jsonEnvHex.getBytes(StandardCharsets.UTF_8),
+                Ed25519Verifier.DEFAULT_REPO, "v4.10.0", asset, testKeys));
 
-        // 4. Negative envelope tamper checks
+        // 5. Legacy key=val text envelope format must be strictly rejected
+        String legacyEqualsEnv = "MA-REL-SIG-V1\n"
+                + "key_id=" + Ed25519Verifier.PRODUCTION_KEY_ID + "\n"
+                + "repo=" + Ed25519Verifier.DEFAULT_REPO + "\n"
+                + "tag=v4.10.0\n"
+                + "file=SHA256SUMS\n"
+                + "sha256=" + sumsSha256 + "\n"
+                + "sig=" + sigHex + "\n";
+        assertManifestRejects("envelope_invalid", sumsBytes, legacyEqualsEnv, "v4.10.0", asset, testKeys);
+
+        // 6. Negative text envelope tamper & field validation checks
         assertManifestRejects("unknown_key_id", sumsBytes,
-                textEnvHex.replace(Ed25519Verifier.PRODUCTION_KEY_ID, "ma-rel-unknown"),
+                textEnvGoCanonical.replace(Ed25519Verifier.PRODUCTION_KEY_ID, "ma-rel-unknown"),
+                "v4.10.0", asset, testKeys);
+        assertManifestRejects("envelope_invalid", sumsBytes,
+                textEnvGoCanonical.replace(Ed25519Verifier.PRODUCTION_KEY_ID, "x"),
+                "v4.10.0", asset, testKeys);
+        assertManifestRejects("envelope_invalid", sumsBytes,
+                textEnvGoCanonical.replace(Ed25519Verifier.PRODUCTION_KEY_ID, "_bad-key"),
+                "v4.10.0", asset, testKeys);
+        assertManifestRejects("disallowed_repo", sumsBytes,
+                textEnvGoCanonical.replace("Repo: " + Ed25519Verifier.DEFAULT_REPO, "Repo: evil/Repo"),
+                "v4.10.0", asset, testKeys);
+        assertManifestRejects("invalid_tag", sumsBytes,
+                textEnvGoCanonical.replace("Tag: v4.10.0", "Tag: v4.10.0-rc1"),
                 "v4.10.0", asset, testKeys);
         assertManifestRejects("tag_mismatch", sumsBytes,
-                textEnvHex.replace("tag=v4.10.0", "tag=v4.9.0"),
+                textEnvGoCanonical.replace("Tag: v4.10.0", "Tag: v4.9.0"),
                 "v4.10.0", asset, testKeys);
         assertManifestRejects("file_mismatch", sumsBytes,
-                textEnvHex.replace("file=SHA256SUMS", "file=OTHER.txt"),
+                textEnvGoCanonical.replace("File: SHA256SUMS", "File: OTHER.txt"),
                 "v4.10.0", asset, testKeys);
         assertManifestRejects("sha256_mismatch",
                 ("6" + sumsText.substring(1)).getBytes(StandardCharsets.UTF_8),
-                textEnvHex, "v4.10.0", asset, testKeys);
+                textEnvGoCanonical, "v4.10.0", asset, testKeys);
         assertManifestRejects("envelope_invalid", sumsBytes,
-                textEnvHex + "extra_field=evil\n", "v4.10.0", asset, testKeys);
+                textEnvGoCanonical + "Extra: evil\n", "v4.10.0", asset, testKeys);
         assertManifestRejects("envelope_invalid", sumsBytes,
-                textEnvHex + "tag=v4.10.0\n", "v4.10.0", asset, testKeys);
+                textEnvGoCanonical + "Tag: v4.10.0\n", "v4.10.0", asset, testKeys);
+        assertManifestRejects("envelope_invalid", sumsBytes,
+                textEnvGoCanonical.replace("\nFile:", "\n\nFile:"), "v4.10.0", asset, testKeys);
         assertManifestRejects("envelope_invalid", sumsBytes,
                 new JSONObject(jsonEnv).put("unknownField", "x").toString(),
                 "v4.10.0", asset, testKeys);
@@ -289,6 +369,148 @@ public class Ed25519VerifierTest {
         } catch (Ed25519Verifier.VerificationException err) {
             assertEquals("envelope_invalid", err.reason);
         }
+    }
+
+    @Test
+    public void strictJsonReaderRejectsDuplicateKeysTrailingPayloadSignatureHexInvalidUtf8AndOversizeManifest()
+            throws Exception {
+        assertEquals(512 * 1024, Ed25519Verifier.MAX_MANIFEST_BYTES);
+
+        JSONObject golden = loadContractJson("ed25519_verification_vectors.golden.json");
+        JSONObject syntheticKey = golden.getJSONObject("syntheticTestKey");
+        byte[] seed = Ed25519Verifier.decodeHex(syntheticKey.getString("seedHex"));
+        String pubHex = syntheticKey.getString("publicKeyHex");
+        Map<String, String> testKeys = Collections.singletonMap(Ed25519Verifier.PRODUCTION_KEY_ID, pubHex);
+
+        String asset = "mangaalpha-eink.apk";
+        String apkDigest = "5555555555555555555555555555555555555555555555555555555555555555";
+        String sumsText = apkDigest + "  " + asset + "\n";
+        byte[] sumsBytes = sumsText.getBytes(StandardCharsets.UTF_8);
+        String sumsSha256 = Ed25519Verifier.sha256Hex(sumsBytes);
+        byte[] preimage = Ed25519Verifier.buildCanonicalPreimage(Ed25519Verifier.DEFAULT_REPO, "v4.10.0", sumsBytes);
+        byte[] sigBytes = signWithSeed(seed, preimage);
+        String sigHex = Ed25519Verifier.toLowerHex(sigBytes);
+        String sigBase64 = encodeBase64(sigBytes);
+
+        String validJson = "{"
+                + "\"schema\":\"" + Ed25519Verifier.CANONICAL_DOMAIN + "\","
+                + "\"repo\":\"" + Ed25519Verifier.DEFAULT_REPO + "\","
+                + "\"tag\":\"v4.10.0\","
+                + "\"keyId\":\"" + Ed25519Verifier.PRODUCTION_KEY_ID + "\","
+                + "\"sha256sumsSha256\":\"" + sumsSha256 + "\","
+                + "\"signature\":\"" + sigBase64 + "\""
+                + "}";
+        assertEquals(apkDigest, Ed25519Verifier.verifyReleaseManifestWithKeys(
+                sumsBytes, validJson.getBytes(StandardCharsets.UTF_8),
+                Ed25519Verifier.DEFAULT_REPO, "v4.10.0", asset, testKeys));
+
+        // 1. Duplicate JSON key must be rejected by strict JsonReader
+        String duplicateKeyJson = "{"
+                + "\"schema\":\"" + Ed25519Verifier.CANONICAL_DOMAIN + "\","
+                + "\"repo\":\"" + Ed25519Verifier.DEFAULT_REPO + "\","
+                + "\"tag\":\"v4.9.0\","
+                + "\"tag\":\"v4.10.0\","
+                + "\"keyId\":\"" + Ed25519Verifier.PRODUCTION_KEY_ID + "\","
+                + "\"sha256sumsSha256\":\"" + sumsSha256 + "\","
+                + "\"signature\":\"" + sigBase64 + "\""
+                + "}";
+        assertManifestRejects("envelope_invalid", sumsBytes, duplicateKeyJson, "v4.10.0", asset, testKeys);
+
+        // 2. Trailing JSON data after closing brace must be rejected
+        assertManifestRejects("envelope_invalid", sumsBytes,
+                validJson + "{\"extra\":\"trailing\"}", "v4.10.0", asset, testKeys);
+        assertManifestRejects("envelope_invalid", sumsBytes,
+                validJson + " 123", "v4.10.0", asset, testKeys);
+
+        // 3. Non-contract "signatureHex" key must be rejected
+        String signatureHexJson = "{"
+                + "\"schema\":\"" + Ed25519Verifier.CANONICAL_DOMAIN + "\","
+                + "\"repo\":\"" + Ed25519Verifier.DEFAULT_REPO + "\","
+                + "\"tag\":\"v4.10.0\","
+                + "\"keyId\":\"" + Ed25519Verifier.PRODUCTION_KEY_ID + "\","
+                + "\"sha256sumsSha256\":\"" + sumsSha256 + "\","
+                + "\"signatureHex\":\"" + sigHex + "\""
+                + "}";
+        assertManifestRejects("envelope_invalid", sumsBytes, signatureHexJson, "v4.10.0", asset, testKeys);
+
+        // 4. Non-string JSON field values (number/boolean/null/array/object) must not be silently coerced
+        String numericTagJson = validJson.replace("\"tag\":\"v4.10.0\"", "\"tag\":410");
+        assertManifestRejects("envelope_invalid", sumsBytes, numericTagJson, "v4.10.0", asset, testKeys);
+        String boolSignedAtJson = validJson.replace("}", ",\"signedAt\":true}");
+        assertManifestRejects("envelope_invalid", sumsBytes, boolSignedAtJson, "v4.10.0", asset, testKeys);
+        String nullFileJson = validJson.replace("}", ",\"file\":null}");
+        assertManifestRejects("envelope_invalid", sumsBytes, nullFileJson, "v4.10.0", asset, testKeys);
+
+        // 5. Malformed UTF-8 bytes in envelope or SHA256SUMS must fail closed (never U+FFFD replacement)
+        byte[] badUtf8TextEnv = concatBytes(
+                ("MA-REL-SIG-V1\nKeyID: " + Ed25519Verifier.PRODUCTION_KEY_ID
+                        + "\nRepo: " + Ed25519Verifier.DEFAULT_REPO
+                        + "\nTag: v4.10.0\nFile: SHA256SUMS\nSHA256: " + sumsSha256
+                        + "\nSignedAt: 2026-").getBytes(StandardCharsets.UTF_8),
+                new byte[]{(byte) 0xFF, (byte) 0xFE},
+                ("\nSig: " + sigHex + "\n").getBytes(StandardCharsets.UTF_8));
+        try {
+            Ed25519Verifier.parseSignatureEnvelope(badUtf8TextEnv);
+            fail("Invalid UTF-8 in text envelope must be rejected");
+        } catch (Ed25519Verifier.VerificationException err) {
+            assertEquals("envelope_invalid", err.reason);
+        }
+
+        byte[] badUtf8JsonEnv = concatBytes(
+                validJson.substring(0, validJson.length() - 1).getBytes(StandardCharsets.UTF_8),
+                ",\"signedAt\":\"".getBytes(StandardCharsets.UTF_8),
+                new byte[]{(byte) 0xC3, (byte) 0x28},
+                "\"}".getBytes(StandardCharsets.UTF_8));
+        try {
+            Ed25519Verifier.parseSignatureEnvelope(badUtf8JsonEnv);
+            fail("Invalid UTF-8 in JSON envelope must be rejected");
+        } catch (Ed25519Verifier.VerificationException err) {
+            assertEquals("envelope_invalid", err.reason);
+        }
+
+        byte[] badUtf8Sums = concatBytes(sumsBytes, new byte[]{(byte) 0xFF, (byte) 0xFE, '\n'});
+        try {
+            Ed25519Verifier.parseStrictSha256Sums(badUtf8Sums, asset);
+            fail("Invalid UTF-8 in SHA256SUMS bytes must be rejected");
+        } catch (Ed25519Verifier.VerificationException err) {
+            assertEquals("malformed_sums_line", err.reason);
+        }
+        // Even if signed by a trusted key, invalid UTF-8 SHA256SUMS must fail closed in verifyReleaseManifestWithKeys
+        byte[] badUtf8Preimage = Ed25519Verifier.buildCanonicalPreimage(
+                Ed25519Verifier.DEFAULT_REPO, "v4.10.0", badUtf8Sums);
+        String badUtf8SigHex = Ed25519Verifier.toLowerHex(signWithSeed(seed, badUtf8Preimage));
+        String badUtf8SumsEnv = "MA-REL-SIG-V1\n"
+                + "KeyID: " + Ed25519Verifier.PRODUCTION_KEY_ID + "\n"
+                + "Repo: " + Ed25519Verifier.DEFAULT_REPO + "\n"
+                + "Tag: v4.10.0\n"
+                + "File: SHA256SUMS\n"
+                + "SHA256: " + Ed25519Verifier.sha256Hex(badUtf8Sums) + "\n"
+                + "Sig: " + badUtf8SigHex + "\n";
+        assertManifestRejects("malformed_sums_line", badUtf8Sums, badUtf8SumsEnv, "v4.10.0", asset, testKeys);
+
+        // 6. Oversize SHA256SUMS (> 512 KiB) must be rejected across all entrypoints
+        byte[] oversizeSums = new byte[Ed25519Verifier.MAX_MANIFEST_BYTES + 1];
+        Arrays.fill(oversizeSums, (byte) ' ');
+        System.arraycopy(sumsBytes, 0, oversizeSums, 0, sumsBytes.length);
+        try {
+            Ed25519Verifier.buildCanonicalPreimage(Ed25519Verifier.DEFAULT_REPO, "v4.10.0", oversizeSums);
+            fail("Oversize manifest must be rejected by buildCanonicalPreimage");
+        } catch (Ed25519Verifier.VerificationException err) {
+            assertEquals("manifest_too_large", err.reason);
+        }
+        try {
+            Ed25519Verifier.parseStrictSha256Sums(oversizeSums, asset);
+            fail("Oversize manifest bytes must be rejected by parseStrictSha256Sums");
+        } catch (Ed25519Verifier.VerificationException err) {
+            assertEquals("manifest_too_large", err.reason);
+        }
+        try {
+            Ed25519Verifier.parseStrictSha256Sums(new String(oversizeSums, StandardCharsets.US_ASCII), asset);
+            fail("Oversize manifest String must be rejected by parseStrictSha256Sums");
+        } catch (Ed25519Verifier.VerificationException err) {
+            assertEquals("manifest_too_large", err.reason);
+        }
+        assertManifestRejects("manifest_too_large", oversizeSums, validJson, "v4.10.0", asset, testKeys);
     }
 
     @Test
@@ -323,11 +545,24 @@ public class Ed25519VerifierTest {
             String asset,
             Map<String, String> keys
     ) {
+        assertManifestRejectsForRepo(
+                expectedReason, Ed25519Verifier.DEFAULT_REPO, sumsBytes, envelopeText, expectedTag, asset, keys);
+    }
+
+    private static void assertManifestRejectsForRepo(
+            String expectedReason,
+            String expectedRepo,
+            byte[] sumsBytes,
+            String envelopeText,
+            String expectedTag,
+            String asset,
+            Map<String, String> keys
+    ) {
         try {
             Ed25519Verifier.verifyReleaseManifestWithKeys(
                     sumsBytes,
                     envelopeText.getBytes(StandardCharsets.UTF_8),
-                    Ed25519Verifier.DEFAULT_REPO,
+                    expectedRepo,
                     expectedTag,
                     asset,
                     keys
@@ -336,6 +571,18 @@ public class Ed25519VerifierTest {
         } catch (Ed25519Verifier.VerificationException err) {
             assertEquals(expectedReason, err.reason);
         }
+    }
+
+    private static byte[] concatBytes(byte[]... parts) {
+        int total = 0;
+        for (byte[] p : parts) total += p.length;
+        byte[] out = new byte[total];
+        int offset = 0;
+        for (byte[] p : parts) {
+            System.arraycopy(p, 0, out, offset, p.length);
+            offset += p.length;
+        }
+        return out;
     }
 
     // ---- Test-only RFC 8032 Ed25519 signer (NEVER shipped in production sources) ----

@@ -2,11 +2,16 @@
 
 package io.github.xjogger.fakekomga115.updater;
 
-import org.json.JSONException;
-import org.json.JSONObject;
+import android.util.JsonReader;
+import android.util.JsonToken;
 
 import java.io.IOException;
+import java.io.StringReader;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -14,7 +19,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -44,6 +48,7 @@ public final class Ed25519Verifier {
     public static final int PUBLIC_KEY_BYTES = 32;
     public static final int SIGNATURE_BYTES = 64;
     public static final int MAX_ENVELOPE_BYTES = 4 * 1024;
+    public static final int MAX_MANIFEST_BYTES = 512 * 1024;
     public static final long MAX_MIRROR_ASSET_BYTES = 167_772_160L; // 160 MiB (DL-1)
 
     // Curve25519 / Ed25519 domain parameters (RFC 8032 §5.1).
@@ -72,6 +77,8 @@ public final class Ed25519Verifier {
     private static final Pattern HEX_128_ANY_CASE = Pattern.compile("^[0-9a-fA-F]{128}$");
     private static final Pattern CANONICAL_TAG =
             Pattern.compile("^v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)$");
+    private static final Pattern KEY_ID_PATTERN =
+            Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$");
     private static final Pattern OFFICIAL_APK_ASSET =
             Pattern.compile("^mangaalpha-(?:arm64|eink)\\.apk$");
 
@@ -112,12 +119,6 @@ public final class Ed25519Verifier {
                     "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
                     "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
                     "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"
-            )));
-
-    private static final Set<String> ALLOWED_JSON_ENVELOPE_KEYS = Collections.unmodifiableSet(
-            new HashSet<>(Arrays.asList(
-                    "schema", "repo", "tag", "keyId", "signedAt",
-                    "sha256sumsSha256", "signature", "signatureHex", "file"
             )));
 
     private static final Map<String, String> PRODUCTION_PUBLIC_KEYS;
@@ -247,9 +248,11 @@ public final class Ed25519Verifier {
             return "exceeds_160mib_limit";
         }
         if (assetName == null || assetName.isEmpty()
+                || ".".equals(assetName)
                 || assetName.contains("..")
                 || assetName.indexOf('/') >= 0
-                || assetName.indexOf('\\') >= 0) {
+                || assetName.indexOf('\\') >= 0
+                || assetName.indexOf('\0') >= 0) {
             return "path_traversal";
         }
         String lower = assetName.toLowerCase(Locale.ROOT);
@@ -289,6 +292,9 @@ public final class Ed25519Verifier {
         }
         if (rawSumsBytes == null || rawSumsBytes.length == 0) {
             throw new VerificationException("malformed_sums_line", "SHA256SUMS 内容为空");
+        }
+        if (rawSumsBytes.length > MAX_MANIFEST_BYTES) {
+            throw new VerificationException("manifest_too_large", "SHA256SUMS 超过大小限制");
         }
         String sumsDigest = sha256Hex(rawSumsBytes);
         String payload = CANONICAL_DOMAIN
@@ -341,19 +347,22 @@ public final class Ed25519Verifier {
         if (rawSumsBytes == null || rawSumsBytes.length == 0) {
             throw new VerificationException("malformed_sums_line", "SHA256SUMS 内容为空");
         }
+        if (rawSumsBytes.length > MAX_MANIFEST_BYTES) {
+            throw new VerificationException("manifest_too_large", "SHA256SUMS 超过大小限制");
+        }
 
         SignatureEnvelope envelope = parseSignatureEnvelope(rawSigEnvelopeBytes);
         String pubKeyHex = trustedKeys.get(envelope.keyId);
         if (pubKeyHex == null || pubKeyHex.trim().isEmpty()) {
             throw new VerificationException("unknown_key_id", "未知的发布签名密钥标识");
         }
+        if (!expectedRepo.equals(envelope.repo)) {
+            throw new VerificationException("repo_mismatch", "签名信封仓库与目标仓库不匹配");
+        }
         if (!expectedTag.equals(envelope.tag)) {
             throw new VerificationException("tag_mismatch", "签名信封版本与目标版本不匹配");
         }
-        if (envelope.repo != null && !expectedRepo.equals(envelope.repo)) {
-            throw new VerificationException("repo_mismatch", "签名信封仓库与目标仓库不匹配");
-        }
-        if (envelope.file != null && !EXPECTED_SIGNED_FILE.equals(envelope.file)) {
+        if (!EXPECTED_SIGNED_FILE.equals(envelope.file)) {
             throw new VerificationException("file_mismatch", "签名信封目标文件不是 SHA256SUMS");
         }
 
@@ -368,7 +377,7 @@ public final class Ed25519Verifier {
         byte[] preimage = buildCanonicalPreimage(expectedRepo, expectedTag, rawSumsBytes);
         verifyStrict(pubKeyBytes, preimage, envelope.signatureBytes);
 
-        return parseStrictSha256Sums(new String(rawSumsBytes, StandardCharsets.UTF_8), targetAsset);
+        return parseStrictSha256Sums(rawSumsBytes, targetAsset);
     }
 
     /**
@@ -399,14 +408,15 @@ public final class Ed25519Verifier {
 
     /**
      * Parses a detached {@code SHA256SUMS.sig} envelope. Supports both the {@code MA-REL-SIG-V1}
-     * line-based text envelope and the {@code mangaalpha-release-sig-v1} JSON envelope while
-     * strictly rejecting unknown keys, duplicate keys, malformed fields, and oversize payloads.
+     * colon-delimited text envelope (matching Go {@code internal/releasesig/releasesig.go}) and
+     * the {@code mangaalpha-release-sig-v1} JSON envelope while strictly rejecting invalid UTF-8,
+     * unknown keys, duplicate keys, trailing JSON payloads, malformed fields, and oversize inputs.
      */
     public static SignatureEnvelope parseSignatureEnvelope(byte[] rawBytes) throws VerificationException {
         if (rawBytes == null || rawBytes.length == 0 || rawBytes.length > MAX_ENVELOPE_BYTES) {
             throw new VerificationException("envelope_invalid", "签名信封为空或超过大小限制");
         }
-        String text = new String(rawBytes, StandardCharsets.UTF_8);
+        String text = decodeStrictUtf8(rawBytes, "envelope_invalid", "签名信封包含非法 UTF-8 字节");
         if (text.indexOf('\0') >= 0 || text.startsWith("\uFEFF")) {
             throw new VerificationException("envelope_invalid", "签名信封包含非法控制字符");
         }
@@ -426,7 +436,11 @@ public final class Ed25519Verifier {
             throw new VerificationException("envelope_invalid", "签名信封换行符格式无效");
         }
         String[] lines = normalized.split("\n", -1);
-        if (lines.length < 2 || !TEXT_ENVELOPE_HEADER.equals(lines[0])) {
+        int end = lines.length;
+        while (end > 0 && lines[end - 1].trim().isEmpty()) {
+            end--;
+        }
+        if (end < 2 || !TEXT_ENVELOPE_HEADER.equals(lines[0].trim())) {
             throw new VerificationException("envelope_invalid", "签名信封头标识无效");
         }
 
@@ -436,135 +450,184 @@ public final class Ed25519Verifier {
         String file = null;
         String sha256Hex = null;
         String sigEncoded = null;
-        String signedAt = null;
-        boolean sawTrailingEmpty = false;
+        Set<String> seen = new HashSet<>();
 
-        for (int i = 1; i < lines.length; i++) {
+        for (int i = 1; i < end; i++) {
             String line = lines[i];
-            if (line.isEmpty()) {
-                sawTrailingEmpty = true;
-                continue;
-            }
-            if (sawTrailingEmpty) {
+            if (line.trim().isEmpty()) {
                 throw new VerificationException("envelope_invalid", "签名信封包含非法空行分段");
             }
-            int eq = line.indexOf('=');
-            if (eq <= 0 || eq >= line.length() - 1) {
+            int colon = line.indexOf(':');
+            if (colon <= 0) {
                 throw new VerificationException("envelope_invalid", "签名信封键值对格式无效");
             }
-            String key = line.substring(0, eq).trim();
-            String val = line.substring(eq + 1).trim();
+            String key = line.substring(0, colon).trim();
+            String val = line.substring(colon + 1).trim();
             if (key.isEmpty() || val.isEmpty() || containsControlChar(val)) {
                 throw new VerificationException("envelope_invalid", "签名信封字段值无效");
             }
+            if (!seen.add(key)) {
+                throw new VerificationException("envelope_invalid", "签名信封包含重复字段: " + key);
+            }
 
-            if ("key_id".equals(key) || "keyid".equals(key) || "keyId".equals(key)) {
-                if (keyId != null) throw new VerificationException("envelope_invalid", "重复的 key_id 字段");
-                keyId = val;
-            } else if ("repo".equals(key)) {
-                if (repo != null) throw new VerificationException("envelope_invalid", "重复的 repo 字段");
-                repo = val;
-            } else if ("tag".equals(key)) {
-                if (tag != null) throw new VerificationException("envelope_invalid", "重复的 tag 字段");
-                tag = val;
-            } else if ("file".equals(key)) {
-                if (file != null) throw new VerificationException("envelope_invalid", "重复的 file 字段");
-                file = val;
-            } else if ("sha256".equals(key) || "sha256sums_sha256".equals(key)) {
-                if (sha256Hex != null) throw new VerificationException("envelope_invalid", "重复的 sha256 字段");
-                sha256Hex = val;
-            } else if ("sig".equals(key) || "signature".equals(key)) {
-                if (sigEncoded != null) throw new VerificationException("envelope_invalid", "重复的 sig 字段");
-                sigEncoded = val;
-            } else if ("signed_at".equals(key) || "signedAt".equals(key)) {
-                if (signedAt != null) throw new VerificationException("envelope_invalid", "重复的 signed_at 字段");
-                signedAt = val;
-            } else {
-                throw new VerificationException("envelope_invalid", "签名信封包含未知字段: " + key);
+            switch (key) {
+                case "KeyID":
+                    keyId = val;
+                    break;
+                case "Repo":
+                    repo = val;
+                    break;
+                case "Tag":
+                    tag = val;
+                    break;
+                case "File":
+                    file = val;
+                    break;
+                case "SHA256":
+                    sha256Hex = val;
+                    break;
+                case "Sig":
+                    sigEncoded = val;
+                    break;
+                case "SignedAt":
+                    break;
+                default:
+                    throw new VerificationException("envelope_invalid", "签名信封包含未知字段: " + key);
             }
         }
 
-        if (keyId == null || tag == null || file == null || sha256Hex == null || sigEncoded == null) {
-            throw new VerificationException("envelope_invalid", "签名信封缺少必要字段");
+        if (repo == null) {
+            repo = DEFAULT_REPO;
+        }
+        return finalizeParsedEnvelope(TEXT_ENVELOPE_HEADER, keyId, repo, tag, file, sha256Hex, sigEncoded);
+    }
+
+    private static SignatureEnvelope parseJsonEnvelope(String trimmedJson) throws VerificationException {
+        String schema = null;
+        String keyId = null;
+        String repo = null;
+        String tag = null;
+        String file = EXPECTED_SIGNED_FILE;
+        String sha256Hex = null;
+        String sigEncoded = null;
+        Set<String> seen = new HashSet<>();
+
+        try (JsonReader reader = new JsonReader(new StringReader(trimmedJson))) {
+            reader.setLenient(false);
+            if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+                throw new VerificationException("envelope_invalid", "JSON 签名信封必须为对象");
+            }
+            reader.beginObject();
+            while (reader.hasNext()) {
+                String key = reader.nextName();
+                if (!seen.add(key)) {
+                    throw new VerificationException("envelope_invalid", "JSON 签名信封包含重复字段: " + key);
+                }
+                if (reader.peek() != JsonToken.STRING) {
+                    throw new VerificationException("envelope_invalid", "JSON 签名信封字段必须为字符串: " + key);
+                }
+                String val = reader.nextString().trim();
+                if (val.isEmpty() || containsControlChar(val)) {
+                    throw new VerificationException("envelope_invalid", "JSON 签名信封字段为空或非法: " + key);
+                }
+                switch (key) {
+                    case "schema":
+                        schema = val;
+                        break;
+                    case "repo":
+                        repo = val;
+                        break;
+                    case "tag":
+                        tag = val;
+                        break;
+                    case "keyId":
+                        keyId = val;
+                        break;
+                    case "signedAt":
+                        break;
+                    case "file":
+                        file = val;
+                        break;
+                    case "sha256sumsSha256":
+                        sha256Hex = val;
+                        break;
+                    case "signature":
+                        sigEncoded = val;
+                        break;
+                    default:
+                        throw new VerificationException("envelope_invalid", "JSON 签名信封包含未知字段: " + key);
+                }
+            }
+            reader.endObject();
+            if (reader.peek() != JsonToken.END_DOCUMENT) {
+                throw new VerificationException("envelope_invalid", "JSON 签名信封包含尾随冗余数据");
+            }
+        } catch (VerificationException e) {
+            throw e;
+        } catch (IOException | IllegalStateException e) {
+            throw new VerificationException("envelope_invalid", "JSON 签名信封解析失败", e);
+        }
+
+        if (!CANONICAL_DOMAIN.equals(schema)) {
+            throw new VerificationException("envelope_invalid", "JSON 签名信封 schema 无效");
+        }
+        return finalizeParsedEnvelope(CANONICAL_DOMAIN, keyId, repo, tag, file, sha256Hex, sigEncoded);
+    }
+
+    private static SignatureEnvelope finalizeParsedEnvelope(
+            String format,
+            String keyId,
+            String repo,
+            String tag,
+            String file,
+            String sha256Hex,
+            String sigEncoded
+    ) throws VerificationException {
+        if (keyId == null || !KEY_ID_PATTERN.matcher(keyId).matches()) {
+            throw new VerificationException("envelope_invalid", "签名信封 KeyID 格式无效");
+        }
+        if (repo == null) {
+            throw new VerificationException("envelope_invalid", "签名信封缺少 Repo 字段");
+        }
+        if (!ALLOWED_REPOS.contains(repo)) {
+            throw new VerificationException("disallowed_repo", "签名信封仓库不在白名单内");
+        }
+        if (tag == null) {
+            throw new VerificationException("envelope_invalid", "签名信封缺少 Tag 字段");
+        }
+        if (!CANONICAL_TAG.matcher(tag).matches()) {
+            throw new VerificationException("invalid_tag", "签名信封版本号格式无效");
+        }
+        if (file == null) {
+            throw new VerificationException("envelope_invalid", "签名信封缺少 File 字段");
         }
         if (!EXPECTED_SIGNED_FILE.equals(file)) {
             throw new VerificationException("file_mismatch", "签名信封文件字段必须为 SHA256SUMS");
         }
+        if (sha256Hex == null) {
+            throw new VerificationException("envelope_invalid", "签名信封缺少 SHA256 字段");
+        }
         String lowerSha = sha256Hex.toLowerCase(Locale.ROOT);
         if (!HEX_64.matcher(lowerSha).matches()) {
-            throw new VerificationException("envelope_invalid", "签名信封 sha256 字段格式无效");
+            throw new VerificationException("envelope_invalid", "签名信封 SHA256 字段格式无效");
+        }
+        if (sigEncoded == null) {
+            throw new VerificationException("envelope_invalid", "签名信封缺少 Sig 字段");
         }
         byte[] sigBytes = decodeSignatureBytes(sigEncoded);
-        return new SignatureEnvelope(TEXT_ENVELOPE_HEADER, keyId, repo, tag, file, lowerSha, sigBytes);
+        return new SignatureEnvelope(format, keyId, repo, tag, file, lowerSha, sigBytes);
     }
 
-    private static SignatureEnvelope parseJsonEnvelope(String trimmedJson) throws VerificationException {
-        if (!trimmedJson.endsWith("}")) {
-            throw new VerificationException("envelope_invalid", "JSON 签名信封格式无效");
-        }
-        JSONObject obj;
+    private static String decodeStrictUtf8(byte[] rawBytes, String rejectReason, String message)
+            throws VerificationException {
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
         try {
-            obj = new JSONObject(trimmedJson);
-        } catch (JSONException e) {
-            throw new VerificationException("envelope_invalid", "JSON 签名信封解析失败", e);
+            return decoder.decode(ByteBuffer.wrap(rawBytes)).toString();
+        } catch (CharacterCodingException e) {
+            throw new VerificationException(rejectReason, message, e);
         }
-
-        Iterator<String> keys = obj.keys();
-        while (keys.hasNext()) {
-            String key = keys.next();
-            if (!ALLOWED_JSON_ENVELOPE_KEYS.contains(key)) {
-                throw new VerificationException("envelope_invalid", "JSON 签名信封包含未知字段: " + key);
-            }
-        }
-
-        String schema = requireJsonString(obj, "schema");
-        if (!CANONICAL_DOMAIN.equals(schema)) {
-            throw new VerificationException("envelope_invalid", "JSON 签名信封 schema 无效");
-        }
-        String keyId = requireJsonString(obj, "keyId");
-        String repo = requireJsonString(obj, "repo");
-        String tag = requireJsonString(obj, "tag");
-        String sha256Hex = requireJsonString(obj, "sha256sumsSha256").toLowerCase(Locale.ROOT);
-        if (!HEX_64.matcher(sha256Hex).matches()) {
-            throw new VerificationException("envelope_invalid", "JSON 签名信封 sha256sumsSha256 格式无效");
-        }
-
-        String file = EXPECTED_SIGNED_FILE;
-        if (obj.has("file")) {
-            file = requireJsonString(obj, "file");
-            if (!EXPECTED_SIGNED_FILE.equals(file)) {
-                throw new VerificationException("file_mismatch", "JSON 签名信封 file 字段无效");
-            }
-        }
-        if (obj.has("signedAt")) {
-            requireJsonString(obj, "signedAt");
-        }
-
-        boolean hasSig = obj.has("signature");
-        boolean hasSigHex = obj.has("signatureHex");
-        if (hasSig == hasSigHex) {
-            throw new VerificationException("envelope_invalid", "JSON 签名信封必须且仅能包含单一签名字段");
-        }
-        String rawSig = hasSig ? requireJsonString(obj, "signature") : requireJsonString(obj, "signatureHex");
-        byte[] sigBytes = hasSigHex
-                ? decodeHexChecked(rawSig, SIGNATURE_BYTES, "malformed_signature_length")
-                : decodeSignatureBytes(rawSig);
-        return new SignatureEnvelope(CANONICAL_DOMAIN, keyId, repo, tag, file, sha256Hex, sigBytes);
-    }
-
-    private static String requireJsonString(JSONObject obj, String field) throws VerificationException {
-        if (!obj.has(field) || obj.isNull(field)) {
-            throw new VerificationException("envelope_invalid", "JSON 签名信封缺少字段: " + field);
-        }
-        Object raw = obj.opt(field);
-        if (!(raw instanceof String)) {
-            throw new VerificationException("envelope_invalid", "JSON 签名信封字段类型无效: " + field);
-        }
-        String val = ((String) raw).trim();
-        if (val.isEmpty() || containsControlChar(val)) {
-            throw new VerificationException("envelope_invalid", "JSON 签名信封字段为空或非法: " + field);
-        }
-        return val;
     }
 
     private static boolean containsControlChar(String s) {
@@ -576,20 +639,44 @@ public final class Ed25519Verifier {
     }
 
     /**
+     * Strictly parses raw {@code SHA256SUMS} bytes, enforcing the 512 KiB manifest cap, strict
+     * UTF-8 decoding (no U+FFFD replacement), NUL rejection, and strict asset entry validation.
+     */
+    public static String parseStrictSha256Sums(byte[] rawSumsBytes, String targetAsset)
+            throws VerificationException {
+        if (rawSumsBytes == null || rawSumsBytes.length == 0) {
+            throw new VerificationException("malformed_sums_line", "SHA256SUMS 内容为空");
+        }
+        if (rawSumsBytes.length > MAX_MANIFEST_BYTES) {
+            throw new VerificationException("manifest_too_large", "SHA256SUMS 超过大小限制");
+        }
+        String decoded = decodeStrictUtf8(rawSumsBytes, "malformed_sums_line", "SHA256SUMS 包含非法 UTF-8 字节");
+        return parseStrictSha256Sums(decoded, targetAsset);
+    }
+
+    /**
      * Strictly parses a {@code SHA256SUMS} manifest and returns the lowercase 64-hex SHA-256
-     * digest for {@code targetAsset}. Rejects path traversal, malformed lines, malformed digests,
-     * and duplicate asset entries.
+     * digest for {@code targetAsset}. Rejects oversize manifests, NUL bytes, path traversal,
+     * malformed lines, malformed digests, and duplicate asset entries.
      */
     public static String parseStrictSha256Sums(String rawSums, String targetAsset)
             throws VerificationException {
         if (targetAsset == null || targetAsset.isEmpty()
+                || ".".equals(targetAsset)
                 || targetAsset.contains("..")
                 || targetAsset.indexOf('/') >= 0
-                || targetAsset.indexOf('\\') >= 0) {
+                || targetAsset.indexOf('\\') >= 0
+                || targetAsset.indexOf('\0') >= 0) {
             throw new VerificationException("path_traversal", "目标资产文件名非法");
         }
         if (rawSums == null || rawSums.trim().isEmpty()) {
             throw new VerificationException("malformed_sums_line", "SHA256SUMS 内容为空");
+        }
+        if (rawSums.indexOf('\0') >= 0) {
+            throw new VerificationException("malformed_sums_line", "SHA256SUMS 包含非法控制字符");
+        }
+        if (rawSums.getBytes(StandardCharsets.UTF_8).length > MAX_MANIFEST_BYTES) {
+            throw new VerificationException("manifest_too_large", "SHA256SUMS 超过大小限制");
         }
 
         Map<String, String> entries = new HashMap<>();
@@ -611,9 +698,11 @@ public final class Ed25519Verifier {
                 name = name.substring(1);
             }
             if (name.isEmpty()
+                    || ".".equals(name)
                     || name.contains("..")
                     || name.indexOf('/') >= 0
-                    || name.indexOf('\\') >= 0) {
+                    || name.indexOf('\\') >= 0
+                    || name.indexOf('\0') >= 0) {
                 throw new VerificationException("path_traversal", "SHA256SUMS 包含非法路径名");
             }
             if (entries.containsKey(name)) {

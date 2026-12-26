@@ -1,4 +1,4 @@
-// INVARIANT(§6.1, §6.4, §6.12)
+// INVARIANT(§6.1, §6.4, §6.12, §6.16)
 
 package io.github.xjogger.fakekomga115;
 
@@ -231,6 +231,8 @@ public final class MainActivity extends Activity {
                 + "if(eff!==l||(d&&d.lang&&d.lang!==l)){"
                 + "if(typeof window.__MA_SET_LANG__==='function'){window.__MA_SET_LANG__(l,{fromNative:true});}"
                 + "else if(typeof window.__fk115SetUiLangFromNative==='function'){window.__fk115SetUiLangFromNative(l);}"
+                + "else{if(d){d.lang=l;if(d.dataset){d.dataset.readerUiLang=l;}}"
+                + "if(typeof window.dispatchEvent==='function'&&typeof Event==='function'){window.dispatchEvent(new Event('reader-lang-change'));}}"
                 + "}"
                 + "}catch(e){}})(" + quoted + "," + defaultQuoted + ");";
     }

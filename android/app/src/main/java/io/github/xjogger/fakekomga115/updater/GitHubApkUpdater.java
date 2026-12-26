@@ -54,7 +54,7 @@ public final class GitHubApkUpdater {
     private static final String SUMS_SIG = "SHA256SUMS.sig";
     private static final int MAX_MIRROR_JSON_BYTES = 64 * 1024;
     private static final int MAX_GITHUB_API_JSON_BYTES = 2 * 1024 * 1024;
-    private static final int MAX_SUMS_BYTES = 1024 * 1024;
+    private static final int MAX_SUMS_BYTES = Ed25519Verifier.MAX_MANIFEST_BYTES;
     private static final int MAX_UA_VERSION_LEN = 64;
     private static final long MAX_APK_BYTES = 512L * 1024 * 1024;
     static final long MAX_SIGNED_MIRROR_APK_BYTES = Ed25519Verifier.MAX_MIRROR_ASSET_BYTES;
@@ -698,12 +698,10 @@ public final class GitHubApkUpdater {
                 expected = verifyReleaseManifestForDownload(rawSumsBytes, rawSigBytes, cleanTag, assetName);
             } else {
                 // Historical pre-signing GitHub release (HTTP 404 on SHA256SUMS.sig): fall back to HTTPS SHA256SUMS.
-                expected = Ed25519Verifier.parseStrictSha256Sums(
-                        new String(rawSumsBytes, StandardCharsets.UTF_8), assetName);
+                expected = Ed25519Verifier.parseStrictSha256Sums(rawSumsBytes, assetName);
             }
         } else {
-            expected = Ed25519Verifier.parseStrictSha256Sums(
-                    new String(rawSumsBytes, StandardCharsets.UTF_8), assetName);
+            expected = Ed25519Verifier.parseStrictSha256Sums(rawSumsBytes, assetName);
         }
 
         if (matchesSha256(targetApk, expected)) {

@@ -1,4 +1,4 @@
-// INVARIANT(§6.12)
+// INVARIANT(§6.12, §6.16)
 
 package io.github.xjogger.fakekomga115.i18n
 

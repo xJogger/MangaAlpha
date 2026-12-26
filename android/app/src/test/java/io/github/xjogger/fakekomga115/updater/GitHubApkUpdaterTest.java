@@ -945,12 +945,12 @@ public class GitHubApkUpdaterTest {
         String sigB64 = Ed25519VerifierTest.encodeBase64(sigBytes);
 
         String textEnv = "MA-REL-SIG-V1\n"
-                + "key_id=" + Ed25519Verifier.PRODUCTION_KEY_ID + "\n"
-                + "repo=" + Ed25519Verifier.DEFAULT_REPO + "\n"
-                + "tag=" + tag + "\n"
-                + "file=SHA256SUMS\n"
-                + "sha256=" + sumsSha256 + "\n"
-                + "sig=" + sigHex + "\n";
+                + "KeyID: " + Ed25519Verifier.PRODUCTION_KEY_ID + "\n"
+                + "Repo: " + Ed25519Verifier.DEFAULT_REPO + "\n"
+                + "Tag: " + tag + "\n"
+                + "File: SHA256SUMS\n"
+                + "SHA256: " + sumsSha256 + "\n"
+                + "Sig: " + sigHex + "\n";
         String jsonEnv = new JSONObject()
                 .put("schema", Ed25519Verifier.CANONICAL_DOMAIN)
                 .put("repo", Ed25519Verifier.DEFAULT_REPO)
@@ -971,7 +971,7 @@ public class GitHubApkUpdaterTest {
     }
 
     private static String flipLastHexCharInTextSig(String textSig) {
-        int idx = textSig.lastIndexOf("sig=");
+        int idx = textSig.lastIndexOf("Sig: ");
         assertTrue(idx >= 0);
         int end = textSig.indexOf('\n', idx);
         if (end < 0) end = textSig.length();

@@ -174,6 +174,19 @@ public class StandardWebViewLanguageSyncTest {
         assertTrue(maliciousScript.contains("\"zh-CN\""));
         assertFalse(maliciousScript.contains("alert(1)"));
 
+        // Verify pure ES5 /reader/* fallback branch updates documentElement.lang, dataset.readerUiLang,
+        // and dispatches reader-lang-change when neither global hook is installed.
+        String enScript = MainActivity.buildWebViewLanguageSyncScript("en");
+        assertTrue(enScript.contains("window.__MA_SET_LANG__"));
+        assertTrue(enScript.contains("window.__fk115SetUiLangFromNative"));
+        assertTrue(enScript.contains("else{if(d){d.lang=l;if(d.dataset){d.dataset.readerUiLang=l;}}"));
+        assertTrue(enScript.contains("window.dispatchEvent(new Event('reader-lang-change'))"));
+        assertFalse("Sync script must remain pure ES5 (no const)", enScript.contains("const "));
+        assertFalse("Sync script must remain pure ES5 (no let)", enScript.contains("let "));
+        assertFalse("Sync script must remain pure ES5 (no arrow functions)", enScript.contains("=>"));
+        assertFalse("Sync script must remain pure ES5 (no optional chaining)", enScript.contains("?."));
+        assertFalse("Sync script must remain pure ES5 (no nullish coalescing)", enScript.contains("??"));
+
         AppBootstrapPrefs prefs = new AppBootstrapPrefs(app);
         prefs.useRemote(SERVER);
 
