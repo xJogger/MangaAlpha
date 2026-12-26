@@ -1,0 +1,336 @@
+{
+  "contract": "kobo_sync",
+  "endpoints": {
+    "librarySync": "/kobo/{token}/v1/library/sync",
+    "readingState": "/kobo/{token}/v1/library/{itemId}/state",
+    "download": "/kobo/{token}/v1/books/{itemId}/download"
+  },
+  "headers": {
+    "syncTokenHeader": "x-kobo-synctoken",
+    "syncContinueHeader": "x-kobo-sync"
+  },
+  "v4_10_baseline": {
+    "responseHeaders": {
+      "x-kobo-synctoken": "eyJ2IjoyLCJjdXJzb3IiOiJjb21wYXQtY3Vyc29yLTAwMSJ9"
+    },
+    "syncEntries": [
+      {
+        "NewEntitlement": {
+          "BookEntitlement": {
+            "Id": "0BOK000000001",
+            "CrossRevisionId": "0BOK000000001",
+            "RevisionId": "0BOK000000001",
+            "IsRemoved": false,
+            "Created": "2026-01-10T08:00:00Z",
+            "LastModified": "2026-06-15T12:30:00Z",
+            "Accessibility": "Full",
+            "Status": "Active",
+            "OriginCategory": "Imported",
+            "IsHiddenFromArchive": false,
+            "IsLocked": false,
+            "ActivePeriod": {
+              "From": "2026-01-10T08:00:00Z"
+            }
+          },
+          "BookMetadata": {
+            "RevisionId": "0BOK000000001",
+            "EntitlementId": "0BOK000000001",
+            "CrossRevisionId": "0BOK000000001",
+            "Title": "Vol.01",
+            "WorkId": "0BOK000000001",
+            "Contributors": [
+              "Contract Author"
+            ],
+            "ContributorRoles": [
+              {
+                "Name": "Contract Author"
+              }
+            ],
+            "Description": "Synthetic contract manga description.",
+            "Language": "zh",
+            "CoverImageId": "0BOK000000001",
+            "CoverImageUrl": "https://compat-test.example.com/kobo/compat-token/v1/books/0BOK000000001/thumbnail",
+            "Categories": [
+              "00000000-0000-0000-0000-000000000001"
+            ],
+            "Genre": "00000000-0000-0000-0000-000000000001",
+            "CurrentDisplayPrice": {
+              "CurrencyCode": "USD",
+              "TotalAmount": 0
+            },
+            "CurrentLoveDisplayPrice": {
+              "TotalAmount": 0
+            },
+            "ExternalIds": [],
+            "IsPreOrder": false,
+            "IsEligibleForKoboLove": false,
+            "PhoneticPronunciations": {},
+            "DownloadUrls": [
+              {
+                "Url": "https://compat-test.example.com/kobo/compat-token/v1/books/0BOK000000001/download",
+                "Format": "EPUB3FL",
+                "Size": 52428800,
+                "DrmType": "None",
+                "Platform": "Generic"
+              }
+            ],
+            "IsSocialEnabled": false,
+            "IsInternetArchive": false,
+            "PublicationDate": "2026-06-15T12:30:00Z",
+            "Series": {
+              "Id": "0SER000000001",
+              "Name": "Sample Adventure Complete",
+              "Number": "1",
+              "NumberFloat": 1
+            }
+          },
+          "ReadingState": {
+            "EntitlementId": "0BOK000000001",
+            "Created": "2026-01-10T08:00:00Z",
+            "LastModified": "2026-06-16T10:00:00Z",
+            "PriorityTimestamp": "2026-06-16T10:00:00Z",
+            "StatusInfo": {
+              "LastModified": "2026-06-16T10:00:00Z",
+              "Status": "Reading",
+              "TimesStartedReading": 1
+            },
+            "CurrentBookmark": {
+              "LastModified": "2026-06-16T10:00:00Z",
+              "ProgressPercent": 23.33,
+              "ContentSourceProgressPercent": 0,
+              "Location": {
+                "Type": "KoboSpan",
+                "Value": "kobo.1.1",
+                "Source": "OEBPS/page-42.xhtml"
+              }
+            },
+            "Statistics": {
+              "LastModified": "2026-06-16T10:00:00Z",
+              "SpentReadingMinutes": 18,
+              "RemainingTimeMinutes": 52
+            }
+          }
+        }
+      },
+      {
+        "ChangedReadingState": {
+          "ReadingState": {
+            "EntitlementId": "0BOK000000002",
+            "Created": "2026-01-10T08:00:00Z",
+            "LastModified": "2026-06-16T11:00:00Z",
+            "PriorityTimestamp": "2026-06-16T11:00:00Z",
+            "StatusInfo": {
+              "LastModified": "2026-06-16T11:00:00Z",
+              "Status": "Finished",
+              "TimesStartedReading": 1
+            },
+            "CurrentBookmark": {
+              "LastModified": "2026-06-16T11:00:00Z",
+              "ProgressPercent": 100,
+              "ContentSourceProgressPercent": 0
+            },
+            "Statistics": {
+              "LastModified": "2026-06-16T11:00:00Z",
+              "SpentReadingMinutes": 0,
+              "RemainingTimeMinutes": 0
+            }
+          }
+        }
+      },
+      {
+        "ChangedEntitlement": {
+          "BookEntitlement": {
+            "Id": "0BOK000000009",
+            "CrossRevisionId": "0BOK000000009",
+            "RevisionId": "0BOK000000009",
+            "IsRemoved": true,
+            "Created": "2026-06-16T12:00:00Z",
+            "LastModified": "2026-06-16T12:00:00Z",
+            "Accessibility": "Full",
+            "Status": "Active",
+            "OriginCategory": "Imported",
+            "IsHiddenFromArchive": false,
+            "IsLocked": false,
+            "ActivePeriod": {
+              "From": "2026-06-16T12:00:00Z"
+            }
+          },
+          "BookMetadata": {
+            "Title": "0BOK000000009",
+            "RevisionId": "0BOK000000009",
+            "EntitlementId": "0BOK000000009",
+            "CrossRevisionId": "0BOK000000009",
+            "WorkId": "0BOK000000009"
+          }
+        }
+      }
+    ],
+    "stateUpdateRequest": {
+      "ReadingStates": [
+        {
+          "EntitlementId": "0BOK000000001",
+          "Created": "2026-01-10T08:00:00Z",
+          "LastModified": "2026-06-16T10:05:00Z",
+          "PriorityTimestamp": "2026-06-16T10:05:00Z",
+          "StatusInfo": {
+            "LastModified": "2026-06-16T10:05:00Z",
+            "Status": "Reading",
+            "TimesStartedReading": 1
+          },
+          "CurrentBookmark": {
+            "LastModified": "2026-06-16T10:05:00Z",
+            "ProgressPercent": 50,
+            "Location": {
+              "Type": "KoboSpan",
+              "Value": "kobo.1.1",
+              "Source": "OEBPS/page-90.xhtml"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "v4_9_legacy_minimal": {
+    "responseHeaders": {
+      "x-kobo-synctoken": "eyJ2IjoxLCJjdXJzb3IiOiJsZWdhY3ktY3Vyc29yLTAwMSJ9"
+    },
+    "syncEntries": [
+      {
+        "NewEntitlement": {
+          "BookEntitlement": {
+            "Id": "comic:legacy_book_01",
+            "IsRemoved": false,
+            "Created": "2025-12-01T00:00:00Z",
+            "LastModified": "2025-12-01T00:00:00Z",
+            "Status": "Active"
+          },
+          "BookMetadata": {
+            "RevisionId": "comic:legacy_book_01",
+            "EntitlementId": "comic:legacy_book_01",
+            "Title": "Legacy Vol 01",
+            "DownloadUrls": [
+              {
+                "Url": "https://compat-test.example.com/kobo/compat-token/v1/books/comic%3Alegacy_book_01/download",
+                "Format": "KEPUB",
+                "Size": 10485760
+              }
+            ]
+          },
+          "ReadingState": {
+            "EntitlementId": "comic:legacy_book_01",
+            "LastModified": "2025-12-01T00:00:00Z",
+            "StatusInfo": {
+              "LastModified": "2025-12-01T00:00:00Z",
+              "Status": "ReadyToRead"
+            },
+            "CurrentBookmark": {
+              "LastModified": "2025-12-01T00:00:00Z",
+              "ProgressPercent": 0
+            }
+          }
+        }
+      }
+    ],
+    "stateUpdateRequest": {
+      "EntitlementId": "comic:legacy_book_01",
+      "LastModified": "2025-12-02T00:00:00Z",
+      "StatusInfo": {
+        "LastModified": "2025-12-02T00:00:00Z",
+        "Status": "Reading"
+      },
+      "CurrentBookmark": {
+        "LastModified": "2025-12-02T00:00:00Z",
+        "ProgressPercent": 25
+      }
+    }
+  },
+  "v5_future_extended": {
+    "responseHeaders": {
+      "x-kobo-synctoken": "eyJ2IjoyLCJjdXJzb3IiOiJmdXR1cmUtY3Vyc29yLTAwMSJ9",
+      "x-kobo-sync": "continue"
+    },
+    "syncEntries": [
+      {
+        "NewEntitlement": {
+          "FutureFirmwareEnvelope": {
+            "colorDisplay": true,
+            "syncProtocol": 5
+          },
+          "BookEntitlement": {
+            "Id": "0BOK000000001",
+            "CrossRevisionId": "0BOK000000001",
+            "RevisionId": "0BOK000000001",
+            "IsRemoved": false,
+            "Created": "2027-02-01T00:00:00Z",
+            "LastModified": "2027-02-01T12:00:00Z",
+            "Status": "FUTURE_ARCHIVED_STATE",
+            "FutureEntitlementFlag": true
+          },
+          "BookMetadata": {
+            "RevisionId": "0BOK000000001",
+            "EntitlementId": "0BOK000000001",
+            "Title": "Future Vol 01",
+            "DownloadUrls": [
+              {
+                "Url": "https://compat-test.example.com/kobo/compat-token/v1/books/0BOK000000001/download",
+                "Format": "EPUB4_FUTURE",
+                "Size": 64000000,
+                "DrmType": "None",
+                "Platform": "Generic",
+                "FutureColorProfile": "kaleido4"
+              }
+            ],
+            "FutureMetadataExtension": {
+              "chaptersIndexed": 12
+            }
+          },
+          "ReadingState": {
+            "EntitlementId": "0BOK000000001",
+            "Created": "2027-02-01T00:00:00Z",
+            "LastModified": "2027-02-01T12:00:00Z",
+            "PriorityTimestamp": "2027-02-01T12:00:00Z",
+            "StatusInfo": {
+              "LastModified": "2027-02-01T12:00:00Z",
+              "Status": "FUTURE_ARCHIVED_STATE",
+              "TimesStartedReading": 2,
+              "FutureStateCode": 99
+            },
+            "CurrentBookmark": {
+              "LastModified": "2027-02-01T12:00:00Z",
+              "ProgressPercent": 61.5,
+              "FutureAnchor": "panel:14"
+            },
+            "Statistics": {
+              "LastModified": "2027-02-01T12:00:00Z",
+              "SpentReadingMinutes": 45,
+              "FutureHighlightCount": 7
+            },
+            "FirmwareCapabilities": {
+              "colorMode": true
+            }
+          }
+        }
+      }
+    ],
+    "stateUpdateRequest": {
+      "ReadingStates": [
+        {
+          "EntitlementId": "0BOK000000001",
+          "LastModified": "2027-02-01T12:30:00Z",
+          "StatusInfo": {
+            "LastModified": "2027-02-01T12:30:00Z",
+            "Status": "FUTURE_ARCHIVED_STATE",
+            "FutureFirmwareTag": "fw-5.1"
+          },
+          "CurrentBookmark": {
+            "LastModified": "2027-02-01T12:30:00Z",
+            "ProgressPercent": 65.0
+          },
+          "FutureClientContext": {
+            "syncBatch": 3
+          }
+        }
+      ]
+    }
+  }
+}

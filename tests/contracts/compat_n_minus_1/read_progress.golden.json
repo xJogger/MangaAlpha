@@ -1,0 +1,171 @@
+{
+  "contract": "read_progress",
+  "endpoints": {
+    "getReadProgress": "/api/v1/books/{bookId}/read-progress",
+    "patchReadProgress": "/api/v1/books/{bookId}/read-progress",
+    "deleteReadProgress": "/api/v1/books/{bookId}/read-progress",
+    "beaconReadProgress": "/api/v1/books/{bookId}/read-progress/beacon?u={userId}"
+  },
+  "headers": {
+    "orderHeader": "X-FK115-Progress-Order",
+    "orderPattern": "^[0-9a-f]{32}:[1-9][0-9]*$",
+    "baselineUpdatedAtHeader": "X-FK115-Progress-Baseline-Updated-At",
+    "clientUpdatedAtHeader": "X-FK115-Progress-Client-Updated-At",
+    "updatedAtResponseHeader": "X-FK115-Progress-Updated-At",
+    "staleResponseHeader": "X-FK115-Progress-Stale"
+  },
+  "strictRequestContract": {
+    "patchReadProgress": {
+      "method": "PATCH",
+      "pathTemplate": "/api/v1/books/{bookId}/read-progress",
+      "disallowUnknownFields": true,
+      "allowedBodyFields": [
+        "completed",
+        "page"
+      ],
+      "requiredWriteHeaders": [
+        "Origin",
+        "X-FK115-User-Id"
+      ],
+      "sampleHeaders": {
+        "X-FK115-Progress-Order": "0123456789abcdef0123456789abcdef:4",
+        "X-FK115-Progress-Baseline-Updated-At": "2026-06-16T10:00:00.123456789Z",
+        "X-FK115-Progress-Client-Updated-At": "2026-06-16T10:01:00.987654321Z"
+      },
+      "sampleBody": {
+        "page": 42,
+        "completed": false
+      }
+    },
+    "beaconReadProgress": {
+      "method": "POST",
+      "pathTemplate": "/api/v1/books/{bookId}/read-progress/beacon?u={userId}",
+      "disallowUnknownFields": true,
+      "maxBodyBytes": 16384,
+      "allowedBodyFields": [
+        "completed",
+        "page",
+        "writerId",
+        "sequence",
+        "baselineUpdatedAt",
+        "clientUpdatedAt"
+      ],
+      "sampleBody": {
+        "page": 42,
+        "completed": false,
+        "writerId": "0123456789abcdef0123456789abcdef",
+        "sequence": 5,
+        "baselineUpdatedAt": "2026-06-16T10:00:00.123456789Z",
+        "clientUpdatedAt": "2026-06-16T10:02:00.000000000Z"
+      }
+    }
+  },
+  "v4_10_baseline": {
+    "responseHeaders": {
+      "Cache-Control": "private, no-store",
+      "X-FK115-Progress-Updated-At": "2026-06-16T10:00:00.123456789Z"
+    },
+    "progress": {
+      "completed": false,
+      "page": 42,
+      "readDate": "2026-06-16T10:00:00Z",
+      "created": "2026-06-16T10:00:00Z",
+      "lastModified": "2026-06-16T10:00:00Z",
+      "deviceId": "dev-compat-01",
+      "deviceName": "Compat E-Ink Reader"
+    },
+    "bookWithReadProgress": {
+      "id": "0BOK000000001",
+      "seriesId": "0SER000000001",
+      "name": "Vol.01.cbz",
+      "sizeBytes": 52428800,
+      "epubLayout": "",
+      "readingDirectionHint": "rtl",
+      "fileDownloadUrl": "/api/v1/books/0BOK000000001/file",
+      "metadata": {
+        "title": "Volume 01",
+        "number": "1"
+      },
+      "readProgress": {
+        "completed": false,
+        "page": 42,
+        "readDate": "2026-06-16T10:00:00Z",
+        "created": "2026-06-16T10:00:00Z",
+        "lastModified": "2026-06-16T10:00:00Z",
+        "deviceId": "dev-compat-01",
+        "deviceName": "Compat E-Ink Reader"
+      }
+    }
+  },
+  "v4_9_legacy_minimal": {
+    "responseHeaders": {
+      "Cache-Control": "private, no-store"
+    },
+    "progress": {
+      "completed": false,
+      "page": 19,
+      "lastModified": "2026-01-05T09:15:00Z"
+    },
+    "bookWithReadProgress": {
+      "id": "0BOK000000001",
+      "seriesId": "0SER000000001",
+      "name": "Legacy_Vol01.cbz",
+      "readProgress": {
+        "completed": false,
+        "page": 19,
+        "lastModified": "2026-01-05T09:15:00Z"
+      }
+    }
+  },
+  "v5_future_extended": {
+    "responseHeaders": {
+      "Cache-Control": "private, no-store",
+      "X-FK115-Progress-Updated-At": "2027-02-01T14:22:33.999999999Z",
+      "X-FK115-Progress-Future-Vector": "v5:42"
+    },
+    "progress": {
+      "completed": false,
+      "page": 77,
+      "readDate": "2027-02-01T14:22:33Z",
+      "created": "2027-02-01T14:00:00Z",
+      "lastModified": "2027-02-01T14:22:33Z",
+      "deviceId": "dev-future-09",
+      "deviceName": "Future Color Ink",
+      "syncState": "FUTURE_CONFLICT_RESOLVED_V5",
+      "futureSyncEpoch": 17,
+      "deviceTelemetry": {
+        "batteryPct": 91,
+        "screenMode": "regal-v3"
+      }
+    },
+    "bookWithReadProgress": {
+      "id": "0BOK000000001",
+      "seriesId": "0SER000000001",
+      "name": "Future_Vol01.cbz",
+      "sizeBytes": 104857600,
+      "epubLayout": "",
+      "readingDirectionHint": "DIAGONAL_FUTURE",
+      "fileDownloadUrl": "/api/v1/books/0BOK000000001/file",
+      "futureHighlightScore": 91.2,
+      "metadata": {
+        "title": "Future Volume 01",
+        "number": "1",
+        "futureAnnotationCount": 3
+      },
+      "readProgress": {
+        "completed": false,
+        "page": 77,
+        "readDate": "2027-02-01T14:22:33Z",
+        "created": "2027-02-01T14:00:00Z",
+        "lastModified": "2027-02-01T14:22:33Z",
+        "deviceId": "dev-future-09",
+        "deviceName": "Future Color Ink",
+        "syncState": "FUTURE_CONFLICT_RESOLVED_V5",
+        "futureSyncEpoch": 17,
+        "nestedExtra": {
+          "a": 1
+        }
+      }
+    }
+  }
+}

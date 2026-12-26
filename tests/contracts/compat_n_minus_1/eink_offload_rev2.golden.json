@@ -1,0 +1,333 @@
+{
+  "contract": "eink_offload_rev2",
+  "endpoints": {
+    "authStatus": "/admin/api/auth/status",
+    "clientSettings": "/api/v1/client-settings/user",
+    "offloadPage": "/api/v1/books/{bookId}/pages/{pageNumber}"
+  },
+  "strictRequestContract": {
+    "forbiddenQueryParamsWhenOffloadActive": [
+      "low_bw"
+    ],
+    "requiredQueryParamsWhenOffloadActive": [
+      "updateProgress",
+      "eink",
+      "eink_preset"
+    ],
+    "allowedQueryParams": [
+      "updateProgress",
+      "eink",
+      "eink_preset",
+      "w",
+      "h",
+      "fit",
+      "crop",
+      "part",
+      "subrect",
+      "rotate",
+      "descreen",
+      "descreen_adaptive",
+      "resample",
+      "usm",
+      "gray",
+      "anti_rainbow",
+      "dither",
+      "levels",
+      "gamma",
+      "invert",
+      "fmt",
+      "q"
+    ],
+    "clientSettingsGlobalKey": "android.reader.eink.global"
+  },
+  "v4_10_baseline": {
+    "authStatus": {
+      "claimed": true,
+      "authenticated": true,
+      "userId": "u_compat_reader",
+      "username": "compat-reader",
+      "role": "user",
+      "isAdmin": false,
+      "allowNsfw": false,
+      "showNsfw": false,
+      "allLibraries": true,
+      "method": "session",
+      "einkDevice": true,
+      "authorizedLibrariesCount": 2,
+      "hasHiddenLibraries": false,
+      "version": "v0.0.0-contract-rev2",
+      "capabilities": {
+        "koreader_settings": true,
+        "eink_offload_v1": {
+          "enabled": true,
+          "version": 1,
+          "pipeline_rev": 2,
+          "endpoints": [
+            "/api/v1/books/{bookId}/pages/{pageNumber}",
+            "/opds/v1.2/books/{bookId}/pages/{pageNumber}"
+          ],
+          "presets": [
+            "balanced",
+            "crisp_bw",
+            "fast",
+            "custom"
+          ],
+          "ops": [
+            "crop",
+            "part",
+            "subrect",
+            "rotate",
+            "descreen",
+            "resample",
+            "usm",
+            "levels",
+            "gamma",
+            "invert",
+            "grayscale",
+            "anti_rainbow",
+            "dither",
+            "descreen_adaptive"
+          ],
+          "applied_ops_tokens": [
+            "cropped",
+            "rotated",
+            "filtered",
+            "fitted",
+            "dithered"
+          ],
+          "resamplers": [
+            "catmullrom",
+            "mitchell",
+            "lanczos3",
+            "area",
+            "spline36",
+            "bilinear"
+          ],
+          "dithers": [
+            "none",
+            "floyd16",
+            "bayer16",
+            "atkinson16"
+          ],
+          "formats": [
+            "auto",
+            "png",
+            "jpeg"
+          ],
+          "max_edge": 3200,
+          "max_pixels": 40000000
+        }
+      },
+      "defaultCoverPolicy": "local_first",
+      "catalogRevision": 42
+    },
+    "offloadHeaders": {
+      "X-MA-Applied-Ops": "cropped,filtered,fitted,dithered",
+      "X-MA-Orig-Size": "1600x2400",
+      "X-MA-Crop-Rect": "40,60,1520,2280",
+      "X-MA-Out-Size": "1072x1448",
+      "X-MA-Offload-Preset": "crisp_bw",
+      "ETag": "\"0123456789abcdef-eink-a1b2c3d4\"",
+      "Content-Type": "image/png"
+    },
+    "fallbackHeaders": {
+      "X-MA-Applied-Ops": "none",
+      "X-MA-Offload-Fallback": "1",
+      "Cache-Control": "private, no-store",
+      "Content-Type": "image/jpeg"
+    }
+  },
+  "v4_9_legacy_rev1": {
+    "authStatus": {
+      "claimed": true,
+      "authenticated": true,
+      "userId": "u_compat_legacy",
+      "username": "compat-legacy",
+      "isAdmin": false,
+      "version": "v4.9.0-contract",
+      "capabilities": {
+        "koreader_settings": true,
+        "eink_offload_v1": {
+          "enabled": true,
+          "version": 1,
+          "endpoints": [
+            "/api/v1/books/{bookId}/pages/{pageNumber}"
+          ],
+          "presets": [
+            "balanced",
+            "crisp_bw",
+            "fast",
+            "custom"
+          ],
+          "ops": [
+            "crop",
+            "part",
+            "subrect",
+            "rotate",
+            "descreen",
+            "resample",
+            "usm",
+            "levels",
+            "gamma",
+            "invert",
+            "grayscale",
+            "anti_rainbow",
+            "dither"
+          ],
+          "resamplers": [
+            "catmullrom",
+            "mitchell",
+            "lanczos3",
+            "area"
+          ],
+          "dithers": [
+            "none",
+            "floyd16",
+            "bayer16"
+          ],
+          "formats": [
+            "auto",
+            "png",
+            "jpeg"
+          ],
+          "max_edge": 3200,
+          "max_pixels": 40000000
+        }
+      }
+    },
+    "offloadHeaders": {
+      "X-MA-Applied-Ops": "cropped,filtered,fitted",
+      "X-MA-Orig-Size": "1400x2000",
+      "X-MA-Crop-Rect": "0,0,1400,2000",
+      "X-MA-Out-Size": "1072x1448",
+      "X-MA-Offload-Preset": "balanced",
+      "Content-Type": "image/jpeg"
+    },
+    "fallbackHeaders": {
+      "X-MA-Applied-Ops": "none",
+      "X-MA-Offload-Fallback": "1",
+      "Cache-Control": "private, no-store",
+      "Content-Type": "image/jpeg"
+    }
+  },
+  "v5_future_rev3_extended": {
+    "authStatus": {
+      "claimed": true,
+      "authenticated": true,
+      "userId": "u_compat_future",
+      "username": "compat-future",
+      "isAdmin": false,
+      "version": "v5.0.0-future",
+      "futureServerTier": "pro-cluster",
+      "capabilities": {
+        "koreader_settings": true,
+        "future_panel_ai_v1": {
+          "enabled": true,
+          "version": 1
+        },
+        "eink_offload_v1": {
+          "enabled": true,
+          "version": 1,
+          "pipeline_rev": 3,
+          "endpoints": [
+            "/api/v1/books/{bookId}/pages/{pageNumber}",
+            "/opds/v1.2/books/{bookId}/pages/{pageNumber}",
+            "/api/v2/books/{bookId}/pages/{pageNumber}"
+          ],
+          "presets": [
+            "balanced",
+            "crisp_bw",
+            "fast",
+            "custom",
+            "future_hdr_eink"
+          ],
+          "ops": [
+            "crop",
+            "part",
+            "subrect",
+            "rotate",
+            "descreen",
+            "resample",
+            "usm",
+            "levels",
+            "gamma",
+            "invert",
+            "grayscale",
+            "anti_rainbow",
+            "dither",
+            "descreen_adaptive",
+            "future_superres"
+          ],
+          "applied_ops_tokens": [
+            "cropped",
+            "rotated",
+            "filtered",
+            "fitted",
+            "dithered",
+            "future_superres"
+          ],
+          "resamplers": [
+            "catmullrom",
+            "mitchell",
+            "lanczos3",
+            "area",
+            "spline36",
+            "bilinear",
+            "future_lanczos5"
+          ],
+          "dithers": [
+            "none",
+            "floyd16",
+            "bayer16",
+            "atkinson16",
+            "future_blue_noise16"
+          ],
+          "formats": [
+            "auto",
+            "png",
+            "jpeg",
+            "jxl"
+          ],
+          "max_edge": 3200,
+          "max_pixels": 40000000,
+          "futureMetadata": {
+            "gpuAccelerated": true,
+            "tileCacheMB": 512
+          }
+        }
+      }
+    },
+    "futureConfigJson": {
+      "enabled": true,
+      "preset": "future_hdr_eink",
+      "descreen": 150,
+      "resample": "future_lanczos5",
+      "usm": 250,
+      "dither": "future_blue_noise16",
+      "gray": true,
+      "antiRainbow": true,
+      "antiMoire": "future_ai_moire",
+      "sharpen": "future_edge",
+      "descreenAdaptive": true,
+      "futureField": {
+        "experimental": true
+      }
+    },
+    "offloadHeaders": {
+      "X-MA-Applied-Ops": "cropped,filtered,fitted,future_superres",
+      "X-MA-Orig-Size": "2000x3000",
+      "X-MA-Crop-Rect": "20,30,1960,2940",
+      "X-MA-Out-Size": "1264x1680",
+      "X-MA-Offload-Preset": "future_hdr_eink",
+      "X-MA-Future-Trace": "rev3-ok",
+      "Content-Type": "image/jxl"
+    },
+    "fallbackHeaders": {
+      "X-MA-Applied-Ops": "none",
+      "X-MA-Offload-Fallback": "1",
+      "X-MA-Future-Fallback-Reason": "gpu_busy",
+      "Cache-Control": "private, no-store",
+      "Content-Type": "image/png"
+    }
+  }
+}
