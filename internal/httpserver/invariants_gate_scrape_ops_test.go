@@ -650,6 +650,131 @@ func TestInvariantV45WaveAAndWaveBGates(t *testing.T) {
 	}
 }
 
+func TestInvariantReleaseSigningAndSignedMirrorGate(t *testing.T) {
+	repoRoot := invariantsRepoRoot(t)
+	readRel := func(rel string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		return string(raw)
+	}
+
+	// 1. Domain 3 signed accelerated mirror (internal/updater/signed_mirror.go) must stay
+	//    strictly isolated from Domain 2, enforce isAllowedSignedDownloadMirrorURL, require
+	//    releasesig.Verify, and enforce DL-1 asset policy (<= 160 MiB).
+	signedMirrorPath := filepath.Join(repoRoot, "internal", "updater", "signed_mirror.go")
+	signedMirrorSrc := readRel("internal/updater/signed_mirror.go")
+	for _, want := range []string{
+		`DefaultSignedDownloadMirrorBaseURL = "https://dl.malpha.cc"`,
+		`func isAllowedSignedDownloadMirrorURL(`,
+		`strings.EqualFold(host, "dl.malpha.cc")`,
+		`releasesig.Verify(`,
+		`releasesig.ValidateMirrorAssetName(`,
+		`releasesig.MaxMirrorAssetBytes`,
+	} {
+		if !strings.Contains(signedMirrorSrc, want) {
+			t.Fatalf("internal/updater/signed_mirror.go missing §5.12 Domain 3 contract %q", want)
+		}
+	}
+	for _, pat := range []string{
+		`autoCheckTimeout\s*=\s*55\s*\*\s*time\.Second`,
+		`signedMirrorProbeTimeout\s*=\s*6\s*\*\s*time\.Second`,
+	} {
+		if !regexp.MustCompile(pat).MatchString(signedMirrorSrc) {
+			t.Fatalf("internal/updater/signed_mirror.go missing §5.12 timeout budget pattern %q", pat)
+		}
+	}
+	fset := token.NewFileSet()
+	mirrorAST, err := parser.ParseFile(fset, signedMirrorPath, signedMirrorSrc, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", signedMirrorPath, err)
+	}
+	var foundAllowedMirrorFn, foundVerifyCall bool
+	ast.Inspect(mirrorAST, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.FuncDecl:
+			if node.Recv == nil && node.Name != nil && node.Name.Name == "isAllowedSignedDownloadMirrorURL" && node.Body != nil {
+				foundAllowedMirrorFn = true
+				start := fset.Position(node.Body.Pos()).Offset
+				end := fset.Position(node.Body.End()).Offset
+				body := signedMirrorSrc[start:end]
+				if !strings.Contains(body, `"dl.malpha.cc"`) {
+					t.Fatal("isAllowedSignedDownloadMirrorURL must explicitly pin dl.malpha.cc (§5.12)")
+				}
+				if strings.Contains(body, `"malpha.cc"`) {
+					t.Fatal("isAllowedSignedDownloadMirrorURL must never allow bare malpha.cc (§5.12)")
+				}
+			}
+		case *ast.CallExpr:
+			if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == "releasesig" && sel.Sel.Name == "Verify" {
+					foundVerifyCall = true
+				}
+			}
+		}
+		return true
+	})
+	if !foundAllowedMirrorFn {
+		t.Fatal("internal/updater/signed_mirror.go missing func isAllowedSignedDownloadMirrorURL (§5.12)")
+	}
+	if !foundVerifyCall {
+		t.Fatal("internal/updater/signed_mirror.go must call releasesig.Verify (§5.12)")
+	}
+
+	// 2. internal/releasesig production files: pure stdlib, zero func init(), zero file/network I/O,
+	//    exact production key ma-rel-2026-01, and zero synthetic test keys.
+	rsFiles := parsePackageProdFiles(t, fset, "internal/releasesig")
+	forbiddenImports := map[string]bool{
+		"os": true, "os/exec": true, "net": true, "net/http": true, "io/fs": true, "path/filepath": true,
+	}
+	var foundProdKeyID, foundProdPubKey bool
+	const syntheticGoldenPubHex = "2eaea15957367b91cffeebc9c645a7c4d3b0a2001a59e887db127d3b397b9adf"
+	for _, pf := range rsFiles {
+		src := string(pf.Raw)
+		if strings.Contains(strings.ToLower(src), syntheticGoldenPubHex) {
+			t.Fatalf("%s must never embed synthetic test public key (§5.12)", pf.RelPath)
+		}
+		if strings.Contains(src, `ProductionKeyID = "ma-rel-2026-01"`) {
+			foundProdKeyID = true
+		}
+		if strings.Contains(src, `ProductionPublicKeyHex = "0df87567b3446ab2f4f424d2bcc30b67f34a53cd1802f513b7f69f1b29be9ac1"`) {
+			foundProdPubKey = true
+		}
+		for _, imp := range pf.AST.Imports {
+			unquoted, uErr := strconv.Unquote(imp.Path.Value)
+			if uErr != nil {
+				continue
+			}
+			if forbiddenImports[unquoted] || strings.Contains(unquoted, ".") {
+				t.Fatalf("%s must remain pure in-memory Go stdlib (forbidden import %q, §5.12)", pf.RelPath, unquoted)
+			}
+		}
+		for _, decl := range pf.AST.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name != nil && fn.Name.Name == "init" {
+				t.Fatalf("%s must not declare func init() (§5.12)", pf.RelPath)
+			}
+		}
+	}
+	if !foundProdKeyID || !foundProdPubKey {
+		t.Fatalf("internal/releasesig missing production key constants (keyID=%v pubKey=%v, §5.12)", foundProdKeyID, foundProdPubKey)
+	}
+
+	// 3. cmd/releasesign/main.go must use MA_RELEASE_SIGNING_ED25519_KEY, never FK115_* prefix,
+	//    and never expose a plaintext --key CLI flag.
+	cliSrc := readRel("cmd/releasesign/main.go")
+	if !strings.Contains(cliSrc, `DefaultSigningKeyEnv = "MA_RELEASE_SIGNING_ED25519_KEY"`) {
+		t.Fatal("cmd/releasesign/main.go must define DefaultSigningKeyEnv = \"MA_RELEASE_SIGNING_ED25519_KEY\" (§5.12)")
+	}
+	if strings.Contains(cliSrc, "FK115_") {
+		t.Fatal("cmd/releasesign/main.go must not use FK115_* env var names (§5.12)")
+	}
+	if strings.Contains(cliSrc, `fs.String("key",`) {
+		t.Fatal("cmd/releasesign/main.go must never expose a plaintext --key CLI flag (§5.12)")
+	}
+}
+
 func TestInvariantsBangumiAndMultiDBLedgerGate(t *testing.T) {
 	repoRoot := filepath.Join("..", "..")
 	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {

@@ -924,8 +924,38 @@ test('android-package.yml builds standard and zero-Go/Node e-ink APKs in paralle
   assert.match(signAndroid, /signed\/mangaalpha-arm64\.apk/);
   assert.match(signAndroid, /signed\/mangaalpha-eink\.apk/);
 
-  // release.yml checksums both standard and e-ink APKs
+  // release.yml checksums both standard and e-ink APKs and signs + self-verifies SHA256SUMS.sig via Ed25519
   assert.match(releaseYml, /sha256sum mangaalpha_\* mangaalpha-arm64\.apk mangaalpha-eink\.apk > SHA256SUMS/);
+  const checksumsIdx = releaseYml.indexOf('Generate SHA256 checksums');
+  const signStepIdx = releaseYml.indexOf('Sign SHA256SUMS manifest (Ed25519)');
+  const createDraftIdx = releaseYml.indexOf('Create Draft GitHub Release');
+  assert.ok(
+    checksumsIdx > 0 && signStepIdx > checksumsIdx && createDraftIdx > signStepIdx,
+    'release.yml must sign SHA256SUMS.sig after Generate SHA256 checksums and before Create Draft GitHub Release'
+  );
+  const signSlice = releaseYml.slice(signStepIdx, createDraftIdx);
+  assert.match(
+    signSlice,
+    /MA_RELEASE_SIGNING_ED25519_KEY:\s*\$\{\{\s*secrets\.MA_RELEASE_SIGNING_ED25519_KEY\s*\}\}/,
+    'release.yml must pass secrets.MA_RELEASE_SIGNING_ED25519_KEY via env:'
+  );
+  assert.equal(
+    signSlice.includes('FK115_'),
+    false,
+    'release.yml signing step must use MA_RELEASE_SIGNING_ED25519_KEY (never FK115_* prefix)'
+  );
+  assert.match(
+    signSlice,
+    /go run \.\/cmd\/releasesign sign[\s\S]*--out dist\/SHA256SUMS\.sig[\s\S]*--key-env MA_RELEASE_SIGNING_ED25519_KEY/,
+    'release.yml must sign dist/SHA256SUMS into dist/SHA256SUMS.sig via cmd/releasesign'
+  );
+  assert.match(
+    signSlice,
+    /go run \.\/cmd\/releasesign verify[\s\S]*--sums dist\/SHA256SUMS[\s\S]*--sig dist\/SHA256SUMS\.sig/,
+    'release.yml must self-verify dist/SHA256SUMS.sig against built-in production keyring'
+  );
+  const runBlockIdx = signSlice.indexOf('run: |');
+  assert.ok(runBlockIdx > 0 && !signSlice.slice(runBlockIdx).includes('secrets.'), 'release.yml must never interpolate ${{ secrets.* }} inside run: script');
 
   // verify-android-eink-apk.sh exists, is executable, and enforces all 4 hard gates
   const verifyScriptPath = path.join(repoRoot, 'scripts/verify-android-eink-apk.sh');

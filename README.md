@@ -96,7 +96,7 @@
 - **NSFW 精准分级、多用户 RBAC、跨平台自升级、官方反馈中心与 AI Agent API**：
   - 严格依据 Bangumi 官方 `nsfw: true` 字段与扩展源规则（如 `gallery_v1` 仅 `Non-H` 豁免）分级，默认隐藏并按账号独立授权；支持 `1` 主管理员 + `N` 普通用户（`argon2id` 哈希，书库白名单、阅读进度、收藏夹、阅读列表、API Key 与 Bangumi 追踪全隔离）。
   - 支持 Session Cookie、HTTP Basic Auth、Bearer 与 `X-API-Key`；受保护真实封面与正文页图按 `?u=<userId>` 严格分区私有缓存（裸页图、`/raw` 与占位回退强制 `private, no-store`）。
-  - 服务端每 24 小时自动检测更新并支持 `SHA256SUMS` 校验自升级，支持导出全路径脱敏诊断日志或经管理后台「**官方反馈中心**」（[malpha.cc/feedback](https://malpha.cc/feedback)）一键提交报告；管理员专属 `/api/agent/v1` 支持增量入库通知（`POST /api/agent/v1/ingest/notify`）、扩展源检索、元数据绑定与多源刮削调度。[Agent API 参考手册](docs/AGENT_API.md)
+  - 服务端每 24 小时自动检测更新并支持 `SHA256SUMS` 校验自升级（当 GitHub 下载受阻时自动回退至官方加速镜像 `dl.malpha.cc`，强制通过编译内置的 `Ed25519` 公钥验签 `SHA256SUMS.sig` 与精确版本标签后再核验归档 SHA-256），支持导出全路径脱敏诊断日志或经管理后台「**官方反馈中心**」（[malpha.cc/feedback](https://malpha.cc/feedback)）一键提交报告；管理员专属 `/api/agent/v1` 支持增量入库通知（`POST /api/agent/v1/ingest/notify`）、扩展源检索、元数据绑定与多源刮削调度。[Agent API 参考手册](docs/AGENT_API.md)
 
 ---
 
@@ -116,7 +116,7 @@
 
 ### 方式一：Windows 下载即用
 
-1. 从 [Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 下载 `_windows_amd64.zip` 压缩包（例如 `mangaalpha_v4.9.0_windows_amd64.zip`）并解压。
+1. 从 [官方加速镜像（`dl.malpha.cc`）](https://dl.malpha.cc/releases/latest/) 或 [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 下载 `_windows_amd64.zip` 压缩包（例如 `mangaalpha_v4.9.0_windows_amd64.zip`，同目录附 `SHA256SUMS` 与离线 `Ed25519` 签名 `SHA256SUMS.sig`）并解压。
 2. 双击运行 `mangaalpha.exe`（无控制台黑窗，自动常驻系统托盘）后，默认浏览器会自动打开 `http://127.0.0.1:25600/` 并引导完成首次管理员用户名与密码设置；点击托盘小鱼图标可随时打开书架，右键菜单可打开管理后台、数据目录、运行日志（`mangaalpha.log`）或安全退出服务。如需以无托盘命令行/Windows 服务模式运行，可附加 `--no-tray` 参数。
 3. **数据目录策略（v3.7.0+）**：未显式传入 `--data-dir` / `FK115_DATA_DIR` 时，全新安装默认优先在 `mangaalpha.exe` 同目录创建并使用 `data` 文件夹（避免长期占用 C 盘空间）；若安装目录无读写权限（如 `C:\Program Files\`）则自动回退至 `%LOCALAPPDATA%\fake-komga-115\data`。从旧版原地升级且 C 盘已有主库 `fake-komga-115.db` 时会自动沿用旧目录，零数据丢失；如需迁出 C 盘，右键托盘退出程序后将旧数据目录整体复制到 `mangaalpha.exe` 同目录并命名为 `data` 即可自动切换。
 
@@ -164,7 +164,9 @@ make build
 - **标准版（`mangaalpha-arm64.apk`）**：面向 Android 8.0+ ARM64 手机与平板。全新安装默认直入远端连接网页书架 + 原生 Mihon 阅读器（支持三档放大与三端同源倍率自适应抗摩尔纹），可在「手机端设置」按需切换至**电纸书模式**（内置与专版同源的零 WebView 原生纯黑白分页书架，远端与本机内嵌服务均支持，并可一键切回标准彩色模式）或**服务器 + 阅读器模式**（本机内嵌纯 Go 服务，支持手机目录 SAF / 115 / WebDAV / Google Drive / Rclone Crypt 并可选局域网共享）；老版本覆盖升级自动保留原有运行模式。
 - **独立墨水屏专版（`mangaalpha-eink.apk`）**：面向开放式 Android 墨水屏设备（向下兼容 **Android 6.0+** 及 **32 位 `armeabi-v7a` / 64 位 `arm64-v8a`**）。**零 WebView、零内嵌 Go 服务、零 AI 模型（`.mabm`）体积负担**，采用纯黑白（`#000000`/`#FFFFFF`）无动画分页原生书架、独立高对比黑白图标与原生阅读器，内置 Let's Encrypt `ISRG Root X1/X2` 证书与自签证书 TOFU 信任钉扎、多厂商 EPD 硬件全刷与免 ADB 墨水屏硬件探测。
 
-双版本均支持应用内检查更新（蜂窝网络确认 + `SHA256SUMS` 校验 + 专版自动匹配对应 APK）与脱敏诊断日志导出。[APK 下载](https://github.com/xJogger/MangaAlpha/releases/latest) · [使用说明](docs/ANDROID.md)
+双版本均支持应用内检查更新（蜂窝网络确认 + `SHA256SUMS` / `Ed25519` `SHA256SUMS.sig` 离线验签 + 专版自动匹配对应 APK）与脱敏诊断日志导出。官方加速直链：[`mangaalpha-arm64.apk`](https://dl.malpha.cc/releases/latest/mangaalpha-arm64.apk) · [`mangaalpha-eink.apk`](https://dl.malpha.cc/releases/latest/mangaalpha-eink.apk) ｜ [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest) · [使用说明](docs/ANDROID.md)
+
+> 官方加速镜像 `dl.malpha.cc` 仅镜像官方自有安装包、双签名 APK 与官方 KOReader 插件（[`mangaalpha.koplugin.zip`](https://dl.malpha.cc/koplugin/latest/mangaalpha.koplugin.zip)），并强制随附 `SHA256SUMS` + `SHA256SUMS.sig`（`Ed25519` 离线签名，绑定精确仓库与版本标签，可使用 `cmd/releasesign verify` 离线复验）；不镜像任何第三方社区离线数据库。
 
 ### 命令行参数与环境变量
 

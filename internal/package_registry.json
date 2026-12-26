@@ -290,6 +290,15 @@
         "docker"
       ]
     },
+    "internal/releasesig": {
+      "invariant_shards": [
+        "docs/invariants/05-scrape-cjk-extmeta-and-netguard.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
     "internal/remotemount": {
       "invariant_shards": [
         "docs/invariants/01-shelf-http-and-auth.md",

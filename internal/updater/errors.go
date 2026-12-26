@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/releasesig"
 )
 
 const (
@@ -108,6 +109,16 @@ func updateErrorReason(err error) string {
 		return "操作已取消"
 	case errors.Is(err, errUpdateChecksumMismatch):
 		return "SHA-256 校验不匹配"
+	case errors.Is(err, errReleaseSignatureMissing):
+		return "镜像校验签名文件缺失，已拒绝下载"
+	case errors.Is(err, errReleaseSignatureInvalid):
+		return "发布包 Ed25519 签名校验失败，已拒绝安装"
+	case errors.Is(err, errUntrustedSignedMirrorURL):
+		return "加速镜像地址未通过安全白名单校验"
+	case errors.Is(err, errMirrorAssetRejected):
+		return "目标文件不符合官方加速镜像安全策略"
+	case errors.Is(err, releasesig.ErrMirrorAssetTooLarge):
+		return "安装包体积超过官方镜像安全上限"
 	case errors.Is(err, errReleaseAssetPending):
 		return "新版本安装包仍在构建发布中，请稍后重试"
 	case errors.Is(err, errInvalidReleaseTag):

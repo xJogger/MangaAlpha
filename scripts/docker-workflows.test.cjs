@@ -438,6 +438,16 @@ test('GitHub Release and Docker workflows enforce CI pre-check, draft release, e
   const ghReleaseSlice = releaseYml.slice(ghReleaseIdx);
   assert.match(ghReleaseSlice, /--draft\b/, 'release.yml must create a --draft GitHub Release');
   assert.match(ghReleaseSlice, /--verify-tag\b/, 'release.yml must keep --verify-tag');
+  assert.match(
+    releaseYml,
+    /MA_RELEASE_SIGNING_ED25519_KEY:\s*\$\{\{\s*secrets\.MA_RELEASE_SIGNING_ED25519_KEY\s*\}\}/,
+    'release.yml must wire MA_RELEASE_SIGNING_ED25519_KEY for Ed25519 SHA256SUMS.sig signing'
+  );
+  assert.match(
+    releaseYml,
+    /go run \.\/cmd\/releasesign sign[\s\S]*go run \.\/cmd\/releasesign verify/,
+    'release.yml must sign and self-verify SHA256SUMS.sig before creating the draft release'
+  );
 
   // docker.yml: CI pre-check before build, exact version tags only (no {{major}}.{{minor}}), single build
   assert.match(dockerYml, /-\s*name:\s*Verify commit passed CI/);

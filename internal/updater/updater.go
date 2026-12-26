@@ -178,24 +178,27 @@ type cachedRelease struct {
 }
 
 type Service struct {
-	store                  *database.Store
-	logger                 *slog.Logger
-	dataDir                string
-	releaseAPIURL          string
-	releaseHTMLFallbackURL string
-	releaseDownloadBaseURL string
-	mirrorLatestURL        string
-	mirrorLatestDisabled   bool
-	currentVersion         string
-	goos                   string
-	goarch                 string
-	inDocker               bool
-	nowFunc                func() time.Time
-	envProbe               *EnvProbe
-	allowLoopbackTest      bool
-	verifyBinaryFn         func(ctx context.Context, binPath, expectedVersion string) error
-	freeSpaceFn            func(dir string) (int64, error)
-	restartNotifyDelay     time.Duration
+	store                        *database.Store
+	logger                       *slog.Logger
+	dataDir                      string
+	releaseAPIURL                string
+	releaseHTMLFallbackURL       string
+	releaseDownloadBaseURL       string
+	mirrorLatestURL              string
+	mirrorLatestDisabled         bool
+	signedDownloadMirrorBaseURL  string
+	signedDownloadMirrorDisabled bool
+	releaseSigTrustedKeys        map[string]string
+	currentVersion               string
+	goos                         string
+	goarch                       string
+	inDocker                     bool
+	nowFunc                      func() time.Time
+	envProbe                     *EnvProbe
+	allowLoopbackTest            bool
+	verifyBinaryFn               func(ctx context.Context, binPath, expectedVersion string) error
+	freeSpaceFn                  func(dir string) (int64, error)
+	restartNotifyDelay           time.Duration
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -537,9 +540,9 @@ func (s *Service) maybeAutoCheck() {
 			}
 		}
 	}
-	// Top-level budget (45s) exceeds worst-case serial probe chain:
-	// Tier 1 (5s) + Tier 2 (10s) + Tier 3 (10s) + SHA256SUMS (10s) = 35s.
-	checkCtx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
+	// Top-level budget (55s) exceeds worst-case serial probe chain:
+	// Tier 1 (5s) + Tier 2 (10s) + Tier 3 (10s) + GitHub SHA256SUMS (10s) + Signed Mirror (6s) = 41s.
+	checkCtx, cancel := context.WithTimeout(s.ctx, autoCheckTimeout)
 	defer cancel()
 	_, err := s.CheckNow(checkCtx)
 	if err != nil && !errors.Is(err, context.Canceled) {
@@ -1547,6 +1550,34 @@ func (s *Service) finishDiscoveredTagViaChecksums(
 		return sumErr
 	}
 
+	// Domain 3 fallback: if GitHub SHA256SUMS failed, try dl.malpha.cc with mandatory Ed25519 verification.
+	if mirrorCache, ok, mErr := s.trySignedMirrorDiscoveryFallback(ctx, tag, releaseURL, publishedAt, notes, goos, goarch, fallbackDLBase, allowLoopback); ok {
+		s.commitCachedRelease(ctx, mirrorCache, "")
+		diagnostics.Default().Record(diagnostics.Event{
+			Level:     diagnostics.LevelInfo,
+			Component: "updater",
+			Stage:     "update_check",
+			Action:    "fallback_ok",
+			Detail:    fmt.Sprintf("resolved %s via signed_mirror fallback after checksums %s", mirrorCache.LatestVersion, diagnostics.ClassifyError(sumErr)),
+			Meta:      map[string]any{"phase": "signed_mirror", "proxied": proxied, "version": mirrorCache.LatestVersion},
+		})
+		return nil
+	} else if mErr != nil {
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(mErr, context.Canceled) {
+			s.recordCheckError("signed_mirror", mErr, proxied)
+			return mErr
+		}
+		diagnostics.Default().Record(diagnostics.Event{
+			Level:     diagnostics.LevelWarn,
+			Component: "updater",
+			Stage:     "update_check",
+			Action:    "signed_mirror_rejected",
+			Code:      diagnostics.ClassifyError(mErr),
+			Detail:    UpdateError("加速镜像校验未通过", mErr).Error(),
+			Meta:      map[string]any{"phase": "signed_mirror", "proxied": proxied, "version": tag},
+		})
+	}
+
 	// SHA256SUMS fetch failed (blocked/network/5xx/403/429): preserve discovered official release!
 	cmp := CompareVersions(tag, cur)
 	if cmp > 0 {
@@ -1869,17 +1900,10 @@ func (s *Service) runSelfUpdate(
 	ctx, cancel := context.WithTimeout(s.ctx, 12*time.Minute)
 	defer cancel()
 
-	client, _ := s.httpClient(ctx, 10*time.Minute)
-	defer client.CloseIdleConnections()
-	expectedHex, err := s.fetchExpectedSHA256(ctx, client, rel.ChecksumsURL, rel.AssetName)
-	if err != nil {
-		failWithCleanup(UpdateError("获取或解析 SHA256SUMS 失败", err))
-		return
-	}
-
 	archivePath := filepath.Join(stagingDir, sanitizePathToken(rel.LatestVersion)+"-"+filepath.Base(rel.AssetName))
-	if err := s.downloadReleaseArchive(ctx, client, rel.AssetURL, archivePath, rel.AssetSize, expectedHex); err != nil {
-		failWithCleanup(UpdateError("下载更新包失败", err))
+	expectedHex, err := s.resolveAndDownloadSelfUpdateArchive(ctx, rel, archivePath)
+	if err != nil {
+		failWithCleanup(err)
 		return
 	}
 
@@ -2002,9 +2026,10 @@ func (s *Service) downloadReleaseArchive(
 	destPath string,
 	hintSize int64,
 	expectedHex string,
+	maxBytes int64,
 ) error {
-	if hintSize > maxSelfUpdateArchiveBytes {
-		return fmt.Errorf("安装包体积 (%d 字节) 超过安全上限 (%d 字节)", hintSize, maxSelfUpdateArchiveBytes)
+	if hintSize > maxBytes {
+		return archiveSizeLimitError(hintSize, maxBytes)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
 	if err != nil {
@@ -2019,8 +2044,8 @@ func (s *Service) downloadReleaseArchive(
 	if resp.StatusCode != http.StatusOK {
 		return newGitHubHTTPStatusError("下载更新包", resp, nil)
 	}
-	if resp.ContentLength > maxSelfUpdateArchiveBytes {
-		return fmt.Errorf("安装包体积 (%d 字节) 超过安全上限 (%d 字节)", resp.ContentLength, maxSelfUpdateArchiveBytes)
+	if resp.ContentLength > maxBytes {
+		return archiveSizeLimitError(resp.ContentLength, maxBytes)
 	}
 
 	total := resp.ContentLength
@@ -2035,7 +2060,7 @@ func (s *Service) downloadReleaseArchive(
 	}
 
 	hasher := sha256.New()
-	limited := io.LimitReader(resp.Body, maxSelfUpdateArchiveBytes+1)
+	limited := io.LimitReader(resp.Body, maxBytes+1)
 	buf := make([]byte, 128<<10)
 	var downloaded int64
 	var lastUpdate time.Time
@@ -2043,10 +2068,10 @@ func (s *Service) downloadReleaseArchive(
 	for {
 		n, rErr := limited.Read(buf)
 		if n > 0 {
-			if downloaded+int64(n) > maxSelfUpdateArchiveBytes {
+			if downloaded+int64(n) > maxBytes {
 				out.Close()
 				_ = os.Remove(partPath)
-				return fmt.Errorf("安装包体积超过安全上限 (%d 字节)", maxSelfUpdateArchiveBytes)
+				return archiveSizeLimitError(downloaded+int64(n), maxBytes)
 			}
 			if _, wErr := out.Write(buf[:n]); wErr != nil {
 				out.Close()
@@ -2113,139 +2138,7 @@ func (s *Service) DownloadVerifiedAsset(
 	if st.ChecksumsURL == "" {
 		return "", errors.New("SHA256SUMS not found in latest release; refusing unverified download")
 	}
-
-	s.mu.RLock()
-	allowLoopback := s.allowLoopbackTest
-	s.mu.RUnlock()
-	if err := isAllowedUpdateURL(st.ChecksumsURL, allowLoopback); err != nil {
-		return "", err
-	}
-	if err := isAllowedUpdateURL(st.AssetURL, allowLoopback); err != nil {
-		return "", err
-	}
-
-	client, proxyRaw := s.httpClient(ctx, 10*time.Minute)
-	defer client.CloseIdleConnections()
-	expectedHex, err := s.fetchExpectedSHA256(ctx, client, st.ChecksumsURL, st.AssetName)
-	if err != nil {
-		return "", fmt.Errorf("fetch SHA256SUMS: %s", bangumi.SanitizeProxyError(err, proxyRaw))
-	}
-
-	if err := os.MkdirAll(destDir, 0o700); err != nil {
-		return "", err
-	}
-	safeVer := sanitizePathToken(st.LatestVersion)
-	finalPath := filepath.Join(destDir, safeVer+"-"+filepath.Base(st.AssetName))
-	if existingHex, hErr := sha256File(finalPath); hErr == nil && existingHex == expectedHex {
-		if onProgress != nil {
-			if info, sErr := os.Stat(finalPath); sErr == nil {
-				onProgress(info.Size(), info.Size())
-			}
-		}
-		return finalPath, nil
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, st.AssetURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", s.userAgent())
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("download update package: %s", bangumi.SanitizeProxyError(err, proxyRaw))
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download update package returned HTTP %d", resp.StatusCode)
-	}
-	if resp.ContentLength > maxSelfUpdateArchiveBytes {
-		return "", fmt.Errorf("update package exceeds max size limit (%d bytes)", maxSelfUpdateArchiveBytes)
-	}
-
-	tmpPath := finalPath + ".part"
-	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return "", err
-	}
-	total := resp.ContentLength
-	if total <= 0 {
-		total = st.AssetSize
-	}
-	hasher := sha256.New()
-	limited := io.LimitReader(resp.Body, maxSelfUpdateArchiveBytes+1)
-	buf := make([]byte, 128<<10)
-	var downloaded int64
-	for {
-		n, rErr := limited.Read(buf)
-		if n > 0 {
-			if downloaded+int64(n) > maxSelfUpdateArchiveBytes {
-				out.Close()
-				_ = os.Remove(tmpPath)
-				return "", fmt.Errorf("update package exceeds max size limit (%d bytes)", maxSelfUpdateArchiveBytes)
-			}
-			if _, wErr := out.Write(buf[:n]); wErr != nil {
-				out.Close()
-				_ = os.Remove(tmpPath)
-				return "", wErr
-			}
-			_, _ = hasher.Write(buf[:n])
-			downloaded += int64(n)
-			if onProgress != nil {
-				onProgress(downloaded, total)
-			}
-		}
-		if rErr == io.EOF {
-			break
-		}
-		if rErr != nil {
-			out.Close()
-			_ = os.Remove(tmpPath)
-			return "", fmt.Errorf("download interrupted: %s", bangumi.SanitizeProxyError(rErr, proxyRaw))
-		}
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-
-	actualHex := hex.EncodeToString(hasher.Sum(nil))
-	if actualHex != expectedHex {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("SHA256 verification failed for %s", st.AssetName)
-	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	diagnostics.Default().Record(diagnostics.Event{
-		Level:     diagnostics.LevelInfo,
-		Component: "updater",
-		Stage:     "update_download",
-		Action:    "verified",
-		Detail:    fmt.Sprintf("downloaded and verified %s (%s)", st.AssetName, st.LatestVersion),
-	})
-	return finalPath, nil
-}
-
-func (s *Service) fetchExpectedSHA256(ctx context.Context, client *http.Client, checksumsURL, assetName string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumsURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", s.userAgent())
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
-	resp.Body.Close()
-	if readErr != nil {
-		return "", readErr
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", newGitHubHTTPStatusError("SHA256SUMS", resp, raw)
-	}
-	return parseSHA256SUMS(raw, assetName)
+	return s.downloadVerifiedAssetWithFallback(ctx, st, destDir, onProgress)
 }
 
 func parseSHA256SUMS(raw []byte, assetName string) (string, error) {

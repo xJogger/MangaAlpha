@@ -169,6 +169,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: mangaalpha-server-*
@@ -201,6 +205,27 @@ jobs:
         run: |
           cd dist
           sha256sum mangaalpha_* mangaalpha-arm64.apk mangaalpha-eink.apk > SHA256SUMS
+      - name: Sign SHA256SUMS manifest (Ed25519)
+        shell: bash
+        env:
+          MA_RELEASE_SIGNING_ED25519_KEY: ${{ secrets.MA_RELEASE_SIGNING_ED25519_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MA_RELEASE_SIGNING_ED25519_KEY}" ]]; then
+            echo "::warning::MA_RELEASE_SIGNING_ED25519_KEY not configured; skipping SHA256SUMS.sig in CI (maintainer may sign offline via cmd/releasesign before publishing; dl.malpha.cc mirror sync refuses unsigned releases)."
+            exit 0
+          fi
+          go run ./cmd/releasesign sign \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "${GITHUB_REF_NAME}" \
+            --sums dist/SHA256SUMS \
+            --out dist/SHA256SUMS.sig \
+            --key-env MA_RELEASE_SIGNING_ED25519_KEY
+          go run ./cmd/releasesign verify \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "${GITHUB_REF_NAME}" \
+            --sums dist/SHA256SUMS \
+            --sig dist/SHA256SUMS.sig
       - name: Create Draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

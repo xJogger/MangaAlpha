@@ -1,0 +1,683 @@
+package updater
+
+// INVARIANT(§5.12)
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/bangumi"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/releasesig"
+)
+
+// DefaultSignedDownloadMirrorBaseURL is Domain 3: the official accelerated release mirror.
+// Physically isolated from Domain 1 (malpha.cc read-only latest.json) and Domain 2 (GitHub).
+// Every artifact downloaded via Domain 3 MUST pass releasesig.Verify (Ed25519 + repo + tag)
+// and DL-1 asset policy (<= 160 MiB) before trusting any hash or payload byte.
+const DefaultSignedDownloadMirrorBaseURL = "https://dl.malpha.cc"
+
+var (
+	// signedMirrorProbeTimeout bounds Domain 3 SHA256SUMS + SHA256SUMS.sig discovery fallback.
+	signedMirrorProbeTimeout = 6 * time.Second
+
+	// autoCheckTimeout (55s) exceeds worst-case serial probe chain:
+	// Tier 1 (5s) + Tier 2 (10s) + Tier 3 (10s) + GitHub SHA256SUMS (10s) + Signed Mirror (6s) = 41s < 55s.
+	autoCheckTimeout = 55 * time.Second
+)
+
+var (
+	errUntrustedSignedMirrorURL = errors.New("untrusted signed download mirror URL")
+	errReleaseSignatureMissing  = errors.New("release SHA256SUMS.sig is missing")
+	errReleaseSignatureInvalid  = errors.New("release Ed25519 signature verification failed")
+	errMirrorAssetRejected      = errors.New("asset rejected by DL-1 signed mirror policy")
+)
+
+// SetSignedDownloadMirrorBaseURL overrides or disables (when empty) the Domain 3 accelerated
+// Ed25519-verified download mirror base URL.
+func (s *Service) SetSignedDownloadMirrorBaseURL(rawURL string) {
+	if s == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	s.mu.Lock()
+	s.signedDownloadMirrorBaseURL = trimmed
+	s.signedDownloadMirrorDisabled = trimmed == ""
+	s.mu.Unlock()
+}
+
+func (s *Service) signedDownloadMirrorBaseLocked(apiURL string) (string, bool) {
+	if s.signedDownloadMirrorDisabled {
+		return "", false
+	}
+	if m := strings.TrimSpace(s.signedDownloadMirrorBaseURL); m != "" {
+		return strings.TrimRight(m, "/"), true
+	}
+	if apiURL == DefaultLatestReleaseURL {
+		return DefaultSignedDownloadMirrorBaseURL, true
+	}
+	return "", false
+}
+
+func signedMirrorReleaseBase(rawBase string) string {
+	base := strings.TrimRight(strings.TrimSpace(rawBase), "/")
+	if base == "" {
+		return ""
+	}
+	if !strings.HasSuffix(base, "/releases") {
+		base += "/releases"
+	}
+	return base
+}
+
+// isAllowedSignedDownloadMirrorURL enforces the Domain 3 signed accelerated mirror boundary.
+// Strictly accepts only https://dl.malpha.cc (never bare malpha.cc or arbitrary subdomains)
+// unless allowLoopbackTest is enabled in unit tests.
+func isAllowedSignedDownloadMirrorURL(rawURL string, allowLoopbackTest bool) error {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return fmt.Errorf("%w: empty signed mirror URL", errUntrustedSignedMirrorURL)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" || u.User != nil {
+		return fmt.Errorf("%w: invalid signed mirror URL", errUntrustedSignedMirrorURL)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("%w: signed mirror URL missing host", errUntrustedSignedMirrorURL)
+	}
+	if allowLoopbackTest && (host == "127.0.0.1" || host == "localhost" || host == "::1") && (scheme == "http" || scheme == "https") {
+		return nil
+	}
+	if scheme != "https" {
+		return fmt.Errorf("%w: signed mirror URL must use https: %s", errUntrustedSignedMirrorURL, scheme)
+	}
+	if !strings.EqualFold(host, "dl.malpha.cc") {
+		return fmt.Errorf("%w: untrusted signed mirror host: %s", errUntrustedSignedMirrorURL, host)
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return fmt.Errorf("%w: unexpected signed mirror port: %s", errUntrustedSignedMirrorURL, port)
+	}
+	return nil
+}
+
+// signedMirrorHTTPClient constructs an isolated HTTP client for Domain 3 (dl.malpha.cc)
+// that enforces isAllowedSignedDownloadMirrorURL on every redirect hop and uses only the
+// explicit in-app proxy setting (never OS/env proxy).
+func (s *Service) signedMirrorHTTPClient(ctx context.Context, timeout time.Duration) (*http.Client, string) {
+	proxyRaw := ""
+	if s.store != nil {
+		if raw, err := s.store.GetSetting(ctx, bangumi.SettingProxyURL); err == nil {
+			proxyRaw = strings.TrimSpace(raw)
+		}
+	}
+	tr, err := bangumi.NewBangumiTransport(proxyRaw, timeout)
+	if err != nil {
+		tr, _ = bangumi.NewBangumiTransport("", timeout)
+		proxyRaw = ""
+	}
+	s.mu.RLock()
+	allowLoopback := s.allowLoopbackTest
+	s.mu.RUnlock()
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("too many redirects")
+			}
+			if err := isAllowedSignedDownloadMirrorURL(req.URL.String(), allowLoopback); err != nil {
+				return fmt.Errorf("redirect blocked: %w", err)
+			}
+			if len(via) > 0 {
+				orig := via[0].URL
+				if !strings.EqualFold(orig.Scheme, req.URL.Scheme) || !strings.EqualFold(orig.Host, req.URL.Host) {
+					req.Header.Del("Authorization")
+					req.Header.Del("Proxy-Authorization")
+					req.Header.Del("Cookie")
+				}
+			}
+			return nil
+		},
+	}
+	return client, proxyRaw
+}
+
+func (s *Service) verifyReleaseManifest(rawSums, rawSig []byte, expectedTag string) (*releasesig.VerifiedManifest, error) {
+	s.mu.RLock()
+	override := s.releaseSigTrustedKeys
+	s.mu.RUnlock()
+	if override != nil {
+		return releasesig.VerifyWithKeys(rawSums, rawSig, releasesig.DefaultRepo, expectedTag, override)
+	}
+	return releasesig.Verify(rawSums, rawSig, releasesig.DefaultRepo, expectedTag)
+}
+
+func (s *Service) hasReleaseSigKeys() bool {
+	s.mu.RLock()
+	override := s.releaseSigTrustedKeys
+	s.mu.RUnlock()
+	if override != nil {
+		return len(override) > 0
+	}
+	return releasesig.HasTrustedProductionKeys()
+}
+
+func shouldFallbackToSignedMirror(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, errUntrustedUpdateURL) {
+		return false
+	}
+	if shouldFallbackCheckError(err) ||
+		errors.Is(err, errUpdateChecksumMismatch) ||
+		errors.Is(err, errReleaseSignatureInvalid) {
+		return true
+	}
+	status := httpStatusFromErr(err)
+	return status == http.StatusNotFound || status == http.StatusForbidden || status == http.StatusTooManyRequests || (status >= 500 && status <= 599)
+}
+
+func (s *Service) fetchGitHubExpectedSHA256(
+	ctx context.Context,
+	client *http.Client,
+	checksumsURL, expectedTag, assetName string,
+	allowLoopback bool,
+) (string, error) {
+	if err := isAllowedUpdateURL(checksumsURL, allowLoopback); err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumsURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", s.userAgent())
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	rawSums, readErr := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	resp.Body.Close()
+	if readErr != nil {
+		return "", readErr
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", newGitHubHTTPStatusError("SHA256SUMS", resp, rawSums)
+	}
+
+	// Opportunistic fail-closed verification when GitHub release also ships SHA256SUMS.sig.
+	// Missing (HTTP 404) .sig on official GitHub host falls back cleanly to HTTPS SHA256SUMS
+	// for legacy pre-signing releases; a present but invalid .sig is hard-rejected.
+	if s.hasReleaseSigKeys() && strings.HasSuffix(checksumsURL, "/SHA256SUMS") && expectedTag != "" {
+		sigURL := checksumsURL + ".sig"
+		if isAllowedUpdateURL(sigURL, allowLoopback) == nil {
+			sigReq, sErr := http.NewRequestWithContext(ctx, http.MethodGet, sigURL, nil)
+			if sErr == nil {
+				sigReq.Header.Set("User-Agent", s.userAgent())
+				sigResp, doErr := client.Do(sigReq)
+				if doErr != nil {
+					return "", doErr
+				}
+				sigBody, sigReadErr := io.ReadAll(io.LimitReader(sigResp.Body, releasesig.MaxEnvelopeBytes+1))
+				sigResp.Body.Close()
+				if sigReadErr != nil {
+					return "", sigReadErr
+				}
+				switch sigResp.StatusCode {
+				case http.StatusOK:
+					verified, vErr := s.verifyReleaseManifest(rawSums, sigBody, expectedTag)
+					if vErr != nil {
+						return "", fmt.Errorf("%w: %v", errReleaseSignatureInvalid, vErr)
+					}
+					return verified.AssetSHA256(assetName)
+				case http.StatusNotFound:
+					// Legacy unsigned GitHub release: continue with HTTPS SHA256SUMS.
+				default:
+					return "", newGitHubHTTPStatusError("GitHub SHA256SUMS.sig", sigResp, sigBody)
+				}
+			}
+		}
+	}
+
+	return parseSHA256SUMS(rawSums, assetName)
+}
+
+func (s *Service) fetchSignedMirrorVerifiedAsset(
+	ctx context.Context,
+	mirrorClient *http.Client,
+	mirrorBase, tag, assetName string,
+	allowLoopback bool,
+) (expectedHex, assetURL string, err error) {
+	if !s.hasReleaseSigKeys() {
+		return "", "", fmt.Errorf("%w: no trusted production public keys", errReleaseSignatureInvalid)
+	}
+	if assetName != "" {
+		if err := releasesig.ValidateMirrorAssetName(releasesig.DefaultRepo, assetName); err != nil {
+			return "", "", fmt.Errorf("%w: %v", errMirrorAssetRejected, err)
+		}
+	}
+
+	relBase := signedMirrorReleaseBase(mirrorBase)
+	if err := isAllowedSignedDownloadMirrorURL(relBase, allowLoopback); err != nil {
+		return "", "", err
+	}
+	tagEsc := url.PathEscape(tag)
+	sumsURL := relBase + "/" + tagEsc + "/SHA256SUMS"
+	sigURL := relBase + "/" + tagEsc + "/SHA256SUMS.sig"
+	if err := isAllowedSignedDownloadMirrorURL(sumsURL, allowLoopback); err != nil {
+		return "", "", err
+	}
+	if err := isAllowedSignedDownloadMirrorURL(sigURL, allowLoopback); err != nil {
+		return "", "", err
+	}
+
+	// 1. Download SHA256SUMS from Domain 3.
+	sumsReq, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil)
+	if err != nil {
+		return "", "", err
+	}
+	sumsReq.Header.Set("User-Agent", s.userAgent())
+	sumsResp, err := mirrorClient.Do(sumsReq)
+	if err != nil {
+		return "", "", err
+	}
+	sumsBody, sumsReadErr := io.ReadAll(io.LimitReader(sumsResp.Body, maxFallbackChecksumsBytes+1))
+	sumsResp.Body.Close()
+	if sumsReadErr != nil {
+		return "", "", sumsReadErr
+	}
+	if sumsResp.StatusCode != http.StatusOK {
+		return "", "", newGitHubHTTPStatusError("signed mirror SHA256SUMS", sumsResp, sumsBody)
+	}
+	if len(sumsBody) > maxFallbackChecksumsBytes {
+		return "", "", fmt.Errorf("%w: signed mirror SHA256SUMS exceeds size limit", errReleaseSignatureInvalid)
+	}
+
+	// 2. Download mandatory SHA256SUMS.sig from Domain 3 (never skip or degrade on 404).
+	sigReq, err := http.NewRequestWithContext(ctx, http.MethodGet, sigURL, nil)
+	if err != nil {
+		return "", "", err
+	}
+	sigReq.Header.Set("User-Agent", s.userAgent())
+	sigResp, err := mirrorClient.Do(sigReq)
+	if err != nil {
+		return "", "", err
+	}
+	sigBody, sigReadErr := io.ReadAll(io.LimitReader(sigResp.Body, releasesig.MaxEnvelopeBytes+1))
+	sigResp.Body.Close()
+	if sigReadErr != nil {
+		return "", "", sigReadErr
+	}
+	if sigResp.StatusCode == http.StatusNotFound {
+		return "", "", fmt.Errorf("%w: HTTP 404 on signed mirror", errReleaseSignatureMissing)
+	}
+	if sigResp.StatusCode != http.StatusOK {
+		return "", "", newGitHubHTTPStatusError("signed mirror SHA256SUMS.sig", sigResp, sigBody)
+	}
+
+	// 3. Mandatory offline Ed25519 signature verification bound to exact repo + tag.
+	verified, err := s.verifyReleaseManifest(sumsBody, sigBody, tag)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %v", errReleaseSignatureInvalid, err)
+	}
+
+	if assetName == "" {
+		return "", "", nil
+	}
+	expectedHex, err = verified.AssetSHA256(assetName)
+	if err != nil {
+		return "", "", err
+	}
+	assetURL = relBase + "/" + tagEsc + "/" + url.PathEscape(assetName)
+	if err := isAllowedSignedDownloadMirrorURL(assetURL, allowLoopback); err != nil {
+		return "", "", err
+	}
+	return expectedHex, assetURL, nil
+}
+
+// trySignedMirrorDiscoveryFallback attempts Domain 3 Ed25519-verified SHA256SUMS hydration
+// when GitHub SHA256SUMS failed during CheckNow. Stored AssetURL/ChecksumsURL remain
+// canonical Domain 2 GitHub URLs so GitHub stays the primary download source.
+func (s *Service) trySignedMirrorDiscoveryFallback(
+	ctx context.Context,
+	tag, releaseURL, publishedAt, notes, goos, goarch, fallbackDLBase string,
+	allowLoopback bool,
+) (cachedRelease, bool, error) {
+	s.mu.RLock()
+	apiURL := s.releaseAPIURL
+	mirrorBase, hasSignedMirror := s.signedDownloadMirrorBaseLocked(apiURL)
+	s.mu.RUnlock()
+	if !hasSignedMirror || !s.hasReleaseSigKeys() {
+		return cachedRelease{}, false, nil
+	}
+	if err := isAllowedUpdateURL(fallbackDLBase, allowLoopback); err != nil {
+		return cachedRelease{}, false, err
+	}
+
+	probeCtx, cancel := probeContext(ctx, signedMirrorProbeTimeout)
+	defer cancel()
+
+	mirrorClient, _ := s.signedMirrorHTTPClient(probeCtx, signedMirrorProbeTimeout)
+	defer mirrorClient.CloseIdleConnections()
+
+	wantAsset := expectedAssetFilename(tag, goos, goarch)
+	if _, _, err := s.fetchSignedMirrorVerifiedAsset(probeCtx, mirrorClient, mirrorBase, tag, wantAsset, allowLoopback); err != nil {
+		return cachedRelease{}, false, err
+	}
+
+	dlBase := strings.TrimRight(fallbackDLBase, "/")
+	checksumsURL := dlBase + "/" + url.PathEscape(tag) + "/SHA256SUMS"
+	assetName := ""
+	assetURL := ""
+	if wantAsset != "" {
+		assetName = wantAsset
+		assetURL = dlBase + "/" + url.PathEscape(tag) + "/" + url.PathEscape(wantAsset)
+		if err := isAllowedUpdateURL(assetURL, allowLoopback); err != nil {
+			return cachedRelease{}, false, err
+		}
+	}
+	if err := isAllowedUpdateURL(checksumsURL, allowLoopback); err != nil {
+		return cachedRelease{}, false, err
+	}
+
+	return cachedRelease{
+		LatestVersion:        tag,
+		ReleaseURL:           releaseURL,
+		ReleaseNotes:         notes,
+		PublishedAt:          publishedAt,
+		AssetName:            assetName,
+		AssetURL:             assetURL,
+		AssetSize:            0,
+		ChecksumsURL:         checksumsURL,
+		ChecksumsUnavailable: false,
+		CheckedAt:            s.nowFunc().UTC().Format(time.RFC3339),
+	}, true, nil
+}
+
+// resolveAndDownloadSelfUpdateArchive downloads and verifies the target release archive:
+// Domain 2 (GitHub) is attempted first; on download/verification failure it falls back to
+// Domain 3 (dl.malpha.cc) with mandatory Ed25519 signature verification and DL-1 <=160 MiB cap.
+func (s *Service) resolveAndDownloadSelfUpdateArchive(
+	ctx context.Context,
+	rel cachedRelease,
+	archivePath string,
+) (string, error) {
+	s.mu.RLock()
+	allowLoopback := s.allowLoopbackTest
+	mirrorBase, hasSignedMirror := s.signedDownloadMirrorBaseLocked(s.releaseAPIURL)
+	s.mu.RUnlock()
+
+	client, _ := s.httpClient(ctx, 10*time.Minute)
+	defer client.CloseIdleConnections()
+
+	var primaryErr error
+	var primaryStage string
+
+	expectedHex, sumErr := s.fetchGitHubExpectedSHA256(ctx, client, rel.ChecksumsURL, rel.LatestVersion, rel.AssetName, allowLoopback)
+	if sumErr == nil {
+		dlErr := s.downloadReleaseArchive(ctx, client, rel.AssetURL, archivePath, rel.AssetSize, expectedHex, maxSelfUpdateArchiveBytes)
+		if dlErr == nil {
+			return expectedHex, nil
+		}
+		primaryErr = dlErr
+		primaryStage = "download"
+	} else {
+		primaryErr = sumErr
+		primaryStage = "checksums"
+	}
+
+	if hasSignedMirror && shouldFallbackToSignedMirror(primaryErr) {
+		_ = os.Remove(archivePath)
+		_ = os.Remove(archivePath + ".part")
+
+		if rel.AssetSize > releasesig.MaxMirrorAssetBytes {
+			return "", UpdateError("加速镜像安全校验失败", releasesig.ErrMirrorAssetTooLarge)
+		}
+
+		mirrorClient, _ := s.signedMirrorHTTPClient(ctx, 10*time.Minute)
+		defer mirrorClient.CloseIdleConnections()
+
+		mirrorHex, mirrorAssetURL, mErr := s.fetchSignedMirrorVerifiedAsset(
+			ctx, mirrorClient, mirrorBase, rel.LatestVersion, rel.AssetName, allowLoopback,
+		)
+		if mErr != nil {
+			return "", UpdateError("加速镜像签名校验失败", mErr)
+		}
+		if dlErr := s.downloadReleaseArchive(
+			ctx, mirrorClient, mirrorAssetURL, archivePath, rel.AssetSize, mirrorHex, releasesig.MaxMirrorAssetBytes,
+		); dlErr != nil {
+			return "", UpdateError("从加速镜像下载更新包失败", dlErr)
+		}
+
+		diagnostics.Default().Record(diagnostics.Event{
+			Level:     diagnostics.LevelInfo,
+			Component: "updater",
+			Stage:     "self_update",
+			Action:    "signed_mirror_fallback_ok",
+			Detail:    fmt.Sprintf("verified %s via dl.malpha.cc Ed25519 fallback after github %s %s", rel.LatestVersion, primaryStage, diagnostics.ClassifyError(primaryErr)),
+			Meta: map[string]any{
+				"version":      rel.LatestVersion,
+				"primaryStage": primaryStage,
+			},
+		})
+		return mirrorHex, nil
+	}
+
+	if primaryStage == "checksums" {
+		return "", UpdateError("获取或解析 SHA256SUMS 失败", primaryErr)
+	}
+	return "", UpdateError("下载更新包失败", primaryErr)
+}
+
+func archiveSizeLimitError(got, maxBytes int64) error {
+	if maxBytes == releasesig.MaxMirrorAssetBytes {
+		return fmt.Errorf("%w: %d > %d", releasesig.ErrMirrorAssetTooLarge, got, maxBytes)
+	}
+	return fmt.Errorf("安装包体积 (%d 字节) 超过安全上限 (%d 字节)", got, maxBytes)
+}
+
+func (s *Service) downloadVerifiedAssetToFile(
+	ctx context.Context,
+	client *http.Client,
+	assetURL string,
+	assetName string,
+	hintSize int64,
+	expectedHex string,
+	maxBytes int64,
+	finalPath string,
+	proxyRaw string,
+	onProgress func(downloaded, total int64),
+) error {
+	if hintSize > maxBytes {
+		if maxBytes == releasesig.MaxMirrorAssetBytes {
+			return releasesig.ErrMirrorAssetTooLarge
+		}
+		return fmt.Errorf("update package exceeds max size limit (%d bytes)", maxBytes)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", s.userAgent())
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("download update package: %s", bangumi.SanitizeProxyError(err, proxyRaw))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return newGitHubHTTPStatusError("download update package", resp, nil)
+	}
+	if resp.ContentLength > maxBytes {
+		if maxBytes == releasesig.MaxMirrorAssetBytes {
+			return releasesig.ErrMirrorAssetTooLarge
+		}
+		return fmt.Errorf("update package exceeds max size limit (%d bytes)", maxBytes)
+	}
+
+	tmpPath := finalPath + ".part"
+	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	total := resp.ContentLength
+	if total <= 0 {
+		total = hintSize
+	}
+	hasher := sha256.New()
+	limited := io.LimitReader(resp.Body, maxBytes+1)
+	buf := make([]byte, 128<<10)
+	var downloaded int64
+	for {
+		n, rErr := limited.Read(buf)
+		if n > 0 {
+			if downloaded+int64(n) > maxBytes {
+				out.Close()
+				_ = os.Remove(tmpPath)
+				if maxBytes == releasesig.MaxMirrorAssetBytes {
+					return releasesig.ErrMirrorAssetTooLarge
+				}
+				return fmt.Errorf("update package exceeds max size limit (%d bytes)", maxBytes)
+			}
+			if _, wErr := out.Write(buf[:n]); wErr != nil {
+				out.Close()
+				_ = os.Remove(tmpPath)
+				return wErr
+			}
+			_, _ = hasher.Write(buf[:n])
+			downloaded += int64(n)
+			if onProgress != nil {
+				onProgress(downloaded, total)
+			}
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			out.Close()
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("download interrupted: %s", bangumi.SanitizeProxyError(rErr, proxyRaw))
+		}
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+
+	actualHex := hex.EncodeToString(hasher.Sum(nil))
+	if actualHex != expectedHex {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("%w for %s", errUpdateChecksumMismatch, assetName)
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func (s *Service) downloadVerifiedAssetWithFallback(
+	ctx context.Context,
+	st Status,
+	destDir string,
+	onProgress func(downloaded, total int64),
+) (string, error) {
+	s.mu.RLock()
+	allowLoopback := s.allowLoopbackTest
+	mirrorBase, hasSignedMirror := s.signedDownloadMirrorBaseLocked(s.releaseAPIURL)
+	s.mu.RUnlock()
+
+	if err := isAllowedUpdateURL(st.ChecksumsURL, allowLoopback); err != nil {
+		return "", err
+	}
+	if err := isAllowedUpdateURL(st.AssetURL, allowLoopback); err != nil {
+		return "", err
+	}
+
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
+		return "", err
+	}
+	safeVer := sanitizePathToken(st.LatestVersion)
+	finalPath := filepath.Join(destDir, safeVer+"-"+filepath.Base(st.AssetName))
+
+	client, proxyRaw := s.httpClient(ctx, 10*time.Minute)
+	defer client.CloseIdleConnections()
+
+	var primaryErr error
+	expectedHex, sumErr := s.fetchGitHubExpectedSHA256(ctx, client, st.ChecksumsURL, st.LatestVersion, st.AssetName, allowLoopback)
+	if sumErr == nil {
+		if existingHex, hErr := sha256File(finalPath); hErr == nil && existingHex == expectedHex {
+			if onProgress != nil {
+				if info, sErr := os.Stat(finalPath); sErr == nil {
+					onProgress(info.Size(), info.Size())
+				}
+			}
+			return finalPath, nil
+		}
+		if dlErr := s.downloadVerifiedAssetToFile(
+			ctx, client, st.AssetURL, st.AssetName, st.AssetSize, expectedHex, maxSelfUpdateArchiveBytes, finalPath, proxyRaw, onProgress,
+		); dlErr == nil {
+			diagnostics.Default().Record(diagnostics.Event{
+				Level:     diagnostics.LevelInfo,
+				Component: "updater",
+				Stage:     "update_download",
+				Action:    "verified",
+				Detail:    fmt.Sprintf("downloaded and verified %s (%s)", st.AssetName, st.LatestVersion),
+			})
+			return finalPath, nil
+		} else {
+			primaryErr = dlErr
+		}
+	} else {
+		primaryErr = fmt.Errorf("fetch SHA256SUMS: %w", sumErr)
+	}
+
+	if hasSignedMirror && shouldFallbackToSignedMirror(primaryErr) {
+		mirrorClient, mirrorProxyRaw := s.signedMirrorHTTPClient(ctx, 10*time.Minute)
+		defer mirrorClient.CloseIdleConnections()
+
+		mirrorHex, mirrorAssetURL, mErr := s.fetchSignedMirrorVerifiedAsset(
+			ctx, mirrorClient, mirrorBase, st.LatestVersion, st.AssetName, allowLoopback,
+		)
+		if mErr != nil {
+			return "", mErr
+		}
+		if existingHex, hErr := sha256File(finalPath); hErr == nil && existingHex == mirrorHex {
+			if onProgress != nil {
+				if info, sErr := os.Stat(finalPath); sErr == nil {
+					onProgress(info.Size(), info.Size())
+				}
+			}
+			return finalPath, nil
+		}
+		if dlErr := s.downloadVerifiedAssetToFile(
+			ctx, mirrorClient, mirrorAssetURL, st.AssetName, st.AssetSize, mirrorHex, releasesig.MaxMirrorAssetBytes, finalPath, mirrorProxyRaw, onProgress,
+		); dlErr != nil {
+			return "", dlErr
+		}
+		diagnostics.Default().Record(diagnostics.Event{
+			Level:     diagnostics.LevelInfo,
+			Component: "updater",
+			Stage:     "update_download",
+			Action:    "signed_mirror_verified",
+			Detail:    fmt.Sprintf("downloaded and Ed25519-verified %s (%s) via dl.malpha.cc", st.AssetName, st.LatestVersion),
+		})
+		return finalPath, nil
+	}
+
+	if sumErr != nil {
+		return "", fmt.Errorf("fetch SHA256SUMS: %s", bangumi.SanitizeProxyError(sumErr, proxyRaw))
+	}
+	return "", primaryErr
+}

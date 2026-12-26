@@ -83,7 +83,7 @@ It unifies **Local / SMB directories**, **115 Cloud Drive**, **WebDAV (CloudDriv
 - **Declarative Metadata Market & Sidecar Indexing**: Subscribe to `mangaalpha-repo-v1` (`repo.json`) repositories or import local SQLite databases (`.zst` / `.gz` / `.zip`) into read-only FTS5 + SHA-1 Sidecar indexes (`mangaalpha_meta_v1/v2`, `gallery_v1`), configure per-library fallback chains, parse/export `ComicInfo.xml` in constant memory, export existing libraries as top-priority offline sources, and fall back to community sanitized mapping packs (`mangaalpha_mapping_v1`).
 - **Bangumi Offline Archive + Live Auth Search & Progress Tracking**: One-click offline snapshot (defaulting to the Chinese-synopsis mirror [`xJogger/bangumi-archive-zh`](https://github.com/xJogger/bangumi-archive-zh) or upstream `bangumi/Archive`), live `api.bgm.tv/v0` binding, OAuth/PAT NSFW search & one-way volume/episode progress tracking, and a dedicated metadata proxy isolated from storage traffic.
 - **`EhTagTranslation` Artist & Group Japanese Resolution (Zero Bangumi Intrusion)**: Automatically translates `artist:` and `group:` romaji tags from external `gallery_v1` sources via `TagDictionary` into Japanese/original names (falling back safely to `[Group (Artist)]` extraction from `title_jpn`), with an admin in-place refresh action strictly gated away from Bangumi-matched series (`bgm_subject_id > 0`), higher-priority sources, and locked fields.
-- **Four-Tier Cover Policy, NSFW Isolation, Multi-User RBAC & Agent API**: Clear cover priority (`Custom Upload > Item Override > Library Policy [local_first/metadata_first] > Global Default`), strict per-user library/NSFW isolation (`argon2id`, Session Cookie, Basic, Bearer, `X-API-Key`), SHA-256 verified self-updates, sanitized diagnostics & Official Feedback Center ([malpha.cc/feedback](https://malpha.cc/feedback)), and admin `/api/agent/v1` governance + debounced `POST /api/agent/v1/ingest/notify`.
+- **Four-Tier Cover Policy, NSFW Isolation, Multi-User RBAC & Agent API**: Clear cover priority (`Custom Upload > Item Override > Library Policy [local_first/metadata_first] > Global Default`), strict per-user library/NSFW isolation (`argon2id`, Session Cookie, Basic, Bearer, `X-API-Key`), SHA-256 verified self-updates (with automatic fallback to the `dl.malpha.cc` accelerated mirror enforced by compiled-in `Ed25519` `SHA256SUMS.sig` signature & exact tag verification), sanitized diagnostics & Official Feedback Center ([malpha.cc/feedback](https://malpha.cc/feedback)), and admin `/api/agent/v1` governance + debounced `POST /api/agent/v1/ingest/notify`.
 
 ---
 
@@ -138,7 +138,7 @@ docker run -d \
 
 ### Option 2: Standalone Binary (Windows / Linux / macOS)
 
-- **Windows**: Download `_windows_amd64.zip` (e.g., `mangaalpha_v4.9.0_windows_amd64.zip`) from [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest), extract, and run `mangaalpha.exe` (runs in the system tray and opens `http://127.0.0.1:25600/`; pass `--no-tray` for headless/service mode). Fresh installs default to a portable `data` folder next to `mangaalpha.exe` (falling back to `%LOCALAPPDATA%\fake-komga-115\data` if unwritable).
+- **Windows**: Download `_windows_amd64.zip` (e.g., `mangaalpha_v4.9.0_windows_amd64.zip`) from the [Official Accelerated Mirror (`dl.malpha.cc`)](https://dl.malpha.cc/releases/latest/) or [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest) (accompanied by `SHA256SUMS` and offline `Ed25519` signature `SHA256SUMS.sig`), extract, and run `mangaalpha.exe` (runs in the system tray and opens `http://127.0.0.1:25600/`; pass `--no-tray` for headless/service mode). Fresh installs default to a portable `data` folder next to `mangaalpha.exe` (falling back to `%LOCALAPPDATA%\fake-komga-115\data` if unwritable).
 - **Linux / macOS**:
 
 ```bash
@@ -148,9 +148,11 @@ chmod +x mangaalpha
 
 ### Option 3: Official Android APKs
 
-Download signed APKs from [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest):
+Download signed APKs from the official accelerated mirror ([`mangaalpha-arm64.apk`](https://dl.malpha.cc/releases/latest/mangaalpha-arm64.apk) · [`mangaalpha-eink.apk`](https://dl.malpha.cc/releases/latest/mangaalpha-eink.apk)) or [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest):
 - **`mangaalpha-arm64.apk`** — Standard edition (Android 8.0+ ARM64 phones/tablets; remote WebView + embedded local server + built-in native E-Ink Mode).
 - **`mangaalpha-eink.apk`** — Standalone E-Ink edition (Android 6.0+, `arm64-v8a` & `armeabi-v7a`; zero WebView, zero embedded Go, zero `.mabm` weights).
+
+> `dl.malpha.cc` mirrors official server installers, dual signed APKs, and the official KOReader plugin ([`mangaalpha.koplugin.zip`](https://dl.malpha.cc/koplugin/latest/mangaalpha.koplugin.zip)) only (never third-party community offline databases), accompanied by `SHA256SUMS` and `Ed25519`-signed `SHA256SUMS.sig` verifiable offline via `cmd/releasesign verify`.
 
 See [docs/ANDROID.md](docs/ANDROID.md) for full details.
 
