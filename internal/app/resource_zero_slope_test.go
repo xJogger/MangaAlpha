@@ -30,6 +30,7 @@ import (
 
 type fdSnapshot struct {
 	total         int
+	allFDs        []string
 	archiveFDs    []string
 	danglingFDs   []string
 	inotifyFDs    int
@@ -58,6 +59,7 @@ func snapshotProcFDs(t *testing.T, watchRoot string, archivePaths []string) fdSn
 			continue
 		}
 		snap.total++
+		snap.allFDs = append(snap.allFDs, ent.Name()+"->"+link)
 		if strings.Contains(link, "anon_inode:inotify") {
 			snap.inotifyFDs++
 		}
@@ -255,6 +257,10 @@ func TestResourceFDZeroSlopeAcross20Cycles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
 	}
+	// Stop updater.backgroundLoop() immediately so its 15s startup auto-check never dials
+	// external malpha.cc/GitHub mid-probe and introduces an unrelated keep-alive TCP socket FD
+	// when the 22-cycle run straddles t=15s under parallel `go test ./...` load.
+	a.updater.Close()
 	closedApp := false
 	t.Cleanup(func() {
 		if !closedApp {
@@ -437,13 +443,13 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,raw_size,
 	drainIdleMainDBPool()
 	finalSnap := snapshotProcFDs(t, testRoot, archivePaths)
 	netDelta := finalSnap.total - baselineSnap.total
-	t.Logf("FD zero-slope probe (K=%d, N=%d): baseline=%d final=%d netDelta=%d archiveFDs=%d danglingFDs=%d inotifyFDs=%d",
+	t.Logf("FD zero-slope probe (K=%d, N=%d): baseline=%d final=%d netDelta=%d archiveFDs=%d danglingFDs=%d inotifyFDs=%d baselineFDs=%v finalFDs=%v",
 		warmupRounds, probeRounds, baselineSnap.total, finalSnap.total, netDelta,
-		len(finalSnap.archiveFDs), len(finalSnap.danglingFDs), finalSnap.inotifyFDs)
+		len(finalSnap.archiveFDs), len(finalSnap.danglingFDs), finalSnap.inotifyFDs, baselineSnap.allFDs, finalSnap.allFDs)
 
 	if netDelta > 0 {
-		t.Fatalf("FD leak detected across %d cycles: baseline=%d final=%d netDelta=+%d (tempDirFDs=%v)",
-			probeRounds, baselineSnap.total, finalSnap.total, netDelta, finalSnap.tempDirAnyFDs)
+		t.Fatalf("FD leak detected across %d cycles: baseline=%d final=%d netDelta=+%d (baselineFDs=%v finalFDs=%v tempDirFDs=%v)",
+			probeRounds, baselineSnap.total, finalSnap.total, netDelta, baselineSnap.allFDs, finalSnap.allFDs, finalSnap.tempDirAnyFDs)
 	}
 	if len(finalSnap.archiveFDs) != 0 {
 		t.Fatalf("dangling test archive FDs after cycles: %v", finalSnap.archiveFDs)
