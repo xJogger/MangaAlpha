@@ -173,6 +173,7 @@ export const MABM_VERSION = 2;
 export const MABM_ARCH_V2_ID = 2;
 export const MABM_ARCH_V3_ID = 3;
 export const MABM_ARCH_V4_ID = 4;
+export const MABM_ARCH_V5_ID = 5;
 export const MABM_INPUT_SIZE = 256;
 export const MABM_MAX_INPUT_SIZE = 384;
 export const MABM_V2_WEIGHT_COUNT = 106512;
@@ -349,12 +350,136 @@ export function computeArch4MabmParamCounts(
 }
 
 /**
- * Dynamically validates the 64-byte `.mabm` header and exact payload length across all
- * three supported architectures:
+ * Pure dynamic parameter count, scale count, and file size calculator for `arch=5` `.mabm`
+ * models (1:1 parity with `android/app/src/main/jni/bubble_micro_unet_core.cpp#bubbleComputeArch5ParamCounts`).
+ *
+ * Layer schedule (43 layers when `dAttn > 0 && nBot === 4`, 41 when `dAttn > 0 && nBot === 3`):
+ *   Identical to `arch=4` plus parallel `15x1` vertical and `1x15` horizontal StripDW layers
+ *   immediately after `enc1_res` (`c1`) and `enc2_res` (`c2`) 3x3 DWConv (`+30*(c1+c2)` weights,
+ *   `+2*(c1+c2)` biases/scales), supporting even channels (`ch % 2 === 0`) and `quantMode in {1, 2}`.
+ * INVARIANT(§6.15)
+ */
+export function computeArch5MabmParamCounts(
+    c0: number,
+    c1: number,
+    c2: number,
+    c3: number,
+    cb: number,
+    nBot: number,
+    cr: number,
+    outChannels: number,
+    inChannels: number,
+    dAttn: number,
+    numHeads: number,
+    quantMode: number,
+): { weightCount: number; biasCount: number; scaleCount: number; fileBytes: number } | null {
+    const mainChs = [c0, c1, c2, c3, cb];
+    for (const ch of mainChs) {
+        if (!Number.isInteger(ch) || ch < 8 || ch > 768 || (ch & 1) !== 0) return null;
+    }
+    if (!Number.isInteger(nBot) || nBot < 1 || nBot > 4) return null;
+    if (!Number.isInteger(cr) || cr < 8 || cr > 128 || (cr & 1) !== 0) return null;
+    if (!Number.isInteger(outChannels) || outChannels < 1 || outChannels > 3) return null;
+    if (inChannels !== 5) return null;
+    if (dAttn === 0) {
+        if (numHeads !== 0) return null;
+    } else {
+        if (!Number.isInteger(dAttn) || dAttn < 16 || dAttn > 128 || (dAttn & 3) !== 0) return null;
+        if (numHeads !== 1 && numHeads !== 2 && numHeads !== 4 && numHeads !== 8) return null;
+        if (dAttn % numHeads !== 0) return null;
+    }
+    if (quantMode !== 1 && quantMode !== 2) return null;
+
+    let w = 0;
+    let b = 0;
+    const pushLayer = (oc: number, elemsPerOutCh: number) => {
+        w += oc * elemsPerOutCh;
+        b += oc;
+    };
+    const pushDsConv = (ic: number, oc: number) => {
+        pushLayer(ic, 9);
+        pushLayer(oc, ic);
+    };
+    const pushDsRes = (ch: number) => {
+        pushLayer(ch, 9);
+        pushLayer(ch, ch);
+    };
+    const pushDsResWithStrip = (ch: number) => {
+        pushLayer(ch, 9);
+        pushLayer(ch, 15);
+        pushLayer(ch, 15);
+        pushLayer(ch, ch);
+    };
+
+    pushLayer(c0, inChannels * 9);
+    pushDsRes(c0);
+    pushDsConv(c0, c1);
+    pushDsResWithStrip(c1);
+    pushDsConv(c1, c2);
+    pushDsResWithStrip(c2);
+    pushDsConv(c2, c3);
+    pushDsRes(c3);
+    pushDsConv(c3, cb);
+    for (let k = 0; k < nBot; k += 1) {
+        pushDsRes(cb);
+    }
+    if (dAttn > 0) {
+        pushLayer(3 * dAttn, cb);
+        pushLayer(cb, dAttn);
+    }
+    pushDsConv(cb + c3, c3);
+    pushDsConv(c3 + c2, c2);
+    pushDsConv(c2 + c1, c1);
+    pushLayer(cr, c1 + c0 + inChannels);
+    pushDsRes(cr);
+    pushDsRes(cr);
+    pushLayer(outChannels, cr);
+
+    const scaleCount = b;
+    const fileBytes = MABM_HEADER_BYTES + scaleCount * 2 + w + b * 4;
+    if (
+        !Number.isSafeInteger(fileBytes) ||
+        w > 0xffffffff ||
+        b > 0xffffffff ||
+        scaleCount > 0xffffffff ||
+        w * 4 > 0xffffffff ||
+        b * 4 > 0xffffffff
+    ) {
+        return null;
+    }
+    return { weightCount: w, biasCount: b, scaleCount, fileBytes };
+}
+
+let mabmCrc32Table: Uint32Array | null = null;
+
+function computeMabmPayloadCrc32(bytes: Uint8Array): number {
+    if (!mabmCrc32Table) {
+        const tbl = new Uint32Array(256);
+        for (let i = 0; i < 256; i += 1) {
+            let c = i;
+            for (let bit = 0; bit < 8; bit += 1) {
+                c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+            }
+            tbl[i] = c >>> 0;
+        }
+        mabmCrc32Table = tbl;
+    }
+    let crc = 0xffffffff;
+    for (let i = MABM_HEADER_BYTES; i < bytes.byteLength; i += 1) {
+        crc = mabmCrc32Table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Dynamically validates the 64-byte `.mabm` header, exact payload length, and IEEE 802.3 CRC32
+ * across all four supported architectures:
  * - `arch=2`: legacy `256x256`, 4-in/1-out, FP16 (`221,508 B`)
  * - `arch=3`: dynamic `256|320`, 4-in/1..2-out, FP16, 20 zero bytes `[44..63]`
  * - `arch=4`: dynamic `256|320|384`, 5-in/1..3-out, optional TinyMHSA, FP16 or W8A32 INT8, 8 zero bytes `[56..63]`
- * Full CRC32 + finite weight/scale/bias unpacking runs inside `bubble_core.wasm`.
+ * - `arch=5`: dynamic `256|320|384`, 5-in/1..3-out, even channels, StripDW `15x1/1x15`, optional TinyMHSA,
+ *   W8A32 (`quantMode=1`) or W8A8 (`quantMode=2`), 8 zero bytes `[56..63]`
+ * Full finite weight/scale/bias unpacking and `INT8_MIN (-128)` rejection run inside `bubble_core.wasm`.
  */
 export function parseMabmHeader(input: ArrayBuffer | Uint8Array): MabmHeaderInfo | null {
     const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
@@ -377,7 +502,8 @@ export function parseMabmHeader(input: ArrayBuffer | Uint8Array): MabmHeaderInfo
             inputSize !== MABM_INPUT_SIZE ||
             weightCount !== MABM_V2_WEIGHT_COUNT ||
             biasCount !== MABM_V2_BIAS_COUNT ||
-            bytes.byteLength !== MABM_V2_EXPECTED_BYTES
+            bytes.byteLength !== MABM_V2_EXPECTED_BYTES ||
+            computeMabmPayloadCrc32(bytes) !== crc32
         ) {
             return null;
         }
@@ -415,7 +541,12 @@ export function parseMabmHeader(input: ArrayBuffer | Uint8Array): MabmHeaderInfo
         }
         const spec = computeArch3MabmParamCounts(c0, c1, c2, c3, cb, nBot, cr, outChannels);
         if (!spec) return null;
-        if (weightCount !== spec.weightCount || biasCount !== spec.biasCount || bytes.byteLength !== spec.fileBytes) {
+        if (
+            weightCount !== spec.weightCount ||
+            biasCount !== spec.biasCount ||
+            bytes.byteLength !== spec.fileBytes ||
+            computeMabmPayloadCrc32(bytes) !== crc32
+        ) {
             return null;
         }
         return {
@@ -435,7 +566,7 @@ export function parseMabmHeader(input: ArrayBuffer | Uint8Array): MabmHeaderInfo
         };
     }
 
-    if (archId === MABM_ARCH_V4_ID) {
+    if (archId === MABM_ARCH_V4_ID || archId === MABM_ARCH_V5_ID) {
         if ((inputSize !== 256 && inputSize !== 320 && inputSize !== 384) || (inputSize & 15) !== 0) {
             return null;
         }
@@ -455,26 +586,43 @@ export function parseMabmHeader(input: ArrayBuffer | Uint8Array): MabmHeaderInfo
         for (let i = 56; i < MABM_HEADER_BYTES; i += 1) {
             if (bytes[i] !== 0) return null;
         }
-        const spec = computeArch4MabmParamCounts(
-            c0,
-            c1,
-            c2,
-            c3,
-            cb,
-            nBot,
-            cr,
-            outChannels,
-            inChannels,
-            dAttn,
-            numHeads,
-            quantMode,
-        );
+        const spec =
+            archId === MABM_ARCH_V5_ID
+                ? computeArch5MabmParamCounts(
+                      c0,
+                      c1,
+                      c2,
+                      c3,
+                      cb,
+                      nBot,
+                      cr,
+                      outChannels,
+                      inChannels,
+                      dAttn,
+                      numHeads,
+                      quantMode,
+                  )
+                : computeArch4MabmParamCounts(
+                      c0,
+                      c1,
+                      c2,
+                      c3,
+                      cb,
+                      nBot,
+                      cr,
+                      outChannels,
+                      inChannels,
+                      dAttn,
+                      numHeads,
+                      quantMode,
+                  );
         if (!spec) return null;
         if (
             weightCount !== spec.weightCount ||
             biasCount !== spec.biasCount ||
             scaleCount !== spec.scaleCount ||
-            bytes.byteLength !== spec.fileBytes
+            bytes.byteLength !== spec.fileBytes ||
+            computeMabmPayloadCrc32(bytes) !== crc32
         ) {
             return null;
         }

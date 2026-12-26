@@ -10880,5 +10880,842 @@ test('v5-1: BubbleCoreWasm arch=5 W8A8 zero-bloat loader, -128 rejection, >=70% 
   }
 });
 
+test('v5-1b: parseMabmHeader & loadBubbleModelAsset accept arch=5 quantMode=1/2 (incl. even c0=22 & (20,36,80,176,400)) and reject bad weightCount/reserved/CRC32/quantMode', async () => {
+  const {
+    MABM_ARCH_V5_ID,
+    MABM_HEADER_BYTES,
+    computeArch4MabmParamCounts,
+    computeArch5MabmParamCounts,
+    parseMabmHeader,
+  } = await typesPromise;
+  const {
+    getLoadedBubbleModelBytes,
+    getLoadedBubbleModelHeader,
+    loadBubbleModelAsset,
+    resetBubbleModelAssetLoaderForTests,
+  } = await loaderPromise;
+  const { instantiateBubbleCoreWasmFromBytes } = await wasmPromise;
+
+  assert.equal(MABM_ARCH_V5_ID, 5);
+
+  // Exact +30*(c1+c2) weights and +2*(c1+c2) biases/scales delta vs arch=4 on matching %4 channels.
+  const spec4 = computeArch4MabmParamCounts(20, 36, 80, 176, 400, 4, 24, 3, 5, 96, 4, 1);
+  const spec5Unified = computeArch5MabmParamCounts(20, 36, 80, 176, 400, 4, 24, 3, 5, 96, 4, 2);
+  const spec5UnifiedQ1 = computeArch5MabmParamCounts(20, 36, 80, 176, 400, 4, 24, 3, 5, 96, 4, 1);
+  assert.ok(spec4 && spec5Unified && spec5UnifiedQ1);
+  assert.equal(spec5Unified.weightCount, spec4.weightCount + 30 * (36 + 80));
+  assert.equal(spec5Unified.biasCount, spec4.biasCount + 2 * (36 + 80));
+  assert.equal(spec5Unified.scaleCount, spec5Unified.biasCount);
+  assert.deepEqual(spec5Unified, spec5UnifiedQ1);
+
+  // Even non-%4 channel acceptance (e.g. c0=22) & invalid argument rejection.
+  const spec5Even22 = computeArch5MabmParamCounts(22, 40, 92, 208, 480, 4, 24, 3, 5, 96, 4, 2);
+  assert.ok(spec5Even22 && spec5Even22.fileBytes > MABM_HEADER_BYTES);
+  assert.equal(computeArch5MabmParamCounts(21, 36, 80, 176, 400, 4, 24, 3, 5, 96, 4, 2), null, 'arch=5 rejects odd c0');
+  assert.equal(computeArch5MabmParamCounts(20, 36, 80, 176, 400, 4, 23, 3, 5, 96, 4, 2), null, 'arch=5 rejects odd cr');
+  assert.equal(computeArch5MabmParamCounts(20, 36, 80, 176, 400, 4, 24, 3, 5, 96, 4, 0), null, 'arch=5 rejects quantMode=0');
+  assert.equal(computeArch5MabmParamCounts(20, 36, 80, 176, 400, 4, 24, 3, 5, 96, 4, 3), null, 'arch=5 rejects quantMode=3');
+  assert.equal(computeArch5MabmParamCounts(20, 36, 80, 176, 400, 4, 24, 3, 4, 96, 4, 2), null, 'arch=5 requires inChannels=5');
+  assert.equal(computeArch5MabmParamCounts(20, 36, 80, 176, 400, 4, 24, 4, 5, 96, 4, 2), null, 'arch=5 rejects outChannels=4');
+  assert.equal(computeArch5MabmParamCounts(20, 36, 80, 176, 400, 5, 24, 3, 5, 96, 4, 2), null, 'arch=5 rejects nBot=5');
+
+  const wasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
+
+  const buildArch5Buf = ({
+    inputSize = 384,
+    c0 = 20,
+    c1 = 36,
+    c2 = 80,
+    c3 = 176,
+    cb = 400,
+    nBot = 4,
+    cr = 24,
+    outChannels = 3,
+    inChannels = 5,
+    dAttn = 96,
+    numHeads = 4,
+    quantMode = 2,
+    weightCountDelta = 0,
+    reservedByte = 0,
+    badCrc = false,
+    overrideQuantModeHeader = null,
+  } = {}) => {
+    const spec = computeArch5MabmParamCounts(
+      c0,
+      c1,
+      c2,
+      c3,
+      cb,
+      nBot,
+      cr,
+      outChannels,
+      inChannels,
+      dAttn,
+      numHeads,
+      quantMode,
+    );
+    assert.ok(spec);
+    const buf = new Uint8Array(spec.fileBytes);
+    buf.set([0x4d, 0x41, 0x42, 0x4d], 0);
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(4, 2, true);
+    dv.setUint32(8, MABM_ARCH_V5_ID, true);
+    dv.setUint32(12, inputSize, true);
+    dv.setUint32(16, (spec.weightCount + weightCountDelta) >>> 0, true);
+    dv.setUint32(20, spec.biasCount, true);
+    dv.setUint16(28, c0, true);
+    dv.setUint16(30, c1, true);
+    dv.setUint16(32, c2, true);
+    dv.setUint16(34, c3, true);
+    dv.setUint16(36, cb, true);
+    dv.setUint16(38, nBot, true);
+    dv.setUint16(40, cr, true);
+    dv.setUint16(42, outChannels, true);
+    dv.setUint16(44, inChannels, true);
+    dv.setUint16(46, dAttn, true);
+    dv.setUint16(48, numHeads, true);
+    dv.setUint16(50, overrideQuantModeHeader ?? quantMode, true);
+    dv.setUint32(52, spec.scaleCount, true);
+    if (reservedByte) buf[63] = reservedByte;
+
+    for (let i = 0; i < spec.scaleCount; i += 1) {
+      dv.setUint16(MABM_HEADER_BYTES + i * 2, 0x2400, true);
+    }
+    const crc = wasm.crc32(buf.subarray(MABM_HEADER_BYTES)) >>> 0;
+    dv.setUint32(24, badCrc ? (crc ^ 0x1) >>> 0 : crc, true);
+    return { buf, spec };
+  };
+
+  // Direct parseMabmHeader checks for both (20,36,80,176,400) and c0=22 (22,40,92,208,480) + quantMode=1.
+  const unifiedQ2 = buildArch5Buf({ quantMode: 2 });
+  const hdrUnified = parseMabmHeader(unifiedQ2.buf);
+  assert.ok(hdrUnified, 'parseMabmHeader must accept valid arch=5 quantMode=2 (20,36,80,176,400)');
+  assert.equal(hdrUnified.archId, 5);
+  assert.equal(hdrUnified.inputSize, 384);
+  assert.equal(hdrUnified.inChannels, 5);
+  assert.equal(hdrUnified.outChannels, 3);
+  assert.equal(hdrUnified.quantMode, 2);
+  assert.equal(hdrUnified.weightCount, unifiedQ2.spec.weightCount);
+  assert.equal(hdrUnified.biasCount, unifiedQ2.spec.biasCount);
+  assert.equal(hdrUnified.scaleCount, unifiedQ2.spec.scaleCount);
+  assert.equal(hdrUnified.expectedBytes, unifiedQ2.spec.fileBytes);
+
+  const even22Q2 = buildArch5Buf({ c0: 22, c1: 40, c2: 92, c3: 208, cb: 480, quantMode: 2 });
+  const hdrEven22 = parseMabmHeader(even22Q2.buf);
+  assert.ok(hdrEven22, 'parseMabmHeader must accept valid arch=5 quantMode=2 with even c0=22');
+  assert.equal(hdrEven22.archId, 5);
+  assert.equal(hdrEven22.quantMode, 2);
+  assert.equal(hdrEven22.expectedBytes, even22Q2.spec.fileBytes);
+
+  const unifiedQ1 = buildArch5Buf({ inputSize: 320, quantMode: 1 });
+  const hdrQ1 = parseMabmHeader(unifiedQ1.buf);
+  assert.ok(hdrQ1 && hdrQ1.archId === 5 && hdrQ1.inputSize === 320 && hdrQ1.quantMode === 1);
+
+  const badCases = [
+    ['wrong weightCount', buildArch5Buf({ weightCountDelta: -1 }).buf],
+    ['non-zero reserved byte [63]', buildArch5Buf({ reservedByte: 1 }).buf],
+    ['bad CRC32', buildArch5Buf({ badCrc: true }).buf],
+    ['invalid quantMode=0', buildArch5Buf({ overrideQuantModeHeader: 0 }).buf],
+    ['invalid quantMode=3', buildArch5Buf({ overrideQuantModeHeader: 3 }).buf],
+  ];
+  for (const [label, badBuf] of badCases) {
+    assert.equal(parseMabmHeader(badBuf), null, `parseMabmHeader must reject arch=5 ${label}`);
+  }
+
+  // End-to-end loadBubbleModelAsset singleton loader tests with mocked fetch/window/hardware.
+  const originalWindow = globalThis.window;
+  const originalFetch = globalThis.fetch;
+  const restoreHardware = installMockHardwareGlobals();
+  try {
+    globalThis.window = {
+      location: { origin: 'https://reader.example', pathname: '/reader/series/0TSIDSERIES01/book/0TSIDBOOK0001' },
+    };
+
+    for (const [label, sample] of [
+      ['arch=5 quantMode=2 (20,36,80,176,400)', unifiedQ2],
+      ['arch=5 quantMode=2 (22,40,92,208,480)', even22Q2],
+      ['arch=5 quantMode=1 (S=320)', unifiedQ1],
+    ]) {
+      resetBubbleModelAssetLoaderForTests();
+      globalThis.fetch = async () => ({
+        ok: true,
+        arrayBuffer: async () => sample.buf.slice().buffer,
+      });
+      const loaded = await loadBubbleModelAsset();
+      assert.ok(loaded instanceof Uint8Array, `loadBubbleModelAsset must succeed for ${label}`);
+      assert.equal(loaded.byteLength, sample.buf.byteLength);
+      assert.equal(getLoadedBubbleModelBytes(), loaded);
+      const loadedHdr = getLoadedBubbleModelHeader();
+      assert.ok(loadedHdr && loadedHdr.archId === 5);
+      assert.equal(loadedHdr.quantMode, new DataView(sample.buf.buffer).getUint16(50, true));
+    }
+
+    for (const [label, badBuf] of badCases) {
+      resetBubbleModelAssetLoaderForTests();
+      globalThis.fetch = async () => ({
+        ok: true,
+        arrayBuffer: async () => badBuf.slice().buffer,
+      });
+      assert.equal(await loadBubbleModelAsset(), null, `loadBubbleModelAsset must return null for arch=5 ${label}`);
+      assert.equal(getLoadedBubbleModelBytes(), null);
+      assert.equal(getLoadedBubbleModelHeader(), null);
+    }
+  } finally {
+    resetBubbleModelAssetLoaderForTests();
+    globalThis.window = originalWindow;
+    globalThis.fetch = originalFetch;
+    restoreHardware();
+  }
+});
+
+test('v5-1c: pure JS reference forward matches bubble_core.wasm ma_unet_forward_v4 on non-zero arch=5 W8A8 (quantMode=2) with StripDW 15x1/1x15 & MHSA (maxAbsDiff <= 2e-5)', async () => {
+  const { MABM_ARCH_V5_ID, MABM_HEADER_BYTES, computeArch5MabmParamCounts, parseMabmHeader } = await typesPromise;
+  const { instantiateBubbleCoreWasmFromBytes } = await wasmPromise;
+
+  const wasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
+  const heapBase = wasm.heapUsedBytes();
+
+  // Small deterministic non-%4 even-channel config exercising every arch=5 W8A8 path:
+  // - even non-%4 channels (c0=10, c1=10, cb=14, cr=10) + non-%8 chunk padding + odd refine_proj inC=25
+  // - enc1_res & enc2_res 15x1 + 1x15 StripDW
+  // - bot[0..1] dilations d=1, d=2 + TinyMHSA (dAttn=16, numHeads=4) + refine_res2 d=2 + 3 output heads
+  const cfg = {
+    S: 256,
+    c0: 10,
+    c1: 10,
+    c2: 12,
+    c3: 12,
+    cb: 14,
+    nBot: 2,
+    cr: 10,
+    inCh: 5,
+    outCh: 3,
+    dAttn: 16,
+    numHeads: 4,
+    quantMode: 2,
+  };
+  const spec = computeArch5MabmParamCounts(
+    cfg.c0,
+    cfg.c1,
+    cfg.c2,
+    cfg.c3,
+    cfg.cb,
+    cfg.nBot,
+    cfg.cr,
+    cfg.outCh,
+    cfg.inCh,
+    cfg.dAttn,
+    cfg.numHeads,
+    cfg.quantMode,
+  );
+  assert.ok(spec);
+
+  const f32ToF16 = (val) => {
+    const f = new Float32Array([val]);
+    const u = new Uint32Array(f.buffer)[0];
+    const sign = (u >>> 16) & 0x8000;
+    const exp = ((u >>> 23) & 0xff) - 127 + 15;
+    const mant = (u & 0x7fffff) >>> 13;
+    if (exp <= 0) return sign;
+    if (exp >= 31) return sign | 0x7c00;
+    return sign | (exp << 10) | mant;
+  };
+  const f16TmpU32 = new Uint32Array(1);
+  const f16TmpF32 = new Float32Array(f16TmpU32.buffer);
+  const f16ToF32 = (bits) => {
+    const sign = (bits >>> 15) & 1;
+    const exp = (bits >>> 10) & 0x1f;
+    let mant = bits & 0x3ff;
+    let outBits = 0;
+    if (exp === 0) {
+      if (mant === 0) {
+        outBits = (sign << 31) >>> 0;
+      } else {
+        let e = 113;
+        while ((mant & 0x400) === 0) {
+          mant <<= 1;
+          e -= 1;
+        }
+        mant &= 0x3ff;
+        outBits = ((sign << 31) | (e << 23) | (mant << 13)) >>> 0;
+      }
+    } else if (exp === 31) {
+      outBits = ((sign << 31) | 0x7f800000 | (mant << 13)) >>> 0;
+    } else {
+      outBits = ((sign << 31) | ((exp + 112) << 23) | (mant << 13)) >>> 0;
+    }
+    f16TmpU32[0] = outBits;
+    return f16TmpF32[0];
+  };
+
+  // Build deterministic non-zero arch=5 W8A8 .mabm payload (strictly int8 in [-127, 127]).
+  const buf = new Uint8Array(spec.fileBytes);
+  const dv = new DataView(buf.buffer);
+  buf.set([0x4d, 0x41, 0x42, 0x4d], 0);
+  dv.setUint32(4, 2, true);
+  dv.setUint32(8, MABM_ARCH_V5_ID, true);
+  dv.setUint32(12, cfg.S, true);
+  dv.setUint32(16, spec.weightCount, true);
+  dv.setUint32(20, spec.biasCount, true);
+  dv.setUint16(28, cfg.c0, true);
+  dv.setUint16(30, cfg.c1, true);
+  dv.setUint16(32, cfg.c2, true);
+  dv.setUint16(34, cfg.c3, true);
+  dv.setUint16(36, cfg.cb, true);
+  dv.setUint16(38, cfg.nBot, true);
+  dv.setUint16(40, cfg.cr, true);
+  dv.setUint16(42, cfg.outCh, true);
+  dv.setUint16(44, cfg.inCh, true);
+  dv.setUint16(46, cfg.dAttn, true);
+  dv.setUint16(48, cfg.numHeads, true);
+  dv.setUint16(50, cfg.quantMode, true);
+  dv.setUint32(52, spec.scaleCount, true);
+
+  let rng = 0x2026a517;
+  const nextU32 = () => {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    return rng;
+  };
+  let off = MABM_HEADER_BYTES;
+  for (let i = 0; i < spec.scaleCount; i += 1) {
+    const sc = 0.0012 + (((nextU32() >>> 16) & 0xffff) / 65535.0) * 0.0028;
+    dv.setUint16(off, f32ToF16(sc), true);
+    off += 2;
+  }
+  for (let i = 0; i < spec.weightCount; i += 1) {
+    const q = ((nextU32() >>> 24) % 255) - 127; // [-127, 127], never -128
+    buf[off + i] = q & 0xff;
+  }
+  off += spec.weightCount;
+  for (let i = 0; i < spec.biasCount; i += 1) {
+    const bv = (((nextU32() >>> 16) & 0xffff) / 65535.0 - 0.5) * 0.24;
+    dv.setFloat32(off, bv, true);
+    off += 4;
+  }
+  const crc = wasm.crc32(buf.subarray(MABM_HEADER_BYTES)) >>> 0;
+  dv.setUint32(24, crc, true);
+  assert.ok(parseMabmHeader(buf), 'small arch=5 W8A8 test .mabm must pass parseMabmHeader');
+
+  // Build non-trivial 5-channel 256x256 spatial input tensor with smooth & high-frequency features.
+  const S = cfg.S;
+  const P0 = S * S;
+  const input = new Float32Array(cfg.inCh * P0);
+  for (let c = 0; c < cfg.inCh; c += 1) {
+    const base = c * P0;
+    for (let y = 0; y < S; y += 1) {
+      const row = base + y * S;
+      for (let x = 0; x < S; x += 1) {
+        const v =
+          0.5 +
+          0.35 * Math.sin((x + c * 19) * 0.07) * Math.cos((y + c * 11) * 0.05) +
+          0.15 * ((((x * 13 + y * 7 + c * 29) & 31) - 15.5) / 15.5);
+        input[row + x] = Math.fround(v);
+      }
+    }
+  }
+
+  // Run bubble_core.wasm forwardV4 (exercising __wasm_simd128__ W8A8 + StripDW + MHSA kernels).
+  const loaded = wasm.loadModel(buf);
+  assert.deepEqual(loaded, { loaded: true, inputSize: S, inChannels: 5, outChannels: 3, archId: 5 });
+  const wasmOut = wasm.forwardV4(input);
+  const wasmSticker = new Float32Array(wasmOut.sticker);
+  const wasmOwnRim = new Float32Array(wasmOut.ownRim);
+  const wasmNeckWall = new Float32Array(wasmOut.neckWall);
+  wasm.freeArena();
+  wasm.freeModel();
+  assert.equal(wasm.heapUsedBytes(), heapBase, 'WASM heap must leak 0 bytes after arch=5 W8A8 forwardV4');
+
+  // Independent pure-JS reference implementation of arch=5 quantMode=2 (W8A8 + StripDW + TinyMHSA).
+  // Match WASM's deterministic 2-step Cody-Waite f32 expf (<= 1 ULP vs libm expf) so no single pixel
+  // straddles a k+0.5 W8A8 symmetric quantization cliff purely due to 1-ULP expf differences.
+  const cwTmpU32 = new Uint32Array(1);
+  const cwTmpF32 = new Float32Array(cwTmpU32.buffer);
+  const expfCw6F32 = (x) => {
+    const kInvLn2 = Math.fround(1.4426950408889634);
+    const kLn2Hi = Math.fround(0.693145751953125);
+    const kLn2Lo = Math.fround(1.4286068203094172e-6);
+    const kf = Math.fround(Math.floor(Math.fround(Math.fround(x * kInvLn2) + 0.5)));
+    const r = Math.fround(Math.fround(x - Math.fround(kf * kLn2Hi)) - Math.fround(kf * kLn2Lo));
+    const r2 = Math.fround(r * r);
+    const p01 = Math.fround(1.0 + r);
+    const p23 = Math.fround(0.5 + Math.fround(Math.fround(0.16666472) * r));
+    const p45 = Math.fround(Math.fround(0.0416666418) + Math.fround(Math.fround(0.0083755255) * r));
+    const p456 = Math.fround(p45 + Math.fround(Math.fround(0.0013888949) * r2));
+    const p = Math.fround(p01 + Math.fround(r2 * Math.fround(p23 + Math.fround(r2 * p456))));
+    cwTmpU32[0] = ((Math.trunc(kf) + 127) << 23) >>> 0;
+    return Math.fround(p * cwTmpF32[0]);
+  };
+  const siluF32 = (x) => {
+    if (x <= -80.0) return 0.0;
+    if (x >= 80.0) return 80.0;
+    return Math.fround(x / Math.fround(1.0 + expfCw6F32(Math.fround(-x))));
+  };
+  const sigmoidF32 = (x) => {
+    if (x <= -80.0) return 0.0;
+    if (x >= 80.0) return 1.0;
+    return Math.fround(1.0 / Math.fround(1.0 + expfCw6F32(Math.fround(-x))));
+  };
+
+  let sCursor = 0;
+  let wCursor = 0;
+  let bCursor = 0;
+  const sByteBase = MABM_HEADER_BYTES;
+  const wByteBase = sByteBase + spec.scaleCount * 2;
+  const bByteBase = wByteBase + spec.weightCount;
+
+  const readFp32Layer = (outCh, elems) => {
+    const weights = new Float32Array(outCh * elems);
+    const biases = new Float32Array(outCh);
+    for (let oc = 0; oc < outCh; oc += 1) {
+      const sc = f16ToF32(dv.getUint16(sByteBase + sCursor * 2, true));
+      sCursor += 1;
+      for (let e = 0; e < elems; e += 1) {
+        const raw = buf[wByteBase + wCursor];
+        wCursor += 1;
+        const q = raw >= 128 ? raw - 256 : raw;
+        assert.notEqual(q, -128);
+        weights[oc * elems + e] = Math.fround(q * sc);
+      }
+      biases[oc] = dv.getFloat32(bByteBase + bCursor * 4, true);
+      bCursor += 1;
+    }
+    return { weights, biases };
+  };
+
+  const readW8A8Layer = (outCh, inCh) => {
+    const wQ8 = new Int8Array(outCh * inCh);
+    const scales = new Float32Array(outCh);
+    const biases = new Float32Array(outCh);
+    for (let oc = 0; oc < outCh; oc += 1) {
+      scales[oc] = f16ToF32(dv.getUint16(sByteBase + sCursor * 2, true));
+      sCursor += 1;
+      for (let ic = 0; ic < inCh; ic += 1) {
+        const raw = buf[wByteBase + wCursor];
+        wCursor += 1;
+        const q = raw >= 128 ? raw - 256 : raw;
+        assert.notEqual(q, -128);
+        wQ8[oc * inCh + ic] = q;
+      }
+      biases[oc] = dv.getFloat32(bByteBase + bCursor * 4, true);
+      bCursor += 1;
+    }
+    return { wQ8, scales, biases };
+  };
+
+  const refConv3x3Silu = (src, inCh, outCh, H, W, layer) => {
+    const plane = H * W;
+    const out = new Float32Array(outCh * plane);
+    for (let oc = 0; oc < outCh; oc += 1) {
+      const dstOff = oc * plane;
+      const bias = layer.biases[oc];
+      for (let i = 0; i < plane; i += 1) out[dstOff + i] = bias;
+      for (let ic = 0; ic < inCh; ic += 1) {
+        const srcOff = ic * plane;
+        const kOff = (oc * inCh + ic) * 9;
+        const k00 = layer.weights[kOff + 0], k01 = layer.weights[kOff + 1], k02 = layer.weights[kOff + 2];
+        const k10 = layer.weights[kOff + 3], k11 = layer.weights[kOff + 4], k12 = layer.weights[kOff + 5];
+        const k20 = layer.weights[kOff + 6], k21 = layer.weights[kOff + 7], k22 = layer.weights[kOff + 8];
+        for (let y = 0; y < H; y += 1) {
+          const r0 = y > 0 ? srcOff + (y - 1) * W : -1;
+          const r1 = srcOff + y * W;
+          const r2 = y + 1 < H ? srcOff + (y + 1) * W : -1;
+          const dRow = dstOff + y * W;
+          for (let x = 0; x < W; x += 1) {
+            let acc = out[dRow + x];
+            if (r0 >= 0) {
+              if (x > 0) acc = Math.fround(acc + Math.fround(src[r0 + x - 1] * k00));
+              acc = Math.fround(acc + Math.fround(src[r0 + x] * k01));
+              if (x + 1 < W) acc = Math.fround(acc + Math.fround(src[r0 + x + 1] * k02));
+            }
+            if (x > 0) acc = Math.fround(acc + Math.fround(src[r1 + x - 1] * k10));
+            acc = Math.fround(acc + Math.fround(src[r1 + x] * k11));
+            if (x + 1 < W) acc = Math.fround(acc + Math.fround(src[r1 + x + 1] * k12));
+            if (r2 >= 0) {
+              if (x > 0) acc = Math.fround(acc + Math.fround(src[r2 + x - 1] * k20));
+              acc = Math.fround(acc + Math.fround(src[r2 + x] * k21));
+              if (x + 1 < W) acc = Math.fround(acc + Math.fround(src[r2 + x + 1] * k22));
+            }
+            out[dRow + x] = acc;
+          }
+        }
+      }
+      for (let i = 0; i < plane; i += 1) out[dstOff + i] = siluF32(out[dstOff + i]);
+    }
+    return out;
+  };
+
+  const refDwConv3x3 = (src, ch, inH, inW, stride, dilation, layer, applySilu) => {
+    const outH = stride === 2 ? inH >> 1 : inH;
+    const outW = stride === 2 ? inW >> 1 : inW;
+    const inPlane = inH * inW;
+    const outPlane = outH * outW;
+    const out = new Float32Array(ch * outPlane);
+    for (let c = 0; c < ch; c += 1) {
+      const sBase = c * inPlane;
+      const dBase = c * outPlane;
+      const kOff = c * 9;
+      const bias = layer.biases[c];
+      const k00 = layer.weights[kOff + 0], k01 = layer.weights[kOff + 1], k02 = layer.weights[kOff + 2];
+      const k10 = layer.weights[kOff + 3], k11 = layer.weights[kOff + 4], k12 = layer.weights[kOff + 5];
+      const k20 = layer.weights[kOff + 6], k21 = layer.weights[kOff + 7], k22 = layer.weights[kOff + 8];
+      for (let oy = 0; oy < outH; oy += 1) {
+        const iy = oy * stride;
+        const iy0 = iy - dilation;
+        const iy2 = iy + dilation;
+        const r0 = iy0 >= 0 && iy0 < inH ? sBase + iy0 * inW : -1;
+        const r1 = sBase + iy * inW;
+        const r2 = iy2 >= 0 && iy2 < inH ? sBase + iy2 * inW : -1;
+        const dRow = dBase + oy * outW;
+        for (let ox = 0; ox < outW; ox += 1) {
+          const ix = ox * stride;
+          const ix0 = ix - dilation;
+          const ix2 = ix + dilation;
+          let acc = bias;
+          if (r0 >= 0) {
+            if (ix0 >= 0) acc = Math.fround(acc + Math.fround(src[r0 + ix0] * k00));
+            acc = Math.fround(acc + Math.fround(src[r0 + ix] * k01));
+            if (ix2 < inW) acc = Math.fround(acc + Math.fround(src[r0 + ix2] * k02));
+          }
+          if (ix0 >= 0) acc = Math.fround(acc + Math.fround(src[r1 + ix0] * k10));
+          acc = Math.fround(acc + Math.fround(src[r1 + ix] * k11));
+          if (ix2 < inW) acc = Math.fround(acc + Math.fround(src[r1 + ix2] * k12));
+          if (r2 >= 0) {
+            if (ix0 >= 0) acc = Math.fround(acc + Math.fround(src[r2 + ix0] * k20));
+            acc = Math.fround(acc + Math.fround(src[r2 + ix] * k21));
+            if (ix2 < inW) acc = Math.fround(acc + Math.fround(src[r2 + ix2] * k22));
+          }
+          out[dRow + ox] = applySilu ? siluF32(acc) : acc;
+        }
+      }
+    }
+    return out;
+  };
+
+  const refAddStripDwAndSilu = (src, ch, H, W, stripV, stripH, dst) => {
+    const plane = H * W;
+    for (let c = 0; c < ch; c += 1) {
+      const sBase = c * plane;
+      const dBase = c * plane;
+      const svOff = c * 15;
+      const shOff = c * 15;
+      const svB = stripV.biases[c];
+      const shB = stripH.biases[c];
+      for (let y = 0; y < H; y += 1) {
+        const dRow = dBase + y * W;
+        for (let x = 0; x < W; x += 1) {
+          let accV = svB;
+          for (let ky = -7; ky <= 7; ky += 1) {
+            const ry = y + ky;
+            if (ry >= 0 && ry < H) {
+              accV = Math.fround(accV + Math.fround(src[sBase + ry * W + x] * stripV.weights[svOff + ky + 7]));
+            }
+          }
+          let cur = Math.fround(dst[dRow + x] + accV);
+          let accH = shB;
+          const sRow = sBase + y * W;
+          for (let kx = -7; kx <= 7; kx += 1) {
+            const rx = x + kx;
+            if (rx >= 0 && rx < W) {
+              accH = Math.fround(accH + Math.fround(src[sRow + rx] * stripH.weights[shOff + kx + 7]));
+            }
+          }
+          cur = Math.fround(cur + accH);
+          dst[dRow + x] = siluF32(cur);
+        }
+      }
+    }
+  };
+
+  const refPw1x1W8A8 = (src, inCh, outCh, plane, layer, residualX, mode) => {
+    const out = new Float32Array(outCh * plane);
+    const qBuf = new Int8Array(inCh);
+    for (let p = 0; p < plane; p += 1) {
+      let maxAbs = 0.0;
+      for (let ic = 0; ic < inCh; ic += 1) {
+        const a = Math.abs(src[ic * plane + p]);
+        if (a > maxAbs) maxAbs = a;
+      }
+      let xScale = 0.0;
+      if (maxAbs > 0.0) {
+        const invS = Math.fround(127.0 / maxAbs);
+        xScale = Math.fround(maxAbs / 127.0);
+        for (let ic = 0; ic < inCh; ic += 1) {
+          const scaled = Math.fround(src[ic * plane + p] * invS);
+          let q = Math.trunc(scaled >= 0.0 ? Math.fround(scaled + 0.5) : Math.fround(scaled - 0.5));
+          if (q > 127) q = 127;
+          if (q < -127) q = -127;
+          qBuf[ic] = q;
+        }
+      } else {
+        qBuf.fill(0);
+      }
+      for (let oc = 0; oc < outCh; oc += 1) {
+        let dot = 0;
+        const wRow = oc * inCh;
+        for (let ic = 0; ic < inCh; ic += 1) {
+          dot += qBuf[ic] * layer.wQ8[wRow + ic];
+        }
+        const prodScale = Math.fround(xScale * layer.scales[oc]);
+        const h = Math.fround(layer.biases[oc] + Math.fround(Math.fround(dot) * prodScale));
+        out[oc * plane + p] =
+          mode === 1 ? siluF32(Math.fround(residualX[oc * plane + p] + h)) : siluF32(h);
+      }
+    }
+    return out;
+  };
+
+  const refPw1x1Fp32 = (src, inCh, outCh, plane, layer, residualX, mode) => {
+    const out = new Float32Array(outCh * plane);
+    for (let oc = 0; oc < outCh; oc += 1) {
+      const wRow = oc * inCh;
+      const bias = layer.biases[oc];
+      const dOff = oc * plane;
+      for (let p = 0; p < plane; p += 1) {
+        let acc = bias;
+        for (let ic = 0; ic < inCh; ic += 1) {
+          acc = Math.fround(acc + Math.fround(src[ic * plane + p] * layer.weights[wRow + ic]));
+        }
+        if (mode === 2) {
+          out[dOff + p] = sigmoidF32(acc);
+        } else if (mode === 4) {
+          out[dOff + p] = Math.fround(residualX[dOff + p] + acc);
+        } else {
+          out[dOff + p] = acc;
+        }
+      }
+    }
+    return out;
+  };
+
+  const refUp2x = (src, ch, inH, inW) => {
+    const outH = inH * 2;
+    const outW = inW * 2;
+    const inPlane = inH * inW;
+    const outPlane = outH * outW;
+    const out = new Float32Array(ch * outPlane);
+    const x0Tab = new Int32Array(outW);
+    const x1Tab = new Int32Array(outW);
+    const wxTab = new Float32Array(outW);
+    for (let ox = 0; ox < outW; ox += 1) {
+      const sx = Math.max(0, Math.min(inW - 1, Math.fround(Math.fround((ox + 0.5) * 0.5) - 0.5)));
+      const x0 = Math.floor(sx);
+      x0Tab[ox] = x0;
+      x1Tab[ox] = Math.min(x0 + 1, inW - 1);
+      wxTab[ox] = Math.fround(sx - x0);
+    }
+    for (let c = 0; c < ch; c += 1) {
+      const sBase = c * inPlane;
+      const dBase = c * outPlane;
+      for (let oy = 0; oy < outH; oy += 1) {
+        const sy = Math.max(0, Math.min(inH - 1, Math.fround(Math.fround((oy + 0.5) * 0.5) - 0.5)));
+        const y0 = Math.floor(sy);
+        const y1 = Math.min(y0 + 1, inH - 1);
+        const wy = Math.fround(sy - y0);
+        const invWy = Math.fround(1.0 - wy);
+        const r0 = sBase + y0 * inW;
+        const r1 = sBase + y1 * inW;
+        const dRow = dBase + oy * outW;
+        for (let ox = 0; ox < outW; ox += 1) {
+          const x0 = x0Tab[ox];
+          const x1 = x1Tab[ox];
+          const wx = wxTab[ox];
+          const invWx = Math.fround(1.0 - wx);
+          const top = Math.fround(Math.fround(src[r0 + x0] * invWx) + Math.fround(src[r0 + x1] * wx));
+          const bot = Math.fround(Math.fround(src[r1 + x0] * invWx) + Math.fround(src[r1 + x1] * wx));
+          out[dRow + ox] = Math.fround(Math.fround(top * invWy) + Math.fround(bot * wy));
+        }
+      }
+    }
+    return out;
+  };
+
+  const refConcat = (...tensors) => {
+    let total = 0;
+    for (const t of tensors) total += t.length;
+    const out = new Float32Array(total);
+    let pos = 0;
+    for (const t of tensors) {
+      out.set(t, pos);
+      pos += t.length;
+    }
+    return out;
+  };
+
+  const refDsConvW8A8 = (src, inCh, outCh, H, W, stride) => {
+    const dwLayer = readFp32Layer(inCh, 9);
+    const pwLayer = readW8A8Layer(outCh, inCh);
+    const dwOut = refDwConv3x3(src, inCh, H, W, stride, 1, dwLayer, true);
+    const outH = stride === 2 ? H >> 1 : H;
+    const outW = stride === 2 ? W >> 1 : W;
+    return refPw1x1W8A8(dwOut, inCh, outCh, outH * outW, pwLayer, null, 0);
+  };
+
+  const refDsResW8A8 = (src, ch, H, W, dilation) => {
+    const dwLayer = readFp32Layer(ch, 9);
+    const pwLayer = readW8A8Layer(ch, ch);
+    const dwOut = refDwConv3x3(src, ch, H, W, 1, dilation, dwLayer, true);
+    return refPw1x1W8A8(dwOut, ch, ch, H * W, pwLayer, src, 1);
+  };
+
+  const refDsResStripW8A8 = (src, ch, H, W) => {
+    const dwLayer = readFp32Layer(ch, 9);
+    const stripVLayer = readFp32Layer(ch, 15);
+    const stripHLayer = readFp32Layer(ch, 15);
+    const pwLayer = readW8A8Layer(ch, ch);
+    const dwBuf = refDwConv3x3(src, ch, H, W, 1, 1, dwLayer, false);
+    refAddStripDwAndSilu(src, ch, H, W, stripVLayer, stripHLayer, dwBuf);
+    return refPw1x1W8A8(dwBuf, ch, ch, H * W, pwLayer, src, 1);
+  };
+
+  const refTinyMhsa = (x, cb, H, W, dAttn, numHeads) => {
+    const N = H * W;
+    const qkvLayer = readFp32Layer(3 * dAttn, cb);
+    const projLayer = readFp32Layer(cb, dAttn);
+    const qkv = refPw1x1Fp32(x, cb, 3 * dAttn, N, qkvLayer, null, 3);
+    const Q = qkv.subarray(0, dAttn * N);
+    const K = qkv.subarray(dAttn * N, 2 * dAttn * N);
+    const V = qkv.subarray(2 * dAttn * N, 3 * dAttn * N);
+
+    const qDim = dAttn >> 2;
+    const scaleY = Math.fround(24.0 / H);
+    const scaleX = Math.fround(24.0 / W);
+    for (let k = 0; k < qDim; k += 1) {
+      const invFreq = Math.fround(Math.exp(Math.fround(Math.fround(-9.21034037 * k) / qDim)));
+      for (let y = 0; y < H; y += 1) {
+        const ay = Math.fround(Math.fround(y * scaleY) * invFreq);
+        const sy = Math.fround(Math.sin(ay));
+        const cy = Math.fround(Math.cos(ay));
+        const rowOff = y * W;
+        for (let xPos = 0; xPos < W; xPos += 1) {
+          const ax = Math.fround(Math.fround(xPos * scaleX) * invFreq);
+          const sx = Math.fround(Math.sin(ax));
+          const cx = Math.fround(Math.cos(ax));
+          const idx = rowOff + xPos;
+          const o0 = (0 * qDim + k) * N + idx;
+          const o1 = (1 * qDim + k) * N + idx;
+          const o2 = (2 * qDim + k) * N + idx;
+          const o3 = (3 * qDim + k) * N + idx;
+          Q[o0] = Math.fround(Q[o0] + sy);
+          K[o0] = Math.fround(K[o0] + sy);
+          Q[o1] = Math.fround(Q[o1] + cy);
+          K[o1] = Math.fround(K[o1] + cy);
+          Q[o2] = Math.fround(Q[o2] + sx);
+          K[o2] = Math.fround(K[o2] + sx);
+          Q[o3] = Math.fround(Q[o3] + cx);
+          K[o3] = Math.fround(K[o3] + cx);
+        }
+      }
+    }
+
+    const hd = dAttn / numHeads;
+    const attnScale = Math.fround(1.0 / Math.fround(Math.sqrt(hd)));
+    const mhsaOut = new Float32Array(dAttn * N);
+    const scores = new Float32Array(N);
+    for (let h = 0; h < numHeads; h += 1) {
+      const hOff = h * hd * N;
+      for (let qi = 0; qi < N; qi += 1) {
+        scores.fill(0);
+        for (let d = 0; d < hd; d += 1) {
+          const qv = Q[hOff + d * N + qi];
+          const kBase = hOff + d * N;
+          for (let j = 0; j < N; j += 1) {
+            scores[j] = Math.fround(scores[j] + Math.fround(K[kBase + j] * qv));
+          }
+        }
+        let maxS = -Infinity;
+        for (let j = 0; j < N; j += 1) {
+          scores[j] = Math.fround(scores[j] * attnScale);
+          if (scores[j] > maxS) maxS = scores[j];
+        }
+        let sumExp = 0.0;
+        for (let j = 0; j < N; j += 1) {
+          const diff = Math.fround(scores[j] - maxS);
+          const e = diff <= -104.0 ? 0.0 : Math.fround(Math.exp(diff));
+          scores[j] = e;
+          sumExp = Math.fround(sumExp + e);
+        }
+        const invSum = Math.fround(1.0 / sumExp);
+        for (let j = 0; j < N; j += 1) scores[j] = Math.fround(scores[j] * invSum);
+        for (let d = 0; d < hd; d += 1) {
+          const vBase = hOff + d * N;
+          let sum = 0.0;
+          for (let j = 0; j < N; j += 1) {
+            sum = Math.fround(sum + Math.fround(V[vBase + j] * scores[j]));
+          }
+          mhsaOut[hOff + d * N + qi] = sum;
+        }
+      }
+    }
+    return refPw1x1Fp32(mhsaOut, dAttn, cb, N, projLayer, x, 4);
+  };
+
+  // Execute exact arch=5 forward schedule in pure JS.
+  const S1 = S >> 1;
+  const S2 = S >> 2;
+  const S3 = S >> 3;
+  const S4 = S >> 4;
+  const e0 = refConv3x3Silu(input, cfg.inCh, cfg.c0, S, S, readFp32Layer(cfg.c0, cfg.inCh * 9));
+  const s0 = refDsResW8A8(e0, cfg.c0, S, S, 1);
+  const d1 = refDsConvW8A8(s0, cfg.c0, cfg.c1, S, S, 2);
+  const s1 = refDsResStripW8A8(d1, cfg.c1, S1, S1);
+  const d2 = refDsConvW8A8(s1, cfg.c1, cfg.c2, S1, S1, 2);
+  const s2 = refDsResStripW8A8(d2, cfg.c2, S2, S2);
+  const d3 = refDsConvW8A8(s2, cfg.c2, cfg.c3, S2, S2, 2);
+  const s3 = refDsResW8A8(d3, cfg.c3, S3, S3, 1);
+  let bot = refDsConvW8A8(s3, cfg.c3, cfg.cb, S3, S3, 2);
+  const botDils = [1, 2, 4, 6];
+  for (let k = 0; k < cfg.nBot; k += 1) {
+    bot = refDsResW8A8(bot, cfg.cb, S4, S4, botDils[k]);
+  }
+  bot = refTinyMhsa(bot, cfg.cb, S4, S4, cfg.dAttn, cfg.numHeads);
+  const u3 = refDsConvW8A8(refConcat(refUp2x(bot, cfg.cb, S4, S4), s3), cfg.cb + cfg.c3, cfg.c3, S3, S3, 1);
+  const u2 = refDsConvW8A8(refConcat(refUp2x(u3, cfg.c3, S3, S3), s2), cfg.c3 + cfg.c2, cfg.c2, S2, S2, 1);
+  const u1 = refDsConvW8A8(refConcat(refUp2x(u2, cfg.c2, S2, S2), s1), cfg.c2 + cfg.c1, cfg.c1, S1, S1, 1);
+  const refineProjLayer = readW8A8Layer(cfg.cr, cfg.c1 + cfg.c0 + cfg.inCh);
+  const r0 = refPw1x1W8A8(
+    refConcat(refUp2x(u1, cfg.c1, S1, S1), s0, input),
+    cfg.c1 + cfg.c0 + cfg.inCh,
+    cfg.cr,
+    P0,
+    refineProjLayer,
+    null,
+    0,
+  );
+  const r1 = refDsResW8A8(r0, cfg.cr, S, S, 1);
+  const r2 = refDsResW8A8(r1, cfg.cr, S, S, 2);
+  const headLayer = readFp32Layer(cfg.outCh, cfg.cr);
+  const refOut = refPw1x1Fp32(r2, cfg.cr, cfg.outCh, P0, headLayer, null, 2);
+
+  assert.equal(sCursor, spec.scaleCount, 'JS reference must consume exact scaleCount');
+  assert.equal(wCursor, spec.weightCount, 'JS reference must consume exact weightCount');
+  assert.equal(bCursor, spec.biasCount, 'JS reference must consume exact biasCount');
+
+  const comparisons = [
+    ['sticker', wasmSticker, refOut.subarray(0, P0)],
+    ['ownRim', wasmOwnRim, refOut.subarray(P0, 2 * P0)],
+    ['neckWall', wasmNeckWall, refOut.subarray(2 * P0, 3 * P0)],
+  ];
+  for (const [label, got, ref] of comparisons) {
+    let maxAbsDiff = 0;
+    let minVal = Infinity;
+    let maxVal = -Infinity;
+    for (let i = 0; i < P0; i += 1) {
+      const g = got[i];
+      const r = ref[i];
+      assert.ok(Number.isFinite(g) && g >= 0 && g <= 1, `${label}[${i}] non-finite/out-of-range: ${g}`);
+      if (g < minVal) minVal = g;
+      if (g > maxVal) maxVal = g;
+      const d = Math.abs(g - r);
+      if (d > maxAbsDiff) maxAbsDiff = d;
+    }
+    assert.ok(maxVal - minVal > 0.005, `${label} output must be non-trivial (spread=${(maxVal - minVal).toFixed(6)})`);
+    assert.ok(
+      maxAbsDiff <= 2e-5,
+      `arch=5 W8A8 WASM vs pure-JS reference ${label} maxAbsDiff=${maxAbsDiff.toExponential(3)} exceeds 2e-5`,
+    );
+  }
+});
+
+
 
 
