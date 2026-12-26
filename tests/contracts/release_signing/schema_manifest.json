@@ -31,7 +31,7 @@
         "^SHA256SUMS\\.sig$"
       ],
       "xJogger/mangaalpha.koplugin": [
-        "^mangaalpha\\.koplugin-v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.zip$",
+        "^mangaalpha\\.koplugin(-v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*))?\\.zip$",
         "^SHA256SUMS$",
         "^SHA256SUMS\\.sig$"
       ]
@@ -75,6 +75,11 @@
         },
         {
           "asset": "mangaalpha.koplugin-v1.0.0.zip",
+          "repo": "xJogger/mangaalpha.koplugin",
+          "sizeBytes": 250000
+        },
+        {
+          "asset": "mangaalpha.koplugin.zip",
           "repo": "xJogger/mangaalpha.koplugin",
           "sizeBytes": 250000
         }

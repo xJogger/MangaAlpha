@@ -117,7 +117,7 @@ func getPatterns() compiledPatterns {
 					regexp.MustCompile(`^SHA256SUMS\.sig$`),
 				},
 				KopluginRepo: {
-					regexp.MustCompile(`^mangaalpha\.koplugin-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.zip$`),
+					regexp.MustCompile(`^mangaalpha\.koplugin(-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))?\.zip$`),
 					regexp.MustCompile(`^SHA256SUMS$`),
 					regexp.MustCompile(`^SHA256SUMS\.sig$`),
 				},

@@ -138,7 +138,7 @@ docker run -d \
 
 ### Option 2: Standalone Binary (Windows / Linux / macOS)
 
-- **Windows**: Download `_windows_amd64.zip` (e.g., `mangaalpha_v4.9.0_windows_amd64.zip`) from the [Official Accelerated Mirror (`dl.malpha.cc`)](https://dl.malpha.cc/releases/latest/) or [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest) (accompanied by `SHA256SUMS` and offline `Ed25519` signature `SHA256SUMS.sig`), extract, and run `mangaalpha.exe` (runs in the system tray and opens `http://127.0.0.1:25600/`; pass `--no-tray` for headless/service mode). Fresh installs default to a portable `data` folder next to `mangaalpha.exe` (falling back to `%LOCALAPPDATA%\fake-komga-115\data` if unwritable).
+- **Windows**: Download `_windows_amd64.zip` (e.g., `mangaalpha_v4.9.0_windows_amd64.zip`) from [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest) or the official accelerated mirror `dl.malpha.cc` (check the latest manifest [`SHA256SUMS`](https://dl.malpha.cc/releases/latest/SHA256SUMS) and offline `Ed25519` signature [`SHA256SUMS.sig`](https://dl.malpha.cc/releases/latest/SHA256SUMS.sig), then download the exact filename from `https://dl.malpha.cc/releases/latest/<filename>`), extract, and run `mangaalpha.exe` (runs in the system tray and opens `http://127.0.0.1:25600/`; pass `--no-tray` for headless/service mode). Fresh installs default to a portable `data` folder next to `mangaalpha.exe` (falling back to `%LOCALAPPDATA%\fake-komga-115\data` if unwritable).
 - **Linux / macOS**:
 
 ```bash

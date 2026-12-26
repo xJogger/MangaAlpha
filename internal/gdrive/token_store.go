@@ -21,7 +21,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
-const tokenExpirySafetyMargin = 60 * time.Second
+var tokenExpirySafetyMargin = 60 * time.Second
 
 // AccountStore is the minimal persistence contract required by TokenStore and Manager.
 type AccountStore interface {

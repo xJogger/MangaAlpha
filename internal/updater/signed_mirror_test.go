@@ -95,6 +95,71 @@ func TestParentChildTimeoutBudgetIncludesSignedMirror(t *testing.T) {
 	if autoCheckTimeout < 55*time.Second {
 		t.Fatalf("autoCheckTimeout = %v, want >= 55s", autoCheckTimeout)
 	}
+
+	// Download stage parent-child timeout budget must prevent Stage 1 from starving Domain 3 fallback.
+	if maxResponseHeaderTimeout <= 0 || maxResponseHeaderTimeout > 30*time.Second {
+		t.Fatalf("maxResponseHeaderTimeout = %v, want in (0, 30s]", maxResponseHeaderTimeout)
+	}
+	if manifestFetchTimeout <= 0 || manifestFetchTimeout > 15*time.Second {
+		t.Fatalf("manifestFetchTimeout = %v, want in (0, 15s]", manifestFetchTimeout)
+	}
+	if manifestFetchTimeout >= primaryDownloadStageTimeout {
+		t.Fatalf("manifestFetchTimeout (%v) must be strictly less than primaryDownloadStageTimeout (%v)", manifestFetchTimeout, primaryDownloadStageTimeout)
+	}
+	if manifestFetchTimeout >= mirrorDownloadStageTimeout {
+		t.Fatalf("manifestFetchTimeout (%v) must be strictly less than mirrorDownloadStageTimeout (%v)", manifestFetchTimeout, mirrorDownloadStageTimeout)
+	}
+	downloadSerialWorst := primaryDownloadStageTimeout + mirrorDownloadStageTimeout
+	if downloadSerialWorst >= selfUpdateTotalTimeout {
+		t.Fatalf("download stage serial worst (%v) must be strictly less than selfUpdateTotalTimeout (%v)", downloadSerialWorst, selfUpdateTotalTimeout)
+	}
+	if selfUpdateTotalTimeout < 25*time.Minute {
+		t.Fatalf("selfUpdateTotalTimeout = %v, want >= 25m", selfUpdateTotalTimeout)
+	}
+
+	// Verify both Domain 2 and Domain 3 HTTP clients clamp Transport.ResponseHeaderTimeout to min(timeout, 30s).
+	svc := NewService(nil, nil)
+	defer svc.Close()
+
+	cLong, _ := svc.httpClient(context.Background(), 10*time.Minute)
+	defer cLong.CloseIdleConnections()
+	trLong, ok := cLong.Transport.(*http.Transport)
+	if !ok || trLong.ResponseHeaderTimeout != maxResponseHeaderTimeout {
+		t.Fatalf("httpClient(10m) ResponseHeaderTimeout = %v, want %v", trLong.ResponseHeaderTimeout, maxResponseHeaderTimeout)
+	}
+
+	cShort, _ := svc.httpClient(context.Background(), 5*time.Second)
+	defer cShort.CloseIdleConnections()
+	trShort, ok := cShort.Transport.(*http.Transport)
+	if !ok || trShort.ResponseHeaderTimeout != 5*time.Second {
+		t.Fatalf("httpClient(5s) ResponseHeaderTimeout = %v, want 5s", trShort.ResponseHeaderTimeout)
+	}
+
+	mLong, _ := svc.signedMirrorHTTPClient(context.Background(), 10*time.Minute)
+	defer mLong.CloseIdleConnections()
+	mtrLong, ok := mLong.Transport.(*http.Transport)
+	if !ok || mtrLong.ResponseHeaderTimeout != maxResponseHeaderTimeout {
+		t.Fatalf("signedMirrorHTTPClient(10m) ResponseHeaderTimeout = %v, want %v", mtrLong.ResponseHeaderTimeout, maxResponseHeaderTimeout)
+	}
+
+	mShort, _ := svc.signedMirrorHTTPClient(context.Background(), 6*time.Second)
+	defer mShort.CloseIdleConnections()
+	mtrShort, ok := mShort.Transport.(*http.Transport)
+	if !ok || mtrShort.ResponseHeaderTimeout != 6*time.Second {
+		t.Fatalf("signedMirrorHTTPClient(6s) ResponseHeaderTimeout = %v, want 6s", mtrShort.ResponseHeaderTimeout)
+	}
+
+	// Verify primaryDownloadStageContext caps Stage 1 to <= remaining/2 when parent deadline is tight.
+	tightParent, tightCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer tightCancel()
+	stage1Ctx, stage1Cancel, stage1Budget := primaryDownloadStageContext(tightParent, true)
+	defer stage1Cancel()
+	if stage1Budget > time.Second || stage1Budget <= 0 {
+		t.Fatalf("tight parent (2s) stage1Budget = %v, want in (0, 1s]", stage1Budget)
+	}
+	if _, ok := stage1Ctx.Deadline(); !ok {
+		t.Fatal("stage1Ctx missing deadline")
+	}
 }
 
 func makeSignedReleaseArchiveFixture(t *testing.T, targetTag string) (assetName string, archiveBytes []byte, archiveHex string) {
@@ -630,6 +695,330 @@ func TestDownloadVerifiedAssetFallsBackToSignedMirrorAndFailsClosedOnInvalidGitH
 
 		if _, err := svc.DownloadVerifiedAsset(ctx, t.TempDir(), nil); err == nil {
 			t.Fatal("expected DownloadVerifiedAsset to fail closed when GitHub serves an invalid SHA256SUMS.sig")
+		}
+	})
+}
+
+func TestDownloadStage1TimeoutFallsBackToSignedMirrorWithinParentBudget(t *testing.T) {
+	const targetTag = "v4.10.0"
+	keyID, seed, _, testKeyring := syntheticUpdaterTestKey(t)
+	assetName, archiveBytes, archiveHex := makeSignedReleaseArchiveFixture(t, targetTag)
+	validSums := []byte(fmt.Sprintf("%s  %s\n", archiveHex, assetName))
+	validSig, _, err := releasesig.Sign(releasesig.DefaultRepo, targetTag, keyID, seed, validSums)
+	if err != nil {
+		t.Fatalf("sign valid manifest: %v", err)
+	}
+
+	apkName := "mangaalpha-arm64.apk"
+	apkPayload := []byte("signed-apk-fallback-after-github-timeout-v4.10.0")
+	apkSum := sha256.Sum256(apkPayload)
+	apkSums := []byte(fmt.Sprintf("%s  %s\n", hex.EncodeToString(apkSum[:]), apkName))
+	apkSig, _, err := releasesig.Sign(releasesig.DefaultRepo, targetTag, keyID, seed, apkSums)
+	if err != nil {
+		t.Fatalf("sign apk manifest: %v", err)
+	}
+
+	t.Run("github_manifest_stall_falls_back_to_signed_mirror", func(t *testing.T) {
+		origManifestTimeout := manifestFetchTimeout
+		manifestFetchTimeout = 150 * time.Millisecond
+		t.Cleanup(func() { manifestFetchTimeout = origManifestTimeout })
+
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer ghSrv.Close()
+
+		var mirrorHits atomic.Int32
+		mirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mirrorHits.Add(1)
+			switch r.URL.Path {
+			case "/releases/" + targetTag + "/SHA256SUMS":
+				_, _ = w.Write(validSums)
+			case "/releases/" + targetTag + "/SHA256SUMS.sig":
+				_, _ = w.Write(validSig)
+			case "/releases/" + targetTag + "/" + assetName:
+				_, _ = w.Write(archiveBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirrorSrv.Close()
+
+		svc := NewService(nil, nil)
+		defer svc.Close()
+		svc.SetCurrentVersion("v4.9.0")
+		svc.releaseAPIURL = ghSrv.URL + "/releases/latest"
+		svc.SetMirrorLatestURL("")
+		svc.SetSignedDownloadMirrorBaseURL(mirrorSrv.URL)
+		svc.releaseSigTrustedKeys = testKeyring
+		svc.allowLoopbackTest = true
+
+		parentCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		archivePath := filepath.Join(t.TempDir(), assetName)
+		rel := cachedRelease{
+			LatestVersion: targetTag,
+			AssetName:     assetName,
+			AssetURL:      ghSrv.URL + "/dl/" + targetTag + "/" + assetName,
+			AssetSize:     int64(len(archiveBytes)),
+			ChecksumsURL:  ghSrv.URL + "/dl/" + targetTag + "/SHA256SUMS",
+		}
+		gotHex, err := svc.resolveAndDownloadSelfUpdateArchive(parentCtx, rel, archivePath)
+		if err != nil {
+			t.Fatalf("expected Stage 2 fallback after GitHub manifest stall, got err: %v", err)
+		}
+		if gotHex != archiveHex {
+			t.Fatalf("gotHex = %q, want %q", gotHex, archiveHex)
+		}
+		if mirrorHits.Load() < 3 {
+			t.Fatalf("expected Domain 3 mirror hits >= 3 (SUMS+sig+archive), got %d", mirrorHits.Load())
+		}
+	})
+
+	t.Run("github_archive_header_stall_clamped_response_header_timeout", func(t *testing.T) {
+		origHdrTimeout := maxResponseHeaderTimeout
+		maxResponseHeaderTimeout = 150 * time.Millisecond
+		t.Cleanup(func() { maxResponseHeaderTimeout = origHdrTimeout })
+
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/dl/" + targetTag + "/SHA256SUMS":
+				_, _ = w.Write(validSums)
+			case "/dl/" + targetTag + "/SHA256SUMS.sig":
+				http.NotFound(w, r)
+			case "/dl/" + targetTag + "/" + assetName:
+				// Hang indefinitely before sending response headers.
+				<-r.Context().Done()
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ghSrv.Close()
+
+		var mirrorHits atomic.Int32
+		mirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mirrorHits.Add(1)
+			switch r.URL.Path {
+			case "/releases/" + targetTag + "/SHA256SUMS":
+				_, _ = w.Write(validSums)
+			case "/releases/" + targetTag + "/SHA256SUMS.sig":
+				_, _ = w.Write(validSig)
+			case "/releases/" + targetTag + "/" + assetName:
+				_, _ = w.Write(archiveBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirrorSrv.Close()
+
+		svc := NewService(nil, nil)
+		defer svc.Close()
+		svc.SetCurrentVersion("v4.9.0")
+		svc.releaseAPIURL = ghSrv.URL + "/releases/latest"
+		svc.SetMirrorLatestURL("")
+		svc.SetSignedDownloadMirrorBaseURL(mirrorSrv.URL)
+		svc.releaseSigTrustedKeys = testKeyring
+		svc.allowLoopbackTest = true
+
+		parentCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		archivePath := filepath.Join(t.TempDir(), assetName)
+		rel := cachedRelease{
+			LatestVersion: targetTag,
+			AssetName:     assetName,
+			AssetURL:      ghSrv.URL + "/dl/" + targetTag + "/" + assetName,
+			AssetSize:     int64(len(archiveBytes)),
+			ChecksumsURL:  ghSrv.URL + "/dl/" + targetTag + "/SHA256SUMS",
+		}
+		start := time.Now()
+		gotHex, err := svc.resolveAndDownloadSelfUpdateArchive(parentCtx, rel, archivePath)
+		if err != nil {
+			t.Fatalf("expected Stage 2 fallback after GitHub header stall, got err: %v", err)
+		}
+		if gotHex != archiveHex {
+			t.Fatalf("gotHex = %q, want %q", gotHex, archiveHex)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("fallback took too long (%v), ResponseHeaderTimeout clamp failed", elapsed)
+		}
+		if mirrorHits.Load() < 3 {
+			t.Fatalf("expected Domain 3 mirror hits >= 3, got %d", mirrorHits.Load())
+		}
+	})
+
+	t.Run("github_archive_slow_body_triggers_stage1_half_budget_fallback", func(t *testing.T) {
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/dl/" + targetTag + "/SHA256SUMS":
+				_, _ = w.Write(validSums)
+			case "/dl/" + targetTag + "/SHA256SUMS.sig":
+				http.NotFound(w, r)
+			case "/dl/" + targetTag + "/" + assetName:
+				w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(archiveBytes[:1])
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				// Stall body until Stage 1 child context expires.
+				<-r.Context().Done()
+			case "/dl/" + targetTag + "/apk/SHA256SUMS":
+				_, _ = w.Write(apkSums)
+			case "/dl/" + targetTag + "/apk/SHA256SUMS.sig":
+				http.NotFound(w, r)
+			case "/dl/" + targetTag + "/apk/" + apkName:
+				w.Header().Set("Content-Length", strconv.Itoa(len(apkPayload)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(apkPayload[:1])
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				<-r.Context().Done()
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ghSrv.Close()
+
+		var mirrorHits atomic.Int32
+		mirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mirrorHits.Add(1)
+			switch r.URL.Path {
+			case "/releases/" + targetTag + "/SHA256SUMS":
+				if r.Header.Get("X-Test-APK") == "1" {
+					_, _ = w.Write(apkSums)
+					return
+				}
+				_, _ = w.Write(validSums)
+			case "/releases/" + targetTag + "/SHA256SUMS.sig":
+				if r.Header.Get("X-Test-APK") == "1" {
+					_, _ = w.Write(apkSig)
+					return
+				}
+				_, _ = w.Write(validSig)
+			case "/releases/" + targetTag + "/" + assetName:
+				_, _ = w.Write(archiveBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirrorSrv.Close()
+
+		// 1. resolveAndDownloadSelfUpdateArchive with tight 900ms parent -> Stage 1 capped at <=450ms -> Stage 2 succeeds.
+		svc := NewService(nil, nil)
+		defer svc.Close()
+		svc.SetCurrentVersion("v4.9.0")
+		svc.releaseAPIURL = ghSrv.URL + "/releases/latest"
+		svc.SetMirrorLatestURL("")
+		svc.SetSignedDownloadMirrorBaseURL(mirrorSrv.URL)
+		svc.releaseSigTrustedKeys = testKeyring
+		svc.allowLoopbackTest = true
+
+		parentCtx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+		defer cancel()
+		archivePath := filepath.Join(t.TempDir(), assetName)
+		rel := cachedRelease{
+			LatestVersion: targetTag,
+			AssetName:     assetName,
+			AssetURL:      ghSrv.URL + "/dl/" + targetTag + "/" + assetName,
+			AssetSize:     int64(len(archiveBytes)),
+			ChecksumsURL:  ghSrv.URL + "/dl/" + targetTag + "/SHA256SUMS",
+		}
+		gotHex, err := svc.resolveAndDownloadSelfUpdateArchive(parentCtx, rel, archivePath)
+		if err != nil {
+			t.Fatalf("resolveAndDownloadSelfUpdateArchive failed to fall back within parent budget: %v", err)
+		}
+		if gotHex != archiveHex {
+			t.Fatalf("gotHex = %q, want %q", gotHex, archiveHex)
+		}
+		if parentCtx.Err() != nil {
+			t.Fatalf("parentCtx unexpectedly expired before fallback finished: %v", parentCtx.Err())
+		}
+
+		// 2. downloadVerifiedAssetWithFallback with tight 900ms parent -> Stage 1 capped at <=450ms -> Stage 2 succeeds.
+		apkMirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/releases/" + targetTag + "/SHA256SUMS":
+				_, _ = w.Write(apkSums)
+			case "/releases/" + targetTag + "/SHA256SUMS.sig":
+				_, _ = w.Write(apkSig)
+			case "/releases/" + targetTag + "/" + apkName:
+				_, _ = w.Write(apkPayload)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer apkMirrorSrv.Close()
+		svc.SetSignedDownloadMirrorBaseURL(apkMirrorSrv.URL)
+
+		apkParentCtx, apkCancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+		defer apkCancel()
+		st := Status{
+			LatestVersion: targetTag,
+			AssetName:     apkName,
+			AssetURL:      ghSrv.URL + "/dl/" + targetTag + "/apk/" + apkName,
+			AssetSize:     int64(len(apkPayload)),
+			ChecksumsURL:  ghSrv.URL + "/dl/" + targetTag + "/apk/SHA256SUMS",
+		}
+		gotPath, err := svc.downloadVerifiedAssetWithFallback(apkParentCtx, st, t.TempDir(), nil)
+		if err != nil {
+			t.Fatalf("downloadVerifiedAssetWithFallback failed to fall back within parent budget: %v", err)
+		}
+		gotBytes, err := os.ReadFile(gotPath)
+		if err != nil || string(gotBytes) != string(apkPayload) {
+			t.Fatalf("fallback apk payload mismatch: err=%v len=%d", err, len(gotBytes))
+		}
+		if apkParentCtx.Err() != nil {
+			t.Fatalf("apkParentCtx unexpectedly expired before fallback finished: %v", apkParentCtx.Err())
+		}
+	})
+
+	t.Run("parent_context_canceled_never_enters_signed_mirror", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+		}))
+		defer ghSrv.Close()
+
+		var mirrorHits atomic.Int32
+		mirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mirrorHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer mirrorSrv.Close()
+
+		svc := NewService(nil, nil)
+		defer svc.Close()
+		svc.SetCurrentVersion("v4.9.0")
+		svc.releaseAPIURL = ghSrv.URL + "/releases/latest"
+		svc.SetMirrorLatestURL("")
+		svc.SetSignedDownloadMirrorBaseURL(mirrorSrv.URL)
+		svc.releaseSigTrustedKeys = testKeyring
+		svc.allowLoopbackTest = true
+
+		parentCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-started
+			cancel()
+		}()
+
+		archivePath := filepath.Join(t.TempDir(), assetName)
+		rel := cachedRelease{
+			LatestVersion: targetTag,
+			AssetName:     assetName,
+			AssetURL:      ghSrv.URL + "/dl/" + targetTag + "/" + assetName,
+			AssetSize:     int64(len(archiveBytes)),
+			ChecksumsURL:  ghSrv.URL + "/dl/" + targetTag + "/SHA256SUMS",
+		}
+		if _, err := svc.resolveAndDownloadSelfUpdateArchive(parentCtx, rel, archivePath); err == nil {
+			t.Fatal("expected error when parent context is canceled")
+		}
+		if mirrorHits.Load() != 0 {
+			t.Fatalf("canceled parent context must never trigger Stage 2 fallback, mirrorHits=%d", mirrorHits.Load())
 		}
 	})
 }

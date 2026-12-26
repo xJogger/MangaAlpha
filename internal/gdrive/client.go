@@ -298,9 +298,9 @@ func (m *Manager) rcloneContext(ctx context.Context, useProxy bool) context.Cont
 	fsCtx, ci := fs.AddConfig(ctx)
 	if proxy := m.effectiveProxy(useProxy); proxy != "" {
 		ci.HTTPProxy = proxy
-		if m.rcloneInsecureTLS {
-			ci.InsecureSkipVerify = true
-		}
+	}
+	if m.rcloneInsecureTLS {
+		ci.InsecureSkipVerify = true
 	}
 	// rclone/backend/drive.(*Fs).list writes f.lastQuery without synchronization across
 	// listRRunner workers; keep Checkers=1 so ListR stays race-free and smoothly rate-limited.
@@ -331,6 +331,10 @@ func (m *Manager) lazyDriveFs(ctx context.Context, account database.GDriveAccoun
 	}
 	m.fsMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	v, err, _ := m.fsInitGroup.Do(cacheKey+"|"+sig, func() (any, error) {
 		regInfo, err := fs.Find("drive")
 		if err != nil {
@@ -345,7 +349,10 @@ func (m *Manager) lazyDriveFs(ctx context.Context, account database.GDriveAccoun
 		mapper.AddGetter(cfgMap, configmap.PriorityNormal)
 		mapper.AddGetter(defaults, configmap.PriorityDefault)
 		mapper.AddSetter(cfgMap)
-		fsCtx := m.rcloneContext(ctx, account.UseProxy)
+		// Detach cancellation when constructing the cached drive.Fs because rclone's
+		// oauthutil.TokenSource captures fsCtx for all future internal token refreshes;
+		// ListRecursive still passes a per-scan cancelable rcloneContext to listR.
+		fsCtx := m.rcloneContext(context.WithoutCancel(ctx), account.UseProxy)
 		f, err := regInfo.NewFs(fsCtx, "gdrive_"+account.ID, cleanRoot, mapper)
 		if err != nil {
 			return nil, fmt.Errorf("gdrive: initialize drive fs: %w", err)

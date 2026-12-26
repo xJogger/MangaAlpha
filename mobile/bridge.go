@@ -1,6 +1,7 @@
 //go:build android
 
 // Package mobile is the gomobile entry point for the standalone Android app.
+// INVARIANT(§3.4, §5.12)
 package mobile
 
 import (
@@ -224,7 +225,7 @@ func (i *Instance) CheckUpdateJSON(force bool) (string, error) {
 	if srv == nil || srv.Updater() == nil {
 		return "", errors.New("embedded server is not running")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 	defer cancel()
 	var st any
 	if force {
@@ -247,7 +248,7 @@ func (i *Instance) DownloadVerifiedUpdate(destDir string, cb UpdateProgressCallb
 	if srv == nil || srv.Updater() == nil {
 		return "", errors.New("embedded server is not running")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	defer cancel()
 	var progressFn func(int64, int64)
 	if cb != nil {

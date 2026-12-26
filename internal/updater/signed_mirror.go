@@ -34,7 +34,92 @@ var (
 	// autoCheckTimeout (55s) exceeds worst-case serial probe chain:
 	// Tier 1 (5s) + Tier 2 (10s) + Tier 3 (10s) + GitHub SHA256SUMS (10s) + Signed Mirror (6s) = 41s < 55s.
 	autoCheckTimeout = 55 * time.Second
+
+	// maxResponseHeaderTimeout clamps http.Transport.ResponseHeaderTimeout so a single
+	// stalled response header never hangs for 10m and starves Domain 3 fallback.
+	maxResponseHeaderTimeout = 30 * time.Second
+
+	// manifestFetchTimeout bounds small SHA256SUMS / SHA256SUMS.sig requests on both
+	// Domain 2 (GitHub) and Domain 3 (dl.malpha.cc) during download resolution.
+	manifestFetchTimeout = 15 * time.Second
+
+	// primaryDownloadStageTimeout bounds Stage 1 (GitHub manifest + archive download)
+	// so a stalled primary host always leaves budget for Stage 2 (dl.malpha.cc) fallback.
+	primaryDownloadStageTimeout = 4 * time.Minute
+
+	// mirrorDownloadStageTimeout bounds Stage 2 (dl.malpha.cc manifest + archive download).
+	mirrorDownloadStageTimeout = 10 * time.Minute
+
+	// selfUpdateTotalTimeout (25m) strictly exceeds Stage 1 (4m) + Stage 2 (10m) plus
+	// verification, archive extraction, binary probe, and optional DB backup.
+	selfUpdateTotalTimeout = 25 * time.Minute
 )
+
+// clampResponseHeaderTimeout bounds Transport.ResponseHeaderTimeout to min(timeout, 30s).
+func clampResponseHeaderTimeout(timeout time.Duration) time.Duration {
+	limit := maxResponseHeaderTimeout
+	if limit <= 0 {
+		limit = 30 * time.Second
+	}
+	if timeout <= 0 || timeout > limit {
+		return limit
+	}
+	return timeout
+}
+
+// primaryDownloadStageContext derives a bounded Stage 1 child context so a slow or hung
+// GitHub primary download never consumes the full parent budget when Domain 3 fallback is available.
+func primaryDownloadStageContext(parent context.Context, hasFallback bool) (context.Context, context.CancelFunc, time.Duration) {
+	budget := mirrorDownloadStageTimeout
+	if hasFallback {
+		budget = primaryDownloadStageTimeout
+		if budget <= 0 {
+			budget = 4 * time.Minute
+		}
+	} else if budget <= 0 {
+		budget = 10 * time.Minute
+	}
+	if deadline, ok := parent.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			ctx, cancel := context.WithTimeout(parent, 0)
+			return ctx, cancel, 0
+		}
+		if hasFallback {
+			half := remaining / 2
+			if half <= 0 {
+				half = remaining
+			}
+			if half < budget {
+				budget = half
+			}
+		} else if remaining < budget {
+			budget = remaining
+		}
+	}
+	ctx, cancel := context.WithTimeout(parent, budget)
+	return ctx, cancel, budget
+}
+
+type sanitizedContextError struct {
+	msg string
+	ctx error
+}
+
+func (e *sanitizedContextError) Error() string { return e.msg }
+func (e *sanitizedContextError) Unwrap() error { return e.ctx }
+
+func wrapSanitizedDownloadError(prefix string, err error, proxyRaw string) error {
+	msg := fmt.Sprintf("%s: %s", prefix, bangumi.SanitizeProxyError(err, proxyRaw))
+	switch {
+	case errors.Is(err, context.Canceled):
+		return &sanitizedContextError{msg: msg, ctx: context.Canceled}
+	case errors.Is(err, context.DeadlineExceeded):
+		return &sanitizedContextError{msg: msg, ctx: context.DeadlineExceeded}
+	default:
+		return errors.New(msg)
+	}
+}
 
 var (
 	errUntrustedSignedMirrorURL = errors.New("untrusted signed download mirror URL")
@@ -122,9 +207,10 @@ func (s *Service) signedMirrorHTTPClient(ctx context.Context, timeout time.Durat
 			proxyRaw = strings.TrimSpace(raw)
 		}
 	}
-	tr, err := bangumi.NewBangumiTransport(proxyRaw, timeout)
+	hdrTimeout := clampResponseHeaderTimeout(timeout)
+	tr, err := bangumi.NewBangumiTransport(proxyRaw, hdrTimeout)
 	if err != nil {
-		tr, _ = bangumi.NewBangumiTransport("", timeout)
+		tr, _ = bangumi.NewBangumiTransport("", hdrTimeout)
 		proxyRaw = ""
 	}
 	s.mu.RLock()
@@ -199,7 +285,10 @@ func (s *Service) fetchGitHubExpectedSHA256(
 	if err := isAllowedUpdateURL(checksumsURL, allowLoopback); err != nil {
 		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumsURL, nil)
+	manifestCtx, cancel := probeContext(ctx, manifestFetchTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(manifestCtx, http.MethodGet, checksumsURL, nil)
 	if err != nil {
 		return "", err
 	}
@@ -223,7 +312,7 @@ func (s *Service) fetchGitHubExpectedSHA256(
 	if s.hasReleaseSigKeys() && strings.HasSuffix(checksumsURL, "/SHA256SUMS") && expectedTag != "" {
 		sigURL := checksumsURL + ".sig"
 		if isAllowedUpdateURL(sigURL, allowLoopback) == nil {
-			sigReq, sErr := http.NewRequestWithContext(ctx, http.MethodGet, sigURL, nil)
+			sigReq, sErr := http.NewRequestWithContext(manifestCtx, http.MethodGet, sigURL, nil)
 			if sErr == nil {
 				sigReq.Header.Set("User-Agent", s.userAgent())
 				sigResp, doErr := client.Do(sigReq)
@@ -283,8 +372,11 @@ func (s *Service) fetchSignedMirrorVerifiedAsset(
 		return "", "", err
 	}
 
+	manifestCtx, cancel := probeContext(ctx, manifestFetchTimeout)
+	defer cancel()
+
 	// 1. Download SHA256SUMS from Domain 3.
-	sumsReq, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil)
+	sumsReq, err := http.NewRequestWithContext(manifestCtx, http.MethodGet, sumsURL, nil)
 	if err != nil {
 		return "", "", err
 	}
@@ -306,7 +398,7 @@ func (s *Service) fetchSignedMirrorVerifiedAsset(
 	}
 
 	// 2. Download mandatory SHA256SUMS.sig from Domain 3 (never skip or degrade on 404).
-	sigReq, err := http.NewRequestWithContext(ctx, http.MethodGet, sigURL, nil)
+	sigReq, err := http.NewRequestWithContext(manifestCtx, http.MethodGet, sigURL, nil)
 	if err != nil {
 		return "", "", err
 	}
@@ -419,16 +511,19 @@ func (s *Service) resolveAndDownloadSelfUpdateArchive(
 	mirrorBase, hasSignedMirror := s.signedDownloadMirrorBaseLocked(s.releaseAPIURL)
 	s.mu.RUnlock()
 
-	client, _ := s.httpClient(ctx, 10*time.Minute)
+	hasFallback := hasSignedMirror && s.hasReleaseSigKeys()
+	stage1Ctx, stage1Cancel, stage1Budget := primaryDownloadStageContext(ctx, hasFallback)
+	client, _ := s.httpClient(ctx, stage1Budget)
 	defer client.CloseIdleConnections()
 
 	var primaryErr error
 	var primaryStage string
 
-	expectedHex, sumErr := s.fetchGitHubExpectedSHA256(ctx, client, rel.ChecksumsURL, rel.LatestVersion, rel.AssetName, allowLoopback)
+	expectedHex, sumErr := s.fetchGitHubExpectedSHA256(stage1Ctx, client, rel.ChecksumsURL, rel.LatestVersion, rel.AssetName, allowLoopback)
 	if sumErr == nil {
-		dlErr := s.downloadReleaseArchive(ctx, client, rel.AssetURL, archivePath, rel.AssetSize, expectedHex, maxSelfUpdateArchiveBytes)
+		dlErr := s.downloadReleaseArchive(stage1Ctx, client, rel.AssetURL, archivePath, rel.AssetSize, expectedHex, maxSelfUpdateArchiveBytes)
 		if dlErr == nil {
+			stage1Cancel()
 			return expectedHex, nil
 		}
 		primaryErr = dlErr
@@ -437,8 +532,9 @@ func (s *Service) resolveAndDownloadSelfUpdateArchive(
 		primaryErr = sumErr
 		primaryStage = "checksums"
 	}
+	stage1Cancel()
 
-	if hasSignedMirror && shouldFallbackToSignedMirror(primaryErr) {
+	if ctx.Err() == nil && hasSignedMirror && shouldFallbackToSignedMirror(primaryErr) {
 		_ = os.Remove(archivePath)
 		_ = os.Remove(archivePath + ".part")
 
@@ -446,17 +542,20 @@ func (s *Service) resolveAndDownloadSelfUpdateArchive(
 			return "", UpdateError("加速镜像安全校验失败", releasesig.ErrMirrorAssetTooLarge)
 		}
 
-		mirrorClient, _ := s.signedMirrorHTTPClient(ctx, 10*time.Minute)
+		stage2Ctx, stage2Cancel := probeContext(ctx, mirrorDownloadStageTimeout)
+		defer stage2Cancel()
+
+		mirrorClient, _ := s.signedMirrorHTTPClient(ctx, mirrorDownloadStageTimeout)
 		defer mirrorClient.CloseIdleConnections()
 
 		mirrorHex, mirrorAssetURL, mErr := s.fetchSignedMirrorVerifiedAsset(
-			ctx, mirrorClient, mirrorBase, rel.LatestVersion, rel.AssetName, allowLoopback,
+			stage2Ctx, mirrorClient, mirrorBase, rel.LatestVersion, rel.AssetName, allowLoopback,
 		)
 		if mErr != nil {
 			return "", UpdateError("加速镜像签名校验失败", mErr)
 		}
 		if dlErr := s.downloadReleaseArchive(
-			ctx, mirrorClient, mirrorAssetURL, archivePath, rel.AssetSize, mirrorHex, releasesig.MaxMirrorAssetBytes,
+			stage2Ctx, mirrorClient, mirrorAssetURL, archivePath, rel.AssetSize, mirrorHex, releasesig.MaxMirrorAssetBytes,
 		); dlErr != nil {
 			return "", UpdateError("从加速镜像下载更新包失败", dlErr)
 		}
@@ -513,7 +612,7 @@ func (s *Service) downloadVerifiedAssetToFile(
 	req.Header.Set("User-Agent", s.userAgent())
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("download update package: %s", bangumi.SanitizeProxyError(err, proxyRaw))
+		return wrapSanitizedDownloadError("download update package", err, proxyRaw)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -567,7 +666,7 @@ func (s *Service) downloadVerifiedAssetToFile(
 		if rErr != nil {
 			out.Close()
 			_ = os.Remove(tmpPath)
-			return fmt.Errorf("download interrupted: %s", bangumi.SanitizeProxyError(rErr, proxyRaw))
+			return wrapSanitizedDownloadError("download interrupted", rErr, proxyRaw)
 		}
 	}
 	if err := out.Close(); err != nil {
@@ -611,13 +710,16 @@ func (s *Service) downloadVerifiedAssetWithFallback(
 	safeVer := sanitizePathToken(st.LatestVersion)
 	finalPath := filepath.Join(destDir, safeVer+"-"+filepath.Base(st.AssetName))
 
-	client, proxyRaw := s.httpClient(ctx, 10*time.Minute)
+	hasFallback := hasSignedMirror && s.hasReleaseSigKeys()
+	stage1Ctx, stage1Cancel, stage1Budget := primaryDownloadStageContext(ctx, hasFallback)
+	client, proxyRaw := s.httpClient(ctx, stage1Budget)
 	defer client.CloseIdleConnections()
 
 	var primaryErr error
-	expectedHex, sumErr := s.fetchGitHubExpectedSHA256(ctx, client, st.ChecksumsURL, st.LatestVersion, st.AssetName, allowLoopback)
+	expectedHex, sumErr := s.fetchGitHubExpectedSHA256(stage1Ctx, client, st.ChecksumsURL, st.LatestVersion, st.AssetName, allowLoopback)
 	if sumErr == nil {
 		if existingHex, hErr := sha256File(finalPath); hErr == nil && existingHex == expectedHex {
+			stage1Cancel()
 			if onProgress != nil {
 				if info, sErr := os.Stat(finalPath); sErr == nil {
 					onProgress(info.Size(), info.Size())
@@ -626,8 +728,9 @@ func (s *Service) downloadVerifiedAssetWithFallback(
 			return finalPath, nil
 		}
 		if dlErr := s.downloadVerifiedAssetToFile(
-			ctx, client, st.AssetURL, st.AssetName, st.AssetSize, expectedHex, maxSelfUpdateArchiveBytes, finalPath, proxyRaw, onProgress,
+			stage1Ctx, client, st.AssetURL, st.AssetName, st.AssetSize, expectedHex, maxSelfUpdateArchiveBytes, finalPath, proxyRaw, onProgress,
 		); dlErr == nil {
+			stage1Cancel()
 			diagnostics.Default().Record(diagnostics.Event{
 				Level:     diagnostics.LevelInfo,
 				Component: "updater",
@@ -642,13 +745,17 @@ func (s *Service) downloadVerifiedAssetWithFallback(
 	} else {
 		primaryErr = fmt.Errorf("fetch SHA256SUMS: %w", sumErr)
 	}
+	stage1Cancel()
 
-	if hasSignedMirror && shouldFallbackToSignedMirror(primaryErr) {
-		mirrorClient, mirrorProxyRaw := s.signedMirrorHTTPClient(ctx, 10*time.Minute)
+	if ctx.Err() == nil && hasSignedMirror && shouldFallbackToSignedMirror(primaryErr) {
+		stage2Ctx, stage2Cancel := probeContext(ctx, mirrorDownloadStageTimeout)
+		defer stage2Cancel()
+
+		mirrorClient, mirrorProxyRaw := s.signedMirrorHTTPClient(ctx, mirrorDownloadStageTimeout)
 		defer mirrorClient.CloseIdleConnections()
 
 		mirrorHex, mirrorAssetURL, mErr := s.fetchSignedMirrorVerifiedAsset(
-			ctx, mirrorClient, mirrorBase, st.LatestVersion, st.AssetName, allowLoopback,
+			stage2Ctx, mirrorClient, mirrorBase, st.LatestVersion, st.AssetName, allowLoopback,
 		)
 		if mErr != nil {
 			return "", mErr
@@ -662,7 +769,7 @@ func (s *Service) downloadVerifiedAssetWithFallback(
 			return finalPath, nil
 		}
 		if dlErr := s.downloadVerifiedAssetToFile(
-			ctx, mirrorClient, mirrorAssetURL, st.AssetName, st.AssetSize, mirrorHex, releasesig.MaxMirrorAssetBytes, finalPath, mirrorProxyRaw, onProgress,
+			stage2Ctx, mirrorClient, mirrorAssetURL, st.AssetName, st.AssetSize, mirrorHex, releasesig.MaxMirrorAssetBytes, finalPath, mirrorProxyRaw, onProgress,
 		); dlErr != nil {
 			return "", dlErr
 		}

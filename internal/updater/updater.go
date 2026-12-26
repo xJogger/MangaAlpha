@@ -837,9 +837,10 @@ func (s *Service) httpClient(ctx context.Context, timeout time.Duration) (*http.
 			proxyRaw = strings.TrimSpace(raw)
 		}
 	}
-	tr, err := bangumi.NewBangumiTransport(proxyRaw, timeout)
+	hdrTimeout := clampResponseHeaderTimeout(timeout)
+	tr, err := bangumi.NewBangumiTransport(proxyRaw, hdrTimeout)
 	if err != nil {
-		tr, _ = bangumi.NewBangumiTransport("", timeout)
+		tr, _ = bangumi.NewBangumiTransport("", hdrTimeout)
 		proxyRaw = ""
 	}
 	s.mu.RLock()
@@ -1897,7 +1898,7 @@ func (s *Service) runSelfUpdate(
 		s.failSelfUpdate(err)
 	}
 
-	ctx, cancel := context.WithTimeout(s.ctx, 12*time.Minute)
+	ctx, cancel := context.WithTimeout(s.ctx, selfUpdateTotalTimeout)
 	defer cancel()
 
 	archivePath := filepath.Join(stagingDir, sanitizePathToken(rel.LatestVersion)+"-"+filepath.Base(rel.AssetName))

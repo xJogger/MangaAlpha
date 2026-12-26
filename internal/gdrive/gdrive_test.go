@@ -832,3 +832,326 @@ func TestManager_PerAccountUseProxySplitAndDynamicToggle(t *testing.T) {
 		t.Fatalf("empty scraping proxy should not hit stale proxy2: %d -> %d", httpSnap2, httpHits2.Load())
 	}
 }
+
+var (
+	sharedDirectHarnessOnce        sync.Once
+	sharedDirectHarnessURL         string
+	sharedDirectHarnessTarget      atomic.Value // string
+	sharedDirectHarnessConnectHits atomic.Int32
+	sharedDirectHarnessHTTPHits    atomic.Int32
+)
+
+// ensureSharedDirectConnectHarness provides a process-lived local CONNECT tunnel for
+// Go's http.ProxyFromEnvironment (which caches HTTPS_PROXY once per process via sync.Once),
+// so repeated test runs (-count=N) with useProxy=false always reach the active mock TLS server.
+func ensureSharedDirectConnectHarness(t *testing.T, tlsTargetAddr string) (string, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	sharedDirectHarnessTarget.Store(tlsTargetAddr)
+	sharedDirectHarnessConnectHits.Store(0)
+	sharedDirectHarnessHTTPHits.Store(0)
+
+	sharedDirectHarnessOnce.Do(func() {
+		forwardTransport := &http.Transport{Proxy: nil}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodConnect {
+				sharedDirectHarnessConnectHits.Add(1)
+				target, _ := sharedDirectHarnessTarget.Load().(string)
+				hj, ok := w.(http.Hijacker)
+				if !ok || target == "" {
+					http.Error(w, "connect target unavailable", http.StatusBadGateway)
+					return
+				}
+				up, err := net.DialTimeout("tcp", target, 5*time.Second)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadGateway)
+					return
+				}
+				clientConn, _, err := hj.Hijack()
+				if err != nil {
+					_ = up.Close()
+					return
+				}
+				_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+				go func() {
+					_, _ = io.Copy(up, clientConn)
+					_ = up.Close()
+				}()
+				go func() {
+					_, _ = io.Copy(clientConn, up)
+					_ = clientConn.Close()
+				}()
+				return
+			}
+			sharedDirectHarnessHTTPHits.Add(1)
+			outReq := r.Clone(r.Context())
+			outReq.RequestURI = ""
+			resp, err := forwardTransport.RoundTrip(outReq)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			for k, vals := range resp.Header {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, resp.Body)
+		}))
+		sharedDirectHarnessURL = srv.URL
+	})
+	return sharedDirectHarnessURL, &sharedDirectHarnessConnectHits, &sharedDirectHarnessHTTPHits
+}
+
+func TestManager_LazyDriveFsDetachedContextSurvivesCancelAndRefreshesToken(t *testing.T) {
+	origMargin := tokenExpirySafetyMargin
+	tokenExpirySafetyMargin = 10 * time.Second
+	t.Cleanup(func() { tokenExpirySafetyMargin = origMargin })
+
+	for _, tc := range []struct {
+		name     string
+		useProxy bool
+	}{
+		{name: "use_proxy_true", useProxy: true},
+		{name: "use_proxy_false", useProxy: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := database.Open(filepath.Join(t.TempDir(), "gd-lazyfs-ctx.db"))
+			if err != nil {
+				t.Fatalf("Open store: %v", err)
+			}
+			defer store.Close()
+
+			// Short-lived initial token: valid for ~1.1s above oauth2's 10s expiryDelta
+			// (enough for Round 1 scan + Round 2 ValidToken + Round 2 Page 1), then expires
+			// midway through Round 2 so rclone's internal oauthutil.TokenSource MUST refresh
+			// using the fsCtx captured when lazyDriveFs constructed the cached *drive.Fs.
+			initialExpiry := time.Now().UTC().Add(11*time.Second + 200*time.Millisecond)
+			const initialToken = "scan1-short-access-token"
+			const refreshedToken = "scan2-rclone-internal-refreshed-token"
+
+			var (
+				scanRound              atomic.Int32
+				refreshCalls           atomic.Int32
+				page2SawRefreshedToken atomic.Bool
+			)
+
+			apiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if strings.HasSuffix(r.URL.Path, "/token") {
+					refreshCalls.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token":  refreshedToken,
+						"refresh_token": "mock-refresh-token",
+						"token_type":    "Bearer",
+						"expires_in":    3600,
+					})
+					return
+				}
+
+				auth := r.Header.Get("Authorization")
+				if auth != "Bearer "+initialToken && auth != "Bearer "+refreshedToken {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(`{"error":{"code":401,"message":"invalid token"}}`))
+					return
+				}
+
+				if strings.HasSuffix(r.URL.Path, "/about") {
+					_, _ = w.Write([]byte(`{"user":{"emailAddress":"lazyfs@example.invalid"}}`))
+					return
+				}
+
+				if strings.HasSuffix(r.URL.Path, "/files/root") {
+					_, _ = w.Write([]byte(`{"id":"root-id","name":"My Drive","mimeType":"application/vnd.google-apps.folder"}`))
+					return
+				}
+
+				if strings.HasSuffix(r.URL.Path, "/files") {
+					q := r.URL.Query().Get("q")
+					if strings.Contains(q, "'root-id' in parents") || strings.Contains(q, "'root' in parents") {
+						// On Round 2, wait until initialExpiry crosses oauth2's 10s expiryDelta
+						// before returning the first directory so the child-folder ListR call
+						// forces rclone's internal oauthutil.TokenSource to refresh using fsCtx.
+						if scanRound.Load() == 2 {
+							if wait := time.Until(initialExpiry.Add(-9800 * time.Millisecond)); wait > 0 {
+								time.Sleep(wait)
+							}
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"files": []map[string]any{
+								{
+									"id":           "dir-1",
+									"name":         "SeriesA",
+									"mimeType":     "application/vnd.google-apps.folder",
+									"parents":      []string{"root-id"},
+									"modifiedTime": "2026-06-01T12:00:00Z",
+								},
+							},
+						})
+						return
+					}
+					if strings.Contains(q, "'dir-1' in parents") {
+						if scanRound.Load() == 2 && auth == "Bearer "+refreshedToken {
+							page2SawRefreshedToken.Store(true)
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"files": []map[string]any{
+								{
+									"id":           "file-vol-1",
+									"name":         "Vol01.cbz",
+									"mimeType":     "application/zip",
+									"size":         "1234",
+									"md5Checksum":  "d41d8cd98f00b204e9800998ecf8427e",
+									"parents":      []string{"dir-1"},
+									"modifiedTime": "2026-06-01T12:00:00Z",
+								},
+							},
+						})
+						return
+					}
+					_, _ = w.Write([]byte(`{"files":[]}`))
+					return
+				}
+				http.NotFound(w, r)
+			})
+
+			tlsSrv := httptest.NewTLSServer(apiHandler)
+			defer tlsSrv.Close()
+			httpSrv := httptest.NewServer(apiHandler)
+			defer httpSrv.Close()
+
+			// scrapingProxy models the Metadata Scraping outbound proxy configured in settings.
+			scrapingProxy, scrapingConnectHits, scrapingHTTPHits := startCountingProxy(t, tlsSrv.Listener.Addr().String())
+			// directHarnessURL intercepts rclone's hardcoded https://www.googleapis.com:443 ONLY
+			// via process HTTPS_PROXY when account.UseProxy=false (ci.HTTPProxy == ""), while
+			// NO_PROXY keeps http://127.0.0.1 token refreshes 100% direct with zero proxy hits.
+			directHarnessURL, directConnectHits, directHTTPHits := ensureSharedDirectConnectHarness(t, tlsSrv.Listener.Addr().String())
+			t.Setenv("HTTPS_PROXY", directHarnessURL)
+			t.Setenv("HTTP_PROXY", "")
+			t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+
+			mgr := NewManager(
+				store,
+				WithProxyURLProvider(func() string { return scrapingProxy.URL }),
+				WithEndpointsForTest(
+					httpSrv.URL+"/drive/v3",
+					httpSrv.URL+"/oauth2/auth",
+					httpSrv.URL+"/oauth2/v4/token",
+					"",
+					true,
+				),
+			)
+			defer mgr.Close()
+
+			initTokJSON, err := json.Marshal(map[string]any{
+				"access_token":  initialToken,
+				"token_type":    "Bearer",
+				"refresh_token": "mock-refresh-token",
+				"expiry":        initialExpiry.Format(time.RFC3339Nano),
+			})
+			if err != nil {
+				t.Fatalf("marshal initial token: %v", err)
+			}
+
+			acct, err := store.UpsertGDriveAccount(t.Context(), database.GDriveAccountSecret{
+				GDriveAccount: database.GDriveAccount{
+					Name:          "LazyFs " + tc.name,
+					AuthMode:      database.GDriveAuthModeOAuth,
+					ClientID:      "cid-lazyfs",
+					RatePerSecond: 50,
+					UseProxy:      tc.useProxy,
+				},
+				ClientSecret: "sec-lazyfs",
+				TokenJSON:    string(initTokJSON),
+			}, false)
+			if err != nil {
+				t.Fatalf("UpsertGDriveAccount: %v", err)
+			}
+
+			// Round 1: scan using a cancelable ctx1 and immediately cancel it upon completion.
+			scanRound.Store(1)
+			ctx1, cancel1 := context.WithCancel(t.Context())
+			var round1Files int
+			if err := mgr.ListRecursive(ctx1, acct.ID, "/", "", func(e Entry) error {
+				if !e.IsDir {
+					round1Files++
+				}
+				return nil
+			}); err != nil {
+				cancel1()
+				t.Fatalf("Round 1 ListRecursive failed: %v", err)
+			}
+			cancel1()
+			if round1Files != 1 {
+				t.Fatalf("Round 1 files = %d, want 1", round1Files)
+			}
+			if refreshCalls.Load() != 0 {
+				t.Fatalf("Round 1 should not refresh token yet, refreshCalls=%d", refreshCalls.Load())
+			}
+
+			mgr.fsMu.Lock()
+			fs1 := mgr.fsCache[acct.ID+"||"]
+			mgr.fsMu.Unlock()
+			if fs1 == nil {
+				t.Fatal("expected lazyDriveFs cache entry after Round 1")
+			}
+
+			// Round 2: reuse cached fs1 after ctx1 was canceled, trigger rclone internal token
+			// refresh between Page 1 and Page 2, and assert 100% success + proxy policy adherence.
+			scanRound.Store(2)
+			var round2Files int
+			if err := mgr.ListRecursive(t.Context(), acct.ID, "/", "", func(e Entry) error {
+				if !e.IsDir {
+					round2Files++
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("Round 2 ListRecursive failed (cached drive.Fs poisoned by canceled ctx1?): %v", err)
+			}
+			if round2Files != 1 {
+				t.Fatalf("Round 2 files = %d, want 1", round2Files)
+			}
+
+			mgr.fsMu.Lock()
+			fs2 := mgr.fsCache[acct.ID+"||"]
+			mgr.fsMu.Unlock()
+			if fs2 != fs1 {
+				t.Fatalf("expected Round 2 to reuse exact cached lazyDriveFs pointer (fs1=%p, fs2=%p)", fs1, fs2)
+			}
+			if refreshCalls.Load() != 1 {
+				t.Fatalf("expected exactly 1 rclone internal token refresh during Round 2, got %d", refreshCalls.Load())
+			}
+			if !page2SawRefreshedToken.Load() {
+				t.Fatal("Round 2 Page 2 did not present rclone's refreshed Bearer token")
+			}
+
+			sec, err := store.GDriveAccountSecret(t.Context(), acct.ID)
+			if err != nil || !strings.Contains(sec.TokenJSON, refreshedToken) {
+				t.Fatalf("expected rclone refreshed token persisted in SQLite, got err=%v token=%q", err, sec.TokenJSON)
+			}
+
+			if tc.useProxy {
+				if scrapingConnectHits.Load() == 0 || scrapingHTTPHits.Load() == 0 {
+					t.Fatalf("useProxy=true must route Drive API & rclone token refresh through scrapingProxy: connect=%d http=%d",
+						scrapingConnectHits.Load(), scrapingHTTPHits.Load())
+				}
+				if directConnectHits.Load() != 0 || directHTTPHits.Load() != 0 {
+					t.Fatalf("useProxy=true unexpectedly hit direct harness: connect=%d http=%d",
+						directConnectHits.Load(), directHTTPHits.Load())
+				}
+			} else {
+				if scrapingConnectHits.Load() != 0 || scrapingHTTPHits.Load() != 0 {
+					t.Fatalf("useProxy=false leaked traffic to scrapingProxy: connect=%d http=%d",
+						scrapingConnectHits.Load(), scrapingHTTPHits.Load())
+				}
+				if directConnectHits.Load() == 0 {
+					t.Fatalf("expected useProxy=false Drive API to traverse offline TLS harness, got connectHits=0")
+				}
+				if directHTTPHits.Load() != 0 {
+					t.Fatalf("expected useProxy=false rclone token refresh to go 100%% direct, got proxy httpHits=%d", directHTTPHits.Load())
+				}
+			}
+		})
+	}
+}

@@ -281,6 +281,48 @@ func TestGoldenMirrorAssetPolicyVectors(t *testing.T) {
 	}
 }
 
+func TestKopluginMirrorAssetAllowlistAndMaliciousRejection(t *testing.T) {
+	allowed := []string{
+		"mangaalpha.koplugin.zip",
+		"mangaalpha.koplugin-v0.2.0.zip",
+		"mangaalpha.koplugin-v1.0.0.zip",
+		"SHA256SUMS",
+		"SHA256SUMS.sig",
+	}
+	for _, name := range allowed {
+		if err := ValidateMirrorAssetName(KopluginRepo, name); err != nil {
+			t.Fatalf("KopluginRepo allowed asset %q unexpectedly rejected: %v", name, err)
+		}
+		if err := ValidateMirrorAsset(KopluginRepo, name, 250000); err != nil {
+			t.Fatalf("KopluginRepo ValidateMirrorAsset(%q) unexpectedly rejected: %v", name, err)
+		}
+	}
+
+	rejected := []struct {
+		repo string
+		name string
+		size int64
+	}{
+		{KopluginRepo, "mangaalpha.koplugin-v01.0.0.zip", 1024},
+		{KopluginRepo, "mangaalpha.koplugin-v1.0.0-rc1.zip", 1024},
+		{KopluginRepo, "mangaalpha.koplugin-latest.zip", 1024},
+		{KopluginRepo, "mangaalpha.koplugin-evil.zip", 1024},
+		{KopluginRepo, "mangaalpha.koplugin.zip.bak", 1024},
+		{KopluginRepo, "mangaalpha.koplugin.tar.gz", 1024},
+		{KopluginRepo, "mangaalpha.koplugin.db", 1024},
+		{KopluginRepo, "mangaalpha.koplugin.sqlite", 1024},
+		{KopluginRepo, "../mangaalpha.koplugin.zip", 1024},
+		{KopluginRepo, "mangaalpha-arm64.apk", 1024},
+		{KopluginRepo, "mangaalpha.koplugin.zip", MaxMirrorAssetBytes + 1},
+		{DefaultRepo, "mangaalpha.koplugin.zip", 1024},
+	}
+	for _, tc := range rejected {
+		if err := ValidateMirrorAsset(tc.repo, tc.name, tc.size); err == nil {
+			t.Fatalf("expected ValidateMirrorAsset(%q, %q, %d) to be rejected", tc.repo, tc.name, tc.size)
+		}
+	}
+}
+
 func TestRFC8032OfficialVectors(t *testing.T) {
 	// RFC 8032 §7.1 Test Vector 1 (empty message) & Test Vector 2 (1-byte message 0x72).
 	vectors := []struct {
