@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const { readAppJSSource, extractAppJSSlice } = require('./ui-bundle.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const APP_CSS_PATH = path.join(ROOT, 'internal/httpserver/static/ui/app.css');
@@ -12,11 +12,7 @@ const appSource = readAppJSSource();
 const cssSource = fs.readFileSync(APP_CSS_PATH, 'utf8');
 
 function extractSlice(startMarker, endMarker, source = appSource) {
-  const start = source.indexOf(startMarker);
-  if (start < 0) throw new Error(`missing start marker: ${startMarker}`);
-  const end = source.indexOf(endMarker, start + startMarker.length);
-  if (end < 0) throw new Error(`missing end marker: ${endMarker}`);
-  return source.slice(start, end);
+  return extractAppJSSlice(startMarker, endMarker, source);
 }
 
 function decodeHTML(str) {
@@ -838,7 +834,7 @@ test('W2B #11 & #23: admin settings handles port locking, hot-swap direct redire
         return fetchHandler ? fetchHandler(url, opts) : { ok: true };
       },
       routeSeq: 1,
-      state: { auth: { userId: 'u-admin', isAdmin: true }, taxonomies: { loaded: true } },
+      state: { auth: { userId: 'u-admin', isAdmin: true }, routeSeq: 1, taxonomies: { loaded: true } },
       paintAdminUpdateBanner() {},
       selfUpdateLayoutLabel: (v) => v,
       selfUpdateProgressHTML: () => '',
@@ -938,6 +934,7 @@ test('W2B #11 & #23: admin settings handles port locking, hot-swap direct redire
   // Start in-flight health fetch, then simulate route navigation before fetch settles.
   const inflightPromise = hNavAway.timers[0].fn();
   hNavAway.ctx.routeSeq = 2;
+  hNavAway.ctx.state.routeSeq = 2;
   hNavAway.ctx.stopPolling();
   resolveSlowFetch({ ok: true });
   await inflightPromise;
@@ -961,6 +958,7 @@ test('W2B #11 & #23: admin settings handles port locking, hot-swap direct redire
   // Simulate route change cancelling the scheduled 400ms retry.
   hRetry.ctx.stopPolling();
   hRetry.ctx.routeSeq = 2;
+  hRetry.ctx.state.routeSeq = 2;
   await hRetry.timers[1].fn();
   assert.equal(hRetry.fetchCalls.length, 1, 'cancelled retry timer must NOT fire another fetch');
   assert.equal(hRetry.locationObj.href, 'http://127.0.0.1:25600/admin?tab=settings');
@@ -1197,7 +1195,7 @@ test('v4.2 #11: Official Feedback Center renders above #admin-diagnostics-card a
       schedulePoll() {},
       stopPolling() {},
       routeSeq: 1,
-      state: { auth: { userId: 'u-admin', isAdmin: true }, taxonomies: { loaded: true } },
+      state: { auth: { userId: 'u-admin', isAdmin: true }, routeSeq: 1, taxonomies: { loaded: true } },
       paintAdminUpdateBanner() {},
       selfUpdateLayoutLabel: (v) => v,
       selfUpdateProgressHTML: () => '',
@@ -1434,6 +1432,7 @@ test('v4.2 #11: Official Feedback Center renders above #admin-diagnostics-card a
   const staleCard = hStale.dom.byId.get('admin-feedback-card');
   assert.match(staleCard.innerHTML, /正在连接官方反馈中心…/);
   hStale.ctx.routeSeq += 1;
+  hStale.ctx.state.routeSeq = hStale.ctx.routeSeq;
   resolveStaleStatus(onlinePayload);
   await flushAsync();
   assert.match(staleCard.innerHTML, /正在连接官方反馈中心…/, 'late feedback response after route change must be discarded');
@@ -2054,7 +2053,7 @@ test('§5.6 behavioral contract: renderAdminSettings renders interactive setting
       schedulePoll() {},
       stopPolling() {},
       routeSeq: 1,
-      state: { auth: { userId: 'u-admin', isAdmin: true }, taxonomies: { loaded: true } },
+      state: { auth: { userId: 'u-admin', isAdmin: true }, routeSeq: 1, taxonomies: { loaded: true } },
       paintAdminUpdateBanner() {},
       selfUpdateLayoutLabel: (v) => v,
       selfUpdateProgressHTML: () => '',

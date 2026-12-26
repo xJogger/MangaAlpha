@@ -42,11 +42,32 @@ const BLOCKED_TSC_CODES = new Set([
   'TS2741',
 ]);
 
+// Monotonic per-shard strict type ratchet: shards listed here must maintain
+// zero TS2345 (argument type mismatch) and TS2322 (assignment type mismatch).
+const STRICT_TYPED_SHARDS = new Set([
+  '00-core.js',
+  '31-admin-remote-mounts.js',
+  '90-cover-loader-and-init.js',
+]);
+
+const STRICT_SHARD_EXTRA_TSC_CODES = new Set([
+  'TS2345',
+  'TS2322',
+]);
+
 function isBlockedTscCode(code) {
   if (!code || EXEMPT_TSC_CODES.has(code)) return false;
   if (/^TS1\d{3}$/.test(code)) return true; // All syntax errors
   if (/^TS[56]\d{3}$/.test(code)) return true; // tsconfig / compiler configuration errors
   return BLOCKED_TSC_CODES.has(code);
+}
+
+function isBlockedTscCodeForModule(code, moduleName) {
+  if (isBlockedTscCode(code)) return true;
+  if (moduleName && STRICT_TYPED_SHARDS.has(moduleName) && STRICT_SHARD_EXTRA_TSC_CODES.has(code)) {
+    return true;
+  }
+  return false;
 }
 
 function compareLex(a, b) {
@@ -88,6 +109,55 @@ function readAppJSSource({ srcDir = UI_SRC_DIR, legacyPath = LEGACY_APP_JS } = {
   return fs.readFileSync(legacyPath, 'utf8');
 }
 
+function createHtmlHelpers(escFn) {
+  const esc = typeof escFn === 'function'
+    ? escFn
+    : (val) => (val == null ? '' : String(val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;'));
+  const sym = Symbol('MA.rawHtml');
+  const rawHtml = (trustedStr) => {
+    const value = String(trustedStr == null ? '' : trustedStr);
+    return { [sym]: true, value, toString() { return value; } };
+  };
+  const renderVal = (val) => {
+    if (val == null || val === false) return '';
+    if (typeof val === 'object' && val[sym] === true) return val.value;
+    if (Array.isArray(val)) return val.map(renderVal).join('');
+    return esc(val);
+  };
+  const html = (strings, ...values) => {
+    let out = strings[0] || '';
+    for (let i = 0; i < values.length; i += 1) {
+      out += renderVal(values[i]) + (strings[i + 1] || '');
+    }
+    return out;
+  };
+  return { html, rawHtml };
+}
+
+function stripShardSeamsForSlice(slice) {
+  // Remove self-contained IIFE boundary seams that occur when a unit test extracts
+  // a slice spanning adjacent shards. Production bundles never call this helper.
+  let out = String(slice || '');
+  out = out.replace(/[ \t]*\/\/ <shard-exports>[\s\S]*?\/\/ <\/shard-imports>[ \t]*\n?/g, '\n');
+  out = out.replace(/[ \t]*\/\/ <shard-exports>[\s\S]*$/g, '');
+  out = out.replace(/^[\s\S]*?\/\/ <\/shard-imports>[ \t]*\n?/g, '');
+  return out;
+}
+
+function extractAppJSSlice(startMarker, endMarker, source) {
+  const src = typeof source === 'string' ? source : readAppJSSource();
+  const start = src.indexOf(startMarker);
+  if (start < 0) throw new Error(`missing start marker: ${startMarker}`);
+  const end = endMarker ? src.indexOf(endMarker, start + startMarker.length) : src.length;
+  if (end < 0) throw new Error(`missing end marker: ${endMarker}`);
+  return stripShardSeamsForSlice(src.slice(start, end));
+}
+
 function countLines(text) {
   if (!text) return 0;
   const normalized = text.replace(/\r\n/g, '\n');
@@ -113,7 +183,7 @@ function concatAppJSWithLineMap({ srcDir = UI_SRC_DIR } = {}) {
     const slotCount = normalized.split('\n').length;
     const startLine = cursor;
     const endLine = cursor + slotCount - 1;
-    stats.push({ name, filePath, lines, bytes: Buffer.byteLength(raw, 'utf8') });
+    stats.push({ name, filePath, raw: normalized, lines, bytes: Buffer.byteLength(raw, 'utf8') });
     lineMap.push({ name, filePath, startLine, endLine, lines });
     parts.push(normalized);
     cursor = endLine + 1;
@@ -168,6 +238,11 @@ function checkAppJSBundle({
   for (const mod of bundle.modules) {
     if (mod.lines > maxLines) {
       throw new Error(`UI module ${mod.name} has ${mod.lines} lines (limit: ${maxLines})`);
+    }
+    try {
+      new vm.Script(mod.raw, { filename: mod.name });
+    } catch (err) {
+      throw new Error(`UI module ${mod.name} is not standalone valid JS: ${err.message}`);
     }
   }
   new vm.Script(bundle.combined, { filename: 'app.js' });
@@ -514,7 +589,7 @@ function checkAppJSTypeScript({
         exemptCount += 1;
         continue;
       }
-      if (isBlockedTscCode(diag.code)) {
+      if (isBlockedTscCodeForModule(diag.code, moduleName)) {
         errors.push(record);
       } else {
         ignoredCount += 1;
@@ -839,11 +914,17 @@ function runCLI(argv = process.argv.slice(2)) {
     throw new Error(`Legacy monolithic file still exists: ${opts.legacyPath}`);
   }
   const bundle = concatAppJSWithLineMap({ srcDir: opts.srcDir });
+  const shardSyntaxErrors = [];
   for (const mod of bundle.modules) {
     if (mod.lines > MAX_MODULE_LINES) {
       throw new Error(`UI module ${mod.name} has ${mod.lines} lines (limit: ${MAX_MODULE_LINES})`);
     }
     console.log(`${mod.name}: ${mod.lines} lines`);
+    try {
+      new vm.Script(mod.raw, { filename: mod.name });
+    } catch (err) {
+      shardSyntaxErrors.push(new Error(`UI module ${mod.name} is not standalone valid JS: ${err.message}`));
+    }
   }
 
   let syntaxErr = null;
@@ -854,16 +935,17 @@ function runCLI(argv = process.argv.slice(2)) {
   }
 
   if (opts.syntaxOnly) {
+    if (shardSyntaxErrors.length > 0) throw shardSyntaxErrors[0];
     if (syntaxErr) throw syntaxErr;
     console.log(
-      `OK: ${bundle.modules.length} modules, ${bundle.totalLines} combined lines, syntax valid (max ${MAX_MODULE_LINES} lines/file).`,
+      `OK: ${bundle.modules.length} modules, ${bundle.totalLines} combined lines, all shards standalone valid (max ${MAX_MODULE_LINES} lines/file).`,
     );
     return;
   }
 
-  if (!syntaxErr) {
+  if (shardSyntaxErrors.length === 0 && !syntaxErr) {
     console.log(
-      `OK: ${bundle.modules.length} modules, ${bundle.totalLines} combined lines, syntax valid (max ${MAX_MODULE_LINES} lines/file).`,
+      `OK: ${bundle.modules.length} modules, ${bundle.totalLines} combined lines, all shards standalone valid (max ${MAX_MODULE_LINES} lines/file).`,
     );
   }
 
@@ -908,6 +990,7 @@ function runCLI(argv = process.argv.slice(2)) {
   }
 
   if (!tscInfo) {
+    if (shardSyntaxErrors.length > 0) throw shardSyntaxErrors[0];
     if (syntaxErr) throw syntaxErr;
     console.log('[SKIP] tsc not found; skipped cross-shard TypeScript check (run `bash scripts/build-reader.sh` or set FK115_TSC_BIN to enable).');
     return;
@@ -930,12 +1013,16 @@ function runCLI(argv = process.argv.slice(2)) {
     );
   }
 
+  if (shardSyntaxErrors.length > 0) {
+    throw shardSyntaxErrors[0];
+  }
+
   if (syntaxErr) {
     throw syntaxErr;
   }
 
   console.log(
-    `OK [tsc]: 0 blocked errors (exempt TS2339: ${tscReport.exemptCount}, non-blocking info: ${tscReport.ignoredCount}, via ${tscReport.source}).`,
+    `OK [tsc]: 0 blocked errors (strict shards: ${STRICT_TYPED_SHARDS.size}, exempt TS2339: ${tscReport.exemptCount}, non-blocking info: ${tscReport.ignoredCount}, via ${tscReport.source}).`,
   );
 }
 
@@ -959,9 +1046,15 @@ module.exports = {
   MAX_MODULE_LINES,
   EXEMPT_TSC_CODES,
   BLOCKED_TSC_CODES,
+  STRICT_TYPED_SHARDS,
+  STRICT_SHARD_EXTRA_TSC_CODES,
   isBlockedTscCode,
+  isBlockedTscCodeForModule,
   listAppJSModules,
   readAppJSSource,
+  createHtmlHelpers,
+  stripShardSeamsForSlice,
+  extractAppJSSlice,
   concatAppJSWithLineMap,
   mapConcatLineToModule,
   checkAppJSBundle,

@@ -3,16 +3,12 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const { readAppJSSource, extractAppJSSlice } = require('./ui-bundle.cjs');
 
 const appSource = readAppJSSource();
 
 function extractSlice(startMarker, endMarker, source = appSource) {
-  const start = source.indexOf(startMarker);
-  assert.ok(start >= 0, `missing start marker: ${startMarker}`);
-  const end = endMarker ? source.indexOf(endMarker, start + startMarker.length) : source.length;
-  assert.ok(end > start, `missing end marker: ${endMarker}`);
-  return source.slice(start, end);
+  return extractAppJSSlice(startMarker, endMarker, source);
 }
 
 test('v4.5 3B UI: #f-scrape filter, filter chip label, and detail badge support ambiguous without banner', () => {

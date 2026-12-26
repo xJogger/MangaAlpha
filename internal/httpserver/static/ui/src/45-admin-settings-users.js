@@ -1,5 +1,22 @@
 // INVARIANT(§6.1)
 
+/** @param {MangaAlphaInternal} MA */
+(function (MA) {
+  'use strict';
+
+  // <shard-imports>
+  const { state } = MA;
+  const {
+    api, bytesToMiBInput, closeModal, confirmModal, esc, fmtBytes, fmtMiB, fmtTime,
+    mibInputToBytes, openModal, providerLabel, schedulePoll, stopPolling, toast,
+  } = MA.core;
+  const {
+    bindFeedbackTelemetryControls, bumpCoverVersion,
+    bindAdminRetainedRecordsCard, renderAdminRetainedRecordsCardHTML,
+  } = MA.shelf;
+  const { paintAdminUpdateBanner, runAdminSubRender, jumpToSection } = MA.admin;
+  // </shard-imports>
+
   // --- Admin Cache & Settings Tab ---
 
   function normalizeUpdateVersion(raw) {
@@ -127,7 +144,7 @@
 
   function isSelfUpdatePollingCurrent(tracker) {
     if (!tracker || !tracker.active || state.selfUpdateTracker !== tracker) return false;
-    const curSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+    const curSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
     if (typeof tracker.routeSeq === 'number' && tracker.routeSeq !== curSeq) return false;
     const curUid = (state.auth && state.auth.userId) || '';
     if (tracker.userId && curUid !== tracker.userId) return false;
@@ -159,7 +176,7 @@
     }
     const boundSeq = typeof tracker.routeSeq === 'number'
       ? tracker.routeSeq
-      : (typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0));
+      : ((typeof state === 'object' && state ? (state.routeSeq || 0) : 0));
     const targetVer = tracker.targetVersion;
 
     if (tracker.phase === 'applying') {
@@ -182,7 +199,7 @@
           updateSelfUpdateProgressDOM(st);
           toast(`已升级至 ${st.currentVersion}`);
           setTimeout(() => {
-            const nowSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+            const nowSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
             if (nowSeq === boundSeq) reloadAfterSelfUpdate();
           }, 700);
           return;
@@ -262,7 +279,7 @@
           updateSelfUpdateProgressDOM(st);
           toast(`已升级至 ${st.currentVersion}`);
           setTimeout(() => {
-            const nowSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+            const nowSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
             if (nowSeq === boundSeq) reloadAfterSelfUpdate();
           }, 700);
           return;
@@ -283,7 +300,7 @@
   }
 
   function startSelfUpdateTracking(targetVersion, initialStatus) {
-    const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+    const seq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
     const tracker = {
       active: true,
       phase: 'applying',
@@ -382,10 +399,10 @@
   }
 
   async function renderAdminSettings(body) {
-    const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+    const seq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
     const reqSeq = (state.adminSettingsReqSeq = (state.adminSettingsReqSeq || 0) + 1);
     const uid = state.auth?.userId;
-    const isCurrent = () => (typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0)) === seq
+    const isCurrent = () => ((typeof state === 'object' && state ? (state.routeSeq || 0) : 0)) === seq
       && reqSeq === state.adminSettingsReqSeq
       && body.isConnected !== false
       && state.auth?.userId === uid;
@@ -626,6 +643,10 @@
             <label class="check-row"><input type="checkbox" id="sys-eink-server-offload" name="eink_server_offload_enabled" ${settings.eink_server_offload_enabled !== 'false' && settings.eink_server_offload_enabled !== false ? 'checked' : ''}><span>电纸书服务端实时算力卸载（默认开启）</span></label>
             <div class="field-hint" style="margin:4px 0 0 24px">允许 KOReader 插件与墨水屏专版将仿 KCC 切边、抗摩尔纹与 16 级抖动卸载到服务端实时处理。</div>
           </div>
+          <div>
+            <label class="check-row"><input type="checkbox" id="sys-allow-downstream-mount" name="allow_downstream_mount" ${settings.allow_downstream_mount === 'true' || settings.allow_downstream_mount === true ? 'checked' : ''}><span>允许下游 MangaAlpha 实例挂载本机物理书库（默认关闭）</span></label>
+            <div class="field-hint" style="margin:4px 0 0 24px">开启后，获得「允许远端挂载」授权的下游同族 MangaAlpha 实例可将对应物理书库的整库目录元数据同步过去；具体授权请在「<a href="/admin?tab=users" data-nav style="color:var(--accent)">用户管理</a>」中逐项勾选。</div>
+          </div>
         </div>
         <p style="margin:0 0 8px;font-size:12px;color:var(--text-muted)">请在「书库管理」的「定时任务」中配置定时扫库、元数据刮削与自动补封面。</p>
         <p style="margin:0 0 14px;font-size:12px;color:var(--text-muted)">NSFW 访问权限请在「<a href="/admin?tab=users" data-nav style="color:var(--accent)">用户管理</a>」授予，个人前台显示开关请在「<a href="/account" data-nav style="color:var(--accent)">账号设置</a>」调整。</p>
@@ -860,9 +881,9 @@
       }
       portInput.disabled = true;
       if (portSubmit) portSubmit.disabled = true;
-      const probeRouteSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+      const probeRouteSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
       const isProbeCurrent = () => {
-        const nowSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+        const nowSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
         return nowSeq === probeRouteSeq && listenPortForm.isConnected !== false;
       };
       let redirecting = false;
@@ -995,6 +1016,22 @@
         .forEach((k) => { payload[k] = e.target.elements[k].checked ? 'true' : 'false'; });
       const offloadEl = e.target.elements && e.target.elements.eink_server_offload_enabled;
       payload.eink_server_offload_enabled = offloadEl ? (offloadEl.checked ? 'true' : 'false') : 'true';
+      const allowDownstreamEl = e.target.elements && e.target.elements.allow_downstream_mount;
+      const prevAllowDownstream = settings.allow_downstream_mount === 'true' || settings.allow_downstream_mount === true;
+      const nextAllowDownstream = allowDownstreamEl ? Boolean(allowDownstreamEl.checked) : prevAllowDownstream;
+      if (!prevAllowDownstream && nextAllowDownstream && typeof confirmModal === 'function') {
+        const confirmed = await confirmModal(
+          '开启后，下游已获授权的同族 MangaAlpha 实例将可将你开放「允许远端挂载」的物理书库整库目录元数据同步过去（仍受用户级与书库级权限约束）。确认开启？',
+          { title: '开启下游远端书库挂载', confirmText: '确认开启', danger: false },
+        );
+        if (!confirmed) {
+          if (allowDownstreamEl) allowDownstreamEl.checked = false;
+          return;
+        }
+      }
+      if (allowDownstreamEl) {
+        payload.allow_downstream_mount = nextAllowDownstream ? 'true' : 'false';
+      }
       try {
         await api('/admin/api/settings', { method: 'PUT', body: payload });
         if (state.auth) state.auth.defaultCoverPolicy = payload.default_cover_policy;
@@ -1114,14 +1151,14 @@
   // --- Admin Multi-User Management Tab ---
 
   async function renderAdminUsers(body) {
-    const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+    const seq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
     const reqSeq = (state.adminUsersReqSeq = (state.adminUsersReqSeq || 0) + 1);
     const uid = state.auth?.userId || '';
     const [users, libs] = await Promise.all([
       api('/admin/api/users'),
       api('/admin/api/libraries'),
     ]);
-    const curSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+    const curSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
     if (curSeq !== seq || reqSeq !== state.adminUsersReqSeq || body?.isConnected === false || (state.auth?.userId || '') !== uid) return;
     const userList = Array.isArray(users) ? users : [];
     const topLibs = (Array.isArray(libs) ? libs : []).filter((l) => !l.unionParentId);
@@ -1330,7 +1367,9 @@
     const curMountableSet = new Set(isEdit && Array.isArray(existing.mountableLibraryIds) ? existing.mountableLibraryIds : []);
     const curAllowNSFW = isEdit ? Boolean(existing.allowNsfw) : false;
     const isPhysMountableLib = (l) => Boolean(l && l.providerType !== 'union' && l.providerType !== 'remote_ma' && l.providerType !== 'suwayomi');
+    const isAdminOnlyRemoteLib = (l) => Boolean(l && l.providerType === 'remote_ma');
     const physMountableLibs = topLibs.filter(isPhysMountableLib);
+    const adminOnlyRemoteLibIds = new Set(topLibs.filter(isAdminOnlyRemoteLib).map((l) => l.id));
 
     openModal({
       title: isEdit ? `编辑用户「${existing.username}」` : '新建普通用户',
@@ -1372,15 +1411,17 @@
               ${topLibs.length === 0
                 ? `<div style="font-size:12px;color:var(--text-muted);padding:8px">当前暂无书库，创建书库后可回来勾选。</div>`
                 : topLibs.map((l) => {
+                  const adminOnly = isAdminOnlyRemoteLib(l);
                   const canMountOpt = isPhysMountableLib(l);
-                  const allowedChecked = curAllowedSet.has(l.id);
+                  const allowedChecked = !adminOnly && curAllowedSet.has(l.id);
                   const mountChecked = allowedChecked && curMountableSet.has(l.id);
                   return `
-                  <div class="org-check-item" style="justify-content:space-between;gap:8px;flex-wrap:wrap">
-                    <label style="display:flex;align-items:center;gap:8px;flex:1;min-width:160px;cursor:pointer">
-                      <input type="checkbox" name="usr-lib-id" value="${esc(l.id)}" ${allowedChecked ? 'checked' : ''}>
+                  <div class="org-check-item" style="justify-content:space-between;gap:8px;flex-wrap:wrap${adminOnly ? ';opacity:0.65' : ''}"${adminOnly ? ' data-admin-only-lib="1"' : ''}>
+                    <label style="display:flex;align-items:center;gap:8px;flex:1;min-width:160px;cursor:${adminOnly ? 'not-allowed' : 'pointer'}">
+                      <input type="checkbox" ${adminOnly ? 'data-usr-lib-disabled="remote_ma" disabled' : `name="usr-lib-id"`} value="${esc(l.id)}" ${allowedChecked ? 'checked' : ''}>
                       <span class="org-check-name">${esc(l.name)}</span>
                       <span class="badge">${esc(providerLabel(l.providerType, l.webdavAccountName || l.gdriveAccountName || l.remoteAccountName || ''))}</span>
+                      ${adminOnly ? '<span class="badge badge-warn">仅管理员自用，禁止二次分发</span>' : ''}
                       ${l.enabled === false ? `<span class="badge">全局隐藏</span>` : ''}
                     </label>
                     ${canMountOpt ? `
@@ -1433,17 +1474,19 @@
           const preservedHiddenGrants = isEdit
             ? Array.from(curAllowedSet).filter((lid) => !visibleLibSet.has(lid))
             : [];
-          const pickedVisible = Array.from(document.querySelectorAll('input[name="usr-lib-id"]:checked')).map((el) => el.value);
-          const allowedLibraryIds = allLibraries ? [] : Array.from(new Set([...pickedVisible, ...preservedHiddenGrants]));
+          const pickedVisible = Array.from(document.querySelectorAll('input[name="usr-lib-id"]:checked'))
+            .map((el) => el.value)
+            .filter((lid) => !adminOnlyRemoteLibIds.has(lid));
+          const allowedLibraryIds = allLibraries ? [] : Array.from(new Set([...pickedVisible, ...preservedHiddenGrants])).filter((lid) => !adminOnlyRemoteLibIds.has(lid));
           const allowedVisibleSet = new Set(pickedVisible);
           const preservedHiddenMountable = isEdit
-            ? Array.from(curMountableSet).filter((lid) => !visibleLibSet.has(lid) && (allLibraries || preservedHiddenGrants.includes(lid)))
+            ? Array.from(curMountableSet).filter((lid) => !visibleLibSet.has(lid) && !adminOnlyRemoteLibIds.has(lid) && (allLibraries || preservedHiddenGrants.includes(lid)))
             : [];
           const pickedMountable = allLibraries
-            ? Array.from(document.querySelectorAll('input[name="usr-all-mount"]:checked')).map((el) => el.value)
+            ? Array.from(document.querySelectorAll('input[name="usr-all-mount"]:checked')).map((el) => el.value).filter((lid) => !adminOnlyRemoteLibIds.has(lid))
             : Array.from(document.querySelectorAll('input[name="usr-lib-mount"]:checked'))
               .map((el) => el.value)
-              .filter((lid) => allowedVisibleSet.has(lid));
+              .filter((lid) => allowedVisibleSet.has(lid) && !adminOnlyRemoteLibIds.has(lid));
           const mountableLibraryIds = Array.from(new Set([...pickedMountable, ...preservedHiddenMountable]));
           const allowNsfw = Boolean(document.getElementById('usr-f-nsfw').checked);
           const btn = document.getElementById('usr-f-submit');
@@ -2092,3 +2135,10 @@
       );
     }
   }
+
+  // <shard-exports>
+  Object.assign(MA.admin, {
+    isSelfUpdateBusyState, openSelfUpdateConfirmModal, renderAdminSettings, renderAdminUsers,
+  });
+  // </shard-exports>
+})(window.__MA_INTERNAL__);

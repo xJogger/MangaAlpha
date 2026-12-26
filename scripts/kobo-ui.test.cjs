@@ -2,16 +2,14 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const { readAppJSSource, extractAppJSSlice } = require('./ui-bundle.cjs');
 
 const app = readAppJSSource();
 
 function load(start, end, bindings = {}) {
-  const from = app.indexOf(start);
-  const to = app.indexOf(end, from + start.length);
-  assert.ok(from >= 0 && to > from);
+  const slice = extractAppJSSlice(start, end, app);
   const sandbox = vm.createContext(bindings);
-  vm.runInContext(app.slice(from, to), sandbox);
+  vm.runInContext(slice, sandbox);
   return sandbox;
 }
 
@@ -144,4 +142,128 @@ test('new Kobo device form starts collapsed for empty and populated device lists
     assert.equal(deviceList.innerHTML.includes('尚未配置 Kobo 同步设备'), devices.length === 0);
     assert.deepEqual(counts, [devices.length]);
   }
+});
+
+test('R3-6: confirmRemoteTrafficForKoboIfNeeded skips local/SMB, prompts for all remote providers & mixed unions, and persists ack', async () => {
+  const koboSlice = extractAppJSSlice('  function koboListControls(', '  function isAndroidClient(', app);
+  const addModalsSlice = extractAppJSSlice('  async function openAddSeriesToCollectionModal(', '  async function renderCollections(', app);
+
+  const libsFixture = [
+    { id: 'lib-local', name: '本地库', providerType: 'local' },
+    { id: 'lib-115', name: '115 网盘', providerType: '115' },
+    { id: 'lib-wd', name: 'WebDAV', providerType: 'webdav' },
+    { id: 'lib-gd', name: 'Google Drive', providerType: 'gdrive' },
+    { id: 'lib-rma', name: '同族远端', providerType: 'remote_ma' },
+    { id: 'lib-sw', name: 'Suwayomi', providerType: 'suwayomi' },
+    { id: 'lib-union-local', name: '纯本地联合库', providerType: 'union', unionLayers: [{ providerType: 'local' }] },
+    { id: 'lib-union-mixed', name: '混合远端联合库', providerType: 'union', unionLayers: [{ providerType: 'local' }, { providerType: '115' }] },
+  ];
+
+  const storage = new Map();
+  const confirmCalls = [];
+  let nextConfirmOk = true;
+  let nextRememberChecked = false;
+  const apiCalls = [];
+  const elements = new Map();
+
+  const ctx = vm.createContext({
+    Array, Set, Map, Object, String, Boolean, Promise, encodeURIComponent,
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    state: { libraries: libsFixture, routeSeq: 1 },
+    esc: (v) => String(v == null ? '' : v),
+    toast: () => {},
+    closeModal: () => {},
+    document: { getElementById: (id) => elements.get(id) || null },
+    openModal: ({ onMount }) => {
+      const cancelBtn = { onclick: null };
+      const quickForm = { onsubmit: null };
+      const saveBtn = { disabled: false, onclick: null };
+      elements.set('org-col-pick-cancel', cancelBtn);
+      elements.set('org-col-quick-create', quickForm);
+      elements.set('org-col-pick-save', saveBtn);
+      elements.set('org-rl-pick-cancel', cancelBtn);
+      elements.set('org-rl-quick-create', quickForm);
+      elements.set('org-rl-pick-save', saveBtn);
+      const modalBody = {
+        querySelectorAll: (sel) => (sel.includes('data-pick-col')
+          ? [{ checked: true, getAttribute: () => 'col-kobo' }]
+          : [{ checked: true, getAttribute: () => 'rl-kobo' }]),
+      };
+      onMount(modalBody);
+    },
+    confirmModal: async (msg, opts) => {
+      confirmCalls.push({ msg, opts });
+      if (nextConfirmOk && opts && typeof opts.onRemember === 'function') {
+        opts.onRemember(nextRememberChecked);
+      }
+      return nextConfirmOk;
+    },
+    api: async (url, opts = {}) => {
+      apiCalls.push({ url, method: opts.method || 'GET', body: opts.body });
+      if (url.startsWith('/api/v1/collections?')) {
+        return { content: [{ id: 'col-kobo', name: 'Kobo 收藏夹', koboSync: true, seriesIds: [] }] };
+      }
+      if (url.startsWith('/api/v1/readlists?')) {
+        return { content: [{ id: 'rl-kobo', name: 'Kobo 列表', koboSync: true, bookIds: [] }] };
+      }
+      return {};
+    },
+  });
+
+  vm.runInContext(addModalsSlice + '\n' + koboSlice, ctx);
+
+  // 1. Pure local & pure-local union never prompt
+  assert.equal(await ctx.confirmRemoteTrafficForKoboIfNeeded({ libraryIds: ['lib-local'] }), true);
+  assert.equal(await ctx.confirmRemoteTrafficForKoboIfNeeded({ libraryIds: ['lib-union-local'] }), true);
+  assert.equal(confirmCalls.length, 0, 'pure local/SMB libraries must never prompt');
+
+  // 2. Every non-local provider and mixed remote union prompts
+  for (const libID of ['lib-115', 'lib-wd', 'lib-gd', 'lib-rma', 'lib-sw', 'lib-union-mixed']) {
+    const before = confirmCalls.length;
+    nextConfirmOk = true;
+    nextRememberChecked = false;
+    assert.equal(await ctx.confirmRemoteTrafficForKoboIfNeeded({ libraryIds: [libID] }), true);
+    assert.equal(confirmCalls.length, before + 1, `${libID} must trigger remote traffic prompt`);
+    assert.equal(confirmCalls.at(-1).opts.checkboxLabel, '以后不再提示');
+  }
+
+  // 3. Entry point A (#kobo-list-sync): cancelling aborts PATCH and restores checkbox
+  const toggle = { checked: true, disabled: false };
+  const convert = { hidden: true };
+  const panel = { querySelector: (sel) => (sel === '#kobo-list-sync' ? toggle : convert) };
+  ctx.bindKoboListControls(panel, 'collections', 'col-1', () => true, { libraryIds: ['lib-115'] });
+  nextConfirmOk = false;
+  apiCalls.length = 0;
+  await toggle.onchange();
+  assert.equal(toggle.checked, false, 'cancelling remote traffic confirm must uncheck #kobo-list-sync');
+  assert.equal(apiCalls.length, 0, 'cancelling must not PATCH koboSync');
+
+  // 4. Entry point B (openAddSeriesToCollectionModal / openAddBookToReadListModal):
+  //    adding remote series/book into koboSync=true list prompts; cancel blocks PATCH
+  nextConfirmOk = false;
+  await ctx.openAddSeriesToCollectionModal('ser-1', 'Remote Series', null, { libraryId: 'lib-sw' });
+  apiCalls.length = 0;
+  await elements.get('org-col-pick-save').onclick();
+  assert.equal(apiCalls.length, 0, 'cancelling confirm must abort collection PATCH');
+
+  // 5. Checking "以后不再提示" writes fk115_kobo_remote_traffic_ack=1 and silences future prompts
+  nextConfirmOk = true;
+  nextRememberChecked = true;
+  await ctx.openAddBookToReadListModal('book-1', 'Remote Book', null, { libraryId: 'lib-rma' });
+  const beforeAckPrompts = confirmCalls.length;
+  await elements.get('org-rl-pick-save').onclick();
+  assert.equal(confirmCalls.length, beforeAckPrompts + 1);
+  assert.equal(storage.get('fk115_kobo_remote_traffic_ack'), '1');
+  assert.equal(apiCalls.some((c) => c.url === '/api/v1/readlists/rl-kobo' && c.method === 'PATCH'), true);
+
+  // Subsequent remote Kobo toggle proceeds silently with 0 prompts
+  const afterAckPrompts = confirmCalls.length;
+  toggle.checked = true;
+  await toggle.onchange();
+  assert.equal(confirmCalls.length, afterAckPrompts, 'acked user must not be prompted again');
+  assert.equal(apiCalls.some((c) => c.url === '/api/v1/collections/col-1' && c.method === 'PATCH'), true);
 });

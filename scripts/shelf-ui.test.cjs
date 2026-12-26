@@ -2,15 +2,12 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { test } = require('node:test');
 const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const { readAppJSSource, extractAppJSSlice, createHtmlHelpers } = require('./ui-bundle.cjs');
 
 const source = readAppJSSource();
 
 function extractSlice(startMarker, endMarker) {
-  const start = source.indexOf(startMarker);
-  const end = source.indexOf(endMarker, start);
-  assert.ok(start >= 0 && end > start, `missing slice ${startMarker} -> ${endMarker}`);
-  return source.slice(start, end);
+  return extractAppJSSlice(startMarker, endMarker, source);
 }
 
 const helpersSource = [
@@ -801,6 +798,7 @@ test('a stale route observer cannot clear the new route shelf observer', async (
   const newObserver = { disconnect() {} };
   h.ctx.state.shelfObserver = newObserver;
   h.ctx.routeSeq = 2;
+  h.ctx.state.routeSeq = 2;
   oldObserver.cb([{ isIntersecting: true }]);
 
   assert.equal(h.ctx.state.shelfObserver, newObserver);
@@ -1252,6 +1250,7 @@ test('single-library merged cards and legacy detail bookmarks request all visibl
     URLSearchParams,
     location: { search: '?versions=1&library_id=legacy-lib' },
     routeSeq: 1,
+    ...createHtmlHelpers(),
     document: { getElementById: () => box },
     api: async (path) => {
       requests.push(path);
@@ -2729,6 +2728,7 @@ test('P3A main site merges per-user localStorage pending progress, replays idemp
     routeSeq: 1,
     currentUserId: () => (ctx.state.auth.authenticated ? ctx.state.auth.userId : ''),
     esc: (v) => String(v ?? ''),
+    ...createHtmlHelpers((v) => String(v ?? '')),
     mergedWorks: () => false,
     seriesVersionURL: (id) => `/series/${id}`,
     coverThumbURL: (t, id) => `/${t}/${id}`,
@@ -3487,8 +3487,9 @@ test('bindBackdropDismiss prevents drag-out accidental close and Escape stack un
     Promise, Boolean, String,
     routeSeq: 1,
     activeActionMenu: null,
-    state: { auth: { userId: 'u1' } },
+    state: { auth: { userId: 'u1' }, routeSeq: 1 },
     esc: (v) => String(v == null ? '' : v),
+    ...createHtmlHelpers((v) => String(v == null ? '' : v)),
     focusIfDesktop: () => {},
   });
   vm.runInContext(modalSlice + '\n' + confirmSlice, ctx);

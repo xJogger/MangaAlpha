@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const { readAppJSSource, extractAppJSSlice } = require('./ui-bundle.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const APP_CSS_PATH = path.join(ROOT, 'internal/httpserver/static/ui/app.css');
@@ -21,11 +21,7 @@ const applyHostSource = fs.readFileSync(APPLY_HOST_PATH, 'utf8');
 const bridgeSource = fs.readFileSync(BRIDGE_TS_PATH, 'utf8');
 
 function extractSlice(startMarker, endMarker, source = appSource) {
-  const start = source.indexOf(startMarker);
-  if (start < 0) throw new Error(`missing start marker: ${startMarker}`);
-  const end = source.indexOf(endMarker, start + startMarker.length);
-  if (end < 0) throw new Error(`missing end marker: ${endMarker}`);
-  return source.slice(start, end);
+  return extractAppJSSlice(startMarker, endMarker, source);
 }
 
 function parseTagAttrs(raw) {
@@ -2948,7 +2944,7 @@ test('v4.5.1 Watch UI: create/edit library modals probe mount support, toggle/di
 
 test('v4.5.1 Sources Tab CD2 Card: collapsed default, status badges, test connection mount points, mapping CRUD excluding union, and save', async () => {
   const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
-  const sourcesSlice = extractSlice('  let sourcesRenderSeq = 0;', '  function openWebDAVModal(');
+  const sourcesSlice = extractSlice('  let sourcesRenderSeq = 0;', '  // --- Admin Libraries Tab ---');
 
   const requests = [];
   const toasts = [];
@@ -3363,7 +3359,7 @@ test('v4.5.1 R2-P2-1: openSweepModal refreshes cards after partial watch failure
 
 test('v4.5.1 R2-P2-2 & R2-Nit-1: CD2 token/clearToken mutual exclusion and load-failure disables save button', async () => {
   const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
-  const sourcesSlice = extractSlice('  let sourcesRenderSeq = 0;', '  function openWebDAVModal(');
+  const sourcesSlice = extractSlice('  let sourcesRenderSeq = 0;', '  // --- Admin Libraries Tab ---');
 
   const requests = [];
   const { doc, makeContainer } = createFakeDOM();

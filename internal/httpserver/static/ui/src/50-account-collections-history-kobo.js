@@ -1,12 +1,34 @@
+/** @param {MangaAlphaInternal} MA */
+(function (MA) {
+  'use strict';
+
+  // <shard-imports>
+  const { state } = MA;
+  const {
+    CHUNKED_UPLOAD_THRESHOLD, api, bindDisplayPrefControls, closeModal, confirmModal,
+    copyTextSafeGlobal, displayPrefCardHTML, ensureLibrariesLoaded, esc,
+    fmtBgmCollectionType, fmtBytes, fmtMiB, fmtTime, focusIfDesktop, librarySourceText,
+    mergedWorks, navigate, openModal, providerLabel, renderShell, resetDisplayPrefs,
+    seriesVersionURL, toast, uploadFileInChunks, xhrUploadFormData,
+  } = MA.core;
+  const { bumpCoverVersion, coverThumbURL } = MA.shelf;
+  /** @type {MACoreNamespace['isAccessRevokedError']} */
+  const isAccessRevokedError = (...args) => MA.core.isAccessRevokedError(...args);
+  /** @type {MAShelfNamespace['mergePendingBookProgress']} */
+  const mergePendingBookProgress = (...args) => MA.shelf.mergePendingBookProgress(...args);
+  /** @type {MAShelfNamespace['pendingSeriesCardOverlay']} */
+  const pendingSeriesCardOverlay = (...args) => MA.shelf.pendingSeriesCardOverlay(...args);
+  // </shard-imports>
+
   // --- Collections & ReadLists Views ---
 
   async function loadSeriesCollectionsBar(seriesID) {
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const bar = document.getElementById('series-collections-bar');
     if (!bar) return;
     try {
       const items = await api(`/api/v1/series/${encodeURIComponent(seriesID)}/collections`);
-      if (seq !== routeSeq || !bar.isConnected) return;
+      if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0) || !bar.isConnected) return;
       if (!items || !items.length) {
         bar.style.display = 'none';
         bar.innerHTML = '';
@@ -19,12 +41,12 @@
   }
 
   async function loadBookReadListsBar(bookID) {
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const bar = document.getElementById('book-readlists-bar');
     if (!bar) return;
     try {
       const items = await api(`/api/v1/books/${encodeURIComponent(bookID)}/readlists`);
-      if (seq !== routeSeq || !bar.isConnected) return;
+      if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0) || !bar.isConnected) return;
       if (!items || !items.length) {
         bar.style.display = 'none';
         bar.innerHTML = '';
@@ -36,7 +58,7 @@
     } catch (_) {}
   }
 
-  function openCollectionFormModal(existing, onSaved) {
+  function openCollectionFormModal(existing, onSaved, opts = {}) {
     const isEdit = !!existing;
     openModal({
       title: isEdit ? '编辑收藏夹' : '新建收藏夹',
@@ -72,11 +94,22 @@
           btn.disabled = true;
           try {
             if (isEdit) {
+              const nextKoboSync = Boolean(document.getElementById('org-col-kobo').checked);
+              if (!existing.koboSync && nextKoboSync && typeof confirmRemoteTrafficForKoboIfNeeded === 'function') {
+                const ok = await confirmRemoteTrafficForKoboIfNeeded({
+                  libraryIds: Array.isArray(opts.libraryIds) ? opts.libraryIds : [],
+                  libraries: opts.libraries,
+                });
+                if (!ok) {
+                  btn.disabled = false;
+                  return;
+                }
+              }
               await api(`/api/v1/collections/${encodeURIComponent(existing.id)}`, {
                 method: 'PATCH',
                 body: { name, ordered,
-                  ...(Boolean(existing.koboSync) !== document.getElementById('org-col-kobo').checked
-                    ? { koboSync: document.getElementById('org-col-kobo').checked } : {}),
+                  ...(Boolean(existing.koboSync) !== nextKoboSync
+                    ? { koboSync: nextKoboSync } : {}),
                 },
               });
               toast('收藏夹已更新');
@@ -98,7 +131,7 @@
     });
   }
 
-  function openReadListFormModal(existing, onSaved) {
+  function openReadListFormModal(existing, onSaved, opts = {}) {
     const isEdit = !!existing;
     openModal({
       title: isEdit ? '编辑阅读列表' : '新建阅读列表',
@@ -139,11 +172,22 @@
           btn.disabled = true;
           try {
             if (isEdit) {
+              const nextKoboSync = Boolean(document.getElementById('org-rl-kobo').checked);
+              if (!existing.koboSync && nextKoboSync && typeof confirmRemoteTrafficForKoboIfNeeded === 'function') {
+                const ok = await confirmRemoteTrafficForKoboIfNeeded({
+                  libraryIds: Array.isArray(opts.libraryIds) ? opts.libraryIds : [],
+                  libraries: opts.libraries,
+                });
+                if (!ok) {
+                  btn.disabled = false;
+                  return;
+                }
+              }
               await api(`/api/v1/readlists/${encodeURIComponent(existing.id)}`, {
                 method: 'PATCH',
                 body: { name, summary, ordered,
-                  ...(Boolean(existing.koboSync) !== document.getElementById('org-rl-kobo').checked
-                    ? { koboSync: document.getElementById('org-rl-kobo').checked } : {}),
+                  ...(Boolean(existing.koboSync) !== nextKoboSync
+                    ? { koboSync: nextKoboSync } : {}),
                 },
               });
               toast('阅读列表已更新');
@@ -165,7 +209,7 @@
     });
   }
 
-  async function openAddSeriesToCollectionModal(seriesID, seriesTitle, onChanged) {
+  async function openAddSeriesToCollectionModal(seriesID, seriesTitle, onChanged, opts = {}) {
     let collections = [];
     try {
       const page = await api('/api/v1/collections?unpaged=true&sort=name,asc');
@@ -233,6 +277,29 @@
           btn.disabled = true;
           try {
             const boxes = Array.from(body.querySelectorAll('input[data-pick-col]'));
+            const addingToKoboSynced = boxes.some((box) => {
+              const cid = box.getAttribute('data-pick-col');
+              if (!box.checked || initialSet.has(cid)) return false;
+              const col = collections.find((x) => x.id === cid);
+              return Boolean(col && col.koboSync);
+            });
+            if (addingToKoboSynced && typeof confirmRemoteTrafficForKoboIfNeeded === 'function') {
+              let targetLibID = String(opts.libraryId || '').trim();
+              if (!targetLibID && typeof api === 'function') {
+                try {
+                  const sInfo = await api(`/api/v1/series/${encodeURIComponent(seriesID)}`);
+                  targetLibID = String(sInfo?.libraryId || '').trim();
+                } catch (_) {}
+              }
+              const ok = await confirmRemoteTrafficForKoboIfNeeded({
+                libraryIds: targetLibID ? [targetLibID] : [],
+                libraries: opts.libraries,
+              });
+              if (!ok) {
+                btn.disabled = false;
+                return;
+              }
+            }
             let changed = 0;
             for (const box of boxes) {
               const cid = box.getAttribute('data-pick-col');
@@ -262,7 +329,7 @@
     });
   }
 
-  async function openAddBookToReadListModal(bookID, bookName, onChanged) {
+  async function openAddBookToReadListModal(bookID, bookName, onChanged, opts = {}) {
     let readlists = [];
     try {
       const page = await api('/api/v1/readlists?unpaged=true&sort=name,asc');
@@ -330,6 +397,29 @@
           btn.disabled = true;
           try {
             const boxes = Array.from(body.querySelectorAll('input[data-pick-rl]'));
+            const addingToKoboSynced = boxes.some((box) => {
+              const rid = box.getAttribute('data-pick-rl');
+              if (!box.checked || initialSet.has(rid)) return false;
+              const rl = readlists.find((x) => x.id === rid);
+              return Boolean(rl && rl.koboSync);
+            });
+            if (addingToKoboSynced && typeof confirmRemoteTrafficForKoboIfNeeded === 'function') {
+              let targetLibID = String(opts.libraryId || '').trim();
+              if (!targetLibID && typeof api === 'function') {
+                try {
+                  const bInfo = await api(`/api/v1/books/${encodeURIComponent(bookID)}`);
+                  targetLibID = String(bInfo?.libraryId || '').trim();
+                } catch (_) {}
+              }
+              const ok = await confirmRemoteTrafficForKoboIfNeeded({
+                libraryIds: targetLibID ? [targetLibID] : [],
+                libraries: opts.libraries,
+              });
+              if (!ok) {
+                btn.disabled = false;
+                return;
+              }
+            }
             let changed = 0;
             for (const box of boxes) {
               const rid = box.getAttribute('data-pick-rl');
@@ -360,7 +450,7 @@
   }
 
   async function renderCollections() {
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     document.title = '收藏夹 · MangaAlpha';
     const sp = new URLSearchParams(location.search);
     const search = (sp.get('search') || '').trim();
@@ -369,7 +459,7 @@
       const qs = new URLSearchParams({ size: '100', sort: 'name,asc' });
       if (search) qs.set('search', search);
       const page = await api(`/api/v1/collections?${qs.toString()}`);
-      if (seq !== routeSeq) return;
+      if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return;
       const items = (page && page.content) || [];
       const content = document.getElementById('page-content');
       if (!content) return;
@@ -423,13 +513,13 @@
       const emptyBtn = document.getElementById('btn-empty-create-col');
       if (emptyBtn) emptyBtn.onclick = openCreate;
     } catch (err) {
-      if (seq !== routeSeq) return;
+      if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return;
       toast(err.message, 'error');
     }
   }
 
   async function renderCollectionDetail(collectionID, { signal = null, throwOnAccessError = false, throwOnError = false } = {}) {
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     renderShell('collections', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载收藏夹…</p></div>`);
     try {
       const reqOpts = signal ? { signal } : undefined;
@@ -438,7 +528,7 @@
         api(`/api/v1/collections/${encodeURIComponent(collectionID)}/series?unpaged=true`, reqOpts),
         ensureLibrariesLoaded(),
       ]);
-      if (seq !== routeSeq) return;
+      if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return;
       const items = (seriesPage && seriesPage.content) || [];
       document.title = `${col.name} · 收藏夹 · MangaAlpha`;
       const content = document.getElementById('page-content');
@@ -520,8 +610,9 @@
         </section>
       `;
 
-      bindKoboListControls(content, 'collections', collectionID, () => seq === routeSeq);
-      document.getElementById('btn-edit-col').onclick = () => openCollectionFormModal(col, () => renderCollectionDetail(collectionID));
+      const colLibraryIds = Array.from(new Set(items.map((s) => s && s.libraryId).filter(Boolean)));
+      bindKoboListControls(content, 'collections', collectionID, () => seq === (typeof state === 'object' && state ? state.routeSeq : 0), { libraryIds: colLibraryIds });
+      document.getElementById('btn-edit-col').onclick = () => openCollectionFormModal(col, () => renderCollectionDetail(collectionID), { libraryIds: colLibraryIds });
       const deleteColBtn = document.getElementById('btn-delete-col');
       deleteColBtn.onclick = async () => {
         if (!(await confirmModal(`确定删除收藏夹「${col.name}」？这不会删除其中的漫画文件。`, { title: '删除收藏夹', confirmText: '确认删除' }))) return;
@@ -561,7 +652,7 @@
         };
       });
     } catch (err) {
-      if (seq !== routeSeq) return;
+      if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return;
       if (throwOnError || (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err))) throw err;
       document.title = 'MangaAlpha';
       const content = document.getElementById('page-content');
@@ -574,7 +665,7 @@
   }
 
   async function renderReadLists() {
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     document.title = '阅读列表 · MangaAlpha';
     const sp = new URLSearchParams(location.search);
     const search = (sp.get('search') || '').trim();
@@ -583,7 +674,7 @@
       const qs = new URLSearchParams({ size: '100', sort: 'name,asc' });
       if (search) qs.set('search', search);
       const page = await api(`/api/v1/readlists?${qs.toString()}`);
-      if (seq !== routeSeq) return;
+      if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return;
       const items = (page && page.content) || [];
       const content = document.getElementById('page-content');
       if (!content) return;
@@ -637,17 +728,17 @@
       const emptyBtn = document.getElementById('btn-empty-create-rl');
       if (emptyBtn) emptyBtn.onclick = openCreate;
     } catch (err) {
-      if (seq !== routeSeq) return;
+      if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return;
       toast(err.message, 'error');
     }
   }
 
   let readListRenderSeq = 0;
   async function renderReadListDetail(readListID, { silent = false, signal = null, throwOnAccessError = false, throwOnError = false } = {}) {
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const rlSeq = ++readListRenderSeq;
     const startPath = location.pathname;
-    const isCurrent = () => seq === routeSeq && rlSeq === readListRenderSeq && location.pathname === startPath;
+    const isCurrent = () => seq === (typeof state === 'object' && state ? state.routeSeq : 0) && rlSeq === readListRenderSeq && location.pathname === startPath;
     const prevScrollX = typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
     const prevScrollY = typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
     if (!silent) renderShell('readlists', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载阅读列表…</p></div>`);
@@ -734,8 +825,9 @@
         </section>
       `;
 
-      bindKoboListControls(content, 'readlists', readListID, () => seq === routeSeq);
-      document.getElementById('btn-edit-rl').onclick = () => openReadListFormModal(rl, () => renderReadListDetail(readListID));
+      const rlLibraryIds = Array.from(new Set(books.map((b) => b && b.libraryId).filter(Boolean)));
+      bindKoboListControls(content, 'readlists', readListID, () => seq === (typeof state === 'object' && state ? state.routeSeq : 0), { libraryIds: rlLibraryIds });
+      document.getElementById('btn-edit-rl').onclick = () => openReadListFormModal(rl, () => renderReadListDetail(readListID), { libraryIds: rlLibraryIds });
       const deleteRlBtn = document.getElementById('btn-delete-rl');
       deleteRlBtn.onclick = async () => {
         if (!(await confirmModal(`确定删除阅读列表「${rl.name}」？这不会删除其中的漫画文件。`, { title: '删除阅读列表', confirmText: '确认删除' }))) return;
@@ -935,7 +1027,7 @@
   let historyRenderSeq = 0;
 
   async function renderHistory({ silent = false, signal = null, throwOnAccessError = false, throwOnError = false } = {}) {
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const hSeq = ++historyRenderSeq;
     const prevScrollX = typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
     const prevScrollY = typeof window !== 'undefined' && typeof window.scrollY === 'number' ? window.scrollY : 0;
@@ -974,7 +1066,7 @@
     let totalBooks = 0;
     let loadingMore = false;
 
-    const isCurrent = () => seq === routeSeq && hSeq === historyRenderSeq;
+    const isCurrent = () => seq === (typeof state === 'object' && state ? state.routeSeq : 0) && hSeq === historyRenderSeq;
     const tzOffset = -new Date().getTimezoneOffset();
     const fetchPage = async (pageIdx) => {
       const url = `/admin/api/bookshelf/history?page=${pageIdx}&size=${PAGE_SIZE}&tz_offset=${tzOffset}&merge_bangumi=${mergedWorks() ? '1' : '0'}${search ? '&search=' + encodeURIComponent(search) : ''}`;
@@ -1214,7 +1306,7 @@
       state.historyView = { key: historyViewKey, pages: Math.max(1, nextPage) };
       paint();
     } catch (err) {
-      if (seq !== routeSeq || hSeq !== historyRenderSeq) return;
+      if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0) || hSeq !== historyRenderSeq) return;
       if (throwOnError || (throwOnAccessError && typeof isAccessRevokedError === 'function' && isAccessRevokedError(err))) throw err;
       if (!silent) {
         document.title = 'MangaAlpha';
@@ -1239,8 +1331,8 @@
   }
 
   async function renderKoboSend() {
-    const seq = routeSeq;
-    const isCurrent = () => seq === routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
+    const isCurrent = () => seq === (typeof state === 'object' && state ? state.routeSeq : 0);
     document.title = '发送到 Kobo · MangaAlpha';
     renderShell('account', `
       <div class="section-head">
@@ -1689,11 +1781,96 @@
       <button type="button" class="btn btn-sm" id="kobo-preconvert" ${enabled ? '' : 'hidden'}>预先转换</button>`;
   }
 
-  function bindKoboListControls(panel, kind, id, isCurrent) {
+  const KOBO_REMOTE_TRAFFIC_ACK_KEY = 'fk115_kobo_remote_traffic_ack';
+
+  function isKoboRemoteTrafficLibrary(lib, allLibs) {
+    if (!lib || typeof lib !== 'object') return false;
+    if (lib.requiresRemoteTrafficPrompt === true || lib.hasRemoteLayer === true || lib.hasRemoteSource === true) return true;
+    if (lib.requiresRemoteTrafficPrompt === false) return false;
+    const pt = String(lib.providerType || '').trim().toLowerCase();
+    if (!pt || pt === 'local') return false;
+    if (pt === '115' || pt === 'webdav' || pt === 'gdrive' || pt === 'remote_ma' || pt === 'suwayomi') return true;
+    if (pt === 'union') {
+      const layers = Array.isArray(lib.unionLayers) ? lib.unionLayers : [];
+      if (layers.length > 0) return layers.some((ly) => isKoboRemoteTrafficLibrary(ly, allLibs));
+      if (Array.isArray(allLibs) && lib.id) {
+        const members = allLibs.filter((m) => m && m.unionParentId === lib.id);
+        if (members.length > 0) return members.some((m) => isKoboRemoteTrafficLibrary(m, allLibs));
+      }
+    }
+    return false;
+  }
+
+  async function confirmRemoteTrafficForKoboIfNeeded({ libraryIds = [], libraries = null } = {}) {
+    const uniqueIDs = Array.from(new Set((Array.isArray(libraryIds) ? libraryIds : []).filter(Boolean)));
+    if (uniqueIDs.length === 0) return true;
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage.getItem(KOBO_REMOTE_TRAFFIC_ACK_KEY) === '1') {
+        return true;
+      }
+    } catch (_) {}
+
+    let allLibs = Array.isArray(libraries) ? libraries : null;
+    if (!allLibs) {
+      if (typeof state === 'object' && state && Array.isArray(state.libraries) && state.libraries.length > 0) {
+        allLibs = state.libraries;
+      } else if (typeof ensureLibrariesLoaded === 'function') {
+        try {
+          await ensureLibrariesLoaded();
+          allLibs = (typeof state === 'object' && state && Array.isArray(state.libraries)) ? state.libraries : [];
+        } catch (_) {
+          allLibs = [];
+        }
+      } else {
+        allLibs = [];
+      }
+    }
+    const byID = new Map(allLibs.filter((l) => l && l.id).map((l) => [l.id, l]));
+    const matched = uniqueIDs.map((id) => byID.get(id)).filter(Boolean);
+    const remoteLibs = matched.filter((lib) => isKoboRemoteTrafficLibrary(lib, allLibs));
+    if (remoteLibs.length === 0) return true;
+
+    if (typeof confirmModal !== 'function') return true;
+    const names = remoteLibs.map((lib) => lib.name || lib.id).slice(0, 4).join('、');
+    const suffix = remoteLibs.length > 4 ? ` 等 ${remoteLibs.length} 个远端书库` : '';
+    let rememberChecked = false;
+    const ok = await confirmModal(
+      `检测到所选内容包含非本地/SMB 远端书库（${names}${suffix}）。开启或加入 Kobo 同步后，转换与下发会按需读取远端存储流量，确认继续？`,
+      {
+        title: '远端书库 Kobo 同步提示',
+        confirmText: '确认继续',
+        cancelText: '取消',
+        danger: false,
+        checkboxLabel: '以后不再提示',
+        checkboxId: 'kobo-remote-traffic-ack',
+        onRemember: (checked) => { rememberChecked = Boolean(checked); },
+      },
+    );
+    if (ok && rememberChecked) {
+      try {
+        if (typeof localStorage !== 'undefined') localStorage.setItem(KOBO_REMOTE_TRAFFIC_ACK_KEY, '1');
+      } catch (_) {}
+    }
+    return ok;
+  }
+
+  function bindKoboListControls(panel, kind, id, isCurrent, opts = {}) {
     const toggle = panel.querySelector('#kobo-list-sync');
     const convert = panel.querySelector('#kobo-preconvert');
     toggle.onchange = async () => {
       const koboSync = toggle.checked;
+      if (koboSync && typeof confirmRemoteTrafficForKoboIfNeeded === 'function') {
+        toggle.disabled = true;
+        const ok = await confirmRemoteTrafficForKoboIfNeeded({
+          libraryIds: Array.isArray(opts.libraryIds) ? opts.libraryIds : [],
+          libraries: opts.libraries,
+        });
+        if (!ok) {
+          toggle.checked = false;
+          toggle.disabled = false;
+          return;
+        }
+      }
       toggle.disabled = true;
       try {
         await api(`/api/v1/${kind}/${encodeURIComponent(id)}`, { method: 'PATCH', body: { koboSync }, isCurrent });
@@ -1952,7 +2129,7 @@
   }
 
   async function renderAccountPage() {
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const uid = state.auth?.userId || '';
     document.title = '账号设置 · MangaAlpha';
     renderShell('account', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在加载账号设置…</p></div>`);
@@ -1963,7 +2140,7 @@
         api('/admin/api/auth/api-keys'),
         api('/admin/api/bangumi/tracker?limit=20').catch(() => null),
       ]);
-      if (seq !== routeSeq || (state.auth?.userId || '') !== uid) return;
+      if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0) || (state.auth?.userId || '') !== uid) return;
       const content = document.getElementById('page-content');
       if (!content) return;
 
@@ -2279,7 +2456,7 @@
         </section>
       `;
 
-      const isCurrent = () => seq === routeSeq && state.auth?.userId === uid && content.isConnected !== false;
+      const isCurrent = () => seq === (typeof state === 'object' && state ? state.routeSeq : 0) && state.auth?.userId === uid && content.isConnected !== false;
       const accLogoutBtn = document.getElementById('acc-logout-btn');
       if (accLogoutBtn) {
         accLogoutBtn.onclick = async (ev) => {
@@ -2334,7 +2511,7 @@
         syncBandwidth(true);
         try {
           const response = await api('/admin/api/me/preferences', { method: 'PUT', body });
-          if (seq === routeSeq && state.auth.userId === uid) preferences = response.preferences;
+          if (seq === (typeof state === 'object' && state ? state.routeSeq : 0) && state.auth.userId === uid) preferences = response.preferences;
         } catch (err) {
           toast(err.message, 'error');
         } finally {
@@ -2405,7 +2582,7 @@
         const saveHiddenLibraries = async (nextHiddenIds) => {
           if (savingLibPrefs) return;
           const startUser = state.auth.userId || '';
-          const startSeq = routeSeq;
+          const startSeq = (typeof state === 'object' && state ? state.routeSeq : 0);
           savingLibPrefs = true;
           setLibControlsDisabled(true);
           try {
@@ -2413,7 +2590,7 @@
               method: 'PUT',
               body: { hiddenLibraryIds: nextHiddenIds },
             });
-            if (startSeq !== routeSeq || (state.auth.userId || '') !== startUser) return;
+            if (startSeq !== (typeof state === 'object' && state ? state.routeSeq : 0) || (state.auth.userId || '') !== startUser) return;
             const persistedHidden = (res && Array.isArray(res.hiddenLibraryIds)) ? res.hiddenLibraryIds : nextHiddenIds;
             lastHiddenIds = persistedHidden.slice();
             state.auth.hasHiddenLibraries = persistedHidden.length > 0;
@@ -2421,7 +2598,7 @@
             state.taxonomies.loaded = false;
             try {
               const latestLibs = await api('/api/v1/libraries');
-              if (startSeq === routeSeq && (state.auth.userId || '') === startUser) {
+              if (startSeq === (typeof state === 'object' && state ? state.routeSeq : 0) && (state.auth.userId || '') === startUser) {
                 state.libraries = latestLibs || [];
               }
             } catch (_) {}
@@ -2433,12 +2610,12 @@
                   : `已保存书库显示设置（已隐藏 ${persistedHidden.length} 个）`),
             );
           } catch (err) {
-            if (startSeq === routeSeq && (state.auth.userId || '') === startUser) {
+            if (startSeq === (typeof state === 'object' && state ? state.routeSeq : 0) && (state.auth.userId || '') === startUser) {
               toast(err.message, 'error');
             }
           } finally {
             savingLibPrefs = false;
-            if (startSeq === routeSeq && (state.auth.userId || '') === startUser) {
+            if (startSeq === (typeof state === 'object' && state ? state.routeSeq : 0) && (state.auth.userId || '') === startUser) {
               syncLibFilterUI(lastHiddenIds);
               setLibControlsDisabled(false);
             }
@@ -2531,13 +2708,13 @@
       document.getElementById('acc-ak-create').onclick = async () => {
         const name = document.getElementById('acc-ak-name').value.trim();
         if (!name) { toast('请填写 API Key 备注名称', 'error'); return; }
-        const startSeq = routeSeq;
+        const startSeq = (typeof state === 'object' && state ? state.routeSeq : 0);
         const startUser = state.auth.userId || '';
         try {
           const res = await api('/admin/api/auth/api-keys', { method: 'POST', body: { name } });
-          if (startSeq !== routeSeq || (state.auth.userId || '') !== startUser) return;
+          if (startSeq !== (typeof state === 'object' && state ? state.routeSeq : 0) || (state.auth.userId || '') !== startUser) return;
           await renderAccountPage();
-          if (startSeq !== routeSeq || (state.auth.userId || '') !== startUser) return;
+          if (startSeq !== (typeof state === 'object' && state ? state.routeSeq : 0) || (state.auth.userId || '') !== startUser) return;
           const rev = document.getElementById('acc-ak-revealed');
           if (rev) {
             rev.style.display = '';
@@ -2692,7 +2869,18 @@
         });
       }
     } catch (err) {
-      if (seq !== routeSeq) return;
+      if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return;
       toast(err.message, 'error');
     }
   }
+
+  // <shard-exports>
+  Object.assign(MA.core, { isAndroidClient, isAndroidLocalClient, androidSettingsLink });
+  Object.assign(MA.shelf, {
+    loadSeriesCollectionsBar, loadBookReadListsBar, openAddSeriesToCollectionModal,
+    openAddBookToReadListModal, confirmRemoteTrafficForKoboIfNeeded,
+    renderCollections, renderCollectionDetail, renderReadLists, renderReadListDetail,
+    renderHistory, renderKoboSend, renderAccountPage,
+  });
+  // </shard-exports>
+})(window.__MA_INTERNAL__);

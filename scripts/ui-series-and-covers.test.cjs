@@ -10,6 +10,8 @@ const {
   MAX_MODULE_LINES,
   listAppJSModules,
   readAppJSSource,
+  extractAppJSSlice,
+  createHtmlHelpers,
   checkAppJSBundle,
 } = require('./ui-bundle.cjs');
 
@@ -20,11 +22,7 @@ const appSource = readAppJSSource();
 const cssSource = fs.readFileSync(APP_CSS_PATH, 'utf8');
 
 function extractSlice(startMarker, endMarker, source = appSource) {
-  const start = source.indexOf(startMarker);
-  if (start < 0) throw new Error(`missing start marker: ${startMarker}`);
-  const end = source.indexOf(endMarker, start + startMarker.length);
-  if (end < 0) throw new Error(`missing end marker: ${endMarker}`);
-  return source.slice(start, end);
+  return extractAppJSSlice(startMarker, endMarker, source);
 }
 
 function decodeHTML(str) {
@@ -1065,7 +1063,7 @@ test('batch read progress stops dispatch on ' + cause, async () => {
 
     if (cause === 'account change') h.state.auth.userId = 'new-user';
     if (cause === 'logout') h.state.auth.authenticated = false;
-    if (cause === 'route change') h.ctx.routeSeq += 1;
+    if (cause === 'route change') { h.ctx.routeSeq += 1; h.state.routeSeq = h.ctx.routeSeq; }
     if (cause === 'series change') h.setLocation('/series/another');
     if (cause === '409') {
       requests[0].resolve(Response.json({ error: 'USER_CONTEXT_MISMATCH' }, { status: 409 }));
@@ -1128,6 +1126,7 @@ for (const completed of [true, false]) {
       if (navigateAway) {
         h.setLocation('/series/another');
         h.ctx.routeSeq += 1;
+        h.state.routeSeq = h.ctx.routeSeq;
         h.ctx.paintSeriesDetail('another', makeSeriesFixture('another', 1), []);
       }
       write.resolve();
@@ -1717,7 +1716,7 @@ for (const [stage, change] of [['jobs', 'route'], ['jobs', 'book'], ['jobs', 'us
       await flushMicrotasks();
       assert.equal(h.apiCalls.at(-1).url, '/admin/api/books/volume/detail');
     }
-    if (change === 'route') h.ctx.routeSeq += 1;
+    if (change === 'route') { h.ctx.routeSeq += 1; h.state.routeSeq = h.ctx.routeSeq; }
     if (change === 'book') h.setLocation('/book/another');
     if (change === 'user') h.state.auth.userId = 'another-user';
     h.ctx.renderShell('libraries', '<div id="book-maint-jobs">new page</div>');

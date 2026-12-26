@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const { readFileSync } = fs;
 const path = require('node:path');
 const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const { readAppJSSource, extractAppJSSlice, createHtmlHelpers } = require('./ui-bundle.cjs');
 
 const appSource = readAppJSSource();
 
@@ -15,11 +15,7 @@ const coverURLSource = appSource.slice(
 const cssSource = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
 
 function extractSlice(startMarker, endMarker) {
-  const start = appSource.indexOf(startMarker);
-  assert.ok(start >= 0, `missing start marker: ${startMarker}`);
-  const end = endMarker ? appSource.indexOf(endMarker, start) : appSource.length;
-  assert.ok(end > start, `missing end marker: ${endMarker}`);
-  return appSource.slice(start, end);
+  return extractAppJSSlice(startMarker, endMarker, appSource);
 }
 
 const gridHelpers = extractSlice('  function measureGridColumns(', '  function calcHomePosterVisibleCount(');
@@ -1121,6 +1117,7 @@ test('v3.6.0 #7B one-shot poster cards keep badge + subtitle even with origDiff 
     localStorage: { getItem: (k) => (k === 'fk115_merge_bangumi' ? mergeVal : null) },
     state: { coverVer: 7 },
     esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    ...createHtmlHelpers(),
     librarySourceText: () => '本地单篇库 · 本地 / SMB',
   });
   vm.runInContext(coverURLSource + '\n' + cardSlice, ctx);
@@ -1578,6 +1575,7 @@ test('v3.6.0 #6 mangaalpha:reader-return and __mangaalphaOnReaderReturn silently
     routeSeq: 1,
     state: {
       auth: { authenticated: true, userId: 'u1', isAdmin: false, showNsfw: false },
+      routeSeq: 1,
       coverVer: 1,
       libraries: [],
       seriesBooks: null,
@@ -1585,6 +1583,7 @@ test('v3.6.0 #6 mangaalpha:reader-return and __mangaalphaOnReaderReturn silently
       extSourceNames: {},
     },
     esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    ...createHtmlHelpers(),
     fmtBytes: (n) => `${Number(n || 0)} B`,
     providerLabel: (p) => p || 'local',
     librarySourceText: () => '',
@@ -1861,12 +1860,14 @@ test('v3.6.0 Review-1 P1-4/P2-1/P1-3: one-shot async callbacks guard route/user 
   pollCalls = 0;
   holdRequests = true;
   ctx.routeSeq = 10;
+  ctx.state.routeSeq = 10;
   ctx.paintSeriesDetail('s-os', baseDetail('auto'), []);
   const ciPromise = doc.getElementById('btn-oneshot-refresh-comicinfo').onclick();
   const idxPromise = doc.getElementById('btn-oneshot-rebuild-index').onclick();
   const togglePromise = doc.getElementById('series-oneshot-toggle').onclick();
   // Navigate away before slow requests return
   ctx.routeSeq = 11;
+  ctx.state.routeSeq = 11;
   deferred.get('/admin/api/books/b-os/comicinfo/refresh')({ status: 'parsed' });
   deferred.get('/admin/api/maintenance-jobs')({});
   deferred.get('/admin/api/series/s-os/oneshot')({});
@@ -1881,6 +1882,7 @@ test('v3.6.0 Review-1 P1-4/P2-1/P1-3: one-shot async callbacks guard route/user 
   toasts.length = 0;
   navigated.length = 0;
   ctx.routeSeq = 12;
+  ctx.state.routeSeq = 12;
   ctx.state.auth.showNsfw = false;
   detail404 = true;
   ctx.paintSeriesDetail('s-os', baseDetail('auto'), []);
@@ -1981,6 +1983,7 @@ test('v3.6.0 Review-1 P2-2: detail silent refresh rejects out-of-order stale res
     routeSeq: 1,
     state: {
       auth: { authenticated: true, userId: 'u1', isAdmin: false, showNsfw: false },
+      routeSeq: 1,
       coverVer: 1,
       libraries: [{ id: 'lib-1', name: '主库', providerType: 'local' }],
       seriesBooks: null,
@@ -1990,6 +1993,7 @@ test('v3.6.0 Review-1 P2-2: detail silent refresh rejects out-of-order stale res
       shelfAbort: null,
     },
     esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    ...createHtmlHelpers(),
     fmtBytes: (n) => `${Number(n || 0)} B`,
     providerLabel: (p) => p || 'local',
     librarySourceText: () => '',

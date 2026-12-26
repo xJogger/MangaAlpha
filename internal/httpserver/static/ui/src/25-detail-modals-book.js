@@ -1,5 +1,39 @@
 // INVARIANT(§3.7, §5.14, §6.1)
 
+/** @param {MangaAlphaInternal} MA */
+(function (MA) {
+  'use strict';
+
+  // <shard-imports>
+  const { state } = MA;
+  const {
+    actionMenuItem, api, closeActionMenu, closeModal, confirmModal, esc, fmtBytes, fmtTime,
+    focusIfDesktop, getModalSignal, isAdminUser, isPhysicalArchiveProvider, navigate,
+    openModal, providerLabel, renderActionMenu, renderShell, schedulePoll, stopPolling,
+    toast, xhrUploadFormData,
+  } = MA.core;
+  const {
+    bindMaintCancelButtons, bumpCoverVersion, coverThumbURL, currentUserId,
+    renderMaintJobRows, renderSeriesDetail,
+  } = MA.shelf;
+  /** @type {MAAdminNamespace['extBindPhysLibChecks']} */
+  const extBindPhysLibChecks = (...args) => MA.admin.extBindPhysLibChecks(...args);
+  /** @type {MAAdminNamespace['extReadPhysLibDraft']} */
+  const extReadPhysLibDraft = (...args) => MA.admin.extReadPhysLibDraft(...args);
+  /** @type {MAAdminNamespace['extRenderPhysLibChecks']} */
+  const extRenderPhysLibChecks = (...args) => MA.admin.extRenderPhysLibChecks(...args);
+  /** @type {MAShelfNamespace['loadBookReadListsBar']} */
+  const loadBookReadListsBar = (...args) => MA.shelf.loadBookReadListsBar(...args);
+  /** @type {MAShelfNamespace['openAddBookToReadListModal']} */
+  const openAddBookToReadListModal = (...args) => MA.shelf.openAddBookToReadListModal(...args);
+  /** @type {MAShelfNamespace['clearPendingProgressForBook']} */
+  const clearPendingProgressForBook = (...args) => MA.shelf.clearPendingProgressForBook(...args);
+  /** @type {MACoreNamespace['isAccessRevokedError']} */
+  const isAccessRevokedError = (...args) => MA.core.isAccessRevokedError(...args);
+  /** @type {MAShelfNamespace['mergePendingBookProgress']} */
+  const mergePendingBookProgress = (...args) => MA.shelf.mergePendingBookProgress(...args);
+  // </shard-imports>
+
   // --- Bangumi Match Modal ---
 
   function bgmSignedDelta(value) {
@@ -74,7 +108,7 @@
         const hint = document.getElementById('bgm-parsed-hint');
         const sourceWrap = document.getElementById('bgm-source-switcher-wrap');
         const sourceSelect = document.getElementById('bgm-source-select');
-        const openRouteSeq = routeSeq;
+        const openRouteSeq = (typeof state === 'object' && state ? state.routeSeq : 0);
         const seriesLibraryID = String((detail && ((detail.series && detail.series.libraryId) || (detail.library && detail.library.id) || detail.libraryId)) || '').trim();
         let searchID = 0;
         let mutating = false;
@@ -265,7 +299,7 @@
                 bumpCoverVersion();
                 state.taxonomies.loaded = false;
                 toast(`已绑定 Bangumi #${subjectId}`);
-                if (box.isConnected && openRouteSeq === routeSeq) {
+                if (box.isConnected && openRouteSeq === (typeof state === 'object' && state ? state.routeSeq : 0)) {
                   closeModal();
                   renderSeriesDetail(seriesID);
                 }
@@ -340,7 +374,7 @@
                 bumpCoverVersion();
                 state.taxonomies.loaded = false;
                 toast(`已绑定扩展条目 #${entryID}`);
-                if (box.isConnected && openRouteSeq === routeSeq) {
+                if (box.isConnected && openRouteSeq === (typeof state === 'object' && state ? state.routeSeq : 0)) {
                   closeModal();
                   renderSeriesDetail(seriesID);
                 }
@@ -427,7 +461,7 @@
                 bumpCoverVersion();
                 state.taxonomies.loaded = false;
                 toast('自动匹配成功！');
-                if (box.isConnected && openRouteSeq === routeSeq) {
+                if (box.isConnected && openRouteSeq === (typeof state === 'object' && state ? state.routeSeq : 0)) {
                   closeModal();
                   renderSeriesDetail(seriesID);
                 }
@@ -462,13 +496,13 @@
               title: '解除 Bangumi 绑定',
               confirmText: '确认解除',
             });
-            if (!confirmed || mutating || !box.isConnected || openRouteSeq !== routeSeq) return;
+            if (!confirmed || mutating || !box.isConnected || openRouteSeq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return;
             setMutating(true);
             try {
               await api(`/admin/api/series/${encodeURIComponent(seriesID)}/bangumi/bind`, { method: 'DELETE' });
               bumpCoverVersion();
               toast('已解除 Bangumi 绑定');
-              if (box.isConnected && openRouteSeq === routeSeq) {
+              if (box.isConnected && openRouteSeq === (typeof state === 'object' && state ? state.routeSeq : 0)) {
                 closeModal();
                 renderSeriesDetail(seriesID);
               }
@@ -485,14 +519,14 @@
               title: '解除扩展源绑定',
               confirmText: '确认解除',
             });
-            if (!confirmed || mutating || !box.isConnected || openRouteSeq !== routeSeq) return;
+            if (!confirmed || mutating || !box.isConnected || openRouteSeq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return;
             setMutating(true);
             try {
               await api(`/admin/api/series/${encodeURIComponent(seriesID)}/metadata/bind`, { method: 'DELETE' });
               bumpCoverVersion();
               state.taxonomies.loaded = false;
               toast('已解除扩展源绑定');
-              if (box.isConnected && openRouteSeq === routeSeq) {
+              if (box.isConnected && openRouteSeq === (typeof state === 'object' && state ? state.routeSeq : 0)) {
                 closeModal();
                 renderSeriesDetail(seriesID);
               }
@@ -521,7 +555,7 @@
           api('/admin/api/metadata/overview')
             .catch(() => ({}))
             .then((ov) => {
-              if (!box.isConnected || openRouteSeq !== routeSeq) return;
+              if (!box.isConnected || openRouteSeq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return;
               // Preserve in-progress search box edits when async overview metadata resolves.
               populateExternalSources(ov, !userPickedSource && !userTriggeredSearch && !userEditedSearch && !hasSavedAmbiguous);
               if (!hasSavedAmbiguous && !userTriggeredSearch && !userEditedSearch && !mutating) {
@@ -1370,10 +1404,10 @@
   }
 
   function openBookBangumiModal(bookID, seriesBangumiBound, selectedID, opts = {}) {
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const uid = currentUserId();
     const base = `/admin/api/books/${encodeURIComponent(bookID)}/bangumi`;
-    const isCurrent = () => uid && uid === currentUserId() && seq === routeSeq;
+    const isCurrent = () => uid && uid === currentUserId() && seq === (typeof state === 'object' && state ? state.routeSeq : 0);
     const scoped = { headers: { 'X-FK115-User-Id': uid }, isCurrent };
     openModal({
       title: '选择 Bangumi 单卷',
@@ -1520,7 +1554,7 @@
   }
 
   async function renderBookDetail(bookID, { boundNSFW = false, silent = false, signal = null, throwOnAccessError = false, throwOnError = false } = {}) {
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const reqSeq = (state.bookDetailReqSeq = (state.bookDetailReqSeq || 0) + 1);
     const uid = state.auth.userId || '';
     const pathname = location.pathname;
@@ -1529,7 +1563,7 @@
     if (!silent) {
       renderShell('libraries', `<div class="boot-splash" style="min-height:40vh"><div class="spinner"></div><p>正在读取单册详情…</p></div>`);
     }
-    const isCurrent = () => reqSeq === state.bookDetailReqSeq && seq === routeSeq &&
+    const isCurrent = () => reqSeq === state.bookDetailReqSeq && seq === (typeof state === 'object' && state ? state.routeSeq : 0) &&
       uid === currentUserId() && location.pathname === pathname;
     const opts = signal ? { isCurrent, signal } : { isCurrent };
     try {
@@ -1553,7 +1587,7 @@
       }
       return true;
     } catch (err) {
-      if (reqSeq !== state.bookDetailReqSeq || seq !== routeSeq || (state.auth.userId || '') !== uid) return false;
+      if (reqSeq !== state.bookDetailReqSeq || seq !== (typeof state === 'object' && state ? state.routeSeq : 0) || (state.auth.userId || '') !== uid) return false;
       if (boundNSFW && !state.auth.showNsfw && (err.status === 404 || err.code === 'NOT_FOUND')) {
         toast('已绑定 Bangumi。所属系列已标记为 NSFW，在当前显示设置下已隐藏。');
         navigate('/libraries');
@@ -1761,16 +1795,16 @@
     `;
 
     document.getElementById('bk-add-readlist').onclick = () => {
-      openAddBookToReadListModal(bookID, bookTitle, () => loadBookReadListsBar(bookID));
+      openAddBookToReadListModal(bookID, bookTitle, () => loadBookReadListsBar(bookID), { libraryId: b.libraryId || detail.library?.id || '' });
     };
     loadBookReadListsBar(bookID);
     if (typeof loadDetailRetainedBanner === 'function') {
-      const bookSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+      const bookSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
       const bookUid = currentUserId();
       const bookPath = location.pathname;
       loadDetailRetainedBanner('book', bookID, {
         containerId: 'book-retained-banner',
-        isCurrent: () => (typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0)) === bookSeq &&
+        isCurrent: () => ((typeof state === 'object' && state ? (state.routeSeq || 0) : 0)) === bookSeq &&
           currentUserId() === bookUid && location.pathname === bookPath,
         onRestored: () => renderBookDetail(bookID, { silent: true }),
       });
@@ -1858,11 +1892,11 @@
         };
       }
       const startBookIdx = async (force) => {
-        const seq = routeSeq;
+        const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
         const uid = currentUserId();
         try {
           await api('/admin/api/maintenance-jobs', { method: 'POST', body: { operation: 'book_index', bookId: bookID, force } });
-          if (seq !== routeSeq || uid !== currentUserId()) return;
+          if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0) || uid !== currentUserId()) return;
           toast('归档索引任务已提交');
           navigate('/admin?tab=jobs&section=maint');
         } catch (err) { toast(err.message, 'error'); }
@@ -1874,7 +1908,7 @@
       const epubModeBtn = document.getElementById('bk-epub-mode-toggle');
       if (epubModeBtn) {
         epubModeBtn.onclick = async () => {
-          const seq = routeSeq;
+          const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
           const uid = currentUserId();
           const nextMode = epubModeBtn.getAttribute('data-epub-next-mode') === 'auto' ? 'auto' : 'force_images';
           const prevLabel = epubModeBtn.textContent;
@@ -1886,7 +1920,7 @@
               headers: { 'X-FK115-User-Id': uid },
               body: { mode: nextMode },
             });
-            if (seq !== routeSeq || uid !== currentUserId()) return;
+            if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0) || uid !== currentUserId()) return;
             if (typeof bumpCoverVersion === 'function') bumpCoverVersion();
             toast(nextMode === 'force_images'
               ? (res && Number(res.pageCount || 0) > 0 ? `已切换为按图片页提取（共 ${res.pageCount} 页）` : '已切换为按图片页提取')
@@ -1903,7 +1937,7 @@
       }
       bindMaintCancelButtons(content, () => pollBookMaint(bookID));
       if (jobs.some((j) => j.status === 'queued' || j.status === 'running')) {
-        schedulePoll(() => pollBookMaint(bookID), 1800, typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0));
+        schedulePoll(() => pollBookMaint(bookID), 1800, (typeof state === 'object' && state ? (state.routeSeq || 0) : 0));
       }
     }
   }
@@ -1914,9 +1948,9 @@
     const pathname = location.pathname;
     const routeBookID = pathname.match(/^\/books?\/([^/]+)$/)?.[1];
     if (routeBookID !== encodeURIComponent(bookID) && routeBookID !== bookID) return;
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const uid = currentUserId();
-    const isCurrent = () => uid && seq === routeSeq && pathname === location.pathname && uid === currentUserId();
+    const isCurrent = () => uid && seq === (typeof state === 'object' && state ? state.routeSeq : 0) && pathname === location.pathname && uid === currentUserId();
     if (!isCurrent()) return;
     const opts = { headers: { 'X-FK115-User-Id': uid }, isCurrent };
     try {
@@ -2371,3 +2405,13 @@
       };
     }
   }
+
+  // <shard-exports>
+  Object.assign(MA.shelf, {
+    openBangumiMatchModal, openMetadataEditModal, openBookUnlockModal, comicInfoStatusMeta,
+    bookSafeHttpURL, openBookCoverModal, openBookBangumiModal, renderBookDetail,
+    renderAdminRetainedRecordsCardHTML, bindAdminRetainedRecordsCard,
+    loadDetailRetainedBanner, renderMetadataDataToolsCardsHTML, bindMetadataDataToolsCards,
+  });
+  // </shard-exports>
+})(window.__MA_INTERNAL__);

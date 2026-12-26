@@ -1,10 +1,34 @@
 // INVARIANT(§6.1, §6.2)
 
+/** @param {MangaAlphaInternal} MA */
+(function (MA) {
+  'use strict';
+
+  // <shard-imports>
+  const { state } = MA;
+  const {
+    api, closeActionMenu, displayPref, esc, filterChipsHTML, focusIfDesktop, getCardSize,
+    getRouteSignal, isAbortError, isAdminUser, mergedWorks, navigate, posterSkeletonGridHTML,
+    posterSkeletonHTML, providerLabel, renderShell, seriesCardHTML, setCardSize,
+    teardownShelfObserver, toast,
+  } = MA.core;
+  /** @type {MAShelfNamespace['coverThumbURL']} */
+  const coverThumbURL = (...args) => MA.shelf.coverThumbURL(...args);
+  /** @type {MAShelfNamespace['currentUserId']} */
+  const currentUserId = (...args) => MA.shelf.currentUserId(...args);
+  /** @type {MAAdminNamespace['createLibraryActionController']} */
+  const createLibraryActionController = (...args) => MA.admin.createLibraryActionController(...args);
+  /** @type {MACoreNamespace['isAccessRevokedError']} */
+  const isAccessRevokedError = (...args) => MA.core.isAccessRevokedError(...args);
+  /** @type {MAShelfNamespace['mergePendingBookProgress']} */
+  const mergePendingBookProgress = (...args) => MA.shelf.mergePendingBookProgress(...args);
+  // </shard-imports>
+
   // --- Home View (/) ---
 
   function renderHome() {
     document.title = '书架 · MangaAlpha';
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     teardownHomeGridObserver();
     const continueSize = displayPref('homeContinueSize');
     const updatedSize = displayPref('homeUpdatedSize');
@@ -22,14 +46,14 @@
       <section id="home-empty" aria-live="polite"></section>`);
     function load(slot, fetchData, render, afterRender) {
       fetchData().then((data) => {
-        if (seq !== routeSeq) return;
+        if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return;
         const target = document.getElementById(slot);
         if (target) {
           target.innerHTML = render(data);
           if (typeof afterRender === 'function') afterRender(target, data);
         }
       }).catch((err) => {
-        if (seq !== routeSeq) return;
+        if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return;
         const target = document.getElementById(slot);
         if (!target) return;
         target.innerHTML = `<div class="empty-box">${esc(err.message)} <button type="button" class="btn btn-sm">重试</button></div>`;
@@ -39,7 +63,7 @@
     const seriesURL = mergedWorks() ? '/admin/api/bookshelf/series?merge_bangumi=1&' : '/api/v1/series?';
     let initialLibsPromise = api('/api/v1/libraries');
     const libsReady = initialLibsPromise.then((libs) => {
-      if (seq === routeSeq) {
+      if (seq === (typeof state === 'object' && state ? state.routeSeq : 0)) {
         state.libraries = libs || [];
         state.librariesScopeKey = [
           (state.auth && state.auth.userId) || '',
@@ -361,7 +385,7 @@
   }
 
   function isHomeGridRouteActive(expectedSeq) {
-    if (expectedSeq !== routeSeq) return false;
+    if (expectedSeq !== (typeof state === 'object' && state ? state.routeSeq : 0)) return false;
     if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return false;
     const anchor = document.getElementById('home-updated');
     return Boolean(anchor && anchor.isConnected !== false);
@@ -382,7 +406,7 @@
 
   function observeHomeGrid(gridEl, seq, slotKey = '') {
     if (!gridEl || !isHomeGridRouteActive(seq)) {
-      if (seq !== routeSeq) teardownHomeGridObserver();
+      if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0)) teardownHomeGridObserver();
       return;
     }
     const RO = typeof ResizeObserver === 'function'
@@ -431,7 +455,8 @@
             if (g) alignHomeGridElement(g);
           });
         };
-        window.addEventListener('resize', homeGridResizeHandler);
+        const routeSig = typeof getRouteSignal === 'function' ? getRouteSignal() : undefined;
+        window.addEventListener('resize', homeGridResizeHandler, routeSig ? { signal: routeSig } : undefined);
       }
     }
   }
@@ -469,14 +494,14 @@
   // --- Libraries Browse View ---
 
   async function renderLibraries(libraryID, { silent = false, scrollTop = false, shelfAnchor = null, resize = false, throwOnAccessError = false, throwOnError = false, signal = null } = {}) {
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const reqSeq = (state.shelfReqSeq = (state.shelfReqSeq || 0) + 1);
     const startPathname = location.pathname || '';
     let startSearch = location.search || '';
     const previousView = state.shelfView;
     let renderedView = null;
     const shelfUserId = (state.auth && state.auth.userId) || '';
-    const isStillCurrent = () => seq === routeSeq
+    const isStillCurrent = () => seq === (typeof state === 'object' && state ? state.routeSeq : 0)
       && (renderedView ? state.shelfView === renderedView : reqSeq === state.shelfReqSeq)
       && ((state.auth && state.auth.userId) || '') === shelfUserId
       && (!silent || ((location.pathname || '') === startPathname && (location.search || '') === startSearch));
@@ -959,7 +984,7 @@
         // partialResizeUpdate (card size change / viewport resize), so their liveness check
         // must stay route-scoped rather than pinning a single renderedView instance.
         const isToolbarCurrent = () => {
-          if (seq !== routeSeq || readToolbarUserId() !== shelfUserId) return false;
+          if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0) || readToolbarUserId() !== shelfUserId) return false;
           if ((location.pathname || '') !== startPathname) return false;
           const expectedSearch = (state.shelfView && state.shelfView.pathname === startPathname && state.shelfView.key === queryKey)
             ? (state.shelfView.search || '')
@@ -1172,7 +1197,7 @@
                 else root.dataset.cardSize = nextSize;
               }
             }
-            if (seq === routeSeq && state.shelfView) {
+            if (seq === (typeof state === 'object' && state ? state.routeSeq : 0) && state.shelfView) {
               const nextAligned = alignedGridPageSize(displayPref('shelfPageSize'), gridColumns());
               if (nextAligned !== state.shelfView.size) {
                 void renderLibraries(libraryID, { silent: true, resize: true });
@@ -1443,7 +1468,8 @@
             }
           }, 200);
         };
-        window.addEventListener('resize', onResize);
+        const routeSig = typeof getRouteSignal === 'function' ? getRouteSignal() : undefined;
+        window.addEventListener('resize', onResize, routeSig ? { signal: routeSig } : undefined);
         state.shelfResizeCleanup = () => {
           clearTimeout(timer);
           window.removeEventListener('resize', onResize);
@@ -1863,14 +1889,16 @@
         positionPanel();
       };
 
+      const routeSig = typeof getRouteSignal === 'function' ? getRouteSignal() : undefined;
       if (typeof document.addEventListener === 'function') {
-        document.addEventListener('pointerdown', onOutsideDown, true);
-        document.addEventListener('mousedown', onOutsideDown, true);
-        document.addEventListener('keydown', onKeyDown, true);
+        const capOpts = routeSig ? { capture: true, signal: routeSig } : true;
+        document.addEventListener('pointerdown', onOutsideDown, capOpts);
+        document.addEventListener('mousedown', onOutsideDown, capOpts);
+        document.addEventListener('keydown', onKeyDown, capOpts);
       }
       if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-        window.addEventListener('resize', onScrollOrResize);
-        window.addEventListener('scroll', onScrollOrResize, { capture: true, passive: true });
+        window.addEventListener('resize', onScrollOrResize, routeSig ? { signal: routeSig } : undefined);
+        window.addEventListener('scroll', onScrollOrResize, routeSig ? { capture: true, passive: true, signal: routeSig } : { capture: true, passive: true });
       }
       panel._cleanupListeners = () => {
         if (typeof document.removeEventListener === 'function') {
@@ -2039,14 +2067,16 @@
       };
       const onDismissScroll = () => closeActiveShelfPopover(false);
 
+      const routeSig = typeof getRouteSignal === 'function' ? getRouteSignal() : undefined;
       if (typeof document.addEventListener === 'function') {
-        document.addEventListener('pointerdown', onOutsideDown, true);
-        document.addEventListener('mousedown', onOutsideDown, true);
-        document.addEventListener('keydown', onKeyDown, true);
+        const capOpts = routeSig ? { capture: true, signal: routeSig } : true;
+        document.addEventListener('pointerdown', onOutsideDown, capOpts);
+        document.addEventListener('mousedown', onOutsideDown, capOpts);
+        document.addEventListener('keydown', onKeyDown, capOpts);
       }
       if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-        window.addEventListener('resize', onDismissScroll);
-        window.addEventListener('scroll', onDismissScroll, { capture: true, passive: true });
+        window.addEventListener('resize', onDismissScroll, routeSig ? { signal: routeSig } : undefined);
+        window.addEventListener('scroll', onDismissScroll, routeSig ? { capture: true, passive: true, signal: routeSig } : { capture: true, passive: true });
       }
       menu._cleanupListeners = () => {
         if (typeof document.removeEventListener === 'function') {
@@ -2096,3 +2126,12 @@
       openMenu(pill, ev.clientX, ev.clientY);
     });
   }
+
+  // <shard-exports>
+  Object.assign(MA.shelf, {
+    renderHome, renderHomeContinueHTML, homeContinueFetchSize, alignedGridPageSize,
+    pageGridColumns, alignHomeGridElement, teardownHomeGridObserver, syncHomeSlotGrid,
+    renderLibraries, recordShelfAnchor,
+  });
+  // </shard-exports>
+})(window.__MA_INTERNAL__);

@@ -1,12 +1,10 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const { readAppJSSource, extractAppJSSlice } = require('./ui-bundle.cjs');
 
 const source = readAppJSSource();
-const start = source.indexOf('  function openWebDAVModal(');
-const end = source.indexOf('  // --- Admin Libraries Tab ---', start);
-assert.ok(start >= 0 && end > start);
+const webdavModalSlice = extractAppJSSlice('  function openWebDAVModal(', '  // <shard-exports>', source);
 
 const fields = {
   'wd-name': { value: 'DAV fixture' },
@@ -30,7 +28,7 @@ for (const account of [null, { id: 'existing-dav', name: 'DAV fixture' }]) {
       esc: String,
       api: async (url, opts) => requests.push([url, JSON.parse(JSON.stringify(opts))]),
     });
-    vm.runInContext(source.slice(start, end) + '\nopenWebDAVModal(account, () => {});', context);
+    vm.runInContext(webdavModalSlice + '\nopenWebDAVModal(account, () => {});', context);
     await elements['wd-modal-test'].onclick();
     await elements['wd-modal-save'].onclick();
 
@@ -46,9 +44,7 @@ for (const account of [null, { id: 'existing-dav', name: 'DAV fixture' }]) {
 }
 
 test('WebDAV folder picker uses relPath for opening and selecting children', async () => {
-  const browseStart = source.indexOf('  async function browseWebDAVDrawer(');
-  const browseEnd = source.indexOf('  // --- Admin Bangumi Scraper Center ---', browseStart);
-  assert.ok(browseStart >= 0 && browseEnd > browseStart);
+  const browseSlice = extractAppJSSlice('  async function browseWebDAVDrawer(', '  // --- Admin Bangumi Scraper Center ---', source);
 
   const parent = '/漫画 #合集';
   const child = parent + '/第 1 部';
@@ -93,7 +89,7 @@ test('WebDAV folder picker uses relPath for opening and selecting children', asy
       return fixtures.get(path);
     },
   });
-  const browse = vm.runInContext(source.slice(browseStart, browseEnd) + '\nbrowseWebDAVDrawer;', ctx);
+  const browse = vm.runInContext(browseSlice + '\nbrowseWebDAVDrawer;', ctx);
   await browse('fixture', '/');
   assert.equal(clicks.get('data-bwd-open').length, 1);
   assert.equal(clicks.get('data-bwd-pick').length, 1);

@@ -1,6 +1,6 @@
-// Thin host/WebView bridge declarations for internal/httpserver/static/ui/src/*.js
-// and e-ink/Android shell bridges. Strictly limited to real host symbols so
-// undefined or misspelled identifiers still fail TS2304/TS2552.
+// Thin host/WebView bridge and internal SPA namespace declarations for
+// internal/httpserver/static/ui/src/*.js. Strictly limited to real host and
+// MA namespace symbols so undefined or misspelled identifiers still fail TS2304/TS2552.
 
 interface FK115AndroidBridge {
   isLocalMode?: () => boolean;
@@ -12,6 +12,330 @@ interface MangaAlphaAndroidBridge {
   isEinkMode?: () => boolean;
 }
 
+interface MARawHtml {
+  readonly value: string;
+  toString(): string;
+  [key: symbol]: any;
+}
+
+interface MAAuthState {
+  claimed: boolean;
+  authenticated: boolean;
+  userId?: string;
+  username: string;
+  role?: string;
+  isAdmin?: boolean;
+  allowNsfw?: boolean;
+  showNsfw?: boolean;
+  allLibraries?: boolean;
+  authorizedLibrariesCount?: number;
+  hasHiddenLibraries?: boolean;
+  version?: string;
+  codename?: string;
+  codenameQuote?: string;
+  defaultCoverPolicy?: string;
+  recoveredUnauthorized?: boolean;
+  [key: string]: any;
+}
+
+interface MADisplayPrefs {
+  shelfPageSize?: number;
+  shelfInfiniteScroll?: boolean;
+  shelfExpandAdvanced?: boolean;
+  homeContinueSize?: number;
+  homeUpdatedSize?: number;
+  homeAddedSize?: number;
+  seriesBooksView?: string;
+  coverFit?: string;
+  [key: string]: any;
+}
+
+interface MATaxonomiesState {
+  loaded: boolean;
+  key: string;
+  genres: string[];
+  tags: string[];
+  publishers: string[];
+  [key: string]: any;
+}
+
+interface MAState {
+  auth: MAAuthState;
+  themeMode: string;
+  theme: string;
+  cardSize: string;
+  displayPrefs: MADisplayPrefs;
+  displayPrefsUserId: string;
+  seriesBooksViewOverride: { seriesId: string; mode: string };
+  seriesBooks: any;
+  bookCoverObserver: IntersectionObserver | null;
+  libraries: any[];
+  librariesScopeKey: string;
+  taxonomies: MATaxonomiesState;
+  routeSeq: number;
+  pollTimer: any;
+  pollFn: ((...args: any[]) => any) | null;
+  pollRun: ((...args: any[]) => any) | null;
+  pollSeq: number | null;
+  pollToken: number;
+  pollInFlight: boolean;
+  pollInFlightToken: number;
+  coverVer: number;
+  coverVerUserId: string;
+  catalogRev: any;
+  catalogRevUserId: string;
+  authCheckedAt: number;
+  authRecovering?: boolean;
+  authTimeoutMs?: number;
+  adminTab: string;
+  adminBangumiReqSeq?: number;
+  adminJobsReqSeq?: number;
+  adminLibrariesReqSeq?: number;
+  adminOverviewReqSeq?: number;
+  adminSettingsReqSeq?: number;
+  adminUpdateBannerReqSeq?: number;
+  adminUsersReqSeq?: number;
+  agentAuthReqSeq?: number;
+  bookDetailReqSeq?: number;
+  seriesDetailReqSeq?: number;
+  shelfReqSeq?: number;
+  bgmAgentIncludeNsfw?: boolean;
+  bgmOAuthLastState?: string;
+  bgmOAuthRefreshTarget?: any;
+  bgmProxyProbeHTML: string;
+  updateStatus: any;
+  selfUpdateTracker: any;
+  extSourceNames: Record<string, any>;
+  extMetaGuideOpen: boolean;
+  extMetaRepoDraft: any;
+  extMetaBatchSubmitting: boolean;
+  extMetaComicInfoDraft?: any;
+  extMetaExportDraft: any;
+  extMetaLibExportDraft?: any;
+  fromPath?: string;
+  historyView?: any;
+  shelfAnchor?: any;
+  shelfObserver: IntersectionObserver | null;
+  shelfOverlayCleanup?: (() => void) | null;
+  shelfResizeCleanup: (() => void) | null;
+  shelfAbort: AbortController | null;
+  shelfRefreshAbort?: AbortController | null;
+  shelfView?: any;
+  activeActionMenu?: any;
+}
+
+interface MAI18nNamespace {
+  t: (key: any) => string;
+}
+
+interface MACoreNamespace {
+  DISPLAY_PREFS: Record<string, any>;
+  WEEKDAY_NAMES: string[];
+  CHUNKED_UPLOAD_THRESHOLD: number;
+  mergedWorks: any;
+  isAdminUser: () => boolean;
+  resetDisplayPrefs: () => void;
+  getCardSize: () => string;
+  setCardSize: (raw: any, opts?: { persist?: boolean; silent?: boolean }) => string;
+  teardownShelfObserver: () => void;
+  isAbortError: (err: any) => boolean;
+  displayPref: (name: string) => any;
+  ensureDisplayPrefs: (opts?: any) => Promise<any>;
+  saveDisplayPref: (name: string, value: any) => Promise<any>;
+  bindDisplayPrefControls: (root: any) => void;
+  displayPrefCardHTML: () => string;
+  copyTextSafeGlobal: (text: string) => Promise<boolean>;
+  esc: (v: any) => string;
+  rawHtml: (trustedStr: any) => MARawHtml;
+  html: (strings: TemplateStringsArray, ...values: any[]) => string;
+  getRouteSignal: () => AbortSignal | undefined;
+  resetRouteAbortController: () => AbortSignal | undefined;
+  getModalSignal: () => AbortSignal | undefined;
+  resetModalAbortController: () => AbortSignal | undefined;
+  safeRedirectTarget: (raw: any, fallback?: string) => string;
+  fmtBytes: (n: any) => string;
+  fmtMiB: (n: any) => string;
+  bytesToMiBInput: (bytes: any, fallbackMiB: any) => string;
+  mibInputToBytes: (raw: any) => string | null;
+  fmtTime: (iso: any) => string;
+  fmtBgmCollectionType: (t: any) => string;
+  renderSeriesTrackerBadge: (t: any) => string;
+  isRemoteMountProvider: (p: any) => boolean;
+  isPhysicalArchiveProvider: (p: any) => boolean;
+  providerLabel: (p: any, acctName?: string) => string;
+  libraryByID: (id: any) => any;
+  librarySourceText: (id: any) => string;
+  ensureLibrariesLoaded: () => Promise<any>;
+  formatScheduleSummary: (sched: any) => string;
+  pipelineStageLabel: (stage: any) => string;
+  toast: (msg: string, kind?: string) => void;
+  stopPolling: (expectedSeq?: any) => void;
+  schedulePoll: (fn: (...args: any[]) => any, delayMs: number, expectedSeq?: any) => void;
+  api: (url: string, opts?: any) => Promise<any>;
+  startOfflineDownload: (url: string, filename?: string) => Promise<any>;
+  recoverUserContext: () => any;
+  recoverUnauthorized: (data?: any) => any;
+  closeModal: () => void;
+  openModal: (opts: {
+    title: string;
+    subheadHTML?: string;
+    bodyHTML: string;
+    footHTML?: string;
+    maxWidth?: string;
+    anchored?: boolean;
+    stable?: boolean;
+    onMount?: (body: any) => any;
+  }) => void;
+  closeConfirmModal: (accepted?: boolean) => void;
+  confirmModal: (message: string, opts?: {
+    title?: string;
+    confirmText?: string;
+    cancelText?: string;
+    danger?: boolean;
+    checkboxLabel?: string;
+    checkboxId?: string;
+    onRemember?: (checked: boolean) => void;
+  }) => Promise<boolean>;
+  xhrUploadFormData: (url: string, formData: any, opts?: any) => Promise<any>;
+  uploadFileInChunks: (url: string, file: any, opts?: any) => Promise<any>;
+  renderActionMenu: (label: string, itemsHTML: string, ariaLabel?: string, btnClass?: string, extraTriggerAttrs?: string) => string;
+  actionMenuItem: (label: string, attrs?: string, danger?: boolean) => string;
+  closeActionMenu: (restoreFocus?: boolean) => void;
+  navigate: (url: string, replace?: boolean) => void;
+  renderShell: (activeNav: string, innerHTML: string, searchVal?: string) => void;
+  seriesVersionURL: (s: any) => string;
+  seriesCardHTML: (s: any, libraryID?: string) => string;
+  posterSkeletonHTML: (count?: number) => string;
+  posterSkeletonGridHTML: (count: number) => string;
+  filterChipsHTML: (filters: any) => string;
+  renderSetup: () => void;
+  renderLogin: () => void;
+  mountSweepWatchProbe: (opts: any) => any;
+  applySweepWatchChanges: (watchState: any, slot: any, libByID: any) => Promise<any>;
+  renderLocalWatchFieldHTML: (prefix: string, checked?: boolean) => string;
+  bindLocalWatchField: (opts: any) => any;
+  renderCD2WatchCardHTML: (cfg: any, allLibs: any) => string;
+  bindCD2WatchCard: (body: any, cfg: any, allLibs: any) => void;
+  // Populated by 50-account-collections-history-kobo.js and 90-cover-loader-and-init.js:
+  isAndroidClient: () => boolean;
+  isAndroidLocalClient: () => boolean;
+  androidSettingsLink: () => string;
+  clearProtectedDom: () => void;
+  unmaskApp: () => void;
+  isAccessRevokedError: (err: any) => boolean;
+  resolveAuthTimeoutMs: (fallbackMs?: number) => number;
+  withRequestTimeout: (fn: any, opts?: any) => Promise<any>;
+  handleVisibilityAuthCheck: () => void;
+  route: (opts?: { reuseAuth?: boolean; scrollTop?: boolean; shelfAnchor?: any; authTimeoutMs?: any }) => Promise<void>;
+}
+
+interface MAShelfNamespace {
+  // 10-bookshelf.js
+  renderHome: () => void;
+  renderHomeContinueHTML: (books: any, target?: number) => string;
+  homeContinueFetchSize: (target?: number) => number;
+  alignedGridPageSize: (target: number, cols: number) => number;
+  pageGridColumns: (gridEl?: any) => number;
+  alignHomeGridElement: (gridEl: any) => void;
+  teardownHomeGridObserver: () => void;
+  syncHomeSlotGrid: (slotEl: any, seq: number) => void;
+  renderLibraries: (libraryID?: string, opts?: any) => Promise<any>;
+  recordShelfAnchor: (el?: any) => void;
+  // 20-detail-series.js
+  currentUserId: () => string;
+  loadCoverVersion: (bump?: boolean) => void;
+  bumpCoverVersion: () => void;
+  syncCatalogRevision: (rev: any) => boolean;
+  coverThumbURL: (type: string, id: string, ver?: any) => string;
+  isSeriesPath: (pathname?: string) => boolean;
+  openBatchMaintModal: (opts: any) => void;
+  renderSeriesDetail: (seriesID: string, opts?: any) => Promise<any>;
+  renderMaintJobRows: (jobs: any, opts?: any) => string;
+  bindMaintCancelButtons: (container: any, onCancelled?: any) => void;
+  bindFeedbackTelemetryControls: (card: any, currentStatus?: any, isActive?: any, onStatusUpdated?: any) => void;
+  // 25-detail-modals-book.js
+  openBangumiMatchModal: (seriesID: string, detail: any, onBound?: any) => void;
+  openMetadataEditModal: (seriesID: string, detail: any, onSaved?: any) => void;
+  openBookUnlockModal: (bookID: string, bookTitle: string, opts?: any) => void;
+  comicInfoStatusMeta: (status: any) => any;
+  bookSafeHttpURL: (raw: any) => string;
+  openBookCoverModal: (bookID: string, bookTitle: any, rawMeta?: any, coverEl?: any, triggerBtn?: any, opts?: any) => void;
+  openBookBangumiModal: (bookID: string, seriesBound?: any, currentBgmID?: any, opts?: any) => void;
+  renderBookDetail: (bookID: string, opts?: any) => Promise<any>;
+  renderAdminRetainedRecordsCardHTML: () => string;
+  bindAdminRetainedRecordsCard: (body: any, opts?: any) => void;
+  loadDetailRetainedBanner: (kind: string, entityID: string, opts?: any) => Promise<any>;
+  renderMetadataDataToolsCardsHTML: (libs: any) => string;
+  bindMetadataDataToolsCards: (body: any, libs: any) => void;
+  // 50-account-collections-history-kobo.js
+  loadSeriesCollectionsBar: (seriesID: string) => Promise<void>;
+  loadBookReadListsBar: (bookID: string) => Promise<void>;
+  openAddSeriesToCollectionModal: (seriesID: string, seriesTitle: string, onChanged?: any, opts?: any) => Promise<void>;
+  openAddBookToReadListModal: (bookID: string, bookName: string, onChanged?: any, opts?: any) => Promise<void>;
+  confirmRemoteTrafficForKoboIfNeeded: (opts?: any) => Promise<boolean>;
+  renderCollections: () => Promise<void>;
+  renderCollectionDetail: (collectionID: string, opts?: any) => Promise<void>;
+  renderReadLists: () => Promise<void>;
+  renderReadListDetail: (readListID: string, opts?: any) => Promise<any>;
+  renderHistory: (opts?: any) => Promise<any>;
+  renderKoboSend: () => Promise<void>;
+  renderAccountPage: () => Promise<void>;
+  // 90-cover-loader-and-init.js
+  mergePendingBookProgress: (rawBook: any) => any;
+  pendingSeriesCardOverlay: (s: any) => any;
+  mergePendingSeriesDetailTarget: (seriesID: string, books: any[], rawBooks: any[], startTarget: any, readBooksCount: number, booksTotal: number, hasMoreBooks: boolean) => any;
+  syncPendingProgressBadgesInDom: () => void;
+  clearPendingProgressForBook: (uid: string, bookId: string) => void;
+  clearPendingProgressForBooks: (uid: string, bookIds: string[]) => void;
+  clearPendingProgressForSeries: (uid: string, seriesId: string, bookIds?: string[]) => void;
+  replayPendingProgressQueue: (opts?: any) => Promise<any>;
+}
+
+interface MAAdminNamespace {
+  // 30-admin-libraries-sources.js
+  renderAdmin: () => Promise<void>;
+  runAdminSubRender: (tab: string, body: any, fn: () => Promise<any>) => Promise<void>;
+  paintAdminUpdateBanner: (st: any) => void;
+  // 30b-admin-storage-modals.js
+  openGDriveModal: (existing: any, onSaved?: any) => void;
+  renderLibraryCryptSectionHTML: (prefix: string, existingLib?: any) => string;
+  bindLibraryCryptSection: (prefix: string, existingLib?: any, onEnabledChange?: any) => any;
+  openWebDAVModal: (existing: any, onSaved?: any) => void;
+  createLibraryActionController: (opts?: any) => any;
+  browse115Drawer: (cid: any, stack?: any) => Promise<void>;
+  browseLocalDrawer: (dirPath: string) => Promise<void>;
+  browseWebDAVDrawer: (accountID: string, remotePath: string) => Promise<void>;
+  browseGDriveDrawer: (accountID: string, parentID: string, crumbs: any) => Promise<void>;
+  // 31-admin-remote-mounts.js
+  renderRemoteAccountsCardHTML: (remoteAccounts: any) => string;
+  bindRemoteAccountsCard: (body: any, remoteAccounts: any, refreshSources?: any) => void;
+  renderCreateLibraryRemoteMountBoxHTML: (remoteAccounts: any) => string;
+  syncCreateLibraryRemoteMountUI: (providerType: string, remoteAccounts: any, nlWatchCtl?: any) => void;
+  applyCreateLibraryRemoteMountPayload: (providerType: string, payload: any) => boolean;
+  // 40-admin-scrape-jobs-settings-users.js
+  extNormalizeChain: (chain: any) => string[];
+  extReadPhysLibDraft: (key: string, libs: any) => any;
+  extRenderPhysLibChecks: (prefix: string, libs: any, selectedIds: any) => string;
+  extBindPhysLibChecks: (root: any, prefix: string, key: string, libs: any, onChange?: any) => any;
+  openLibraryChainModal: (lib: any, candidates: any, currentChain: any, onSaved?: any) => void;
+  renderAdminBangumi: (body: any) => Promise<void>;
+  jumpToSection: (el: any) => void;
+  renderAdminJobs: (body: any) => Promise<void>;
+  // 45-admin-settings-users.js
+  isSelfUpdateBusyState: (stName: any) => boolean;
+  openSelfUpdateConfirmModal: (st: any, onStarted?: any) => void;
+  renderAdminSettings: (body: any) => Promise<void>;
+  renderAdminUsers: (body: any) => Promise<void>;
+}
+
+interface MangaAlphaInternal {
+  state: MAState;
+  core: MACoreNamespace;
+  i18n: MAI18nNamespace;
+  shelf: MAShelfNamespace;
+  admin: MAAdminNamespace;
+}
+
 interface WindowEventMap {
   'fk115-folder': CustomEvent<string>;
   'mangaalpha:reader-return': CustomEvent<Record<string, any>>;
@@ -21,5 +345,5 @@ interface Window {
   FK115AndroidBridge?: FK115AndroidBridge;
   MangaAlphaAndroid?: MangaAlphaAndroidBridge;
   __mangaalphaOnReaderReturn?: (detail?: Record<string, any>) => any;
-  __fk115EinkKey?: (action: string) => void;
+  __MA_INTERNAL__?: MangaAlphaInternal;
 }

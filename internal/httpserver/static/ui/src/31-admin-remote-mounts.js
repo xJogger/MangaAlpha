@@ -1,3 +1,11 @@
+/** @param {MangaAlphaInternal} MA */
+(function (MA) {
+  'use strict';
+
+  // <shard-imports>
+  const { api, closeModal, confirmModal, esc, html, openModal, rawHtml, toast } = MA.core;
+  // </shard-imports>
+
   // --- Admin Remote Mount Accounts & Virtual Library Form Extensions ---
 
   function remoteAccountKindLabel(kind) {
@@ -40,26 +48,25 @@
                     metaBadges.push(instID
                       ? `<span class="badge badge-success" title="已锁定上游实例 ID：${esc(instID)}">${esc(shortInst)}</span>`
                       : `<span class="badge">待探测</span>`);
-                    if (rm.pushProgress) metaBadges.push('<span class="badge badge-accent">回传进度</span>');
                   } else {
                     metaBadges.push('<span class="badge">GraphQL</span>');
                   }
                   if (rm.insecureTls) metaBadges.push('<span class="badge badge-warn">跳过 TLS</span>');
-                  return `
+                  return html`
                     <tr>
-                      <td><strong>${esc(rm.name)}</strong></td>
-                      <td><span class="badge ${rm.kind === 'mangaalpha' ? 'badge-accent' : ''}">${esc(remoteAccountKindLabel(rm.kind))}</span></td>
-                      <td class="cell-wrap"><code>${esc(rm.baseUrl)}</code></td>
+                      <td><strong>${rm.name}</strong></td>
+                      <td><span class="badge ${rm.kind === 'mangaalpha' ? 'badge-accent' : ''}">${remoteAccountKindLabel(rm.kind)}</span></td>
+                      <td class="cell-wrap"><code>${rm.baseUrl}</code></td>
                       <td>
-                        <span>${esc(remoteAuthModeLabel(rm.authMode))}</span>
-                        ${rm.hasSecret ? '<span class="badge badge-success">已存密钥</span>' : ''}
+                        <span>${remoteAuthModeLabel(rm.authMode)}</span>
+                        ${rm.hasSecret ? rawHtml('<span class="badge badge-success">已存密钥</span>') : ''}
                       </td>
-                      <td>${metaBadges.join(' ')}</td>
+                      <td>${rawHtml(metaBadges.join(' '))}</td>
                       <td>${Number(rm.ratePerSecond || 6)}</td>
                       <td><div class="table-actions">
-                        <button type="button" class="btn btn-sm" data-rm-test="${esc(rm.id)}">测试</button>
-                        <button type="button" class="btn btn-sm" data-rm-edit="${esc(rm.id)}">编辑</button>
-                        <button type="button" class="btn btn-sm" data-rm-del="${esc(rm.id)}">删除</button>
+                        <button type="button" class="btn btn-sm" data-rm-test="${rm.id}">测试</button>
+                        <button type="button" class="btn btn-sm" data-rm-edit="${rm.id}">编辑</button>
+                        <button type="button" class="btn btn-sm" data-rm-del="${rm.id}">删除</button>
                       </div></td>
                     </tr>`;
                 }).join('')}
@@ -204,12 +211,6 @@
             <span>跳过 TLS 证书校验（局域网自签名 HTTPS 可选）</span>
           </label>
         </div>
-        <div class="field" id="rm-push-progress-wrap">
-          <label class="check-row">
-            <input type="checkbox" id="rm-push-progress" ${existing && existing.pushProgress ? 'checked' : ''}>
-            <span>允许将主账号阅读进度异步回传至上游同族 MangaAlpha（默认关闭，各用户本地独立）</span>
-          </label>
-        </div>
         <div id="rm-test-result" class="field-hint" style="display:none;margin-top:8px"></div>
       `,
       footHTML: `
@@ -224,7 +225,6 @@
         const secretWrap = document.getElementById('rm-secret-wrap');
         const secretInput = document.getElementById('rm-secret');
         const clearSecretCb = document.getElementById('rm-clear-secret');
-        const pushWrap = document.getElementById('rm-push-progress-wrap');
         const urlHint = document.getElementById('rm-url-hint');
         const testResultEl = document.getElementById('rm-test-result');
         let probedInstanceID = isEdit ? String(existing.remoteInstanceId || '') : '';
@@ -251,7 +251,6 @@
           const auth = authSel ? authSel.value : initAuth;
           if (userWrap) userWrap.style.display = (auth === 'basic' || auth === 'simple_login') ? '' : 'none';
           if (secretWrap) secretWrap.style.display = auth === 'none' ? 'none' : '';
-          if (pushWrap) pushWrap.style.display = kind === 'mangaalpha' ? '' : 'none';
           if (urlHint) {
             urlHint.innerHTML = kind === 'suwayomi'
               ? '填写 Suwayomi 服务器地址（如 <code>http://nas.example.local:4567</code>），测试连接将探测 <code>/api/graphql</code>。'
@@ -292,7 +291,6 @@
             clearSecret,
             insecureTls: Boolean(document.getElementById('rm-insecure')?.checked),
             ratePerSecond: Number.isFinite(rateRaw) ? rateRaw : 6,
-            pushProgress: kind === 'mangaalpha' && Boolean(document.getElementById('rm-push-progress')?.checked),
             remoteInstanceId: kind === 'mangaalpha' ? probedInstanceID : '',
           };
         };
@@ -658,3 +656,12 @@
     delete payload.crypt;
     return true;
   }
+
+  // <shard-exports>
+  Object.assign(MA.admin, {
+    renderRemoteAccountsCardHTML, bindRemoteAccountsCard,
+    renderCreateLibraryRemoteMountBoxHTML, syncCreateLibraryRemoteMountUI,
+    applyCreateLibraryRemoteMountPayload,
+  });
+  // </shard-exports>
+})(window.__MA_INTERNAL__);

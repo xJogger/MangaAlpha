@@ -11,13 +11,18 @@ const {
   ROOT_DIR,
   TSCONFIG_UI_PATH,
   UI_GLOBALS_DTS_PATH,
+  STRICT_TYPED_SHARDS,
+  checkAppJSBundle,
+  readAppJSSource,
   discoverTscBinary,
   loadTypeScriptAPI,
   checkAppJSTypeScript,
   checkStrictES5Source,
   checkStrictES5File,
   isBlockedTscCode,
+  isBlockedTscCodeForModule,
 } = require('./ui-bundle.cjs');
+const vm = require('node:vm');
 
 const UI_BUNDLE_SCRIPT = path.join(__dirname, 'ui-bundle.cjs');
 const detectedTscInfo = discoverTscBinary({ rootDir: ROOT_DIR, env: process.env });
@@ -332,5 +337,155 @@ test('discoverTscBinary honors FK115_TSC_BIN and FK115_READER_CACHE_DIR prioriti
     assert.ok(viaEnv, 'expected discovery via FK115_TSC_BIN');
     assert.equal(viaEnv.source, 'env:FK115_TSC_BIN');
     assert.equal(fs.realpathSync(viaEnv.tscBin), fs.realpathSync(explicitTsc));
+  });
+});
+
+test('per-shard vm.Script gate rejects non-standalone split IIFE shards via checkAppJSBundle and --syntax-only', () => {
+  withTempDir('ma-ui-shard-vm-', (tmpRoot) => {
+    const srcDir = path.join(tmpRoot, 'src');
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.writeFileSync(path.join(srcDir, '00-open.js'), '(() => {\n  const x = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(srcDir, '90-close.js'), '  void x;\n})();\n', 'utf8');
+
+    assert.throws(
+      () => checkAppJSBundle({ srcDir, legacyPath: null }),
+      /00-open\.js is not standalone valid JS/,
+    );
+    const cli = runBundleCLI(['--syntax-only', '--src-dir', srcDir]);
+    assert.notEqual(cli.status, 0, '--syntax-only must fail on non-standalone shard');
+    assert.match(cli.stderr, /00-open\.js is not standalone valid JS/);
+  });
+});
+
+test('full concatenated SPA bundle boots cleanly in simulated DOM, deletes window.__MA_INTERNAL__, freezes MA namespaces, and tests html/rawHtml XSS + AbortController', async () => {
+  const source = readAppJSSource();
+  let capturedMA = null;
+  const appEl = { innerHTML: '', style: {}, hasAttribute: () => false, removeAttribute() {} };
+  const byId = new Map([['app', appEl]]);
+  const makeSimpleEl = () => ({
+    innerHTML: '', textContent: '', value: '', style: {}, dataset: {}, disabled: false, hidden: false,
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute() {}, removeAttribute() {}, appendChild() {}, remove() {}, contains: () => false,
+    focus() {}, blur() {}, click() {},
+    querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {},
+  });
+  for (const loginId of ['login-theme-btn', 'login-form', 'login-user', 'login-pass', 'login-submit', 'login-err', 'site-footer-version']) {
+    byId.set(loginId, makeSimpleEl());
+  }
+  const win = {
+    matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
+    addEventListener() {}, removeEventListener() {}, scrollTo() {}, scrollX: 0, scrollY: 0,
+    location: { pathname: '/login', search: '', hash: '', origin: 'http://127.0.0.1:25600', href: 'http://127.0.0.1:25600/login' },
+    history: { state: null, replaceState() {}, pushState() {} },
+    navigator: { userAgent: 'Mozilla/5.0' },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    requestAnimationFrame: () => 0,
+    URLSearchParams, URL, AbortController,
+    Set, Map, WeakMap, Promise, Error, Object, Array, Number, String, Boolean, Date, JSON, RegExp, Symbol, Math,
+    encodeURIComponent, decodeURIComponent, parseFloat, parseInt, setTimeout, clearTimeout,
+  };
+  win.window = win;
+  win.self = win;
+  win.document = {
+    title: '', hidden: false, visibilityState: 'visible', activeElement: null,
+    documentElement: {
+      dataset: {}, classList: { add() {}, remove() {}, toggle() {} }, style: { setProperty() {} },
+      setAttribute() {}, removeAttribute() {}, clientWidth: 1280, clientHeight: 800,
+    },
+    body: { classList: { add() {}, remove() {} }, appendChild() {} },
+    getElementById: (id) => byId.get(id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+    createElement: makeSimpleEl,
+  };
+  win.fetch = async () => ({
+    ok: true, status: 200,
+    headers: { get: () => 'application/json' },
+    json: async () => ({ claimed: true, authenticated: false, username: '' }),
+    text: async () => '{}',
+  });
+  let internalRef = undefined;
+  Object.defineProperty(win, '__MA_INTERNAL__', {
+    configurable: true,
+    enumerable: true,
+    get() { return internalRef; },
+    set(v) { internalRef = v; if (v) capturedMA = v; },
+  });
+
+  vm.runInContext(source, vm.createContext(win), { filename: 'app.js' });
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(win.__MA_INTERNAL__, undefined, 'window.__MA_INTERNAL__ must be cleared after boot');
+  assert.equal('__MA_INTERNAL__' in win, false, 'window.__MA_INTERNAL__ must be deleted from window');
+  assert.ok(capturedMA, 'expected MA internal namespace to initialize during boot');
+  assert.equal(Object.isFrozen(capturedMA), true);
+  assert.equal(Object.isFrozen(capturedMA.core), true);
+  assert.equal(Object.isFrozen(capturedMA.i18n), true);
+  assert.equal(Object.isFrozen(capturedMA.shelf), true);
+  assert.equal(Object.isFrozen(capturedMA.admin), true);
+  assert.equal(Object.isFrozen(capturedMA.state), false, 'MA.state must remain mutable at runtime');
+
+  // Verify every referenced MA.<ns>.<prop> exists on the finalized namespaces
+  for (const m of source.matchAll(/MA\.(core|shelf|admin|i18n)\.([a-zA-Z_$][\w$]*)/g)) {
+    assert.notEqual(capturedMA[m[1]][m[2]], undefined, `missing runtime symbol MA.${m[1]}.${m[2]}`);
+  }
+
+  // XSS injection check on MA.core.html / MA.core.rawHtml
+  const { html, rawHtml, getRouteSignal, resetRouteAbortController, getModalSignal, resetModalAbortController } = capturedMA.core;
+  const xss = '<img src=x onerror="alert(1)">';
+  const rendered = html`<h3>${xss}</h3><ul>${['<b>a</b>', null, undefined, false, rawHtml('<em>safe</em>')]}</ul>`;
+  assert.equal(rendered.includes('<img'), false, 'html tag must escape untrusted scalar interpolations');
+  assert.equal(rendered.includes('<b>a</b>'), false, 'html tag must escape untrusted array items');
+  assert.match(rendered, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;/);
+  assert.match(rendered, /&lt;b&gt;a&lt;\/b&gt;<em>safe<\/em>/);
+
+  // Dual AbortController lifecycle checks
+  const rSig1 = getRouteSignal();
+  assert.equal(rSig1.aborted, false);
+  const rSig2 = resetRouteAbortController();
+  assert.equal(rSig1.aborted, true, 'resetRouteAbortController must abort previous route signal');
+  assert.equal(rSig2.aborted, false);
+  const mSig1 = getModalSignal();
+  assert.equal(mSig1.aborted, false);
+  const mSig2 = resetModalAbortController();
+  assert.equal(mSig1.aborted, true, 'resetModalAbortController must abort previous modal signal');
+  assert.equal(mSig2.aborted, false);
+});
+
+test('STRICT_TYPED_SHARDS ratchet blocks TS2345 and TS2322 in ratcheted shards while allowing non-ratcheted shards', { skip: tscRequiredSkip }, () => {
+  const tscInfo = discoverTscBinary();
+  assert.ok(tscInfo, 'tsc binary must be available');
+  for (const shard of ['00-core.js', '31-admin-remote-mounts.js', '90-cover-loader-and-init.js']) {
+    assert.equal(STRICT_TYPED_SHARDS.has(shard), true, `expected ${shard} in STRICT_TYPED_SHARDS`);
+    assert.equal(isBlockedTscCodeForModule('TS2345', shard), true);
+    assert.equal(isBlockedTscCodeForModule('TS2322', shard), true);
+  }
+  assert.equal(isBlockedTscCodeForModule('TS2345', '99-other.js'), false);
+
+  withTempDir('ma-ui-strict-ratchet-', (tmpRoot) => {
+    const srcDir = path.join(tmpRoot, 'src');
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(srcDir, '31-admin-remote-mounts.js'),
+      [
+        '(function () {',
+        "  'use strict';",
+        '  /** @param {number} n */',
+        '  function takeNum(n) { return n + 1; }',
+        '  /** @type {number} */',
+        '  const badAssign = "not-a-number";',
+        '  takeNum("bad-arg");',
+        '  void badAssign;',
+        '})();',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const report = checkAppJSTypeScript({ srcDir, tscInfo });
+    const codes = new Set(report.errors.map((e) => e.code));
+    assert.equal(codes.has('TS2322'), true, `expected TS2322 blocked in 31-admin-remote-mounts.js, got ${JSON.stringify(report.errors)}`);
+    assert.equal(codes.has('TS2345'), true, `expected TS2345 blocked in 31-admin-remote-mounts.js, got ${JSON.stringify(report.errors)}`);
   });
 });

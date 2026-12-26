@@ -5,21 +5,22 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const { readAppJSSource, extractAppJSSlice, stripShardSeamsForSlice, createHtmlHelpers } = require('./ui-bundle.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const UI_SRC_DIR = path.join(ROOT, 'internal/httpserver/static/ui/src');
 const SHARD_30 = path.join(UI_SRC_DIR, '30-admin-libraries-sources.js');
+const SHARD_30B = path.join(UI_SRC_DIR, '30b-admin-storage-modals.js');
 const SHARD_31 = path.join(UI_SRC_DIR, '31-admin-remote-mounts.js');
 
 const appSource = readAppJSSource();
 
 function extractSlice(startMarker, endMarker, source = appSource) {
-  const start = source.indexOf(startMarker);
-  if (start < 0) throw new Error(`missing start marker: ${startMarker}`);
-  const end = endMarker ? source.indexOf(endMarker, start + startMarker.length) : source.length;
-  if (end < 0) throw new Error(`missing end marker: ${endMarker}`);
-  return source.slice(start, end);
+  return extractAppJSSlice(startMarker, endMarker, source);
+}
+
+function readShardBody(filePath) {
+  return stripShardSeamsForSlice(fs.readFileSync(filePath, 'utf8'));
 }
 
 function countLines(text) {
@@ -160,16 +161,21 @@ function createFakeDOM() {
   };
 }
 
-test('30-admin-libraries-sources.js and 31-admin-remote-mounts.js enforce <=3000 line budget and zero ES2021 logical assignments', () => {
+test('30-admin-libraries-sources.js (<=1800L), 30b-admin-storage-modals.js (<=1800L), and 31-admin-remote-mounts.js enforce line budgets, zero ES2021 logical assignments, and zero push_progress', () => {
   const src30 = fs.readFileSync(SHARD_30, 'utf8');
+  const src30b = fs.readFileSync(SHARD_30B, 'utf8');
   const src31 = fs.readFileSync(SHARD_31, 'utf8');
   const lines30 = countLines(src30);
+  const lines30b = countLines(src30b);
   const lines31 = countLines(src31);
-  assert.ok(lines30 <= 3000, `30-admin-libraries-sources.js has ${lines30} lines (> 3000)`);
+  assert.ok(lines30 <= 1800, `30-admin-libraries-sources.js has ${lines30} lines (> 1800)`);
+  assert.ok(lines30b > 50 && lines30b <= 1800, `30b-admin-storage-modals.js has ${lines30b} lines (> 1800)`);
   assert.ok(lines31 > 50 && lines31 <= 3000, `31-admin-remote-mounts.js has ${lines31} lines`);
   const logicalAssignRe = /\?\?=|\|\|=|&&=/;
   assert.equal(logicalAssignRe.test(src30), false, '30-admin-libraries-sources.js must not use ES2021 logical assignment');
+  assert.equal(logicalAssignRe.test(src30b), false, '30b-admin-storage-modals.js must not use ES2021 logical assignment');
   assert.equal(logicalAssignRe.test(src31), false, '31-admin-remote-mounts.js must not use ES2021 logical assignment');
+  assert.equal(/push_?progress|rm-push-progress|回传进度/i.test(src31), false, 'R3-1: 31-admin-remote-mounts.js must physically remove all push_progress UI and fields');
 });
 
 test('create library modal hides and clears Crypt, Watch, and OneShot when switching to remote_ma / suwayomi', async () => {
@@ -184,7 +190,7 @@ test('create library modal hides and clears Crypt, Watch, and OneShot when switc
   const coreProviders = extractSlice('  function isRemoteMountProvider(', '  async function ensureLibrariesLoaded(');
   const cryptSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const libsSlice = extractSlice('  // --- Admin Libraries Tab ---', '  async function browse115Drawer(');
-  const remoteMountSrc = fs.readFileSync(SHARD_31, 'utf8');
+  const remoteMountSrc = readShardBody(SHARD_31);
 
   const ctx = vm.createContext({
     Object, Array, Map, Set, Number, String, Boolean, Promise, Error, JSON, encodeURIComponent, parseFloat,
@@ -196,6 +202,7 @@ test('create library modal hides and clears Crypt, Watch, and OneShot when switc
     state: { auth: { authenticated: true, userId: 'admin', isAdmin: true }, libraries: [], routeSeq: 1 },
     document: dom.document,
     esc: (v) => String(v == null ? '' : v),
+    ...createHtmlHelpers((v) => String(v == null ? '' : v)),
     fmtTime: () => '-',
     fmtBytes: () => '0 B',
     formatScheduleSummary: () => '',
@@ -303,7 +310,7 @@ test('create library modal hides and clears Crypt, Watch, and OneShot when switc
   assert.equal(dom.document.getElementById('nl-oneshot-wrap').style.display, '');
 });
 
-test('openUserFormModal renders can_mount only for physical libraries, links access checkbox, and submits mountableLibraryIds', async () => {
+test('openUserFormModal enforces R3-4 (remote_ma admin-only disabled, suwayomi viewable without can_mount) and physical can_mount', async () => {
   const dom = createFakeDOM();
   const modalBox = dom.makeElement('div');
   const requests = [];
@@ -337,14 +344,27 @@ test('openUserFormModal renders can_mount only for physical libraries, links acc
     { id: 'lib-sw', name: 'Suwayomi', providerType: 'suwayomi', enabled: true },
   ];
 
-  // Open edit modal for restricted user with lib-local allowed & mountable
+  // Open edit modal for restricted user with lib-local allowed & mountable (and legacy lib-rma ignored!)
   ctx.openUserFormModal(
-    { id: 'u1', username: 'alice', allLibraries: false, allowedLibraryIds: ['lib-local', 'lib-115'], mountableLibraryIds: ['lib-local'], allowNsfw: false },
+    { id: 'u1', username: 'alice', allLibraries: false, allowedLibraryIds: ['lib-local', 'lib-115', 'lib-rma'], mountableLibraryIds: ['lib-local'], allowNsfw: false },
     topLibs,
     () => {},
   );
 
-  // Only physical libraries (lib-local, lib-115) should have usr-lib-mount checkboxes!
+  // R3-4: remote_ma must be disabled/uncheckable with clear admin-only badge, while suwayomi stays grantable!
+  assert.match(modalBox.innerHTML, /仅管理员自用，禁止二次分发/);
+  const disabledRma = dom.document.querySelectorAll('input[data-usr-lib-disabled="remote_ma"]');
+  assert.deepEqual(disabledRma.map((b) => b.value), ['lib-rma']);
+  assert.equal(disabledRma[0].disabled, true);
+  assert.equal(disabledRma[0].checked, false);
+
+  const accessBoxes = dom.document.querySelectorAll('input[name="usr-lib-id"]');
+  assert.equal(accessBoxes.some((b) => b.value === 'lib-rma'), false, 'remote_ma must NOT be selectable in usr-lib-id');
+  const swAccess = accessBoxes.find((b) => b.value === 'lib-sw');
+  assert.ok(swAccess && !swAccess.disabled, 'suwayomi must stay selectable for non-admin sub-accounts');
+  swAccess.checked = true;
+
+  // Only physical libraries (lib-local, lib-115) should have usr-lib-mount checkboxes (never suwayomi/remote_ma/union)!
   const mountBoxes = dom.document.querySelectorAll('input[name="usr-lib-mount"]');
   assert.deepEqual(mountBoxes.map((b) => b.value), ['lib-local', 'lib-115']);
   assert.equal(mountBoxes[0].checked, true);
@@ -353,7 +373,6 @@ test('openUserFormModal renders can_mount only for physical libraries, links acc
   assert.equal(mountBoxes[1].disabled, false);
 
   // Unchecking access for lib-local disables & unchecks its mount checkbox; checking lib-115 mount selects it.
-  const accessBoxes = dom.document.querySelectorAll('input[name="usr-lib-id"]');
   const localAccess = accessBoxes.find((b) => b.value === 'lib-local');
   localAccess.checked = false;
   localAccess.onchange();
@@ -366,11 +385,11 @@ test('openUserFormModal renders can_mount only for physical libraries, links acc
   assert.equal(requests.length, 1);
   assert.equal(requests[0].url, '/admin/api/users/u1');
   assert.equal(requests[0].method, 'PUT');
-  assert.deepEqual(requests[0].body.allowedLibraryIds, ['lib-115']);
+  assert.deepEqual(requests[0].body.allowedLibraryIds, ['lib-115', 'lib-sw']);
   assert.deepEqual(requests[0].body.mountableLibraryIds, ['lib-115']);
 });
 
-test('remote mount accounts card renders list, tests connection, and saves new account via modal', async () => {
+test('remote mount accounts card renders list (with zero pushProgress UI/payload), tests connection, and saves new account via modal', async () => {
   const dom = createFakeDOM();
   const body = dom.makeElement('div');
   const modalBox = dom.makeElement('div');
@@ -379,11 +398,12 @@ test('remote mount accounts card renders list, tests connection, and saves new a
   const toasts = [];
   let refreshed = 0;
 
-  const remoteMountSrc = fs.readFileSync(SHARD_31, 'utf8');
+  const remoteMountSrc = readShardBody(SHARD_31);
   const ctx = vm.createContext({
     Object, Array, Map, Set, Number, String, Boolean, Promise, Error, JSON, encodeURIComponent, parseFloat,
     document: dom.document,
     esc: (v) => String(v == null ? '' : v),
+    ...createHtmlHelpers((v) => String(v == null ? '' : v)),
     toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
     confirmModal: async () => true,
     closeModal: () => {},
@@ -403,15 +423,17 @@ test('remote mount accounts card renders list, tests connection, and saves new a
 
   vm.runInContext(remoteMountSrc, ctx);
   const accounts = [
-    { id: 'rm_1', name: 'Main MA', kind: 'mangaalpha', baseUrl: 'http://10.0.0.2:25600', authMode: 'api_key', hasSecret: true, remoteInstanceId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', ratePerSecond: 6, pushProgress: false },
+    { id: 'rm_1', name: 'Main MA', kind: 'mangaalpha', baseUrl: 'http://10.0.0.2:25600', authMode: 'api_key', hasSecret: true, remoteInstanceId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', ratePerSecond: 6 },
   ];
   body.innerHTML = ctx.renderRemoteAccountsCardHTML(accounts);
   assert.match(body.innerHTML, /admin-remote-accounts-card/);
   assert.match(body.innerHTML, /Main MA/);
+  assert.equal(body.innerHTML.includes('回传进度'), false, 'R3-1: card must not render 回传进度 badge');
   ctx.bindRemoteAccountsCard(body, accounts, () => { refreshed += 1; });
 
   // Open add modal, fill form, run test connection & save
   dom.document.getElementById('rm-add-btn').onclick();
+  assert.equal(dom.document.getElementById('rm-push-progress'), null, 'R3-1: modal must not render #rm-push-progress');
   dom.document.getElementById('rm-name').value = 'Branch MA';
   dom.document.getElementById('rm-url').value = 'http://10.0.0.9:25600';
   dom.document.getElementById('rm-secret').value = 'api-key-fixture';
@@ -423,12 +445,13 @@ test('remote mount accounts card renders list, tests connection, and saves new a
   assert.equal(requests[1].url, '/admin/api/remote-accounts');
   assert.equal(requests[1].method, 'POST');
   assert.equal(requests[1].body.remoteInstanceId, '11111111-2222-4333-8444-555555555555');
+  assert.equal(Object.prototype.hasOwnProperty.call(requests[1].body, 'pushProgress'), false, 'R3-1: POST payload must not contain pushProgress');
   assert.equal(refreshed, 1);
   assert.equal(toasts.some((t) => t.kind === 'error'), false);
 });
 
 test('editing remote account clears probedInstanceID on baseUrl edit, blocks simple_login for mangaalpha, and uses pure CSS vars', async () => {
-  const src31 = fs.readFileSync(SHARD_31, 'utf8');
+  const src31 = readShardBody(SHARD_31);
   assert.equal(/var\(--(?:success|danger)\s*,/.test(src31), false, '31-admin-remote-mounts.js must use pure var(--success)/var(--danger)');
 
   const dom = createFakeDOM();
@@ -440,6 +463,7 @@ test('editing remote account clears probedInstanceID on baseUrl edit, blocks sim
     Object, Array, Map, Set, Number, String, Boolean, Promise, Error, JSON, encodeURIComponent, parseFloat,
     document: dom.document,
     esc: (v) => String(v == null ? '' : v),
+    ...createHtmlHelpers((v) => String(v == null ? '' : v)),
     toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
     confirmModal: async () => true,
     closeModal: () => {},
@@ -510,11 +534,12 @@ test('editing remote account clears probedInstanceID on baseUrl edit, blocks sim
 test('switching create-library modal from suwayomi back to remote_ma clears default all target', () => {
   const dom = createFakeDOM();
   const box = dom.makeElement('div');
-  const src31 = fs.readFileSync(SHARD_31, 'utf8');
+  const src31 = readShardBody(SHARD_31);
   const ctx = vm.createContext({
     Object, Array, Map, Set, Number, String, Boolean,
     document: dom.document,
     esc: (v) => String(v == null ? '' : v),
+    ...createHtmlHelpers((v) => String(v == null ? '' : v)),
   });
   vm.runInContext(src31, ctx);
   const accounts = [
@@ -546,15 +571,15 @@ test('library card menu, schedule modal, mixed union rules, and metadata export 
   const coreProviders = extractSlice('  function isRemoteMountProvider(', '  async function ensureLibrariesLoaded(');
   const cryptSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
   const libsSlice = extractSlice('  // --- Admin Libraries Tab ---', '  async function browse115Drawer(');
-  const remoteMountSrc = fs.readFileSync(SHARD_31, 'utf8');
+  const remoteMountSrc = readShardBody(SHARD_31);
   const exportHelpers = extractSlice('  function extReadPhysLibDraft(', '  async function extPostBlobDownload(');
   const libSourceExportSlice = extractSlice('  function renderLibrarySourceExportCardHTML(', '  function openExtMetaAddSourceModal(');
   const dataToolsSlice = extractSlice('  function renderMetadataDataToolsCardsHTML(', '  function extBuildNativeExportURL(');
 
   const fixtureLibs = [
-    { id: 'lib-loc', name: 'Local Dir', providerType: 'local', enabled: true, oneShot: false, oneshotsDirectory: '_oneshots' },
+    { id: 'lib-loc', name: 'Local Dir', providerType: 'local', enabled: true, oneShot: false, oneshotsDirectory: '_oneshots', mountAccessSummary: { viewers: ['alice', 'bob'], mounters: ['alice'] } },
     { id: 'lib-loc-os', name: 'Local OneShot', providerType: 'local', enabled: true, oneShot: true, oneshotsDirectory: '' },
-    { id: 'lib-rma', name: 'Remote MA', providerType: 'remote_ma', enabled: true, oneShot: false, oneshotsDirectory: '', remoteAccountName: 'Main MA', remoteTargetId: 'T1' },
+    { id: 'lib-rma', name: 'Remote MA', providerType: 'remote_ma', enabled: true, oneShot: false, oneshotsDirectory: '', remoteAccountName: 'Main MA', remoteTargetId: 'T1', mountAccessSummary: { viewers: ['admin'], mounters: ['admin'] } },
     { id: 'lib-sw', name: 'Suwayomi', providerType: 'suwayomi', enabled: true, oneShot: false, oneshotsDirectory: '', remoteAccountName: 'Home SW', remoteTargetId: 'all' },
     { id: 'lib-union', name: 'Union Shelf', providerType: 'union', enabled: true, oneShot: false, oneshotsDirectory: '_oneshots', unionLayers: [] },
   ];
@@ -569,6 +594,7 @@ test('library card menu, schedule modal, mixed union rules, and metadata export 
     state: { auth: { authenticated: true, userId: 'admin', isAdmin: true }, libraries: [], routeSeq: 1 },
     document: dom.document,
     esc: (v) => String(v == null ? '' : v),
+    ...createHtmlHelpers((v) => String(v == null ? '' : v)),
     fmtTime: () => '-',
     fmtBytes: () => '0 B',
     formatScheduleSummary: () => '',
@@ -631,14 +657,18 @@ test('library card menu, schedule modal, mixed union rules, and metadata export 
   locSchedBtn.onclick();
   assert.equal(modalBox.innerHTML.includes('id="sch-cover-limit"'), true, 'local schedule modal must keep autoCoverLimit');
 
-  // 3. [P2-A2] Mixed union [remote_ma, local(_oneshots)] is compatible & inherits _oneshots;
-  //            [remote_ma, local(oneShot:true)] is incompatible!
+  // 3. [R3-3] Union library selectors & rule check strictly exclude remote_ma & suwayomi (physical libraries only).
   const ctl = ctx.createLibraryActionController({ allLibs: fixtureLibs });
-  assert.equal(ctl.unionRulesCompatible(['lib-rma', 'lib-loc']), true);
-  assert.equal(ctl.unionRulesCompatible(['lib-loc', 'lib-sw']), true);
+  assert.deepEqual(ctl.eligibleForNewUnion.map((l) => l.id), ['lib-loc', 'lib-loc-os']);
+  assert.equal(ctl.unionRulesCompatible(['lib-rma', 'lib-loc']), false, 'R3-3: remote_ma must be rejected from union');
+  assert.equal(ctl.unionRulesCompatible(['lib-loc', 'lib-sw']), false, 'R3-3: suwayomi must be rejected from union');
   assert.equal(ctl.unionRulesCompatible(['lib-rma', 'lib-loc-os']), false);
   assert.equal(ctl.unionRulesCompatible(['lib-loc-os', 'lib-sw']), false);
-  assert.equal(ctl.firstUnionPhysical(['lib-rma', 'lib-loc']).id, 'lib-loc');
+  assert.equal(ctl.unionRulesCompatible(['lib-loc']), true);
+
+  // 3b. [R3-5 L3] Physical library card renders read-only mountAccessSummary badge linking to /admin?tab=users (not on remote_ma).
+  assert.match(body.innerHTML, /data-lib-mount-summary="lib-loc"[\s\S]*?href="\/admin\?tab=users"[\s\S]*?可浏览：alice、bob · 可远端挂载：alice/);
+  assert.equal(body.innerHTML.includes('data-lib-mount-summary="lib-rma"'), false, 'remote_ma must not render L3 physical mount summary');
 
   // 4. [P2-B1] Metadata export / duplicates / ComicInfo export cards only include physical archive libraries.
   const srcExpHTML = ctx.renderLibrarySourceExportCardHTML(fixtureLibs);
@@ -658,12 +688,13 @@ test('remote mount target loader populates #nl-rm-target-select, syncs #nl-rm-ta
   const requests = [];
   const toasts = [];
   let failNext = false;
-  const src31 = fs.readFileSync(SHARD_31, 'utf8');
+  const src31 = readShardBody(SHARD_31);
 
   const ctx = vm.createContext({
     Object, Array, Map, Set, Number, String, Boolean, Promise, Error, encodeURIComponent,
     document: dom.document,
     esc: (v) => String(v == null ? '' : v),
+    ...createHtmlHelpers((v) => String(v == null ? '' : v)),
     toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
     api: async (url) => {
       requests.push(url);
@@ -752,4 +783,108 @@ test('remote mount target loader populates #nl-rm-target-select, syncs #nl-rm-ta
   assert.equal(statusEl.style.color, 'var(--danger)');
   assert.match(statusEl.textContent, /套娃挂载环路/);
   assert.equal(toasts.some((t) => t.kind === 'error' && /套娃挂载环路/.test(t.msg)), true);
+});
+
+test('R3-5 L1: renderAdminSettings renders allow_downstream_mount master switch, prompts confirm when turning on, and submits value', async () => {
+  const dom = createFakeDOM();
+  const body = dom.makeElement('div');
+  const requests = [];
+  const confirmCalls = [];
+  let confirmResult = false;
+
+  const fmtMiBSlice = extractSlice('  function fmtMiB(n) {', '  function fmtTime(');
+  const settingsSlice = extractSlice('  async function renderAdminSettings(body) {', '  // --- Admin Security & API Keys Tab ---');
+
+  const ctx = vm.createContext({
+    Object, Array, Map, Set, Number, String, Boolean, Promise, Error, Date, URLSearchParams, encodeURIComponent,
+    location: { search: '', protocol: 'http:', hostname: '127.0.0.1', port: '25600', href: 'http://127.0.0.1:25600/admin?tab=settings' },
+    navigator: { userAgent: 'Mozilla/5.0' },
+    document: dom.document,
+    state: { auth: { authenticated: true, userId: 'admin', isAdmin: true }, routeSeq: 1, taxonomies: { loaded: true } },
+    esc: (v) => String(v == null ? '' : v),
+    fmtBytes: () => '0 B',
+    fmtTime: () => '-',
+    isSelfUpdateBusyState: () => false,
+    selfUpdateLayoutLabel: () => 'standalone',
+    selfUpdateProgressHTML: () => '',
+    paintAdminUpdateBanner: () => {},
+    jumpToSection: () => {},
+    bumpCoverVersion: () => {},
+    runAdminSubRender: async (_t, _b, fn) => fn(),
+    toast: () => {},
+    confirmModal: async (msg, opts) => {
+      confirmCalls.push({ msg, opts });
+      return confirmResult;
+    },
+    FormData: class {
+      constructor(form) { this._form = form; }
+      get(k) { return (this._form.elements && this._form.elements[k] && this._form.elements[k].value) || ''; }
+    },
+    api: async (url, opts = {}) => {
+      requests.push({ url, method: opts.method || 'GET', body: opts.body });
+      if (url === '/admin/api/cache') return { entries: [] };
+      if (url === '/admin/api/settings' && !opts.method) {
+        return {
+          api_rate_per_second: '1',
+          api_rate_burst: '1',
+          downurl_ttl_seconds: '1200',
+          page_prefetch_count: '2',
+          volume_index_prefetch_remaining_pages: '10',
+          range_block_size: String(1048576),
+          range_cache_max_bytes: String(10485760),
+          page_cache_max_bytes: String(10485760),
+          max_page_size: String(104857600),
+          default_cover_policy: 'metadata_first',
+          eink_server_offload_enabled: 'true',
+          allow_downstream_mount: 'false',
+        };
+      }
+      if (url === '/admin/api/diagnostics?limit=80') return { status: {}, events: [] };
+      if (url === '/admin/api/update/status') return { currentVersion: 'v4.10.0' };
+      if (url === '/admin/api/archive-passwords') return { groups: [] };
+      return {};
+    },
+  });
+
+  vm.runInContext(fmtMiBSlice + '\n' + settingsSlice, ctx);
+  await ctx.renderAdminSettings(body);
+
+  const allowCb = dom.document.getElementById('sys-allow-downstream-mount');
+  assert.ok(allowCb, 'expected #sys-allow-downstream-mount checkbox');
+  assert.equal(allowCb.checked, false, 'allow_downstream_mount defaults to unchecked');
+  assert.match(body.innerHTML, /整库目录元数据/);
+
+  const form = dom.document.getElementById('sys-settings-form');
+  form.elements = {
+    api_rate_per_second: { value: '1' },
+    api_rate_burst: { value: '1' },
+    downurl_ttl_seconds: { value: '1200' },
+    page_prefetch_count: { value: '2' },
+    volume_index_prefetch_remaining_pages: { value: '10' },
+    range_block_size_mib: { value: '1' },
+    range_cache_max_mib: { value: '10' },
+    page_cache_max_mib: { value: '10' },
+    max_page_size_mib: { value: '100' },
+    default_cover_policy: { value: 'metadata_first' },
+    volume_index_prefetch_enabled: { checked: false },
+    eink_server_offload_enabled: { checked: true },
+    allow_downstream_mount: allowCb,
+  };
+
+  // Turning on & cancelling confirmModal aborts save and reverts checkbox.
+  allowCb.checked = true;
+  confirmResult = false;
+  await form.onsubmit({ preventDefault() {}, target: form });
+  assert.equal(confirmCalls.length, 1);
+  assert.match(confirmCalls[0].msg, /整库目录元数据/);
+  assert.equal(allowCb.checked, false, 'cancelled confirm must revert checkbox');
+  assert.equal(requests.some((r) => r.url === '/admin/api/settings' && r.method === 'PUT'), false);
+
+  // Turning on & confirming submits allow_downstream_mount: 'true'.
+  allowCb.checked = true;
+  confirmResult = true;
+  await form.onsubmit({ preventDefault() {}, target: form });
+  const putReq = requests.find((r) => r.url === '/admin/api/settings' && r.method === 'PUT');
+  assert.ok(putReq, 'expected PUT /admin/api/settings');
+  assert.equal(putReq.body.allow_downstream_mount, 'true');
 });

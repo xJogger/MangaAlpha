@@ -1,3 +1,21 @@
+/** @param {MangaAlphaInternal} MA */
+(function (MA) {
+  'use strict';
+
+  // <shard-imports>
+  const { state } = MA;
+  const {
+    CHUNKED_UPLOAD_THRESHOLD, api, closeModal, confirmModal, esc, fmtBytes, fmtTime,
+    isPhysicalArchiveProvider, openModal, pipelineStageLabel, providerLabel, schedulePoll,
+    startOfflineDownload, stopPolling, toast, uploadFileInChunks, xhrUploadFormData,
+  } = MA.core;
+  const {
+    bindMaintCancelButtons, bumpCoverVersion, currentUserId, renderMaintJobRows,
+    bindMetadataDataToolsCards, renderMetadataDataToolsCardsHTML,
+  } = MA.shelf;
+  const { runAdminSubRender } = MA.admin;
+  // </shard-imports>
+
   // --- Admin Bangumi Scraper Center ---
 
   const DEFAULT_RECOMMENDED_META_REPO_URL = 'https://raw.githubusercontent.com/BlackMuseCode/mangaalpha-metadata-repo/main/repo.json';
@@ -1100,7 +1118,7 @@
   }
 
   async function renderAdminBangumi(body) {
-    const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+    const seq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
     const reqSeq = (state.adminBangumiReqSeq = (state.adminBangumiReqSeq || 0) + 1);
     const uid = state.auth?.userId || '';
     const [st, libs, tracker, extOverview] = await Promise.all([
@@ -1109,12 +1127,12 @@
       api('/admin/api/bangumi/tracker?limit=0').catch(() => ({})),
       api('/admin/api/metadata/overview').catch(() => ({})),
     ]);
-    const curSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+    const curSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
     if (curSeq !== seq || reqSeq !== state.adminBangumiReqSeq || body?.isConnected === false || (state.auth?.userId || '') !== uid) return;
     paintAdminBangumi(body, st, libs || [], tracker || {}, extOverview || {}, seq);
   }
 
-  function paintAdminBangumi(body, st, libs = [], tracker = {}, extOverview = {}, pollSeq = (typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0))) {
+  function paintAdminBangumi(body, st, libs = [], tracker = {}, extOverview = {}, pollSeq = ((typeof state === 'object' && state ? (state.routeSeq || 0) : 0))) {
     const refreshBangumi = () => (typeof runAdminSubRender === 'function'
       ? runAdminSubRender('bangumi', body, () => renderAdminBangumi(body))
       : renderAdminBangumi(body).catch((err) => {
@@ -2072,12 +2090,12 @@
     const hasActive = Boolean(arch.updating)
       || activeSyncs.some((j) => j.status === 'queued' || j.status === 'running')
       || Boolean(onlineEnrich && (onlineEnrich.running || onlineEnrich.status === 'running' || onlineEnrich.status === 'cooldown'));
-    const curPollSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+    const curPollSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
     if (curPollSeq === pollSeq) {
       if (hasActive) {
         const pollBangumiTick = async () => {
           const isStillActive = () => {
-            const nowSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+            const nowSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
             return nowSeq === pollSeq && location.pathname === '/admin' && state.adminTab === 'bangumi' && body?.isConnected !== false;
           };
           if (!isStillActive()) {
@@ -2123,7 +2141,7 @@
   }
 
   async function renderAdminJobs(body) {
-    const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+    const seq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
     const reqSeq = (state.adminJobsReqSeq = (state.adminJobsReqSeq || 0) + 1);
     const uid = currentUserId();
     const [pipelines, scans, bgmRuns, extScrapeRes, covers, maints, libs, kobo, ingestLogs] = await Promise.all([
@@ -2137,7 +2155,7 @@
       api('/admin/api/kobo/queue').catch(() => null),
       api('/admin/api/ingest-logs?limit=50').catch(() => []),
     ]);
-    const curSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+    const curSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
     if (curSeq !== seq || reqSeq !== state.adminJobsReqSeq || body?.isConnected === false || currentUserId() !== uid) return;
     const extRuns = Array.isArray(extScrapeRes)
       ? extScrapeRes
@@ -2157,7 +2175,7 @@
     );
   }
 
-  function paintAdminJobs(body, pipelines = [], scans = [], covers = [], maints = [], bgmRuns = [], extScrapeRuns = [], libs = [], koboQueue = null, pollSeq = (typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0)), ingestLogs = []) {
+  function paintAdminJobs(body, pipelines = [], scans = [], covers = [], maints = [], bgmRuns = [], extScrapeRuns = [], libs = [], koboQueue = null, pollSeq = ((typeof state === 'object' && state ? (state.routeSeq || 0) : 0)), ingestLogs = []) {
     const pipelineList = Array.isArray(pipelines) ? pipelines : [];
     const scanList = Array.isArray(scans) ? scans : [];
     const coverList = Array.isArray(covers) ? covers : [];
@@ -2507,12 +2525,12 @@
     });
     bindMaintCancelButtons(body, () => refreshJobs());
 
-    const curPollSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+    const curPollSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
     if (curPollSeq === pollSeq) {
       if (anyActive) {
         const pollJobsTick = async () => {
           const isStillActive = () => {
-            const nowSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+            const nowSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
             return nowSeq === pollSeq && location.pathname === '/admin' && state.adminTab === 'jobs' && body?.isConnected !== false;
           };
           if (!isStillActive()) {
@@ -2536,3 +2554,11 @@
       }
     }
   }
+
+  // <shard-exports>
+  Object.assign(MA.admin, {
+    extNormalizeChain, extReadPhysLibDraft, extRenderPhysLibChecks, extBindPhysLibChecks,
+    openLibraryChainModal, renderAdminBangumi, jumpToSection, renderAdminJobs,
+  });
+  // </shard-exports>
+})(window.__MA_INTERNAL__);

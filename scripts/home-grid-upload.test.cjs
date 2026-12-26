@@ -187,6 +187,7 @@ function createHomeDOMHarness({
     routeSeq: 1,
     state: {
       libraries: [],
+      routeSeq: 1,
       auth: { authenticated: true, userId: 'u1', isAdmin: true },
     },
     isAdminUser: () => true,
@@ -472,6 +473,7 @@ test('#12 renderHome pre-fetches candidates, toggles hidden via ResizeObserver w
 
   // Route leave via routeSeq increment disconnects observer on next callback
   h.ctx.routeSeq += 1;
+  h.ctx.state.routeSeq = h.ctx.routeSeq;
   ro.trigger();
   assert.equal(ro.disconnected, true);
 
@@ -602,7 +604,7 @@ function createUploadHarness({ apiImpl, xhrImpl, userId = 'u-admin', instantRetr
     },
     routeSeq: 1,
     koboSendAPI: '/admin/api/kobo-send',
-    state: { auth: { authenticated: true, userId } },
+    state: { routeSeq: 1, auth: { authenticated: true, userId } },
     currentUserId: () => ctx.state.auth.userId,
     recoverUnauthorized: (data) => Object.assign(new Error(data?.message || '请先登录'), { status: 401, recovered: true }),
     recoverUserContext: () => Object.assign(new Error('账号已切换'), { status: 409, code: 'USER_CONTEXT_MISMATCH', recovered: true }),
@@ -1132,6 +1134,7 @@ test('#6 Kobo send: small EPUB <= 20 MiB uses single POST with progress; large E
         xhr.onload();
         // Simulate user navigating away from /kobo-send right after part 0 completes
         hLeave.ctx.routeSeq += 1;
+        hLeave.ctx.state.routeSeq = hLeave.ctx.routeSeq;
         return;
       }
       throw new Error('part 1 should not start after navigating away');

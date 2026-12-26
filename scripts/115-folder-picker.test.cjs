@@ -1,12 +1,10 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const { readAppJSSource, extractAppJSSlice } = require('./ui-bundle.cjs');
 
 const source = readAppJSSource();
-const start = source.indexOf('  async function browse115Drawer(');
-const end = source.indexOf('  // --- Admin Bangumi Scraper Center ---', start);
-assert.ok(start >= 0 && end > start);
+const drawerSlice = extractAppJSSlice('  async function browse115Drawer(', '  // --- Admin Bangumi Scraper Center ---', source);
 
 function createDrawerHarness() {
   const clicks = new Map();
@@ -67,7 +65,7 @@ test('115 folder browser opens subfolders via f.id, navigates back, and picks fo
   });
 
   const { browse115Drawer } = vm.runInContext(
-    source.slice(start, end) + '\n({ browse115Drawer, browseLocalDrawer, browseWebDAVDrawer });',
+    drawerSlice + '\n({ browse115Drawer, browseLocalDrawer, browseWebDAVDrawer });',
     ctx,
   );
 
@@ -122,7 +120,7 @@ test('late 115 folder response does not overwrite local picker or cleared drawer
   });
 
   const { browse115Drawer, browseLocalDrawer } = vm.runInContext(
-    source.slice(start, end) + '\n({ browse115Drawer, browseLocalDrawer });',
+    drawerSlice + '\n({ browse115Drawer, browseLocalDrawer });',
     ctx,
   );
 

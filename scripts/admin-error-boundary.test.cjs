@@ -3,16 +3,12 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const { readAppJSSource, extractAppJSSlice, createHtmlHelpers } = require('./ui-bundle.cjs');
 
 const appSource = readAppJSSource();
 
 function extractSlice(startMarker, endMarker, source = appSource) {
-  const start = source.indexOf(startMarker);
-  assert.ok(start >= 0, `missing start marker: ${startMarker}`);
-  const end = endMarker ? source.indexOf(endMarker, start + startMarker.length) : source.length;
-  assert.ok(end > start, `missing end marker: ${endMarker}`);
-  return source.slice(start, end);
+  return extractAppJSSlice(startMarker, endMarker, source);
 }
 
 function createAdminDOM() {
@@ -114,6 +110,7 @@ test('admin error boundary: 504 on /admin/api/status clears spinner, shows #admi
     refreshAdminUpdateBanner() {},
     renderShell: (nav, html) => dom.renderShell(nav, html),
     esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    ...createHtmlHelpers(),
     fmtBytes: (n) => `${n || 0} B`,
     toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
     api: async (url) => {
@@ -278,6 +275,7 @@ test('top-level route() catches unexpected page renderer rejections without unha
     updateFooterVersion() {},
     ensureDisplayPrefs: async () => {},
     esc: (v) => String(v ?? ''),
+    ...createHtmlHelpers((v) => String(v ?? '')),
     toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
     renderShell(_nav, html) {
       appEl.innerHTML = html;
@@ -365,6 +363,7 @@ test('renderAdminSettings parses /admin/api/cache entries array and stays compat
       fmtBytes: (n) => `${n || 0} B`,
       fmtTime: (t) => String(t || '-'),
       esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    ...createHtmlHelpers(),
       toast() {},
       api: async (url) => {
         if (url === '/admin/api/cache') return cachePayload;
@@ -476,7 +475,7 @@ test('runAdminSubRender catches sub-page refresh errors into toast and respects 
 });
 
 test('renderAdminSources discards stale responses after cross-account switch (uid === currentUserId())', async () => {
-  const sourcesSlice = extractSlice('  let sourcesRenderSeq = 0;', '  function openWebDAVModal(');
+  const sourcesSlice = extractSlice('  let sourcesRenderSeq = 0;', '  // --- Admin Libraries Tab ---');
   let resolveAccount;
   let resolveWebdav;
   const body = {
@@ -500,6 +499,7 @@ test('renderAdminSources discards stale responses after cross-account switch (ui
     currentUserId: () => (ctx.state.auth.authenticated ? ctx.state.auth.userId : ''),
     document: { getElementById: () => ({ onclick: null }) },
     esc: (v) => String(v ?? ''),
+    ...createHtmlHelpers((v) => String(v ?? '')),
     fmtTime: (v) => String(v || '-'),
     toast() {},
     api: (url) => {
@@ -579,6 +579,7 @@ test('renderAdminUsers wraps post-write refreshes in runAdminSubRender into toas
         },
       },
       esc: (v) => String(v ?? ''),
+    ...createHtmlHelpers((v) => String(v ?? '')),
       fmtTime: (v) => String(v || '-'),
       toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
       confirmModal: async () => true,
@@ -771,6 +772,7 @@ test('2-P2-4: Bangumi & Jobs active polling backs off 4500ms on transient error,
       providerLabel: (p) => String(p || ''),
       currentUserId: () => 'u-admin',
       esc: (v) => String(v ?? ''),
+    ...createHtmlHelpers((v) => String(v ?? '')),
       fmtBytes: () => '0 B',
       fmtTime: () => '-',
       toast() {},
@@ -854,6 +856,7 @@ test('2-P2-4: Bangumi & Jobs active polling backs off 4500ms on transient error,
       state: { auth: { authenticated: true, userId: 'u-admin', isAdmin: true }, adminTab: 'jobs', routeSeq: 20 },
       currentUserId: () => 'u-admin',
       esc: (v) => String(v ?? ''),
+    ...createHtmlHelpers((v) => String(v ?? '')),
       fmtBytes: () => '0 B',
       fmtTime: () => '-',
       toast() {},
@@ -897,7 +900,7 @@ test('2-P2-4: Bangumi & Jobs active polling backs off 4500ms on transient error,
 
 test('2-P2-4: WebDAV delete, union batch refresh, and Kobo settings save route redraws through runAdminSubRender', async () => {
   const adminSlice = extractSlice('  async function renderAdmin()', '  function paintAdminUpdateBanner(');
-  const sourcesSlice = extractSlice('  let sourcesRenderSeq = 0;', '  function openWebDAVModal(');
+  const sourcesSlice = extractSlice('  let sourcesRenderSeq = 0;', '  // --- Admin Libraries Tab ---');
   const settingsSlice = extractSlice('  async function renderAdminSettings(body) {', '  // --- Admin Security & API Keys Tab ---');
   const fmtMiBSlice = extractSlice('  function fmtMiB(n) {', '  function bytesToMiBInput(');
 
@@ -928,6 +931,7 @@ test('2-P2-4: WebDAV delete, union batch refresh, and Kobo settings save route r
       currentUserId: () => (srcCtx.state.auth.authenticated ? srcCtx.state.auth.userId : ''),
       document: { getElementById: () => ({ onclick: null }) },
       esc: (v) => String(v ?? ''),
+    ...createHtmlHelpers((v) => String(v ?? '')),
       fmtTime: () => '-',
       confirmModal: async () => true,
       toast: (msg, kind = 'ok') => srcToasts.push({ msg, kind }),
@@ -989,6 +993,7 @@ test('2-P2-4: WebDAV delete, union batch refresh, and Kobo settings save route r
       fmtBytes: () => '0 B',
       fmtTime: () => '-',
       esc: (v) => String(v ?? ''),
+    ...createHtmlHelpers((v) => String(v ?? '')),
       toast: (msg, kind = 'ok') => setToasts.push({ msg, kind }),
       api: async (url, opts) => {
         if (opts && opts.method === 'PUT') return {};

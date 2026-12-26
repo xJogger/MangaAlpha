@@ -1,7 +1,56 @@
 // INVARIANT(§6.1, §6.2)
 
-(() => {
+(function () {
   'use strict';
+
+  /** @type {MangaAlphaInternal} */
+  const MA = (window.__MA_INTERNAL__ = {
+    state: /** @type {any} */ (null),
+    core: /** @type {any} */ ({}),
+    i18n: { t: (k) => String(k == null ? '' : k) },
+    shelf: /** @type {any} */ ({}),
+    admin: /** @type {any} */ ({}),
+  });
+
+  // <shard-imports>
+  // Lazy forward-reference bridges to later self-contained shards (resolved at call time).
+  /** @type {MAShelfNamespace['alignHomeGridElement']} */
+  const alignHomeGridElement = (...args) => MA.shelf.alignHomeGridElement(...args);
+  /** @type {MAShelfNamespace['recordShelfAnchor']} */
+  const recordShelfAnchor = (...args) => MA.shelf.recordShelfAnchor(...args);
+  /** @type {MAShelfNamespace['bumpCoverVersion']} */
+  const bumpCoverVersion = (...args) => MA.shelf.bumpCoverVersion(...args);
+  /** @type {MAShelfNamespace['coverThumbURL']} */
+  const coverThumbURL = (...args) => MA.shelf.coverThumbURL(...args);
+  /** @type {MAShelfNamespace['currentUserId']} */
+  const currentUserId = (...args) => MA.shelf.currentUserId(...args);
+  /** @type {MAShelfNamespace['syncCatalogRevision']} */
+  const syncCatalogRevision = (...args) => MA.shelf.syncCatalogRevision(...args);
+  /** @type {MACoreNamespace['androidSettingsLink']} */
+  const androidSettingsLink = (...args) => MA.core.androidSettingsLink(...args);
+  /** @type {MACoreNamespace['isAndroidClient']} */
+  const isAndroidClient = (...args) => MA.core.isAndroidClient(...args);
+  /** @type {MACoreNamespace['isAndroidLocalClient']} */
+  const isAndroidLocalClient = (...args) => MA.core.isAndroidLocalClient(...args);
+  /** @type {MACoreNamespace['clearProtectedDom']} */
+  const clearProtectedDom = (...args) => MA.core.clearProtectedDom(...args);
+  /** @type {MACoreNamespace['handleVisibilityAuthCheck']} */
+  const handleVisibilityAuthCheck = (...args) => MA.core.handleVisibilityAuthCheck(...args);
+  /** @type {MAShelfNamespace['pendingSeriesCardOverlay']} */
+  const pendingSeriesCardOverlay = (...args) => MA.shelf.pendingSeriesCardOverlay(...args);
+  /** @type {MAShelfNamespace['replayPendingProgressQueue']} */
+  const replayPendingProgressQueue = (...args) => MA.shelf.replayPendingProgressQueue(...args);
+  /** @type {MACoreNamespace['resolveAuthTimeoutMs']} */
+  const resolveAuthTimeoutMs = (...args) => MA.core.resolveAuthTimeoutMs(...args);
+  /** @type {MACoreNamespace['route']} */
+  const route = (...args) => MA.core.route(...args);
+  /** @type {MAShelfNamespace['syncPendingProgressBadgesInDom']} */
+  const syncPendingProgressBadgesInDom = (...args) => MA.shelf.syncPendingProgressBadgesInDom(...args);
+  /** @type {MACoreNamespace['unmaskApp']} */
+  const unmaskApp = (...args) => MA.core.unmaskApp(...args);
+  /** @type {MACoreNamespace['withRequestTimeout']} */
+  const withRequestTimeout = (...args) => MA.core.withRequestTimeout(...args);
+  // </shard-imports>
 
   if (typeof navigator !== 'undefined' && navigator.serviceWorker && typeof navigator.serviceWorker.getRegistrations === 'function') {
     navigator.serviceWorker.getRegistrations().then((regs) => {
@@ -119,6 +168,7 @@
     return out;
   }
 
+  /** @type {MAState} */
   const state = {
     auth: {
       claimed: true,
@@ -172,7 +222,9 @@
     shelfObserver: null,
     shelfResizeCleanup: null,
     shelfAbort: null,
+    activeActionMenu: null,
   };
+  if (typeof MA === 'object' && MA) MA.state = state;
 
   function isAdminUser() {
     return Boolean(state.auth && (state.auth.isAdmin === true || (state.auth.isAdmin === undefined && state.auth.role === 'admin')));
@@ -670,6 +722,73 @@
       .replace(/'/g, '&#39;');
   }
 
+  const RAW_HTML_SYM = Symbol('MA.rawHtml');
+
+  /** @param {any} trustedStr @returns {MARawHtml} */
+  function rawHtml(trustedStr) {
+    const value = String(trustedStr == null ? '' : trustedStr);
+    return { [RAW_HTML_SYM]: true, value, toString() { return value; } };
+  }
+
+  function renderHtmlValue(val) {
+    if (val == null || val === false) return '';
+    if (typeof val === 'object' && val[RAW_HTML_SYM] === true) return val.value;
+    if (Array.isArray(val)) {
+      let out = '';
+      for (let i = 0; i < val.length; i += 1) {
+        out += renderHtmlValue(val[i]);
+      }
+      return out;
+    }
+    return esc(val);
+  }
+
+  /** @param {TemplateStringsArray} strings @param {...any} values @returns {string} */
+  function html(strings, ...values) {
+    let out = strings[0] || '';
+    for (let i = 0; i < values.length; i += 1) {
+      out += renderHtmlValue(values[i]) + (strings[i + 1] || '');
+    }
+    return out;
+  }
+
+  /** @type {AbortController | null} */
+  let routeAbortController = null;
+  /** @type {AbortController | null} */
+  let modalAbortController = null;
+
+  function getRouteSignal() {
+    if (typeof AbortController !== 'function') return undefined;
+    if (!routeAbortController || routeAbortController.signal.aborted) {
+      routeAbortController = new AbortController();
+    }
+    return routeAbortController.signal;
+  }
+
+  function resetRouteAbortController() {
+    if (routeAbortController) {
+      try { routeAbortController.abort(); } catch (_) {}
+    }
+    routeAbortController = typeof AbortController === 'function' ? new AbortController() : null;
+    return routeAbortController ? routeAbortController.signal : undefined;
+  }
+
+  function getModalSignal() {
+    if (typeof AbortController !== 'function') return undefined;
+    if (!modalAbortController || modalAbortController.signal.aborted) {
+      modalAbortController = new AbortController();
+    }
+    return modalAbortController.signal;
+  }
+
+  function resetModalAbortController() {
+    if (modalAbortController) {
+      try { modalAbortController.abort(); } catch (_) {}
+    }
+    modalAbortController = typeof AbortController === 'function' ? new AbortController() : null;
+    return modalAbortController ? modalAbortController.signal : undefined;
+  }
+
   function safeRedirectTarget(raw) {
     const val = String(raw || '').trim();
     if (!val || !val.startsWith('/') || val.startsWith('//') || val.includes('\\') || /[\x00-\x1f\x7f]/.test(val)) {
@@ -835,7 +954,6 @@
   let pollRunSeq = 0;
 
   function currentPollRouteSeq() {
-    if (typeof routeSeq === 'number') return routeSeq;
     if (typeof state === 'object' && state && typeof state.routeSeq === 'number') return state.routeSeq;
     return 0;
   }
@@ -940,6 +1058,7 @@
         throw err;
       }
     };
+    /** @type {RequestInit} */
     const fetchOpts = {
       method,
       credentials: 'same-origin',
@@ -1144,6 +1263,7 @@
   }
 
   function closeModal() {
+    if (typeof resetModalAbortController === 'function') resetModalAbortController();
     if (activeModalKeyDown && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
       document.removeEventListener('keydown', activeModalKeyDown, false);
       activeModalKeyDown = null;
@@ -1157,21 +1277,22 @@
   }
 
   function openModal({ title, subheadHTML = '', bodyHTML, footHTML = '', maxWidth = '760px', anchored = false, stable = false, onMount }) {
+    const modalSignal = typeof resetModalAbortController === 'function' ? resetModalAbortController() : undefined;
     const root = document.getElementById('modal-root');
     if (!modalScroll) modalScroll = { x: window.scrollX, y: window.scrollY };
     document.body.classList.add('modal-open');
     const backdropCls = anchored ? 'modal-backdrop modal-backdrop-anchored' : 'modal-backdrop';
     const dialogCls = stable ? 'modal-dialog modal-dialog-stable' : 'modal-dialog';
-    root.innerHTML = `
+    root.innerHTML = html`
       <div class="${backdropCls}" id="modal-backdrop">
-        <div class="${dialogCls}" style="max-width:${esc(maxWidth)}">
+        <div class="${dialogCls}" style="max-width:${maxWidth}">
           <div class="modal-head">
-            <h3>${esc(title)}</h3>
+            <h3>${title}</h3>
             <button type="button" class="btn btn-sm" style="flex-shrink:0" id="modal-close-btn">关闭</button>
           </div>
-          ${subheadHTML ? `<div class="modal-subhead" id="modal-subhead">${subheadHTML}</div>` : ''}
-          <div class="modal-body" id="modal-body">${bodyHTML}</div>
-          ${footHTML ? `<div class="modal-foot">${footHTML}</div>` : ''}
+          ${subheadHTML ? rawHtml(`<div class="modal-subhead" id="modal-subhead">${subheadHTML}</div>`) : ''}
+          <div class="modal-body" id="modal-body">${rawHtml(bodyHTML)}</div>
+          ${footHTML ? rawHtml(`<div class="modal-foot">${footHTML}</div>`) : ''}
         </div>
       </div>`;
     document.getElementById('modal-close-btn').onclick = closeModal;
@@ -1189,7 +1310,7 @@
         e.preventDefault();
         closeModal();
       };
-      document.addEventListener('keydown', activeModalKeyDown, false);
+      document.addEventListener('keydown', activeModalKeyDown, modalSignal ? { capture: false, signal: modalSignal } : false);
     }
     if (onMount) onMount(document.getElementById('modal-body'));
   }
@@ -1206,6 +1327,9 @@
       confirmText = '确认',
       cancelText = '取消',
       danger = true,
+      checkboxLabel = '',
+      checkboxId = 'confirm-remember-cb',
+      onRemember = null,
     } = opts;
     if (activeConfirmCleanup) {
       activeConfirmCleanup(false);
@@ -1219,7 +1343,8 @@
     const prevFocus = document.activeElement && typeof document.activeElement.focus === 'function'
       ? document.activeElement
       : null;
-    const openedRouteSeq = routeSeq;
+    const readSeq = () => (typeof state === 'object' && state && typeof state.routeSeq === 'number' ? state.routeSeq : 0);
+    const openedRouteSeq = readSeq();
     const openedUserId = (state.auth && state.auth.userId) || '';
 
     return new Promise((resolve) => {
@@ -1228,6 +1353,10 @@
         if (settled) return;
         settled = true;
         if (activeConfirmCleanup === finish) activeConfirmCleanup = null;
+        if (accepted && checkboxLabel && typeof onRemember === 'function') {
+          const cb = typeof document.getElementById === 'function' ? document.getElementById(checkboxId) : null;
+          try { onRemember(Boolean(cb && cb.checked)); } catch (_) {}
+        }
         document.removeEventListener('keydown', onKeyDown, true);
         if (root.contains(document.activeElement)) document.activeElement.blur();
         root.innerHTML = '';
@@ -1235,8 +1364,8 @@
         if (prevFocus && prevFocus.isConnected) {
           focusIfDesktop(prevFocus);
         }
-        const currentUserId = (state.auth && state.auth.userId) || '';
-        resolve(Boolean(accepted) && routeSeq === openedRouteSeq && currentUserId === openedUserId);
+        const activeUserId = (state.auth && state.auth.userId) || '';
+        resolve(Boolean(accepted) && readSeq() === openedRouteSeq && activeUserId === openedUserId);
       };
       // Highest-priority Escape tier: stopImmediatePropagation prevents falling through
       // to lower popovers or underlying openModal on the same document node.
@@ -1255,7 +1384,7 @@
             document.getElementById('confirm-ok-btn'),
           ].filter((el) => el && !el.disabled);
           if (focusables.length === 0) return;
-          const idx = focusables.indexOf(document.activeElement);
+          const idx = focusables.indexOf(/** @type {HTMLElement} */ (document.activeElement));
           e.preventDefault();
           e.stopPropagation();
           if (e.shiftKey) {
@@ -1269,23 +1398,25 @@
       activeConfirmCleanup = finish;
       if (!modalScroll) modalScroll = { x: window.scrollX, y: window.scrollY };
       document.body.classList.add('modal-open');
-      root.innerHTML = `
+      root.innerHTML = html`
         <div class="modal-backdrop confirm-backdrop" id="confirm-backdrop" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
           <div class="modal-dialog" style="max-width:440px">
             <div class="modal-head">
-              <h3 id="confirm-modal-title">${esc(title)}</h3>
+              <h3 id="confirm-modal-title">${title}</h3>
               <button type="button" class="btn btn-sm" style="flex-shrink:0" id="confirm-close-btn">关闭</button>
             </div>
             <div class="modal-body">
-              <p class="confirm-message">${esc(message)}</p>
+              <p class="confirm-message">${message}</p>
+              ${checkboxLabel ? rawHtml(html`<label class="check-row" style="margin-top:10px"><input type="checkbox" id="${checkboxId}"><span>${checkboxLabel}</span></label>`) : ''}
             </div>
             <div class="modal-foot">
-              <button type="button" class="btn" id="confirm-cancel-btn">${esc(cancelText)}</button>
-              <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-primary'}" id="confirm-ok-btn">${esc(confirmText)}</button>
+              <button type="button" class="btn" id="confirm-cancel-btn">${cancelText}</button>
+              <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-primary'}" id="confirm-ok-btn">${confirmText}</button>
             </div>
           </div>
         </div>`;
-      document.addEventListener('keydown', onKeyDown, true);
+      const routeSig = typeof getRouteSignal === 'function' ? getRouteSignal() : undefined;
+      document.addEventListener('keydown', onKeyDown, routeSig ? { capture: true, signal: routeSig } : true);
       document.getElementById('confirm-close-btn').onclick = () => finish(false);
       document.getElementById('confirm-cancel-btn').onclick = () => finish(false);
       document.getElementById('confirm-ok-btn').onclick = () => finish(true);
@@ -1579,6 +1710,7 @@
     if (!activeActionMenu) return;
     const { menu, trigger, panel } = activeActionMenu;
     activeActionMenu = null;
+    if (typeof state === 'object' && state) state.activeActionMenu = null;
     panel.hidden = true;
     menu.appendChild(panel);
     trigger.setAttribute('aria-expanded', 'false');
@@ -1624,6 +1756,7 @@
       const menu = trigger.closest('.action-menu');
       const panel = menu.querySelector('.action-menu-panel');
       activeActionMenu = { menu, trigger, panel };
+      if (typeof state === 'object' && state) state.activeActionMenu = activeActionMenu;
       // Keep the panel above neighboring cards and outside their overflow clips.
       document.body.appendChild(panel);
       panel.hidden = false;
@@ -1845,20 +1978,20 @@
     const href = mergedWorks() && s.bgmSubjectId && !isOneShot
       ? seriesVersionURL(s.id)
       : `/series/${encodeURIComponent(s.id)}`;
-    return `
-      <a href="${href}" data-nav class="poster-card" data-series-id="${esc(s.id)}"${isOneShot ? ' data-oneshot="1"' : ''}>
+    return html`
+      <a href="${rawHtml(href)}" data-nav class="poster-card" data-series-id="${s.id}"${rawHtml(isOneShot ? ' data-oneshot="1"' : '')}>
         <div class="poster-thumb">
-          <img loading="lazy" src="${coverThumbURL('series', s.id)}" alt="${esc(title)}">
-          ${score ? `<span class="poster-badge-top-left" title="Bangumi 评分 ${esc(score)}">★ ${esc(score)}</span>` : ''}
-          ${unread > 0 ? `<span class="poster-badge-top-right" title="${unread} 册未读">${unread}</span>` : ''}
-          ${isOneShot ? `<span class="poster-badge-bottom-left" title="单篇 (One-shot)">单篇</span>` : ''}
-          ${hasPendingSync ? `<span class="poster-badge-bottom-right" data-pending-sync-series="${esc(s.id)}">待同步</span>` : ''}
-          ${read > 0 ? `<div class="poster-progress-bar" title="已读 ${read} / ${total} 册"><span style="width:${pct}%"></span></div>` : ''}
+          <img loading="lazy" src="${rawHtml(coverThumbURL('series', s.id))}" alt="${title}">
+          ${score ? rawHtml(html`<span class="poster-badge-top-left" title="Bangumi 评分 ${score}">★ ${score}</span>`) : ''}
+          ${unread > 0 ? rawHtml(html`<span class="poster-badge-top-right" title="${unread} 册未读">${unread}</span>`) : ''}
+          ${isOneShot ? rawHtml('<span class="poster-badge-bottom-left" title="单篇 (One-shot)">单篇</span>') : ''}
+          ${hasPendingSync ? rawHtml(html`<span class="poster-badge-bottom-right" data-pending-sync-series="${s.id}">待同步</span>`) : ''}
+          ${read > 0 ? rawHtml(html`<div class="poster-progress-bar" title="已读 ${read} / ${total} 册"><span style="width:${pct}%"></span></div>`) : ''}
         </div>
         <div class="poster-body">
-          <div class="poster-title" title="${esc(title)}">${esc(title)}</div>
-          <div class="poster-sub" title="${esc(subTooltip)}">${esc(subText)}</div>
-          ${sourceText ? `<div class="poster-source" title="${esc(sourceText)}">${esc(sourceText)}</div>` : ''}
+          <div class="poster-title" title="${title}">${title}</div>
+          <div class="poster-sub" title="${subTooltip}">${subText}</div>
+          ${sourceText ? rawHtml(html`<div class="poster-source" title="${sourceText}">${sourceText}</div>`) : ''}
         </div>
       </a>
     `;
@@ -2771,3 +2904,25 @@
       };
     }
   }
+
+  // <shard-exports>
+  Object.assign(MA.core, {
+    DISPLAY_PREFS, WEEKDAY_NAMES, CHUNKED_UPLOAD_THRESHOLD, mergedWorks,
+    isAdminUser, resetDisplayPrefs, getCardSize, setCardSize, teardownShelfObserver,
+    isAbortError, displayPref, ensureDisplayPrefs, saveDisplayPref, bindDisplayPrefControls,
+    displayPrefCardHTML, copyTextSafeGlobal, focusIfDesktop, esc, rawHtml, html,
+    getRouteSignal, resetRouteAbortController, getModalSignal, resetModalAbortController,
+    safeRedirectTarget, fmtBytes, fmtMiB, bytesToMiBInput, mibInputToBytes, fmtTime,
+    fmtBgmCollectionType, renderSeriesTrackerBadge, isRemoteMountProvider,
+    isPhysicalArchiveProvider, providerLabel, libraryByID, librarySourceText,
+    ensureLibrariesLoaded, formatScheduleSummary, pipelineStageLabel, toast,
+    stopPolling, schedulePoll, api, startOfflineDownload, recoverUserContext,
+    recoverUnauthorized, closeModal, openModal, closeConfirmModal, confirmModal,
+    xhrUploadFormData, uploadFileInChunks, renderActionMenu, actionMenuItem,
+    closeActionMenu, navigate, renderShell, seriesVersionURL, seriesCardHTML,
+    posterSkeletonHTML, posterSkeletonGridHTML, filterChipsHTML, renderSetup, renderLogin,
+    mountSweepWatchProbe, applySweepWatchChanges, renderLocalWatchFieldHTML,
+    bindLocalWatchField, renderCD2WatchCardHTML, bindCD2WatchCard,
+  });
+  // </shard-exports>
+})();

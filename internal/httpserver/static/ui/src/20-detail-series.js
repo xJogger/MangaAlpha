@@ -1,6 +1,58 @@
+/** @param {MangaAlphaInternal} MA */
+(function (MA) {
+  'use strict';
+
+  // <shard-imports>
+  const { state } = MA;
+  const {
+    actionMenuItem, api, closeActionMenu, closeModal, confirmModal, displayPref, esc,
+    fmtBytes, isAdminUser, navigate, openModal, providerLabel, renderActionMenu,
+    renderSeriesTrackerBadge, renderShell, schedulePoll, stopPolling, toast,
+  } = MA.core;
+  const { alignedGridPageSize, pageGridColumns } = MA.shelf;
+  /** @type {MAShelfNamespace['bookSafeHttpURL']} */
+  const bookSafeHttpURL = (...args) => MA.shelf.bookSafeHttpURL(...args);
+  /** @type {MAShelfNamespace['comicInfoStatusMeta']} */
+  const comicInfoStatusMeta = (...args) => MA.shelf.comicInfoStatusMeta(...args);
+  /** @type {MAShelfNamespace['loadDetailRetainedBanner']} */
+  const loadDetailRetainedBanner = (...args) => MA.shelf.loadDetailRetainedBanner(...args);
+  /** @type {MAShelfNamespace['openBangumiMatchModal']} */
+  const openBangumiMatchModal = (...args) => MA.shelf.openBangumiMatchModal(...args);
+  /** @type {MAShelfNamespace['openBookBangumiModal']} */
+  const openBookBangumiModal = (...args) => MA.shelf.openBookBangumiModal(...args);
+  /** @type {MAShelfNamespace['openBookCoverModal']} */
+  const openBookCoverModal = (...args) => MA.shelf.openBookCoverModal(...args);
+  /** @type {MAShelfNamespace['openBookUnlockModal']} */
+  const openBookUnlockModal = (...args) => MA.shelf.openBookUnlockModal(...args);
+  /** @type {MAShelfNamespace['openMetadataEditModal']} */
+  const openMetadataEditModal = (...args) => MA.shelf.openMetadataEditModal(...args);
+  /** @type {MAShelfNamespace['loadBookReadListsBar']} */
+  const loadBookReadListsBar = (...args) => MA.shelf.loadBookReadListsBar(...args);
+  /** @type {MAShelfNamespace['loadSeriesCollectionsBar']} */
+  const loadSeriesCollectionsBar = (...args) => MA.shelf.loadSeriesCollectionsBar(...args);
+  /** @type {MAShelfNamespace['openAddBookToReadListModal']} */
+  const openAddBookToReadListModal = (...args) => MA.shelf.openAddBookToReadListModal(...args);
+  /** @type {MAShelfNamespace['openAddSeriesToCollectionModal']} */
+  const openAddSeriesToCollectionModal = (...args) => MA.shelf.openAddSeriesToCollectionModal(...args);
+  /** @type {MAShelfNamespace['confirmRemoteTrafficForKoboIfNeeded']} */
+  const confirmRemoteTrafficForKoboIfNeeded = (...args) => MA.shelf.confirmRemoteTrafficForKoboIfNeeded(...args);
+  /** @type {MAShelfNamespace['clearPendingProgressForBook']} */
+  const clearPendingProgressForBook = (...args) => MA.shelf.clearPendingProgressForBook(...args);
+  /** @type {MAShelfNamespace['clearPendingProgressForBooks']} */
+  const clearPendingProgressForBooks = (...args) => MA.shelf.clearPendingProgressForBooks(...args);
+  /** @type {MAShelfNamespace['clearPendingProgressForSeries']} */
+  const clearPendingProgressForSeries = (...args) => MA.shelf.clearPendingProgressForSeries(...args);
+  /** @type {MACoreNamespace['isAccessRevokedError']} */
+  const isAccessRevokedError = (...args) => MA.core.isAccessRevokedError(...args);
+  /** @type {MAShelfNamespace['mergePendingBookProgress']} */
+  const mergePendingBookProgress = (...args) => MA.shelf.mergePendingBookProgress(...args);
+  /** @type {MAShelfNamespace['mergePendingSeriesDetailTarget']} */
+  const mergePendingSeriesDetailTarget = (...args) => MA.shelf.mergePendingSeriesDetailTarget(...args);
+  // </shard-imports>
+
   // --- Series Detail View (/series/:id) ---
 
-  async function openBatchAppendReadlistsModal(bookIds, userId, isCurrent) {
+  async function openBatchAppendReadlistsModal(bookIds, userId, isCurrent, opts = {}) {
     if (bookIds.length > 500) {
       toast('每次最多加入 500 卷，请减少选择。', 'error');
       return;
@@ -53,6 +105,15 @@
           if (selected.length > 100) {
             toast('每次最多追加到 100 个阅读列表，请减少选择。', 'error');
             return;
+          }
+          const selectedKoboSynced = selected.some((box) => {
+            const rid = box.getAttribute('data-batch-readlist');
+            const rl = readlists.find((x) => x.id === rid);
+            return Boolean(rl && rl.koboSync);
+          });
+          if (selectedKoboSynced && opts && opts.libraryId && typeof confirmRemoteTrafficForKoboIfNeeded === 'function') {
+            const ok = await confirmRemoteTrafficForKoboIfNeeded({ libraryIds: [opts.libraryId] });
+            if (!ok || !active()) return;
           }
           const name = nameInput.value.trim();
           const summary = summaryInput.value.trim();
@@ -477,7 +538,7 @@
   }
 
   async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false, throwOnAccessError = false, throwOnError = false, booksLimit = undefined, signal = null } = {}) {
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const reqSeq = (state.seriesDetailReqSeq = (state.seriesDetailReqSeq || 0) + 1);
     const uid = currentUserId();
     const prevScrollX = silent && typeof window !== 'undefined' && typeof window.scrollX === 'number' ? window.scrollX : 0;
@@ -488,7 +549,7 @@
         <div class="boot-splash" style="min-height:45vh"><div class="spinner"></div><p>正在读取作品详情…</p></div>
         <div class="card series-books-measure" aria-hidden="true"><div class="poster-grid" id="series-books-measure"></div></div>`);
     }
-    const isCurrent = () => reqSeq === state.seriesDetailReqSeq && seq === routeSeq && uid === currentUserId();
+    const isCurrent = () => reqSeq === state.seriesDetailReqSeq && seq === (typeof state === 'object' && state ? state.routeSeq : 0) && uid === currentUserId();
     const opts = signal ? { isCurrent, signal } : { isCurrent };
     try {
       const batchSize = seriesBooksBatchSize(resolveSeriesBooksViewMode(seriesID));
@@ -521,7 +582,7 @@
       }
       return true;
     } catch (err) {
-      if (reqSeq !== state.seriesDetailReqSeq || seq !== routeSeq || uid !== currentUserId()) return false;
+      if (reqSeq !== state.seriesDetailReqSeq || seq !== (typeof state === 'object' && state ? state.routeSeq : 0) || uid !== currentUserId()) return false;
       if ((boundNSFW || nsfwHiddenNotice) && !state.auth.showNsfw && (err.status === 404 || err.code === 'NOT_FOUND')) {
         toast(nsfwHiddenNotice || '已绑定 Bangumi。所属系列已标记为 NSFW，在当前显示设置下已隐藏。');
         navigate('/libraries');
@@ -734,10 +795,10 @@
     }
     const seriesBooks = state.seriesBooks;
     const { selectedBookIds } = seriesBooks;
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const onSameSeries = () => state.seriesBooks === seriesBooks &&
       isSeriesPath(seriesID) && currentUserId() === userId;
-    const onCurrentSeries = () => seq === routeSeq && onSameSeries();
+    const onCurrentSeries = () => seq === (typeof state === 'object' && state ? state.routeSeq : 0) && onSameSeries();
     let useSeriesProgressCounts = true;
 
     const renderSeriesActions = () => {
@@ -1375,7 +1436,7 @@
           seriesBooks.batchBusy = true;
           syncBatchStatusUI(visibleBooks);
           try {
-            await openBatchAppendReadlistsModal(bookIds, userId, () => onCurrentSeries() && batchReadlistBtn.isConnected);
+            await openBatchAppendReadlistsModal(bookIds, userId, () => onCurrentSeries() && batchReadlistBtn.isConnected, { libraryId: s.libraryId });
           } finally {
             seriesBooks.batchBusy = false;
             if (onCurrentSeries()) syncBatchStatusUI(books.slice(0, seriesBooks.seriesBooksBatchLimit));
@@ -1582,7 +1643,7 @@
               openAddBookToReadListModal(oneShotBook.id, oneShotBookTitle, () => {
                 if (!onCurrentSeries()) return;
                 if (typeof loadBookReadListsBar === 'function') loadBookReadListsBar(oneShotBook.id);
-              });
+              }, { libraryId: oneShotBook.libraryId || s.libraryId });
             }
           };
         }
@@ -1744,7 +1805,7 @@
 
       document.getElementById('btn-series-collections').onclick = () => openAddSeriesToCollectionModal(seriesID, title, () => {
         if (onCurrentSeries()) loadSeriesCollectionsBar(seriesID);
-      });
+      }, { libraryId: s.libraryId });
       const markSeriesReadBtn = document.getElementById('btn-mark-series-read');
       if (markSeriesReadBtn) {
         markSeriesReadBtn.onclick = async () => {
@@ -1882,7 +1943,7 @@
     if (!bgmID || Number(bgmID) <= 0) return;
     const qs = new URLSearchParams(location.search);
     const keepVersionsFlag = qs.get('versions') === '1';
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const box = document.getElementById('series-versions');
     const targetURL = (id) => {
       const params = new URLSearchParams();
@@ -1892,7 +1953,7 @@
     };
     api(`/admin/api/bookshelf/versions/${encodeURIComponent(seriesID)}`)
       .then(({ versions, lastRead }) => {
-        if (seq !== routeSeq || !box?.isConnected || (versions || []).length < 2) return;
+        if (seq !== (typeof state === 'object' && state ? state.routeSeq : 0) || !box?.isConnected || (versions || []).length < 2) return;
         const currentVer = versions.find((v) => v.id === seriesID) || versions[0];
         let resume = '';
         if (lastRead && !lastRead.completed) {
@@ -1938,9 +1999,9 @@
   }
 
   async function pollSeriesMaint(seriesID) {
-    const seq = routeSeq;
+    const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const uid = currentUserId();
-    const isCurrent = () => uid && seq === routeSeq && isSeriesPath(seriesID) && uid === currentUserId();
+    const isCurrent = () => uid && seq === (typeof state === 'object' && state ? state.routeSeq : 0) && isSeriesPath(seriesID) && uid === currentUserId();
     if (!isCurrent()) return;
     const opts = { headers: { 'X-FK115-User-Id': uid }, isCurrent };
     try {
@@ -2100,3 +2161,12 @@
       };
     }
   }
+
+  // <shard-exports>
+  Object.assign(MA.shelf, {
+    currentUserId, loadCoverVersion, bumpCoverVersion, syncCatalogRevision, coverThumbURL,
+    isSeriesPath, openBatchMaintModal, renderSeriesDetail, renderMaintJobRows,
+    bindMaintCancelButtons, bindFeedbackTelemetryControls,
+  });
+  // </shard-exports>
+})(window.__MA_INTERNAL__);

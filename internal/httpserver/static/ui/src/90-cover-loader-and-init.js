@@ -1,3 +1,27 @@
+(function () {
+  'use strict';
+
+  // <shard-imports>
+  /** @type {MangaAlphaInternal} */
+  const MA = window.__MA_INTERNAL__;
+  const { state } = MA;
+  const {
+    api, closeActionMenu, closeConfirmModal, closeModal, displayPref, ensureDisplayPrefs,
+    esc, fmtTime, html, isAdminUser, mergedWorks, navigate, recoverUnauthorized,
+    renderLogin, renderSetup, renderShell, resetDisplayPrefs, resetRouteAbortController,
+    safeRedirectTarget, seriesCardHTML, stopPolling, teardownShelfObserver, toast,
+  } = MA.core;
+  const {
+    homeContinueFetchSize, renderHome, renderHomeContinueHTML, renderLibraries,
+    syncHomeSlotGrid, teardownHomeGridObserver,
+    bumpCoverVersion, currentUserId, isSeriesPath, loadCoverVersion, renderSeriesDetail,
+    syncCatalogRevision, renderBookDetail,
+    renderAccountPage, renderCollectionDetail, renderCollections, renderHistory,
+    renderKoboSend, renderReadListDetail, renderReadLists,
+  } = MA.shelf;
+  const { renderAdmin, runAdminSubRender, renderAdminBangumi } = MA.admin;
+  // </shard-imports>
+
   // --- AI Agent One-Click Authorization Page (/agent-auth/:requestID) ---
 
   async function renderAgentAuthPage(requestID) {
@@ -1751,6 +1775,24 @@
     window.__mangaalphaOnReaderReturn = (detail) => handleReaderReturn(detail || {});
   }
 
+  // <shard-exports>
+  Object.assign(MA.core, {
+    clearProtectedDom, unmaskApp, isAccessRevokedError, resolveAuthTimeoutMs,
+    withRequestTimeout, handleVisibilityAuthCheck, route,
+  });
+  Object.assign(MA.shelf, {
+    mergePendingBookProgress, pendingSeriesCardOverlay, mergePendingSeriesDetailTarget,
+    syncPendingProgressBadgesInDom, clearPendingProgressForBook,
+    clearPendingProgressForBooks, clearPendingProgressForSeries, replayPendingProgressQueue,
+  });
+  try { delete window.__MA_INTERNAL__; } catch (_) { window.__MA_INTERNAL__ = undefined; }
+  Object.freeze(MA.core);
+  Object.freeze(MA.i18n);
+  Object.freeze(MA.shelf);
+  Object.freeze(MA.admin);
+  Object.freeze(MA);
+  // </shard-exports>
+
   // --- Router ---
 
   function updateFooterVersion(auth) {
@@ -1794,6 +1836,7 @@
     }
     const seq = ++routeSeq;
     if (typeof state === 'object' && state) state.routeSeq = seq;
+    if (typeof resetRouteAbortController === 'function') resetRouteAbortController();
     if (typeof abortCoverWarmers === 'function') abortCoverWarmers();
     const maskedApp = typeof document !== 'undefined' ? document.getElementById('app') : null;
     if (maskedApp && ((maskedApp.style && maskedApp.style.visibility === 'hidden') ||
@@ -2090,7 +2133,7 @@
       if (typeof toast === 'function') toast(msg, 'error');
       const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
       if (appEl && typeof renderShell === 'function') {
-        renderShell('', `<div class="card"><h3>页面加载失败</h3><p style="color:var(--text-secondary);font-size:13px;margin:8px 0 14px">${esc(msg)}</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-primary" id="route-retry-btn">重新加载</button></div></div>`);
+        renderShell('', html`<div class="card"><h3>页面加载失败</h3><p style="color:var(--text-secondary);font-size:13px;margin:8px 0 14px">${msg}</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-primary" id="route-retry-btn">重新加载</button></div></div>`);
         const retryBtn = document.getElementById('route-retry-btn');
         if (retryBtn) {
           retryBtn.onclick = () => {

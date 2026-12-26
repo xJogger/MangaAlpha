@@ -21,7 +21,7 @@ test('policy options and account preference controls use the settings contract',
     'acc-low-bandwidth-reset': {},
     'acc-low-bandwidth-policy': {},
   };
-  const state = { auth: { userId: 'reader' } };
+  const state = { auth: { userId: 'reader' }, routeSeq: 1 };
   const calls = [];
   let next = { lowBandwidthPolicy: 'force_on', lowBandwidthMode: false, lowBandwidthEffective: true };
   const context = vm.createContext({

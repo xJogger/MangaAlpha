@@ -2,15 +2,15 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { test } = require('node:test');
 const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const { readAppJSSource, extractAppJSSlice, createHtmlHelpers } = require('./ui-bundle.cjs');
 
 const appSource = readAppJSSource();
 const cssSource = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
 const htmlSource = readFileSync('internal/httpserver/static/ui/app.html', 'utf8');
-const actionMenuSource = appSource.slice(appSource.indexOf('  // --- Action Menus ---'), appSource.indexOf('  // --- Navigation ---'));
+const actionMenuSource = extractAppJSSlice('  // --- Action Menus ---', '  // --- Navigation ---', appSource);
 
-const librariesSource = appSource.slice(appSource.indexOf('  async function renderAdminLibraries('), appSource.indexOf('  async function browse115Drawer('));
-const chainSource = appSource.slice(appSource.indexOf('  function extNormalizeChain('), appSource.indexOf('  function extDeriveRepoPRURL('));
+const librariesSource = extractAppJSSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(', appSource);
+const chainSource = extractAppJSSlice('  function extNormalizeChain(', '  function extDeriveRepoPRURL(', appSource);
 
 function decodeHTML(str) {
   return String(str)
@@ -495,15 +495,11 @@ function loadAdminScraperContext({ apiImpl, fetchImpl, confirmResult = true, sta
     clearTimeout,
   });
 
-  const downloadStart = appSource.indexOf('  async function startOfflineDownload(');
-  const downloadEnd = appSource.indexOf('  function recoverUserContext(', downloadStart);
-  const dataToolsStart = appSource.indexOf('  // --- Admin Metadata Data Tools Cards');
-  const dataToolsEnd = appSource.indexOf('  // --- Admin Libraries Tab', dataToolsStart);
-  const dataToolsSource = dataToolsStart >= 0 && dataToolsEnd > dataToolsStart
-    ? appSource.slice(dataToolsStart, dataToolsEnd)
-    : '';
+  const dataToolsSource = extractAppJSSlice('  // --- Admin Metadata Data Tools Cards', '  // --- Admin Console (/admin) ---', appSource);
+  const downloadSource = extractAppJSSlice('  async function startOfflineDownload(', '  function recoverUserContext(', appSource);
+  const bangumiJobsSource = extractAppJSSlice('  // --- Admin Bangumi Scraper Center ---', '  // --- Admin Cache & Settings Tab ---', appSource);
   const exports = vm.runInContext(
-    actionMenuSource + librariesSource + dataToolsSource + appSource.slice(downloadStart, downloadEnd) + appSource.slice(start, end) + '\n({ renderAdminLibraries, renderAdminBangumi, paintAdminBangumi, renderAdminJobs, paintAdminJobs, openExtMetaSourceModal, openExtMetaAddSourceModal, openLibraryChainModal, openMappingExportPreviewModal });',
+    actionMenuSource + librariesSource + dataToolsSource + downloadSource + bangumiJobsSource + '\n({ renderAdminLibraries, renderAdminBangumi, paintAdminBangumi, renderAdminJobs, paintAdminJobs, openExtMetaSourceModal, openExtMetaAddSourceModal, openLibraryChainModal, openMappingExportPreviewModal });',
     ctx,
   );
   return {
@@ -1248,7 +1244,7 @@ test('series match modal switches to ready external source, queries candidates, 
   });
 
   const { paintSeriesDetail, openBangumiMatchModal } = vm.runInContext(
-    actionMenuSource + appSource.slice(detailStart, modalEnd) + '\n({ paintSeriesDetail, openBangumiMatchModal });',
+    actionMenuSource + extractAppJSSlice('  // --- Series Detail View (/series/:id) ---', '  // --- Metadata Edit Modal ---', appSource) + '\n({ paintSeriesDetail, openBangumiMatchModal });',
     ctx,
   );
 
@@ -1348,11 +1344,9 @@ test('switching a 65-volume series to seven-column covers fills eight rows', asy
       return { books: books.slice(offset, offset + limit), hasMoreBooks: false };
     },
   });
-  const gridStart = appSource.indexOf('  function measureGridColumns(');
-  const gridEnd = appSource.indexOf('  function calcHomePosterVisibleCount(', gridStart);
-  const detailStart = appSource.indexOf('  // --- Series Detail View (/series/:id) ---');
-  const detailEnd = appSource.indexOf('  // --- Bangumi Match Modal ---', detailStart);
-  vm.runInContext(actionMenuSource + appSource.slice(gridStart, gridEnd) + appSource.slice(detailStart, detailEnd), ctx);
+  const gridSource = extractAppJSSlice('  function measureGridColumns(', '  function calcHomePosterVisibleCount(', appSource);
+  const detailSource = extractAppJSSlice('  // --- Series Detail View (/series/:id) ---', '  // --- Bangumi Match Modal ---', appSource);
+  vm.runInContext(actionMenuSource + gridSource + detailSource, ctx);
   ctx.paintSeriesDetail('wide', {
     series: { id: 'wide', booksCount: books.length, metadata: { title: '长篇' } },
     books: books.slice(0, 60), booksTotal: books.length, hasMoreBooks: true,
@@ -1766,7 +1760,7 @@ test('library cards group batch actions, offer metadata scraping, and run from t
   });
 
   const renderAdminLibraries = vm.runInContext(
-    actionMenuSource + chainSource + appSource.slice(libStart, libEnd) + '\nrenderAdminLibraries;',
+    actionMenuSource + chainSource + extractAppJSSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(', appSource) + '\nrenderAdminLibraries;',
     ctx,
   );
   await renderAdminLibraries(body);

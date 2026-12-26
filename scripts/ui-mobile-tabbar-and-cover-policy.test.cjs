@@ -4,17 +4,13 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const { readAppJSSource, extractAppJSSlice } = require('./ui-bundle.cjs');
 
 const appSource = readAppJSSource();
 const cssSource = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
 
 function extractSlice(startMarker, endMarker) {
-  const start = appSource.indexOf(startMarker);
-  assert.ok(start >= 0, `missing start marker: ${startMarker}`);
-  const end = endMarker ? appSource.indexOf(endMarker, start + startMarker.length) : appSource.length;
-  assert.ok(end > start, `missing end marker: ${endMarker}`);
-  return appSource.slice(start, end);
+  return extractAppJSSlice(startMarker, endMarker, appSource);
 }
 
 function createFakeDOM() {
