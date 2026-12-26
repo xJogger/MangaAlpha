@@ -25,6 +25,7 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
 internal enum class EinkCoverResource(
@@ -179,16 +180,22 @@ internal class EinkCoverLoader(
         val diskHitBytes = withContext(Dispatchers.IO) { readDiskCache(diskKey) }
         if (diskHitBytes != null) {
             if (memoryEpoch.get() != startEpoch) return null
-            val decoded = withContext(Dispatchers.Default) {
-                decodeSampledRgb565(diskHitBytes, targetWidthPx, targetHeightPx, flattenBg)
-            }
-            if (decoded != null) {
-                if (memoryEpoch.get() != startEpoch) {
-                    decoded.recycle()
-                    return null
+            val pendingDisk = AtomicReference<Bitmap?>(null)
+            try {
+                withContext(Dispatchers.Default) {
+                    val bmp = decodeSampledRgb565(diskHitBytes, targetWidthPx, targetHeightPx, flattenBg)
+                    if (bmp != null) {
+                        pendingDisk.getAndSet(bmp)?.let { stale -> if (!stale.isRecycled) stale.recycle() }
+                    }
                 }
-                memoryCache.put(memKey, decoded)
-                return decoded
+                if (memoryEpoch.get() != startEpoch) return null
+                val decoded = pendingDisk.getAndSet(null)
+                if (decoded != null) {
+                    memoryCache.put(memKey, decoded)
+                    return decoded
+                }
+            } finally {
+                pendingDisk.getAndSet(null)?.let { leaked -> if (!leaked.isRecycled) leaked.recycle() }
             }
         }
 
@@ -205,16 +212,21 @@ internal class EinkCoverLoader(
         }
         if (memoryEpoch.get() != startEpoch) return null
 
-        val decoded = withContext(Dispatchers.Default) {
-            decodeSampledRgb565(fetched.bytes, targetWidthPx, targetHeightPx, flattenBg)
-        } ?: return null
-
-        if (memoryEpoch.get() != startEpoch) {
-            decoded.recycle()
-            return null
+        val pendingNet = AtomicReference<Bitmap?>(null)
+        return try {
+            withContext(Dispatchers.Default) {
+                val bmp = decodeSampledRgb565(fetched.bytes, targetWidthPx, targetHeightPx, flattenBg)
+                if (bmp != null) {
+                    pendingNet.getAndSet(bmp)?.let { stale -> if (!stale.isRecycled) stale.recycle() }
+                }
+            }
+            if (memoryEpoch.get() != startEpoch) return null
+            val decoded = pendingNet.getAndSet(null) ?: return null
+            memoryCache.put(memKey, decoded)
+            decoded
+        } finally {
+            pendingNet.getAndSet(null)?.let { leaked -> if (!leaked.isRecycled) leaked.recycle() }
         }
-        memoryCache.put(memKey, decoded)
-        return decoded
     }
 
     /**

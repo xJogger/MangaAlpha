@@ -1,4 +1,4 @@
-// INVARIANT(§6.5, §6.12)
+// INVARIANT(§6.5, §6.11, §6.12)
 
 package io.github.xjogger.fakekomga115.reader.controller
 
@@ -70,6 +70,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tachiyomi.decoder.ImageDecoder
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -108,7 +109,7 @@ internal interface ReaderMagnifierHost {
 internal class ReaderMagnifierSessionController(
     private val host: ReaderMagnifierHost,
 ) {
-    private data class FreeLoupeHdSlot(
+    internal data class FreeLoupeHdSlot(
         val bookId: String,
         val pageNumber: Int,
         val half: PageHalf,
@@ -138,6 +139,13 @@ internal class ReaderMagnifierSessionController(
     private var freeLoupeHdSlot: FreeLoupeHdSlot? = null
     internal var freeLoupeDecodeJob: Job? = null
     private var freeLoupeDecodingSlot: FreeLoupeHdSlot? = null
+    internal var retainedBitmapObserverForTest: ((RetainedBitmap, Bitmap) -> Unit)? = null
+
+    private fun wrapRetainedBitmap(bitmap: Bitmap): RetainedBitmap {
+        val retained = RetainedBitmap(bitmap)
+        retainedBitmapObserverForTest?.invoke(retained, bitmap)
+        return retained
+    }
 
     private val freeLoupeListener = object : FreeLoupeGestureListener {
         override fun onFreeLoupeSample(sample: ViewerFreeLoupeSample) = handleFreeLoupeSample(sample)
@@ -449,7 +457,7 @@ internal class ReaderMagnifierSessionController(
         }
     }
 
-    private fun scheduleFreeLoupeCachedDecode(
+    internal fun scheduleFreeLoupeCachedDecode(
         targetBook: ReaderBook,
         sample: ViewerFreeLoupeSample,
         slot: FreeLoupeHdSlot,
@@ -459,21 +467,23 @@ internal class ReaderMagnifierSessionController(
         freeLoupeDecodingSlot = slot
         val lutSnapshot = host.activeColorLut
         freeLoupeDecodeJob = host.readerScope.launch {
+            val pending = AtomicReference<RetainedBitmap?>(null)
             try {
-                val decoded = decodeCachedFreeLoupeBitmap(
+                decodeCachedFreeLoupeBitmapInto(
                     targetBook = targetBook,
                     page = sample.page,
                     sourceRegion = slot.sourceRegion,
                     cropBorders = slot.cropBorders,
                     rotation = slot.rotation,
                     colorLut = lutSnapshot,
+                    outPending = pending,
                 )
                 if (host.isClosing || host.isDestroyed) {
-                    decoded?.releaseOwner()
                     return@launch
                 }
-                if (decoded != null) {
+                if (pending.get() != null) {
                     releaseFreeLoupeHdBitmap()
+                    val decoded = pending.getAndSet(null) ?: return@launch
                     freeLoupeHdBitmap = decoded
                     freeLoupeHdSlot = slot
                     val currentState = freeLoupeState
@@ -488,6 +498,7 @@ internal class ReaderMagnifierSessionController(
             } catch (cancel: CancellationException) {
                 throw cancel
             } finally {
+                pending.getAndSet(null)?.releaseOwner()
                 if (freeLoupeDecodingSlot == slot) {
                     freeLoupeDecodingSlot = null
                 }
@@ -495,21 +506,22 @@ internal class ReaderMagnifierSessionController(
         }
     }
 
-    private suspend fun decodeCachedFreeLoupeBitmap(
+    private suspend fun decodeCachedFreeLoupeBitmapInto(
         targetBook: ReaderBook,
         page: ReaderPage,
         sourceRegion: Rect?,
         cropBorders: Boolean,
         rotation: Int,
         colorLut: PrecomputedColorLut?,
-    ): RetainedBitmap? = withContext(Dispatchers.IO) {
-        val stream = host.store.openCachedOnly(targetBook, page) ?: return@withContext null
+        outPending: AtomicReference<RetainedBitmap?>,
+    ) = withContext(Dispatchers.IO) {
+        val stream = host.store.openCachedOnly(targetBook, page) ?: return@withContext
         try {
             stream.use { input ->
                 val decoder = ImageDecoder.newInstance(input, cropBorders && sourceRegion == null)
-                    ?: return@withContext null
+                    ?: return@withContext
                 try {
-                    if (decoder.width <= 0 || decoder.height <= 0) return@withContext null
+                    if (decoder.width <= 0 || decoder.height <= 0) return@withContext
                     val bounds = sourceRegion?.let { r ->
                         Rect(
                             r.left.coerceIn(0, decoder.width - 1),
@@ -518,7 +530,7 @@ internal class ReaderMagnifierSessionController(
                             r.bottom.coerceIn(1, decoder.height),
                         )
                     } ?: Rect(0, 0, decoder.width, decoder.height)
-                    if (bounds.isEmpty) return@withContext null
+                    if (bounds.isEmpty) return@withContext
                     var sampleSize = 1
                     val maxPixels = FREE_LOUPE_HD_MAX_PIXELS
                     while (
@@ -532,7 +544,7 @@ internal class ReaderMagnifierSessionController(
                     ) {
                         sampleSize *= 2
                     }
-                    val raw = decoder.decode(bounds, sampleSize) ?: return@withContext null
+                    val raw = decoder.decode(bounds, sampleSize) ?: return@withContext
                     val rot = ((rotation % 360) + 360) % 360
                     val oriented = if (rot == 0) {
                         raw
@@ -546,17 +558,28 @@ internal class ReaderMagnifierSessionController(
                     }
                     val finalBitmap = if (colorLut != null && !colorLut.isIdentity) {
                         if (oriented.isMutable && oriented.config == Bitmap.Config.ARGB_8888) {
-                            colorLut.applyInPlace(oriented)
-                            oriented
+                            try {
+                                colorLut.applyInPlace(oriented)
+                                oriented
+                            } catch (t: Throwable) {
+                                if (!oriented.isRecycled) oriented.recycle()
+                                throw t
+                            }
                         } else {
-                            val copy = colorLut.createColoredCopy(oriented)
-                            if (!oriented.isRecycled) oriented.recycle()
-                            copy ?: return@withContext null
+                            val copy = try {
+                                colorLut.createColoredCopy(oriented)
+                            } finally {
+                                if (!oriented.isRecycled) oriented.recycle()
+                            }
+                            copy ?: return@withContext
                         }
                     } else {
                         oriented
                     }
-                    RetainedBitmap(finalBitmap)
+                    // Publish into caller-owned AtomicReference before leaving IO so cancel-before-resume
+                    // releases the RetainedBitmap in the caller's finally block.
+                    val retained = wrapRetainedBitmap(finalBitmap)
+                    outPending.getAndSet(retained)?.releaseOwner()
                 } finally {
                     decoder.recycle()
                 }
@@ -564,7 +587,7 @@ internal class ReaderMagnifierSessionController(
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Throwable) {
-            null
+            // Fall back to the viewer's existing display bitmap on non-cancellation decode errors.
         }
     }
 
@@ -673,7 +696,7 @@ internal class ReaderMagnifierSessionController(
         )
     }
 
-    private suspend fun obtainFallbackBubbleBitmap(
+    internal suspend fun obtainFallbackBubbleBitmap(
         targetBook: ReaderBook,
         pageHit: ViewerBubblePageHit,
         slotKey: BubblePageSlotKey,
@@ -683,25 +706,47 @@ internal class ReaderMagnifierSessionController(
             if (cached != null && !cached.isOwnerReleased) return cached
         }
         val maxSide = bubbleCoordinator?.budget?.maxWorkingSide?.takeIf { it > 0 } ?: return null
-        val decoded = decodeCachedWorkingBitmap(targetBook, pageHit, maxSide) ?: return null
-        releaseFallbackBubbleBitmap()
-        activeFallbackBubbleBitmap = decoded
-        activeFallbackBubbleSlot = slotKey
-        return decoded
+        val pending = AtomicReference<RetainedBitmap?>(null)
+        return try {
+            decodeCachedWorkingBitmapInto(targetBook, pageHit, maxSide, pending)
+            if (host.isClosing || host.isDestroyed || pending.get() == null) return null
+            releaseFallbackBubbleBitmap()
+            val decoded = pending.getAndSet(null) ?: return null
+            activeFallbackBubbleBitmap = decoded
+            activeFallbackBubbleSlot = slotKey
+            decoded
+        } finally {
+            pending.getAndSet(null)?.releaseOwner()
+        }
     }
 
     suspend fun decodeCachedWorkingBitmap(
         targetBook: ReaderBook,
         pageHit: ViewerBubblePageHit,
         maxSide: Int,
-    ): RetainedBitmap? = withContext(Dispatchers.IO) {
-        val stream = host.store.openCachedOnly(targetBook, pageHit.page) ?: return@withContext null
+    ): RetainedBitmap? {
+        val pending = AtomicReference<RetainedBitmap?>(null)
+        return try {
+            decodeCachedWorkingBitmapInto(targetBook, pageHit, maxSide, pending)
+            pending.getAndSet(null)
+        } finally {
+            pending.getAndSet(null)?.releaseOwner()
+        }
+    }
+
+    private suspend fun decodeCachedWorkingBitmapInto(
+        targetBook: ReaderBook,
+        pageHit: ViewerBubblePageHit,
+        maxSide: Int,
+        outPending: AtomicReference<RetainedBitmap?>,
+    ) = withContext(Dispatchers.IO) {
+        val stream = host.store.openCachedOnly(targetBook, pageHit.page) ?: return@withContext
         try {
             stream.use { input ->
                 val cropBorders = host.viewerSpec?.cropBorders == true && pageHit.sourceRegion == null
-                val decoder = ImageDecoder.newInstance(input, cropBorders) ?: return@withContext null
+                val decoder = ImageDecoder.newInstance(input, cropBorders) ?: return@withContext
                 try {
-                    if (decoder.width <= 0 || decoder.height <= 0) return@withContext null
+                    if (decoder.width <= 0 || decoder.height <= 0) return@withContext
                     val bounds = pageHit.sourceRegion?.let { r ->
                         Rect(
                             r.left.coerceIn(0, decoder.width - 1),
@@ -710,24 +755,27 @@ internal class ReaderMagnifierSessionController(
                             r.bottom.coerceIn(1, decoder.height),
                         )
                     } ?: Rect(0, 0, decoder.width, decoder.height)
-                    if (bounds.isEmpty) return@withContext null
+                    if (bounds.isEmpty) return@withContext
                     val sample = computeBubbleWorkingSampleSize(bounds.width(), bounds.height(), maxSide)
                     if (!isBubbleWorkingWithinBudget(bounds.width(), bounds.height(), sample, maxSide)) {
-                        return@withContext null
+                        return@withContext
                     }
-                    val raw = decoder.decode(bounds, sample) ?: return@withContext null
+                    val raw = decoder.decode(bounds, sample) ?: return@withContext
                     val rot = ((pageHit.rotation % 360) + 360) % 360
-                    if (rot == 0) {
-                        RetainedBitmap(raw)
+                    val finalBitmap = if (rot == 0) {
+                        raw
                     } else {
                         val matrix = Matrix().apply { setRotate(rot.toFloat()) }
-                        val oriented = try {
+                        try {
                             Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, false)
                         } finally {
                             if (!raw.isRecycled) raw.recycle()
                         }
-                        RetainedBitmap(oriented)
                     }
+                    // Publish into caller-owned AtomicReference before leaving IO so cancel-before-resume
+                    // releases the RetainedBitmap in the caller's finally block.
+                    val retained = wrapRetainedBitmap(finalBitmap)
+                    outPending.getAndSet(retained)?.releaseOwner()
                 } finally {
                     decoder.recycle()
                 }
@@ -735,7 +783,7 @@ internal class ReaderMagnifierSessionController(
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Throwable) {
-            null
+            // Fall back cleanly when cached working-bitmap decoding fails.
         }
     }
 

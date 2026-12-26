@@ -42,6 +42,7 @@ import tachiyomi.decoder.ImageDecoder
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -598,56 +599,60 @@ internal class BubbleDetectionCoordinator(
         val outH = scaleResult.canvasHeightPx.coerceIn(1, BubbleGeometry.MAX_CANVAS_LONG_SIDE_PX)
         val cropBordersForDecoder = hit.slotKey.cropBorders && hit.sourceRegion == null
 
-        return withContext(ioDispatcher) {
-            val stream = try {
-                openCachedOnly(hit.book, hit.page)
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Exception) {
-                null
-            } ?: return@withContext null
+        val pending = AtomicReference<Bitmap?>(null)
+        return try {
+            withContext(ioDispatcher) {
+                val stream = try {
+                    openCachedOnly(hit.book, hit.page)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    null
+                } ?: return@withContext
 
-            try {
-                stream.use { input ->
-                    val decoded = decodeRegionCrop?.invoke(
-                        input,
-                        decoderRegion,
-                        cropBordersForDecoder,
-                        hit.slotKey.rotation,
-                        outW,
-                        outH,
-                    ) ?: defaultDecodeRegionCrop(
-                        input = input,
-                        cropRect = cropRect,
-                        sourceRegion = hit.sourceRegion,
-                        effectiveW = hit.slotKey.effectiveW,
-                        effectiveH = hit.slotKey.effectiveH,
-                        decoderRegion = decoderRegion,
-                        cropBorders = cropBordersForDecoder,
-                        rotation = hit.slotKey.rotation,
-                        targetW = outW,
-                        targetH = outH,
-                    ) ?: return@withContext null
+                try {
+                    stream.use { input ->
+                        val decoded = decodeRegionCrop?.invoke(
+                            input,
+                            decoderRegion,
+                            cropBordersForDecoder,
+                            hit.slotKey.rotation,
+                            outW,
+                            outH,
+                        ) ?: defaultDecodeRegionCrop(
+                            input = input,
+                            cropRect = cropRect,
+                            sourceRegion = hit.sourceRegion,
+                            effectiveW = hit.slotKey.effectiveW,
+                            effectiveH = hit.slotKey.effectiveH,
+                            decoderRegion = decoderRegion,
+                            cropBorders = cropBordersForDecoder,
+                            rotation = hit.slotKey.rotation,
+                            targetW = outW,
+                            targetH = outH,
+                        ) ?: return@withContext
 
-                    try {
-                        colorizeCropBitmap?.invoke(decoded)
-                        decoded
-                    } catch (t: Throwable) {
-                        decoded.recycle()
-                        throw t
+                        try {
+                            colorizeCropBitmap?.invoke(decoded)
+                        } catch (t: Throwable) {
+                            if (!decoded.isRecycled) decoded.recycle()
+                            throw t
+                        }
+                        pending.getAndSet(decoded)?.let { stale -> if (!stale.isRecycled) stale.recycle() }
                     }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (oom: OutOfMemoryError) {
+                    tripCircuitBreaker(oom)
+                } catch (link: LinkageError) {
+                    tripCircuitBreaker(link)
+                } catch (_: Exception) {
+                    // Best-effort HD upgrade; keep fast memory crop.
                 }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (oom: OutOfMemoryError) {
-                tripCircuitBreaker(oom)
-                null
-            } catch (link: LinkageError) {
-                tripCircuitBreaker(link)
-                null
-            } catch (_: Exception) {
-                null
             }
+            pending.getAndSet(null)
+        } finally {
+            pending.getAndSet(null)?.let { leaked -> if (!leaked.isRecycled) leaked.recycle() }
         }
     }
 
@@ -1253,27 +1258,36 @@ internal class BubbleDetectionCoordinator(
         jobEpoch: Int,
     ): NaturalStickerBitmaps? {
         if (isCircuitBroken || BubbleDetectorNative.isEpochCancelled(jobEpoch)) return null
-        return withContext(workerDispatcher) {
-            val expandedEffective = computeExpandedEffectiveRect(maskData.tightEffective, placement)
-            val guideUncolored = renderUncoloredEffectiveRegionFromMemory(
-                hit = hit,
-                effectiveRect = expandedEffective,
-                outW = placement.canvasWidthPx,
-                outH = placement.canvasHeightPx,
-            ) ?: return@withContext null
-            try {
-                composeStickerFromUncoloredGuide(
-                    guideUncolored = guideUncolored,
-                    maskData = maskData,
-                    expandedEffective = expandedEffective,
-                    effectiveW = hit.slotKey.effectiveW,
-                    effectiveH = hit.slotKey.effectiveH,
-                    placement = placement,
-                    jobEpoch = jobEpoch,
-                )
-            } finally {
-                if (!guideUncolored.isRecycled) guideUncolored.recycle()
+        val pending = AtomicReference<NaturalStickerBitmaps?>(null)
+        return try {
+            withContext(workerDispatcher) {
+                val expandedEffective = computeExpandedEffectiveRect(maskData.tightEffective, placement)
+                val guideUncolored = renderUncoloredEffectiveRegionFromMemory(
+                    hit = hit,
+                    effectiveRect = expandedEffective,
+                    outW = placement.canvasWidthPx,
+                    outH = placement.canvasHeightPx,
+                ) ?: return@withContext
+                try {
+                    val composed = composeStickerFromUncoloredGuide(
+                        guideUncolored = guideUncolored,
+                        maskData = maskData,
+                        expandedEffective = expandedEffective,
+                        effectiveW = hit.slotKey.effectiveW,
+                        effectiveH = hit.slotKey.effectiveH,
+                        placement = placement,
+                        jobEpoch = jobEpoch,
+                    )
+                    if (composed != null) {
+                        pending.getAndSet(composed)?.let(::recycleStickerBitmaps)
+                    }
+                } finally {
+                    if (!guideUncolored.isRecycled) guideUncolored.recycle()
+                }
             }
+            pending.getAndSet(null)
+        } finally {
+            pending.getAndSet(null)?.let(::recycleStickerBitmaps)
         }
     }
 
@@ -1298,10 +1312,11 @@ internal class BubbleDetectionCoordinator(
             outH = placement.canvasHeightPx,
         ) ?: return null
 
-        return withContext(workerDispatcher) {
-            try {
-                if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) return@withContext null
-                composeStickerFromUncoloredGuide(
+        val pending = AtomicReference<NaturalStickerBitmaps?>(null)
+        return try {
+            withContext(workerDispatcher) {
+                if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) return@withContext
+                val composed = composeStickerFromUncoloredGuide(
                     guideUncolored = guideUncolored,
                     maskData = maskData,
                     expandedEffective = expandedEffective,
@@ -1310,10 +1325,21 @@ internal class BubbleDetectionCoordinator(
                     placement = placement,
                     jobEpoch = jobEpoch,
                 )
-            } finally {
-                if (!guideUncolored.isRecycled) guideUncolored.recycle()
+                if (composed != null) {
+                    pending.getAndSet(composed)?.let(::recycleStickerBitmaps)
+                }
             }
+            pending.getAndSet(null)
+        } finally {
+            if (!guideUncolored.isRecycled) guideUncolored.recycle()
+            pending.getAndSet(null)?.let(::recycleStickerBitmaps)
         }
+    }
+
+    private fun recycleStickerBitmaps(sticker: NaturalStickerBitmaps) {
+        if (!sticker.foreground.isRecycled) sticker.foreground.recycle()
+        val shadow = sticker.shadow
+        if (shadow != null && !shadow.isRecycled) shadow.recycle()
     }
 
     private suspend fun decodeUncoloredEffectiveRegionFromCachedDisk(
@@ -1347,75 +1373,80 @@ internal class BubbleDetectionCoordinator(
         val innerDstH = max(1, (clampedEffRect.height() * dstScaleY).roundToInt()).coerceAtMost(outH)
         val cropBordersForDecoder = hit.slotKey.cropBorders && hit.sourceRegion == null
 
-        return withContext(ioDispatcher) {
-            val stream = try {
-                openCachedOnly(hit.book, hit.page)
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Exception) {
-                null
-            } ?: return@withContext null
+        val pending = AtomicReference<Bitmap?>(null)
+        return try {
+            withContext(ioDispatcher) {
+                val stream = try {
+                    openCachedOnly(hit.book, hit.page)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    null
+                } ?: return@withContext
 
-            try {
-                stream.use { input ->
-                    val decoded = decodeRegionCrop?.invoke(
-                        input,
-                        decoderRegion,
-                        cropBordersForDecoder,
-                        hit.slotKey.rotation,
-                        innerDstW,
-                        innerDstH,
-                    ) ?: defaultDecodeRegionCrop(
-                        input = input,
-                        cropRect = clampedEffRect,
-                        sourceRegion = hit.sourceRegion,
-                        effectiveW = effW,
-                        effectiveH = effH,
-                        decoderRegion = decoderRegion,
-                        cropBorders = cropBordersForDecoder,
-                        rotation = hit.slotKey.rotation,
-                        targetW = innerDstW,
-                        targetH = innerDstH,
-                    ) ?: return@withContext null
+                try {
+                    stream.use { input ->
+                        val decoded = decodeRegionCrop?.invoke(
+                            input,
+                            decoderRegion,
+                            cropBordersForDecoder,
+                            hit.slotKey.rotation,
+                            innerDstW,
+                            innerDstH,
+                        ) ?: defaultDecodeRegionCrop(
+                            input = input,
+                            cropRect = clampedEffRect,
+                            sourceRegion = hit.sourceRegion,
+                            effectiveW = effW,
+                            effectiveH = effH,
+                            decoderRegion = decoderRegion,
+                            cropBorders = cropBordersForDecoder,
+                            rotation = hit.slotKey.rotation,
+                            targetW = innerDstW,
+                            targetH = innerDstH,
+                        ) ?: return@withContext
 
-                    // Embed decoded region into white-padded full sticker canvas at exact sub-pixel offset.
-                    if (decoded.width == outW && decoded.height == outH &&
-                        clampedLeft.toFloat() == expandedEffective.left &&
-                        clampedTop.toFloat() == expandedEffective.top
-                    ) {
-                        return@withContext decoded
+                        // Embed decoded region into white-padded full sticker canvas at exact sub-pixel offset.
+                        if (decoded.width == outW && decoded.height == outH &&
+                            clampedLeft.toFloat() == expandedEffective.left &&
+                            clampedTop.toFloat() == expandedEffective.top
+                        ) {
+                            pending.getAndSet(decoded)?.let { stale -> if (!stale.isRecycled) stale.recycle() }
+                            return@withContext
+                        }
+                        val canvasBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                        try {
+                            val canvas = Canvas(canvasBmp)
+                            canvas.drawColor(Color.WHITE)
+                            val dstRect = RectF(
+                                (clampedLeft - expandedEffective.left) * dstScaleX,
+                                (clampedTop - expandedEffective.top) * dstScaleY,
+                                (clampedRight - expandedEffective.left) * dstScaleX,
+                                (clampedBottom - expandedEffective.top) * dstScaleY,
+                            )
+                            val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+                            canvas.drawBitmap(decoded, Rect(0, 0, decoded.width, decoded.height), dstRect, paint)
+                            pending.getAndSet(canvasBmp)?.let { stale -> if (!stale.isRecycled) stale.recycle() }
+                        } catch (t: Throwable) {
+                            if (!canvasBmp.isRecycled) canvasBmp.recycle()
+                            throw t
+                        } finally {
+                            if (!decoded.isRecycled) decoded.recycle()
+                        }
                     }
-                    val canvasBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-                    try {
-                        val canvas = Canvas(canvasBmp)
-                        canvas.drawColor(Color.WHITE)
-                        val dstRect = RectF(
-                            (clampedLeft - expandedEffective.left) * dstScaleX,
-                            (clampedTop - expandedEffective.top) * dstScaleY,
-                            (clampedRight - expandedEffective.left) * dstScaleX,
-                            (clampedBottom - expandedEffective.top) * dstScaleY,
-                        )
-                        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
-                        canvas.drawBitmap(decoded, Rect(0, 0, decoded.width, decoded.height), dstRect, paint)
-                        canvasBmp
-                    } catch (t: Throwable) {
-                        canvasBmp.recycle()
-                        throw t
-                    } finally {
-                        if (!decoded.isRecycled) decoded.recycle()
-                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (oom: OutOfMemoryError) {
+                    tripCircuitBreaker(oom)
+                } catch (link: LinkageError) {
+                    tripCircuitBreaker(link)
+                } catch (_: Exception) {
+                    // Best-effort HD guide decode; caller falls back cleanly.
                 }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (oom: OutOfMemoryError) {
-                tripCircuitBreaker(oom)
-                null
-            } catch (link: LinkageError) {
-                tripCircuitBreaker(link)
-                null
-            } catch (_: Exception) {
-                null
             }
+            pending.getAndSet(null)
+        } finally {
+            pending.getAndSet(null)?.let { leaked -> if (!leaked.isRecycled) leaked.recycle() }
         }
     }
 

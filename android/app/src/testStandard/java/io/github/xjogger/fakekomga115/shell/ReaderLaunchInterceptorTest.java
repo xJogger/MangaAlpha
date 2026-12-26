@@ -72,23 +72,6 @@ public class ReaderLaunchInterceptorTest {
         assertEquals(0, detail.getJSONArray("progress").length());
     }
 
-    @Test
-    public void dispatchReturnReloadsEinkPageWhenRefreshFlagIsSet() {
-        ReaderLaunchInterceptor interceptor = new ReaderLaunchInterceptor();
-        Uri readerUri = Uri.parse(origin.url + "/reader/series/series-1/book/epub-1");
-        assertTrue(interceptor.open(new Activity(), origin, readerUri, false, true));
-
-        RecordingWebView web = new RecordingWebView(origin.url + "/eink/series/series-1");
-        Intent result = new Intent()
-                .putExtra("bookId", "epub-1")
-                .putExtra("userId", "user-42")
-                .putExtra("refresh", true);
-
-        assertNull(interceptor.dispatchReturn(origin, web, false, Activity.RESULT_OK, result));
-        assertEquals(1, web.scripts.size());
-        assertTrue(web.reloaded);
-    }
-
     private static final class RecordingWebView extends WebView {
         private final String currentUrl;
         final List<String> scripts = new ArrayList<>();

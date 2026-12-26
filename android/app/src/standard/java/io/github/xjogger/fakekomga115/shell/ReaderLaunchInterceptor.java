@@ -101,13 +101,6 @@ public final class ReaderLaunchInterceptor {
                 if (refresh) detail.put("refresh", true);
                 web.evaluateJavascript("window.dispatchEvent(new CustomEvent('mangaalpha:reader-return',{detail:"
                         + detail + "}));", null);
-                if (refresh && request.einkMode) {
-                    String currentUrl = web.getUrl();
-                    String path = currentUrl == null ? null : Uri.parse(currentUrl).getPath();
-                    if (path != null && ("/eink".equals(path) || path.startsWith("/eink/"))) {
-                        web.reload();
-                    }
-                }
             }
         } catch (JSONException ignored) {}
         Uri destination = data.getData();

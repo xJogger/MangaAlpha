@@ -9,6 +9,7 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.PointF
 import android.graphics.RectF
 import android.os.Bundle
 import android.os.Looper
@@ -16,13 +17,18 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.core.graphics.Insets
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
+import io.github.xjogger.fakekomga115.reader.viewer.MangaColorFilterTest
+import io.github.xjogger.fakekomga115.reader.viewer.PrecomputedColorLut
 import io.github.xjogger.fakekomga115.reader.viewer.ReaderTransitionView
 import io.github.xjogger.fakekomga115.reader.viewer.ReaderViewer
 import io.github.xjogger.fakekomga115.reader.viewer.RetainedBitmap
+import io.github.xjogger.fakekomga115.reader.viewer.ViewerBubblePageHit
+import io.github.xjogger.fakekomga115.reader.viewer.ViewerFreeLoupeSample
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleCandidate
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleKind
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePageSlotKey
@@ -31,14 +37,27 @@ import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupPlacementResult
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupScaleResult
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupState
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleSessionController
+import io.github.xjogger.fakekomga115.reader.controller.ReaderMagnifierHost
 import io.github.xjogger.fakekomga115.reader.controller.ReaderMagnifierSessionController
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
+import io.github.xjogger.fakekomga115.reader.data.PageSize
+import io.github.xjogger.fakekomga115.reader.data.ReaderApi
+import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
+import io.github.xjogger.fakekomga115.reader.model.ReaderBubbleConfig
+import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.util.concurrent.ConcurrentLinkedQueue
+import kotlin.coroutines.CoroutineContext
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.reader.data.ProgressUpdate
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
@@ -520,6 +539,211 @@ class NativeReaderLifecycleTest {
             }
         } finally {
             workerPool.shutdownNow()
+        }
+    }
+
+    @Test
+    @Config(shadows = [MangaColorFilterTest.ShadowHostImageDecoder::class])
+    fun cancelledMagnifierIoDecodesBeforeMainResumeReleaseRetainedBitmaps() {
+        val app = RuntimeEnvironment.getApplication()
+        val session = ReaderPreferences.Session(origin, false)
+        val api = ReaderApi(session)
+        val store = ReaderPageStore(app.cacheDir, api)
+        val book = ReaderBook("b1", "s1", "Vol01.cbz", "1", 3)
+        val page = ReaderPage(number = 1, initialSize = PageSize(400, 800))
+
+        val queuedMainTasks = ConcurrentLinkedQueue<Runnable>()
+        val resumeDispatched = AtomicReference<CountDownLatch?>(null)
+        val manualMainDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                queuedMainTasks.add(block)
+                resumeDispatched.get()?.countDown()
+            }
+        }
+        fun drainManualMain() {
+            while (true) {
+                val task = queuedMainTasks.poll() ?: break
+                task.run()
+            }
+        }
+
+        val hostScope = CoroutineScope(SupervisorJob() + manualMainDispatcher)
+        val rootView = View(app)
+        val host = object : ReaderMagnifierHost {
+            override val readerScope: CoroutineScope = hostScope
+            override val store: ReaderPageStore = store
+            override val rootView: View = rootView
+            override val isEinkMode: Boolean = false
+            override val isClosing: Boolean = false
+            override val isDestroyed: Boolean = false
+            override val isSessionCurrent: Boolean = true
+            override val isStatusVisible: Boolean = false
+            override val isHudVisible: Boolean = false
+            override val hasBlockingModal: Boolean = false
+            override val config: ReaderConfigSnapshot? = ReaderConfigSnapshot()
+            override val viewer: ReaderViewer? = null
+            override val viewerSpec: ViewerSpec? = null
+            override val book: ReaderBook? = book
+            override val effectiveMode: ReadingMode = ReadingMode.LEFT_TO_RIGHT
+            override val activeColorLut: PrecomputedColorLut? = null
+            override val safeInsets: Insets = Insets.NONE
+            override val density: Float = 1f
+            override val configuration: Configuration = app.resources.configuration
+            override val detectedBackground: Int? = null
+            override fun toast(message: String) = Unit
+            override fun hasBubbleOverride(): Boolean = false
+            override fun isPerSeriesScope(): Boolean = false
+            override fun updateBubbleConfig(updated: ReaderBubbleConfig, useSeries: Boolean) = Unit
+        }
+        val controller = ReaderMagnifierSessionController(host)
+        controller.initialize(app)
+
+        try {
+            // Populate local disk cache so openCachedOnly serves a real cached PNG stream on Dispatchers.IO.
+            runBlocking { store.prefetch(book, page) }
+
+            // 1. Free-loupe HD cached decode: IO constructs RetainedBitmap & queues resume onto main,
+            //    then job is cancelled BEFORE main executes the resumed continuation.
+            val loupeCreatedLatch = CountDownLatch(1)
+            val loupeCaptured = AtomicReference<Pair<RetainedBitmap, Bitmap>?>(null)
+            controller.retainedBitmapObserverForTest = { retained, rawBitmap ->
+                loupeCaptured.set(retained to rawBitmap)
+                loupeCreatedLatch.countDown()
+            }
+            val loupeSlot = ReaderMagnifierSessionController.FreeLoupeHdSlot(
+                bookId = book.id,
+                pageNumber = page.number,
+                half = PageHalf.FULL,
+                cropBorders = false,
+                rotation = 90,
+                sourceRegion = null,
+                lutSignature = null,
+            )
+            val loupeSample = ViewerFreeLoupeSample(
+                viewportX = 100f,
+                viewportY = 120f,
+                page = page,
+                half = PageHalf.FULL,
+                rotation = 90,
+                sourceRegion = null,
+                effectiveSize = PageSize(800, 400),
+                normX = 0.5f,
+                normY = 0.5f,
+                contentScale = 1f,
+                displayBitmap = null,
+                displayBitmapIsColored = false,
+            )
+            controller.scheduleFreeLoupeCachedDecode(book, loupeSample, loupeSlot, sessionId = 1L)
+            val loupeJob = checkNotNull(controller.freeLoupeDecodeJob)
+            val loupeStartTask = checkNotNull(queuedMainTasks.poll())
+            val loupeResumeLatch = CountDownLatch(1)
+            resumeDispatched.set(loupeResumeLatch)
+            loupeStartTask.run()
+
+            assertTrue("IO thread did not construct free-loupe RetainedBitmap", loupeCreatedLatch.await(5, TimeUnit.SECONDS))
+            assertTrue("withContext(IO) did not queue resumption onto main", loupeResumeLatch.await(5, TimeUnit.SECONDS))
+            resumeDispatched.set(null)
+
+            val (loupeRetained, loupeRawBitmap) = checkNotNull(loupeCaptured.get())
+            assertFalse("RetainedBitmap should still be alive before cancel resumes", loupeRetained.isOwnerReleased)
+            assertFalse("Underlying Bitmap should not be recycled before cancel resumes", loupeRawBitmap.isRecycled)
+
+            loupeJob.cancel()
+            drainManualMain()
+
+            assertTrue("Cancelled free-loupe job must complete", loupeJob.isCompleted)
+            assertNull("Cancelled free-loupe decode must not install freeLoupeHdBitmap", controller.freeLoupeHdBitmap)
+            assertTrue("Cancelled free-loupe RetainedBitmap must be owner-released", loupeRetained.isOwnerReleased)
+            assertEquals("Cancelled free-loupe RetainedBitmap must have 0 active leases", 0, loupeRetained.activeLeaseCount)
+            assertTrue("Cancelled free-loupe Bitmap must be recycled", loupeRawBitmap.isRecycled)
+
+            // 2. Fallback bubble working bitmap (`obtainFallbackBubbleBitmap`): same cancel-before-resume race.
+            val bubbleCreatedLatch = CountDownLatch(1)
+            val bubbleCaptured = AtomicReference<Pair<RetainedBitmap, Bitmap>?>(null)
+            controller.retainedBitmapObserverForTest = { retained, rawBitmap ->
+                bubbleCaptured.set(retained to rawBitmap)
+                bubbleCreatedLatch.countDown()
+            }
+            val pageHit = ViewerBubblePageHit(
+                page = page,
+                half = PageHalf.FULL,
+                rotation = 0,
+                sourceRegion = null,
+                effectiveSize = PageSize(400, 800),
+                orientedPoint = PointF(200f, 300f),
+                contentScale = 1f,
+                isManuallyZoomed = false,
+                spatialBase = null,
+                orientedToViewport = { RectF(it.x, it.y, it.x + it.width, it.y + it.height) },
+            )
+            val slotKey = BubblePageSlotKey(
+                bookId = book.id,
+                pageNumber = page.number,
+                half = PageHalf.FULL,
+                cropBorders = false,
+                rotation = 0,
+                effectiveW = 400,
+                effectiveH = 800,
+            )
+            val bubbleJob = hostScope.launch {
+                controller.obtainFallbackBubbleBitmap(book, pageHit, slotKey)
+            }
+            val bubbleStartTask = checkNotNull(queuedMainTasks.poll())
+            val bubbleResumeLatch = CountDownLatch(1)
+            resumeDispatched.set(bubbleResumeLatch)
+            bubbleStartTask.run()
+
+            assertTrue("IO thread did not construct bubble RetainedBitmap", bubbleCreatedLatch.await(5, TimeUnit.SECONDS))
+            assertTrue("withContext(IO) did not queue bubble resumption onto main", bubbleResumeLatch.await(5, TimeUnit.SECONDS))
+            resumeDispatched.set(null)
+
+            val (bubbleRetained, bubbleRawBitmap) = checkNotNull(bubbleCaptured.get())
+            assertFalse("Bubble RetainedBitmap should still be alive before cancel resumes", bubbleRetained.isOwnerReleased)
+            assertFalse("Bubble Bitmap should not be recycled before cancel resumes", bubbleRawBitmap.isRecycled)
+
+            bubbleJob.cancel()
+            drainManualMain()
+
+            assertTrue("Cancelled bubble decode job must complete", bubbleJob.isCompleted)
+            assertNull("Cancelled bubble decode must not install activeFallbackBubbleBitmap", controller.activeFallbackBubbleBitmap)
+            assertTrue("Cancelled bubble RetainedBitmap must be owner-released", bubbleRetained.isOwnerReleased)
+            assertEquals("Cancelled bubble RetainedBitmap must have 0 active leases", 0, bubbleRetained.activeLeaseCount)
+            assertTrue("Cancelled bubble Bitmap must be recycled", bubbleRawBitmap.isRecycled)
+
+            // 3. Direct `decodeCachedWorkingBitmap`: same cancel-before-resume race.
+            val directCreatedLatch = CountDownLatch(1)
+            val directCaptured = AtomicReference<Pair<RetainedBitmap, Bitmap>?>(null)
+            controller.retainedBitmapObserverForTest = { retained, rawBitmap ->
+                directCaptured.set(retained to rawBitmap)
+                directCreatedLatch.countDown()
+            }
+            val directJob = hostScope.launch {
+                controller.decodeCachedWorkingBitmap(book, pageHit, maxSide = 960)
+            }
+            val directStartTask = checkNotNull(queuedMainTasks.poll())
+            val directResumeLatch = CountDownLatch(1)
+            resumeDispatched.set(directResumeLatch)
+            directStartTask.run()
+
+            assertTrue("IO thread did not construct direct working RetainedBitmap", directCreatedLatch.await(5, TimeUnit.SECONDS))
+            assertTrue("withContext(IO) did not queue direct resumption onto main", directResumeLatch.await(5, TimeUnit.SECONDS))
+            resumeDispatched.set(null)
+
+            val (directRetained, directRawBitmap) = checkNotNull(directCaptured.get())
+            directJob.cancel()
+            drainManualMain()
+
+            assertTrue("Cancelled direct working decode job must complete", directJob.isCompleted)
+            assertTrue("Cancelled direct RetainedBitmap must be owner-released", directRetained.isOwnerReleased)
+            assertEquals("Cancelled direct RetainedBitmap must have 0 active leases", 0, directRetained.activeLeaseCount)
+            assertTrue("Cancelled direct Bitmap must be recycled", directRawBitmap.isRecycled)
+        } finally {
+            controller.retainedBitmapObserverForTest = null
+            controller.destroy()
+            hostScope.cancel()
+            drainManualMain()
+            store.close()
+            MangaColorFilterTest.ShadowHostImageDecoder.reset()
         }
     }
 

@@ -34,9 +34,9 @@ public final class EmbeddedServerBinding implements Closeable {
 
     private final Context context;
     private final String diagStage;
-    private final boolean startIfStoppedOnConnect;
     private final Listener listener;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private volatile boolean pendingStartOnConnect;
     private volatile ReaderService.LocalBinder binder;
     private boolean bound;
 
@@ -50,7 +50,7 @@ public final class EmbeddedServerBinding implements Closeable {
             Listener listener) {
         this.context = context;
         this.diagStage = diagStage;
-        this.startIfStoppedOnConnect = startIfStoppedOnConnect;
+        this.pendingStartOnConnect = startIfStoppedOnConnect;
         this.listener = listener;
         this.observer = (instance, message) -> {
             if (!closed.get() && this.listener != null) {
@@ -65,7 +65,9 @@ public final class EmbeddedServerBinding implements Closeable {
                 }
                 ReaderService.LocalBinder localBinder = (ReaderService.LocalBinder) service;
                 binder = localBinder;
-                if (EmbeddedServerBinding.this.startIfStoppedOnConnect) {
+                boolean shouldStart = pendingStartOnConnect;
+                pendingStartOnConnect = false;
+                if (shouldStart) {
                     localBinder.startIfStopped();
                 }
                 localBinder.watch(observer);
@@ -91,7 +93,7 @@ public final class EmbeddedServerBinding implements Closeable {
             Listener listener) {
         EmbeddedServerBinding binding = new EmbeddedServerBinding(
                 context, diagStage, startIfStoppedOnConnect, listener);
-        binding.startServiceAndEnsureRunning();
+        binding.startForegroundAndBind(startIfStoppedOnConnect);
         return binding;
     }
 
@@ -109,16 +111,26 @@ public final class EmbeddedServerBinding implements Closeable {
     }
 
     public void startServiceAndEnsureRunning() {
+        startForegroundAndBind(true);
+    }
+
+    private void startForegroundAndBind(boolean ensureRunningOnConnect) {
         if (closed.get()) return;
         try {
             Intent intent = new Intent(context, ReaderService.class);
             context.startForegroundService(intent);
+            if (ensureRunningOnConnect && binder == null) {
+                pendingStartOnConnect = true;
+            }
             if (!bound) {
                 bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE);
             }
             ReaderService.LocalBinder current = binder;
             if (current != null) {
+                pendingStartOnConnect = false;
                 current.startIfStopped();
+            } else if (ensureRunningOnConnect) {
+                pendingStartOnConnect = true;
             }
         } catch (RuntimeException e) {
             DiagnosticsLog.append(context, "error", "android_service", diagStage,
@@ -154,6 +166,7 @@ public final class EmbeddedServerBinding implements Closeable {
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) return;
+        pendingStartOnConnect = false;
         ReaderService.LocalBinder current = binder;
         binder = null;
         if (current != null) {

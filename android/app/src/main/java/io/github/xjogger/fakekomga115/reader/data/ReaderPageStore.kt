@@ -36,6 +36,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToInt
 
@@ -294,17 +295,28 @@ internal class ReaderPageStore private constructor(
         book: ReaderBook,
         page: ReaderPage,
         fallbackToRegular: Boolean = false,
-    ): InputStream? = withContext(Dispatchers.IO) {
-        synchronized(files) {
-            if (closed || !sessionCurrent()) return@synchronized null
-            val currentLowBw = lowBandwidth
-            val primaryKey = PageCacheKey(book.id, page.number, lowBw = currentLowBw)
-            cachedStreamLocked(primaryKey)?.let { return@synchronized it }
-            if (fallbackToRegular && currentLowBw) {
-                val regularKey = PageCacheKey(book.id, page.number, lowBw = false)
-                cachedStreamLocked(regularKey)?.let { return@synchronized it }
+    ): InputStream? {
+        val pending = AtomicReference<InputStream?>(null)
+        return try {
+            withContext(Dispatchers.IO) {
+                val stream = synchronized(files) {
+                    if (closed || !sessionCurrent()) return@synchronized null
+                    val currentLowBw = lowBandwidth
+                    val primaryKey = PageCacheKey(book.id, page.number, lowBw = currentLowBw)
+                    cachedStreamLocked(primaryKey)?.let { return@synchronized it }
+                    if (fallbackToRegular && currentLowBw) {
+                        val regularKey = PageCacheKey(book.id, page.number, lowBw = false)
+                        cachedStreamLocked(regularKey)?.let { return@synchronized it }
+                    }
+                    null
+                }
+                if (stream != null) {
+                    pending.getAndSet(stream)?.let { stale -> runCatching { stale.close() } }
+                }
             }
-            null
+            pending.getAndSet(null)
+        } finally {
+            pending.getAndSet(null)?.let { leaked -> runCatching { leaked.close() } }
         }
     }
 

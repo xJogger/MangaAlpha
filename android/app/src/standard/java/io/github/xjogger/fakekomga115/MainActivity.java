@@ -353,7 +353,7 @@ public final class MainActivity extends Activity {
         if (!isLocal()) return;
         showStatus("正在启动本机书库…", false);
         if (localBinding == null || localBinding.isClosed()) {
-            localBinding = EmbeddedServerBinding.startAndBind(this, "start", false, localServerListener);
+            localBinding = EmbeddedServerBinding.startAndBind(this, "start", true, localServerListener);
         } else {
             localBinding.startServiceAndEnsureRunning();
         }
