@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS gdrive_accounts (
   token_json TEXT NOT NULL DEFAULT '',
   team_drive_id TEXT NOT NULL DEFAULT '',
   rate_per_second REAL NOT NULL DEFAULT 8,
+  use_proxy INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 )`); err != nil {
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS gdrive_accounts (
 		column     string
 		definition string
 	}{
+		{"gdrive_accounts", "use_proxy", "INTEGER NOT NULL DEFAULT 1"},
 		{"libraries", "gdrive_account_id", "TEXT NOT NULL DEFAULT ''"},
 		{"libraries", "crypt_enabled", "INTEGER NOT NULL DEFAULT 0"},
 		{"libraries", "crypt_password", "TEXT NOT NULL DEFAULT ''"},

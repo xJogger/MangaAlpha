@@ -384,3 +384,178 @@ VALUES(?,'BOOKCOLD00001','SERCOLD000001','lib_cold','s1/v1.cbz','s1','Vol01.cbz'
 		t.Fatalf("sha1-changed scoped refresh must reset need_size_calibration=1, got %+v", b)
 	}
 }
+
+func TestGDriveAccountUseProxyCRUDAndLegacyMigration(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "gdrive-use-proxy.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// 1. Schema DEFAULT 1: direct SQL insert omitting use_proxy defaults to true.
+	now := nowText()
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO gdrive_accounts(id,name,auth_mode,email,client_id,client_secret,token_json,team_drive_id,rate_per_second,created_at,updated_at)
+VALUES('gd_default','Default SQL Drive','oauth','','cid-1','sec-1','{"access_token":"t1"}','',8,?,?)`, now, now); err != nil {
+		t.Fatalf("raw insert gdrive_accounts: %v", err)
+	}
+	defAcct, err := store.GDriveAccount(ctx, "gd_default")
+	if err != nil {
+		t.Fatalf("GDriveAccount(gd_default): %v", err)
+	}
+	if !defAcct.UseProxy {
+		t.Fatalf("expected schema DEFAULT 1 -> UseProxy=true, got %+v", defAcct)
+	}
+
+	// 2. Explicit false -> 0 persisted and returned by GDriveAccount, GDriveAccounts, and GDriveAccountSecret.
+	directAcct, err := store.UpsertGDriveAccount(ctx, GDriveAccountSecret{
+		GDriveAccount: GDriveAccount{
+			Name:          "Direct Drive",
+			AuthMode:      GDriveAuthModeOAuth,
+			ClientID:      "cid-direct",
+			RatePerSecond: 10,
+			UseProxy:      false,
+		},
+		ClientSecret: "sec-direct",
+		TokenJSON:    `{"access_token":"tok-direct","refresh_token":"ref-direct"}`,
+	}, false)
+	if err != nil {
+		t.Fatalf("UpsertGDriveAccount(false): %v", err)
+	}
+	if directAcct.UseProxy {
+		t.Fatalf("expected explicit UseProxy=false, got %+v", directAcct)
+	}
+	var rawUseProxy int
+	if err := store.db.QueryRowContext(ctx, `SELECT use_proxy FROM gdrive_accounts WHERE id=?`, directAcct.ID).Scan(&rawUseProxy); err != nil {
+		t.Fatalf("select use_proxy: %v", err)
+	}
+	if rawUseProxy != 0 {
+		t.Fatalf("expected raw use_proxy=0, got %d", rawUseProxy)
+	}
+	list, err := store.GDriveAccounts(ctx)
+	if err != nil {
+		t.Fatalf("GDriveAccounts: %v", err)
+	}
+	foundByID := make(map[string]GDriveAccount, len(list))
+	for _, a := range list {
+		foundByID[a.ID] = a
+	}
+	if !foundByID["gd_default"].UseProxy || foundByID[directAcct.ID].UseProxy {
+		t.Fatalf("unexpected UseProxy in GDriveAccounts list: %+v", list)
+	}
+
+	// 3. Toggle false -> true -> false while keeping existing secrets and token updates intact.
+	toggledOn, err := store.UpsertGDriveAccount(ctx, GDriveAccountSecret{
+		GDriveAccount: GDriveAccount{
+			ID:            directAcct.ID,
+			Name:          "Direct Drive",
+			AuthMode:      GDriveAuthModeOAuth,
+			ClientID:      "cid-direct",
+			RatePerSecond: 10,
+			UseProxy:      true,
+		},
+	}, true)
+	if err != nil {
+		t.Fatalf("toggle false->true: %v", err)
+	}
+	if !toggledOn.UseProxy || !toggledOn.HasClientSecret || !toggledOn.HasToken {
+		t.Fatalf("expected UseProxy=true with preserved secrets, got %+v", toggledOn)
+	}
+	toggledOff, err := store.UpsertGDriveAccount(ctx, GDriveAccountSecret{
+		GDriveAccount: GDriveAccount{
+			ID:            directAcct.ID,
+			Name:          "Direct Drive",
+			AuthMode:      GDriveAuthModeOAuth,
+			ClientID:      "cid-direct",
+			RatePerSecond: 10,
+			UseProxy:      false,
+		},
+	}, true)
+	if err != nil {
+		t.Fatalf("toggle true->false: %v", err)
+	}
+	if toggledOff.UseProxy || !toggledOff.HasClientSecret || !toggledOff.HasToken {
+		t.Fatalf("expected UseProxy=false with preserved secrets, got %+v", toggledOff)
+	}
+	if err := store.UpdateGDriveAccountToken(ctx, directAcct.ID, `{"access_token":"tok-direct-2","refresh_token":"ref-direct"}`, "direct@example.invalid"); err != nil {
+		t.Fatalf("UpdateGDriveAccountToken: %v", err)
+	}
+	secAfterTok, err := store.GDriveAccountSecret(ctx, directAcct.ID)
+	if err != nil {
+		t.Fatalf("GDriveAccountSecret: %v", err)
+	}
+	if secAfterTok.UseProxy || secAfterTok.Email != "direct@example.invalid" {
+		t.Fatalf("UpdateGDriveAccountToken must preserve UseProxy=false, got %+v", secAfterTok)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// 4. Legacy DB migration: table created without use_proxy column backfills 1 idempotently.
+	legacyPath := filepath.Join(t.TempDir(), "legacy-gdrive.db")
+	rawDB, err := sql.Open("sqlite", SQLiteFileURI(legacyPath, "mode=rwc"))
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE gdrive_accounts (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			auth_mode TEXT NOT NULL DEFAULT 'oauth',
+			email TEXT NOT NULL DEFAULT '',
+			client_id TEXT NOT NULL DEFAULT '',
+			client_secret TEXT NOT NULL DEFAULT '',
+			token_json TEXT NOT NULL DEFAULT '',
+			team_drive_id TEXT NOT NULL DEFAULT '',
+			rate_per_second REAL NOT NULL DEFAULT 8,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
+		`CREATE TABLE libraries (id TEXT PRIMARY KEY, name TEXT NOT NULL)`,
+		`CREATE TABLE books (id TEXT PRIMARY KEY)`,
+		`CREATE TABLE scan_books_staging (id TEXT PRIMARY KEY)`,
+		`INSERT INTO gdrive_accounts(id,name,auth_mode,email,client_id,client_secret,token_json,team_drive_id,rate_per_second,created_at,updated_at)
+		 VALUES('gd_legacy','Legacy M1 Drive','oauth','legacy@example.invalid','cid','sec','{"access_token":"old"}','',8,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`,
+	} {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed legacy stmt: %v", err)
+		}
+	}
+	if err := ensureV410StorageSchema(rawDB); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("ensureV410StorageSchema #1: %v", err)
+	}
+	hasCol, err := columnExists(rawDB, "gdrive_accounts", "use_proxy")
+	if err != nil || !hasCol {
+		_ = rawDB.Close()
+		t.Fatalf("expected use_proxy column after migration: hasCol=%v err=%v", hasCol, err)
+	}
+	var legacyUseProxy int
+	if err := rawDB.QueryRowContext(ctx, `SELECT use_proxy FROM gdrive_accounts WHERE id='gd_legacy'`).Scan(&legacyUseProxy); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("query legacy use_proxy: %v", err)
+	}
+	if legacyUseProxy != 1 {
+		_ = rawDB.Close()
+		t.Fatalf("expected legacy account backfilled to use_proxy=1, got %d", legacyUseProxy)
+	}
+	// Set an explicit 0 row and re-run migration to verify idempotency preserves 0 and 1.
+	if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO gdrive_accounts(id,name,auth_mode,token_json,use_proxy,created_at,updated_at)
+VALUES('gd_legacy_off','Legacy Off','token_json','{"access_token":"x"}',0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert gd_legacy_off: %v", err)
+	}
+	if err := ensureV410StorageSchema(rawDB); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("ensureV410StorageSchema #2: %v", err)
+	}
+	var offVal int
+	if err := rawDB.QueryRowContext(ctx, `SELECT use_proxy FROM gdrive_accounts WHERE id='gd_legacy_off'`).Scan(&offVal); err != nil || offVal != 0 {
+		_ = rawDB.Close()
+		t.Fatalf("idempotent re-run disturbed use_proxy=0: val=%d err=%v", offVal, err)
+	}
+	_ = rawDB.Close()
+}

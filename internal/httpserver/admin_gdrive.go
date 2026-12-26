@@ -41,6 +41,7 @@ type gdriveOAuthPending struct {
 	ClientSecret  string
 	TeamDriveID   string
 	RatePerSecond float64
+	UseProxy      bool
 	ExpiresAt     time.Time
 }
 
@@ -134,6 +135,7 @@ type gdriveAccountRequest struct {
 	TokenJSON     string  `json:"tokenJson"`
 	TeamDriveID   string  `json:"teamDriveId"`
 	RatePerSecond float64 `json:"ratePerSecond"`
+	UseProxy      *bool   `json:"useProxy"`
 }
 
 func (s *Server) listGDriveAccounts(w http.ResponseWriter, r *http.Request) {
@@ -179,6 +181,11 @@ func (s *Server) createGDriveAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	useProxy := true
+	if req.UseProxy != nil {
+		useProxy = *req.UseProxy
+	}
+
 	item, err := s.store.UpsertGDriveAccount(r.Context(), database.GDriveAccountSecret{
 		GDriveAccount: database.GDriveAccount{
 			Name:          req.Name,
@@ -186,6 +193,7 @@ func (s *Server) createGDriveAccount(w http.ResponseWriter, r *http.Request) {
 			ClientID:      strings.TrimSpace(req.ClientID),
 			TeamDriveID:   strings.TrimSpace(req.TeamDriveID),
 			RatePerSecond: req.RatePerSecond,
+			UseProxy:      useProxy,
 		},
 		ClientSecret: strings.TrimSpace(req.ClientSecret),
 		TokenJSON:    canonicalToken,
@@ -234,6 +242,11 @@ func (s *Server) updateGDriveAccount(w http.ResponseWriter, r *http.Request) {
 		canonicalToken = parsed
 	}
 
+	useProxy := existing.UseProxy
+	if req.UseProxy != nil {
+		useProxy = *req.UseProxy
+	}
+
 	item, err := s.store.UpsertGDriveAccount(r.Context(), database.GDriveAccountSecret{
 		GDriveAccount: database.GDriveAccount{
 			ID:            accountID,
@@ -242,6 +255,7 @@ func (s *Server) updateGDriveAccount(w http.ResponseWriter, r *http.Request) {
 			ClientID:      strings.TrimSpace(req.ClientID),
 			TeamDriveID:   strings.TrimSpace(req.TeamDriveID),
 			RatePerSecond: req.RatePerSecond,
+			UseProxy:      useProxy,
 		},
 		ClientSecret: strings.TrimSpace(req.ClientSecret),
 		TokenJSON:    canonicalToken,
@@ -290,6 +304,7 @@ func (s *Server) testGDriveAccount(w http.ResponseWriter, r *http.Request) {
 		TokenJSON     string  `json:"tokenJson"`
 		TeamDriveID   string  `json:"teamDriveId"`
 		RatePerSecond float64 `json:"ratePerSecond"`
+		UseProxy      *bool   `json:"useProxy"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -311,11 +326,18 @@ func (s *Server) testGDriveAccount(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(req.TeamDriveID) != "" {
 			secret.TeamDriveID = strings.TrimSpace(req.TeamDriveID)
 		}
+		if req.UseProxy != nil {
+			secret.UseProxy = *req.UseProxy
+		}
 	} else {
 		_, canonical, err := gdrive.ParseAndValidateTokenJSON(req.TokenJSON)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_GDRIVE_TOKEN", err.Error())
 			return
+		}
+		useProxy := true
+		if req.UseProxy != nil {
+			useProxy = *req.UseProxy
 		}
 		secret = database.GDriveAccountSecret{
 			GDriveAccount: database.GDriveAccount{
@@ -323,15 +345,21 @@ func (s *Server) testGDriveAccount(w http.ResponseWriter, r *http.Request) {
 				ClientID:      strings.TrimSpace(req.ClientID),
 				TeamDriveID:   strings.TrimSpace(req.TeamDriveID),
 				RatePerSecond: req.RatePerSecond,
+				UseProxy:      useProxy,
 			},
 			ClientSecret: strings.TrimSpace(req.ClientSecret),
 			TokenJSON:    canonical,
 		}
-		if secret.ClientSecret == "" && secret.ID != "" {
+		if secret.ID != "" && (secret.ClientSecret == "" || secret.ClientID == "" || req.UseProxy == nil) {
 			if existing, err := s.store.GDriveAccountSecret(r.Context(), secret.ID); err == nil {
-				secret.ClientSecret = existing.ClientSecret
+				if secret.ClientSecret == "" {
+					secret.ClientSecret = existing.ClientSecret
+				}
 				if secret.ClientID == "" {
 					secret.ClientID = existing.ClientID
+				}
+				if req.UseProxy == nil {
+					secret.UseProxy = existing.UseProxy
 				}
 			}
 		}
@@ -384,6 +412,7 @@ func (s *Server) startGDriveOAuth(w http.ResponseWriter, r *http.Request) {
 		ClientSecret  string  `json:"clientSecret"`
 		TeamDriveID   string  `json:"teamDriveId"`
 		RatePerSecond float64 `json:"ratePerSecond"`
+		UseProxy      *bool   `json:"useProxy"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -393,6 +422,7 @@ func (s *Server) startGDriveOAuth(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(req.Name)
 	teamDriveID := strings.TrimSpace(req.TeamDriveID)
 	rate := req.RatePerSecond
+	useProxy := true
 	if req.AccountID != "" {
 		existing, err := s.store.GDriveAccountSecret(r.Context(), req.AccountID)
 		if err != nil {
@@ -414,6 +444,10 @@ func (s *Server) startGDriveOAuth(w http.ResponseWriter, r *http.Request) {
 		if rate <= 0 {
 			rate = existing.RatePerSecond
 		}
+		useProxy = existing.UseProxy
+	}
+	if req.UseProxy != nil {
+		useProxy = *req.UseProxy
 	}
 	if clientID == "" || clientSecret == "" {
 		writeError(w, http.StatusBadRequest, "INVALID_GDRIVE_CLIENT", "自建网页授权模式需要提供 clientId 与 clientSecret。")
@@ -440,6 +474,7 @@ func (s *Server) startGDriveOAuth(w http.ResponseWriter, r *http.Request) {
 		ClientSecret:  clientSecret,
 		TeamDriveID:   teamDriveID,
 		RatePerSecond: rate,
+		UseProxy:      useProxy,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "OAUTH_STATE_FAILED", "Failed to initialize OAuth state.")
@@ -485,13 +520,13 @@ func (s *Server) gdriveOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok, canonicalToken, err := s.gdriveManager().ExchangeAuthCode(
-		r.Context(), pending.ClientID, pending.ClientSecret, pending.CallbackURL, code,
+		r.Context(), pending.ClientID, pending.ClientSecret, pending.CallbackURL, code, pending.UseProxy,
 	)
 	if err != nil {
 		writeGDriveOAuthCallbackPage(w, http.StatusBadGateway, pending.Origin, false, "", "换取 Google Drive OAuth Token 失败，请核对回调地址与代理配置。")
 		return
 	}
-	email, _ := s.gdriveManager().ProbeUserEmail(r.Context(), tok.AccessToken)
+	email, _ := s.gdriveManager().ProbeUserEmail(r.Context(), tok.AccessToken, pending.UseProxy)
 	acct, err := s.store.UpsertGDriveAccount(r.Context(), database.GDriveAccountSecret{
 		GDriveAccount: database.GDriveAccount{
 			ID:            pending.AccountID,
@@ -501,6 +536,7 @@ func (s *Server) gdriveOAuthCallback(w http.ResponseWriter, r *http.Request) {
 			ClientID:      pending.ClientID,
 			TeamDriveID:   pending.TeamDriveID,
 			RatePerSecond: pending.RatePerSecond,
+			UseProxy:      pending.UseProxy,
 		},
 		ClientSecret: pending.ClientSecret,
 		TokenJSON:    canonicalToken,

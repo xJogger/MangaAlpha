@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/fs"
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
@@ -281,6 +282,7 @@ func TestManager_ListRecursive_Shortcut_SkipGDocs_RangeAnd401SingleflightRefresh
 			AuthMode:      database.GDriveAuthModeOAuth,
 			ClientID:      "mock-client-id",
 			RatePerSecond: 50,
+			UseProxy:      true,
 		},
 		ClientSecret: "mock-client-secret",
 		TokenJSON:    `{"access_token":"initial-valid-token","token_type":"Bearer","refresh_token":"mock-refresh","expiry":"2030-01-01T00:00:00Z"}`,
@@ -406,5 +408,427 @@ func TestManager_ListRecursive_Shortcut_SkipGDocs_RangeAnd401SingleflightRefresh
 	testWG.Wait()
 	if got := refreshCalls.Load() - refreshBefore; got != 1 {
 		t.Fatalf("expected TestConnection singleflight refresh count=1, got %d", got)
+	}
+}
+
+// startCountingProxy handles both HTTPS CONNECT tunneling (for rclone/backend/drive)
+// and plain HTTP forward proxy requests (for netguard API/Range/OAuth calls) while
+// counting hits separately.
+func startCountingProxy(t *testing.T, tlsTargetAddr string) (*httptest.Server, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	var (
+		connectHits atomic.Int32
+		httpHits    atomic.Int32
+	)
+	forwardTransport := &http.Transport{Proxy: nil}
+	t.Cleanup(forwardTransport.CloseIdleConnections)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			connectHits.Add(1)
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+				return
+			}
+			up, err := net.DialTimeout("tcp", tlsTargetAddr, 5*time.Second)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			clientConn, _, err := hj.Hijack()
+			if err != nil {
+				_ = up.Close()
+				return
+			}
+			_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+			go func() {
+				_, _ = io.Copy(up, clientConn)
+				_ = up.Close()
+			}()
+			go func() {
+				_, _ = io.Copy(clientConn, up)
+				_ = clientConn.Close()
+			}()
+			return
+		}
+
+		httpHits.Add(1)
+		outReq := r.Clone(r.Context())
+		outReq.RequestURI = ""
+		resp, err := forwardTransport.RoundTrip(outReq)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &connectHits, &httpHits
+}
+
+func TestManager_PerAccountUseProxySplitAndDynamicToggle(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(filepath.Join(t.TempDir(), "gd-proxy-split.db"))
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer store.Close()
+
+	filePayload := []byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-PROXY-SPLIT")
+	var rejectToken atomic.Value
+	rejectToken.Store("")
+
+	apiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/token") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "refreshed-tok",
+				"refresh_token": "mock-refresh",
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+			})
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		if rej := rejectToken.Load().(string); rej != "" && auth == "Bearer "+rej {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":401,"message":"expired"}}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/about") {
+			_, _ = w.Write([]byte(`{"user":{"emailAddress":"proxy-split@example.invalid"}}`))
+			return
+		}
+		if strings.Contains(r.URL.Path, "/files/") {
+			idPart := r.URL.Path[strings.LastIndex(r.URL.Path, "/files/")+len("/files/"):]
+			if r.URL.Query().Get("alt") == "media" {
+				var start, end int64
+				if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+					_, _ = fmt.Sscanf(rng, "bytes=%d-%d", &start, &end)
+				}
+				if end >= int64(len(filePayload)) {
+					end = int64(len(filePayload)) - 1
+				}
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(filePayload)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(filePayload[start : end+1])
+				return
+			}
+			if idPart == "root" {
+				_, _ = w.Write([]byte(`{"id":"root-id","name":"My Drive","mimeType":"application/vnd.google-apps.folder"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           idPart,
+				"name":         "Vol01.cbz",
+				"mimeType":     "application/zip",
+				"size":         fmt.Sprintf("%d", len(filePayload)),
+				"modifiedTime": "2026-06-01T12:00:00Z",
+			})
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/files") {
+			q := r.URL.Query().Get("q")
+			if strings.Contains(q, "'root-id' in parents") || strings.Contains(q, "'root' in parents") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"files": []map[string]any{
+						{
+							"id":           "folder-1",
+							"name":         "Comics",
+							"mimeType":     "application/vnd.google-apps.folder",
+							"parents":      []string{"root-id"},
+							"modifiedTime": "2026-06-01T12:00:00Z",
+						},
+					},
+				})
+				return
+			}
+			if strings.Contains(q, "'folder-1' in parents") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"files": []map[string]any{
+						{
+							"id":           "file-1",
+							"name":         "Vol01.cbz",
+							"mimeType":     "application/zip",
+							"size":         fmt.Sprintf("%d", len(filePayload)),
+							"parents":      []string{"folder-1"},
+							"modifiedTime": "2026-06-01T12:00:00Z",
+						},
+					},
+				})
+				return
+			}
+			_, _ = w.Write([]byte(`{"files":[]}`))
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	tlsSrv := httptest.NewTLSServer(apiHandler)
+	defer tlsSrv.Close()
+	httpSrv := httptest.NewServer(apiHandler)
+	defer httpSrv.Close()
+
+	proxy1, connectHits1, httpHits1 := startCountingProxy(t, tlsSrv.Listener.Addr().String())
+	proxy2, connectHits2, httpHits2 := startCountingProxy(t, tlsSrv.Listener.Addr().String())
+
+	var activeProxy atomic.Value
+	activeProxy.Store(proxy1.URL)
+
+	mgr := NewManager(
+		store,
+		WithProxyURLProvider(func() string { return activeProxy.Load().(string) }),
+		WithEndpointsForTest(
+			httpSrv.URL+"/drive/v3",
+			httpSrv.URL+"/oauth2/auth",
+			httpSrv.URL+"/oauth2/v4/token",
+			"",
+			true,
+		),
+	)
+	defer mgr.Close()
+
+	acctProxied, err := store.UpsertGDriveAccount(ctx, database.GDriveAccountSecret{
+		GDriveAccount: database.GDriveAccount{
+			Name:          "Proxied GD",
+			AuthMode:      database.GDriveAuthModeOAuth,
+			ClientID:      "cid-proxied",
+			RatePerSecond: 50,
+			UseProxy:      true,
+		},
+		ClientSecret: "sec-proxied",
+		TokenJSON:    `{"access_token":"proxied-tok-1","token_type":"Bearer","refresh_token":"mock-refresh","expiry":"2030-01-01T00:00:00Z"}`,
+	}, false)
+	if err != nil {
+		t.Fatalf("UpsertGDriveAccount proxied: %v", err)
+	}
+
+	acctDirect, err := store.UpsertGDriveAccount(ctx, database.GDriveAccountSecret{
+		GDriveAccount: database.GDriveAccount{
+			Name:          "Direct GD",
+			AuthMode:      database.GDriveAuthModeOAuth,
+			ClientID:      "cid-direct",
+			RatePerSecond: 50,
+			UseProxy:      false,
+		},
+		ClientSecret: "sec-direct",
+		TokenJSON:    `{"access_token":"direct-tok-1","token_type":"Bearer","refresh_token":"mock-refresh","expiry":"2030-01-01T00:00:00Z"}`,
+	}, false)
+	if err != nil {
+		t.Fatalf("UpsertGDriveAccount direct: %v", err)
+	}
+
+	// 1. Proxied account (UseProxy=true) MUST route 100% of paths through proxy1.
+	var proxiedEntries []Entry
+	if err := mgr.ListRecursive(ctx, acctProxied.ID, "/", "", func(e Entry) error {
+		proxiedEntries = append(proxiedEntries, e)
+		return nil
+	}); err != nil {
+		t.Fatalf("proxied ListRecursive: %v", err)
+	}
+	if len(proxiedEntries) == 0 || connectHits1.Load() == 0 {
+		t.Fatalf("expected proxied ListRecursive via proxy1: entries=%d connectHits1=%d", len(proxiedEntries), connectHits1.Load())
+	}
+	mgr.fsMu.Lock()
+	fs1 := mgr.fsCache[acctProxied.ID+"||"]
+	mgr.fsMu.Unlock()
+	if fs1 == nil || !strings.Contains(fs1.sig, "true|"+proxy1.URL) {
+		t.Fatalf("expected lazyDriveFs sig to include useProxy=true and proxy1 URL, got %+v", fs1)
+	}
+
+	hBefore := httpHits1.Load()
+	chunk, err := mgr.OpenRawRangeByFileID(ctx, acctProxied.ID, "file-1", "", 0, 9, true)
+	if err != nil || string(chunk) != string(filePayload[:10]) {
+		t.Fatalf("proxied OpenRawRangeByFileID: chunk=%q err=%v", string(chunk), err)
+	}
+	if httpHits1.Load() <= hBefore {
+		t.Fatalf("proxied OpenRawRangeByFileID bypassed proxy1")
+	}
+
+	hBefore = httpHits1.Load()
+	if sz, _, err := mgr.StatFileSize(ctx, acctProxied.ID, "file-1", ""); err != nil || sz != int64(len(filePayload)) {
+		t.Fatalf("proxied StatFileSize: sz=%d err=%v", sz, err)
+	}
+	if httpHits1.Load() <= hBefore {
+		t.Fatalf("proxied StatFileSize bypassed proxy1")
+	}
+
+	hBefore = httpHits1.Load()
+	if _, folders, err := mgr.ListFolders(ctx, acctProxied.ID, "root"); err != nil || len(folders) == 0 {
+		t.Fatalf("proxied ListFolders: len=%d err=%v", len(folders), err)
+	}
+	if httpHits1.Load() <= hBefore {
+		t.Fatalf("proxied ListFolders bypassed proxy1")
+	}
+
+	hBefore = httpHits1.Load()
+	if tok, _, err := mgr.ExchangeAuthCode(ctx, "cid-proxied", "sec-proxied", "http://example.test/cb", "code1", true); err != nil || tok.AccessToken == "" {
+		t.Fatalf("proxied ExchangeAuthCode: err=%v", err)
+	}
+	if httpHits1.Load() <= hBefore {
+		t.Fatalf("proxied ExchangeAuthCode bypassed proxy1")
+	}
+
+	hBefore = httpHits1.Load()
+	if email, err := mgr.ProbeUserEmail(ctx, "refreshed-tok", true); err != nil || email == "" {
+		t.Fatalf("proxied ProbeUserEmail: email=%q err=%v", email, err)
+	}
+	if httpHits1.Load() <= hBefore {
+		t.Fatalf("proxied ProbeUserEmail bypassed proxy1")
+	}
+
+	// 401 -> TokenStore.ForceRefresh on proxied account MUST route refresh through proxy1.
+	rejectToken.Store("proxied-tok-1")
+	hBefore = httpHits1.Load()
+	if _, err := mgr.OpenRawRangeByFileID(ctx, acctProxied.ID, "file-1", "", 0, 4, true); err != nil {
+		t.Fatalf("proxied 401 refresh range read: %v", err)
+	}
+	// Expect at least 3 proxied HTTP calls: initial 401 + /token refresh + retry 206.
+	if got := httpHits1.Load() - hBefore; got < 3 {
+		t.Fatalf("expected >= 3 proxied HTTP calls on 401 refresh, got %d", got)
+	}
+	rejectToken.Store("")
+
+	// 2. Direct account (UseProxy=false) on the SAME Manager MUST have ZERO proxy hits on all paths.
+	connectSnap := connectHits1.Load()
+	httpSnap := httpHits1.Load()
+
+	if chunk, err := mgr.OpenRawRangeByFileID(ctx, acctDirect.ID, "file-1", "", 10, 19, true); err != nil || string(chunk) != string(filePayload[10:20]) {
+		t.Fatalf("direct OpenRawRangeByFileID: chunk=%q err=%v", string(chunk), err)
+	}
+	if sz, _, err := mgr.StatFileSize(ctx, acctDirect.ID, "file-1", ""); err != nil || sz != int64(len(filePayload)) {
+		t.Fatalf("direct StatFileSize: sz=%d err=%v", sz, err)
+	}
+	if _, folders, err := mgr.ListFolders(ctx, acctDirect.ID, "root"); err != nil || len(folders) == 0 {
+		t.Fatalf("direct ListFolders: len=%d err=%v", len(folders), err)
+	}
+	if tok, _, err := mgr.ExchangeAuthCode(ctx, "cid-direct", "sec-direct", "http://example.test/cb", "code2", false); err != nil || tok.AccessToken == "" {
+		t.Fatalf("direct ExchangeAuthCode: err=%v", err)
+	}
+	if email, err := mgr.ProbeUserEmail(ctx, "refreshed-tok", false); err != nil || email == "" {
+		t.Fatalf("direct ProbeUserEmail: email=%q err=%v", email, err)
+	}
+	directSec, err := store.GDriveAccountSecret(ctx, acctDirect.ID)
+	if err != nil {
+		t.Fatalf("GDriveAccountSecret(direct): %v", err)
+	}
+	if email, err := mgr.TestConnection(ctx, directSec); err != nil || email == "" {
+		t.Fatalf("direct TestConnection: email=%q err=%v", email, err)
+	}
+	// Unsaved TestConnection override: persisted acctProxied (UseProxy=true) tested with UseProxy=false MUST go direct.
+	proxiedSecOverride, err := store.GDriveAccountSecret(ctx, acctProxied.ID)
+	if err != nil {
+		t.Fatalf("GDriveAccountSecret(proxied): %v", err)
+	}
+	proxiedSecOverride.UseProxy = false
+	proxiedSecOverride.TokenJSON = `{"access_token":"expired","token_type":"Bearer","refresh_token":"mock-refresh","expiry":"2020-01-01T00:00:00Z"}`
+	if email, err := mgr.TestConnection(ctx, proxiedSecOverride); err != nil || email == "" {
+		t.Fatalf("override direct TestConnection: email=%q err=%v", email, err)
+	}
+	// 401 -> TokenStore.ForceRefresh on direct account MUST stay direct (0 proxy hits).
+	rejectToken.Store("direct-tok-1")
+	if _, err := mgr.OpenRawRangeByFileID(ctx, acctDirect.ID, "file-1", "", 0, 4, true); err != nil {
+		t.Fatalf("direct 401 refresh range read: %v", err)
+	}
+	rejectToken.Store("")
+
+	if fsCfg := fs.GetConfig(mgr.rcloneContext(ctx, false)); fsCfg.HTTPProxy != "" {
+		t.Fatalf("expected empty rclone HTTPProxy when useProxy=false, got %q", fsCfg.HTTPProxy)
+	}
+	if connectHits1.Load() != connectSnap || httpHits1.Load() != httpSnap {
+		t.Fatalf("direct account leaked requests to proxy1: connect %d->%d http %d->%d",
+			connectSnap, connectHits1.Load(), httpSnap, httpHits1.Load())
+	}
+
+	// Verify effectiveProxy(false) returns "" even when rcloneTestProxy AND proxyURLProvider are both set.
+	mgrWithTestProxy := NewManager(
+		store,
+		WithProxyURLProvider(func() string { return proxy1.URL }),
+		WithEndpointsForTest(httpSrv.URL+"/drive/v3", httpSrv.URL+"/oauth2/auth", httpSrv.URL+"/oauth2/v4/token", proxy2.URL, true),
+	)
+	defer mgrWithTestProxy.Close()
+	if got := mgrWithTestProxy.effectiveProxy(false); got != "" {
+		t.Fatalf("effectiveProxy(false) must be empty even with rcloneTestProxy set, got %q", got)
+	}
+	if got := mgrWithTestProxy.effectiveProxy(true); got != proxy2.URL {
+		t.Fatalf("effectiveProxy(true) expected rcloneTestProxy %q, got %q", proxy2.URL, got)
+	}
+	if fsCfg := fs.GetConfig(mgrWithTestProxy.rcloneContext(ctx, false)); fsCfg.HTTPProxy != "" {
+		t.Fatalf("rcloneContext(false) must ignore rcloneTestProxy, got %q", fsCfg.HTTPProxy)
+	}
+
+	// 3. Dynamic toggle on the same account: true -> false -> true (with proxy1 -> proxy2)
+	// immediately switches Range reads and invalidates/rebuilds lazyDriveFs.
+	if _, err := store.UpsertGDriveAccount(ctx, database.GDriveAccountSecret{
+		GDriveAccount: database.GDriveAccount{
+			ID:            acctProxied.ID,
+			Name:          acctProxied.Name,
+			AuthMode:      acctProxied.AuthMode,
+			ClientID:      acctProxied.ClientID,
+			RatePerSecond: acctProxied.RatePerSecond,
+			UseProxy:      false,
+		},
+	}, true); err != nil {
+		t.Fatalf("toggle acctProxied -> false: %v", err)
+	}
+	httpSnap = httpHits1.Load()
+	if chunk, err := mgr.OpenRawRangeByFileID(ctx, acctProxied.ID, "file-1", "", 0, 7, true); err != nil || string(chunk) != string(filePayload[:8]) {
+		t.Fatalf("post-toggle-false Range read: chunk=%q err=%v", string(chunk), err)
+	}
+	if httpHits1.Load() != httpSnap {
+		t.Fatalf("toggled-off account still hit proxy1: %d -> %d", httpSnap, httpHits1.Load())
+	}
+
+	// Switch global proxy to proxy2 and re-enable UseProxy=true -> lazyDriveFs & Range read MUST rebuild and hit proxy2.
+	activeProxy.Store(proxy2.URL)
+	if _, err := store.UpsertGDriveAccount(ctx, database.GDriveAccountSecret{
+		GDriveAccount: database.GDriveAccount{
+			ID:            acctProxied.ID,
+			Name:          acctProxied.Name,
+			AuthMode:      acctProxied.AuthMode,
+			ClientID:      acctProxied.ClientID,
+			RatePerSecond: acctProxied.RatePerSecond,
+			UseProxy:      true,
+		},
+	}, true); err != nil {
+		t.Fatalf("toggle acctProxied -> true: %v", err)
+	}
+	connectSnap1 := connectHits1.Load()
+	httpSnap1 := httpHits1.Load()
+	if err := mgr.ListRecursive(ctx, acctProxied.ID, "/", "", func(e Entry) error { return nil }); err != nil {
+		t.Fatalf("post-toggle-true ListRecursive: %v", err)
+	}
+	if connectHits2.Load() == 0 || connectHits1.Load() != connectSnap1 {
+		t.Fatalf("expected ListRecursive to rebuild onto proxy2: p1=%d->%d p2=%d", connectSnap1, connectHits1.Load(), connectHits2.Load())
+	}
+	mgr.fsMu.Lock()
+	fs2 := mgr.fsCache[acctProxied.ID+"||"]
+	mgr.fsMu.Unlock()
+	if fs2 == nil || fs2 == fs1 || !strings.Contains(fs2.sig, "true|"+proxy2.URL) {
+		t.Fatalf("expected lazyDriveFs rebuilt with new proxy2 sig, got fs2=%+v (same=%v)", fs2, fs2 == fs1)
+	}
+	if _, err := mgr.OpenRawRangeByFileID(ctx, acctProxied.ID, "file-1", "", 0, 7, true); err != nil {
+		t.Fatalf("post-toggle-true Range read: %v", err)
+	}
+	if httpHits2.Load() == 0 || httpHits1.Load() != httpSnap1 {
+		t.Fatalf("expected Range read via proxy2: p1=%d->%d p2=%d", httpSnap1, httpHits1.Load(), httpHits2.Load())
+	}
+
+	// 4. Clearing global scraping proxy falls back cleanly to direct even when UseProxy=true.
+	activeProxy.Store("")
+	httpSnap2 := httpHits2.Load()
+	if _, err := mgr.OpenRawRangeByFileID(ctx, acctProxied.ID, "file-1", "", 0, 7, true); err != nil {
+		t.Fatalf("empty scraping proxy Range read: %v", err)
+	}
+	if httpHits2.Load() != httpSnap2 {
+		t.Fatalf("empty scraping proxy should not hit stale proxy2: %d -> %d", httpSnap2, httpHits2.Load())
 	}
 }

@@ -180,6 +180,7 @@ type GDriveAccount struct {
 	TokenExpiry     string  `json:"tokenExpiry,omitempty"`
 	TeamDriveID     string  `json:"teamDriveId,omitempty"`
 	RatePerSecond   float64 `json:"ratePerSecond"`
+	UseProxy        bool    `json:"useProxy"`
 	CreatedAt       string  `json:"createdAt"`
 	UpdatedAt       string  `json:"updatedAt"`
 }

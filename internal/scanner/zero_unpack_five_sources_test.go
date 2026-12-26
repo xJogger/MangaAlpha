@@ -199,6 +199,7 @@ func TestZeroUnpackFiveSourcesAndCryptMatrixContract(t *testing.T) {
 			Name:          "EncGDrive",
 			AuthMode:      database.GDriveAuthModeTokenJSON,
 			RatePerSecond: 100,
+			UseProxy:      true,
 		},
 		TokenJSON: `{"access_token":"mock-gd-access-token","token_type":"Bearer","refresh_token":"mock-ref","expiry":"2030-01-01T00:00:00Z"}`,
 	}, false)
@@ -646,6 +647,7 @@ func TestGDriveObfuscateKanaDakutenPreservesRawRelPath(t *testing.T) {
 			Name:          "ObfGDrive",
 			AuthMode:      database.GDriveAuthModeTokenJSON,
 			RatePerSecond: 100,
+			UseProxy:      true,
 		},
 		TokenJSON: `{"access_token":"mock-gd-access-token","token_type":"Bearer","refresh_token":"mock-ref","expiry":"2030-01-01T00:00:00Z"}`,
 	}, false)

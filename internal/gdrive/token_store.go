@@ -33,7 +33,7 @@ type AccountStore interface {
 // and atomic SQLite writeback across both scan (rclone ListR) and read (fileId Range) paths.
 type TokenStore struct {
 	store      AccountStore
-	httpClient func() *http.Client
+	httpClient func(useProxy bool) *http.Client
 	authURL    string
 	tokenURL   string
 
@@ -42,7 +42,7 @@ type TokenStore struct {
 	refreshGroup singleflight.Group
 }
 
-func newTokenStore(store AccountStore, httpClient func() *http.Client, authURL, tokenURL string) *TokenStore {
+func newTokenStore(store AccountStore, httpClient func(useProxy bool) *http.Client, authURL, tokenURL string) *TokenStore {
 	return &TokenStore{
 		store:      store,
 		httpClient: httpClient,
@@ -150,8 +150,8 @@ func (ts *TokenStore) ForceRefresh(ctx context.Context, accountID, failedAccessT
 			TokenType:    tok.TokenType,
 			Expiry:       time.Now().Add(-time.Minute),
 		}
-		// Inject SSRF-hardened netguard *http.Client (never http.DefaultClient).
-		oauthCtx := context.WithValue(refreshCtx, oauth2.HTTPClient, ts.httpClient())
+		// Inject SSRF-hardened netguard *http.Client matching account.UseProxy (never http.DefaultClient).
+		oauthCtx := context.WithValue(refreshCtx, oauth2.HTTPClient, ts.httpClient(acct.UseProxy))
 		refreshed, err := cfg.TokenSource(oauthCtx, seed).Token()
 		if err != nil {
 			return nil, fmt.Errorf("gdrive: oauth2 token refresh failed: %w", err)

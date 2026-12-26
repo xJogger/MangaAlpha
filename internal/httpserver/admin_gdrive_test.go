@@ -3,11 +3,13 @@ package httpserver
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/rclone/rclone/fs/config/obscure"
@@ -124,7 +126,7 @@ func TestAdminGDriveAccountsAndLibraryCryptAPI(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &createdAcct); err != nil {
 		t.Fatalf("decode account: %v", err)
 	}
-	if !createdAcct.HasToken || createdAcct.AuthMode != database.GDriveAuthModeTokenJSON {
+	if !createdAcct.HasToken || createdAcct.AuthMode != database.GDriveAuthModeTokenJSON || !createdAcct.UseProxy {
 		t.Fatalf("unexpected created account: %+v", createdAcct)
 	}
 
@@ -322,5 +324,350 @@ func TestAdminGDriveAccountsAndLibraryCryptAPI(t *testing.T) {
 	})
 	if reWatchRec.Code != http.StatusBadRequest || !strings.Contains(reWatchRec.Body.String(), "WATCH_UNSUPPORTED_CRYPT") {
 		t.Fatalf("expected 400 WATCH_UNSUPPORTED_CRYPT enabling watch on crypt lib, got %d body=%s", reWatchRec.Code, reWatchRec.Body.String())
+	}
+}
+
+func TestAdminGDriveAccountUseProxyAPI(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(filepath.Join(t.TempDir(), "http-gdrive-proxy.db"))
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if _, err := store.ClaimAdmin(ctx, "admin", "AdminPass123!"); err != nil {
+		t.Fatalf("ClaimAdmin: %v", err)
+	}
+
+	mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/token"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "oauth-tok-1",
+				"refresh_token": "oauth-ref-1",
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+			})
+		case strings.HasSuffix(r.URL.Path, "/about"):
+			_, _ = w.Write([]byte(`{"user":{"emailAddress":"proxy-admin@example.invalid"}}`))
+		case strings.HasSuffix(r.URL.Path, "/files"):
+			_, _ = w.Write([]byte(`{"files":[{"id":"folder-1","name":"Comics","mimeType":"application/vnd.google-apps.folder"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGoogle.Close()
+
+	var proxyHits atomic.Int32
+	fwdTransport := &http.Transport{Proxy: nil}
+	t.Cleanup(fwdTransport.CloseIdleConnections)
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		outReq := r.Clone(r.Context())
+		outReq.RequestURI = ""
+		resp, err := fwdTransport.RoundTrip(outReq)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxySrv.Close()
+
+	gdMgr := gdrive.NewManager(
+		store,
+		gdrive.WithProxyURLProvider(func() string { return proxySrv.URL }),
+		gdrive.WithEndpointsForTest(
+			mockGoogle.URL+"/drive/v3",
+			mockGoogle.URL+"/oauth2/auth",
+			mockGoogle.URL+"/oauth2/v4/token",
+			"",
+			false,
+		),
+	)
+	defer gdMgr.Close()
+
+	srv := New(store, nil, nil, nil, nil, nil, nil, nil, RuntimeInfo{}, nil).WithGDrive(gdMgr)
+	handler := srv.Handler()
+
+	loginReq := httptest.NewRequest(http.MethodPost, "/admin/api/auth/login", strings.NewReader(`{"username":"admin","password":"AdminPass123!"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("Origin", "http://example.test")
+	loginReq.Host = "example.test"
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("admin login status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+	cookies := loginRec.Result().Cookies()
+
+	doAdmin := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Host = "example.test"
+		req.Header.Set("Origin", "http://example.test")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-FK115-User-Id", database.PrimaryAdminUserID)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	validTok := `{"access_token":"valid-access","refresh_token":"valid-refresh","token_type":"Bearer","expiry":"2030-01-01T00:00:00Z"}`
+
+	// 1. Create omitting useProxy -> defaults to true (1A).
+	recDef := doAdmin(http.MethodPost, "/admin/api/gdrive-accounts", map[string]any{
+		"name":      "Default Proxy Drive",
+		"authMode":  "token_json",
+		"tokenJson": validTok,
+	})
+	if recDef.Code != http.StatusCreated {
+		t.Fatalf("create default drive status=%d body=%s", recDef.Code, recDef.Body.String())
+	}
+	var acctDef database.GDriveAccount
+	if err := json.Unmarshal(recDef.Body.Bytes(), &acctDef); err != nil || !acctDef.UseProxy {
+		t.Fatalf("expected default useProxy=true, got %+v err=%v", acctDef, err)
+	}
+
+	// 2. Create with explicit useProxy=false -> persists 0 and returns false.
+	recOff := doAdmin(http.MethodPost, "/admin/api/gdrive-accounts", map[string]any{
+		"name":      "Direct Drive",
+		"authMode":  "token_json",
+		"tokenJson": validTok,
+		"useProxy":  false,
+	})
+	if recOff.Code != http.StatusCreated {
+		t.Fatalf("create direct drive status=%d body=%s", recOff.Code, recOff.Body.String())
+	}
+	var acctOff database.GDriveAccount
+	if err := json.Unmarshal(recOff.Body.Bytes(), &acctOff); err != nil || acctOff.UseProxy {
+		t.Fatalf("expected explicit useProxy=false, got %+v err=%v", acctOff, err)
+	}
+
+	// GET /admin/api/gdrive-accounts stays a top-level JSON array containing useProxy.
+	listRec := doAdmin(http.MethodGet, "/admin/api/gdrive-accounts", nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list gdrive accounts status=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+	var listed []database.GDriveAccount
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listed); err != nil || len(listed) != 2 {
+		t.Fatalf("expected top-level array len=2, got len=%d err=%v body=%s", len(listed), err, listRec.Body.String())
+	}
+
+	// 3. Edit omitting useProxy preserves false; editing useProxy=true/false toggles live behavior.
+	updKeep := doAdmin(http.MethodPut, "/admin/api/gdrive-accounts/"+acctOff.ID, map[string]any{
+		"name": "Direct Drive Renamed",
+	})
+	if updKeep.Code != http.StatusOK {
+		t.Fatalf("update keep useProxy status=%d body=%s", updKeep.Code, updKeep.Body.String())
+	}
+	var kept database.GDriveAccount
+	if err := json.Unmarshal(updKeep.Body.Bytes(), &kept); err != nil || kept.UseProxy {
+		t.Fatalf("expected omitted useProxy on PUT to keep false, got %+v err=%v", kept, err)
+	}
+
+	hits := proxyHits.Load()
+	if rec := doAdmin(http.MethodGet, "/admin/api/gdrive-accounts/"+acctOff.ID+"/folders?parentId=root", nil); rec.Code != http.StatusOK {
+		t.Fatalf("direct folders failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if proxyHits.Load() != hits {
+		t.Fatalf("direct account ListFolders hit proxy: %d -> %d", hits, proxyHits.Load())
+	}
+
+	updOn := doAdmin(http.MethodPut, "/admin/api/gdrive-accounts/"+acctOff.ID, map[string]any{
+		"name":     "Direct Drive Renamed",
+		"useProxy": true,
+	})
+	if updOn.Code != http.StatusOK {
+		t.Fatalf("update useProxy=true status=%d body=%s", updOn.Code, updOn.Body.String())
+	}
+	var toggledOn database.GDriveAccount
+	if err := json.Unmarshal(updOn.Body.Bytes(), &toggledOn); err != nil || !toggledOn.UseProxy {
+		t.Fatalf("expected useProxy=true after PUT, got %+v err=%v", toggledOn, err)
+	}
+	hits = proxyHits.Load()
+	if rec := doAdmin(http.MethodGet, "/admin/api/gdrive-accounts/"+acctOff.ID+"/folders?parentId=root", nil); rec.Code != http.StatusOK {
+		t.Fatalf("proxied folders failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if proxyHits.Load() <= hits {
+		t.Fatalf("proxied account ListFolders bypassed proxy")
+	}
+
+	updOff := doAdmin(http.MethodPut, "/admin/api/gdrive-accounts/"+acctOff.ID, map[string]any{
+		"name":     "Direct Drive Renamed",
+		"useProxy": false,
+	})
+	if updOff.Code != http.StatusOK {
+		t.Fatalf("update useProxy=false status=%d body=%s", updOff.Code, updOff.Body.String())
+	}
+
+	// 4. TestConnection endpoint respects unsaved/saved/override useProxy.
+	hits = proxyHits.Load()
+	if rec := doAdmin(http.MethodPost, "/admin/api/gdrive-accounts/test", map[string]any{
+		"tokenJson": validTok,
+		"useProxy":  false,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("test unsaved direct failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if proxyHits.Load() != hits {
+		t.Fatalf("unsaved test with useProxy=false hit proxy: %d -> %d", hits, proxyHits.Load())
+	}
+
+	hits = proxyHits.Load()
+	if rec := doAdmin(http.MethodPost, "/admin/api/gdrive-accounts/test", map[string]any{
+		"tokenJson": validTok,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("test unsaved default failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if proxyHits.Load() <= hits {
+		t.Fatalf("unsaved test omitting useProxy should default to true and hit proxy")
+	}
+
+	// Saved proxied account overridden to useProxy=false in modal -> 0 proxy hits.
+	hits = proxyHits.Load()
+	if rec := doAdmin(http.MethodPost, "/admin/api/gdrive-accounts/test", map[string]any{
+		"id":       acctDef.ID,
+		"useProxy": false,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("test saved override false failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if proxyHits.Load() != hits {
+		t.Fatalf("saved test with useProxy=false override hit proxy: %d -> %d", hits, proxyHits.Load())
+	}
+
+	// Saved direct account tested without override -> 0 proxy hits; with override true -> hits proxy.
+	hits = proxyHits.Load()
+	if rec := doAdmin(http.MethodPost, "/admin/api/gdrive-accounts/test", map[string]any{
+		"id": acctOff.ID,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("test saved direct failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if proxyHits.Load() != hits {
+		t.Fatalf("saved direct account test hit proxy: %d -> %d", hits, proxyHits.Load())
+	}
+	hits = proxyHits.Load()
+	if rec := doAdmin(http.MethodPost, "/admin/api/gdrive-accounts/test", map[string]any{
+		"id":        acctOff.ID,
+		"tokenJson": validTok,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("test saved direct with pasted tokenJson failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if proxyHits.Load() != hits {
+		t.Fatalf("saved direct test with pasted tokenJson & omitted useProxy must inherit false: %d -> %d", hits, proxyHits.Load())
+	}
+	hits = proxyHits.Load()
+	if rec := doAdmin(http.MethodPost, "/admin/api/gdrive-accounts/test", map[string]any{
+		"id":       acctOff.ID,
+		"useProxy": true,
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("test saved direct override true failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if proxyHits.Load() <= hits {
+		t.Fatalf("saved direct test with useProxy=true override bypassed proxy")
+	}
+
+	// 5. OAuth start/callback carries useProxy into ExchangeAuthCode, ProbeUserEmail, and DB persistence.
+	startDirect := doAdmin(http.MethodPost, "/admin/api/gdrive-accounts/oauth/start", map[string]any{
+		"name":         "OAuth Direct Drive",
+		"clientId":     "oauth-cid-1",
+		"clientSecret": "oauth-sec-1",
+		"useProxy":     false,
+	})
+	if startDirect.Code != http.StatusOK {
+		t.Fatalf("oauth start direct failed: %d %s", startDirect.Code, startDirect.Body.String())
+	}
+	var startDirectResp struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(startDirect.Body.Bytes(), &startDirectResp); err != nil || startDirectResp.State == "" {
+		t.Fatalf("decode oauth start direct: %v", err)
+	}
+	hits = proxyHits.Load()
+	cbDirect := doAdmin(http.MethodGet, "/admin/api/gdrive-accounts/oauth/callback?state="+url.QueryEscape(startDirectResp.State)+"&code=auth-code-1", nil)
+	if cbDirect.Code != http.StatusOK {
+		t.Fatalf("oauth callback direct failed: %d %s", cbDirect.Code, cbDirect.Body.String())
+	}
+	if proxyHits.Load() != hits {
+		t.Fatalf("oauth callback with useProxy=false hit proxy: %d -> %d", hits, proxyHits.Load())
+	}
+	allAccts, err := store.GDriveAccounts(ctx)
+	if err != nil {
+		t.Fatalf("GDriveAccounts: %v", err)
+	}
+	var oauthDirectAcct database.GDriveAccount
+	for _, a := range allAccts {
+		if a.Name == "OAuth Direct Drive" {
+			oauthDirectAcct = a
+			break
+		}
+	}
+	if oauthDirectAcct.ID == "" || oauthDirectAcct.UseProxy {
+		t.Fatalf("expected persisted OAuth Direct Drive with useProxy=false, got %+v", oauthDirectAcct)
+	}
+
+	// Re-auth existing useProxy=false account omitting useProxy -> inherits false (0 proxy hits).
+	startInherit := doAdmin(http.MethodPost, "/admin/api/gdrive-accounts/oauth/start", map[string]any{
+		"accountId": oauthDirectAcct.ID,
+	})
+	if startInherit.Code != http.StatusOK {
+		t.Fatalf("oauth start inherit failed: %d %s", startInherit.Code, startInherit.Body.String())
+	}
+	var startInheritResp struct {
+		State string `json:"state"`
+	}
+	_ = json.Unmarshal(startInherit.Body.Bytes(), &startInheritResp)
+	hits = proxyHits.Load()
+	cbInherit := doAdmin(http.MethodGet, "/admin/api/gdrive-accounts/oauth/callback?state="+url.QueryEscape(startInheritResp.State)+"&code=auth-code-2", nil)
+	if cbInherit.Code != http.StatusOK {
+		t.Fatalf("oauth callback inherit failed: %d %s", cbInherit.Code, cbInherit.Body.String())
+	}
+	if proxyHits.Load() != hits {
+		t.Fatalf("oauth re-auth inheriting useProxy=false hit proxy: %d -> %d", hits, proxyHits.Load())
+	}
+	afterInherit, err := store.GDriveAccount(ctx, oauthDirectAcct.ID)
+	if err != nil || afterInherit.UseProxy {
+		t.Fatalf("expected re-auth to preserve useProxy=false, got %+v err=%v", afterInherit, err)
+	}
+
+	// Re-auth existing account overriding useProxy=true -> hits proxy (/token + /about) and persists true.
+	startOverrideOn := doAdmin(http.MethodPost, "/admin/api/gdrive-accounts/oauth/start", map[string]any{
+		"accountId": oauthDirectAcct.ID,
+		"useProxy":  true,
+	})
+	if startOverrideOn.Code != http.StatusOK {
+		t.Fatalf("oauth start override true failed: %d %s", startOverrideOn.Code, startOverrideOn.Body.String())
+	}
+	var startOverrideOnResp struct {
+		State string `json:"state"`
+	}
+	_ = json.Unmarshal(startOverrideOn.Body.Bytes(), &startOverrideOnResp)
+	hits = proxyHits.Load()
+	cbOverrideOn := doAdmin(http.MethodGet, "/admin/api/gdrive-accounts/oauth/callback?state="+url.QueryEscape(startOverrideOnResp.State)+"&code=auth-code-3", nil)
+	if cbOverrideOn.Code != http.StatusOK {
+		t.Fatalf("oauth callback override true failed: %d %s", cbOverrideOn.Code, cbOverrideOn.Body.String())
+	}
+	if got := proxyHits.Load() - hits; got < 2 {
+		t.Fatalf("expected >= 2 proxy hits (/token + /about) on oauth useProxy=true, got %d", got)
+	}
+	afterOn, err := store.GDriveAccount(ctx, oauthDirectAcct.ID)
+	if err != nil || !afterOn.UseProxy {
+		t.Fatalf("expected re-auth override to persist useProxy=true, got %+v err=%v", afterOn, err)
 	}
 }

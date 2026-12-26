@@ -118,6 +118,7 @@ func (m *Manager) BuildAuthURL(clientID, clientSecret, redirectURL, state string
 func (m *Manager) ExchangeAuthCode(
 	ctx context.Context,
 	clientID, clientSecret, redirectURL, code string,
+	useProxy bool,
 ) (*oauth2.Token, string, error) {
 	clientID = strings.TrimSpace(clientID)
 	code = strings.TrimSpace(code)
@@ -134,7 +135,7 @@ func (m *Manager) ExchangeAuthCode(
 			TokenURL: m.tokenURL,
 		},
 	}
-	oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, m.apiHTTPClient())
+	oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, m.apiHTTPClient(useProxy))
 	tok, err := cfg.Exchange(oauthCtx, code)
 	if err != nil {
 		return nil, "", fmt.Errorf("gdrive: oauth code exchange failed: %w", err)
@@ -147,7 +148,7 @@ func (m *Manager) ExchangeAuthCode(
 }
 
 // ProbeUserEmail fetches the authenticated Google Drive account email via metadata-only /about.
-func (m *Manager) ProbeUserEmail(ctx context.Context, accessToken string) (string, error) {
+func (m *Manager) ProbeUserEmail(ctx context.Context, accessToken string, useProxy bool) (string, error) {
 	accessToken = strings.TrimSpace(accessToken)
 	if accessToken == "" {
 		return "", errors.New("gdrive: empty access token")
@@ -158,7 +159,7 @@ func (m *Manager) ProbeUserEmail(ctx context.Context, accessToken string) (strin
 		return "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
-	resp, err := m.apiHTTPClient().Do(req)
+	resp, err := m.apiHTTPClient(useProxy).Do(req)
 	if err != nil {
 		return "", err
 	}

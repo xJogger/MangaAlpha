@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS gdrive_accounts (
   token_json TEXT NOT NULL DEFAULT '',
   team_drive_id TEXT NOT NULL DEFAULT '',
   rate_per_second REAL NOT NULL DEFAULT 8,
+  use_proxy INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );

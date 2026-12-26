@@ -62,7 +62,7 @@ func extractTokenExpiry(tokenJSON string) string {
 
 func (s *Store) GDriveAccounts(ctx context.Context) ([]GDriveAccount, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id,name,auth_mode,email,client_id,client_secret,token_json,team_drive_id,rate_per_second,created_at,updated_at
+SELECT id,name,auth_mode,email,client_id,client_secret,token_json,team_drive_id,rate_per_second,use_proxy,created_at,updated_at
 FROM gdrive_accounts ORDER BY name COLLATE NOCASE,id`)
 	if err != nil {
 		return nil, err
@@ -74,11 +74,12 @@ FROM gdrive_accounts ORDER BY name COLLATE NOCASE,id`)
 			item         GDriveAccount
 			clientSecret string
 			tokenJSON    string
+			useProxyInt  int
 		)
 		if err := rows.Scan(
 			&item.ID, &item.Name, &item.AuthMode, &item.Email, &item.ClientID,
 			&clientSecret, &tokenJSON, &item.TeamDriveID, &item.RatePerSecond,
-			&item.CreatedAt, &item.UpdatedAt,
+			&useProxyInt, &item.CreatedAt, &item.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -86,6 +87,7 @@ FROM gdrive_accounts ORDER BY name COLLATE NOCASE,id`)
 		item.HasClientSecret = strings.TrimSpace(clientSecret) != ""
 		item.HasToken = strings.TrimSpace(tokenJSON) != ""
 		item.TokenExpiry = extractTokenExpiry(tokenJSON)
+		item.UseProxy = useProxyInt != 0
 		if item.RatePerSecond <= 0 {
 			item.RatePerSecond = 8
 		}
@@ -103,13 +105,16 @@ func (s *Store) GDriveAccount(ctx context.Context, id string) (GDriveAccount, er
 }
 
 func (s *Store) GDriveAccountSecret(ctx context.Context, id string) (GDriveAccountSecret, error) {
-	var item GDriveAccountSecret
+	var (
+		item        GDriveAccountSecret
+		useProxyInt int
+	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT id,name,auth_mode,email,client_id,client_secret,token_json,team_drive_id,rate_per_second,created_at,updated_at
+SELECT id,name,auth_mode,email,client_id,client_secret,token_json,team_drive_id,rate_per_second,use_proxy,created_at,updated_at
 FROM gdrive_accounts WHERE id=?`, strings.TrimSpace(id)).Scan(
 		&item.ID, &item.Name, &item.AuthMode, &item.Email, &item.ClientID,
 		&item.ClientSecret, &item.TokenJSON, &item.TeamDriveID, &item.RatePerSecond,
-		&item.CreatedAt, &item.UpdatedAt,
+		&useProxyInt, &item.CreatedAt, &item.UpdatedAt,
 	)
 	if err != nil {
 		return GDriveAccountSecret{}, err
@@ -118,6 +123,7 @@ FROM gdrive_accounts WHERE id=?`, strings.TrimSpace(id)).Scan(
 	item.HasClientSecret = strings.TrimSpace(item.ClientSecret) != ""
 	item.HasToken = strings.TrimSpace(item.TokenJSON) != ""
 	item.TokenExpiry = extractTokenExpiry(item.TokenJSON)
+	item.UseProxy = useProxyInt != 0
 	if item.RatePerSecond <= 0 {
 		item.RatePerSecond = 8
 	}
@@ -159,12 +165,16 @@ func (s *Store) UpsertGDriveAccount(
 	if rate <= 0 {
 		rate = 8
 	}
+	useProxyInt := 0
+	if item.UseProxy {
+		useProxyInt = 1
+	}
 	now := nowText()
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
 INSERT INTO gdrive_accounts(
- id,name,auth_mode,email,client_id,client_secret,token_json,team_drive_id,rate_per_second,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+ id,name,auth_mode,email,client_id,client_secret,token_json,team_drive_id,rate_per_second,use_proxy,created_at,updated_at
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
  name=excluded.name,
  auth_mode=excluded.auth_mode,
@@ -174,6 +184,7 @@ ON CONFLICT(id) DO UPDATE SET
  token_json=excluded.token_json,
  team_drive_id=excluded.team_drive_id,
  rate_per_second=excluded.rate_per_second,
+ use_proxy=excluded.use_proxy,
  updated_at=excluded.updated_at`,
 			id,
 			strings.TrimSpace(item.Name),
@@ -184,6 +195,7 @@ ON CONFLICT(id) DO UPDATE SET
 			tokenJSON,
 			strings.TrimSpace(item.TeamDriveID),
 			rate,
+			useProxyInt,
 			now,
 			now,
 		)

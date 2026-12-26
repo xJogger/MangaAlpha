@@ -108,10 +108,12 @@ type Manager struct {
 
 	tokens *TokenStore
 
-	clientMu       sync.Mutex
-	clientProxySig string
-	apiClient      *http.Client
-	downloadClient *http.Client
+	clientMu              sync.Mutex
+	directAPIClient       *http.Client
+	directDownloadClient  *http.Client
+	proxiedProxySig       string
+	proxiedAPIClient      *http.Client
+	proxiedDownloadClient *http.Client
 
 	limiterMu sync.Mutex
 	limiters  map[string]*accountLimiterEntry
@@ -174,11 +176,15 @@ func (m *Manager) Close() {
 	}
 	m.clientMu.Lock()
 	defer m.clientMu.Unlock()
-	if m.apiClient != nil {
-		m.apiClient.CloseIdleConnections()
-	}
-	if m.downloadClient != nil {
-		m.downloadClient.CloseIdleConnections()
+	for _, c := range []*http.Client{
+		m.directAPIClient,
+		m.directDownloadClient,
+		m.proxiedAPIClient,
+		m.proxiedDownloadClient,
+	} {
+		if c != nil {
+			c.CloseIdleConnections()
+		}
 	}
 }
 
@@ -189,11 +195,30 @@ func (m *Manager) currentProxyURL() string {
 	return strings.TrimSpace(m.proxyURLProvider())
 }
 
-func (m *Manager) ensureClientsLocked() {
-	proxy := m.currentProxyURL()
-	if m.apiClient != nil && m.downloadClient != nil && m.clientProxySig == proxy {
-		return
+// effectiveProxy resolves the outbound proxy for rclone ListR and cache-key derivation.
+// When useProxy is false it always returns "" (100% direct, never using rcloneTestProxy
+// or the global scraping proxy).
+func (m *Manager) effectiveProxy(useProxy bool) string {
+	if !useProxy {
+		return ""
 	}
+	if m.rcloneTestProxy != "" {
+		return m.rcloneTestProxy
+	}
+	return m.currentProxyURL()
+}
+
+// effectiveHTTPProxy resolves the outbound proxy for netguard HTTP clients (OAuth, Drive v3
+// metadata, and fileId Range reads). rcloneTestProxy is a CONNECT-only tunnel for rclone's
+// hardcoded https://www.googleapis.com endpoint and is not used for direct apiBaseURL calls.
+func (m *Manager) effectiveHTTPProxy(useProxy bool) string {
+	if !useProxy {
+		return ""
+	}
+	return m.currentProxyURL()
+}
+
+func (m *Manager) newClientPair(proxy string) (*http.Client, *http.Client) {
 	var opts []netguard.ClientOption
 	if m.allowLoopback {
 		opts = append(opts, netguard.WithAllowLoopbackForTest(true))
@@ -203,29 +228,56 @@ func (m *Manager) ensureClientsLocked() {
 	if err != nil {
 		dlClient = apiClient
 	}
-	if m.apiClient != nil {
-		m.apiClient.CloseIdleConnections()
-	}
-	if m.downloadClient != nil {
-		m.downloadClient.CloseIdleConnections()
-	}
-	m.apiClient = apiClient
-	m.downloadClient = dlClient
-	m.clientProxySig = proxy
+	return apiClient, dlClient
 }
 
-func (m *Manager) apiHTTPClient() *http.Client {
-	m.clientMu.Lock()
-	defer m.clientMu.Unlock()
-	m.ensureClientsLocked()
-	return m.apiClient
+func (m *Manager) ensureClientsLocked(useProxy bool) (*http.Client, *http.Client) {
+	proxy := m.effectiveHTTPProxy(useProxy)
+	if proxy == "" {
+		if useProxy && (m.proxiedAPIClient != nil || m.proxiedDownloadClient != nil) {
+			if m.proxiedAPIClient != nil {
+				m.proxiedAPIClient.CloseIdleConnections()
+			}
+			if m.proxiedDownloadClient != nil {
+				m.proxiedDownloadClient.CloseIdleConnections()
+			}
+			m.proxiedAPIClient = nil
+			m.proxiedDownloadClient = nil
+			m.proxiedProxySig = ""
+		}
+		if m.directAPIClient == nil || m.directDownloadClient == nil {
+			m.directAPIClient, m.directDownloadClient = m.newClientPair("")
+		}
+		return m.directAPIClient, m.directDownloadClient
+	}
+	if m.proxiedAPIClient != nil && m.proxiedDownloadClient != nil && m.proxiedProxySig == proxy {
+		return m.proxiedAPIClient, m.proxiedDownloadClient
+	}
+	apiClient, dlClient := m.newClientPair(proxy)
+	if m.proxiedAPIClient != nil {
+		m.proxiedAPIClient.CloseIdleConnections()
+	}
+	if m.proxiedDownloadClient != nil {
+		m.proxiedDownloadClient.CloseIdleConnections()
+	}
+	m.proxiedAPIClient = apiClient
+	m.proxiedDownloadClient = dlClient
+	m.proxiedProxySig = proxy
+	return m.proxiedAPIClient, m.proxiedDownloadClient
 }
 
-func (m *Manager) downloadHTTPClient() *http.Client {
+func (m *Manager) apiHTTPClient(useProxy bool) *http.Client {
 	m.clientMu.Lock()
 	defer m.clientMu.Unlock()
-	m.ensureClientsLocked()
-	return m.downloadClient
+	apiClient, _ := m.ensureClientsLocked(useProxy)
+	return apiClient
+}
+
+func (m *Manager) downloadHTTPClient(useProxy bool) *http.Client {
+	m.clientMu.Lock()
+	defer m.clientMu.Unlock()
+	_, dlClient := m.ensureClientsLocked(useProxy)
+	return dlClient
 }
 
 // LimiterFor returns the shared per-account DualChannelLimiter.
@@ -242,13 +294,13 @@ func (m *Manager) LimiterFor(accountID string, rps float64) *DualChannelLimiter 
 	return lim
 }
 
-func (m *Manager) rcloneContext(ctx context.Context) context.Context {
+func (m *Manager) rcloneContext(ctx context.Context, useProxy bool) context.Context {
 	fsCtx, ci := fs.AddConfig(ctx)
-	if m.rcloneTestProxy != "" {
-		ci.HTTPProxy = m.rcloneTestProxy
-		ci.InsecureSkipVerify = m.rcloneInsecureTLS
-	} else if proxy := m.currentProxyURL(); proxy != "" {
+	if proxy := m.effectiveProxy(useProxy); proxy != "" {
 		ci.HTTPProxy = proxy
+		if m.rcloneInsecureTLS {
+			ci.InsecureSkipVerify = true
+		}
 	}
 	// rclone/backend/drive.(*Fs).list writes f.lastQuery without synchronization across
 	// listRRunner workers; keep Checkers=1 so ListR stays race-free and smoothly rate-limited.
@@ -264,7 +316,13 @@ func (m *Manager) lazyDriveFs(ctx context.Context, account database.GDriveAccoun
 		rootFolderID = ""
 	}
 	cacheKey := strings.Join([]string{account.ID, rootFolderID, cleanRoot}, "|")
-	sig := strings.Join([]string{account.UpdatedAt, account.ClientID, account.TeamDriveID, m.currentProxyURL(), m.rcloneTestProxy}, "|")
+	sig := strings.Join([]string{
+		account.UpdatedAt,
+		account.ClientID,
+		account.TeamDriveID,
+		strconv.FormatBool(account.UseProxy),
+		m.effectiveProxy(account.UseProxy),
+	}, "|")
 
 	m.fsMu.Lock()
 	if cached, ok := m.fsCache[cacheKey]; ok && cached.sig == sig {
@@ -287,7 +345,7 @@ func (m *Manager) lazyDriveFs(ctx context.Context, account database.GDriveAccoun
 		mapper.AddGetter(cfgMap, configmap.PriorityNormal)
 		mapper.AddGetter(defaults, configmap.PriorityDefault)
 		mapper.AddSetter(cfgMap)
-		fsCtx := m.rcloneContext(ctx)
+		fsCtx := m.rcloneContext(ctx, account.UseProxy)
 		f, err := regInfo.NewFs(fsCtx, "gdrive_"+account.ID, cleanRoot, mapper)
 		if err != nil {
 			return nil, fmt.Errorf("gdrive: initialize drive fs: %w", err)
@@ -367,7 +425,7 @@ func (m *Manager) ListRecursive(
 		return errors.New("gdrive: drive backend ListR not supported")
 	}
 	limiter := m.LimiterFor(account.ID, account.RatePerSecond)
-	fsCtx := m.rcloneContext(ctx)
+	fsCtx := m.rcloneContext(ctx, account.UseProxy)
 
 	fsEntry.listMu.Lock()
 	defer fsEntry.listMu.Unlock()
@@ -425,7 +483,8 @@ func (m *Manager) ListRecursive(
 }
 
 func isSamePersistedCredentials(account, stored database.GDriveAccountSecret) bool {
-	if strings.TrimSpace(account.ClientID) != strings.TrimSpace(stored.ClientID) ||
+	if account.UseProxy != stored.UseProxy ||
+		strings.TrimSpace(account.ClientID) != strings.TrimSpace(stored.ClientID) ||
 		strings.TrimSpace(account.ClientSecret) != strings.TrimSpace(stored.ClientSecret) {
 		return false
 	}
@@ -483,7 +542,7 @@ func (m *Manager) TestConnection(ctx context.Context, account database.GDriveAcc
 						TokenURL: m.tokenURL,
 					},
 				}
-				oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, m.apiHTTPClient())
+				oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, m.apiHTTPClient(account.UseProxy))
 				refreshed, rerr := cfg.TokenSource(oauthCtx, &oauth2.Token{
 					RefreshToken: tok.RefreshToken,
 					TokenType:    tok.TokenType,
@@ -496,7 +555,7 @@ func (m *Manager) TestConnection(ctx context.Context, account database.GDriveAcc
 			}
 		}
 	}
-	email, err := m.ProbeUserEmail(ctx, accessToken)
+	email, err := m.ProbeUserEmail(ctx, accessToken, account.UseProxy)
 	if err != nil {
 		return "", err
 	}
@@ -550,7 +609,7 @@ func (m *Manager) ListFolders(ctx context.Context, accountID, parentFolderID str
 			values.Set("pageToken", pageToken)
 		}
 		endpoint := strings.TrimRight(m.apiBaseURL, "/") + "/files?" + values.Encode()
-		body, status, err := m.doAuthorizedGet(ctx, account.ID, endpoint, "", "", false)
+		body, status, err := m.doAuthorizedGet(ctx, account.ID, endpoint, "", "", false, account.UseProxy)
 		if err != nil {
 			return parent, nil, err
 		}
@@ -616,7 +675,7 @@ func (m *Manager) StatFileSize(ctx context.Context, accountID, fileID, resourceK
 	endpoint := fmt.Sprintf("%s/files/%s?fields=id,size,resourceKey&supportsAllDrives=true",
 		strings.TrimRight(m.apiBaseURL, "/"), url.PathEscape(fileID))
 	rkHeader := formatResourceKeyHeader(fileID, resourceKey)
-	body, status, err := m.doAuthorizedGet(ctx, account.ID, endpoint, "", rkHeader, false)
+	body, status, err := m.doAuthorizedGet(ctx, account.ID, endpoint, "", rkHeader, false, account.UseProxy)
 	if err != nil {
 		return 0, "", err
 	}
@@ -676,7 +735,7 @@ func (m *Manager) OpenRawRangeByFileID(
 		strings.TrimRight(m.apiBaseURL, "/"), url.PathEscape(fileID))
 	rangeHeader := fmt.Sprintf("bytes=%d-%d", start, end)
 	rkHeader := formatResourceKeyHeader(fileID, resourceKey)
-	data, status, err := m.doAuthorizedGet(ctx, account.ID, endpoint, rangeHeader, rkHeader, true)
+	data, status, err := m.doAuthorizedGet(ctx, account.ID, endpoint, rangeHeader, rkHeader, true, account.UseProxy)
 	if err != nil {
 		return nil, err
 	}
@@ -700,13 +759,13 @@ func (m *Manager) OpenRawRangeByFileID(
 func (m *Manager) doAuthorizedGet(
 	ctx context.Context,
 	accountID, endpoint, rangeHeader, resourceKeyHeader string,
-	isDownload bool,
+	isDownload, useProxy bool,
 ) ([]byte, int, error) {
 	tok, err := m.tokens.ValidToken(ctx, accountID)
 	if err != nil {
 		return nil, 0, err
 	}
-	data, status, err := m.executeGet(ctx, endpoint, tok.AccessToken, rangeHeader, resourceKeyHeader, isDownload)
+	data, status, err := m.executeGet(ctx, endpoint, tok.AccessToken, rangeHeader, resourceKeyHeader, isDownload, useProxy)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -715,7 +774,7 @@ func (m *Manager) doAuthorizedGet(
 		if rerr != nil {
 			return nil, status, rerr
 		}
-		return m.executeGet(ctx, endpoint, refreshed.AccessToken, rangeHeader, resourceKeyHeader, isDownload)
+		return m.executeGet(ctx, endpoint, refreshed.AccessToken, rangeHeader, resourceKeyHeader, isDownload, useProxy)
 	}
 	return data, status, nil
 }
@@ -723,7 +782,7 @@ func (m *Manager) doAuthorizedGet(
 func (m *Manager) executeGet(
 	ctx context.Context,
 	endpoint, accessToken, rangeHeader, resourceKeyHeader string,
-	isDownload bool,
+	isDownload, useProxy bool,
 ) ([]byte, int, error) {
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -738,9 +797,9 @@ func (m *Manager) executeGet(
 	if resourceKeyHeader != "" {
 		req.Header.Set("X-Goog-Drive-Resource-Keys", resourceKeyHeader)
 	}
-	client := m.apiHTTPClient()
+	client := m.apiHTTPClient(useProxy)
 	if isDownload {
-		client = m.downloadHTTPClient()
+		client = m.downloadHTTPClient(useProxy)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
