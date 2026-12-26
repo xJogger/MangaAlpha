@@ -221,11 +221,12 @@
     const renderUnionPicker = (containerEl, candidates, selectedIDs, onChange) => {
       if (!containerEl) return;
       const byID = new Map(candidates.map((c) => [c.id, c]));
+      const cleanSelected = selectedIDs.filter((id) => byID.has(id));
       const ordered = [
-        ...selectedIDs.filter((id) => byID.has(id)).map((id) => ({ lib: byID.get(id), checked: true })),
-        ...candidates.filter((c) => !selectedIDs.includes(c.id)).map((c) => ({ lib: c, checked: false })),
+        ...cleanSelected.map((id) => ({ lib: byID.get(id), checked: true })),
+        ...candidates.filter((c) => !cleanSelected.includes(c.id)).map((c) => ({ lib: c, checked: false })),
       ];
-      const activeIdx = (id) => selectedIDs.indexOf(id);
+      const activeIdx = (id) => cleanSelected.indexOf(id);
       containerEl.innerHTML = ordered.map(({ lib, checked }) => {
         const idx = activeIdx(lib.id);
         return `
@@ -239,14 +240,14 @@
             ${checked ? `
               <div style="display:flex;gap:4px">
                 <button type="button" class="btn btn-sm" data-upick-move="${esc(lib.id)}" data-dir="-1" ${idx === 0 ? 'disabled' : ''}>↑</button>
-                <button type="button" class="btn btn-sm" data-upick-move="${esc(lib.id)}" data-dir="1" ${idx === selectedIDs.length - 1 ? 'disabled' : ''}>↓</button>
+                <button type="button" class="btn btn-sm" data-upick-move="${esc(lib.id)}" data-dir="1" ${idx === cleanSelected.length - 1 ? 'disabled' : ''}>↓</button>
               </div>` : ''}
           </div>`;
       }).join('');
       containerEl.querySelectorAll('input[data-upick-id]').forEach((cb) => {
         cb.onchange = () => {
           const id = cb.getAttribute('data-upick-id');
-          let next = selectedIDs.slice();
+          let next = cleanSelected.slice();
           if (cb.checked) {
             if (!next.includes(id)) next.push(id);
           } else {
@@ -259,10 +260,10 @@
         btn.onclick = () => {
           const id = btn.getAttribute('data-upick-move');
           const dir = Number(btn.getAttribute('data-dir'));
-          const idx = selectedIDs.indexOf(id);
+          const idx = cleanSelected.indexOf(id);
           const swap = idx + dir;
-          if (idx < 0 || swap < 0 || swap >= selectedIDs.length) return;
-          const next = selectedIDs.slice();
+          if (idx < 0 || swap < 0 || swap >= cleanSelected.length) return;
+          const next = cleanSelected.slice();
           [next[idx], next[swap]] = [next[swap], next[idx]];
           onChange(next);
         };
@@ -581,7 +582,8 @@
       const libID = lib.id;
       const origCoverPolicy = normalizeCoverPolicy(lib.coverPolicy);
       const candidates = allLibs.filter((x) => x.providerType !== 'union' && !isRMProvider(x.providerType) && (!x.unionParentId || x.unionParentId === libID));
-      let selected = (lib.unionLayers || []).map((ly) => ly.memberLibraryId);
+      const candidateIDs = new Set(candidates.map((c) => c.id));
+      let selected = (lib.unionLayers || []).map((ly) => ly.memberLibraryId).filter((id) => candidateIDs.has(id));
       const originalRule = oneshotRule(lib);
       const mixedRules = !unionRulesCompatible(selected);
       const savedPref = sweepPrefsMap[libID] || {};

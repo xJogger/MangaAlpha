@@ -7,6 +7,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+// INVARIANT(§3.7, §6.3, §6.6)
+
 import { komgaFetch, komgaResponse, type KomgaAPIError } from './ReaderPageUrlPolicy.ts';
 
 export const THEME_MODE_STORAGE_KEY = 'fk115_theme_mode';

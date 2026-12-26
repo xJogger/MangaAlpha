@@ -7,6 +7,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+// INVARIANT(§3.2, §5.14)
+
 export interface KomgaAPIError extends Error {
     code?: string;
     status?: number;

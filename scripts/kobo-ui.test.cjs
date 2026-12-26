@@ -267,3 +267,41 @@ test('R3-6: confirmRemoteTrafficForKoboIfNeeded skips local/SMB, prompts for all
   assert.equal(confirmCalls.length, afterAckPrompts, 'acked user must not be prompted again');
   assert.equal(apiCalls.some((c) => c.url === '/api/v1/collections/col-1' && c.method === 'PATCH'), true);
 });
+
+test('R3-6: non-admin union library with pruned unionLayers=[] prompts via requiresRemoteTrafficPrompt flag', async () => {
+  const koboSlice = extractAppJSSlice('  function koboListControls(', '  function isAndroidClient(', app);
+  const confirmCalls = [];
+  const subAccountLibs = [
+    { id: 'lib-u-remote-empty', name: '子账号混合联合库', providerType: 'union', unionLayers: [], requiresRemoteTrafficPrompt: true },
+    { id: 'lib-u-remote-omitted', name: '子账号裁剪联合库', providerType: 'union', requiresRemoteTrafficPrompt: true },
+    { id: 'lib-u-local-empty', name: '子账号纯本地联合库', providerType: 'union', unionLayers: [], requiresRemoteTrafficPrompt: false },
+  ];
+
+  const ctx = vm.createContext({
+    Array, Set, Map, Object, String, Boolean, Promise, encodeURIComponent,
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    state: { libraries: subAccountLibs, routeSeq: 1 },
+    esc: (v) => String(v == null ? '' : v),
+    toast: () => {},
+    confirmModal: async (msg, opts) => {
+      confirmCalls.push({ msg, opts });
+      return true;
+    },
+  });
+
+  vm.runInContext(koboSlice, ctx);
+
+  // Non-admin sees unionLayers: [] + requiresRemoteTrafficPrompt: false -> must NOT prompt.
+  assert.equal(await ctx.confirmRemoteTrafficForKoboIfNeeded({ libraryIds: ['lib-u-local-empty'] }), true);
+  assert.equal(confirmCalls.length, 0, 'pure-local pruned union must not prompt');
+
+  // Non-admin sees unionLayers: [] + requiresRemoteTrafficPrompt: true -> MUST prompt.
+  assert.equal(await ctx.confirmRemoteTrafficForKoboIfNeeded({ libraryIds: ['lib-u-remote-empty'] }), true);
+  assert.equal(confirmCalls.length, 1, 'mixed remote union with pruned unionLayers=[] must prompt via requiresRemoteTrafficPrompt');
+  assert.match(confirmCalls[0].msg, /子账号混合联合库/);
+
+  // Non-admin sees omitted unionLayers + requiresRemoteTrafficPrompt: true -> MUST prompt.
+  assert.equal(await ctx.confirmRemoteTrafficForKoboIfNeeded({ libraryIds: ['lib-u-remote-omitted'] }), true);
+  assert.equal(confirmCalls.length, 2, 'mixed remote union with omitted unionLayers must prompt via requiresRemoteTrafficPrompt');
+  assert.match(confirmCalls[1].msg, /子账号裁剪联合库/);
+});

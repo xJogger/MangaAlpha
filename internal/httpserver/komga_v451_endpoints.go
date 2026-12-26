@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
 const maxDeleteClientSettingsBodyBytes = 64 << 10
@@ -37,13 +38,47 @@ func querySorts(r *http.Request) (string, []string) {
 	return out[0], out
 }
 
+func libraryRequiresRemoteTrafficPrompt(library database.Library, unionLayers []database.UnionLayerProviderSummary) bool {
+	caps := library.Caps()
+	if !caps.IsUnion {
+		return caps.RequiresRemoteTrafficPromptForKobo
+	}
+	if unionLayers != nil {
+		for _, layer := range unionLayers {
+			if providercap.Spec(layer.ProviderType).RequiresRemoteTrafficPromptForKobo {
+				return true
+			}
+		}
+		return false
+	}
+	for _, layer := range library.UnionLayers {
+		if providercap.Spec(layer.ProviderType).RequiresRemoteTrafficPromptForKobo {
+			return true
+		}
+	}
+	return false
+}
+
 func komgaLibraryDTO(library database.Library, libMaps ...map[string]string) map[string]any {
+	var libMap map[string]string
+	if len(libMaps) > 0 {
+		libMap = libMaps[0]
+	}
+	return komgaLibraryDTOWithLayers(library, libMap, nil)
+}
+
+func komgaLibraryDTOWithLayers(
+	library database.Library,
+	libMap map[string]string,
+	unionLayers []database.UnionLayerProviderSummary,
+) map[string]any {
 	entry := map[string]any{
 		"id":                                library.PublicID(),
 		"name":                              library.Name,
 		"root":                              "",
 		"unavailable":                       false,
 		"providerType":                      library.ProviderType,
+		"requiresRemoteTrafficPrompt":       libraryRequiresRemoteTrafficPrompt(library, unionLayers),
 		"webdavAccountName":                 library.WebDAVAccountName,
 		"gdriveAccountName":                 library.GDriveAccountName,
 		"importComicInfoBook":               false,
@@ -82,10 +117,6 @@ func komgaLibraryDTO(library database.Library, libMaps ...map[string]string) map
 		}(),
 	}
 	if len(library.UnionLayers) > 0 {
-		var libMap map[string]string
-		if len(libMaps) > 0 {
-			libMap = libMaps[0]
-		}
 		entry["unionLayers"] = publicUnionLayers(library.UnionLayers, libMap)
 	}
 	return entry
@@ -124,11 +155,21 @@ func (s *Server) komgaLibraryByID(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
 		return
 	}
+	var unionLayers []database.UnionLayerProviderSummary
+	if library.IsUnion() {
+		if scope, hasScope := database.UserScopeFromContext(r.Context()); hasScope && !scope.IsAdmin {
+			unionLayers, err = s.store.UnionLibraryLayerProviders(r.Context(), library.ID)
+			if err != nil {
+				s.writeDBError(w, r, err)
+				return
+			}
+		}
+	}
 	var libMap map[string]string
 	if len(library.UnionLayers) > 0 {
 		libMap = s.libraryPublicIDMap(r.Context())
 	}
-	writeJSON(w, http.StatusOK, komgaLibraryDTO(library, libMap))
+	writeJSON(w, http.StatusOK, komgaLibraryDTOWithLayers(library, libMap, unionLayers))
 }
 
 func (s *Server) komgaBooksLatest(w http.ResponseWriter, r *http.Request) {

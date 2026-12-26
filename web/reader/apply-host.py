@@ -25,6 +25,7 @@ OVERRIDE_FILES: dict[str, str] = {
     "ReaderProgressBarDirectionWrapper.tsx": "src/features/reader/overlay/progress-bar/components/ReaderProgressBarDirectionWrapper.tsx",
 }
 
+PATCH_HOOK_MODULES: tuple[str, ...] = ("MangaConstantsPatch.ts", "ReaderAutoCropPatch.ts", "ReaderPageHostHook.ts", "ReaderRoutingAndThemePatch.ts", "ReaderSettingsHostPatch.tsx", "ReaderViewerHostPatch.tsx", "SpinnerImageHostHook.ts")
 HOST_MODULES: tuple[str, ...] = (
     "ReaderDiagRegistry.ts", "reader-diag.d.ts", "ReaderProgressAndStorageSync.ts",
     "ReaderPageUrlPolicy.ts", "KomgaGraphqlShim.ts", "KomgaHostBridge.ts",
@@ -349,7 +350,7 @@ PATCHES: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
 def copy_host_assets(reader_dir: Path, host_src_dir: Path, root: Path, dry_run: bool) -> None:
     patches_dir, ui_dir = host_src_dir / "patches", reader_dir.parent.parent / "internal/httpserver/static/ui"
     required = [
-        *(host_src_dir / n for n in HOST_MODULES), *(patches_dir / n for n in OVERRIDE_FILES),
+        *(host_src_dir / n for n in HOST_MODULES), *(patches_dir / n for n in OVERRIDE_FILES), *(patches_dir / n for n in PATCH_HOOK_MODULES),
         host_src_dir / "KomgaReaderApp.tsx", host_src_dir / "reader-compat-polyfill.js", host_src_dir / "reader-theme.js",
         reader_dir / "public/models/bubble_micro_unet_v2.mabm", reader_dir / "public/models/bubble_core.wasm",
         ui_dir / "mangaalpha-icon.png", ui_dir / "mangaalpha-icon-dark.png",

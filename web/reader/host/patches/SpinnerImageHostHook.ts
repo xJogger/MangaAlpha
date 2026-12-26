@@ -7,6 +7,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+// INVARIANT(§6.9)
+
 import type { Ref, SyntheticEvent } from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {

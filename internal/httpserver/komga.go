@@ -162,14 +162,31 @@ func (s *Server) komgaCapabilities(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) komgaLibraries(w http.ResponseWriter, r *http.Request) {
-	libraries, err := s.store.LibrariesBasic(r.Context(), true)
+	ctx := r.Context()
+	libraries, err := s.store.LibrariesBasic(ctx, true)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
+	var unionLayerProviders map[string][]database.UnionLayerProviderSummary
+	if scope, hasScope := database.UserScopeFromContext(ctx); hasScope && !scope.IsAdmin {
+		var unionIDs []string
+		for _, library := range libraries {
+			if library.IsUnion() {
+				unionIDs = append(unionIDs, library.ID)
+			}
+		}
+		if len(unionIDs) > 0 {
+			unionLayerProviders, err = s.store.UnionLibraryLayerProvidersMap(ctx, unionIDs)
+			if err != nil {
+				s.writeDBError(w, r, err)
+				return
+			}
+		}
+	}
 	out := make([]map[string]any, 0, len(libraries))
 	for _, library := range libraries {
-		out = append(out, komgaLibraryDTO(library, nil))
+		out = append(out, komgaLibraryDTOWithLayers(library, nil, unionLayerProviders[library.ID]))
 	}
 	writeJSON(w, 200, out)
 }

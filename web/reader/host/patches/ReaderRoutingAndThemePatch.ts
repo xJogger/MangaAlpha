@@ -7,6 +7,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+// INVARIANT(§6.6)
+
 import type { MouseEvent } from 'react';
 import type { ApolloClient } from '@apollo/client';
 import type { ThemeOptions } from '@mui/material/styles';

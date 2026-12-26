@@ -888,3 +888,183 @@ test('R3-5 L1: renderAdminSettings renders allow_downstream_mount master switch,
   assert.ok(putReq, 'expected PUT /admin/api/settings');
   assert.equal(putReq.body.allow_downstream_mount, 'true');
 });
+
+test('R3-5 L1 compat guard: omits allow_downstream_mount when older backend omitted it and checkbox stays unchanged', async () => {
+  const dom = createFakeDOM();
+  const body = dom.makeElement('div');
+  const requests = [];
+  const fmtMiBSlice = extractSlice('  function fmtMiB(n) {', '  function fmtTime(');
+  const settingsSlice = extractSlice('  async function renderAdminSettings(body) {', '  // --- Admin Security & API Keys Tab ---');
+
+  const ctx = vm.createContext({
+    Object, Array, Map, Set, Number, String, Boolean, Promise, Error, Date, URLSearchParams, encodeURIComponent,
+    location: { search: '', protocol: 'http:', hostname: '127.0.0.1', port: '25600', href: 'http://127.0.0.1:25600/admin?tab=settings' },
+    navigator: { userAgent: 'Mozilla/5.0' },
+    document: dom.document,
+    state: { auth: { authenticated: true, userId: 'admin', isAdmin: true }, routeSeq: 1, taxonomies: { loaded: true } },
+    esc: (v) => String(v == null ? '' : v),
+    fmtBytes: () => '0 B',
+    fmtTime: () => '-',
+    isSelfUpdateBusyState: () => false,
+    selfUpdateLayoutLabel: () => 'standalone',
+    selfUpdateProgressHTML: () => '',
+    paintAdminUpdateBanner: () => {},
+    jumpToSection: () => {},
+    bumpCoverVersion: () => {},
+    runAdminSubRender: async (_t, _b, fn) => fn(),
+    toast: () => {},
+    confirmModal: async () => true,
+    FormData: class {
+      constructor(form) { this._form = form; }
+      get(k) { return (this._form.elements && this._form.elements[k] && this._form.elements[k].value) || ''; }
+    },
+    api: async (url, opts = {}) => {
+      requests.push({ url, method: opts.method || 'GET', body: opts.body });
+      if (url === '/admin/api/cache') return { entries: [] };
+      if (url === '/admin/api/settings' && !opts.method) {
+        return {
+          api_rate_per_second: '1',
+          api_rate_burst: '1',
+          downurl_ttl_seconds: '1200',
+          page_prefetch_count: '2',
+          volume_index_prefetch_remaining_pages: '10',
+          range_block_size: String(1048576),
+          range_cache_max_bytes: String(10485760),
+          page_cache_max_bytes: String(10485760),
+          max_page_size: String(104857600),
+          default_cover_policy: 'metadata_first',
+          eink_server_offload_enabled: 'true',
+          // Intentionally omit allow_downstream_mount to simulate an older backend.
+        };
+      }
+      if (url === '/admin/api/diagnostics?limit=80') return { status: {}, events: [] };
+      if (url === '/admin/api/update/status') return { currentVersion: 'v4.10.0' };
+      if (url === '/admin/api/archive-passwords') return { groups: [] };
+      return {};
+    },
+  });
+
+  vm.runInContext(fmtMiBSlice + '\n' + settingsSlice, ctx);
+  await ctx.renderAdminSettings(body);
+
+  const allowCb = dom.document.getElementById('sys-allow-downstream-mount');
+  const form = dom.document.getElementById('sys-settings-form');
+  form.elements = {
+    api_rate_per_second: { value: '1' },
+    api_rate_burst: { value: '1' },
+    downurl_ttl_seconds: { value: '1200' },
+    page_prefetch_count: { value: '2' },
+    volume_index_prefetch_remaining_pages: { value: '10' },
+    range_block_size_mib: { value: '1' },
+    range_cache_max_mib: { value: '10' },
+    page_cache_max_mib: { value: '10' },
+    max_page_size_mib: { value: '100' },
+    default_cover_policy: { value: 'metadata_first' },
+    volume_index_prefetch_enabled: { checked: false },
+    eink_server_offload_enabled: { checked: true },
+    allow_downstream_mount: allowCb,
+  };
+
+  // Unchanged false with key absent in settings -> must omit allow_downstream_mount from PUT payload.
+  allowCb.checked = false;
+  await form.onsubmit({ preventDefault() {}, target: form });
+  const putUnchanged = requests.find((r) => r.url === '/admin/api/settings' && r.method === 'PUT');
+  assert.ok(putUnchanged, 'expected PUT /admin/api/settings');
+  assert.equal(Object.prototype.hasOwnProperty.call(putUnchanged.body, 'allow_downstream_mount'), false, 'unchanged absent allow_downstream_mount must be omitted');
+
+  // Explicitly toggling checkbox on -> must include allow_downstream_mount: 'true'.
+  requests.length = 0;
+  allowCb.checked = true;
+  await form.onsubmit({ preventDefault() {}, target: form });
+  const putChanged = requests.find((r) => r.url === '/admin/api/settings' && r.method === 'PUT');
+  assert.ok(putChanged, 'expected PUT /admin/api/settings after toggling on');
+  assert.equal(putChanged.body.allow_downstream_mount, 'true');
+});
+
+test('openEditUnionModal strips legacy remote_ma/suwayomi layer IDs so editing a mixed union saves cleanly', async () => {
+  const dom = createFakeDOM();
+  const modalBox = dom.makeElement('div');
+  const modalFoot = dom.makeElement('div');
+  const requests = [];
+  const toasts = [];
+
+  const coreProviders = extractSlice('  function isRemoteMountProvider(', '  async function ensureLibrariesLoaded(');
+  const controllerSlice = extractSlice('  function createLibraryActionController(', '  function openWebDAVModal(');
+
+  const legacyMixedUnion = {
+    id: 'lib-u-legacy',
+    name: 'Legacy Mixed Union',
+    providerType: 'union',
+    enabled: true,
+    oneShot: false,
+    oneshotsDirectory: '',
+    unionLayers: [
+      { memberLibraryId: 'lib-loc-1', memberLibraryName: 'Local One', providerType: 'local' },
+      { memberLibraryId: 'lib-rma-1', memberLibraryName: 'Old Remote MA', providerType: 'remote_ma' },
+      { memberLibraryId: 'lib-sw-1', memberLibraryName: 'Old Suwayomi', providerType: 'suwayomi' },
+    ],
+  };
+  const legacyVirtualOnlyUnion = {
+    id: 'lib-u-virtual-only',
+    name: 'Legacy Virtual Only Union',
+    providerType: 'union',
+    enabled: true,
+    oneShot: false,
+    oneshotsDirectory: '',
+    unionLayers: [
+      { memberLibraryId: 'lib-rma-1', memberLibraryName: 'Old Remote MA', providerType: 'remote_ma' },
+      { memberLibraryId: 'lib-sw-1', memberLibraryName: 'Old Suwayomi', providerType: 'suwayomi' },
+    ],
+  };
+  const allLibs = [
+    legacyMixedUnion,
+    legacyVirtualOnlyUnion,
+    { id: 'lib-loc-1', name: 'Local One', providerType: 'local', enabled: true, unionParentId: 'lib-u-legacy', oneShot: false, oneshotsDirectory: '' },
+    { id: 'lib-loc-free', name: 'Local Free', providerType: 'local', enabled: true, unionParentId: '', oneShot: false, oneshotsDirectory: '' },
+    { id: 'lib-rma-1', name: 'Old Remote MA', providerType: 'remote_ma', enabled: true, unionParentId: 'lib-u-legacy', oneShot: false, oneshotsDirectory: '' },
+    { id: 'lib-sw-1', name: 'Old Suwayomi', providerType: 'suwayomi', enabled: true, unionParentId: 'lib-u-legacy', oneShot: false, oneshotsDirectory: '' },
+  ];
+
+  const ctx = vm.createContext({
+    Object, Array, Map, Set, Number, String, Boolean, Promise, Error, JSON, encodeURIComponent,
+    state: { auth: { authenticated: true, userId: 'admin', isAdmin: true }, libraries: [], taxonomies: { loaded: true } },
+    document: dom.document,
+    esc: (v) => String(v == null ? '' : v),
+    toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
+    closeModal: () => {},
+    confirmModal: async () => true,
+    navigate: () => {},
+    openModal: ({ bodyHTML, footHTML, onMount }) => {
+      modalBox.innerHTML = bodyHTML || '';
+      modalFoot.innerHTML = footHTML || '';
+      if (onMount) onMount();
+    },
+    api: async (url, opts = {}) => {
+      requests.push({ url, method: opts.method || 'GET', body: opts.body });
+      return { id: 'lib-u-legacy' };
+    },
+  });
+
+  vm.runInContext(coreProviders + '\n' + controllerSlice, ctx);
+  const ctl = ctx.createLibraryActionController({ allLibs });
+
+  // 1. Legacy mixed union: old remote_ma/suwayomi IDs are dropped automatically; save sends only ['lib-loc-1'].
+  ctl.openEditUnionModal('lib-u-legacy');
+  const pickerBoxes = dom.document.querySelectorAll('input[data-upick-id]');
+  assert.deepEqual(pickerBoxes.map((b) => b.getAttribute('data-upick-id')), ['lib-loc-1', 'lib-loc-free']);
+  assert.equal(pickerBoxes[0].checked, true);
+  assert.equal(pickerBoxes[1].checked, false);
+
+  await dom.document.getElementById('eu-save').onclick();
+  const putMixed = requests.find((r) => r.url === '/admin/api/libraries/lib-u-legacy' && r.method === 'PUT');
+  assert.ok(putMixed, 'expected PUT /admin/api/libraries/lib-u-legacy');
+  assert.deepEqual(putMixed.body.memberLibraryIds, ['lib-loc-1'], 'legacy virtual member IDs must be stripped on save');
+
+  // 2. Legacy virtual-only union: selected starts empty so save is guarded instead of sending stale virtual IDs.
+  requests.length = 0;
+  toasts.length = 0;
+  ctl.openEditUnionModal('lib-u-virtual-only');
+  await dom.document.getElementById('eu-save').onclick();
+  assert.equal(requests.length, 0, 'saving with zero physical candidates selected must not submit stale virtual IDs');
+  assert.equal(toasts.some((t) => t.kind === 'error' && /至少需要保留一个物理子库/.test(t.msg)), true);
+});

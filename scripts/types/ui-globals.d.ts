@@ -1,3 +1,4 @@
+// INVARIANT(§6.1)
 // Thin host/WebView bridge and internal SPA namespace declarations for
 // internal/httpserver/static/ui/src/*.js. Strictly limited to real host and
 // MA namespace symbols so undefined or misspelled identifiers still fail TS2304/TS2552.

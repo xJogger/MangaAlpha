@@ -1029,7 +1029,7 @@
           return;
         }
       }
-      if (allowDownstreamEl) {
+      if (allowDownstreamEl && (Object.prototype.hasOwnProperty.call(settings, 'allow_downstream_mount') || nextAllowDownstream !== prevAllowDownstream)) {
         payload.allow_downstream_mount = nextAllowDownstream ? 'true' : 'false';
       }
       try {

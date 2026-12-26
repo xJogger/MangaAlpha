@@ -7,6 +7,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+// INVARIANT(§6.7)
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { QueuePriority } from '@/lib/Queue.ts';
 import type { IReaderSettings, ReaderCustomFilter } from '@/features/reader/Reader.types.ts';
