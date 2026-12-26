@@ -30,7 +30,9 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -53,6 +55,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
+import io.github.xjogger.fakekomga115.i18n.AppStrings
+import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
 import kotlinx.coroutines.launch
 
 /**
@@ -207,6 +211,7 @@ internal fun EinkMonoTheme(
 ) {
     val colors = if (darkMode) EinkMonoDarkColorScheme else EinkMonoColorScheme
     val indication = if (darkMode) EinkSolidWhiteBorderIndication else EinkSolidBorderIndication
+    val currentLang by AppStrings.languageFlow.collectAsState()
     val baseDensity = LocalDensity.current
     val scaledDensity = Density(
         density = baseDensity.density,
@@ -214,6 +219,7 @@ internal fun EinkMonoTheme(
     )
     MaterialTheme(colorScheme = colors) {
         CompositionLocalProvider(
+            LocalAppLanguage provides currentLang,
             LocalEinkDarkMode provides darkMode,
             LocalDensity provides scaledDensity,
             LocalIndication provides indication,

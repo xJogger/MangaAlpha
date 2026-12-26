@@ -49,6 +49,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import io.github.xjogger.fakekomga115.i18n.AppLanguageRegistry;
+import io.github.xjogger.fakekomga115.i18n.AppStrings;
 import io.github.xjogger.fakekomga115.reader.data.PersistedProgressEntry;
 import io.github.xjogger.fakekomga115.reader.data.ReaderProgressReplayer;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
@@ -120,10 +122,22 @@ public final class MainActivity extends Activity {
     private boolean pageConsoleSyntaxError;
     private boolean syntaxErrorOverlayDismissed;
     private boolean mainFramePageFinished;
+    private String lastSyncedWebLang;
     private final ReaderLaunchInterceptor reader = new ReaderLaunchInterceptor();
     private String readerReturnScript;
     private final ExecutorService preferencesIO = Executors.newSingleThreadExecutor();
-    private final SharedPreferences.OnSharedPreferenceChangeListener bootstrapListener = (prefs, key) -> applyMode();
+    private final SharedPreferences.OnSharedPreferenceChangeListener bootstrapListener = (prefs, key) -> {
+        if (AppBootstrapPrefs.KEY_UI_LANG.equals(key)) {
+            runOnUiThread(() -> {
+                AppStrings.init(MainActivity.this);
+                if (web != null && mainFramePageFinished) {
+                    syncUiLanguageToWeb(web, web.getUrl() != null ? web.getUrl() : mainFrameUrl);
+                }
+            });
+            return;
+        }
+        applyMode();
+    };
     private String pendingFolder;
     private ConnectivityManager.NetworkCallback networkCallback;
 
@@ -148,7 +162,7 @@ public final class MainActivity extends Activity {
         return localBinding != null ? localBinding.getBinder() : null;
     }
 
-    private final class AndroidBridge {
+    final class AndroidBridge {
         @JavascriptInterface
         public boolean isLocalMode() {
             return isLocal();
@@ -165,11 +179,68 @@ public final class MainActivity extends Activity {
                 applySystemBarStyle(parsed, lightIcons);
             });
         }
+
+        @JavascriptInterface
+        public String getAppLanguage() {
+            return currentNativeUiLang();
+        }
+
+        @JavascriptInterface
+        public void setAppLanguage(String wireCode) {
+            handleJsSetUiLang(wireCode);
+        }
     }
 
-    private final class MangaAlphaAndroid {
+    final class MangaAlphaAndroid {
         @JavascriptInterface public boolean isApp() { return true; }
         @JavascriptInterface public boolean isEinkMode() { return bootstrap.isEinkMode(); }
+        @JavascriptInterface public String getUiLang() { return currentNativeUiLang(); }
+        @JavascriptInterface public void setUiLang(String rawCode) { handleJsSetUiLang(rawCode); }
+    }
+
+    private String currentNativeUiLang() {
+        if (bootstrap != null) {
+            return bootstrap.uiLang();
+        }
+        return AppStrings.currentLanguage();
+    }
+
+    private void handleJsSetUiLang(String rawCode) {
+        final String normalized = AppLanguageRegistry.normalize(rawCode);
+        runOnUiThread(() -> {
+            if (web == null || !isInsideUrl(web.getUrl())) return;
+            lastSyncedWebLang = normalized;
+            if (!normalized.equals(currentNativeUiLang()) || !normalized.equals(AppStrings.currentLanguage())) {
+                AppStrings.setLanguage(MainActivity.this, normalized);
+                ReaderService.LocalBinder svc = localService();
+                if (svc != null) svc.refreshNotificationLanguage();
+            }
+        });
+    }
+
+    static String buildWebViewLanguageSyncScript(String rawCode) {
+        String normalized = AppLanguageRegistry.normalize(rawCode);
+        String quoted = JSONObject.quote(normalized);
+        String defaultQuoted = JSONObject.quote(AppLanguageRegistry.DEFAULT_CODE);
+        return "(function(l,def){try{"
+                + "var d=document.documentElement;"
+                + "var c=null;"
+                + "try{c=window.localStorage.getItem('fk115_ui_lang');}catch(e){}"
+                + "var eff=c||(d&&d.lang)||def;"
+                + "if(c!==l){try{window.localStorage.setItem('fk115_ui_lang',l);}catch(e){}}"
+                + "if(eff!==l||(d&&d.lang&&d.lang!==l)){"
+                + "if(typeof window.__MA_SET_LANG__==='function'){window.__MA_SET_LANG__(l,{fromNative:true});}"
+                + "else if(typeof window.__fk115SetUiLangFromNative==='function'){window.__fk115SetUiLangFromNative(l);}"
+                + "}"
+                + "}catch(e){}})(" + quoted + "," + defaultQuoted + ");";
+    }
+
+    private void syncUiLanguageToWeb(WebView view, String url) {
+        if (view == null || web != view || !mainFramePageFinished || !isInsideUrl(url)) return;
+        String targetLang = currentNativeUiLang();
+        if (targetLang.equals(lastSyncedWebLang)) return;
+        lastSyncedWebLang = targetLang;
+        view.evaluateJavascript(buildWebViewLanguageSyncScript(targetLang), null);
     }
 
     @Override public void onCreate(Bundle state) {
@@ -185,6 +256,7 @@ public final class MainActivity extends Activity {
             readerReturnScript = ServerHttp.readText(getAssets().open("reader-return.js"), 64 * 1024);
         } catch (java.io.IOException ignored) {}
         bootstrap = new AppBootstrapPrefs(this);
+        AppStrings.init(this);
         final Context appCtx = getApplicationContext();
         preferencesIO.execute(() -> UpdateInstaller.cleanupStaleApks(appCtx, null));
         boolean sysDark = isSystemNightMode();
@@ -255,6 +327,10 @@ public final class MainActivity extends Activity {
         if (isFinishing()) return;
         applyMode();
         if (isFinishing()) return;
+        AppStrings.init(this);
+        if (web != null && mainFramePageFinished) {
+            syncUiLanguageToWeb(web, web.getUrl() != null ? web.getUrl() : mainFrameUrl);
+        }
         if (isLocal() && Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                 && !getPreferences(0).getBoolean("notifications-asked", false)) {
@@ -848,6 +924,7 @@ public final class MainActivity extends Activity {
                 pageConsoleSyntaxError = false;
                 syntaxErrorOverlayDismissed = false;
                 mainFramePageFinished = false;
+                lastSyncedWebLang = null;
                 mainFrameUrl = url;
                 syncUpdateBannerAttachment();
             }
@@ -887,6 +964,7 @@ public final class MainActivity extends Activity {
                     syncUpdateBannerAttachment();
                     showPickedFolder();
                     syncSystemBarsFromPage(current, url);
+                    syncUiLanguageToWeb(current, url);
                     PlatformCookieStore.reconcileWithCookieManager(target.url);
                     if (isAuthPage(url)) {
                         if (!local) OriginWebRequests.syncRemoteCacheOwner(MainActivity.this, target, false);
@@ -1303,6 +1381,7 @@ public final class MainActivity extends Activity {
         pageConsoleSyntaxError = false;
         syntaxErrorOverlayDismissed = false;
         mainFramePageFinished = false;
+        lastSyncedWebLang = null;
         detectedChromiumMajor = WebViewCompat.UNKNOWN_CHROMIUM_MAJOR;
         origin = null;
         if (webRequests != null) webRequests.close();

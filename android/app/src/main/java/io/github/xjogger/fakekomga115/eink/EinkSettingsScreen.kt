@@ -46,6 +46,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.xjogger.fakekomga115.BuildConfig
+import io.github.xjogger.fakekomga115.i18n.AppLanguageRegistry
+import io.github.xjogger.fakekomga115.i18n.AppStrings
+import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
 import io.github.xjogger.fakekomga115.reader.ui.EinkOffloadSettingsPanel
@@ -648,6 +651,32 @@ internal fun EinkSettingsScreen(
                                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
                                         color = colors.onBackground,
                                     )
+                                }
+                            }
+                        }
+                        // D-10: Pluggable UI language selector driven by AppLanguageRegistry
+                        add {
+                            val activeLang = LocalAppLanguage.current
+                            val locales = AppLanguageRegistry.supportedLocales()
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                EinkSettingSectionLabel("语言 / Language")
+                                for (rowLocales in locales.chunked(3)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        for (desc in rowLocales) {
+                                            EinkMonoChip(
+                                                label = desc.autonym,
+                                                selected = activeLang == desc.code,
+                                                onClick = { AppStrings.setLanguage(appContext, desc.code) },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -76,6 +76,7 @@ import io.github.xjogger.fakekomga115.eink.formatBookBadge
 import io.github.xjogger.fakekomga115.eink.mainTab
 import io.github.xjogger.fakekomga115.eink.normalizeServerOriginInput
 import io.github.xjogger.fakekomga115.eink.withPage
+import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.reader.data.ReaderProgressReplayer
 import io.github.xjogger.fakekomga115.reader.data.SharedPreferencesProgressQueueStore
 import io.github.xjogger.fakekomga115.reader.data.progressOriginKey
@@ -206,6 +207,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         ServerHttp.init(this)
+        AppStrings.init(this)
         super.onCreate(savedInstanceState)
         bootstrapPrefs = AppBootstrapPrefs(this)
         deviceId = bootstrapPrefs.deviceId()

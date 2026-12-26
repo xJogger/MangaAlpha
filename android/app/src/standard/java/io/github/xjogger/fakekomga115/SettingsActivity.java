@@ -10,6 +10,7 @@ import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -27,6 +28,9 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import io.github.xjogger.fakekomga115.i18n.AppLanguageRegistry;
+import io.github.xjogger.fakekomga115.i18n.AppLocaleDescriptor;
+import io.github.xjogger.fakekomga115.i18n.AppStrings;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.CellularNetworkGuard;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
@@ -72,6 +76,11 @@ public final class SettingsActivity extends Activity {
     private String remoteAddress;
     private boolean einkMode;
     private TextView modeStatus;
+    private TextView languageHintView;
+    private final List<String> languageButtonCodes = new ArrayList<>();
+    private final List<Button> languageButtons = new ArrayList<>();
+    private String renderedLanguage = AppLanguageRegistry.DEFAULT_CODE;
+    private boolean darkTheme;
     private EditText remoteInput;
     private LinearLayout serviceCard;
     private LinearLayout lanCard;
@@ -107,7 +116,14 @@ public final class SettingsActivity extends Activity {
     private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService preferenceExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService probeExecutor = Executors.newSingleThreadExecutor();
-    private final SharedPreferences.OnSharedPreferenceChangeListener bootstrapListener = (prefs, key) -> applyMode();
+    private final SharedPreferences.OnSharedPreferenceChangeListener bootstrapListener = (prefs, key) -> {
+        if (AppBootstrapPrefs.KEY_UI_LANG.equals(key)) {
+            AppStrings.init(this);
+            runOnUiThread(this::refreshLanguageButtons);
+            return;
+        }
+        applyMode();
+    };
 
     private EmbeddedServerBinding localBinding;
     private boolean updatingUi;
@@ -151,8 +167,10 @@ public final class SettingsActivity extends Activity {
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         bootstrap = new AppBootstrapPrefs(this);
+        renderedLanguage = AppStrings.init(this);
         boolean dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
+        darkTheme = dark;
         int bgColor = dark ? COLOR_DARK_BG : COLOR_LIGHT_BG;
         int cardColor = dark ? 0xFF1C212C : 0xFFFFFFFF;
         int textColor = dark ? 0xFFEEF1F7 : 0xFF141923;
@@ -175,10 +193,43 @@ public final class SettingsActivity extends Activity {
         container.setPadding(dp(16), dp(16), dp(16), dp(28));
         rootScroll.addView(container);
 
-        TextView title = makeSectionTitle("手机端设置", textColor);
+        TextView title = makeSectionTitle(AppStrings.tr("手机端设置"), textColor);
         title.setTextSize(22f);
         title.setPadding(0, 0, 0, dp(14));
         container.addView(title);
+
+        // Card 0: Pluggable UI language selector dynamically driven by AppLanguageRegistry
+        LinearLayout languageCard = makeCard(cardColor);
+        languageCard.addView(makeSectionTitle("语言 / Language", textColor));
+        languageHintView = new TextView(this);
+        languageHintView.setText(AppStrings.tr("切换界面语言后立即生效，并与内置网页书架自动同步。"));
+        languageHintView.setTextSize(12.5f);
+        languageHintView.setTextColor(mutedColor);
+        languageHintView.setPadding(0, dp(4), 0, dp(8));
+        languageCard.addView(languageHintView);
+
+        languageButtonCodes.clear();
+        languageButtons.clear();
+        List<AppLocaleDescriptor> supportedLocales = AppLanguageRegistry.supportedLocales();
+        final int maxPerRow = 3;
+        for (int start = 0; start < supportedLocales.size(); start += maxPerRow) {
+            int end = Math.min(supportedLocales.size(), start + maxPerRow);
+            LinearLayout langRow = makeButtonRow();
+            Button[] rowButtons = new Button[end - start];
+            for (int i = start; i < end; i++) {
+                AppLocaleDescriptor desc = supportedLocales.get(i);
+                final String localeCode = desc.getCode();
+                Button btn = makeRowButton(desc.getAutonym());
+                btn.setOnClickListener(v -> selectLanguage(localeCode));
+                languageButtonCodes.add(localeCode);
+                languageButtons.add(btn);
+                rowButtons[i - start] = btn;
+            }
+            addRowButtons(langRow, rowButtons);
+            languageCard.addView(langRow);
+        }
+        refreshLanguageButtons();
+        container.addView(languageCard);
 
         LinearLayout modeCard = makeCard(cardColor);
         modeCard.addView(makeSectionTitle("运行模式与服务器", textColor));
@@ -508,6 +559,40 @@ public final class SettingsActivity extends Activity {
         updateExecutor.execute(() -> UpdateInstaller.cleanupStaleApks(appCtx, activeInstallApk));
         applyMode();
         refreshWebReaderCompatHint();
+    }
+
+    private void selectLanguage(String rawCode) {
+        String applied = AppStrings.setLanguage(this, rawCode);
+        ReaderService.LocalBinder svc = localService();
+        if (svc != null) svc.refreshNotificationLanguage();
+        refreshLanguageButtons();
+        if (!applied.equals(renderedLanguage) && !isFinishing() && !isDestroyed()) {
+            recreate();
+        }
+    }
+
+    private void refreshLanguageButtons() {
+        String active = AppStrings.currentLanguage();
+        if (languageHintView != null) {
+            languageHintView.setText(AppStrings.tr("切换界面语言后立即生效，并与内置网页书架自动同步。"));
+        }
+        int activeFill = darkTheme ? 0xFF2F6BFF : 0xFF1B5FCC;
+        int activeText = 0xFFFFFFFF;
+        int idleFill = darkTheme ? 0xFF252C3A : 0xFFF1F4F9;
+        int idleText = darkTheme ? 0xFFEEF1F7 : 0xFF141923;
+        int idleStroke = darkTheme ? 0xFF3A445C : 0xFFD0D7E2;
+        for (int i = 0; i < languageButtons.size(); i++) {
+            Button btn = languageButtons.get(i);
+            boolean selected = active.equals(languageButtonCodes.get(i));
+            btn.setSelected(selected);
+            btn.setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
+            btn.setTextColor(selected ? activeText : idleText);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(8));
+            bg.setColor(selected ? activeFill : idleFill);
+            bg.setStroke(Math.max(1, dp(1)), selected ? activeFill : idleStroke);
+            btn.setBackground(bg);
+        }
     }
 
     private void addModeOption(LinearLayout card, String title, String description, int color, Runnable action) {
@@ -982,6 +1067,12 @@ public final class SettingsActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         activityResumed = true;
+        String latestLang = AppStrings.init(this);
+        if (!latestLang.equals(renderedLanguage) && !isFinishing() && !isDestroyed()) {
+            recreate();
+            return;
+        }
+        refreshLanguageButtons();
         applyMode();
         refreshWebReaderCompatHint();
         refreshEinkProbeUi();

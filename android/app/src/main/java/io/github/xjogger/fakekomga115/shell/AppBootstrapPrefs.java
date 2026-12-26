@@ -3,12 +3,15 @@ package io.github.xjogger.fakekomga115.shell;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import io.github.xjogger.fakekomga115.i18n.AppLanguageRegistry;
+
 import java.io.File;
 import java.util.UUID;
 
 public final class AppBootstrapPrefs {
     public enum Mode { UNSET, REMOTE, LOCAL }
 
+    public static final String KEY_UI_LANG = "ui_lang";
     private static final String EMBEDDED_PREFS = "embedded";
     private static final String EMBEDDED_KEY_PORT = "port";
     private static final Object DEVICE_ID_LOCK = new Object();
@@ -37,6 +40,14 @@ public final class AppBootstrapPrefs {
 
     public void setEinkMode(boolean enabled) {
         prefs.edit().putBoolean("einkMode", enabled && mode() != Mode.UNSET).apply();
+    }
+
+    public String uiLang() {
+        return AppLanguageRegistry.normalize(prefs.getString(KEY_UI_LANG, AppLanguageRegistry.DEFAULT_CODE));
+    }
+
+    public void setUiLang(String rawCode) {
+        prefs.edit().putString(KEY_UI_LANG, AppLanguageRegistry.normalize(rawCode)).apply();
     }
 
     public String deviceId() {

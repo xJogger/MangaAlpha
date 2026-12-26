@@ -64,6 +64,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleBudgetTier
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleDetectionCoordinator
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleDetectorNative
@@ -449,6 +450,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         ServerHttp.init(this)
+        AppStrings.init(this)
         super.onCreate(savedInstanceState)
         val origin = runCatching { ServerOrigin.parse(intent.getStringExtra("origin").orEmpty()) }.getOrNull()
         val local = intent.getBooleanExtra("local", false)

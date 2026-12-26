@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.compositionLocalWithComputedDefaultOf
 import androidx.compose.runtime.getValue
@@ -58,6 +59,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
+import io.github.xjogger.fakekomga115.i18n.AppStrings
+import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
 import io.github.xjogger.fakekomga115.reader.model.EINK_SHELF_KEY_DARK_MODE
 import io.github.xjogger.fakekomga115.reader.model.EINK_SHELF_PREFS_NAME
 import io.github.xjogger.fakekomga115.reader.model.readEinkDarkModePref
@@ -348,8 +351,10 @@ private data object EinkDarkControlIndication : IndicationNodeFactory {
 
 @Composable
 internal fun ReaderTheme(colors: ColorScheme, isDark: Boolean, content: @Composable () -> Unit) {
+    val currentLang by AppStrings.languageFlow.collectAsState()
     MaterialTheme(colorScheme = colors) {
         CompositionLocalProvider(
+            LocalAppLanguage provides currentLang,
             LocalReaderDarkTheme provides isDark,
             LocalContentColor provides colors.onSurface,
             content = content,

@@ -17,6 +17,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 
+import io.github.xjogger.fakekomga115.i18n.AppStrings;
 import io.github.xjogger.fakekomga115.shell.CellularNetworkGuard;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
@@ -48,6 +49,13 @@ public final class ReaderService extends Service {
     private final CopyOnWriteArrayList<Observer> observers = new CopyOnWriteArrayList<>();
 
     private ConnectivityManager connectivity;
+    private AppBootstrapPrefs bootstrapPrefs;
+    private final SharedPreferences.OnSharedPreferenceChangeListener languagePrefListener = (sp, key) -> {
+        if (AppBootstrapPrefs.KEY_UI_LANG.equals(key)) {
+            AppStrings.init(ReaderService.this);
+            main.post(this::refreshNotification);
+        }
+    };
     private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(Network network) { networkChanged(); }
         @Override public void onLost(Network network) { networkChanged(); }
@@ -120,7 +128,7 @@ public final class ReaderService extends Service {
             ENGINE.execute(() -> {
                 Instance s = server;
                 if (s == null || stopping) {
-                    lanError = enabled ? "本机书库尚未启动" : "";
+                    lanError = enabled ? AppStrings.tr("本机书库尚未启动") : "";
                 } else if (enabled) {
                     try {
                         s.enableLan(validPort);
@@ -128,7 +136,7 @@ public final class ReaderService extends Service {
                         DiagnosticsLog.append(ReaderService.this, "info", "android_lan", "enable", "OK",
                                 "LAN server enabled on port " + validPort);
                     } catch (Exception e) {
-                        lanError = e.getMessage() != null ? e.getMessage() : "启动局域网监听失败";
+                        lanError = e.getMessage() != null ? e.getMessage() : AppStrings.tr("启动局域网监听失败");
                         DiagnosticsLog.append(ReaderService.this, "error", "android_lan", "enable", "BIND_OR_AUTH",
                                 lanError);
                     }
@@ -168,7 +176,12 @@ public final class ReaderService extends Service {
         }
 
         void stopNow() {
-            stopEngine("本机书库已停止");
+            stopEngine(AppStrings.tr("本机书库已停止"));
+        }
+
+        void refreshNotificationLanguage() {
+            AppStrings.init(ReaderService.this);
+            main.post(ReaderService.this::refreshNotification);
         }
 
         String getAppVersionName() {
@@ -180,14 +193,14 @@ public final class ReaderService extends Service {
             UPDATE_IO.execute(() -> {
                 Instance s = server;
                 if (s == null || stopping) {
-                    main.post(() -> callback.onResult(null, "本机书库尚未启动"));
+                    main.post(() -> callback.onResult(null, AppStrings.tr("本机书库尚未启动")));
                     return;
                 }
                 try {
                     if (!force && CellularNetworkGuard.isMetered(ReaderService.this)) {
                         DiagnosticsLog.append(ReaderService.this, "info", "android_update", "metered_skip",
                                 "", "已跳过计费网络上的自动更新检查");
-                        main.post(() -> callback.onResult(null, "计费网络上已跳过自动更新检查"));
+                        main.post(() -> callback.onResult(null, AppStrings.tr("计费网络上已跳过自动更新检查")));
                         return;
                     }
                     String json = s.checkUpdateJSON(force);
@@ -210,14 +223,14 @@ public final class ReaderService extends Service {
             UPDATE_IO.execute(() -> {
                 Instance s = server;
                 if (s == null || stopping) {
-                    main.post(() -> callback.onResult(null, "本机书库尚未启动"));
+                    main.post(() -> callback.onResult(null, AppStrings.tr("本机书库尚未启动")));
                     return;
                 }
                 try {
                     if (!meteredApproved && CellularNetworkGuard.isMetered(ReaderService.this)) {
                         DiagnosticsLog.append(ReaderService.this, "info", "android_update", "metered_skip",
                                 "", "已跳过未经确认的计费网络更新下载");
-                        main.post(() -> callback.onResult(null, "网络已切换，请重新确认下载"));
+                        main.post(() -> callback.onResult(null, AppStrings.tr("网络已切换，请重新确认下载")));
                         return;
                     }
                     File dir = new File(getCacheDir(), UpdateInstaller.UPDATES_DIR_NAME);
@@ -238,7 +251,7 @@ public final class ReaderService extends Service {
                     String path = s.downloadVerifiedUpdate(dir.getAbsolutePath(), bridgeCb);
                     File apk = (path != null && !path.isEmpty()) ? new File(path) : null;
                     if (apk == null || !apk.isFile()) {
-                        main.post(() -> callback.onResult(null, "更新包文件不存在"));
+                        main.post(() -> callback.onResult(null, AppStrings.tr("更新包文件不存在")));
                         return;
                     }
                     main.post(() -> callback.onResult(apk, null));
@@ -271,17 +284,26 @@ public final class ReaderService extends Service {
         return new AppBootstrapPrefs(this).mode() == AppBootstrapPrefs.Mode.LOCAL;
     }
 
+    @Override public void onCreate() {
+        super.onCreate();
+        AppStrings.init(this);
+        message = AppStrings.tr("正在启动本机书库…");
+        bootstrapPrefs = new AppBootstrapPrefs(this);
+        bootstrapPrefs.listen(languagePrefListener);
+    }
+
     @Override public IBinder onBind(Intent intent) {
         return isLocalMode() ? binder : null;
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        AppStrings.init(this);
         if (intent != null && STOP.equals(intent.getAction())) {
-            stopEngine("本机书库已停止");
+            stopEngine(AppStrings.tr("本机书库已停止"));
             return START_NOT_STICKY;
         }
         if (!isLocalMode()) {
-            stopEngine("本机书库已停止");
+            stopEngine(AppStrings.tr("本机书库已停止"));
             return START_NOT_STICKY;
         }
         if (stopping || starting || server != null) return START_NOT_STICKY;
@@ -319,8 +341,9 @@ public final class ReaderService extends Service {
     }
 
     private void startEngine() {
+        AppStrings.init(this);
         starting = true;
-        message = "正在启动本机书库…";
+        message = AppStrings.tr("正在启动本机书库…");
         publish();
         startForeground(1, buildNotification());
         watchNetwork();
@@ -361,7 +384,7 @@ public final class ReaderService extends Service {
                         DiagnosticsLog.append(this, "info", "android_lan", "auto_restore", "OK",
                                 "restored LAN listener on port " + lanPort);
                     } catch (Exception lanEx) {
-                        lanError = lanEx.getMessage() != null ? lanEx.getMessage() : "恢复局域网监听失败";
+                        lanError = lanEx.getMessage() != null ? lanEx.getMessage() : AppStrings.tr("恢复局域网监听失败");
                         DiagnosticsLog.append(this, "warn", "android_lan", "auto_restore", "LAN_START_FAILED",
                                 lanError);
                     }
@@ -380,15 +403,17 @@ public final class ReaderService extends Service {
                 starting = false;
                 String detail = e.getClass().getSimpleName() + ": " + (e.getMessage() != null ? e.getMessage() : "startup failed");
                 DiagnosticsLog.append(this, "error", "android_service", "start_failed", "STARTUP_ERROR", detail);
-                main.post(() -> { if (!stopping) stopEngine("本机书库启动失败，请打开「手机端设置」导出诊断日志或重试"); });
+                main.post(() -> {
+                    if (!stopping) stopEngine(AppStrings.tr("本机书库启动失败，请打开「手机端设置」导出诊断日志或重试"));
+                });
             }
         });
     }
 
-    private Notification buildNotification() {
+    Notification buildNotification() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
-            nm.createNotificationChannel(new NotificationChannel(CHANNEL, "本机书库", NotificationManager.IMPORTANCE_LOW));
+            nm.createNotificationChannel(new NotificationChannel(CHANNEL, AppStrings.tr("本机书库"), NotificationManager.IMPORTANCE_LOW));
         }
         Intent openIntent = new Intent(this, MainActivity.class)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -401,20 +426,20 @@ public final class ReaderService extends Service {
         PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, ReaderService.class).setAction(STOP),
             PendingIntent.FLAG_IMMUTABLE);
 
-        String contentText = "仅本机运行 · 下拉或长按展开设置/停止";
+        String contentText = AppStrings.tr("仅本机运行 · 下拉或长按展开设置/停止");
         Instance s = server;
         if (!stopping && s != null && s.lanActive()) {
-            contentText = "局域网已开 (端口 " + s.lanPort() + ") · 下拉或长按展开按钮";
+            contentText = AppStrings.trf("局域网已开 (端口 %d) · 下拉或长按展开按钮", s.lanPort());
         }
         return new Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_menu_agenda)
-            .setContentTitle("MangaAlpha 正在运行")
+            .setContentTitle(AppStrings.tr("MangaAlpha 正在运行"))
             .setContentText(contentText)
             .setContentIntent(open)
             .addAction(new Notification.Action.Builder(
-                    android.R.drawable.ic_menu_preferences, "手机端设置", settings).build())
+                    android.R.drawable.ic_menu_preferences, AppStrings.tr("手机端设置"), settings).build())
             .addAction(new Notification.Action.Builder(
-                    android.R.drawable.ic_menu_close_clear_cancel, "停止", stop).build())
+                    android.R.drawable.ic_menu_close_clear_cancel, AppStrings.tr("停止"), stop).build())
             .setOngoing(true)
             .build();
     }
@@ -451,8 +476,12 @@ public final class ReaderService extends Service {
     }
 
     @Override public void onDestroy() {
+        if (bootstrapPrefs != null) {
+            bootstrapPrefs.unlisten(languagePrefListener);
+            bootstrapPrefs = null;
+        }
         observers.clear();
-        stopEngine("本机书库已停止");
+        stopEngine(AppStrings.tr("本机书库已停止"));
         super.onDestroy();
     }
 }
