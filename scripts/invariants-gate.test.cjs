@@ -1270,6 +1270,7 @@ test('invariant: §6.12 Android dual-flavor physical isolation, minSdk 23 TLS/ND
     { name: 'java.nio.file', re: /\bjava\.nio\.file\b/ },
     { name: 'Color.luminance(', re: /\bColor\.luminance\s*\(/ },
     { name: '.parameterCount', re: /\.parameterCount\b/ },
+    { name: 'Signature.getInstance("Ed25519")', re: /Signature\.getInstance\s*\(\s*"Ed25519"\s*\)/ },
   ];
 
   for (const filePath of [...mainFiles, ...einkFiles]) {
@@ -1288,7 +1289,8 @@ test('invariant: §6.12 Android dual-flavor physical isolation, minSdk 23 TLS/ND
     REPO_ROOT,
     'android/app/src/main/java/io/github/xjogger/fakekomga115/updater/GitHubApkUpdater.java'
   );
-  const updaterCode = stripCLikeComments(fs.readFileSync(updaterPath, 'utf8'));
+  const updaterRaw = fs.readFileSync(updaterPath, 'utf8');
+  const updaterCode = stripCLikeComments(updaterRaw);
   assert.equal(updaterCode.includes('"mangaalpha-arm64.apk"'), false);
   assert.match(updaterCode, /\bBuildConfig\.UPDATER_APK_ASSET\b/);
   assert.match(updaterCode, /\bServerHttp\.publicHttpsClient\s*\(\s*\)/);
@@ -1311,6 +1313,58 @@ test('invariant: §6.12 Android dual-flavor physical isolation, minSdk 23 TLS/ND
       `GitHubApkUpdater download host whitelist (${fnSig}) must NEVER contain malpha.cc (§6.12)`
     );
   }
+
+  // Domain 3 (dl.malpha.cc) must be isolated in dedicated signedMirror* methods guarded by offline Ed25519 (§6.12).
+  assert.match(updaterRaw, /DEFAULT_SIGNED_DOWNLOAD_MIRROR_BASE_URL\s*=\s*"https:\/\/dl\.malpha\.cc\/releases\/"/);
+  assert.match(updaterCode, /SIGNED_DOWNLOAD_MIRROR_HOST\s*=\s*"dl\.malpha\.cc"/);
+  assert.match(updaterCode, /\bsignedMirrorAssetUri\s*\(/);
+  assert.match(updaterCode, /\bisAllowedSignedDownloadMirrorUri\s*\(/);
+  assert.match(updaterCode, /\bsignedMirrorRequest\s*\(/);
+  assert.match(updaterCode, /\bEd25519Verifier\.verifyReleaseManifest\s*\(/);
+  assert.match(updaterCode, /\bEd25519Verifier\.isAllowedOfficialApkAsset\s*\(/);
+  assert.match(updaterCode, /\bMAX_SIGNED_MIRROR_APK_BYTES\b/);
+  {
+    const m = /private\s+static\s+File\s+downloadFromSignedMirror\s*\([^)]*\)[^{]*\{/.exec(updaterCode);
+    assert.ok(m, 'GitHubApkUpdater.java missing downloadFromSignedMirror');
+    const body = extractBalancedBlockFrom(updaterCode, m.index + m[0].length - 1);
+    assert.ok(body && body.length > 0, 'failed to extract balanced body for downloadFromSignedMirror');
+    assert.match(body, /\bverifyReleaseManifestForDownload\s*\(/);
+    assert.match(body, /\bMAX_SIGNED_MIRROR_APK_BYTES\b/);
+  }
+
+  // Pure BigInteger + SHA-512 Ed25519Verifier minSdk 23 gate: zero Signature.getInstance, zero java.util.Base64,
+  // frozen production public key, and zero synthetic test keys in production trust ring (§6.12).
+  const verifierPath = path.join(
+    REPO_ROOT,
+    'android/app/src/main/java/io/github/xjogger/fakekomga115/updater/Ed25519Verifier.java'
+  );
+  assert.equal(fs.existsSync(verifierPath), true, 'Ed25519Verifier.java must exist under android updater package');
+  const verifierCode = stripCLikeComments(fs.readFileSync(verifierPath, 'utf8'));
+  assert.equal(/\bSignature\.getInstance\b/.test(verifierCode), false, 'Ed25519Verifier must not call java.security.Signature.getInstance');
+  assert.equal(/\bjava\.util\.Base64\b/.test(verifierCode), false, 'Ed25519Verifier must not use API 26+ java.util.Base64');
+  assert.match(verifierCode, /\bBigInteger\b/);
+  assert.match(verifierCode, /MessageDigest\.getInstance\s*\(\s*"SHA-512"\s*\)/);
+  assert.match(verifierCode, /PRODUCTION_KEY_ID\s*=\s*"ma-rel-2026-01"/);
+  assert.match(
+    verifierCode,
+    /0df87567b3446ab2f4f424d2bcc30b67f34a53cd1802f513b7f69f1b29be9ac1/
+  );
+  const releaseVectorsGolden = JSON.parse(
+    fs.readFileSync(
+      path.join(REPO_ROOT, 'tests/contracts/release_signing/ed25519_verification_vectors.golden.json'),
+      'utf8'
+    )
+  );
+  assert.equal(
+    verifierCode.includes(releaseVectorsGolden.syntheticTestKey.publicKeyHex),
+    false,
+    'Ed25519Verifier production source must NEVER embed synthetic test public key'
+  );
+  assert.equal(
+    verifierCode.includes(releaseVectorsGolden.syntheticTestKey.seedHex),
+    false,
+    'Ed25519Verifier production source must NEVER embed synthetic test private seed'
+  );
 
   const appMk = fs
     .readFileSync(path.join(REPO_ROOT, 'android/app/src/main/jni/Application.mk'), 'utf8')

@@ -13,6 +13,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -24,6 +25,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -40,26 +42,35 @@ public final class GitHubApkUpdater {
     static final String DEFAULT_GITHUB_API_TAG_BASE_URL = "https://api.github.com/repos/xJogger/MangaAlpha/releases/tags/";
     static final String DEFAULT_GITHUB_WEB_LATEST_URL = "https://github.com/xJogger/MangaAlpha/releases/latest";
     static final String RELEASE_DOWNLOAD_BASE_URL = "https://github.com/xJogger/MangaAlpha/releases/download/";
+    static final String DEFAULT_SIGNED_DOWNLOAD_MIRROR_BASE_URL = "https://dl.malpha.cc/releases/";
     static final String FALLBACK_NOTES_NOTICE = "已通过官方版本通道发现新版本，完整更新日志请前往 GitHub Release 查看。";
 
     private static final String RELEASE_PATH = "/xJogger/MangaAlpha/releases/download/";
     private static final String RELEASE_TAG_PATH_PREFIX = "/xjogger/mangaalpha/releases/tag/";
+    private static final String SIGNED_DOWNLOAD_MIRROR_HOST = "dl.malpha.cc";
+    private static final String SIGNED_DOWNLOAD_MIRROR_PATH_PREFIX = "/releases/";
     private static final String APK = BuildConfig.UPDATER_APK_ASSET;
     private static final String SUMS = "SHA256SUMS";
+    private static final String SUMS_SIG = "SHA256SUMS.sig";
     private static final int MAX_MIRROR_JSON_BYTES = 64 * 1024;
     private static final int MAX_GITHUB_API_JSON_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_SUMS_BYTES = 1024 * 1024;
     private static final int MAX_UA_VERSION_LEN = 64;
     private static final long MAX_APK_BYTES = 512L * 1024 * 1024;
+    static final long MAX_SIGNED_MIRROR_APK_BYTES = Ed25519Verifier.MAX_MIRROR_ASSET_BYTES;
     private static final Pattern VERSION = Pattern.compile("(?i)v?(\\d+)\\.(\\d+)\\.(\\d+)(-[a-z\\d.-]+)?(?:\\+[a-z\\d.-]+)?");
     private static final Pattern OFFICIAL_TAG = Pattern.compile("(?i)^v?(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)$");
 
     private static volatile OkHttpClient downloadClient;
     private static volatile OkHttpClient discoveryClient;
+    private static volatile OkHttpClient manifestClient;
     private static volatile OkHttpClient testClient;
     private static volatile String testMirrorLatestUrl;
     private static volatile String testGitHubApiLatestUrl;
     private static volatile String testGitHubApiTagBaseUrl;
     private static volatile String testGitHubWebLatestUrl;
+    private static volatile String testSignedMirrorBaseUrl;
+    private static volatile Map<String, String> testTrustedReleaseKeys;
     private static volatile boolean allowLoopbackDiscoveryForTest;
 
     static final class HttpStatusException extends IOException {
@@ -87,6 +98,16 @@ public final class GitHubApkUpdater {
         }
 
         AuthoritativeReleaseRejectionException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    static final class ChecksumValidationException extends IOException {
+        ChecksumValidationException(String message) {
+            super(message);
+        }
+
+        ChecksumValidationException(String message, Throwable cause) {
             super(message, cause);
         }
     }
@@ -135,6 +156,14 @@ public final class GitHubApkUpdater {
         testGitHubWebLatestUrl = url;
     }
 
+    static void setSignedMirrorBaseUrlForTest(String url) {
+        testSignedMirrorBaseUrl = url;
+    }
+
+    static void setTrustedReleaseKeysForTest(Map<String, String> keys) {
+        testTrustedReleaseKeys = keys;
+    }
+
     static void setAllowLoopbackDiscoveryForTest(boolean allow) {
         allowLoopbackDiscoveryForTest = allow;
     }
@@ -145,6 +174,8 @@ public final class GitHubApkUpdater {
         testGitHubApiLatestUrl = null;
         testGitHubApiTagBaseUrl = null;
         testGitHubWebLatestUrl = null;
+        testSignedMirrorBaseUrl = null;
+        testTrustedReleaseKeys = null;
         allowLoopbackDiscoveryForTest = false;
     }
 
@@ -212,6 +243,28 @@ public final class GitHubApkUpdater {
                         .build();
             }
             return discoveryClient;
+        }
+    }
+
+    /**
+     * Bounded manifest HTTP client for SHA256SUMS and SHA256SUMS.sig fetches:
+     * connect (8s) + read (12s) = 20s strictly under callTimeout (25s) so hung
+     * manifest probes fail over quickly without inverting parent/child timeout budgets.
+     */
+    static OkHttpClient manifestHttpClient() {
+        OkHttpClient override = testClient;
+        if (override != null) return override;
+        OkHttpClient existing = manifestClient;
+        if (existing != null) return existing;
+        synchronized (GitHubApkUpdater.class) {
+            if (manifestClient == null) {
+                manifestClient = httpClient().newBuilder()
+                        .connectTimeout(8, TimeUnit.SECONDS)
+                        .readTimeout(12, TimeUnit.SECONDS)
+                        .callTimeout(25, TimeUnit.SECONDS)
+                        .build();
+            }
+            return manifestClient;
         }
     }
 
@@ -305,6 +358,34 @@ public final class GitHubApkUpdater {
             return false;
         }
         if (e instanceof UntrustedUpdateUrlException || e instanceof AuthoritativeReleaseRejectionException) {
+            return false;
+        }
+        if (e instanceof HttpStatusException) {
+            int code = ((HttpStatusException) e).statusCode;
+            return code == 403
+                    || code == 429
+                    || (code >= 500 && code <= 599);
+        }
+        if (e instanceof SocketTimeoutException) {
+            return true;
+        }
+        return e instanceof IOException;
+    }
+
+    /**
+     * Determines whether a Domain 2 (GitHub) download failure may fall back to Domain 3
+     * (dl.malpha.cc signed mirror). Security rejections (untrusted redirect/URL, invalid
+     * Ed25519 signature, checksum mismatch, authoritative 404) and caller interrupts
+     * strictly fail closed and NEVER trigger fallback.
+     */
+    static boolean shouldFallbackToSignedMirror(Exception e) {
+        if (e == null || isInterruptedError(e)) {
+            return false;
+        }
+        if (e instanceof UntrustedUpdateUrlException
+                || e instanceof AuthoritativeReleaseRejectionException
+                || e instanceof Ed25519Verifier.VerificationException
+                || e instanceof ChecksumValidationException) {
             return false;
         }
         if (e instanceof HttpStatusException) {
@@ -559,68 +640,217 @@ public final class GitHubApkUpdater {
         if (release == null || release.apk == null || release.checksums == null) {
             throw new IOException("版本缺少安装包（" + assetName + "）或 SHA256SUMS");
         }
-        // Re-validate APK and SHA256SUMS URIs right before download so malpha.cc or any non-GitHub
-        // host cannot serve APK binaries or checksums even via externally constructed Releases.
-        URI verifiedChecksums = releaseAsset(release.checksums.toString(), release.version, SUMS);
-        URI verifiedApk = releaseAsset(release.apk.toString(), release.version, assetName);
-        String ua = userAgent(currentVersion(context));
-
-        String sums;
-        try (Response checksumResponse = assetRequest(verifiedChecksums, ua)) {
-            ResponseBody sumsBody = checksumResponse.body();
-            if (sumsBody == null) throw new IOException("SHA256SUMS 响应为空");
-            sums = ServerHttp.readText(sumsBody.byteStream(), 1024 * 1024);
+        if (!Ed25519Verifier.isAllowedOfficialApkAsset(assetName)) {
+            throw new UntrustedUpdateUrlException("不允许下载非官方安装包资产");
         }
-        String expected = checksum(sums, assetName);
+        // Re-validate Domain 2 GitHub APK and SHA256SUMS URIs right before download so non-GitHub
+        // hosts cannot serve APK binaries or checksums even via externally constructed Releases.
+        String cleanTag = release.version == null ? "" : release.version.trim();
+        URI verifiedChecksums = releaseAsset(release.checksums.toString(), cleanTag, SUMS);
+        URI verifiedApk = releaseAsset(release.apk.toString(), cleanTag, assetName);
+        String ua = userAgent(currentVersion(context));
 
         File dir = new File(context.getCacheDir(), UpdateInstaller.UPDATES_DIR_NAME);
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("无法创建更新缓存目录");
-        File targetApk = UpdateInstaller.expectedCachedApkFile(dir, release.version, assetName);
+        File targetApk = UpdateInstaller.expectedCachedApkFile(dir, cleanTag, assetName);
         if (targetApk == null) {
             targetApk = new File(dir, "mangaalpha-update.apk");
         }
         // Only sweep stale unrelated APKs older than 6h while preserving targetApk and any active install APK.
         UpdateInstaller.cleanupStaleApks(context, targetApk, UpdateInstaller.DEFAULT_STALE_APK_MAX_AGE_MS);
+
+        try {
+            return downloadFromGitHub(
+                    verifiedChecksums, verifiedApk, cleanTag, assetName,
+                    release.apkSize, ua, dir, targetApk, progress);
+        } catch (Exception primaryErr) {
+            if (!shouldFallbackToSignedMirror(primaryErr) || !hasTrustedReleaseKeys()) {
+                throw primaryErr;
+            }
+            return downloadFromSignedMirror(
+                    cleanTag, assetName, release.apkSize, ua, dir, targetApk, progress);
+        }
+    }
+
+    private static File downloadFromGitHub(
+            URI verifiedChecksums,
+            URI verifiedApk,
+            String cleanTag,
+            String assetName,
+            long hintSize,
+            String ua,
+            File dir,
+            File targetApk,
+            Progress progress
+    ) throws Exception {
+        byte[] rawSumsBytes;
+        try (Response checksumResponse = assetRequest(verifiedChecksums, ua, manifestHttpClient())) {
+            ResponseBody sumsBody = checksumResponse.body();
+            if (sumsBody == null) throw new IOException("SHA256SUMS 响应为空");
+            rawSumsBytes = readBoundedBytes(sumsBody.byteStream(), MAX_SUMS_BYTES);
+        }
+
+        String expected;
+        if (hasTrustedReleaseKeys()) {
+            URI verifiedSig = releaseAsset(RELEASE_DOWNLOAD_BASE_URL + cleanTag + "/" + SUMS_SIG, cleanTag, SUMS_SIG);
+            byte[] rawSigBytes = fetchOptionalGitHubSignature(verifiedSig, ua);
+            if (rawSigBytes != null) {
+                expected = verifyReleaseManifestForDownload(rawSumsBytes, rawSigBytes, cleanTag, assetName);
+            } else {
+                // Historical pre-signing GitHub release (HTTP 404 on SHA256SUMS.sig): fall back to HTTPS SHA256SUMS.
+                expected = Ed25519Verifier.parseStrictSha256Sums(
+                        new String(rawSumsBytes, StandardCharsets.UTF_8), assetName);
+            }
+        } else {
+            expected = Ed25519Verifier.parseStrictSha256Sums(
+                    new String(rawSumsBytes, StandardCharsets.UTF_8), assetName);
+        }
+
         if (matchesSha256(targetApk, expected)) {
             long size = targetApk.length();
             if (progress != null) progress.update(size, size);
             return targetApk;
         }
+
+        try (Response response = assetRequest(verifiedApk, ua, httpClient())) {
+            return streamAndVerifyApk(response, expected, hintSize, MAX_APK_BYTES, dir, targetApk, progress);
+        }
+    }
+
+    private static byte[] fetchOptionalGitHubSignature(URI verifiedSig, String ua) throws IOException {
+        try (Response sigResponse = assetRequest(verifiedSig, ua, manifestHttpClient())) {
+            ResponseBody sigBody = sigResponse.body();
+            if (sigBody == null) {
+                throw new Ed25519Verifier.VerificationException("envelope_invalid", "SHA256SUMS.sig 响应为空");
+            }
+            return readBoundedBytes(sigBody.byteStream(), Ed25519Verifier.MAX_ENVELOPE_BYTES);
+        } catch (HttpStatusException e) {
+            if (e.statusCode == 404) {
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Domain 3 accelerated mirror download ({@code https://dl.malpha.cc/releases/<tag>/...}).
+     * Unconditionally requires valid offline Ed25519 verification of {@code SHA256SUMS.sig}
+     * bound to {@code xJogger/MangaAlpha} and {@code cleanTag}, plus exact APK SHA-256 match
+     * and the DL-1 160 MiB cap. Missing or invalid signatures fail closed with zero installs.
+     */
+    private static File downloadFromSignedMirror(
+            String cleanTag,
+            String assetName,
+            long hintSize,
+            String ua,
+            File dir,
+            File targetApk,
+            Progress progress
+    ) throws Exception {
+        if (!hasTrustedReleaseKeys()) {
+            throw new Ed25519Verifier.VerificationException("unknown_key_id", "未配置可信发布签名公钥");
+        }
+        URI mirrorSumsUri = signedMirrorAssetUri(cleanTag, SUMS);
+        URI mirrorSigUri = signedMirrorAssetUri(cleanTag, SUMS_SIG);
+        URI mirrorApkUri = signedMirrorAssetUri(cleanTag, assetName);
+
+        byte[] rawSumsBytes;
+        try (Response sumsResponse = signedMirrorRequest(mirrorSumsUri, cleanTag, SUMS, ua, manifestHttpClient())) {
+            ResponseBody body = sumsResponse.body();
+            if (body == null) throw new IOException("官方加速镜像 SHA256SUMS 响应为空");
+            rawSumsBytes = readBoundedBytes(body.byteStream(), MAX_SUMS_BYTES);
+        }
+
+        byte[] rawSigBytes;
+        try (Response sigResponse = signedMirrorRequest(mirrorSigUri, cleanTag, SUMS_SIG, ua, manifestHttpClient())) {
+            ResponseBody body = sigResponse.body();
+            if (body == null) {
+                throw new Ed25519Verifier.VerificationException("envelope_invalid", "官方加速镜像 SHA256SUMS.sig 响应为空");
+            }
+            rawSigBytes = readBoundedBytes(body.byteStream(), Ed25519Verifier.MAX_ENVELOPE_BYTES);
+        }
+
+        String expected = verifyReleaseManifestForDownload(rawSumsBytes, rawSigBytes, cleanTag, assetName);
+
+        if (matchesSha256(targetApk, expected)) {
+            long size = targetApk.length();
+            if (progress != null) progress.update(size, size);
+            return targetApk;
+        }
+
+        try (Response apkResponse = signedMirrorRequest(mirrorApkUri, cleanTag, assetName, ua, httpClient())) {
+            return streamAndVerifyApk(
+                    apkResponse, expected, hintSize, MAX_SIGNED_MIRROR_APK_BYTES, dir, targetApk, progress);
+        }
+    }
+
+    private static boolean hasTrustedReleaseKeys() {
+        Map<String, String> override = testTrustedReleaseKeys;
+        if (override != null) return !override.isEmpty();
+        return Ed25519Verifier.hasTrustedProductionKeys();
+    }
+
+    private static String verifyReleaseManifestForDownload(
+            byte[] rawSumsBytes,
+            byte[] rawSigBytes,
+            String cleanTag,
+            String assetName
+    ) throws Ed25519Verifier.VerificationException {
+        Map<String, String> override = testTrustedReleaseKeys;
+        if (override != null) {
+            return Ed25519Verifier.verifyReleaseManifestWithKeys(
+                    rawSumsBytes, rawSigBytes, Ed25519Verifier.DEFAULT_REPO, cleanTag, assetName, override);
+        }
+        return Ed25519Verifier.verifyReleaseManifest(
+                rawSumsBytes, rawSigBytes, Ed25519Verifier.DEFAULT_REPO, cleanTag, assetName);
+    }
+
+    private static File streamAndVerifyApk(
+            Response response,
+            String expectedSha256,
+            long hintSize,
+            long maxBytes,
+            File dir,
+            File targetApk,
+            Progress progress
+    ) throws Exception {
         File tmp = File.createTempFile("mangaalpha-update-", ".part", dir);
         boolean moved = false;
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            try (Response response = assetRequest(verifiedApk, ua)) {
-                ResponseBody body = response.body();
-                if (body == null) throw new IOException("安装包响应为空");
-                long total = body.contentLength();
-                if (total <= 0) total = release.apkSize;
-                if (total > MAX_APK_BYTES) throw new IOException("安装包超过大小上限");
-                try (InputStream in = body.byteStream(); FileOutputStream out = new FileOutputStream(tmp)) {
-                    long downloaded = 0;
-                    long lastReport = 0;
-                    byte[] buffer = new byte[64 * 1024];
-                    int read;
-                    while ((read = in.read(buffer)) != -1) {
-                        if (Thread.currentThread().isInterrupted()) throw new IOException("下载已取消");
-                        downloaded += read;
-                        if (downloaded > MAX_APK_BYTES) throw new IOException("安装包超过大小上限");
-                        digest.update(buffer, 0, read);
-                        out.write(buffer, 0, read);
-                        long now = android.os.SystemClock.elapsedRealtime();
-                        if (progress != null && (now - lastReport >= 120 || downloaded == total)) {
-                            lastReport = now;
-                            progress.update(downloaded, total);
-                        }
+            ResponseBody body = response.body();
+            if (body == null) throw new IOException("安装包响应为空");
+            long total = body.contentLength();
+            if (total <= 0) total = hintSize;
+            if (total > maxBytes) throw new IOException("安装包超过大小上限");
+            try (InputStream in = body.byteStream(); FileOutputStream out = new FileOutputStream(tmp)) {
+                long downloaded = 0;
+                long lastReport = 0;
+                byte[] buffer = new byte[64 * 1024];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new InterruptedIOException("下载已取消");
                     }
-                    if (downloaded == 0 || (total > 0 && downloaded != total)) throw new IOException("安装包下载不完整");
+                    downloaded += read;
+                    if (downloaded > maxBytes) throw new IOException("安装包超过大小上限");
+                    digest.update(buffer, 0, read);
+                    out.write(buffer, 0, read);
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (progress != null && (now - lastReport >= 120 || downloaded == total)) {
+                        lastReport = now;
+                        progress.update(downloaded, total);
+                    }
+                }
+                if (downloaded == 0 || (total > 0 && downloaded != total)) {
+                    throw new IOException("安装包下载不完整");
                 }
             }
             StringBuilder hash = new StringBuilder(64);
             for (byte value : digest.digest()) hash.append(String.format(Locale.ROOT, "%02x", value & 0xff));
-            if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.US_ASCII),
+            if (!MessageDigest.isEqual(expectedSha256.getBytes(StandardCharsets.US_ASCII),
                     hash.toString().getBytes(StandardCharsets.US_ASCII))) {
-                throw new IOException("安装包 SHA-256 校验失败");
+                throw new ChecksumValidationException("安装包 SHA-256 校验失败");
             }
             if (tmp.renameTo(targetApk)) {
                 moved = true;
@@ -634,6 +864,21 @@ public final class GitHubApkUpdater {
             throw new IOException("无法落盘已校验的安装包");
         } finally {
             if (!moved) tmp.delete();
+        }
+    }
+
+    private static byte[] readBoundedBytes(InputStream source, int maxBytes) throws IOException {
+        try (InputStream in = source; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedIOException("下载已取消");
+                }
+                if (out.size() + read > maxBytes) throw new IOException("服务器响应过大");
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
         }
     }
 
@@ -694,19 +939,18 @@ public final class GitHubApkUpdater {
         return uri;
     }
 
-    private static Response assetRequest(URI first, String ua) throws IOException {
+    private static Response assetRequest(URI first, String ua, OkHttpClient client) throws IOException {
         URI current = first;
         for (int hop = 0; hop <= 5; hop++) {
             String host = current.getHost();
-            // Every redirect hop for APK and SHA256SUMS downloads must stay on official GitHub hosts;
-            // malpha.cc or third-party hosts are unconditionally rejected.
+            // Every redirect hop for primary GitHub downloads must stay strictly on official GitHub hosts.
             if (!trustedHttps(current) || (!"github.com".equalsIgnoreCase(host)
                     && !"release-assets.githubusercontent.com".equalsIgnoreCase(host)
                     && !"objects.githubusercontent.com".equalsIgnoreCase(host)
                     && !"github-releases.githubusercontent.com".equalsIgnoreCase(host))) {
-                throw new IOException("GitHub 下载重定向无效");
+                throw new UntrustedUpdateUrlException("GitHub 下载重定向无效");
             }
-            Response response = httpClient().newCall(baseRequest(current, ua).build()).execute();
+            Response response = client.newCall(baseRequest(current, ua).build()).execute();
             boolean keep = false;
             try {
                 int status = response.code();
@@ -716,7 +960,7 @@ public final class GitHubApkUpdater {
                 }
                 String location = response.header("Location");
                 if (status < 300 || status >= 400 || location == null) {
-                    throw new IOException("GitHub HTTP " + status);
+                    throw new HttpStatusException(status, "GitHub HTTP " + status);
                 }
                 current = current.resolve(location);
             } finally {
@@ -724,6 +968,82 @@ public final class GitHubApkUpdater {
             }
         }
         throw new IOException("GitHub 下载重定向过多");
+    }
+
+    /**
+     * Domain 3 signed mirror asset URI builder ({@code https://dl.malpha.cc/releases/<tag>/<name>}).
+     * Enforces DL-1 allowlist (blocks community DB extensions/substrings and path traversal) and
+     * exact host isolation (rejects bare {@code malpha.cc} and any third-party host).
+     */
+    static URI signedMirrorAssetUri(String tag, String name) throws IOException {
+        if (!isOfficialReleaseTag(tag)
+                || !Ed25519Verifier.isAllowedMirrorAssetName(Ed25519Verifier.DEFAULT_REPO, name)) {
+            throw new UntrustedUpdateUrlException("官方加速镜像资源地址无效");
+        }
+        String cleanTag = tag.trim();
+        String rawBase = testSignedMirrorBaseUrl;
+        String base = (rawBase == null || rawBase.trim().isEmpty())
+                ? DEFAULT_SIGNED_DOWNLOAD_MIRROR_BASE_URL
+                : rawBase.trim();
+        if (!base.endsWith("/")) base = base + "/";
+        URI uri;
+        try {
+            uri = URI.create(base + cleanTag + "/" + name);
+        } catch (IllegalArgumentException e) {
+            throw new UntrustedUpdateUrlException("官方加速镜像资源地址无效", e);
+        }
+        if (!isAllowedSignedDownloadMirrorUri(uri, cleanTag, name)) {
+            throw new UntrustedUpdateUrlException("官方加速镜像资源地址无效");
+        }
+        return uri;
+    }
+
+    static boolean isAllowedSignedDownloadMirrorUri(URI uri, String tag, String name) {
+        if (uri == null || uri.getHost() == null || uri.getRawUserInfo() != null
+                || uri.getRawQuery() != null || uri.getRawFragment() != null) {
+            return false;
+        }
+        if (!isOfficialReleaseTag(tag)
+                || !Ed25519Verifier.isAllowedMirrorAssetName(Ed25519Verifier.DEFAULT_REPO, name)) {
+            return false;
+        }
+        String cleanTag = tag.trim();
+        String path = uri.getPath();
+        if (path == null || path.contains("..")) return false;
+        if (allowLoopbackDiscoveryForTest && isLoopbackHttp(uri) && testSignedMirrorBaseUrl != null) {
+            return path.endsWith("/" + cleanTag + "/" + name);
+        }
+        return trustedHttps(uri)
+                && SIGNED_DOWNLOAD_MIRROR_HOST.equalsIgnoreCase(uri.getHost())
+                && (SIGNED_DOWNLOAD_MIRROR_PATH_PREFIX + cleanTag + "/" + name).equals(path);
+    }
+
+    private static Response signedMirrorRequest(
+            URI first, String tag, String name, String ua, OkHttpClient client
+    ) throws IOException {
+        URI current = first;
+        for (int hop = 0; hop <= 3; hop++) {
+            if (!isAllowedSignedDownloadMirrorUri(current, tag, name)) {
+                throw new UntrustedUpdateUrlException("官方加速镜像重定向无效");
+            }
+            Response response = client.newCall(baseRequest(current, ua).build()).execute();
+            boolean keep = false;
+            try {
+                int status = response.code();
+                if (status == 200) {
+                    keep = true;
+                    return response;
+                }
+                String location = response.header("Location");
+                if (status < 300 || status >= 400 || location == null || location.trim().isEmpty()) {
+                    throw new HttpStatusException(status, "官方加速镜像 HTTP " + status);
+                }
+                current = current.resolve(location.trim());
+            } finally {
+                if (!keep) response.close();
+            }
+        }
+        throw new IOException("官方加速镜像重定向过多");
     }
 
     private static boolean isAllowedMirrorUri(URI uri) {

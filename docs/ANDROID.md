@@ -7,9 +7,9 @@ MangaAlpha 官方 Android 客户端按设备形态拆分为两个独立共存的
 
 ## 下载与安装
 
-1. 从 [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 按设备下载官方签名包：
-   - 手机 / 平板 / 需本机内嵌服务：`mangaalpha-arm64.apk`
-   - 开放式 Android 墨水屏（含老旧 Android 6/7 或 32 位 ARMv7 机型）：`mangaalpha-eink.apk`
+1. 按设备下载官方签名包（支持官方加速直链免代理直连与 [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 官方源兜底，校验清单见同目录 `SHA256SUMS` 与离线 `Ed25519` 签名 `SHA256SUMS.sig`）：
+   - 手机 / 平板 / 需本机内嵌服务：`mangaalpha-arm64.apk`（[官方加速直链](https://dl.malpha.cc/releases/latest/mangaalpha-arm64.apk) ｜ [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest)）
+   - 开放式 Android 墨水屏（含老旧 Android 6/7 或 32 位 ARMv7 机型）：`mangaalpha-eink.apk`（[官方加速直链](https://dl.malpha.cc/releases/latest/mangaalpha-eink.apk) ｜ [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest)）
    - 开发分支的双包签名预览工件可从 **Android APK preview** 工作流的 `mangaalpha-android-signed` 取得。
 2. 同一风味使用相同包名、相同签名证书且版本更高的 APK 可直接覆盖安装并保留应用数据；标准版与墨水屏专版彼此数据独立，可共存安装。卸载会删除对应应用内的数据库、缓存和设置。
 3. 标准版新装直接进入远端连接配置（需要本机内嵌服务或电纸书模式时在「手机端设置」切换）；墨水屏专版启动后直接进入纯黑白原生书架与远端连接配置。
@@ -49,7 +49,7 @@ MangaAlpha 官方 Android 客户端按设备形态拆分为两个独立共存的
 
 - **设置入口**。移除原有的 `44dp` 原生顶栏后，网页铺满 WebView 视口并适配系统状态栏和安全区。应用内的个人设置（`/account`）、管理后台（`/admin`）、登录（`/login`）及初始化（`/setup`）顶栏显示「手机端设置」。本机模式下管理员可在后台顶栏点击「停止服务」。
 - **断连和通知入口**。无法连接服务器时可从状态页打开「手机端设置」，也可长按桌面应用图标选择同名快捷方式。本机模式另有常驻通知入口。在 MIUI / HyperOS 等系统中，下拉或长按折叠的通知即可展开设置与停止按钮。
-- **应用内更新与蜂窝流量保护**。两种模式均可在原生「手机端设置」检查 GitHub Releases、查看更新说明和下载进度。远端模式由 Android 原生层查询，运行中的本机模式可复用内嵌服务的更新检测及元数据代理。移动蜂窝计量网络下会自动跳过非手动的后台更新检查，用户点击下载更新 APK 前弹出流量确认框；更新 APK 在通过 `SHA256SUMS` 校验后交由系统 `PackageInstaller` 确认覆盖安装，首次从应用内安装需要系统授予「允许安装未知应用」权限。本机内嵌服务模式还会通过 `mobile.SetNetworkMetered` 实时向 Go 服务同步系统计量网络状态，在蜂窝网络下对 Bangumi 与扩展元数据离线包下载实施手动二次确认（`409 CELLULAR_CONFIRM_REQUIRED`）和定时自动跳过。
+- **应用内更新、三域加速回退与蜂窝流量保护**。两种模式均可在原生「手机端设置」检查新版本、查看更新说明和下载进度。远端模式由 Android 原生层经三域物理隔离机制执行：① `malpha.cc/releases/latest.json` 仅作只读版本发现（绝不托管 APK）；② 优先从官方 GitHub Releases 拉取当前风味对应的 `mangaalpha-arm64.apk` / `mangaalpha-eink.apk` 与 `SHA256SUMS`（同目录存在 `SHA256SUMS.sig` 时同步执行离线验签）；③ 当 GitHub 主通道超时、断连、被限流（`403`/`429`）或返回 `5xx` 时，自动切换至官方加速镜像 `https://dl.malpha.cc/releases/<tag>/`（严格白名单仅放行 `<= 160 MiB` 官方安装包与校验文件），**强制要求同时下载 `SHA256SUMS` 与 `SHA256SUMS.sig`，通过客户端内置的纯 Java `BigInteger` + `SHA-512` `Ed25519Verifier`（兼容 `minSdk 23`，零外部加密库依赖）验证官方公钥 `ma-rel-2026-01`、仓库与目标版本号绑定，再核验流式下载 APK 的 `SHA-256`**；任何签名缺失、篡改、跨版本重放、域名重定向越界或摘要失配都会立即中止并清理临时文件，绝不触发安装。运行中的本机模式可复用内嵌服务的更新检测及元数据代理。移动蜂窝计量网络下会自动跳过非手动的后台更新检查，用户点击下载更新 APK 前弹出流量确认框；更新 APK 通过校验后交由系统 `PackageInstaller` 确认覆盖安装，首次从应用内安装需要系统授予「允许安装未知应用」权限。本机内嵌服务模式还会通过 `mobile.SetNetworkMetered` 实时向 Go 服务同步系统计量网络状态，在蜂窝网络下对 Bangumi 与扩展元数据离线包下载实施手动二次确认（`409 CELLULAR_CONFIRM_REQUIRED`）和定时自动跳过。
 - **脱敏诊断**。在「手机端设置 → 脱敏诊断日志与导出」可保存或分享报告。本机模式可开启详细排障。日志按白名单记录关键事件，在本地限量轮转，不自动上传，报告会过滤凭据、下载链接、原始地址和私人文件路径。
 - **老旧系统 WebView（Chromium 80+）兼容加固与分级提示**。
   - 网页书架 SPA 与样式已全面向下兼容至 **Chromium 80+**（移除 ES2021 逻辑赋值、`app.css` 全量提供 `color-mix()` / `:where()` / `:has()` / `aspect-ratio` / `100dvh` 回退），原生注入脚本 `reader-return.js` 保持纯 ES5 语法，避免老旧 Android 8~11 手机及平板启动白屏或错位。
