@@ -956,10 +956,10 @@ FROM series s CROSS JOIN v`); err != nil {
 	}
 
 	const (
-		fgReadWorkers    = 4
-		totalReads       = 800
+		fgReadWorkers    = 2
+		totalReads       = 400
 		readsPerWorker   = totalReads / fgReadWorkers
-		fgWriteWorkers   = 2
+		fgWriteWorkers   = 1
 		minFgWriteCycles = 300
 	)
 	readLatencies := make([]time.Duration, totalReads)
@@ -1035,7 +1035,8 @@ FROM series s CROSS JOIN v`); err != nil {
 		}(w)
 	}
 
-	// Dedicated foreground pure-read sampling workers (4 readers + 2 fg writers + 1 bg writer = 7 <= 8 pool conns).
+	// Dedicated foreground pure-read sampling workers (2 readers + 1 fg writer + 1 bg writer = 4 <= 8 pool conns,
+	// matching 4-core hosts cleanly without self-induced OS scheduler starvation).
 	var fgReadWG sync.WaitGroup
 	for w := range fgReadWorkers {
 		fgReadWG.Add(1)
