@@ -89,6 +89,9 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 			if hasUnbalancedOrCrossingBrackets(rawTitle) {
 				continue
 			}
+			if !isWindowed && !spanHasCleanWordBoundary(cleanRaw, rawTitle, true) {
+				continue
+			}
 			cleaned := cleanMicroTitleCandidate(rawTitle)
 			if cleaned == "" {
 				continue
@@ -156,6 +159,9 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 			if hasUnbalancedOrCrossingBrackets(rawAlt) {
 				continue
 			}
+			if !isWindowed && !spanHasCleanWordBoundary(cleanRaw, rawAlt, true) {
+				continue
+			}
 			cleaned := cleanMicroTitleCandidate(rawAlt)
 			if cleaned == "" {
 				continue
@@ -194,8 +200,21 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 			}
 		}
 	}
+	// On unbracketed "Author - Title" strings, Head A frequently mislabels the right-hand
+	// title (or fragments inside "TitleA×TitleB", "Title -Sub-", "Title1 / Title2") as Authors.
+	// Reject any Head A author token that originates strictly from the right side of " - ".
+	var unbracketedDashLeftKey, unbracketedDashRightKey string
+	if len(base.Authors) == 0 && !strings.ContainsAny(cleanRaw, "[]【】") && strings.Contains(cleanRaw, " - ") {
+		if dParts := strings.SplitN(cleanRaw, " - ", 2); len(dParts) == 2 {
+			unbracketedDashLeftKey = NormalizeMatchKey(dParts[0])
+			unbracketedDashRightKey = NormalizeMatchKey(dParts[1])
+		}
+	}
 	for _, rawAuthor := range micro.Authors {
 		if hasUnbalancedOrCrossingBrackets(rawAuthor) {
+			continue
+		}
+		if !isWindowed && !spanHasCleanWordBoundary(cleanRaw, rawAuthor, false) {
 			continue
 		}
 		for _, a := range splitMicroAuthorSpan(ToSimplified(rawAuthor)) {
@@ -205,6 +224,12 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 			}
 			if len(bareBilingualTitleKeys) > 0 {
 				if _, isBilingualHalf := bareBilingualTitleKeys[NormalizeMatchKey(trimmedA)]; isBilingualHalf {
+					continue
+				}
+			}
+			if unbracketedDashRightKey != "" {
+				ak := NormalizeMatchKey(trimmedA)
+				if ak != "" && strings.Contains(unbracketedDashRightKey, ak) && !strings.Contains(unbracketedDashLeftKey, ak) {
 					continue
 				}
 			}
@@ -447,6 +472,74 @@ func anyCandidateHasIssue(candidates []string, want MagazineIssue) bool {
 		}
 	}
 	return false
+}
+
+func sameScriptWordPair(a, b rune) bool {
+	isASCIIWord := func(r rune) bool {
+		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+	}
+	if isASCIIWord(a) && isASCIIWord(b) {
+		return true
+	}
+	if unicode.Is(unicode.Han, a) && unicode.Is(unicode.Han, b) {
+		return true
+	}
+	if unicode.Is(unicode.Hiragana, a) && unicode.Is(unicode.Hiragana, b) {
+		return true
+	}
+	if unicode.Is(unicode.Katakana, a) && unicode.Is(unicode.Katakana, b) {
+		return true
+	}
+	if unicode.Is(unicode.Hangul, a) && unicode.Is(unicode.Hangul, b) {
+		return true
+	}
+	return false
+}
+
+// spanHasCleanWordBoundary rejects Head A BIO-tag spans sliced mid-word inside cleanRaw
+// (e.g. "GRANDB" out of "GRANDBLUE", "欢迎加入N" out of "欢迎加入NHK！", "交响" out of
+// "交响情人梦") while preserving tight bracket/script boundaries ("TCA0255[Title]",
+// "死神BLEACH"). When allowTrailingCJKStatus is true, title spans ending right before
+// a CJK completion/volume marker ("完/全/卷/册/话/版") remain allowed.
+func spanHasCleanWordBoundary(cleanRaw, span string, allowTrailingCJKStatus bool) bool {
+	sTrim := strings.TrimSpace(span)
+	if sTrim == "" {
+		return false
+	}
+	rawRunes := []rune(ToSimplified(foldUnicodeConfusables(cleanRaw)))
+	spanRunes := []rune(ToSimplified(foldUnicodeConfusables(sTrim)))
+	if len(spanRunes) == 0 || len(spanRunes) > len(rawRunes) {
+		return true
+	}
+	foundAny := false
+	for i := 0; i <= len(rawRunes)-len(spanRunes); i++ {
+		match := true
+		for j := 0; j < len(spanRunes); j++ {
+			if unicode.ToLower(rawRunes[i+j]) != unicode.ToLower(spanRunes[j]) {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		foundAny = true
+		leftBroken := i > 0 && sameScriptWordPair(rawRunes[i-1], spanRunes[0])
+		rightIdx := i + len(spanRunes)
+		rightBroken := false
+		if rightIdx < len(rawRunes) && sameScriptWordPair(spanRunes[len(spanRunes)-1], rawRunes[rightIdx]) {
+			nextR := rawRunes[rightIdx]
+			if allowTrailingCJKStatus && strings.ContainsRune("完全卷册冊话話集版第", nextR) {
+				rightBroken = false
+			} else {
+				rightBroken = true
+			}
+		}
+		if !leftBroken && !rightBroken {
+			return true
+		}
+	}
+	return !foundAny
 }
 
 func pickMicroPublisher(pubs []string) string {

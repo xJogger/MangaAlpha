@@ -10234,6 +10234,7 @@ test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, AbortController can
   const originalWorker = globalThis.Worker;
   const originalWindow = globalThis.window;
   const originalGetComputedStyle = globalThis.getComputedStyle;
+  const originalFetch = globalThis.fetch;
   let workerSpawnCount = 0;
   let workerTerminateCount = 0;
   let workerOutcome = 'rejected';
@@ -10248,6 +10249,7 @@ test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, AbortController can
     getComputedStyle: () => ({ objectFit: 'contain', objectPosition: '50% 50%' }),
   };
   globalThis.getComputedStyle = globalThis.window.getComputedStyle;
+  globalThis.fetch = async () => ({ ok: false, status: 404 });
   globalThis.document = {
     createElement() {
       const c = { width: 0, height: 0 };
@@ -10384,6 +10386,7 @@ test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, AbortController can
     globalThis.Worker = originalWorker;
     globalThis.window = originalWindow;
     globalThis.getComputedStyle = originalGetComputedStyle;
+    globalThis.fetch = originalFetch;
     restoreHardware();
   }
 
@@ -10475,15 +10478,54 @@ test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, AbortController can
     assert.equal(stage4GuidedCalls, 0, 'stage3Only must execute 0 Stage-4 HD Guided Filter calls');
   }
 
-  // 6. ReaderBubbleMagnifier source wiring for C6 180ms prewarm, per-cycle AbortController cancel, & contextmenu pass-through.
+  // 6. ReaderBubbleMagnifier source wiring for C6 180ms prewarm, per-cycle AbortController cancel, pre-Stage-3 openLocalAt gate, & contextmenu pass-through.
   assert.match(magnifierSrc, /STAGE3_PREWARM_DELAY_MS/);
   assert.match(magnifierSrc, /STAGE3_PREWARM_MOVE_TOLERANCE_PX/);
   assert.match(magnifierSrc, /prewarmAbortController\s*:\s*AbortController\s*\|\s*null/);
   assert.match(magnifierSrc, /prewarmAbortController\.abort\(\)/);
-  assert.match(magnifierSrc, /prewarmStage3VerdictForImage\s*\([\s\S]*?signal:\s*controller\.signal/);
+  assert.match(magnifierSrc, /prewarmStage3VerdictForImage\s*\([\s\S]*?signal:\s*controller\s*\?\s*controller\.signal/);
   assert.match(magnifierSrc, /shouldAllowContextMenuPassThroughFromVerdict\s*\(/);
   assert.match(magnifierSrc, /event\.touches\.length\s*>\s*1/);
   assert.match(magnifierSrc, /addEventListener\(\s*'scroll'\s*,\s*handlePrewarmScroll/);
+  assert.match(magnifierSrc, /probeStage3VerdictForImage\s*\(/);
+  assert.match(magnifierSrc, /inFlightPrewarmRef/);
+  assert.match(magnifierSrc, /isImageDrawableSync\s*\(/);
+});
+
+test('WebKit undecoded img guard: isImageDrawableSync distinguishes alpha=0 undecoded surfaces from decoded images and mock nodes', async () => {
+  const { isImageDrawableSync } = await servicePromise;
+  const origDoc = globalThis.document;
+  let mockAlpha = 0;
+  globalThis.document = {
+    createElement() {
+      const c = { width: 0, height: 0 };
+      c.getContext = () => ({
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => {
+          const data = new Uint8ClampedArray(w * h * 4);
+          if (mockAlpha > 0) {
+            for (let i = 3; i < data.length; i += 4) data[i] = mockAlpha;
+          }
+          return { data };
+        },
+      });
+      return c;
+    },
+  };
+  try {
+    // Mock image without decode() always returns true so Node unit tests remain unaffected.
+    assert.equal(isImageDrawableSync({ complete: true, naturalWidth: 2000, naturalHeight: 2872 }), true);
+    // Browser image with decode() and alpha=0 surface -> undecoded (false).
+    mockAlpha = 0;
+    assert.equal(isImageDrawableSync({ complete: true, naturalWidth: 2000, naturalHeight: 2872, decode: async () => {} }), false);
+    // Browser image with decode() and alpha=255 surface -> decoded (true).
+    mockAlpha = 255;
+    assert.equal(isImageDrawableSync({ complete: true, naturalWidth: 2000, naturalHeight: 2872, decode: async () => {} }), true);
+    // Incomplete image -> false.
+    assert.equal(isImageDrawableSync({ complete: false, naturalWidth: 0, naturalHeight: 0, decode: async () => {} }), false);
+  } finally {
+    globalThis.document = origDoc;
+  }
 });
 
 // ---------------------------------------------------------------------------

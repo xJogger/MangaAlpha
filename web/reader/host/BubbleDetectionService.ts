@@ -533,6 +533,8 @@ export interface NaturalStickerRequestOptions {
     forceTapCenteredRoi?: boolean;
     /** When true, rejects classic 256 fallback masks and accepts ONLY neural MicroUNet outputs. */
     requireNeuralModel?: boolean;
+    /** When true, skips the secondary tapRoi pass after a clean non-bloated primary rejection (halves C6 prewarm latency). */
+    singlePassOnly?: boolean;
     signal?: AbortSignal;
 }
 
@@ -569,6 +571,8 @@ export interface Stage3VerdictRequestOptions {
     forceTapCenteredRoi?: boolean;
     /** When true, rejects classic 256 fallback masks and accepts ONLY neural MicroUNet outputs. */
     requireNeuralModel?: boolean;
+    /** When true, skips the secondary tapRoi pass after a clean non-bloated primary rejection (halves C6 prewarm latency). */
+    singlePassOnly?: boolean;
     signal?: AbortSignal;
 }
 
@@ -1338,6 +1342,40 @@ interface RgbaRegion {
     height: number;
     rgba: Uint8ClampedArray;
     scale: number;
+}
+
+/**
+ * Fast (~0.02 ms) synchronous check for whether a browser `<img>` has already decoded
+ * pixels into its 2D canvas backing surface. On WebKit GTK / Safari, freshly-navigated
+ * large `http://` JPEGs can report `img.complete && naturalWidth > 0` while `drawImage()`
+ * still writes zero pixels (`alpha === 0`). Returns `true` for mock test images lacking
+ * `decode()` so Node unit tests remain unaffected.
+ */
+export function isImageDrawableSync(img: HTMLImageElement): boolean {
+    if (!img || !img.complete || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) return false;
+    if (typeof img.decode !== 'function' || typeof document === 'undefined') return true;
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 16;
+    const context = canvas.getContext('2d', { alpha: true, willReadFrequently: true });
+    if (!context) {
+        canvas.width = 0;
+        canvas.height = 0;
+        return true;
+    }
+    try {
+        context.drawImage(img, 0, 0, img.naturalWidth, img.naturalHeight, 0, 0, 16, 16);
+        const data = context.getImageData(0, 0, 16, 16).data;
+        for (let i = 3; i < data.length; i += 16) {
+            if (data[i] > 0) return true;
+        }
+        return false;
+    } catch {
+        return true;
+    } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+    }
 }
 
 function readRegion(
@@ -2167,6 +2205,65 @@ export function detectClickCandidateSync(
                 });
                 if (rescued) {
                     return { bubbles: [rescued], index: 0 };
+                }
+            }
+            // High-res 768px local-crop Tier-2 retry when 960px full-page downscale blurred out
+            // a small high-contrast bubble (e.g. smooth oval on dark sofa). Strict score >= 0.70
+            // avoids false C4 blank-tap intercepts while matching LP local-crop recall.
+            if (!seed) {
+                const localRegion = readRegion(sourceImg, sx, sy, sw, sh, 768);
+                if (localRegion) {
+                    if (needsUninvert) {
+                        uninvertRgbaInPlace(localRegion.rgba);
+                    }
+                    const localRefMetrics = computeReferencePageMetrics(
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        localRegion.width,
+                        localRegion.height,
+                        sourceDims.width,
+                        sourceDims.height,
+                    );
+                    const tapLocalX = ((origPoint.x - sx) / Math.max(1, sw)) * localRegion.width;
+                    const tapLocalY = ((origPoint.y - sy) / Math.max(1, sh)) * localRegion.height;
+                    const localSeed = mainThreadWasm.detectLocalSeedRgba(
+                        localRegion.rgba,
+                        localRegion.width,
+                        localRegion.height,
+                        tapLocalX,
+                        tapLocalY,
+                        {
+                            allowFallback: false,
+                            scoreThreshold: 0.7,
+                            referencePageArea: localRefMetrics.referencePageArea,
+                            physicalEdgeMask: localRefMetrics.physicalEdgeMask,
+                        },
+                    );
+                    if (localSeed) {
+                        const lScaleX = sw / Math.max(1, localRegion.width);
+                        const lScaleY = sh / Math.max(1, localRegion.height);
+                        const mappedLocalSeed: BubbleCandidate = {
+                            ...localSeed,
+                            rect: {
+                                x: (sx + localSeed.rect.x * lScaleX) / toOrigX,
+                                y: (sy + localSeed.rect.y * lScaleY) / toOrigY,
+                                w: (localSeed.rect.w * lScaleX) / toOrigX,
+                                h: (localSeed.rect.h * lScaleY) / toOrigY,
+                            },
+                        };
+                        const rescuedLocal = evaluateSingleTapTier2RescueCandidate(mappedLocalSeed, point.x, point.y, {
+                            displayStyle,
+                            wasmReady: true,
+                            unetReady,
+                            circuitBroken: sessionCircuitBroken,
+                            toleranceNatural: tolerance,
+                        });
+                        if (rescuedLocal) {
+                            return { bubbles: [rescuedLocal], index: 0 };
+                        }
+                    }
                 }
             }
         } catch (error) {
@@ -3109,7 +3206,7 @@ export async function probeStage3VerdictForImage(
                 isHalfPanelSwallowRect(result.tightNaturalRect, sourceDims.width, sourceDims.height),
         );
         if (
-            (!result || oversizedHalfPanelSwallow) &&
+            ((!result && !options.singlePassOnly) || oversizedHalfPanelSwallow) &&
             !isStale() &&
             modelBytes !== null &&
             tapRoi !== null &&
@@ -3362,6 +3459,7 @@ export async function prewarmStage3VerdictForImage(
             bubbleRect: candidate.rect,
             tapPoint: point,
             bubbleKind: candidate.kind,
+            singlePassOnly: true,
             signal: options?.signal,
         });
         if (isAborted()) return null;

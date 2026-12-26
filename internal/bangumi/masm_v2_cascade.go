@@ -74,8 +74,11 @@ var (
 	// When a folder carries one of these markers while the candidate is a regular
 	// commercial Bangumi manga entry (without matching doujin/event cues), hard-cap
 	// confidence well below AutoMatchMinConfidence to guarantee 0 OOD misbinds.
-	reDoujinEventOOD = regexp.MustCompile(`(?i)(?:^|[\s\[\]【】()（）_·\-/])(?:c(?:[789]\d|10\d|11\d)|comic\s*1(?:☆\d+)?|comitia\s*\d*|suncre\s*\d*|sc\s*\d{2,3}|例大祭\s*\d*|红楼梦\s*\d*|紅樓夢\s*\d*|秋季例大祭|博丽神社|博麗神社|ff\s*[234]\d|pf\s*[234]\d|cwt\s*[3-7]\d|fanbox|fantia|patreon|pixiv|dlsite|skeb|同人|同人志|同人誌|同人本|cg集|cg包|无修同人|無修同人|c\d{2,3}同人)(?:$|[\s\[\]【】()（）_·\-/])`)
-	reExplicitYear   = regexp.MustCompile(`(?:^|[^0-9])(19[5-9]\d|20[0-3]\d)(?:[^0-9]|$)`)
+	reDoujinEventOOD           = regexp.MustCompile(`(?i)(?:^|[\s\[\]【】()（）_·\-/])(?:c(?:[789]\d|10\d|11\d)|comic\s*1(?:☆\d+)?|comitia\s*\d*|suncre\s*\d*|sc\s*\d{2,3}|例大祭\s*\d*|红楼梦\s*\d*|紅樓夢\s*\d*|秋季例大祭|博丽神社|博麗神社|ff\s*[234]\d|pf\s*[234]\d|cwt\s*[3-7]\d|fanbox|fantia|patreon|pixiv|dlsite|skeb|同人|同人志|同人誌|同人本|cg集|cg包|无修同人|無修同人|c\d{2,3}同人)(?:$|[\s\[\]【】()（）_·\-/])`)
+	reExplicitConventionOOD    = regexp.MustCompile(`(?i)(?:^|[\s\[\]【】()（）_·\-/])(?:c(?:[789]\d|10\d|11\d)|comic\s*1(?:☆\d+)?|comitia\s*\d*|suncre\s*\d*|sc\s*\d{2,3}|例大祭\s*\d*|红楼梦\s*\d*|紅樓夢\s*\d*|秋季例大祭|博丽神社|博麗神社|ff\s*[234]\d|pf\s*[234]\d|cwt\s*[3-7]\d|fanbox|fantia|patreon|pixiv|dlsite|skeb|cg集|cg包|c\d{2,3}同人)(?:$|[\s\[\]【】()（）_·\-/])`)
+	reArtbookOrMagazineOOD     = regexp.MustCompile(`(?i)(?:^|[\s\[\]【】()（）_·\-/])(?:公式画集|原画集|插画集|画集|art\s*book|illustrations?|visual\s*book|fan\s*book|公式书|设定集|资料集|杂志)(?:$|[\s\[\]【】()（）_·\-/])`)
+	reCandArtbookOrMagazineCue = regexp.MustCompile(`(?i)(?:画集|画册|插画|原画|art\s*book|illustrations?|visual\s*book|fan\s*book|公式|设定集|资料集|导读|手册|杂志|magazine|月号|月刊|周刊|季刊)`)
+	reExplicitYear             = regexp.MustCompile(`(?:^|[^0-9])(19[5-9]\d|20[0-3]\d)(?:[^0-9]|$)`)
 )
 
 // HasExplicitDoujinOODMarker reports whether rawName carries an explicit doujin
@@ -88,23 +91,70 @@ func HasExplicitDoujinOODMarker(rawName string) bool {
 	return reDoujinEventOOD.MatchString(s)
 }
 
+// HasExplicitConventionOODMarker reports whether rawName carries a hard event/platform
+// code (e.g. C103, COMITIA, 例大祭, Fanbox, DLsite) that must never be bypassed by a
+// loose Bangumi user tag such as "官方同人".
+func HasExplicitConventionOODMarker(rawName string) bool {
+	s := ToSimplified(foldUnicodeConfusables(strings.TrimSpace(rawName)))
+	if s == "" {
+		return false
+	}
+	return reExplicitConventionOOD.MatchString(s)
+}
+
+// HasExplicitArtbookOrMagazineOODMarker reports whether rawName explicitly designates
+// an artbook, illustration/visual book, guidebook, or magazine issue.
+func HasExplicitArtbookOrMagazineOODMarker(rawName string) bool {
+	s := ToSimplified(foldUnicodeConfusables(strings.TrimSpace(rawName)))
+	if s == "" {
+		return false
+	}
+	return reArtbookOrMagazineOOD.MatchString(s)
+}
+
 // candidateLooksDoujinOrEvent reports whether a Bangumi candidate itself is tagged
-// as a doujinshi/event release.
-func candidateLooksDoujinOrEvent(cand SubjectCandidate) bool {
+// as a doujinshi/event release. When strictConvention is true (explicit event code like
+// C103), loose Bangumi user tags such as "官方同人" do NOT exempt a regular commercial entry.
+func candidateLooksDoujinOrEvent(cand SubjectCandidate, strictConvention bool) bool {
 	if cand.Platform == 1005 { // 同人
 		return true
 	}
-	for _, g := range cand.Genres {
-		if strings.Contains(ToSimplified(g), "同人") {
+	if !strictConvention {
+		for _, g := range cand.Genres {
+			if strings.Contains(ToSimplified(g), "同人") {
+				return true
+			}
+		}
+		for _, t := range cand.Tags {
+			if strings.Contains(ToSimplified(t), "同人") {
+				return true
+			}
+		}
+	}
+	return HasExplicitDoujinOODMarker(cand.Name + " " + cand.NameCN)
+}
+
+// candidateLooksArtbookOrMagazine reports whether a Bangumi candidate itself is an
+// artbook, fanbook, guidebook, or magazine entry rather than the main commercial comic.
+func candidateLooksArtbookOrMagazine(cand SubjectCandidate) bool {
+	if cand.Platform == 1003 || cand.Platform == 1004 { // 画集 / 杂志
+		return true
+	}
+	if reCandArtbookOrMagazineCue.MatchString(ToSimplified(cand.Name + " " + cand.NameCN)) {
+		return true
+	}
+	for _, alt := range cand.AlternateTitles {
+		if reCandArtbookOrMagazineCue.MatchString(ToSimplified(alt.Title)) {
 			return true
 		}
 	}
 	for _, t := range cand.Tags {
-		if strings.Contains(ToSimplified(t), "同人") {
+		st := ToSimplified(t)
+		if strings.Contains(st, "画集") || strings.Contains(st, "设定集") || strings.Contains(st, "杂志") {
 			return true
 		}
 	}
-	return HasExplicitDoujinOODMarker(cand.Name + " " + cand.NameCN)
+	return false
 }
 
 // extractFirstValidYear extracts a plausible publication/release year (1950..2035).

@@ -845,6 +845,46 @@ func isEmptyLibraryProviderShellCall(call *ast.CallExpr) bool {
 	}
 }
 
+func isProviderTargetExpr(expr ast.Expr) (target string, allowEmptyLit bool, ok bool) {
+	for {
+		paren, isParen := expr.(*ast.ParenExpr)
+		if !isParen {
+			break
+		}
+		expr = paren.X
+	}
+	switch e := expr.(type) {
+	case *ast.SelectorExpr:
+		if e.Sel.Name == "ProviderType" {
+			return ".ProviderType", true, true
+		}
+	case *ast.CallExpr:
+		if sel, isSel := e.Fun.(*ast.SelectorExpr); isSel && sel.Sel.Name == "EffectiveProvider" && len(e.Args) == 0 {
+			return ".EffectiveProvider()", false, true
+		}
+	}
+	return "", false, false
+}
+
+func providerStringLitValue(expr ast.Expr) (string, bool) {
+	for {
+		paren, isParen := expr.(*ast.ParenExpr)
+		if !isParen {
+			break
+		}
+		expr = paren.X
+	}
+	lit, ok := expr.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	val, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		return lit.Value, true
+	}
+	return val, true
+}
+
 func scanProviderCapabilityDisciplineViolations(fset *token.FileSet, relFile string, src any) ([]string, error) {
 	f, err := parser.ParseFile(fset, relFile, src, 0)
 	if err != nil {
@@ -869,6 +909,34 @@ func scanProviderCapabilityDisciplineViolations(fset *token.FileSet, relFile str
 			} else if name, ok := isProviderEnumExpr(node.Y); ok {
 				line := fset.Position(node.Pos()).Line
 				violations = append(violations, fmt.Sprintf("%s:%d: forbidden raw provider comparison ... %s %s (use Library.Caps() / providercap.Spec)", relFile, line, node.Op, name))
+			} else if target, allowEmpty, ok := isProviderTargetExpr(node.X); ok {
+				if lit, isLit := providerStringLitValue(node.Y); isLit && (!allowEmpty || lit != "") {
+					line := fset.Position(node.Pos()).Line
+					violations = append(violations, fmt.Sprintf("%s:%d: forbidden raw provider string literal comparison %s %s %q (use Library.Caps() / providercap.Spec)", relFile, line, target, node.Op, lit))
+				}
+			} else if target, allowEmpty, ok := isProviderTargetExpr(node.Y); ok {
+				if lit, isLit := providerStringLitValue(node.X); isLit && (!allowEmpty || lit != "") {
+					line := fset.Position(node.Pos()).Line
+					violations = append(violations, fmt.Sprintf("%s:%d: forbidden raw provider string literal comparison %q %s %s (use Library.Caps() / providercap.Spec)", relFile, line, lit, node.Op, target))
+				}
+			}
+		case *ast.SwitchStmt:
+			if !checkBranches || node.Tag == nil || node.Body == nil {
+				return true
+			}
+			if target, _, ok := isProviderTargetExpr(node.Tag); ok {
+				for _, stmt := range node.Body.List {
+					cc, isCC := stmt.(*ast.CaseClause)
+					if !isCC {
+						continue
+					}
+					for _, expr := range cc.List {
+						if lit, isLit := providerStringLitValue(expr); isLit {
+							line := fset.Position(expr.Pos()).Line
+							violations = append(violations, fmt.Sprintf("%s:%d: forbidden raw provider string literal switch case %q on %s (use Library.Caps() / providercap.Spec)", relFile, line, lit, target))
+						}
+					}
+				}
 			}
 		case *ast.CaseClause:
 			if !checkBranches {
@@ -985,6 +1053,43 @@ func bad(lib database.Library) bool {
 	return lib.EffectiveProvider() == database.ProviderUnion
 }`,
 				wantCount: 1,
+			},
+			{
+				name:    "upper business package comparing ProviderType or EffectiveProvider against string literals fails",
+				relFile: "internal/pipeline/bad_lit.go",
+				src: `package pipeline
+import "github.com/xJogger/fake-komga-115/internal/database"
+func bad(lib database.Library) bool {
+	if lib.EffectiveProvider() == "remote_ma" {
+		return false
+	}
+	if "" != lib.EffectiveProvider() {
+		return true
+	}
+	if lib.ProviderType == "local" {
+		return true
+	}
+	switch lib.ProviderType {
+	case "115", "":
+		return false
+	}
+	switch lib.EffectiveProvider() {
+	case "suwayomi":
+		return false
+	}
+	return true
+}`,
+				wantCount: 6,
+			},
+			{
+				name:    "emptiness check on ProviderType field is allowed",
+				relFile: "internal/fswatch/ok_empty.go",
+				src: `package fswatch
+type ev struct { ProviderType string }
+func ok(e ev) bool {
+	return e.ProviderType == ""
+}`,
+				wantCount: 0,
 			},
 			{
 				name:    "upper business package using Caps() is allowed",
