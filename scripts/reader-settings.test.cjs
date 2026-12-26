@@ -5,10 +5,24 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(path.join(__dirname, '../web/reader/host/KomgaHostBridge.ts'), 'utf8')
-  .replace(/^import .*;$/gm, '')
-  .replace(/^export /gm, '');
-const bridgeScript = new vm.Script(stripTypeScriptTypes(source) + '\nglobalThis.bridge = KomgaHostBridge;');
+const bridgeFiles = [
+  'ReaderPageUrlPolicy.ts',
+  'ReaderProgressAndStorageSync.ts',
+  'KomgaGraphqlShim.ts',
+  'KomgaHostBridge.ts',
+];
+function stripBridgeModuleSyntax(ts) {
+  return ts
+    .replace(/^import[\s\S]*?from\s+['"][^'"]+['"];?\s*$/gm, '')
+    .replace(/^export\s+(?:type\s+)?\{[\s\S]*?\}(?:\s+from\s+['"][^'"]+['"])?;?\s*$/gm, '')
+    .replace(/^export\s+(?=(?:const|let|var|function|class|interface|type|enum|async)\b)/gm, '');
+}
+const source = bridgeFiles
+  .map((name) => stripBridgeModuleSyntax(fs.readFileSync(path.join(__dirname, '../web/reader/host', name), 'utf8')))
+  .join('\n');
+const bridgeScript = new vm.Script(
+  stripTypeScriptTypes(source) + '\nglobalThis.bridge = KomgaHostBridge;\nglobalThis.RawLocalStorage = RawLocalStorage;',
+);
 const globalSetting = 'webui.reader.globalMeta';
 const seriesSetting = 'webui.reader.series.example';
 const pendingKey = 'fk115_reader_pending_meta_v1:u:reader';
@@ -117,8 +131,10 @@ test('built settings share the reader theme and reserve fullscreen for the readi
   assert.match(theme, /createAndSetTheme\(\s+themeMode,/);
   assert.match(theme, /MediaQuery\.listenToSystemThemeChange\(setSystemThemeMode\)/);
   const themeCreator = read('theme/services/ThemeCreator.ts');
-  assert.match(themeCreator, /const \{ colorSchemes, \.\.\.baseTheme \} = createAppColorTheme/);
-  assert.match(themeCreator, /const palette = \{ .* mode \}/);
+  const routingThemePatch = fs.readFileSync(path.join(readerBuild, 'src/host/patches/ReaderRoutingAndThemePatch.ts'), 'utf8');
+  assert.match(themeCreator, /resolveSingleColorSchemeThemeOptions\(createAppColorTheme/);
+  assert.match(routingThemePatch, /const \{ colorSchemes, \.\.\.baseTheme \} = appColorTheme/);
+  assert.match(routingThemePatch, /const palette = \{ .* mode \}/);
   assert.match(themeCreator, /deepmerge\(themeOptions, \{/);
   const tabs = settings('components/ReaderSettingsTabs.tsx');
   assert.match(tabs, /resolveOverlayMode\(settings\.overlayMode, isTouchDevice\)/);
@@ -482,6 +498,7 @@ function readerNavHarness(options = {}) {
     AbortController,
     setTimeout,
     clearTimeout,
+    crypto,
     console,
   });
   bridgeScript.runInContext(context);
@@ -1093,14 +1110,16 @@ test('standalone settings exit reuses the entry history only for the matching pa
 
 test('reader source avoids assign-based exits and patches every upstream exit surface', () => {
   const applyHost = fs.readFileSync(path.join(repo, 'web/reader/apply-host.py'), 'utf8');
+  const routingPatch = fs.readFileSync(path.join(repo, 'web/reader/host/patches/ReaderRoutingAndThemePatch.ts'), 'utf8');
   assert.doesNotMatch(readerApp, /window\.location\.assign\(/);
   assert.doesNotMatch(applyHost, /window\.location\.assign\(/);
+  assert.doesNotMatch(routingPatch, /window\.location\.assign\(/);
   assert.match(applyHost, /ReaderNavBarDesktopMetadata\.tsx/);
   assert.match(applyHost, /ReaderOverlayHeaderMobile\.tsx/);
   assert.match(applyHost, /ReaderTransitionPage\.tsx/);
   assert.match(applyHost, /const handleBack = ReaderService\.useExit\(\);/);
-  assert.match(applyHost, /void KomgaHostBridge\.exitToPrevious\(seriesId\);/);
-  assert.match(applyHost, /void KomgaHostBridge\.exitToSeries\(seriesId\);/);
+  assert.match(applyHost, /void KomgaHostBridge\.exitToPrevious\(/);
+  assert.match(routingPatch, /void KomgaHostBridge\.exitToSeries\(seriesId\);/);
 });
 
 test('returning manually from #hash to an untagged React Router entry resets hashDepth', async () => {
@@ -1462,11 +1481,14 @@ test('EPUB per-volume readingDirectionHint respects series lock priority and upd
 
 test('built reader integrates EPUBUnsupportedCard and reactive per-chapter reading direction', { skip: builtReaderOnly }, () => {
   const viewer = fs.readFileSync(path.join(readerBuild, 'src/features/reader/viewer/ReaderChapterViewer.tsx'), 'utf8');
-  assert.match(viewer, /EPUBUnsupportedCard/);
+  const viewerPatch = fs.readFileSync(path.join(readerBuild, 'src/host/patches/ReaderViewerHostPatch.tsx'), 'utf8');
+  assert.match(viewer, /ChapterEPUBErrorOverlay/);
+  assert.match(viewerPatch, /EPUBUnsupportedCard/);
   assert.match(viewer, /KomgaHostBridge\.getChapterEPUBError\(chapterId, pagesResponse\.error\)/);
   const settingsHook = fs.readFileSync(path.join(readerBuild, 'src/features/reader/hooks/useReaderSetSettingsState.ts'), 'utf8');
+  const settingsPatch = fs.readFileSync(path.join(readerBuild, 'src/host/patches/ReaderSettingsHostPatch.tsx'), 'utf8');
   assert.match(settingsHook, /KomgaHostBridge\.subscribeChapterDirection/);
-  assert.match(settingsHook, /KomgaHostBridge\.resolveEffectiveReadingDirection/);
+  assert.match(settingsPatch, /KomgaHostBridge\.resolveEffectiveReadingDirection/);
 });
 
 test('KomgaHostBridge P1-1: records serverBaselineUpdatedAt and serverClockOffsetMs, survives +60s NAS skew, and sends baseline header on replay', async () => {
@@ -2074,17 +2096,22 @@ test('built reader mounts canonical /series/:seriesId/book/:bookId routes withou
   assert.match(readerApp, /data-legacy-reader-route-card="true"/);
 
   const appRoutes = fs.readFileSync(path.join(readerBuild, 'src/base/AppRoute.constants.ts'), 'utf8');
+  const routingPatch = fs.readFileSync(path.join(readerBuild, 'src/host/patches/ReaderRoutingAndThemePatch.ts'), 'utf8');
+  const viewerPatch = fs.readFileSync(path.join(readerBuild, 'src/host/patches/ReaderViewerHostPatch.tsx'), 'utf8');
   assert.match(appRoutes, /match:\s*'\/series\/:seriesId\/book\/:bookId\/\*'/);
-  assert.match(appRoutes, /KomgaHostBridge\.resolveBookRoute\(/);
+  assert.match(appRoutes, /resolveReaderRoutePath\(/);
+  assert.match(routingPatch, /KomgaHostBridge\.resolveBookRoute\(/);
 
   const backHook = fs.readFileSync(path.join(readerBuild, 'src/base/hooks/useBackButton.ts'), 'utf8');
   assert.match(backHook, /series\\\/\[\^\/\]\+\\\/book\\\/\[\^\/\]\+/);
 
   const readerScreen = fs.readFileSync(path.join(readerBuild, 'src/features/reader/screens/Reader.tsx'), 'utf8');
-  assert.match(readerScreen, /KomgaHostBridge\.resolveMemoryIds\(/);
+  assert.match(readerScreen, /resolveReaderParams\(/);
+  assert.match(routingPatch, /KomgaHostBridge\.resolveMemoryIds\(/);
 
   const readerViewer = fs.readFileSync(path.join(readerBuild, 'src/features/reader/viewer/ReaderViewer.tsx'), 'utf8');
-  assert.match(readerViewer, /KomgaHostBridge\.resolveMemoryIds\(/);
+  assert.match(readerViewer, /useReaderSettingsReturnAndResume\(/);
+  assert.match(viewerPatch, /resolveReaderParams\(/);
 });
 
 test('shelf init detects non-TSID legacy pending progress keys and flushes immediately via flushPendingProgress', async () => {
@@ -2159,4 +2186,102 @@ test('shelf init detects non-TSID legacy pending progress keys and flushes immed
   assert.equal(apiCalls[0].opts.method, 'PATCH');
   assert.equal(localMap.has(storageKey), false);
   assert.equal(ctx.hasLegacyPendingProgressKeys('u1'), false);
+});
+
+test('RawLocalStorage safe facade preserves non-JSON unprefixed keys (anti-delete) and handles storage failures', async () => {
+  const store = new Map([
+    ['fk115_theme_mode', 'dark'],
+    ['fk115_ui_lang', 'zh-CN'],
+    ['fk115_reader_pending_progress_v1:u1', '{"B1":{"page":4}}'],
+    ['fk115_reader_pending_progress_v1:corrupt', 'not-valid-json{'],
+  ]);
+  const removedKeys = [];
+  const fakeStorage = {
+    get length() { return store.size; },
+    key: (i) => Array.from(store.keys())[i] ?? null,
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: (k) => { removedKeys.push(k); store.delete(k); },
+  };
+  const win = Object.assign(new EventTarget(), {
+    localStorage: fakeStorage,
+    location: { origin: 'https://alpha.test', pathname: '/reader/series/S1/book/B1', search: '', hash: '' },
+    history: { length: 1, state: null, back() {}, go() {}, replaceState() {} },
+  });
+  const ctx = {
+    window: win,
+    localStorage: fakeStorage,
+    document: Object.assign(new EventTarget(), { visibilityState: 'visible', referrer: '' }),
+    navigator: { sendBeacon: () => true },
+    URL,
+    URLSearchParams,
+    Headers,
+    Response,
+    AbortController,
+    Event,
+    CustomEvent,
+    fetch: async (url) => {
+      if (url === '/api/v2/users/me') return Response.json({ id: 'u1' }, { headers: { 'X-FK115-User-Id': 'u1' } });
+      if (url === '/admin/api/me' || url === '/admin/api/me/preferences') {
+        return Response.json({
+          user: { id: 'u1' },
+          preferences: { lowBandwidthMode: false, lowBandwidthEffective: false, lowBandwidthPolicy: 'user' },
+        });
+      }
+      return new Response(null, { status: 404 });
+    },
+    setTimeout,
+    clearTimeout,
+    crypto,
+    console,
+  };
+  bridgeScript.runInNewContext(ctx);
+  // §6.6 startup may only clear the retired legacy fk115_reader_series_map_v2 key, never active unprefixed keys.
+  assert.deepEqual(removedKeys, ['fk115_reader_series_map_v2']);
+  removedKeys.length = 0;
+
+  const { RawLocalStorage, bridge } = ctx;
+  assert.ok(RawLocalStorage && typeof RawLocalStorage.get === 'function' && typeof RawLocalStorage.getItem === 'function');
+  assert.equal(RawLocalStorage.get('fk115_theme_mode'), 'dark');
+  assert.equal(RawLocalStorage.getItem('fk115_ui_lang'), 'zh-CN');
+  assert.deepEqual(structuredClone(RawLocalStorage.readJSON('fk115_reader_pending_progress_v1:u1', null)), { B1: { page: 4 } });
+
+  // Reading malformed JSON or plain text via readJSON MUST NOT delete the underlying key (anti-delete contract).
+  assert.equal(RawLocalStorage.readJSON('fk115_theme_mode', null), null);
+  assert.equal(RawLocalStorage.readJSON('fk115_ui_lang', null), null);
+  assert.equal(RawLocalStorage.readJSON('fk115_reader_pending_progress_v1:corrupt', null), null);
+  assert.equal(store.get('fk115_theme_mode'), 'dark');
+  assert.equal(store.get('fk115_ui_lang'), 'zh-CN');
+  assert.equal(store.get('fk115_reader_pending_progress_v1:corrupt'), 'not-valid-json{');
+  assert.deepEqual(removedKeys, []);
+
+  assert.deepEqual(
+    Array.from(RawLocalStorage.keysWithPrefix('fk115_reader_pending_progress_v1:')).sort(),
+    ['fk115_reader_pending_progress_v1:corrupt', 'fk115_reader_pending_progress_v1:u1'],
+  );
+
+  // Thin-facade compatibility: KomgaHostBridge delegates page URL generation & low-bandwidth options cleanly.
+  await bridge.saveLowBandwidth(false);
+  const baseUrl = bridge.readerPageURL('/api/v1/books/B1/pages/1', 'B1');
+  assert.equal(baseUrl, 'https://alpha.test/api/v1/books/B1/pages/1?u=u1');
+  assert.equal(bridge.allowLowBandwidthPrompt('B1'), true);
+  bridge.setLowBandwidthSession('B1', true);
+  const lowBwEinkUrl = bridge.readerPageURL('/api/v1/books/B1/pages/1', 'B1', { eink: true });
+  assert.match(lowBwEinkUrl, /\bu=u1\b/);
+  assert.match(lowBwEinkUrl, /\blow_bw=1\b/);
+  assert.match(lowBwEinkUrl, /\beink=1\b/);
+  assert.equal(bridge.isActiveBookTemporaryLowBandwidth(), false);
+
+  // Storage throwing SecurityError/QuotaExceededError degrades gracefully without throwing.
+  win.localStorage = {
+    get length() { throw new Error('blocked'); },
+    key() { throw new Error('blocked'); },
+    getItem() { throw new Error('blocked'); },
+    setItem() { throw new Error('blocked'); },
+    removeItem() { throw new Error('blocked'); },
+  };
+  assert.equal(RawLocalStorage.getItem('fk115_theme_mode'), null);
+  assert.equal(RawLocalStorage.setItem('fk115_theme_mode', 'light'), false);
+  assert.equal(RawLocalStorage.removeItem('fk115_theme_mode'), false);
+  assert.deepEqual(Array.from(RawLocalStorage.keysWithPrefix('fk115_')), []);
 });

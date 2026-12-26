@@ -191,6 +191,23 @@ ui_tsc_checked=false
 if [[ "${IS_REAL_REPO}" -eq 1 && "${NO_RECEIPT}" -eq 0 ]] || grep -q 'OK \[tsc\]:' "${ui_bundle_log}" 2>/dev/null; then
   ui_tsc_checked=true
 fi
+reader_cache_dir="${FK115_READER_CACHE_DIR:-${REPO_ROOT}/.cache/suwayomi-webui}"
+if [[ -f "${REPO_ROOT}/web/reader/apply-host.py" && -d "${reader_cache_dir}" ]]; then
+  shopt -s nullglob
+  reader_cache_tars=("${reader_cache_dir}"/Suwayomi-WebUI-*.tar.gz)
+  shopt -u nullglob
+  if [[ -f "${reader_cache_dir}/package.json" || ${#reader_cache_tars[@]} -gt 0 ]]; then
+    reader_anchors_rc=0
+    (
+      cd "${REPO_ROOT}" \
+        && PYTHONDONTWRITEBYTECODE=1 python3 web/reader/apply-host.py --verify-anchors-only web/reader/host "${reader_cache_dir}"
+    ) || reader_anchors_rc=$?
+    if [[ "${reader_anchors_rc}" -ne 0 ]]; then
+      echo "[FAIL] web/reader/apply-host.py --verify-anchors-only failed (rc=${reader_anchors_rc})" >&2
+      exit "${reader_anchors_rc}"
+    fi
+  fi
+fi
 echo "[PASS] UI bundle & syntax check (${ui_bundle_args[*]}, ui_tsc_checked=${ui_tsc_checked})"
 
 echo "=== [fast_ci 4/12] Node test suites (scripts/*.test.cjs) ==="

@@ -741,13 +741,18 @@ test('reader filter: visible blob URLs are pinned and the CSS filter is kept unt
   assert.match(service, /measureSafeAreaInsets/);
 
   const applyHost = fs.readFileSync(path.join(__dirname, '..', 'web/reader/apply-host.py'), 'utf8');
-  assert.match(applyHost, /filter: overrideSrc \? '' : getCustomFilterString/);
-  assert.match(applyHost, /shouldBypassBakedFilterForPinchZoom/);
-  assert.match(applyHost, /scrollbar\?\.ySize/);
-  assert.match(applyHost, /scrollbar\?\.xSize/);
-  assert.match(applyHost, /useReaderFilterViewport/);
-  assert.match(applyHost, /measureSafeAreaInsets/);
-  assert.match(applyHost, /\(props\.priority \?\? 0\) \+ \(display \|\| isPrimaryPage \? 100 : 0\)/);
+  const pageHook = fs.readFileSync(
+    path.join(__dirname, '..', 'web/reader/host/patches/ReaderPageHostHook.ts'),
+    'utf8',
+  );
+  assert.match(applyHost, /filter:\s*(?:host\.)?overrideSrc \? '' : getCustomFilterString/);
+  assert.match(pageHook, /shouldBypassBakedFilterForPinchZoom/);
+  assert.match(pageHook, /scrollbar\?\.ySize/);
+  assert.match(pageHook, /scrollbar\?\.xSize/);
+  assert.match(pageHook, /useReaderFilterViewport/);
+  assert.match(pageHook, /measureSafeAreaInsets/);
+  assert.match(pageHook, /\(priority \?\? 0\) \+ \(display \|\| isPrimaryPage \? 100 : 0\)/);
+  assert.match(pageHook, /enabled:\s*Boolean\(\s*target\s*&&\s*\(\s*display\s*\|\|\s*shouldLoad\s*\)\s*\)/);
   assert.match(service, /resolveFilterBakeDebounceMs/);
   assert.match(service, /isReaderFilterViewportEqual/);
   assert.match(service, /pinchZoomed/);
@@ -1101,13 +1106,25 @@ test('reader compat: inline polyfill is < 1.8 KB, wired in index.html <head>, an
   assert.equal(/Map\.groupBy/.test(polyfill), false, 'polyfill must not inject Map.groupBy');
 
   const applyHost = fs.readFileSync(path.join(__dirname, '..', 'web/reader/apply-host.py'), 'utf8');
-  assert.match(applyHost, /target:\s*\['es2022',\s*'chrome95',\s*'safari15\.4'\]/);
+  const vitePatch = fs.readFileSync(path.join(__dirname, '..', 'web/reader/host/patches/vite.config.ts'), 'utf8');
+  assert.match(vitePatch, /target:\s*\['es2022',\s*'chrome95',\s*'safari15\.4'\]/);
+  assert.match(applyHost, /"vite\.config\.ts":\s*"vite\.config\.ts"/);
   assert.match(applyHost, /reader-compat-polyfill\.js/);
   assert.match(applyHost, /<script>\{compat_polyfill\}<\/script>/);
-  assert.equal(/reader-compat-polyfill/.test(applyHost.slice(applyHost.indexOf('entry_tsx ='))), false);
+  const indexTsxPatchIdx = applyHost.indexOf('"src/index.tsx"');
+  assert.ok(indexTsxPatchIdx >= 0);
+  const indexTsxBlock = applyHost.slice(indexTsxPatchIdx, applyHost.indexOf('"src/features/theme/services/ThemeCreator.ts"', indexTsxPatchIdx));
+  assert.equal(/reader-compat-polyfill/.test(indexTsxBlock), false);
 
-  const bridge = fs.readFileSync(path.join(__dirname, '..', 'web/reader/host/KomgaHostBridge.ts'), 'utf8');
-  assert.equal(/\bObject\.hasOwn\b/.test(bridge), false, 'KomgaHostBridge must not use Object.hasOwn');
+  for (const bridgeFile of [
+    'KomgaHostBridge.ts',
+    'ReaderProgressAndStorageSync.ts',
+    'ReaderPageUrlPolicy.ts',
+    'KomgaGraphqlShim.ts',
+  ]) {
+    const bridge = fs.readFileSync(path.join(__dirname, '..', 'web/reader/host', bridgeFile), 'utf8');
+    assert.equal(/\bObject\.hasOwn\b/.test(bridge), false, `${bridgeFile} must not use Object.hasOwn`);
+  }
 });
 
 test('reader compat: polyfill satisfies ES2023/ES2024 semantics with zero for..in pollution', async () => {

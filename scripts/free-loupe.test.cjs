@@ -420,11 +420,16 @@ test('touch long-press movement tolerance and two-finger pinch cancel predicates
 test('free loupe modules enforce zero AI, zero WASM, zero refetch, no CSS drop-shadow, and apply-host.py wiring', () => {
   const applyHost = fs.readFileSync(APPLY_HOST_PATH, 'utf8');
 
+  assert.equal(
+    applyHost.includes('for name in HOST_MODULES:') && applyHost.includes('shutil.copy2(host_src_dir / name, target_host / name)'),
+    true,
+    'apply-host.py must copy all HOST_MODULES into src/host/',
+  );
   for (const name of ['FreeLoupeGeometry.ts', 'ReaderFreeLoupe.tsx']) {
     assert.equal(
-      applyHost.includes(`shutil.copy2(host_dir / "host" / "${name}"`),
+      applyHost.includes(`"${name}"`),
       true,
-      `apply-host.py step 1 must copy ${name}`,
+      `apply-host.py HOST_MODULES must include ${name}`,
     );
 
     const raw = fs.readFileSync(path.join(HOST_DIR, name), 'utf8');

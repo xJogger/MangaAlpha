@@ -952,7 +952,7 @@ test('route() preserves #app DOM when same userId reloads route', async () => {
 
 test('reader auto-webtoon page sampling helpers exclude covers/tiny/wide pages and trigger at >=2x(2.5) or >=1x(3.5)', () => {
   const fnStart = bridgeSource.indexOf('export function shouldRecordAutoWebtoonSample');
-  const fnEnd = bridgeSource.indexOf('interface KomgaBookDTO');
+  const fnEnd = bridgeSource.indexOf('const READER_ENTRY_ORIGIN_KEY');
   assert.ok(fnStart >= 0 && fnEnd > fnStart);
   const rawSlice = bridgeSource.slice(fnStart, fnEnd)
     .replace(/export function /g, 'function ')
@@ -991,12 +991,26 @@ test('reader apply-host.py and KomgaHostBridge.ts restore shouldUseAutoWebtoonMo
   assert.ok(!applyHostSource.includes('shouldUseAutoWebtoonMode: false'));
 
   // Narrow MANGA_TAGS_BY_MANGA_TYPE replacement block excludes generic regional words
-  const firstTbl = applyHostSource.indexOf('export const MANGA_TAGS_BY_MANGA_TYPE');
-  const secondTbl = applyHostSource.indexOf('export const MANGA_TAGS_BY_MANGA_TYPE', firstTbl + 1);
-  assert.ok(secondTbl > firstTbl, 'expected replacement MANGA_TAGS_BY_MANGA_TYPE table');
-  const webtoonStart = applyHostSource.indexOf('[MangaType.WEBTOON]:', secondTbl);
-  const tblEnd = applyHostSource.indexOf('};', webtoonStart);
-  const tagsSection = applyHostSource.slice(webtoonStart, tblEnd);
+  const mangaConstantsPatch = fs.readFileSync(
+    path.join(ROOT, 'web/reader/host/patches/MangaConstantsPatch.ts'),
+    'utf8',
+  );
+  const viewerPatch = fs.readFileSync(
+    path.join(ROOT, 'web/reader/host/patches/ReaderViewerHostPatch.tsx'),
+    'utf8',
+  );
+  const allBridgeSources = [
+    'KomgaHostBridge.ts',
+    'ReaderProgressAndStorageSync.ts',
+    'ReaderPageUrlPolicy.ts',
+    'KomgaGraphqlShim.ts',
+  ].map((f) => fs.readFileSync(path.join(ROOT, 'web/reader/host', f), 'utf8')).join('\n');
+
+  assert.ok(applyHostSource.includes('MangaConstantsPatch.ts'), 'apply-host.py must wire MangaConstantsPatch.ts');
+  const webtoonStart = mangaConstantsPatch.indexOf('[MangaType.WEBTOON]:');
+  const tblEnd = mangaConstantsPatch.indexOf('};', webtoonStart);
+  assert.ok(webtoonStart >= 0 && tblEnd > webtoonStart, 'expected replacement MANGA_TAGS_BY_MANGA_TYPE table');
+  const tagsSection = mangaConstantsPatch.slice(webtoonStart, tblEnd);
   for (const forbidden of ["'韩漫'", "'国漫'", "'Manhwa'", "'Manhua'", "'만화'", "'漫画'"]) {
     assert.ok(!tagsSection.includes(forbidden), `generic tag ${forbidden} must not force webtoon`);
   }
@@ -1005,15 +1019,15 @@ test('reader apply-host.py and KomgaHostBridge.ts restore shouldUseAutoWebtoonMo
   }
 
   // Host bridge & reader wiring checks
-  assert.ok(bridgeSource.includes('tags?: string[]'));
-  assert.ok(bridgeSource.includes('readingDirectionLock?: boolean'));
-  assert.ok(bridgeSource.includes('forceWebtoon'));
-  assert.ok(bridgeSource.includes('suppressAutoWebtoon'));
-  assert.ok(bridgeSource.includes('fk115_autoWebtoonDetected'));
-  assert.ok(bridgeSource.includes('items'));
-  assert.ok(applyHostSource.includes('markAutoWebtoonDetected'));
-  assert.ok(applyHostSource.includes('shouldRecordAutoWebtoonSample'));
-  assert.ok(applyHostSource.includes('isAutoWebtoonRatioTriggered'));
+  assert.ok(allBridgeSources.includes('tags?: string[]'));
+  assert.ok(allBridgeSources.includes('readingDirectionLock?: boolean'));
+  assert.ok(allBridgeSources.includes('forceWebtoon'));
+  assert.ok(allBridgeSources.includes('suppressAutoWebtoon'));
+  assert.ok(allBridgeSources.includes('fk115_autoWebtoonDetected'));
+  assert.ok(allBridgeSources.includes('items'));
+  assert.ok(viewerPatch.includes('markAutoWebtoonDetected'));
+  assert.ok(viewerPatch.includes('shouldRecordAutoWebtoonSample'));
+  assert.ok(viewerPatch.includes('isAutoWebtoonRatioTriggered'));
 });
 
 test('app.css new v3.3.0 UI classes use theme CSS variables without hardcoded colors', () => {

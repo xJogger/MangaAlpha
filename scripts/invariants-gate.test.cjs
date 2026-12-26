@@ -508,11 +508,16 @@ test('invariant: §6.9 bubble modules enforce zero page refetch, static asset al
     'ReaderBubbleQuickControl.tsx',
   ];
 
+  assert.equal(
+    applyHost.includes('for name in HOST_MODULES:') && applyHost.includes('shutil.copy2(host_src_dir / name, target_host / name)'),
+    true,
+    'apply-host.py must copy all HOST_MODULES into src/host/'
+  );
   for (const name of bubbleModules) {
     assert.equal(
-      applyHost.includes(`shutil.copy2(host_dir / "host" / "${name}"`),
+      applyHost.includes(`"${name}"`),
       true,
-      `${name} must be copied by apply-host.py step 1`
+      `${name} must be included in apply-host.py HOST_MODULES`
     );
 
     const source = fs.readFileSync(path.join(HOST_DIR, name), 'utf8');
@@ -814,22 +819,28 @@ test('invariant: §6.9 ReaderBubbleMagnifier & SpinnerImage enforce 1A close, Re
   assert.match(magnifierSrc, /export\s+function\s+createHoverToZoomController\b/);
   assert.match(magnifierSrc, /\[data-reader-bubble-backdrop="true"\],\s*\[data-reader-bubble-popup="true"\]/);
 
-  // 3B-P1-1 SpinnerImage ImageBitmap lifecycle & disable broadcast in apply-host.py
-  assert.match(applyHost, /data-reader-has-invert/);
-  assert.match(applyHost, /registerUnfilteredPageSource\s*\(/);
-  assert.match(applyHost, /const\s+bubbleEnabled\s*=\s*useReaderSettingsStore\(\s*\(state\)\s*=>\s*Boolean\(\s*state\.bubbleMagnifier\?\.value\?\.enabled\s*\)\s*\)/);
-  assert.match(applyHost, /dataBubbleEnabled=\{bubbleEnabled\}/);
-  assert.match(applyHost, /canUseBubbleMagnifier\s*\(\s*\)\s*&&\s*!bubbleBusForcedOff\s*&&\s*Boolean\(\s*dataBubbleEnabled/);
+  // 3B-P1-1 SpinnerImage ImageBitmap lifecycle & disable broadcast in extracted host patch modules
+  const spinnerPatchSrc = [
+    fs.readFileSync(path.join(HOST_DIR, 'patches/SpinnerImage.tsx'), 'utf8'),
+    fs.readFileSync(path.join(HOST_DIR, 'patches/SpinnerImageHostHook.ts'), 'utf8'),
+    fs.readFileSync(path.join(HOST_DIR, 'patches/ReaderPageHostHook.ts'), 'utf8'),
+    applyHost,
+  ].join('\n');
+  assert.match(spinnerPatchSrc, /data-reader-has-invert/);
+  assert.match(spinnerPatchSrc, /registerUnfilteredPageSource\s*\(/);
+  assert.match(spinnerPatchSrc, /const\s+bubbleEnabled\s*=\s*useReaderSettingsStore\(\s*\(state\)\s*=>\s*Boolean\(\s*state\.bubbleMagnifier\?\.value\?\.enabled\s*\)\s*\)/);
+  assert.match(spinnerPatchSrc, /dataBubbleEnabled=\{(?:host\.)?bubbleEnabled\}/);
+  assert.match(spinnerPatchSrc, /canUseBubbleMagnifier\s*\(\s*\)\s*&&\s*!bubbleBusForcedOff\s*&&\s*Boolean\(\s*dataBubbleEnabled/);
 
-  const releaseBitmapBlock = extractFunctionBlock(applyHost, 'const releaseUnfilteredBitmap = useCallback(', 'releaseUnfilteredBitmap');
+  const releaseBitmapBlock = extractFunctionBlock(spinnerPatchSrc, 'const releaseUnfilteredBitmap = useCallback(', 'releaseUnfilteredBitmap');
   assert.match(releaseBitmapBlock, /current\.bitmap\.close\s*\(\s*\)/);
 
-  const captureBitmapBlock = extractFunctionBlock(applyHost, 'const captureUnfilteredBitmap = useCallback(', 'captureUnfilteredBitmap');
+  const captureBitmapBlock = extractFunctionBlock(spinnerPatchSrc, 'const captureUnfilteredBitmap = useCallback(', 'captureUnfilteredBitmap');
   assert.match(captureBitmapBlock, /!bubbleEnabled\s*\|\|\s*!bubbleEnabledRef\.current/);
   assert.match(captureBitmapBlock, /!bubbleEnabledRef\.current/);
   assert.match(captureBitmapBlock, /bmp\.close\s*\(\s*\)/);
 
-  const subEnableBlock = extractFunctionBlock(applyHost, 'subscribeBubbleMagnifierEnabled((enabled) => {', 'subscribeBubbleMagnifierEnabled');
+  const subEnableBlock = extractFunctionBlock(spinnerPatchSrc, 'subscribeBubbleMagnifierEnabled((enabled) => {', 'subscribeBubbleMagnifierEnabled');
   assertTokensInOrder(subEnableBlock, ['if (!enabled)', 'releaseUnfilteredBitmap()'], 'SpinnerImage subscribeBubbleMagnifierEnabled');
 
   // 3B-P2-1 lazy step guard
@@ -911,11 +922,11 @@ test('invariant: §6.9 ReaderBubbleMagnifier & SpinnerImage enforce 1A close, Re
 });
 
 test('invariant: §3.7 KomgaHostBridge & shelf pending progress enforce beacon handoff, 3-state reconciliation & anti-rollback headers', () => {
-  const bridgeSrc = fs.readFileSync(path.join(HOST_DIR, 'KomgaHostBridge.ts'), 'utf8');
+  const bridgeSrc = fs.readFileSync(path.join(HOST_DIR, 'ReaderProgressAndStorageSync.ts'), 'utf8');
   assert.match(bridgeSrc, /navigator\.sendBeacon\s*\(/);
   assert.match(bridgeSrc, /\/read-progress\/beacon\?u=/);
 
-  const trySendBeaconIdx = bridgeSrc.indexOf('private trySendProgressBeacon(');
+  const trySendBeaconIdx = bridgeSrc.indexOf('public trySendProgressBeacon(');
   const flushAllIdx = bridgeSrc.indexOf('public flushAllProgress(', trySendBeaconIdx);
   assert.ok(trySendBeaconIdx >= 0 && flushAllIdx > trySendBeaconIdx);
   const trySendBeaconBody = bridgeSrc.slice(trySendBeaconIdx, flushAllIdx);
@@ -970,15 +981,21 @@ test('invariant: §6.9/§6.11/§2.7 invariants headings, progress.e2e.py zero We
     'web/reader/progress.e2e.py must not keep the legacy WebKit pagehide SKIP bypass (Pro-Test-3)'
   );
 
-  // apply-host.py per-series bubble settings, click interception & i18n wiring
-  assert.match(applyHost, /APP_METADATA/, 'apply-host.py must register the APP_METADATA bubbleMagnifier entry');
+  // apply-host.py + patches/ per-series bubble settings, click interception & i18n wiring
+  const patchDir = path.join(HOST_DIR, 'patches');
+  const patchSources = fs.readdirSync(patchDir)
+    .filter((f) => /\.(?:ts|tsx)$/.test(f))
+    .map((f) => fs.readFileSync(path.join(patchDir, f), 'utf8'))
+    .join('\n');
+  const applyHostAndPatches = applyHost + '\n' + patchSources;
+  assert.match(applyHost, /src\/features\/metadata\/Metadata\.constants\.ts/, 'apply-host.py must patch Metadata.constants.ts for APP_METADATA.bubbleMagnifier');
   const bubbleMetaBlock = extractFunctionBlock(applyHost, 'bubbleMagnifier: {', 'APP_METADATA.bubbleMagnifier');
   assert.match(bubbleMetaBlock, /\bsanitizeBubbleSettings\b/, 'APP_METADATA.bubbleMagnifier must sanitize converted metadata');
-  assert.match(applyHost, /convertSettingsToMetadata/);
+  assert.match(applyHost, /src\/features\/reader\/settings\/ReaderSettingsMetadata\.ts/);
   assert.match(applyHost, /bubbleMagnifier:\s*JSON\.stringify\(\s*settings\.bubbleMagnifier/);
   assert.match(applyHost, /consumeBubbleClick/);
-  assert.match(applyHost, /data-reader-page-image/);
-  assert.match(applyHost, /bubbleMagnifier:\s*DEFAULT_BUBBLE_SETTINGS/);
+  assert.match(applyHostAndPatches, /data-reader-page-image/);
+  assert.match(applyHostAndPatches, /bubbleMagnifier:\s*DEFAULT_BUBBLE_SETTINGS/);
 
   // bubbleMagnifier is per-series only and must never be added to GLOBAL_READER_SETTING_OBJECT.
   const globalRe = /\bGLOBAL_READER_SETTING_OBJECT\b/g;
@@ -1431,8 +1448,8 @@ test('invariant: §5.14/§6.1 v4.5.1 1A cover placeholder=1, cover-empty zero-re
     'applyCoverFallback must NOT strip defer to trigger a secondary refetch storm (§5.14)'
   );
 
-  const bridgeSrc = fs.readFileSync(path.join(HOST_DIR, 'KomgaHostBridge.ts'), 'utf8');
-  const buildThumbBlock = extractFunctionBlock(bridgeSrc, 'private buildSeriesThumbnailUrl(', 'buildSeriesThumbnailUrl');
+  const pageUrlPolicySrc = fs.readFileSync(path.join(HOST_DIR, 'ReaderPageUrlPolicy.ts'), 'utf8');
+  const buildThumbBlock = extractFunctionBlock(pageUrlPolicySrc, 'public buildSeriesThumbnailUrl(', 'buildSeriesThumbnailUrl');
   assert.match(buildThumbBlock, /\?placeholder=1/, 'buildSeriesThumbnailUrl must append ?placeholder=1 when no query exists');
   assert.match(buildThumbBlock, /&placeholder=1/, 'buildSeriesThumbnailUrl must append &placeholder=1 when query exists');
 
@@ -2016,15 +2033,22 @@ test('invariant: §6.1/§6.2/§6.3/§6.9/§6.12 userscript hash pairing, SPA api
     '00-core.js api() post-fetch and post-body abort checks'
   );
 
-  // 3. KomgaHostBridge must never fall back to hardcoded 'admin', and BubbleDetectorWorker must clear probCache on model load.
-  const bridgeCode = stripCommentsPreserveLines(
-    fs.readFileSync(path.join(HOST_DIR, 'KomgaHostBridge.ts'), 'utf8')
-  );
-  assert.equal(
-    /(?:\|\||\?\?)\s*['"`]admin['"`]/.test(bridgeCode),
-    false,
-    "KomgaHostBridge.ts must never fall back to hardcoded 'admin' user ID"
-  );
+  // 3. KomgaHostBridge & split modules must never fall back to hardcoded 'admin', and BubbleDetectorWorker must clear probCache on model load.
+  for (const bridgeFile of [
+    'KomgaHostBridge.ts',
+    'ReaderProgressAndStorageSync.ts',
+    'ReaderPageUrlPolicy.ts',
+    'KomgaGraphqlShim.ts',
+  ]) {
+    const bridgeCode = stripCommentsPreserveLines(
+      fs.readFileSync(path.join(HOST_DIR, bridgeFile), 'utf8')
+    );
+    assert.equal(
+      /(?:\|\||\?\?)\s*['"`]admin['"`]/.test(bridgeCode),
+      false,
+      `${bridgeFile} must never fall back to hardcoded 'admin' user ID`
+    );
+  }
   const workerCode = stripCommentsPreserveLines(
     fs.readFileSync(path.join(HOST_DIR, 'BubbleDetectorWorker.ts'), 'utf8')
   );
@@ -4502,6 +4526,57 @@ test('invariant: docs/DECISIONS.md dual-column structure, byte budget, link & Go
       fileCache.get(check.file),
       check.goRe,
       `${check.file} declaration for ${check.name} drifted from docs/DECISIONS.md`
+    );
+  }
+});
+
+test('invariant: web/reader apply-host.py line budget, 4-module bridge split, filter hook gating & single ReaderDiagRegistry', () => {
+  const applyHostLines = fs.readFileSync(APPLY_HOST_PATH, 'utf8').split(/\r?\n/).length;
+  assert.ok(
+    applyHostLines <= 450,
+    `web/reader/apply-host.py must stay <= 450 lines (got ${applyHostLines})`,
+  );
+  const applyHost = fs.readFileSync(APPLY_HOST_PATH, 'utf8');
+  assert.match(applyHost, /--verify-anchors-only/, 'apply-host.py must support --verify-anchors-only dry-run mode');
+
+  const splitBridgeFiles = [
+    'KomgaHostBridge.ts',
+    'ReaderProgressAndStorageSync.ts',
+    'ReaderPageUrlPolicy.ts',
+    'KomgaGraphqlShim.ts',
+  ];
+  for (const name of splitBridgeFiles) {
+    const filePath = path.join(HOST_DIR, name);
+    assert.equal(fs.existsSync(filePath), true, `web/reader/host/${name} must exist`);
+    const lineCount = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).length;
+    assert.ok(
+      lineCount <= 1350,
+      `web/reader/host/${name} must stay <= 1350 lines (got ${lineCount})`,
+    );
+  }
+
+  // CP-M2-P1 #1: ReaderPageHostHook must gate useReaderImageFilter on (display || shouldLoad).
+  const pageHookSrc = fs.readFileSync(path.join(HOST_DIR, 'patches/ReaderPageHostHook.ts'), 'utf8');
+  assert.match(
+    pageHookSrc,
+    /enabled:\s*Boolean\(\s*target\s*&&\s*\(\s*display\s*\|\|\s*shouldLoad\s*\)\s*\)/,
+    'ReaderPageHostHook.ts must gate useReaderImageFilter with enabled: Boolean(target && (display || shouldLoad))',
+  );
+
+  // CP-M2-P1 #2: BubbleCoreWasm, ImageSingleflight & WebGLFilterRenderer must share ReaderDiagRegistry.
+  assert.equal(fs.existsSync(path.join(HOST_DIR, 'ReaderDiagRegistry.ts')), true, 'ReaderDiagRegistry.ts must exist');
+  assert.equal(fs.existsSync(path.join(HOST_DIR, 'reader-diag.d.ts')), true, 'reader-diag.d.ts must exist');
+  for (const name of ['BubbleCoreWasm.ts', 'ImageSingleflight.ts', 'WebGLFilterRenderer.ts']) {
+    const src = fs.readFileSync(path.join(HOST_DIR, name), 'utf8');
+    assert.match(
+      src,
+      /from\s+['"]\.\/ReaderDiagRegistry\.ts['"]/,
+      `${name} must import ensureReaderDiagProviders from ./ReaderDiagRegistry.ts`,
+    );
+    assert.equal(
+      /\bfunction\s+ensureReaderDiagProviders\b/.test(src),
+      false,
+      `${name} must not duplicate ensureReaderDiagProviders inline`,
     );
   }
 });
