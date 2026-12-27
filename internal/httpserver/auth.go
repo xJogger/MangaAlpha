@@ -607,6 +607,9 @@ func isKomgaMediaPath(p string) bool {
 			return true
 		}
 	}
+	if strings.HasPrefix(trimmed, "/api/v1/page-favorites/") && strings.HasSuffix(trimmed, "/image") {
+		return true
+	}
 	return false
 }
 

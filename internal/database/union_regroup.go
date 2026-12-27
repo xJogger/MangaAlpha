@@ -189,6 +189,8 @@ WHERE t.book_id IN (SELECT new_id FROM union_regroup_books)
 
 UPDATE OR IGNORE book_download_stats AS old SET book_id=m.new_id,series_id=m.new_series
 FROM union_regroup_books m WHERE old.book_id=m.old_id;
+UPDATE user_page_favorites AS old SET book_id=m.new_id,series_id=m.new_series
+FROM union_regroup_books m WHERE old.book_id=m.old_id;
 UPDATE OR IGNORE archive_password_bindings AS old SET book_id=m.new_id,series_id=m.new_series,parent_cid=m.new_parent
 FROM union_regroup_books m WHERE old.book_id=m.old_id;
 UPDATE maintenance_runs AS run

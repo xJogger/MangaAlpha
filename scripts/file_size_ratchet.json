@@ -173,7 +173,7 @@
     },
     "internal/database/users.go": {
       "category": "prod",
-      "max_lines": 1527
+      "max_lines": 1526
     },
     "internal/extmeta/comicinfo_export.go": {
       "category": "prod",

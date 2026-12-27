@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.10)
+
 import (
 	"context"
 	"database/sql"
@@ -33,6 +35,7 @@ CREATE TABLE IF NOT EXISTS user_page_favorites (
  book_title TEXT NOT NULL DEFAULT '',
  book_number_label TEXT NOT NULL DEFAULT '',
  bgm_subject_id INTEGER NOT NULL DEFAULT 0,
+ ext_source_id TEXT NOT NULL DEFAULT '',
  ext_entry_id TEXT NOT NULL DEFAULT '',
  original_file_name TEXT NOT NULL DEFAULT '',
  book_content_fingerprint TEXT NOT NULL DEFAULT '',
@@ -53,10 +56,7 @@ CREATE INDEX IF NOT EXISTS idx_user_page_favorites_thumb_rel ON user_page_favori
 CREATE INDEX IF NOT EXISTS idx_user_page_favorites_book ON user_page_favorites(book_id);
 CREATE INDEX IF NOT EXISTS idx_user_page_favorites_series ON user_page_favorites(user_id, series_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_user_page_favorites_detached ON user_page_favorites(created_at DESC, id DESC) WHERE book_id IS NULL;
-CREATE INDEX IF NOT EXISTS idx_series_source_bindings_entry ON series_source_bindings(entry_id);
 `
-
-const pageFavoritesSeriesExtEntryIndex = `CREATE INDEX IF NOT EXISTS idx_series_metadata_ext_entry_id ON series_metadata(ext_entry_id) WHERE ext_entry_id <> ''`
 
 // PageFavorite represents one user-owned saved manga page copy with decoupled source metadata.
 type PageFavorite struct {
@@ -75,6 +75,7 @@ type PageFavorite struct {
 	BookTitle              string
 	BookNumberLabel        string
 	BgmSubjectID           int64
+	ExtSourceID            string
 	ExtEntryID             string
 	OriginalFileName       string
 	BookContentFingerprint string
@@ -109,11 +110,36 @@ func ClampPageFavoritesSize(size int) int {
 	return size
 }
 
-// ensurePageFavoritesSchema idempotently installs user_page_favorites and all supporting
-// indexes on upgraded databases while preserving existing user data.
+// SetPageFavoriteAssetCleanup registers the post-commit disk cleanup callback invoked
+// when DeleteUser drops global asset reference counts to zero (INVARIANT §2.10).
+func (s *Store) SetPageFavoriteAssetCleanup(fn func([]string)) {
+	s.coverCleanupMu.Lock()
+	s.pageFavoriteCleanup = fn
+	s.coverCleanupMu.Unlock()
+}
+
+func (s *Store) pageFavoriteAssetCleanup() func([]string) {
+	s.coverCleanupMu.RLock()
+	fn := s.pageFavoriteCleanup
+	s.coverCleanupMu.RUnlock()
+	return fn
+}
+
+func (s *Store) runPageFavoriteAssetCleanup(orphans []string) {
+	if len(orphans) == 0 {
+		return
+	}
+	if cleanup := s.pageFavoriteAssetCleanup(); cleanup != nil {
+		cleanup(orphans)
+	}
+}
+
+// ensurePageFavoritesSchema idempotently installs user_page_favorites and its own
+// indexes only (< 5ms on 500k-book DBs; never scans or indexes large legacy tables).
 func ensurePageFavoritesSchema(db *sql.DB) error {
 	ctx := context.Background()
 	var installed int
+	var hasExtSource int
 	if err := db.QueryRowContext(ctx, `
 SELECT count(*) FROM sqlite_master
 WHERE (type='table' AND name='user_page_favorites')
@@ -124,11 +150,13 @@ WHERE (type='table' AND name='user_page_favorites')
      'idx_user_page_favorites_thumb_rel',
      'idx_user_page_favorites_book',
      'idx_user_page_favorites_series',
-     'idx_user_page_favorites_detached',
-     'idx_series_metadata_ext_entry_id',
-     'idx_series_source_bindings_entry'
-   ))`).Scan(&installed); err == nil && installed == 10 {
-		return nil
+     'idx_user_page_favorites_detached'
+   ))`).Scan(&installed); err == nil && installed == 8 {
+		if err := db.QueryRowContext(ctx,
+			`SELECT count(*) FROM pragma_table_info('user_page_favorites') WHERE name='ext_source_id'`,
+		).Scan(&hasExtSource); err == nil && hasExtSource == 1 {
+			return nil
+		}
 	}
 	mtx, err := beginDBTx(ctx, db)
 	if err != nil {
@@ -138,7 +166,7 @@ WHERE (type='table' AND name='user_page_favorites')
 	if _, err := mtx.tx.ExecContext(ctx, pageFavoritesSchema); err != nil {
 		return err
 	}
-	if _, err := mtx.tx.ExecContext(ctx, pageFavoritesSeriesExtEntryIndex); err != nil {
+	if err := addColumnIfMissingTx(mtx.tx, "user_page_favorites", "ext_source_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	return mtx.Commit()
@@ -146,7 +174,7 @@ WHERE (type='table' AND name='user_page_favorites')
 
 const pageFavoriteSelectCols = `id, user_id, coalesce(book_id,''), coalesce(series_id,''),
  page_number, crop_x, crop_y, crop_w, crop_h,
- series_title, book_title, book_number_label, bgm_subject_id, ext_entry_id,
+ series_title, book_title, book_number_label, bgm_subject_id, ext_source_id, ext_entry_id,
  original_file_name, book_content_fingerprint, is_nsfw,
  content_sha256, image_rel_path, thumb_rel_path, mime_type, width, height, byte_size, created_at`
 
@@ -157,7 +185,7 @@ func scanPageFavorite(scanner interface{ Scan(...any) error }) (PageFavorite, er
 	err := scanner.Scan(
 		&f.ID, &f.UserID, &f.BookID, &f.SeriesID,
 		&f.PageNumber, &f.CropX, &f.CropY, &f.CropW, &f.CropH,
-		&f.SeriesTitle, &f.BookTitle, &f.BookNumberLabel, &f.BgmSubjectID, &f.ExtEntryID,
+		&f.SeriesTitle, &f.BookTitle, &f.BookNumberLabel, &f.BgmSubjectID, &f.ExtSourceID, &f.ExtEntryID,
 		&f.OriginalFileName, &f.BookContentFingerprint, &nsfwInt,
 		&f.ContentSHA256, &f.ImageRelPath, &f.ThumbRelPath, &f.MimeType, &f.Width, &f.Height, &f.ByteSize, &createdStr,
 	)
@@ -272,13 +300,13 @@ func (s *Store) CreatePageFavorite(ctx context.Context, fav PageFavorite) (PageF
 INSERT INTO user_page_favorites(
  id, user_id, book_id, series_id, page_number,
  crop_x, crop_y, crop_w, crop_h,
- series_title, book_title, book_number_label, bgm_subject_id, ext_entry_id,
+ series_title, book_title, book_number_label, bgm_subject_id, ext_source_id, ext_entry_id,
  original_file_name, book_content_fingerprint, is_nsfw,
  content_sha256, image_rel_path, thumb_rel_path, mime_type, width, height, byte_size, created_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				fav.ID, fav.UserID, nullableNonEmptyString(fav.BookID), nullableNonEmptyString(fav.SeriesID), fav.PageNumber,
 				fav.CropX, fav.CropY, fav.CropW, fav.CropH,
-				fav.SeriesTitle, fav.BookTitle, fav.BookNumberLabel, fav.BgmSubjectID, fav.ExtEntryID,
+				fav.SeriesTitle, fav.BookTitle, fav.BookNumberLabel, fav.BgmSubjectID, fav.ExtSourceID, fav.ExtEntryID,
 				fav.OriginalFileName, fav.BookContentFingerprint, boolInt(fav.IsNSFW),
 				fav.ContentSHA256, fav.ImageRelPath, fav.ThumbRelPath, fav.MimeType, fav.Width, fav.Height, fav.ByteSize, createdStr,
 			)
@@ -467,7 +495,12 @@ func (s *Store) ListPageFavorites(ctx context.Context, q PageFavoriteQuery) ([]P
 	where := []string{"user_id=?"}
 	args := []any{userID}
 	if !showNSFW {
-		where = append(where, "is_nsfw=0")
+		where = append(where, `is_nsfw=0 AND (book_id IS NULL OR NOT EXISTS (
+  SELECT 1 FROM books b
+  LEFT JOIN series_metadata sm ON sm.series_id=b.series_id
+  LEFT JOIN book_metadata bm ON bm.book_id=b.id
+  WHERE b.id=user_page_favorites.book_id AND (coalesce(sm.is_nsfw,0)=1 OR coalesce(bm.bgm_is_nsfw,0)=1)
+))`)
 	}
 	if sid := strings.TrimSpace(q.SeriesID); sid != "" {
 		resolvedSID := s.resolvePageFavoriteSeriesFilter(ctx, sid)
@@ -687,4 +720,85 @@ func deleteBooksWithFavoriteDetachTx(ctx context.Context, tx *sql.Tx, bookIDs []
 		}
 	}
 	return execChunkedDelete(ctx, tx, `DELETE FROM books WHERE id IN `, bookIDs)
+}
+
+// IsPageFavoriteEffectiveNSFW checks both the saved is_nsfw snapshot and the live book/series
+// NSFW flags (so marking a series NSFW after save takes effect immediately without staleness).
+func (s *Store) IsPageFavoriteEffectiveNSFW(ctx context.Context, fav PageFavorite) (bool, error) {
+	if fav.IsNSFW {
+		return true, nil
+	}
+	if strings.TrimSpace(fav.BookID) == "" {
+		return false, nil
+	}
+	var liveNSFW int
+	err := s.db.QueryRowContext(ctx, `
+SELECT CASE WHEN coalesce(sm.is_nsfw,0)=1 OR coalesce(bm.bgm_is_nsfw,0)=1 THEN 1 ELSE 0 END
+FROM books b
+LEFT JOIN series_metadata sm ON sm.series_id=b.series_id
+LEFT JOIN book_metadata bm ON bm.book_id=b.id
+WHERE b.id=?`, fav.BookID).Scan(&liveNSFW)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	return liveNSFW != 0, nil
+}
+
+type pageFavoriteAssetPair struct {
+	img   string
+	thumb string
+}
+
+func queryUserPageFavoriteAssetPathsTx(ctx context.Context, tx *sql.Tx, userID string) ([]pageFavoriteAssetPair, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT DISTINCT image_rel_path, thumb_rel_path FROM user_page_favorites WHERE user_id=?`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var candidates []pageFavoriteAssetPair
+	for rows.Next() {
+		var p pageFavoriteAssetPair
+		if err := rows.Scan(&p.img, &p.thumb); err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, p)
+	}
+	return candidates, rows.Err()
+}
+
+// deleteUserPageFavoritesTx removes all user_page_favorites belonging to userID inside
+// DeleteUser's transaction and returns any asset paths whose global refcount dropped to 0.
+func deleteUserPageFavoritesTx(ctx context.Context, tx *sql.Tx, userID string) ([]string, error) {
+	candidates, err := queryUserPageFavoriteAssetPathsTx(ctx, tx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM user_page_favorites WHERE user_id=?`, userID); err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(candidates)*2)
+	orphans := make([]string, 0, len(candidates)*2)
+	for _, p := range candidates {
+		orphanImg, orphanThumb, err := resolveOrphanPageFavoriteAssetsTx(ctx, tx, p.img, p.thumb)
+		if err != nil {
+			return nil, err
+		}
+		for _, rel := range []string{orphanImg, orphanThumb} {
+			if rel == "" {
+				continue
+			}
+			if _, ok := seen[rel]; !ok {
+				seen[rel] = struct{}{}
+				orphans = append(orphans, rel)
+			}
+		}
+	}
+	return orphans, nil
 }

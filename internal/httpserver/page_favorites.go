@@ -1,5 +1,7 @@
 package httpserver
 
+// INVARIANT(§2.10)
+
 import (
 	"database/sql"
 	"errors"
@@ -271,14 +273,29 @@ func (s *Server) servePageFavoriteAsset(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	principal, _ := s.currentPrincipal(r)
-	w.Header().Set("Content-Type", mimeType)
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
+	variant := "-orig"
+	if thumb {
+		variant = "-thumb"
+	}
+	etag := `"` + fav.ContentSHA256 + variant + `"`
 	writePrivateAuthVary(w, r, principal)
+	if len(w.Header().Values("Set-Cookie")) > 0 {
+		w.Header().Set("Cache-Control", "private, no-store")
+	} else if fav.IsNSFW {
+		w.Header().Set("Cache-Control", "private, no-cache")
+	} else {
+		w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
+	}
+	w.Header().Set("ETag", etag)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if !thumb && isTruthyQueryParam(r.URL.Query().Get("download")) {
 		w.Header().Set("Content-Disposition", buildPageFavoriteDisposition(fav, mimeType))
+	} else if matchesETag(r, etag, false) {
+		w.WriteHeader(http.StatusNotModified)
+		return
 	}
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(data)

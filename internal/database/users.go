@@ -1026,19 +1026,17 @@ func (s *Store) DeleteUser(ctx context.Context, userID string) error {
 	tx := mtx.tx
 
 	stmts := []string{
-		`DELETE FROM auth_sessions WHERE user_id=?`,
-		`DELETE FROM auth_api_keys WHERE user_id=?`,
-		`DELETE FROM auth_client_connections WHERE user_id=?`,
-		`DELETE FROM book_read_progress WHERE user_id=?`,
-		`DELETE FROM book_page_progress WHERE user_id=?`,
-		`DELETE FROM book_read_progress_tombstones WHERE user_id=?`,
-		`DELETE FROM collections WHERE user_id=?`,
-		`DELETE FROM readlists WHERE user_id=?`,
-		`DELETE FROM client_settings WHERE user_id=?`,
-		`DELETE FROM bangumi_tracker_records WHERE user_id=?`,
-		`DELETE FROM user_bangumi_trackers WHERE user_id=?`,
-		`DELETE FROM user_library_access WHERE user_id=?`,
+		`DELETE FROM auth_sessions WHERE user_id=?`, `DELETE FROM auth_api_keys WHERE user_id=?`,
+		`DELETE FROM auth_client_connections WHERE user_id=?`, `DELETE FROM book_read_progress WHERE user_id=?`,
+		`DELETE FROM book_page_progress WHERE user_id=?`, `DELETE FROM book_read_progress_tombstones WHERE user_id=?`,
+		`DELETE FROM collections WHERE user_id=?`, `DELETE FROM readlists WHERE user_id=?`,
+		`DELETE FROM client_settings WHERE user_id=?`, `DELETE FROM bangumi_tracker_records WHERE user_id=?`,
+		`DELETE FROM user_bangumi_trackers WHERE user_id=?`, `DELETE FROM user_library_access WHERE user_id=?`,
 		`DELETE FROM users WHERE id=?`,
+	}
+	orphanFavAssets, err := deleteUserPageFavoritesTx(ctx, tx, userID)
+	if err != nil {
+		return err
 	}
 	for _, stmt := range stmts {
 		if _, err := tx.ExecContext(ctx, stmt, userID); err != nil {
@@ -1048,6 +1046,7 @@ func (s *Store) DeleteUser(ctx context.Context, userID string) error {
 	if err := mtx.Commit(); err != nil {
 		return err
 	}
+	s.runPageFavoriteAssetCleanup(orphanFavAssets)
 	s.clearBasicAuthCache()
 	return nil
 }

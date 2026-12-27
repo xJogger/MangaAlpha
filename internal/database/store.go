@@ -74,10 +74,10 @@ type Store struct {
 	performance          globalPerformanceCache
 	archiveIndexCleanup  atomic.Uint64
 
-	unionMu          sync.Mutex
-	coverCleanupMu   sync.RWMutex
-	coverCleanup     func(context.Context, []string)
-	bookCoverCleanup func(context.Context, []string)
+	unionMu                        sync.Mutex
+	coverCleanupMu                 sync.RWMutex
+	coverCleanup, bookCoverCleanup func(context.Context, []string)
+	pageFavoriteCleanup            func([]string)
 
 	shelf         storeShelfState
 	authCache     storeAuthCacheState

@@ -397,7 +397,7 @@ UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1,progress=progress+? WHER
 	if err := mtx.Commit(); err != nil {
 		return err
 	}
-	_, _ = s.ReassociatePageFavorites(ctx)
+	s.reassociatePageFavoritesBestEffort(ctx)
 	s.invalidateArchiveIndexStats()
 	s.wakeSearchFTSWorker()
 	if len(coverRefs) > 0 {

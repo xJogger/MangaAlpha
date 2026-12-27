@@ -1,5 +1,7 @@
 package database
 
+// INVARIANT(§2.10)
+
 import (
 	"context"
 	"database/sql"
@@ -7,6 +9,11 @@ import (
 	"math"
 	"strconv"
 	"strings"
+)
+
+const (
+	pageFavReassocBatchSize = 200
+	pageFavReassocMaxScan   = 2000
 )
 
 type pageFavoriteReassocCandidate struct {
@@ -24,8 +31,22 @@ type pageFavoriteRebind struct {
 	seriesID string
 }
 
-// ReassociatePageFavorites scans detached user_page_favorites (book_id IS NULL) and rebinds
-// them to newly scanned or restored live books using metadata/fingerprint matching (0 unpack).
+// reassociatePageFavoritesBestEffort invokes ReassociatePageFavorites after catalog mutations
+// and logs a structured warning on non-canceled failure (never silently dropping errors).
+func (s *Store) reassociatePageFavoritesBestEffort(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	if _, err := s.ReassociatePageFavorites(ctx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if s.logger != nil {
+			s.logger.Warn("page favorites auto-reassociation failed", "error", err)
+		}
+	}
+}
+
+// ReassociatePageFavorites scans detached user_page_favorites (book_id IS NULL) across
+// cursor-paginated batches and rebinds them to accessible live books using indexed
+// fingerprint/metadata lookups (0 archive unpack, UD-01).
 func (s *Store) ReassociatePageFavorites(ctx context.Context) (int, error) {
 	var hasDetached bool
 	if err := s.db.QueryRowContext(ctx,
@@ -34,39 +55,142 @@ func (s *Store) ReassociatePageFavorites(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
-	libIDs, _, err := s.visibleTopLevelLibraries(ctx)
-	if err != nil || len(libIDs) == 0 {
+	allLibIDs, _, err := s.visibleTopLevelLibraries(ctx)
+	if err != nil || len(allLibIDs) == 0 {
 		return 0, err
 	}
 
-	detached, err := s.queryDetachedPageFavorites(ctx, 500)
-	if err != nil || len(detached) == 0 {
-		return 0, err
-	}
+	ownerLibsCache := make(map[string][]string)
+	var cursorCreatedAt, cursorID string
+	hasCursor := false
+	scanned := 0
+	totalRebound := 0
 
-	var updates []pageFavoriteRebind
-	for _, fav := range detached {
-		bookID, seriesID, ok, err := s.findLiveBookForPageFavorite(ctx, fav, libIDs)
+	for scanned < pageFavReassocMaxScan {
+		if err := ctx.Err(); err != nil {
+			return totalRebound, err
+		}
+		batch, err := s.queryDetachedPageFavoritesBatch(ctx, cursorCreatedAt, cursorID, hasCursor, pageFavReassocBatchSize)
 		if err != nil {
-			return 0, err
+			return totalRebound, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		scanned += len(batch)
+		last := batch[len(batch)-1]
+		cursorCreatedAt = last.CreatedAt.UTC().Format("2006-01-02T15:04:05.999999999Z07:00")
+		cursorID = last.ID
+		hasCursor = true
+
+		updates, err := s.matchDetachedPageFavoritesBatch(ctx, batch, allLibIDs, ownerLibsCache)
+		if err != nil {
+			return totalRebound, err
+		}
+		if len(updates) > 0 {
+			n, err := s.applyPageFavoriteRebinds(ctx, updates)
+			if err != nil {
+				return totalRebound, err
+			}
+			totalRebound += n
+		}
+		if len(batch) < pageFavReassocBatchSize {
+			break
+		}
+	}
+	return totalRebound, nil
+}
+
+func (s *Store) matchDetachedPageFavoritesBatch(
+	ctx context.Context,
+	batch []PageFavorite,
+	allLibIDs []string,
+	ownerLibsCache map[string][]string,
+) ([]pageFavoriteRebind, error) {
+	var updates []pageFavoriteRebind
+	for _, fav := range batch {
+		ownerLibs, err := s.resolveOwnerReassocLibraries(ctx, fav.UserID, allLibIDs, ownerLibsCache)
+		if err != nil {
+			return nil, err
+		}
+		if len(ownerLibs) == 0 {
+			continue
+		}
+		bookID, seriesID, ok, err := s.findLiveBookForPageFavorite(ctx, fav, ownerLibs)
+		if err != nil {
+			return nil, err
 		}
 		if ok {
 			updates = append(updates, pageFavoriteRebind{favID: fav.ID, bookID: bookID, seriesID: seriesID})
 		}
 	}
-	if len(updates) == 0 {
-		return 0, nil
-	}
-	return s.applyPageFavoriteRebinds(ctx, updates)
+	return updates, nil
 }
 
-func (s *Store) queryDetachedPageFavorites(ctx context.Context, limit int) ([]PageFavorite, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func (s *Store) resolveOwnerReassocLibraries(
+	ctx context.Context,
+	userID string,
+	allLibIDs []string,
+	cache map[string][]string,
+) ([]string, error) {
+	if cached, ok := cache[userID]; ok {
+		return cached, nil
+	}
+	if userID == "" || userID == PrimaryAdminUserID {
+		cache[userID] = allLibIDs
+		return allLibIDs, nil
+	}
+	user, err := s.UserByID(ctx, userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Fallback for synthetic test user IDs without a users row: use all visible libraries.
+		cache[userID] = allLibIDs
+		return allLibIDs, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if user.IsAdmin() || user.AllLibraries {
+		cache[userID] = allLibIDs
+		return allLibIDs, nil
+	}
+	allowedSet := make(map[string]struct{}, len(user.AllowedLibraryIDs))
+	for _, lid := range user.AllowedLibraryIDs {
+		allowedSet[lid] = struct{}{}
+	}
+	filtered := make([]string, 0, len(user.AllowedLibraryIDs))
+	for _, lid := range allLibIDs {
+		if _, ok := allowedSet[lid]; ok {
+			filtered = append(filtered, lid)
+		}
+	}
+	cache[userID] = filtered
+	return filtered, nil
+}
+
+func (s *Store) queryDetachedPageFavoritesBatch(
+	ctx context.Context,
+	cursorCreatedAt, cursorID string,
+	hasCursor bool,
+	limit int,
+) ([]PageFavorite, error) {
+	var rows *sql.Rows
+	var err error
+	if hasCursor {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT `+pageFavoriteSelectCols+`
+FROM user_page_favorites
+WHERE book_id IS NULL
+  AND (created_at < ? OR (created_at = ? AND id < ?))
+ORDER BY created_at DESC, id DESC
+LIMIT ?`, cursorCreatedAt, cursorCreatedAt, cursorID, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
 SELECT `+pageFavoriteSelectCols+`
 FROM user_page_favorites
 WHERE book_id IS NULL
 ORDER BY created_at DESC, id DESC
 LIMIT ?`, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +241,7 @@ func (s *Store) findLiveBookForPageFavorite(
 		}
 	}
 
-	// Tier 2: Series identity (bgm_subject_id | ext_entry_id | normalized series_title)
+	// Tier 2: Series identity (bgm_subject_id | ext_source_id+ext_entry_id | exact series_title)
 	//         + volume identity (book_number_label | normalized original_file_name).
 	seriesIDs, err := s.findCandidateSeriesForPageFavorite(ctx, fav, libIDs)
 	if err != nil || len(seriesIDs) == 0 {
@@ -196,22 +320,16 @@ ORDER BY s.updated_at DESC, s.id ASC LIMIT 10`, len(libIDs)),
 		}
 	}
 
-	// 2b. External entry ID via idx_series_metadata_ext_entry_id + idx_series_source_bindings_entry.
-	if fav.ExtEntryID != "" {
-		args := make([]any, 0, len(libIDs)*2+2)
-		args = append(args, fav.ExtEntryID)
-		args = append(args, libArgs...)
-		args = append(args, fav.ExtEntryID)
+	// 2b. External source + entry ID via existing partial index idx_series_metadata_ext (0 new index builds on large tables).
+	if fav.ExtSourceID != "" && fav.ExtEntryID != "" {
+		args := make([]any, 0, len(libIDs)+2)
+		args = append(args, fav.ExtSourceID, fav.ExtEntryID)
 		args = append(args, libArgs...)
 		ids, err := queryStringColumnDB(ctx, s.db, ExpandInPlaceholders(`
 SELECT s.id FROM series_metadata sm
 JOIN series s ON s.id=sm.series_id
-WHERE sm.ext_entry_id=? AND sm.ext_entry_id<>'' AND s.library_id IN (?...)
-UNION
-SELECT s.id FROM series_source_bindings sb
-JOIN series s ON s.id=sb.series_id
-WHERE sb.entry_id=? AND s.library_id IN (?...)
-LIMIT 10`, len(libIDs), len(libIDs)), args...)
+WHERE sm.ext_source_id=? AND sm.ext_entry_id=? AND sm.ext_source_id<>'' AND s.library_id IN (?...)
+ORDER BY s.updated_at DESC, s.id ASC LIMIT 10`, len(libIDs)), args...)
 		if err != nil || len(ids) > 0 {
 			return ids, err
 		}

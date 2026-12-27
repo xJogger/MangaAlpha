@@ -373,6 +373,29 @@ func TestPageFavoritesEndToEndOfflineAndReassociation(t *testing.T) {
 	if cookieVary := strings.Join(cookieRec.Header().Values("Vary"), ", "); strings.Contains(cookieVary, "Authorization") || !strings.Contains(cookieVary, "Cookie") {
 		t.Fatalf("cookie thumbnail Vary = %q, must include Cookie and omit Authorization (§3.6)", cookieVary)
 	}
+	// Verify §3.1: Basic-auth /image does not mint Set-Cookie (isKomgaMediaPath), and ETag/If-None-Match returns 304.
+	basicImgReq := httptest.NewRequest(http.MethodGet, createdDTO.ImageURL, nil)
+	basicImgReq.SetBasicAuth("pfadmin", "AdminPass12345!")
+	basicImgRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(basicImgRec, basicImgReq)
+	if basicImgRec.Code != http.StatusOK {
+		t.Fatalf("basic auth GET /image status=%d", basicImgRec.Code)
+	}
+	if len(basicImgRec.Header().Values("Set-Cookie")) > 0 {
+		t.Fatalf("basic auth GET /image must not emit Set-Cookie (§3.1): %v", basicImgRec.Header().Values("Set-Cookie"))
+	}
+	etag := basicImgRec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatalf("expected non-empty ETag on /image")
+	}
+	condReq := httptest.NewRequest(http.MethodGet, createdDTO.ImageURL, nil)
+	condReq.Header.Set("X-API-Key", adminAPIKey)
+	condReq.Header.Set("If-None-Match", etag)
+	condRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(condRec, condReq)
+	if condRec.Code != http.StatusNotModified {
+		t.Fatalf("If-None-Match GET /image status=%d, want 304", condRec.Code)
+	}
 
 	// 8. HD Wash Auto-Reassociation: drop a new upgraded Vol01_HD.cbz under the same series folder
 	//    with >= 2 pages & rescan -> ReassociatePageFavorites automatically revives sourceAvailable=true!
@@ -413,13 +436,22 @@ func TestPageFavoritesEndToEndOfflineAndReassociation(t *testing.T) {
 		t.Fatalf("expected auto-reassociated book %s, got %+v", hdBook.PublicID(), revivedResp.Content[0])
 	}
 
-	// 9. NSFW revocation: mark series NSFW, let subUser save page 1 while allowed, then revoke AllowNSFW ->
-	//    gallery filters it out AND /thumbnail + /image return 404!
+	// 9. Live post-save NSFW flip + NSFW revocation + §3.1 NSFW no-cache guard:
+	//    mark series NSFW AFTER admin already saved createdDTO (is_nsfw=0 snapshot):
+	//    - admin (ShowNSFW=false) must immediately stop seeing createdDTO in gallery & get 404 on /thumbnail+/image!
+	//    - subUser (AllowNSFW=true, ShowNSFW=true) can save page 1 and receives Cache-Control: private, no-cache (NOT immutable!);
+	//    - once AllowNSFW is revoked for subUser, gallery hides it AND /thumbnail + /image return 404!
 	if _, err := store.DB().ExecContext(ctx, `
 INSERT INTO series_metadata(series_id, title, is_nsfw, updated_at)
 VALUES(?, '葬送的芙莉莲', 1, '2026-12-28T02:00:00Z')
 ON CONFLICT(series_id) DO UPDATE SET is_nsfw=1`, hdBook.SeriesID); err != nil {
 		t.Fatal(err)
+	}
+	if rec := doReq(http.MethodGet, "/api/v1/page-favorites", adminAPIKey, ""); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), createdDTO.ID) {
+		t.Fatalf("live-flipped NSFW favorite leaked to admin(ShowNSFW=false) gallery: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodGet, createdDTO.ImageURL, adminAPIKey, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("live-flipped NSFW image leaked to admin(ShowNSFW=false): status=%d, want 404", rec.Code)
 	}
 	subFavRec := doReq(http.MethodPost, "/api/v1/books/"+hdBook.PublicID()+"/page-favorites", subAPIKey, `{"pageNumber":1}`)
 	if subFavRec.Code != http.StatusCreated {
@@ -428,6 +460,9 @@ ON CONFLICT(series_id) DO UPDATE SET is_nsfw=1`, hdBook.SeriesID); err != nil {
 	var subFavDTO pageFavoriteDTO
 	if err := json.Unmarshal(subFavRec.Body.Bytes(), &subFavDTO); err != nil {
 		t.Fatal(err)
+	}
+	if rec := doReq(http.MethodGet, subFavDTO.ImageURL, subAPIKey, ""); rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "private, no-cache" {
+		t.Fatalf("NSFW image Cache-Control = %q (status=%d), want private, no-cache (§3.1)", rec.Header().Get("Cache-Control"), rec.Code)
 	}
 	allowFalse := false
 	if _, err := store.UpdateUser(ctx, subUser.ID, database.UpdateUserInput{AllowNSFW: &allowFalse}); err != nil {

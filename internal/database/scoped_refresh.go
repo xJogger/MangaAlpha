@@ -969,7 +969,7 @@ UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+?,progress=progress+? WHER
 		return ScopedRefreshResult{}, err
 	}
 	if result.Changed {
-		_, _ = s.ReassociatePageFavorites(ctx)
+		s.reassociatePageFavoritesBestEffort(ctx)
 		s.invalidateArchiveIndexStats()
 		s.wakeSearchFTSWorker()
 	}

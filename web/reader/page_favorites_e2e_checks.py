@@ -69,6 +69,10 @@ def verify_page_favorites(context, origin: str, root: Path) -> None:
         expect(star_btn).to_be_enabled(timeout=15000)
         expect(star_btn).to_have_attribute("data-reader-page-favorite-active", "false")
         star_btn.click()
+        if star_btn.get_attribute("aria-haspopup") == "menu":
+            pick = page.locator("[data-reader-page-favorite-side]").filter(has_text="第 1 页").first
+            expect(pick).to_be_visible(timeout=5000)
+            pick.click()
         expect(star_btn).to_have_attribute("data-reader-page-favorite-active", "true", timeout=15000)
 
         page.reload()

@@ -3,7 +3,9 @@ package database
 import (
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -234,7 +236,7 @@ func TestPageFavoritesDetachSurvivesDeletionAndAutoReassociates(t *testing.T) {
 	}
 	favExt, _, err := store.CreatePageFavorite(ctx, PageFavorite{
 		UserID: "u1", BookID: "b-ext", SeriesID: "s-ext", PageNumber: 10, CropW: 1, CropH: 1,
-		SeriesTitle: "OldExtName", BookTitle: "Vol 3", BookNumberLabel: "3", ExtEntryID: "ext-entry-900",
+		SeriesTitle: "OldExtName", BookTitle: "Vol 3", BookNumberLabel: "3", ExtSourceID: "src1", ExtEntryID: "ext-entry-900",
 		OriginalFileName: "ext_v3.cbz",
 		ContentSHA256:    "c3", ImageRelPath: "originals/c3/c3.jpg", ThumbRelPath: "thumbs/c3/c3.jpg", MimeType: "image/jpeg",
 	})
@@ -344,7 +346,7 @@ VALUES('ser-q', 77777, 'srcq', 'extq-1', 'PlanSeries', '2026-12-28T01:00:00Z')`)
 	// Create a detached row to exercise ReassociatePageFavorites query plans across Tier 1 & Tier 2.
 	if _, _, err := store.CreatePageFavorite(ctx, PageFavorite{
 		UserID: "u-q", PageNumber: 2, CropW: 1, CropH: 1,
-		SeriesTitle: "NoSuchSeries", BookTitle: "Vol 9", BookNumberLabel: "9", BgmSubjectID: 88888, ExtEntryID: "ext-miss",
+		SeriesTitle: "NoSuchSeries", BookTitle: "Vol 9", BookNumberLabel: "9", BgmSubjectID: 88888, ExtSourceID: "srcq", ExtEntryID: "ext-miss",
 		OriginalFileName: "missing.cbz", BookContentFingerprint: "sha1:0000:size:999",
 		ContentSHA256: "q2", ImageRelPath: "originals/q2/q2.jpg", ThumbRelPath: "thumbs/q2/q2.jpg", MimeType: "image/jpeg",
 	}); err != nil {
@@ -395,5 +397,108 @@ VALUES('ser-q', 77777, 'srcq', 'extq-1', 'PlanSeries', '2026-12-28T01:00:00Z')`)
 	var tableName string
 	if err := store.DB().QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name='user_page_favorites'`).Scan(&tableName); err != nil || !strings.EqualFold(tableName, "user_page_favorites") {
 		t.Fatalf("user_page_favorites missing after migration: %q err=%v", tableName, err)
+	}
+}
+
+func TestPageFavoritesDeleteUserAndOwnerScopeReassociation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "pf-deluser.db"))
+	if err != nil {
+		t.Fatalf("OpenTestStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if _, err := store.ClaimAdmin(ctx, "pfadmin2", "AdminPass12345!"); err != nil {
+		t.Fatal(err)
+	}
+	for _, lib := range []Library{
+		{ID: "lib-admin", Name: "AdminOnly", ProviderType: ProviderLocal, RootCID: "local:adm", RootPath: "/tmp/adm", Enabled: true},
+		{ID: "lib-sub", Name: "SubAllowed", ProviderType: ProviderLocal, RootCID: "local:sub", RootPath: "/tmp/sub", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sub, err := store.CreateUser(ctx, CreateUserInput{
+		Username: "subreassoc", Password: "SubPass12345!", AllowedLibraryIDs: []string{"lib-sub"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Put an identical fingerprint book ONLY in lib-admin (inaccessible to sub) -> must NOT bind sub's favorite.
+	seedPageFavBook(t, store, "lib-admin", "s-adm", "SharedTitle", "b-adm", "vol01.cbz", 7777, "faceb00c", 1, 20)
+	subFav, _, err := store.CreatePageFavorite(ctx, PageFavorite{
+		UserID: sub.ID, PageNumber: 2, CropW: 1, CropH: 1,
+		SeriesTitle: "SharedTitle", BookTitle: "Vol 1", BookNumberLabel: "1", OriginalFileName: "vol01.cbz",
+		BookContentFingerprint: "sha1:faceb00c:size:7777",
+		ContentSHA256:          "sha-sub-only", ImageRelPath: "originals/so/sha-sub-only.jpg", ThumbRelPath: "thumbs/so/sha-sub-only.jpg", MimeType: "image/jpeg",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.ReassociatePageFavorites(ctx); err != nil || n != 0 {
+		t.Fatalf("restricted sub favorite bound to inaccessible admin library: rebound=%d err=%v", n, err)
+	}
+	// Now seed in lib-sub -> reassociates cleanly!
+	seedPageFavBook(t, store, "lib-sub", "s-sub", "SharedTitle", "b-sub", "vol01.cbz", 7777, "faceb00c", 1, 20)
+	if n, err := store.ReassociatePageFavorites(ctx); err != nil || n != 1 {
+		t.Fatalf("restricted sub favorite did not bind to allowed library: rebound=%d err=%v", n, err)
+	}
+	bound, err := store.GetPageFavoriteByID(ctx, sub.ID, subFav.ID)
+	if err != nil || bound.BookID != "b-sub" {
+		t.Fatalf("expected b-sub, got %+v err=%v", bound, err)
+	}
+
+	// Shared asset with admin stays intact when DeleteUser(sub) runs; sub-only asset is passed to cleanup hook.
+	if _, _, err := store.CreatePageFavorite(ctx, PageFavorite{
+		UserID: sub.ID, BookID: "b-sub", SeriesID: "s-sub", PageNumber: 3, CropW: 1, CropH: 1,
+		ContentSHA256: "sha-shared", ImageRelPath: "originals/sh/sha-shared.jpg", ThumbRelPath: "thumbs/sh/sha-shared.jpg", MimeType: "image/jpeg",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.CreatePageFavorite(ctx, PageFavorite{
+		UserID: PrimaryAdminUserID, BookID: "b-adm", SeriesID: "s-adm", PageNumber: 3, CropW: 1, CropH: 1,
+		ContentSHA256: "sha-shared", ImageRelPath: "originals/sh/sha-shared.jpg", ThumbRelPath: "thumbs/sh/sha-shared.jpg", MimeType: "image/jpeg",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var cleaned []string
+	store.SetPageFavoriteAssetCleanup(func(rels []string) { cleaned = append(cleaned, rels...) })
+	if err := store.DeleteUser(ctx, sub.ID); err != nil {
+		t.Fatalf("DeleteUser: %v", err)
+	}
+	var remSub int
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM user_page_favorites WHERE user_id=?`, sub.ID).Scan(&remSub); err != nil || remSub != 0 {
+		t.Fatalf("sub favorites remained after DeleteUser: count=%d err=%v", remSub, err)
+	}
+	cleanedJoined := strings.Join(cleaned, ",")
+	if !strings.Contains(cleanedJoined, "sha-sub-only.jpg") || strings.Contains(cleanedJoined, "sha-shared.jpg") {
+		t.Fatalf("unexpected DeleteUser orphan cleanup list: %v", cleaned)
+	}
+}
+
+func TestInvariantPageFavoritesBookDeleteDetachGate(t *testing.T) {
+	t.Parallel()
+	rawDeleteBooksRe := regexp.MustCompile(`(?i)\bDELETE\s+FROM\s+books\b`)
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if name == "page_favorites.go" || strings.HasPrefix(name, "migrations_") {
+			continue
+		}
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", name, err)
+		}
+		if rawDeleteBooksRe.Match(data) {
+			t.Errorf("INVARIANT(§2.10) violation: %s contains raw 'DELETE FROM books' outside page_favorites.go detach helpers", name)
+		}
 	}
 }

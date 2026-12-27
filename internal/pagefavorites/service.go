@@ -1,5 +1,7 @@
 package pagefavorites
 
+// INVARIANT(§2.10)
+
 import (
 	"bytes"
 	"context"
@@ -37,6 +39,7 @@ const (
 	PageFavoriteThumbMaxEdge = 640
 	thumbJPEGQuality         = 85
 	cropTolerance            = 1.0001
+	maxConcurrentDecodes     = 2
 )
 
 var (
@@ -53,11 +56,12 @@ var DefaultFullPageCrop = [4]float64{0, 0, 1, 1}
 
 // Service manages self-contained persistent copies and SQLite metadata for single-page favorites.
 type Service struct {
-	store   *database.Store
-	archive *archive.Service
-	rootDir string
-	logger  *slog.Logger
-	assetMu sync.Mutex
+	store     *database.Store
+	archive   *archive.Service
+	rootDir   string
+	logger    *slog.Logger
+	assetMu   sync.Mutex
+	decodeSem chan struct{}
 }
 
 // New constructs a PageFavorites service persisting originals and thumbnails under <dataDir>/page-favorites/.
@@ -73,12 +77,17 @@ func New(store *database.Store, arch *archive.Service, dataDir string, logger *s
 	if base != "" {
 		rootDir = filepath.Join(base, "page-favorites")
 	}
-	return &Service{
-		store:   store,
-		archive: arch,
-		rootDir: rootDir,
-		logger:  logger,
+	svc := &Service{
+		store:     store,
+		archive:   arch,
+		rootDir:   rootDir,
+		logger:    logger,
+		decodeSem: make(chan struct{}, maxConcurrentDecodes),
 	}
+	if store != nil {
+		store.SetPageFavoriteAssetCleanup(svc.RemoveOrphanAssets)
+	}
+	return svc
 }
 
 // RootDir returns the root directory holding page-favorites/{originals,thumbs}.
@@ -188,7 +197,7 @@ func (s *Service) Create(
 		return database.PageFavorite{}, false, ErrImageTooLarge
 	}
 
-	prepared, err := preparePageFavoriteAssets(pageData.Data)
+	prepared, err := s.prepareAssetsBounded(ctx, pageData.Data)
 	if err != nil {
 		return database.PageFavorite{}, false, err
 	}
@@ -206,6 +215,18 @@ type preparedAssets struct {
 	height     int
 	byteSize   int64
 	thumbBytes []byte
+}
+
+func (s *Service) prepareAssetsBounded(ctx context.Context, raw []byte) (preparedAssets, error) {
+	if s.decodeSem != nil {
+		select {
+		case s.decodeSem <- struct{}{}:
+			defer func() { <-s.decodeSem }()
+		case <-ctx.Done():
+			return preparedAssets{}, ctx.Err()
+		}
+	}
+	return preparePageFavoriteAssets(raw)
 }
 
 func preparePageFavoriteAssets(raw []byte) (preparedAssets, error) {
@@ -314,8 +335,10 @@ func (s *Service) buildFavoriteRecord(
 	} else if seriesMeta.BgmSubjectID != nil && *seriesMeta.BgmSubjectID > 0 {
 		bgmID = *seriesMeta.BgmSubjectID
 	}
+	extSourceID := strings.TrimSpace(seriesMeta.ExtSourceID)
 	extEntryID := strings.TrimSpace(seriesMeta.ExtEntryID)
 	if extEntryID == "" {
+		extSourceID = strings.TrimSpace(bookMeta.ExtSourceID)
 		extEntryID = strings.TrimSpace(bookMeta.ExtEntryID)
 	}
 	fingerprint := ""
@@ -336,6 +359,7 @@ func (s *Service) buildFavoriteRecord(
 		BookTitle:              bookTitle,
 		BookNumberLabel:        bookNumber,
 		BgmSubjectID:           bgmID,
+		ExtSourceID:            extSourceID,
 		ExtEntryID:             extEntryID,
 		OriginalFileName:       book.Name,
 		BookContentFingerprint: fingerprint,
@@ -440,8 +464,28 @@ func (s *Service) DeleteByBookPage(ctx context.Context, bookID string, pageNumbe
 	return true, nil
 }
 
+// RemoveOrphanAssets removes disk copies whose global SQLite refcount is verified zero under assetMu.
+func (s *Service) RemoveOrphanAssets(rels []string) {
+	if s == nil || len(rels) == 0 || s.rootDir == "" || s.store == nil {
+		return
+	}
+	s.assetMu.Lock()
+	defer s.assetMu.Unlock()
+	ctx := context.Background()
+	for _, rel := range rels {
+		if rel == "" {
+			continue
+		}
+		hasImg, hasThumb, err := s.store.HasPageFavoriteAssetRef(ctx, rel, rel)
+		if err != nil || hasImg || hasThumb {
+			continue
+		}
+		s.removeOrphanAssetLocked(rel)
+	}
+}
+
 // ReadAsset reads either the thumbnail or full original image directly from <dataDir>/page-favorites/
-// with strict owner & NSFW verification and zero archive/remote I/O (UD-01).
+// with strict owner & live NSFW verification and zero archive/remote I/O (UD-01).
 func (s *Service) ReadAsset(ctx context.Context, favID string, thumb bool) ([]byte, string, database.PageFavorite, error) {
 	userID := database.UserIDFromContext(ctx)
 	fav, err := s.store.GetPageFavoriteByID(ctx, userID, favID)
@@ -451,7 +495,12 @@ func (s *Service) ReadAsset(ctx context.Context, favID string, thumb bool) ([]by
 	if err != nil {
 		return nil, "", database.PageFavorite{}, err
 	}
-	if fav.IsNSFW && !s.store.ShowNSFW(ctx) {
+	effectiveNSFW, err := s.store.IsPageFavoriteEffectiveNSFW(ctx, fav)
+	if err != nil {
+		return nil, "", database.PageFavorite{}, err
+	}
+	fav.IsNSFW = effectiveNSFW
+	if effectiveNSFW && !s.store.ShowNSFW(ctx) {
 		return nil, "", database.PageFavorite{}, ErrFavoriteNotFound
 	}
 
