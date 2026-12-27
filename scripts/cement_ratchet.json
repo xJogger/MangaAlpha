@@ -1,21 +1,13 @@
 {
   "schema_version": 1,
   "files": {
-    "scripts/admin-error-boundary.test.cjs": {
-      "extract_slice": 20,
-      "read_file_sync": 0
-    },
     "scripts/bubble-detector.test.cjs": {
       "extract_slice": 0,
-      "read_file_sync": 44
+      "read_file_sync": 50
     },
     "scripts/docker-workflows.test.cjs": {
       "extract_slice": 0,
       "read_file_sync": 1
-    },
-    "scripts/epub-ui.test.cjs": {
-      "extract_slice": 7,
-      "read_file_sync": 2
     },
     "scripts/extended-workflows.test.cjs": {
       "extract_slice": 0,
@@ -29,17 +21,9 @@
       "extract_slice": 0,
       "read_file_sync": 4
     },
-    "scripts/home-grid-upload.test.cjs": {
-      "extract_slice": 6,
-      "read_file_sync": 2
-    },
     "scripts/invariants-gate.test.cjs": {
       "extract_slice": 0,
-      "read_file_sync": 98
-    },
-    "scripts/kobo-dismissed-ui.test.cjs": {
-      "extract_slice": 2,
-      "read_file_sync": 1
+      "read_file_sync": 113
     },
     "scripts/kobo-ui.test.cjs": {
       "extract_slice": 0,
@@ -65,14 +49,6 @@
       "extract_slice": 0,
       "read_file_sync": 1
     },
-    "scripts/shelf-ui.test.cjs": {
-      "extract_slice": 40,
-      "read_file_sync": 5
-    },
-    "scripts/ui-admin-selfupdate-and-feedback.test.cjs": {
-      "extract_slice": 29,
-      "read_file_sync": 4
-    },
     "scripts/ui-i18n-admin-completeness.test.cjs": {
       "extract_slice": 0,
       "read_file_sync": 1
@@ -84,35 +60,11 @@
     "scripts/ui-i18n-runtime.test.cjs": {
       "extract_slice": 0,
       "read_file_sync": 11
-    },
-    "scripts/ui-libraries-sweep-and-watch.test.cjs": {
-      "extract_slice": 60,
-      "read_file_sync": 6
-    },
-    "scripts/ui-mobile-shell-and-bridge.test.cjs": {
-      "extract_slice": 52,
-      "read_file_sync": 3
-    },
-    "scripts/ui-mobile-tabbar-and-cover-policy.test.cjs": {
-      "extract_slice": 19,
-      "read_file_sync": 2
-    },
-    "scripts/ui-remote-mounts.test.cjs": {
-      "extract_slice": 18,
-      "read_file_sync": 4
-    },
-    "scripts/ui-scrape-modals.test.cjs": {
-      "extract_slice": 26,
-      "read_file_sync": 0
-    },
-    "scripts/ui-series-and-covers.test.cjs": {
-      "extract_slice": 33,
-      "read_file_sync": 1
     }
   },
   "totals": {
-    "extract_slice": 312,
-    "read_file_sync": 260,
-    "files": 27
+    "extract_slice": 0,
+    "read_file_sync": 251,
+    "files": 15
   }
 }

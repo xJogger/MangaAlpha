@@ -3,8 +3,8 @@
 本文档是 MangaAlpha 跨层架构不变量与隐藏假设的总纲导航。为保证任意 AI 助手与开发者都能在单次文件读取窗口内完整掌握目标故障域契约，全量台账采用 **「B 树活页分册（五道防线 2.1）」** 体系，并受 Go / Node 自动化门禁严格限制体积、节号密度、注册一致性与标题规范：
 - **体积、单节与单条子弹项硬上限**：本总纲硬上限 **`<= 24,000 B`**（目标 `<= 15,000 B`）；`docs/invariants/` 下各活页分册文件名严格匹配 `^\d{2}[a-z]?-[a-z0-9-]+\.md$`，单册硬上限 **`<= 40,000 B`**（触达阈值自动裂变为 `05a`/`05b` 形态，远低于单次 `read_file` 46,080 B 上限）；任意单个 `### X.Y` 小节硬上限 **`<= 8,500 B`**；任意单条契约子弹项（`^\s*-\s+`）硬上限 **`<= 1,350 B`**（仅留一句话电报体红线与源码函数指针，局部步骤留在源码注释）；
 - **总纲路由表双向注册、活代码引用计数 GC 与退役墓碑**：本总纲路由表相对链接、`docs/invariants/*.md` 磁盘文件与 `worker_dispatch` 路由表三方严格双向一致（禁止无链接孤儿分册或悬空断链）；Go/Node 双端门禁采用「单条契约子弹项 `<= 1,350 B` + 总纲路由表双向注册 + 活代码引用计数 GC + [docs/INVARIANTS_RETIRED.md](INVARIANTS_RETIRED.md) 退役墓碑」机制——现役 `### X.Y` 集合与总纲路由表逐册双向精确同步且每节活代码引用 `ref_count >= 1`，彻底淘汰且 `ref_count == 0` 的老节迁入退役墓碑永久封存防串号（历史基线节号严禁无墓碑消失）；
-- **子目录指南上限**：全部 8 份子目录 `AGENTS.md` 每份严格 **`<= 55` 行**；
-- **主权红线与双轨决策账本分治**：本总纲与分册仅登记**跨层架构不变量**（AI 严禁削弱、绕过或篡改）；用户主权决策（`UD-01`~`UD-08`）与 AI 工程折中阈值常量强绑定台账（`AT-01`~`AT-13`）统一登记于 [docs/DECISIONS.md](DECISIONS.md)，受 `scripts/verify-decisions.py` 自动化校验；
+- **子目录指南上限**：全部 9 份子目录 `AGENTS.md` 每份严格 **`<= 55` 行**；
+- **主权红线与双轨决策账本分治**：本总纲与分册仅登记**跨层架构不变量**（AI 严禁削弱、绕过或篡改）；用户主权决策（`UD-01`~`UD-08`）与 AI 工程折中阈值常量强绑定台账（`AT-01`~`AT-15`）统一登记于 [docs/DECISIONS.md](DECISIONS.md)，受 `scripts/verify-decisions.py` 自动化校验；
 - **零版本号与零临时波次标题**：严禁在任意分册的 `##` / `###` 标题中写入发行版本号（如 `v4.x` / `v4.5.2`）或临时波次/评审代号（如 `Rev*`、`Pro-*`、`Wave-*`、`WP*`），所有条目按稳定故障域与 `### X.Y` 节号长期原地演进。
 
 ---
@@ -48,7 +48,7 @@
 
 ---
 
-## 八份子目录 `AGENTS.md` 路由导航表
+## 九份子目录 `AGENTS.md` 路由导航表
 
 进入以下任意高危子目录修改代码前，**必须**同步阅读该目录就近 `AGENTS.md` 与对应活页分册：
 
@@ -56,6 +56,7 @@
 | :--- | :--- | :--- |
 | [internal/database/AGENTS.md](../internal/database/AGENTS.md) | `01`、`02`、`03` | `WithTx`、`shelf_revision` 触发器、`idx_zip_indexes_summary`、联合库分块刷新、`UserScope` fail-closed、幂等迁移 |
 | [internal/httpserver/AGENTS.md](../internal/httpserver/AGENTS.md) | `01`、`03`、`04`、`05`、`06` | 只读零拆包、读页写锁降级、封面 URL 与缓存头、RBAC/CSRF、`static/ui/src/*.js` 与 `/eink` 静态指引页、Go/Node 双门禁 |
+| [internal/httpserver/static/ui/AGENTS.md](../internal/httpserver/static/ui/AGENTS.md) | `01`、`06` | 14 分片 IIFE 与 `MA.*` 冻结、Chrome 80+ 语法边界、双主题 CSS 变量、封面唯一入口与跨账号隔离、无水泥 UI 运行时测试 |
 | [internal/bangumi/AGENTS.md](../internal/bangumi/AGENTS.md) | `02`、`05` | 禁导入 `extmeta`、45 万/30 万/100 万索引红线、`< 5ms` 启动与 `preloadChildTankobonIDs`、`ftsReadMu` 闭环、`ScrapeEngine v2` |
 | [internal/extmeta/AGENTS.md](../internal/extmeta/AGENTS.md) | `02`、`05` | `immutable=1` 句柄与 `unloadSource`、400 万行 `ext_fts` 禁令与禁全表 `integrity-check`、`sidecarCJKIndexVersion`、`netguard` 下载 |
 | [web/reader/AGENTS.md](../web/reader/AGENTS.md) | `01`、`06`、`07` | `apply-host.py` 宿主补丁、`useReaderPageURL`、`ImageSingleflight`、`bubble_core.wasm` 单一真相源与硬件门禁、5 套 Playwright E2E |

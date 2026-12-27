@@ -1470,6 +1470,7 @@ test('invariant: §6.9 real-manga bubble visual & conflict test scripts keep pub
     ...invariantShardFiles,
     'internal/database/AGENTS.md',
     'internal/httpserver/AGENTS.md',
+    'internal/httpserver/static/ui/AGENTS.md',
     'internal/bangumi/AGENTS.md',
     'internal/extmeta/AGENTS.md',
     'web/reader/AGENTS.md',
@@ -3273,7 +3274,7 @@ test('invariant: B-tree invariants ledger size, section & bullet density, lifecy
     }
   };
   walkAgents(REPO_ROOT);
-  assert.ok(agentsFiles.length >= 9, `expected at least 9 AGENTS.md files checked for shard links, got ${agentsFiles.length}`);
+  assert.ok(agentsFiles.length >= 10, `expected at least 10 AGENTS.md files checked for shard links, got ${agentsFiles.length}`);
   for (const rel of agentsFiles.sort()) {
     const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8').replace(/\r\n/g, '\n');
     for (const re of [/invariants\/([A-Za-z0-9._-]+\.md)/g, shardBareNameRe]) {

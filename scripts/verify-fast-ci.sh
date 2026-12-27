@@ -146,7 +146,7 @@ if [[ "${privacy_rc}" -ne 0 || "${privacy_violations}" -ne 0 ]]; then
 fi
 echo "[PASS] privacy-history-scan.py --working-tree (0 violations)"
 
-echo "=== [fast_ci 2/12] Decisions ledger & error codes single-source parity ==="
+echo "=== [fast_ci 2/12] Decisions ledger, error codes & quality ratchets ==="
 decisions_checked=false
 decisions_rc=0
 if [[ -f "${REPO_ROOT}/scripts/verify-decisions.py" ]]; then
@@ -185,6 +185,57 @@ elif [[ -f "${REPO_ROOT}/tests/contracts/error_codes/error_codes.json" ]]; then
   exit 1
 else
   echo "[INFO] scripts/sync-error-codes.py not present in fixture repo; skipping."
+fi
+
+complexity_ratchet_checked=false
+complexity_ratchet_rc=0
+if [[ -f "${REPO_ROOT}/scripts/verify-complexity-ratchet.py" && -f "${REPO_ROOT}/scripts/complexity_ratchet.json" ]]; then
+  complexity_ratchet_checked=true
+  (
+    cd "${REPO_ROOT}" \
+      && PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/verify-complexity-ratchet.py" --repo "${REPO_ROOT}"
+  ) || complexity_ratchet_rc=$?
+  if [[ "${complexity_ratchet_rc}" -ne 0 ]]; then
+    echo "[FAIL] scripts/verify-complexity-ratchet.py failed (rc=${complexity_ratchet_rc})" >&2
+    exit "${complexity_ratchet_rc}"
+  fi
+  echo "[PASS] scripts/verify-complexity-ratchet.py"
+else
+  echo "[INFO] scripts/verify-complexity-ratchet.py or baseline not present in fixture repo; skipping."
+fi
+
+bestbefore_checked=false
+bestbefore_rc=0
+if [[ -f "${REPO_ROOT}/scripts/verify-bestbefore.py" ]]; then
+  bestbefore_checked=true
+  (
+    cd "${REPO_ROOT}" \
+      && PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/verify-bestbefore.py" --repo "${REPO_ROOT}"
+  ) || bestbefore_rc=$?
+  if [[ "${bestbefore_rc}" -ne 0 ]]; then
+    echo "[FAIL] scripts/verify-bestbefore.py failed (rc=${bestbefore_rc})" >&2
+    exit "${bestbefore_rc}"
+  fi
+  echo "[PASS] scripts/verify-bestbefore.py"
+else
+  echo "[INFO] scripts/verify-bestbefore.py not present in fixture repo; skipping."
+fi
+
+no_new_cement_checked=false
+no_new_cement_rc=0
+if [[ -f "${REPO_ROOT}/scripts/verify-no-new-cement.py" && -f "${REPO_ROOT}/scripts/cement_ratchet.json" ]]; then
+  no_new_cement_checked=true
+  (
+    cd "${REPO_ROOT}" \
+      && PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/verify-no-new-cement.py" --repo "${REPO_ROOT}"
+  ) || no_new_cement_rc=$?
+  if [[ "${no_new_cement_rc}" -ne 0 ]]; then
+    echo "[FAIL] scripts/verify-no-new-cement.py failed (rc=${no_new_cement_rc})" >&2
+    exit "${no_new_cement_rc}"
+  fi
+  echo "[PASS] scripts/verify-no-new-cement.py"
+else
+  echo "[INFO] scripts/verify-no-new-cement.py or baseline not present in fixture repo; skipping."
 fi
 
 # INVARIANT(§6.13): chain multi-statement subshells with explicit `&&` because `|| rc=$?` suppresses `set -e`.
@@ -414,6 +465,9 @@ fi
 metrics_json="$(PYTHONDONTWRITEBYTECODE=1 python3 - \
   "${privacy_rc}" "${privacy_violations}" "${decisions_checked}" "${decisions_rc}" \
   "${error_codes_checked}" "${error_codes_rc}" \
+  "${complexity_ratchet_checked}" "${complexity_ratchet_rc}" \
+  "${bestbefore_checked}" "${bestbefore_rc}" \
+  "${no_new_cement_checked}" "${no_new_cement_rc}" \
   "${ui_bundle_rc}" "${ui_tsc_checked}" "${node_tests_rc}" "${py_tests_rc}" \
   "${cross_lang_parity_checked}" "${cross_lang_parity_rc}" \
   "${go_vet_rc}" "${go_vet_windows_rc}" \
@@ -431,23 +485,29 @@ print(json.dumps({
     "decisions_rc": int(sys.argv[4]),
     "error_codes_checked": sys.argv[5] == "true",
     "error_codes_rc": int(sys.argv[6]),
-    "ui_bundle_rc": int(sys.argv[7]),
-    "ui_tsc_checked": sys.argv[8] == "true",
-    "node_tests_rc": int(sys.argv[9]),
-    "py_tests_rc": int(sys.argv[10]),
-    "cross_lang_parity_checked": sys.argv[11] == "true",
-    "cross_lang_parity_rc": int(sys.argv[12]),
-    "go_vet_rc": int(sys.argv[13]),
-    "go_vet_windows_rc": int(sys.argv[14]),
-    "mobile_build_checked": sys.argv[15] == "true",
-    "mobile_build_rc": int(sys.argv[16]),
-    "golangci_lint_checked": sys.argv[17] == "true",
-    "golangci_lint_rc": int(sys.argv[18]),
-    "govulncheck_checked": sys.argv[19] == "true",
-    "govulncheck_rc": int(sys.argv[20]),
-    "docs_drift_checked": sys.argv[21] == "true",
-    "docs_drift_rc": int(sys.argv[22]),
-    "duration_seconds": int(sys.argv[23]),
+    "complexity_ratchet_checked": sys.argv[7] == "true",
+    "complexity_ratchet_rc": int(sys.argv[8]),
+    "bestbefore_checked": sys.argv[9] == "true",
+    "bestbefore_rc": int(sys.argv[10]),
+    "no_new_cement_checked": sys.argv[11] == "true",
+    "no_new_cement_rc": int(sys.argv[12]),
+    "ui_bundle_rc": int(sys.argv[13]),
+    "ui_tsc_checked": sys.argv[14] == "true",
+    "node_tests_rc": int(sys.argv[15]),
+    "py_tests_rc": int(sys.argv[16]),
+    "cross_lang_parity_checked": sys.argv[17] == "true",
+    "cross_lang_parity_rc": int(sys.argv[18]),
+    "go_vet_rc": int(sys.argv[19]),
+    "go_vet_windows_rc": int(sys.argv[20]),
+    "mobile_build_checked": sys.argv[21] == "true",
+    "mobile_build_rc": int(sys.argv[22]),
+    "golangci_lint_checked": sys.argv[23] == "true",
+    "golangci_lint_rc": int(sys.argv[24]),
+    "govulncheck_checked": sys.argv[25] == "true",
+    "govulncheck_rc": int(sys.argv[26]),
+    "docs_drift_checked": sys.argv[27] == "true",
+    "docs_drift_rc": int(sys.argv[28]),
+    "duration_seconds": int(sys.argv[29]),
 }, sort_keys=True))
 PY
 )"

@@ -878,7 +878,7 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 	t.Logf("docs/INVARIANTS.md=%dB; shards(%d): %s; active_sections=%d; largest_sec=§%s (%s, %dB); largest_bullet=%s:%d (%dB <= %dB); min_ref_count=%d (§%s)",
 		len(overviewRaw), len(gotShards), strings.Join(shardSummary, ", "), len(sectionOwner), maxSecID, maxSecShard, maxSecBytes, maxBulletFile, maxBulletLine, maxBulletBytes, invariantBulletMaxBytes, minRefCount, minRefSec)
 
-	// 6. Root AGENTS.md (<= 150 lines), all 8 subdirectory AGENTS.md files (<= 55 lines),
+	// 6. Root AGENTS.md (<= 150 lines), all 9 subdirectory AGENTS.md files (<= 55 lines),
 	//    and zero broken invariants shard references across all AGENTS.md files.
 	countLines := func(rel string, maxLines int) {
 		t.Helper()
@@ -901,6 +901,7 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 	subdirAgents := []string{
 		"internal/database/AGENTS.md",
 		"internal/httpserver/AGENTS.md",
+		"internal/httpserver/static/ui/AGENTS.md",
 		"internal/bangumi/AGENTS.md",
 		"internal/extmeta/AGENTS.md",
 		"web/reader/AGENTS.md",
