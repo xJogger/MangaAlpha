@@ -1896,6 +1896,14 @@ func sanitizeApplyFailureError(err error) string {
 			}
 			return
 		}
+		if se, ok := e.(*staticApplyPrecheckError); ok {
+			msg := diagnostics.SanitizeText(se.Error())
+			if _, dup := seen[msg]; !dup {
+				seen[msg] = struct{}{}
+				parts = append(parts, msg)
+			}
+			return
+		}
 		if multi, ok := e.(interface{ Unwrap() []error }); ok {
 			for _, sub := range multi.Unwrap() {
 				collect(sub)

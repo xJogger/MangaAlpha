@@ -684,4 +684,39 @@ func TestFormatApplyFailure_SanitizesAndDeduplicates(t *testing.T) {
 	if strings.Contains(got, rawPath) || strings.Contains(got, "/home/alice") {
 		t.Fatalf("FormatApplyFailure(joined) leaked host path in %q", got)
 	}
+
+	// End-to-end check on real applyExecutableSwapWithOldBackup rejecting existing .old backup.
+	dir := t.TempDir()
+	target := filepath.Join(dir, "mangaalpha.exe")
+	stagingDir := filepath.Join(dir, StagingDirPrefix+"precheck-old")
+	staged := filepath.Join(stagingDir, "mangaalpha.exe")
+	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{target, target + ".old", staged} {
+		if err := os.WriteFile(p, []byte("bin"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, oldErr := applyExecutableSwapWithOldBackup(SelfUpdatePlan{
+		TargetBinPath: target,
+		StagedBinPath: staged,
+		StagingDir:    stagingDir,
+	})
+	if got := FormatApplyFailure(oldErr); got != "上一次升级的旧程序文件仍然存在" {
+		t.Fatalf("FormatApplyFailure(existing .old) = %q, want %q", got, "上一次升级的旧程序文件仍然存在")
+	}
+	if got := FormatApplyFailure(fmt.Errorf("apply failed: %w", oldErr)); got != "上一次升级的旧程序文件仍然存在" {
+		t.Fatalf("FormatApplyFailure(wrapped existing .old) = %q, want %q", got, "上一次升级的旧程序文件仍然存在")
+	}
+
+	// Arbitrary raw errors containing host paths must still be sanitized (never leaked verbatim).
+	rawErr := errors.New("unexpected failure touching " + rawPath)
+	sanitized := FormatApplyFailure(rawErr)
+	if strings.Contains(sanitized, rawPath) || strings.Contains(sanitized, "/home/alice") {
+		t.Fatalf("FormatApplyFailure(rawErr) leaked host path: %q", sanitized)
+	}
+	if sanitized != "应用更新失败（操作未完成）" {
+		t.Fatalf("FormatApplyFailure(rawErr) = %q, want generic sanitized failure", sanitized)
+	}
 }

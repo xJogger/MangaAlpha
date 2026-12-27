@@ -4,6 +4,7 @@ package httpserver
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
@@ -71,6 +73,7 @@ type sseSubscriber struct {
 
 type sseEvent struct {
 	ID    uint64
+	RawID string
 	Event string
 	Data  string
 }
@@ -93,6 +96,7 @@ type sseBufferedEvent struct {
 
 type sseReplaySnapshot struct {
 	decision   sseReplayDecision
+	bootEpoch  string
 	currentSeq uint64
 	events     []sseBufferedEvent
 }
@@ -100,6 +104,7 @@ type sseReplaySnapshot struct {
 type sseHub struct {
 	mu        sync.Mutex
 	closed    bool
+	bootEpoch string
 	clients   map[chan sseEvent]sseSubscriber
 	nextSeq   uint64
 	ring      [sseReplayBufferSize]sseBufferedEvent
@@ -107,9 +112,39 @@ type sseHub struct {
 	ringCount int
 }
 
+var sseBootEpochSeq atomic.Uint64
+
+func newSSEBootEpoch() string {
+	var raw [6]byte
+	_, _ = rand.Read(raw[:])
+	n := sseBootEpochSeq.Add(1)
+	return fmt.Sprintf("%x-%x-%x", time.Now().UnixMilli(), n, raw[:])
+}
+
+func formatSSEEventID(bootEpoch string, seq uint64) string {
+	if bootEpoch == "" {
+		return strconv.FormatUint(seq, 10)
+	}
+	return bootEpoch + ":" + strconv.FormatUint(seq, 10)
+}
+
+func isValidSSEEpochToken(epoch string) bool {
+	if epoch == "" || len(epoch) > 64 {
+		return false
+	}
+	for i := 0; i < len(epoch); i++ {
+		c := epoch[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 func newSSEHub() *sseHub {
 	return &sseHub{
-		clients: make(map[chan sseEvent]sseSubscriber),
+		bootEpoch: newSSEBootEpoch(),
+		clients:   make(map[chan sseEvent]sseSubscriber),
 	}
 }
 
@@ -169,8 +204,11 @@ func marshalSSEEvents(eventType string, payload any) (komgaEvt sseEvent, mountEv
 func (h *sseHub) appendRingLocked(komgaEvt, mountEvt sseEvent, meta sseEventMeta) (uint64, sseEvent, sseEvent) {
 	h.nextSeq++
 	seq := h.nextSeq
+	rawID := formatSSEEventID(h.bootEpoch, seq)
 	komgaEvt.ID = seq
+	komgaEvt.RawID = rawID
 	mountEvt.ID = seq
+	mountEvt.RawID = rawID
 	rec := sseBufferedEvent{
 		seq:      seq,
 		komgaEvt: komgaEvt,
@@ -422,14 +460,32 @@ func (h *sseHub) subscribeMount(userID, libraryID string) (chan sseEvent, func()
 func (h *sseHub) snapshotReplayLocked(rawLastID string, hasLastID bool) sseReplaySnapshot {
 	snap := sseReplaySnapshot{
 		decision:   sseReplayNone,
+		bootEpoch:  h.bootEpoch,
 		currentSeq: h.nextSeq,
 	}
 	if !hasLastID {
 		return snap
 	}
-	lastID, err := strconv.ParseUint(rawLastID, 10, 64)
-	if err != nil || lastID == 0 {
-		snap.decision = sseReplayResyncInvalid
+	var lastID uint64
+	if epoch, seqStr, hasColon := strings.Cut(rawLastID, ":"); hasColon {
+		parsedSeq, err := strconv.ParseUint(seqStr, 10, 64)
+		if !isValidSSEEpochToken(epoch) || err != nil {
+			snap.decision = sseReplayResyncInvalid
+			return snap
+		}
+		if epoch != h.bootEpoch {
+			snap.decision = sseReplayResyncReset
+			return snap
+		}
+		lastID = parsedSeq
+	} else {
+		parsedSeq, err := strconv.ParseUint(rawLastID, 10, 64)
+		if err != nil || parsedSeq == 0 {
+			snap.decision = sseReplayResyncInvalid
+			return snap
+		}
+		// Bare integer Last-Event-ID lacks current bootEpoch; force resync to align client epoch.
+		snap.decision = sseReplayResyncReset
 		return snap
 	}
 	if lastID > h.nextSeq {
@@ -510,6 +566,10 @@ func extractRawLastEventID(r *http.Request) (string, bool) {
 }
 
 func writeSSEFrame(w io.Writer, evt sseEvent) error {
+	if evt.RawID != "" {
+		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\nid: %s\n\n", evt.Event, evt.Data, evt.RawID)
+		return err
+	}
 	if evt.ID > 0 {
 		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\nid: %d\n\n", evt.Event, evt.Data, evt.ID)
 		return err
@@ -518,7 +578,7 @@ func writeSSEFrame(w io.Writer, evt sseEvent) error {
 	return err
 }
 
-func writeSSEResync(w io.Writer, decision sseReplayDecision, currentSeq uint64) error {
+func writeSSEResync(w io.Writer, decision sseReplayDecision, bootEpoch string, currentSeq uint64) error {
 	reason := decision.resyncReason()
 	if reason == "" {
 		return nil
@@ -526,6 +586,7 @@ func writeSSEResync(w io.Writer, decision sseReplayDecision, currentSeq uint64) 
 	data := fmt.Sprintf(`{"reason":%q}`, reason)
 	return writeSSEFrame(w, sseEvent{
 		ID:    currentSeq,
+		RawID: formatSSEEventID(bootEpoch, currentSeq),
 		Event: "resync",
 		Data:  data,
 	})
@@ -726,7 +787,7 @@ func (s *Server) komgaSSEEvents(w http.ResponseWriter, r *http.Request) {
 	var lastDeliveredSeq uint64
 	switch replay.decision {
 	case sseReplayResyncWindow, sseReplayResyncReset, sseReplayResyncInvalid:
-		if err := writeSSEResync(w, replay.decision, replay.currentSeq); err != nil {
+		if err := writeSSEResync(w, replay.decision, replay.bootEpoch, replay.currentSeq); err != nil {
 			return
 		}
 		flusher.Flush()

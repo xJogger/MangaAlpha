@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"syscall"
 
+	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/releasesig"
 )
@@ -26,7 +28,25 @@ var (
 	ErrRollbackBackupMissing = errors.New("rollback backup executable is missing")
 	// ErrRollbackBackupCorrupted indicates the retained backup executable failed integrity verification during rollback.
 	ErrRollbackBackupCorrupted = errors.New("rollback backup executable integrity check failed")
+
+	// Path-free static Chinese apply pre-check errors preserved verbatim by FormatApplyFailure.
+	errApplyExistingOldBackup        = newStaticApplyPrecheckError("上一次升级的旧程序文件仍然存在")
+	errApplyUnsupportedUnixLayout    = newStaticApplyPrecheckError("不支持当前 Unix 自升级布局")
+	errApplyCurrentDirChanged        = newStaticApplyPrecheckError("当前版本目录已被其他进程更改")
+	errApplyInvalidReleaseTargetName = newStaticApplyPrecheckError("版本目录或程序文件名无效")
+	errApplyTargetVersionDirExists   = newStaticApplyPrecheckError("目标版本目录已存在")
+	errApplyCurrentLinkChanged       = newStaticApplyPrecheckError("当前版本链接已被其他进程更改")
 )
+
+type staticApplyPrecheckError struct {
+	msg string
+}
+
+func (e *staticApplyPrecheckError) Error() string { return e.msg }
+
+func newStaticApplyPrecheckError(msg string) error {
+	return &staticApplyPrecheckError{msg: msg}
+}
 
 type githubHTTPStatusError struct {
 	statusCode  int
@@ -106,6 +126,10 @@ func (e *updateError) Error() string {
 func (e *updateError) Unwrap() error { return e.cause }
 
 func updateErrorReason(err error) string {
+	var staticPrecheck *staticApplyPrecheckError
+	if errors.As(err, &staticPrecheck) {
+		return staticPrecheck.msg
+	}
 	switch {
 	case errors.Is(err, os.ErrPermission):
 		return "权限不足"
@@ -113,7 +137,9 @@ func updateErrorReason(err error) string {
 		return "文件或目录不存在"
 	case errors.Is(err, os.ErrExist):
 		return "文件或目录已存在"
-	case errors.Is(err, syscall.ENOSPC), errors.Is(err, ErrInsufficientDiskSpace):
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT),
+		errors.Is(err, ErrInsufficientDiskSpace), database.IsDiskFullError(err),
+		(runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(112)) || errors.Is(err, syscall.Errno(39)))):
 		return "磁盘空间不足"
 	case errors.Is(err, syscall.EIO):
 		return "磁盘 I/O 错误"

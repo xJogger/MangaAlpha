@@ -28,7 +28,7 @@ func applyUnixPlanWithOps(plan SelfUpdatePlan, ops swapOps) (rollback func() err
 	case LayoutSymlinkCurrent:
 		return applyUnixSymlinkCurrentWithOps(plan, ops)
 	default:
-		return nil, "", errors.New("不支持当前 Unix 自升级布局")
+		return nil, "", errApplyUnsupportedUnixLayout
 	}
 }
 
@@ -74,12 +74,32 @@ func applyUnixSymlinkCurrentWithOps(plan SelfUpdatePlan, ops swapOps) (rollback 
 			return nil, "", UpdateError("确认当前版本目录失败", err)
 		}
 		if currentDir != plan.CurrentRelDir {
-			return nil, "", errors.New("当前版本目录已被其他进程更改")
+			return nil, "", errApplyCurrentDirChanged
 		}
 	}
 	if !filepath.IsLocal(plan.TargetVersion) || filepath.Base(plan.TargetVersion) != plan.TargetVersion ||
 		!filepath.IsLocal(plan.BinaryName) || filepath.Base(plan.BinaryName) != plan.BinaryName {
-		return nil, "", errors.New("版本目录或程序文件名无效")
+		return nil, "", errApplyInvalidReleaseTargetName
+	}
+	prevReleaseDir := plan.CurrentRelDir
+	if prevReleaseDir == "" {
+		if filepath.IsAbs(prevTarget) {
+			prevReleaseDir = prevTarget
+		} else {
+			prevReleaseDir = filepath.Join(plan.BaseDir, prevTarget)
+		}
+	}
+	prevBin := filepath.Join(prevReleaseDir, plan.BinaryName)
+	prevBinInfo, err := ops.stat(prevBin)
+	if err != nil {
+		return nil, "", UpdateError("读取当前程序文件属性失败", err)
+	}
+	if !prevBinInfo.Mode().IsRegular() {
+		return nil, "", UpdateError("校验当前程序文件失败", ErrRollbackBackupCorrupted)
+	}
+	origSHA256, err := ops.sha256(prevBin)
+	if err != nil {
+		return nil, "", UpdateError("校验当前程序文件失败", err)
 	}
 	staged := filepath.Clean(plan.StagedBinPath)
 	if err := ops.chmod(staged, 0o755); err != nil {
@@ -88,7 +108,7 @@ func applyUnixSymlinkCurrentWithOps(plan SelfUpdatePlan, ops swapOps) (rollback 
 
 	targetVerDir := filepath.Join(plan.ReleasesDir, plan.TargetVersion)
 	if _, err := ops.lstat(targetVerDir); err == nil {
-		return nil, "", errors.New("目标版本目录已存在")
+		return nil, "", errApplyTargetVersionDirExists
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, "", UpdateError("检查目标版本目录失败", err)
 	}
@@ -116,14 +136,6 @@ func applyUnixSymlinkCurrentWithOps(plan SelfUpdatePlan, ops swapOps) (rollback 
 	if err := replaceCurrentLinkWithOps(plan, prevTarget, newTarget, ops); err != nil {
 		return nil, "", err
 	}
-	prevReleaseDir := plan.CurrentRelDir
-	if prevReleaseDir == "" {
-		if filepath.IsAbs(prevTarget) {
-			prevReleaseDir = prevTarget
-		} else {
-			prevReleaseDir = filepath.Join(plan.BaseDir, prevTarget)
-		}
-	}
 	var (
 		rbMu     sync.Mutex
 		restored bool
@@ -134,17 +146,58 @@ func applyUnixSymlinkCurrentWithOps(plan SelfUpdatePlan, ops swapOps) (rollback 
 		if restored {
 			return nil
 		}
-		if prevReleaseDir != "" {
-			if _, statErr := ops.stat(prevReleaseDir); statErr != nil {
-				if errors.Is(statErr, os.ErrNotExist) {
-					return errors.Join(
-						ErrRollbackFailed,
-						ErrRollbackBackupMissing,
-						UpdateError(errMsgRollbackManualRecovery, ErrRollbackBackupMissing),
-					)
-				}
-				return errors.Join(ErrRollbackFailed, UpdateError(errMsgRollbackManualRecovery, statErr))
+		if prevReleaseDir == "" {
+			return errors.Join(
+				ErrRollbackFailed,
+				ErrRollbackBackupMissing,
+				UpdateError(errMsgRollbackManualRecovery, ErrRollbackBackupMissing),
+			)
+		}
+		if _, statErr := ops.stat(prevReleaseDir); statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return errors.Join(
+					ErrRollbackFailed,
+					ErrRollbackBackupMissing,
+					UpdateError(errMsgRollbackManualRecovery, ErrRollbackBackupMissing),
+				)
 			}
+			return errors.Join(ErrRollbackFailed, UpdateError(errMsgRollbackManualRecovery, statErr))
+		}
+		binInfo, binStatErr := ops.stat(prevBin)
+		if binStatErr != nil {
+			if errors.Is(binStatErr, os.ErrNotExist) {
+				return errors.Join(
+					ErrRollbackFailed,
+					ErrRollbackBackupMissing,
+					UpdateError(errMsgRollbackManualRecovery, ErrRollbackBackupMissing),
+				)
+			}
+			return errors.Join(ErrRollbackFailed, UpdateError(errMsgRollbackManualRecovery, binStatErr))
+		}
+		if !binInfo.Mode().IsRegular() {
+			return errors.Join(
+				ErrRollbackFailed,
+				ErrRollbackBackupCorrupted,
+				UpdateError(errMsgRollbackManualRecovery, ErrRollbackBackupCorrupted),
+			)
+		}
+		gotSHA256, hashErr := ops.sha256(prevBin)
+		if hashErr != nil {
+			if errors.Is(hashErr, os.ErrNotExist) {
+				return errors.Join(
+					ErrRollbackFailed,
+					ErrRollbackBackupMissing,
+					UpdateError(errMsgRollbackManualRecovery, ErrRollbackBackupMissing),
+				)
+			}
+			return errors.Join(ErrRollbackFailed, UpdateError(errMsgRollbackManualRecovery, hashErr))
+		}
+		if origSHA256 != "" && gotSHA256 != origSHA256 {
+			return errors.Join(
+				ErrRollbackFailed,
+				ErrRollbackBackupCorrupted,
+				UpdateError(errMsgRollbackManualRecovery, ErrRollbackBackupCorrupted),
+			)
 		}
 		if linkErr := replaceCurrentLinkWithOps(plan, newTarget, prevTarget, ops); linkErr != nil {
 			return errors.Join(ErrRollbackFailed, UpdateError(errMsgRollbackManualRecovery, linkErr))
@@ -170,7 +223,7 @@ func replaceCurrentLinkWithOps(plan SelfUpdatePlan, previous, next string, ops s
 	if target, err := ops.readlink(plan.CurrentLinkPath); err != nil {
 		return UpdateError("重新读取当前版本链接失败", err)
 	} else if target != previous {
-		return errors.New("当前版本链接已被其他进程更改")
+		return errApplyCurrentLinkChanged
 	}
 	if err := ops.rename(link, plan.CurrentLinkPath); err != nil {
 		return UpdateError("切换当前版本链接失败", err)

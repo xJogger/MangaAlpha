@@ -661,7 +661,9 @@ func applyRetainedSeriesMeta(dst *SeriesMetadata, src *RetainedSeriesMetaSnapsho
 		return
 	}
 	isManual := isManualOrigin(src.MatchOrigin)
-	if src.BgmSubjectID != nil && *src.BgmSubjectID > 0 && (isManual || dst.BgmSubjectID == nil || *dst.BgmSubjectID == 0) {
+	dstProtected := isManualOrigin(dst.MatchOrigin) || dst.MatchOrigin == BookMatchManualUnmatched
+	restoredBgm := false
+	if src.BgmSubjectID != nil && *src.BgmSubjectID > 0 && (isManual || (!dstProtected && (dst.BgmSubjectID == nil || *dst.BgmSubjectID == 0))) {
 		v := *src.BgmSubjectID
 		dst.BgmSubjectID = &v
 		if src.BgmCoverURL != "" {
@@ -676,12 +678,15 @@ func applyRetainedSeriesMeta(dst *SeriesMetadata, src *RetainedSeriesMetaSnapsho
 		if src.BgmRank != nil {
 			dst.BgmRank = src.BgmRank
 		}
+		restoredBgm = true
 	}
-	if src.ExtSourceID != "" && src.ExtEntryID != "" && (isManual || dst.ExtEntryID == "") {
+	restoredExt := false
+	if src.ExtSourceID != "" && src.ExtEntryID != "" && (isManual || (!dstProtected && dst.ExtEntryID == "")) {
 		dst.ExtSourceID = src.ExtSourceID
 		dst.ExtEntryID = src.ExtEntryID
 		dst.ExtCoverURL = src.ExtCoverURL
 		dst.ExtCoverPath = src.ExtCoverPath
+		restoredExt = true
 	}
 	if isManual {
 		dst.MatchOrigin = src.MatchOrigin
@@ -689,6 +694,20 @@ func applyRetainedSeriesMeta(dst *SeriesMetadata, src *RetainedSeriesMetaSnapsho
 			dst.ScrapeStatus = src.ScrapeStatus
 		}
 		dst.ScrapeConfidence = src.ScrapeConfidence
+	} else if (restoredBgm || restoredExt) && !dstProtected && dst.MatchOrigin == "" &&
+		(src.MatchOrigin == "auto" || src.MatchOrigin == "") {
+		// Preserve automatic scrape origin when restoring external IDs onto a blank
+		// target so saveSeriesMetadataTx does not treat empty match_origin as a
+		// legacy protected manual binding.
+		dst.MatchOrigin = "auto"
+		if src.ScrapeStatus != "" && src.ScrapeStatus != ScrapeStatusNone {
+			dst.ScrapeStatus = src.ScrapeStatus
+		} else {
+			dst.ScrapeStatus = ScrapeStatusMatched
+		}
+		if src.ScrapeConfidence > 0 {
+			dst.ScrapeConfidence = src.ScrapeConfidence
+		}
 	}
 	if src.CoverSource != "" && src.CoverSource != CoverSourceAuto {
 		dst.CoverSource = src.CoverSource
@@ -816,7 +835,7 @@ func applyRetainedSeriesMeta(dst *SeriesMetadata, src *RetainedSeriesMetaSnapsho
 			dst.SharingLabelsLock = true
 		}
 	}
-	if !dst.NSFWLock && (src.NSFWLock || (isManual && src.IsNSFW)) {
+	if !dst.NSFWLock && (src.NSFWLock || src.IsNSFW) {
 		dst.IsNSFW = src.IsNSFW
 		if src.NSFWLock {
 			dst.NSFWLock = true
@@ -903,20 +922,28 @@ func applyRetainedBookMeta(dst *BookMetadata, src *RetainedBookMetaSnapshot, old
 			dst.LinksLock = true
 		}
 	}
-	if src.BgmSubjectID > 0 && (isManual || dst.BgmSubjectID == 0) {
+	dstProtected := isManualOrigin(dst.MatchOrigin) || dst.MatchOrigin == BookMatchManualUnmatched
+	restoredBgm := false
+	if src.BgmSubjectID > 0 && (isManual || (!dstProtected && dst.BgmSubjectID == 0)) {
 		dst.BgmSubjectID = src.BgmSubjectID
 		dst.BgmCoverURL = src.BgmCoverURL
 		dst.BgmCoverPath = src.BgmCoverPath
 		dst.BgmIsNSFW = src.BgmIsNSFW
+		restoredBgm = true
 	}
-	if src.ExtSourceID != "" && src.ExtEntryID != "" && (isManual || dst.ExtEntryID == "") {
+	restoredExt := false
+	if src.ExtSourceID != "" && src.ExtEntryID != "" && (isManual || (!dstProtected && dst.ExtEntryID == "")) {
 		dst.ExtSourceID = src.ExtSourceID
 		dst.ExtEntryID = src.ExtEntryID
 		dst.ExtCoverURL = src.ExtCoverURL
 		dst.ExtCoverPath = src.ExtCoverPath
+		restoredExt = true
 	}
 	if isManual {
 		dst.MatchOrigin = src.MatchOrigin
+	} else if (restoredBgm || restoredExt) && !dstProtected && dst.MatchOrigin == "" &&
+		(src.MatchOrigin == "auto" || src.MatchOrigin == "") {
+		dst.MatchOrigin = "auto"
 	}
 	if src.CustomCoverPath != "" {
 		dst.CustomCoverPath = src.CustomCoverPath

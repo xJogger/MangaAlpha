@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"runtime"
 	"sync"
 	"syscall"
 
@@ -59,6 +60,7 @@ func isTransportOrContextError(err error) bool {
 		errors.Is(err, io.ErrShortWrite) ||
 		errors.Is(err, syscall.ENOSPC) ||
 		errors.Is(err, syscall.EDQUOT) ||
+		(runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(112)) || errors.Is(err, syscall.Errno(39)))) ||
 		errors.Is(err, syscall.EROFS) ||
 		errors.Is(err, syscall.EIO) ||
 		errors.Is(err, syscall.ETIMEDOUT) ||
@@ -67,7 +69,8 @@ func isTransportOrContextError(err error) bool {
 		errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, syscall.EHOSTUNREACH) ||
 		errors.Is(err, syscall.ENETUNREACH) ||
-		database.IsBusyError(err) {
+		database.IsBusyError(err) ||
+		database.IsDiskFullError(err) {
 		return true
 	}
 	var remoteErr remoteIOError

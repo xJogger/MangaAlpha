@@ -29,8 +29,26 @@ import (
 
 type parsedSSEFrame struct {
 	ID    uint64
+	RawID string
 	Event string
 	Data  string
+}
+
+func parseSSEFrameID(raw string) (string, uint64) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", 0
+	}
+	if _, seqStr, hasColon := strings.Cut(raw, ":"); hasColon {
+		if v, err := strconv.ParseUint(seqStr, 10, 64); err == nil {
+			return raw, v
+		}
+		return raw, 0
+	}
+	if v, err := strconv.ParseUint(raw, 10, 64); err == nil {
+		return raw, v
+	}
+	return raw, 0
 }
 
 func readSSEConnected(t *testing.T, rd *bufio.Reader) {
@@ -79,9 +97,7 @@ func readSSEFrames(r io.Reader) []parsedSSEFrame {
 			cur.Data += strings.TrimSpace(strings.TrimPrefix(line, "data: "))
 			has = true
 		case strings.HasPrefix(line, "id: "):
-			if v, err := strconv.ParseUint(strings.TrimSpace(strings.TrimPrefix(line, "id: ")), 10, 64); err == nil {
-				cur.ID = v
-			}
+			cur.RawID, cur.ID = parseSSEFrameID(strings.TrimPrefix(line, "id: "))
 			has = true
 		}
 	}
@@ -121,9 +137,7 @@ func readNextSSEFrame(t *testing.T, rd *bufio.Reader) parsedSSEFrame {
 			cur.Data += strings.TrimSpace(strings.TrimPrefix(trimmed, "data: "))
 			has = true
 		case strings.HasPrefix(trimmed, "id: "):
-			if v, err := strconv.ParseUint(strings.TrimSpace(strings.TrimPrefix(trimmed, "id: ")), 10, 64); err == nil {
-				cur.ID = v
-			}
+			cur.RawID, cur.ID = parseSSEFrameID(strings.TrimPrefix(trimmed, "id: "))
 			has = true
 		}
 	}
@@ -840,11 +854,12 @@ func TestSSE_LastEventID_CH17(t *testing.T) {
 		srv.sse.PublishForUser(database.PrimaryAdminUserID, "ReadProgressChanged", map[string]any{"bookId": "b-miss-3"})
 
 		// Reconnect using Last-Event-ID header.
-		resp2, rd2, cancel2 := openSSE(t, "/sse/v1/events", adminSess, "", strconv.FormatUint(first.ID, 10), 3*time.Second)
+		resp2, rd2, cancel2 := openSSE(t, "/sse/v1/events", adminSess, "", first.RawID, 3*time.Second)
 		defer resp2.Body.Close()
 		defer cancel2()
 
 		var gotIDs []uint64
+		var gotRawIDs []string
 		for idx, wantBook := range []string{"b-miss-1", "b-miss-2", "b-miss-3"} {
 			fr := readNextSSEFrame(t, rd2)
 			if fr.Event != "ReadProgressChanged" || !strings.Contains(fr.Data, wantBook) {
@@ -854,6 +869,7 @@ func TestSSE_LastEventID_CH17(t *testing.T) {
 				t.Fatalf("non-monotonic replay id %d <= %d", fr.ID, gotIDs[idx-1])
 			}
 			gotIDs = append(gotIDs, fr.ID)
+			gotRawIDs = append(gotRawIDs, fr.RawID)
 		}
 
 		// Live event arrives cleanly right after replay with strictly greater ID.
@@ -864,7 +880,7 @@ func TestSSE_LastEventID_CH17(t *testing.T) {
 		}
 
 		// Also verify ?lastEventId= query parameter compatibility.
-		respQ, rdQ, cancelQ := openSSE(t, "/sse/v1/events?lastEventId="+strconv.FormatUint(gotIDs[1], 10), adminSess, "", "", 3*time.Second)
+		respQ, rdQ, cancelQ := openSSE(t, "/sse/v1/events?lastEventId="+url.QueryEscape(gotRawIDs[1]), adminSess, "", "", 3*time.Second)
 		defer respQ.Body.Close()
 		defer cancelQ()
 		q1 := readNextSSEFrame(t, rdQ)
@@ -876,11 +892,13 @@ func TestSSE_LastEventID_CH17(t *testing.T) {
 
 	// 3. Cross-tenant, remote_ma, NSFW, and admin-only isolation on replay.
 	t.Run("ReplayStrictTenantRemoteMAAndNSWFIsolation", func(t *testing.T) {
-		// Record baseline sequence before publishing mixed-visibility events.
+		// Record baseline event ID via a live marker frame before publishing mixed-visibility events.
+		baseResp, baseRd, baseCancel := openSSE(t, "/sse/v1/events", subSess, "", "", 3*time.Second)
 		srv.sse.PublishForUser(subUser.ID, "ReadProgressChanged", map[string]any{"bookId": "marker-base"})
-		srv.sse.mu.Lock()
-		baseSeq := srv.sse.nextSeq
-		srv.sse.mu.Unlock()
+		baseFrame := readNextSSEFrame(t, baseRd)
+		baseResp.Body.Close()
+		baseCancel()
+		baseRawID := baseFrame.RawID
 
 		// Publish sensitive events while everyone is disconnected:
 		srv.NotifyRemoteLibrarySynced("lib_admin_c2")
@@ -909,7 +927,7 @@ func TestSSE_LastEventID_CH17(t *testing.T) {
 			if apiKey != "" {
 				req.Header.Set("X-API-Key", apiKey)
 			}
-			req.Header.Set("Last-Event-ID", strconv.FormatUint(baseSeq, 10))
+			req.Header.Set("Last-Event-ID", baseRawID)
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
 				t.Fatalf("replay request %s: %v", path, err)
@@ -996,14 +1014,31 @@ func TestSSE_LastEventID_CH17(t *testing.T) {
 		tsW := httptest.NewServer(srvW.Handler())
 		defer tsW.Close()
 
-		// Publish 1025 events total: event 1 seen by client, events 2..1025 (1024 events) still in ring -> full lossless replay!
-		for i := 1; i <= sseReplayBufferSize+1; i++ {
+		// Publish event 1 and capture its wire Last-Event-ID, then publish 2..1025 (1024 events) still in ring -> full lossless replay!
+		initCtx, initCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		initReq, _ := http.NewRequestWithContext(initCtx, http.MethodGet, tsW.URL+"/sse/v1/events", nil)
+		initReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: wSess})
+		initResp, err := http.DefaultClient.Do(initReq)
+		if err != nil {
+			initCancel()
+			t.Fatal(err)
+		}
+		initRd := bufio.NewReader(initResp.Body)
+		readSSEConnected(t, initRd)
+		srvW.sse.PublishForUser(database.PrimaryAdminUserID, "ReadProgressChanged", map[string]any{"n": 1})
+		firstFrame := readNextSSEFrame(t, initRd)
+		initResp.Body.Close()
+		initCancel()
+		if firstFrame.ID != 1 || firstFrame.RawID == "" {
+			t.Fatalf("first event frame = %+v, want id=1 with non-empty RawID", firstFrame)
+		}
+		for i := 2; i <= sseReplayBufferSize+1; i++ {
 			srvW.sse.PublishForUser(database.PrimaryAdminUserID, "ReadProgressChanged", map[string]any{"n": i})
 		}
 		reqCtx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
 		req1, _ := http.NewRequestWithContext(reqCtx1, http.MethodGet, tsW.URL+"/sse/v1/events", nil)
 		req1.AddCookie(&http.Cookie{Name: sessionCookieName, Value: wSess})
-		req1.Header.Set("Last-Event-ID", "1")
+		req1.Header.Set("Last-Event-ID", firstFrame.RawID)
 		resp1, err := http.DefaultClient.Do(req1)
 		if err != nil {
 			cancel1()
@@ -1023,7 +1058,7 @@ func TestSSE_LastEventID_CH17(t *testing.T) {
 		reqCtx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 		req2, _ := http.NewRequestWithContext(reqCtx2, http.MethodGet, tsW.URL+"/sse/v1/events", nil)
 		req2.AddCookie(&http.Cookie{Name: sessionCookieName, Value: wSess})
-		req2.Header.Set("Last-Event-ID", "1")
+		req2.Header.Set("Last-Event-ID", firstFrame.RawID)
 		resp2, err := http.DefaultClient.Do(req2)
 		if err != nil {
 			cancel2()
@@ -1041,6 +1076,16 @@ func TestSSE_LastEventID_CH17(t *testing.T) {
 
 	// 5. Concurrent publish + reconnect race stress (zero race, zero deadlock, strictly increasing IDs).
 	t.Run("ConcurrentPublishAndReconnectRace", func(t *testing.T) {
+		seedResp, seedRd, seedCancel := openSSE(t, "/sse/v1/events", adminSess, "", "", 3*time.Second)
+		srv.sse.PublishForUser(database.PrimaryAdminUserID, "ReadProgressChanged", map[string]any{"seed": true})
+		seedFrame := readNextSSEFrame(t, seedRd)
+		seedResp.Body.Close()
+		seedCancel()
+		epochPrefix := ""
+		if ep, _, hasColon := strings.Cut(seedFrame.RawID, ":"); hasColon {
+			epochPrefix = ep + ":"
+		}
+
 		var wg sync.WaitGroup
 		stopPub := make(chan struct{})
 		for p := 0; p < 3; p++ {
@@ -1077,7 +1122,7 @@ func TestSSE_LastEventID_CH17(t *testing.T) {
 					req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/sse/v1/events", nil)
 					req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: adminSess})
 					if startID > 0 {
-						req.Header.Set("Last-Event-ID", strconv.FormatUint(startID, 10))
+						req.Header.Set("Last-Event-ID", epochPrefix+strconv.FormatUint(startID, 10))
 					}
 					resp, err := http.DefaultClient.Do(req)
 					if err == nil {
@@ -1332,12 +1377,30 @@ func TestSSE_FailClosedAndUnionMemberIsolation_R1P1_2(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	collectReplay := func(sess string, afterSeq uint64) []parsedSSEFrame {
+	captureMarkerID := func(t *testing.T, sess, bookID string) string {
+		t.Helper()
+		reqCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/sse/v1/events", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sess})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("open marker SSE: %v", err)
+		}
+		defer resp.Body.Close()
+		rd := bufio.NewReader(resp.Body)
+		readSSEConnected(t, rd)
+		srv.sse.PublishForUser(subAllUser.ID, "ReadProgressChanged", map[string]any{"bookId": bookID})
+		fr := readNextSSEFrame(t, rd)
+		return fr.RawID
+	}
+
+	collectReplay := func(sess, afterRawID string) []parsedSSEFrame {
 		reqCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
 		req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/sse/v1/events", nil)
 		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sess})
-		req.Header.Set("Last-Event-ID", strconv.FormatUint(afterSeq, 10))
+		req.Header.Set("Last-Event-ID", afterRawID)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("replay request: %v", err)
@@ -1348,10 +1411,7 @@ func TestSSE_FailClosedAndUnionMemberIsolation_R1P1_2(t *testing.T) {
 
 	// 1. Deleted libraries (!found) MUST fail closed on Last-Event-ID replay (especially deleted remote_ma).
 	t.Run("DeletedLibraryFailsClosedOnReplay", func(t *testing.T) {
-		srv.sse.PublishForUser(subAllUser.ID, "ReadProgressChanged", map[string]any{"bookId": "marker-del-base"})
-		srv.sse.mu.Lock()
-		baseSeq := srv.sse.nextSeq
-		srv.sse.mu.Unlock()
+		baseRawID := captureMarkerID(t, subAllSess, "marker-del-base")
 
 		delRMAPub := srv.publicLibraryID(ctx, "lib_del_rma")
 		delLocPub := srv.publicLibraryID(ctx, "lib_del_loc")
@@ -1368,7 +1428,7 @@ func TestSSE_FailClosedAndUnionMemberIsolation_R1P1_2(t *testing.T) {
 		}
 
 		// AllLibraries=true SubUser MUST NOT receive any buffered events from deleted libraries.
-		subAllFrames := collectReplay(subAllSess, baseSeq)
+		subAllFrames := collectReplay(subAllSess, baseRawID)
 		if len(subAllFrames) != 1 || !strings.Contains(subAllFrames[0].Data, "suball-sentinel-1") {
 			t.Fatalf("SubAllUser replay after library deletion = %+v, want only sentinel", subAllFrames)
 		}
@@ -1381,7 +1441,7 @@ func TestSSE_FailClosedAndUnionMemberIsolation_R1P1_2(t *testing.T) {
 		}
 
 		// Admin also fails closed on deleted libraries (no stale/ghost library replay).
-		adminFrames := collectReplay(adminSess, baseSeq)
+		adminFrames := collectReplay(adminSess, baseRawID)
 		for _, fr := range adminFrames {
 			for _, forbidden := range []string{"lib_del_rma", delRMAPub, "lib_del_loc", delLocPub, "ser_del_rma", "ser_del_loc"} {
 				if strings.Contains(fr.Data, forbidden) {
@@ -1394,10 +1454,7 @@ func TestSSE_FailClosedAndUnionMemberIsolation_R1P1_2(t *testing.T) {
 	// 2. Physical library enrolled into union_layers MUST be hidden from non-admin AllLibraries=true
 	//    on BOTH live delivery and Last-Event-ID replay.
 	t.Run("UnionMemberHiddenOnLiveAndReplay", func(t *testing.T) {
-		srv.sse.PublishForUser(subAllUser.ID, "ReadProgressChanged", map[string]any{"bookId": "marker-union-base"})
-		srv.sse.mu.Lock()
-		baseSeq := srv.sse.nextSeq
-		srv.sse.mu.Unlock()
+		baseRawID := captureMarkerID(t, subAllSess, "marker-union-base")
 
 		physPub := srv.publicLibraryID(ctx, "lib_phys_mem")
 		unionPub := srv.publicLibraryID(ctx, "lib_union_top")
@@ -1416,7 +1473,7 @@ func TestSSE_FailClosedAndUnionMemberIsolation_R1P1_2(t *testing.T) {
 		}
 
 		// Replay check: SubAllUser sees union_top event, ZERO events for hidden member lib_phys_mem.
-		replayFrames := collectReplay(subAllSess, baseSeq)
+		replayFrames := collectReplay(subAllSess, baseRawID)
 		sawUnion := false
 		for _, fr := range replayFrames {
 			for _, forbidden := range []string{"lib_phys_mem", physPub, "ser_phys_mem"} {
@@ -1454,6 +1511,166 @@ func TestSSE_FailClosedAndUnionMemberIsolation_R1P1_2(t *testing.T) {
 		next := readNextSSEFrame(t, rd)
 		if next.Event != "ReadProgressChanged" || !strings.Contains(next.Data, "live-sentinel-union") {
 			t.Fatalf("SubAllUser live stream leaked hidden union member event before sentinel: %+v", next)
+		}
+	})
+}
+
+func TestSSE_BootEpochAndZeroSeqResyncID(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	store, err := database.OpenTestStore(t, filepath.Join(tmpDir, "sse-epoch.db"))
+	if err != nil {
+		t.Fatalf("OpenTestStore: %v", err)
+	}
+	defer store.Close()
+
+	if _, err := store.ClaimAdmin(ctx, "epochadmin", "EpochPass12345!"); err != nil {
+		t.Fatalf("ClaimAdmin: %v", err)
+	}
+	adminSess, _, err := store.CreateSessionForUser(ctx, database.PrimaryAdminUserID, "epochadmin", true, "epoch-admin")
+	if err != nil {
+		t.Fatalf("CreateSessionForUser: %v", err)
+	}
+	adminKey, _, err := store.CreateAPIKeyForUser(ctx, database.PrimaryAdminUserID, "epoch-admin-key")
+	if err != nil {
+		t.Fatalf("CreateAPIKeyForUser: %v", err)
+	}
+	if err := store.SetSetting(ctx, "allow_downstream_mount", "true"); err != nil {
+		t.Fatalf("enable allow_downstream_mount: %v", err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib_epoch_mount", Name: "EpochMountLib", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + filepath.Join(tmpDir, "mount"), RootPath: filepath.Join(tmpDir, "mount"), Enabled: true,
+	}); err != nil {
+		t.Fatalf("UpsertLibrary: %v", err)
+	}
+
+	openStream := func(t *testing.T, baseURL, path, sess, apiKey, lastEventID string) (*http.Response, *bufio.Reader, context.CancelFunc) {
+		t.Helper()
+		reqCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+path, nil)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		if sess != "" {
+			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sess})
+		}
+		if apiKey != "" {
+			req.Header.Set("X-API-Key", apiKey)
+		}
+		if lastEventID != "" {
+			req.Header.Set("Last-Event-ID", lastEventID)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			cancel()
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			cancel()
+			t.Fatalf("GET %s status=%d body=%s", path, resp.StatusCode, string(body))
+		}
+		rd := bufio.NewReader(resp.Body)
+		readSSEConnected(t, rd)
+		return resp, rd, cancel
+	}
+
+	// Process 1: capture the wire Last-Event-ID of event #5.
+	srv1 := New(store, nil, nil, nil, nil, nil, nil, nil, RuntimeInfo{DataDir: tmpDir}, nil)
+	ts1 := httptest.NewServer(srv1.Handler())
+	resp1, rd1, cancel1 := openStream(t, ts1.URL, "/sse/v1/events", adminSess, "", "")
+	var oldFrame parsedSSEFrame
+	for i := 1; i <= 5; i++ {
+		srv1.sse.PublishForUser(database.PrimaryAdminUserID, "ReadProgressChanged", map[string]any{"proc": 1, "n": i})
+		oldFrame = readNextSSEFrame(t, rd1)
+	}
+	resp1.Body.Close()
+	cancel1()
+	ts1.Close()
+	srv1.Close()
+	if oldFrame.ID != 5 || oldFrame.RawID == "" {
+		t.Fatalf("proc1 5th frame = %+v, want ID=5 with non-empty RawID", oldFrame)
+	}
+
+	// 1. Simulated server restart (new Server / sseHub with new bootEpoch):
+	//    Even when the new process has already advanced to nextSeq=6 >= oldSeq=5,
+	//    reconnecting with proc1's Last-Event-ID MUST emit event=resync (never silent replay).
+	t.Run("RestartedHubWithHigherSeqEmitsResync", func(t *testing.T) {
+		srv2 := New(store, nil, nil, nil, nil, nil, nil, nil, RuntimeInfo{DataDir: tmpDir}, nil)
+		defer srv2.Close()
+		ts2 := httptest.NewServer(srv2.Handler())
+		defer ts2.Close()
+
+		for i := 1; i <= 6; i++ {
+			srv2.sse.PublishForUser(database.PrimaryAdminUserID, "ReadProgressChanged", map[string]any{"proc": 2, "n": i})
+		}
+		resp2, rd2, cancel2 := openStream(t, ts2.URL, "/sse/v1/events", adminSess, "", oldFrame.RawID)
+		defer resp2.Body.Close()
+		defer cancel2()
+
+		fr := readNextSSEFrame(t, rd2)
+		if fr.Event != "resync" || !strings.Contains(fr.Data, `"server_restarted"`) {
+			t.Fatalf("restarted hub frame = %+v, want event=resync reason=server_restarted", fr)
+		}
+		if fr.ID != 6 || fr.RawID == "" || fr.RawID == oldFrame.RawID || !strings.HasSuffix(fr.RawID, ":6") {
+			t.Fatalf("restarted hub resync id = %q (seq=%d), want <newEpoch>:6", fr.RawID, fr.ID)
+		}
+	})
+
+	// 2. Fresh hub at currentSeq == 0:
+	//    resync MUST emit id: <bootEpoch>:0 so browsers overwrite stale lastEventId
+	//    and subsequent reconnects with that ID do NOT loop back into resync.
+	t.Run("ZeroSeqResyncEmitsEpochZeroIDAndResetsClient", func(t *testing.T) {
+		srv3 := New(store, nil, nil, nil, nil, nil, nil, nil, RuntimeInfo{DataDir: tmpDir}, nil)
+		defer srv3.Close()
+		ts3 := httptest.NewServer(srv3.Handler())
+		defer ts3.Close()
+
+		resp3, rd3, cancel3 := openStream(t, ts3.URL, "/sse/v1/events", adminSess, "", oldFrame.RawID)
+		resyncFr := readNextSSEFrame(t, rd3)
+		resp3.Body.Close()
+		cancel3()
+
+		if resyncFr.Event != "resync" || !strings.Contains(resyncFr.Data, `"server_restarted"`) {
+			t.Fatalf("zero-seq resync frame = %+v, want event=resync reason=server_restarted", resyncFr)
+		}
+		epoch3, seqStr, hasColon := strings.Cut(resyncFr.RawID, ":")
+		if !hasColon || epoch3 == "" || seqStr != "0" {
+			t.Fatalf("zero-seq resync MUST emit id: <bootEpoch>:0, got RawID=%q (frame=%+v)", resyncFr.RawID, resyncFr)
+		}
+
+		// Reconnect immediately using the received <bootEpoch>:0 while currentSeq is still 0:
+		// MUST NOT trigger another resync; next live event arrives cleanly as <bootEpoch>:1.
+		resp4, rd4, cancel4 := openStream(t, ts3.URL, "/sse/v1/events", adminSess, "", resyncFr.RawID)
+		defer resp4.Body.Close()
+		defer cancel4()
+
+		srv3.sse.PublishForUser(database.PrimaryAdminUserID, "ReadProgressChanged", map[string]any{"bookId": "after-zero-resync"})
+		liveFr := readNextSSEFrame(t, rd4)
+		if liveFr.Event != "ReadProgressChanged" || !strings.Contains(liveFr.Data, "after-zero-resync") {
+			t.Fatalf("reconnect with <bootEpoch>:0 got %+v, want live ReadProgressChanged (not repeated resync)", liveFr)
+		}
+		if liveFr.RawID != epoch3+":1" || liveFr.ID != 1 {
+			t.Fatalf("live frame after zero-resync = %+v, want id=%s:1", liveFr, epoch3)
+		}
+
+		// Mount SSE at currentSeq == 0 on a brand-new hub MUST also emit id: <bootEpoch>:0.
+		srv4 := New(store, nil, nil, nil, nil, nil, nil, nil, RuntimeInfo{DataDir: tmpDir}, nil)
+		defer srv4.Close()
+		ts4 := httptest.NewServer(srv4.Handler())
+		defer ts4.Close()
+
+		libPub := srv4.publicLibraryID(ctx, "lib_epoch_mount")
+		mResp, mRd, mCancel := openStream(t, ts4.URL, "/api/v1/mount/libraries/"+libPub+"/events", "", adminKey, oldFrame.RawID)
+		mResync := readNextSSEFrame(t, mRd)
+		mResp.Body.Close()
+		mCancel()
+		mEpoch, mSeqStr, mHasColon := strings.Cut(mResync.RawID, ":")
+		if mResync.Event != "resync" || !mHasColon || mEpoch == "" || mSeqStr != "0" {
+			t.Fatalf("mount zero-seq resync = %+v, want event=resync id=<bootEpoch>:0", mResync)
 		}
 	})
 }

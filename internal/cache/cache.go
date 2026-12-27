@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -484,8 +485,33 @@ UPDATE cache_entries SET last_access_at=? WHERE cache_key=? AND cache_type=?`)
 	committed = true
 }
 
+const (
+	sqliteErrFull        = 13  // SQLITE_FULL
+	winErrHandleDiskFull = 39  // Windows ERROR_HANDLE_DISK_FULL
+	winErrDiskFull       = 112 // Windows ERROR_DISK_FULL
+)
+
 func isOptionalDiskSpaceError(err error) bool {
-	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
+	return isOptionalDiskSpaceErrorForOS(err, runtime.GOOS)
+}
+
+func isOptionalDiskSpaceErrorForOS(err error, goos string) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || database.IsDiskFullError(err) {
+		return true
+	}
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) && coded.Code()&0xff == sqliteErrFull {
+		return true
+	}
+	if goos == "windows" {
+		if errors.Is(err, syscall.Errno(winErrDiskFull)) || errors.Is(err, syscall.Errno(winErrHandleDiskFull)) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeAndCloseTempFile[F TempFileForTest](temp F, data []byte, remove func(string) error) (string, error) {

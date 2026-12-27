@@ -1817,8 +1817,8 @@ func bookReadProgressDTO(progress database.BookReadProgress) map[string]any {
 	if progress.ReadDate != nil {
 		ts = progress.ReadDate.UTC()
 	}
-	readDateStr := ts.Format(time.RFC3339)
-	lastModStr := progress.UpdatedAt.UTC().Format(time.RFC3339)
+	readDateStr := ts.Format(time.RFC3339Nano)
+	lastModStr := progress.UpdatedAt.UTC().Format(time.RFC3339Nano)
 	return map[string]any{
 		"completed":    progress.Completed,
 		"page":         page,

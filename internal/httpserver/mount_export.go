@@ -1085,7 +1085,7 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 		if rev > lastSentCatalogRev {
 			lastSentCatalogRev = rev
 		}
-		if err := writeSSEFrame(w, sseEvent{ID: evt.ID, Event: evt.Event, Data: data}); err != nil {
+		if err := writeSSEFrame(w, sseEvent{ID: evt.ID, RawID: evt.RawID, Event: evt.Event, Data: data}); err != nil {
 			return false, false
 		}
 		flusher.Flush()
@@ -1097,7 +1097,7 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 
 	switch replay.decision {
 	case sseReplayResyncWindow, sseReplayResyncReset, sseReplayResyncInvalid:
-		if err := writeSSEResync(w, replay.decision, replay.currentSeq); err != nil {
+		if err := writeSSEResync(w, replay.decision, replay.bootEpoch, replay.currentSeq); err != nil {
 			return
 		}
 		flusher.Flush()

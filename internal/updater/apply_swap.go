@@ -97,7 +97,8 @@ func makeVerifiedBackupRollback(
 		if restored {
 			return nil
 		}
-		if _, err := ops.stat(backupPath); err != nil {
+		info, err := ops.stat(backupPath)
+		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return errors.Join(
 					ErrRollbackFailed,
@@ -106,6 +107,13 @@ func makeVerifiedBackupRollback(
 				)
 			}
 			return errors.Join(ErrRollbackFailed, UpdateError(errMsgRollbackManualRecovery, err))
+		}
+		if !info.Mode().IsRegular() {
+			return errors.Join(
+				ErrRollbackFailed,
+				ErrRollbackBackupCorrupted,
+				UpdateError(errMsgRollbackManualRecovery, ErrRollbackBackupCorrupted),
+			)
 		}
 		gotSHA256, err := ops.sha256(backupPath)
 		if err != nil {
@@ -144,7 +152,7 @@ func applyExecutableSwapWithOps(plan SelfUpdatePlan, ops swapOps) (rollback func
 	oldPath := target + ".old"
 
 	if _, err := ops.lstat(oldPath); err == nil {
-		return nil, errors.New("上一次升级的旧程序文件仍然存在")
+		return nil, errApplyExistingOldBackup
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, UpdateError("检查旧程序文件失败", err)
 	}

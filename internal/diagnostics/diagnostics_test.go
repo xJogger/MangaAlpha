@@ -1207,3 +1207,75 @@ func TestSanitizeTextRedactsAbsoluteUnixWindowsAndUNCPathsWhilePreservingSafeRou
 		}
 	}
 }
+
+func TestNormalizeEventPreservesUpdaterRollbackAndSignedMirrorMeta(t *testing.T) {
+	rec, err := New(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("diagnostics.New: %v", err)
+	}
+
+	rec.Record(Event{
+		Level:     LevelError,
+		Component: "updater",
+		Stage:     "self_update",
+		Action:    "failed",
+		Code:      "IO_ERROR",
+		Detail:    "rollback failed",
+		Meta: map[string]any{
+			"targetVersion":  "v4.11.0",
+			"rollbackFailed": true,
+		},
+	})
+	rec.Record(Event{
+		Level:     LevelInfo,
+		Component: "updater",
+		Stage:     "self_update",
+		Action:    "signed_mirror_fallback_ok",
+		Detail:    "verified via signed mirror",
+		Meta: map[string]any{
+			"version":      "v4.11.0",
+			"primaryStage": "checksums",
+		},
+	})
+	rec.Record(Event{
+		Level:     LevelInfo,
+		Component: "updater",
+		Stage:     "update_check",
+		Action:    "fallback_ok",
+		Detail:    "resolved via signed_mirror",
+		Meta: map[string]any{
+			"phase":        "signed_mirror",
+			"primaryStage": "download",
+			"proxied":      false,
+			"version":      "v4.11.0",
+		},
+	})
+	rec.Record(Event{
+		Level:     LevelWarn,
+		Component: "updater",
+		Stage:     "update_check",
+		Action:    "bad_enum_test",
+		Detail:    "invalid enum should be stripped",
+		Meta: map[string]any{
+			"phase":        "/home/alice/secret",
+			"primaryStage": "/home/alice/secret",
+		},
+	})
+
+	events := rec.Recent(10)
+	if len(events) != 4 {
+		t.Fatalf("got %d events, want 4: %+v", len(events), events)
+	}
+	if events[0].Meta["rollbackFailed"] != true || events[0].Meta["targetVersion"] != "v4.11.0" {
+		t.Fatalf("rollbackFailed meta dropped: %+v", events[0].Meta)
+	}
+	if events[1].Meta["primaryStage"] != "checksums" || events[1].Meta["version"] != "v4.11.0" {
+		t.Fatalf("primaryStage=checksums meta dropped: %+v", events[1].Meta)
+	}
+	if events[2].Meta["phase"] != "signed_mirror" || events[2].Meta["primaryStage"] != "download" {
+		t.Fatalf("phase=signed_mirror / primaryStage=download meta dropped: %+v", events[2].Meta)
+	}
+	if len(events[3].Meta) != 0 {
+		t.Fatalf("invalid enum values must be stripped, got: %+v", events[3].Meta)
+	}
+}

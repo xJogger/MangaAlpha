@@ -780,6 +780,8 @@ var allowedMetaKeys = map[string]bool{
 	"targetVersion":  true,
 	"layout":         true,
 	"backupDb":       true,
+	"rollbackFailed": true,
+	"primaryStage":   true,
 }
 
 var allowedMetaEnums = map[string][]string{
@@ -787,10 +789,11 @@ var allowedMetaEnums = map[string][]string{
 	"phase": {
 		"downloading", "indexing", "syncing",
 		"release_api", "release_api_fallback", "download",
-		"api", "web_redirect", "mirror_json", "checksums",
+		"api", "web_redirect", "mirror_json", "checksums", "signed_mirror",
 		"main_db_upgrade", "bangumi_db_upgrade", "extmeta_db_upgrade",
 	},
-	"mode": {"incremental", "retry_unmatched", "force"},
+	"primaryStage": {"checksums", "download"},
+	"mode":         {"incremental", "retry_unmatched", "force"},
 }
 
 func normalizeEvent(ev Event) Event {

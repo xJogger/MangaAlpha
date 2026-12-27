@@ -420,4 +420,214 @@ func TestUnixSymlinkCurrentRollbackDualFaults(t *testing.T) {
 		}
 		assertNoSensitivePathLeak(t, st.SelfUpdateError, base, currentLink)
 	})
+
+	t.Run("rollback_fails_when_previous_binary_missing_and_preserves_new_release", func(t *testing.T) {
+		base, oldBin, currentLink, plan, _ := setupSymlinkLayout(t)
+		newVerDir := filepath.Join(base, "releases", "v4.11.0")
+		newBin := filepath.Join(newVerDir, "mangaalpha")
+
+		svc := NewService(nil, nil)
+		defer svc.Close()
+		svc.mu.Lock()
+		svc.applyActive = true
+		svc.selfUpdateState = SelfUpdateStateRestarting
+		svc.selfUpdateTarget = "v4.11.0"
+		svc.mu.Unlock()
+
+		err := svc.ExecutePlanWithRollback(plan, ApplyUnixPlan, func(_ string) error {
+			// Delete only the old binary while leaving the old release directory intact.
+			if rErr := os.Remove(oldBin); rErr != nil {
+				t.Fatal(rErr)
+			}
+			return errors.New("new release activation failed")
+		})
+		if !errors.Is(err, ErrRollbackFailed) || !errors.Is(err, ErrRollbackBackupMissing) {
+			t.Fatalf("expected ErrRollbackFailed + ErrRollbackBackupMissing when old binary is deleted, got: %v", err)
+		}
+		// Must NOT switch current symlink back to the broken old release directory.
+		linkTarget, lErr := os.Readlink(currentLink)
+		if lErr != nil || linkTarget != filepath.Join("releases", "v4.11.0") {
+			t.Fatalf("current symlink = %q (err=%v), want preserved releases/v4.11.0", linkTarget, lErr)
+		}
+		// Must NOT delete the new release directory/binary on rollback failure.
+		if gotNew, rErr := os.ReadFile(newBin); rErr != nil || string(gotNew) != "broken-symlink-v4.11.0" {
+			t.Fatalf("new release binary should be preserved on failed rollback, got %q (err=%v)", gotNew, rErr)
+		}
+		st := svc.Status(context.Background())
+		if st.SelfUpdateState != SelfUpdateStateFailed {
+			t.Fatalf("SelfUpdateState = %q, want failed", st.SelfUpdateState)
+		}
+		if !strings.Contains(st.SelfUpdateError, "手动") || !strings.Contains(st.SelfUpdateError, "缺失") {
+			t.Fatalf("SelfUpdateError = %q, want manual recovery guidance + missing reason", st.SelfUpdateError)
+		}
+		assertNoSensitivePathLeak(t, st.SelfUpdateError, base, oldBin, newBin, currentLink)
+	})
+
+	t.Run("rollback_fails_when_previous_binary_corrupted_and_preserves_new_release", func(t *testing.T) {
+		base, oldBin, currentLink, plan, _ := setupSymlinkLayout(t)
+		newVerDir := filepath.Join(base, "releases", "v4.11.0")
+		newBin := filepath.Join(newVerDir, "mangaalpha")
+
+		svc := NewService(nil, nil)
+		defer svc.Close()
+		svc.mu.Lock()
+		svc.applyActive = true
+		svc.selfUpdateState = SelfUpdateStateRestarting
+		svc.selfUpdateTarget = "v4.11.0"
+		svc.mu.Unlock()
+
+		err := svc.ExecutePlanWithRollback(plan, ApplyUnixPlan, func(_ string) error {
+			// Tamper with the old release binary bytes before rollback runs.
+			if wErr := os.WriteFile(oldBin, []byte("tampered-corrupt-v4.10.0"), 0o755); wErr != nil {
+				t.Fatal(wErr)
+			}
+			return errors.New("new release activation failed")
+		})
+		if !errors.Is(err, ErrRollbackFailed) || !errors.Is(err, ErrRollbackBackupCorrupted) {
+			t.Fatalf("expected ErrRollbackFailed + ErrRollbackBackupCorrupted when old binary is tampered, got: %v", err)
+		}
+		// Must NOT switch current symlink back to the corrupted old release directory.
+		linkTarget, lErr := os.Readlink(currentLink)
+		if lErr != nil || linkTarget != filepath.Join("releases", "v4.11.0") {
+			t.Fatalf("current symlink = %q (err=%v), want preserved releases/v4.11.0", linkTarget, lErr)
+		}
+		// Must NOT delete the new release directory/binary on rollback failure.
+		if gotNew, rErr := os.ReadFile(newBin); rErr != nil || string(gotNew) != "broken-symlink-v4.11.0" {
+			t.Fatalf("new release binary should be preserved on failed rollback, got %q (err=%v)", gotNew, rErr)
+		}
+		st := svc.Status(context.Background())
+		if st.SelfUpdateState != SelfUpdateStateFailed {
+			t.Fatalf("SelfUpdateState = %q, want failed", st.SelfUpdateState)
+		}
+		if !strings.Contains(st.SelfUpdateError, "手动") || !strings.Contains(st.SelfUpdateError, "损坏") {
+			t.Fatalf("SelfUpdateError = %q, want manual recovery guidance + corrupted reason", st.SelfUpdateError)
+		}
+		assertNoSensitivePathLeak(t, st.SelfUpdateError, base, oldBin, newBin, currentLink)
+	})
+}
+
+func TestFormatApplyFailure_PreservesUnixStaticPrecheckMessages(t *testing.T) {
+	t.Parallel()
+	// 1. Unsupported Unix layout.
+	_, _, err := ApplyUnixPlan(SelfUpdatePlan{Layout: "unknown_layout"})
+	if got := FormatApplyFailure(err); got != "不支持当前 Unix 自升级布局" {
+		t.Fatalf("FormatApplyFailure(unsupported layout) = %q, want %q", got, "不支持当前 Unix 自升级布局")
+	}
+
+	makeBase := func(t *testing.T) (base, releases, oldDir, currentLink, stageDir, stagedBin string) {
+		t.Helper()
+		var e error
+		base, e = filepath.EvalSymlinks(t.TempDir())
+		if e != nil {
+			t.Fatal(e)
+		}
+		releases = filepath.Join(base, "releases")
+		oldDir = filepath.Join(releases, "v4.10.0")
+		stageDir = filepath.Join(releases, StagingDirPrefix+"precheck")
+		for _, d := range []string{oldDir, stageDir} {
+			if e := os.MkdirAll(d, 0o755); e != nil {
+				t.Fatal(e)
+			}
+		}
+		if e := os.WriteFile(filepath.Join(oldDir, "mangaalpha"), []byte("old"), 0o755); e != nil {
+			t.Fatal(e)
+		}
+		stagedBin = filepath.Join(stageDir, "mangaalpha")
+		if e := os.WriteFile(stagedBin, []byte("new"), 0o755); e != nil {
+			t.Fatal(e)
+		}
+		currentLink = filepath.Join(base, "current")
+		if e := os.Symlink(filepath.Join("releases", "v4.10.0"), currentLink); e != nil {
+			t.Fatal(e)
+		}
+		return
+	}
+
+	// 2. Current release directory changed concurrently.
+	{
+		base, releases, _, currentLink, stageDir, stagedBin := makeBase(t)
+		_, _, dirChangedErr := ApplyUnixPlan(SelfUpdatePlan{
+			TargetVersion:   "v4.11.0",
+			Layout:          LayoutSymlinkCurrent,
+			StagedBinPath:   stagedBin,
+			StagingDir:      stageDir,
+			BaseDir:         base,
+			ReleasesDir:     releases,
+			CurrentLinkPath: currentLink,
+			BinaryName:      "mangaalpha",
+			CurrentRelDir:   filepath.Join(releases, "v4.9.0"),
+		})
+		if got := FormatApplyFailure(dirChangedErr); got != "当前版本目录已被其他进程更改" {
+			t.Fatalf("FormatApplyFailure(dir changed) = %q, want %q", got, "当前版本目录已被其他进程更改")
+		}
+	}
+
+	// 3. Invalid target version / binary name.
+	{
+		base, releases, oldDir, currentLink, stageDir, stagedBin := makeBase(t)
+		_, _, badNameErr := ApplyUnixPlan(SelfUpdatePlan{
+			TargetVersion:   "../escape",
+			Layout:          LayoutSymlinkCurrent,
+			StagedBinPath:   stagedBin,
+			StagingDir:      stageDir,
+			BaseDir:         base,
+			ReleasesDir:     releases,
+			CurrentLinkPath: currentLink,
+			BinaryName:      "mangaalpha",
+			CurrentRelDir:   oldDir,
+		})
+		if got := FormatApplyFailure(badNameErr); got != "版本目录或程序文件名无效" {
+			t.Fatalf("FormatApplyFailure(invalid name) = %q, want %q", got, "版本目录或程序文件名无效")
+		}
+	}
+
+	// 4. Target version directory already exists.
+	{
+		base, releases, oldDir, currentLink, stageDir, stagedBin := makeBase(t)
+		if e := os.MkdirAll(filepath.Join(releases, "v4.11.0"), 0o755); e != nil {
+			t.Fatal(e)
+		}
+		_, _, existsErr := ApplyUnixPlan(SelfUpdatePlan{
+			TargetVersion:   "v4.11.0",
+			Layout:          LayoutSymlinkCurrent,
+			StagedBinPath:   stagedBin,
+			StagingDir:      stageDir,
+			BaseDir:         base,
+			ReleasesDir:     releases,
+			CurrentLinkPath: currentLink,
+			BinaryName:      "mangaalpha",
+			CurrentRelDir:   oldDir,
+		})
+		if got := FormatApplyFailure(existsErr); got != "目标版本目录已存在" {
+			t.Fatalf("FormatApplyFailure(existing target dir) = %q, want %q", got, "目标版本目录已存在")
+		}
+	}
+
+	// 5. Current symlink target changed concurrently before atomic rename.
+	{
+		base, releases, oldDir, currentLink, stageDir, stagedBin := makeBase(t)
+		ops := defaultSwapOps()
+		readlinkCalls := 0
+		ops.readlink = func(name string) (string, error) {
+			readlinkCalls++
+			if name == currentLink && readlinkCalls == 2 {
+				return filepath.Join("releases", "v4.9.9"), nil
+			}
+			return os.Readlink(name)
+		}
+		_, _, linkChangedErr := applyUnixPlanWithOps(SelfUpdatePlan{
+			TargetVersion:   "v4.11.0",
+			Layout:          LayoutSymlinkCurrent,
+			StagedBinPath:   stagedBin,
+			StagingDir:      stageDir,
+			BaseDir:         base,
+			ReleasesDir:     releases,
+			CurrentLinkPath: currentLink,
+			BinaryName:      "mangaalpha",
+			CurrentRelDir:   oldDir,
+		}, ops)
+		if got := FormatApplyFailure(linkChangedErr); got != "当前版本链接已被其他进程更改" {
+			t.Fatalf("FormatApplyFailure(link changed) = %q, want %q", got, "当前版本链接已被其他进程更改")
+		}
+	}
 }

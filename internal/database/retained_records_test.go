@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -1615,4 +1616,170 @@ VALUES('admin', 'b-m2', 's-m2', 0, 12, '2026-04-02T10:00:00Z')`)
 			t.Fatalf("merged progress page = %d err=%v, want 12", page, err)
 		}
 	})
+}
+
+func TestRetainedRestoreAutoScrapedNSFWPreservesFlagOriginAndHidesFromChild(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-r18-old", Name: "R18Old", RootCID: "r-r18-old", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed an auto-scraped R18 series (match_origin='auto', is_nsfw=1, nsfw_lock=0) whose
+	// scraped title differs from its folder name so CH-21 custom-title capture retains it.
+	seedRetainedTestSeries(t, store, "lib-r18-old", "s-r18-old", "秘密漫畫", "b-r18-old", "秘密漫畫 01.cbz", 4096)
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,title,title_lock,is_nsfw,nsfw_lock,match_origin,scrape_status,scrape_confidence,updated_at)
+VALUES('s-r18-old', 551818, '秘密漫画（完整版）', 0, 1, 0, 'auto', 'matched', 0.95, '2026-04-01T10:00:00Z')`)
+	r1aExec(t, store, `
+INSERT INTO book_metadata(book_id,title,title_lock,bgm_subject_id,bgm_is_nsfw,match_origin,updated_at)
+VALUES('b-r18-old', '秘密漫画 第一卷特别版', 0, 551819, 1, 'auto', '2026-04-01T10:00:00Z')`)
+
+	// Also seed an existing manual target test case to prove auto retained restore never clobbers manual bindings.
+	seedRetainedTestSeries(t, store, "lib-r18-old", "s-auto-clash", "自動刮削衝突", "b-auto-clash", "clash01.cbz", 2048)
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,title,title_lock,is_nsfw,nsfw_lock,match_origin,scrape_status,updated_at)
+VALUES('s-auto-clash', 771818, '自动刮削冲突（刮削名）', 0, 1, 0, 'auto', 'matched', '2026-04-01T10:00:00Z')`)
+
+	// 1. Delete library (retaining user records).
+	if err := store.DeleteLibrary(ctx, "lib-r18-old"); err != nil {
+		t.Fatalf("DeleteLibrary(lib-r18-old): %v", err)
+	}
+
+	// 2. Re-scan into a new library with CJK-renamed folder ("秘密漫畫" -> "秘密漫画").
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-r18-new", Name: "R18New", RootCID: "r-r18-new", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedRetainedTestSeries(t, store, "lib-r18-new", "s-r18-new", "秘密漫画", "b-r18-new", "秘密漫画 01.cbz", 4096)
+	seedRetainedTestSeries(t, store, "lib-r18-new", "s-manual-live", "自动刮削冲突", "b-manual-live", "clash01.cbz", 2048)
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,ext_source_id,ext_entry_id,title,title_lock,is_nsfw,nsfw_lock,match_origin,scrape_status,updated_at)
+VALUES('s-manual-live', 'manual_src', 'manual-entry-1', '手工锁定作品', 1, 0, 1, 'manual', 'matched', '2026-04-02T10:00:00Z')`)
+
+	if err := store.DrainSearchFTSDirty(ctx); err != nil {
+		t.Fatalf("DrainSearchFTSDirty: %v", err)
+	}
+
+	// 3. Batch-restore matched retained records.
+	res, err := store.RestoreMatchedRetainedRecords(ctx)
+	if err != nil {
+		t.Fatalf("RestoreMatchedRetainedRecords: %v", err)
+	}
+	if res.RestoredCount < 2 {
+		t.Fatalf("RestoredCount = %d, want >= 2 (results=%+v)", res.RestoredCount, res.Results)
+	}
+
+	// 4. Restored auto-scraped R18 series MUST keep IsNSFW=true, MatchOrigin="auto", ScrapeStatus=matched.
+	adultCtx := WithUserScope(ctx, UserScope{
+		UserID:       PrimaryAdminUserID,
+		IsAdmin:      true,
+		AllLibraries: true,
+		AllowNSFW:    true,
+		ShowNSFW:     true,
+	})
+	newSeries, err := store.SeriesByID(adultCtx, "s-r18-new")
+	if err != nil {
+		t.Fatalf("SeriesByID(adult, s-r18-new): %v", err)
+	}
+	sm, err := store.SeriesMetadataByID(adultCtx, newSeries)
+	if err != nil {
+		t.Fatalf("SeriesMetadataByID(s-r18-new): %v", err)
+	}
+	if !sm.IsNSFW {
+		t.Fatalf("restored auto-scraped R18 series lost IsNSFW flag: %+v", sm)
+	}
+	if sm.NSFWLock {
+		t.Fatalf("restored unlocked R18 series unexpectedly set NSFWLock=true: %+v", sm)
+	}
+	if sm.BgmSubjectID == nil || *sm.BgmSubjectID != 551818 {
+		t.Fatalf("restored BgmSubjectID = %v, want 551818", sm.BgmSubjectID)
+	}
+	if sm.MatchOrigin != "auto" {
+		t.Fatalf("restored MatchOrigin = %q, want %q", sm.MatchOrigin, "auto")
+	}
+	if sm.ScrapeStatus != ScrapeStatusMatched {
+		t.Fatalf("restored ScrapeStatus = %q, want %q", sm.ScrapeStatus, ScrapeStatusMatched)
+	}
+
+	// 5. Restored R18 series MUST be invisible to UserScope{AllowNSFW: false}, visible to AllowNSFW+ShowNSFW=true.
+	childCtx := WithUserScope(ctx, UserScope{
+		UserID:       "u-child",
+		AllLibraries: true,
+		AllowNSFW:    false,
+		ShowNSFW:     false,
+	})
+	if _, childByIDErr := store.SeriesByID(childCtx, "s-r18-new"); !errors.Is(childByIDErr, sql.ErrNoRows) {
+		t.Fatalf("SeriesByID(child, s-r18-new) err = %v, want sql.ErrNoRows", childByIDErr)
+	}
+	childSeries, childTotal, err := store.SeriesPage(childCtx, SeriesQuery{
+		LibraryIDs: []string{"lib-r18-new"},
+		Size:       50,
+	})
+	if err != nil {
+		t.Fatalf("SeriesPage(child): %v", err)
+	}
+	for _, s := range childSeries {
+		if s.ID == "s-r18-new" {
+			t.Fatalf("R18 series %q leaked to UserScope{AllowNSFW: false} (total=%d)", s.ID, childTotal)
+		}
+	}
+	adultSeries, _, err := store.SeriesPage(adultCtx, SeriesQuery{
+		LibraryIDs: []string{"lib-r18-new"},
+		Size:       50,
+	})
+	if err != nil {
+		t.Fatalf("SeriesPage(adult): %v", err)
+	}
+	foundForAdult := false
+	for _, s := range adultSeries {
+		if s.ID == "s-r18-new" {
+			foundForAdult = true
+		}
+	}
+	if !foundForAdult {
+		t.Fatalf("restored R18 series missing for adult UserScope")
+	}
+
+	// 6. Automatic re-scrape MUST succeed (must NOT fail with ErrMetadataChanged due to empty match_origin).
+	if _, err := store.UpsertSeriesScrapedMetadata(WithAutomaticMetadata(ctx), newSeries, ScrapedMetadata{
+		SubjectID:   551818,
+		Title:       "秘密漫画（自动重刮刷新）",
+		IsNSFW:      true,
+		MatchOrigin: "auto",
+	}); err != nil {
+		t.Fatalf("automatic re-scrape after retained restore failed (wedged match_origin): %v", err)
+	}
+
+	// 7. Sibling book check: auto-scraped book metadata restored onto blank target keeps MatchOrigin="auto"
+	//    so UpsertBookScrapedMetadata(WithAutomaticMetadata) succeeds without ErrMetadataChanged.
+	bm, foundBM, err := store.BookMetadataByID(ctx, "b-r18-new")
+	if err != nil || !foundBM {
+		t.Fatalf("BookMetadataByID(b-r18-new): found=%v err=%v", foundBM, err)
+	}
+	if bm.MatchOrigin != "auto" || !bm.BgmIsNSFW || bm.BgmSubjectID != 551819 {
+		t.Fatalf("restored auto book metadata mismatch: %+v", bm)
+	}
+	if err := store.UpsertBookScrapedMetadata(WithAutomaticMetadata(ctx), "b-r18-new", BookScrapedMetadata{
+		BgmSubjectID: 551819,
+		BgmIsNSFW:    true,
+		Summary:      "自动重刮单册简介",
+		MatchOrigin:  "auto",
+	}); err != nil {
+		t.Fatalf("automatic book re-scrape after retained restore failed: %v", err)
+	}
+
+	// 8. Existing manual binding on a live target MUST NOT be overwritten by an auto-scraped retained record.
+	manualSeries, err := store.SeriesByID(ctx, "s-manual-live")
+	if err != nil {
+		t.Fatalf("SeriesByID(s-manual-live): %v", err)
+	}
+	smManual, err := store.SeriesMetadataByID(ctx, manualSeries)
+	if err != nil {
+		t.Fatalf("SeriesMetadataByID(s-manual-live): %v", err)
+	}
+	if smManual.MatchOrigin != "manual" || smManual.ExtEntryID != "manual-entry-1" ||
+		(smManual.BgmSubjectID != nil && *smManual.BgmSubjectID != 0) || smManual.IsNSFW || !smManual.NSFWLock {
+		t.Fatalf("auto retained restore clobbered existing manual binding: %+v", smManual)
+	}
 }

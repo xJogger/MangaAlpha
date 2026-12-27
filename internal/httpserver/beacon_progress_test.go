@@ -549,3 +549,80 @@ VALUES(?,'book-beacon-cas',?,1,?)`, database.PrimaryAdminUserID, writerB, server
 		t.Fatalf("fresh baseline beacon did not persist page=21: %+v found=%v err=%v", got, found, err)
 	}
 }
+
+func TestBookReadProgressDTORetainsNanosecondPrecision(t *testing.T) {
+	t.Parallel()
+	f := newV33HTTPFixture(t, false, false)
+	f.library(t, "lib-nano", "Nano Lib", true)
+	f.book(t, "lib-nano", "ser-nano", "book-nano", false)
+
+	getBookProgress := func() map[string]any {
+		t.Helper()
+		rec := f.request(t, "owner", http.MethodGet, "/api/v1/books/book-nano", "", http.StatusOK)
+		var dto map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
+			t.Fatalf("decode book dto: %v", err)
+		}
+		rp, ok := dto["readProgress"].(map[string]any)
+		if !ok || rp == nil {
+			t.Fatalf("expected non-nil readProgress, got %#v", dto["readProgress"])
+		}
+		return rp
+	}
+
+	// 1. Seed two sub-second timestamps within the exact same second and verify
+	//    GET /api/v1/books/{id} and GET /api/v1/books/{id}/read-progress retain RFC3339Nano precision.
+	t1 := "2026-12-27T10:00:00.123456789Z"
+	t2 := "2026-12-27T10:00:00.654321987Z"
+	if _, err := f.store.DB().ExecContext(t.Context(), `
+INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,read_date,updated_at)
+VALUES(?,'book-nano','ser-nano',0,4,?,?)`, database.PrimaryAdminUserID, t1, t1); err != nil {
+		t.Fatal(err)
+	}
+	rp1 := getBookProgress()
+	if rp1["lastModified"] != t1 || rp1["readDate"] != t1 || rp1["created"] != t1 {
+		t.Fatalf("GET /api/v1/books/{id} truncated sub-second progress timestamps: got %#v, want %q", rp1, t1)
+	}
+	recRP := f.request(t, "owner", http.MethodGet, "/api/v1/books/book-nano/read-progress", "", http.StatusOK)
+	var directRP map[string]any
+	if err := json.Unmarshal(recRP.Body.Bytes(), &directRP); err != nil {
+		t.Fatalf("decode read-progress dto: %v", err)
+	}
+	if directRP["lastModified"] != t1 || directRP["readDate"] != t1 || directRP["created"] != t1 {
+		t.Fatalf("GET /api/v1/books/{id}/read-progress truncated timestamps: got %#v, want %q", directRP, t1)
+	}
+
+	// Advance within the same second to t2: GET /api/v1/books/{id} must reflect the distinct sub-second timestamp.
+	if _, err := f.store.DB().ExecContext(t.Context(), `
+UPDATE book_read_progress SET page=9, read_date=?, updated_at=? WHERE user_id=? AND book_id='book-nano'`,
+		t2, t2, database.PrimaryAdminUserID); err != nil {
+		t.Fatal(err)
+	}
+	rp2 := getBookProgress()
+	if rp2["lastModified"] != t2 {
+		t.Fatalf("same-second advance lastModified = %v, want %q", rp2["lastModified"], t2)
+	}
+	if rp2["lastModified"] == rp1["lastModified"] {
+		t.Fatalf("same-second updates collapsed to identical lastModified %v", rp2["lastModified"])
+	}
+
+	// 2. Live PATCH /read-progress header X-FK115-Progress-Updated-At must match
+	//    GET /api/v1/books/{id} readProgress.lastModified bit-for-bit.
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/books/book-nano/read-progress",
+		strings.NewReader(`{"page":12,"completed":false}`))
+	patchReq.SetBasicAuth("owner", v33TestPassword)
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchRec := httptest.NewRecorder()
+	f.handler.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusNoContent {
+		t.Fatalf("PATCH read-progress = %d %s, want 204", patchRec.Code, patchRec.Body.String())
+	}
+	patchUpdatedAt := strings.TrimSpace(patchRec.Header().Get("X-FK115-Progress-Updated-At"))
+	if patchUpdatedAt == "" {
+		t.Fatal("PATCH missing X-FK115-Progress-Updated-At header")
+	}
+	rpAfterPatch := getBookProgress()
+	if rpAfterPatch["lastModified"] != patchUpdatedAt {
+		t.Fatalf("GET /api/v1/books/{id} lastModified=%v != PATCH X-FK115-Progress-Updated-At=%q", rpAfterPatch["lastModified"], patchUpdatedAt)
+	}
+}
