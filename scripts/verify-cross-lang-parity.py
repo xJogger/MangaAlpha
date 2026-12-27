@@ -792,33 +792,40 @@ const repoRoot = process.argv[2];
 const inPath = process.argv[3];
 const outPath = process.argv[4];
 
-// Exact Unicode General Category Nd check matching Go `unicode.IsDigit`.
-const RE_ND = /^\p{Nd}$/u;
+function isASCIIDigitChar(ch) {
+  if (!ch || ch.length !== 1) return false;
+  const code = ch.charCodeAt(0);
+  return code >= 48 && code <= 57;
+}
 
-function parseUint64Go(str) {
-  if (!/^[0-9]+$/.test(str)) return 0n;
-  const maxU64 = 18446744073709551615n;
-  let acc = 0n;
-  for (let i = 0; i < str.length; i += 1) {
-    acc = acc * 10n + BigInt(str.charCodeAt(i) - 48);
-    if (acc > maxU64) return maxU64;
+function compareASCIIDigitRuns(a, b) {
+  let aStart = 0;
+  while (aStart < a.length && a[aStart] === '0') aStart += 1;
+  let bStart = 0;
+  while (bStart < b.length && b[bStart] === '0') bStart += 1;
+  const aTrimLen = a.length - aStart;
+  const bTrimLen = b.length - bStart;
+  if (aTrimLen !== bTrimLen) return aTrimLen < bTrimLen ? -1 : 1;
+  for (let k = 0; k < aTrimLen; k += 1) {
+    const ca = a[aStart + k];
+    const cb = b[bStart + k];
+    if (ca !== cb) return ca < cb ? -1 : 1;
   }
-  return acc;
+  if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+  return 0;
 }
 
 function natsortLess(a, b) {
   const ar = Array.from(a.toLowerCase());
   const br = Array.from(b.toLowerCase());
   for (let i = 0, j = 0; i < ar.length && j < br.length; ) {
-    if (RE_ND.test(ar[i]) && RE_ND.test(br[j])) {
+    if (isASCIIDigitChar(ar[i]) && isASCIIDigitChar(br[j])) {
       let ai = i;
       let aj = j;
-      while (ai < ar.length && RE_ND.test(ar[ai])) ai += 1;
-      while (aj < br.length && RE_ND.test(br[aj])) aj += 1;
-      const an = parseUint64Go(ar.slice(i, ai).join(''));
-      const bn = parseUint64Go(br.slice(j, aj).join(''));
-      if (an !== bn) return an < bn;
-      if (ai - i !== aj - j) return ai - i < aj - j;
+      while (ai < ar.length && isASCIIDigitChar(ar[ai])) ai += 1;
+      while (aj < br.length && isASCIIDigitChar(br[aj])) aj += 1;
+      const cmp = compareASCIIDigitRuns(ar.slice(i, ai), br.slice(j, aj));
+      if (cmp !== 0) return cmp < 0;
       i = ai;
       j = aj;
       continue;
@@ -826,7 +833,6 @@ function natsortLess(a, b) {
     if (ar[i] !== br[j]) return ar[i].codePointAt(0) < br[j].codePointAt(0);
     i += 1;
     j += 1;
-    if (i === ar.length || j === br.length) return ar.length < br.length;
   }
   return ar.length < br.length;
 }
