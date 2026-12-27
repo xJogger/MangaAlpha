@@ -1009,7 +1009,7 @@ export class KomgaGraphqlShim {
                             // direction/mode so overriding an RTL/WEBTOON series back to the global
                             // value is never falsely pruned and snapped back to server metadata).
                             const effectiveGlobal: Record<string, string> = { ...globalMeta };
-                            const effectiveDir = this.resolveEffectiveReadingDirection(mangaId, this.activeChapterId);
+                            const effectiveDir = this.resolveEffectiveReadingDirection(mangaId, this.activeChapterId ?? undefined);
                             if (effectiveDir === 'LEFT_TO_RIGHT') {
                                 effectiveGlobal.webUI_readingDirection = '0';
                             } else if (effectiveDir === 'RIGHT_TO_LEFT') {
