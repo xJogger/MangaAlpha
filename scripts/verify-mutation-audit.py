@@ -2562,14 +2562,16 @@ def _build_ch12_diff_report(
     errors = total - killed - survived
     kill_rate = round((killed * 100.0) / total, 2) if total else 0.0
 
+    soft_partial_statuses = {"NO_TESTS_MATCHED", "TIMEOUT"}
     findings: list[dict] = []
     for r in ordered_results:
         if r.status == "KILLED":
             continue
         is_fixable = r.status == "SURVIVED"
+        is_soft_partial = r.status in soft_partial_statuses
         findings.append({
             "code": "MUTANT_SURVIVED" if is_fixable else f"MUTANT_{r.status}",
-            "severity": "error" if is_fixable else "warning",
+            "severity": "warning" if is_soft_partial else "error",
             "fixable": is_fixable,
             "id": r.id,
             "file": r.file,
@@ -2591,20 +2593,16 @@ def _build_ch12_diff_report(
 
     fixable_count = sum(1 for f in findings if f["fixable"])
     non_fixable_count = len(findings) - fixable_count
+    has_error = any(f["severity"] == "error" for f in findings)
 
-    if total == 0 or (killed == total and survived == 0 and errors == 0):
-        ok = True
-        status = "passed"
-        stop_condition_met = True
-    elif survived > 0:
-        ok = False
+    if has_error:
         status = "failed"
-        stop_condition_met = False
+    elif findings:
+        status = "partial"
     else:
-        ok = False
-        soft_only = all(r.status in ("NO_TESTS_MATCHED", "TIMEOUT") for r in ordered_results if r.status != "KILLED")
-        status = "partial" if (killed > 0 or soft_only) else "failed"
-        stop_condition_met = fixable_count == 0
+        status = "passed"
+    ok = status != "failed"
+    stop_condition_met = ok and fixable_count == 0
 
     return {
         "schema_version": CH12_SCHEMA_VERSION,

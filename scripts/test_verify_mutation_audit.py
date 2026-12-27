@@ -74,6 +74,11 @@ def _assert_ch12_schema(tc: unittest.TestCase, report: dict) -> None:
     tc.assertEqual(summary["total_findings"], len(report["findings"]))
     tc.assertEqual(summary["fixable"] + summary["non_fixable"], summary["total_findings"])
     tc.assertEqual(summary["notes"], len(report["notes"]))
+    tc.assertEqual(report["ok"], report["status"] != "failed")
+    tc.assertEqual(
+        report["stop_condition_met"],
+        report["status"] != "failed" and summary["fixable"] == 0,
+    )
 
 
 class VerifyMutationAuditDiffTests(unittest.TestCase):
@@ -442,7 +447,7 @@ class VerifyMutationAuditDiffTests(unittest.TestCase):
                 tmp_root=tmp_work_root,
             )
             _assert_ch12_schema(self, partial_report)
-            self.assertFalse(partial_report["ok"])
+            self.assertTrue(partial_report["ok"])
             self.assertEqual(partial_report["status"], "partial")
             self.assertTrue(partial_report["stop_condition_met"])
             self.assertEqual(partial_report["errors"], 1)
@@ -450,6 +455,10 @@ class VerifyMutationAuditDiffTests(unittest.TestCase):
             self.assertEqual(partial_report["summary"]["fixable"], 0)
             self.assertEqual(partial_report["summary"]["non_fixable"], 1)
             self.assertIn("NO_MAPPED_JS_TEST", [n["code"] for n in partial_report["notes"]])
+            buf_partial_cli = io.StringIO()
+            with contextlib.redirect_stdout(buf_partial_cli):
+                rc_partial = mod.main(["--repo", str(repo), "--diff", "HEAD~1..HEAD", "--workers", "1", "--json"])
+            self.assertEqual(rc_partial, 0, buf_partial_cli.getvalue())
             self.assertEqual(_worktree_count(repo), 1)
 
     def test_empty_or_docs_only_diff_passes_gracefully_with_ch12_note(self) -> None:
@@ -530,7 +539,7 @@ class VerifyMutationAuditDiffTests(unittest.TestCase):
                 tmp_root=tmp_work_root,
             )
             _assert_ch12_schema(self, report)
-            self.assertFalse(report["ok"])
+            self.assertTrue(report["ok"])
             self.assertEqual(report["status"], "partial")
             self.assertTrue(report["stop_condition_met"])
             self.assertEqual(report["survived"], 0)
@@ -711,6 +720,141 @@ class VerifyMutationAuditDiffTests(unittest.TestCase):
             muts = mod.extract_diff_mutants_from_file(root, "web/check.js", src, {1, 2, 3, 4, 5, 6})
             ops = [(m.line_no, m.original_operator, m.mutated_operator) for m in muts]
             self.assertEqual(ops, [(5, ">", ">=")])
+
+    def test_ch12_three_state_contract_hard_errors_vs_soft_partial(self) -> None:
+        mod = _load_auditor_module()
+        meta = {
+            "diff_range": "HEAD~1..HEAD",
+            "max_mutants": 40,
+            "total_candidates": 2,
+            "notes": [],
+        }
+
+        def _mk_res(idx: int, status: str) -> object:
+            return mod.DiffMutantResult(
+                id=f"DM-{idx:03d}",
+                category="cmp_boundary",
+                language="js",
+                file="web/a.js",
+                line_no=idx,
+                col=10,
+                original_operator=">",
+                mutated_operator=">=",
+                original_line="return x > 0;",
+                mutated_line="return x >= 0;",
+                package="",
+                test_regex="",
+                test_targets=["web/a.test.cjs"],
+                status=status,
+                duration_seconds=0.05,
+                detail=f"synthetic {status}",
+            )
+
+        # 1) Hard infrastructure/build/anchor errors with killed == 0 MUST fail with stop_condition_met == False.
+        for hard_status in ("BUILD_ERROR", "ANCHOR_MISSING", "INVALID_MUTANT", "ERROR"):
+            rep = mod._build_ch12_diff_report(
+                meta=meta,
+                ordered_results=[_mk_res(1, hard_status)],
+                duration_seconds=0.1,
+                warmup_seconds=0.0,
+                workers_used=1,
+                timeout_seconds=5.0,
+            )
+            _assert_ch12_schema(self, rep)
+            self.assertEqual(rep["status"], "failed", hard_status)
+            self.assertFalse(rep["ok"], hard_status)
+            self.assertFalse(rep["stop_condition_met"], hard_status)
+            self.assertEqual(rep["findings"][0]["severity"], "error", hard_status)
+            self.assertFalse(rep["findings"][0]["fixable"], hard_status)
+
+        # 2) Hard error mixed with KILLED (killed > 0) MUST STILL be "failed" (never downgraded to "partial").
+        for hard_status in ("BUILD_ERROR", "ANCHOR_MISSING", "ERROR"):
+            rep_mixed = mod._build_ch12_diff_report(
+                meta=meta,
+                ordered_results=[_mk_res(1, "KILLED"), _mk_res(2, hard_status)],
+                duration_seconds=0.1,
+                warmup_seconds=0.0,
+                workers_used=1,
+                timeout_seconds=5.0,
+            )
+            _assert_ch12_schema(self, rep_mixed)
+            self.assertEqual(rep_mixed["status"], "failed", hard_status)
+            self.assertFalse(rep_mixed["ok"], hard_status)
+            self.assertFalse(rep_mixed["stop_condition_met"], hard_status)
+
+        # 3) Soft environmental outcomes (NO_TESTS_MATCHED / TIMEOUT) without SURVIVED or hard errors -> "partial", ok=True, stop_condition_met=True.
+        for soft_results in (
+            [_mk_res(1, "NO_TESTS_MATCHED")],
+            [_mk_res(1, "TIMEOUT")],
+            [_mk_res(1, "KILLED"), _mk_res(2, "TIMEOUT")],
+        ):
+            rep_soft = mod._build_ch12_diff_report(
+                meta=meta,
+                ordered_results=soft_results,
+                duration_seconds=0.1,
+                warmup_seconds=0.0,
+                workers_used=1,
+                timeout_seconds=5.0,
+            )
+            _assert_ch12_schema(self, rep_soft)
+            self.assertEqual(rep_soft["status"], "partial")
+            self.assertTrue(rep_soft["ok"])
+            self.assertTrue(rep_soft["stop_condition_met"])
+            self.assertTrue(all(f["severity"] == "warning" and not f["fixable"] for f in rep_soft["findings"]))
+
+        # 4) End-to-end CLI verification: a mapped JS test throwing SyntaxError (BUILD_ERROR) alongside a KILLED mutant exits 1 with status=failed & stop_condition_met=False.
+        with tempfile.TemporaryDirectory(prefix="ma-diff-ch12-e2e-") as td:
+            repo = Path(td) / "repo"
+            _init_git_repo(repo)
+            (repo / "web").mkdir(parents=True, exist_ok=True)
+            (repo / "web" / "good.js").write_text("module.exports = { f: (n) => n > 0 };\n", encoding="utf-8")
+            (repo / "web" / "good.test.cjs").write_text(
+                "const test = require('node:test');\n"
+                "const assert = require('node:assert/strict');\n"
+                "const { f } = require('./good.js');\n"
+                "test('good', () => { assert.equal(f(0), false); assert.equal(f(1), true); });\n",
+                encoding="utf-8",
+            )
+            (repo / "web" / "broken.js").write_text("module.exports = { g: (n) => n > 0 };\n", encoding="utf-8")
+            (repo / "web" / "broken.test.cjs").write_text(
+                "const missing = require('./nonexistent_dep_xyz.js');\n",
+                encoding="utf-8",
+            )
+            _commit_all(repo, "base")
+
+            (repo / "web" / "good.js").write_text(
+                "module.exports = { f: (n) => n > 0, f2: (n) => n >= 2 };\n",
+                encoding="utf-8",
+            )
+            (repo / "web" / "good.test.cjs").write_text(
+                "const test = require('node:test');\n"
+                "const assert = require('node:assert/strict');\n"
+                "const { f, f2 } = require('./good.js');\n"
+                "test('good', () => {\n"
+                "  assert.equal(f(0), false); assert.equal(f(1), true);\n"
+                "  assert.equal(f2(1), false); assert.equal(f2(2), true);\n"
+                "});\n",
+                encoding="utf-8",
+            )
+            (repo / "web" / "broken.js").write_text(
+                "module.exports = { g: (n) => n > 0, g2: (n) => n < 5 };\n",
+                encoding="utf-8",
+            )
+            _commit_all(repo, "add killed + build_error mutants")
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mod.main(["--repo", str(repo), "--diff", "HEAD~1..HEAD", "--workers", "1", "--json"])
+            self.assertEqual(rc, 1, buf.getvalue())
+            e2e_rep = json.loads(buf.getvalue())
+            _assert_ch12_schema(self, e2e_rep)
+            self.assertEqual(e2e_rep["status"], "failed")
+            self.assertFalse(e2e_rep["ok"])
+            self.assertFalse(e2e_rep["stop_condition_met"])
+            self.assertGreaterEqual(e2e_rep["killed"], 1)
+            self.assertGreaterEqual(e2e_rep["errors"], 1)
+            self.assertTrue(any(r["status"] == "KILLED" for r in e2e_rep["results"]))
+            self.assertTrue(any(r["status"] == "BUILD_ERROR" for r in e2e_rep["results"]))
 
 
 if __name__ == "__main__":
