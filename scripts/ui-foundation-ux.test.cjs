@@ -1080,4 +1080,54 @@ test('S16-F01(P1): library revocation on visibilitychange and bfcache pageshow c
   const htmlAfterBfc = hB.assertNodePresent('#page-content').textContent;
   assert.equal(htmlAfterBfc.includes('Unrestricted All-Lib Title'), false, 'old all-lib shelf DOM must be cleared');
   assert.ok(htmlAfterBfc.includes('Restricted Scoped Title'), 'new restricted shelf must be rendered');
+
+  // 3. Foreground route() navigation to /account after library swap (allLibraries true -> false, count 1 -> 1)
+  // must immediately invalidate cached state.libraries and bump coverVer so returning to /libraries re-fetches!
+  let authStatusC = {
+    claimed: true,
+    authenticated: true,
+    userId: 'u-sub-c',
+    username: 'sub_c',
+    role: 'user',
+    isAdmin: false,
+    allowNsfw: false,
+    showNsfw: false,
+    allLibraries: true,
+    authorizedLibrariesCount: 1,
+    hasHiddenLibraries: false,
+  };
+  let libsCallsC = 0;
+
+  const hC = await bootSpaHarness({
+    url: '/libraries',
+    auth: authStatusC,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status') return { ...authStatusC };
+      if (req.pathname === '/api/v1/libraries') {
+        libsCallsC += 1;
+        return authStatusC.allLibraries
+          ? [{ id: 'lib-old', name: 'Revoked Old Lib', providerType: 'local', enabled: true }]
+          : [{ id: 'lib-new', name: 'Scoped New Lib', providerType: 'local', enabled: true }];
+      }
+      if (req.pathname === '/api/v1/series') {
+        return { content: [], totalElements: 0, totalPages: 0, number: 0, size: 36 };
+      }
+      return undefined;
+    },
+  });
+  t.after(() => hC.dispose());
+
+  assert.equal(hC.MA.state.libraries[0].id, 'lib-old');
+  const prevCoverVerC = hC.MA.state.coverVer;
+  const libsBeforeNav = libsCallsC;
+
+  // Admin flips allLibraries: true -> false (count remains 1); user navigates in foreground to /account then back to /libraries.
+  authStatusC = { ...authStatusC, allLibraries: false };
+  await hC.navigateTo('/account');
+  assert.ok(hC.MA.state.coverVer > prevCoverVerC, 'foreground route(/account) revocation must bump coverVer');
+  assert.equal(hC.MA.state.libraries.length, 0, 'foreground route(/account) revocation must flush stale state.libraries');
+
+  await hC.navigateTo('/libraries');
+  assert.ok(libsCallsC > libsBeforeNav, 'returning to /libraries after scope change must re-fetch /api/v1/libraries');
+  assert.equal(hC.MA.state.libraries[0].id, 'lib-new', 're-fetched libraries must reflect revoked/swapped scope');
 });

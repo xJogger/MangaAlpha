@@ -1876,6 +1876,52 @@
     if (sep) sep.hidden = false;
   }
 
+  /** @param {boolean} resetPrefsAndDom */
+  function clearScopedAuthCaches(resetPrefsAndDom) {
+    if (document.getElementById('modal-root')?.firstElementChild) closeModal();
+    state.seriesBooks = null;
+    state.libraries = [];
+    state.librariesScopeKey = '';
+    state.taxonomies = { loaded: false, key: '', genres: [], tags: [], publishers: [] };
+    state.historyView = null;
+    state.shelfView = null;
+    if (!resetPrefsAndDom) return;
+    resetDisplayPrefs();
+    const appEl = document.getElementById('app');
+    if (appEl && appEl.innerHTML) appEl.innerHTML = '';
+  }
+
+  /**
+   * @param {Record<string, any> | null} prevAuthSnapshot
+   * @param {boolean} prevAuthenticated
+   */
+  function reconcileRouteAuthScope(prevAuthSnapshot, prevAuthenticated) {
+    const prevUserId = (prevAuthSnapshot && prevAuthSnapshot.userId) || '';
+    const prevShowNsfw = Boolean(prevAuthSnapshot && prevAuthSnapshot.showNsfw);
+    const nextAuth = state.auth || {};
+    const nextUserId = nextAuth.userId || '';
+    const nextAuthenticated = Boolean(nextAuth.authenticated);
+    const sameUserScopeChanged = prevAuthenticated && nextAuthenticated &&
+      Boolean(nextUserId) && nextUserId === prevUserId &&
+      hasAuthScopeChanged(prevAuthSnapshot, nextAuth);
+    if (nextUserId) {
+      const savedRating = localStorage.getItem(`fk115_cover_nsfw_${nextUserId}`);
+      const showNsfw = Boolean(nextAuth.showNsfw);
+      const previousCoverUserId = prevUserId || localStorage.getItem('fk115_cover_user_id');
+      const switchedUser = Boolean(previousCoverUserId && nextUserId !== previousCoverUserId);
+      const toggledNsfw = (prevUserId === nextUserId && prevShowNsfw !== showNsfw) ||
+        (savedRating !== null && savedRating !== String(showNsfw));
+      if (sameUserScopeChanged || switchedUser || toggledNsfw) bumpCoverVersion();
+      else loadCoverVersion();
+      if (typeof syncCatalogRevision === 'function') syncCatalogRevision(nextAuth);
+    }
+    if (nextUserId !== prevUserId || prevAuthenticated !== nextAuthenticated) {
+      clearScopedAuthCaches(true);
+    } else if (sameUserScopeChanged) {
+      clearScopedAuthCaches(false);
+    }
+  }
+
   let routeSeq = 0;
   async function route({ reuseAuth = false, scrollTop = false, shelfAnchor = undefined, authTimeoutMs = undefined } = {}) {
     const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
@@ -1907,9 +1953,8 @@
     teardownShelfObserver();
     if (typeof teardownHomeGridObserver === 'function') teardownHomeGridObserver();
     closeConfirmModal(false);
-    const prevUserId = (state.auth && state.auth.userId) || '';
-    const prevAuthenticated = Boolean(state.auth && state.auth.authenticated);
-    const prevShowNsfw = Boolean(state.auth?.showNsfw);
+    const prevAuthSnapshot = state.auth ? { ...state.auth } : null;
+    const prevAuthenticated = Boolean(prevAuthSnapshot && prevAuthSnapshot.authenticated);
     const p = location.pathname;
     const needsAuth = !reuseAuth || !prevAuthenticated || !state.authCheckedAt ||
       Date.now() - state.authCheckedAt >= 60000 || /^\/(login|setup|account|admin)\/?$/.test(p);
@@ -2004,31 +2049,8 @@
 
     if (seq !== routeSeq) return;
     closeConfirmModal(false);
+    reconcileRouteAuthScope(prevAuthSnapshot, prevAuthenticated);
     const nextUserId = (state.auth && state.auth.userId) || '';
-    if (nextUserId) {
-      const savedRating = localStorage.getItem(`fk115_cover_nsfw_${nextUserId}`);
-      const showNsfw = Boolean(state.auth.showNsfw);
-      const previousCoverUserId = prevUserId || localStorage.getItem('fk115_cover_user_id');
-      if ((previousCoverUserId && nextUserId !== previousCoverUserId) ||
-          (prevUserId === nextUserId && prevShowNsfw !== showNsfw) ||
-          (savedRating !== null && savedRating !== String(showNsfw))) {
-        bumpCoverVersion();
-      } else {
-        loadCoverVersion();
-      }
-      if (typeof syncCatalogRevision === 'function') syncCatalogRevision(state.auth);
-    }
-    if (nextUserId !== prevUserId || prevAuthenticated !== Boolean(state.auth.authenticated)) {
-      if (document.getElementById('modal-root')?.firstElementChild) closeModal();
-      state.seriesBooks = null;
-      state.libraries = [];
-      state.taxonomies = { loaded: false, key: '', genres: [], tags: [], publishers: [] };
-      resetDisplayPrefs();
-      const appEl = document.getElementById('app');
-      if (appEl && appEl.innerHTML) {
-        appEl.innerHTML = '';
-      }
-    }
     updateFooterVersion(state.auth);
     if (state.auth.authenticated && nextUserId && typeof consumeWebReaderReturnHint === 'function') {
       let pendingReturnHint = null;

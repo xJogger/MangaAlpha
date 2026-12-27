@@ -866,6 +866,56 @@ class NativeReaderSettingsTest {
         }
     }
 
+    @Test
+    fun promotingSeriesFilterOrBubbleToGlobalDefaultPhysicallyDeletesRedundantSeriesOverride() {
+        val sid = "promote-global-clean"
+        val seriesKey = ReaderApi.seriesKey(sid, false)
+        val s = load(false, seriesId = sid)
+
+        // 1. Series overrides mangaFilter (+ legacy downsampleFilter), then promotes that exact filter to global default.
+        val promotedFilter = MangaFilterPresetId.BW_CLEAN.filter
+        val beforePatches = synchronized(this) { patches.size }
+        s.update("downsampleFilter", DownsampleFilter.LANCZOS3.name, perSeries = true)
+        s.updateSeriesMangaFilter(promotedFilter)
+        awaitPatches(beforePatches + 2)
+        assertTrue(s.snapshot().hasSeriesMangaFilter)
+        assertTrue(s.hasOverride("downsampleFilter"))
+
+        s.saveGlobalMangaFilter(promotedFilter)
+        awaitPatches(beforePatches + 4)
+        assertFalse("Promoting matching series mangaFilter to global must clear series override", s.snapshot().hasSeriesMangaFilter)
+        assertFalse("Legacy downsampleFilter must also be cleared when series mangaFilter becomes global", s.hasOverride("downsampleFilter"))
+        assertFalse("Emptied series must have zero remaining overrides", s.hasAnySeriesOverride())
+        assertTrue(
+            "Emptied series key must be physically DELETEd on server",
+            synchronized(this) { deletedKeys.contains(seriesKey) },
+        )
+        assertFalse("Server must not retain empty series shell", settings.has(seriesKey))
+
+        // Subsequent global default change must automatically apply to this series.
+        val nextGlobal = MangaFilterPresetId.WARM_PAPER.filter
+        s.saveGlobalMangaFilter(nextGlobal)
+        awaitPatches(beforePatches + 5)
+        assertEquals(nextGlobal, load(false, seriesId = sid).snapshot().mangaFilter)
+
+        // 2. Same guarantee for bubbleConfig when series override is promoted to global default.
+        val promotedBubble = ReaderBubbleConfig(
+            enabled = true,
+            triggerMode = BubbleTriggerMode.LONG_PRESS_BUBBLE,
+            zoom = 2.2f,
+            showOutlines = true,
+        ).sanitize()
+        deletedKeys.remove(seriesKey)
+        s.updateSeriesBubbleConfig(promotedBubble)
+        awaitPatches(beforePatches + 6)
+        assertTrue(s.hasAnySeriesOverride())
+
+        s.updateGlobalBubbleConfig(promotedBubble)
+        awaitPatches(beforePatches + 8)
+        assertFalse("Promoting matching series bubbleConfig to global must clear series override", s.hasAnySeriesOverride())
+        assertTrue(synchronized(this) { deletedKeys.contains(seriesKey) })
+    }
+
     private fun loadGoldenFixture(): JSONObject {
         var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         repeat(5) {

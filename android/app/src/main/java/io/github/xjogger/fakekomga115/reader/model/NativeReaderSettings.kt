@@ -341,7 +341,11 @@ internal class NativeReaderSettings(
     }
 
     fun saveGlobalMangaFilter(filter: ReaderMangaFilter, onError: (Boolean) -> Unit = {}) {
-        write(mapOf(FIELD_MANGA_FILTER to filter.sanitize().toJson()), perSeries = false, onError = onError)
+        val clean = filter.sanitize()
+        write(mapOf(FIELD_MANGA_FILTER to clean.toJson()), perSeries = false, onError = onError)
+        if (resolveMangaFilterFrom(series)?.sanitize() == clean) {
+            clearSeriesMangaFilter(onError)
+        }
     }
 
     fun clearSeriesMangaFilter(onError: (Boolean) -> Unit = {}) {
@@ -371,7 +375,11 @@ internal class NativeReaderSettings(
     }
 
     fun updateGlobalBubbleConfig(config: ReaderBubbleConfig, onError: (Boolean) -> Unit = {}) {
-        write(mapOf(FIELD_BUBBLE_CONFIG to config.sanitize().toJson()), perSeries = false, onError = onError)
+        val clean = config.sanitize()
+        write(mapOf(FIELD_BUBBLE_CONFIG to clean.toJson()), perSeries = false, onError = onError)
+        if (resolveBubbleConfigFrom(series)?.sanitize() == clean) {
+            clearSeriesBubbleConfig(onError)
+        }
     }
 
     fun clearSeriesBubbleConfig(onError: (Boolean) -> Unit = {}) {
@@ -380,7 +388,11 @@ internal class NativeReaderSettings(
 
     fun updateGlobalEinkOffload(config: EinkOffloadConfig, onError: (Boolean) -> Unit = {}) {
         if (!einkMode) return
-        write(mapOf(FIELD_EINK_OFFLOAD to config.sanitize().toJson()), perSeries = false, onError = onError)
+        val clean = config.sanitize()
+        write(mapOf(FIELD_EINK_OFFLOAD to clean.toJson()), perSeries = false, onError = onError)
+        if (resolveEinkOffloadFrom(series)?.sanitize() == clean) {
+            clearSeriesEinkOffload(onError)
+        }
     }
 
     fun updateSeriesEinkOffload(config: EinkOffloadConfig, onError: (Boolean) -> Unit = {}) {

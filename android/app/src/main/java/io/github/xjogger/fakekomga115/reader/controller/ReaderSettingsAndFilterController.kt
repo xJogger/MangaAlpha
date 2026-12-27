@@ -297,6 +297,9 @@ internal class ReaderSettingsAndFilterController(
         mangaFilterPreview = null
         val sanitized = resolveEffectiveMangaFilter(filter, host.isEinkMode, compareOriginal = false)
         settings?.saveGlobalMangaFilter(sanitized, ::settingsSyncError)
+        if (perSeries && settings?.snapshot()?.hasSeriesMangaFilter == true) {
+            settings?.clearSeriesMangaFilter(::settingsSyncError)
+        }
         refreshSettings()
         host.toast("已设为全局默认滤镜")
     }
