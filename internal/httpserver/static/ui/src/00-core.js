@@ -74,44 +74,24 @@
   // stored as "0"/"1"; `type: 'enum'` entries validate against `values`.
   const DISPLAY_PREFS = {
     shelfPageSize: { key: 'webui.shelf.pageSize', type: 'int', def: 36, min: 12, max: 120 },
-    shelfInfiniteScroll: {
-      key: 'webui.shelf.infiniteScroll',
-      type: 'bool',
-      def: false,
-      toastOn: '已开启无限滚动浏览',
-      toastOff: '已切换为分页浏览',
-    },
-    shelfExpandAdvanced: {
-      key: 'webui.shelf.expandAdvanced',
-      type: 'bool',
-      def: false,
-      toastOn: '已开启宽屏默认展开书架高级筛选',
-      toastOff: '已关闭宽屏默认展开书架高级筛选',
-    },
+    shelfInfiniteScroll: { key: 'webui.shelf.infiniteScroll', type: 'bool', def: false, toastOn: '已开启无限滚动浏览', toastOff: '已切换为分页浏览' },
+    shelfExpandAdvanced: { key: 'webui.shelf.expandAdvanced', type: 'bool', def: false, toastOn: '已开启宽屏默认展开书架高级筛选', toastOff: '已关闭宽屏默认展开书架高级筛选' },
     homeContinueSize: { key: 'webui.home.continueSize', type: 'int', def: 8, min: 4, max: 24, allowZero: true },
     homeUpdatedSize: { key: 'webui.home.updatedSize', type: 'int', def: 18, min: 4, max: 36, allowZero: true },
     homeAddedSize: { key: 'webui.home.addedSize', type: 'int', def: 12, min: 4, max: 36, allowZero: true },
     seriesBooksView: { key: 'webui.series.booksView', type: 'enum', values: ['list', 'cover'], def: 'list' },
     coverFit: { key: 'webui.ui.coverFit', type: 'enum', values: ['cover', 'contain'], def: 'cover' },
   };
-
   const CARD_SIZE_KEY = 'fk115_card_size';
   const CARD_SIZE_VALUES = ['compact', 'standard', 'large'];
   const CARD_SIZE_LABELS = { compact: '紧凑', standard: '标准', large: '宽松' };
-
   function normalizeCardSize(raw) {
     const text = String(raw == null ? '' : raw).trim().toLowerCase();
     return CARD_SIZE_VALUES.includes(text) ? text : 'standard';
   }
-
   function readStoredCardSize() {
-    try {
-      return normalizeCardSize(localStorage.getItem(CARD_SIZE_KEY));
-    } catch (_) {
-      return 'standard';
-    }
+    try { return normalizeCardSize(localStorage.getItem(CARD_SIZE_KEY)); } catch (_) { return 'standard'; }
   }
-
   function applyCoverFit(mode) {
     const effective = mode === 'contain' ? 'contain' : 'cover';
     const root = typeof document !== 'undefined' ? document.documentElement : null;
@@ -119,14 +99,10 @@
     if (effective === 'contain') {
       if (root.dataset) root.dataset.coverFit = 'contain';
       else if (typeof root.setAttribute === 'function') root.setAttribute('data-cover-fit', 'contain');
-    } else if (root.dataset) {
-      delete root.dataset.coverFit;
-    } else if (typeof root.removeAttribute === 'function') {
-      root.removeAttribute('data-cover-fit');
-    }
+    } else if (root.dataset) delete root.dataset.coverFit;
+    else if (typeof root.removeAttribute === 'function') root.removeAttribute('data-cover-fit');
     return effective;
   }
-
   function normalizeDisplayPref(spec, raw) {
     if (spec.type === 'bool') {
       if (raw === true || raw === 1) return true;
@@ -142,24 +118,13 @@
     if (spec.type === 'int' && spec.allowZero && n === 0) return 0;
     return Math.min(spec.max, Math.max(spec.min, n));
   }
-
-  function serializeDisplayPref(spec, value) {
-    if (spec.type === 'bool') return value ? '1' : '0';
-    return String(value);
-  }
-
+  function serializeDisplayPref(spec, value) { return spec.type === 'bool' ? (value ? '1' : '0') : String(value); }
   function defaultDisplayPrefs() {
     const out = {};
-    for (const [name, spec] of Object.entries(DISPLAY_PREFS)) {
-      out[name] = spec.def;
-    }
+    for (const [name, spec] of Object.entries(DISPLAY_PREFS)) out[name] = spec.def;
     return out;
   }
-
-  function displayPrefStorageKey(userId, name) {
-    return `fk115_display.${userId}.${name}`;
-  }
-
+  function displayPrefStorageKey(userId, name) { return `fk115_display.${userId}.${name}`; }
   function readLocalDisplayPrefs(userId) {
     const out = defaultDisplayPrefs();
     if (!userId) return out;
@@ -784,64 +749,45 @@
   }
 
   function resetModalAbortController() {
-    if (modalAbortController) {
-      try { modalAbortController.abort(); } catch (_) {}
-    }
+    if (modalAbortController) { try { modalAbortController.abort(); } catch (_) {} }
     modalAbortController = typeof AbortController === 'function' ? new AbortController() : null;
     return modalAbortController ? modalAbortController.signal : undefined;
   }
-
   function safeRedirectTarget(raw) {
     const val = String(raw || '').trim();
-    if (!val || !val.startsWith('/') || val.startsWith('//') || val.includes('\\') || /[\x00-\x1f\x7f]/.test(val)) {
-      return '/';
-    }
-    if (val.startsWith('/login') || val.startsWith('/setup')) return '/';
-    return val;
+    if (!val || !val.startsWith('/') || val.startsWith('//') || val.includes('\\') || /[\x00-\x1f\x7f]/.test(val)) return '/';
+    return (val.startsWith('/login') || val.startsWith('/setup')) ? '/' : val;
   }
-
   function fmtBytes(n) {
     const v = Number(n || 0);
     if (!v || v < 1024) return `${v || 0} B`;
-    const units = ['KB', 'MB', 'GB', 'TB'];
     let size = v;
-    for (const u of units) {
+    for (const u of ['KB', 'MB', 'GB', 'TB']) {
       size /= 1024;
       if (size < 1024 || u === 'TB') return `${size.toFixed(1)} ${u}`;
     }
     return `${v} B`;
   }
-
   function fmtMiB(n) {
     const mib = Number(n || 0) / (1024 * 1024);
     if (!mib) return '0.0 MiB';
-    if (mib < 1) return `${mib.toFixed(2)} MiB`;
-    return `${mib.toFixed(1)} MiB`;
+    return mib < 1 ? `${mib.toFixed(2)} MiB` : `${mib.toFixed(1)} MiB`;
   }
-
   function bytesToMiBInput(rawBytes, fallbackMiB) {
     if (rawBytes == null || (typeof rawBytes === 'string' && !rawBytes.trim())) return String(fallbackMiB);
     const n = Number(rawBytes);
     if (!Number.isFinite(n) || n < 0) return String(fallbackMiB);
-    const mib = n / (1024 * 1024);
-    const rounded = Math.round(mib * 100) / 100;
-    return String(rounded);
+    return String(Math.round((n / (1024 * 1024)) * 100) / 100);
   }
-
   function mibInputToBytes(rawVal) {
     const num = parseFloat(String(rawVal || '').trim());
-    if (!Number.isFinite(num) || num < 0) return null;
-    return String(Math.round(num * 1024 * 1024));
+    return Number.isFinite(num) && num >= 0 ? String(Math.round(num * 1024 * 1024)) : null;
   }
-
   function fmtTime(iso) {
-    if (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.formatDate === 'function') {
-      return MA.i18n.formatDate(iso);
-    }
+    if (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.formatDate === 'function') return MA.i18n.formatDate(iso);
     if (!iso) return '—';
     const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return String(iso);
-    return d.toLocaleString('zh-CN', { hour12: false });
+    return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString('zh-CN', { hour12: false });
   }
 
   function fmtBgmCollectionType(t) {
@@ -879,14 +825,48 @@
     return '';
   }
 
-  function isRemoteMountProvider(p) {
-    const v = String(p || '').trim().toLowerCase();
-    return v === 'remote_ma' || v === 'suwayomi';
-  }
+  const PROVIDER_CAPABILITIES = Object.freeze({
+    local: Object.freeze({ isPhysicalArchive: true, isRemoteMount: false, requiresCloudArchiveTrafficPrompt: false, requiresRemoteSyncTrafficPrompt: false }),
+    '115': Object.freeze({ isPhysicalArchive: true, isRemoteMount: false, requiresCloudArchiveTrafficPrompt: true, requiresRemoteSyncTrafficPrompt: true }),
+    webdav: Object.freeze({ isPhysicalArchive: true, isRemoteMount: false, requiresCloudArchiveTrafficPrompt: true, requiresRemoteSyncTrafficPrompt: true }),
+    gdrive: Object.freeze({ isPhysicalArchive: true, isRemoteMount: false, requiresCloudArchiveTrafficPrompt: true, requiresRemoteSyncTrafficPrompt: true }),
+    remote_ma: Object.freeze({ isPhysicalArchive: false, isRemoteMount: true, requiresCloudArchiveTrafficPrompt: false, requiresRemoteSyncTrafficPrompt: true }),
+    suwayomi: Object.freeze({ isPhysicalArchive: false, isRemoteMount: true, requiresCloudArchiveTrafficPrompt: false, requiresRemoteSyncTrafficPrompt: true }),
+    union: Object.freeze({ isPhysicalArchive: false, isRemoteMount: false, requiresCloudArchiveTrafficPrompt: false, requiresRemoteSyncTrafficPrompt: false }),
+  });
+  const UNKNOWN_PROVIDER_CAPABILITIES = Object.freeze({ isPhysicalArchive: false, isRemoteMount: false, requiresCloudArchiveTrafficPrompt: false, requiresRemoteSyncTrafficPrompt: false });
 
+  /** @param {any} p */
+  function getProviderCapabilities(p) {
+    const v = String(p || '').trim().toLowerCase();
+    return v && Object.prototype.hasOwnProperty.call(PROVIDER_CAPABILITIES, v) ? PROVIDER_CAPABILITIES[v] : UNKNOWN_PROVIDER_CAPABILITIES;
+  }
+  function isRemoteMountProvider(p) { return getProviderCapabilities(p).isRemoteMount; }
   function isPhysicalArchiveProvider(p) {
     const v = String(p || '').trim().toLowerCase();
-    return v === '' || v === '115' || v === 'local' || v === 'webdav' || v === 'gdrive';
+    return v === '' || getProviderCapabilities(v).isPhysicalArchive;
+  }
+  function isCloudArchiveTrafficProvider(p) { return getProviderCapabilities(p).requiresCloudArchiveTrafficPrompt; }
+  /**
+   * @param {any} lib
+   * @param {{ providerOverride?: string, unionSources?: any[] | null, libByID?: Map<string, any> | null }} [opts]
+   */
+  function hasCloudArchiveCoverSource(lib, opts = {}) {
+    const providerOverride = opts && opts.providerOverride ? opts.providerOverride : '';
+    const pt = String(providerOverride || (lib && lib.providerType) || '').trim().toLowerCase();
+    if (isCloudArchiveTrafficProvider(pt)) return true;
+    if (pt !== 'union') return false;
+    const layers = Array.isArray(lib && lib.unionLayers) && lib.unionLayers.length > 0
+      ? lib.unionLayers
+      : (Array.isArray(opts && opts.unionSources) ? opts.unionSources : []);
+    if (layers.length === 0) return true;
+    const byID = opts && opts.libByID && typeof opts.libByID.get === 'function' ? opts.libByID : null;
+    return layers.some((ly) => {
+      if (!ly) return false;
+      if (isCloudArchiveTrafficProvider(ly.providerType)) return true;
+      const mem = ly.memberLibraryId && byID ? byID.get(ly.memberLibraryId) : null;
+      return Boolean(mem && isCloudArchiveTrafficProvider(mem.providerType));
+    });
   }
 
   function providerLabel(p, accountName = '') {
@@ -2982,8 +2962,9 @@
     displayPrefCardHTML, copyTextSafeGlobal, focusIfDesktop, esc, rawHtml, html,
     getRouteSignal, resetRouteAbortController, getModalSignal, resetModalAbortController,
     safeRedirectTarget, fmtBytes, fmtMiB, bytesToMiBInput, mibInputToBytes, fmtTime,
-    fmtBgmCollectionType, renderSeriesTrackerBadge, isRemoteMountProvider,
-    isPhysicalArchiveProvider, providerLabel, libraryByID, librarySourceText,
+    fmtBgmCollectionType, renderSeriesTrackerBadge, PROVIDER_CAPABILITIES,
+    getProviderCapabilities, isRemoteMountProvider, isPhysicalArchiveProvider,
+    isCloudArchiveTrafficProvider, hasCloudArchiveCoverSource, providerLabel, libraryByID, librarySourceText,
     ensureLibrariesLoaded, formatScheduleSummary, pipelineStageLabel, toast,
     stopPolling, schedulePoll, api, fetchAuthenticatedBlob, startOfflineDownload, recoverUserContext,
     recoverUnauthorized, closeModal, openModal, closeConfirmModal, confirmModal,

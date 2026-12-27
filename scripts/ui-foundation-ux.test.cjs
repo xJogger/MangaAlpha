@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 
 const { readAppJSSource } = require('./ui-bundle.cjs');
+const { bootSpaHarness, DomEvent } = require('./lib/spa-test-harness.cjs');
 
 const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
 
@@ -745,4 +746,338 @@ test('S16-F03(P1): downloadAdminPprofSnapshot triggers 401/409 auth-recovery DOM
   assert.equal(dom.createdAnchors.length, 0, 'must NOT trigger <a download> after account switch');
   assert.equal(dom.toastRootEl.children.length, toastsBefore, 'must NOT emit download toast after silent abort');
   assert.equal(btnSlow.disabled, false);
+});
+
+// ============================================================================
+// S16-F02(P1): Single-source PROVIDER_CAPABILITIES & gdrive / local+gdrive cover modals
+// ============================================================================
+
+test('S16-F02(P1): PROVIDER_CAPABILITIES single truth table enforces cloud archive traffic prompts for gdrive and local+gdrive unions', async (t) => {
+  const libLocal = { id: 'lib-local', name: 'Local Shelf', providerType: 'local', enabled: true };
+  const libGdrive = { id: 'lib-gdrive', name: 'GDrive Shelf', providerType: 'gdrive', enabled: true };
+  const libUnion = {
+    id: 'lib-union',
+    name: 'Local+GDrive Union',
+    providerType: 'union',
+    enabled: true,
+    unionLayers: [
+      { memberLibraryId: 'lib-local', memberLibraryName: 'Local Shelf', providerType: 'local' },
+      { memberLibraryId: 'lib-gdrive', memberLibraryName: 'GDrive Shelf', providerType: 'gdrive' },
+    ],
+  };
+  const allLibs = [libLocal, libGdrive, libUnion];
+
+  const h = await bootSpaHarness({
+    url: '/admin?tab=libraries',
+    auth: { claimed: true, authenticated: true, userId: 'admin', username: 'admin', role: 'admin', isAdmin: true },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/libraries') return allLibs;
+      if (req.pathname === '/admin/api/cover-jobs' && req.method === 'POST') return { id: 'cj-1', status: 'running' };
+      if (req.pathname === '/admin/api/maintenance-jobs' && req.method === 'POST') return { id: 'mj-1', status: 'running' };
+      if (req.pathname === '/admin/api/update/status') return { supported: false, hasUpdate: false };
+      if (req.pathname === '/admin/api/webdav-accounts') return [];
+      if (req.pathname === '/admin/api/gdrive-accounts') return [];
+      if (req.pathname === '/admin/api/remote-accounts') return [];
+      if (req.pathname === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
+      if (req.pathname === '/admin/api/sweep-prefs') return { prefs: {} };
+      if (req.pathname === '/admin/api/metadata/overview') return { sources: [], libraryChains: {} };
+      return undefined;
+    },
+  });
+  t.after(() => h.dispose());
+
+  // 1. Truth table & helpers
+  assert.equal(Object.isFrozen(h.MA.core.PROVIDER_CAPABILITIES), true);
+  assert.equal(h.MA.core.isCloudArchiveTrafficProvider('115'), true);
+  assert.equal(h.MA.core.isCloudArchiveTrafficProvider('webdav'), true);
+  assert.equal(h.MA.core.isCloudArchiveTrafficProvider('gdrive'), true);
+  assert.equal(h.MA.core.isCloudArchiveTrafficProvider('GDRIVE'), true);
+  assert.equal(h.MA.core.isCloudArchiveTrafficProvider('local'), false);
+  assert.equal(h.MA.core.isCloudArchiveTrafficProvider('remote_ma'), false);
+  assert.equal(h.MA.core.isCloudArchiveTrafficProvider('suwayomi'), false);
+  assert.equal(h.MA.core.isCloudArchiveTrafficProvider('union'), false);
+  assert.equal(h.MA.core.isCloudArchiveTrafficProvider(''), false);
+
+  assert.equal(h.MA.core.isPhysicalArchiveProvider(''), true);
+  assert.equal(h.MA.core.isPhysicalArchiveProvider('gdrive'), true);
+  assert.equal(h.MA.core.isPhysicalArchiveProvider('remote_ma'), false);
+  assert.equal(h.MA.core.isRemoteMountProvider('remote_ma'), true);
+  assert.equal(h.MA.core.isRemoteMountProvider('suwayomi'), true);
+  assert.equal(h.MA.core.isRemoteMountProvider('gdrive'), false);
+
+  const libMap = new Map(allLibs.map((l) => [l.id, l]));
+  assert.equal(h.MA.core.hasCloudArchiveCoverSource(libGdrive), true);
+  assert.equal(h.MA.core.hasCloudArchiveCoverSource(libLocal), false);
+  assert.equal(h.MA.core.hasCloudArchiveCoverSource(libUnion), true);
+  assert.equal(
+    h.MA.core.hasCloudArchiveCoverSource(
+      { id: 'u2', providerType: 'union', unionLayers: [{ memberLibraryId: 'lib-local' }, { memberLibraryId: 'lib-gdrive' }] },
+      { libByID: libMap },
+    ),
+    true,
+  );
+  assert.equal(
+    h.MA.core.hasCloudArchiveCoverSource(
+      { id: 'u3', providerType: 'union', unionLayers: [] },
+      { unionSources: [{ providerType: 'gdrive' }] },
+    ),
+    true,
+  );
+  assert.equal(
+    h.MA.core.hasCloudArchiveCoverSource({ id: 'u4', providerType: 'union', unionLayers: [] }),
+    true,
+    'empty union layers must fail conservative (true)',
+  );
+  assert.equal(
+    h.MA.core.hasCloudArchiveCoverSource({ id: 'u5', providerType: 'union', unionLayers: [{ providerType: 'local' }] }),
+    false,
+  );
+  assert.equal(
+    h.MA.core.hasCloudArchiveCoverSource(libLocal, { providerOverride: 'gdrive' }),
+    true,
+  );
+
+  const attachValidity = () => {
+    for (const el of h.document.querySelectorAll('input')) {
+      el.checkValidity = () => true;
+      el.reportValidity = () => true;
+    }
+  };
+  const coverJobPosts = () => h.requests.filter((r) => r.method === 'POST' && r.pathname === '/admin/api/cover-jobs');
+  const maintJobPosts = () => h.requests.filter((r) => r.method === 'POST' && r.pathname === '/admin/api/maintenance-jobs');
+
+  const ctrl = h.MA.admin.createLibraryActionController({
+    allLibs,
+    navigateOnTaskStart: false,
+  });
+
+  // 2. Admin cover modal for pure gdrive & local+gdrive union: #cover-all unchecked, limit=5 enabled, confirm required
+  for (const targetLib of [libGdrive, libUnion]) {
+    const before = coverJobPosts().length;
+    ctrl.openCoverModal(targetLib.id);
+    attachValidity();
+    const allCb = h.assertNodePresent('#cover-all');
+    const limitInput = h.assertNodePresent('#cover-limit');
+    assert.equal(allCb.checked, false, `${targetLib.id}: #cover-all must default unchecked`);
+    assert.equal(limitInput.value, '5', `${targetLib.id}: #cover-limit must default to 5`);
+    assert.equal(limitInput.disabled, false, `${targetLib.id}: #cover-limit must be enabled`);
+
+    // Cancel confirmation -> 0 POST /admin/api/cover-jobs
+    await h.click('#cover-start');
+    await h.flushMicrotasks();
+    h.assertNodePresent('#confirm-ok-btn', `${targetLib.id}: cloud traffic confirmation modal must open`);
+    await h.click('#confirm-cancel-btn');
+    await h.settle();
+    assert.equal(coverJobPosts().length, before, `${targetLib.id}: canceling confirm must not post cover-jobs`);
+
+    // Accept confirmation -> POST /admin/api/cover-jobs with all:false, limit:5
+    await h.click('#cover-start');
+    await h.flushMicrotasks();
+    h.assertNodePresent('#confirm-ok-btn');
+    await h.click('#confirm-ok-btn');
+    await h.settle();
+    const posts = coverJobPosts();
+    assert.equal(posts.length, before + 1, `${targetLib.id}: confirming must post cover-jobs`);
+    assert.equal(posts[posts.length - 1].body.libraryId, targetLib.id);
+    assert.equal(posts[posts.length - 1].body.all, false);
+    assert.equal(posts[posts.length - 1].body.limit, 5);
+  }
+
+  // 3. Admin cover modal for pure local: #cover-all checked, #cover-limit disabled, zero confirm modal
+  {
+    const before = coverJobPosts().length;
+    ctrl.openCoverModal(libLocal.id);
+    attachValidity();
+    assert.equal(h.assertNodePresent('#cover-all').checked, true, 'local: #cover-all must default checked');
+    assert.equal(h.assertNodePresent('#cover-limit').disabled, true, 'local: #cover-limit must be disabled');
+    await h.click('#cover-start');
+    await h.settle();
+    h.assertNodeAbsent('#confirm-ok-btn', 'local: must NOT open cloud traffic confirmation modal');
+    const posts = coverJobPosts();
+    assert.equal(posts.length, before + 1);
+    assert.equal(posts[posts.length - 1].body.all, true);
+    assert.equal(posts[posts.length - 1].body.limit, 0);
+  }
+
+  // 4. Series detail batch cover modal (20-detail-series.js): gdrive & local+gdrive require confirmation; local skips it
+  for (const targetLib of [libGdrive, libUnion]) {
+    const before = maintJobPosts().length;
+    h.MA.shelf.openBatchMaintModal({
+      operation: 'batch_book_covers',
+      targetType: 'series',
+      targetId: `ser-${targetLib.id}`,
+      targetName: `Series ${targetLib.name}`,
+      library: targetLib,
+      libByID: libMap,
+    });
+    await h.click('#bm-job-start');
+    await h.flushMicrotasks();
+    h.assertNodePresent('#confirm-ok-btn', `batch_book_covers ${targetLib.id}: must require cloud confirm`);
+    await h.click('#confirm-cancel-btn');
+    await h.settle();
+    assert.equal(maintJobPosts().length, before, `batch_book_covers ${targetLib.id}: cancel must block POST`);
+
+    await h.click('#bm-job-start');
+    await h.flushMicrotasks();
+    await h.click('#confirm-ok-btn');
+    await h.settle();
+    assert.equal(maintJobPosts().length, before + 1, `batch_book_covers ${targetLib.id}: confirm must POST`);
+  }
+
+  {
+    const before = maintJobPosts().length;
+    h.MA.shelf.openBatchMaintModal({
+      operation: 'batch_book_covers',
+      targetType: 'series',
+      targetId: 'ser-local',
+      targetName: 'Local Series',
+      library: libLocal,
+      libByID: libMap,
+    });
+    await h.click('#bm-job-start');
+    await h.settle();
+    h.assertNodeAbsent('#confirm-ok-btn', 'batch_book_covers local: must skip cloud confirmation');
+    assert.equal(maintJobPosts().length, before + 1);
+  }
+});
+
+// ============================================================================
+// S16-F01(P1): Multi-tenant library revocation clears protected DOM on visibility / bfcache
+// ============================================================================
+
+test('S16-F01(P1): library revocation on visibilitychange and bfcache pageshow clears protected shelf DOM and refetches', async (t) => {
+  // 1. Sub-account authorizedLibrariesCount 2 -> 1 on visibilitychange
+  let authStatusA = {
+    claimed: true,
+    authenticated: true,
+    userId: 'u-sub-a',
+    username: 'sub_a',
+    role: 'user',
+    isAdmin: false,
+    allowNsfw: false,
+    showNsfw: false,
+    allLibraries: false,
+    authorizedLibrariesCount: 2,
+    hasHiddenLibraries: false,
+  };
+  let seriesTitleA = 'Revoked Library Title';
+  let seriesCallsA = 0;
+
+  const hA = await bootSpaHarness({
+    url: '/libraries',
+    auth: authStatusA,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status') return { ...authStatusA };
+      if (req.pathname === '/api/v1/libraries') {
+        return authStatusA.authorizedLibrariesCount >= 2
+          ? [{ id: 'lib-1', name: 'Shelf 1', providerType: 'local', enabled: true }, { id: 'lib-2', name: 'Shelf 2', providerType: 'local', enabled: true }]
+          : [{ id: 'lib-1', name: 'Shelf 1', providerType: 'local', enabled: true }];
+      }
+      if (req.pathname === '/api/v1/series') {
+        seriesCallsA += 1;
+        return {
+          content: [{ id: `ser-${seriesCallsA}`, libraryId: 'lib-1', name: seriesTitleA, booksCount: 1, metadata: { title: seriesTitleA } }],
+          totalElements: 1,
+          totalPages: 1,
+          number: 0,
+          size: 36,
+        };
+      }
+      return undefined;
+    },
+  });
+  t.after(() => hA.dispose());
+
+  // Unit contract checks for hasAuthScopeChanged (minimal stubs must not false-trigger)
+  assert.equal(hA.MA.core.hasAuthScopeChanged({ userId: 'u1', isAdmin: false }, { userId: 'u1', isAdmin: false }), false);
+  assert.equal(
+    hA.MA.core.hasAuthScopeChanged({ authorizedLibrariesCount: 2 }, { authorizedLibrariesCount: 1 }),
+    true,
+  );
+  assert.equal(
+    hA.MA.core.hasAuthScopeChanged({ allLibraries: true }, { allLibraries: false }),
+    true,
+  );
+  assert.equal(
+    hA.MA.core.hasAuthScopeChanged({ hasHiddenLibraries: false }, { hasHiddenLibraries: true }),
+    true,
+  );
+  assert.equal(
+    hA.MA.core.hasAuthScopeChanged({ canMount: true }, { canMount: false }),
+    true,
+  );
+
+  assert.ok(hA.assertNodePresent('#page-content').textContent.includes('Revoked Library Title'));
+  const prevCoverVerA = hA.MA.state.coverVer;
+  const callsBeforeVis = seriesCallsA;
+
+  // Admin revokes one library -> count drops 2 -> 1
+  authStatusA = { ...authStatusA, authorizedLibrariesCount: 1 };
+  seriesTitleA = 'Authorized Remaining Title';
+  await hA.advanceTime(6000);
+  hA.document.hidden = false;
+  hA.document.visibilityState = 'visible';
+  hA.document.dispatchEvent(new DomEvent('visibilitychange', { bubbles: false }));
+  await hA.settle();
+
+  assert.ok(hA.MA.state.coverVer > prevCoverVerA, 'visibilitychange revocation must bump coverVer');
+  assert.ok(seriesCallsA > callsBeforeVis, 'visibilitychange revocation must re-fetch /api/v1/series');
+  const htmlAfterVis = hA.assertNodePresent('#page-content').textContent;
+  assert.equal(htmlAfterVis.includes('Revoked Library Title'), false, 'old revoked shelf DOM must be cleared');
+  assert.ok(htmlAfterVis.includes('Authorized Remaining Title'), 'new scoped shelf must be rendered');
+
+  // 2. Sub-account allLibraries true -> false on bfcache pageshow (persisted: true)
+  let authStatusB = {
+    claimed: true,
+    authenticated: true,
+    userId: 'u-sub-b',
+    username: 'sub_b',
+    role: 'user',
+    isAdmin: false,
+    allowNsfw: false,
+    showNsfw: false,
+    allLibraries: true,
+    authorizedLibrariesCount: 2,
+    hasHiddenLibraries: false,
+  };
+  let seriesTitleB = 'Unrestricted All-Lib Title';
+  let seriesCallsB = 0;
+
+  const hB = await bootSpaHarness({
+    url: '/libraries',
+    auth: authStatusB,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status') return { ...authStatusB };
+      if (req.pathname === '/api/v1/libraries') {
+        return [{ id: 'lib-1', name: 'Shelf 1', providerType: 'local', enabled: true }];
+      }
+      if (req.pathname === '/api/v1/series') {
+        seriesCallsB += 1;
+        return {
+          content: [{ id: `ser-b-${seriesCallsB}`, libraryId: 'lib-1', name: seriesTitleB, booksCount: 1, metadata: { title: seriesTitleB } }],
+          totalElements: 1,
+          totalPages: 1,
+          number: 0,
+          size: 36,
+        };
+      }
+      return undefined;
+    },
+  });
+  t.after(() => hB.dispose());
+
+  assert.ok(hB.assertNodePresent('#page-content').textContent.includes('Unrestricted All-Lib Title'));
+  const prevCoverVerB = hB.MA.state.coverVer;
+  const callsBeforeBfc = seriesCallsB;
+
+  authStatusB = { ...authStatusB, allLibraries: false };
+  seriesTitleB = 'Restricted Scoped Title';
+  hB.window.dispatchEvent(new DomEvent('pageshow', { bubbles: false, persisted: true }));
+  await hB.settle();
+
+  assert.ok(hB.MA.state.coverVer > prevCoverVerB, 'bfcache allLibraries revocation must bump coverVer');
+  assert.ok(seriesCallsB > callsBeforeBfc, 'bfcache allLibraries revocation must re-fetch /api/v1/series');
+  const htmlAfterBfc = hB.assertNodePresent('#page-content').textContent;
+  assert.equal(htmlAfterBfc.includes('Unrestricted All-Lib Title'), false, 'old all-lib shelf DOM must be cleared');
+  assert.ok(htmlAfterBfc.includes('Restricted Scoped Title'), 'new restricted shelf must be rendered');
 });

@@ -110,8 +110,10 @@ public final class ServerHttp {
         for (Map.Entry<String, List<String>> header : headers.entrySet()) {
             if (!"Set-Cookie".equalsIgnoreCase(header.getKey())) continue;
             List<String> values = header.getValue();
-            for (int i = values.size() - 1; i >= 0; i--) {
+            if (values == null) continue;
+            for (int i = 0; i < values.size(); i++) {
                 String value = values.get(i);
+                if (value == null) continue;
                 if (allowGuard || !value.trim().startsWith(GUARD + "=")) {
                     PlatformCookieStore.setCookie(requestUrl, value);
                 }

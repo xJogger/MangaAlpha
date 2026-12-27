@@ -785,6 +785,87 @@ class NativeReaderSettingsTest {
         )
     }
 
+    @Test
+    fun clearDownsampleFilterOverrideCleansSynthesizedMangaFilterAndPreservesCustomSubFilters() {
+        for (einkMode in listOf(false, true)) {
+            // Scenario 1: Series only overrides downsampleFilter (+ synthesized mangaFilter) ->
+            // clearing downsampleFilter must send null for BOTH fields and physically DELETE the series key.
+            val sid1 = if (einkMode) "ds-clean-eink" else "ds-clean-std"
+            val key1 = ReaderApi.seriesKey(sid1, einkMode)
+            val s1 = load(einkMode, seriesId = sid1)
+            val globalAntiMoire = s1.snapshot(perSeriesView = false).mangaFilter.antiMoire
+
+            val beforePatches1 = synchronized(this) { patches.size }
+            s1.update("downsampleFilter", DownsampleFilter.LANCZOS3.name, perSeries = true)
+            s1.updateSeriesMangaFilter(
+                s1.snapshot(perSeriesView = false).mangaFilter.copy(
+                    antiMoire = migrateLegacyDownsampleFilter(DownsampleFilter.LANCZOS3),
+                ),
+            )
+            // Standard mode sends 2 sequential patches; e-ink mode coalesces into 1 debounced patch.
+            val afterSetPatches1 = beforePatches1 + if (einkMode) 1 else 2
+            awaitPatches(afterSetPatches1)
+            assertTrue("eink=$einkMode: downsampleFilter override should exist", s1.hasOverride("downsampleFilter"))
+            assertTrue("eink=$einkMode: synthesized mangaFilter should exist", s1.snapshot().hasSeriesMangaFilter)
+
+            s1.clearSeriesOverride("downsampleFilter")
+            awaitPatches(afterSetPatches1 + 1)
+
+            val clearPatch = synchronized(this) { patches.last() }
+            val clearChanges = clearPatch.getJSONObject(key1).getJSONObject("changes")
+            assertTrue("eink=$einkMode: PATCH must nullify downsampleFilter", clearChanges.has("downsampleFilter") && clearChanges.isNull("downsampleFilter"))
+            assertTrue("eink=$einkMode: PATCH must nullify mangaFilter", clearChanges.has("mangaFilter") && clearChanges.isNull("mangaFilter"))
+            assertFalse("eink=$einkMode: hasAnySeriesOverride must be false", s1.hasAnySeriesOverride())
+            assertFalse("eink=$einkMode: hasSeriesMangaFilter must be false", s1.snapshot().hasSeriesMangaFilter)
+            assertEquals(globalAntiMoire, s1.snapshot().mangaFilter.antiMoire)
+            assertTrue(
+                "eink=$einkMode: emptied series key must be physically DELETEd on server",
+                synchronized(this) { deletedKeys.contains(key1) },
+            )
+            assertFalse("eink=$einkMode: server must not keep empty series shell", settings.has(key1))
+
+            val reloaded1 = load(einkMode, seriesId = sid1)
+            assertFalse("eink=$einkMode: reloaded series must have zero overrides", reloaded1.hasAnySeriesOverride())
+            assertFalse("eink=$einkMode: reloaded series must not retain mangaFilter", reloaded1.snapshot().hasSeriesMangaFilter)
+
+            // Scenario 2: Series customizes both a sibling mangaFilter sub-item (level) AND downsampleFilter ->
+            // clearing downsampleFilter resets antiMoire back to global default while preserving level!
+            val sid2 = if (einkMode) "ds-keep-sub-eink" else "ds-keep-sub-std"
+            val key2 = ReaderApi.seriesKey(sid2, einkMode)
+            val s2 = load(einkMode, seriesId = sid2)
+            val customLevel = ReaderLevelFilter(enabled = true, black = 12, white = 88, center = 46, minimum = 0, maximum = 100)
+            val beforePatches2 = synchronized(this) { patches.size }
+            s2.update("downsampleFilter", DownsampleFilter.LANCZOS3.name, perSeries = true)
+            s2.updateSeriesMangaFilter(
+                ReaderMangaFilter(
+                    antiMoire = migrateLegacyDownsampleFilter(DownsampleFilter.LANCZOS3),
+                    level = customLevel,
+                ),
+            )
+            val afterSetPatches2 = beforePatches2 + if (einkMode) 1 else 2
+            awaitPatches(afterSetPatches2)
+            assertEquals(customLevel, s2.snapshot().mangaFilter.level)
+            assertEquals(migrateLegacyDownsampleFilter(DownsampleFilter.LANCZOS3), s2.snapshot().mangaFilter.antiMoire)
+
+            s2.clearSeriesOverride("downsampleFilter")
+            awaitPatches(afterSetPatches2 + 1)
+
+            assertFalse("eink=$einkMode: downsampleFilter override must be cleared", s2.hasOverride("downsampleFilter"))
+            assertEquals("eink=$einkMode: antiMoire must revert to global default", globalAntiMoire, s2.snapshot().mangaFilter.antiMoire)
+            assertEquals("eink=$einkMode: custom level filter must be preserved", customLevel, s2.snapshot().mangaFilter.level)
+            assertTrue("eink=$einkMode: series mangaFilter must remain while custom level is active", s2.snapshot().hasSeriesMangaFilter)
+            assertFalse(
+                "eink=$einkMode: series key with remaining custom filter must NOT be deleted",
+                synchronized(this) { deletedKeys.contains(key2) },
+            )
+
+            val reloaded2 = load(einkMode, seriesId = sid2)
+            assertFalse(reloaded2.hasOverride("downsampleFilter"))
+            assertEquals(globalAntiMoire, reloaded2.snapshot().mangaFilter.antiMoire)
+            assertEquals(customLevel, reloaded2.snapshot().mangaFilter.level)
+        }
+    }
+
     private fun loadGoldenFixture(): JSONObject {
         var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         repeat(5) {

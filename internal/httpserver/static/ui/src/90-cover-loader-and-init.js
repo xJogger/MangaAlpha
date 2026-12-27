@@ -1498,6 +1498,42 @@
     return Boolean(auth && (auth.isAdmin === true || auth.role === 'admin'));
   }
 
+  /** @param {any} raw */
+  function normalizeAuthLibCount(raw) {
+    if (raw === undefined || raw === null) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? n : -1;
+  }
+
+  /**
+   * @param {Record<string, any> | null | undefined} prevAuth
+   * @param {Record<string, any> | null | undefined} nextAuth
+   */
+  function hasAuthScopeChanged(prevAuth, nextAuth) {
+    const prev = prevAuth || {};
+    const next = nextAuth || {};
+    if (
+      isAdminAuth(next) !== isAdminAuth(prev) ||
+      Boolean(next.allowNsfw) !== Boolean(prev.allowNsfw) ||
+      Boolean(next.showNsfw) !== Boolean(prev.showNsfw) ||
+      Boolean(next.allLibraries) !== Boolean(prev.allLibraries)
+    ) {
+      return true;
+    }
+    const prevCount = normalizeAuthLibCount(prev.authorizedLibrariesCount);
+    const nextCount = normalizeAuthLibCount(next.authorizedLibrariesCount);
+    if ((prevCount !== null || nextCount !== null) && nextCount !== prevCount) return true;
+    if ((prev.hasHiddenLibraries !== undefined || next.hasHiddenLibraries !== undefined) &&
+        Boolean(next.hasHiddenLibraries) !== Boolean(prev.hasHiddenLibraries)) {
+      return true;
+    }
+    if ((prev.canMount !== undefined || next.canMount !== undefined) &&
+        Boolean(next.canMount) !== Boolean(prev.canMount)) {
+      return true;
+    }
+    return false;
+  }
+
   function isReaderReturnCoveredPath(pathname) {
     const p = String(pathname || '/');
     return p === '/' || p === '' || p === '/libraries' || p.startsWith('/libraries/') ||
@@ -1643,9 +1679,7 @@
     const seq = routeSeq;
     const prevUid = currentUserId();
     const prevAuthObj = state?.auth || {};
-    const prevIsAdmin = isAdminAuth(prevAuthObj);
-    const prevAllowNsfw = Boolean(prevAuthObj.allowNsfw);
-    const prevShowNsfw = Boolean(prevAuthObj.showNsfw);
+    const prevSnapshot = { ...prevAuthObj };
     const prevCoverVer = state.coverVer || 0;
     const returnHint = prevUid ? consumeWebReaderReturnHint(prevUid) : null;
     state.authCheckedAt = 0;
@@ -1687,7 +1721,7 @@
       await route();
       return;
     }
-    const permChanged = isAdminAuth(st) !== prevIsAdmin || Boolean(st.allowNsfw) !== prevAllowNsfw || Boolean(st.showNsfw) !== prevShowNsfw;
+    const permChanged = hasAuthScopeChanged(prevSnapshot, st);
     const routeUncovered = typeof location !== 'undefined' && typeof location?.pathname === 'string' && !isReaderReturnCoveredPath(location.pathname);
     state.auth = st;
     state.authCheckedAt = Date.now();
@@ -1724,9 +1758,7 @@
     if (gap > 0 && lastVisibilityAuthCheckAt > 0 && (now - lastVisibilityAuthCheckAt) < gap) return;
     lastVisibilityAuthCheckAt = now;
     const seq = routeSeq;
-    const prevIsAdmin = isAdminAuth(prevAuthObj);
-    const prevAllowNsfw = Boolean(prevAuthObj.allowNsfw);
-    const prevShowNsfw = Boolean(prevAuthObj.showNsfw);
+    const prevSnapshot = { ...prevAuthObj };
     const prevCoverVer = state.coverVer || 0;
     const runCheck = (async () => {
       let st;
@@ -1746,7 +1778,7 @@
       }
       if (seq !== routeSeq) return;
       const unauthOrSwitched = !st?.claimed || !st?.authenticated || String(st.userId || '') !== prevUid;
-      const downgraded = isAdminAuth(st) !== prevIsAdmin || Boolean(st.allowNsfw) !== prevAllowNsfw || Boolean(st.showNsfw) !== prevShowNsfw;
+      const downgraded = hasAuthScopeChanged(prevSnapshot, st);
       if (unauthOrSwitched || downgraded) {
         state.authCheckedAt = unauthOrSwitched ? 0 : Date.now();
         state.auth = (!st?.claimed || !st?.authenticated) ? unauthAuthState(st?.claimed, true) : st;
@@ -1797,7 +1829,7 @@
   // <shard-exports>
   Object.assign(MA.core, {
     clearProtectedDom, unmaskApp, isAccessRevokedError, resolveAuthTimeoutMs,
-    withRequestTimeout, handleVisibilityAuthCheck, route,
+    withRequestTimeout, hasAuthScopeChanged, handleVisibilityAuthCheck, route,
   });
   Object.assign(MA.shelf, {
     mergePendingBookProgress, pendingSeriesCardOverlay, mergePendingSeriesDetailTarget,

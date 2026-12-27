@@ -315,6 +315,20 @@ internal class NativeReaderSettings(
                 seriesOverride(other)?.let { patch[other] = it }
             }
         }
+        if (field == FIELD_DOWNSAMPLE_FILTER) {
+            val rawSeriesFilter = explicitValue(series, FIELD_MANGA_FILTER)
+                ?: memory[account to seriesKey]?.get(FIELD_MANGA_FILTER)?.value?.takeUnless { it == JSONObject.NULL }
+            val existingSeriesFilter = rawSeriesFilter?.let(ReaderMangaFilter::fromJsonOrNull)
+            if (existingSeriesFilter != null) {
+                val globalFilter = snapshot(perSeriesView = false).mangaFilter
+                val resetFilter = existingSeriesFilter.copy(antiMoire = globalFilter.antiMoire).sanitize()
+                patch[FIELD_MANGA_FILTER] = if (resetFilter == globalFilter.sanitize()) {
+                    JSONObject.NULL
+                } else {
+                    resetFilter.toJson()
+                }
+            }
+        }
         write(patch, true, onError)
     }
 

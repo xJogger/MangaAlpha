@@ -1,6 +1,7 @@
 package io.github.xjogger.fakekomga115.shell
 
 import android.content.Context
+import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -113,5 +114,47 @@ class EndpointSessionAndCookieVaultTest {
         assertTrue(removed.contains("fk115_session"))
         assertTrue(removed.contains(ServerHttp.GUARD))
         assertNull(SharedPrefsCookieVault.getCookieHeader(origin.url + "/api/v1/series"))
+    }
+
+    @Test
+    fun acceptCookiesPreservesRfc6265NetworkOrderOnDuplicateSetCookieHeaders() {
+        val origin = ServerOrigin.parse("https://manga.example.com")
+        val remote = EndpointSession.remote(origin)
+        val loginUrl = remote.resolveUrl("/admin/api/auth/login")
+        val logoutUrl = remote.resolveUrl("/admin/api/auth/logout")
+        val apiUrl = remote.resolveUrl("/api/v1/series")
+
+        // Pre-seed stale session cookie, then receive gateway clear (Max-Age=0) followed by fresh login token.
+        PlatformCookieStore.setCookie(loginUrl, "fk115_session=stale-tok; Path=/; HttpOnly")
+        val loginHeaders = Headers.Builder()
+            .add("Set-Cookie", "fk115_session=; Path=/; Max-Age=0; HttpOnly")
+            .add("Set-Cookie", "fk115_session=fresh-login-tok; Path=/; HttpOnly")
+            .build()
+            .toMultimap()
+        ServerHttp.acceptCookies(remote, loginUrl, loginHeaders)
+
+        val afterLogin = ServerHttp.cookies(remote, apiUrl)
+        assertTrue("Later fresh login cookie must win in wire order, got: $afterLogin", afterLogin.contains("fk115_session=fresh-login-tok"))
+        assertFalse(afterLogin.contains("stale-tok"))
+
+        // Reverse sequence: old value followed by Max-Age=0 logout clear must remove session completely.
+        val logoutHeaders = Headers.Builder()
+            .add("Set-Cookie", "fk115_session=fresh-login-tok; Path=/; HttpOnly")
+            .add("Set-Cookie", "fk115_session=; Path=/; Max-Age=0; HttpOnly")
+            .build()
+            .toMultimap()
+        ServerHttp.acceptCookies(remote, logoutUrl, logoutHeaders)
+
+        val afterLogout = ServerHttp.cookies(remote, apiUrl)
+        assertFalse("Later Max-Age=0 cookie must clear session in wire order, got: $afterLogout", afterLogout.contains("fk115_session"))
+
+        // Null header value list or null entry from Java callers must be safely ignored.
+        ServerHttp.acceptCookies(remote, loginUrl, java.util.Collections.singletonMap("Set-Cookie", null))
+        ServerHttp.acceptCookies(
+            remote,
+            loginUrl,
+            mapOf("Set-Cookie" to java.util.Arrays.asList(null, "fk115_session=after-null; Path=/; HttpOnly")),
+        )
+        assertTrue(ServerHttp.cookies(remote, apiUrl).contains("fk115_session=after-null"))
     }
 }
