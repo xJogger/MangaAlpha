@@ -3,10 +3,13 @@ package diagnostics
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1277,5 +1280,36 @@ func TestNormalizeEventPreservesUpdaterRollbackAndSignedMirrorMeta(t *testing.T)
 	}
 	if len(events[3].Meta) != 0 {
 		t.Fatalf("invalid enum values must be stripped, got: %+v", events[3].Meta)
+	}
+}
+
+func TestClassifyWindowsConnRefused(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "windows english connectex actively refused",
+			err:  errors.New(`Get "http://127.0.0.1:1/SHA256SUMS": proxyconnect tcp: dial tcp 127.0.0.1:60816: connectex: No connection could be made because the target machine actively refused it.`),
+		},
+		{
+			name: "windows WSAECONNREFUSED errno wrapped in net.OpError (locale-independent)",
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: fmt.Errorf("connectex: 由于目标计算机积极拒绝，无法连接。: %w", syscall.Errno(10061)),
+			},
+		},
+		{
+			name: "posix ECONNREFUSED",
+			err:  syscall.ECONNREFUSED,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyError(tc.err); got != "CONN_REFUSED" {
+				t.Fatalf("ClassifyError(%v) = %q, want CONN_REFUSED", tc.err, got)
+			}
+		})
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/buildinfo"
@@ -1334,6 +1335,11 @@ func ClassifyError(err error) string {
 	if errors.As(err, &classified) {
 		return classified.DiagnosticCode()
 	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) && (errno == syscall.ECONNREFUSED || errno == 10061) {
+		// 10061 == Windows WSAECONNREFUSED (locale-independent across English/CJK Windows).
+		return "CONN_REFUSED"
+	}
 	msg := strings.ToLower(SanitizeText(err.Error()))
 	switch {
 	case strings.Contains(msg, "ssrf"), strings.Contains(msg, "non-public ip"), strings.Contains(msg, "disallowed ip"),
@@ -1349,7 +1355,7 @@ func ClassifyError(err error) string {
 		return "CANCELED"
 	case strings.Contains(msg, "deadline exceeded"), strings.Contains(msg, "timeout"):
 		return "TIMEOUT"
-	case strings.Contains(msg, "connection refused"):
+	case strings.Contains(msg, "connection refused"), strings.Contains(msg, "actively refused"):
 		return "CONN_REFUSED"
 	case strings.Contains(msg, "connection reset"), strings.Contains(msg, "broken pipe"),
 		strings.Contains(msg, "unexpected eof"), msg == "eof",

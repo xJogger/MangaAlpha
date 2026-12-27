@@ -174,6 +174,10 @@ func TestLowBandwidthPolicyAndPageVariants(t *testing.T) {
 }
 
 func TestLowBandwidthCacheReuseAndExpiry(t *testing.T) {
+	prevPutTimeout := lowBandwidthCachePutTimeout
+	lowBandwidthCachePutTimeout = 5 * time.Second
+	t.Cleanup(func() { lowBandwidthCachePutTimeout = prevPutTimeout })
+
 	srv, store, _ := newV27TestServer(t, "")
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "/page", nil)
 	if err != nil {

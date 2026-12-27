@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -436,7 +435,7 @@ func (e *simEnv) actMutateSourceTree(act simAction) error {
 	isLocal := libID == simLibLocal || libID == simLibLocal2
 	rootName := libID
 	if isLocal {
-		rootName = path.Base(e.localRootFor(libID))
+		rootName = filepath.Base(e.localRootFor(libID))
 	}
 
 	// Occasionally move a book across directories in local plaintext source.
@@ -1024,7 +1023,7 @@ func (e *simEnv) actCommitScopedRefresh(act simAction) (bool, error) {
 	// Local plaintext library: execute real CommitScopedRefresh on one directory.
 	spec := simSeriesPool[act.SerIdx%len(simSeriesPool)]
 	up := e.ref.upstream[libID]
-	rootName := path.Base(e.localRootFor(libID))
+	rootName := filepath.Base(e.localRootFor(libID))
 	var files []database.ScopedRefreshFile
 	if us, ok := up[spec.key]; ok {
 		for _, ub := range us.books {
@@ -1512,7 +1511,7 @@ func (e *simEnv) actDeleteAndRestorePhysicalUD03(subAccountOnly bool) error {
 	}
 
 	// Build remaining files for ser (excluding bk) and delete bk via CommitScopedRefresh.
-	rootName := path.Base(e.localRoot)
+	rootName := filepath.Base(e.localRoot)
 	var remaining []database.ScopedRefreshFile
 	for _, ob := range ser.books {
 		if ob.fileID == bk.fileID {

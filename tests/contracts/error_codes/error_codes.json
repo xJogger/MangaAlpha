@@ -1306,6 +1306,26 @@
       }
     },
     {
+      "code": "INVALID_PPROF_DEBUG",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Invalid or unsupported debug query parameter for administrator on-demand pprof export.",
+      "messages": {
+        "zh-CN": "pprof 导出参数 debug 无效（仅支持 0 或 1，且 debug=1 仅支持 goroutine）。",
+        "en": "Invalid pprof debug parameter (only 0 or 1 is allowed, and debug=1 is only supported for goroutine profiles)."
+      }
+    },
+    {
+      "code": "INVALID_PPROF_PROFILE",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "Unsupported profile type requested from administrator on-demand pprof export.",
+      "messages": {
+        "zh-CN": "不支持的 pprof 快照类型，仅支持 heap 或 goroutine。",
+        "en": "Unsupported pprof profile type. Only heap or goroutine is supported."
+      }
+    },
+    {
       "code": "INVALID_PROGRESS",
       "layer": "httpserver",
       "httpOrScope": "400",
@@ -2053,6 +2073,36 @@
       "messages": {
         "zh-CN": "当前运行模式不支持在线热切换端口。",
         "en": "Live port switching is unavailable in this runtime mode."
+      }
+    },
+    {
+      "code": "PPROF_CAPTURE_FAILED",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Failed to capture or sanitize an administrator on-demand pprof snapshot.",
+      "messages": {
+        "zh-CN": "抓取或脱敏性能快照失败，请稍后重试。",
+        "en": "Failed to capture or sanitize the performance snapshot. Please try again later."
+      }
+    },
+    {
+      "code": "PPROF_CAPTURE_IN_PROGRESS",
+      "layer": "httpserver",
+      "httpOrScope": "429",
+      "description": "Another administrator on-demand pprof snapshot capture is already running.",
+      "messages": {
+        "zh-CN": "已有性能快照正在抓取中，请稍后再试。",
+        "en": "Another performance snapshot capture is already in progress. Please try again shortly."
+      }
+    },
+    {
+      "code": "PPROF_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "500",
+      "description": "Requested runtime pprof profile is unavailable in the current runtime.",
+      "messages": {
+        "zh-CN": "当前运行环境无法获取该性能快照。",
+        "en": "The requested runtime profile is unavailable in this environment."
       }
     },
     {
