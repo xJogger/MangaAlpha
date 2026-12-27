@@ -203,13 +203,16 @@ VALUES(?,'ser-nsfw','lib1',?,'c1',?,1,'',?,?,?,'scan')`)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = stmt.Close() }()
 	for i := 1; i <= totalBooks; i++ {
 		id := fmt.Sprintf("b-%04d", i)
 		if _, err := stmt.ExecContext(ctx, id, id, fmt.Sprintf("Ch%04d.cbz", i), float64(i), now, now); err != nil {
 			t.Fatal(err)
 		}
 	}
-	_ = stmt.Close()
+	if err := stmt.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}

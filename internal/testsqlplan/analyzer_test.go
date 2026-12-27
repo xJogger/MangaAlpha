@@ -937,7 +937,12 @@ CREATE VIRTUAL TABLE items_fts USING fts5(item_id UNINDEXED, body);
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = rows.Close()
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 
 	foundFTS := false
 	for _, v := range tr.Violations() {
