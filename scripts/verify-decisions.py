@@ -4,7 +4,10 @@
 
 Pure Python standard-library verifier with zero external dependencies.
 Checks:
-  1. docs/DECISIONS.md exists and is <= 5,400 UTF-8 bytes.
+  1. docs/DECISIONS.md exists and obeys split UTF-8 byte budgets:
+     - Upper UD-* section <= 4,000 UTF-8 bytes (inlined into AI context; kept lean)
+     - Each lower AT-* entry <= 1,200 UTF-8 bytes (machine-verified constant table)
+     - Full file <= 24,000 UTF-8 bytes
   2. Legacy docs/AI_ARCHITECTURAL_TRADEOFFS.md is removed and docs/INVARIANTS.md links to DECISIONS.md.
   3. Upper column declares UD-01..UD-08 (>= 8) and lower column declares AT-01..AT-10 (>= 10).
   4. Every AT-* entry binds >= 1 `rel/path: ConstName = Value` constant or declares `(无代码常量)`.
@@ -24,7 +27,9 @@ import sys
 from typing import Any
 
 
-MAX_DECISIONS_BYTES = 5400
+MAX_UD_SECTION_BYTES = 4000
+MAX_AT_ENTRY_BYTES = 1200
+MAX_DECISIONS_BYTES = 24000
 MIN_UD_COUNT = 8
 MIN_AT_COUNT = 10
 MAX_SHIFT_BITS = 62
@@ -543,6 +548,9 @@ def verify_repo(repo_root: Path, decisions_rel: str = "docs/DECISIONS.md") -> di
             "bindings": 0,
             "size_bytes": 0,
             "max_bytes": MAX_DECISIONS_BYTES,
+            "ud_section_bytes": 0,
+            "max_ud_section_bytes": MAX_UD_SECTION_BYTES,
+            "max_at_entry_bytes": MAX_AT_ENTRY_BYTES,
             "errors": [f"missing decisions ledger: {decisions_rel}"],
         }
 
@@ -563,6 +571,9 @@ def verify_repo(repo_root: Path, decisions_rel: str = "docs/DECISIONS.md") -> di
             "bindings": 0,
             "size_bytes": size_bytes,
             "max_bytes": MAX_DECISIONS_BYTES,
+            "ud_section_bytes": 0,
+            "max_ud_section_bytes": MAX_UD_SECTION_BYTES,
+            "max_at_entry_bytes": MAX_AT_ENTRY_BYTES,
             "errors": [f"{decisions_rel} is not valid UTF-8: {exc}"],
         }
 
@@ -598,12 +609,23 @@ def verify_repo(repo_root: Path, decisions_rel: str = "docs/DECISIONS.md") -> di
 
     ud_ids: list[str] = []
     at_entries: list[tuple[str, int, str]] = []
+    ud_section_bytes = 0
 
     if upper_start is not None and lower_start is not None and upper_start < lower_start:
+        ud_end = lower_start
         for idx in range(upper_start + 1, lower_start):
-            line = lines[idx]
-            if RE_ANY_H2.match(line):
+            if RE_ANY_H2.match(lines[idx]):
+                ud_end = idx
                 break
+        ud_section_text = "\n".join(lines[upper_start:ud_end]).strip()
+        ud_section_bytes = len(ud_section_text.encode("utf-8"))
+        if ud_section_bytes > MAX_UD_SECTION_BYTES:
+            errors.append(
+                f"{decisions_rel} upper UD-* section size {ud_section_bytes} bytes "
+                f"exceeds limit {MAX_UD_SECTION_BYTES} bytes"
+            )
+        for idx in range(upper_start + 1, ud_end):
+            line = lines[idx]
             m_ud = RE_UD_ENTRY.match(line)
             if m_ud:
                 ud_ids.append(m_ud.group(1))
@@ -658,6 +680,12 @@ def verify_repo(repo_root: Path, decisions_rel: str = "docs/DECISIONS.md") -> di
         if at_id in seen_at:
             errors.append(f"duplicate AI tradeoff entry: {at_id}")
         seen_at.add(at_id)
+        entry_bytes = len(block.strip().encode("utf-8"))
+        if entry_bytes > MAX_AT_ENTRY_BYTES:
+            errors.append(
+                f"{decisions_rel}:{line_no}: {at_id} size {entry_bytes} bytes "
+                f"exceeds per-entry limit {MAX_AT_ENTRY_BYTES} bytes"
+            )
         entry_bindings: list[ConstantBinding] = []
         for m in RE_BINDING.finditer(block):
             entry_bindings.append(
@@ -743,6 +771,9 @@ def verify_repo(repo_root: Path, decisions_rel: str = "docs/DECISIONS.md") -> di
         "bindings": len(bindings),
         "size_bytes": size_bytes,
         "max_bytes": MAX_DECISIONS_BYTES,
+        "ud_section_bytes": ud_section_bytes,
+        "max_ud_section_bytes": MAX_UD_SECTION_BYTES,
+        "max_at_entry_bytes": MAX_AT_ENTRY_BYTES,
         "errors": errors,
     }
 
@@ -774,15 +805,16 @@ def main(argv: list[str] | None = None) -> int:
     elif result["ok"]:
         print(
             f"OK: ud={result['ud']} at={result['at']} "
-            f"bindings={result['bindings']} size={result['size_bytes']}/{result['max_bytes']}B"
+            f"bindings={result['bindings']} ud_bytes={result['ud_section_bytes']}/{result['max_ud_section_bytes']}B "
+            f"size={result['size_bytes']}/{result['max_bytes']}B"
         )
     else:
         for err in result["errors"]:
             print(f"ERROR: {err}", file=sys.stderr)
         print(
             f"FAILED: ud={result['ud']} at={result['at']} "
-            f"bindings={result['bindings']} size={result['size_bytes']}/{result['max_bytes']}B "
-            f"errors={len(result['errors'])}",
+            f"bindings={result['bindings']} ud_bytes={result['ud_section_bytes']}/{result['max_ud_section_bytes']}B "
+            f"size={result['size_bytes']}/{result['max_bytes']}B errors={len(result['errors'])}",
             file=sys.stderr,
         )
     return 0 if result["ok"] else 1

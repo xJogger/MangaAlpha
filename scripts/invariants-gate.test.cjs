@@ -4453,8 +4453,8 @@ test('invariant: docs/DECISIONS.md dual-column structure, byte budget, link & Go
 
   const rawBuf = fs.readFileSync(decisionsPath);
   assert.ok(
-    rawBuf.length > 0 && rawBuf.length <= 5400,
-    `docs/DECISIONS.md is ${rawBuf.length} UTF-8 bytes, limit is 5400`
+    rawBuf.length > 0 && rawBuf.length <= 24000,
+    `docs/DECISIONS.md is ${rawBuf.length} UTF-8 bytes, limit is 24000`
   );
   const raw = rawBuf.toString('utf8').replace(/\r\n/g, '\n');
 
@@ -4489,7 +4489,11 @@ test('invariant: docs/DECISIONS.md dual-column structure, byte budget, link & Go
   assert.ok(verifierJson.ud >= 8, `expected >= 8 UD entries, got ${verifierJson.ud}`);
   assert.ok(verifierJson.at >= 10, `expected >= 10 AT entries, got ${verifierJson.at}`);
   assert.ok(verifierJson.bindings >= 33, `expected >= 33 constant bindings, got ${verifierJson.bindings}`);
-  assert.ok(verifierJson.size_bytes <= 5400, `expected size_bytes <= 5400, got ${verifierJson.size_bytes}`);
+  assert.ok(
+    verifierJson.ud_section_bytes <= 4000,
+    `expected ud_section_bytes <= 4000, got ${verifierJson.ud_section_bytes}`
+  );
+  assert.ok(verifierJson.size_bytes <= 24000, `expected size_bytes <= 24000, got ${verifierJson.size_bytes}`);
 
   const constantParityChecks = [
     {

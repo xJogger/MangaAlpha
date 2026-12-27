@@ -80,6 +80,7 @@ def _make_valid_synthetic_repo(root: Path) -> Path:
 
 class VerifyDecisionsTests(unittest.TestCase):
     def test_real_repository_passes_cli_and_json(self) -> None:
+        mod = _load_verifier_module()
         proc = subprocess.run(
             [sys.executable, str(VERIFIER_SCRIPT), "--repo", str(REPO_ROOT)],
             stdout=subprocess.PIPE,
@@ -103,7 +104,8 @@ class VerifyDecisionsTests(unittest.TestCase):
         self.assertEqual(data["ud"], 8)
         self.assertGreaterEqual(data["at"], 11)
         self.assertGreaterEqual(data["bindings"], 33)
-        self.assertLessEqual(data["size_bytes"], 5400)
+        self.assertLessEqual(data["ud_section_bytes"], mod.MAX_UD_SECTION_BYTES)
+        self.assertLessEqual(data["size_bytes"], mod.MAX_DECISIONS_BYTES)
         self.assertEqual(data["errors"], [])
 
     def test_synthetic_valid_repo_and_equivalent_expressions_pass(self) -> None:
@@ -130,13 +132,16 @@ class VerifyDecisionsTests(unittest.TestCase):
             repo = _make_valid_synthetic_repo(Path(td))
             dec_path = repo / "docs" / "DECISIONS.md"
             dec_path.write_text(
-                dec_path.read_text(encoding="utf-8") + "\n" + ("中" * 2000) + "\n",
+                dec_path.read_text(encoding="utf-8") + "\n" + ("中" * 8500) + "\n",
                 encoding="utf-8",
             )
             res = mod.verify_repo(repo)
             self.assertFalse(res["ok"])
-            self.assertGreater(res["size_bytes"], 5400)
-            self.assertTrue(any("exceeds limit 5400" in e for e in res["errors"]), res["errors"])
+            self.assertGreater(res["size_bytes"], mod.MAX_DECISIONS_BYTES)
+            self.assertTrue(
+                any(f"exceeds limit {mod.MAX_DECISIONS_BYTES}" in e for e in res["errors"]),
+                res["errors"],
+            )
 
     def test_rejects_missing_ud_missing_at_and_unbound_at(self) -> None:
         mod = _load_verifier_module()

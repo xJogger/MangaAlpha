@@ -10,6 +10,8 @@
 2. **新增隐藏假设与高危注释双向挂牌**：若改动引入新的隐藏假设（缓存键格式、触发器列集合、只读路径懒写回、连接池并发预算、联合库属性传播、全局锁序、跨层事件或桥接钩子），**必须在同一提交**原地演进对应 `docs/invariants/*.md` B 树活页分册（总纲 `<= 24 KB`、单册 `<= 40 KB` 超限按 `05a`/`05b` 裂变、单节 `<= 8.5 KB`、标题严禁版本号与临时波次/评审代号），并在生产源码对应高危避坑注释块挂载 `// INVARIANT(§X.Y)`（多节逗号分隔，受 `TestInvariantSourceCommentAnchorsGate` 双向强校验），同时补齐可执行门禁单测（Go 门禁见 `internal/httpserver/invariants_gate_test.go`，前端门禁见 `scripts/invariants-gate.test.cjs`）。
 3. **跨层回归验证**：涉及阅读器、详情页、电纸书、手势或 Kobo 的改动，除单元测试外须在本地或 `Extended Verification` 工作流验证 `web/reader/*.e2e.py` 全套 5 项 Playwright 端到端用例；涉及 `android/`、`mobile/` 或 `android/app/src/main/jni/` 的改动，除 JVM/Robolectric 单测外须在真实 Android 运行时/模拟器通过 `bash scripts/verify-android-emu-smoke.sh` 验证装包与渲染。
 4. **非叙事源码注释纪律**：源码注释只写函数契约、锁前提、不变量边界与 `// INVARIANT(§X.Y)`（历史兼容桩使用 `// BESTBEFORE(vX.Y.Z): <清理条件>`），**严禁**写“之前这里…/现在改成了…/v4.x 修复了…”等叙事历史。
+5. **`DECISIONS.md` 动静分离**：仅上栏 `UD-*` 用户主权天条（`<= 4 KB`）内联注入 AI 上下文；下栏 `AT-*` 工程阈值常量作为纯后台机器对账表（单条 `<= 1,200 B`、整文件 `<= 24 KB`）由 `scripts/verify-decisions.py` 强锁零漂移，不占日常编码上下文。
+6. **单文件行数上限与语义拆分止血**：新建生产源文件（Go / JS / TS / TSX / Kotlin / Java / C++ / CSS）硬上限 **`<= 1,500` 行**，新建测试文件硬上限 **`<= 2,000` 行**；新增或拆分功能一律按**单一业务语义 / 页面 / 组件职责**建独立模块与独立测试（严禁按序号拼盘大杂烩，严禁往已超标老胖生产或测试文件末尾继续追贴）；存量超标文件由 `scripts/verify-file-size-ratchet.py` + `scripts/file_size_ratchet.json` 单向棘轮只减不增，降回阈值内经 `--tighten` 自动物理删键。
 
 ## 核心架构铁律
 
