@@ -18,11 +18,13 @@ from android_harness.real_bubble_runner import (
     REQUIRED_MABM_ASSET,
     check_corpus_presence,
     compute_arch4_expected_layout,
+    compute_arch5_expected_layout,
     load_corpus_and_plan_cbz,
     map_normalized_to_screen,
     select_execution_matrix,
     validate_apk_precheck,
     validate_emulator_ram,
+    validate_mabm_v4_384,
 )
 from android_harness.server_fixture import resolve_git_short_commit
 
@@ -49,6 +51,46 @@ def _make_synthetic_mabm_v4(
     struct.pack_into("<4H", header, 44, in_ch, d_attn, num_heads, quant_mode)
     struct.pack_into("<I", header, 52, exp_scales)
     return bytes(header) + payload
+
+
+def _make_synthetic_mabm_v5(
+    *,
+    input_size: int = 384,
+    c0: int = 20,
+    c1: int = 36,
+    c2: int = 80,
+    c3: int = 176,
+    cb: int = 400,
+    n_bot: int = 4,
+    cr: int = 24,
+    out_ch: int = 3,
+    in_ch: int = 5,
+    d_attn: int = 96,
+    num_heads: int = 4,
+    quant_mode: int = 2,
+    corrupt_crc: bool = False,
+    reserved_nonzero: bool = False,
+    weight_delta: int = 0,
+    inject_int8_min: bool = False,
+) -> bytes:
+    w, b, exp_scales, _ = compute_arch5_expected_layout(
+        c0, c1, c2, c3, cb, n_bot, cr, out_ch, in_ch, d_attn, quant_mode
+    )
+    payload = bytearray(exp_scales * 2 + w + b * 4)
+    if inject_int8_min:
+        payload[exp_scales * 2] = 0x80
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    if corrupt_crc:
+        crc ^= 0x1
+    header = bytearray(64)
+    header[0:4] = b"MABM"
+    struct.pack_into("<6I", header, 4, 2, 5, input_size, w + weight_delta, b, crc)
+    struct.pack_into("<8H", header, 28, c0, c1, c2, c3, cb, n_bot, cr, out_ch)
+    struct.pack_into("<4H", header, 44, in_ch, d_attn, num_heads, quant_mode)
+    struct.pack_into("<I", header, 52, exp_scales)
+    if reserved_nonzero:
+        header[63] = 1
+    return bytes(header) + bytes(payload)
 
 
 def _make_synthetic_png_bytes(width: int, height: int, seed: int = 1) -> bytes:
@@ -124,6 +166,49 @@ class RealBubbleHarnessTests(unittest.TestCase):
                         zf.writestr(REQUIRED_MABM_ASSET, bad_blob)
                     with self.assertRaises(RuntimeError):
                         validate_apk_precheck(bad_apk)
+
+    def test_mabm_validator_supports_arch5_quant_modes_and_rejects_bad_payloads(self) -> None:
+        # Exact StripDW delta vs arch=4 on matching %4 channels: +30*(c1+c2) weights, +2*(c1+c2) biases/scales.
+        w4, b4, s4, _ = compute_arch4_expected_layout(20, 36, 80, 176, 400, 4, 24, 3, 5, 96, 1)
+        w5, b5, s5, _ = compute_arch5_expected_layout(20, 36, 80, 176, 400, 4, 24, 3, 5, 96, 2)
+        self.assertEqual(w5, w4 + 30 * (36 + 80))
+        self.assertEqual(b5, b4 + 2 * (36 + 80))
+        self.assertEqual(s5, b5)
+
+        for label, blob, exp_q in (
+            ("arch5_unified_q2", _make_synthetic_mabm_v5(quant_mode=2), 2),
+            ("arch5_even22_q2", _make_synthetic_mabm_v5(c0=22, c1=40, c2=92, c3=208, cb=480, quant_mode=2), 2),
+            ("arch5_unified_q1", _make_synthetic_mabm_v5(quant_mode=1), 1),
+        ):
+            with self.subTest(case=label):
+                parsed = validate_mabm_v4_384(blob, label)
+                self.assertEqual(parsed["arch"], 5)
+                self.assertEqual(parsed["inputSize"], 384)
+                self.assertEqual(parsed["quantMode"], exp_q)
+
+        with tempfile.TemporaryDirectory(prefix="ma-rb-apk-v5-test-") as td:
+            apk_v5 = Path(td) / "app-standard-v5.apk"
+            with ZipFile(apk_v5, "w", compression=ZIP_STORED) as zf:
+                zf.writestr("lib/x86_64/libmangaresample.so", b"\x7fELFx86_64")
+                zf.writestr("lib/x86_64/libgojni.so", b"\x7fELFx86_64go")
+                zf.writestr(REQUIRED_MABM_ASSET, _make_synthetic_mabm_v5(c0=22, quant_mode=2))
+            info_v5 = validate_apk_precheck(apk_v5)
+            self.assertEqual(info_v5["mabm"]["arch"], 5)
+            self.assertEqual(info_v5["mabm"]["quantMode"], 2)
+
+        for label, bad_blob in (
+            ("arch5_wrong_size_320", _make_synthetic_mabm_v5(input_size=320)),
+            ("arch5_invalid_q0", _make_synthetic_mabm_v5(quant_mode=0)),
+            ("arch5_invalid_q3", _make_synthetic_mabm_v5(quant_mode=3)),
+            ("arch5_odd_c0", _make_synthetic_mabm_v5(c0=21)),
+            ("arch5_reserved_nonzero", _make_synthetic_mabm_v5(reserved_nonzero=True)),
+            ("arch5_bad_weight_count", _make_synthetic_mabm_v5(weight_delta=-1)),
+            ("arch5_bad_crc", _make_synthetic_mabm_v5(corrupt_crc=True)),
+            ("arch5_w8a8_int8_min", _make_synthetic_mabm_v5(quant_mode=2, inject_int8_min=True)),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(RuntimeError):
+                    validate_mabm_v4_384(bad_blob, label)
 
     def test_emulator_ram_precheck_threshold(self) -> None:
         ok_4352 = validate_emulator_ram("MemTotal:        4456448 kB\nMemFree:         2000000 kB\n")

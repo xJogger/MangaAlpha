@@ -401,6 +401,11 @@ type goldenV2Fixture struct {
 		FusedProb     float64   `json:"fused_prob"`
 		InteractStats []float32 `json:"interact_stats"`
 	} `json:"cross_encoder"`
+	BiEncoder []struct {
+		Title    string `json:"title"`
+		Sig64Hex string `json:"sig64_hex"`
+		Vec64    []int8 `json:"vec64"`
+	} `json:"bi_encoder"`
 }
 
 func verifyMASMV2GoldenParity(t *testing.T, masmPath, goldenPath string) {
@@ -411,10 +416,10 @@ func verifyMASMV2GoldenParity(t *testing.T, masmPath, goldenPath string) {
 	}
 	eng, err := LoadMicroEngine(masmBytes)
 	if err != nil {
-		t.Fatalf("LoadMicroEngine v2: %v", err)
+		t.Fatalf("LoadMicroEngine: %v", err)
 	}
-	if eng.Version() != masmVersionV2 || !eng.HasCrossEncoder() {
-		t.Fatalf("expected version=2 with CE, got ver=%d hasCE=%v", eng.Version(), eng.HasCrossEncoder())
+	if eng.Version() < masmVersionV2 || !eng.HasCrossEncoder() {
+		t.Fatalf("expected version>=2 with CE, got ver=%d hasCE=%v", eng.Version(), eng.HasCrossEncoder())
 	}
 
 	gBytes, err := os.ReadFile(goldenPath)
@@ -482,7 +487,29 @@ func verifyMASMV2GoldenParity(t *testing.T, masmPath, goldenPath string) {
 			}
 		}
 	}
-	t.Logf("MASM v2 Golden Parity PASS: maxHeadADiff=%.2e maxCEDiff=%.2e", maxHeadADiff, maxCEDiff)
+	for i, tc := range fix.BiEncoder {
+		sig, vec, ok := eng.EncodeBiEncoderTitle(tc.Title)
+		if !ok {
+			t.Fatalf("bi_encoder[%d] EncodeBiEncoderTitle(%q) returned ok=false", i, tc.Title)
+		}
+		gotHex := fmt.Sprintf("%016x", sig)
+		if gotHex != tc.Sig64Hex {
+			t.Fatalf("bi_encoder[%d] (%q) sig64=%s want=%s", i, tc.Title, gotHex, tc.Sig64Hex)
+		}
+		if len(tc.Vec64) != masmV3BiEncDim {
+			t.Fatalf("bi_encoder[%d] vec64 len=%d want=%d", i, len(tc.Vec64), masmV3BiEncDim)
+		}
+		for d := range masmV3BiEncDim {
+			diff := int(vec[d]) - int(tc.Vec64[d])
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > 1 {
+				t.Fatalf("bi_encoder[%d] (%q) vec64[%d]=%d want=%d (diff=%d)", i, tc.Title, d, vec[d], tc.Vec64[d], diff)
+			}
+		}
+	}
+	t.Logf("MASM v%d Golden Parity PASS: maxHeadADiff=%.2e maxCEDiff=%.2e biEnc=%d", eng.Version(), maxHeadADiff, maxCEDiff, len(fix.BiEncoder))
 }
 
 func TestV2SmokeOrEmbeddedGoldenParity(t *testing.T) {
@@ -494,15 +521,15 @@ func TestV2SmokeOrEmbeddedGoldenParity(t *testing.T) {
 		verifyMASMV2GoldenParity(t, filepath.Join(smokeDir, "smoke_v2.masm"), filepath.Join(smokeDir, "smoke_golden_v2.json"))
 		return
 	}
-	masmPath := filepath.Join("assets", "scrape_micro_v2.masm")
-	goldenPath := filepath.Join("testdata", "micro_v2_golden.json")
+	masmPath := filepath.Join("assets", "scrape_micro_v3.masm")
+	goldenPath := filepath.Join("testdata", "micro_v3_golden.json")
 	if _, err := os.Stat(masmPath); err == nil {
 		if _, err2 := os.Stat(goldenPath); err2 == nil {
 			verifyMASMV2GoldenParity(t, masmPath, goldenPath)
 			return
 		}
 	}
-	t.Fatalf("missing embedded MASM v2 golden artifacts: %s / %s", masmPath, goldenPath)
+	t.Fatalf("missing embedded MASM v3 golden artifacts: %s / %s", masmPath, goldenPath)
 }
 
 func TestV2PrimaryTitleImmunityAndR2AntiMisbindGuards(t *testing.T) {
@@ -856,41 +883,36 @@ func TestV2ReviewSafetyGuards2ABrakeNoiseAuthorAndBinaryValidation(t *testing.T)
 		t.Fatalf("expected LoadCrossLingualDict to reject trailing bytes")
 	}
 
-	// 6. loadMicroEngineV2 clamps any -128 (0x80) INT8 weight byte to -127 so SSSE3/AVX2
-	//    PABSB/VPMADDUBSW arithmetic stays strictly within [-127, 127].
-	masmRaw, err := os.ReadFile(filepath.Join("assets", "scrape_micro_v2.masm"))
+	// 6. loadMicroEngineV3 strictly rejects any -128 (0x80) INT8 weight byte so SSSE3/AVX2
+	//    PABSB/VPMADDUBSW arithmetic stays strictly within symmetric [-127, 127].
+	masmRaw, err := os.ReadFile(filepath.Join("assets", "scrape_micro_v3.masm"))
 	if err != nil {
-		t.Fatalf("read embedded scrape_micro_v2.masm: %v", err)
+		t.Fatalf("read embedded scrape_micro_v3.masm: %v", err)
 	}
 	mutated := append([]byte(nil), masmRaw...)
+	hdrSize := masmV2HeaderSize
+	if binary.LittleEndian.Uint32(mutated[4:8]) >= masmVersionV3 {
+		hdrSize = masmV3HeaderSize
+	}
 	numBlocks := int(binary.LittleEndian.Uint32(mutated[12:16]))
 	vocabSize := int(binary.LittleEndian.Uint32(mutated[32:36]))
-	eCharQOff := masmV2HeaderSize + numBlocks*4 + vocabSize*4
+	eCharQOff := hdrSize + numBlocks*4 + vocabSize*4
 	mutated[eCharQOff] = 0x80 // int8(-128)
 	newCRC := crc32.ChecksumIEEE(mutated[:len(mutated)-4])
 	binary.LittleEndian.PutUint32(mutated[len(mutated)-4:], newCRC)
-	clampedEng, err := LoadMicroEngine(mutated)
-	if err != nil {
-		t.Fatalf("LoadMicroEngine(clamped -128): %v", err)
-	}
-	if clampedEng.v2ECharQ[0] != -127 {
-		t.Fatalf("expected -128 weight byte clamped to -127, got %d", clampedEng.v2ECharQ[0])
-	}
-	for i, w := range clampedEng.v2ECharQ {
-		if w == -128 {
-			t.Fatalf("found unclamped -128 in v2ECharQ[%d]", i)
-		}
+	if _, err := LoadMicroEngine(mutated); err == nil {
+		t.Fatalf("expected LoadMicroEngine(v3 with -128 weight) to fail strict symmetric [-127,127] check")
 	}
 }
 
 func TestEmbeddedMASMV2SymmetricInt8NoMinus128AndPhoneticNoBigramSeparator(t *testing.T) {
 	t.Parallel()
 
-	// Part 1: Walk raw embedded scrape_micro_v2.masm bytes directly (before loadMicroEngineV2's
-	// defensive clamp) and verify every single INT8 quantized weight tensor contains zero -128 (0x80).
+	// Part 1: Walk raw embedded scrape_micro_v3.masm bytes directly and verify every single
+	// INT8 quantized weight tensor (v2 core + v3 GateScan & BiEncoder tail) contains zero -128 (0x80).
 	data := embeddedScrapeMicroModel
 	if len(data) < masmV2HeaderSize+4 {
-		t.Fatalf("embedded MASM v2 payload too short: %d bytes", len(data))
+		t.Fatalf("embedded MASM payload too short: %d bytes", len(data))
 	}
 	if string(data[:4]) != masmMagic {
 		t.Fatalf("embedded MASM magic = %q, want %q", string(data[:4]), masmMagic)
@@ -898,8 +920,9 @@ func TestEmbeddedMASMV2SymmetricInt8NoMinus128AndPhoneticNoBigramSeparator(t *te
 	readU32 := func(off int) uint32 {
 		return binary.LittleEndian.Uint32(data[off : off+4])
 	}
-	if ver := readU32(4); ver != masmVersionV2 {
-		t.Fatalf("embedded MASM version = %d, want %d", ver, masmVersionV2)
+	ver := readU32(4)
+	if ver != masmVersionV2 && ver != masmVersionV3 {
+		t.Fatalf("embedded MASM version = %d, want 2 or 3", ver)
 	}
 
 	channels := int(readU32(8))
@@ -919,9 +942,18 @@ func TestEmbeddedMASMV2SymmetricInt8NoMinus128AndPhoneticNoBigramSeparator(t *te
 	flags := readU32(92)
 	hasGlobalCtx := (flags & masmV2FlagGlobalCtx) != 0
 	hasCE := (flags & masmV2FlagCrossEncoder) != 0
+	hasGateScan := ver >= masmVersionV3 && (flags&masmV3FlagGateScan) != 0
+	hasBiEncoder := ver >= masmVersionV3 && (flags&masmV3FlagBiEncoder) != 0
+	biEncDim := 0
+	if ver >= masmVersionV3 {
+		biEncDim = int(readU32(96))
+	}
 	dIn := dChar + dBi + dStruct
 
 	off := masmV2HeaderSize
+	if ver >= masmVersionV3 {
+		off = masmV3HeaderSize
+	}
 	skip := func(n int) {
 		if off+n > len(data)-4 {
 			t.Fatalf("offset overflow skipping %d bytes at off=%d (payload=%d)", n, off, len(data)-4)
@@ -985,6 +1017,21 @@ func TestEmbeddedMASMV2SymmetricInt8NoMinus128AndPhoneticNoBigramSeparator(t *te
 		skip(masmV2CEFuseH1*masmV2CEInteractD*4 + masmV2CEFuseH1*4)
 		skip(masmV2CEFuseH2*masmV2CEFuseH1*4 + masmV2CEFuseH2*4)
 		skip(3*masmV2CEFuseH2*4 + 3*4)
+	}
+	if hasGateScan {
+		checkRawI8("gs.fwdProjWQ", (2*channels)*channels)
+		skip(2*channels*4 + 2*channels*4)
+		checkRawI8("gs.bwdProjWQ", (2*channels)*channels)
+		skip(2*channels*4 + 2*channels*4)
+		checkRawI8("gs.mergeWQ", channels*(2*channels))
+		skip(channels*4 + channels*4)
+	}
+	if hasBiEncoder {
+		biIn := ceCharC + cePhonC
+		checkRawI8("bi.l1WQ", biEncDim*biIn)
+		skip(biEncDim*4 + biEncDim*4)
+		checkRawI8("bi.l2WQ", biEncDim*biEncDim)
+		skip(biEncDim*4 + biEncDim*4)
 	}
 
 	if off != len(data)-4 {

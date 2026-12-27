@@ -131,6 +131,14 @@ type ArchiveIndex struct {
 	ftsCancel                context.CancelFunc
 	ftsDoneCh                chan struct{}
 	ftsWg                    sync.WaitGroup
+	biEncOpMu                sync.Mutex
+	biEncWg                  sync.WaitGroup
+	biEncMu                  sync.RWMutex
+	biEnc                    *biEncoderIndex
+	biEncSig                 string
+	biEncGen                 uint64
+	biEncCancel              context.CancelFunc
+	biEncDoneCh              chan struct{}
 	upgradeCancel            context.CancelFunc
 	upgradeDoneCh            chan struct{}
 	upgradeWg                sync.WaitGroup
@@ -231,9 +239,12 @@ func (a *ArchiveIndex) Close() error {
 	a.closed = true
 	a.archiveEpoch++
 	a.ftsBuildGen++
+	a.biEncGen++
 	cancelUpdate := a.cancel
 	cancelUpgrade := a.upgradeCancel
 	a.upgradeCancel = nil
+	cancelBiEnc := a.biEncCancel
+	a.biEncCancel = nil
 	cancelFTS := a.ftsCancel
 	a.ftsCancel = nil
 	a.mu.Unlock()
@@ -244,11 +255,15 @@ func (a *ArchiveIndex) Close() error {
 	if cancelUpgrade != nil {
 		cancelUpgrade()
 	}
+	if cancelBiEnc != nil {
+		cancelBiEnc()
+	}
 	if cancelFTS != nil {
 		cancelFTS()
 	}
 
 	a.upgradeWg.Wait()
+	a.biEncWg.Wait()
 	a.updateWg.Wait()
 	a.ftsWg.Wait()
 
@@ -261,8 +276,10 @@ func (a *ArchiveIndex) Close() error {
 	ftsDB := a.ftsDB
 	a.ftsDB = nil
 	a.ftsSig = ""
+	a.biEncSig = ""
 	a.mu.Unlock()
 	a.ftsReadMu.Unlock()
+	a.clearBiEncoder()
 
 	a.clientMu.RLock()
 	client := a.httpClient
@@ -397,6 +414,7 @@ func (a *ArchiveIndex) mountAndScheduleUpgradeIfNeeded() {
 	}
 
 	a.cancelAndWaitLocalUpgrade()
+	a.cancelAndWaitBiEncoder()
 
 	db, meta, caps, count, tankobons, backfill, ok := openArchiveReadOnlySnapshot(a.dbPath, a.logger)
 	if !ok {
@@ -450,6 +468,7 @@ func (a *ArchiveIndex) mountAndScheduleUpgradeIfNeeded() {
 	}
 	if isReady {
 		a.syncCompanionFTSAsync(sig, dumpDigest)
+		a.syncBiEncoderAsync(sig)
 	}
 }
 
@@ -638,6 +657,7 @@ func (a *ArchiveIndex) SearchDetailed(
 	}
 
 	scoredHitIDs := make(map[int64]bool, 64)
+	biEncScores := make(map[int64]float64)
 	subCtx := analyzeSubtitleQuery(parsed)
 	primaryOwners := a.getPrimaryTitleOwners(ctx, db)
 	loadAndScore := func(ids []int64, allowAuthorFallback bool) ([]SearchHit, float64, error) {
@@ -669,7 +689,7 @@ func (a *ArchiveIndex) SearchDetailed(
 			}
 			tier := subjectTiers[cand.ID]
 			score, breakdown := scoreCandidateDetailedWithSubCtx(parsed, subCtx, cand, targetIsOneShot)
-			if score == 0 && (tier == RecallTierFTS || tier == RecallTierPhonetic || (allowAuthorFallback && tier == RecallTierAuthor)) {
+			if score == 0 && (tier == RecallTierFTS || tier == RecallTierPhonetic || tier == RecallTierBiEncoder || (allowAuthorFallback && tier == RecallTierAuthor)) {
 				bestF1 := 0.0
 				bestPhonF1 := 0.0
 				for _, qk := range keys[:min(2, len(keys))] {
@@ -687,7 +707,7 @@ func (a *ArchiveIndex) SearchDetailed(
 						}
 					}
 				}
-				if tier == RecallTierPhonetic {
+				if tier == RecallTierPhonetic || tier == RecallTierBiEncoder {
 					qLookup := parsed.lookupTitles()
 					for _, qt := range qLookup[:min(2, len(qLookup))] {
 						for _, rawTitle := range []string{cand.NameCN, cand.Name} {
@@ -744,6 +764,20 @@ func (a *ArchiveIndex) SearchDetailed(
 					score = round3(min(0.66, base))
 					breakdown.TitleScore = round3(max(bestF1*0.65, bestPhonF1*0.58))
 					breakdown.Final = score
+				} else if tier == RecallTierBiEncoder {
+					cos := biEncScores[cand.ID]
+					authorConflict := !authorHit && len(parsed.Authors) > 0 && len(cand.Authors) > 0
+					if !authorConflict && cos >= biEncoderMinCosine && (bestPhonF1 >= 0.60 || bestF1 >= 0.55 || authorHit || cos >= 0.72) {
+						sig := max(cos, max(bestPhonF1, bestF1))
+						base := 0.34 + 0.24*sig
+						if authorHit {
+							base += 0.08
+							breakdown.AuthorDelta = 0.14
+						}
+						score = round3(min(0.66, base))
+						breakdown.TitleScore = round3(max(bestF1*0.65, max(bestPhonF1*0.58, cos*0.58)))
+						breakdown.Final = score
+					}
 				} else if allowAuthorFallback && tier == RecallTierAuthor && authorHit {
 					// Keep strictly below AutoMatchMinConfidence (0.72) so legacy callers
 					// never blind-bind purely by author while letting Head B + volume
@@ -973,9 +1007,42 @@ func (a *ArchiveIndex) SearchDetailed(
 			}
 		}
 		if len(newPhonIDs) > 0 {
-			phonHits, _, pErr := loadAndScore(newPhonIDs, false)
+			phonHits, pMax, pErr := loadAndScore(newPhonIDs, false)
 			if pErr == nil {
 				hits = append(hits, phonHits...)
+				if pMax > maxConf {
+					maxConf = pMax
+				}
+				if !hasCompatibleHighConf {
+					hasCompatibleHighConf = hasCompatibleHighConfHit(phonHits)
+				}
+			}
+		}
+	}
+
+	// Tier 2F: Dynamic in-memory 64-bit POPCNT + 64d int8 bi-encoder recall
+	// (only when biEnc is mounted and Tiers 2A-2E found no compatible high-conf hit).
+	if len(keys) > 0 && (maxConf < AutoMatchMinConfidence || !hasCompatibleHighConf) && a.BiEncoderReady() {
+		qLookup := parsed.lookupTitles()
+		var newBiIDs []int64
+		for _, qt := range qLookup[:min(2, len(qLookup))] {
+			for _, bh := range a.QueryBiEncoderTopK(qt, biEncoderMaxTopK) {
+				if bh.CosineScore < biEncoderMinCosine {
+					continue
+				}
+				if prev, ok := biEncScores[bh.SubjectID]; !ok || bh.CosineScore > prev {
+					biEncScores[bh.SubjectID] = bh.CosineScore
+				}
+				if _, exists := subjectTiers[bh.SubjectID]; !exists {
+					subjectTiers[bh.SubjectID] = RecallTierBiEncoder
+					newBiIDs = append(newBiIDs, bh.SubjectID)
+				}
+			}
+		}
+		if len(newBiIDs) > 0 {
+			biHits, _, bErr := loadAndScore(newBiIDs, false)
+			if bErr == nil {
+				hits = append(hits, biHits...)
 			}
 		}
 	}

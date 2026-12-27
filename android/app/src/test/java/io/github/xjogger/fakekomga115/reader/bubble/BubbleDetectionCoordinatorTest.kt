@@ -3360,6 +3360,29 @@ class BubbleDetectionCoordinatorTest {
         assertEquals(240f, smallPageRes.effectiveRect.width(), 1e-3f)
         assertEquals(240f, smallPageRes.effectiveRect.height(), 1e-3f)
 
+        // 6b. Off-center panel-bloated box (area > 0.09, min(w,h) > 520, tapOffset > 0.30) clamps around tap,
+        //     while genuine large double-lobe bubbles (area <= 0.09) remain untouched.
+        val offCenterPanel = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = RectF(1014f, 986f, 1805f, 1747f),
+            pageWidth = 2000,
+            pageHeight = 2844,
+            tapX = 1710f,
+            tapY = 1578f,
+        )
+        assertTrue(offCenterPanel.isBloated)
+        assertTrue(offCenterPanel.lockSeedToExactTap)
+        assertTrue(offCenterPanel.effectiveRect.width() <= 520f && offCenterPanel.effectiveRect.height() <= 520f)
+
+        val doubleLobeClean = BubbleDetectionCoordinator.sanitizeStage1CandidateForTapRoi(
+            rect = RectF(96f, 206f, 661f, 742f),
+            pageWidth = 2000,
+            pageHeight = 2872,
+            tapX = 240f,
+            tapY = 503f,
+        )
+        assertFalse(doubleLobeClean.isBloated)
+        assertFalse(doubleLobeClean.lockSeedToExactTap)
+
         // 7. Coordinator end-to-end: bloated Stage-1 box locks seed to exact tap (0.30 center pull disabled),
         //    and stale tap outside bubble+margin preserves bubble center (Rev441-P1-3).
         val display = makeDisplayBitmap(Color.WHITE)

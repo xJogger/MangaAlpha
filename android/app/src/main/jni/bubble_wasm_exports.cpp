@@ -1493,6 +1493,71 @@ int32_t ma_unet_guided_filter_snap(
         guideLumaPtr, probPtr, w, h, radius, eps, outAlphaU8Ptr, nullptr, nullptr));
 }
 
+MA_WASM_EXPORT("ma_bubble_resample_area_rgba_strip")
+int32_t ma_bubble_resample_area_rgba_strip(
+    const uint8_t* srcRgbaPtr,
+    int32_t srcW,
+    int32_t srcH,
+    int32_t srcStride,
+    int32_t srcYOffset,
+    int32_t fullSrcH,
+    int32_t dstW,
+    int32_t fullDstH,
+    int32_t dstY0,
+    int32_t dstY1,
+    uint8_t* dstRgbaPtr,
+    int32_t dstStride) {
+    if (dstY0 < 0 || dstY1 <= dstY0 || dstY1 > fullDstH ||
+        !validateRgbaSurfaceW(srcRgbaPtr, srcW, srcH, srcStride) ||
+        !validateRgbaSurfaceW(dstRgbaPtr, dstW, dstY1 - dstY0, dstStride)) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    return static_cast<int32_t>(bubbleResampleAreaRgbaStrip(
+        srcRgbaPtr, srcW, srcH, srcStride, srcYOffset, fullSrcH,
+        dstW, fullDstH, dstY0, dstY1, dstRgbaPtr, dstStride));
+}
+
+MA_WASM_EXPORT("ma_bubble_resample_area_rgba_square_roi")
+int32_t ma_bubble_resample_area_rgba_square_roi(
+    const uint8_t* srcRgbaPtr,
+    int32_t srcW,
+    int32_t srcH,
+    int32_t srcStride,
+    int32_t srcYOffset,
+    int32_t roiX,
+    int32_t roiY,
+    int32_t roiSpan,
+    int32_t hdX,
+    int32_t hdY,
+    int32_t hdW,
+    int32_t hdH,
+    int32_t dstSize,
+    int32_t dstY0,
+    int32_t dstY1,
+    uint32_t padR,
+    uint32_t padG,
+    uint32_t padB,
+    uint8_t* dstRgbaPtr,
+    int32_t dstStride) {
+    if (dstY0 < 0 || dstY1 <= dstY0 || dstY1 > dstSize ||
+        !validateRgbaSurfaceW(dstRgbaPtr, dstSize, dstY1 - dstY0, dstStride)) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    if (hdW > 0 && hdH > 0) {
+        if (!validateRgbaSurfaceW(srcRgbaPtr, srcW, srcH, srcStride)) {
+            return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+        }
+    }
+    return static_cast<int32_t>(bubbleResampleAreaRgbaSquareRoi(
+        srcRgbaPtr, srcW, srcH, srcStride, srcYOffset,
+        roiX, roiY, roiSpan, hdX, hdY, hdW, hdH,
+        dstSize, dstY0, dstY1,
+        static_cast<uint8_t>(padR & 0xFFu),
+        static_cast<uint8_t>(padG & 0xFFu),
+        static_cast<uint8_t>(padB & 0xFFu),
+        dstRgbaPtr, dstStride));
+}
+
 MA_WASM_EXPORT("ma_unet_crc32")
 uint32_t ma_unet_crc32(const uint8_t* dataPtr, uint32_t len) {
     if (len > 0u && !validateLinearRangeW(dataPtr, static_cast<uint64_t>(len), 1ULL)) {

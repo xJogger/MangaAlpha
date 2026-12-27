@@ -7,8 +7,9 @@
  */
 
 // 100% pure C++17 zero-STL, zero-exception, zero-RTTI, zero-JNI/Android
-// implementation of BubbleMicroUNet v2/v3 (dynamic arch=2 & dual-head arch=3),
-// L1-tiled 1x1 pointwise kernels, ARM NEON / WASM SIMD128 / scalar parity,
+// implementation of BubbleMicroUNet v2/v3/v4/v5 (dynamic arch=2, dual-head arch=3,
+// 5-ch+MHSA+W8A32 arch=4, and 5-ch+MHSA+StripDW15x1/1x15+W8A8 zero-bloat arch=5),
+// L1-tiled 1x1 FP32 & symmetric W8A8 pointwise kernels, ARM NEON / WASM SIMD128 / SSE / scalar parity,
 // sleeping Android arm64 pthread pool (0-LSB deterministic), R6..R11 + Guardrail A/B,
 // Fast Guided Filter, contour drop shadow, e-ink pure B&W moat/outline sticker
 // composer, and classic CV fallback kernel.
@@ -60,6 +61,10 @@ float expf(float x);
 #include <arm_neon.h>
 #elif defined(__wasm_simd128__)
 #include <wasm_simd128.h>
+#elif defined(__SSE4_1__)
+#include <smmintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 
 #if (defined(__ANDROID__) && defined(__aarch64__)) || defined(BUBBLE_ENABLE_PTHREAD_POOL)
@@ -486,49 +491,71 @@ inline float quietNanF() noexcept {
     return __builtin_nanf("");
 }
 
+// Cross-platform scalar twin of expf4Wasm (exact same 2-step Cody-Waite f32 Estrin op sequence)
+// so WASM SIMD128, Android ARM64, and host x86 C++17 match to 0 ULP across every W8A8 layer
+// (prevents 1-ULP libm expf drift from flipping +/-0.5 int8 activation quantization ties).
+static inline float expfFastCw6WasmScalar(float x) noexcept {
+    constexpr float kInvLn2 = 1.4426950408889634f;
+    constexpr float kLn2Hi = 0.693145751953125f;
+    constexpr float kLn2Lo = 1.4286068203094172e-6f;
+    const float kf = floorf(x * kInvLn2 + 0.5f);
+    const float r = (x - kf * kLn2Hi) - kf * kLn2Lo;
+    const float r2 = r * r;
+    const float p01 = 1.0f + r;
+    const float p23 = 0.5f + 0.166664720f * r;
+    const float p45 = 0.0416666418f + 0.0083755255f * r;
+    const float p456 = p45 + 0.0013888949f * r2;
+    const float p = p01 + r2 * (p23 + r2 * p456);
+    const uint32_t scaleBits = static_cast<uint32_t>(static_cast<int32_t>(kf) + 127) << 23;
+    float scale = 0.0f;
+    memcpy(&scale, &scaleBits, sizeof(scale));
+    return p * scale;
+}
+
 inline float siluScalar(float x) noexcept {
     if (!isfinite(x)) return quietNanF();
     if (x <= -80.0f) return 0.0f;
     if (x >= 80.0f) return 80.0f;
-    return x / (1.0f + expf(-x));
+    return x / (1.0f + expfFastCw6WasmScalar(-x));
 }
 
 inline float sigmoidScalar(float x) noexcept {
     if (!isfinite(x)) return quietNanF();
     if (x <= -80.0f) return 0.0f;
     if (x >= 80.0f) return 1.0f;
-    return 1.0f / (1.0f + expf(-x));
+    return 1.0f / (1.0f + expfFastCw6WasmScalar(-x));
 }
 
 #if defined(__wasm_simd128__)
-// Bit-exact f64x2 Cody-Waite expf (0 ULP vs scalar expf for |xd| < 80, zero FMA).
-static inline v128_t expf2WasmFromF64(v128_t xd) noexcept {
-    const v128_t vInvLn2 = wasm_f64x2_splat(1.44269504088896340735992468100189214);
-    const v128_t vLn2Hi = wasm_f64x2_splat(6.93147180369123816490e-01);
-    const v128_t vLn2Lo = wasm_f64x2_splat(1.90821492927058770002e-10);
-    const v128_t vHalf = wasm_f64x2_splat(0.5);
-    const v128_t kd = wasm_f64x2_floor(wasm_f64x2_add(wasm_f64x2_mul(xd, vInvLn2), vHalf));
-    const v128_t r = wasm_f64x2_sub(
-        wasm_f64x2_sub(xd, wasm_f64x2_mul(kd, vLn2Hi)),
-        wasm_f64x2_mul(kd, vLn2Lo));
+// High-throughput f32x4 2-step Cody-Waite expf (<= 1 ULP vs scalar expf for |x| < 80, zero FMA).
+// Uses exact 13-bit ln2Hi (k * ln2Hi exact in float32 for |k| <= 127) + ln2Lo remainder +
+// degree-6 Remez minimax polynomial evaluated in Estrin form for high ILP on V8/JSC WASM SIMD128.
+static inline v128_t expf4Wasm(v128_t x) noexcept {
+    const v128_t vInvLn2 = wasm_f32x4_splat(1.4426950408889634f);
+    const v128_t vLn2Hi = wasm_f32x4_splat(0.693145751953125f);      // 0x3f317200 (exact 13-bit mantissa)
+    const v128_t vLn2Lo = wasm_f32x4_splat(1.4286068203094172e-6f);  // 0x35bfbe8e
+    const v128_t vHalf = wasm_f32x4_splat(0.5f);
+    const v128_t vOne = wasm_f32x4_splat(1.0f);
 
-    v128_t p = wasm_f64x2_splat(1.0 / 3628800.0);
-    p = wasm_f64x2_add(wasm_f64x2_mul(p, r), wasm_f64x2_splat(1.0 / 362880.0));
-    p = wasm_f64x2_add(wasm_f64x2_mul(p, r), wasm_f64x2_splat(1.0 / 40320.0));
-    p = wasm_f64x2_add(wasm_f64x2_mul(p, r), wasm_f64x2_splat(1.0 / 5040.0));
-    p = wasm_f64x2_add(wasm_f64x2_mul(p, r), wasm_f64x2_splat(1.0 / 720.0));
-    p = wasm_f64x2_add(wasm_f64x2_mul(p, r), wasm_f64x2_splat(1.0 / 120.0));
-    p = wasm_f64x2_add(wasm_f64x2_mul(p, r), wasm_f64x2_splat(1.0 / 24.0));
-    p = wasm_f64x2_add(wasm_f64x2_mul(p, r), wasm_f64x2_splat(1.0 / 6.0));
-    p = wasm_f64x2_add(wasm_f64x2_mul(p, r), vHalf);
-    const v128_t vOne = wasm_f64x2_splat(1.0);
-    p = wasm_f64x2_add(wasm_f64x2_mul(p, r), vOne);
-    p = wasm_f64x2_add(wasm_f64x2_mul(p, r), vOne);
+    const v128_t kf = wasm_f32x4_floor(wasm_f32x4_add(wasm_f32x4_mul(x, vInvLn2), vHalf));
+    const v128_t r = wasm_f32x4_sub(
+        wasm_f32x4_sub(x, wasm_f32x4_mul(kf, vLn2Hi)),
+        wasm_f32x4_mul(kf, vLn2Lo));
 
-    const v128_t ki32 = wasm_i32x4_trunc_sat_f64x2_zero(kd);
-    const v128_t ki64 = wasm_i64x2_extend_low_i32x4(ki32);
-    const v128_t scale = wasm_i64x2_shl(wasm_i64x2_add(ki64, wasm_i64x2_splat(1023LL)), 52u);
-    return wasm_f32x4_demote_f64x2_zero(wasm_f64x2_mul(p, scale));
+    const v128_t r2 = wasm_f32x4_mul(r, r);
+    const v128_t p01 = wasm_f32x4_add(vOne, r);
+    const v128_t p23 = wasm_f32x4_add(vHalf, wasm_f32x4_mul(wasm_f32x4_splat(0.166664720f), r));
+    const v128_t p45 = wasm_f32x4_add(
+        wasm_f32x4_splat(0.0416666418f),
+        wasm_f32x4_mul(wasm_f32x4_splat(0.0083755255f), r));
+    const v128_t p456 = wasm_f32x4_add(p45, wasm_f32x4_mul(wasm_f32x4_splat(0.0013888949f), r2));
+    const v128_t p = wasm_f32x4_add(
+        p01,
+        wasm_f32x4_mul(r2, wasm_f32x4_add(p23, wasm_f32x4_mul(r2, p456))));
+
+    const v128_t ki = wasm_i32x4_trunc_sat_f32x4(kf);
+    const v128_t scale = wasm_i32x4_shl(wasm_i32x4_add(ki, wasm_i32x4_splat(127)), 23u);
+    return wasm_f32x4_mul(p, scale);
 }
 
 static inline v128_t silu4Wasm(v128_t x) noexcept {
@@ -544,11 +571,7 @@ static inline v128_t silu4Wasm(v128_t x) noexcept {
         tmp[3] = siluScalar(tmp[3]);
         return wasm_v128_load(tmp);
     }
-    const v128_t negX = wasm_f32x4_neg(x);
-    const v128_t eLo = expf2WasmFromF64(wasm_f64x2_promote_low_f32x4(negX));
-    const v128_t eHi = expf2WasmFromF64(wasm_f64x2_promote_low_f32x4(
-        wasm_i32x4_shuffle(negX, negX, 2, 3, 2, 3)));
-    const v128_t e4 = wasm_i32x4_shuffle(eLo, eHi, 0, 1, 4, 5);
+    const v128_t e4 = expf4Wasm(wasm_f32x4_neg(x));
     return wasm_f32x4_div(x, wasm_f32x4_add(wasm_f32x4_splat(1.0f), e4));
 }
 
@@ -565,11 +588,7 @@ static inline v128_t sigmoid4Wasm(v128_t x) noexcept {
         tmp[3] = sigmoidScalar(tmp[3]);
         return wasm_v128_load(tmp);
     }
-    const v128_t negX = wasm_f32x4_neg(x);
-    const v128_t eLo = expf2WasmFromF64(wasm_f64x2_promote_low_f32x4(negX));
-    const v128_t eHi = expf2WasmFromF64(wasm_f64x2_promote_low_f32x4(
-        wasm_i32x4_shuffle(negX, negX, 2, 3, 2, 3)));
-    const v128_t e4 = wasm_i32x4_shuffle(eLo, eHi, 0, 1, 4, 5);
+    const v128_t e4 = expf4Wasm(wasm_f32x4_neg(x));
     const v128_t vOne = wasm_f32x4_splat(1.0f);
     return wasm_f32x4_div(vOne, wasm_f32x4_add(vOne, e4));
 }
@@ -595,6 +614,23 @@ static inline void storePwBlock8WasmFull(
     }
     wasm_v128_store(dst + 0u, a0);
     wasm_v128_store(dst + 4u, a1);
+}
+
+static inline void storePwBlock4WasmFull(
+    float* dst,
+    const float* resX,
+    v128_t a0,
+    int32_t mode) noexcept {
+    if (mode == 1) {
+        a0 = silu4Wasm(wasm_f32x4_add(wasm_v128_load(resX), a0));
+    } else if (mode == 2) {
+        a0 = sigmoid4Wasm(a0);
+    } else if (mode == 4) {
+        a0 = wasm_f32x4_add(wasm_v128_load(resX), a0);
+    } else if (mode != 3) {
+        a0 = silu4Wasm(a0);
+    }
+    wasm_v128_store(dst, a0);
 }
 #endif
 
@@ -878,8 +914,9 @@ static void bilinearUp2xPlane(
     }
 }
 
-// Single-channel 3x3 depthwise convolution (pad=dilation, stride=1 or 2, dilation>=1) + bias + SiLU.
-static void dwConv3x3SiluPlane(
+// Single-channel 3x3 depthwise convolution (pad=dilation, stride=1 or 2, dilation>=1) + bias (+ optional SiLU).
+template <bool kApplySilu>
+static void dwConv3x3Plane(
     const float* src,
     int32_t inH,
     int32_t inW,
@@ -895,6 +932,10 @@ static void dwConv3x3SiluPlane(
     const float k00 = k3x3[0], k01 = k3x3[1], k02 = k3x3[2];
     const float k10 = k3x3[3], k11 = k3x3[4], k12 = k3x3[5];
     const float k20 = k3x3[6], k21 = k3x3[7], k22 = k3x3[8];
+
+    auto finishVal = [](float v) noexcept -> float {
+        return kApplySilu ? siluScalar(v) : v;
+    };
 
     if (stride == 1 && outH >= 2 * d + 1 && outW >= 2 * d + 4) {
         // Vectorized stride=1 path supporting ANY dilation >= 1 (d=1, 2, 4, 6).
@@ -912,7 +953,7 @@ static void dwConv3x3SiluPlane(
                 if (hasTop) acc += r0[x] * k01 + r0[x + d] * k02;
                 acc += r1[x] * k11 + r1[x + d] * k12;
                 if (hasBot) acc += r2[x] * k21 + r2[x + d] * k22;
-                outRow[x] = siluScalar(acc);
+                outRow[x] = finishVal(acc);
             }
 
             if (hasTop && hasBot) {
@@ -941,12 +982,16 @@ static void dwConv3x3SiluPlane(
                     acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x - d), vk20));
                     acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x), vk21));
                     acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x + d), vk22));
-                    float tmp[4];
-                    vst1q_f32(tmp, acc);
-                    outRow[x + 0] = siluScalar(tmp[0]);
-                    outRow[x + 1] = siluScalar(tmp[1]);
-                    outRow[x + 2] = siluScalar(tmp[2]);
-                    outRow[x + 3] = siluScalar(tmp[3]);
+                    if (kApplySilu) {
+                        float tmp[4];
+                        vst1q_f32(tmp, acc);
+                        outRow[x + 0] = siluScalar(tmp[0]);
+                        outRow[x + 1] = siluScalar(tmp[1]);
+                        outRow[x + 2] = siluScalar(tmp[2]);
+                        outRow[x + 3] = siluScalar(tmp[3]);
+                    } else {
+                        vst1q_f32(outRow + x, acc);
+                    }
                 }
 #elif defined(__wasm_simd128__)
                 const v128_t vb = wasm_f32x4_splat(bias);
@@ -971,7 +1016,7 @@ static void dwConv3x3SiluPlane(
                     acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r2 + x - d), vk20));
                     acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r2 + x), vk21));
                     acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r2 + x + d), vk22));
-                    wasm_v128_store(outRow + x, silu4Wasm(acc));
+                    wasm_v128_store(outRow + x, kApplySilu ? silu4Wasm(acc) : acc);
                 }
 #endif
                 for (; x < xLimit; ++x) {
@@ -979,7 +1024,7 @@ static void dwConv3x3SiluPlane(
                                       r0[x - d] * k00 + r0[x] * k01 + r0[x + d] * k02 +
                                       r1[x - d] * k10 + r1[x] * k11 + r1[x + d] * k12 +
                                       r2[x - d] * k20 + r2[x] * k21 + r2[x + d] * k22;
-                    outRow[x] = siluScalar(acc);
+                    outRow[x] = finishVal(acc);
                 }
             } else {
                 for (int32_t x = d; x < outW - d; ++x) {
@@ -987,7 +1032,7 @@ static void dwConv3x3SiluPlane(
                     if (hasTop) acc += r0[x - d] * k00 + r0[x] * k01 + r0[x + d] * k02;
                     acc += r1[x - d] * k10 + r1[x] * k11 + r1[x + d] * k12;
                     if (hasBot) acc += r2[x - d] * k20 + r2[x] * k21 + r2[x + d] * k22;
-                    outRow[x] = siluScalar(acc);
+                    outRow[x] = finishVal(acc);
                 }
             }
 
@@ -997,7 +1042,7 @@ static void dwConv3x3SiluPlane(
                 if (hasTop) acc += r0[x - d] * k00 + r0[x] * k01;
                 acc += r1[x - d] * k10 + r1[x] * k11;
                 if (hasBot) acc += r2[x - d] * k20 + r2[x] * k21;
-                outRow[x] = siluScalar(acc);
+                outRow[x] = finishVal(acc);
             }
         }
         return;
@@ -1041,8 +1086,199 @@ static void dwConv3x3SiluPlane(
                 if (hasM) acc += r2[ixCenter] * k21;
                 if (hasR) acc += r2[ix2] * k22;
             }
-            outRow[ox] = siluScalar(acc);
+            outRow[ox] = finishVal(acc);
         }
+    }
+}
+
+static inline void dwConv3x3SiluPlane(
+    const float* src,
+    int32_t inH,
+    int32_t inW,
+    int32_t stride,
+    int32_t dilation,
+    const float* k3x3,
+    float bias,
+    float* dst) noexcept {
+    dwConv3x3Plane<true>(src, inH, inW, stride, dilation, k3x3, bias, dst);
+}
+
+static inline void dwConv3x3LinearPlane(
+    const float* src,
+    int32_t inH,
+    int32_t inW,
+    int32_t stride,
+    int32_t dilation,
+    const float* k3x3,
+    float bias,
+    float* dst) noexcept {
+    dwConv3x3Plane<false>(src, inH, inW, stride, dilation, k3x3, bias, dst);
+}
+
+// Single-channel 15x1 vertical StripDW residual add (zero-padded padY = 7):
+//   inOutDst[y, x] += bias + sum_{ky=-7..+7, 0<=y+ky<H} src[y+ky, x] * k15[ky+7]
+// Strictly evaluates non-fused mul-then-add in ky = -7..+7 order for 0 ULP parity
+// across scalar, ARM NEON, and WASM SIMD128.
+static void stripDw15x1AddPlane(
+    const float* src,
+    int32_t H,
+    int32_t W,
+    const float* k15,
+    float bias,
+    float* inOutDst) noexcept {
+    for (int32_t y = 0; y < H; ++y) {
+        const float* rowPtrs[15];
+        float rowWeights[15];
+        int32_t validTaps = 0;
+        for (int32_t ky = -7; ky <= 7; ++ky) {
+            const int32_t ry = y + ky;
+            if (ry >= 0 && ry < H) {
+                rowPtrs[validTaps] = src + static_cast<size_t>(ry) * static_cast<size_t>(W);
+                rowWeights[validTaps] = k15[ky + 7];
+                ++validTaps;
+            }
+        }
+
+        float* dstRow = inOutDst + static_cast<size_t>(y) * static_cast<size_t>(W);
+        int32_t x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const float32x4_t vb = vdupq_n_f32(bias);
+        float32x4_t vw[15];
+        for (int32_t t = 0; t < validTaps; ++t) {
+            vw[t] = vdupq_n_f32(rowWeights[t]);
+        }
+        for (; x + 4 <= W; x += 4) {
+            float32x4_t acc = vb;
+            for (int32_t t = 0; t < validTaps; ++t) {
+                acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(rowPtrs[t] + x), vw[t]));
+            }
+            vst1q_f32(dstRow + x, vaddq_f32(vld1q_f32(dstRow + x), acc));
+        }
+#elif defined(__wasm_simd128__)
+        const v128_t vb = wasm_f32x4_splat(bias);
+        v128_t vw[15];
+        for (int32_t t = 0; t < validTaps; ++t) {
+            vw[t] = wasm_f32x4_splat(rowWeights[t]);
+        }
+        for (; x + 4 <= W; x += 4) {
+            v128_t acc = vb;
+            for (int32_t t = 0; t < validTaps; ++t) {
+                acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(rowPtrs[t] + x), vw[t]));
+            }
+            wasm_v128_store(dstRow + x, wasm_f32x4_add(wasm_v128_load(dstRow + x), acc));
+        }
+#endif
+        for (; x < W; ++x) {
+            float acc = bias;
+            for (int32_t t = 0; t < validTaps; ++t) {
+                acc += rowPtrs[t][x] * rowWeights[t];
+            }
+            dstRow[x] += acc;
+        }
+    }
+}
+
+// Single-channel 1x15 horizontal StripDW residual add (zero-padded padX = 7):
+//   inOutDst[y, x] += bias + sum_{kx=-7..+7, 0<=x+kx<W} src[y, x+kx] * k15[kx+7]
+// Strictly evaluates non-fused mul-then-add in kx = -7..+7 order for 0 ULP parity
+// across scalar, ARM NEON, and WASM SIMD128.
+static void stripDw1x15AddPlane(
+    const float* src,
+    int32_t H,
+    int32_t W,
+    const float* k15,
+    float bias,
+    float* inOutDst) noexcept {
+    if (W < 15) {
+        for (int32_t y = 0; y < H; ++y) {
+            const float* srcRow = src + static_cast<size_t>(y) * static_cast<size_t>(W);
+            float* dstRow = inOutDst + static_cast<size_t>(y) * static_cast<size_t>(W);
+            for (int32_t x = 0; x < W; ++x) {
+                float acc = bias;
+                for (int32_t kx = -7; kx <= 7; ++kx) {
+                    const int32_t rx = x + kx;
+                    if (rx >= 0 && rx < W) {
+                        acc += srcRow[rx] * k15[kx + 7];
+                    }
+                }
+                dstRow[x] += acc;
+            }
+        }
+        return;
+    }
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t vb = vdupq_n_f32(bias);
+    float32x4_t vw[15];
+    for (int32_t t = 0; t < 15; ++t) vw[t] = vdupq_n_f32(k15[t]);
+#elif defined(__wasm_simd128__)
+    const v128_t vb = wasm_f32x4_splat(bias);
+    v128_t vw[15];
+    for (int32_t t = 0; t < 15; ++t) vw[t] = wasm_f32x4_splat(k15[t]);
+#endif
+
+    const int32_t xLimit = W - 7;
+    for (int32_t y = 0; y < H; ++y) {
+        const float* srcRow = src + static_cast<size_t>(y) * static_cast<size_t>(W);
+        float* dstRow = inOutDst + static_cast<size_t>(y) * static_cast<size_t>(W);
+
+        // Left border [0..6]
+        for (int32_t x = 0; x < 7; ++x) {
+            float acc = bias;
+            for (int32_t kx = -x; kx <= 7; ++kx) {
+                acc += srcRow[x + kx] * k15[kx + 7];
+            }
+            dstRow[x] += acc;
+        }
+
+        // Interior [7 .. W - 8] (all 15 horizontal taps guaranteed in-bounds)
+        int32_t x = 7;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; x + 4 <= xLimit; x += 4) {
+            float32x4_t acc = vb;
+            for (int32_t kx = -7; kx <= 7; ++kx) {
+                acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(srcRow + x + kx), vw[kx + 7]));
+            }
+            vst1q_f32(dstRow + x, vaddq_f32(vld1q_f32(dstRow + x), acc));
+        }
+#elif defined(__wasm_simd128__)
+        for (; x + 4 <= xLimit; x += 4) {
+            v128_t acc = vb;
+            for (int32_t kx = -7; kx <= 7; ++kx) {
+                acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(srcRow + x + kx), vw[kx + 7]));
+            }
+            wasm_v128_store(dstRow + x, wasm_f32x4_add(wasm_v128_load(dstRow + x), acc));
+        }
+#endif
+        for (; x < xLimit; ++x) {
+            float acc = bias;
+            for (int32_t kx = -7; kx <= 7; ++kx) {
+                acc += srcRow[x + kx] * k15[kx + 7];
+            }
+            dstRow[x] += acc;
+        }
+
+        // Right border [W - 7 .. W - 1]
+        for (int32_t rx = xLimit; rx < W; ++rx) {
+            float acc = bias;
+            const int32_t maxKx = (W - 1) - rx;
+            for (int32_t kx = -7; kx <= maxKx; ++kx) {
+                acc += srcRow[rx + kx] * k15[kx + 7];
+            }
+            dstRow[rx] += acc;
+        }
+    }
+}
+
+static void applySiluPlane(float* data, size_t n) noexcept {
+    size_t i = 0u;
+#if defined(__wasm_simd128__)
+    for (; i + 4u <= n; i += 4u) {
+        wasm_v128_store(data + i, silu4Wasm(wasm_v128_load(data + i)));
+    }
+#endif
+    for (; i < n; ++i) {
+        data[i] = siluScalar(data[i]);
     }
 }
 
@@ -1141,9 +1377,10 @@ static void enc0Worker(void* rawCtx, int32_t oc, int32_t /*workerId*/) noexcept 
                 }
 #endif
                 for (; x < W - 1; ++x) {
-                    outRow[x] += r0[x - 1] * k00 + r0[x] * k01 + r0[x + 1] * k02 +
-                                 r1[x - 1] * k10 + r1[x] * k11 + r1[x + 1] * k12 +
-                                 r2[x - 1] * k20 + r2[x] * k21 + r2[x + 1] * k22;
+                    outRow[x] = outRow[x] +
+                                r0[x - 1] * k00 + r0[x] * k01 + r0[x + 1] * k02 +
+                                r1[x - 1] * k10 + r1[x] * k11 + r1[x + 1] * k12 +
+                                r2[x - 1] * k20 + r2[x] * k21 + r2[x + 1] * k22;
                 }
             } else {
                 for (int32_t x = 1; x < W - 1; ++x) {
@@ -1165,9 +1402,7 @@ static void enc0Worker(void* rawCtx, int32_t oc, int32_t /*workerId*/) noexcept 
         }
     }
 
-    for (size_t i = 0u; i < planeN; ++i) {
-        dst[i] = siluScalar(dst[i]);
-    }
+    applySiluPlane(dst, planeN);
 }
 
 static BubbleStatusC enc0Conv3x3Silu(
@@ -1714,6 +1949,839 @@ static BubbleStatusC runPwTiled(const PwTiledCtx& ctx) noexcept {
     return ctx.cancel->cancelled() ? BUBBLE_STATUS_CANCELED : BUBBLE_STATUS_OK;
 }
 
+// -----------------------------------------------------------------------------
+// Standard MVP SIMD128 / ARM NEON / SSE / Scalar W8A8 Symmetric [-127, 127]
+// Zero-Bloat 1x1 Pointwise Microkernel (arch=5 quantMode==2, 0 ULP / 0 LSB parity).
+// Both weights and quantized activations strictly lie in [-127, 127] (-128 rejected
+// on load), guaranteeing |x*w| <= 16,129 and zero int16/int32 overflow.
+// Packed int8 weight layout (8-channel chunks, zero-padded to multiple of 8):
+//   - Even pairs oc = 0,2,..: [nChunks8, 2, 8] (16 bytes per 8-ch chunk = 1 v128 load)
+//   - Optional odd tail oc  : [nChunks8, 8]    (8 bytes per 8-ch chunk)
+// Packed L1 strip layout:
+//   - WASM SIMD128 / x86 SSE: [nBlocks4, nChunks8, 4, 8] int16_t (64 B = 1 cache line / chunk,
+//     enabling zero-extend input loads into MVP i32x4.dot_i16x8_s / pmaddwd)
+//   - ARM NEON / Scalar     : [nBlocks4, nChunks8, 4, 8] int8_t  (32 B / chunk, vmull_s8+vmlal_s8+vpadalq_s16).
+// -----------------------------------------------------------------------------
+
+#if defined(__wasm_simd128__) || defined(__SSE4_1__) || defined(__SSE2__)
+#define BUBBLE_W8A8_STRIP_I16 1
+typedef int16_t BubbleStripQ8Elem;
+#else
+#define BUBBLE_W8A8_STRIP_I16 0
+typedef int8_t BubbleStripQ8Elem;
+#endif
+
+static inline size_t packedQ8LayerBytes(uint32_t outC, uint32_t inC) noexcept {
+    const size_t nChunks8 = (static_cast<size_t>(inC) + 7u) >> 3;
+    return static_cast<size_t>(outC) * nChunks8 * 8u;
+}
+
+// Packs row-major int8 [outC, inC] weights into zero-padded [outC/2, nChunks8, 2, 8]
+// (+ odd tail [nChunks8, 8]) while strictly rejecting INT8_MIN (-128).
+static bool packPwWeightsQ8Layer(
+    const uint8_t* srcRowMajorBytes,
+    int32_t outC,
+    int32_t inC,
+    int8_t* dstPacked) noexcept {
+    const size_t uInC = static_cast<size_t>(inC);
+    const size_t nChunks8 = (uInC + 7u) >> 3;
+
+    int32_t oc = 0;
+    for (; oc + 2 <= outC; oc += 2) {
+        const uint8_t* r0 = srcRowMajorBytes + static_cast<size_t>(oc + 0) * uInC;
+        const uint8_t* r1 = srcRowMajorBytes + static_cast<size_t>(oc + 1) * uInC;
+        int8_t* dstPair = dstPacked + static_cast<size_t>(oc) * nChunks8 * 8u;
+        for (size_t c8 = 0u; c8 < nChunks8; ++c8) {
+            const size_t icBase = c8 * 8u;
+            const size_t rem = uInC - icBase;
+            const size_t blk = rem < 8u ? rem : 8u;
+            int8_t* d0 = dstPair + c8 * 16u;
+            int8_t* d1 = d0 + 8u;
+            for (size_t k = 0u; k < blk; ++k) {
+                const int8_t q0 = static_cast<int8_t>(r0[icBase + k]);
+                const int8_t q1 = static_cast<int8_t>(r1[icBase + k]);
+                if (q0 == -128 || q1 == -128) return false;
+                d0[k] = q0;
+                d1[k] = q1;
+            }
+            for (size_t k = blk; k < 8u; ++k) {
+                d0[k] = 0;
+                d1[k] = 0;
+            }
+        }
+    }
+    if (oc < outC) {
+        const uint8_t* r0 = srcRowMajorBytes + static_cast<size_t>(oc) * uInC;
+        int8_t* dstTail = dstPacked + static_cast<size_t>(oc) * nChunks8 * 8u;
+        for (size_t c8 = 0u; c8 < nChunks8; ++c8) {
+            const size_t icBase = c8 * 8u;
+            const size_t rem = uInC - icBase;
+            const size_t blk = rem < 8u ? rem : 8u;
+            int8_t* d0 = dstTail + c8 * 8u;
+            for (size_t k = 0u; k < blk; ++k) {
+                const int8_t q0 = static_cast<int8_t>(r0[icBase + k]);
+                if (q0 == -128) return false;
+                d0[k] = q0;
+            }
+            for (size_t k = blk; k < 8u; ++k) {
+                d0[k] = 0;
+            }
+        }
+    }
+    return true;
+}
+
+struct PwQ8Ctx {
+    const float* inSeg0;
+    int32_t cSeg0;
+    const float* inSeg1;
+    int32_t cSeg1;
+    const float* inSeg2;
+    int32_t cSeg2;
+    const float* residualX;
+    int32_t inC;
+    int32_t outC;
+    size_t planeN;
+    const int8_t* pwQ8Packed;
+    const float* pwScales;
+    const float* pwB;
+    float* stripFloatPool;
+    size_t stripFloatStrideFloats;
+    int8_t* stripQ8Pool;
+    size_t stripQ8StrideBytes;
+    float* stripScalePool;
+    uint8_t* stripNonFinitePool;
+    float* out;
+    int32_t mode;  // 0 = SiLU, 1 = Residual SiLU(x+h), 2 = Sigmoid, 3 = Linear(h), 4 = Linear Residual(x+h)
+    const CancelProbe* cancel;
+};
+
+static inline const float* pwQ8InputPlaneAt(const PwQ8Ctx* c, int32_t ic) noexcept {
+    if (ic < c->cSeg0) {
+        return c->inSeg0 + static_cast<size_t>(ic) * c->planeN;
+    }
+    const int32_t ic1 = ic - c->cSeg0;
+    if (ic1 < c->cSeg1) {
+        return c->inSeg1 + static_cast<size_t>(ic1) * c->planeN;
+    }
+    return c->inSeg2 + static_cast<size_t>(ic1 - c->cSeg1) * c->planeN;
+}
+
+// Deterministically quantizes planar CHW strip [stripStart .. stripStart + plen) into
+// [nBlocks4, nChunks8, 4, 8] symmetric [-127, 127] with a single CHW pass (staging into
+// per-worker L1/L2 `tmpFloatStrip` while computing maxAbs), preserving per-pixel xScale
+// and exact non-finite flags for qNaN pass-through (zero UB on NaN/Inf/subnormals).
+static void packChwStrip4Q8(
+    const PwQ8Ctx* c,
+    size_t stripStart,
+    size_t plen,
+    float* tmpFloatStrip,
+    int8_t* dstQ8StripBytes,
+    float* dstXScale,
+    uint8_t* dstNonFinite) noexcept {
+    const int32_t inC = c->inC;
+    const size_t nChunks8 = (static_cast<size_t>(inC) + 7u) >> 3;
+    const size_t nBlocks4 = (plen + 3u) >> 2;
+    const size_t padPlen = nBlocks4 * 4u;
+
+    alignas(16) float maxAbs[kPwStripPx];
+    alignas(16) float invScale[kPwStripPx];
+    for (size_t p = 0u; p < padPlen; ++p) {
+        maxAbs[p] = 0.0f;
+        invScale[p] = 0.0f;
+        dstXScale[p] = 0.0f;
+        dstNonFinite[p] = 0u;
+    }
+
+    for (int32_t ic = 0; ic < inC; ++ic) {
+        const float* src = pwQ8InputPlaneAt(c, ic) + stripStart;
+        float* staged = tmpFloatStrip + static_cast<size_t>(ic) * kPwStripPx;
+        size_t p = 0u;
+#if defined(__wasm_simd128__)
+        const v128_t vInf = wasm_f32x4_splat(__builtin_huge_valf());
+        for (; p + 4u <= plen; p += 4u) {
+            const v128_t v = wasm_v128_load(src + p);
+            wasm_v128_store(staged + p, v);
+            const v128_t av = wasm_f32x4_abs(v);
+            const v128_t finMask = wasm_f32x4_lt(av, vInf);
+            if (__builtin_expect(wasm_i32x4_bitmask(finMask) == 0xF, 1)) {
+                const v128_t cur = wasm_v128_load(maxAbs + p);
+                wasm_v128_store(maxAbs + p, wasm_f32x4_pmax(cur, av));
+            } else {
+                for (size_t j = 0u; j < 4u; ++j) {
+                    const float s = src[p + j];
+                    if (!isfinite(s)) {
+                        dstNonFinite[p + j] = 1u;
+                    } else {
+                        const float a = fabsf(s);
+                        if (a > maxAbs[p + j]) maxAbs[p + j] = a;
+                    }
+                }
+            }
+        }
+#elif defined(__SSE4_1__) || defined(__SSE2__)
+        const __m128 vSignMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+        const __m128 vInf = _mm_set1_ps(__builtin_huge_valf());
+        for (; p + 4u <= plen; p += 4u) {
+            const __m128 v = _mm_loadu_ps(src + p);
+            _mm_storeu_ps(staged + p, v);
+            const __m128 av = _mm_and_ps(v, vSignMask);
+            const __m128 finMask = _mm_cmplt_ps(av, vInf);
+            if (__builtin_expect(_mm_movemask_ps(finMask) == 0xF, 1)) {
+                const __m128 cur = _mm_load_ps(maxAbs + p);
+                _mm_store_ps(maxAbs + p, _mm_max_ps(cur, av));
+            } else {
+                for (size_t j = 0u; j < 4u; ++j) {
+                    const float s = src[p + j];
+                    if (!isfinite(s)) {
+                        dstNonFinite[p + j] = 1u;
+                    } else {
+                        const float a = fabsf(s);
+                        if (a > maxAbs[p + j]) maxAbs[p + j] = a;
+                    }
+                }
+            }
+        }
+#endif
+        for (; p < plen; ++p) {
+            const float s = src[p];
+            staged[p] = s;
+            if (!isfinite(s)) {
+                dstNonFinite[p] = 1u;
+            } else {
+                const float a = fabsf(s);
+                if (a > maxAbs[p]) maxAbs[p] = a;
+            }
+        }
+    }
+
+    bool anyNonFinite = false;
+    for (size_t p = 0u; p < plen; ++p) {
+        if (dstNonFinite[p] != 0u) {
+            anyNonFinite = true;
+            dstXScale[p] = 0.0f;
+            invScale[p] = 0.0f;
+        } else if (maxAbs[p] > 0.0f) {
+            const float invS = 127.0f / maxAbs[p];
+            if (isfinite(invS)) {
+                dstXScale[p] = maxAbs[p] / 127.0f;
+                invScale[p] = invS;
+            } else {
+                dstXScale[p] = 0.0f;
+                invScale[p] = 0.0f;
+            }
+        }
+    }
+    (void)anyNonFinite;
+
+    BubbleStripQ8Elem* dstQ8Strip = reinterpret_cast<BubbleStripQ8Elem*>(dstQ8StripBytes);
+    alignas(16) BubbleStripQ8Elem chunkTmp[8][kPwStripPx];
+    for (size_t c8 = 0u; c8 < nChunks8; ++c8) {
+        const int32_t icBase = static_cast<int32_t>(c8 * 8u);
+        const int32_t blkC = minI32(8, inC - icBase);
+        for (int32_t k = 0; k < blkC; ++k) {
+            const float* src = tmpFloatStrip + static_cast<size_t>(icBase + k) * kPwStripPx;
+            BubbleStripQ8Elem* dstRow = chunkTmp[k];
+            size_t p = 0u;
+#if defined(__wasm_simd128__)
+            if (__builtin_expect(!anyNonFinite, 1)) {
+                const v128_t vZero = wasm_f32x4_splat(0.0f);
+                const v128_t vPosHalf = wasm_f32x4_splat(0.5f);
+                const v128_t vNegHalf = wasm_f32x4_splat(-0.5f);
+                const v128_t vMin127 = wasm_i32x4_splat(-127);
+                const v128_t vMax127 = wasm_i32x4_splat(127);
+                for (; p + 8u <= plen; p += 8u) {
+                    const v128_t sc0 = wasm_f32x4_mul(wasm_v128_load(src + p + 0u), wasm_v128_load(invScale + p + 0u));
+                    const v128_t sc1 = wasm_f32x4_mul(wasm_v128_load(src + p + 4u), wasm_v128_load(invScale + p + 4u));
+                    const v128_t adj0 = wasm_v128_bitselect(vPosHalf, vNegHalf, wasm_f32x4_ge(sc0, vZero));
+                    const v128_t adj1 = wasm_v128_bitselect(vPosHalf, vNegHalf, wasm_f32x4_ge(sc1, vZero));
+                    const v128_t qi0 = wasm_i32x4_min(
+                        vMax127,
+                        wasm_i32x4_max(vMin127, wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_add(sc0, adj0))));
+                    const v128_t qi1 = wasm_i32x4_min(
+                        vMax127,
+                        wasm_i32x4_max(vMin127, wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_add(sc1, adj1))));
+                    wasm_v128_store(dstRow + p, wasm_i16x8_narrow_i32x4(qi0, qi1));
+                }
+                for (; p + 4u <= plen; p += 4u) {
+                    const v128_t sc = wasm_f32x4_mul(wasm_v128_load(src + p), wasm_v128_load(invScale + p));
+                    const v128_t adj = wasm_v128_bitselect(vPosHalf, vNegHalf, wasm_f32x4_ge(sc, vZero));
+                    const v128_t qi = wasm_i32x4_min(
+                        vMax127,
+                        wasm_i32x4_max(vMin127, wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_add(sc, adj))));
+                    const v128_t q16 = wasm_i16x8_narrow_i32x4(qi, qi);
+                    wasm_v128_store64_lane(dstRow + p, q16, 0);
+                }
+            }
+#elif defined(__SSE4_1__) || defined(__SSE2__)
+            if (__builtin_expect(!anyNonFinite, 1)) {
+                const __m128 vZero = _mm_setzero_ps();
+                const __m128 vPosHalf = _mm_set1_ps(0.5f);
+                const __m128 vNegHalf = _mm_set1_ps(-0.5f);
+                const __m128i vMin127 = _mm_set1_epi16(-127);
+                const __m128i vMax127 = _mm_set1_epi16(127);
+                for (; p + 8u <= plen; p += 8u) {
+                    const __m128 sc0 = _mm_mul_ps(_mm_loadu_ps(src + p + 0u), _mm_load_ps(invScale + p + 0u));
+                    const __m128 sc1 = _mm_mul_ps(_mm_loadu_ps(src + p + 4u), _mm_load_ps(invScale + p + 4u));
+                    const __m128 m0 = _mm_cmpge_ps(sc0, vZero);
+                    const __m128 m1 = _mm_cmpge_ps(sc1, vZero);
+                    const __m128 adj0 = _mm_or_ps(_mm_and_ps(m0, vPosHalf), _mm_andnot_ps(m0, vNegHalf));
+                    const __m128 adj1 = _mm_or_ps(_mm_and_ps(m1, vPosHalf), _mm_andnot_ps(m1, vNegHalf));
+                    const __m128i qi0 = _mm_cvttps_epi32(_mm_add_ps(sc0, adj0));
+                    const __m128i qi1 = _mm_cvttps_epi32(_mm_add_ps(sc1, adj1));
+                    const __m128i q16 = _mm_min_epi16(vMax127, _mm_max_epi16(vMin127, _mm_packs_epi32(qi0, qi1)));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dstRow + p), q16);
+                }
+            }
+#endif
+            for (; p < plen; ++p) {
+                if (dstNonFinite[p] != 0u || invScale[p] == 0.0f) {
+                    dstRow[p] = 0;
+                } else {
+                    const float scaled = src[p] * invScale[p];
+                    int32_t q = static_cast<int32_t>(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+                    if (q > 127) q = 127;
+                    if (q < -127) q = -127;
+                    dstRow[p] = static_cast<BubbleStripQ8Elem>(q);
+                }
+            }
+            for (; p < padPlen; ++p) {
+                dstRow[p] = 0;
+            }
+        }
+        for (int32_t k = blkC; k < 8; ++k) {
+            memset(chunkTmp[k], 0, padPlen * sizeof(BubbleStripQ8Elem));
+        }
+
+        // Transpose 8 x (nBlocks4 * 4) -> dstQ8Strip[b, c8, 4, 8]:
+        for (size_t b = 0u; b < nBlocks4; ++b) {
+            BubbleStripQ8Elem* dstBlk = dstQ8Strip + (b * nChunks8 + c8) * 32u;
+            const size_t p0 = b * 4u;
+#if defined(__wasm_simd128__)
+            const v128_t v01 = wasm_v128_load64_lane(chunkTmp[1] + p0, wasm_v128_load64_zero(chunkTmp[0] + p0), 1);
+            const v128_t v23 = wasm_v128_load64_lane(chunkTmp[3] + p0, wasm_v128_load64_zero(chunkTmp[2] + p0), 1);
+            const v128_t v45 = wasm_v128_load64_lane(chunkTmp[5] + p0, wasm_v128_load64_zero(chunkTmp[4] + p0), 1);
+            const v128_t v67 = wasm_v128_load64_lane(chunkTmp[7] + p0, wasm_v128_load64_zero(chunkTmp[6] + p0), 1);
+            const v128_t t0 = wasm_i16x8_shuffle(v01, v23, 0, 4, 8, 12, 1, 5, 9, 13);
+            const v128_t t1 = wasm_i16x8_shuffle(v01, v23, 2, 6, 10, 14, 3, 7, 11, 15);
+            const v128_t t2 = wasm_i16x8_shuffle(v45, v67, 0, 4, 8, 12, 1, 5, 9, 13);
+            const v128_t t3 = wasm_i16x8_shuffle(v45, v67, 2, 6, 10, 14, 3, 7, 11, 15);
+            wasm_v128_store(dstBlk + 0u, wasm_i64x2_shuffle(t0, t2, 0, 2));
+            wasm_v128_store(dstBlk + 8u, wasm_i64x2_shuffle(t0, t2, 1, 3));
+            wasm_v128_store(dstBlk + 16u, wasm_i64x2_shuffle(t1, t3, 0, 2));
+            wasm_v128_store(dstBlk + 24u, wasm_i64x2_shuffle(t1, t3, 1, 3));
+#elif defined(__SSE4_1__) || defined(__SSE2__)
+            const __m128i r0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(chunkTmp[0] + p0));
+            const __m128i r1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(chunkTmp[1] + p0));
+            const __m128i r2 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(chunkTmp[2] + p0));
+            const __m128i r3 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(chunkTmp[3] + p0));
+            const __m128i r4 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(chunkTmp[4] + p0));
+            const __m128i r5 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(chunkTmp[5] + p0));
+            const __m128i r6 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(chunkTmp[6] + p0));
+            const __m128i r7 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(chunkTmp[7] + p0));
+            const __m128i u01 = _mm_unpacklo_epi16(r0, r1);
+            const __m128i u23 = _mm_unpacklo_epi16(r2, r3);
+            const __m128i u45 = _mm_unpacklo_epi16(r4, r5);
+            const __m128i u67 = _mm_unpacklo_epi16(r6, r7);
+            const __m128i t0 = _mm_unpacklo_epi32(u01, u23);  // [p0:c0..3, p1:c0..3]
+            const __m128i t1 = _mm_unpackhi_epi32(u01, u23);  // [p2:c0..3, p3:c0..3]
+            const __m128i t2 = _mm_unpacklo_epi32(u45, u67);  // [p0:c4..7, p1:c4..7]
+            const __m128i t3 = _mm_unpackhi_epi32(u45, u67);  // [p2:c4..7, p3:c4..7]
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dstBlk + 0u), _mm_unpacklo_epi64(t0, t2));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dstBlk + 8u), _mm_unpackhi_epi64(t0, t2));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dstBlk + 16u), _mm_unpacklo_epi64(t1, t3));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dstBlk + 24u), _mm_unpackhi_epi64(t1, t3));
+#else
+            for (int32_t k = 0; k < 8; ++k) {
+                const BubbleStripQ8Elem* r = chunkTmp[k] + p0;
+                dstBlk[0u + static_cast<size_t>(k)] = r[0];
+                dstBlk[8u + static_cast<size_t>(k)] = r[1];
+                dstBlk[16u + static_cast<size_t>(k)] = r[2];
+                dstBlk[24u + static_cast<size_t>(k)] = r[3];
+            }
+#endif
+        }
+    }
+}
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+static inline int32_t hsumNeonS32(int32x4_t v) noexcept {
+    alignas(16) int32_t tmp[4];
+    vst1q_s32(tmp, v);
+    return (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+}
+#elif defined(__wasm_simd128__)
+static inline v128_t hsum4WasmS32(v128_t a0, v128_t a1, v128_t a2, v128_t a3) noexcept {
+    const v128_t s01 = wasm_i32x4_add(
+        wasm_i32x4_shuffle(a0, a1, 0, 2, 4, 6),
+        wasm_i32x4_shuffle(a0, a1, 1, 3, 5, 7));
+    const v128_t s23 = wasm_i32x4_add(
+        wasm_i32x4_shuffle(a2, a3, 0, 2, 4, 6),
+        wasm_i32x4_shuffle(a2, a3, 1, 3, 5, 7));
+    return wasm_i32x4_add(
+        wasm_i32x4_shuffle(s01, s23, 0, 2, 4, 6),
+        wasm_i32x4_shuffle(s01, s23, 1, 3, 5, 7));
+}
+#elif defined(__SSE4_1__) || defined(__SSE2__)
+static inline int32_t hsumSseS32(__m128i v) noexcept {
+    const __m128i hi = _mm_unpackhi_epi64(v, v);
+    const __m128i s2 = _mm_add_epi32(v, hi);
+    const __m128i s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, 1));
+    return _mm_cvtsi128_si32(s1);
+}
+static inline void extendS8ToS16Sse(__m128i v, __m128i* outLo, __m128i* outHi) noexcept {
+#if defined(__SSE4_1__)
+    *outLo = _mm_cvtepi8_epi16(v);
+    *outHi = _mm_cvtepi8_epi16(_mm_srli_si128(v, 8));
+#else
+    const __m128i zero = _mm_setzero_si128();
+    *outLo = _mm_srai_epi16(_mm_unpacklo_epi8(zero, v), 8);
+    *outHi = _mm_srai_epi16(_mm_unpackhi_epi8(zero, v), 8);
+#endif
+}
+#endif
+
+// Register-resident 2oc x 4px W8A8 microkernel (12 v128 regs, zero stack spills, 0 ULP parity).
+static inline void runPw2OcBlock4Q8(
+    const PwQ8Ctx* c,
+    const BubbleStripQ8Elem* xBlock,
+    const float* xScale4,
+    const uint8_t* nf4,
+    size_t blkStart,
+    size_t blkPx,
+    int32_t oc) noexcept {
+    const size_t nChunks8 = (static_cast<size_t>(c->inC) + 7u) >> 3;
+    const size_t planeN = c->planeN;
+    const int8_t* wp = c->pwQ8Packed + static_cast<size_t>(oc) * nChunks8 * 8u;
+    const BubbleStripQ8Elem* xp = xBlock;
+    const float b0 = c->pwB[oc + 0];
+    const float b1 = c->pwB[oc + 1];
+    const float ws0 = c->pwScales[oc + 0];
+    const float ws1 = c->pwScales[oc + 1];
+    const size_t off0 = static_cast<size_t>(oc + 0) * planeN + blkStart;
+    const size_t off1 = static_cast<size_t>(oc + 1) * planeN + blkStart;
+    const float* res0 = c->residualX ? (c->residualX + off0) : nullptr;
+    const float* res1 = c->residualX ? (c->residualX + off1) : nullptr;
+    const uint8_t nfAny = nf4[0] | nf4[1] | nf4[2] | nf4[3];
+
+#if defined(__wasm_simd128__)
+    v128_t a00 = wasm_i32x4_splat(0);
+    v128_t a01 = a00;
+    v128_t a02 = a00;
+    v128_t a03 = a00;
+    v128_t a10 = a00;
+    v128_t a11 = a00;
+    v128_t a12 = a00;
+    v128_t a13 = a00;
+    for (size_t c8 = 0u; c8 < nChunks8; ++c8) {
+        const v128_t wPair = wasm_v128_load(wp);
+        wp += 16u;
+        const v128_t w0 = wasm_i16x8_extend_low_i8x16(wPair);
+        const v128_t w1 = wasm_i16x8_extend_high_i8x16(wPair);
+
+        const v128_t x0 = wasm_v128_load(xp + 0u);
+        a00 = wasm_i32x4_add(a00, wasm_i32x4_dot_i16x8(x0, w0));
+        a10 = wasm_i32x4_add(a10, wasm_i32x4_dot_i16x8(x0, w1));
+
+        const v128_t x1 = wasm_v128_load(xp + 8u);
+        a01 = wasm_i32x4_add(a01, wasm_i32x4_dot_i16x8(x1, w0));
+        a11 = wasm_i32x4_add(a11, wasm_i32x4_dot_i16x8(x1, w1));
+
+        const v128_t x2 = wasm_v128_load(xp + 16u);
+        a02 = wasm_i32x4_add(a02, wasm_i32x4_dot_i16x8(x2, w0));
+        a12 = wasm_i32x4_add(a12, wasm_i32x4_dot_i16x8(x2, w1));
+
+        const v128_t x3 = wasm_v128_load(xp + 24u);
+        xp += 32u;
+        a03 = wasm_i32x4_add(a03, wasm_i32x4_dot_i16x8(x3, w0));
+        a13 = wasm_i32x4_add(a13, wasm_i32x4_dot_i16x8(x3, w1));
+    }
+
+    const v128_t dot0 = hsum4WasmS32(a00, a01, a02, a03);
+    const v128_t dot1 = hsum4WasmS32(a10, a11, a12, a13);
+    const v128_t vXS = wasm_v128_load(xScale4);
+    v128_t v0 = wasm_f32x4_add(
+        wasm_f32x4_splat(b0),
+        wasm_f32x4_mul(wasm_f32x4_convert_i32x4(dot0), wasm_f32x4_mul(vXS, wasm_f32x4_splat(ws0))));
+    v128_t v1 = wasm_f32x4_add(
+        wasm_f32x4_splat(b1),
+        wasm_f32x4_mul(wasm_f32x4_convert_i32x4(dot1), wasm_f32x4_mul(vXS, wasm_f32x4_splat(ws1))));
+
+    if (__builtin_expect(nfAny != 0u, 0)) {
+        alignas(16) float t0[4];
+        alignas(16) float t1[4];
+        wasm_v128_store(t0, v0);
+        wasm_v128_store(t1, v1);
+        const float qnan = quietNanF();
+        for (size_t j = 0u; j < 4u; ++j) {
+            if (nf4[j] != 0u) {
+                t0[j] = qnan;
+                t1[j] = qnan;
+            }
+        }
+        v0 = wasm_v128_load(t0);
+        v1 = wasm_v128_load(t1);
+    }
+    if (__builtin_expect(blkPx == 4u, 1)) {
+        storePwBlock4WasmFull(c->out + off0, res0, v0, c->mode);
+        storePwBlock4WasmFull(c->out + off1, res1, v1, c->mode);
+        return;
+    }
+    alignas(16) float out0[4];
+    alignas(16) float out1[4];
+    wasm_v128_store(out0, v0);
+    wasm_v128_store(out1, v1);
+    storePwBlock8(c->out + off0, res0, out0, blkPx, c->mode);
+    storePwBlock8(c->out + off1, res1, out1, blkPx, c->mode);
+#else
+    int32_t d0[4] = {0, 0, 0, 0};
+    int32_t d1[4] = {0, 0, 0, 0};
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    int32x4_t a00 = vdupq_n_s32(0), a01 = a00, a02 = a00, a03 = a00;
+    int32x4_t a10 = a00, a11 = a00, a12 = a00, a13 = a00;
+    size_t c8 = 0u;
+    for (; c8 + 2u <= nChunks8; c8 += 2u) {
+        const int8x16_t wA = vld1q_s8(wp + 0u);
+        const int8x16_t wB = vld1q_s8(wp + 16u);
+        wp += 32u;
+        const int8x8_t w0A = vget_low_s8(wA), w1A = vget_high_s8(wA);
+        const int8x8_t w0B = vget_low_s8(wB), w1B = vget_high_s8(wB);
+
+        const int8x16_t x01A = vld1q_s8(xp + 0u);
+        const int8x16_t x23A = vld1q_s8(xp + 16u);
+        const int8x16_t x01B = vld1q_s8(xp + 32u);
+        const int8x16_t x23B = vld1q_s8(xp + 48u);
+        xp += 64u;
+
+        a00 = vpadalq_s16(a00, vmlal_s8(vmull_s8(vget_low_s8(x01A), w0A), vget_low_s8(x01B), w0B));
+        a10 = vpadalq_s16(a10, vmlal_s8(vmull_s8(vget_low_s8(x01A), w1A), vget_low_s8(x01B), w1B));
+        a01 = vpadalq_s16(a01, vmlal_s8(vmull_s8(vget_high_s8(x01A), w0A), vget_high_s8(x01B), w0B));
+        a11 = vpadalq_s16(a11, vmlal_s8(vmull_s8(vget_high_s8(x01A), w1A), vget_high_s8(x01B), w1B));
+        a02 = vpadalq_s16(a02, vmlal_s8(vmull_s8(vget_low_s8(x23A), w0A), vget_low_s8(x23B), w0B));
+        a12 = vpadalq_s16(a12, vmlal_s8(vmull_s8(vget_low_s8(x23A), w1A), vget_low_s8(x23B), w1B));
+        a03 = vpadalq_s16(a03, vmlal_s8(vmull_s8(vget_high_s8(x23A), w0A), vget_high_s8(x23B), w0B));
+        a13 = vpadalq_s16(a13, vmlal_s8(vmull_s8(vget_high_s8(x23A), w1A), vget_high_s8(x23B), w1B));
+    }
+    if (c8 < nChunks8) {
+        const int8x16_t wA = vld1q_s8(wp);
+        const int8x8_t w0A = vget_low_s8(wA), w1A = vget_high_s8(wA);
+        const int8x16_t x01A = vld1q_s8(xp + 0u);
+        const int8x16_t x23A = vld1q_s8(xp + 16u);
+        a00 = vpadalq_s16(a00, vmull_s8(vget_low_s8(x01A), w0A));
+        a10 = vpadalq_s16(a10, vmull_s8(vget_low_s8(x01A), w1A));
+        a01 = vpadalq_s16(a01, vmull_s8(vget_high_s8(x01A), w0A));
+        a11 = vpadalq_s16(a11, vmull_s8(vget_high_s8(x01A), w1A));
+        a02 = vpadalq_s16(a02, vmull_s8(vget_low_s8(x23A), w0A));
+        a12 = vpadalq_s16(a12, vmull_s8(vget_low_s8(x23A), w1A));
+        a03 = vpadalq_s16(a03, vmull_s8(vget_high_s8(x23A), w0A));
+        a13 = vpadalq_s16(a13, vmull_s8(vget_high_s8(x23A), w1A));
+    }
+    d0[0] = hsumNeonS32(a00);
+    d0[1] = hsumNeonS32(a01);
+    d0[2] = hsumNeonS32(a02);
+    d0[3] = hsumNeonS32(a03);
+    d1[0] = hsumNeonS32(a10);
+    d1[1] = hsumNeonS32(a11);
+    d1[2] = hsumNeonS32(a12);
+    d1[3] = hsumNeonS32(a13);
+#elif defined(__SSE4_1__) || defined(__SSE2__)
+    __m128i a00 = _mm_setzero_si128(), a01 = a00, a02 = a00, a03 = a00;
+    __m128i a10 = a00, a11 = a00, a12 = a00, a13 = a00;
+    for (size_t c8 = 0u; c8 < nChunks8; ++c8) {
+        __m128i w0, w1;
+        extendS8ToS16Sse(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wp)), &w0, &w1);
+        wp += 16u;
+
+        const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 0u));
+        a00 = _mm_add_epi32(a00, _mm_madd_epi16(x0, w0));
+        a10 = _mm_add_epi32(a10, _mm_madd_epi16(x0, w1));
+
+        const __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 8u));
+        a01 = _mm_add_epi32(a01, _mm_madd_epi16(x1, w0));
+        a11 = _mm_add_epi32(a11, _mm_madd_epi16(x1, w1));
+
+        const __m128i x2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 16u));
+        a02 = _mm_add_epi32(a02, _mm_madd_epi16(x2, w0));
+        a12 = _mm_add_epi32(a12, _mm_madd_epi16(x2, w1));
+
+        const __m128i x3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 24u));
+        xp += 32u;
+        a03 = _mm_add_epi32(a03, _mm_madd_epi16(x3, w0));
+        a13 = _mm_add_epi32(a13, _mm_madd_epi16(x3, w1));
+    }
+    d0[0] = hsumSseS32(a00);
+    d0[1] = hsumSseS32(a01);
+    d0[2] = hsumSseS32(a02);
+    d0[3] = hsumSseS32(a03);
+    d1[0] = hsumSseS32(a10);
+    d1[1] = hsumSseS32(a11);
+    d1[2] = hsumSseS32(a12);
+    d1[3] = hsumSseS32(a13);
+#else
+    for (size_t c8 = 0u; c8 < nChunks8; ++c8) {
+        const int8_t* w0 = wp + 0u;
+        const int8_t* w1 = wp + 8u;
+        wp += 16u;
+        const BubbleStripQ8Elem* x0 = xp + 0u;
+        const BubbleStripQ8Elem* x1 = xp + 8u;
+        const BubbleStripQ8Elem* x2 = xp + 16u;
+        const BubbleStripQ8Elem* x3 = xp + 24u;
+        xp += 32u;
+        for (size_t k = 0u; k < 8u; ++k) {
+            const int32_t vw0 = static_cast<int32_t>(w0[k]);
+            const int32_t vw1 = static_cast<int32_t>(w1[k]);
+            const int32_t vx0 = static_cast<int32_t>(x0[k]);
+            const int32_t vx1 = static_cast<int32_t>(x1[k]);
+            const int32_t vx2 = static_cast<int32_t>(x2[k]);
+            const int32_t vx3 = static_cast<int32_t>(x3[k]);
+            d0[0] += vx0 * vw0;
+            d1[0] += vx0 * vw1;
+            d0[1] += vx1 * vw0;
+            d1[1] += vx1 * vw1;
+            d0[2] += vx2 * vw0;
+            d1[2] += vx2 * vw1;
+            d0[3] += vx3 * vw0;
+            d1[3] += vx3 * vw1;
+        }
+    }
+#endif
+    alignas(16) float out0[4];
+    alignas(16) float out1[4];
+    const float qnan = quietNanF();
+    for (size_t j = 0u; j < blkPx; ++j) {
+        if (nfAny != 0u && nf4[j] != 0u) {
+            out0[j] = qnan;
+            out1[j] = qnan;
+        } else {
+            out0[j] = b0 + static_cast<float>(d0[j]) * (xScale4[j] * ws0);
+            out1[j] = b1 + static_cast<float>(d1[j]) * (xScale4[j] * ws1);
+        }
+    }
+    storePwBlock8(c->out + off0, res0, out0, blkPx, c->mode);
+    storePwBlock8(c->out + off1, res1, out1, blkPx, c->mode);
+#endif
+}
+
+// Tail 1oc x 4px W8A8 microkernel for odd outC.
+static inline void runPw1OcBlock4Q8(
+    const PwQ8Ctx* c,
+    const BubbleStripQ8Elem* xBlock,
+    const float* xScale4,
+    const uint8_t* nf4,
+    size_t blkStart,
+    size_t blkPx,
+    int32_t oc) noexcept {
+    const size_t nChunks8 = (static_cast<size_t>(c->inC) + 7u) >> 3;
+    const size_t planeN = c->planeN;
+    const int8_t* wp = c->pwQ8Packed + static_cast<size_t>(oc) * nChunks8 * 8u;
+    const BubbleStripQ8Elem* xp = xBlock;
+    const float b0 = c->pwB[oc];
+    const float ws0 = c->pwScales[oc];
+    const size_t off0 = static_cast<size_t>(oc) * planeN + blkStart;
+    const float* res0 = c->residualX ? (c->residualX + off0) : nullptr;
+    const uint8_t nfAny = nf4[0] | nf4[1] | nf4[2] | nf4[3];
+
+#if defined(__wasm_simd128__)
+    v128_t a00 = wasm_i32x4_splat(0);
+    v128_t a01 = a00;
+    v128_t a02 = a00;
+    v128_t a03 = a00;
+    for (size_t c8 = 0u; c8 < nChunks8; ++c8) {
+        const v128_t w0 = wasm_i16x8_load8x8(wp);
+        wp += 8u;
+        a00 = wasm_i32x4_add(a00, wasm_i32x4_dot_i16x8(wasm_v128_load(xp + 0u), w0));
+        a01 = wasm_i32x4_add(a01, wasm_i32x4_dot_i16x8(wasm_v128_load(xp + 8u), w0));
+        a02 = wasm_i32x4_add(a02, wasm_i32x4_dot_i16x8(wasm_v128_load(xp + 16u), w0));
+        a03 = wasm_i32x4_add(a03, wasm_i32x4_dot_i16x8(wasm_v128_load(xp + 24u), w0));
+        xp += 32u;
+    }
+    const v128_t dot0 = hsum4WasmS32(a00, a01, a02, a03);
+    v128_t v0 = wasm_f32x4_add(
+        wasm_f32x4_splat(b0),
+        wasm_f32x4_mul(wasm_f32x4_convert_i32x4(dot0),
+                       wasm_f32x4_mul(wasm_v128_load(xScale4), wasm_f32x4_splat(ws0))));
+    if (__builtin_expect(nfAny != 0u, 0)) {
+        alignas(16) float t0[4];
+        wasm_v128_store(t0, v0);
+        const float qnan = quietNanF();
+        for (size_t j = 0u; j < 4u; ++j) {
+            if (nf4[j] != 0u) t0[j] = qnan;
+        }
+        v0 = wasm_v128_load(t0);
+    }
+    if (__builtin_expect(blkPx == 4u, 1)) {
+        storePwBlock4WasmFull(c->out + off0, res0, v0, c->mode);
+        return;
+    }
+    alignas(16) float out0[4];
+    wasm_v128_store(out0, v0);
+    storePwBlock8(c->out + off0, res0, out0, blkPx, c->mode);
+#else
+    int32_t d0[4] = {0, 0, 0, 0};
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    int32x4_t a00 = vdupq_n_s32(0), a01 = a00, a02 = a00, a03 = a00;
+    for (size_t c8 = 0u; c8 < nChunks8; ++c8) {
+        const int8x8_t w0 = vld1_s8(wp);
+        wp += 8u;
+        const int8x16_t x01 = vld1q_s8(xp + 0u);
+        const int8x16_t x23 = vld1q_s8(xp + 16u);
+        xp += 32u;
+        a00 = vpadalq_s16(a00, vmull_s8(vget_low_s8(x01), w0));
+        a01 = vpadalq_s16(a01, vmull_s8(vget_high_s8(x01), w0));
+        a02 = vpadalq_s16(a02, vmull_s8(vget_low_s8(x23), w0));
+        a03 = vpadalq_s16(a03, vmull_s8(vget_high_s8(x23), w0));
+    }
+    d0[0] = hsumNeonS32(a00);
+    d0[1] = hsumNeonS32(a01);
+    d0[2] = hsumNeonS32(a02);
+    d0[3] = hsumNeonS32(a03);
+#elif defined(__SSE4_1__) || defined(__SSE2__)
+    __m128i a00 = _mm_setzero_si128(), a01 = a00, a02 = a00, a03 = a00;
+    for (size_t c8 = 0u; c8 < nChunks8; ++c8) {
+        __m128i w0, wUnused;
+        extendS8ToS16Sse(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(wp)), &w0, &wUnused);
+        wp += 8u;
+        a00 = _mm_add_epi32(a00, _mm_madd_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 0u)), w0));
+        a01 = _mm_add_epi32(a01, _mm_madd_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 8u)), w0));
+        a02 = _mm_add_epi32(a02, _mm_madd_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 16u)), w0));
+        a03 = _mm_add_epi32(a03, _mm_madd_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp + 24u)), w0));
+        xp += 32u;
+    }
+    d0[0] = hsumSseS32(a00);
+    d0[1] = hsumSseS32(a01);
+    d0[2] = hsumSseS32(a02);
+    d0[3] = hsumSseS32(a03);
+#else
+    for (size_t c8 = 0u; c8 < nChunks8; ++c8) {
+        const int8_t* w0 = wp;
+        wp += 8u;
+        const BubbleStripQ8Elem* x0 = xp + 0u;
+        const BubbleStripQ8Elem* x1 = xp + 8u;
+        const BubbleStripQ8Elem* x2 = xp + 16u;
+        const BubbleStripQ8Elem* x3 = xp + 24u;
+        xp += 32u;
+        for (size_t k = 0u; k < 8u; ++k) {
+            const int32_t vw0 = static_cast<int32_t>(w0[k]);
+            d0[0] += static_cast<int32_t>(x0[k]) * vw0;
+            d0[1] += static_cast<int32_t>(x1[k]) * vw0;
+            d0[2] += static_cast<int32_t>(x2[k]) * vw0;
+            d0[3] += static_cast<int32_t>(x3[k]) * vw0;
+        }
+    }
+#endif
+    alignas(16) float out0[4];
+    const float qnan = quietNanF();
+    for (size_t j = 0u; j < blkPx; ++j) {
+        out0[j] = (nfAny != 0u && nf4[j] != 0u)
+                      ? qnan
+                      : (b0 + static_cast<float>(d0[j]) * (xScale4[j] * ws0));
+    }
+    storePwBlock8(c->out + off0, res0, out0, blkPx, c->mode);
+#endif
+}
+
+static void pointwiseConv1x1Q8(
+    const PwQ8Ctx* c,
+    const int8_t* stripQ8Bytes,
+    const float* xScale,
+    const uint8_t* nf,
+    size_t stripStart,
+    size_t plen,
+    int32_t ocStart,
+    int32_t ocEnd) noexcept {
+    const BubbleStripQ8Elem* stripQ8 = reinterpret_cast<const BubbleStripQ8Elem*>(stripQ8Bytes);
+    const size_t nChunks8 = (static_cast<size_t>(c->inC) + 7u) >> 3;
+    const size_t blockStride = nChunks8 * 32u;
+    const size_t nBlocks4 = (plen + 3u) >> 2;
+    const size_t ocSpan = static_cast<size_t>(ocEnd - ocStart);
+    const bool largeWeights = (ocSpan * nChunks8 * 8u) > 65536u;
+
+    if (largeWeights) {
+        int32_t oc = ocStart;
+        for (; oc + 2 <= ocEnd; oc += 2) {
+            for (size_t b = 0u; b < nBlocks4; ++b) {
+                const size_t blkOff = b * 4u;
+                const size_t rem = plen - blkOff;
+                const size_t blkPx = rem < 4u ? rem : 4u;
+                runPw2OcBlock4Q8(
+                    c, stripQ8 + b * blockStride, xScale + blkOff, nf + blkOff,
+                    stripStart + blkOff, blkPx, oc);
+            }
+        }
+        for (; oc < ocEnd; ++oc) {
+            for (size_t b = 0u; b < nBlocks4; ++b) {
+                const size_t blkOff = b * 4u;
+                const size_t rem = plen - blkOff;
+                const size_t blkPx = rem < 4u ? rem : 4u;
+                runPw1OcBlock4Q8(
+                    c, stripQ8 + b * blockStride, xScale + blkOff, nf + blkOff,
+                    stripStart + blkOff, blkPx, oc);
+            }
+        }
+    } else {
+        for (size_t b = 0u; b < nBlocks4; ++b) {
+            const size_t blkOff = b * 4u;
+            const size_t rem = plen - blkOff;
+            const size_t blkPx = rem < 4u ? rem : 4u;
+            const BubbleStripQ8Elem* xBlk = stripQ8 + b * blockStride;
+            const float* xsBlk = xScale + blkOff;
+            const uint8_t* nfBlk = nf + blkOff;
+            int32_t oc = ocStart;
+            for (; oc + 2 <= ocEnd; oc += 2) {
+                runPw2OcBlock4Q8(c, xBlk, xsBlk, nfBlk, stripStart + blkOff, blkPx, oc);
+            }
+            for (; oc < ocEnd; ++oc) {
+                runPw1OcBlock4Q8(c, xBlk, xsBlk, nfBlk, stripStart + blkOff, blkPx, oc);
+            }
+        }
+    }
+}
+
+static void pwWorkerByTileQ8(void* rawCtx, int32_t stripIdx, int32_t workerId) noexcept {
+    const PwQ8Ctx* c = static_cast<const PwQ8Ctx*>(rawCtx);
+    if (c->cancel->cancelled()) return;
+    const size_t stripStart = static_cast<size_t>(stripIdx) * kPwStripPx;
+    if (stripStart >= c->planeN) return;
+    const size_t rem = c->planeN - stripStart;
+    const size_t plen = rem < kPwStripPx ? rem : kPwStripPx;
+    float* workerFloat = c->stripFloatPool + static_cast<size_t>(workerId) * c->stripFloatStrideFloats;
+    int8_t* workerQ8 = c->stripQ8Pool + static_cast<size_t>(workerId) * c->stripQ8StrideBytes;
+    float* workerScale = c->stripScalePool + static_cast<size_t>(workerId) * kPwStripPx;
+    uint8_t* workerNf = c->stripNonFinitePool + static_cast<size_t>(workerId) * kPwStripPx;
+    packChwStrip4Q8(c, stripStart, plen, workerFloat, workerQ8, workerScale, workerNf);
+    pointwiseConv1x1Q8(c, workerQ8, workerScale, workerNf, stripStart, plen, 0, c->outC);
+}
+
+static void pwWorkerByOcGroupQ8(void* rawCtx, int32_t groupIdx, int32_t workerId) noexcept {
+    const PwQ8Ctx* c = static_cast<const PwQ8Ctx*>(rawCtx);
+    if (c->cancel->cancelled()) return;
+    const int32_t ocStart = groupIdx * 4;
+    if (ocStart >= c->outC) return;
+    const int32_t ocEnd = minI32(c->outC, ocStart + 4);
+    float* workerFloat = c->stripFloatPool + static_cast<size_t>(workerId) * c->stripFloatStrideFloats;
+    int8_t* workerQ8 = c->stripQ8Pool + static_cast<size_t>(workerId) * c->stripQ8StrideBytes;
+    float* workerScale = c->stripScalePool + static_cast<size_t>(workerId) * kPwStripPx;
+    uint8_t* workerNf = c->stripNonFinitePool + static_cast<size_t>(workerId) * kPwStripPx;
+    for (size_t stripStart = 0u; stripStart < c->planeN; stripStart += kPwStripPx) {
+        const size_t rem = c->planeN - stripStart;
+        const size_t plen = rem < kPwStripPx ? rem : kPwStripPx;
+        packChwStrip4Q8(c, stripStart, plen, workerFloat, workerQ8, workerScale, workerNf);
+        pointwiseConv1x1Q8(c, workerQ8, workerScale, workerNf, stripStart, plen, ocStart, ocEnd);
+    }
+}
+
+static BubbleStatusC runPwTiledQ8(const PwQ8Ctx& ctx) noexcept {
+    if (ctx.cancel->cancelled()) return BUBBLE_STATUS_CANCELED;
+    const int32_t numStrips = static_cast<int32_t>((ctx.planeN + kPwStripPx - 1u) / kPwStripPx);
+    if (numStrips >= kMaxPoolThreads || ctx.outC < 8) {
+        parallelFor(numStrips, &pwWorkerByTileQ8, const_cast<PwQ8Ctx*>(&ctx));
+    } else {
+        const int32_t numGroups = (ctx.outC + 3) / 4;
+        parallelFor(numGroups, &pwWorkerByOcGroupQ8, const_cast<PwQ8Ctx*>(&ctx));
+    }
+    return ctx.cancel->cancelled() ? BUBBLE_STATUS_CANCELED : BUBBLE_STATUS_OK;
+}
+
 // DSResBlock(ch, dilation):
 //   y = SiLU(DWConv3x3(x, s=1, p=dilation, d=dilation))  -> dwBuf[ch, h, w]
 //   h = PWConv1x1_Linear(y)
@@ -2148,6 +3216,232 @@ static BubbleStatusC dsConvBlock(
         nullptr, inC, outC, outPlaneN, pwW, pwWPacked4, pwB, stripBufPool, stripStrideFloats, out, 0, &cancel
     };
     return runPwTiled(pwCtx);
+}
+
+// Arch=5 DSResBlock with parallel 15x1 + 1x15 StripDW (enc1_res & enc2_res):
+//   dwPreAct = (dw3x3_linear(x) + strip15x1_linear(x)) + strip1x15_linear(x)
+//   dwBuf    = SiLU(dwPreAct)
+//   out      = SiLU(x + PWConv1x1(dwBuf))  [FP32 when quantMode==1, W8A8 when quantMode==2]
+struct DsResStripDwCtx {
+    const float* x;
+    int32_t h;
+    int32_t w;
+    const float* dwW;
+    const float* dwB;
+    const float* stripVW;
+    const float* stripVB;
+    const float* stripHW;
+    const float* stripHB;
+    float* dwBuf;
+    const CancelProbe* cancel;
+};
+
+static void dsResStripDwWorker(void* rawCtx, int32_t ic, int32_t /*workerId*/) noexcept {
+    DsResStripDwCtx* c = static_cast<DsResStripDwCtx*>(rawCtx);
+    if (c->cancel->cancelled()) return;
+    const size_t planeN = static_cast<size_t>(c->h) * static_cast<size_t>(c->w);
+    const float* srcPlane = c->x + static_cast<size_t>(ic) * planeN;
+    float* dstPlane = c->dwBuf + static_cast<size_t>(ic) * planeN;
+    dwConv3x3LinearPlane(srcPlane, c->h, c->w, 1, 1, c->dwW + static_cast<size_t>(ic) * 9u, c->dwB[ic], dstPlane);
+    stripDw15x1AddPlane(srcPlane, c->h, c->w, c->stripVW + static_cast<size_t>(ic) * 15u, c->stripVB[ic], dstPlane);
+    stripDw1x15AddPlane(srcPlane, c->h, c->w, c->stripHW + static_cast<size_t>(ic) * 15u, c->stripHB[ic], dstPlane);
+    applySiluPlane(dstPlane, planeN);
+}
+
+static BubbleStatusC dsResBlockQ8(
+    const float* x,
+    int32_t ch,
+    int32_t h,
+    int32_t w,
+    int32_t dilation,
+    const float* dwW,
+    const float* dwB,
+    const int8_t* pwQ8Packed,
+    const float* pwScales,
+    const float* pwB,
+    float* dwBuf,
+    float* stripFloatPool,
+    size_t stripFloatStrideFloats,
+    int8_t* stripQ8Pool,
+    size_t stripQ8StrideBytes,
+    float* stripScalePool,
+    uint8_t* stripNfPool,
+    float* out,
+    const CancelProbe& cancel) noexcept {
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+    const size_t planeN = static_cast<size_t>(h) * static_cast<size_t>(w);
+
+    DsResDwCtx dwCtx{x, h, w, dilation, dwW, dwB, dwBuf, &cancel};
+    parallelFor(ch, &dsResDwWorker, &dwCtx);
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+
+    PwQ8Ctx pwCtx{
+        dwBuf, ch, nullptr, 0, nullptr, 0,
+        x, ch, ch, planeN, pwQ8Packed, pwScales, pwB,
+        stripFloatPool, stripFloatStrideFloats,
+        stripQ8Pool, stripQ8StrideBytes, stripScalePool, stripNfPool, out, 1, &cancel
+    };
+    return runPwTiledQ8(pwCtx);
+}
+
+static BubbleStatusC dsResBlockWithStripFp32(
+    const float* x,
+    int32_t ch,
+    int32_t h,
+    int32_t w,
+    const float* dwW,
+    const float* dwB,
+    const float* stripVW,
+    const float* stripVB,
+    const float* stripHW,
+    const float* stripHB,
+    const float* pwW,
+    const float* pwWPacked4,
+    const float* pwB,
+    float* dwBuf,
+    float* stripBufPool,
+    size_t stripStrideFloats,
+    float* out,
+    const CancelProbe& cancel) noexcept {
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+    const size_t planeN = static_cast<size_t>(h) * static_cast<size_t>(w);
+
+    DsResStripDwCtx dwCtx{x, h, w, dwW, dwB, stripVW, stripVB, stripHW, stripHB, dwBuf, &cancel};
+    parallelFor(ch, &dsResStripDwWorker, &dwCtx);
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+
+    PwTiledCtx pwCtx{
+        dwBuf, ch, nullptr, 0, nullptr, 0,
+        x, ch, ch, planeN, pwW, pwWPacked4, pwB, stripBufPool, stripStrideFloats, out, 1, &cancel
+    };
+    return runPwTiled(pwCtx);
+}
+
+static BubbleStatusC dsResBlockWithStripQ8(
+    const float* x,
+    int32_t ch,
+    int32_t h,
+    int32_t w,
+    const float* dwW,
+    const float* dwB,
+    const float* stripVW,
+    const float* stripVB,
+    const float* stripHW,
+    const float* stripHB,
+    const int8_t* pwQ8Packed,
+    const float* pwScales,
+    const float* pwB,
+    float* dwBuf,
+    float* stripFloatPool,
+    size_t stripFloatStrideFloats,
+    int8_t* stripQ8Pool,
+    size_t stripQ8StrideBytes,
+    float* stripScalePool,
+    uint8_t* stripNfPool,
+    float* out,
+    const CancelProbe& cancel) noexcept {
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+    const size_t planeN = static_cast<size_t>(h) * static_cast<size_t>(w);
+
+    DsResStripDwCtx dwCtx{x, h, w, dwW, dwB, stripVW, stripVB, stripHW, stripHB, dwBuf, &cancel};
+    parallelFor(ch, &dsResStripDwWorker, &dwCtx);
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+
+    PwQ8Ctx pwCtx{
+        dwBuf, ch, nullptr, 0, nullptr, 0,
+        x, ch, ch, planeN, pwQ8Packed, pwScales, pwB,
+        stripFloatPool, stripFloatStrideFloats,
+        stripQ8Pool, stripQ8StrideBytes, stripScalePool, stripNfPool, out, 1, &cancel
+    };
+    return runPwTiledQ8(pwCtx);
+}
+
+static BubbleStatusC dsConvBlockQ8(
+    const float* inA,
+    int32_t cA,
+    int32_t aH,
+    int32_t aW,
+    bool upsampleA2x,
+    const float* inB,
+    int32_t cB,
+    int32_t outC,
+    int32_t stride,
+    const float* dwW,
+    const float* dwB,
+    const int8_t* pwQ8Packed,
+    const float* pwScales,
+    const float* pwB,
+    float* upPlaneSlots,
+    float* dwBuf,
+    float* stripFloatPool,
+    size_t stripFloatStrideFloats,
+    int8_t* stripQ8Pool,
+    size_t stripQ8StrideBytes,
+    float* stripScalePool,
+    uint8_t* stripNfPool,
+    float* out,
+    const CancelProbe& cancel) noexcept {
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+    const int32_t inC = cA + cB;
+    const int32_t inH = upsampleA2x ? (aH * 2) : aH;
+    const int32_t inW = upsampleA2x ? (aW * 2) : aW;
+    const int32_t outH = (stride == 2) ? (inH / 2) : inH;
+    const int32_t outW = (stride == 2) ? (inW / 2) : inW;
+    const size_t inPlaneN = static_cast<size_t>(inH) * static_cast<size_t>(inW);
+    const size_t outPlaneN = static_cast<size_t>(outH) * static_cast<size_t>(outW);
+
+    DsConvDwCtx dwCtx{
+        inA, cA, aH, aW, upsampleA2x, inB, inH, inW, stride,
+        dwW, dwB, upPlaneSlots, inPlaneN, dwBuf, outPlaneN, &cancel
+    };
+    parallelFor(inC, &dsConvDwWorker, &dwCtx);
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+
+    PwQ8Ctx pwCtx{
+        dwBuf, inC, nullptr, 0, nullptr, 0,
+        nullptr, inC, outC, outPlaneN, pwQ8Packed, pwScales, pwB,
+        stripFloatPool, stripFloatStrideFloats,
+        stripQ8Pool, stripQ8StrideBytes, stripScalePool, stripNfPool, out, 0, &cancel
+    };
+    return runPwTiledQ8(pwCtx);
+}
+
+static BubbleStatusC refineProj1x1SiluQ8(
+    const float* u1,
+    int32_t cU1,
+    const float* s0,
+    int32_t cS0,
+    const float* rawX,
+    int32_t cRaw,
+    int32_t outC,
+    int32_t S,
+    const int8_t* pwQ8Packed,
+    const float* pwScales,
+    const float* pwB,
+    float* upBufScratch,
+    float* stripFloatPool,
+    size_t stripFloatStrideFloats,
+    int8_t* stripQ8Pool,
+    size_t stripQ8StrideBytes,
+    float* stripScalePool,
+    uint8_t* stripNfPool,
+    float* out,
+    const CancelProbe& cancel) noexcept {
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+    const int32_t halfS = S / 2;
+    const size_t planeN = static_cast<size_t>(S) * static_cast<size_t>(S);
+
+    RefineUpCtx upCtx{u1, halfS, upBufScratch, &cancel};
+    parallelFor(cU1, &refineUpWorker, &upCtx);
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+
+    PwQ8Ctx pwCtx{
+        upBufScratch, cU1, s0, cS0, rawX, cRaw,
+        nullptr, cU1 + cS0 + cRaw, outC, planeN, pwQ8Packed, pwScales, pwB,
+        stripFloatPool, stripFloatStrideFloats,
+        stripQ8Pool, stripQ8StrideBytes, stripScalePool, stripNfPool, out, 0, &cancel
+    };
+    return runPwTiledQ8(pwCtx);
 }
 
 // -----------------------------------------------------------------------------
@@ -3046,6 +4340,7 @@ static bool computeArenaRequirements(
     uint16_t cr,
     uint16_t inChannels,
     uint16_t dAttn,
+    uint16_t quantMode,
     size_t* outSkip,
     size_t* outWorkA,
     size_t* outWorkB,
@@ -3054,7 +4349,9 @@ static bool computeArenaRequirements(
     size_t* outMhsaQkv,
     size_t* outMhsaOut,
     size_t* outMhsaScores,
-    size_t* outStrip) noexcept {
+    size_t* outStrip,
+    size_t* outStripQ8,
+    size_t* outStripQ8Scale) noexcept {
     if (!isSupportedModelSize(static_cast<int32_t>(inputSize))) return false;
     if (dAttn > 128u || (dAttn > 0u && (dAttn < 16u || (dAttn & 3u) != 0u))) return false;
     const size_t s0 = static_cast<size_t>(inputSize);
@@ -3139,6 +4436,22 @@ static bool computeArenaRequirements(
         return false;
     }
 
+    size_t needStripQ8 = 0u;
+    size_t needStripQ8Scale = 0u;
+    if (quantMode == 2u) {
+        size_t maxPwInCPad8 = 0u;
+        size_t q8ElemsPerWorker = 0u;
+        size_t q8BytesPerWorker = 0u;
+        if (addOverflowSize(maxPwInC, 7u, &maxPwInCPad8)) return false;
+        maxPwInCPad8 &= ~static_cast<size_t>(7u);
+        if (mulOverflowSize(kPwStripPx, maxPwInCPad8, &q8ElemsPerWorker) ||
+            mulOverflowSize(q8ElemsPerWorker, sizeof(BubbleStripQ8Elem), &q8BytesPerWorker) ||
+            mulOverflowSize(static_cast<size_t>(kMaxPoolThreads), q8BytesPerWorker, &needStripQ8) ||
+            mulOverflowSize(static_cast<size_t>(kMaxPoolThreads), kPwStripPx, &needStripQ8Scale)) {
+            return false;
+        }
+    }
+
     *outSkip = needSkip;
     *outWorkA = needWorkA;
     *outWorkB = needWorkB;
@@ -3148,6 +4461,8 @@ static bool computeArenaRequirements(
     *outMhsaOut = needMhsaOut;
     *outMhsaScores = needMhsaScores;
     *outStrip = needStrip;
+    *outStripQ8 = needStripQ8;
+    *outStripQ8Scale = needStripQ8Scale;
     return true;
 }
 
@@ -3161,13 +4476,19 @@ static BubbleStatusC arenaEnsureCapacities(
     size_t needMhsaQkv,
     size_t needMhsaOut,
     size_t needMhsaScores,
-    size_t needStrip) noexcept {
+    size_t needStrip,
+    size_t needStripQ8,
+    size_t needStripQ8Scale) noexcept {
     if (!arena) return BUBBLE_STATUS_INVALID_ARG;
     const bool mhsaOk = (needMhsaQkv == 0u) ||
                         (arena->mhsaQkv && arena->mhsaOut && arena->mhsaScores &&
                          arena->mhsaQkvCap >= needMhsaQkv &&
                          arena->mhsaOutCap >= needMhsaOut &&
                          arena->mhsaScoresCap >= needMhsaScores);
+    const bool q8Ok = (needStripQ8 == 0u) ||
+                      (arena->stripQ8Buf && arena->stripQ8Scale && arena->stripQ8NonFinite &&
+                       arena->stripQ8Cap >= needStripQ8 &&
+                       arena->stripQ8ScaleCap >= needStripQ8Scale);
     if (arena->allocated &&
         arena->bufSkip && arena->workA && arena->workB && arena->upPlane && arena->dwPlane && arena->stripBuf &&
         arena->skipCap >= needSkip &&
@@ -3176,13 +4497,15 @@ static BubbleStatusC arenaEnsureCapacities(
         arena->upCap >= needUp &&
         arena->dwCap >= needDw &&
         arena->stripCap >= needStrip &&
-        mhsaOk) {
+        mhsaOk &&
+        q8Ok) {
         return BUBBLE_STATUS_OK;
     }
     bubbleMicroUNetArenaFree(arena);
 
     size_t skipBytes = 0u, workABytes = 0u, workBBytes = 0u, upBytes = 0u, dwBytes = 0u;
     size_t mhsaQkvBytes = 0u, mhsaOutBytes = 0u, mhsaScoresBytes = 0u, stripBytes = 0u;
+    size_t stripQ8ScaleBytes = 0u;
     if (mulOverflowSize(needSkip, sizeof(float), &skipBytes) ||
         mulOverflowSize(needWorkA, sizeof(float), &workABytes) ||
         mulOverflowSize(needWorkB, sizeof(float), &workBBytes) ||
@@ -3191,7 +4514,8 @@ static BubbleStatusC arenaEnsureCapacities(
         mulOverflowSize(needMhsaQkv, sizeof(float), &mhsaQkvBytes) ||
         mulOverflowSize(needMhsaOut, sizeof(float), &mhsaOutBytes) ||
         mulOverflowSize(needMhsaScores, sizeof(float), &mhsaScoresBytes) ||
-        mulOverflowSize(needStrip, sizeof(float), &stripBytes)) {
+        mulOverflowSize(needStrip, sizeof(float), &stripBytes) ||
+        mulOverflowSize(needStripQ8Scale, sizeof(float), &stripQ8ScaleBytes)) {
         return BUBBLE_STATUS_OOM;
     }
 
@@ -3206,9 +4530,15 @@ static BubbleStatusC arenaEnsureCapacities(
         arena->mhsaOut = static_cast<float*>(malloc(mhsaOutBytes));
         arena->mhsaScores = static_cast<float*>(malloc(mhsaScoresBytes));
     }
+    if (needStripQ8 > 0u) {
+        arena->stripQ8Buf = static_cast<int8_t*>(malloc(needStripQ8));
+        arena->stripQ8Scale = static_cast<float*>(malloc(stripQ8ScaleBytes));
+        arena->stripQ8NonFinite = static_cast<uint8_t*>(malloc(needStripQ8Scale));
+    }
     if (!arena->bufSkip || !arena->workA || !arena->workB ||
         !arena->upPlane || !arena->dwPlane || !arena->stripBuf ||
-        (needMhsaQkv > 0u && (!arena->mhsaQkv || !arena->mhsaOut || !arena->mhsaScores))) {
+        (needMhsaQkv > 0u && (!arena->mhsaQkv || !arena->mhsaOut || !arena->mhsaScores)) ||
+        (needStripQ8 > 0u && (!arena->stripQ8Buf || !arena->stripQ8Scale || !arena->stripQ8NonFinite))) {
         bubbleMicroUNetArenaFree(arena);
         return BUBBLE_STATUS_OOM;
     }
@@ -3221,6 +4551,8 @@ static BubbleStatusC arenaEnsureCapacities(
     arena->mhsaOutCap = needMhsaOut;
     arena->mhsaScoresCap = needMhsaScores;
     arena->stripCap = needStrip;
+    arena->stripQ8Cap = needStripQ8;
+    arena->stripQ8ScaleCap = needStripQ8Scale;
     arena->allocated = 1u;
     return BUBBLE_STATUS_OK;
 }
@@ -3252,7 +4584,166 @@ static void packPwWeights4Layer(
     }
 }
 
+struct ArchLayerDesc {
+    uint32_t outCh;
+    uint32_t elemsPerOutCh;
+    uint8_t isPw;    // 1 for 1x1 pointwise layers eligible for packed-4 FP32 layout
+    uint8_t isW8A8;  // 1 for heavy intermediate 1x1 PWConv layers run on W8A8 when quantMode==2
+};
+
+constexpr int32_t kArch4MaxLayers = 40;
+constexpr int32_t kArch5MaxLayers = static_cast<int32_t>(BUBBLE_MABM_ARCH_V5_MAX_LAYERS);
+
+static int32_t buildArch4LayerDescs(
+    uint16_t c0,
+    uint16_t c1,
+    uint16_t c2,
+    uint16_t c3,
+    uint16_t cb,
+    uint16_t nBot,
+    uint16_t cr,
+    uint16_t outChannels,
+    uint16_t inChannels,
+    uint16_t dAttn,
+    ArchLayerDesc* outDescs) noexcept {
+    int32_t n = 0;
+    auto pushLayer = [&](uint32_t oc, uint32_t elems, uint8_t isPw, uint8_t isW8A8) noexcept {
+        if (outDescs && n < kArch5MaxLayers) {
+            outDescs[n].outCh = oc;
+            outDescs[n].elemsPerOutCh = elems;
+            outDescs[n].isPw = isPw;
+            outDescs[n].isW8A8 = isW8A8;
+        }
+        ++n;
+    };
+    auto pushDsConv = [&](uint32_t ic, uint32_t oc) noexcept {
+        pushLayer(ic, 9u, 0u, 0u);
+        pushLayer(oc, ic, 1u, 1u);
+    };
+    auto pushDsRes = [&](uint32_t ch) noexcept {
+        pushLayer(ch, 9u, 0u, 0u);
+        pushLayer(ch, ch, 1u, 1u);
+    };
+
+    // Exact locked layer order (37 layers for nBot=3 & dAttn>0; 35 for nBot=3 & dAttn==0):
+    pushLayer(c0, static_cast<uint32_t>(inChannels) * 9u, 0u, 0u);  // enc0_conv
+    pushDsRes(c0);                                                   // enc0_res
+    pushDsConv(c0, c1);                                              // down1
+    pushDsRes(c1);                                                   // enc1_res
+    pushDsConv(c1, c2);                                              // down2
+    pushDsRes(c2);                                                   // enc2_res
+    pushDsConv(c2, c3);                                              // down3
+    pushDsRes(c3);                                                   // enc3_res
+    pushDsConv(c3, cb);                                              // down4
+    for (uint16_t k = 0u; k < nBot; ++k) {
+        pushDsRes(cb);                                               // bot[k]
+    }
+    if (dAttn > 0u) {
+        pushLayer(3u * static_cast<uint32_t>(dAttn), cb, 1u, 0u);    // mhsa_qkv
+        pushLayer(cb, dAttn, 1u, 0u);                                // mhsa_proj
+    }
+    pushDsConv(static_cast<uint32_t>(cb) + static_cast<uint32_t>(c3), c3);  // dec3
+    pushDsConv(static_cast<uint32_t>(c3) + static_cast<uint32_t>(c2), c2);  // dec2
+    pushDsConv(static_cast<uint32_t>(c2) + static_cast<uint32_t>(c1), c1);  // dec1
+    pushLayer(cr, static_cast<uint32_t>(c1) + static_cast<uint32_t>(c0) + static_cast<uint32_t>(inChannels), 1u, 1u);  // refine_proj
+    pushDsRes(cr);                                                   // refine_res1
+    pushDsRes(cr);                                                   // refine_res2
+    pushLayer(outChannels, cr, 0u, 0u);                              // head (outCh <= 3, row-major FP32)
+    return n;
+}
+
+static int32_t buildArch5LayerDescs(
+    uint16_t c0,
+    uint16_t c1,
+    uint16_t c2,
+    uint16_t c3,
+    uint16_t cb,
+    uint16_t nBot,
+    uint16_t cr,
+    uint16_t outChannels,
+    uint16_t inChannels,
+    uint16_t dAttn,
+    ArchLayerDesc* outDescs) noexcept {
+    int32_t n = 0;
+    auto pushLayer = [&](uint32_t oc, uint32_t elems, uint8_t isPw, uint8_t isW8A8) noexcept {
+        if (outDescs && n < kArch5MaxLayers) {
+            outDescs[n].outCh = oc;
+            outDescs[n].elemsPerOutCh = elems;
+            outDescs[n].isPw = isPw;
+            outDescs[n].isW8A8 = isW8A8;
+        }
+        ++n;
+    };
+    auto pushDsConv = [&](uint32_t ic, uint32_t oc) noexcept {
+        pushLayer(ic, 9u, 0u, 0u);
+        pushLayer(oc, ic, 1u, 1u);
+    };
+    auto pushDsRes = [&](uint32_t ch) noexcept {
+        pushLayer(ch, 9u, 0u, 0u);
+        pushLayer(ch, ch, 1u, 1u);
+    };
+    auto pushDsResWithStrip = [&](uint32_t ch) noexcept {
+        pushLayer(ch, 9u, 0u, 0u);   // 3x3 DWConv
+        pushLayer(ch, 15u, 0u, 0u);  // 15x1 vertical StripDW (padY=7)
+        pushLayer(ch, 15u, 0u, 0u);  // 1x15 horizontal StripDW (padX=7)
+        pushLayer(ch, ch, 1u, 1u);   // 1x1 PWConv
+    };
+
+    // Exact locked arch=5 layer order (43 layers for nBot=4 & dAttn>0; 41 for nBot=3 & dAttn>0):
+    pushLayer(c0, static_cast<uint32_t>(inChannels) * 9u, 0u, 0u);  // enc0_conv (FP32)
+    pushDsRes(c0);                                                   // enc0_res
+    pushDsConv(c0, c1);                                              // down1
+    pushDsResWithStrip(c1);                                          // enc1_res (+ enc1_strip_v, enc1_strip_h)
+    pushDsConv(c1, c2);                                              // down2
+    pushDsResWithStrip(c2);                                          // enc2_res (+ enc2_strip_v, enc2_strip_h)
+    pushDsConv(c2, c3);                                              // down3
+    pushDsRes(c3);                                                   // enc3_res
+    pushDsConv(c3, cb);                                              // down4
+    for (uint16_t k = 0u; k < nBot; ++k) {
+        pushDsRes(cb);                                               // bot[k]
+    }
+    if (dAttn > 0u) {
+        pushLayer(3u * static_cast<uint32_t>(dAttn), cb, 1u, 0u);    // mhsa_qkv (FP32)
+        pushLayer(cb, dAttn, 1u, 0u);                                // mhsa_proj (FP32)
+    }
+    pushDsConv(static_cast<uint32_t>(cb) + static_cast<uint32_t>(c3), c3);  // dec3
+    pushDsConv(static_cast<uint32_t>(c3) + static_cast<uint32_t>(c2), c2);  // dec2
+    pushDsConv(static_cast<uint32_t>(c2) + static_cast<uint32_t>(c1), c1);  // dec1
+    pushLayer(cr, static_cast<uint32_t>(c1) + static_cast<uint32_t>(c0) + static_cast<uint32_t>(inChannels), 1u, 1u);  // refine_proj
+    pushDsRes(cr);                                                   // refine_res1
+    pushDsRes(cr);                                                   // refine_res2
+    pushLayer(outChannels, cr, 0u, 0u);                              // head (FP32)
+    return n;
+}
+
+static bool packModelPwWeights4FromDescs(
+    const ArchLayerDesc* descs,
+    int32_t numLayers,
+    const float* weights,
+    uint32_t weightCount,
+    float* dstPacked4) noexcept {
+    size_t wi = 0u;
+    const size_t total = static_cast<size_t>(weightCount);
+    for (int32_t li = 0; li < numLayers; ++li) {
+        const size_t count =
+            static_cast<size_t>(descs[li].outCh) * static_cast<size_t>(descs[li].elemsPerOutCh);
+        if (count > total - wi) return false;
+        if (descs[li].isPw != 0u) {
+            packPwWeights4Layer(
+                weights + wi,
+                static_cast<int32_t>(descs[li].outCh),
+                static_cast<int32_t>(descs[li].elemsPerOutCh),
+                dstPacked4 + wi);
+        } else {
+            memcpy(dstPacked4 + wi, weights + wi, count * sizeof(float));
+        }
+        wi += count;
+    }
+    return wi == total;
+}
+
 static bool packModelPwWeights4(
+    uint32_t archId,
     uint16_t c0,
     uint16_t c1,
     uint16_t c2,
@@ -3266,111 +4757,12 @@ static bool packModelPwWeights4(
     const float* weights,
     uint32_t weightCount,
     float* dstPacked4) noexcept {
-    size_t wi = 0u;
-    const size_t total = static_cast<size_t>(weightCount);
-    auto copyRaw = [&](size_t count) noexcept -> bool {
-        if (count > total - wi) return false;
-        memcpy(dstPacked4 + wi, weights + wi, count * sizeof(float));
-        wi += count;
-        return true;
-    };
-    auto packPw = [&](int32_t outC, int32_t inC) noexcept -> bool {
-        const size_t count = static_cast<size_t>(outC) * static_cast<size_t>(inC);
-        if (count > total - wi) return false;
-        packPwWeights4Layer(weights + wi, outC, inC, dstPacked4 + wi);
-        wi += count;
-        return true;
-    };
-    auto packDsConv = [&](int32_t inC, int32_t outC) noexcept -> bool {
-        return copyRaw(static_cast<size_t>(inC) * 9u) && packPw(outC, inC);
-    };
-    auto packDsRes = [&](int32_t ch) noexcept -> bool {
-        return copyRaw(static_cast<size_t>(ch) * 9u) && packPw(ch, ch);
-    };
-
-    if (!copyRaw(static_cast<size_t>(c0) * static_cast<size_t>(inChannels) * 9u)) return false;
-    if (!packDsRes(c0)) return false;
-    if (!packDsConv(c0, c1) || !packDsRes(c1)) return false;
-    if (!packDsConv(c1, c2) || !packDsRes(c2)) return false;
-    if (!packDsConv(c2, c3) || !packDsRes(c3)) return false;
-    if (!packDsConv(c3, cb)) return false;
-    for (uint16_t k = 0u; k < nBot; ++k) {
-        if (!packDsRes(cb)) return false;
-    }
-    if (dAttn > 0u) {
-        if (!packPw(3 * static_cast<int32_t>(dAttn), cb)) return false;
-        if (!packPw(cb, dAttn)) return false;
-    }
-    if (!packDsConv(static_cast<int32_t>(cb) + static_cast<int32_t>(c3), c3)) return false;
-    if (!packDsConv(static_cast<int32_t>(c3) + static_cast<int32_t>(c2), c2)) return false;
-    if (!packDsConv(static_cast<int32_t>(c2) + static_cast<int32_t>(c1), c1)) return false;
-    if (!packPw(cr, static_cast<int32_t>(c1) + static_cast<int32_t>(c0) + static_cast<int32_t>(inChannels))) return false;
-    if (!packDsRes(cr) || !packDsRes(cr)) return false;
-    if (!packPw(outChannels, cr)) return false;
-    return wi == total;
-}
-
-struct Arch4LayerDesc {
-    uint32_t outCh;
-    uint32_t elemsPerOutCh;
-};
-
-constexpr int32_t kArch4MaxLayers = 40;
-
-static int32_t buildArch4LayerDescs(
-    uint16_t c0,
-    uint16_t c1,
-    uint16_t c2,
-    uint16_t c3,
-    uint16_t cb,
-    uint16_t nBot,
-    uint16_t cr,
-    uint16_t outChannels,
-    uint16_t inChannels,
-    uint16_t dAttn,
-    Arch4LayerDesc* outDescs) noexcept {
-    int32_t n = 0;
-    auto pushLayer = [&](uint32_t oc, uint32_t elems) noexcept {
-        if (outDescs && n < kArch4MaxLayers) {
-            outDescs[n].outCh = oc;
-            outDescs[n].elemsPerOutCh = elems;
-        }
-        ++n;
-    };
-    auto pushDsConv = [&](uint32_t ic, uint32_t oc) noexcept {
-        pushLayer(ic, 9u);
-        pushLayer(oc, ic);
-    };
-    auto pushDsRes = [&](uint32_t ch) noexcept {
-        pushLayer(ch, 9u);
-        pushLayer(ch, ch);
-    };
-
-    // Exact locked layer order (37 layers for nBot=3 & dAttn>0; 35 for nBot=3 & dAttn==0):
-    pushLayer(c0, static_cast<uint32_t>(inChannels) * 9u);  // enc0_conv
-    pushDsRes(c0);                                           // enc0_res
-    pushDsConv(c0, c1);                                      // down1
-    pushDsRes(c1);                                           // enc1_res
-    pushDsConv(c1, c2);                                      // down2
-    pushDsRes(c2);                                           // enc2_res
-    pushDsConv(c2, c3);                                      // down3
-    pushDsRes(c3);                                           // enc3_res
-    pushDsConv(c3, cb);                                      // down4
-    for (uint16_t k = 0u; k < nBot; ++k) {
-        pushDsRes(cb);                                       // bot[k]
-    }
-    if (dAttn > 0u) {
-        pushLayer(3u * static_cast<uint32_t>(dAttn), cb);    // mhsa_qkv
-        pushLayer(cb, dAttn);                                // mhsa_proj
-    }
-    pushDsConv(static_cast<uint32_t>(cb) + static_cast<uint32_t>(c3), c3);  // dec3
-    pushDsConv(static_cast<uint32_t>(c3) + static_cast<uint32_t>(c2), c2);  // dec2
-    pushDsConv(static_cast<uint32_t>(c2) + static_cast<uint32_t>(c1), c1);  // dec1
-    pushLayer(cr, static_cast<uint32_t>(c1) + static_cast<uint32_t>(c0) + static_cast<uint32_t>(inChannels));  // refine_proj
-    pushDsRes(cr);                                           // refine_res1
-    pushDsRes(cr);                                           // refine_res2
-    pushLayer(outChannels, cr);                              // head
-    return n;
+    ArchLayerDesc descs[kArch5MaxLayers];
+    const int32_t numLayers = (archId == BUBBLE_MABM_ARCH_V5_ID)
+                                  ? buildArch5LayerDescs(c0, c1, c2, c3, cb, nBot, cr, outChannels, inChannels, dAttn, descs)
+                                  : buildArch4LayerDescs(c0, c1, c2, c3, cb, nBot, cr, outChannels, inChannels, dAttn, descs);
+    if (numLayers <= 0 || numLayers > kArch5MaxLayers) return false;
+    return packModelPwWeights4FromDescs(descs, numLayers, weights, weightCount, dstPacked4);
 }
 
 }  // namespace
@@ -3529,7 +4921,7 @@ BubbleStatusC bubbleComputeArch4ParamCounts(
     }
     if (quantMode != 0u && quantMode != 1u) return BUBBLE_STATUS_INVALID_ARG;
 
-    Arch4LayerDesc descs[kArch4MaxLayers];
+    ArchLayerDesc descs[kArch4MaxLayers];
     const int32_t numLayers = buildArch4LayerDescs(
         c0, c1, c2, c3, cb, nBot, cr, outChannels, inChannels, dAttn, descs);
     if (numLayers <= 0 || numLayers > kArch4MaxLayers) {
@@ -3582,6 +4974,167 @@ BubbleStatusC bubbleComputeArch4ParamCounts(
     if (outScaleCount) *outScaleCount = static_cast<uint32_t>(scales);
     if (outFileBytes) *outFileBytes = fileBytes;
     return BUBBLE_STATUS_OK;
+}
+
+BubbleStatusC bubbleComputeArch5ParamCounts(
+    uint16_t c0,
+    uint16_t c1,
+    uint16_t c2,
+    uint16_t c3,
+    uint16_t cb,
+    uint16_t nBot,
+    uint16_t cr,
+    uint16_t outChannels,
+    uint16_t inChannels,
+    uint16_t dAttn,
+    uint16_t numHeads,
+    uint16_t quantMode,
+    uint32_t* outWeightCount,
+    uint32_t* outBiasCount,
+    uint32_t* outScaleCount,
+    size_t* outFileBytes) {
+    const uint16_t mainChs[5] = {c0, c1, c2, c3, cb};
+    for (int i = 0; i < 5; ++i) {
+        if (mainChs[i] < 8u || mainChs[i] > 768u || (mainChs[i] & 1u) != 0u) {
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+    }
+    if (nBot < 1u || nBot > 4u) return BUBBLE_STATUS_INVALID_ARG;
+    if (cr < 8u || cr > 128u || (cr & 1u) != 0u) return BUBBLE_STATUS_INVALID_ARG;
+    if (outChannels < 1u || outChannels > 3u) return BUBBLE_STATUS_INVALID_ARG;
+    if (inChannels != 5u) return BUBBLE_STATUS_INVALID_ARG;
+    if (dAttn == 0u) {
+        if (numHeads != 0u) return BUBBLE_STATUS_INVALID_ARG;
+    } else {
+        if (dAttn < 16u || dAttn > 128u || (dAttn & 3u) != 0u) {
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+        if (numHeads != 1u && numHeads != 2u && numHeads != 4u && numHeads != 8u) {
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+        if ((dAttn % numHeads) != 0u) {
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+    }
+    if (quantMode != 1u && quantMode != 2u) return BUBBLE_STATUS_INVALID_ARG;
+
+    ArchLayerDesc descs[kArch5MaxLayers];
+    const int32_t numLayers = buildArch5LayerDescs(
+        c0, c1, c2, c3, cb, nBot, cr, outChannels, inChannels, dAttn, descs);
+    if (numLayers <= 0 || numLayers > kArch5MaxLayers) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+
+    uint64_t w = 0u;
+    uint64_t b = 0u;
+    size_t q8PackedTotal = 0u;
+    size_t fp32Total = 0u;
+    for (int32_t i = 0; i < numLayers; ++i) {
+        const uint64_t oc = static_cast<uint64_t>(descs[i].outCh);
+        const uint64_t elems = static_cast<uint64_t>(descs[i].elemsPerOutCh);
+        const uint64_t lw = oc * elems;
+        if (w > UINT64_MAX - lw || b > UINT64_MAX - oc) {
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+        w += lw;
+        b += oc;
+        if (quantMode == 2u) {
+            if (descs[i].isW8A8 != 0u) {
+                size_t nChunks8 = 0u;
+                size_t paddedRow = 0u;
+                size_t layerQ8Bytes = 0u;
+                if (addOverflowSize(static_cast<size_t>(elems), 7u, &nChunks8)) {
+                    return BUBBLE_STATUS_INVALID_ARG;
+                }
+                nChunks8 >>= 3;
+                if (mulOverflowSize(nChunks8, 8u, &paddedRow) ||
+                    mulOverflowSize(static_cast<size_t>(oc), paddedRow, &layerQ8Bytes) ||
+                    addOverflowSize(q8PackedTotal, layerQ8Bytes, &q8PackedTotal)) {
+                    return BUBBLE_STATUS_INVALID_ARG;
+                }
+            } else {
+                if (lw > static_cast<uint64_t>(SIZE_MAX) ||
+                    addOverflowSize(fp32Total, static_cast<size_t>(lw), &fp32Total)) {
+                    return BUBBLE_STATUS_INVALID_ARG;
+                }
+            }
+        }
+    }
+
+    const uint64_t scales = b;
+    if (w > 0xFFFFFFFFu || b > 0xFFFFFFFFu || scales > 0xFFFFFFFFu) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+
+    size_t wBytes = 0u;
+    size_t bBytes = 0u;
+    size_t sBytes = 0u;
+    size_t payloadBytes = 0u;
+    size_t fileBytes = 0u;
+    if (mulOverflowSize(static_cast<size_t>(w), 1u, &wBytes) ||
+        mulOverflowSize(static_cast<size_t>(b), 4u, &bBytes) ||
+        mulOverflowSize(static_cast<size_t>(scales), 2u, &sBytes) ||
+        addOverflowSize(sBytes, wBytes, &payloadBytes) ||
+        addOverflowSize(payloadBytes, bBytes, &payloadBytes) ||
+        addOverflowSize(BUBBLE_MABM_HEADER_BYTES, payloadBytes, &fileBytes)) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+
+    size_t runtimeBBytes = 0u;
+    if (mulOverflowSize(static_cast<size_t>(b), sizeof(float), &runtimeBBytes)) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+    if (quantMode == 1u) {
+        size_t runtimeWBytes = 0u;
+        if (mulOverflowSize(static_cast<size_t>(w), sizeof(float), &runtimeWBytes)) {
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+    } else {
+        size_t runtimeFp32Bytes = 0u;
+        if (mulOverflowSize(fp32Total, sizeof(float), &runtimeFp32Bytes)) {
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+    }
+
+    if (outWeightCount) *outWeightCount = static_cast<uint32_t>(w);
+    if (outBiasCount) *outBiasCount = static_cast<uint32_t>(b);
+    if (outScaleCount) *outScaleCount = static_cast<uint32_t>(scales);
+    if (outFileBytes) *outFileBytes = fileBytes;
+    return BUBBLE_STATUS_OK;
+}
+
+BubbleStatusC bubbleMicroUNetComputeArch5ParamCounts(
+    uint16_t c0,
+    uint16_t c1,
+    uint16_t c2,
+    uint16_t c3,
+    uint16_t cb,
+    uint16_t nBot,
+    uint16_t cr,
+    uint16_t outChannels,
+    uint16_t inChannels,
+    uint16_t dAttn,
+    uint16_t numHeads,
+    uint16_t quantMode,
+    uint32_t* outWeightCount,
+    uint32_t* outBiasCount,
+    uint32_t* outScaleCount,
+    size_t* outFileBytes) {
+    return bubbleComputeArch5ParamCounts(
+        c0, c1, c2, c3, cb, nBot, cr, outChannels,
+        inChannels, dAttn, numHeads, quantMode,
+        outWeightCount, outBiasCount, outScaleCount, outFileBytes);
+}
+
+size_t bubbleMicroUNetModelResidentWeightBytes(const BubbleMicroUNetModelC* model) {
+    if (!model || !model->loaded) return 0u;
+    size_t total = 0u;
+    if (model->weights) total += model->fp32WeightsCount * sizeof(float);
+    if (model->weightsPacked4) total += static_cast<size_t>(model->weightCount) * sizeof(float);
+    if (model->pwWeightsQ8) total += model->pwWeightsQ8Bytes;
+    if (model->pwScales) total += model->pwScalesCount * sizeof(float);
+    if (model->biases) total += static_cast<size_t>(model->biasCount) * sizeof(float);
+    return total;
 }
 
 void bubbleComputeCornerSafeGeodesicCh4(
@@ -3822,6 +5375,103 @@ BubbleStatusC bubbleMicroUNetRunPw1x1ForTest(
     return runPwTiled(ctx);
 }
 
+BubbleStatusC bubbleMicroUNetRunPw1x1W8A8ForTest(
+    const float* inSeg0,
+    int32_t cSeg0,
+    const float* inSeg1,
+    int32_t cSeg1,
+    const float* inSeg2,
+    int32_t cSeg2,
+    const float* residualX,
+    int32_t outC,
+    size_t planeN,
+    const int8_t* pwQ8RowMajor,
+    const float* pwScales,
+    const float* pwB,
+    int32_t mode,
+    float* out) noexcept {
+    if (!inSeg0 || cSeg0 <= 0 || cSeg1 < 0 || cSeg2 < 0 ||
+        (cSeg1 > 0 && !inSeg1) || (cSeg2 > 0 && !inSeg2) ||
+        outC <= 0 || planeN == 0u || !pwQ8RowMajor || !pwScales || !pwB || !out ||
+        ((mode == 1 || mode == 4) && !residualX)) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+    const int32_t inC = cSeg0 + cSeg1 + cSeg2;
+    for (int32_t oc = 0; oc < outC; ++oc) {
+        if (!isfinite(pwScales[oc]) || !(pwScales[oc] > 0.0f) || !isfinite(pwB[oc])) {
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+    }
+
+    const size_t packedBytes = packedQ8LayerBytes(static_cast<uint32_t>(outC), static_cast<uint32_t>(inC));
+    OwnedPodBuf<int8_t> packedQ8;
+    if (!packedQ8.allocZeroed(packedBytes)) return BUBBLE_STATUS_OOM;
+    if (!packPwWeightsQ8Layer(
+            reinterpret_cast<const uint8_t*>(pwQ8RowMajor), outC, inC, packedQ8.data())) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+
+    const size_t inCPad8 = (static_cast<size_t>(inC) + 7u) & ~static_cast<size_t>(7u);
+    size_t floatPerWorker = 0u;
+    size_t totalFloatStrip = 0u;
+    size_t q8ElemsPerWorker = 0u;
+    size_t q8PerWorker = 0u;
+    size_t totalQ8Strip = 0u;
+    size_t totalScale = 0u;
+    if (mulOverflowSize(kPwStripPx, static_cast<size_t>(inC), &floatPerWorker) ||
+        mulOverflowSize(static_cast<size_t>(kMaxPoolThreads), floatPerWorker, &totalFloatStrip) ||
+        mulOverflowSize(kPwStripPx, inCPad8, &q8ElemsPerWorker) ||
+        mulOverflowSize(q8ElemsPerWorker, sizeof(BubbleStripQ8Elem), &q8PerWorker) ||
+        mulOverflowSize(static_cast<size_t>(kMaxPoolThreads), q8PerWorker, &totalQ8Strip) ||
+        mulOverflowSize(static_cast<size_t>(kMaxPoolThreads), kPwStripPx, &totalScale)) {
+        return BUBBLE_STATUS_OOM;
+    }
+    OwnedPodBuf<float> stripFloat;
+    OwnedPodBuf<int8_t> stripQ8;
+    OwnedPodBuf<float> stripScale;
+    OwnedPodBuf<uint8_t> stripNf;
+    if (!stripFloat.alloc(totalFloatStrip) || !stripQ8.alloc(totalQ8Strip) ||
+        !stripScale.alloc(totalScale) || !stripNf.alloc(totalScale)) {
+        return BUBBLE_STATUS_OOM;
+    }
+
+    const CancelProbe noCancel{nullptr, nullptr, nullptr, 0};
+    PwQ8Ctx ctx{
+        inSeg0, cSeg0, inSeg1, cSeg1, inSeg2, cSeg2,
+        residualX, inC, outC, planeN, packedQ8.data(), pwScales, pwB,
+        stripFloat.data(), floatPerWorker,
+        stripQ8.data(), q8PerWorker, stripScale.data(), stripNf.data(), out, mode, &noCancel
+    };
+    return runPwTiledQ8(ctx);
+}
+
+BubbleStatusC bubbleMicroUNetRunStripDwForTest(
+    const float* src,
+    int32_t ch,
+    int32_t h,
+    int32_t w,
+    const float* stripVW,
+    const float* stripVB,
+    const float* stripHW,
+    const float* stripHB,
+    float* inOutDst) noexcept {
+    if (!src || !stripVW || !stripVB || !stripHW || !stripHB || !inOutDst ||
+        ch <= 0 || h <= 0 || w <= 0) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+    size_t planeN = 0u;
+    if (mulOverflowSize(static_cast<size_t>(h), static_cast<size_t>(w), &planeN)) {
+        return BUBBLE_STATUS_OOM;
+    }
+    for (int32_t c = 0; c < ch; ++c) {
+        const float* sPlane = src + static_cast<size_t>(c) * planeN;
+        float* dPlane = inOutDst + static_cast<size_t>(c) * planeN;
+        stripDw15x1AddPlane(sPlane, h, w, stripVW + static_cast<size_t>(c) * 15u, stripVB[c], dPlane);
+        stripDw1x15AddPlane(sPlane, h, w, stripHW + static_cast<size_t>(c) * 15u, stripHB[c], dPlane);
+    }
+    return BUBBLE_STATUS_OK;
+}
+
 void bubbleMicroUNetModelInit(BubbleMicroUNetModelC* model) {
     if (!model) return;
     memset(model, 0, sizeof(*model));
@@ -3832,6 +5482,8 @@ void bubbleMicroUNetModelFree(BubbleMicroUNetModelC* model) {
     free(model->weights);
     free(model->weightsPacked4);
     free(model->biases);
+    free(model->pwWeightsQ8);
+    free(model->pwScales);
     memset(model, 0, sizeof(*model));
 }
 
@@ -3941,7 +5593,7 @@ BubbleStatusC bubbleMicroUNetModelLoad(
             botDilations[3] = 6u;
         }
         refineDilation2 = 2u;
-    } else if (archId == BUBBLE_MABM_ARCH_V4_ID) {
+    } else if (archId == BUBBLE_MABM_ARCH_V4_ID || archId == BUBBLE_MABM_ARCH_V5_ID) {
         if (!isSupportedModelSize(static_cast<int32_t>(inputSize)) || (inputSize & 15u) != 0u) {
             bubbleMicroUNetModelFree(model);
             return BUBBLE_STATUS_INVALID_ARG;
@@ -3971,9 +5623,15 @@ BubbleStatusC bubbleMicroUNetModelLoad(
         uint32_t expW = 0u;
         uint32_t expB = 0u;
         uint32_t expScales = 0u;
-        if (bubbleComputeArch4ParamCounts(c0, c1, c2, c3, cb, nBot, cr, outChannels,
-                                          inChannels, dAttn, numHeads, quantMode,
-                                          &expW, &expB, &expScales, &expectedFileBytes) != BUBBLE_STATUS_OK) {
+        const BubbleStatusC paramSt =
+            (archId == BUBBLE_MABM_ARCH_V5_ID)
+                ? bubbleComputeArch5ParamCounts(c0, c1, c2, c3, cb, nBot, cr, outChannels,
+                                                inChannels, dAttn, numHeads, quantMode,
+                                                &expW, &expB, &expScales, &expectedFileBytes)
+                : bubbleComputeArch4ParamCounts(c0, c1, c2, c3, cb, nBot, cr, outChannels,
+                                                inChannels, dAttn, numHeads, quantMode,
+                                                &expW, &expB, &expScales, &expectedFileBytes);
+        if (paramSt != BUBBLE_STATUS_OK) {
             bubbleMicroUNetModelFree(model);
             return BUBBLE_STATUS_INVALID_ARG;
         }
@@ -4002,69 +5660,220 @@ BubbleStatusC bubbleMicroUNetModelLoad(
 
     OwnedPodBuf<float> weightsBuf;
     OwnedPodBuf<float> weightsPacked4Buf;
+    OwnedPodBuf<int8_t> pwWeightsQ8Buf;
+    OwnedPodBuf<float> pwScalesBuf;
     OwnedPodBuf<float> biasesBuf;
-    if (!weightsBuf.alloc(static_cast<size_t>(weightCount)) ||
-        !weightsPacked4Buf.alloc(static_cast<size_t>(weightCount)) ||
-        !biasesBuf.alloc(static_cast<size_t>(biasCount))) {
+    if (!biasesBuf.alloc(static_cast<size_t>(biasCount))) {
         bubbleMicroUNetModelFree(model);
         return BUBBLE_STATUS_OOM;
     }
-    float* weights = weightsBuf.data();
     float* biases = biasesBuf.data();
 
+    size_t pwLayerOffset[BUBBLE_MABM_ARCH_V5_MAX_LAYERS];
+    size_t pwLayerScaleOffset[BUBBLE_MABM_ARCH_V5_MAX_LAYERS];
+    size_t fp32LayerOffset[BUBBLE_MABM_ARCH_V5_MAX_LAYERS];
+    for (uint32_t i = 0u; i < BUBBLE_MABM_ARCH_V5_MAX_LAYERS; ++i) {
+        pwLayerOffset[i] = SIZE_MAX;
+        pwLayerScaleOffset[i] = SIZE_MAX;
+        fp32LayerOffset[i] = SIZE_MAX;
+    }
+
+    size_t fp32WeightsCount = 0u;
+    size_t pwWeightsQ8Bytes = 0u;
+    size_t pwScalesCount = 0u;
     const uint8_t* bSrc = nullptr;
-    if (quantMode == 1u) {
-        // W8A32: [scales: scaleCount * u16 FP16 LE][weights: weightCount * int8][biases: biasCount * f32 LE]
-        Arch4LayerDesc descs[kArch4MaxLayers];
-        const int32_t numLayers = buildArch4LayerDescs(
+
+    if (quantMode == 2u) {
+        // W8A8 zero-bloat (arch=5):
+        //   [scales: scaleCount * u16 FP16 LE][weights: weightCount * int8 (-127..127)][biases: biasCount * f32 LE]
+        //   Strictly reject INT8_MIN (-128) in ANY weight byte on load!
+        //   Only non-W8A8 layers (conv0, DW3x3, StripDW, MHSA, head) unpack into `weights`;
+        //   heavy intermediate 1x1 PW layers pack directly into compact `pwWeightsQ8` (zero 8x FP32 bloat!).
+        ArchLayerDesc descs[kArch5MaxLayers];
+        const int32_t numLayers = buildArch5LayerDescs(
             c0, c1, c2, c3, cb, nBot, cr, outChannels, inChannels, dAttn, descs);
-        if (numLayers <= 0 || numLayers > kArch4MaxLayers) {
+        if (numLayers <= 0 || numLayers > kArch5MaxLayers) {
             bubbleMicroUNetModelFree(model);
             return BUBBLE_STATUS_INVALID_ARG;
         }
+
+        for (int32_t li = 0; li < numLayers; ++li) {
+            if (descs[li].isW8A8 != 0u) {
+                const size_t packedB = packedQ8LayerBytes(descs[li].outCh, descs[li].elemsPerOutCh);
+                if (addOverflowSize(pwWeightsQ8Bytes, packedB, &pwWeightsQ8Bytes) ||
+                    addOverflowSize(pwScalesCount, static_cast<size_t>(descs[li].outCh), &pwScalesCount)) {
+                    bubbleMicroUNetModelFree(model);
+                    return BUBBLE_STATUS_OOM;
+                }
+            } else {
+                const size_t cnt =
+                    static_cast<size_t>(descs[li].outCh) * static_cast<size_t>(descs[li].elemsPerOutCh);
+                if (addOverflowSize(fp32WeightsCount, cnt, &fp32WeightsCount)) {
+                    bubbleMicroUNetModelFree(model);
+                    return BUBBLE_STATUS_OOM;
+                }
+            }
+        }
+
+        if (!weightsBuf.alloc(fp32WeightsCount) ||
+            !pwWeightsQ8Buf.allocZeroed(pwWeightsQ8Bytes) ||
+            !pwScalesBuf.alloc(pwScalesCount)) {
+            bubbleMicroUNetModelFree(model);
+            return BUBBLE_STATUS_OOM;
+        }
+        float* fp32W = weightsBuf.data();
+        int8_t* pwQ8 = pwWeightsQ8Buf.data();
+        float* pwSc = pwScalesBuf.data();
+
         const uint8_t* sSrc = payload;
         const uint8_t* wSrc = payload + static_cast<size_t>(scaleCount) * 2u;
         bSrc = wSrc + static_cast<size_t>(weightCount);
 
         size_t sIdx = 0u;
         size_t wIdx = 0u;
+        size_t fp32Off = 0u;
+        size_t q8Off = 0u;
+        size_t scOff = 0u;
+
         for (int32_t li = 0; li < numLayers; ++li) {
             const uint32_t ocCount = descs[li].outCh;
             const uint32_t elems = descs[li].elemsPerOutCh;
-            for (uint32_t oc = 0u; oc < ocCount; ++oc) {
-                const float sc = bubbleUnpackFp16ToFloat(readU16LE(sSrc + sIdx * 2u));
-                ++sIdx;
-                if (!isfinite(sc) || !(sc > 0.0f)) {
-                    bubbleMicroUNetModelFree(model);
-                    return BUBBLE_STATUS_INVALID_ARG;
-                }
-                for (uint32_t e = 0u; e < elems; ++e) {
-                    const int8_t q = static_cast<int8_t>(wSrc[wIdx]);
-                    const float v = static_cast<float>(q) * sc;
-                    if (!isfinite(v)) {
+            if (descs[li].isW8A8 != 0u) {
+                pwLayerOffset[li] = q8Off;
+                pwLayerScaleOffset[li] = scOff;
+                for (uint32_t oc = 0u; oc < ocCount; ++oc) {
+                    const float sc = bubbleUnpackFp16ToFloat(readU16LE(sSrc + sIdx * 2u));
+                    ++sIdx;
+                    if (!isfinite(sc) || !(sc > 0.0f)) {
                         bubbleMicroUNetModelFree(model);
                         return BUBBLE_STATUS_INVALID_ARG;
                     }
-                    weights[wIdx] = v;
-                    ++wIdx;
+                    pwSc[scOff + oc] = sc;
                 }
+                if (!packPwWeightsQ8Layer(
+                        wSrc + wIdx,
+                        static_cast<int32_t>(ocCount),
+                        static_cast<int32_t>(elems),
+                        pwQ8 + q8Off)) {
+                    bubbleMicroUNetModelFree(model);
+                    return BUBBLE_STATUS_INVALID_ARG;
+                }
+                wIdx += static_cast<size_t>(ocCount) * static_cast<size_t>(elems);
+                q8Off += packedQ8LayerBytes(ocCount, elems);
+                scOff += static_cast<size_t>(ocCount);
+            } else {
+                fp32LayerOffset[li] = fp32Off;
+                float* dstLayer = fp32W + fp32Off;
+                const bool pack4InPlace = (descs[li].isPw != 0u);  // mhsa_qkv & mhsa_proj
+                const uint32_t fullOc4 = ocCount & ~3u;
+                for (uint32_t oc = 0u; oc < ocCount; ++oc) {
+                    const float sc = bubbleUnpackFp16ToFloat(readU16LE(sSrc + sIdx * 2u));
+                    ++sIdx;
+                    if (!isfinite(sc) || !(sc > 0.0f)) {
+                        bubbleMicroUNetModelFree(model);
+                        return BUBBLE_STATUS_INVALID_ARG;
+                    }
+                    for (uint32_t e = 0u; e < elems; ++e) {
+                        const int8_t q = static_cast<int8_t>(wSrc[wIdx]);
+                        if (q == -128) {
+                            bubbleMicroUNetModelFree(model);
+                            return BUBBLE_STATUS_INVALID_ARG;
+                        }
+                        const float v = static_cast<float>(q) * sc;
+                        if (!isfinite(v)) {
+                            bubbleMicroUNetModelFree(model);
+                            return BUBBLE_STATUS_INVALID_ARG;
+                        }
+                        if (pack4InPlace && oc < fullOc4) {
+                            dstLayer[static_cast<size_t>(oc & ~3u) * static_cast<size_t>(elems) +
+                                     static_cast<size_t>(e) * 4u + static_cast<size_t>(oc & 3u)] = v;
+                        } else {
+                            dstLayer[static_cast<size_t>(oc) * static_cast<size_t>(elems) + static_cast<size_t>(e)] = v;
+                        }
+                        ++wIdx;
+                    }
+                }
+                fp32Off += static_cast<size_t>(ocCount) * static_cast<size_t>(elems);
             }
         }
-        if (sIdx != static_cast<size_t>(scaleCount) || wIdx != static_cast<size_t>(weightCount)) {
+        if (sIdx != static_cast<size_t>(scaleCount) ||
+            wIdx != static_cast<size_t>(weightCount) ||
+            fp32Off != fp32WeightsCount ||
+            q8Off != pwWeightsQ8Bytes ||
+            scOff != pwScalesCount) {
             bubbleMicroUNetModelFree(model);
             return BUBBLE_STATUS_INVALID_ARG;
         }
     } else {
-        const uint8_t* wSrc = payload;
-        for (uint32_t i = 0u; i < weightCount; ++i) {
-            const float v = bubbleUnpackFp16ToFloat(readU16LE(wSrc + static_cast<size_t>(i) * 2u));
-            if (!isfinite(v)) {
+        if (!weightsBuf.alloc(static_cast<size_t>(weightCount)) ||
+            !weightsPacked4Buf.alloc(static_cast<size_t>(weightCount))) {
+            bubbleMicroUNetModelFree(model);
+            return BUBBLE_STATUS_OOM;
+        }
+        fp32WeightsCount = static_cast<size_t>(weightCount);
+        float* weights = weightsBuf.data();
+
+        if (quantMode == 1u) {
+            // W8A32: [scales: scaleCount * u16 FP16 LE][weights: weightCount * int8][biases: biasCount * f32 LE]
+            ArchLayerDesc descs[kArch5MaxLayers];
+            const int32_t numLayers =
+                (archId == BUBBLE_MABM_ARCH_V5_ID)
+                    ? buildArch5LayerDescs(c0, c1, c2, c3, cb, nBot, cr, outChannels, inChannels, dAttn, descs)
+                    : buildArch4LayerDescs(c0, c1, c2, c3, cb, nBot, cr, outChannels, inChannels, dAttn, descs);
+            if (numLayers <= 0 || numLayers > kArch5MaxLayers) {
                 bubbleMicroUNetModelFree(model);
                 return BUBBLE_STATUS_INVALID_ARG;
             }
-            weights[i] = v;
+            const uint8_t* sSrc = payload;
+            const uint8_t* wSrc = payload + static_cast<size_t>(scaleCount) * 2u;
+            bSrc = wSrc + static_cast<size_t>(weightCount);
+
+            size_t sIdx = 0u;
+            size_t wIdx = 0u;
+            for (int32_t li = 0; li < numLayers; ++li) {
+                const uint32_t ocCount = descs[li].outCh;
+                const uint32_t elems = descs[li].elemsPerOutCh;
+                for (uint32_t oc = 0u; oc < ocCount; ++oc) {
+                    const float sc = bubbleUnpackFp16ToFloat(readU16LE(sSrc + sIdx * 2u));
+                    ++sIdx;
+                    if (!isfinite(sc) || !(sc > 0.0f)) {
+                        bubbleMicroUNetModelFree(model);
+                        return BUBBLE_STATUS_INVALID_ARG;
+                    }
+                    for (uint32_t e = 0u; e < elems; ++e) {
+                        const int8_t q = static_cast<int8_t>(wSrc[wIdx]);
+                        const float v = static_cast<float>(q) * sc;
+                        if (!isfinite(v)) {
+                            bubbleMicroUNetModelFree(model);
+                            return BUBBLE_STATUS_INVALID_ARG;
+                        }
+                        weights[wIdx] = v;
+                        ++wIdx;
+                    }
+                }
+            }
+            if (sIdx != static_cast<size_t>(scaleCount) || wIdx != static_cast<size_t>(weightCount)) {
+                bubbleMicroUNetModelFree(model);
+                return BUBBLE_STATUS_INVALID_ARG;
+            }
+        } else {
+            const uint8_t* wSrc = payload;
+            for (uint32_t i = 0u; i < weightCount; ++i) {
+                const float v = bubbleUnpackFp16ToFloat(readU16LE(wSrc + static_cast<size_t>(i) * 2u));
+                if (!isfinite(v)) {
+                    bubbleMicroUNetModelFree(model);
+                    return BUBBLE_STATUS_INVALID_ARG;
+                }
+                weights[i] = v;
+            }
+            bSrc = payload + static_cast<size_t>(weightCount) * 2u;
         }
-        bSrc = payload + static_cast<size_t>(weightCount) * 2u;
+
+        if (!packModelPwWeights4(archId, c0, c1, c2, c3, cb, nBot, cr, outChannels, inChannels, dAttn,
+                                 weights, weightCount, weightsPacked4Buf.data())) {
+            bubbleMicroUNetModelFree(model);
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
     }
 
     for (uint32_t i = 0u; i < biasCount; ++i) {
@@ -4076,16 +5885,18 @@ BubbleStatusC bubbleMicroUNetModelLoad(
         biases[i] = v;
     }
 
-    if (!packModelPwWeights4(c0, c1, c2, c3, cb, nBot, cr, outChannels, inChannels, dAttn,
-                             weights, weightCount, weightsPacked4Buf.data())) {
-        bubbleMicroUNetModelFree(model);
-        return BUBBLE_STATUS_INVALID_ARG;
-    }
-
     bubbleMicroUNetModelFree(model);
     model->weights = weightsBuf.release();
     model->weightsPacked4 = weightsPacked4Buf.release();
     model->biases = biasesBuf.release();
+    model->pwWeightsQ8 = pwWeightsQ8Buf.release();
+    model->pwScales = pwScalesBuf.release();
+    model->pwWeightsQ8Bytes = pwWeightsQ8Bytes;
+    model->pwScalesCount = pwScalesCount;
+    model->fp32WeightsCount = fp32WeightsCount;
+    memcpy(model->pwLayerOffset, pwLayerOffset, sizeof(pwLayerOffset));
+    memcpy(model->pwLayerScaleOffset, pwLayerScaleOffset, sizeof(pwLayerScaleOffset));
+    memcpy(model->fp32LayerOffset, fp32LayerOffset, sizeof(fp32LayerOffset));
     model->crc32 = actualCrc;
     model->archId = archId;
     model->inputSize = inputSize;
@@ -4129,20 +5940,25 @@ void bubbleMicroUNetArenaFree(BubbleMicroUNetArenaC* arena) {
     free(arena->mhsaOut);
     free(arena->mhsaScores);
     free(arena->stripBuf);
+    free(arena->stripQ8Buf);
+    free(arena->stripQ8Scale);
+    free(arena->stripQ8NonFinite);
     memset(arena, 0, sizeof(*arena));
 }
 
 BubbleStatusC bubbleMicroUNetArenaEnsure(BubbleMicroUNetArenaC* arena) {
     size_t needSkip = 0u, needWorkA = 0u, needWorkB = 0u, needUp = 0u, needDw = 0u;
     size_t needMhsaQkv = 0u, needMhsaOut = 0u, needMhsaScores = 0u, needStrip = 0u;
-    if (!computeArenaRequirements(256u, 16u, 24u, 48u, 96u, 128u, 24u, 4u, 0u,
+    size_t needStripQ8 = 0u, needStripQ8Scale = 0u;
+    if (!computeArenaRequirements(256u, 16u, 24u, 48u, 96u, 128u, 24u, 4u, 0u, 0u,
                                   &needSkip, &needWorkA, &needWorkB, &needUp, &needDw,
-                                  &needMhsaQkv, &needMhsaOut, &needMhsaScores, &needStrip)) {
+                                  &needMhsaQkv, &needMhsaOut, &needMhsaScores, &needStrip,
+                                  &needStripQ8, &needStripQ8Scale)) {
         return BUBBLE_STATUS_INVALID_ARG;
     }
     return arenaEnsureCapacities(
         arena, needSkip, needWorkA, needWorkB, needUp, needDw,
-        needMhsaQkv, needMhsaOut, needMhsaScores, needStrip);
+        needMhsaQkv, needMhsaOut, needMhsaScores, needStrip, needStripQ8, needStripQ8Scale);
 }
 
 BubbleStatusC bubbleMicroUNetArenaEnsureForModel(
@@ -4152,15 +5968,17 @@ BubbleStatusC bubbleMicroUNetArenaEnsureForModel(
     const uint16_t inCh = (model->inChannels == 0u) ? 4u : model->inChannels;
     size_t needSkip = 0u, needWorkA = 0u, needWorkB = 0u, needUp = 0u, needDw = 0u;
     size_t needMhsaQkv = 0u, needMhsaOut = 0u, needMhsaScores = 0u, needStrip = 0u;
+    size_t needStripQ8 = 0u, needStripQ8Scale = 0u;
     if (!computeArenaRequirements(model->inputSize, model->c0, model->c1, model->c2,
-                                  model->c3, model->cb, model->cr, inCh, model->dAttn,
+                                  model->c3, model->cb, model->cr, inCh, model->dAttn, model->quantMode,
                                   &needSkip, &needWorkA, &needWorkB, &needUp, &needDw,
-                                  &needMhsaQkv, &needMhsaOut, &needMhsaScores, &needStrip)) {
+                                  &needMhsaQkv, &needMhsaOut, &needMhsaScores, &needStrip,
+                                  &needStripQ8, &needStripQ8Scale)) {
         return BUBBLE_STATUS_INVALID_ARG;
     }
     return arenaEnsureCapacities(
         arena, needSkip, needWorkA, needWorkB, needUp, needDw,
-        needMhsaQkv, needMhsaOut, needMhsaScores, needStrip);
+        needMhsaQkv, needMhsaOut, needMhsaScores, needStrip, needStripQ8, needStripQ8Scale);
 }
 
 BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
@@ -4869,6 +6687,11 @@ BubbleStatusC bubbleMicroUNetForwardV4(
         !inputSxS || !outProbStickerSxS) {
         return BUBBLE_STATUS_INVALID_ARG;
     }
+    const bool isArch5 = (model->archId == BUBBLE_MABM_ARCH_V5_ID);
+    const bool isW8A8 = (model->quantMode == 2u);
+    if (isW8A8 && (!isArch5 || !model->pwWeightsQ8 || !model->pwScales)) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
     const int32_t S = static_cast<int32_t>(model->inputSize);
     if (!isSupportedModelSize(S)) return BUBBLE_STATUS_INVALID_ARG;
     const int32_t inCh = (model->inChannels == 0u) ? 4 : static_cast<int32_t>(model->inChannels);
@@ -4914,54 +6737,128 @@ BubbleStatusC bubbleMicroUNetForwardV4(
     float* upPlane = useArena->upPlane;
     float* dwBuf = useArena->dwPlane;
     float* stripBuf = useArena->stripBuf;
-    const size_t stripStride = kPwStripPx * computeMaxPwInC(
+    const size_t maxPwInC = computeMaxPwInC(
         model->c0, model->c1, model->c2, model->c3, model->cb, model->cr,
         static_cast<uint16_t>(inCh), model->dAttn);
+    const size_t stripStride = kPwStripPx * maxPwInC;
+    int8_t* stripQ8Buf = useArena->stripQ8Buf;
+    float* stripQ8Scale = useArena->stripQ8Scale;
+    uint8_t* stripQ8Nf = useArena->stripQ8NonFinite;
+    const size_t stripQ8Stride =
+        kPwStripPx * ((maxPwInC + 7u) & ~static_cast<size_t>(7u)) * sizeof(BubbleStripQ8Elem);
 
     const float* W = model->weights;
     const float* WP = model->weightsPacked4;
+    const int8_t* WQ8 = model->pwWeightsQ8;
+    const float* WSC = model->pwScales;
     const float* B = model->biases;
     size_t wi = 0u;
     size_t bi = 0u;
+    int32_t li = 0;
+
+    auto nextFp32Layer = [&](size_t count) noexcept -> const float* {
+        if (isW8A8) {
+            const size_t off = model->fp32LayerOffset[li++];
+            return (off != SIZE_MAX) ? (W + off) : nullptr;
+        }
+        const float* ptr = W + wi;
+        wi += count;
+        ++li;
+        return ptr;
+    };
 
     auto runDs = [&](const float* inA, int32_t cA, int32_t aH, int32_t aW, bool upA,
                      const float* inB, int32_t cB, int32_t outC, int32_t stride,
                      float* dst) noexcept -> BubbleStatusC {
         const int32_t inC = cA + cB;
-        const float* dwW = W + wi;
-        wi += static_cast<size_t>(inC) * 9u;
+        const float* dwW = nextFp32Layer(static_cast<size_t>(inC) * 9u);
+        if (!dwW) return BUBBLE_STATUS_INVALID_ARG;
         const float* dwB = B + bi;
         bi += static_cast<size_t>(inC);
+        const float* pwB = B + bi;
+        bi += static_cast<size_t>(outC);
+        if (isW8A8) {
+            const size_t qOff = model->pwLayerOffset[li];
+            const size_t scOff = model->pwLayerScaleOffset[li];
+            ++li;
+            if (qOff == SIZE_MAX || scOff == SIZE_MAX) return BUBBLE_STATUS_INVALID_ARG;
+            return dsConvBlockQ8(inA, cA, aH, aW, upA, inB, cB, outC, stride,
+                                 dwW, dwB, WQ8 + qOff, WSC + scOff, pwB,
+                                 upPlane, dwBuf, stripBuf, stripStride,
+                                 stripQ8Buf, stripQ8Stride, stripQ8Scale, stripQ8Nf, dst, cancel);
+        }
         const size_t pwOff = wi;
         const float* pwW = W + pwOff;
         const float* pwWPacked4 = WP ? (WP + pwOff) : nullptr;
         wi += static_cast<size_t>(outC) * static_cast<size_t>(inC);
-        const float* pwB = B + bi;
-        bi += static_cast<size_t>(outC);
+        ++li;
         return dsConvBlock(inA, cA, aH, aW, upA, inB, cB, outC, stride,
                            dwW, dwB, pwW, pwWPacked4, pwB, upPlane, dwBuf, stripBuf, stripStride, dst, cancel);
     };
 
     auto runRes = [&](const float* src, int32_t ch, int32_t h, int32_t w, int32_t dilation,
                       float* dst) noexcept -> BubbleStatusC {
-        const float* dwW = W + wi;
-        wi += static_cast<size_t>(ch) * 9u;
+        const float* dwW = nextFp32Layer(static_cast<size_t>(ch) * 9u);
+        if (!dwW) return BUBBLE_STATUS_INVALID_ARG;
         const float* dwB = B + bi;
         bi += static_cast<size_t>(ch);
+        const float* pwB = B + bi;
+        bi += static_cast<size_t>(ch);
+        if (isW8A8) {
+            const size_t qOff = model->pwLayerOffset[li];
+            const size_t scOff = model->pwLayerScaleOffset[li];
+            ++li;
+            if (qOff == SIZE_MAX || scOff == SIZE_MAX) return BUBBLE_STATUS_INVALID_ARG;
+            return dsResBlockQ8(src, ch, h, w, dilation, dwW, dwB, WQ8 + qOff, WSC + scOff, pwB,
+                                dwBuf, stripBuf, stripStride,
+                                stripQ8Buf, stripQ8Stride, stripQ8Scale, stripQ8Nf, dst, cancel);
+        }
         const size_t pwOff = wi;
         const float* pwW = W + pwOff;
         const float* pwWPacked4 = WP ? (WP + pwOff) : nullptr;
         wi += static_cast<size_t>(ch) * static_cast<size_t>(ch);
-        const float* pwB = B + bi;
-        bi += static_cast<size_t>(ch);
+        ++li;
         return dsResBlock(src, ch, h, w, dilation, dwW, dwB, pwW, pwWPacked4, pwB,
                           dwBuf, stripBuf, stripStride, dst, cancel);
     };
 
+    auto runResStrip = [&](const float* src, int32_t ch, int32_t h, int32_t w,
+                           float* dst) noexcept -> BubbleStatusC {
+        const float* dwW = nextFp32Layer(static_cast<size_t>(ch) * 9u);
+        const float* dwB = B + bi;
+        bi += static_cast<size_t>(ch);
+        const float* svW = nextFp32Layer(static_cast<size_t>(ch) * 15u);
+        const float* svB = B + bi;
+        bi += static_cast<size_t>(ch);
+        const float* shW = nextFp32Layer(static_cast<size_t>(ch) * 15u);
+        const float* shB = B + bi;
+        bi += static_cast<size_t>(ch);
+        if (!dwW || !svW || !shW) return BUBBLE_STATUS_INVALID_ARG;
+        const float* pwB = B + bi;
+        bi += static_cast<size_t>(ch);
+        if (isW8A8) {
+            const size_t qOff = model->pwLayerOffset[li];
+            const size_t scOff = model->pwLayerScaleOffset[li];
+            ++li;
+            if (qOff == SIZE_MAX || scOff == SIZE_MAX) return BUBBLE_STATUS_INVALID_ARG;
+            return dsResBlockWithStripQ8(src, ch, h, w, dwW, dwB, svW, svB, shW, shB,
+                                         WQ8 + qOff, WSC + scOff, pwB,
+                                         dwBuf, stripBuf, stripStride,
+                                         stripQ8Buf, stripQ8Stride, stripQ8Scale, stripQ8Nf, dst, cancel);
+        }
+        const size_t pwOff = wi;
+        const float* pwW = W + pwOff;
+        const float* pwWPacked4 = WP ? (WP + pwOff) : nullptr;
+        wi += static_cast<size_t>(ch) * static_cast<size_t>(ch);
+        ++li;
+        return dsResBlockWithStripFp32(src, ch, h, w, dwW, dwB, svW, svB, shW, shB,
+                                       pwW, pwWPacked4, pwB, dwBuf, stripBuf, stripStride, dst, cancel);
+    };
+
     // 1. enc0 (S x S): Conv3x3(inCh -> c0, s=1, p=1) + SiLU -> DSResBlock(c0, d=1) => s0
     {
-        const float* e0w = W + wi;
-        wi += static_cast<size_t>(c0) * static_cast<size_t>(inCh) * 9u;
+        const float* e0w = nextFp32Layer(static_cast<size_t>(c0) * static_cast<size_t>(inCh) * 9u);
+        if (!e0w) { bubbleMicroUNetArenaFree(&localArena); return BUBBLE_STATUS_INVALID_ARG; }
         const float* e0b = B + bi;
         bi += static_cast<size_t>(c0);
         st = enc0Conv3x3Silu(inputSxS, inCh, c0, S, S, e0w, e0b, workA, cancel);
@@ -4970,16 +6867,16 @@ BubbleStatusC bubbleMicroUNetForwardV4(
         if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
     }
 
-    // 2. enc1 (S/2): DSConv(c0->c1, s=2) -> DSResBlock(c1, d=1) => s1
+    // 2. enc1 (S/2): DSConv(c0->c1, s=2) -> DSResBlock(c1, d=1 [+ StripDW15x1/1x15 on arch=5]) => s1
     st = runDs(s0, c0, S, S, false, nullptr, 0, c1, 2, workA);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
-    st = runRes(workA, c1, S1, S1, 1, s1);
+    st = isArch5 ? runResStrip(workA, c1, S1, S1, s1) : runRes(workA, c1, S1, S1, 1, s1);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
 
-    // 3. enc2 (S/4): DSConv(c1->c2, s=2) -> DSResBlock(c2, d=1) => s2
+    // 3. enc2 (S/4): DSConv(c1->c2, s=2) -> DSResBlock(c2, d=1 [+ StripDW15x1/1x15 on arch=5]) => s2
     st = runDs(s1, c1, S1, S1, false, nullptr, 0, c2, 2, workA);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
-    st = runRes(workA, c2, S2, S2, 1, s2);
+    st = isArch5 ? runResStrip(workA, c2, S2, S2, s2) : runRes(workA, c2, S2, S2, 1, s2);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
 
     // 4. enc3 (S/8): DSConv(c2->c3, s=2) -> DSResBlock(c3, d=1) => s3
@@ -5003,16 +6900,30 @@ BubbleStatusC bubbleMicroUNetForwardV4(
     }
     int32_t mhsaNonFiniteDetected = 0;
     if (dAttn > 0) {
-        const size_t qkvOff = wi;
-        const float* qkvW = W + qkvOff;
-        const float* qkvWPacked4 = WP ? (WP + qkvOff) : nullptr;
-        wi += static_cast<size_t>(3 * dAttn) * static_cast<size_t>(cb);
+        const float* qkvW = nullptr;
+        const float* qkvWPacked4 = nullptr;
+        const float* projW = nullptr;
+        const float* projWPacked4 = nullptr;
+        if (isW8A8) {
+            qkvW = nextFp32Layer(0u);
+            qkvWPacked4 = qkvW;
+            projW = nextFp32Layer(0u);
+            projWPacked4 = projW;
+            if (!qkvW || !projW) { bubbleMicroUNetArenaFree(&localArena); return BUBBLE_STATUS_INVALID_ARG; }
+        } else {
+            const size_t qkvOff = wi;
+            qkvW = W + qkvOff;
+            qkvWPacked4 = WP ? (WP + qkvOff) : nullptr;
+            wi += static_cast<size_t>(3 * dAttn) * static_cast<size_t>(cb);
+            ++li;
+            const size_t projOff = wi;
+            projW = W + projOff;
+            projWPacked4 = WP ? (WP + projOff) : nullptr;
+            wi += static_cast<size_t>(cb) * static_cast<size_t>(dAttn);
+            ++li;
+        }
         const float* qkvB = B + bi;
         bi += static_cast<size_t>(3 * dAttn);
-        const size_t projOff = wi;
-        const float* projW = W + projOff;
-        const float* projWPacked4 = WP ? (WP + projOff) : nullptr;
-        wi += static_cast<size_t>(cb) * static_cast<size_t>(dAttn);
         const float* projB = B + bi;
         bi += static_cast<size_t>(cb);
         st = tinyBottleneckMhsa(
@@ -5051,14 +6962,29 @@ BubbleStatusC bubbleMicroUNetForwardV4(
     }
     {
         const int32_t rInC = c1 + c0 + inCh;
-        const size_t rpwOff = wi;
-        const float* rpw = W + rpwOff;
-        const float* rpwPacked4 = WP ? (WP + rpwOff) : nullptr;
-        wi += static_cast<size_t>(cr) * static_cast<size_t>(rInC);
         const float* rpb = B + bi;
         bi += static_cast<size_t>(cr);
-        st = refineProj1x1Silu(u1, c1, s0, c0, inputSxS, inCh, cr, S, rpw, rpwPacked4, rpb,
-                               dwBuf, stripBuf, stripStride, workA, cancel);
+        if (isW8A8) {
+            const size_t qOff = model->pwLayerOffset[li];
+            const size_t scOff = model->pwLayerScaleOffset[li];
+            ++li;
+            if (qOff == SIZE_MAX || scOff == SIZE_MAX) {
+                bubbleMicroUNetArenaFree(&localArena);
+                return BUBBLE_STATUS_INVALID_ARG;
+            }
+            st = refineProj1x1SiluQ8(u1, c1, s0, c0, inputSxS, inCh, cr, S,
+                                     WQ8 + qOff, WSC + scOff, rpb,
+                                     dwBuf, stripBuf, stripStride,
+                                     stripQ8Buf, stripQ8Stride, stripQ8Scale, stripQ8Nf, workA, cancel);
+        } else {
+            const size_t rpwOff = wi;
+            const float* rpw = W + rpwOff;
+            const float* rpwPacked4 = WP ? (WP + rpwOff) : nullptr;
+            wi += static_cast<size_t>(cr) * static_cast<size_t>(rInC);
+            ++li;
+            st = refineProj1x1Silu(u1, c1, s0, c0, inputSxS, inCh, cr, S, rpw, rpwPacked4, rpb,
+                                   dwBuf, stripBuf, stripStride, workA, cancel);
+        }
         if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
     }
     // Skips s0..s3 are dead now; reuse useArena->bufSkip for refine_res1 ping-pong!
@@ -5067,11 +6993,11 @@ BubbleStatusC bubbleMicroUNetForwardV4(
     st = runRes(useArena->bufSkip, cr, S, S, static_cast<int32_t>(model->refineDilation2), workA);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
 
-    // 10. head (S x S): Conv1x1(cr -> outCh) + bias + Sigmoid
+    // 10. head (S x S): Conv1x1(cr -> outCh) + bias + Sigmoid (always FP32 for boundary accuracy)
     if (cancel.cancelled()) { bubbleMicroUNetArenaFree(&localArena); return BUBBLE_STATUS_CANCELED; }
     {
-        const float* hw = W + wi;
-        wi += static_cast<size_t>(cr) * static_cast<size_t>(outCh);
+        const float* hw = nextFp32Layer(static_cast<size_t>(cr) * static_cast<size_t>(outCh));
+        if (!hw) { bubbleMicroUNetArenaFree(&localArena); return BUBBLE_STATUS_INVALID_ARG; }
         const float* hb = B + bi;
         bi += static_cast<size_t>(outCh);
 
@@ -5115,7 +7041,17 @@ BubbleStatusC bubbleMicroUNetForwardV4(
     }
 
     bubbleMicroUNetArenaFree(&localArena);
-    if (wi != static_cast<size_t>(model->weightCount) || bi != static_cast<size_t>(model->biasCount)) {
+    if (bi != static_cast<size_t>(model->biasCount)) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+    if (isW8A8) {
+        const int32_t expectedLayers = buildArch5LayerDescs(
+            model->c0, model->c1, model->c2, model->c3, model->cb, model->nBot,
+            model->cr, model->outChannels, static_cast<uint16_t>(inCh), model->dAttn, nullptr);
+        if (li != expectedLayers) {
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+    } else if (wi != static_cast<size_t>(model->weightCount)) {
         return BUBBLE_STATUS_INVALID_ARG;
     }
     if (__atomic_load_n(&mhsaNonFiniteDetected, __ATOMIC_RELAXED) != 0) {

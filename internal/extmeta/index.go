@@ -2198,27 +2198,49 @@ func authorsAreDirectlyComparable(a, b []string) bool {
 	return false
 }
 
-// phoneticAuthorMatches checks cross-script phonetic equivalence using bangumi.PhoneticSkeletonF1
-// with strict anti-false-positive gates:
-//   - >= 4 effective syllables on both sides: F1 >= 0.80
-//   - 2..3 effective syllables: exact syllable skeleton equality (primary or Cantonese alt)
+func collectAuthorPhoneticVariants(raw string) [][]string {
+	var out [][]string
+	add := func(toks []string) {
+		if len(toks) < 2 {
+			return
+		}
+		for _, prev := range out {
+			if slices.Equal(prev, toks) {
+				return
+			}
+		}
+		out = append(out, toks)
+	}
+	add(bangumi.PhoneticSkeletonTokens(raw, false))
+	if (detectAuthorScript(raw) & scriptHan) != 0 {
+		add(bangumi.PhoneticSkeletonTokens(raw, true))
+		add(bangumi.PhoneticSkeletonTokensJP(raw, false))
+		add(bangumi.PhoneticSkeletonTokensJP(raw, true))
+	}
+	return out
+}
+
+// phoneticAuthorMatches checks cross-script phonetic equivalence across Mandarin,
+// Cantonese, and PHON v3 Japanese On/Kun readings with strict anti-false-positive gates:
+//   - >= 4 effective syllables on both sides: multiset F1 >= 0.80
+//   - 2..3 effective syllables: exact syllable skeleton equality
 func phoneticAuthorMatches(a, b string) bool {
-	sa0 := bangumi.PhoneticSkeletonTokens(a, false)
-	sb0 := bangumi.PhoneticSkeletonTokens(b, false)
-	if len(sa0) < 2 || len(sb0) < 2 {
+	varsA := collectAuthorPhoneticVariants(a)
+	varsB := collectAuthorPhoneticVariants(b)
+	if len(varsA) == 0 || len(varsB) == 0 {
 		return false
 	}
-	if min(len(sa0), len(sb0)) >= 4 {
-		return bangumi.PhoneticSkeletonF1(a, b) >= 0.80
+	for _, sa := range varsA {
+		for _, sb := range varsB {
+			if slices.Equal(sa, sb) {
+				return true
+			}
+			if min(len(sa), len(sb)) >= 4 && multisetUnsortedF1(sa, sb) >= 0.80 {
+				return true
+			}
+		}
 	}
-	if slices.Equal(sa0, sb0) {
-		return true
-	}
-	sa1 := bangumi.PhoneticSkeletonTokens(a, true)
-	sb1 := bangumi.PhoneticSkeletonTokens(b, true)
-	return (len(sa1) >= 2 && slices.Equal(sa1, sb0)) ||
-		(len(sb1) >= 2 && slices.Equal(sa0, sb1)) ||
-		(len(sa1) >= 2 && len(sb1) >= 2 && slices.Equal(sa1, sb1))
+	return false
 }
 
 func hasCrossScriptPhoneticAuthorMatch(queryRaw, candRaw []string) bool {

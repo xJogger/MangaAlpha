@@ -2209,10 +2209,10 @@ static bool test1ALeftBleedBubbleAndOffPageMaskZeroing() {
     BubbleMicroUNetModelC model;
     bubbleMicroUNetModelInit(&model);
     CHECK(bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize) == BUBBLE_STATUS_OK, "1A model load failed");
-    CHECK(model.loaded == 1u && model.archId == 4u && model.inputSize == 384u &&
-              model.inChannels == 5u && model.outChannels == 3u && model.quantMode == 1u &&
-              model.crc32 == 0x7b59792au,
-          "v4-App-Pro BubbleMicroUNet arch=4 W8A32 3-head CRC32 must match 0x7b59792a");
+    CHECK(model.loaded == 1u && model.archId == 5u && model.inputSize == 384u &&
+              model.inChannels == 5u && model.outChannels == 3u && model.quantMode == 2u &&
+              model.crc32 == 0x44e353a8u,
+          "v5-Unified-22 BubbleMicroUNet arch=5 W8A8 3-head CRC32 must match 0x44e353a8");
     free(mabmBytes);
 
     const int32_t mS = static_cast<int32_t>(model.inputSize);
@@ -6893,18 +6893,36 @@ static bool testNegativeBlackHairAndWoodsRejectedByStage1AndTier2() {
     return true;
 }
 
+static inline float refExpfCw6Host(float x) {
+    constexpr float kInvLn2 = 1.4426950408889634f;
+    constexpr float kLn2Hi = 0.693145751953125f;
+    constexpr float kLn2Lo = 1.4286068203094172e-6f;
+    const float kf = floorf(x * kInvLn2 + 0.5f);
+    const float r = (x - kf * kLn2Hi) - kf * kLn2Lo;
+    const float r2 = r * r;
+    const float p01 = 1.0f + r;
+    const float p23 = 0.5f + 0.166664720f * r;
+    const float p45 = 0.0416666418f + 0.0083755255f * r;
+    const float p456 = p45 + 0.0013888949f * r2;
+    const float p = p01 + r2 * (p23 + r2 * p456);
+    const uint32_t scaleBits = static_cast<uint32_t>(static_cast<int32_t>(kf) + 127) << 23;
+    float scale = 0.0f;
+    memcpy(&scale, &scaleBits, sizeof(scale));
+    return p * scale;
+}
+
 static inline float refSiluHost(float x) {
     if (!isfinite(x)) return NAN;
     if (x <= -80.0f) return 0.0f;
     if (x >= 80.0f) return 80.0f;
-    return x / (1.0f + expf(-x));
+    return x / (1.0f + refExpfCw6Host(-x));
 }
 
 static inline float refSigmoidHost(float x) {
     if (!isfinite(x)) return NAN;
     if (x <= -80.0f) return 0.0f;
     if (x >= 80.0f) return 1.0f;
-    return 1.0f / (1.0f + expf(-x));
+    return 1.0f / (1.0f + refExpfCw6Host(-x));
 }
 
 static uint32_t floatUlpDiffHost(float a, float b) {
@@ -8172,6 +8190,877 @@ static bool testM2Arena50RoundCancelReentryZeroLeak() {
     return ok;
 }
 
+static bool buildSyntheticArch5Mabm(
+    uint16_t inputSize,
+    uint16_t c0,
+    uint16_t c1,
+    uint16_t c2,
+    uint16_t c3,
+    uint16_t cb,
+    uint16_t nBot,
+    uint16_t cr,
+    uint16_t outChannels,
+    uint16_t inChannels,
+    uint16_t dAttn,
+    uint16_t numHeads,
+    uint16_t quantMode,
+    uint8_t** outBuf,
+    size_t* outSize) {
+    uint32_t wCount = 0u;
+    uint32_t bCount = 0u;
+    uint32_t sCount = 0u;
+    size_t totalBytes = 0u;
+    if (bubbleComputeArch5ParamCounts(c0, c1, c2, c3, cb, nBot, cr, outChannels,
+                                      inChannels, dAttn, numHeads, quantMode,
+                                      &wCount, &bCount, &sCount, &totalBytes) != BUBBLE_STATUS_OK) {
+        return false;
+    }
+    uint8_t* buf = static_cast<uint8_t*>(calloc(totalBytes, 1u));
+    if (!buf) return false;
+
+    buf[0] = 'M';
+    buf[1] = 'A';
+    buf[2] = 'B';
+    buf[3] = 'M';
+    writeLe32Host(buf + 4, 2u);
+    writeLe32Host(buf + 8, BUBBLE_MABM_ARCH_V5_ID);
+    writeLe32Host(buf + 12, inputSize);
+    writeLe32Host(buf + 16, wCount);
+    writeLe32Host(buf + 20, bCount);
+    writeLe16Host(buf + 28, c0);
+    writeLe16Host(buf + 30, c1);
+    writeLe16Host(buf + 32, c2);
+    writeLe16Host(buf + 34, c3);
+    writeLe16Host(buf + 36, cb);
+    writeLe16Host(buf + 38, nBot);
+    writeLe16Host(buf + 40, cr);
+    writeLe16Host(buf + 42, outChannels);
+    writeLe16Host(buf + 44, inChannels);
+    writeLe16Host(buf + 46, dAttn);
+    writeLe16Host(buf + 48, numHeads);
+    writeLe16Host(buf + 50, quantMode);
+    writeLe32Host(buf + 52, sCount);
+
+    uint32_t rng = 0x51A7BEEFu ^ (static_cast<uint32_t>(c0) << 12) ^
+                   (static_cast<uint32_t>(cb) << 3) ^ static_cast<uint32_t>(inputSize);
+    uint8_t* ptr = buf + 64u;
+    for (uint32_t i = 0u; i < sCount; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        const float sc = 0.0005f + (static_cast<float>((rng >> 16) & 0xFFFFu) / 65535.0f) * 0.0018f;
+        writeLe16Host(ptr + static_cast<size_t>(i) * 2u, f32ToF16Host(sc));
+    }
+    ptr += static_cast<size_t>(sCount) * 2u;
+    for (uint32_t i = 0u; i < wCount; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        // Symmetric [-127, 127] (never -128).
+        const int8_t q = static_cast<int8_t>(static_cast<int32_t>((rng >> 24) % 255u) - 127);
+        ptr[i] = static_cast<uint8_t>(q);
+    }
+    ptr += static_cast<size_t>(wCount);
+    for (uint32_t i = 0u; i < bCount; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        const float val = (static_cast<float>((rng >> 16) & 0xFFFFu) / 65535.0f - 0.5f) * 0.12f;
+        uint32_t bits = 0u;
+        memcpy(&bits, &val, sizeof(bits));
+        writeLe32Host(ptr + static_cast<size_t>(i) * 4u, bits);
+    }
+
+    const uint32_t crc = bubbleComputeCrc32(buf + 64u, totalBytes - 64u);
+    writeLe32Host(buf + 24, crc);
+    *outBuf = buf;
+    *outSize = totalBytes;
+    return true;
+}
+
+// 70. (v5-1) arch=5 param counts, W8A8 header validation, strict -128 rejection, & >=70% RAM reduction
+static bool testV5Arch5ParamCountsW8A8HeaderAndMinus128Reject() {
+    // 1. Validate param counts & alias parity for v5-Unified (22,40,92,208,480, nBot=4, cr=24, dAttn=96/4h).
+    uint32_t w5 = 0u, b5 = 0u, s5 = 0u;
+    size_t bytes5 = 0u;
+    CHECK(bubbleComputeArch5ParamCounts(22, 40, 92, 208, 480, 4, 24, 3, 5, 96, 4, 2,
+                                        &w5, &b5, &s5, &bytes5) == BUBBLE_STATUS_OK,
+          "v5-Unified (22,40,92,208,480) param counts failed");
+    uint32_t wAlias = 0u, bAlias = 0u, sAlias = 0u;
+    size_t bytesAlias = 0u;
+    CHECK(bubbleMicroUNetComputeArch5ParamCounts(22, 40, 92, 208, 480, 4, 24, 3, 5, 96, 4, 2,
+                                                 &wAlias, &bAlias, &sAlias, &bytesAlias) == BUBBLE_STATUS_OK &&
+              wAlias == w5 && bAlias == b5 && sAlias == s5 && bytesAlias == bytes5,
+          "bubbleMicroUNetComputeArch5ParamCounts alias mismatch");
+
+    // Verify exact delta over arch=4 for a mod-4 config: +30*(c1+c2) weights, +2*(c1+c2) biases/scales.
+    uint32_t w4 = 0u, b4 = 0u, s4 = 0u, w5m4 = 0u, b5m4 = 0u, s5m4 = 0u;
+    size_t bytes4 = 0u, bytes5m4 = 0u;
+    CHECK(bubbleComputeArch4ParamCounts(24, 40, 92, 208, 480, 4, 24, 3, 5, 96, 4, 1,
+                                        &w4, &b4, &s4, &bytes4) == BUBBLE_STATUS_OK,
+          "arch4 baseline param counts failed");
+    CHECK(bubbleComputeArch5ParamCounts(24, 40, 92, 208, 480, 4, 24, 3, 5, 96, 4, 2,
+                                        &w5m4, &b5m4, &s5m4, &bytes5m4) == BUBBLE_STATUS_OK,
+          "arch5 wide param counts failed");
+    const uint32_t stripW = 30u * (40u + 92u);
+    const uint32_t stripB = 2u * (40u + 92u);
+    CHECK(w5m4 == w4 + stripW && b5m4 == b4 + stripB && s5m4 == s4 + stripB,
+          "arch5 delta vs arch4 mismatch: dW=%u (exp %u), dB=%u (exp %u)",
+          w5m4 - w4, stripW, b5m4 - b4, stripB);
+
+    // Reject invalid quantMode (0 or 3), odd channels, >768 channels, invalid dAttn/heads.
+    CHECK(bubbleComputeArch5ParamCounts(24, 40, 92, 208, 480, 4, 24, 3, 5, 96, 4, 0,
+                                        &w5, &b5, &s5, &bytes5) == BUBBLE_STATUS_INVALID_ARG,
+          "arch=5 must reject quantMode=0");
+    CHECK(bubbleComputeArch5ParamCounts(24, 40, 92, 208, 480, 4, 24, 3, 5, 96, 4, 3,
+                                        &w5, &b5, &s5, &bytes5) == BUBBLE_STATUS_INVALID_ARG,
+          "arch=5 must reject quantMode=3");
+    CHECK(bubbleComputeArch5ParamCounts(21, 40, 92, 208, 480, 4, 24, 3, 5, 96, 4, 2,
+                                        &w5, &b5, &s5, &bytes5) == BUBBLE_STATUS_INVALID_ARG,
+          "arch=5 must reject odd c0=21");
+    CHECK(bubbleComputeArch5ParamCounts(24, 40, 92, 208, 770, 4, 24, 3, 5, 96, 4, 2,
+                                        &w5, &b5, &s5, &bytes5) == BUBBLE_STATUS_INVALID_ARG,
+          "arch=5 must reject cb=770 (>768)");
+
+    // 2. Load v5-Unified (22,40,92,208,480) in quantMode=2 (W8A8) vs quantMode=1 (W8A32 double-unpacked)
+    //    and verify resident weight memory drops by >= 70%!
+    uint8_t* rawQ2 = nullptr;
+    size_t szQ2 = 0u;
+    CHECK(buildSyntheticArch5Mabm(384, 22, 40, 92, 208, 480, 4, 24, 3, 5, 96, 4, 2, &rawQ2, &szQ2),
+          "buildSyntheticArch5Mabm quantMode=2 failed");
+
+    BubbleMicroUNetModelC modQ2;
+    bubbleMicroUNetModelInit(&modQ2);
+    CHECK(bubbleMicroUNetModelLoad(&modQ2, rawQ2, szQ2) == BUBBLE_STATUS_OK &&
+              modQ2.loaded == 1u && modQ2.archId == BUBBLE_MABM_ARCH_V5_ID && modQ2.quantMode == 2u &&
+              modQ2.weightsPacked4 == nullptr && modQ2.pwWeightsQ8 != nullptr && modQ2.pwScales != nullptr,
+          "arch=5 quantMode=2 load or zero-bloat invariants failed");
+
+    uint8_t* rawQ1 = nullptr;
+    size_t szQ1 = 0u;
+    CHECK(buildSyntheticArch5Mabm(384, 22, 40, 92, 208, 480, 4, 24, 3, 5, 96, 4, 1, &rawQ1, &szQ1),
+          "buildSyntheticArch5Mabm quantMode=1 failed");
+    BubbleMicroUNetModelC modQ1;
+    bubbleMicroUNetModelInit(&modQ1);
+    CHECK(bubbleMicroUNetModelLoad(&modQ1, rawQ1, szQ1) == BUBBLE_STATUS_OK &&
+              modQ1.loaded == 1u && modQ1.weightsPacked4 != nullptr && modQ1.pwWeightsQ8 == nullptr,
+          "arch=5 quantMode=1 load failed");
+
+    const size_t ramQ1 = bubbleMicroUNetModelResidentWeightBytes(&modQ1);
+    const size_t ramQ2 = bubbleMicroUNetModelResidentWeightBytes(&modQ2);
+    const double savingsPct = (1.0 - static_cast<double>(ramQ2) / static_cast<double>(ramQ1)) * 100.0;
+    printf("  [V5-RAM] (22,40,92,208,480): W8A32(double-FP32)=%zu B -> W8A8=%zu B (savings=%.1f%%)\n",
+           ramQ1, ramQ2, savingsPct);
+    CHECK(savingsPct >= 70.0,
+          "arch=5 W8A8 resident weight RAM savings must be >= 70%%, got %.2f%% (Q1=%zu Q2=%zu)",
+          savingsPct, ramQ1, ramQ2);
+
+    // 3. Strictly reject INT8_MIN (-128 / 0x80) in BOTH FP32 non-PW layers and W8A8 PW layers!
+    const size_t wDataStart = 64u + static_cast<size_t>(modQ2.scaleCount) * 2u;
+    const size_t probeOffsets[4] = {
+        0u,                                 // enc0_conv (FP32 non-PW layer)
+        22u * 45u + 22u * 9u + 7u,          // enc0_res.pw (W8A8 PW layer)
+        static_cast<size_t>(modQ2.weightCount) / 2u,  // bottleneck W8A8 PW layer
+        static_cast<size_t>(modQ2.weightCount) - 1u,  // head (FP32 last layer)
+    };
+    for (size_t pi = 0u; pi < 4u; ++pi) {
+        uint8_t* bad = static_cast<uint8_t*>(malloc(szQ2));
+        CHECK(bad != nullptr, "bad alloc failed");
+        memcpy(bad, rawQ2, szQ2);
+        bad[wDataStart + probeOffsets[pi]] = 0x80u;  // -128
+        writeLe32Host(bad + 24, bubbleComputeCrc32(bad + 64u, szQ2 - 64u));
+        BubbleMicroUNetModelC badMod;
+        bubbleMicroUNetModelInit(&badMod);
+        CHECK(bubbleMicroUNetModelLoad(&badMod, bad, szQ2) == BUBBLE_STATUS_INVALID_ARG && badMod.loaded == 0u,
+              "arch=5 quantMode=2 must strictly reject -128 byte at weight offset %zu", probeOffsets[pi]);
+        bubbleMicroUNetModelFree(&badMod);
+        free(bad);
+    }
+
+    // 4. Reject non-zero reserved byte [56..63].
+    {
+        uint8_t* badRes = static_cast<uint8_t*>(malloc(szQ2));
+        CHECK(badRes != nullptr, "badRes alloc failed");
+        memcpy(badRes, rawQ2, szQ2);
+        badRes[60] = 1u;
+        BubbleMicroUNetModelC badMod;
+        bubbleMicroUNetModelInit(&badMod);
+        CHECK(bubbleMicroUNetModelLoad(&badMod, badRes, szQ2) == BUBBLE_STATUS_INVALID_ARG,
+              "arch=5 must reject non-zero reserved header byte");
+        bubbleMicroUNetModelFree(&badMod);
+        free(badRes);
+    }
+
+    bubbleMicroUNetModelFree(&modQ2);
+    bubbleMicroUNetModelFree(&modQ1);
+    free(rawQ2);
+    free(rawQ1);
+    return true;
+}
+
+// 71. (v5-1) W8A8 PW1x1 microkernel 0-ULP bitwise parity vs pure scalar int32 reference + qNaN pass-through
+static bool testV5W8A8Pw1x1ZeroLsbAndQnanPassthrough() {
+    struct Case {
+        int32_t c0, c1, c2, outC;
+        size_t planeN;
+        int32_t mode;
+    };
+    const Case cases[] = {
+        {8, 0, 0, 8, 17u, 0},
+        {13, 0, 0, 7, 55u, 1},       // odd inC (<16), odd outC, non-4 & non-48 planeN
+        {16, 0, 0, 16, 48u, 2},
+        {22, 0, 0, 22, 100u, 3},
+        {40, 22, 5, 24, 145u, 0},    // 3-segment refine_proj shape (inC=67, non-mult-16)
+        {92, 0, 0, 41, 97u, 4},      // odd outC + residual linear
+        {480, 0, 0, 64, 53u, 1},     // bottleneck width
+    };
+
+    uint32_t rng = 0x9E3779B9u;
+    auto nextRandF = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return (static_cast<float>((rng >> 8) & 0xFFFFFFu) / 16777215.0f - 0.5f) * 2.5f;
+    };
+    auto nextRandQ8 = [&]() -> int8_t {
+        rng = rng * 1664525u + 1013904223u;
+        return static_cast<int8_t>(static_cast<int32_t>((rng >> 24) % 255u) - 127);
+    };
+
+    for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const Case& tc = cases[ci];
+        const int32_t inC = tc.c0 + tc.c1 + tc.c2;
+        const size_t planeN = tc.planeN;
+        const bool needRes = (tc.mode == 1 || tc.mode == 4);
+
+        float* seg0 = static_cast<float*>(malloc(static_cast<size_t>(tc.c0) * planeN * sizeof(float)));
+        float* seg1 = (tc.c1 > 0) ? static_cast<float*>(malloc(static_cast<size_t>(tc.c1) * planeN * sizeof(float))) : nullptr;
+        float* seg2 = (tc.c2 > 0) ? static_cast<float*>(malloc(static_cast<size_t>(tc.c2) * planeN * sizeof(float))) : nullptr;
+        float* resX = needRes ? static_cast<float*>(malloc(static_cast<size_t>(tc.outC) * planeN * sizeof(float))) : nullptr;
+        int8_t* pwQ8 = static_cast<int8_t*>(malloc(static_cast<size_t>(tc.outC) * static_cast<size_t>(inC)));
+        float* pwSc = static_cast<float*>(malloc(static_cast<size_t>(tc.outC) * sizeof(float)));
+        float* pwB = static_cast<float*>(malloc(static_cast<size_t>(tc.outC) * sizeof(float)));
+        float* refOut = static_cast<float*>(malloc(static_cast<size_t>(tc.outC) * planeN * sizeof(float)));
+        float* gotOut = static_cast<float*>(malloc(static_cast<size_t>(tc.outC) * planeN * sizeof(float)));
+        CHECK(seg0 && (tc.c1 == 0 || seg1) && (tc.c2 == 0 || seg2) &&
+                  (!needRes || resX) && pwQ8 && pwSc && pwB && refOut && gotOut,
+              "w8a8 case %zu alloc failed", ci);
+
+        for (size_t i = 0u; i < static_cast<size_t>(tc.c0) * planeN; ++i) seg0[i] = nextRandF();
+        for (size_t i = 0u; i < static_cast<size_t>(tc.c1) * planeN; ++i) seg1[i] = nextRandF();
+        for (size_t i = 0u; i < static_cast<size_t>(tc.c2) * planeN; ++i) seg2[i] = nextRandF();
+        if (needRes) {
+            for (size_t i = 0u; i < static_cast<size_t>(tc.outC) * planeN; ++i) resX[i] = nextRandF();
+        }
+        // Exercise exact zero pixel & subnormal pixel edge cases at p=0 and p=1.
+        for (int32_t ic = 0; ic < tc.c0; ++ic) {
+            seg0[static_cast<size_t>(ic) * planeN + 0u] = 0.0f;
+            if (planeN > 1u) seg0[static_cast<size_t>(ic) * planeN + 1u] = 1.0e-42f;
+        }
+        for (int32_t ic = 0; ic < tc.c1; ++ic) {
+            seg1[static_cast<size_t>(ic) * planeN + 0u] = 0.0f;
+            if (planeN > 1u) seg1[static_cast<size_t>(ic) * planeN + 1u] = 0.0f;
+        }
+        for (int32_t ic = 0; ic < tc.c2; ++ic) {
+            seg2[static_cast<size_t>(ic) * planeN + 0u] = 0.0f;
+            if (planeN > 1u) seg2[static_cast<size_t>(ic) * planeN + 1u] = 0.0f;
+        }
+        for (size_t i = 0u; i < static_cast<size_t>(tc.outC) * static_cast<size_t>(inC); ++i) pwQ8[i] = nextRandQ8();
+        for (int32_t oc = 0; oc < tc.outC; ++oc) {
+            pwSc[oc] = 0.001f + fabsf(nextRandF()) * 0.01f;
+            pwB[oc] = nextRandF() * 0.25f;
+        }
+
+        auto readIn = [&](int32_t ic, size_t p) -> float {
+            if (ic < tc.c0) return seg0[static_cast<size_t>(ic) * planeN + p];
+            if (ic < tc.c0 + tc.c1) return seg1[static_cast<size_t>(ic - tc.c0) * planeN + p];
+            return seg2[static_cast<size_t>(ic - tc.c0 - tc.c1) * planeN + p];
+        };
+
+        // Pure scalar int32 reference.
+        int8_t* qCol = static_cast<int8_t*>(malloc(static_cast<size_t>(inC)));
+        CHECK(qCol != nullptr, "qCol alloc failed");
+        for (size_t p = 0u; p < planeN; ++p) {
+            float maxAbs = 0.0f;
+            bool nf = false;
+            for (int32_t ic = 0; ic < inC; ++ic) {
+                const float v = readIn(ic, p);
+                if (!isfinite(v)) {
+                    nf = true;
+                } else {
+                    const float a = fabsf(v);
+                    if (a > maxAbs) maxAbs = a;
+                }
+            }
+            float xScale = 0.0f;
+            float invScale = 0.0f;
+            if (!nf && maxAbs > 0.0f) {
+                const float invS = 127.0f / maxAbs;
+                if (isfinite(invS)) {
+                    xScale = maxAbs / 127.0f;
+                    invScale = invS;
+                }
+            }
+            for (int32_t ic = 0; ic < inC; ++ic) {
+                if (nf || invScale == 0.0f) {
+                    qCol[ic] = 0;
+                } else {
+                    const float sc = readIn(ic, p) * invScale;
+                    int32_t q = static_cast<int32_t>(sc >= 0.0f ? (sc + 0.5f) : (sc - 0.5f));
+                    if (q > 127) q = 127;
+                    if (q < -127) q = -127;
+                    qCol[ic] = static_cast<int8_t>(q);
+                }
+            }
+            for (int32_t oc = 0; oc < tc.outC; ++oc) {
+                const int8_t* wRow = pwQ8 + static_cast<size_t>(oc) * static_cast<size_t>(inC);
+                int32_t dot = 0;
+                for (int32_t ic = 0; ic < inC; ++ic) {
+                    dot += static_cast<int32_t>(qCol[ic]) * static_cast<int32_t>(wRow[ic]);
+                }
+                const float val = nf ? NAN : (pwB[oc] + static_cast<float>(dot) * (xScale * pwSc[oc]));
+                float outV = 0.0f;
+                const float rx = needRes ? resX[static_cast<size_t>(oc) * planeN + p] : 0.0f;
+                if (tc.mode == 1) outV = refSiluHost(rx + val);
+                else if (tc.mode == 2) outV = refSigmoidHost(val);
+                else if (tc.mode == 3) outV = val;
+                else if (tc.mode == 4) outV = rx + val;
+                else outV = refSiluHost(val);
+                refOut[static_cast<size_t>(oc) * planeN + p] = outV;
+            }
+        }
+        free(qCol);
+
+        const int32_t tCounts[2] = {1, 4};
+        for (int32_t ti = 0; ti < 2; ++ti) {
+            bubbleMicroUNetSetThreadCount(tCounts[ti]);
+            memset(gotOut, 0xCC, static_cast<size_t>(tc.outC) * planeN * sizeof(float));
+            CHECK(bubbleMicroUNetRunPw1x1W8A8ForTest(
+                      seg0, tc.c0, seg1, tc.c1, seg2, tc.c2, resX,
+                      tc.outC, planeN, pwQ8, pwSc, pwB, tc.mode, gotOut) == BUBBLE_STATUS_OK,
+                  "w8a8 case %zu T=%d failed", ci, tCounts[ti]);
+            const size_t total = static_cast<size_t>(tc.outC) * planeN;
+            for (size_t i = 0u; i < total; ++i) {
+                const uint32_t u = floatUlpDiffHost(gotOut[i], refOut[i]);
+                CHECK(u == 0u,
+                      "w8a8 case %zu (inC=%d outC=%d hw=%zu mode=%d T=%d) ULP=%u at %zu (got=%.9g ref=%.9g)",
+                      ci, inC, tc.outC, planeN, tc.mode, tCounts[ti], u, i, gotOut[i], refOut[i]);
+            }
+        }
+
+        // Verify qNaN / +Inf pass-through on pixel p=3 (and untouched neighbors!).
+        if (planeN > 5u) {
+            const float saved3 = seg0[3u];
+            const float saved5 = seg0[5u];
+            seg0[3u] = NAN;
+            seg0[5u] = INFINITY;
+            CHECK(bubbleMicroUNetRunPw1x1W8A8ForTest(
+                      seg0, tc.c0, seg1, tc.c1, seg2, tc.c2, resX,
+                      tc.outC, planeN, pwQ8, pwSc, pwB, tc.mode, gotOut) == BUBBLE_STATUS_OK,
+                  "w8a8 qNaN case %zu failed", ci);
+            for (int32_t oc = 0; oc < tc.outC; ++oc) {
+                const float v3 = gotOut[static_cast<size_t>(oc) * planeN + 3u];
+                const float v5 = gotOut[static_cast<size_t>(oc) * planeN + 5u];
+                const float v4 = gotOut[static_cast<size_t>(oc) * planeN + 4u];
+                CHECK(isnan(v3) && isnan(v5),
+                      "w8a8 case %zu oc=%d must propagate qNaN on NaN/Inf input (v3=%.9g v5=%.9g)", ci, oc, v3, v5);
+                CHECK(floatUlpDiffHost(v4, refOut[static_cast<size_t>(oc) * planeN + 4u]) == 0u,
+                      "w8a8 case %zu oc=%d neighbor finite pixel must stay bit-exact", ci, oc);
+            }
+            seg0[3u] = saved3;
+            seg0[5u] = saved5;
+        }
+
+        // Verify -128 weight rejection in test helper.
+        pwQ8[0] = static_cast<int8_t>(-128);
+        CHECK(bubbleMicroUNetRunPw1x1W8A8ForTest(
+                  seg0, tc.c0, seg1, tc.c1, seg2, tc.c2, resX,
+                  tc.outC, planeN, pwQ8, pwSc, pwB, tc.mode, gotOut) == BUBBLE_STATUS_INVALID_ARG,
+              "w8a8 test helper must reject -128 weight");
+
+        free(seg0);
+        free(seg1);
+        free(seg2);
+        free(resX);
+        free(pwQ8);
+        free(pwSc);
+        free(pwB);
+        free(refOut);
+        free(gotOut);
+    }
+
+    bubbleMicroUNetSetThreadCount(1);
+    return true;
+}
+
+// 72. (v5-1) Vectorized 15x1 + 1x15 StripDW 0-ULP parity vs naive scalar reference + arch=4 zero-strip equivalence
+static bool testV5StripDw15x1And1x15ZeroUlpParity() {
+    struct DimCase {
+        int32_t ch, h, w;
+    };
+    const DimCase dims[] = {
+        {3, 5, 7},      // < 15 on both axes (border fallback)
+        {4, 15, 15},    // exact 15x15 boundary
+        {5, 19, 23},    // odd non-4-aligned dims
+        {4, 96, 96},    // enc2 S=384 scale
+        {2, 192, 192},  // enc1 S=384 scale
+    };
+
+    uint32_t rng = 0x31415926u;
+    auto nextRandF = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return (static_cast<float>((rng >> 8) & 0xFFFFFFu) / 16777215.0f - 0.5f) * 1.25f;
+    };
+
+    for (size_t di = 0u; di < sizeof(dims) / sizeof(dims[0]); ++di) {
+        const int32_t ch = dims[di].ch;
+        const int32_t H = dims[di].h;
+        const int32_t W = dims[di].w;
+        const size_t planeN = static_cast<size_t>(H) * static_cast<size_t>(W);
+        const size_t total = static_cast<size_t>(ch) * planeN;
+
+        float* src = static_cast<float*>(malloc(total * sizeof(float)));
+        float* initDst = static_cast<float*>(malloc(total * sizeof(float)));
+        float* gotDst = static_cast<float*>(malloc(total * sizeof(float)));
+        float* refDst = static_cast<float*>(malloc(total * sizeof(float)));
+        float* svW = static_cast<float*>(malloc(static_cast<size_t>(ch) * 15u * sizeof(float)));
+        float* svB = static_cast<float*>(malloc(static_cast<size_t>(ch) * sizeof(float)));
+        float* shW = static_cast<float*>(malloc(static_cast<size_t>(ch) * 15u * sizeof(float)));
+        float* shB = static_cast<float*>(malloc(static_cast<size_t>(ch) * sizeof(float)));
+        CHECK(src && initDst && gotDst && refDst && svW && svB && shW && shB, "strip test alloc failed");
+
+        for (size_t i = 0u; i < total; ++i) {
+            src[i] = nextRandF();
+            initDst[i] = nextRandF();
+        }
+        for (size_t i = 0u; i < static_cast<size_t>(ch) * 15u; ++i) {
+            svW[i] = nextRandF();
+            shW[i] = nextRandF();
+        }
+        for (int32_t c = 0; c < ch; ++c) {
+            svB[c] = nextRandF();
+            shB[c] = nextRandF();
+        }
+
+        memcpy(gotDst, initDst, total * sizeof(float));
+        memcpy(refDst, initDst, total * sizeof(float));
+
+        CHECK(bubbleMicroUNetRunStripDwForTest(src, ch, H, W, svW, svB, shW, shB, gotDst) == BUBBLE_STATUS_OK,
+              "strip case %zu failed", di);
+
+        // Exact scalar reference: dst += stripV(src), then dst += stripH(src), strictly in k = -7..+7 order.
+        for (int32_t c = 0; c < ch; ++c) {
+            const float* sPlane = src + static_cast<size_t>(c) * planeN;
+            float* rPlane = refDst + static_cast<size_t>(c) * planeN;
+            const float* kv = svW + static_cast<size_t>(c) * 15u;
+            const float* kh = shW + static_cast<size_t>(c) * 15u;
+            for (int32_t y = 0; y < H; ++y) {
+                for (int32_t x = 0; x < W; ++x) {
+                    float accV = svB[c];
+                    for (int32_t ky = -7; ky <= 7; ++ky) {
+                        const int32_t ry = y + ky;
+                        if (ry >= 0 && ry < H) {
+                            accV += sPlane[static_cast<size_t>(ry) * static_cast<size_t>(W) + static_cast<size_t>(x)] * kv[ky + 7];
+                        }
+                    }
+                    rPlane[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] += accV;
+                }
+            }
+            for (int32_t y = 0; y < H; ++y) {
+                for (int32_t x = 0; x < W; ++x) {
+                    float accH = shB[c];
+                    for (int32_t kx = -7; kx <= 7; ++kx) {
+                        const int32_t rx = x + kx;
+                        if (rx >= 0 && rx < W) {
+                            accH += sPlane[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(rx)] * kh[kx + 7];
+                        }
+                    }
+                    rPlane[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] += accH;
+                }
+            }
+        }
+
+        for (size_t i = 0u; i < total; ++i) {
+            const uint32_t u = floatUlpDiffHost(gotDst[i], refDst[i]);
+            CHECK(u == 0u,
+                  "strip case %zu (%dx%dx%d) ULP=%u at %zu (got=%.9g ref=%.9g)",
+                  di, ch, H, W, u, i, gotDst[i], refDst[i]);
+        }
+
+        free(src);
+        free(initDst);
+        free(gotDst);
+        free(refDst);
+        free(svW);
+        free(svB);
+        free(shW);
+        free(shB);
+    }
+
+    // Also verify arch=5 quantMode=1 with zero StripDW weights & biases produces 0-LSB identical
+    // output to arch=4 quantMode=1 with identical shared weights (end-to-end layer order parity proof!).
+    {
+        const uint16_t S = 256u, c0 = 8u, c1 = 12u, c2 = 16u, c3 = 20u, cb = 24u, nBot = 2u, cr = 12u;
+        const uint16_t outCh = 3u, inCh = 5u, dAttn = 16u, heads = 4u;
+        uint8_t* raw4 = nullptr;
+        size_t sz4 = 0u;
+        CHECK(buildSyntheticArch4Mabm(S, c0, c1, c2, c3, cb, nBot, cr, outCh, inCh, dAttn, heads, 1u, &raw4, &sz4),
+              "zero-strip arch4 build failed");
+
+        uint32_t w4 = 0u, b4 = 0u, s4 = 0u, w5 = 0u, b5 = 0u, s5 = 0u;
+        size_t f4 = 0u, f5 = 0u;
+        CHECK(bubbleComputeArch4ParamCounts(c0, c1, c2, c3, cb, nBot, cr, outCh, inCh, dAttn, heads, 1u,
+                                            &w4, &b4, &s4, &f4) == BUBBLE_STATUS_OK &&
+                  bubbleComputeArch5ParamCounts(c0, c1, c2, c3, cb, nBot, cr, outCh, inCh, dAttn, heads, 1u,
+                                                &w5, &b5, &s5, &f5) == BUBBLE_STATUS_OK,
+              "zero-strip param counts failed");
+
+        // Splice 0-valued StripDW layers right after enc1_res.dw and enc2_res.dw into an arch=5 W8A32 file.
+        uint8_t* raw5 = static_cast<uint8_t*>(calloc(f5, 1u));
+        CHECK(raw5 != nullptr, "raw5 alloc failed");
+        memcpy(raw5, raw4, 64u);
+        writeLe32Host(raw5 + 8, BUBBLE_MABM_ARCH_V5_ID);
+        writeLe32Host(raw5 + 16, w5);
+        writeLe32Host(raw5 + 20, b5);
+        writeLe32Host(raw5 + 52, s5);
+
+        // Compute exact bias & weight split points in arch=4 right after enc1_res.dw and enc2_res.dw:
+        // enc0_conv(c0, 45) + enc0_res(c0 dw + c0 pw) + down1(c0 dw + c1 pw) + enc1_res.dw(c1, 9)
+        const size_t bSplit1 = c0 + (c0 + c0) + (c0 + c1) + c1;
+        const size_t wSplit1 = static_cast<size_t>(c0) * 45u + c0 * 9u + c0 * c0 + c0 * 9u + c1 * c0 + c1 * 9u;
+        // + enc1_res.pw(c1, c1) + down2(c1 dw + c2 pw) + enc2_res.dw(c2, 9)
+        const size_t bSplit2 = bSplit1 + c1 + (c1 + c2) + c2;
+        const size_t wSplit2 = wSplit1 + static_cast<size_t>(c1) * c1 + c1 * 9u + c2 * c1 + c2 * 9u;
+
+        const uint8_t* s4Ptr = raw4 + 64u;
+        const uint8_t* w4Ptr = s4Ptr + static_cast<size_t>(s4) * 2u;
+        const uint8_t* b4Ptr = w4Ptr + static_cast<size_t>(w4);
+        uint8_t* s5Ptr = raw5 + 64u;
+        uint8_t* w5Ptr = s5Ptr + static_cast<size_t>(s5) * 2u;
+        uint8_t* b5Ptr = w5Ptr + static_cast<size_t>(w5);
+
+        const uint16_t oneScaleFp16 = f32ToF16Host(0.001f);
+        auto fillScale = [&](uint8_t* dst, size_t count) {
+            for (size_t i = 0u; i < count; ++i) writeLe16Host(dst + i * 2u, oneScaleFp16);
+        };
+
+        // Scales (2 bytes each)
+        memcpy(s5Ptr, s4Ptr, bSplit1 * 2u);
+        fillScale(s5Ptr + bSplit1 * 2u, 2u * c1);
+        memcpy(s5Ptr + (bSplit1 + 2u * c1) * 2u, s4Ptr + bSplit1 * 2u, (bSplit2 - bSplit1) * 2u);
+        fillScale(s5Ptr + (bSplit2 + 2u * c1) * 2u, 2u * c2);
+        memcpy(s5Ptr + (bSplit2 + 2u * c1 + 2u * c2) * 2u, s4Ptr + bSplit2 * 2u, (b4 - bSplit2) * 2u);
+
+        // Weights (1 byte each; StripDW entries stay 0 from calloc)
+        memcpy(w5Ptr, w4Ptr, wSplit1);
+        memcpy(w5Ptr + wSplit1 + 30u * c1, w4Ptr + wSplit1, wSplit2 - wSplit1);
+        memcpy(w5Ptr + wSplit2 + 30u * c1 + 30u * c2, w4Ptr + wSplit2, w4 - wSplit2);
+
+        // Biases (4 bytes each; StripDW entries stay +0.0f from calloc)
+        memcpy(b5Ptr, b4Ptr, bSplit1 * 4u);
+        memcpy(b5Ptr + (bSplit1 + 2u * c1) * 4u, b4Ptr + bSplit1 * 4u, (bSplit2 - bSplit1) * 4u);
+        memcpy(b5Ptr + (bSplit2 + 2u * c1 + 2u * c2) * 4u, b4Ptr + bSplit2 * 4u, (b4 - bSplit2) * 4u);
+
+        writeLe32Host(raw5 + 24, bubbleComputeCrc32(raw5 + 64u, f5 - 64u));
+
+        BubbleMicroUNetModelC m4, m5;
+        bubbleMicroUNetModelInit(&m4);
+        bubbleMicroUNetModelInit(&m5);
+        CHECK(bubbleMicroUNetModelLoad(&m4, raw4, sz4) == BUBBLE_STATUS_OK &&
+                  bubbleMicroUNetModelLoad(&m5, raw5, f5) == BUBBLE_STATUS_OK,
+              "zero-strip arch4/arch5 load failed");
+
+        const size_t nPix = static_cast<size_t>(S) * static_cast<size_t>(S);
+        float* inp = static_cast<float*>(malloc(5u * nPix * sizeof(float)));
+        float* o4s = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* o4r = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* o4n = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* o5s = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* o5r = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* o5n = static_cast<float*>(malloc(nPix * sizeof(float)));
+        CHECK(inp && o4s && o4r && o4n && o5s && o5r && o5n, "zero-strip io alloc failed");
+        for (size_t i = 0u; i < 5u * nPix; ++i) inp[i] = 0.5f + nextRandF() * 0.3f;
+
+        bubbleMicroUNetSetThreadCount(1);
+        CHECK(bubbleMicroUNetForwardV4(&m4, nullptr, inp, o4s, o4r, o4n, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK &&
+                  bubbleMicroUNetForwardV4(&m5, nullptr, inp, o5s, o5r, o5n, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "zero-strip arch4/arch5 forward failed");
+        CHECK(memcmp(o4s, o5s, nPix * sizeof(float)) == 0 &&
+                  memcmp(o4r, o5r, nPix * sizeof(float)) == 0 &&
+                  memcmp(o4n, o5n, nPix * sizeof(float)) == 0,
+              "arch=5 with zero StripDW weights must be 0-LSB identical to arch=4");
+
+        free(inp);
+        free(o4s);
+        free(o4r);
+        free(o4n);
+        free(o5s);
+        free(o5r);
+        free(o5n);
+        bubbleMicroUNetModelFree(&m4);
+        bubbleMicroUNetModelFree(&m5);
+        free(raw4);
+        free(raw5);
+    }
+    return true;
+}
+
+// 73. (v5-1) v5-Unified (S=384), v5-Unified-Wide (S=384), & v5-Fast (S=320) W8A8 determinism & C++ bench
+static bool testV5Arch5UnifiedS384AndFastS320DeterminismAndBench() {
+    struct V5Spec {
+        const char* name;
+        uint16_t S, c0, c1, c2, c3, cb, nBot, cr, outCh, inCh, dAttn, heads;
+    };
+    const V5Spec specs[3] = {
+        {"v5-Unified-S384", 384u, 20u, 36u, 80u, 176u, 400u, 4u, 24u, 3u, 5u, 96u, 4u},
+        {"v5-Unified-Wide-S384", 384u, 24u, 40u, 92u, 208u, 480u, 4u, 24u, 3u, 5u, 96u, 4u},
+        {"v5-Fast-S320", 320u, 20u, 32u, 72u, 160u, 400u, 4u, 20u, 3u, 5u, 96u, 4u},
+    };
+
+    for (int32_t si = 0; si < 3; ++si) {
+        const V5Spec& sp = specs[si];
+        uint8_t* raw = nullptr;
+        size_t rawSize = 0u;
+        CHECK(buildSyntheticArch5Mabm(sp.S, sp.c0, sp.c1, sp.c2, sp.c3, sp.cb,
+                                      sp.nBot, sp.cr, sp.outCh, sp.inCh, sp.dAttn, sp.heads, 2u,
+                                      &raw, &rawSize),
+              "%s buildSyntheticArch5Mabm failed", sp.name);
+
+        BubbleMicroUNetModelC model;
+        bubbleMicroUNetModelInit(&model);
+        CHECK(bubbleMicroUNetModelLoad(&model, raw, rawSize) == BUBBLE_STATUS_OK && model.loaded == 1u,
+              "%s load failed", sp.name);
+        free(raw);
+
+        BubbleMicroUNetArenaC arena;
+        bubbleMicroUNetArenaInit(&arena);
+        CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &model) == BUBBLE_STATUS_OK &&
+                  arena.stripQ8Buf != nullptr && arena.stripQ8Scale != nullptr && arena.stripQ8NonFinite != nullptr,
+              "%s arena ensure failed", sp.name);
+
+        TestImage img;
+        CHECK(img.init(static_cast<int32_t>(sp.S), static_cast<int32_t>(sp.S), 232), "%s img init failed", sp.name);
+        const int32_t mid = static_cast<int32_t>(sp.S) / 2;
+        img.ellipse(mid, mid, mid / 2, mid / 2 - 8, 12, 0);
+        img.ellipse(mid, mid, mid / 2 - 5, mid / 2 - 13, 252, 0);
+        img.drawText(mid, mid, 3, 3, 10, 18);
+
+        const size_t nPix = static_cast<size_t>(sp.S) * static_cast<size_t>(sp.S);
+        float* in5 = static_cast<float*>(malloc(5u * nPix * sizeof(float)));
+        float* s1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* r1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* n1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* s4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* r4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* n4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        CHECK(in5 && s1 && r1 && n1 && s4 && r4 && n4, "%s io alloc failed", sp.name);
+
+        CHECK(bubbleBuildMicroUNetInputRgbaV4(
+                  img.rgba, img.stride, static_cast<int32_t>(sp.S), 5,
+                  static_cast<float>(mid), static_cast<float>(mid), 0u, in5) == BUBBLE_STATUS_OK,
+              "%s input build failed", sp.name);
+
+        bubbleMicroUNetSetThreadCount(1);
+        CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, s1, r1, n1, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "%s 1T warmup failed", sp.name);
+        const double t1Start = nowMs();
+        CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, s1, r1, n1, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "%s 1T forward failed", sp.name);
+        const double t1Ms = nowMs() - t1Start;
+
+        bubbleMicroUNetSetThreadCount(4);
+        CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, s4, r4, n4, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "%s 4T warmup failed", sp.name);
+        const double t4Start = nowMs();
+        CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, s4, r4, n4, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "%s 4T forward failed", sp.name);
+        const double t4Ms = nowMs() - t4Start;
+
+        CHECK(memcmp(s1, s4, nPix * sizeof(float)) == 0 &&
+                  memcmp(r1, r4, nPix * sizeof(float)) == 0 &&
+                  memcmp(n1, n4, nPix * sizeof(float)) == 0,
+              "%s 1T vs 4T output must be 0-LSB identical", sp.name);
+
+        for (size_t i = 0u; i < nPix; ++i) {
+            CHECK(isfinite(s1[i]) && s1[i] >= 0.0f && s1[i] <= 1.0f &&
+                      isfinite(r1[i]) && r1[i] >= 0.0f && r1[i] <= 1.0f &&
+                      isfinite(n1[i]) && n1[i] >= 0.0f && n1[i] <= 1.0f,
+                  "%s non-finite/out-of-range output at %zu", sp.name, i);
+        }
+
+        const size_t ramBytes = bubbleMicroUNetModelResidentWeightBytes(&model);
+        printf("  [V5-BENCH] %s (S=%u, file=%zu B, W=%u, RAM=%zu B): 1T=%.2f ms, 4T=%.2f ms\n",
+               sp.name, sp.S, rawSize, model.weightCount, ramBytes, t1Ms, t4Ms);
+
+        // Verify full-model qNaN pass-through on first spec.
+        if (si == 0) {
+            bubbleMicroUNetSetThreadCount(1);
+            in5[0] = NAN;
+            CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, s1, r1, n1, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+                  "%s qNaN forward failed", sp.name);
+            bool foundNan = false;
+            for (size_t i = 0u; i < nPix; ++i) {
+                if (isnan(s1[i])) {
+                    foundNan = true;
+                    break;
+                }
+            }
+            CHECK(foundNan, "%s non-finite input must propagate qNaN through arch=5 W8A8 forward", sp.name);
+        }
+
+        free(in5);
+        free(s1);
+        free(r1);
+        free(n1);
+        free(s4);
+        free(r4);
+        free(n4);
+        bubbleMicroUNetArenaFree(&arena);
+        bubbleMicroUNetModelFree(&model);
+    }
+
+    bubbleMicroUNetSetThreadCount(1);
+    return true;
+}
+
+static bool testV5ExactAreaResamplerZeroLsbStripAndRoiInvariance() {
+    // 1. Non-integer area downscale (317x421 -> 109x145): full-image vs 5 horizontal strips MUST be 0-LSB identical.
+    constexpr int32_t kSrcW = 317;
+    constexpr int32_t kSrcH = 421;
+    constexpr int32_t kDstW = 109;
+    constexpr int32_t kDstH = 145;
+    const size_t srcBytes = static_cast<size_t>(kSrcW) * kSrcH * 4u;
+    const size_t dstBytes = static_cast<size_t>(kDstW) * kDstH * 4u;
+    uint8_t* src = static_cast<uint8_t*>(malloc(srcBytes));
+    uint8_t* fullDst = static_cast<uint8_t*>(malloc(dstBytes));
+    uint8_t* stripDst = static_cast<uint8_t*>(malloc(dstBytes));
+    CHECK(src != nullptr && fullDst != nullptr && stripDst != nullptr, "resampler test alloc failed");
+    for (int32_t y = 0; y < kSrcH; ++y) {
+        for (int32_t x = 0; x < kSrcW; ++x) {
+            uint8_t* px = src + (static_cast<size_t>(y) * kSrcW + static_cast<size_t>(x)) * 4u;
+            const bool border = (x == 111) || (y == 203);
+            px[0] = border ? 0u : static_cast<uint8_t>((x * 7 + y * 3) & 255);
+            px[1] = border ? 0u : static_cast<uint8_t>((x * 5 + y * 11) & 255);
+            px[2] = border ? 0u : static_cast<uint8_t>((x * 13 + y * 2) & 255);
+            px[3] = 255u;
+        }
+    }
+
+    memset(fullDst, 0xCC, dstBytes);
+    CHECK(bubbleResampleAreaRgbaStrip(
+              src, kSrcW, kSrcH, kSrcW * 4, 0, kSrcH,
+              kDstW, kDstH, 0, kDstH,
+              fullDst, kDstW * 4) == BUBBLE_STATUS_OK,
+          "full area strip resample failed");
+
+    const int32_t expectedLineDx = static_cast<int32_t>((111LL * kDstW) / kSrcW);
+    int32_t darkHits = 0;
+    for (int32_t dy = 10; dy < kDstH - 10; ++dy) {
+        const uint8_t* p = fullDst + (static_cast<size_t>(dy) * kDstW + static_cast<size_t>(expectedLineDx)) * 4u;
+        const uint8_t* pL = fullDst + (static_cast<size_t>(dy) * kDstW + static_cast<size_t>(expectedLineDx - 1)) * 4u;
+        if (p[0] < 180u || pL[0] < 180u) ++darkHits;
+    }
+    CHECK(darkHits > (kDstH - 20) / 2, "1px vertical border must survive >2x area downscale (darkHits=%d)", darkHits);
+
+    memset(stripDst, 0x33, dstBytes);
+    const int32_t bandRows = 29;
+    for (int32_t dy0 = 0; dy0 < kDstH; dy0 += bandRows) {
+        const int32_t dy1 = (dy0 + bandRows < kDstH) ? (dy0 + bandRows) : kDstH;
+        const int32_t sy0 = static_cast<int32_t>((static_cast<int64_t>(dy0) * kSrcH) / kDstH);
+        const int32_t sy1 = static_cast<int32_t>(((static_cast<int64_t>(dy1) * kSrcH) - 1LL) / kDstH) + 1;
+        CHECK(bubbleResampleAreaRgbaStrip(
+                  src + static_cast<size_t>(sy0) * kSrcW * 4u,
+                  kSrcW, sy1 - sy0, kSrcW * 4, sy0, kSrcH,
+                  kDstW, kDstH, dy0, dy1,
+                  stripDst + static_cast<size_t>(dy0) * kDstW * 4u, kDstW * 4) == BUBBLE_STATUS_OK,
+              "strip area resample failed at dy0=%d", dy0);
+    }
+    CHECK(memcmp(fullDst, stripDst, dstBytes) == 0,
+          "area downscale full vs 5-strip MUST be 0-LSB identical");
+
+    // 2. Bilinear upscale (97x83 -> 211x199): full vs 4-strip MUST be 0-LSB identical.
+    constexpr int32_t kUpW = 211;
+    constexpr int32_t kUpH = 199;
+    const size_t upBytes = static_cast<size_t>(kUpW) * kUpH * 4u;
+    uint8_t* upFull = static_cast<uint8_t*>(malloc(upBytes));
+    uint8_t* upStrip = static_cast<uint8_t*>(malloc(upBytes));
+    CHECK(upFull != nullptr && upStrip != nullptr, "upscale test alloc failed");
+    CHECK(bubbleResampleAreaRgbaStrip(
+              src, 97, 83, kSrcW * 4, 0, 83,
+              kUpW, kUpH, 0, kUpH,
+              upFull, kUpW * 4) == BUBBLE_STATUS_OK,
+          "full upscale resample failed");
+    for (int32_t dy0 = 0; dy0 < kUpH; dy0 += 50) {
+        const int32_t dy1 = (dy0 + 50 < kUpH) ? (dy0 + 50) : kUpH;
+        CHECK(bubbleResampleAreaRgbaStrip(
+                  src, 97, 83, kSrcW * 4, 0, 83,
+                  kUpW, kUpH, dy0, dy1,
+                  upStrip + static_cast<size_t>(dy0) * kUpW * 4u, kUpW * 4) == BUBBLE_STATUS_OK,
+              "strip upscale resample failed");
+    }
+    CHECK(memcmp(upFull, upStrip, upBytes) == 0,
+          "upscale full vs strip MUST be 0-LSB identical");
+
+    // 3. Square ROI resampler with off-page padding on left & top -> 320x320.
+    constexpr int32_t kRoiSpan = 400;
+    constexpr int32_t kDstSize = 320;
+    constexpr int32_t kHdW = 317;
+    constexpr int32_t kHdH = 367;
+    const size_t roiBytes = static_cast<size_t>(kDstSize) * kDstSize * 4u;
+    uint8_t* roiFull = static_cast<uint8_t*>(malloc(roiBytes));
+    uint8_t* roiStrip = static_cast<uint8_t*>(malloc(roiBytes));
+    CHECK(roiFull != nullptr && roiStrip != nullptr, "roi test alloc failed");
+    CHECK(bubbleResampleAreaRgbaSquareRoi(
+              src, kHdW, kHdH, kSrcW * 4, 0,
+              -45, -33, kRoiSpan, 0, 0, kHdW, kHdH,
+              kDstSize, 0, kDstSize,
+              250u, 240u, 230u,
+              roiFull, kDstSize * 4) == BUBBLE_STATUS_OK,
+          "full square ROI resample failed");
+    CHECK(roiFull[0] == 250u && roiFull[1] == 240u && roiFull[2] == 230u && roiFull[3] == 255u,
+          "square ROI padding corner mismatch: (%u,%u,%u,%u)",
+          roiFull[0], roiFull[1], roiFull[2], roiFull[3]);
+
+    for (int32_t dy0 = 0; dy0 < kDstSize; dy0 += 80) {
+        const int32_t dy1 = dy0 + 80;
+        const int32_t vy0 = static_cast<int32_t>((static_cast<int64_t>(dy0) * kRoiSpan) / kDstSize);
+        const int32_t vy1 = static_cast<int32_t>(((static_cast<int64_t>(dy1) * kRoiSpan) - 1LL) / kDstSize);
+        int32_t sy0 = vy0 - 33;
+        int32_t sy1 = vy1 - 33;
+        if (sy0 < 0) sy0 = 0;
+        if (sy1 >= kHdH) sy1 = kHdH - 1;
+        if (sy0 > sy1) {
+            sy0 = 0;
+            sy1 = 0;
+        }
+        CHECK(bubbleResampleAreaRgbaSquareRoi(
+                  src + static_cast<size_t>(sy0) * kSrcW * 4u,
+                  kHdW, sy1 - sy0 + 1, kSrcW * 4, sy0,
+                  -45, -33, kRoiSpan, 0, 0, kHdW, kHdH,
+                  kDstSize, dy0, dy1,
+                  250u, 240u, 230u,
+                  roiStrip + static_cast<size_t>(dy0) * kDstSize * 4u, kDstSize * 4) == BUBBLE_STATUS_OK,
+              "strip square ROI resample failed at dy0=%d", dy0);
+    }
+    CHECK(memcmp(roiFull, roiStrip, roiBytes) == 0,
+          "square ROI full vs 4-strip MUST be 0-LSB identical");
+
+    // 4. Invalid-arg defenses.
+    CHECK(bubbleResampleAreaRgbaStrip(
+              src, kSrcW, 10, kSrcW * 4, 0, kSrcH,
+              kDstW, kDstH, 50, 60,
+              fullDst, kDstW * 4) == BUBBLE_STATUS_INVALID_ARG,
+          "uncovered strip rows must return INVALID_ARG");
+    CHECK(bubbleResampleAreaRgbaSquareRoi(
+              src, kHdW, 10, kSrcW * 4, 0,
+              0, 0, kRoiSpan, 0, 0, kHdW, kHdH,
+              kDstSize, 100, 120,
+              255u, 255u, 255u,
+              roiFull, kDstSize * 4) == BUBBLE_STATUS_INVALID_ARG,
+          "uncovered ROI strip rows must return INVALID_ARG");
+
+    free(roiStrip);
+    free(roiFull);
+    free(upStrip);
+    free(upFull);
+    free(stripDst);
+    free(fullDst);
+    free(src);
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     const double t0 = nowMs();
@@ -8259,6 +9148,11 @@ int main() {
     runTest("wave_a1_color_page_chroma_barrier_and_bw_zero_lsb", testWaveA1ColorPageChromaBarrierAndBwZeroLsb);
     runTest("m2_bubble_3d_edge_metrics_and_5pt_jitter_iou", testM2Bubble3DEdgeMetricsAnd5PointJitterIou);
     runTest("m2_arena_50round_cancel_reentry_zero_leak", testM2Arena50RoundCancelReentryZeroLeak);
+    runTest("v5_arch5_param_counts_w8a8_header_and_minus128_reject", testV5Arch5ParamCountsW8A8HeaderAndMinus128Reject);
+    runTest("v5_w8a8_pw1x1_zero_lsb_and_qnan_passthrough", testV5W8A8Pw1x1ZeroLsbAndQnanPassthrough);
+    runTest("v5_strip_dw_15x1_1x15_zero_ulp_parity", testV5StripDw15x1And1x15ZeroUlpParity);
+    runTest("v5_arch5_unified_s384_and_fast_s320_determinism_and_bench", testV5Arch5UnifiedS384AndFastS320DeterminismAndBench);
+    runTest("v5_exact_area_resampler_zero_lsb_strip_and_roi_invariance", testV5ExactAreaResamplerZeroLsbStripAndRoiInvariance);
     // MUST remain last: shuts down process-global pthread pool permanently.
     runTest("v452_pthread_pool_concurrent_shutdown_reentrant_serial_and_idempotent", testV452PthreadPoolConcurrentShutdownReentrantSerialAndIdempotent);
 

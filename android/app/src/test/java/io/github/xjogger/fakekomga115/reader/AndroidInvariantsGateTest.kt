@@ -417,6 +417,96 @@ class AndroidInvariantsGateTest {
             "arch=4 validator must reject mismatched scaleCount",
             runCatching { validateMabmAssetHeaderAndCrc(badScaleCount, "bad_arch4_scale_count") }.isFailure,
         )
+        // Exercise dynamic arch=5 (StripDW 15x1/1x15, even channels, quantMode in {1, 2}) validator.
+        val synthArch5Unified = buildSyntheticArch5Mabm(
+            inputSize = 384,
+            c0 = 20,
+            c1 = 36,
+            c2 = 80,
+            c3 = 176,
+            cb = 400,
+            nBot = 4,
+            cr = 24,
+            outChannels = 3,
+            inChannels = 5,
+            dAttn = 96,
+            numHeads = 4,
+            quantMode = 2,
+        )
+        validateMabmAssetHeaderAndCrc(synthArch5Unified, "synthetic_arch5_unified_384_w8a8")
+        val spec4Match = computeArch4MabmSpec(20, 36, 80, 176, 400, 4, 24, 3, 5, 96, 1)
+        val spec5Match = computeArch5MabmSpec(20, 36, 80, 176, 400, 4, 24, 3, 5, 96, 2)
+        assertEquals(spec4Match.weights + 30L * (36L + 80L), spec5Match.weights)
+        assertEquals(spec4Match.biases + 2L * (36L + 80L), spec5Match.biases)
+        assertEquals(spec5Match.biases, spec5Match.scales)
+
+        val synthArch5Even22 = buildSyntheticArch5Mabm(
+            inputSize = 384,
+            c0 = 22,
+            c1 = 40,
+            c2 = 92,
+            c3 = 208,
+            cb = 480,
+            nBot = 4,
+            cr = 24,
+            outChannels = 3,
+            inChannels = 5,
+            dAttn = 96,
+            numHeads = 4,
+            quantMode = 2,
+        )
+        validateMabmAssetHeaderAndCrc(synthArch5Even22, "synthetic_arch5_c0_22_384_w8a8")
+        val synthArch5Q1 = buildSyntheticArch5Mabm(
+            inputSize = 320,
+            c0 = 20,
+            c1 = 32,
+            c2 = 72,
+            c3 = 160,
+            cb = 400,
+            nBot = 4,
+            cr = 20,
+            outChannels = 3,
+            inChannels = 5,
+            dAttn = 96,
+            numHeads = 4,
+            quantMode = 1,
+        )
+        validateMabmAssetHeaderAndCrc(synthArch5Q1, "synthetic_arch5_320_w8a32")
+        assertTrue(
+            "arch=5 validator must reject quantMode=0",
+            runCatching {
+                validateMabmAssetHeaderAndCrc(
+                    buildSyntheticArch5Mabm(inputSize = 384, quantMode = 0),
+                    "bad_arch5_q0",
+                )
+            }.isFailure,
+        )
+        assertTrue(
+            "arch=5 validator must reject odd channel c0=21",
+            runCatching {
+                validateMabmAssetHeaderAndCrc(
+                    buildSyntheticArch5Mabm(inputSize = 384, c0 = 21, quantMode = 2),
+                    "bad_arch5_odd_c0",
+                )
+            }.isFailure,
+        )
+        val badArch5Reserved = synthArch5Unified.copyOf().also { it[63] = 1 }
+        assertTrue(
+            "arch=5 validator must reject non-zero reserved byte [63]",
+            runCatching { validateMabmAssetHeaderAndCrc(badArch5Reserved, "bad_arch5_reserved") }.isFailure,
+        )
+        val badArch5WeightCount = synthArch5Unified.copyOf().also {
+            ByteBuffer.wrap(it, 0, 64).order(ByteOrder.LITTLE_ENDIAN).putInt(16, spec5Match.weights.toInt() - 1)
+        }
+        assertTrue(
+            "arch=5 validator must reject mismatched weightCount",
+            runCatching { validateMabmAssetHeaderAndCrc(badArch5WeightCount, "bad_arch5_weight_count") }.isFailure,
+        )
+        val badArch5Crc = synthArch5Unified.copyOf().also { it[64] = (it[64].toInt() xor 0xFF).toByte() }
+        assertTrue(
+            "arch=5 validator must reject corrupted payload CRC32",
+            runCatching { validateMabmAssetHeaderAndCrc(badArch5Crc, "bad_arch5_crc") }.isFailure,
+        )
         val legacyV1Mabm = File(androidRoot, "app/src/standard/assets/bubble_micro_unet_v1.mabm")
         assertFalse("legacy bubble_micro_unet_v1.mabm must be removed", legacyV1Mabm.exists())
         for (forbiddenDirRel in listOf("app/src/eink/assets", "app/src/main/assets")) {
@@ -592,10 +682,12 @@ class AndroidInvariantsGateTest {
         assertTrue("Expected BUBBLE_MABM_CAV_PULL_ALPHA = 0.45f", unetH.contains("BUBBLE_MABM_CAV_PULL_ALPHA = 0.45f"))
         assertTrue("Expected BUBBLE_MABM_CAV_WHITE_LUMA_MIN = 192u", unetH.contains("BUBBLE_MABM_CAV_WHITE_LUMA_MIN = 192u"))
         assertTrue("Expected BUBBLE_MABM_ARCH_V4_ID = 4u", unetH.contains("BUBBLE_MABM_ARCH_V4_ID = 4u"))
+        assertTrue("Expected BUBBLE_MABM_ARCH_V5_ID = 5u", unetH.contains("BUBBLE_MABM_ARCH_V5_ID = 5u"))
         assertTrue("Expected BUBBLE_MABM_MAX_INPUT_SIZE = 384u", unetH.contains("BUBBLE_MABM_MAX_INPUT_SIZE = 384u"))
         assertTrue(
-            "bubble_micro_unet_core.h must declare arch=4 C APIs",
+            "bubble_micro_unet_core.h must declare arch=4 and arch=5 C APIs",
             unetH.contains("bubbleComputeArch4ParamCounts(") &&
+                unetH.contains("bubbleComputeArch5ParamCounts(") &&
                 unetH.contains("bubbleComputeCornerSafeGeodesicCh4(") &&
                 unetH.contains("bubbleBuildMicroUNetInputRgbaV4(") &&
                 unetH.contains("bubbleMicroUNetForwardV4(") &&
@@ -801,7 +893,50 @@ class AndroidInvariantsGateTest {
                 assertEquals("$label arch=4 scaleCount mismatch", spec4.scales, scaleCount)
                 assertEquals("$label arch=4 dynamic byte length mismatch", spec4.fileBytes, bytes.size.toLong())
             }
-            else -> error("$label unsupported MABM archId=$archId (expected 2, 3, or 4)")
+            5L -> {
+                assertTrue(
+                    "$label arch=5 inputSize must be 256, 320, or 384, got $inputSize",
+                    (inputSize == 256L || inputSize == 320L || inputSize == 384L) && (inputSize and 15L) == 0L,
+                )
+                val c0 = header.getShort(28).toInt() and 0xFFFF
+                val c1 = header.getShort(30).toInt() and 0xFFFF
+                val c2 = header.getShort(32).toInt() and 0xFFFF
+                val c3 = header.getShort(34).toInt() and 0xFFFF
+                val cb = header.getShort(36).toInt() and 0xFFFF
+                val nBot = header.getShort(38).toInt() and 0xFFFF
+                val cr = header.getShort(40).toInt() and 0xFFFF
+                val outChannels = header.getShort(42).toInt() and 0xFFFF
+                val inChannels = header.getShort(44).toInt() and 0xFFFF
+                val dAttn = header.getShort(46).toInt() and 0xFFFF
+                val numHeads = header.getShort(48).toInt() and 0xFFFF
+                val quantMode = header.getShort(50).toInt() and 0xFFFF
+                val scaleCount = header.getInt(52).toLong() and 0xFFFF_FFFFL
+                for (i in 56 until 64) {
+                    assertEquals("$label arch=5 reserved header byte[$i] must be 0", 0.toByte(), bytes[i])
+                }
+                for (ch in listOf(c0, c1, c2, c3, cb)) {
+                    assertTrue("$label arch=5 invalid even channel width $ch", ch in 8..768 && (ch and 1) == 0)
+                }
+                assertTrue("$label arch=5 nBot must be in 1..4, got $nBot", nBot in 1..4)
+                assertTrue("$label arch=5 cr must be in 8..128 & %2==0, got $cr", cr in 8..128 && (cr and 1) == 0)
+                assertTrue("$label arch=5 outChannels must be in 1..3, got $outChannels", outChannels in 1..3)
+                assertEquals("$label arch=5 inChannels must be 5", 5, inChannels)
+                if (dAttn == 0) {
+                    assertEquals("$label arch=5 numHeads must be 0 when dAttn==0", 0, numHeads)
+                } else {
+                    assertTrue("$label arch=5 dAttn must be in 16..128 & %4==0, got $dAttn", dAttn in 16..128 && (dAttn and 3) == 0)
+                    assertTrue("$label arch=5 numHeads must be in {1,2,4,8}, got $numHeads", numHeads in setOf(1, 2, 4, 8))
+                    assertEquals("$label arch=5 dAttn must be divisible by numHeads", 0, dAttn % numHeads)
+                }
+                assertTrue("$label arch=5 quantMode must be 1 or 2, got $quantMode", quantMode == 1 || quantMode == 2)
+
+                val spec5 = computeArch5MabmSpec(c0, c1, c2, c3, cb, nBot, cr, outChannels, inChannels, dAttn, quantMode)
+                assertEquals("$label arch=5 weightCount mismatch", spec5.weights, weightCount)
+                assertEquals("$label arch=5 biasCount mismatch", spec5.biases, biasCount)
+                assertEquals("$label arch=5 scaleCount mismatch", spec5.scales, scaleCount)
+                assertEquals("$label arch=5 dynamic byte length mismatch", spec5.fileBytes, bytes.size.toLong())
+            }
+            else -> error("$label unsupported MABM archId=$archId (expected 2, 3, 4, or 5)")
         }
     }
 
@@ -892,6 +1027,111 @@ class AndroidInvariantsGateTest {
         val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt(4, 2)
         buf.putInt(8, 4)
+        buf.putInt(12, inputSize)
+        buf.putInt(16, spec.weights.toInt())
+        buf.putInt(20, spec.biases.toInt())
+        buf.putShort(28, c0.toShort())
+        buf.putShort(30, c1.toShort())
+        buf.putShort(32, c2.toShort())
+        buf.putShort(34, c3.toShort())
+        buf.putShort(36, cb.toShort())
+        buf.putShort(38, nBot.toShort())
+        buf.putShort(40, cr.toShort())
+        buf.putShort(42, outChannels.toShort())
+        buf.putShort(44, inChannels.toShort())
+        buf.putShort(46, dAttn.toShort())
+        buf.putShort(48, numHeads.toShort())
+        buf.putShort(50, quantMode.toShort())
+        buf.putInt(52, spec.scales.toInt())
+        val crc = CRC32().apply { update(out, 64, out.size - 64) }.value
+        buf.putInt(24, crc.toInt())
+        return out
+    }
+
+    private fun computeArch5MabmSpec(
+        c0: Int,
+        c1: Int,
+        c2: Int,
+        c3: Int,
+        cb: Int,
+        nBot: Int,
+        cr: Int,
+        outChannels: Int,
+        inChannels: Int,
+        dAttn: Int,
+        quantMode: Int,
+    ): Arch4MabmSpecCounts {
+        var w = inChannels.toLong() * c0.toLong() * 9L
+        var b = c0.toLong()
+        fun dsConv(ic: Int, oc: Int) {
+            w += ic.toLong() * (9L + oc.toLong())
+            b += ic.toLong() + oc.toLong()
+        }
+        fun dsRes(ch: Int) {
+            w += ch.toLong() * (9L + ch.toLong())
+            b += 2L * ch.toLong()
+        }
+        fun dsResWithStrip(ch: Int) {
+            w += ch.toLong() * (9L + 15L + 15L + ch.toLong())
+            b += 4L * ch.toLong()
+        }
+        dsRes(c0)
+        dsConv(c0, c1)
+        dsResWithStrip(c1)
+        dsConv(c1, c2)
+        dsResWithStrip(c2)
+        dsConv(c2, c3)
+        dsRes(c3)
+        dsConv(c3, cb)
+        repeat(nBot) { dsRes(cb) }
+        if (dAttn > 0) {
+            w += 3L * dAttn.toLong() * cb.toLong()
+            b += 3L * dAttn.toLong()
+            w += cb.toLong() * dAttn.toLong()
+            b += cb.toLong()
+        }
+        dsConv(cb + c3, c3)
+        dsConv(c3 + c2, c2)
+        dsConv(c2 + c1, c1)
+        w += (c1 + c0 + inChannels).toLong() * cr.toLong()
+        b += cr.toLong()
+        dsRes(cr)
+        dsRes(cr)
+        w += cr.toLong() * outChannels.toLong()
+        b += outChannels.toLong()
+        val scales = if (quantMode == 1 || quantMode == 2) b else 0L
+        val fileBytes = if (quantMode == 1 || quantMode == 2) {
+            64L + scales * 2L + w + b * 4L
+        } else {
+            64L + w * 2L + b * 4L
+        }
+        return Arch4MabmSpecCounts(weights = w, biases = b, scales = scales, fileBytes = fileBytes)
+    }
+
+    private fun buildSyntheticArch5Mabm(
+        inputSize: Int = 384,
+        c0: Int = 20,
+        c1: Int = 36,
+        c2: Int = 80,
+        c3: Int = 176,
+        cb: Int = 400,
+        nBot: Int = 4,
+        cr: Int = 24,
+        outChannels: Int = 3,
+        inChannels: Int = 5,
+        dAttn: Int = 96,
+        numHeads: Int = 4,
+        quantMode: Int = 2,
+    ): ByteArray {
+        val spec = computeArch5MabmSpec(c0, c1, c2, c3, cb, nBot, cr, outChannels, inChannels, dAttn, quantMode)
+        val out = ByteArray(spec.fileBytes.toInt())
+        out[0] = 'M'.code.toByte()
+        out[1] = 'A'.code.toByte()
+        out[2] = 'B'.code.toByte()
+        out[3] = 'M'.code.toByte()
+        val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(4, 2)
+        buf.putInt(8, 5)
         buf.putInt(12, inputSize)
         buf.putInt(16, spec.weights.toInt())
         buf.putInt(20, spec.biases.toInt())

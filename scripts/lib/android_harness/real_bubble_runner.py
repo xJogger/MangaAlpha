@@ -79,6 +79,7 @@ REQUIRED_X86_64_LIBS = (
 )
 REQUIRED_MABM_ASSET = "assets/bubble_micro_unet_v2.mabm"
 REQUIRED_MABM_ARCH = 4
+SUPPORTED_MABM_ARCHES = (4, 5)
 REQUIRED_MABM_INPUT_SIZE = 384
 
 X86_64_APK_ERROR_HINT = (
@@ -131,7 +132,7 @@ def log(msg: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Hard Pre-check 1: APK ABI & BubbleMicroUNet v4 (.mabm arch=4, S=384) check
+# Hard Pre-check 1: APK ABI & BubbleMicroUNet v4/v5 (.mabm arch=4|5, S=384) check
 # ---------------------------------------------------------------------------
 
 def compute_arch4_expected_layout(
@@ -188,29 +189,87 @@ def compute_arch4_expected_layout(
     return w, b, exp_scales, expected_bytes
 
 
+def compute_arch5_expected_layout(
+    c0: int,
+    c1: int,
+    c2: int,
+    c3: int,
+    cb: int,
+    n_bot: int,
+    cr: int,
+    out_ch: int,
+    in_ch: int,
+    d_attn: int,
+    quant_mode: int,
+) -> tuple[int, int, int, int]:
+    w = in_ch * c0 * 9
+    b = c0
+
+    def ds_conv(ic: int, oc: int) -> tuple[int, int]:
+        return ic * (9 + oc), ic + oc
+
+    def ds_res(ch: int) -> tuple[int, int]:
+        return ch * (9 + ch), 2 * ch
+
+    def ds_res_strip(ch: int) -> tuple[int, int]:
+        return ch * (9 + 15 + 15 + ch), 4 * ch
+
+    layers = [
+        ds_res(c0),
+        ds_conv(c0, c1),
+        ds_res_strip(c1),
+        ds_conv(c1, c2),
+        ds_res_strip(c2),
+        ds_conv(c2, c3),
+        ds_res(c3),
+        ds_conv(c3, cb),
+        *(ds_res(cb) for _ in range(n_bot)),
+    ]
+    if d_attn > 0:
+        layers.append((3 * d_attn * cb, 3 * d_attn))
+        layers.append((cb * d_attn, cb))
+    layers.extend([
+        ds_conv(cb + c3, c3),
+        ds_conv(c3 + c2, c2),
+        ds_conv(c2 + c1, c1),
+        ((c1 + c0 + in_ch) * cr, cr),
+        ds_res(cr),
+        ds_res(cr),
+        (cr * out_ch, out_ch),
+    ])
+    for dw, db in layers:
+        w += dw
+        b += db
+    exp_scales = b if quant_mode in (1, 2) else 0
+    expected_bytes = 64 + exp_scales * 2 + w + b * 4
+    return w, b, exp_scales, expected_bytes
+
+
 def validate_mabm_v4_384(data: bytes, source_label: str = REQUIRED_MABM_ASSET) -> dict:
+    # Parity with C++ bubbleComputeArch4ParamCounts / bubbleComputeArch5ParamCounts — INVARIANT(§6.15)
     if len(data) < 64 or data[:4] != b"MABM":
         raise RuntimeError(f"Invalid MABM header in {source_label} ({len(data)} bytes)")
     version, arch_id, input_size, weight_count, bias_count, expected_crc = struct.unpack_from("<6I", data, 4)
-    if version != 2 or arch_id != REQUIRED_MABM_ARCH or input_size != REQUIRED_MABM_INPUT_SIZE:
+    if version != 2 or arch_id not in SUPPORTED_MABM_ARCHES or input_size != REQUIRED_MABM_INPUT_SIZE:
         raise RuntimeError(
             f"Unsupported MABM model in {source_label}: got version={version}, arch={arch_id}, S={input_size}; "
-            f"expected version=2, arch={REQUIRED_MABM_ARCH}, S={REQUIRED_MABM_INPUT_SIZE}"
+            f"expected version=2, arch in {SUPPORTED_MABM_ARCHES}, S={REQUIRED_MABM_INPUT_SIZE}"
         )
     c0, c1, c2, c3, cb, n_bot, cr, out_ch = struct.unpack_from("<8H", data, 28)
     in_ch, d_attn, num_heads, quant_mode = struct.unpack_from("<4H", data, 44)
     (scale_count,) = struct.unpack_from("<I", data, 52)
     if any(byte != 0 for byte in data[56:64]):
-        raise RuntimeError(f"arch=4 MABM reserved header bytes [56..63] must be zero in {source_label}")
-    if any(ch < 8 or ch > 768 or (ch & 3) != 0 for ch in (c0, c1, c2, c3, cb)):
-        raise RuntimeError(f"arch=4 MABM invalid encoder/bottleneck channel spec in {source_label}")
-    if n_bot < 1 or n_bot > 4 or cr < 8 or cr > 128 or (cr & 3) != 0:
-        raise RuntimeError(f"arch=4 MABM invalid n_bot={n_bot} or cr={cr} in {source_label}")
+        raise RuntimeError(f"arch={arch_id} MABM reserved header bytes [56..63] must be zero in {source_label}")
+    ch_align_mask = 1 if arch_id == 5 else 3
+    if any(ch < 8 or ch > 768 or (ch & ch_align_mask) != 0 for ch in (c0, c1, c2, c3, cb)):
+        raise RuntimeError(f"arch={arch_id} MABM invalid encoder/bottleneck channel spec in {source_label}")
+    if n_bot < 1 or n_bot > 4 or cr < 8 or cr > 128 or (cr & ch_align_mask) != 0:
+        raise RuntimeError(f"arch={arch_id} MABM invalid n_bot={n_bot} or cr={cr} in {source_label}")
     if out_ch < 1 or out_ch > 3 or in_ch != 5:
-        raise RuntimeError(f"arch=4 MABM invalid in_ch={in_ch} or out_ch={out_ch} in {source_label}")
+        raise RuntimeError(f"arch={arch_id} MABM invalid in_ch={in_ch} or out_ch={out_ch} in {source_label}")
     if d_attn == 0:
         if num_heads != 0:
-            raise RuntimeError(f"arch=4 MABM d_attn=0 requires num_heads=0, got {num_heads}")
+            raise RuntimeError(f"arch={arch_id} MABM d_attn=0 requires num_heads=0, got {num_heads}")
     else:
         if (
             d_attn < 16
@@ -219,23 +278,35 @@ def validate_mabm_v4_384(data: bytes, source_label: str = REQUIRED_MABM_ASSET) -
             or num_heads not in (1, 2, 4, 8)
             or (d_attn % num_heads) != 0
         ):
-            raise RuntimeError(f"arch=4 MABM invalid MHSA d_attn={d_attn} num_heads={num_heads}")
-    if quant_mode not in (0, 1):
-        raise RuntimeError(f"arch=4 MABM invalid quant_mode={quant_mode}")
-
-    w, b, exp_scales, expected_bytes = compute_arch4_expected_layout(
-        c0, c1, c2, c3, cb, n_bot, cr, out_ch, in_ch, d_attn, quant_mode
-    )
+            raise RuntimeError(f"arch={arch_id} MABM invalid MHSA d_attn={d_attn} num_heads={num_heads}")
+    if arch_id == 4:
+        if quant_mode not in (0, 1):
+            raise RuntimeError(f"arch=4 MABM invalid quant_mode={quant_mode}")
+        w, b, exp_scales, expected_bytes = compute_arch4_expected_layout(
+            c0, c1, c2, c3, cb, n_bot, cr, out_ch, in_ch, d_attn, quant_mode
+        )
+    else:
+        if quant_mode not in (1, 2):
+            raise RuntimeError(f"arch=5 MABM invalid quant_mode={quant_mode}")
+        w, b, exp_scales, expected_bytes = compute_arch5_expected_layout(
+            c0, c1, c2, c3, cb, n_bot, cr, out_ch, in_ch, d_attn, quant_mode
+        )
     if (weight_count, bias_count, scale_count, len(data)) != (w, b, exp_scales, expected_bytes):
         raise RuntimeError(
-            f"arch=4 MABM size mismatch in {source_label}: "
+            f"arch={arch_id} MABM size mismatch in {source_label}: "
             f"header=({weight_count},{bias_count},{scale_count},{len(data)}) "
             f"expected=({w},{b},{exp_scales},{expected_bytes})"
         )
+    if arch_id == 5 and quant_mode == 2:
+        w_start = 64 + scale_count * 2
+        if 0x80 in data[w_start : w_start + weight_count]:
+            raise RuntimeError(
+                f"arch=5 W8A8 MABM weight payload contains forbidden INT8_MIN (-128 / 0x80) in {source_label}"
+            )
     actual_crc = zlib.crc32(data[64:]) & 0xFFFFFFFF
     if actual_crc != expected_crc:
         raise RuntimeError(
-            f"arch=4 MABM CRC32 mismatch in {source_label}: actual=0x{actual_crc:08x}, expected=0x{expected_crc:08x}"
+            f"arch={arch_id} MABM CRC32 mismatch in {source_label}: actual=0x{actual_crc:08x}, expected=0x{expected_crc:08x}"
         )
     return {
         "version": version,
@@ -255,7 +326,7 @@ def validate_mabm_v4_384(data: bytes, source_label: str = REQUIRED_MABM_ASSET) -
 
 
 def validate_apk_precheck(apk_path: Path) -> dict:
-    """Strictly verify x86_64 JNI libraries and arch=4 S=384 .mabm inside the APK."""
+    """Strictly verify x86_64 JNI libraries and arch=4|5 S=384 .mabm inside the APK."""
     if not apk_path.is_file():
         raise RuntimeError(f"APK file not found: {apk_path}")
     try:

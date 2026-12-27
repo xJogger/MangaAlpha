@@ -10,7 +10,8 @@
 #define MANGAALPHA_BUBBLE_MICRO_UNET_CORE_H_
 
 // 100% pure C++17 zero-STL, zero-exception, zero-RTTI, zero-JNI/Android
-// BubbleMicroUNet v2/v3/v4 (dynamic arch=2, dual-head arch=3, 5-ch/3-head+TinyMHSA+W8A32 arch=4)
+// BubbleMicroUNet v2/v3/v4/v5 (dynamic arch=2, dual-head arch=3, 5-ch/3-head+TinyMHSA+W8A32 arch=4,
+// and 5-ch/3-head+TinyMHSA+StripDW15x1/1x15+W8A8 zero-bloat arch=5)
 // inference core, ch4 corner-safe geodesic distance prior, Stage-3 barrier + semantic neck-wall
 // cut + R7/R9 geodesic extension + Guardrail-A + anti-sieve gate, Fast Guided Filter + Stage-4
 // Guardrail-B dual-head r=1 rescue / fgFloor / R10 spike shave & AA-preserving hole fill,
@@ -32,6 +33,8 @@ static const uint32_t BUBBLE_MABM_VERSION = 2u;
 static const uint32_t BUBBLE_MABM_ARCH_ID = 2u;
 static const uint32_t BUBBLE_MABM_ARCH_V3_ID = 3u;
 static const uint32_t BUBBLE_MABM_ARCH_V4_ID = 4u;
+static const uint32_t BUBBLE_MABM_ARCH_V5_ID = 5u;
+static const uint32_t BUBBLE_MABM_ARCH_V5_MAX_LAYERS = 48u;
 static const uint32_t BUBBLE_MABM_INPUT_SIZE = 256u;
 static const uint32_t BUBBLE_MABM_MAX_INPUT_SIZE = 384u;
 static const uint32_t BUBBLE_MABM_WEIGHT_COUNT = 106512u;
@@ -45,42 +48,53 @@ static const float BUBBLE_MABM_CAV_PULL_ALPHA = 0.45f;
 static const uint8_t BUBBLE_MABM_CAV_WHITE_LUMA_MIN = 192u;
 
 struct BubbleMicroUNetModelC {
-    float* weights;          // length weightCount when loaded
-    float* weightsPacked4;   // length weightCount when loaded (PW 1x1 layers pre-packed [outC/4, inC, 4])
+    float* weights;          // length weightCount (quantMode 0/1) or fp32WeightsCount (quantMode 2)
+    float* weightsPacked4;   // length weightCount (quantMode 0/1, PW 1x1 pre-packed [outC/4, inC, 4]); NULL when quantMode == 2
     float* biases;           // length biasCount when loaded
+    int8_t* pwWeightsQ8;     // non-NULL only when quantMode == 2: packed W8A8 PW layers [ceil(outC/2), ceil(inC/8), blkOC, 8]
+    float* pwScales;         // non-NULL only when quantMode == 2: per-out-channel FP32 scales for W8A8 PW layers
+    size_t pwWeightsQ8Bytes; // allocated bytes in pwWeightsQ8 (0 when quantMode != 2)
+    size_t pwScalesCount;    // allocated float count in pwScales (0 when quantMode != 2)
+    size_t fp32WeightsCount; // allocated float count in weights (weightCount when quantMode != 2)
+    size_t pwLayerOffset[48];      // byte offset into pwWeightsQ8 per arch=5 layer (SIZE_MAX if FP32 layer)
+    size_t pwLayerScaleOffset[48]; // float offset into pwScales per arch=5 layer (SIZE_MAX if FP32 layer)
+    size_t fp32LayerOffset[48];    // float offset into weights per arch=5 layer (SIZE_MAX if W8A8 layer)
     uint32_t crc32;
-    uint32_t archId;         // 2 (v4.4.2 legacy), 3 (v4.4.3 dual-head), or 4 (v4.5.0 5-ch+MHSA+W8A32)
+    uint32_t archId;         // 2 (legacy), 3 (dual-head), 4 (5-ch+MHSA+W8A32), or 5 (5-ch+MHSA+StripDW+W8A8/W8A32)
     uint32_t inputSize;      // 256, 320, or 384
     uint16_t c0;
     uint16_t c1;
     uint16_t c2;
     uint16_t c3;
     uint16_t cb;
-    uint16_t nBot;           // 2 for arch=2; 3 or 4 for arch=3; 1..4 for arch=4
+    uint16_t nBot;           // 2 for arch=2; 3 or 4 for arch=3; 1..4 for arch=4/5
     uint16_t cr;
     uint16_t outChannels;    // 1..3
-    uint16_t inChannels;     // 4 for arch=2/3; 5 for arch=4
-    uint16_t dAttn;          // 0 for arch=2/3; 0 or [16..128] (% 4 == 0) for arch=4
-    uint16_t numHeads;       // 0 if dAttn==0; {1,2,4,8} for arch=4
-    uint16_t quantMode;      // 0 = FP16 weights, 1 = W8A32 per-out-ch int8 + fp16 scales
+    uint16_t inChannels;     // 4 for arch=2/3; 5 for arch=4/5
+    uint16_t dAttn;          // 0 for arch=2/3; 0 or [16..128] (% 4 == 0) for arch=4/5
+    uint16_t numHeads;       // 0 if dAttn==0; {1,2,4,8} for arch=4/5
+    uint16_t quantMode;      // 0 = FP16 weights, 1 = W8A32 per-out-ch int8 + fp16 scales, 2 = W8A8 symmetric [-127,127] PW + W8A32 non-PW
     uint32_t weightCount;
     uint32_t biasCount;
-    uint32_t scaleCount;     // 0 when quantMode==0; biasCount when quantMode==1
-    uint8_t botDilations[4]; // arch=2:{2,4}, arch=3:{2,4,6}|{1,2,4,6}, arch=4:{1,2,4,6}[:nBot]
-    uint8_t refineDilation2; // 1 for arch=2; 2 for arch=3/4
+    uint32_t scaleCount;     // 0 when quantMode==0; biasCount when quantMode==1 or quantMode==2
+    uint8_t botDilations[4]; // arch=2:{2,4}, arch=3:{2,4,6}|{1,2,4,6}, arch=4/5:{1,2,4,6}[:nBot]
+    uint8_t refineDilation2; // 1 for arch=2; 2 for arch=3/4/5
     uint8_t loaded;
 };
 
 struct BubbleMicroUNetArenaC {
-    float* bufSkip;    // encoder skips (s0+s1+s2+s3), reused for refine_res1
-    float* workA;      // primary working feature tensor
-    float* workB;      // secondary working feature tensor
-    float* upPlane;    // 2x upsample scratch (sized >= S*S, holds up to 4x (S/2)*(S/2) thread slots)
-    float* dwPlane;    // multi-channel intermediate DW / up0 buffer for L1-tiled 1x1 conv
-    float* mhsaQkv;    // [3 * dAttn, (S/16)^2] QKV buffer (allocated only when dAttn > 0)
-    float* mhsaOut;    // [dAttn, (S/16)^2] attention output buffer (allocated only when dAttn > 0)
-    float* mhsaScores; // [kMaxPoolThreads, (S/16)^2] per-worker softmax scratch (allocated only when dAttn > 0)
-    float* stripBuf;   // [kMaxPoolThreads, 48, maxPwInC] per-worker L1-strip packed input scratch
+    float* bufSkip;            // encoder skips (s0+s1+s2+s3), reused for refine_res1
+    float* workA;              // primary working feature tensor
+    float* workB;              // secondary working feature tensor
+    float* upPlane;            // 2x upsample scratch (sized >= S*S, holds up to 4x (S/2)*(S/2) thread slots)
+    float* dwPlane;            // multi-channel intermediate DW / up0 buffer for L1-tiled 1x1 conv
+    float* mhsaQkv;            // [3 * dAttn, (S/16)^2] QKV buffer (allocated only when dAttn > 0)
+    float* mhsaOut;            // [dAttn, (S/16)^2] attention output buffer (allocated only when dAttn > 0)
+    float* mhsaScores;         // [kMaxPoolThreads, (S/16)^2] per-worker softmax scratch (allocated only when dAttn > 0)
+    float* stripBuf;           // [kMaxPoolThreads, 48, maxPwInC] per-worker L1-strip packed input scratch
+    int8_t* stripQ8Buf;        // [kMaxPoolThreads, 48, maxPwInCPad16] per-worker W8A8 packed int8 strip (quantMode==2)
+    float* stripQ8Scale;       // [kMaxPoolThreads, 48] per-worker W8A8 per-pixel activation scale (quantMode==2)
+    uint8_t* stripQ8NonFinite; // [kMaxPoolThreads, 48] per-worker W8A8 non-finite flag (quantMode==2)
     size_t skipCap;
     size_t workACap;
     size_t workBCap;
@@ -90,6 +104,8 @@ struct BubbleMicroUNetArenaC {
     size_t mhsaOutCap;
     size_t mhsaScoresCap;
     size_t stripCap;
+    size_t stripQ8Cap;
+    size_t stripQ8ScaleCap;
     uint8_t allocated;
 };
 
@@ -152,6 +168,70 @@ BubbleStatusC bubbleComputeArch4ParamCounts(
     size_t* outFileBytes);
 
 /**
+ * Computes exact dynamic parameter counts, scale count, and total file size for an
+ * arch=5 BubbleMicroUNetV5 specification:
+ *   - Identical layer sequence to arch=4 PLUS 4 anisotropic StripDW layers appended
+ *     immediately after `enc1_res`'s 3x3 DWConv and `enc2_res`'s 3x3 DWConv:
+ *       1. `enc1_strip_v` (c1, 15): 15x1 vertical DWConv (zero-padded padY=7)
+ *       2. `enc1_strip_h` (c1, 15): 1x15 horizontal DWConv (zero-padded padX=7)
+ *       3. `enc2_strip_v` (c2, 15): 15x1 vertical DWConv (zero-padded padY=7)
+ *       4. `enc2_strip_h` (c2, 15): 1x15 horizontal DWConv (zero-padded padX=7)
+ *   - Exact forward equation for `enc1_res` & `enc2_res` depthwise stage:
+ *       dwPreAct[c,y,x] = (dw3x3(x) + stripV(x)) + stripH(x)
+ *       dwPlane[c,y,x]  = SiLU(dwPreAct[c,y,x])
+ *       out[c,y,x]      = SiLU(x[c,y,x] + pw1x1(dwPlane)[c,y,x])
+ *     where each of dw3x3, stripV, stripH includes its own per-channel bias.
+ *   - quantMode == 1: W8A32 (all layers unpacked to FP32).
+ *   - quantMode == 2: W8A8 symmetric [-127, 127] (INT8_MIN=-128 strictly rejected on load):
+ *       * FP32 (dequantized W8A32): `enc0_conv`, all 3x3 DWConv & StripDW layers,
+ *         `mhsa_qkv`, `mhsa_proj`, and final `head` (`cr -> outChannels`).
+ *       * W8A8 INT8 zero-bloat (`pwWeightsQ8`): all heavy intermediate 1x1 PWConv layers
+ *         (`enc0_res.pw`, `down1.pw`, `enc1_res.pw`, `down2.pw`, `enc2_res.pw`, `down3.pw`,
+ *          `enc3_res.pw`, `down4.pw`, `bot[0..nBot-1].pw`, `dec3.pw`, `dec2.pw`, `dec1.pw`,
+ *          `refine_proj`, `refine_res1.pw`, `refine_res2.pw`).
+ * Returns BUBBLE_STATUS_OK on valid spec, BUBBLE_STATUS_INVALID_ARG otherwise.
+ */
+BubbleStatusC bubbleComputeArch5ParamCounts(
+    uint16_t c0,
+    uint16_t c1,
+    uint16_t c2,
+    uint16_t c3,
+    uint16_t cb,
+    uint16_t nBot,
+    uint16_t cr,
+    uint16_t outChannels,
+    uint16_t inChannels,
+    uint16_t dAttn,
+    uint16_t numHeads,
+    uint16_t quantMode,
+    uint32_t* outWeightCount,
+    uint32_t* outBiasCount,
+    uint32_t* outScaleCount,
+    size_t* outFileBytes);
+
+/** Alias forwarding to `bubbleComputeArch5ParamCounts`. */
+BubbleStatusC bubbleMicroUNetComputeArch5ParamCounts(
+    uint16_t c0,
+    uint16_t c1,
+    uint16_t c2,
+    uint16_t c3,
+    uint16_t cb,
+    uint16_t nBot,
+    uint16_t cr,
+    uint16_t outChannels,
+    uint16_t inChannels,
+    uint16_t dAttn,
+    uint16_t numHeads,
+    uint16_t quantMode,
+    uint32_t* outWeightCount,
+    uint32_t* outBiasCount,
+    uint32_t* outScaleCount,
+    size_t* outFileBytes);
+
+/** Returns total resident heap bytes owned by a loaded model's weight/scale/bias buffers. */
+size_t bubbleMicroUNetModelResidentWeightBytes(const BubbleMicroUNetModelC* model);
+
+/**
  * Computes the v4 5th input channel (`ch4`): corner-safe geodesic proximity map
  * from BT.709 uint8 luma with 3x3 morphological dark closing, 2 bidirectional
  * raster passes blocking 45-deg 1px diagonal black walls, and rational decay.
@@ -211,6 +291,31 @@ BubbleStatusC bubbleMicroUNetRunPw1x1ForTest(
     int32_t mode,
     uint8_t usePackedWeights,
     float* out) noexcept;
+BubbleStatusC bubbleMicroUNetRunPw1x1W8A8ForTest(
+    const float* inSeg0,
+    int32_t cSeg0,
+    const float* inSeg1,
+    int32_t cSeg1,
+    const float* inSeg2,
+    int32_t cSeg2,
+    const float* residualX,
+    int32_t outC,
+    size_t planeN,
+    const int8_t* pwQ8RowMajor,
+    const float* pwScales,
+    const float* pwB,
+    int32_t mode,
+    float* out) noexcept;
+BubbleStatusC bubbleMicroUNetRunStripDwForTest(
+    const float* src,
+    int32_t ch,
+    int32_t h,
+    int32_t w,
+    const float* stripVW,
+    const float* stripVB,
+    const float* stripHW,
+    const float* stripHB,
+    float* inOutDst) noexcept;
 #else
 void bubbleMicroUNetShutdownThreadPool(void);
 float bubbleMicroUNetDotPlaneForTest(const float* a, const float* b, size_t n);
@@ -229,6 +334,31 @@ BubbleStatusC bubbleMicroUNetRunPw1x1ForTest(
     int32_t mode,
     uint8_t usePackedWeights,
     float* out);
+BubbleStatusC bubbleMicroUNetRunPw1x1W8A8ForTest(
+    const float* inSeg0,
+    int32_t cSeg0,
+    const float* inSeg1,
+    int32_t cSeg1,
+    const float* inSeg2,
+    int32_t cSeg2,
+    const float* residualX,
+    int32_t outC,
+    size_t planeN,
+    const int8_t* pwQ8RowMajor,
+    const float* pwScales,
+    const float* pwB,
+    int32_t mode,
+    float* out);
+BubbleStatusC bubbleMicroUNetRunStripDwForTest(
+    const float* src,
+    int32_t ch,
+    int32_t h,
+    int32_t w,
+    const float* stripVW,
+    const float* stripVB,
+    const float* stripHW,
+    const float* stripHB,
+    float* inOutDst);
 #endif
 
 /** Zero-initializes model struct (must be called before first load/free). */
@@ -243,6 +373,9 @@ void bubbleMicroUNetModelFree(BubbleMicroUNetModelC* model);
  *   - Dynamic v2/arch=3 .mabm (256|320, 4-in/1..2-out, 8x u16 at [28..43], 20 zero bytes [44..63])
  *   - Dynamic v2/arch=4 .mabm (256|320|384, 5-in/1..3-out, optional TinyMHSA, quantMode 0=FP16|1=W8A32,
  *     scaleCount at [52..55], 8 zero bytes [56..63], IEEE CRC32 over bytes[64..EOF), finite check).
+ *   - Dynamic v2/arch=5 .mabm (256|320|384, 5-in/1..3-out, optional TinyMHSA, enc1/enc2 15x1+1x15 StripDW,
+ *     quantMode 1=W8A32|2=W8A8 symmetric [-127,127] rejecting -128, scaleCount at [52..55],
+ *     8 zero bytes [56..63], IEEE CRC32 over bytes[64..EOF), finite check).
  * On any validation/allocation failure, leaves `model` cleanly unloaded and returns
  * a negative BubbleStatusC.
  */
@@ -325,7 +458,7 @@ BubbleStatusC bubbleMicroUNetRunDSResBlock(
     float* out);
 
 /**
- * Runs the dynamic BubbleMicroUNet forward pass (arch=2, arch=3, or arch=4):
+ * Runs the dynamic BubbleMicroUNet forward pass (arch=2, arch=3, arch=4, or arch=5):
  *   inputSxS:           [inChannels, S, S] float32 in [0, 1] where S = model->inputSize
  *   outProbStickerSxS:  [S, S] float32 Channel-0 probability in [0, 1] (required)
  *   outProbOwnRimSxS:   optional [S, S] float32 Channel-1 own-rim probability (may be NULL;

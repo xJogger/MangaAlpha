@@ -276,6 +276,66 @@ uint8_t bubbleStage1PassesWhiteTextGate(
     double rawNonInkMean,
     double borderClosure);
 
+/**
+ * Deterministic 64-bit integer RGBA resampler (0 LSB identical across Native
+ * C++17 ARM64/x86_64 and WASM32, zero floating-point variance, zero heap leak):
+ *   - Uses exact box/area integration along any axis where dst < src
+ *     (matching cv2.INTER_AREA / PIL BOX, preserving 1px manga borders & bridges);
+ *   - Uses exact 1:1 identity copy when dst == src;
+ *   - Uses exact pixel-center integer bilinear interpolation when dst > src.
+ *
+ * Supports arbitrary horizontal strips with exact 0-LSB strip invariance:
+ * `srcRgba` supplies rows `[srcYOffset, srcYOffset + srcH)` of a `srcW x fullSrcH`
+ * image, and `dstRgba` receives output rows `[dstY0, dstY1)` (row `r` at `dstRgba + r * dstStrideBytes`)
+ * of the `dstW x fullDstH` target image.
+ */
+BubbleStatusC bubbleResampleAreaRgbaStrip(
+    const uint8_t* srcRgba,
+    int32_t srcW,
+    int32_t srcH,
+    int32_t srcStrideBytes,
+    int32_t srcYOffset,
+    int32_t fullSrcH,
+    int32_t dstW,
+    int32_t fullDstH,
+    int32_t dstY0,
+    int32_t dstY1,
+    uint8_t* dstRgba,
+    int32_t dstStrideBytes);
+
+/**
+ * Deterministic 64-bit integer square-ROI RGBA resampler for Stage-2 neural inputs:
+ * maps the virtual square `[roiX, roiX + roiSpan) x [roiY, roiY + roiSpan)` onto
+ * `dstSize x dstSize`, sampling in-page pixels `[hdX, hdX + hdW) x [hdY, hdY + hdH)`
+ * from `srcRgba` (strip rows `[srcYOffset, srcYOffset + srcH)` of the `hdW x hdH`
+ * page crop, where `srcW == hdW`) and filling out-of-page pixels with exact
+ * `(padR, padG, padB, 255)` before exact area/identity/bilinear integration.
+ *
+ * Output rows `[dstY0, dstY1)` are written into `dstRgba` (`row r` = global `dstY0 + r`),
+ * preserving exact 0-LSB strip invariance and cross-browser determinism.
+ */
+BubbleStatusC bubbleResampleAreaRgbaSquareRoi(
+    const uint8_t* srcRgba,
+    int32_t srcW,
+    int32_t srcH,
+    int32_t srcStrideBytes,
+    int32_t srcYOffset,
+    int32_t roiX,
+    int32_t roiY,
+    int32_t roiSpan,
+    int32_t hdX,
+    int32_t hdY,
+    int32_t hdW,
+    int32_t hdH,
+    int32_t dstSize,
+    int32_t dstY0,
+    int32_t dstY1,
+    uint8_t padR,
+    uint8_t padG,
+    uint8_t padB,
+    uint8_t* dstRgba,
+    int32_t dstStrideBytes);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

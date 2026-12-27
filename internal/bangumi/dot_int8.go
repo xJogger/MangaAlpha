@@ -9,6 +9,7 @@ import "math"
 // Inputs MUST be symmetrically quantized into [-127, 127] so PABSB + PSIGNB +
 // PMADDUBSW never saturates int16 (max pairwise sum = 2 * 127 * 127 = 32,258 < 32,767). INVARIANT(§5.10)
 var dotInt8Kernel func(a, b []int8) int32 = DotInt8Scalar
+var linearInt8RowFast func(xQ []int8, xScale float32, wQ []int8, wScales, bias, out []float32, outDim, stride int) bool
 
 // DotInt8 computes the exact int32 dot product of two int8 vectors.
 // Fast SIMD kernels require symmetric inputs in [-127, 127]; if any element
@@ -111,6 +112,9 @@ func QuantizeRowInt8(src []float32, dst []int8) float32 {
 func LinearInt8Row(xQ []int8, xScale float32, wQ []int8, wScales, bias []float32, out []float32, outDim, stride int) {
 	if xScale == 0 {
 		copy(out[:outDim], bias[:outDim])
+		return
+	}
+	if linearInt8RowFast != nil && linearInt8RowFast(xQ, xScale, wQ, wScales, bias, out, outDim, stride) {
 		return
 	}
 	// Direct SIMD dotInt8Kernel calls rely on symmetric [-127, 127] weights and QuantizeRowInt8 activations (zero -128).

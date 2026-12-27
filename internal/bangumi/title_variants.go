@@ -1153,7 +1153,8 @@ func analyzeSubtitleQuery(query ParsedQuery) subtitleQueryContext {
 		// explicit independent arc/spinoff suffix ("完结篇 / 外传 / 之章 / 之卷").
 		if len([]rune(leftHan)) < 2 {
 			rightStartsLatin := len(right) > 0 && isASCIIAlphaByte(right[0])
-			isCompactAcronym := !rightStartsLatin && !strings.ContainsAny(left, " \t") && len(left) >= 2 && len(left) <= 4 && left == strings.ToUpper(left) && extractDistinctLatinCore(left) != ""
+			isTildeSep := surf[byteOffsets[j]] == '~' || strings.HasPrefix(surf[byteOffsets[j]:], "～")
+			isCompactAcronym := !isTildeSep && !rightStartsLatin && !strings.ContainsAny(left, " \t") && len(left) >= 2 && len(left) <= 4 && left == strings.ToUpper(left) && extractDistinctLatinCore(left) != ""
 			isKanaStem := len([]rune(leftKey)) >= 3 && hasKanaRunes(left)
 			isExplicitArcSub := !rightStartsLatin && len([]rune(leftKey)) >= 3 &&
 				(isIndependentCJKArcTail(right) || spinoffMarkerRe.MatchString(right))

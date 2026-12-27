@@ -11,6 +11,16 @@ var (
 	microPureDateOrNumericAuthorRe = regexp.MustCompile(`^[0-9]+(?:[.\-/_:年月日]+[0-9]*)*$`)
 )
 
+func hasTildeTitleOrnament(s string) bool {
+	idx := strings.IndexAny(s, "~～")
+	if idx <= 0 {
+		return false
+	}
+	left := strings.TrimSpace(s[:idx])
+	right := strings.TrimSpace(strings.TrimLeft(s[idx:], "~～"))
+	return len([]rune(left)) >= 2 && len([]rune(right)) >= 2
+}
+
 // splitRegionalAliasPair splits a space-separated regional bilingual title pair
 // (e.g. "钢甲女警 钢甲女刑警") when both halves have >=2 Han characters and share
 // >=60% Han overlap in at least one direction.
@@ -77,6 +87,23 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 	fullIssue, hasFullIssue := ExtractMagazineIssue(cleanRaw)
 
 	micro := engine.ParseFilename(cleanRaw)
+	// No comic author name uses a tilde separator ("~" / "～") joining two title halves
+	// (e.g. "[Author][KAZE~疾风][4完]"). If Head A swaps brackets on an unfamiliar pen name
+	// and tags a tilde-joined bilingual title as Author, swap it back cleanly.
+	if len(micro.Authors) == 1 && hasTildeTitleOrnament(micro.Authors[0]) {
+		swappedTitle := micro.Authors[0]
+		micro.Authors = nil
+		if len(micro.Titles) == 1 && !hasTildeTitleOrnament(micro.Titles[0]) {
+			micro.Authors = []string{micro.Titles[0]}
+			micro.Titles = []string{swappedTitle}
+		} else if len(micro.Titles) == 0 && len(micro.AltTitles) == 1 && !hasTildeTitleOrnament(micro.AltTitles[0]) {
+			micro.Authors = []string{micro.AltTitles[0]}
+			micro.AltTitles = nil
+			micro.Titles = []string{swappedTitle}
+		} else {
+			micro.Titles = append([]string{swappedTitle}, micro.Titles...)
+		}
+	}
 	postPubTokens := collectPostPublisherBracketKeys(cleanRaw)
 	noiseBracketKeys, nonNoiseSurfaceKey := collectNoiseBracketContext(cleanRaw)
 	isWindowed := len([]rune(cleanRaw)) > masmWindowMax

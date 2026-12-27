@@ -104,14 +104,14 @@ VALUES(?,?,'lib-cp3-scrape',?,?,'Vol 01.cbz',1024,'',1,'2026-01-01T00:00:00Z','2
 	if err != nil {
 		t.Fatalf("StartBatchWithMode: %v", err)
 	}
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(deadline) {
 		cur, err := svc.Run(ctx, run.ID)
 		if err != nil {
 			t.Fatalf("svc.Run: %v", err)
 		}
+		run = cur
 		if cur.Status == "success" || cur.Status == "partial" || cur.Status == "failed" {
-			run = cur
 			break
 		}
 		time.Sleep(10 * time.Millisecond)

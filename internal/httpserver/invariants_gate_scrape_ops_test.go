@@ -422,8 +422,8 @@ func TestInvariantScrapeEngineV2StaticGates(t *testing.T) {
 		embAsset string
 	}{
 		{"internal/bangumi/crosslingual_dict.go", true, "//go:embed assets/bgm_crosslingual_v2.bin.gz"},
-		{"internal/bangumi/phonetic.go", true, "//go:embed assets/cjk_phonetic_v2.bin.gz"},
-		{"internal/bangumi/micro_engine.go", true, "//go:embed assets/scrape_micro_v2.masm"},
+		{"internal/bangumi/phonetic.go", true, "//go:embed assets/cjk_phonetic_v3.bin.gz"},
+		{"internal/bangumi/micro_engine.go", true, "//go:embed assets/scrape_micro_v3.masm"},
 		{"internal/bangumi/micro_engine_v2.go", false, ""},
 	}
 	fset := token.NewFileSet()
