@@ -158,47 +158,25 @@ func applyMigrations(db *sql.DB) error {
 	if err := ensureMaintenanceTables(db); err != nil {
 		return err
 	}
-	if err := ensureMetadataAndScrapeTables(db); err != nil {
-		return err
-	}
-	if err := ensureOrganizationTables(db); err != nil {
-		return err
-	}
-	if err := ensureUnionAndScheduleTables(db); err != nil {
-		return err
-	}
-	if err := ensureLibrarySweepPrefsTable(db); err != nil {
-		return err
-	}
-	if err := ensureBangumiTrackerTable(db); err != nil {
-		return err
-	}
-	if err := ensureArchivePasswordTables(db); err != nil {
-		return err
-	}
-	if err := ensureExternalMetadataTables(db); err != nil {
-		return err
-	}
-	if err := ensureMultiUserMigration(db); err != nil {
-		return err
-	}
-	if err := ensureKoboSchema(db); err != nil {
-		return err
-	}
-	if err := ensureUserDevices(db); err != nil {
-		return err
-	}
-	if err := ensureLowBandwidthPreference(db); err != nil {
-		return err
-	}
-	if err := ensureUserHiddenLibraries(db); err != nil {
-		return err
-	}
-	if err := ensureBookProgressWriteOrder(db); err != nil {
-		return err
-	}
-	if err := ensureRetainedUserRecordsSchema(db); err != nil {
-		return err
+	for _, ensureFn := range []func(*sql.DB) error{
+		ensureMetadataAndScrapeTables,
+		ensureOrganizationTables,
+		ensureUnionAndScheduleTables,
+		ensureLibrarySweepPrefsTable,
+		ensureBangumiTrackerTable,
+		ensureArchivePasswordTables,
+		ensureExternalMetadataTables,
+		ensureMultiUserMigration,
+		ensureKoboSchema,
+		ensureUserDevices,
+		ensureLowBandwidthPreference,
+		ensureUserHiddenLibraries,
+		ensureBookProgressWriteOrder,
+		ensureRetainedUserRecordsSchema,
+	} {
+		if err := ensureFn(db); err != nil {
+			return err
+		}
 	}
 	migrations := []struct {
 		table      string
@@ -254,38 +232,23 @@ func applyMigrations(db *sql.DB) error {
 	if err := ensurePerformanceIndexes(db); err != nil {
 		return err
 	}
-	if err := ensureShelfRevisionTable(db); err != nil {
-		return err
-	}
-	if err := ensureSeriesRollups(db); err != nil {
-		return err
-	}
-	if err := ensureSearchFTSTables(db); err != nil {
-		return err
-	}
-	if err := ensureMetadataUnionSchema(db); err != nil {
-		return err
-	}
-	if err := createShelfRevisions(db); err != nil {
-		return err
-	}
-	if err := migrateReadingDirectionDefaults(db); err != nil {
-		return err
-	}
-	if err := clearLegacyBangumiBookTitles(db); err != nil {
-		return err
-	}
-	if err := ensureSeriesBooksMetadata(db); err != nil {
-		return err
-	}
-	if err := ensureKoboV41Migration(db); err != nil {
-		return err
-	}
-	if err := ensureExternalIngestLogsTable(db); err != nil {
-		return err
-	}
-	if err := ensureV42ClearStaleChainReminders(db); err != nil {
-		return err
+	for _, postFn := range []func(*sql.DB) error{
+		ensureShelfRevisionTable,
+		ensureSeriesRollups,
+		ensureSearchFTSTables,
+		ensureMetadataUnionSchema,
+		createShelfRevisions,
+		migrateReadingDirectionDefaults,
+		clearLegacyBangumiBookTitles,
+		ensureSeriesBooksMetadata,
+		ensureKoboV41Migration,
+		ensureExternalIngestLogsTable,
+		ensureV42ClearStaleChainReminders,
+		ensurePageFavoritesSchema,
+	} {
+		if err := postFn(db); err != nil {
+			return err
+		}
 	}
 	if err := ensureV410StorageSchema(db); err != nil {
 		return err

@@ -763,7 +763,7 @@ WHERE cover_kind='imported_file' AND book_id IN `+Placeholders(len(chunk)), args
 					return err
 				}
 				coverRefs = filterExcludedCoverRefs(coverRefs, retainedBookRefs)
-				if err := execChunkedDelete(ctx, tx, `DELETE FROM books WHERE id IN `, deleteBookIDs); err != nil {
+				if err := deleteBooksWithFavoriteDetachTx(ctx, tx, deleteBookIDs); err != nil {
 					return err
 				}
 			}
@@ -969,6 +969,7 @@ UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+?,progress=progress+? WHER
 		return ScopedRefreshResult{}, err
 	}
 	if result.Changed {
+		_, _ = s.ReassociatePageFavorites(ctx)
 		s.invalidateArchiveIndexStats()
 		s.wakeSearchFTSWorker()
 	}

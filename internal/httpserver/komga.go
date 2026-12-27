@@ -113,6 +113,8 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Head("/readlists/{id}/thumbnail", s.komgaReadListThumbnail)
 	r.Get("/readlists/{id}/thumbnails", s.emptyList)
 
+	s.registerPageFavoriteRoutes(r)
+
 	r.Get("/genres", s.komgaGenres)
 	r.Get("/tags", s.komgaTags)
 	r.Get("/tags/series", s.komgaTags)
@@ -149,6 +151,7 @@ func (s *Server) komgaCapabilities(w http.ResponseWriter, _ *http.Request) {
 			"clientSettings":         true,
 			"collections":            true,
 			"readLists":              true,
+			"pageFavorites":          true,
 			"sse":                    true,
 			"gzip":                   true,
 			"unionLibraries":         true,

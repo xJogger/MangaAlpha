@@ -7,7 +7,7 @@
 - **UD-06** 115 突发桶可配：默认平滑防风控，后台与 Agent 可配 `api_rate_burst`（`[1, 20]`）并热重载。
 - **UD-07** 4 GiB 分级 AI 气泡与三档放大：AI 气泡按硬件分级开放，全机型关闭/普通放大镜/AI 气泡三档并存。
 - **UD-08** 自愿遥测与全路径脱敏：遥测仅服务端允许且用户显式开启上报；日志/诊断脱敏任意 Unix 非路由绝对路径与 UNC。
-## AT-01~15
+## AT-01~16
 - AT-01:`internal/database/store.go: defaultSQLiteCacheSizeKB = -16384``internal/database/store.go:defaultHeavySchemaMigrationThresholdBytes=4<<20``internal/database/heavy_conn.go:heavySQLiteCacheMinKB=32768``internal/database/heavy_conn.go:heavySQLiteCacheMaxKB=524288``internal/database/heavy_conn.go:heavySQLiteCacheAndroidMaxKB=49152``internal/database/heavy_conn.go:heavySQLiteCacheBudgetPct=15``internal/database/heavy_conn.go:heavySQLiteVMABudgetPct=35``internal/database/heavy_conn.go:heavySQLiteKBPerModerncVMA=28``internal/database/heavy_conn.go:heavySQLiteVMAMinCapKB=16384`
 - AT-02:`internal/database/shelf_cache.go: groupedShelfMaxBytes = 32 << 20``internal/database/shelf_cache.go:groupedShelfMaxItems=32``internal/database/shelf_cache.go:shelfCacheMaxItems=256`
 - AT-03:(无代码常量)
@@ -23,3 +23,4 @@
 - AT-13:`web/reader/host/BubbleDetectionService.ts:STAGE3_PREWARM_DELAY_MS=180``web/reader/host/BubbleDetectionService.ts:STAGE3_PREWARM_VERDICT_TTL_MS=2500``web/reader/host/BubbleInteraction.ts:BLANK_TAP_REPLAY_MAX_AGE_MS=420`
 - AT-14:`internal/httpserver/server.go:defaultMaxRequestBodyBytes=1<<20``internal/httpserver/sse.go:sseReplayBufferSize=1024`
 - AT-15:`internal/bangumi/biencoder_index.go:biEncoderMinCosine=0.55``internal/bangumi/conformal_v3.go:conformalMarginRef=0.15`
+- AT-16:`internal/pagefavorites/service.go:MaxPageFavoriteImageBytes=32<<20``internal/pagefavorites/service.go:PageFavoriteThumbMaxEdge=640``internal/database/page_favorites.go:PageFavoritesMaxPageSize=100`

@@ -43,6 +43,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
+	"github.com/xJogger/fake-komga-115/internal/pagefavorites"
 	"github.com/xJogger/fake-komga-115/internal/pipeline"
 	"github.com/xJogger/fake-komga-115/internal/remotemount"
 	"github.com/xJogger/fake-komga-115/internal/scanner"
@@ -69,6 +70,7 @@ type Server struct {
 	cache                 *cache.Manager
 	cacheUsage            adminCacheUsage
 	archive               *archive.Service
+	pageFavorites         *pagefavorites.Service
 	thumbs                *thumbnail.Service
 	covers                *thumbnail.BatchManager
 	tasks                 *maintenance.Manager
@@ -170,6 +172,9 @@ func New(
 	}
 	if s.archive != nil && s.thumbs != nil {
 		s.archive.SetEPUBCoverSink(s.thumbs)
+	}
+	if s.store != nil {
+		s.pageFavorites = pagefavorites.New(s.store, s.archive, runtimeInfo.DataDir, logger)
 	}
 	if s.scanner != nil {
 		s.scanner.AddProgressListener(s.publishScanProgressEvent)

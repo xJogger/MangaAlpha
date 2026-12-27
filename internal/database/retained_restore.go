@@ -1285,6 +1285,7 @@ func (s *Store) RestoreRetainedRecord(ctx context.Context, recordID, targetID st
 	if res.MetaRestored {
 		s.NotifyBookSearchDirty()
 	}
+	_, _ = s.ReassociatePageFavorites(ctx)
 	if drainErr := s.DrainSearchFTSDirty(ctx); drainErr != nil {
 		s.wakeSearchFTSWorker()
 	}
@@ -1408,6 +1409,7 @@ LIMIT ?`, kind, retainedRestoreBatchSize)
 		s.NotifyBookSearchDirty()
 	}
 	if len(results) > 0 {
+		_, _ = s.ReassociatePageFavorites(ctx)
 		if drainErr := s.DrainSearchFTSDirty(ctx); drainErr != nil {
 			s.wakeSearchFTSWorker()
 		}

@@ -610,7 +610,7 @@ WHERE cover_kind='imported_file' AND series_id IN (?...)`, len(chunk)), args...)
 	}
 
 	if len(bookIDs) > 0 {
-		if err := execChunkedDelete(ctx, tx, `DELETE FROM books WHERE id IN `, bookIDs); err != nil {
+		if err := deleteBooksWithFavoriteDetachTx(ctx, tx, bookIDs); err != nil {
 			return nil, err
 		}
 	}

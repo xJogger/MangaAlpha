@@ -85,7 +85,7 @@ SELECT cover_ref FROM series_cover_candidates WHERE cover_kind='imported_file' A
 			return nil, err
 		}
 	}
-	if err := execChunkedDelete(ctx, tx, `DELETE FROM books WHERE id IN `, bookIDs); err != nil {
+	if err := deleteBooksWithFavoriteDetachTx(ctx, tx, bookIDs); err != nil {
 		return nil, err
 	}
 	if err := execChunkedDelete(ctx, tx, `DELETE FROM series WHERE id IN `, seriesIDs); err != nil {

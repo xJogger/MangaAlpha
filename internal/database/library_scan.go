@@ -320,10 +320,7 @@ SELECT b.id FROM books b WHERE b.library_id=?
 			coverRefs = filterExcludedCoverRefs(coverRefs, retainedRefs)
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `
-DELETE FROM books WHERE library_id=?
- AND NOT EXISTS (SELECT 1 FROM scan_books_staging t WHERE t.run_id=? AND t.library_id=books.library_id AND t.file_id=books.file_id)`,
-		libraryID, runID); err != nil {
+	if err := deleteRemovedScanBooksTx(ctx, tx, libraryID, runID); err != nil {
 		return err
 	}
 	if !providercap.Spec(libProvider).IsUnion {
@@ -400,6 +397,7 @@ UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1,progress=progress+? WHER
 	if err := mtx.Commit(); err != nil {
 		return err
 	}
+	_, _ = s.ReassociatePageFavorites(ctx)
 	s.invalidateArchiveIndexStats()
 	s.wakeSearchFTSWorker()
 	if len(coverRefs) > 0 {
@@ -554,7 +552,7 @@ VALUES(?,?,?,?)`)
 }
 
 func moveReassignedBookState(ctx context.Context, tx *sql.Tx) error {
-	for _, table := range []string{"book_read_progress", "book_read_progress_tombstones", "book_page_progress", "book_download_stats"} {
+	for _, table := range []string{"book_read_progress", "book_read_progress_tombstones", "book_page_progress", "book_download_stats", "user_page_favorites"} {
 		//nolint:gosec // G202: table comes from the inline static literal slice above
 		if _, err := tx.ExecContext(ctx, `
 UPDATE `+table+` AS p SET series_id=m.new_series_id FROM scan_reassigned_books m

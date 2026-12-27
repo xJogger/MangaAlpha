@@ -1454,7 +1454,7 @@ DELETE FROM union_series_sources
 WHERE union_series_id IN (SELECT id FROM series WHERE library_id=?)`, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM books WHERE library_id=?`, id); err != nil {
+		if err := deleteLibraryBooksWithFavoriteDetachTx(ctx, tx, id); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM series WHERE library_id=?`, id); err != nil {

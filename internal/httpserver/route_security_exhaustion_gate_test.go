@@ -944,6 +944,7 @@ func TestRouteSecurityExhaustionGate(t *testing.T) {
 			{http.MethodGet, "/api/v1/collections/" + f.adminColPub + "/series", "", 500, false},
 			{http.MethodGet, "/api/v1/readlists", "", 500, false},
 			{http.MethodGet, "/api/v1/readlists/" + f.adminRLPub + "/books", "", 1000, false},
+			{http.MethodGet, "/api/v1/page-favorites", "", 100, false},
 			{http.MethodGet, "/api/v1/authors", "", 500, false},
 			{http.MethodGet, "/api/v2/authors", "", 500, false},
 			{http.MethodGet, "/admin/api/bookshelf/series", "", 500, false},
@@ -1144,6 +1145,7 @@ func TestRouteSecurityExhaustionGate(t *testing.T) {
 			}
 			if strings.HasPrefix(pattern, "/api/v1/collections/{id}") ||
 				strings.HasPrefix(pattern, "/api/v1/readlists/{id}") ||
+				strings.HasPrefix(pattern, "/api/v1/page-favorites/{id}") ||
 				strings.HasPrefix(pattern, "/kobo/{token}/v1/library/{itemID}") ||
 				strings.HasPrefix(pattern, "/kobo/{token}/v1/books/{itemID}") ||
 				strings.HasPrefix(pattern, "/api/opds/v1.2/chapters/{bookID}") {
@@ -1422,6 +1424,7 @@ func TestRouteSecurityExhaustionGate(t *testing.T) {
 				"/api/v1/books",
 				"/api/v1/collections",
 				"/api/v1/readlists",
+				"/api/v1/page-favorites",
 				"/api/v1/genres",
 				"/api/v1/tags",
 				"/api/v1/tags/book",
