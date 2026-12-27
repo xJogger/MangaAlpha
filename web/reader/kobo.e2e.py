@@ -16,6 +16,7 @@ if _READER_DIR not in sys.path:
     sys.path.insert(0, _READER_DIR)
 
 from e2e_harness import launch_e2e_browser, png_page, temporary_server
+from page_favorites_e2e_checks import verify_page_favorites
 
 DEVICE_API = "/admin/api/me/kobo/devices"
 
@@ -109,6 +110,7 @@ def verify(context, origin, root):
         expect(page.get_by_role("button", name="预先转换")).to_be_hidden()
         assert api("GET", "/api/v1" + entry_page)["koboSync"] is False
     print("Kobo device creation, hint adoption, EPUB upload and deletion, mobile layout, collection and readlist opt-in passed")
+    verify_page_favorites(context, origin, root)
 
 
 def main():

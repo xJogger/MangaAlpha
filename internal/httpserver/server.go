@@ -458,6 +458,10 @@ func (s *Server) routes() chi.Router {
 	r.Get("/collections/{collectionID}", s.serveCollectionPageOrSPA)
 	r.Get("/readlists", s.serveSPA)
 	r.Get("/readlists/{readListID}", s.serveReadListPageOrSPA)
+	r.Get("/page-favorites", s.serveSPA)
+	r.Get("/page-favorites/", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/page-favorites", http.StatusTemporaryRedirect)
+	})
 	r.Get("/history", s.serveSPA)
 	r.Get("/series/{seriesID}", s.serveSeriesPageOrSPA)
 	r.Get("/book/{bookID}", s.serveBookPageOrSPA)

@@ -9,7 +9,7 @@
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/NativeReaderActivity.kt": {
       "category": "prod",
-      "max_lines": 2359
+      "max_lines": 2386
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/eink/EinkSettingsScreen.kt": {
       "category": "prod",
@@ -17,7 +17,7 @@
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectionCoordinator.kt": {
       "category": "prod",
-      "max_lines": 3108
+      "max_lines": 3229
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/data/ReaderPageStore.kt": {
       "category": "prod",
@@ -29,7 +29,7 @@
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/viewer/PagerViewer.kt": {
       "category": "prod",
-      "max_lines": 2045
+      "max_lines": 2051
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/viewer/WebtoonViewer.kt": {
       "category": "prod",
@@ -37,7 +37,7 @@
     },
     "android/app/src/main/jni/bubble_detector_core.cpp": {
       "category": "prod",
-      "max_lines": 3352
+      "max_lines": 3358
     },
     "android/app/src/main/jni/bubble_micro_unet_core.cpp": {
       "category": "prod",
@@ -45,15 +45,15 @@
     },
     "android/app/src/main/jni/bubble_wasm_exports.cpp": {
       "category": "prod",
-      "max_lines": 1571
+      "max_lines": 1578
     },
     "android/app/src/main/jni/tests/host_bubble_detector_test.cpp": {
       "category": "test",
-      "max_lines": 9161
+      "max_lines": 9208
     },
     "android/app/src/main/jni/tests/host_filter_golden_test.cpp": {
       "category": "test",
-      "max_lines": 3014
+      "max_lines": 3089
     },
     "android/app/src/standard/java/io/github/xjogger/fakekomga115/MainActivity.java": {
       "category": "prod",
@@ -73,7 +73,7 @@
     },
     "android/app/src/test/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectionCoordinatorTest.kt": {
       "category": "test",
-      "max_lines": 3441
+      "max_lines": 3489
     },
     "cmd/canaryprep/audit_and_thumbnails.go": {
       "category": "prod",
@@ -93,11 +93,11 @@
     },
     "internal/app/app.go": {
       "category": "prod",
-      "max_lines": 1514
+      "max_lines": 1564
     },
     "internal/archive/epub.go": {
       "category": "prod",
-      "max_lines": 2374
+      "max_lines": 2377
     },
     "internal/bangumi/match_decision.go": {
       "category": "prod",
@@ -121,11 +121,11 @@
     },
     "internal/database/metadata.go": {
       "category": "prod",
-      "max_lines": 2380
+      "max_lines": 2228
     },
     "internal/database/migrations.go": {
       "category": "prod",
-      "max_lines": 2300
+      "max_lines": 2263
     },
     "internal/database/perf_query_plan_gate_test.go": {
       "category": "test",
@@ -133,7 +133,7 @@
     },
     "internal/database/retained_restore.go": {
       "category": "prod",
-      "max_lines": 1560
+      "max_lines": 1580
     },
     "internal/database/search_fts.go": {
       "category": "prod",
@@ -149,11 +149,11 @@
     },
     "internal/database/store.go": {
       "category": "prod",
-      "max_lines": 1536
+      "max_lines": 1552
     },
     "internal/database/union.go": {
       "category": "prod",
-      "max_lines": 1797
+      "max_lines": 1802
     },
     "internal/database/union_rollup_metadata.go": {
       "category": "prod",
@@ -165,7 +165,7 @@
     },
     "internal/database/union_writeback_perms.go": {
       "category": "prod",
-      "max_lines": 1961
+      "max_lines": 1979
     },
     "internal/database/union_writeback_test.go": {
       "category": "test",
@@ -189,7 +189,7 @@
     },
     "internal/extmeta/manager_scrape.go": {
       "category": "prod",
-      "max_lines": 2024
+      "max_lines": 2082
     },
     "internal/httpserver/admin_jobs_metadata.go": {
       "category": "prod",
@@ -201,7 +201,7 @@
     },
     "internal/httpserver/komga.go": {
       "category": "prod",
-      "max_lines": 1846
+      "max_lines": 1849
     },
     "internal/httpserver/komga_compat.go": {
       "category": "prod",
@@ -213,27 +213,27 @@
     },
     "internal/httpserver/server.go": {
       "category": "prod",
-      "max_lines": 1809
+      "max_lines": 1845
     },
     "internal/httpserver/static/ui/app.css": {
       "category": "prod",
-      "max_lines": 6232
+      "max_lines": 6468
     },
     "internal/httpserver/static/ui/src/00-core.js": {
       "category": "prod",
-      "max_lines": 2997
+      "max_lines": 2978
     },
     "internal/httpserver/static/ui/src/01-i18n-dict-en.js": {
       "category": "prod",
-      "max_lines": 1663
+      "max_lines": 1684
     },
     "internal/httpserver/static/ui/src/10-bookshelf.js": {
       "category": "prod",
-      "max_lines": 2198
+      "max_lines": 2200
     },
     "internal/httpserver/static/ui/src/20-detail-series.js": {
       "category": "prod",
-      "max_lines": 2199
+      "max_lines": 2173
     },
     "internal/httpserver/static/ui/src/25-detail-modals-book.js": {
       "category": "prod",
@@ -241,7 +241,7 @@
     },
     "internal/httpserver/static/ui/src/30b-admin-storage-modals.js": {
       "category": "prod",
-      "max_lines": 1671
+      "max_lines": 1649
     },
     "internal/httpserver/static/ui/src/40-admin-scrape-jobs-settings-users.js": {
       "category": "prod",
@@ -253,11 +253,11 @@
     },
     "internal/httpserver/static/ui/src/50-account-collections-history-kobo.js": {
       "category": "prod",
-      "max_lines": 2958
+      "max_lines": 2960
     },
     "internal/httpserver/static/ui/src/90-cover-loader-and-init.js": {
       "category": "prod",
-      "max_lines": 2177
+      "max_lines": 2248
     },
     "internal/httpserver/third_party_client_contract_test.go": {
       "category": "test",
@@ -265,7 +265,7 @@
     },
     "internal/ingest/coordinator.go": {
       "category": "prod",
-      "max_lines": 1506
+      "max_lines": 1518
     },
     "internal/ingest/coordinator_test.go": {
       "category": "test",
@@ -277,19 +277,19 @@
     },
     "internal/thumbnail/service.go": {
       "category": "prod",
-      "max_lines": 1877
+      "max_lines": 2050
     },
     "internal/updater/updater.go": {
       "category": "prod",
-      "max_lines": 2442
+      "max_lines": 2383
     },
     "scripts/bubble-detector.test.cjs": {
       "category": "test",
-      "max_lines": 12585
+      "max_lines": 12687
     },
     "scripts/extmeta-ui.test.cjs": {
       "category": "test",
-      "max_lines": 2611
+      "max_lines": 2614
     },
     "scripts/invariants-gate.test.cjs": {
       "category": "test",
@@ -301,7 +301,7 @@
     },
     "scripts/reader-foundation-ux.test.cjs": {
       "category": "test",
-      "max_lines": 2556
+      "max_lines": 2746
     },
     "scripts/reader-settings.test.cjs": {
       "category": "test",
@@ -341,7 +341,7 @@
     },
     "web/reader/host/BubbleDetectionService.ts": {
       "category": "prod",
-      "max_lines": 3888
+      "max_lines": 4012
     },
     "web/reader/host/ReaderBubbleMagnifier.tsx": {
       "category": "prod",

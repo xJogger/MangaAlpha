@@ -238,6 +238,23 @@ else
   echo "[INFO] scripts/verify-no-new-cement.py or baseline not present in fixture repo; skipping."
 fi
 
+file_size_ratchet_checked=false
+file_size_ratchet_rc=0
+if [[ -f "${REPO_ROOT}/scripts/verify-file-size-ratchet.py" && -f "${REPO_ROOT}/scripts/file_size_ratchet.json" ]]; then
+  file_size_ratchet_checked=true
+  (
+    cd "${REPO_ROOT}" \
+      && PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/verify-file-size-ratchet.py" --repo "${REPO_ROOT}"
+  ) || file_size_ratchet_rc=$?
+  if [[ "${file_size_ratchet_rc}" -ne 0 ]]; then
+    echo "[FAIL] scripts/verify-file-size-ratchet.py failed (rc=${file_size_ratchet_rc})" >&2
+    exit "${file_size_ratchet_rc}"
+  fi
+  echo "[PASS] scripts/verify-file-size-ratchet.py"
+else
+  echo "[INFO] scripts/verify-file-size-ratchet.py or baseline not present in fixture repo; skipping."
+fi
+
 # INVARIANT(§6.13): chain multi-statement subshells with explicit `&&` because `|| rc=$?` suppresses `set -e`.
 echo "=== [fast_ci 3/12] UI bundle & reader-return syntax check ==="
 ui_bundle_args=(--check)
@@ -468,6 +485,7 @@ metrics_json="$(PYTHONDONTWRITEBYTECODE=1 python3 - \
   "${complexity_ratchet_checked}" "${complexity_ratchet_rc}" \
   "${bestbefore_checked}" "${bestbefore_rc}" \
   "${no_new_cement_checked}" "${no_new_cement_rc}" \
+  "${file_size_ratchet_checked}" "${file_size_ratchet_rc}" \
   "${ui_bundle_rc}" "${ui_tsc_checked}" "${node_tests_rc}" "${py_tests_rc}" \
   "${cross_lang_parity_checked}" "${cross_lang_parity_rc}" \
   "${go_vet_rc}" "${go_vet_windows_rc}" \
@@ -491,23 +509,25 @@ print(json.dumps({
     "bestbefore_rc": int(sys.argv[10]),
     "no_new_cement_checked": sys.argv[11] == "true",
     "no_new_cement_rc": int(sys.argv[12]),
-    "ui_bundle_rc": int(sys.argv[13]),
-    "ui_tsc_checked": sys.argv[14] == "true",
-    "node_tests_rc": int(sys.argv[15]),
-    "py_tests_rc": int(sys.argv[16]),
-    "cross_lang_parity_checked": sys.argv[17] == "true",
-    "cross_lang_parity_rc": int(sys.argv[18]),
-    "go_vet_rc": int(sys.argv[19]),
-    "go_vet_windows_rc": int(sys.argv[20]),
-    "mobile_build_checked": sys.argv[21] == "true",
-    "mobile_build_rc": int(sys.argv[22]),
-    "golangci_lint_checked": sys.argv[23] == "true",
-    "golangci_lint_rc": int(sys.argv[24]),
-    "govulncheck_checked": sys.argv[25] == "true",
-    "govulncheck_rc": int(sys.argv[26]),
-    "docs_drift_checked": sys.argv[27] == "true",
-    "docs_drift_rc": int(sys.argv[28]),
-    "duration_seconds": int(sys.argv[29]),
+    "file_size_ratchet_checked": sys.argv[13] == "true",
+    "file_size_ratchet_rc": int(sys.argv[14]),
+    "ui_bundle_rc": int(sys.argv[15]),
+    "ui_tsc_checked": sys.argv[16] == "true",
+    "node_tests_rc": int(sys.argv[17]),
+    "py_tests_rc": int(sys.argv[18]),
+    "cross_lang_parity_checked": sys.argv[19] == "true",
+    "cross_lang_parity_rc": int(sys.argv[20]),
+    "go_vet_rc": int(sys.argv[21]),
+    "go_vet_windows_rc": int(sys.argv[22]),
+    "mobile_build_checked": sys.argv[23] == "true",
+    "mobile_build_rc": int(sys.argv[24]),
+    "golangci_lint_checked": sys.argv[25] == "true",
+    "golangci_lint_rc": int(sys.argv[26]),
+    "govulncheck_checked": sys.argv[27] == "true",
+    "govulncheck_rc": int(sys.argv[28]),
+    "docs_drift_checked": sys.argv[29] == "true",
+    "docs_drift_rc": int(sys.argv[30]),
+    "duration_seconds": int(sys.argv[31]),
 }, sort_keys=True))
 PY
 )"

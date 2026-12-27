@@ -212,7 +212,7 @@ func TestPageFavoritesEndToEndOfflineAndReassociation(t *testing.T) {
 		return rec
 	}
 
-	// 1. Capabilities exposes features.pageFavorites == true.
+	// 1. Capabilities exposes features.pageFavorites == true and /page-favorites serves SPA HTML (no 404 on hard refresh).
 	capRec := doReq(http.MethodGet, "/api/v1/server/capabilities", adminAPIKey, "")
 	if capRec.Code != http.StatusOK {
 		t.Fatalf("capabilities status=%d body=%s", capRec.Code, capRec.Body.String())
@@ -222,6 +222,10 @@ func TestPageFavoritesEndToEndOfflineAndReassociation(t *testing.T) {
 	}
 	if err := json.Unmarshal(capRec.Body.Bytes(), &capObj); err != nil || !capObj.Features["pageFavorites"] {
 		t.Fatalf("expected features.pageFavorites=true, got %+v (err=%v)", capObj.Features, err)
+	}
+	spaRec := doReq(http.MethodGet, "/page-favorites", adminAPIKey, "")
+	if spaRec.Code != http.StatusOK || !strings.Contains(spaRec.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("GET /page-favorites SPA status=%d ct=%q", spaRec.Code, spaRec.Header().Get("Content-Type"))
 	}
 
 	// Unauthenticated request returns 401.
@@ -353,6 +357,21 @@ func TestPageFavoritesEndToEndOfflineAndReassociation(t *testing.T) {
 	headThumbRec := doReq(http.MethodHead, createdDTO.ThumbnailURL, adminAPIKey, "")
 	if headThumbRec.Code != http.StatusOK || headThumbRec.Body.Len() != 0 {
 		t.Fatalf("HEAD thumbnail status=%d bodyLen=%d", headThumbRec.Code, headThumbRec.Body.Len())
+	}
+	// Verify §3.6 Chromium 160 private image caching: Cookie-only session omits Authorization from Vary.
+	adminSess, _, err := store.CreateSessionForUser(ctx, database.PrimaryAdminUserID, "pfadmin", true, "pf-cookie-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookieReq := httptest.NewRequest(http.MethodGet, createdDTO.ThumbnailURL, nil)
+	cookieReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: adminSess})
+	cookieRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(cookieRec, cookieReq)
+	if cookieRec.Code != http.StatusOK {
+		t.Fatalf("cookie GET thumbnail status=%d", cookieRec.Code)
+	}
+	if cookieVary := strings.Join(cookieRec.Header().Values("Vary"), ", "); strings.Contains(cookieVary, "Authorization") || !strings.Contains(cookieVary, "Cookie") {
+		t.Fatalf("cookie thumbnail Vary = %q, must include Cookie and omit Authorization (§3.6)", cookieVary)
 	}
 
 	// 8. HD Wash Auto-Reassociation: drop a new upgraded Vol01_HD.cbz under the same series folder
