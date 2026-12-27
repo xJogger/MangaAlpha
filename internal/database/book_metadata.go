@@ -471,12 +471,7 @@ func updateBookMetadataTx(ctx context.Context, tx *sql.Tx, bookID string, update
 			return false, err
 		}
 	}
-	stmt, err := tx.PrepareContext(ctx, upsertBookMetadataSQL)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	if err := execBookMetadataUpsert(ctx, stmt, m, now); err != nil {
+	if _, err := tx.ExecContext(ctx, upsertBookMetadataSQL, bookMetadataUpsertArgs(m, now)...); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -504,14 +499,14 @@ ON CONFLICT(book_id) DO UPDATE SET
  comicinfo_version=excluded.comicinfo_version,comicinfo_status=excluded.comicinfo_status,
  match_origin=excluded.match_origin,updated_at=excluded.updated_at,explicit_empty=excluded.explicit_empty`
 
-func execBookMetadataUpsert(ctx context.Context, stmt *sql.Stmt, m BookMetadata, now string) error {
+func bookMetadataUpsertArgs(m BookMetadata, now string) []any {
 	authors, _ := json.Marshal(cleanAuthors(m.Authors))
 	tags, _ := json.Marshal(cleanStringSlice(m.Tags))
 	links, _ := json.Marshal(cleanWebLinks(m.Links))
 	if m.CoverSource == "" {
 		m.CoverSource = CoverSourceAuto
 	}
-	_, err := stmt.ExecContext(ctx,
+	return []any{
 		m.BookID, m.Title, m.Summary, m.Number, m.NumberSort, m.ReleaseDate, m.ISBN,
 		string(authors), string(tags), string(links),
 		m.TitleLock, m.SummaryLock, m.NumberLock, m.NumberSortLock, m.ReleaseDateLock,
@@ -522,6 +517,10 @@ func execBookMetadataUpsert(ctx context.Context, stmt *sql.Stmt, m BookMetadata,
 		m.SeriesGroup, m.StoryArc, m.StoryArcNumber,
 		m.ComicInfoVersion, m.ComicInfoStatus,
 		m.MatchOrigin, now, m.explicitEmpty,
-	)
+	}
+}
+
+func execBookMetadataUpsert(ctx context.Context, stmt *sql.Stmt, m BookMetadata, now string) error {
+	_, err := stmt.ExecContext(ctx, bookMetadataUpsertArgs(m, now)...)
 	return err
 }

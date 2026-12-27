@@ -395,11 +395,12 @@ WHERE b.series_id=?`, seriesID)
 }
 
 const (
-	downloadStatsFlushDelay = 500 * time.Millisecond
-	downloadStatsMaxPending = 1024
-	downloadStatsBusyGrace  = 250 * time.Millisecond
-	downloadStatsSyncGrace  = 1500 * time.Millisecond
-	downloadStatsMaxRetries = 4
+	downloadStatsFlushDelay     = 500 * time.Millisecond
+	downloadStatsMaxPending     = 1024
+	downloadStatsBusyGrace      = 250 * time.Millisecond
+	downloadStatsSyncGrace      = 1500 * time.Millisecond
+	optionalIndexWriteBusyGrace = 1200 * time.Millisecond
+	downloadStatsMaxRetries     = 4
 )
 
 type pendingDownloadStat struct {
@@ -649,7 +650,7 @@ func (s *Store) execOptionalBounded(ctx context.Context, query string, args ...a
 	if !OptionalCacheWrites(ctx) {
 		return s.db.ExecContext(ctx, query, args...)
 	}
-	conn, release, err := s.connWithBoundedBusy(ctx, downloadStatsBusyGrace)
+	conn, release, err := s.connWithBoundedBusy(ctx, optionalIndexWriteBusyGrace)
 	if err != nil {
 		return nil, err
 	}
