@@ -1,4 +1,4 @@
-//go:build android
+//go:build android || linux
 
 // Package mobile is the gomobile entry point for the standalone Android app.
 // INVARIANT(§3.4, §5.12)
@@ -229,7 +229,10 @@ func (i *Instance) CheckUpdateJSON(force bool) (string, error) {
 	defer cancel()
 	var st any
 	if force {
-		res, _ := srv.Updater().CheckNow(ctx)
+		res, err := srv.Updater().CheckNow(ctx)
+		if err != nil {
+			return "", err
+		}
 		st = res
 	} else {
 		st = srv.Updater().Status(ctx)

@@ -6,8 +6,8 @@
   const { state } = MA;
   const {
     WEEKDAY_NAMES, api, applySweepWatchChanges, bindLocalWatchField, closeModal,
-    confirmModal, esc, getModalSignal, isRemoteMountProvider, mountSweepWatchProbe,
-    navigate, openModal, providerLabel, renderLocalWatchFieldHTML, toast,
+    confirmModal, esc, getModalSignal, hasCloudArchiveCoverSource, isRemoteMountProvider,
+    mountSweepWatchProbe, navigate, openModal, providerLabel, renderLocalWatchFieldHTML, toast,
   } = MA.core;
   const { bumpCoverVersion } = MA.shelf;
   /** @type {MAAdminNamespace['openLibraryChainModal']} */
@@ -561,28 +561,6 @@
         <div class="field-hint">${esc(hint)}</div>
       </div>`;
     };
-    const isRemoteCoverProvider = (pt) => {
-      const norm = String(pt || '').trim().toLowerCase();
-      return norm === '115' || norm === 'webdav';
-    };
-    const hasRemoteCoverSource = (lib, providerOverride = '') => {
-      const pt = String(providerOverride || (lib && lib.providerType) || '').trim().toLowerCase();
-      if (isRemoteCoverProvider(pt)) return true;
-      if (pt === 'local') return false;
-      if (pt === 'union') {
-        const layers = Array.isArray(lib && lib.unionLayers) ? lib.unionLayers : [];
-        if (layers.length > 0) {
-          return layers.some((ly) => {
-            if (!ly) return false;
-            if (isRemoteCoverProvider(ly.providerType)) return true;
-            const mem = ly.memberLibraryId ? libByID.get(ly.memberLibraryId) : null;
-            return Boolean(mem && isRemoteCoverProvider(mem.providerType));
-          });
-        }
-        return true;
-      }
-      return false;
-    };
     const openEditUnionModal = (libOrID) => {
       const lib = resolveLib(libOrID);
       if (!lib) return;
@@ -921,7 +899,7 @@
       const lib = resolveLib(libOrID);
       const libID = typeof libOrID === 'string' ? libOrID : (lib && lib.id);
       if (!libID) return;
-      const isRemote = hasRemoteCoverSource(lib, providerOverride);
+      const isRemote = hasCloudArchiveCoverSource(lib, { providerOverride, libByID });
       const local = !isRemote;
       openModal({
         title: _t('提取首卷作为系列封面'),

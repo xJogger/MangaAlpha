@@ -6,8 +6,8 @@
   const { state } = MA;
   const {
     actionMenuItem, api, closeActionMenu, closeModal, confirmModal, displayPref, esc,
-    fmtBytes, isAdminUser, navigate, openModal, providerLabel, renderActionMenu,
-    renderSeriesTrackerBadge, renderShell, schedulePoll, stopPolling, toast,
+    fmtBytes, hasCloudArchiveCoverSource, isAdminUser, navigate, openModal, providerLabel,
+    renderActionMenu, renderSeriesTrackerBadge, renderShell, schedulePoll, stopPolling, toast,
   } = MA.core;
   const { alignedGridPageSize, pageGridColumns } = MA.shelf;
   /** @type {MAShelfNamespace['bookSafeHttpURL']} */
@@ -346,33 +346,7 @@
   function openBatchMaintModal({ operation, targetType, targetId, targetName, library = null, unionSources = null, libByID = null, onStarted }) {
     const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const isCovers = operation === 'batch_book_covers';
-    const isRemoteProvider = (pt) => {
-      const norm = String(pt || '').trim().toLowerCase();
-      return norm === '115' || norm === 'webdav';
-    };
-    const isRemoteCoverTarget = (() => {
-      if (!isCovers || !library) return false;
-      const pt = String(library.providerType || '').trim().toLowerCase();
-      if (isRemoteProvider(pt)) return true;
-      if (pt === 'local') return false;
-      if (pt === 'union') {
-        const layers = Array.isArray(library.unionLayers) && library.unionLayers.length > 0
-          ? library.unionLayers
-          : (Array.isArray(unionSources) ? unionSources : []);
-        if (layers.length > 0) {
-          return layers.some((ly) => {
-            if (!ly) return false;
-            if (isRemoteProvider(ly.providerType)) return true;
-            const mem = ly.memberLibraryId && libByID && typeof libByID.get === 'function'
-              ? libByID.get(ly.memberLibraryId)
-              : null;
-            return Boolean(mem && isRemoteProvider(mem.providerType));
-          });
-        }
-        return true;
-      }
-      return false;
-    })();
+    const isRemoteCoverTarget = isCovers && Boolean(library) && hasCloudArchiveCoverSource(library, { unionSources, libByID });
     const resolveEffectiveCoverPolicy = () => {
       const explicitEff = String(library?.effectiveCoverPolicy || '').trim().toLowerCase();
       if (explicitEff === 'local_first' || explicitEff === 'metadata_first') return explicitEff;

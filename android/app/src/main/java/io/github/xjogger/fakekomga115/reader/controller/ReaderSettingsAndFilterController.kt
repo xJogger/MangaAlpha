@@ -244,11 +244,16 @@ internal class ReaderSettingsAndFilterController(
     fun changeSetting(field: String, value: Any, useSeries: Boolean) {
         colorPreview = null
         if (host.isClosing || !host.api.session.current()) return
+        val baseMangaFilter = if (field == "downsampleFilter") {
+            settings?.snapshot(perSeriesView = useSeries)?.mangaFilter ?: ReaderMangaFilter.DEFAULT
+        } else {
+            null
+        }
         settings?.update(field, value, useSeries, ::settingsSyncError)
         if (field == "downsampleFilter") {
             val legacy = (value as? String)?.let { name -> DownsampleFilter.entries.find { it.name == name } }
             if (legacy != null) {
-                val base = settings?.snapshot(perSeriesView = useSeries)?.mangaFilter ?: ReaderMangaFilter.DEFAULT
+                val base = baseMangaFilter ?: ReaderMangaFilter.DEFAULT
                 val synced = base.copy(antiMoire = migrateLegacyDownsampleFilter(legacy))
                 if (useSeries) settings?.updateSeriesMangaFilter(synced, ::settingsSyncError)
                 else settings?.saveGlobalMangaFilter(synced, ::settingsSyncError)
@@ -292,6 +297,9 @@ internal class ReaderSettingsAndFilterController(
         mangaFilterPreview = null
         val sanitized = resolveEffectiveMangaFilter(filter, host.isEinkMode, compareOriginal = false)
         settings?.saveGlobalMangaFilter(sanitized, ::settingsSyncError)
+        if (perSeries && settings?.snapshot()?.hasSeriesMangaFilter == true) {
+            settings?.clearSeriesMangaFilter(::settingsSyncError)
+        }
         refreshSettings()
         host.toast("已设为全局默认滤镜")
     }

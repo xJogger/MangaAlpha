@@ -3438,4 +3438,52 @@ class BubbleDetectionCoordinatorTest {
             display.releaseOwner()
         }
     }
+
+    @Test
+    fun offCenterMultiLobeStage1TapBoxRefinementMatchesWebParity() {
+        // 1:1 parity with book_c_p011_c34 (2025x2880, merged 960px box 759,1672 547x589, tap 920,1850 -> 768px seed 774,1663 323x454)
+        val c34Orig = RectF(759f, 1672f, 759f + 547f, 1672f + 589f)
+        assertTrue(
+            BubbleDetectionCoordinator.shouldRefineOffCenterMultiLobeStage1TapBox(
+                rect = c34Orig,
+                pageWidth = 2025,
+                pageHeight = 2880,
+                tapX = 920f,
+                tapY = 1850f,
+            ),
+        )
+        val c34Seed = RectF(774f, 1663f, 774f + 323f, 1663f + 454f)
+        assertEquals(
+            c34Seed,
+            BubbleDetectionCoordinator.selectRefinedStage1TapBox(
+                origRect = c34Orig,
+                localSeedRect = c34Seed,
+                tapX = 920f,
+                tapY = 1850f,
+            ),
+        )
+
+        // Genuine connected twin-lobe bubble (ratio ~1.01 > 0.82) must NOT be shrunk or split.
+        val twinSeed = RectF(756f, 1670f, 756f + 550f, 1670f + 590f)
+        assertEquals(
+            c34Orig,
+            BubbleDetectionCoordinator.selectRefinedStage1TapBox(
+                origRect = c34Orig,
+                localSeedRect = twinSeed,
+                tapX = 920f,
+                tapY = 1850f,
+            ),
+        )
+
+        // Centered tap inside large normal bubble (tapOffsetRatio < 0.16) skips refinement completely.
+        assertFalse(
+            BubbleDetectionCoordinator.shouldRefineOffCenterMultiLobeStage1TapBox(
+                rect = c34Orig,
+                pageWidth = 2025,
+                pageHeight = 2880,
+                tapX = 1030f,
+                tapY = 1965f,
+            ),
+        )
+    }
 }

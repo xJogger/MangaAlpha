@@ -98,6 +98,21 @@ const ToggleRow = ({
     />
 );
 
+function applyBubbleMagnifierAsGlobalDefault(
+    current: BubbleMagnifierSettings,
+    activeMode: MagnifierMode,
+    isDefaultable: boolean | undefined,
+    isDefault: boolean | undefined,
+    updateSetting: ReaderSettingsTypeProps['updateSetting'],
+    onDefault: ReaderSettingsTypeProps['onDefault'],
+): void {
+    const nextGlobal = withMagnifierMode(current, activeMode);
+    updateSetting('bubbleMagnifier', nextGlobal, true, true);
+    if (isDefaultable && !isDefault) {
+        onDefault?.('bubbleMagnifier');
+    }
+}
+
 export const ReaderBubbleSettings = ({
     settings,
     updateSetting,
@@ -461,7 +476,14 @@ export const ReaderBubbleSettings = ({
                         variant="contained"
                         size="small"
                         onClick={() =>
-                            updateSetting('bubbleMagnifier', withMagnifierMode(current, activeMode), true, true)
+                            applyBubbleMagnifierAsGlobalDefault(
+                                current,
+                                activeMode,
+                                isDefaultable,
+                                settings.bubbleMagnifier.isDefault,
+                                updateSetting,
+                                onDefault,
+                            )
                         }
                     >
                         {rt('设为全局默认')}

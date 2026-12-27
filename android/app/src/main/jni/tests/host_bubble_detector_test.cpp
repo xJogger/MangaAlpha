@@ -9061,6 +9061,52 @@ static bool testV5ExactAreaResamplerZeroLsbStripAndRoiInvariance() {
     return true;
 }
 
+static bool testS13F03RoundToI32SaturationBounds() {
+    // 1. computeLocalBubbleBounds with extreme finite ratio=1e20f, NaN, +Inf, and extreme coordinates.
+    const float nanVal = 0.0f / 0.0f;
+    const float infVal = 1.0f / 0.0f;
+    const BubbleRegionC hugeRatioReg = computeLocalBubbleBounds(1000.0f, 1400.0f, 2000, 2800, 280, 720, 1.0e20f);
+    CHECK(hugeRatioReg.sw == 1440 && hugeRatioReg.sh == 1440,
+          "huge finite ratio must saturate cleanly to maxRadius*2 (got %dx%d)", hugeRatioReg.sw, hugeRatioReg.sh);
+    CHECK(hugeRatioReg.sx >= 0 && hugeRatioReg.sy >= 0 &&
+              hugeRatioReg.sx + hugeRatioReg.sw <= 2000 && hugeRatioReg.sy + hugeRatioReg.sh <= 2800,
+          "huge finite ratio region out of page bounds");
+
+    const BubbleRegionC nanRatioReg = computeLocalBubbleBounds(nanVal, infVal, 2000, 2800, 280, 720, nanVal);
+    CHECK(nanRatioReg.sw > 0 && nanRatioReg.sh > 0 &&
+              nanRatioReg.sx >= 0 && nanRatioReg.sy >= 0 &&
+              nanRatioReg.sx + nanRatioReg.sw <= 2000 && nanRatioReg.sy + nanRatioReg.sh <= 2800,
+          "NaN/Inf local bounds must clamp safely");
+
+    const BubbleRegionC hugeCoordReg = computeLocalBubbleBounds(1.0e20f, -1.0e20f, 2000, 2800, 280, 720, infVal);
+    CHECK(hugeCoordReg.sw > 0 && hugeCoordReg.sh > 0 &&
+              hugeCoordReg.sx >= 0 && hugeCoordReg.sy >= 0 &&
+              hugeCoordReg.sx + hugeCoordReg.sw <= 2000 && hugeCoordReg.sy + hugeCoordReg.sh <= 2800,
+          "huge coordinate local bounds must clamp safely");
+
+    // 2. planBubbleBands with INT32_MAX / 2 width AND with ratio > 2.2 where 2.5 * width > INT32_MAX.
+    BubbleBandC bands[BUBBLE_MAX_BANDS];
+    const int32_t halfMaxW = INT32_MAX / 2;
+    const int32_t singleCount = planBubbleBands(halfMaxW, INT32_MAX, bands, BUBBLE_MAX_BANDS);
+    CHECK(singleCount == 1 && bands[0].sw == halfMaxW && bands[0].sh == INT32_MAX,
+          "planBubbleBands(INT32_MAX/2, INT32_MAX) expected 1 band, got %d", singleCount);
+
+    const int32_t overflowBandW = 900000000;  // 2.5 * width = 2.25e9 > INT32_MAX, height/width = 2.386 > 2.2
+    const int32_t multiCount = planBubbleBands(overflowBandW, INT32_MAX, bands, BUBBLE_MAX_BANDS);
+    CHECK(multiCount >= 2 && multiCount <= BUBBLE_MAX_BANDS,
+          "planBubbleBands(9e8, INT32_MAX) expected 2..%d bands, got %d", BUBBLE_MAX_BANDS, multiCount);
+    for (int32_t i = 0; i < multiCount; ++i) {
+        CHECK(bands[i].sx == 0 && bands[i].sw == overflowBandW &&
+                  bands[i].sy >= 0 && bands[i].sh > 0 &&
+                  static_cast<int64_t>(bands[i].sy) + static_cast<int64_t>(bands[i].sh) <= static_cast<int64_t>(INT32_MAX),
+              "invalid band %d: sy=%d sh=%d", i, bands[i].sy, bands[i].sh);
+    }
+    CHECK(static_cast<int64_t>(bands[multiCount - 1].sy) + static_cast<int64_t>(bands[multiCount - 1].sh) ==
+              static_cast<int64_t>(INT32_MAX),
+          "last band must cover full height");
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     const double t0 = nowMs();
@@ -9153,6 +9199,7 @@ int main() {
     runTest("v5_strip_dw_15x1_1x15_zero_ulp_parity", testV5StripDw15x1And1x15ZeroUlpParity);
     runTest("v5_arch5_unified_s384_and_fast_s320_determinism_and_bench", testV5Arch5UnifiedS384AndFastS320DeterminismAndBench);
     runTest("v5_exact_area_resampler_zero_lsb_strip_and_roi_invariance", testV5ExactAreaResamplerZeroLsbStripAndRoiInvariance);
+    runTest("s13_f03_round_to_i32_saturation_bounds", testS13F03RoundToI32SaturationBounds);
     // MUST remain last: shuts down process-global pthread pool permanently.
     runTest("v452_pthread_pool_concurrent_shutdown_reentrant_serial_and_idempotent", testV452PthreadPoolConcurrentShutdownReentrantSerialAndIdempotent);
 

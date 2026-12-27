@@ -37,6 +37,7 @@ extern "C" unsigned char __heap_base;
 namespace {
 
 constexpr uint32_t kWasmPageSize = 65536u;
+constexpr uint64_t kWasmMaxLinearBytes = 0x100000000ULL;
 constexpr uint32_t kAllocAlign = 16u;
 constexpr uint32_t kBlockMagic = 0x4D41424Du;  // "MABM"
 
@@ -50,8 +51,8 @@ static_assert(sizeof(HeapBlock) == 16u, "HeapBlock must be 16 bytes on wasm32");
 
 HeapBlock* gHeapHead = nullptr;
 HeapBlock* gHeapTail = nullptr;
-uintptr_t gHeapCursor = 0u;
-uintptr_t gHeapLimit = 0u;
+uint64_t gHeapCursor = 0ULL;
+uint64_t gHeapLimit = 0ULL;
 uint32_t gHeapUsedBytes = 0u;
 
 inline bool isBlockFree(const HeapBlock* b) noexcept {
@@ -74,22 +75,25 @@ inline uint32_t alignUp16(size_t n) noexcept {
 }
 
 void ensureHeapInit() noexcept {
-    if (gHeapCursor != 0u) return;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(&__heap_base);
-    gHeapCursor = (base + static_cast<uintptr_t>(kAllocAlign - 1u)) & ~static_cast<uintptr_t>(kAllocAlign - 1u);
-    gHeapLimit = static_cast<uintptr_t>(__builtin_wasm_memory_size(0)) * static_cast<uintptr_t>(kWasmPageSize);
+    if (gHeapCursor != 0ULL) return;
+    const uint64_t base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&__heap_base));
+    gHeapCursor = (base + static_cast<uint64_t>(kAllocAlign - 1u)) & ~static_cast<uint64_t>(kAllocAlign - 1u);
+    gHeapLimit = static_cast<uint64_t>(__builtin_wasm_memory_size(0)) * static_cast<uint64_t>(kWasmPageSize);
 }
 
-bool ensureHeapCapacity(uintptr_t neededEnd) noexcept {
+bool ensureHeapCapacity(uint64_t neededEnd) noexcept {
     ensureHeapInit();
+    if (neededEnd > kWasmMaxLinearBytes) return false;
     if (neededEnd <= gHeapLimit) return true;
-    const uintptr_t deficit = neededEnd - gHeapLimit;
-    const size_t addPages = static_cast<size_t>((deficit + kWasmPageSize - 1u) / kWasmPageSize);
-    const size_t prevPages = __builtin_wasm_memory_grow(0, addPages);
+    const uint64_t deficit = neededEnd - gHeapLimit;
+    const uint64_t addPages64 =
+        (deficit + static_cast<uint64_t>(kWasmPageSize) - 1ULL) / static_cast<uint64_t>(kWasmPageSize);
+    if (addPages64 > static_cast<uint64_t>(SIZE_MAX)) return false;
+    const size_t prevPages = __builtin_wasm_memory_grow(0, static_cast<size_t>(addPages64));
     if (prevPages == static_cast<size_t>(-1)) {
         return false;
     }
-    gHeapLimit = static_cast<uintptr_t>(__builtin_wasm_memory_size(0)) * static_cast<uintptr_t>(kWasmPageSize);
+    gHeapLimit = static_cast<uint64_t>(__builtin_wasm_memory_size(0)) * static_cast<uint64_t>(kWasmPageSize);
     return neededEnd <= gHeapLimit;
 }
 
@@ -101,7 +105,8 @@ void* heapMalloc(size_t reqSize) noexcept {
     // First-fit search over free blocks with splitting when remainder >= 32 bytes.
     for (HeapBlock* cur = gHeapHead; cur != nullptr; cur = cur->next) {
         if (!isBlockFree(cur) || cur->size < size) continue;
-        if (cur->size >= size + sizeof(HeapBlock) + kAllocAlign) {
+        if (static_cast<uint64_t>(cur->size) >=
+            static_cast<uint64_t>(size) + static_cast<uint64_t>(sizeof(HeapBlock)) + static_cast<uint64_t>(kAllocAlign)) {
             uint8_t* curPayload = reinterpret_cast<uint8_t*>(cur + 1);
             HeapBlock* split = reinterpret_cast<HeapBlock*>(curPayload + size);
             split->size = cur->size - size - static_cast<uint32_t>(sizeof(HeapBlock));
@@ -124,8 +129,8 @@ void* heapMalloc(size_t reqSize) noexcept {
     // Grow heap tail (reuse trailing free block if present).
     if (gHeapTail != nullptr && isBlockFree(gHeapTail)) {
         const uint32_t extra = size - gHeapTail->size;
-        const uintptr_t newEnd = gHeapCursor + static_cast<uintptr_t>(extra);
-        if (newEnd < gHeapCursor || !ensureHeapCapacity(newEnd)) {
+        const uint64_t newEnd = gHeapCursor + static_cast<uint64_t>(extra);
+        if (newEnd > kWasmMaxLinearBytes || !ensureHeapCapacity(newEnd)) {
             return nullptr;
         }
         gHeapCursor = newEnd;
@@ -135,12 +140,12 @@ void* heapMalloc(size_t reqSize) noexcept {
         return static_cast<void*>(gHeapTail + 1);
     }
 
-    const uintptr_t totalNeeded = static_cast<uintptr_t>(sizeof(HeapBlock)) + static_cast<uintptr_t>(size);
-    const uintptr_t newEnd = gHeapCursor + totalNeeded;
-    if (newEnd < gHeapCursor || !ensureHeapCapacity(newEnd)) {
+    const uint64_t totalNeeded = static_cast<uint64_t>(sizeof(HeapBlock)) + static_cast<uint64_t>(size);
+    const uint64_t newEnd = gHeapCursor + totalNeeded;
+    if (newEnd > kWasmMaxLinearBytes || !ensureHeapCapacity(newEnd)) {
         return nullptr;
     }
-    HeapBlock* blk = reinterpret_cast<HeapBlock*>(gHeapCursor);
+    HeapBlock* blk = reinterpret_cast<HeapBlock*>(static_cast<uintptr_t>(gHeapCursor));
     gHeapCursor = newEnd;
     blk->size = size;
     setBlockFree(blk, false);
@@ -407,8 +412,10 @@ __attribute__((used)) void* realloc(void* ptr, size_t size) {
     }
     // Expand in place into an adjacent free block if large enough.
     if (blk->next && isBlockFree(blk->next)) {
-        const uint32_t combined = blk->size + static_cast<uint32_t>(sizeof(HeapBlock)) + blk->next->size;
-        if (combined >= aligned) {
+        const uint64_t combined64 = static_cast<uint64_t>(blk->size) +
+            static_cast<uint64_t>(sizeof(HeapBlock)) + static_cast<uint64_t>(blk->next->size);
+        if (combined64 <= 0xFFFFFFFFULL && combined64 >= static_cast<uint64_t>(aligned)) {
+            const uint32_t combined = static_cast<uint32_t>(combined64);
             HeapBlock* nxt = blk->next;
             gHeapUsedBytes += (combined - blk->size);
             blk->size = combined;

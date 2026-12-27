@@ -117,9 +117,13 @@ static inline double clampD(double v, double lo, double hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// Matches JS Math.round(x) (round half toward +infinity) for finite numbers.
+// Matches JS Math.round(x) (round half toward +infinity) for finite numbers, saturating on overflow.
 static inline int32_t roundToI32(double x) {
-    return static_cast<int32_t>(floor(x + 0.5));
+    if (!isfinite(x)) return 0;
+    const double r = floor(x + 0.5);
+    if (r <= static_cast<double>(INT32_MIN)) return INT32_MIN;
+    if (r >= static_cast<double>(INT32_MAX)) return INT32_MAX;
+    return static_cast<int32_t>(r);
 }
 
 // Self-contained, zero-STL, exception-free RAII heap buffer for POD types.
@@ -2174,8 +2178,10 @@ int32_t planBubbleBands(
     }
 
     int32_t planned = 0;
+    const int32_t maxSy = maxI32(0, height - bandHeight);
     for (int32_t index = 0; index < count; ++index) {
-        const int32_t sy = minI32(maxI32(0, height - bandHeight), index * step);
+        const int32_t sy = clampI64ToI32(
+            static_cast<int64_t>(index) * static_cast<int64_t>(step), 0, maxSy);
         const int32_t sh = minI32(bandHeight, height - sy);
         if (outBands != nullptr && maxBands > 0) {
             if (planned < maxBands) {
@@ -2189,7 +2195,7 @@ int32_t planBubbleBands(
         } else {
             ++planned;
         }
-        if (sy + bandHeight >= height) break;
+        if (static_cast<int64_t>(sy) + static_cast<int64_t>(bandHeight) >= static_cast<int64_t>(height)) break;
     }
     return planned;
 }

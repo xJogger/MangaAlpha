@@ -26,6 +26,20 @@
 
   // --- Home View (/) ---
 
+  /** @param {string} [explicitUserId] */
+  function buildLibrariesScopeKey(explicitUserId) {
+    const auth = (typeof state === 'object' && state && state.auth) || {};
+    const uid = explicitUserId !== undefined ? explicitUserId : (auth.userId || '');
+    return [
+      uid,
+      auth.showNsfw ? '1' : '0',
+      auth.allLibraries ? '1' : '0',
+      Number(auth.authorizedLibrariesCount) || 0,
+      auth.hasHiddenLibraries ? '1' : '0',
+      String((typeof state === 'object' && state && state.coverVer) || 0),
+    ].join('|');
+  }
+
   function renderHome() {
     const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     document.title = _t('书架 · MangaAlpha');
@@ -66,13 +80,7 @@
     const libsReady = initialLibsPromise.then((libs) => {
       if (seq === (typeof state === 'object' && state ? state.routeSeq : 0)) {
         state.libraries = libs || [];
-        state.librariesScopeKey = [
-          (state.auth && state.auth.userId) || '',
-          Boolean(state.auth && state.auth.showNsfw) ? '1' : '0',
-          Number(state.auth && state.auth.authorizedLibrariesCount) || 0,
-          Boolean(state.auth && state.auth.hasHiddenLibraries) ? '1' : '0',
-          String(state.coverVer || 0),
-        ].join('|');
+        state.librariesScopeKey = buildLibrariesScopeKey();
       }
       return libs || [];
     }).catch(() => state.libraries || []);
@@ -708,13 +716,7 @@
         params.set('size', String(size));
         return api(`${seriesPath}?${params.toString()}`, apiOpts);
       };
-      const scopeKey = [
-        shelfUserId,
-        Boolean(state.auth && state.auth.showNsfw) ? '1' : '0',
-        Number(state.auth && state.auth.authorizedLibrariesCount) || 0,
-        Boolean(state.auth && state.auth.hasHiddenLibraries) ? '1' : '0',
-        String(state.coverVer || 0),
-      ].join('|');
+      const scopeKey = buildLibrariesScopeKey(shelfUserId);
       const canReuseLibs = Array.isArray(state.libraries) && state.libraries.length > 0 &&
         (silent || state.librariesScopeKey === scopeKey);
       const libsPromise = canReuseLibs

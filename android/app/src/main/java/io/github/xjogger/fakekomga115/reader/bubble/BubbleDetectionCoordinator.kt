@@ -987,6 +987,35 @@ internal class BubbleDetectionCoordinator(
                     width = sanity.effectiveRect.width(),
                     height = sanity.effectiveRect.height(),
                 )
+            } else if (
+                !forceTapCenteredRoi &&
+                nearBubble &&
+                hit.displayBitmap != null &&
+                shouldRefineOffCenterMultiLobeStage1TapBox(
+                    rect = rawBubbleRect,
+                    pageWidth = effW,
+                    pageHeight = effH,
+                    tapX = hit.effectiveX,
+                    tapY = hit.effectiveY,
+                )
+            ) {
+                val localSeed = detectLocalSeed(hit, jobEpoch)
+                val refinedRect = selectRefinedStage1TapBox(
+                    origRect = rawBubbleRect,
+                    localSeedRect = localSeed?.let { RectF(it.x, it.y, it.x + it.width, it.y + it.height) },
+                    tapX = hit.effectiveX,
+                    tapY = hit.effectiveY,
+                )
+                if (refinedRect != rawBubbleRect) {
+                    bubble.copy(
+                        x = refinedRect.left,
+                        y = refinedRect.top,
+                        width = refinedRect.width(),
+                        height = refinedRect.height(),
+                    )
+                } else {
+                    bubble
+                }
             } else {
                 bubble
             }
@@ -1587,7 +1616,99 @@ internal class BubbleDetectionCoordinator(
         const val STAGE1_LOCAL_WINDOW_MAX_SIDE: Float = 520f
         const val STAGE1_LOCAL_WINDOW_PAGE_RATIO: Float = 0.28f
         const val STAGE1_EFFECTIVE_MIN_SIDE: Float = 64f
+        const val STAGE1_MULTILOBE_REFINE_MIN_PAGE_LONG_SIDE: Int = 1200
+        const val STAGE1_MULTILOBE_REFINE_MIN_AREA_RATIO: Float = 0.040f
+        const val STAGE1_MULTILOBE_REFINE_MIN_SIDE_RATIO: Float = 0.15f
+        const val STAGE1_MULTILOBE_REFINE_MIN_TAP_OFFSET_RATIO: Float = 0.16f
+        const val STAGE1_MULTILOBE_REFINED_MAX_AREA_SHRINK_RATIO: Float = 0.82f
         private const val MAX_HD_DECODE_PIXELS: Long = 4_000_000L
+
+        /**
+         * 1:1 parity with Web `NaturalBubbleStickerEngine.ts#shouldRefineOffCenterMultiLobeStage1TapBox`:
+         * detects when a non-bloated off-center Stage-1 box on a downsampled full page (>1200px) may
+         * have bridged a narrow gap into an adjacent speech lobe.
+         */
+        internal fun shouldRefineOffCenterMultiLobeStage1TapBox(
+            rect: RectF,
+            pageWidth: Int,
+            pageHeight: Int,
+            tapX: Float,
+            tapY: Float,
+        ): Boolean {
+            if (pageWidth <= 0 || pageHeight <= 0 ||
+                max(pageWidth, pageHeight) <= STAGE1_MULTILOBE_REFINE_MIN_PAGE_LONG_SIDE
+            ) {
+                return false
+            }
+            val bw = rect.width()
+            val bh = rect.height()
+            if (!tapX.isFinite() || !tapY.isFinite() ||
+                !rect.left.isFinite() || !rect.top.isFinite() ||
+                !bw.isFinite() || !bh.isFinite() || bw <= 0f || bh <= 0f
+            ) {
+                return false
+            }
+            if (sanitizeStage1CandidateForTapRoi(rect, pageWidth, pageHeight, tapX, tapY).isBloated) {
+                return false
+            }
+            val margin = max(16f, min(bw, bh) * 0.20f)
+            if (tapX < rect.left - margin || tapX > rect.right + margin ||
+                tapY < rect.top - margin || tapY > rect.bottom + margin
+            ) {
+                return false
+            }
+            val safeW = max(1f, pageWidth.toFloat())
+            val safeH = max(1f, pageHeight.toFloat())
+            val areaRatio = (bw * bh) / (safeW * safeH)
+            val tapOffsetRatio = max(
+                abs(tapX - (rect.left + bw * 0.5f)) / max(1f, bw),
+                abs(tapY - (rect.top + bh * 0.5f)) / max(1f, bh),
+            )
+            return areaRatio >= STAGE1_MULTILOBE_REFINE_MIN_AREA_RATIO &&
+                min(bw, bh) >= STAGE1_MULTILOBE_REFINE_MIN_SIDE_RATIO * min(safeW, safeH) &&
+                tapOffsetRatio >= STAGE1_MULTILOBE_REFINE_MIN_TAP_OFFSET_RATIO
+        }
+
+        /**
+         * 1:1 parity with Web `NaturalBubbleStickerEngine.ts#selectRefinedStage1TapBox`:
+         * adopts a higher-resolution local seed box only when it cleanly decouples a bridged neighbor
+         * (`seedArea <= 0.82 * origArea`) while still enclosing the user's tap point.
+         */
+        internal fun selectRefinedStage1TapBox(
+            origRect: RectF,
+            localSeedRect: RectF?,
+            tapX: Float,
+            tapY: Float,
+        ): RectF {
+            if (localSeedRect == null || !tapX.isFinite() || !tapY.isFinite()) return origRect
+            val sw = localSeedRect.width()
+            val sh = localSeedRect.height()
+            if (!localSeedRect.left.isFinite() || !localSeedRect.top.isFinite() ||
+                !sw.isFinite() || !sh.isFinite() || sw <= 0f || sh <= 0f
+            ) {
+                return origRect
+            }
+            val margin = max(16f, min(sw, sh) * 0.20f)
+            if (tapX < localSeedRect.left - margin || tapX > localSeedRect.right + margin ||
+                tapY < localSeedRect.top - margin || tapY > localSeedRect.bottom + margin
+            ) {
+                return origRect
+            }
+            val ow = origRect.width()
+            val oh = origRect.height()
+            val origArea = ow * oh
+            val seedArea = sw * sh
+            return if (
+                origArea > 0f &&
+                seedArea <= STAGE1_MULTILOBE_REFINED_MAX_AREA_SHRINK_RATIO * origArea &&
+                sw <= ow + 8f &&
+                sh <= oh + 8f
+            ) {
+                localSeedRect
+            } else {
+                origRect
+            }
+        }
 
         /**
          * Pure box-geometry sanity clamp for panel-bloated Stage-1 candidates (1:1 parity

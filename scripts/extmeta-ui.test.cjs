@@ -1729,6 +1729,9 @@ test('library cards group batch actions, offer metadata scraping, and run from t
     fmtBytes: (n) => `${Number(n || 0)} B`,
     fmtTime: (t) => t || '—',
     providerLabel: (p) => p || 'local',
+    hasCloudArchiveCoverSource: (lib, opts = {}) => ['115', 'webdav', 'gdrive'].includes(
+      String((opts && opts.providerOverride) || (lib && lib.providerType) || '').trim().toLowerCase(),
+    ),
     formatScheduleSummary: () => '',
     toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
     confirmModal: async () => true,

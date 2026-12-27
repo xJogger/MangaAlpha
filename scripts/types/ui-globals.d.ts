@@ -211,8 +211,25 @@ interface MACoreNamespace {
   fmtTime: (iso: any) => string;
   fmtBgmCollectionType: (t: any) => string;
   renderSeriesTrackerBadge: (t: any) => string;
+  PROVIDER_CAPABILITIES: Readonly<Record<string, Readonly<{
+    isPhysicalArchive: boolean;
+    isRemoteMount: boolean;
+    requiresCloudArchiveTrafficPrompt: boolean;
+    requiresRemoteSyncTrafficPrompt: boolean;
+  }>>>;
+  getProviderCapabilities: (p: any) => Readonly<{
+    isPhysicalArchive: boolean;
+    isRemoteMount: boolean;
+    requiresCloudArchiveTrafficPrompt: boolean;
+    requiresRemoteSyncTrafficPrompt: boolean;
+  }>;
   isRemoteMountProvider: (p: any) => boolean;
   isPhysicalArchiveProvider: (p: any) => boolean;
+  isCloudArchiveTrafficProvider: (p: any) => boolean;
+  hasCloudArchiveCoverSource: (
+    lib: any,
+    opts?: { providerOverride?: string; unionSources?: any[] | null; libByID?: Map<string, any> | null },
+  ) => boolean;
   providerLabel: (p: any, acctName?: string) => string;
   libraryByID: (id: any) => any;
   librarySourceText: (id: any) => string;
@@ -277,7 +294,8 @@ interface MACoreNamespace {
   isAccessRevokedError: (err: any) => boolean;
   resolveAuthTimeoutMs: (fallbackMs?: number) => number;
   withRequestTimeout: (fn: any, opts?: any) => Promise<any>;
-  handleVisibilityAuthCheck: () => void;
+  hasAuthScopeChanged: (prevAuth: any, nextAuth: any) => boolean;
+  handleVisibilityAuthCheck: (opts?: { authTimeoutMs?: number; minIntervalMs?: number }) => Promise<void> | void;
   route: (opts?: { reuseAuth?: boolean; scrollTop?: boolean; shelfAnchor?: any; authTimeoutMs?: any }) => Promise<void>;
 }
 
