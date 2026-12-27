@@ -184,6 +184,12 @@ internal class PagerViewer(
     private var focusHalf = startHalf.takeIf { spec.dualPageSplit } ?: PageHalf.FULL
     override val position: ReaderPosition
         get() = ReaderPosition(focus, focusHalf)
+    override val currentVisiblePages: List<Int>
+        get() {
+            val currentSpread = spreads.getOrNull(pager.currentItem - 1) ?: return listOf(focus)
+            val ordered = (currentSpread.start..currentSpread.end).toList()
+            return if (mode == ReadingMode.RIGHT_TO_LEFT) ordered.asReversed() else ordered
+        }
     override val adjacentPreloadedPages: Set<Int>
         get() {
             val nextSpread = spreads.getOrNull(pager.currentItem) ?: return emptySet()

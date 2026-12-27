@@ -121,6 +121,8 @@ internal fun ReaderTopBar(
     onWeb: (() -> Unit)?,
     modifier: Modifier = Modifier,
     onPageActions: (() -> Unit)? = null,
+    pageFavoriteActive: Boolean = false,
+    onTogglePageFavorite: (() -> Unit)? = null,
 ) {
     val einkMode = LocalReaderEinkMode.current
     ReaderChromeVisibility(
@@ -163,6 +165,13 @@ internal fun ReaderTopBar(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    if (!incognito && onTogglePageFavorite != null) {
+                        ReaderTopBarPageFavoriteButton(
+                            einkMode = einkMode,
+                            active = pageFavoriteActive,
+                            onClick = onTogglePageFavorite,
+                        )
+                    }
                     if (!incognito && onWeb != null) {
                         val label = ctr("在网页阅读器中打开")
                         TooltipBox(
@@ -191,6 +200,71 @@ internal fun ReaderTopBar(
                 }
                 if (einkMode) HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReaderTopBarPageFavoriteButton(
+    einkMode: Boolean,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val label = if (active) ctr("取消收藏本页") else ctr("收藏本页")
+    val stateDesc = if (active) ctr("已收藏") else ctr("未收藏")
+    if (einkMode) {
+        val interactions = rememberEinkControlInteractions()
+        IconButton(
+            onClick = onClick,
+            modifier = Modifier
+                .testTag("reader_top_bar_page_favorite")
+                .einkControlIndication(interactions)
+                .semantics { stateDescription = stateDesc },
+            interactionSource = interactions,
+        ) {
+            if (active) {
+                val colors = MaterialTheme.colorScheme
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .background(colors.primary)
+                        .border(1.dp, colors.outline),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        ReaderIcons.StarFilled,
+                        contentDescription = label,
+                        tint = colors.onPrimary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            } else {
+                Icon(
+                    ReaderIcons.StarOutline,
+                    contentDescription = label,
+                    tint = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+        return
+    }
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+        tooltip = { PlainTooltip { Text(label) } },
+        state = rememberTooltipState(),
+    ) {
+        IconButton(
+            onClick = onClick,
+            modifier = Modifier
+                .testTag("reader_top_bar_page_favorite")
+                .semantics { stateDescription = stateDesc },
+        ) {
+            Icon(
+                imageVector = if (active) ReaderIcons.StarFilled else ReaderIcons.StarOutline,
+                contentDescription = label,
+                tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            )
         }
     }
 }

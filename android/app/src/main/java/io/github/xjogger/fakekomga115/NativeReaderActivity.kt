@@ -74,6 +74,8 @@ import io.github.xjogger.fakekomga115.reader.controller.ReaderEpubFallbackContro
 import io.github.xjogger.fakekomga115.reader.controller.ReaderEpubFallbackHost
 import io.github.xjogger.fakekomga115.reader.controller.ReaderMagnifierHost
 import io.github.xjogger.fakekomga115.reader.controller.ReaderMagnifierSessionController
+import io.github.xjogger.fakekomga115.reader.controller.ReaderPageFavoriteController
+import io.github.xjogger.fakekomga115.reader.controller.ReaderPageFavoriteSpreadSheet
 import io.github.xjogger.fakekomga115.reader.controller.ReaderProgressConflictController
 import io.github.xjogger.fakekomga115.reader.controller.ReaderSettingsAndFilterController
 import io.github.xjogger.fakekomga115.reader.controller.ReaderSettingsHost
@@ -240,6 +242,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         apiProvider = { api },
         progressProvider = { progress },
     )
+    private val pageFavoriteController = ReaderPageFavoriteController(
+        readerScope, { api }, { incognito }, { !closing && !isDestroyed && status == null }, ::toast,
+    )
     private var inspectedWebtoon = false
     private var neighbors: Job? = null
     private var changingVolume: Job? = null
@@ -335,7 +340,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             override val isStatusVisible: Boolean get() = status != null
             override val isHudVisible: Boolean get() = showChrome || colorTabVisible
             override val hasBlockingModal: Boolean
-                get() = pendingUnlock != null || sheet != null || pageActionsTarget != null || pageJumpOpen
+                get() = pendingUnlock != null || sheet != null || pageActionsTarget != null ||
+                    pageFavoriteController.hasChooserOpen || pageJumpOpen
             override val config: ReaderConfigSnapshot? get() = settingsController.config
             override val viewer: ReaderViewer? get() = this@NativeReaderActivity.viewer
             override val viewerSpec: ViewerSpec? get() = this@NativeReaderActivity.viewerSpec
@@ -375,6 +381,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 magnifierController.dismissFreeLoupe(releaseCache = true)
                 magnifierController.dismissBubblePopup(pageChanged = true)
                 pageActionsTarget = null
+                pageFavoriteController.dismissSpreadChooser()
                 pageJumpOpen = false
                 progress?.flush()
                 book = targetBook
@@ -594,7 +601,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         else snapshot?.cropBordersPager == true
         val activeUnlock = pendingUnlock.takeIf { resumed }
         val guideVisible = showGuide && sheet == null && pageActionsTarget == null &&
-            !pageJumpOpen && activeUnlock == null && status == null
+            !pageFavoriteController.hasChooserOpen && !pageJumpOpen && activeUnlock == null && status == null
         LaunchedEffect(guideVisible) {
             if (guideVisible) {
                 delay(5_000)
@@ -621,6 +628,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             !colorTab &&
             sheet == null &&
             pageActionsTarget == null &&
+            !pageFavoriteController.hasChooserOpen &&
             !pageJumpOpen &&
             activeUnlock == null &&
             status == null
@@ -741,6 +749,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     halfNumber = halfNumber,
                 )
             }
+            val favoriteBook = currentBook.takeIf { !incognito && total > 0 }
             ReaderTopBar(
                 visible, seriesTitle, currentBook?.let { it.title.ifBlank { it.numberLabel } }.orEmpty(),
                 incognito, ::finish, if (currentBook != null && !incognito && !einkMode) ::switchToWeb else null,
@@ -750,10 +759,14 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 } else {
                     null
                 },
+                pageFavoriteActive = favoriteBook != null && pageFavoriteController.isAnyFavorited(visibleFavoritePages()),
+                onTogglePageFavorite = favoriteBook?.let { target ->
+                    { pageFavoriteController.onStarClick(target.id, visibleFavoritePages()) }
+                },
             )
             val conflictBanner = progressConflictController.state as? RemoteProgressConflictState.ConflictBanner
             if (conflictBanner != null && status == null && activeUnlock == null && sheet == null &&
-                !pageJumpOpen && pageActionsTarget == null && !incognito
+                !pageJumpOpen && pageActionsTarget == null && !pageFavoriteController.hasChooserOpen && !incognito
             ) {
                 ReaderProgressConflictBanner(
                     state = conflictBanner,
@@ -925,6 +938,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 { action, selected -> performPageAction(target, selected, action) },
             )
         }
+        ReaderPageFavoriteSpreadSheet(pageFavoriteController)
         if (activeUnlock != null) {
             key(activeUnlock) {
                 ReaderUnlockDialog(unlockError, verifyingUnlock, ::unlock, ::dismissUnlock)
@@ -943,6 +957,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         pageJumpOpen = false
         opening?.cancel()
         progressConflictController.reset()
+        pageFavoriteController.reset()
         epubController.reset()
         removeViewer()
         if (openingBookId != id) {
@@ -1064,6 +1079,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 viewport.visibility = View.VISIBLE
                 renderViewer()
                 progressConflictController.probeOnce(loadedBook, loadedPages.size)
+                pageFavoriteController.loadForBook(loadedBook.id)
                 loadNeighbors(loadedBook)
                 applyAppearance()
             } catch (cancel: CancellationException) {
@@ -1371,6 +1387,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         ready = true
         if (turned) {
             progressConflictController.onUserTurnedPage()
+            pageFavoriteController.dismissSpreadChooser()
             magnifierController.dismissFreeLoupe(releaseCache = true)
             magnifierController.dismissBubblePopup(pageChanged = true)
         }
@@ -1459,6 +1476,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
         magnifierController.syncFreeLoupeHost()
         applyAppearance()
+    }
+
+    private fun visibleFavoritePages(): List<Int> {
+        val currentPage = page
+        return viewer?.takeIf { viewerSpec != null }?.currentVisiblePages?.takeIf { it.isNotEmpty() }
+            ?: listOf(currentPage)
     }
 
     private fun openCurrentPageActions() {
@@ -1594,6 +1617,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         magnifierController.dismissFreeLoupe(releaseCache = true)
         magnifierController.dismissBubblePopup(pageChanged = true)
         pageActionsTarget = null
+        pageFavoriteController.dismissSpreadChooser()
         pageJumpOpen = false
         viewport.visibility = View.INVISIBLE
         status = ReaderStatus(message, retry = retry)
@@ -1884,7 +1908,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val snapshot = config
         val current = viewer
         if (event.action == KeyEvent.ACTION_DOWN && current != null && snapshot != null && status == null &&
-            pendingUnlock == null && sheet == null && pageActionsTarget == null && !pageJumpOpen && !closing
+            pendingUnlock == null && sheet == null && pageActionsTarget == null &&
+            !pageFavoriteController.hasChooserOpen && !pageJumpOpen && !closing
         ) {
             val bubbleOpen = magnifierController.isBubbleOpen
             val activeMode = viewerSpec?.effectiveMode ?: effectiveMode
@@ -2014,6 +2039,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         pageJumpOpen = false
         opening?.cancel()
         progressConflictController.cancel()
+        pageFavoriteController.cancel()
         settingsController.cancelJobs()
         cancelPageBackground()
         neighbors?.cancel()
@@ -2087,6 +2113,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     override fun onDestroy() {
         pendingGallerySave = null
         progressConflictController.cancel()
+        pageFavoriteController.cancel()
         epubController.cancel()
         settingsController.cancelJobs()
         magnifierController.destroy()

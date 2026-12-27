@@ -85,6 +85,11 @@ internal data class ProgressWriteAck(
     val serverUpdatedAt: String? = null,
 )
 
+internal data class BookPageFavoriteItem(
+    val id: String,
+    val pageNumber: Int,
+)
+
 internal data class ReaderBook(
     val id: String,
     val seriesId: String,
@@ -363,6 +368,49 @@ internal class ReaderApi(
         request("/admin/api/books/${Uri.encode(bookId)}/cover", "POST", body) { }
     }
 
+    suspend fun listBookPageFavorites(bookId: String): List<BookPageFavoriteItem> =
+        request("${bookPath(bookId)}/page-favorites") { response ->
+            if (response.code == 204) return@request emptyList()
+            val raw = readText(response, MAX_JSON_BYTES).trim()
+            if (raw.isEmpty()) return@request emptyList()
+            val items = JSONObject(raw).optJSONArray("items") ?: return@request emptyList()
+            buildList(items.length()) {
+                for (index in 0 until items.length()) {
+                    val row = items.optJSONObject(index) ?: continue
+                    val pageNumber = row.optInt("pageNumber", -1)
+                    if (pageNumber >= 1) {
+                        add(BookPageFavoriteItem(id = row.optString("id").trim(), pageNumber = pageNumber))
+                    }
+                }
+            }
+        }
+
+    suspend fun addBookPageFavorite(bookId: String, pageNumber: Int): BookPageFavoriteItem {
+        require(pageNumber >= 1) { "pageNumber must be >= 1" }
+        val payload = JSONObject().put("pageNumber", pageNumber)
+        return request(
+            path = "${bookPath(bookId)}/page-favorites",
+            method = "POST",
+            body = payload.toString().toRequestBody(jsonType),
+        ) { response ->
+            val raw = readText(response, MAX_JSON_BYTES).trim()
+            val body = if (raw.isEmpty()) null else runCatching { JSONObject(raw) }.getOrNull()
+            val resolvedPage = body?.optInt("pageNumber", pageNumber)?.takeIf { it >= 1 } ?: pageNumber
+            BookPageFavoriteItem(
+                id = body?.optString("id").orEmpty().trim(),
+                pageNumber = resolvedPage,
+            )
+        }
+    }
+
+    suspend fun removeBookPageFavorite(bookId: String, pageNumber: Int) {
+        require(pageNumber >= 1) { "pageNumber must be >= 1" }
+        request(
+            path = "${bookPath(bookId)}/page-favorites/$pageNumber",
+            method = "DELETE",
+        ) { }
+    }
+
     suspend fun loadStatus(bookId: String, page: Int? = null): BookLoadStatus? = try {
         val path = bookPath(bookId) + "/load-status" + (page?.let { "?page=$it" } ?: "")
         request(path, loadStatus = true) { response ->
@@ -463,7 +511,8 @@ internal class ReaderApi(
         for ((name, value) in extraHeaders) {
             request.header(name, value)
         }
-        if (body != null) {
+        val isWriteMethod = body != null || method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
+        if (isWriteMethod) {
             request.header("Origin", origin.url)
                 .header("X-FK115-User-Id", requireNotNull(userId))
         } else {

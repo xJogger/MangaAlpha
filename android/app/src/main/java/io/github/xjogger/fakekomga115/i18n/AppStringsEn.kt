@@ -934,5 +934,19 @@ object AppStringsEn {
         // Cross-device reading progress conflict non-blocking banner (CH-18)
         m["其他设备已读至第 %d 页"] = "Other device at p.%d"
         m["progress_conflict\u0004跳转"] = "Jump"
+
+        // Single-page favorites in native reader (standard + e-ink)
+        m["收藏本页"] = "Favorite Page"
+        m["取消收藏本页"] = "Unfavorite Page"
+        m["已收藏"] = "Favorited"
+        m["未收藏"] = "Not Favorited"
+        m["收藏单页"] = "Favorite Page"
+        m["收藏左页（第 %d 页）"] = "Favorite Left Page (p.%d)"
+        m["取消左页收藏（第 %d 页）"] = "Unfavorite Left Page (p.%d)"
+        m["收藏右页（第 %d 页）"] = "Favorite Right Page (p.%d)"
+        m["取消右页收藏（第 %d 页）"] = "Unfavorite Right Page (p.%d)"
+        m["已收藏第 %d 页"] = "Favorited page %d"
+        m["已取消第 %d 页收藏"] = "Removed page %d from favorites"
+        m["当前服务端版本暂不支持单页收藏"] = "Current server version does not support page favorites"
     }
 }
