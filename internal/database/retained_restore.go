@@ -977,10 +977,7 @@ func restoreRetainedSeriesMetaTx(
 	}
 	oldSeriesName := firstNonEmpty(strings.TrimSpace(payload.OrigSeriesName), strings.TrimSpace(rec.OrigName))
 	applyRetainedSeriesMeta(&current, payload.SeriesMeta, series.Name, oldSeriesName)
-	if err := enforceSeriesNSFWForExistingBooksTx(ctx, tx, &current); err != nil {
-		return err
-	}
-	if err := upsertSeriesMetadataAndTaxonomyTx(ctx, tx, current, now); err != nil {
+	if err := upsertSeriesMetadataAndTaxonomyTx(ctx, tx, &current, now); err != nil {
 		return err
 	}
 	if payload.SeriesMeta.OneShotOverride && !series.OneShot && series.BooksCount == 1 {

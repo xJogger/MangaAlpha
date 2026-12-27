@@ -362,3 +362,106 @@ func TestClientConcurrent401AutoRefreshSingleflightAndRaceFree(t *testing.T) {
 		t.Fatalf("persisted tokens = (%q, %q), want (new-access, one-time-refresh-2)", acct.AccessToken, acct.RefreshToken)
 	}
 }
+
+// [B-P1-1] Concurrent Reload(ctx) (e.g. rate-limit change) during an in-flight 401 refresh
+// MUST NOT bump tokenGen or cause the new one-time refresh_token to be discarded.
+func TestClientConcurrentReloadDuring401RefreshPreservesNewRefreshToken(t *testing.T) {
+	store, err := database.Open(filepath.Join(t.TempDir(), "115-reload-race.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if err := store.SetSetting(ctx, "api_rate_per_second", "100"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetSetting(ctx, "api_rate_burst", "2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveAccount(ctx, "expired-access", "one-time-rt-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	refreshEntered := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	var refreshEnteredOnce sync.Once
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == sdk.ApiRefreshToken {
+			refreshEnteredOnce.Do(func() { close(refreshEntered) })
+			<-releaseRefresh
+			return jsonHTTPResponse(http.StatusOK, `{"code":0,"data":{"access_token":"fresh-access-2","refresh_token":"one-time-rt-2","expires_in":7200}}`), nil
+		}
+		if req.Header.Get("Authorization") != "Bearer fresh-access-2" {
+			return jsonHTTPResponse(http.StatusOK, `{"state":false,"code":40140125,"message":"access_token expired"}`), nil
+		}
+		return jsonHTTPResponse(http.StatusOK, `{"state":true,"data":{"file_id":"200","file_name":"Comics","pick_code":"pc200"}}`), nil
+	})
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	client := New(store, logger)
+	client.http = &http.Client{Timeout: 5 * time.Second, Transport: transport}
+	client.Reload(ctx)
+
+	folderErrCh := make(chan error, 1)
+	go func() {
+		f, err := client.FolderInfo(ctx, "200")
+		if err != nil {
+			folderErrCh <- err
+			return
+		}
+		if f.ID != "200" {
+			folderErrCh <- io.ErrUnexpectedEOF
+			return
+		}
+		folderErrCh <- nil
+	}()
+
+	select {
+	case <-refreshEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for 401 refresh to start")
+	}
+
+	// Hot-reload rate-limit settings while the 401 refresh HTTP round-trip is in flight.
+	if err := store.SetSetting(ctx, "api_rate_burst", "7"); err != nil {
+		t.Fatal(err)
+	}
+	var reloadWG sync.WaitGroup
+	for range 3 {
+		reloadWG.Add(1)
+		go func() {
+			defer reloadWG.Done()
+			client.Reload(ctx)
+		}()
+	}
+	reloadWG.Wait()
+	if got := client.LimiterBurst(); got != 7 {
+		t.Fatalf("LimiterBurst after concurrent Reload = %d, want 7", got)
+	}
+
+	close(releaseRefresh)
+	select {
+	case err := <-folderErrCh:
+		if err != nil {
+			t.Fatalf("FolderInfo failed after concurrent Reload: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for FolderInfo")
+	}
+
+	// Verify BOTH persisted DB and in-memory client retained the new one-time refresh_token.
+	acct, err := store.Account(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acct.AccessToken != "fresh-access-2" || acct.RefreshToken != "one-time-rt-2" {
+		t.Fatalf("persisted tokens = (%q, %q), want (fresh-access-2, one-time-rt-2)", acct.AccessToken, acct.RefreshToken)
+	}
+	client.mu.RLock()
+	memAccess, memRefresh := client.accessToken, client.refreshToken
+	client.mu.RUnlock()
+	if memAccess != "fresh-access-2" || memRefresh != "one-time-rt-2" {
+		t.Fatalf("in-memory tokens = (%q, %q), want (fresh-access-2, one-time-rt-2)", memAccess, memRefresh)
+	}
+}

@@ -223,6 +223,7 @@ func TestOptionalCacheWritesBoundedBusyTimeoutAcrossStoreWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedRetainedTestSeries(t, store, "l1", "s1", "S1", "b1", "v1.cbz", 1024)
+	_ = store.DrainSearchFTSDirty(ctx)
 
 	// Confirm pool runs with the real 30,000ms busy_timeout (NOT 0).
 	var defaultBusy int64
@@ -231,7 +232,7 @@ func TestOptionalCacheWritesBoundedBusyTimeoutAcrossStoreWriters(t *testing.T) {
 	}
 
 	// Acquire an external exclusive WAL write lock.
-	locker, err := sql.Open("sqlite", SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(0)"))
+	locker, err := sql.Open("sqlite", SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(5000)"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,4 +289,186 @@ func TestOptionalCacheWritesBoundedBusyTimeoutAcrossStoreWriters(t *testing.T) {
 	if err := store.DB().QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&restoredBusy); err != nil || restoredBusy != defaultBusy {
 		t.Fatalf("PRAGMA busy_timeout after bounded optional writes = %d, want %d (err=%v)", restoredBusy, defaultBusy, err)
 	}
+}
+
+// [A-P1-2] Single storage-layer NSFW invariant across ALL sister write paths:
+// never produce sm.is_nsfw=0 while any child book carries bm.bgm_is_nsfw=1.
+func TestSeriesNSFWInvariantAcrossAllSisterWritePaths(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	assertNoNSFWLeak := func(t *testing.T, store *Store) {
+		t.Helper()
+		var leakCount int
+		if err := store.DB().QueryRowContext(ctx, `
+SELECT count(*) FROM books b
+JOIN book_metadata bm ON bm.book_id=b.id
+JOIN series_metadata sm ON sm.series_id=b.series_id
+WHERE bm.bgm_is_nsfw=1 AND sm.is_nsfw=0`).Scan(&leakCount); err != nil {
+			t.Fatalf("leak invariant query: %v", err)
+		}
+		if leakCount != 0 {
+			t.Fatalf("NSFW invariant violated: found %d book(s) with bm.bgm_is_nsfw=1 under sm.is_nsfw=0", leakCount)
+		}
+	}
+
+	t.Run("prevSubjectID=0 scrape safe demotes automatic R18 book and preserves manual R18 book", func(t *testing.T) {
+		store := openR1AStore(t)
+		r1aLibrary(t, store, "lib-scrape", true)
+
+		// 1. Automatic R18 book under unbound series (prevSubjectID == 0) -> scrape safe subject demotes book cleanly.
+		seedV33Book(t, store, "lib-scrape", "s-auto", "b-auto")
+		r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,title,is_nsfw,updated_at) VALUES('s-auto','Auto',1,'2026-04-01T00:00:00Z');
+INSERT INTO book_metadata(book_id,bgm_subject_id,bgm_is_nsfw,match_origin,updated_at) VALUES('b-auto',501,1,'auto','2026-04-01T00:00:00Z');`)
+		sAuto, err := store.SeriesByIDAny(ctx, "s-auto", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metaAuto, err := store.ApplyScrapedMetadata(ctx, sAuto, ScrapedMetadata{SubjectID: 200, Title: "Safe Series", IsNSFW: false, MatchOrigin: "auto"})
+		if err != nil {
+			t.Fatalf("ApplyScrapedMetadata(auto): %v", err)
+		}
+		if metaAuto.IsNSFW {
+			t.Fatalf("expected automatic R18 book demoted and series safe, got %+v", metaAuto)
+		}
+		bmAuto, _, err := store.BookMetadataByID(ctx, "b-auto")
+		if err != nil || bmAuto.BgmIsNSFW || bmAuto.BgmSubjectID != 0 {
+			t.Fatalf("automatic R18 book was not demoted: %+v err=%v", bmAuto, err)
+		}
+		assertNoNSFWLeak(t, store)
+
+		// 2. Book protected via book_source_bindings(match_origin='manual') while book_metadata.match_origin='auto'
+		//    under prevSubjectID == 0 -> safe scrape MUST keep series is_nsfw=1 (no leak!).
+		seedV33Book(t, store, "lib-scrape", "s-bound", "b-bound")
+		r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,title,is_nsfw,updated_at) VALUES('s-bound','Bound',1,'2026-04-01T00:00:00Z');
+INSERT INTO book_metadata(book_id,bgm_subject_id,bgm_is_nsfw,match_origin,updated_at) VALUES('b-bound',502,1,'auto','2026-04-01T00:00:00Z');
+INSERT INTO book_source_bindings(book_id,source_id,entry_id,match_origin,updated_at) VALUES('b-bound','bangumi','502','manual','2026-04-01T00:00:00Z');`)
+		sBound, err := store.SeriesByIDAny(ctx, "s-bound", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metaBound, err := store.ApplyScrapedMetadata(ctx, sBound, ScrapedMetadata{SubjectID: 201, Title: "Safe Bound", IsNSFW: false, MatchOrigin: "auto"})
+		if err != nil {
+			t.Fatalf("ApplyScrapedMetadata(binding-protected): %v", err)
+		}
+		if !metaBound.IsNSFW {
+			t.Fatalf("expected binding-protected R18 book to keep series is_nsfw=1, got %+v", metaBound)
+		}
+		assertNoNSFWLeak(t, store)
+	})
+
+	t.Run("ClearSeriesExternalBindingWithCoverRefs enforces invariant for automatic and manual R18 books", func(t *testing.T) {
+		store := openR1AStore(t)
+		r1aLibrary(t, store, "lib-ext", true)
+
+		// 1. Automatic R18 book under external-only series -> clearing external binding demotes book cleanly.
+		seedV33Book(t, store, "lib-ext", "s-ext-auto", "b-ext-auto")
+		r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,ext_source_id,ext_entry_id,title,is_nsfw,updated_at)
+VALUES('s-ext-auto','gallery','g-1','ExtAuto',1,'2026-04-01T00:00:00Z');
+INSERT INTO book_metadata(book_id,bgm_subject_id,bgm_is_nsfw,match_origin,updated_at)
+VALUES('b-ext-auto',601,1,'auto','2026-04-01T00:00:00Z');`)
+		sExtAuto, err := store.SeriesByIDAny(ctx, "s-ext-auto", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metaExtAuto, _, err := store.ClearSeriesExternalBindingWithCoverRefs(ctx, sExtAuto)
+		if err != nil || metaExtAuto.IsNSFW {
+			t.Fatalf("ClearSeriesExternalBindingWithCoverRefs(auto) = (%+v, err=%v), want IsNSFW=false", metaExtAuto, err)
+		}
+		bmExtAuto, _, err := store.BookMetadataByID(ctx, "b-ext-auto")
+		if err != nil || bmExtAuto.BgmIsNSFW {
+			t.Fatalf("automatic R18 book survived external unbind: %+v err=%v", bmExtAuto, err)
+		}
+		assertNoNSFWLeak(t, store)
+
+		// 2. Manual R18 book under external-only series -> clearing external binding preserves series is_nsfw=1!
+		seedV33Book(t, store, "lib-ext", "s-ext-man", "b-ext-man")
+		r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,ext_source_id,ext_entry_id,title,is_nsfw,updated_at)
+VALUES('s-ext-man','gallery','g-2','ExtMan',1,'2026-04-01T00:00:00Z');
+INSERT INTO book_metadata(book_id,bgm_subject_id,bgm_is_nsfw,match_origin,updated_at)
+VALUES('b-ext-man',602,1,'manual','2026-04-01T00:00:00Z');`)
+		sExtMan, err := store.SeriesByIDAny(ctx, "s-ext-man", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metaExtMan, _, err := store.ClearSeriesExternalBindingWithCoverRefs(ctx, sExtMan)
+		if err != nil || !metaExtMan.IsNSFW {
+			t.Fatalf("ClearSeriesExternalBindingWithCoverRefs(manual) = (%+v, err=%v), want IsNSFW=true", metaExtMan, err)
+		}
+		assertNoNSFWLeak(t, store)
+	})
+
+	t.Run("SaveSeriesMetadata and PatchSeriesMetadata align with book_source_bindings protection", func(t *testing.T) {
+		store := openR1AStore(t)
+		r1aLibrary(t, store, "lib-save", true)
+		seedV33Book(t, store, "lib-save", "s-save", "b-binding-man")
+		seedV33Book(t, store, "lib-save", "s-save", "b-auto-sib")
+		r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,is_nsfw,updated_at) VALUES('s-save',700,1,'2026-04-01T00:00:00Z');
+INSERT INTO book_metadata(book_id,bgm_subject_id,bgm_is_nsfw,match_origin,updated_at) VALUES
+ ('b-binding-man',701,1,'auto','2026-04-01T00:00:00Z'),
+ ('b-auto-sib',702,1,'auto','2026-04-01T00:00:00Z');
+INSERT INTO book_source_bindings(book_id,source_id,entry_id,match_origin,updated_at)
+VALUES('b-binding-man','bangumi','701','manual','2026-04-01T00:00:00Z');`)
+
+		sSave, err := store.SeriesByIDAny(ctx, "s-save", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Patching IsNSFW=false, NSFWLock=true MUST conflict because b-binding-man is protected via book_source_bindings,
+		// and MUST leave sibling b-auto-sib untouched.
+		safe, lock := false, true
+		if _, err := store.PatchSeriesMetadata(ctx, sSave, SeriesMetadataPatch{IsNSFW: &safe, NSFWLock: &lock}); !errors.Is(err, ErrBookBangumiNSFWConflict) {
+			t.Fatalf("PatchSeriesMetadata with manual book_source_binding err = %v, want ErrBookBangumiNSFWConflict", err)
+		}
+		if sib, _, err := store.BookMetadataByID(ctx, "b-auto-sib"); err != nil || !sib.BgmIsNSFW {
+			t.Fatalf("sibling auto book was cleared despite conflict: %+v err=%v", sib, err)
+		}
+
+		// Direct SaveSeriesMetadata(IsNSFW=false, NSFWLock=false) MUST enforce is_nsfw=1; NSFWLock=true MUST return conflict.
+		if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{SeriesID: "s-save", Title: "Direct", IsNSFW: false, NSFWLock: false}); err != nil {
+			t.Fatalf("SaveSeriesMetadata(unlocked): %v", err)
+		}
+		if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{SeriesID: "s-save", Title: "Direct", IsNSFW: false, NSFWLock: true}); !errors.Is(err, ErrBookBangumiNSFWConflict) {
+			t.Fatalf("SaveSeriesMetadata(locked safe) err = %v, want ErrBookBangumiNSFWConflict", err)
+		}
+		assertNoNSFWLeak(t, store)
+	})
+
+	t.Run("union writeback safe-lock conflict falls back to is_nsfw=1 nsfw_lock=0 on physical series with R18 book", func(t *testing.T) {
+		store := openR1AStore(t)
+		r1aLibrary(t, store, "phys-wb", true)
+		seedV33Book(t, store, "phys-wb", "s-phys-wb", "b-phys-wb")
+		r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,title,is_nsfw,nsfw_lock,updated_at) VALUES('s-phys-wb','PhysWork',1,0,'2026-04-01T00:00:00Z');
+INSERT INTO book_metadata(book_id,bgm_subject_id,bgm_is_nsfw,match_origin,updated_at) VALUES('b-phys-wb',801,1,'manual','2026-04-01T00:00:00Z');`)
+
+		unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionWB", true, []string{"phys-wb"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var unionSeriesID string
+		if err := store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=?`, unionLib.ID).Scan(&unionSeriesID); err != nil {
+			t.Fatal(err)
+		}
+		// Force union series to locked safe (nsfw_lock=1, is_nsfw=0) directly to test union writeback conflict fallback.
+		r1aExec(t, store, `UPDATE series_metadata SET is_nsfw=0, nsfw_lock=1 WHERE series_id=?`, unionSeriesID)
+
+		if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+			t.Fatalf("DeleteLibrary(union) failed on writeback conflict: %v", err)
+		}
+		physSeries, err := store.SeriesByIDAny(ctx, "s-phys-wb", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		smPhys, err := store.SeriesMetadataByID(ctx, physSeries)
+		if err != nil || !smPhys.IsNSFW || smPhys.NSFWLock {
+			t.Fatalf("physical series after union writeback conflict = %+v (err=%v), want IsNSFW=true NSFWLock=false", smPhys, err)
+		}
+		assertNoNSFWLeak(t, store)
+	})
 }

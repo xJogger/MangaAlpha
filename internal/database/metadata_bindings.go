@@ -472,8 +472,8 @@ summary=CASE WHEN bgm_is_nsfw=1 AND summary_lock=0 THEN '' ELSE summary END,
 release_date=CASE WHEN bgm_is_nsfw=1 AND release_date_lock=0 THEN '' ELSE release_date END,
 isbn=CASE WHEN bgm_is_nsfw=1 AND isbn_lock=0 THEN '' ELSE isbn END,
 bgm_subject_id=0,bgm_cover_url='',bgm_cover_path='',bgm_is_nsfw=0
-WHERE `+selectedBooks+" AND bgm_subject_id>0 AND "+automaticBinding+`
-AND NOT EXISTS (SELECT 1 FROM book_source_bindings sb WHERE sb.book_id=target.book_id
+WHERE `+selectedBooks+" AND (bgm_subject_id>0 OR bgm_is_nsfw=1) AND "+automaticBinding+`
+AND NOT EXISTS (SELECT 1 FROM book_source_bindings sb WHERE target.bgm_subject_id>0 AND sb.book_id=target.book_id
  AND sb.entry_id=CAST(target.bgm_subject_id AS TEXT) AND sb.match_origin IN ('manual','agent')
  AND (sb.source_id='bangumi' OR sb.source_id IN (SELECT id FROM metadata_sources WHERE kind='bangumi_archive')))`, bookTitleOverride, seriesID)
 	if err != nil {

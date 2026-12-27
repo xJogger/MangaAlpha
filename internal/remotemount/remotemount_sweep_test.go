@@ -199,11 +199,26 @@ func TestResolveRelativeOrPinnedURLPreservesSubpathPrefix(t *testing.T) {
 			"https://cdn.example/img.jpg",
 			"https://cdn.example/img.jpg",
 		},
+		{
+			"https://nas.example/suwayomi",
+			"/api/v1/manga/a%2Fb/thumbnail?v=1",
+			"https://nas.example/suwayomi/api/v1/manga/a%2Fb/thumbnail?v=1",
+		},
+		{
+			"https://nas.example/my%20proxy",
+			"/api/v1/manga/a%2Fb/page/0",
+			"https://nas.example/my%20proxy/api/v1/manga/a%2Fb/page/0",
+		},
 	}
 	for _, tc := range cases {
 		got, err := resolveRelativeOrPinnedURL(tc.base, tc.raw)
 		if err != nil || got != tc.want {
 			t.Fatalf("resolveRelativeOrPinnedURL(%q, %q) = (%q, %v), want %q", tc.base, tc.raw, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"//evil.example/a.jpg", "///evil.example/a.jpg"} {
+		if got, err := resolveRelativeOrPinnedURL("https://nas.example/suwayomi", bad); err == nil {
+			t.Fatalf("resolveRelativeOrPinnedURL(%q) = %q, want error rejecting protocol-relative URL", bad, got)
 		}
 	}
 }
@@ -256,12 +271,13 @@ VALUES('b_f04','s_f04','lib_f04','rma:book:b1','rma:series:s1','01.cbz',100,'b1'
 	if _, err := store.InstanceIdentityID(ctx); err != nil {
 		t.Fatal(err)
 	}
+	_ = store.DrainSearchFTSDirty(ctx)
 
 	mgr := New(store, cacheMgr, slog.New(slog.NewTextHandler(io.Discard, nil)), WithAllowLoopbackForTest(true))
 	defer mgr.Close()
 
 	// Hold external exclusive SQLite write lock while pool has real 30s busy_timeout.
-	locker, err := sql.Open("sqlite", database.SQLiteFileURI(store.Path(), "_txlock=immediate&_pragma=busy_timeout(0)"))
+	locker, err := sql.Open("sqlite", database.SQLiteFileURI(store.Path(), "_txlock=immediate&_pragma=busy_timeout(5000)"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,5 +514,217 @@ func TestRemoteCatalogClearsStaleZipIndexAndPersistsCoverRevsAcrossRestart(t *te
 	}
 	if invalidations.Load() != 1 {
 		t.Fatalf("expected exactly 1 cover invalidation when CoverRevision changed across restart, got %d", invalidations.Load())
+	}
+}
+
+// [A-P1-1] Cross-series book move in commitRemoteCatalog MUST migrate book-scoped child series_id
+// references so deleting S_old (same batch or next batch) never cascades away surviving book state.
+func TestRemoteCatalogCrossSeriesMovePreservesBookProgressAndPasswordBinding(t *testing.T) {
+	ctx := t.Context()
+	store, cacheMgr := openTestEnv(t)
+	mgr := New(store, cacheMgr, slog.New(slog.NewTextHandler(io.Discard, nil)), WithAllowLoopbackForTest(true))
+	defer mgr.Close()
+
+	acct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "MA", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: "http://127.0.0.1:1",
+		AuthMode: database.RemoteAuthModeAPIKey, Secret: "k", RatePerSecond: 30,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := database.Library{
+		ID: "lib_move_state", Name: "MoveStateLib", ProviderType: database.ProviderRemoteMA,
+		RemoteAccountID: acct.ID, RemoteTargetID: "t1", RootCID: "remotema:" + acct.ID + ":t1", Enabled: true,
+	}
+	if err := store.UpsertLibrary(ctx, lib); err != nil {
+		t.Fatal(err)
+	}
+
+	bookMove := desiredRemoteBook{
+		FileID: PrefixRMABook + "bk-survive", ParentCID: PrefixRMASeries + "s_old",
+		Name: "01.cbz", Size: 500, PickCode: "bk-survive", SHA1: "sha-s1", NumberSort: 1, PageCount: 10,
+	}
+	bookKeep := desiredRemoteBook{
+		FileID: PrefixRMABook + "bk-stay", ParentCID: PrefixRMASeries + "s_new",
+		Name: "02.cbz", Size: 600, PickCode: "bk-stay", SHA1: "sha-s2", NumberSort: 2, PageCount: 12,
+	}
+
+	if _, err := mgr.commitRemoteCatalog(ctx, lib, remoteCatalogBatch{
+		FullSnapshot: true,
+		Series: []desiredRemoteSeries{
+			{CID: PrefixRMASeries + "s_old", Name: "Old Series", RelativePath: "MoveStateLib/Old", Books: []desiredRemoteBook{bookMove}},
+			{CID: PrefixRMASeries + "s_new", Name: "New Series", RelativePath: "MoveStateLib/New", Books: []desiredRemoteBook{bookKeep}},
+		},
+	}); err != nil {
+		t.Fatalf("initial commit: %v", err)
+	}
+
+	var bookID, sOldID, sNewID string
+	if err := store.DB().QueryRowContext(ctx, `SELECT id, series_id FROM books WHERE library_id=? AND file_id=?`, lib.ID, bookMove.FileID).Scan(&bookID, &sOldID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=? AND cid=?`, lib.ID, PrefixRMASeries+"s_new").Scan(&sNewID); err != nil {
+		t.Fatal(err)
+	}
+
+	bookRow, err := store.BookByID(ctx, bookID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	// Attach read progress (completed), page progress, tombstone for another user, download stats, and password binding.
+	completed := true
+	page := 10
+	if err := store.UpdateBookReadProgress(ctx, bookRow, &completed, &page); err != nil {
+		t.Fatalf("UpdateBookReadProgress: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO book_page_progress(user_id,book_id,series_id,last_loaded_page,max_loaded_page,page_count,updated_at)
+VALUES('admin',?,?,5,8,10,?);
+INSERT INTO book_read_progress_tombstones(user_id,book_id,series_id,deleted_at)
+VALUES('user2',?,?,?);
+INSERT INTO book_download_stats(book_id,series_id,bytes,duration_ns,samples,updated_at)
+VALUES(?,?,1024,1000,1,?);`,
+		bookID, sOldID, now, bookID, sOldID, now, bookID, sOldID, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveArchivePasswordBinding(ctx, bookRow, "secret-pass"); err != nil {
+		t.Fatalf("SaveArchivePasswordBinding: %v", err)
+	}
+
+	// 1. Move bookMove from s_old -> s_new AND delete s_old in the SAME FullSnapshot batch.
+	movedToNew := bookMove
+	movedToNew.ParentCID = PrefixRMASeries + "s_new"
+	if _, err := mgr.commitRemoteCatalog(ctx, lib, remoteCatalogBatch{
+		FullSnapshot: true,
+		Series: []desiredRemoteSeries{
+			{CID: PrefixRMASeries + "s_new", Name: "New Series", RelativePath: "MoveStateLib/New", Books: []desiredRemoteBook{bookKeep, movedToNew}},
+		},
+	}); err != nil {
+		t.Fatalf("same-batch move+delete commit: %v", err)
+	}
+
+	assertChildSeries := func(wantSeriesID, wantParentCID string) {
+		t.Helper()
+		for _, table := range []string{"book_read_progress", "book_page_progress", "book_read_progress_tombstones", "book_download_stats"} {
+			var gotSeriesID string
+			if err := store.DB().QueryRowContext(ctx, `SELECT series_id FROM `+table+` WHERE book_id=?`, bookID).Scan(&gotSeriesID); err != nil || gotSeriesID != wantSeriesID {
+				t.Fatalf("%s series_id = %q (err=%v), want %q", table, gotSeriesID, err, wantSeriesID)
+			}
+		}
+		var apbSeriesID, apbParentCID string
+		if err := store.DB().QueryRowContext(ctx, `SELECT series_id, parent_cid FROM archive_password_bindings WHERE book_id=?`, bookID).Scan(&apbSeriesID, &apbParentCID); err != nil || apbSeriesID != wantSeriesID || apbParentCID != wantParentCID {
+			t.Fatalf("archive_password_bindings = (%q, %q, err=%v), want (%q, %q)", apbSeriesID, apbParentCID, err, wantSeriesID, wantParentCID)
+		}
+	}
+	assertChildSeries(sNewID, PrefixRMASeries+"s_new")
+
+	// Verify read-status filter on S_new accurately reflects IN_PROGRESS (1 read of 2 books).
+	inProg, total, err := store.SeriesPage(ctx, database.SeriesQuery{
+		LibraryIDs: []string{lib.ID},
+		ReadStatus: []string{"IN_PROGRESS"},
+		Size:       10,
+	})
+	if err != nil || total != 1 || len(inProg) != 1 || inProg[0].ID != sNewID {
+		t.Fatalf("SeriesPage(IN_PROGRESS) = (%+v, total=%d, err=%v), want [%s]", inProg, total, err, sNewID)
+	}
+
+	// 2. Next-batch deletion: move bookMove from s_new -> s_third in incremental mode, then delete s_new in a follow-up batch.
+	movedToThird := bookMove
+	movedToThird.ParentCID = PrefixRMASeries + "s_third"
+	if _, err := mgr.commitRemoteCatalog(ctx, lib, remoteCatalogBatch{
+		FullSnapshot: false,
+		Series: []desiredRemoteSeries{
+			{CID: PrefixRMASeries + "s_new", Name: "New Series", RelativePath: "MoveStateLib/New", Books: []desiredRemoteBook{bookKeep}},
+			{CID: PrefixRMASeries + "s_third", Name: "Third Series", RelativePath: "MoveStateLib/Third", Books: []desiredRemoteBook{movedToThird}},
+		},
+	}); err != nil {
+		t.Fatalf("incremental move s_new -> s_third: %v", err)
+	}
+	var sThirdID string
+	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=? AND cid=?`, lib.ID, PrefixRMASeries+"s_third").Scan(&sThirdID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.commitRemoteCatalog(ctx, lib, remoteCatalogBatch{
+		FullSnapshot:      false,
+		DeletedSeriesCIDs: []string{PrefixRMASeries + "s_new"},
+	}); err != nil {
+		t.Fatalf("follow-up delete s_new: %v", err)
+	}
+	assertChildSeries(sThirdID, PrefixRMASeries+"s_third")
+
+	// s_third has only bookMove (completed) -> ReadStatus READ filter MUST return s_third!
+	readList, readTotal, err := store.SeriesPage(ctx, database.SeriesQuery{
+		LibraryIDs: []string{lib.ID},
+		ReadStatus: []string{"READ"},
+		Size:       10,
+	})
+	if err != nil || readTotal != 1 || len(readList) != 1 || readList[0].ID != sThirdID {
+		t.Fatalf("SeriesPage(READ) = (%+v, total=%d, err=%v), want [%s]", readList, readTotal, err, sThirdID)
+	}
+}
+
+// [A-P1-2] upsertRemoteSeriesMetadataTx MUST preserve is_nsfw=1 whenever any child book carries bgm_is_nsfw=1.
+func TestUpsertRemoteSeriesMetadataPreservesNSFWForR18ChildBook(t *testing.T) {
+	ctx := t.Context()
+	store, cacheMgr := openTestEnv(t)
+	mgr := New(store, cacheMgr, slog.New(slog.NewTextHandler(io.Discard, nil)), WithAllowLoopbackForTest(true))
+	defer mgr.Close()
+
+	acct, err := store.UpsertRemoteAccount(ctx, database.RemoteAccount{
+		Name: "MA", Kind: database.RemoteAccountKindMangaAlpha, BaseURL: "http://127.0.0.1:1",
+		AuthMode: database.RemoteAuthModeAPIKey, Secret: "k", RatePerSecond: 30,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := database.Library{
+		ID: "lib_remote_nsfw", Name: "RemoteNSFW", ProviderType: database.ProviderRemoteMA,
+		RemoteAccountID: acct.ID, RemoteTargetID: "t1", RootCID: "remotema:" + acct.ID + ":t1", Enabled: true,
+	}
+	if err := store.UpsertLibrary(ctx, lib); err != nil {
+		t.Fatal(err)
+	}
+
+	book := desiredRemoteBook{
+		FileID: PrefixRMABook + "bk-r18", ParentCID: PrefixRMASeries + "s-r18",
+		Name: "01.cbz", Size: 500, PickCode: "bk-r18", SHA1: "sha-r18", NumberSort: 1, PageCount: 10,
+	}
+	if _, err := mgr.commitRemoteCatalog(ctx, lib, remoteCatalogBatch{
+		FullSnapshot: true,
+		Series: []desiredRemoteSeries{{
+			CID: PrefixRMASeries + "s-r18", Name: "Remote R18 Series", RelativePath: "RemoteNSFW/S",
+			Books: []desiredRemoteBook{book},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var seriesID, bookID string
+	if err := store.DB().QueryRowContext(ctx, `SELECT id, series_id FROM books WHERE library_id=?`, lib.ID).Scan(&bookID, &seriesID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO book_metadata(book_id,bgm_subject_id,bgm_is_nsfw,match_origin,updated_at)
+VALUES(?,77181,1,'auto',?)`, bookID, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upstream pushes IsNSFW=false on both initial metadata insert and subsequent update.
+	for _, title := range []string{"Upstream Safe v1", "Upstream Safe v2"} {
+		if _, err := mgr.commitRemoteCatalog(ctx, lib, remoteCatalogBatch{
+			FullSnapshot: true,
+			Series: []desiredRemoteSeries{{
+				CID: PrefixRMASeries + "s-r18", Name: "Remote R18 Series", RelativePath: "RemoteNSFW/S",
+				Metadata: desiredRemoteMetadata{HasMetadata: true, Title: title, IsNSFW: false},
+				Books:    []desiredRemoteBook{book},
+			}},
+		}); err != nil {
+			t.Fatalf("commit %q: %v", title, err)
+		}
+		var isNSFW int
+		if err := store.DB().QueryRowContext(ctx, `SELECT is_nsfw FROM series_metadata WHERE series_id=?`, seriesID).Scan(&isNSFW); err != nil || isNSFW != 1 {
+			t.Fatalf("after %q: series_metadata.is_nsfw = %d (err=%v), want 1 (child book has bgm_is_nsfw=1)", title, isNSFW, err)
+		}
 	}
 }

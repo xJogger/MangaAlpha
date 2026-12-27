@@ -1041,7 +1041,7 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 			}
 			scrapeIDs := commitRes.AffectedSeriesIDs
 			var refreshedUnionID string
-			if parentUnionID := c.enabledUnionParentID(execCtx, lib.ID); parentUnionID != "" {
+			if parentUnionID, isSub, parentEnabled := c.unionParentState(execCtx, lib.ID); isSub && parentUnionID != "" {
 				unionRes, uErr := c.store.RefreshUnionSeriesKeys(execCtx, parentUnionID, commitRes.AffectedUnionKeys)
 				if uErr != nil {
 					if errors.Is(uErr, context.Canceled) || execCtx.Err() != nil {
@@ -1061,8 +1061,12 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 					})
 					return
 				}
-				refreshedUnionID = parentUnionID
-				scrapeIDs = unionRes.AffectedSeriesIDs
+				if parentEnabled {
+					refreshedUnionID = parentUnionID
+					scrapeIDs = unionRes.AffectedSeriesIDs
+				} else {
+					scrapeIDs = nil
+				}
 			}
 
 			if entry.triggerScrape && len(scrapeIDs) > 0 {
@@ -1489,20 +1493,20 @@ func firstOrDefault(list []string, fallback string) string {
 	return fallback
 }
 
-func (c *Coordinator) enabledUnionParentID(ctx context.Context, libraryID string) string {
+func (c *Coordinator) unionParentState(ctx context.Context, libraryID string) (parentID string, isSub bool, parentEnabled bool) {
 	parentUnionID, isSub, err := c.store.UnionParentLibraryID(ctx, libraryID)
 	if err != nil {
 		c.logger.Warn("lookup union parent after scoped refresh", "library", libraryID, "error", diagnostics.SanitizeText(err.Error()))
-		return ""
+		return "", false, false
 	}
 	if !isSub || parentUnionID == "" {
-		return ""
+		return "", false, false
 	}
 	parentLib, err := c.store.LibraryBasic(ctx, parentUnionID)
-	if err != nil || !parentLib.Enabled {
-		return ""
+	if err != nil {
+		return parentUnionID, true, false
 	}
-	return parentUnionID
+	return parentUnionID, true, parentLib.Enabled
 }
 
 func newIngestID() string {

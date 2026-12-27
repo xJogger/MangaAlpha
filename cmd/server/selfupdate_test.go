@@ -219,4 +219,118 @@ func TestApplyWindowsSelfUpdateRelaunchesPreviousOnPreSwapOrRollbackRecovery(t *
 			t.Fatalf("double fault must not attempt second launch, got %d start calls", startCalls)
 		}
 	})
+
+	containsWaitPID := func(args []string) bool {
+		for _, a := range args {
+			if a == "--wait-pid" {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("headless mode preserves --wait-pid on pre-swap and rollback relaunch", func(t *testing.T) {
+		var preSwapArgs []string
+		_ = applyWindowsSelfUpdateWithOps(
+			updater.SelfUpdatePlan{TargetBinPath: `C:\app\mangaalpha.exe`},
+			`C:\app\mangaalpha.exe`,
+			[]string{`C:\app\mangaalpha.exe`, "--no-tray"},
+			`C:\app\data`,
+			42,
+			func(updater.SelfUpdatePlan) (func() error, string, error) {
+				return nil, "", updater.UpdateError("保留旧程序失败", errors.New("busy"))
+			},
+			func(_ string, args []string) error {
+				preSwapArgs = append([]string(nil), args...)
+				return nil
+			},
+			nil,
+		)
+		if !containsWaitPID(preSwapArgs) {
+			t.Fatalf("headless pre-swap relaunch args = %v, want --wait-pid", preSwapArgs)
+		}
+
+		var startArgs [][]string
+		_ = applyWindowsSelfUpdateWithOps(
+			updater.SelfUpdatePlan{TargetBinPath: `C:\app\mangaalpha.exe`},
+			`C:\app\mangaalpha.exe`,
+			[]string{`C:\app\mangaalpha.exe`, "--no-tray"},
+			`C:\app\data`,
+			42,
+			func(updater.SelfUpdatePlan) (func() error, string, error) {
+				return func() error { return nil }, `C:\app\mangaalpha.exe`, nil
+			},
+			func(_ string, args []string) error {
+				startArgs = append(startArgs, append([]string(nil), args...))
+				if len(startArgs) == 1 {
+					return errors.New("corrupt")
+				}
+				return nil
+			},
+			nil,
+		)
+		if len(startArgs) != 2 || !containsWaitPID(startArgs[0]) || !containsWaitPID(startArgs[1]) {
+			t.Fatalf("headless rollback args = %v, want --wait-pid on both attempts", startArgs)
+		}
+	})
+
+	t.Run("tray mode omits --wait-pid on pre-swap and rollback relaunch to avoid 30s dialog hang", func(t *testing.T) {
+		var dialogCalls int
+		dialog := func(_, _ string) { dialogCalls++ }
+
+		var preSwapArgs []string
+		_ = applyWindowsSelfUpdateWithOps(
+			updater.SelfUpdatePlan{TargetBinPath: `C:\app\mangaalpha.exe`},
+			`C:\app\mangaalpha.exe`,
+			[]string{`C:\app\mangaalpha.exe`},
+			`C:\app\data`,
+			42,
+			func(updater.SelfUpdatePlan) (func() error, string, error) {
+				return nil, "", updater.UpdateError("保留旧程序失败", errors.New("busy"))
+			},
+			func(_ string, args []string) error {
+				preSwapArgs = append([]string(nil), args...)
+				return nil
+			},
+			dialog,
+		)
+		if containsWaitPID(preSwapArgs) {
+			t.Fatalf("tray pre-swap relaunch args = %v, must omit --wait-pid", preSwapArgs)
+		}
+		if dialogCalls != 1 {
+			t.Fatalf("expected 1 tray dialog on pre-swap failure, got %d", dialogCalls)
+		}
+
+		var startArgs [][]string
+		_ = applyWindowsSelfUpdateWithOps(
+			updater.SelfUpdatePlan{TargetBinPath: `C:\app\mangaalpha.exe`},
+			`C:\app\mangaalpha.exe`,
+			[]string{`C:\app\mangaalpha.exe`},
+			`C:\app\data`,
+			42,
+			func(updater.SelfUpdatePlan) (func() error, string, error) {
+				return func() error { return nil }, `C:\app\mangaalpha.exe`, nil
+			},
+			func(_ string, args []string) error {
+				startArgs = append(startArgs, append([]string(nil), args...))
+				if len(startArgs) == 1 {
+					return errors.New("corrupt")
+				}
+				return nil
+			},
+			dialog,
+		)
+		if len(startArgs) != 2 {
+			t.Fatalf("expected 2 start attempts in tray rollback, got %v", startArgs)
+		}
+		if !containsWaitPID(startArgs[0]) {
+			t.Fatalf("tray initial new-binary launch args = %v, want --wait-pid", startArgs[0])
+		}
+		if containsWaitPID(startArgs[1]) {
+			t.Fatalf("tray rollback relaunch args = %v, must omit --wait-pid", startArgs[1])
+		}
+		if dialogCalls != 2 {
+			t.Fatalf("expected 2 tray dialogs total, got %d", dialogCalls)
+		}
+	})
 }

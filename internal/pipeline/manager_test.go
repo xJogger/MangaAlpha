@@ -786,13 +786,7 @@ func TestPipelineEnabledPhysicalMemberWithHiddenUnionParent(t *testing.T) {
 	defer store.Close()
 
 	root := filepath.Join(dir, "local-member")
-	seriesDir := filepath.Join(root, "SoloSeries")
-	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(seriesDir, "Vol01.cbz"), []byte("cbz"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	makeTinyCBZ(t, filepath.Join(root, "SoloSeries", "Vol01.cbz"))
 	member := database.Library{
 		ID: "phys-1", Name: "Physical", ProviderType: database.ProviderLocal,
 		RootCID: "local:" + root, RootPath: root, Enabled: true,
@@ -800,18 +794,57 @@ func TestPipelineEnabledPhysicalMemberWithHiddenUnionParent(t *testing.T) {
 	if err := store.UpsertLibrary(ctx, member); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.UpsertLibrarySchedule(ctx, database.LibrarySchedule{
+		LibraryID:      member.ID,
+		Enabled:        true,
+		Frequency:      "daily",
+		TimeOfDay:      "03:00",
+		AutoBangumi:    true,
+		AutoCoverLimit: -1,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	unionLib, _, err := store.CreateUnionLibrary(ctx, "Disabled Union", false, []string{member.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.DB().ExecContext(ctx, `UPDATE libraries SET enabled=0 WHERE id=?`, unionLib.ID); err != nil {
+	disabled := false
+	if _, _, err := store.UpdateUnionLibrary(ctx, unionLib.ID, nil, &disabled, nil); err != nil {
 		t.Fatal(err)
 	}
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	scanMgr := scanner.New(store, nil, logger)
 	defer scanMgr.Close()
-	pipeMgr := NewDeferred(store, scanMgr, nil, nil, logger)
+	cacheMgr, err := cache.New(store, filepath.Join(dir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cacheMgr.Close()
+	archSvc := archive.NewService(store, nil, cacheMgr, logger)
+	defer archSvc.Close()
+	thumbSvc, err := thumbnail.New(store, filepath.Join(dir, "thumbs"), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coverMgr := thumbnail.NewBatchManager(store, archSvc, thumbSvc, logger)
+	defer coverMgr.Close()
+	bgmSvc, err := bangumi.NewService(store, filepath.Join(dir, "bangumi"), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bgmSvc.Close()
+	metaMgr, err := extmeta.NewManager(store, bgmSvc, nil, dir, logger, extmeta.ManagerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer metaMgr.Close()
+
+	// Mount real extmeta.Manager + thumbnail.BatchManager so falling through to Stage 3/4
+	// on a union member library would hit topLevelLibraryFilter and fail/partial.
+	pipeMgr := NewDeferred(store, scanMgr, bgmSvc, coverMgr, logger)
+	pipeMgr.SetMetadataManager(metaMgr)
+	pipeMgr.pollInterval = 20 * time.Millisecond
 	defer pipeMgr.Close()
 
 	run, err := pipeMgr.Start(ctx, member.ID, "manual")
@@ -819,20 +852,31 @@ func TestPipelineEnabledPhysicalMemberWithHiddenUnionParent(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
+	var finalRun database.PipelineRun
 	for time.Now().Before(deadline) {
 		got, err := pipeMgr.Run(ctx, run.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Status == "success" {
-			return
-		}
-		if got.Status == "failed" || got.Status == "canceled" {
-			t.Fatalf("pipeline on enabled member with hidden parent union ended with %+v", got)
+		if got.Status != "queued" && got.Status != "running" {
+			finalRun = got
+			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatal("timed out waiting for pipeline run")
+	if finalRun.Status != "success" || finalRun.Stage != "done" || finalRun.BangumiRunID != "" || finalRun.CoverRunID != "" {
+		t.Fatalf("pipeline on member with hidden parent union = %+v, want status=success stage=done with 0 member scrape/cover runs", finalRun)
+	}
+
+	// Re-enabling the parent union (false -> true) MUST refresh the union so the book scanned while disabled is immediately visible.
+	reenable := true
+	if _, _, err := store.UpdateUnionLibrary(ctx, unionLib.ID, nil, &reenable, nil); err != nil {
+		t.Fatalf("re-enable union library: %v", err)
+	}
+	uSeries, totalSeries, err := store.SeriesPage(ctx, database.SeriesQuery{LibraryIDs: []string{unionLib.ID}, Size: 10})
+	if err != nil || totalSeries != 1 || len(uSeries) != 1 || uSeries[0].BooksCount != 1 {
+		t.Fatalf("union series after false->true re-enable = (%+v, total=%d, err=%v), want 1 series with 1 book", uSeries, totalSeries, err)
+	}
 }
 
 func TestPipelineEnqueueHonorsContextAndCloseCancelsQueuedRuns(t *testing.T) {

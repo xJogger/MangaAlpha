@@ -64,7 +64,7 @@ func (s *Store) ApplyMetadataChain(ctx context.Context, series Series, match Cha
 			return SeriesMetadata{}, nil, err
 		}
 	}
-	if err := applyChainBooks(ctx, tx, current, match, &refs); err != nil {
+	if err := applyChainBooks(ctx, tx, &current, match, &refs); err != nil {
 		return SeriesMetadata{}, nil, err
 	}
 	if err := recomputeSeriesBooksMetadataTx(ctx, tx, series.ID); err != nil {
@@ -91,7 +91,7 @@ func collectReplacedCover(ctx context.Context, tx *sql.Tx, entity, id, sourceID,
 	return err
 }
 
-func applyChainBooks(ctx context.Context, tx *sql.Tx, series SeriesMetadata, match ChainSeriesMatch, refs *[]string) error {
+func applyChainBooks(ctx context.Context, tx *sql.Tx, series *SeriesMetadata, match ChainSeriesMatch, refs *[]string) error {
 	seriesID := series.SeriesID
 	if len(match.Books) == 0 && !match.Replace {
 		return nil
@@ -174,7 +174,7 @@ func applyChainBooks(ctx context.Context, tx *sql.Tx, series SeriesMetadata, mat
 			return errors.New("book number sort must be finite")
 		}
 		if !ok || !reflect.DeepEqual(original, current) {
-			if err := execBookMetadataUpsert(ctx, stmt, current, now); err != nil {
+			if err := upsertChainBookMetadataTx(ctx, tx, stmt, series, current, now); err != nil {
 				return err
 			}
 		}
@@ -210,6 +210,20 @@ func applyChainBooks(ctx context.Context, tx *sql.Tx, series SeriesMetadata, mat
 	if len(covers) > 0 {
 		return upsertBookCoverCandidatesTx(ctx, tx, covers)
 	}
+	return nil
+}
+
+func upsertChainBookMetadataTx(ctx context.Context, tx *sql.Tx, stmt *sql.Stmt, series *SeriesMetadata, current BookMetadata, now string) error {
+	if err := execBookMetadataUpsert(ctx, stmt, current, now); err != nil {
+		return err
+	}
+	if !current.BgmIsNSFW || series.IsNSFW {
+		return nil
+	}
+	if err := enforceParentSeriesNSFWForBookTx(ctx, tx, series.SeriesID, now); err != nil {
+		return err
+	}
+	series.IsNSFW = true
 	return nil
 }
 

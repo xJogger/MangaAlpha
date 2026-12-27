@@ -33,7 +33,8 @@ func TestOptionalPageCacheWritesDoNotStallUnderRealBusyTimeout(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	locker, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(0)"))
+	_ = store.DrainSearchFTSDirty(ctx)
+	locker, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(5000)"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +81,8 @@ func TestPutDifferentSizeOverwritePreservesOldFileAndStatsOnBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	locker, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(0)"))
+	_ = store.DrainSearchFTSDirty(ctx)
+	locker, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(5000)"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,6 +144,9 @@ func TestCacheSQLPlansAvoidFullScanAndTempBTree(t *testing.T) {
 				t.Fatal(err)
 			}
 			lines = append(lines, detail)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
 		}
 		return strings.Join(lines, "\n")
 	}
@@ -334,7 +339,8 @@ func TestRangeWriteConnectionRestoresPoolBusyTimeout(t *testing.T) {
 		t.Fatalf("unexpected initial busy_timeout = %d (err=%v)", origBusy, err)
 	}
 
-	locker, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(0)"))
+	_ = store.DrainSearchFTSDirty(ctx)
+	locker, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(5000)"))
 	if err != nil {
 		t.Fatal(err)
 	}

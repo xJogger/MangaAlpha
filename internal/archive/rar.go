@@ -619,7 +619,7 @@ func mapRARErrorWithPassword(err error, hasPassword bool) error {
 	if err == nil {
 		return nil
 	}
-	if isTransportOrContextError(err) || isCryptDecryptionError(err) || errors.Is(err, cryptwrap.ErrEncryptedFileTooShort) {
+	if isTransportOrContextError(err) || errors.Is(err, cryptwrap.ErrEncryptedFileTooShort) {
 		return err
 	}
 	if strings.Contains(strings.ToLower(err.Error()), "authenticate decrypted block") {
@@ -690,7 +690,7 @@ func (t *rarReadTracker) recordReadErr(err error) {
 	if t == nil || err == nil || errors.Is(err, io.EOF) {
 		return
 	}
-	if isTransportOrContextError(err) || isCryptDecryptionError(err) {
+	if isTransportOrContextError(err) {
 		t.mu.Lock()
 		if t.ioErr == nil {
 			t.ioErr = err

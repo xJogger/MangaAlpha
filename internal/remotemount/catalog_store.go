@@ -225,6 +225,7 @@ func (m *Manager) commitRemoteCatalog(
 			var (
 				deleteBookIDs   []string
 				deleteSeriesIDs []string
+				reassignedMoves []database.ReassignedBookMove
 			)
 
 			for _, ds := range batch.Series {
@@ -419,6 +420,12 @@ INSERT INTO books(
 							}
 							if exBook.SeriesID != seriesID {
 								touchedSeriesIDs[exBook.SeriesID] = struct{}{}
+								reassignedMoves = append(reassignedMoves, database.ReassignedBookMove{
+									BookID:       bookID,
+									OldSeriesID:  exBook.SeriesID,
+									NewSeriesID:  seriesID,
+									NewParentCID: parentCID,
+								})
 							}
 							if _, err := tx.ExecContext(ctx, `
 UPDATE books SET
@@ -542,6 +549,12 @@ WHERE id=?`,
 					}
 				}
 			}
+			// Migrate book-scoped child rows (progress, tombstones, stats, password bindings,
+			// maintenance runs) to the new series BEFORE deleting removed old series so
+			// ON DELETE CASCADE on series(id) never wipes surviving moved books.
+			if err := database.MoveReassignedBooksStateTx(ctx, tx, reassignedMoves); err != nil {
+				return err
+			}
 			if len(deleteBookIDs) > 0 || len(deleteSeriesIDs) > 0 {
 				if err := enterBulk(); err != nil {
 					return err
@@ -566,25 +579,8 @@ WHERE id=?`,
 				}
 			}
 
-			if bulkEnabled {
-				switch {
-				case catalogChanged && zipSummaryChanged:
-					if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1,progress=progress+1 WHERE id=1`); err != nil {
-						return err
-					}
-				case catalogChanged:
-					if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1 WHERE id=1`); err != nil {
-						return err
-					}
-				case zipSummaryChanged:
-					if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0,progress=progress+1 WHERE id=1`); err != nil {
-						return err
-					}
-				default:
-					if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0 WHERE id=1`); err != nil {
-						return err
-					}
-				}
+			if err := finishRemoteCatalogBulkTx(ctx, tx, bulkEnabled, catalogChanged, zipSummaryChanged || len(reassignedMoves) > 0); err != nil {
+				return err
 			}
 
 			var seriesCount, bookCount int
@@ -979,9 +975,9 @@ func upsertRemoteSeriesMetadataTx(
 			nextBgmID = sql.NullInt64{}
 		}
 	}
-	nextIsNSFW := cur.IsNSFW
-	if !cur.NSFWLock {
-		nextIsNSFW = in.IsNSFW
+	nextIsNSFW, err := resolveRemoteSeriesNSFW(ctx, tx, seriesID, cur, in.IsNSFW)
+	if err != nil {
+		return false, err
 	}
 
 	cleanGenres := cleanUniqueStrings(in.Genres)
@@ -1319,4 +1315,35 @@ func nonEmptyString(a, b string) string {
 		return a
 	}
 	return b
+}
+
+func resolveRemoteSeriesNSFW(ctx context.Context, tx *sql.Tx, seriesID string, cur existingSeriesMetaRow, inNSFW bool) (bool, error) {
+	nextIsNSFW := cur.IsNSFW
+	if !cur.NSFWLock {
+		nextIsNSFW = inNSFW
+	}
+	if nextIsNSFW {
+		return true, nil
+	}
+	return database.SeriesHasNSFWBookTx(ctx, tx, seriesID)
+}
+
+func finishRemoteCatalogBulkTx(ctx context.Context, tx *sql.Tx, bulkEnabled, catalogChanged, progressChanged bool) error {
+	if !bulkEnabled {
+		return nil
+	}
+	switch {
+	case catalogChanged && progressChanged:
+		_, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1,progress=progress+1 WHERE id=1`)
+		return err
+	case catalogChanged:
+		_, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1 WHERE id=1`)
+		return err
+	case progressChanged:
+		_, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0,progress=progress+1 WHERE id=1`)
+		return err
+	default:
+		_, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0 WHERE id=1`)
+		return err
+	}
 }

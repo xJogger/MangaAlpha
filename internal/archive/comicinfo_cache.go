@@ -207,7 +207,7 @@ func (s *Service) startComicInfoCache() {
 				}
 				_, _, bgErr := s.extractPhysicalComicInfo(ctx, job, false)
 				key := comicInfoKey{job.book.ID, BookVersion(job.book)}
-				if bgErr != nil && !isTransportOrContextError(bgErr) && !isCryptDecryptionError(bgErr) && !errors.Is(bgErr, sql.ErrNoRows) {
+				if bgErr != nil && !isTransportOrContextError(bgErr) && !errors.Is(bgErr, sql.ErrNoRows) {
 					c.recordFailureCooldown(key)
 				}
 				cancel()

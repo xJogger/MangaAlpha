@@ -301,6 +301,7 @@ type Client struct {
 
 	mu           sync.RWMutex
 	sdk          *sdk.Client
+	sdkHTTP      *http.Client
 	accessToken  string
 	refreshToken string
 	tokenGen     uint64
@@ -359,6 +360,15 @@ func (c *Client) newImmutableSDK(accessToken string) *sdk.Client {
 }
 
 func (c *Client) Reload(ctx context.Context) {
+	c.credentialMu.Lock()
+	defer c.credentialMu.Unlock()
+	c.reloadLocked(ctx)
+}
+
+// reloadLocked reloads rate-limit settings and credentials while holding credentialMu.
+// It only increments tokenGen when stored credentials actually changed so concurrent
+// rate-limit reloads never cause an in-flight 401 token refresh to discard its new one-time refresh_token.
+func (c *Client) reloadLocked(ctx context.Context) {
 	account, err := c.store.Account(ctx)
 	if err != nil {
 		c.logger.Error("load 115 account", "error", err)
@@ -366,15 +376,22 @@ func (c *Client) Reload(ctx context.Context) {
 	}
 	requestRate := clampRatePerSecond(c.store.Float64Setting(ctx, "api_rate_per_second", defaultRatePerSecond))
 	burst := ClampRateBurst(int(c.store.Int64Setting(ctx, "api_rate_burst", DefaultRateBurst)))
-	client := c.newImmutableSDK(account.AccessToken)
+	limiter := netlimit.NewDualChannelLimiter(requestRate, burst)
 	// Default burst=1 on the shared DualChannelLimiter (configurable via api_rate_burst, clamped to [1, 20])
 	// to prevent unbounded bursts triggering upstream 115 risk-control throttling while letting foreground reads preempt scans.
 	c.mu.Lock()
-	c.sdk = client
-	c.accessToken = account.AccessToken
-	c.refreshToken = account.RefreshToken
-	c.tokenGen++
-	c.limiter = netlimit.NewDualChannelLimiter(requestRate, burst)
+	credsChanged := c.sdk == nil || c.accessToken != account.AccessToken || c.refreshToken != account.RefreshToken
+	if credsChanged {
+		c.sdk = c.newImmutableSDK(account.AccessToken)
+		c.sdkHTTP = c.http
+		c.accessToken = account.AccessToken
+		c.refreshToken = account.RefreshToken
+		c.tokenGen++
+	} else if c.sdkHTTP != c.http {
+		c.sdk = c.newImmutableSDK(account.AccessToken)
+		c.sdkHTTP = c.http
+	}
+	c.limiter = limiter
 	c.mu.Unlock()
 }
 
@@ -418,7 +435,7 @@ func (c *Client) SaveAndTest(ctx context.Context, accessToken, refreshToken stri
 	if err := c.store.SaveAccount(ctx, currentAccess, currentRefresh); err != nil {
 		return ConnectionInfo{}, err
 	}
-	c.Reload(ctx)
+	c.reloadLocked(ctx)
 	return ConnectionInfo{
 		UserID: info.UserID, UserName: info.UserName, VIP: info.VipInfo.LevelName,
 	}, nil
@@ -487,7 +504,7 @@ func (c *Client) refreshTokenSingleflight(ctx context.Context, failedAccessToken
 		if err != nil {
 			return sdkSnapshot{}, err
 		}
-		return c.commitRefreshedToken(refreshCtx, curGen, resp.AccessToken, resp.RefreshToken)
+		return c.commitRefreshedToken(refreshCtx, curGen, curRefresh, resp.AccessToken, resp.RefreshToken)
 	})
 	if err != nil {
 		return sdkSnapshot{}, err
@@ -495,12 +512,12 @@ func (c *Client) refreshTokenSingleflight(ctx context.Context, failedAccessToken
 	return v.(sdkSnapshot), nil
 }
 
-func (c *Client) commitRefreshedToken(ctx context.Context, baseGen uint64, newAccess, newRefresh string) (sdkSnapshot, error) {
+func (c *Client) commitRefreshedToken(ctx context.Context, baseGen uint64, usedRefresh, newAccess, newRefresh string) (sdkSnapshot, error) {
 	c.credentialMu.Lock()
 	defer c.credentialMu.Unlock()
 
 	c.mu.RLock()
-	if c.tokenGen != baseGen {
+	if c.tokenGen != baseGen && c.refreshToken != usedRefresh {
 		snap := sdkSnapshot{client: c.sdk, accessToken: c.accessToken, tokenGen: c.tokenGen}
 		c.mu.RUnlock()
 		return snap, nil
@@ -515,6 +532,7 @@ func (c *Client) commitRefreshedToken(ctx context.Context, baseGen uint64, newAc
 	newSDK := c.newImmutableSDK(newAccess)
 	c.mu.Lock()
 	c.sdk = newSDK
+	c.sdkHTTP = c.http
 	c.accessToken = newAccess
 	c.refreshToken = newRefresh
 	c.tokenGen++

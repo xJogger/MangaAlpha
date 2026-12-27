@@ -5,6 +5,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"slices"
 	"strings"
 )
@@ -1174,15 +1175,32 @@ WHERE (
 				}
 				dst = defaultSeriesMetadata(ps)
 			}
-			if mergeUnionSeriesMetadataWriteback(&dst, um) {
-				if err := upsertSeriesMetadataAndTaxonomyTx(ctx, tx, dst, now); err != nil {
-					return err
-				}
+			updated, err := writebackUnionSeriesMetadataRowTx(ctx, tx, &dst, um, now)
+			if err != nil {
+				return err
+			}
+			if updated {
 				physMeta[dstID] = dst
 			}
 		}
 	}
 	return nil
+}
+
+func writebackUnionSeriesMetadataRowTx(ctx context.Context, tx *sql.Tx, dst *SeriesMetadata, um SeriesMetadata, now string) (bool, error) {
+	if !mergeUnionSeriesMetadataWriteback(dst, um) {
+		return false, nil
+	}
+	err := upsertSeriesMetadataAndTaxonomyTx(ctx, tx, dst, now)
+	if errors.Is(err, ErrBookBangumiNSFWConflict) {
+		dst.IsNSFW = true
+		dst.NSFWLock = false
+		err = upsertSeriesMetadataAndTaxonomyTx(ctx, tx, dst, now)
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // selectUnionWritebackTargets applies the three-branch owner library permission filter

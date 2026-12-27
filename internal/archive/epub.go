@@ -921,7 +921,7 @@ func (e *epubService) readIndexedPage(
 				if isTransportOrContextError(err) {
 					return nil, err
 				}
-				return nil, fmt.Errorf("%w: data offset for %s: %v", ErrInvalidEPUB, entry.Name, err)
+				return nil, fmt.Errorf("%w: data offset for %s: %w", ErrInvalidEPUB, entry.Name, err)
 			}
 		}
 		if offset < 0 || offset > size || entry.CompressedSize > uint64(size-offset) {
@@ -999,7 +999,7 @@ func loadEPUBDirectory(key comicInfoKey, source io.ReaderAt, size int64) (epubDi
 		if tErr := tracker.transportErr(); tErr != nil {
 			return epubDirectory{}, tErr
 		}
-		return epubDirectory{}, fmt.Errorf("%w: read tail: %v", ErrInvalidEPUB, err)
+		return epubDirectory{}, fmt.Errorf("%w: read tail: %w", ErrInvalidEPUB, err)
 	}
 
 	bufReader := &tailBufferedReaderAt{base: tracker, bufStart: tailStart, buf: tailBuf}
@@ -1067,7 +1067,7 @@ func loadEPUBDirectory(key comicInfoKey, source io.ReaderAt, size int64) (epubDi
 			if tErr := tracker.transportErr(); tErr != nil {
 				return epubDirectory{}, tErr
 			}
-			return epubDirectory{}, fmt.Errorf("%w: read central directory: %v", ErrInvalidEPUB, err)
+			return epubDirectory{}, fmt.Errorf("%w: read central directory: %w", ErrInvalidEPUB, err)
 		}
 		copy(combined[missing:], bufReader.buf)
 		bufReader.bufStart = actualCDStart
@@ -1084,7 +1084,7 @@ func loadEPUBDirectory(key comicInfoKey, source io.ReaderAt, size int64) (epubDi
 		if tErr := tracker.transportErr(); tErr != nil {
 			return epubDirectory{}, tErr
 		}
-		return epubDirectory{}, fmt.Errorf("%w: %v", ErrInvalidEPUB, err)
+		return epubDirectory{}, fmt.Errorf("%w: %w", ErrInvalidEPUB, err)
 	}
 
 	cdRel := actualCDStart - bufReader.bufStart
@@ -1326,7 +1326,7 @@ func readEntriesCoalescedOptional(
 			if err != nil {
 				dErr := err
 				if !isTransportOrContextError(err) {
-					dErr = fmt.Errorf("%w: data offset: %v", ErrInvalidEPUB, err)
+					dErr = fmt.Errorf("%w: data offset: %w", ErrInvalidEPUB, err)
 				}
 				if r.optional {
 					optErrs[r.idx] = dErr

@@ -68,7 +68,8 @@ func isTransportOrContextError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) ||
+	if isCryptDecryptionError(err) ||
+		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, ErrRangeNotSupported) ||
 		errors.Is(err, gdrive.ErrRangeNotSupported) ||
@@ -118,7 +119,7 @@ type trackingReaderAt struct {
 
 func (t *trackingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	n, err := t.base.ReadAt(p, off)
-	if err != nil && !errors.Is(err, io.EOF) && (isTransportOrContextError(err) || isCryptDecryptionError(err)) {
+	if err != nil && !errors.Is(err, io.EOF) && isTransportOrContextError(err) {
 		t.mu.Lock()
 		if t.lastErr == nil {
 			t.lastErr = err

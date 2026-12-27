@@ -596,22 +596,7 @@ func (m *Manager) execute(item pipelineJob) {
 		}
 		summaryParts = append(summaryParts, fmt.Sprintf("扫库完成（%d 部/%d 册）", sRun.SeriesSeen, sRun.BooksSeen))
 
-		// If this physical library belongs to an enabled parent union library, refresh parent union
-		// and finish (avoiding duplicate scrape/cover on the sub-library). When the parent union is
-		// disabled, keep running scan/scrape/cover on the enabled physical library directly.
-		if parentID := m.enabledUnionParentID(ctx, lib.ID); parentID != "" {
-			m.updateProgress(item.runID, "union_refresh", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
-			uRun, uErr := m.runAndWaitUnionRefresh(ctx, parentID)
-			if uErr != nil {
-				status := "failed"
-				if errors.Is(uErr, context.Canceled) || ctx.Err() != nil {
-					status = "canceled"
-				}
-				m.finish(item.runID, status, "union_refresh", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), uErr.Error())
-				return
-			}
-			summaryParts = append(summaryParts, fmt.Sprintf("已刷新所属联合库（%d 部/%d 册）", uRun.SeriesSeen, uRun.BooksSeen))
-			m.finish(item.runID, "success", "done", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), "")
+		if m.finishUnionMemberPostScan(ctx, item.runID, lib.ID, scanRunIDs, bgmRunID, coverRunID, summaryParts) {
 			return
 		}
 	}
@@ -1025,16 +1010,50 @@ func (m *Manager) releaseQueued(libraryID string) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) enabledUnionParentID(ctx context.Context, libraryID string) string {
+// finishUnionMemberPostScan handles Stage-1 completion for physical libraries that
+// belong to a parent union library (excluded from top-level scrape/cover filters).
+// Returns true when the pipeline run was concluded here.
+func (m *Manager) finishUnionMemberPostScan(
+	ctx context.Context,
+	runID, libraryID string,
+	scanRunIDs []string,
+	bgmRunID, coverRunID string,
+	summaryParts []string,
+) bool {
+	parentID, isSub, parentEnabled := m.unionParentState(ctx, libraryID)
+	if !isSub || parentID == "" {
+		return false
+	}
+	if !parentEnabled {
+		summaryParts = append(summaryParts, "所属联合库已停用，已跳过联合刷新")
+		m.finish(runID, "success", "done", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), "")
+		return true
+	}
+	m.updateProgress(runID, "union_refresh", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
+	uRun, uErr := m.runAndWaitUnionRefresh(ctx, parentID)
+	if uErr != nil {
+		status := "failed"
+		if errors.Is(uErr, context.Canceled) || ctx.Err() != nil {
+			status = "canceled"
+		}
+		m.finish(runID, status, "union_refresh", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), uErr.Error())
+		return true
+	}
+	summaryParts = append(summaryParts, fmt.Sprintf("已刷新所属联合库（%d 部/%d 册）", uRun.SeriesSeen, uRun.BooksSeen))
+	m.finish(runID, "success", "done", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), "")
+	return true
+}
+
+func (m *Manager) unionParentState(ctx context.Context, libraryID string) (parentID string, isSub bool, parentEnabled bool) {
 	parentID, isSub, err := m.store.UnionParentLibraryID(ctx, libraryID)
 	if err != nil || !isSub || parentID == "" {
-		return ""
+		return "", false, false
 	}
 	parentLib, err := m.store.LibraryBasic(ctx, parentID)
-	if err != nil || !parentLib.Enabled {
-		return ""
+	if err != nil {
+		return parentID, true, false
 	}
-	return parentID
+	return parentID, true, parentLib.Enabled
 }
 
 func randomPipelineID() string {

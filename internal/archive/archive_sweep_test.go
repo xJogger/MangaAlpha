@@ -313,6 +313,80 @@ func TestPasswordExhaustionConsistencyAndCryptMACIsolation(t *testing.T) {
 	}
 }
 
+// [A-P2-1] cryptDecryptionError is unified into isTransportOrContextError so PDF, ZIP, and EPUB
+// parsers preserve decryption/MAC failures without wrapping them as ErrInvalidPDF/ZIP/EPUB.
+func TestCryptDecryptionErrorNeverMisclassifiedAcrossPDFZIPEPUB(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	cryptErr := cryptDecryptionError{err: errors.New("failed to authenticate decrypted block")}
+	if !isTransportOrContextError(cryptErr) {
+		t.Fatal("expected isTransportOrContextError(cryptDecryptionError) == true")
+	}
+
+	failSource := readerAtFunc(func([]byte, int64) (int, error) {
+		return 0, cryptErr
+	})
+
+	// 1. PDF openPDF (xref read) MUST preserve cryptDecryptionError (never ErrInvalidPDF).
+	pdfR := &pdfReader{ctx: ctx, source: failSource, size: 4096, remaining: pdfParseBudget}
+	if _, err := openPDF(pdfR); !isCryptDecryptionError(err) || errors.Is(err, ErrInvalidPDF) {
+		t.Fatalf("openPDF on cryptDecryptionError = %v, want cryptDecryptionError (not ErrInvalidPDF)", err)
+	}
+
+	// 2. ZIP loadZIPDirectory AND dataOffset readPage path MUST preserve cryptDecryptionError (never ErrInvalidZIP).
+	if _, err := loadZIPDirectory(comicInfoKey{"b", "v"}, failSource, 4096); !isCryptDecryptionError(err) || errors.Is(err, ErrInvalidZIP) {
+		t.Fatalf("loadZIPDirectory on cryptDecryptionError = %v, want cryptDecryptionError (not ErrInvalidZIP)", err)
+	}
+	var validZIP bytes.Buffer
+	zw := zip.NewWriter(&validZIP)
+	pw, _ := zw.Create("01.jpg")
+	_, _ = pw.Write([]byte("\xff\xd8\xff\xe0" + strings.Repeat("A", 32) + "\xff\xd9"))
+	_ = zw.Close()
+	validZIPBytes := validZIP.Bytes()
+	bookZ := database.Book{ID: "bz", FileID: "bz.cbz", Name: "bz.cbz", Size: int64(len(validZIPBytes))}
+	keyZ := comicInfoKey{bookZ.ID, bookVersion(bookZ)}
+	dir, err := loadZIPDirectory(keyZ, bytes.NewReader(validZIPBytes), int64(len(validZIPBytes)))
+	if err != nil {
+		t.Fatalf("loadZIPDirectory(valid): %v", err)
+	}
+	dir.source.localOffsets = nil // force dataOffset to read local header via readerAt
+	zs := NewZIPService(nil, nil, nil, nil)
+	zs.rememberDirectory(dir)
+	entry := PageEntry{
+		Number: 1, Name: "01.jpg", ArchiveIndex: 1,
+		Method:           dir.reader.File[0].Method,
+		CompressedSize:   dir.reader.File[0].CompressedSize64,
+		UncompressedSize: dir.reader.File[0].UncompressedSize64,
+		CRC32:            dir.reader.File[0].CRC32,
+	}
+	if _, err := zs.readZIPEntry(ctx, bookZ, entry, 1<<20, "", noopCloseReaderAt{failSource}, int64(len(validZIPBytes))); !isCryptDecryptionError(err) || errors.Is(err, ErrInvalidZIP) {
+		t.Fatalf("ZIP dataOffset on cryptDecryptionError = %v, want cryptDecryptionError (not ErrInvalidZIP)", err)
+	}
+
+	// 3. EPUB loadEPUBDirectory AND dataOffset fallback in readEntriesCoalescedOptional MUST preserve cryptDecryptionError.
+	if _, err := loadEPUBDirectory(comicInfoKey{"be", "ve"}, failSource, 4096); !isCryptDecryptionError(err) || errors.Is(err, ErrInvalidEPUB) {
+		t.Fatalf("loadEPUBDirectory on cryptDecryptionError = %v, want cryptDecryptionError (not ErrInvalidEPUB)", err)
+	}
+	epubDir, err := loadEPUBDirectory(comicInfoKey{"be2", "ve2"}, bytes.NewReader(validZIPBytes), int64(len(validZIPBytes)))
+	if err != nil {
+		t.Fatalf("loadEPUBDirectory(valid): %v", err)
+	}
+	epubDir.localHeaderOffsets = nil // force !canCoalesce -> dir.source.dataOffset
+	epubDir.source.localOffsets = nil
+	if _, _, err := readEntriesCoalescedOptional(epubDir, failSource, int64(len(validZIPBytes)), []int{0}, nil, 1<<20, 4<<20); !isCryptDecryptionError(err) || errors.Is(err, ErrInvalidEPUB) {
+		t.Fatalf("EPUB dataOffset on cryptDecryptionError = %v, want cryptDecryptionError (not ErrInvalidEPUB)", err)
+	}
+
+	// 4. Non-transport dataOffset error in EPUB MUST wrap original error via %w (preserving errors.Is chain).
+	nonTransportErr := errors.New("synthetic local header error")
+	nonTransportSrc := readerAtFunc(func([]byte, int64) (int, error) {
+		return 0, nonTransportErr
+	})
+	if _, _, err := readEntriesCoalescedOptional(epubDir, nonTransportSrc, int64(len(validZIPBytes)), []int{0}, nil, 1<<20, 4<<20); !errors.Is(err, ErrInvalidEPUB) || !errors.Is(err, nonTransportErr) {
+		t.Fatalf("EPUB non-transport dataOffset err = %v, want both ErrInvalidEPUB and inner error via %%w", err)
+	}
+}
+
 // [S03-F08] Union shortcut sync propagates physical.BgmIsNSFW and series-level Publisher/Language/Summary/ReadingDirection backfill.
 func TestUnionShortcutComicInfoSyncPropagatesNSFWAndSeriesBackfill(t *testing.T) {
 	ctx := t.Context()

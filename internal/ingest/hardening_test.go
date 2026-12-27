@@ -368,7 +368,7 @@ func (s *captureOfflineScraper) snapshot() []string {
 	return append([]string(nil), s.ids...)
 }
 
-func TestCoordinatorHiddenUnionParentPreservesMemberScrape(t *testing.T) {
+func TestCoordinatorHiddenUnionParentRefreshesUnionAndSkipsInvalidMemberScrape(t *testing.T) {
 	t.Parallel()
 	store := openIngestTestStore(t)
 	ctx := t.Context()
@@ -393,7 +393,8 @@ func TestCoordinatorHiddenUnionParentPreservesMemberScrape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.DB().ExecContext(ctx, `UPDATE libraries SET enabled=0 WHERE id=?`, unionLib.ID); err != nil {
+	disabled := false
+	if _, _, err := store.UpdateUnionLibrary(ctx, unionLib.ID, nil, &disabled, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -418,19 +419,48 @@ func TestCoordinatorHiddenUnionParentPreservesMemberScrape(t *testing.T) {
 		t.Fatal(err)
 	}
 	logEntry := waitIngestTerminal(t, coord, receipt.IngestID)
-	if logEntry.Status != StatusSuccess || !logEntry.ScrapeTriggered {
-		t.Fatalf("ingest with hidden parent union = %+v, want success + scrapeTriggered=true", logEntry)
+	if logEntry.Status != StatusSuccess || logEntry.ScrapeTriggered {
+		t.Fatalf("ingest with hidden parent union = %+v, want success + scrapeTriggered=false", logEntry)
 	}
-	scraped := scraper.snapshot()
-	if len(scraped) == 0 {
-		t.Fatal("expected enabled physical member library to trigger offline scrape when parent union is disabled")
+	if scraped := scraper.snapshot(); len(scraped) != 0 {
+		t.Fatalf("hidden parent union must NOT dispatch member or hidden union micro-scrape, got %v", scraped)
 	}
-	// Verify hidden union library was NOT refreshed with the new book.
+	// Hidden union materialized tables MUST stay synchronized with member ingest.
 	var unionBooks int
 	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM books WHERE library_id=?`, unionLib.ID).Scan(&unionBooks); err != nil {
 		t.Fatal(err)
 	}
-	if unionBooks != 0 {
-		t.Fatalf("hidden union library should not be refreshed on member ingest, got %d books", unionBooks)
+	if unionBooks != 1 {
+		t.Fatalf("hidden union library must stay materialized on member ingest, got %d books, want 1", unionBooks)
+	}
+
+	// Re-enable union and ingest a second volume -> MUST dispatch union series ID to offline micro-scrape.
+	enabled := true
+	if _, _, err := store.UpdateUnionLibrary(ctx, unionLib.ID, nil, &enabled, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seriesDir, "Vol02.cbz"), []byte("cbz2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	receipt2, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID:     memberLib.ID,
+		Paths:         []string{"MemberManga"},
+		DelaySec:      &zero,
+		TriggerScrape: &triggerScrape,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logEntry2 := waitIngestTerminal(t, coord, receipt2.IngestID)
+	if logEntry2.Status != StatusSuccess || !logEntry2.ScrapeTriggered {
+		t.Fatalf("ingest with enabled parent union = %+v, want success + scrapeTriggered=true", logEntry2)
+	}
+	scraped := scraper.snapshot()
+	if len(scraped) != 1 {
+		t.Fatalf("expected 1 union series dispatched to micro-scrape, got %v", scraped)
+	}
+	var scrapedLibID string
+	if err := store.DB().QueryRowContext(ctx, `SELECT library_id FROM series WHERE id=?`, scraped[0]).Scan(&scrapedLibID); err != nil || scrapedLibID != unionLib.ID {
+		t.Fatalf("scraped series %q belongs to library %q (err=%v), want union %q", scraped[0], scrapedLibID, err, unionLib.ID)
 	}
 }

@@ -18,6 +18,12 @@ var (
 	ErrBookBangumiNSFWConflict  = errors.New("所属系列已锁定为非 NSFW，无法绑定 NSFW 单卷")
 )
 
+// SeriesHasNSFWBookTx reports whether any book under seriesID carries bgm_is_nsfw=1.
+// Uses idx_books_series_number(series_id, ...) + book_metadata primary key.
+func SeriesHasNSFWBookTx(ctx context.Context, tx *sql.Tx, seriesID string) (bool, error) {
+	return seriesHasNSFWBookTx(ctx, tx, seriesID)
+}
+
 // seriesHasNSFWBookTx reports whether any book under seriesID carries bgm_is_nsfw=1.
 // Uses idx_books_series_number(series_id, ...) + book_metadata primary key.
 func seriesHasNSFWBookTx(ctx context.Context, tx *sql.Tx, seriesID string) (bool, error) {
@@ -28,6 +34,29 @@ SELECT EXISTS (
   WHERE b.series_id=? AND bm.bgm_is_nsfw=1
 )`, seriesID).Scan(&hasNSFW)
 	return hasNSFW, err
+}
+
+// seriesHasProtectedNSFWBookTx reports whether any book under seriesID has an R18
+// binding protected from automatic demotion (either book_metadata.match_origin or
+// a manual/agent Bangumi book_source_bindings row, aligned with clearAutomaticSeriesBookBangumi).
+func seriesHasProtectedNSFWBookTx(ctx context.Context, tx *sql.Tx, seriesID string) (bool, error) {
+	var restricted bool
+	err := tx.QueryRowContext(ctx, `
+SELECT EXISTS (
+  SELECT 1 FROM books b CROSS JOIN book_metadata bm ON bm.book_id=b.id
+  WHERE b.series_id=? AND bm.bgm_is_nsfw=1
+    AND (
+      bm.match_origin IN ('manual','agent','manual_unmatched')
+      OR (bm.bgm_subject_id>0 AND EXISTS (
+        SELECT 1 FROM book_source_bindings sb
+        WHERE sb.book_id=bm.book_id
+          AND sb.entry_id=CAST(bm.bgm_subject_id AS TEXT)
+          AND sb.match_origin IN ('manual','agent')
+          AND (sb.source_id='bangumi' OR sb.source_id IN (SELECT id FROM metadata_sources WHERE kind='bangumi_archive'))
+      ))
+    )
+)`, seriesID).Scan(&restricted)
+	return restricted, err
 }
 
 // enforceParentSeriesNSFWForBookTx enforces the single storage-layer invariant that any

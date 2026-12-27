@@ -484,6 +484,75 @@ CREATE TEMP TABLE scan_reassigned_books(
 	return err
 }
 
+// ReassignedBookMove describes a surviving book moving across series within a transaction.
+type ReassignedBookMove struct {
+	BookID       string
+	OldSeriesID  string
+	NewSeriesID  string
+	NewParentCID string
+}
+
+// MoveReassignedBookStateTx migrates all book-scoped child table series_id references
+// (and archive_password_bindings.parent_cid / series NSFW carryover) when a surviving
+// book moves across series inside tx, preventing ON DELETE CASCADE on the old series
+// from deleting surviving book progress, tombstones, stats, or password bindings.
+func MoveReassignedBookStateTx(ctx context.Context, tx *sql.Tx, bookID, newSeriesID string) error {
+	if bookID == "" || newSeriesID == "" {
+		return nil
+	}
+	var oldSeriesID, parentCID string
+	if err := tx.QueryRowContext(ctx, `SELECT series_id, parent_cid FROM books WHERE id=?`, bookID).Scan(&oldSeriesID, &parentCID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	return MoveReassignedBooksStateTx(ctx, tx, []ReassignedBookMove{{
+		BookID:       bookID,
+		OldSeriesID:  oldSeriesID,
+		NewSeriesID:  newSeriesID,
+		NewParentCID: parentCID,
+	}})
+}
+
+// MoveReassignedBooksStateTx batch-migrates book-scoped child table series_id references
+// for all surviving books in moves using the same atomic temp-table path as CommitLibraryScan.
+func MoveReassignedBooksStateTx(ctx context.Context, tx *sql.Tx, moves []ReassignedBookMove) error {
+	if len(moves) == 0 {
+		return nil
+	}
+	if err := createReassignedBooksTable(ctx, tx); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = tx.ExecContext(ctx, `DROP TABLE IF EXISTS temp.scan_reassigned_books`)
+	}()
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT OR REPLACE INTO scan_reassigned_books(book_id,old_series_id,new_series_id,new_parent_cid)
+VALUES(?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	inserted := false
+	for _, m := range moves {
+		if m.BookID == "" || m.NewSeriesID == "" {
+			continue
+		}
+		if _, err := stmt.ExecContext(ctx, m.BookID, m.OldSeriesID, m.NewSeriesID, m.NewParentCID); err != nil {
+			return err
+		}
+		inserted = true
+	}
+	if err := stmt.Close(); err != nil {
+		return err
+	}
+	if !inserted {
+		return nil
+	}
+	return moveReassignedBookState(ctx, tx)
+}
+
 func moveReassignedBookState(ctx context.Context, tx *sql.Tx) error {
 	for _, table := range []string{"book_read_progress", "book_read_progress_tombstones", "book_page_progress", "book_download_stats"} {
 		//nolint:gosec // G202: table comes from the inline static literal slice above
@@ -505,12 +574,14 @@ UPDATE maintenance_runs AS run SET series_id=m.new_series_id
 FROM scan_reassigned_books m WHERE run.book_id=m.book_id`); err != nil {
 		return err
 	}
-	// Even ambiguous splits or merges must carry the old NSFW classification.
+	// Even ambiguous splits or merges must carry the old NSFW classification and R18 volume flags.
 	_, err := tx.ExecContext(ctx, `
 INSERT INTO series_metadata(series_id,reading_direction,is_nsfw,updated_at)
 SELECT DISTINCT m.new_series_id,'',1,?
-FROM scan_reassigned_books m JOIN series_metadata old ON old.series_id=m.old_series_id
-WHERE old.is_nsfw=1
+FROM scan_reassigned_books m
+LEFT JOIN series_metadata old ON old.series_id=m.old_series_id
+LEFT JOIN book_metadata bm ON bm.book_id=m.book_id
+WHERE coalesce(old.is_nsfw,0)=1 OR coalesce(bm.bgm_is_nsfw,0)=1
 ON CONFLICT(series_id) DO UPDATE SET is_nsfw=1,updated_at=excluded.updated_at
 WHERE series_metadata.nsfw_lock=0 AND series_metadata.is_nsfw=0`, nowText())
 	return err

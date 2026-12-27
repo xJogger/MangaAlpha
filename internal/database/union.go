@@ -227,6 +227,7 @@ func (s *Store) UpdateUnionLibraryWithCoverPolicy(ctx context.Context, unionID s
 				return errors.New("union library name is required")
 			}
 		}
+		wasEnabled := lib.Enabled
 		if enabled != nil {
 			lib.Enabled = *enabled
 		}
@@ -311,7 +312,7 @@ UPDATE libraries SET name=?,enabled=?,one_shot=?,oneshots_directory=?,cover_poli
 			return err
 		}
 
-		if result.Regrouped || membersChanged {
+		if shouldRefreshUpdatedUnion(result.Regrouped, membersChanged, wasEnabled, lib.Enabled) {
 			stats, err = s.refreshUnionLibrary(ctx, unionID, nil)
 			if err != nil {
 				return err
@@ -334,6 +335,10 @@ UPDATE libraries SET name=?,enabled=?,one_shot=?,oneshots_directory=?,cover_poli
 	}
 	lib, err := s.Library(ctx, unionID)
 	return lib, stats, result, err
+}
+
+func shouldRefreshUpdatedUnion(regrouped, membersChanged, wasEnabled, nowEnabled bool) bool {
+	return regrouped || membersChanged || (!wasEnabled && nowEnabled)
 }
 
 func replaceUnionMembers(ctx context.Context, tx *sql.Tx, unionID string, members []Library, now string) error {

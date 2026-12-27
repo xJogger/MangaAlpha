@@ -25,11 +25,17 @@ func applyWindowsSelfUpdateWithOps(
 		restArgs = pinnedArgs[1:]
 	}
 	restartArgs := buildWindowsRestartArgs(restArgs, pid)
+	recoveryArgs := restartArgs
+	if onDialog != nil {
+		// Tray error dialogs block this process until dismissed; omit --wait-pid
+		// when relaunching the previous binary so it does not stall 30s waiting on us.
+		recoveryArgs = buildWindowsRestartArgs(restArgs, 0)
+	}
 
 	rollback, targetPath, err := applySwap(plan)
 	if err != nil {
 		if !errors.Is(err, updater.ErrRollbackFailed) && prevExe != "" {
-			if relaunchErr := startProc(prevExe, restartArgs); relaunchErr != nil {
+			if relaunchErr := startProc(prevExe, recoveryArgs); relaunchErr != nil {
 				err = errors.Join(err, updater.UpdateError("重新启动旧版本失败", relaunchErr))
 			}
 		}
@@ -43,7 +49,7 @@ func applyWindowsSelfUpdateWithOps(
 		rbErr := rollback()
 		combined := errors.Join(updater.UpdateError("启动新版本失败", startErr), rbErr)
 		if rbErr == nil && targetPath != "" {
-			if relaunchErr := startProc(targetPath, restartArgs); relaunchErr != nil {
+			if relaunchErr := startProc(targetPath, recoveryArgs); relaunchErr != nil {
 				combined = errors.Join(combined, updater.UpdateError("重新启动旧版本失败", relaunchErr))
 			}
 		}

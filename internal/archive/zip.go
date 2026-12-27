@@ -106,7 +106,7 @@ func loadZIPTail(tracker *trackingReaderAt, size int64) ([]byte, int64, int, err
 }
 
 func wrapZIPReadErr(tracker *trackingReaderAt, err error) error {
-	if isTransportOrContextError(err) || isCryptDecryptionError(err) {
+	if isTransportOrContextError(err) {
 		return err
 	}
 	if tErr := tracker.transportErr(); tErr != nil {
@@ -126,7 +126,7 @@ func readZIP64EOCD(bufReader *tailBufferedReaderAt, tracker *trackingReaderAt, t
 	z64Off := int64(z64OffU)
 	var z64 [56]byte
 	if rErr := readFullAt(bufReader, z64[:], z64Off); rErr != nil {
-		if isTransportOrContextError(rErr) || isCryptDecryptionError(rErr) {
+		if isTransportOrContextError(rErr) {
 			return 0, 0, 0, 0, false, rErr
 		}
 		if tErr := tracker.transportErr(); tErr != nil {

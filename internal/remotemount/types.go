@@ -562,6 +562,9 @@ func resolveRelativeOrPinnedURL(baseURL, rawPath string) (string, error) {
 		}
 		return parsed.String(), nil
 	}
+	if strings.HasPrefix(p, "//") {
+		return "", errors.New("protocol-relative remote path is not allowed")
+	}
 	baseParsed, err := url.Parse(base)
 	if err != nil {
 		return "", err
@@ -573,10 +576,17 @@ func resolveRelativeOrPinnedURL(baseURL, rawPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if ref.Scheme != "" || ref.Host != "" {
+		return "", errors.New("relative remote path must not specify scheme or host")
+	}
 	basePrefix := strings.TrimRight(baseParsed.Path, "/")
 	if basePrefix != "" && basePrefix != "/" &&
 		ref.Path != basePrefix && !strings.HasPrefix(ref.Path, basePrefix+"/") {
 		ref.Path = basePrefix + ref.Path
+		if ref.RawPath != "" {
+			rawBasePrefix := strings.TrimRight(baseParsed.EscapedPath(), "/")
+			ref.RawPath = rawBasePrefix + ref.RawPath
+		}
 	}
 	return baseParsed.ResolveReference(ref).String(), nil
 }
