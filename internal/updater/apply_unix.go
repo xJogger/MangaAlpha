@@ -1,5 +1,7 @@
 //go:build !windows
 
+// INVARIANT(§5.12)
+
 package updater
 
 import (

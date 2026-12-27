@@ -1,3 +1,5 @@
+// INVARIANT(§2.1)
+
 package database
 
 import (
