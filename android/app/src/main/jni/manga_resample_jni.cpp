@@ -8,6 +8,7 @@
 #include <arm_neon.h>
 #endif
 
+#define STBIR_ASSERT(x) ((void)0)
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 
@@ -373,8 +374,12 @@ FilterStatus applySerializedColorLut(
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_xjogger_fakekomga115_reader_viewer_PageResampler_resizeNative(
         JNIEnv* env, jobject, jobject input, jobject output, jint filter, jdouble top, jdouble bottom) {
+    if (!env || !input || !output) return JNI_FALSE;
+    if (env->IsSameObject(input, output) == JNI_TRUE) return JNI_FALSE;
+    if (!isfinite(top) || !isfinite(bottom)) return JNI_FALSE;
     LockedBitmap source(env, input);
     if (!source) return JNI_FALSE;
+    if (top < 0.0 || bottom <= top || bottom > static_cast<double>(source.height())) return JNI_FALSE;
     LockedBitmap target(env, output);
     if (!target || filter < 0 || filter > 3) return JNI_FALSE;
 
@@ -431,16 +436,11 @@ Java_io_github_xjogger_fakekomga115_reader_viewer_PageResampler_runSpatialFilter
         jdouble overrideScaleRatio,
         jdouble top,
         jdouble bottom,
-        jint padTop,
-        jint padBottom,
         jobject cancelBuf,
         jint jobEpoch) {
     if (!env || !input || !output) return static_cast<jint>(FILTER_ERR_INVALID_ARG);
     if (env->IsSameObject(input, output) == JNI_TRUE) return static_cast<jint>(FILTER_ERR_INVALID_ARG);
     if (interpolation < static_cast<jint>(KERNEL_LANCZOS3) || interpolation > static_cast<jint>(KERNEL_AREA)) {
-        return static_cast<jint>(FILTER_ERR_INVALID_ARG);
-    }
-    if (padTop < 0 || padBottom < 0) {
         return static_cast<jint>(FILTER_ERR_INVALID_ARG);
     }
 

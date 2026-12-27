@@ -2965,6 +2965,80 @@ int testCoreArena50RoundCancelReentryZeroLeak() noexcept {
     return failures;
 }
 
+int testUltraThinSubrectUsmHaloAndRadiusClamping() noexcept {
+    printf("[14/14] Testing ultra-thin subrect USM halo & computeAxisRadius float-cast-overflow defense (S13-F01)...\n");
+    constexpr int32_t srcW = 32;
+    constexpr int32_t srcH = 2000;
+    constexpr int32_t dstW = 32;
+    constexpr int32_t dstH = 2;
+    UniqueBuf<uint8_t> src = UniqueBuf<uint8_t>::make(static_cast<size_t>(srcW) * static_cast<size_t>(srcH) * 4u);
+    UniqueBuf<uint8_t> dst = UniqueBuf<uint8_t>::make(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4u);
+    if (!src || !dst) {
+        printf("  FAIL: buffer allocation failed\n");
+        return 1;
+    }
+    buildSyntheticMangaStrip(src.data(), srcW, srcH);
+
+    int failures = 0;
+    const ResizeKernel kernels[3] = {KERNEL_LANCZOS3, KERNEL_AREA, KERNEL_BILINEAR};
+    for (int k = 0; k < 3; ++k) {
+        memset(dst.data(), 0xAA, dst.byteSize());
+        SpatialFilterParams p{};
+        p.kernel = kernels[k];
+        p.descreen = 0.0f;
+        p.sharpenEnabled = true;
+        p.sharpenAmount = 80.0f;
+        p.sharpenRadius = 1.5f;
+        p.sharpenThreshold = 2.0f;
+        p.scaleAdaptive = false;
+        p.subrectTop = 1000.0;
+        p.subrectBottom = 1000.0 + 1.0e-10;
+
+        const FilterStatus st = runSpatialFilter(
+            src.data(), srcW, srcH, srcW * 4,
+            dst.data(), dstW, dstH, dstW * 4,
+            p);
+        if (st != FILTER_OK) {
+            printf("  FAIL: ultra-thin subrect kernel=%d returned status=%d\n", static_cast<int>(kernels[k]), static_cast<int>(st));
+            ++failures;
+            continue;
+        }
+        int32_t premulBad = 0;
+        for (size_t i = 0; i < static_cast<size_t>(dstW) * static_cast<size_t>(dstH); ++i) {
+            const uint8_t* px = dst.data() + i * 4u;
+            if (px[0] > px[3] || px[1] > px[3] || px[2] > px[3] || px[3] == 0u) {
+                ++premulBad;
+            }
+        }
+        if (premulBad != 0) {
+            printf("  FAIL: ultra-thin subrect kernel=%d produced %d invalid premul pixels\n",
+                   static_cast<int>(kernels[k]), premulBad);
+            ++failures;
+        }
+    }
+
+    // Extreme downscale ratio (scale > kMaxTaps) must saturate axis radius cleanly without UB.
+    UniqueBuf<uint8_t> dst1x1 = UniqueBuf<uint8_t>::make(4u);
+    for (int k = 0; k < 2; ++k) {
+        SpatialFilterParams p{};
+        p.kernel = (k == 0) ? KERNEL_AREA : KERNEL_LANCZOS3;
+        p.sharpenEnabled = true;
+        p.sharpenAmount = 50.0f;
+        p.scaleAdaptive = false;
+        const FilterStatus st = runSpatialFilter(
+            src.data(), srcW, srcH, srcW * 4,
+            dst1x1.data(), 1, 1, 4,
+            p);
+        if (st != FILTER_OK || dst1x1[0] > dst1x1[3] || dst1x1[1] > dst1x1[3] || dst1x1[2] > dst1x1[3]) {
+            printf("  FAIL: extreme downscale kernel=%d st=%d\n", static_cast<int>(p.kernel), static_cast<int>(st));
+            ++failures;
+        }
+    }
+
+    printf("  ultra-thin subrect + radius clamp     : %s\n", failures == 0 ? "PASS" : "FAIL");
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3001,6 +3075,7 @@ int main(int argc, char** argv) {
     failures += testWebtoon800x3600Seam();
     failures += test200OddPrimeGeometryParity();
     failures += testCoreArena50RoundCancelReentryZeroLeak();
+    failures += testUltraThinSubrectUsmHaloAndRadiusClamping();
 
     JsonValue::destroy(root);
 

@@ -46,7 +46,12 @@ export const ReaderFilterSettings = ({
                 isGlobalDefault={isGlobalDefault}
                 isDefault={customFilterSetting.isDefault}
                 onFollowGlobal={onDefault ? () => onDefault('customFilter') : undefined}
-                onMakeGlobal={() => updateSetting('customFilter', customFilter, true, true)}
+                onMakeGlobal={() => {
+                    updateSetting('customFilter', customFilter, true, true);
+                    if (isDefaultable && !customFilterSetting.isDefault) {
+                        onDefault?.('customFilter');
+                    }
+                }}
             />
             <Divider />
             <ReaderSettingBrightness

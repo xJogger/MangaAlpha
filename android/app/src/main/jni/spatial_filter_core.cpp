@@ -45,13 +45,15 @@ inline double evalAxisWeight(
 }
 
 inline int32_t computeAxisRadius(double scale, ResizeKernel kernel) noexcept {
+    const double safeScale = (isFiniteD(scale) && scale > 0.0) ? scale : 1.0;
+    const double maxRadiusD = static_cast<double>(kMaxTaps - 1);
     if (kernel == KERNEL_AREA) {
-        const int32_t r = static_cast<int32_t>(ceil((scale + 1.0) * 0.5));
-        return clampVal(r, 1, kMaxTaps - 1);
+        const double r = clampD(ceil((safeScale + 1.0) * 0.5), 1.0, maxRadiusD);
+        return static_cast<int32_t>(r);
     }
-    const double ratio = maxVal(1.0, scale);
-    const int32_t r = static_cast<int32_t>(floor(resizeKernelSupport(kernel) * ratio + 0.5));
-    return clampVal(r, 1, kMaxTaps - 1);
+    const double ratio = maxVal(1.0, safeScale);
+    const double r = clampD(floor(resizeKernelSupport(kernel) * ratio + 0.5), 1.0, maxRadiusD);
+    return static_cast<int32_t>(r);
 }
 
 inline int32_t computeDescreenKernel(double sigma, float outKernel[kMaxDescreenWindow]) noexcept {
@@ -1142,16 +1144,23 @@ FilterStatus runSpatialFilter(
     }
     if (plan.hasUsm) {
         (void)computeUsmKernel(plan.sanitized.sharpenRadius, st.uKernel);
-        const int32_t availTopHalo =
-            plan.top > 0.0
-                ? minVal(plan.uRadius, static_cast<int32_t>(floor(plan.top / plan.scaleY + 1.0e-9)))
-                : 0;
-        const int32_t availBotHalo =
-            plan.bottom < static_cast<double>(srcH)
-                ? minVal(
-                      plan.uRadius,
-                      static_cast<int32_t>(floor((static_cast<double>(srcH) - plan.bottom) / plan.scaleY + 1.0e-9)))
-                : 0;
+        const double maxHaloD = static_cast<double>(plan.uRadius);
+        int32_t availTopHalo = 0;
+        if (plan.top > 0.0 && plan.scaleY > 0.0) {
+            const double rawTop = plan.top / plan.scaleY + 1.0e-9;
+            const double clampedTop = isFiniteD(rawTop)
+                ? clampD(floor(rawTop), 0.0, maxHaloD)
+                : (rawTop > 0.0 ? maxHaloD : 0.0);
+            availTopHalo = static_cast<int32_t>(clampedTop);
+        }
+        int32_t availBotHalo = 0;
+        if (plan.bottom < static_cast<double>(srcH) && plan.scaleY > 0.0) {
+            const double rawBot = (static_cast<double>(srcH) - plan.bottom) / plan.scaleY + 1.0e-9;
+            const double clampedBot = isFiniteD(rawBot)
+                ? clampD(floor(rawBot), 0.0, maxHaloD)
+                : (rawBot > 0.0 ? maxHaloD : 0.0);
+            availBotHalo = static_cast<int32_t>(clampedBot);
+        }
         st.usmMinOy = -availTopHalo;
         st.usmMaxOy = dstH - 1 + availBotHalo;
     }

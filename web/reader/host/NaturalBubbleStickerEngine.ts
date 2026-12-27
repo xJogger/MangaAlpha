@@ -27,20 +27,9 @@ export interface NaturalStickerRoi {
     bubbleCenterX?: number; bubbleCenterY?: number;
 }
 
-export interface InnerWallHit {
-    hit: boolean;
-    left: boolean;
-    right: boolean;
-    top: boolean;
-    bottom: boolean;
-}
+export interface InnerWallHit { hit: boolean; left: boolean; right: boolean; top: boolean; bottom: boolean; }
 
-export interface ModelValidPageBounds {
-    validX0: number;
-    validY0: number;
-    validX1: number;
-    validY1: number;
-}
+export interface ModelValidPageBounds { validX0: number; validY0: number; validX1: number; validY1: number; }
 
 export interface NaturalStickerRenderInput {
     /** `gridSize x gridSize x 4` RGBA pixels of the framed square ROI (unfiltered original). */
@@ -117,18 +106,11 @@ function normalizeModelSize(size: number | undefined): number {
 }
 
 export interface Stage1BoxSanityInput {
-    rect: BubbleRect;
-    pageWidth: number;
-    pageHeight: number;
-    tapX: number;
-    tapY: number;
-    strokeFillRatio?: number;
+    rect: BubbleRect; pageWidth: number; pageHeight: number; tapX: number; tapY: number; strokeFillRatio?: number;
 }
 
 export interface Stage1BoxSanityResult {
-    isBloated: boolean;
-    effectiveRect: BubbleRect;
-    lockSeedToExactTap: boolean;
+    isBloated: boolean; effectiveRect: BubbleRect; lockSeedToExactTap: boolean;
 }
 
 export const STAGE1_BLOATED_MAX_W_RATIO = 0.42;
@@ -207,6 +189,63 @@ export function sanitizeStage1CandidateForTapRoi(input: Stage1BoxSanityInput): S
         effectiveRect: { x: ix0, y: iy0, w: ix1 - ix0, h: iy1 - iy0 },
         lockSeedToExactTap: true,
     };
+}
+
+export const STAGE1_MULTILOBE_REFINE_MIN_PAGE_LONG_SIDE = 1200;
+export const STAGE1_MULTILOBE_REFINE_MIN_AREA_RATIO = 0.040;
+export const STAGE1_MULTILOBE_REFINE_MIN_SIDE_RATIO = 0.15;
+export const STAGE1_MULTILOBE_REFINE_MIN_TAP_OFFSET_RATIO = 0.16;
+export const STAGE1_MULTILOBE_REFINED_MAX_AREA_SHRINK_RATIO = 0.82;
+
+/** Returns true when an off-center large Stage-1 tap box on a downsampled page may have bridged a narrow gap. */
+export function shouldRefineOffCenterMultiLobeStage1TapBox(input: Stage1BoxSanityInput): boolean {
+    const { rect, pageWidth, pageHeight, tapX, tapY } = input;
+    if (
+        !Number.isFinite(pageWidth) || !Number.isFinite(pageHeight) ||
+        !(pageWidth > 0) || !(pageHeight > 0) ||
+        Math.max(pageWidth, pageHeight) <= STAGE1_MULTILOBE_REFINE_MIN_PAGE_LONG_SIDE
+    ) return false;
+    if (
+        !Number.isFinite(tapX) || !Number.isFinite(tapY) ||
+        !Number.isFinite(rect.x) || !Number.isFinite(rect.y) ||
+        !Number.isFinite(rect.w) || !Number.isFinite(rect.h) || !(rect.w > 0) || !(rect.h > 0)
+    ) return false;
+    if (sanitizeStage1CandidateForTapRoi(input).isBloated) return false;
+    const margin = Math.max(16, Math.min(rect.w, rect.h) * 0.2);
+    if (tapX < rect.x - margin || tapX > rect.x + rect.w + margin || tapY < rect.y - margin || tapY > rect.y + rect.h + margin) return false;
+    const safeW = Math.max(1, pageWidth);
+    const safeH = Math.max(1, pageHeight);
+    const areaRatio = (rect.w * rect.h) / (safeW * safeH);
+    const tapOffsetRatio = Math.max(Math.abs(tapX - (rect.x + rect.w * 0.5)) / Math.max(1, rect.w), Math.abs(tapY - (rect.y + rect.h * 0.5)) / Math.max(1, rect.h));
+    return (
+        areaRatio >= STAGE1_MULTILOBE_REFINE_MIN_AREA_RATIO &&
+        Math.min(rect.w, rect.h) >= STAGE1_MULTILOBE_REFINE_MIN_SIDE_RATIO * Math.min(safeW, safeH) &&
+        tapOffsetRatio >= STAGE1_MULTILOBE_REFINE_MIN_TAP_OFFSET_RATIO
+    );
+}
+
+/** Adopts a higher-res local seed box only when it cleanly decouples a bridged neighbor while preserving the tap. */
+export function selectRefinedStage1TapBox(
+    origRect: BubbleRect,
+    localSeedRect: BubbleRect | null | undefined,
+    tapPoint: { x: number; y: number } | null | undefined,
+): BubbleRect {
+    if (!localSeedRect || !tapPoint || !Number.isFinite(localSeedRect.w) || !Number.isFinite(localSeedRect.h) || !(localSeedRect.w > 0) || !(localSeedRect.h > 0)) return origRect;
+    if (!Number.isFinite(localSeedRect.x) || !Number.isFinite(localSeedRect.y) || !Number.isFinite(tapPoint.x) || !Number.isFinite(tapPoint.y)) return origRect;
+    const margin = Math.max(16, Math.min(localSeedRect.w, localSeedRect.h) * 0.2);
+    if (
+        tapPoint.x < localSeedRect.x - margin || tapPoint.x > localSeedRect.x + localSeedRect.w + margin ||
+        tapPoint.y < localSeedRect.y - margin || tapPoint.y > localSeedRect.y + localSeedRect.h + margin
+    ) return origRect;
+    const origArea = origRect.w * origRect.h;
+    const seedArea = localSeedRect.w * localSeedRect.h;
+    if (
+        origArea > 0 &&
+        seedArea <= STAGE1_MULTILOBE_REFINED_MAX_AREA_SHRINK_RATIO * origArea &&
+        localSeedRect.w <= origRect.w + 8 &&
+        localSeedRect.h <= origRect.h + 8
+    ) return localSeedRect;
+    return origRect;
 }
 
 /**
@@ -463,22 +502,13 @@ export function hasActiveStickerColorFilter(filter: ReaderCustomFilterLike | nul
     if (!filter) return false;
     if (filter.mangaFilter) {
         const mf = sanitizeMangaFilter(filter.mangaFilter);
-        if (
-            mf.level.enabled ||
-            mf.hsv.enabled ||
-            mf.colorSelect.enabled ||
-            mf.monochrome.enabled ||
-            mf.colorTone.enabled
-        ) {
-            return true;
-        }
+        if (mf.level.enabled || mf.hsv.enabled || mf.colorSelect.enabled || mf.monochrome.enabled || mf.colorTone.enabled) return true;
     }
     if (filter.brightness?.enabled && Number(filter.brightness.value) !== 100) return true;
     if (filter.contrast?.enabled && Number(filter.contrast.value) !== 100) return true;
     if (filter.saturate?.enabled && Number(filter.saturate.value) !== 100) return true;
     if (filter.hue?.enabled && Number(filter.hue.value) !== 0) return true;
-    if (filter.sepia === true || filter.grayscale === true || filter.invert === true) return true;
-    return false;
+    return filter.sepia === true || filter.grayscale === true || filter.invert === true;
 }
 
 /**
@@ -514,18 +544,9 @@ export function applyColorFilterToStickerForeground(
         let g = levelLut ? levelLut[fgRgba[p + 1]] : fgRgba[p + 1] * inv255;
         let b = levelLut ? levelLut[fgRgba[p + 2]] : fgRgba[p + 2] * inv255;
 
-        if (hsvEnabled) {
-            [r, g, b] = applyHsvPixel(r, g, b, mangaFilter.hsv.hue, mangaFilter.hsv.saturation, mangaFilter.hsv.value);
-        }
+        if (hsvEnabled) [r, g, b] = applyHsvPixel(r, g, b, mangaFilter.hsv.hue, mangaFilter.hsv.saturation, mangaFilter.hsv.value);
         if (selectEnabled) {
-            [r, g, b] = applyColorSelectPixel(
-                r,
-                g,
-                b,
-                mangaFilter.colorSelect.hue,
-                mangaFilter.colorSelect.range,
-                mangaFilter.colorSelect.curve,
-            );
+            [r, g, b] = applyColorSelectPixel(r, g, b, mangaFilter.colorSelect.hue, mangaFilter.colorSelect.range, mangaFilter.colorSelect.curve);
         }
         if (monoEnabled) {
             const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -535,9 +556,7 @@ export function applyColorFilterToStickerForeground(
         }
         if (toneEnabled) {
             const gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            const baseR = r + (gray - r) * toneDesat;
-            const baseG = g + (gray - g) * toneDesat;
-            const baseB = b + (gray - b) * toneDesat;
+            const baseR = r + (gray - r) * toneDesat, baseG = g + (gray - g) * toneDesat, baseB = b + (gray - b) * toneDesat;
             const toneR = context.toneDark[0] + (context.toneLight[0] - context.toneDark[0]) * gray;
             const toneG = context.toneDark[1] + (context.toneLight[1] - context.toneDark[1]) * gray;
             const toneB = context.toneDark[2] + (context.toneLight[2] - context.toneDark[2]) * gray;
@@ -546,12 +565,9 @@ export function applyColorFilterToStickerForeground(
             b = baseB + (toneB - baseB) * toneAmount;
         }
 
-        r *= brightnessFactor;
-        g *= brightnessFactor;
-        b *= brightnessFactor;
-        r = (r - 0.5) * contrastFactor + 0.5;
-        g = (g - 0.5) * contrastFactor + 0.5;
-        b = (b - 0.5) * contrastFactor + 0.5;
+        r = (r * brightnessFactor - 0.5) * contrastFactor + 0.5;
+        g = (g * brightnessFactor - 0.5) * contrastFactor + 0.5;
+        b = (b * brightnessFactor - 0.5) * contrastFactor + 0.5;
 
         if (satFactor !== 1) {
             const gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -559,28 +575,18 @@ export function applyColorFilterToStickerForeground(
             g = gray + (g - gray) * satFactor;
             b = gray + (b - gray) * satFactor;
         }
-        if (hasHue) {
-            [r, g, b] = applyBasicHueMatrix(r, g, b, context.hue);
-        }
+        if (hasHue) [r, g, b] = applyBasicHueMatrix(r, g, b, context.hue);
         if (context.sepia) {
             const sr = 0.393 * r + 0.769 * g + 0.189 * b;
             const sg = 0.349 * r + 0.686 * g + 0.168 * b;
             const sb = 0.272 * r + 0.534 * g + 0.131 * b;
-            r = sr;
-            g = sg;
-            b = sb;
+            r = sr; g = sg; b = sb;
         }
         if (context.grayscale) {
             const gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            r = gray;
-            g = gray;
-            b = gray;
+            r = gray; g = gray; b = gray;
         }
-        if (context.invert) {
-            r = 1 - r;
-            g = 1 - g;
-            b = 1 - b;
-        }
+        if (context.invert) { r = 1 - r; g = 1 - g; b = 1 - b; }
 
         fgRgba[p] = Math.round(clamp(r, 0, 1) * 255);
         fgRgba[p + 1] = Math.round(clamp(g, 0, 1) * 255);
@@ -590,18 +596,12 @@ export function applyColorFilterToStickerForeground(
 
 function blendChannel(dst: number, src: number, mode: string): number {
     switch (mode) {
-        case 'multiply':
-            return dst * src;
-        case 'screen':
-            return 1 - (1 - dst) * (1 - src);
-        case 'overlay':
-            return dst < 0.5 ? 2 * dst * src : 1 - 2 * (1 - dst) * (1 - src);
-        case 'darken':
-            return dst < src ? dst : src;
-        case 'lighten':
-            return dst > src ? dst : src;
-        default:
-            return src;
+        case 'multiply': return dst * src;
+        case 'screen': return 1 - (1 - dst) * (1 - src);
+        case 'overlay': return dst < 0.5 ? 2 * dst * src : 1 - 2 * (1 - dst) * (1 - src);
+        case 'darken': return dst < src ? dst : src;
+        case 'lighten': return dst > src ? dst : src;
+        default: return src;
     }
 }
 

@@ -52,6 +52,8 @@ import {
     computeNaturalStickerRoi,
     MAX_WALL_HIT_EXPANSION_HOPS,
     renderNaturalBubbleSticker,
+    selectRefinedStage1TapBox,
+    shouldRefineOffCenterMultiLobeStage1TapBox,
     type NaturalStickerRoi,
     type StickerRgbaTint,
 } from './NaturalBubbleStickerEngine.ts';
@@ -3182,6 +3184,106 @@ function isSameNaturalRoi(a: NaturalStickerRoi, b: NaturalStickerRoi): boolean {
     );
 }
 
+async function refineMultiLobeTapBubbleRectIfNeeded(params: {
+    origBubbleRect: BubbleRect;
+    origTapPoint: { x: number; y: number } | null;
+    sourceImg: ReadableImageSource;
+    sourceDims: { width: number; height: number };
+    needsUninvert: boolean;
+    forceTapCenteredRoi?: boolean;
+    bubbleKind?: BubbleKind;
+    wasmBytes: Uint8Array | null;
+    isStale: () => boolean;
+}): Promise<BubbleRect> {
+    const {
+        origBubbleRect,
+        origTapPoint,
+        sourceImg,
+        sourceDims,
+        needsUninvert,
+        forceTapCenteredRoi,
+        bubbleKind,
+        wasmBytes,
+        isStale,
+    } = params;
+    if (forceTapCenteredRoi || bubbleKind === 'local' || !origTapPoint) {
+        return origBubbleRect;
+    }
+    const shouldRefine = shouldRefineOffCenterMultiLobeStage1TapBox({
+        rect: origBubbleRect,
+        pageWidth: sourceDims.width,
+        pageHeight: sourceDims.height,
+        tapX: origTapPoint.x,
+        tapY: origTapPoint.y,
+    });
+    if (!shouldRefine) {
+        return origBubbleRect;
+    }
+    if (wasmBytes && !mainThreadWasm) {
+        await ensureMainThreadWasmFromBytes(wasmBytes);
+        if (isStale()) return origBubbleRect;
+    }
+    if (!mainThreadWasm || isBubbleSessionCircuitBroken()) {
+        return origBubbleRect;
+    }
+    const { sx, sy, sw, sh } = computeLocalRegionBounds(
+        origTapPoint.x,
+        origTapPoint.y,
+        sourceDims.width,
+        sourceDims.height,
+        280,
+        720,
+        0.65,
+    );
+    const localRegion = readRegion(sourceImg, sx, sy, sw, sh, 768);
+    if (!localRegion || isStale()) {
+        return origBubbleRect;
+    }
+    if (needsUninvert) {
+        uninvertRgbaInPlace(localRegion.rgba);
+    }
+    const localRefMetrics = computeReferencePageMetrics(
+        sx,
+        sy,
+        sw,
+        sh,
+        localRegion.width,
+        localRegion.height,
+        sourceDims.width,
+        sourceDims.height,
+    );
+    try {
+        const seed = mainThreadWasm.detectLocalSeedRgba(
+            localRegion.rgba,
+            localRegion.width,
+            localRegion.height,
+            (origTapPoint.x - sx) * localRegion.scale,
+            (origTapPoint.y - sy) * localRegion.scale,
+            {
+                allowFallback: false,
+                scoreThreshold: 0.28,
+                referencePageArea: localRefMetrics.referencePageArea,
+                physicalEdgeMask: localRefMetrics.physicalEdgeMask,
+            },
+        );
+        if (!seed || !(seed.score > LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE)) {
+            return origBubbleRect;
+        }
+        const mappedSeedRect: BubbleRect = {
+            x: sx + (seed.rect.x * sw) / Math.max(1, localRegion.width),
+            y: sy + (seed.rect.y * sh) / Math.max(1, localRegion.height),
+            w: (seed.rect.w * sw) / Math.max(1, localRegion.width),
+            h: (seed.rect.h * sh) / Math.max(1, localRegion.height),
+        };
+        return selectRefinedStage1TapBox(origBubbleRect, mappedSeedRect, origTapPoint);
+    } catch (error) {
+        if (isWasmOomError(error)) {
+            tripBubbleSessionCircuitBreaker('wasm-oom');
+        }
+        return origBubbleRect;
+    }
+}
+
 /**
  * Extracts ROI + HD pixels from the unfiltered in-memory original image (zero network
  * page fetches; decoupled from baked `overrideSrc` filters per `Rev44-P1-2`) and delegates
@@ -3229,6 +3331,17 @@ export async function renderNaturalStickerForImage(
     const origTapPoint = options.tapPoint
         ? { x: options.tapPoint.x * toOrigX, y: options.tapPoint.y * toOrigY }
         : null;
+    const effectiveBubbleRect = await refineMultiLobeTapBubbleRectIfNeeded({
+        origBubbleRect,
+        origTapPoint,
+        sourceImg,
+        sourceDims,
+        needsUninvert,
+        forceTapCenteredRoi: options.forceTapCenteredRoi,
+        bubbleKind: options.bubbleKind,
+        wasmBytes,
+        isStale,
+    });
 
     const tapRoi = origTapPoint
         ? computeTapCenteredLocalRoi(origTapPoint, sourceDims.width, sourceDims.height, activeModelSize)
@@ -3237,7 +3350,7 @@ export async function renderNaturalStickerForImage(
         options.forceTapCenteredRoi && tapRoi
             ? tapRoi
             : computeNaturalStickerRoi(
-                  origBubbleRect,
+                  effectiveBubbleRect,
                   sourceDims.width,
                   sourceDims.height,
                   origTapPoint,
@@ -3480,6 +3593,17 @@ export async function probeStage3VerdictForImage(
     const origTapPoint = options.tapPoint
         ? { x: options.tapPoint.x * toOrigX, y: options.tapPoint.y * toOrigY }
         : null;
+    const effectiveBubbleRect = await refineMultiLobeTapBubbleRectIfNeeded({
+        origBubbleRect,
+        origTapPoint,
+        sourceImg,
+        sourceDims,
+        needsUninvert,
+        forceTapCenteredRoi: options.forceTapCenteredRoi,
+        bubbleKind: options.bubbleKind,
+        wasmBytes,
+        isStale,
+    });
 
     const tapRoi = origTapPoint
         ? computeTapCenteredLocalRoi(origTapPoint, sourceDims.width, sourceDims.height, activeModelSize)
@@ -3488,7 +3612,7 @@ export async function probeStage3VerdictForImage(
         options.forceTapCenteredRoi && tapRoi
             ? tapRoi
             : computeNaturalStickerRoi(
-                  origBubbleRect,
+                  effectiveBubbleRect,
                   sourceDims.width,
                   sourceDims.height,
                   origTapPoint,

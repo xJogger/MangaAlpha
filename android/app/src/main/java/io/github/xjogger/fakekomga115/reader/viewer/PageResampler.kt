@@ -379,8 +379,6 @@ internal object PageResampler {
     ): Bitmap {
         val output = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
         try {
-            val padTop = if (subTop > 0.0) computeUsmHaloRows(spatialSpec) else 0
-            val padBottom = if (subBottom < source.height.toDouble()) computeUsmHaloRows(spatialSpec) else 0
             val nativeStatus = if (isNativeAvailable &&
                 source.config == Bitmap.Config.ARGB_8888 &&
                 (!source.hasAlpha() || source.isPremultiplied)
@@ -399,8 +397,6 @@ internal object PageResampler {
                     overrideScaleRatio = overrideScaleRatio,
                     top = subTop,
                     bottom = subBottom,
-                    padTop = padTop,
-                    padBottom = padBottom,
                     cancelBuf = cancelBuf,
                     jobEpoch = jobEpoch,
                 )
@@ -453,8 +449,6 @@ internal object PageResampler {
         overrideScaleRatio: Double,
         top: Double,
         bottom: Double,
-        padTop: Int,
-        padBottom: Int,
         cancelBuf: ByteBuffer?,
         jobEpoch: Int,
     ): Int

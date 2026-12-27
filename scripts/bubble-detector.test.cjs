@@ -12579,6 +12579,108 @@ test('WASM 0-LSB deterministic area resampler (strip & square-ROI invariance) + 
   assert.ok(acceptedInterior, 'interior tap inside cleanedSticker mask must be accepted');
 });
 
+test('CH-01 off-center multi-lobe Stage-1 tap box refinement decouples bridged neighbors without cutting connected twins', async () => {
+  const {
+    STAGE1_MULTILOBE_REFINE_MIN_PAGE_LONG_SIDE,
+    STAGE1_MULTILOBE_REFINE_MIN_AREA_RATIO,
+    STAGE1_MULTILOBE_REFINE_MIN_SIDE_RATIO,
+    STAGE1_MULTILOBE_REFINE_MIN_TAP_OFFSET_RATIO,
+    STAGE1_MULTILOBE_REFINED_MAX_AREA_SHRINK_RATIO,
+    shouldRefineOffCenterMultiLobeStage1TapBox,
+    selectRefinedStage1TapBox,
+  } = await stickerPromise;
+
+  assert.equal(STAGE1_MULTILOBE_REFINE_MIN_PAGE_LONG_SIDE, 1200);
+  assert.equal(STAGE1_MULTILOBE_REFINE_MIN_AREA_RATIO, 0.040);
+  assert.equal(STAGE1_MULTILOBE_REFINE_MIN_SIDE_RATIO, 0.15);
+  assert.equal(STAGE1_MULTILOBE_REFINE_MIN_TAP_OFFSET_RATIO, 0.16);
+  assert.equal(STAGE1_MULTILOBE_REFINED_MAX_AREA_SHRINK_RATIO, 0.82);
+
+  // 1. Bridged off-center 3-lobe box on high-res page (areaRatio ~0.056, minSide=547>=300, tapOffset ~0.206):
+  const bridgedOrig = { x: 759, y: 1672, w: 547, h: 589 };
+  const tap = { x: 920, y: 1896 };
+  assert.equal(
+    shouldRefineOffCenterMultiLobeStage1TapBox({
+      rect: bridgedOrig,
+      pageWidth: 2000,
+      pageHeight: 2872,
+      tapX: tap.x,
+      tapY: tap.y,
+    }),
+    true,
+    'off-center multi-lobe Stage-1 box on high-res page should trigger local refinement',
+  );
+
+  // Higher-res local seed decouples the 3rd neighbor (shrink ratio ~0.455 <= 0.82, tap inside) -> adopted.
+  const decoupledSeed = { x: 774, y: 1663, w: 323, h: 454 };
+  assert.deepEqual(selectRefinedStage1TapBox(bridgedOrig, decoupledSeed, tap), decoupledSeed);
+
+  // 2. Genuine connected wide-waist double-lobe bubble (~1.01 area ratio > 0.82) -> keep origRect untouched!
+  const connectedTwinSeed = { x: 757, y: 1670, w: 550, h: 592 };
+  assert.deepEqual(selectRefinedStage1TapBox(bridgedOrig, connectedTwinSeed, tap), bridgedOrig);
+
+  // 3. Seed that expands width beyond origRect.w + 8 even with smaller area -> rejected, keep origRect.
+  const widerSeed = { x: 750, y: 1672, w: 560, h: 400 };
+  assert.deepEqual(selectRefinedStage1TapBox(bridgedOrig, widerSeed, tap), bridgedOrig);
+
+  // 4. Tap outside decoupled seed (+ margin) -> rejected, keep origRect.
+  const farSeed = { x: 1120, y: 1663, w: 200, h: 300 };
+  assert.deepEqual(selectRefinedStage1TapBox(bridgedOrig, farSeed, tap), bridgedOrig);
+
+  // 5. Null / invalid seed or tap -> keep origRect safely.
+  assert.deepEqual(selectRefinedStage1TapBox(bridgedOrig, null, tap), bridgedOrig);
+  assert.deepEqual(selectRefinedStage1TapBox(bridgedOrig, { x: 774, y: 1663, w: Number.NaN, h: 454 }, tap), bridgedOrig);
+  assert.deepEqual(selectRefinedStage1TapBox(bridgedOrig, decoupledSeed, null), bridgedOrig);
+
+  // 6. Small page (longSide <= 1200) -> no refinement needed (already near 1:1 at 960px working side).
+  assert.equal(
+    shouldRefineOffCenterMultiLobeStage1TapBox({
+      rect: { x: 300, y: 500, w: 260, h: 280 },
+      pageWidth: 900,
+      pageHeight: 1200,
+      tapX: 370,
+      tapY: 600,
+    }),
+    false,
+  );
+
+  // 7. Centered tap (tapOffsetRatio < 0.16) -> no refinement.
+  assert.equal(
+    shouldRefineOffCenterMultiLobeStage1TapBox({
+      rect: bridgedOrig,
+      pageWidth: 2000,
+      pageHeight: 2872,
+      tapX: 1032,
+      tapY: 1966,
+    }),
+    false,
+  );
+
+  // 8. Already-bloated panel box (handled by sanitizeStage1CandidateForTapRoi) -> returns false.
+  assert.equal(
+    shouldRefineOffCenterMultiLobeStage1TapBox({
+      rect: { x: 100, y: 200, w: 900, h: 600 },
+      pageWidth: 2000,
+      pageHeight: 2872,
+      tapX: 320,
+      tapY: 450,
+    }),
+    false,
+  );
+
+  // 9. Tap far outside origRect (+ margin) -> returns false.
+  assert.equal(
+    shouldRefineOffCenterMultiLobeStage1TapBox({
+      rect: bridgedOrig,
+      pageWidth: 2000,
+      pageHeight: 2872,
+      tapX: 100,
+      tapY: 100,
+    }),
+    false,
+  );
+});
+
 
 
 

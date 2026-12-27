@@ -2336,6 +2336,13 @@ test('S14-F05(P2): handleJump resets jump suppression on landing so subsequent m
   };
   const findNode = (tree, pred) => {
     if (!tree || typeof tree !== 'object') return null;
+    if (Array.isArray(tree)) {
+      for (const item of tree) {
+        const hit = findNode(item, pred);
+        if (hit) return hit;
+      }
+      return null;
+    }
     if (pred(tree)) return tree;
     for (const child of tree.children || []) {
       const hit = findNode(child, pred);
@@ -2553,4 +2560,187 @@ test('S15-F03(P2): auto-crop blob: URLs never occupy readerPreloadWindow 24-page
   assert.equal(readerPreloadWindow.getCachedKeys().some((k) => k.startsWith('blob:')), false);
   // All 24 network pages (including page 1 and page 24) survived without capacity halving!
   assert.equal(readerPreloadWindow.getPageState('http://127.0.0.1:25600/api/v1/books/B_CAP/pages/24?u=u1').status, 'ready');
+});
+
+// ============================================================================
+// S15-F04: "Make global default" physically deletes matching per-series override
+// ============================================================================
+
+test('S15-F04(P2): ReaderFilterSettings and ReaderBubbleSettings delete per-series override key via onDefault when setting as global default', () => {
+  const ReactMock = {
+    Fragment: 'Fragment',
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+    useMemo: (fn) => fn(),
+    useEffect: () => {},
+  };
+
+  let capturedMangaFilterProps = null;
+  const filterLoader = createReaderModuleLoader({
+    globals: { React: ReactMock },
+    moduleMocks: {
+      react: { default: ReactMock, ...ReactMock },
+      '@mui/material/Divider': { default: 'Divider' },
+      '@mui/material/Stack': { default: 'Stack' },
+      '@/features/reader/filters/settings/components/ReaderSettingBrightness.tsx': { ReaderSettingBrightness: 'Brightness' },
+      '@/features/reader/filters/settings/components/ReaderSettingContrast.tsx': { ReaderSettingContrast: 'Contrast' },
+      '@/features/reader/filters/settings/components/ReaderSettingSaturate.tsx': { ReaderSettingSaturate: 'Saturate' },
+      '@/features/reader/filters/settings/components/ReaderSettingHue.tsx': { ReaderSettingHue: 'Hue' },
+      '@/features/reader/filters/settings/components/ReaderSettingRGBA.tsx': { ReaderSettingRGBA: 'RGBA' },
+      '@/features/reader/filters/settings/components/ReaderSettingSepia.tsx': { ReaderSettingSepia: 'Sepia' },
+      '@/features/reader/filters/settings/components/ReaderSettingGrayscale.tsx': { ReaderSettingGrayscale: 'Grayscale' },
+      '@/features/reader/filters/settings/components/ReaderSettingInvert.tsx': { ReaderSettingInvert: 'Invert' },
+      '@/features/reader/settings/ReaderSettings.constants.tsx': { DEFAULT_READER_SETTINGS: { customFilter: { sepia: false } } },
+      '@/base/components/buttons/ResetButton.tsx': { ResetButton: 'ResetButton' },
+      '@/host/MangaFilterSettings.tsx': {
+        MangaFilterSettings: (props) => {
+          capturedMangaFilterProps = props;
+          return { type: 'MangaFilterSettings', props, children: [] };
+        },
+      },
+    },
+  });
+
+  const { ReaderFilterSettings } = filterLoader.loadHost('patches/ReaderFilterSettings.tsx');
+  const findNode = (tree, pred) => {
+    if (!tree || typeof tree !== 'object') return null;
+    if (Array.isArray(tree)) {
+      for (const item of tree) {
+        const hit = findNode(item, pred);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (pred(tree)) return tree;
+    for (const child of tree.children || []) {
+      const hit = findNode(child, pred);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  const sampleFilter = {
+    brightness: { value: 100, enabled: false },
+    contrast: { value: 100, enabled: false },
+    saturate: { value: 100, enabled: false },
+    hue: { value: 0, enabled: false },
+    rgba: { value: { red: 0, green: 0, blue: 0, alpha: 0, blendMode: 'normal' }, enabled: false },
+    sepia: true,
+    grayscale: false,
+    invert: false,
+  };
+
+  // 1a. ReaderFilterSettings with active per-series override (isDefaultable=true, isDefault=false):
+  //     onMakeGlobal MUST write global default AND call onDefault('customFilter') to physically delete series override.
+  const filterUpdates = [];
+  const filterDefaults = [];
+  const filterTree1 = ReaderFilterSettings({
+    settings: { customFilter: { value: sampleFilter, isDefault: false } },
+    updateSetting: (...args) => filterUpdates.push(args),
+    onDefault: (k) => filterDefaults.push(k),
+    isDefaultable: true,
+  });
+  const mfNode1 = findNode(filterTree1, (n) => typeof n.type === 'function');
+  assert.ok(mfNode1, 'ReaderFilterSettings must render MangaFilterSettings');
+  mfNode1.type(mfNode1.props);
+  assert.ok(capturedMangaFilterProps && typeof capturedMangaFilterProps.onMakeGlobal === 'function');
+  capturedMangaFilterProps.onMakeGlobal();
+  assert.equal(filterUpdates.length, 1);
+  assert.deepEqual(plain(filterUpdates[0]), ['customFilter', sampleFilter, true, true]);
+  assert.deepEqual(filterDefaults, ['customFilter']);
+
+  // 1b. ReaderFilterSettings already following global (isDefaultable=true, isDefault=true):
+  //     onMakeGlobal MUST write global default and MUST NOT trigger redundant onDefault().
+  filterUpdates.length = 0;
+  filterDefaults.length = 0;
+  capturedMangaFilterProps = null;
+  const filterTree2 = ReaderFilterSettings({
+    settings: { customFilter: { value: sampleFilter, isDefault: true } },
+    updateSetting: (...args) => filterUpdates.push(args),
+    onDefault: (k) => filterDefaults.push(k),
+    isDefaultable: true,
+  });
+  const mfNode2 = findNode(filterTree2, (n) => typeof n.type === 'function');
+  mfNode2.type(mfNode2.props);
+  capturedMangaFilterProps.onMakeGlobal();
+  assert.equal(filterUpdates.length, 1);
+  assert.deepEqual(plain(filterUpdates[0]), ['customFilter', sampleFilter, true, true]);
+  assert.deepEqual(filterDefaults, [], 'must not invoke redundant onDefault when customFilter already follows global');
+
+  // 2. ReaderBubbleSettings real TSX execution via createReaderModuleLoader
+  const bubbleLoader = createReaderModuleLoader({
+    window: {
+      matchMedia: () => ({ matches: true }),
+    },
+    globals: {
+      React: ReactMock,
+      WebAssembly: globalThis.WebAssembly,
+      Worker: function MockWorker() {},
+      OffscreenCanvas: function MockOffscreenCanvas() {},
+    },
+    moduleMocks: {
+      react: { __esModule: true, default: ReactMock, ...ReactMock },
+      '@mui/material/Box': { __esModule: true, default: 'Box' },
+      '@mui/material/Button': { __esModule: true, default: 'Button' },
+      '@mui/material/Divider': { __esModule: true, default: 'Divider' },
+      '@mui/material/FormControlLabel': { __esModule: true, default: 'FormControlLabel' },
+      '@mui/material/MenuItem': { __esModule: true, default: 'MenuItem' },
+      '@mui/material/Select': { __esModule: true, default: 'Select' },
+      '@mui/material/Slider': { __esModule: true, default: 'Slider' },
+      '@mui/material/Stack': { __esModule: true, default: 'Stack' },
+      '@mui/material/Switch': { __esModule: true, default: 'Switch' },
+      '@mui/material/Typography': { __esModule: true, default: 'Typography' },
+      '@/host/useReaderHostI18n.ts': {
+        useReaderHostI18n: () => ({ rt: (k) => k }),
+      },
+    },
+  });
+
+  const { ReaderBubbleSettings } = bubbleLoader.loadHost('ReaderBubbleSettings.tsx');
+  const { DEFAULT_BUBBLE_SETTINGS } = bubbleLoader.loadHost('BubbleDetectorTypes.ts');
+  const customBubble = { ...DEFAULT_BUBBLE_SETTINGS, enabled: true, magnifierMode: 'bubble', zoom: '2' };
+
+  // 2a. Active per-series bubble override (isDefaultable=true, isDefault=false) -> calls updateSetting(..., true, true) + onDefault('bubbleMagnifier')
+  const bubbleUpdates = [];
+  const bubbleDefaults = [];
+  const bubbleTree1 = ReaderBubbleSettings({
+    settings: { bubbleMagnifier: { value: customBubble, isDefault: false }, hotkeys: {} },
+    updateSetting: (...args) => bubbleUpdates.push(args),
+    onDefault: (k) => bubbleDefaults.push(k),
+    isDefaultable: true,
+  });
+  const makeGlobalBtn1 = findNode(
+    bubbleTree1,
+    (n) => n.type === 'Button' && Array.isArray(n.children) && n.children.includes('设为全局默认'),
+  );
+  assert.ok(makeGlobalBtn1 && typeof makeGlobalBtn1.props.onClick === 'function', 'Make global default button must exist');
+  makeGlobalBtn1.props.onClick();
+  assert.equal(bubbleUpdates.length, 1);
+  assert.equal(bubbleUpdates[0][0], 'bubbleMagnifier');
+  assert.equal(bubbleUpdates[0][1].magnifierMode, 'bubble');
+  assert.equal(bubbleUpdates[0][1].zoom, '2');
+  assert.equal(bubbleUpdates[0][2], true);
+  assert.equal(bubbleUpdates[0][3], true);
+  assert.deepEqual(bubbleDefaults, ['bubbleMagnifier']);
+
+  // 2b. Already following global (isDefaultable=true, isDefault=true) -> writes global default, ZERO redundant onDefault() calls
+  bubbleUpdates.length = 0;
+  bubbleDefaults.length = 0;
+  const bubbleTree2 = ReaderBubbleSettings({
+    settings: { bubbleMagnifier: { value: customBubble, isDefault: true }, hotkeys: {} },
+    updateSetting: (...args) => bubbleUpdates.push(args),
+    onDefault: (k) => bubbleDefaults.push(k),
+    isDefaultable: true,
+  });
+  const makeGlobalBtn2 = findNode(
+    bubbleTree2,
+    (n) => n.type === 'Button' && Array.isArray(n.children) && n.children.includes('设为全局默认'),
+  );
+  assert.ok(makeGlobalBtn2 && typeof makeGlobalBtn2.props.onClick === 'function');
+  makeGlobalBtn2.props.onClick();
+  assert.equal(bubbleUpdates.length, 1);
+  assert.equal(bubbleUpdates[0][0], 'bubbleMagnifier');
+  assert.equal(bubbleUpdates[0][2], true);
+  assert.equal(bubbleUpdates[0][3], true);
+  assert.deepEqual(bubbleDefaults, [], 'must not invoke redundant onDefault when bubbleMagnifier already follows global');
 });
