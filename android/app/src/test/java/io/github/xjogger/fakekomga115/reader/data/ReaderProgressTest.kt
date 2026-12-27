@@ -2,11 +2,16 @@ package io.github.xjogger.fakekomga115.reader.data
 
 import android.content.Context
 import android.os.Looper
+import io.github.xjogger.fakekomga115.reader.controller.ReaderProgressConflictController
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.shell.LocalTestHttpServer
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
@@ -508,15 +513,367 @@ class ReaderProgressTest {
             // 4. Subsequent keepLocalAfterConflict advances strictly past T_remote.
             staleNext.set(false)
             serverUpdatedHeader.set("2026-12-27T08:10:01.000Z")
-            progress.keepLocalAfterConflict(book, page = 21, total = 30, pageFinished = true, remoteUpdatedAt = remoteTs)
+            progress.keepLocalAfterConflict(
+                book,
+                page = 21,
+                total = 30,
+                pageFinished = true,
+                remoteUpdatedAt = remoteTs,
+                rawUpdatedAt = "2026-12-27T08:10:00.500Z",
+            )
             awaitJob(progress.flush())
             assertEquals(3, recordedHeaders.size)
             val ts3 = checkNotNull(ProgressInstant.parseRfc3339(recordedHeaders[2].first))
             assertTrue("Write after conflict resolution must strictly exceed remote timestamp", ts3 > remoteTs)
+            assertEquals("2026-12-27T08:10:00.500Z", recordedHeaders[2].second)
             assertEquals(21, recordedHeaders[2].third)
         } finally {
             tsServer.close()
         }
+    }
+
+    @Test
+    fun keepLocalAfterConflictAndConflictControllerAdvanceServerBaselineWithoutPriorAlignToRemote() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val remoteResponse = AtomicReference<String?>(null)
+        val probeGate = AtomicReference<CountDownLatch?>(null)
+        val recordedPatches = CopyOnWriteArrayList<RecordedPatch>()
+        val casServer = LocalTestHttpServer { req ->
+            when {
+                req.path == "/api/v1/users/me" -> LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", "application/json")
+                    .body("""{"id":"user-cas","roles":["USER"]}""")
+                req.method == "GET" && req.path.endsWith("/read-progress") -> {
+                    probeGate.get()?.await(5, TimeUnit.SECONDS)
+                    val body = remoteResponse.get()
+                    if (body == null) {
+                        LocalTestHttpServer.Response(204, "No Content")
+                    } else {
+                        LocalTestHttpServer.Response(200, "OK")
+                            .setHeader("Content-Type", "application/json")
+                            .body(body)
+                    }
+                }
+                req.method == "PATCH" && req.path.endsWith("/read-progress") -> {
+                    val bookId = req.path.removePrefix("/api/v1/books/").removeSuffix("/read-progress")
+                    val payload = JSONObject(String(req.body, Charsets.UTF_8))
+                    recordedPatches += RecordedPatch(
+                        bookId = bookId,
+                        userId = req.header("X-FK115-User-Id"),
+                        orderHeader = req.header(ReaderApi.PROGRESS_ORDER_HEADER),
+                        clientUpdatedAt = req.header(ReaderApi.PROGRESS_CLIENT_UPDATED_AT_HEADER),
+                        baselineUpdatedAt = req.header(ReaderApi.PROGRESS_BASELINE_UPDATED_AT_HEADER),
+                        page = payload.getInt("page"),
+                        completed = payload.getBoolean("completed"),
+                    )
+                    LocalTestHttpServer.Response(204, "No Content")
+                }
+                else -> LocalTestHttpServer.Response(404, "Not Found")
+            }
+        }
+        val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val casOrigin = ServerOrigin.parse(casServer.url())
+            setSession(casOrigin, "cas-${UUID.randomUUID()}")
+            val api = ReaderApi(ReaderPreferences.Session(casOrigin, false)).apply { identify() }
+            val store = SharedPreferencesProgressQueueStore.forContext(app)
+            val originKey = progressOriginKey(casOrigin, false)
+            var wallMs = 1_767_000_020_000L
+            val progress = ReaderProgress(api, incognito = false, queueStore = store, nowMillis = { wallMs })
+
+            val oldBaseline = "2026-12-27T08:00:00.100Z"
+            val oldTs = checkNotNull(ProgressInstant.parseRfc3339(oldBaseline))
+            val remoteRaw1 = "2026-12-27T08:12:00.500Z"
+            val remoteTs1 = checkNotNull(ProgressInstant.parseRfc3339(remoteRaw1))
+
+            // 1. Direct keepLocalAfterConflict WITHOUT prior alignToRemote must advance both
+            //    localSnapshot.serverBaselineUpdatedAt and X-FK115-Progress-Baseline-Updated-At.
+            val bookKeep = ReaderBook("book-keep", "series-cas", "Vol Keep", "1", 1)
+            store.saveLocalSnapshot(
+                originKey,
+                "user-cas",
+                LocalProgressSnapshot("book-keep", "series-cas", page = 4, total = 30, completed = false, updatedAt = oldTs, serverBaselineUpdatedAt = oldBaseline),
+            )
+            progress.seedOpenedPosition(bookKeep, 4, 30, pageFinished = true, snapshot = checkNotNull(progress.localSnapshot("book-keep")))
+            progress.keepLocalAfterConflict(
+                book = bookKeep,
+                page = 4,
+                total = 30,
+                pageFinished = true,
+                remoteUpdatedAt = remoteTs1,
+                rawUpdatedAt = remoteRaw1,
+            )
+            assertEquals(remoteRaw1, progress.localSnapshot("book-keep")?.serverBaselineUpdatedAt)
+            awaitJob(progress.flush())
+            assertEquals(1, recordedPatches.size)
+            assertEquals("book-keep", recordedPatches[0].bookId)
+            assertEquals(remoteRaw1, recordedPatches[0].baselineUpdatedAt)
+            assertTrue(checkNotNull(ProgressInstant.parseRfc3339(recordedPatches[0].clientUpdatedAt)) > remoteTs1)
+
+            // Also verify null rawUpdatedAt falls back to remoteUpdatedAt.toRfc3339Utc().
+            val bookKeepNullRaw = ReaderBook("book-keep-null", "series-cas", "Vol NullRaw", "2", 1)
+            val remoteTsNullRaw = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:13:00.250Z"))
+            store.saveLocalSnapshot(
+                originKey,
+                "user-cas",
+                LocalProgressSnapshot("book-keep-null", "series-cas", page = 3, total = 30, completed = false, updatedAt = oldTs, serverBaselineUpdatedAt = oldBaseline),
+            )
+            progress.seedOpenedPosition(bookKeepNullRaw, 3, 30, pageFinished = true, snapshot = checkNotNull(progress.localSnapshot("book-keep-null")))
+            progress.keepLocalAfterConflict(
+                book = bookKeepNullRaw,
+                page = 3,
+                total = 30,
+                pageFinished = true,
+                remoteUpdatedAt = remoteTsNullRaw,
+                rawUpdatedAt = null,
+            )
+            assertEquals(remoteTsNullRaw.toRfc3339Utc(), progress.localSnapshot("book-keep-null")?.serverBaselineUpdatedAt)
+            awaitJob(progress.flush())
+            assertEquals(2, recordedPatches.size)
+            assertEquals(remoteTsNullRaw.toRfc3339Utc(), recordedPatches[1].baselineUpdatedAt)
+
+            // 2. ConflictController.onUserTurnedPage (with active ConflictBanner, no alignToRemote)
+            //    must advance serverBaselineUpdatedAt so the turn PATCH carries the remote baseline.
+            val bookTurn = ReaderBook("book-turn", "series-cas", "Vol Turn", "3", 1)
+            val remoteRawTurn = "2026-12-27T08:15:00.750Z"
+            val remoteTsTurn = checkNotNull(ProgressInstant.parseRfc3339(remoteRawTurn))
+            store.saveLocalSnapshot(
+                originKey,
+                "user-cas",
+                LocalProgressSnapshot("book-turn", "series-cas", page = 5, total = 30, completed = false, updatedAt = oldTs, serverBaselineUpdatedAt = oldBaseline),
+            )
+            remoteResponse.set("""{"page":22,"completed":false,"lastModified":"$remoteRawTurn"}""")
+            var activeBookId: String? = bookTurn.id
+            var activePage = 5
+            val controller = ReaderProgressConflictController(
+                scope = controllerScope,
+                isIncognito = { false },
+                isActive = { true },
+                activeBookId = { activeBookId },
+                currentPage = { activePage },
+                currentPageFinished = { true },
+                totalPages = { 30 },
+                apiProvider = { api },
+                progressProvider = { progress },
+            )
+            controller.prepareForOpen(bookTurn, requestedPage = 0, pageFinished = true, totalPages = 30)
+            controller.probeOnce(bookTurn, totalPages = 30)
+            waitUntilMain { controller.state is RemoteProgressConflictState.ConflictBanner }
+
+            activePage = 6
+            controller.onUserTurnedPage()
+            assertEquals(RemoteProgressConflictState.Resolved, controller.state)
+            assertEquals(remoteRawTurn, progress.localSnapshot("book-turn")?.serverBaselineUpdatedAt)
+            progress.viewed(bookTurn, page = 6, total = 30)
+            awaitJob(progress.flush())
+            assertEquals(3, recordedPatches.size)
+            assertEquals("book-turn", recordedPatches[2].bookId)
+            assertEquals(6, recordedPatches[2].page)
+            assertEquals(remoteRawTurn, recordedPatches[2].baselineUpdatedAt)
+            assertTrue(checkNotNull(ProgressInstant.parseRfc3339(recordedPatches[2].clientUpdatedAt)) > remoteTsTurn)
+
+            // 3. ConflictController.dismissConflict passes rawUpdatedAt and advances serverBaselineUpdatedAt.
+            val bookDismiss = ReaderBook("book-dismiss", "series-cas", "Vol Dismiss", "4", 1)
+            val remoteRawDismiss = "2026-12-27T08:16:00.333Z"
+            val remoteTsDismiss = checkNotNull(ProgressInstant.parseRfc3339(remoteRawDismiss))
+            store.saveLocalSnapshot(
+                originKey,
+                "user-cas",
+                LocalProgressSnapshot("book-dismiss", "series-cas", page = 7, total = 30, completed = false, updatedAt = oldTs, serverBaselineUpdatedAt = oldBaseline),
+            )
+            remoteResponse.set("""{"page":25,"completed":false,"lastModified":"$remoteRawDismiss"}""")
+            controller.reset()
+            activeBookId = bookDismiss.id
+            activePage = 7
+            controller.prepareForOpen(bookDismiss, requestedPage = 0, pageFinished = true, totalPages = 30)
+            controller.probeOnce(bookDismiss, totalPages = 30)
+            waitUntilMain { controller.state is RemoteProgressConflictState.ConflictBanner }
+
+            controller.dismissConflict(bookDismiss)
+            assertEquals(RemoteProgressConflictState.Resolved, controller.state)
+            assertEquals(remoteRawDismiss, progress.localSnapshot("book-dismiss")?.serverBaselineUpdatedAt)
+            awaitJob(progress.flush())
+            assertEquals(4, recordedPatches.size)
+            assertEquals("book-dismiss", recordedPatches[3].bookId)
+            assertEquals(7, recordedPatches[3].page)
+            assertEquals(remoteRawDismiss, recordedPatches[3].baselineUpdatedAt)
+            assertTrue(checkNotNull(ProgressInstant.parseRfc3339(recordedPatches[3].clientUpdatedAt)) > remoteTsDismiss)
+
+            // 4. Late probeOnce returning a newer remote AFTER userNavigated == true must still
+            //    advance serverBaselineUpdatedAt so local writes never stay stuck on oldBaseline.
+            val bookLateProbe = ReaderBook("book-late", "series-cas", "Vol Late", "5", 1)
+            val remoteRawLate = "2026-12-27T08:14:00.900Z"
+            // Wall clock ahead of remote so evaluateRemoteProgressConflict returns null after user turns.
+            wallMs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:17:00.000Z")).epochMillis
+            store.saveLocalSnapshot(
+                originKey,
+                "user-cas",
+                LocalProgressSnapshot("book-late", "series-cas", page = 2, total = 30, completed = false, updatedAt = oldTs, serverBaselineUpdatedAt = oldBaseline),
+            )
+            val gate = CountDownLatch(1)
+            probeGate.set(gate)
+            remoteResponse.set("""{"page":19,"completed":false,"lastModified":"$remoteRawLate"}""")
+            controller.reset()
+            activeBookId = bookLateProbe.id
+            activePage = 2
+            controller.prepareForOpen(bookLateProbe, requestedPage = 0, pageFinished = true, totalPages = 30)
+            controller.probeOnce(bookLateProbe, totalPages = 30)
+
+            // User turns to page 3 BEFORE probe finishes (debounce still pending with oldBaseline).
+            activePage = 3
+            controller.onUserTurnedPage()
+            progress.viewed(bookLateProbe, page = 3, total = 30)
+            assertEquals(oldBaseline, progress.localSnapshot("book-late")?.serverBaselineUpdatedAt)
+
+            // Release probe -> late remote snapshot advances baseline for both snapshot and unsent pending write.
+            gate.countDown()
+            waitUntilMain { progress.localSnapshot("book-late")?.serverBaselineUpdatedAt == remoteRawLate }
+            awaitJob(progress.flush())
+            assertEquals(5, recordedPatches.size)
+            assertEquals("book-late", recordedPatches[4].bookId)
+            assertEquals(3, recordedPatches[4].page)
+            assertEquals(remoteRawLate, recordedPatches[4].baselineUpdatedAt)
+        } finally {
+            probeGate.get()?.countDown()
+            controllerScope.cancel()
+            casServer.close()
+        }
+    }
+
+    @Test
+    fun shouldDeferInitialOverwriteCoversCompletedBookReopenAndRequestedPageMismatch() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        setSession(origin1, "alice-${UUID.randomUUID()}")
+        val api = ReaderApi(ReaderPreferences.Session(origin1, false)).apply { identify() }
+        val store = SharedPreferencesProgressQueueStore.forContext(app)
+        val originKey = progressOriginKey(origin1, false)
+        val progress = ReaderProgress(api, incognito = false, queueStore = store)
+        val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+        try {
+            val localTs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:00:00.100Z"))
+            val newerRemoteTs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:05:00.250Z"))
+            val olderRemoteTs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T07:55:00.000Z"))
+
+            var activeBookId: String? = null
+            var activePage = 1
+            val controller = ReaderProgressConflictController(
+                scope = controllerScope,
+                isIncognito = { false },
+                isActive = { true },
+                activeBookId = { activeBookId },
+                currentPage = { activePage },
+                currentPageFinished = { true },
+                totalPages = { 30 },
+                apiProvider = { api },
+                progressProvider = { progress },
+            )
+
+            // Case 1: Completed book (local page=30 completed=true -> reopen resumePage=1) with strictly newer remote.
+            val completedBook = ReaderBook(
+                id = "book-completed",
+                seriesId = "s-defer",
+                title = "Completed Vol",
+                numberLabel = "1",
+                resumePage = 1,
+                remoteProgress = RemoteReadProgress(30, completed = true, updatedAt = newerRemoteTs, rawUpdatedAt = "2026-12-27T08:05:00.250Z"),
+            )
+            store.saveLocalSnapshot(
+                originKey,
+                "user-alice",
+                LocalProgressSnapshot("book-completed", "s-defer", page = 30, total = 30, completed = true, updatedAt = localTs),
+            )
+            activeBookId = completedBook.id
+            activePage = controller.prepareForOpen(completedBook, requestedPage = 0, pageFinished = true, totalPages = 30)
+            assertEquals("Completed book reopen must start at resumePage=1", 1, activePage)
+            assertTrue(
+                "Completed book reopen with newer remote at page 30 must defer initial overwrite",
+                controller.shouldDeferInitialOverwrite(completedBook, currentPage = 1, totalPages = 30, turned = false),
+            )
+            assertFalse(
+                "Actual page turn must stop deferring overwrite",
+                controller.shouldDeferInitialOverwrite(completedBook, currentPage = 2, totalPages = 30, turned = true),
+            )
+            controller.onUserTurnedPage()
+            assertFalse(
+                "After userNavigated becomes true, overwrite must no longer be deferred",
+                controller.shouldDeferInitialOverwrite(completedBook, currentPage = 1, totalPages = 30, turned = false),
+            )
+
+            // Case 2: Explicit requestedPage != localSnap.page with strictly newer remote on another page.
+            val mismatchBook = ReaderBook(
+                id = "book-mismatch",
+                seriesId = "s-defer",
+                title = "Mismatch Vol",
+                numberLabel = "2",
+                resumePage = 18,
+                remoteProgress = RemoteReadProgress(18, completed = false, updatedAt = newerRemoteTs, rawUpdatedAt = "2026-12-27T08:05:00.250Z"),
+            )
+            store.saveLocalSnapshot(
+                originKey,
+                "user-alice",
+                LocalProgressSnapshot("book-mismatch", "s-defer", page = 5, total = 30, completed = false, updatedAt = localTs),
+            )
+            controller.reset()
+            activeBookId = mismatchBook.id
+            activePage = controller.prepareForOpen(mismatchBook, requestedPage = 2, pageFinished = true, totalPages = 30)
+            assertEquals(2, activePage)
+            assertTrue(
+                "requestedPage != localSnap.page with newer remote must defer initial overwrite",
+                controller.shouldDeferInitialOverwrite(mismatchBook, currentPage = 2, totalPages = 30, turned = false),
+            )
+
+            // Case 3: Older or equal remote timestamp must NOT defer when local snapshot exists.
+            val olderRemoteBook = mismatchBook.copy(
+                id = "book-older",
+                remoteProgress = RemoteReadProgress(18, completed = false, updatedAt = olderRemoteTs, rawUpdatedAt = "2026-12-27T07:55:00.000Z"),
+            )
+            store.saveLocalSnapshot(
+                originKey,
+                "user-alice",
+                LocalProgressSnapshot("book-older", "s-defer", page = 5, total = 30, completed = false, updatedAt = localTs),
+            )
+            controller.reset()
+            activeBookId = olderRemoteBook.id
+            activePage = controller.prepareForOpen(olderRemoteBook, requestedPage = 2, pageFinished = true, totalPages = 30)
+            assertFalse(
+                "Older remote must not defer initial overwrite",
+                controller.shouldDeferInitialOverwrite(olderRemoteBook, currentPage = 2, totalPages = 30, turned = false),
+            )
+
+            // Case 4: No openingSnapshot (first open on device) defers when remote.page != currentPage.
+            val freshBook = ReaderBook(
+                id = "book-fresh",
+                seriesId = "s-defer",
+                title = "Fresh Vol",
+                numberLabel = "3",
+                resumePage = 15,
+                remoteProgress = RemoteReadProgress(15, completed = false, updatedAt = newerRemoteTs, rawUpdatedAt = "2026-12-27T08:05:00.250Z"),
+            )
+            controller.reset()
+            activeBookId = freshBook.id
+            activePage = controller.prepareForOpen(freshBook, requestedPage = 1, pageFinished = true, totalPages = 30)
+            assertTrue(
+                "No opening snapshot with remote on different page must defer",
+                controller.shouldDeferInitialOverwrite(freshBook, currentPage = 1, totalPages = 30, turned = false),
+            )
+            assertFalse(
+                "Same page as remote must not defer",
+                controller.shouldDeferInitialOverwrite(freshBook, currentPage = 15, totalPages = 30, turned = false),
+            )
+        } finally {
+            controllerScope.cancel()
+        }
+    }
+
+    private fun waitUntilMain(predicate: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        val looper = shadowOf(Looper.getMainLooper())
+        while (!predicate() && System.nanoTime() < deadline) {
+            looper.idleFor(25, TimeUnit.MILLISECONDS)
+            Thread.sleep(10)
+        }
+        assertTrue("Condition did not become true within timeout", predicate())
     }
 
     private fun awaitJob(job: Job?) {

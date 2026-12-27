@@ -40,3 +40,8 @@
 -keep class io.github.xjogger.fakekomga115.reader.bubble.BubbleDetectorNative {
     native <methods>;
 }
+
+# Preserve Conscrypt / NetworkSecurityConfig 3-arg reflective TLS verification overload
+-keepclassmembers class io.github.xjogger.fakekomga115.shell.CompositeX509TrustManager {
+    public java.util.List checkServerTrusted(java.security.cert.X509Certificate[], java.lang.String, java.lang.String);
+}

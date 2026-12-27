@@ -743,13 +743,87 @@ internal class ReaderProgress(
         if (uid != null) queueStore.noteClockInstant(originKey, uid, aligned)
     }
 
-    fun noteRemoteBaseline(bookId: String, rawUpdatedAt: String?, instant: ProgressInstant?) {
+    fun noteRemoteBaseline(
+        bookId: String,
+        rawUpdatedAt: String?,
+        instant: ProgressInstant?,
+        refreshUnsentPending: Boolean = false,
+    ) {
         if (incognito) return
-        if (!rawUpdatedAt.isNullOrBlank()) {
-            serverBaselines[bookId] = rawUpdatedAt
+        val normalizedRaw = rawUpdatedAt?.trim()?.takeIf { it.isNotEmpty() }
+        val effectiveInstant = instant ?: ProgressInstant.parseRfc3339(normalizedRaw)
+        val effectiveBaseline = normalizedRaw ?: effectiveInstant?.toRfc3339Utc()
+        if (effectiveInstant != null) {
+            alignClockAtLeast(effectiveInstant)
         }
-        if (instant != null) {
-            alignClockAtLeast(instant)
+        if (effectiveBaseline != null) {
+            val uid = api.userId?.takeIf { it.isNotBlank() }
+            val existingSnap = uid?.let { queueStore.loadLocalSnapshot(originKey, it, bookId) }
+            val currentBaseline = serverBaselines[bookId] ?: existingSnap?.serverBaselineUpdatedAt
+            val currentBaselineTs = ProgressInstant.parseRfc3339(currentBaseline)
+            val shouldAdvance = effectiveInstant == null || currentBaselineTs == null || effectiveInstant >= currentBaselineTs
+            if (shouldAdvance) {
+                serverBaselines[bookId] = effectiveBaseline
+                if (uid != null && existingSnap != null) {
+                    val snapBaselineTs = ProgressInstant.parseRfc3339(existingSnap.serverBaselineUpdatedAt)
+                    if (effectiveInstant == null || snapBaselineTs == null || effectiveInstant >= snapBaselineTs) {
+                        if (existingSnap.serverBaselineUpdatedAt != effectiveBaseline) {
+                            queueStore.saveLocalSnapshot(
+                                originKey,
+                                uid,
+                                existingSnap.copy(serverBaselineUpdatedAt = effectiveBaseline),
+                            )
+                        }
+                    }
+                }
+                if (refreshUnsentPending && uid != null && writing?.isActive != true) {
+                    val queued = pending[bookId]
+                    if (queued != null && queued.userId == uid) {
+                        val queuedBaselineTs = ProgressInstant.parseRfc3339(queued.baselineUpdatedAt)
+                        if (effectiveInstant == null || queuedBaselineTs == null || effectiveInstant > queuedBaselineTs) {
+                            val nextInstant = if (effectiveInstant != null && queued.updatedAt <= effectiveInstant) {
+                                clock.next()
+                            } else {
+                                queued.updatedAt
+                            }
+                            val nextClientUpdatedAt = nextInstant.toRfc3339Utc()
+                            val updatedQueued = queued.copy(
+                                updatedAt = nextInstant,
+                                clientUpdatedAt = nextClientUpdatedAt,
+                                baselineUpdatedAt = effectiveBaseline,
+                            )
+                            pending[bookId] = updatedQueued
+                            queueStore.upsert(
+                                originKey,
+                                uid,
+                                PersistedProgressEntry(
+                                    bookId = bookId,
+                                    seriesId = updatedQueued.update.book.seriesId,
+                                    page = updatedQueued.update.page,
+                                    total = updatedQueued.update.total,
+                                    completed = updatedQueued.update.completed,
+                                    writerId = updatedQueued.writerId,
+                                    sequence = updatedQueued.sequence,
+                                    updatedAt = nextInstant.epochMillis,
+                                    clientUpdatedAt = nextClientUpdatedAt,
+                                    baselineUpdatedAt = effectiveBaseline,
+                                ),
+                            )
+                            val refreshedSnap = queueStore.loadLocalSnapshot(originKey, uid, bookId)
+                            if (refreshedSnap != null && nextInstant > refreshedSnap.updatedAt) {
+                                queueStore.saveLocalSnapshot(
+                                    originKey,
+                                    uid,
+                                    refreshedSnap.copy(
+                                        updatedAt = nextInstant,
+                                        serverBaselineUpdatedAt = effectiveBaseline,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -794,9 +868,12 @@ internal class ReaderProgress(
         total: Int,
         pageFinished: Boolean,
         remoteUpdatedAt: ProgressInstant,
+        rawUpdatedAt: String? = null,
     ) {
         if (incognito) return
+        val baseline = rawUpdatedAt?.trim()?.takeIf { it.isNotEmpty() } ?: remoteUpdatedAt.toRfc3339Utc()
         alignClockAtLeast(remoteUpdatedAt)
+        noteRemoteBaseline(book.id, baseline, remoteUpdatedAt)
         viewed(book, page, total, pageFinished, forceWrite = true)
     }
 

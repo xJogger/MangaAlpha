@@ -1949,7 +1949,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
         val current = book
         if (ready && current != null && status == null && selectedPage == page) {
-            progress?.viewed(current, page, pages.size, pageFinished)
+            if (!progressConflictController.shouldDeferInitialOverwrite(current, page, pages.size, turned = false)) {
+                progress?.viewed(current, page, pages.size, pageFinished)
+            }
             inspectWebtoon()
             prefetchNext()
         }

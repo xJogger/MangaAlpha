@@ -708,6 +708,7 @@ internal class WebtoonViewer(
 
         override fun onViewDetachedFromWindow(holder: RecyclerView.ViewHolder) {
             (holder as? StripHolder)?.release()
+            recycler.post { updateViewport() }
         }
 
         override fun onViewRecycled(holder: RecyclerView.ViewHolder) {

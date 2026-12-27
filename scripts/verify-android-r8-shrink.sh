@@ -189,7 +189,7 @@ if NDK_HOME_DETECTED="$(find_ndk_home)"; then
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/verify-android-r8-shrink.XXXXXXXX")"
-GOMOD_BACKUP_DIR=""
+GOMOD_BACKUP_DIR="${TMP_DIR}/gomod-bak"
 
 restore_gomod_if_needed() {
   if [[ -n "${GOMOD_BACKUP_DIR}" && -d "${GOMOD_BACKUP_DIR}" ]]; then
@@ -199,7 +199,7 @@ restore_gomod_if_needed() {
     if [[ -f "${GOMOD_BACKUP_DIR}/go.sum" ]]; then
       cp "${GOMOD_BACKUP_DIR}/go.sum" "${REPO_ROOT}/go.sum" || true
     fi
-    GOMOD_BACKUP_DIR=""
+    rm -rf -- "${GOMOD_BACKUP_DIR}" || true
   fi
 }
 
@@ -225,34 +225,66 @@ ensure_standard_aar() {
   for tool in go gomobile gobind; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
       echo "[ERROR] ${tool} is required to build android/app/libs/fk115.aar for standardRelease" >&2
-      exit 1
+      return 1
     fi
   done
   if [[ -z "${ANDROID_NDK_HOME:-}" || ! -d "${ANDROID_NDK_HOME}" ]]; then
     echo "[ERROR] ANDROID_NDK_HOME not found; cannot build android/app/libs/fk115.aar" >&2
-    exit 1
+    return 1
+  fi
+
+  if [[ "${REBUILD_AAR}" -eq 1 && -e "${aar_path}" ]]; then
+    echo "[R8] --rebuild-aar specified: removing existing ${aar_path} before rebuild"
+    if ! rm -f -- "${aar_path}"; then
+      echo "[ERROR] Failed to remove existing ${aar_path} before rebuild" >&2
+      return 1
+    fi
+  fi
+  if [[ "${REBUILD_AAR}" -eq 1 && -e "${aar_path}" ]]; then
+    echo "[ERROR] Existing ${aar_path} still present after removal attempt" >&2
+    return 1
   fi
 
   local gomobile_ver="${MA_GOMOBILE_VERSION:-${GOMOBILE_VERSION_DEFAULT}}"
   echo "[R8] Building android/app/libs/fk115.aar via gomobile bind (restoring go.mod/go.sum cleanly)..."
-  GOMOD_BACKUP_DIR="${TMP_DIR}/gomod-bak"
-  mkdir -p "${GOMOD_BACKUP_DIR}" "${ANDROID_DIR}/app/libs"
-  cp "${REPO_ROOT}/go.mod" "${GOMOD_BACKUP_DIR}/go.mod"
-  cp "${REPO_ROOT}/go.sum" "${GOMOD_BACKUP_DIR}/go.sum"
+  if ! mkdir -p "${GOMOD_BACKUP_DIR}" "${ANDROID_DIR}/app/libs"; then
+    echo "[ERROR] Failed to create backup/libs directories for fk115.aar build" >&2
+    return 1
+  fi
+  if ! cp "${REPO_ROOT}/go.mod" "${GOMOD_BACKUP_DIR}/go.mod" ||
+    ! cp "${REPO_ROOT}/go.sum" "${GOMOD_BACKUP_DIR}/go.sum"; then
+    echo "[ERROR] Failed to back up go.mod/go.sum before gomobile bind" >&2
+    rm -rf -- "${GOMOD_BACKUP_DIR}" || true
+    return 1
+  fi
 
+  local bind_rc=0
+  set +e
   (
-    cd "${REPO_ROOT}"
-    if ! GOPROXY=off go get "golang.org/x/mobile/bind@${gomobile_ver}" >/dev/null 2>&1; then
-      go get "golang.org/x/mobile/bind@${gomobile_ver}"
-    fi
-    gomobile bind -target=android/arm64 -androidapi 26 \
-      -o "${aar_path}" ./mobile
+    set -euo pipefail
+    cd "${REPO_ROOT}" &&
+      { GOPROXY=off go get "golang.org/x/mobile/bind@${gomobile_ver}" >/dev/null 2>&1 ||
+        go get "golang.org/x/mobile/bind@${gomobile_ver}"; } &&
+      gomobile bind -target=android/arm64 -androidapi 26 \
+        -o "${aar_path}" ./mobile
   )
+  bind_rc=$?
+  set -e
 
   restore_gomod_if_needed
+  if [[ "${bind_rc}" -ne 0 ]]; then
+    echo "[ERROR] gomobile bind failed (exit ${bind_rc}); refusing to reuse any stale fk115.aar" >&2
+    rm -f -- "${aar_path}" || true
+    return 1
+  fi
   if [[ ! -s "${aar_path}" ]]; then
-    echo "[ERROR] gomobile bind did not produce ${aar_path}" >&2
-    exit 1
+    echo "[ERROR] gomobile bind did not produce non-empty ${aar_path}" >&2
+    return 1
+  fi
+  if ! unzip -tq "${aar_path}" >/dev/null 2>&1; then
+    echo "[ERROR] Built ${aar_path} failed archive integrity check" >&2
+    rm -f -- "${aar_path}" || true
+    return 1
   fi
   echo "[R8] Built ${aar_path} ($(du -h "${aar_path}" | awk '{print $1}'))"
 }
@@ -264,7 +296,19 @@ verify_flavor() {
   if [[ "${flavor}" == "standard" ]]; then
     cap_flavor="Standard"
     max_mib="${MAX_STANDARD_APK_MIB}"
-    ensure_standard_aar
+    local aar_rc=0
+    set +e
+    (
+      set -euo pipefail
+      trap restore_gomod_if_needed EXIT
+      ensure_standard_aar
+    )
+    aar_rc=$?
+    set -e
+    if [[ "${aar_rc}" -ne 0 ]]; then
+      echo "FAIL [R8:${flavor}]: ensure_standard_aar failed (exit ${aar_rc})" >&2
+      return 1
+    fi
   else
     cap_flavor="Eink"
     max_mib="${MAX_EINK_APK_MIB}"
@@ -328,9 +372,17 @@ verify_flavor() {
 
   # Extract DEX files into TMP_DIR and run dexdump -f for exact bytecode descriptor inspection.
   local dex_work="${TMP_DIR}/dex-${flavor}"
-  mkdir -p "${dex_work}"
-  local dex_entries
-  dex_entries="$(unzip -Z1 "${apk_path}" | grep -E '^classes[0-9]*\.dex$' || true)"
+  if ! mkdir -p "${dex_work}"; then
+    echo "FAIL [R8:${flavor}]: Failed to create temporary DEX directory ${dex_work}" >&2
+    return 1
+  fi
+  local apk_entries=""
+  if ! apk_entries="$(unzip -Z1 "${apk_path}")"; then
+    echo "FAIL [R8:${flavor}]: unzip -Z1 failed on ${apk_path}" >&2
+    return 1
+  fi
+  local dex_entries=""
+  dex_entries="$(printf '%s\n' "${apk_entries}" | grep -E '^classes[0-9]*\.dex$' || true)"
   if [[ -z "${dex_entries}" ]]; then
     echo "FAIL [R8:${flavor}]: APK contains no classes*.dex entries" >&2
     return 1
@@ -342,13 +394,32 @@ verify_flavor() {
   while IFS= read -r dex_name; do
     [[ -z "${dex_name}" ]] && continue
     dex_count=$((dex_count + 1))
-    unzip -p "${apk_path}" "${dex_name}" > "${dex_work}/${dex_name}"
-    "${DEXDUMP_BIN}" -f "${dex_work}/${dex_name}" >> "${dex_dump_all}"
+    if ! unzip -p "${apk_path}" "${dex_name}" > "${dex_work}/${dex_name}"; then
+      echo "FAIL [R8:${flavor}]: unzip -p failed extracting ${dex_name}" >&2
+      return 1
+    fi
+    if ! "${DEXDUMP_BIN}" -f "${dex_work}/${dex_name}" >> "${dex_dump_all}"; then
+      echo "FAIL [R8:${flavor}]: dexdump -f failed on ${dex_name}" >&2
+      return 1
+    fi
   done <<< "${dex_entries}"
+  if [[ ! -s "${dex_dump_all}" ]]; then
+    echo "FAIL [R8:${flavor}]: dexdump -f produced empty output" >&2
+    return 1
+  fi
 
   local badging_file="${dex_work}/badging.txt"
-  "${AAPT_BIN}" dump badging "${apk_path}" > "${badging_file}"
+  if ! "${AAPT_BIN}" dump badging "${apk_path}" > "${badging_file}"; then
+    echo "FAIL [R8:${flavor}]: aapt dump badging failed on ${apk_path}" >&2
+    return 1
+  fi
+  if [[ ! -s "${badging_file}" ]]; then
+    echo "FAIL [R8:${flavor}]: aapt dump badging produced empty output" >&2
+    return 1
+  fi
 
+  local py_rc=0
+  set +e
   PYTHONDONTWRITEBYTECODE=1 python3 - \
     "${flavor}" "${apk_path}" "${mapping_txt}" "${seeds_txt}" \
     "${dex_dump_all}" "${badging_file}" "${max_mib}" "${dex_count}" "${dur}" "${flavor_json}" <<'PY'
@@ -400,10 +471,11 @@ with mapping_path.open("r", encoding="utf-8", errors="replace") as fh:
 
 seeds_text = seeds_path.read_text(encoding="utf-8", errors="replace")
 
-# Parse dexdump -f into {descriptor: {"methods": set(...), "fields": set(...)}}
+# Parse dexdump -f into {descriptor: {"methods": set(...), "method_sigs": set(...), "fields": set(...)}}
 dex_classes = {}
 cur_cls = None
 cur_section = None
+cur_method_name = None
 with dex_dump_path.open("r", encoding="utf-8", errors="replace") as fh:
     for raw_line in fh:
         line = raw_line.strip()
@@ -411,17 +483,31 @@ with dex_dump_path.open("r", encoding="utf-8", errors="replace") as fh:
             m = re.search(r"'([^']+)'", line)
             if m:
                 cur_cls = m.group(1)
-                dex_classes.setdefault(cur_cls, {"methods": set(), "fields": set()})
+                dex_classes.setdefault(
+                    cur_cls, {"methods": set(), "method_sigs": set(), "fields": set()}
+                )
                 cur_section = None
+                cur_method_name = None
         elif cur_cls is not None:
             if line.startswith(("Direct methods", "Virtual methods")):
                 cur_section = "methods"
+                cur_method_name = None
             elif line.startswith(("Static fields", "Instance fields")):
                 cur_section = "fields"
+                cur_method_name = None
+            elif cur_section and line.startswith("#"):
+                cur_method_name = None
             elif cur_section and line.startswith("name") and "'" in line:
                 m = re.search(r"'([^']+)'", line)
                 if m:
                     dex_classes[cur_cls][cur_section].add(m.group(1))
+                    if cur_section == "methods":
+                        cur_method_name = m.group(1)
+            elif cur_section == "methods" and cur_method_name and line.startswith("type") and "'" in line:
+                m = re.search(r"'([^']+)'", line)
+                if m:
+                    dex_classes[cur_cls]["method_sigs"].add(f"{cur_method_name}{m.group(1)}")
+                    cur_method_name = None
 
 def to_descriptor(java_name: str) -> str:
     return "L" + java_name.replace(".", "/") + ";"
@@ -483,6 +569,9 @@ required_methods = {
         "predictBubbleMaskNative",
         "applyGuidedStickerCutoutNative",
     ],
+    "io.github.xjogger.fakekomga115.shell.CompositeX509TrustManager": [
+        "checkServerTrusted([Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljava/lang/String;)Ljava/util/List;",
+    ],
 }
 if flavor == "standard":
     required_methods["io.github.xjogger.fakekomga115.MainActivity$AndroidBridge"] = [
@@ -498,15 +587,47 @@ if flavor == "standard":
         "setUiLang",
     ]
 
+identity_set = set(identity_classes)
 verified_method_count = 0
 for cls, methods in required_methods.items():
-    desc = to_descriptor(cls)
-    present = dex_classes.get(desc, {}).get("methods", set())
-    for m_name in methods:
-        if m_name not in present:
-            errors.append(f"Required un-obfuscated method {cls}.{m_name} missing from shrunk DEX")
+    if cls in identity_set:
+        target_cls = cls
+    else:
+        target_cls = class_map.get(cls)
+        if not target_cls or target_cls.startswith("R8$$REMOVED$$"):
+            errors.append(
+                f"Class {cls} holding required un-obfuscated method(s) was stripped/inlined by R8 (mapped={target_cls!r})"
+            )
+            continue
+    desc = to_descriptor(target_cls)
+    cls_info = dex_classes.get(desc, {})
+    present_names = cls_info.get("methods", set())
+    present_sigs = cls_info.get("method_sigs", set())
+    for m_spec in methods:
+        if "(" in m_spec:
+            if m_spec not in present_sigs:
+                errors.append(
+                    f"Required un-obfuscated method {cls}.{m_spec} missing from shrunk DEX ({desc})"
+                )
+            else:
+                verified_method_count += 1
         else:
-            verified_method_count += 1
+            if m_spec not in present_names:
+                errors.append(
+                    f"Required un-obfuscated method {cls}.{m_spec} missing from shrunk DEX ({desc})"
+                )
+            else:
+                verified_method_count += 1
+
+if not re.search(
+    r"io\.github\.xjogger\.fakekomga115\.shell\.CompositeX509TrustManager:\s+"
+    r"java\.util\.List\s+checkServerTrusted\("
+    r"java\.security\.cert\.X509Certificate\[\],\s*java\.lang\.String,\s*java\.lang\.String\)",
+    seeds_text,
+):
+    errors.append(
+        "CompositeX509TrustManager.checkServerTrusted(X509Certificate[], String, String) missing from R8 seeds.txt"
+    )
 
 # Reflected SSIV fields (ColorFilteredRegionDecoder 5-field reflection contract)
 required_fields = {
@@ -540,6 +661,7 @@ retained_core_classes = [
     "io.github.xjogger.fakekomga115.eink.EinkCoverLoader",
     "io.github.xjogger.fakekomga115.eink.EinkSettingsScreenKt",
     "io.github.xjogger.fakekomga115.reader.viewer.ColorFilteredRegionDecoder",
+    "io.github.xjogger.fakekomga115.shell.CompositeX509TrustManager",
     "io.github.xjogger.fakekomga115.shell.EinkDeviceProbe",
 ]
 for cls in retained_core_classes:
@@ -619,23 +741,58 @@ print(
     f"build={dur_sec}s"
 )
 PY
+  py_rc=$?
+  set -e
+  if [[ "${py_rc}" -ne 0 ]]; then
+    echo "FAIL [R8:${flavor}]: R8 DEX/mapping verification failed (exit ${py_rc})" >&2
+    return 1
+  fi
 
   if [[ "${flavor}" == "eink" ]]; then
     echo "=== [R8:eink] Running 4-gate E-Ink APK verification on shrunk APK ==="
+    local eink_gate_rc=0
+    set +e
     bash "${REPO_ROOT}/scripts/verify-android-eink-apk.sh" "${apk_path}"
+    eink_gate_rc=$?
+    set -e
+    if [[ "${eink_gate_rc}" -ne 0 ]]; then
+      echo "FAIL [R8:eink]: verify-android-eink-apk.sh failed (exit ${eink_gate_rc})" >&2
+      PYTHONDONTWRITEBYTECODE=1 python3 - "${flavor_json}" "${eink_gate_rc}" <<'PY' || true
+import json
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+rc = int(sys.argv[2])
+if p.is_file():
+    data = json.loads(p.read_text(encoding="utf-8"))
+    data["status"] = "FAIL"
+    data.setdefault("errors", []).append(f"verify-android-eink-apk.sh exited {rc}")
+    p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+      return 1
+    fi
   fi
 }
 
 OVERALL_RC=0
 SUMMARY_FILES=()
 for f in "${FLAVORS[@]}"; do
-  if verify_flavor "${f}"; then
-    SUMMARY_FILES+=("${TMP_DIR}/summary-${f}.json")
-  else
+  # Never invoke verify_flavor inside an `if`/`||`/`&&` condition (which disables set -e recursively).
+  flavor_rc=0
+  set +e
+  (
+    set -euo pipefail
+    trap restore_gomod_if_needed EXIT
+    verify_flavor "${f}"
+  )
+  flavor_rc=$?
+  set -e
+  if [[ "${flavor_rc}" -ne 0 ]]; then
     OVERALL_RC=1
-    if [[ -f "${TMP_DIR}/summary-${f}.json" ]]; then
-      SUMMARY_FILES+=("${TMP_DIR}/summary-${f}.json")
-    fi
+  fi
+  if [[ -f "${TMP_DIR}/summary-${f}.json" ]]; then
+    SUMMARY_FILES+=("${TMP_DIR}/summary-${f}.json")
   fi
 done
 
