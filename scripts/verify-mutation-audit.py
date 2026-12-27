@@ -202,19 +202,23 @@ MUTANT_CATALOG: tuple[MutantSpec, ...] = (
     MutantSpec(
         id="M06_calibrate_book_size_busy_grace",
         category="sqlite_hotpath",
-        description="CalibrateBookSize under OptionalCacheWrites must honor 250ms bounded busy grace without stalling page reads",
-        file="internal/database/storage_gdrive.go",
+        description="CalibrateBookSize under OptionalCacheWrites must honor 250ms bounded busy grace via withOptionalBoundedTx without stalling page reads",
+        file="internal/database/performance.go",
         anchor=(
-            "\tif OptionalCacheWrites(ctx) {\n"
-            "\t\twriteCtx, cancel := context.WithTimeout(ctx, downloadStatsBusyGrace)\n"
-            "\t\tdefer cancel()\n"
-            "\t\tconn, release, err := s.connWithBoundedBusy(writeCtx, downloadStatsBusyGrace)"
+            "\tif !OptionalCacheWrites(ctx) {\n"
+            "\t\treturn s.WithTxCtx(ctx, fn)\n"
+            "\t}\n"
+            "\twriteCtx, cancel := context.WithTimeout(ctx, downloadStatsBusyGrace)\n"
+            "\tdefer cancel()\n"
+            "\tconn, release, err := s.connWithBoundedBusy(writeCtx, downloadStatsBusyGrace)"
         ),
         mutated=(
-            "\tif OptionalCacheWrites(ctx) {\n"
-            "\t\twriteCtx, cancel := context.WithTimeout(ctx, downloadStatsBusyGrace*16)\n"
-            "\t\tdefer cancel()\n"
-            "\t\tconn, release, err := s.connWithBoundedBusy(writeCtx, downloadStatsBusyGrace*16)"
+            "\tif !OptionalCacheWrites(ctx) {\n"
+            "\t\treturn s.WithTxCtx(ctx, fn)\n"
+            "\t}\n"
+            "\twriteCtx, cancel := context.WithTimeout(ctx, downloadStatsBusyGrace*16)\n"
+            "\tdefer cancel()\n"
+            "\tconn, release, err := s.connWithBoundedBusy(writeCtx, downloadStatsBusyGrace*16)"
         ),
         package="./internal/database",
         test_regex="^TestCalibrateBookSize_OptionalCacheWritesSkipsBusyAndSyncsUnion$",
