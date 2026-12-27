@@ -29,7 +29,7 @@ function mockGetPage(pageIndex, pages) {
   return { ...page, pagesIndex };
 }
 
-function loadPageFavoriteModule({ fetchImpl, userId = 'user-42', bookIdByChapter = {} } = {}) {
+function loadPageFavoriteModule({ fetchImpl, userId = 'user-42', incognito = false, bookIdByChapter = {} } = {}) {
   const noopComp = () => null;
   const loader = createReaderModuleLoader({
     fetch: fetchImpl || (async () => new Response('{}', { status: 200 })),
@@ -66,6 +66,7 @@ function loadPageFavoriteModule({ fetchImpl, userId = 'user-42', bookIdByChapter
       '@/host/KomgaHostBridge.ts': {
         KomgaHostBridge: {
           currentUserId: userId,
+          isIncognito: () => Boolean(incognito),
           getBookIdForChapter: (cid) => bookIdByChapter[cid],
         },
       },
@@ -349,6 +350,62 @@ test('PageFavoriteSessionController aborts superseded book load and ignores stal
   assert.equal(res.status, 'stale');
   assert.deepEqual(Array.from(ctrl.getFavoritedPages()), [], 'stale toggle must not pollute BOOK_C');
   ctrl.dispose();
+});
+
+test('PageFavoriteSessionController preserves early toggle mutation across slow initial GET and suppresses all requests in incognito mode', async () => {
+  let resolveSlowGet = null;
+  const seenCalls = [];
+
+  const { controlMod } = loadPageFavoriteModule({
+    fetchImpl: async (url, init = {}) => {
+      seenCalls.push(`${init.method || 'GET'} ${url}`);
+      if (String(url) === '/api/v1/books/B_RACE/page-favorites' && (init.method || 'GET') === 'GET') {
+        await new Promise((resolve) => { resolveSlowGet = resolve; });
+        return new Response(JSON.stringify({ items: [{ pageNumber: 2 }] }), { status: 200 });
+      }
+      if (String(url) === '/api/v1/books/B_RACE/page-favorites' && init.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({ id: 'pf-race', pageNumber: body.pageNumber }), { status: 201 });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  const ctrl = new controlMod.PageFavoriteSessionController();
+  const pendingLoad = ctrl.loadBook('B_RACE');
+  // User clicks star on page 7 BEFORE slow initial GET returns
+  const earlyPost = await ctrl.togglePage('B_RACE', 7);
+  assert.equal(earlyPost.status, 'ok');
+  assert.equal(earlyPost.favorited, true);
+  assert.equal(ctrl.getFavoritedPages().has(7), true);
+
+  // Slow GET now resolves with server snapshot [2] taken before POST(7)
+  resolveSlowGet();
+  await pendingLoad;
+  assert.deepEqual(
+    Array.from(ctrl.getFavoritedPages()).sort((a, b) => a - b),
+    [2, 7],
+    'late initial GET must merge locallyMutatedPages instead of wiping early POST',
+  );
+  ctrl.dispose();
+
+  // Incognito mode: zero GET/POST/DELETE requests and component renders null
+  const incogCalls = [];
+  const { controlMod: incogMod } = loadPageFavoriteModule({
+    incognito: true,
+    bookIdByChapter: { 101: 'B_INCOG' },
+    fetchImpl: async (url, init = {}) => {
+      incogCalls.push(`${init.method || 'GET'} ${url}`);
+      return new Response('{}', { status: 200 });
+    },
+  });
+  const incogCtrl = new incogMod.PageFavoriteSessionController();
+  await incogCtrl.loadBook('B_INCOG');
+  const incogToggle = await incogCtrl.togglePage('B_INCOG', 3);
+  assert.equal(incogToggle.status, 'incognito');
+  assert.equal(incogCalls.length, 0, 'incognito mode must issue zero network requests');
+  assert.equal(incogMod.ReaderPageFavoriteControl({ variant: 'desktop' }), null);
+  incogCtrl.dispose();
 });
 
 test('ReaderHostI18n provides complete zh-CN and EN translations for page favorite toolbar and spread menu labels', () => {

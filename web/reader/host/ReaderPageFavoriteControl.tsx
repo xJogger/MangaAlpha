@@ -39,7 +39,7 @@ export interface ResolveVisibleFavoritePagesParams {
 }
 
 export interface PageFavoriteToggleResult {
-    status: 'ok' | 'busy' | 'stale' | 'error';
+    status: 'ok' | 'busy' | 'stale' | 'incognito' | 'error';
     favorited: boolean;
     pageNumber: number;
     message?: string;
@@ -48,6 +48,7 @@ export interface PageFavoriteToggleResult {
 export interface PageFavoriteControllerOptions {
     fetchImpl?: typeof fetch;
     getUserId?: () => string | null;
+    isIncognito?: () => boolean;
     onChange?: (favoritedPages: ReadonlySet<number>) => void;
 }
 
@@ -168,15 +169,20 @@ function buildToggleRequest(
 export class PageFavoriteSessionController {
     private readonly fetchImpl: typeof fetch;
     private readonly getUserId: () => string | null;
+    private readonly isIncognito: () => boolean;
     private readonly onChange?: (favoritedPages: ReadonlySet<number>) => void;
     private activeBookId = '';
     private loadController: AbortController | null = null;
     private favoritedPages = new Set<number>();
+    private locallyMutatedPages = new Map<number, boolean>();
     private inFlightPages = new Set<string>();
 
     constructor(options: PageFavoriteControllerOptions = {}) {
         this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
         this.getUserId = options.getUserId ?? (() => KomgaHostBridge.currentUserId);
+        this.isIncognito = options.isIncognito ?? (() => (
+            typeof KomgaHostBridge.isIncognito === 'function' ? KomgaHostBridge.isIncognito() : false
+        ));
         this.onChange = options.onChange;
     }
 
@@ -192,6 +198,14 @@ export class PageFavoriteSessionController {
         this.onChange?.(new Set(this.favoritedPages));
     }
 
+    private applyLocalMutations(baseSet: Set<number>): Set<number> {
+        for (const [pg, fav] of this.locallyMutatedPages.entries()) {
+            if (fav) baseSet.add(pg);
+            else baseSet.delete(pg);
+        }
+        return baseSet;
+    }
+
     public async loadBook(bookId: string): Promise<ReadonlySet<number>> {
         if (this.loadController) {
             this.loadController.abort();
@@ -199,8 +213,9 @@ export class PageFavoriteSessionController {
         }
         this.activeBookId = bookId;
         this.favoritedPages = new Set<number>();
+        this.locallyMutatedPages.clear();
         this.emit();
-        if (!bookId) return this.favoritedPages;
+        if (!bookId || this.isIncognito()) return this.favoritedPages;
 
         const controller = new AbortController();
         this.loadController = controller;
@@ -214,17 +229,17 @@ export class PageFavoriteSessionController {
             });
             if (controller.signal.aborted || this.activeBookId !== bookId) return this.favoritedPages;
             if (resp.status === 404 || !resp.ok) {
-                this.favoritedPages = new Set<number>();
+                this.favoritedPages = this.applyLocalMutations(new Set<number>());
                 this.emit();
                 return this.favoritedPages;
             }
             const data: unknown = await resp.json();
             if (controller.signal.aborted || this.activeBookId !== bookId) return this.favoritedPages;
-            this.favoritedPages = parsePageFavoritesPayload(data);
+            this.favoritedPages = this.applyLocalMutations(parsePageFavoritesPayload(data));
             this.emit();
         } catch {
             if (!controller.signal.aborted && this.activeBookId === bookId) {
-                this.favoritedPages = new Set<number>();
+                this.favoritedPages = this.applyLocalMutations(new Set<number>());
                 this.emit();
             }
         } finally {
@@ -236,6 +251,7 @@ export class PageFavoriteSessionController {
     public async togglePage(bookId: string, pageNumber: number): Promise<PageFavoriteToggleResult> {
         const key = `${bookId}:${pageNumber}`;
         const wasFavorited = this.favoritedPages.has(pageNumber);
+        if (this.isIncognito()) return { status: 'incognito', favorited: false, pageNumber };
         if (!bookId || !Number.isInteger(pageNumber) || pageNumber < 1) {
             return { status: 'error', favorited: wasFavorited, pageNumber };
         }
@@ -250,6 +266,7 @@ export class PageFavoriteSessionController {
             }
             const nextFavorited = !wasFavorited;
             if (this.activeBookId !== bookId) return { status: 'stale', favorited: nextFavorited, pageNumber };
+            this.locallyMutatedPages.set(pageNumber, nextFavorited);
             const nextSet = new Set(this.favoritedPages);
             if (nextFavorited) nextSet.add(pageNumber);
             else nextSet.delete(pageNumber);
@@ -270,6 +287,7 @@ export class PageFavoriteSessionController {
             this.loadController = null;
         }
         this.activeBookId = '';
+        this.locallyMutatedPages.clear();
         this.inFlightPages.clear();
     }
 }
@@ -322,7 +340,8 @@ const BaseReaderPageFavoriteControl = ({ variant }: ReaderPageFavoriteControlPro
     const readingMode = useReaderSettingsStore('readingMode');
     const readingDirection = useReaderSettingsStore('readingDirection');
 
-    const bookId = currentChapter?.id !== undefined ? (KomgaHostBridge.getBookIdForChapter(currentChapter.id) ?? '') : '';
+    const incognito = typeof KomgaHostBridge.isIncognito === 'function' && KomgaHostBridge.isIncognito();
+    const bookId = !incognito && currentChapter?.id !== undefined ? (KomgaHostBridge.getBookIdForChapter(currentChapter.id) ?? '') : '';
     const [favoritedPages, setFavoritedPages] = useState<ReadonlySet<number>>(() => new Set<number>());
     const [menuAnchorEl, setMenuAnchorEl] = useState<HTMLElement | null>(null);
     const [notice, setNotice] = useState<string>('');
@@ -371,6 +390,7 @@ const BaseReaderPageFavoriteControl = ({ variant }: ReaderPageFavoriteControlPro
     }, [bookId, visiblePages, handleTogglePage]);
 
     const closeMenu = useCallback(() => setMenuAnchorEl(null), []);
+    if (incognito) return null;
 
     return (
         <>

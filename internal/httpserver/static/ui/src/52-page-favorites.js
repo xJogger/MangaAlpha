@@ -48,15 +48,16 @@
   /**
    * @param {any} width
    * @param {any} height
-   * @returns {{ width: number, height: number, ratioText: string }}
+   * @returns {{ width: number, height: number, ratioText: string, padText: string }}
    */
   function resolveAspectRatio(width, height) {
     const w = Math.floor(Number(width));
     const h = Math.floor(Number(height));
     if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
-      return { width: w, height: h, ratioText: `${w} / ${h}` };
+      const pct = Math.min(400, Math.max(25, (h / w) * 100));
+      return { width: w, height: h, ratioText: `${w} / ${h}`, padText: `${pct.toFixed(2)}%` };
     }
-    return { width: 0, height: 0, ratioText: '2 / 3' };
+    return { width: 0, height: 0, ratioText: '2 / 3', padText: '150.00%' };
   }
 
   /** @returns {{ search: string, pageOneBased: number, pageIndex: number }} */
@@ -188,7 +189,7 @@
       : '';
     return `
       <article class="pf-card" data-pf-card="${esc(item.id)}" role="button" tabindex="0" aria-label="${esc(_t('查看单页收藏：{title}', { title }))}">
-        <div class="pf-card-thumb" style="aspect-ratio: ${aspect.ratioText}">
+        <div class="pf-card-thumb" style="aspect-ratio: ${aspect.ratioText}; --pf-ar-pad: ${aspect.padText}">
           ${imgHTML}
           ${offlineBadge}
         </div>
@@ -469,6 +470,33 @@
   /**
    * @param {HTMLElement} content
    * @param {{ search: string, pageOneBased: number, totalElements: number, totalPages: number, items: PageFavoriteDTO[] }} view
+   * @param {string} deletedId
+   */
+  function applyFavoriteDeletion(content, view, deletedId) {
+    const targetId = String(deletedId || '');
+    const idx = view.items.findIndex((it) => String(it && it.id) === targetId);
+    if (idx >= 0) view.items.splice(idx, 1);
+    view.totalElements = Math.max(0, view.totalElements - 1);
+    if (view.items.length === 0 && view.pageOneBased > 1) {
+      navigate(buildPageFavoritesRoute(view.search, view.pageOneBased - 1));
+      return;
+    }
+    if (view.totalPages > 1) {
+      void renderPageFavorites();
+      return;
+    }
+    view.totalPages = view.items.length > 0 ? 1 : 0;
+    if (state.pageFavoritesView === view) {
+      state.pageFavoritesView = { ...view, items: view.items.slice() };
+    }
+    if (!content.isConnected) return;
+    paintPageFavoritesView(content, view);
+    bindPageFavoritesInteractions(content, view);
+  }
+
+  /**
+   * @param {HTMLElement} content
+   * @param {{ search: string, pageOneBased: number, totalElements: number, totalPages: number, items: PageFavoriteDTO[] }} view
    */
   function bindPageFavoritesInteractions(content, view) {
     bindSearchAndPagerControls(view);
@@ -476,18 +504,7 @@
     for (const item of view.items) {
       if (item && item.id) byId.set(String(item.id), item);
     }
-    const handleDeleted = (deletedId) => {
-      const targetId = String(deletedId || '');
-      const idx = view.items.findIndex((it) => String(it && it.id) === targetId);
-      if (idx >= 0) view.items.splice(idx, 1);
-      view.totalElements = Math.max(0, view.totalElements - 1);
-      if (state.pageFavoritesView === view) {
-        state.pageFavoritesView = { ...view, items: view.items.slice() };
-      }
-      if (!content.isConnected) return;
-      paintPageFavoritesView(content, view);
-      bindPageFavoritesInteractions(content, view);
-    };
+    const handleDeleted = (deletedId) => applyFavoriteDeletion(content, view, deletedId);
     const cards = typeof content.querySelectorAll === 'function'
       ? Array.from(content.querySelectorAll('[data-pf-card]'))
       : [];

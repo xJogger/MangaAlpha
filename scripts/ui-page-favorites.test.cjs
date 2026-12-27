@@ -323,6 +323,40 @@ test('lightbox supports online jump link, deferred seriesId lookup, offline read
     h.assertNodePresent('#pf-lightbox-download-btn').getAttribute('href'),
     '/api/v1/page-favorites/pf-offline/image?download=1',
   );
+  assert.match(
+    h.assertNodePresent('[data-pf-card="pf-offline"] .pf-card-thumb').getAttribute('style') || '',
+    /--pf-ar-pad:\s*150\.00%/,
+    'thumb must carry --pf-ar-pad fallback variable for Chrome 80-87',
+  );
+
+  // 4. Deleting the last item on page 2 navigates back to page 1 instead of rendering false empty state
+  let page2Deleted = false;
+  const hPaged = await bootSpaHarness({
+    url: '/page-favorites?page=2',
+    onApi(req) {
+      if (req.pathname === '/api/v1/page-favorites' && req.method === 'GET') {
+        const pg = req.searchParams.get('page');
+        if (pg === '1' && !page2Deleted) {
+          return { content: [makeFavoriteItem({ id: 'pf-p2-last' })], totalElements: 49, totalPages: 2, number: 1, size: 48 };
+        }
+        return { content: [makeFavoriteItem({ id: 'pf-p1-head' })], totalElements: 48, totalPages: 1, number: 0, size: 48 };
+      }
+      if (req.pathname === '/api/v1/page-favorites/pf-p2-last' && req.method === 'DELETE') {
+        page2Deleted = true;
+        return { status: 204, body: '' };
+      }
+      return undefined;
+    },
+  });
+  t.after(() => hPaged.dispose());
+
+  await hPaged.click('[data-pf-card="pf-p2-last"]');
+  await hPaged.click('#pf-lightbox-delete-btn');
+  await hPaged.settle();
+  assert.equal(hPaged.window.location.pathname, '/page-favorites');
+  assert.equal(hPaged.window.location.search, '', 'emptying page 2 must return to page 1');
+  hPaged.assertNodePresent('[data-pf-card="pf-p1-head"]');
+  assert.equal(hPaged.document.getElementById('pf-heading').textContent, '单页收藏（48）');
 });
 
 test('lightbox and view state clean up on route navigation, clearProtectedDom, and stale request races', async (t) => {
