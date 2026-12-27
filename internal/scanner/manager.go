@@ -54,15 +54,37 @@ type Manager struct {
 
 	localIOSlot chan struct{}
 	// Serialize submissions with the worker's deferred union enqueue decision.
-	enqueueMu      sync.Mutex
-	mu             sync.Mutex
-	remoteSyncer   RemoteMountSyncer
-	pending        []job
-	queued         map[string]string
-	deferredUnions map[string]bool
-	activeRunID    string
-	activeStop     context.CancelFunc
-	listeners      []func(libraryID, runID, trigger, status string)
+	enqueueMu         sync.Mutex
+	mu                sync.Mutex
+	remoteSyncer      RemoteMountSyncer
+	pending           []job
+	queued            map[string]string
+	deferredUnions    map[string]bool
+	activeRunID       string
+	activeStop        context.CancelFunc
+	listeners         []func(libraryID, runID, trigger, status string)
+	progressListeners []func(ScanProgressEvent)
+	progressInterval  time.Duration
+	nowFn             func() time.Time
+}
+
+// ScanProgressEvent represents a source-throttled progress update for a scan run.
+type ScanProgressEvent struct {
+	RunID       string
+	LibraryID   string
+	Trigger     string
+	Status      string
+	CurrentPath string
+	Directories int64
+	Files       int64
+	Series      int64
+	Books       int64
+	Terminal    bool
+}
+
+type scanProgressSnapshot struct {
+	currentPath string
+	counts      counters
 }
 
 type job struct {
@@ -70,6 +92,7 @@ type job struct {
 	library   database.Library
 	trigger   string
 	batchTime time.Time
+	progress  *ProgressThrottle[scanProgressSnapshot]
 }
 
 func (j job) effectiveBatchTime() time.Time {
@@ -167,6 +190,47 @@ func (m *Manager) AddCompletionListener(fn func(libraryID, runID, trigger, statu
 	m.mu.Lock()
 	m.listeners = append(m.listeners, fn)
 	m.mu.Unlock()
+}
+
+// AddProgressListener registers a callback for source-throttled (<= 10 Hz) scan
+// progress updates. The first progress frame and the terminal frame are always delivered.
+func (m *Manager) AddProgressListener(fn func(ScanProgressEvent)) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.mu.Lock()
+	m.progressListeners = append(m.progressListeners, fn)
+	m.mu.Unlock()
+}
+
+func (m *Manager) notifyProgress(evt ScanProgressEvent) {
+	m.mu.Lock()
+	cbs := make([]func(ScanProgressEvent), len(m.progressListeners))
+	copy(cbs, m.progressListeners)
+	m.mu.Unlock()
+	for _, fn := range cbs {
+		fn(evt)
+	}
+}
+
+func (m *Manager) effectiveProgressInterval() time.Duration {
+	m.mu.Lock()
+	d := m.progressInterval
+	m.mu.Unlock()
+	if d <= 0 {
+		return DefaultProgressThrottleInterval
+	}
+	return d
+}
+
+func (m *Manager) effectiveNow() func() time.Time {
+	m.mu.Lock()
+	fn := m.nowFn
+	m.mu.Unlock()
+	if fn == nil {
+		return time.Now
+	}
+	return fn
 }
 
 func (m *Manager) notifyCompleted(libraryID, runID, trigger, status string) {
@@ -530,6 +594,7 @@ func (m *Manager) worker() {
 func (m *Manager) execute(item job) {
 	ctx, cancel := context.WithCancel(m.ctx)
 	defer cancel()
+	item.progress = NewProgressThrottle[scanProgressSnapshot](m.effectiveProgressInterval(), m.effectiveNow())
 	m.mu.Lock()
 	m.activeRunID = item.runID
 	m.activeStop = cancel
@@ -564,6 +629,20 @@ func (m *Manager) execute(item job) {
 		m.logger.Info("scan completed", "run", item.runID, "library", item.library.ID, "trigger", item.trigger,
 			"directories", counts.directories, "files", counts.files, "series", counts.series, "books", counts.books)
 	}
+	_ = item.progress.EmitTerminal(scanProgressSnapshot{counts: counts}, func(s scanProgressSnapshot) error {
+		m.notifyProgress(ScanProgressEvent{
+			RunID:       item.runID,
+			LibraryID:   item.library.ID,
+			Trigger:     item.trigger,
+			Status:      status,
+			Directories: s.counts.directories,
+			Files:       s.counts.files,
+			Series:      s.counts.series,
+			Books:       s.counts.books,
+			Terminal:    true,
+		})
+		return nil
+	})
 	m.notifyCompleted(item.library.ID, item.runID, item.trigger, status)
 }
 
@@ -661,6 +740,9 @@ UPDATE libraries SET last_scan_status='running',last_scan_started_at=?,last_scan
 		}
 	} else {
 		counts, err = m.scan(scanCtx, item)
+		if err == nil {
+			err = m.flushProgress(ctx, item)
+		}
 		if err == nil {
 			stage = "commit"
 			err = database.RetryOnBusyDefault(ctx, func() error {
@@ -1154,7 +1236,50 @@ func (m *Manager) persistDirComics(
 			counts.books += int64(len(comics))
 		}
 	}
-	return m.updateProgress(ctx, item.runID, current.RelativePath, *counts)
+	return m.reportProgress(ctx, item, current.RelativePath, *counts)
+}
+
+func (m *Manager) reportProgress(ctx context.Context, item job, currentPath string, counts counters) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	snap := scanProgressSnapshot{currentPath: currentPath, counts: counts}
+	if item.progress == nil {
+		return m.emitRunningProgress(ctx, item, snap)
+	}
+	_, err := item.progress.Emit(snap, func(s scanProgressSnapshot) error {
+		return m.emitRunningProgress(ctx, item, s)
+	})
+	return err
+}
+
+func (m *Manager) flushProgress(ctx context.Context, item job) error {
+	if item.progress == nil {
+		return nil
+	}
+	_, err := item.progress.Flush(func(s scanProgressSnapshot) error {
+		return m.emitRunningProgress(ctx, item, s)
+	})
+	return err
+}
+
+func (m *Manager) emitRunningProgress(ctx context.Context, item job, snap scanProgressSnapshot) error {
+	if err := m.updateProgress(ctx, item.runID, snap.currentPath, snap.counts); err != nil {
+		return err
+	}
+	m.notifyProgress(ScanProgressEvent{
+		RunID:       item.runID,
+		LibraryID:   item.library.ID,
+		Trigger:     item.trigger,
+		Status:      "running",
+		CurrentPath: snap.currentPath,
+		Directories: snap.counts.directories,
+		Files:       snap.counts.files,
+		Series:      snap.counts.series,
+		Books:       snap.counts.books,
+		Terminal:    false,
+	})
+	return nil
 }
 
 func (m *Manager) saveSeries(

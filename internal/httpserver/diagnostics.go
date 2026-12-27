@@ -1,12 +1,14 @@
 package httpserver
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 	"time"
@@ -117,6 +119,114 @@ func (s *Server) writeDiagnosticsExportResponse(w http.ResponseWriter, r *http.R
 
 func (s *Server) exportDiagnostics(w http.ResponseWriter, r *http.Request) {
 	s.writeDiagnosticsExportResponse(w, r)
+}
+
+type pprofProfileKind uint8
+
+const (
+	pprofProfileHeap pprofProfileKind = iota
+	pprofProfileGoroutine
+)
+
+func parsePprofProfileKind(raw string) (pprofProfileKind, string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "heap":
+		return pprofProfileHeap, "heap", true
+	case "goroutine":
+		return pprofProfileGoroutine, "goroutine", true
+	default:
+		return pprofProfileHeap, "", false
+	}
+}
+
+func (s *Server) pprofCaptureSemaphore() chan struct{} {
+	s.pprofCaptureSemOnce.Do(func() {
+		if s.pprofCaptureSem == nil {
+			s.pprofCaptureSem = make(chan struct{}, 1)
+		}
+	})
+	return s.pprofCaptureSem
+}
+
+func (s *Server) acquirePprofCaptureSlot(w http.ResponseWriter) (func(), bool) {
+	sem := s.pprofCaptureSemaphore()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
+	default:
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "PPROF_CAPTURE_IN_PROGRESS", "Another pprof snapshot capture is already in progress.")
+		return nil, false
+	}
+}
+
+// exportDiagnosticsPprof captures an on-demand heap or goroutine snapshot for
+// authenticated administrators only, serialized to a single concurrent capture.
+func (s *Server) exportDiagnosticsPprof(w http.ResponseWriter, r *http.Request) {
+	kind, name, ok := parsePprofProfileKind(r.URL.Query().Get("profile"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "INVALID_PPROF_PROFILE", "profile must be heap or goroutine.")
+		return
+	}
+	debugText := false
+	switch strings.TrimSpace(r.URL.Query().Get("debug")) {
+	case "", "0":
+		debugText = false
+	case "1":
+		if kind != pprofProfileGoroutine {
+			writeError(w, http.StatusBadRequest, "INVALID_PPROF_DEBUG", "debug=1 is only supported for goroutine profiles.")
+			return
+		}
+		debugText = true
+	default:
+		writeError(w, http.StatusBadRequest, "INVALID_PPROF_DEBUG", "debug must be 0 or 1.")
+		return
+	}
+
+	release, acquired := s.acquirePprofCaptureSlot(w)
+	if !acquired {
+		return
+	}
+	defer release()
+
+	var buf bytes.Buffer
+	switch kind {
+	case pprofProfileHeap:
+		if err := pprof.WriteHeapProfile(&buf); err != nil {
+			writeError(w, http.StatusInternalServerError, "PPROF_CAPTURE_FAILED", "Failed to capture heap profile.")
+			return
+		}
+	case pprofProfileGoroutine:
+		prof := pprof.Lookup("goroutine")
+		if prof == nil {
+			writeError(w, http.StatusInternalServerError, "PPROF_UNAVAILABLE", "Goroutine profile is unavailable.")
+			return
+		}
+		debugLevel := 0
+		if debugText {
+			debugLevel = 1
+		}
+		if err := prof.WriteTo(&buf, debugLevel); err != nil {
+			writeError(w, http.StatusInternalServerError, "PPROF_CAPTURE_FAILED", "Failed to capture goroutine profile.")
+			return
+		}
+	}
+
+	stamp := time.Now().UTC().Format("20060102-150405")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if debugText {
+		filename := fmt.Sprintf("mangaalpha-%s-%s.txt", name, stamp)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	} else {
+		filename := fmt.Sprintf("mangaalpha-%s-%s.pprof", name, stamp)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
 }
 
 func (s *Server) clearDiagnostics(w http.ResponseWriter, r *http.Request) {

@@ -186,6 +186,7 @@ func (s *Server) adminRoutes(r chi.Router) {
 		ar.Get("/diagnostics", s.getDiagnostics)
 		ar.Put("/diagnostics/config", s.putDiagnosticsConfig)
 		ar.Get("/diagnostics/export", s.exportDiagnostics)
+		ar.Get("/diagnostics/pprof", s.exportDiagnosticsPprof)
 		ar.Delete("/diagnostics", s.clearDiagnostics)
 
 		// Official feedback center status, code binding, submission & telemetry
@@ -439,13 +440,7 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		s.refreshRemoteMountWatchers()
 		if s.sse != nil {
 			s.sse.DisconnectLibraryMountSubscribers(memberIDs...)
-			s.sse.PublishMatching("LibraryAdded", map[string]any{"libraryId": pubLib.ID}, func(uid string) bool {
-				u, uErr := s.store.UserByID(r.Context(), uid)
-				if uErr != nil || !u.Enabled {
-					return false
-				}
-				return u.IsAdmin() || u.AllLibraries
-			})
+			s.publishCatalogSSEEvent(r.Context(), "LibraryAdded", map[string]any{"libraryId": pubLib.ID}, lib.ID, lib.ProviderType, false)
 		}
 		writeJSON(w, 201, map[string]any{
 			"library": pubLib,

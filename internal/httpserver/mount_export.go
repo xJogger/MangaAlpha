@@ -1047,7 +1047,8 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 	lastSentCatalogRev, _ := s.store.CatalogRevision(r.Context())
 
 	// Subscribe before writing the initial SSE prelude so immediately published events are never lost.
-	ch, unsubscribe, ok := s.sse.subscribeMount(userID, lib.ID)
+	rawLastID, hasLastID := extractRawLastEventID(r)
+	ch, unsubscribe, replay, ok := s.sse.subscribeWithReplay(userID, sseChannelMount, lib.ID, rawLastID, hasLastID)
 	if !ok {
 		writeError(w, http.StatusServiceUnavailable, "SSE_CAPACITY_EXCEEDED", "Event streams are unavailable or at capacity.")
 		return
@@ -1070,6 +1071,7 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	var lastDeliveredSeq uint64
 	sendEvent := func(evt sseEvent) (wrote bool, alive bool) {
 		freshLib, freshScope, stillAllowed := s.revalidateMountStreamAccess(r.Context(), userID, lib.ID)
 		if !stillAllowed {
@@ -1083,11 +1085,40 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 		if rev > lastSentCatalogRev {
 			lastSentCatalogRev = rev
 		}
-		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt.Event, data); err != nil {
+		if err := writeSSEFrame(w, sseEvent{ID: evt.ID, Event: evt.Event, Data: data}); err != nil {
 			return false, false
 		}
 		flusher.Flush()
+		if evt.ID > lastDeliveredSeq {
+			lastDeliveredSeq = evt.ID
+		}
 		return true, true
+	}
+
+	switch replay.decision {
+	case sseReplayResyncWindow, sseReplayResyncReset, sseReplayResyncInvalid:
+		if err := writeSSEResync(w, replay.decision, replay.currentSeq); err != nil {
+			return
+		}
+		flusher.Flush()
+		lastDeliveredSeq = replay.currentSeq
+	case sseReplayEvents:
+		sub := sseSubscriber{userID: normalizeSSEUserID(userID), kind: sseChannelMount, libraryID: lib.ID}
+		var authCache sseReplayAuthCache
+		for _, rec := range replay.events {
+			if r.Context().Err() != nil {
+				return
+			}
+			if !s.allowReplayedSSEEvent(r.Context(), sub, rec.meta, &authCache) {
+				continue
+			}
+			if _, alive := sendEvent(rec.mountEvt); !alive {
+				return
+			}
+		}
+		if replay.currentSeq > lastDeliveredSeq {
+			lastDeliveredSeq = replay.currentSeq
+		}
 	}
 
 	for {
@@ -1097,6 +1128,9 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 		case evt, open := <-ch:
 			if !open {
 				return
+			}
+			if evt.ID > 0 && evt.ID <= lastDeliveredSeq {
+				continue
 			}
 			if _, alive := sendEvent(evt); !alive {
 				return
@@ -1113,6 +1147,9 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 			case evt, open := <-ch:
 				if !open {
 					return
+				}
+				if evt.ID > 0 && evt.ID <= lastDeliveredSeq {
+					continue
 				}
 				wrote, alive := sendEvent(evt)
 				if !alive {
@@ -1339,7 +1376,5 @@ func (s *Server) publishMetadataChangedEvent(ctx context.Context, libraryID, ser
 	if isNSFW {
 		payload["isNsfw"] = true
 	}
-	s.sse.PublishMatchingSubscriber("MetadataChanged", payload, func(sub sseSubscriber) bool {
-		return s.allowCatalogSSEEvent(ctx, sub, libraryID, libProvider, isNSFW)
-	})
+	s.publishCatalogSSEEvent(ctx, "MetadataChanged", payload, libraryID, libProvider, isNSFW)
 }

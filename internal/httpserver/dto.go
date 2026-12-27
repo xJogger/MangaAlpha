@@ -1,19 +1,61 @@
 package httpserver
 
-import "math"
+import (
+	"math"
+	"net/http"
+	"net/url"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
+)
+
+type searchFallbackDTO struct {
+	Applied       bool   `json:"applied"`
+	OriginalQuery string `json:"originalQuery"`
+	FallbackQuery string `json:"fallbackQuery"`
+	StrippedSteps int    `json:"strippedSteps"`
+}
 
 type pageResponse[T any] struct {
-	Content          []T        `json:"content"`
-	Pageable         pageable   `json:"pageable"`
-	TotalElements    int64      `json:"totalElements"`
-	TotalPages       int        `json:"totalPages"`
-	Last             bool       `json:"last"`
-	Size             int        `json:"size"`
-	Number           int        `json:"number"`
-	Sort             sortObject `json:"sort"`
-	NumberOfElements int        `json:"numberOfElements"`
-	First            bool       `json:"first"`
-	Empty            bool       `json:"empty"`
+	Content          []T                `json:"content"`
+	Pageable         pageable           `json:"pageable"`
+	TotalElements    int64              `json:"totalElements"`
+	TotalPages       int                `json:"totalPages"`
+	Last             bool               `json:"last"`
+	Size             int                `json:"size"`
+	Number           int                `json:"number"`
+	Sort             sortObject         `json:"sort"`
+	NumberOfElements int                `json:"numberOfElements"`
+	First            bool               `json:"first"`
+	Empty            bool               `json:"empty"`
+	SearchFallback   *searchFallbackDTO `json:"searchFallback,omitempty"`
+}
+
+func newSearchFallbackDTO(fb database.SearchFallbackInfo) *searchFallbackDTO {
+	if !fb.FallbackApplied {
+		return nil
+	}
+	return &searchFallbackDTO{
+		Applied:       true,
+		OriginalQuery: fb.OriginalQuery,
+		FallbackQuery: fb.FallbackQuery,
+		StrippedSteps: fb.StrippedSteps,
+	}
+}
+
+func applySearchFallbackHeaders(w http.ResponseWriter, fb database.SearchFallbackInfo) {
+	if !fb.FallbackApplied {
+		return
+	}
+	w.Header().Set("X-MA-Search-Fallback-Applied", "1")
+	w.Header().Set("X-MA-Search-Fallback-Query", url.QueryEscape(fb.FallbackQuery))
+}
+
+func applySearchFallbackResponse[T any](w http.ResponseWriter, resp *pageResponse[T], fb database.SearchFallbackInfo) {
+	if !fb.FallbackApplied {
+		return
+	}
+	applySearchFallbackHeaders(w, fb)
+	resp.SearchFallback = newSearchFallbackDTO(fb)
 }
 
 type pageable struct {

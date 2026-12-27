@@ -33,6 +33,7 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Post("/login/set-cookie", s.komgaSetCookie)
 
 	r.Get("/oauth2/providers", s.emptyList)
+	r.Get("/server/info", s.komgaServerInfo)
 	r.Get("/server/capabilities", s.komgaCapabilities)
 	r.Get("/bangumi/lookup", s.komgaBangumiLookup)
 	r.Get("/sse/v1/events", s.komgaSSEEvents)
@@ -225,6 +226,7 @@ func (s *Server) serveSeriesList(w http.ResponseWriter, r *http.Request, group b
 		return
 	}
 	firstSort, sorts := querySorts(r)
+	var fallback database.SearchFallbackInfo
 	items, total, err := s.store.SeriesPage(r.Context(), database.SeriesQuery{
 		Search:           filters.Search,
 		LibraryIDs:       filters.LibraryIDs,
@@ -251,6 +253,7 @@ func (s *Server) serveSeriesList(w http.ResponseWriter, r *http.Request, group b
 		Unpaged:          unpaged,
 		Sort:             firstSort,
 		Sorts:            sorts,
+		SearchFallback:   &fallback,
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -261,7 +264,9 @@ func (s *Server) serveSeriesList(w http.ResponseWriter, r *http.Request, group b
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, makePage(out, page, size, total, unpaged))
+	resp := makePage(out, page, size, total, unpaged)
+	applySearchFallbackResponse(w, &resp, fallback)
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) komgaSeriesNew(w http.ResponseWriter, r *http.Request) {
@@ -608,6 +613,7 @@ func (s *Server) komgaBookPage(w http.ResponseWriter, r *http.Request, seriesID 
 		return
 	}
 	firstSort, sorts := querySorts(r)
+	var fallback database.SearchFallbackInfo
 	items, total, err := s.store.BooksPage(r.Context(), database.BookQuery{
 		Search:             filters.Search,
 		LibraryIDs:         filters.LibraryIDs,
@@ -625,6 +631,7 @@ func (s *Server) komgaBookPage(w http.ResponseWriter, r *http.Request, seriesID 
 		Unpaged:            unpaged,
 		Sort:               firstSort,
 		Sorts:              sorts,
+		SearchFallback:     &fallback,
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -635,7 +642,9 @@ func (s *Server) komgaBookPage(w http.ResponseWriter, r *http.Request, seriesID 
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, makePage(out, page, size, total, unpaged))
+	resp := makePage(out, page, size, total, unpaged)
+	applySearchFallbackResponse(w, &resp, fallback)
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) komgaBookByID(w http.ResponseWriter, r *http.Request) {
@@ -1504,9 +1513,7 @@ WHERE b.id = ?`, book.ID).Scan(&seriesNSFW, &bookNSFW); err == nil {
 	if isNSFW {
 		payload["isNsfw"] = true
 	}
-	s.sse.PublishMatchingSubscriber("BookChanged", payload, func(sub sseSubscriber) bool {
-		return s.allowCatalogSSEEvent(ctx, sub, book.LibraryID, libProvider, isNSFW)
-	})
+	s.publishCatalogSSEEvent(ctx, "BookChanged", payload, book.LibraryID, libProvider, isNSFW)
 }
 
 func (s *Server) notifyBangumiTracker(ctx context.Context, seriesID string) {

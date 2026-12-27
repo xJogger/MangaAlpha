@@ -79,6 +79,8 @@ type Server struct {
 	feedbackSubmitSem     chan struct{}
 	metadataExportSem     chan struct{}
 	metadataExportSemOnce sync.Once
+	pprofCaptureSem       chan struct{}
+	pprofCaptureSemOnce   sync.Once
 	logger                *slog.Logger
 	router                chi.Router
 	web                   *template.Template
@@ -87,6 +89,7 @@ type Server struct {
 	runtimePort           int
 	onPortChange          func(ctx context.Context, newPort int) error
 	sse                   *sseHub
+	progressThrottler     *sseProgressThrottler
 	trustedProxies        *trustedProxyChecker
 	authLimiter           *authRateLimiter
 	bgmOAuthStates        *bangumiOAuthStateStore
@@ -149,6 +152,7 @@ func New(
 		runtimePort:       runtimeInfo.Port,
 		logger:            logger,
 		sse:               newSSEHub(),
+		progressThrottler: newSSEProgressThrottler(scanner.DefaultProgressThrottleInterval, nil),
 		trustedProxies:    newTrustedProxyChecker(runtimeInfo.TrustedProxies),
 		authLimiter:       newAuthRateLimiter(),
 		bgmOAuthStates:    newBangumiOAuthStateStore(),
@@ -158,6 +162,7 @@ func New(
 		opdsIndexSem:      make(chan struct{}, opdsDetachedIndexMaxConcurrent),
 		feedbackSubmitSem: make(chan struct{}, 1),
 		metadataExportSem: make(chan struct{}, 1),
+		pprofCaptureSem:   make(chan struct{}, 1),
 		koboHints:         make(chan struct{}, 4),
 		chunkUploads:      newChunkUploadStore(),
 		clientConnSeen:    make(map[string]time.Time),
@@ -165,6 +170,9 @@ func New(
 	}
 	if s.archive != nil && s.thumbs != nil {
 		s.archive.SetEPUBCoverSink(s.thumbs)
+	}
+	if s.scanner != nil {
+		s.scanner.AddProgressListener(s.publishScanProgressEvent)
 	}
 	s.router = s.routes()
 	return s
@@ -204,9 +212,7 @@ func (s *Server) NotifyRemoteLibrarySynced(libraryID string) {
 		payload["catalogRevision"] = rev
 	}
 	lib, _ := s.store.LibraryBasic(ctx, libraryID)
-	s.sse.PublishMatchingSubscriber("LibraryChanged", payload, func(sub sseSubscriber) bool {
-		return s.allowCatalogSSEEvent(ctx, sub, libraryID, lib.ProviderType, false)
-	})
+	s.publishCatalogSSEEvent(ctx, "LibraryChanged", payload, libraryID, lib.ProviderType, false)
 }
 
 func (s *Server) WithServices(webdavManager *webdav.Manager, bangumiService *bangumi.Service) *Server {
