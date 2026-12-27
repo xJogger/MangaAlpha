@@ -119,6 +119,7 @@ interface MAState {
   extMetaLibExportDraft?: any;
   fromPath?: string;
   historyView?: any;
+  pageFavoritesView?: any;
   shelfAnchor?: any;
   shelfObserver: IntersectionObserver | null;
   shelfOverlayCleanup?: (() => void) | null;
@@ -299,6 +300,28 @@ interface MACoreNamespace {
   route: (opts?: { reuseAuth?: boolean; scrollTop?: boolean; shelfAnchor?: any; authTimeoutMs?: any }) => Promise<void>;
 }
 
+interface PageFavoriteDTO {
+  id: string;
+  bookId?: string | null;
+  seriesId?: string | null;
+  pageNumber: number;
+  crop?: number[];
+  seriesTitle?: string;
+  bookTitle?: string;
+  bookNumberLabel?: string;
+  bgmSubjectId?: number;
+  isNsfw?: boolean;
+  width?: number;
+  height?: number;
+  mimeType?: string;
+  byteSize?: number;
+  sourceAvailable?: boolean;
+  thumbnailUrl?: string;
+  imageUrl?: string;
+  downloadUrl?: string;
+  createdAt?: string;
+}
+
 interface MAShelfNamespace {
   // 10-bookshelf.js
   renderHome: () => void;
@@ -352,6 +375,8 @@ interface MAShelfNamespace {
   renderHistory: (opts?: any) => Promise<any>;
   renderKoboSend: () => Promise<void>;
   renderAccountPage: () => Promise<void>;
+  // 52-page-favorites.js
+  renderPageFavorites: () => Promise<void>;
   // 90-cover-loader-and-init.js
   mergePendingBookProgress: (rawBook: any) => any;
   pendingSeriesCardOverlay: (s: any) => any;

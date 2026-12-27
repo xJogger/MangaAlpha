@@ -303,6 +303,7 @@ internal fun spatialSpecToLegacyDownsample(spatial: SpatialFilterSpec): Downsamp
 internal interface ReaderViewer {
     val view: View
     val position: ReaderPosition? get() = null
+    val currentVisiblePages: List<Int> get() = position?.page?.let(::listOf).orEmpty()
     val adjacentPreloadedPages: Set<Int> get() = emptySet()
     fun move(forward: Boolean)
     fun moveSide(right: Boolean)

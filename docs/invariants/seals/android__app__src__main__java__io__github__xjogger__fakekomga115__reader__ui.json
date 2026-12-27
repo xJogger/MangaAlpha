@@ -4,8 +4,8 @@
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderAppBars.kt": {
       "file_count": 1,
       "kind": "file",
-      "prod_sha256": "4e3dd2827c40bfdfb0946fb03135c32c299aa598bca1729b0f88b1fa763a6df3",
-      "reason": "Declarative reader chrome bars and chapter navigators using theme tokens only, zero hidden invariants"
+      "prod_sha256": "c22db7d465ba1d0b89a0a388338958bb3f6471ab9e82990701f01f7256141226",
+      "reason": "Declarative reader chrome bars and chapter navigators (with pure B&W e-ink/standard page-favorite star toggle) using theme tokens only, zero hidden invariants"
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderOverlays.kt": {
       "file_count": 1,

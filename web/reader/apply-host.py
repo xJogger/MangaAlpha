@@ -37,7 +37,7 @@ HOST_MODULES: tuple[str, ...] = (
     "BubbleGeometry.ts", "FreeLoupeGeometry.ts", "BubbleInteraction.ts",
     "ReaderBubbleMagnifier.tsx", "ReaderFreeLoupe.tsx", "ReaderBubbleSettings.tsx",
     "ReaderBubbleQuickControl.tsx", "ReaderHostI18n.ts", "ReaderHostI18nEn.ts", "useReaderHostI18n.ts",
-    "ReaderProgressConflict.ts", "ReaderProgressConflictBanner.tsx", "ReaderPreloadWindow.ts", "ReaderSeriesOverrideStore.ts",
+    "ReaderProgressConflict.ts", "ReaderProgressConflictBanner.tsx", "ReaderPreloadWindow.ts", "ReaderSeriesOverrideStore.ts", "ReaderPageFavoriteControl.tsx",
 )
 
 

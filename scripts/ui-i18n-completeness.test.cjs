@@ -22,6 +22,7 @@ const USER_SHARDS = [
   '20-detail-series.js',
   '25-detail-modals-book.js',
   '50-account-collections-history-kobo.js',
+  '52-page-favorites.js',
   '90-cover-loader-and-init.js',
 ];
 

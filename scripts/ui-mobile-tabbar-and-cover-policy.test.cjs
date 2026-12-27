@@ -503,6 +503,7 @@ test('collections and readlists render dual-state segmented capsule switch, keep
     [
       { href: '/collections', text: '收藏夹', active: true, selected: 'true' },
       { href: '/readlists', text: '阅读列表', active: false, selected: 'false' },
+      { href: '/page-favorites', text: '单页收藏', active: false, selected: 'false' },
     ],
   );
   const colImg = h.assertNodePresent('.poster-thumb img', 'expected collection cover image');
@@ -525,6 +526,7 @@ test('collections and readlists render dual-state segmented capsule switch, keep
     [
       { href: '/collections', text: '收藏夹', active: false, selected: 'false' },
       { href: '/readlists', text: '阅读列表', active: true, selected: 'true' },
+      { href: '/page-favorites', text: '单页收藏', active: false, selected: 'false' },
     ],
   );
   const rlImg = h.assertNodePresent('.poster-thumb img', 'expected readlist cover image');

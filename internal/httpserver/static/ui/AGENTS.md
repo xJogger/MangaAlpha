@@ -4,7 +4,7 @@
 
 ## 关键文件
 
-- `src/*.js`：14 分片自包含 IIFE 模块（经 `window.__MA_INTERNAL__` 装配，`90-cover-loader-and-init.js` 初始化前清除并 `Object.freeze(MA.*)`），由 `scripts/ui-bundle.cjs` 校验语法与类型棘轮。
+- `src/*.js`：15 分片自包含 IIFE 模块（经 `window.__MA_INTERNAL__` 装配，`90-cover-loader-and-init.js` 初始化前清除并 `Object.freeze(MA.*)`），由 `scripts/ui-bundle.cjs` 校验语法与类型棘轮。
 - `app.css` / `app.html`：双主题 CSS 变量样式表、窄屏底部 5-Tab 偏移（`--mobile-tabbar-offset` / `html.kb-typing`）与 SPA 宿主骨架。
 
 ## 硬边界（5 条）

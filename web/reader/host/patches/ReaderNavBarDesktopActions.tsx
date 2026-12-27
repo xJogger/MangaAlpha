@@ -23,6 +23,7 @@ import {
 import { defaultPromiseErrorHandler } from '@/lib/DefaultPromiseErrorHandler.ts';
 import ShareIcon from '@mui/icons-material/Share';
 import { ShareGuard } from '@/base/components/guard/ShareGuard.tsx';
+import { ReaderPageFavoriteControl } from '@/host/ReaderPageFavoriteControl.tsx';
 
 export const ReaderNavBarDesktopActions = memo(() => {
     const mangaTitle = useReaderStore((state) => state.manga?.title);
@@ -38,6 +39,7 @@ export const ReaderNavBarDesktopActions = memo(() => {
 
     return (
         <Stack sx={{ flexDirection: 'row', justifyContent: 'center', gap: 1 }}>
+            <ReaderPageFavoriteControl variant="desktop" />
             <CustomTooltip title={t`Retry errored pages`} disabled={!haveSomePagesFailedToLoad}>
                 <IconButton
                     onClick={() => {
