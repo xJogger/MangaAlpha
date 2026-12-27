@@ -4,6 +4,7 @@ package io.github.xjogger.fakekomga115.reader.model
 
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
+import io.github.xjogger.fakekomga115.reader.data.progressOriginKey
 import io.github.xjogger.fakekomga115.reader.ui.EinkWaterRipple
 import io.github.xjogger.fakekomga115.reader.ui.WaterRippleMode
 import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
@@ -99,17 +100,24 @@ internal object ReaderWrites {
 
 internal class NativeReaderSettings(
     private val api: ReaderApi,
-    seriesId: String,
+    private val seriesId: String,
     private val einkMode: Boolean,
     private val waterRippleSupported: Boolean = EinkWaterRipple.process.isSupported,
     private val localEinkOffloadFallback: EinkOffloadConfig? = null,
+    private val overrideStore: SeriesOverrideStore = MemorySeriesOverrideStore(),
 ) {
     private val globalKey = ReaderApi.globalKey(einkMode)
     private val seriesKey = ReaderApi.seriesKey(seriesId, einkMode)
+    private val seriesPrefix = ReaderApi.seriesKey("", einkMode)
     private val webSeriesKey = "$WEB_SERIES_PREFIX$seriesId"
     private val defaults = if (einkMode) einkDefaults else standardDefaults
     private var warnedUnsupported = false
     private val account = api.session.key to requireNotNull(api.userId)
+    private val overrideScope = SeriesOverrideScope(
+        originKey = progressOriginKey(api.origin, api.session.local),
+        userId = account.second,
+        einkMode = einkMode,
+    )
     private var global = JSONObject()
     private var series = JSONObject()
     private var webSeriesMangaFilter: ReaderMangaFilter? = null
@@ -120,15 +128,47 @@ internal class NativeReaderSettings(
         } catch (error: ReaderHttpError) {
             if (error.status == 400) JSONObject() else throw error
         }
-        global = unpack(all, globalKey)
-        series = unpack(all, seriesKey)
-        webSeriesMangaFilter = if (einkMode) null else extractWebSeriesMangaFilter(all, webSeriesKey)
+        applyLoadedSettings(all)
     }
 
     suspend fun loadFrom(all: JSONObject) = ReaderWrites.settings.withLock {
+        applyLoadedSettings(all)
+    }
+
+    suspend fun loadFromLocalFallback() = ReaderWrites.settings.withLock {
+        val cachedSeries = overrideStore.touchAndRead(overrideScope, seriesId)
+        if (cachedSeries != null && hasAnyEffectiveOverride(cachedSeries)) {
+            series = cachedSeries
+        }
+        memory[account to globalKey]?.forEach { (field, edit) -> apply(global, field, edit.value) }
+        memory[account to seriesKey]?.forEach { (field, edit) -> apply(series, field, edit.value) }
+    }
+
+    private fun applyLoadedSettings(all: JSONObject) {
         global = unpack(all, globalKey)
         series = unpack(all, seriesKey)
         webSeriesMangaFilter = if (einkMode) null else extractWebSeriesMangaFilter(all, webSeriesKey)
+        val serverSeries = linkedMapOf<String, JSONObject>()
+        val keys = all.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (!key.startsWith(seriesPrefix)) continue
+            val sid = key.removePrefix(seriesPrefix)
+            if (sid.isBlank()) continue
+            val unpacked = unpack(all, key)
+            if (hasAnyEffectiveOverride(unpacked)) {
+                serverSeries[sid] = unpacked
+            }
+        }
+        if (hasAnySeriesOverride()) {
+            serverSeries[seriesId] = series
+        } else {
+            serverSeries.remove(seriesId)
+        }
+        val evicted = overrideStore.reconcileFromServer(overrideScope, serverSeries, activeSeriesId = seriesId)
+        if (evicted.isNotEmpty()) {
+            scheduleDeleteServerKeys(evicted.map { ReaderApi.seriesKey(it, einkMode) })
+        }
     }
 
     private fun unpack(all: JSONObject, key: String): JSONObject {
@@ -348,29 +388,158 @@ internal class NativeReaderSettings(
         if (field in webtoonLegacyFields && explicitValue(global, field) != null) explicitValue(series, field)
         else stored(series, field)
 
-    fun hasAnySeriesOverride(): Boolean =
-        series.keys().asSequence().any { it !in globalOnlyFields && !series.isNull(it) }
+    fun hasAnySeriesOverride(): Boolean = hasAnyEffectiveOverride(series)
 
     fun webDefault(): Boolean = !einkMode && (
         stored(global, "useWebReader") as? Boolean ?: ReaderPreferences.useWebReader(api.session)
     )
+
+    private fun hasAnyEffectiveOverride(obj: JSONObject): Boolean =
+        obj.keys().asSequence().any { it !in globalOnlyFields && !obj.isNull(it) }
+
+    /**
+     * Rewrites per-series changes matching the current global effective default into physical key
+     * deletions (`JSONObject.NULL`, plus legacy alias cleanup) so series settings never store
+     * redundant default values or empty shells (KM-8#8).
+     */
+    private fun normalizeSeriesChangesAgainstGlobal(
+        changes: Map<String, Any>,
+        pending: Map<String, Edit>?,
+    ): Map<String, Any> {
+        val globalSnap = snapshot(perSeriesView = false)
+        val normalized = linkedMapOf<String, Any>()
+        for ((field, value) in changes) {
+            if (value == JSONObject.NULL) {
+                normalized[field] = JSONObject.NULL
+                continue
+            }
+            if (matchesGlobalDefault(field, value, globalSnap)) {
+                val hasCurrent = !series.isNull(field) ||
+                    legacyFields[field]?.let { !series.isNull(it) } == true ||
+                    (pending?.get(field)?.let { it.value != JSONObject.NULL } == true)
+                if (hasCurrent) {
+                    normalized[field] = JSONObject.NULL
+                    legacyFields[field]?.let { legacy ->
+                        if (!series.isNull(legacy)) {
+                            normalized[legacy] = JSONObject.NULL
+                            legacyFields.filter { (other, alias) -> other != field && alias == legacy }.keys.forEach { other ->
+                                if (other !in changes) {
+                                    seriesOverride(other)?.let { existingOther ->
+                                        if (!matchesGlobalDefault(other, existingOther, globalSnap)) {
+                                            normalized[other] = existingOther
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                normalized[field] = value
+            }
+        }
+        return normalized
+    }
+
+    private fun matchesGlobalDefault(field: String, value: Any, globalSnap: ReaderConfigSnapshot): Boolean =
+        when (field) {
+            // ReadingMode.DEFAULT restores series-level inheritance (server metadata -> global -> auto).
+            "mode" -> ReadingMode.fromStored(value as? String) == ReadingMode.DEFAULT
+            FIELD_DOWNSAMPLE_FILTER -> choice(value as? String, defaults.downsampleFilter) == globalSnap.downsampleFilter
+            FIELD_MANGA_FILTER -> ReaderMangaFilter.fromJsonOrNull(value)?.sanitize() == globalSnap.mangaFilter.sanitize()
+            FIELD_BUBBLE_CONFIG -> ReaderBubbleConfig.fromJsonOrNull(value)?.sanitize() == globalSnap.bubbleConfig.sanitize()
+            FIELD_EINK_OFFLOAD -> EinkOffloadConfig.fromJsonOrNull(value)?.sanitize() == globalSnap.einkOffload.sanitize()
+            "orientation" -> choice(value as? String, defaults.orientation) == globalSnap.orientation
+            "scaleType" -> choice(value as? String, defaults.scaleType) == globalSnap.scaleType
+            "zoomStart" -> choice(value as? String, defaults.zoomStart) == globalSnap.zoomStart
+            "landscapeZoom" -> (value as? Boolean) == globalSnap.landscapeZoom
+            "navigateToPan" -> (value as? Boolean) == globalSnap.navigateToPan
+            "cropBordersPager" -> (value as? Boolean) == globalSnap.cropBordersPager
+            "cropBordersWebtoon" -> (value as? Boolean) == globalSnap.cropBordersWebtoon
+            "dualPageSplit" -> (value as? Boolean) == globalSnap.dualPageSplit
+            "dualPageInvert" -> (value as? Boolean) == globalSnap.dualPageInvert
+            "dualPageRotateToFit" -> (value as? Boolean) == globalSnap.dualPageRotateToFit
+            "dualPageRotateToFitInvert" -> (value as? Boolean) == globalSnap.dualPageRotateToFitInvert
+            "spreadCombine" -> SpreadCombineMode.fromStored(value as? String) == globalSnap.spreadCombine
+            "shiftDoublePages" -> (value as? Boolean) == globalSnap.shiftDoublePages
+            "webtoonSidePadding" -> (value as? Number)?.toInt()?.coerceIn(0, 25) == globalSnap.webtoonSidePadding
+            "webtoonDoubleTapZoom" -> (value as? Boolean) == globalSnap.webtoonDoubleTapZoom
+            "webtoonDisableZoomOut" -> (value as? Boolean) == globalSnap.webtoonDisableZoomOut
+            "webtoonDualPageSplit" -> (value as? Boolean) == globalSnap.webtoonDualPageSplit
+            "webtoonDualPageInvert" -> (value as? Boolean) == globalSnap.webtoonDualPageInvert
+            "webtoonDualPageRotate" -> (value as? Boolean) == globalSnap.webtoonDualPageRotate
+            "webtoonDualPageRotateInvert" -> (value as? Boolean) == globalSnap.webtoonDualPageRotateInvert
+            "pagerTapLayout" -> TapLayout.fromStored(value as? String) == globalSnap.pagerTapLayout
+            "pagerTapInvert" -> choice(value as? String, defaults.pagerTapInvert) == globalSnap.pagerTapInvert
+            "webtoonTapLayout" -> TapLayout.fromStored(value as? String, defaults.webtoonTapLayout) == globalSnap.webtoonTapLayout
+            "webtoonTapInvert" -> choice(value as? String, defaults.webtoonTapInvert) == globalSnap.webtoonTapInvert
+            "background" -> (value as? String)?.let(ReaderBackground::fromStored) == globalSnap.background
+            "fullscreen" -> (value as? Boolean) == globalSnap.fullscreen
+            "drawUnderCutout" -> (value as? Boolean) == globalSnap.drawUnderCutout
+            "keepScreenOn" -> (value as? Boolean) == globalSnap.keepScreenOn
+            "showPageNumber" -> (value as? Boolean) == globalSnap.showPageNumber
+            "pageTransitions" -> (value as? Boolean) == globalSnap.pageTransitions
+            "alwaysShowChapterTransition" -> (value as? Boolean) == globalSnap.alwaysShowChapterTransition
+            "showTapZonesOverlay" -> (value as? Boolean) == globalSnap.showTapZonesOverlay
+            "volumeKeys" -> (value as? Boolean) == globalSnap.volumeKeys
+            "invertVolumeKeys" -> (value as? Boolean) == globalSnap.invertVolumeKeys
+            "navBarMode" -> choice(value as? String, defaults.navBarMode) == globalSnap.navBarMode
+            "verticalNavSideRight" -> (value as? Boolean) == globalSnap.verticalNavSideRight
+            "verticalNavHeightPercent" -> (value as? Number)?.toInt()?.coerceIn(65, 100) == globalSnap.verticalNavHeightPercent
+            "flashOnPageChange" -> (value as? Boolean) == globalSnap.flashOnPageChange
+            "flashColor" -> choice(value as? String, defaults.flashColor) == globalSnap.flashColor
+            "flashDurationMillis" -> (value as? Number)?.toInt()?.coerceIn(100, 1500) == globalSnap.flashDurationMillis
+            "flashEveryPages" -> (value as? Number)?.toInt()?.coerceIn(1, 10) == globalSnap.flashEveryPages
+            "customBrightness" -> (value as? Boolean) == globalSnap.customBrightness
+            "customBrightnessValue" -> (value as? Number)?.toInt()?.coerceIn(-75, 100) == globalSnap.customBrightnessValue
+            "colorFilterEnabled" -> (value as? Boolean) == globalSnap.colorFilterEnabled
+            "colorFilterR" -> (value as? Number)?.toInt()?.coerceIn(0, 255) == globalSnap.colorFilterR
+            "colorFilterG" -> (value as? Number)?.toInt()?.coerceIn(0, 255) == globalSnap.colorFilterG
+            "colorFilterB" -> (value as? Number)?.toInt()?.coerceIn(0, 255) == globalSnap.colorFilterB
+            "colorFilterA" -> (value as? Number)?.toInt()?.coerceIn(0, 255) == globalSnap.colorFilterA
+            "colorFilterBlendMode" -> choice(value as? String, defaults.colorFilterBlendMode) == globalSnap.colorFilterBlendMode
+            "grayscale" -> (value as? Boolean) == globalSnap.grayscale
+            "invertedColors" -> (value as? Boolean) == globalSnap.invertedColors
+            else -> false
+        }
 
     private fun write(changes: Map<String, Any>, perSeries: Boolean, onError: (Boolean) -> Unit) {
         if (changes.isEmpty()) return
         val key = if (perSeries) seriesKey else globalKey
         val target = if (perSeries) series else global
         val cacheKey = account to key
+        val effectiveChanges = if (perSeries) {
+            normalizeSeriesChangesAgainstGlobal(changes, memory[cacheKey])
+        } else {
+            changes
+        }
+        if (effectiveChanges.isEmpty()) return
+
         val pending = memory.getOrPut(cacheKey) { linkedMapOf() }
-        val edits = changes.mapValues { Edit(it.value) }
+        val edits = effectiveChanges.mapValues { Edit(it.value) }
         edits.forEach { (field, edit) ->
             apply(target, field, edit.value)
             pending[field] = edit
         }
-        while (memory.size > 64) memory.remove(memory.keys.first())
+        while (memory.size > MAX_MEMORY_PENDING_BUCKETS) memory.remove(memory.keys.first())
+
+        val evictedServerKeys = mutableListOf<String>()
+        if (perSeries) {
+            if (!hasAnySeriesOverride()) {
+                overrideStore.remove(overrideScope, seriesId)
+            } else {
+                val evicted = overrideStore.upsert(overrideScope, seriesId, series)
+                for (sid in evicted) {
+                    evictedServerKeys.add(ReaderApi.seriesKey(sid, einkMode))
+                }
+            }
+        }
 
         if (!einkMode) {
             ReaderWrites.scope.launch {
-                ReaderWrites.settings.withLock { sync(key, pending, edits, onError) }
+                ReaderWrites.settings.withLock {
+                    sync(key, cacheKey, pending, edits, perSeries, evictedServerKeys, onError)
+                }
             }
             return
         }
@@ -378,20 +547,24 @@ internal class NativeReaderSettings(
         // Keep only the latest unsent value for each field. An in-flight write finishes first.
         val batch = batches.getOrPut(cacheKey) { Batch() }
         batch.edits.putAll(edits)
+        batch.evictedKeys.addAll(evictedServerKeys)
         batch.job?.cancel()
         batch.job = ReaderWrites.scope.launch {
             delay(250)
             ReaderWrites.settings.withLock {
                 batches.remove(cacheKey)
-                sync(key, pending, batch.edits, onError)
+                sync(key, cacheKey, pending, batch.edits, perSeries, batch.evictedKeys.toList(), onError)
             }
         }
     }
 
     private suspend fun sync(
         key: String,
+        cacheKey: Pair<Pair<String, String>, String>,
         pending: MutableMap<String, Edit>,
         edits: Map<String, Edit>,
+        perSeries: Boolean,
+        evictedServerKeys: List<String>,
         onError: (Boolean) -> Unit,
     ) {
         val changes = edits.mapValues { it.value.value }
@@ -401,7 +574,18 @@ internal class NativeReaderSettings(
             for ((field, edit) in edits) {
                 if (pending[field] === edit) pending.remove(field)
             }
+            if (pending.isEmpty()) {
+                memory.remove(cacheKey)
+            }
             if (webDefault != null) ReaderPreferences.noteWebReader(api.session, webDefault, false)
+            val keysToDelete = linkedSetOf<String>()
+            if (perSeries && !hasAnySeriesOverride() && pending.isEmpty()) {
+                keysToDelete.add(seriesKey)
+            }
+            keysToDelete.addAll(evictedServerKeys)
+            if (keysToDelete.isNotEmpty()) {
+                deleteServerKeysBestEffort(keysToDelete.toList())
+            }
         } catch (error: ReaderHttpError) {
             if (einkMode && error.status in 400..499 && error.status !in setOf(401, 409, 429)) {
                 if (!warnedUnsupported) onError(true)
@@ -417,18 +601,40 @@ internal class NativeReaderSettings(
         }
     }
 
+    private fun scheduleDeleteServerKeys(keys: List<String>) {
+        if (keys.isEmpty()) return
+        ReaderWrites.scope.launch {
+            ReaderWrites.settings.withLock {
+                deleteServerKeysBestEffort(keys)
+            }
+        }
+    }
+
+    private suspend fun deleteServerKeysBestEffort(keys: List<String>) {
+        if (keys.isEmpty() || !api.session.current()) return
+        try {
+            api.deleteSettings(keys)
+        } catch (_: ReaderHttpError) {
+            // Older servers without DELETE /api/v1/client-settings/user already applied nullified PATCH fields.
+        } catch (_: IOException) {
+            // Local MRU store already compacted; retry naturally on next sync.
+        }
+    }
+
     companion object {
         private const val WEB_SERIES_PREFIX = "webui.reader.series."
         private const val FIELD_MANGA_FILTER = "mangaFilter"
         private const val FIELD_DOWNSAMPLE_FILTER = "downsampleFilter"
         private const val FIELD_BUBBLE_CONFIG = "bubbleConfig"
         private const val FIELD_EINK_OFFLOAD = "einkOffload"
+        private const val MAX_MEMORY_PENDING_BUCKETS = 64
 
         private val globalOnlyFields = setOf("useWebReader", "waterRippleMode")
 
         private class Edit(val value: Any)
         private class Batch {
             val edits = linkedMapOf<String, Edit>()
+            val evictedKeys = linkedSetOf<String>()
             var job: Job? = null
         }
         private val standardDefaults = ReaderConfigSnapshot()

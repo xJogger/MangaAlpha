@@ -198,6 +198,7 @@ internal class PagerViewer(
     private var repaging = false
     private var closed = false
     private var suppressTap = false
+    private val pinnedPages = linkedSetOf<Int>()
     private val adapter = Pages()
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var freeLoupeListener: FreeLoupeGestureListener? = null
@@ -416,6 +417,22 @@ internal class PagerViewer(
         showFocus()
     }
 
+    private fun syncPinnedPages(visible: Set<Int>) {
+        if (pinnedPages == visible) return
+        for (pageNumber in visible) {
+            if (pageNumber !in pinnedPages) store.pinPage(book.id, pageNumber)
+        }
+        val iter = pinnedPages.iterator()
+        while (iter.hasNext()) {
+            val oldPage = iter.next()
+            if (oldPage !in visible) {
+                store.unpinPage(book.id, oldPage)
+                iter.remove()
+            }
+        }
+        pinnedPages.addAll(visible)
+    }
+
     private fun updateSelection(position: Int) {
         val spread = spreads.getOrNull(position - 1)
         if (spread != null) {
@@ -424,6 +441,9 @@ internal class PagerViewer(
             if (focus !in spread.start..spread.end) focus = spread.start
             if (!pendingHalf) focusHalf = spread.half
             skippedTransition = null
+            syncPinnedPages((spread.start..spread.end).toSet())
+        } else {
+            syncPinnedPages(emptySet())
         }
         events.selected(spread?.end)
     }
@@ -731,6 +751,7 @@ internal class PagerViewer(
 
     override fun recycle() {
         closed = true
+        syncPinnedPages(emptySet())
         freeLoupeTracker.enabled = false
         freeLoupeListener = null
         neighborProbe?.cancel()
@@ -791,6 +812,13 @@ internal class PagerViewer(
         }
     }
 
+    private sealed class HolderLoadState {
+        data object Idle : HolderLoadState()
+        data object Loading : HolderLoadState()
+        data object Ready : HolderLoadState()
+        data class Failed(val error: Throwable, val failedPage: ReaderPage? = null) : HolderLoadState()
+    }
+
     private inner class PageHolder(context: Context) : RecyclerView.ViewHolder(FrameLayout(context)) {
         private val container = itemView as FrameLayout
         private val row = LinearLayout(context).apply {
@@ -806,7 +834,7 @@ internal class PagerViewer(
             setTextColor(Color.WHITE)
             setBackgroundColor(0xDD202020.toInt())
             setOnClickListener {
-                val failed = failedPage
+                val failed = (loadState as? HolderLoadState.Failed)?.failedPage
                 release()
                 load(retry = true, failed = failed)
             }
@@ -816,15 +844,13 @@ internal class PagerViewer(
         private val aspectRatios = mutableListOf<Float>()
         private var loadJob: Job? = null
         private var readyCount = 0
-        private var failedPage: ReaderPage? = null
+        private var loadState: HolderLoadState = HolderLoadState.Idle
         var edgeColor: Int? = null
             private set
         var spread: ReaderSpread? = null
             private set
-        var ready = false
-            private set
-        var failure: Throwable? = null
-            private set
+        val ready: Boolean get() = loadState is HolderLoadState.Ready
+        val failure: Throwable? get() = (loadState as? HolderLoadState.Failed)?.error
 
         init {
             container.layoutParams = RecyclerView.LayoutParams(-1, -1)
@@ -845,7 +871,8 @@ internal class PagerViewer(
 
         fun load(retry: Boolean = false, failed: ReaderPage? = null) {
             val value = spread ?: return
-            if (loadJob != null || images.isNotEmpty() || failure != null || closed) return
+            if (loadJob != null || images.isNotEmpty() || loadState is HolderLoadState.Failed || closed) return
+            loadState = HolderLoadState.Loading
             val physicalPages = (value.start..value.end).map { pages[it - 1] }
                 .let { if (mode == ReadingMode.RIGHT_TO_LEFT) it.asReversed() else it }
             error.visibility = View.GONE
@@ -1002,9 +1029,9 @@ internal class PagerViewer(
                                     pendingPages.remove(page)
                                     updateLoading()
                                     readyCount++
-                                    if (readyCount == physicalPages.size && failure == null) {
+                                    if (readyCount == physicalPages.size && loadState !is HolderLoadState.Failed) {
                                         loading.visibility = View.GONE
-                                        ready = true
+                                        loadState = HolderLoadState.Ready
                                         publishPosition()
                                     }
                                 },
@@ -1105,10 +1132,13 @@ internal class PagerViewer(
             images.mapNotNull { it.toVisibleBubblePage() }
 
         private fun fail(problem: Throwable, page: ReaderPage? = null) {
-            if (failure != null) return
-            ready = false
-            failure = problem
-            failedPage = page
+            if (loadState is HolderLoadState.Failed) return
+            loadState = HolderLoadState.Failed(problem, page)
+            val failedPages = page?.let(::listOf)
+                ?: spread?.let { (it.start..it.end).map { num -> pages[num - 1] } }.orEmpty()
+            for (failedItem in failedPages) {
+                store.markPageFailed(book.id, failedItem.number, problem, failedItem.cacheRevision)
+            }
             loading.observe(null)
             loading.visibility = View.GONE
             error.text = AppStrings.tr("无法加载此页，点击重试")
@@ -1141,9 +1171,7 @@ internal class PagerViewer(
             aspectRatios.clear()
             readyCount = 0
             edgeColor = null
-            ready = false
-            failure = null
-            failedPage = null
+            loadState = HolderLoadState.Idle
             loading.visibility = View.VISIBLE
             error.visibility = View.GONE
         }

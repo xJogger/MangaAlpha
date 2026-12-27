@@ -13,6 +13,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -27,6 +28,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -44,6 +46,8 @@ class ReaderProgressTest {
         val bookId: String,
         val userId: String?,
         val orderHeader: String?,
+        val clientUpdatedAt: String?,
+        val baselineUpdatedAt: String?,
         val page: Int,
         val completed: Boolean,
     )
@@ -98,6 +102,8 @@ class ReaderProgressTest {
                 bookId = bookId,
                 userId = req.header("X-FK115-User-Id"),
                 orderHeader = req.header(ReaderApi.PROGRESS_ORDER_HEADER),
+                clientUpdatedAt = req.header(ReaderApi.PROGRESS_CLIENT_UPDATED_AT_HEADER),
+                baselineUpdatedAt = req.header(ReaderApi.PROGRESS_BASELINE_UPDATED_AT_HEADER),
                 page = payload.getInt("page"),
                 completed = payload.getBoolean("completed"),
             )
@@ -347,6 +353,169 @@ class ReaderProgressTest {
         } finally {
             releasePatch.countDown()
             gatedServer.close()
+        }
+    }
+
+    @Test
+    fun monotonicSubsecondClockAdvancesStrictlyOnSameMillisecondAndRollback() {
+        var fakeWall = 1_767_000_000_500L
+        val clock = MonotonicSubsecondClock { fakeWall }
+
+        val t1 = clock.next()
+        val t2 = clock.next()
+        val t3 = clock.next()
+        assertEquals(1_767_000_000_500L, t1.epochMillis)
+        assertTrue("Same-ms burst must strictly advance", t2 > t1 && t3 > t2)
+        assertEquals(t1.epochMillis + 1L, t2.epochMillis)
+        assertEquals(t2.epochMillis + 1L, t3.epochMillis)
+
+        // Simulate NTP / OS wall-clock jumping backwards by 60 seconds.
+        fakeWall -= 60_000L
+        val t4 = clock.next()
+        assertTrue("Wall-clock rollback must never regress monotonic clock", t4 > t3)
+
+        // Aligning to a sub-millisecond remote instant guarantees the next local tick is strictly newer.
+        val remoteInstant = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:00:05.123456789Z"))
+        assertEquals(456_789, remoteInstant.subMilliNanos)
+        clock.alignAtLeast(remoteInstant)
+        val t5 = clock.next()
+        assertTrue("Next local tick after alignAtLeast must be strictly greater than sub-ms remote", t5 > remoteInstant)
+
+        // RFC3339 UTC formatting and timezone offset parsing round-trip cleanly on API 23+.
+        val formatted = t5.toRfc3339Utc()
+        assertTrue("Expected sub-second RFC3339 UTC timestamp: $formatted", formatted.endsWith("Z") && formatted.contains("."))
+        assertEquals(t5, ProgressInstant.parseRfc3339(formatted))
+
+        val offsetInstant = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T16:00:05.250+08:00"))
+        val utcInstant = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:00:05.250Z"))
+        assertEquals(utcInstant, offsetInstant)
+        assertNull(ProgressInstant.parseRfc3339("not-a-timestamp"))
+        assertNull(ProgressInstant.parseRfc3339("2026-02-30T08:00:00Z"))
+    }
+
+    @Test
+    fun evaluateRemoteProgressConflictRequiresStrictlyNewerTimestampAndDifferentPage() {
+        val localTs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:00:05.100Z"))
+        val olderTs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:00:04.999Z"))
+        val subMsNewerTs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:00:05.100500Z"))
+
+        assertNull(
+            "Older remote must not show conflict banner",
+            evaluateRemoteProgressConflict("b1", 5, 30, localTs, RemoteReadProgress(18, false, olderTs)),
+        )
+        assertNull(
+            "Equal timestamp remote must not show conflict banner",
+            evaluateRemoteProgressConflict("b1", 5, 30, localTs, RemoteReadProgress(18, false, localTs)),
+        )
+        assertNull(
+            "Same page remote must not show conflict banner even if newer",
+            evaluateRemoteProgressConflict("b1", 5, 30, localTs, RemoteReadProgress(5, false, subMsNewerTs)),
+        )
+        assertNull(
+            "Missing remote timestamp must not show conflict banner",
+            evaluateRemoteProgressConflict("b1", 5, 30, localTs, RemoteReadProgress(18, false, null)),
+        )
+
+        val conflict = evaluateRemoteProgressConflict(
+            "b1",
+            currentPage = 5,
+            totalPages = 30,
+            localUpdatedAt = localTs,
+            remote = RemoteReadProgress(18, false, subMsNewerTs, "2026-12-27T08:00:05.100500Z"),
+        )
+        assertNotNull("Strictly newer remote on different page must surface conflict", conflict)
+        assertEquals("b1", conflict!!.bookId)
+        assertEquals(18, conflict.remotePage)
+        assertEquals(subMsNewerTs, conflict.remoteUpdatedAt)
+
+        // First-time local open (localUpdatedAt == null) with newer remote on different page also surfaces conflict.
+        val firstOpenConflict = evaluateRemoteProgressConflict(
+            "b1",
+            currentPage = 1,
+            totalPages = 30,
+            localUpdatedAt = null,
+            remote = RemoteReadProgress(22, false, subMsNewerTs),
+        )
+        assertNotNull(firstOpenConflict)
+        assertEquals(22, firstOpenConflict!!.remotePage)
+    }
+
+    @Test
+    fun progressWritesEmitMonotonicClientTimestampsAlignToRemoteAndRespectStaleBaseline() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val staleNext = AtomicBoolean(false)
+        val serverUpdatedHeader = AtomicReference<String?>(null)
+        val recordedHeaders = CopyOnWriteArrayList<Triple<String?, String?, Int>>()
+        val tsServer = LocalTestHttpServer { req ->
+            when {
+                req.path == "/api/v1/users/me" -> LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", "application/json")
+                    .body("""{"id":"user-clock","roles":["USER"]}""")
+                req.method == "PATCH" && req.path.endsWith("/read-progress") -> {
+                    val payload = JSONObject(String(req.body, Charsets.UTF_8))
+                    recordedHeaders += Triple(
+                        req.header(ReaderApi.PROGRESS_CLIENT_UPDATED_AT_HEADER),
+                        req.header(ReaderApi.PROGRESS_BASELINE_UPDATED_AT_HEADER),
+                        payload.getInt("page"),
+                    )
+                    val resp = LocalTestHttpServer.Response(204, "No Content")
+                    if (staleNext.get()) {
+                        resp.setHeader(ReaderApi.PROGRESS_STALE_HEADER, "1")
+                    } else {
+                        serverUpdatedHeader.get()?.let { resp.setHeader(ReaderApi.PROGRESS_UPDATED_AT_HEADER, it) }
+                    }
+                    resp
+                }
+                else -> LocalTestHttpServer.Response(404, "Not Found")
+            }
+        }
+        try {
+            val tsOrigin = ServerOrigin.parse(tsServer.url())
+            setSession(tsOrigin, "clock-${UUID.randomUUID()}")
+            val api = ReaderApi(ReaderPreferences.Session(tsOrigin, false)).apply { identify() }
+            val store = SharedPreferencesProgressQueueStore.forContext(app)
+            var wallMs = 1_767_000_010_000L
+            val progress = ReaderProgress(api, incognito = false, queueStore = store, nowMillis = { wallMs })
+            val book = ReaderBook("book-ts", "series-ts", "Vol TS", "1", 1)
+
+            // 1. Write page 4 -> server returns baseline T1.
+            serverUpdatedHeader.set("2026-12-27T08:01:00.100Z")
+            progress.viewed(book, page = 4, total = 30)
+            awaitJob(progress.flush())
+            assertEquals(1, recordedHeaders.size)
+            val ts1 = checkNotNull(ProgressInstant.parseRfc3339(recordedHeaders[0].first))
+
+            // 2. Write page 6 with wall clock rolled backwards -> clientUpdatedAt still > ts1 and carries baseline T1.
+            wallMs -= 30_000L
+            staleNext.set(true)
+            progress.viewed(book, page = 6, total = 30)
+            awaitJob(progress.flush())
+            assertEquals(2, recordedHeaders.size)
+            val ts2 = checkNotNull(ProgressInstant.parseRfc3339(recordedHeaders[1].first))
+            assertTrue("Client timestamp must advance past server baseline & previous tick", ts2 > ts1)
+            assertEquals("2026-12-27T08:01:00.100Z", recordedHeaders[1].second)
+            // Stale response must NOT advance saved baseline.
+            assertEquals("2026-12-27T08:01:00.100Z", progress.localSnapshot(book.id)?.serverBaselineUpdatedAt)
+
+            // 3. Align to remote page 20 at future timestamp T_remote -> clears stale pending and aligns clock.
+            val remoteTs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:10:00.500Z"))
+            progress.alignToRemote(book, remotePage = 20, total = 30, remoteCompleted = false, remoteUpdatedAt = remoteTs, rawUpdatedAt = "2026-12-27T08:10:00.500Z")
+            val snapAfterJump = checkNotNull(progress.localSnapshot(book.id))
+            assertEquals(20, snapAfterJump.page)
+            assertEquals(remoteTs, snapAfterJump.updatedAt)
+            assertEquals(20, progress.resolveLocalOpenPage(book.id, requestedPage = 0, fallbackResumePage = 1, totalPages = 30))
+
+            // 4. Subsequent keepLocalAfterConflict advances strictly past T_remote.
+            staleNext.set(false)
+            serverUpdatedHeader.set("2026-12-27T08:10:01.000Z")
+            progress.keepLocalAfterConflict(book, page = 21, total = 30, pageFinished = true, remoteUpdatedAt = remoteTs)
+            awaitJob(progress.flush())
+            assertEquals(3, recordedHeaders.size)
+            val ts3 = checkNotNull(ProgressInstant.parseRfc3339(recordedHeaders[2].first))
+            assertTrue("Write after conflict resolution must strictly exceed remote timestamp", ts3 > remoteTs)
+            assertEquals(21, recordedHeaders[2].third)
+        } finally {
+            tsServer.close()
         }
     }
 

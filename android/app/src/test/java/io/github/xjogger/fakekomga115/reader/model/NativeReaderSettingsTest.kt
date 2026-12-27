@@ -1,8 +1,10 @@
 package io.github.xjogger.fakekomga115.reader.model
 
+import android.content.Context
 import android.os.Looper
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
+import io.github.xjogger.fakekomga115.reader.data.progressOriginKey
 import io.github.xjogger.fakekomga115.reader.ui.WaterRippleMode
 import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
@@ -14,6 +16,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -24,6 +27,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
@@ -37,11 +41,16 @@ class NativeReaderSettingsTest {
     private lateinit var api: ReaderApi
     private val settings = JSONObject()
     private val patches = mutableListOf<JSONObject>()
+    private val deletedKeys = mutableListOf<String>()
     private val listRequests = AtomicInteger(0)
     @Volatile private var rejectEink = false
 
     @Before
     fun createApi() {
+        RuntimeEnvironment.getApplication()
+            .getSharedPreferences(SharedPreferencesSeriesOverrideStore.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        deletedKeys.clear()
         seed("android.reader.global", """{"background":"GRAY","cropBorders":false,"mode":"LTR","flashEveryPages":2}""")
         seed("android.reader.series.series", """{"cropBordersPager":true}""")
         val client = OkHttpClient.Builder().addInterceptor { serve(it.request()) }.build()
@@ -646,6 +655,136 @@ class NativeReaderSettingsTest {
         assertEquals(globalBubble, load(false).snapshot().bubbleConfig)
     }
 
+    @Test
+    fun revertingSeriesOverridesToGlobalDefaultPhysicallyDeletesFieldsAndEmptySeriesEntry() {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = app.getSharedPreferences(SharedPreferencesSeriesOverrideStore.PREFS_NAME, Context.MODE_PRIVATE)
+        val overrideStore = SharedPreferencesSeriesOverrideStore(prefs)
+        val scope = SeriesOverrideScope(progressOriginKey(api.origin, false), requireNotNull(api.userId), einkMode = false)
+
+        val preferences = NativeReaderSettings(api, "series", einkMode = false, overrideStore = overrideStore).also {
+            runBlocking { it.load() }
+        }
+        assertTrue(preferences.hasOverride("cropBordersPager"))
+        assertEquals(1, overrideStore.count(scope))
+
+        // Set multiple overrides distinct from global (global: background=GRAY, scaleType=FIT_SCREEN, cropBorders=false, mode=LTR).
+        preferences.updateMany(
+            mapOf(
+                "scaleType" to ScaleType.FIT_WIDTH,
+                "background" to ReaderBackground.WHITE,
+                "mode" to ReadingMode.VERTICAL,
+            ),
+            perSeries = true,
+        )
+        preferences.updateSeriesMangaFilter(MangaFilterPresetId.BW_CLEAN.filter)
+        awaitPatches(2)
+        assertTrue(preferences.hasOverride("scaleType"))
+        assertTrue(preferences.hasOverride("background"))
+        assertTrue(preferences.hasOverride("mode"))
+        assertTrue(preferences.snapshot().hasSeriesMangaFilter)
+
+        // Revert scaleType back to global default (FIT_SCREEN) -> physically deleted, other overrides remain intact.
+        preferences.update("scaleType", ScaleType.FIT_SCREEN, perSeries = true)
+        awaitPatches(3)
+        assertFalse("Reverted scaleType must be physically deleted", preferences.hasOverride("scaleType"))
+        assertTrue("Unreverted background must remain", preferences.hasOverride("background"))
+        assertEquals(1, overrideStore.count(scope))
+
+        // Revert reading mode back to DEFAULT -> physically deleted.
+        preferences.update("mode", ReadingMode.DEFAULT, perSeries = true)
+        awaitPatches(4)
+        assertFalse("Reverted mode=DEFAULT must be physically deleted", preferences.hasOverride("mode"))
+
+        // Revert mangaFilter back to current global default -> physically deleted.
+        val globalFilter = preferences.snapshot(perSeriesView = false).mangaFilter
+        preferences.updateSeriesMangaFilter(globalFilter)
+        awaitPatches(5)
+        assertFalse("Reverted mangaFilter must be physically deleted", preferences.snapshot().hasSeriesMangaFilter)
+
+        // Revert remaining overrides (background -> GRAY, cropBordersPager -> false) -> entire series entry physically deleted!
+        preferences.updateMany(
+            mapOf(
+                "background" to ReaderBackground.GRAY,
+                "cropBordersPager" to false,
+            ),
+            perSeries = true,
+        )
+        awaitPatches(6)
+        assertFalse("Empty series must have zero overrides", preferences.hasAnySeriesOverride())
+        assertEquals("Empty series entry must be physically deleted from MRU store", 0, overrideStore.count(scope))
+        assertFalse(
+            "Empty bucket key must be physically removed from SharedPreferences",
+            prefs.contains(SharedPreferencesSeriesOverrideStore.bucketKey(scope)),
+        )
+        assertTrue(
+            "Server must receive physical DELETE for emptied series key",
+            synchronized(this) { deletedKeys.contains("android.reader.series.series") },
+        )
+        assertFalse("Server settings map must not retain empty shell", settings.has("android.reader.series.series"))
+
+        // Writing a value that ALREADY matches global when no series override exists must be a no-op (zero empty shell).
+        preferences.update("scaleType", ScaleType.FIT_SCREEN, perSeries = true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("Redundant default write must not create a patch or empty shell", 6, synchronized(this) { patches.size })
+        assertEquals(0, overrideStore.count(scope))
+    }
+
+    @Test
+    fun seriesOverrideStoreEnforcesMruCapacityCapAndIsolatesScopes() {
+        assertEquals(256, MAX_SERIES_OVERRIDES)
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = app.getSharedPreferences(SharedPreferencesSeriesOverrideStore.PREFS_NAME, Context.MODE_PRIVATE)
+        val store = SharedPreferencesSeriesOverrideStore(prefs, maxEntries = 4)
+        val scopeStd = SeriesOverrideScope(progressOriginKey(api.origin, false), "reader", einkMode = false)
+        val scopeEink = SeriesOverrideScope(progressOriginKey(api.origin, false), "reader", einkMode = true)
+
+        // Insert s1..s4 (LRU -> MRU: [s1, s2, s3, s4]).
+        for (i in 1..4) {
+            assertTrue(store.upsert(scopeStd, "s$i", JSONObject().put("scaleType", "FIT_WIDTH")).isEmpty())
+        }
+        assertEquals(listOf("s1", "s2", "s3", "s4"), store.orderedSeriesIds(scopeStd))
+
+        // Touch s1 -> moves s1 to MRU tail ([s2, s3, s4, s1]).
+        assertNotNull(store.touchAndRead(scopeStd, "s1"))
+        assertEquals(listOf("s2", "s3", "s4", "s1"), store.orderedSeriesIds(scopeStd))
+
+        // Insert s5 -> exceeds cap 4, evicts oldest LRU (s2), preserves recently accessed s1!
+        val evicted = store.upsert(scopeStd, "s5", JSONObject().put("scaleType", "FIT_HEIGHT"))
+        assertEquals(listOf("s2"), evicted)
+        assertEquals(4, store.count(scopeStd))
+        assertEquals(listOf("s3", "s4", "s1", "s5"), store.orderedSeriesIds(scopeStd))
+
+        // Verify persistence across new store instance and isolation from e-ink scope.
+        val reloadedStore = SharedPreferencesSeriesOverrideStore(prefs, maxEntries = 4)
+        assertEquals(listOf("s3", "s4", "s1", "s5"), reloadedStore.orderedSeriesIds(scopeStd))
+        assertEquals(0, reloadedStore.count(scopeEink))
+
+        // Upserting an empty JSONObject physically removes the entry instead of keeping an empty shell.
+        reloadedStore.upsert(scopeStd, "s1", JSONObject())
+        assertEquals(listOf("s3", "s4", "s5"), reloadedStore.orderedSeriesIds(scopeStd))
+
+        // End-to-end MRU eviction via NativeReaderSettings with cap = 3 triggers server DELETE for evicted series.
+        val cappedStore = SharedPreferencesSeriesOverrideStore(prefs, maxEntries = 3)
+        prefs.edit().clear().commit()
+        settings.remove("android.reader.series.series")
+        deletedKeys.clear()
+        var expectedPatches = synchronized(this) { patches.size }
+        for (sid in listOf("mru-a", "mru-b", "mru-c", "mru-d")) {
+            val s = NativeReaderSettings(api, sid, einkMode = false, overrideStore = cappedStore).also {
+                runBlocking { it.load() }
+            }
+            s.update("scaleType", ScaleType.FIT_WIDTH, perSeries = true)
+            awaitPatches(++expectedPatches)
+        }
+        assertEquals(3, cappedStore.count(scopeStd))
+        assertEquals(listOf("mru-b", "mru-c", "mru-d"), cappedStore.orderedSeriesIds(scopeStd))
+        assertTrue(
+            "Evicted LRU series mru-a must be deleted on server",
+            synchronized(this) { deletedKeys.contains("android.reader.series.mru-a") },
+        )
+    }
+
     private fun loadGoldenFixture(): JSONObject {
         var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         repeat(5) {
@@ -687,6 +826,15 @@ class NativeReaderSettingsTest {
                     seed(key, value.toString())
                     204 to ""
                 }
+            }
+            request.method == "DELETE" && request.url.encodedPath.endsWith("/client-settings/user") -> {
+                val arr = JSONArray(Buffer().apply { requireNotNull(request.body).writeTo(this) }.readUtf8())
+                for (i in 0 until arr.length()) {
+                    val key = arr.getString(i)
+                    deletedKeys.add(key)
+                    settings.remove(key)
+                }
+                204 to ""
             }
             else -> 404 to ""
         }

@@ -249,6 +249,7 @@ internal class WebtoonViewer(
     override val position: ReaderPosition
         get() = ReaderPosition(focus, focusHalf)
     private val sizes = mutableMapOf<StripPage, PageSize>()
+    private val pinnedPages = linkedSetOf<Int>()
     private val adapter = Pages()
     private var closed = false
     private var repageScheduled = false
@@ -367,8 +368,25 @@ internal class WebtoonViewer(
 
     override fun recycle() {
         closed = true
+        syncPinnedPages(emptySet())
         recycler.setFreeLoupeGesture(false, null)
         recycler.list.adapter = null
+    }
+
+    private fun syncPinnedPages(visible: Set<Int>) {
+        if (pinnedPages == visible) return
+        for (pageNumber in visible) {
+            if (pageNumber !in pinnedPages) store.pinPage(book.id, pageNumber)
+        }
+        val iter = pinnedPages.iterator()
+        while (iter.hasNext()) {
+            val oldPage = iter.next()
+            if (oldPage !in visible) {
+                store.unpinPage(book.id, oldPage)
+                iter.remove()
+            }
+        }
+        pinnedPages.addAll(visible)
     }
 
     override fun setFreeLoupeGesture(enabled: Boolean, listener: FreeLoupeGestureListener?) {
@@ -584,6 +602,7 @@ internal class WebtoonViewer(
     private fun updateViewport() {
         if (closed) return
         val visible = Rect()
+        val visiblePages = linkedSetOf<Int>()
         var primary: StripHolder? = null
         var primaryHeight = 0
         val list = recycler.list
@@ -595,11 +614,15 @@ internal class WebtoonViewer(
             }
             val onScreen = child.getLocalVisibleRect(visible)
             holder?.showRegion(if (onScreen) visible else null)
+            if (onScreen) {
+                holder?.strip?.page?.number?.let(visiblePages::add)
+            }
             if (onScreen && visible.height() >= primaryHeight) {
                 primaryHeight = visible.height()
                 primary = holder
             }
         }
+        syncPinnedPages(visiblePages)
         if (progressHolder !== primary) progressHolder?.observeLoading(false)
         progressHolder = primary
         primary?.observeLoading(true)
@@ -692,6 +715,12 @@ internal class WebtoonViewer(
         }
     }
 
+    private sealed class StripLoadState {
+        data object Idle : StripLoadState()
+        data object Loading : StripLoadState()
+        data class Failed(val error: Throwable) : StripLoadState()
+    }
+
     private inner class StripHolder(context: Context) : RecyclerView.ViewHolder(FrameLayout(context)) {
         private val frame = itemView as FrameLayout
         val image = StripImageView(context)
@@ -717,9 +746,9 @@ internal class WebtoonViewer(
             private set
         var appliedOps: EinkOffloadAppliedOps = EinkOffloadAppliedOps.NONE
             private set
-        val ready: Boolean get() = failure == null && image.visibleTilesReady()
-        var failure: Throwable? = null
-            private set
+        private var loadState: StripLoadState = StripLoadState.Idle
+        val ready: Boolean get() = loadState !is StripLoadState.Failed && image.visibleTilesReady()
+        val failure: Throwable? get() = (loadState as? StripLoadState.Failed)?.error
         private var job: Job? = null
         private var requests: Channel<Unit>? = null
 
@@ -750,7 +779,8 @@ internal class WebtoonViewer(
         fun load(retry: Boolean = false) {
             val current = strip ?: return
             val page = current.page
-            if (job != null || closed) return
+            if (job != null || (!retry && loadState is StripLoadState.Failed) || closed) return
+            loadState = StripLoadState.Loading
             image.setFilterRevision(filterRevision)
             error.visibility = View.INVISIBLE
             loading.visibility = View.VISIBLE
@@ -1052,7 +1082,11 @@ internal class WebtoonViewer(
         }
 
         private fun fail(problem: Throwable) {
-            failure = problem
+            if (loadState is StripLoadState.Failed) return
+            loadState = StripLoadState.Failed(problem)
+            strip?.page?.let { failedPage ->
+                store.markPageFailed(book.id, failedPage.number, problem, failedPage.cacheRevision)
+            }
             updateViewport()
         }
 
@@ -1075,7 +1109,7 @@ internal class WebtoonViewer(
             rotation = 0
             appliedOps = EinkOffloadAppliedOps.NONE
             edgeColor = null
-            failure = null
+            loadState = StripLoadState.Idle
             loading.visibility = View.VISIBLE
             error.visibility = View.INVISIBLE
         }

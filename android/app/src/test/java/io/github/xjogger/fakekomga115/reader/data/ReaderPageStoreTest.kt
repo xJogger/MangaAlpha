@@ -440,4 +440,254 @@ class ReaderPageStoreTest {
             store.close()
         }
     }
+
+    @Test
+    fun pinnedVisiblePagesSurviveLruEvictionAndAggressiveTrimMemoryUntilUnpinned() = runBlocking {
+        val tenBytes = ByteArray(10) { it.toByte() }
+        val fetchCounts = mutableMapOf<Int, Int>()
+        val store = ReaderPageStore.forCacheLimitTest(
+            cacheDir = temporary.root,
+            maxCacheBytes = 25L, // fits at most 2 pages (20 bytes)
+        ) { key, _, transfer ->
+            synchronized(fetchCounts) {
+                fetchCounts[key.number] = (fetchCounts[key.number] ?: 0) + 1
+            }
+            transfer(tenBytes.inputStream(), tenBytes.size.toLong())
+        }
+        val pages = (1..5).map { ReaderPage(it, null) }
+        try {
+            // Load pages 1 and 2 (double-page spread visible), pin both (page 1 pinned twice to verify refcount).
+            assertEquals(10, store.open(book, pages[0]).use { it.readBytes().size })
+            assertEquals(10, store.open(book, pages[1]).use { it.readBytes().size })
+            store.pinPage(book.id, 1)
+            store.pinPage(book.id, 1)
+            store.pinPage(book.id, 2)
+            assertEquals(2, store.pinnedRefCount(book.id, 1))
+            assertEquals(1, store.pinnedRefCount(book.id, 2))
+            assertTrue(store.isPagePinned(book.id, 1))
+            assertTrue(store.isPagePinned(book.id, 2))
+
+            // Load unpinned pages 3 & 4 -> exceeds 25B cap; unpinned page 3 is evicted while pinned 1 & 2 survive!
+            assertEquals(10, store.open(book, pages[2]).use { it.readBytes().size })
+            assertEquals(10, store.open(book, pages[3]).use { it.readBytes().size })
+            assertTrue("Pinned page 1 must survive LRU eviction", store.hasCached(book, pages[0]))
+            assertTrue("Pinned page 2 must survive LRU eviction", store.hasCached(book, pages[1]))
+            assertFalse("Oldest unpinned page 3 should be evicted under LRU cap", store.hasCached(book, pages[2]))
+
+            // Aggressive trimMemory(true) (0B target) must STILL spare pinned visible pages 1 & 2, evicting unpinned 4.
+            store.trimMemory(aggressive = true)
+            assertTrue("Pinned page 1 must survive aggressive trimMemory", store.hasCached(book, pages[0]))
+            assertTrue("Pinned page 2 must survive aggressive trimMemory", store.hasCached(book, pages[1]))
+            assertFalse("Unpinned page 4 must be evicted by aggressive trimMemory", store.hasCached(book, pages[3]))
+
+            // One unpin on double-pinned page 1 keeps refcount = 1 (still protected!).
+            store.unpinPage(book.id, 1)
+            assertEquals(1, store.pinnedRefCount(book.id, 1))
+            store.trimMemory(aggressive = true)
+            assertTrue("Page 1 with remaining refcount 1 must stay pinned", store.hasCached(book, pages[0]))
+
+            // Symmetric final unpin of pages 1 & 2 releases refcounts to 0 and allows normal eviction.
+            store.unpinPage(book.id, 1)
+            store.unpinPage(book.id, 2)
+            assertEquals(0, store.pinnedRefCount(book.id, 1))
+            assertEquals(0, store.pinnedRefCount(book.id, 2))
+            assertFalse(store.isPagePinned(book.id, 1))
+            assertFalse(store.isPagePinned(book.id, 2))
+            store.trimMemory(aggressive = true)
+            assertFalse("Unpinned page 1 must be evictable after symmetric unpin", store.hasCached(book, pages[0]))
+            assertFalse("Unpinned page 2 must be evictable after symmetric unpin", store.hasCached(book, pages[1]))
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun slidingPrefetchWindowCancelsOnlySlidOutPageAndReusesOverlappingInFlightFetches() = runBlocking {
+        val page1Started = CompletableDeferred<Unit>()
+        val page1Cancelled = CompletableDeferred<Unit>()
+        val page2Started = CompletableDeferred<Unit>()
+        val page2Cancelled = AtomicInteger(0)
+        val releaseDownloads = CompletableDeferred<Unit>()
+        val fetchCounts = mutableMapOf<Int, Int>()
+        val pages = (1..7).map { ReaderPage(it, null) }
+
+        val store = ReaderPageStore(temporary.root, { true }) { key, _, transfer ->
+            val num = key.number
+            synchronized(fetchCounts) {
+                fetchCounts[num] = (fetchCounts[num] ?: 0) + 1
+            }
+            if (num == 1) {
+                page1Started.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    page1Cancelled.complete(Unit)
+                }
+            } else if (num == 2) {
+                page2Started.complete(Unit)
+                try {
+                    releaseDownloads.await()
+                } catch (cancel: CancellationException) {
+                    page2Cancelled.incrementAndGet()
+                    throw cancel
+                }
+                transfer(byteArrayOf(num.toByte()).inputStream(), 1)
+            } else {
+                releaseDownloads.await()
+                transfer(byteArrayOf(num.toByte()).inputStream(), 1)
+            }
+        }
+        try {
+            // 1. Initial sliding window: [1, 2, 3, 4, 5] -> page 1 starts first deterministically.
+            val firstUpdate = store.updatePrefetchWindow(
+                book = book,
+                targets = (1..5).map { PrefetchWindowTarget(pages[it - 1]) },
+                activeWindowPages = (1..5).toSet(),
+            )
+            assertEquals(setOf(1, 2, 3, 4, 5), firstUpdate.startedPages)
+            assertTrue(firstUpdate.cancelledPages.isEmpty())
+            withTimeout(5_000) { page1Started.await() }
+
+            // 2. Slide window forward: [2, 3, 4, 5, 6] -> cancels active page 1, keeps [2..5], adds 6.
+            val secondUpdate = store.updatePrefetchWindow(
+                book = book,
+                targets = (2..6).map { PrefetchWindowTarget(pages[it - 1]) },
+                activeWindowPages = (2..6).toSet(),
+            )
+            assertEquals("Only slid-out page 1 must be cancelled", setOf(1), secondUpdate.cancelledPages)
+            assertEquals("Overlap pages [2..5] must be preserved untouched", setOf(2, 3, 4, 5), secondUpdate.keptPages)
+            assertEquals("Only newly entered page 6 must be started", setOf(6), secondUpdate.startedPages)
+
+            // Wait for page 1 cancellation and page 2 to become actively in-flight.
+            withTimeout(5_000) { page1Cancelled.await() }
+            withTimeout(5_000) { page2Started.await() }
+
+            // 3. Slide again while page 2 is mid-flight: [2, 3, 4, 5, 7] -> keeps active page 2 untouched!
+            val thirdUpdate = store.updatePrefetchWindow(
+                book = book,
+                targets = listOf(2, 3, 4, 5, 7).map { PrefetchWindowTarget(pages[it - 1]) },
+                activeWindowPages = setOf(2, 3, 4, 5, 7),
+            )
+            assertEquals(setOf(6), thirdUpdate.cancelledPages)
+            assertEquals(setOf(2, 3, 4, 5), thirdUpdate.keptPages)
+            assertEquals(setOf(7), thirdUpdate.startedPages)
+            assertEquals("In-flight overlapping page 2 must NOT be cancelled", 0, page2Cancelled.get())
+
+            releaseDownloads.complete(Unit)
+
+            // Wait for all remaining window pages [2, 3, 4, 5, 7] to cache cleanly.
+            val expectedCached = listOf(2, 3, 4, 5, 7)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (System.nanoTime() < deadline && expectedCached.any { !store.hasCached(book, pages[it - 1]) }) {
+                Thread.sleep(10)
+            }
+            for (p in expectedCached) {
+                assertTrue("Page $p should be cached after sliding window completion", store.hasCached(book, pages[p - 1]))
+                assertEquals("Overlap page $p must be fetched strictly once", 1, synchronized(fetchCounts) { fetchCounts[p] })
+            }
+            assertEquals(0, page2Cancelled.get())
+            assertEquals(1, synchronized(fetchCounts) { fetchCounts[1] })
+            assertEquals(null, synchronized(fetchCounts) { fetchCounts[6] })
+        } finally {
+            releaseDownloads.complete(Unit)
+            store.close()
+        }
+    }
+
+    @Test
+    fun failedPageRecordsStructuredStateAndForbidsImplicitRetryUntilExplicitRetryOrWindowReentry() = runBlocking {
+        val failPage3 = AtomicInteger(1)
+        val fetchCounts = mutableMapOf<Int, Int>()
+        val pages = (1..10).map { ReaderPage(it, null) }
+
+        val store = ReaderPageStore(temporary.root, { true }, retryDelay = {}) { key, _, transfer ->
+            val num = key.number
+            synchronized(fetchCounts) {
+                fetchCounts[num] = (fetchCounts[num] ?: 0) + 1
+            }
+            if (num == 3 && failPage3.get() > 0) {
+                throw ReaderHttpError(500, "SERVER_ERROR")
+            }
+            transfer(byteArrayOf(num.toByte()).inputStream(), 1)
+        }
+        try {
+            // 1. Prefetch window containing failing page 3 -> records PageLoadState.Failed(HTTP, 500).
+            store.updatePrefetchWindow(
+                book = book,
+                targets = listOf(PrefetchWindowTarget(pages[2])),
+                activeWindowPages = setOf(2, 3, 4, 5),
+            )
+            val deadline1 = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (System.nanoTime() < deadline1 && store.pageState(book.id, 3) !is PageLoadState.Failed) {
+                Thread.sleep(10)
+            }
+            val failed3 = store.pageState(book.id, 3) as PageLoadState.Failed
+            assertEquals(PageFailureKind.HTTP, failed3.kind)
+            assertEquals(500, failed3.statusCode)
+            assertEquals(1, synchronized(fetchCounts) { fetchCounts[3] })
+
+            // Also mark page 4 as decode-failed (simulating viewer decode failure).
+            store.markPageFailed(book.id, 4, IOException("Unsupported image"))
+            val failed4 = store.pageState(book.id, 4) as PageLoadState.Failed
+            assertEquals(PageFailureKind.DECODE, failed4.kind)
+
+            // 2. Repeated sliding-window updates while pages 3 & 4 remain resident MUST NOT implicitly retry!
+            repeat(3) {
+                val res = store.updatePrefetchWindow(
+                    book = book,
+                    targets = listOf(PrefetchWindowTarget(pages[2]), PrefetchWindowTarget(pages[3])),
+                    activeWindowPages = setOf(2, 3, 4, 5),
+                )
+                assertEquals(setOf(3, 4), res.skippedFailedPages)
+                assertTrue(res.startedPages.isEmpty())
+            }
+            assertEquals("Failed page 3 must never implicitly retry while in window", 1, synchronized(fetchCounts) { fetchCounts[3] })
+
+            // 3. Explicit retry via evict() clears page 4 failure and allows immediate reload.
+            store.evict(book, pages[3])
+            assertEquals(PageLoadState.Idle, store.pageState(book.id, 4))
+
+            // 4. Sliding window completely past page 3 clears its failure so re-entering allows loading again.
+            failPage3.set(0)
+            store.updatePrefetchWindow(
+                book = book,
+                targets = listOf(PrefetchWindowTarget(pages[8])),
+                activeWindowPages = setOf(8, 9, 10),
+            )
+            assertEquals("Leaving window must reset failed state for future re-entry", PageLoadState.Idle, store.pageState(book.id, 3))
+
+            val reentry = store.updatePrefetchWindow(
+                book = book,
+                targets = listOf(PrefetchWindowTarget(pages[2])),
+                activeWindowPages = setOf(2, 3, 4),
+            )
+            assertEquals(setOf(3), reentry.startedPages)
+            val deadline2 = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (System.nanoTime() < deadline2 && !store.hasCached(book, pages[2])) {
+                Thread.sleep(10)
+            }
+            assertTrue(store.hasCached(book, pages[2]))
+            assertEquals(PageLoadState.Ready, store.pageState(book.id, 3))
+            assertEquals(2, synchronized(fetchCounts) { fetchCounts[3] })
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun selectSlidingPrefetchPagesIncludesForwardAndBackwardWindowExcludingSkipped() {
+        val pages = (1..10).map { ReaderPage(it, null) }
+        assertEquals(
+            listOf(6, 7, 8, 9, 4),
+            selectSlidingPrefetchPages(pages, currentPage = 5, skipPages = setOf(5)).map { it.number },
+        )
+        assertEquals(
+            listOf(7, 8, 9, 10, 4),
+            selectSlidingPrefetchPages(pages, currentPage = 5, skipPages = setOf(5, 6)).map { it.number },
+        )
+        assertEquals(
+            listOf(2, 3, 4, 5),
+            selectSlidingPrefetchPages(pages, currentPage = 1, skipPages = setOf(1)).map { it.number },
+        )
+    }
 }

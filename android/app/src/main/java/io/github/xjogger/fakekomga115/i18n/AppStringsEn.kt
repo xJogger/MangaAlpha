@@ -930,5 +930,9 @@ object AppStringsEn {
         m["安装失败（状态码 %d）"] = "Install failed (status %d)"
         m["本机书库启动失败，请打开手机端设置检查服务状态"] = "Failed to start local library. Open Phone Settings to check service status."
         m["已通过官方版本通道发现新版本，完整更新日志请前往 GitHub Release 查看。"] = "New version found via the official release channel. View full release notes on GitHub Releases."
+
+        // Cross-device reading progress conflict non-blocking banner (CH-18)
+        m["其他设备已读至第 %d 页"] = "Other device at p.%d"
+        m["progress_conflict\u0004跳转"] = "Jump"
     }
 }

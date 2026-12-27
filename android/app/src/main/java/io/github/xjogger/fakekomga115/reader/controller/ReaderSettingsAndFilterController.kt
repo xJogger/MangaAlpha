@@ -21,6 +21,7 @@ import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
 import io.github.xjogger.fakekomga115.reader.model.ReaderMangaFilter
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.model.SeriesReadingDirection
+import io.github.xjogger.fakekomga115.reader.model.SharedPreferencesSeriesOverrideStore
 import io.github.xjogger.fakekomga115.reader.model.TapLayout
 import io.github.xjogger.fakekomga115.reader.model.migrateLegacyDownsampleFilter
 import io.github.xjogger.fakekomga115.reader.model.readEinkOffloadConfigPref
@@ -151,12 +152,15 @@ internal class ReaderSettingsAndFilterController(
             seriesId = host.seriesId,
             einkMode = host.isEinkMode,
             localEinkOffloadFallback = if (host.isEinkMode) readEinkOffloadConfigPref(host.activity) else null,
+            overrideStore = SharedPreferencesSeriesOverrideStore.forContext(host.activity),
         )
         if (rawSettings != null) {
             preferences.loadFrom(rawSettings)
             if (host.isEinkMode) {
                 writeEinkOffloadConfigPref(host.activity, preferences.snapshot(perSeriesView = false).einkOffload)
             }
+        } else {
+            preferences.loadFromLocalFallback()
         }
         settings = preferences
         refreshSettings()

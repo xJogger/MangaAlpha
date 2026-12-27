@@ -60,6 +60,42 @@ internal data class PageCacheKey(
     val offloadKey: String = "",
 )
 
+internal data class PagePinId(
+    val bookId: String,
+    val pageNumber: Int,
+)
+
+internal enum class PageFailureKind {
+    NETWORK,
+    HTTP,
+    DECODE,
+    OTHER,
+}
+
+internal sealed class PageLoadState {
+    data object Idle : PageLoadState()
+    data object Loading : PageLoadState()
+    data object Ready : PageLoadState()
+    data class Failed(
+        val kind: PageFailureKind,
+        val statusCode: Int? = null,
+        val message: String = "",
+        val revision: Int = 0,
+    ) : PageLoadState()
+}
+
+internal data class PrefetchWindowTarget(
+    val page: ReaderPage,
+    val offloadRequests: List<EinkOffloadRequest> = emptyList(),
+)
+
+internal data class PrefetchWindowUpdate(
+    val keptPages: Set<Int>,
+    val startedPages: Set<Int>,
+    val cancelledPages: Set<Int>,
+    val skippedFailedPages: Set<Int>,
+)
+
 /**
  * Page stream paired with authoritative [EinkOffloadResponseMeta] parsed from actual HTTP headers.
  * For uncached fallback deliveries (`X-MA-Offload-Fallback: 1`), closing the stream cleans up the
@@ -103,6 +139,7 @@ internal class ReaderPageStore private constructor(
     private val fetchStatus: suspend (String, Int?) -> BookLoadStatus?,
     private val fetchPage: suspend (PageCacheKey, Boolean, (InputStream, Long) -> Unit) -> Unit,
     private val fetchOffloadPage: (suspend (PageCacheKey, EinkOffloadRequest, Boolean, (InputStream, Long, EinkOffloadResponseMeta) -> Unit) -> Unit)?,
+    private val maxCacheBytes: Long = MAX_CACHE_BYTES,
 ) {
     constructor(
         cacheDir: File,
@@ -110,7 +147,7 @@ internal class ReaderPageStore private constructor(
         retryDelay: suspend (Long) -> Unit = { delay(it) },
         fetchStatus: suspend (String, Int?) -> BookLoadStatus? = { _, _ -> null },
         fetchPage: suspend (PageCacheKey, Boolean, (InputStream, Long) -> Unit) -> Unit,
-    ) : this(cacheDir, sessionCurrent, retryDelay, fetchStatus, fetchPage, null)
+    ) : this(cacheDir, sessionCurrent, retryDelay, fetchStatus, fetchPage, null, MAX_CACHE_BYTES)
 
     constructor(cacheDir: File, api: ReaderApi) : this(
         cacheDir = cacheDir,
@@ -124,6 +161,7 @@ internal class ReaderPageStore private constructor(
         fetchOffloadPage = { key, offloadRequest, background, transfer ->
             api.einkOffloadImage(key.bookId, key.number, background, offloadRequest, transfer)
         },
+        maxCacheBytes = MAX_CACHE_BYTES,
     )
 
     suspend fun loadStatus(book: ReaderBook, page: ReaderPage): BookLoadStatus? = fetchStatus(book.id, page.number)
@@ -167,14 +205,346 @@ internal class ReaderPageStore private constructor(
         val attached: CompletableDeferred<Unit> = CompletableDeferred(),
     )
 
+    private data class WindowPrefetchKey(
+        val bookId: String,
+        val pageNumber: Int,
+        val lowBw: Boolean,
+        val offloadKey: String,
+    )
+
+    private data class WindowPrefetchEntry(
+        val book: ReaderBook,
+        val page: ReaderPage,
+        val offloadRequest: EinkOffloadRequest?,
+    )
+
     private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val files = LinkedHashMap<PageCacheKey, Cached>(16, 0.75f, true)
     private val inFlight = mutableMapOf<PageCacheKey, InFlightDownload>()
+    private val pinnedRefCounts = mutableMapOf<PagePinId, Int>()
+    private val pageStates = mutableMapOf<PagePinId, PageLoadState>()
+    private val windowActiveJobs = linkedMapOf<WindowPrefetchKey, Job>()
+    private val windowQueuedTargets = linkedMapOf<WindowPrefetchKey, WindowPrefetchEntry>()
     private val waiterSignalsForTest = mutableListOf<WaiterSignalForTest>()
     private val visibleFetches = Semaphore(3)
     private val backgroundFetches = Semaphore(1)
     private var bytes = 0L
     private var closed = false
+
+    val hasActivePrefetchWindow: Boolean
+        get() = synchronized(files) {
+            windowQueuedTargets.isNotEmpty() || windowActiveJobs.values.any { it.isActive }
+        }
+
+    fun pinPage(bookId: String, pageNumber: Int) {
+        if (bookId.isEmpty() || pageNumber <= 0) return
+        synchronized(files) {
+            val id = PagePinId(bookId, pageNumber)
+            pinnedRefCounts[id] = (pinnedRefCounts[id] ?: 0) + 1
+        }
+    }
+
+    fun pinPage(book: ReaderBook, pageNumber: Int) = pinPage(book.id, pageNumber)
+
+    fun unpinPage(bookId: String, pageNumber: Int) {
+        if (bookId.isEmpty() || pageNumber <= 0) return
+        synchronized(files) {
+            val id = PagePinId(bookId, pageNumber)
+            val current = pinnedRefCounts[id] ?: return
+            if (current <= 1) {
+                pinnedRefCounts.remove(id)
+                if (!closed && bytes > maxCacheBytes) {
+                    trim(maxCacheBytes)
+                }
+            } else {
+                pinnedRefCounts[id] = current - 1
+            }
+        }
+    }
+
+    fun unpinPage(book: ReaderBook, pageNumber: Int) = unpinPage(book.id, pageNumber)
+
+    fun isPagePinned(bookId: String, pageNumber: Int): Boolean = synchronized(files) {
+        isPagePinnedLocked(bookId, pageNumber)
+    }
+
+    fun pinnedRefCount(bookId: String, pageNumber: Int): Int = synchronized(files) {
+        pinnedRefCounts[PagePinId(bookId, pageNumber)] ?: 0
+    }
+
+    fun hasCached(
+        book: ReaderBook,
+        page: ReaderPage,
+        lowBw: Boolean = lowBandwidth,
+        offloadRequest: EinkOffloadRequest? = null,
+    ): Boolean = synchronized(files) {
+        if (closed || !sessionCurrent()) return@synchronized false
+        val key = PageCacheKey(
+            bookId = book.id,
+            number = page.number,
+            lowBw = offloadRequest == null && lowBw,
+            original = false,
+            offloadKey = offloadRequest?.canonicalKey().orEmpty(),
+        )
+        files.containsKey(key)
+    }
+
+    fun pageState(bookId: String, pageNumber: Int): PageLoadState = synchronized(files) {
+        pageStates[PagePinId(bookId, pageNumber)] ?: PageLoadState.Idle
+    }
+
+    fun markPageFailed(bookId: String, pageNumber: Int, error: Throwable, revision: Int = 0) {
+        if (bookId.isEmpty() || pageNumber <= 0 || error is CancellationException) return
+        synchronized(files) {
+            pageStates[PagePinId(bookId, pageNumber)] = classifyPageFailure(error, revision)
+        }
+    }
+
+    fun clearPageFailure(bookId: String, pageNumber: Int) {
+        if (bookId.isEmpty() || pageNumber <= 0) return
+        synchronized(files) {
+            val id = PagePinId(bookId, pageNumber)
+            if (pageStates[id] is PageLoadState.Failed) {
+                pageStates.remove(id)
+            }
+        }
+    }
+
+    fun clearFailuresOutsideWindow(bookId: String, keepPages: Set<Int>) {
+        if (bookId.isEmpty()) return
+        synchronized(files) {
+            clearFailuresOutsideWindowLocked(bookId, keepPages)
+        }
+    }
+
+    /**
+     * Evicts unpinned cached page files under system memory pressure while strictly sparing
+     * currently visible pages with positive pin refcounts.
+     */
+    fun trimMemory(aggressive: Boolean = false) {
+        synchronized(files) {
+            if (closed) return
+            val target = if (aggressive) 0L else (maxCacheBytes / 4L).coerceAtLeast(0L)
+            trim(target)
+        }
+    }
+
+    /**
+     * Updates the sliding prefetch window atomically:
+     * - Cancels ONLY in-flight prefetch jobs that slid outside the new window.
+     * - Preserves and reuses overlapping in-flight jobs without duplicate HTTP fetches.
+     * - Strictly skips pages in [PageLoadState.Failed] while resident in the current window.
+     */
+    fun updatePrefetchWindow(
+        book: ReaderBook,
+        targets: List<PrefetchWindowTarget>,
+        activeWindowPages: Set<Int>? = null,
+    ): PrefetchWindowUpdate {
+        val keptPages = linkedSetOf<Int>()
+        val startedPages = linkedSetOf<Int>()
+        val cancelledPages = linkedSetOf<Int>()
+        val skippedFailedPages = linkedSetOf<Int>()
+        val jobsToCancel = ArrayList<Job>()
+        val jobsToStart = ArrayList<Job>()
+
+        synchronized(files) {
+            if (closed || !sessionCurrent()) {
+                windowActiveJobs.forEach { (k, job) ->
+                    cancelledPages.add(k.pageNumber)
+                    jobsToCancel.add(job)
+                }
+                windowActiveJobs.clear()
+                windowQueuedTargets.keys.forEach { cancelledPages.add(it.pageNumber) }
+                windowQueuedTargets.clear()
+            } else {
+                val keepFailurePages = linkedSetOf<Int>()
+                if (activeWindowPages != null) {
+                    keepFailurePages.addAll(activeWindowPages)
+                } else {
+                    for (t in targets) keepFailurePages.add(t.page.number)
+                }
+                for ((pinId, count) in pinnedRefCounts) {
+                    if (pinId.bookId == book.id && count > 0) {
+                        keepFailurePages.add(pinId.pageNumber)
+                    }
+                }
+                clearFailuresOutsideWindowLocked(book.id, keepFailurePages)
+
+                val desired = linkedMapOf<WindowPrefetchKey, WindowPrefetchEntry>()
+                val currentLowBw = lowBandwidth
+                for (target in targets) {
+                    val pinId = PagePinId(book.id, target.page.number)
+                    if (pageStates[pinId] is PageLoadState.Failed) {
+                        skippedFailedPages.add(target.page.number)
+                        continue
+                    }
+                    if (target.offloadRequests.isNotEmpty() && fetchOffloadPage != null) {
+                        for (req in target.offloadRequests) {
+                            val wKey = WindowPrefetchKey(
+                                bookId = book.id,
+                                pageNumber = target.page.number,
+                                lowBw = false,
+                                offloadKey = req.canonicalKey(),
+                            )
+                            desired.putIfAbsent(wKey, WindowPrefetchEntry(book, target.page, req))
+                        }
+                    } else {
+                        val wKey = WindowPrefetchKey(
+                            bookId = book.id,
+                            pageNumber = target.page.number,
+                            lowBw = currentLowBw,
+                            offloadKey = "",
+                        )
+                        desired.putIfAbsent(wKey, WindowPrefetchEntry(book, target.page, null))
+                    }
+                }
+
+                // Cancel ONLY in-flight or queued targets that slid outside the new window.
+                val activeIter = windowActiveJobs.entries.iterator()
+                while (activeIter.hasNext()) {
+                    val (wKey, job) = activeIter.next()
+                    if (wKey !in desired) {
+                        jobsToCancel.add(job)
+                        cancelledPages.add(wKey.pageNumber)
+                        activeIter.remove()
+                    }
+                }
+                val previousQueuedKeys = windowQueuedTargets.keys.toSet()
+                for (oldKey in previousQueuedKeys) {
+                    if (oldKey !in desired) {
+                        cancelledPages.add(oldKey.pageNumber)
+                    }
+                }
+                windowQueuedTargets.clear()
+
+                // Preserve active/cached/already-queued overlap pages and enqueue only newly entered targets
+                // in strict priority order.
+                for ((wKey, entry) in desired) {
+                    val activeJob = windowActiveJobs[wKey]
+                    val cacheKey = PageCacheKey(
+                        bookId = wKey.bookId,
+                        number = wKey.pageNumber,
+                        lowBw = wKey.lowBw,
+                        original = false,
+                        offloadKey = wKey.offloadKey,
+                    )
+                    when {
+                        activeJob != null && activeJob.isActive -> {
+                            keptPages.add(wKey.pageNumber)
+                        }
+                        files.containsKey(cacheKey) -> {
+                            keptPages.add(wKey.pageNumber)
+                        }
+                        wKey in previousQueuedKeys -> {
+                            keptPages.add(wKey.pageNumber)
+                            windowQueuedTargets[wKey] = entry
+                        }
+                        else -> {
+                            startedPages.add(wKey.pageNumber)
+                            windowQueuedTargets[wKey] = entry
+                        }
+                    }
+                }
+
+                pumpPrefetchWindowLocked(jobsToStart)
+            }
+        }
+
+        for (job in jobsToCancel) {
+            job.cancel()
+        }
+        for (job in jobsToStart) {
+            job.start()
+        }
+        return PrefetchWindowUpdate(
+            keptPages = keptPages,
+            startedPages = startedPages,
+            cancelledPages = cancelledPages,
+            skippedFailedPages = skippedFailedPages,
+        )
+    }
+
+    private fun pumpPrefetchWindowLocked(jobsToStart: MutableList<Job>) {
+        if (closed || !sessionCurrent() || windowActiveJobs.isNotEmpty()) return
+        val iter = windowQueuedTargets.entries.iterator()
+        while (iter.hasNext()) {
+            val (wKey, entry) = iter.next()
+            iter.remove()
+            if (pageStates[PagePinId(wKey.bookId, wKey.pageNumber)] is PageLoadState.Failed) continue
+            val cacheKey = PageCacheKey(
+                bookId = wKey.bookId,
+                number = wKey.pageNumber,
+                lowBw = wKey.lowBw,
+                original = false,
+                offloadKey = wKey.offloadKey,
+            )
+            if (files.containsKey(cacheKey)) continue
+            lateinit var job: Job
+            job = storeScope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    if (entry.offloadRequest != null) {
+                        prefetchWithOffload(entry.book, entry.page, entry.offloadRequest)
+                    } else {
+                        prefetch(entry.book, entry.page)
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Throwable) {
+                    // Failure state already recorded; never retry implicitly while resident in window.
+                } finally {
+                    val nextJobs = ArrayList<Job>(1)
+                    synchronized(files) {
+                        if (windowActiveJobs[wKey] === job) {
+                            windowActiveJobs.remove(wKey)
+                        }
+                        pumpPrefetchWindowLocked(nextJobs)
+                    }
+                    for (next in nextJobs) next.start()
+                }
+            }
+            windowActiveJobs[wKey] = job
+            jobsToStart.add(job)
+            return
+        }
+    }
+
+    fun cancelPrefetchWindow(bookId: String? = null) {
+        val jobsToCancel = synchronized(files) {
+            val cancelled = ArrayList<Job>()
+            val activeIter = windowActiveJobs.entries.iterator()
+            while (activeIter.hasNext()) {
+                val (key, job) = activeIter.next()
+                if (bookId == null || key.bookId == bookId) {
+                    cancelled.add(job)
+                    activeIter.remove()
+                }
+            }
+            val queueIter = windowQueuedTargets.entries.iterator()
+            while (queueIter.hasNext()) {
+                val (key, _) = queueIter.next()
+                if (bookId == null || key.bookId == bookId) {
+                    queueIter.remove()
+                }
+            }
+            cancelled
+        }
+        for (job in jobsToCancel) {
+            job.cancel()
+        }
+    }
+
+    private fun isPagePinnedLocked(bookId: String, pageNumber: Int): Boolean =
+        (pinnedRefCounts[PagePinId(bookId, pageNumber)] ?: 0) > 0
+
+    private fun clearFailuresOutsideWindowLocked(bookId: String, keepPages: Set<Int>) {
+        val iter = pageStates.entries.iterator()
+        while (iter.hasNext()) {
+            val (pinId, state) = iter.next()
+            if (pinId.bookId == bookId && state is PageLoadState.Failed && pinId.pageNumber !in keepPages) {
+                iter.remove()
+            }
+        }
+    }
 
     init {
         PageActionsHelper.pruneSharedPages(cacheDir)
@@ -279,6 +649,21 @@ internal class ReaderPageStore private constructor(
                     flightIter.remove()
                 }
             }
+            val activeIter = windowActiveJobs.entries.iterator()
+            while (activeIter.hasNext()) {
+                val (key, job) = activeIter.next()
+                if (key.offloadKey.isNotEmpty()) {
+                    cancelled.add(job)
+                    activeIter.remove()
+                }
+            }
+            val queueIter = windowQueuedTargets.entries.iterator()
+            while (queueIter.hasNext()) {
+                val (key, _) = queueIter.next()
+                if (key.offloadKey.isNotEmpty()) {
+                    queueIter.remove()
+                }
+            }
             cancelled
         }
         for (job in jobsToCancel) {
@@ -381,6 +766,22 @@ internal class ReaderPageStore private constructor(
                             flightIter.remove()
                         }
                     }
+                    val activeIter = windowActiveJobs.entries.iterator()
+                    while (activeIter.hasNext()) {
+                        val (key, job) = activeIter.next()
+                        if (key.bookId == book.id && key.pageNumber == page.number) {
+                            cancelled.add(job)
+                            activeIter.remove()
+                        }
+                    }
+                    val queueIter = windowQueuedTargets.entries.iterator()
+                    while (queueIter.hasNext()) {
+                        val (key, _) = queueIter.next()
+                        if (key.bookId == book.id && key.pageNumber == page.number) {
+                            queueIter.remove()
+                        }
+                    }
+                    pageStates.remove(PagePinId(book.id, page.number))
                     val fileIter = files.entries.iterator()
                     while (fileIter.hasNext()) {
                         val (key, entry) = fileIter.next()
@@ -990,12 +1391,16 @@ internal class ReaderPageStore private constructor(
     private suspend fun runDownload(entry: InFlightDownload) {
         val key = entry.key
         val page = entry.page
+        val pinId = PagePinId(key.bookId, key.number)
         var semaphore: Semaphore? = null
         var temporary: File? = null
         var reportedProgress = false
         var responseOffloadMeta: EinkOffloadResponseMeta? = null
         var uncachedOwned = false
         try {
+            synchronized(files) {
+                pageStates[pinId] = PageLoadState.Loading
+            }
             val (acquired, startedAsBackground) = acquirePermit(entry)
             semaphore = acquired
             val alreadyCached = synchronized(files) {
@@ -1005,6 +1410,7 @@ internal class ReaderPageStore private constructor(
             if (alreadyCached) {
                 synchronized(files) {
                     if (inFlight[key] === entry) inFlight.remove(key)
+                    pageStates[pinId] = PageLoadState.Ready
                 }
                 entry.result.complete(Unit)
                 return
@@ -1077,7 +1483,7 @@ internal class ReaderPageStore private constructor(
                         val cached = Cached(written, written.length(), meta)
                         files[key] = cached
                         bytes += cached.bytes
-                        trim()
+                        trim(protectKey = key)
                     }
                 } else {
                     val waiters = entry.foregroundWaiters + entry.backgroundWaiters
@@ -1091,11 +1497,19 @@ internal class ReaderPageStore private constructor(
                     }
                 }
                 if (inFlight[key] === entry) inFlight.remove(key)
+                pageStates[pinId] = PageLoadState.Ready
             }
             entry.result.complete(Unit)
         } catch (error: Throwable) {
             synchronized(files) {
                 if (inFlight[key] === entry) inFlight.remove(key)
+                if (error is CancellationException) {
+                    if (pageStates[pinId] is PageLoadState.Loading) {
+                        pageStates.remove(pinId)
+                    }
+                } else {
+                    pageStates[pinId] = classifyPageFailure(error, entry.revision)
+                }
             }
             entry.result.completeExceptionally(error)
             if (error is CancellationException) throw error
@@ -1114,10 +1528,11 @@ internal class ReaderPageStore private constructor(
         if (!sessionCurrent()) throw ReaderHttpError(409, "USER_CONTEXT_MISMATCH")
     }
 
-    private fun trim() {
-        val iterator = files.values.iterator()
-        while (bytes > MAX_CACHE_BYTES && iterator.hasNext()) {
-            val entry = iterator.next()
+    private fun trim(targetMaxBytes: Long = maxCacheBytes, protectKey: PageCacheKey? = null) {
+        val iterator = files.entries.iterator()
+        while (bytes > targetMaxBytes && iterator.hasNext()) {
+            val (key, entry) = iterator.next()
+            if (key == protectKey || isPagePinnedLocked(key.bookId, key.number)) continue
             bytes -= entry.bytes
             entry.file.delete()
             iterator.remove()
@@ -1127,11 +1542,17 @@ internal class ReaderPageStore private constructor(
     fun close() {
         synchronized(files) {
             closed = true
+            windowActiveJobs.values.forEach { it.cancel() }
+            windowActiveJobs.clear()
+            windowQueuedTargets.clear()
             inFlight.values.forEach { it.job.cancel() }
             inFlight.clear()
+            pinnedRefCounts.clear()
+            pageStates.clear()
             waiterSignalsForTest.forEach { it.attached.cancel(CancellationException("Reader closed")) }
             waiterSignalsForTest.clear()
             files.clear()
+            bytes = 0L
             directory.deleteRecursively()
         }
         storeScope.cancel()
@@ -1150,6 +1571,22 @@ internal class ReaderPageStore private constructor(
         private val PNG_HEADER = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
         private val pruneOldDirectories = java.util.concurrent.atomic.AtomicBoolean()
 
+        internal fun forCacheLimitTest(
+            cacheDir: File,
+            maxCacheBytes: Long,
+            sessionCurrent: () -> Boolean = { true },
+            retryDelay: suspend (Long) -> Unit = { delay(it) },
+            fetchPage: suspend (PageCacheKey, Boolean, (InputStream, Long) -> Unit) -> Unit,
+        ): ReaderPageStore = ReaderPageStore(
+            cacheDir = cacheDir,
+            sessionCurrent = sessionCurrent,
+            retryDelay = retryDelay,
+            fetchStatus = { _, _ -> null },
+            fetchPage = fetchPage,
+            fetchOffloadPage = null,
+            maxCacheBytes = maxCacheBytes,
+        )
+
         internal fun forOffloadTest(
             cacheDir: File,
             sessionCurrent: () -> Boolean = { true },
@@ -1164,7 +1601,38 @@ internal class ReaderPageStore private constructor(
             fetchStatus = { _, _ -> null },
             fetchPage = fetchPage,
             fetchOffloadPage = fetchOffloadPage,
+            maxCacheBytes = MAX_CACHE_BYTES,
         )
+
+        private fun classifyPageFailure(error: Throwable, revision: Int): PageLoadState.Failed = when (error) {
+            is ReaderHttpError -> PageLoadState.Failed(
+                kind = PageFailureKind.HTTP,
+                statusCode = error.status,
+                message = error.message.orEmpty(),
+                revision = revision,
+            )
+            is OutOfMemoryError, is LinkageError -> PageLoadState.Failed(
+                kind = PageFailureKind.DECODE,
+                message = error.message.orEmpty(),
+                revision = revision,
+            )
+            is IOException -> {
+                val msg = error.message.orEmpty()
+                val isDecode = msg.contains("Unsupported image", ignoreCase = true) ||
+                    msg.contains("Invalid image", ignoreCase = true) ||
+                    msg.contains("Unable to decode", ignoreCase = true)
+                PageLoadState.Failed(
+                    kind = if (isDecode) PageFailureKind.DECODE else PageFailureKind.NETWORK,
+                    message = msg,
+                    revision = revision,
+                )
+            }
+            else -> PageLoadState.Failed(
+                kind = PageFailureKind.OTHER,
+                message = error.message.orEmpty(),
+                revision = revision,
+            )
+        }
 
         private fun createTempPageDir(parent: File): File {
             if (!parent.isDirectory && !parent.mkdirs()) {
@@ -1177,4 +1645,36 @@ internal class ReaderPageStore private constructor(
             throw IOException("Unable to create temporary page directory")
         }
     }
+}
+
+internal fun selectSlidingPrefetchPages(
+    pages: List<ReaderPage>,
+    currentPage: Int,
+    skipPages: Set<Int>,
+    backwardCount: Int = 1,
+    forwardCount: Int = 4,
+): List<ReaderPage> {
+    if (pages.isEmpty()) return emptyList()
+    val forward = if (forwardCount > 0) {
+        pages.asSequence()
+            .drop(currentPage.coerceIn(0, pages.size))
+            .filter { it.number !in skipPages }
+            .take(forwardCount)
+            .toList()
+    } else {
+        emptyList()
+    }
+    if (backwardCount <= 0 || currentPage <= 1) return forward
+    val selected = forward.mapTo(linkedSetOf()) { it.number }
+    val backward = buildList {
+        var idx = (currentPage - 2).coerceAtMost(pages.lastIndex)
+        while (idx >= 0 && size < backwardCount) {
+            val candidate = pages[idx]
+            if (candidate.number !in skipPages && candidate.number !in selected) {
+                add(candidate)
+            }
+            idx--
+        }
+    }
+    return forward + backward
 }

@@ -39,10 +39,16 @@ import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupState
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleSessionController
 import io.github.xjogger.fakekomga115.reader.controller.ReaderMagnifierHost
 import io.github.xjogger.fakekomga115.reader.controller.ReaderMagnifierSessionController
+import io.github.xjogger.fakekomga115.reader.controller.ReaderProgressConflictController
+import io.github.xjogger.fakekomga115.reader.data.LocalProgressSnapshot
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.PageSize
+import io.github.xjogger.fakekomga115.reader.data.ProgressInstant
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
+import io.github.xjogger.fakekomga115.reader.data.RemoteProgressConflictState
+import io.github.xjogger.fakekomga115.reader.data.SharedPreferencesProgressQueueStore
+import io.github.xjogger.fakekomga115.reader.data.progressOriginKey
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
 import io.github.xjogger.fakekomga115.reader.model.ReaderBubbleConfig
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
@@ -99,6 +105,9 @@ class NativeReaderLifecycleTest {
     private lateinit var server: LocalTestHttpServer
     private lateinit var origin: ServerOrigin
     private val usersMeCalls = AtomicInteger(0)
+    private val readProgressProbeCalls = AtomicInteger(0)
+    private var readProgressProbeGate: CountDownLatch? = null
+    private var readProgressProbeResponse: LocalTestHttpServer.Response? = null
     private val parallelOpenLatch = CountDownLatch(4)
     private var enforceParallelOpen = false
     private var seriesReadingDirection: String? = "LEFT_TO_RIGHT"
@@ -113,6 +122,9 @@ class NativeReaderLifecycleTest {
             .getSharedPreferences("reader_progress_queue", Context.MODE_PRIVATE)
             .edit().clear().commit()
         usersMeCalls.set(0)
+        readProgressProbeCalls.set(0)
+        readProgressProbeGate = null
+        readProgressProbeResponse = null
         enforceParallelOpen = false
         seriesReadingDirection = "LEFT_TO_RIGHT"
         hasAdjacentVolumes = true
@@ -173,6 +185,11 @@ class NativeReaderLifecycleTest {
                     LocalTestHttpServer.Response(200, "OK")
                         .setHeader("Content-Type", "image/png")
                         .body(samplePng)
+                req.path.endsWith("/read-progress") && req.method == "GET" -> {
+                    readProgressProbeCalls.incrementAndGet()
+                    readProgressProbeGate?.await(5, TimeUnit.SECONDS)
+                    readProgressProbeResponse ?: json(404, """{"error":"NOT_FOUND"}""")
+                }
                 req.path.endsWith("/read-progress") && req.method == "PATCH" ->
                     LocalTestHttpServer.Response(204, "No Content")
                 else -> json(404, """{"error":"NOT_FOUND"}""")
@@ -856,6 +873,108 @@ class NativeReaderLifecycleTest {
         }
     }
 
+    @Test
+    fun openBookOpensImmediatelyOnLocalProgressWhileSingleRemoteProbeShowsNonBlockingBanner() {
+        val app = RuntimeEnvironment.getApplication()
+        val localStore = SharedPreferencesProgressQueueStore.forContext(app)
+        val localTs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:00:00.100Z"))
+        localStore.saveLocalSnapshot(
+            progressOriginKey(origin, false),
+            "reader-life",
+            LocalProgressSnapshot(
+                bookId = "b1",
+                seriesId = "s1",
+                page = 2,
+                total = 3,
+                completed = false,
+                updatedAt = localTs,
+            ),
+        )
+        val probeGate = CountDownLatch(1)
+        readProgressProbeGate = probeGate
+        readProgressProbeResponse = json(
+            200,
+            """{"page":3,"completed":false,"lastModified":"2026-12-27T08:05:00.250Z"}""",
+        )
+
+        try {
+            val intent = launchIntent("b1").putExtra("page", 0)
+            Robolectric.buildActivity(NativeReaderActivity::class.java, intent).use { controller ->
+                val activity = controller.setup().get()
+                // 0-wait local open: viewer renders at local page 2 while remote probe is still blocked!
+                waitUntil { viewerSpecOf(activity) != null }
+                val viewer = checkNotNull(fieldOf<ReaderViewer?>(activity, "viewer"))
+                assertEquals("Must open immediately on local page 2 without waiting for remote probe", 2, viewer.position?.page)
+
+                val conflictController = fieldOf<ReaderProgressConflictController>(activity, "progressConflictController")
+                assertEquals(RemoteProgressConflictState.Idle, conflictController.state)
+
+                // Release single background probe -> conflict banner appears without blocking viewer.
+                probeGate.countDown()
+                waitUntil { conflictController.state is RemoteProgressConflictState.ConflictBanner }
+                val banner = conflictController.state as RemoteProgressConflictState.ConflictBanner
+                assertEquals("b1", banner.bookId)
+                assertEquals(3, banner.remotePage)
+                assertEquals("Background probe must fire at most once per book open", 1, readProgressProbeCalls.get())
+
+                // Accepting Jump seeks smoothly to remote page 3 and aligns local clock >= remote timestamp.
+                val currentBook = checkNotNull(currentBookOf(activity))
+                conflictController.acceptConflict(currentBook) { target -> viewer.seek(target) }
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(RemoteProgressConflictState.Resolved, conflictController.state)
+                assertEquals(3, viewer.position?.page)
+                val alignedSnap = checkNotNull(localStore.loadLocalSnapshot(progressOriginKey(origin, false), "reader-life", "b1"))
+                assertEquals(3, alignedSnap.page)
+                assertEquals(ProgressInstant.parseRfc3339("2026-12-27T08:05:00.250Z"), alignedSnap.updatedAt)
+            }
+        } finally {
+            probeGate.countDown()
+        }
+    }
+
+    @Test
+    fun localPageTurnDismissesConflictBannerWithoutBlockingAndFailedProbeFailsSilentlyOnce() {
+        val app = RuntimeEnvironment.getApplication()
+        val localStore = SharedPreferencesProgressQueueStore.forContext(app)
+        val localTs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:00:00.100Z"))
+        localStore.saveLocalSnapshot(
+            progressOriginKey(origin, false),
+            "reader-life",
+            LocalProgressSnapshot("b1", "s1", page = 1, total = 3, completed = false, updatedAt = localTs),
+        )
+        readProgressProbeResponse = json(
+            200,
+            """{"page":3,"completed":false,"lastModified":"2026-12-27T08:05:00.250Z"}""",
+        )
+
+        // Part 1: Banner does not block local page turn, and active local turn auto-dismisses it.
+        Robolectric.buildActivity(NativeReaderActivity::class.java, launchIntent("b1")).use { controller ->
+            val activity = controller.setup().get()
+            waitUntil { viewerSpecOf(activity) != null }
+            val conflictController = fieldOf<ReaderProgressConflictController>(activity, "progressConflictController")
+            waitUntil { conflictController.state is RemoteProgressConflictState.ConflictBanner }
+
+            // Local active turn via PAGE_DOWN proceeds unobstructed and resolves banner.
+            activity.viewed(page = 1, pageFinished = true, half = PageHalf.FULL)
+            activity.viewed(page = 2, pageFinished = true, half = PageHalf.FULL)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(RemoteProgressConflictState.Resolved, conflictController.state)
+            assertEquals(1, readProgressProbeCalls.get())
+        }
+
+        // Part 2: Probe HTTP 500 fails silently with zero retry loop.
+        readProgressProbeCalls.set(0)
+        readProgressProbeResponse = json(500, """{"error":"INTERNAL_ERROR"}""")
+        Robolectric.buildActivity(NativeReaderActivity::class.java, launchIntent("b1")).use { controller ->
+            val activity = controller.setup().get()
+            waitUntil { viewerSpecOf(activity) != null && readProgressProbeCalls.get() == 1 }
+            shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+            val conflictController = fieldOf<ReaderProgressConflictController>(activity, "progressConflictController")
+            assertEquals(RemoteProgressConflictState.Idle, conflictController.state)
+            assertEquals("Failed remote probe must never retry in a loop", 1, readProgressProbeCalls.get())
+        }
+    }
+
     private fun launchIntent(bookId: String): Intent {
         val session = ReaderPreferences.Session(origin, false)
         return Intent(RuntimeEnvironment.getApplication(), NativeReaderActivity::class.java)
@@ -875,11 +994,14 @@ class NativeReaderLifecycleTest {
         return method.invoke(activity) as? ViewerSpec
     }
 
-    private fun currentBookIdOf(activity: NativeReaderActivity): String? {
+    private fun currentBookOf(activity: NativeReaderActivity): ReaderBook? {
         val method = NativeReaderActivity::class.java.getDeclaredMethod("getBook")
         method.isAccessible = true
-        return (method.invoke(activity) as? ReaderBook)?.id
+        return method.invoke(activity) as? ReaderBook
     }
+
+    private fun currentBookIdOf(activity: NativeReaderActivity): String? =
+        currentBookOf(activity)?.id
 
     @Suppress("UNCHECKED_CAST")
     private fun <T> fieldOf(target: Any, name: String): T {
