@@ -16,6 +16,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -32,6 +33,7 @@ from typing import Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MUTANT_TIMEOUT_SECONDS = 15.0
+DEFAULT_DIFF_MUTANT_TIMEOUT_SECONDS = 60.0
 DEFAULT_MAX_WORKERS = 4
 DEFAULT_MAX_DIFF_MUTANTS = 35
 CH12_SCHEMA_VERSION = 1
@@ -559,6 +561,8 @@ def classify_go_test_outcome(returncode: int, stdout: str, stderr: str, timed_ou
     if timed_out:
         return "TIMEOUT", "go test exceeded per-mutant timeout"
     combined = f"{stdout}\n{stderr}"
+    if "panic: test timed out after" in combined:
+        return "TIMEOUT", "go test exceeded per-mutant timeout"
     if "[build failed]" in combined or "[setup failed]" in combined:
         lines = [line.strip() for line in combined.splitlines() if line.strip()]
         snippet = " | ".join(lines[:6])
@@ -714,6 +718,71 @@ class TempWorktreePool:
         self.cleanup()
 
 
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate the entire process group created via `start_new_session=True`."""
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _reap_killed_process(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    """Reap a SIGKILLed process group leader and drain pipes without hanging."""
+    try:
+        stdout, stderr = proc.communicate(timeout=5.0)
+        return stdout, stderr
+    except BaseException:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=5.0)
+        except BaseException:
+            pass
+        return "", ""
+
+
+def _run_process_group_command(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    timeout_seconds: float,
+) -> tuple[int, str, str, bool]:
+    """Run a command inside its own process group and SIGKILL the entire group on timeout or abort."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        return proc.returncode, stdout, stderr, False
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        stdout, stderr = _reap_killed_process(proc)
+        return -1, stdout, stderr, True
+    except BaseException:
+        _kill_process_group(proc)
+        _reap_killed_process(proc)
+        raise
+
+
 def _execute_mutant_in_worktree(
     wt_dir: Path,
     mutant: MutantSpec,
@@ -756,6 +825,7 @@ def _execute_mutant_in_worktree(
 
     try:
         target_path.write_text(mutated_text, encoding="utf-8")
+        go_timeout_secs = max(1, math.ceil(timeout_seconds))
         cmd = [
             "go",
             "test",
@@ -763,24 +833,18 @@ def _execute_mutant_in_worktree(
             "-ldflags=-s -w",
             f"-p={max(1, build_parallelism)}",
             "-count=1",
+            f"-timeout={go_timeout_secs}s",
             mutant.package,
             "-run",
             mutant.test_regex,
         ]
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(wt_dir),
-                env=go_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
-            )
-            status, detail = classify_go_test_outcome(proc.returncode, proc.stdout, proc.stderr, timed_out=False)
-        except subprocess.TimeoutExpired:
-            status, detail = classify_go_test_outcome(-1, "", "", timed_out=True)
+        returncode, stdout, stderr, timed_out = _run_process_group_command(
+            cmd,
+            cwd=wt_dir,
+            env=go_env,
+            timeout_seconds=timeout_seconds,
+        )
+        status, detail = classify_go_test_outcome(returncode, stdout, stderr, timed_out=timed_out)
         return MutantResult(
             id=mutant.id,
             category=mutant.category,
@@ -802,15 +866,11 @@ def _prewarm_go_build_cache(wt_dir: Path, packages: Sequence[str], go_env: dict[
         return 0.0
     started = time.monotonic()
     cmd = ["go", "test", "-trimpath", "-ldflags=-s -w", "-run", "^$", *unique_pkgs]
-    subprocess.run(
+    _run_process_group_command(
         cmd,
-        cwd=str(wt_dir),
+        cwd=wt_dir,
         env=go_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=timeout_seconds,
-        check=False,
+        timeout_seconds=timeout_seconds,
     )
     return round(time.monotonic() - started, 3)
 
@@ -989,14 +1049,37 @@ def _install_signal_handlers() -> None:
             pass
 
 
+class _MutationAuditArgParser(argparse.ArgumentParser):
+    """Resolves mode-specific --timeout default when the user omits --timeout."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        ns, extras = super().parse_known_args(args=args, namespace=namespace)
+        if getattr(ns, "timeout", None) is None:
+            ns.timeout = (
+                DEFAULT_DIFF_MUTANT_TIMEOUT_SECONDS
+                if getattr(ns, "diff_range", "")
+                else DEFAULT_MUTANT_TIMEOUT_SECONDS
+            )
+        return ns, extras
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = _MutationAuditArgParser(
         description="Run targeted boundary mutation audit inside isolated /tmp git worktrees.",
     )
     p.add_argument("--repo", type=Path, default=REPO_ROOT, help="Path to git repository root")
     p.add_argument("--ref", default="HEAD", help="Git ref to checkout in temporary worktrees (default: HEAD)")
     p.add_argument("--workers", type=int, default=DEFAULT_MAX_WORKERS, help=f"Parallel worktree workers (default: {DEFAULT_MAX_WORKERS})")
-    p.add_argument("--timeout", type=float, default=DEFAULT_MUTANT_TIMEOUT_SECONDS, help=f"Per-mutant timeout in seconds (default: {DEFAULT_MUTANT_TIMEOUT_SECONDS})")
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help=(
+            "Per-mutant timeout in seconds "
+            f"(default: {DEFAULT_MUTANT_TIMEOUT_SECONDS} for anchor mode, "
+            f"{DEFAULT_DIFF_MUTANT_TIMEOUT_SECONDS} for --diff mode)"
+        ),
+    )
     p.add_argument("--only", default="", help="Comma-separated subset of mutant IDs to run")
     p.add_argument("--head-only", action="store_true", help="Do not overlay uncommitted working-tree diffs onto temporary worktrees")
     p.add_argument("--diff", default="", dest="diff_range", help="Incremental boundary mutation mode over git diff range (e.g. HEAD~1..HEAD or <base>)")
@@ -1127,12 +1210,10 @@ _JS_NON_VALUE_LEFT_KEYWORDS = frozenset({
     "new", "typeof", "void", "delete", "await", "yield", "const", "let", "var",
     "function", "class", "export", "default", "type", "interface", "throw",
 })
-_JS_REGEX_PREFIX_VALUES = frozenset({
-    "(", "[", "{", ",", ";", ":", "?", "!", "~", "=", "<", ">", "<=", ">=",
-    "==", "!=", "===", "!==", "&&", "||", "??", "=>", "+", "-", "*", "/", "%",
-    "&", "|", "^", "+=", "-=", "*=", "/=", "%=", "**", "<<", ">>", ">>>",
+_JS_CONTROL_COND_KEYWORDS = frozenset({"if", "while", "for", "with"})
+_JS_REGEX_PREFIX_KEYWORDS = frozenset({
     "return", "case", "throw", "in", "of", "typeof", "void", "delete", "new",
-    "yield", "await", "else", "do",
+    "yield", "await", "else", "do", "instanceof",
 })
 
 _KNOWN_UI_JS_TEST_MAP: dict[str, tuple[str, ...]] = {
@@ -1337,7 +1418,7 @@ def _try_consume_js_regex(text: str, start: int) -> int | None:
     n = len(text)
     if start >= n or text[start] != "/":
         return None
-    if start + 1 < n and text[start + 1] in ("/", "*", "="):
+    if start + 1 < n and text[start + 1] in ("/", "*"):
         return None
     i = start + 1
     in_class = False
@@ -1376,13 +1457,68 @@ def _tokenize_source_by_line(file_text: str, language: str) -> dict[int, list[So
     col = 1
     multi_ops = _GO_MULTI_OPS if language == "go" else _JS_MULTI_OPS
     by_line: dict[int, list[SourceToken]] = {}
-    prev_token: SourceToken | None = None
+    regex_allowed = True
+    prev_was_dot = False
+    pending_control_paren = False
+    pending_for_keyword = False
+    paren_stack: list[bool] = []
 
     def emit(kind: str, value: str, tok_line: int, tok_col: int, tok_end_col: int) -> None:
-        nonlocal prev_token
+        nonlocal regex_allowed, prev_was_dot, pending_control_paren, pending_for_keyword
         tok = SourceToken(kind=kind, value=value, line=tok_line, col=tok_col, end_col=tok_end_col)
         by_line.setdefault(tok_line, []).append(tok)
-        prev_token = tok
+        if language == "go":
+            return
+        if kind in ("STRING", "REGEX", "NUMBER"):
+            regex_allowed = False
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
+        elif kind == "IDENT":
+            if not prev_was_dot and value in _JS_CONTROL_COND_KEYWORDS:
+                pending_control_paren = True
+                pending_for_keyword = value == "for"
+                regex_allowed = False
+            elif not prev_was_dot and pending_for_keyword and value == "await":
+                pending_control_paren = True
+                pending_for_keyword = False
+                regex_allowed = False
+            else:
+                pending_control_paren = False
+                pending_for_keyword = False
+                regex_allowed = (not prev_was_dot) and (value in _JS_REGEX_PREFIX_KEYWORDS)
+            prev_was_dot = False
+        elif kind == "PUNCT":
+            if value == "(":
+                paren_stack.append(pending_control_paren)
+                regex_allowed = True
+                prev_was_dot = False
+            elif value == ")":
+                regex_allowed = paren_stack.pop() if paren_stack else False
+                prev_was_dot = False
+            elif value == "]":
+                regex_allowed = False
+                prev_was_dot = False
+            elif value == ".":
+                regex_allowed = False
+                prev_was_dot = True
+            else:
+                regex_allowed = True
+                prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
+        elif kind == "OP":
+            if value == "?.":
+                regex_allowed = False
+                prev_was_dot = True
+            elif value in ("++", "--"):
+                regex_allowed = False
+                prev_was_dot = False
+            else:
+                regex_allowed = True
+                prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
 
     while i < n:
         ch = text[i]
@@ -1467,17 +1603,15 @@ def _tokenize_source_by_line(file_text: str, language: str) -> dict[int, list[So
             continue
 
         # JS/TS regex literal /.../flags
-        if language != "go" and ch == "/":
-            regex_allowed = prev_token is None or prev_token.value in _JS_REGEX_PREFIX_VALUES
-            if regex_allowed:
-                regex_end = _try_consume_js_regex(text, i)
-                if regex_end is not None:
-                    start_col = col
-                    length = regex_end - i
-                    i = regex_end
-                    col += length
-                    emit("REGEX", "/.../", line, start_col, col)
-                    continue
+        if language != "go" and ch == "/" and regex_allowed:
+            regex_end = _try_consume_js_regex(text, i)
+            if regex_end is not None:
+                start_col = col
+                length = regex_end - i
+                i = regex_end
+                col += length
+                emit("REGEX", "/.../", line, start_col, col)
+                continue
 
         # Identifiers / keywords
         if ch.isalpha() or ch == "_" or (language != "go" and ch == "$"):
@@ -2037,6 +2171,68 @@ def _assign_diff_mutant_ids(mutants: Sequence[DiffMutantSpec]) -> list[DiffMutan
     return assigned
 
 
+def _diff_mutant_bucket(m: DiffMutantSpec) -> str:
+    if m.language == "go":
+        return m.package
+    parent = Path(m.file).parent.as_posix()
+    return parent if parent not in ("", ".") else "."
+
+
+def _sample_diff_mutants_fair(
+    candidates: Sequence[DiffMutantSpec],
+    max_mutants: int,
+) -> list[DiffMutantSpec]:
+    """Deterministically sample up to max_mutants via per-priority Round-Robin over (package_or_dir, file)."""
+    if len(candidates) <= max_mutants:
+        return list(candidates)
+
+    by_priority: dict[int, list[DiffMutantSpec]] = {}
+    for m in candidates:
+        by_priority.setdefault(m.priority, []).append(m)
+
+    selected: list[DiffMutantSpec] = []
+    for prio in sorted(by_priority.keys()):
+        if len(selected) >= max_mutants:
+            break
+        pkg_files: dict[str, dict[str, list[DiffMutantSpec]]] = {}
+        for m in by_priority[prio]:
+            pkg_key = _diff_mutant_bucket(m)
+            pkg_files.setdefault(pkg_key, {}).setdefault(m.file, []).append(m)
+
+        pkg_queues: list[list[DiffMutantSpec]] = []
+        for pkg_key in sorted(pkg_files.keys()):
+            file_map = pkg_files[pkg_key]
+            file_queues = [
+                sorted(file_map[f], key=lambda item: (item.line_no, item.col, item.original_operator))
+                for f in sorted(file_map.keys())
+            ]
+            pkg_ring: list[DiffMutantSpec] = []
+            file_offsets = [0] * len(file_queues)
+            remaining_in_pkg = sum(len(q) for q in file_queues)
+            while remaining_in_pkg > 0:
+                for idx, q in enumerate(file_queues):
+                    pos = file_offsets[idx]
+                    if pos < len(q):
+                        pkg_ring.append(q[pos])
+                        file_offsets[idx] = pos + 1
+                        remaining_in_pkg -= 1
+            pkg_queues.append(pkg_ring)
+
+        pkg_offsets = [0] * len(pkg_queues)
+        remaining_in_prio = sum(len(q) for q in pkg_queues)
+        while len(selected) < max_mutants and remaining_in_prio > 0:
+            for idx, q in enumerate(pkg_queues):
+                if len(selected) >= max_mutants:
+                    break
+                pos = pkg_offsets[idx]
+                if pos < len(q):
+                    selected.append(q[pos])
+                    pkg_offsets[idx] = pos + 1
+                    remaining_in_prio -= 1
+
+    return selected
+
+
 def discover_diff_mutants(
     repo_root: Path,
     diff_range: str,
@@ -2083,11 +2279,7 @@ def discover_diff_mutants(
         })
         selected: list[DiffMutantSpec] = []
     else:
-        prioritized = sorted(
-            all_candidates,
-            key=lambda m: (m.priority, m.file, m.line_no, m.col, m.original_operator),
-        )
-        capped = prioritized[:max_mutants]
+        capped = _sample_diff_mutants_fair(all_candidates, max_mutants)
         if total_candidates > max_mutants:
             notes.append({
                 "code": "DIFF_MUTANTS_CAPPED",
@@ -2278,6 +2470,7 @@ def _execute_diff_mutant_in_worktree(
     try:
         target_path.write_text(mutated_text, encoding="utf-8")
         if mutant.language == "go":
+            go_timeout_secs = max(1, math.ceil(timeout_seconds))
             cmd = [
                 "go",
                 "test",
@@ -2286,40 +2479,28 @@ def _execute_diff_mutant_in_worktree(
                 f"-p={max(1, build_parallelism)}",
                 "-failfast",
                 "-count=1",
+                f"-timeout={go_timeout_secs}s",
                 mutant.package,
             ]
             targets_used = [mutant.package]
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(wt_dir),
-                    env=go_env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=timeout_seconds,
-                    check=False,
-                )
-                status, detail = classify_go_test_outcome(proc.returncode, proc.stdout, proc.stderr, timed_out=False)
-            except subprocess.TimeoutExpired:
-                status, detail = classify_go_test_outcome(-1, "", "", timed_out=True)
+            returncode, stdout, stderr, timed_out = _run_process_group_command(
+                cmd,
+                cwd=wt_dir,
+                env=go_env,
+                timeout_seconds=timeout_seconds,
+            )
+            status, detail = classify_go_test_outcome(returncode, stdout, stderr, timed_out=timed_out)
         else:
             js_tests = resolved_js_tests.get(mutant.file, ())
             targets_used = list(js_tests)
             cmd = ["node", "--test", *js_tests]
             try:
-                proc = subprocess.run(
+                returncode, stdout, stderr, timed_out = _run_process_group_command(
                     cmd,
-                    cwd=str(wt_dir),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=timeout_seconds,
-                    check=False,
+                    cwd=wt_dir,
+                    timeout_seconds=timeout_seconds,
                 )
-                status, detail = classify_node_test_outcome(proc.returncode, proc.stdout, proc.stderr, timed_out=False)
-            except subprocess.TimeoutExpired:
-                status, detail = classify_node_test_outcome(-1, "", "", timed_out=True)
+                status, detail = classify_node_test_outcome(returncode, stdout, stderr, timed_out=timed_out)
             except FileNotFoundError:
                 status, detail = "ERROR", "node executable not found on PATH"
 
@@ -2462,7 +2643,7 @@ def run_diff_mutation_audit(
     *,
     max_mutants: int = DEFAULT_MAX_DIFF_MUTANTS,
     workers: int = DEFAULT_MAX_WORKERS,
-    timeout_seconds: float = DEFAULT_MUTANT_TIMEOUT_SECONDS,
+    timeout_seconds: float = DEFAULT_DIFF_MUTANT_TIMEOUT_SECONDS,
     head_only: bool = False,
     only_csv: str | None = None,
     tmp_root: str | Path = "/tmp",
@@ -2661,7 +2842,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 diff_range=args.diff_range,
                 max_mutants=args.max_mutants,
                 workers=max(1, args.workers),
-                timeout_seconds=max(1.0, args.timeout),
+                timeout_seconds=max(0.1, args.timeout),
                 head_only=args.head_only,
                 only_csv=args.only or None,
             )
@@ -2693,7 +2874,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mutants=selected,
         ref=args.ref,
         workers=max(1, args.workers),
-        timeout_seconds=max(1.0, args.timeout),
+        timeout_seconds=max(0.1, args.timeout),
         sync_working_tree=(not args.head_only) and (args.ref == "HEAD"),
     )
     if args.as_json:

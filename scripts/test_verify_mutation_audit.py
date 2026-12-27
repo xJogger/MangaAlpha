@@ -7,10 +7,12 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -542,6 +544,173 @@ class VerifyMutationAuditDiffTests(unittest.TestCase):
                 rc_bad = mod.main(["--repo", str(repo), "--diff", "nonexistent_ref_xyz..HEAD", "--list"])
             self.assertEqual(rc_bad, 2)
             self.assertIn("[ERROR]", err_buf.getvalue())
+
+    def test_diff_round_robin_sampling_prevents_alphabetical_package_starvation(self) -> None:
+        mod = _load_auditor_module()
+        with tempfile.TemporaryDirectory(prefix="ma-diff-rr-") as td:
+            repo = Path(td) / "repo"
+            _init_git_repo(repo)
+            (repo / "go.mod").write_text("module example.invalid/diffrr\n\ngo 1.22\n", encoding="utf-8")
+            for pkg in ("alpha", "beta", "gamma"):
+                (repo / pkg).mkdir(parents=True, exist_ok=True)
+                (repo / pkg / f"{pkg[0]}.go").write_text(f"package {pkg}\n\nfunc Init() {{}}\n", encoding="utf-8")
+            _commit_all(repo, "base packages")
+
+            def _make_boundaries(pkg: str, count: int) -> str:
+                lines = [f"package {pkg}", "", "func Init() {}", "", "func Check(n int) int {", "\thits := 0"]
+                for idx in range(count):
+                    lines.append(f"\tif n > {idx} {{")
+                    lines.append("\t\thits++")
+                    lines.append("\t}")
+                lines.append("\treturn hits")
+                lines.append("}")
+                return "\n".join(lines) + "\n"
+
+            (repo / "alpha" / "a.go").write_text(_make_boundaries("alpha", 40), encoding="utf-8")
+            (repo / "beta" / "b.go").write_text(_make_boundaries("beta", 5), encoding="utf-8")
+            (repo / "gamma" / "c.go").write_text(_make_boundaries("gamma", 5), encoding="utf-8")
+            _commit_all(repo, "add multi-package boundaries")
+
+            selected, meta = mod.discover_diff_mutants(repo, "HEAD~1..HEAD", max_mutants=12)
+            self.assertEqual(meta["total_candidates"], 50)
+            self.assertEqual(len(selected), 12)
+            counts: dict[str, int] = {}
+            for m in selected:
+                counts[m.package] = counts.get(m.package, 0) + 1
+            self.assertEqual(counts, {"./alpha": 4, "./beta": 4, "./gamma": 4})
+
+    def test_timeout_defaults_diff_60s_vs_anchor_15s_and_explicit_override(self) -> None:
+        mod = _load_auditor_module()
+        parser = mod.build_arg_parser()
+
+        anchor_args = parser.parse_args([])
+        self.assertEqual(anchor_args.timeout, 15.0)
+        self.assertEqual(anchor_args.timeout, mod.DEFAULT_MUTANT_TIMEOUT_SECONDS)
+
+        diff_args = parser.parse_args(["--diff", "HEAD~1..HEAD"])
+        self.assertEqual(diff_args.timeout, 60.0)
+        self.assertEqual(diff_args.timeout, mod.DEFAULT_DIFF_MUTANT_TIMEOUT_SECONDS)
+
+        override_diff = parser.parse_args(["--diff", "HEAD~1..HEAD", "--timeout", "12.5"])
+        self.assertEqual(override_diff.timeout, 12.5)
+
+        override_anchor = parser.parse_args(["--timeout", "9"])
+        self.assertEqual(override_anchor.timeout, 9.0)
+
+        # Go internal -timeout panic must also classify as TIMEOUT, never KILLED.
+        st, _ = mod.classify_go_test_outcome(
+            2,
+            "panic: test timed out after 15s\nFAIL\tpkg\t15.001s\n",
+            "",
+            False,
+        )
+        self.assertEqual(st, "TIMEOUT")
+
+    def test_process_group_timeout_kills_grandchild_without_orphans(self) -> None:
+        mod = _load_auditor_module()
+        with tempfile.TemporaryDirectory(prefix="ma-diff-pgkill-") as td:
+            root = Path(td)
+            pid_file = root / "grandchild.pid"
+            # Spawn a python parent that launches a long-sleeping grandchild in the same process group.
+            helper_script = (
+                "import pathlib, subprocess, sys, time\n"
+                f"pid_path = pathlib.Path({str(pid_file)!r})\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                "pid_path.write_text(str(child.pid), encoding='utf-8')\n"
+                "time.sleep(120)\n"
+            )
+            started = time.monotonic()
+            rc, _out, _err, timed_out = mod._run_process_group_command(
+                [sys.executable, "-c", helper_script],
+                cwd=root,
+                timeout_seconds=0.8,
+            )
+            elapsed = time.monotonic() - started
+            self.assertTrue(timed_out)
+            self.assertEqual(rc, -1)
+            self.assertLess(elapsed, 6.0)
+            self.assertTrue(pid_file.is_file(), "grandchild pid file should have been written before timeout")
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+            # Poll briefly for kernel teardown, then confirm grandchild PID is dead (no orphan process).
+            dead = False
+            for _ in range(25):
+                try:
+                    os.kill(grandchild_pid, 0)
+                except ProcessLookupError:
+                    dead = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(dead, f"grandchild process {grandchild_pid} survived process-group timeout SIGKILL")
+
+            # End-to-end JS --diff timeout test: spawns a grandchild sleeper and ensures TIMEOUT + zero survivors.
+            repo = root / "repo"
+            tmp_wt = root / "tmp-wt"
+            _init_git_repo(repo)
+            (repo / "web").mkdir(parents=True, exist_ok=True)
+            (repo / "web" / "slow.js").write_text("function base() { return 0; }\nmodule.exports = { base };\n", encoding="utf-8")
+            (repo / "web" / "slow.test.cjs").write_text("const test = require('node:test');\ntest('ok', () => {});\n", encoding="utf-8")
+            _commit_all(repo, "init slow js")
+
+            e2e_pid_file = root / "node_grandchild.pid"
+            (repo / "web" / "slow.js").write_text(
+                "function base() { return 0; }\n"
+                "function check(n) { return n > 0; }\n"
+                "module.exports = { base, check };\n",
+                encoding="utf-8",
+            )
+            (repo / "web" / "slow.test.cjs").write_text(
+                "const test = require('node:test');\n"
+                "const fs = require('node:fs');\n"
+                "const { spawn } = require('node:child_process');\n"
+                "const { check } = require('./slow.js');\n"
+                "test('spawns grandchild and hangs', async () => {\n"
+                "  check(1);\n"
+                f"  const child = spawn(process.execPath, ['-e', 'setInterval(() => {{}}, 1000);']);\n"
+                f"  fs.writeFileSync({str(e2e_pid_file)!r}, String(child.pid));\n"
+                "  await new Promise(() => {});\n"
+                "});\n",
+                encoding="utf-8",
+            )
+            _commit_all(repo, "add hanging node test with grandchild")
+
+            report = mod.run_diff_mutation_audit(
+                repo,
+                "HEAD~1..HEAD",
+                workers=1,
+                timeout_seconds=1.2,
+                tmp_root=tmp_wt,
+            )
+            _assert_ch12_schema(self, report)
+            self.assertEqual(report["results"][0]["status"], "TIMEOUT")
+            self.assertTrue(e2e_pid_file.is_file())
+            node_child_pid = int(e2e_pid_file.read_text(encoding="utf-8").strip())
+            node_dead = False
+            for _ in range(25):
+                try:
+                    os.kill(node_child_pid, 0)
+                except ProcessLookupError:
+                    node_dead = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(node_dead, f"node grandchild {node_child_pid} leaked after TIMEOUT")
+            self.assertEqual(_worktree_count(repo), 1)
+
+    def test_js_regex_after_control_paren_and_block_brace_does_not_swallow_code(self) -> None:
+        mod = _load_auditor_module()
+        with tempfile.TemporaryDirectory(prefix="ma-diff-re-") as td:
+            root = Path(td)
+            src = (
+                "export function check(cond, s, x) {\n"
+                "  if (cond) /`/.test(s);\n"
+                "  { const tmp = 1; }\n"
+                "  /`/.test(s);\n"
+                "  return x > 0;\n"
+                "}\n"
+            )
+            muts = mod.extract_diff_mutants_from_file(root, "web/check.js", src, {1, 2, 3, 4, 5, 6})
+            ops = [(m.line_no, m.original_operator, m.mutated_operator) for m in muts]
+            self.assertEqual(ops, [(5, ">", ">=")])
 
 
 if __name__ == "__main__":

@@ -133,6 +133,101 @@ outer:
         self.assertEqual(fns[0].func_key, "Scan")
         self.assertEqual(fns[0].metrics.score, 4)
 
+    def test_go_control_header_composite_literals_preserve_nesting(self) -> None:
+        src = """package sample
+
+type myStruct struct{ X int }
+type opts struct{ A int }
+
+func BaselineSlice(a, b bool) {
+    items := []string{"a", "b"}
+    for _, s := range items {
+        _ = s
+        if a {
+            if b {}
+        }
+    }
+}
+
+func InlineSlice(a, b bool) {
+    for _, s := range []string{"a", "b"} {
+        _ = s
+        if a {
+            if b {}
+        }
+    }
+}
+
+func InlineMap(a, b bool) {
+    for k := range map[string]int{"a": 1} {
+        _ = k
+        if a {
+            if b {}
+        }
+    }
+}
+
+func InlineAnonStructSlice(a, b bool) {
+    for _, x := range []struct{ A int }{{A: 1}} {
+        _ = x
+        if a {
+            if b {}
+        }
+    }
+}
+
+func InlineStructCmpBaseline(x myStruct, b bool) {
+    want := myStruct{X: 1}
+    if x == want {
+        if b {}
+    }
+}
+
+func InlineStructCmp(x myStruct, b bool) {
+    if x == myStruct{X: 1} {
+        if b {}
+    }
+}
+
+func InlineInitCompositeAndCall(fn func(opts) error, m map[myStruct]bool, a, b bool) {
+    if x := []int{1, 2}; len(x) > 0 {
+        if a {}
+    }
+    if err := fn(opts{A: 1}); err != nil {
+        if b {}
+    }
+    if m[myStruct{X: 1}] {
+        if a {}
+    }
+}
+
+func InlineFuncSliceRange(a, b bool) {
+    for _, fn := range []func(){func() {}} {
+        _ = fn
+        if a {
+            if b {}
+        }
+    }
+}
+
+func OneLinerIfSemicolon(a, b bool, f, g func()) {
+    if a { f() }; if b { g() }
+}
+"""
+        fns = MOD.analyze_go_file("internal/sample/headers.go", src)
+        by_name = {f.func_key: f.metrics.score for f in fns}
+        self.assertEqual(by_name["BaselineSlice"], 6)
+        self.assertEqual(by_name["InlineSlice"], by_name["BaselineSlice"])
+        self.assertEqual(by_name["InlineMap"], by_name["BaselineSlice"])
+        self.assertEqual(by_name["InlineAnonStructSlice"], by_name["BaselineSlice"])
+        self.assertEqual(by_name["InlineFuncSliceRange"], by_name["BaselineSlice"])
+        self.assertEqual(by_name["InlineStructCmpBaseline"], 3)
+        self.assertEqual(by_name["InlineStructCmp"], by_name["InlineStructCmpBaseline"])
+        # Three independent `if { if {} }` blocks: 3 + 3 + 3 = 9
+        self.assertEqual(by_name["InlineInitCompositeAndCall"], 9)
+        # Two sibling one-liner ifs separated by `;`: 1 + 1 = 2
+        self.assertEqual(by_name["OneLinerIfSemicolon"], 2)
+
 
 class JsTsComplexityTests(unittest.TestCase):
     def test_js_strings_comments_regex_and_template_literals(self) -> None:
@@ -207,6 +302,48 @@ export const Handlers = {
         by_name = {f.func_key: f.metrics.score for f in fns}
         self.assertEqual(by_name["Engine.run"], 3)
         self.assertEqual(by_name["Handlers.handle"], 1)
+
+    def test_js_member_access_and_object_keys_do_not_inflate_score(self) -> None:
+        src = """
+export function promiseCatchHelper(x, p, obj) {
+    const a = Promise.resolve(x).catch((e) => e);
+    const hasCatch = typeof p.catch === 'function';
+    const opt = obj?.if;
+    const mapping = { if: 1, else: 2, for: 3, while: 4, do: 5, switch: 6, catch: 7 };
+    return [a, hasCatch, opt, mapping];
+}
+
+export function guardedCatch(p) {
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+}
+"""
+        fns = MOD.analyze_js_file("web/reader/host/promise.ts", src)
+        by_name = {f.func_key: f.metrics.score for f in fns}
+        self.assertEqual(by_name["promiseCatchHelper"], 0)
+        # Only `if` (+1) and `&&` (+1) count; `p.catch` must not count as `catch` or break `&&`.
+        self.assertEqual(by_name["guardedCatch"], 2)
+
+    def test_js_regex_after_control_paren_and_block_brace_does_not_swallow_code(self) -> None:
+        src = """
+export function regexAfterControlAndBlock(cond, s, a, b, obj) {
+    if (cond) /`/.test(s);
+    {
+        const n = obj.if(1) / 2;
+        const m = obj?.if(2) / 2;
+        void (n + m);
+    }
+    /`/.test(s);
+    if (a && b) {
+        return 1;
+    }
+    return 0;
+}
+"""
+        fns = MOD.analyze_js_file("web/reader/host/regex_edge.ts", src)
+        self.assertEqual(len(fns), 1)
+        self.assertEqual(fns[0].func_key, "regexAfterControlAndBlock")
+        # `if (cond)` (+1) + `if (a && b)` (+1 + 1 = +2) -> 3
+        self.assertEqual(fns[0].metrics.score, 3)
 
 
 def _make_complex_go_func(name: str, extra_branches: int) -> str:
@@ -344,6 +481,26 @@ class ComplexityRatchetCLITests(unittest.TestCase):
             self.assertEqual(res_zero.returncode, 0)
             self.assertEqual(json.loads(ratchet.read_text(encoding="utf-8"))["entries"], {})
 
+    def test_mobile_go_root_is_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            mobile_dir = repo / "mobile"
+            mobile_dir.mkdir(parents=True)
+            (mobile_dir / "bridge.go").write_text(
+                "package mobile\n\n" + _make_complex_go_func("MobileBridgeHeavy", 5),
+                encoding="utf-8",
+            )
+            ratchet = repo / "scripts" / "complexity_ratchet.json"
+            ratchet.parent.mkdir(parents=True)
+            ratchet.write_text('{"schema_version": 1, "threshold": 10, "entries": {}}\n', encoding="utf-8")
+
+            res = _run_cli("--repo", str(repo), "--ratchet", str(ratchet), "--json")
+            self.assertEqual(res.returncode, 1)
+            data = json.loads(res.stdout)
+            _assert_ch12_schema(self, data)
+            self.assertEqual(data["findings"][0]["file"], "mobile/bridge.go")
+            self.assertEqual(data["findings"][0]["code"], "COMPLEXITY_EXCEEDED")
+
     def test_real_repository_passes(self) -> None:
         res = _run_cli("--json")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -355,6 +512,9 @@ class ComplexityRatchetCLITests(unittest.TestCase):
         self.assertEqual(data["summary"]["fixable"], 0)
         self.assertGreater(data["metadata"]["scanned_files"], 100)
         self.assertGreater(data["metadata"]["scanned_functions"], 1000)
+        # Ensure mobile/*.go is actively included in production scans
+        files, _ = MOD.discover_source_files(REPO_ROOT)
+        self.assertTrue(any(rel.startswith("mobile/") for rel, _, _ in files))
 
 
 if __name__ == "__main__":

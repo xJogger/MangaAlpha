@@ -127,6 +127,7 @@ def _split_comment_lines(raw_text: str, start_line: int) -> list[CommentLine]:
 
 
 JS_FAMILY_EXTS = {".js", ".cjs", ".mjs", ".ts", ".tsx"}
+JS_CONTROL_COND_KEYWORDS = {"if", "while", "for", "with"}
 JS_REGEX_PREV_KEYWORDS = {
     "return",
     "case",
@@ -143,7 +144,7 @@ JS_REGEX_PREV_KEYWORDS = {
     "do",
     "instanceof",
 }
-JS_REGEX_PREV_CHARS = set("([{,;:?=!+-*%<>&|^~")
+JS_REGEX_PREV_SINGLE_CHARS = set("[,;:?=!+-*/%<>&|^~")
 
 
 def _try_scan_js_regex(src: str, start: int) -> int:
@@ -177,14 +178,6 @@ def _try_scan_js_regex(src: str, start: int) -> int:
     return -1
 
 
-def _can_start_js_regex_from_prev(prev_word: str, prev_non_ws: str) -> bool:
-    if not prev_non_ws:
-        return True
-    if prev_word and prev_word in JS_REGEX_PREV_KEYWORDS:
-        return True
-    return prev_non_ws in JS_REGEX_PREV_CHARS
-
-
 def extract_c_family_comments(src: str, ext: str) -> list[CommentLine]:
     """Extract // and /* ... */ comments while skipping strings, chars, regexes, and raw/template strings."""
     comments: list[CommentLine] = []
@@ -196,8 +189,11 @@ def extract_c_family_comments(src: str, ext: str) -> list[CommentLine]:
     supports_triple_quote = ext in {".kt", ".java"}
     brace_depth = 0
     template_stack: list[int] = []
-    prev_non_ws = ""
-    prev_word = ""
+    regex_allowed = True
+    prev_was_dot = False
+    pending_control_paren = False
+    pending_for_keyword = False
+    paren_stack: list[bool] = []
 
     def scan_js_template(pos: int, cur_line: int) -> tuple[int, int, bool]:
         p = pos
@@ -252,12 +248,14 @@ def extract_c_family_comments(src: str, ext: str) -> list[CommentLine]:
             continue
 
         # JS/TS regex literal /.../flags (prevents /`/ or /['"]/ from desyncing string scanning)
-        if is_js and ch == "/" and _can_start_js_regex_from_prev(prev_word, prev_non_ws):
+        if is_js and ch == "/" and regex_allowed:
             end_re = _try_scan_js_regex(src, i)
             if end_re != -1:
                 i = end_re
-                prev_non_ws = "/"
-                prev_word = ""
+                regex_allowed = False
+                prev_was_dot = False
+                pending_control_paren = False
+                pending_for_keyword = False
                 continue
 
         # Kotlin / Java text block """..."""
@@ -268,8 +266,6 @@ def extract_c_family_comments(src: str, ext: str) -> list[CommentLine]:
                 break
             line += src.count("\n", i + 3, end)
             i = end + 3
-            prev_non_ws = '"'
-            prev_word = ""
             continue
 
         # Go raw string or JS/TS template literal `...`
@@ -279,10 +275,12 @@ def extract_c_family_comments(src: str, ext: str) -> list[CommentLine]:
                 if hit_expr:
                     template_stack.append(brace_depth)
                     brace_depth += 1
-                    prev_non_ws = "{"
+                    regex_allowed = True
                 else:
-                    prev_non_ws = "`"
-                prev_word = ""
+                    regex_allowed = False
+                prev_was_dot = False
+                pending_control_paren = False
+                pending_for_keyword = False
                 continue
             end = src.find("`", i + 1)
             if end == -1:
@@ -290,8 +288,6 @@ def extract_c_family_comments(src: str, ext: str) -> list[CommentLine]:
                 break
             line += src.count("\n", i + 1, end)
             i = end + 1
-            prev_non_ws = "`"
-            prev_word = ""
             continue
 
         # Double or single quoted string/char literal
@@ -312,14 +308,19 @@ def extract_c_family_comments(src: str, ext: str) -> list[CommentLine]:
                     # Do not let an unclosed quote (e.g. JSX apostrophe) swallow subsequent comments.
                     break
                 i += 1
-            prev_non_ws = quote
-            prev_word = ""
+            if is_js:
+                regex_allowed = False
+                prev_was_dot = False
+                pending_control_paren = False
+                pending_for_keyword = False
             continue
 
         if is_js and ch == "{":
             brace_depth += 1
-            prev_non_ws = "{"
-            prev_word = ""
+            regex_allowed = True
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
             i += 1
             continue
 
@@ -332,25 +333,87 @@ def extract_c_family_comments(src: str, ext: str) -> list[CommentLine]:
                 if hit_expr:
                     template_stack.append(brace_depth)
                     brace_depth += 1
-                    prev_non_ws = "{"
+                    regex_allowed = True
                 else:
-                    prev_non_ws = "`"
+                    regex_allowed = False
             else:
-                prev_non_ws = "}"
-            prev_word = ""
+                regex_allowed = True
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
             continue
 
         if ch.isalpha() or ch in "_$":
             j = i + 1
             while j < n and (src[j].isalnum() or src[j] in "_$"):
                 j += 1
-            prev_word = src[i:j]
-            prev_non_ws = prev_word[-1]
+            if is_js:
+                word = src[i:j]
+                if not prev_was_dot and word in JS_CONTROL_COND_KEYWORDS:
+                    pending_control_paren = True
+                    pending_for_keyword = word == "for"
+                    regex_allowed = False
+                elif not prev_was_dot and pending_for_keyword and word == "await":
+                    pending_control_paren = True
+                    pending_for_keyword = False
+                    regex_allowed = False
+                else:
+                    pending_control_paren = False
+                    pending_for_keyword = False
+                    regex_allowed = (not prev_was_dot) and (word in JS_REGEX_PREV_KEYWORDS)
+                prev_was_dot = False
             i = j
             continue
 
-        prev_non_ws = ch
-        prev_word = ""
+        if is_js and ch.isdigit():
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] in "._$"):
+                j += 1
+            regex_allowed = False
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
+            i = j
+            continue
+
+        if is_js and i + 1 < n and src[i : i + 2] in ("++", "--"):
+            regex_allowed = False
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
+            i += 2
+            continue
+
+        if is_js and i + 1 < n and src[i : i + 2] == "?.":
+            regex_allowed = False
+            prev_was_dot = True
+            pending_control_paren = False
+            pending_for_keyword = False
+            i += 2
+            continue
+
+        if is_js:
+            if ch == "(":
+                paren_stack.append(pending_control_paren)
+                regex_allowed = True
+                prev_was_dot = False
+            elif ch == ")":
+                regex_allowed = paren_stack.pop() if paren_stack else False
+                prev_was_dot = False
+            elif ch == "]":
+                regex_allowed = False
+                prev_was_dot = False
+            elif ch == ".":
+                regex_allowed = False
+                prev_was_dot = True
+            elif ch in JS_REGEX_PREV_SINGLE_CHARS:
+                regex_allowed = True
+                prev_was_dot = False
+            else:
+                regex_allowed = False
+                prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
         i += 1
 
     return comments

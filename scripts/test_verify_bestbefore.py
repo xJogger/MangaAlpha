@@ -148,6 +148,28 @@ class BestBeforeVerifierTests(unittest.TestCase):
             self.assertIn("BESTBEFORE_INVALID_TARGET", codes)
             self.assertIn("BESTBEFORE_REASON_TOO_SHORT", codes)
 
+    def test_js_regex_after_control_paren_and_block_brace_preserves_subsequent_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "edge.js").write_text(
+                "function check(cond, s) {\n"
+                "  if (cond) /`/.test(s);\n"
+                "  { const x = 1; }\n"
+                "  /`/.test(s);\n"
+                "  // BESTBEFORE(v5.0.0): remove legacy compat helper after rollout\n"
+                "  // BESTBEFORE: TODO\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res = _run_cli("--repo", str(repo), "--json")
+            self.assertEqual(res.returncode, 1)
+            data = json.loads(res.stdout)
+            _assert_ch12_schema(self, data)
+            self.assertEqual(data["metadata"]["valid_marker_count"], 1)
+            self.assertEqual(data["summary"]["total_findings"], 1)
+            self.assertEqual(data["findings"][0]["code"], "BESTBEFORE_PLACEHOLDER_REASON")
+            self.assertEqual(data["findings"][0]["line"], 6)
+
     def test_real_repository_passes_and_tracks_known_markers(self) -> None:
         res = _run_cli("--json")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)

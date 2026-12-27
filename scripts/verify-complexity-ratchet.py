@@ -3,7 +3,7 @@
 """CH-01: Cognitive Complexity unidirectional ratchet gate with remediation prescriptions.
 
 Pure Python 3.10+ standard-library static gate scanning:
-  - Go production source: cmd/**/*.go, internal/**/*.go (excluding *_test.go, vendor/, generated files)
+  - Go production source: cmd/**/*.go, internal/**/*.go, mobile/**/*.go (excluding *_test.go, vendor/, generated files)
   - JS/TS production source:
       internal/httpserver/static/ui/src/**/*.{js,mjs,cjs,ts}
       web/reader/host/**/*.{js,mjs,cjs,ts,tsx}
@@ -34,7 +34,7 @@ SCHEMA_VERSION = 1
 DEFAULT_THRESHOLD = 25
 DEFAULT_RATCHET_REL = "scripts/complexity_ratchet.json"
 
-GO_SCAN_ROOTS = ("cmd", "internal")
+GO_SCAN_ROOTS = ("cmd", "internal", "mobile")
 JS_SCAN_ROOTS = (
     "internal/httpserver/static/ui/src",
     "web/reader/host",
@@ -358,6 +358,130 @@ def _skip_go_return_signature(tokens: list[Token], idx: int) -> int:
     return -1
 
 
+GO_HEADER_CONT_TOKENS = {
+    "{",
+    ".",
+    "[",
+    "(",
+    ",",
+    "&&",
+    "||",
+    "==",
+    "!=",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "&",
+    "|",
+    "^",
+    "&^",
+    "<<",
+    ">>",
+    "<-",
+    ":",
+}
+
+GO_STMT_START_KEYWORDS = {
+    "if",
+    "for",
+    "switch",
+    "select",
+    "return",
+    "var",
+    "const",
+    "type",
+    "go",
+    "defer",
+    "break",
+    "continue",
+    "goto",
+    "fallthrough",
+    "case",
+    "default",
+}
+
+GO_ASI_TRIGGER_TOKENS = {")", "]", "}", "++", "--", "break", "continue", "fallthrough", "return"}
+
+
+def _triggers_go_asi(tok: Token) -> bool:
+    if tok.kind in ("IDENT", "NUMBER", "STRING"):
+        return True
+    return tok.text in GO_ASI_TRIGGER_TOKENS
+
+
+def _is_go_header_non_body_brace(body_tokens: list[Token], brace_idx: int) -> bool:
+    """Return True if '{' at brace_idx inside a Go if/for/switch header is a type body or composite literal, not the control-flow body."""
+    n = len(body_tokens)
+    if (
+        brace_idx > 0
+        and body_tokens[brace_idx - 1].kind == "IDENT"
+        and body_tokens[brace_idx - 1].text in ("struct", "interface")
+    ):
+        return True
+    close_idx = _find_matching(body_tokens, brace_idx, "{", "}")
+    if close_idx == -1 or close_idx + 1 >= n:
+        return False
+    close_line = body_tokens[close_idx].line
+    nxt = body_tokens[close_idx + 1]
+    if nxt.line != close_line:
+        return False
+    if nxt.text in GO_HEADER_CONT_TOKENS:
+        return True
+    if nxt.text == ";":
+        # Distinguish `if x := T{...}; cond {` / `for x := T{...}; cond; post {` from `if cond { body }; nextStmt`.
+        pd = 0
+        bd = 0
+        semi_count = 1
+        k = close_idx + 2
+        while k < n:
+            tk = body_tokens[k]
+            prev_tk = body_tokens[k - 1]
+            if pd == 0 and bd == 0 and k > close_idx + 2 and tk.line > prev_tk.line and _triggers_go_asi(prev_tk):
+                return False
+            t = tk.text
+            if t == "(":
+                pd += 1
+            elif t == ")":
+                if pd == 0:
+                    return False
+                pd -= 1
+            elif t == "[":
+                bd += 1
+            elif t == "]":
+                if bd == 0:
+                    return False
+                bd -= 1
+            elif pd == 0 and bd == 0:
+                if t == "}":
+                    return False
+                if t == ";":
+                    semi_count += 1
+                    if semi_count > 2:
+                        return False
+                elif t == ":=":
+                    return False
+                elif t == "=" and semi_count < 2:
+                    return False
+                elif tk.kind == "IDENT" and t in GO_STMT_START_KEYWORDS:
+                    return False
+                elif t == "{":
+                    if _is_go_header_non_body_brace(body_tokens, k):
+                        sub_close = _find_matching(body_tokens, k, "{", "}")
+                        if sub_close == -1:
+                            return False
+                        k = sub_close + 1
+                        continue
+                    return True
+            k += 1
+    return False
+
+
 def _compute_go_body_complexity(
     body_tokens: list[Token],
     func_name: str,
@@ -372,8 +496,10 @@ def _compute_go_body_complexity(
     paren_depth = 0
     bracket_depth = 0
 
-    # Pending control block awaiting its '{' at matching (paren_depth, bracket_depth)
-    pending_nest_targets: list[tuple[int, int, int]] = []  # (paren_depth, bracket_depth, nest_inc)
+    # Pending control block awaiting its '{' at matching (paren_depth, bracket_depth, brace_depth):
+    # kind is "header" (if/else if/for/switch: skip composite literals & struct/interface types)
+    # or "body_only" (else/select/closure: next matching '{' is unconditionally the block body).
+    pending_nest_targets: list[tuple[int, int, int, int, str]] = []
 
     # Boolean operator stack indexed by paren depth
     bool_op_stack: list[str | None] = [None]
@@ -399,12 +525,17 @@ def _compute_go_body_complexity(
                 bracket_depth = max(0, bracket_depth - 1)
             elif text == "{":
                 inc = 0
+                cur_brace_depth = len(brace_stack)
                 if (
                     pending_nest_targets
                     and pending_nest_targets[-1][0] == paren_depth
                     and pending_nest_targets[-1][1] == bracket_depth
+                    and pending_nest_targets[-1][2] == cur_brace_depth
                 ):
-                    _, _, inc = pending_nest_targets.pop()
+                    _, _, _, target_inc, target_kind = pending_nest_targets[-1]
+                    if target_kind == "body_only" or not _is_go_header_non_body_brace(body_tokens, i):
+                        pending_nest_targets.pop()
+                        inc = target_inc
                 brace_stack.append(inc)
                 nesting += inc
                 if nesting > metrics.max_nesting:
@@ -441,33 +572,34 @@ def _compute_go_body_complexity(
                     metrics.score += 1
                     metrics.branch_count += 1
                     metrics.else_if_count += 1
-                    pending_nest_targets.append((paren_depth, bracket_depth, 1))
+                    pending_nest_targets.append((paren_depth, bracket_depth, len(brace_stack), 1, "header"))
                     i += 2
                     continue
                 metrics.score += 1
                 metrics.branch_count += 1
-                pending_nest_targets.append((paren_depth, bracket_depth, 1))
+                pending_nest_targets.append((paren_depth, bracket_depth, len(brace_stack), 1, "body_only"))
                 i += 1
                 continue
 
             if text == "if":
                 metrics.score += 1 + nesting
                 metrics.branch_count += 1
-                pending_nest_targets.append((paren_depth, bracket_depth, 1))
+                pending_nest_targets.append((paren_depth, bracket_depth, len(brace_stack), 1, "header"))
                 i += 1
                 continue
 
             if text == "for":
                 metrics.score += 1 + nesting
                 metrics.branch_count += 1
-                pending_nest_targets.append((paren_depth, bracket_depth, 1))
+                pending_nest_targets.append((paren_depth, bracket_depth, len(brace_stack), 1, "header"))
                 i += 1
                 continue
 
             if text in ("switch", "select"):
                 metrics.score += 1 + nesting
                 metrics.switch_count += 1
-                pending_nest_targets.append((paren_depth, bracket_depth, 1))
+                target_kind = "body_only" if text == "select" else "header"
+                pending_nest_targets.append((paren_depth, bracket_depth, len(brace_stack), 1, target_kind))
                 i += 1
                 continue
 
@@ -493,14 +625,15 @@ def _compute_go_body_complexity(
 
             if text == "func":
                 # Nested closure literal `func(...) ... {` raises nesting without structural +1.
-                # Distinguish from function types like `var f func(int) error`.
-                if i + 1 < n and body_tokens[i + 1].text == "(":
+                # Distinguish from function types like `var f func(int) error` or `[]func(){...}`.
+                prev_text = body_tokens[i - 1].text if i > 0 else ""
+                if prev_text not in ("]", "chan") and i + 1 < n and body_tokens[i + 1].text == "(":
                     end_p = _find_matching(body_tokens, i + 1, "(", ")")
                     if end_p != -1:
                         body_open = _find_go_closure_brace(body_tokens, end_p + 1)
                         if body_open != -1:
                             metrics.nested_closures += 1
-                            pending_nest_targets.append((paren_depth, bracket_depth, 1))
+                            pending_nest_targets.append((paren_depth, bracket_depth, len(brace_stack), 1, "body_only"))
                             # Jump directly to closure body '{' so signature tokens aren't misparsed
                             i = body_open
                             continue
@@ -717,6 +850,8 @@ JS_MULTI_OPS = (
     "^=",
 )
 
+JS_CONTROL_COND_KEYWORDS = {"if", "while", "for", "with"}
+
 JS_REGEX_PREV_KEYWORDS = {
     "return",
     "case",
@@ -732,46 +867,6 @@ JS_REGEX_PREV_KEYWORDS = {
     "else",
     "do",
     "instanceof",
-}
-
-JS_REGEX_PREV_PUNCTS_OPS = {
-    "(",
-    "[",
-    "{",
-    ",",
-    ";",
-    ":",
-    "?",
-    "=",
-    "==",
-    "===",
-    "!=",
-    "!==",
-    "&&",
-    "||",
-    "??",
-    "!",
-    "+",
-    "-",
-    "*",
-    "%",
-    "<",
-    ">",
-    "<=",
-    ">=",
-    "&",
-    "|",
-    "^",
-    "~",
-    "=>",
-    "+=",
-    "-=",
-    "*=",
-    "%=",
-    "&&=",
-    "||=",
-    "??=",
-    "${",
 }
 
 JS_CONTROL_KEYWORDS = {
@@ -862,16 +957,6 @@ JS_CLASS_MODIFIERS = {
 JS_REACT_HOC_WRAPPERS = {"memo", "forwardRef"}
 
 
-def _can_start_js_regex(prev_tok: Token | None) -> bool:
-    if prev_tok is None:
-        return True
-    if prev_tok.kind == "IDENT" and prev_tok.text in JS_REGEX_PREV_KEYWORDS:
-        return True
-    if prev_tok.text in JS_REGEX_PREV_PUNCTS_OPS:
-        return True
-    return False
-
-
 def _try_scan_js_regex(src: str, start: int) -> int:
     """If src[start] == '/' begins a valid single-line regex literal, return end index, else -1."""
     n = len(src)
@@ -910,6 +995,11 @@ def tokenize_js(src: str) -> list[Token]:
     line = 1
     brace_depth = 0
     template_stack: list[int] = []
+    regex_allowed = True
+    prev_was_dot = False
+    pending_control_paren = False
+    pending_for_keyword = False
+    paren_stack: list[bool] = []
 
     def scan_template_chunk(pos: int, cur_line: int) -> tuple[int, int, bool]:
         """Scan template literal characters until closing '`' or '${'. Returns (new_pos, new_line, hit_expr)."""
@@ -968,6 +1058,12 @@ def tokenize_js(src: str) -> list[Token]:
                 template_stack.append(brace_depth)
                 brace_depth += 1
                 tokens.append(Token("PUNCT", "${", line))
+                regex_allowed = True
+            else:
+                regex_allowed = False
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
             continue
 
         # Quoted strings (single-line in JS/TS; stop on unescaped newline to stay immune to JSX text apostrophes)
@@ -990,14 +1086,22 @@ def tokenize_js(src: str) -> list[Token]:
                     break
                 i += 1
             tokens.append(Token("STRING", '""', start_line))
+            regex_allowed = False
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
             continue
 
         # Regex literal
-        if ch == "/" and _can_start_js_regex(tokens[-1] if tokens else None):
+        if ch == "/" and regex_allowed:
             end_re = _try_scan_js_regex(src, i)
             if end_re != -1:
                 tokens.append(Token("REGEX", "//", line))
                 i = end_re
+                regex_allowed = False
+                prev_was_dot = False
+                pending_control_paren = False
+                pending_for_keyword = False
                 continue
 
         # Identifier (including $ and #private)
@@ -1005,7 +1109,21 @@ def tokenize_js(src: str) -> list[Token]:
             j = i + 1
             while j < n and (src[j].isalnum() or src[j] in "_$"):
                 j += 1
-            tokens.append(Token("IDENT", src[i:j], line))
+            word = src[i:j]
+            tokens.append(Token("IDENT", word, line))
+            if not prev_was_dot and word in JS_CONTROL_COND_KEYWORDS:
+                pending_control_paren = True
+                pending_for_keyword = word == "for"
+                regex_allowed = False
+            elif not prev_was_dot and pending_for_keyword and word == "await":
+                pending_control_paren = True
+                pending_for_keyword = False
+                regex_allowed = False
+            else:
+                pending_control_paren = False
+                pending_for_keyword = False
+                regex_allowed = (not prev_was_dot) and (word in JS_REGEX_PREV_KEYWORDS)
+            prev_was_dot = False
             i = j
             continue
 
@@ -1015,6 +1133,10 @@ def tokenize_js(src: str) -> list[Token]:
             while j < n and (src[j].isalnum() or src[j] in "._"):
                 j += 1
             tokens.append(Token("NUMBER", src[i:j], line))
+            regex_allowed = False
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
             i = j
             continue
 
@@ -1026,6 +1148,17 @@ def tokenize_js(src: str) -> list[Token]:
                 break
         if matched_op is not None:
             tokens.append(Token("OP", matched_op, line))
+            if matched_op == "?.":
+                regex_allowed = False
+                prev_was_dot = True
+            elif matched_op in ("++", "--"):
+                regex_allowed = False
+                prev_was_dot = False
+            else:
+                regex_allowed = True
+                prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
             i += len(matched_op)
             continue
 
@@ -1033,6 +1166,10 @@ def tokenize_js(src: str) -> list[Token]:
         if ch == "{":
             brace_depth += 1
             tokens.append(Token("PUNCT", "{", line))
+            regex_allowed = True
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
             i += 1
             continue
         if ch == "}":
@@ -1048,12 +1185,40 @@ def tokenize_js(src: str) -> list[Token]:
                     template_stack.append(brace_depth)
                     brace_depth += 1
                     tokens.append(Token("PUNCT", "${", line))
+                    regex_allowed = True
+                else:
+                    regex_allowed = False
+            else:
+                regex_allowed = True
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
             continue
 
         if ch in "()[];,:.?":
             tokens.append(Token("PUNCT", ch, line))
+            if ch == "(":
+                paren_stack.append(pending_control_paren)
+                regex_allowed = True
+                prev_was_dot = False
+            elif ch == ")":
+                regex_allowed = paren_stack.pop() if paren_stack else False
+                prev_was_dot = False
+            elif ch == "]":
+                regex_allowed = False
+                prev_was_dot = False
+            elif ch == ".":
+                regex_allowed = False
+                prev_was_dot = True
+            else:
+                regex_allowed = True
+                prev_was_dot = False
         else:
             tokens.append(Token("OP", ch, line))
+            regex_allowed = ch in "=!+-*/%<>&|^~"
+            prev_was_dot = False
+        pending_control_paren = False
+        pending_for_keyword = False
         i += 1
 
     return tokens
@@ -1437,6 +1602,36 @@ def _compute_js_body_complexity(
             continue
 
         if kind == "IDENT":
+            prev_tok = body_tokens[i - 1] if i > 0 else None
+            nxt_tok = body_tokens[i + 1] if i + 1 < n else None
+            is_member_access = prev_tok is not None and prev_tok.text in (".", "?.")
+            in_ternary_branch = bool(ternary_stack and ternary_stack[-1] == (paren_depth, brace_depth))
+            is_object_key = (
+                nxt_tok is not None
+                and nxt_tok.text == ":"
+                and not in_ternary_branch
+                and text not in ("default", "case")
+            )
+            if is_member_access or is_object_key:
+                mark_single_stmt_seen()
+                if (
+                    is_member_access
+                    and func_name
+                    and text == func_name
+                    and not metrics.recursion
+                    and is_method
+                    and prev_tok is not None
+                    and prev_tok.text == "."
+                    and i >= 2
+                    and body_tokens[i - 2].text == "this"
+                    and nxt_tok is not None
+                    and nxt_tok.text == "("
+                ):
+                    metrics.recursion = True
+                    metrics.score += 1
+                i += 1
+                continue
+
             if text in JS_CONTROL_KEYWORDS:
                 bool_op_stack[-1] = None
 

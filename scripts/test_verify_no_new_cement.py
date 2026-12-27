@@ -180,6 +180,33 @@ class NoNewCementTests(unittest.TestCase):
             _assert_ch12_schema(self, data)
             self.assertEqual(data["findings"][0]["code"], "NEW_CEMENT_TEST_FILE")
 
+    def test_js_regex_after_control_paren_and_block_brace_does_not_hide_cement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            scripts_dir = repo / "scripts"
+            scripts_dir.mkdir(parents=True)
+            ratchet = scripts_dir / "cement_ratchet.json"
+            ratchet.write_text(
+                '{"schema_version": 1, "files": {}, "totals": {"extract_slice": 0, "read_file_sync": 0, "files": 0}}\n',
+                encoding="utf-8",
+            )
+            (scripts_dir / "regex-cement.test.cjs").write_text(
+                "const fs = require('node:fs');\n"
+                "function check(cond, s) {\n"
+                "  if (cond) /`/.test(s);\n"
+                "  { const tmp = 1; }\n"
+                "  /`/.test(s);\n"
+                "  return fs.readFileSync('internal/httpserver/static/ui/src/00-core.js', 'utf8');\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res = _run_cli("--repo", str(repo), "--ratchet", str(ratchet), "--json")
+            self.assertEqual(res.returncode, 1)
+            data = json.loads(res.stdout)
+            _assert_ch12_schema(self, data)
+            self.assertEqual(data["findings"][0]["code"], "NEW_CEMENT_TEST_FILE")
+            self.assertEqual(data["findings"][0]["line"], 6)
+
     def test_real_repository_passes(self) -> None:
         res = _run_cli("--json")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)

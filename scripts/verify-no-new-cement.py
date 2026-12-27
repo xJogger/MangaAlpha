@@ -59,6 +59,7 @@ class CementFileScan:
 # Comment & String Stripping (preserving exact line numbers)
 # ---------------------------------------------------------------------------
 
+JS_CONTROL_COND_KEYWORDS = {"if", "while", "for", "with"}
 JS_REGEX_PREV_KEYWORDS = {
     "return",
     "case",
@@ -75,7 +76,7 @@ JS_REGEX_PREV_KEYWORDS = {
     "do",
     "instanceof",
 }
-JS_REGEX_PREV_CHARS = set("([{,;:?=!+-*%<>&|^~")
+JS_REGEX_PREV_SINGLE_CHARS = set("[,;:?=!+-*/%<>&|^~")
 
 
 def _try_scan_js_regex(src: str, start: int) -> int:
@@ -109,14 +110,6 @@ def _try_scan_js_regex(src: str, start: int) -> int:
     return -1
 
 
-def _can_start_js_regex(prev_word: str, prev_non_ws: str) -> bool:
-    if not prev_non_ws:
-        return True
-    if prev_word and prev_word in JS_REGEX_PREV_KEYWORDS:
-        return True
-    return prev_non_ws in JS_REGEX_PREV_CHARS
-
-
 def _strip_js(src: str, blank_strings: bool) -> str:
     """Strip JS comments (and optionally string/regex payloads) while preserving exact line numbers."""
     out: list[str] = []
@@ -124,8 +117,11 @@ def _strip_js(src: str, blank_strings: bool) -> str:
     i = 0
     brace_depth = 0
     template_stack: list[int] = []
-    prev_non_ws = ""
-    prev_word = ""
+    regex_allowed = True
+    prev_was_dot = False
+    pending_control_paren = False
+    pending_for_keyword = False
+    paren_stack: list[bool] = []
 
     def scan_template_chunk(pos: int) -> tuple[int, bool]:
         p = pos
@@ -180,7 +176,7 @@ def _strip_js(src: str, blank_strings: bool) -> str:
             continue
 
         # Regex literal /pattern/flags (prevents /`/ or /['"]/ from desyncing string scanning)
-        if ch == "/" and _can_start_js_regex(prev_word, prev_non_ws):
+        if ch == "/" and regex_allowed:
             end_re = _try_scan_js_regex(src, i)
             if end_re != -1:
                 if blank_strings:
@@ -188,8 +184,10 @@ def _strip_js(src: str, blank_strings: bool) -> str:
                 else:
                     out.append(src[i:end_re])
                 i = end_re
-                prev_non_ws = "/"
-                prev_word = ""
+                regex_allowed = False
+                prev_was_dot = False
+                pending_control_paren = False
+                pending_for_keyword = False
                 continue
 
         # Single / double quoted strings
@@ -220,8 +218,10 @@ def _strip_js(src: str, blank_strings: bool) -> str:
                     break
                 out.append(" " if blank_strings else c)
                 i += 1
-            prev_non_ws = quote
-            prev_word = ""
+            regex_allowed = False
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
             continue
 
         # Template literal `...` (keeps `${ ... }` expressions as live code)
@@ -231,17 +231,21 @@ def _strip_js(src: str, blank_strings: bool) -> str:
             if hit_expr:
                 template_stack.append(brace_depth)
                 brace_depth += 1
-                prev_non_ws = "{"
+                regex_allowed = True
             else:
-                prev_non_ws = "`"
-            prev_word = ""
+                regex_allowed = False
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
             continue
 
         if ch == "{":
             brace_depth += 1
             out.append("{")
-            prev_non_ws = "{"
-            prev_word = ""
+            regex_allowed = True
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
             i += 1
             continue
 
@@ -255,12 +259,14 @@ def _strip_js(src: str, blank_strings: bool) -> str:
                 if hit_expr:
                     template_stack.append(brace_depth)
                     brace_depth += 1
-                    prev_non_ws = "{"
+                    regex_allowed = True
                 else:
-                    prev_non_ws = "`"
+                    regex_allowed = False
             else:
-                prev_non_ws = "}"
-            prev_word = ""
+                regex_allowed = True
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
             continue
 
         if ch.isalpha() or ch in "_$":
@@ -269,14 +275,74 @@ def _strip_js(src: str, blank_strings: bool) -> str:
                 j += 1
             word = src[i:j]
             out.append(word)
-            prev_word = word
-            prev_non_ws = word[-1]
+            if not prev_was_dot and word in JS_CONTROL_COND_KEYWORDS:
+                pending_control_paren = True
+                pending_for_keyword = word == "for"
+                regex_allowed = False
+            elif not prev_was_dot and pending_for_keyword and word == "await":
+                pending_control_paren = True
+                pending_for_keyword = False
+                regex_allowed = False
+            else:
+                pending_control_paren = False
+                pending_for_keyword = False
+                regex_allowed = (not prev_was_dot) and (word in JS_REGEX_PREV_KEYWORDS)
+            prev_was_dot = False
             i = j
             continue
 
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] in "._$"):
+                j += 1
+            out.append(src[i:j])
+            regex_allowed = False
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
+            i = j
+            continue
+
+        if i + 1 < n and src[i : i + 2] in ("++", "--"):
+            out.append(src[i : i + 2])
+            regex_allowed = False
+            prev_was_dot = False
+            pending_control_paren = False
+            pending_for_keyword = False
+            i += 2
+            continue
+
+        if i + 1 < n and src[i : i + 2] == "?.":
+            out.append("?.")
+            regex_allowed = False
+            prev_was_dot = True
+            pending_control_paren = False
+            pending_for_keyword = False
+            i += 2
+            continue
+
         out.append(ch)
-        prev_non_ws = ch
-        prev_word = ""
+        if ch == "(":
+            paren_stack.append(pending_control_paren)
+            regex_allowed = True
+            prev_was_dot = False
+        elif ch == ")":
+            regex_allowed = paren_stack.pop() if paren_stack else False
+            prev_was_dot = False
+        elif ch == "]":
+            regex_allowed = False
+            prev_was_dot = False
+        elif ch == ".":
+            regex_allowed = False
+            prev_was_dot = True
+        elif ch in JS_REGEX_PREV_SINGLE_CHARS:
+            regex_allowed = True
+            prev_was_dot = False
+        else:
+            regex_allowed = False
+            prev_was_dot = False
+        pending_control_paren = False
+        pending_for_keyword = False
         i += 1
 
     return "".join(out)
