@@ -121,14 +121,6 @@ export const SpinnerImage = ({ ref, ...props }: SpinnerImageProps) => {
     );
 
     useEffect(() => {
-        if (!src || effectiveStatus !== 'ready' || !isVisible) return undefined;
-        readerPreloadWindow.pinPage(src);
-        return () => {
-            readerPreloadWindow.unpinPage(src);
-        };
-    }, [src, effectiveStatus, isVisible]);
-
-    useEffect(() => {
         const didSrcChange = previousSrc !== src;
         const isLoadedAndSrcUnchanged = Boolean(imageSourceUrl) && !didSrcChange;
         const isLocalRetry =
@@ -140,11 +132,21 @@ export const SpinnerImage = ({ ref, ...props }: SpinnerImageProps) => {
 
         if (!shouldLoad && hasError && !isExplicitRetry) {
             // Reset terminal failure once the page leaves the preload window so re-entry reloads.
+            readerPreloadWindow.clearFailed(src);
             setLoadState({ status: 'idle', src });
             return () => {};
         }
 
         if (showMissingImageIcon || !finalShouldLoad || isLoadedAndSrcUnchanged || (hasError && !didSrcChange && !isExplicitRetry)) {
+            return () => {};
+        }
+
+        if (isExplicitRetry) {
+            readerPreloadWindow.clearFailed(src);
+        } else if (readerPreloadWindow.getPageState(src).status === 'failed') {
+            // Honor narrow-enum terminal failure state from the preload window without
+            // triggering implicit retry loops until explicit user retry or window re-entry.
+            setLoadState({ status: 'failed', src });
             return () => {};
         }
 
@@ -185,6 +187,7 @@ export const SpinnerImage = ({ ref, ...props }: SpinnerImageProps) => {
                 if (activeImageRequestRef.current === imageRequest) activeImageRequestRef.current = null;
                 if (isAborted) return;
 
+                readerPreloadWindow.markReady(src, image);
                 setLoadState({ status: 'ready', src, url: image });
                 onLoad?.();
             } catch (e) {
@@ -195,6 +198,7 @@ export const SpinnerImage = ({ ref, ...props }: SpinnerImageProps) => {
                 if (wasAborted) {
                     setLoadState({ status: 'idle', src });
                 } else {
+                    readerPreloadWindow.markFailed(src, e);
                     setLoadState({ status: 'failed', src });
                     onError?.();
                 }

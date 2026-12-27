@@ -402,7 +402,27 @@ test('CH-16: bookshelf hides fallback banner on exact hit, renders escaped bilin
   await MA.shelf.renderLibraries('');
   assert.ok(pageHtml().includes('No exact match; broadened tail terms to: &quot;Naruto&quot;'));
 
+  // 4b. P2-2: URL/percent-encoded CJK + `+`-space header from Go url.QueryEscape decodes cleanly
+  MA.i18n.setUiLang('zh-CN', { persist: false, rerender: false });
+  seriesHeaders = {
+    'content-type': 'application/json',
+    'X-MA-Search-Fallback-Applied': '1',
+    'X-MA-Search-Fallback-Query': '%E6%B5%B7%E8%B4%BC%E7%8E%8B+One+Piece',
+  };
+  await MA.shelf.renderLibraries('');
+  assert.ok(pageHtml().includes('未找到精确匹配，已自动放宽尾词搜索：「海贼王 One Piece」'));
+
+  // 4c. P2-2: malformed percent-encoding falls back safely without throwing and remains HTML-escaped
+  seriesHeaders = {
+    'content-type': 'application/json',
+    'X-MA-Search-Fallback-Applied': '1',
+    'X-MA-Search-Fallback-Query': '100%ZZ+<bad>',
+  };
+  await MA.shelf.renderLibraries('');
+  assert.ok(pageHtml().includes('未找到精确匹配，已自动放宽尾词搜索：「100%ZZ+&lt;bad&gt;」'));
+
   // 5. Subsequent exact-hit search automatically clears fallback banner
+  MA.i18n.setUiLang('en', { persist: false, rerender: false });
   seriesHeaders = { 'content-type': 'application/json' };
   win.location.search = '?q=Naruto';
   await MA.shelf.renderLibraries('');
@@ -415,11 +435,12 @@ test('CH-16: bookshelf hides fallback banner on exact hit, renders escaped bilin
 
 test('CH-20 & CH-13: admin diagnostics panel honors /api/v1/server/info features, downloads heap/goroutine pprof with anti-double-click guard, and shows error toast on failure', async () => {
   let serverInfoBody = { service: 'mangaalpha', version: 'v0.0.0-test', features: ['admin_on_demand_pprof'] };
+  let serverInfoStatus = 200;
   const pprofRequests = [];
   let resolveHeapFetch = null;
   let goroutineShouldFail = false;
 
-  const { dom, MA, createdObjectUrls } = await bootSpa({
+  const { win, dom, MA, createdObjectUrls } = await bootSpa({
     initialPath: '/admin',
     initialSearch: '?tab=settings',
     fetchHandler: async (url, init = {}) => {
@@ -450,7 +471,12 @@ test('CH-20 & CH-13: admin diagnostics panel honors /api/v1/server/info features
         return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ bound: false }) };
       }
       if (url === '/api/v1/server/info') {
-        return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => serverInfoBody };
+        return {
+          ok: serverInfoStatus >= 200 && serverInfoStatus < 300,
+          status: serverInfoStatus,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => serverInfoBody,
+        };
       }
       if (url.startsWith('/admin/api/diagnostics/pprof?')) {
         const reqInfo = { url, headers: init.headers || {}, credentials: init.credentials };
@@ -553,6 +579,26 @@ test('CH-20 & CH-13: admin diagnostics panel honors /api/v1/server/info features
   await MA.admin.renderAdminSettings(adminBody);
   assert.equal(adminBody.innerHTML.includes('diag-pprof-heap-btn'), false);
   assert.equal(adminBody.innerHTML.includes('diag-pprof-goroutine-btn'), false);
+
+  // 6. P2-3: Strict Fail-Closed — legacy server 404 or null/missing features hides pprof buttons
+  assert.equal(MA.admin.serverSupportsFeature(null, 'admin_on_demand_pprof'), false);
+  assert.equal(MA.admin.serverSupportsFeature({}, 'admin_on_demand_pprof'), false);
+  assert.equal(MA.admin.serverSupportsFeature({ features: ['sse_replay'] }, 'admin_on_demand_pprof'), false);
+  assert.equal(MA.admin.serverSupportsFeature({ features: ['admin_on_demand_pprof'] }, 'admin_on_demand_pprof'), true);
+  serverInfoStatus = 404;
+  serverInfoBody = { code: 'NOT_FOUND', message: 'not found' };
+  await MA.admin.renderAdminSettings(adminBody);
+  assert.equal(adminBody.innerHTML.includes('diag-pprof-heap-btn'), false);
+  assert.equal(adminBody.innerHTML.includes('diag-pprof-goroutine-btn'), false);
+
+  // 7. P2-3: Android standard WebView UA hides pprof buttons even when server advertises feature
+  serverInfoStatus = 200;
+  serverInfoBody = { service: 'mangaalpha', version: 'v0.0.0-test', features: ['admin_on_demand_pprof'] };
+  win.navigator.userAgent = 'Mozilla/5.0 (Linux; Android 14) FK115Android/1.0.0';
+  await MA.admin.renderAdminSettings(adminBody);
+  assert.equal(adminBody.innerHTML.includes('diag-pprof-heap-btn'), false);
+  assert.equal(adminBody.innerHTML.includes('diag-pprof-goroutine-btn'), false);
+  assert.ok(adminBody.innerHTML.includes('/__android/settings'));
 });
 
 // ============================================================================

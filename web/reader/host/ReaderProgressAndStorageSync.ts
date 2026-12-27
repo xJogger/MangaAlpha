@@ -11,9 +11,13 @@
 
 import { komgaFetch, komgaResponse, type KomgaAPIError } from './ReaderPageUrlPolicy.ts';
 import {
+    LocalBookSnapshotStore,
     MonotonicProgressClock,
     compareSubsecondTimestamps,
     formatSubsecondTimestampISO,
+    resolveBookProgressTimestamp,
+    resolvePreOpenBookSnapshot,
+    type LocalBookSnapshot,
 } from './ReaderProgressConflict.ts';
 import { SeriesOverrideStore } from './ReaderSeriesOverrideStore.ts';
 
@@ -98,61 +102,26 @@ export type PendingMeta = Record<string, MetaChanges>;
 export type ReaderMeta = Record<string, string>;
 
 export interface ProgressEntry {
-    sequence: number;
-    writerId?: string;
-    updatedAt?: number;
-    updatedAtSubMsNanos?: number;
-    serverBaselineUpdatedAt?: string;
-    serverClockOffsetMs?: number;
-    isReplay?: boolean;
+    sequence: number; writerId?: string; updatedAt?: number; updatedAtSubMsNanos?: number;
+    serverBaselineUpdatedAt?: string; serverClockOffsetMs?: number; isReplay?: boolean;
     payload: { page: number; completed: boolean } | null;
 }
 
 export interface LocalPendingProgressRecord {
-    bookId: string;
-    seriesId: string;
-    page: number;
-    totalPages: number;
-    completed: boolean;
-    writerId: string;
-    sequence: number;
-    updatedAt: number;
-    updatedAtSubMsNanos?: number;
-    serverBaselineUpdatedAt?: string;
-    serverClockOffsetMs?: number;
-    beaconQueuedAt?: number;
-    deleted?: boolean;
+    bookId: string; seriesId: string; page: number; totalPages: number; completed: boolean;
+    writerId: string; sequence: number; updatedAt: number; updatedAtSubMsNanos?: number;
+    serverBaselineUpdatedAt?: string; serverClockOffsetMs?: number; beaconQueuedAt?: number; deleted?: boolean;
 }
 
 export interface ProgressWrite {
-    pending?: ProgressEntry;
-    timer?: ReturnType<typeof setTimeout>;
+    pending?: ProgressEntry; timer?: ReturnType<typeof setTimeout>;
     inFlight?: { entry: ProgressEntry; controller: AbortController; promise: Promise<void> };
-    ready: boolean;
-    drainWaiters?: Set<() => void>;
+    ready: boolean; drainWaiters?: Set<() => void>;
 }
 
-export interface KomgaReadProgressLike {
-    page?: number | null;
-    completed?: boolean;
-    readDate?: string | null;
-    lastModified?: string | null;
-}
-
-export interface KomgaBookProgressInput {
-    id: string;
-    seriesId: string;
-    readProgress?: KomgaReadProgressLike | null;
-}
-
-export interface ProgressChapterLookup {
-    chapterId: number;
-    seriesId: string;
-    bookId: string;
-    pageCount: number;
-    lastPageRead: number;
-    isRead: boolean;
-}
+export interface KomgaReadProgressLike { page?: number | null; completed?: boolean; readDate?: string | null; lastModified?: string | null; }
+export interface KomgaBookProgressInput { id: string; seriesId: string; readProgress?: KomgaReadProgressLike | null; }
+export interface ProgressChapterLookup { chapterId: number; seriesId: string; bookId: string; pageCount: number; lastPageRead: number; isRead: boolean; }
 
 export interface ProgressSyncHooks {
     canonicalizeBookId: (bookId: string) => string;
@@ -195,69 +164,45 @@ function isValidLocalPendingRecord(raw: unknown): raw is LocalPendingProgressRec
     return Number.isSafeInteger(rec.page) && Number(rec.page) > 0;
 }
 
-export function isSafeDateMs(ms: number): boolean {
-    return Number.isFinite(ms) && ms > 0 && ms <= MAX_SAFE_DATE_MS;
-}
+export function isSafeDateMs(ms: number): boolean { return Number.isFinite(ms) && ms > 0 && ms <= MAX_SAFE_DATE_MS; }
 
 export function parseOptionalTimestampMs(raw?: string | null): number {
     if (typeof raw !== 'string') return 0;
     const trimmed = raw.trim();
-    if (!trimmed) return 0;
-    const ms = Date.parse(trimmed);
+    const ms = trimmed ? Date.parse(trimmed) : 0;
     return Number.isFinite(ms) ? ms : 0;
 }
 
-function parseServerProgressTimeMs(
-    rp?: { lastModified?: string | null; readDate?: string | null } | null,
-): number {
-    const raw = rp?.lastModified || rp?.readDate || '';
-    return parseOptionalTimestampMs(raw);
+function parseServerProgressTimeMs(rp?: { lastModified?: string | null; readDate?: string | null } | null): number {
+    return parseOptionalTimestampMs(rp?.lastModified || rp?.readDate || '');
 }
 
-function serverProgressMatchesLocalPending(
-    rp: KomgaReadProgressLike | null | undefined,
-    pending: LocalPendingProgressRecord,
-): boolean {
+function serverProgressMatchesLocalPending(rp: KomgaReadProgressLike | null | undefined, pending: LocalPendingProgressRecord): boolean {
     if (pending.deleted) return !rp || (!rp.completed && !(Number(rp.page) > 0));
     return Boolean(rp && Number(rp.page || 0) === pending.page && Boolean(rp.completed) === pending.completed);
 }
 
-function isServerProgressNewerThanLocalPending(
-    rp: KomgaReadProgressLike | null | undefined,
-    pending: LocalPendingProgressRecord,
-): boolean {
+function isServerProgressNewerThanLocalPending(rp: KomgaReadProgressLike | null | undefined, pending: LocalPendingProgressRecord): boolean {
     const serverMs = parseServerProgressTimeMs(rp);
     if (!(serverMs > 0)) return false;
     const baselineMs = parseOptionalTimestampMs(pending.serverBaselineUpdatedAt);
     if (baselineMs > 0) return serverMs > baselineMs + PENDING_SERVER_BASELINE_TOLERANCE_MS;
     const pendingMs = Number(pending.updatedAt || 0);
     if (!(pendingMs > 0)) return false;
-    const clockOffsetMs =
-        typeof pending.serverClockOffsetMs === 'number' && Number.isFinite(pending.serverClockOffsetMs)
-            ? pending.serverClockOffsetMs
-            : 0;
+    const clockOffsetMs = typeof pending.serverClockOffsetMs === 'number' && Number.isFinite(pending.serverClockOffsetMs) ? pending.serverClockOffsetMs : 0;
     return serverMs > pendingMs + clockOffsetMs + PENDING_SERVER_NEWER_TOLERANCE_MS;
 }
 
 export function changedMetaKeys(previous: ReaderMeta, next: ReaderMeta): string[] {
-    return [...new Set([...Object.keys(previous), ...Object.keys(next)])].filter(
-        (key) => previous[key] !== next[key],
-    );
+    return [...new Set([...Object.keys(previous), ...Object.keys(next)])].filter((key) => previous[key] !== next[key]);
 }
 
 export function parseClientMeta(value: string | undefined): Record<string, string> | undefined {
     if (value === undefined) return undefined;
     try {
         const meta: unknown = JSON.parse(value);
-        if (
-            meta && typeof meta === 'object' && !Array.isArray(meta) &&
-            Object.values(meta).every((item) => typeof item === 'string')
-        ) {
-            return meta as Record<string, string>;
-        }
-    } catch {
-        // A malformed setting should not prevent applying the rest of the list.
-    }
+        if (meta && typeof meta === 'object' && !Array.isArray(meta) && Object.values(meta).every((item) => typeof item === 'string')) return meta as Record<string, string>;
+    } catch { /* ignore malformed setting */ }
     return undefined;
 }
 
@@ -265,19 +210,9 @@ export function filterSeriesMeta<T>(meta: Record<string, T>, localOnly: boolean)
     return Object.fromEntries(Object.entries(meta).filter(([key]) => key.startsWith('fk115_') === localOnly));
 }
 
-export function deleteMetaEntries(
-    meta: Record<string, string>,
-    changes: MetaChanges,
-    keys?: string[],
-    prefixes?: string[],
-): void {
-    const matching = prefixes?.length
-        ? Object.keys(meta).filter((key) => prefixes.some((prefix) => key.startsWith(prefix)))
-        : [];
-    for (const key of [...(keys ?? []), ...matching]) {
-        delete meta[key];
-        changes[key] = null;
-    }
+export function deleteMetaEntries(meta: Record<string, string>, changes: MetaChanges, keys?: string[], prefixes?: string[]): void {
+    const matching = prefixes?.length ? Object.keys(meta).filter((key) => prefixes.some((prefix) => key.startsWith(prefix))) : [];
+    for (const key of [...(keys ?? []), ...matching]) { delete meta[key]; changes[key] = null; }
 }
 
 export function applyMetaChanges(meta: Record<string, string>, changes: MetaChanges): void {
@@ -293,16 +228,10 @@ function readJSONStorageWithLegacy<T>(key: string, legacyKey: string | null, fal
         if (raw) return JSON.parse(raw) as T;
         if (legacyKey) {
             const legacyRaw = RawLocalStorage.get(legacyKey);
-            if (legacyRaw) {
-                const parsed = JSON.parse(legacyRaw) as T;
-                RawLocalStorage.set(key, legacyRaw);
-                return parsed;
-            }
+            if (legacyRaw) { const parsed = JSON.parse(legacyRaw) as T; RawLocalStorage.set(key, legacyRaw); return parsed; }
         }
         return fallback;
-    } catch {
-        return fallback;
-    }
+    } catch { return fallback; }
 }
 
 export class ReaderProgressAndStorageSync {
@@ -312,6 +241,7 @@ export class ReaderProgressAndStorageSync {
     public isUnloading = false;
     public progressWrites = new Map<string, ProgressWrite>();
     public bookServerBaselines = new Map<string, string>();
+    public localBookSnapshots = new Map<string, LocalBookSnapshot>();
     public replayedBooks = new Set<string>();
     public progressReplay?: Promise<void>;
     public livePages = new Map<number, number>();
@@ -325,6 +255,9 @@ export class ReaderProgressAndStorageSync {
     private clientSettingsSyncPromise: Promise<void> | null = null;
     // Tabs share localStorage, while each Apollo cache has its own applied settings.
     private appliedReaderMetadata = new Map<string, ReaderMeta>();
+    private preOpenBookSnapshots = new Map<string, LocalBookSnapshot | null>();
+    private localBookSnapshotStore: LocalBookSnapshotStore | null = null;
+    private localBookSnapshotStoreUser = '';
     private readonly progressClock =
         typeof MonotonicProgressClock === 'function' ? new MonotonicProgressClock() : null;
     private seriesOverrideStore: SeriesOverrideStore | null = null;
@@ -384,40 +317,14 @@ export class ReaderProgressAndStorageSync {
         }
     }
 
-    public userBoundHeaders(): Record<string, string> {
-        return this.currentUserId ? { 'X-FK115-User-Id': this.currentUserId } : {};
-    }
-
-    public isPrimaryAdmin(): boolean {
-        return this.currentUserId === 'admin';
-    }
-
-    public readCoverVersion(userId: string): string {
-        if (!userId) return '';
-        const raw = RawLocalStorage.get(`fk115_cover_ver_${userId}`);
-        return raw ? raw.trim() : '';
-    }
-
-    public globalMetaKey(): string {
-        return this.currentUserId ? `${LEGACY_GLOBAL_META_KEY}:u:${this.currentUserId}` : '';
-    }
-
-    public seriesMetaKey(seriesId: string): string {
-        return this.currentUserId ? `${LEGACY_SERIES_META_PREFIX}u:${this.currentUserId}:${seriesId}` : '';
-    }
-
-    private pendingMetaKey(): string {
-        return `${PENDING_META_KEY}:u:${this.currentUserId}`;
-    }
-
-    private readPendingMeta(): PendingMeta {
-        return readJSONStorageWithLegacy<PendingMeta>(this.pendingMetaKey(), null, {});
-    }
-
-    public async refreshReaderMetadata(): Promise<void> {
-        await this.revalidateUserContext();
-        await this.ensureClientSettingsSynced(true);
-    }
+    public userBoundHeaders(): Record<string, string> { return this.currentUserId ? { 'X-FK115-User-Id': this.currentUserId } : {}; }
+    public isPrimaryAdmin(): boolean { return this.currentUserId === 'admin'; }
+    public readCoverVersion(userId: string): string { const raw = userId ? RawLocalStorage.get(`fk115_cover_ver_${userId}`) : null; return raw ? raw.trim() : ''; }
+    public globalMetaKey(): string { return this.currentUserId ? `${LEGACY_GLOBAL_META_KEY}:u:${this.currentUserId}` : ''; }
+    public seriesMetaKey(seriesId: string): string { return this.currentUserId ? `${LEGACY_SERIES_META_PREFIX}u:${this.currentUserId}:${seriesId}` : ''; }
+    private pendingMetaKey(): string { return `${PENDING_META_KEY}:u:${this.currentUserId}`; }
+    private readPendingMeta(): PendingMeta { return readJSONStorageWithLegacy<PendingMeta>(this.pendingMetaKey(), null, {}); }
+    public async refreshReaderMetadata(): Promise<void> { await this.revalidateUserContext(); await this.ensureClientSettingsSynced(true); }
 
     public async ensureClientSettingsSynced(refresh = false): Promise<void> {
         if (this.identityMismatch) return;
@@ -468,23 +375,26 @@ export class ReaderProgressAndStorageSync {
                 );
                 const meta = filterSeriesMeta(parseClientMeta(remote[key]?.value) ?? {}, false);
                 applyMetaChanges(meta, pending[key] ?? {});
-                const changedKeys = this.applyReaderMeta(storageKey, { ...meta, ...filterSeriesMeta(local, true) });
+                const changedKeys = this.applyReaderMeta(
+                    storageKey,
+                    { ...meta, ...filterSeriesMeta(local, true) },
+                    { preserveMru: true, deferEvict: true },
+                );
                 const mangaId = this.hooks.getMangaIdForSeries(sid);
                 if (changedKeys.length > 0 && mangaId !== undefined) mangaIds.push(mangaId);
             }
-            this.clientSettingsLoaded = true;
-            if (globalKeys.length > 0 || mangaIds.length > 0) {
-                this.onReaderMetadataRefreshed?.(globalKeys, mangaIds);
+            const evictedSeriesIds = this.getSeriesOverrideStore()?.trimToLimit() ?? [];
+            if (evictedSeriesIds.length > 0) {
+                void this.deleteRemoteClientSettings(evictedSeriesIds.map((sid) => SERIES_META_SETTING_PREFIX + sid));
             }
+            this.clientSettingsLoaded = true;
+            if (globalKeys.length > 0 || mangaIds.length > 0) this.onReaderMetadataRefreshed?.(globalKeys, mangaIds);
 
             await Promise.all(
                 Object.entries(pending).map(async ([key, changes]) => {
                     try {
                         await komgaFetch('/api/v1/client-settings/user', {
-                            method: 'PATCH',
-                            headers,
-                            keepalive: true,
-                            body: JSON.stringify({ [key]: { changes } }),
+                            method: 'PATCH', headers, keepalive: true, body: JSON.stringify({ [key]: { changes } }),
                         });
                         this.acknowledgeMetaChanges(key, changes);
                     } catch {
@@ -494,6 +404,22 @@ export class ReaderProgressAndStorageSync {
             );
         } catch {
             // The last local view and unsent edits stay usable offline.
+        }
+    }
+
+    public async deleteRemoteClientSettings(keys: string[]): Promise<void> {
+        if (!this.currentUserId || this.identityMismatch || keys.length === 0) return;
+        const unique = Array.from(new Set(keys.filter((k) => typeof k === 'string' && k.length > 0)));
+        if (unique.length === 0) return;
+        try {
+            await komgaResponse('/api/v1/client-settings/user', {
+                method: 'DELETE',
+                headers: this.userBoundHeaders(),
+                keepalive: true,
+                body: JSON.stringify(unique),
+            });
+        } catch {
+            // Best-effort remote cleanup; never blocks local reader mutations.
         }
     }
 
@@ -519,7 +445,11 @@ export class ReaderProgressAndStorageSync {
         return this.seriesOverrideStore;
     }
 
-    public applyReaderMeta(storageKey: string, meta: ReaderMeta): string[] {
+    public applyReaderMeta(
+        storageKey: string,
+        meta: ReaderMeta,
+        options?: { preserveMru?: boolean; deferEvict?: boolean },
+    ): string[] {
         const changedKeys = changedMetaKeys(this.readReaderMeta(storageKey), meta);
         const seriesStore = this.getSeriesOverrideStore();
         const seriesId = seriesStore?.extractSeriesId(storageKey) ?? null;
@@ -529,7 +459,15 @@ export class ReaderProgressAndStorageSync {
                 seriesStore.remove(seriesId);
             } else {
                 if (changedKeys.length > 0) this.appliedReaderMetadata.set(storageKey, meta);
-                seriesStore.write(seriesId, meta);
+                const writeRes = seriesStore.write(seriesId, meta, {}, {
+                    preserveMru: options?.preserveMru,
+                    deferEvict: options?.deferEvict,
+                });
+                if (!options?.deferEvict && writeRes.evictedSeriesIds.length > 0) {
+                    void this.deleteRemoteClientSettings(
+                        writeRes.evictedSeriesIds.map((sid) => SERIES_META_SETTING_PREFIX + sid),
+                    );
+                }
             }
             return changedKeys;
         }
@@ -548,7 +486,12 @@ export class ReaderProgressAndStorageSync {
             this.seriesMetaKey(seriesId),
             this.isPrimaryAdmin() ? `${LEGACY_SERIES_META_PREFIX}${seriesId}` : null,
         );
-        if (Object.keys(meta).length > 0) this.getSeriesOverrideStore()?.touch(seriesId);
+        if (Object.keys(meta).length > 0) {
+            const evicted = this.getSeriesOverrideStore()?.touch(seriesId) ?? [];
+            if (evicted.length > 0) {
+                void this.deleteRemoteClientSettings(evicted.map((sid) => SERIES_META_SETTING_PREFIX + sid));
+            }
+        }
         return meta;
     }
 
@@ -617,14 +560,8 @@ export class ReaderProgressAndStorageSync {
         if (Object.keys(this.readPendingMeta()).length > 0) await this.ensureClientSettingsSynced(true);
     }
 
-    public getLivePage(chapterId: number): number | undefined {
-        return this.livePages.get(chapterId);
-    }
-
-    public setLivePage(chapterId: number, pageIndex: number): void {
-        this.livePages.set(chapterId, pageIndex);
-        this.hooks.onLivePageChanged(chapterId, pageIndex);
-    }
+    public getLivePage(chapterId: number): number | undefined { return this.livePages.get(chapterId); }
+    public setLivePage(chapterId: number, pageIndex: number): void { this.livePages.set(chapterId, pageIndex); this.hooks.onLivePageChanged(chapterId, pageIndex); }
 
     public recordViewportPage(chapterId: number, pageIndex: number, endReached: boolean): void {
         const chapter = this.hooks.getChapterById(chapterId);
@@ -700,17 +637,9 @@ export class ReaderProgressAndStorageSync {
         return timedOut || this.hasUnconfirmedProgress();
     }
 
-    private pendingProgressPrefix(): string {
-        return PENDING_PROGRESS_PREFIX + encodeURIComponent(this.currentUserId ?? '') + ':';
-    }
-
-    private pendingProgressKey(bookId: string): string {
-        return this.pendingProgressPrefix() + encodeURIComponent(bookId);
-    }
-
-    private progressWriterKey(): string {
-        return PROGRESS_WRITER_PREFIX + encodeURIComponent(this.currentUserId ?? '');
-    }
+    private pendingProgressPrefix(): string { return PENDING_PROGRESS_PREFIX + encodeURIComponent(this.currentUserId ?? '') + ':'; }
+    private pendingProgressKey(bookId: string): string { return this.pendingProgressPrefix() + encodeURIComponent(bookId); }
+    private progressWriterKey(): string { return PROGRESS_WRITER_PREFIX + encodeURIComponent(this.currentUserId ?? ''); }
 
     private loadProgressWriter(): void {
         try {
@@ -733,14 +662,9 @@ export class ReaderProgressAndStorageSync {
         ).join('');
     }
 
-    private localPendingProgressKey(userId = this.currentUserId ?? ''): string {
-        return userId ? PENDING_PROGRESS_PREFIX + encodeURIComponent(userId) : '';
-    }
-
+    private localPendingProgressKey(userId = this.currentUserId ?? ''): string { return userId ? PENDING_PROGRESS_PREFIX + encodeURIComponent(userId) : ''; }
     private getProgressWriterId(): string {
-        if (!this.progressWriter && !this.incognito && !this.identityMismatch && this.currentUserId) {
-            this.loadProgressWriter();
-        }
+        if (!this.progressWriter && !this.incognito && !this.identityMismatch && this.currentUserId) this.loadProgressWriter();
         return this.progressWriter;
     }
 
@@ -809,21 +733,91 @@ export class ReaderProgressAndStorageSync {
         if (shouldAdvance) this.bookServerBaselines.set(bookId, trimmed);
     }
 
+    private getLocalBookSnapshotStore(): LocalBookSnapshotStore | null {
+        if (typeof LocalBookSnapshotStore !== 'function' || !this.currentUserId) return null;
+        if (!this.localBookSnapshotStore || this.localBookSnapshotStoreUser !== this.currentUserId) {
+            this.localBookSnapshotStoreUser = this.currentUserId;
+            this.localBookSnapshotStore = new LocalBookSnapshotStore(RawLocalStorage, this.currentUserId);
+            this.localBookSnapshots.clear();
+            for (const [id, snap] of Object.entries(this.localBookSnapshotStore.readAll())) {
+                this.localBookSnapshots.set(id, snap);
+            }
+        }
+        return this.localBookSnapshotStore;
+    }
+
+    public getLocalBookSnapshot(bookId: string): LocalBookSnapshot | null {
+        const canonical = this.hooks.canonicalizeBookId(bookId);
+        const store = this.getLocalBookSnapshotStore();
+        const hit = this.localBookSnapshots.get(canonical) ?? store?.get(canonical) ?? (bookId !== canonical ? (this.localBookSnapshots.get(bookId) ?? store?.get(bookId)) : null);
+        if (hit) this.localBookSnapshots.set(canonical, hit);
+        return hit ?? null;
+    }
+
+    public recordLocalBookSnapshot(bookId: string, page: number, updatedAt: string, completed = false): void {
+        if (this.incognito || this.identityMismatch || !bookId) return;
+        const canonical = this.hooks.canonicalizeBookId(bookId);
+        const trimmed = typeof updatedAt === 'string' ? updatedAt.trim() : '';
+        if (page < 1 || !(parseOptionalTimestampMs(trimmed) > 0)) return;
+        const snap: LocalBookSnapshot = { page: Math.floor(page), completed: Boolean(completed), updatedAt: trimmed };
+        this.localBookSnapshots.set(canonical, snap);
+        this.getLocalBookSnapshotStore()?.set(canonical, snap);
+    }
+
+    public capturePreOpenBookSnapshot(rawBookId: string, book: KomgaBookProgressInput, resp?: Response, pageOneBased?: number): void {
+        if (typeof resolvePreOpenBookSnapshot !== 'function') return;
+        const canonical = book?.id || this.hooks.canonicalizeBookId(rawBookId);
+        if (!canonical) return;
+        const prior = this.getLocalBookSnapshot(canonical) ?? (rawBookId !== canonical ? this.getLocalBookSnapshot(rawBookId) : null);
+        const pendingMap = this.readLocalPendingProgressMap();
+        const pending = pendingMap[canonical] ?? (rawBookId !== canonical ? pendingMap[rawBookId] : undefined);
+        const resolved = resolvePreOpenBookSnapshot(prior, pending, book?.readProgress, resp?.headers?.get('Date'), pageOneBased);
+        this.preOpenBookSnapshots.set(canonical, resolved.preOpen);
+        if (resolved.seedLocal) this.recordLocalBookSnapshot(canonical, resolved.seedLocal.page, resolved.seedLocal.updatedAt, Boolean(resolved.seedLocal.completed));
+    }
+
     public syncProgressClock(remoteUpdatedAt: string, bookId?: string): void {
-        if (!remoteUpdatedAt) return;
-        this.progressClock?.observe(remoteUpdatedAt);
-        if (bookId) this.updateBookServerBaseline(this.hooks.canonicalizeBookId(bookId), remoteUpdatedAt);
+        const trimmed = typeof remoteUpdatedAt === 'string' ? remoteUpdatedAt.trim() : '';
+        if (!trimmed) return;
+        this.progressClock?.observe(trimmed);
+        if (!bookId) return;
+        const canonical = this.hooks.canonicalizeBookId(bookId);
+        this.updateBookServerBaseline(canonical, trimmed);
+        const isNewer = (next: string, prev?: string | null) =>
+            !prev || (typeof compareSubsecondTimestamps === 'function' ? compareSubsecondTimestamps(next, prev) > 0 : parseOptionalTimestampMs(next) > parseOptionalTimestampMs(prev));
+        const pendingWrite = this.progressWrites.get(canonical);
+        if (pendingWrite?.pending && !pendingWrite.pending.isReplay) {
+            if (isNewer(trimmed, pendingWrite.pending.serverBaselineUpdatedAt)) pendingWrite.pending.serverBaselineUpdatedAt = trimmed;
+            const tick = this.progressClock?.next();
+            if (tick) {
+                pendingWrite.pending.updatedAt = tick.ms;
+                pendingWrite.pending.updatedAtSubMsNanos = tick.subMsNanos > 0 ? tick.subMsNanos : undefined;
+            }
+        }
+        const existingSnap = this.preOpenBookSnapshots.get(canonical) ?? this.getLocalBookSnapshot(canonical);
+        if (existingSnap && isNewer(trimmed, existingSnap.updatedAt)) {
+            const updated: LocalBookSnapshot = { ...existingSnap, updatedAt: trimmed };
+            if (this.preOpenBookSnapshots.has(canonical)) this.preOpenBookSnapshots.set(canonical, updated);
+            this.recordLocalBookSnapshot(canonical, updated.page, updated.updatedAt, Boolean(updated.completed));
+        } else if (this.preOpenBookSnapshots.has(canonical) && this.preOpenBookSnapshots.get(canonical) === null) {
+            this.preOpenBookSnapshots.set(canonical, { page: 1, completed: false, updatedAt: trimmed });
+        }
     }
 
     public getBookProgressTimestamp(bookId: string): string | number | null {
         const canonical = this.hooks.canonicalizeBookId(bookId);
-        const baseline = this.bookServerBaselines.get(canonical) ?? null;
         const pending = this.readLocalPendingProgressMap()[canonical];
         const pendingTs = pending && Number(pending.updatedAt) > 0 ? pending.updatedAt : null;
-        if (baseline && pendingTs && typeof compareSubsecondTimestamps === 'function') {
-            return compareSubsecondTimestamps(pendingTs, baseline) > 0 ? pendingTs : baseline;
+        if (typeof resolveBookProgressTimestamp === 'function') {
+            return resolveBookProgressTimestamp(
+                this.preOpenBookSnapshots.has(canonical),
+                this.preOpenBookSnapshots.get(canonical),
+                this.getLocalBookSnapshot(canonical),
+                pendingTs,
+                this.bookServerBaselines.get(canonical) ?? null,
+            );
         }
-        return baseline ?? pendingTs;
+        return this.bookServerBaselines.get(canonical) ?? pendingTs;
     }
 
     private resolveProgressClockOffsetMs(entry?: ProgressEntry): number {
@@ -878,67 +872,34 @@ export class ReaderProgressAndStorageSync {
     }
 
     private resolvePendingServerMetadata(
-        bookId: string,
-        entry?: ProgressEntry,
-        existing?: LocalPendingProgressRecord,
+        bookId: string, entry?: ProgressEntry, existing?: LocalPendingProgressRecord,
     ): { serverBaselineUpdatedAt?: string; serverClockOffsetMs?: number } {
-        const rawBaseline =
-            entry?.serverBaselineUpdatedAt ||
-            this.bookServerBaselines.get(bookId) ||
-            existing?.serverBaselineUpdatedAt ||
-            '';
+        const rawBaseline = entry?.serverBaselineUpdatedAt || this.bookServerBaselines.get(bookId) || existing?.serverBaselineUpdatedAt || '';
         const serverBaselineUpdatedAt = parseOptionalTimestampMs(rawBaseline) > 0 ? rawBaseline.trim() : undefined;
         let serverClockOffsetMs: number | undefined;
-        if (typeof entry?.serverClockOffsetMs === 'number' && Number.isFinite(entry.serverClockOffsetMs)) {
-            serverClockOffsetMs = Math.round(entry.serverClockOffsetMs);
-        } else if (this.serverClockOffsetMs !== null && Number.isFinite(this.serverClockOffsetMs)) {
-            serverClockOffsetMs = Math.round(this.serverClockOffsetMs);
-        } else if (typeof existing?.serverClockOffsetMs === 'number' && Number.isFinite(existing.serverClockOffsetMs)) {
-            serverClockOffsetMs = Math.round(existing.serverClockOffsetMs);
-        }
-        return {
-            ...(serverBaselineUpdatedAt ? { serverBaselineUpdatedAt } : {}),
-            ...(serverClockOffsetMs !== undefined ? { serverClockOffsetMs } : {}),
-        };
+        if (typeof entry?.serverClockOffsetMs === 'number' && Number.isFinite(entry.serverClockOffsetMs)) serverClockOffsetMs = Math.round(entry.serverClockOffsetMs);
+        else if (this.serverClockOffsetMs !== null && Number.isFinite(this.serverClockOffsetMs)) serverClockOffsetMs = Math.round(this.serverClockOffsetMs);
+        else if (typeof existing?.serverClockOffsetMs === 'number' && Number.isFinite(existing.serverClockOffsetMs)) serverClockOffsetMs = Math.round(existing.serverClockOffsetMs);
+        return { ...(serverBaselineUpdatedAt ? { serverBaselineUpdatedAt } : {}), ...(serverClockOffsetMs !== undefined ? { serverClockOffsetMs } : {}) };
     }
 
     private resolvePendingBookContext(canonicalBookId: string, existing?: LocalPendingProgressRecord) {
         const chapter = this.hooks.findChapterByBookId(canonicalBookId);
         const active = this.hooks.getActiveContext();
-        const rawSeriesId =
-            chapter?.seriesId ||
-            (canonicalBookId === active.bookId ? active.seriesId || '' : '') ||
-            existing?.seriesId ||
-            '';
-        return {
-            canonicalSeriesId: this.hooks.canonicalizeSeriesId(rawSeriesId),
-            totalPages: chapter?.pageCount || existing?.totalPages || 0,
-        };
+        const rawSeriesId = chapter?.seriesId || (canonicalBookId === active.bookId ? active.seriesId || '' : '') || existing?.seriesId || '';
+        return { canonicalSeriesId: this.hooks.canonicalizeSeriesId(rawSeriesId), totalPages: chapter?.pageCount || existing?.totalPages || 0 };
     }
 
     private buildLocalPendingRecord(
-        canonicalBookId: string,
-        entry: ProgressEntry,
-        writerId: string,
-        updatedAt: number,
-        existing?: LocalPendingProgressRecord,
+        canonicalBookId: string, entry: ProgressEntry, writerId: string, updatedAt: number, existing?: LocalPendingProgressRecord,
     ): LocalPendingProgressRecord {
         const { canonicalSeriesId, totalPages } = this.resolvePendingBookContext(canonicalBookId, existing);
         const serverMeta = this.resolvePendingServerMetadata(canonicalBookId, entry, existing);
         return {
-            bookId: canonicalBookId,
-            seriesId: canonicalSeriesId,
-            page: entry.payload ? entry.payload.page : 0,
-            totalPages,
-            completed: entry.payload ? Boolean(entry.payload.completed) : false,
-            writerId,
-            sequence: entry.sequence,
-            updatedAt,
-            ...(entry.updatedAtSubMsNanos && entry.updatedAtSubMsNanos > 0
-                ? { updatedAtSubMsNanos: Math.floor(entry.updatedAtSubMsNanos) }
-                : {}),
-            ...serverMeta,
-            ...(entry.payload === null ? { deleted: true } : {}),
+            bookId: canonicalBookId, seriesId: canonicalSeriesId, page: entry.payload ? entry.payload.page : 0,
+            totalPages, completed: entry.payload ? Boolean(entry.payload.completed) : false, writerId, sequence: entry.sequence, updatedAt,
+            ...(entry.updatedAtSubMsNanos && entry.updatedAtSubMsNanos > 0 ? { updatedAtSubMsNanos: Math.floor(entry.updatedAtSubMsNanos) } : {}),
+            ...serverMeta, ...(entry.payload === null ? { deleted: true } : {}),
         };
     }
 
@@ -1147,7 +1108,7 @@ export class ReaderProgressAndStorageSync {
             // Keep ordering writes within the current document.
         }
         const baseline = this.bookServerBaselines.get(canonicalBookId);
-        const tick = this.progressClock ? this.progressClock.next() : { ms: Date.now(), subMsNanos: 0 };
+        const tick = this.progressClock ? this.progressClock.next() : { ms: Date.now(), subMsNanos: 0, iso: new Date().toISOString() };
         write.pending = {
             sequence: this.progressSequence,
             writerId,
@@ -1159,6 +1120,14 @@ export class ReaderProgressAndStorageSync {
                 : {}),
             payload,
         };
+        if (payload !== null) {
+            const snapTs = this.formatCalibratedClientUpdatedAt(write.pending) ?? tick.iso;
+            this.recordLocalBookSnapshot(canonicalBookId, payload.page, snapTs, Boolean(payload.completed));
+        } else {
+            this.localBookSnapshots.delete(canonicalBookId);
+            this.getLocalBookSnapshotStore()?.remove(canonicalBookId);
+        }
+        this.preOpenBookSnapshots.delete(canonicalBookId);
         clearTimeout(write.timer);
 
         if (flush || write.ready || document.hidden) {
@@ -1223,6 +1192,10 @@ export class ReaderProgressAndStorageSync {
             });
             this.observeResponseClock(resp);
             this.advanceBookServerBaselineFromResponse(bookId, resp, Boolean(entry.isReplay));
+            if (payload !== null && resp.headers?.get('X-FK115-Progress-Stale')?.trim() !== '1') {
+                const confirmedTs = resp.headers?.get('X-FK115-Progress-Updated-At');
+                if (parseOptionalTimestampMs(confirmedTs) > 0) this.recordLocalBookSnapshot(bookId, payload.page, confirmedTs!, Boolean(payload.completed));
+            }
             this.removeLocalPendingProgress(bookId, writerId, entry.sequence);
             this.clearLegacySessionPendingProgress(bookId);
         } catch (err) {

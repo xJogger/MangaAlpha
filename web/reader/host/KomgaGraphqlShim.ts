@@ -25,7 +25,11 @@ import {
     type KomgaAPIError,
     type ReaderPageUrlPolicy,
 } from './ReaderPageUrlPolicy.ts';
-import { pruneSeriesOverridesAgainstDefaults } from './ReaderSeriesOverrideStore.ts';
+import {
+    WEBUI_SYSTEM_DEFAULT_META,
+    buildWebUISystemDefaultMeta,
+    pruneSeriesOverridesAgainstDefaults,
+} from './ReaderSeriesOverrideStore.ts';
 
 export type KomgaReadingDirection = 'LEFT_TO_RIGHT' | 'RIGHT_TO_LEFT' | 'VERTICAL' | 'WEBTOON' | '';
 export type ReadingDirectionHint = 'rtl' | 'ltr' | '';
@@ -553,6 +557,7 @@ export class KomgaGraphqlShim {
             if (dto.id && dto.id !== bookId) this.bookIdAliases.set(bookId, dto.id);
             if (dto.seriesId && dto.seriesId !== seriesId) this.seriesIdAliases.set(seriesId, dto.seriesId);
             this.recordBookReadingDirectionHint(dto.id || bookId, dto.readingDirectionHint || headerDir);
+            this.progressSync.capturePreOpenBookSnapshot(bookId, dto, resp, pageOneBased);
             this.progressSync.recordBookServerBaseline(dto, resp);
             this.progressSync.reconcileLocalPendingProgressWithBook(dto, resp);
             return dto;
@@ -986,7 +991,14 @@ export class KomgaGraphqlShim {
                 const migrationIds = variables?.isMigration ? handleSetInput(variables.migrateInput) : [];
 
                 const edits: PendingMeta = {};
+                const emptyRemoteKeys: string[] = [];
                 const globalMeta = this.progressSync.readGlobalMeta();
+                const systemDefaults =
+                    typeof buildWebUISystemDefaultMeta === 'function'
+                        ? buildWebUISystemDefaultMeta()
+                        : typeof WEBUI_SYSTEM_DEFAULT_META === 'object'
+                          ? WEBUI_SYSTEM_DEFAULT_META
+                          : undefined;
                 for (const [mangaId, { meta, changes }] of updatedByManga) {
                     const seriesId = this.mangaIdToSeries.get(mangaId) ?? String(mangaId);
                     const storageKey = this.progressSync.seriesMetaKey(seriesId);
@@ -996,7 +1008,7 @@ export class KomgaGraphqlShim {
                             const pruned = pruneSeriesOverridesAgainstDefaults(
                                 meta,
                                 globalMeta,
-                                undefined,
+                                systemDefaults,
                                 (key) => key.startsWith('webUI_'),
                             );
                             effectiveMeta = pruned.meta;
@@ -1005,11 +1017,21 @@ export class KomgaGraphqlShim {
                             }
                         }
                         this.progressSync.applyReaderMeta(storageKey, effectiveMeta);
+                        const remoteEffective = filterSeriesMeta(effectiveMeta, false);
                         const remoteChanges = filterSeriesMeta(changes, false);
-                        if (Object.keys(remoteChanges).length > 0) edits[SERIES_META_SETTING_PREFIX + seriesId] = remoteChanges;
+                        if (Object.keys(remoteChanges).length > 0) {
+                            const remoteKey = SERIES_META_SETTING_PREFIX + seriesId;
+                            edits[remoteKey] = remoteChanges;
+                            if (Object.keys(remoteEffective).length === 0) {
+                                emptyRemoteKeys.push(remoteKey);
+                            }
+                        }
                     }
                 }
                 await this.progressSync.syncClientSettings(edits);
+                if (emptyRemoteKeys.length > 0) {
+                    await this.progressSync.deleteRemoteClientSettings(emptyRemoteKeys);
+                }
 
                 const collectNodes = (ids: number[]) => ids.flatMap((id) => this.progressSync.getMangaMeta(id));
                 return {

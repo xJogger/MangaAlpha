@@ -175,15 +175,16 @@ export function createReaderAutoCropHost(helpers: AutoCropPixelHelpers) {
                 URL.revokeObjectURL(oldUrl);
             }
             cropCache.delete(src);
-        } else if (cropCache.size >= helpers.maxCacheSize) {
-            let oldestKey: string | undefined;
-            for (const key of cropCache.keys()) {
-                if (!isReaderPagePinned(key)) {
-                    oldestKey = key;
-                    break;
+        } else {
+            while (cropCache.size >= helpers.maxCacheSize) {
+                let oldestKey: string | undefined;
+                for (const key of cropCache.keys()) {
+                    if (!isReaderPagePinned(key)) {
+                        oldestKey = key;
+                        break;
+                    }
                 }
-            }
-            if (oldestKey) {
+                if (!oldestKey) break;
                 const oldestUrl = cropCache.get(oldestKey);
                 if (oldestUrl && oldestUrl !== oldestKey && oldestUrl.startsWith('blob:')) {
                     URL.revokeObjectURL(oldestUrl);
@@ -219,8 +220,11 @@ export function createReaderAutoCropHost(helpers: AutoCropPixelHelpers) {
 
     const subscribeCropPageBorders = (imageSrc: string, priority?: QueuePriority): CropSubscription => {
         if (cropCache.has(imageSrc)) {
+            const cached = cropCache.get(imageSrc)!;
+            cropCache.delete(imageSrc);
+            cropCache.set(imageSrc, cached);
             return {
-                promise: Promise.resolve(cropCache.get(imageSrc)!),
+                promise: Promise.resolve(cached),
                 cancel: () => {},
                 updatePriority: () => {},
             };

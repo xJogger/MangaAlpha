@@ -29,6 +29,7 @@ import { useReaderHostI18n } from '@/host/useReaderHostI18n.ts';
 export const ReaderProgressConflictBanner: React.FC = () => {
     const { rt } = useReaderHostI18n();
     const currentChapter = useReaderChaptersStore('currentChapter');
+    const isCurrentChapterReady = useReaderChaptersStore('isCurrentChapterReady');
     const currentPageIndex = useReaderPagesStore('currentPageIndex');
     const totalPages = useReaderPagesStore('totalPages');
 
@@ -42,12 +43,18 @@ export const ReaderProgressConflictBanner: React.FC = () => {
 
     const controllerRef = useRef<ProgressConflictController | null>(null);
     const trackedBookRef = useRef<string>('');
+    const trackedChapterIdRef = useRef<number | null>(null);
     const lastObservedPageRef = useRef<number>(-1);
     const suppressNextPageTurnRef = useRef<boolean>(false);
 
     if (!controllerRef.current) {
         controllerRef.current = new ProgressConflictController({
             onChange: (next) => setConflictState(next),
+            onRemoteBaselineSync: (remoteUpdatedAt, targetBookId) => {
+                if (!KomgaHostBridge.isIncognito()) {
+                    KomgaHostBridge.syncProgressClock(remoteUpdatedAt, targetBookId);
+                }
+            },
         });
     }
 
@@ -56,21 +63,32 @@ export const ReaderProgressConflictBanner: React.FC = () => {
 
     useEffect(() => {
         const controller = controllerRef.current!;
-        if (!bookId || KomgaHostBridge.isIncognito()) {
+        if (!bookId || chapterId === undefined || KomgaHostBridge.isIncognito()) {
             trackedBookRef.current = '';
+            trackedChapterIdRef.current = null;
             lastObservedPageRef.current = -1;
-            controller.dismiss();
+            controller.dismiss({ syncBaseline: false });
             return undefined;
         }
-        if (trackedBookRef.current === bookId) return undefined;
+        if (!isCurrentChapterReady) {
+            if (trackedBookRef.current !== bookId || trackedChapterIdRef.current !== chapterId) {
+                trackedBookRef.current = '';
+                trackedChapterIdRef.current = null;
+                lastObservedPageRef.current = -1;
+                controller.dismiss({ syncBaseline: false });
+            }
+            return undefined;
+        }
+        if (trackedBookRef.current === bookId && trackedChapterIdRef.current === chapterId) return undefined;
 
         trackedBookRef.current = bookId;
+        trackedChapterIdRef.current = chapterId;
         const initialPage = Math.max(1, (currentPageIndex ?? 0) + 1);
         lastObservedPageRef.current = initialPage;
         const localUpdatedAt = KomgaHostBridge.getBookProgressTimestamp(bookId);
 
-        // Zero-wait local open: immediately renders current local page and triggers
-        // at most one non-blocking background probe.
+        // Zero-wait local open: lock initialPage only after isCurrentChapterReady
+        // settles so initial page hydration is never mistaken for a user page turn.
         void controller.enterBook({
             bookId,
             localPage: initialPage,
@@ -79,10 +97,18 @@ export const ReaderProgressConflictBanner: React.FC = () => {
             probe: (signal) => KomgaHostBridge.probeRemoteBookProgress(bookId, signal),
         });
         return undefined;
-    }, [bookId, currentChapter?.pageCount, currentPageIndex, totalPages]);
+    }, [bookId, chapterId, isCurrentChapterReady, currentChapter?.pageCount, currentPageIndex, totalPages]);
 
     useEffect(() => {
-        if (!bookId || trackedBookRef.current !== bookId) return;
+        if (
+            !isCurrentChapterReady ||
+            !bookId ||
+            chapterId === undefined ||
+            trackedBookRef.current !== bookId ||
+            trackedChapterIdRef.current !== chapterId
+        ) {
+            return;
+        }
         const nextPage = Math.max(1, (currentPageIndex ?? 0) + 1);
         if (lastObservedPageRef.current === -1) {
             lastObservedPageRef.current = nextPage;
@@ -95,7 +121,7 @@ export const ReaderProgressConflictBanner: React.FC = () => {
             return;
         }
         controllerRef.current?.onLocalPageTurn(nextPage);
-    }, [bookId, currentPageIndex]);
+    }, [bookId, chapterId, isCurrentChapterReady, currentPageIndex]);
 
     useEffect(
         () => () => {
@@ -123,7 +149,10 @@ export const ReaderProgressConflictBanner: React.FC = () => {
 
     const handleDismiss = useCallback((e: React.MouseEvent<HTMLButtonElement>) => {
         e.stopPropagation();
-        controllerRef.current?.dismiss();
+        const dismissed = controllerRef.current?.dismiss();
+        if (dismissed && !KomgaHostBridge.isIncognito()) {
+            KomgaHostBridge.syncProgressClock(dismissed.remoteUpdatedAt, dismissed.bookId);
+        }
     }, []);
 
     if (conflictState.phase !== 'conflict' || !conflictState.conflict) {

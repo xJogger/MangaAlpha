@@ -11,9 +11,61 @@
 // enforces a bounded MRU capacity cap to prevent localStorage bloat.
 // INVARIANT(§6.6)
 
+import { DEFAULT_MANGA_FILTER } from './ReaderFilterTypes.ts';
+import { DEFAULT_BUBBLE_SETTINGS } from './BubbleDetectorTypes.ts';
+
 export const SERIES_OVERRIDE_MRU_LIMIT = 256;
 export const SERIES_OVERRIDE_MRU_PREFIX = 'fk115_reader_series_meta_mru_v1:u:';
 export const SERIES_OVERRIDE_STORAGE_PREFIX = 'fk115_reader_series_meta_v2:';
+
+const DEFAULT_CUSTOM_FILTER_META_OBJ = Object.freeze({
+    brightness: Object.freeze({ value: 100, enabled: false }),
+    contrast: Object.freeze({ value: 100, enabled: false }),
+    saturate: Object.freeze({ value: 100, enabled: false }),
+    hue: Object.freeze({ value: 0, enabled: false }),
+    rgba: Object.freeze({
+        value: Object.freeze({ red: 0, green: 0, blue: 0, alpha: 0, blendMode: 'normal' }),
+        enabled: false,
+    }),
+    sepia: false,
+    grayscale: false,
+    invert: false,
+    mangaFilter: DEFAULT_MANGA_FILTER,
+});
+
+/**
+ * Builds serialized `webUI_*` per-series system defaults aligned 1:1 with
+ * `DEFAULT_READER_SETTINGS` in `ReaderSettings.constants.tsx` plus
+ * `HOST_DEFAULT_READER_SETTINGS_OVERRIDES`. Ensures reverting a per-series
+ * override back to the system default physically deletes the key even when
+ * `globalMeta` is `{}`.
+ */
+export function buildWebUISystemDefaultMeta(viewportWidth?: number): OverrideMap {
+    const width =
+        typeof viewportWidth === 'number' && Number.isFinite(viewportWidth)
+            ? viewportWidth
+            : typeof window !== 'undefined' && typeof window.innerWidth === 'number'
+              ? window.innerWidth
+              : undefined;
+    const isWide = typeof width === 'number' && width >= 900;
+    const isNarrow = typeof width === 'number' && width < 900;
+    return {
+        webUI_tapZoneLayout: '3',
+        webUI_tapZoneInvertMode: JSON.stringify({ vertical: false, horizontal: false }),
+        webUI_pageScaleMode: isWide ? '2' : '0',
+        webUI_shouldStretchPage: 'false',
+        webUI_shouldOffsetDoubleSpreads: 'false',
+        webUI_readingDirection: '1',
+        webUI_readingMode: isWide ? '1' : '0',
+        webUI_pageGap: '5',
+        webUI_readerWidth: JSON.stringify({ value: 50, enabled: false }),
+        webUI_shouldCropBorders: isNarrow ? 'true' : 'false',
+        webUI_customFilter: JSON.stringify(DEFAULT_CUSTOM_FILTER_META_OBJ),
+        webUI_bubbleMagnifier: JSON.stringify(DEFAULT_BUBBLE_SETTINGS),
+    };
+}
+
+export const WEBUI_SYSTEM_DEFAULT_META: OverrideMap = Object.freeze(buildWebUISystemDefaultMeta());
 
 export interface SeriesOverrideStorageAdapter {
     get(key: string): string | null;
@@ -258,7 +310,12 @@ export class SeriesOverrideStore {
         seriesId: string,
         nextMeta: OverrideMap,
         globalMeta: OverrideMap = {},
-        options: { systemDefaults?: OverrideMap; keyFilter?: (key: string) => boolean } = {},
+        options: {
+            systemDefaults?: OverrideMap;
+            keyFilter?: (key: string) => boolean;
+            preserveMru?: boolean;
+            deferEvict?: boolean;
+        } = {},
     ): SeriesOverrideWriteResult {
         const key = this.seriesStorageKey(seriesId);
         const pruned = pruneSeriesOverridesAgainstDefaults(
@@ -293,9 +350,28 @@ export class SeriesOverrideStore {
         } catch {
             // Keep MRU consistent even if storage write rejects.
         }
+        if (options.preserveMru) {
+            if (options.deferEvict) {
+                return {
+                    stored: true,
+                    removedSeries: false,
+                    prunedKeys: pruned.prunedKeys,
+                    evictedSeriesIds: [],
+                    meta: pruned.meta,
+                };
+            }
+            const evictedSeriesIds = this.trimToLimit();
+            return {
+                stored: true,
+                removedSeries: false,
+                prunedKeys: pruned.prunedKeys,
+                evictedSeriesIds,
+                meta: pruned.meta,
+            };
+        }
         const order = this.reconcileMruWithStorage().filter((id) => id !== seriesId);
         order.push(seriesId);
-        const evictedSeriesIds = this.evictOverflow(order, seriesId);
+        const evictedSeriesIds = options.deferEvict ? [] : this.evictOverflow(order, seriesId);
         this.persistMruOrder(order);
 
         return {
@@ -305,6 +381,19 @@ export class SeriesOverrideStore {
             evictedSeriesIds,
             meta: pruned.meta,
         };
+    }
+
+    /**
+     * Reconciles storage keys against the preserved local MRU order (keeping
+     * tracked entries in exact original order at the newest end and untracked
+     * remote entries at the oldest end) and evicts overflow past `maxEntries`.
+     */
+    public trimToLimit(): string[] {
+        if (!this.seriesPrefix) return [];
+        const order = this.reconcileMruWithStorage();
+        const evicted = this.evictOverflow(order, '');
+        this.persistMruOrder(order);
+        return evicted;
     }
 
     private evictOverflow(order: string[], protectedSeriesId: string): string[] {

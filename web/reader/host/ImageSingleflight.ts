@@ -87,6 +87,12 @@ export class ImageSingleflight {
         return this.inFlight.size;
     }
 
+    public hasInFlight(url: string, options: SingleflightImageOptions = {}): boolean {
+        if (!url || url.startsWith('blob:') || url.startsWith('data:')) return false;
+        const flightKey = `${canonicalizeFlightUrl(url)}|cors:${options.disableCors ? 1 : 0}|fetch:${options.useFetchApi ? 1 : 0}`;
+        return this.inFlight.has(flightKey);
+    }
+
     public async request(
         url: string,
         options: SingleflightImageOptions,
@@ -228,7 +234,7 @@ export class ImageSingleflight {
                     return;
                 }
 
-                if (!flight.abortedUnderlying) {
+                if (!flight.settled && !flight.abortedUnderlying) {
                     flight.abortedUnderlying = true;
                     flight.lastAbortReason = abortErr;
                     if (this.inFlight.get(flight.key) === flight) {

@@ -55,10 +55,12 @@
 
   function serverSupportsFeature(serverInfo, featureName) {
     if (!featureName) return false;
-    if (serverInfo && typeof serverInfo === 'object' && Array.isArray(serverInfo.features)) {
-      return serverInfo.features.includes(featureName);
-    }
-    return true;
+    return Boolean(
+      serverInfo
+      && typeof serverInfo === 'object'
+      && Array.isArray(serverInfo.features)
+      && serverInfo.features.includes(featureName)
+    );
   }
 
   function extractDownloadFilename(contentDisposition, fallbackName) {
@@ -530,7 +532,7 @@
     if (!isCurrent()) return;
     const showPprofExports = typeof serverSupportsFeature === 'function'
       ? serverSupportsFeature(serverInfo, 'admin_on_demand_pprof')
-      : (!(serverInfo && typeof serverInfo === 'object' && Array.isArray(serverInfo.features)) || serverInfo.features.includes('admin_on_demand_pprof'));
+      : Boolean(serverInfo && typeof serverInfo === 'object' && Array.isArray(serverInfo.features) && serverInfo.features.includes('admin_on_demand_pprof'));
     if (updStatus) {
       state.updateStatus = updStatus;
       paintAdminUpdateBanner(updStatus);
@@ -834,7 +836,7 @@
           ${isAndroidUA
             ? `<a class="btn btn-sm btn-primary" href="/__android/settings">${esc(_t('前往手机端设置导出 (.txt)'))}</a>`
             : `<a class="btn btn-sm btn-primary" href="/admin/api/diagnostics/export" download>${esc(_t('导出诊断报告 (.txt)'))}</a>`}
-          ${showPprofExports ? `
+          ${showPprofExports && !isAndroidUA ? `
             <button type="button" class="btn btn-sm" id="diag-pprof-heap-btn" data-diag-pprof="heap">${esc(_t('导出堆内存快照 (Heap pprof)'))}</button>
             <button type="button" class="btn btn-sm" id="diag-pprof-goroutine-btn" data-diag-pprof="goroutine">${esc(_t('导出协程快照 (Goroutine pprof)'))}</button>` : ''}
           <button type="button" class="btn btn-sm" id="diag-clear-btn">${esc(_t('清空日志'))}</button>

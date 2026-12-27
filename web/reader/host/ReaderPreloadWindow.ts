@@ -259,6 +259,49 @@ export class ReaderPreloadWindowController {
         return this.startLoad(key, loader);
     }
 
+    public markFailed(key: string, error?: unknown): void {
+        if (!key) return;
+        const existing = this.entries.get(key);
+        if (existing?.status === 'loading' && existing.inFlight) {
+            return;
+        }
+        if (existing?.status === 'ready') {
+            return;
+        }
+        this.entries.set(key, { key, status: 'failed', error });
+    }
+
+    public markReady(key: string, url: string, cleanup?: () => void): void {
+        if (!key || !url) return;
+        const existing = this.entries.get(key);
+        if (existing?.status === 'ready' && existing.url === url) {
+            this.touchLru(key);
+            return;
+        }
+        if (existing?.status === 'loading' && existing.inFlight) {
+            return;
+        }
+        this.entries.delete(key);
+        this.entries.set(key, { key, status: 'ready', url, cleanup });
+        this.evictIfNeeded();
+    }
+
+    public clearFailed(key: string): void {
+        if (!key) return;
+        const existing = this.entries.get(key);
+        if (existing?.status === 'failed') {
+            this.entries.delete(key);
+        }
+    }
+
+    public clearAllFailed(): void {
+        for (const [key, entry] of Array.from(this.entries.entries())) {
+            if (entry.status === 'failed') {
+                this.entries.delete(key);
+            }
+        }
+    }
+
     public evictIfNeeded(targetLimit = this.maxCacheEntries): string[] {
         const limit = Math.max(0, Math.floor(targetLimit));
         let readyCount = 0;
@@ -387,6 +430,109 @@ export class ReaderPreloadWindowController {
             // Ignore cleanup errors on already-revoked resources.
         }
     }
+}
+
+export interface RequestImageLike {
+    response: Promise<string>;
+    abortRequest: (reason?: any) => void;
+    cleanup: () => void;
+    fromCache: boolean;
+    updatePriority?: (priority: number) => void;
+}
+
+export type RequestImageFn = (
+    url: string,
+    options?: { priority?: number; shouldDecode?: boolean },
+) => Promise<RequestImageLike>;
+
+/**
+ * Bridges `ReaderPreloadWindowController` onto `requestManager.requestImage`
+ * (backed by `ImageSingleflight`) so slid-out background prefetches abort only
+ * their own consumer while overlapping requests share a single in-flight Promise.
+ */
+export function createPreloadSlotLoader(
+    requestImage: RequestImageFn,
+    options: { priority?: number; shouldDecode?: boolean } = {},
+): PageSlotLoader {
+    const priority = options.priority ?? 1;
+    const shouldDecode = options.shouldDecode ?? true;
+    return async (url: string, signal: AbortSignal): Promise<PageLoadResult> => {
+        if (signal.aborted) {
+            throw new DOMException('Page slid out of preload window', 'AbortError');
+        }
+        const req = await requestImage(url, { priority, shouldDecode });
+        const onAbort = () => {
+            void req.response.catch(() => {});
+            req.cleanup();
+            req.abortRequest(new DOMException('Page slid out of preload window', 'AbortError'));
+        };
+        if (signal.aborted) {
+            onAbort();
+            throw new DOMException('Page slid out of preload window', 'AbortError');
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+        try {
+            const resolvedUrl = await req.response;
+            signal.removeEventListener('abort', onAbort);
+            if (signal.aborted) {
+                req.cleanup();
+                throw new DOMException('Page slid out of preload window', 'AbortError');
+            }
+            return {
+                url: resolvedUrl,
+                cleanup: () => req.cleanup(),
+            };
+        } catch (err) {
+            signal.removeEventListener('abort', onAbort);
+            req.cleanup();
+            throw err;
+        }
+    };
+}
+
+export interface ViewportObserverLike {
+    observe(target: Element): void;
+    disconnect(): void;
+}
+
+export type ViewportObserverCtor = new (
+    callback: (entries: ReadonlyArray<{ isIntersecting: boolean }>) => void,
+) => ViewportObserverLike;
+
+/**
+ * Attaches an `IntersectionObserver` to a persistently mounted page element
+ * (such as `<img>`, NEVER a transient loading spinner) and symmetrically calls
+ * `pinPage`/`unpinPage` strictly while the element intersects the viewport.
+ */
+export function attachViewportPinObserver(
+    element: Element | null | undefined,
+    keys: ReadonlyArray<string>,
+    controller: ReaderPreloadWindowController = readerPreloadWindow,
+    ObserverCtor: ViewportObserverCtor | undefined =
+        typeof IntersectionObserver === 'function' ? IntersectionObserver : undefined,
+): () => void {
+    const uniqueKeys = Array.from(new Set(keys.filter((k) => Boolean(k))));
+    if (!element || uniqueKeys.length === 0 || !ObserverCtor) {
+        return () => {};
+    }
+    let pinned = false;
+    const applyPinState = (nextPinned: boolean) => {
+        if (nextPinned === pinned) return;
+        pinned = nextPinned;
+        for (const key of uniqueKeys) {
+            if (pinned) controller.pinPage(key);
+            else controller.unpinPage(key);
+        }
+    };
+    const observer = new ObserverCtor((entries) => {
+        const latest = entries[entries.length - 1];
+        if (latest) applyPinState(Boolean(latest.isIntersecting));
+    });
+    observer.observe(element);
+    return () => {
+        observer.disconnect();
+        applyPinState(false);
+    };
 }
 
 export const readerPreloadWindow = new ReaderPreloadWindowController();

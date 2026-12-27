@@ -1126,8 +1126,10 @@
       ? resp.headers.get('X-MA-Search-Fallback-Applied')
       : null;
     if ((fbAppliedHdr === '1' || fbAppliedHdr === 'true') && data && typeof data === 'object' && !Array.isArray(data) && !data.searchFallback) {
-      const fbQueryHdr = resp.headers.get('X-MA-Search-Fallback-Query') || '';
-      data.searchFallback = { applied: true, fallbackQuery: fbQueryHdr };
+      const rawHdr = resp.headers.get('X-MA-Search-Fallback-Query') || '';
+      let fbQuery = rawHdr;
+      try { fbQuery = decodeURIComponent(rawHdr.replace(/\+/g, ' ')); } catch (_) {}
+      data.searchFallback = { applied: true, fallbackQuery: fbQuery };
     }
     return data;
   }

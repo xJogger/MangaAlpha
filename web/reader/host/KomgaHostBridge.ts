@@ -279,6 +279,14 @@ class KomgaBridgeImpl {
         return this.progressSync.bookServerBaselines;
     }
 
+    public get localBookSnapshots() {
+        return this.progressSync.localBookSnapshots;
+    }
+
+    public getLocalBookSnapshot(bookId: string) {
+        return this.progressSync.getLocalBookSnapshot(bookId);
+    }
+
     // --- Delegated page URL & low-bandwidth policy ---
 
     public subscribeLowBandwidth = (listener: () => void): (() => void) =>
