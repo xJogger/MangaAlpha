@@ -5214,7 +5214,7 @@ test('v4.4.3 Wave 2B dynamic .mabm header parser & WASM loader support both arch
 
   const wasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
 
-  // Verify real shipped arch=5 3-head W8A8 dual-tier models: Web v5-Fast-320 v3 (1.04 MiB) & Android v5-Unified-22 (1.48 MiB).
+  // Verify real shipped arch=5 3-head W8A8 dual-tier models: Web v5-Fast-320 v4 (1.04 MiB) & Android v5-Unified-22 (1.48 MiB).
   const realModel = fs.readFileSync(MABM_PATH);
   const realU8 = new Uint8Array(realModel.buffer, realModel.byteOffset, realModel.byteLength);
   const realInfo = parseMabmHeader(realU8);
@@ -5225,7 +5225,7 @@ test('v4.4.3 Wave 2B dynamic .mabm header parser & WASM loader support both arch
   assert.equal(realInfo.outChannels, 3);
   assert.equal(realInfo.quantMode, 2);
   assert.equal(realInfo.expectedBytes, 1089294);
-  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), '891f4b08');
+  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), '1f1220d5');
 
   const androidMabmPath = path.join(repo, 'android/app/src/standard/assets/bubble_micro_unet_v2.mabm');
   const androidModel = fs.readFileSync(androidMabmPath);
@@ -11875,6 +11875,88 @@ test('WASM 0-LSB deterministic area resampler (strip & square-ROI invariance) + 
   assert.equal(doubleLobeRes.isBloated, false);
   assert.equal(doubleLobeRes.lockSeedToExactTap, false);
   assert.deepEqual(doubleLobeRes.effectiveRect, doubleLobeBox);
+
+  // 4. Actual-tap containment guard: when Stage-1 bbox center-pull moves tapModel away from raw user tap
+  //    (e.g. tapping blank corner of an oval bubble's bbox), reject if cleanedSticker at raw tap is 0.
+  const { renderNaturalBubbleSticker } = await stickerPromise;
+  const cornerTapRoi = computeNaturalStickerRoi(
+    { x: 149, y: 1825, w: 565, h: 730 },
+    2000,
+    2872,
+    { x: 200, y: 1982 },
+    1.48,
+    320,
+  );
+  assert.equal(typeof cornerTapRoi.rawTapModelX, 'number');
+  assert.ok(
+    Math.hypot(cornerTapRoi.rawTapModelX - cornerTapRoi.tapModelX, cornerTapRoi.rawTapModelY - cornerTapRoi.tapModelY) > 10,
+    'expected center-pull to shift seed > 10px from bbox-corner raw tap',
+  );
+  const gridN = 320 * 320;
+  const fakeProb = new Float32Array(gridN);
+  // Paint an oval bubble centered around (170, 175) — completely excluding raw tap (~91, 98)!
+  for (let y = 70; y <= 260; y += 1) {
+    for (let x = 115; x <= 245; x += 1) {
+      const dx = (x - 180) / 62;
+      const dy = (y - 165) / 90;
+      if (dx * dx + dy * dy <= 1) fakeProb[y * 320 + x] = 0.96;
+    }
+  }
+  const fakeRgba = new Uint8ClampedArray(gridN * 4).fill(255);
+  const fakeWasm = {
+    modelInputSize: () => 320,
+    modelInChannels: () => 5,
+    modelArchId: () => 5,
+    modelInfo: () => ({ loaded: true, inputSize: 320, inChannels: 5, outChannels: 3, archId: 5 }),
+    extractTightBoundsV4: () => ({
+      minX: 115,
+      minY: 70,
+      maxX: 245,
+      maxY: 260,
+      area: 17500,
+      isDarkBubble: false,
+      cleanedSticker: fakeProb,
+      cleanedRim: null,
+    }),
+  };
+  const rejectedCorner = renderNaturalBubbleSticker(
+    {
+      modelRgba: fakeRgba,
+      roi: cornerTapRoi,
+      cachedProbSticker: fakeProb,
+      cachedGridSize: 320,
+      cachedUsedNeural: true,
+      allowExpand: false,
+      allowManualFallback: false,
+      stage3Only: true,
+    },
+    fakeWasm,
+  );
+  assert.equal(rejectedCorner, null, 'bbox-corner raw tap outside cleanedSticker mask must be rejected');
+
+  // Same bubble tapped inside its interior MUST pass cleanly!
+  const insideTapRoi = computeNaturalStickerRoi(
+    { x: 149, y: 1825, w: 565, h: 730 },
+    2000,
+    2872,
+    { x: 480, y: 2210 },
+    1.48,
+    320,
+  );
+  const acceptedInterior = renderNaturalBubbleSticker(
+    {
+      modelRgba: fakeRgba,
+      roi: insideTapRoi,
+      cachedProbSticker: fakeProb,
+      cachedGridSize: 320,
+      cachedUsedNeural: true,
+      allowExpand: false,
+      allowManualFallback: false,
+      stage3Only: true,
+    },
+    fakeWasm,
+  );
+  assert.ok(acceptedInterior, 'interior tap inside cleanedSticker mask must be accepted');
 });
 
 

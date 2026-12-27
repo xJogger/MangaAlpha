@@ -295,6 +295,7 @@ export function setBubbleMagnifierEnabled(enabled: boolean): void {
     if (!next) {
         unfilteredDecodeCache.clear();
         clearStage3PrewarmVerdict();
+        lastSyncBandCache = null;
     }
     if (!changed && (next || !sessionCircuitBroken)) return;
     for (const listener of Array.from(bubbleEnabledListeners)) {
@@ -1391,7 +1392,61 @@ export interface ResampleStripPlan {
     srcY1: number;
 }
 
-const MAX_WASM_RESAMPLE_STRIP_PIXELS = 2_000_000;
+const MAX_WASM_RESAMPLE_STRIP_PIXELS = 6_000_000;
+
+interface SyncBandCacheEntry {
+    sourceImg: ReadableImageSource;
+    sourceToken: string;
+    bandY: number;
+    bandW: number;
+    bandH: number;
+    maxLongSide: number;
+    needsUninvert: boolean;
+    region: RgbaRegion;
+}
+
+// Single-entry current-page resampled 960px band cache (~2.5 MB) to eliminate redundant
+// 22 MB canvas readbacks across prewarm -> longPress / click / rightClick on the same page.
+let lastSyncBandCache: SyncBandCacheEntry | null = null;
+
+function readCachedSyncBandRegion(
+    sourceImg: ReadableImageSource,
+    sourceToken: string,
+    bandY: number,
+    bandW: number,
+    bandH: number,
+    maxLongSide: number,
+    needsUninvert: boolean,
+): RgbaRegion | null {
+    if (
+        lastSyncBandCache &&
+        lastSyncBandCache.sourceImg === sourceImg &&
+        lastSyncBandCache.sourceToken === sourceToken &&
+        lastSyncBandCache.bandY === bandY &&
+        lastSyncBandCache.bandW === bandW &&
+        lastSyncBandCache.bandH === bandH &&
+        lastSyncBandCache.maxLongSide === maxLongSide &&
+        lastSyncBandCache.needsUninvert === needsUninvert
+    ) {
+        return lastSyncBandCache.region;
+    }
+    const region = readRegion(sourceImg, 0, bandY, bandW, bandH, maxLongSide);
+    if (!region) return null;
+    if (needsUninvert) {
+        uninvertRgbaInPlace(region.rgba);
+    }
+    lastSyncBandCache = {
+        sourceImg,
+        sourceToken,
+        bandY,
+        bandW,
+        bandH,
+        maxLongSide,
+        needsUninvert,
+        region,
+    };
+    return region;
+}
 
 function resampleAxisNeededSpanJs(dstIdx: number, srcDim: number, dstDim: number): [number, number] {
     if (dstDim < srcDim) {
@@ -2317,17 +2372,21 @@ export function detectClickCandidateSync(
     }
     const bandH = Math.min(sourceDims.height - bandY, maxBandH);
 
-    const bandRegion = readRegion(sourceImg, 0, bandY, bandW, bandH, 960);
-    if (!bandRegion) return null;
-
     const needsUninvert = Boolean(
         !decodedUnfiltered &&
             meta?.hasBakedOverride &&
             (meta.hasInvert || img.dataset?.readerHasInvert === 'true'),
     );
-    if (needsUninvert) {
-        uninvertRgbaInPlace(bandRegion.rgba);
-    }
+    const bandRegion = readCachedSyncBandRegion(
+        sourceImg,
+        getBubbleDetectorSourceToken(img),
+        bandY,
+        bandW,
+        bandH,
+        960,
+        needsUninvert,
+    );
+    if (!bandRegion) return null;
 
     const bandRefMetrics = computeReferencePageMetrics(
         0,
@@ -2590,17 +2649,21 @@ export function probeLocalBubbleCandidateSync(
     }
     const bandH = Math.min(sourceDims.height - bandY, maxBandH);
 
-    const bandRegion = readRegion(sourceImg, 0, bandY, bandW, bandH, 960);
-    if (!bandRegion) return null;
-
     const needsUninvert = Boolean(
         !decodedUnfiltered &&
             meta?.hasBakedOverride &&
             (meta.hasInvert || img.dataset?.readerHasInvert === 'true'),
     );
-    if (needsUninvert) {
-        uninvertRgbaInPlace(bandRegion.rgba);
-    }
+    const bandRegion = readCachedSyncBandRegion(
+        sourceImg,
+        getBubbleDetectorSourceToken(img),
+        bandY,
+        bandW,
+        bandH,
+        960,
+        needsUninvert,
+    );
+    if (!bandRegion) return null;
 
     const bandRefMetrics = computeReferencePageMetrics(
         0,
@@ -2729,6 +2792,7 @@ export function cancelBubbleDetection(): void {
 
 export function clearBubbleDetectionCache(img?: HTMLImageElement): void {
     clearStage3PrewarmVerdict();
+    lastSyncBandCache = null;
     if (img) {
         cache.delete(img);
         return;
@@ -3221,6 +3285,18 @@ export async function renderNaturalStickerForImage(
                           modelSize: MABM_INPUT_SIZE,
                           tapModelX: Math.max(0, Math.min(MABM_INPUT_SIZE - 1, roi.tapModelX * fallbackScale)),
                           tapModelY: Math.max(0, Math.min(MABM_INPUT_SIZE - 1, roi.tapModelY * fallbackScale)),
+                          ...(typeof roi.rawTapModelX === 'number' && typeof roi.rawTapModelY === 'number'
+                              ? {
+                                    rawTapModelX: Math.max(
+                                        0,
+                                        Math.min(MABM_INPUT_SIZE - 1, roi.rawTapModelX * fallbackScale),
+                                    ),
+                                    rawTapModelY: Math.max(
+                                        0,
+                                        Math.min(MABM_INPUT_SIZE - 1, roi.rawTapModelY * fallbackScale),
+                                    ),
+                                }
+                              : {}),
                       };
             try {
                 const rendered = renderNaturalBubbleSticker(
@@ -3439,6 +3515,18 @@ export async function probeStage3VerdictForImage(
                           modelSize: MABM_INPUT_SIZE,
                           tapModelX: Math.max(0, Math.min(MABM_INPUT_SIZE - 1, roi.tapModelX * fallbackScale)),
                           tapModelY: Math.max(0, Math.min(MABM_INPUT_SIZE - 1, roi.tapModelY * fallbackScale)),
+                          ...(typeof roi.rawTapModelX === 'number' && typeof roi.rawTapModelY === 'number'
+                              ? {
+                                    rawTapModelX: Math.max(
+                                        0,
+                                        Math.min(MABM_INPUT_SIZE - 1, roi.rawTapModelX * fallbackScale),
+                                    ),
+                                    rawTapModelY: Math.max(
+                                        0,
+                                        Math.min(MABM_INPUT_SIZE - 1, roi.rawTapModelY * fallbackScale),
+                                    ),
+                                }
+                              : {}),
                       };
             try {
                 const probed = renderNaturalBubbleSticker(

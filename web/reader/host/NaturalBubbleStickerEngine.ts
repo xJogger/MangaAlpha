@@ -11,49 +11,20 @@ import { MABM_INPUT_SIZE, type BubbleKind, type BubbleRect } from './BubbleDetec
 import { computeLevelCurveLUT, sanitizeMangaFilter, type ReaderCustomFilterLike } from './ReaderFilterTypes.ts';
 import { applyBasicHueMatrix, applyColorSelectPixel, applyHsvPixel, createColorPipelineContext } from './WebGLFilterRenderer.ts';
 
-/**
- * Thin geometric coordinator for natural speech-bubble sticker synthesis.
- *
- * All pixel-level CV & neural algorithms (Stage-1, MicroUNet v2/v3/v4 inference,
- * Stage-3 barrier/neck-wall cut / R7-R9 geodesic extension / Guardrail-A /
- * anti-sieve gating, Stage-4 Fast Guided Filter r=4 + Guardrail B-1/B-2 + R10
- * spike-shaving + AA-preserving hole fill, and 3-pass contour shadow) run in `bubble_core.wasm`.
- *
- * This module retains ONLY Stage-2 ROI framing (`modelSize in {256, 320, 384}` + `R6`
- * 2-hop expansion), foreground color filters (`Rev44-P1-2`), and bilinear `S -> 256` fallback downsampling.
- */
+/** Thin geometric coordinator for natural speech-bubble sticker synthesis (all pixel algorithms run in `bubble_core.wasm`). */
 
 export interface StickerRgbaTint {
-    enabled: boolean;
-    red: number;
-    green: number;
-    blue: number;
-    /** Opacity in 0..100 percentage (matches ReaderCustomFilter.rgba.value.alpha). */
-    alpha: number;
-    blendMode?: string;
+    enabled: boolean; red: number; green: number; blue: number; alpha: number; blendMode?: string;
 }
 
 export interface NaturalStickerRoi {
-    /** Square ROI origin & span in natural page pixel space (padded white outside page). */
-    roiX: number;
-    roiY: number;
-    roiSpan: number;
-    /** Intersection of ROI with [0, naturalWidth] x [0, naturalHeight]. */
-    hdX: number;
-    hdY: number;
-    hdW: number;
-    hdH: number;
-    /** Tap seed mapped into [0, modelSize - 1] model coordinates. */
-    tapModelX: number;
-    tapModelY: number;
-    /** Active model grid side (`256`, `320`, or `384`). */
+    roiX: number; roiY: number; roiSpan: number;
+    hdX: number; hdY: number; hdW: number; hdH: number;
+    tapModelX: number; tapModelY: number;
+    rawTapModelX?: number; rawTapModelY?: number;
     modelSize?: number;
-    /** Natural page dimensions for physical-border vs inner-wall detection. */
-    pageWidth?: number;
-    pageHeight?: number;
-    /** Natural-space center of the Stage-1 bubble candidate for R6 dual-wall re-centering. */
-    bubbleCenterX?: number;
-    bubbleCenterY?: number;
+    pageWidth?: number; pageHeight?: number;
+    bubbleCenterX?: number; bubbleCenterY?: number;
 }
 
 export interface InnerWallHit {
@@ -330,6 +301,10 @@ export function computeNaturalStickerRoi(
         hdX, hdY, hdW: hdRight - hdX, hdH: hdBottom - hdY,
         tapModelX: clamp(((seedX - roiX) / roiSpan) * gridSize, 0, gridSize - 1),
         tapModelY: clamp(((seedY - roiY) / roiSpan) * gridSize, 0, gridSize - 1),
+        ...(hasValidTap && tapPoint ? {
+            rawTapModelX: clamp(((tapPoint.x - roiX) / roiSpan) * gridSize, 0, gridSize - 1),
+            rawTapModelY: clamp(((tapPoint.y - roiY) / roiSpan) * gridSize, 0, gridSize - 1),
+        } : {}),
         modelSize: gridSize,
         pageWidth: safeW,
         pageHeight: safeH,
@@ -971,9 +946,22 @@ export function renderNaturalBubbleSticker(
             : wasm.extractTightBubbleBoundsClipped(stage3Params);
 
     const minArea = Math.floor(24 * (gridSize / 256) * (gridSize / 256) + 0.5);
-    const stage3Accepted = Boolean(
+    let stage3Accepted = Boolean(
         stage3 && stage3.area >= minArea && stage3.maxX > stage3.minX && stage3.maxY > stage3.minY,
     );
+    // Reject bbox-corner false pops when center-pull shifted the seed away from raw user tap and raw tap sits outside mask.
+    if (stage3Accepted && stage3 && typeof roi.rawTapModelX === 'number' && typeof roi.rawTapModelY === 'number') {
+        const rx = clamp(roi.rawTapModelX * (gridSize / inputGridSize), 0, gridSize - 1);
+        const ry = clamp(roi.rawTapModelY * (gridSize / inputGridSize), 0, gridSize - 1);
+        if (Math.hypot(rx - activeTapX, ry - activeTapY) > 4) {
+            const cx = Math.round(rx), cy = Math.round(ry), rTap = Math.max(3, Math.round((4 * gridSize) / 320));
+            let maxRawP = 0;
+            for (let y = Math.max(0, cy - rTap); y <= Math.min(gridSize - 1, cy + rTap); y += 1)
+                for (let x = Math.max(0, cx - rTap); x <= Math.min(gridSize - 1, cx + rTap); x += 1)
+                    if (stage3.cleanedSticker[y * gridSize + x] > maxRawP) maxRawP = stage3.cleanedSticker[y * gridSize + x];
+            if (maxRawP < 0.25) stage3Accepted = false;
+        }
+    }
 
     if (!stage3Accepted || !stage3) {
         if (input.allowManualFallback === true) {
