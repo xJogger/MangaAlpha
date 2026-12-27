@@ -5225,7 +5225,7 @@ test('v4.4.3 Wave 2B dynamic .mabm header parser & WASM loader support both arch
   assert.equal(realInfo.outChannels, 3);
   assert.equal(realInfo.quantMode, 2);
   assert.equal(realInfo.expectedBytes, 1089294);
-  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), '1f1220d5');
+  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), '409bf368');
 
   const androidMabmPath = path.join(repo, 'android/app/src/standard/assets/bubble_micro_unet_v2.mabm');
   const androidModel = fs.readFileSync(androidMabmPath);
