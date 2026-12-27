@@ -15,6 +15,7 @@ import type { IReaderSettings, ReaderCustomFilter } from '@/features/reader/Read
 import { useReaderAutoCropState } from '@/features/reader/services/ReaderAutoCropService.ts';
 import { useReaderSettingsStore } from '@/features/reader/stores/ReaderStore.ts';
 import { useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';
+import { readerPreloadWindow } from '@/host/ReaderPreloadWindow.ts';
 import {
     computeTargetFilterSize,
     measureSafeAreaInsets,
@@ -75,6 +76,16 @@ export function useReaderPageHost(params: UseReaderPageHostParams) {
         priority,
     );
     const baseSrc = autoCroppedSrc ?? resolvedSrc;
+
+    useEffect(() => {
+        if (!display || !resolvedSrc) return undefined;
+        readerPreloadWindow.pinPage(resolvedSrc);
+        if (baseSrc && baseSrc !== resolvedSrc) readerPreloadWindow.pinPage(baseSrc);
+        return () => {
+            readerPreloadWindow.unpinPage(resolvedSrc);
+            if (baseSrc && baseSrc !== resolvedSrc) readerPreloadWindow.unpinPage(baseSrc);
+        };
+    }, [display, resolvedSrc, baseSrc]);
     const mangaFilter = sanitizeMangaFilter(customFilter.mangaFilter);
     const advancedFilterEnabled = hasActiveAdvancedFilter(mangaFilter);
     const [sourceSize, setSourceSize] = useState<{ src: string; width: number; height: number }>();

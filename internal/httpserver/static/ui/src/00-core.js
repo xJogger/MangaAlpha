@@ -1122,6 +1122,13 @@
       if (hdrRev != null && hdrRev !== '') syncCatalogRevision(hdrRev);
       if (data && typeof data === 'object' && !Array.isArray(data)) syncCatalogRevision(data);
     }
+    const fbAppliedHdr = resp.headers && typeof resp.headers.get === 'function'
+      ? resp.headers.get('X-MA-Search-Fallback-Applied')
+      : null;
+    if ((fbAppliedHdr === '1' || fbAppliedHdr === 'true') && data && typeof data === 'object' && !Array.isArray(data) && !data.searchFallback) {
+      const fbQueryHdr = resp.headers.get('X-MA-Search-Fallback-Query') || '';
+      data.searchFallback = { applied: true, fallbackQuery: fbQueryHdr };
+    }
     return data;
   }
 

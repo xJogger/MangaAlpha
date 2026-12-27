@@ -51,6 +51,113 @@
     }
   }
 
+  const pprofDownloadInFlight = new Set();
+
+  function serverSupportsFeature(serverInfo, featureName) {
+    if (!featureName) return false;
+    if (serverInfo && typeof serverInfo === 'object' && Array.isArray(serverInfo.features)) {
+      return serverInfo.features.includes(featureName);
+    }
+    return true;
+  }
+
+  function extractDownloadFilename(contentDisposition, fallbackName) {
+    const raw = String(contentDisposition || '');
+    const utf8Match = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(raw);
+    if (utf8Match && utf8Match[1]) {
+      try {
+        const decoded = decodeURIComponent(utf8Match[1].trim()).replace(/[/\\]/g, '_');
+        if (decoded) return decoded;
+      } catch (_) {}
+    }
+    const quotedMatch = /filename\s*=\s*"([^"]+)"/i.exec(raw) || /filename\s*=\s*([^;\s]+)/i.exec(raw);
+    if (quotedMatch && quotedMatch[1]) {
+      const cleaned = quotedMatch[1].trim().replace(/^["']|["']$/g, '').replace(/[/\\]/g, '_');
+      if (cleaned) return cleaned;
+    }
+    return fallbackName;
+  }
+
+  async function downloadAdminPprofSnapshot(profile, triggerBtn) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    const normalized = profile === 'goroutine' ? 'goroutine' : (profile === 'heap' ? 'heap' : '');
+    if (!normalized) return false;
+    if (pprofDownloadInFlight.has(normalized) || (triggerBtn && triggerBtn.disabled)) return false;
+
+    const origText = triggerBtn ? triggerBtn.textContent : '';
+    pprofDownloadInFlight.add(normalized);
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      if (typeof triggerBtn.setAttribute === 'function') triggerBtn.setAttribute('aria-busy', 'true');
+      triggerBtn.textContent = _t('正在采集快照…');
+    }
+
+    try {
+      const headers = { 'X-FK115-UI': '1' };
+      const uid = state && state.auth && state.auth.authenticated && state.auth.userId ? String(state.auth.userId) : '';
+      if (uid) headers['X-FK115-User-Id'] = uid;
+      const resp = await fetch(`/admin/api/diagnostics/pprof?profile=${encodeURIComponent(normalized)}`, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers,
+      });
+      if (!resp || !resp.ok) {
+        let rawMsg = '';
+        let errCode = '';
+        try {
+          const ct = (resp && resp.headers && typeof resp.headers.get === 'function' && resp.headers.get('content-type')) || '';
+          if (ct.includes('application/json') && typeof resp.json === 'function') {
+            const bodyJson = await resp.json();
+            rawMsg = String((bodyJson && (bodyJson.message || bodyJson.error)) || '').trim();
+            errCode = String((bodyJson && (bodyJson.code || bodyJson.error)) || '').trim();
+          }
+        } catch (_) {}
+        const status = (resp && Number(resp.status)) || 0;
+        const translated = typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.translateApiError === 'function'
+          ? MA.i18n.translateApiError(errCode, rawMsg, status)
+          : (rawMsg || _t('导出性能快照失败'));
+        toast(translated || _t('导出性能快照失败'), 'error');
+        return false;
+      }
+
+      const blob = await resp.blob();
+      const cd = resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('content-disposition') : '';
+      const filename = extractDownloadFilename(cd, `mangaalpha-${normalized}.pprof`);
+      const urlApi = typeof URL !== 'undefined' && URL && typeof URL.createObjectURL === 'function' ? URL : null;
+      if (urlApi && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        const objectUrl = urlApi.createObjectURL(blob);
+        try {
+          const link = document.createElement('a');
+          link.href = objectUrl;
+          link.download = filename;
+          link.style.display = 'none';
+          if (document.body && typeof document.body.appendChild === 'function') {
+            document.body.appendChild(link);
+          }
+          if (typeof link.click === 'function') link.click();
+          if (typeof link.remove === 'function') link.remove();
+        } finally {
+          const timer = setTimeout(() => {
+            try { urlApi.revokeObjectURL(objectUrl); } catch (_) {}
+          }, 1000);
+          if (timer && typeof timer.unref === 'function') timer.unref();
+        }
+      }
+      toast(_t('已开始下载 {name}', { name: filename }));
+      return true;
+    } catch (err) {
+      toast((err && err.message) || _t('导出性能快照失败'), 'error');
+      return false;
+    } finally {
+      pprofDownloadInFlight.delete(normalized);
+      if (triggerBtn && triggerBtn.isConnected !== false) {
+        triggerBtn.disabled = false;
+        if (typeof triggerBtn.removeAttribute === 'function') triggerBtn.removeAttribute('aria-busy');
+        if (origText) triggerBtn.textContent = origText;
+      }
+    }
+  }
+
   function selfUpdateProgressHTML(upd, tracker) {
     const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const t = tracker || {};
@@ -412,14 +519,18 @@
       && reqSeq === state.adminSettingsReqSeq
       && body.isConnected !== false
       && state.auth?.userId === uid;
-    const [cache, settings, diagData, updStatus, apwData] = await Promise.all([
+    const [cache, settings, diagData, updStatus, apwData, serverInfo] = await Promise.all([
       api('/admin/api/cache'),
       api('/admin/api/settings'),
       api('/admin/api/diagnostics?limit=80').catch(() => ({ status: {}, events: [] })),
       api('/admin/api/update/status').catch(() => null),
       api('/admin/api/archive-passwords').catch(() => ({ groups: [], totalPasswords: 0, totalBindings: 0 })),
+      api('/api/v1/server/info').catch(() => null),
     ]);
     if (!isCurrent()) return;
+    const showPprofExports = typeof serverSupportsFeature === 'function'
+      ? serverSupportsFeature(serverInfo, 'admin_on_demand_pprof')
+      : (!(serverInfo && typeof serverInfo === 'object' && Array.isArray(serverInfo.features)) || serverInfo.features.includes('admin_on_demand_pprof'));
     if (updStatus) {
       state.updateStatus = updStatus;
       paintAdminUpdateBanner(updStatus);
@@ -723,6 +834,9 @@
           ${isAndroidUA
             ? `<a class="btn btn-sm btn-primary" href="/__android/settings">${esc(_t('前往手机端设置导出 (.txt)'))}</a>`
             : `<a class="btn btn-sm btn-primary" href="/admin/api/diagnostics/export" download>${esc(_t('导出诊断报告 (.txt)'))}</a>`}
+          ${showPprofExports ? `
+            <button type="button" class="btn btn-sm" id="diag-pprof-heap-btn" data-diag-pprof="heap">${esc(_t('导出堆内存快照 (Heap pprof)'))}</button>
+            <button type="button" class="btn btn-sm" id="diag-pprof-goroutine-btn" data-diag-pprof="goroutine">${esc(_t('导出协程快照 (Goroutine pprof)'))}</button>` : ''}
           <button type="button" class="btn btn-sm" id="diag-clear-btn">${esc(_t('清空日志'))}</button>
         </div>
         <pre class="diag-log-view" id="diag-log-preview">${esc(formatDiagLines(diagEvents))}</pre>
@@ -1118,6 +1232,20 @@
     const diagRefreshBtn = document.getElementById('diag-refresh-btn');
     if (diagRefreshBtn) {
       diagRefreshBtn.onclick = () => refreshSettings();
+    }
+    const pprofBtnMap = [
+      ['diag-pprof-heap-btn', 'heap'],
+      ['diag-pprof-goroutine-btn', 'goroutine'],
+    ];
+    for (const [btnId, profile] of pprofBtnMap) {
+      const btn = (typeof body.querySelector === 'function' && body.querySelector(`#${btnId}`)) || document.getElementById(btnId);
+      if (btn) {
+        btn.onclick = () => {
+          if (typeof downloadAdminPprofSnapshot === 'function') {
+            void downloadAdminPprofSnapshot(profile, btn);
+          }
+        };
+      }
     }
     const diagClearBtn = document.getElementById('diag-clear-btn');
     if (diagClearBtn) {
@@ -2153,7 +2281,8 @@
 
   // <shard-exports>
   Object.assign(MA.admin, {
-    isSelfUpdateBusyState, openSelfUpdateConfirmModal, renderAdminSettings, renderAdminUsers,
+    isSelfUpdateBusyState, openSelfUpdateConfirmModal, serverSupportsFeature,
+    downloadAdminPprofSnapshot, renderAdminSettings, renderAdminUsers,
   });
   // </shard-exports>
 })(window.__MA_INTERNAL__);

@@ -10,6 +10,12 @@
 // INVARIANT(§3.7, §6.3, §6.6)
 
 import { komgaFetch, komgaResponse, type KomgaAPIError } from './ReaderPageUrlPolicy.ts';
+import {
+    MonotonicProgressClock,
+    compareSubsecondTimestamps,
+    formatSubsecondTimestampISO,
+} from './ReaderProgressConflict.ts';
+import { SeriesOverrideStore } from './ReaderSeriesOverrideStore.ts';
 
 export const THEME_MODE_STORAGE_KEY = 'fk115_theme_mode';
 export const UI_LANG_STORAGE_KEY = 'fk115_ui_lang';
@@ -28,16 +34,8 @@ const PENDING_SERVER_NEWER_TOLERANCE_MS = 2000;
 const MAX_SAFE_DATE_MS = 8.64e15;
 
 function getRawLocalStorageBackend(): Storage | null {
-    try {
-        if (typeof window !== 'undefined' && window.localStorage) return window.localStorage;
-    } catch {
-        // Ignore restricted window.localStorage access.
-    }
-    try {
-        if (typeof localStorage !== 'undefined' && localStorage) return localStorage;
-    } catch {
-        // Ignore restricted global localStorage access.
-    }
+    try { if (typeof window !== 'undefined' && window.localStorage) return window.localStorage; } catch {}
+    try { if (typeof localStorage !== 'undefined' && localStorage) return localStorage; } catch {}
     return null;
 }
 
@@ -50,34 +48,23 @@ function getRawLocalStorageBackend(): Storage | null {
 export const RawLocalStorage = {
     get(key: string): string | null {
         const store = getRawLocalStorageBackend();
-        if (!store) return null;
-        try {
-            return typeof store.getItem === 'function' ? store.getItem(key) : null;
-        } catch {
-            return null;
-        }
+        try { return store && typeof store.getItem === 'function' ? store.getItem(key) : null; } catch { return null; }
     },
     set(key: string, value: string): boolean {
         const store = getRawLocalStorageBackend();
-        if (!store) return false;
         try {
-            if (typeof store.setItem !== 'function') return false;
+            if (!store || typeof store.setItem !== 'function') return false;
             store.setItem(key, String(value));
             return true;
-        } catch {
-            return false;
-        }
+        } catch { return false; }
     },
     remove(key: string): boolean {
         const store = getRawLocalStorageBackend();
-        if (!store) return false;
         try {
-            if (typeof store.removeItem !== 'function') return false;
+            if (!store || typeof store.removeItem !== 'function') return false;
             store.removeItem(key);
             return true;
-        } catch {
-            return false;
-        }
+        } catch { return false; }
     },
     keysWithPrefix(prefix: string): string[] {
         const store = getRawLocalStorageBackend();
@@ -89,35 +76,19 @@ export const RawLocalStorage = {
                 const key = store.key(i);
                 if (key && key.startsWith(prefix)) matched.push(key);
             }
-        } catch {
-            return [];
-        }
+        } catch { return []; }
         return matched;
     },
-    getItem(key: string): string | null {
-        return RawLocalStorage.get(key);
-    },
-    setItem(key: string, value: string): boolean {
-        return RawLocalStorage.set(key, value);
-    },
-    removeItem(key: string): boolean {
-        return RawLocalStorage.remove(key);
-    },
+    getItem(key: string): string | null { return RawLocalStorage.get(key); },
+    setItem(key: string, value: string): boolean { return RawLocalStorage.set(key, value); },
+    removeItem(key: string): boolean { return RawLocalStorage.remove(key); },
     readJSON<T>(key: string, fallback: T): T {
         const raw = RawLocalStorage.get(key);
         if (raw === null || raw === '') return fallback;
-        try {
-            return JSON.parse(raw) as T;
-        } catch {
-            return fallback;
-        }
+        try { return JSON.parse(raw) as T; } catch { return fallback; }
     },
     writeJSON(key: string, value: unknown): boolean {
-        try {
-            return RawLocalStorage.set(key, JSON.stringify(value));
-        } catch {
-            return false;
-        }
+        try { return RawLocalStorage.set(key, JSON.stringify(value)); } catch { return false; }
     },
 };
 
@@ -130,6 +101,7 @@ export interface ProgressEntry {
     sequence: number;
     writerId?: string;
     updatedAt?: number;
+    updatedAtSubMsNanos?: number;
     serverBaselineUpdatedAt?: string;
     serverClockOffsetMs?: number;
     isReplay?: boolean;
@@ -145,6 +117,7 @@ export interface LocalPendingProgressRecord {
     writerId: string;
     sequence: number;
     updatedAt: number;
+    updatedAtSubMsNanos?: number;
     serverBaselineUpdatedAt?: string;
     serverClockOffsetMs?: number;
     beaconQueuedAt?: number;
@@ -352,6 +325,10 @@ export class ReaderProgressAndStorageSync {
     private clientSettingsSyncPromise: Promise<void> | null = null;
     // Tabs share localStorage, while each Apollo cache has its own applied settings.
     private appliedReaderMetadata = new Map<string, ReaderMeta>();
+    private readonly progressClock =
+        typeof MonotonicProgressClock === 'function' ? new MonotonicProgressClock() : null;
+    private seriesOverrideStore: SeriesOverrideStore | null = null;
+    private seriesOverrideStoreUser = '';
     private readonly hooks: ProgressSyncHooks;
 
     constructor(hooks: ProgressSyncHooks) {
@@ -529,8 +506,33 @@ export class ReaderProgressAndStorageSync {
         return local;
     }
 
+    private getSeriesOverrideStore(): SeriesOverrideStore | null {
+        if (typeof SeriesOverrideStore !== 'function' || !this.currentUserId) return null;
+        if (!this.seriesOverrideStore || this.seriesOverrideStoreUser !== this.currentUserId) {
+            this.seriesOverrideStoreUser = this.currentUserId;
+            this.seriesOverrideStore = new SeriesOverrideStore({
+                storage: RawLocalStorage,
+                userId: this.currentUserId,
+                onEvict: (_sid, key) => { this.appliedReaderMetadata.delete(key); },
+            });
+        }
+        return this.seriesOverrideStore;
+    }
+
     public applyReaderMeta(storageKey: string, meta: ReaderMeta): string[] {
         const changedKeys = changedMetaKeys(this.readReaderMeta(storageKey), meta);
+        const seriesStore = this.getSeriesOverrideStore();
+        const seriesId = seriesStore?.extractSeriesId(storageKey) ?? null;
+        if (seriesId && seriesStore) {
+            if (Object.keys(meta).length === 0) {
+                this.appliedReaderMetadata.delete(storageKey);
+                seriesStore.remove(seriesId);
+            } else {
+                if (changedKeys.length > 0) this.appliedReaderMetadata.set(storageKey, meta);
+                seriesStore.write(seriesId, meta);
+            }
+            return changedKeys;
+        }
         if (changedKeys.length > 0) this.appliedReaderMetadata.set(storageKey, meta);
         const stored = readJSONStorageWithLegacy<ReaderMeta | undefined>(storageKey, null, undefined);
         if (!stored || changedMetaKeys(stored, meta).length > 0) RawLocalStorage.writeJSON(storageKey, meta);
@@ -542,10 +544,12 @@ export class ReaderProgressAndStorageSync {
     }
 
     public readSeriesMeta(seriesId: string): ReaderMeta {
-        return this.readReaderMeta(
+        const meta = this.readReaderMeta(
             this.seriesMetaKey(seriesId),
             this.isPrimaryAdmin() ? `${LEGACY_SERIES_META_PREFIX}${seriesId}` : null,
         );
+        if (Object.keys(meta).length > 0) this.getSeriesOverrideStore()?.touch(seriesId);
+        return meta;
     }
 
     public getGlobalMetadata(key: string) {
@@ -558,22 +562,12 @@ export class ReaderProgressAndStorageSync {
     }
 
     public getGlobalMetadatas() {
-        const nodes = Object.entries(this.readGlobalMeta()).map(([key, value]) => ({
-            __typename: 'GlobalMetaType',
-            key,
-            value,
-        }));
+        const nodes = Object.entries(this.readGlobalMeta()).map(([key, value]) => ({ __typename: 'GlobalMetaType', key, value }));
         return {
             metas: {
                 __typename: 'GlobalMetaNodeList',
                 nodes,
-                pageInfo: {
-                    __typename: 'PageInfo',
-                    endCursor: null,
-                    hasNextPage: false,
-                    hasPreviousPage: false,
-                    startCursor: null,
-                },
+                pageInfo: { __typename: 'PageInfo', endCursor: null, hasNextPage: false, hasPreviousPage: false, startCursor: null },
                 totalCount: nodes.length,
             },
         };
@@ -581,12 +575,7 @@ export class ReaderProgressAndStorageSync {
 
     public getMangaMeta(mangaId: number) {
         const seriesId = this.hooks.getSeriesIdForManga(mangaId) ?? String(mangaId);
-        return Object.entries(this.readSeriesMeta(seriesId)).map(([key, value]) => ({
-            __typename: 'MangaMetaType',
-            mangaId,
-            key,
-            value,
-        }));
+        return Object.entries(this.readSeriesMeta(seriesId)).map(([key, value]) => ({ __typename: 'MangaMetaType', mangaId, key, value }));
     }
 
     public isAutoWebtoonDetected(mangaId: number): boolean {
@@ -813,17 +802,33 @@ export class ReaderProgressAndStorageSync {
         const trimmed = rawTimestamp.trim();
         const nextMs = parseOptionalTimestampMs(trimmed);
         if (!(nextMs > 0)) return;
-        const existingMs = parseOptionalTimestampMs(this.bookServerBaselines.get(bookId));
-        if (!(existingMs > 0) || nextMs >= existingMs) this.bookServerBaselines.set(bookId, trimmed);
+        const existing = this.bookServerBaselines.get(bookId);
+        const shouldAdvance = typeof compareSubsecondTimestamps === 'function'
+            ? !existing || compareSubsecondTimestamps(trimmed, existing) >= 0
+            : !(parseOptionalTimestampMs(existing) > 0) || nextMs >= parseOptionalTimestampMs(existing);
+        if (shouldAdvance) this.bookServerBaselines.set(bookId, trimmed);
+    }
+
+    public syncProgressClock(remoteUpdatedAt: string, bookId?: string): void {
+        if (!remoteUpdatedAt) return;
+        this.progressClock?.observe(remoteUpdatedAt);
+        if (bookId) this.updateBookServerBaseline(this.hooks.canonicalizeBookId(bookId), remoteUpdatedAt);
+    }
+
+    public getBookProgressTimestamp(bookId: string): string | number | null {
+        const canonical = this.hooks.canonicalizeBookId(bookId);
+        const baseline = this.bookServerBaselines.get(canonical) ?? null;
+        const pending = this.readLocalPendingProgressMap()[canonical];
+        const pendingTs = pending && Number(pending.updatedAt) > 0 ? pending.updatedAt : null;
+        if (baseline && pendingTs && typeof compareSubsecondTimestamps === 'function') {
+            return compareSubsecondTimestamps(pendingTs, baseline) > 0 ? pendingTs : baseline;
+        }
+        return baseline ?? pendingTs;
     }
 
     private resolveProgressClockOffsetMs(entry?: ProgressEntry): number {
-        if (typeof entry?.serverClockOffsetMs === 'number' && Number.isFinite(entry.serverClockOffsetMs)) {
-            return Math.round(entry.serverClockOffsetMs);
-        }
-        if (this.serverClockOffsetMs !== null && Number.isFinite(this.serverClockOffsetMs)) {
-            return Math.round(this.serverClockOffsetMs);
-        }
+        if (typeof entry?.serverClockOffsetMs === 'number' && Number.isFinite(entry.serverClockOffsetMs)) return Math.round(entry.serverClockOffsetMs);
+        if (this.serverClockOffsetMs !== null && Number.isFinite(this.serverClockOffsetMs)) return Math.round(this.serverClockOffsetMs);
         return 0;
     }
 
@@ -831,7 +836,10 @@ export class ReaderProgressAndStorageSync {
         const rawUpdatedAt = Number(entry.updatedAt);
         if (!(rawUpdatedAt > 0) || !Number.isFinite(rawUpdatedAt)) return undefined;
         const calibratedMs = rawUpdatedAt + this.resolveProgressClockOffsetMs(entry);
-        return isSafeDateMs(calibratedMs) ? new Date(calibratedMs).toISOString() : undefined;
+        if (!isSafeDateMs(calibratedMs)) return undefined;
+        const subMsNanos = typeof entry.updatedAtSubMsNanos === 'number' && entry.updatedAtSubMsNanos > 0 ? Math.floor(entry.updatedAtSubMsNanos) : 0;
+        if (subMsNanos > 0 && typeof formatSubsecondTimestampISO === 'function') return formatSubsecondTimestampISO({ ms: calibratedMs, subMsNanos });
+        return new Date(calibratedMs).toISOString();
     }
 
     private applyEstimatedBaselineFromResponse(bookId: string, resp?: Response, onlyIfMissing = false): void {
@@ -926,6 +934,9 @@ export class ReaderProgressAndStorageSync {
             writerId,
             sequence: entry.sequence,
             updatedAt,
+            ...(entry.updatedAtSubMsNanos && entry.updatedAtSubMsNanos > 0
+                ? { updatedAtSubMsNanos: Math.floor(entry.updatedAtSubMsNanos) }
+                : {}),
             ...serverMeta,
             ...(entry.payload === null ? { deleted: true } : {}),
         };
@@ -939,7 +950,7 @@ export class ReaderProgressAndStorageSync {
         const map = this.readLocalPendingProgressMap(this.currentUserId);
         const existing = map[canonicalBookId] ?? (canonicalBookId !== bookId ? map[bookId] : undefined);
         if (existing && existing.writerId === writerId && existing.sequence > entry.sequence) return;
-        const updatedAt = entry.isReplay && Number(entry.updatedAt) > 0 ? Number(entry.updatedAt) : Date.now();
+        const updatedAt = Number(entry.updatedAt) > 0 ? Number(entry.updatedAt) : Date.now();
         if (canonicalBookId !== bookId && map[bookId]) delete map[bookId];
         map[canonicalBookId] = this.buildLocalPendingRecord(canonicalBookId, entry, writerId, updatedAt, existing);
         this.writeLocalPendingProgressMap(map, this.currentUserId);
@@ -1105,6 +1116,7 @@ export class ReaderProgressAndStorageSync {
                 sequence: rec.sequence,
                 writerId: rec.writerId,
                 updatedAt: rec.updatedAt,
+                ...(rec.updatedAtSubMsNanos && rec.updatedAtSubMsNanos > 0 ? { updatedAtSubMsNanos: rec.updatedAtSubMsNanos } : {}),
                 ...(rec.serverBaselineUpdatedAt ? { serverBaselineUpdatedAt: rec.serverBaselineUpdatedAt } : {}),
                 ...(typeof rec.serverClockOffsetMs === 'number' && Number.isFinite(rec.serverClockOffsetMs)
                     ? { serverClockOffsetMs: rec.serverClockOffsetMs }
@@ -1135,10 +1147,12 @@ export class ReaderProgressAndStorageSync {
             // Keep ordering writes within the current document.
         }
         const baseline = this.bookServerBaselines.get(canonicalBookId);
+        const tick = this.progressClock ? this.progressClock.next() : { ms: Date.now(), subMsNanos: 0 };
         write.pending = {
             sequence: this.progressSequence,
             writerId,
-            updatedAt: Date.now(),
+            updatedAt: tick.ms,
+            ...(tick.subMsNanos > 0 ? { updatedAtSubMsNanos: tick.subMsNanos } : {}),
             ...(baseline ? { serverBaselineUpdatedAt: baseline } : {}),
             ...(this.serverClockOffsetMs !== null && Number.isFinite(this.serverClockOffsetMs)
                 ? { serverClockOffsetMs: this.serverClockOffsetMs }

@@ -25,6 +25,7 @@ import {
     type KomgaAPIError,
     type ReaderPageUrlPolicy,
 } from './ReaderPageUrlPolicy.ts';
+import { pruneSeriesOverridesAgainstDefaults } from './ReaderSeriesOverrideStore.ts';
 
 export type KomgaReadingDirection = 'LEFT_TO_RIGHT' | 'RIGHT_TO_LEFT' | 'VERTICAL' | 'WEBTOON' | '';
 export type ReadingDirectionHint = 'rtl' | 'ltr' | '';
@@ -985,11 +986,25 @@ export class KomgaGraphqlShim {
                 const migrationIds = variables?.isMigration ? handleSetInput(variables.migrateInput) : [];
 
                 const edits: PendingMeta = {};
+                const globalMeta = this.progressSync.readGlobalMeta();
                 for (const [mangaId, { meta, changes }] of updatedByManga) {
                     const seriesId = this.mangaIdToSeries.get(mangaId) ?? String(mangaId);
                     const storageKey = this.progressSync.seriesMetaKey(seriesId);
                     if (storageKey) {
-                        this.progressSync.applyReaderMeta(storageKey, meta);
+                        let effectiveMeta = meta;
+                        if (typeof pruneSeriesOverridesAgainstDefaults === 'function') {
+                            const pruned = pruneSeriesOverridesAgainstDefaults(
+                                meta,
+                                globalMeta,
+                                undefined,
+                                (key) => key.startsWith('webUI_'),
+                            );
+                            effectiveMeta = pruned.meta;
+                            for (const prunedKey of pruned.prunedKeys) {
+                                changes[prunedKey] = null;
+                            }
+                        }
+                        this.progressSync.applyReaderMeta(storageKey, effectiveMeta);
                         const remoteChanges = filterSeriesMeta(changes, false);
                         if (Object.keys(remoteChanges).length > 0) edits[SERIES_META_SETTING_PREFIX + seriesId] = remoteChanges;
                     }

@@ -14,6 +14,7 @@ import { requestManager } from '@/lib/requests/RequestManager.ts';
 import { ControlledPromise } from '@/lib/ControlledPromise.ts';
 import { defaultPromiseErrorHandler } from '@/lib/DefaultPromiseErrorHandler.ts';
 import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';
+import { isReaderPagePinned } from '@/host/ReaderPreloadWindow.ts';
 
 export interface AutoCropBounds {
     left: number;
@@ -175,7 +176,13 @@ export function createReaderAutoCropHost(helpers: AutoCropPixelHelpers) {
             }
             cropCache.delete(src);
         } else if (cropCache.size >= helpers.maxCacheSize) {
-            const oldestKey = cropCache.keys().next().value;
+            let oldestKey: string | undefined;
+            for (const key of cropCache.keys()) {
+                if (!isReaderPagePinned(key)) {
+                    oldestKey = key;
+                    break;
+                }
+            }
             if (oldestKey) {
                 const oldestUrl = cropCache.get(oldestKey);
                 if (oldestUrl && oldestUrl !== oldestKey && oldestUrl.startsWith('blob:')) {

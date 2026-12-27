@@ -290,6 +290,8 @@ interface MAShelfNamespace {
   alignHomeGridElement: (gridEl: any) => void;
   teardownHomeGridObserver: () => void;
   syncHomeSlotGrid: (slotEl: any, seq: number) => void;
+  normalizeSearchFallback: (res: any, currentQuery?: string) => any;
+  renderSearchFallbackBannerHTML: (fallback: any) => string;
   renderLibraries: (libraryID?: string, opts?: any) => Promise<any>;
   recordShelfAnchor: (el?: any) => void;
   // 20-detail-series.js
@@ -375,6 +377,8 @@ interface MAAdminNamespace {
   // 45-admin-settings-users.js
   isSelfUpdateBusyState: (stName: any) => boolean;
   openSelfUpdateConfirmModal: (st: any, onStarted?: any) => void;
+  serverSupportsFeature: (serverInfo: any, featureName: string) => boolean;
+  downloadAdminPprofSnapshot: (profile: string, triggerBtn?: any) => Promise<boolean>;
   renderAdminSettings: (body: any) => Promise<void>;
   renderAdminUsers: (body: any) => Promise<void>;
 }

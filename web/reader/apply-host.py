@@ -37,6 +37,7 @@ HOST_MODULES: tuple[str, ...] = (
     "BubbleGeometry.ts", "FreeLoupeGeometry.ts", "BubbleInteraction.ts",
     "ReaderBubbleMagnifier.tsx", "ReaderFreeLoupe.tsx", "ReaderBubbleSettings.tsx",
     "ReaderBubbleQuickControl.tsx", "ReaderHostI18n.ts", "ReaderHostI18nEn.ts", "useReaderHostI18n.ts",
+    "ReaderProgressConflict.ts", "ReaderProgressConflictBanner.tsx", "ReaderPreloadWindow.ts", "ReaderSeriesOverrideStore.ts",
 )
 
 
@@ -219,7 +220,7 @@ PATCHES: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
     )),
     ("src/features/reader/screens/Reader.tsx", (
         ("import { useReaderResetStates }", "import { ReaderService } from '@/features/reader/services/ReaderService.ts';\nimport { resolveReaderParams } from '@/host/patches/ReaderRoutingAndThemePatch.ts';\nimport { useReaderResetStates }"),
-        ("import { ReaderAutoScroll } from '@/features/reader/auto-scroll/ReaderAutoScroll.tsx';", "import { ReaderAutoScroll } from '@/features/reader/auto-scroll/ReaderAutoScroll.tsx';\nimport { ReaderBubbleMagnifier } from '@/host/ReaderBubbleMagnifier.tsx';\nimport { ReaderFreeLoupe } from '@/host/ReaderFreeLoupe.tsx';"),
+        ("import { ReaderAutoScroll } from '@/features/reader/auto-scroll/ReaderAutoScroll.tsx';", "import { ReaderAutoScroll } from '@/features/reader/auto-scroll/ReaderAutoScroll.tsx';\nimport { ReaderBubbleMagnifier } from '@/host/ReaderBubbleMagnifier.tsx';\nimport { ReaderFreeLoupe } from '@/host/ReaderFreeLoupe.tsx';\nimport { ReaderProgressConflictBanner } from '@/host/ReaderProgressConflictBanner.tsx';"),
         ("    const { chapterSourceOrder: paramChapterSourceOrder, mangaId: paramMangaId } = useParams<{", "\n\n    const mangaResponse", "    const { mangaId, chapterSourceOrder } = resolveReaderParams(useParams());"),
         ("const { mangaChapters, initialChapter,", "const { initialChapter,"),
         ("        'mangaChapters',\n", ""),
@@ -229,7 +230,7 @@ PATCHES: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = (
         ("        mangaResponse.loading ||\n        (chaptersResponse.loading && chaptersResponse.dataState !== 'complete') ||\n        defaultSettingsResponse.loading;", "        (mangaResponse.loading && manga?.id !== mangaId) || (chaptersResponse.loading && currentChapter?.mangaId !== mangaId);"),
         ("    if (error) {", "    if (error && (!manga || !currentChapter || !areSettingsSet)) {"),
         ("                    placeItems: 'center',\n                }}\n            >\n                <LoadingPlaceholder />", "                    placeItems: 'center', bgcolor: '#000',\n                }}\n            >\n                <LoadingPlaceholder />"),
-        ("            <ReaderRGBAFilter />\n            <ReaderAutoScroll />", "            <ReaderRGBAFilter />\n            <ReaderAutoScroll />\n            <ReaderBubbleMagnifier scrollElementRef={scrollElementRef} />\n            <ReaderFreeLoupe scrollElementRef={scrollElementRef} />"),
+        ("            <ReaderRGBAFilter />\n            <ReaderAutoScroll />", "            <ReaderRGBAFilter />\n            <ReaderAutoScroll />\n            <ReaderBubbleMagnifier scrollElementRef={scrollElementRef} />\n            <ReaderFreeLoupe scrollElementRef={scrollElementRef} />\n            <ReaderProgressConflictBanner />"),
     )),
     ("src/features/reader/filters/ReaderRGBAFilter.tsx", (("    } = useReaderSettingsStore((state) => state.customFilter.rgba);", "    } = useReaderSettingsStore((state) => state.customFilter.value.rgba);"),)),
     ("src/features/reader/viewer/components/ReaderTransitionPage.tsx", (

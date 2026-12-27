@@ -26,7 +26,14 @@ import { useIntersectionObserver } from '@/base/hooks/useIntersectionObserver.ts
 import { noOp } from '@/lib/HelperFunctions.ts';
 import { MUIUtil } from '@/lib/mui/MUI.util.ts';
 import { PageLoadProgress, useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';
+import { readerPreloadWindow, type PageLoadStatus } from '@/host/ReaderPreloadWindow.ts';
 import { useSpinnerImageHost, type SpinnerImageHostProps } from '@/host/patches/SpinnerImageHostHook.ts';
+
+type SpinnerImageLoadState =
+    | { status: Extract<PageLoadStatus, 'idle'>; src: string; url?: undefined }
+    | { status: Extract<PageLoadStatus, 'loading'>; src: string; url?: undefined }
+    | { status: Extract<PageLoadStatus, 'ready'>; src: string; url: string }
+    | { status: Extract<PageLoadStatus, 'failed'>; src: string; url?: undefined };
 
 export interface SpinnerImageProps extends SpinnerImageHostProps {
     shouldLoad?: boolean;
@@ -82,11 +89,13 @@ export const SpinnerImage = ({ ref, ...props }: SpinnerImageProps) => {
 
     const showMissingImageIcon = !src.length;
 
-    const [resolvedImage, setResolvedImage] = useState<{ src: string; url: string }>();
-    const imageSourceUrl = resolvedImage?.src === src ? resolvedImage.url : undefined;
+    const [loadState, setLoadState] = useState<SpinnerImageLoadState>({ status: 'idle', src });
+    const isSameSrc = loadState.src === src;
+    const effectiveStatus: PageLoadStatus = isSameSrc ? loadState.status : 'idle';
+    const imageSourceUrl = isSameSrc && loadState.status === 'ready' ? loadState.url : undefined;
+    const isLoading = effectiveStatus === 'loading';
+    const hasError = effectiveStatus === 'failed';
     const [imgLoadRetryKey, setImgLoadRetryKey] = useState(0);
-    const [isLoading, setIsLoading] = useState<boolean>();
-    const [hasError, setHasError] = useState(false);
     const [isVisible, setIsVisible] = useState(false);
 
     const host = useSpinnerImageHost({
@@ -106,28 +115,36 @@ export const SpinnerImage = ({ ref, ...props }: SpinnerImageProps) => {
     const previousImgLoadRetryKey = usePrevious(imgLoadRetryKey);
     const previousRetryKeyPrefix = usePrevious(retryKeyPrefix);
 
-    const updateImageState = (loading: boolean, error: boolean = false, aborted: boolean = false) => {
-        setIsLoading(loading);
-        setHasError(error);
-        if (error && !loading && !aborted) onError?.();
-        if (!loading && !error && !aborted) onLoad?.();
-    };
-
     useIntersectionObserver(
         loadingIndicatorRef,
         useCallback((entries) => setIsVisible(entries[0].isIntersecting), []),
     );
 
     useEffect(() => {
+        if (!src || effectiveStatus !== 'ready' || !isVisible) return undefined;
+        readerPreloadWindow.pinPage(src);
+        return () => {
+            readerPreloadWindow.unpinPage(src);
+        };
+    }, [src, effectiveStatus, isVisible]);
+
+    useEffect(() => {
         const didSrcChange = previousSrc !== src;
-        const isLoadedAndSrcUnchanged = !!imageSourceUrl && !didSrcChange;
+        const isLoadedAndSrcUnchanged = Boolean(imageSourceUrl) && !didSrcChange;
         const isLocalRetry =
             hasError && previousImgLoadRetryKey !== undefined && previousImgLoadRetryKey !== imgLoadRetryKey;
         const isGlobalRetry =
             hasError && previousRetryKeyPrefix !== undefined && previousRetryKeyPrefix !== retryKeyPrefix;
-        const finalShouldLoad = shouldLoad || isLocalRetry || isGlobalRetry;
+        const isExplicitRetry = isLocalRetry || isGlobalRetry;
+        const finalShouldLoad = shouldLoad || isExplicitRetry;
 
-        if (showMissingImageIcon || !finalShouldLoad || isLoadedAndSrcUnchanged) {
+        if (!shouldLoad && hasError && !isExplicitRetry) {
+            // Reset terminal failure once the page leaves the preload window so re-entry reloads.
+            setLoadState({ status: 'idle', src });
+            return () => {};
+        }
+
+        if (showMissingImageIcon || !finalShouldLoad || isLoadedAndSrcUnchanged || (hasError && !didSrcChange && !isExplicitRetry)) {
             return () => {};
         }
 
@@ -162,20 +179,25 @@ export const SpinnerImage = ({ ref, ...props }: SpinnerImageProps) => {
                     imageRequest.updatePriority?.(latestPriorityRef.current);
                 }
                 if (!imageRequest.fromCache) {
-                    updateImageState(true);
+                    setLoadState({ status: 'loading', src });
                 }
                 const image = await imageRequest.response;
                 if (activeImageRequestRef.current === imageRequest) activeImageRequestRef.current = null;
                 if (isAborted) return;
 
-                updateImageState(false);
-                setResolvedImage({ src, url: image });
+                setLoadState({ status: 'ready', src, url: image });
+                onLoad?.();
             } catch (e) {
                 if (activeImageRequestRef.current === imageRequest) activeImageRequestRef.current = null;
                 if (isAborted) return;
                 const wasAborted =
                     e instanceof Error && (e.name === 'AbortError' || e.message === 'Component was unmounted');
-                updateImageState(false, !wasAborted, wasAborted);
+                if (wasAborted) {
+                    setLoadState({ status: 'idle', src });
+                } else {
+                    setLoadState({ status: 'failed', src });
+                    onError?.();
+                }
             }
         };
 

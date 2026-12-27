@@ -21,10 +21,13 @@ export const READER_HOST_EN_DICT: Record<string, string> = {
     '确认': 'Confirm',
     '重试': 'Retry',
     '重置': 'Reset',
+    '跳转': 'Jump',
     '忽略': 'Dismiss',
     '更多': 'More',
     '收起': 'Collapse',
     '展开': 'Expand',
+    '跨设备进度提示': 'Cross-device progress notice',
+    '其他设备已读到第 {page} 页': 'Other device reached page {page}',
 
     // Reader entry, legacy route & encrypted archive unlock (KomgaReaderApp)
     '无法打开阅读器': 'Unable to Open Reader',

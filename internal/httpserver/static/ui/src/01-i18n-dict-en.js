@@ -1344,6 +1344,9 @@
       "（用户名由管理员统一维护，不可自助修改）": " (managed by administrator)",
       "（第 {page} 页）": " (p. {page})",
       "；": "; ",
+      "未找到精确匹配，已自动放宽尾词搜索：「{query}」": "No exact match; broadened tail terms to: \"{query}\"",
+      "未找到精确匹配，已自动放宽尾词搜索": "No exact match; broadened tail terms automatically",
+      "关闭提示": "Dismiss notice",
     };
   }
 
