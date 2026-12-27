@@ -1708,6 +1708,12 @@ func EvaluateOfflineMatch(
 		return applyMondrianConformalDecision(seriesName, query, best, metrics, qualifiedHomonyms, homonymTieBroken, topCands, hasCleanExact, engine)
 	}
 	if candidatePassesMatchThreshold(best, hasCleanExact, engine) {
+		if biEncoderRequiresAmbiguousBrake(best) {
+			outcome.Decision = MatchDecisionAmbiguous
+			outcome.BestConfidence = best.finalConf
+			outcome.AmbiguousList = buildAmbiguousSummaries(qualifiedHomonyms, metrics, 3)
+			return outcome
+		}
 		outcome.Decision = MatchDecisionMatched
 		outcome.BestConfidence = best.finalConf
 		outcome.Metadata = ToScrapedMetadataWithQuery(seriesName, query, best.hit.Candidate)
@@ -1715,6 +1721,20 @@ func EvaluateOfflineMatch(
 	}
 
 	return outcome
+}
+
+// biEncoderRequiresAmbiguousBrake enforces the Tier 2F (RecallTierBiEncoder)
+// anti-blind-bind safety brake: candidates recalled solely by the bi-encoder
+// without verified author corroboration and without strong ordered literal title
+// overlap (`feats[0] >= 0.50`) must never silently auto-bind (unordered bag-of-
+// letters `feats[6]` is intentionally excluded so Romaji vowel-sharing coincidences
+// like "nanairoinko" vs "nyankoi" cannot bypass the brake); at high confidence they
+// downgrade to MatchDecisionAmbiguous with Top-3 confirmation cards.
+func biEncoderRequiresAmbiguousBrake(m headBCandidateMetrics) bool {
+	return m.hit.RecallTier == RecallTierBiEncoder &&
+		!m.authorMatched &&
+		!m.isExact &&
+		float64(m.feats[0]) < 0.50
 }
 
 func candidateHasHardVeto(m headBCandidateMetrics, hasCleanExact bool) bool {

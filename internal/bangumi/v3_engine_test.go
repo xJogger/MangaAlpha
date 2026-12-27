@@ -1741,3 +1741,151 @@ func TestRecallTierBiEncoderFloorSymmetryWithPhonetic(t *testing.T) {
 		t.Fatalf("uncorroborated RecallTierBiEncoder exceeded AutoMatchMinConfidence: %.3f", mBiNoAuth[0].finalConf)
 	}
 }
+
+func TestRecallTierBiEncoderAuthorlessBrakeToAmbiguous(t *testing.T) {
+	// Maintainer 08:46 safety brake: candidates recalled solely via Tier 2F
+	// (RecallTierBiEncoder) without author corroboration and without strong literal
+	// overlap must NEVER silently auto-bind (`matched`) even when MASM-CE + volume
+	// corroboration pushes them across the auto-match threshold; instead they must
+	// downgrade to MatchDecisionAmbiguous with persisted Top-3 candidate cards.
+	phonV3GZ := buildSyntheticPhonV3GZ(t, nil, []syntheticPhonV3TrieItem{
+		{key: "桜花", tokens: []uint8{PhonS, PhonA, PhonK, PhonU, PhonR, PhonA}},
+		{key: "佐倉", tokens: []uint8{PhonS, PhonA, PhonK, PhonU, PhonR, PhonA}},
+		{key: "紗倉", tokens: []uint8{PhonS, PhonA, PhonK, PhonU, PhonR, PhonA}},
+		{key: "咲良", tokens: []uint8{PhonS, PhonA, PhonK, PhonU, PhonR, PhonA}},
+	})
+	phonV3, err := loadCJKPhoneticFromBytes(phonV3GZ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restorePhon := SetDefaultCJKPhoneticForTest(phonV3)
+	defer restorePhon()
+
+	spec := defaultSyntheticV3Spec()
+	blob, _ := buildSyntheticMasmV3(t, spec)
+	eng, err := LoadMicroEngine(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make both fast Head B and slow CE strongly positive so the volume-corroborated
+	// clause passes candidatePassesMatchThreshold cleanly.
+	clear(eng.v2CE.fuseL3W)
+	eng.v2CE.fuseL3B = []float32{3.0, -4.0, -4.0}
+	clear(eng.hbL3W)
+	eng.hbL3B = []float32{2.5, 2.5}
+
+	vols3 := 3
+	candA := SubjectCandidate{
+		ID:           93001,
+		Platform:     PlatformComic,
+		IsSeries:     true,
+		Name:         "桜花",
+		TotalVolumes: &vols3,
+		Authors:      []database.Author{{Name: "虚构作者甲", Role: "writer"}},
+		Confidence:   0.64,
+		Breakdown:    &ScoreBreakdown{Final: 0.64, TitleScore: 0.56},
+	}
+	candB := SubjectCandidate{
+		ID:           93002,
+		Platform:     PlatformComic,
+		IsSeries:     true,
+		Name:         "佐倉",
+		TotalVolumes: &vols3,
+		Authors:      []database.Author{{Name: "虚构作者乙", Role: "writer"}},
+		Confidence:   0.62,
+		Breakdown:    &ScoreBreakdown{Final: 0.62, TitleScore: 0.54},
+	}
+	candC := SubjectCandidate{
+		ID:           93003,
+		Platform:     PlatformComic,
+		IsSeries:     true,
+		Name:         "紗倉",
+		TotalVolumes: &vols3,
+		Authors:      []database.Author{{Name: "虚构作者丙", Role: "writer"}},
+		Confidence:   0.60,
+		Breakdown:    &ScoreBreakdown{Final: 0.60, TitleScore: 0.52},
+	}
+	candD := SubjectCandidate{
+		ID:           93004,
+		Platform:     PlatformComic,
+		IsSeries:     true,
+		Name:         "咲良",
+		TotalVolumes: &vols3,
+		Authors:      []database.Author{{Name: "虚构作者丁", Role: "writer"}},
+		Confidence:   0.58,
+		Breakdown:    &ScoreBreakdown{Final: 0.58, TitleScore: 0.50},
+	}
+
+	// 1. Authorless short Romaji recalled purely via RecallTierBiEncoder -> MUST brake to ambiguous (Top-3 cards, empty Metadata).
+	qNoAuth := ParseSeriesName("Sakura [3完]")
+	hitsNoAuth := []SearchHit{
+		{Candidate: candA, RecallTier: RecallTierBiEncoder},
+		{Candidate: candB, RecallTier: RecallTierBiEncoder},
+		{Candidate: candC, RecallTier: RecallTierBiEncoder},
+		{Candidate: candD, RecallTier: RecallTierBiEncoder},
+	}
+	outNoConf := EvaluateOfflineMatch("Sakura [3完]", qNoAuth, hitsNoAuth, false, SeriesVolumeProbe{NetVolumeCount: 3}, nil, eng)
+	if outNoConf.Decision != MatchDecisionAmbiguous {
+		t.Fatalf("authorless Tier 2F bi-encoder decision (no conformal) = %q, want %q (conf=%.3f)", outNoConf.Decision, MatchDecisionAmbiguous, outNoConf.BestConfidence)
+	}
+	if outNoConf.Metadata.SubjectID != 0 {
+		t.Fatalf("authorless Tier 2F bi-encoder must not populate auto-bind Metadata, got SubjectID=%d", outNoConf.Metadata.SubjectID)
+	}
+	if len(outNoConf.AmbiguousList) != 3 || outNoConf.AmbiguousList[0].SubjectID != 93001 {
+		t.Fatalf("authorless Tier 2F bi-encoder AmbiguousList = %+v, want Top-3 candidates led by 93001", outNoConf.AmbiguousList)
+	}
+
+	// 1b. Same guarantee when Mondrian Conformal calibration is enabled on the v3 engine.
+	engConf := *eng
+	confTbl := &microV3Conformal{beta: 0.5}
+	for b := 0; b < ConformalNumBuckets; b++ {
+		confTbl.matchQ[b] = 0.90
+		confTbl.ambigQ[b] = 0.99
+	}
+	engConf.v3Conf = confTbl
+	outWithConf := EvaluateOfflineMatch("Sakura [3完]", qNoAuth, hitsNoAuth, false, SeriesVolumeProbe{NetVolumeCount: 3}, nil, &engConf)
+	if outWithConf.Decision != MatchDecisionAmbiguous || outWithConf.Metadata.SubjectID != 0 || len(outWithConf.AmbiguousList) != 3 || outWithConf.AmbiguousList[0].SubjectID != 93001 {
+		t.Fatalf("authorless Tier 2F bi-encoder (with conformal) = decision:%q sid:%d ambig:%+v, want ambiguous + sid 0 + Top-3 cards led by 93001",
+			outWithConf.Decision, outWithConf.Metadata.SubjectID, outWithConf.AmbiguousList)
+	}
+
+	// 1c. Bag-of-letters Romaji vowel-sharing coincidence (e.g. "nanairoinko" vs alias "Nyan Koi!",
+	// where unordered charMultisetF1 >= 0.55 but ordered title score < 0.50) MUST STILL be braked.
+	candVowelCoinc := SubjectCandidate{
+		ID:              93005,
+		Platform:        PlatformComic,
+		IsSeries:        true,
+		Name:            "桜花",
+		AlternateTitles: []database.AlternateTitle{{Title: "Raku As!"}},
+		TotalVolumes:    &vols3,
+		Authors:         []database.Author{{Name: "虚构作者戊", Role: "writer"}},
+		Confidence:      0.64,
+		Breakdown:       &ScoreBreakdown{Final: 0.64, TitleScore: 0.56},
+	}
+	outVowelCoinc := EvaluateOfflineMatch("Sakura [3完]", qNoAuth, []SearchHit{{Candidate: candVowelCoinc, RecallTier: RecallTierBiEncoder}}, false, SeriesVolumeProbe{NetVolumeCount: 3}, nil, eng)
+	if outVowelCoinc.Decision != MatchDecisionAmbiguous || outVowelCoinc.Metadata.SubjectID != 0 {
+		t.Fatalf("bag-of-letters Romaji vowel coincidence bypassed Tier 2F brake: decision=%q sid=%d (want ambiguous)", outVowelCoinc.Decision, outVowelCoinc.Metadata.SubjectID)
+	}
+
+	// 2. With verified author corroboration, RecallTierBiEncoder MUST still auto-match (`matched`).
+	qWithAuth := ParseSeriesName("[虚构作者甲] Sakura [3完]")
+	candAuth := candA
+	candAuth.Breakdown = &ScoreBreakdown{Final: 0.66, TitleScore: 0.56, AuthorDelta: 0.14}
+	outAuth := EvaluateOfflineMatch("[虚构作者甲] Sakura [3完]", qWithAuth, []SearchHit{{Candidate: candAuth, RecallTier: RecallTierBiEncoder}}, false, SeriesVolumeProbe{NetVolumeCount: 3}, nil, eng)
+	if outAuth.Decision != MatchDecisionMatched || outAuth.Metadata.SubjectID != 93001 {
+		t.Fatalf("author-corroborated Tier 2F bi-encoder = decision:%q sid:%d, want matched #93001", outAuth.Decision, outAuth.Metadata.SubjectID)
+	}
+
+	// 3. Earlier recall tier (RecallTierPhonetic) MUST NOT be braked by the Tier 2F brake.
+	outPhon := EvaluateOfflineMatch("Sakura [3完]", qNoAuth, []SearchHit{{Candidate: candA, RecallTier: RecallTierPhonetic}}, false, SeriesVolumeProbe{NetVolumeCount: 3}, nil, eng)
+	if outPhon.Decision != MatchDecisionMatched || outPhon.Metadata.SubjectID != 93001 {
+		t.Fatalf("RecallTierPhonetic must remain unaffected by Tier 2F brake: decision=%q sid:%d", outPhon.Decision, outPhon.Metadata.SubjectID)
+	}
+
+	// 4. Hard-vetoed OOD query via RecallTierBiEncoder MUST stay unmatched (never leak into ambiguous).
+	qOOD := ParseSeriesName("(C103) [Circle] Sakura [3完]")
+	outOOD := EvaluateOfflineMatch("(C103) [Circle] Sakura [3完]", qOOD, hitsNoAuth, false, SeriesVolumeProbe{NetVolumeCount: 3}, nil, eng)
+	if outOOD.Decision != MatchDecisionUnmatched {
+		t.Fatalf("doujin OOD via Tier 2F bi-encoder = %q, want %q", outOOD.Decision, MatchDecisionUnmatched)
+	}
+}

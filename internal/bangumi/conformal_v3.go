@@ -164,6 +164,11 @@ func applyMondrianConformalDecision(
 	confDec, _, used := engine.EvaluateMondrianConformal(bucket, p1, p2)
 	if !used {
 		if candidatePassesMatchThreshold(best, hasCleanExact, engine) {
+			if biEncoderRequiresAmbiguousBrake(best) {
+				outcome.Decision = MatchDecisionAmbiguous
+				outcome.AmbiguousList = buildAmbiguousSummaries(qualifiedHomonyms, metrics, 3)
+				return outcome
+			}
 			outcome.Decision = MatchDecisionMatched
 			outcome.Metadata = ToScrapedMetadataWithQuery(seriesName, query, best.hit.Candidate)
 		}
@@ -173,8 +178,14 @@ func applyMondrianConformalDecision(
 	switch confDec {
 	case MatchDecisionMatched:
 		// Conformal quantiles may only tighten or corroborate decisions and must
-		// never bypass candidatePassesMatchThreshold (< 0.72 anti-misbind floor).
+		// never bypass candidatePassesMatchThreshold (< 0.72 anti-misbind floor)
+		// or the Tier 2F authorless bi-encoder safety brake.
 		if candidatePassesMatchThreshold(best, hasCleanExact, engine) {
+			if biEncoderRequiresAmbiguousBrake(best) {
+				outcome.Decision = MatchDecisionAmbiguous
+				outcome.AmbiguousList = buildAmbiguousSummaries(qualifiedHomonyms, metrics, 3)
+				return outcome
+			}
 			outcome.Decision = MatchDecisionMatched
 			outcome.Metadata = ToScrapedMetadataWithQuery(seriesName, query, best.hit.Candidate)
 		}
